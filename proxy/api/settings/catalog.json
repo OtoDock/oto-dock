@@ -59,13 +59,45 @@
    "card": false
   },
   {
+   "id": "user.general.sign-in",
+   "area": "user",
+   "section": "general",
+   "group": "Security",
+   "label": "Where you are signed in",
+   "kind": "item",
+   "help": "Lists the browsers and apps signed in to your account. Sign out ends one of them.",
+   "reads": "member",
+   "writes": "member",
+   "where": "User Settings, General",
+   "who": "Any signed-in person, on their own account.",
+   "card": false,
+   "names": [
+    "Sign out"
+   ],
+   "item": "a sign-in"
+  },
+  {
+   "id": "user.general.sign-out-everywhere-else",
+   "area": "user",
+   "section": "general",
+   "group": "Security",
+   "label": "Sign out everywhere else",
+   "kind": "action",
+   "help": "Signs out every other browser and app. Your API keys, your computers and your running chats keep working.",
+   "reads": "member",
+   "writes": "member",
+   "where": "User Settings, General",
+   "who": "Any signed-in person, on their own account.",
+   "card": false
+  },
+  {
    "id": "user.general.change-password",
    "area": "user",
    "section": "general",
    "group": "Security",
    "label": "Change Password",
    "kind": "action",
-   "help": "Sets a new password after you confirm the current one.",
+   "help": "Sets a new password after you confirm the current one. Your other devices stay signed in unless you tick the box.",
    "reads": "member",
    "writes": "member",
    "where": "User Settings, General",
@@ -74,7 +106,8 @@
    "names": [
     "Current password",
     "New password",
-    "Confirm new password"
+    "Confirm new password",
+    "Also sign out of your other devices"
    ],
    "note": "A local account only."
   },
@@ -382,8 +415,24 @@
     "Grant for whole tenant",
     "Get device code"
    ],
-   "note": "A personal access token takes an optional account label. An account whose sign-in can no longer be renewed shows Reconnect needed with the reason.",
+   "note": "A personal access token takes an optional account label. An account whose sign-in can no longer be refreshed shows Reconnect needed with the reason.",
    "item": "a connected account of a service"
+  },
+  {
+   "id": "user.integrations.own-settings",
+   "area": "user",
+   "section": "integrations",
+   "group": "Connected Accounts",
+   "label": "Additional settings",
+   "kind": "item",
+   "help": "Some tools let you use your own value for a setting of an account, such as your own server's address. Leave a field empty to use the default.",
+   "reads": "member",
+   "writes": "member",
+   "where": "User Settings, Integrations",
+   "who": "Any signed-in person, on their own account.",
+   "card": false,
+   "note": "In the form that adds or edits the account. Chats and tasks use a saved value from their next start.",
+   "item": "your own value for a setting of an account"
   },
   {
    "id": "user.integrations.agent-binding",
@@ -548,6 +597,25 @@
    "item": "a machine you paired"
   },
   {
+   "id": "user.remote-machines.updates",
+   "area": "user",
+   "section": "remote-machines",
+   "group": "Updates",
+   "label": "Update now",
+   "kind": "item",
+   "help": "The version of OtoDock on your computer, its automatic updates and Update now. Update now waits until nothing runs there.",
+   "reads": "member",
+   "writes": "member",
+   "where": "User Settings, Remote Machines",
+   "who": "Any signed-in person, on their own account.",
+   "card": false,
+   "names": [
+    "Auto-update",
+    "Update now anyway"
+   ],
+   "item": "a machine you paired"
+  },
+  {
    "id": "user.remote-machines.allow-full-fs",
    "area": "user",
    "section": "remote-machines",
@@ -669,7 +737,7 @@
    "group": "AI Engines",
    "label": "Subscription",
    "kind": "item",
-   "help": "One connected account, with its status and usage windows. Reconnect revives an expired login or renews one that ends soon. Remove takes it off.",
+   "help": "One connected account, with its status and usage windows. Reconnect refreshes a login that expired or ends soon. Remove takes it off.",
    "reads": "member",
    "writes": "member",
    "where": "User Settings, AI Engines",
@@ -1006,7 +1074,7 @@
    "group": "Audio",
    "label": "Chat audio policy",
    "kind": "item",
-   "help": "The chat audio policy: Native only, Native preferred, Platform only or User's choice. Also the speech providers with their keys, voices and defaults.",
+   "help": "The chat audio policy: Native only, Native preferred, Platform only or User's choice. The dictation limit, from 1 to 60 minutes. Also the speech providers with their keys, voices and defaults.",
    "reads": "admin",
    "writes": "admin",
    "where": "Admin, Setup, Audio",
@@ -1014,7 +1082,8 @@
    "card": false,
    "tab": "Audio",
    "names": [
-    "Add provider"
+    "Add provider",
+    "Dictation limit"
    ],
    "item": "a speech provider"
   },
@@ -1336,19 +1405,16 @@
    "id": "admin.platform.mcp-auto-updates",
    "area": "admin",
    "section": "platform",
-   "group": "Automatic MCP Updates",
-   "label": "Automatic MCP Updates",
+   "group": "Automatic updates",
+   "label": "MCPs",
    "kind": "toggle",
-   "help": "Once a week, in a quiet window, OtoDock applies available updates to community MCPs. Only failures notify admins.",
+   "help": "Community MCPs update by themselves once a week.",
    "reads": "admin",
    "writes": "admin",
    "where": "Admin, Setup, System Settings",
    "who": "A platform administrator.",
    "card": true,
    "tab": "System Settings",
-   "names": [
-    "Enabled"
-   ],
    "value": {
     "read": {
      "path": "/v1/admin/platform-settings",
@@ -1360,6 +1426,87 @@
     },
     "default": true,
     "confirm": "On, community MCPs update once a week on their own. Off, every update waits for an admin."
+   }
+  },
+  {
+   "id": "admin.platform.community-apps-auto-updates",
+   "area": "admin",
+   "section": "platform",
+   "group": "Automatic updates",
+   "label": "Apps",
+   "kind": "toggle",
+   "help": "Community apps update by themselves once a week. A version that changes what an app can do waits for a manager.",
+   "reads": "admin",
+   "writes": "admin",
+   "where": "Admin, Setup, System Settings",
+   "who": "A platform administrator.",
+   "card": true,
+   "tab": "System Settings",
+   "value": {
+    "read": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_apps_auto_update_enabled"
+    },
+    "write": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_apps_auto_update_enabled"
+    },
+    "default": true,
+    "confirm": "On, community apps update once a week on their own. A version that changes what an app can do waits for a manager. Off, every update waits for a manager."
+   }
+  },
+  {
+   "id": "admin.platform.community-skills-auto-updates",
+   "area": "admin",
+   "section": "platform",
+   "group": "Automatic updates",
+   "label": "Skills",
+   "kind": "toggle",
+   "help": "Community skills update by themselves once a week. A version that changes more than their text waits for an admin.",
+   "reads": "admin",
+   "writes": "admin",
+   "where": "Admin, Setup, System Settings",
+   "who": "A platform administrator.",
+   "card": true,
+   "tab": "System Settings",
+   "value": {
+    "read": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_skills_auto_update_enabled"
+    },
+    "write": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_skills_auto_update_enabled"
+    },
+    "default": true,
+    "confirm": "On, community skills update once a week on their own. A version that changes more than their text waits for an admin. Off, every update waits for an admin."
+   }
+  },
+  {
+   "id": "admin.platform.community-agents-auto-updates",
+   "area": "admin",
+   "section": "platform",
+   "group": "Automatic updates",
+   "label": "Agents",
+   "kind": "toggle",
+   "help": "Community agents update by themselves once a week.",
+   "reads": "admin",
+   "writes": "admin",
+   "where": "Admin, Setup, System Settings",
+   "who": "A platform administrator.",
+   "card": true,
+   "tab": "System Settings",
+   "value": {
+    "read": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_agents_auto_update_enabled"
+    },
+    "write": {
+     "path": "/v1/admin/platform-settings",
+     "field": "community_agents_auto_update_enabled"
+    },
+    "default": true,
+    "confirm": "On, a community agent updates itself once a week. Off, every update waits for a manager."
    }
   },
   {
@@ -1387,7 +1534,7 @@
    "group": "Users",
    "label": "User",
    "kind": "item",
-   "help": "A person's platform role and their role on each agent. Also whether they may use the platform's API credentials, a password reset and deletion.",
+   "help": "A person's platform role and their role on each agent. Also whether they may use the platform's API credentials, where the user is signed in, a password reset and deletion.",
    "reads": "admin",
    "writes": "admin",
    "where": "Admin, Users",
@@ -1397,6 +1544,7 @@
     "Platform role",
     "Agent access",
     "Platform API",
+    "Where the user is signed in",
     "Reset password",
     "Delete"
    ],
@@ -1473,6 +1621,26 @@
    "who": "A platform administrator.",
    "card": false,
    "note": "Not on a hosted install. Callers and outside people lose the browser while it is on."
+  },
+  {
+   "id": "admin.community-apps.agent",
+   "area": "admin",
+   "section": "community-apps",
+   "group": "Community Apps",
+   "label": "Agent",
+   "kind": "item",
+   "help": "Every agent with the apps it has from the community catalog. Update takes a newer version, and Remove ends its updates.",
+   "reads": "admin",
+   "writes": "admin",
+   "where": "Admin, Community Apps",
+   "who": "A platform administrator.",
+   "card": false,
+   "names": [
+    "Add an app",
+    "Update",
+    "Remove"
+   ],
+   "item": "an agent and its community apps"
   },
   {
    "id": "admin.skills.package",

@@ -1,0 +1,57 @@
+{
+ "dropped": {
+  "error": [
+   "RuntimeError",
+   "Satellite sat-char disconnected"
+  ]
+ },
+ "persisted": [
+  [
+   "status",
+   "sat-char-1",
+   "online",
+   "<iso>"
+  ],
+  [
+   "caps",
+   "sat-char-1",
+   {
+    "engines": [
+     "claude-code-cli",
+     "codex-cli"
+    ],
+    "installed_clis": [
+     "claude"
+    ],
+    "os": "linux",
+    "tunnel_ok": true
+   }
+  ],
+  [
+   "status",
+   "sat-char-1",
+   "disconnected",
+   "<iso>"
+  ]
+ ],
+ "replaced by a new connection": {
+  "error": [
+   "RuntimeError",
+   "Satellite sat-char replaced by a new connection"
+  ],
+  "old_socket_closed": [
+   4002,
+   "Replaced by new connection"
+  ]
+ },
+ "the_machine_read": [
+  {
+   "command_id": "cmd-drop",
+   "type": "probe_silent"
+  },
+  {
+   "command_id": "cmd-drop-2",
+   "type": "probe_silent"
+  }
+ ]
+}

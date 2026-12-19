@@ -1,5 +1,5 @@
 """Declared-action execution (``/v1/apps/{id}/approve``, ``/actions``,
-``/actions/batch``) — APPS.md "Action execution".
+``/actions/batch``).
 
 Buttons in app JS call ``otodock.action(id, args)``: declared ids only,
 validated against the user-approved manifest (services/apps/manifest.py).
@@ -31,13 +31,26 @@ from api.apps.apps import (
     _check_fire_rate,
     _visible_row,
 )
-from auth.providers import UserContext, get_current_user, require_auth, require_human
+from auth.providers import (
+    UserContext,
+    effective_role_of,
+    get_current_user,
+    require_auth,
+    require_human,
+)
 from services.apps import manifest as _mf
 from services.apps.manifest import _manifest_target_error
+from services.apps.releases import _deploy_lock
 from storage import database as task_store
 
 logger = logging.getLogger("otodock.apps")
 router = APIRouter()
+
+#: The plain approval never approves the manifest a waiting release carries:
+#: that release's card does, in the one click that takes it live.
+APPROVE_ON_CARD = "A release of this app is waiting: approve it on its card."
+#: Nor a manifest a deploy is writing while it decides whether it waits.
+BEING_DEPLOYED = "The app is being deployed. Try again in a moment."
 
 
 class ApproveRequest(BaseModel):
@@ -60,7 +73,12 @@ async def approve_app(
     resolves to its owner's role, so on the role alone an editor-owned
     session could pin a manifest and approve it itself, and every button
     would then run on the editor's standing authority with nobody having
-    seen the card."""
+    seen the card.
+
+    The approval records the person's role on the agent as the store reads
+    it now (what a team app's scripts are granted by). An approval of a row
+    already approved is accepted: a manager's raises the role recorded for
+    the same signature, and no approval lowers it."""
     u = require_human(user)
     row = await asyncio.to_thread(_visible_row, app_id, u)
     if not row:
@@ -71,19 +89,26 @@ async def approve_app(
     err = await asyncio.to_thread(_manifest_target_error, row, u)
     if err:
         raise HTTPException(status_code=403, detail=err)
+    if int(row.get("pending_release") or 0):
+        raise HTTPException(status_code=409, detail=APPROVE_ON_CARD)
+    if _deploy_lock(row["id"]).locked():
+        raise HTTPException(status_code=409, detail=BEING_DEPLOYED)
     from services.mcp import outside_picks
-    refused = await asyncio.to_thread(outside_picks.approval_refusal, row)
+    refused = await asyncio.to_thread(outside_picks.approval_refusal, row, u.sub)
     if refused:
         raise HTTPException(status_code=409, detail=refused)
-    ok = await asyncio.to_thread(task_store.approve_app_actions, app_id, req.sig, u.sub)
+    role = await asyncio.to_thread(effective_role_of, u.sub, row["agent"])
+    ok = await asyncio.to_thread(task_store.approve_app_actions, app_id, req.sig, u.sub, approved_role=role)
     if not ok:
         raise HTTPException(status_code=409, detail="The app.json changed. Review it again.")
     fresh = await asyncio.to_thread(task_store.get_app, app_id) or row
+    from services.apps import outside_reach
+    await asyncio.to_thread(outside_reach.approved_again, fresh)
     await asyncio.to_thread(outside_picks.app_released, fresh)
     out: dict = {"status": "ok"}
     # An approval here (the plain card — the deploy card runs its own
     # go-live) is also what makes the app's handlers real: its schedules
-    # become task rows and its events reach the index (APPS.md "Handlers").
+    # become task rows and its events reach the index.
     if task_store.app_kind_of(row).may_serve:
         from services.apps import app_handlers
         try:
@@ -100,6 +125,19 @@ async def approve_app(
 
 class ActionRequest(BaseModel):
     args: Any = None
+    #: The page follows a press's job: a call past the press's wait answers
+    #: ``running`` with a job its host reads until the end.
+    follow: bool = False
+
+
+class PressRouteRequest(ActionRequest):
+    #: Whether the page that asks has a chat open: with none, the button's
+    #: own fallback (``none``) makes a chat too.
+    chat_open: bool = False
+    #: The agent whose page asks: a press from an app placed in another
+    #: agent is asked for that agent. Empty (the app's own page, an older
+    #: tab): the app's own agent.
+    agent: str = ""
 
 
 def _validate_action_args(action: dict, args) -> dict:
@@ -151,15 +189,22 @@ def _judge_file_fields(row: dict, action: dict, validated: dict, u: UserContext 
 
 
 def merge_checks(task_checks: list[str], action_checks: list[str]) -> list[str]:
-    """CHECKS.md: a button's checks (names of the agent's checks) join the
+    """Checks: a button's checks (names of the agent's checks) join the
     task's refs for the pressed run; a name that is no check on the agent
     stays a visible error verdict at turn end, never a silent skip."""
     return list(dict.fromkeys([*(task_checks or []),
                                *(f"agent:{n}" for n in action_checks if isinstance(n, str) and n)]))
 
 
+def press_follows(follow: bool, u: UserContext | None, *, actor: str, handler: str) -> bool:
+    """Whether a press's call may become a job its page follows: a signed-in
+    person's page that asks. A link's visitor, an app's handler and a step
+    keep today's answer."""
+    return follow and u is not None and not actor and not handler
+
+
 async def _run_action(row: dict, action_id: str, args, u: UserContext | None,
-                      *, actor: str = "", handler: str = "") -> dict:
+                      *, actor: str = "", handler: str = "", follow: bool = False) -> dict:
     """Execute one declared fire_task or mcp_tool action on an accessible
     row; every refusal is an HTTPException (the single route surfaces it as
     the response, the batch route as that entry's line). send_prompt
@@ -176,11 +221,10 @@ async def _run_action(row: dict, action_id: str, args, u: UserContext | None,
     an external link): it keys the rate limits and the log, the floor sees
     an outside person (``manifest.LINK_ROLE``: only a button floored
     ``external`` answers it), and a task run records the share as its
-    trigger source. No principal object is ever built for a link
-    (SHARING.md).
+    trigger source. No principal object is ever built for a link.
 
     ``handler`` names the app's own handler pressing the button from inside
-    a delivery (APPS.md "Handlers"): unattended, so the floor is the
+    a delivery: unattended, so the floor is the
     approval itself (the card said wakes may press the buttons), and a task
     run records ``app:<row id>:<handler>`` as its source."""
     app_id = row["id"]
@@ -206,13 +250,8 @@ async def _run_action(row: dict, action_id: str, args, u: UserContext | None,
                 else _mf.floor_reason(action)))
 
     if action.get("type") == "mcp_tool":
-        # Click-time re-checks: the APPROVER's standing surface authority
-        # (mcp_tool runs with real credentials on their delegation — a
-        # demoted approver fails closed) and the MCP's availability.
-        if not await asyncio.to_thread(
-            _mf.sub_can_approve_surface, row.get("approved_by") or "", row,
-        ):
-            raise HTTPException(status_code=409, detail="Approval stale — re-approve this app's actions")
+        # Click-time re-check: the MCP's availability. The press runs as the
+        # app's own identity, never on its approver's standing.
         keys = await asyncio.to_thread(_mf.assigned_mcp_keys, row["agent"])
         if keys.get(action.get("mcp") or "") != action.get("mcp"):
             raise HTTPException(status_code=409, detail="This action's MCP is no longer available")
@@ -222,8 +261,7 @@ async def _run_action(row: dict, action_id: str, args, u: UserContext | None,
         from services.apps import headless_exec
         # `${account.email}` in an argument (fixed or page-supplied) is the
         # connected account the call runs with — an app never asks a
-        # viewer to type the address a Google tool wants (APPS.md "Account
-        # arguments").
+        # viewer to type the address a Google tool wants.
         merged = await asyncio.to_thread(headless_exec.fill_account_args, row, action, merged)
         merged_json = json.dumps(merged, sort_keys=True, separators=(",", ":"))
         if len(merged_json.encode("utf-8")) > 8192:
@@ -240,23 +278,20 @@ async def _run_action(row: dict, action_id: str, args, u: UserContext | None,
         reach = await asyncio.to_thread(
             headless_exec.press_reach, row, u, actor=actor, handler=handler,
             chose=headless_exec.chooses(action, validated))
-        return await headless_exec.execute_app_tool(row, action, merged, reach=reach)
+        followed = press_follows(follow, u, actor=actor, handler=handler)
+        return await headless_exec.execute_app_tool(
+            row, action, merged, reach=reach,
+            payer=headless_exec.press_payer(row, u, actor=actor, handler=handler),
+            follow=followed, presser=u.sub if followed and u is not None else "")
 
     # fire_task
     task_id = action.get("task_id") or ""
     dyn = await asyncio.to_thread(task_store.get_dynamic_task, task_id)
-    # Re-checks at click time: the task and the APPROVER's authority may
-    # both have changed since approval (edited/rescoped task, demoted
-    # approver). Stale approval fails closed until someone re-approves.
-    err = await asyncio.to_thread(
-        _mf.check_task_target, task_id, row["agent"], not row.get("username"),
-    )
+    # Re-checked at click time: the task may have been edited, rescoped or
+    # deleted since approval, and the one judge the approval asked answers.
+    err = await asyncio.to_thread(_mf.task_button_refusal, row, dyn)
     if err:
         raise HTTPException(status_code=409, detail=err)
-    if not await asyncio.to_thread(
-        _mf.sub_can_run_task, row.get("approved_by") or "", dyn or {},
-    ):
-        raise HTTPException(status_code=409, detail="Approval stale — re-approve this app's actions")
     validated = _validate_action_args(action, args)
     _check_fire_rate(app_id, action_id, who)
 
@@ -299,6 +334,7 @@ class BatchCall(BaseModel):
     call_id: str
     action_id: str
     args: Any = None
+    follow: bool = False
 
 
 class BatchRequest(BaseModel):
@@ -327,8 +363,8 @@ def refusal_line(e: HTTPException, fires: bool) -> dict:
 
 
 async def _delivery_caller(request: Request, app_id: str) -> tuple[dict, dict] | None:
-    """The app's own server pressing a button from inside a handler (APPS.md
-    "Handlers"): the launch token as the bearer plus the forwarded claim of
+    """The app's own server pressing a button from inside a handler:
+    the launch token as the bearer plus the forwarded claim of
     principal ``platform`` whose delivery is in flight. None when the bearer
     is not a launch token (the cookie path decides then)."""
     from api.apps import app_proxy
@@ -339,12 +375,12 @@ async def _delivery_caller(request: Request, app_id: str) -> tuple[dict, dict] |
     row = await asyncio.to_thread(task_store.get_app, app_id)
     if not row:
         return None
-    if await asyncio.to_thread(task_store.personal_row_dormant, row):
+    if await asyncio.to_thread(task_store.app_row_dormant, row):
         raise HTTPException(status_code=404, detail="App not found")
     await app_proxy.caller_from_token(token, row)   # 401 unless the running instance's
     forwarded = request.headers.get("x-otodock-viewer", "")
     d = await app_proxy.inflight_delivery(forwarded, row)
-    # An inbound wake never presses a button (APPS.md "Inbound hooks"): a
+    # An inbound wake never presses a button: a
     # vendor's event starts no agent turn and no tool call.
     if (app_tokens.verify(forwarded, app_id, app_tokens.PURPOSE_CALLER) or {}).get("kind") == "inbound":
         raise HTTPException(status_code=403, detail="not available to an inbound wake")
@@ -352,8 +388,8 @@ async def _delivery_caller(request: Request, app_id: str) -> tuple[dict, dict] |
 
 
 async def _step_caller(request: Request, app_id: str) -> tuple[dict, dict] | None:
-    """A step's script pressing a button from inside its run (APPS.md
-    "Steps"): the bearer is the step's own caller claim, in flight. None
+    """A step's script pressing a button from inside its run:
+    the bearer is the step's own caller claim, in flight. None
     when the bearer is not a step claim."""
     from api.apps import app_proxy
     row = await asyncio.to_thread(task_store.get_app, app_id)
@@ -364,7 +400,7 @@ async def _step_caller(request: Request, app_id: str) -> tuple[dict, dict] | Non
         return None
     # Dormancy is judged only for a verified step claim: an anonymous call
     # learns nothing about the app and gets the cookie path's 401.
-    if await asyncio.to_thread(task_store.personal_row_dormant, row):
+    if await asyncio.to_thread(task_store.app_row_dormant, row):
         raise HTTPException(status_code=404, detail="App not found")
     return row, got[1]
 
@@ -427,7 +463,7 @@ async def run_app_actions_batch(
             if extra_fire:
                 raise HTTPException(status_code=429, detail="One task run per batch")
             out.update(await _run_action(row, call.action_id, call.args, u,
-                                         actor=actor, handler=handler))
+                                         actor=actor, handler=handler, follow=call.follow))
         except HTTPException as e:
             out.update(refusal_line(e, fires))
         except Exception:
@@ -474,4 +510,94 @@ async def run_app_action(
     row = await asyncio.to_thread(_visible_row, app_id, u)
     if not row:
         raise HTTPException(status_code=404, detail="App not found")
-    return await _run_action(row, action_id, req.args if req else None, u)
+    return await _run_action(row, action_id, req.args if req else None, u,
+                             follow=bool(req and req.follow))
+
+
+# What ``validate_app_action`` is handed for a press that will make its
+# chat: the door's own gate, run before any chat exists.
+NEW_CHAT = "new"
+
+
+@router.post("/v1/apps/{app_id}/actions/{action_id}/route")
+async def route_app_press(
+    app_id: str,
+    action_id: str,
+    req: PressRouteRequest | None = None,
+    user: UserContext | None = Depends(get_current_user),
+):
+    """Where a prompt button's press goes and whether it may go, asked by the
+    host before a press that makes a chat or names an item's chat
+    (``chat_of``): the gate the press's door runs
+    (``artifact_interactions.validate_app_action``), the platform's update,
+    and for an answer that makes a chat the drive rule of the chat it would
+    make (:func:`_new_chat_refusal`), so a refused press leaves no chat
+    behind. A button with ``chat_of`` is answered by :func:`_item_answer`.
+    It takes no slot of the press's rate window, which the door that
+    delivers takes: its own window has the same numbers, on a key of its
+    own."""
+    from core import drain, work_gate
+    from ws import artifact_interactions as _ai, wire_events as wire
+    u = require_human(user)
+    row = await asyncio.to_thread(_visible_row, app_id, u)
+    if not row:
+        raise HTTPException(status_code=404, detail="App not found")
+    if not _ai.check_rate(f"route:{u.sub}", f"app:{app_id}"):
+        return {"ok": False, "reason": "rate limited"}
+    if refused := work_gate.refusal(row.get("agent") or ""):
+        return {"ok": False, "reason": refused}
+    if drain.holding():
+        return {"ok": False, "reason": wire.REASON_UPDATING}
+    args = req.args if req else None
+    page_agent = (req.agent if req else "") or row.get("agent") or ""
+    _interaction, reason = await asyncio.to_thread(
+        _ai.validate_app_action, NEW_CHAT, page_agent, u.sub, app_id, action_id, args)
+    if reason:
+        return {"ok": False, "reason": reason}
+    action = _mf.find_action(row, action_id) or {}
+    arg = action.get("chat_of")
+    answer = await _item_answer(u, row, action_id, args, arg) if arg else {"ok": True, "where": "new"}
+    where = answer.get("where")
+    makes_chat = where in ("new", "own") or (
+        where == "none" and (not (req and req.chat_open) or bool(action.get("new_chat"))))
+    if answer.get("ok") and makes_chat:
+        refused = await asyncio.to_thread(_new_chat_refusal, u, page_agent)
+        if refused:
+            return {"ok": False, "reason": refused}
+    return answer
+
+
+def _new_chat_refusal(u: UserContext, agent: str) -> str:
+    """Why ``u`` may not drive a new chat of theirs on ``agent``, "" when
+    they may: the drive rule asked of the chat the host would make. On a
+    Shared-only agent that chat is the agent's shared one, which a person
+    below the editor role may not drive, nor remove once made."""
+    from core.session import visibility
+    chat = {"id": "", "agent": agent, "user_sub": visibility.chat_history_owner(agent, u.sub)}
+    return visibility.drive_refusal_for(u, chat)
+
+
+async def _item_answer(u: UserContext, row: dict, action_id: str, args, arg: str) -> dict:
+    """Where a press of a button that names an item's chat goes: ``item``
+    with the chat's id when the item's chat takes this person's press now;
+    ``own`` (a new chat of their own) when it never will by role, owner,
+    place or a live terminal; its sentence, with nothing sent and no chat
+    made, while a meeting, another person's turn or an update holds it; and
+    ``none`` (the button's own fallback) when no chat is linked."""
+    from services.apps import item_chats
+    from ws.artifact_interactions import press_refusal
+    item = args.get(arg) if isinstance(args, dict) else None
+    if isinstance(item, int) and not isinstance(item, bool):
+        item = str(item)  # a page's numeric id names the key link_item stored as text
+    chat_id = await asyncio.to_thread(item_chats.chat_of, row, item) if isinstance(item, str) else None
+    chat = await asyncio.to_thread(task_store.get_chat, chat_id) if chat_id else None
+    if not chat:
+        return {"ok": True, "where": "none"}
+    if not await asyncio.to_thread(item_chats.may_press_into, u, chat):
+        return {"ok": True, "where": "own"}
+    _interaction, refused = await press_refusal(u, chat, row["id"], action_id, args)
+    if refused is None:
+        return {"ok": True, "where": "item", "chat_id": chat["id"]}
+    if refused.lasts:
+        return {"ok": True, "where": "own"}
+    return {"ok": False, "reason": refused.reason}

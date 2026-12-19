@@ -129,8 +129,8 @@ def assemble_duplex_session_config(user_sub: str, browser_language: str = "", ch
     # conversation must use the same voice the user hears from every other
     # chat TTS surface — without this the engine resolved the row/stock
     # voice, so fillers AND replies played a different voice than the one
-    # the user chose (live-hit 2026-08-11). Only platform-source picks
-    # apply (``native`` is a browser/device voice the engine can't use).
+    # the user chose. Only platform-source picks apply (``native`` is a
+    # browser/device voice the engine can't use).
     voices = dict(tts.get("voices") or {})
     for lang, pref in (prefs.get("tts_voice_map") or {}).items():
         if (isinstance(pref, dict) and pref.get("source") == "platform"

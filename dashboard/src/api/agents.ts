@@ -7,6 +7,7 @@ import type { PairingScope } from '../lib/placement'
 import type { MachineState } from '../lib/status/machine'
 import { apiJson, withMessage } from '../lib/http/apiJson'
 import { clickDownload } from '../lib/http/download'
+import { detailSentence } from '../lib/http/serverSentence'
 
 export interface AgentSummary {
   name: string
@@ -16,8 +17,6 @@ export interface AgentSummary {
   execution_paths: string[]
   // The engines of the allowlist on which the agent runs local models only.
   local_only_engines?: string[]
-  // Days the agent keeps its history; 0 keeps it for ever.
-  history_retention_days?: number
   // Engines resolve per person: the engine and model the caller's new chat
   // takes on this agent ('' when nothing of theirs runs here) and, per
   // engine of the allowlist, whether they may run it, and the allowlist in
@@ -121,9 +120,9 @@ export interface AgentInfo {
   admin_only: boolean
   execution_path: string
   execution_paths: string[]
-  // The engines of the allowlist on which the agent runs local models only.
   // Days the agent keeps its history; 0 keeps it for ever.
   history_retention_days?: number
+  // The engines of the allowlist on which the agent runs local models only.
   local_only_engines?: string[]
   // Engines resolve per person: the engine and model the caller's new chat
   // takes on this agent ('' when nothing of theirs runs here) and, per
@@ -333,7 +332,7 @@ export const useAgentFileContent = (name: string, path: string | null) =>
         // A refused read (413 over the inline cap, 403, 404) must never
         // open as an empty editor: a save from it would truncate the file.
         const body = await res.json().catch(() => ({}))
-        throw new Error(body.detail ?? res.statusText)
+        throw new Error(detailSentence(body.detail) || res.statusText)
       }
       const data = await res.json()
       return data.content ?? ''
@@ -565,10 +564,7 @@ export class AgentUpdateError extends Error {
   status: number
   detail: unknown
   constructor(status: number, detail: unknown) {
-    const text = typeof detail === 'string' ? detail
-      : detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string'
-        ? (detail as { message: string }).message : ''
-    super(text || 'Failed to update')
+    super(detailSentence(detail) || 'Failed to update')
     this.name = 'AgentUpdateError'
     this.status = status
     this.detail = detail
@@ -700,7 +696,7 @@ export function useSetKnowledgeLibrary() {
         // library ('' = whole folder) in both directions.
         body: JSON.stringify({ enabled, name: name ?? '', subdir: subdir ?? '' }),
       })
-      if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.detail || 'Failed to update knowledge sharing') }
+      if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(detailSentence(e.detail) || 'Failed to update knowledge sharing') }
       return res.json()
     },
     onSuccess: (_, { agent }) => {

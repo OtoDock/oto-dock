@@ -111,3 +111,28 @@ def test_the_module_level_switches_use_the_rule():
         assert isinstance(getattr(config, name), int), name
     for name in ("DB_POOL_TIMEOUT_S", "LOOP_WATCHDOG_THRESHOLD_S", "BUDGET_FRACTION"):
         assert isinstance(getattr(config, name), float), name
+
+
+@pytest.mark.parametrize(("set_mb", "file_mb", "whole_mb"), [(None, 2048, 1024), ("512", 512, 512), ("4096", 4096, 1024)])
+def test_files_are_2_gb_and_a_body_read_whole_stops_at_1_gb(monkeypatch, set_mb, file_mb, whole_mb):
+    """Unset, a file may be 2 GB; a body read whole in one request stops at
+    1 GB, or at the file limit when an install set it lower, and the backstop
+    follows it."""
+    import importlib
+
+    import config_limits
+    try:
+        with monkeypatch.context() as env:
+            env.delenv("MAX_REQUEST_BODY_BYTES", raising=False)
+            if set_mb is None:
+                env.delenv("OTODOCK_MAX_FILE_MB", raising=False)
+            else:
+                env.setenv("OTODOCK_MAX_FILE_MB", set_mb)
+            limits = importlib.reload(config_limits)
+            assert limits.MAX_FILE_MB == file_mb
+            assert limits.UPLOAD_ONE_REQUEST_MAX_BYTES == whole_mb * 1024 * 1024
+            # The backstop: what one request carries plus a margin, never the file limit.
+            assert limits.MAX_REQUEST_BODY_BYTES == (whole_mb + 64) * 1024 * 1024
+    finally:
+        importlib.reload(config_limits)
+

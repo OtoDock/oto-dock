@@ -1,0 +1,44 @@
+{
+ "no moderator seat": {
+  "host chat note": [],
+  "meeting row": {
+   "active": [
+    "alpha",
+    "beta"
+   ],
+   "status": "active",
+   "summary": ""
+  },
+  "timeline": [
+   [
+    "system",
+    "meeting_started",
+    {
+     "max_turns": 30,
+     "meeting_id": "mtg-seatless",
+     "moderator": "head",
+     "participants": [],
+     "topic": "Plan the launch"
+    }
+   ],
+   [
+    "system",
+    "meeting_concluded",
+    {
+     "error": "'head'",
+     "meeting_id": "mtg-seatless",
+     "total_turns": 0
+    }
+   ],
+   [
+    "producer_done"
+   ]
+  ],
+  "turn rows": []
+ },
+ "no row": [
+  [
+   "producer_done"
+  ]
+ ]
+}

@@ -1,7 +1,7 @@
-"""STT liveness guard + phantom-hold cap (live-hit 2026-08-14: both test
-calls went deaf — Deepgram idle-died after an inbound media gap, ElevenLabs
-died during a long playback mute; no reconnect existed, and a 39 s phantom
-VAD "speech" window held a ready reply until the caller gave up).
+"""STT liveness guard + phantom-hold cap (both test calls went deaf —
+Deepgram idle-died after an inbound media gap, ElevenLabs died during a
+long playback mute; no reconnect existed, and a 39 s phantom VAD "speech"
+window held a ready reply until the caller gave up).
 
 Covers the pipeline-side mechanics with fakes: guard tick (keepalive on
 starvation, reconnect on death, fatal-error poll), the reconnect latch, the
@@ -71,7 +71,7 @@ def test_guard_tick_keepalive_on_starvation(make_pipeline):
 
 def test_guard_tick_reconnects_dead_connection(make_pipeline):
     """is_open False → ensure_alive(clear_queue=False) — never the opening
-    clear (audit F6: the queue may hold a barge-in utterance's finals)."""
+    clear (the queue may hold a barge-in utterance's finals)."""
     p = _guard_pipeline(make_pipeline)
     p.stt.open = False
 
@@ -237,7 +237,7 @@ def test_turn_timer_short_circuits_phantom_speech(make_pipeline):
     assert 1.8 <= elapsed < 4.0  # 2 s short-circuit, not the 5 s full wait
 
 
-# ── Failure mode #3: alive-but-mute session (live-hit 2026-08-14 #2) ─────
+# ── Failure mode #3: alive-but-mute session ──────────────────────────────
 
 @pytest.mark.asyncio
 async def test_guard_reconnects_a_mute_session(make_pipeline):

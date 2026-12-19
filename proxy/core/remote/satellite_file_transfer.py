@@ -12,32 +12,28 @@ import base64
 import contextlib
 import hashlib
 import logging
+import os
 import stat
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
+from core import layout
 from core.background import spawn
 from core.remote.satellite_file_verbs import (  # noqa: F401
     SatelliteFileVerbsMixin,
     _PullStream,
     push_ceiling_s,
 )
+from core.remote.sync import keep, landing, push, winner
 from services.infra import path_confinement, safe_fs
 
 logger = logging.getLogger("otodock.satellite")
 
 
-# --- Multi-user shared-workspace conflict detection (versioned-sync) ---
-
-# Only files at or under this size are conflict-tracked AND get a recoverable
-# byte backup on the live write-back path — we never read/hash a large file on
-# the per-turn apply path. Larger files still fan out + propagate; they just
-# aren't captured live (an idle satellite still captures them up to the
-# recover-bin cap at session-start).
-CONFLICT_BACKUP_MAX_BYTES = 2 * 1024 * 1024
+# The deletes of one machine queued or running at once.
+DELETES_MAX_INFLIGHT = 20_000
 
 
 @dataclass
@@ -50,6 +46,8 @@ class _AdmittedFrame:
     action: str
     session_id: str
     msg: dict
+    # Its place among all frames received (``landing.receipt``).
+    received: int
 
 
 @dataclass
@@ -60,12 +58,14 @@ class _FileChangedLane:
     their own lane and never touch a fresh one's count."""
     sem: asyncio.Semaphore
     inflight: int = 0
+    # How many of those are deletes.
+    deletes: int = 0
     last_shed_warning: float | None = None
     shed_since_warning: int = 0
 
 
 # When a machine last pushed a change of an agent's tree (monotonic), by
-# (machine_id, agent_slug): a platform-side judge (CHECKS.md ``judge_on:
+# (machine_id, agent_slug): a platform-side judge (``judge_on:
 # platform``) waits until the post-turn frames go quiet. Stamped only for
 # admitted frames (the agent is the session's authenticated one), bounded at
 # ``SAT_FILE_CHANGED_STAMP_MAX`` entries, and evicted with a machine's
@@ -146,6 +146,17 @@ class _FleetSlot:
             self._held = True
 
 
+def reported_stat(msg: dict) -> dict | None:
+    """The machine's copy as a ``file_changed`` write names it (its ``size`` and
+    ``mtime_ns``), in the shape of a stat record. None for a report that names
+    none: a program that sends no stat."""
+    size, mtime_ns = msg.get("size"), msg.get("mtime_ns")
+    if (isinstance(size, int) and isinstance(mtime_ns, int) and not isinstance(size, bool)
+            and not isinstance(mtime_ns, bool) and size >= 0):
+        return {"exists": True, "size": size, "mtime_ns": mtime_ns}
+    return None
+
+
 def _machine_of_session(session_id: str) -> str:
     """The machine the remote layer holds ``session_id`` on, "" when it holds
     no such session (a local session, or one not yet re-adopted)."""
@@ -157,7 +168,6 @@ def _machine_of_session(session_id: str) -> str:
 def _inline_matches(msg: dict) -> bool:
     """Whether an inline write's bytes are the ones its ``hash`` names.
     Blocking (up to the inline cap of base64 and a sha256)."""
-    import hashlib
     try:
         data = base64.b64decode(msg.get("content_b64") or "")
     except (ValueError, TypeError):
@@ -242,7 +252,8 @@ def _admit_file_changed(machine_id: str, msg: dict) -> "_AdmittedFrame | None":
         )
         return None
     return _AdmittedFrame(sec=sec, agent_slug=agent_slug, rel_path=rel_path,
-                          action=action, session_id=session_id, msg=msg)
+                          action=action, session_id=session_id, msg=msg,
+                          received=landing.receipt())
 
 
 class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
@@ -264,10 +275,13 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         """Admit, bound and schedule one ``file_changed`` frame from the WS
         receive loop. False when the frame was dropped or shed.
 
-        Bounds: at most ``SAT_FILE_CHANGED_MAX_INFLIGHT_PER_MACHINE`` frames
+        Bounds: at most ``SAT_FILE_CHANGED_MAX_INFLIGHT_PER_MACHINE`` writes
         of one machine queued or running (0 = no shedding; past it the frame
         is shed with a rate-limited WARNING: file sync is best-effort and the
-        next merge reconciles), ``SAT_FILE_CHANGED_CONCURRENCY_PER_MACHINE``
+        next merge reconciles). A delete carries no bytes and the machine never
+        says it again, so it has a bound of its own (``DELETES_MAX_INFLIGHT``):
+        shed, an agent's own delete would be an absence nobody explained.
+        ``SAT_FILE_CHANGED_CONCURRENCY_PER_MACHINE``
         running per machine, and ``SAT_FILE_CHANGED_CONCURRENCY_GLOBAL``
         doing platform work across machines. The order is the machine's own
         lane, then the path lock, then a fleet slot inside it, given back
@@ -284,7 +298,9 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         # is incomplete.
         _stamp_file_changed(machine_id, frame.agent_slug)
         ceiling = config.SAT_FILE_CHANGED_MAX_INFLIGHT_PER_MACHINE
-        if ceiling > 0 and lane.inflight >= ceiling:
+        delete = frame.action == "delete"
+        if ceiling > 0 and (lane.deletes >= DELETES_MAX_INFLIGHT if delete
+                            else lane.inflight - lane.deletes >= ceiling):
             lane.shed_since_warning += 1
             now = time.monotonic()
             if lane.last_shed_warning is None or now - lane.last_shed_warning >= 10.0:
@@ -297,6 +313,7 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
                 lane.shed_since_warning = 0
             return False
         lane.inflight += 1
+        lane.deletes += delete
         _in_flight(machine_id, frame.agent_slug, +1)
         spawn(self._run_applier(machine_id, lane, frame),
               name="run_applier", owner="satellite_file_transfer")
@@ -304,15 +321,26 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
 
     async def _run_applier(self, machine_id: str, lane: _FileChangedLane,
                            frame: _AdmittedFrame) -> None:
+        holding = False
+
+        def give_back() -> None:
+            nonlocal holding
+            if holding:
+                holding = False
+                lane.sem.release()
+
         try:
-            async with lane.sem:
-                await self._apply_admitted(machine_id, frame)
+            await lane.sem.acquire()
+            holding = True
+            await self._apply_admitted(machine_id, frame, give_back=give_back)
         except Exception:
             logger.exception(
                 "_apply_file_changed: failed for %s/%s", frame.agent_slug, frame.rel_path,
             )
         finally:
+            give_back()
             lane.inflight -= 1
+            lane.deletes -= frame.action == "delete"
             _in_flight(machine_id, frame.agent_slug, -1)
             # A long-queued frame keeps the judge's quiet window open until
             # it is applied.
@@ -328,7 +356,20 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         _stamp_file_changed(machine_id, frame.agent_slug)
         await self._apply_admitted(machine_id, frame)
 
-    async def _apply_admitted(self, machine_id: str, frame: _AdmittedFrame) -> None:
+    async def _apply_admitted(self, machine_id: str, frame: _AdmittedFrame, *,
+                              give_back=lambda: None) -> None:
+        """``_apply_in_turn``, for a path in a library's mirror in the path's
+        turn from the start: its gate asks the store, and two reports of one
+        path keep their order only while nothing awaits before the path lock."""
+        from core.remote import file_sync as core_file_sync
+        if core_file_sync.library_mirror_source(frame.rel_path) is None:
+            await self._apply_in_turn(machine_id, frame, give_back=give_back)
+            return
+        async with landing.on_path(frame.agent_slug, frame.rel_path) as road:
+            await self._apply_in_turn(machine_id, frame, give_back=give_back, road=road)
+
+    async def _apply_in_turn(self, machine_id: str, frame: _AdmittedFrame, *,
+                             give_back=lambda: None, road: "landing.OnPath | None" = None) -> None:
         """Apply an admitted satellite-side file change to the platform's
         agent_dir, then fan it out to every OTHER satellite running the same
         agent.
@@ -355,6 +396,10 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         path back, and each machine's lane hashes the very descriptor it
         pushes, so a later same-path write cannot change what the recorded
         merge base names. Every store call runs on the DB lane (``run_db``).
+
+        A report judged to land takes the pair's lock of its path on its machine
+        (``_take_pair``) for its landing, and gives it back before the fan-out:
+        a push of the path there stops, or is waited for.
         """
         import config as _cfg
         from core.remote import file_sync as core_file_sync
@@ -406,6 +451,8 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
                     "write-back denied: session=%s role=%s path=%s action=%s",
                     (session_id[:8] if session_id else "?"), _role, rel_path, action,
                 )
+            # Its copy moved there all the same: a left path is settled again.
+            push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=False)
             return
 
         # Satellite-side delete inside a library mirror. The satellite only
@@ -418,6 +465,14 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         # Applying the delete locally would just churn a tombstone against
         # the heal. Content writes above already passed the RW gate.
         if _lib_src is not None and action == "delete":
+            try:
+                _mirror_dir = _cfg.get_agent_dir(agent_slug)
+            except ValueError:
+                return
+            lands, _seen = await self._delete_lands(machine_id, _mirror_dir, agent_slug, rel_path,
+                                                    frame.received)
+            if not lands:
+                return
             _parts = rel_path.split("/")
             _sub_rel = "/".join(_parts[3:]) if len(_parts) >= 4 else ""
             _propagated = False
@@ -468,35 +523,63 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
                 logger.debug("sync-delta turn counter failed", exc_info=True)
 
         # All platform-side writes to this agent file serialize on the global
-        # per-(agent, rel_path) lock — across sessions and machines — so
-        # pull_through / push_back / this applier / the fan-out never interleave
-        # a torn write. agent_slug is guaranteed non-empty past admission.
-        from core.remote import remote_file_flow
+        # per-(agent, rel_path) lock (``landing.on_path``) — across sessions and
+        # machines — so pull_through / push_back / this applier / the fan-out never
+        # interleave a torn write. agent_slug is guaranteed non-empty past admission.
+        # What lands is there with all that follows it (the base, the author, the
+        # tombstone), and the other machines, the dashboard and the libraries hear
+        # of it after the lock.
+        from core.remote import machine_push_lane
         from services.remote import workspace_fanout
-        conflict_notify: tuple[str, str] | None = None  # (loser_slug, filename)
-        fanout_source: bytes | Path | None = None
-        fanout_lock = None
-        fanout_marked: dict[str, tuple[int, int]] | None = None
-        lock = await remote_file_flow._acquire_global_path_lock(agent_slug, rel_path)
         try:
-            async with lock, _FleetSlot(self._fc_global_sem) as slot:
-                from storage.files import (
-                    file_author_store,
-                    file_tombstones_store,
-                    recover_bin_store,
-                    sync_state_store,
-                )
+            async with (landing.on_path(agent_slug, rel_path) if road is None
+                        else contextlib.nullcontext(road) as road,
+                        _FleetSlot(self._fc_global_sem) as slot,
+                        contextlib.AsyncExitStack() as pair_held):
+                from storage.files import file_author_store
 
+                if not await push.lands_as_itself(self, machine_id, agent_slug, rel_path):
+                    # The file there may be another platform name's (two names that
+                    # fold together): nothing lands, and a merge reads it. Asked
+                    # under the path lock: two reports of a path keep their order.
+                    logger.info("file_changed from %s: %s not applied, the machine may hold another "
+                                "file under that name", machine_id[:8], rel_path)
+                    push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=False)
+                    machine_push_lane.owe_settle(machine_id, agent_slug)
+                    return
+                if winner.report_is_older(
+                        frame.received,
+                        landing.push_landed_at(machine_id, agent_slug, rel_path)):
+                    await self._older_report(machine_id, agent_dir, agent_slug, rel_path, msg, sec)
+                    push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=True)
+                    return
                 if action == "delete" and await self._delete_recorded(
                         machine_id, agent_dir, agent_slug, rel_path):
                     # The same delete again (a second session on the machine,
-                    # or the echo of a delete the platform made): the record
-                    # keeps the time and age the first one set, and nothing is
-                    # sent on.
+                    # the echo of a delete the platform made, a file already
+                    # gone): the record keeps the time, the origin and the age
+                    # it has, and nothing is sent on.
                     logger.info("file_changed from %s: the delete of %s/%s is already recorded",
                                 machine_id[:8], agent_slug, rel_path)
                     return
-                if action == "write" and "content_b64" in msg and msg.get("hash") and \
+                if action == "delete":
+                    lands, seen = await self._delete_lands(
+                        machine_id, agent_dir, agent_slug, rel_path, frame.received, slot)
+                    if not lands:
+                        push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=True)
+                        return
+                    if not await self._take_pair(pair_held, machine_id, agent_slug, rel_path, frame.received,
+                                                 slot, give_back):
+                        await self._older_report(machine_id, agent_dir, agent_slug, rel_path, msg, sec)
+                        push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=True)
+                        return
+                    await self._keep_platform(road, machine_id, "deleted", keep.Room.DELETE, slot)
+                    done = await road.remove(machine_id, agent_dir, origin="live-delete", seen=seen)
+                    if done is landing.Removal.MOVED:
+                        # Saved since it was judged: a copy the machine never had.
+                        machine_push_lane.mark(machine_id, agent_slug, rel_path)
+                    return
+                if "content_b64" in msg and msg.get("hash") and \
                         not await asyncio.to_thread(_inline_matches, msg):
                     # The frame's hash becomes the merge base: an inline write
                     # applies only when it is the hash of the bytes it carries
@@ -505,177 +588,229 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
                     # is reported again at its next turn's end.
                     logger.warning("file_changed from %s: %s not applied, its bytes are not "
                                    "the ones its hash names", machine_id[:8], rel_path)
+                    push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=False)
                     return
-                # Pre-capture the to-be-removed/overwritten bytes. Size-gated, so a
-                # large file is never read on the apply path (None → not captured).
-                pre_bytes, pre_hash = await self._capture_pre_overwrite(
-                    agent_dir, rel_path,
-                )
-
-                if not await self._apply_file_changed_inner(
-                        agent_dir, msg, machine_id, agent_slug, action, slot=slot):
-                    # The write never landed (its pull failed, its path was
-                    # refused, the frame had no body): the platform is as it
-                    # was, so no base and no author are recorded, nothing is
-                    # captured or sent on, and the next merge compares both
-                    # copies, as a merge's own failed pull leaves them.
+                held, last = "", None
+                judged: tuple[int, ...] | str | None = None
+                verdict = winner.LANDS
+                if msg.get("hash"):
+                    # The platform copy this report is judged against, looked at
+                    # before its hash: the write lands over nothing written after.
+                    judged = await asyncio.to_thread(landing._copy_now, agent_slug, rel_path)
+                    held, last = await self._both_hold(machine_id, agent_slug, agent_dir, rel_path, slot)
+                    verdict = await self._write_lands(machine_id, agent_slug, rel_path, msg, held, last,
+                                                      judged, frame.received)
+                    if verdict not in (winner.LANDS, winner.CROSSED):
+                        # The machine holds the platform's copy or the one the two last held.
+                        push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=True)
+                        return
+                # The platform's copy is not the one the two last held: changed, made
+                # or deleted since (a delete there refused for this write).
+                moved = not winner.machine_delete_removes(held or None, last)
+                crossed = {**(reported_stat(msg) or {}), "hash": msg["hash"]} if verdict == winner.CROSSED else None
+                if moved and push.waits_for_compare(
+                        machine_id, agent_slug, rel_path, crossed=crossed,
+                        copy=(judged[0], judged[1]) if held and isinstance(judged, tuple) else None):
                     return
-
-                # Keep the versioned-sync state current under this same lock:
-                # so the next session-start merge sees no phantom conflict, deletes
-                # propagate to idle satellites (tombstone), and a genuine cross-user
-                # live overwrite captures the loser + notifies them.
-                if action == "delete":
-                    await run_db(
-                        file_tombstones_store.record, agent_slug, rel_path,
-                        time.time(), origin="live-delete",
-                    )
-                    if pre_bytes is not None:
-                        await run_db(
-                            recover_bin_store.capture, agent_slug, rel_path,
-                            pre_bytes, "deleted",
-                        )
-                    await run_db(
-                        sync_state_store.clear_one, machine_id, agent_slug, rel_path,
-                    )
-                    await run_db(file_author_store.clear, agent_slug, rel_path)
-                else:
-                    new_hash = msg.get("hash", "") or ""
+                if not await self._take_pair(pair_held, machine_id, agent_slug, rel_path, frame.received,
+                                             slot, give_back):
+                    await self._older_report(machine_id, agent_dir, agent_slug, rel_path, msg, sec)
+                    push.report_came(machine_id, agent_slug, rel_path, frame.received, ends=True)
+                    return
+                # Asked again under the pair's lock: the push it waited for may have
+                # been refused meanwhile, and the path lock kept the platform's copy.
+                if moved and push.waits_for_compare(machine_id, agent_slug, rel_path):
+                    return
+                writer = await landing.machines_person(machine_id, sec)
+                # The copy that is about to go is in the recover bin first.
+                if winner.overwrites_unseen(held, last):
                     # Clobber check: the platform copy changed since THIS machine's
                     # last-converged base → the satellite is overwriting an edit it
                     # never saw. The satellite wins (the live write applies), so the
-                    # platform's prior bytes are the loser → strict capture.
-                    base_row = await run_db(
-                        sync_state_store.get_one, machine_id, agent_slug, rel_path,
-                    )
-                    base_hash = base_row[0] if base_row else None
-                    if (pre_hash is not None and new_hash
-                            and new_hash != pre_hash and pre_hash != base_hash):
-                        author = await run_db(file_author_store.get, agent_slug, rel_path)
-                        cap_side, cap_reason, notify_user = core_file_sync._divergence_capture(
-                            rel_path, lambda _p: author, _uname, platform_wins=False,
-                        )
-                        if cap_side == "platform" and pre_bytes is not None:
-                            entry = await run_db(
-                                recover_bin_store.capture, agent_slug, rel_path,
-                                pre_bytes, cap_reason,
-                            )
-                            if entry is not None and notify_user:
-                                conflict_notify = (notify_user, entry["original_name"])
-                    # Advance base + author to the satellite's just-applied write.
-                    base_mtime = await asyncio.to_thread(self._mtime_of, agent_dir, rel_path)
-                    await run_db(
-                        sync_state_store.record_one, machine_id, agent_slug,
-                        rel_path, new_hash, base_mtime,
-                    )
-                    await run_db(file_author_store.record, agent_slug, rel_path, _uname)
+                    # platform's prior bytes are the loser.
+                    author = await run_db(file_author_store.get, agent_slug, rel_path)
+                    # The clocks put the write after a copy it never held: the machine
+                    # changed the file as that copy came, which is kept whoever saved it.
+                    loser = winner.loser_to_keep(author, writer, False, based=last is not None,
+                                                 personal=layout.is_personal(rel_path), missed_save=winner.REFUSED)
+                    from core.remote.sync import told
+                    copy = await self._keep_platform(
+                        road, machine_id, loser.reason, keep.Room.NONE if loser.free_only else keep.Room.EVICT,
+                        slot, notice=told.notice(told.REPLACED, loser.side, loser.notify, machine_id),
+                        based=loser.based)
+                    may_wait, writes_back = (await told.pairing(machine_id, agent_slug, rel_path)
+                                             if not copy.may_replace else (False, False))
+                    if may_wait:
+                        # The bin could not keep it: neither version replaces the other.
+                        logger.warning("file_changed from %s: %s/%s waits, the recover bin could not keep the "
+                                    "platform's copy (%s)", machine_id[:8], agent_slug, rel_path, copy.kept.value)
+                        told.wait(machine_id, agent_slug, rel_path, stat=reported_stat(msg),
+                                  people=(author or "", writer or ""), kept=copy.kept.value,
+                                  writes_back=writes_back, size=judged[0] if isinstance(judged, tuple) else 0,
+                                  free_only=loser.free_only)
+                        return
+
+                if not await self._land_write(road, agent_dir, msg, machine_id, writer, slot=slot,
+                                              replaces=judged):
+                    # The write never landed (its pull failed, its path was
+                    # refused, the frame had no body): the platform is as it
+                    # was, so nothing is recorded, kept or sent on, and the
+                    # next merge compares both copies, as a merge's own failed
+                    # pull leaves them.
+                    return
+                # Given back before the fan-out lock: the two are never held together.
+                await pair_held.aclose()
 
                 # Fan out the applied change to every OTHER satellite of this
                 # agent (isolation-filtered inside). The one store read a
                 # personal path needs runs on the DB lane, never here.
-                if action == "delete":
-                    await workspace_fanout.fan_out_delete(
-                        agent_slug, rel_path, exclude_machine_id=machine_id,
-                    )
-                elif workspace_fanout.fanout_targets(
+                if workspace_fanout.fanout_targets(
                     agent_slug, rel_path, exclude_machine_id=machine_id,
                     shared_only=await workspace_fanout.shared_only_of(agent_slug, rel_path),
                 ):
-                    # The fan-out lock is taken here (inside the path lock, so
-                    # fan-outs of this path keep apply order) and the push runs
-                    # after the release: the applied bytes for an inline write,
-                    # the file's path for a pulled one (push_file streams per
-                    # chunk, so memory stays O(chunk) even for a 1GB file).
+                    # The applied bytes for an inline write, the file's path for
+                    # a pulled one (push_file streams per chunk, so memory stays
+                    # O(chunk) even for a 1GB file).
+                    source: bytes | Path | None
                     if "content_b64" in msg:
-                        fanout_source = await asyncio.to_thread(
+                        source = await asyncio.to_thread(
                             base64.b64decode, msg.get("content_b64") or "")
                     else:
-                        fanout_source = await self._workspace_path_checked(agent_dir, rel_path)
-                    if fanout_source is not None:
-                        # The targets are marked in flight before the path
-                        # lock is released: a read there with no pull record
-                        # would otherwise pull the older bytes back first.
-                        fanout_marked = await workspace_fanout.mark_fan_out_targets(
-                            agent_slug, rel_path, exclude_machine_id=machine_id)
-                        fanout_lock = await remote_file_flow.acquire_fanout_lock(
-                            agent_slug, rel_path)
-                        await fanout_lock.acquire()
+                        source = await self._workspace_path_checked(agent_dir, rel_path)
+                    if source is not None:
+                        await road.fan_out(source, exclude_machine_id=machine_id)
         except Exception:
             logger.exception(
                 "_apply_file_changed: failed for %s/%s", agent_slug, rel_path,
             )
-            if fanout_lock is not None and fanout_lock.locked():
-                fanout_lock.release()
             return
 
-        if fanout_lock is not None:
-            try:
-                # The lock is taken only for a resolved source (above).
-                await workspace_fanout.fan_out_write(
-                    agent_slug, rel_path, cast("bytes | Path", fanout_source),
-                    exclude_machine_id=machine_id,
-                    marked=fanout_marked,
-                )
-            except Exception:
-                logger.exception(
-                    "_apply_file_changed: fan-out failed for %s/%s", agent_slug, rel_path,
-                )
-            finally:
-                fanout_lock.release()
 
-        if conflict_notify is not None:
-            # Notify after releasing the lock — it doesn't need it.
-            await self._notify_live_conflict(agent_slug, *conflict_notify)
+    async def _take_pair(self, pair_held: contextlib.AsyncExitStack, machine_id: str, agent_slug: str,
+                         rel_path: str, received: int, slot: "_FleetSlot", give_back) -> bool:
+        """The pair's lock for the landing of a report that was judged to land. A
+        push or a settling of the path that holds it is told to stop (a push whose
+        last frame has gone is waited for). A report that has to wait gives its
+        machine slot back for good, so the reports behind one push never hold every
+        slot, and the fleet's slot while it waits. False: a push landed meanwhile,
+        and the report is older than it."""
+        if push.pair_lock(machine_id, agent_slug, rel_path).locked():
+            push.stop_for_report(machine_id, agent_slug, rel_path)
+            give_back()
+        async with slot.released():
+            await pair_held.enter_async_context(push.pair(machine_id, agent_slug, rel_path, kind=push.APPLYING))
+        return not winner.report_is_older(received, landing.push_landed_at(machine_id, agent_slug, rel_path))
 
-        # Refresh any open dashboard workspace view — the live write/delete just
-        # changed the platform tree. Best-effort, outside the
-        # lock (it doesn't need it). Both actions notify: a write adds/updates the
-        # file, a delete makes it vanish from the refetched tree. NOT excluding the
-        # satellite's user — that user is the one watching the dashboard for the
-        # file to appear/disappear.
-        from services.notifications import notification_manager
-        await notification_manager.broadcast_file_updated(
-            agent_slug, rel_path, source="disk",
-        )
+    async def _both_hold(self, machine_id: str, agent_slug: str, agent_dir: Path, rel_path: str,
+                         slot: "_FleetSlot | None" = None) -> tuple[str, str | None]:
+        """The platform copy's hash (``""`` for none) and that of the copy the
+        machine and the platform last held in common. The fleet's slot is given
+        back for the hash: a large file is read for it."""
+        from core.remote import remote_file_cache
+        async with (slot.released() if slot is not None else contextlib.nullcontext()):
+            held = await asyncio.to_thread(remote_file_cache._platform_digest, agent_slug, rel_path,
+                                           agent_dir / rel_path)
+        return held, await landing.last_held(machine_id, agent_slug, rel_path)
 
-        # Knowledge-library projection (best-effort, post-lock): a write into
-        # a promoted source's knowledge/ updates every consumer mirror; an
-        # authorized RW mirror write flows back to its source. Both no-op in
-        # one SELECT when the agent has no library rows.
-        from services.knowledge import library_projector
-        if _lib_src is not None:
-            _parts = rel_path.split("/")
-            if len(_parts) >= 4:
-                spawn(library_projector.propagate_mirror_write(
-                    agent_slug, _lib_src, "/".join(_parts[3:]),
-                ), name="propagate_mirror_write", owner="satellite_file_transfer")
-        elif rel_path.startswith("knowledge/"):
-            spawn(library_projector.propagate_source_write(
-                agent_slug, rel_path[len("knowledge/"):],
-                deleted=(action == "delete"),
-            ), name="propagate_source_write", owner="satellite_file_transfer")
+    async def _write_lands(self, machine_id: str, agent_slug: str, rel_path: str, msg: dict,
+                           held: str, last: str | None, judged: tuple[int, ...] | str | None,
+                           received: int) -> str:
+        """What a reported write is to the platform's copy (``winner.live_write``), by
+        the time the report names and the copy's as it was judged (``judged``), or for
+        a deleted copy the delete's record (a hold is no delete). One that both sides
+        hold is recorded as that. One that is the copy the two last held says
+        nothing: a second session's scan or a start's listing can report it over a
+        save made since."""
+        named = reported_stat(msg)
+        deleted_at = None
+        if not held:
+            from storage.files import file_tombstones_store
+            from storage.pg import run_db
+            row = await run_db(file_tombstones_store.get, agent_slug, rel_path)
+            if row is not None and row["origin"] != file_tombstones_store.HOLD_ORIGIN:
+                deleted_at = row["deleted_at_mtime"]
+        verdict = winner.live_write(
+            msg["hash"], held or None, last, machine_mtime=named["mtime_ns"] / 1e9 if named else None,
+            platform_mtime=judged[1] / 1e9 if isinstance(judged, tuple) else 0.0,
+            deleted_at=deleted_at, clock_offset=self.get_clock_offset(machine_id),
+            removed_there=landing.removed_there(machine_id, agent_slug, rel_path))
+        if verdict == winner.IN_STEP:
+            await landing.note_in_step(machine_id, agent_slug, rel_path, msg["hash"], seen_at=received)
+        elif verdict == winner.ECHO:
+            logger.info("file_changed from %s: %s/%s is the copy the two last held, not applied over "
+                        "the platform's newer one", machine_id[:8], agent_slug, rel_path)
+        return verdict
 
-    async def _capture_pre_overwrite(
-        self, agent_dir, rel_path: str,
-    ) -> tuple[bytes | None, str | None]:
-        """Read + hash the current on-disk bytes of a workspace file BEFORE it is
-        overwritten, for conflict detection — but ONLY if it exists and is
-        ≤ ``CONFLICT_BACKUP_MAX_BYTES``. Returns ``(bytes, "sha256:<hex>")`` or
-        ``(None, None)``. Never reads a large file on the apply path. The read
-        opens beneath the agents root with no component followed: a link at
-        the name or on the way is refused, never read through.
-        """
-        def _read() -> tuple[bytes | None, str | None]:
-            agent = Path(agent_dir)
-            try:
-                data = safe_fs.read_bytes_beneath(
-                    agent.parent, f"{agent.name}/{rel_path}",
-                    max_size=CONFLICT_BACKUP_MAX_BYTES,
-                )
-            except OSError:
-                return (None, None)
-            return (data, "sha256:" + hashlib.sha256(data).hexdigest())
-        return await asyncio.to_thread(_read)
+    async def _keep_platform(self, road: landing.OnPath, machine_id: str, reason: str,
+                             room: keep.Room, slot: "_FleetSlot", *, notice: dict | None = None,
+                             based: bool | None = None) -> keep.Copy:
+        """The platform's copy a machine's write or delete is about to take away,
+        into the recover bin. Best effort: the machine's change goes on without
+        it, with a line in the log."""
+        async with slot.released():
+            copy = await keep.keep_platform_copy(road.agent_slug, road.rel_path, reason, room=room,
+                                                 held=road.kept, notice=notice, based=based)
+        if not copy.safe:
+            logger.warning("file_changed from %s: the platform's copy of %s/%s goes with none in the recover "
+                           "bin (%s)", machine_id[:8], road.agent_slug, road.rel_path, copy.kept.value)
+        return copy
+
+    async def _delete_lands(self, machine_id: str, agent_dir: Path, agent_slug: str, rel_path: str,
+                            received: int, slot: "_FleetSlot | None" = None,
+                            ) -> tuple[bool, os.stat_result | None]:
+        """Whether a reported delete removes the platform's copy: it is the one
+        the machine last held, or none is there. A copy the machine never had
+        stands, and goes to the machine again. What is no regular file is not the
+        file the machine removed, and stands too. With it, that copy as it was
+        judged."""
+        from core.remote import machine_push_lane
+        if winner.report_is_older(received, landing.push_landed_at(machine_id, agent_slug, rel_path)):
+            return False, None
+        agent = Path(agent_dir)
+        try:
+            seen = await asyncio.to_thread(safe_fs.lstat_beneath, agent.parent, f"{agent.name}/{rel_path}")
+        except FileNotFoundError:
+            return True, None
+        except OSError as e:
+            logger.info("file_changed from %s: the delete of %s/%s is not applied: %s",
+                        machine_id[:8], agent_slug, rel_path, e)
+            return False, None
+        if not stat.S_ISREG(seen.st_mode):
+            logger.info("file_changed from %s: the delete of %s/%s is not applied, no regular file is "
+                        "there", machine_id[:8], agent_slug, rel_path)
+            return False, None
+        held, last = await self._both_hold(machine_id, agent_slug, agent_dir, rel_path, slot)
+        if winner.machine_delete_removes(held or None, last):
+            return True, seen
+        logger.info("file_changed from %s: the delete of %s/%s is not applied, the platform's copy is "
+                    "one the machine never had and goes there again", machine_id[:8], agent_slug, rel_path)
+        machine_push_lane.mark(machine_id, agent_slug, rel_path)
+        return False, None
+
+    async def _older_report(self, machine_id: str, agent_dir: Path, agent_slug: str, rel_path: str,
+                            msg: dict, sec=None) -> None:
+        """A report made before the machine was given the platform's copy: the
+        machine holds that copy, so nothing is applied. The bytes of a write that
+        are neither copy were replaced on the machine by the push, and the frame
+        may be the only place left that has them: they go to the recover bin,
+        without making room there (one frame, up to each report of a reconnect),
+        and their reader is told, as of any copy that loses."""
+        logger.info("file_changed from %s: the report of %s/%s was made before the platform's copy "
+                    "landed there, not applied", machine_id[:8], agent_slug, rel_path)
+        if "content_b64" not in msg or not await asyncio.to_thread(_inline_matches, msg):
+            return
+        held, last = await self._both_hold(machine_id, agent_slug, agent_dir, rel_path)
+        if msg["hash"] in (held, last):
+            return
+        from core.remote.sync import told
+        content = await asyncio.to_thread(base64.b64decode, msg.get("content_b64") or "")
+        writer = await landing.machines_person(machine_id, sec)
+        copy = await keep.keep_bytes(agent_slug, rel_path, content, "conflict",
+                                     notice=told.notice(told.REPLACED, "satellite", writer, machine_id),
+                                     based=last is not None)
+        if not copy.safe:
+            logger.warning("file_changed from %s: the bytes of %s/%s it reported did not reach the recover "
+                           "bin (%s)", machine_id[:8], agent_slug, rel_path, copy.kept.value)
 
     async def _workspace_path_checked(self, agent_dir, rel_path: str) -> Path | None:
         """The named path of a workspace file (post-apply) for streaming
@@ -694,13 +829,12 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
 
     async def _delete_recorded(self, machine_id: str, agent_dir, agent_slug: str,
                                rel_path: str) -> bool:
-        """Whether a reported delete repeats one the platform recorded: no
-        name at the path (a folder gone with it counts), a live record that
-        is not a hold, and no base of this machine for the path (its own
-        first report, the platform's delete or a merge cleared it). A file
-        that came back is held, and a machine that held a copy the platform
-        knew has a base: each is a delete of its own."""
-        from storage.files import file_tombstones_store, sync_state_store
+        """Whether a reported delete is of a file the platform has no more, with a
+        delete or a hold of it recorded (a folder gone with it counts): the record
+        stands as it is, and the machine holds nothing of the path. The others were
+        told when it was made. A file that came back is there, and its delete is one
+        of its own."""
+        from storage.files import file_tombstones_store
         from storage.pg import run_db
         agent = Path(agent_dir)
         name = await asyncio.to_thread(
@@ -708,76 +842,46 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
         if name.kind != "missing":
             return False
         row = await run_db(file_tombstones_store.get, agent_slug, rel_path)
-        if row is None or row["origin"] == file_tombstones_store.HOLD_ORIGIN:
+        if row is None:
             return False
-        return await run_db(sync_state_store.get_one, machine_id, agent_slug, rel_path) is None
+        await landing.clear_base(machine_id, agent_slug, rel_path)
+        landing.note_removed_there(machine_id, agent_slug, rel_path, row["deleted_at_mtime"])
+        return True
 
-    def _mtime_of(self, agent_dir, rel_path: str) -> float:
-        """Current mtime of a platform file (epoch seconds), or 0.0 — used to stamp
-        the merge base after a live write-back."""
-        try:
-            return (Path(agent_dir) / rel_path).stat().st_mtime
-        except OSError:
-            return 0.0
-
-    async def _notify_live_conflict(
-        self, agent_slug: str, loser_slug: str, filename: str,
-    ) -> None:
-        """Notify a user whose edit just lost a live conflict — their version
-        is in the workspace Recover bin (no download link; the dashboard
-        deep-links to the Recover button). Best-effort — never raises."""
-        try:
-            from core.remote.file_sync import replaced_notice
-            from services.notifications import notification_manager
-            from storage import database
-            from storage.pg import run_db
-            loser_sub = await run_db(database.get_user_sub_by_username, loser_slug)
-            if not loser_sub:
-                return  # prior writer no longer maps to a user → nobody to notify
-            title, body = replaced_notice([filename])
-            await notification_manager.fire_notification(
-                title=title, body=body,
-                severity="info", scope="user", target=loser_sub,
-                source="file_conflict", agent_slug=agent_slug,
-            )
-        except Exception:
-            logger.exception(
-                "live conflict notify failed for %s/%s", agent_slug, filename,
-            )
-
-    async def _apply_file_changed_inner(
-        self, agent_dir, msg: dict, machine_id: str, agent_slug: str, action: str,
-        *, slot: "_FleetSlot | None" = None,
-    ) -> bool:
-        """Inner half of _apply_file_changed (lock already held if applicable).
+    async def _land_write(self, road: landing.OnPath, agent_dir, msg: dict, machine_id: str,
+                          writer: str, *, slot: "_FleetSlot | None" = None,
+                          replaces: tuple[int, ...] | str | None = None) -> bool:
+        """The bytes of a reported write onto the platform, with what follows them.
         ``slot``: the caller's fleet slot, given back while a large file is
-        pulled from the machine. False when a write did not land: a pull that
-        failed, a path refused, a frame with no body. Each says so in the log."""
+        pulled from the machine. ``replaces``: the platform copy the report was
+        judged against. False when they did not land: a pull that failed, a path
+        refused, a frame with no body or no stat, a platform copy written since.
+        Each says so in the log."""
         from core.remote import file_sync as core_file_sync
-
-        if action == "delete":
-            await asyncio.to_thread(
-                core_file_sync.apply_incoming_file,
-                agent_dir, msg["path"], "delete", None,
-            )
-            return True
 
         # Routing: an inline write carries the content key (possibly "" — a
         # ZERO-BYTE file is a real write, not an absence); a large-file
         # notification carries no content key but a size, and is pulled.
+        # The machine's own size and time of the copy it wrote, which every
+        # write report names: the next push there expects them.
+        named = reported_stat(msg)
+        if named is None:
+            logger.warning("file_changed from %s: a write of %s names no size and time, not applied",
+                           machine_id[:8], msg.get("path"))
+            return False
         if "content_b64" in msg:
-            await asyncio.to_thread(
-                core_file_sync.apply_incoming_file,
-                agent_dir, msg["path"], "write", msg.get("content_b64") or "",
-            )
-            return True
+            if await road.write(machine_id, agent_dir, msg.get("content_b64") or "",
+                                msg.get("hash") or "", writer=writer, replaces=replaces, stat=named):
+                return True
+            logger.info("file_changed from %s: %s not applied, the platform copy was saved since",
+                        machine_id[:8], msg.get("path"))
+            return False
 
         if msg.get("size", 0) > 0:
             # Large file — stream the body straight to disk (chunked pull),
             # never holding the whole file in memory, at the named path,
             # never resolved: the pull opens it by components and refuses a
             # link at any one.
-            from services.path_policy_v2 import PathRef
             if not core_file_sync.is_canonical_rel_path(msg["path"]):
                 logger.warning(
                     "file_changed pull traversal blocked: %s", msg["path"],
@@ -785,12 +889,12 @@ class SatelliteFileTransferMixin(SatelliteFileVerbsMixin):
                 return False
             dest = path_confinement.join_under(agent_dir, msg["path"])
             async with (slot.released() if slot is not None else contextlib.nullcontext()):
-                ok = await self.pull_file_to_path(
-                    machine_id,
-                    PathRef("agent_tree", msg["path"]),
-                    dest,
-                    agent_slug=agent_slug,
-                )
+                # The copy the report names is the one the next push there
+                # expects: the machine is asked nothing before the pull. The
+                # applier hands the bytes on itself, from the path it checks.
+                ok = await road.pull(self, machine_id, dest, writer=writer,
+                                     listed_hash=msg.get("hash"), stat=named, replaces=replaces,
+                                     fans_out=False)
             if not ok:
                 logger.warning(
                     "file_changed pull failed for %s", msg.get("path"),

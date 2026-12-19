@@ -454,7 +454,7 @@ class TestValidators:
         # Outbound user-tied route: whoever answers acts as the user.
         outbound = _make_route(agent, "outbound", identity_mode="user", identity_user_sub=member)
         listed = {r["id"]: r for r in client.get("/v1/admin/phone/routes").json()["routes"]}
-        assert any("whoever answers" in w for w in listed[outbound["id"]]["warnings"])
+        assert any("Whoever answers acts as that user" in w for w in listed[outbound["id"]]["warnings"])
         # A tied user that lost the agent: advisory, not a broken row.
         with get_conn() as conn:
             conn.execute("DELETE FROM user_agents WHERE sub = %s", (member,))

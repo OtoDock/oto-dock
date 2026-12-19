@@ -17,7 +17,8 @@ import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recha
 import { tooltipProps, useChartColors } from '../../components/usage/chartColors'
 import Button from '../../components/ui/Button'
 import { Input } from '../../components/ui/Field'
-import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
+import { CARD } from '../../components/ui/classes'
+import { RoleChip } from '../../components/ui/SettingsControls'
 
 // ---------------------------------------------------------------------------
 // Stat card
@@ -685,7 +686,7 @@ export default function UsagePage() {
                   <div className="font-medium text-primary text-sm">{u.name}</div>
                   <div className="text-xs text-tertiary">{u.email}</div>
                 </div>
-                <span className={`${BADGE_BASE} ${BADGE_TONE.neutral} capitalize`}>{u.role}</span>
+                <RoleChip className="capitalize">{u.role}</RoleChip>
               </div>
               <div className="flex justify-between text-sm">
                 <span className="text-secondary">Platform API: <strong className="text-primary">${(u.platform_cost ?? 0).toFixed(2)}</strong></span>
@@ -803,7 +804,7 @@ export default function UsagePage() {
         </div>
       )}
 
-      {/* Judge spend per check (CHECKS.md "Spend"): the judge runs a check started. */}
+      {/* Judge spend per check: the judge runs a check started. */}
       {(overview.checks?.length ?? 0) > 0 && (
         <div className={`${CARD} overflow-hidden`} data-testid="usage-checks">
           <div className="px-4 py-3 border-b border-subtle">

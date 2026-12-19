@@ -31,6 +31,7 @@ from pathlib import Path
 import config
 from core import layout
 from services.infra import safe_fs
+from storage.files import folder_limits
 from storage.pg import get_conn
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ def user_scope_key(agent_slug: str, username: str) -> str:
 def shared_scope_dirs(agent_slug: str) -> list[Path]:
     """The directories the shared bucket spans (one project ID covers all):
     the three workspace roots plus the shared apps' release copies and
-    databases (APPS.md: both live outside the workspace)."""
+    databases (both live outside the workspace)."""
     base = config.get_agent_dir(agent_slug)
     return [base / layout.WORKSPACE, base / layout.KNOWLEDGE, base / layout.CONFIG,
             base / "app-releases" / "shared", base / "app-data" / "shared"]
@@ -178,41 +179,13 @@ def iter_scopes() -> list[QuotaScope]:
 # Limits (single source of truth = the quota_* platform settings)
 # ---------------------------------------------------------------------------
 
-def _setting_mb(key: str, default_mb: int) -> int:
-    """A quota platform setting in MB. Unset → default; ``0`` → unlimited."""
-    from storage import database
-    raw = database.get_platform_setting(key)
-    if raw == "":
-        return default_mb
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return default_mb
-
-
-def _setting_inodes(key: str, default_inodes: int) -> int:
-    from storage import database
-    raw = database.get_platform_setting(key)
-    if raw == "":
-        return default_inodes
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return default_inodes
-
-
 def limits_for(scope_type: str) -> tuple[int, int]:
     """``(limit_bytes, inode_limit)`` for a scope type. ``0`` means unlimited."""
     if scope_type == "shared":
-        mb = _setting_mb("quota_shared_folder_mb", config.QUOTA_SHARED_FOLDER_MB_DEFAULT)
-        inodes = _setting_inodes("quota_shared_folder_inodes", config.QUOTA_SHARED_FOLDER_INODES_DEFAULT)
-    elif scope_type == "external":
-        mb = _setting_mb("quota_external_folder_mb", config.QUOTA_EXTERNAL_FOLDER_MB_DEFAULT)
-        inodes = _setting_inodes("quota_user_folder_inodes", config.QUOTA_USER_FOLDER_INODES_DEFAULT)
-    else:
-        mb = _setting_mb("quota_user_folder_mb", config.QUOTA_USER_FOLDER_MB_DEFAULT)
-        inodes = _setting_inodes("quota_user_folder_inodes", config.QUOTA_USER_FOLDER_INODES_DEFAULT)
-    return (mb * 1024 * 1024, inodes)
+        return folder_limits.shared_folder()
+    if scope_type == "external":
+        return folder_limits.external_folder()
+    return folder_limits.user_folder()
 
 
 # ---------------------------------------------------------------------------

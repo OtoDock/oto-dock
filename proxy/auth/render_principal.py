@@ -1,4 +1,4 @@
-"""The render principal (APPS.md "Deploy pipeline", "Security model").
+"""The render principal.
 
 The platform's own headless render (file-tools' ``/render``) loads an app
 through the real dashboard page, so it needs to be somebody: a cookie
@@ -68,13 +68,16 @@ def synthetic_sub(app_id: str) -> str:
     return f"{SUB_PREFIX}{app_id}"
 
 
-def mint(app_id: str, sub: str, agent: str) -> tuple[str, str]:
+def mint(app_id: str, sub: str, agent: str, *, person: bool = False) -> tuple[str, str]:
     """A live render token for ``app_id`` as ``sub``; returns (token, jti).
-    The caller releases the jti when its render ends."""
+    ``person`` draws it as that person (decision 56): the app judges their
+    own access. The caller releases the jti when its render ends."""
     now = int(time.time())
     jti = secrets.token_urlsafe(16)
     payload = {"purpose": PURPOSE, "sub": sub, "app": app_id, "agent": agent,
                "jti": jti, "iat": now, "exp": now + TTL_S}
+    if person:
+        payload["person"] = True
     _live[jti] = (app_id, float(now + TTL_S))
     _sweep(now)
     return tokens.mint(tokens.RENDER, payload), jti
@@ -137,9 +140,9 @@ async def principal_from_cookie(request, token: str):
     condition ``middleware.render_confinement`` judges on, so a principal
     from this cookie never skips the allowlist (a junk bearer next to it
     used to)."""
-    from auth.providers import UserContext, _load_user
+    from auth.providers import UserContext, _load_user, session_cookie_name
     from storage.pg import run_db
-    if request.headers.get("authorization") or request.cookies.get("session"):
+    if request.headers.get("authorization") or request.cookies.get(session_cookie_name()):
         return None
     if not direct_peer(request):
         logger.info("Render cookie refused: not a direct peer (%s)", request.url.path)
@@ -165,5 +168,5 @@ async def principal_from_cookie(request, token: str):
         sub=user["sub"], email=user["email"], name=user["name"], role=user["role"],
         agents=list(agent_roles.keys()), display_name=user.get("display_name", ""),
         agent_roles=agent_roles, auth_provider="render", is_owner=bool(user.get("is_owner")),
-        render_app=app_id, render_jti=jti,
+        render_app=app_id, render_jti=jti, render_person=claims.get("person") is True,
     )

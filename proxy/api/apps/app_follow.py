@@ -33,15 +33,19 @@ def _row(app_id: str, u: UserContext) -> dict:
 async def take_release(app_id: str, req: TakeRequest | None = None,
                        user: UserContext | None = Depends(get_current_user)):
     """``update``: the source's live release onto this app, held for
-    approval here; ``merge``: unpacked beside this app's files for the agent."""
+    approval here; ``merge``: unpacked beside this app's files for the agent;
+    ``replace`` (a community catalog app's): the catalog's version over this
+    app's own changes, held for approval."""
     u = require_human(user)
     row = await asyncio.to_thread(_row, app_id, u)
     mode = (req.mode if req else app_follow.MODE_UPDATE) or app_follow.MODE_UPDATE
     if mode not in app_follow.MODES:
-        raise HTTPException(status_code=400, detail="The mode is update or merge.")
+        raise HTTPException(status_code=400, detail="The mode is update, merge or replace.")
     try:
         if mode == app_follow.MODE_MERGE:
             out = await app_follow.stage_merge(row, u)
+        elif mode == app_follow.MODE_REPLACE:
+            out = await app_follow.replace(row, u)
         else:
             out = await app_follow.take(row, u)
     except app_follow.FollowRefused as exc:

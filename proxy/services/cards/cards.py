@@ -49,7 +49,7 @@ def person_present(session_id: str, chat: dict[str, Any]) -> bool:
     kind = session_kind.of(session_state.get_session_client_type(session_id))
     if kind is not None:
         return kind.attended
-    return session_kind.of_chat(chat).attended
+    return session_kind.of_chat(chat).attended or visibility.runs_as_chat(chat)
 
 
 def may_open(u, chat: dict[str, Any]) -> bool:
@@ -127,12 +127,23 @@ async def draw(*, chat_id: str, session_id: str, agent: str, person_sub: str,
         problems = catalog.validate_params(action, params)
         if problems:
             raise CardRefused(400, catalog.sentence("The parameters do not fit the action: " + "; ".join(problems)))
-        if len(json.dumps(params).encode("utf-8")) > db_cards.MAX_PARAMS_BYTES:
-            raise CardRefused(400, f"The parameters are larger than {db_cards.MAX_PARAMS_BYTES // 1024} KB.")
+        if action.settle is not None:
+            params = await action.settle(params, u)
+        too_large = (action.params_fit(params) if action.params_fit is not None
+                     else (f"The parameters are larger than {db_cards.MAX_PARAMS_BYTES // 1024} KB."
+                           if len(json.dumps(params).encode("utf-8")) > db_cards.MAX_PARAMS_BYTES else ""))
+        if too_large:
+            raise CardRefused(400, too_large)
         refusal = await action.check(params, u)
         if refusal:
             raise CardRefused(409, catalog.sentence(refusal))
+        if action.open_cap and await asyncio.to_thread(
+                db_cards.open_cards_of_action, chat_id, session_id, _since(), action.name) >= action.open_cap:
+            raise CardRefused(409, TOO_MANY_OPEN)
         words = await action.words(params, u)
+        if action.whole_words and (len(" ".join(words["title"].split())) > db_cards.MAX_TITLE
+                                   or len(words.get("text") or "") > db_cards.MAX_TEXT):
+            raise CardRefused(400, st.TOO_LARGE)
         title = title or words["title"]
         if words.get("text"):
             text_parts.append(words["text"])
@@ -148,7 +159,9 @@ async def draw(*, chat_id: str, session_id: str, agent: str, person_sub: str,
             note = own_text[:db_cards.MAX_NOTE]
     else:
         title = own_title or "A question from the agent"
-        text_parts = [own_text] if own_text else []
+        # The dashboard keeps a text's line breaks; the agent's own text is
+        # one paragraph, as it was drawn before the server's words had lines.
+        text_parts = [" ".join(own_text.split())] if own_text else []
     since = _since()
     if await asyncio.to_thread(db_cards.open_cards_in_chat, chat_id, session_id, since) >= db_cards.MAX_OPEN_PER_CHAT:
         raise CardRefused(409, TOO_MANY_OPEN)
@@ -240,10 +253,23 @@ def _name_of(sub: str, names: dict[str, str]) -> str:
     return names[sub]
 
 
-def state(card: dict[str, Any], viewer_sub: str | None = None) -> dict[str, Any]:
+def _detail_of(card: dict[str, Any]) -> dict[str, Any] | None:
+    """The stored text the card's ``do`` action shows before a press (a
+    check's document and script), or None."""
+    for b in card["buttons"]:
+        if b.get("kind") == st.BUTTON_DO:
+            action = catalog.get(str(b.get("action") or ""))
+            if action is not None and action.detail is not None:
+                return action.detail(dict(b.get("params") or {}))
+    return None
+
+
+def state(card: dict[str, Any], viewer_sub: str | None = None, *, with_detail: bool = False) -> dict[str, Any]:
     """The card as ``viewer_sub`` reads it: the words, the buttons, the
     clicks so far (who pressed, and whether it was the reader), the outcome
-    (a running job's live progress folded in) and whether it expired."""
+    (a running job's live progress folded in) and whether it expired.
+    ``with_detail``: a signed-in reader who may press also reads the stored
+    text the action shows before a press; a session's token never does."""
     outcome = card.get("outcome")
     if isinstance(outcome, dict) and outcome.get("status") == st.OUTCOME_RUNNING and outcome.get("job_id"):
         action = _action_of_click(card)
@@ -265,6 +291,7 @@ def state(card: dict[str, Any], viewer_sub: str | None = None) -> dict[str, Any]
         # An answered card keeps reading as answered: it no longer takes a
         # click, whatever happened to the chat's session since.
         "expired": None if card.get("resolved_at") else expiry(card),
+        **({"detail": detail} if with_detail and (detail := _detail_of(card)) is not None else {}),
     }
 
 

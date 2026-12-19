@@ -4,6 +4,8 @@ List/create/delete users, set their agents / role / local-only flag, and
 admin password resets. Attaches to the shared core-auth router."""
 
 import asyncio
+import hashlib
+import json
 import logging
 from typing import cast
 
@@ -14,7 +16,7 @@ import config
 from api.auth._common import _build_user_response
 from api.auth._router import router
 from auth import roles as _roles, tokens
-from auth.license import check_seat_limit
+from auth.license import check_seat_limit, seat_limit_refusal
 from auth.password import (
     HashBusy,
     check_password_strength_async,
@@ -22,7 +24,7 @@ from auth.password import (
     hash_password_async,
 )
 from auth.providers import UserContext, get_current_user, mask_email, require_admin
-from services.agents import offboarding, offboarding_sessions
+from services.agents import offboarding
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.identity import credential_store
@@ -72,7 +74,9 @@ class CreateUserRequest(BaseModel):
 
 
 class ResetPasswordAdminRequest(BaseModel):
-    pass  # no body needed
+    # "Also sign them out of every browser and app": absent (no body, a
+    # dashboard from before) is no.
+    sign_out: bool = False
 
 
 class SetLocalOnlyRequest(BaseModel):
@@ -96,8 +100,13 @@ async def admin_list_users(user: UserContext | None = Depends(get_current_user))
         u["invite_pending"] = (
             (u.get("auth_provider") or "").startswith("local") and not _ph
         )
-        for k in ("totp_secret_enc", "totp_recovery_enc", "totp_last_step"):
+        for k in ("totp_secret_enc", "totp_recovery_enc", "totp_last_step",
+                  "sign_in_floor_at", "sign_in_floor_keep"):
             u.pop(k, None)
+        # A hosted install says who holds no seat on its plan.
+        locked = u.pop("seat_locked_at", None)
+        if config.OTODOCK_CLOUD:
+            u["seat_locked"] = bool(locked)
     return {"users": users}
 
 
@@ -141,7 +150,7 @@ async def admin_set_user_agents(
     # Validate role values (editor added alongside manager/viewer).
     for a, r in roles.items():
         if r not in _roles.AGENT_ROLES:
-            raise HTTPException(status_code=400, detail=f"Invalid agent_role '{r}' for {a}")
+            raise HTTPException(status_code=400, detail=f"The role {r} for {a} does not exist.")
 
     # A Shared-only agent takes the editor tier: no new or changed row below
     # it there (a row an older install holds passes while unchanged).
@@ -177,8 +186,8 @@ async def admin_set_user_agents(
         platform_after=change.platform_role,
     )
 
-    # The member's template-seeded apps stop and hide with the membership
-    # (COMMUNITY-AGENTS-REGISTRY.md); a re-attach brings them back.
+    # The member's template-seeded apps stop and hide with the membership;
+    # a re-attach brings them back.
     for agent_slug in removed_agents:
         try:
             from services.community import template_app_seeder
@@ -234,7 +243,7 @@ async def admin_add_user_agent(
     if not agent_exists:
         raise HTTPException(status_code=404, detail="Agent not found")
     if req.role not in _roles.AGENT_ROLES:
-        raise HTTPException(status_code=400, detail=f"Invalid agent_role '{req.role}'")
+        raise HTTPException(status_code=400, detail=f"The role {req.role} does not exist.")
     if not _roles.is_admin(target["role"]) and admin_only:
         raise HTTPException(
             status_code=403, detail=f"Agent '{agent}' requires admin role"
@@ -300,6 +309,84 @@ async def admin_update_role(
     return {"status": "updated", "role": req.role}
 
 
+# The admins' notice of two accounts with one email: a hash of what they were
+# last told of, and the single sign-on accounts whose provider's email was
+# kept back ({sub: that email}).
+EMAIL_PAIRS_TOLD = "email_pairs_told"
+EMAIL_KEPT_BACK = "email_kept_back"
+EMAIL_PAIRS_TITLE = "Two accounts share an email"
+_email_notice_lock = asyncio.Lock()
+
+
+def _kept_back() -> dict[str, str]:
+    try:
+        kept = json.loads(task_store.get_platform_setting(EMAIL_KEPT_BACK) or "{}")
+    except ValueError:
+        return {}
+    return kept if isinstance(kept, dict) else {}
+
+
+def _email_notice() -> tuple[str, str]:
+    """The notice's text and a mark of what it tells of: every email two
+    accounts share, and every single sign-on account whose provider's email
+    another account still uses (the entries that no longer hold are
+    dropped). A changed name changes the text alone."""
+    parts = []
+    shared = task_store.shared_emails()
+    if shared:
+        parts.append(
+            f"These emails are used by more than one account: {', '.join(shared)}. "
+            "Check them in Admin, Users.")
+    kept = _kept_back()
+    holding = {}
+    for sub, email in sorted(kept.items()):
+        person = task_store.get_user(sub)
+        if (not person or (person.get("email") or "").lower() == email.lower()
+                or not task_store.email_taken_by_other(email, sub)):
+            continue
+        holding[sub] = email
+        name = person.get("display_name") or person.get("name") or person.get("username") or sub
+        parts.append(f"{name}'s identity provider now sends the email {email}, which "
+                     f"another account here uses. {name} still signs in with the email "
+                     "they had.")
+    if holding != kept:
+        task_store.set_platform_setting(EMAIL_KEPT_BACK, json.dumps(holding) if holding else "")
+    told_of = json.dumps([shared, sorted(holding.items())]) if parts else ""
+    return "\n\n".join(parts), hashlib.sha256(told_of.encode()).hexdigest() if told_of else ""
+
+
+async def tell_admins_of_email_pairs() -> str | None:
+    """At a start (``startup_jobs._boot_continue``) and when a single sign-on
+    account's email is kept back: every admin is told of the emails two
+    accounts share, once, and again when that changes. None when nothing is
+    new to tell."""
+    async with _email_notice_lock:
+        body, mark = await asyncio.to_thread(_email_notice)
+        told = await asyncio.to_thread(task_store.get_platform_setting, EMAIL_PAIRS_TOLD) or ""
+        if mark == told:
+            return None
+        if body:
+            from services.notifications import notification_manager
+            await notification_manager.fire_notification(
+                title=EMAIL_PAIRS_TITLE, body=body, severity="warning", scope="admin",
+                source="platform", source_id="accounts/shared-email",
+            )
+        await asyncio.to_thread(task_store.set_platform_setting, EMAIL_PAIRS_TOLD, mark)
+        return "the admins told of accounts that share an email" if body else None
+
+
+async def email_kept_back(sub: str, email: str) -> None:
+    """A single sign-on account keeps the email it had, since another
+    account uses the one its provider now sends: the admins are told."""
+    def _keep() -> None:
+        kept = _kept_back()
+        kept[sub] = email
+        task_store.set_platform_setting(EMAIL_KEPT_BACK, json.dumps(kept))
+    async with _email_notice_lock:
+        await asyncio.to_thread(_keep)
+    await tell_admins_of_email_pairs()
+
+
 async def apply_platform_role_change(sub: str, person: dict, new_role: str,
                                      rows_before: dict, actor_sub: str) -> None:
     """What a platform role change means once the users row carries it, for
@@ -315,7 +402,7 @@ async def apply_platform_role_change(sub: str, person: dict, new_role: str,
     subscribers."""
     before = cast("str", person.get("role"))
     if _roles.PLATFORM_RANK.get(new_role, -1) < _roles.PLATFORM_RANK.get(before, -1):
-        from api.auth.identity import end_every_sign_in
+        from api.auth.sign_ins import end_every_sign_in
         await end_every_sign_in(sub, person.get("username") or "", "platform_role_lowered")
     if _roles.is_admin(new_role) != _roles.is_admin(before):
         from services.notifications.notification_manager import invalidate_audience
@@ -396,8 +483,8 @@ async def admin_delete_user(
         admin_count = await asyncio.to_thread(task_store.count_admins)
         if admin_count <= 1:
             raise HTTPException(status_code=400, detail="Cannot delete the last admin")
-    # The user's personal app servers stop BEFORE the rows cascade away
-    # (APPS.md "Lifecycle"), and their release copies and databases go
+    # The user's personal app servers stop BEFORE the rows cascade away,
+    # and their release copies and databases go
     # with the rows.
     try:
         from services.apps import app_lifecycle
@@ -527,6 +614,10 @@ async def admin_delete_user(
         sub, offboarding.losses(cast("dict", target)["role"], rows_before, None, {}, all_agents),
         u.sub, deleted=True, person=target, platform_before=cast("dict", target)["role"],
     )
+    # After the removal's last write: the next person in the rule's order
+    # takes the seat it freed (a hosted install).
+    from api.auth import seat_lock
+    await seat_lock.after_removal()
     return {"status": "deleted"}
 
 
@@ -549,17 +640,13 @@ async def admin_create_user(
     if req.role not in _roles.PLATFORM_ROLES:
         raise HTTPException(status_code=400, detail=f"Invalid role: {req.role}")
 
-    # Seat-limit check (deployment-aware; two-stage grace on self-host expiry).
+    # The seat limit (deployment-aware; a self-hosted licence past its end blocks new users).
     allowed, current, max_users = await asyncio.to_thread(check_seat_limit)
     if not allowed:
-        raise HTTPException(
-            status_code=402,
-            detail=f"User limit reached ({current}/{max_users}). The license in Setup, OtoDock sets the limit.",
-        )
+        raise HTTPException(status_code=402, detail=seat_limit_refusal(current, max_users))
 
     # Check email uniqueness
-    existing = await asyncio.to_thread(task_store.get_user_by_email, req.email.strip().lower())
-    if existing:
+    if await asyncio.to_thread(task_store.users_with_email, req.email.strip().lower()):
         raise HTTPException(status_code=409, detail="A user with this email already exists")
 
     temp_password = None
@@ -579,22 +666,25 @@ async def admin_create_user(
         # leave an inert account behind.
         from services.notifications.smtp import is_smtp_configured
         if not await asyncio.to_thread(is_smtp_configured):
-            raise HTTPException(status_code=400, detail="SMTP not configured — cannot send invite")
+            raise HTTPException(status_code=400, detail="No mail server is set up, so the invite cannot be sent. Set one up in Setup, Security, under SMTP Email.")
         if not config.DASHBOARD_PUBLIC_URL:
             raise HTTPException(
                 status_code=400,
-                detail="DASHBOARD_PUBLIC_URL is not set — an emailed invite link would not resolve",
+                detail="The invite link needs this install's public address. Set DASHBOARD_PUBLIC_URL first.",
             )
 
-    sub = await asyncio.to_thread(
-        task_store.create_local_user,
-        req.email.strip().lower(),
-        req.display_name.strip(),
-        req.display_name.strip(),
-        req.role,
-        password_hash_val,
-        must_change_password=must_change,
-    )
+    try:
+        sub = await asyncio.to_thread(
+            task_store.create_local_user,
+            req.email.strip().lower(),
+            req.display_name.strip(),
+            req.display_name.strip(),
+            req.role,
+            password_hash_val,
+            must_change_password=must_change,
+        )
+    except task_store.EmailInUse as exc:
+        raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
 
     # Auto-attach the new user to every agent whose admin enabled
     # the default-for-new-users toggle. Idempotent — repeat invocations
@@ -633,10 +723,18 @@ async def admin_create_user(
 @router.post("/v1/admin/users/{sub}/reset-password")
 async def admin_reset_password(
     sub: str,
+    req: ResetPasswordAdminRequest | None = None,
     user: UserContext | None = Depends(get_current_user),
 ):
-    """Reset a local user's password. Admin only. Returns temp password."""
+    """Reset a local user's password. Admin only. Returns temp password.
+    Ends nothing by itself: every browser of the person meets the forced
+    change. With ``sign_out`` every sign-in of theirs ends too."""
     u = require_admin(user)
+    sign_out = req is not None and req.sign_out
+    if sign_out:
+        # It ends sign-ins: an admin signed in to the dashboard in this browser.
+        from api.auth.sign_ins import _signed_in
+        _signed_in(u)
     target = await asyncio.to_thread(task_store.get_user, sub)
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
@@ -653,15 +751,22 @@ async def admin_reset_password(
 
     temp = generate_temp_password()
     pw_hash = await _hash_or_503(temp)
+    if sign_out:
+        # Before the password is set: a write that failed changes nothing,
+        # and the admin presses Reset again.
+        from api.auth.sign_ins import NOT_SAVED_PASSWORD_ADMIN, end_other_sign_ins
+        try:
+            await end_other_sign_ins(sub, "")
+        except Exception as exc:
+            logger.exception("Signing a person out at a reset was not saved")
+            raise HTTPException(status_code=503, detail=NOT_SAVED_PASSWORD_ADMIN) from exc
     await asyncio.to_thread(task_store.set_user_password, sub, pw_hash)
     await asyncio.to_thread(task_store.update_user_auth_fields, sub, must_change_password=True)
-    # The write moved the token epoch: no cached pass may outlive it.
+    # The forced change now holds every browser of the person: the editor
+    # relay's kept answers are dropped so it meets the gate at once.
     from auth import token_holder
     token_holder.forget(sub)
     logger.info("Admin %s reset password for %s", mask_email(u.email), mask_email(target['email']))
-    # The person's warm chats hold session tokens the reset just invalidated.
-    await offboarding_sessions.close_person_sessions(
-        sub, target.get("username") or "", "password_changed")
     return {"temp_password": temp}
 
 

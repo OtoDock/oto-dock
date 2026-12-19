@@ -270,7 +270,7 @@ def test_bootstrap_no_public_url_returns_400(monkeypatch):
             headers={"X-Pairing-Token": "tok"},
         )
     assert resp.status_code == 400
-    assert "platform_public_url" in resp.json()["detail"]
+    assert "DASHBOARD_PUBLIC_URL" in resp.json()["detail"]
 
 
 def test_bootstrap_embeds_valid_tarball():
@@ -512,8 +512,8 @@ def test_self_uninstall_notify_does_not_trigger_satellite_uninstall(monkeypatch)
 ])
 def test_bootstrap_os_words_pick_the_script(monkeypatch, word, media, head):
     """Every ``?os=`` spelling the route accepts folds to a family through
-    the host OS table (core-seams phase 10): the bash bootstrap for linux and
-    macOS, the PowerShell one for Windows; the media type follows."""
+    the host OS table: the bash bootstrap for linux and macOS, the PowerShell
+    one for Windows; the media type follows."""
     import config as _cfg
     from storage import remote_store as _rs
 

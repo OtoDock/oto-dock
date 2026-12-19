@@ -1,6 +1,6 @@
 """P2 cracking fixes: ambience stall-suppression, TTS pre-buffer, serialized
-VAD ordering (live-hit 2026-08-14: 6–17 pacing stalls per long playback on
-BOTH transports, each decorated with an ambience-bed frame → audible tick).
+VAD ordering (6–17 pacing stalls per long playback on BOTH transports,
+each decorated with an ambience-bed frame → audible tick).
 """
 
 import asyncio
@@ -79,10 +79,10 @@ class _CountingBed:
 
 def test_ambience_resumes_for_a_starved_sender_and_yields_again(make_pipeline):
     """A sender silent for longer than _BED_RESUME_GAP_S is starved (a
-    synthesis gap, a barge-in pause, a provider's end-of-utterance wait —
-    live-hit 2026-09-07: 2 s of dead air after every sentence): the bed
-    returns even though the segment is still active, and stands down again
-    within a frame period once voice frames flow."""
+    synthesis gap, a barge-in pause, a provider's end-of-utterance wait: 2
+    s of dead air after every sentence): the bed returns even though the
+    segment is still active, and stands down again within a frame period
+    once voice frames flow."""
     p = make_pipeline(route=make_route(), llm=FakeLLM())
     p.state._running = True
     p._ambience = _CountingBed()
@@ -246,8 +246,8 @@ def test_prebuffer_disabled_at_zero(make_pipeline):
 
 def test_serialized_vad_orders_mode_swaps_against_inference():
     """set_bargein_mode submitted between aprocess calls lands between them
-    on the single worker — the mode swap can never interleave mid-inference
-    (audit F11)."""
+    on the single worker — the mode swap can never interleave
+    mid-inference."""
     from pipeline.vad_serial import SerializedVad
 
     calls = []
@@ -321,10 +321,10 @@ def test_first_audio_latency_line_renders(make_pipeline, caplog):
 
 # ── Barge-in pause/confirm/commit ───────────────────────────────────────
 #
-# VAD evidence alone never kills a turn (live-hit 2026-08-20/21: a stuck
-# "speech" state with zero transcripts aborted mid-tool generations). Speech
-# pauses the sender; only a non-empty final transcript commits; an episode
-# with no words resumes playback losslessly.
+# VAD evidence alone never kills a turn (a stuck "speech" state with zero
+# transcripts aborted mid-tool generations). Speech pauses the sender; only
+# a non-empty final transcript commits; an episode with no words resumes
+# playback losslessly.
 
 
 class StreamTTS:
@@ -465,8 +465,8 @@ def test_commit_after_engine_done_skips_upstream_abort(make_pipeline):
 
 
 def test_interim_evidence_never_commits_or_aborts(make_pipeline):
-    """Audit F2 boundary: the interim fallback keeps the DISPATCH (queue
-    append) but must never kill a paused playback or a generation."""
+    """The interim fallback keeps the DISPATCH (queue append) but must
+    never kill a paused playback or a generation."""
     llm = FakeLLM(llm_mode="proxy")
     p = _playing_pipeline(make_pipeline, llm=llm)
 
@@ -610,9 +610,8 @@ def test_tool_boundary_teardown_cancel_propagates(make_pipeline):
 
 
 def test_short_episode_with_words_is_ignored_and_resumes(make_pipeline):
-    """The duration gate (operator decision 2026-08-24, revived from the
-    pre-pause design): an ack/cough episode shorter than bargein_timer_s is
-    ignored ENTIRELY — queue cleared, nothing dispatched, no commit, no
+    """The duration gate: an ack/cough episode shorter than bargein_timer_s
+    is ignored ENTIRELY — queue cleared, nothing dispatched, no commit, no
     abort — and playback resumes where it froze. This is what keeps "ok" /
     "ναι" spoken over the reply from killing it."""
     llm = FakeLLM(llm_mode="proxy")
@@ -660,11 +659,11 @@ def test_long_episode_arms_grace_and_falls_through(make_pipeline):
 
 
 def test_confirm_monitor_holds_while_final_pending(make_pipeline):
-    """The Patras live-hit (2026-08-24, duplex 7a092c59): a long utterance
-    whose first phrase Deepgram finalized mid-speech CLEARED the interim and
-    parked the words in the provider queue — the old wall-clock backstop saw
-    "no evidence" and resumed the reply over the still-talking caller. The
-    monitor must treat pending finals as live evidence and keep the pause."""
+    """A long utterance whose first phrase Deepgram finalized mid-speech
+    CLEARED the interim and parked the words in the provider queue — the old
+    wall-clock backstop saw "no evidence" and resumed the reply over the
+    still-talking caller. The monitor must treat pending finals as live
+    evidence and keep the pause."""
     from audio.providers.vad.base import VadState
 
     p = _playing_pipeline(make_pipeline)
@@ -713,8 +712,8 @@ def test_confirm_monitor_synthetic_speech_end_on_stuck_final(make_pipeline):
     """Wedge bound: VAD never fires SPEECH_END but a real final is waiting —
     the monitor runs the SPEECH_END processing synthetically (commit beats
     resume) instead of ever resuming over the caller's words. The synthetic
-    path must skip the duration gate (audit A3) so the pending final is
-    processed, not discarded."""
+    path must skip the duration gate so the pending final is processed,
+    not discarded."""
     from audio.providers.vad.base import VadState
 
     p = _playing_pipeline(make_pipeline)
@@ -768,11 +767,11 @@ def test_confirm_monitor_stale_interim_resumes_bounded(make_pipeline):
 
 
 def test_short_restart_after_long_episode_keeps_pending_final(make_pipeline):
-    """Audit B2 (2026-08-24): a trailing-energy RESTART right after a real
-    episode re-stamps the episode clock; its quick SPEECH_END must NOT
-    discard the long episode's just-landed final — those words are the
-    commit evidence. The pause's long-episode marker routes the short blip
-    into normal processing instead of the ack-discard path."""
+    """A trailing-energy RESTART right after a real episode re-stamps the
+    episode clock; its quick SPEECH_END must NOT discard the long
+    episode's just-landed final — those words are the commit evidence. The
+    pause's long-episode marker routes the short blip into normal
+    processing instead of the ack-discard path."""
     p = _playing_pipeline(make_pipeline,
                           cfg=_pause_cfg(bargein_timer_s="0.6"))
 
@@ -793,12 +792,12 @@ def test_short_restart_after_long_episode_keeps_pending_final(make_pipeline):
 
 
 def test_interim_fallback_late_final_is_deduped(make_pipeline):
-    """Paros double-send (live-hit 2026-08-25 00:45): the turn timer
-    dispatched using the INTERIM fallback ("Paros"), then the real final
-    ("Paros.") landed ~1s later, unconsumed, and re-dispatched the same
-    word as its own turn. A final matching the recorded interim-dispatched
-    text (normalized, tight window) must be dropped — once — while any
-    OTHER final still dispatches."""
+    """Paros double-send: the turn timer dispatched using the INTERIM
+    fallback ("Paros"), then the real final ("Paros.") landed ~1s later,
+    unconsumed, and re-dispatched the same word as its own turn. A final
+    matching the recorded interim-dispatched text (normalized, tight
+    window) must be dropped — once — while any OTHER final still
+    dispatches."""
     p = _playing_pipeline(make_pipeline)
 
     async def run():

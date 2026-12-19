@@ -8,10 +8,12 @@ once; a task chat keeps its mode while its run is active.
 
 import asyncio
 import uuid
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from core.session.interactive_output import InteractiveOutputMixin
+from tests import _engines
 from tests.fixtures.ws_dashboard_harness import (
     TEST_MODEL,
     FakeExecutionLayer,
@@ -63,9 +65,12 @@ class TestAPickWithNoSession:
         assert cfg.permission_mode == "autoReview"
         assert terminal_mode(cfg.permission_mode) == "auto"
 
-    def test_a_pick_while_the_session_is_away_owes_the_engine_its_mode(self, temp_db,
+    def test_a_pick_while_the_session_is_away_waits_for_its_next_reply(self, temp_db,
                                                                        monkeypatch):
-        from ws import dashboard_chat_support as support
+        """The session's record holds the pick: the engine is sent it at the
+        start of its next reply (``RemoteExecutionLayer.sync_engine_mode``),
+        whichever door starts that reply."""
+        from core.session.session_state import recorded_session_mode
         slug = make_test_agent()
         cid = _make_chat(slug, session_id="sid-away")
         layer = FakeExecutionLayer()    # sid-away is not alive: its machine is away
@@ -78,14 +83,8 @@ class TestAPickWithNoSession:
         conn = asyncio.run(scenario())
         assert temp_db.get_chat(cid)["permission_mode"] == "autoReview"
         assert conn.deferred_mode == "autoReview" and conn.deferred_for == cid
-        assert support._engine_mode_owed.get("sid-away") == "autoReview"
-
-        # The session answers again; whichever socket starts its next turn
-        # gives its engine the mode, once.
-        layer.alive.add("sid-away")
-        asyncio.run(support.apply_owed_engine_mode(layer, "sid-away"))
-        asyncio.run(support.apply_owed_engine_mode(layer, "sid-away"))
-        assert layer.mode_changes == [("sid-away", "autoReview")]
+        assert recorded_session_mode("sid-away") == "autoReview"
+        assert layer.mode_changes == []
 
     def test_a_live_pick_after_one_made_while_away_holds_at_the_next_turn(self, temp_db,
                                                                          monkeypatch):
@@ -93,10 +92,10 @@ class TestAPickWithNoSession:
         then a message: the turn's start re-applies nothing, so the row, the
         hook and the engine read Ask (for this socket and for another one)."""
         from core.session.session_state import get_session_mode
-        from ws import dashboard_chat_support as support
         slug = make_test_agent()
         cid = _make_chat(slug, session_id="sid-back")
         layer = FakeExecutionLayer()
+        _engines.hold(monkeypatch, "claude-code-cli", layer)
 
         async def scenario():
             conn = _bare_connection(cid, "sid-back", user_sub="user-admin", agent=slug,
@@ -105,16 +104,14 @@ class TestAPickWithNoSession:
             await conn._handle_mode_change({"mode": "autoReview", "chat_id": cid})
             layer.alive.add("sid-back")             # the machine is back
             await conn._handle_mode_change({"mode": "ask", "chat_id": cid})
-            # The next message: both doors a turn start uses.
+            # The next message: the door a turn start uses.
             await conn._reapply_deferred_after_warmup(cid)
-            await support.apply_owed_engine_mode(layer, "sid-back")
             return conn
         conn = asyncio.run(scenario())
         assert temp_db.get_chat(cid)["permission_mode"] == "ask"
         assert get_session_mode("sid-back") == "ask"
         assert layer.mode_changes == [("sid-back", "ask")]
         assert not conn.deferred_mode and conn.deferred_for == ""
-        assert "sid-back" not in support._engine_mode_owed
 
     def test_a_task_chat_keeps_its_mode_while_its_run_is_active(self, temp_db, monkeypatch):
         from storage import database as task_store
@@ -182,6 +179,158 @@ class TestAPickWithNoSession:
         assert layer.model_changes == []
 
 
+class TestAPickWhileTheAgentWorks:
+    """A pick on the bound chat while its reply runs goes to the session's
+    holder at once; the layer decides when the engine takes it
+    (``RemoteExecutionLayer.change_mode``). Nothing waits on the socket."""
+
+    def test_a_mode_picked_while_the_agent_works_reaches_the_engine_at_once(self, temp_db, monkeypatch):
+        from core.session.session_state import get_session_mode
+        slug = make_test_agent()
+        cid = _make_chat(slug, session_id="sid-working")
+        layer = FakeExecutionLayer()
+        layer.alive.add("sid-working")
+        _engines.hold(monkeypatch, "claude-code-cli", layer)
+
+        async def scenario():
+            conn = _bare_connection(cid, "sid-working", user_sub="user-admin", agent=slug, layer=layer)
+            conn.deferred_model, conn.deferred_for = "", ""
+            conn.streaming = True
+            await conn._handle_mode_change({"mode": "dontAsk", "chat_id": cid})
+            return conn
+        conn = asyncio.run(scenario())
+        assert layer.mode_changes == [("sid-working", "dontAsk")]
+        assert conn.pending_control_requests == []
+        assert get_session_mode("sid-working") == "dontAsk"
+        assert temp_db.get_chat(cid)["permission_mode"] == "dontAsk"
+
+
+def _engine_enters_plan(command_id: str) -> list[dict]:
+    """Claude Code's own EnterPlanMode call, as the computer streams it."""
+    return [{"_command_id": command_id, **e} for e in (
+        {"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "tool_use", "id": "toolu_enter", "name": "EnterPlanMode"}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "input_json_delta", "partial_json": "{}"}}},
+        {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}},
+    )]
+
+
+class TestAPlanTheAgentEnteredByItself:
+    """Claude Code entered Plan by its own tool during a reply. A refused plan
+    keeps it in Plan for the rest of that reply, from whichever page refuses
+    it, and its next reply runs in the chat's mode."""
+
+    SID = "sid-own-plan"
+
+    def _remote(self, monkeypatch):
+        from tests.remote.test_remote_engine_contract import _info, _layer
+        layer = _layer()
+        layer._cm.send_fire_and_forget = AsyncMock()
+        layer._cm.wait_abort_acked = AsyncMock(return_value=True)
+        layer._cm.is_session_in_grace = MagicMock(return_value=False)
+        layer._cm.is_connected = MagicMock(return_value=True)
+        info = _info(self.SID, "claude-code-cli")
+        layer._sessions[self.SID] = info
+        # The session's holder, beside the engine it runs (not in its place).
+        from core.session import session_manager
+        inner = session_manager.holding_engines
+        monkeypatch.setattr(session_manager, "holding_engines", lambda: {**inner(), "remote": layer})
+        return layer, info
+
+    @staticmethod
+    def _modes_sent(layer) -> list[str]:
+        return [c.args[1]["kwargs"]["mode"] for c in layer._cm.send_fire_and_forget.call_args_list
+                if c.args[1].get("subtype") == "set_permission_mode"]
+
+    async def _reply(self, layer, info, *, enters_plan: bool, during=None) -> list[str]:
+        """One reply on the real path (``_send_turn``): the engine's stream
+        carries its own EnterPlanMode when ``enters_plan``; the pump's write
+        of Plan stands in for the pump; ``during`` runs while the reply runs.
+        Returns the order of what reached the computer."""
+        from core.events.common_events import PLAN_MODE
+        from core.session.session_state import set_session_mode
+        order: list[str] = []
+        layer._cm.send_fire_and_forget.side_effect = lambda _m, frame, **k: (
+            order.append("mode") if frame.get("subtype") == "set_permission_mode" else None)
+
+        async def send_command(_machine, frame, *, command_id="", **_kw):
+            if frame.get("type") == "send_message":
+                order.append("message")
+                if enters_plan:
+                    for e in _engine_enters_plan(command_id):
+                        info.event_queue.put_nowait(e)
+                else:
+                    info.event_queue.put_nowait({"type": "result", "subtype": "success",
+                                                 "result": "ok", "_command_id": command_id})
+            return {}
+        layer._cm.send_command = AsyncMock(side_effect=send_command)
+        async for event in layer._send_turn(self.SID, "go on"):
+            if event.type == PLAN_MODE:
+                set_session_mode(self.SID, "plan")          # the pump's write
+                if during is not None:
+                    await during()
+                info.event_queue.put_nowait({"type": "result", "subtype": "success",
+                                             "result": "ok",
+                                             "_command_id": info.current_send_command_id})
+        return order
+
+    def teardown_method(self):
+        from core.session.session_state import _pre_plan_modes, _session_modes
+        _session_modes.pop(self.SID, None)
+        _pre_plan_modes.pop(self.SID, None)
+
+    @pytest.mark.parametrize(("before", "word"), [
+        ("autoReview", "auto"), ("dontAsk", "dontAsk"), ("ask", "default")])
+    def test_a_plan_refused_from_another_page_keeps_the_engine_in_plan_for_that_reply(
+            self, temp_db, monkeypatch, before, word):
+        """The refusal from a page that does not stream the reply goes to the
+        session's holder (``ws/dashboard_prompts.py``, a reject with no
+        stream): nothing reaches the engine while the reply runs, and the
+        next reply's start sends the mode the chat went back to."""
+        from core.session.session_state import pre_plan_mode, set_session_mode
+        layer, info = self._remote(monkeypatch)
+        slug = make_test_agent()
+        cid = _make_chat(slug, session_id=self.SID)
+        info.mode = before
+        set_session_mode(self.SID, before)
+
+        async def refused_elsewhere():
+            conn = _bare_connection(cid, self.SID, user_sub="user-admin", agent=slug, layer=layer)
+            conn.deferred_model, conn.deferred_for = "", ""
+            await conn._handle_mode_change({"mode": pre_plan_mode(self.SID), "chat_id": cid})
+            assert self._modes_sent(layer) == [], "the engine left Plan in the reply that refused it"
+
+        async def scenario():
+            await self._reply(layer, info, enters_plan=True, during=refused_elsewhere)
+            assert info.mode == "plan"
+            return await self._reply(layer, info, enters_plan=False)
+        order = asyncio.run(scenario())
+        assert self._modes_sent(layer) == [word] and order == ["mode", "message"]
+        assert temp_db.get_chat(cid)["permission_mode"] == before
+
+    @pytest.mark.parametrize(("before", "word"), [("autoReview", "auto"), ("dontAsk", "dontAsk")])
+    def test_a_plan_refused_from_the_page_that_streams_it_ends_at_the_next_reply(
+            self, temp_db, monkeypatch, before, word):
+        """That page records the mode before Plan and sends the engine
+        nothing (``ws/dashboard_prompts.py``, a reject with its stream): the
+        next reply's start sends it, so the agent leaves Plan then."""
+        from core.session.session_state import pre_plan_mode, set_session_mode
+        layer, info = self._remote(monkeypatch)
+        info.mode = before
+        set_session_mode(self.SID, before)
+
+        async def refused_here():
+            set_session_mode(self.SID, pre_plan_mode(self.SID))
+
+        async def scenario():
+            await self._reply(layer, info, enters_plan=True, during=refused_here)
+            assert self._modes_sent(layer) == []
+            return await self._reply(layer, info, enters_plan=False)
+        order = asyncio.run(scenario())
+        assert self._modes_sent(layer) == [word] and order == ["mode", "message"]
+
+
 class _LiveTerminal:
     """A chat's live terminal as the pick reads it: who may drive it (the
     real rule), what keeps it busy, and how it was closed."""
@@ -192,7 +341,7 @@ class _LiveTerminal:
 
     def __init__(self, chat_id, session_id, *, driver="user-admin"):
         self.chat_id, self.session_id, self.user_sub = chat_id, session_id, driver
-        self.agent_name, self.target, self.is_remote = "agent", "local", False
+        self.agent_name, self.target = "agent", "m-stand-in"
         self.username, self.chat_is_lane = driver, False
         self.alive, self.turn_open, self.question_parked = True, False, False
         self._background_reported, self.otodock_attached = False, False
@@ -203,7 +352,7 @@ class _LiveTerminal:
 
     async def close(self, *, reason: str = "closed") -> None:
         self.closed.append(reason)
-        # A close that fails leaves the terminal live (``close_for_chat``
+        # A close that fails leaves the terminal live (the closer
         # swallows its error).
         self.alive = self.stays_live
 
@@ -287,7 +436,7 @@ class TestAPickOnALiveTerminal:
         cid, agent, layer, term = _terminal_chat(temp_db, monkeypatch)
         term.stays_live = True
         conn = _pick(cid, agent, layer, "dontAsk")
-        assert term.closed == ["mode pick"] and conn.warmups == []
+        assert set(term.closed) == {"mode pick"} and conn.warmups == []
         assert temp_db.get_chat(cid)["permission_mode"] == "ask"
         assert conn.sent == [{"type": "mode_changed", "chat_id": cid, "mode": "ask",
                               "refusal": restart.BUSY}]
@@ -342,7 +491,7 @@ class TestAPickOnALiveTerminal:
             asyncio.run(warmup_registry.register_new(term.chat_id, "user-other", "agent"))
 
         def reconnecting(term, m):
-            term.is_remote, term.target = True, "m-away"
+            term.target = "m-away"
             mgr = satellite_connection.get_connection_manager()
             m.setattr(mgr, "is_pty_in_grace", lambda machine: machine == "m-away")
 
@@ -390,7 +539,7 @@ class TestAPickOnALiveTerminal:
             term.holds_unsent_text = True
 
         def reconnecting(term, m):
-            term.is_remote, term.target = True, "m-away"
+            term.target = "m-away"
             mgr = satellite_connection.get_connection_manager()
             m.setattr(mgr, "is_pty_in_grace", lambda machine: machine == "m-away")
 
@@ -544,6 +693,7 @@ class TestAStalePickNeverRaisesTheChatAgain:
         slug = make_test_agent()
         cid = _make_chat(slug, session_id="sid-low")
         layer = FakeExecutionLayer()
+        _engines.hold(monkeypatch, "claude-code-cli", layer)
 
         async def scenario():
             conn = _bare_connection(cid, None, user_sub="user-admin", agent=slug, layer=layer)
@@ -563,12 +713,28 @@ class TestAStalePickNeverRaisesTheChatAgain:
         assert get_session_mode("sid-low") == "ask"
         assert layer.mode_changes == [] and conn.deferred_mode == ""
 
-    def test_an_owed_mode_yields_to_the_sessions_own(self, temp_db, monkeypatch):
-        from core.session.session_state import set_session_mode
-        from ws import dashboard_chat_support as support
+
+    def test_a_waiting_model_pick_gives_way_to_a_later_model_command(self, temp_db, monkeypatch):
+        """A model picked while the session was away waits on the socket; a
+        ``/model`` typed in the chat's terminal since wrote the row: the
+        later choice wins, the waiting pick is dropped."""
+        from storage import database as task_store
+        from tests.fixtures.ws_dashboard_harness import TEST_MODEL
+        slug = make_test_agent()
+        cid = _make_chat(slug, session_id="sid-model")
         layer = FakeExecutionLayer()
-        layer.alive.add("sid-owed")
-        support.owe_engine_mode("sid-owed", "dontAsk")
-        set_session_mode("sid-owed", "ask")  # the session started again, lowered
-        asyncio.run(support.apply_owed_engine_mode(layer, "sid-owed"))
-        assert layer.mode_changes == [] and "sid-owed" not in support._engine_mode_owed
+        _engines.hold(monkeypatch, "claude-code-cli", layer)
+        from ws import dashboard as ws_dashboard
+        monkeypatch.setattr(ws_dashboard, "_model_allowed_for_path", lambda model, path: True)
+
+        async def scenario():
+            conn = _bare_connection(cid, None, user_sub="user-admin", agent=slug, layer=layer)
+            conn.deferred_mode, conn.deferred_model, conn.deferred_for = "", TEST_MODEL, cid
+            task_store.update_chat(cid, model="claude-sonnet-5-5")    # the terminal's /model
+            conn.session_id = "sid-model"
+            layer.alive.add("sid-model")
+            await conn._reapply_deferred_after_warmup(cid, from_warmup=True)
+            return conn
+        conn = asyncio.run(scenario())
+        assert temp_db.get_chat(cid)["model"] == "claude-sonnet-5-5"
+        assert layer.model_changes == [] and conn.deferred_model == ""

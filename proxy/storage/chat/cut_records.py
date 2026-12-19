@@ -2,11 +2,13 @@
 
 A turn that a stop, a crash or a lost machine ended has a record here: who
 it ran as, the kind of session, its mode, the machine, the task run, the
-plan it implemented and the card it waited on, copied from the turn's
-open-turn row (``storage/chat/open_turns.py``), which is what a killed
+plan it implemented, the card it waited on and who typed it, copied from the
+turn's open-turn row (``storage/chat/open_turns.py``), which is what a killed
 process leaves. The continue pass (``services/scheduler/continue_pass.py``)
-works from the records and settles each one once. A record holds no role:
-whoever continues a chat reads the person's standing at that moment.
+works from the records and settles each one once. A record holds no role
+of its person's, only the one a session built below that role keeps
+(``cap``): whoever continues a chat reads the person's standing at that
+moment, at most that role.
 
 A record is taken with ``claim``, a compare-and-set in the store, so two
 passes never take one. Synchronous: call these on the DB executor or the
@@ -203,9 +205,16 @@ def claim(record_id: int) -> dict | None:
 
 
 def name_run(record_id: int, run_id: str) -> None:
-    """The record is the cut turn of the run ``run_id``."""
+    """The record is the cut turn of the run ``run_id``. A boot that did not
+    take the run up wrote an older record of it (``CAUSE_NOT_TAKEN_UP``),
+    which a later cut superseded: the record keeps that cause, so the run is
+    still not taken up."""
     with get_conn() as conn:
-        conn.execute("UPDATE chat_cut_turns SET run_id=%s WHERE id=%s", (run_id, record_id))
+        conn.execute(
+            "UPDATE chat_cut_turns c SET run_id=%s, cause = CASE WHEN EXISTS ("
+            " SELECT 1 FROM chat_cut_turns o WHERE o.chat_id=c.chat_id AND o.id < c.id"
+            " AND o.run_id=%s AND o.cause=%s) THEN %s ELSE c.cause END WHERE c.id=%s",
+            (run_id, run_id, CAUSE_NOT_TAKEN_UP, CAUSE_NOT_TAKEN_UP, record_id))
         conn.commit()
 
 

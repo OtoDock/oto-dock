@@ -20,6 +20,7 @@ THINKING = "thinking"
 TOOL_USE = "tool_use"            # tool execution started (maps to CLI tool_start)
 TOOL_INPUT = "tool_input"        # tool input details (maps to CLI tool_info)
 TOOL_RESULT = "tool_result"      # tool execution completed (maps to CLI tool_end)
+TOOL_ANSWER = "tool_answer"      # an MCP call's answer, for what it costs (no frame)
 PERMISSION_REQUEST = "permission_request"
 QUESTION = "question"
 SUBAGENT_START = "subagent_start"  # Agent tool spawned (maps to CLI task_spawn)
@@ -28,7 +29,7 @@ BG_COMMAND_START = "bg_command_start"  # run_in_background Bash spawned (CLI tas
 BG_COMMAND_END = "bg_command_end"      # background command finished (CLI task_updated{completed}/task_notification)
 DELEGATE_SPAWN = "delegate_spawn"  # delegate_task MCP tool
 DELEGATE_RESULT = "delegate_result"
-CHECK_VERDICT = "check_verdict"    # a check's verdict on the turn (CHECKS.md), injected by the evaluator
+CHECK_VERDICT = "check_verdict"    # a check's verdict on the turn, injected by the evaluator
 
 # The roles of a stored chat row (``chat_messages.role``): the person's (or
 # another agent's) message, the agent's text, an event row.
@@ -49,6 +50,7 @@ ERROR = "error"
 QUEUE_TURN = "queue_turn"        # queued user message boundary
 ARTIFACT_TURN = "artifact_turn"  # queued artifact-interaction delivery boundary
 BG_REVIEW_TURN = "bg_review_turn"  # a run's own review of its finished background work
+ENGINE_TURN_SENT = "engine_turn_sent"  # a prompt sent with no boundary event of its own
 PRODUCER_DONE = "producer_done"  # producer finished (all turns complete)
 
 
@@ -82,6 +84,22 @@ class CommonEvent:
 
     TOOL_RESULT:
         {"name": str, "tool_id": str}
+        The step is over on the page. It may come before the tool ran (Claude
+        Code ends a step when the next block of the message starts).
+
+    TOOL_ANSWER:
+        {"tool_id": str, "name": str, "tool_input": dict, "is_error": bool,
+         "answer": str, "once": True,  # once: the engine's ids are unique
+         "moves_files": True, "timed_out": bool}   # Direct LLM's
+        The engine's own result of one MCP call, with the arguments it ran
+        with and its failure flag: all that the call's price needs. Never a
+        frame, a row or a log line. With ``once`` the same id again is the
+        same answer again (a replayed frame), until a call starts under it
+        (TOOL_USE). Direct LLM sends none: its
+        answers are never replayed, and a model server may reuse an id. With
+        ``moves_files`` the tool's files move by this text: the step's end
+        carried a preview alone. ``timed_out``: the platform stopped waiting,
+        and the tool may still be working.
 
     PERMISSION_REQUEST:
         {"request_id": str, "tool_name": str, "tool_input": dict}
@@ -95,7 +113,7 @@ class CommonEvent:
         tool_use_id is the Agent/Task tool_use id — the dashboard keys the
         subagent widget by it so completion (SUBAGENT_END) clears the right
         block regardless of finish order. (CLI agent_id/task_id stays
-        proxy-internal — see core/session_state.SubagentRegistry.)
+        proxy-internal — see core/session/state/subagents.SubagentRegistry.)
 
     SUBAGENT_END:
         {"tool_use_id": str}
@@ -213,6 +231,12 @@ class CommonEvent:
         jobs' badges by ``tool_use_ids`` and forwards the kind's
         ``bg_*_complete`` frame with ``review``. The nudge prompt goes to
         the engine as it is.
+
+    ENGINE_TURN_SENT:
+        {} put by a producer before a send no other boundary begins (a
+        system prompt): the engine turn runs from the send, before its
+        first event. ``{"carrier": SystemPrompt}`` for a system prompt that
+        carries stored records: the pump watches that turn for an answer.
     """
 
     type: str
@@ -263,6 +287,15 @@ class TurnInput:
     ``card`` marks a message a card's ``say`` button sent for the person
     (``{card_id, button}``, services/cards): the server alone sets it, and
     it rides the row and the queue frames so the bubble says so.
+
+    ``spoken`` marks a voice utterance queued behind a running turn: someone
+    waits on the line for its turn (``send_message``'s ``spoken``). No row
+    and no frame has it.
+
+    ``photos_dropped`` counts the message's photos that did not reach the
+    agent (``photos_not_attached``): whichever road the message takes, the
+    notice row follows its row. The chat's queue keeps it with the message;
+    no person's row and no queue frame has it.
     """
 
     text: str
@@ -272,6 +305,8 @@ class TurnInput:
     files: list[dict] = field(default_factory=list)
     chat_id: str = ""
     card: dict | None = None
+    spoken: bool = False
+    photos_dropped: int = 0
 
     def __post_init__(self) -> None:
         if not self.cli_text:
@@ -307,6 +342,8 @@ class TurnInput:
             image_meta=[m for i in items for m in i.image_meta],
             files=[f for i in items for f in i.files],
             card=items[0].card if len(items) == 1 else None,
+            spoken=any(i.spoken for i in items),
+            photos_dropped=sum(i.photos_dropped for i in items),
         )
 
 

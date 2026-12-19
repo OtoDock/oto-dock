@@ -20,7 +20,7 @@ import config  # noqa: F401  (ensures conftest path/env setup ran)
 from core import concurrency
 from core.session import interactive_queue, interactive_session as isess
 from core.session.session_delivery import DeliveryOutcome
-from tests._terminal import register
+from tests._terminal import close_all, register
 
 
 async def _register(session_id, *, chat_id="chat-q"):
@@ -64,7 +64,7 @@ async def _clean_registry():
     concurrency._live_available_mb = lambda: 32768
     yield
     concurrency._live_available_mb = real_live
-    await isess.close_all(reason="test-teardown")
+    await close_all(reason="test-teardown")
     isess._sessions.clear()
     concurrency._sessions.clear()
     concurrency._session_added_at.clear()
@@ -156,7 +156,7 @@ class TestPromptQueueGates:
     async def test_stale_dirty_expires_and_injects(self):
         # Wheel scroll on a TUI alt-screen arrives as arrow keys — "typing"
         # with no Enter ever coming. Without the TTL this wedged queued
-        # delegate results forever (observed live: depth=3, never injected).
+        # delegate results forever.
         s = await _register("sid-dirty-ttl")
         received = bytearray()
         s.add_output_listener(received.extend)
@@ -203,24 +203,6 @@ class TestPromptQueueGates:
         await _drain_and_settle(s)
         assert b"would answer the dialog" in bytes(received)
 
-    async def test_forced_tail_flips_stale_turn_open(self, monkeypatch):
-        # Permission-window regression: the 3s debounce means _turn_open can be
-        # stale-False while a turn runs quietly. The pre-inject forced tail must
-        # apply the transcript's REAL state before the gates decide.
-        from core.session import transcript_tailer
-        s = await _register("sid-stale")
-        received = bytearray()
-        s.add_output_listener(received.extend)
-        _make_idle(s)
-        monkeypatch.setattr(
-            transcript_tailer, "resolve_and_tail",
-            lambda sid, cid: {"persisted": 0, "last_signal": "user"},
-        )
-        s.queue_prompt("mid-turn injection", "delegate_result")
-        await _drain_and_settle(s)
-        assert b"mid-turn injection" not in bytes(received)
-        assert s._turn_open is True                    # tail flipped the flag
-
     async def test_otodock_attached_holds_proxy_side(self):
         s = await _register("sid-otodock")
         received = bytearray()
@@ -262,6 +244,46 @@ class TestPromptQueueGates:
 
 
 @pytest.mark.asyncio
+class TestWhoTypedTheTerminalsTurn:
+    """A terminal names the person who sent a line into it since the
+    platform last typed into it: a chat lane its turn delegates is attended
+    only by them."""
+
+    async def test_a_line_its_person_sends_names_them_and_a_wake_after_it_names_nobody(self):
+        s = await register(session_id="sid-typist", chat_id="chat-typist", agent_name="agent")
+        _make_idle(s)
+        assert s.typed_by == ""
+        s.deliver_dashboard_input(b"look at the log", sender_sub="user-ana")
+        assert s.typed_by == ""                        # a draft, no Enter yet
+        s.deliver_dashboard_input(b"\r", sender_sub="user-ana")
+        assert s.typed_by == "user-ana"
+        await _settle_echo(s)
+        s._apply_turn_signal("end_turn")
+        s.last_activity = time.monotonic() - 10
+        s.queue_prompt("a worker's result", "delegate_result")
+        await _drain_and_settle(s)
+        assert not s._prompt_queue and s.typed_by == ""
+
+    async def test_a_result_steered_into_the_persons_open_turn_leaves_it_theirs(self):
+        s = await register(session_id="sid-steer-typist", chat_id="chat-steer-typist",
+                           agent_name="agent")
+        _make_idle(s)
+        s.deliver_dashboard_input(b"go through the logs\r", sender_sub="user-ana")
+        assert s.typed_by == "user-ana"
+        await _settle_echo(s)
+        s._turn_open = True
+        s.queue_prompt("a worker's result", "delegate_result", steer=True)
+        await _drain_and_settle(s)
+        assert not s._prompt_queue and s.typed_by == "user-ana"
+
+    async def test_a_persons_first_message_names_the_sessions_person(self):
+        s = await register(session_id="sid-first", chat_id="chat-first", agent_name="agent",
+                           user_sub="user-ben")
+        s.submit_prompt("hello there", typed=True)
+        assert s.typed_by == "user-ben"
+
+
+@pytest.mark.asyncio
 class TestCloseHandback:
     async def test_close_hands_pending_back_without_pty_ws(self, monkeypatch):
         calls = []
@@ -292,6 +314,54 @@ class TestCloseHandback:
         assert call["hops"] == 1
         assert outcomes and outcomes[0].path == "pump"  # on_outcome completed
         assert not s._prompt_queue
+
+    async def test_a_prompt_its_machine_may_have_typed_is_not_handed_back(self, monkeypatch):
+        """The close comes while the machine types the head prompt into an
+        attached terminal: that one may be in the terminal already, so only
+        the others go back to the ladder, and nothing runs twice."""
+        calls = []
+
+        async def _fake_deliver(chat_id, text, **kw):
+            calls.append(text)
+            return DeliveryOutcome("pump", chat_id=chat_id)
+
+        from core.session import session_delivery
+        monkeypatch.setattr(session_delivery, "deliver_prompt", _fake_deliver)
+        s = await _register("sid-typing", chat_id="chat-typing")
+        s._turn_open = True
+        head = s.queue_prompt("the result", "delegate_result", chat_id="chat-typing", hops=0)
+        s.queue_prompt("the next one", "delegate_result", chat_id="chat-typing", hops=0)
+        s._satellite_inject = {"inject_id": "inj-1", "sent_at": time.monotonic(), "item": head}
+        await s.close()
+        await asyncio.sleep(0.1)
+        assert calls == ["the next one"]
+
+    async def test_a_prompt_a_gate_holds_for_good_leaves_the_session_to_the_reaper(
+            self, monkeypatch):
+        """A gate that never clears (a draft left in the input box with no
+        time on it) holds the prompt, never the session: queueing it and the
+        backstop's tries are no activity, so the idle reaper's close takes
+        the session and hands the prompt back once."""
+        calls = []
+
+        async def _fake_deliver(chat_id, text, **kw):
+            calls.append(text)
+            return DeliveryOutcome("pump", chat_id=chat_id)
+
+        from core.session import session_delivery
+        monkeypatch.setattr(session_delivery, "deliver_prompt", _fake_deliver)
+        s = await _register("sid-starve", chat_id="chat-starve")
+        _make_idle(s)
+        s._composer_dirty, s._composer_dirty_at = True, 0.0
+        idle_before = s.idle_seconds
+        s.queue_prompt("a held result", "delegate_result", chat_id="chat-starve", hops=0)
+        for _ in range(3):
+            await s._try_drain_prompt_queue()
+        assert len(s._prompt_queue) == 1 and s._last_held_reason == "composer_dirty"
+        assert s.idle_seconds >= idle_before
+        await s.close(reason="idle")
+        await asyncio.sleep(0.1)
+        assert calls == ["a held result"]
 
     async def test_handback_hops_cap_drops_item(self, monkeypatch):
         calls = []
@@ -333,9 +403,104 @@ async def test_close_session_drop_queued_hands_nothing_back(monkeypatch):
     assert not s._prompt_queue
 
 
+@pytest.mark.asyncio
+class TestTheStopsGiveBack:
+    """The platform stops and does not close a terminal (one left open on its
+    computer, one whose close the stop's bound cut): what its queue holds
+    goes back to the store, never to another rung, and it takes nothing
+    more. A stored wake's replay goes back as it was, a hook hears "none", a
+    person's held message gets its row, and a lane's steer is its run's."""
+
+    @staticmethod
+    def _spy(monkeypatch) -> dict:
+        from core.session import session_delivery, transcript_tool_events
+        from services.scheduler import delivery
+        seen: dict = {"back": [], "rows": [], "ladder": []}
+
+        def _put_back(chat_id, records, *, noted=False):
+            seen["back"].append((chat_id, [r["run_id"] for r in records]))
+            return True
+
+        def _row(store, chat_id, block):
+            seen["rows"].append((chat_id, block["subtype"], block["message"]))
+
+        async def _ladder(*a, **k):
+            seen["ladder"].append(a)
+            return DeliveryOutcome("pump")
+        monkeypatch.setattr(delivery, "put_back_claimed", _put_back)
+        monkeypatch.setattr(transcript_tool_events, "persist_event", _row)
+        monkeypatch.setattr(session_delivery, "deliver_prompt", _ladder)
+        return seen
+
+    @staticmethod
+    def _fill(s, chat_id: str, told: list) -> dict:
+        s._turn_open = True                                  # nothing is typed meanwhile
+        replay = s.queue_prompt("the stored report", "delegate_result_replay", chat_id=chat_id,
+                                note=True, record={"prompt": "the stored report", "run_id": "run-a"})
+        s.queue_prompt("a lane's result", "delegate_result", chat_id=chat_id, role="manager",
+                       on_outcome=lambda out: told.append(("result", out.path)))
+        s.queue_prompt("check back", "continuation", chat_id=chat_id, role="manager",
+                       on_outcome=lambda out: told.append(("echo", out.path)))
+        s.queue_prompt("", interactive_queue.DASHBOARD_SOURCE, chat_id=chat_id, steer=True,
+                       raw=b"my question for you")
+        s.queue_prompt("a lane's steer", "lane_round", chat_id=chat_id, steer=True)
+        return replay
+
+    async def test_a_stop_gives_back_what_a_terminal_on_a_computer_holds(self, monkeypatch):
+        import logging
+
+        import startup_shutdown
+        seen, told = self._spy(monkeypatch), []
+        s = await _register("sid-stop", chat_id="chat-stop")
+        self._fill(s, "chat-stop", told)
+        await startup_shutdown._give_back_terminals(logging.getLogger("test"))
+        await asyncio.sleep(0.05)
+        assert seen["back"] == [("chat-stop", ["run-a"])]
+        assert sorted(told) == [("echo", "none"), ("result", "none")]
+        assert seen["rows"] == [("chat-stop", "undelivered_input", "my question for you")]
+        assert seen["ladder"] == [] and not s._prompt_queue
+        # Stored again meanwhile, a result does not come straight back here.
+        assert s.queue_prompt("stored again", "delegate_result_replay", chat_id="chat-stop") is None
+
+    async def test_the_give_back_runs_when_a_close_stalls_past_the_bound(self, monkeypatch):
+        """A close the sessions' bound cut has not taken its queue yet: the
+        stop's step gives it back; a terminal its close ended is its own."""
+        import logging
+
+        import startup_shutdown
+        seen, told = self._spy(monkeypatch), []
+        stalled = await _register("sid-stalled", chat_id="chat-stalled")
+        self._fill(stalled, "chat-stalled", told)
+        stalled._closing = True
+        closed = await _register("sid-closed", chat_id="chat-closed")
+        closed.queue_prompt("its close's", "delegate_result_replay", chat_id="chat-closed",
+                            record={"prompt": "its close's", "run_id": "run-z"})
+        closed._closed = True
+        await startup_shutdown._give_back_terminals(logging.getLogger("test"))
+        assert seen["back"] == [("chat-stalled", ["run-a"])] and len(told) == 2
+        closed._closed = False                       # the teardown closes it
+
+    async def test_the_item_a_computer_is_typing_is_not_given_back_at_the_stop(self, monkeypatch):
+        seen, told = self._spy(monkeypatch), []
+        s = await _register("sid-typing-stop", chat_id="chat-typing-stop")
+        head = self._fill(s, "chat-typing-stop", told)
+        s._satellite_inject = {"inject_id": "inj-1", "sent_at": time.monotonic(), "item": head}
+        assert await s.give_back_at_stop() == 3
+        assert seen["back"] == [] and len(told) == 2
+
+
 class _FakeConnMgr:
     def __init__(self):
         self.sent: list[dict] = []
+
+    def is_compute(self, machine_id):
+        return False
+
+    def machine_memory_report(self, machine_id):
+        return None
+
+    def is_pty_in_grace(self, machine_id):
+        return False
 
     async def send_fire_and_forget(self, machine_id, msg):
         self.sent.append(msg)
@@ -349,7 +514,7 @@ class TestSatelliteInjectPath:
         monkeypatch.setattr(sc, "get_connection_manager", lambda: mgr)
         s = await _register("sid-sat", chat_id="chat-sat")
         _make_idle(s)
-        s.target = "machine-1"                        # otodock sessions are remote
+        s.target = "machine-1"
         s.otodock_attached = True
         return s, mgr
 
@@ -366,6 +531,16 @@ class TestSatelliteInjectPath:
         assert not s._prompt_queue
         assert s._turn_open is True                   # injection opened a turn
 
+    async def test_no_injection_is_sent_while_the_computer_is_away(self, monkeypatch):
+        """The computer of an attached terminal dropped: nothing is sent for
+        it to type, and the item waits in the queue for the return."""
+        s, mgr = await self._attached_session(monkeypatch)
+        mgr.is_pty_in_grace = lambda machine_id: True
+        s.queue_prompt("the result", "delegate_result", chat_id="chat-sat")
+        await asyncio.sleep(0.05)
+        assert mgr.sent == [] and len(s._prompt_queue) == 1
+        assert s._prompt_gates_blocked(for_satellite=True) == "machine_away"
+
     async def test_nack_keeps_item_queued(self, monkeypatch):
         s, mgr = await self._attached_session(monkeypatch)
         s.queue_prompt("held result", "delegate_result", chat_id="chat-sat")
@@ -381,6 +556,20 @@ class TestSatelliteInjectPath:
         await asyncio.sleep(0.05)
         s.handle_inject_result("not-the-inflight-id", True)
         assert len(s._prompt_queue) == 1              # unknown id → no pop
+
+    @pytest.mark.parametrize("source, typist", [
+        ("delegate_result", ""), (interactive_queue.DASHBOARD_SOURCE, "user-ana")])
+    async def test_a_platform_prompt_the_machine_types_opens_a_turn_nobody_typed(
+            self, monkeypatch, source, typist):
+        """The person's line named them; the machine then types a result
+        into the terminal: the turn that opens is nobody's, and a chat lane
+        it delegates is unattended. A person's own held line stays theirs."""
+        s, mgr = await self._attached_session(monkeypatch)
+        s.typed_by = "user-ana"
+        s.queue_prompt("the result", source, chat_id="chat-sat")
+        await asyncio.sleep(0.05)
+        s.handle_inject_result(mgr.sent[0]["inject_id"], True)
+        assert s._turn_open is True and s.typed_by == typist
 
 
 @pytest.mark.asyncio
@@ -617,28 +806,6 @@ class TestInjectionHooks:
         assert seen == [] and s._turn_open is True
         await s._tail_and_maybe_complete()
         assert seen == ["the follow-up's answer"]
-
-    async def test_the_drains_freshness_tail_reports_the_turn_end_it_reads(self, monkeypatch):
-        # The pre-inject tail moves the cursor past its batch: a turn end in
-        # it is reported there (the finished ping, the waiters) or never.
-        from core.session import transcript_tailer
-        s = await _register("sid-drain-end")
-        _make_idle(s)
-        s._title_armed = False
-        seen: list[str] = []
-        pings: list[bool] = []
-        monkeypatch.setattr(s, "_fire_turn_notification",
-                            lambda question=False, compacted=False: pings.append(question))
-        s.add_turn_end_waiter(seen.append)
-        monkeypatch.setattr(transcript_tailer, "resolve_and_tail", lambda sid, cid: {
-            "persisted": 1, "turn_complete": True, "last_signal": "end_turn",
-            "last_message": "the earlier answer"})
-        s.queue_prompt("next prompt", "delegate_result")
-        await _drain_and_settle(s)
-        assert seen == ["the earlier answer"]
-        assert pings == [False]
-        assert not s._prompt_queue                       # and the prompt still went in
-
 
 def _record_writes(s):
     """Every write the session makes to its PTY, in order."""

@@ -16,6 +16,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT = os.environ.get("NOTIF_MCP_AGENT", "system-admin")
@@ -73,27 +74,6 @@ async def _delete(path: str) -> dict:
     resp = await _client.delete(f"{PROXY_URL}{path}", headers=_headers())
     resp.raise_for_status()
     return resp.json()
-
-
-def _refused(what: str, e: httpx.HTTPStatusError) -> str:
-    """What the agent reads when the platform refuses a call: what was not
-    done, then the platform's own sentence for why and what to do (the
-    route's ``{"detail": "..."}``), never the raw answer around it."""
-    try:
-        detail = e.response.json().get("detail")
-    except (ValueError, AttributeError):
-        detail = None
-    if isinstance(detail, str) and detail.strip():
-        reason = detail.strip()
-        if not reason.endswith((".", "!", "?")):
-            reason += "."
-    elif e.response.status_code == 422:
-        reason = "One of the values was not accepted. Check them and call again."
-    elif e.response.status_code >= 500:
-        reason = "The platform could not finish it. Try again in a moment."
-    else:
-        reason = "The platform gave no reason. Tell the person it was refused."
-    return f"{what} {reason}"
 
 
 async def _get_current_session() -> dict:
@@ -483,7 +463,7 @@ async def _handle_create(args: dict) -> list[TextContent]:
                      f"Severity: {severity}, scope: {scope}.",
             )]
     except httpx.HTTPStatusError as e:
-        return [TextContent(type="text", text=_refused("The notification was not created.", e))]
+        return [TextContent(type="text", text=refused("The notification was not created.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 
@@ -518,7 +498,7 @@ async def _handle_list(args: dict) -> list[TextContent]:
 
         return [TextContent(type="text", text="\n".join(lines))]
     except httpx.HTTPStatusError as e:
-        return [TextContent(type="text", text=_refused("The notifications could not be listed.", e))]
+        return [TextContent(type="text", text=refused("The notifications could not be listed.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error listing notifications: {e}")]
 
@@ -531,7 +511,7 @@ async def _handle_cancel(args: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return [TextContent(type="text", text=f"Notification {nid} not found.")]
-        return [TextContent(type="text", text=_refused("The notification was not deleted.", e))]
+        return [TextContent(type="text", text=refused("The notification was not deleted.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 
@@ -552,7 +532,7 @@ async def _handle_pause(args: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return [TextContent(type="text", text=f"Notification {nid} not found.")]
-        return [TextContent(type="text", text=_refused("The notification was not paused.", e))]
+        return [TextContent(type="text", text=refused("The notification was not paused.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 
@@ -577,7 +557,7 @@ async def _handle_resume(args: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return [TextContent(type="text", text=f"Notification {nid} not found.")]
-        return [TextContent(type="text", text=_refused("The notification was not resumed.", e))]
+        return [TextContent(type="text", text=refused("The notification was not resumed.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 
@@ -615,7 +595,7 @@ async def _handle_edit(args: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return [TextContent(type="text", text=f"Notification {nid} not found.")]
-        return [TextContent(type="text", text=_refused("The notification was not changed.", e))]
+        return [TextContent(type="text", text=refused("The notification was not changed.", e.response))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 

@@ -139,7 +139,7 @@ class TestServiceAgentBinding:
         assert _add(mcp_name, "agent", "whatever", "") == service_account_set.MISSING
 
     def test_binding_is_live_only_while_its_owner_manages_the_agent(self, mcp_name, user_sub):
-        """A row lends the MANAGER's account (CREDENTIALS.md): once the
+        """A row lends the MANAGER's account: once the
         lender is demoted or unassigned, the agent no longer acts with it; a
         platform admin manages every agent with no row."""
         from storage import database as task_store

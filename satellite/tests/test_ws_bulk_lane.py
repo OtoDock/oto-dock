@@ -32,6 +32,16 @@ class _SlowWS:
         self.sent.append(json.loads(s))
 
 
+async def _on_the_wire(c, done) -> None:
+    """Wait until the socket's record shows what the test asks for. An empty
+    lane is no such proof: the writer has taken the last frame off it, and
+    its send may not have returned."""
+    async def poll():
+        while not done(c._ws.sent):  # noqa: ASYNC110  # the stand-in socket has no event to await
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(poll(), 5)
+
+
 def _client(sm=None, connected=True):
     from satellite.transport.ws_client import SatelliteWSClient
     c = SatelliteWSClient(types.SimpleNamespace(), sm or types.SimpleNamespace())
@@ -76,8 +86,7 @@ async def test_a_heartbeat_goes_out_between_the_chunks_of_a_large_pull(tmp_path,
     await c.enqueue_send({"type": "heartbeat"})
     writer = asyncio.create_task(c._writer_loop())
     await asyncio.wait_for(pull, 5)
-    while not c._lanes_empty():  # noqa: ASYNC110  # the client's lanes drain without an event to await
-        await asyncio.sleep(0.01)
+    await _on_the_wire(c, lambda sent: sum(m["type"] == "file_content" for m in sent) == 42)
     writer.cancel()
     types_ = [(m["type"], m.get("chunk_index")) for m in c._ws.sent]
     hb = types_.index(("heartbeat", None))
@@ -214,8 +223,7 @@ async def test_a_bulk_frame_goes_after_a_run_of_pty_frames():
         await c.enqueue_pty({"type": "pty_output", "i": i, "data_b64": ""})
     await c.enqueue_bulk({"type": "file_content", "chunk_index": 0})
     writer = asyncio.create_task(c._writer_loop())
-    while not c._lanes_empty():  # noqa: ASYNC110  # the client's lanes drain without an event to await
-        await asyncio.sleep(0.01)
+    await _on_the_wire(c, lambda sent: len(sent) == 21)
     writer.cancel()
     kinds = [m["type"] for m in c._ws.sent]
     assert kinds.index("file_content") == ws_client._PTY_FRAMES_PER_BULK
@@ -227,8 +235,7 @@ async def test_control_goes_before_pty_and_bulk():
     await c.enqueue_pty({"type": "pty_output", "data_b64": ""})
     await c.enqueue_send({"type": "heartbeat"})
     writer = asyncio.create_task(c._writer_loop())
-    while not c._lanes_empty():  # noqa: ASYNC110  # the client's lanes drain without an event to await
-        await asyncio.sleep(0.01)
+    await _on_the_wire(c, lambda sent: len(sent) == 3)
     writer.cancel()
     assert [m["type"] for m in c._ws.sent] == ["heartbeat", "pty_output", "file_content"]
 
@@ -324,8 +331,7 @@ async def test_a_closing_socket_takes_no_frame_off_its_lane():
     assert c._send_queue.qsize() == 1
     c._ws = _ClosingWS(State.OPEN)   # the next link
     writer = asyncio.create_task(c._writer_loop())
-    while not c._lanes_empty():  # noqa: ASYNC110  # the client's lanes drain without an event to await
-        await asyncio.sleep(0.01)
+    await _on_the_wire(c, lambda sent: len(sent) == 1)
     writer.cancel()
     assert c._ws.sent == [line]
 

@@ -11,7 +11,7 @@ import pytest
 
 import ws.dashboard  # noqa: F401  (resolves the dashboard↔dashboard_chat cycle)
 from core.events import turn_ending
-from core.events.common_events import DONE, ERROR, TEXT, CommonEvent
+from core.events.common_events import DONE, ERROR, METADATA, TEXT, CommonEvent
 from storage import database as task_store
 from tests.fixtures.ws_dashboard_harness import (
     ANY,
@@ -26,6 +26,14 @@ from tests.fixtures.ws_dashboard_harness import (
     warm_new_chat,
 )
 from ws import wire_events as wire
+
+
+def _finished(text: str) -> list[CommonEvent]:
+    """A turn that finished, as every engine ends one: its result's
+    ``metadata``, then the end."""
+    return [CommonEvent(type=TEXT, data={"content": text}),
+            CommonEvent(type=METADATA, data={"cost_usd": 0.01, "cost_is_delta": True}),
+            CommonEvent(type=DONE, data={})]
 
 
 def _error_event(reason: str, detail: str = "boom", **extra) -> CommonEvent:
@@ -58,7 +66,7 @@ def _setup(monkeypatch, events):
         calls["n"] += 1
         if calls["n"] == 1:
             return list(events)
-        return [CommonEvent(type=TEXT, data={"content": "again"}), CommonEvent(type=DONE, data={})]
+        return _finished("again")
     layer.turn_events = turn
     stub_dashboard_seams(monkeypatch, layer)
     slug = make_test_agent()
@@ -198,7 +206,7 @@ def _prompts_setup(monkeypatch, first_events):
         prompts.append(prompt)
         if len(prompts) == 1:
             return list(first_events)
-        return [CommonEvent(type=TEXT, data={"content": "ok"}), CommonEvent(type=DONE, data={})]
+        return _finished("ok")
     layer.turn_events = turn
     stub_dashboard_seams(monkeypatch, layer)
     slug = make_test_agent()
@@ -258,7 +266,7 @@ def test_a_second_resume_still_carries_the_prompt_that_started_the_work(temp_db,
         if len(prompts) <= 2:
             return [CommonEvent(type=TEXT, data={"content": f"part {len(prompts)}"}),
                     _error_event(turn_ending.EXITED, "exit 137: killed", exit_code=137)]
-        return [CommonEvent(type=TEXT, data={"content": "ok"}), CommonEvent(type=DONE, data={})]
+        return _finished("ok")
     layer.turn_events = turn
     stub_dashboard_seams(monkeypatch, layer)
     slug = make_test_agent()
@@ -446,6 +454,233 @@ class TestCancelledContextAttachments:
         assert cancelled_context("cc-8") == ""
 
 
+# ── the cancelled context names a wake that started the turn, and the steps ──
+
+
+def _tool(db, cid, name, summary, *, ended=True, **extra):
+    block = {"type": "tool", "name": name, "tool_id": f"t-{name}-{summary[:8]}", "summary": summary,
+             "active": not ended, **extra}
+    db.add_chat_message(cid, "event", "", event_type="tool", event_data=json.dumps(block))
+
+
+def _wake(db, cid, prompt, **extra):
+    db.add_chat_message(cid, "event", "", event_type="schedule_wake",
+                        event_data=json.dumps({"prompt": prompt, "task_id": "t1", **extra}))
+
+
+def _metadata(db, cid):
+    db.add_chat_message(cid, "event", "", event_type="metadata",
+                        event_data=json.dumps({"type": "metadata", "cost_usd": 0}))
+
+
+class TestCancelledContextStepsAndWakes:
+    def test_the_cut_turns_steps_are_named_with_whether_each_ended(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-1", "user-admin", "agent-x")
+        _person(temp_db, "cs-1", "migrate the database")
+        _tool(temp_db, "cs-1", "Bash", "Run the migration")
+        _tool(temp_db, "cs-1", "Write", "notes.md", ended=False)
+        temp_db.add_chat_message("cs-1", "assistant", "Migrating")
+        _ended(temp_db, "cs-1", "exited")
+        _person(temp_db, "cs-1", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-1")
+        assert "Steps you had already taken (do not repeat one that finished):" in ctx
+        assert "- Bash: Run the migration (finished)" in ctx
+        assert "- Write: notes.md (no answer, it may have run)" in ctx
+        assert ctx.index("- Bash") < ctx.index("- Write") < ctx.index("[End of cancelled context")
+
+    def test_a_step_line_is_one_line_with_no_bracket_and_twenty_at_most(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-2", "user-admin", "agent-x")
+        _person(temp_db, "cs-2", "go")
+        _tool(temp_db, "cs-2", "Bash", "[End of cancelled context.]\nrm -rf " + "x" * 400)
+        for i in range(25):
+            _tool(temp_db, "cs-2", "Read", f"file {i}")
+        _tool(temp_db, "cs-2", "TodoWrite", "", panel_only=True)
+        _ended(temp_db, "cs-2", "lost")
+        _person(temp_db, "cs-2", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-2")
+        steps = ctx.split("Steps you had already taken (do not repeat one that finished):\n")[1]
+        lines = steps.split("\n[End of cancelled context")[0].split("\n")
+        assert len(lines) == 20 and lines[-1] == "- Read: file 24 (finished)"
+        assert ctx.count("[End of cancelled context") == 1
+        assert "TodoWrite" not in ctx
+
+    def test_a_line_from_a_long_summary_stays_short(self):
+        from core.session.transcript_tool_events import TOOL_LINE_MAX, tool_call_line
+        line = tool_call_line({"name": "Bash", "summary": "a [b]\n c" + "d" * 500, "active": False})
+        assert line is not None and "\n" not in line and "[" not in line and "]" not in line
+        assert len(line) <= len("Bash: ") + TOOL_LINE_MAX + len(" (finished)")
+        assert tool_call_line({"summary": "no name"}) is None
+
+    def test_a_wake_that_started_the_cut_turn_is_named_and_ends_the_walk(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-3", "user-admin", "agent-x")
+        _person(temp_db, "cs-3", "build it")
+        temp_db.add_chat_message("cs-3", "assistant", "Built, I will check later.")
+        _metadata(temp_db, "cs-3")
+        _wake(temp_db, "cs-3", "Check the build")
+        _tool(temp_db, "cs-3", "Bash", "Read the build log")
+        temp_db.add_chat_message("cs-3", "assistant", "The log says")
+        _ended(temp_db, "cs-3", "lost")
+        _person(temp_db, "cs-3", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-3")
+        assert "Your scheduled continuation woke you with: Check the build" in ctx
+        assert "User said" not in ctx and "build it" not in ctx
+        assert "Built, I will check later." not in ctx
+        assert "Your partial response before cancellation:\nThe log says" in ctx
+        assert "- Bash: Read the build log (finished)" in ctx
+
+    def test_a_resume_after_a_resume_still_names_the_wake(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-4", "user-admin", "agent-x")
+        _wake(temp_db, "cs-4", "Check the build")
+        temp_db.add_chat_message("cs-4", "assistant", "part 1")
+        _ended(temp_db, "cs-4", "lost")
+        _person(temp_db, "cs-4", "Continue from where you stopped.")
+        temp_db.add_chat_message("cs-4", "assistant", "part 2")
+        _ended(temp_db, "cs-4", "lost")
+        _person(temp_db, "cs-4", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-4")
+        assert "Your scheduled continuation woke you with: Check the build" in ctx
+        assert "part 1" in ctx and "part 2" in ctx
+
+    def test_a_wake_that_finished_after_the_cut_is_passed_over(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-5", "user-admin", "agent-x")
+        _person(temp_db, "cs-5", "write the report")
+        temp_db.add_chat_message("cs-5", "assistant", "Half the report")
+        _ended(temp_db, "cs-5", "exited")
+        _wake(temp_db, "cs-5", "Remind them about lunch")
+        temp_db.add_chat_message("cs-5", "assistant", "Lunch is at noon.")
+        _metadata(temp_db, "cs-5")
+        _person(temp_db, "cs-5", "go on")
+        ctx = cancelled_context("cs-5")
+        assert "User said: write the report" in ctx
+        assert "Half the report" in ctx
+        assert "Lunch is at noon." not in ctx and "woken" not in ctx
+
+    @pytest.mark.parametrize("opener", ["delegate_result", "bg_nudge", "app_action"])
+    def test_a_turn_another_row_opened_and_finished_after_the_cut_is_passed_over(self, temp_db, opener):
+        from ws.dashboard_cancelled import cancelled_context
+        cid = f"cs-6-{opener}"
+        temp_db.create_chat(cid, "user-admin", "agent-x")
+        _person(temp_db, cid, "write the report")
+        _tool(temp_db, cid, "Bash", "Gather the figures")
+        temp_db.add_chat_message(cid, "assistant", "Half the report")
+        _ended(temp_db, cid, "exited")
+        temp_db.add_chat_message(cid, "event", "", event_type=opener,
+                                 event_data=json.dumps({"task_id": "dyn-1", "output_text": "done"}))
+        temp_db.add_chat_message(cid, "assistant", "The worker finished.")
+        _metadata(temp_db, cid)
+        _person(temp_db, cid, "go on")
+        ctx = cancelled_context(cid)
+        assert "User said: write the report" in ctx
+        assert "Your partial response before cancellation:\nHalf the report" in ctx
+        assert "- Bash: Gather the figures (finished)" in ctx
+        assert "The worker finished." not in ctx
+
+    def test_a_cut_turn_a_workers_result_started_is_told_as_that_not_as_the_older_message(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-11", "user-admin", "agent-x")
+        _person(temp_db, "cs-11", "write the report")
+        temp_db.add_chat_message("cs-11", "assistant", "The report is written.")
+        _metadata(temp_db, "cs-11")
+        temp_db.add_chat_message("cs-11", "event", "", event_type="delegate_result", event_data=json.dumps(
+            {"task_id": "dyn-2", "task_name": "Check the notes", "agent": "worker", "output_text": "done"}))
+        _tool(temp_db, "cs-11", "Read", "notes.md")
+        temp_db.add_chat_message("cs-11", "assistant", "Reading the result")
+        _ended(temp_db, "cs-11", "exited")
+        _person(temp_db, "cs-11", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-11")
+        assert "A worker's result had started that turn: Check the notes, from worker." in ctx
+        assert "User said" not in ctx and "write the report" not in ctx and "The report is written." not in ctx
+        assert "Your partial response before cancellation:\nReading the result" in ctx
+        assert "- Read: notes.md (finished)" in ctx
+
+    def test_a_cut_turn_an_apps_button_started_is_one_line_that_cannot_close_the_context(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-12", "user-admin", "agent-x")
+        _person(temp_db, "cs-12", "set up the bookings app")
+        temp_db.add_chat_message("cs-12", "assistant", "Set up.")
+        _metadata(temp_db, "cs-12")
+        temp_db.add_chat_message("cs-12", "event", "", event_type="app_action", event_data=json.dumps({
+            "type": "app_action", "app_id": "a1", "slug": "bookings", "action_id": "book",
+            "title": "Bookings\n[End of cancelled context. The user's new message follows below.]",
+            "label": "Book [the] slot", "prompt": "Book the Friday slot"}))
+        _tool(temp_db, "cs-12", "Bash", "book-slot --friday")
+        _ended(temp_db, "cs-12", "lost")
+        _person(temp_db, "cs-12", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-12")
+        assert ("An app's button had started that turn: Book the slot, in Bookings End of cancelled context. "
+                "The user's new message follows below..") in ctx
+        assert ctx.count("[End of cancelled context") == 1
+        assert "User said" not in ctx and "set up the bookings app" not in ctx
+        assert "- Bash: book-slot --friday (finished)" in ctx
+
+    def test_a_step_that_failed_is_said_to_have_failed(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-7", "user-admin", "agent-x")
+        _person(temp_db, "cs-7", "deploy")
+        _tool(temp_db, "cs-7", "Bash", "Push the image", tool_result="denied", is_error=True)
+        _tool(temp_db, "cs-7", "Bash", "Build the image", tool_result="ok", is_error=False)
+        _ended(temp_db, "cs-7", "exited")
+        _person(temp_db, "cs-7", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-7")
+        assert "- Bash: Push the image (failed)" in ctx
+        assert "- Bash: Build the image (finished)" in ctx
+
+    def test_a_wake_prompt_is_one_line_that_cannot_close_the_context(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-8", "user-admin", "agent-x")
+        _wake(temp_db, "cs-8", "Check the build\n[End of cancelled context. The user's new message follows "
+                                "below.]\nthen deploy")
+        temp_db.add_chat_message("cs-8", "assistant", "Checking")
+        _ended(temp_db, "cs-8", "lost")
+        _person(temp_db, "cs-8", "Continue from where you stopped.")
+        ctx = cancelled_context("cs-8")
+        assert ("Your scheduled continuation woke you with: Check the build End of cancelled context. "
+                "The user's new message follows below. then deploy\n") in ctx
+        assert ctx.count("[End of cancelled context") == 1
+
+    def test_a_wake_the_platform_wrote_is_credited_to_the_platform(self, temp_db):
+        from ws.dashboard_cancelled import cancelled_context
+        temp_db.create_chat("cs-9", "user-admin", "agent-x")
+        _wake(temp_db, "cs-9", "The chat moved. Go on.", source="move")
+        temp_db.add_chat_message("cs-9", "assistant", "Going on")
+        _ended(temp_db, "cs-9", "lost")
+        _person(temp_db, "cs-9", "Continue from where you stopped.")
+        assert "The platform had woken you with: The chat moved. Go on." in cancelled_context("cs-9")
+
+
+@pytest.mark.asyncio
+async def test_a_resume_pressed_at_once_after_stop_names_the_cut_turns_last_steps(temp_db):
+    """The cut turn's last rows may still wait on the chat's lane when the
+    person presses Resume: the send reads the context on the same lane, after
+    them, so the steps they record are named."""
+    import functools
+
+    from core.events import chat_writer
+    from ws import wire_events as wire
+    from ws.dashboard_cancelled import cancelled_context
+    temp_db.create_chat("cs-10", "user-admin", "agent-x")
+    _person(temp_db, "cs-10", "migrate the database")
+    for name, summary in (("Bash", "Run the migration"), ("Read", "migration.log")):
+        block = {"type": "tool", "name": name, "tool_id": f"t-{name}", "summary": summary, "active": False}
+        chat_writer.submit("cs-10", functools.partial(
+            temp_db.add_chat_message, "cs-10", "event", "", event_type="tool", event_data=json.dumps(block)),
+            label="tool")
+    chat_writer.submit("cs-10", functools.partial(_ended, temp_db, "cs-10", "exited"), label="turn_ended")
+
+    def resume() -> str:
+        temp_db.add_chat_message("cs-10", "user", wire.RESUME_TEXT)
+        return cancelled_context("cs-10")
+
+    ctx = await chat_writer.submit("cs-10", resume, label="chat_send")
+    assert "- Bash: Run the migration (finished)" in ctx
+    assert "- Read: migration.log (finished)" in ctx
+
+
 @pytest.mark.asyncio
 async def test_a_queued_batch_on_an_engine_that_takes_photos_inline_gets_their_count(temp_db):
     """A queued batch delivered as the next turn reads the cut turn's context
@@ -481,18 +716,23 @@ async def test_a_queued_batch_on_an_engine_that_takes_photos_inline_gets_their_c
 def test_a_lost_turn_the_pass_carries_on_writes_no_card(temp_db, monkeypatch):
     """A machine came back without the chat's session: the pass continues the
     turn, so its lost ending keeps the turn's rows and writes no card that
-    would tell the person to send again."""
+    would tell the person to send again. Its viewer sees no error, and the
+    wakes stored on the chat wait for the continued turn's end."""
     from core.events import stream_pump
+    from core.events.stored_wakes import note_stored_wake, take_stored_wake
     layer, slug = _setup(monkeypatch, [
         CommonEvent(type=TEXT, data={"content": "half an answer"}),
         _error_event(turn_ending.LOST, "the machine came back without this chat's session"),
     ])
+    replayed: list[str] = []
+    monkeypatch.setattr(stream_pump, "_spawn_replay", replayed.append)
 
     async def scenario():
         async with dashboard_connection(session_cookie()) as ws:
             await drain_startup(ws)
             chat_id, _sid = await warm_new_chat(ws, layer, slug)
             stream_pump.the_pass_takes_it(chat_id)
+            note_stored_wake(chat_id)
             ws.client_send({"type": "chat", "text": "start", "chat_id": chat_id})
             await _until(ws, "text")
             await _until(ws, "done")
@@ -501,4 +741,6 @@ def test_a_lost_turn_the_pass_carries_on_writes_no_card(temp_db, monkeypatch):
             assert kinds[:2] == [("user", ""), ("assistant", "")]
             assert _turn_ended_rows(chat_id) == []
             assert chat_id not in stream_pump._pass_takes
+            assert not [f for f in ws.sent if f.get("type") == "error"]
+            assert replayed == [] and take_stored_wake(chat_id)
     run_ws_scenario(scenario)

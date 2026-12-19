@@ -43,6 +43,7 @@ from core.credentials.mcp_gateway import (
     CliCredential,
     ExitCredential,
     GatewayCredential,
+    Refusal,
     TokenCredential,
 )
 
@@ -58,6 +59,12 @@ MCP_FETCH_TOKEN_TTL_S = TOKEN_RENEWAL_LIFE_S
 
 # session_id -> mcp_name -> SecretBundle.  IN-MEMORY ONLY (see module docstring).
 _store: dict[str, dict[str, SecretBundle]] = {}
+# session_id -> the tool keys taken out of it (``withdraw``): no later
+# provision or reinstall of the session holds them, until its purge.
+_withdrawn: dict[str, set[str]] = {}
+
+#: What a call through a tool taken out of its session answers.
+ACCOUNT_LEFT = "This account no longer works for the agent. The tool did not use it."
 
 
 @dataclass
@@ -94,17 +101,64 @@ def provision(session_id: str, secrets: dict[str, SecretBundle]) -> None:
     Called at MCP materialization and re-called on every (re)warmup, so the
     store always reflects the latest build. An empty/falsy mapping clears the
     session (nothing to broker). A bundle whose account token expires takes
-    the tool's renewal token here, where the session's id is known."""
+    the tool's renewal token here, where the session's id is known. A tool
+    ``withdraw`` took out of the session is left out."""
     if not session_id:
         return
     if secrets:
+        gone = _withdrawn.get(session_id, ())
+        secrets = {mcp: bundle for mcp, bundle in secrets.items() if mcp not in gone}
         for mcp, bundle in secrets.items():
             token = getattr(bundle, "token", None)
             if token is not None and token.renews:
                 bundle.env[TOKEN_RENEWAL_ENV] = mint_renewal(session_id, mcp)
-        _store[session_id] = dict(secrets)
+        _store[session_id] = secrets
     else:
         _store.pop(session_id, None)
+
+
+def installed(session_id: str) -> dict[str, SecretBundle] | None:
+    """The bundles a session holds, as installed: ``reinstall`` puts back
+    what a later ``provision`` replaced."""
+    return _store.get(session_id)
+
+
+def reinstall(session_id: str, bundles: dict[str, SecretBundle] | None) -> None:
+    """Put back bundles ``installed`` read, None for none, less a tool
+    ``withdraw`` took out since."""
+    if bundles is None:
+        _store.pop(session_id, None)
+    else:
+        for key in _withdrawn.get(session_id, ()):
+            bundles.pop(key, None)
+        _store[session_id] = bundles
+
+
+def withdraw(session_id: str, keys) -> None:
+    """Take the tools ``keys`` out of a session: their bundles go from the
+    one it holds, in place (the object a start recorded stays the same), and
+    no later ``provision`` or ``reinstall`` of the session holds them, until
+    its purge. Every reader then finds nothing, as for a tool the session
+    never had; ``withdrawn`` lets a door say why."""
+    keys = set(keys)
+    if not session_id or not keys:
+        return
+    _withdrawn.setdefault(session_id, set()).update(keys)
+    held = _store.get(session_id)
+    if held is not None:
+        for key in keys:
+            held.pop(key, None)
+
+
+def withdrawn(session_id: str, key: str) -> bool:
+    """Whether ``withdraw`` took the tool ``key`` out of the session."""
+    return key in _withdrawn.get(session_id, ())
+
+
+def left_refusal(session_id: str, key: str) -> Refusal | None:
+    """The refusal a call through a tool ``withdraw`` took out of the
+    session answers with, None for any other tool."""
+    return Refusal("account_left", ACCOUNT_LEFT) if withdrawn(session_id, key) else None
 
 
 def get(session_id: str, mcp: str) -> SecretBundle | None:
@@ -167,6 +221,7 @@ def purge_session(session_id: str) -> None:
     replayed afterwards (within its TTL) finds nothing. The gateway forgets
     the session's descriptor and tells the push registry."""
     _store.pop(session_id, None)
+    _withdrawn.pop(session_id, None)
     from core.credentials import mcp_gateway
     mcp_gateway.on_purge(session_id)
 

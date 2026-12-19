@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -273,7 +275,7 @@ def _assert_sandbox_headers(resp):
     csp = resp.headers["content-security-policy"]
     assert csp.startswith("sandbox allow-scripts;")
     assert resp.headers["x-frame-options"] == "SAMEORIGIN"
-    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["cache-control"] == "private, no-store"
     assert resp.headers["x-content-type-options"] == "nosniff"
     assert resp.headers["referrer-policy"] == "no-referrer"
     assert resp.headers["content-type"].startswith("text/html")
@@ -302,9 +304,9 @@ def test_serve_ui_fragment_wrapped_with_concrete_origin_csp(agent_tree, tmp_path
 def test_csp_origin_prefers_public_url_on_matching_host(agent_tree, tmp_path, monkeypatch):
     """Behind cloudflared→nginx a dropped X-Forwarded-Proto pins an http://
     CSP under an https:// page — the browser then blocks every /ui-kit
-    subresource and artifacts render UNSTYLED (live trusted-VM find,
-    2026-07-10). When Host matches DASHBOARD_PUBLIC_URL, its origin wins
-    verbatim; any other host keeps the request-derived origin."""
+    subresource and artifacts render UNSTYLED. When Host matches
+    DASHBOARD_PUBLIC_URL, its origin wins verbatim; any other host keeps
+    the request-derived origin."""
     f = agent_tree / "workspace" / "frag.html"
     f.write_text("<p>x</p>")
     token = _mint_ui_token(str(f))
@@ -376,7 +378,7 @@ def test_serve_ui_runtime_carries_open_url_bridge(agent_tree, tmp_path):
     # In-page anchors and non-http schemes are left alone; PATH hrefs are
     # intercepted only to CANCEL them (a relative navigation can't load
     # under this CSP and replaced the artifact with the browser's
-    # "refused to connect" page — verified live on T1 2026-07-26).
+    # "refused to connect" page).
     assert "raw.charAt(0) === '#'" in body
     assert r"/^[a-z][a-z0-9+.\-]*:/i" in body
 
@@ -676,6 +678,8 @@ def test_serve_ui_runtime_carries_action_ack_bridge(agent_tree, tmp_path):
     body = client.get(f"/v1/ui/{token}").text
     assert "action_ack" in body
     assert "otodock:action-ack" in body
+    # The host's plain sentence rides beside the reason's code.
+    assert "sentence: String(e.data.sentence || '')" in body
     assert "otodock = { send:" in body.replace("window.", "")
 
 
@@ -876,6 +880,55 @@ def test_serve_ui_refuses_swapped_symlink(agent_tree, tmp_path):
 
 
 # ── the wrapper's dark variant, the asset routes' font header ────────────────
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_a_download_link_is_bridged_like_any_link_and_never_moves_the_frame():
+    """A click on a link the frame cannot follow is cancelled, so the frame
+    keeps its page: an http(s) link goes to the host as ``open_url``, a
+    relative one is cancelled, and a ``download`` link of another scheme is
+    cancelled too, since the frame may start no download."""
+    from api.media.ui import UI_RUNTIME
+    body = UI_RUNTIME[UI_RUNTIME.index("<script>") + len("<script>"):]
+    body = body[: body.index("</script>")]
+    harness = """
+      var clicks = [], posted = [];
+      globalThis.window = globalThis;
+      globalThis.parent = {postMessage: function(m){ posted.push(m); }};
+      globalThis.addEventListener = function(t, cb){ if (t === 'click') clicks.push(cb); };
+      globalThis.document = {documentElement: {scrollHeight: 1, classList: {toggle: function(){}}},
+                             addEventListener: function(){}, querySelector: function(){ return null; }};
+      globalThis.ResizeObserver = function(){ this.observe = function(){}; };
+      globalThis.requestAnimationFrame = function(){};
+      globalThis.matchMedia = function(){ return {matches: false, addEventListener: function(){}}; };
+      globalThis.location = {search: '', pathname: '/v1/ui/t', protocol: 'https:', host: 'h'};
+    """
+    tail = """
+      function click(href, download) {
+        var a = {getAttribute: function(){ return href; },
+                 hasAttribute: function(n){ return n === 'download' && download; }};
+        var e = {target: {closest: function(){ return a; }}, cancelled: false,
+                 preventDefault: function(){ this.cancelled = true; }};
+        posted.length = 0;
+        clicks.forEach(function(cb){ cb(e); });
+        return [e.cancelled, posted.filter(function(m){ return m && m.type === 'open_url'; }).length];
+      }
+      console.log(JSON.stringify({
+        https_download: click('https://example.com/a.pdf', true),
+        relative_download: click('files/a.pdf', true),
+        blob_download: click('blob:abc', true),
+        data_download: click('data:text/plain,x', true),
+        anchor_download: click('#top', true),
+        mail: click('mailto:a@b.c', false),
+        https: click('https://example.com', false),
+      }));
+    """
+    out = subprocess.run(["node", "-e", harness + body + tail], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr[-800:]
+    seen = json.loads(out.stdout.strip().splitlines()[-1])
+    assert seen == {"https_download": [True, 1], "relative_download": [True, 1], "blob_download": [True, 0],
+                    "data_download": [True, 0], "anchor_download": [False, 0], "mail": [False, 0],
+                    "https": [True, 1]}
 
 
 def test_runtime_declares_the_dark_variant_in_both_document_kinds():

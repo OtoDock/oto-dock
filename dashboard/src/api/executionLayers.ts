@@ -10,6 +10,7 @@ import { apiFetch } from './auth'
 import type { EngineDescriptor } from './engineDescriptor'
 import { ENGINE_SUBSCRIPTION_STATUS, type EngineSubscriptionStatus } from '../lib/status/engineSubscription'
 import { apiJson, withMessage } from '../lib/http/apiJson'
+import { detailSentence } from '../lib/http/serverSentence'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -319,7 +320,7 @@ export function useDeleteLocalEndpoint() {
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw Object.assign(new Error(err.detail || 'Could not remove the local server'), { status: res.status })
+        throw Object.assign(new Error(detailSentence(err.detail) || 'Could not remove the local server'), { status: res.status })
       }
       return res.json()
     },
@@ -472,7 +473,7 @@ export function useDeleteSubscription() {
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw Object.assign(new Error(err.detail || 'Failed to delete subscription'), { status: res.status })
+        throw Object.assign(new Error(detailSentence(err.detail) || 'Failed to delete subscription'), { status: res.status })
       }
       return res.json()
     },
@@ -671,7 +672,7 @@ export function useExchangeClaudeOAuth() {
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw new ClaudeExchangeError(res.status, err.detail || 'Failed to exchange OAuth code')
+        throw new ClaudeExchangeError(res.status, detailSentence(err.detail) || 'Failed to exchange OAuth code')
       }
       return res.json()
     },
@@ -691,20 +692,49 @@ const SECOND_ACCOUNT_ADVICE =
   'To add a different account, sign out of platform.claude.com in this browser first. ' +
   'You can also use a private window. Then start again.'
 
-/** The message when a paste matched an account that is already connected. */
-export function alreadyConnectedMessage(email: string): string {
+/** The message when a sign-in matched an account that is already
+ *  connected, naming its e-mail when the row has one (a ChatGPT row names
+ *  its account by an id, which is never shown): a Claude paste's with how
+ *  to add a different account (also the admin Setup form's, which is how
+ *  an admin refreshes a login that ends soon), a ChatGPT sign-in's
+ *  (`advice` false) without, since that advice is Claude's alone. */
+export function alreadyConnectedMessage(email: string, advice = true): string {
   return (
-    `That is the account you already connected: ${email || 'the same account'}. ` +
-    `Its login was refreshed and no new account was added. ${SECOND_ACCOUNT_ADVICE}`
+    (email ? `${email} is already connected. ` : 'This account is already connected. ') +
+    'Its login was refreshed. No new account was added.' +
+    (advice ? ` ${SECOND_ACCOUNT_ADVICE}` : '')
   )
 }
 
-/** The admin Setup form's answer when a paste matched an active account: the
- *  form is also how an admin renews a login that ends soon. */
-export function renewedMessage(email: string): string {
+/** What a Reconnect's sign-in did when it landed on another row than the one
+ *  clicked: another account was added (`added`) or an account already
+ *  connected was renewed, and the clicked one was not. Null when the clicked
+ *  row is the one the sign-in renewed. Settings' Reconnect says it, for a
+ *  Claude paste and for a ChatGPT sign-in alike. */
+export function reconnectNotice(reconnect: Subscription | null, sub: Subscription | undefined, added: boolean): string | null {
+  if (!reconnect || !sub || sub.id === reconnect.id) return null
+  const who = accountEmail(sub.oauth_email) || 'a different account'
+  if (reconnect.status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE) {
+    const clicked = accountName(reconnect, 'the account you chose')
+    const when = loginEndsIn(reconnect)
+    return (
+      (added
+        ? `You signed in as ${who}, so a new subscription was added. `
+        : `You signed in as ${who}. That account is already connected, and its login was refreshed. `) +
+      (when === 'now'
+        ? `The login of “${clicked}” is ending now. `
+        : when
+          ? `The login of “${clicked}” still ends ${when}. `
+          : `The login of “${clicked}” was not refreshed. `) +
+      'To refresh it, press Reconnect again and sign in as that account.'
+    )
+  }
+  const dead = accountName(reconnect, 'the expired account')
   return (
-    `Renewed ${email || 'the account'}: its login is fresh again. ` +
-    `No new account was added. ${SECOND_ACCOUNT_ADVICE}`
+    (added
+      ? `You signed in as ${who}, so a new subscription was added. `
+      : `You signed in as ${who}, which is already connected. `) +
+    `“${dead}” is still expired. Reconnect that exact account to revive it, or remove it.`
   )
 }
 
@@ -712,9 +742,18 @@ export function renewedMessage(email: string): string {
 // OpenAI OAuth flow (server-side codex login)
 // ---------------------------------------------------------------------------
 
+/** Whose account a sign-in is stored for: the account the agents share, or
+ *  the person's own (the start's `owner_type`). */
+export const SIGN_IN_OWNER = { PLATFORM: 'platform', USER: 'user' } as const
+export type SignInOwner = (typeof SIGN_IN_OWNER)[keyof typeof SIGN_IN_OWNER]
+
+/** A device-code sign-in's state as the status poll answers it. */
+export const DEVICE_LOGIN = { PENDING: 'pending', COMPLETED: 'completed', FAILED: 'failed' } as const
+export type DeviceLoginState = (typeof DEVICE_LOGIN)[keyof typeof DEVICE_LOGIN]
+
 export function useStartOpenAIOAuth() {
   return useMutation({
-    mutationFn: async ({ layer, ownerType }: { layer: string; ownerType: 'platform' | 'user' }) => {
+    mutationFn: async ({ layer, ownerType }: { layer: string; ownerType: SignInOwner }) => {
       return apiJson<{ url: string; user_code: string; login_id: string }>('/v1/oauth/openai/start', {
         method: 'POST',
         body: JSON.stringify({ layer, owner_type: ownerType }),
@@ -726,16 +765,16 @@ export function useStartOpenAIOAuth() {
 export function useOpenAIOAuthStatus() {
   return useMutation({
     mutationFn: async ({ loginId }: { loginId: string }) => {
-      return apiJson<{ status: 'pending' | 'completed' | 'failed'; message?: string }>(`/v1/oauth/openai/status?login_id=${encodeURIComponent(loginId)}`, {}, 'Status check failed')
+      return apiJson<{ status: DeviceLoginState; message?: string }>(`/v1/oauth/openai/status?login_id=${encodeURIComponent(loginId)}`, {}, 'Status check failed')
     },
   })
 }
 
-/** A finish that answers "not found" met a login an earlier finish already
- *  consumed, with the subscription stored; any other refusal is a real one
- *  and belongs on the card. */
-export function loginAlreadyFinished(err: unknown): boolean {
-  return err instanceof Error && /not found/i.test(err.message)
+/** What a ChatGPT sign-in's finish stored: `created` is false when it
+ *  renewed an account already connected. */
+export interface OpenAIFinish {
+  subscription: Subscription
+  created: boolean
 }
 
 export function useFinishOpenAIOAuth() {
@@ -743,7 +782,7 @@ export function useFinishOpenAIOAuth() {
   return useMutation({
     mutationKey: ENGINE_ACCOUNT,
     mutationFn: async ({ loginId, layer, label }: { loginId: string; layer: string; label?: string }) => {
-      return apiJson<{ subscription?: Subscription; created?: boolean }>('/v1/oauth/openai/finish', {
+      return apiJson<OpenAIFinish>('/v1/oauth/openai/finish', {
         method: 'POST',
         body: JSON.stringify({ login_id: loginId, layer, label }),
       }, 'Failed to finish OpenAI login')

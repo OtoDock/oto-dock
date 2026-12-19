@@ -226,7 +226,7 @@ def test_the_indirect_forms_ask():
     for cmd in INDIRECT:
         d = path_shell._check_bash(cmd, ctx)
         assert d.allowed and d.permission_tier == "ask", (cmd, d)
-    # A name the shell builds through ``eval`` stays a read: no cheap rule
-    # reads it.
+    # A name the shell builds through ``eval``: the outer shell fills the
+    # string in, which asks (``ShellWord.filled_in``).
     d = path_shell._check_bash('x=PROXY_API_KEY; eval "echo \\$$x"', ctx)
-    assert d.allowed and d.permission_tier == "read", d
+    assert d.allowed and d.permission_tier == "ask", d

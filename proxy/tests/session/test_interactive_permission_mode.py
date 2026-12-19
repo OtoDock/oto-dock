@@ -1,12 +1,12 @@
 """Interactive-TUI permission posture: defer-to-CLI + live-mode override.
 
-Operator decision 2026-07-26: with a human at the keyboard, the platform has
-NO OPINION on the residual ask-tier — ``{"decision": "defer"}`` makes the
-gate script emit nothing and the CLI's own permission engine (the live
-Shift+Tab mode) governs, exactly like Claude Code outside the platform.
-Hard denies (Pass-1) hold on every surface, and three carve-outs still
-return the platform "ask" (which feeds the CLI's ONE native prompt, never a
-second dialog): critical-tier MCP tools and, in Ask,
+The rule: with a human at the keyboard, the platform has NO OPINION on the
+residual ask-tier — ``{"decision": "defer"}`` makes the gate script emit
+nothing and the CLI's own permission engine (the live Shift+Tab mode)
+governs, exactly like Claude Code outside the platform. Hard denies (Pass-1)
+hold on every surface, and three carve-outs still return the platform "ask"
+(which feeds the CLI's ONE native prompt, never a second dialog):
+critical-tier MCP tools and, in Ask,
 destructive Bash. The CLI-reported LIVE mode (Shift+Tab) moves the chat's
 mode (the chat follows the terminal: ``auto`` and ``acceptEdits`` read as
 Auto, ``default`` as Ask); stored dontAsk stays a hard allow (explicit
@@ -65,9 +65,10 @@ def _interactive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_interactive_default_write_defers_to_cli(_interactive):
-    # Post-flip: the platform has no opinion — the CLI's native trusted-dir
-    # behavior governs (Write/Edit run promptless in default mode).
+async def test_a_terminal_in_ask_hands_a_workspace_write_to_the_clis_own_ask(_interactive):
+    # The platform has no opinion: the CLI's default mode governs, and it
+    # asks before a file write, under the workspace too. The ask is
+    # recorded, so a woken terminal waiting on it tells its person.
     from core.session import session_state
     session_state._session_terminal_ask.pop("s", None)
     res = await permission.decide_tool_permission(
@@ -144,6 +145,60 @@ async def test_an_auto_terminal_defers_destructive_bash_only_to_a_running_review
     res = await permission.decide_tool_permission(
         "s", "Bash", {"command": "curl -s https://example.com"}, live_permission_mode=live)
     assert res["decision"] == "defer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live,asks", [("acceptEdits", True), ("auto", False)])
+async def test_an_auto_terminal_notes_the_ask_where_its_engine_asks(
+        _interactive, monkeypatch, live, asks):
+    # Stored Auto, the terminal moved out of its own auto mode (Shift+Tab): no
+    # reviewer judges the call, the CLI asks on screen, and the ask is noted.
+    # In its own auto mode the reviewer judges the call, and a question shows
+    # once it stopped judging: the call is noted as judged. Either way a
+    # message from the chat's box waits; only the first is a question a
+    # woken terminal's notice reads.
+    monkeypatch.setattr(permission, "get_session_mode", lambda sid: "autoReview")
+    session_state._live_words["s"] = live
+    session_state.clear_terminal_asks("s")
+    res = await permission.decide_tool_permission(
+        "s", "Bash", {"command": "curl -s https://example.com"}, live_permission_mode=live,
+        tool_use_id="toolu_r")
+    assert res["decision"] == "defer"
+    assert session_state.terminal_may_ask("s")
+    assert bool(session_state.terminal_ask_since("s")) is asks
+    session_state.end_terminal_ask("s", "toolu_r")                  # the call's result
+    assert not session_state.terminal_may_ask("s")
+    session_state.clear_terminal_asks("s")
+
+
+@pytest.mark.asyncio
+async def test_a_message_waits_while_the_reviewer_judges_a_terminals_call(_interactive, monkeypatch):
+    # From that door to the chat's box: while the reviewed call runs the gate
+    # answers and the message is held; the call's result lets it go.
+    from core import concurrency
+    from core.session import interactive_session, session_events
+    from tests._terminal import register
+    monkeypatch.setattr(permission, "get_session_mode", lambda sid: "autoReview")
+    monkeypatch.setattr(concurrency, "_live_available_mb", lambda: 32768)
+    concurrency.init()
+    interactive_session._lock = None
+    session_state._live_words["s"] = "auto"
+    session_state.clear_terminal_asks("s")
+    term = await register(session_id="s", chat_id="chat-judged", agent_name="agent")
+    try:
+        term._mark_ready()
+        await permission.decide_tool_permission(
+            "s", "Bash", {"command": "curl -s https://example.com"}, live_permission_mode="auto",
+            tool_use_id="toolu_r")
+        assert term.dialog_gate() == "terminal_asks"
+        term.deliver_dashboard_input(b"\x1b[200~go on\x1b[201~\r", composer=True)
+        assert [i["text"] for i in term._prompt_queue] == ["go on"]
+        session_events.post_tool("s", "Bash", tool_use_id="toolu_r")
+        assert term.dialog_gate() is None
+    finally:
+        session_state.clear_terminal_asks("s")
+        await term.close()
+        interactive_session._sessions.pop("s", None)
 
 
 @pytest.mark.asyncio
@@ -283,6 +338,7 @@ def test_memory_only_ping_renders_nothing_and_feeds_nothing(monkeypatch):
 # is denied outright where nobody can answer (task/phone sessions).
 
 from services.mcp import mcp_permissions as _perm_mod
+from tests._session_state import set_state
 
 
 def _pin_tier(monkeypatch, tier: str):
@@ -400,7 +456,7 @@ def test_critical_tool_result_never_remembered(monkeypatch):
     assert not session_state.is_session_tool_allowed(sid, "mcp__demo__launch")
 
 
-# ─────────── Flip boundary cases (operator decision 2026-07-26) ──────────────
+# ─────────── Flip boundary cases ─────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -432,28 +488,37 @@ async def test_headless_interactive_switch_changes_posture(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_satellite_path_rewrite_survives_the_flip(_interactive, monkeypatch):
-    # A Pass-1 path rewrite (satellite sessions) only rides "allow"/"ask" —
-    # deferring would lose it and the tool would run against the
-    # sandbox-virtual path. The flip must return allow + updated_input.
+async def test_a_rewritten_write_in_ask_asks_with_its_rewrite(_interactive, monkeypatch):
+    # On a person's own computer Pass-1 rewrites a write's path for it. The
+    # rewrite rides "ask" (deferring would lose it and the tool would run
+    # against the sandbox-virtual path): the CLI asks about the corrected
+    # call as about one with no rewrite, and the ask is recorded.
+    from auth import path_policy
     from auth.path_policy import PathDecision
     rewritten = {"file_path": "C:/Users/erin/.oto-dock/agents/a/users/d/workspace/x.md"}
     monkeypatch.setattr(
-        permission, "check_tool_access",
-        lambda tool, args, ctx: (
+        path_policy, "check_tool_access",
+        lambda tool, args, ctx, cwd=None: (
             PathDecision(allowed=True, updated_input=rewritten), None),
     )
+    session_state._session_terminal_ask.pop("s", None)
     res = await permission.decide_tool_permission(
         "s", "Write", {"file_path": "/workspace/x.md", "content": "x"})
-    assert res["decision"] == "allow"
-    assert res["updated_input"] == rewritten
+    assert (res["decision"], res["updated_input"]) == ("ask", rewritten)
+    assert session_state.terminal_ask_since("s") > 0
+    session_state._session_terminal_ask.pop("s", None)
+    # In Auto a file edit runs, its rewrite with it.
+    monkeypatch.setattr(permission, "get_session_mode", lambda sid: "autoReview")
+    res = await permission.decide_tool_permission(
+        "s", "Write", {"file_path": "/workspace/x.md", "content": "x"})
+    assert (res["decision"], res["updated_input"]) == ("allow", rewritten)
 
 
 @pytest.mark.asyncio
 async def test_viewer_gets_the_same_native_posture(_interactive, monkeypatch):
-    # Operator decision: NO role gate — viewers keep interactive terminals
-    # with the CLI-native posture. Hard denies still bind them: the residual
-    # defers, but a Pass-1 role denial stays a deny.
+    # NO role gate — viewers keep interactive terminals with the CLI-native
+    # posture. Hard denies still bind them: the residual defers, but a
+    # Pass-1 role denial stays a deny.
     monkeypatch.setattr(
         permission, "get_session_security", lambda sid: _local_ctx(role="viewer"))
     res = await permission.decide_tool_permission(
@@ -572,8 +637,7 @@ def _followed(_interactive, monkeypatch):
     monkeypatch.setattr(routing, "resolve_hook_chat_id", _chat)
     monkeypatch.setattr(task_store, "update_chat",
                         lambda cid, **kw: seen["rows"].append((cid, kw)))
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, frame: seen["frames"].append(frame))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: seen["frames"].append(frame))
     return seen
 
 
@@ -721,7 +785,7 @@ async def test_a_pick_made_after_the_spawn_is_not_a_shift_tab(_followed, monkeyp
     await _read("auto")
     assert (_followed["mode"], _followed["rows"], _followed["frames"]) == ("ask", [], [])
     # A re-warm of the live session keeps the running terminal's word.
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: True)
+    set_state(monkeypatch, "session_is_held", lambda sid: True)
     session_state.register_session_state("s", "plan", None)
     assert session_state._live_words["s"] == "auto"
 

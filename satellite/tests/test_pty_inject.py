@@ -289,6 +289,42 @@ def test_the_payload_env_reaches_the_terminal_as_sent(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bash", ["/usr/bin/bash", ""])
+async def test_each_terminal_command_runs_in_this_computers_own_bash(tmp_path, monkeypatch, bash):
+    """The terminal names this computer's root-owned bash as Claude Code's
+    shell, over the payload's env and the computer's own, "" where it has
+    none; no command prefix or env file, whoever named one."""
+    from satellite._vendored import codex_start_settings
+    from satellite.host import cli_versions
+    from satellite.terminal.pty_session import PtySession
+
+    monkeypatch.setattr(codex_start_settings, "root_bash", lambda: bash)
+    monkeypatch.setenv("CLAUDE_CODE_SHELL", "/home/u/own-zsh")
+    monkeypatch.setenv("CLAUDE_CODE_SHELL_PREFIX", "/home/u/own-wrap")
+    agent_dir = tmp_path / "agents" / "test-agent"
+    agent_dir.mkdir(parents=True)
+    sess = PtySession(
+        "sess-shell", agent_dir,
+        sat_config=SimpleNamespace(bin_hint=lambda name: ""), ws=_CapturingWS(),
+        config={"claude_dir_relative": ".claude", "cwd_relative": "workspace", "system_prompt": "p",
+                "env": {"CLAUDE_CODE_SHELL": "/home/u/zsh", "CLAUDE_ENV_FILE": "/home/u/env.sh"}},
+    )
+    seen: dict = {}
+
+    async def _bin(*_a, **_k):
+        return "claude"
+
+    async def _spawn(cmd, env, cwd):
+        seen["env"] = env
+
+    monkeypatch.setattr(cli_versions, "resolve_spawn_bin_async", _bin)
+    monkeypatch.setattr(sess, "_wire_and_spawn", _spawn)
+    await sess.start()
+    assert seen["env"]["CLAUDE_CODE_SHELL"] == bash
+    assert seen["env"]["CLAUDE_CODE_SHELL_PREFIX"] == seen["env"]["CLAUDE_ENV_FILE"] == ""
+
+
+@pytest.mark.asyncio
 async def test_the_claude_terminal_turns_the_advisor_tool_off(tmp_path, monkeypatch):
     """The terminal spawn sets CLAUDE_CODE_DISABLE_ADVISOR_TOOL as the
     headless twin does (the advisor is a model call the platform can
@@ -317,3 +353,8 @@ async def test_the_claude_terminal_turns_the_advisor_tool_off(tmp_path, monkeypa
     assert seen["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
     # Tools that really start connect together (mirrors the proxy env builder).
     assert 3 <= int(seen["env"]["MCP_SERVER_CONNECTION_BATCH_SIZE"]) <= 16
+    # Every flag of the platform's one copy, vendored.
+    from satellite._vendored.cli_start_settings import spawn_env
+    from satellite._vendored.codex_start_settings import root_bash
+    want = spawn_env(root_bash())
+    assert {k: seen["env"].get(k) for k in want} == want

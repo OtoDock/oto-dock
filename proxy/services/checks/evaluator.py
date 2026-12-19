@@ -1,5 +1,5 @@
-"""The one ``turn_end`` handler (CHECKS.md "One handler, filtered by
-applies"). At the end of a judged session's turn it resolves the session,
+"""The one ``turn_end`` handler.
+At the end of a judged session's turn it resolves the session,
 finds the checks attached to it — the agent's mandatory ones by
 ``applies``, the refs on the chat row — builds the changed set from the
 turn's tool record, evaluates each check whose condition matches (the
@@ -23,7 +23,7 @@ import time
 from auth import roles
 from core import layout
 from core.session import session_events, session_kind
-from core.session.visibility import is_synthetic_owner
+from core.session.visibility import is_synthetic_owner, runs_as_chat
 from services.checks import changed_set as cs, documents, kinds, render
 from services.checks.render import Verdict
 from services.scheduler import task_kinds
@@ -85,7 +85,7 @@ async def resolve_target(session_id: str, engine: str = "") -> cs.Target | None:
             return None
         kind = ("delegations" if (run_type == task_kinds.RUN_DELEGATE or chat.get("delegate_role") == "worker")
                 else "tasks")
-    elif client_type in (session_kind.DASHBOARD.name, "") and row_kind is session_kind.DASHBOARD:
+    elif client_type in (session_kind.DASHBOARD.name, "") and runs_as_chat(chat):
         kind = "chats"
     else:
         return None
@@ -137,14 +137,6 @@ def attached_checks(target: cs.Target) -> list[documents.CheckDoc]:
         out.append(found)
         seen.add(found.ref)
     return out
-
-
-def _last_user_message(chat_id: str) -> str:
-    from storage import database as task_store
-    for row in reversed(task_store.get_chat_messages(chat_id, limit=60)):
-        if row.get("role") == "user" and (row.get("content") or "").strip():
-            return row["content"]
-    return ""
 
 
 # ── the evaluation ──────────────────────────────────────────────────────────
@@ -255,7 +247,7 @@ def final_failure(chat_id: str, since_iso: str) -> str | None:
 
 def latest_failure(chat_id: str, since_iso: str = "") -> dict | None:
     """The newest failing verdict on a chat whose check has no later pass —
-    what a delegation's hand-back attaches (CHECKS.md). ``since_iso`` (the
+    what a delegation's hand-back attaches. ``since_iso`` (the
     run's start) keeps a reused worker chat's earlier runs out."""
     from storage.pg import get_conn
     with get_conn() as conn:
@@ -288,14 +280,9 @@ async def run_by_hand(session_id: str, ref: str, *, engine: str = "") -> dict:
     if check is None:
         raise LookupError(f"no check named {ref!r} on this agent (or among your own)")
     records = session_events.tool_records(session_id)
-    request = await asyncio.to_thread(_last_user_message, target.chat_id)
-
-    def _last_assistant() -> str:
-        for row in reversed(task_store.get_chat_messages(target.chat_id, limit=60)):
-            if row.get("role") == "assistant" and (row.get("content") or "").strip():
-                return row["content"]
-        return ""
-    result = await asyncio.to_thread(_last_assistant)
+    request = await asyncio.to_thread(task_store.get_last_user_message_text, target.chat_id, with_text=True)
+    result = await asyncio.to_thread(task_store.get_last_user_message_text, target.chat_id, with_text=True,
+                                     role="assistant")
     started = time.monotonic()
     round_no = int(session_events.rounds(session_id)) + 1
     changed = await cs.build(target, records, check_name=check.name, round_no=round_no,
@@ -319,8 +306,8 @@ async def run_by_hand(session_id: str, ref: str, *, engine: str = "") -> dict:
 
 
 def _announce_turn(target: cs.Target, ctx: session_events.TurnEndContext, verdicts: list[str]) -> None:
-    """``turn_finished`` on the sessions feed, for a chat's turn (CHECKS.md
-    "The catalog"); nothing costs when no app of the agent subscribes."""
+    """``turn_finished`` on the sessions feed, for a chat's turn;
+    nothing costs when no app of the agent subscribes."""
     if target.kind != "chats":
         return
     try:
@@ -345,7 +332,8 @@ async def on_turn_end(ctx: session_events.TurnEndContext):
     started = time.monotonic()
     round_no = int(ctx.rounds) + 1
     records = session_events.tool_records(ctx.session_id)
-    request = await asyncio.to_thread(_last_user_message, target.chat_id)
+    from storage import database as task_store
+    request = await asyncio.to_thread(task_store.get_last_user_message_text, target.chat_id, with_text=True)
     verdict_out = None
     judged: list[str] = []
     for check in checks:

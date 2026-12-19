@@ -72,6 +72,9 @@ services:
   otodock-postgres:
     image: ${POSTGRES_IMAGE:-postgres:16.16-alpine@sha256:81e77a4833487b8132fe4b00bedd39dc3f74b8641e387f19312a48f7de218c2e}
     restart: unless-stopped
+    # A clean stop writes its last checkpoint: about 35 s on a table of 780 MB,
+    # where Docker's 10 s would end it mid-write.
+    stop_grace_period: 60s
     logging: *default-logging
     environment:
       POSTGRES_DB: otodock
@@ -149,7 +152,7 @@ services:
 
   # --- The platform proxy (dashboard baked in) ---
   otodock-proxy:
-    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.0.0}
+    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.1.0}
     restart: unless-stopped
     logging: *default-logging
     # Graceful-stop budget: uvicorn's connection drain (up to 10s) + the 30s
@@ -197,7 +200,7 @@ services:
       PROXY_SERVICE_NAME: otodock-proxy
       # The image this proxy runs, so a compute machine on another server runs
       # the same one, rc tags included (the build overlay empties it).
-      OTODOCK_PROXY_IMAGE: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.0.0}
+      OTODOCK_PROXY_IMAGE: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.1.0}
       DOCKER_SOCKET_PROXY_HOST: docker-socket-proxy
       DOCKER_SOCKET_PROXY_PORT: "2375"
       OTODOCK_NETWORK: otodock
@@ -272,19 +275,26 @@ services:
       # every person's deleted personal files: proxy-only, never mounted
       # into a sidecar.
       - otodock-recover-bin:/opt/otodock/recover-bin
+      # The earlier versions of the documents a chat's preview shows. In the
+      # container's own layer a recreate would lose them.
+      - otodock-previews:/opt/otodock/preview-snapshots
       # The compute service's credential, written here by the proxy at every
       # start (read-only to the compute service).
       - otodock-compute-link:/opt/otodock/compute-link
     # No security_opt, no devices, no cap_add: the proxy starts no sandbox. An
     # override that adds them here widens the server for nothing, and upgrade.sh names it.
     # The proxy is the ONLY container that bridges every plane: `otodock` (the
-    # shared bridge of community MCPs and the phone, and the only non-internal net, so
-    # it provides the default route / internet egress), `socketproxy` (drive the
+    # shared bridge of the phone and the compute service, and of the Docker tools
+    # only where the proxy cannot find its own container; each tool has its own
+    # network, which the proxy joins; and the only non-internal net, so it
+    # provides the default route / internet egress), `socketproxy` (drive the
     # daemon), `otodock-data` (Postgres) and `otodock-internal` (file-tools +
     # Collabora). The other three nets are internal:true (no gateway); egress stays
     # via `otodock`.
     # `otodock-compute` (internal) carries the compute service's link alone:
     # the proxy answers it there by a name no other network knows.
+    # `otodock-render` (internal) is the render browser's one road, to the
+    # proxy at its pinned address there.
     networks:
       otodock: {}
       socketproxy: {}
@@ -293,10 +303,12 @@ services:
       otodock-compute:
         aliases: [otodock-proxy-compute]
         ipv4_address: ${OTODOCK_COMPUTE_PROXY_ADDRESS:-10.205.0.2}
+      otodock-render:
+        ipv4_address: ${OTODOCK_RENDER_PROXY_ADDRESS:-10.206.0.2}
     # Reach services on the Docker host (e.g. a local Ollama / OpenAI-compatible
     # LLM endpoint, or local STT/TTS) at host.docker.internal. The proxy is the
     # trusted control plane and only dials admin-configured endpoints — agents
-    # run netns-isolated (see SANDBOX.md). Admins configure local endpoints with
+    # run netns-isolated. Admins configure local endpoints with
     # a LAN IP or host.docker.internal (NOT localhost — that's the container).
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -326,14 +338,14 @@ services:
   # it, so an unguarded walk would restart every file's age at every up.
   # Non-fatal (a fresh volume is empty so it's effectively no-op).
   otodock-agents-init:
-    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.0.0}
+    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.1.0}
     user: "0:0"
     # This one-shot only chowns volumes — it needs NO network. Without this,
     # Compose creates a `<project>_default` bridge just for it, and on a host
     # whose 172.x pools are exhausted that bridge can grab a 192.168.x range
     # that overlaps the LAN and black-holes the host's own route. `none` keeps
     # it off every bridge so no default network is ever created. (Also pin the
-    # daemon's default-address-pools — see DOCKER-DEPLOYMENT.md host prereq.)
+    # daemon's default-address-pools on the host.)
     network_mode: "none"
     # It also writes Collabora's WOPI proof key, once (an existing key is
     # kept: removing the otodock-collabora-proof volume makes a new one), for
@@ -350,10 +362,10 @@ services:
       - sh
       - -lc
       - |
-        PATH=/usr/sbin:/usr/bin:/sbin:/bin find /opt/otodock/agents /opt/otodock/mcps/community /opt/otodock/compute-tools /opt/otodock/mcps/skills /opt/otodock/mcps/custom/ssh-hosts/keys /opt/otodock/sessions /opt/otodock/recover-bin /opt/otodock/compute /opt/otodock/compute-link \( ! -uid 1000 -o ! -gid 1000 \) -execdir chown -h 1000:1000 {} + 2>/dev/null
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin find /opt/otodock/agents /opt/otodock/mcps/community /opt/otodock/compute-tools /opt/otodock/mcps/skills /opt/otodock/mcps/custom/ssh-hosts/keys /opt/otodock/sessions /opt/otodock/recover-bin /opt/otodock/preview-snapshots /opt/otodock/compute /opt/otodock/compute-link \( ! -uid 1000 -o ! -gid 1000 \) -execdir chown -h 1000:1000 {} + 2>/dev/null
         chown 1000:1000 /opt/otodock/config.env 2>/dev/null
         chmod 0755 /opt/otodock/agents
-        chmod 0700 /opt/otodock/mcps/custom/ssh-hosts/keys /opt/otodock/recover-bin /opt/otodock/compute /opt/otodock/compute-link 2>/dev/null
+        chmod 0700 /opt/otodock/mcps/custom/ssh-hosts/keys /opt/otodock/recover-bin /opt/otodock/preview-snapshots /opt/otodock/compute /opt/otodock/compute-link 2>/dev/null
         k=/opt/otodock/collabora-proof/proof_key
         [ -s $$k ] || { umask 077; openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $$k.new && mv $$k.new $$k; }
         chown 1001:1001 $$k 2>/dev/null
@@ -373,6 +385,7 @@ services:
       - otodock-ssh-keys:/opt/otodock/mcps/custom/ssh-hosts/keys
       - otodock-sessions:/opt/otodock/sessions
       - otodock-recover-bin:/opt/otodock/recover-bin
+      - otodock-previews:/opt/otodock/preview-snapshots
       - otodock-collabora-proof:/opt/otodock/collabora-proof
       - otodock-compute:/opt/otodock/compute
       - otodock-compute-link:/opt/otodock/compute-link
@@ -391,7 +404,7 @@ services:
   # in this one-shot's log, and the compute service installs the tools again by
   # itself.
   otodock-tools-copy:
-    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.0.0}
+    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.1.0}
     user: "1000:1000"
     network_mode: "none"
     read_only: true
@@ -423,7 +436,7 @@ services:
   # It links to the proxy over `otodock-compute` alone, from the pinned
   # address the proxy takes its link from (OTODOCK_COMPUTE_ADDRESS).
   otodock-compute:
-    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.0.0}
+    image: ghcr.io/otodock/otodock-proxy:${OTODOCK_VERSION:-2.1.0}
     restart: unless-stopped
     logging: *default-logging
     command: ["/opt/otodock/satellite/venv/bin/python", "/opt/otodock/proxy/compute_start.py"]
@@ -444,6 +457,12 @@ services:
         soft: 65536
         hard: 524288
     user: "1000:1000"
+    # Its code and the bundled tools cannot be changed by its own processes:
+    # it writes only its volumes and its temporary folders in memory.
+    read_only: true
+    tmpfs:
+      - /tmp:exec,mode=1777,size=512m
+      - /var/tmp:exec,mode=1777,size=64m
     environment:
       HOME: /opt/otodock/compute
       TZ: ${TZ:-UTC}
@@ -468,7 +487,7 @@ services:
     # apparmor → mount-propagation (MS_SLAVE); systempaths → mount a fresh isolated
     # /proc over Docker's masked /proc. The agent ends up uid 1000, CapEff=0, with
     # its own clean /proc. Low-risk for a non-root service (e.g. /proc/kcore still
-    # needs CAP_SYS_RAWIO it doesn't hold). See SANDBOX.md.
+    # needs CAP_SYS_RAWIO it doesn't hold).
     #
     # Ubuntu 24.04+ hosts: the kernel denies unprivileged user-namespace
     # creation to UNCONFINED processes (kernel.apparmor_restrict_unprivileged_userns=1),
@@ -488,7 +507,7 @@ services:
     # use it once the device is mapped in — no extra capability needed (pasta
     # gets CAP_NET_ADMIN over its OWN userns/netns). Without this the service
     # refuses to serve sessions: its start runs the sandbox's check, which
-    # names the device. See docs/architecture/SANDBOX.md.
+    # names the device.
     devices:
       - /dev/net/tun
     # `otodock` gives its sessions and its tool builds their way out, and
@@ -709,7 +728,7 @@ services:
   # The proxy does NOT drive this container's lifecycle in T2 (it's a sibling
   # the operator owns) — startup_docker_mcps skips it. Shares the agents volume.
   file-tools:
-    image: ghcr.io/otodock/otodock-file-tools:${OTODOCK_VERSION:-2.0.0}
+    image: ghcr.io/otodock/otodock-file-tools:${OTODOCK_VERSION:-2.1.0}
     restart: unless-stopped
     logging: *default-logging
     # Bound so a runaway document parse OOM-restarts this container instead of
@@ -744,6 +763,38 @@ services:
     # network; the sandboxed agent reaches its :8932 through the proxy's stack.
     # (The WeasyPrint SSRF blast radius is closed at the network layer.)
     networks: [otodock-internal]
+    depends_on:
+      - otodock-proxy
+
+  # --- The render browser (an app's pictures) ---
+  # A headless browser in a container of its own that draws an app's page for
+  # its check, one job a run: the proxy starts it for each job, and its server
+  # exits after it (restart "no"; an idle run is stopped after the tools' idle
+  # minutes). Its entrypoint writes a firewall that lets out the proxy's
+  # address and port alone and proves it before anything listens, then drops
+  # to its own user with no capability left. It sees no agent's files and
+  # reaches no other service: the proxy's name is in its hosts file, since the
+  # firewall drops every resolver.
+  render-browser:
+    image: ghcr.io/otodock/otodock-render:${OTODOCK_VERSION:-2.1.0}
+    restart: "no"
+    logging: *default-logging
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, SETPCAP, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${OTODOCK_RENDER_MEM_LIMIT:-1g}
+    memswap_limit: ${OTODOCK_RENDER_MEM_LIMIT:-1g}
+    oom_score_adj: 500
+    environment:
+      PROXY_URL: http://otodock-proxy:8400
+    extra_hosts:
+      - "otodock-proxy:${OTODOCK_RENDER_PROXY_ADDRESS:-10.206.0.2}"
+    networks: [otodock-render]
     depends_on:
       - otodock-proxy
 
@@ -871,6 +922,12 @@ networks:
     ipam:
       config:
         - subnet: ${OTODOCK_COMPUTE_SUBNET:-10.205.0.0/24}
+  # The render browser's network: the browser and the proxy alone.
+  otodock-render:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${OTODOCK_RENDER_SUBNET:-10.206.0.0/24}
 
 # Explicit (project-independent) volume names, matching the named network above:
 # predictable for backup/restore tooling (`docker run -v otodock-agents:… tar`)
@@ -893,6 +950,8 @@ volumes:
     name: otodock-sessions
   otodock-recover-bin:
     name: otodock-recover-bin
+  otodock-previews:
+    name: otodock-previews
   # Collabora's WOPI proof key and its welcome script (otodock-agents-init
   # writes both). Not in a backup: a restore gets a new key, which the proxy
   # reads from Collabora.

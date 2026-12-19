@@ -139,6 +139,33 @@ def test_identifier_settings_are_validated(client):
     assert client.put("/v1/admin/audio/settings", json={"language_identify_enabled": "maybe"}).status_code == 400
 
 
+def test_the_dictation_limit_is_whole_seconds_within_its_bounds(client):
+    """1 to 60 minutes, as the admin's field offers them; a refused value
+    writes nothing."""
+    for raw, want in (("900", "900"), (60, "60"), (" 3600 ", "3600")):
+        assert client.put("/v1/admin/audio/settings", json={"chat_stt_max_seconds": raw}).status_code == 200
+        assert client.get("/v1/admin/audio/settings").json()["chat_stt_max_seconds"] == want
+    for bad in ("59", 3601, "ten", "90.5", "900.0", 900.5, True, "", -60):
+        r = client.put("/v1/admin/audio/settings", json={"chat_stt_max_seconds": bad})
+        assert r.status_code == 400, bad
+        assert r.json()["detail"] == "The dictation limit is from 1 to 60 minutes."
+    assert client.get("/v1/admin/audio/settings").json()["chat_stt_max_seconds"] == "3600"
+    # A good value beside a bad limit: neither is written.
+    r = client.put("/v1/admin/audio/settings", json={"vad_threshold": "0.62", "chat_stt_max_seconds": "5"})
+    assert r.status_code == 400
+    settings = client.get("/v1/admin/audio/settings").json()
+    assert settings.get("vad_threshold") != "0.62" and settings["chat_stt_max_seconds"] == "3600"
+
+
+def test_the_admin_field_offers_the_routes_bounds():
+    """The dashboard's field is in minutes: its bounds are the route's."""
+    from api.audio import audio as audio_router
+    from tests._paths import REPO_ROOT
+    source = (REPO_ROOT / "dashboard/src/components/audio/DictationLimitRow.tsx").read_text()
+    assert f"const MIN_MINUTES = {audio_router.DICTATION_LIMIT_MIN_S // 60}\n" in source
+    assert f"const MAX_MINUTES = {audio_router.DICTATION_LIMIT_MAX_S // 60}\n" in source
+
+
 def test_user_audio_prefs_roundtrip(client):
     p = client.get("/v1/users/me/audio-prefs").json()
     assert p["stt_mode"] == "auto" and p["tts_voice_map"] == {}

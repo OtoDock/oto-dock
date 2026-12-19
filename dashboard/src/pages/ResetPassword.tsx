@@ -3,6 +3,7 @@ import { useSearchParams, useNavigate } from 'react-router-dom'
 import { resetPassword } from '../api/auth'
 import { errorText } from '../lib/http/apiJson'
 import Button from '../components/ui/Button'
+import { SignOutOthersBox } from './UserSettings.signIns'
 import { Input } from '../components/ui/Field'
 
 export default function ResetPassword() {
@@ -15,6 +16,7 @@ export default function ResetPassword() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [signOutEverywhere, setSignOutEverywhere] = useState(false)
 
   if (!token) {
     return (
@@ -42,7 +44,7 @@ export default function ResetPassword() {
     }
     setLoading(true)
     try {
-      await resetPassword(token, newPassword)
+      await resetPassword(token, newPassword, signOutEverywhere)
       setSuccess(true)
     } catch (err) {
       setError(errorText(err) || 'Password reset failed')
@@ -91,6 +93,9 @@ export default function ResetPassword() {
                 onChange={e => setConfirmPassword(e.target.value)}
                 required autoComplete="new-password" className="h-control-lg" />
             </div>
+            {/* Nobody is signed in here: a yes ends every sign-in. */}
+            <SignOutOthersBox checked={signOutEverywhere} onChange={setSignOutEverywhere}
+              label="Also sign out everywhere" />
             <Button variant="primary" size="lg" type="submit" disabled={loading}
               className="w-full">
               {loading ? 'Resetting...' : 'Reset Password'}

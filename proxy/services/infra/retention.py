@@ -6,20 +6,21 @@ content: Claude session JSONLs (``.claude/projects``), Codex rollouts
 (``.codex/sessions``), Codex internal telemetry (``logs_*.sqlite`` — observed
 130 MB in one agent home) and plugin staging (``.codex/.tmp``), plus orphaned
 session files that ``delete_chat`` never removes. This module bounds all of it
-with a daily sweep (wired into app.py's registry sweep loop) and powers the
+with a daily sweep (run by the boot's job ``registry-sweep``) and powers the
 admin "Storage & Retention" card (run-now + usage readout).
 
 Passes (the full list and its order are ``_run_sweep_sync``'s):
   A. Aged chats — governed by the admin knob (``session_retention_enabled``,
-     default ON; ``session_retention_days``, default 180): local chats
+     default ON; ``session_retention_days``, default 60): local chats
      untouched for N days lose their session files and are flagged
      ``pending_history_seed='retention'`` — the next turn transparently
      reseeds from DB history (core/session/history_seed.py). Chats pinned
      to a paired machine are flagged the same way and their files are
      named to the machine's satellite (``_pass_remote_sessions``);
      direct-LLM chats are never candidates. Under the same
-     knob and window, check verdicts (CHECKS.md) older than N days are
-     deleted (``_pass_check_verdicts``).
+     knob and window, check verdicts older than N days are
+     deleted (``_pass_check_verdicts``), and Claude Code's own clean-up
+     of its records takes the same window (``engine_record_days``).
   B. Orphans — fixed 7-day grace, always on: session files no DB row points
      at (deleted chats, CLI subagent sidechains, meeting agent sessions).
      Nothing can ever resume them.
@@ -37,6 +38,9 @@ Passes (the full list and its order are ``_run_sweep_sync``'s):
   Reply reports (``reply-reports``) — always on: a report a year after it
      was filed, open or closed, its chat there or not
      (``db_reply_reports.KEEP_DAYS``).
+  Document bases (``document-bases``) — always on: what an open document
+     was built from, 30 days after it was last written
+     (``db_document_bases.KEEP_DAYS``).
   Working files (``working-files``) — its own toggle and window: uploads and
      the browser's screenshots (``services/infra/working_files.py``).
   History (``history``, on the loop before the machines' pass) — off unless
@@ -83,7 +87,7 @@ from storage import database as task_store
 
 logger = logging.getLogger("otodock")
 
-DEFAULT_DAYS = 180
+DEFAULT_DAYS = 60
 MIN_DAYS = 7
 # Orphan files (no DB reference at all) get a short fixed grace by mtime —
 # independent of the admin knob; nothing can resume them.
@@ -119,13 +123,33 @@ def settings_enabled() -> bool:
     return task_store.get_platform_setting("session_retention_enabled") != "0"
 
 
-def settings_days() -> int:
-    raw = task_store.get_platform_setting("session_retention_days")
+def session_days_from(raw: str | None) -> int:
+    """The session window a stored value means: unset or not a number is the
+    default, and never below ``MIN_DAYS``. The sweep and the admin's card
+    read it alike."""
     try:
         days = int(raw) if raw else DEFAULT_DAYS
     except (TypeError, ValueError):
         days = DEFAULT_DAYS
     return max(MIN_DAYS, days)
+
+
+def settings_days() -> int:
+    return session_days_from(task_store.get_platform_setting("session_retention_days"))
+
+
+# Claude Code's own clean-up while the retention is off: never 0, which the
+# CLI reads as a settings error that pauses every one of its sweeps.
+KEEP_ALL_DAYS = 3650
+
+
+def engine_record_days() -> int:
+    """The window an engine's own clean-up of its records takes (Claude
+    Code's ``cleanupPeriodDays``, written by ``cli_start_settings.settings``
+    on every side): the session retention's, ``KEEP_ALL_DAYS`` while it is
+    off. A database read: never on the event loop."""
+    enabled, days = _read_settings()
+    return days if enabled else KEEP_ALL_DAYS
 
 
 # The .offboarded/ archive (services/agents/offboarding_transfer.py): a
@@ -780,7 +804,7 @@ async def _pass_remote_sessions(days: int, enabled: bool, live: LiveSnapshot,
 
 
 def _pass_check_verdicts(days: int, stats: dict, dry_run: bool) -> None:
-    """Check verdicts (CHECKS.md) older than the same window: the evidence
+    """Check verdicts older than the same window: the evidence
     of turns whose session files just went; small rows, but a list that
     never ends otherwise. Same knob as Pass A, so an install that keeps
     every chat keeps every verdict."""
@@ -1026,7 +1050,7 @@ def _pass_recover_bin_blobs(stats: dict, dry_run: bool) -> None:
 # ---------------------------------------------------------------------------
 
 def _pass_share_snapshots(stats: dict, dry_run: bool) -> None:
-    """Chat snapshots (SHARING.md): a revoked share's copy goes seven days
+    """Chat snapshots: a revoked share's copy goes seven days
     after the revoke; a directory with no share row at all goes at once."""
     from datetime import timedelta
 
@@ -1044,7 +1068,7 @@ def _pass_share_snapshots(stats: dict, dry_run: bool) -> None:
 
 
 def _pass_stale_shares(stats: dict, dry_run: bool) -> None:
-    """Share rows (SHARING.md "The ``shares`` table"): a revoked or a
+    """Share rows: a revoked or a
     declined one is deleted 30 days after its revoke or its decision.
     Runs after ``share-snapshots``, which finds a revoked chat share's copy
     through its row."""
@@ -1070,6 +1094,15 @@ def _pass_reply_reports(stats: dict, dry_run: bool) -> None:
     from storage import db_reply_reports
     stats["reply_reports_deleted"] += db_reply_reports.delete_older_than(
         db_reply_reports.KEEP_DAYS, dry_run=dry_run,
+    )
+
+
+def _pass_document_bases(stats: dict, dry_run: bool) -> None:
+    """What each open document was built from (``storage/files/
+    db_document_bases.py``): a row nobody wrote for ``KEEP_DAYS`` goes."""
+    from storage.files import db_document_bases
+    stats["document_bases_deleted"] += db_document_bases.delete_older_than(
+        db_document_bases.KEEP_DAYS, dry_run=dry_run,
     )
 
 
@@ -1108,6 +1141,7 @@ def _run_sweep_sync(days: int, enabled: bool, live: LiveSnapshot,
         "shares_deleted": 0,
         "notebook_entries_pruned": 0,
         "reply_reports_deleted": 0,
+        "document_bases_deleted": 0,
         "tool_listings_deleted": 0,
         "recover_bin_rows_pruned": 0,
         "recover_bin_orphans_deleted": 0,
@@ -1127,6 +1161,7 @@ def _run_sweep_sync(days: int, enabled: bool, live: LiveSnapshot,
         "phone_chats_deleted": 0,
         "call_log_rows_deleted": 0,
         "caller_bytes_freed": 0,
+        "caller_sign_ins_removed": 0,
         # The archive of removed people (its own setting, read in the pass).
         "offboarded_deleted": 0,
         "offboarded_bytes": 0,
@@ -1164,6 +1199,7 @@ def _run_sweep_sync(days: int, enabled: bool, live: LiveSnapshot,
         ("stale-shares", lambda: _pass_stale_shares(stats, dry_run)),
         ("notebook-entries", lambda: _pass_notebook_entries(stats, dry_run)),
         ("reply-reports", lambda: _pass_reply_reports(stats, dry_run)),
+        ("document-bases", lambda: _pass_document_bases(stats, dry_run)),
         ("tool-listings", lambda: _pass_tool_listings(stats, dry_run)),
         ("offboarded-archives", lambda: _pass_offboarded_archives(stats, dry_run)),
     ])
@@ -1250,7 +1286,7 @@ async def run_sweep(*, dry_run: bool = False) -> dict:
 
 
 async def maybe_run_daily() -> None:
-    """Called every 60s from app.py's registry sweep loop; runs at most once
+    """Called every 60s by the boot's job ``registry-sweep``; runs at most once
     per 24h. The first run lands once the pool's boot grace is over: the
     pass over the sessions' homes passes over every home inside it, and the
     next run is a day later, which an install that restarts every day never

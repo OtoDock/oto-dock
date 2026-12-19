@@ -11,23 +11,18 @@ import {
   useAddModel,
   useStartClaudeOAuth,
   useExchangeClaudeOAuth,
-  useStartOpenAIOAuth,
-  useOpenAIOAuthStatus,
-  useFinishOpenAIOAuth,
-  loginAlreadyFinished,
   useBulkAddModels,
   accountEmail,
-  renewedMessage,
+  alreadyConnectedMessage,
   ClaudeExchangeError,
   CLAUDE_SECOND_ACCOUNT_HINT,
   type DiscoveredModel,
 } from '../../api/executionLayers'
 import type { EngineDescriptor, EngineProvider } from '../../api/engineDescriptor'
-import { accountLabel, oauthFlow } from '../../lib/engines'
+import { accountLabel } from '../../lib/engines'
 import { ENGINE_SUBSCRIPTION_STATUS } from '../../lib/status/engineSubscription'
 import { Badge } from '../../components/ui/SettingsControls'
 import InfoTip from '../../components/ui/InfoTip'
-import { CopyButton } from '../../components/CopyButton'
 import { ApiKeyForm } from '../../components/engines/AddApiKeyForm'
 import Dialog from '../../components/ui/Dialog'
 import Button from '../../components/ui/Button'
@@ -55,70 +50,48 @@ export function AddApiKeyForm({ layer, providers, onDone }: { layer: string; pro
 }
 
 // ---------------------------------------------------------------------------
-// Connect an OAuth account, in a dialog of its own. The engine's descriptor
-// decides the flow and the words: a device-code login (a verification URL +
-// one-time code the form polls on) or a code-paste login (a popup whose page
-// shows a code); the account and vendor labels are the engine's own. The
-// caller unmounts it to close it, which stops the poll and the popup timer;
-// `aliveRef` drops every answer that lands after that.
+// Connect an account whose login pastes a code back (a popup whose page
+// shows a code), in a dialog of its own; the account and vendor labels are
+// the engine's own. A device-code login opens the one sign-in window of both
+// pages instead (components/engines/DeviceCodeSignIn). The caller unmounts it
+// to close it, which stops the popup timer; `aliveRef` drops every answer
+// that lands after that.
 // ---------------------------------------------------------------------------
 
 export function ConnectOAuth({ engine, ownerType, onDone }: { engine: EngineDescriptor; ownerType: 'platform' | 'user'; onDone: () => void }) {
   const layer = engine.name
-  const deviceCode = oauthFlow(engine) === 'device_code'
   const account = accountLabel(engine)
   const vendor = engine.identity.vendor_label
   // 'retry': a paste was refused and a fresh flow is ready; the popup opens
   // only on the Try again click (a window.open outside a gesture is blocked).
   // 'done': the paste matched an account already connected (or revived an
   // expired one), which the form says instead of closing quietly.
-  const [step, setStep] = useState<'idle' | 'waiting' | 'code' | 'device-code' | 'retry' | 'done'>('idle')
+  const [step, setStep] = useState<'idle' | 'waiting' | 'code' | 'retry' | 'done'>('idle')
   const [code, setCode] = useState('')
   const [oauthState, setOauthState] = useState('')
   const [notice, setNotice] = useState('')
 
   // Block an install switch while this auth flow holds in-WebView state (the code
-  // paste / device-code step would be lost on a switch).
+  // paste would be lost on a switch).
   useEffect(() => {
     setNativeAuthInProgress(step !== 'idle')
     return () => setNativeAuthInProgress(false)
   }, [step])
-  const [userCode, setUserCode] = useState('')
-  const [authUrl, setAuthUrl] = useState('')
   const [error, setError] = useState('')
 
-  // Device-code poll handle — stopped on unmount (every Cancel button calls
-  // onDone, which unmounts this form) so it stops hitting the status endpoint.
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const aliveRef = useRef(true)
-  // A status call slower than the poll's period must not overlap the next:
-  // two "completed" answers would finish twice.
-  const pollingRef = useRef(false)
-  const stopPoll = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-  }, [])
   useEffect(() => {
     aliveRef.current = true
     return () => {
       aliveRef.current = false
-      stopPoll()
       if (timerRef.current) clearTimeout(timerRef.current)
     }
-  }, [stopPoll])
+  }, [])
 
   // Claude hooks (code-paste flow)
   const startClaude = useStartClaudeOAuth()
   const exchangeClaude = useExchangeClaudeOAuth()
-
-  // OpenAI hooks (device code flow)
-  const startOpenAI = useStartOpenAIOAuth()
-  const checkStatus = useOpenAIOAuthStatus()
-  const finishOpenAI = useFinishOpenAIOAuth()
-
 
   // --- Claude flow (code-paste) ---
   const [authUrlClaude, setAuthUrlClaude] = useState('')
@@ -161,14 +134,14 @@ export function ConnectOAuth({ engine, ownerType, onDone }: { engine: EngineDesc
         onDone()
         return
       }
-      // A match: the same account again, which renews its login (the way an
-      // admin renews a login that ends soon), or an expired row revived
+      // A match: the same account again, which refreshes its login (the way an
+      // admin refreshes a login that ends soon), or an expired row revived
       // through this same button (the Setup form has no Reconnect of its own).
       const email = accountEmail(result.subscription?.oauth_email)
       setCode('')
       setNotice(
         result.previous_status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE
-          ? renewedMessage(email)
+          ? alreadyConnectedMessage(email)
           : `Reconnected ${email || 'the account'}: its login is fresh again.`,
       )
       setStep('done')
@@ -191,62 +164,9 @@ export function ConnectOAuth({ engine, ownerType, onDone }: { engine: EngineDesc
     }
   }, [code, oauthState, layer, ownerType, exchangeClaude, startClaude, onDone])
 
-  // --- OpenAI flow (device code) ---
-  const handleStartOpenAI = useCallback(async () => {
-    setError('')
-    try {
-      const result = await startOpenAI.mutateAsync({ layer, ownerType })
-      if (!aliveRef.current) return
-      setAuthUrl(result.url)
-      setUserCode(result.user_code)
-      setStep('device-code')
-      // Poll for completion (replace any prior poll first)
-      stopPoll()
-      const poll = setInterval(async () => {
-        if (pollingRef.current) return
-        pollingRef.current = true
-        try {
-          const status = await checkStatus.mutateAsync({ loginId: result.login_id })
-          if (!aliveRef.current) return
-          if (status.status === 'completed') {
-            stopPoll()
-            try {
-              await finishOpenAI.mutateAsync({ loginId: result.login_id, layer })
-              if (!aliveRef.current) return
-            } catch (err) {
-              if (!aliveRef.current) return
-              if (!loginAlreadyFinished(err)) {
-                setError((err as Error).message)
-                setStep('idle')
-                return
-              }
-            }
-            onDone()
-          } else if (status.status === 'failed') {
-            stopPoll()
-            setError(status.message || 'Login failed')
-            setStep('idle')
-          }
-        } catch (err) {
-          // 404 = login session consumed (already finished) — stop polling
-          if (err instanceof Error && (err.message.includes('404') || err.message.includes('not found'))) {
-            stopPoll()
-          }
-        } finally {
-          pollingRef.current = false
-        }
-      }, 2000)
-      pollRef.current = poll
-    } catch (e) {
-      if (aliveRef.current) setError((e as Error).message)
-    }
-  }, [layer, ownerType, startOpenAI, checkStatus, finishOpenAI, onDone, stopPoll])
-
-  const handleStart = deviceCode ? handleStartOpenAI : handleStartClaude
-  const isStarting = deviceCode ? startOpenAI.isPending : startClaude.isPending
-  // Nothing closes the dialog while an exchange or a finish runs; a start may
-  // hang, so Cancel stays and the liveness guard drops its late answer.
-  const busy = exchangeClaude.isPending || finishOpenAI.isPending
+  // Nothing closes the dialog while an exchange runs; a start may hang, so
+  // Cancel stays and the liveness guard drops its late answer.
+  const busy = exchangeClaude.isPending
   const startRef = useRef<HTMLButtonElement>(null)
   const stepRef = useRef<HTMLDivElement>(null)
 
@@ -286,58 +206,15 @@ export function ConnectOAuth({ engine, ownerType, onDone }: { engine: EngineDesc
             variant="primary"
             size="sm"
             ref={startRef}
-            onClick={handleStart}
-            disabled={isStarting}
+            onClick={handleStartClaude}
+            disabled={startClaude.isPending}
           >
-            {isStarting ? 'Starting...' : `Connect ${account} Account`}
+            {startClaude.isPending ? 'Starting...' : `Connect ${account} Account`}
           </Button>
           <Button variant="ghost" size="sm" onClick={onDone} disabled={busy}>
             Cancel
           </Button>
         </div>
-        {error && <p className="text-xs text-status-danger-fg" role="alert">{error}</p>}
-      </>,
-    )
-  }
-
-  // --- OpenAI device code state ---
-  if (step === 'device-code') {
-    return inDialog(
-      <>
-        <p className="text-sm font-medium text-primary">Sign in with {account}</p>
-        <div className="space-y-2">
-          <p className="text-xs text-secondary">1. Open this link and sign in to your account:</p>
-          <div className="flex items-center gap-2">
-            <a href={authUrl} target="_blank" rel="noopener noreferrer" className="text-sm text-link hover:underline truncate">{authUrl}</a>
-            <Button
-              variant="primary"
-              size="xs"
-              className="shrink-0"
-              onClick={() => window.open(authUrl, '_blank', 'noopener,noreferrer')}
-            >
-              Open
-            </Button>
-          </div>
-        </div>
-        <div className="space-y-2">
-          <p className="text-xs text-secondary">2. Enter this one-time code:</p>
-          <div className="flex items-center gap-2">
-            <span className="px-4 py-2 text-lg font-mono font-bold tracking-widest bg-surface-sunken border border-subtle rounded-control text-primary select-all">
-              {userCode}
-            </span>
-            <CopyButton text={userCode} className="shrink-0" />
-          </div>
-        </div>
-        <div role="status" className="flex items-center gap-2 text-xs text-secondary">
-          <svg className="animate-spin h-3.5 w-3.5 text-link" fill="none" viewBox="0 0 24 24">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-          </svg>
-          Waiting for authentication...
-        </div>
-        <Button variant="ghost" size="xs" onClick={onDone} disabled={busy}>
-          Cancel
-        </Button>
         {error && <p className="text-xs text-status-danger-fg" role="alert">{error}</p>}
       </>,
     )

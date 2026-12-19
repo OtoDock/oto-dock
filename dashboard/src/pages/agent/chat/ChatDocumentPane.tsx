@@ -1,6 +1,6 @@
 /**
- * ChatDocumentPane — where the chat's document pane lives on the page
- * (FEATURES.md "Document pane"): docked as the right half of the chat page
+ * ChatDocumentPane — where the chat's document pane lives on the page:
+ * docked as the right half of the chat page
  * (a fine pointer, a window of at least 1024 px, a chat that is not a
  * terminal chat), or as one window over the chat's slot otherwise. The page
  * mounts it in exactly one of the two places (`useDocumentPaneForm`). It

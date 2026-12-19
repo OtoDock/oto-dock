@@ -1,6 +1,8 @@
 websockets>=12.0
 aiohttp>=3.14.4
-psutil>=5.9
+# Below 7.1.2: from there psutil ships no built file for 32-bit x86 Linux
+# and Windows, and a computer with none builds it from source.
+psutil>=5.9,<7.1.2
 setproctitle>=1.3.3
 
 # Security floors (the 2026-10 sweep) for transitive deps, held here so a

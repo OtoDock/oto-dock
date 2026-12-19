@@ -1,0 +1,433 @@
+{
+ "a file the machine could not read": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ],
+    "workspace/locked-same.docx": [
+     "sha256:same",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/locked.docx",
+     "sha256:p",
+     1.0
+    ],
+    [
+     "workspace/locked-same.docx",
+     "sha256:same",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "path": "workspace/locked.docx",
+     "skipped": true
+    },
+    {
+     "path": "workspace/locked-same.docx",
+     "skipped": true
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [
+    "workspace/locked.docx"
+   ],
+   "to_scrub": []
+  }
+ },
+ "a folder the machine could not list": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/big/a.bin",
+     "sha256:a",
+     1.0
+    ],
+    [
+     "workspace/bigger.md",
+     "sha256:b",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "dir": true,
+     "path": "workspace/big/",
+     "skipped": true
+    },
+    {
+     "hash": "sha256:s",
+     "mtime": 1.0,
+     "path": "workspace/big/sat-only.bin"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:b",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/bigger.md"
+    }
+   ],
+   "left_unread": [
+    "workspace/big/a.bin"
+   ],
+   "to_scrub": []
+  }
+ },
+ "a held file only the platform holds": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "holds": {
+    "workspace/held.docx": 10.0
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/held.docx",
+     "sha256:new",
+     60.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:new",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": true,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/held.docx"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a held file the platform has again": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "holds": {
+    "workspace/held.docx": 10.0
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/held.docx",
+     "sha256:new",
+     60.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:new",
+     "mtime": 50.0,
+     "path": "workspace/held.docx"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:new",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": true,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/held.docx"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a held file, a Windows machine": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "holds": {
+    "workspace/held.docx": 10.0
+   },
+   "kwargs": {
+    "clock_offset": 5.0,
+    "restore_holds": true,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:h",
+     "mtime": 50.0,
+     "path": "workspace/held.docx"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:h",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": true,
+     "keep_mtime": 55.0,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "workspace/held.docx"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a held file, a Windows machine, a viewer": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "holds": {
+    "workspace/held.docx": 10.0
+   },
+   "kwargs": {
+    "clock_offset": 5.0,
+    "restore_holds": true,
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:h",
+     "mtime": 50.0,
+     "path": "workspace/held.docx"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a held file, another machine": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "holds": {
+    "workspace/held.docx": 10.0
+   },
+   "kwargs": {
+    "clock_offset": 5.0,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:h",
+     "mtime": 50.0,
+     "path": "workspace/held.docx"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the whole tree unread": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ],
+    "workspace/x.md": [
+     "sha256:old",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/x.md",
+     "sha256:x",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "dir": true,
+     "path": "",
+     "skipped": true
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [
+    "workspace/x.md"
+   ],
+   "to_scrub": []
+  }
+ }
+}

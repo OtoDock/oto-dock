@@ -65,15 +65,22 @@ collaborative agent can't clobber each other on a shared workspace file.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+from core import background
 from core.remote.remote_file_cache import (  # noqa: F401
     PUSH_ACK_STALE,
+    REPUSH_OWNER,
+    THIRD,
+    UNKEPT,
+    UNMOUNTED,
+    UNREAD,
     _acquire_global_path_lock,
     _acquire_machine_host_lock,
     _back_off,
@@ -89,8 +96,10 @@ from core.remote.remote_file_cache import (  # noqa: F401
     _mark_current,
     _normalize_abs_path_for_key,
     _open_platform_copy,
+    _pair_locks,
     _PathLock,
     _platform_ahead,
+    _platform_digest,
     _probe_baseline,
     _probe_stat,
     _pull_stat_records,
@@ -98,44 +107,56 @@ from core.remote.remote_file_cache import (  # noqa: F401
     _read_old_host_meta,
     _record_agent_stat,
     _repush,
-    _repush_tasks,
     _same_machine_copy,
     _standing_platform_ahead,
     _stats_match,
     _workspace_path,
     _write_host_meta,
     acquire_fanout_lock,
-    capture_losing_platform_copy,
     clear_platform_ahead,
     delete_stands,
+    drop_merge_left,
+    drop_unlanded_push,
     end_in_flight,
+    end_merged,
+    end_unlanded,
+    end_unlanded_merged,
+    forget_left,
     forget_merges,
     host_cache_entry,
     host_cache_session_root,
     host_meta_matches,
     is_host_cache_path,
+    leave,
+    left_entry,
+    missed_save,
+    note_given_up,
     note_merge_left,
     note_merge_left_one,
     note_merged,
     note_platform_ahead,
     note_push_failed,
     note_signed_in,
+    note_unlanded,
     platform_copy_unsettled,
-    push_expectation_of,
     record_committed_stat,
     record_held,
     record_pushed_stat,
-    refused_save_stands,
-    stale_hold,
     stale_machine_stat,
+    stat_of,
     take_push_record,
+    unlanded_expect,
+    unlanded_hashes,
+    unlanded_of,
 )
+from core.remote.sync import keep, landing
+from core.remote.sync.steps import whole
 
 logger = logging.getLogger("otodock.remote-file-flow")
 
 
 async def pull_through_host_path(
-    session_id: str, abs_path: str,
+    session_id: str, abs_path: str, *, keep_unsent: bool = False,
 ) -> Path | None:
     """Lazy-pull a satellite-host absolute path into the proxy cache.
 
@@ -143,6 +164,13 @@ async def pull_through_host_path(
     resolve-path hook) returns the cache path to the Docker MCP, which
     reads it locally. Writes to the cache trigger ``push_back_host_path``
     via the ``/v1/hooks/file-written`` hook.
+
+    ``keep_unsent``: the cache is replaced only while it holds the copy its
+    record names (the bytes last pulled from the computer or saved there), and
+    the pull's commit is judged against that very copy (``replaces``), so bytes
+    a tool of the session wrote into the cache that have not reached the
+    computer are never pulled over. ``None``, nothing pulled, when the cache
+    holds anything else or the record names no hash.
     """
     info = _get_remote_session_info(session_id)
     if info is None:
@@ -161,6 +189,16 @@ async def pull_through_host_path(
         from services.path_policy_v2 import PathRef
         cm = get_connection_manager()
         ref = PathRef("satellite_host", abs_path)
+        seen = None
+        if keep_unsent:
+            seen = await asyncio.to_thread(_holds_its_record, cache_path, meta_path)
+            if seen is None:
+                return None
+        meta_now = await asyncio.to_thread(_read_host_meta, meta_path) or {}
+        if meta_now.get("unkept") and not await _kept_at_last(meta_path, meta_now):
+            # A save the computer refused that the bin could not keep: the cache
+            # holds its one copy, and the computer's is never pulled over it.
+            return cache_path
 
         # Revalidation fast path: cached copy + recorded pull-time stat +
         # matching fresh probe → skip the transfer entirely.
@@ -170,22 +208,117 @@ async def pull_through_host_path(
             if _stats_match(recorded, fresh):
                 return cache_path
 
-        ok = await cm.pull_file_to_path(info.machine_id, ref, cache_path)
+        came: dict = {}
+        ok = await cm.pull_file_to_path(info.machine_id, ref, cache_path, hash_out=came, replaces=seen)
         if not ok:
             return None
         # The file itself was already committed atomically (.partial + fsync
         # + rename) by pull_file_to_path. Write the record so a later
         # push-back targets the original abs_path — plus the PRE-pull stat
         # for the next read's revalidation (absent when the probe was
-        # unavailable → next read pulls, today's behavior).
+        # unavailable → next read pulls, today's behavior), and the hash of
+        # the bytes that came: a tool's save expects that copy there.
         meta = {"machine_id": info.machine_id, "abs_path": abs_path}
         if fresh is not None and fresh.get("exists"):
             meta["stat"] = fresh
+        if came.get("hash"):
+            meta["hash"] = came["hash"]
         await asyncio.to_thread(_write_host_meta, meta_path, meta)
         return cache_path
 
 
-async def push_back_host_path(session_id: str, cache_path: str) -> bool:
+def _holds_its_record(cache_path: Path, meta_path: Path) -> tuple[int, ...] | None:
+    """The cache file's copy as ``replaces`` names it, when its bytes are the
+    ones its record names (the copy last pulled from the computer or saved
+    there) and they did not change while they were read; else None. Blocking."""
+    from core import file_hash
+    from core.remote import remote_file_cache
+    from core.remote.satellite_file_verbs import seen_copy
+    from services.infra import safe_fs
+    known = (_read_host_meta(meta_path) or {}).get("hash")
+    if not isinstance(known, str) or not known:
+        return None
+    try:
+        fd, st = safe_fs.open_regular_for_read(remote_file_cache._host_cache_root().parent, _cache_rel(cache_path))
+    except OSError:
+        return None
+    try:
+        if file_hash.hash_fd(fd) != known or seen_copy(os.fstat(fd)) != seen_copy(st):
+            return None
+        return seen_copy(st)
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class _HostRecord:
+    """What a file of a session's own host cache was pulled under."""
+    info: Any
+    cache: Path
+    meta_path: Path
+    meta: dict
+    abs_path: str
+    # Read from beside the file, where an older record lies.
+    adopted: bool
+
+
+async def _host_record(session_id: str, cache_path: str) -> _HostRecord | str:
+    """The record of a file of the session's own host cache, or why there is
+    none: not a file of this session's own cache (by the path as written,
+    never resolved), or no record of its machine names it."""
+    from core.remote import remote_file_cache
+    info = _get_remote_session_info(session_id)
+    entry = host_cache_entry(cache_path, session_id)
+    if info is None or entry is None:
+        return f"{cache_path} is not in session {session_id[:8]}'s own cache"
+    digest, name = entry
+    cp = Path(cache_path)
+    meta_path = remote_file_cache._host_meta_root() / session_id / f"{digest}.json"
+    meta = await asyncio.to_thread(_read_host_meta, meta_path)
+    adopted = meta is None
+    if adopted:
+        meta = await asyncio.to_thread(_read_old_host_meta, cp)
+    abs_path = host_meta_matches(meta or {}, info.machine_id, digest, name)
+    if not abs_path:
+        return f"no record of session {session_id[:8]}'s machine names {cache_path}"
+    return _HostRecord(info, cp, meta_path, cast(dict, meta), abs_path, adopted)
+
+
+async def refresh_host_cache(session_id: str, cache_path: str) -> bool:
+    """The cache of a host document takes the computer's copy: after the
+    computer refused the pane's save as changed, or a save whose document's
+    own bytes are not known, so the document opened again is the computer's
+    version. Through ``pull_through_host_path``, which never pulls over bytes
+    of the session's that have not reached the computer, within its own
+    bounds. True when the cache holds the computer's copy now. One that
+    fails, by a raise too, answers False, and the caller's own answer
+    stands. The platform's own check of the path for the save comes first
+    (``_may_write_host_path``), as the save's does."""
+    try:
+        record = await _host_record(session_id, cache_path)
+        if isinstance(record, str):
+            logger.info("refresh_host_cache: %s", record)
+            return False
+        if not _may_write_host_path(session_id, record.abs_path):
+            logger.info("refresh_host_cache: session %s may not write %s on its machine, not refreshed",
+                        session_id[:8], record.abs_path)
+            return False
+        return await pull_through_host_path(session_id, record.abs_path, keep_unsent=True) is not None
+    except Exception:  # noqa: BLE001  # a refresh that fails costs Discard the computer's copy, never the answer
+        logger.warning("refresh_host_cache: %s was not refreshed", cache_path, exc_info=True)
+        return False
+
+
+# What a save of a file on the computer that the computer refused answers: its
+# copy there changed after the file was opened, and nothing was written.
+HOST_SAVE_REFUSED = "This file was changed on the computer after you opened it, so it was not saved."
+# Where a tool's refused save is kept: in the Recover bin, under the session's
+# person's own workspace (a host path is no agent path, and the bin holds those).
+NOT_SAVED_FOLDER = "Not saved"
+
+
+async def push_back_host_path(session_id: str, cache_path: str, *, pane: bool = False,
+                              base: str | None = None, refused_out: dict | None = None) -> bool:
     """Push a satellite-host cache file's bytes back to the satellite.
 
     Looks up the (machine_id, abs_path) in the record written at pull time
@@ -198,41 +331,43 @@ async def push_back_host_path(session_id: str, cache_path: str) -> bool:
     own machine, only to the machine path that folder was made for, and only
     where the session may write now. The cached file is opened with no link
     followed and pushed from that descriptor.
+
+    The save expects the copy there by content: a tool's save the copy its
+    record names (the pulled or last saved hash, with its stat; a record from
+    before that has a stat alone sends the stat; one a save emptied sends
+    nothing, once). ``pane``: the document pane's save, which expects the bytes
+    its document was built from (``base``, a hash) and never the record, which a
+    tool's read of the path writes again; with no base known it is refused as
+    changed and nothing is sent. An ``ok`` records the committed stat and the
+    pushed hash. A copy there that changed refuses the save: ``refused_out``
+    (when given) takes ``changed``, and a tool's refused bytes are kept in the
+    Recover bin (``NOT_SAVED_FOLDER``) before any read pulls the computer's
+    copy over the cache.
     """
     from core.remote import remote_file_cache
-    info = _get_remote_session_info(session_id)
-    entry = host_cache_entry(cache_path, session_id)
-    if info is None or entry is None:
-        logger.warning(
-            "push_back_host_path: %s is not in session %s's own cache, refused",
-            cache_path, session_id[:8],
-        )
+    record = await _host_record(session_id, cache_path)
+    if isinstance(record, str):
+        logger.warning("push_back_host_path: %s, refused", record)
         return False
-    digest, name = entry
-    cp = Path(cache_path)
-    meta_path = remote_file_cache._host_meta_root() / session_id / f"{digest}.json"
-    meta = await asyncio.to_thread(_read_host_meta, meta_path)
-    adopted = meta is None
-    if adopted:
-        meta = await asyncio.to_thread(_read_old_host_meta, cp)
-    abs_path = host_meta_matches(meta or {}, info.machine_id, digest, name)
-    if not abs_path:
-        logger.warning(
-            "push_back_host_path: no record of session %s's machine names %s, refused",
-            session_id[:8], cache_path,
-        )
-        return False
-    meta = cast(dict, meta)
+    info, cp, meta_path, meta, abs_path = record.info, record.cache, record.meta_path, record.meta, record.abs_path
     if not _may_write_host_path(session_id, abs_path):
         logger.warning("push_back_host_path: session %s may not write %s on its machine, refused",
                        session_id[:8], abs_path)
         return False
-    if adopted:
+    if record.adopted:
         await asyncio.to_thread(_write_host_meta, meta_path, meta)
     machine_id = info.machine_id
 
+    if pane and not base:
+        # The bytes the document was built from are not known (a restart, an
+        # eviction): nothing tells the copy there from an edit made since.
+        logger.info("push_back_host_path: %s not saved, its document's own bytes are not known", abs_path)
+        if refused_out is not None:
+            refused_out["changed"] = True
+        return False
     lock = await _acquire_machine_host_lock(machine_id, abs_path)
     async with lock:
+        from core import file_hash
         from core.remote.satellite_connection import get_connection_manager
         from services.infra import safe_fs
         from services.path_policy_v2 import PathRef
@@ -244,26 +379,99 @@ async def push_back_host_path(session_id: str, cache_path: str) -> bool:
         except OSError as e:
             logger.warning("push_back_host_path: %s not pushed: %s", cache_path, e)
             return False
+        stale: dict = {}
+        answer: dict = {}
         try:
+            pushed_hash = await asyncio.to_thread(file_hash.hash_fd, src_fd)
             # The descriptor's PATH: push_file streams from it.
             ok = await cm.push_file(
                 machine_id, PathRef("satellite_host", abs_path), Path(safe_fs.fd_path(src_fd)),
+                content_hash=pushed_hash,
+                expect=_host_expectation(meta, base if pane else None),
+                stale_out=stale, ack_out=answer,
             )
         finally:
             os.close(src_fd)
-        if ok and "stat" in meta:
-            # The write changed the satellite file's mtime — the recorded
-            # pull-time stat is stale. Invalidate it so the next read
-            # re-pulls instead of fast-pathing onto a pre-write comparison.
-            meta.pop("stat", None)
+        if ok:
+            # The copy there is the one pushed: its hash, and its stat when the
+            # machine said it, are what the next save expects and a read serves.
+            meta["hash"] = pushed_hash
+            meta.pop("unkept", None)
+            committed = answer.get("committed")
+            if committed is not None:
+                meta["stat"] = {"exists": True, **committed}
+            else:
+                meta.pop("stat", None)
             try:
                 await asyncio.to_thread(_write_host_meta, meta_path, meta)
             except OSError as e:
-                logger.warning(
-                    "push_back_host_path: record stat invalidation failed "
-                    "for %s: %s", cache_path, e,
-                )
+                logger.warning("push_back_host_path: the record of %s was not written: %s", cache_path, e)
+        elif stale:
+            logger.info("push_back_host_path: %s on %s not saved: %s", abs_path, machine_id[:8], HOST_SAVE_REFUSED)
+            if refused_out is not None:
+                refused_out["changed"] = True
+            if not pane:
+                # The tool wrote the cache before its save: a read would pull the
+                # computer's copy over these bytes.
+                await _keep_refused_save(session_id, info.agent_name, abs_path, cp, meta_path, meta)
         return ok
+
+
+def _host_expectation(meta: dict, base: str | None) -> dict | None:
+    """What a host save expects there: the pane's document bytes (``base``), else
+    the record's hash and stat, its stat alone for a record from before the
+    hash, nothing for a record a save emptied."""
+    if base:
+        return {"hashes": [base]}
+    out: dict = {}
+    if isinstance(meta.get("hash"), str) and meta["hash"]:
+        out["hashes"] = [meta["hash"]]
+    known = stat_of(meta.get("stat"))
+    if known is not None:
+        out.update(known)
+    return out or None
+
+
+async def _keep_refused_save(session_id: str, agent_slug: str, abs_path: str, cache_path: Path,
+                             meta_path: Path, meta: dict) -> None:
+    """A tool's refused save into the Recover bin, under the session's person's own
+    workspace (``workspace`` for a session with no person), by the file's name. One
+    the bin could not keep is marked on its record (``unkept``): no read pulls the
+    computer's copy over the cache, and the keep is asked again at the next read
+    and at the session's close."""
+    from core import layout
+    from core.session.session_state import get_session_security
+    username = getattr(get_session_security(session_id), "username", "") or ""
+    folder = f"{layout.USERS}/{username}/{layout.WORKSPACE}" if username else layout.WORKSPACE
+    name = abs_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    kept_as, cache_rel = f"{folder}/{NOT_SAVED_FOLDER}/{name}", _cache_rel(cache_path)
+    copy = await keep.keep_host_save(agent_slug, kept_as, cache_rel)
+    logger.info("push_back_host_path: the refused save of %s kept in the Recover bin: %s", abs_path,
+                copy.kept.value)
+    if copy.safe:
+        meta.pop("unkept", None)
+    else:
+        meta["unkept"] = {"agent": agent_slug, "as": kept_as, "cache": cache_rel}
+    try:
+        await asyncio.to_thread(_write_host_meta, meta_path, meta)
+    except OSError as e:
+        logger.warning("push_back_host_path: the record of %s was not written: %s", cache_path, e)
+
+
+async def _kept_at_last(meta_path: Path, meta: dict) -> bool:
+    """A refused save the bin could not keep is asked of it again: True once it
+    stands there, its mark gone from the record."""
+    unkept = meta.get("unkept") or {}
+    try:
+        copy = await keep.keep_host_save(str(unkept.get("agent")), str(unkept.get("as")), str(unkept.get("cache")))
+    except Exception:  # noqa: BLE001  # whatever failed, the save is not kept and its cache stays
+        return False
+    if not copy.safe:
+        return False
+    meta.pop("unkept", None)
+    with contextlib.suppress(OSError):
+        await asyncio.to_thread(_write_host_meta, meta_path, meta)
+    return True
 
 
 def _may_write_host_path(session_id: str, abs_path: str) -> bool:
@@ -437,7 +645,7 @@ async def list_remote_entries(session_id: str, rel_prefix: str, *,
     info = _get_remote_session_info(session_id)
     if info is None or (agent and info.agent_name != agent):
         return None
-    from core.remote.remote_workspace_sync import manifest_request
+    from core.remote.remote_workspace_sync import manifest_entries, manifest_request
     from core.remote.satellite_connection import get_connection_manager
     cm = get_connection_manager()
     try:
@@ -452,24 +660,20 @@ async def list_remote_entries(session_id: str, rel_prefix: str, *,
             info.agent_name, info.machine_id[:8], e,
         )
         return None
+    entries = manifest_entries(info.machine_id, info.agent_name, ack)
+    if entries is None:
+        return None
     want = rel_prefix.strip("/") + "/" if rel_prefix.strip("/") else ""
     out: list[dict] = []
-    for entry in (ack.get("files") or []) if isinstance(ack, dict) else []:
-        path = entry.get("path", "") if isinstance(entry, dict) else ""
-        if not isinstance(path, str) or path.endswith(".partial"):
+    for entry in entries:
+        path, skipped = entry["path"], entry.get("skipped")
+        if path.endswith(".partial") or (skipped and not report_skipped):
             continue
-        skipped = entry.get("skipped")
-        if skipped and not report_skipped:
+        if not skipped:
+            if not want or path.startswith(want):
+                out.append({"path": path, "size": entry["size"]})
             continue
-        if not isinstance(skipped, str) or not skipped:
-            if not path:
-                continue
-            if want and not path.startswith(want):
-                continue
-            size = entry.get("size")
-            out.append({"path": path, "size": size if isinstance(size, int) and size >= 0 else 0})
-            continue
-        is_dir = entry.get("dir") is True
+        is_dir = entry["dir"]
         # An unreadable folder above the prefix covers the whole listing.
         inside = not want or path.startswith(want) or (
             is_dir and (not path or want.startswith(path.rstrip("/") + "/")))
@@ -560,6 +764,36 @@ def held_reason(rel_path: str) -> str:
             "files from its machine into that folder (its role cannot write there)")
 
 
+# A path whose two versions both stay (``told.wait``), for ``clash_reason``.
+CLASH_WAITS = "waits"
+# A path a tool may not write, and why: True when two copies were compared, False
+# while one is, ``CLASH_WAITS`` when both versions stay. Any: a caller's list of
+# booleans is one too.
+Clash = tuple[str, Any]
+
+
+def _note_clash(clash: list[Clash] | None, machine_id: str, agent_slug: str,
+                rel_path: str) -> None:
+    """The read's refusal of a tool's write: a file that waits by its wait's entry,
+    which outlives a restart and a night away (``told.waiting``), or the left entry
+    a wait made (a wait past the told file's bound has no entry)."""
+    from core.remote.sync import told
+    entry = left_entry(machine_id, agent_slug, rel_path)
+    waits = told.waits(machine_id, agent_slug, rel_path) or (entry is not None and entry.why == UNKEPT)
+    if clash is not None and (waits or entry is not None):
+        clash.append((rel_path, CLASH_WAITS if waits else entry is not None and entry.verdict == THIRD))
+
+
+def clash_reason(raw_path: str, proven: bool | str) -> str:
+    """Why a tool may not write a path left on its machine, in a person's words."""
+    name = raw_path.rstrip("/").rsplit("/", 1)[-1]
+    if proven == CLASH_WAITS:
+        return f"{name} has two versions, here and on the computer. It can be written after one of them is deleted."
+    if proven:
+        return f"{name} was changed here and on the computer. It can be written after the next sync."
+    return f"{name} is being compared with the computer's copy. Try again in a minute."
+
+
 def _owed_by_lane(machine_id: str, agent_slug: str, rel_path: str) -> str:
     from core.remote import machine_push_lane
     return machine_push_lane.owed(machine_id, agent_slug, rel_path)
@@ -567,7 +801,8 @@ def _owed_by_lane(machine_id: str, agent_slug: str, rel_path: str) -> str:
 
 async def pull_through(session_id: str, rel_path: str, *,
                        fallback: list[str] | None = None,
-                       held: list[str] | None = None) -> Path | None:
+                       held: list[str] | None = None,
+                       clash: list[Clash] | None = None) -> Path | None:
     """Ensure a platform-local copy of a satellite file exists; return host path.
 
     For remote sessions, fetches the file via WS into the actual platform
@@ -588,6 +823,12 @@ async def pull_through(session_id: str, rel_path: str, *,
     ``fallback`` collects ``rel_path`` when the platform copy is served
     because the machine could not provide the file (its caller reports
     that it sent older bytes).
+
+    ``clash`` collects ``(rel_path, proven)`` when the platform copy is served
+    for a path left on the machine (``remote_file_cache.leave``): ``proven``
+    when a compare found a third copy there, else it is being compared. A
+    caller that would write the path refuses (``clash_reason``): its write
+    would edit a copy that the machine's change has not met.
 
     A path the session may not write back (``write_back_allowed``) is never
     read from the machine: the callers only checked that the session may
@@ -611,6 +852,7 @@ async def pull_through(session_id: str, rel_path: str, *,
     # not-found. The relative_to check below can't catch these — they stay
     # in-tree on Linux.
     from core.remote.file_sync import is_canonical_rel_path
+    from core.session.session_state import get_session_security
     if not is_canonical_rel_path(rel_path):
         logger.warning(
             "pull_through: rejected non-canonical rel_path %r", rel_path,
@@ -664,10 +906,10 @@ async def pull_through(session_id: str, rel_path: str, *,
         # over it.
         served = await _served(info.agent_name, rel_path)
         if served is not None:
+            _note_clash(clash, info.machine_id, info.agent_name, rel_path)
             return served
 
-    lock = await _acquire_global_path_lock(info.agent_name, rel_path)
-    async with lock:
+    async with landing.on_path(info.agent_name, rel_path) as road, contextlib.AsyncExitStack() as pair_held:
         host_path = agent_dir / rel_path
 
         # Stream the body from the satellite straight into the workspace at
@@ -695,25 +937,54 @@ async def pull_through(session_id: str, rel_path: str, *,
         if owed:
             served = await _served(info.agent_name, rel_path)
             if served is not None:
+                _note_clash(clash, info.machine_id, info.agent_name, rel_path)
                 return served
+        # A push of the path to this machine holds the pair's lock: the
+        # platform's copy is the file, and nothing is pulled. Else the read
+        # holds it from its look at the machine to its landing, so no push
+        # crosses its pull.
+        from core.remote.sync import push as push_owner
+        if await pair_held.enter_async_context(push_owner.pair(
+                info.machine_id, info.agent_name, rel_path, wait=0, kind=push_owner.PULLING)) is None:
+            return await _served(info.agent_name, rel_path)
+        if not await push_owner.lands_as_itself(cm, info.machine_id, info.agent_name, rel_path):
+            # The file there may be another platform name's: its merge reads it.
+            return await _served(info.agent_name, rel_path)
+        # The platform copy this read judges: its pull lands over nothing written after.
+        judged = await asyncio.to_thread(landing._copy_now, info.agent_name, rel_path)
+        away: list[str | None] = []
         fresh = await _probe_stat(cm, info.machine_id, ref,
-                                  agent_slug=info.agent_name)
+                                  agent_slug=info.agent_name, away=away)
+        if push_owner.read_serves_ours(cm, info.machine_id, info.agent_name, rel_path,
+                                       said=bool(away) or (False if fresh is not None else None)):
+            # Its folder is not mounted there: the empty mount point is never
+            # read, and the platform's copy is the file until it is back.
+            logger.info("pull_through: the folder of %s is not mounted on machine %s, the platform "
+                        "copy is served", rel_path, info.machine_id[:8])
+            return await _served(info.agent_name, rel_path)
+        missed = False                  # a copy the machine never held, and loses to its copy below
+        missed_kind = ""                # what the mark said of the save: refused or failed
+        common: str | None = None       # the copy the two last held
+        moved_since_mark = False        # the machine's copy changed after a missed push: it is pulled
         if ahead is not None:
             machine = ahead["machine"]
             if fresh is not None and machine is not None and not _same_machine_copy(machine, fresh):
                 # The machine's copy changed after the missed push: the later
-                # write wins, the read pulls it as below. A save the machine
-                # refused as stale, or a merge could not deliver, is kept first.
+                # write wins, the read pulls it as below. A save that never
+                # reached the machine is kept first.
                 logger.warning(
                     "pull_through: %s changed on machine %s after a failed push "
                     "of the platform copy, the machine's copy is taken",
                     rel_path, info.machine_id[:8],
                 )
-                if ahead.get("stale") and await refused_save_stands(key, host_path):
-                    await capture_losing_platform_copy(
-                        info.agent_name, rel_path,
-                        f"machine {info.machine_id[:8]} changed the file after the save "
-                        "missed it")
+                # Kept whenever the machine never held it, whatever the mark said:
+                # a platform copy not hashed, or not the one the two last held.
+                digest = await asyncio.to_thread(_platform_digest, info.agent_name, rel_path, host_path)
+                common = await landing.last_held(info.machine_id, info.agent_name, rel_path)
+                missed = isinstance(judged, tuple) and (not digest or digest != common)
+                missed_kind = missed_save(info.machine_id, info.agent_name, rel_path, platform_hash=digest,
+                                          base_hash=common) if missed else ""
+                moved_since_mark = True
                 _platform_ahead.pop(key, None)
             else:
                 # The machine still holds the older bytes (or cannot tell):
@@ -733,9 +1004,10 @@ async def pull_through(session_id: str, rel_path: str, *,
                                         ahead["size"], ahead["mtime_ns"],
                                         in_flight_s=push_ceiling_s(ahead["size"]),
                                         machine=machine)
-                    _repush_tasks.add(asyncio.create_task(_repush(
-                        cm, info.machine_id, info.agent_name, rel_path, ref, host_path, key,
-                    )))
+                    background.spawn(_repush(cm, info.machine_id, info.agent_name, rel_path, host_path, key),
+                                     name=f"repush-{info.machine_id[:8]}", owner=REPUSH_OWNER,
+                                     at_stop=background.FINISH)
+                _note_clash(clash, info.machine_id, info.agent_name, rel_path)
                 return await _served(info.agent_name, rel_path)
         if fresh is not None and _stats_match(_pull_stat_records.get(key), fresh):
             served = await _served(info.agent_name, rel_path)
@@ -745,9 +1017,16 @@ async def pull_through(session_id: str, rel_path: str, *,
             logger.info("pull_through: %s was deleted here, the copy on machine %s is not "
                         "brought back", rel_path, info.machine_id[:8])
             return None
-        if await platform_copy_unsettled(key, host_path):
+        left = left_entry(info.machine_id, info.agent_name, rel_path)
+        if left is not None and left.verdict == THIRD and fresh is not None and _same_machine_copy(
+                left.stat or {}, fresh):
+            # Compared at this very copy already: both stay, the merge it owes judges.
+            _note_clash(clash, info.machine_id, info.agent_name, rel_path)
+            return await _served(info.agent_name, rel_path)
+        if left is None and await platform_copy_unsettled(key, host_path):
             logger.info("pull_through: %s on machine %s awaits its merge, the platform "
                         "copy is served", rel_path, info.machine_id[:8])
+            _note_clash(clash, info.machine_id, info.agent_name, rel_path)
             return await _served(info.agent_name, rel_path)
 
         # The gate once more, right before the bytes move: a library
@@ -762,21 +1041,70 @@ async def pull_through(session_id: str, rel_path: str, *,
         # resolved: the pull opens it with no component followed, so a link
         # planted in the platform tree refuses the pull instead of carrying
         # the bytes out of the path the gate judged.
-        pulled: dict = {}
-        ok = await cm.pull_file_to_path(
-            info.machine_id,
-            ref,
-            agent_dir / rel_path,
-            agent_slug=info.agent_name,
-            hash_out=pulled,
-        )
+        if not moved_since_mark and (fresh is None or fresh.get("exists")):
+            # A platform copy the two did not last hold is never pulled over: the
+            # machine's copy is compared first, in a private file. A machine that
+            # answers no probe cannot be compared: its lane settles the path.
+            digest = await asyncio.to_thread(_platform_digest, info.agent_name, rel_path, host_path)
+            common = await landing.last_held(info.machine_id, info.agent_name, rel_path)
+            if not digest and isinstance(judged, tuple):
+                # A regular platform copy that could not be hashed is never pulled
+                # over: it is served, and the path waits as one not read.
+                entry = leave(info.machine_id, info.agent_name, rel_path, UNREAD)
+                push_owner.to_lane(info.machine_id, info.agent_name, rel_path, person=entry.person)
+                _note_clash(clash, info.machine_id, info.agent_name, rel_path)
+                return await _served(info.agent_name, rel_path)
+            if digest and (digest != common or left is not None):
+                if fresh is None:
+                    entry = leave(info.machine_id, info.agent_name, rel_path, UNREAD)
+                    push_owner.to_lane(info.machine_id, info.agent_name, rel_path, person=entry.person)
+                    _note_clash(clash, info.machine_id, info.agent_name, rel_path)
+                    return await _served(info.agent_name, rel_path)
+                return await _compared(cm, session_id, info, rel_path, fresh, digest, common,
+                                       fallback=fallback, clash=clash)
+        writer = await landing.machines_person(info.machine_id, get_session_security(session_id))
+        if missed:
+            from core import layout
+            from core.remote.sync import told, winner
+            from storage.files import file_author_store
+            from storage.pg import run_db
+            author = await run_db(file_author_store.get, info.agent_name, rel_path)
+            loser = winner.loser_to_keep(author, writer, False, based=common is not None,
+                                         personal=layout.is_personal(rel_path), missed_save=missed_kind)
+            copy = await keep.keep_platform_copy(
+                info.agent_name, rel_path, "conflict", held=road.kept,
+                room=keep.Room.NONE if loser.free_only else keep.Room.EVICT,
+                notice=told.notice(told.REPLACED, "platform", loser.notify, info.machine_id),
+                based=loser.based)
+            logger.info(
+                "pull_through: machine %s changed %s/%s after the save missed it, the platform "
+                "copy in the recover bin: %s", info.machine_id[:8], info.agent_name, rel_path,
+                copy.kept.value)
+            may_wait, writes_back = (await told.pairing(info.machine_id, info.agent_name, rel_path)
+                                     if not copy.may_replace else (False, False))
+            if may_wait:
+                # Not kept: neither version replaces the other, and the platform's is served.
+                told.wait(info.machine_id, info.agent_name, rel_path, stat=fresh,
+                          people=(author or "", writer or ""), kept=copy.kept.value, writes_back=writes_back,
+                          size=judged[0] if isinstance(judged, tuple) else 0, free_only=loser.free_only)
+                _note_clash(clash, info.machine_id, info.agent_name, rel_path)
+                return await _served(info.agent_name, rel_path)
+        refused: list[str | None] = []
+        ok = await road.pull(
+            cm, info.machine_id, agent_dir / rel_path, stat=fresh, replaces=judged, writer=writer,
+            read=True, away=refused)
         if not ok:
+            if refused:
+                # The machine refused the read as its stat would: the folder is
+                # away there, or its copies are not compared yet. Its word owes
+                # the folder's notice and the pair's merge, as a stat's does.
+                push_owner.heard_away(cm, info.machine_id, info.agent_name, rel_path)
             # Serve the platform mirror when the satellite can't provide the
             # file — most commonly a file the PLATFORM ITSELF just wrote
             # (file-tools convert/write) whose flush hasn't landed on the
-            # satellite yet (write-then-preview race, live-hit 2026-07-19).
-            # Availability over freshness: the preview/display/media read
-            # paths prefer last-known bytes + a log line over a hard 400.
+            # satellite yet (write-then-preview race). Availability over
+            # freshness: the preview/display/media read paths prefer
+            # last-known bytes + a log line over a hard 400.
             served = await _served(info.agent_name, rel_path)
             if served is not None:
                 logger.info(
@@ -786,22 +1114,53 @@ async def pull_through(session_id: str, rel_path: str, *,
                 if fallback is not None:
                     fallback.append(rel_path)
             return served
-        # The bytes the machine sent are the copy both sides hold now
-        # (``record_held``).
-        if pulled.get("hash"):
-            try:
-                base_mtime = os.lstat(agent_dir / rel_path).st_mtime
-            except OSError:
-                base_mtime = 0.0
-            await record_held(info.machine_id, info.agent_name, rel_path,
-                              pulled["hash"], base_mtime, pulled["size"])
-        # Record the PRE-pull probe for the next read's revalidation; a probe
+        # The PRE-pull probe is the next read's revalidation (``OnPath.pull``); one
         # that was unavailable leaves no record (the next read pulls).
-        if fresh is not None and fresh.get("exists"):
-            _record_agent_stat(key, fresh)
-        else:
+        if fresh is None or not fresh.get("exists"):
             _pull_stat_records.pop(key, None)
         return await _served(info.agent_name, rel_path)
+
+
+async def _compared(cm, session_id: str, info, rel_path: str, fresh: dict, digest: str,
+                    common: str | None, *, fallback: list[str] | None,
+                    clash: list[Clash] | None) -> Path | None:
+    """A read's compare and what it decides, as one step a cancel cannot cut: the
+    platform's copy is served whatever the machine holds."""
+    from core.remote import machine_push_lane
+    from core.remote.sync import push as push_owner
+    machine_id, agent_slug = info.machine_id, info.agent_name
+    key = (machine_id, agent_slug, rel_path)
+
+    async def _decide() -> None:
+        seen_at = landing.receipt()
+        verdict, probe = await push_owner.compare_for_read(cm, machine_id, agent_slug, rel_path, fresh,
+                                                           digest, common)
+        if verdict == push_owner.SAME:
+            mtime = await asyncio.to_thread(landing.file_mtime, agent_slug, rel_path)
+            if mtime is not None:
+                await landing.record_base(machine_id, agent_slug, rel_path, digest, mtime, seen_at=seen_at)
+            _record_agent_stat(key, probe)
+            drop_merge_left(*key)
+            return
+        if verdict == push_owner.OURS:
+            # Nothing of a person is there: the platform's copy goes there,
+            # expecting the copy that was compared.
+            drop_merge_left(*key)
+            _record_agent_stat(key, probe)
+            machine_push_lane.mark(machine_id, agent_slug, rel_path)
+            return
+        entry = leave(machine_id, agent_slug, rel_path, UNREAD if verdict == push_owner.UNREAD else THIRD)
+        if verdict == push_owner.THIRD_COPY:
+            entry.verdict, entry.stat = THIRD, probe
+            machine_push_lane.owe_settle(machine_id, agent_slug)
+            if fallback is not None:
+                fallback.append(rel_path)
+        else:
+            push_owner.to_lane(machine_id, agent_slug, rel_path, person=entry.person)
+
+    await whole(_decide())
+    _note_clash(clash, machine_id, agent_slug, rel_path)
+    return await _served(agent_slug, rel_path)
 
 
 async def push_back(session_id: str, rel_path: str) -> bool:
@@ -833,88 +1192,58 @@ async def push_back(session_id: str, rel_path: str) -> bool:
         logger.warning("push_back: session %s names no agent folder", session_id[:8])
         return False
     st = await _state(session_id)
-    src_fd = -1
     lock = await _acquire_global_path_lock(info.agent_name, rel_path)
     event = st.pending_push.setdefault(rel_path, asyncio.Event())
     event.clear()  # block readers until the session's own satellite holds the bytes
     fanout_lock, fanout_held = None, False   # held = ours: a cancel in acquire() releases nothing
     try:
         async with lock:
-            # The bytes pushed are those of the file at the path as written,
-            # opened under the lock with no component followed: a link
-            # swapped in after the hook judged the path (while this push
-            # waited on the lock) refuses the push instead of sending
-            # another file. The push reads the descriptor's own path.
-            try:
-                src_fd, src_st = await asyncio.to_thread(
-                    _open_platform_copy, info.agent_name, rel_path)
-            except OSError as e:
-                logger.warning("push_back: %s not pushed: %s", rel_path, e)
-                return False
+            from core.remote import machine_push_lane
             from core.remote.satellite_connection import get_connection_manager
-            from services.infra import safe_fs
-            from services.path_policy_v2 import PathRef
+            from core.remote.sync import push
+            from core.session.session_state import get_session_security
+            from storage import database
+            from storage.pg import run_db
             cm = get_connection_manager()
-            # The push expects the machine's copy as last seen. Its record
-            # goes first: a 0.5.150 ack re-records the committed copy (the
-            # next read fast-paths onto it), a failure leaves the next read
-            # to pull. The other machines keep theirs until the fan-out
-            # below lands: a read there meanwhile still matches the older
-            # copy and is served the platform's.
-            record = take_push_record(info.machine_id, info.agent_name, rel_path)
-            stale: dict = {}
-            # The push carries the hash of the descriptor it streams, which
-            # the machine checks before its ack (``record_held``). A copy
-            # that cannot be read for its hash is pushed as before, with no
-            # hash and so no base.
-            from core.remote.file_sync import _hash_fd
-            content_hash: str | None
-            try:
-                content_hash = await asyncio.to_thread(_hash_fd, src_fd)
-            except OSError as e:
-                logger.warning("push_back: %s pushed with no hash to check: %s", rel_path, e)
-                content_hash = None
-            # Pass a PATH — push_file streams from disk (memory O(chunk)
-            # even for 1GB files; unreadable → False with its own warning).
-            ok = await cm.push_file(
-                info.machine_id,
-                PathRef("agent_tree", rel_path),
-                Path(safe_fs.fd_path(src_fd)),
-                agent_slug=info.agent_name, expect=push_expectation_of(record),
-                stale_out=stale, content_hash=content_hash,
-            )
-            if ok:
-                clear_platform_ahead(info.machine_id, info.agent_name, rel_path)
-                if content_hash:
-                    await record_held(info.machine_id, info.agent_name, rel_path,
-                                      content_hash, src_st.st_mtime, src_st.st_size)
-            else:
-                try:
-                    now_st = os.fstat(src_fd)
-                except OSError:
-                    now_st = src_st
-                if stale:
-                    # The machine is changing the file: its copy stays, the
-                    # platform's is served there and the next merge compares
-                    # both. The ack's stat is the baseline, no probe.
-                    note_platform_ahead(info.machine_id, info.agent_name, rel_path,
-                                        now_st.st_size, now_st.st_mtime_ns,
-                                        machine=stale_machine_stat(stale), stale=True)
-                    logger.info(
-                        "push_back: %s is being changed on machine %s, the platform "
-                        "copy stays ahead there until the next merge compares both",
-                        rel_path, info.machine_id[:8],
-                    )
-                else:
-                    await note_push_failed(cm, info.machine_id, info.agent_name, rel_path,
-                                           now_st.st_size, now_st.st_mtime_ns, fallback=record)
-                    logger.warning(
-                        "push_back: %s did not reach machine %s, the platform copy "
-                        "stays ahead there until a push lands",
-                        rel_path, info.machine_id[:8],
-                    )
-            os.close(src_fd)
-            src_fd = -1
+            # The bytes pushed are those of the file at the path as written,
+            # opened under the pair's lock with no component followed: a link
+            # swapped in after the hook judged the path refuses the push
+            # instead of sending another file. The other machines keep theirs
+            # until the fan-out below lands: a read there meanwhile still
+            # matches the older copy and is served the platform's.
+            # Whose save it is: told when it cannot reach the machine.
+            username = getattr(get_session_security(session_id), "username", "") or ""
+            person = (await run_db(database.get_user_sub_by_username, username) or "") if username else ""
+            pushed = await push.push_platform_copy(
+                cm, info.machine_id, info.agent_name, rel_path, door=push.TOOL, person=person,
+                gate=False, pair_wait=push.PAIR_WAIT_S)
+            ok = pushed.outcome is push.Outcome.LANDED
+            if pushed.outcome is push.Outcome.GONE:
+                logger.warning("push_back: %s not pushed: no regular file at the name", rel_path)
+                return False
+            if pushed.outcome in (push.Outcome.BUSY, push.Outcome.STOPPED):
+                # Another push of the path to this machine runs, or a report of it
+                # stopped this one: the name goes to the machine's lane, which sends
+                # the copy as it is then, and a read there serves the platform's
+                # copy meanwhile.
+                machine_push_lane.mark(info.machine_id, info.agent_name, rel_path, person=person)
+            elif pushed.outcome is push.Outcome.UNHOLDABLE:
+                logger.info("push_back: machine %s cannot hold the name %s", info.machine_id[:8], rel_path)
+            elif pushed.outcome is push.Outcome.UNMOUNTED:
+                logger.info("push_back: the folder of %s is not mounted on machine %s, the save waits "
+                            "for the merge after it is back", rel_path, info.machine_id[:8])
+            elif pushed.outcome in (push.Outcome.STALE, push.Outcome.LEFT):
+                logger.info(
+                    "push_back: %s is being changed on machine %s, the platform "
+                    "copy stays ahead there until the next merge compares both",
+                    rel_path, info.machine_id[:8],
+                )
+            elif not ok:
+                logger.warning(
+                    "push_back: %s did not reach machine %s, the platform copy "
+                    "stays ahead there until a push lands",
+                    rel_path, info.machine_id[:8],
+                )
 
             # Readers of the path wait for the session's OWN satellite to hold
             # the bytes, not for the other machines.
@@ -947,8 +1276,6 @@ async def push_back(session_id: str, rel_path: str) -> bool:
         return ok
     finally:
         event.set()
-        if src_fd >= 0:
-            os.close(src_fd)
         if fanout_held:
             cast("_PathLock", fanout_lock).release()
 
@@ -973,10 +1300,28 @@ def cleanup_session(session_id: str) -> None:
 
 def _remove_host_cache(session_id: str) -> None:
     """The session's host cache and its records, each removed beneath its
-    root with no link followed (a link in their place is refused, logged)."""
+    root with no link followed (a link in their place is refused, logged). A
+    refused save the bin could not keep is asked of it once more first: the
+    cache is its one copy."""
     import config
     from core.remote import remote_file_cache
     from services.infra import safe_fs
+    records = f"{remote_file_cache._host_meta_root().name}/{session_id}"
+    with contextlib.suppress(OSError):
+        metas = [config.SESSIONS_DIR / step.rel / name for step in safe_fs.walk_beneath(config.SESSIONS_DIR, records)
+                 for name in sorted(step.files) if name.endswith(".json")]
+        for meta_path in metas:
+            unkept = (_read_host_meta(meta_path) or {}).get("unkept")
+            if not isinstance(unkept, dict):
+                continue
+            try:
+                copy = keep.keep_host_save_now(str(unkept.get("agent")), str(unkept.get("as")),
+                                               str(unkept.get("cache")))
+            except Exception:  # noqa: BLE001  # the close goes on: the save is lost, and the log says so
+                copy = keep.Copy(keep.Kept.FAILED)
+            if not copy.safe:
+                logger.warning("host cache of session %s: a refused save of %s goes with it, the recover bin "
+                               "could not keep it (%s)", session_id[:8], unkept.get("as"), copy.kept.value)
     for root, rel in ((_host_cache_root().parent, _cache_rel(host_cache_session_root(session_id))),
                       (config.SESSIONS_DIR, f"{remote_file_cache._host_meta_root().name}/{session_id}")):
         try:

@@ -339,8 +339,7 @@ class TurnMixin:
         """A turn is being generated RIGHT NOW. Subclasses with extra turn
         lanes (the duplex typed turn) override to include them — every
         busy/dispatch check must see every lane, or two turn state machines
-        end up sharing ``_tts_task``/``_queued_speech`` (audit F4,
-        2026-08-24)."""
+        end up sharing ``_tts_task``/``_queued_speech``."""
         return bool(self.state._utterance_task
                     and not self.state._utterance_task.done())
 
@@ -348,12 +347,12 @@ class TurnMixin:
         """True when ``text`` is the late-arriving REAL final of an
         utterance a dispatch already consumed via the INTERIM fallback
         (recorded at the flush sites). The fallback exists for LOST finals
-        — but the live-hit final was merely ~1 s late, landed unconsumed,
-        and re-dispatched the same word as its own turn (Paros
-        double-send, 2026-08-25). Normalized exact match inside a tight
-        window; one-shot so a deliberately repeated word later still
-        dispatches. ``at`` is when the final landed, for a consumer that
-        reads it later (the orphan sweep waits before it drains)."""
+        — but a final that is merely ~1 s late lands unconsumed and
+        re-dispatches the same word as its own turn. Normalized exact
+        match inside a tight window; one-shot so a deliberately repeated
+        word later still dispatches. ``at`` is when the final landed, for
+        a consumer that reads it later (the orphan sweep waits before it
+        drains)."""
         recorded = self.state._interim_fallback_text
         if not recorded:
             return False
@@ -392,12 +391,11 @@ class TurnMixin:
                 "[%s] Turn timer: user speaking — "
                 "waiting for silence before dispatch", self.conn.peer_addr
             )
-            # Two-stage wait with a phantom short-circuit (live-hit
-            # 2026-08-14: line noise held VAD in "speech" and this wait ate
-            # its full 5 s before every dispatch): after 2 s of "speech"
-            # with NO transcript evidence, dispatch — the "speech" is noise
-            # as far as STT is concerned. With evidence, wait the full 5 s
-            # as before.
+            # Two-stage wait with a phantom short-circuit (line noise held
+            # VAD in "speech" and this wait ate its full 5 s before every
+            # dispatch): after 2 s of "speech" with NO transcript evidence,
+            # dispatch — the "speech" is noise as far as STT is concerned.
+            # With evidence, wait the full 5 s as before.
             try:
                 await asyncio.wait_for(
                     self.state._user_silent.wait(), timeout=2.0,
@@ -433,8 +431,8 @@ class TurnMixin:
 
         # Timer expired — drain any remaining STT transcripts.  Keep the
         # connection alive when the provider prefers it (stay_open_between_turns).
-        # Interim fallback (audit F2): this is the last drain before dispatch —
-        # a lost final degrades to the live partial instead of a dropped tail.
+        # Interim fallback: this is the last drain before dispatch — a lost final
+        # degrades to the live partial instead of a dropped tail.
         if self.state._stt_active:
             final, source = self.stt.drain_transcript(), "final"
             if not final and self.stt.latest_interim:
@@ -542,10 +540,10 @@ class TurnMixin:
 
         Both duties require FINAL transcript evidence (``final_evidence`` —
         the caller knows its source). An interim-fallback queue append
-        (audit F2: a lost provider final degrades to the live partial)
-        keeps the DISPATCH but must never kill anything: VAD/interim
-        evidence aborting turns is the exact bug class the pause/confirm/
-        commit design removed.
+        (a lost provider final degrades to the live partial) keeps the
+        DISPATCH but must never kill anything: VAD/interim evidence
+        aborting turns is the exact bug class the pause/confirm/commit
+        design removed.
 
         Call this after every ``_queued_speech.append`` that can happen
         mid-turn. During audible UNPAUSED playback the queued speech is
@@ -872,8 +870,8 @@ class TurnMixin:
                     transcript, event=True)
                 self._note_turn_taken()
                 self.state._queued_speech.append(transcript)
-                # Interim fallback (audit F2) keeps the DISPATCH; only a real
-                # final may commit a paused playback or abort a generation.
+                # Interim fallback keeps the DISPATCH; only a real final may
+                # commit a paused playback or abort a generation.
                 self._interrupt_for_queued_speech(
                     final_evidence=(source == "final"))
             else:

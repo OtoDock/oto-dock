@@ -1,0 +1,51 @@
+{
+ "add": [
+  "<plan-1>",
+  "<plan-2>",
+  "<plan-1>",
+  "<plan-3>"
+ ],
+ "held elsewhere": {
+  "none.md beside no chat": false,
+  "plan-a.md beside c-plan": true,
+  "plan-b.md beside c-plan": false,
+  "plan-b.md beside c-plan-two": true,
+  "plan-b.md beside no chat": true
+ },
+ "plans": {
+  "c-none": [],
+  "c-plan": [
+   {
+    "chat_id": "c-plan",
+    "content": "v2",
+    "created_at": "<clock>",
+    "filename": "plan-a.md",
+    "id": "<plan-1>",
+    "status": "implementing"
+   },
+   {
+    "chat_id": "c-plan",
+    "content": "b",
+    "created_at": "<clock>",
+    "filename": "plan-b.md",
+    "id": "<plan-2>",
+    "status": "done"
+   }
+  ],
+  "c-plan-two": [
+   {
+    "chat_id": "c-plan-two",
+    "content": "theirs",
+    "created_at": "<clock>",
+    "filename": "plan-a.md",
+    "id": "<plan-3>",
+    "status": "pending"
+   }
+  ]
+ },
+ "status": {
+  "a missing chat": false,
+  "a missing plan": false,
+  "a plan": true
+ }
+}

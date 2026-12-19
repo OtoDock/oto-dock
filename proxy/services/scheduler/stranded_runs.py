@@ -20,8 +20,8 @@ import asyncio
 import logging
 import time
 
-from core.session import session_kind
-from services.scheduler import cut_turns, run_recovery as rr
+from core.session import session_closing, session_kind
+from services.scheduler import cut_turns, run_end, run_recovery as rr, shared
 from storage import database as task_store
 from storage.automation import run_status
 from storage.chat import cut_records
@@ -76,6 +76,8 @@ async def stop(run_id: str) -> bool:
     record = await asyncio.to_thread(cut_records.unsettled_of, chat_id) if chat_id else None
     if record is not None and _record_of_the_run(record, run):
         return await _stop_at_the_record(run, record)
+    if run.get("status") == run_status.PENDING and rr.reopens(run) and not rr._refused_by_a_boot(run):
+        return await _stop_waiting(run)
     if run.get("status") != run_status.RUNNING or not rr.reopens(run) or rr._refused_by_a_boot(run):
         logger.info("Recovery: a Stop of run %s found nothing to stop here: no task drives it "
                     "and it is %s", run_id,
@@ -85,7 +87,6 @@ async def stop(run_id: str) -> bool:
     # The reads above awaited: a reopen may have launched the run since the
     # caller looked (its record settled a moment ago), and an adoption may be
     # writing its end.
-    from services.scheduler import shared
     task = shared._running_tasks.get(run_id)
     if task is not None and not task.done():
         shared._user_cancelled_runs.add(run_id)
@@ -99,11 +100,35 @@ async def stop(run_id: str) -> bool:
         for sid, rec in list(rr._parked.items()):
             if rec.get("run_id") == run_id:
                 rr._parked.pop(sid, None)
-    if not await asyncio.to_thread(task_store.cancel_live_run, run_id, "Interrupted by user"):
+    if await run_end.end(run_id, run_end.stopped_by_person(completed_at=shared.now_iso())) is None:
         return False
     logger.info("Recovery: run %s stopped by a person while nothing carried it on (no record "
                 "of its own)", run_id)
     await rr.report_stopped(run)
+    return True
+
+
+async def _stop_waiting(run: dict) -> bool:
+    """A person's Stop of a run that waits to start with no task of this
+    process (a fire a planned stop held, a follow-up waiting after a
+    restart): it ends stopped, its delegator is told, naming the lane it was
+    sent to and collecting nothing of it, and its task's reservation goes, as
+    ``run_recovery.start_pending_runs`` releases it for a start."""
+    run_id = run["id"]
+    task = shared._running_tasks.get(run_id)
+    if task is not None and not task.done():
+        shared._user_cancelled_runs.add(run_id)
+        task.cancel()
+        return True
+    if await run_end.end(run_id, run_end.stopped_by_person(completed_at=shared.now_iso())) is None:
+        return False
+    if shared._active_task_ids.get(run.get("task_id") or "") == run_id:
+        shared._active_task_ids.pop(run["task_id"], None)
+    logger.info("Recovery: run %s stopped by a person before it started", run_id)
+    lane = await asyncio.to_thread(rr._lane_chat, run)
+    await rr._report(run, run_status.USER_INTERRUPTED,
+                     f'⚠ Delegated task "{await rr._task_name(run)}" was stopped before it started.',
+                     None, lane_chat_id=lane)
     return True
 
 
@@ -140,14 +165,14 @@ async def _stop_at_the_record(run: dict, record: dict) -> bool:
     sid = record.get("session_id") or run.get("session_id") or ""
     async with rr._lock:
         rr._parked.pop(sid, None)
-    if not await asyncio.to_thread(task_store.cancel_live_run, run_id, "Interrupted by user"):
+    if await run_end.end(run_id, run_end.stopped_by_person(completed_at=shared.now_iso())) is None:
         return False
     own = bool(sid) and _is_the_runs_own_session(record, sid)
     layer = find_layer_for_session(sid) if own else None
     try:
         if layer is not None:
             await layer.close_session(sid)
-        elif own and not rr._taken_meanwhile(sid):
+        elif own and session_closing.free(sid):
             # (a start of the id in flight owns what is kept under it)
             await session_state.forget_session(sid)
     except Exception:  # noqa: BLE001  # the run is stopped: its session's close must not undo that

@@ -44,9 +44,9 @@ def _said(kept: list[dict]) -> list[str]:
 
 
 def test_the_incidents_counts_write_three_rows_and_no_mark():
-    """The incident's counts in a made-up order, not its real rows: a replay
-    of 45 blocks of which the chat held 42 (here fourteen times a tool, a
-    tool and a text), then one new tool and two new texts."""
+    """Measured counts in a made-up order: a replay of 45 blocks of which
+    the chat held 42 (here fourteen times a tool, a tool and a text), then
+    one new tool and two new texts."""
     turn: list[dict] = []
     for i in range(14):
         turn += [_tool(f"t-{i}-a", tool_result="output"), _tool(f"t-{i}-b", tool_result="output"),

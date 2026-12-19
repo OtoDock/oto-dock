@@ -48,7 +48,7 @@ import config
 from auth.oauth_providers import canonical_provider_id, get_provider
 from auth.providers import UserContext, get_current_user, require_admin, require_human
 from services.billing import relay_client
-from services.mcp import mcp_registry
+from services.mcp import mcp_registry, tool_envs
 from services.oauth import (
     account_release,
     github_apps,
@@ -203,9 +203,8 @@ _CONNECT_COOKIE = "oto_oauth_connect"
 _CONNECT_COOKIE_PATH = "/v1/oauth/"
 _CONNECT_RING_MAX = 4
 _EXPIRED = (
-    "This connect expired or was already used (a connect must finish within "
-    "five minutes of clicking Connect, and a platform restart ends it). Close "
-    "this window and click Connect again."
+    "This connection expired or was already used. Close this window and "
+    "click Connect again. A connection must finish within five minutes."
 )
 
 
@@ -287,10 +286,9 @@ def _refuse_another_address(request: Request, mobile: bool) -> None:
     if _origin_key(origin) != _origin_key(public):
         raise HTTPException(
             409,
-            f"Accounts connect from {public}, this install's sign-in callback "
-            f"address (DASHBOARD_PUBLIC_URL), and this page is open at {origin}. "
-            f"Open the dashboard at {public}, or ask an admin to set "
-            "DASHBOARD_PUBLIC_URL to the address you use.",
+            f"Open the dashboard at {public} to connect accounts, since this page "
+            f"is open at {origin}. Or ask an admin to set DASHBOARD_PUBLIC_URL "
+            "to the address you use.",
         )
 
 
@@ -298,7 +296,7 @@ def _redirect_uri(provider: str) -> str:
     """Public callback URL for this provider, derived from DASHBOARD_PUBLIC_URL."""
     base = config.DASHBOARD_PUBLIC_URL.rstrip("/") if config.DASHBOARD_PUBLIC_URL else ""
     if not base:
-        raise HTTPException(500, "DASHBOARD_PUBLIC_URL not configured")
+        raise HTTPException(500, "This install has no public address. An admin sets DASHBOARD_PUBLIC_URL.")
     return f"{base}/v1/oauth/{provider}/callback"
 
 
@@ -331,8 +329,8 @@ def _validate_provider_for_mcp(mcp_name: str, provider_id: str) -> None:
     if declared != provider_id:
         raise HTTPException(
             400,
-            f"MCP '{mcp_name}' declares provider_id={declared!r}; "
-            f"called with {provider_id!r}",
+            f"The tool {mcp_name} signs in with {declared!r}, "
+            f"not with {provider_id!r}.",
         )
 
 
@@ -387,8 +385,8 @@ async def oauth_start(
         except ValueError as exc:
             raise HTTPException(
                 400,
-                "Account label may only use letters, numbers, spaces and "
-                ". _ @ + - (no leading/trailing space, max 128 characters)",
+                "An account's label uses letters, digits, spaces and the signs . _ @ + - only. "
+                "It has at most 128 characters, with no space at its start or end.",
             ) from exc
 
     redirect_uri = _redirect_uri(provider)
@@ -571,17 +569,9 @@ async def _start_registered_client(
     callback), the state (the engine mints the PKCE verifier) and the URL,
     with none of the app-flow extras.
     """
-    from urllib.parse import urlsplit
-
-    from storage.identity import bearer_allowlist
-
-    host = (urlsplit(manifest.server.url_template or "").hostname or "").lower()
-    if not await run_db(bearer_allowlist.is_host_allowed, provider, host):
-        raise HTTPException(
-            400,
-            f"An admin must allow {host} for {provider} in Admin > Security "
-            "before accounts can be connected.",
-        )
+    refusal = await oauth_engine.registered_connect_refusal(provider, manifest)
+    if refusal:
+        raise HTTPException(400, refusal)
     block = oauth_block.get("authorization_server") or {}
     try:
         server = await mcp_authorization.discover(
@@ -701,14 +691,18 @@ async def oauth_callback(
         result = await oauth_engine.do_oauth_exchange(
             code=code, state_token=state, iss=iss or "", callback_provider=provider,
         )
-    except Exception as e:
+    except mcp_authorization.AuthorizationError as e:
+        # A refusal written for the card (the address taken off the list
+        # since the start): its words are the platform's own.
+        return HTMLResponse(_error_html(provider, str(e)))
+    except Exception:
         # Never reflect the exception text — it can carry vendor response
         # bodies / internal URLs. Full detail goes to the server log only.
         logger.exception("OAuth callback exchange failed (provider=%s)", provider)
         return HTMLResponse(_error_html(
             provider,
-            f"Token exchange failed ({type(e).__name__}). "
-            "Check the proxy logs for details.",
+            "The account could not be connected. Try again. If it fails again, "
+            "an admin finds the reason in the server log.",
         ))
     return await oauth_app.connect_page(provider, result, request)
 
@@ -740,11 +734,14 @@ async def oauth_exchange(
             code=body.code, state_token=body.state, iss=body.iss or "",
             callback_provider=canonical_provider_id(provider),
         )
+    except mcp_authorization.AuthorizationError as e:
+        raise HTTPException(e.status, str(e)) from e
     except Exception as e:
         # Never reflect the exception text: it can carry a vendor's response
         # or a store error. The log has it.
         logger.exception("OAuth exchange failed (provider=%s)", provider)
-        raise HTTPException(400, f"Token exchange failed ({type(e).__name__})") from e
+        raise HTTPException(400, "The account could not be connected. Try again. If it fails again, "
+                                 "an admin finds the reason in the server log.") from e
     return {"status": "ok", "email": result.email, "account_label": result.account_label}
 
 
@@ -801,8 +798,8 @@ async def oauth_disconnect(
     if not provider_id:
         raise HTTPException(
             500,
-            f"MCP '{body.mcp_name}' has no provider_id in its manifest's "
-            f"credentials.oauth block",
+            f"The tool {body.mcp_name} does not say which provider it "
+            "signs in with.",
         )
 
     try:
@@ -929,7 +926,9 @@ async def _disconnect_locked(
     # now, not at the lease's end.
     from core.remote import mcp_gateway_push
     mcp_gateway_push.tick_soon()
-    labels = [getattr(mcp_registry.get_manifest(n), "label", n) for n in kept_for]
+    # A tool the start could not read is named by the label its record keeps.
+    labels = [m.label if (m := mcp_registry.get_manifest(n)) is not None else tool_envs.label_of(n)
+              for n in kept_for]
     return {"status": "ok", "kept_for": labels}
 
 
@@ -1022,10 +1021,9 @@ async def device_code_start(
     ):
         raise HTTPException(
             400,
-            "Device-code sign-in needs self-managed OAuth app credentials — "
-            "this MCP is in hosted (via OtoDock) mode. Use the browser "
-            "connect instead, or switch the MCP to self-managed and register "
-            "your own app.",
+            "Connect in the browser instead, or make the tool Self-managed with "
+            "your own registered app. A sign-in with a code does not work while "
+            "the tool is Hosted via OtoDock.",
         )
 
     client_id, _, _ = _app_creds_for(provider, body.mcp_name, flow="device_code")
@@ -1082,24 +1080,27 @@ async def device_code_poll(
             500,
             f"{provider}: userinfo returned no email/id/name after device-code success",
         )
-    async with oauth_account_store.signin_label(
-        user_sub=user.sub, provider_id=provider, mcp_name=body.mcp_name,
-        hint=body.account_label, own_label=userinfo.email, userinfo=userinfo,
-        identity=userinfo.account_id, issued=oauth_account_store.issued_by(token_set.raw, client_id),
-    ) as account_label:
-        await asyncio.to_thread(
-            oauth_account_store.persist_oauth_account,
-            user_sub=user.sub,
-            mcp_name=body.mcp_name,
-            provider_id=provider,
-            account_label=account_label,
-            services=body.services,
-            token_set=token_set,
-            userinfo=userinfo,
-            client_id=client_id,
-            client_secret=client_secret,
-            token_url=provider_impl.token_url,
-        )
+    try:
+        async with oauth_account_store.signin_label(
+            user_sub=user.sub, provider_id=provider, mcp_name=body.mcp_name,
+            hint=body.account_label, own_label=userinfo.email, userinfo=userinfo,
+            identity=userinfo.account_id, issued=oauth_account_store.issued_by(token_set.raw, client_id),
+        ) as account_label:
+            await asyncio.to_thread(
+                oauth_account_store.persist_oauth_account,
+                user_sub=user.sub,
+                mcp_name=body.mcp_name,
+                provider_id=provider,
+                account_label=account_label,
+                services=body.services,
+                token_set=token_set,
+                userinfo=userinfo,
+                client_id=client_id,
+                client_secret=client_secret,
+                token_url=provider_impl.token_url,
+            )
+    except mcp_authorization.AuthorizationError as e:
+        raise HTTPException(e.status, str(e)) from e
     return {
         "status": "ok",
         "email": userinfo.email,
@@ -1191,6 +1192,11 @@ async def s2s_exchange(
         client_secret=client_secret,
         token_url=provider_impl.token_url,
     )
+    try:
+        await asyncio.to_thread(oauth_account_store.undo_if_removed,
+                                user.sub, provider, body.mcp_name, body.account_label)
+    except mcp_authorization.AuthorizationError as e:
+        raise HTTPException(e.status, str(e)) from e
     return {
         "status": "ok",
         "account_label": body.account_label,
@@ -1232,8 +1238,8 @@ async def pat_save(
     if "personal_access_token" not in flows:
         raise HTTPException(
             400,
-            f"MCP '{body.mcp_name}' does not declare 'personal_access_token' "
-            f"in credentials.oauth.flows",
+            f"The tool {body.mcp_name} does not take a personal access "
+            "token.",
         )
 
     if not body.token.strip():
@@ -1272,30 +1278,33 @@ async def pat_save(
     except ValueError as exc:
         raise HTTPException(
             400,
-            "Account label may only use letters, numbers, spaces and "
-            ". _ @ + - (no leading/trailing space, max 128 characters)",
+            "An account's label uses letters, digits, spaces and the signs . _ @ + - only. "
+            "It has at most 128 characters, with no space at its start or end.",
         ) from exc
 
     # PATs have no client_id/client_secret; persist empty strings so the
     # refresh worker's zero-expiry guard skips them safely.
-    async with oauth_account_store.signin_label(
-        user_sub=user.sub, provider_id=provider, mcp_name=body.mcp_name,
-        hint=body.account_label, own_label=userinfo.email, userinfo=userinfo,
-        identity=userinfo.account_id, issued=oauth_account_store.issued_by(token_set.raw, ""),
-    ) as account_label:
-        await asyncio.to_thread(
-            oauth_account_store.persist_oauth_account,
-            user_sub=user.sub,
-            mcp_name=body.mcp_name,
-            provider_id=provider,
-            account_label=account_label,
-            services=body.services,
-            token_set=token_set,
-            userinfo=userinfo,
-            client_id="",
-            client_secret="",
-            token_url=provider_impl.token_url,
-        )
+    try:
+        async with oauth_account_store.signin_label(
+            user_sub=user.sub, provider_id=provider, mcp_name=body.mcp_name,
+            hint=body.account_label, own_label=userinfo.email, userinfo=userinfo,
+            identity=userinfo.account_id, issued=oauth_account_store.issued_by(token_set.raw, ""),
+        ) as account_label:
+            await asyncio.to_thread(
+                oauth_account_store.persist_oauth_account,
+                user_sub=user.sub,
+                mcp_name=body.mcp_name,
+                provider_id=provider,
+                account_label=account_label,
+                services=body.services,
+                token_set=token_set,
+                userinfo=userinfo,
+                client_id="",
+                client_secret="",
+                token_url=provider_impl.token_url,
+            )
+    except mcp_authorization.AuthorizationError as e:
+        raise HTTPException(e.status, str(e)) from e
     return {
         "status": "ok",
         "email": userinfo.email,
@@ -1353,7 +1362,7 @@ async def admin_consent_start(
     if tenant_id == "common":
         raise HTTPException(
             400,
-            "Admin consent needs your Microsoft tenant ID (MS_TENANT_ID). "
+            "Admin consent needs your Microsoft tenant ID. "
             "Paste it in Admin, MCP Servers, m365-mcp, OAuth App Credentials.",
         )
 
@@ -1407,7 +1416,7 @@ async def admin_consent_callback(
     if not state or admin_consent != "True":
         return HTMLResponse(_error_html(
             "microsoft",
-            "Missing or invalid admin_consent / state parameter",
+            "Microsoft did not send back a consent this page can check. Start the admin consent again.",
         ))
 
     identity = oauth_engine.peek_admin_consent_identity(state)
@@ -1451,7 +1460,7 @@ text-align:center;padding:4rem 1rem;color:#222;}}
 .muted{{color:#666;margin-top:1rem;}}
 </style></head>
 <body>
-<h1>&#x2705; Tenant consent granted</h1>
+<h1>Tenant consent granted</h1>
 <p>Microsoft accepted the tenant-admin consent for your organization.</p>
 <p class="tenant">Tenant: {safe_tenant}</p>
 <p class="muted">You can close this window and return to OtoDock. Users

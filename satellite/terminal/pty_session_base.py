@@ -55,6 +55,11 @@ _TRANSCRIPT_FRAME_MAX_BYTES = 12 * 1024 * 1024
 _TRANSCRIPT_SKIP_CHUNK = 1024 * 1024
 # The close reads what is left in at most this many polls.
 _FINAL_FLUSH_POLLS = 8
+#: How long a close waits for a scan's thread, the one it cut and then its
+#: own, before it goes on without it: a share that hangs never holds the
+#: close. A scan's thread claims nothing, so what it found waits for the
+#: next merge.
+_CLOSE_SCAN_S = 30.0
 
 # Server-prompt injection (proxy `pty_inject`): the PROXY owns the turn-state
 # decision (it parses end_turn from the forwarded transcript lines); this side
@@ -156,6 +161,8 @@ class BasePtySession:
         # is mid-turn); the first QUIET poll after a burst triggers the scan —
         # the PTY twin of the -p path's end-of-turn detect_file_changes.
         self._files_dirty = False
+        # The thread of the scan running now: a cut scan's runs on.
+        self._scan_thread: asyncio.Future | None = None
         # Transcript forwarding state.
         self._tail_task: asyncio.Task | None = None
         self._tail_stop = False
@@ -655,7 +662,7 @@ class BasePtySession:
             drop_queued()
             await self._forward_transcript_delta()
 
-    async def _scan_and_forward_files(self) -> None:
+    async def _scan_and_forward_files(self, within: float | None = None) -> None:
         """Detect + forward agent-tree file changes — the PTY twin of the ``-p``
         path's end-of-turn scan (``session_manager._stream`` →
         ``detect_file_changes``). A TUI has no ``send_message`` boundary, so the
@@ -665,27 +672,49 @@ class BasePtySession:
         applier vets every path against the session's authenticated
         SecurityContext (``can_write_back``), identical to ``-p`` sessions.
         The hash walk runs in a thread so a large tree never stalls the shared
-        event loop; ``detect_changes`` refreshes the snapshot in place, and
-        incoming platform pushes refresh it too (``session_manager.file_push``)
-        so a push never echoes back as a phantom write-back."""
+        event loop and moves nothing; each change is claimed on the loop as it
+        is queued (``file_sync.report_changes``), so a scan cut anywhere
+        leaves its changes to the next one, and a platform push that began
+        meanwhile keeps its path (the writer's claim, ``push_begin``): a push
+        never echoes back as a phantom write-back. ``within``: the seconds a
+        close waits for the scan's thread."""
         if self._compute and not self._own_copy:
             return
+        running = self._scan_thread = asyncio.ensure_future(asyncio.to_thread(
+            file_sync.scan_changes, self.agent_dir, self._file_snapshot,
+        ))
         try:
-            changes = await asyncio.to_thread(
-                file_sync.detect_changes, self.agent_dir, self._file_snapshot,
-            )
+            changes = await (asyncio.shield(running) if within is None
+                             else asyncio.wait_for(asyncio.shield(running), within))
+        except asyncio.TimeoutError:
+            logger.warning("PTY %s: the file scan did not end in %.0f s: the next merge finds what it changed",
+                           self.session_id[:8], within)
+            return
         except Exception:  # noqa: BLE001  # the tail loop's file scan: a raise would end transcript forwarding
             logger.debug(
                 "PTY %s: file scan failed", self.session_id, exc_info=True,
             )
             return
-        for change in changes:
-            await self._ws.enqueue_send({
-                "type": "file_changed",
-                "session_id": self.session_id,
-                "agent_slug": self.agent_slug,
-                **change,
-            })
+        await file_sync.report_changes(self._ws, changes, session_id=self.session_id,
+                                       agent_slug=self.agent_slug)
+
+    async def _running_scan_ended(self) -> bool:
+        """A scan the close cut (its tail task cancelled) runs on in its
+        thread and claims nothing: the close waits for that thread, so its own
+        scan looks at the tree once the cut one stopped reading it, never
+        beside it, and finds what the cut one found. False when the thread
+        did not end in ``_CLOSE_SCAN_S`` (a share that hangs): the close goes
+        on with no scan of its own."""
+        running = self._scan_thread
+        if running is None or running.done():
+            return True
+        try:
+            await asyncio.wait_for(asyncio.gather(asyncio.shield(running), return_exceptions=True), _CLOSE_SCAN_S)
+        except asyncio.TimeoutError:
+            logger.warning("PTY %s: a cut file scan did not end in %.0f s: the close scans nothing",
+                           self.session_id[:8], _CLOSE_SCAN_S)
+            return False
+        return True
 
     async def _transcript_tail_loop(self) -> None:
         try:
@@ -754,7 +783,8 @@ class BasePtySession:
         # Final write-back scan — the last burst may have had no quiet poll
         # after it (and a file can change without a transcript line at all).
         try:
-            await self._scan_and_forward_files()
+            if await self._running_scan_ended():
+                await self._scan_and_forward_files(within=_CLOSE_SCAN_S)
         except Exception:  # noqa: BLE001  # the final file scan must not skip the PTY's teardown
             logger.debug(
                 "PTY %s: final file scan failed", self.session_id, exc_info=True

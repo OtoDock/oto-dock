@@ -8,8 +8,8 @@ broker store, confines the forward to the MCP's declared endpoint, resolves
 the credential per request and streams the answer back without holding a
 body on the loop. It answers on the internal listener only (the sandbox
 splice and the Direct layer land there) when the app bound one. A refusal
-is a JSON-RPC error the MCP client reads, never a 401 (CREDENTIALS.md "The
-credential gateway"). The server's own 401 and its 2xx answers to a POST are
+is a JSON-RPC error the MCP client reads, never a 401.
+The server's own 401 and its 2xx answers to a POST are
 told to ``services/oauth/token_refusals``, which marks an account its server
 keeps refusing for a reconnect.
 """
@@ -31,6 +31,7 @@ from auth.request_path import has_traversal
 from auth.session_token import validate_session_token
 from core.credentials import mcp_gateway
 from core.session.session_state import session_token_refusal
+from services.mcp import tool_listing
 from services.oauth import token_refusals
 
 logger = logging.getLogger("otodock.mcp-gateway")
@@ -127,9 +128,11 @@ async def gateway(mcp: str, rest: str, request: Request):
                     session_id[:8], mcp)
         token_refusals.refused(prepared, session_id=session_id, method=method, body=body,
                                challenge=challenge)
-        return _refuse(method, body, mcp_gateway._REFUSAL_VENDOR_401)
+        return _refuse(method, body, token_refusals.answer(prepared, challenge))
     if 200 <= upstream.status_code < 300 and method == "POST":
         token_refusals.served(prepared, body)
+        if b"initialize" in body and "initialize" in mcp_gateway.request_methods(body):
+            tool_listing.session_served(session_id, mcp)
     headers = dict(mcp_gateway.forward_response_headers(upstream.headers.multi_items()))
     return StreamingResponse(
         upstream.aiter_raw(), status_code=upstream.status_code, headers=headers,

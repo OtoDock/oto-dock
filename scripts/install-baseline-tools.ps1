@@ -117,6 +117,35 @@ function Invoke-Native {
     return $false
 }
 
+function Test-Download {
+    # A download runs or is installed only when its SHA-256 is the one
+    # VERSIONS.md names for its version: Row is "<version>:<sha256>".
+    param([string]$File, [string]$Row, [string]$Version, [string]$Tool)
+    $want = @($Row.Split(':', 2))
+    $sum = (Get-FileHash -Algorithm SHA256 -Path $File).Hash.ToLower()
+    if ($want.Count -eq 2 -and $want[0] -eq $Version -and $sum -eq $want[1]) { return $true }
+    Write-Warning "The download of $Tool is not the file this version of OtoDock expects, so it was not installed. Run this command again. If it says this again, OtoDock needs an update."
+    return $false
+}
+
+function Test-CanElevate {
+    # A member of Administrators (S-1-5-32-544), also when UAC lists the group
+    # as used for deny only: that person can approve a machine-wide install.
+    return [bool]((whoami /groups) -match 'S-1-5-32-544')
+}
+
+function Get-AdminSkipSentence {
+    # What a person without admin rights did not get, in one sentence.
+    param([string[]]$Names)
+    $Names = @($Names)
+    $list = if ($Names.Count -gt 1) { ($Names[0..($Names.Count - 2)] -join ', ') + ' and ' + $Names[-1] } else { $Names[0] }
+    $verb = if ($Names.Count -gt 1) { 'were' } else { 'was' }
+    $tail = if ($Names -contains 'Node.js') { ' Claude Code and Codex need Node.js. Ask an administrator to install it, then run this command again.' }
+            elseif ($Names.Count -gt 1) { ' Ask an administrator to install them, then run this command again.' }
+            else { ' Ask an administrator to install it, then run this command again.' }
+    return "You are not an administrator of this computer, so $list $verb not installed.$tail"
+}
+
 function Get-RealPythonExe {
     # Absolute path to a REAL Python >=3.10 (the host floor: PYTHON_MIN_VERSION
     # in VERSIONS.md, pinned by satellite/tests/test_python_floor.py), or $null.
@@ -230,22 +259,33 @@ if ($env:SKIP_TIER_1 -ne 'true') {
     # `Get-Command python` is satisfied by the Microsoft Store "App execution
     # alias" stub, which would wrongly skip the real winget install on a fresh
     # machine. See Get-RealPythonExe.
+    # Git, the GitHub CLI and Node.js install for the whole machine, which
+    # needs an administrator; jq, ripgrep and winget's Python install for the
+    # person. Without admin rights a missing machine-wide package is skipped.
     $tier1 = @(
-        @{ Id = 'Git.Git';                       Name = 'Git';           Check = 'git' }
-        @{ Id = 'GitHub.cli';                    Name = 'GitHub CLI';    Check = 'gh' }
+        @{ Id = 'Git.Git';                       Name = 'Git';           Check = 'git';  Machine = 'Git' }
+        @{ Id = 'GitHub.cli';                    Name = 'GitHub CLI';    Check = 'gh';   Machine = 'the GitHub command' }
         @{ Id = 'Python.Python.3.12';            Name = 'Python 3.12';   Probe = { [bool](Get-RealPythonExe) } }
-        @{ Id = 'OpenJS.NodeJS.LTS';             Name = 'Node.js (LTS)'; Check = 'node' }
+        @{ Id = 'OpenJS.NodeJS.LTS';             Name = 'Node.js (LTS)'; Check = 'node'; Machine = 'Node.js' }
         @{ Id = 'jqlang.jq';                     Name = 'jq';            Check = 'jq' }
         @{ Id = 'BurntSushi.ripgrep.MSVC';       Name = 'ripgrep';       Check = 'rg' }
     )
+    $canElevate = Test-CanElevate
+    $needAdmin = @()
     foreach ($pkg in $tier1) {
         $check = if ($pkg.ContainsKey('Check')) { $pkg['Check'] } else { '' }
         $probe = if ($pkg.ContainsKey('Probe')) { $pkg['Probe'] } else { $null }
+        if ($pkg.ContainsKey('Machine') -and -not $canElevate -and -not (Get-Command $check -ErrorAction SilentlyContinue)) {
+            $needAdmin += $pkg['Machine']
+            $skipped += $pkg.Name
+            continue
+        }
         if (-not (Install-WingetPackage -Id $pkg.Id -DisplayName $pkg.Name `
                                         -CheckCmd $check -Probe $probe)) {
             $skipped += $pkg.Name
         }
     }
+    if ($needAdmin.Count -gt 0) { Write-Warning (Get-AdminSkipSentence -Names $needAdmin) }
     Refresh-Path
 } else {
     Write-Host "Skipping Tier 1 (SKIP_TIER_1=true)"
@@ -259,31 +299,43 @@ if ($env:SKIP_TIER_1 -ne 'true') {
 # to the user since winget packages for poppler / sqlite are not
 # canonical -- agents on Windows route through the MCPs.
 
-# ---- uv (Astral PowerShell installer) ---------------------------------
+# ---- uv (its release zip, checked) --------------------------------------
 
 Write-Host ""
 Write-Host "=== uv (Python version manager) ===" -ForegroundColor Yellow
 # PINNED to an exact version (uv is 0.x + fast-moving). Keep in sync with
-# VERSIONS.md (UV_VERSION). The Astral installer takes the version in the URL path.
+# VERSIONS.md (UV_VERSION and its two SHA-256 rows): the release zip for this
+# machine's architecture, checked before it is unpacked. No script runs.
 # An installed uv older than the pin is upgraded; a newer one is left alone.
 $UvVersion = if ($env:UV_VERSION) { $env:UV_VERSION } else { '0.13.7' }
+$UvSha256 = @{
+    'x86_64'  = if ($env:UV_SHA256_WINDOWS_X86_64) { $env:UV_SHA256_WINDOWS_X86_64 } else { '0.13.7:0cdc5b38fe5a8168ed6a25814f5ba43c21d313dd3187314fccb37b7cec46e021' }
+    'aarch64' = if ($env:UV_SHA256_WINDOWS_AARCH64) { $env:UV_SHA256_WINDOWS_AARCH64 } else { '0.13.7:505d9e65e7692bac3ddf98c66754aa26c5050c409c184af30a881a0a72cc85e3' }
+}
 $uvHave = Get-ToolVersion 'uv'
 if ($uvHave -and ([version]$uvHave -ge [version]$UvVersion)) {
     Write-Host "[baseline] uv $uvHave present (pin $UvVersion)" -ForegroundColor Green
 } else {
+    $zip = Join-Path $env:TEMP "otodock-uv-$UvVersion.zip"
     try {
         $over = if ($uvHave) { " over $uvHave" } else { '' }
-        Write-Host "[baseline] installing uv $UvVersion$over via Astral PowerShell installer..."
-        # Use Invoke-RestMethod (irm) so the response body comes back as
-        # a string ready for Invoke-Expression. Invoke-WebRequest's
-        # .Content can be a byte[] (especially with -UseBasicParsing)
-        # which iex refuses with a "Cannot convert byte[] to String" error.
-        Invoke-RestMethod -Uri "https://astral.sh/uv/$UvVersion/install.ps1" | Invoke-Expression
-        Refresh-Path
-        # Astral installs to %USERPROFILE%\.local\bin which it adds to user PATH;
-        # add to current session manually.
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+        Write-Host "[baseline] installing uv $UvVersion$over ($arch) from its release zip..."
+        Invoke-WebRequest -UseBasicParsing -OutFile $zip `
+            -Uri "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$arch-pc-windows-msvc.zip"
+        if (-not (Test-Download -File $zip -Row $UvSha256[$arch] -Version $UvVersion -Tool 'uv')) {
+            throw "its SHA-256 is not the pinned one"
+        }
+        # %USERPROFILE%\.local\bin, on the person's PATH, where the
+        # satellite looks for uv.
         $uvPath = Join-Path $env:USERPROFILE ".local\bin"
-        if (Test-Path $uvPath) { $env:Path = "$uvPath;$env:Path" }
+        New-Item -ItemType Directory -Force -Path $uvPath | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $uvPath -Force
+        $userPath = [System.Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not (($userPath -split ';') -contains $uvPath)) {
+            [System.Environment]::SetEnvironmentVariable('Path', "$uvPath;$userPath", 'User')
+        }
+        $env:Path = "$uvPath;$env:Path"
         Write-Host "[baseline]   uv OK" -ForegroundColor Green
         Test-ResolvedCli -Label 'uv' -Bin 'uv' -Want $UvVersion
     } catch {
@@ -293,6 +345,8 @@ if ($uvHave -and ([version]$uvHave -ge [version]$UvVersion)) {
             Write-Warning "[baseline]   uv install failed: $_"
             $skipped += 'uv'
         }
+    } finally {
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -306,12 +360,14 @@ if ($uvHave -and ([version]$uvHave -ge [version]$UvVersion)) {
 
 Write-Host ""
 Write-Host "=== pipx ===" -ForegroundColor Yellow
+# PINNED (VERSIONS.md PIPX_VERSION), the newest pipx that runs on the host floor.
+$PipxVersion = if ($env:PIPX_VERSION) { $env:PIPX_VERSION } else { '1.17.12' }
 $realPy = Get-RealPythonExe
 if ($realPy) {
     # .GetNewClosure() binds $realPy into the scriptblock so it resolves when
     # Invoke-Native runs the block in its own scope.
     if (Invoke-Native -Name 'pipx' -Cmd ({
-        & $realPy -m pip install --user --quiet --upgrade pipx
+        & $realPy -m pip install --user --quiet "pipx==$PipxVersion"
     }).GetNewClosure()) {
         Write-Host "[baseline]   pipx OK" -ForegroundColor Green
     } else {
@@ -375,8 +431,8 @@ if (Get-Command npm -ErrorAction SilentlyContinue) {
     # CODEX_VERSION). Mirrors install-baseline-tools.sh: the platform runs a
     # VERIFIED CLI (in-app auto-update disabled), so a mismatched install is
     # UPGRADED to the pin, not skipped.
-    $ClaudeCodeVersion = if ($env:CLAUDE_CODE_VERSION) { $env:CLAUDE_CODE_VERSION } else { '2.1.325' }
-    $CodexVersion      = if ($env:CODEX_VERSION) { $env:CODEX_VERSION } else { '0.170.0' }
+    $ClaudeCodeVersion = if ($env:CLAUDE_CODE_VERSION) { $env:CLAUDE_CODE_VERSION } else { '2.1.346' }
+    $CodexVersion      = if ($env:CODEX_VERSION) { $env:CODEX_VERSION } else { '0.177.4' }
 
     function Install-PinnedCli {
         # Install OR upgrade an npm-global CLI to the EXACT pinned version.

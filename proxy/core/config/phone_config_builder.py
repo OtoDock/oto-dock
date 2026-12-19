@@ -154,16 +154,18 @@ def _tools_block(*, call_tools: bool, attached: bool, ask_back: bool,
 
 
 async def _pool_env(extra_env: dict[str, str], execution_path: str, model: str,
-                    agent_info: dict | None, *, sticky_scope: str = "") -> str:
+                    agent_info: dict | None, *, agent: str, sticky_scope: str = "",
+                    last_step: bool = False) -> str:
     """A session with no person (an outside call, a wrap-up) rides the
     platform pool through the one owner (``core/config/spender.py``): its
     auth env into ``extra_env`` and the subscription's id. A refusal of the
     pool's cap is raised: the session must not start on whatever credential
-    file the agent dir still holds."""
+    file the agent dir still holds. ``last_step``: a call's wrap-up."""
     from core.config import spender
     spent = await asyncio.to_thread(functools.partial(
         spender.spend_env, spender.session_spender("", person=None, kind=spender.Kind.CALL),
-        execution_path, model=model, agent_info=agent_info, sticky_scope=sticky_scope))
+        execution_path, agent=agent, model=model, agent_info=agent_info, sticky_scope=sticky_scope,
+        last_step=last_step))
     extra_env.update(spent.env)
     return spent.subscription_id
 
@@ -212,6 +214,7 @@ async def _build_user_route_config(
         task_identity=TaskIdentity("", roles.MANAGER, "agent", None) if line else None,
         kind_rule=agent_line_rule(identity.line_tools) if line else None,
         no_shell=line,
+        role_cap="" if line else identity.role_cap,
     )
     from adapters.phone import PhoneAdapter
     cfg.system_prompt = _phone_tail(
@@ -507,7 +510,7 @@ async def _build_external_config(
         if ask_back:
             extra_env[ASK_BACK_ENV] = "1"
     subscription_id = await _pool_env(
-        extra_env, execution_path, resolved_model, agent_info,
+        extra_env, execution_path, resolved_model, agent_info, agent=agent_name,
         sticky_scope=subscription_pool.scope_key_for(phone_target_value, str(host_claude_dir)))
 
     return AgentConfig(
@@ -714,8 +717,9 @@ async def build_wrapup_agent_config(
     resolved_effort = await asyncio.to_thread(config.get_cli_effort, agent_name)
     extra_env: dict[str, str] = {}
     subscription_id = await _pool_env(
-        extra_env, execution_path, resolved_model, agent_info,
-        sticky_scope=subscription_pool.scope_key_for(placement.LOCAL, str(host_claude_dir)))
+        extra_env, execution_path, resolved_model, agent_info, agent=agent_name,
+        sticky_scope=subscription_pool.scope_key_for(placement.LOCAL, str(host_claude_dir)),
+        last_step=True)
 
     return AgentConfig(
         agent_name=agent_name,

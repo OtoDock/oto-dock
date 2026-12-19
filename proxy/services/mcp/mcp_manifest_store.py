@@ -7,12 +7,14 @@ would keep the first scan's copy. ``mcp_registry`` re-exports the public names.
 """
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import config
 from core.placement import LOCAL_PLACEMENT, PlacementCapabilities
-from services.mcp import mcp_manifest_types as _mt
+from services.mcp import mcp_manifest_types as _mt, tool_envs
 from services.mcp.mcp_manifest_parse import _parse_manifest
 from services.mcp.mcp_manifest_types import (
     _BUILDER_TOOL_RE,
@@ -125,6 +127,30 @@ async def rescan() -> dict[str, McpManifest]:
     return found
 
 
+def _left_out_package(manifest_path: Path, folder: str, *, bundled: bool) -> tool_envs.Unreadable:
+    """The names a package the scan could not read is known by: the
+    manifest's own when its JSON loads (a folder need not be its tool's
+    name: ``custom/browser-mcp`` holds ``browser-control``), the folder's
+    when it does not."""
+    try:
+        data = json.loads(manifest_path.read_text())
+    except Exception:  # noqa: BLE001  # a manifest past reading at all keeps its folder's name
+        data = None
+    if not isinstance(data, dict):
+        return tool_envs.Unreadable(name=folder, folder=folder, bundled=bundled)
+
+    def text(key: str) -> str:
+        value = data.get(key)
+        return value if isinstance(value, str) else ""
+    credentials = data.get("credentials")
+    oauth = credentials.get("oauth") if isinstance(credentials, dict) else None
+    provider = oauth.get("provider_id") if isinstance(oauth, dict) else ""
+    name = text("name") or folder
+    return tool_envs.Unreadable(name=name, folder=folder, label=text("label"), bundled=bundled,
+                                keys=frozenset(k for k in (name, text("server_name")) if k),
+                                provider=provider if isinstance(provider, str) else "")
+
+
 def scan_manifests() -> dict[str, McpManifest]:
     """Discover and load all manifest.json files from mcps/ directories.
 
@@ -133,6 +159,10 @@ def scan_manifests() -> dict[str, McpManifest]:
     """
     global _manifests
     found: dict[str, McpManifest] = {}
+    # A package whose manifest cannot be read is left out, named and told
+    # (``tool_envs``): one package never stops a start. Install and update
+    # still refuse such a manifest.
+    unreadable: list[tool_envs.Unreadable] = []
 
     search_dirs = [
         config.MCPS_DIR / "custom",
@@ -149,8 +179,15 @@ def scan_manifests() -> dict[str, McpManifest]:
             manifest_path = child / "manifest.json"
             if not manifest_path.is_file():
                 continue
-            manifest = _parse_manifest(manifest_path)
+            try:
+                manifest = _parse_manifest(manifest_path)
+            except Exception as exc:  # noqa: BLE001  # any failure of one package's manifest leaves that package out
+                logger.warning("MCP registry: %s left out: its manifest could not be read (%s: %s)",
+                               child.name, type(exc).__name__, exc)
+                manifest = None
             if not manifest:
+                unreadable.append(_left_out_package(manifest_path, child.name,
+                                                    bundled=search_dir == search_dirs[0]))
                 continue
             # Flat name registry — FIRST seen wins, deterministically (scan
             # order custom → community → skills). Last-wins would let a later
@@ -167,6 +204,7 @@ def scan_manifests() -> dict[str, McpManifest]:
             found[manifest.name] = manifest
 
     _manifests = found
+    tool_envs.note_unreadable(p for p in unreadable if p.name not in found)
     logger.info(
         "MCP registry: discovered %d manifests (%s)",
         len(found),
@@ -251,7 +289,7 @@ def core_mcp_names() -> list[str]:
 def assign_core_mcps(agent_slug: str, names: list[str] | None = None) -> list[str]:
     """Assign every core MCP (and its skill rows) to ``agent_slug`` — or
     only ``names`` (a template update enabling the core MCPs the platform
-    gained since the install, COMMUNITY-AGENTS-REGISTRY.md "Updates").
+    gained since the install).
 
     Additive — safe to call on an agent that already has some of them, and
     safe to call after a template's own MCP cascade. Returns the names
@@ -474,17 +512,30 @@ def _agent_base_manifests(agent_name: str) -> list[McpManifest]:
     return result
 
 
+def _left_out_assigned(agent_name: str) -> dict[str, str]:
+    """The packages the scan could not read that the agent's manager and the
+    platform turned on, each with the sentence the session repeats."""
+    names = tool_envs.unreadable_names()
+    if not names:
+        return {}
+    enabled = set(mcp_store.get_manager_enabled_mcps(agent_name))
+    states = mcp_store.get_all_mcp_states()
+    return {name: tool_envs.unreadable_reason(name) for name in sorted(names & enabled)
+            if states.get(name, False)}
+
+
 def _get_agent_mcps_with_device_exclusions(
     agent_name: str,
     *,
     placement: PlacementCapabilities,
 ) -> tuple[list[McpManifest], dict[str, str]]:
     """Core of ``get_agent_mcps`` — returns (kept manifests, {excluded: reason})
-    where exclusions are ONLY the device-local placement / consent / display
-    drops (so callers can surface them). Visibility/enablement drops are silent.
+    where exclusions are the device-local placement / consent / display drops
+    and the packages the scan could not read (so callers can surface them).
+    Visibility/enablement drops are silent.
     """
     result: list[McpManifest] = []
-    device_exclusions: dict[str, str] = {}
+    device_exclusions: dict[str, str] = _left_out_assigned(agent_name)
     for manifest in _agent_base_manifests(agent_name):
         reason = _device_placement_reason(manifest, placement=placement)
         if reason:
@@ -675,8 +726,6 @@ def get_credential_schema(name: str) -> dict | None:
         "description": cred.description,
         "fields": cred.fields,
     }
-    if cred.server_config_fields:
-        result["server_config_fields"] = cred.server_config_fields
     if cred.service_account:
         result["has_service_account"] = True
     if cred.oauth:

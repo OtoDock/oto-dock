@@ -3,6 +3,7 @@ import { PAYLOAD, PAYLOAD_KEYS, ROLE, toolPayload, toolRole, payloadText, payloa
 import { getToolDetail, nameOf, patchPaths } from '../../lib/tools/detail'
 import { inputText } from '../../lib/tools/input'
 import { isRecord } from '../../lib/json/guards'
+import Pre from '../ui/Pre'
 
 interface Props {
   name: string
@@ -11,6 +12,9 @@ interface Props {
    * with a red X instead of the green check so it's clear the tool didn't
    * complete normally. */
   status: 'running' | 'done' | 'failed'
+  /** The step ended in an error (the tool's own answer says so): the same
+   * red X, and its folded line says it failed. */
+  isError?: boolean
   toolInput?: unknown
   toolResult?: string
   resultSummary?: string
@@ -39,15 +43,6 @@ function truncateLines(s: string, maxLines: number): { text: string; truncated: 
   const lines = s.split('\n')
   if (lines.length <= maxLines) return { text: s, truncated: 0 }
   return { text: lines.slice(0, maxLines).join('\n'), truncated: lines.length - maxLines }
-}
-
-function Pre({ children, tone }: { children: React.ReactNode; tone?: 'removed' | 'added' }) {
-  const cls = tone === 'removed'
-    ? 'bg-status-danger-bg text-status-danger-fg max-h-60'
-    : tone === 'added'
-      ? 'bg-status-success-bg text-status-success-fg max-h-60'
-      : 'bg-surface-sunken max-h-80'
-  return <pre className={`whitespace-pre-wrap rounded-sm px-2 py-1.5 overflow-y-auto ${cls}`}>{children}</pre>
 }
 
 /** The input carries keys a branch does not render (a notebook cell, a
@@ -207,7 +202,7 @@ function ToolDetail({ name, toolInput }: { name: string; toolInput: unknown }) {
   )
 }
 
-export default function ToolActivity({ name, summary, status, toolInput, toolResult, resultSummary }: Props) {
+export default function ToolActivity({ name, summary, status, isError, toolInput, toolResult, resultSummary }: Props) {
   const [expanded, setExpanded] = useState(false)
   const detail = getToolDetail(name, summary, toolInput)
   const expandable = !!toolInput || !!toolResult
@@ -224,6 +219,7 @@ export default function ToolActivity({ name, summary, status, toolInput, toolRes
   return (
     <div className="my-1.5 rounded-card bg-surface-sunken text-xs overflow-hidden">
       <div
+        data-copy="skip"
         className={`flex items-start gap-2 py-1 px-2 text-secondary ${expandable ? 'cursor-pointer hover:bg-surface-hover' : ''}`}
         onClick={expandable ? () => setExpanded(!expanded) : undefined}
       >
@@ -237,11 +233,16 @@ export default function ToolActivity({ name, summary, status, toolInput, toolRes
             <span className="inline-block w-3 h-3 border-2 border-status-info-solid border-t-transparent rounded-full animate-spin" />
           ) : status === 'failed' ? (
             <span className="text-status-danger-fg" title="Stopped before completion">&#10007;</span>
+          ) : isError ? (
+            <span className="text-status-danger-fg" title="The step failed">&#10007;</span>
           ) : (
             <span className="text-status-success-fg">&#10003;</span>
           )}
         </span>
-        <span className="font-medium text-primary shrink-0">{name}</span>
+        {/* While the step is closed a short name stays whole beside a long
+            detail, and a long one is cut at most of the row so a failure's
+            word keeps the row's end; it wraps whole once the step opens. */}
+        <span className={`font-medium text-primary ${expanded ? 'min-w-0 whitespace-normal break-words' : 'shrink-0 max-w-[60%] truncate'}`}>{name}</span>
         {detail && (
           <span
             className={`text-tertiary font-mono text-2xs ${wrapDetail ? 'whitespace-normal break-words min-w-0' : 'truncate'}`}
@@ -250,11 +251,13 @@ export default function ToolActivity({ name, summary, status, toolInput, toolRes
             {detail}
           </span>
         )}
-        {inlineSummary && status === 'done' && (
+        {status === 'done' && (isError ? (
+          <span className="text-status-danger-fg text-2xs ml-auto shrink-0">Failed</span>
+        ) : inlineSummary && (
           <span className="text-tertiary text-2xs ml-auto shrink-0">
             {inlineSummary}
           </span>
-        )}
+        ))}
       </div>
       {expanded && (toolInput || toolResult) && (
         <div className="border-t border-subtle px-3 py-2 text-xs font-mono text-primary space-y-2">

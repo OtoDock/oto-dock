@@ -688,7 +688,7 @@ async def test_a_header_style_key_builder_reads_an_env_delivered_instance_field(
     m.credentials = CredentialConfig(type="none", api_key_header={
         "name": "X-Test-Key", "value_from": "INST_KEY", "proposed_hosts": ["127.0.0.1"],
     })
-    m.instances = SimpleNamespace(delivery="env", fields=[])
+    m.instances = SimpleNamespace(delivery="env", fields=[SimpleNamespace(key="INST_KEY")])
 
     async def lookup() -> str:
         return json.dumps({"ok": "inst"})

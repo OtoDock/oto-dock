@@ -1,0 +1,212 @@
+[
+ {
+  "case": "a person's chat titled",
+  "catalog": [
+   [
+    "sessions meta",
+    "chat-t1",
+    {
+     "title": "Launch plan"
+    },
+    "user-manager",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-t1",
+      "title": "Launch plan",
+      "type": "title_updated"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a Shared-only agent's chat titled",
+  "catalog": [
+   [
+    "sessions meta",
+    "chat-t2",
+    {
+     "title": "Shift log"
+    },
+    "agent::pool",
+    "pool"
+   ]
+  ],
+  "frames": {
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-t2",
+      "title": "Shift log",
+      "type": "title_updated"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a title with no agent",
+  "catalog": [
+   [
+    "sessions meta",
+    "chat-t3",
+    {
+     "title": "Notes"
+    },
+    "user-viewer",
+    ""
+   ]
+  ],
+  "frames": {}
+ },
+ {
+  "case": "no chat id",
+  "frames": {}
+ },
+ {
+  "case": "a person's chat read, twice",
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-r1",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-r1",
+      "type": "chat_read"
+     },
+     {
+      "chat_id": "chat-r1",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-r1",
+      "type": "chat_read"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a Shared-only agent's chat read",
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-r2",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-r2",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-r2",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-r2",
+      "type": "chat_read"
+     }
+    ]
+   },
+   "viewer2-web": {
+    "notify": [
+     {
+      "chat_id": "chat-r2",
+      "type": "chat_read"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a read with no chat id",
+  "frames": {}
+ },
+ {
+  "case": "a goal set",
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-g1",
+      "goal": {
+       "objective": "Ship v2",
+       "status": "active"
+      },
+      "type": "goal_update"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-g1",
+      "goal": {
+       "objective": "Ship v2",
+       "status": "active"
+      },
+      "type": "goal_update"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-g1",
+      "goal": {
+       "objective": "Ship v2",
+       "status": "active"
+      },
+      "type": "goal_update"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a goal cleared",
+  "frames": {
+   "viewer-web": {
+    "notify": [
+     {
+      "chat_id": "chat-g1",
+      "goal": null,
+      "type": "goal_update"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a goal with no person",
+  "frames": {}
+ }
+]

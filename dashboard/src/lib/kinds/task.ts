@@ -8,6 +8,8 @@
  * run column has always had) and a run's ORIGIN (`task_runs.trigger_type`).
  */
 
+import type { BADGE_TONE } from '../../components/ui/classes'
+
 /** `dynamic_tasks.task_type` (`check` is a judge run's in-memory kind, `wrapup` a call's wrap-up's). */
 export const TASK_KIND = {
   SCHEDULED: 'scheduled',
@@ -43,21 +45,29 @@ export const RUN_KIND_LABEL: Record<RunKind, string> = {
   [RUN_KIND.WRAPUP]: 'After a call',
 }
 
-// A run kind's chip, by meaning: neutral information for the platform's
-// own runs, an outside event as a warning, delegation as agent work. Never
-// the action blue: a chip is not a button.
-export const RUN_KIND_STYLE: Record<RunKind, string> = {
-  [RUN_KIND.SCHEDULED]: 'bg-status-info-bg text-status-info-fg',
-  [RUN_KIND.ONE_TIME]: 'bg-surface-muted text-secondary',
-  [RUN_KIND.TRIGGER]: 'bg-status-warning-bg text-status-warning-fg',
-  [RUN_KIND.DELEGATE]: 'bg-accent-agent-bg text-accent-agent-fg',
-  [RUN_KIND.APP]: 'bg-accent-media-bg text-accent-media-fg',
-  [RUN_KIND.CHECK]: 'bg-surface-muted text-secondary',
-  [RUN_KIND.WRAPUP]: 'bg-accent-media-bg text-accent-media-fg',
+// A run kind's chip, by meaning, as a tone of `BADGE_TONE`, which draws it:
+// a schedule as information, delegation as agent work, a call's wrap-up as
+// sound, and the quiet colour for the rest (an outside event and an app are
+// no warning and no media). Never the action blue: a chip is not a button.
+export const RUN_KIND_STYLE: Record<RunKind, keyof typeof BADGE_TONE> = {
+  [RUN_KIND.SCHEDULED]: 'info',
+  [RUN_KIND.ONE_TIME]: 'neutral',
+  [RUN_KIND.TRIGGER]: 'neutral',
+  [RUN_KIND.DELEGATE]: 'agent',
+  [RUN_KIND.APP]: 'neutral',
+  [RUN_KIND.CHECK]: 'neutral',
+  [RUN_KIND.WRAPUP]: 'media',
 }
 
 export function isRunKind(t: string | null | undefined): t is RunKind {
   return !!t && Object.prototype.hasOwnProperty.call(RUN_KIND_LABEL, t)
+}
+
+/** A run that is a step of another job (a check's judge of a turn): the
+ * sidebar's task list leaves it out, and the History names the chat it
+ * judged (`judged_chat_id`). */
+export function isStepRun(t: string | null | undefined): boolean {
+  return t === RUN_KIND.CHECK
 }
 
 /** `task_runs.trigger_type`: what fired the run. */

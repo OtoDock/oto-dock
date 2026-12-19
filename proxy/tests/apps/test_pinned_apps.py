@@ -6,9 +6,10 @@ path (no caller path input), the sandbox CSP on EVERY serve branch, denied ==
 missing on serve/CRUD (no oracle), the approval sig lifecycle (stale sig →
 409; manifest mutation silently kills approval), the approver-authority rule
 (approval delegates a task run to every viewer, so the approver must pass the
-``/v1/tasks/{id}/run`` rule — re-checked with their CURRENT role at exec),
-fire_task target restrictions (scheduled/trigger only, same agent, shared →
-agent-scope), and the verbatim fire (no page-controlled prompt_override).
+``/v1/tasks/{id}/run`` rule when they approve; the approval is the app's and
+outlives its approver), fire_task target restrictions (scheduled/trigger
+only, same agent, shared → agent-scope), and the verbatim fire (no
+page-controlled prompt_override).
 """
 
 from __future__ import annotations
@@ -260,7 +261,7 @@ def test_pin_actions_validation_matrix(agent_tree):
 
 def test_pin_cap_per_scope(agent_tree, monkeypatch):
     monkeypatch.setattr(task_store, "MAX_APPS_PER_SCOPE", 2)
-    monkeypatch.setattr("storage.db_apps.MAX_APPS_PER_SCOPE", 2)
+    monkeypatch.setattr("storage.apps.db_apps.MAX_APPS_PER_SCOPE", 2)
     assert _pin({"slug": "a1", "html": "<p>1</p>"}).status_code == 200
     assert _pin({"slug": "a2", "html": "<p>2</p>"}).status_code == 200
     r = _pin({"slug": "a3", "html": "<p>3</p>"})
@@ -467,7 +468,7 @@ def test_serve_app_missing_file(agent_tree):
     app_id = _pin({"slug": "brief", "html": "<p>x</p>"}).json()["app_id"]
     (agent_tree / "users/alice/workspace/apps/brief.html").unlink()
     # The release copy made at pin time keeps serving without the working
-    # file (APPS.md "Releases and rollback")...
+    # file...
     r = client.get(f"/v1/apps/{app_id}/html")
     assert r.status_code == 200 and "<p>x</p>" in r.text
     # ...and only with that gone too is the app really missing.
@@ -556,6 +557,116 @@ def test_approve_sig_lifecycle(agent_tree):
     ]})
     listed = client.get(f"/v1/apps?agent={AGENT}").json()["apps"][0]
     assert listed["actions_approved"] is False
+
+
+def test_an_approval_records_the_role_it_was_given_with_and_never_lowers_it(agent_tree):
+    """The approve route records the person's role on the agent as the store
+    reads it; an approval of the same signature by a lower role keeps the
+    recorded approver and role, a new signature records its own, and the
+    void clears it."""
+    app_id = _pin({"slug": "r", "html": "<p>x</p>", "actions": [
+        {"id": "ask", "label": "Ask", "type": "send_prompt", "prompt": "hi"}]},
+        sid=SID_SHARED).json()["app_id"]
+    task_store.upsert_user("bob-sub", "bob@test.com", "Bob", "member")
+    task_store.add_user_agent("bob-sub", AGENT, "editor", "test")
+
+    def recorded() -> tuple[str, str]:
+        row = task_store.get_app(app_id)
+        return row["approved_by"], row["approved_role"]
+
+    _approve(app_id)
+    assert recorded() == ("alice-sub", "manager")
+    _as(_user(sub="bob-sub", agent_roles={AGENT: "editor"}))
+    _approve(app_id)
+    assert recorded() == ("alice-sub", "manager")
+    task_store.upsert_app(AGENT, "", None, "r", actions_json=task_store.canonical_actions_json(
+        [{"id": "ask", "label": "Ask now", "type": "send_prompt", "prompt": "hi"}]))
+    _approve(app_id)
+    assert recorded() == ("bob-sub", "editor")
+    task_store.clear_app_approval(app_id)
+    assert recorded() == ("", "")
+
+
+def test_the_role_column_arrives_empty_on_approved_rows_and_a_second_start_changes_nothing(agent_tree):
+    """An install from before the role was recorded: every approved row gets
+    an empty role, which grants no script anything, whoever approved it;
+    the next start changes no row."""
+    from auth import roles
+    from storage.apps.schema import migrate_apps
+    from storage.pg import get_conn
+    app_id = _pin({"slug": "old", "html": "<p>x</p>", "actions": [
+        {"id": "ask", "label": "Ask", "type": "send_prompt", "prompt": "hi"}]},
+        sid=SID_SHARED).json()["app_id"]
+    _approve(app_id)
+    # One transaction, rolled back: the table keeps its shape for the
+    # statements other connections hold prepared.
+    with get_conn() as conn:
+        conn.execute("ALTER TABLE pinned_apps DROP COLUMN approved_role")
+        migrate_apps(conn)
+        first = [dict(r) for r in conn.execute(
+            "SELECT id, approved_by, approved_role FROM pinned_apps WHERE actions_approved_sig <> ''")]
+        migrate_apps(conn)
+        second = [dict(r) for r in conn.execute(
+            "SELECT id, approved_by, approved_role FROM pinned_apps WHERE actions_approved_sig <> ''")]
+        conn.rollback()
+    assert any(r["id"] == app_id and r["approved_by"] == "alice-sub" for r in first)
+    assert all(not roles.can_manage(r["approved_role"]) for r in first)
+    assert second == first
+
+
+def test_at_the_update_a_dock_app_whose_approver_holds_no_right_on_it_asks_for_approval_once(agent_tree):
+    """A database as 2.0 holds it: a Dock app approved by a person who
+    holds no right on it (a viewer of a team row's agent, a person who is
+    not a personal row's owner, a person who is gone) is unapproved at the
+    first start; one approved by an admin, its own owner or an editor of
+    its agent stays approved, as does a standing team app whose approver
+    was demoted; a second start, after the editor too was demoted, changes
+    nothing."""
+    from storage.apps.schema import migrate_apps
+    from storage.pg import get_conn
+    for sub, name, role in (("bob-sub", "bob", "member"), ("carol-sub", "carol", "member"),
+                            ("dan-sub", "dan", "admin")):
+        task_store.upsert_user(sub, f"{name}@test.com", name, role)
+        _set_username(sub, name)
+    task_store.add_user_agent("bob-sub", AGENT, "editor", "test")
+    task_store.add_user_agent("carol-sub", AGENT, "viewer", "test")
+    rows = {  # id: (owner, approver, chat, project, approved after the update)
+        "dock-viewer": (None, "carol-sub", "c-1", None, False),
+        "dock-gone": (None, "gone-sub", None, "p-1", False),
+        "dock-not-owner": ("alice-sub", "bob-sub", "c-2", None, False),
+        "dock-admin": (None, "dan-sub", "c-3", None, True),
+        "dock-own": ("alice-sub", "alice-sub", "c-4", None, True),
+        "dock-editor": (None, "bob-sub", "c-5", None, True),
+        "standing-demoted": (None, "carol-sub", None, None, True),
+    }
+
+    def approved(conn) -> dict[str, bool]:
+        return {r["id"]: bool(r["actions_approved_sig"]) for r in conn.execute(
+            "SELECT id, actions_approved_sig FROM pinned_apps WHERE id = ANY(%s)", (list(rows),))}
+
+    # One transaction, rolled back: the table keeps its shape for the
+    # statements other connections hold prepared.
+    with get_conn() as conn:
+        conn.execute("ALTER TABLE pinned_apps DROP COLUMN approved_role")
+        for app_id, (owner, approver, chat, project, _kept) in rows.items():
+            conn.execute(
+                "INSERT INTO pinned_apps (id, agent, owner_sub, username, slug, rel_path, actions_approved_sig, "
+                "approved_by, actions_approved_at, scope_chat_id, scope_project_id, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'sig', %s, 'then', %s, %s, 'then', 'then')",
+                (app_id, AGENT, owner, "alice" if owner else "", app_id, f"apps/{app_id}.html", approver,
+                 chat, project))
+        migrate_apps(conn)
+        first = approved(conn)
+        gone = [dict(r) for r in conn.execute(
+            "SELECT approved_by, actions_approved_at FROM pinned_apps WHERE actions_approved_sig = '' "
+            "AND id = ANY(%s)", (list(rows),))]
+        conn.execute("UPDATE user_agents SET agent_role='viewer' WHERE sub='bob-sub' AND agent=%s", (AGENT,))
+        migrate_apps(conn)
+        second = approved(conn)
+        conn.rollback()
+    assert first == {app_id: row[4] for app_id, row in rows.items()}
+    assert gone == [{"approved_by": "", "actions_approved_at": ""}] * 3
+    assert second == first
 
 
 def test_approve_requires_task_run_authority(agent_tree):
@@ -659,34 +770,209 @@ def test_fire_task_exec_verbatim_and_rate_limit(agent_tree, monkeypatch):
     assert client.post(f"/v1/apps/{app_id}/actions/nope").status_code == 404
 
 
-def test_fire_task_exec_recheck_and_stale_approver(agent_tree, monkeypatch):
-    trig = _mk_task("trigger", scope="agent", created_by="alice-sub")
-    app_id = _pin({"slug": "b", "html": "<p>x</p>", "actions": [
-        {"id": "go", "label": "Go", "type": "fire_task", "task_id": trig},
+def test_a_press_that_makes_a_chat_is_asked_first_and_takes_no_rate_slot(agent_tree, monkeypatch):
+    """The host asks before it makes a chat for a prompt button: the press's
+    own gate answers, so a refused press leaves no chat behind, and the ask
+    takes nothing of the window the door that delivers takes. The asks have a
+    window of their own, with the same numbers."""
+    from core import drain
+    from ws import artifact_interactions as ai
+    app_id = _pin({"slug": "r", "html": "<p>x</p>", "actions": [
+        {"id": "ask", "label": "Ask", "type": "send_prompt", "prompt": "hi {{n}}", "new_chat": True},
     ]}, sid=SID_SHARED).json()["app_id"]
+    route = f"/v1/apps/{app_id}/actions/ask/route"
+
+    def ask(path=route, **body):
+        ai._rate.pop(("route:alice-sub", f"app:{app_id}"), None)
+        return client.post(path, **body).json()
+    assert ask(json={"args": {"n": 1}}) == {"ok": False, "reason": "actions not approved"}
     _approve(app_id)
+    assert ask(json={"args": {"n": 1}}) == {"ok": True, "where": "new"}
+    assert ask(f"/v1/apps/{app_id}/actions/nope/route") == {"ok": False, "reason": "unknown action"}
+    monkeypatch.setattr(drain, "holding", lambda: True)
+    assert ask() == {"ok": False, "reason": "updating"}
+    monkeypatch.setattr(drain, "holding", lambda: False)
+    from core import work_gate
+    from storage.files import disk_floor
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: True)
+    assert ask() == {"ok": False, "reason": work_gate.DISK_FULL}
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: False)
+    assert ask()["ok"] is True
+    assert client.post(route).json() == {"ok": False, "reason": "rate limited"}, "an ask a second later"
+    assert ai.check_app_press("c-1", "alice-sub", app_id), "the asks took no slot of the window"
+    assert client.post("/v1/apps/no-such-app/actions/ask/route").status_code == 404
+
+
+def test_a_team_apps_buttons_outlive_their_approver(agent_tree, fake_mcps, monkeypatch):
+    """An approval is the app's: a team app's task and tool buttons work for
+    the presser after the editor who approved them is demoted, removed from
+    the agent and (hosted) has no seat, and the list never flags it. Who may
+    press is still the button's floor, judged on the presser; a task gone
+    since the approval refuses the press and stales the approval."""
+    from storage.pg import get_conn
+    task_store.upsert_user("bob-sub", "bob@test.com", "Bob", "member")
+    _set_username("bob-sub", "bob")
+    task_store.add_user_agent("bob-sub", AGENT, "editor", "test")
+    trig = _mk_task("trigger", scope="agent", created_by="bob-sub")
+    app_id = _pin({"slug": "c", "html": "<p>x</p>", "actions": [
+        {"id": "go", "label": "Go", "type": "fire_task", "task_id": trig},
+        _mcp_action(),
+        _mcp_action(id="floored", min_role="editor"),
+    ]}, sid=SID_SHARED).json()["app_id"]
+    _as(_user(sub="bob-sub", agent_roles={AGENT: "editor"}))
+    _approve(app_id)
+    assert task_store.get_app(app_id)["approved_by"] == "bob-sub"
+
+    fired: list = []
+    ran: list = []
+
+    async def fire(task_def, **kw):
+        fired.append(task_def.id)
+        return "run-1"
+
+    async def tool(row, action, merged, reach=None, payer=None, follow=False, presser=""):
+        ran.append(action["id"])
+        return {"status": "done", "result": "out"}
+
+    from services.scheduler import scheduler
+    monkeypatch.setattr(scheduler, "trigger_task_now", fire)
+    monkeypatch.setattr("services.apps.headless_exec.execute_app_tool", tool)
+
+    def works() -> None:
+        from api.apps import apps as apps_api
+        apps_api._fire_rate.clear()
+        _as(_user())
+        assert client.post(f"/v1/apps/{app_id}/actions/go").status_code == 200
+        assert client.post(f"/v1/apps/{app_id}/actions/run", json={"args": {"text": "x"}}).status_code == 200
+        listed = next(a for a in client.get(f"/v1/apps?agent={AGENT}").json()["apps"] if a["id"] == app_id)
+        assert listed["actions_approved"] is True and listed["approval_stale"] is False
+
+    works()
+    task_store.set_user_agents("bob-sub", [AGENT], "test", agent_roles={AGENT: "viewer"})
+    works()
+    task_store.set_user_agents("bob-sub", [], "test")
+    works()
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET seat_locked_at=%s WHERE sub=%s", ("2026-01-01T00:00:00+00:00", "bob-sub"))
+        conn.commit()
+    works()
+    assert fired == [trig] * 4 and ran == ["run"] * 4
+
+    # The floor is the presser's: a viewer meets the default floor only.
+    task_store.upsert_user("vic-sub", "vic@test.com", "Vic", "member")
+    _as(_user(sub="vic-sub", agent_roles={AGENT: "viewer"}))
+    r = client.post(f"/v1/apps/{app_id}/actions/floored", json={"args": {"text": "x"}})
+    assert r.status_code == 403 and r.json()["detail"] == "this action needs the editor role"
+    _as(_user())
+    assert client.post(f"/v1/apps/{app_id}/actions/floored", json={"args": {"text": "y"}}).status_code == 200
 
     async def boom(*a, **k):  # a fire reaching the scheduler would be the bug
         raise AssertionError("must not fire")
 
-    from services.scheduler import scheduler
     monkeypatch.setattr(scheduler, "trigger_task_now", boom)
-
-    # Task deleted since approval → 409 at click time.
     task_store.delete_dynamic_task(trig)
+    from api.apps import apps as apps_api
+    apps_api._fire_rate.clear()
     r = client.post(f"/v1/apps/{app_id}/actions/go")
-    assert r.status_code == 409
+    assert r.status_code == 409 and r.json()["detail"] == "fire_task target not found"
+    listed = next(a for a in client.get(f"/v1/apps?agent={AGENT}").json()["apps"] if a["id"] == app_id)
+    assert listed["approval_stale"] is True and listed["actions_approved"] is False
 
-    # Approver demoted since approval → approval stale.
-    trig2 = _mk_task("trigger", scope="agent", created_by="alice-sub")
-    app_id2 = _pin({"slug": "c", "html": "<p>x</p>", "actions": [
-        {"id": "go", "label": "Go", "type": "fire_task", "task_id": trig2},
-    ]}, sid=SID_SHARED).json()["app_id"]
-    _approve(app_id2)
-    task_store.set_user_agents("alice-sub", [AGENT], "test",
-                               agent_roles={AGENT: "viewer"})
-    r = client.post(f"/v1/apps/{app_id2}/actions/go")
-    assert r.status_code == 409 and "stale" in r.json()["detail"].lower()
+
+def test_a_members_own_app_runs_the_agents_task_on_an_admins_approval(agent_tree, monkeypatch):
+    """A member's own app with a button on one of the agent's tasks, which
+    the member may not run themselves: an admin's approval lends the run,
+    and the press and the approval give the same answers after that admin
+    is removed."""
+    from storage.identity import db_users
+    trig = _mk_task("trigger", scope="agent", created_by="alice-sub")
+    task_store.upsert_user("bob-sub", "bob@test.com", "Bob", "member")
+    _set_username("bob-sub", "bob")
+    task_store.add_user_agent("bob-sub", AGENT, "viewer", "test")
+    actions = task_store.canonical_actions_json(
+        [{"id": "go", "label": "Go", "type": "fire_task", "task_id": trig}])
+    row = task_store.upsert_app(AGENT, "bob", "bob-sub", "week", title="Week",
+                                rel_path="users/bob/workspace/apps/week.html", actions_json=actions)
+    sig = task_store.manifest_sig(row)
+    fired: list = []
+
+    async def fire(task_def, **kw):
+        fired.append(task_def.id)
+        return "run-1"
+
+    from services.scheduler import scheduler
+    monkeypatch.setattr(scheduler, "trigger_task_now", fire)
+    bob = _user(sub="bob-sub", agent_roles={AGENT: "viewer"})
+
+    def answers(admin: str) -> tuple[int, bool, int]:
+        from api.apps import apps as apps_api
+        apps_api._fire_rate.clear()
+        _as(bob)
+        pressed = client.post(f"/v1/apps/{row['id']}/actions/go").status_code
+        listed = client.get(f"/v1/apps?agent={AGENT}").json()["apps"]
+        stale = next(a for a in listed if a["id"] == row["id"])["approval_stale"]
+        task_store.upsert_user(admin, f"{admin}@test.com", admin, "admin")
+        _as(UserContext(sub=admin, email=f"{admin}@test.com", name=admin, role="admin"))
+        return pressed, stale, client.post(f"/v1/apps/{row['id']}/approve", json={"sig": sig}).status_code
+
+    task_store.upsert_user("ann-sub", "ann@test.com", "Ann", "admin")
+    _as(UserContext(sub="ann-sub", email="ann@test.com", name="Ann", role="admin"))
+    assert client.post(f"/v1/apps/{row['id']}/approve", json={"sig": sig}).status_code == 200
+    assert answers("cleo-sub") == (200, False, 200)
+    db_users.delete_user("cleo-sub")
+    assert answers("dora-sub") == (200, False, 200) and fired == [trig] * 2
+
+
+def test_an_admins_approval_of_a_personal_app_runs_its_owners_own_task(agent_tree, monkeypatch):
+    """The owner's own personal task, for the owner's press: an approval an
+    admin gave. Another person's task under the same button is refused at the
+    approval, and an approval that stands reads stale."""
+    own = _mk_task("trigger", scope="user", created_by="alice-sub")
+    app_id = _pin({"slug": "mine", "html": "<p>x</p>", "actions": [
+        {"id": "go", "label": "Go", "type": "fire_task", "task_id": own},
+    ]}).json()["app_id"]
+    sig = client.get(f"/v1/apps?agent={AGENT}").json()["apps"][0]["actions_sig"]
+    admin = UserContext(sub="user-admin", email="a@t.com", name="Admin", role="admin")
+    _as(admin)
+    assert client.post(f"/v1/apps/{app_id}/approve", json={"sig": sig}).status_code == 200
+    assert task_store.get_app(app_id)["approved_by"] == "user-admin"
+
+    fired: list = []
+
+    async def fire(task_def, **kw):
+        fired.append(task_def.id)
+        return "run-1"
+
+    from services.scheduler import scheduler
+    monkeypatch.setattr(scheduler, "trigger_task_now", fire)
+    _as(_user())
+    listed = client.get(f"/v1/apps?agent={AGENT}").json()["apps"][0]
+    assert listed["actions_approved"] is True and listed["approval_stale"] is False
+    assert listed["can_approve"] is True
+    from api.apps.apps import shape_app_rows
+    assert shape_app_rows([task_store.get_app(app_id)], admin)[0]["can_approve"] is True
+    assert client.post(f"/v1/apps/{app_id}/actions/go").status_code == 200 and fired == [own]
+
+    # The task's creator is somebody else now: no approval of an admin's stands.
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE dynamic_tasks SET created_by='user-viewer' WHERE id=%s", (own,))
+        conn.commit()
+    listed = client.get(f"/v1/apps?agent={AGENT}").json()["apps"][0]
+    assert listed["approval_stale"] is True and listed["can_approve"] is False
+    r = client.post(f"/v1/apps/{app_id}/actions/go")
+    assert r.status_code == 409 and r.json()["detail"] == _mf.OWNER_MAY_NOT_RUN
+    _as(admin)
+    r = client.post(f"/v1/apps/{app_id}/approve", json={"sig": sig})
+    assert r.status_code == 403 and "run authority" in r.json()["detail"]
+
+
+def _folder_app(slug: str, actions: list[dict], **blocks: dict) -> dict:
+    return task_store.upsert_app(
+        AGENT, "", None, slug, title=slug.title(), rel_path=f"workspace/apps/{slug}", kind="folder",
+        actions_json=task_store.canonical_actions_json(actions),
+        blocks={k: task_store.canonical_actions_json(v) for k, v in blocks.items()} or None)
 
 
 def test_reorder_authority(agent_tree):
@@ -716,7 +1002,7 @@ def test_reorder_authority(agent_tree):
 
     # Stale/incomplete id list → 409.
     r = client.put("/v1/apps/order", json={"agent": AGENT, "ids": [s2, s1, b2]})
-    assert r.status_code == 409
+    assert r.status_code == 409 and r.json()["detail"] == "The list is stale. Refresh it and try again."
 
 
 def test_unpin_endpoint_authority(agent_tree):
@@ -760,8 +1046,7 @@ def test_dashboard_unpin_is_soft_and_pin_restores(agent_tree):
 def test_shared_only_human_chat_pins_shared(agent_tree):
     """A Shared-only agent's human chat keeps ctx.username for attribution
     but its MOUNT scope is the agent — pins must land as SHARED rows in the
-    shared workspace, never in a per-user dir (that mode has none; found
-    live on the trusted VM 2026-07-10)."""
+    shared workspace, never in a per-user dir (that mode has none)."""
     sid = "sess-app-shared-only"
     session_state.set_session_security(sid, SecurityContext(
         role="manager", username="alice", agent=AGENT, is_admin_agent=False,
@@ -799,15 +1084,19 @@ def test_htmlless_pin_reads_the_file_through_from_the_satellite(agent_tree):
     apps/<slug>.html from the satellite first (its edit reaches the
     platform tree only at the turn boundary), so the served bytes and the
     file_updated refresh carry the current version. A pin WITH html never
-    pulls."""
+    pulls. The satellite held v1 before its edit (the base), and answers the
+    read's probe: a read pulls only over the copy the two last held."""
     from pathlib import Path
     from unittest.mock import AsyncMock, MagicMock
 
     from core.remote import remote_file_flow
+    from storage.files import sync_state_store
 
     _pin({"slug": "brief", "html": "<p>v1</p>"})
     saved = agent_tree / "users/alice/workspace/apps/brief.html"
     assert saved.read_text() == "<p>v1</p>"
+    sync_state_store.record_one("m-1", AGENT, "users/alice/workspace/apps/brief.html",
+                                "sha256:" + hashlib.sha256(b"<p>v1</p>").hexdigest(), saved.stat().st_mtime)
 
     class _Info:
         machine_id = "m-1"
@@ -815,7 +1104,8 @@ def test_htmlless_pin_reads_the_file_through_from_the_satellite(agent_tree):
 
     pulls: list[str] = []
 
-    async def _pull(machine_id, ref, dest_path, *, agent_slug="", timeout=180.0, hash_out=None):
+    async def _pull(machine_id, ref, dest_path, *, agent_slug="", timeout=180.0, hash_out=None, replaces=None, came_out=None,
+                    mtime=None, read=False):
         pulls.append(ref.value)
         data = b"<p>v2 edited on the satellite</p>"
         Path(dest_path).write_bytes(data)  # noqa: ASYNC240  # a test's own temporary files
@@ -824,7 +1114,12 @@ def test_htmlless_pin_reads_the_file_through_from_the_satellite(agent_tree):
         return True
 
     cm = MagicMock()
-    cm.stat_file = AsyncMock(return_value=None)
+    async def _stat(machine_id, ref, *, agent_slug=""):
+        if ref.value == "users/alice/workspace/apps/brief.html":
+            return {"exists": True, "size": 33, "mtime_ns": 1_795_000_000_000_000_000}
+        return {"exists": False}
+
+    cm.stat_file = AsyncMock(side_effect=_stat)
     cm.pull_file_to_path = AsyncMock(side_effect=_pull)
     cm.get_connected_machines.return_value = []
     with patch.object(remote_file_flow, "_get_remote_session_info", return_value=_Info()), \
@@ -845,7 +1140,7 @@ def test_soft_unpin_frees_a_cap_slot_and_bounds_hidden_rows(agent_tree, monkeypa
     free a slot now that the X hides) and the parked hidden set has its own
     bound — oldest pruned on each hide."""
     monkeypatch.setattr(task_store, "MAX_APPS_PER_SCOPE", 2)
-    monkeypatch.setattr("storage.db_apps.MAX_APPS_PER_SCOPE", 2)
+    monkeypatch.setattr("storage.apps.db_apps.MAX_APPS_PER_SCOPE", 2)
     a = _pin({"slug": "a", "html": "<p>a</p>"}).json()["app_id"]
     b = _pin({"slug": "b", "html": "<p>b</p>"}).json()["app_id"]
     r = _pin({"slug": "c", "html": "<p>c</p>"})
@@ -966,7 +1261,7 @@ def test_mcp_tool_exec_endpoint(agent_tree, fake_mcps, monkeypatch):
                    "actions": [_mcp_action()]}).json()["app_id"]
     calls = []
 
-    async def fake_exec(row, action, merged, reach=None):
+    async def fake_exec(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         calls.append(merged)
         return {"status": "done", "result": "out"}
 
@@ -1009,7 +1304,7 @@ def test_a_press_that_chooses_runs_at_the_pressers_reach(agent_tree, fake_mcps, 
     from services.apps import headless_exec as hx
     reaches = []
 
-    async def fake_exec(row, action, merged, *, reach):
+    async def fake_exec(row, action, merged, *, reach, payer=None, follow=False, presser=""):
         reaches.append(reach)
         return {"status": "done", "result": "out"}
 
@@ -1032,7 +1327,8 @@ def test_mcp_tool_exec_recheck_and_list_flags(agent_tree, fake_mcps, monkeypatch
                   sid=SID_SHARED).json()["app_id"]
     _approve(app_id)
 
-    async def boom(row, action, merged, reach=None):  # reaching the executor would be the bug
+    # Reaching the executor would be the bug.
+    async def boom(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         raise AssertionError("must not run")
 
     monkeypatch.setattr("services.apps.headless_exec.execute_app_tool", boom)
@@ -1046,17 +1342,14 @@ def test_mcp_tool_exec_recheck_and_list_flags(agent_tree, fake_mcps, monkeypatch
     assert row["actions"][0]["mcp_available"] is False
     assert row["can_approve"] is False
 
-    # Approver demoted to viewer → approval stale (mcp_tool runs on the
-    # approver's standing surface authority).
+    # The tool back: the approval stands, whatever its approver holds now.
     monkeypatch.setattr("services.apps.manifest.assigned_mcp_keys",
                         lambda agent: {"test-mcp": "test-mcp"})
     task_store.set_user_agents("alice-sub", [AGENT], "test",
                                agent_roles={AGENT: "viewer"})
-    r = client.post(f"/v1/apps/{app_id}/actions/run", json={"args": {"text": "x"}})
-    assert r.status_code == 409 and "stale" in r.json()["detail"].lower()
     listed = client.get(f"/v1/apps?agent={AGENT}").json()["apps"]
     row = next(a for a in listed if a["id"] == app_id)
-    assert row["approval_stale"] is True and row["actions_approved"] is False
+    assert row["approval_stale"] is False and row["actions_approved"] is True
 
 
 def test_fire_task_parameterized(agent_tree, monkeypatch):
@@ -1316,7 +1609,7 @@ def test_hide_personal_row_rejected(agent_tree):
                    "visibility": "user"}).json()["app_id"]
     r = client.post(f"/v1/apps/{app_id}/hide")
     assert r.status_code == 400
-    assert "shared apps only" in r.json()["detail"]
+    assert "Only a shared app can be hidden for you." in r.json()["detail"]
 
 
 def test_hide_rows_cascade_on_hard_delete(agent_tree):
@@ -1371,7 +1664,7 @@ def test_batch_streams_one_line_per_call_with_per_entry_refusals(
         _mcp_action(),
     ]}, sid=SID_SHARED).json()["app_id"]
 
-    async def fake_exec(row, action, merged, reach=None):
+    async def fake_exec(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         return {"status": "done", "result": f"out:{merged['text']}"}
 
     async def fake_trigger(task_def, **kw):
@@ -1426,7 +1719,7 @@ def test_a_paced_press_and_a_paced_batch_say_how_long_to_wait(agent_tree, fake_m
                   sid=SID_SHARED).json()["app_id"]
     _approve(app_id)
 
-    async def fake_exec(row, action, merged, reach=None):
+    async def fake_exec(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         return {"status": "done", "result": "ok"}
 
     monkeypatch.setattr("services.apps.headless_exec.execute_app_tool", fake_exec)
@@ -1483,7 +1776,7 @@ def test_batch_entries_run_concurrently(agent_tree, fake_mcps, monkeypatch):
     import asyncio as _aio
     gate = {"started": 0}
 
-    async def slow_exec(row, action, merged, reach=None):
+    async def slow_exec(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         gate["started"] += 1
         # Both entries must have started before either finishes.
         for _ in range(50):
@@ -1509,7 +1802,7 @@ def test_a_batch_entry_that_raises_is_its_own_line(agent_tree, fake_mcps, monkey
     from api.apps import apps as apps_api
     apps_api._fire_rate.clear()
 
-    async def flaky_exec(row, action, merged, reach=None):
+    async def flaky_exec(row, action, merged, reach=None, payer=None, follow=False, presser=""):
         if merged["text"] == "boom":
             raise RuntimeError("tool manager fell over")
         return {"status": "done", "result": merged["text"]}

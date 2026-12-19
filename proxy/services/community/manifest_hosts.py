@@ -124,8 +124,9 @@ def _live_pairs(manifest, approved) -> set[tuple[str, str]]:
 
 
 def _never(host: str) -> bool:
-    """A pattern no provenance applies: everything, or a glob beyond ``*.``."""
-    return host in ("*", "*.") or any(c in host for c in "?[]") or "*" in host[1:]
+    """A pattern no provenance applies: one that reaches past one domain
+    (``bearer_allowlist.pattern_refusal``), or a glob beyond a leading star."""
+    return bool(bearer_allowlist.pattern_refusal(host)) or any(c in host for c in "?[]") or "*" in host[1:]
 
 
 def _is_address(host: str) -> bool:

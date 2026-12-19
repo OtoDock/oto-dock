@@ -359,3 +359,38 @@ class TestFeedStdin:
     def test_eof_finishes(self):
         _, finished = self._feed([b""])
         assert finished == [0]
+
+
+class TestTheOpenWhileTheReplyRuns:
+    """A resume of a chat whose reply still runs in the dashboard: the command
+    says it once and waits, and opens or stops by the next answer."""
+
+    def _run(self, monkeypatch, tmp_path, frames):
+        import argparse
+
+        async def _drain():
+            return None
+        writer = _FakeWriter()
+        writer.drain = _drain
+        monkeypatch.setattr(otodock_cli, "_connect", lambda: _connect_with(writer))
+        monkeypatch.setattr(otodock_cli, "read_frame", _frame_reader(frames))
+        monkeypatch.setattr(otodock_cli, "_term_size", lambda: (24, 80))
+        args = argparse.Namespace(cli="claude", agent="dev", folder=str(tmp_path), model="", mode="auto",
+                                  resume=False)
+        return asyncio.run(otodock_cli._run(args))
+
+    def test_it_says_so_once_and_stops_at_a_refusal(self, monkeypatch, tmp_path, capsys):
+        import json
+        reason = "This chat is still answering in the dashboard. It can open here once the reply is done."
+        frames = [(otodock_cli.T_WAITING, json.dumps({"reason": reason}).encode()),
+                  (otodock_cli.T_ERROR, b'{"reason": "The reply in the dashboard is still running. Run the '
+                                        b'command again once it is done."}')]
+        code = self._run(monkeypatch, tmp_path, frames)
+        err = capsys.readouterr().err
+        assert err.count(f"otodock: {reason}") == 1
+        assert "otodock: waiting for the reply to finish. Press Ctrl-C to stop waiting." in err
+        assert "otodock: The reply in the dashboard is still running." in err and code == 1
+
+
+async def _connect_with(writer):
+    return object(), writer

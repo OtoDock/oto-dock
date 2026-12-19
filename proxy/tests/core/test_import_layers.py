@@ -45,6 +45,7 @@ LEAVES = {
     "services.scheduler.task_kinds",
     "ws.chat_phase",
     "ws.wire_events",
+    "ws.wire_payloads",
 }
 
 

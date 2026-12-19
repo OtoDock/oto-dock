@@ -1,0 +1,82 @@
+[
+ {
+  "cli_status": {
+   "claude": {
+    "path": "/usr/bin/claude",
+    "version": "2.1.300"
+   },
+   "codex": {
+    "path": "/opt/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "version": null
+   }
+  },
+  "persisted": [
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "cli_status": {
+      "claude": {
+       "path": "/usr/bin/claude",
+       "version": "2.1.300"
+      },
+      "codex": {
+       "path": "/opt/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "version": null
+      }
+     },
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "os": "linux",
+     "tunnel_ok": true
+    }
+   ]
+  ],
+  "sent": [],
+  "step": "the engines' binaries reported"
+ },
+ {
+  "cli_status": {},
+  "persisted": [
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "cli_status": {},
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "os": "linux",
+     "tunnel_ok": true
+    }
+   ]
+  ],
+  "sent": [],
+  "step": "no table"
+ },
+ {
+  "cli_status": {},
+  "persisted": [
+   [
+    "paused",
+    "sat-char-1",
+    true
+   ]
+  ],
+  "sent": [],
+  "step": "a pause"
+ },
+ {
+  "persisted": [],
+  "step": "from a machine not connected"
+ }
+]

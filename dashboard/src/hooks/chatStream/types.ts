@@ -116,7 +116,7 @@ export interface UseChatStreamOptions {
    * (chat: true). */
   enableDefensiveRefetch?: boolean
   /** True while the viewed chat renders a live interactive PTY — forwarded to
-   *  useDashboardWs to suppress the chat_status auto-attach (a resume would
+   *  hooks/dashboardWs/chatFrames to suppress the chat_status auto-attach (a resume would
    *  reload the terminal view). */
   isViewedChatPtyLive?: () => boolean
 

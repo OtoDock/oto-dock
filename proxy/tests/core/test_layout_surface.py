@@ -1,5 +1,5 @@
-"""The layout and host-OS surface — the acceptance test of core-seams phase
-10, in the shape of ``tests/core/test_kind_surface.py``.
+"""The layout and host-OS surface — one vocabulary, one owner, in the shape
+of ``tests/core/test_kind_surface.py``.
 
 Two machines, each named once. The agent tree (``core/layout.py``, vendored
 into the satellite, mirrored in ``lib/layout/tree.ts``): the folder names,
@@ -61,12 +61,12 @@ _JOIN_CALLS = frozenset({"join_under", "resolve_under", "_verified_literal_path"
 
 # {path: (reason, {word: count})} — every site outside the homes, with why.
 KNOWN_LAYOUT_SITES: dict[str, tuple[str, dict[str, int]]] = {
-    "proxy/services/path_roles.py": ("the path_env ROLE names (`workspace`, `config`, …) the resolver dispatches on — a manifest vocabulary, not the folder", {"config": 1, "workspace": 2}),
+    "proxy/services/path_roles.py": ("the path_env ROLE names (`workspace`, `config`, …) the resolver dispatches on — a manifest vocabulary, not the folder; and `users`, a Mac's `/Users` read without case where a shell's startup file sits in a home — the computer's folder, not the layout's", {"config": 1, "users": 1, "workspace": 2}),
     "proxy/services/mcp/mcp_manifest_types.py": ("the skill `audience` values name the role tiers of auth/roles (`owner`, `editor`, `workspace`) — a manifest vocabulary, not the folder", {"workspace": 1}),
     "mcps/custom/agent-config-mcp/server.py": ("an MCP process reading the tree the API serves (config/context, the knowledge mirrors); it cannot import the leaf", {"context": 1, "knowledge": 3}),
-    "mcps/custom/display-mcp/app_tools.py": ("an MCP process recovering the agent root from OTO_WORKSPACE_DIR by the layout's rule (the strip; put to the operator as OTO_AGENT_DIR)", {"users": 1, "workspace": 2}),
 }
 KNOWN_OS_SITES: dict[str, tuple[str, dict[str, int]]] = {
+    "proxy/core/layers/codex/codex_start_settings.py": ("vendored byte-for-byte into the satellite, which reads no host_os: Windows has no root-owned bash, so `OTO_BASH` is empty there", {"nt": 1, "os.name": 1}),
     "proxy/services/infra/safe_fs.py": ("vendored into file-tools with no proxy import: probes its own kernel for openat2", {"linux": 1, "sys.platform": 1}),
     "mcps/custom/file-tools-mcp/safe_fs.py": ("the byte copy of services/infra/safe_fs.py the file-tools image runs (the copy test pins it)", {"linux": 1, "sys.platform": 1}),
     "proxy/services/mcp/mcp_installer.py": ("vendored byte-for-byte into the satellite and self-contained by its docstring: its sys.platform reads (the venv layout, `cmd /c`, the bounded run's process-group spawn and tree kill, and the interpreter prune that a Windows junction keeps POSIX-only) stay", {"win32": 6, "sys.platform": 6}),
@@ -330,8 +330,8 @@ def _shadowed_host_reads(text: str) -> list[int]:
     """The lines where ``config.HOST`` is read inside a function that binds
     its own ``config`` (a parameter or a local — ``_main`` binds the loaded
     ``SatelliteConfig`` to that name): the read hits the object, not the
-    module, and only a boot shows it (T1 did, twice). Such a module imports
-    the module under another name."""
+    module, and only a boot shows it. Such a module imports the module
+    under another name."""
     tree = ast.parse(text)
     out: list[int] = []
     for fn in ast.walk(tree):

@@ -1,5 +1,5 @@
 /**
- * Admin Audio tab — chat audio policy and STT/TTS providers. Advanced
+ * Admin Audio tab — chat audio policy, the dictation limit and STT/TTS providers. Advanced
  * call/audio tuning (VAD, smart-turn, barge-in, turn timing, fillers) lives on
  * the Phone Servers tab, alongside the rest of the call-only config (languages,
  * turn classifier, servers/routes/prompts).
@@ -15,6 +15,7 @@ import { usePhoneSettings } from '../../api/phone'
 import { SectionCard } from '../../components/ui/SettingsControls'
 import { ProviderPill } from '../../components/audio/ProviderPill'
 import { ChatPolicyRadio } from '../../components/audio/ChatPolicyRadio'
+import { DictationLimitRow } from '../../components/audio/DictationLimitRow'
 import { toastError } from '../../lib/http/apiJson'
 import Button from '../../components/ui/Button'
 import { Select } from '../../components/ui/Field'
@@ -116,7 +117,12 @@ export default function AudioTab() {
 
   return (
     <div className="space-y-4">
-      <SectionCard title="Chat Audio Policy"><ChatPolicyRadio /></SectionCard>
+      <SectionCard title="Chat Audio Policy">
+        <div className="space-y-4">
+          <ChatPolicyRadio />
+          <DictationLimitRow />
+        </div>
+      </SectionCard>
       <SectionCard title="STT Providers"><ProvidersSection providerType="stt" languages={languages} /></SectionCard>
       <SectionCard title="TTS Providers"><ProvidersSection providerType="tts" languages={languages} /></SectionCard>
     </div>

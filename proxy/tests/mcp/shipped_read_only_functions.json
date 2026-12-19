@@ -1,0 +1,111 @@
+{
+  "agent-config-mcp": [
+    "get_agent_config",
+    "get_memory_settings",
+    "get_outside_people",
+    "get_tool_limits",
+    "list_available_models",
+    "list_context_files",
+    "list_knowledge_libraries"
+  ],
+  "agent-creator-mcp": [
+    "check_card",
+    "list_building_blocks",
+    "list_departments",
+    "search_community_agents",
+    "validate_agent_template"
+  ],
+  "browser-mcp": [
+    "studio_status",
+    "studio_wait_text",
+    "studio_wait_text_gone"
+  ],
+  "call-control-mcp": [],
+  "checks-mcp": [
+    "list_checks"
+  ],
+  "computer-mcp": [
+    "check_permissions"
+  ],
+  "conversations-mcp": [
+    "list_conversations",
+    "list_people",
+    "read_conversation"
+  ],
+  "delegation-mcp": [
+    "list_sessions",
+    "notebook_read",
+    "peek_session"
+  ],
+  "display-mcp": [
+    "app_logs",
+    "deploy_status",
+    "describe_app",
+    "display_audio",
+    "display_images",
+    "display_video",
+    "list_apps",
+    "send_file",
+    "send_url"
+  ],
+  "file-tools-mcp": [
+    "analyze_image",
+    "check_document",
+    "preview_document",
+    "read_document",
+    "screenshot_document"
+  ],
+  "image-gen-mcp": [],
+  "image-search-mcp": [
+    "find_images",
+    "search_by_image"
+  ],
+  "location-mcp": [
+    "get_user_location"
+  ],
+  "mcps-mcp": [
+    "get_request_status",
+    "list_available_mcps",
+    "list_community_mcps",
+    "list_community_skills",
+    "list_enabled_mcps",
+    "validate_mcp_package"
+  ],
+  "meetings-mcp": [],
+  "memory-mcp": [],
+  "music-gen-mcp": [],
+  "notifications-mcp": [
+    "list_notifications"
+  ],
+  "outside-apps-mcp": [],
+  "phone-mcp": [
+    "get_call_status",
+    "wait_for_call"
+  ],
+  "schedules-mcp": [
+    "get_task",
+    "get_task_history",
+    "get_task_result",
+    "list_tasks"
+  ],
+  "settings-mcp": [
+    "check_card",
+    "find_settings",
+    "get_setting",
+    "show_list"
+  ],
+  "ssh-hosts": [
+    "list_ssh_hosts"
+  ],
+  "transcribe-mcp": [],
+  "triggers-mcp": [
+    "get_trigger",
+    "list_subscriptions",
+    "list_triggers"
+  ],
+  "tts-mcp": [
+    "list_voices",
+    "search_voice_library"
+  ],
+  "video-gen-mcp": []
+}

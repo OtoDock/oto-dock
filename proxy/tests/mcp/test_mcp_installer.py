@@ -1458,6 +1458,21 @@ class TestCommunityInterpreterSeed:
             env={}, cwd=str(tmp_path), timeout=60, run=_run)
         assert ok and seen == [["cpython-3.13.14-linux-x86_64-gnu"]]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_uv", [False, True])
+    async def test_a_venv_that_fails_names_its_exit_code(self, tmp_path, with_uv):
+        """A tool's environment that could not be made says how its step
+        ended, also when the step printed nothing."""
+        uv = tmp_path / "uv"
+        uv.write_text("#!/bin/sh\n")
+
+        async def _run(cmd, **kw):
+            return 3, ""
+        ok, log, _spec = await mcp_installer._create_venv(
+            tmp_path / "tool" / "venv", uv_bin=str(uv) if with_uv else None, python_bin="python3", floor=None,
+            pin=None, roots=None, env={}, cwd=str(tmp_path), timeout=60, run=_run)
+        assert not ok and log.splitlines()[-1] == "exit code 3"
+
 
 class TestReadbacksFollowNoLinkOut:
     def test_a_node_package_json_linked_out_of_the_folder_is_not_read(self, tmp_path):

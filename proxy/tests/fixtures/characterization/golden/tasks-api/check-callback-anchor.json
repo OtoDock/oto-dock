@@ -1,0 +1,120 @@
+{
+ "editor": {
+  "all-three-user": {
+   "detail": "An on-complete callback returns only to the calling agent.",
+   "status": 403
+  },
+  "none": {
+   "status": "ok"
+  },
+  "other-agent": {
+   "detail": "An on-complete callback returns only to the calling agent.",
+   "status": 403
+  },
+  "own-agent": {
+   "detail": "An on-complete callback returns only to the calling agent.",
+   "status": 403
+  },
+  "own-chat-nouser": {
+   "detail": "An on-complete callback returns only to the calling session's chat.",
+   "status": 403
+  },
+  "own-chat-user": {
+   "detail": "An on-complete callback returns only to the calling session's chat.",
+   "status": 403
+  },
+  "own-session-nouser": {
+   "detail": "An on-complete callback returns only to the calling session.",
+   "status": 403
+  },
+  "own-session-user": {
+   "detail": "An on-complete callback returns only to the calling session.",
+   "status": 403
+  }
+ },
+ "master-key": {
+  "all-three-user": {
+   "status": "ok"
+  },
+  "none": {
+   "status": "ok"
+  },
+  "other-agent": {
+   "status": "ok"
+  },
+  "own-agent": {
+   "status": "ok"
+  },
+  "own-chat-nouser": {
+   "status": "ok"
+  },
+  "own-chat-user": {
+   "status": "ok"
+  },
+  "own-session-nouser": {
+   "status": "ok"
+  },
+  "own-session-user": {
+   "status": "ok"
+  }
+ },
+ "session": {
+  "all-three-user": {
+   "detail": "An on-complete callback returns only to the calling session.",
+   "status": 403
+  },
+  "none": {
+   "status": "ok"
+  },
+  "other-agent": {
+   "detail": "An on-complete callback returns only to the calling agent.",
+   "status": 403
+  },
+  "own-agent": {
+   "status": "ok"
+  },
+  "own-chat-nouser": {
+   "status": "ok"
+  },
+  "own-chat-user": {
+   "detail": "An on-complete callback returns only to the calling session's chat.",
+   "status": 403
+  },
+  "own-session-nouser": {
+   "status": "ok"
+  },
+  "own-session-user": {
+   "detail": "An on-complete callback returns only to the calling session.",
+   "status": 403
+  }
+ },
+ "user-session": {
+  "all-three-user": {
+   "status": "ok"
+  },
+  "none": {
+   "status": "ok"
+  },
+  "other-agent": {
+   "detail": "An on-complete callback returns only to the calling agent.",
+   "status": 403
+  },
+  "own-agent": {
+   "status": "ok"
+  },
+  "own-chat-nouser": {
+   "detail": "An on-complete callback returns only to the calling session's chat.",
+   "status": 403
+  },
+  "own-chat-user": {
+   "status": "ok"
+  },
+  "own-session-nouser": {
+   "detail": "An on-complete callback returns only to the calling session.",
+   "status": 403
+  },
+  "own-session-user": {
+   "status": "ok"
+  }
+ }
+}

@@ -29,7 +29,6 @@ and a forced re-check is a clean no-op.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from datetime import datetime, timezone
 
@@ -43,7 +42,6 @@ _INTERVAL_SECONDS = 3600
 # Liveness cadence: re-check an activated subscription key this often.
 _CHECK_EVERY_DAYS = 7
 
-_worker_task: asyncio.Task | None = None
 # Serializes the periodic tick against the manual /recheck endpoint.
 _lock = asyncio.Lock()
 
@@ -52,42 +50,22 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def start_worker() -> asyncio.Task | None:
-    """Spawn the background worker, IFF connected + self-hosted. Idempotent.
-
-    Returns None (and does not start) when ``OTODOCK_CLOUD`` is set or the relay
-    isn't configured — there's nothing to activate/check against.
-    """
-    global _worker_task
-    if _worker_task and not _worker_task.done():
-        return _worker_task
+def not_started_reason() -> str:
+    """Why the boot's job ``license-check`` does not start ("" = it does):
+    on the cloud, or with no relay there is nothing to activate or check
+    against."""
     if config.OTODOCK_CLOUD or not relay_client.is_available():
-        logger.info(
-            "License check worker not started (cloud=%s, relay_available=%s)",
-            config.OTODOCK_CLOUD, relay_client.is_available(),
-        )
-        return None
-    _worker_task = asyncio.create_task(_loop(), name="license-check-worker")
+        return (f"License check worker not started (cloud={config.OTODOCK_CLOUD}, "
+                f"relay_available={relay_client.is_available()})")
+    return ""
+
+
+async def check_loop() -> None:
+    """The boot's job ``license-check``: a check whenever one is due."""
     logger.info(
         "License check worker started (interval=%ds, check_every=%dd)",
         _INTERVAL_SECONDS, _CHECK_EVERY_DAYS,
     )
-    return _worker_task
-
-
-async def stop_worker() -> None:
-    """Cancel + await the worker. Idempotent; safe during shutdown."""
-    global _worker_task
-    if not _worker_task:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await _worker_task
-    _worker_task = None
-    logger.info("License check worker stopped")
-
-
-async def _loop() -> None:
     while True:
         try:
             await asyncio.sleep(_INTERVAL_SECONDS)

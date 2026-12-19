@@ -15,82 +15,31 @@ Covers:
 import asyncio
 import base64
 import os
-from unittest.mock import AsyncMock
+import threading
+import time
 
 import psycopg
 import pytest
 from fastapi import FastAPI
 
-from tests._timing import bound
-from tests.media.wopi_signing import sign_request_async, signed_client, signing
-
-_REAL_PERSON_HOLDS: dict = {}
-_REAL_STANDING: dict = {}
-
-
-@pytest.fixture(autouse=True)
-def _collabora_signs(monkeypatch):
-    """Collabora signs every WOPI call (its key is the test key) and the
-    clients here sign like it: the routes run in the default mode."""
-    signing(monkeypatch)
-
-
-@pytest.fixture(autouse=True)
-def _wopi_persons_hold(monkeypatch):
-    """The WOPI routes judge the person a token names (the users row, the
-    credential timeline, the forced change) and what that person may do
-    with its document now: these tests mint tokens for subs with no row, so
-    the person holds and the token's own word stands unless a test asks
-    otherwise (``_REAL_PERSON_HOLDS``, ``_REAL_STANDING``)."""
-    from api.media import wopi
-    _REAL_PERSON_HOLDS.setdefault("fn", wopi._person_holds_now)
-    _REAL_STANDING.setdefault("fn", wopi._standing_now)
-    monkeypatch.setattr(wopi, "_person_holds_now", lambda sub, iat: True)
-    monkeypatch.setattr(wopi, "_standing_now", lambda sub, agent, path, chat: "edit")
-    wopi._holders.answers.clear()
-    wopi._documents.answers.clear()
-    yield
-    wopi._holders.answers.clear()
-    wopi._documents.answers.clear()
-
-def _encode_file_id(rel: str) -> str:
-    return base64.urlsafe_b64encode(rel.encode()).decode().rstrip("=")
-
-
-@pytest.fixture(autouse=True)
-def _fresh_answers():
-    # The answered LastModifiedTime and each document's base are remembered
-    # per file id: tests share file ids, so each starts with none remembered.
-    # So are the path locks, which a contended acquire binds to its test's
-    # event loop.
-    from api.hooks import preview
-    from api.media import wopi
-    from core.remote import remote_file_flow
-    wopi._stable_times.clear()
-    wopi._doc_bases.clear()
-    wopi._bad_timestamp_warned.clear()
-    wopi._refusals_logged.clear()
-    preview._pushed_generations.clear()
-    remote_file_flow._global_path_locks.clear()
-    remote_file_flow._fanout_locks.clear()
-    yield
-    wopi._stable_times.clear()
-    wopi._doc_bases.clear()
-    wopi._refusals_logged.clear()
-    wopi._wopi_locks.clear()
-    preview._pushed_generations.clear()
-    remote_file_flow._global_path_locks.clear()
-    remote_file_flow._fanout_locks.clear()
-
-
-def _wopi_config(monkeypatch, tmp_path):
-    import config
-    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path, raising=False)
-    monkeypatch.setattr(config, "WOPI_SECRET", "test-wopi-secret", raising=False)
-    monkeypatch.setattr(config, "COLLABORA_URL", "https://collabora.example", raising=False)
-    monkeypatch.setattr(config, "WOPI_BASE_URL", "https://wopi.example", raising=False)
-    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://app.example", raising=False)
-
+from tests.media.wopi_rig import (  # noqa: F401
+    _REAL_PERSON_HOLDS,
+    _REAL_STANDING,
+    _agent_rewrite,
+    _chat_mint_client,
+    _collabora_signs,
+    _encode_file_id,
+    _fetch,
+    _fresh_answers,
+    _loaded_time,
+    _pane_save_rig,
+    _save,
+    _save_rig,
+    _seed_file,
+    _wopi_config,
+    _wopi_persons_hold,
+)
+from tests.media.wopi_signing import signed_client, signing
 
 # ---------------------------------------------------------------------------
 # generate_wopi_url — role-clamp
@@ -98,7 +47,7 @@ def _wopi_config(monkeypatch, tmp_path):
 
 
 def _make_url_app(monkeypatch, tmp_path, *, role, username, is_admin=False,
-                  is_api_key=False, sub=None):
+                  is_api_key=False, sub=None, sign_in=None):
     _wopi_config(monkeypatch, tmp_path)
     from api.media import wopi
     from auth.providers import UserContext, get_current_user
@@ -110,6 +59,7 @@ def _make_url_app(monkeypatch, tmp_path, *, role, username, is_admin=False,
         role="admin" if is_admin else "creator",
         agents=["test-agent"], agent_roles={"test-agent": role},
         is_api_key=is_api_key,
+        **({"sign_in_id": sign_in[0], "sign_in_iat": sign_in[1]} if sign_in else {}),
     )
 
     async def _stub():
@@ -119,13 +69,6 @@ def _make_url_app(monkeypatch, tmp_path, *, role, username, is_admin=False,
     app.include_router(wopi.router)
     app.dependency_overrides[get_current_user] = _stub
     return app
-
-
-def _seed_file(tmp_path, rel, content=b"doc"):
-    p = tmp_path / "test-agent" / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(content)
-    return p
 
 
 def _ask_url(app, file_path, edit=True):
@@ -149,6 +92,18 @@ def test_wopiurl_viewer_own_userdir_gets_edit(temp_db, tmp_path, monkeypatch):
     app = _make_url_app(monkeypatch, tmp_path, role="viewer", username="vic")
     resp = _ask_url(app, "users/vic/x.docx", edit=True)
     assert resp.json()["permissions"] == "edit"  # own user dir, any role
+
+
+def test_wopiurl_a_path_past_the_longest_a_disk_holds_is_refused_unread(temp_db, tmp_path, monkeypatch):
+    """The editor's open refuses a path past ``PATH_MAX_CHARS`` with the
+    sentence before its database thread resolves anything."""
+    from api.media import wopi
+    from services.infra.path_confinement import PATH_MAX_CHARS, PATH_TOO_LONG
+    app = _make_url_app(monkeypatch, tmp_path, role="manager", username="mgr")
+    monkeypatch.setattr(wopi, "_workspace_mint", lambda *a: pytest.fail("the path was resolved"))
+    long = "workspace/" + "a/" * (PATH_MAX_CHARS // 2) + "x.docx"
+    resp = _ask_url(app, long, edit=True)
+    assert (resp.status_code, resp.json()["detail"]) == (400, PATH_TOO_LONG)
 
 
 def test_wopiurl_viewer_other_userdir_denied(temp_db, tmp_path, monkeypatch):
@@ -178,6 +133,17 @@ def test_wopiurl_admin_workspace_gets_edit(temp_db, tmp_path, monkeypatch):
     assert _ask_url(app, "workspace/x.docx", edit=True).json()["permissions"] == "edit"
 
 
+def test_a_manager_edits_a_live_document_in_the_checks_folder():
+    # A person's own edit, as the dashboard's file editor writes it; the sync
+    # still takes no change of that folder back from a computer.
+    from api.media.wopi import live_permissions
+    from core.remote.file_sync import can_write_back
+    rel = "config/checks/lint/notes.docx"
+    assert live_permissions(rel, "manager", "mgr", "agent-1", host_cache=False) == "edit"
+    assert live_permissions(rel, "editor", "ed", "agent-1", host_cache=False) == "view"
+    assert can_write_back(rel, "manager", "mgr") is False
+
+
 def test_wopiurl_edit_false_is_view(temp_db, tmp_path, monkeypatch):
     _seed_file(tmp_path, "workspace/x.docx")
     app = _make_url_app(monkeypatch, tmp_path, role="manager", username="mgr")
@@ -203,261 +169,6 @@ def test_wopiurl_user_session_viewer_clamped(temp_db, tmp_path, monkeypatch):
         monkeypatch, tmp_path, role="viewer", username="svc", is_api_key=True,
     )
     assert _ask_url(app, "workspace/x.docx", edit=True).json()["permissions"] == "view"
-
-
-# ---------------------------------------------------------------------------
-# wopi_put_file — persist + propagate + broadcast
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_put_file_propagates_and_broadcasts(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from services.notifications import notification_manager
-    from services.remote import workspace_fanout
-
-    pw = AsyncMock()
-    bc = AsyncMock()
-    monkeypatch.setattr(workspace_fanout, "propagate_write", pw)
-    monkeypatch.setattr(notification_manager, "broadcast_file_updated", bc)
-
-    rel = "test-agent/workspace/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).post(
-        f"/wopi/files/{file_id}/contents?access_token={token}", content=b"new bytes",
-    )
-    assert resp.status_code == 200
-
-    pw.assert_awaited_once()
-    assert pw.await_args.args[:3] == ("test-agent", "workspace/x.docx", b"new bytes")
-    assert pw.await_args.kwargs.get("exclude_machine_id") is None
-
-    bc.assert_awaited_once()
-    assert bc.await_args.args[:2] == ("test-agent", "workspace/x.docx")
-    assert bc.await_args.kwargs.get("source") == "collabora"
-    assert bc.await_args.kwargs.get("exclude_user_sub") == "user-bob-sub"
-
-
-@pytest.mark.asyncio
-async def test_put_file_answers_the_saved_files_last_modified_time(temp_db, tmp_path, monkeypatch):
-    # Collabora keeps PutFile's LastModifiedTime and sends it back on its
-    # next save, so it must be the text CheckFileInfo answers for the same
-    # file; a save whose file is gone before the stat still answers 200
-    # (the save happened).
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from services.notifications import notification_manager
-    from services.remote import workspace_fanout
-
-    monkeypatch.setattr(workspace_fanout, "propagate_write", AsyncMock())
-    monkeypatch.setattr(notification_manager, "broadcast_file_updated", AsyncMock())
-
-    rel = "test-agent/workspace/x.docx"
-    target = tmp_path / rel
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"saved bytes")
-    os.utime(target, (1700000000, 1700000000))
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    client = signed_client(app)
-    resp = client.post(f"/wopi/files/{file_id}/contents?access_token={token}", content=b"saved bytes")
-    assert resp.status_code == 200
-    assert resp.json() == {"LastModifiedTime": "2023-11-14T22:13:20.000Z"}
-    info = client.get(f"/wopi/files/{file_id}?access_token={token}").json()
-    assert info["LastModifiedTime"] == resp.json()["LastModifiedTime"]
-
-    target.unlink()
-    resp = client.post(f"/wopi/files/{file_id}/contents?access_token={token}", content=b"again")
-    assert resp.status_code == 200 and resp.content == b""
-
-
-@pytest.mark.asyncio
-async def test_put_file_view_token_rejected(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from services.remote import workspace_fanout
-
-    pw = AsyncMock()
-    monkeypatch.setattr(workspace_fanout, "propagate_write", pw)
-
-    rel = "test-agent/workspace/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "view", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).post(
-        f"/wopi/files/{file_id}/contents?access_token={token}", content=b"x",
-    )
-    assert resp.status_code == 403
-    pw.assert_not_awaited()
-
-
-def test_validate_rejects_purposeless_jwt(temp_db, tmp_path, monkeypatch):
-    # WOPI_SECRET defaults to JWT_SECRET, so a non-WOPI platform JWT with a
-    # coincidentally-fitting claim shape must NOT validate — only tokens
-    # minted with the "wopi" purpose discriminator pass.
-    _wopi_config(monkeypatch, tmp_path)
-    import time as _time
-
-    import jwt as _jwt
-
-    import config
-    from api.media import wopi
-
-    rel = "test-agent/workspace/x.docx"
-    forged = _jwt.encode(
-        {
-            "file_path": rel, "user_sub": "u", "user_name": "U",
-            "permissions": "edit", "agent": "test-agent",
-            "iat": int(_time.time()), "exp": int(_time.time()) + 60,
-        },
-        config.WOPI_SECRET, algorithm="HS256",
-    )
-    assert wopi.validate_wopi_token(forged) is None
-    minted, _ = wopi.create_wopi_token(rel, "u", "U", "edit", "test-agent")
-    assert wopi.validate_wopi_token(minted) is not None
-
-
-# ---------------------------------------------------------------------------
-# wopi_check_file_info — co-edit presence
-# ---------------------------------------------------------------------------
-
-
-def test_check_file_info_presence_fields(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-
-    rel = "test-agent/workspace/x.docx"
-    f = tmp_path / rel
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_bytes(b"hello")
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).get(f"/wopi/files/{file_id}?access_token={token}")
-    assert resp.status_code == 200
-    j = resp.json()
-    assert j["HideUserList"] == "false"
-    assert j["DisableInactiveMessages"] == "false"
-    assert j["PostMessageOrigin"] == "https://app.example"
-    assert j["UserCanWrite"] is True
-
-
-# ---------------------------------------------------------------------------
-# wopi_put_file — host-cache docs push back to the origin machine (2026-07-19)
-# ---------------------------------------------------------------------------
-
-
-def _seed_host_cache(tmp_path, session_id="sess-1", digest="abc123",
-                     name="x.docx", content=b"old bytes"):
-    d = tmp_path / ".remote-host-cache" / session_id / digest
-    d.mkdir(parents=True)
-    (d / "_meta.json").write_text(
-        '{"machine_id": "m-1", "abs_path": "C:/Users/u/Desktop/x.docx"}'
-    )
-    p = d / name
-    p.write_bytes(content)
-    return p, f".remote-host-cache/{session_id}/{digest}/{name}"
-
-
-@pytest.mark.asyncio
-async def test_put_file_host_cache_pushes_back(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-    from services.remote import workspace_fanout
-
-    pw = AsyncMock()
-
-    async def _push(session_id, path):
-        # A fixed mtime after the save's write: the answer must come from
-        # the mirror's stat, which a clock-built answer cannot match.
-        os.utime(path, (1_800_000_000, 1_800_000_000))
-        return True
-
-    push = AsyncMock(side_effect=_push)
-    monkeypatch.setattr(workspace_fanout, "propagate_write", pw)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-
-    cache_file, rel = _seed_host_cache(tmp_path)
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).post(
-        f"/wopi/files/{file_id}/contents?access_token={token}",
-        content=b"edited bytes",
-    )
-    assert resp.status_code == 200
-    assert cache_file.read_bytes() == b"edited bytes"
-    # The host-cache save answers the mirror's LastModifiedTime too.
-    assert resp.json() == {"LastModifiedTime": "2027-01-15T08:00:00.000Z"}
-    push.assert_awaited_once_with("sess-1", str(cache_file))
-    # Host files have no agent-tree fan-out.
-    pw.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_put_file_host_cache_offline_fails_and_restores(
-    temp_db, tmp_path, monkeypatch,
-):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-
-    push = AsyncMock(return_value=False)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-
-    cache_file, rel = _seed_host_cache(tmp_path)
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).post(
-        f"/wopi/files/{file_id}/contents?access_token={token}",
-        content=b"edited bytes",
-    )
-    # Save FAILS loudly and the cache keeps mirroring the machine (old bytes) —
-    # a diverged cache copy must never be served as truth by later reads.
-    assert resp.status_code == 500
-    assert cache_file.read_bytes() == b"old bytes"
-
-
-@pytest.mark.asyncio
-async def test_put_file_host_cache_view_token_still_403(
-    temp_db, tmp_path, monkeypatch,
-):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-
-    push = AsyncMock(return_value=True)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-
-    _cache_file, rel = _seed_host_cache(tmp_path)
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "view", "test-agent")
-    file_id = _encode_file_id(rel)
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app).post(
-        f"/wopi/files/{file_id}/contents?access_token={token}", content=b"x",
-    )
-    assert resp.status_code == 403
-    push.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -501,230 +212,6 @@ def test_wopiurl_contributor_workspace_gets_edit(temp_db, tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# GetFile / CheckFileInfo serve the checked descriptor
-# ---------------------------------------------------------------------------
-
-
-def _serve_client():
-    from api.media import wopi
-    app = FastAPI()
-    app.include_router(wopi.router)
-    return signed_client(app)
-
-
-def test_wopi_get_file_refuses_post_mint_symlink_swap(temp_db, tmp_path, monkeypatch):
-    """A view token for the PM's own file keeps serving the PM's file only:
-    swapped for a link into another project's credentials, into another
-    user's folder of the same project, or out of the agents tree, both
-    GetFile and CheckFileInfo answer 404 and leak nothing."""
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    doc = _seed_file(tmp_path, "users/pm/workspace/r.docx", b"PK real docx")
-    rel = "test-agent/users/pm/workspace/r.docx"
-    token, _ = wopi.create_wopi_token(rel, "pm-sub", "PM", "view", "test-agent")
-    file_id = _encode_file_id(rel)
-    client = _serve_client()
-    assert client.get(f"/wopi/files/{file_id}/contents",
-                      params={"access_token": token}).content == b"PK real docx"
-
-    victim = tmp_path / "proj-b" / "knowledge" / ".credentials" / "google-tokens" / "t.json"
-    victim.parent.mkdir(parents=True)
-    victim.write_bytes(b'{"refresh_token":"SECRET"}')
-    bob = tmp_path / "test-agent" / "users" / "bob" / "workspace" / "private.docx"
-    bob.parent.mkdir(parents=True)
-    bob.write_bytes(b"BOB SECRET")
-    outside = tmp_path.parent / f"{tmp_path.name}-config.env"
-    outside.write_text("JWT_SECRET=SECRET\n")
-    for target in (victim, bob, outside):
-        doc.unlink()
-        doc.symlink_to(os.path.relpath(target, doc.parent))
-        r = client.get(f"/wopi/files/{file_id}/contents", params={"access_token": token})
-        assert r.status_code == 404, target
-        assert b"SECRET" not in r.content
-        info = client.get(f"/wopi/files/{file_id}", params={"access_token": token})
-        assert info.status_code == 404, target
-        assert b"SECRET" not in info.content and b"Size" not in info.content
-    outside.unlink()
-    # A directory link in the middle of the path is refused too.
-    doc.unlink()
-    doc.write_bytes(b"PK real docx")
-    ws = doc.parent
-    real_ws = ws.with_name("real-ws")
-    ws.rename(real_ws)
-    ws.symlink_to("real-ws")
-    assert client.get(f"/wopi/files/{file_id}/contents",
-                      params={"access_token": token}).status_code == 404
-
-
-def test_wopi_check_file_info_and_get_file_from_the_descriptor(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    _seed_file(tmp_path, "workspace/x.docx", b"hello world")
-    rel = "test-agent/workspace/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "view", "test-agent")
-    file_id = _encode_file_id(rel)
-    client = _serve_client()
-    j = client.get(f"/wopi/files/{file_id}", params={"access_token": token}).json()
-    assert j["BaseFileName"] == "x.docx" and j["Size"] == 11 and j["UserCanWrite"] is False
-    r = client.get(f"/wopi/files/{file_id}/contents", params={"access_token": token})
-    assert r.status_code == 200 and r.content == b"hello world"
-    assert r.headers["content-type"] == "application/octet-stream"
-    assert "x-wopi-itemversion" in r.headers
-    # Range requests (Collabora fetches ranges of large documents).
-    r = client.get(f"/wopi/files/{file_id}/contents", params={"access_token": token},
-                   headers={"range": "bytes=0-4"})
-    assert r.status_code == 206 and r.content == b"hello"
-
-
-def test_wopi_agent_claim_may_differ_from_path(temp_db, tmp_path, monkeypatch):
-    """A meeting participant's preview is re-minted with the parent chat's
-    agent; the signed path is the binding, so it still serves."""
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    _seed_file(tmp_path, "workspace/p.docx", b"participant doc")
-    rel = "test-agent/workspace/p.docx"
-    token, _ = wopi.create_wopi_token(rel, "u", "U", "view", "parent-agent")
-    file_id = _encode_file_id(rel)
-    r = _serve_client().get(f"/wopi/files/{file_id}/contents", params={"access_token": token})
-    assert r.status_code == 200 and r.content == b"participant doc"
-
-
-def test_wopi_first_segment_must_be_an_agent_name(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    stray = tmp_path / ".hidden-dir" / "x.docx"
-    stray.parent.mkdir()
-    stray.write_bytes(b"stray")
-    rel = ".hidden-dir/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "u", "U", "view", "test-agent")
-    file_id = _encode_file_id(rel)
-    client = _serve_client()
-    assert client.get(f"/wopi/files/{file_id}/contents",
-                      params={"access_token": token}).status_code == 404
-    assert client.get(f"/wopi/files/{file_id}", params={"access_token": token}).status_code == 404
-
-
-def test_wopi_snapshot_and_host_cache_still_serve(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    import config
-    from api.media import wopi
-    client = _serve_client()
-    # A lazy-pull host cache document (a remote-machine preview).
-    cache_file, rel = _seed_host_cache(tmp_path, content=b"desktop doc")
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "view", "test-agent")
-    r = client.get(f"/wopi/files/{_encode_file_id(rel)}/contents", params={"access_token": token})
-    assert r.status_code == 200 and r.content == b"desktop doc"
-    # A version-pinned preview snapshot.
-    snap_root = tmp_path / "preview-snapshots"
-    monkeypatch.setattr(config, "PREVIEW_SNAPSHOT_DIR", snap_root, raising=False)
-    (snap_root / "chat-1").mkdir(parents=True)
-    (snap_root / "chat-1" / "abc123").write_bytes(b"pinned")
-    rel = wopi.snapshot_rel_path("chat-1", "abc123")
-    token, _ = wopi.create_wopi_token(rel, "u", "U", "view", "test-agent",
-                                      display_name="report.xlsx")
-    fid = _encode_file_id(rel)
-    assert client.get(f"/wopi/files/{fid}/contents",
-                      params={"access_token": token}).content == b"pinned"
-    j = client.get(f"/wopi/files/{fid}", params={"access_token": token}).json()
-    assert j["BaseFileName"] == "report.xlsx" and j["Size"] == 6
-    # A swapped snapshot file is refused like any other.
-    (snap_root / "chat-1" / "abc123").unlink()
-    (snap_root / "chat-1" / "abc123").symlink_to(cache_file)
-    assert client.get(f"/wopi/files/{fid}/contents",
-                      params={"access_token": token}).status_code == 404
-
-
-# ---------------------------------------------------------------------------
-# PutFile writes beneath the agents root; a malformed token path is
-# refused instead of written
-# ---------------------------------------------------------------------------
-
-
-def _swap_on_open(monkeypatch, tree, victim):
-    """``tree/workspace/sub`` becomes a link to the victim as the helper opens
-    the root, after every check: the strict open must refuse it."""
-    import contextlib
-
-    from services.infra import safe_fs
-    real = safe_fs.open_root
-    state = {"done": False}
-
-    @contextlib.contextmanager
-    def _patched(root, rel=""):
-        if not state["done"]:
-            state["done"] = True
-            d = tree / "workspace" / "sub"
-            d.rmdir()
-            os.symlink(victim, d)
-        with real(root, rel) as fd:
-            yield fd
-
-    monkeypatch.setattr(safe_fs, "open_root", _patched)
-
-
-@pytest.mark.asyncio
-async def test_put_file_refuses_a_component_swapped_after_the_check(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from services.notifications import notification_manager
-    monkeypatch.setattr(notification_manager, "broadcast_file_updated", AsyncMock())
-    (tmp_path / "test-agent" / "workspace" / "sub").mkdir(parents=True)
-    victim = tmp_path / "victim"
-    victim.mkdir()
-    (victim / "x.docx").write_bytes(b"ORIGINAL")
-    _swap_on_open(monkeypatch, tmp_path / "test-agent", victim)
-
-    rel = "test-agent/workspace/sub/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app, raise_server_exceptions=False).post(
-        f"/wopi/files/{_encode_file_id(rel)}/contents?access_token={token}", content=b"NEW",
-    )
-    assert resp.status_code >= 400
-    assert (victim / "x.docx").read_bytes() == b"ORIGINAL"
-    assert sorted(p.name for p in victim.iterdir()) == ["x.docx"]
-
-
-@pytest.mark.asyncio
-async def test_put_file_malformed_token_path_is_refused_not_written(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    for rel in ("loose.docx", "../escape.docx", "test-agent/../x.docx"):
-        token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-        app = FastAPI()
-        app.include_router(wopi.router)
-        resp = signed_client(app, raise_server_exceptions=False).post(
-            f"/wopi/files/{_encode_file_id(rel)}/contents?access_token={token}", content=b"NEW",
-        )
-        assert resp.status_code == 403, rel
-    assert not (tmp_path / "loose.docx").exists()
-    assert not (tmp_path.parent / "escape.docx").exists()
-
-
-@pytest.mark.asyncio
-async def test_put_file_host_cache_refuses_a_linked_cache_file(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-    push = AsyncMock(return_value=True)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-    d = tmp_path / ".remote-host-cache" / "sess-1" / "abc123"
-    d.mkdir(parents=True)
-    (d / "_meta.json").write_text('{"machine_id": "m-1", "abs_path": "C:/Users/u/Desktop/x.docx"}')
-    victim = tmp_path / "victim.docx"
-    victim.write_bytes(b"ORIGINAL")
-    (d / "x.docx").symlink_to(victim)
-    rel = ".remote-host-cache/sess-1/abc123/x.docx"
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "edit", "test-agent")
-    app = FastAPI()
-    app.include_router(wopi.router)
-    resp = signed_client(app, raise_server_exceptions=False).post(
-        f"/wopi/files/{_encode_file_id(rel)}/contents?access_token={token}", content=b"NEW",
-    )
-    assert resp.status_code == 403
-    assert victim.read_bytes() == b"ORIGINAL"
-    push.assert_not_awaited()
 
 
 def test_preview_mint_stamps_the_agent_of_the_path(temp_db, tmp_path, monkeypatch):
@@ -785,30 +272,6 @@ def _guard_loop(monkeypatch, owner, name):
     return on_loop
 
 
-def _chat_mint_client(monkeypatch, tmp_path):
-    """A manager of test-agent who may open the chat, with the chat reads
-    stubbed: the client of the two chat-gated mints."""
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from auth.providers import UserContext, get_current_user
-    from storage import database as db
-    monkeypatch.setattr(db, "get_username_by_sub", lambda s: "alice")
-    monkeypatch.setattr(
-        db, "get_chat", lambda cid: {"id": cid, "agent": "test-agent", "session_id": ""},
-    )
-    monkeypatch.setattr("core.session.visibility.can_access_chat", lambda u, c: True)
-    user = UserContext(sub="alice-sub", email="a@t.com", name="Alice", role="creator",
-                       agents=["test-agent"], agent_roles={"test-agent": "manager"})
-
-    async def _stub():
-        return user
-
-    app = FastAPI()
-    app.include_router(wopi.router)
-    app.dependency_overrides[get_current_user] = _stub
-    return signed_client(app)
-
-
 def test_the_workspace_mint_reads_off_the_loop(temp_db, tmp_path, monkeypatch):
     from storage import database as db
     _seed_file(tmp_path, "workspace/x.docx")
@@ -817,7 +280,6 @@ def test_the_workspace_mint_reads_off_the_loop(temp_db, tmp_path, monkeypatch):
     resp = _ask_url(app, "workspace/x.docx")
     assert resp.status_code == 200 and resp.json()["permissions"] == "edit"
     assert on_loop and not any(on_loop)
-
 
 
 def test_the_workspace_mint_names_the_agent_never_where_its_folder_resolves(temp_db, tmp_path, monkeypatch):
@@ -870,569 +332,6 @@ def test_the_preview_mint_reads_off_the_loop(temp_db, tmp_path, monkeypatch):
     assert resp.json()["permissions"] == "edit"
     for on_loop in reads:
         assert on_loop and not any(on_loop)
-
-
-# ---------------------------------------------------------------------------
-# The save check: X-COOL-WOPI-Timestamp against the file's current answer
-# ---------------------------------------------------------------------------
-
-
-def _save_rig(monkeypatch, tmp_path, content=b"agent bytes", mtime=1_700_000_000):
-    """An agent-tree docx with a fixed mtime, an edit token for it and a
-    client. The real propagate_write runs (its path lock, the save check
-    inside it); ``pw`` is its disk write and the fan-out is a no-op."""
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from services.notifications import notification_manager
-    from services.remote import workspace_fanout
-
-    rel = "test-agent/workspace/x.docx"
-    target = tmp_path / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content)
-    os.utime(target, (mtime, mtime))
-
-    async def _write(agent, tree_rel, body):
-        (tmp_path / agent / tree_rel).write_bytes(body)
-
-    pw = AsyncMock(side_effect=_write)
-    bc = AsyncMock()
-    monkeypatch.setattr(workspace_fanout, "_atomic_write_agent_file", pw)
-    monkeypatch.setattr(workspace_fanout, "fan_out_write", AsyncMock())
-    monkeypatch.setattr(notification_manager, "broadcast_file_updated", bc)
-    token, _ = wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-    app = FastAPI()
-    app.include_router(wopi.router)
-    return signed_client(app), target, file_id, token, pw, bc
-
-
-def _loaded_time(client, file_id, token):
-    return client.get(f"/wopi/files/{file_id}?access_token={token}").json()["LastModifiedTime"]
-
-
-def _save(client, file_id, token, body, timestamp=None, **headers):
-    if timestamp is not None:
-        headers["X-COOL-WOPI-Timestamp"] = timestamp
-    return client.post(f"/wopi/files/{file_id}/contents?access_token={token}",
-                       content=body, headers=headers)
-
-
-def test_a_save_naming_the_loaded_time_lands(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    resp = _save(client, file_id, token, b"person bytes", loaded)
-    assert resp.status_code == 200, resp.text
-    assert target.read_bytes() == b"person bytes"
-    pw.assert_awaited_once()
-
-
-def test_a_save_answers_while_its_fan_out_waits_on_a_stalled_machine(temp_db, tmp_path, monkeypatch):
-    """A machine that stalls (its socket drops after 30 s) made Collabora's
-    upload time out and retry into a refusal of its own save: the save
-    answers once its bytes are stored, the fan-out runs after the answer."""
-    import threading
-    import time as _time
-
-    from services.remote import workspace_fanout
-    client, target, file_id, token, _pw, _bc = _save_rig(monkeypatch, tmp_path)
-    started, release = threading.Event(), threading.Event()
-
-    async def _stalled_fan_out(agent, rel, source, **kw):
-        started.set()
-        while not release.is_set():  # noqa: ASYNC110  # a thread sets this event: there is nothing to await
-            await asyncio.sleep(0.01)
-
-    monkeypatch.setattr(workspace_fanout, "mark_fan_out_targets",
-                        AsyncMock(return_value={"m-stalled": (1, 1)}))
-    monkeypatch.setattr(workspace_fanout, "fan_out_write", _stalled_fan_out)
-    with client:
-        began = _time.monotonic()
-        resp = _save(client, file_id, token, b"the person's edit",
-                     timestamp=_loaded_time(client, file_id, token))
-        assert resp.status_code == 200
-        assert _time.monotonic() - began < bound(5)
-        assert target.read_bytes() == b"the person's edit"
-        assert started.wait(5)              # the fan-out runs after the answer
-        assert workspace_fanout._save_fan_out_tasks
-        release.set()
-        deadline = _time.monotonic() + 5
-        while workspace_fanout._save_fan_out_tasks and _time.monotonic() < deadline:
-            _time.sleep(0.01)
-    assert not workspace_fanout._save_fan_out_tasks
-
-
-def test_a_save_after_another_write_is_refused_and_writes_nothing(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    # The agent writes the file after the person loaded it.
-    target.write_bytes(b"the agent's rewrite")
-    os.utime(target, (1_700_000_100, 1_700_000_100))
-    resp = _save(client, file_id, token, b"person bytes", loaded)
-    assert resp.status_code == 409
-    assert resp.json() == {"COOLStatusCode": 1010}
-    assert target.read_bytes() == b"the agent's rewrite"
-    pw.assert_not_awaited()
-    bc.assert_not_awaited()
-
-
-def test_a_changed_file_of_the_same_size_is_a_conflict(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path, content=b"aaaa")
-    loaded = _loaded_time(client, file_id, token)
-    target.write_bytes(b"bbbb")
-    os.utime(target, (1_700_000_100, 1_700_000_100))
-    assert _save(client, file_id, token, b"cccc", loaded).status_code == 409
-    pw.assert_not_awaited()
-
-
-def test_the_same_bytes_rewritten_keep_their_time_and_the_save_lands(temp_db, tmp_path, monkeypatch):
-    # A satellite pull or a fan-out echo rewrites identical bytes with a new
-    # mtime: not a change, neither for CheckFileInfo nor for the check.
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    target.write_bytes(b"agent bytes")
-    os.utime(target, (1_700_000_100, 1_700_000_100))
-    assert _loaded_time(client, file_id, token) == loaded
-    assert _save(client, file_id, token, b"person bytes", loaded).status_code == 200
-    pw.assert_awaited_once()
-
-
-def test_a_save_answer_is_the_next_saves_timestamp(temp_db, tmp_path, monkeypatch):
-    client, _target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    first = _save(client, file_id, token, b"one", _loaded_time(client, file_id, token))
-    assert first.status_code == 200
-    second = _save(client, file_id, token, b"two", first.json()["LastModifiedTime"])
-    assert second.status_code == 200
-    assert pw.await_count == 2
-
-
-def test_a_save_without_the_header_lands(temp_db, tmp_path, monkeypatch):
-    # Collabora's Overwrite after a refusal sends no timestamp.
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    target.write_bytes(b"the agent's rewrite")
-    os.utime(target, (1_700_000_100, 1_700_000_100))
-    assert _save(client, file_id, token, b"person bytes").status_code == 200
-    assert target.read_bytes() == b"person bytes"
-
-
-def test_an_unreadable_header_saves_and_warns_once(temp_db, tmp_path, monkeypatch, caplog):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    caplog.set_level("WARNING", logger="otodock")
-    assert _save(client, file_id, token, b"one", "not a time").status_code == 200
-    assert _save(client, file_id, token, b"two", "still not").status_code == 200
-    assert pw.await_count == 2
-    assert sum("X-COOL-WOPI-Timestamp" in r.getMessage() for r in caplog.records) == 1
-
-
-def test_the_file_gone_since_the_load_is_a_conflict(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    target.unlink()
-    assert _save(client, file_id, token, b"person bytes", loaded).status_code == 409
-    assert not target.exists()
-    pw.assert_not_awaited()
-
-
-def test_a_refused_closing_save_is_logged(temp_db, tmp_path, monkeypatch, caplog):
-    client, target, file_id, token, _pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    target.write_bytes(b"the agent's rewrite")
-    os.utime(target, (1_700_000_100, 1_700_000_100))
-    caplog.set_level("WARNING", logger="otodock")
-    resp = _save(client, file_id, token, b"person bytes", loaded, **{"X-COOL-WOPI-IsExitSave": "true"})
-    assert resp.status_code == 409
-    assert any("closing editor" in r.getMessage() for r in caplog.records)
-
-
-def test_the_lock_refusal_still_comes_first(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    from api.media import wopi
-    loaded = _loaded_time(client, file_id, token)
-    wopi._set_lock(file_id, "someone-else")
-    try:
-        target.write_bytes(b"the agent's rewrite")
-        resp = _save(client, file_id, token, b"x", loaded, **{"X-WOPI-Lock": "mine"})
-        assert resp.status_code == 409
-        assert resp.headers.get("X-WOPI-Lock") == "someone-else"
-    finally:
-        wopi._wopi_locks.pop(file_id, None)
-    pw.assert_not_awaited()
-
-
-@pytest.mark.parametrize("text, seconds", [
-    ("2023-11-14T22:13:20.000Z", 1_700_000_000),
-    ("2023-11-14T22:13:20Z", 1_700_000_000),
-    ("2023-11-14T22:13:20.999999Z", 1_700_000_000),
-    ("2023-11-15T01:13:20.000+03:00", 1_700_000_000),
-    ("2023-11-14T22:13:20", 1_700_000_000),
-    ("yesterday", None),
-    ("", None),
-])
-def test_timestamp_texts_read_as_whole_utc_seconds(text, seconds):
-    from api.media import wopi
-    assert wopi._answer_seconds(text) == seconds
-
-
-@pytest.mark.asyncio
-async def test_a_host_cache_save_after_a_pull_is_refused_and_not_pushed(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-
-    push = AsyncMock(return_value=True)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-    cache_file, rel = _seed_host_cache(tmp_path)
-    os.utime(cache_file, (1_700_000_000, 1_700_000_000))
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-    app = FastAPI()
-    app.include_router(wopi.router)
-    client = signed_client(app)
-    loaded = _loaded_time(client, file_id, token)
-    cache_file.write_bytes(b"pulled again, changed")
-    os.utime(cache_file, (1_700_000_100, 1_700_000_100))
-    resp = _save(client, file_id, token, b"edited bytes", loaded)
-    assert resp.status_code == 409
-    assert cache_file.read_bytes() == b"pulled again, changed"
-    push.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_the_comparison_waits_for_a_write_in_flight(temp_db, tmp_path, monkeypatch):
-    # A platform write holding the path lock lands before the save is
-    # compared, so the save sees it and is refused.
-    import httpx
-
-    from core.remote import remote_file_flow
-
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    app = client.app
-    lock = await remote_file_flow._acquire_global_path_lock("test-agent", "workspace/x.docx")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
-                                 event_hooks={"request": [sign_request_async]}) as ac:
-        async with lock:
-            task = asyncio.create_task(ac.post(
-                f"/wopi/files/{file_id}/contents?access_token={token}",
-                content=b"person bytes", headers={"X-COOL-WOPI-Timestamp": loaded},
-            ))
-            await asyncio.sleep(0.2)
-            assert not task.done()
-            target.write_bytes(b"written while the lock was held")
-            os.utime(target, (1_700_000_100, 1_700_000_100))
-        resp = await task
-    assert resp.status_code == 409
-    assert target.read_bytes() == b"written while the lock was held"
-    pw.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_write_queued_during_the_comparison_lands_after_the_save(temp_db, tmp_path, monkeypatch):
-    # A satellite's applier asks for the path lock while the save is being
-    # compared: it lands after the person's save, never between the check
-    # and the write, so the save cannot overwrite it unseen.
-    import httpx
-
-    from api.media import wopi
-    from core.remote import remote_file_flow
-
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    order = []
-    loop = asyncio.get_running_loop()
-    queued = []
-
-    async def _agent_write():
-        lock = await remote_file_flow._acquire_global_path_lock("test-agent", "workspace/x.docx")
-        async with lock:
-            order.append("agent write")
-            target.write_bytes(b"the agent's write")
-
-    async def _queue_agent_write():
-        queued.append(asyncio.create_task(_agent_write()))
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-    real_answer = wopi._current_answer
-
-    def _answer_while_a_write_queues(fid, claims):
-        order.append("check")
-        if not queued:
-            asyncio.run_coroutine_threadsafe(_queue_agent_write(), loop).result(timeout=5)
-        return real_answer(fid, claims)
-
-    monkeypatch.setattr(wopi, "_current_answer", _answer_while_a_write_queues)
-    real_write = pw.side_effect
-
-    async def _person_write(agent, tree_rel, body):
-        order.append("person write")
-        await real_write(agent, tree_rel, body)
-    pw.side_effect = _person_write
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://t",
-                                 event_hooks={"request": [sign_request_async]}) as ac:
-        resp = await ac.post(
-            f"/wopi/files/{file_id}/contents?access_token={token}",
-            content=b"person bytes", headers={"X-COOL-WOPI-Timestamp": loaded},
-        )
-    assert resp.status_code == 200
-    await queued[0]
-    assert order[:3] == ["check", "person write", "agent write"]
-    assert target.read_bytes() == b"the agent's write"
-
-
-@pytest.mark.asyncio
-async def test_a_refused_precheck_writes_and_fans_out_nothing(temp_db, tmp_path, monkeypatch):
-    import config
-    from services.remote import workspace_fanout as wf
-    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path, raising=False)
-    fo = AsyncMock()
-    monkeypatch.setattr(wf, "fan_out_write", fo)
-    monkeypatch.setattr(wf, "mark_fan_out_targets", AsyncMock(return_value={"mA": (5, 1)}))
-
-    async def _no():
-        return False
-    assert await wf.propagate_write("agent-1", "workspace/x.md", b"hello", precheck=_no) is False
-    assert not (tmp_path / "agent-1" / "workspace" / "x.md").exists()
-    await wf.drain_save_fan_outs()
-    fo.assert_not_awaited()
-
-    async def _yes():
-        return True
-    assert await wf.propagate_write("agent-1", "workspace/x.md", b"hello", precheck=_yes) is True
-    assert (tmp_path / "agent-1" / "workspace" / "x.md").read_bytes() == b"hello"
-    await wf.drain_save_fan_outs()
-    fo.assert_awaited_once()
-
-
-def _fetch(client, file_id, token):
-    resp = client.get(f"/wopi/files/{file_id}/contents?access_token={token}")
-    assert resp.status_code == 200
-    return resp.content
-
-
-def _agent_rewrite(target, body=b"the agent's rewrite", mtime=1_700_000_100):
-    target.write_bytes(body)
-    os.utime(target, (mtime, mtime))
-
-
-def test_a_view_joining_after_a_write_does_not_let_the_old_save_through(temp_db, tmp_path, monkeypatch):
-    # A second view of the open document (another device, a teammate) is
-    # answered the file's new time, and Collabora then sends that time back
-    # on the first view's save: the bytes the document was built from still
-    # tell the write apart.
-    client, target, file_id, token, pw, bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    assert _fetch(client, file_id, token) == b"agent bytes"
-    _agent_rewrite(target)
-    joined = _loaded_time(client, file_id, token)
-    assert joined != loaded
-    resp = _save(client, file_id, token, b"person bytes", joined)
-    assert resp.status_code == 409
-    assert resp.json() == {"COOLStatusCode": 1010}
-    assert target.read_bytes() == b"the agent's rewrite"
-    pw.assert_not_awaited()
-    bc.assert_not_awaited()
-
-
-def test_a_landed_save_is_the_documents_base(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    _fetch(client, file_id, token)
-    first = _save(client, file_id, token, b"one", _loaded_time(client, file_id, token))
-    assert first.status_code == 200
-    second = _save(client, file_id, token, b"two", first.json()["LastModifiedTime"])
-    assert second.status_code == 200
-    assert target.read_bytes() == b"two"
-    assert pw.await_count == 2
-
-
-def test_an_overwrite_after_a_refusal_is_the_new_base(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    _fetch(client, file_id, token)
-    _agent_rewrite(target)
-    joined = _loaded_time(client, file_id, token)
-    assert _save(client, file_id, token, b"person bytes", joined).status_code == 409
-    forced = _save(client, file_id, token, b"person bytes")
-    assert forced.status_code == 200
-    assert target.read_bytes() == b"person bytes"
-    after = _save(client, file_id, token, b"person bytes, more", forced.json()["LastModifiedTime"])
-    assert after.status_code == 200
-
-
-def test_the_same_bytes_rewritten_after_the_fetch_still_save(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    _fetch(client, file_id, token)
-    _agent_rewrite(target, b"agent bytes")
-    assert _save(client, file_id, token, b"person bytes", loaded).status_code == 200
-    pw.assert_awaited_once()
-
-
-def test_a_file_past_the_hash_cap_keeps_the_timestamp_check_only(temp_db, tmp_path, monkeypatch):
-    from api.media import wopi
-    monkeypatch.setattr(wopi, "_HASH_MAX_BYTES", 4)
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    _fetch(client, file_id, token)
-    assert file_id not in wopi._doc_bases
-    _agent_rewrite(target)
-    assert _save(client, file_id, token, b"person bytes", _loaded_time(client, file_id, token)).status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_a_host_cache_save_after_a_pull_and_a_joining_view_is_refused(temp_db, tmp_path, monkeypatch):
-    _wopi_config(monkeypatch, tmp_path)
-    from api.media import wopi
-    from core.remote import remote_file_flow
-
-    push = AsyncMock(return_value=True)
-    monkeypatch.setattr(remote_file_flow, "push_back_host_path", push)
-    cache_file, rel = _seed_host_cache(tmp_path)
-    os.utime(cache_file, (1_700_000_000, 1_700_000_000))
-    token, _ = wopi.create_wopi_token(rel, "agent", "Agent", "edit", "test-agent")
-    file_id = _encode_file_id(rel)
-    app = FastAPI()
-    app.include_router(wopi.router)
-    client = signed_client(app)
-    _fetch(client, file_id, token)
-    _agent_rewrite(cache_file, b"pulled again, changed")
-    resp = _save(client, file_id, token, b"edited bytes", _loaded_time(client, file_id, token))
-    assert resp.status_code == 409
-    assert cache_file.read_bytes() == b"pulled again, changed"
-    push.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# A save from a chat's document pane refreshes the file's newest version
-# ---------------------------------------------------------------------------
-
-
-def _pane_save_rig(monkeypatch, tmp_path):
-    """The save rig plus a chat whose newest push of the file has a version
-    copy, an edit token carrying the chat, and the writer lane run inline."""
-    import json
-
-    import config
-    from api.media import wopi
-    from core.events import chat_writer
-    from services.media import preview_snapshots
-    from storage import database as db
-
-    client, target, file_id, _token, pw, bc = _save_rig(monkeypatch, tmp_path)
-    monkeypatch.setattr(config, "PREVIEW_SNAPSHOT_DIR", tmp_path / "snaps", raising=False)
-    db.create_chat("chat-p", "user-bob-sub", "test-agent")
-    sid = preview_snapshots.create_snapshot("chat-p", target)
-    db.add_chat_message("chat-p", "event", "", event_type="document_preview",
-                        event_data=json.dumps({"type": "document_preview", "file_id": file_id,
-                                               "filename": "x.docx", "snapshot_id": sid}))
-    jobs = []
-
-    def _run_now(chat_id, job, *, label=""):
-        jobs.append((chat_id, label, job()))
-    monkeypatch.setattr(chat_writer, "submit", _run_now)
-    token, _ = wopi.create_wopi_token("test-agent/workspace/x.docx", "user-bob-sub", "Bob",
-                                      "edit", "test-agent", chat_id="chat-p")
-    return client, target, file_id, token, sid, jobs, tmp_path / "snaps" / "chat-p" / sid
-
-
-def test_a_pane_save_refreshes_its_chats_newest_version(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, _sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    resp = _save(client, file_id, token, b"edited by the person", loaded)
-    assert resp.status_code == 200
-    assert jobs == [("chat-p", "preview_version_refresh", True)]
-    assert copy.read_bytes() == b"edited by the person"
-    # A second save from the same pane keeps folding into that version.
-    resp = _save(client, file_id, token, b"edited twice", resp.json()["LastModifiedTime"])
-    assert resp.status_code == 200 and copy.read_bytes() == b"edited twice"
-
-
-def test_an_agent_change_without_a_push_keeps_the_version(temp_db, tmp_path, monkeypatch):
-    client, target, file_id, token, _sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    target.write_bytes(b"the agent's unpushed edit")
-    os.utime(target, (1_700_000_200, 1_700_000_200))
-    loaded = _loaded_time(client, file_id, token)
-    assert _save(client, file_id, token, b"person on top", loaded).status_code == 200
-    assert jobs == [("chat-p", "preview_version_refresh", False)]
-    assert copy.read_bytes() == b"agent bytes"
-
-
-def test_saves_that_refresh_nothing(temp_db, tmp_path, monkeypatch):
-    from api.media import wopi
-    client, target, file_id, token, _sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-    # A forced overwrite (no timestamp): the agent's delivery stays the version.
-    assert _save(client, file_id, token, b"forced").status_code == 200
-    # A workspace tab's token carries no chat.
-    plain, _ = wopi.create_wopi_token("test-agent/workspace/x.docx", "user-bob-sub", "Bob",
-                                      "edit", "test-agent")
-    assert _save(client, file_id, plain, b"from the tab", _loaded_time(client, file_id, plain)).status_code == 200
-    # A refused save.
-    assert _save(client, file_id, token, b"stale", loaded).status_code == 409
-    assert jobs == [] and copy.read_bytes() == b"agent bytes"
-
-
-def test_a_pending_push_is_the_version_a_save_refreshes(temp_db, tmp_path, monkeypatch):
-    from core.events import stream_pump
-    from services.media import preview_snapshots
-    client, target, file_id, token, sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    pending = preview_snapshots.create_snapshot("chat-p", target)
-    monkeypatch.setattr(stream_pump, "pending_preview_snapshot",
-                        lambda chat_id, fid: pending if (chat_id, fid) == ("chat-p", file_id) else None)
-    assert _save(client, file_id, token, b"edited", _loaded_time(client, file_id, token)).status_code == 200
-    assert (tmp_path / "snaps" / "chat-p" / pending).read_bytes() == b"edited"
-    assert copy.read_bytes() == b"agent bytes"
-
-
-def test_a_save_replaced_before_the_stat_refreshes_nothing(temp_db, tmp_path, monkeypatch):
-    # Another write of the same size lands between the save and its stat:
-    # the version keeps the push's bytes rather than taking the other write's.
-    from services.remote import workspace_fanout
-    client, target, file_id, token, _sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-
-    async def _write_then_replaced(agent, tree_rel, body, **_kw):
-        (tmp_path / agent / tree_rel).write_bytes(b"x" * len(body))
-    monkeypatch.setattr(workspace_fanout, "propagate_write", AsyncMock(side_effect=_write_then_replaced))
-    assert _save(client, file_id, token, b"edited by the person", loaded).status_code == 200
-    assert jobs == [] and copy.read_bytes() == b"agent bytes"
-
-
-def test_another_chats_token_refreshes_only_its_own_chat(temp_db, tmp_path, monkeypatch):
-    from api.media import wopi
-    client, target, file_id, _token, _sid, jobs, copy = _pane_save_rig(monkeypatch, tmp_path)
-    other, _ = wopi.create_wopi_token("test-agent/workspace/x.docx", "user-bob-sub", "Bob",
-                                      "edit", "test-agent", chat_id="chat-q")
-    assert _save(client, file_id, other, b"from chat q", _loaded_time(client, file_id, other)).status_code == 200
-    assert jobs == [("chat-q", "preview_version_refresh", False)]
-    assert copy.read_bytes() == b"agent bytes"
-
-
-def test_a_file_the_check_cannot_read_saves_without_it(temp_db, tmp_path, monkeypatch):
-    # Only a file gone since the load is a conflict; one that is there but
-    # cannot be read (descriptors exhausted, an I/O error) fails open.
-    import errno
-
-    from api.media import wopi
-    client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    loaded = _loaded_time(client, file_id, token)
-
-    def _emfile(root, rel):
-        raise OSError(errno.EMFILE, "Too many open files")
-    monkeypatch.setattr(wopi.safe_fs, "open_regular_for_read", _emfile)
-    assert _save(client, file_id, token, b"person bytes", loaded).status_code == 200
-    pw.assert_awaited_once()
-
-
-def test_the_live_remint_names_its_chat(temp_db, tmp_path, monkeypatch):
-    from auth import tokens
-    from storage import database as db
-    client = _chat_mint_client(monkeypatch, tmp_path)
-    _seed_file(tmp_path, "workspace/r.docx")
-    monkeypatch.setattr(db, "get_preview_event_by_file", lambda cid, fid: {"id": 1})
-    fid = _encode_file_id("test-agent/workspace/r.docx")
-    body = client.get(f"/v1/documents/preview-wopi-url?chat_id=c1&file_id={fid}").json()
-    claims = tokens.decode(body["access_token"], tokens.WOPI)
-    assert claims["chat_id"] == "c1"
 
 
 # ---------------------------------------------------------------------------
@@ -1668,10 +567,9 @@ def test_another_spelling_of_the_same_id_is_refused(temp_db, tmp_path, monkeypat
     pw.assert_not_awaited()
 
 
-def test_a_token_minted_before_the_claim_opens_every_generation_of_its_path(temp_db, tmp_path, monkeypatch):
-    """A 1.7.1 token (no generation claim, 4 h at most) keeps answering the
-    documents of its own path, so a document open across the upgrade keeps
-    saving; another path stays refused."""
+def test_a_pass_with_no_generation_opens_nothing(temp_db, tmp_path, monkeypatch):
+    """A pass with no generation claim opens no document of its own path,
+    bare or keyed, and no other path."""
     import time as _time
 
     import jwt
@@ -1684,7 +582,7 @@ def test_a_token_minted_before_the_claim_opens_every_generation_of_its_path(temp
                          "user_name": "Bob", "permissions": "edit", "agent": "test-agent",
                          "iat": now, "exp": now + 600}, config.WOPI_SECRET, algorithm="HS256")
     for fid in (_keyed(rel, 7), _keyed(rel, 8), _encode_file_id(rel)):
-        assert client.get(f"/wopi/files/{fid}?access_token={legacy}").status_code == 200
+        assert client.get(f"/wopi/files/{fid}?access_token={legacy}").status_code == 403
     other = _encode_file_id("test-agent/workspace/other.docx")
     assert client.get(f"/wopi/files/{other}?access_token={legacy}").status_code == 403
 
@@ -1817,7 +715,6 @@ def test_a_lingering_views_refused_saves_log_once_a_minute(temp_db, tmp_path, mo
     assert caplog.text.count("changed since it was loaded") == 1
 
 
-
 # ---------------------------------------------------------------------------
 # The token in the header, and the person behind it
 # ---------------------------------------------------------------------------
@@ -1873,7 +770,7 @@ def test_a_token_stops_at_its_persons_sign_out_everywhere(temp_db, tmp_path, mon
     from api.media import wopi
     from storage import database as task_store
     client, _target, file_id, _token, pw, _bc = _save_rig(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_person_holds_now", _REAL_PERSON_HOLDS["fn"])
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _REAL_PERSON_HOLDS["fn"])
     sub = _person()
     token = _token_for(sub, int(_time.time()) - 3)
     assert client.get(f"/wopi/files/{file_id}?access_token={token}").status_code == 200
@@ -1890,7 +787,7 @@ def test_a_held_or_gone_person_is_refused_and_no_person_is_not_judged(temp_db, t
     import time as _time
 
     from api.media import wopi
-    monkeypatch.setattr(wopi, "_person_holds_now", _REAL_PERSON_HOLDS["fn"])
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _REAL_PERSON_HOLDS["fn"])
     held = _person("held@t.com", must_change_password=True)
     free = _person("free@t.com")
     now = int(_time.time())
@@ -1930,7 +827,7 @@ async def test_the_person_is_read_once_per_issue_time_and_a_failure_is_not_kept(
         _time.sleep(0.05)
         return True
 
-    monkeypatch.setattr(wopi, "_person_holds_now", _slow)
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _slow)
     answers = await asyncio.gather(*(wopi.person_holds("pat", 7) for _ in range(20)))
     assert answers == [True] * 20 and calls == [("pat", 7)]
     assert await wopi.person_holds("pat", 7) is True and len(calls) == 1
@@ -1939,23 +836,23 @@ async def test_the_person_is_read_once_per_issue_time_and_a_failure_is_not_kept(
         calls.append("down")
         raise psycopg.OperationalError("store down")
 
-    monkeypatch.setattr(wopi, "_person_holds_now", _down)
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _down)
     assert await wopi.person_holds("pat", 8) is False
     assert await wopi.person_standing("pat", 8) is None
     assert calls.count("down") == 2          # a failure refuses, and is read again
     # Every answer expires: the forced change can clear with the same cookie.
-    wopi._holders.answers[("pat", 7)] = (True, 0.0)
+    wopi._holders.answers[("pat", 7, "")] = (True, 0.0)
     assert await wopi.person_holds("pat", 7) is False
     # An epoch bump can drop a person's kept answers at once.
-    wopi._holders.answers[("pat", 9)] = (True, float("inf"))
-    wopi._holders.answers[("kim", 9)] = (True, float("inf"))
+    wopi._holders.answers[("pat", 9, "")] = (True, float("inf"))
+    wopi._holders.answers[("kim", 9, "")] = (True, float("inf"))
     wopi.forget_person("pat")
-    assert ("pat", 9) not in wopi._holders.answers and ("kim", 9) in wopi._holders.answers
+    assert ("pat", 9, "") not in wopi._holders.answers and ("kim", 9, "") in wopi._holders.answers
     # The sites that bump an epoch call the holder cache's forget once; the
     # WOPI cache hears it from there.
     from auth import token_holder
     token_holder.forget("kim")
-    assert ("kim", 9) not in wopi._holders.answers
+    assert ("kim", 9, "") not in wopi._holders.answers
 
 
 @pytest.mark.asyncio
@@ -1965,7 +862,6 @@ async def test_a_forget_during_a_read_in_flight_keeps_nothing(monkeypatch):
     arriving after the forget starts its own read. The overtaken read lands
     last here, and still keeps nothing."""
     import asyncio
-    import threading
 
     from api.media import wopi
     wopi._holders.answers.clear()
@@ -1985,7 +881,7 @@ async def test_a_forget_during_a_read_in_flight_keeps_nothing(monkeypatch):
         while not started.is_set():  # noqa: ASYNC110  # a thread sets this event: there is nothing to await
             await asyncio.sleep(0.005)
 
-    monkeypatch.setattr(wopi, "_person_holds_now", _slow)
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _slow)
     first = asyncio.ensure_future(wopi.person_standing("pat", 7))
     await _reading()
     wopi.forget_person("pat")                        # the epoch moved under the read
@@ -1997,7 +893,7 @@ async def test_a_forget_during_a_read_in_flight_keeps_nothing(monkeypatch):
     releases[0].set()
     assert await first is False
     assert calls == [("pat", 7), ("pat", 7)]
-    assert wopi._holders.answers[("pat", 7)][0] is True   # the late read's answer is the one kept
+    assert wopi._holders.answers[("pat", 7, "")][0] is True   # the late read's answer is the one kept
     assert not wopi._holders.reads
 
 
@@ -2025,8 +921,8 @@ def test_the_per_document_tables_stay_bounded(monkeypatch, tmp_path):
     import time as _time
 
     from api.media import wopi
-    monkeypatch.setattr(wopi, "_WOPI_LOCKS_MAX", 8)
-    monkeypatch.setattr(wopi, "_STABLE_TIMES_MAX", 8)
+    monkeypatch.setattr("api.media.wopi_access._WOPI_LOCKS_MAX", 8)
+    monkeypatch.setattr("api.media.wopi_bases._STABLE_TIMES_MAX", 8)
     for i in range(20):
         wopi._set_lock(f"id-{i}", f"L{i}")
     assert len(wopi._wopi_locks) == 8 and "id-19" in wopi._wopi_locks and "id-0" not in wopi._wopi_locks
@@ -2070,9 +966,8 @@ def test_a_file_on_the_sessions_machine_is_edited_only_by_its_person():
 
 def _judged_for_real(monkeypatch):
     """The real person check and the real judgement of their document."""
-    from api.media import wopi
-    monkeypatch.setattr(wopi, "_person_holds_now", _REAL_PERSON_HOLDS["fn"])
-    monkeypatch.setattr(wopi, "_standing_now", _REAL_STANDING["fn"])
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _REAL_PERSON_HOLDS["fn"])
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _REAL_STANDING["fn"])
 
 
 def _member(role, email="pat@t.com"):
@@ -2195,7 +1090,7 @@ def test_the_answer_is_kept_seconds_and_dropped_at_the_events(temp_db, tmp_path,
         reads.append(key)
         return _REAL_STANDING["fn"](*key)
 
-    monkeypatch.setattr(wopi, "_standing_now", _counted)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _counted)
     sub = _member("editor")
     claims = {"user_sub": sub, "agent": "test-agent", "file_path": "test-agent/workspace/x.docx",
               "permissions": "edit"}
@@ -2230,7 +1125,7 @@ def test_the_answer_is_kept_seconds_and_dropped_at_the_events(temp_db, tmp_path,
     def _down(*key):
         raise psycopg.OperationalError("store down")
 
-    monkeypatch.setattr(wopi, "_standing_now", _down)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _down)
     wopi.forget_agent("test-agent")
     assert _now() is None and _now() is None
     assert not wopi._documents.answers
@@ -2239,7 +1134,7 @@ def test_the_answer_is_kept_seconds_and_dropped_at_the_events(temp_db, tmp_path,
 def test_a_principal_that_is_no_person_keeps_what_its_token_says(temp_db, tmp_path, monkeypatch):
     from api.media import wopi
     _wopi_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_standing_now", _REAL_STANDING["fn"])
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _REAL_STANDING["fn"])
 
     def standing(sub):
         return asyncio.run(wopi.document_standing({
@@ -2369,7 +1264,7 @@ def test_a_sub_spelled_like_no_person_is_a_person_once_a_users_row_bears_it(temp
     from api.media import wopi
     from storage import database as task_store
     _wopi_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_standing_now", _REAL_STANDING["fn"])
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _REAL_STANDING["fn"])
     task_store.upsert_user("session:x", "sx@t.com", "Sx", "member")
     claims = {"user_sub": "session:x", "agent": "test-agent",
               "file_path": "test-agent/workspace/x.docx", "permissions": "edit"}
@@ -2383,7 +1278,7 @@ def test_a_kept_answer_is_per_chat_claim(temp_db, tmp_path, monkeypatch):
     from api.media import wopi
     from storage import database as task_store
     _wopi_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_standing_now", _REAL_STANDING["fn"])
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _REAL_STANDING["fn"])
     sub = _member("editor")
     task_store.create_chat("pool", "agent::test-agent", "test-agent")
     path = "test-agent/users/bob/workspace/x.docx"
@@ -2395,15 +1290,222 @@ def test_a_kept_answer_is_per_chat_claim(temp_db, tmp_path, monkeypatch):
 def test_a_store_that_cannot_be_read_refuses_every_editor_request(temp_db, tmp_path, monkeypatch):
     """What the person may do now could not be read: the routes refuse, and
     nothing is written."""
-    from api.media import wopi
     client, target, file_id, token, pw, _bc = _save_rig(monkeypatch, tmp_path)
 
     def _down(*key):
         raise psycopg.OperationalError("store down")
 
-    monkeypatch.setattr(wopi, "_standing_now", _down)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _down)
     assert client.get(f"/wopi/files/{file_id}?access_token={token}").status_code == 401
     assert client.get(f"/wopi/files/{file_id}/contents?access_token={token}").status_code == 401
     assert _save(client, file_id, token, b"x").status_code == 401
     pw.assert_not_awaited()
     assert target.read_bytes() == b"agent bytes"
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/documents/wopi-renew — a new pass for the document a frame holds
+# ---------------------------------------------------------------------------
+
+
+def _renew(app, token):
+    return signed_client(app).post("/v1/documents/wopi-renew", json={"access_token": token})
+
+
+def _pass(**over):
+    from api.media import wopi
+    args = {"file_path": "test-agent/workspace/x.docx", "user_sub": "bob-sub", "user_name": "Bob",
+            "permissions": "edit", "agent": "test-agent", "display_name": "x.docx", "chat_id": "chat-1",
+            "generation": 7, **over}
+    token, _ = wopi.create_wopi_token(args.pop("file_path"), args.pop("user_sub"), args.pop("user_name"),
+                                      args.pop("permissions"), args.pop("agent"), **args)
+    return token
+
+
+@pytest.mark.parametrize("held, may, answer", [
+    ("edit", "edit", ("edit", 200)),
+    ("edit", "view", (None, 403)),
+    ("edit", "", (None, 403)),
+    ("view", "edit", ("view", 200)),
+    ("view", "view", ("view", 200)),
+])
+def test_a_renewal_is_judged_by_the_pass_s_own_rule(held, may, answer, tmp_path, monkeypatch):
+    """A renewal asks what every WOPI call of its pass asks, and never grants
+    more than the pass held. Its pass opens the same document."""
+    from api.media import wopi
+    app = _make_url_app(monkeypatch, tmp_path, role="editor", username="bob")
+    asked = []
+
+    def _standing(sub, agent, path, chat):
+        asked.append((sub, agent, path, chat))
+        return may
+
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _standing)
+    monkeypatch.setattr(wopi, "live_document", lambda *a: pytest.fail("a renewal reads no preview row"))
+    resp = _renew(app, _pass(permissions=held))
+    assert (resp.json().get("permissions"), resp.status_code) == answer
+    assert asked == [("bob-sub", "test-agent", "test-agent/workspace/x.docx", "chat-1")]
+    if resp.status_code == 200:
+        claims = wopi.validate_wopi_token(resp.json()["access_token"])
+        assert (claims["file_path"], claims["generation"], claims["chat_id"], claims["display_name"],
+                claims["permissions"], claims["user_sub"]) == (
+            "test-agent/workspace/x.docx", 7, "chat-1", "x.docx", held, "bob-sub")
+        assert resp.json()["access_token_ttl"] == claims["exp"] * 1000
+
+
+def test_a_document_over_one_save_opens_to_read_only(temp_db, tmp_path, monkeypatch):
+    """Each save sends the whole document: the mints and the trade of a push's
+    pass open one larger than one save may carry to read only, with the bound
+    the pane names, a push's pass the size already lowered too. A pass that
+    names a sign-in keeps its word at a renewal and names the bound. One of
+    exactly the bound still opens to edit."""
+    import config
+    from api.media import wopi
+    from storage import database as db
+    _seed_file(tmp_path, "workspace/big.docx", b"x" * 4096)
+    _seed_file(tmp_path, "workspace/fits.docx", b"x" * 1024)
+    app = _make_url_app(monkeypatch, tmp_path, role="manager", username="bob")
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024)
+    big = _ask_url(app, "workspace/big.docx").json()
+    assert (big["permissions"], big["read_only_over"]) == ("view", 1024)
+    assert wopi.validate_wopi_token(big["access_token"])["permissions"] == "view"
+    fits = _ask_url(app, "workspace/fits.docx").json()
+    assert fits["permissions"] == "edit" and "read_only_over" not in fits
+
+    monkeypatch.setattr("api.media.wopi_access._standing_now", lambda *a: "edit")
+    renewed = _renew(app, _pass(file_path="test-agent/workspace/big.docx")).json()
+    assert (renewed["permissions"], renewed["read_only_over"]) == ("view", 1024)
+    traded = _renew(app, _pass(file_path="test-agent/workspace/big.docx", permissions="view")).json()
+    assert (traded["permissions"], traded["read_only_over"]) == ("view", 1024)
+    signed = _renew(app, _pass(file_path="test-agent/workspace/big.docx", sign_in=("sign-in-b", 1))).json()
+    assert (signed["permissions"], signed["read_only_over"]) == ("edit", 1024)
+    assert _renew(app, _pass(file_path="test-agent/workspace/fits.docx")).json()["permissions"] == "edit"
+    fits_view = _renew(app, _pass(file_path="test-agent/workspace/fits.docx", permissions="view")).json()
+    assert (fits_view["permissions"], fits_view.get("read_only_over")) == ("view", None)
+
+    client = _chat_mint_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024)
+    monkeypatch.setattr(db, "get_preview_event_by_file", lambda cid, fid: {"id": 1})
+    for name, answer in (("big.docx", ("view", 1024)), ("fits.docx", ("edit", None))):
+        fid = _encode_file_id(f"test-agent/workspace/{name}")
+        j = client.get(f"/v1/documents/preview-wopi-url?chat_id=c1&file_id={fid}").json()
+        assert (j["permissions"], j.get("read_only_over")) == answer, name
+
+
+@pytest.mark.parametrize("why", ["another person's pass", "ended a day ago", "not a pass", "no sign-in",
+                                 "no document generation"])
+def test_a_renewal_is_refused_to_anyone_else(why, tmp_path, monkeypatch):
+    from api.media import wopi, wopi_access
+    from auth import tokens
+    app = _make_url_app(monkeypatch, tmp_path, role="editor", username="bob")
+    if why == "ended a day ago":
+        monkeypatch.setattr(wopi_access, "_WOPI_TOKEN_TTL", -25 * 3600)
+    token = _pass(user_sub="alice-sub") if why == "another person's pass" else _pass()
+    if why == "not a pass":
+        token = "forged"
+    if why == "no document generation":
+        claims = wopi.validate_wopi_token(token)
+        del claims["generation"]
+        token = tokens.mint(tokens.WOPI, claims)
+    if why == "no sign-in":
+        from auth.providers import get_current_user
+        app.dependency_overrides.pop(get_current_user)
+    resp = _renew(app, token)
+    assert resp.status_code == (401 if why == "no sign-in" else 403)
+
+
+def test_a_renewed_pass_names_the_sign_in_that_asked(temp_db, tmp_path, monkeypatch):
+    """A renewed pass, the trade of a pushed one included, names the sign-in
+    of the page that asked: a sign-out of that device ends it at its next
+    call."""
+    from api.media import wopi
+    from auth import session_revocation
+    from storage import database as task_store
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _REAL_PERSON_HOLDS["fn"])
+    task_store.upsert_user("user-bob-sub", "bob@t.com", "Bob", "member")
+    client, _target, _file_id, _token, _pw, _bc = _save_rig(monkeypatch, tmp_path)
+    now = int(time.time())
+    app = _make_url_app(monkeypatch, tmp_path, role="editor", username="bob", sub="user-bob-sub",
+                        sign_in=("sign-in-b", now))
+    resp = _renew(app, _pass(user_sub="user-bob-sub"))
+    assert resp.status_code == 200
+    renewed = resp.json()["access_token"]
+    claims = wopi.validate_wopi_token(renewed)
+    assert (claims["sid"], claims["sid_iat"]) == ("sign-in-b", now)
+    info = f"/wopi/files/{wopi.encode_wopi_id('test-agent/workspace/x.docx', 7)}?access_token={renewed}"
+    assert client.get(info).status_code == 200
+    try:
+        session_revocation.revoke({"jti": "sign-in-b", "exp": now + 3600}, lifetime_s=3600)
+        wopi.forget_person("user-bob-sub")
+        assert client.get(info).status_code == 401
+    finally:
+        session_revocation.reset_for_tests()
+
+
+def test_a_pass_that_ended_an_hour_ago_is_renewed(tmp_path, monkeypatch):
+    from api.media import wopi_access
+    app = _make_url_app(monkeypatch, tmp_path, role="editor", username="bob")
+    monkeypatch.setattr(wopi_access, "_WOPI_TOKEN_TTL", -3600)
+    old = _pass()
+    monkeypatch.setattr(wopi_access, "_WOPI_TOKEN_TTL", 14400)
+    assert _renew(app, old).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# A pass names the sign-in it came from
+# ---------------------------------------------------------------------------
+
+
+def test_a_signed_out_device_saves_nothing(temp_db, tmp_path, monkeypatch):
+    """A sign-out of one device ends the passes minted from that sign-in at
+    once; a pass of the person's other sign-in still works, and a pass that
+    names no sign-in follows the person, as before."""
+    from api.media import wopi
+    from auth import session_revocation
+    from storage import database as task_store
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _REAL_PERSON_HOLDS["fn"])
+    task_store.upsert_user("user-bob-sub", "bob@t.com", "Bob", "member")
+    client, _target, file_id, _token, _pw, _bc = _save_rig(monkeypatch, tmp_path)
+    rel = "test-agent/workspace/x.docx"
+    now = int(time.time())
+
+    def _mint(sign_in):
+        return wopi.create_wopi_token(rel, "user-bob-sub", "Bob", "edit", "test-agent", sign_in=sign_in)[0]
+
+    this, other, plain = _mint(("sign-in-this", now)), _mint(("sign-in-other", now)), _mint(None)
+    assert wopi.validate_wopi_token(this)["sid"] == "sign-in-this"
+    assert "sid" not in wopi.validate_wopi_token(plain)
+
+    def _status(token):
+        return client.get(f"/wopi/files/{file_id}?access_token={token}").status_code
+
+    assert [_status(t) for t in (this, other, plain)] == [200, 200, 200]
+    try:
+        session_revocation.revoke({"jti": "sign-in-this", "exp": now + 3600}, lifetime_s=3600)
+        wopi.forget_person("user-bob-sub")
+        assert [_status(t) for t in (this, other, plain)] == [401, 200, 200]
+    finally:
+        session_revocation.reset_for_tests()
+
+
+def test_fresh_opens_a_new_document_only_for_changed_bytes(temp_db, tmp_path, monkeypatch):
+    """"Open the new version": a new document when the file's bytes are not the
+    ones its document was built from, the same one while they are."""
+    from api.media import wopi
+    app = _make_url_app(monkeypatch, tmp_path, role="editor", username="bob")
+    target = _seed_file(tmp_path, "workspace/report.docx", b"first")
+
+    def _generation(**extra):
+        resp = signed_client(app).post("/v1/documents/wopi-url", json={
+            "file_path": "workspace/report.docx", "agent": "test-agent", "edit": True, **extra})
+        assert resp.status_code == 200, resp.text
+        return wopi.validate_wopi_token(resp.json()["access_token"])["generation"]
+
+    first = _generation(fresh=True)
+    assert first > 0
+    assert _generation(fresh=True) == first == _generation()
+    target.write_bytes(b"second")
+    assert _generation() == first
+    second = _generation(fresh=True)
+    assert second > first
+    assert _generation() == second

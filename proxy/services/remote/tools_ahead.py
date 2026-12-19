@@ -178,9 +178,9 @@ async def _fire(machine_id: str) -> None:
 
 def takes_updates(row: dict) -> bool:
     """Whether a machine gets a tool's new version ahead, not only a tool it
-    lacks: every machine does (the operator, 2026-11-11). Every run reads
-    this rule, so narrowing updates to compute machines on another host is
-    this one line: ``return placement.machine_is_compute(row)``."""
+    lacks: every machine does. Every run reads this rule, so narrowing
+    updates to compute machines on another host is this one line: ``return
+    placement.machine_is_compute(row)``."""
     return True
 
 

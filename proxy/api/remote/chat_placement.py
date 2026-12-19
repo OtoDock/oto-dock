@@ -52,7 +52,8 @@ def asker_of(user: UserContext, agent: str) -> chat_move.Asker:
     """Who asks for a chat's place or reload: the principal at its role on
     ``agent`` (a session's cap included; a cookie's rows are read fresh)."""
     role = user.acting_role(agent)
-    return chat_move.Asker(sub=user.sub or "", role=role, platform_admin=roles.is_admin(role))
+    return chat_move.Asker(sub=user.sub or "", role=role, platform_admin=roles.is_admin(role),
+                           cap=user.role_cap or "")
 
 
 @router.get("/v1/chats/{chat_id}/targets")
@@ -70,7 +71,7 @@ async def move_chat_route(chat_id: str, body: dict,
                           user: UserContext | None = Depends(get_current_user)):
     u = _require_user(user)
     if u.is_session or u.is_service:
-        raise HTTPException(403, "An agent moves its chat with its move_chat tool.")
+        raise HTTPException(403, "An agent moves its own chat with its move_chat tool.")
     chat = await _chat_for(u, chat_id)
     target = str(body.get("target") or "")
     expect_from = body.get("from")

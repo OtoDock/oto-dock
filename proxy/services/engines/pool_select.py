@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 # right after everyone's reset all accounts tie at ~0 and the pool spreads by
 # real recent burn — and the 7-day window breaks ties so weekly caps are still
 # respected. A single long window remembers last week and keeps routing away
-# from an account whose real headroom already reset (live-observed).
+# from an account whose real headroom already reset.
 _CONSUMPTION_WINDOW_HOURS = 5
 
 

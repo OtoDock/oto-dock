@@ -1,14 +1,14 @@
 """Log records leave the event loop through a bounded queue; one thread
 writes stderr and the rotating file.
 
-Why: at the 2026-09-05 internal boot the loop thread stalled 8.9 s inside
-``RotatingFileHandler.emit → stream.flush()`` while a deploy-time ``docker
-prune`` hit the same disk — the same class as the 2026-09-03 outage
-(synchronous Postgres commits on the loop), just a different writer. So
-every handler that touches a file descriptor lives behind the queue: the
-file, stderr (journald's stream socket and docker's log pipe both back onto
-the disk), and uvicorn's own loggers (``app.py`` passes ``log_config=None``
-so they propagate here instead of installing their own synchronous stream
+Why: a loop thread can stall for seconds (8.9 s measured) inside
+``RotatingFileHandler.emit → stream.flush()`` while something else, a
+``docker prune`` say, hits the same disk: the same class as a synchronous
+Postgres commit on the loop, just a different writer. So every handler that
+touches a file descriptor lives behind the queue: the file, stderr
+(journald's stream socket and docker's log pipe both back onto the disk),
+and uvicorn's own loggers (``app.py`` passes ``log_config=None`` so they
+propagate here instead of installing their own synchronous stream
 handlers).
 
 Drop, never block: a full queue means the writer is waiting on the disk, so

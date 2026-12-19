@@ -12,6 +12,8 @@
    "bytes": "platform bytes",
    "marks": {
     "sat-one-0|flow-agent|workspace/ahead.txt": {
+     "failed": false,
+     "failed_at": 0.0,
      "in_flight_until": 60.0,
      "machine": {
       "exists": true,
@@ -19,9 +21,11 @@
       "size": 3
      },
      "mtime_ns": 500,
+     "person": "",
      "retry_at": 0.0,
      "size": 14,
-     "stale": false
+     "stale": false,
+     "tries": 0
     }
    },
    "path": "<agents>/flow-agent/workspace/ahead.txt",
@@ -33,6 +37,8 @@
    "bytes": "platform bytes",
    "marks": {
     "sat-one-0|flow-agent|workspace/ahead.txt": {
+     "failed": false,
+     "failed_at": 0.0,
      "in_flight_until": 0.0,
      "machine": {
       "exists": true,
@@ -40,9 +46,11 @@
       "size": 3
      },
      "mtime_ns": 500,
+     "person": "",
      "retry_at": 30.0,
      "size": 14,
-     "stale": false
+     "stale": false,
+     "tries": 0
     }
    },
    "path": "<agents>/flow-agent/workspace/ahead.txt",
@@ -62,12 +70,14 @@
      "body": "platform bytes",
      "command_id": "<id>",
      "expect": {
+      "hashes": [],
       "mtime_ns": 33,
       "size": 3
      },
      "hash": "sha256:1f93f99bcc53f8c66af69cf4320ebddca31aaa73f8ae02b5e094636a84de6dc6",
      "path": "workspace/ahead.txt",
      "path_kind": "agent_tree",
+     "transfer": "<word>",
      "type": "file_push"
     }
    ]
@@ -76,6 +86,8 @@
    "bytes": "platform bytes",
    "marks": {
     "sat-one-0|flow-agent|workspace/ahead.txt": {
+     "failed": false,
+     "failed_at": 0.0,
      "in_flight_until": 0.0,
      "machine": {
       "exists": true,
@@ -83,9 +95,11 @@
       "size": 3
      },
      "mtime_ns": 500,
+     "person": "",
      "retry_at": 30.0,
      "size": 14,
-     "stale": false
+     "stale": false,
+     "tries": 0
     }
    },
    "path": "<agents>/flow-agent/workspace/ahead.txt",
@@ -125,12 +139,16 @@
      "body": "platform bytes",
      "command_id": "<id>",
      "expect": {
+      "hashes": [
+       "sha256:1f93f99bcc53f8c66af69cf4320ebddca31aaa73f8ae02b5e094636a84de6dc6"
+      ],
       "mtime_ns": 33,
       "size": 3
      },
      "hash": "sha256:1f93f99bcc53f8c66af69cf4320ebddca31aaa73f8ae02b5e094636a84de6dc6",
      "path": "workspace/ahead.txt",
      "path_kind": "agent_tree",
+     "transfer": "<word>",
      "type": "file_push"
     }
    ]
@@ -179,12 +197,16 @@
      "body": "platform bytes",
      "command_id": "<id>",
      "expect": {
+      "hashes": [
+       "sha256:1f93f99bcc53f8c66af69cf4320ebddca31aaa73f8ae02b5e094636a84de6dc6"
+      ],
       "mtime_ns": 7000000000,
       "size": 14
      },
      "hash": "sha256:1f93f99bcc53f8c66af69cf4320ebddca31aaa73f8ae02b5e094636a84de6dc6",
      "path": "workspace/ahead.txt",
      "path_kind": "agent_tree",
+     "transfer": "<word>",
      "type": "file_push"
     }
    ]
@@ -231,6 +253,7 @@
      "agent_slug": "flow-agent",
      "path": "workspace/ahead.txt",
      "path_kind": "agent_tree",
+     "read": true,
      "request_id": "<id>",
      "type": "file_pull"
     }

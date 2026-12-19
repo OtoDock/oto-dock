@@ -48,6 +48,7 @@ class FakePty:
 
 def _mk(chat_id="chat-1", *, user_sub=OWNER, ready=True):
     s = I.InteractiveSession(
+        target="m-stand-in",
         session_id="sid-1", chat_id=chat_id, agent_name="a",
         user_sub=user_sub, role="manager", username="alice",
     )
@@ -112,14 +113,14 @@ async def test_a_chat_surface_lanes_terminal_is_driven_by_its_person(monkeypatch
     the lane, which they drive."""
     from core.session import session_state
     lane_row = {"user_sub": OWNER, "origin": "delegated"}
-    s = I.InteractiveSession(session_id="sid-lane", chat_id="5d1f7a3e-lane", agent_name="a",
+    s = I.InteractiveSession(target="m-stand-in", session_id="sid-lane", chat_id="5d1f7a3e-lane", agent_name="a",
                              user_sub=OWNER, role="manager", username="alice", chat_row=lane_row)
     s.pty, s._ready = FakePty(), True
     monkeypatch.setitem(session_state._session_modes, "sid-lane", "auto")
     assert s.may_drive(OWNER) is True
     assert s.deliver_dashboard_input(b"steer\r", sender_sub=OWNER) is True
     assert s.may_drive(OTHER) is False          # another person: the take-over
-    taken = I.InteractiveSession(session_id="sid-lane-2", chat_id="5d1f7a3e-lane", agent_name="a",
+    taken = I.InteractiveSession(target="m-stand-in", session_id="sid-lane-2", chat_id="5d1f7a3e-lane", agent_name="a",
                                  user_sub=OTHER, role="manager", username="bob", chat_row=lane_row)
     monkeypatch.setitem(session_state._session_modes, "sid-lane-2", "auto")
     assert taken.may_drive(OTHER) is True
@@ -142,7 +143,7 @@ async def test_task_chats_are_exempt():
     is role-based on purpose, so delegate lanes stay steerable by whoever holds
     the role). An ownership gate on top would break live lane steering. A
     meeting never runs an interactive session, so there is no meeting row here
-    (core-seams phase 4 dropped the dead ``meeting-`` exemption)."""
+    (there is no ``meeting-`` exemption)."""
     s = _mk("task-run-42")
     assert s.may_drive(OTHER) is True
     assert s.deliver_dashboard_input(b"steer\r", sender_sub=OTHER) is True

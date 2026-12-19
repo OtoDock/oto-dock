@@ -20,9 +20,10 @@ import pytest
 import pytest_asyncio
 
 import config
-from core import concurrency as C, concurrency_scan, placement
+from core import concurrency as C, concurrency_box, concurrency_scan, placement
 from core.remote import satellite_connection
 from core.session import interactive_session, session_manager, session_state
+from tests._session_state import set_state
 
 MACHINE = "c-1"
 GIB = 1 << 30
@@ -284,11 +285,23 @@ async def test_the_host_budget_and_the_count_cap_count_both_boxes(box, monkeypat
     assert not C._gate1(200, is_task=False, box=MACHINE)
 
 
+class _Holds:
+    """What the eviction asks the layer that holds its sessions."""
+
+    _sessions: dict
+
+    def owns_session(self, sid):
+        return sid in self._sessions
+
+    def record_of(self, sid):
+        return self._sessions.get(sid)
+
+
 @pytest.mark.asyncio
 async def test_a_compute_victim_is_closed_through_the_remote_layer(box, monkeypatch):
     closed: list[str] = []
 
-    class _Remote:
+    class _Remote(_Holds):
         _sessions = {"idle-c": SimpleNamespace(alive=True, files_synced=False, compute=True, machine_id=MACHINE,
                                                last_activity=time.monotonic() - 3600,
                                                turn_active=False, user_sub="")}
@@ -302,7 +315,7 @@ async def test_a_compute_victim_is_closed_through_the_remote_layer(box, monkeypa
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     monkeypatch.setattr(session_manager, "live_session",
                         lambda sid: SimpleNamespace(grace=_Remote().is_session_grace_held(sid)))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set())
+    monkeypatch.setattr(interactive_session, "live_session_ids", set)
     monkeypatch.setattr(session_state, "get_hook_activity", lambda _sid: float("-inf"))
     assert await C.acquire("idle-c", "chat", target=MACHINE)
     C._session_added_at["idle-c"] -= 3600
@@ -312,15 +325,14 @@ async def test_a_compute_victim_is_closed_through_the_remote_layer(box, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_a_victim_whose_engine_holds_no_session_gives_back_what_it_owns(box, monkeypatch):
-    """A victim whose engine has no holder in the proxy has no layer to
-    close it on: the slot and the seat are given back without one."""
-    given: list[str] = []
-    monkeypatch.setattr(session_manager, "holding_engines", dict)
-    monkeypatch.setattr(session_manager, "release_unheld", given.append)
+@pytest.mark.parametrize("source", ["direct", "remote", "interactive"])
+async def test_an_id_with_a_slot_and_no_record_is_no_victim(box, monkeypatch, source):
+    """Its start is in flight, or its session is gone: the slot is the
+    start's, or the reconciler's to free."""
+    monkeypatch.setattr(session_manager, "_remote_layer", None)
     assert await C.acquire("gone", "chat", target=MACHINE)
-    assert await C._evict_one("gone", "direct")
-    assert given == ["gone"] and "gone" not in C._sessions
+    assert not await C._evict_one("gone", source)
+    assert "gone" in C._sessions
 
 
 @pytest.mark.asyncio
@@ -335,7 +347,7 @@ async def test_an_eviction_on_compute_counts_before_the_next_report(box, monkeyp
                                             last_activity=old, turn_active=False, user_sub="")
                for i in range(3)}
 
-    class _Remote:
+    class _Remote(_Holds):
         _sessions = records
 
         def is_session_grace_held(self, _sid):
@@ -347,7 +359,7 @@ async def test_an_eviction_on_compute_counts_before_the_next_report(box, monkeyp
 
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     monkeypatch.setattr(session_manager, "live_session", lambda sid: SimpleNamespace(grace=False))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set())
+    monkeypatch.setattr(interactive_session, "live_session_ids", set)
     monkeypatch.setattr(session_state, "get_hook_activity", lambda _sid: float("-inf"))
     for sid in records:
         assert await C.acquire(sid, "chat", target=MACHINE)
@@ -367,9 +379,12 @@ async def test_an_evicted_young_session_is_credited_only_what_the_report_does_no
     """A session admitted inside the grow-in window was debited only the share
     not yet in the machine's free memory; its eviction credits that share
     alone, never the whole estimate on top of the debit it also drops."""
-    async def _close(_sid):
-        return None
-    monkeypatch.setattr(session_manager, "_remote_layer", SimpleNamespace(close_session=_close))
+    class _Remote(_Holds):
+        _sessions = {"young": SimpleNamespace(), "old": SimpleNamespace()}
+
+        async def close_session(self, _sid):
+            return None
+    monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     for sid, age in (("young", 45.0), ("old", 3600.0)):
         C._add(sid, "chat", 1000, box=MACHINE)
         C._session_added_at[sid] = time.monotonic() - age
@@ -380,7 +395,7 @@ async def test_an_evicted_young_session_is_credited_only_what_the_report_does_no
 
 @pytest.mark.asyncio
 async def test_a_turn_on_compute_and_a_record_in_its_grace_are_spared(box, monkeypatch):
-    class _Remote:
+    class _Remote(_Holds):
         _sessions = {
             "busy": SimpleNamespace(alive=True, files_synced=False, compute=True, machine_id=MACHINE,
                                     last_activity=time.monotonic() - 3600, turn_active=True),
@@ -394,7 +409,7 @@ async def test_a_turn_on_compute_and_a_record_in_its_grace_are_spared(box, monke
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     monkeypatch.setattr(session_manager, "live_session",
                         lambda sid: SimpleNamespace(grace=_Remote().is_session_grace_held(sid)))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set())
+    monkeypatch.setattr(interactive_session, "live_session_ids", set)
     monkeypatch.setattr(session_state, "get_hook_activity", lambda _sid: float("-inf"))
     # Both are live (the reconciler keeps their slots); neither is a victim.
     assert [sid for sid, *_rest in concurrency_scan.compute_sessions()] == ["busy", "graced"]
@@ -407,9 +422,48 @@ async def test_a_turn_on_compute_and_a_record_in_its_grace_are_spared(box, monke
     assert scan.victim is None
 
 
+def _a_terminal_on_compute(monkeypatch, sid: str, **state) -> None:
+    """A terminal the compute machine runs for the platform (found by its
+    placement, as ``compute_sessions`` finds it), silent for an hour, with
+    a slot on the machine's box."""
+    pty = SimpleNamespace(last_activity=time.monotonic() - 3600, turn_open=False, question_parked=False,
+                          _background_reported=False)
+    for name, value in state.items():
+        setattr(pty, name, value)
+    monkeypatch.setattr(interactive_session, "live_session_ids", lambda: {sid})
+    monkeypatch.setattr(interactive_session, "get", lambda s: pty if s == sid else None)
+    monkeypatch.setattr(concurrency_scan, "placed_on_compute", lambda s: MACHINE if s == sid else "")
+    monkeypatch.setattr(session_state, "get_hook_activity", lambda _sid: float("-inf"))
+    C._add(sid, "chat", 1000, box=MACHINE)
+    C._session_added_at[sid] -= 3600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", ["turn_open", "question_parked"])
+async def test_a_terminal_on_compute_in_a_live_turn_is_spared_inside_the_leash(box, monkeypatch, live):
+    """Inside the turn leash the evictor spares a terminal on the compute
+    machine whose turn is open or whose question waits on its person. Past
+    the leash it is a candidate again."""
+    _a_terminal_on_compute(monkeypatch, "pty-1", **{live: True})
+    scan = await concurrency_scan._oldest_evictable_local(0, turn_leash_s=10 ** 9)
+    assert scan.victim is None and scan.spared_live == 1
+    scan = await concurrency_scan._oldest_evictable_local(0, turn_leash_s=1800)
+    assert scan.victim is not None and scan.victim[0] == "pty-1" and scan.spared_live == 0
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_on_compute_its_report_holds_is_still_a_candidate(box, monkeypatch):
+    """The reaper reads a terminal's Stop report and the evictor does not: a
+    stale report never holds capacity on the compute machine's box."""
+    _a_terminal_on_compute(monkeypatch, "pty-1", _background_reported=True)
+    scan = await concurrency_scan._oldest_evictable_local(0, pending_leash_s=10 ** 9, turn_leash_s=10 ** 9)
+    assert scan.victim is not None and scan.victim[0] == "pty-1"
+    assert scan.spared_background == 0 and scan.spared_live == 0
+
+
 @pytest.mark.asyncio
 async def test_the_reconciler_gives_a_kept_compute_session_a_slot_and_frees_an_orphan(box, monkeypatch):
-    class _Remote:
+    class _Remote(_Holds):
         _sessions = {
             "kept": SimpleNamespace(alive=True, files_synced=False, compute=True, machine_id=MACHINE),
             "run": SimpleNamespace(alive=True, files_synced=False, compute=True, machine_id=MACHINE),
@@ -422,7 +476,7 @@ async def test_the_reconciler_gives_a_kept_compute_session_a_slot_and_frees_an_o
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     monkeypatch.setattr(session_manager, "live_session",
                         lambda sid: SimpleNamespace(grace=_Remote().is_session_grace_held(sid)))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set())
+    monkeypatch.setattr(interactive_session, "live_session_ids", set)
     monkeypatch.setattr(session_state, "get_session_client_type",
                         lambda sid: "task" if sid == "run" else "dashboard")
     monkeypatch.setattr(session_manager, "holding_engines", lambda: {})
@@ -440,12 +494,12 @@ async def test_the_reconciler_gives_a_kept_compute_session_a_slot_and_frees_an_o
 async def test_a_session_in_its_machines_grace_keeps_its_slot_at_the_reconcile(box, monkeypatch):
     """Grace-held records are spared by eviction alone: the reconciler's live
     set still counts them, so the slot is there when the machine returns."""
-    class _Remote:
+    class _Remote(_Holds):
         _sessions = {"graced": SimpleNamespace(alive=True, files_synced=False, compute=True, machine_id=MACHINE)}
 
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
     monkeypatch.setattr(session_manager, "live_session", lambda sid: SimpleNamespace(grace=True))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set())
+    monkeypatch.setattr(interactive_session, "live_session_ids", set)
     monkeypatch.setattr(session_state, "get_session_client_type", lambda sid: "dashboard")
     monkeypatch.setattr(session_manager, "holding_engines", lambda: {})
     C._add("graced", "chat", 1000, box=MACHINE)
@@ -457,11 +511,11 @@ async def test_a_session_in_its_machines_grace_keeps_its_slot_at_the_reconcile(b
 @pytest.mark.asyncio
 async def test_a_wake_on_compute_reserves_on_the_box(box, monkeypatch):
     monkeypatch.setattr(session_state, "is_starting", lambda _sid: False)
-    monkeypatch.setattr(session_state, "session_is_held", lambda _sid: False)
+    set_state(monkeypatch, "session_is_held", lambda _sid: False)
     state = await C.reserve_background("w-1", target=MACHINE, execution_path="claude-code-cli",
                                        timeout_s=1, superseded=lambda: False)
     assert state == "reserved" and C._session_box["w-1"] == MACHINE
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: sid == "w-2")
+    set_state(monkeypatch, "session_is_held", lambda sid: sid == "w-2")
     assert await C.reserve_background("w-2", target=MACHINE, timeout_s=1,
                                       superseded=lambda: False) == "superseded"
     assert await C.reserve_background("w-3", target="m-paired", timeout_s=1,
@@ -555,7 +609,7 @@ async def test_a_session_a_compute_machine_holds_keeps_its_slot_under_that_word(
     """A caller with no compute placement in hand asks with the word, and a
     session the machine already runs answers for itself: its box, idempotent."""
     monkeypatch.setattr(concurrency_scan, "placed_on_compute", lambda sid: MACHINE if sid == "live" else "")
-    monkeypatch.setattr(C, "placed_on_compute", lambda sid: MACHINE if sid == "live" else "", raising=False)
+    monkeypatch.setattr(concurrency_box, "placed_on_compute", lambda sid: MACHINE if sid == "live" else "")
     assert await C.acquire_chat_slot("live", target=MACHINE)
     assert await C.acquire_chat_slot("live", target=NOWHERE)
     assert C._session_box["live"] == MACHINE and len(C._sessions) == 1
@@ -619,7 +673,7 @@ async def test_a_parked_task_stays_in_line_across_a_short_absence_of_its_machine
     gone = asyncio.ensure_future(C.acquire("t-2", "task", target=MACHINE, blocking=True))
     await asyncio.sleep(0.05)
     box.manager.connected = False
-    monkeypatch.setattr(C, "NO_COMPUTE_WAIT_S", 0.0)
+    monkeypatch.setattr(concurrency_box, "NO_COMPUTE_WAIT_S", 0.0)
     C._box_away_since.clear()
     async with C._cond:
         C._cond.notify_all()                         # first seen away
@@ -638,8 +692,9 @@ def test_a_sign_in_forgets_when_the_machine_went_away(monkeypatch):
     once, where it waits for the machine's return."""
     import time
 
-    monkeypatch.setattr(C, "_box_away_since", {MACHINE: time.monotonic() - 10 * C.NO_COMPUTE_WAIT_S,
-                                               "c-other": time.monotonic()})
+    away = {MACHINE: time.monotonic() - 10 * C.NO_COMPUTE_WAIT_S, "c-other": time.monotonic()}
+    monkeypatch.setattr(C, "_box_away_since", away)
+    monkeypatch.setattr(concurrency_box, "_box_away_since", away)
     notified: list = []
     monkeypatch.setattr(C, "_schedule_notify", lambda: notified.append(1))
     C.compute_signed_in(MACHINE)
@@ -647,3 +702,104 @@ def test_a_sign_in_forgets_when_the_machine_went_away(monkeypatch):
     assert notified == [1]
     C.compute_signed_in()
     assert "c-other" in C._box_away_since and notified == [1, 1]
+
+
+class _Stuck(_Holds):
+    """A layer whose close of a session raises and leaves it running."""
+
+    def __init__(self) -> None:
+        self._sessions = {"stuck": SimpleNamespace()}
+        self.closes = 0
+
+    async def close_session(self, _sid):
+        self.closes += 1
+        raise RuntimeError("the close did not happen")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_close_puts_the_reservation_back(box, monkeypatch):
+    """The session still runs, so it is counted again with its own terms, and
+    its box gets no credit for memory nothing gave back."""
+    monkeypatch.setattr(session_manager, "_remote_layer", _Stuck())
+    monkeypatch.setattr(C, "_live_local_sids", lambda: {"stuck"})
+    monkeypatch.setattr(concurrency_scan, "_unclosable", {})
+    monkeypatch.setattr(C, "_unclosable", concurrency_scan._unclosable)
+    C._add("stuck", "chat", 1000, owner="u1", box=MACHINE)
+    added = time.monotonic() - 3600
+    C._session_added_at["stuck"] = added
+    C._session_grown["stuck"] = {"tool": 65}
+    assert not await C._evict_one("stuck", "remote")
+    assert C._sessions["stuck"] == "chat" and C._session_est["stuck"] == 1000
+    assert C._session_owner["stuck"] == "u1" and C._session_box["stuck"] == MACHINE
+    assert C._session_added_at["stuck"] == added and C._session_grown["stuck"] == {"tool": 65}
+    assert not C._evicted_credit.get(MACHINE)
+
+
+
+@pytest.mark.asyncio
+async def test_a_failed_close_of_a_session_that_is_gone_puts_nothing_back(box, monkeypatch):
+    """The close raised but the session ended anyway: no slot comes back, the
+    credit is taken back all the same, and the id is marked."""
+    stuck = _Stuck()
+    stuck._sessions = {"gone": SimpleNamespace()}
+    monkeypatch.setattr(session_manager, "_remote_layer", stuck)
+    monkeypatch.setattr(C, "_live_local_sids", set)
+    monkeypatch.setattr(concurrency_scan, "_unclosable", {})
+    monkeypatch.setattr(C, "_unclosable", concurrency_scan._unclosable)
+    C._add("gone", "chat", 1000, owner="u1", box=MACHINE)
+    assert not await C._evict_one("gone", "remote")
+    assert "gone" not in C._sessions and "gone" not in C._session_est
+    assert not C._evicted_credit.get(MACHINE) and "gone" in concurrency_scan._unclosable
+
+
+@pytest.mark.asyncio
+async def test_a_failed_close_of_a_session_counted_meanwhile_keeps_that_count(box, monkeypatch):
+    """The reconciler counted the id again while its close ran: that count
+    stands, and nothing is added twice."""
+    class _Recounted(_Stuck):
+        async def close_session(self, sid):
+            C._add(sid, "chat", 850, box=MACHINE)
+            await super().close_session(sid)
+    recounted = _Recounted()
+    recounted._sessions = {"recounted": SimpleNamespace()}
+    monkeypatch.setattr(session_manager, "_remote_layer", recounted)
+    monkeypatch.setattr(C, "_live_local_sids", lambda: {"recounted"})
+    monkeypatch.setattr(concurrency_scan, "_unclosable", {})
+    monkeypatch.setattr(C, "_unclosable", concurrency_scan._unclosable)
+    C._add("recounted", "chat", 1000, owner="u1", box=MACHINE)
+    assert not await C._evict_one("recounted", "remote")
+    assert C._session_est["recounted"] == 850 and not C._evicted_credit.get(MACHINE)
+
+@pytest.mark.asyncio
+async def test_an_unclosable_session_is_not_evicted_again(box, monkeypatch):
+    stuck = _Stuck()
+    monkeypatch.setattr(session_manager, "_remote_layer", stuck)
+    monkeypatch.setattr(C, "_live_local_sids", lambda: {"stuck"})
+    monkeypatch.setattr(concurrency_scan, "_unclosable", {})
+    monkeypatch.setattr(C, "_unclosable", concurrency_scan._unclosable)
+    C._add("stuck", "chat", 1000, box=MACHINE)
+    assert not await C._evict_one("stuck", "remote")
+    assert not await C._evict_one("stuck", "remote")
+    assert stuck.closes == 1 and "stuck" in C._sessions
+
+
+@pytest.mark.asyncio
+async def test_a_release_during_the_claim_frees_nothing_twice(box, monkeypatch):
+    """The one await under the lock in an eviction is the pre-warm's claim: a
+    release that lands there leaves the sums right, read after it."""
+    from core.session import prewarm_session_registry
+
+    class _Remote(_Holds):
+        _sessions = {"warm": SimpleNamespace()}
+
+        async def close_session(self, _sid):
+            return None
+    monkeypatch.setattr(session_manager, "_remote_layer", _Remote())
+    C._add("warm", "chat", 1000)
+
+    async def claim(sid):
+        C.release(sid)
+        return True
+    monkeypatch.setattr(prewarm_session_registry, "claim", claim)
+    await C._evict_one("warm", "remote", is_prewarm=True)
+    assert C._reserved_mb == 0 and "warm" not in C._sessions

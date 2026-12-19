@@ -119,8 +119,8 @@ async def test_a_tools_function_follows_the_grant(external_session, picked_sessi
                                   "image_gen.imagegen", "image_genimagegen"])
 async def test_codexs_tools_are_refused_under_every_join_of_their_names(picked_session, tool):
     """Codex joins a namespace and a tool with a dot, a double underscore or
-    nothing (its hook drops the dot: the T1 walk saw ``collaborationspawn_agent``):
-    the floor refuses every join, with or without the engine's translation
+    nothing (its hook drops the dot: ``collaborationspawn_agent``): the floor
+    refuses every join, with or without the engine's translation
     in front of it, and the hook denies the call."""
     from api.hooks.permission import outside_floor
     from core.layers.codex import tool_names

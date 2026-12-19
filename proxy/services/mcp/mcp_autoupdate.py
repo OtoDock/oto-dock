@@ -20,6 +20,12 @@ window this applies every available **community-MCP** update:
     still busy after the overall timeout they are skipped this cycle (logged
     ``skipped_in_use``, retried next week — never a failure).
 
+Skill packages ride their own switch (``mcp_updater.SKILLS_SWITCH``) and their
+own last run (``SKILLS_LAST_RUN_KEY``), so they never wait for a compute
+machine: a version that changes nothing but its skills' text is taken; one
+that changes more, or makes a skill load in every chat, waits for an admin
+(recorded ``waits_for_admin``, the admins told once per package and version).
+
 Every per-MCP result is logged (``storage/mcp/mcp_autoupdate_store``) for the admin
 run-history card; admins get ONE notification only if something failed, plus
 one notice per new source change (``_record_source_change``). On T3
@@ -31,8 +37,8 @@ skipped entirely (logged + recorded ``held``). An install AHEAD of the catalog
 (detection ``reason: ahead``) is left alone without a marker: the job never
 moves an install backwards; the admin reverts one on purpose from the page.
 
-Scheduling: ``maybe_run_weekly`` is polled every 60s by app.py's registry sweep
-loop. It gates on a PERSISTED wall-clock last-run (not an in-memory monotonic
+Scheduling: ``maybe_run_weekly`` is polled every 60s by the boot's job
+``registry-sweep``. It gates on a PERSISTED wall-clock last-run (not an in-memory monotonic
 clock, which would re-fire on every restart) plus a weekday/hour window in the
 platform timezone, with a catch-up for installs that are down during the window.
 The actual run is launched as a background task so the long defer loop never
@@ -45,24 +51,24 @@ import asyncio
 import logging
 import time
 import uuid
-import zoneinfo
-from datetime import datetime, timezone
+from datetime import datetime
 
-import config
 from core.background import spawn
-from services.mcp import mcp_installer, mcp_manifest_types as _mt, mcp_updater
-from storage import database as task_store
+from services.community import catalog_trust
+from services.infra import weekly_window
+from services.mcp import (
+    mcp_installer,
+    mcp_manifest_types as _mt,
+    mcp_registry,
+    mcp_updater,
+)
 from storage.mcp import mcp_autoupdate_store as log_store
 
 logger = logging.getLogger("otodock.mcp-autoupdate")
 
 # Scheduling (module-level so tests can monkeypatch).
 LAST_RUN_KEY = "mcp_auto_update_last_run"
-WEEKLY_INTERVAL_S = 7 * 86400
-CATCHUP_AFTER_S = 8 * 86400        # if we missed the window, run at next tick
-RUN_WINDOW_WEEKDAY = 6             # Sunday (Mon=0 .. Sun=6)
-RUN_WINDOW_START_HOUR = 3          # 03:00 local
-RUN_WINDOW_END_HOUR = 5            # ..04:59 local (exclusive)
+SKILLS_LAST_RUN_KEY = "community_skills_auto_update_last_run"
 
 # Defer loop for in-use docker MCPs.
 DEFER_RECHECK_S = 300              # re-check busy MCPs every 5 min
@@ -84,51 +90,57 @@ _skipped_for_machine = False
 # ---------------------------------------------------------------------------
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return weekly_window.now_utc()
 
 
-def _last_run_at() -> datetime | None:
-    raw = task_store.get_platform_setting(LAST_RUN_KEY)
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw)
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return None
+def _set_last_run(dt: datetime, key: str = LAST_RUN_KEY) -> None:
+    weekly_window.set_last_run(key, dt)
 
 
-def _set_last_run(dt: datetime) -> None:
-    try:
-        task_store.set_platform_setting(LAST_RUN_KEY, dt.isoformat())
-    except Exception:
-        logger.exception("mcp autoupdate: failed to persist last-run")
+def _is_due(now_utc: datetime, key: str = LAST_RUN_KEY) -> tuple[bool, bool]:
+    return weekly_window.is_due(key, now_utc)
 
 
-def _in_window(now_utc: datetime) -> bool:
-    """True if `now` (in the platform timezone) is inside the weekly window."""
-    try:
-        local = now_utc.astimezone(zoneinfo.ZoneInfo(config.get_platform_timezone()))
-    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
-        local = now_utc
-    return (
-        local.weekday() == RUN_WINDOW_WEEKDAY
-        and RUN_WINDOW_START_HOUR <= local.hour < RUN_WINDOW_END_HOUR
-    )
+def last_run_at() -> str:
+    """The newest weekly run of either kind: the run the card's status line
+    reads the log's newest rows against. Blocking."""
+    runs = [weekly_window.last_run_at(key) for key in (LAST_RUN_KEY, SKILLS_LAST_RUN_KEY)]
+    newest = max((at for at in runs if at is not None), default=None)
+    return newest.isoformat() if newest else ""
 
 
-def _is_due(now_utc: datetime) -> tuple[bool, bool]:
-    """Return (due, overdue). `due` = a week has elapsed since the last run;
-    `overdue` = long enough that we should run outside the window (catch-up)."""
-    last = _last_run_at()
-    if last is None:
-        return True, True
-    elapsed = (now_utc - last).total_seconds()
-    return elapsed >= WEEKLY_INTERVAL_S, elapsed >= CATCHUP_AFTER_S
+#: How many lines of the update history the card lists.
+HISTORY_LINES = 100
+
+
+def history_lines(limit: int = HISTORY_LINES) -> list[dict]:
+    """The update history the card lists, newest first: what the automatic
+    updates changed, and why a version waits, for tools, skills, apps and
+    agents alike. A line written before the log knew kinds is a tool or a
+    skill, as its manifest says. Blocking."""
+    out = []
+    for row in log_store.recent_runs(limit, kinds=None):
+        if row["status"] == log_store.STATUS_NO_CHANGE:
+            continue
+        kind, label = row.get("kind") or "", row.get("label") or ""
+        if not kind:
+            manifest = mcp_registry.get_manifest(row["mcp_name"])
+            kind = log_store.KIND_SKILL if manifest is not None and manifest.category == "skill" \
+                else log_store.KIND_TOOL
+            label = label or (manifest.label if manifest is not None else "")
+        out.append({"ts": row["ts"], "kind": kind, "name": label or row["mcp_name"],
+                    "from_version": row["old_version"], "to_version": row["new_version"],
+                    "status": row["status"], "why": row["error"]})
+    return out
+
+
+def _kind_ready(now: datetime, key: str) -> bool:
+    due, overdue = _is_due(now, key)
+    return due and (overdue or weekly_window.in_window(now))
 
 
 async def maybe_run_weekly() -> None:
-    """Polled every 60s from app.py's registry sweep loop. Launches the weekly
+    """Polled every 60s by the boot's job ``registry-sweep``. Launches the weekly
     run as a background task when enabled, due, and inside the window (or
     overdue). Never blocks the caller — the two gate reads and the slot claim
     are store calls, so they run off the loop (run_db): this is a periodic
@@ -144,33 +156,37 @@ async def maybe_run_weekly() -> None:
             logger.exception("mcp autoupdate: the start reconcile failed; retried next tick")
     if _run_lock.locked():
         return
-    if not await run_db(mcp_updater.auto_update_enabled):
-        return
     now = _now_utc()
-    due, overdue = await run_db(_is_due, now)
-    if not due:
+    mcps = await run_db(mcp_updater.auto_update_enabled) and await run_db(_kind_ready, now, LAST_RUN_KEY)
+    skills = (await run_db(mcp_updater.skills_auto_update_enabled)
+              and await run_db(_kind_ready, now, SKILLS_LAST_RUN_KEY))
+    if mcps:
+        # An update's build runs on a compute machine: with none connected the
+        # tool rows are skipped, said once, and stay due for when one is back.
+        # A skill row is files only and does not wait with them.
+        global _skipped_for_machine
+        from core.remote.satellite_connection import get_connection_manager
+        if not get_connection_manager().building_machine():
+            if not _skipped_for_machine:
+                logger.info("mcp autoupdate: no compute machine is connected, the weekly run waits for one")
+            _skipped_for_machine = True
+            mcps = False
+        else:
+            _skipped_for_machine = False
+    if not (mcps or skills):
         return
-    if not (overdue or _in_window(now)):
-        return
-    # An update's build runs on a compute machine: with none connected the
-    # run is skipped, said once, and stays due for when one is back.
-    global _skipped_for_machine
-    from core.remote.satellite_connection import get_connection_manager
-    if not get_connection_manager().building_machine():
-        if not _skipped_for_machine:
-            logger.info("mcp autoupdate: no compute machine is connected, the weekly run waits for one")
-        _skipped_for_machine = True
-        return
-    _skipped_for_machine = False
-    # Claim the slot up front so the next 60s tick sees "not due" even while the
-    # run (incl. the multi-hour defer loop) is still in flight.
-    await run_db(_set_last_run, now)
-    spawn(_run_guarded(trigger="auto"), name="run_guarded", owner="mcp_autoupdate")
+    # Claim each kind's slot up front so the next 60s tick sees "not due" even
+    # while the run (incl. the multi-hour defer loop) is still in flight.
+    if mcps:
+        await run_db(_set_last_run, now, LAST_RUN_KEY)
+    if skills:
+        await run_db(_set_last_run, now, SKILLS_LAST_RUN_KEY)
+    spawn(_run_guarded(trigger="auto", mcps=mcps, skills=skills), name="run_guarded", owner="mcp_autoupdate")
 
 
-async def _run_guarded(trigger: str) -> None:
+async def _run_guarded(trigger: str, *, mcps: bool = True, skills: bool = True) -> None:
     try:
-        await run_auto_update(trigger=trigger)
+        await run_auto_update(trigger=trigger, mcps=mcps, skills=skills)
     except Exception:
         logger.exception("mcp autoupdate: run failed")
 
@@ -179,8 +195,9 @@ async def _run_guarded(trigger: str) -> None:
 # The run
 # ---------------------------------------------------------------------------
 
-async def run_auto_update(trigger: str = "auto") -> dict:
-    """Detect + apply available community-MCP updates. Returns a summary dict.
+async def run_auto_update(trigger: str = "auto", *, mcps: bool = True, skills: bool = True) -> dict:
+    """Detect + apply available community-MCP (``mcps``) and skill-package
+    (``skills``) updates. Returns a summary dict.
 
     Holds ``_run_lock`` so two runs never overlap. Each MCP is handled in its own
     try/except — a single failure (network, build) is logged and the run
@@ -190,7 +207,7 @@ async def run_auto_update(trigger: str = "auto") -> dict:
         run_id = uuid.uuid4().hex
         logger.info("mcp autoupdate run %s starting (trigger=%s)", run_id, trigger)
 
-        targets = {m.name: m for m in mcp_updater.community_targets()}
+        targets = {m.name: m for m in mcp_updater.community_targets(mcps=mcps, skills=skills)}
         try:
             detected = await mcp_updater.detect_available_updates()
         except Exception:
@@ -205,8 +222,10 @@ async def run_auto_update(trigger: str = "auto") -> dict:
             log_store.STATUS_UPDATED: 0, log_store.STATUS_NO_CHANGE: 0,
             log_store.STATUS_SKIPPED_IN_USE: 0, log_store.STATUS_FAILED: 0,
             log_store.STATUS_HELD: 0, log_store.STATUS_NEEDS_APPROVAL: 0,
+            log_store.STATUS_WAITS_FOR_ADMIN: 0,
         }
         failed: list[tuple[str, str]] = []  # (mcp_name, error)
+        waiting: list[tuple[str, str, str]] = []  # (package, version, the admins' line)
 
         # stdio (npm/pypi) MCPs — update immediately, no defer.
         pending_docker: list[str] = []
@@ -230,7 +249,7 @@ async def run_auto_update(trigger: str = "auto") -> dict:
                     "converge %s → %s", name, mcp_updater.HOLD_MARKER,
                     info.get("current", "?"), info.get("latest", "?"),
                 )
-                _record(run_id, name, targets[name].server.runtime,
+                _record(run_id, name, targets[name],
                         info.get("current", ""), info.get("latest", ""),
                         log_store.STATUS_HELD, "", trigger)
                 counts[log_store.STATUS_HELD] += 1
@@ -275,6 +294,8 @@ async def run_auto_update(trigger: str = "auto") -> dict:
             counts[status] = counts.get(status, 0) + 1
             if status == log_store.STATUS_FAILED:
                 failed.append((name, err))
+            elif status == log_store.STATUS_WAITS_FOR_ADMIN:
+                waiting.append((name, info.get("latest", ""), err))
 
         # docker MCPs — update the free ones now, wait out the busy ones.
         if pending_docker:
@@ -284,6 +305,12 @@ async def run_auto_update(trigger: str = "auto") -> dict:
 
         if failed:
             await _notify_failures(run_id, failed)
+        if waiting:
+            from services.community import skills_installer
+            try:
+                await skills_installer.tell_admins_waiting(waiting)
+            except Exception:
+                logger.exception("mcp autoupdate: the admins were not told which skills wait")
 
         logger.info(
             "mcp autoupdate run %s done: %s updated, %s failed, %s skipped(in-use), "
@@ -305,7 +332,7 @@ async def _record_source_change(run_id, name, info, manifest, trigger) -> None:
     from storage.mcp import mcp_update_state_store as state_store
     change = info.get("source_change") or {}
     to_url = (change.get("to") or {}).get("url") or info.get("latest", "")
-    _record(run_id, name, manifest.server.runtime, info.get("current", ""),
+    _record(run_id, name, manifest, info.get("current", ""),
             to_url, log_store.STATUS_NEEDS_APPROVAL, "", trigger)
     try:
         row = await asyncio.to_thread(state_store.get_source_change, name)
@@ -338,11 +365,11 @@ async def _notify_source_change(name: str, row: dict) -> None:
     body += (
         "The catalog entry declares that it replaces the installed source. "
         if declared else
-        "The catalog entry does not say it replaces the installed source: treat "
-        "it as a possible compromise and verify the new source before switching. "
+        "The catalog entry does not say it replaces the installed source. Treat "
+        "it as a possible attack, and check the new source before you switch. "
     )
-    body += ("Automatic updates never apply a source change; review it and switch "
-             "from Admin → MCP Servers.")
+    body += ("Automatic updates never apply a source change. Review it, and switch "
+             "in Admin, MCP Servers.")
     await notification_manager.fire_notification(
         title="An MCP's catalog source changed",
         body=body,
@@ -384,7 +411,7 @@ async def _process_docker_with_defer(
             for name in still_busy:
                 info = updates[name]
                 _record(
-                    run_id, name, "docker", info.get("current", ""),
+                    run_id, name, targets[name], info.get("current", ""),
                     info.get("latest", ""), log_store.STATUS_SKIPPED_IN_USE, "", trigger,
                 )
                 counts[log_store.STATUS_SKIPPED_IN_USE] += 1
@@ -422,25 +449,36 @@ def _waits(info: dict) -> bool:
 
 async def _update_and_record(run_id, name, info, manifest, trigger) -> tuple[str, str]:
     """Run one update, log the result, return (status, error)."""
-    runtime = manifest.server.runtime
     old_version = info.get("current", "")
     # `reason` (package / manifest / both) is logged for diagnostics only — a
     # manifest-only converge records as UPDATED with old==new version.
     logger.info(
         "mcp autoupdate: updating %s (reason=%s)", name, info.get("reason", "package"),
     )
+    from services.community.skills_installer import WaitsForAdmin
     try:
-        result = await mcp_updater.run_update(name, settled_only=True)
+        result = await mcp_updater.run_update(name, settled_only=True, unattended=manifest.category == "skill")
+    except WaitsForAdmin as waits:
+        logger.info("mcp autoupdate: %s %s waits for an admin: %s", name, waits.version, waits.reason)
+        _record(run_id, name, manifest, old_version, waits.version or info.get("latest", ""),
+                log_store.STATUS_WAITS_FOR_ADMIN, waits.reason, trigger)
+        return log_store.STATUS_WAITS_FOR_ADMIN, WAITS_LINE.format(
+            label=manifest.label or name, version=waits.version or info.get("latest", ""), reason=waits.reason)
     except mcp_updater.UpdateAlreadyRunning:
         # An admin's update of the same MCP is running: it is busy, not failed.
         logger.info("mcp autoupdate: %s is being updated by an admin, skipped", name)
-        _record(run_id, name, runtime, old_version, info.get("latest", ""),
+        _record(run_id, name, manifest, old_version, info.get("latest", ""),
                 log_store.STATUS_SKIPPED_IN_USE, "", trigger)
         return log_store.STATUS_SKIPPED_IN_USE, ""
     except Exception as e:  # noqa: BLE001  # the weekly sweep's per-mcp update: one failure must not stop the rest
+        if catalog_trust.older_list(e):
+            # A CDN's copy older than the list this install keeps: the next
+            # weekly run takes it, and nobody is told.
+            logger.info("mcp autoupdate: %s skipped, the catalog's list is being updated", name)
+            return log_store.STATUS_NO_CHANGE, ""
         err = str(e)
         logger.warning("mcp autoupdate: %s failed: %s", name, err)
-        _record(run_id, name, runtime, old_version, info.get("latest", ""),
+        _record(run_id, name, manifest, old_version, info.get("latest", ""),
                 log_store.STATUS_FAILED, err, trigger)
         return log_store.STATUS_FAILED, err
 
@@ -451,25 +489,33 @@ async def _update_and_record(run_id, name, info, manifest, trigger) -> tuple[str
 
     if result.get("status") == "updated":
         new_version = result.get("version", info.get("latest", ""))
-        _record(run_id, name, runtime, result.get("old_version", old_version),
+        _record(run_id, name, manifest, result.get("old_version", old_version),
                 new_version, log_store.STATUS_UPDATED, "", trigger)
         return log_store.STATUS_UPDATED, ""
 
     # already_latest / anything else — no change (e.g. version moved between
     # detection and update).
-    _record(run_id, name, runtime, old_version, result.get("version", old_version),
+    _record(run_id, name, manifest, old_version, result.get("version", old_version),
             log_store.STATUS_NO_CHANGE, "", trigger)
     return log_store.STATUS_NO_CHANGE, ""
 
 
-def _record(run_id, name, runtime, old_version, new_version, status, error, trigger) -> None:
+def _record(run_id, name, manifest, old_version, new_version, status, error, trigger) -> None:
     try:
         log_store.record_result(
-            run_id, name, runtime=runtime, old_version=old_version,
+            run_id, name, runtime=manifest.server.runtime, old_version=old_version,
             new_version=new_version, status=status, error=error, trigger=trigger,
+            kind=log_store.KIND_SKILL if manifest.category == "skill" else log_store.KIND_TOOL,
+            label=manifest.label or name,
         )
     except Exception:
         logger.exception("mcp autoupdate: failed to log result for %s", name)
+
+
+#: The admins' line for a skill version the job leaves to them.
+WAITS_LINE = "{label} {version} waits for an admin: {reason}."
+#: The failure notice names tools and skills alike.
+FAILED_TITLE = "An automatic update failed"
 
 
 async def _notify_failures(run_id: str, failed: list[tuple[str, str]]) -> None:
@@ -478,16 +524,15 @@ async def _notify_failures(run_id: str, failed: list[tuple[str, str]]) -> None:
 
     names = ", ".join(f"**{n}**" for n, _ in failed)
     body = (
-        f"Automatic update failed for {len(failed)} MCP(s): {names}. "
-        "Their catalog/manifest was rolled back; you can retry from "
-        "Admin → MCP Servers."
+        f"The automatic update of {names} failed. What it changed was put back. "
+        "You can update again from Admin → MCP Servers, or from Admin → Skills for a skill."
     )
     first_err = (failed[0][1] or "")[:300]
     if first_err:
         body += f"\n\n```\n{first_err}\n```"
     try:
         await notification_manager.fire_notification(
-            title="Automatic MCP update failed",
+            title=FAILED_TITLE,
             body=body,
             severity="warning",
             scope="admin",

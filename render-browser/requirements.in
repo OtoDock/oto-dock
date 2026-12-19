@@ -1,0 +1,10 @@
+# The platform's render browser: Playwright's headless Chromium behind a
+# small HTTP server. Compiled against the file tools' lockfile, so the two
+# images share the pins they have in common (VERSIONS.md names Playwright's):
+#   uv pip compile render-browser/requirements.in \
+#     -c mcps/custom/file-tools-mcp/requirements.txt \
+#     -o render-browser/requirements.txt --python-version 3.13
+playwright==1.63.0
+starlette>=1.3,<2
+uvicorn>=0.46,<1
+httpx>=0.28,<1

@@ -1,8 +1,8 @@
 """The manifest's bounds and the prompt button's new-chat option.
 
 Load-bearing: 32 actions and no more; the bounds that carry a manifest
-moved with the cap; ``new_chat`` is stored only when asked for, so every
-manifest without it signs as before; a press is counted per person across
+moved with the cap; ``new_chat`` and ``chat_of`` are stored only when asked
+for, so every manifest without them signs as before; a press is counted per person across
 chats, so a button that starts a new chat each time stays bounded.
 """
 
@@ -102,3 +102,76 @@ def test_presses_that_each_start_a_chat_leave_no_window_behind(clock):
 
 def test_a_media_link_is_a_read_for_a_templates_owner_check():
     assert "files.media" not in template_sig.OWNER_METHODS and "files.write" in template_sig.OWNER_METHODS
+
+
+def test_a_prompt_button_without_chat_of_signs_as_before():
+    plain = [{"id": "note", "label": "Send note", "type": "send_prompt", "prompt": "About {{cand}}"}]
+    before, _ = _mf.validate_actions(plain, AGENT, shared=True)
+    assert "chat_of" not in (before or "")
+    asked, err = _mf.validate_actions([{**plain[0], "chat_of": "cand"}], AGENT, shared=True)
+    assert asked is not None and json.loads(asked)[0]["chat_of"] == "cand", err
+    row = {"actions": asked, "files": "", "egress": ""}
+    assert task_store.manifest_sig(row) != task_store.manifest_sig({**row, "actions": before})
+    for bad in ("", "a b", "{{cand}}", "x" * 41, 7, ["cand"]):
+        refused, err = _mf.validate_actions([{**plain[0], "chat_of": bad}], AGENT, shared=True)
+        assert refused is None and "chat_of names one argument" in err
+
+
+def test_a_setup_page_names_up_to_sixteen_tools_it_only_looks_at():
+    """A ``setup.status`` action's ``mcps``: inside the signed actions text,
+    each name once, a tool's name as the install gate takes it, on that
+    method alone, and sixteen distinct names for the whole app however many
+    setup actions share them; an action without it signs as before."""
+    state = {"id": "s", "label": "State", "type": "platform", "method": "setup.status"}
+    plain, err = _mf.validate_actions([state], AGENT, shared=False)
+    assert plain is not None and "mcps" not in json.loads(plain)[0], err
+    named, err = _mf.validate_actions(
+        [{**state, "mcps": ["schedules-mcp", "google-workspace", "schedules-mcp"]}], AGENT, shared=False)
+    assert named is not None, err
+    assert json.loads(named)[0]["mcps"] == ["schedules-mcp", "google-workspace"]
+    assert _mf.validate_actions([{**state, "mcps": []}], AGENT, shared=False) == (plain, "")
+    # The install gate keeps a tool's case and takes - and _: so does the list.
+    kept, err = _mf.validate_actions([{**state, "mcps": ["My_Tool-2", "a" * 64]}], AGENT, shared=False)
+    assert kept is not None and json.loads(kept)[0]["mcps"] == ["My_Tool-2", "a" * 64], err
+    sixteen = [f"tool-{i}" for i in range(16)]
+    assert _mf.validate_actions([{**state, "mcps": sixteen}], AGENT, shared=False)[0] is not None
+    over = "an app's setup.status actions name at most 16 tools in all, each counted once"
+    shape = "in mcps cannot be graded: a graded name is 1 to 64 of the letters a to z or A to Z, digits, - or _"
+    # The count is of distinct names: sixteen and a repeat hold the cap, and
+    # thousands of one name stop nothing and store it once.
+    repeat, err = _mf.validate_actions([{**state, "mcps": sixteen + ["tool-3"]}], AGENT, shared=False)
+    assert repeat is not None and json.loads(repeat)[0]["mcps"] == sixteen, err
+    many, err = _mf.validate_actions([{**state, "mcps": ["schedules-mcp"] * 5000}], AGENT, shared=False)
+    assert many is not None and json.loads(many)[0]["mcps"] == ["schedules-mcp"], err
+    for bad, words in (
+        (sixteen + ["tool-16"], over),
+        (sixteen + ["tool-16"] + ["x"] * 5000, over),
+        ("schedules-mcp", "mcps is a list of tool names"),
+        (["file.tools"], f"'file.tools' {shape}"),
+        (["schedules-mcp\n"], f"'schedules-mcp\\n' {shape}"),
+        (["καιρός"], f"'καιρός' {shape}"),
+        (["a" * 65], shape),
+        ([""], f"'' {shape}"),
+        ([3], f"3 {shape}"),
+    ):
+        refused, err = _mf.validate_actions([{**state, "mcps": bad}], AGENT, shared=False)
+        assert refused is None and words in err, (bad, err)
+    # The cap is the app's: two setup actions of nine names each break it,
+    # two of eight hold it, and a name both name counts once.
+    two = lambda a, b: [{**state, "id": "s1", "mcps": a}, {**state, "id": "s2", "mcps": b}]
+    nine_a, nine_b = [f"a-{i}" for i in range(9)], [f"b-{i}" for i in range(9)]
+    assert _mf.validate_actions(two(nine_a, nine_b), AGENT, shared=False) == (None, over)
+    assert _mf.validate_actions(two(nine_a[:8], nine_b[:8]), AGENT, shared=False)[0] is not None
+    shared_two = two(nine_a, nine_a[7:] + nine_b[:7])
+    held, err = _mf.validate_actions(shared_two, AGENT, shared=False)
+    assert held is not None, err
+    assert len(_mf.graded_mcps({"actions": held})) == 16
+    refused, err = _mf.validate_actions(
+        [{"id": "me", "label": "Me", "type": "platform", "method": "viewer.me", "mcps": ["schedules-mcp"]}],
+        AGENT, shared=False)
+    assert refused is None and err == "action 'me': mcps belongs on the setup.status method"
+    # The deploy's own validator, which check_app and the template checks run.
+    doc = {"title": "Home", "actions": [{**state, "mcps": ["schedules-mcp"]}]}
+    assert json.loads(app_deploy.validate_app_json(doc, AGENT, False).actions_json)[0]["mcps"] == ["schedules-mcp"]
+    with pytest.raises(app_deploy.DeployError, match="at most 16 tools in all"):
+        app_deploy.validate_app_json({"title": "Home", "actions": two(nine_a, nine_b)}, AGENT, False)

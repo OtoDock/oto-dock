@@ -5,9 +5,10 @@ import AudioPlayer from '../media/AudioPlayer'
 import DisplayUrl from '../media/DisplayUrl'
 import DisplayFile from '../media/DisplayFile'
 import UiArtifact from '../media/UiArtifact'
-import SettingCard from '../SettingCard'
-import ActionCard from '../ActionCard'
-import ListCard from '../ListCard'
+import SettingCard from '../cards/SettingCard'
+import ActionCard from '../cards/ActionCard'
+import ListCard from '../cards/ListCard'
+import { imageModelLabel } from '../../../lib/media/imageModelLabel'
 
 /**
  * Renders a single display/file-tools artifact block (gallery/chart, video,
@@ -77,7 +78,7 @@ export default function ArtifactView({ block, agent, embedded, onArtifactInterac
           </div>
           <div className="px-3 py-2">
             <p className="text-xs text-tertiary truncate">
-              {block.model === 'gpt-image' ? 'GPT Image 2.6' : 'Nano Banana Pro'}
+              {imageModelLabel(block.model)}
               {block.promptPreview && ` — ${block.promptPreview}`}
             </p>
           </div>

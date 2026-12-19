@@ -1,0 +1,17 @@
+{
+ "model '', engine ''": null,
+ "model 'claude-opus-5', engine 'claude-code-cli'": null,
+ "model 'claude-opus-5', engine None": null,
+ "model 'claude-opus-5-5', engine 'claude-code-cli'": null,
+ "model 'claude-opus-5-5', engine 'direct-llm'": "Direct LLM API is not turned on for this agent.",
+ "model 'claude-opus-5-5', engine 'no-such-engine'": "The engine it asks for is not turned on for this agent.",
+ "model 'claude-sonnet-5-5', engine 'claude-code-cli'": "The model claude-sonnet-5-5 is not turned on for Claude Code CLI.",
+ "model 'gpt-6.2-sol', engine 'claude-code-cli'": "The model gpt-6.2-sol is not turned on for Claude Code CLI.",
+ "model 'gpt-6.2-sol', engine None": null,
+ "model 'no-such-model', engine None": "The model no-such-model is not turned on for any engine this agent allows.",
+ "model None, engine 'claude-code-cli'": null,
+ "model None, engine 'codex-cli'": null,
+ "model None, engine 'direct-llm'": "Direct LLM API is not turned on for this agent.",
+ "model None, engine 'no-such-engine'": "The engine it asks for is not turned on for this agent.",
+ "model None, engine None": null
+}

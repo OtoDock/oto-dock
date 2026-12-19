@@ -194,28 +194,58 @@ def test_supports_ultra_flags_match_openai_manifest():
     import config as app_config
     assert app_config.get_model_supports_ultra("gpt-6.2-sol") is True
     assert app_config.get_model_supports_ultra("gpt-6.1-terra") is True
-    assert app_config.get_model_supports_ultra("gpt-6.2-astra") is True
+    assert app_config.get_model_supports_ultra("gpt-6.3-astra") is True
     assert app_config.get_model_supports_ultra("gpt-6-luna") is False
     assert app_config.get_model_supports_ultra("claude-opus-5-5") is False
     # Registry-only gate: the retired 5.6 Sol and Terra, GPT-6 Sol, 6.1 Sol
-    # and 6 Astra have no row any more (the wire clamp in helpers still knows
-    # them).
+    # and the 6 and 6.2 Astras have no row (the wire clamp in helpers still
+    # knows them).
     assert app_config.get_model_supports_ultra("gpt-6.1-sol") is False
     assert app_config.get_model_supports_ultra("gpt-6-astra") is False
+    assert app_config.get_model_supports_ultra("gpt-6.2-astra") is False
     assert app_config.get_model_supports_ultra("gpt-5.6-sol") is False
     assert app_config.get_model_supports_ultra("gpt-5.6-terra") is False
     assert app_config.get_model_supports_ultra("gpt-6-sol") is False
     assert app_config.get_model_supports_ultra("no-such-model") is False
 
 
-def test_gpt6_2_astra_registry_entry():
-    # GPT-6.2 Astra replaces GPT-6 Astra: codex-cli only until the hosted
+# Codex 0.177.4's bundled catalog (``codex debug models``): each id with
+# whether ``input_modalities`` lists ``audio``.
+_CODEX_0_177_4_HEARS = {
+    "gpt-6.3-astra": True,
+    "gpt-6.2-sol": False, "gpt-6.2-astra": False, "gpt-6-astra": False,
+    "gpt-6.1-sol": False, "gpt-6.1-terra": False, "gpt-6-sol": False, "gpt-6-luna": False,
+    "gpt-5.6-sol": False, "gpt-5.6-terra": False, "gpt-5.6-luna": False,
+    "gpt-daybreak-blue-latest": False, "gpt-daybreak-red-latest": False,
+    "gpt-5.5": False, "codex-auto-review": False,
+}
+
+
+@pytest.mark.parametrize("model", sorted(_CODEX_0_177_4_HEARS))
+def test_model_listens_matches_the_0_177_4_catalog(model):
+    import config as app_config
+    assert app_config.model_listens(model) is _CODEX_0_177_4_HEARS[model]
+
+
+def test_model_listens_knows_the_registry_alone_and_is_not_published():
+    # An admin-added id may be a gateway's: unknown means no. No model list
+    # carries the flag (nobody reads it there).
+    import config as app_config
+    assert {m for m in app_config.MODEL_REGISTRY if app_config.model_listens(m)} == {"gpt-6.3-astra"}
+    assert app_config.model_listens("no-such-model") is False
+    assert app_config.model_listens("") is False
+    assert app_config.model_listens("claude-opus-5-5") is False
+    for layer in ("codex-cli", "direct-llm", "claude-code-cli"):
+        assert not any("listens" in m for m in app_config.get_layer_models(layer, offers_ultra=True))
+
+
+def test_gpt6_3_astra_registry_entry():
+    # GPT-6.3 Astra replaces GPT-6.2 Astra: codex-cli only until the hosted
     # relay prices it; listed right after the Sol row (GPT-6.2 Sol the tier-2
     # default) so it reads first; the vendor's 1.05M window with the 272k
-    # price tier (Codex reads its live window either way); OpenAI's page of
-    # 2026-11-17 for the prices.
+    # price tier (Codex reads its live window either way); 6.2 Astra's prices.
     import config as app_config
-    entry = app_config.MODEL_REGISTRY["gpt-6.2-astra"]
+    entry = app_config.MODEL_REGISTRY["gpt-6.3-astra"]
     assert entry["provider"] == "openai"
     assert entry["layers"] == ["codex-cli"]
     assert entry["context_window"] == 1_050_000
@@ -224,12 +254,13 @@ def test_gpt6_2_astra_registry_entry():
     assert entry["supports_xhigh"] and entry["supports_ultra"] and entry["supports_reasoning"]
     assert entry["tier"] == 1
     codex_ids = [m["value"] for m in app_config.get_layer_models("codex-cli")]
-    assert codex_ids.index("gpt-6.2-sol") < codex_ids.index("gpt-6.2-astra") < codex_ids.index("gpt-6.1-terra")
-    for retired in ("gpt-6-sol", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6-astra"):
+    assert codex_ids.index("gpt-6.2-sol") < codex_ids.index("gpt-6.3-astra") < codex_ids.index("gpt-6.1-terra")
+    for retired in ("gpt-6-sol", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"):
         assert retired not in codex_ids
-    assert "gpt-6.2-astra" not in {m["value"] for m in app_config.get_layer_models("direct-llm")}
-    assert app_config.MODEL_SUCCESSORS["gpt-6-astra"] == "gpt-6.2-astra"
-    assert app_config.get_model_supports_xhigh("gpt-6.2-astra") is True
+    assert "gpt-6.3-astra" not in {m["value"] for m in app_config.get_layer_models("direct-llm")}
+    assert app_config.MODEL_SUCCESSORS["gpt-6.2-astra"] == "gpt-6.3-astra"
+    assert app_config.successor_model("gpt-6-astra") == "gpt-6.3-astra"
+    assert app_config.get_model_supports_xhigh("gpt-6.3-astra") is True
 
 
 def test_gpt6_2_sol_registry_entry():
@@ -246,13 +277,16 @@ def test_gpt6_2_sol_registry_entry():
     assert _CODEX_CAPABILITIES.model_policy.default_model == "gpt-6.2-sol"
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"])
-def test_the_6_2_ids_and_the_ids_they_replace_keep_max_and_ultra(model):
-    # Codex 0.169.1's own catalog: low to max and ultra on every one of
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol",
+                                   "gpt-6-astra"])
+def test_the_current_ids_and_the_ids_they_replace_keep_max_and_ultra(model):
+    # Codex 0.177.4's own catalog: low to max and ultra on every one of
     # them; a pin left on a retired id keeps its ceiling at the wire.
     assert map_effort_to_codex("max", model) == "max"
     assert map_effort_to_codex("ultra", model) == "ultra"
     assert map_effort_to_codex("xhigh", model) == "xhigh"
+    # Codex offers "persistent" on 6.3 Astra; no platform level sends it.
+    assert map_effort_to_codex("persistent", model) == ""
 
 
 def test_layer_models_emit_ultra_only_on_codex_layer():
@@ -266,7 +300,7 @@ def test_layer_models_emit_ultra_only_on_codex_layer():
     codex = {m["value"]: m for m in _CODEX_CAPABILITIES.models}
     direct = {m["value"]: m for m in _DIRECT_CAPABILITIES.models}
     assert codex["gpt-6.2-sol"]["supports_ultra"] is True
-    assert codex["gpt-6.2-astra"]["supports_ultra"] is True
+    assert codex["gpt-6.3-astra"]["supports_ultra"] is True
     assert codex["gpt-6.1-terra"]["supports_ultra"] is True
     assert codex["gpt-6-luna"]["supports_ultra"] is False
     assert direct["gpt-6.2-sol"]["supports_ultra"] is False

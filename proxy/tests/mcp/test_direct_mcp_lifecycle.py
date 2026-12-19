@@ -52,7 +52,7 @@ async def test_contexts_enter_and_exit_in_same_task(monkeypatch):
     session_cm = _RecordingCM(_FakeSession())
 
     monkeypatch.setattr(mcpmod, "streamablehttp_client", lambda url, headers=None, **_factory: streams_cm)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
 
     conn = mcpmod.MCPServerConnection(
         "fake",
@@ -81,7 +81,7 @@ async def test_close_is_idempotent_and_terminates_owner(monkeypatch):
     streams_cm = _RecordingCM((object(), object(), object()))
     session_cm = _RecordingCM(_FakeSession())
     monkeypatch.setattr(mcpmod, "streamablehttp_client", lambda url, headers=None, **_factory: streams_cm)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
 
     conn = mcpmod.MCPServerConnection(
         "fake", {"type": "streamable-http", "url": "http://example.invalid/mcp"},
@@ -106,7 +106,7 @@ async def test_failed_start_tears_down_in_owner_task(monkeypatch):
 
     session_cm = _RecordingCM(_BoomSession())
     monkeypatch.setattr(mcpmod, "streamablehttp_client", lambda url, headers=None, **_factory: streams_cm)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
 
     conn = mcpmod.MCPServerConnection(
         "fake", {"type": "streamable-http", "url": "http://example.invalid/mcp"},
@@ -126,7 +126,7 @@ async def test_http_type_alias_uses_streamable_transport(monkeypatch):
     streams_cm = _RecordingCM((object(), object(), object()))
     session_cm = _RecordingCM(_FakeSession())
     monkeypatch.setattr(mcpmod, "streamablehttp_client", lambda url, headers=None, **_factory: streams_cm)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
 
     conn = mcpmod.MCPServerConnection(
         "sidecar", {"type": "http", "url": "http://example.invalid/mcp"},
@@ -141,9 +141,9 @@ async def test_http_type_alias_uses_streamable_transport(monkeypatch):
 async def test_a_tool_error_answered_by_the_server_does_not_mark_it_dead():
     """The github sidecar reports a tool's own failure as a JSON-RPC error
     (an McpError) instead of result.isError: a 404 for a repo with no
-    releases marked the whole server dead on the internal install every ten
-    minutes and cost the headless executor a rebuild per wake. A server that
-    answered is alive; only transport trouble marks it dead."""
+    releases would mark the whole server dead and cost the headless executor
+    a rebuild per wake. A server that answered is alive; only transport
+    trouble marks it dead."""
     from mcp.shared.exceptions import McpError
     from mcp.types import ErrorData
 
@@ -170,8 +170,7 @@ async def test_a_server_that_forgot_the_session_is_dead():
     """"Session terminated" is the HTTP client's own McpError for a 404: the
     sidecar evicted the idle session, and every later call on it fails —
     a dead server, so the pooled executor rebuilds instead of erroring on
-    every wake (seen on the internal install: the hourly sync after a
-    quiet stretch)."""
+    every wake."""
     from mcp.shared.exceptions import McpError
     from mcp.types import ErrorData
 
@@ -326,7 +325,7 @@ async def test_a_server_that_never_answers_initialize_is_left_out(monkeypatch):
 
     session_cm = _RecordingCM(_SilentSession())
     monkeypatch.setattr(mcpmod, "streamablehttp_client", lambda url, headers=None, **_factory: streams_cm)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
     monkeypatch.setattr(mcpmod, "MCP_START_TIMEOUT_S", 0.1)
 
     conn = mcpmod.MCPServerConnection(
@@ -395,7 +394,7 @@ def _relayed_conn(monkeypatch, *, builder=None, machine="compute-1", main_loop="
         return streams_cm
 
     monkeypatch.setattr(tool_relay, "relay_client", _relay)
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: session_cm)
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: session_cm)
     conn = mcpmod.MCPServerConnection(
         "memory-mcp", {"type": "stdio", "command": "/venv/bin/python", "args": ["server.py"],
                        "env": {"FROM_MANIFEST": "yes"}},
@@ -454,7 +453,7 @@ async def test_a_stdio_server_with_no_machine_is_refused_and_starts_nothing(monk
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_process)
     monkeypatch.setattr("anyio.open_process", _no_process)
     monkeypatch.setattr("core.sandbox.env_builder.build_session_env", lambda *_a, **_k: {"X": "1"})
-    monkeypatch.setattr(mcpmod, "ClientSession", lambda *a, **k: _RecordingCM(_FakeSession()))
+    monkeypatch.setattr(mcpmod, "TellingSession", lambda *a, **k: _RecordingCM(_FakeSession()))
     conn = mcpmod.MCPServerConnection("local-mcp", {"type": "stdio", "command": "/bin/true"}, session_id="s-local")
     await conn.start()      # logged and left out, as any failed start
     assert conn.session is None and conn.tools == []

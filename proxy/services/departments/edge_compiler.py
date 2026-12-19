@@ -31,7 +31,7 @@ predicates):
 Note: an edge is also a read grant for no-user sessions
 (core/session/visibility.py nouser_read_targets) — under 'both' a lower
 level's autonomous runs can read the level above; under the downward modes
-only the head reads its team. Documented in DEPARTMENTS.md; guarded
+only the head reads its team. Guarded
 upstream by the spawn-authz chain/depth checks.
 
 Staleness note: running sessions bake their roster at spawn and the

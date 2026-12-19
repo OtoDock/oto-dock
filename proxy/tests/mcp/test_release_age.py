@@ -311,13 +311,13 @@ NEXT_COMMIT = "87b38d3c453fbf6bb516259732296d5b6fcda376"
 async def test_the_job_builds_a_commit_pinned_git_source_and_leaves_a_tag(monkeypatch, caplog):
     rows, applied = [], []
     monkeypatch.setattr(au.log_store, "record_result", lambda *a, **k: rows.append(k))
-    young = NS(name="young", category="community", server=NS(runtime="node", source="npm:y", image=""))
-    gitm = NS(name="blender", category="community",
+    young = NS(name="young", label="", category="community", server=NS(runtime="node", source="npm:y", image=""))
+    gitm = NS(name="blender", label="", category="community",
               server=NS(runtime="python", source=f"git+https://h/r.git@{COMMIT}", image=""))
-    tagged = NS(name="tagged", category="community",
+    tagged = NS(name="tagged", label="", category="community",
                 server=NS(runtime="python", source="git+https://h/t.git@v1.0.0", image=""))
-    ready = NS(name="ready", category="community", server=NS(runtime="node", source="npm:r", image=""))
-    monkeypatch.setattr(au.mcp_updater, "community_targets", lambda: [young, gitm, tagged, ready])
+    ready = NS(name="ready", label="", category="community", server=NS(runtime="node", source="npm:r", image=""))
+    monkeypatch.setattr(au.mcp_updater, "community_targets", lambda **_kw: [young, gitm, tagged, ready])
 
     async def _detect():
         return {"updates": {
@@ -338,7 +338,8 @@ async def test_the_job_builds_a_commit_pinned_git_source_and_leaves_a_tag(monkey
     monkeypatch.setattr(au.mcp_updater, "update_one", _update_one)
     with caplog.at_level("INFO", logger="otodock.mcp-autoupdate"):
         summary = await au.run_auto_update()
-    assert applied == [("blender", {"settled_only": True}), ("ready", {"settled_only": True})]
+    assert applied == [("blender", {"settled_only": True, "unattended": False}),
+                       ("ready", {"settled_only": True, "unattended": False})]
     assert summary["counts"]["updated"] == 2
     assert [r["status"] for r in rows] == ["updated", "updated"]
     assert f"building blender from {COMMIT[:12]} to the catalog's commit {NEXT_COMMIT[:12]}" in caplog.text
@@ -349,9 +350,9 @@ async def test_the_job_builds_a_commit_pinned_git_source_and_leaves_a_tag(monkey
 async def test_a_failed_git_build_is_recorded_and_the_run_goes_on(monkeypatch):
     rows, notified = [], []
     monkeypatch.setattr(au.log_store, "record_result", lambda *a, **k: rows.append(k))
-    gitm = NS(name="blender", category="community",
+    gitm = NS(name="blender", label="", category="community",
               server=NS(runtime="python", source=f"git+https://h/r.git@{COMMIT}", image=""))
-    monkeypatch.setattr(au.mcp_updater, "community_targets", lambda: [gitm])
+    monkeypatch.setattr(au.mcp_updater, "community_targets", lambda **_kw: [gitm])
 
     async def _detect():
         return {"updates": {"blender": {"current": "1.0.2", "latest": "1.0.3", "reason": "package",

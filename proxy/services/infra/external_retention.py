@@ -338,7 +338,44 @@ def _chat_is_live(chat: dict, live_session_ids: set, live_pump_chat_ids: set) ->
 STAT_KEYS = (
     "callers_forgotten", "callers_busy_skipped", "ephemeral_reaped",
     "phone_chats_deleted", "call_log_rows_deleted", "caller_bytes_freed",
+    "caller_sign_ins_removed",
 )
+
+#: A sign-in changed this recently may be a start's that has not claimed or
+#: bound yet: the pass leaves it, as it leaves a session's home.
+SIGN_IN_GRACE_S = 3600
+
+
+def drop_caller_sign_ins(home: Path, dry_run: bool) -> int:
+    """The sign-in files in a caller folder's engine folders that no live
+    session reads: removed, each asked again under its folder's lock at its
+    removal (``token_fanout.drop_unread``), one changed in the last hour
+    left. The number removed (found, on a dry run). The folder is named at
+    its real place, as its sessions' starts name it
+    (``session_config_dir._verified_external_dir``), so the question and the
+    lock are theirs on an install whose data folder sits behind a link."""
+    from core.sandbox.session_config_dir import engine_sign_ins
+    from services.engines import token_fanout
+    home = Path(_resolved(home))
+    removed = 0
+    for dirname, filename in engine_sign_ins().items():
+        folder = home / dirname
+        try:
+            st = os.lstat(folder / filename)
+        except OSError:
+            continue
+        if not st.st_size:
+            continue
+        if dry_run:
+            removed += time.time() - st.st_mtime >= SIGN_IN_GRACE_S
+            continue
+        try:
+            if token_fanout.drop_unread(folder, (filename,), older_than=SIGN_IN_GRACE_S) \
+                    and not os.path.lexists(folder / filename):
+                removed += 1
+        except OSError:
+            logger.warning("caller sign-in in %s not removed", folder, exc_info=True)
+    return removed
 
 
 def _init_stats(stats: dict) -> None:
@@ -362,6 +399,11 @@ def run_pass(busy_homes: set, live_session_ids: set, live_pump_chat_ids: set,
         if now - newest_mtime(home) >= EPHEMERAL_GRACE_S:
             if remove_home(_agent, home, stats, dry_run):
                 stats["ephemeral_reaped"] += 1
+    # A caller folder's sign-in no session reads: always, whatever the
+    # retention switch says.
+    for _agent, _channel, _slug, home in list(iter_caller_homes()):
+        if _resolved(home) not in busy_homes:
+            stats["caller_sign_ins_removed"] += drop_caller_sign_ins(home, dry_run)
     enabled = settings_enabled()
     stats["caller_data_pass_skipped"] = not enabled
     if not enabled:

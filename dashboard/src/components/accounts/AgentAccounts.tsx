@@ -39,6 +39,7 @@ import { SaveState } from '../ui/SettingsControls'
 import { useDialogs } from '../ui/dialogs'
 import { AgentLeftoverSubscriptions, AgentServiceSubscriptions } from './AgentServiceSubscriptions'
 import { GitHubReachEditor } from './GitHubReachEditor'
+import { userSettingsPath } from '../settings/sections'
 
 interface Props {
   agentName: string
@@ -126,7 +127,7 @@ export function AgentAccounts({ agentName, mcpName, chatsUseThem }: Props) {
 
   const onAdd = (value: string) => {
     if (value === ADD_CONNECT) {
-      navigate('/user-settings?tab=integrations')
+      navigate(userSettingsPath('integrations'))
       return
     }
     const choice = choices[Number(value)]

@@ -15,19 +15,20 @@ import { ApiError, errorText } from '../../lib/http/apiJson'
 import { SET_MEMBER, setMemberWord } from '../../lib/kinds/card'
 import { SET_INSTALL_STATUS } from '../../lib/status/setInstall'
 import { departmentSetupLines, jobLines, newIdsLine, optionLabel } from '../../lib/status/departmentSet'
-import { unionTools } from '../../lib/status/requiredTools'
+import { toolLabels, unionTools } from '../../lib/status/requiredTools'
+import { approvalHint } from '../../lib/status/templateApps'
+import { DEPRECATED_FACT } from '../../lib/status/catalogFacts'
 import RequiredTools from '../RequiredTools'
 import { DetailsToggle } from '../apps/AppApprovalCard'
 import TemplateApps from '../common/TemplateApps'
-import TemplatePanel from '../common/TemplatePanel'
+import CatalogDialog from '../catalog/CatalogDialog'
+import CatalogPanel from '../catalog/CatalogPanel'
 import Button from '../ui/Button'
-import Dialog from '../ui/Dialog'
 import { Input, Select } from '../ui/Field'
-import { DIALOG_PANEL } from '../ui/classes'
 
 /**
  * Installing a department set from the community catalog (the proxy's
- * department_set_installer): the template panel the store shows in Show
+ * department_set_installer), in the catalogs' one dialog: the panel the store shows in Show
  * details, for a department (what it is, its text, what it brings, its team
  * with a note for an agent renamed or already installed), with the
  * department's name in its slot and its two folded lines for the whole
@@ -112,11 +113,20 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
     // not done shows under them, every other line folds under Details.
     const { notDone, rest } = jobLines(job)
     return (
-      <Dialog onClose={done ? onClose : () => {}} aria-labelledby="set-install-title" busy={!done}
-              panelClassName={`${DIALOG_PANEL} p-6 max-w-lg max-h-[90vh] overflow-y-auto`}>
-        <h3 id="set-install-title" className="text-sm font-semibold text-primary mb-3">
-          {done ? (job.status === SET_INSTALL_STATUS.DONE ? `${job.department_name} is installed` : `${job.department_name} was not installed`) : `Installing ${name.trim()}`}
-        </h3>
+      <CatalogDialog
+        titleId="set-install-title"
+        title={done ? (job.status === SET_INSTALL_STATUS.DONE ? `${job.department_name} is installed` : `${job.department_name} was not installed`) : `Installing ${name.trim()}`}
+        onClose={done ? onClose : () => {}}
+        busy={!done}
+        footer={(
+          <>
+            <Button variant="secondary" size="md" onClick={onClose}>Close</Button>
+            {done && job.status === SET_INSTALL_STATUS.DONE && (
+              <Button variant="primary" size="md" onClick={openDepartment}>Open the department</Button>
+            )}
+          </>
+        )}
+      >
         <ul className="space-y-1 text-xs mb-3" data-testid="set-install-members">
           {(job?.members ?? []).map((m) => (
             <li key={m.template} className="flex items-baseline justify-between gap-2">
@@ -134,13 +144,7 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
         )}
         <FoldedLines lines={rest} testId="set-install-details" listTestId="set-install-lines" className="mb-4" />
         {!done && <p className="text-xs text-tertiary mb-4">This takes a minute or two. You can close the page: the install goes on and you are told when it ends.</p>}
-        <div className="flex justify-end gap-2">
-          <Button variant="secondary" size="md" onClick={onClose}>Close</Button>
-          {done && job.status === SET_INSTALL_STATUS.DONE && (
-            <Button variant="primary" size="md" onClick={openDepartment}>Open the department</Button>
-          )}
-        </div>
-      </Dialog>
+      </CatalogDialog>
     )
   }
 
@@ -151,12 +155,32 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
   const ids = newIdsLine(members)
   const old = members.filter((m) => !m.platform_compat_ok)
   return (
-    <Dialog onClose={onClose} busy={install.isPending} aria-labelledby="set-install-title"
-            panelClassName={`${DIALOG_PANEL} p-6 max-w-lg max-h-[90vh] overflow-y-auto`}>
-      <h3 id="set-install-title" className="text-sm font-semibold text-primary mb-3">Install the {set.name} department</h3>
+    <CatalogDialog
+      titleId="set-install-title"
+      title={`Install the ${set.name} department`}
+      onClose={onClose}
+      busy={install.isPending}
+      after={(
+        <>
+          {error && <p className="text-xs text-status-danger-fg mb-3">{error}</p>}
+          {preview.data?.running_job && <p className="text-xs text-status-warning-fg mb-3">This set is being installed already. Wait for it to finish.</p>}
+        </>
+      )}
+      footer={(
+        <>
+          <Button size="md" onClick={onClose}>Cancel</Button>
+          <Button variant="primary" size="md" onClick={submit}
+                  disabled={running || !name.trim() || Boolean(preview.data?.name_problem) || blocked.length > 0 || members.length === 0
+                            // The rows are an earlier plan's until the plan of what the selects show arrives.
+                            || preview.isPlaceholderData}>
+            {install.isPending ? 'Starting…' : 'Install the department'}
+          </Button>
+        </>
+      )}
+    >
       {preview.isError && !refused && <p className="text-xs text-status-danger-fg mb-3">The catalog could not be read. Try again in a minute.</p>}
       <div className="mb-4" data-testid="set-members">
-        <TemplatePanel
+        <CatalogPanel
           kind="department"
           variant="full"
           name={set.name}
@@ -167,6 +191,7 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
           summary={set.summary}
           description={set.description}
           features={set.highlights ?? []}
+          facts={set.deprecated ? [DEPRECATED_FACT] : []}
           team={{
             members: team,
             levels: preview.data?.levels ?? set.levels ?? [],
@@ -214,12 +239,13 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
                 apps={groups.flatMap((g) => g.apps)}
                 checks={groups.flatMap((g) => g.checks)}
                 groups={groups}
+                toolLabels={toolLabels(...members.map((m) => m.required_mcps))}
                 approval={{
                   checked: approve,
                   onChange: setApprove,
                   scope: preview.data?.consent_scope === 'everyone' ? 'everyone' : 'own',
                   testId: 'set-consent-checkbox',
-                  hint: 'Unticked, each app waits for approval on its card and each check is offered, not mandatory.',
+                  hint: approvalHint('install', approve),
                 }}
               />
               <FoldedLines title="How it is set up" testId="setup-facts" lines={departmentSetupLines(preview.data ?? {
@@ -229,20 +255,7 @@ export default function DepartmentInstallModal({ open, set, onClose, templates =
           )}
         />
       </div>
-
-      {error && <p className="text-xs text-status-danger-fg mb-3">{error}</p>}
-      {preview.data?.running_job && <p className="text-xs text-status-warning-fg mb-3">This set is being installed already. Wait for it to finish.</p>}
-
-      <div className="flex justify-end gap-2">
-        <Button size="md" onClick={onClose}>Cancel</Button>
-        <Button variant="primary" size="md" onClick={submit}
-                disabled={running || !name.trim() || Boolean(preview.data?.name_problem) || blocked.length > 0 || members.length === 0
-                          // The rows are an earlier plan's until the plan of what the selects show arrives.
-                          || preview.isPlaceholderData}>
-          {install.isPending ? 'Starting…' : 'Install the department'}
-        </Button>
-      </div>
-    </Dialog>
+    </CatalogDialog>
   )
 }
 

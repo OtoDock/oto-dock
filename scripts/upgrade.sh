@@ -6,50 +6,59 @@
 #   curl -fsSLO https://raw.githubusercontent.com/OtoDock/oto-dock/main/scripts/upgrade.sh
 #   bash upgrade.sh --dry-run        # print every step, change nothing
 #   bash upgrade.sh                  # upgrade to the latest release
-#   bash upgrade.sh --to 1.7.0       # upgrade to one release
+#   bash upgrade.sh --to 2.1.0       # upgrade to one release
 #
-# What it does, in order (each step announces itself):
-#   1. Checks that this folder is a Docker install and that Docker and the Compose plugin work.
+# It updates an install of OLDEST_RELEASE or later (a candidate counts as its release); an older
+# one, or one whose release cannot be read, is refused before anything changes. What it does, in
+# order (each step announces itself):
+#   1. Checks that this folder is a Docker install, that Docker and the Compose plugin work, and
+#      which release the install runs: the newest of .env's OTODOCK_VERSION (else the compose
+#      file's default) and the release that last migrated the database.
 #   2. Downloads the target release's docker-compose.yml and docker-compose.phone.yml to a temporary
-#      folder and checks them against this install's own .env. Nothing has changed yet, so a value
-#      the new files refuse (a host name in OTO_AUDIOSOCKET_PUBLIC_HOST, say) stops the upgrade here
-#      with the old stack still running. So does an override that mounts a shared folder or an engine
-#      for otodock-proxy only: chats run in otodock-compute. A phone publish address the files accept
-#      but this host does not hold draws a warning.
-#   3. Dumps the database to backups/upgrade-<time>/ (--no-db-backup skips it) and copies .env and
-#      the compose files next to the dump.
-#   4. Puts the new compose files in place and sets at most three lines in .env:
+#      folder and checks them against this install's own .env, the Docker Engine and Compose
+#      floor, the yes/no values and the free disk where Docker keeps its images
+#      (OTODOCK_MIN_FREE_GB, 13 by default, 0 skips it; not needed when every image of the target
+#      is here already). Nothing has changed yet, so a refusal leaves the old stack running. A
+#      phone publish address the files accept but this host does not hold draws a warning. The
+#      upgrade notes and the names of the settings new in the release are printed; a dry run
+#      ends here.
+#   3. Copies .env and the compose files to backups/upgrade-<time>/.
+#   4. Puts the new compose files in place and sets at most three lines in .env, its own:
 #      OTODOCK_VERSION=<target>, COMPOSE_FILE when an override file or the phone overlay must be
 #      listed on it, COLLABORA_SSL_TERMINATION when the target's Collabora reads it and it does not
-#      match DASHBOARD_PUBLIC_URL's scheme (true for https). The names of the settings new in the
-#      release are printed for you to review in config.env.example.
-#   5. Pulls every image. When the target release keeps the recover bin (the deleted files the
-#      dashboard can restore for 7 days) on its own volume and the running server still holds it
-#      inside its container, copies it into that volume first, so the upgrade does not drop it. A
-#      server of 2.0.0 or later then waits for the chats and tasks that are running (up to
-#      OTODOCK_DRAIN_BOUND_S seconds, 600 by default) and holds what is new. An older one cannot
-#      wait: the script says so before anything changes. Then stops Collabora, whose open documents
-#      save to the server still running, runs docker compose up -d --remove-orphans and waits for
-#      the server to report healthy: up to OTODOCK_UPGRADE_WAIT_S seconds (300 by default; a
-#      release's first boot migrates the database, minutes on a small host).
+#      match DASHBOARD_PUBLIC_URL's scheme (true for https). It sets them on .env as it is at that
+#      moment, holding flock(2) on the file, the lock a writer of the file is to take (the server's
+#      writer takes it from the release that writes the key into .env); every other line stays.
+#   5. Pulls every image while the running stack keeps serving.
+#   6. Asks the running server to wait for the chats and tasks that are running (up to
+#      OTODOCK_DRAIN_BOUND_S seconds, 600 by default) and to hold what is new.
+#   7. Dumps the database into the folder of step 3 (--no-db-backup skips it), asking for the hold
+#      again every five minutes while the dump runs.
+#   8. Stops Collabora, whose open documents save to the server still running, and runs
+#      docker compose up -d --remove-orphans.
+#   9. Waits for the server to report healthy, then for every service of the stack, each up to
+#      OTODOCK_UPGRADE_WAIT_S seconds (300 by default; a release's first boot migrates the
+#      database, minutes on a small host), and keeps .env as the new release left it in the folder
+#      (.env.after-update).
 #
 # Two failure regimes. A step that fails BEFORE docker compose up (a download, the file check, the
-# pull) puts .env and the compose files back from the copy: the old stack keeps running its old
-# images and nothing was migrated. So does a docker compose up that fails before anything of the new
-# release ran (the new containers could not be created, say): the old files go back, the old release
-# starts again, and the script says what failed. Once a container of the new release has started,
-# the database may already be migrated forward, and the old compose files do not undo that: the
-# script then leaves the new files in place and prints the recovery (fix the cause and re-run, or go
-# back with the dump and restore.sh).
+# pull, the wait, the dump) puts the compose files back from the copy and its own lines of .env
+# back to what the copy holds, and the server takes new work again: the old stack keeps running
+# its old images and nothing was migrated. So does a docker compose up that fails before anything
+# of the new release ran (the new containers could not be created, say): the old files go back,
+# the old release starts again, and the script says what failed. Once a container of the new
+# release has started, the database may already be migrated forward and .env may hold lines the
+# new release wrote: the script then leaves the new files in place and prints the way back (the
+# compose files and the version line from the folder, .env kept, the dump through restore.sh).
 #
 # OTODOCK_COMPOSE_PROJECT names the compose project, as for backup.sh and restore.sh. Unset, it is the
 # one docker compose resolves for this folder (otodock by default), and it must hold the database.
 #
 # Testing a release before it is published (maintainers):
-#   bash upgrade.sh --to 1.7.0-rc1 --compose-dir <folder>
-# reads docker-compose.yml, docker-compose.phone.yml and, when present, config.env.example,
-# CHANGELOG.md and scripts/compose_mounts.py from <folder> instead of the published release, and
-# runs images that are present locally even when the registry does not have them.
+#   bash upgrade.sh --to 2.1.0-rc1 --compose-dir <folder>
+# reads docker-compose.yml, docker-compose.phone.yml and, when present, config.env.example and
+# CHANGELOG.md from <folder> instead of the published release, and runs images that are present
+# locally even when the registry does not have them.
 set -euo pipefail
 
 # The copies of .env and every dump hold secrets: keep them private.
@@ -58,6 +67,9 @@ umask 077
 REPO="OtoDock/oto-dock"
 RAW="https://raw.githubusercontent.com/${REPO}"
 DOCS="https://docs.otodock.io/administration/upgrading"
+# The oldest release this script updates: an older install updates with that release's own script
+# first. restore.sh names the same release.
+OLDEST_RELEASE=2.0.0
 # What the update waits for after the swap, in order (one drain covers both).
 ROLL=(otodock-proxy otodock-compute)
 
@@ -69,7 +81,7 @@ usage() {
     cat <<'EOF'
 usage: bash upgrade.sh [--to <version>] [--dry-run] [--no-db-backup] [--compose-dir <folder>]
 
-  --to <version>          the release to move to (1.7.0 or v1.7.0); default: the latest release
+  --to <version>          the release to move to (2.1.0 or v2.1.0); default: the latest release
   --dry-run               print every step, change nothing
   --no-db-backup          skip the database dump (only when you have a fresh backup of your own)
   --compose-dir <folder>  read the compose files from <folder> instead of the published
@@ -103,7 +115,7 @@ done
 
 VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
 if [ -n "$TO" ] && ! [[ "$TO" =~ $VERSION_RE ]]; then
-    fail "'$TO' is not a release version (expected 1.7.0 or v1.7.0)."
+    fail "'$TO' is not a release version (expected 2.1.0 or v2.1.0)."
 fi
 if [ -n "$COMPOSE_DIR" ]; then
     [ -n "$TO" ] || fail "--compose-dir needs --to <version>: the version the candidate images carry."
@@ -171,31 +183,105 @@ env_keys() { # env_keys <file>
         | LC_ALL=C sort -u
 }
 
-# .env rewritten with KEY=<value> on every active line that sets KEY, else one
-# appended line, none when <value> is <default> (what an absent line means).
-set_env_line() { # set_env_line <in> <out> <KEY> <value> <default>
-    awk -v k="$3" -v val="$4" -v dflt="$5" '
-        { line = $0; sub(/\r$/, "", line); sub(/^[ \t]*/, "", line); sub(/^export[ \t]+/, "", line)
-          if (match(line, "^" k "[ \t]*=")) { print k "=" val; found = 1; next } }
-        { print }
-        END { if (!found && val != dflt) print k "=" val }' "$1" > "$2"
-}
-
 # Whether the Docker Engine API version <v> is at least <major>.<minor>.
 api_at_least() { # api_at_least <v> <major> <minor>
     awk -v v="$1" -v M="$2" -v m="$3" 'BEGIN { n = split(v, a, "."); if (n < 2) exit 1
         exit !((a[1] + 0 > M) || (a[1] + 0 == M && a[2] + 0 >= m)) }'
 }
 
-# .env rewritten with OTODOCK_VERSION=<version> (every line that sets it, commented out or not, else
-# one appended line) and, when a fourth argument is given, COMPOSE_FILE=<value> (every active line,
-# else one appended line). Every other line is copied as it is.
-rewrite_env() { # rewrite_env <in> <out> <version> [<COMPOSE_FILE value>]
-    awk -v ver="$3" -v cf="${4-}" -v setcf="${4+1}" '
-        /^[ \t]*#?[ \t]*(export[ \t]+)?OTODOCK_VERSION[ \t]*=/ { print "OTODOCK_VERSION=" ver; v = 1; next }
-        setcf && /^[ \t]*(export[ \t]+)?COMPOSE_FILE[ \t]*=/ { print "COMPOSE_FILE=" cf; c = 1; next }
-        { print }
-        END { if (!v) print "OTODOCK_VERSION=" ver; if (setcf && !c) print "COMPOSE_FILE=" cf }' "$1" > "$2"
+# Runs <command> holding flock(2) on .env, waited for up to 60 seconds: the lock a writer of the file
+# is to take (the server's writer takes it from the release that writes the key into .env). A host
+# with no flock, or whose flock cannot lock the file, runs it without the lock.
+env_locked() { # env_locked <command>...
+    local rc=0
+    {
+        flock -w 60 -E 40 9 2>/dev/null || rc=$?
+        if [ "$rc" -eq 40 ]; then
+            warn "another program kept .env locked for 60 seconds, so this script did not change it."
+            return 1
+        fi
+        "$@"
+    } 9<>.env
+}
+
+# The lines of .env this script owns: OTODOCK_VERSION (a commented-out line too) and active lines
+# of COMPOSE_FILE and COLLABORA_SSL_TERMINATION. own_key sets OWN_KEY to the one <line> sets and
+# OWN_I to its place among the keys given.
+own_key() { # own_key <line> <KEY>...
+    local k c re i=0
+    for k in "${@:2}"; do
+        c=""
+        [ "$k" != OTODOCK_VERSION ] || c='(#[[:space:]]*)?'
+        re="^[[:space:]]*${c}(export[[:space:]]+)?${k}[[:space:]]*="
+        if [[ "$1" =~ $re ]]; then
+            OWN_KEY="$k"
+            OWN_I="$i"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Sets the script's own lines on .env as it is at that moment, read and written back in place (the
+# running proxy has .env bind-mounted, and its owner and mode stay) under env_locked. Every other
+# line stays as it is, byte for byte.
+#   set_own_lines <KEY> <value>...        every line of KEY becomes KEY=<value>; with none, one is
+#                                         appended (none for COLLABORA_SSL_TERMINATION=false, what an
+#                                         absent line means)
+#   set_own_lines --from <copy> <KEY>...  the lines of KEY become the copy's lines of KEY, one for
+#                                         one in their places, the rest appended; none when the copy
+#                                         has none
+set_own_lines() {
+    local from=""
+    if [ "$1" = --from ]; then from="$2"; shift 2; fi
+    env_locked write_own_lines "$from" "$@"
+}
+write_own_lines() {
+    local from="$1" line nl k i j add out="" keys=() vals=() ats=() seens=() ck=() cl=()
+    shift
+    if [ -n "$from" ]; then
+        keys=("$@")
+        while IFS= read -r line || [ -n "$line" ]; do
+            if own_key "$line" ${keys[@]+"${keys[@]}"}; then ck+=("$OWN_KEY"); cl+=("$line"); fi
+        done < "$from"
+    else
+        while [ $# -gt 1 ]; do keys+=("$1"); vals+=("$2"); shift 2; done
+    fi
+    for ((i = 0; i < ${#keys[@]}; i++)); do ats[i]=0; seens[i]=""; done
+    while :; do
+        nl=$'\n'
+        IFS= read -r line || { [ -n "$line" ] || break; nl=""; }
+        if ! own_key "$line" ${keys[@]+"${keys[@]}"}; then
+            out+="$line$nl"
+        elif [ -z "$from" ]; then
+            out+="$OWN_KEY=${vals[OWN_I]}$nl"
+            seens[OWN_I]=1
+        else
+            k="$OWN_KEY"
+            i="$OWN_I"
+            for ((j = ats[i]; j < ${#cl[@]}; j++)); do
+                if [ "${ck[j]}" = "$k" ]; then out+="${cl[j]}$nl"; break; fi
+            done
+            ats[i]=$((j + 1))
+        fi
+        [ -n "$nl" ] || break
+    done < .env
+    for ((i = 0; i < ${#keys[@]}; i++)); do
+        k="${keys[i]}"
+        add=""
+        if [ -n "$from" ]; then
+            for ((j = ats[i]; j < ${#cl[@]}; j++)); do
+                if [ "${ck[j]}" = "$k" ]; then add+="${cl[j]}"$'\n'; fi
+            done
+        elif [ -z "${seens[i]}" ] && [ "$k=${vals[i]}" != COLLABORA_SSL_TERMINATION=false ]; then
+            add="$k=${vals[i]}"$'\n'
+        fi
+        [ -n "$add" ] || continue
+        if [ -n "$out" ] && [ "${out: -1}" != $'\n' ]; then out+=$'\n'; fi
+        out+="$add"
+    done
+    printf '%s' "$out" | cmp -s - .env || printf '%s' "$out" > .env
 }
 
 # The platform's own container for a compose service of the project (the compose file names it
@@ -229,7 +315,7 @@ compose_check() {
 # the same named volumes beside the one that runs. Exported: every compose call names the same one.
 projects_with() { docker ps -a --filter "label=$1" --format '{{.Label "com.docker.compose.project"}}' | sort -u; }
 _held="$(projects_with com.docker.compose.service=otodock-postgres)"
-_dbs="${_held:+ These projects have an otodock-postgres service: $(paste -sd' ' <<<"$_held").}"
+_dbs="${_held:+ These projects have an otodock-postgres service: $(paste -sd' ' - <<<"$_held").}"
 if [ -n "${OTODOCK_COMPOSE_PROJECT:-}" ]; then
     PROJECT="$OTODOCK_COMPOSE_PROJECT"
 else
@@ -248,7 +334,7 @@ host_holds_ipv4() { # host_holds_ipv4 <address>
     case "$1" in 0.0.0.0|127.*) return 0 ;; esac
     command -v ip >/dev/null 2>&1 || return 0
     addrs="$(ip -o -4 addr show 2>/dev/null)" || return 0
-    printf '%s\n' "$addrs" | awk '{ sub(/\/.*/, "", $4); print $4 }' | grep -qxF -- "$1"
+    grep -qxF -- "$1" <<< "$(awk '{ sub(/\/.*/, "", $4); print $4 }' <<< "$addrs")"
 }
 
 # Is A an older release than B? The one version rule the server and
@@ -273,67 +359,13 @@ version_lt() { # version_lt <A> <B>
     return 1
 }
 
-# The running server container that still keeps the recover bin in its own writable layer, when the
-# target release mounts a volume there: printed, or nothing when there is nothing to carry. The bin
-# is safe to carry again into a volume that already holds part of it (entry names are unique), so
-# only the server's own mount decides, never whether the volume exists (a run stopped mid-copy, or
-# an up that failed before the server, leaves one).
-bin_to_carry() {
-    local vols old mounts
-    vols="$(compose_check "${CHECK_ARGS[@]}" config --volumes 2>/dev/null)" || return 0
-    printf '%s\n' "$vols" | grep -qxF "$BIN_VOLUME" || return 0
-    old="$(platform_container otodock-proxy -a)" || return 0
-    [ -n "$old" ] || return 0
-    mounts="$(docker inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$old" 2>/dev/null)" || return 0
-    if printf '%s\n' "$mounts" | grep -qxF "$BIN_DIR"; then
-        return 0
-    fi
-    # Into a file first: the diff of a server container runs to tens of thousands of lines, and grep
-    # -q leaving the pipe early would fail the pipeline under pipefail.
-    docker diff "$old" > "$TMP/server.diff" 2>/dev/null || return 0
-    grep -qxE "[AC] $BIN_DIR" "$TMP/server.diff" || return 0
-    printf '%s' "$old"
-}
-
-# Copy the recover bin out of the old server container into the volume the target release mounts,
-# through the target's own one-shot init service (root, no network), which owns it for the server
-# afterwards. Never fatal: the bin is a safety net, and the database and the agents do not depend on
-# it.
-carry_recover_bin() { # carry_recover_bin <old server container>
-    local old="$1" need_k="" bytes free_k root
-    if [ "$(docker inspect -f '{{.State.Status}}' "$old" 2>/dev/null || true)" = running ]; then
-        need_k="$(docker exec "$old" du -sk "$BIN_DIR" 2>/dev/null | awk '{print $1}' || true)"
-    else
-        bytes="$(docker inspect --size -f '{{.SizeRw}}' "$old" 2>/dev/null || true)"
-        [[ "$bytes" =~ ^[0-9]+$ ]] && need_k=$((bytes / 1024))
-    fi
-    root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
-    free_k=""
-    [ -n "$root" ] && free_k="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
-    if [[ "$need_k" =~ ^[0-9]+$ ]] && [[ "$free_k" =~ ^[0-9]+$ ]] \
-            && [ $((need_k + 2 * 1024 * 1024)) -gt "$free_k" ]; then
-        warn "not enough free disk to copy the recover bin ($((need_k / 1024)) MB, $((free_k / 1024)) MB free):
-  the files deleted in the last 7 days cannot be restored after this upgrade."
-        return 0
-    fi
-    say "copying the recover bin (files deleted in the last 7 days) into the $BIN_VOLUME volume"
-    if ! docker cp "$old:$BIN_DIR" - | docker compose run --rm --no-deps -T otodock-agents-init \
-            sh -c "mountpoint -q $BIN_DIR || exit 3; tar -x -C $BIN_DIR --strip-components=1 && chown -R 1000:1000 $BIN_DIR && chmod 0700 $BIN_DIR"; then
-        warn "could not copy the recover bin: some files deleted in the last 7 days may not
-  be restorable after the upgrade. The upgrade goes on."
-    fi
-}
-
 # --- the wait for open work ---------------------------------------------------
-# A server of 2.0.0 or later waits for its open work, then holds what is new until it stops
-# (admin_cli.py drain); an older one has no such command. The bound: the shell's
-# OTODOCK_DRAIN_BOUND_S, else .env's, else 600 seconds.
+# The running server waits for its open work, then holds what is new until it stops (admin_cli.py
+# drain). The bound: the shell's OTODOCK_DRAIN_BOUND_S, else .env's, else 600 seconds.
 ADMIN_CLI=(/opt/otodock/proxy/venv/bin/python /opt/otodock/proxy/admin_cli.py)
 DRAINED=false
 DRAIN_BOUND="${OTODOCK_DRAIN_BOUND_S:-$(env_value OTODOCK_DRAIN_BOUND_S .env || true)}"
 if [[ "$DRAIN_BOUND" =~ ^[0-9]+$ ]]; then DRAIN_BOUND=$((10#$DRAIN_BOUND)); else DRAIN_BOUND=600; fi
-
-can_drain() { [ -n "$FROM" ] && ! version_lt "${FROM%%-rc*}" 2.0.0; }
 
 span() { # span <seconds>: "10 minutes", "90 seconds"
     local n="$1" unit=second
@@ -342,31 +374,18 @@ span() { # span <seconds>: "10 minutes", "90 seconds"
     printf '%s %s' "$n" "$unit"
 }
 
-# Said before anything changes, in the dry run too: at a terminal, ten seconds to stop.
-cannot_wait() {
-    say "This install runs ${FROM:-an older release}, which cannot wait for open work. Chats and tasks that are
-  running when the update starts are cut, and they do not continue by themselves. Run the update when nothing
-  is running. From 2.0 on an update waits for open work. After this update, Claude Code and Codex chats run in
-  a new container, otodock-compute."
-    if ! $DRY_RUN && [ -t 0 ] && [ -t 1 ]; then
-        say "Press Ctrl+C to stop now. The update goes on in 10 seconds."
-        sleep 10
-    fi
-}
-
 # The server waits for the open work of every service of ROLL and holds what is new, its lines
 # printed as this script's own. Never fatal: a server that does not answer is cut.
 drain_before_swap() {
     local cid line
     cid="$(platform_container otodock-proxy || true)"
-    if can_drain && [ -n "$cid" ]; then
+    if [ -n "$cid" ]; then
         say "waiting for open work, up to $(span "$DRAIN_BOUND"), before the swap"
         DRAINED=true
-        if ! docker exec "$cid" "${ADMIN_CLI[@]}" drain --bound "$DRAIN_BOUND" 2>&1 \
+        if ! docker exec "$cid" ${ADMIN_CLI[@]+"${ADMIN_CLI[@]}"} drain --bound "$DRAIN_BOUND" 2>&1 \
                 | while IFS= read -r line; do say "$line"; done; then
             case "${PIPESTATUS[0]}" in
                 3) warn "No server is running, so no work is open. The update goes on." ;;
-                2) warn "The running server is older than 2.0 and cannot wait. Open work is cut by the update." ;;
                 *) warn "The running server did not say it had finished, so the update does not wait. Open work is cut and continues after the update." ;;
             esac
         fi
@@ -375,12 +394,51 @@ drain_before_swap() {
     [ -z "$cid" ] || docker logs --tail 1000 "$cid" >"$SNAP/otodock-proxy.log" 2>&1 || true
 }
 
+# The server lets a hold lapse when nobody asks for it again within 15 minutes, and a dump can outlast
+# that: while it runs, the drain is asked again every HOLD_RENEW_S seconds, until stop_renewing.
+# A TERM ends the loop and its step at once: the pause and the ask each run behind `wait`, and the
+# trap ends the one that runs. Neither holds a file of the script's (the loop's output goes nowhere),
+# so a step left behind by a TERM between two steps only runs out its own time. A killed script runs no
+# trap: the loop ends at its next step, and the server's own lapse then ends the hold.
+# OTODOCK_UPGRADE_TEST_HOLD_RENEW_S is the tests' stand-in for the five minutes.
+HOLD_RENEW_S="${OTODOCK_UPGRADE_TEST_HOLD_RENEW_S:-300}"
+HOLD_PID=""
+# The system's own sleep by its path: a timer that waits whole seconds or a fraction on Linux
+# and macOS alike, and leaves the command `sleep` as the shell finds it.
+SYSTEM_SLEEP=/bin/sleep
+[ -x "$SYSTEM_SLEEP" ] || SYSTEM_SLEEP="sleep"
+renew_hold() { # renew_hold <server container>
+    local step=""
+    trap 'kill $step 2>/dev/null; exit 0' TERM
+    while :; do
+        "$SYSTEM_SLEEP" "$HOLD_RENEW_S" & step=$!
+        wait "$step" || true
+        kill -0 "$$" 2>/dev/null || exit 0
+        docker exec "$1" ${ADMIN_CLI[@]+"${ADMIN_CLI[@]}"} drain --bound "$DRAIN_BOUND" --quiet & step=$!
+        wait "$step" || true
+    done
+}
+# A TERM that arrives between two steps waits for the next one to start: after a second, KILL.
+stop_renewing() {
+    local i
+    [ -n "$HOLD_PID" ] || return 0
+    kill "$HOLD_PID" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$HOLD_PID" 2>/dev/null || break
+        "$SYSTEM_SLEEP" 0.1
+    done
+    kill -KILL "$HOLD_PID" 2>/dev/null || true
+    wait "$HOLD_PID" 2>/dev/null || true
+    HOLD_PID=""
+}
+
 # Calls the drain off when the old server goes on running. Quiet, never fatal.
 undo_drain() {
     local cid
+    stop_renewing
     $DRAINED || return 0
     cid="$(platform_container otodock-proxy 2>/dev/null || true)"
-    [ -z "$cid" ] || docker exec "$cid" "${ADMIN_CLI[@]}" resume >/dev/null 2>&1 || true
+    [ -z "$cid" ] || docker exec "$cid" ${ADMIN_CLI[@]+"${ADMIN_CLI[@]}"} resume >/dev/null 2>&1 || true
 }
 
 # The rest of ROLL, never fatal: until it signs in, chats, tasks and calls are refused.
@@ -390,36 +448,10 @@ wait_for_compute() {
     for svc in "${ROLL[@]:1}"; do
         [ -n "$cid" ] && [ -n "$(platform_container "$svc" || true)" ] || continue
         say "waiting for the compute machine to sign in"
-        docker exec "$cid" "${ADMIN_CLI[@]}" compute --wait "${OTODOCK_UPGRADE_WAIT_S:-300}" 2>&1 \
+        docker exec "$cid" ${ADMIN_CLI[@]+"${ADMIN_CLI[@]}"} compute --wait "${OTODOCK_UPGRADE_WAIT_S:-300}" 2>&1 \
             | while IFS= read -r line; do say "$line"; done \
             || warn "It may still be preparing its tools. To see why, run docker compose logs $svc in $PWD."
     done
-}
-
-# Chats run in otodock-compute: a shared folder or an engine an override mounts for otodock-proxy
-# only stops the update. A sandbox privilege it hands otodock-proxy is named. The target's compare
-# (compose_mounts.py, downloaded beside the compose files, else <image>'s own copy) reads the files
-# the upgraded stack loads, with <image>'s Python and no network. False: the compare did not run.
-check_shared_folders() { # check_shared_folders <image>
-    local found split extra msg src=(/opt/otodock/scripts/compose_mounts.py)
-    [ -n "$1" ] || return 1
-    [ ! -f "$NEW/compose_mounts.py" ] || src=(-c "$(cat "$NEW/compose_mounts.py")")
-    found="$(compose_check "${CHECK_ARGS[@]}" config --format json 2>/dev/null | docker run --rm -i --network none \
-        --entrypoint /opt/otodock/proxy/venv/bin/python "$1" "${src[@]}" 2>/dev/null)" || return 1
-    extra="$(printf '%s\n' "$found" | sed -n 's/^proxy: //p' | paste -sd, - | sed 's/,/, /g')"
-    [ -z "$extra" ] || warn "Your compose override sets $extra for otodock-proxy. The server needs none of it
-  now: chats run in otodock-compute. You can delete those lines. If you set an AppArmor profile there
-  for the chats, set OTODOCK_APPARMOR_PROFILE in .env instead: otodock-compute reads it."
-    split="$(printf '%s\n' "$found" | sed -n '/^\//p' | paste -sd, - | sed 's/,/, /g')"
-    [ -n "$split" ] || return 0
-    msg="Your compose override mounts $split for otodock-proxy only. Chats run in otodock-compute,
-  which must see the same folders. Add the same mounts under otodock-compute in your override,
-  then run the update again right away:
-      OTODOCK_COMPOSE_PROJECT=$PROJECT bash upgrade.sh --to $TARGET${COMPOSE_DIR:+ --compose-dir $COMPOSE_DIR}"
-    $HAD_COMPUTE || msg="$msg
-  Until then docker compose in this folder refuses the override, because ${FROM:-this release}
-  has no otodock-compute. The running containers are not affected."
-    if $DRY_RUN; then warn "$msg (the real run stops here)"; else fail "$msg"; fi
 }
 
 # --- cleanup and restore on exit ----------------------------------------------
@@ -432,9 +464,8 @@ TMP=""
 SNAP=""
 DUMP=""
 CONFIG_FILES=(.env docker-compose.yml docker-compose.phone.yml docker-compose.override.yml)
-# The recover bin: the server's copies of deleted and overwritten files.
-BIN_DIR=/opt/otodock/recover-bin
-BIN_VOLUME=otodock-recover-bin
+# The lines of .env this run set: the ones restore_config sets back.
+OWN_SET=()
 
 # Replace a compose file atomically, keeping the mode of the one it replaces.
 put_file() { # put_file <source> <dest>
@@ -447,25 +478,41 @@ put_file() { # put_file <source> <dest>
     mv -f "$2.upgrade-tmp" "$2"
 }
 
+# The compose files back from the copy (CONFIG_FILES after .env), and the lines of .env this run set
+# back to the copy's lines. Every other line of .env stays as it is now: the server may have written
+# it since the copy.
 restore_config() {
     local f bad=()
-    for f in "${CONFIG_FILES[@]}"; do
+    for f in "${CONFIG_FILES[@]:1}"; do
         if [ -f "$SNAP/$f" ]; then
-            if [ "$f" = .env ]; then
-                # In place: the running proxy has this very file bind-mounted.
-                cmp -s "$SNAP/$f" "$f" || cat "$SNAP/$f" > "$f" || bad+=("$f")
-            else
-                cmp -s "$SNAP/$f" "$f" || put_file "$SNAP/$f" "$f" || bad+=("$f")
-            fi
+            cmp -s "$SNAP/$f" "$f" || put_file "$SNAP/$f" "$f" || bad+=("$f")
         else
             rm -f "$f" || bad+=("$f")   # this run created it
         fi
     done
     if [ "${#bad[@]}" -gt 0 ]; then
-        warn "could not put back ${bad[*]}: copy them from $SNAP by hand."
+        warn "could not put back ${bad[*]+${bad[*]}}: copy them from $SNAP by hand."
+    fi
+    if [ "${#OWN_SET[@]}" -gt 0 ] && ! set_own_lines --from "$SNAP/.env" ${OWN_SET[@]+"${OWN_SET[@]}"}; then
+        warn "could not set back ${OWN_SET[*]+${OWN_SET[*]}} in .env: set each as $SNAP/.env has it, and leave
+  the other lines of .env as they are."
+        bad+=(.env)
+    fi
+    [ "${#bad[@]}" -eq 0 ]
+}
+
+# .env as the new release left it, beside the copy taken before (mode 0600), read under env_locked:
+# never a half-written file.
+keep_env_after() {
+    local kept="$SNAP/.env.after-update"
+    [ -n "$SNAP" ] && [ -d "$SNAP" ] || return 1
+    if ! { env_locked cp .env "$kept.part" && chmod 600 "$kept.part" && mv -f "$kept.part" "$kept"; }; then
+        rm -f "$kept.part"
         return 1
     fi
+    KEPT_LINE="The settings file as $TARGET left it is kept as $kept."
 }
+KEPT_LINE=""
 
 # Docker's StartedAt for a container that never started.
 NEVER_STARTED=0001-01-01T00:00:00Z
@@ -495,7 +542,7 @@ ran_since_up() {
     while read -r line; do
         [ -n "$line" ] || continue
         [ "${line#* }" = "$NEVER_STARTED" ] && continue
-        printf '%s\n' "$BEFORE_UP" | grep -qxF -- "$line" && continue
+        grep -qxF -- "$line" <<< "$BEFORE_UP" && continue
         return 0
     done <<< "$now"
     return 1
@@ -506,7 +553,7 @@ ran_since_up() {
 # back when free. The old release's up trips over both otherwise: Compose 2.26 removes the old
 # container, then stops on the name.
 clear_failed_up() {
-    local rows id name state names
+    local rows id name state names renamed
     rows="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}} {{.Names}}')" || return 1
     while read -r id name; do
         [ -n "$id" ] || continue
@@ -518,9 +565,10 @@ clear_failed_up() {
     done <<< "$rows"
     rows="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}} {{.Names}}')" || return 1
     names="$(docker ps -a --format '{{.Names}}')" || return 1
+    renamed='^[0-9a-f]{12}_(.+)$'
     while read -r id name; do
-        [[ "$name" =~ ^[0-9a-f]{12}_(.+)$ ]] || continue
-        printf '%s\n' "$names" | grep -qxF "${BASH_REMATCH[1]}" && continue
+        [[ "$name" =~ $renamed ]] || continue
+        grep -qxF "${BASH_REMATCH[1]}" <<< "$names" && continue
         say "renaming $name back to ${BASH_REMATCH[1]}"
         docker rename "$id" "${BASH_REMATCH[1]}" || return 1
     done <<< "$rows"
@@ -553,6 +601,56 @@ wait_for_server() {
         fi
         sleep 5
         waited=$((waited + 5))
+    done
+}
+
+# Every container of the project once the server is healthy, up to OTODOCK_UPGRADE_WAIT_S. One whose
+# restart policy is no is not judged: a one-shot the server waits for stopped the start already
+# when it failed, and the render browser starts on demand. Up is running, and healthy when it has a
+# healthcheck. Still starting when the wait ends: a warning. Restarting, unhealthy or stopped: each
+# service named with its log command, and 1.
+wait_for_services() {
+    local limit="${OTODOCK_UPGRADE_WAIT_S:-300}" waited=0 id policy status health svc failed starting restarting
+    local settling was_restarting=""
+    say "waiting for every service of the stack to start"
+    while :; do
+        failed="" starting="" restarting="" settling=""
+        while read -r id; do
+            [ -n "$id" ] || continue
+            read -r policy status health svc <<< "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{index .Config.Labels "com.docker.compose.service"}}' "$id" 2>/dev/null || true)"
+            [ "${policy:-no}" != no ] || continue
+            if [ "$status" = restarting ]; then
+                restarting+=" ${svc:-$id}"
+            elif [ "$status" != running ] || [ "$health" = unhealthy ]; then
+                failed+=" ${svc:-$id}"
+            elif [ "$health" = starting ]; then
+                starting+=" ${svc:-$id}"
+            elif [[ "$was_restarting " == *" ${svc:-$id} "* ]]; then
+                settling+=" ${svc:-$id}"
+            fi
+        done <<< "$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}}' || true)"
+        # A service may restart once while it starts: one seen restarting counts once two looks in a
+        # row find it running, and fails when the wait ends before that.
+        [ "$waited" -lt "$limit" ] || failed+="$restarting$settling"
+        failed="$(tr ' ' '\n' <<< "$failed" | sed '/^$/d' | sort -u | paste -sd' ' -)"
+        if [ -n "$failed" ]; then
+            warn "The update started $TARGET, but these services are not running: ${failed// /, }. To see
+  why, run: docker compose logs $failed. Fix the cause and run the update again."
+            return 1
+        fi
+        if { [ -z "$starting" ] && [ -z "$restarting" ] && [ -z "$settling" ]; } || [ "$waited" -ge "$limit" ]; then
+            break
+        fi
+        was_restarting="$restarting"
+        sleep 5
+        waited=$((waited + 5))
+    done
+    for svc in $(tr ' ' '\n' <<< "$starting" | sort -u); do
+        if [ "$svc" = otodock-compute ]; then
+            warn "$svc is still starting. Chats and tasks wait until it is ready. To watch it, run: docker compose ps"
+        else
+            warn "$svc is still starting. To watch it, run: docker compose ps"
+        fi
     done
 }
 
@@ -593,62 +691,92 @@ roll_back() {
     STAGE=rollback
     WAIT_HINT=""
     warn "the upgrade to $TARGET failed before the new server started (the error is above):
-  putting ${FROM:-the old release} back"
+  putting $FROM back"
     restore_config || exit 1
     clear_failed_up || { warn "could not clear what the failed start left (docker ps -a shows it)."; exit 1; }
-    compose_check config -q >/dev/null 2>&1 || exit 1 # an up of files compose refuses starts nothing: on_exit says why
-    say "starting ${FROM:-the old release} again (docker compose up -d --remove-orphans)"
+    compose_check config -q >/dev/null || exit 1 # an up of files compose refuses starts nothing
+    say "starting $FROM again (docker compose up -d --remove-orphans)"
     start_and_wait || exit 1
     STAGE=rolledback
     undo_drain
-    warn "this install is back on ${FROM:-the old release}, with the files from $SNAP in place.
+    warn "this install is back on $FROM, with the files from $SNAP in place.
   Nothing was migrated. Fix the cause (the error above), then re-run
       bash upgrade.sh --to $TARGET"
     exit 1
 }
 
-refused() { compose_check config -q >/dev/null 2>&1 || printf "\n  docker compose refuses this folder's files now. If your override names otodock-compute, %s: %s has no such service." "$1" "${FROM:-the old release}"; }
+# The way back once the new release ran: the compose files and the version line from <folder>,
+# .env kept as it is (the new release may have written to it), the database through restore.sh
+# from <folder>, or from the person's own backup when the run took no copy ("own").
+way_back() { # way_back <release> <folder> [own]
+    local release="$1" folder="$2" files=docker-compose.yml step4 since="the update started"
+    [ ! -f "$folder/docker-compose.phone.yml" ] || files="docker-compose.yml and docker-compose.phone.yml"
+    if [ "${3:-}" = own ]; then
+        step4="4. Restore your own backup of the database, taken before the update, with restore.sh."
+        since="your backup was taken"
+    elif [ -f restore.sh ]; then
+        step4="4. Run: bash restore.sh $folder"
+    else
+        step4="4. Download the restore script, then run it:
+       curl -fsSLO $RAW/v$TARGET/scripts/restore.sh
+       bash restore.sh $folder"
+    fi
+    warn "To go back to $release:
+  1. Copy $files from $folder into this folder.
+  2. In .env, set OTODOCK_VERSION=$release. Leave the rest of .env as it is. Do not copy the old .env back.
+  3. Run: docker compose stop otodock-proxy otodock-compute file-tools
+  $step4
+  5. Run: docker compose up -d
+  Going back puts the database back as it was when $since. What people did in OtoDock
+  since then is lost. Files that agents wrote since then stay. An engine or account that signed in
+  again since may ask to sign in again."
+}
+
 on_exit() {
     local rc=$? f
     set +e
-    for f in "${CONFIG_FILES[@]}"; do rm -f "$f.upgrade-tmp"; done
+    stop_renewing
+    for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do rm -f "$f.upgrade-tmp"; done
     [ -n "$DUMP" ] && rm -f "$DUMP.part"
     [ -n "$TMP" ] && rm -rf "$TMP"
     [ "$rc" -eq 0 ] && exit 0
     case "$STAGE" in
         check)
             [ -n "$SNAP" ] && rmdir "$SNAP" 2>/dev/null
-            warn "stopped before changing anything: the running stack was not touched.$(refused "run the update again, or take that part out to use docker compose until you do")" ;;
+            warn "Nothing was changed: the running stack was not touched." ;;
         armed)
             undo_drain
             if restore_config; then
-                warn "stopped before docker compose up: .env and the compose files are back as
-  they were (copies in $SNAP). The running stack was not touched and nothing
-  was migrated.$(refused "run the update again, or take that part out to use docker compose until you do")"
+                warn "stopped before docker compose up: the compose files and the lines this script
+  set in .env are back as they were (copies in $SNAP). The running stack was not
+  touched and nothing was migrated."
             fi ;;
         up)
             undo_drain
+            keep_env_after
             warn "the upgrade failed after docker compose up started (the error is above).
   The $TARGET files stay in place: the database may already be migrated to
-  $TARGET, and the ${FROM:-old} compose files do not undo a migration.
+  $TARGET, and the $FROM compose files do not undo a migration.
   To finish the upgrade: fix the cause (docker compose ps, then
   docker compose logs <service>), then re-run
       bash upgrade.sh --to $TARGET"
-            if [ -n "$DUMP" ]; then
-                warn "To go back to ${FROM:-the old release} instead: put back the files from $SNAP,
-  then restore the database with restore.sh $SNAP
-  ($DOCS#restoring-from-a-backup)."
+            [ -z "$KEPT_LINE" ] || warn "$KEPT_LINE"
+            if [ -n "$FIRST_RUN_DIR" ]; then
+                warn "$FIRST_RUN_LINE"
+                way_back "$FIRST_RUN_VERSION" "$FIRST_RUN_DIR"
+            elif [ -n "$DUMP" ]; then
+                way_back "$FROM" "$SNAP"
             else
-                warn "No dump was taken (--no-db-backup): going back to ${FROM:-the old release} needs
-  your own backup of the database, restored with restore.sh."
+                warn "No copy of the database was taken (--no-db-backup)."
+                way_back "$FROM" "$SNAP" own
             fi ;;
         rollback)
-            warn "putting ${FROM:-the old release} back did not finish (the message above).
-  Nothing ran the new release, so the database is as it was. Copy the files
-  from $SNAP back where they differ, remove the containers that
+            warn "putting $FROM back did not finish (the message above).
+  Nothing ran the new release, so the database is as it was. Copy the compose
+  files from $SNAP back where they differ, remove the containers that
       docker ps -a --filter label=com.docker.compose.project=$PROJECT
   shows as Created, give any <12 hex>_<name> one its name back (docker rename),
-  then run docker compose up -d.$(refused "take that part out first")"
+  then run docker compose up -d."
             if $DRAINED; then
                 warn "An old server still running holds new work. It takes new work again by itself
   within 15 minutes, or at once with: bash otodock-admin.sh resume"
@@ -667,7 +795,6 @@ if [ -z "$FROM" ]; then
 fi
 [[ "$FROM" =~ $VERSION_RE ]] || FROM=""
 FROM="${FROM#v}"
-HAD_COMPUTE=false; ! grep -q '^  otodock-compute:' docker-compose.yml || HAD_COMPUTE=true
 
 if [ -z "$TO" ]; then
     say "looking up the latest release"
@@ -683,10 +810,9 @@ if [ -n "$FROM" ] && version_lt "$TARGET" "$FROM"; then
   migrations only run forward. To go back, restore a backup taken on $TARGET."
 fi
 
-# The database records the release that last migrated it (schema_meta, since 1.8.0): a row newer
-# than the target is a downgrade whatever .env says, and one newer than .env's version (a
-# hand-edited .env, a restore) is the real starting point for the notes. Read-only; absent on a
-# 1.7.1 database or a stopped stack.
+# The database records the release that last migrated it (schema_meta): a row newer than the target
+# is a downgrade whatever .env says, and one newer than .env's version (a hand-edited .env, a
+# restore) is the real starting point. Read-only; absent on a stopped stack.
 DB_VERSION=""
 _pg="$(platform_container otodock-postgres || true)"
 if [ -n "$_pg" ]; then
@@ -707,17 +833,43 @@ if [ -n "$DB_VERSION" ]; then
         FROM_RAISED=true
     fi
 fi
-# 2.0 and later update from 1.9.1 only: that is the one path a release is tested on. The step
-# to 1.9.1 itself stays open from any release, an unknown release goes on, and a candidate
-# counts as its release.
-if [ -n "$FROM" ] && ! version_lt "${TARGET%%-*}" 2.0.0 && version_lt "${FROM%%-*}" 1.9.1; then
-    fail "This install runs $FROM. Update it to 1.9.1 first with bash upgrade.sh --to 1.9.1, then run this again."
+if [ -z "$FROM" ]; then
+    fail "The script could not read which release this install runs. Start OtoDock (docker compose
+  up -d). Then run this again."
+fi
+if version_lt "${FROM%%-*}" "$OLDEST_RELEASE"; then
+    fail "This install runs OtoDock $FROM. This script updates OtoDock $OLDEST_RELEASE and later.
+  Update to $OLDEST_RELEASE first. Run these two lines:
+      curl -fsSLO $RAW/v$OLDEST_RELEASE/scripts/upgrade.sh
+      bash upgrade.sh --to $OLDEST_RELEASE
+  They replace this script with the one for $OLDEST_RELEASE. When $OLDEST_RELEASE runs, download
+  this script again and run it."
 fi
 if [ "$FROM" = "$TARGET" ]; then
     say "this install is set to $TARGET already: its compose files and .env lines
   are brought in line with $TARGET again"
 else
-    say "upgrading from ${FROM:-an unknown release} to $TARGET"
+    say "upgrading from $FROM to $TARGET"
+fi
+# A second run (on the target already, or past .env's release by the database): its own folder
+# will hold a copy of the newer database, so the way back to the release before is the newest
+# folder of an earlier run whose copy is of an older release.
+BACKUP_ROOT="${OTODOCK_BACKUP_DIR:-./backups}"
+FIRST_RUN_LINE=""
+FIRST_RUN_DIR=""
+FIRST_RUN_VERSION=""
+if [ "$FROM" = "$TARGET" ] || $FROM_RAISED; then
+    for _m in "$BACKUP_ROOT"/upgrade-*/manifest; do
+        [ -f "$_m" ] || continue
+        _v="$(sed -n 's/^otodock_version=//p' "$_m" | head -n1)"
+        _d="${_m%/manifest}"
+        if [[ "$_v" =~ $VERSION_RE ]] && version_lt "$_v" "$FROM"; then
+            FIRST_RUN_LINE="The way back to $_v is the folder ${_d#./} of the first run."
+            FIRST_RUN_DIR="$_d"
+            FIRST_RUN_VERSION="$_v"
+        fi
+    done
+    [ -z "$FIRST_RUN_LINE" ] || say "$FIRST_RUN_LINE"
 fi
 
 TMP="$(mktemp -d)"
@@ -733,8 +885,8 @@ fetch() { # fetch <url> <dest>
 if [ -n "$COMPOSE_DIR" ]; then
     say "reading the $TARGET compose files from $COMPOSE_DIR (release candidate)"
     cp "$COMPOSE_DIR/docker-compose.yml" "$COMPOSE_DIR/docker-compose.phone.yml" "$NEW/"
-    for f in config.env.example CHANGELOG.md scripts/compose_mounts.py; do
-        [ -f "$COMPOSE_DIR/$f" ] && cp "$COMPOSE_DIR/$f" "$NEW/"
+    for f in config.env.example CHANGELOG.md; do
+        if [ -f "$COMPOSE_DIR/$f" ]; then cp "$COMPOSE_DIR/$f" "$NEW/"; fi
     done
 else
     say "downloading the $TARGET compose files"
@@ -744,7 +896,6 @@ else
     done
     fetch "$RAW/v$TARGET/config.env.example" "$NEW/config.env.example" 2>/dev/null || true
     fetch "$RAW/v$TARGET/CHANGELOG.md" "$NEW/CHANGELOG.md" 2>/dev/null || true
-    fetch "$RAW/v$TARGET/scripts/compose_mounts.py" "$NEW/compose_mounts.py" 2>/dev/null || true
 fi
 
 # The Upgrade notes of every release this upgrade crosses (FROM < X <= BOUND; the bound's alone when
@@ -792,8 +943,8 @@ print_notes() {
     ' "$NEW/CHANGELOG.md")"
     local of=""
     [ "$NOTES_BOUND" = "$TARGET" ] || of=", the notes of $NOTES_BOUND"
-    if printf '%s\n' "$notes" | grep -q '^  - '; then
-        say "upgrade notes from ${FROM:-the current release} to $TARGET$of (the entries that change a running install):"
+    if grep -q '^  - ' <<< "$notes"; then
+        say "upgrade notes from $FROM to $TARGET$of (the entries that change a running install):"
         printf '%s\n' "$notes" | grep -v '^$' | sed 's/^/    /' | fold -s -w 96
         echo
     else
@@ -821,13 +972,13 @@ if CF_OLD="$(env_value COMPOSE_FILE .env)"; then CF_HAS_LINE=true; fi
 TOKENS=()
 if $CF_HAS_LINE; then
     IFS=: read -r -a _toks <<< "$CF_OLD"
-    for t in "${_toks[@]}"; do [ -n "$t" ] && TOKENS+=("$t"); done
+    for t in ${_toks[@]+"${_toks[@]}"}; do [ -n "$t" ] && TOKENS+=("$t"); done
     PHONE=false
-    if has_token docker-compose.phone.yml "${TOKENS[@]}"; then PHONE=true; fi
-    if ! has_token docker-compose.yml "${TOKENS[@]}"; then
-        TOKENS=(docker-compose.yml "${TOKENS[@]}")
+    if has_token docker-compose.phone.yml ${TOKENS[@]+"${TOKENS[@]}"}; then PHONE=true; fi
+    if ! has_token docker-compose.yml ${TOKENS[@]+"${TOKENS[@]}"}; then
+        TOKENS=(docker-compose.yml ${TOKENS[@]+"${TOKENS[@]}"})
     fi
-    if $HAVE_OVERRIDE && ! has_token docker-compose.override.yml "${TOKENS[@]}"; then
+    if $HAVE_OVERRIDE && ! has_token docker-compose.override.yml ${TOKENS[@]+"${TOKENS[@]}"}; then
         TOKENS+=(docker-compose.override.yml)
     fi
 else
@@ -843,7 +994,7 @@ else
 fi
 CF_NEW=""
 if [ "${#TOKENS[@]}" -gt 0 ]; then
-    CF_NEW="$(IFS=:; printf '%s' "${TOKENS[*]}")"
+    CF_NEW="$(IFS=:; printf '%s' "${TOKENS[*]+${TOKENS[*]}}")"
 fi
 CF_WRITE=false
 if [ -n "$CF_NEW" ] && { ! $CF_HAS_LINE || [ "$CF_NEW" != "$CF_OLD" ]; }; then
@@ -853,13 +1004,13 @@ fi
 # The -f list of the upgraded stack, the new files standing in for the old.
 EFFECTIVE=()
 if [ "${#TOKENS[@]}" -gt 0 ]; then
-    EFFECTIVE=("${TOKENS[@]}")
+    EFFECTIVE=(${TOKENS[@]+"${TOKENS[@]}"})
 else
     EFFECTIVE=(docker-compose.yml)
     $HAVE_OVERRIDE && EFFECTIVE+=(docker-compose.override.yml)
 fi
 CHECK_ARGS=(--project-directory . --env-file ./.env)
-for t in "${EFFECTIVE[@]}"; do
+for t in ${EFFECTIVE[@]+"${EFFECTIVE[@]}"}; do
     case "${t#./}" in
         docker-compose.yml|docker-compose.phone.yml) CHECK_ARGS+=(-f "$NEW/${t#./}") ;;
         *) CHECK_ARGS+=(-f "$t") ;;
@@ -867,7 +1018,7 @@ for t in "${EFFECTIVE[@]}"; do
 done
 
 say "checking the $TARGET compose files against this install's .env"
-if ! compose_check "${CHECK_ARGS[@]}" config -q; then
+if ! compose_check ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} config -q; then
     fail "the $TARGET compose files do not accept this install's .env (the message
   above). A host name in OTO_AUDIOSOCKET_PUBLIC_HOST is refused by the phone
   overlay: set OTO_PHONE_BIND=<this host's LAN IP> in .env. Fix .env, then re-run.
@@ -879,25 +1030,23 @@ fi
 # and Docker Compose 2.26 or later. An older engine, or a Compose that parses the field but does not
 # pass it on (2.25, moby#47687), mounts the whole volume and Collabora runs without its key, every
 # document refused.
-if grep -q 'subpath:' "$NEW/docker-compose.yml"; then
-    _api="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null || true)"
-    _cv="$(docker compose version --short 2>/dev/null || true)"
-    _msg=""
-    if ! api_at_least "$_api" 1 45; then
-        _msg="this host's Docker Engine (API ${_api:-unknown}) is older than 26, and the
+_api="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null || true)"
+_cv="$(docker compose version --short 2>/dev/null || true)"
+_msg=""
+if ! api_at_least "$_api" 1 45; then
+    _msg="this host's Docker Engine (API ${_api:-unknown}) is older than 26, and the
   $TARGET compose file needs Docker Engine 26 or later: update Docker, then re-run."
-    elif ! api_at_least "${_cv#v}" 2 26; then
-        _msg="this host's Docker Compose (${_cv:-unknown}) is older than 2.26, which the
+elif ! api_at_least "${_cv#v}" 2 26; then
+    _msg="this host's Docker Compose (${_cv:-unknown}) is older than 2.26, which the
   $TARGET compose file needs (an older one mounts the editor's key wrong):
   update Docker, then re-run."
-    fi
-    if [ -n "$_msg" ]; then
-        if $DRY_RUN; then warn "$_msg (the real run stops here)"; else fail "$_msg"; fi
-    fi
+fi
+if [ -n "$_msg" ]; then
+    if $DRY_RUN; then warn "$_msg (the real run stops here)"; else fail "$_msg"; fi
 fi
 # Collabora's ssl.termination: the target's compose file reads it from COLLABORA_SSL_TERMINATION
-# (Collabora 26.04 has no shell to derive it from DASHBOARD_PUBLIC_URL at start, as the entrypoint
-# before it did): true for an https URL, else false, the file's default. This script owns the line.
+# (Collabora has no shell to derive it from DASHBOARD_PUBLIC_URL at start): true for an https URL,
+# else false, the file's default. This script owns the line.
 SSL_TERM=""
 if grep -q 'COLLABORA_SSL_TERMINATION' "$NEW/docker-compose.yml"; then
     case "$(env_value DASHBOARD_PUBLIC_URL .env 2>/dev/null || true)" in
@@ -919,69 +1068,82 @@ fi
 # fails to start after the swap. A host name is the file check's to refuse, never judged here.
 if $PHONE && [ -z "$(env_value OTO_PHONE_BIND .env || true)" ]; then
     _pub="$(env_value OTO_AUDIOSOCKET_PUBLIC_HOST .env || true)"
-    if [[ "$_pub" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && ! host_holds_ipv4 "$_pub"; then
+    _ipv4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+    if [[ "$_pub" =~ $_ipv4 ]] && ! host_holds_ipv4 "$_pub"; then
         warn "OTO_AUDIOSOCKET_PUBLIC_HOST=$_pub is not an address of this host, and the
   phone ports publish on it while OTO_PHONE_BIND is unset: the phone container
   would not start after the upgrade. Set OTO_PHONE_BIND=<this host's LAN IP> in .env."
     fi
 fi
 
-# Since 1.8.0 every yes/no key takes 1/true/yes/on and 0/false/no/off, and another word stops the
-# server at start, where older releases read it as off. Two lists before anything changes, when the
-# target is 1.8.0 or later: the values the new server refuses (the dry run warns, the real run
-# stops, since the upgraded proxy would exit in a loop), and the values that flip from off to on at
-# this upgrade: the keys releases before 1.8.0 read as on for the word "true" alone (TRUE_ONLY_KEYS:
-# 1, yes and on were off there; MCP_AUTO_INSTALL_SYSTEM_DEPS took 1 and yes, not on), so an operator
-# who wrote OTODOCK_CLOUD=1 for "off" learns it before the server reads it as on.
-# tests/config/test_config_keys.py keeps YESNO_KEYS equal to config.py's _cfg_bool keys.
+# Every yes/no key takes 1/true/yes/on and 0/false/no/off, and another word stops the server at
+# start: such a value stops the update before anything changes (the dry run warns), since the
+# upgraded proxy would exit in a loop.
+# tests/config/test_config_keys.py keeps YESNO_KEYS equal to the _cfg_bool keys of config.py and its config_*.py pieces.
 YESNO_KEYS="OIDC_ENABLED OTODOCK_AIR_GAPPED OTODOCK_CLOUD DASHBOARD_ENABLED AUTH_PROVIDER_BYPASS
   OIDC_CONFIRM_FRESH_LOGIN OIDC_CONFIRM_REQUIRE_AUTH_TIME MCP_AUTO_INSTALL_SYSTEM_DEPS
   OTODOCK_MCP_BUILD_LOCAL OTODOCK_RELEASE_CHECK OTODOCK_ALLOW_NEWER_DATABASE COOKIE_SECURE
   OTODOCK_LOCAL_PBX_ENABLED RUNNING_IN_DOCKER WOPI_ACCEPT_UNSIGNED"
-TRUE_ONLY_KEYS="DASHBOARD_ENABLED OTODOCK_CLOUD OTODOCK_AIR_GAPPED AUTH_PROVIDER_BYPASS OIDC_ENABLED
-  OIDC_CONFIRM_FRESH_LOGIN OIDC_CONFIRM_REQUIRE_AUTH_TIME"
 _bad_yesno=""
-_now_on=""
-yesno_value() { # yesno_value <KEY>: .env's value, lower case, trimmed
-    env_value "$1" .env 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
-}
-# A candidate of 1.8.0 runs 1.8.0's code: these two gates compare the release
-# part (the downgrade and database checks keep the candidate before its release).
-if ! version_lt "${TARGET%%-rc*}" "1.8.0"; then
-    for _k in $YESNO_KEYS; do
-        _v="$(yesno_value "$_k")"
-        case "$_v" in
-            ""|1|true|yes|on|0|false|no|off) ;;
-            auto) case "$_k" in COOKIE_SECURE|RUNNING_IN_DOCKER|OTODOCK_LOCAL_PBX_ENABLED) ;; *) _bad_yesno="$_bad_yesno $_k=$_v" ;; esac ;;
-            *) _bad_yesno="$_bad_yesno $_k=$_v" ;;
-        esac
-    done
-    if [ -z "$FROM" ] || version_lt "${FROM%%-rc*}" "1.8.0"; then
-        for _k in $TRUE_ONLY_KEYS; do
-            _v="$(yesno_value "$_k")"
-            case "$_v" in 1|yes|on) _now_on="$_now_on $_k=$_v" ;; esac
-        done
-        _v="$(yesno_value MCP_AUTO_INSTALL_SYSTEM_DEPS)"
-        [ "$_v" != on ] || _now_on="$_now_on MCP_AUTO_INSTALL_SYSTEM_DEPS=on"
-    fi
-fi
-if [ -n "$_now_on" ]; then
-    say "these .env values were read as OFF by releases before 1.8.0 and count as ON from
-  1.8.0 (1, yes and on are yes words now):$_now_on. Set each to false if off is what
-  you want, before the upgrade."
-fi
+for _k in $YESNO_KEYS; do
+    _v="$(env_value "$_k" .env 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    case "$_v" in
+        ""|1|true|yes|on|0|false|no|off) ;;
+        auto) case "$_k" in COOKIE_SECURE|RUNNING_IN_DOCKER|OTODOCK_LOCAL_PBX_ENABLED) ;; *) _bad_yesno="$_bad_yesno $_k=$_v" ;; esac ;;
+        *) _bad_yesno="$_bad_yesno $_k=$_v" ;;
+    esac
+done
 if [ -n "$_bad_yesno" ]; then
     _msg="these .env values are not yes/no words (true/false, 1/0, yes/no, on/off):$_bad_yesno.
-  OtoDock 1.8.0 and later refuse to start on them (older releases read them as off):
-  set each to true or false, then run the upgrade again."
+  OtoDock refuses to start on them: set each to true or false, then run the upgrade again."
     if $DRY_RUN; then warn "$_msg (the real run stops here)"; else fail "$_msg"; fi
 fi
 
-# The folders, before anything changes: with the image of this install's server, running or
-# stopped. With no server container to read them with, after the pull, with the new image.
-SHARED_CHECKED=false
-_cid="$(platform_container otodock-proxy -a || true)"
-[ -z "$_cid" ] || ! check_shared_folders "$(docker inspect -f '{{.Image}}' "$_cid" 2>/dev/null || true)" || SHARED_CHECKED=true
+# The hosted switch (OTODOCK_CLOUD) belongs to installs OtoDock runs, which also hold the key its licence
+# push arrives with (OTODOCK_LICENSE_PUSH_TOKEN). From 2.1 on a server with the switch refuses sign-ins over
+# plain HTTP, so an install that set it by mistake stops here, before anything changes.
+_cloud="$(env_value OTODOCK_CLOUD .env 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)"
+case "$_cloud" in 1|true|yes|on)
+    if ! version_lt "${TARGET%%-*}" 2.1.0 \
+        && [ -z "$(env_value OTODOCK_LICENSE_PUSH_TOKEN .env 2>/dev/null | tr -d '[:space:]' || true)" ]; then
+        _msg="This install's settings turn on OtoDock cloud's hosted mode (OTODOCK_CLOUD in .env). That switch is
+  only for installs OtoDock runs: after this upgrade nobody could sign in over plain HTTP. Remove the line
+  OTODOCK_CLOUD from .env and run the upgrade again."
+        if $DRY_RUN; then warn "$_msg (the real run stops here)"; else fail "$_msg"; fi
+    fi ;;
+esac
+
+# The free disk where Docker keeps its images, before the pull: OTODOCK_MIN_FREE_GB GB (13, the
+# install's floor; 0 skips the check), judged on a local daemon only (a unix socket, not Docker
+# Desktop), and not when every image of the target is on this host already.
+free_disk_check() {
+    local floor_gb="${OTODOCK_MIN_FREE_GB:-13}" endpoint root free_k images img msg
+    if ! [[ "$floor_gb" =~ ^[0-9]+$ ]]; then
+        say "OTODOCK_MIN_FREE_GB='$floor_gb' is not a whole number of GB: using 13."
+        floor_gb=13
+    fi
+    [ "$floor_gb" -gt 0 ] || return 0
+    [ "$(uname -s 2>/dev/null || true)" = Linux ] || return 0
+    endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+    case "$endpoint" in unix://*) ;; *) return 0 ;; esac
+    case "$(docker info -f '{{.OperatingSystem}}' 2>/dev/null || true)" in *"Docker Desktop"*) return 0 ;; esac
+    root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+    [ -n "$root" ] || return 0
+    free_k="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+    [[ "$free_k" =~ ^[0-9]+$ ]] && [ "$free_k" -lt $((floor_gb * 1024 * 1024)) ] || return 0
+    images="$(compose_check ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} config --images 2>/dev/null || true)"
+    if [ -n "$images" ]; then
+        while IFS= read -r img; do
+            [ -z "$img" ] || docker image inspect "$img" >/dev/null 2>&1 || break
+        done <<< "$images"
+        [ -z "$img" ] && return 0
+    fi
+    msg="Only $((free_k / 1024 / 1024)) GB is free where Docker keeps its images ($root). The update
+  needs about $floor_gb GB. Remove images you no longer use, then run this again. docker image ls
+  lists them. To skip this check, set OTODOCK_MIN_FREE_GB=0."
+    if $DRY_RUN; then warn "$msg (the real run stops here)"; else fail "$msg"; fi
+}
+free_disk_check
 
 # Settings the target release documents that the old one did not and that
 # .env does not carry in any form. Only the names are printed; nothing is written.
@@ -1007,7 +1169,6 @@ print_keys() {
 }
 
 TS="$(date +%Y%m%d-%H%M%S)"
-BACKUP_ROOT="${OTODOCK_BACKUP_DIR:-./backups}"
 SNAP="$BACKUP_ROOT/upgrade-$TS"
 _n=1
 while [ -e "$SNAP" ]; do
@@ -1016,21 +1177,23 @@ while [ -e "$SNAP" ]; do
 done
 
 print_notes
-can_drain || cannot_wait
+
+# The database the dump reads, found before anything changes. A stopped one starts by its id, also
+# while compose refuses the folder's files.
+PG=""
+if $DB_BACKUP && ! $DRY_RUN; then
+    PG="$(platform_container otodock-postgres)" || exit 1
+    _off="$(platform_container otodock-postgres -a || true)"
+    _start="stack (docker compose up -d)"; [ -z "$_off" ] || _start="database (docker start $_off)"
+    [ -n "$PG" ] || fail "no running otodock-postgres container found: start the $_start and re-run,
+  or pass --no-db-backup when you have a fresh backup of your own."
+fi
 
 if $DRY_RUN; then
     say "dry run: nothing is changed. The upgrade would:"
-    if $DB_BACKUP; then
-        echo "  - dump the database to $SNAP/otodock-otodock-$TS.sql.gz"
-        if [ -z "$(platform_container otodock-postgres || true)" ]; then
-            echo "    (no otodock-postgres container runs now: start the stack first)"
-        fi
-    else
-        echo "  - skip the database dump (--no-db-backup)"
-    fi
     _copies=()
-    for f in "${CONFIG_FILES[@]}"; do [ -f "$f" ] && _copies+=("$f"); done
-    echo "  - copy ${_copies[*]} to $SNAP"
+    for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do [ -f "$f" ] && _copies+=("$f"); done
+    echo "  - copy ${_copies[*]+${_copies[*]}} to $SNAP"
     echo "  - replace docker-compose.yml and docker-compose.phone.yml with $TARGET's"
     echo "  - set OTODOCK_VERSION=$TARGET in .env"
     if $CF_WRITE; then
@@ -1042,13 +1205,16 @@ if $DRY_RUN; then
         echo "  - set COLLABORA_SSL_TERMINATION=$SSL_TERM in .env (the scheme of DASHBOARD_PUBLIC_URL)"
     fi
     echo "  - run docker compose pull"
-    $SHARED_CHECKED || [ ! -f "$NEW/compose_mounts.py" ] || echo "  - compare the folders of otodock-proxy and otodock-compute (after the pull: no server container to read them with now)"
-    _old="$(bin_to_carry)"
-    if [ -n "$_old" ]; then
-        echo "  - copy the recover bin out of $_old into the $BIN_VOLUME volume"
-    fi
-    if can_drain && [ -n "$(platform_container otodock-proxy || true)" ]; then
+    if [ -n "$(platform_container otodock-proxy || true)" ]; then
         echo "  - wait for open work, up to $(span "$DRAIN_BOUND"), before the swap"
+    fi
+    if $DB_BACKUP; then
+        echo "  - dump the database to $SNAP/otodock-otodock-$TS.sql.gz"
+        if [ -z "$(platform_container otodock-postgres || true)" ]; then
+            echo "    (no otodock-postgres container runs now: start the stack first)"
+        fi
+    else
+        echo "  - skip the database dump (--no-db-backup)"
     fi
     if [ -n "$(platform_container collabora || true)" ]; then
         echo "  - stop Collabora (its open documents save to the running server)"
@@ -1058,56 +1224,16 @@ if $DRY_RUN; then
     exit 0
 fi
 
-# --- 3. Back up the database and the config -----------------------------------
+# --- 3. The copies of .env and the compose files ------------------------------
 mkdir -p "$BACKUP_ROOT"
 mkdir "$SNAP"
-if $DB_BACKUP; then
-    PG="$(platform_container otodock-postgres)" || exit 1
-    # A stopped one starts by its id, also while compose refuses the folder's files.
-    _off="$(platform_container otodock-postgres -a || true)"
-    _start="stack (docker compose up -d)"; [ -z "$_off" ] || _start="database (docker start $_off)"
-    [ -n "$PG" ] || fail "no running otodock-postgres container found: start the $_start and re-run,
-  or pass --no-db-backup when you have a fresh backup of your own."
-    DUMP="$SNAP/otodock-otodock-$TS.sql.gz"
-    say "backing up the database to $DUMP"
-    docker exec "$PG" pg_dump -U otodock --clean --if-exists otodock | gzip > "$DUMP.part"
-    mv "$DUMP.part" "$DUMP"
-else
-    say "skipping the database dump (--no-db-backup)"
-fi
-
 say "copying .env and the compose files to $SNAP"
-for f in "${CONFIG_FILES[@]}"; do
+for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
     if [ -f "$f" ]; then
-        cp "$f" "$SNAP/$f"
+        if [ "$f" = .env ]; then env_locked cp .env "$SNAP/.env"; else cp "$f" "$SNAP/$f"; fi
         cmp -s "$f" "$SNAP/$f" || fail "the copy of $f in $SNAP does not match it."
     fi
 done
-# The snapshot is a restore.sh run directory (the database and the env and compose copies, never the
-# trees: trees=none): its manifest carries the release and the credential key fingerprints, so a
-# rollback through restore.sh gets the same checks.
-if [ -n "$DUMP" ]; then
-    _keys="$(docker exec "$PG" psql -U otodock -d otodock -tAc \
-        "SELECT value FROM platform_settings WHERE key = 'credential_key_fingerprints'" 2>/dev/null | head -n1 || true)"
-    # A 1.7.1 database has no fingerprint row yet; its secret floor record
-    # lets restore.sh check the rollback's keys the way backup.sh's manifest does.
-    _floor="$(docker exec "$PG" psql -U otodock -d otodock -tAc \
-        "SELECT value FROM platform_settings WHERE key = 'secret_floor_fingerprints'" 2>/dev/null | head -n1 || true)"
-    {
-        echo "otodock_version=${FROM:-unknown}"
-        echo "created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "topology=docker"
-        echo "project=$PROJECT"
-        echo "database=otodock"
-        echo "db=$(basename "$DUMP")"
-        echo "env=1"
-        echo "trees=none"
-        case "$_keys" in \{*\}) echo "credential_keys=$_keys" ;; esac
-        case "$_floor" in \{*\}) echo "credential_keys_floor=$_floor" ;; esac
-        echo "errors=0"
-        echo "complete=1"
-    } > "$SNAP/manifest"
-fi
 STAGE=armed
 
 # --- 4. The new files and the .env lines --------------------------------------
@@ -1115,26 +1241,26 @@ say "replacing docker-compose.yml and docker-compose.phone.yml with $TARGET's"
 put_file "$NEW/docker-compose.phone.yml" docker-compose.phone.yml
 put_file "$NEW/docker-compose.yml" docker-compose.yml
 
+OWN_SET=(OTODOCK_VERSION)
+_own=(OTODOCK_VERSION "$TARGET")
 if $CF_WRITE; then
-    rewrite_env .env "$TMP/env" "$TARGET" "$CF_NEW"
+    OWN_SET+=(COMPOSE_FILE)
+    _own+=(COMPOSE_FILE "$CF_NEW")
     say "setting OTODOCK_VERSION=$TARGET and COMPOSE_FILE=$CF_NEW in .env"
 else
-    rewrite_env .env "$TMP/env" "$TARGET"
     say "setting OTODOCK_VERSION=$TARGET in .env"
 fi
 if [ -n "$SSL_TERM" ]; then
-    set_env_line "$TMP/env" "$TMP/env.ssl" COLLABORA_SSL_TERMINATION "$SSL_TERM" false
-    mv "$TMP/env.ssl" "$TMP/env"
+    OWN_SET+=(COLLABORA_SSL_TERMINATION)
+    _own+=(COLLABORA_SSL_TERMINATION "$SSL_TERM")
     say "setting COLLABORA_SSL_TERMINATION=$SSL_TERM in .env (the scheme of DASHBOARD_PUBLIC_URL)"
 fi
-# In place, never a new file: the running proxy has .env bind-mounted, and its
-# owner and mode stay what they are.
-cmp -s "$TMP/env" .env || cat "$TMP/env" > .env
+set_own_lines ${_own[@]+"${_own[@]}"}
 
 compose_check config -q \
     || fail "docker compose does not accept the upgraded files (the message above)."
 
-# --- 5. Pull, then start -----------------------------------------------------
+# --- 5. Pull -----------------------------------------------------------------
 if [ -n "$COMPOSE_DIR" ]; then
     say "pulling the images (a release candidate: images present only locally are kept)"
     docker compose pull --ignore-pull-failures || true
@@ -1144,21 +1270,51 @@ if [ -n "$COMPOSE_DIR" ]; then
         [ -n "$img" ] || continue
         docker image inspect "$img" >/dev/null 2>&1 || _missing+=("$img")
     done <<< "$_images"
-    [ "${#_missing[@]}" -eq 0 ] || fail "these images are neither on the registry nor on this host: ${_missing[*]}"
+    [ "${#_missing[@]}" -eq 0 ] || fail "these images are neither on the registry nor on this host: ${_missing[*]+${_missing[*]}}"
 else
     say "pulling the $TARGET images (the running stack keeps serving meanwhile)"
     docker compose pull
 fi
 
-$SHARED_CHECKED || check_shared_folders "$(compose_check config --images | grep -m1 'otodock-proxy:' || true)" || [ ! -f "$NEW/compose_mounts.py" ] \
-    || warn "the folders of your override could not be compared with otodock-compute's: compare them yourself."
-_old="$(bin_to_carry)"
-if [ -n "$_old" ]; then
-    carry_recover_bin "$_old"
-fi
-
+# --- 6. The wait for open work -----------------------------------------------
 drain_before_swap
 
+# --- 7. The database, while new work waits ------------------------------------
+# The copy the way back restores, taken once the running work has finished, so nothing written
+# before the swap is lost on the way back. The snapshot is a restore.sh run directory (the database
+# and the env and compose copies, never the trees: trees=none): its manifest, written after the
+# dump, carries the release and the credential key fingerprints, so a way back through restore.sh
+# gets the same checks.
+if $DB_BACKUP; then
+    DUMP="$SNAP/otodock-otodock-$TS.sql.gz"
+    say "backing up the database to $DUMP"
+    if $DRAINED; then
+        renew_hold "$(platform_container otodock-proxy || true)" >/dev/null 2>&1 &
+        HOLD_PID=$!
+    fi
+    docker exec "$PG" pg_dump -U otodock --clean --if-exists otodock | gzip > "$DUMP.part"
+    mv "$DUMP.part" "$DUMP"
+    stop_renewing
+    _keys="$(docker exec "$PG" psql -U otodock -d otodock -tAc \
+        "SELECT value FROM platform_settings WHERE key = 'credential_key_fingerprints'" 2>/dev/null | head -n1 || true)"
+    {
+        echo "otodock_version=$FROM"
+        echo "created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "topology=docker"
+        echo "project=$PROJECT"
+        echo "database=otodock"
+        echo "db=$(basename "$DUMP")"
+        echo "env=1"
+        echo "trees=none"
+        case "$_keys" in \{*\}) echo "credential_keys=$_keys" ;; esac
+        echo "errors=0"
+        echo "complete=1"
+    } > "$SNAP/manifest"
+else
+    say "skipping the database dump (--no-db-backup)"
+fi
+
+# --- 8. The swap --------------------------------------------------------------
 STAGE=up
 # Collabora saves its open documents as it stops: stopped here, those saves reach the server still
 # running, before a new one that may refuse an older Collabora's unsigned calls starts.
@@ -1174,7 +1330,11 @@ say "starting $TARGET (docker compose up -d --remove-orphans)"
 BEFORE_UP="$(project_starts)" || BEFORE_UP="unreadable"
 WAIT_HINT="A large database can take longer to migrate: "
 start_and_wait roll_back_unless_ran || exit 1
+
+# --- 9. Every service, and .env as the new release left it --------------------
+wait_for_services || exit 1
 STAGE=finished
+keep_env_after || warn "could not keep .env as $TARGET left it in $SNAP."
 # An up that recreated nothing (a run on the same version, its advice after a
 # failure) leaves the server that drained: it takes new work again (a new one
 # holds nothing). The update has finished before the compute machine's wait.
@@ -1182,16 +1342,18 @@ undo_drain
 wait_for_compute
 
 echo
-say "done: this install runs $TARGET (was ${FROM:-unknown})."
+say "done: this install runs $TARGET (was $FROM)."
 if [ -n "$DUMP" ]; then
     echo "  Database dump:      $DUMP"
 fi
-echo "  Old files:          $SNAP"
+echo "  Update's folder:    $SNAP"
 echo "  Replaced:           docker-compose.yml, docker-compose.phone.yml"
 _lines="OTODOCK_VERSION=$TARGET"
 $CF_WRITE && _lines="$_lines, COMPOSE_FILE=$CF_NEW"
 [ -z "$SSL_TERM" ] || _lines="$_lines, COLLABORA_SSL_TERMINATION=$SSL_TERM"
 echo "  .env:               $_lines"
+[ -z "$KEPT_LINE" ] || echo "  $KEPT_LINE"
+[ -z "$FIRST_RUN_LINE" ] || echo "  $FIRST_RUN_LINE"
 print_keys
 echo "  The release notes: https://github.com/${REPO}/releases/tag/v$NOTES_BOUND"
 echo "  The old images stay on disk until you remove them (docker image ls 'ghcr.io/otodock/*')."

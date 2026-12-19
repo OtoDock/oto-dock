@@ -88,6 +88,24 @@ def _identity(agent, *, mode="caller", role="viewer", phone="+302101234567", **k
 
 
 @pytest.mark.asyncio
+async def test_a_paused_agents_call_is_refused_and_the_wrap_up_of_one_under_way_is_built(
+        agent, stubs, monkeypatch):
+    """On a hosted install a paused agent takes no new call; the wrap-up of a
+    call that was under way at the pause, its last step, is built."""
+    from auth import license
+    from services.engines.pool_acquire import NoSubscriptionError
+    from storage.agents import agent_store
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    with agent_store._paused_lock:
+        agent_store.store_paused({agent})
+    with pytest.raises(NoSubscriptionError) as refused:
+        await pcb.build_phone_agent_config(agent, route_identity=_identity(agent), session_id=SID)
+    assert str(refused.value) == license.AGENT_PAUSED
+    wrapup = await pcb.build_wrapup_agent_config(agent, {"chat_id": "chat-1"}, str(uuid.uuid4()))
+    assert wrapup.agent_name == agent
+
+
+@pytest.mark.asyncio
 async def test_the_prompt_is_built_off_the_loop(agent, stubs, monkeypatch):
     """``build_agent_prompt`` (the files, the caller's memory and context,
     the tree walk) runs in a worker thread: the loop thread never builds it."""
@@ -136,8 +154,8 @@ async def test_caller_mode_builds_the_caller_tree(agent, stubs):
     assert "external caller" in cfg.system_prompt and "/caller/workspace/" in cfg.system_prompt
     # The person's memory rides on the call's start (empty or not), read,
     # never written: the arguments the builder recorded for the session.
-    from core.session import start_context
-    at_start = start_context.inline_block(SID)
+    from tests.fixtures.start_text import whole_block
+    at_start = whole_block(SID)
     assert "What you remember of this person comes with the context" in cfg.system_prompt
     assert "## This person's memory" in at_start and "## This person's memory" not in cfg.system_prompt
     assert "## User memory" not in cfg.system_prompt + at_start
@@ -525,6 +543,19 @@ async def test_a_wrapup_runs_where_a_call_runs(agent, stubs, monkeypatch, engine
 
 
 @pytest.mark.asyncio
+async def test_a_wrapup_of_an_agent_on_a_paired_computer_stays_on_the_compute_machine(agent, stubs, monkeypatch):
+    """A wrap-up runs at the owner tier but never asks where the agent runs:
+    the caller's tree and memory are the platform's, whatever the agent's
+    own machine and its switch."""
+    from storage.agents import agent_store
+    agent_store.update_agent(agent, execution_target="m-office")
+    _serving(monkeypatch, {"id": "compute-1"})
+    cfg = await pcb.build_wrapup_agent_config(agent, {"chat_id": "chat-1"}, SID)
+    assert cfg.security_context.placement.machine_id == "compute-1"
+    assert placement.is_local(cfg.execution_target)
+
+
+@pytest.mark.asyncio
 async def test_a_wrapup_task_hands_its_slots_machine_to_its_build(monkeypatch):
     """The runner takes a wrap-up's slot on a machine and names it to the
     task's build: the build of a wrap-up hands it on to the wrap-up's own, so
@@ -610,6 +641,18 @@ async def test_a_picked_app_rides_the_call_with_its_grant_env_and_prompt(agent, 
                            "admin": {"description": "Every booking", "min_role": "editor"}}}
     row = task_store.upsert_app(agent, "", None, "booking", title="Booking", rel_path="workspace/apps/booking",
                                 kind="folder", blocks={"exports": json.dumps(exports)})
+    # The live release carries the same manifest: what outside people reach
+    # is read from the release that serves.
+    import config
+    from services.apps import releases
+    src = config.AGENTS_DIR / agent / row["rel_path"]
+    # A list, even an empty one: an app with no list serves outside people nothing.
+    for rel, text in {"app.json": json.dumps({"exports": exports, "external": {"reach": {}}}),
+                      "client/index.html": "<p>x</p>"}.items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text)
+    rel, sha, _n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
     assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), "u")
     outside_store.update(agent, add_apps=[{"app_id": row["id"], "methods": ["book"]}])
     cfg = await pcb.build_phone_agent_config(agent, route_identity=_identity(agent), session_id=SID)

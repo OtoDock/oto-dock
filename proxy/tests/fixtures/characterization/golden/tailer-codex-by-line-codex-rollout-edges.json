@@ -86,6 +86,7 @@
    "last_signal": "user",
    "last_signal_at": 1792189865.0,
    "persisted": 1,
+   "prompted": true,
    "question_pending": false,
    "title_set": true,
    "tool_rows": 0,
@@ -298,7 +299,7 @@
    "title_set": false,
    "tool_rows": 0,
    "turn_complete": false,
-   "usage_rows": 1
+   "usage_rows": 0
   },
   {
    "assistant_chars": 9,
@@ -333,6 +334,7 @@
    "last_signal": "user",
    "last_signal_at": 1792189884.0,
    "persisted": 1,
+   "prompted": true,
    "question_pending": false,
    "title_set": false,
    "tool_rows": 0,
@@ -411,6 +413,7 @@
    "last_signal": "user",
    "last_signal_at": 1792189890.0,
    "persisted": 1,
+   "prompted": true,
    "question_pending": false,
    "title_set": false,
    "tool_rows": 0,
@@ -742,22 +745,6 @@
   }
  ],
  "usage": [
-  {
-   "agent": "lite",
-   "cache_read": 8000,
-   "cache_write": 200,
-   "cost_usd": 0.0059,
-   "input_tokens": 800,
-   "message_count": 1,
-   "model": "gpt-6.1-sol",
-   "output_tokens": 300,
-   "provider": "openai",
-   "scope": "user",
-   "source_id": "chat-char-1",
-   "source_key": "default",
-   "source_type": "chat",
-   "user_sub": "u-person"
-  },
   {
    "agent": "lite",
    "cache_read": 8000,

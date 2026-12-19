@@ -1,0 +1,53 @@
+{
+ "from a creator with a reason": [
+  {
+   "body": "Manager User requested mcp-0 for Char Agent. Review it in Admin, MCP Requests.\n\nReason: Needs the tickets.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "<request 1>",
+   "target": "user-admin",
+   "title": "MCP request pending"
+  }
+ ],
+ "from a member with no reason": [
+  {
+   "body": "Named Person requested mcp-1 for Char Agent. Review it in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "<request 2>",
+   "target": "user-admin",
+   "title": "MCP request pending"
+  }
+ ],
+ "from a member with only an email": [
+  {
+   "body": "mailonly@test.com requested mcp-2 for Char Agent. Review it in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "<request 3>",
+   "target": "user-admin",
+   "title": "MCP request pending"
+  }
+ ],
+ "from a requester with no user row": [
+  {
+   "body": "A manager requested mcp-3 for Char Agent. Review it in Admin, MCP Requests.\n\nReason: Why not",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "<request 4>",
+   "target": "user-admin",
+   "title": "MCP request pending"
+  }
+ ],
+ "in a batch": [],
+ "the requester label": {
+  "a name": "Ann",
+  "a name and an email": "Ann",
+  "an email": "ann@x.example",
+  "neither": "A manager"
+ }
+}

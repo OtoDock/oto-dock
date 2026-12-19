@@ -15,7 +15,8 @@ export default function FileIcon({ name, size = 16 }: { name: string; size?: num
 
 /** Folder icon, open/closed variants. */
 export function FolderIcon({ open, size = 16 }: { open: boolean; size?: number }) {
-  const baseClass = 'text-secondary shrink-0'
+  // Quieter than a document's letter: a folder is where things are.
+  const baseClass = 'text-tertiary shrink-0'
   if (open) {
     return (
       <svg

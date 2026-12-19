@@ -35,7 +35,7 @@ def test_app_runtime_contract_with_the_host():
     # Contract with dashboard AppFrame: calls coalesce into one app_actions
     # message keyed by call_id, results and open acks come back in-page as
     # window events, and the page never navigates itself (open_target).
-    from api.apps.apps import APP_RUNTIME
+    from api.apps.app_runtime import APP_RUNTIME
     for token in ("type:'app_actions'", "call_id", "otodock:action-result",
                   "window.otodock.open", "type:'open_target'",
                   "otodock:open-ack", "content_height"):

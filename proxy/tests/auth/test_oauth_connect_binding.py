@@ -154,7 +154,7 @@ def test_an_expired_or_spent_state_gets_its_own_page_at_info(rig, caplog):  # no
     cookie never outlives the state, so a slow consent lands here."""
     with caplog.at_level(logging.INFO, logger="otodock.oauth-api"):
         resp = _callback(rig.client, "no-such-state")
-    assert "expired or was already used" in resp.text and "Token exchange failed" not in resp.text
+    assert "expired or was already used" in resp.text and "could not be connected" not in resp.text
     assert rig.posted["token"] == []
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert any("expired or spent state" in r.getMessage() for r in caplog.records)

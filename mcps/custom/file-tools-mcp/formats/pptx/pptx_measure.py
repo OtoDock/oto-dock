@@ -299,21 +299,45 @@ def measure(shape: Shape, *, scale: float | None = None, line_reduction: float |
     scale = frame.font_scale if scale is None else scale
     reduction = frame.line_reduction if line_reduction is None else line_reduction
     width, height = room(shape)
+    lines, needed, widest = _stack(shape.paragraphs, width, scale=scale, wrap=frame.wrap, line_reduction=reduction,
+                                   widths=widths)
+    return Measure(lines, needed, width, height, widest, scale)
+
+
+def _stack(paragraphs: list[Paragraph], width: float, *, scale: float = 1.0, wrap: bool = True,
+           line_reduction: float = 0.0, widths: Widths | None = None) -> tuple[int, float, float]:
+    """(lines, points of height, the widest line) of paragraphs laid out one
+    under the other in ``width`` points, the space between them included."""
+    widths = widths or _font_width
     lines = 0
     needed = 0.0
     widest = 0.0
-    numbers = _list_numbers(shape.paragraphs)
-    for n, paragraph in enumerate(shape.paragraphs):
-        heights, line_widest = lay_out(paragraph, width, scale=scale, wrap=frame.wrap, line_reduction=reduction,
+    numbers = _list_numbers(paragraphs)
+    for n, paragraph in enumerate(paragraphs):
+        heights, line_widest = lay_out(paragraph, width, scale=scale, wrap=wrap, line_reduction=line_reduction,
                                        widths=widths, number=numbers[n])
         lines += len(heights)
         widest = max(widest, line_widest)
         needed += sum(heights)
         if n:
             needed += paragraph.space_before_pt * scale
-        if n < len(shape.paragraphs) - 1:
+        if n < len(paragraphs) - 1:
             needed += paragraph.space_after_pt * scale
-    return Measure(lines, needed, width, height, widest, scale)
+    return lines, needed, widest
+
+
+def table_height(shape: Shape, *, widths: Widths | None = None) -> float:
+    """A table's height in EMU as it draws: each row its stored height, or
+    taller when a cell's text needs more (a table grows its rows, never
+    shrinks its text)."""
+    total = 0.0
+    for row in shape.table_rows or ():
+        need = 0.0
+        for width_emu, paragraphs, margins_emu in row.cells:
+            _, text_pt, _ = _stack(paragraphs, max(width_emu / EMU_PER_PT, 1.0), widths=widths)
+            need = max(need, text_pt * EMU_PER_PT + margins_emu)
+        total += max(row.height_emu, need)
+    return total
 
 
 def _list_numbers(paragraphs: list[Paragraph]) -> list[int]:

@@ -117,6 +117,22 @@ def test_pictures_keep_their_own_drawing_ids(tmp_path):
         assert zf.read("word/document.xml").count(b"<wp:docPr ") == 3
 
 
+def test_a_picture_s_drawing_id_is_unique_across_the_document_and_its_headers(tmp_path):
+    import re
+    import zipfile
+
+    f, fixtures = _picture_doc(tmp_path)
+    _write(f, [{"op": "add_image", "image_path": fixtures["logo.png"], "target": "header0"},
+               {"op": "add_image", "image_path": fixtures["logo.png"], "target": "p0", "position": "before"},
+               {"op": "add_image", "image_path": fixtures["logo.png"], "target": "header0"}])
+    found = []
+    with zipfile.ZipFile(f) as zf:
+        for name in zf.namelist():
+            if re.fullmatch(r"word/(document|header\d*|footer\d*)\.xml", name):
+                found += re.findall(rb"<wp:docPr id=\"(\d+)\"", zf.read(name))
+    assert len(found) == 6 and len(set(found)) == 6, found
+
+
 def test_a_text_box_fallback_copy_repeats_its_ids_without_an_error():
     from docx import Document
     from docx.oxml import parse_xml

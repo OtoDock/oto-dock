@@ -1,0 +1,53 @@
+{
+ "a community python MCP with no command and no source": [
+  "Missing server.command",
+  "Missing server.source (a community MCP whose runtime installs on the host must name its package)"
+ ],
+ "a compose path that climbs": [
+  "server.docker_compose '../compose.yml' must be a relative path inside the MCP folder (is not a plain relative path)"
+ ],
+ "a custom python MCP with no source": [],
+ "a docker MCP with no command": [],
+ "a git source with a port that is not a number": [
+  "server.source must name one repository: an invalid port or more than one subdirectory"
+ ],
+ "a git source with two subdirectories": [
+  "server.source must name one repository: an invalid port or more than one subdirectory"
+ ],
+ "a remote MCP over http": [],
+ "a remote MCP with no address on stdio": [
+  "Missing server.url_template (remote MCP)",
+  "Remote MCPs must declare a non-stdio transport"
+ ],
+ "a server that is a string": [
+  "server must be an object"
+ ],
+ "a source that is a number": [
+  "server.source must be a string",
+  "Missing server.source (a community MCP whose runtime installs on the host must name its package)"
+ ],
+ "a valid docker manifest": [],
+ "a valid node manifest": [],
+ "an absolute compose path": [
+  "server.docker_compose '/etc/compose.yml' must be a relative path inside the MCP folder (is absolute)"
+ ],
+ "an empty manifest": [
+  "Missing required field: name",
+  "Missing required field: label",
+  "Missing required field: description",
+  "Missing required field: version",
+  "Missing required field: category",
+  "Missing required field: server"
+ ],
+ "an unknown runtime": [],
+ "no runtime": [
+  "Missing server.runtime"
+ ],
+ "source_build that is a word": [
+  "server.source_build must be a list of package names"
+ ],
+ "source_build that is null": [],
+ "source_build with a bad entry": [
+  "server.source_build must be a list of package names"
+ ]
+}

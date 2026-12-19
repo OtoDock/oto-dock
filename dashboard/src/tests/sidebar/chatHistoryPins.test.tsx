@@ -26,6 +26,7 @@ import ChatHistory from '@/components/chat/ChatHistory'
 import type { Chat } from '@/api/chats'
 import { PINNED_VIEW } from '@/api/chats'
 import { useChatStore } from '@/store/chatStore'
+import { MENU_ITEM, MENU_ITEM_DANGER } from '@/components/ui/classes'
 
 function chat(id: string, title: string, over: Partial<Chat> = {}): Chat {
   return {
@@ -78,6 +79,13 @@ describe('the row menu', () => {
     expect(screen.queryByText('Pin chat')).toBeNull()
     fireEvent.click(screen.getByText('Unpin chat'))
     expect(pinMutateMock.mock.calls[0][0]).toEqual({ chatId: 'c2', pinned: false })
+  })
+
+  it('draws its rows as every menu does: the menu row, Delete the danger row', () => {
+    renderHistory()
+    openMenu('Fix the tests')
+    for (const word of ['Pin chat', 'Rename']) expect(screen.getByText(word).closest('button')!.className).toBe(MENU_ITEM)
+    expect(screen.getByText('Delete').closest('button')!.className).toBe(MENU_ITEM_DANGER)
   })
 
   it('shows the menu for a row whose only item is the pin', () => {

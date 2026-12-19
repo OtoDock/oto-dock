@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
 from functools import cache
 from pathlib import Path
@@ -92,12 +93,58 @@ def _resolv_conf() -> str:
     names); ``""`` when the host's own file serves."""
     if not render.host_resolv_has_loopback_ns():
         return ""
-    path = state_dir() / _RESOLV_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = f"nameserver {render.DNS_FORWARD_ADDR}\n"
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
-    return str(path)
+    return str(_held_file(_RESOLV_NAME, f"nameserver {render.DNS_FORWARD_ADDR}\n".encode()))
+
+
+def _held_file(name: str, content: bytes) -> Path:
+    """A file of this machine that the render binds read-only into a
+    session's sandbox, holding exactly ``content``: a regular file of this
+    user, 0644 whatever the umask, by its real path (the launcher holds its
+    folder by a descriptor, which takes no link). It is written whole under a
+    temporary name and renamed into place, so a start that renders at that
+    moment reads the old file or the new one, never one half written.
+    Anything else at its name (a link, a folder, other content, a second
+    name) is replaced with a warning: only something outside every session
+    can have put it there."""
+    folder = state_dir().resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if (st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(content) and st.st_nlink == 1
+            and st.st_uid == os.getuid() and path.read_bytes() == content):
+        if stat.S_IMODE(st.st_mode) != 0o644:
+            os.chmod(path, 0o644)
+        return path
+    if st is not None:
+        logger.warning("The sandbox's file %s was not as it must be; made again", path)
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path)
+    fd, tmp = tempfile.mkstemp(prefix=f"{name}.", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return path
+
+
+def empty_file() -> Path:
+    """This machine's empty file, which the render lays read-only over a
+    session's start-up files."""
+    return _held_file(".empty-file", b"")
+
+
+def codex_requirements_file() -> Path:
+    """This machine's file of Codex's one rule, which the render lays where
+    Codex reads its owner's rules (``render.CODEX_REQUIREMENTS``)."""
+    return _held_file(".codex-requirements.toml", render.CODEX_REQUIREMENTS)
 
 
 def render_host(sat_config: SatelliteConfig, *, tunnel_port: int, tmp_size_mb: int = 0,
@@ -128,6 +175,8 @@ def render_host(sat_config: SatelliteConfig, *, tunnel_port: int, tmp_size_mb: i
         exit_target_port=exit_port,
         exit_bundle=exit_bundle,
         ssh_agent_dir=str(ssh_agent.socket_dir()),
+        empty_file=str(empty_file()),
+        codex_requirements=str(codex_requirements_file()),
     )
 
 
@@ -215,12 +264,10 @@ async def ready_own_copy(payload: dict, sat_config: SatelliteConfig, session_id:
         # this copy's, in the engine's own folder.
         if isinstance(spec, dict) and rel:
             await asyncio.to_thread(session_homes.open_home, agent_dir / rel, session_id, spec)
-            # The platform clears its own disk's Codex store, never this copy
-            # (``spawn._make_home``): no session of this machine runs from the
-            # store once its satellite runs this version.
-            if payload.get("codex_dir_relative") and not payload.get("claude_dir_relative"):
-                from .codex_files import drop_store_leftovers
-                await asyncio.to_thread(drop_store_leftovers, agent_dir, rel)
+            # The platform clears its own disk's store, never this copy (each
+            # engine's ``_make_home``): no session of this machine runs from
+            # the store once its satellite runs this version.
+            await asyncio.to_thread(session_homes.clear_store, agent_dir, rel, make_missing=True)
     except BaseException:
         # The session will not run: its close does not know this copy yet,
         # so what was written by its id (the sign-in among it) goes here.

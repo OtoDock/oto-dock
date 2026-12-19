@@ -18,12 +18,13 @@ join the catalog here.
 from __future__ import annotations
 
 import asyncio
+import functools
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
-from api.cards import actions_departments, actions_team
+from api.cards import actions_departments, actions_self_config, actions_team
 from api.hooks import routing
 from api.sessions.sessions import verify_session_match_async
 from auth.providers import (
@@ -40,7 +41,7 @@ from storage.cards import db_cards
 from storage.pg import run_db
 from ws import wire_events as wire
 
-catalog.register(*actions_team.ACTIONS, *actions_departments.ACTIONS)
+catalog.register(*actions_team.ACTIONS, *actions_departments.ACTIONS, *actions_self_config.ACTIONS)
 
 # No route here takes an anonymous caller (auth.providers.require_user).
 router = APIRouter(dependencies=[Depends(require_user)])
@@ -164,7 +165,7 @@ async def read_card(card_id: str, user: UserContext | None = Depends(get_current
         raise HTTPException(status_code=404, detail=st.NO_SUCH_CARD)
     if not await asyncio.to_thread(cards.may_open, u, chat):
         raise HTTPException(status_code=403, detail=st.CARD_ELSEWHERE)
-    return await asyncio.to_thread(cards.state, card, u.acting_sub)
+    return await asyncio.to_thread(functools.partial(cards.state, card, u.acting_sub, with_detail=True))
 
 
 @router.post("/v1/cards/{card_id}/act")

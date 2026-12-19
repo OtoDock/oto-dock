@@ -23,6 +23,7 @@ import httpx
 import pytest
 import requests
 
+from services.containers.door import service_answers as _REAL_SERVICE_ANSWERS
 from services.infra import outbound_url, pinned_http
 
 NAME = "vendor.example"
@@ -157,7 +158,7 @@ def test_a_vendor_call_whose_answer_turns_private_is_refused_before_it_connects(
         await vendor_http.check_url(url)
         async with vendor_http.client(url, timeout=5) as client:
             await client.post(url, json={})
-    with pytest.raises(httpx.ConnectError, match=r"may not reach \(127\.0\.0\.1\)"):
+    with pytest.raises(httpx.ConnectError, match=r"may not reach, 127\.0\.0\.1"):
         asyncio.run(call())
     assert fake.asked == [NAME, NAME]
     assert target.connections == 0
@@ -412,7 +413,7 @@ def test_the_sync_client_refuses_a_rebound_answer_before_connecting(resolver):
     # The caller's pre-check sees the public answer; the dial gets loopback.
     assert pinned_http.checked_addresses(NAME, target.port, pinned_http.control_plane) == ["8.8.8.8"]
     with pinned_http.checked_sync_client(url, pinned_http.control_plane, timeout=5) as client:
-        with pytest.raises(httpx.ConnectError, match=r"may not reach \(127\.0\.0\.1\)"):
+        with pytest.raises(httpx.ConnectError, match=r"may not reach, 127\.0\.0\.1"):
             client.post(url, json={})
     assert fake.asked == [NAME, NAME] and target.connections == 0
     target.close()
@@ -589,17 +590,17 @@ def test_the_pool_checks_every_dial_the_environment_does_not_proxy(monkeypatch):
     asyncio.run(pool2.aclose())
 
 
-def test_each_site_builds_its_client_with_its_policy(monkeypatch):
+def test_each_site_builds_its_client_with_its_policy(monkeypatch, _catalogs_reach_no_network):
     for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
     from auth.oauth_providers import microsoft
-    from services.community import community_catalog
     from services.engines import subscription_windows
     from services.notifications import push_sender
+    catalog_client = _catalogs_reach_no_network  # the real one, under the suite's stand-in
     clients = [
         (subscription_windows._new_client(), pinned_http.public_only),
         (microsoft._client("https://login.microsoftonline.com/x", 30), pinned_http.public_only),
-        (community_catalog.http_client(timeout=5), pinned_http.public_only),
+        (catalog_client(timeout=5), pinned_http.public_only),
     ]
     for client, policy in clients:
         assert isinstance(client._transport, pinned_http.CheckedTransport)
@@ -607,7 +608,7 @@ def test_each_site_builds_its_client_with_its_policy(monkeypatch):
         asyncio.run(client.aclose())
     # A catalog pointed at a DEV/TEST override keeps the plain client.
     monkeypatch.setenv("OTODOCK_MCPS_CATALOG_REGISTRY_URL", "http://127.0.0.1:8000/registry.json")
-    plain = community_catalog.http_client(timeout=5)
+    plain = catalog_client(timeout=5)
     assert not isinstance(plain._transport, pinned_http.CheckedTransport)
     asyncio.run(plain.aclose())
     # FCM: the module's own SSL context reaches the checked transport.
@@ -864,11 +865,13 @@ _METADATA_AS_A_NAME = "2852039166"   # glibc reads it as 169.254.169.254, no DNS
 
 def test_a_docker_tool_is_dialled_only_on_the_installs_tool_networks(monkeypatch):
     """Nothing refused self-hosted; on a hosted install every address outside
-    the tools' network and the document plane, an IPv4-mapped form as its IPv4."""
+    the tools' networks and the document plane, an IPv4-mapped form as its
+    IPv4. (Before Docker named the platform's container, a tool may still
+    answer on the shared network.)"""
     import config
     outside = ("169.254.169.254", "127.0.0.1", "192.168.1.5", "8.8.8.8",
-               "::ffff:169.254.169.254", "10.201.0.2", "fd00::1")
-    inside = ("10.200.0.7", "10.204.0.3", "::ffff:10.200.0.7")
+               "::ffff:169.254.169.254", "10.202.0.2", "fd00::1")
+    inside = ("10.200.0.7", "10.201.0.2", "10.201.255.9", "10.204.0.3", "10.206.0.4", "::ffff:10.200.0.7")
     for addr in outside + inside:
         assert pinned_http.docker_tool(addr) is False, addr
     assert pinned_http.tool_policy() is None
@@ -879,6 +882,44 @@ def test_a_docker_tool_is_dialled_only_on_the_installs_tool_networks(monkeypatch
     for addr in inside:
         assert pinned_http.docker_tool(addr) is False, addr
     assert pinned_http.tool_policy() is pinned_http.docker_tool
+
+
+def test_on_a_hosted_install_a_tool_on_its_own_network_is_dialled(hosted):
+    """Docker named the platform's container: each tool's own network comes
+    from the tools' range, and every address of it is dialled."""
+    from services.containers import tool_network
+    tool_network.reset_for_tests(own="f00d")
+    for addr in ("10.201.0.2", "10.201.37.200", "::ffff:10.201.0.9"):
+        assert pinned_http.docker_tool(addr) is False, addr
+
+
+def test_on_a_hosted_install_the_shared_subnet_is_refused(hosted):
+    """Once each tool has its own network, no tool answers on the install's
+    shared one: its addresses are refused, as is any other."""
+    from services.containers import tool_network
+    tool_network.reset_for_tests(own="f00d")
+    for addr in ("10.200.0.7", "::ffff:10.200.0.7", "10.205.0.10"):
+        assert pinned_http.docker_tool(addr) is True, addr
+    assert pinned_http.docker_tool("10.204.0.3") is False   # the document plane stays
+
+
+def test_before_the_first_read_a_hosted_install_keeps_the_shared_subnet(hosted):
+    """Nothing has read yet which container is the platform's (a tool that
+    runs has not moved): the shared subnet is still dialled."""
+    from services.containers import tool_network
+    tool_network.reset_for_tests(own=tool_network._UNASKED)
+    assert pinned_http.docker_tool("10.200.0.7") is False
+    assert pinned_http.docker_tool("10.202.0.2") is True
+
+
+def test_under_the_fallback_a_hosted_install_keeps_the_shared_subnet(hosted):
+    """Docker answered that no container is the platform's: the tools stay
+    on the shared network, and it stays dialled with the tools' range."""
+    from services.containers import tool_network
+    tool_network.reset_for_tests(own="")
+    for addr in ("10.200.0.7", "10.201.0.2"):
+        assert pinned_http.docker_tool(addr) is False, addr
+    assert pinned_http.docker_tool("10.202.0.2") is True
 
 
 def _refused_dial(client, url):
@@ -953,10 +994,11 @@ def test_direct_llm_dials_a_tool_only_on_its_networks_on_a_hosted_install(hosted
 
 
 def test_the_renderers_dials_are_checked_on_a_hosted_install(hosted, monkeypatch):
-    """file-tools' render probe and render dial a Docker tool by its name: on a
-    hosted install only inside the install's tool networks, plain on a
-    self-hosted one."""
+    """The render browser's health read and its render dial it by its name:
+    on a hosted install only inside the install's own networks (its own is
+    ``OTODOCK_RENDER_SUBNET``), plain on a self-hosted one."""
     from services.apps import app_render
+    from services.containers import door, platform_service
     base = f"http://{_METADATA_AS_A_NAME}:8931"
     clients: list = []
     real = httpx.AsyncClient
@@ -966,13 +1008,11 @@ def test_the_renderers_dials_are_checked_on_a_hosted_install(hosted, monkeypatch
         clients.append(client)
         return client
     monkeypatch.setattr(httpx, "AsyncClient", spy)
-    monkeypatch.setattr(app_render, "_renderer_tool", lambda: None)
+    monkeypatch.setattr(door, "service_answers", _REAL_SERVICE_ANSWERS)
+    monkeypatch.setattr(platform_service, "base_url", lambda svc: base)
     with pytest.raises(httpx.ConnectError, match="may not reach"):
         asyncio.run(app_render._call_renderer(base, "t", "/", timeout_s=5))
-    monkeypatch.setattr(app_render, "renderer_base_url", lambda: base)
-    app_render._probe.update({"at": 0.0, "ok": False, "reason": "", "base": ""})
-    ok, reason = asyncio.run(app_render.renderer_available())
-    assert (ok, reason) == (False, "file-tools did not answer")
+    assert asyncio.run(door.service_answers(platform_service.RENDER)) is False
     assert len(clients) == 2
     assert all(c._transport.policy is pinned_http.docker_tool for c in clients)
     hosted.OTODOCK_CLOUD = False

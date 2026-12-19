@@ -111,7 +111,7 @@ describe('a typed turn ending', () => {
     const { result } = renderStream()
     act(() => captured.cb.onText('Working on it.'))
     act(() => captured.cb.onError('Not logged in'))
-    expect(lastBlock(result)).toEqual({ type: 'text', content: 'Working on it.\n\n**Error:** Not logged in' })
+    expect(lastBlock(result)).toEqual({ type: 'text', content: 'Working on it.\n\n**Error:** Not logged in.' })
   })
 })
 

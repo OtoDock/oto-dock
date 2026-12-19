@@ -21,9 +21,10 @@ import psycopg
 
 from core import placement
 from core.events import turn_ending
-from core.events.bg_command_state import reset_bg_command_registry
-from core.events.common_events import DONE, ERROR, CommonEvent
+from core.events.bg_command_state import reset_bg_command_registry, restore_jobs
+from core.events.common_events import DONE, CommonEvent
 from core.execution_layer import RECONNECT_WAIT_S, MachineReach, ResumeVerdict
+from core.remote import computer_reach
 from core.remote.remote_bg_commands import lines_wait, wake_reader
 from core.remote.remote_session_info import RemoteSessionInfo
 from core.remote.tunnel_state import session_port_moved, valid_port
@@ -32,6 +33,7 @@ from core.session.session_state import (
     _record_session_use,
     clear_starting,
     mark_closing,
+    may_take_back,
     reset_subagent_registry,
     restore_session_state,
 )
@@ -40,14 +42,14 @@ logger = logging.getLogger("remote-layer")
 
 #: A recovery adoption's first event when the satellite begins its replay
 #: (never forwarded to a viewer): ``{"truncated"}``, the satellite dropped
-#: the turn's start. The recovery deletes the rows the turn saved early only
-#: when the replay writes the whole turn again (``run_recovery``).
+#: the turn's start. The rows the turn saved early stay either way, and the
+#: replay writes only what they do not hold (``run_readopt._kept_rows``).
 REPLAY_BEGIN = "replay_begin"
 #: What a truncated replay says in the chat when rows are really missing
 #: before it. The begin marker carries it (``data["marker"]``): whoever
 #: writes the replay decides, from the rows the turn saved before the cut.
-TRUNCATED_LINE = ("\n⚠ stream interrupted — earlier output was truncated during a platform "
-                  "restart.\n")
+TRUNCATED_LINE = ("\n⚠ The output was cut short when OtoDock restarted. Earlier output "
+                  "is missing.\n")
 
 # How often a turn start waiting on a reconnecting machine looks again.
 _RECONNECT_POLL_S = 0.25
@@ -88,6 +90,22 @@ else:
     _Host = object
 
 
+
+def _restore_background(info: RemoteSessionInfo, adapter) -> None:
+    """The background work the platform's stop left running on this session
+    (``session_state.take_background``), registered again before the lines
+    the machine kept are read: the registry, and an engine's own list of its
+    terminals (its adapter's ``restore_background``, Codex's)."""
+    from core.session.session_state import take_background
+    jobs = take_background(info.session_id)
+    if not jobs:
+        return
+    restore_jobs(info.session_id, jobs)
+    restore = getattr(adapter, "restore_background", None)
+    if restore is not None:
+        restore(info, jobs)
+
+
 class RemoteResumeMixin(_Host):
     # --- Adopt, resume, liveness ---
 
@@ -111,7 +129,6 @@ class RemoteResumeMixin(_Host):
         from core.session.session_manager import capabilities_for_path
         from core.session.session_state import get_session_security
         from services.engines import subscription_pool, token_fanout
-        from storage.billing import subscription_store
         try:
             sub_id = subscription_pool.restore_session_binding(session_id)
             if not sub_id:
@@ -119,10 +136,8 @@ class RemoteResumeMixin(_Host):
             spec = capabilities_for_path(execution_path).auth.credential_file
             if spec is None:
                 return  # env-delivered credentials — no file to rewrite
-            cred = subscription_store.get_credential_data(sub_id) or {}
-            oauth = cred.get("oauth_token") or {}
-            if not (isinstance(oauth, dict) and oauth.get("accessToken")):
-                return  # API-key subscription — no credential file to rewrite
+            if not token_fanout.renews(sub_id):
+                return  # a key or the relay's credits: nothing renews the file
             ctx = get_session_security(session_id)
             mount_username = getattr(ctx, "mount_username", "") if ctx else ""
             # The folder the binding was made with (its own home, or the
@@ -157,11 +172,36 @@ class RemoteResumeMixin(_Host):
     def _restore_state(info: RemoteSessionInfo, mode: str, token_floor: int) -> None:
         """The session's mode and token floor as they were before the restart,
         set before the registry insert so its hooks never run in the default
-        ``auto`` mode and the floor is the running process's, never "now"."""
-        if not mode:
+        ``auto`` mode and the floor is the running process's, never "now".
+        What is kept by the id is the record's from here."""
+        if mode:
+            restore_session_state(info.session_id, mode, token_floor)
+            info.mode = mode
+        info.life = session_closing.life_of(info.session_id)
+
+    def _may_take_back(self, session_id: str) -> bool:
+        """``session_state.may_take_back``, and this layer neither holds nor
+        starts the id."""
+        return (session_id not in self._sessions and session_id not in self._spawning
+                and may_take_back(session_id))
+
+    async def _not_taken_back(self, machine_id: str, session_id: str, incarnation: str) -> None:
+        """A reported session that is not taken back, since something has its
+        id by now or its context is gone: the re-adoption mark goes, and the
+        object the report named ends on its machine. Not beside a start in
+        flight, whose own start there replaces it, and not where this layer
+        holds a record on that machine. A report that names no object ends
+        one by the id only when nothing has it."""
+        clear_starting(session_id)
+        held = self._sessions.get(session_id)
+        if session_id in self._spawning or session_closing.any_start(session_id):
             return
-        restore_session_state(info.session_id, mode, token_floor)
-        info.mode = mode
+        if held is not None and held.machine_id == machine_id:
+            return
+        if not incarnation and (held is not None or not session_closing.untaken(session_id)):
+            return
+        logger.info("adopt %s on %s: not taken back", session_id[:8], machine_id[:8])
+        await self.close_unadopted(machine_id, session_id, incarnation)
 
     def _adoptable(self, session_id: str, execution_path: str, *, idle: bool = False) -> bool:
         """Whether the engine the satellite names takes this session back: a
@@ -187,7 +227,7 @@ class RemoteResumeMixin(_Host):
         execution_path: str, use_native_permissions: bool = False,
         mode: str = "", token_floor: int = 0, resume_handle: str = "",
         model: str = "", used_mcps=(), allow_full_fs: bool = False,
-        client_type: str = "",
+        client_type: str = "", incarnation: str = "",
     ) -> bool:
         """Registry-only twin of ``adopt_session`` for sessions the satellite
         kept alive across a proxy restart with NO turn in flight. Nothing
@@ -195,23 +235,23 @@ class RemoteResumeMixin(_Host):
         the idle reaper can leash it, a later chat resume finds it, and
         token rotations reach it. Without this, restart-orphaned idle
         sessions lived forever satellite-side and ate the machine's
-        session capacity (the operator's laptop hit its at-capacity wall
-        after an evening of proxy redeploys). ``last_activity`` starts
-        fresh: one more standard idle leash beats yanking a session a
-        user is about to resume. ``mode`` and ``token_floor`` are what the
-        session had before the restart (``run_recovery``), restored before
-        the insert; ``resume_handle``, ``model``, ``used_mcps`` and
-        ``allow_full_fs`` are what a start would have put on the record
-        (the report's handle, the machine's file policy now); ``client_type``
-        is the chat's kind, recorded so a later record of the session
-        (``continue_pass.session_gone``) reads one. A start spawning this id
-        meanwhile owns it, and from the checks to the insert nothing awaits.
-        True when the session was taken back."""
+        session capacity (a laptop hits its at-capacity wall after a few
+        proxy restarts). ``last_activity`` starts fresh: one more standard
+        idle leash beats yanking a session a user is about to resume.
+        ``mode`` and ``token_floor`` are what the session had before the
+        restart (``run_recovery``), restored before the insert;
+        ``resume_handle``, ``model``, ``used_mcps`` and ``allow_full_fs``
+        are what a start would have put on the record (the report's
+        handle, the machine's file policy now); ``client_type`` is the
+        chat's kind, recorded so a later record of the session
+        (``continue_pass.session_gone``) reads one. ``incarnation``: the
+        object the report named, the one a later close of it ends. Declined
+        when a close, a start or a record has the id, or its context is gone
+        (``_not_taken_back``): asked after the wait, and from there to the
+        insert nothing awaits. True when the session was taken back."""
         await session_closing.wait_closed(session_id)
-        if session_id in self._spawning:
-            return False
-        if session_id in self._sessions:
-            clear_starting(session_id)
+        if not self._may_take_back(session_id):
+            await self._not_taken_back(machine_id, session_id, incarnation)
             return False
         if not self._adoptable(session_id, execution_path, idle=True):
             clear_starting(session_id)
@@ -230,6 +270,7 @@ class RemoteResumeMixin(_Host):
             tunnel_port=valid_port(self._cm.tunnel_port(machine_id)),
             used_mcps=set(used_mcps),
             resume_handle=resume_handle,
+            incarnation=incarnation,
             files_synced=not self._cm.shares_folders(machine_id),
             compute=self._cm.is_compute(machine_id),
         )
@@ -239,6 +280,7 @@ class RemoteResumeMixin(_Host):
         clear_starting(session_id)
         reset_subagent_registry(session_id)
         reset_bg_command_registry(session_id)
+        _restore_background(info, self._adapter(info))
         _record_session_use(session_id, client_type=client_type, agent=agent_name)
         # What the machine read while the platform was away (a turn the
         # engine ran by itself) arrived before this record: it is read now.
@@ -251,6 +293,9 @@ class RemoteResumeMixin(_Host):
             self._restore_adopted_credentials, session_id, machine_id,
             agent_name, info.execution_path, local_file=info.compute and not info.files_synced,
         )
+        if self._sessions.get(session_id) is not info:
+            session_closing.release_held(session_id)   # closed inside that hop
+            return False
         await self._reprovision_gateway(session_id, machine_id)
         return True
 
@@ -269,7 +314,7 @@ class RemoteResumeMixin(_Host):
         self, *, machine_id: str, session_id: str, agent_name: str,
         execution_path: str, command_id: str, use_native_permissions: bool = False,
         mode: str = "", token_floor: int = 0, resume_handle: str = "",
-        model: str = "", used_mcps=(), client_type: str = "",
+        model: str = "", used_mcps=(), client_type: str = "", incarnation: str = "",
     ) -> AsyncIterator[CommonEvent]:
         """Re-adopt a turn the satellite kept alive across a proxy restart
         (Mode C). Rebuilds a minimal RemoteSessionInfo (no spawn, no
@@ -283,8 +328,13 @@ class RemoteResumeMixin(_Host):
         begin carries the ⚠ line its writer may show (``TRUNCATED_LINE``). ``resume_handle``, ``model`` and
         ``used_mcps`` are the report's (the entry of a 0.5.171 satellite);
         ``client_type`` the chat's kind, recorded for a later record of the
-        session."""
+        session. It declines what ``adopt_idle_session`` declines, with the
+        end alone."""
         await session_closing.wait_closed(session_id)
+        if not self._may_take_back(session_id):
+            await self._not_taken_back(machine_id, session_id, incarnation)
+            yield CommonEvent(type=DONE)
+            return
         if not self._adoptable(session_id, execution_path):
             clear_starting(session_id)
             yield CommonEvent(type=DONE)
@@ -305,6 +355,7 @@ class RemoteResumeMixin(_Host):
             model=model,
             used_mcps=set(used_mcps),
             resume_handle=resume_handle,
+            incarnation=incarnation,
             files_synced=not self._cm.shares_folders(machine_id),
             compute=self._cm.is_compute(machine_id),
         )
@@ -332,6 +383,10 @@ class RemoteResumeMixin(_Host):
             # kept sessions no longer wait for this one.
             from core.remote import satellite_link
             satellite_link.adoption_ends(machine_id, session_id)
+        if self._sessions.get(session_id) is not info:
+            session_closing.release_held(session_id)   # closed inside that hop
+            yield CommonEvent(type=DONE)
+            return
         await self._reprovision_gateway(session_id, machine_id)
 
         # Ask the satellite to replay. Fire-and-forget: the replay arrives as
@@ -369,11 +424,13 @@ class RemoteResumeMixin(_Host):
                     yield CommonEvent(type=REPLAY_BEGIN, data={
                         "truncated": truncated, "marker": TRUNCATED_LINE if truncated else ""})
             adapter.adopt_state(info, self._cm)
+            _restore_background(info, adapter)
             async with contextlib.aclosing(adapter.stream_turn(info, self._cm)) as events:
+                failures = computer_reach.Failures()
                 async for event in events:
-                    ending = turn_ending.from_dict(event.data.get("ending")) \
-                        if event.type == ERROR else None
-                    if (ending is not None and ending.reason in turn_ending.KILLS_PROCESS
+                    event, ending, at_once = await computer_reach.read_event(
+                        self._cm, info.machine_id, event, failures)
+                    if at_once or (ending is not None and ending.reason in turn_ending.KILLS_PROCESS
                             and self.capabilities_for(session_id).runtime.hard_abort_kills_process):
                         # A decline, a limit or a silence in a replayed turn
                         # ends the CLI as a live turn's does
@@ -455,7 +512,7 @@ class RemoteResumeMixin(_Host):
         exactly when the stall-reap needs a real answer. Fails toward ALIVE
         on any uncertainty (old satellite, RPC timeout): a wrong "alive"
         just leaves the pump for the hard ceiling; a wrong "dead" kills a
-        recoverable turn (the Mode D incident)."""
+        recoverable turn."""
         info = self._sessions.get(session_id)
         if not info:
             return True

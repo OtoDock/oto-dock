@@ -204,8 +204,8 @@ class AmiEventClient:
 
         # Login with events off, then subscribe narrowly. The effective mask
         # is read-perms ∩ EventMask — the manager user needs the ``dtmf``
-        # read class (provisioning template grants it; see
-        # PHONE-PROVISIONING.md for pre-existing installs).
+        # read class (provisioning template grants it; a pre-existing
+        # install adds it to the user's read= and reconnects).
         login = await self._request_during_setup({
             "Action": "Login",
             "Username": self.username,
@@ -448,8 +448,8 @@ class AmiListenerManager:
         existing = self._calls.get(key)
         if existing is not None and existing[0] is not conn:
             # Static per-route AudioSocket UUIDs: simultaneous calls to the
-            # same DID can cross-pair (pre-existing limitation, documented
-            # in AUDIOSOCKET.md). Count-only — no identifiers.
+            # same DID can cross-pair (pre-existing limitation).
+            # Count-only — no identifiers.
             logger.warning(
                 "AMI events [%s] overwriting a live DTMF "
                 "registration (simultaneous same-DID calls?)", server_key

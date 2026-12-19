@@ -31,3 +31,9 @@ export function detectBootstrapOs(): BootstrapOs {
   if (ua.includes('mac')) return 'macos'
   return 'linux'
 }
+
+/** Whether this browser runs on Windows, whose programs read a text's lines
+ * as CRLF. */
+export function browserOnWindows(): boolean {
+  return detectBootstrapOs() === 'windows'
+}

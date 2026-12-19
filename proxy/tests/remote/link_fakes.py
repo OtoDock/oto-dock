@@ -26,6 +26,9 @@ import base64
 import json
 from types import SimpleNamespace
 
+from core import placement, sync_rules
+from tests._timing import full_pass_wall
+
 HEALTHY = "healthy"
 FROZEN = "frozen"
 STARVED = "starved"
@@ -163,7 +166,11 @@ class FakeMachine:
             await self._answer(msg)
 
     def _answer_soon(self, msg: dict) -> None:
-        task = asyncio.ensure_future(self._answer(msg))
+        self._track(self._answer(msg))
+
+    def _track(self, work) -> None:
+        """``work`` as a task of the machine's own, kept until it ends."""
+        task = asyncio.ensure_future(work)
         self._answering.add(task)
         task.add_done_callback(self._answering.discard)
 
@@ -175,7 +182,7 @@ class FakeMachine:
         if kind == "file_push":
             reply = self._file_push(msg)
         elif kind == "request_manifest":
-            reply = {"type": "file_manifest", "command_id": cid, "files": [
+            reply = {"type": "file_manifest", "command_id": cid, "page": 0, "rules": sync_rules.RULES, "files": [
                 {"path": path, "size": len(data), "hash": "", "mtime": 0}
                 for (agent, path), data in self.files.items() if agent == msg.get("agent_slug")]}
         elif kind == "file_stat":
@@ -187,7 +194,8 @@ class FakeMachine:
             reply = {"type": "ack", "command_id": cid, "status": "ok"}
         elif kind == "check_session_process":
             reply = {"type": "ack", "command_id": cid, "status": "ok", "alive": True}
-        elif kind in ("pong", "pty_close", "pty_input", "pty_resize", "file_pull_cancel"):
+        elif kind in ("pong", "pty_close", "pty_input", "pty_resize", "file_pull_cancel",
+                      "file_push_cancel"):
             reply = None
         elif cid:
             reply = {"type": "ack", "command_id": cid, "status": "ok"}
@@ -200,7 +208,10 @@ class FakeMachine:
         if action == "delete":
             self.files.pop(key, None)
             self.deleted.append(key)
-            return None
+            # A program before H2 acks a delete that carries a command id, with
+            # nothing said of what it removed.
+            cid = msg.get("command_id")
+            return {"type": "ack", "command_id": cid, "status": "ok"} if cid else None
         data = base64.b64decode(msg.get("content_b64") or "")
         committed = None
         if action == "write":
@@ -224,14 +235,17 @@ def session(agent: str, machine_id: str, **extra) -> SimpleNamespace:
 
 
 def security(agent: str, machine_id: str, *, username: str = "alice",
-             role: str = "manager") -> SimpleNamespace:
+             role: str = "manager", kind: str = placement.KIND_USER_REMOTE) -> SimpleNamespace:
     return SimpleNamespace(
         agent=agent, username=username, role=role, mount_username=None, knowledge_rw=False,
-        placement=SimpleNamespace(machine_id=machine_id))
+        placement=placement.PlacementCapabilities(kind=kind, machine_id=machine_id))
 
 
 class Ticker:
-    """How late the loop ran while a block was open: a 5 ms tick's worst gap."""
+    """How late the loop ran while a block was open: a 5 ms tick's worst gap,
+    less the collector's full passes on the loop's thread in it
+    (``_timing.full_pass_wall``): one walks the whole old heap of a long-lived
+    worker, which the code under test never made."""
 
     def __init__(self, every: float = 0.005) -> None:
         self.every = every
@@ -249,9 +263,9 @@ class Ticker:
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
-        last = loop.time()
+        last, passes = loop.time(), full_pass_wall()
         while True:
             await asyncio.sleep(self.every)
-            now = loop.time()
-            self.worst = max(self.worst, now - last - self.every)
-            last = now
+            now, passed = loop.time(), full_pass_wall()
+            self.worst = max(self.worst, now - last - self.every - (passed - passes))
+            last, passes = now, passed

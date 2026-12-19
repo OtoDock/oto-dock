@@ -25,6 +25,7 @@ import pytest
 
 import admin_cli
 import config
+import config_env
 from auth.password import hash_password, verify_password
 from storage import database as task_store
 from storage.identity import webauthn_store
@@ -67,7 +68,8 @@ def test_a_reset_prints_a_temporary_password_the_person_must_change(temp_db, pla
     temp = out.getvalue().split("Temporary password for owner@example.test: ", 1)[1].split()[0]
     row = task_store.get_user(sub)
     assert verify_password(temp, row["password_hash"]) and row["must_change_password"]
-    assert "within a minute" in out.getvalue()
+    assert out.getvalue().splitlines()[-1] == ("Their other sign-ins stay. To end them, run: bash "
+                                               f"otodock-admin.sh user sign-out-everywhere {row['username']}")
     line = platform_log.read_text()
     assert "INFO otodock: Admin command line ops@box reset password for " in line
     assert "owner@example.test" not in line and temp not in line
@@ -202,7 +204,9 @@ def test_a_config_value_prints_only_when_it_cannot_hold_a_secret(key, value, sho
 
 
 def test_support_info_prints_no_secret(temp_db, monkeypatch):
-    monkeypatch.setattr(config, "_file_cfg", {**SECRETS, "OIDC_ENABLED": "true", "NOT_A_KEY": "z"})
+    file_cfg = {**SECRETS, "OIDC_ENABLED": "true", "NOT_A_KEY": "z"}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
     for k in SECRETS:
         monkeypatch.delenv(k, raising=False)
     out = io.StringIO()
@@ -269,7 +273,7 @@ def test_a_usage_error_is_exit_2():
 # ── drain, resume, status: the running server's open work ────────────────
 
 KEY = "master-key-of-the-test"
-NO_ANSWER = "The server did not answer the drain. It is not running, or it is older than 2.0."
+NO_ANSWER = "The server did not answer the drain. It is not running, or it is older than this command."
 HELD_IDLE = "Nothing is working. New work is held until the platform is back."
 
 
@@ -816,4 +820,167 @@ def test_compute_on_a_server_older_than_two_answers_at_once(running):
     running(_work())
     out = io.StringIO()
     assert admin_cli.compute(wait=60, out=out) == admin_cli.DONE
-    assert out.getvalue() == "This server is older than 2.0: it runs no compute machine.\n"
+    assert out.getvalue() == "This server is older than this command, so it runs no compute machine.\n"
+
+
+# ── user sign-out-everywhere ─────────────────────────────────────────────
+
+def _signed_out(account: str) -> tuple[int, str]:
+    out = io.StringIO()
+    try:
+        return admin_cli.sign_out_everywhere(account, out=out), out.getvalue()
+    except admin_cli.Refused as exc:
+        return getattr(exc, "code", admin_cli.REFUSED), str(exc)
+
+
+def test_the_command_line_signs_out_through_the_running_server(temp_db, platform_log, running):
+    sub = _user()
+    seen = running({"state": "signed out"})
+    code, said = _signed_out("owner@example.test")
+    assert code == admin_cli.DONE
+    assert said == ("Signed owner@example.test out everywhere: every browser and app, and every "
+                    "API key. Their running chats restart at their next message. Their computers "
+                    "and tasks stay.\n")
+    method, path, auth, body = seen[0]
+    assert (method, path, auth) == ("POST", "/v1/internal/users/sign-out-everywhere", f"Bearer {KEY}")
+    assert body["sub"] == sub and isinstance(body["at"], float)
+    # The server did the act: the command wrote nothing itself.
+    assert not task_store.get_user(sub)["token_epoch_at"]
+
+
+def test_a_silent_server_asked_again_gets_the_same_instant(temp_db, platform_log, running, monkeypatch):
+    monkeypatch.setattr(admin_cli, "ANSWER_S", 0.2)
+    _user()
+    seen = running(None, {"state": "signed out"})
+    assert _signed_out("owner@example.test")[0] == admin_cli.DONE
+    assert len(seen) == 2 and seen[0][3] == seen[1][3]
+
+
+def test_the_command_line_signs_out_with_the_server_stopped(temp_db, platform_log, running):
+    sub = _user()
+    code, said = _signed_out("owner@example.test")
+    assert code == admin_cli.DONE
+    assert said == "Nothing answered on the server's address. Their sign-ins end now.\n"
+    assert task_store.get_user(sub)["token_epoch_at"]
+
+
+@pytest.mark.parametrize(("answer", "code"), [(403, admin_cli.REFUSED), (500, admin_cli.REFUSED)])
+def test_a_server_that_answered_anything_but_done_leaves_the_database_alone(
+        temp_db, platform_log, running, monkeypatch, answer, code):
+    monkeypatch.setattr(admin_cli, "ANSWER_S", 0.2)
+    monkeypatch.setattr(admin_cli, "ASK_FOR_S", 0.5)
+    sub = _user()
+    running(answer)
+    got, said = _signed_out("owner@example.test")
+    assert got == code
+    assert not task_store.get_user(sub)["token_epoch_at"]
+    if answer == 403:
+        # The master key's route list answers before routing: an older
+        # server refuses the same way a wrong key does.
+        assert said == ("The server refused the request. This is not its master key, or the command "
+                        "runs on another machine. Or the server is older than this command: restart "
+                        "it, then run this again.")
+
+
+def test_a_username_two_accounts_share_names_neither(temp_db, platform_log, running):
+    from storage.pg import get_conn
+    first = _user("first@example.test", totp=True)
+    second = _user("second@example.test", totp=True)
+    name = task_store.get_user(first)["username"]
+    before = {s: dict(task_store.get_user(s)) for s in (first, second)}
+    with get_conn() as conn:
+        conn.execute("DROP INDEX IF EXISTS uq_users_username")
+        conn.execute("UPDATE users SET username=%s WHERE sub=%s", (name, second))
+        conn.commit()
+    try:
+        seen = running({"state": "signed out"})
+        expected = (f"2 accounts have the username {name}: first@example.test (id {first}) and "
+                    f"second@example.test (id {second}). Name one by its email or its id.")
+        for command in (
+                lambda: admin_cli.reset_password(name, from_stdin=False, out=io.StringIO()),
+                lambda: admin_cli.disable_2fa(name, passkeys=True, out=io.StringIO()),
+                lambda: admin_cli.sign_out_everywhere(name, out=io.StringIO())):
+            with pytest.raises(admin_cli.Refused) as refused:
+                command()
+            assert str(refused.value) == expected
+        assert seen == []
+        for sub in (first, second):
+            after = task_store.get_user(sub)
+            for field in ("password_hash", "totp_enabled", "token_epoch_at", "must_change_password"):
+                assert after[field] == before[sub][field], (sub, field)
+        # Named by its sub, each is reached.
+        assert _signed_out(second)[0] == admin_cli.DONE
+        assert seen[0][3]["sub"] == second
+    finally:
+        with get_conn() as conn:
+            conn.execute("UPDATE users SET username=%s WHERE sub=%s", (name + "-2", second))
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username "
+                         "ON users(username) WHERE username <> ''")
+            conn.commit()
+
+
+def test_a_name_is_an_email_or_a_username_before_it_is_an_id(temp_db, email_pairs, platform_log,
+                                                              running):
+    """A name is read as an email or a username first, and as an account's
+    id only when no account has it as either. An email or a username that
+    two accounts share names neither, and nothing is written to the other
+    account."""
+    from storage.pg import get_conn
+    anna = _user("anna@example.test", totp=True)
+    other = "anna@example.test"
+    task_store.upsert_user(other, "anna.sso@example.test", "Anna Sso", "member")
+    task_store.update_user_auth_fields(other, auth_provider="oidc:test", totp_enabled=True,
+                                       totp_secret_enc="enc", totp_recovery_enc="enc")
+    fields = ("password_hash", "totp_enabled", "token_epoch_at", "must_change_password")
+    kept = {f: task_store.get_user(other)[f] for f in fields}
+    seen = running({"state": "signed out"}, {"state": "signed out"})
+    # The email's account, never the account whose id it is.
+    assert _signed_out("anna@example.test")[0] == admin_cli.DONE
+    assert seen[0][3]["sub"] == anna
+    assert admin_cli.reset_password("anna@example.test", from_stdin=False, out=io.StringIO()) == admin_cli.DONE
+    assert task_store.get_user(anna)["must_change_password"]
+    assert admin_cli.disable_2fa("anna@example.test", passkeys=True, out=io.StringIO()) == admin_cli.DONE
+    assert not task_store.get_user(anna)["totp_enabled"]
+    assert {f: task_store.get_user(other)[f] for f in fields} == kept
+    # Both accounts with the email: neither is named, nothing is written.
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='Anna@example.test' WHERE sub=%s", (other,))
+        conn.commit()
+    both = {s: dict(task_store.get_user(s)) for s in (anna, other)}
+    names = sorted(task_store.get_user(s)["username"] for s in (anna, other))
+    for command in (
+            lambda: admin_cli.reset_password("anna@example.test", from_stdin=False, out=io.StringIO()),
+            lambda: admin_cli.disable_2fa("anna@example.test", passkeys=True, out=io.StringIO()),
+            lambda: admin_cli.sign_out_everywhere("anna@example.test", out=io.StringIO())):
+        with pytest.raises(admin_cli.Refused) as refused:
+            command()
+        assert str(refused.value) == (f"2 accounts have the email anna@example.test: {names[0]} and "
+                                      f"{names[1]}. Name one by its username")
+    assert len(seen) == 1
+    for sub in both:
+        assert {f: task_store.get_user(sub)[f] for f in fields} == {f: both[sub][f] for f in fields}
+    # The id names its account once no account has it as an email.
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='anna.new@example.test' WHERE sub=%s", (anna,))
+        conn.execute("UPDATE users SET email='anna.sso@example.test' WHERE sub=%s", (other,))
+        conn.commit()
+    assert _signed_out("anna@example.test")[0] == admin_cli.DONE
+    assert seen[1][3]["sub"] == other
+
+
+def test_the_command_line_reaches_an_account_by_its_username(temp_db, email_pairs, platform_log,
+                                                             running):
+    from storage.pg import get_conn
+    first = _user("info@example.test")
+    second = _user("other@example.test")
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='INFO@example.test' WHERE sub=%s", (second,))
+        conn.commit()
+    names = sorted(task_store.get_user(s)["username"] for s in (first, second))
+    code, said = _signed_out("info@example.test")
+    assert code == admin_cli.REFUSED
+    assert said == f"2 accounts have the email info@example.test: {names[0]} and {names[1]}. " \
+                   "Name one by its username"
+    seen = running({"state": "signed out"})
+    assert _signed_out(task_store.get_user(second)["username"])[0] == admin_cli.DONE
+    assert seen[0][3]["sub"] == second

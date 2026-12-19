@@ -9,6 +9,8 @@ clear), and the chat transitions that produce the flag: delete_remote_machine
 
 import json
 
+import pytest
+
 
 def _add(db, chat_id, role, content="", event_type="", event_data=""):
     return db.add_chat_message(chat_id, role, content,
@@ -514,6 +516,30 @@ def test_seed_skips_a_result_callback_stored_as_a_user_row(temp_db):
     assert seed.count("the report") == 1
     assert "BACKGROUND_TASK_RESULT" not in seed and "ended without a report: x" not in seed
     assert "User: [DELEGATED_WORK] is a word I typed" in seed
+
+
+@pytest.mark.parametrize("full_trail", [False, True])
+@pytest.mark.parametrize("note", ["", "[The worker ended without a report: the usage limit was reached.]\n\n"])
+def test_seed_skips_the_callback_a_lane_sends(temp_db, full_trail, note):
+    """The template's own words, with the line for what was left out and
+    without (a callback of 2.0): its user row is skipped, its result kept."""
+    from api.tasks.delegation import _callback_prompt
+    from core.session.history_seed import build_history_seed
+    from services.scheduler import delivery, lanes
+    from storage import database as db
+    from storage.chat.chat_titles import clean_user_text
+    brought = "the report" if full_trail else f"{lanes.left_out_note(42, 'w-1')}\n\nthe report"
+    callback = note + delivery._filled(_callback_prompt(full_trail), {
+        "report": brought, "output": brought, "task_id": "t", "task_name": "review",
+        "status": "completed", "chat_id": "w-1", "agent": "worker"})
+    assert "{{" not in callback and "the report" in callback
+    db.create_chat("dr4", "user-1", "agent-x")
+    _add(db, "dr4", "event", event_type="delegate_result", event_data=_delegate_event())
+    _add(db, "dr4", "user", callback)
+    _add(db, "dr4", "assistant", "done")
+    seed = build_history_seed("dr4")
+    assert seed.count("the report") == 1 and "left out" not in seed and "User:" not in seed
+    assert clean_user_text(callback) is None
 
 
 def test_a_refused_resume_reseeds_the_chat(temp_db):

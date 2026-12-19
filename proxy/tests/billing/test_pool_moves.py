@@ -13,7 +13,7 @@ import asyncio
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -27,6 +27,7 @@ from services.engines import (
 )
 from services.engines.pool_moves import Cause
 from tests._pool_store import pool_store
+from tests._session_state import patched_state
 
 _FAR_MS = int((time.time() + 8 * 3600) * 1000)
 _CODEX_SCOPE = "local:/agents/dev/workspace/.codex"
@@ -38,7 +39,7 @@ def _reset():
               sp._session_bound_at,
               sp._session_token_expiry, sp._issued_token_expiry, sp._throttled_until, sp._throttled_hard,
               sp._window_rests, sp._scoped_rests, sp._scope_rebalance_last, sp._refresh_backoff,
-              sp._session_moved_at):
+              sp._session_moved_at, sp._unexplained, sp._starts_in_flight):
         d.clear()
 
 
@@ -263,6 +264,32 @@ def test_a_start_slower_than_three_minutes_still_holds_the_folder(mock_store):
 
 
 @pool_store()
+def test_each_start_in_flight_counts_from_its_acquire_to_its_bind(mock_store):
+    """Each acquire on a folder leaves a start in flight of its own: an
+    abandoned start ends one, a binding restored after a restart ends none,
+    the start's own bind ends its own, and a leak goes with the claims'
+    lifetime."""
+    from services.engines import pool_acquire as pa
+    _reset()
+    _personal(mock_store, "codex-cli")
+    first = sp.acquire_subscription("codex-cli", None, sticky_scope=_CODEX_SCOPE, model="gpt-6.1-sol")
+    second = sp.acquire_subscription("codex-cli", None, sticky_scope=_CODEX_SCOPE, model="gpt-6.1-sol")
+    assert second.subscription_id == first.subscription_id
+    assert len(sp._starts_in_flight[_CODEX_SCOPE]) == 2
+    sp.release_unbound_seat(second.subscription_id, _CODEX_SCOPE)
+    assert len(sp._starts_in_flight[_CODEX_SCOPE]) == 1
+    sp.bind_session("s-restored", first.subscription_id, layer="codex-cli", user_sub="",
+                    scope_key=_CODEX_SCOPE, bound_at=time.time() - 60)
+    assert len(sp._starts_in_flight[_CODEX_SCOPE]) == 1
+    sp.bind_session("s-first", first.subscription_id, layer="codex-cli", user_sub="", scope_key=_CODEX_SCOPE)
+    assert _CODEX_SCOPE not in sp._starts_in_flight
+    sp._starts_in_flight[_CODEX_SCOPE] = [(first.subscription_id, time.time() - sp._SCOPE_RECENT_TTL_S - 1)]
+    pa._prune_scope_maps(set())
+    assert _CODEX_SCOPE not in sp._starts_in_flight
+    _reset()
+
+
+@pool_store()
 def test_a_survivor_not_yet_taken_back_after_a_restart_holds_the_folder(mock_store):
     """Just after a platform restart a Codex session of the agent survived on
     its machine (its stored binding names sub-a) and is not taken back yet: a
@@ -349,6 +376,29 @@ def test_three_accounts_walk_to_their_last_percent(mock_store, _target, fan, _on
     sp._throttled_until["sub-a"] = time.time() - 1
     got = sp.acquire_subscription("claude-code-cli", None, model="claude-opus-5-5")
     assert got.subscription_id == "sub-a"
+
+
+@patch("services.engines.subscription_windows.is_enabled", return_value=True)
+@patch.object(tf, "fan_out", side_effect=_lands)
+@patch.object(tf, "session_target", return_value=tf.CredentialFileTarget(layer="claude-code-cli", host_dir="/x"))
+@pool_store()
+def test_with_the_walk_off_a_refused_group_stays(mock_store, _target, fan, _on):
+    """The other answer to whether a refused group takes an account past its mark: it waits on the refused one
+    until an account reads under every mark."""
+    _reset()
+    _three(mock_store)
+    readings = {"sub-a": _reading(week_pct=98.5, week_reset_h=10),
+                "sub-b": _reading(week_pct=99.0, week_reset_h=20),
+                "sub-c": _reading(week_pct=99.5, week_reset_h=30)}
+    _readings(mock_store, readings)
+    _bind("claude-code-cli", _CLAUDE_SCOPE)
+    with patch.object(pool_moves, "LIMIT_TAKES_PAST_MARK", False):
+        sp.mark_subscription_throttled("sess-1")
+        assert sp.rebalance_scopes(reason="limit") == 0
+        assert sp._session_subscriptions["sess-1"] == "sub-a"
+        readings["sub-c"] = _reading(week_pct=10.0, week_reset_h=30)
+        assert sp.rebalance_scopes(reason="limit") == 1
+    assert sp._session_subscriptions["sess-1"] == "sub-c"
 
 
 @patch.object(tf, "fan_out", side_effect=_lands)
@@ -570,7 +620,7 @@ def test_a_dashboard_draft_is_never_read():
 
 
 def test_the_idle_close_waits_on_the_hold_then_writes_the_line():
-    from core.session import chat_rebuild, session_state
+    from core.session import chat_rebuild
     from services.remote import chat_move, chat_reload
     holds = [True, True, False]
     closed: list[str] = []
@@ -585,7 +635,7 @@ def test_the_idle_close_waits_on_the_hold_then_writes_the_line():
 
     async def _run():
         with patch("storage.database.get_chat", return_value={"id": "c-1", "session_id": "s-1"}), \
-                patch.object(session_state, "session_is_held", return_value=True), \
+                patched_state("session_is_held", MagicMock(return_value=True)), \
                 patch.object(chat_move, "open_turn", return_value=False), \
                 patch.object(chat_move, "TURN_POLL_S", 0.0), \
                 patch.object(chat_rebuild, "close_chat_session", side_effect=_close):
@@ -729,7 +779,6 @@ def test_the_return_never_follows_spending_alone(mock_store, _target, fan, _on):
 def test_one_closer_waits_per_chat_and_the_notice_comes_once():
     """Each pass that finds the group again asks for its close: the closer already waiting keeps its hold, so the
     terminal's clock runs on and the person is told once, at a refusal too."""
-    from core.session import session_state
     from services.remote import chat_move, chat_reload
     term = _Terminal()
     told: list[str] = []
@@ -738,7 +787,7 @@ def test_one_closer_waits_per_chat_and_the_notice_comes_once():
         def loop_note(cid, msg, waits=False):
             told.append((msg, waits))
         with patch("storage.database.get_chat", return_value={"id": "c-9", "session_id": "s-9"}), \
-                patch.object(session_state, "session_is_held", return_value=True), \
+                patched_state("session_is_held", MagicMock(return_value=True)), \
                 patch.object(chat_move, "open_turn", return_value=False), \
                 patch.object(chat_move, "TURN_POLL_S", 0.01), \
                 patch("core.session.interactive_session.find_live_for_chat", return_value=term), \
@@ -852,6 +901,7 @@ def test_a_codex_folder_never_takes_the_refused_account_back_over_its_newcomer(t
         folder.mkdir()
         sp._session_subscriptions.update({"s-y": "sub-a", "s-x": "sub-b"})
         sp._session_bound_at.update({"s-y": 1000.0, "s-x": 2000.0})
+        sp._session_scope_keys.update({"s-y": f"local:{folder}", "s-x": f"local:{folder}"})
         for sid in ("s-y", "s-x"):
             tf.register_session_target(sid, tf.CredentialFileTarget(layer=layer, host_dir=str(folder)))
         got: list[str] = []
@@ -867,6 +917,8 @@ def test_a_codex_folder_never_takes_the_refused_account_back_over_its_newcomer(t
     # With no neighbour on another account, the rotation lands as before.
     folder = tmp_path / "alone"
     folder.mkdir()
+    sp._session_scope_keys.pop("s-x", None)
+    sp._session_scope_keys["s-y"] = f"local:{folder}"
     tf.register_session_target("s-y", tf.CredentialFileTarget(layer="codex-cli", host_dir=str(folder)))
     got = []
     try:
@@ -876,6 +928,30 @@ def test_a_codex_folder_never_takes_the_refused_account_back_over_its_newcomer(t
         tf.unregister_session_target("s-y")
         _reset()
     assert got == ["s-y"]
+
+
+def test_a_renewal_never_writes_over_a_neighbour_on_a_key(tmp_path):
+    """Two calls of one caller share a folder: the older waits on a login the
+    vendor refused, the newer started on a key. The key's file is no renewal
+    target, yet it is the folder's newer account: a renewal of the login is
+    not written over it, before a restart or after one."""
+    _reset()
+    folder = tmp_path / "caller"
+    folder.mkdir()
+    (folder / "auth.json").write_text('{"auth_mode": "apikey"}')
+    sp._session_subscriptions.update({"s-y": "sub-login", "s-x": "sub-key"})
+    sp._session_bound_at.update({"s-y": 1000.0, "s-x": 2000.0})
+    sp._session_scope_keys.update({"s-y": f"local:{folder}", "s-x": f"local:{folder}"})
+    tf.register_session_target("s-y", tf.CredentialFileTarget(layer="codex-cli", host_dir=str(folder)))
+    got: list[str] = []
+    try:
+        tf.fan_out(["s-y"], layer="codex-cli", payload={"tokens": {"access_token": "rotated"}, "auth_mode": "chatgpt"},
+                   on_written=got.append, expected_sub_id="sub-login")
+    finally:
+        tf.unregister_session_target("s-y")
+        _reset()
+    assert got == []
+    assert (folder / "auth.json").read_text() == '{"auth_mode": "apikey"}'
 
 
 def test_a_folders_lock_goes_with_its_last_session(tmp_path):
@@ -905,6 +981,7 @@ def test_the_newcomers_own_rotation_is_written(tmp_path):
     folder.mkdir()
     sp._session_subscriptions.update({"s-y": "sub-a", "s-x": "sub-b"})
     sp._session_bound_at.update({"s-y": 1000.0, "s-x": 2000.0})
+    sp._session_scope_keys.update({"s-y": f"local:{folder}", "s-x": f"local:{folder}"})
     for sid in ("s-y", "s-x"):
         tf.register_session_target(sid, tf.CredentialFileTarget(layer="codex-cli", host_dir=str(folder)))
     got: list[str] = []
@@ -944,7 +1021,7 @@ def test_a_bind_and_a_move_stamp_the_instant_and_a_release_drops_it():
 def test_the_close_waits_for_the_turn_the_enter_opens():
     """The Enter clears the input box at once and the turn it opens is known a tail later: the hold keeps the
     terminal through that gap (``submit_settling``), so it is never closed over the message just sent."""
-    from core.session import chat_rebuild, session_state
+    from core.session import chat_rebuild
     from services.remote import chat_move, chat_reload
 
     class _Term:
@@ -961,7 +1038,7 @@ def test_the_close_waits_for_the_turn_the_enter_opens():
 
     async def _run():
         with patch("storage.database.get_chat", return_value={"id": "c-3", "session_id": "s-3"}), \
-                patch.object(session_state, "session_is_held", return_value=True), \
+                patched_state("session_is_held", MagicMock(return_value=True)), \
                 patch.object(chat_move, "open_turn", side_effect=lambda chat: term.turn_open), \
                 patch.object(chat_move, "TURN_POLL_S", 0.02), \
                 patch("core.session.interactive_session.find_live_for_chat", return_value=term), \

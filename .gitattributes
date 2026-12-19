@@ -10,3 +10,6 @@ proxy/core/layers/codex/codex_base_instructions.md -text
 # The ECMA-376 schemas are copied unchanged from the standard (CRLF line
 # endings): byte-exact, and no whitespace check on them.
 mcps/custom/file-tools-mcp/ooxml/xsd/** -text -whitespace
+
+# Earlier releases' scripts the tests run as they shipped, held by their hash.
+proxy/tests/deploy/fixtures/*.sh -text

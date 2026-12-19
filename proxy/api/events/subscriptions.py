@@ -9,7 +9,9 @@ Permission model:
   * User-scope subscriptions: caller must == ``owner`` (subscription
     creator); admin can manage anyone's.
   * Service-scope subscriptions: caller must have manager role on the
-    bound agent; admin can manage all.
+    bound agent; admin can manage all. They are the agent's own work, so
+    seeing one takes the editor tier on the agent
+    (``UserContext.sees_agent_automations``).
   * ``X-On-Behalf-Of`` is rejected with 400 — subscriptions are user- or
     manager-driven, never agent-driven (no agent SHOULD be creating
     vendor-side state behind a human's back in v1).
@@ -92,7 +94,7 @@ def _can_view_subscription(row: dict, user: UserContext) -> bool:
         return row.get("owner") == user.sub
     if scope == "service":
         agent = row.get("agent", "")
-        return user.can_access_agent(agent) if agent else False
+        return bool(agent) and user.can_access_agent(agent) and user.sees_agent_automations(agent)
     return False
 
 
@@ -121,7 +123,7 @@ def _enforce_create_permission(
                 403,
                 "Service-scope subscriptions require manager+ role on the agent",
             )
-        # Visibility-mode gate (mirrors api/events/triggers.py + api/tasks/tasks.py): a
+        # Visibility-mode gate (mirrors api/events/triggers.py + api/tasks/task_access.py): a
         # service-scope subscription runs in the agent's AGENT scope, so the
         # agent's mode must offer it. Personal-only agents (user-scope only)
         # cannot have agent-scope subscriptions; Shared-only / agent-default
@@ -135,8 +137,8 @@ def _enforce_create_permission(
         if "agent" not in _avail:
             raise HTTPException(
                 400,
-                f"Agent {agent!r} does not support agent-scope subscriptions "
-                f"(mode offers: {', '.join(_avail)})",
+                f"The agent {agent!r} does not take agent subscriptions. "
+                f"Its scopes are {', '.join(_avail)}.",
             )
         return user.sub  # creator's sub stored in created_by; owner='' for service rows
     raise HTTPException(400, f"Invalid scope: {scope!r}")
@@ -242,8 +244,8 @@ def _list_view(
             rows = [r for r in rows if r.get("provider_id") == provider_id]
         if account_label is not None:
             rows = [r for r in rows if r.get("account_label") == account_label]
-        # Filter service-scope rows by manageable agents (view ≠ manage; we
-        # still SHOW agent-scope rows for any agent the user can access).
+        # Seeing is not managing: an agent's own rows show from the editor
+        # tier on it, where only a manager changes them.
         rows = [r for r in rows if _can_view_subscription(r, u)]
     return _decorate_mcp_state(_decorate_creators(rows))
 
@@ -260,8 +262,8 @@ async def list_subscriptions(
     """List subscriptions visible to the caller.
 
     Filters: scope (user|service), agent, mcp_name, provider_id, account_label.
-    Admin sees everything; non-admin sees own user-scope + service-scope on
-    accessible agents.
+    Admin sees everything; non-admin sees own user-scope + the service-scope
+    ones of the agents they hold the editor tier on.
     """
     u = require_auth(user)
     rows = await run_db(
@@ -321,9 +323,8 @@ def _check_deletable(subscription_id: str, u: UserContext, force: bool) -> None:
                 detail={
                     "error": "linked_triggers",
                     "message": (
-                        f"{len(linked)} trigger(s) still fire from this "
-                        f"subscription; pass force=true to delete it and "
-                        f"leave them without a source"
+                        f"Triggers still fire from this subscription, {len(linked)} in all. "
+                        "Delete it anyway to leave them without a source."
                     ),
                     "triggers": [
                         {"id": t["id"], "name": t["name"], "scope": t["scope"]}

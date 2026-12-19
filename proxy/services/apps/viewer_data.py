@@ -1,5 +1,5 @@
-"""A single-file app's document per viewer (APPS.md "Platform catalog",
-``viewer.data.read`` / ``viewer.data.write``).
+"""A single-file app's document per viewer
+(``viewer.data.read`` / ``viewer.data.write``).
 
 One small JSON file per (app, viewer) in a folder BESIDE the app's data
 directory, ``app-data/<bucket>/<slug>.viewers/<hash>.json`` (a slug never
@@ -28,7 +28,7 @@ import config
 from services.apps import releases
 from services.infra import safe_fs
 from services.infra.path_confinement import join_under
-from storage import db_apps
+from storage.apps import db_apps
 
 VIEWERS_SUFFIX = ".viewers"
 # Placed viewers spend the home agent's quota: the count is bounded per app.

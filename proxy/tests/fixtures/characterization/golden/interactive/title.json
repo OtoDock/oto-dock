@@ -14,7 +14,7 @@
     "sid-title-chars",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -45,7 +45,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -87,7 +86,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -129,7 +127,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -164,7 +161,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -186,7 +182,7 @@
     "sid-title-tools",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -217,7 +213,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -264,7 +259,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -287,7 +281,7 @@
     "sid-title-timer",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -318,9 +312,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
@@ -334,10 +325,6 @@
    [
     "_fire_title_timer",
     30.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ],
   "title": [
@@ -385,7 +372,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -427,7 +413,7 @@
     "sid-title-young",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -458,7 +444,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -515,7 +500,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -568,7 +552,7 @@
     "sid-titled",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -599,7 +583,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }

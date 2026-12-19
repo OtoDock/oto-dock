@@ -41,7 +41,7 @@ def test_model_discovery_names_the_provider_not_the_sdk_error(monkeypatch, caplo
     assert "Incorrect API key" in caplog.text
 
 
-@pytest.mark.parametrize("module", ["api.tasks.tasks", "api.notifications.notifications"])
+@pytest.mark.parametrize("module", ["api.tasks.task_requests", "api.notifications.notifications"])
 def test_an_unknown_time_zone_is_named_plainly(module):
     import importlib
     validate = importlib.import_module(module)._validate_user_tz

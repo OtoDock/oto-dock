@@ -22,12 +22,14 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import time
 import uuid
 
+import psycopg
 import pytest
 
-from services.oauth import github_apps
+from services.oauth import github_apps, oauth_account_store
 from services.webhooks import subscription_manager, webhook_dispatcher
 from storage import database as task_store
 from storage.automation import trigger_store, webhook_subscription_store
@@ -52,6 +54,7 @@ from tests.auth.test_github_app_connect import (  # noqa: F401 (fixtures)
 )
 
 AGENT = "gh-hook-agent"
+AGENT2 = "gh-hook-agent-two"
 SECRET = "whsec"
 
 
@@ -108,6 +111,13 @@ def _trigger_for(monkeypatch, subscription_id: str):
     monkeypatch.setattr(trigger_store, "list_triggers",
                         lambda **kw: [{"id": "t1", "subscription_id": subscription_id, "event_filter": "{}"}]
                         if kw.get("subscription_id") == subscription_id else [])
+
+
+def _triggers_on(monkeypatch, subscription_id: str, *agents: str):
+    """One task trigger of the subscription on each agent, in that order."""
+    rows = [{"id": f"t-{a}", "subscription_id": subscription_id, "event_filter": "{}", "agent": a,
+             "task_id": "t"} for a in agents]
+    monkeypatch.setattr(trigger_store, "list_triggers", lambda **kw: rows)
 
 
 def _meta(hook):
@@ -227,6 +237,42 @@ class TestTheRoute:
         resp = _deliver(hook, "issues", _issue_body(99), delivery_id="d-2")
         assert resp.json() == {"status": "ignored", "reason": "unknown_installation", "fired": 0}
         assert len(hook.fired) == 1
+
+    def test_a_failed_app_delivery_is_processed_again(self, hook, monkeypatch):
+        """A delivery whose processing failed is forgotten, so the same
+        delivery sent again is processed."""
+        sid = _subscribe(hook).json()["id"]
+        _trigger_for(monkeypatch, sid)
+        real = webhook_dispatcher._dispatch_installation_event
+        calls = {"n": 0}
+
+        async def fails_once(**kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("the store is away")
+            return await real(**kw)
+        monkeypatch.setattr(webhook_dispatcher, "_dispatch_installation_event", fails_once)
+        assert _deliver(hook, "issues", _issue_body(), delivery_id="d-9").status_code == 500
+        again = _deliver(hook, "issues", _issue_body(), delivery_id="d-9")
+        assert again.json()["status"] == "ok" and again.json()["fired"] == 1
+
+    def test_a_subscription_forgets_an_event_its_work_failed_on(self, hook, monkeypatch):
+        """A subscription whose work on an event failed half way forgets the
+        event, so the same delivery sent again fires it there."""
+        sid = _subscribe(hook).json()["id"]
+        _triggers_on(monkeypatch, sid, AGENT)
+        real = subscription_manager.trigger_reaches
+        calls = {"n": 0}
+
+        def fails_once(sub, trigger):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise psycopg.OperationalError("the store is away")
+            return real(sub, trigger)
+        monkeypatch.setattr(subscription_manager, "trigger_reaches", fails_once)
+        assert _deliver(hook, "issues", _issue_body(), delivery_id="d-half").status_code == 500
+        again = _deliver(hook, "issues", _issue_body(), delivery_id="d-half")
+        assert again.json()["fired"] == 1, again.json()
 
     def test_the_route_matrix(self, hook):
         # The relay route checks the forward's signature before anything.
@@ -700,6 +746,135 @@ class TestSubscribing:
         assert resp.json()["fired"] == 0 and len(hook.fired) == 1
         assert resp.json()["results"][0]["skipped"] == kinds.INSTALLATION_NOT_OWNED
 
+    def test_an_event_skips_a_subscriber_whose_account_cannot_serve(self, hook, monkeypatch):
+        """An installation's event fires a subscription only while the
+        account it acts as can still serve a session."""
+        row = _subscribe(hook).json()
+        _trigger_for(monkeypatch, row["id"])
+        assert _deliver(hook, "issues", _issue_body()).json()["fired"] == 1
+        _deliver(hook, "github_app_authorization", {"action": "revoked", "sender": {"id": 1, "login": "alice"}})
+        resp = _deliver(hook, "issues", _issue_body())
+        assert resp.json()["fired"] == 0 and len(hook.fired) == 1
+        assert resp.json()["results"][0]["skipped"] == webhook_dispatcher.ACCOUNT_CANNOT_SERVE
+
+    def test_an_event_outside_the_list_fires_nothing(self, hook, monkeypatch, caplog):
+        """Under a repository list an event of another repository fires no
+        trigger of the agent, whatever the trigger does: no task, no app's
+        wake, no notification, and the log says so. A listed repository's
+        event fires."""
+        caplog.set_level(logging.INFO, logger=webhook_dispatcher.logger.name)
+        sid = _subscribe(hook).json()["id"]
+        triggers = [{"id": "task", "subscription_id": sid, "event_filter": "{}", "agent": AGENT, "task_id": "t"},
+                    {"id": "app", "subscription_id": sid, "event_filter": "{}", "agent": AGENT, "app_slug": "a"},
+                    {"id": "note", "subscription_id": sid, "event_filter": "{}", "agent": AGENT,
+                     "notify_title": "x"}]
+        monkeypatch.setattr(trigger_store, "list_triggers", lambda **kw: triggers)
+        assert credential_store.set_account_agent_binding(hook.sub, MCP, AGENT, "alice", repositories=["alice/other"])
+        resp = _deliver(hook, "issues", _issue_body())
+        assert resp.json()["fired"] == 0 and hook.fired == []
+        assert resp.json()["results"][0]["status"] == "ignored"
+        assert any("'alice/repo' (outside the repository list)" in r.getMessage() for r in caplog.records)
+        assert credential_store.set_account_agent_binding(hook.sub, MCP, AGENT, "alice", repositories=["alice/repo"])
+        assert _deliver(hook, "issues", _issue_body()).json()["fired"] == 3
+
+    def test_an_events_repository_is_read_in_any_case(self, hook, monkeypatch):
+        """GitHub writes a repository's name in its owner's case: the list
+        holds it in any case."""
+        sid = _subscribe(hook).json()["id"]
+        _triggers_on(monkeypatch, sid, AGENT)
+        assert credential_store.set_account_agent_binding(hook.sub, MCP, AGENT, "alice", repositories=["alice/repo"])
+        body = {**_issue_body(), "repository": {"full_name": "Alice/Repo"}}
+        assert _deliver(hook, "issues", body).json()["fired"] == 1
+
+    def test_each_agent_of_a_delivery_is_held_to_its_own_list(self, hook, monkeypatch):
+        """One subscription feeding two agents: each agent's trigger is held
+        to that agent's list, in either order."""
+        sid = _subscribe(hook).json()["id"]
+        assert credential_store.set_account_agent_binding(hook.sub, MCP, AGENT, "alice", repositories=["alice/other"])
+        for order in ((AGENT, AGENT2), (AGENT2, AGENT)):
+            hook.fired.clear()
+            _triggers_on(monkeypatch, sid, *order)
+            resp = _deliver(hook, "issues", _issue_body())
+            assert resp.json()["fired"] == 1, (order, resp.json())
+            assert hook.fired[-1][1] == [f"t-{AGENT2}"], (order, hook.fired)
+
+    def test_the_relay_hears_not_selected_for_an_event_outside_the_list(self, fwd, monkeypatch):
+        sid = _subscribe(fwd).json()["id"]
+        _triggers_on(monkeypatch, sid, AGENT)
+        assert credential_store.set_account_agent_binding(fwd.sub, MCP, AGENT, "alice", repositories=["alice/other"])
+        resp = _forward(fwd, "issues", _issue_body())
+        assert resp.status_code == 200 and resp.headers["x-otodock-event-outcome"] == "not_selected"
+        assert fwd.fired == []
+
+    def test_an_agents_own_account_whose_token_died_fires_nothing(self, fwd, monkeypatch):
+        """An agent's own account added as itself whose token ended for good
+        is skipped with its reason, as a person's is."""
+        sid = _add_hosted_to_agent(fwd, monkeypatch)
+        _trigger_for(monkeypatch, sid)
+        assert _forward(fwd, "issues", _issue_body(10), delivery_id="dead-1").json()["fired"] == 1
+        raw = github_apps._account_file(fwd.sub, MCP, "alice")
+        token_dir = oauth_account_store.get_token_dir(task_store.get_username_by_sub(fwd.sub), provider_id=PROVIDER)
+        oauth_account_store.write_token_payload(
+            oauth_account_store.account_token_path(token_dir, "alice"),
+            {**raw, "extra": {**(raw.get("extra") or {}), "refresh_failed": "invalid_grant"}})
+        resp = _forward(fwd, "issues", _issue_body(10), delivery_id="dead-2")
+        assert resp.json()["fired"] == 0
+        assert resp.json()["results"][0]["skipped"] == webhook_dispatcher.ACCOUNT_CANNOT_SERVE
+
+    def test_a_persons_trigger_is_held_to_the_list_its_run_works_under(self, hook, monkeypatch):
+        """On an agent whose people use its own accounts a person's trigger
+        runs as the agent's account: the event is held to that account's
+        list, though the person has no entry of their own."""
+        from services.mcp import account_context
+        _manage(hook, monkeypatch)
+        hook.fake.routes[("POST", "/app/installations/10/access_tokens")] = (
+            201, {"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"})
+        assert _add_svc(hook, installation_id="10").status_code == 200
+        monkeypatch.setattr(account_context, "people_use_agents_accounts", lambda agent: agent == AGENT)
+        sid = _subscribe(hook).json()["id"]
+        _triggers_on(monkeypatch, sid, AGENT)
+
+        def agents_list(repositories):
+            assert service_account_set.set_service_reach(
+                MCP, AGENT, owner_sub=hook.sub, account_label="alice", installation_id="10",
+                repositories=repositories, read_only=False) == ""
+        agents_list(["alice/other"])
+        assert _deliver(hook, "issues", _issue_body()).json()["fired"] == 0
+        agents_list(["alice/repo"])
+        assert _deliver(hook, "issues", _issue_body()).json()["fired"] == 1
+
+    def test_an_event_with_no_repository_fires_nothing_under_a_list(self, hook, monkeypatch):
+        """An event that names no repository fires nothing under a list, and
+        fires as before without one."""
+        sid = _subscribe(hook).json()["id"]
+        monkeypatch.setattr(trigger_store, "list_triggers", lambda **kw: [
+            {"id": "t1", "subscription_id": sid, "event_filter": "{}", "agent": AGENT}])
+        body = {k: v for k, v in _issue_body().items() if k != "repository"}
+        assert _deliver(hook, "issues", body).json()["fired"] == 1
+        assert credential_store.set_account_agent_binding(hook.sub, MCP, AGENT, "alice", repositories=["alice/repo"])
+        assert _deliver(hook, "issues", body).json()["fired"] == 0
+
+    def test_an_agents_own_list_holds_its_subscription_and_read_only_alone_does_not(self, hook, monkeypatch):
+        """A service subscription is held to the list of the agent's own row it
+        acts as; Read only alone holds nothing back: an event is a read."""
+        _manage(hook, monkeypatch)
+        hook.fake.routes[("POST", "/app/installations/10/access_tokens")] = (
+            201, {"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"})
+        assert _add_svc(hook, installation_id="10").status_code == 200
+        row = _subscribe(hook, "10", scope="service", agent=AGENT).json()
+        _trigger_for(monkeypatch, row["id"])
+
+        def reach(repositories, read_only):
+            service_account_set.set_service_reach(
+                MCP, AGENT, owner_sub=hook.sub, account_label="alice", installation_id="10",
+                repositories=repositories, read_only=read_only)
+        reach(["alice/other"], False)
+        assert _deliver(hook, "issues", _issue_body(10)).json()["fired"] == 0
+        reach([], True)
+        assert _deliver(hook, "issues", _issue_body(10)).json()["fired"] == 1
+        reach(["alice/repo"], True)
+        assert _deliver(hook, "issues", _issue_body(10)).json()["fired"] == 1
+
     def test_a_service_row_stops_with_its_account(self, hook, monkeypatch):
         _manage(hook, monkeypatch)
         hook.fake.routes[("POST", "/app/installations/10/access_tokens")] = (201, {"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"})
@@ -768,6 +943,46 @@ class TestSubscribing:
             assert lender_of("bob") == bob.username
             assert _deliver(hook, "issues", _issue_body(10)).json()["fired"] == 1
         assert len(hook.fired) == 3
+
+    def test_an_event_is_held_to_the_account_it_arrived_through_and_the_runs(self, hook, monkeypatch, bob):
+        """Two accounts in the agent's set, the subscription on the one beside
+        the default: its own list holds the event, and so does the default's,
+        the account a fired run works as. Each list that exists holds it."""
+        _manage(hook, monkeypatch)
+        assert _add_svc(hook, installation_id="").status_code == 200
+        assert service_account_set.add_service_account_to_agent(
+            MCP, AGENT, account_label="bob", owner_sub=bob.sub, installation_id="10") == ""
+        sid = _subscribe(hook, "10", scope="service", agent=AGENT, label="bob").json()["id"]
+        _trigger_for(monkeypatch, sid)
+
+        def lists(bobs, alices):
+            for label, owner, installation, repositories in (
+                    ("bob", bob.sub, "10", bobs), ("alice", hook.sub, "", alices)):
+                assert service_account_set.set_service_reach(
+                    MCP, AGENT, owner_sub=owner, account_label=label, installation_id=installation,
+                    repositories=repositories, read_only=False) == ""
+            return _deliver(hook, "issues", _issue_body(10)).json()["fired"]
+        assert lists(["alice/repo"], []) == 1
+        assert lists(["alice/other"], []) == 0
+        assert lists([], ["alice/other"]) == 0
+        assert lists(["alice/repo"], ["alice/repo"]) == 1
+
+    def test_a_persons_event_is_held_to_the_account_it_arrived_through_and_the_runs(self, hook, monkeypatch):
+        """A person's set of two accounts for the agent, the subscription on
+        the one beside the default: its own entry's list holds the event,
+        and so does the default's, the account a fired run works as."""
+        _connect(hook, label="work")
+        sid = _subscribe(hook, label="work").json()["id"]
+        _triggers_on(monkeypatch, sid, AGENT)
+
+        def lists(works, alices):
+            assert credential_store.add_account_to_agent(hook.sub, MCP, AGENT, "alice", repositories=alices)
+            assert credential_store.add_account_to_agent(hook.sub, MCP, AGENT, "work", repositories=works)
+            return _deliver(hook, "issues", _issue_body()).json()["fired"]
+        assert lists(["alice/repo"], []) == 1
+        assert lists(["alice/other"], []) == 0
+        assert lists([], ["alice/other"]) == 0
+        assert lists(["alice/repo"], ["alice/repo"]) == 1
 
     def test_an_older_client_without_a_kind_means_the_installation(self, hook):
         resp = _subscribe(hook, "10", kind="")

@@ -136,7 +136,7 @@ def test_end_after_the_goodbye_plays_the_goodbye_whole_and_hangs_up(make_pipelin
     assert "ended the call" not in _spoken(p)
     # The goodbye went to TTS as a sentence chunk before the tool; the
     # boundary must close the streaming context (is_last) or a real provider
-    # never speaks it and the drain never comes (live-hit on the T1 walk).
+    # never speaks it and the drain never comes.
     assert any(is_last for _, is_last in p.tts.text_chunks)
     assert p.conn.hangups == 1 and p.state._running is False
     assert p.state._call_complete is True
@@ -356,8 +356,8 @@ def test_a_failed_transfer_resumes_the_call_with_the_failure_in_the_next_dispatc
 def _transfer_turn_closed_under_the_move(make_pipeline, *, fail):
     """The move is requested, the vendor applies it and closes the media
     leg before it answers: run() leaves the listen loop and cleans up while
-    the request is in flight (the operator's first Twilio transfer: the
-    cleanup cancelled the request and no outcome was ever logged)."""
+    the request is in flight (else the cleanup cancels the request and
+    no outcome is ever logged)."""
     llm = ControlLLM(responses=[["Putting you through. ", TOOL_USE_SIGNAL]])
     p = make_pipeline(route=_route(language="el"), llm=llm)
     handle = GatedTransfer(fail=fail)
@@ -1322,6 +1322,126 @@ def test_the_record_closes_when_the_summary_never_comes(make_pipeline, monkeypat
     asyncio.run(asyncio.wait_for(p._finalize_outbound_call(), 5))
     assert call.status is CallStatus.COMPLETED and call.outcome == plout.SUMMARY_UNAVAILABLE
 
+
+
+
+@pytest.mark.parametrize("said, stored", [
+    ("Sorry, I encountered an error.", None), ("", None), ("Table booked for 8 pm.", "Table booked for 8 pm."),
+])
+def test_a_summary_that_is_an_apology_or_nothing_is_stored_as_unavailable(make_pipeline, monkeypatch,
+                                                                            caplog, said, stored):
+    """The record keeps the agent's summary, or says it is missing; it never
+    keeps the client's apology as the call's outcome. The log line says only
+    whether a summary came, never its words."""
+    import logging
+
+    from calls.call_manager import CallStatus
+    from pipeline import outbound as plout
+
+    class SaysLLM(ControlLLM):
+        async def send_message(self, text):
+            self.prompts.append(text)
+            yield said
+
+    p, call = _outbound_call(make_pipeline, SaysLLM(), monkeypatch)
+    p.state._call_complete = True
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(p._finalize_outbound_call())
+    assert call.status is CallStatus.COMPLETED
+    assert call.outcome == (stored or plout.SUMMARY_UNAVAILABLE)
+    assert ("with its summary" if stored else "with no summary") in caplog.text
+    assert "8 pm" not in caplog.text
+
+class _ClosingSummaryLLM(ControlLLM):
+    """A client whose summary takes ``delay`` seconds and that refuses a send
+    once closed, as the real client does after the cleanup closes it."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+        self.closed = False
+
+    async def send_message(self, text):
+        self.prompts.append(text)
+        if self.closed:
+            raise RuntimeError("the client is closed")
+        await asyncio.sleep(self.delay)
+        if self.closed:
+            raise RuntimeError("the client is closed")
+        yield "Table booked for 8 pm."
+
+    async def close(self):
+        self.closed = True
+
+
+def _run_under_the_cap(p, monkeypatch, *, talk_s, cap_s):
+    """The call's real ``run()`` under ``asyncio.wait_for``, as ``main`` runs
+    it: the conversation itself lasts ``talk_s`` and ends with the agent's
+    end, then the real finalize and cleanup run. What ``main`` writes at the
+    cap is ``_close_at_the_cap``."""
+    import main
+    from pipeline import core as plcore
+
+    async def _no_classifier(cfg):
+        return None
+
+    async def _warm():
+        p.state._warmup_done.set()
+
+    async def _no_opening():
+        return None
+
+    async def _conversation():
+        await asyncio.sleep(talk_s)
+        p.state._call_complete = True
+    monkeypatch.setattr(plcore, "build_turn_classifier", _no_classifier)
+    monkeypatch.setattr(p, "_warmup_session", _warm)
+    monkeypatch.setattr(p, "_send_outbound_opening", _no_opening)
+    monkeypatch.setattr(p, "_listen_loop", _conversation)
+
+    async def go():
+        try:
+            await asyncio.wait_for(p.run(), timeout=cap_s)
+        except TimeoutError:
+            call = p._call_manager.get_call(p._outbound_call_id)
+            main._close_at_the_cap(p, call)
+    asyncio.run(go())
+
+
+def test_a_call_that_ends_in_its_last_seconds_keeps_its_outcome(make_pipeline, monkeypatch):
+    """The call's maximum duration ends the conversation, never the writing
+    of its outcome: a call that ends just before the cap, whose summary
+    takes longer than the time left, keeps its summary, read before the
+    cleanup closes the client."""
+    from calls.call_manager import CallStatus
+    llm = _ClosingSummaryLLM(delay=0.6)
+    p, call = _outbound_call(make_pipeline, llm, monkeypatch)
+    _run_under_the_cap(p, monkeypatch, talk_s=0.2, cap_s=0.4)
+    assert call.status is CallStatus.COMPLETED and call.outcome == "Table booked for 8 pm."
+    assert llm.closed
+
+
+
+def test_the_time_limit_never_writes_over_a_finalize_that_began(make_pipeline, monkeypatch):
+    """A finalize still under way when the cleanup stops waiting for it
+    keeps the record to itself: the time limit writes no FAILED over it."""
+    from calls.call_manager import CallStatus
+    from pipeline import outbound as plout
+    monkeypatch.setattr(plout, "OUTCOME_SUMMARY_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(plout, "_FINALIZE_MARGIN_S", -4.9)   # the cleanup waits 0.1 s
+    llm = _ClosingSummaryLLM(delay=3.0)
+    p, call = _outbound_call(make_pipeline, llm, monkeypatch)
+    _run_under_the_cap(p, monkeypatch, talk_s=0.1, cap_s=0.3)
+    assert p.state._finalize_task is not None
+    assert call.status is not CallStatus.FAILED
+
+def test_a_call_still_talking_at_its_cap_ends_failed_with_the_sentence(make_pipeline, monkeypatch):
+    from calls.call_manager import CallStatus
+    llm = _ClosingSummaryLLM(delay=0.0)
+    p, call = _outbound_call(make_pipeline, llm, monkeypatch)
+    _run_under_the_cap(p, monkeypatch, talk_s=5.0, cap_s=0.3)
+    assert call.status is CallStatus.FAILED and call.error == "ended at the call's maximum duration"
+    assert p.state._finalize_task is None and llm.prompts == []
 
 class _SummaryWS(FakeWS):
     """The proxy's side: the summary turn is answered, in order of arrival."""

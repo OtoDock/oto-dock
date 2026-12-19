@@ -7,7 +7,8 @@
     "kind": "note",
     "person": "",
     "prompt": "A NOTE",
-    "role": ""
+    "role": "",
+    "since": "<stamp>"
    }
   ],
   "c-own": [],
@@ -16,7 +17,8 @@
     "by": "",
     "person": "",
     "prompt": "PARKED",
-    "role": ""
+    "role": "",
+    "since": "<stamp>"
    }
   ],
   "c-shared": [],
@@ -58,20 +60,37 @@
   ]
  },
  "seen": {
-  "admission": [],
+  "admission": [
+   {
+    "path": "claude-code-cli",
+    "session": "s-shared",
+    "superseded": false,
+    "target": "compute-0123456789ab"
+   },
+   {
+    "path": "claude-code-cli",
+    "session": "s-shared",
+    "superseded": false,
+    "target": "compute-0123456789ab"
+   }
+  ],
   "frames": [],
   "layer": [
    [
+    "can_resume_session",
+    "s-shared",
+    "char-shared",
+    ""
+   ],
+   [
+    "can_resume_session",
+    "s-shared",
+    "char-shared",
+    ""
+   ],
+   [
     "is_session_alive",
     "s-own"
-   ],
-   [
-    "is_session_alive",
-    "s-shared"
-   ],
-   [
-    "is_session_alive",
-    "s-shared"
    ],
    [
     "is_session_alive",
@@ -96,6 +115,14 @@
     "send_message",
     "s-task",
     "AGENT SCOPE"
+   ],
+   [
+    "start_session",
+    "s-shared"
+   ],
+   [
+    "start_session",
+    "s-shared"
    ]
   ],
   "layers_asked": [
@@ -125,7 +152,7 @@
    },
    {
     "agent": "char-shared",
-    "execution_path": "",
+    "execution_path": "claude-code-cli",
     "execution_target": "local",
     "placement_built": {
      "kind": "compute",
@@ -137,7 +164,7 @@
    },
    {
     "agent": "char-shared",
-    "execution_path": "",
+    "execution_path": "claude-code-cli",
     "execution_target": "local",
     "placement_built": {
      "kind": "compute",

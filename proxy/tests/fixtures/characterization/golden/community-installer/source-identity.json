@@ -1,0 +1,146 @@
+{
+ "a local folder": {
+  "display": "(no source)",
+  "git_ref_is_commit": false,
+  "identity": [
+   "none",
+   ""
+  ]
+ },
+ "a local folder with no runtime": {
+  "display": "(no source)",
+  "git_ref_is_commit": false,
+  "identity": [
+   "none",
+   ""
+  ]
+ },
+ "a source that is not text": {
+  "display": "(no source)",
+  "git_ref_is_commit": false,
+  "identity": [
+   "unknown",
+   "None"
+  ]
+ },
+ "an npm name that is not safe": {
+  "display": "npm:bad pkg",
+  "git_ref_is_commit": false,
+  "identity": [
+   "unknown",
+   "'npm:bad pkg'"
+  ]
+ },
+ "an unknown registry": {
+  "display": "cargo:tool",
+  "git_ref_is_commit": false,
+  "identity": [
+   "unknown",
+   "'cargo:tool'"
+  ]
+ },
+ "git on a branch": {
+  "display": "git+https://User@GitHub.com/acme/tool.git@main#subdirectory=mcp/",
+  "git_ref_is_commit": false,
+  "identity": [
+   "git",
+   "git+https://github.com/acme/tool#mcp"
+  ]
+ },
+ "git on a commit": {
+  "display": "git+https://github.com/acme/tool.git@0123456789abcdef0123456789abcdef01234567",
+  "git_ref_is_commit": true,
+  "identity": [
+   "git",
+   "git+https://github.com/acme/tool#"
+  ]
+ },
+ "git on a short hex ref": {
+  "display": "git+https://github.com/acme/tool.git@0123abc",
+  "git_ref_is_commit": false,
+  "identity": [
+   "git",
+   "git+https://github.com/acme/tool#"
+  ]
+ },
+ "git over ssh with a port": {
+  "display": "git+ssh://git@git.example:2222/acme/tool.git@v1",
+  "git_ref_is_commit": false,
+  "identity": [
+   "git",
+   "git+ssh://git.example:2222/acme/tool#"
+  ]
+ },
+ "git with a port that is not a number": {
+  "display": "git+https://git.example:x/acme/tool.git",
+  "git_ref_is_commit": false,
+  "identity": [
+   "unknown",
+   "'git+https://git.example:x/acme/tool.git'"
+  ]
+ },
+ "git with two subdirectories": {
+  "display": "git+https://git.example/acme/tool.git#subdirectory=a&subdirectory=b",
+  "git_ref_is_commit": false,
+  "identity": [
+   "unknown",
+   "'git+https://git.example/acme/tool.git#subdirectory=a&subdirectory=b'"
+  ]
+ },
+ "image": {
+  "display": "GHCR.io/Acme/Dock:1.2@sha256:abcd",
+  "git_ref_is_commit": false,
+  "identity": [
+   "image",
+   "ghcr.io/acme/dock"
+  ]
+ },
+ "image built from the folder": {
+  "display": "(built from the folder)",
+  "git_ref_is_commit": false,
+  "identity": [
+   "image",
+   ""
+  ]
+ },
+ "image on a registry with a port": {
+  "display": "localhost:5000/acme/dock:dev",
+  "git_ref_is_commit": false,
+  "identity": [
+   "image",
+   "localhost:5000/acme/dock"
+  ]
+ },
+ "npm": {
+  "display": "npm:@acme/tool",
+  "git_ref_is_commit": false,
+  "identity": [
+   "npm",
+   "@acme/tool"
+  ]
+ },
+ "npm pinned": {
+  "display": "npm:@acme/tool@1.2.3",
+  "git_ref_is_commit": false,
+  "identity": [
+   "npm",
+   "@acme/tool"
+  ]
+ },
+ "pypi": {
+  "display": "pypi:Acme_Tool.Server[cli]@2.0",
+  "git_ref_is_commit": false,
+  "identity": [
+   "pypi",
+   "acme-tool-server"
+  ]
+ },
+ "remote": {
+  "display": "https://MCP.Acme.example/sse",
+  "git_ref_is_commit": false,
+  "identity": [
+   "remote",
+   "mcp.acme.example"
+  ]
+ }
+}

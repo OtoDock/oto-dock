@@ -4,6 +4,7 @@ the downtime (``scheduler.due_in_downtime``), the continuations a planned
 stop held."""
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -200,3 +201,104 @@ def test_a_continuation_a_hold_skipped_fires_at_the_resume(temp_db, monkeypatch)
         assert fired == ["t-held-wake"] and shared._held_wakes == []
     finally:
         shared._held_wakes.clear()
+
+
+def _recurring(task_id: str, *, schedule: str | None = None, interval: int | None = None,
+               created: timedelta = timedelta(hours=-2), task_type: str = "scheduled") -> None:
+    db_tasks.create_dynamic_task(task_id, "pa", task_id, "do it", "cli", task_type, schedule,
+                                 None, None, 600, None, scope="agent", interval_seconds=interval)
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE dynamic_tasks SET created_at=%s WHERE id=%s", (_iso(created), task_id))
+        conn.commit()
+
+
+def _ten_minutes_down(now: datetime) -> datetime:
+    return now.replace(minute=now.minute - now.minute % 10, second=0, microsecond=0)
+
+
+def _clear_of_a_mark(margin_s: float = 5.0) -> None:
+    """Waits out a ten-minute mark nearer than ``margin_s``: a mark that
+    passes between a run's start and the catch-up's reading is the newest
+    time of a ``*/10`` clock, and that run began before it."""
+    now = datetime.now(timezone.utc)
+    left = (_ten_minutes_down(now) + timedelta(minutes=10) - now).total_seconds()
+    if left < margin_s:
+        time.sleep(left + 0.05)
+
+
+def test_a_recurring_task_runs_once_for_the_newest_time_it_missed(temp_db, monkeypatch):
+    """Down for half an hour: a clock of every ten minutes missed three times
+    and runs once, for the newest; a daily clock whose time lies outside the
+    downtime, a paused task, one with a live run, one that ran since its
+    newest time and a recurring continuation run nothing."""
+    task_store.set_platform_setting("platform_timezone", "UTC")
+    monkeypatch.setitem(config._tz_cache, "tz", None)
+    task_store.set_platform_setting(platform_marks.ALIVE_AT, _iso(timedelta(minutes=-30)))
+    platform_marks.read_at_boot()
+    _recurring("t-cron", schedule="*/10 * * * *")
+    _recurring("t-every", interval=600)
+    far = (datetime.now(timezone.utc) - timedelta(hours=6)).hour
+    _recurring("t-daily", schedule=f"0 {far} * * *")
+    _recurring("t-paused", schedule="*/10 * * * *")
+    task_store.set_dynamic_task_enabled("t-paused", False)
+    _recurring("t-live", schedule="*/10 * * * *")
+    task_store.create_run("run-live", "t-live", "pa", "scheduled", None, "do it")
+    _recurring("t-ran", schedule="*/10 * * * *")
+    _clear_of_a_mark()
+    task_store.create_run("run-ran", "t-ran", "pa", "scheduled", None, "do it")
+    task_store.update_run("run-ran", started_at=_iso(timedelta(0)))
+    db_tasks.end_run("run-ran", "completed")
+    # A recurring continuation writes no run row: it waits for its next time.
+    _recurring("t-wake", interval=600, task_type="continuation")
+    before = datetime.now(timezone.utc)
+    missed = dict((t.id, when) for t, when in scheduler.missed_in_downtime())
+    after = datetime.now(timezone.utc)
+    assert sorted(missed) == ["t-cron", "t-every"]
+    assert missed["t-cron"] in {_ten_minutes_down(before), _ten_minutes_down(after)}
+    created = datetime.fromisoformat(task_store.get_dynamic_task("t-every")["created_at"])
+    steps = (before - created) // timedelta(seconds=600)
+    assert missed["t-every"] in {created + steps * timedelta(seconds=600),
+                                 created + (steps + 1) * timedelta(seconds=600)}
+    assert missed["t-every"] <= after
+    monkeypatch.setattr(config, "SCHEDULER_MODE", "standalone")
+    assert scheduler.missed_in_downtime() == []
+
+
+def test_a_time_before_the_task_existed_is_no_missed_time(temp_db, monkeypatch):
+    """Down for an hour: a daily task made ten minutes ago, whose time was
+    twenty minutes ago, missed nothing; the same clock on a task made before
+    the downtime missed that time."""
+    task_store.set_platform_setting("platform_timezone", "UTC")
+    monkeypatch.setitem(config._tz_cache, "tz", None)
+    task_store.set_platform_setting(platform_marks.ALIVE_AT, _iso(timedelta(hours=-1)))
+    platform_marks.read_at_boot()
+    then = datetime.now(timezone.utc) - timedelta(minutes=20)
+    _recurring("t-new", schedule=f"{then.minute} {then.hour} * * *", created=timedelta(minutes=-10))
+    _recurring("t-old", schedule=f"{then.minute} {then.hour} * * *", created=timedelta(days=-2))
+    assert [t.id for t, _when in scheduler.missed_in_downtime()] == ["t-old"]
+
+
+@pytest.mark.parametrize("stamp_days", [None, 3])
+def test_a_boot_that_does_not_catch_up_runs_no_missed_time(temp_db, stamp_days):
+    """A first boot, a restore or a downtime past a day: the recurring task
+    waits for its next time."""
+    if stamp_days:
+        task_store.set_platform_setting(platform_marks.ALIVE_AT, _iso(timedelta(days=-stamp_days)))
+    assert platform_marks.read_at_boot().catches_up is False
+    _recurring("t-cron", schedule="*/10 * * * *", created=timedelta(days=-5))
+    assert scheduler.missed_in_downtime() == []
+
+
+def test_the_boot_fires_a_missed_recurring_task_once(temp_db, monkeypatch):
+    task_store.set_platform_setting(platform_marks.ALIVE_AT, _iso(timedelta(minutes=-30)))
+    platform_marks.read_at_boot()
+    _one_time("t-due", _iso(timedelta(minutes=-10)))
+    _recurring("t-every", interval=600)
+    fired: list[str] = []
+
+    async def _fire(task):
+        fired.append(task.id)
+    monkeypatch.setattr(runner, "_fire_task", _fire)
+    assert asyncio.run(scheduler.fire_downtime()) == 2
+    assert fired == ["t-due", "t-every"]

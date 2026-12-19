@@ -4,7 +4,7 @@
  * `LayerCapabilities.to_dict()`), never from the engine id. A fourth engine
  * that declares itself renders correctly everywhere without a dashboard edit.
  *
- * Pure functions; unit-tested in tests/engines.test.ts on descriptors whose
+ * Pure functions; unit-tested in tests/lib/engines.test.ts on descriptors whose
  * ids are not the real engines', so the tests prove the descriptor is read.
  * The effort ladder helpers are the sibling ./effort.ts.
  */

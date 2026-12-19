@@ -101,7 +101,6 @@ class OffboardEvent:
 
 Subscriber = Callable[[OffboardEvent], Awaitable[object] | None]
 _subscribers: dict[str, tuple[int, Subscriber]] = {}
-_background: set[asyncio.Task] = set()
 
 
 def subscribe(name: str, fn: Subscriber, *, priority: int = 100) -> None:
@@ -150,11 +149,6 @@ async def _run(name: str, fn: Subscriber, event: OffboardEvent) -> None:
         logger.exception("offboarding subscriber %s failed for %s (%s)", name, event.sub, event.reason)
 
 
-def _keep(task: asyncio.Task) -> None:
-    _background.add(task)
-    task.add_done_callback(_background.discard)
-
-
 async def on_user_offboarded(event: OffboardEvent) -> None:
     """Run every subscriber for ``event``, in order. Awaiting this waits for
     the chain up to each subscriber's budget; ``dispatch_losses`` runs it in
@@ -168,14 +162,14 @@ async def on_user_offboarded(event: OffboardEvent) -> None:
                 event.sub, event.reason, len(event.agents), shown or "none",
                 f", +{more} more" if more > 0 else "", event.actor_sub or "no person",
                 len(_subscribers))
+    from core import background
     for name, (_priority, fn) in sorted(_subscribers.items(), key=lambda kv: (kv[1][0], kv[0])):
-        task = asyncio.ensure_future(_run(name, fn, event))
+        task = background.spawn(_run(name, fn, event), name=name, owner="offboarding", at_stop=background.FINISH)
         try:
             await asyncio.wait_for(asyncio.shield(task), SUBSCRIBER_BUDGET_S)
         except TimeoutError:
             logger.warning("offboarding subscriber %s still running after %.0f s for %s; "
                            "continuing without it", name, SUBSCRIBER_BUDGET_S, event.sub)
-            _keep(task)
 
 
 async def dispatch_losses(sub: str, agent_losses: Iterable[AgentLoss], actor_sub: str, *,
@@ -211,8 +205,8 @@ async def dispatch_losses(sub: str, agent_losses: Iterable[AgentLoss], actor_sub
             except Exception:
                 logger.exception("offboarding of %s (%s) failed", sub, event.reason)
 
-    task = asyncio.ensure_future(chain())
-    _keep(task)
+    from core import background
+    task = background.spawn(chain(), name="losses", owner="offboarding", at_stop=background.FINISH)
     try:
         await asyncio.wait_for(asyncio.shield(task), ROUTE_WAIT_S)
     except TimeoutError:

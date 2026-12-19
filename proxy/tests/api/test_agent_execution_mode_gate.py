@@ -2,7 +2,7 @@
 can only be set when the default model runs on a CLI engine THAT THE AGENT
 USES — a local model served by both Direct LLM and Codex resolves to
 codex-cli too, which let a Direct-LLM-only agent store an interactive
-default it can never run (live-hit 2026-09-07).
+default it can never run.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def test_interactive_default_needs_a_cli_engine_the_agent_uses(client, monkeypat
     direct_only = _agent("direct-llm", "qwen-local")
     r = client.patch(f"/v1/agents/{direct_only}", json={"default_execution_mode": "interactive"})
     assert r.status_code == 400
-    assert "that this agent uses" in r.json()["detail"]
+    assert "an engine this agent uses" in r.json()["detail"]
     # Headless is refused there too: the row must not claim a mode at all.
     assert client.patch(f"/v1/agents/{direct_only}",
                         json={"default_execution_mode": "-p"}).status_code == 400

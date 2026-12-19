@@ -847,6 +847,23 @@ def test_a_quiet_link_keeps_the_stream_alive_and_says_how_much_arrived(client, m
         assert _frames_until(ws, "final")[-1] == {"type": "final", "text": "hello world", "last": True}
 
 
+def test_a_dictation_at_the_default_limit_counts_down_from_fifteen_minutes(client, monkeypatch):
+    """The page warns from ``left_s``: at the default limit it starts from
+    900 seconds, less the audio received."""
+    from services.phone.phone_config_seed import DICTATION_MAX_SECONDS
+    _quick_link(monkeypatch, _IDLE_KEEPALIVE_S=0.05, _PROGRESS_EVERY_S=0.1)
+    with client.websocket_connect("/ws/audio/stt") as ws:
+        ws.send_json({"type": "init", "token": _token(max_seconds=DICTATION_MAX_SECONDS), "language": "en",
+                      "sample_rate": 16000})
+        _ready(ws)
+        ws.send_bytes(b"\x00" * 32000)                  # 1 s
+        frames = [ws.receive_json() for _ in range(2)]
+        assert all(f["type"] == "progress" and f["audio_s"] == 1.0 for f in frames)
+        assert all(f["left_s"] == 899.0 for f in frames)
+        ws.send_json({"type": "stop"})
+        _frames_until(ws, "final")
+
+
 def test_the_stop_answers_one_marked_final_even_when_empty(client, monkeypatch):
     async def nothing(self):
         return None

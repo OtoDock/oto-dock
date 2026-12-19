@@ -2,8 +2,7 @@
 
 Two load-bearing behaviors:
 - Verify-first reconcile: a binary already at the pin is recorded with NO
-  install — and out-resolves a stale configured/PATH-shadowing copy (the
-  frozen-satellite.conf incident class).
+  install — and out-resolves a stale configured/PATH-shadowing copy.
 - The per-user npm-prefix fallback: a sudo-less satellite on Linux/NodeSource
   cannot write the global prefix (/usr), so without the fallback every
   platform pin bump would silently drift the machine (fail-open logs only).
@@ -197,8 +196,8 @@ def _wire_probe(monkeypatch, versions: dict):
 def test_reconcile_verify_first_heals_stale_config_no_install(
     tmp_path, monkeypatch,
 ):
-    """The frozen-conf incident: stale absolute hint, pin elsewhere on PATH —
-    heals by verification alone, zero installs."""
+    """Stale absolute hint, pin elsewhere on PATH — heals by verification
+    alone, zero installs."""
     stale = _mk(tmp_path / "localbin")
     pinned = _mk(tmp_path / "usrbin")
     monkeypatch.setenv(

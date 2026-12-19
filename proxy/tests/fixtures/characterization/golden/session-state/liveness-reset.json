@@ -1,0 +1,42 @@
+{
+ "after": {
+  "reset-a": {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "starting": false
+  },
+  "reset-b": {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "starting": false
+  },
+  "reset-c": {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "starting": false
+  }
+ },
+ "before": {
+  "reset-a": {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "starting": true
+  },
+  "reset-b": {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "starting": false
+  },
+  "reset-c": {
+   "held": true,
+   "live": true,
+   "refusal": "",
+   "starting": false
+  }
+ }
+}

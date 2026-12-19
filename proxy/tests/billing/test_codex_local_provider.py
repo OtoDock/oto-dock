@@ -43,7 +43,7 @@ def store(monkeypatch):
     m.list_platform_pool.side_effect = _pool
     m.get_credential_data.side_effect = lambda sid: {
         "oauth-openai": {"oauth_token": {"accessToken": "tok", "expiresAt": 4102444800000}},
-        "local-compat": {"endpoint_url": "http://192.168.1.8:8080/v1", "api_key": "llama-key"},
+        "local-compat": {"endpoint_url": "http://192.168.1.30:8080/v1", "api_key": "llama-key"},
     }[sid]
     m.get_subscription_consumption.return_value = 0.0
     set_pool_store(monkeypatch, m)
@@ -66,7 +66,7 @@ def test_local_model_acquires_the_local_endpoint(store):
         "codex-cli", None, "qwen3.6-35b-a3b",
     )
     assert sub_id == "local-compat"
-    assert env["_CODEX_ENDPOINT_URL"] == "http://192.168.1.8:8080/v1"
+    assert env["_CODEX_ENDPOINT_URL"] == "http://192.168.1.30:8080/v1"
     assert env["_CODEX_LOCAL_API_KEY"] == "llama-key"
     assert env["_CODEX_ENDPOINT_PROVIDER"] == "openai_compatible"
     assert "CODEX_API_KEY" not in env
@@ -84,10 +84,10 @@ def test_gpt_model_acquires_the_chatgpt_account(store):
 
 
 def test_a_single_provider_engine_never_filters_by_a_guessed_provider(store, monkeypatch):
-    # Claude declares one provider (engine-contract phase 5e); the pool's
-    # model filter is for engines whose rows come from SEVERAL. A model id the
-    # registry and the rows do not know is guessed by prefix — "gpt-…" reads
-    # as openai — and that guess must not exclude every Claude account.
+    # Claude declares one provider; the pool's model filter is for engines
+    # whose rows come from SEVERAL. A model id the registry and the rows do
+    # not know is guessed by prefix — "gpt-…" reads as openai — and that guess
+    # must not exclude every Claude account.
     from services.engines import subscription_pool
     claude_key = {"id": "key-anthropic", "layer": "claude-code-cli", "provider": "anthropic",
                   "auth_type": "api_key", "status": "active", "active_sessions": 0}

@@ -1,0 +1,36 @@
+{
+ "fed_to_another_machines": [],
+ "fed_to_the_owner": [
+  {
+   "ack_offset": 120,
+   "lines": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "ack_offset": null,
+   "lines": [
+    "c"
+   ]
+  },
+  {
+   "ack_offset": null,
+   "lines": []
+  }
+ ],
+ "persisted": [],
+ "sent": [
+  {
+   "offset": 120,
+   "session_id": "t-mine",
+   "type": "transcript_ack"
+  },
+  {
+   "offset": 121,
+   "open_token": "tok-9",
+   "session_id": "t-mine",
+   "type": "transcript_ack"
+  }
+ ]
+}

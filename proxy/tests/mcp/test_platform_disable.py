@@ -98,12 +98,15 @@ def test_a_switch_registers_the_mcps_relay_providers_again(core_manifests, monke
 
 @pytest.mark.parametrize("in_use", [True, False])
 def test_an_uninstall_deletes_its_subscriptions_first(temp_db, monkeypatch, tmp_path, in_use):
-    """Vendor delete and row delete before anything of the MCP goes; after
-    the rescan the relay endpoint registered again, only for a provider the
+    """Vendor delete and row delete before anything of the MCP goes, the
+    people's sign-ins released before the rows that name them; after the
+    rescan the relay endpoint registered again, only for a provider the
     install used (one nothing used never reaches the relay)."""
     from types import SimpleNamespace
 
+    from core.remote import mcp_gateway_push
     from services.mcp import mcp_manifest_store, mcp_registry
+    from services.oauth import account_release
     from services.webhooks import relay_events, subscription_manager
     from storage.identity import credential_store
     from storage.mcp import mcp_update_state_store
@@ -118,8 +121,14 @@ def test_an_uninstall_deletes_its_subscriptions_first(temp_db, monkeypatch, tmp_
         return 1
 
     async def rescan():
-        order.append("rescan")
+        order.append(f"rescan, marked: {account_release.being_removed('slack-mcp')}")
         return {}
+
+    async def release(m):
+        order.append(f"release:{m.name}")
+        return account_release.Released()
+    monkeypatch.setattr(account_release, "release_tool_accounts", release)
+    monkeypatch.setattr(mcp_gateway_push, "tick_soon", lambda: order.append("tick"))
     monkeypatch.setattr(subscription_manager, "cleanup_mcp_subscriptions", cleanup)
     monkeypatch.setattr(mcp_store, "delete_mcp_all_data", lambda *a: order.append("data"))
     monkeypatch.setattr(credential_store, "delete_all_mcp_credentials", lambda n: order.append("credentials"))
@@ -127,6 +136,8 @@ def test_an_uninstall_deletes_its_subscriptions_first(temp_db, monkeypatch, tmp_
     monkeypatch.setattr(mcp_registry, "rescan", rescan)
     monkeypatch.setattr(relay_events, "sync_provider_soon", lambda p: order.append(f"sync:{p}"))
     monkeypatch.setattr(relay_events, "providers_in_use", lambda: ["github", "slack"] if in_use else ["github"])
-    assert asyncio.run(mcps_api._delete_mcp_locked("slack-mcp")) == {"status": "deleted", "name": "slack-mcp"}
-    assert order == ["subscriptions:slack-mcp", "data", "credentials", "rescan",
-                     *(["sync:slack"] if in_use else [])]
+    assert asyncio.run(mcps_api._delete_mcp_locked("slack-mcp")) == {
+        "status": "deleted", "name": "slack-mcp", "notes": []}
+    assert order == ["subscriptions:slack-mcp", "release:slack-mcp", "data", "credentials", "tick",
+                     "rescan, marked: True", *(["sync:slack"] if in_use else [])]
+    assert not account_release.being_removed("slack-mcp")

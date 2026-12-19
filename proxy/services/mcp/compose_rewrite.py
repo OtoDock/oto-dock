@@ -5,8 +5,8 @@ read-restricted ``docker-socket-proxy`` that **blocks ``docker build``** (BuildK
 → 403, legacy build → 403). Community Docker MCPs ship a
 ``build: .`` compose (build-from-context), which therefore cannot be used as-is.
 This module rewrites that compose to **pull a pre-built image** (``server.image``)
-and run the container as a sibling on the platform's shared network, reachable by
-service-DNS, the only shape a containerised proxy can actually launch.
+and run the container as a sibling the proxy reaches by service-DNS on the tool's own
+network, the only shape a containerised proxy can actually launch.
 
 T2 only: on bare-metal T1 the build-from-context compose is left byte-for-byte
 untouched. The compose is first judged against an allowlist, on both paths
@@ -24,7 +24,9 @@ below:
 * no key or value may interpolate a variable (compose fills them from the
   proxy's own environment), apart from the agents-tree bind below and a whole
   size value such as ``mem_limit``;
-* no name may claim a platform service (``_RESERVED_PLATFORM_NAMES``).
+* no name may claim a platform service (``_RESERVED_PLATFORM_NAMES``), and no
+  service, container name, host name or alias of one Docker tool may carry
+  another installed tool's service name (``_reject_name_clash``).
 
 A build-from-context compose is then rewritten to pull form:
 
@@ -34,10 +36,12 @@ A build-from-context compose is then rewritten to pull form:
 
 Every compose, rewritten above or shipped in pull form, is hardened the same way:
 
-* each service joins only the external platform network
-  (``config.OTODOCK_NETWORK``), the target with a network **alias = the MCP's
-  service-DNS name** so ``http://<service>:<port>`` resolves from the proxy (and
-  from local agents that share the proxy's netns);
+* each service joins only the tool's own external network
+  (``tool_network.network_for``: ``otodock-<install_id>-tool-<name>``, which the
+  platform makes and joins before the start; the install's shared
+  ``config.OTODOCK_NETWORK`` where the platform cannot find its own
+  container), the target with a network **alias = the MCP's service-DNS
+  name** so ``http://<service>:<port>`` resolves from the proxy;
 * published host ``ports:`` and the container-escape keys
   (``_DANGEROUS_COMPOSE_KEYS``) are stripped from every service;
 * host **bind-mounts become named volumes**: a relative or absolute host path
@@ -50,7 +54,10 @@ Every compose, rewritten above or shipped in pull form, is hardened the same way
 * default **memory bounds and log rotation** go into services that declare none
   of their own (``_missing_default_bounds``; the same defaults reach T1 through
   the generated override), so a leaky community sidecar can't starve session
-  admission or fill the disk.
+  admission or fill the disk;
+* the tool's own service takes the **memory limit** a managed install forces
+  or an admin chose (``memory_limit``), its own value kept beside it under
+  ``x-otodock-own-memory`` so clearing the choice gives it back.
 
 The result is a fixed point: a hardened file is left unchanged by every later
 call, so it is safe to call on every install and every start. Comments are not
@@ -74,12 +81,13 @@ import yaml
 
 import config
 from core.config import deployment
+from services.containers.compose_files import OVERRIDE_NAME
 from services.mcp import mcp_manifest_parse as _mmp, mcp_manifest_types as _mt
 
 logger = logging.getLogger("otodock.compose-rewrite")
 
-# The in-compose key for the platform's shared network. Mapped to the real
-# (external) network name via ``{external: true, name: <OTODOCK_NETWORK>}``.
+# The in-compose key for the tool's network. Mapped to the real (external)
+# network name via ``{external: true, name: <network>}``.
 _NET_KEY = "otodock"
 
 # Compose keys that grant a container host-level access or namespace escape. A
@@ -142,7 +150,7 @@ _SIZE_INTERPOLATION_RE = re.compile(
 _PLATFORM_SERVICES = (
     "otodock-proxy", "otodock-postgres", "docker-socket-proxy", "otodock-phone",
     "otodock-db-init", "otodock-agents-init", "file-tools", "collabora",
-    "otodock-compute", "otodock-tools-copy",
+    "otodock-compute", "otodock-tools-copy", "render-browser",
 )
 _RESERVED_PLATFORM_NAMES = frozenset({
     *_PLATFORM_SERVICES, "file-tools-mcp", "collabora-agent", "otodock-proxy-compute",
@@ -179,14 +187,90 @@ def _is_reserved_name(value: object) -> bool:
 
 
 def _reject_reserved_name(kind: str, value: object, mcp_name: str) -> None:
-    """Raise ValueError if ``value`` is a reserved platform name (case-insensitive)."""
+    """Raise ``NameClash`` if ``value``, a name a container answers to, is a
+    reserved platform name (case-insensitive)."""
     if _is_reserved_name(value):
-        raise ValueError(
+        raise NameClash(
             f"{mcp_name}: MCP compose {kind} {value!r} collides with a reserved "
             f"platform service name, refusing (it would join the service-DNS of a "
             f"name the proxy dials, or get a platform address carved into the "
             f"sandbox)"
         )
+
+
+def _dns_names(services: dict, target: str | None, own: str) -> dict[str, str]:
+    """The names a tool's containers answer to on its network, each with the
+    service that carries it: every service's key, container name, host name
+    and aliases, less the tool's own service name on its own service."""
+    out: dict[str, str] = {}
+    for key, svc in services.items():
+        if not isinstance(svc, dict):
+            continue
+        for name in (key, svc.get("container_name"), svc.get("hostname"), *_service_aliases(svc)):
+            low = name.strip().lower().rstrip(".") if isinstance(name, str) else ""
+            if low and not (key == target and low == own.lower()):
+                out.setdefault(low, str(key))
+    return out
+
+
+# The largest compose file of another tool the name check reads.
+_COMPOSE_MAX = 1 << 20
+
+
+def _installed_names(manifest, *, read: bool) -> list[tuple[str, str, dict[str, str]]]:
+    """Every other installed Docker tool: its name, its service name and,
+    with ``read``, the names its compose file gives its containers (none
+    when it cannot be read)."""
+    from services.infra import safe_fs
+    from services.mcp import mcp_registry
+    out = []
+    for name, other in mcp_registry.get_all_manifests().items():
+        srv = getattr(other, "server", None)
+        if name == manifest.name or not _mt.is_container(srv):
+            continue
+        own = deployment.mcp_service_name(other)
+        names: dict[str, str] = {}
+        try:
+            # Beneath the tool folders, no link followed: a tool's folder is the installer's.
+            rel = Path(other.mcp_dir).resolve().relative_to(Path(config.MCPS_DIR).resolve()) / srv.docker_compose
+            data = yaml.safe_load(safe_fs.read_bytes_beneath(
+                config.MCPS_DIR, rel, max_size=_COMPOSE_MAX)) if read else None
+            services = data.get("services") if isinstance(data, dict) else None
+            if isinstance(services, dict) and services:
+                names = _dns_names(services, _pick_pull_target(services, own), own)
+        except (OSError, ValueError, yaml.YAMLError):
+            pass
+        out.append((name, own, names))
+    return out
+
+
+class NameClash(ValueError):
+    """A name one Docker tool answers to is another installed tool's service
+    name (``_reject_name_clash``) or a platform service's name
+    (``_reject_reserved_name``)."""
+
+
+def _reject_name_clash(manifest, services: dict, target: str, service_name: str, *, installing: bool) -> None:
+    """The proxy dials a tool by its service name, on every tool's network it
+    joined, so no other tool may answer to it. At every start: a service,
+    container name, host name or alias of this tool that carries another
+    installed tool's service name refuses this tool. At the install also the
+    other way round: an installed tool's names that carry this one's."""
+    mine = _dns_names(services, target, service_name)
+    for other, theirs, names in _installed_names(manifest, read=installing):
+        key = mine.get(theirs.lower())
+        if key is not None:
+            kind = "service" if key == target else "helper"
+            raise NameClash(f"Its {kind} {key} carries the service name of the {other} tool. "
+                             "Remove one of the two tools.")
+        if not installing:
+            continue
+        if theirs.lower() == service_name.lower():
+            raise NameClash(f"The {other} tool already has the service name {service_name}. "
+                             "Remove one of the two tools.")
+        if (key := names.get(service_name.lower())) is not None:
+            raise NameClash(f"The {other} tool's helper {key} carries this tool's service name. "
+                             "Remove one of the two tools.")
 
 
 # Named volumes the platform compose owns that no community MCP may mount:
@@ -198,7 +282,7 @@ def _reject_reserved_name(kind: str, value: object, mcp_name: str) -> None:
 # is not listed. Case-insensitive, like the service names.
 _PLATFORM_VOLUMES = frozenset({
     "otodock-pgdata", "otodock-pgsock", "otodock-mcps", "otodock-skills",
-    "otodock-ssh-keys", "otodock-sessions", "otodock-recover-bin",
+    "otodock-ssh-keys", "otodock-sessions", "otodock-recover-bin", "otodock-previews",
     "otodock-collabora-proof", "otodock-compute", "otodock-compute-link",
     "otodock-compute-tools",
 })
@@ -319,6 +403,160 @@ def _missing_default_bounds(svc: dict) -> dict:
     return out
 
 
+
+#: The sizes an admin may choose for a Docker tool's memory ("" = the tool's own).
+MEMORY_CHOICES = ("2g", "4g", "6g", "8g", "10g", "16g")
+#: The forced setting a managed install sets the tools' memory with: text
+#: holding a JSON object, a tool's name or ``*`` to a size of the list.
+FORCED_MEMORY_KEY = "mcp_memory_limits"
+_OWN_MEMORY_KEY = "x-otodock-own-memory"
+_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([bkmg]?)b?$")
+_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+_forced_noted: set[str] = set()
+
+
+def filled(value: str | None, op: str | None, default: str) -> str:
+    """A ``${NAME}`` as compose fills it: its ``value``, else its
+    ``default`` when ``op`` is ``:-`` and the value is unset or empty, or
+    ``-`` and it is unset; else empty."""
+    if value is None or (op == ":-" and value == ""):
+        return default if op else ""
+    return value
+
+
+def size_bytes(value: object) -> int | None:
+    """A compose size (``3g``, ``512m``, ``2gb``, a byte count) in bytes; an
+    interpolation is read as compose reads it, from the proxy's environment,
+    else its default. None for anything else."""
+    import os
+    text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+    m = re.match(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-)?([^}]*)\}$", text)
+    if m:
+        text = filled(os.environ.get(m.group(1)), m.group(2), m.group(3))
+    sized = _SIZE_RE.match(text.lower())
+    return int(float(sized.group(1)) * _UNITS[sized.group(2)]) if sized else None
+
+
+def _note_forced(why: str) -> None:
+    if why not in _forced_noted:
+        _forced_noted.add(why)
+        logger.warning("OTODOCK_FORCED_SETTINGS: %s %s; each tool keeps its own memory limit", FORCED_MEMORY_KEY, why)
+
+
+def _forced_memory() -> dict[str, str] | None:
+    """The forced key's sizes by tool name (``*`` for any), None when it is
+    not forced. A value that does not read is dropped with a note, and so is
+    a size off the list: its entry reads "" (the tool's own), so ``*`` never
+    stands in for a named entry that was refused."""
+    raw = config.forced_settings().get(FORCED_MEMORY_KEY)
+    if raw is None:
+        return None
+    try:
+        table = json.loads(raw)
+    except ValueError:
+        table = None
+    if not isinstance(table, dict):
+        _note_forced("is not text that holds a JSON object")
+        return {}
+    kept = {str(k): (v if v in MEMORY_CHOICES else "") for k, v in table.items()}
+    if any(not v for v in kept.values()):
+        _note_forced(f"names sizes off the list {list(MEMORY_CHOICES)}")
+    return kept
+
+
+def memory_managed() -> bool:
+    """Whether the memory of each tool is the hosting's, not the admin's: the
+    key is forced, or the install is hosted OtoDock."""
+    return FORCED_MEMORY_KEY in config.forced_settings() or bool(config.OTODOCK_CLOUD)
+
+
+def memory_limit(manifest) -> str | None:
+    """The memory limit the tool's own service runs with: the forced key's
+    entry for the tool, else its ``*``; on an install that forces nothing,
+    the admin's stored choice. None: the tool's own (or the default)."""
+    forced = _forced_memory()
+    if forced is not None:
+        if manifest.name in forced:
+            return forced[manifest.name] or None
+        return forced.get("*") or None
+    from storage.mcp import mcp_store
+    return mcp_store.get_mem_limit(manifest.name) or None
+
+
+def _memory_of(svc: dict) -> dict:
+    """The memory keys of one service, as a flat record."""
+    out = {k: svc[k] for k in ("mem_limit", "memswap_limit", "mem_reservation") if k in svc}
+    limit = _mapping_at(svc, "deploy", "resources", "limits").get("memory")
+    reserve = _mapping_at(svc, "deploy", "resources", "reservations").get("memory")
+    if limit is not None:
+        out["deploy_limit"] = limit
+    if reserve is not None:
+        out["deploy_reservation"] = reserve
+    return out
+
+
+def _put_memory(svc: dict, record: dict) -> None:
+    """Set the memory keys of ``svc`` to ``record`` exactly (``_memory_of``'s
+    shape): a key the record lacks is removed."""
+    for key in ("mem_limit", "memswap_limit", "mem_reservation"):
+        if key in record:
+            svc[key] = record[key]
+        else:
+            svc.pop(key, None)
+    for flat, level in (("deploy_limit", "limits"), ("deploy_reservation", "reservations")):
+        node = _mapping_at(svc, "deploy", "resources", level)
+        if flat in record:
+            svc.setdefault("deploy", {}).setdefault("resources", {}).setdefault(level, {})["memory"] = record[flat]
+        elif "memory" in node:
+            del node["memory"]
+
+
+def _limited(record: dict, limit: str) -> dict:
+    """``record`` with ``limit`` applied: the limit and the swap limit set to
+    it, a deploy limit too, and a reservation above it lowered to it."""
+    out = {**record, "mem_limit": limit, "memswap_limit": limit}
+    if "deploy_limit" in out:
+        out["deploy_limit"] = limit
+    cap = size_bytes(limit) or 0
+    for key in ("mem_reservation", "deploy_reservation"):
+        if key in out and (size_bytes(out[key]) or 0) > cap:
+            out[key] = limit
+    return out
+
+
+def own_memory_mb(manifest) -> int:
+    """The memory the tool's own service gets with nothing chosen, in MB: its
+    compose's value as compose resolves it (the record a chosen limit keeps
+    beside it first), else the default. Reads files: run it in a thread."""
+    default = (size_bytes(_default_mem_limit()) or 0) // (1024 * 1024)
+    srv = getattr(manifest, "server", None)
+    if not _mt.is_container(srv):
+        return default
+    try:
+        path = _mmp.resolve_skill_file(manifest.mcp_dir, srv.docker_compose)
+        data = yaml.safe_load(path.read_text()) if path is not None else None
+        services = data.get("services") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not isinstance(services, dict) or not services:
+            return default
+        name = deployment.mcp_service_name(manifest)
+        try:
+            target = _pick_target_service(services, name)
+        except ValueError:
+            target = _pick_pull_target(services, name)
+        own = data.get(_OWN_MEMORY_KEY)
+        record = own if isinstance(own, dict) else _memory_of(services[target])
+    except (OSError, ValueError, yaml.YAMLError, AttributeError):
+        return default
+    size = size_bytes(record.get("mem_limit", record.get("deploy_limit")))
+    return size // (1024 * 1024) if size else default
+
+
+def effective_memory_mb(manifest) -> int:
+    """The memory limit the tool's own service runs with, in MB: the chosen
+    or forced one, else its own. Reads the database and files."""
+    chosen = size_bytes(memory_limit(manifest) or "")
+    return chosen // (1024 * 1024) if chosen else own_memory_mb(manifest)
+
 def _slug(s: str) -> str:
     """Lowercase ``s`` to a ``[a-z0-9-]`` token (for volume/container names)."""
     return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")
@@ -405,6 +643,7 @@ def _harden_service(
     """
     _reject_reserved_name("service key", key, mcp_name)
     _reject_reserved_name("container_name", svc.get("container_name"), mcp_name)
+    _reject_reserved_name("hostname", svc.get("hostname"), mcp_name)   # Docker answers to it too
     for alias in _service_aliases(svc):
         _reject_reserved_name("network alias", alias, mcp_name)
     refused = sorted(k for k in svc if k in _REFUSED_SERVICE_KEYS)
@@ -573,7 +812,8 @@ def _reject_interpolation(data: dict, mcp_name: str) -> None:
                 stack.append(((*path, str(k)), v))
         elif isinstance(node, str) and _interpolates(node):
             if (
-                len(path) == 3 and path[0] == "services" and path[2] in _SIZE_KEYS
+                ((len(path) == 3 and path[0] == "services" and path[2] in _SIZE_KEYS)
+                 or (len(path) == 2 and path[0] == _OWN_MEMORY_KEY and path[1] in _SIZE_KEYS))
                 and _SIZE_INTERPOLATION_RE.match(node)
             ):
                 continue
@@ -648,6 +888,7 @@ def _pick_pull_target(services: dict, service_name: str) -> str:
 
 def _harden_compose(
     data: dict, *, target: str, service_name: str, network_name: str, mcp_name: str,
+    memory: str | None = None,
 ) -> dict:
     """The hardening both paths share, on a deep copy of ``data``.
 
@@ -656,10 +897,13 @@ def _harden_compose(
     reach it) and gets the default bounds; the top-level networks are replaced
     and the volumes the rewrite maps are declared. The ``x-*`` extension
     fields are dropped: compose reads them only as YAML anchor sources, which
-    the load has already resolved into the services.
+    the load has already resolved into the services. The target takes
+    ``memory`` (``memory_limit``) when one is set, its own memory keys kept
+    under ``x-otodock-own-memory``; with none, the kept keys come back.
     """
     _reject_reserved_name("service_name", service_name, mcp_name)
     out = copy.deepcopy(data)
+    own = out.get(_OWN_MEMORY_KEY)
     for key in [k for k in out if isinstance(k, str) and k.startswith("x-")]:
         del out[key]
     _reject_manifest_volume_declarations(out, mcp_name)
@@ -671,9 +915,15 @@ def _harden_compose(
         svc["networks"] = (
             {_NET_KEY: {"aliases": [service_name]}} if key == target else {_NET_KEY: {}}
         )
+        if key == target and isinstance(own, dict):
+            _put_memory(svc, own)
         svc.update(_missing_default_bounds(svc))
         if key == target:
             svc["restart"] = TOOL_RESTART
+            if memory:
+                record = _memory_of(svc)
+                _put_memory(svc, _limited(record, memory))
+                out[_OWN_MEMORY_KEY] = record
     out["networks"] = {_NET_KEY: {"external": True, "name": network_name}}
     _declare_volumes(out, declared, external)
     return out
@@ -725,6 +975,7 @@ def transform_compose_dict(
     network_name: str,
     mcp_name: str,
     exit_closed: bool | None = None,
+    memory: str | None = None,
 ) -> dict:
     """Pure transform: build-from-context compose dict → pull-form compose dict.
 
@@ -747,7 +998,7 @@ def transform_compose_dict(
         )
     out = _harden_compose(
         data, target=target, service_name=service_name,
-        network_name=network_name, mcp_name=mcp_name,
+        network_name=network_name, mcp_name=mcp_name, memory=memory,
     )
     svc = out["services"][target]
     svc.pop("build", None)
@@ -763,7 +1014,7 @@ _HEADER = (
     "# AUTO-GENERATED for the Docker-Compose (T2) topology — DO NOT EDIT.\n"
     "# The containerised proxy drives the daemon through a docker-socket-proxy\n"
     "# that blocks `docker build`, so the catalog's build-from-context compose\n"
-    "# was rewritten to PULL the pre-built image and join the shared network.\n"
+    "# was rewritten to PULL the pre-built image and join its own network.\n"
     "# Source of truth = the catalog repo + services/mcp/compose_rewrite.py.\n"
 )
 
@@ -777,14 +1028,17 @@ def _exit_closed(manifest) -> bool | None:
     return not mcp_egress.network_access_enabled(manifest)
 
 
-def _plan_pull_compose(manifest) -> tuple[Path, object, dict] | None:
+def _plan_pull_compose(manifest, *, installing: bool = False) -> tuple[Path, object, dict] | None:
     """The compose file, its current content and the content T2 runs.
 
     ``None`` where the rewrite does not apply (bare-metal T1, a non-docker
     MCP). Raises ``ValueError`` with an actionable message when the MCP cannot
     run in T2: a compose file missing or outside the MCP folder, no
-    ``server.image`` for a build-form compose, or a shape the allowlist
-    refuses.
+    ``server.image`` for a build-form compose, a shape the allowlist
+    refuses, a name another tool answers to (``_reject_name_clash``, both
+    ways when ``installing``), or Docker not saying which container is the
+    platform's (``tool_network.NotAnswered``; an install's check asks
+    nothing of Docker).
     """
     if not deployment.in_docker_compose():
         return None  # T1 / T3: the build-from-context compose stays untouched
@@ -804,27 +1058,41 @@ def _plan_pull_compose(manifest) -> tuple[Path, object, dict] | None:
             f"{manifest.name}: compose file {srv.docker_compose!r} is not valid YAML: {e}"
         ) from e
     services = _checked_services(data, manifest.name)
+    if installing and config.OTODOCK_CLOUD and not srv.image:
+        # A tool with no image of its own is no tool the platform drives, so
+        # it would stay on the shared network (``lifecycle.managed``).
+        raise ValueError(
+            f"{manifest.name}: this Docker tool names no ready-made image of its own in server.image. "
+            "A hosted install runs every Docker tool on a network of its own, and that needs one. "
+            "Add server.image to its manifest.json."
+        )
     service_name = deployment.mcp_service_name(manifest)
     expected = f"otodock-{config.INSTALL_ID}-mcp-{manifest.name}"
     exit_closed = _exit_closed(manifest)
+    memory = memory_limit(manifest)
+    from services.containers import tool_network
+    network = config.OTODOCK_NETWORK if installing else tool_network.network_for(manifest)
 
     if any("build" in s for s in services.values()):
         if not srv.image:
             raise ValueError(
-                f"{manifest.name}: this Docker MCP has no pre-built image "
-                f"(server.image is unset): it cannot be installed in Docker-Compose "
-                f"mode because the docker-socket-proxy blocks `docker build`. Add "
-                f"server.image to its manifest, or run it on a bare-metal proxy."
+                f"{manifest.name}: this Docker MCP has no ready-made image, since "
+                "server.image is not set. A Docker install cannot build one, so it "
+                "cannot install the tool. Add server.image to its manifest.json, or "
+                "run the tool on a server without Docker."
             )
         planned = transform_compose_dict(
             data,
             image=srv.image,
             service_name=service_name,
             container_name=expected,
-            network_name=config.OTODOCK_NETWORK,
+            network_name=network,
             mcp_name=manifest.name,
             exit_closed=exit_closed,
+            memory=memory,
         )
+        _reject_name_clash(manifest, planned["services"], _pick_pull_target(planned["services"], service_name),
+                           service_name, installing=installing)
         return compose_path, data, planned
 
     target = _pick_pull_target(services, service_name)
@@ -837,8 +1105,9 @@ def _plan_pull_compose(manifest) -> tuple[Path, object, dict] | None:
         _drop_own_exit_keys(source["services"][target])
     planned = _harden_compose(
         source, target=target, service_name=service_name,
-        network_name=config.OTODOCK_NETWORK, mcp_name=manifest.name,
+        network_name=network, mcp_name=manifest.name, memory=memory,
     )
+    _reject_name_clash(manifest, planned["services"], target, service_name, installing=installing)
     # A container_name stamped by a PREVIOUS install identity is re-stamped.
     # The install-id lives in config.env, so a recreated config.env (install
     # moved to a new folder) rotates it, and a stale stamp would make every
@@ -863,6 +1132,12 @@ def _plan_pull_compose(manifest) -> tuple[Path, object, dict] | None:
 def check_pull_compose(manifest) -> None:
     """Run every refusal of ``ensure_pull_compose`` and write nothing: the
     install gate runs it on the incoming folder before any file moves."""
+    _plan_pull_compose(manifest, installing=True)
+
+
+def check_start(manifest) -> None:
+    """Run every refusal a start of the installed tool meets, and write
+    nothing (``tool_network.move`` at the boot)."""
     _plan_pull_compose(manifest)
 
 
@@ -885,7 +1160,7 @@ def ensure_pull_compose(manifest) -> bool:
     )
     logger.info(
         "Rewrote %s compose for Docker-Compose mode (image=%s, net=%s)",
-        manifest.name, manifest.server.image or "(as shipped)", config.OTODOCK_NETWORK,
+        manifest.name, manifest.server.image or "(as shipped)", planned["networks"][_NET_KEY]["name"],
     )
     return True
 
@@ -910,7 +1185,7 @@ def ensure_pull_compose(manifest) -> bool:
 # This file is additive — it keeps the base ``build:`` so the build fallback
 # still works; the base catalog compose is never mutated (unlike the T2 rewrite).
 
-_OVERRIDE_NAME = "docker-compose.override.yml"
+_OVERRIDE_NAME = OVERRIDE_NAME
 
 _T1_HEADER = (
     "# AUTO-GENERATED for bare-metal (T1) — DO NOT EDIT.\n"
@@ -939,17 +1214,19 @@ def _collect_used_subnets(exclude_network: str | None = None) -> list[str]:
     subnet rather than treat it as a conflict. Best-effort: any docker error
     returns ``[]`` (we then allocate without it; never block a start).
     """
+    from services.mcp import docker_manager
+    env = docker_manager._compose_env()   # in Docker, through the socket proxy
     try:
         ls = subprocess.run(
             ["docker", "network", "ls", "-q"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, env=env,
         )
         ids = ls.stdout.split()
         if not ids:
             return []
         ins = subprocess.run(
             ["docker", "network", "inspect", *ids],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, env=env,
         )
         nets = json.loads(ins.stdout or "[]")
     except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -1040,6 +1317,45 @@ def _read_recorded_subnet(override_path: Path) -> str | None:
     return None
 
 
+def _pin_subnet(project: str, recorded: str | None, *, refused: tuple[str, ...] = ()) -> str | None:
+    """A free ``/24`` of the tools' pool for ``project``'s default network (on
+    bare metal) or a Docker tool's own network (``tool_network``),
+    ``recorded`` kept when it is still free: one pick at a time in this
+    process, and a pick whose network compose has not created yet counts as
+    used (the boot starts the projects concurrently). ``refused``: subnets
+    Docker refused for this network since the scan."""
+    own_net = f"{project}_default"
+    with _allocate_lock:
+        used = _collect_used_subnets(exclude_network=own_net)
+        used += [s for p, s in _picked_subnets.items() if p != project]
+        used += list(refused)
+        subnet = allocate_mcp_subnet(config.OTODOCK_MCP_ADDRESS_POOL, used, recorded)
+        if subnet:
+            _picked_subnets[project] = subnet
+    return subnet
+
+
+def ensure_t1_project_override(project: str, service: str, override_path: Path) -> Path | None:
+    """The T1 override of a platform service's folder
+    (``services/containers/platform_service.py``): the proxy's address its
+    compose service ``service`` is told (``deployment.proxy_url_for_docker``,
+    the tools' own answer), and its default network's subnet pinned from the
+    tools' pool, as a tool's is, when one is free. No container name: its
+    container is found by its labels. T1 only."""
+    if deployment.current_mode() != deployment.MANAGED_LOCAL:
+        return None
+    url = deployment.proxy_url_for_docker()
+    doc: dict = {"services": {service: {"environment": {"PROXY_URL": url}}}}
+    subnet = _pin_subnet(project, _read_recorded_subnet(override_path))
+    if subnet:
+        doc["networks"] = {"default": {"ipam": {"config": [{"subnet": subnet}]}}}
+    text = _T1_HEADER + yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)
+    if not override_path.is_file() or override_path.read_text() != text:
+        override_path.write_text(text)
+        logger.info("T1 override %s: proxy=%s subnet=%s", project, url, subnet or "none")
+    return override_path
+
+
 def t1_override_path(manifest) -> Path:
     """Path to the (possibly absent) T1 override beside the base compose."""
     return manifest.mcp_dir / _OVERRIDE_NAME
@@ -1078,15 +1394,7 @@ def ensure_t1_override(manifest, *, force_realloc: bool = False) -> Path | None:
     recorded = None if force_realloc else _read_recorded_subnet(override_path)
 
     project = f"otodock-{config.INSTALL_ID}-mcp-{manifest.name}".lower()
-    own_net = f"{project}_default"
-    with _allocate_lock:
-        used = _collect_used_subnets(exclude_network=own_net)
-        # Another project's pick in this process whose network compose has
-        # not created yet (the boot starts the projects concurrently).
-        used += [s for p, s in _picked_subnets.items() if p != project]
-        subnet = allocate_mcp_subnet(config.OTODOCK_MCP_ADDRESS_POOL, used, recorded)
-        if subnet:
-            _picked_subnets[project] = subnet
+    subnet = _pin_subnet(project, recorded)
 
     svc: dict = {"container_name": project, "restart": TOOL_RESTART}
     if srv.image:
@@ -1104,6 +1412,14 @@ def ensure_t1_override(manifest, *, force_realloc: bool = False) -> Path | None:
         extra = _missing_default_bounds(base_svc)
         if extra:
             services_override.setdefault(key, {}).update(extra)
+    memory = memory_limit(manifest)
+    if memory:
+        # Compose merges the override per key: the base's own memory keys
+        # stay in the base file, and only the ones the choice changes are here.
+        record = _memory_of({**services[svc_key], **services_override[svc_key]})
+        changed = {k: v for k, v in _limited(record, memory).items()
+                   if k in ("mem_limit", "memswap_limit") or record.get(k) != v}
+        _put_memory(services_override[svc_key], changed)
     override: dict = {"services": services_override}
     if subnet:
         override["networks"] = {"default": {"ipam": {"config": [{"subnet": subnet}]}}}

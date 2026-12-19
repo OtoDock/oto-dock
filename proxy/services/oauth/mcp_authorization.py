@@ -138,11 +138,11 @@ def _host(url: str) -> str:
 def _require_https(url: str, what: str) -> None:
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.netloc:
-        raise AuthorizationError(f"{what} is not an https URL ({_host(url) or url})")
+        raise AuthorizationError(f"{what} is not an https address: {_host(url) or url}")
     # A user name makes ``_origin`` differ from the host it reaches and puts
     # a lookalike ``api.vendor.com@elsewhere`` into a consent URL.
     if "@" in parts.netloc:
-        raise AuthorizationError(f"{what} carries a user name ({_host(url)})")
+        raise AuthorizationError(f"{what} holds a user name: {_host(url)}")
 
 
 def _well_known(issuer_or_resource: str, suffix: str, *, issuer: bool = False) -> list[str]:
@@ -365,7 +365,7 @@ async def _protected_resource(resource: str) -> tuple[dict, list[str]]:
         if doc is not None and _resource_matches(doc.get("resource", ""), resource, "challenge"):
             return doc, scopes
     raise AuthorizationError(
-        f"{_host(resource)} names no authorization server (no resource metadata)"
+        f"{_host(resource)} names no authorization server, and has no resource metadata"
     )
 
 
@@ -404,7 +404,7 @@ def _endpoint(doc: dict, key: str, issuer: str, *, required: bool, any_origin: b
     _require_https(value, f"the {key}")
     if not any_origin and _origin(value) != _origin(issuer):
         raise AuthorizationError(
-            f"{_host(issuer)}'s {key} sits on another origin ({_host(value)})"
+            f"{_host(issuer)}'s {key} sits on another origin: {_host(value)}"
         )
     return value
 
@@ -420,7 +420,7 @@ async def _authorize_endpoint(doc: dict, issuer: str, *, mcp_private: bool) -> s
     if _origin(value) != _origin(issuer) and not mcp_private and (
             host.rstrip(".").endswith(_UNSERVED_SUFFIXES) or await _host_is_private(host)):
         raise AuthorizationError(
-            f"{_host(issuer)}'s authorization_endpoint is on a private address ({host})"
+            f"{_host(issuer)}'s authorization_endpoint is on a private address: {host}"
         )
     return value
 
@@ -445,7 +445,7 @@ async def discover(resource_url: str, *, issuer_override: str = "") -> Authoriza
         wanted = issuer_override.rstrip("/")
         if wanted not in servers:
             raise AuthorizationError(
-                f"the manifest's issuer is not one {_host(resource)} names"
+                f"the tool's declared issuer is not one {_host(resource)} names"
             )
         issuer = wanted
     _require_https(issuer, "the authorization server")
@@ -595,7 +595,7 @@ async def ensure_registration(
         if not server.registration_endpoint:
             raise RegistrationUnavailable(
                 f"The authorization server at {_host(server.issuer)} does not register "
-                "clients; this MCP cannot be connected from this install."
+                "clients, so this MCP cannot be connected from this install."
             )
         method = _auth_method(block, server)
         answer = await _register(server, redirect_uri=redirect_uri, block=block,
@@ -653,7 +653,7 @@ async def _register(
     payload: Any = resp.json()
     if resp.status in (429,) or resp.status >= 500 or 300 <= resp.status < 400:
         raise TryAgainLater(
-            f"{_host(server.issuer)} answered {resp.status} to the registration; try again later"
+            f"{_host(server.issuer)} answered {resp.status} to the registration. Try again later"
         )
     if resp.status not in (200, 201):
         error = str((payload or {}).get("error") or f"http_{resp.status}") if isinstance(payload, dict) else f"http_{resp.status}"

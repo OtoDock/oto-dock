@@ -8,7 +8,7 @@ progressive disclosure indexes them (name+description in its prompt section,
 body read on activation). ``always`` skills never come through here; they are
 inlined by the prompt builder.
 
-Reconciliation protocol (audit-hardened, plan §2):
+Reconciliation protocol:
 
 - **Identical set everywhere** — the enabled set comes from
   ``get_on_demand_skills_for_materialization`` (context-free,
@@ -161,18 +161,7 @@ def _stage_skill(source: Path, skill_id: str, description: str,
 
     src_rel = safe_fs.rel_under(source, config.MCPS_DIR)
     if source.name == "SKILL.md":
-        safe_fs.copytree_beneath(
-            config.MCPS_DIR, posixpath.dirname(src_rel), config.AGENTS_DIR, staging_rel,
-            symlinks="refuse",
-            ignore=lambda _rel, names: [n for n in names if n == _MARKER_NAME],
-        )
-        raw = safe_fs.read_bytes_beneath(
-            config.AGENTS_DIR, f"{staging_rel}/SKILL.md", max_size=_MAX_SKILL_BYTES,
-        )
-        text = scrub_frontmatter(raw.decode("utf-8"), origin=str(source))
-        safe_fs.atomic_write_beneath(
-            config.AGENTS_DIR, f"{staging_rel}/SKILL.md", text.encode("utf-8"), fsync=False,
-        )
+        build_skill_folder(source, config.AGENTS_DIR, staging_rel)
     else:
         safe_fs.mkdirs_beneath(config.AGENTS_DIR, staging_rel, exist_ok=False)
         fm = yaml.safe_dump(
@@ -186,6 +175,72 @@ def _stage_skill(source: Path, skill_id: str, description: str,
             config.AGENTS_DIR, f"{staging_rel}/SKILL.md",
             f"---\n{fm}---\n\n{body}".encode(), fsync=False,
         )
+
+
+def build_skill_folder(source: Path, dest_root: Path, dest_rel: str) -> None:
+    """The one builder of a skill's copy: the folder of ``source`` (a
+    ``SKILL.md`` below ``MCPS_DIR``) copied to ``dest_rel`` below
+    ``dest_root`` with no link followed (a link anywhere raises
+    ``safe_fs.SymlinkRefused``), the marker left out, and ``SKILL.md``'s
+    front matter scrubbed to the whitelist. A session's copy and the
+    archive an outside agent fetches are both this."""
+    import config
+    from services.mcp.skill_format import scrub_frontmatter
+
+    src_rel = safe_fs.rel_under(source, config.MCPS_DIR)
+    safe_fs.copytree_beneath(
+        config.MCPS_DIR, posixpath.dirname(src_rel), dest_root, dest_rel,
+        symlinks="refuse",
+        ignore=lambda _rel, names: [n for n in names if n == _MARKER_NAME],
+    )
+    raw = safe_fs.read_bytes_beneath(dest_root, f"{dest_rel}/SKILL.md", max_size=_MAX_SKILL_BYTES)
+    text = scrub_frontmatter(raw.decode("utf-8"), origin=str(source))
+    safe_fs.atomic_write_beneath(dest_root, f"{dest_rel}/SKILL.md", text.encode("utf-8"), fsync=False)
+
+
+class ArchiveRefused(Exception):
+    """A skill folder that cannot be handed out as an archive."""
+
+
+def skill_archive(folder: Path, scratch: Path) -> bytes:
+    """The skill at ``folder`` (below ``MCPS_DIR``) as one zip of the copy a
+    session gets, its members under the folder's name. The copy is built in
+    a private folder below ``scratch``, removed in every case. A link
+    anywhere, a folder past ``_MAX_SKILL_BYTES`` in all, a file that cannot
+    be read or a ``SKILL.md`` that is not text raises ``ArchiveRefused``.
+    Blocking."""
+    import io
+    import shutil
+    import tempfile
+    import zipfile
+
+    work = Path(tempfile.mkdtemp(prefix="skill-", dir=scratch))
+    try:
+        try:
+            build_skill_folder(folder / "SKILL.md", work, folder.name)
+        except safe_fs.SymlinkRefused as exc:
+            raise ArchiveRefused(f"{folder.name} holds a link") from exc
+        except safe_fs.FileTooLarge as exc:
+            raise ArchiveRefused(f"{folder.name}'s SKILL.md is larger than {_MAX_SKILL_BYTES} bytes") from exc
+        except (OSError, ValueError) as exc:
+            raise ArchiveRefused(f"{folder.name} cannot be read: {exc}") from exc
+        buf = io.BytesIO()
+        total = 0
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted((work / folder.name).rglob("*")):
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                total += st.st_size
+                if total > _MAX_SKILL_BYTES:
+                    raise ArchiveRefused(f"{folder.name} is larger than {_MAX_SKILL_BYTES} bytes")
+                info = zipfile.ZipInfo(path.relative_to(work).as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
+                info.external_attr = (stat.S_IFREG | stat.S_IMODE(st.st_mode)) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(info, path.read_bytes())
+        return buf.getvalue()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def _quarantine(skills_rel: str, name: str) -> None:

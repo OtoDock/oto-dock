@@ -237,6 +237,67 @@ def _chat(chat_id: str, owner: str, *, source_type: str = "chat") -> dict:
     return task_store.create_chat(chat_id, owner, AG, source_type=source_type)
 
 
+class TestSubscriptions:
+    """The agent's own event subscriptions, as its triggers: the list, one by
+    id, and a person's session (triggers-mcp reads the list with it)."""
+
+    def _seed(self):
+        from storage.agents import agent_store
+        from storage.automation import webhook_subscription_store as store
+        agent_store.create_agent(AG, "Shared", created_by="user-admin")
+        common = dict(mcp_name="gmail-mcp", provider_id="google", account_label="a",
+                      selected_events=["e"], selected_subevents={}, signing_secret="")
+        # As 2.0.0 stored them.
+        agents = store.create_subscription(scope="service", owner="", agent=AG, vendor_target="t-ag",
+                                           created_by="user-admin", **common)
+        own = store.create_subscription(scope="user", owner=OWNER, agent=None, vendor_target="t-own",
+                                        created_by=OWNER, **common)
+        return agents["id"], own["id"]
+
+    def _listed(self, u, **kw):
+        from api.events.subscriptions import list_subscriptions
+        args = dict(scope=None, agent=None, mcp_name=None, provider_id=None, account_label=None, **kw)
+        return {r["vendor_target"] for r in asyncio.run(list_subscriptions(**args, user=u))["subscriptions"]}
+
+    @pytest.mark.parametrize("role", BELOW)
+    @pytest.mark.parametrize("session", [False, True])
+    def test_below_the_tier(self, temp_db, role, session):
+        from fastapi import HTTPException
+
+        from api.events.subscriptions import get_subscription
+        agents, own = self._seed()
+        u = _person(role, session=session)
+        assert self._listed(u) == {"t-own"}
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(get_subscription(agents, user=u))
+        assert e.value.status_code == 403
+        assert asyncio.run(get_subscription(own, user=u))["id"] == own
+
+    @pytest.mark.parametrize("role", AT_TIER)
+    @pytest.mark.parametrize("session", [False, True])
+    def test_at_the_tier(self, temp_db, role, session):
+        from api.events.subscriptions import get_subscription
+        agents, _own = self._seed()
+        u = _person(role, session=session)
+        assert self._listed(u) == {"t-ag", "t-own"}
+        assert asyncio.run(get_subscription(agents, user=u))["id"] == agents
+
+    def test_the_agent_itself_and_an_outside_person(self, temp_db):
+        self._seed()
+        assert self._listed(_nouser()) == {"t-ag"}
+        outside = UserContext(sub="session:s-2", email="", name="", role="agent", is_api_key=True,
+                              session_id="s-2", agent=AG, external_claim="phone:+30")
+        assert self._listed(outside) == set()
+        assert self._listed(_admin()) == {"t-ag", "t-own"}
+
+    def test_the_tier_is_asked_after_the_reach(self, temp_db):
+        """A row of another agent stays closed to an editor here."""
+        self._seed()
+        stranger = UserContext(sub="user-x", email="x@t.com", name="X", role="member",
+                               agents=["elsewhere"], agent_roles={"elsewhere": "manager", AG: "editor"})
+        assert self._listed(stranger) == set()
+
+
 class TestChats:
     @pytest.mark.parametrize("role", BELOW)
     def test_a_run_chat_and_a_pool_worker_are_closed_below_the_tier(self, temp_db, role):

@@ -1,5 +1,4 @@
-"""The release dialog's rule: who is told the install changed release
-(features/BACKUP-RESTORE.md "The version in the dashboard").
+"""The release dialog's rule: who is told the install changed release.
 
 The dialog itself is the dashboard's, drawn from the curated highlights file
 bundled with it (``dashboard/src/release/highlights.json``): the server

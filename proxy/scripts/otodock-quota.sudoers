@@ -8,12 +8,16 @@
 # mount required), so this single fixed-path NOPASSWD entry is the whole
 # privileged surface.
 #
-# Install (adjust the user + path to your installation):
-#   sudo install -m 0440 scripts/otodock-quota.sudoers /etc/sudoers.d/otodock-quota
+# Install (adjust the user + path to your installation). sudo runs a copy of
+# the helper that only root can write, never the one in the checkout, which
+# the proxy's own user owns; set OTODOCK_QUOTA_HELPER to that copy:
+#   sudo install -D -o root -g root -m 0755 proxy/scripts/oto-quota /usr/local/libexec/otodock/oto-quota
+#   sudo install -m 0440 proxy/scripts/otodock-quota.sudoers /etc/sudoers.d/otodock-quota
 #   sudo visudo -cf /etc/sudoers.d/otodock-quota          # validate before trusting it
+# Copy the helper again after an update that changes it.
 #
 # (Or merge this line into the existing /etc/sudoers.d/otodock-scripts allowlist.)
 # Not needed when the proxy runs as root, e.g. a privileged Docker container —
 # it then calls the helper directly.
 
-otodock ALL=(root) NOPASSWD: /opt/otodock/proxy/scripts/oto-quota
+otodock ALL=(root) NOPASSWD: /usr/local/libexec/otodock/oto-quota

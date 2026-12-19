@@ -13,7 +13,11 @@ Pinned app send_prompt actions (``otodock.action(id, args)`` →
 interaction dicts with one authority upgrade over free-form sends — the
 prompt TEMPLATE was user-approved at pin time — and the same downgrade for
 everything else: argument values are page data, so the whole substituted
-prompt embeds fenced.
+prompt embeds fenced. A press of such a button joins a running turn where
+the same person's typed message would and the press's own gate passes, at
+most ``artifact_events.QUEUE_CAP`` a turn and never ahead of an earlier note
+(``ws/dashboard_dispatch._press_steers``); otherwise it waits for the turn's
+end. Both keep their own rows and set no title.
 
 The checks here are the security boundary — the browser-side consent chip
 and client rate limit are UX guards only:
@@ -27,11 +31,18 @@ and client rate limit are UX guards only:
   rate window and the pending-queue cap bound spend, not just noise.
 """
 
+from __future__ import annotations
+
 import json
 import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from storage import database as task_store
 from ws import wire_events as wire
+
+if TYPE_CHECKING:
+    from auth.providers import UserContext
 
 MAX_PAYLOAD_BYTES = 8192
 MAX_TITLE_CHARS = 200
@@ -101,9 +112,9 @@ def validate_interaction(
     try:
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     except (TypeError, ValueError):
-        return None, "payload not JSON-serializable"
+        return None, "The data sent cannot be stored as JSON."
     if len(payload_json.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-        return None, "payload too large"
+        return None, "The data sent is too large."
     return {
         "token": token,
         "title": (title or "").strip()[:MAX_TITLE_CHARS],
@@ -169,6 +180,71 @@ def validate_app_action(
         "label": action.get("label") or "",
         "prompt": prompt,
     }, ""
+
+
+#: What both press doors answer for a task run's chat whose run is gone.
+TASK_RUN_GONE = "Task run not found"
+#: What both press doors answer for a chat being deleted (``input_queue.deleting``).
+CHAT_DELETED = "This chat was deleted."
+
+
+@dataclass(frozen=True)
+class PressRefused:
+    """Why a press may not go into a chat now: the ack's ``status`` and
+    ``reason``, and whether it ``lasts``. A refusal by role, by owner or by
+    the chat's place lasts (the press's route then offers the presser a chat
+    of their own); a meeting, another person's turn and an update pass, and so
+    does a refusal of the press itself (the route answers the sentence and
+    makes no chat)."""
+    status: str
+    reason: str
+    lasts: bool
+
+
+async def press_refusal(viewer: UserContext, chat: dict, app_id: str, action_id: str,
+                        args) -> tuple[dict | None, PressRefused | None]:
+    """Whether the person ``viewer`` may press ``action_id`` of ``app_id``
+    into ``chat`` now, for a caller with no socket (the press's route): the
+    interaction the press would deliver, or the refusal. The questions are
+    the press doors', each asked of its own owner: the press itself
+    (:func:`validate_app_action`), then the rules that last (the chat's place,
+    ``dashboard_chat_move.lock_refusal``, and the drive rule,
+    ``visibility.drive_refusal_for``), then what passes (a meeting held in
+    the chat, an update, the shared chat's turn, ``turn_holder.drive_refusal``). As both doors do, a task run's chat
+    skips the place (a run is never moved) and one whose run is gone is
+    refused. The rate window stays the doors' alone,
+    and so do what only a socket knows: the viewed chat, the session that
+    serves the person, the turn's queue. ``tests/apps/test_press_parity.py``
+    holds the doors to the same answers."""
+    from core import drain, work_gate
+    from core.session import session_kind, turn_holder, visibility
+    from storage.pg import run_db
+    from ws import dashboard_chat_move, dashboard_turn_lock
+
+    chat_id = chat.get("id") or ""
+    task_chat = session_kind.is_task_chat_id(chat_id)
+    interaction, err = await run_db(validate_app_action, chat_id, chat.get("agent") or "",
+                                    viewer.sub or "", app_id, action_id, args)
+    if interaction is None:
+        return None, PressRefused("denied", err, False)
+    # The rules that last come first: a person who will never press into
+    # this chat hears that, never a meeting or an update that passes.
+    if not task_chat and (lock := await dashboard_chat_move.lock_refusal(viewer, chat_id)):
+        return None, PressRefused("denied", lock, True)
+    if task_chat and not await run_db(task_store.get_run, session_kind.run_id_of_chat(chat_id)):
+        return None, PressRefused("denied", TASK_RUN_GONE, True)
+    if rule := await run_db(visibility.drive_refusal_for, viewer, chat):
+        return None, PressRefused("denied", rule, True)
+    if await run_db(task_store.get_active_meeting_for_chat, chat_id):
+        return None, PressRefused("unavailable", "meeting in progress", False)
+    if refused := work_gate.refusal(chat.get("agent") or ""):
+        return None, PressRefused("unavailable", refused, False)
+    if drain.holding():
+        return None, PressRefused("unavailable", wire.REASON_UPDATING, False)
+    turn = turn_holder.drive_refusal(await dashboard_turn_lock.holder_for(viewer, chat_id), viewer.sub or "")
+    if turn:
+        return None, PressRefused("unavailable", turn, False)
+    return interaction, None
 
 
 _ARTIFACT_TRAILER = (

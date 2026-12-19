@@ -22,7 +22,7 @@ export type ActivityRun = {
   toolCount: number                    // tool + subagent + bgcommand pills
   thinkingCount: number
   noteCount: number                    // progress notes: in the span, never running
-  failedCount: number                  // tool status 'failed' + subagent/bgcommand failed flags
+  failedCount: number                  // tool status 'failed' or an error, + subagent/bgcommand failed flags
   running: boolean                     // tool status 'running' OR thinking !done, and while the
                                        // turn is open an active subagent/bgcommand (waited on);
                                        // never after it (a background agent outliving the turn
@@ -184,7 +184,7 @@ export function deriveActivityRuns(
     switch (b.type) {
       case 'tool':
         current.toolCount++
-        if (b.status === 'failed') current.failedCount++
+        if (b.status === 'failed' || b.isError) current.failedCount++
         if (b.status === 'running') {
           current.running = true
           current.currentLabel = getToolDetail(b.name, b.summary, b.toolInput) || b.name
@@ -218,6 +218,58 @@ export function deriveActivityRuns(
   }
   finalize()
   return runs
+}
+
+/** An activity group as the list drew it: its key and the steps it held. */
+export interface DrawnGroup { key: string; steps: string[] }
+
+/** The ids of a run's steps (its tools, sub-agents and background commands). */
+function runSteps(blocks: MessageBlock[], run: Pick<ActivityRun, 'start' | 'end'>): string[] {
+  const ids: string[] = []
+  for (let i = run.start; i <= run.end; i++) {
+    const b = blocks[i]
+    const id = b.type === PERSISTED.TOOL ? b.toolId
+      : b.type === 'subagent' || b.type === BG_COMMAND_BLOCK ? b._toolId : null
+    if (id) ids.push(id)
+  }
+  return ids
+}
+
+/**
+ * A bubble's activity groups keyed by what they hold: a run that shares a
+ * step with a group the list drew keeps that group's key, so steps an older
+ * page puts in front of it, or rows added after it, never mount it again
+ * (an open group stays open). The first run to claim a key wins; a run no
+ * drawn group reaches keys by its first step, else its place.
+ */
+export function carryGroupKeys(
+  drawn: readonly DrawnGroup[] | undefined,
+  blocks: MessageBlock[],
+  runs: readonly Pick<ActivityRun, 'start' | 'end'>[],
+): DrawnGroup[] {
+  const used = new Set<string>()
+  return runs.map((run) => {
+    const steps = runSteps(blocks, run)
+    const held = new Set(steps)
+    let key = drawn?.find((g) => !used.has(g.key) && g.steps.some((s) => held.has(s)))?.key
+    if (key === undefined) {
+      key = steps[0] ?? `@${run.start}`
+      if (used.has(key)) key = `${key}@${run.start}`
+    }
+    used.add(key)
+    return { key, steps }
+  })
+}
+
+/** Two drawings of the groups name the same keys over the same steps. */
+export function sameDrawnGroups(a: ReadonlyMap<string, DrawnGroup[]>, b: ReadonlyMap<string, DrawnGroup[]>): boolean {
+  if (a.size !== b.size) return false
+  for (const [bubble, groups] of a) {
+    const other = b.get(bubble)
+    if (!other || other.length !== groups.length) return false
+    if (groups.some((g, i) => g.key !== other[i].key || g.steps.join('\n') !== other[i].steps.join('\n'))) return false
+  }
+  return true
 }
 
 /**

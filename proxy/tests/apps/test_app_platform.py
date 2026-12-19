@@ -1,5 +1,4 @@
-"""Platform methods for app servers (APPS.md "Platform methods for
-servers", "Files").
+"""Platform methods for app servers.
 
 Load-bearing: a server's call runs as the viewer it forwards, else as the
 app identity within the agent-scope slice; a write needs a viewer; the
@@ -22,7 +21,8 @@ from api.apps import app_proxy
 from app import app
 from auth.providers import UserContext, get_current_user
 from services.apps import app_handlers, app_supervisor, app_tokens, call_rate, catalog
-from storage import database as task_store, db_app_deliveries as deliveries
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries
 from tests.conftest import live_session_token
 
 client = TestClient(app)
@@ -123,8 +123,8 @@ ME = [{"id": "me", "label": "Me", "type": "platform", "method": "viewer.me"}]
 
 
 def test_setup_methods_are_the_viewers_own_and_flip_their_slice(agent_tree, monkeypatch):
-    """``setup.status`` / ``setup.complete`` (COMMUNITY-AGENTS-REGISTRY.md
-    "Setup guides"): the viewer's own state; completing removes their guide
+    """``setup.status`` / ``setup.complete``:
+    the viewer's own state; completing removes their guide
     with the platform's bookkeeping and tells their file_changes slice; a
     bearer, the app identity and a viewer without a manager's role for the
     agent-wide scope are refused."""
@@ -147,7 +147,8 @@ def test_setup_methods_are_the_viewers_own_and_flip_their_slice(agent_tree, monk
     # agent's name, and grades no MCP when its manifest names none.
     r = post(f"{url}/setup.status", {})
     assert r["ok"] and r["result"] == {"user": "none", "agent": "none", "can_complete_agent": True,
-                                       "display_name": "Platform", "description": "", "mcps": {}}
+                                       "display_name": "Platform", "description": "",
+                                       "template": {"slug": "", "source": ""}, "mcps": {}}
     # The template's guide and alice's copy: pending; bob (a viewer) sees his own state.
     (agent_tree / "config").mkdir(exist_ok=True)
     (agent_tree / "config" / "user-setup.md").write_text("welcome")
@@ -190,6 +191,62 @@ def test_setup_methods_are_the_viewers_own_and_flip_their_slice(agent_tree, monk
     assert _call(row["id"], "setup.status", inst.token).status_code == 403
     r = _call(row["id"], "setup.status", inst.token, viewer=_viewer_token(row["id"]))
     assert r.status_code == 200 and r.json()["result"]["user"] == "done"
+
+
+def test_setup_status_names_the_template_the_agent_came_from(agent_tree):
+    """``setup.status``'s ``template``: the catalog's template by its slug,
+    a local folder's template of the same name as ``local``, both empty for
+    an agent made by hand, and unmoved by a rename. It adds nothing else to
+    the answer, and a caller the method refused is refused as before."""
+    from api.apps import apps as apps_api
+    from storage.agents import agent_store
+    from storage.pg import get_conn
+    agent_store.create_agent(AGENT, "Kalypso", collaborative=True,
+                             community_template="personal-assistant", community_template_version="3.2.0")
+    state = [{"id": "s", "label": "State", "type": "platform", "method": "setup.status"}]
+    row = _row("home", state, username="alice", owner="alice-sub")
+
+    def status() -> dict:
+        apps_api._fire_rate.clear()      # the quarter-second window is not the subject
+        r = client.post(f"/v1/apps/{row['id']}/catalog/setup.status", json={}).json()
+        assert r["ok"], r
+        return r["result"]
+
+    catalog_pa = {"slug": "personal-assistant", "source": "community"}
+    res = status()
+    assert res["template"] == catalog_pa
+    assert set(res) == {"user", "agent", "can_complete_agent", "display_name", "description", "template", "mcps"}
+    agent_store.update_agent(AGENT, display_name="Work")
+    res = status()
+    assert res["display_name"] == "Work" and res["template"] == catalog_pa
+    # The marks the local route and agent creation leave on the row.
+    for mark, expect in (("local:personal-assistant", {"slug": "personal-assistant", "source": "local"}),
+                         (None, {"slug": "", "source": ""})):
+        with get_conn() as conn:
+            conn.execute("UPDATE agents SET community_template = %s WHERE slug = %s", (mark, AGENT))
+            conn.commit()
+        agent_store._invalidate_cache()
+        assert status()["template"] == expect
+    with get_conn() as conn:
+        conn.execute("UPDATE agents SET community_template = 'personal-assistant' WHERE slug = %s", (AGENT,))
+        conn.commit()
+    agent_store._invalidate_cache()
+    # A bearer, the app's own identity and an app that never declared the
+    # method get the refusals they got before, with no template in them.
+    _as(UserContext(sub="alice-sub", email="a@test.com", name="a", role="member",
+                    agents=[AGENT], agent_roles={AGENT: "manager"}, is_api_key=True, agent=AGENT))
+    apps_api._fire_rate.clear()
+    r = client.post(f"/v1/apps/{row['id']}/catalog/setup.status", json={})
+    assert r.status_code == 200 and not r.json()["ok"] and "person" in r.json()["reason"]
+    assert "personal-assistant" not in r.text
+    _as(ALICE)
+    inst = _install(row)
+    r = _call(row["id"], "setup.status", inst.token)
+    assert r.status_code == 403 and "personal-assistant" not in r.text
+    plain = _row("plain", ME, username="alice", owner="alice-sub")
+    apps_api._fire_rate.clear()
+    r = client.post(f"/v1/apps/{plain['id']}/catalog/setup.status", json={})
+    assert r.status_code == 404 and "personal-assistant" not in r.text
 
 
 def test_setup_status_grades_the_mcps_the_page_names(agent_tree, monkeypatch):
@@ -260,6 +317,71 @@ def test_setup_status_grades_the_mcps_the_page_names(agent_tree, monkeypatch):
     assert status()["mcps"]["google-workspace"] == {"enabled": True, "connected": True, "fix": "none", "reason": ""}
 
 
+def test_setup_status_grades_the_tools_a_page_only_looks_at(agent_tree, monkeypatch):
+    """The ``mcps`` of a ``setup.status`` action are graded beside the
+    needs, a name no install knows answers as not installed, a tool the
+    page never names is never answered, and the callers the method refuses
+    stay refused with nothing of it."""
+    from types import SimpleNamespace as NS
+
+    from services.mcp import mcp_registry
+    from storage.agents import agent_store
+    from storage.identity import credential_store
+    from storage.mcp import mcp_request_store, mcp_store
+    agent_store.create_agent(AGENT, "Kalypso", collaborative=True)
+
+    def mf(name, *, per_user=False, label=""):
+        return NS(name=name, label=label or name, assignment_mode="auto", server_name="",
+                  credentials=NS(type="per_user" if per_user else "none", oauth=None))
+
+    enabled = [mf("schedules-mcp", label="Schedules"), mf("google-workspace", per_user=True, label="Google Workspace")]
+    known = {m.name: m for m in enabled}
+    known["m365-mcp"] = mf("m365-mcp", per_user=True, label="Microsoft 365")
+    monkeypatch.setattr(mcp_registry, "get_agent_mcps", lambda agent, **kw: enabled)
+    monkeypatch.setattr(mcp_registry, "get_agent_mcps_all_placements", lambda agent: enabled)
+    monkeypatch.setattr(mcp_registry, "get_manifest", known.get)
+    monkeypatch.setattr(mcp_registry, "get_manifest_by_config_key", lambda key: None)
+    monkeypatch.setattr(mcp_store, "get_all_mcp_states", lambda: {})
+    monkeypatch.setattr(mcp_request_store, "open_requests_by_pair", lambda: {})
+    monkeypatch.setattr(credential_store, "list_user_accounts", lambda sub, mcp: [])
+    row = _row("home", [
+        {"id": "s", "label": "State", "type": "platform", "method": "setup.status",
+         "mcps": ["schedules-mcp", "google-workspace", "m365-mcp", "nowhere-mcp"]},
+    ], username="alice", owner="alice-sub", requires={"mcps": ["schedules-mcp"]})
+    from api.apps import apps as apps_api
+    apps_api._fire_rate.clear()
+    r = client.post(f"/v1/apps/{row['id']}/catalog/setup.status", json={}).json()
+    assert r["ok"], r
+    m = r["result"]["mcps"]
+    assert list(m) == ["schedules-mcp", "google-workspace", "m365-mcp", "nowhere-mcp"]
+    assert m["schedules-mcp"] == {"enabled": True, "connected": True, "fix": "none", "reason": ""}
+    assert (m["google-workspace"]["enabled"], m["google-workspace"]["fix"]) == (True, "connect")
+    assert m["m365-mcp"]["enabled"] is False and "not enabled for this agent" in m["m365-mcp"]["reason"]
+    assert m["nowhere-mcp"] == {"enabled": False, "connected": True, "fix": "admin",
+                                "reason": "nowhere-mcp is not installed on this OtoDock; ask an admin"}
+    # The card's row: each name with the name a person reads.
+    listed = next(a for a in client.get(f"/v1/apps?agent={AGENT}").json()["apps"] if a["id"] == row["id"])
+    action = listed["actions"][0]
+    assert action["mcps"] == ["schedules-mcp", "google-workspace", "m365-mcp", "nowhere-mcp"]
+    assert action["mcp_labels"] == {"schedules-mcp": "Schedules", "google-workspace": "Google Workspace",
+                                    "m365-mcp": "Microsoft 365", "nowhere-mcp": "nowhere-mcp"}
+    # A page that names no tool learns none.
+    plain = _row("plain", [{"id": "s", "label": "State", "type": "platform", "method": "setup.status"}],
+                 username="alice", owner="alice-sub")
+    apps_api._fire_rate.clear()
+    assert client.post(f"/v1/apps/{plain['id']}/catalog/setup.status", json={}).json()["result"]["mcps"] == {}
+    # A bearer and the app's own identity are refused, as before.
+    _as(UserContext(sub="alice-sub", email="a@test.com", name="a", role="member",
+                    agents=[AGENT], agent_roles={AGENT: "manager"}, is_api_key=True, agent=AGENT))
+    apps_api._fire_rate.clear()
+    r = client.post(f"/v1/apps/{row['id']}/catalog/setup.status", json={})
+    assert not r.json()["ok"] and "person" in r.json()["reason"] and "schedules" not in r.text
+    _as(ALICE)
+    inst = _install(row)
+    r = _call(row["id"], "setup.status", inst.token)
+    assert r.status_code == 403 and "schedules" not in r.text
+
+
 def test_methods_run_as_the_forwarded_viewer_else_as_the_app(agent_tree):
     row = _row("board", ME)
     inst = _install(row)
@@ -304,7 +426,7 @@ def test_methods_run_as_the_forwarded_viewer_else_as_the_app(agent_tree):
     assert _call(unapproved["id"], "viewer.me", unapproved_inst.token).status_code == 409
     assert client.post(f"/v1/apps/{row['id']}/platform/viewer.me", json={}).status_code == 401
     # A write needs a viewer behind the call — except the app telling its
-    # own people (APPS.md "Handlers", 2026-09-18): the launch token alone
+    # own people (2026-09-18): the launch token alone
     # notifies the members of a shared app, never a named person.
     notify = _row("notify", [{"id": "n", "label": "N", "type": "platform", "method": "notifications.create"}])
     ninst = _install(notify)
@@ -379,7 +501,7 @@ def test_files_methods_follow_the_declared_prefixes_on_the_resolved_path(agent_t
     assert not r["ok"] and "outside the app's declared read prefixes" in r["reason"]
     r = _call(mine["id"], "files.read", minst.token, {"path": "workspace/notes/b.md"}).json()
     assert not r["ok"] and "bob's" not in json.dumps(r)
-    # A frame's own call (the cookie principal, the platform route of phase 1) reads too.
+    # A frame's own call (the cookie principal, the platform route) reads too.
     r = client.post(f"/v1/apps/{row['id']}/catalog/files.read", json={"args": {"path": "workspace/notes/a.md"}})
     assert r.status_code == 200 and r.json()["result"]["content"] == "hello"
 
@@ -662,7 +784,7 @@ def test_the_viewers_own_call_reads_a_file_through_the_files_gate(agent_tree, mo
 
 def test_a_placed_agents_session_never_reaches_the_platform_route(agent_tree):
     """A session of an agent the app is placed in reaches the app's exports
-    alone (APPS.md "Agents call apps"): the platform route refuses it,
+    alone: the platform route refuses it,
     directly and relayed by the app's own server, so the home agent's
     declared files never answer another agent's session."""
     from storage.sharing import share_store
@@ -792,7 +914,7 @@ def test_a_release_going_live_refuses_the_call_and_never_waits(agent_tree, monke
     assert all(path.exists() for path in copies)
 
 
-# ── the audience and the per-viewer slice (APPS.md "Platform catalog") ──────
+# ── the audience and the per-viewer slice ──────
 
 AUDIENCE = [{"id": "aud", "label": "Who", "type": "platform", "method": "app.audience"}]
 SLICE = [{"id": "r", "label": "Read", "type": "platform", "method": "viewer.data.read"},
@@ -816,7 +938,7 @@ def _catalog(app_id: str, method: str, args=None):
 
 
 def test_the_audience_method_names_who_uses_the_app(agent_tree):
-    """``app.audience`` (APPS.md "Platform catalog"): the home agent's
+    """``app.audience``: the home agent's
     members, the agents a share placed the app in with their members at the
     capped role, and the people it is shared with; read unattended by the
     app itself (the live instance alone), floored at editor for a person."""
@@ -921,8 +1043,8 @@ def _bob_claim(app_id: str) -> str:
 
 
 def test_the_per_viewer_slice_is_each_viewers_own(agent_tree, monkeypatch):
-    """``viewer.data.read`` / ``viewer.data.write`` (APPS.md "Platform
-    catalog"): a single-file app's page keeps one small document per
+    """``viewer.data.read`` / ``viewer.data.write``:
+    a single-file app's page keeps one small document per
     viewer, written by that viewer alone and read by nobody else; a
     bearer and a folder app are refused, and the files live beside the
     app's data directory, never inside a server's mount."""
@@ -1173,3 +1295,26 @@ def test_every_file_site_of_an_app_hands_the_opener_the_owners_root(agent_tree, 
                              for root in roots), (site, roots)
     # The declared folder was looked at twice: by the pass that made it and by the card's state.
     assert len(handed[("lstat_beneath", made)]) >= 2
+
+
+def test_an_agent_call_the_server_passes_on_for_a_person_with_no_seat_is_refused(agent_tree, monkeypatch):
+    """On a hosted install the app's server passing on an agent's call for a
+    person with no seat on the plan is refused, never run as the app; with
+    an empty sub it still runs as the app."""
+    import asyncio as _aio
+
+    import config
+    from auth import license
+    from storage.pg import get_conn
+    row = _row("seatless", ME)
+    inst = _install(row)
+    sess = live_session_token("s-seatless", AGENT, "alice-sub")
+    relayed = _aio.run(app_proxy._agent_caller(app_proxy.validate_session_token(sess), row)).claim
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET seat_locked_at = '2026-12-01T00:00:00+00:00' WHERE sub = 'alice-sub'")
+        conn.commit()
+    # A self-hosted install reads no lock a row carries: the call runs as before.
+    assert _call(row["id"], "viewer.me", inst.token, viewer=relayed).status_code == 200
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    r = _call(row["id"], "viewer.me", inst.token, viewer=relayed)
+    assert r.status_code == 403 and r.json()["detail"] == license.NO_SEAT_WORK

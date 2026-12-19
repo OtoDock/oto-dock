@@ -1,4 +1,4 @@
-"""services/checks/documents — the check document (CHECKS.md): what is
+"""services/checks/documents — the check document: what is
 accepted, where it lives, how the index follows the files (a hand edit is
 picked up and shown as "file"), the refs, the writes and the deletes.
 
@@ -176,7 +176,7 @@ def test_a_folder_missing_once_keeps_its_row(tree):
 def test_a_script_section_needs_its_file(tree):
     with pytest.raises(d.CheckError) as e:
         d.write_check(AGENT, "", _doc(script={"run": "lint.sh"}), None, updated_by="alice-sub")
-    assert "send its text" in str(e.value)
+    assert "Send its text" in str(e.value)
     with pytest.raises(d.CheckError):
         d.write_check(AGENT, "", _doc(), "echo", updated_by="alice-sub")  # text without a section
 
@@ -226,14 +226,14 @@ def test_a_judge_engine_the_agent_does_not_enable_is_refused(tree):
     from storage.agents import agent_store
     paths = agent_store.get_agent(AGENT).get("execution_path")
     other = "codex-cli" if paths != "codex-cli" else "claude-code-cli"
-    with pytest.raises(d.CheckError, match="not enabled"):
+    with pytest.raises(d.CheckError, match="is not turned on"):
         d.write_check(AGENT, "alice", _doc(name="judged", judge={"rubric": "r", "engine": other}),
                       None, updated_by="alice-sub")
     ok = d.write_check(AGENT, "alice", _doc(name="judged", judge={"rubric": "r", "engine": paths}),
                        None, updated_by="alice-sub")
     assert ok.doc["judge"]["engine"] == paths
     assert d.judge_envelope_problem(AGENT, {"rubric": "r"}) is None
-    assert "not enabled" in d.judge_envelope_problem(AGENT, {"engine": other})
+    assert "is not turned on" in d.judge_envelope_problem(AGENT, {"engine": other})
 
 
 def test_a_judge_model_the_agent_does_not_offer_is_refused(tree, monkeypatch):
@@ -435,7 +435,7 @@ def test_a_link_below_a_linked_agents_folder_is_still_refused(linked_tree, tmp_p
 
 
 # A mandatory check is never switched off by taking its whole checks folder
-# away (CHECKS.md): gone, a file in its place or a link in its place, it comes
+# away: gone, a file in its place or a link in its place, it comes
 # back as a held item, as when only its own folder goes.
 
 
@@ -533,3 +533,87 @@ def test_a_document_that_cannot_be_read_keeps_its_row(tree):
         assert db_checks.get_index(AGENT, "", "tone")["updated_by"] == "alice-sub"
     finally:
         os.chmod(doc, 0o644)
+
+
+OUTSIDE = {"type": "object", "properties": {"id": {"$ref": "https://example.invalid/id.json"}}}
+
+
+def test_a_schema_that_refers_outside_the_check_is_refused(tree, tmp_path):
+    # At a save and at a template's load, one sentence; a reference inside
+    # the document, and a "$ref" key that is an instance's data, are kept.
+    from services.community.community_agent_template_store import (
+        TemplateValidationError,
+        load_template_from_dir,
+    )
+    from tests.mcp.test_community_agent_installer import _write_template
+    for schema in (OUTSIDE, {"$dynamicRef": "other.json#meta"}, {"items": {"$ref": "id.json"}}):
+        with pytest.raises(d.CheckError) as e:
+            d.write_check(AGENT, "", _doc(name="shape", schema=schema), None, updated_by="alice-sub")
+        assert "may only point inside its own file" in str(e.value), schema
+    assert not (tree / "config" / "checks" / "shape").exists()
+    for schema in ({"$defs": {"id": {"type": "string"}}, "properties": {"id": {"$ref": "#/$defs/id"}}},
+                   {"enum": [{"$ref": "https://example.invalid/data.json"}]}):
+        assert not d.write_check(AGENT, "", _doc(name="shape", schema=schema), None,
+                                 updated_by="alice-sub").problems
+    tdir = _write_template(tmp_path / "template", checks={"shape": {"name": "shape", "schema": OUTSIDE}})
+    with pytest.raises(TemplateValidationError, match="may only point inside its own file"):
+        load_template_from_dir(tdir)
+
+
+def test_a_schema_check_asks_for_nothing_outside_its_document(monkeypatch):
+    # A check stored before the save refused such a schema judges with no
+    # request for another document; a reference inside it still resolves.
+    import asyncio
+    import urllib.request
+
+    import referencing.exceptions
+
+    from services.checks.kinds import schema_kind
+    asked: list = []
+
+    def opener(*args, **kwargs):
+        asked.append(args)
+        raise OSError("this test answers no address")
+    monkeypatch.setattr(urllib.request, "urlopen", opener)
+    stored = d.CheckDoc(agent=AGENT, owner="", name="shape", doc={"name": "shape", "schema": OUTSIDE},
+                        folder=None, doc_sha256="")
+    with pytest.raises(referencing.exceptions.Unresolvable):
+        asyncio.run(schema_kind.run(stored, None, {"result": '```json\n{"id": "x"}\n```'}, round_no=1))
+    assert asked == []
+    inside = d.CheckDoc(agent=AGENT, owner="", name="shape", folder=None, doc_sha256="", doc={
+        "name": "shape", "schema": {"$defs": {"id": {"type": "string"}}, "properties": {"id": {"$ref": "#/$defs/id"}}}})
+    run = lambda answer: asyncio.run(schema_kind.run(inside, None, {"result": answer}, round_no=1))
+    assert run('```json\n{"id": "x"}\n```').status == "pass"
+    assert run('```json\n{"id": 1}\n```').status == "fail"
+
+
+@pytest.mark.parametrize("keyword", ["default", "enum", "const", "examples"])
+def test_a_schema_refers_only_to_its_own_document_under_any_property_name(tree, keyword):
+    # A property or a definition may be named like a keyword whose value is
+    # data; its value is still a schema.
+    for schema in ({"type": "object", "properties": {keyword: {"$ref": "https://example.invalid/id.json"}}},
+                   {"$defs": {keyword: {"$ref": "other.json"}}, "properties": {"id": {"$ref": f"#/$defs/{keyword}"}}}):
+        with pytest.raises(d.CheckError) as e:
+            d.write_check(AGENT, "", _doc(name="shape", schema=schema), None, updated_by="alice-sub")
+        assert "may only point inside its own file" in str(e.value), schema
+
+
+def test_what_a_check_runs_reads_in_the_check_cards_sentences(monkeypatch):
+    """One owner: the card that saves a check and every offer of one (the
+    Checks page, the install, update and department dialogs) say what it
+    runs in the same sentences, with no semicolon and no bracket."""
+    from types import SimpleNamespace
+
+    from services.checks import words
+    from services.mcp import mcp_registry
+    monkeypatch.setattr(mcp_registry, "get_manifest",
+                        lambda n: SimpleNamespace(name=n, label="File Tools") if n == "file-tools" else None)
+    doc = {"script": {"run": "lint.sh"}, "handler": {"app": "board", "handler": "judge"},
+           "judge": {"rubric": "r", "mcps": ["file-tools", "crm"]}, "schema": {"type": "object"},
+           "applies": ["chats", "tasks"]}
+    said = words.check_words(words.summary_of(doc))
+    assert said == ("Its script runs in each chat or task it checks, on that chat's files. It has a manager's role at "
+                    "most. It wakes the app \"board\" with the work. Its judge may use File Tools and \"crm\". It checks "
+                    "that the answer has the right form. It applies to chats and tasks only.")
+    assert ";" not in said and "(" not in said
+    assert words.check_words({"sections": ["judge"], "applies": ["chats", "tasks", "delegations"]}) == words.JUDGE_LINE

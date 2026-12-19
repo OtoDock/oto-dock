@@ -225,7 +225,7 @@ def test_init_rejects_over_cap(app_with_router, monkeypatch):
     client = TestClient(app)
     resp = _init(client, 101)
     assert resp.status_code == 413
-    assert "File too large" in resp.json()["detail"]
+    assert "This file is too large" in resp.json()["detail"]
     assert not staging_dir.exists() or list(staging_dir.iterdir()) == []
 
 
@@ -274,7 +274,7 @@ def test_complete_rejects_missing_chunks_and_keeps_staging(app_with_router, monk
     client.put(f"/v1/upload/chunked/{up['upload_id']}/0", content=b"AAAA")
     resp = client.post(f"/v1/upload/chunked/{up['upload_id']}/complete")
     assert resp.status_code == 409
-    assert "1 chunks missing" in resp.json()["detail"]
+    assert "Parts missing: 1." in resp.json()["detail"]
     from api.media import uploads
     assert uploads._staging_paths(up["upload_id"], _user.sub)[0].exists()  # resumable
 
@@ -430,7 +430,7 @@ def test_open_uploads_are_capped_per_user_and_an_idle_pair_is_evicted_first(
     assert _init(client, 10).status_code == 200
     r = _init(client, 10)
     assert r.status_code == 429, r.text
-    assert "UPLOAD_MAX_OPEN" in r.text
+    assert "OTODOCK_UPLOAD_MAX_OPEN" in r.text
     # An interrupted upload (no chunk in the idle window) gives its slot up,
     # and its idle lock goes with it.
     for p in uploads._staging_paths(first, user.sub):
@@ -459,7 +459,7 @@ def test_an_admission_that_evicts_and_still_refuses_releases_the_evicted_lock(
         _age(p, uploads._IDLE_EVICT_S + 60)
     # The idle pair is evicted, and the request is over the cap on its own.
     r = _init(client, 2 * 1024 * 1024)
-    assert r.status_code == 429 and "UPLOAD_STAGING_USER_MB" in r.text
+    assert r.status_code == 429 and "OTODOCK_UPLOAD_STAGING_USER_MB" in r.text
     assert not any(p.exists() for p in uploads._staging_paths(idle, user.sub))
     assert idle not in uploads._chunk_locks
 
@@ -549,9 +549,27 @@ def test_staged_bytes_are_capped_per_user_by_real_occupancy(app_with_router, mon
     for i in range(1, 8):
         assert client.put(f"/v1/upload/chunked/{big}/{i}", content=b"A" * chunk).status_code == 200
     r = _init(client, 16 * mb // 10)
-    assert r.status_code == 429 and "UPLOAD_STAGING_USER_MB" in r.text
+    assert r.status_code == 429 and "OTODOCK_UPLOAD_STAGING_USER_MB" in r.text
     assert _init(client, 100 * 1024).status_code == 200
     assert _init(client, 3 * mb).status_code == 429
+
+
+def test_each_piece_asks_the_persons_staging_bound(app_with_router, monkeypatch):
+    """Uploads opened while nothing is staged each fit the bound at their
+    open; each new piece asks it again, so the person never holds more than
+    the bound. A piece sent again holds nothing new."""
+    import config
+    app, _agents, _staging, _user = app_with_router
+    mb = 1024 * 1024
+    monkeypatch.setattr(config, "UPLOAD_CHUNK_BYTES", mb, raising=False)
+    monkeypatch.setattr(config, "UPLOAD_STAGING_USER_MB", 2)
+    monkeypatch.setattr(config, "UPLOAD_MAX_OPEN", 0)
+    client = TestClient(app)
+    ids = [_init(client, mb).json()["upload_id"] for _ in range(4)]
+    answers = [client.put(f"/v1/upload/chunked/{i}/0", content=b"A" * mb) for i in ids]
+    assert [r.status_code for r in answers] == [200, 200, 429, 429]
+    assert "OTODOCK_UPLOAD_STAGING_USER_MB" in answers[2].text
+    assert client.put(f"/v1/upload/chunked/{ids[0]}/0", content=b"A" * mb).status_code == 200
 
 
 def test_the_global_open_cap_answers_503(app_with_router, monkeypatch):
@@ -772,8 +790,8 @@ def test_complete_schedules_push_with_transfer_id(app_with_router, monkeypatch):
 def test_complete_survives_cross_device_staging(app_with_router, monkeypatch):
     """Docker layout: the agents dir is a named volume while the staging dir
     lives in the container overlay — ``os.replace`` raises EXDEV. Finalize
-    must copy into a same-directory temp file and rename atomically (found
-    live 2026-09-02: every chunked finalize 500'd on the internal install)."""
+    must copy into a same-directory temp file and rename atomically (else
+    every chunked finalize answers 500 there)."""
     import errno
     import os
 

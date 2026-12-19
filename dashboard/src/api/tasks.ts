@@ -3,6 +3,7 @@ import { apiFetch } from './auth'
 import { apiOk } from '../lib/http/apiJson'
 import { AUTO_REVIEW_MODE, DONT_ASK_MODE } from '../lib/engines/modes'
 import type { AgentRole } from '../lib/permissions'
+import { detailSentence } from '../lib/http/serverSentence'
 
 /** A task's permission mode: Don't Ask (every tool runs) or Auto (the
  *  engine's own reviewer checks what needs approval). */
@@ -143,8 +144,8 @@ export const useSchedules = () =>
 export async function readError(res: Response): Promise<string> {
   const text = await res.text()
   try {
-    const d = JSON.parse(text)
-    if (typeof d?.detail === 'string') return d.detail
+    const said = detailSentence(JSON.parse(text)?.detail)
+    if (said) return said
   } catch {
     // not JSON
   }

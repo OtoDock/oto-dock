@@ -166,16 +166,28 @@ def test_parse_ref_rejects_names_and_out_of_grid():
     assert parse_ref("Sheet1!A1:Sheet1!B2").parts[1].row == 2
 
 
-def test_unparseable_formula_is_reported(tmp_path):
+def test_unparseable_formula_is_reported_and_a_dde_link_left_alone(tmp_path):
     f = tmp_path / "dde.xlsx"
     wb = openpyxl.Workbook()
     wb.active["A1"] = "=cmd|'/c calc'!A0"
     wb.active["A2"] = "=B5"
+    wb.active["A3"] = '=B7&"unclosed'
     wb.save(f)
     msg = _write(f, [{"op": "insert_rows", "row": 1}])
-    assert "could not be parsed" in msg
+    # The DDE link names another program's data: nothing of it to shift, nothing to report.
+    assert "Sheet!A4: these formulas could not be parsed" in msg and "Sheet!A2, Sheet!A4" not in msg, msg
     ws = openpyxl.load_workbook(f).active
-    assert ws["A3"].value == "=B6"
+    assert ws["A2"].value == "=cmd|'/c calc'!A0" and ws["A3"].value == "=B6" and ws["A4"].value == '=B7&"unclosed'
+
+
+@pytest.mark.parametrize("text, link", [
+    ("=cmd|'/c calc'!A0", True), ("='Excel'|'C:\\[b.xlsx]S'!R1C1", True), ("=A1+cmd|x!A0", False),
+    ("=B5", False), ('="a|b!c"', False),
+])
+def test_a_formula_that_is_one_dde_link_is_told_apart(text, link):
+    from formats.xlsx.formulas import is_dde_link
+
+    assert is_dde_link(text) is link
 
 
 # ---------------------------------------------------------------------------
@@ -404,14 +416,14 @@ def test_sparse_insert_never_builds_the_used_rectangle(tmp_path):
         return out
 
     xlsx_refshift_apply = spy
-    import excel
+    from formats.xlsx import sheet_structure
 
-    orig = excel.apply_edit
-    excel.apply_edit = xlsx_refshift_apply
+    orig = sheet_structure.apply_edit
+    sheet_structure.apply_edit = xlsx_refshift_apply
     try:
         _core(f, [{"op": "insert_rows", "row": 1}], tmp_path)
     finally:
-        excel.apply_edit = orig
+        sheet_structure.apply_edit = orig
     assert seen["cells"] == 2
     assert openpyxl.load_workbook(f).active["Z100001"].value == 2
 
@@ -445,8 +457,8 @@ def test_shift_budget_twenty_thousand_formulas(tmp_path):
     wb.save(f)
 
     started = time.monotonic()
-    import excel
     import formats.xlsx.refshift as xlsx_refshift
+    from formats.xlsx import sheet_structure
 
     timings = {}
     real = xlsx_refshift.apply_edit
@@ -457,12 +469,12 @@ def test_shift_budget_twenty_thousand_formulas(tmp_path):
         timings["shift"] = time.monotonic() - t0
         return out
 
-    orig = excel.apply_edit
-    excel.apply_edit = timed
+    orig = sheet_structure.apply_edit
+    sheet_structure.apply_edit = timed
     try:
         _core(f, [{"op": "insert_rows", "row": 1}], tmp_path)
     finally:
-        excel.apply_edit = orig
+        sheet_structure.apply_edit = orig
     assert timings["shift"] < 4.0, timings
     assert time.monotonic() - started < 60
     assert openpyxl.load_workbook(f).active["B20001"].value == "=A20001*2+SUM($A$2:A20001)"

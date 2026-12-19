@@ -1,5 +1,4 @@
-"""Template updates for installed community agents (COMMUNITY-AGENTS-
-REGISTRY.md "Updates").
+"""Template updates for installed community agents.
 
 An installed agent remembers the template version it came from and the
 as-installed hashes of every piece (``community_template_data.baseline``).
@@ -27,31 +26,36 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Container
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import httpx
 from fastapi import HTTPException
 
 import config
 from auth import roles
-from core import agent_folder, layout
-from services.apps import app_deploy
-from services.community import template_sig
+from core import agent_folder, background, layout
+from services.community import community_checks, community_persona, template_sig
+from services.community.catalog_apps import (
+    _installed_runs_server as _installed_runs_server,
+    _pause_stale_triggers as _pause_stale_triggers,
+    _plan_copy_triggers as _plan_copy_triggers,
+    _tree_unchanged as _tree_unchanged,
+)
 from services.community.community_agent_template_store import (
-    AppItem,
     CommunityAgentTemplate,
     TemplateValidationError,
+    app_item_to_dict,
     load_template_from_dict,
-    load_template_from_dir,
     substitute_template_vars,
     template_to_persistable_dict,
 )
 from services.infra import safe_fs
 from services.infra.path_confinement import PathOutsideRoot, normalize_rel_path
 from services.scheduler import task_fields
-from storage.agents import agent_store
+from storage.agents import agent_store, db_personas
 from storage.pg import run_db
 
 logger = logging.getLogger("otodock.community-agent-updater")
@@ -67,6 +71,12 @@ BESIDE_DIR = "community"   # config/community/<version>/… holds the kept piece
 # starts with a digit, so it never names user-apps/ or dashboards/ there).
 _VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+_-]{0,63}$")
 REMOVED = "removed locally"   # the kept reason of a piece the manager deleted after the install
+#: The kept reasons that mean a person changed the piece; the others (no
+#: record of the installed version, not a plain file, an app name in use, a
+#: refusal) are not updated for a reason of their own.
+CHANGED_REASONS = frozenset({"edited locally", "edited, its card offers a merge",
+                             "it stopped following the catalog"})
+SKILL_NOT_MOVED = "The skill {label} was not updated. An admin can update it on the MCP Servers page."
 
 
 # ── detection ───────────────────────────────────────────────────────────────
@@ -121,9 +131,10 @@ def status(agent_slug: str) -> dict:
 
 
 async def _fetch_new(agent_row: dict) -> tuple[CommunityAgentTemplate, Path, dict]:
-    """The catalog's current version of the agent's template, loaded, with
-    its registry entry. Refuses a local template, a catalog version that is
-    not newer, and a version this platform cannot run."""
+    """The catalog's current version of the agent's template, loaded, the
+    folder the caller removes and its registry entry. Refuses a local
+    template, a catalog version that is not newer, and a version this
+    platform cannot run."""
     from services.community import community_agents_catalog, community_catalog
     provenance = str(agent_row.get("community_template") or "")
     if not provenance:
@@ -144,86 +155,31 @@ async def _fetch_new(agent_row: dict) -> tuple[CommunityAgentTemplate, Path, dic
     if not found["update_available"]:
         raise HTTPException(409, f"already at {found['installed_version'] or 'the catalog version'}")
     community_catalog.require_platform_compat(provenance, entry.get("platform_min_version"))
-    extracted = await community_agents_catalog.fetch_and_extract_template(provenance)
+    folder: Path | None = None
     try:
-        template = await asyncio.to_thread(load_template_from_dir, extracted)
+        template, folder = await community_agents_catalog.fetch_template(provenance)
         if not _VERSION_RE.match(template.version):
             raise TemplateValidationError(f"version {template.version!r} is not a release number")
     except TemplateValidationError as exc:
-        shutil.rmtree(extracted.parent, ignore_errors=True)
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
         raise HTTPException(400, detail={
             "error": "invalid_template", "message": f"Invalid catalog template: {exc}",
             "problems": exc.problems}) from exc
-    return template, extracted, entry
-
-
-def consent_lines(agent: str, template: CommunityAgentTemplate, old: CommunityAgentTemplate | None) -> dict:
-    """The apps and checks of the new version the presser consents to, in
-    the install dialog's shape, each marked new or changed against the
-    installed version (an unchanged one needs no new consent), and an app
-    marked ``adds_server`` when it has a server the installed version does
-    not run (``_installed_runs_server``)."""
-    from services.apps import app_sandbox
-    from services.community import template_app_seeder
-    old_apps = {a.slug: a for a in (old.apps if old else [])}
-    old_checks = {c.name: c for c in (old.checks if old else [])}
-    apps = []
-    for a in template.apps:
-        assert a.dir is not None
-        doc = json.loads((a.dir / template_sig.MANIFEST_DOC).read_text(encoding="utf-8"))
-        bp = a.blueprint or None
-        has_server = bool(app_sandbox.server_entry(a.dir))
-        row = template_app_seeder.preview_shape(doc, a.visibility, bp, has_server=has_server)
-        row["slug"] = a.slug
-        prev = old_apps.get(a.slug)
-        apps.append({
-            "slug": a.slug, "title": a.title or a.slug, "visibility": a.visibility, "sig": a.sig,
-            "owner_approval": a.owner_approval, "row": row,
-            "adds_server": has_server and not _installed_runs_server(agent, a),
-            "blueprint_tasks": [{"slug": str(t.get("slug") or ""), "description": str(t.get("description") or ""),
-                                 "prompt": str(t.get("prompt") or "")}
-                                for t in (bp or {}).get("tasks") or [] if isinstance(t, dict)],
-            "blueprint_triggers": [{"slug": str(t.get("slug") or ""), "handler": str(t.get("handler") or ""),
-                                    "description": str(t.get("description") or "")}
-                                   for t in (bp or {}).get("triggers") or [] if isinstance(t, dict)],
-            "change": "new" if prev is None else ("changed" if prev.sig != a.sig else "same"),
-        })
-    checks = []
-    for c in template.checks:
-        prev_check = old_checks.get(c.name)
-        entry = {"name": c.name, "description": str(c.doc.get("description") or ""),
-                 "sections": [s for s in ("schema", "script", "handler", "judge") if c.doc.get(s)],
-                 "applies": list(c.doc.get("applies") or []), "script": c.script_name or "",
-                 "handler_app": str((c.doc.get("handler") or {}).get("app") or "")
-                 if isinstance(c.doc.get("handler"), dict) else ""}
-        checks.append({
-            "name": c.name, "description": entry["description"], "mandatory": c.mandatory,
-            "applies": entry["applies"], "script": entry["script"], "sig": c.sig,
-            "words": template_app_seeder.check_words(entry),
-            "change": "new" if prev_check is None else ("changed" if prev_check.sig != c.sig else "same"),
-        })
-    return {"apps": apps, "checks": checks}
-
-
-def _installed_runs_server(agent: str, item: AppItem) -> bool:
-    """Whether the installed version of a template app has a server: the
-    agent's shared app of that name by its live release, else a per-user
-    app's stored copy (the seed of the installed version). What cannot be
-    read counts as none, so the dialog then says the new version adds one.
-    A shared app of the same name that runs a server hides the line, and its
-    consent then never covers a server added to a live copy."""
-    from services.apps import app_sandbox, releases
-    from services.community import template_app_seeder
-    from storage import database as task_store
-    row = task_store.get_app_by_slug(agent, "", item.slug)
-    if row and releases.live_runs_server(row):
-        return True
-    source = template_app_seeder.seed_source_dir(agent, item.slug)
-    return bool(template_app_seeder.unlinked(source, config.get_agent_dir(agent))
-                and app_sandbox.server_entry(source))
+    return template, folder, entry
 
 
 # ── the layers ──────────────────────────────────────────────────────────────
+
+
+class UpdateFailed(RuntimeError):
+    """An update that stopped before its version moved: the agent stays on
+    its old version, and ``report`` holds what its layers had already
+    changed (a retry resumes against the pieces' own hashes)."""
+
+    def __init__(self, cause: BaseException, report: dict) -> None:
+        super().__init__(str(cause))
+        self.report = report
 
 
 @dataclasses.dataclass
@@ -244,6 +200,19 @@ class _Run:
         "replaced": [], "added": [], "kept": [], "unchanged": 0,
         "pending_apps": [], "offered_checks": [], "members": {}, "mcps": {}, "ignored_fields": [],
         "task_pins_dropped": []})
+    # The new version's record of each app, as ``_apply_now`` writes it once
+    # the layers ran (``catalog_apps``): the seeds of this run are cut from it.
+    app_records: dict[str, dict] = dataclasses.field(default_factory=dict)
+    # The persona (``community_persona.layer``): the community texts the
+    # update's last write adds (version, text, why, expected hash), and for
+    # the move of a persona still one part, the hash of the ``agent.md`` it
+    # read and the managers' part written after that write.
+    persona_rows: list[tuple[str, str, str, str | None]] = dataclasses.field(default_factory=list)
+    persona_finish: tuple[str, str] | None = None
+    # The weekly update: the same update run by nobody, with rules of its own
+    # where a person would have answered (``_layer_apps``,
+    # ``community_checks.layer``, ``_layer_mcps``).
+    weekly: bool = False
 
     @property
     def beside(self) -> Path:
@@ -267,20 +236,12 @@ class _Run:
         reseed route exists for a recovery)."""
         self.report["kept"].append({"what": what, "reason": REMOVED, "path": "", "new_path": ""})
 
-    def kept(self, what: str, reason: str, path: str, new_rel: str, new_text: str | None = None,
-             new_tree: Path | None = None) -> None:
-        """A locally changed piece stays; the new version lands beside it
-        (a file's text, or an app folder's tree) for "Take the new version"."""
-        if self.apply:
-            from services.apps import releases
+    def kept(self, what: str, reason: str, path: str, new_rel: str, new_text: str | None = None) -> None:
+        """A locally changed piece stays; the new version's text lands beside
+        it for "Update this file"."""
+        if self.apply and new_text is not None:
             from services.community.template_app_seeder import guard
-            dest = guard(self.agent_dir, self.beside / new_rel)
-            if new_text is not None:
-                _write(dest, new_text)
-            elif new_tree is not None:
-                root, rel = agent_folder.beneath_agent(dest)
-                safe_fs.rmtree_beneath(root, rel, missing_ok=True)
-                safe_fs.copytree_beneath(*releases.tree_root(new_tree), root, rel, symlinks="skip")
+            _write(guard(self.agent_dir, self.beside / new_rel), new_text)
         self.report["kept"].append({
             "what": what, "reason": reason, "path": path,
             "new_path": f"config/{BESIDE_DIR}/{self.new.version}/{new_rel}",
@@ -314,7 +275,7 @@ def _write(path: Path, text: str) -> None:
 
 
 def _file_layer(run: _Run, what: str, path: Path, rel: str, new_text: str, base_sha: str | None,
-                new_rel: str, *, add_when_missing: bool, commit: bool = False) -> None:
+                new_rel: str, *, add_when_missing: bool) -> None:
     """The rule every file piece follows: missing → added (or left alone),
     equal to the new → unchanged, equal to the baseline → replaced,
     anything else → kept with the new version beside."""
@@ -329,7 +290,7 @@ def _file_layer(run: _Run, what: str, path: Path, rel: str, new_text: str, base_
             return
         if run.apply:
             _write(guard(run.agent_dir, path), new_text)
-            _push(run, path, commit=commit)
+            _push(run, path)
         run.added(what)
         return
     if local == new_text:
@@ -338,31 +299,20 @@ def _file_layer(run: _Run, what: str, path: Path, rel: str, new_text: str, base_
     if base_sha and _sha(local) == base_sha:
         if run.apply:
             _write(guard(run.agent_dir, path), new_text)
-            _push(run, path, commit=commit)
+            _push(run, path)
         run.replaced(what)
         return
     run.kept(what, "edited locally" if base_sha else "no record of the installed version",
              rel, new_rel, new_text=new_text)
 
 
-def _push(run: _Run, path: Path, *, commit: bool) -> None:
-    """A config write reaches the satellites like any other, and the persona
-    is committed so the admin revert route can undo it."""
-    from services.infra import file_bookkeeping, git_writer
+def _push(run: _Run, path: Path) -> None:
+    """A config write reaches the satellites like any other."""
+    from services.infra import file_bookkeeping
     rel = path.relative_to(run.agent_dir).as_posix()
-    if commit:
-        with contextlib.suppress(Exception):
-            git_writer.commit_paths(run.agent_dir / layout.CONFIG, [path],
-                                    f"template update: {rel} to {run.new.version}")
     if run.loop is not None and not run.loop.is_closed():
         asyncio.run_coroutine_threadsafe(
             file_bookkeeping.push_file_write(run.agent, rel, path, writer=None), run.loop)
-
-
-def _layer_persona(run: _Run) -> None:
-    _file_layer(run, "the persona (config/agent.md)", run.agent_dir / layout.CONFIG / "agent.md",
-                "config/agent.md", run.new.prompt_md, run.baseline.get("persona"), "agent.md",
-                add_when_missing=True, commit=True)
 
 
 def _layer_description(run: _Run) -> None:
@@ -448,7 +398,7 @@ def _layer_user_setup(run: _Run) -> None:
         if (base and _sha(text) == base) or (follows and text == old_text):
             if run.apply:
                 _write(copy, new_text)
-                _push(run, copy, commit=False)
+                _push(run, copy)
             replaced += 1
         else:
             kept += 1
@@ -486,6 +436,8 @@ def _layer_items(run: _Run) -> None:
                 if r:
                     rows.append(r)
         if not rows:
+            if not _reaches_anyone(item, members):
+                continue
             if item.slug in old_tasks:
                 run.removed(what)
                 continue
@@ -515,6 +467,8 @@ def _layer_items(run: _Run) -> None:
                 if r:
                     rows.append(r)
         if not rows:
+            if not _reaches_anyone(trig, members):
+                continue
             if trig.slug in old_trigs:
                 run.removed(what)
                 continue
@@ -529,20 +483,14 @@ def _layer_items(run: _Run) -> None:
             continue
         _merge_trigger_rows(run, trig, old_trigs.get(trig.slug), rows, what)
 
-    def _notif_fields(item) -> dict:
-        return {
-            "title": item.title, "body": item.body,
-            "schedule": item.cron if item.schedule_kind == "cron" else None,
-            "interval_seconds": item.interval_seconds if item.schedule_kind == "interval" else None,
-            "run_at": item.run_at if item.schedule_kind == "run_at" else None,
-        }
-
     for notif in run.new.notifications:
         what = f"the notification '{notif.slug}'"
         ids = ([f"notif-{tslug}-{notif.slug}-{run.agent}"] if notif.scope == "agent"
                else [f"notif-{tslug}-{notif.slug}-{run.agent}-{m['sub']}" for m in members])
         rows = [r for r in (notification_store.get_notification(i) for i in ids) if r]
         if not rows:
+            if not _reaches_anyone(notif, members):
+                continue
             if notif.slug in old_notifs:
                 run.removed(what)
                 continue
@@ -556,13 +504,13 @@ def _layer_items(run: _Run) -> None:
             run.added(what)
             continue
         prev_notif = old_notifs.get(notif.slug)
-        want = _notif_fields(notif)
+        want = notif_fields(notif)
         for r in rows:
             def _eq(fields: dict, r: dict = r) -> bool:
                 return all(str(r.get(k) or "") == str(v or "") for k, v in fields.items())
             if _eq(want):
                 run.same()
-            elif prev_notif is not None and _eq(_notif_fields(prev_notif)):
+            elif prev_notif is not None and _eq(notif_fields(prev_notif)):
                 if run.apply:
                     notification_store.update_notification(r["id"], dict(
                         want, notification_type="recurring" if (want["schedule"] or want["interval_seconds"])
@@ -573,7 +521,35 @@ def _layer_items(run: _Run) -> None:
                 run.report["kept"].append({"what": what, "reason": "edited locally", "path": "", "new_path": ""})
 
 
-def _task_groups(item) -> tuple[dict, ...]:
+def _reaches_anyone(item, members: list[dict]) -> bool:
+    """Whether a template item is seeded for someone: an agent's own, or a
+    member's when it is created for new users and their role takes it (the
+    seeders' own filters). One that reaches nobody is never named as added
+    or removed."""
+    from core.session.visibility import SCOPE_AGENT
+    if item.scope == SCOPE_AGENT:
+        return True
+    return bool(item.auto_create_for_new_users) and any(
+        not item.roles or m["agent_role"] in item.roles for m in members)
+
+
+def notif_fields(item) -> dict:
+    """A template notification's fields an update moves: title, body, schedule."""
+    return {
+        "title": item.title, "body": item.body,
+        "schedule": item.cron if item.schedule_kind == "cron" else None,
+        "interval_seconds": item.interval_seconds if item.schedule_kind == "interval" else None,
+        "run_at": item.run_at if item.schedule_kind == "run_at" else None,
+    }
+
+
+def trigger_fields(item) -> dict:
+    """A template trigger's fields an update moves onto its paired task
+    rows: the prompt and the name."""
+    return {"prompt": item.prompt, "name": f"[trigger] {item.description or item.slug}"}
+
+
+def task_groups(item) -> tuple[dict, ...]:
     """A template task's row fields in the groups an update judges apart:
     the text and the clock, the model and the engine, the notification
     mode, the permission mode, the timeout."""
@@ -601,8 +577,7 @@ def _merge_trigger_rows(run: _Run, trig, prev_trig, rows: list[dict], what: str)
         kept = False
         if str(r.get("prompt") or "") != trig.prompt:
             if prev_trig is not None and str(r.get("prompt") or "") == prev_trig.prompt:
-                changes.update({"prompt": trig.prompt,
-                                "name": f"[trigger] {trig.description or trig.slug}"})
+                changes.update(trigger_fields(trig))
             else:
                 kept = True
         aud_changes, aud_kept = _audience_change(r, trig, prev_trig)
@@ -664,8 +639,8 @@ def _merge_task_row(run: _Run, row: dict, item, prev, what: str) -> None:
     from storage.automation import db_tasks
     changes: dict = {}
     kept = False
-    new_groups = _task_groups(item)
-    old_groups = _task_groups(prev) if prev is not None else (None,) * len(new_groups)
+    new_groups = task_groups(item)
+    old_groups = task_groups(prev) if prev is not None else (None,) * len(new_groups)
     for new, old in zip(new_groups, old_groups, strict=True):
         if _row_holds(row, new):
             continue
@@ -687,11 +662,17 @@ def _merge_task_row(run: _Run, row: dict, item, prev, what: str) -> None:
         if run.apply:
             db_tasks.update_dynamic_task(row["id"], changes)
             inst.schedule_task_row(row["id"])
-        run.replaced(what if item.scope == "agent" else f"{what} of {row.get('created_by') or 'a member'}")
+        run.replaced(what if item.scope == "agent" else f"{what} of {_member_name(row.get('created_by'))}")
     if kept:
         run.report["kept"].append({"what": what, "reason": "edited locally", "path": "", "new_path": ""})
     if not changes and not kept:
         run.same()
+
+
+def _member_name(sub: str | None) -> str:
+    """A member as a person reads them: their name, never their id."""
+    from storage import database as task_store
+    return (task_store.get_username_by_sub(sub) if sub else "") or "a member"
 
 
 def _piece_kind(path: Path) -> str:
@@ -724,7 +705,7 @@ def _layer_dashboards(run: _Run) -> None:
     base = run.baseline.get("dashboards") or {}
     old_dash = {d.slug for d in (run.old.dashboards if run.old else [])}
     src_dir = run.agent_dir / layout.CONFIG / BESIDE_DIR / "dashboards"
-    # "Take the new version" replaces the presser's own copy: another
+    # "Update this file" replaces the presser's own copy: another
     # member's kept copy is listed without it.
     presser = task_store.get_username_by_sub(run.by_sub) or ""
     for d in run.new.dashboards:
@@ -767,7 +748,7 @@ def _layer_dashboards(run: _Run) -> None:
                     if not _write_dashboard(path, html):
                         run.kept(what, "not a plain file", rel, f"dashboards/{d.slug}.html", new_text=html)
                         continue
-                    _push(run, path, commit=False)
+                    _push(run, path)
                 run.replaced(what)
             else:
                 run.kept(what, "edited locally" if base.get(d.slug) else "no record of the installed version",
@@ -776,287 +757,50 @@ def _layer_dashboards(run: _Run) -> None:
                     run.report["kept"][-1]["new_path"] = ""
 
 
-def _tree_unchanged(folder: Path, old: AppItem | None, template_doc: dict) -> bool:
-    """D6: the working tree minus app.json still hashes to the installed
-    version's tree, and the manifest still reads as the template's (an app
-    with fire_task buttons is compared without their targets, which the
-    seed rewrote; a record from before that baseline, on its tree alone).
-    Every file is read without following a link: a file turned into one
-    after the walk makes the tree an edited one. Blocking: a worker-thread
-    call."""
-    from services.apps import releases
-    if old is None:
-        return False
-    try:
-        tree = template_sig.tree_sha(folder, [rel for rel, _path in releases.walk_tree(folder)])
-    except (releases.ReleaseInvalid, OSError):
-        return False
-    if tree != old.tree_sha:
-        return False
-    try:
-        local_doc = json.loads(template_sig.read_file(folder, template_sig.MANIFEST_DOC).decode("utf-8"))
-    except (OSError, ValueError):
-        local_doc = None
-    fires = [a for a in ((local_doc or template_doc).get("actions") or [])
-             if isinstance(a, dict) and a.get("type") == "fire_task"]
-    if fires:
-        if not old.app_json_masked_sha:
-            return True
-        return local_doc is not None and template_sig.sha256_text(
-            template_sig.canonical(template_sig.targets_masked(local_doc))) == old.app_json_masked_sha
-    if local_doc is None:
-        return False
-    return template_sig.sha256_text(template_sig.canonical(local_doc)) == old.app_json_sha
-
-
-def _plan_copy_triggers(run: _Run, item: AppItem, old: AppItem | None, owner_sub: str | None,
-                        seen: set[str]) -> list[dict]:
-    """Which of the new blueprint's triggers the re-import seeds for one
-    copy (APPS.md "Blueprints and templates"): one with a row is passed
-    (the seed re-points a stale handler and leaves the rest); one the
-    installed version knew and the member deleted is left out — removed
-    locally; one new to the record is added. Reported once per trigger,
-    not per copy."""
-    from storage.automation import trigger_store
-    old_slugs = {str(t.get("slug") or "") for t in (old.blueprint.get("triggers") or [])} if old else set()
-    out: list[dict] = []
-    for t in item.blueprint.get("triggers") or []:
-        if not isinstance(t, dict):
-            continue
-        slug = str(t.get("slug") or "")
-        what = f"the trigger '{slug}' of the app '{item.slug}'"
-        existing = trigger_store.find_template_trigger(
-            run.agent, f"{item.slug}__{slug}", owner_sub if item.visibility == "user" else None)
-        if existing is not None:
-            out.append(t)
-            continue
-        if slug in old_slugs:
-            if what not in seen:
-                seen.add(what)
-                run.removed(what)
-            continue
-        out.append(t)
-        if what not in seen:
-            seen.add(what)
-            run.added(what)
-    return out
-
-
-def _pause_stale_triggers(run: _Run, item: AppItem, app_id: str, doc: dict) -> None:
-    """After a copy took the new version: a seeded trigger whose handler
-    the new manifest no longer declares is paused with the reason (an
-    update never deletes); the report's notes say so."""
-    from services.apps import manifest as _mf
-    from storage.automation import trigger_store
-    names = set(_mf.parse_handlers({"handlers": json.dumps(doc.get("handlers") or {})}).get("on_trigger") or [])
-    for t in trigger_store.list_triggers_for_app(app_id):
-        if not t.get("community_template") or not t.get("enabled") or (t.get("handler") or "") in names:
-            continue
-        trigger_store.set_trigger_enabled(t["id"], False)
-        trigger_store.set_last_error(t["id"], f"the app's new version has no handler '{t.get('handler')}'")
-        # Named as the blueprint names it (the report's other lines do), not
-        # by the row's ``<app>-<slug>``.
-        bslug = str(t.get("community_template_item_slug") or "").split("__", 1)[-1] or str(t.get("slug") or "")
-        note = f"the trigger '{bslug}' of the app '{item.slug}' is paused: the new version has no handler '{t.get('handler')}'"
-        notes = run.report.setdefault("notes", [])
-        if note not in notes:
-            notes.append(note)
-
-
 async def _layer_apps(run: _Run, new_data: dict) -> None:
-    """Shared apps and every member's copy: an unchanged tree takes a new
-    release through the cold path (approved when the presser's consent
-    covers it, else pending on the card) with the blueprint's triggers
-    seeded at it (``_plan_copy_triggers``); an edited one keeps its release
-    and gets the new tree beside it; a member without a copy gets one."""
-    from services.apps import app_blueprints
-    from services.community import template_app_seeder as seeder
-    from storage import database as task_store
+    """Every app of the new version through the one update of a catalog
+    app's copies (``catalog_apps.update_copies``): an untouched copy takes
+    the new version, an edited one is never overwritten and its card offers
+    the merge, a member without a copy gets one."""
+    from services.community import catalog_apps
     old_apps = {a.slug: a for a in (run.old.apps if run.old else [])}
+    old_version = str(run.old_data.get("version") or "")
     members = _members(run.agent)
     trig_seen: set[str] = set()
     for item in run.new.apps:
-        assert item.dir is not None
-        doc = json.loads((item.dir / template_sig.MANIFEST_DOC).read_text(encoding="utf-8"))
-        ref = seeder.template_ref(run.new.slug, item.slug)
-        folder_rel = "apps" if item.visibility != "user" else "user-apps"
-        if item.visibility == "user" and run.apply:
-            await asyncio.to_thread(seeder.write_seed_source, run.agent, item)
-        copies: list[tuple[str, str | None]] = []
-        if item.visibility != "user":
-            copies.append(("", None))
-        else:
-            rows = await asyncio.to_thread(task_store.list_rows_by_template_ref, run.agent, ref)
-            seen = set()
-            for r in rows:
-                if r.get("template_state") in ("opted_out", "removed"):
-                    continue
-                copies.append((r.get("username") or "", r.get("owner_sub")))
-                seen.add(r.get("owner_sub"))
-            for m in members:
-                if m["sub"] in seen or item not in seeder.user_items(run.new, m["agent_role"]):
-                    continue
-                who = await asyncio.to_thread(task_store.get_username_by_sub, m["sub"]) or m["sub"]
-                if run.apply:
-                    st, _detail = await seeder.seed_user_copy(run.agent, m["sub"], item.slug, data=new_data)
-                    if st == "pending":
-                        run.report["pending_apps"].append(f"{item.slug} ({who})")
-                    if st not in ("seeded", "pending"):
-                        continue
-                run.added(f"the app '{item.slug}' for {who}")
-        for username, owner_sub in copies:
-            what = f"the app '{item.slug}'" + (f" of {username}" if username else "")
-            folder = (run.agent_dir / layout.scope_workspace(username)
-                      / "apps" / item.slug)
-            row = await asyncio.to_thread(task_store.get_app_by_slug, run.agent, username, item.slug)
-            if row is None and not folder.is_dir():
-                if item.visibility != "user":
-                    if item.slug in old_apps:
-                        run.removed(what)
-                        continue
-                    if run.apply:
-                        out = await seeder.seed_shared(run.agent, dataclasses.replace(run.new, apps=[item]), new_data)
-                        run.report["pending_apps"].extend(p["slug"] for p in out.get("pending", []))
-                    run.added(what)
-                continue
-            if row is not None and not row.get("template_ref"):
-                run.report["kept"].append({"what": what, "reason": "own app", "path": "", "new_path": ""})
-                continue
-            if row is not None and row.get("hidden"):
-                # The dashboard's X parked it; a release would unhide it.
-                run.report["kept"].append({"what": what, "reason": "hidden by its owner", "path": "", "new_path": ""})
-                continue
-            prev_item = old_apps.get(item.slug)
-            if (prev_item is None or prev_item.sig != item.sig) \
-                    and await asyncio.to_thread(_tree_unchanged, folder, item, doc):
-                # A retry after an update that failed later on: this copy
-                # took the new version already (the record still names the
-                # old one), so it is neither edited nor to be taken again.
-                run.same()
-                continue
-            if await asyncio.to_thread(_tree_unchanged, folder, old_apps.get(item.slug), doc):
-                prev = old_apps.get(item.slug)
-                if prev is not None and prev.sig == item.sig:
-                    run.same()
-                    continue
-                trig_items = await asyncio.to_thread(
-                    _plan_copy_triggers, run, item, prev, owner_sub, trig_seen)
-                if run.apply:
-                    entry = seeder.consent_entry(new_data, "apps", item.slug)
-                    by, why = await run_db(seeder.admits, item, entry, run.agent, username, owner_sub)
-                    try:
-                        res = await app_blueprints.import_folder(
-                            run.agent, username, owner_sub, item.slug, item.dir,
-                            template_slug=run.new.slug, tasks=list(item.blueprint.get("tasks") or []),
-                            cold=True, approve_as=by, **seeder.consent_reach(item, entry, row), template_ref=ref,
-                            triggers=trig_items,
-                            origin=(run.new.slug, run.new.version))
-                    except Exception as e:  # noqa: BLE001  # an app's deploy spans the store and the pipeline, it is reported kept
-                        run.report["kept"].append({"what": what, "reason": f"the new version failed to deploy: {e}",
-                                                   "path": "", "new_path": ""})
-                        continue
-                    if res.get("status") == app_deploy.RESULT_REFUSED:
-                        problems = "; ".join(str(p.get("message") or p) if isinstance(p, dict) else str(p)
-                                             for p in (res.get("problems") or [])[:3])
-                        run.report["kept"].append({"what": what, "path": "", "new_path": "",
-                                                   "reason": "the new version was refused: " + (problems or "see the app's card")})
-                        continue
-                    if res.get("status") == app_deploy.RESULT_PENDING_APPROVAL:
-                        run.report["pending_apps"].append(item.slug + (f" ({username})" if username else ""))
-                    if res.get("app_id"):
-                        await asyncio.to_thread(_pause_stale_triggers, run, item, str(res["app_id"]), doc)
-                run.replaced(what)
-            else:
-                rel = f"{layout.scope_workspace(username)}/apps/{item.slug}"
-                run.kept(what, "edited locally" if old_apps.get(item.slug) else "no record of the installed version",
-                         rel, f"{folder_rel}/{item.slug}", new_tree=item.dir)
-                # "Take the new version" replaces the presser's own copy:
-                # another member's kept copy is listed without it.
-                if username and owner_sub != run.by_sub:
-                    run.report["kept"][-1]["new_path"] = ""
+        if item.slug not in run.app_records:
+            # A lone app or another template's holds the name (``_app_records``).
+            run.report["kept"].append({"what": f"the app '{item.slug}'", "reason": NAME_HELD, "path": "",
+                                       "new_path": ""})
+            continue
+        prev = old_apps.get(item.slug)
+        await catalog_apps.update_copies(
+            run, item, run.app_records[item.slug], prev, mark=run.new.slug,
+            origin=(run.new.slug, run.new.version), version=item.version or run.new.version,
+            old_version=(prev.version if prev is not None and prev.version else old_version),
+            members=members, trig_seen=trig_seen, hold=await _weekly_hold(run, item, prev))
 
 
-def _check_hashes(doc: dict, script_sha: str, *, mandatory: bool | None = None) -> tuple[str, str]:
-    from services.checks import documents
-    d = dict(doc)
-    if mandatory is not None:
-        d["mandatory"] = mandatory
-    clean = documents.validate_check_doc(d, owner="")
-    return documents.sha256_text(documents.canonical_json(clean)), script_sha or ""
-
-
-def _layer_checks(run: _Run, new_data: dict) -> None:
-    from services.checks import documents
+async def _weekly_hold(run: _Run, item, prev) -> bool:
+    """On the weekly road an app's new release goes live only when it changes
+    the app's page alone (``catalog_auto_update.page_alone``, the lone apps'
+    rule): any other release, a new app's first one included, waits on its
+    card. Read before the copies move, against the stored installed copy."""
+    if not run.weekly:
+        return False
+    if prev is None or item.dir is None:
+        return True
     from services.community import template_app_seeder as seeder
-    old_checks = {c.name: c for c in (run.old.checks if run.old else [])}
-    for item in run.new.checks:
-        what = f"the check '{item.name}'"
-        entry = seeder.consent_entry(new_data, "checks", item.name)
-        consented = bool(entry and entry.get("sig") == item.sig)
-        new_doc = dict(item.doc)
-        if not consented:
-            new_doc["mandatory"] = False
-        local = documents.load_check(run.agent, "", item.name)
-        if local is None:
-            if item.name in old_checks:
-                run.removed(what)
-                continue
-            if run.apply:
-                try:
-                    documents.write_check(run.agent, "", new_doc, item.script,
-                                          updated_by=f"template:{run.new.slug}@{run.new.version}")
-                except documents.CheckError as e:
-                    run.report["kept"].append({"what": what, "reason": f"refused: {e}", "path": "", "new_path": ""})
-                    continue
-            run.added(what)
-            if not consented:
-                run.report["offered_checks"].append(item.name)
-            continue
-        have = (local.doc_sha256, local.script_sha256 or "")
-        try:
-            target = _check_hashes(new_doc, item.script_sha256)
-        except documents.CheckError:
-            target = ("", "")
-        if have == target:
-            run.same()
-            continue
-        # The installed version's check as the install wrote it (mandatory
-        # when its consent covered it, else offered), and the same document
-        # with only ``mandatory`` flipped — a manager's choice on the Checks
-        # page, which the new version keeps.
-        prev = old_checks.get(item.name)
-        installed: tuple[str, str] | None = None
-        flipped: tuple[str, str] | None = None
-        if prev is not None:
-            old_entry = seeder.consent_entry(run.old_data, "checks", item.name)
-            was_mandatory = bool(prev.mandatory and old_entry and old_entry.get("sig") == prev.sig)
-            if prev.doc:
-                with contextlib.suppress(documents.CheckError):
-                    installed = _check_hashes(prev.doc, prev.script_sha256, mandatory=was_mandatory)
-                    flipped = _check_hashes(prev.doc, prev.script_sha256, mandatory=not was_mandatory)
-            else:
-                installed = (prev.doc_sha256, prev.script_sha256 or "")
-        if have == installed or (flipped is not None and flipped != installed and have == flipped):
-            if have != installed:
-                new_doc["mandatory"] = local.mandatory
-            if run.apply:
-                try:
-                    documents.write_check(run.agent, "", new_doc, item.script,
-                                          updated_by=f"template:{run.new.slug}@{run.new.version}")
-                except documents.CheckError as e:
-                    run.report["kept"].append({"what": what, "reason": f"refused: {e}", "path": "", "new_path": ""})
-                    continue
-            run.replaced(what)
-            if not new_doc.get("mandatory") and not consented:
-                run.report["offered_checks"].append(item.name)
-        else:
-            text = documents.canonical_json(documents.validate_check_doc(new_doc, owner=""))
-            run.kept(what, "edited locally" if prev else "no record of the installed version",
-                     f"config/checks/{item.name}/check.json", f"checks/{item.name}/check.json", new_text=text)
-            if item.script is not None and item.script_name and run.apply:
-                from services.community.template_app_seeder import guard
-                _write(guard(run.agent_dir, run.beside / "checks" / item.name / item.script_name),
-                       item.script)
+    from services.community.catalog_auto_update import page_alone
+    stored = seeder.seed_source_dir(run.agent, item.slug, item.visibility)
+    return not await asyncio.to_thread(page_alone, stored, Path(str(item.dir)), prev)
+
+
+def agent_lock(agent_slug: str) -> asyncio.Lock:
+    """The lock one agent's updates take: a template's update, Browse's update
+    of an app added alone and the weekly update never write one agent
+    together."""
+    return _agent_locks.setdefault(agent_slug, asyncio.Lock())
 
 
 async def _layer_mcps(run: _Run) -> None:
@@ -1074,34 +818,33 @@ async def _layer_mcps(run: _Run) -> None:
     from storage.mcp import mcp_request_store, mcp_store
     enabled = set(await asyncio.to_thread(mcp_store.get_manager_enabled_mcps, run.agent))
     open_pairs = await asyncio.to_thread(mcp_request_store.open_requests_by_pair)
-    old_names = {m.name for m in run.old.mcps} if run.old else set()
-    old_packages = {p.name for p in run.old.skill_packages} if run.old else set()
-    wanted, removed = [], []
-    for m in run.new.mcps:
-        if m.name in enabled or (m.name, run.agent) in open_pairs:
-            continue
-        if m.name in old_names:
-            removed.append(m.name)
-            continue
-        wanted.append(m)
-    packages = [p for p in run.new.skill_packages if p.name not in old_packages]
-    core: list[str] = []
-    if run.new.core_mcps != "none":
-        recorded = run.old_data.get("core_mcps")
-        known = set(recorded) if isinstance(recorded, list) else None
-        core = [n for n in mcp_registry.core_mcp_names()
-                if n not in enabled and (known is None or n not in known)]
+    wanted, removed, packages, raises = _mcp_plan(run.agent, run.new, run.old, enabled, open_pairs)
+    await _plan_skill_moves(run, packages + raises)
+    core = core_to_enable(run.new, run.old_data, enabled)
     run.report["mcps"] = {"ready": [], "requested": [], "new": [m.name for m in wanted], "removed": removed,
                           "core": core}
+    if run.weekly:
+        # A tool the weekly update asked for and nobody turned on was never
+        # the agent's, so nobody removed it.
+        rows = await asyncio.to_thread(mcp_request_store.list_requests_for_agent, run.agent)
+        unanswered = {r["mcp_name"] for r in rows if r.get("status") != mcp_request_store.INSTALLED}
+        removed = [name for name in removed if name not in unanswered]
     for name in removed:
         run.removed(f"the MCP '{name}'")
-    for name in core:
-        run.added(f"the core MCP '{name}'")
+    if not run.weekly:
+        for name in core:
+            run.added(f"the core MCP '{name}'")
     if run.apply and core:
         try:
             await asyncio.to_thread(mcp_registry.assign_core_mcps, run.agent, core)
         except Exception:
             logger.exception("update %s: core MCPs %s not enabled", run.agent, core)
+    if run.apply:
+        for p in raises:
+            await _raise_one(run, p)
+    if run.weekly:
+        await _weekly_tools(run, wanted, packages, core)
+        return
     if not wanted and not packages:
         return
     if not run.apply:
@@ -1110,7 +853,8 @@ async def _layer_mcps(run: _Run) -> None:
     created_requests: list = []
     if wanted:
         cascade = await inst._cascade_required_mcps(
-            template=dataclasses.replace(run.new, mcps=wanted), target_slug=run.agent,
+            mcps=wanted, source=f"community agent template '{run.new.slug}' v{run.new.version}",
+            target_slug=run.agent,
             installer_user_sub=run.by_sub, installer_role=run.by_role, batch_id=batch_id)
         run.report["mcps"]["ready"] = cascade["ready_mcps"]
         run.report["mcps"]["requested"] = [r.get("mcp_name", "") if isinstance(r, dict) else str(r)
@@ -1118,15 +862,176 @@ async def _layer_mcps(run: _Run) -> None:
         created_requests = cascade["created_requests"]
     if packages:
         with contextlib.suppress(Exception):
-            await inst._cascade_skill_packages(
+            cascade = await inst._cascade_skill_packages(
                 dataclasses.replace(run.new, skill_packages=packages), run.agent,
                 installer_user_sub=run.by_sub, installer_role=run.by_role, batch_id=batch_id)
+            run.report["skills"]["moved"] += cascade.get("moved", [])
+            for line in cascade.get("waiting", []):
+                run.report.setdefault("notes", []).append(line)
     if created_requests:
         from services.community import community_installer
         with contextlib.suppress(Exception):
             await community_installer.notify_batch_created(
                 batch_id=batch_id, requester_sub=run.by_sub, target_agent_slug=run.agent,
                 template_slug=run.new.slug)
+
+
+async def _weekly_tools(run: _Run, wanted: list, packages: list, core: list[str]) -> None:
+    """The weekly road's new tools, the version moving in every case: one a
+    manager of the agent could turn on himself (the set the agent's settings
+    offer, ``mcp_registry.get_visible_mcps_for_agent``) is turned on; any
+    other is asked of the admins once (``_ask_admins_once``). The managers'
+    notice names each by its label."""
+    from services.community import community_agent_installer as inst
+    from services.community.community_agents_catalog import mcp_labels
+    from services.mcp import mcp_registry
+    from services.notifications import notification_manager
+    visible = {m.name for m in await asyncio.to_thread(mcp_registry.get_visible_mcps_for_agent, run.agent)}
+    on: list[str] = list(core)
+    source = f"community agent template '{run.new.slug}' v{run.new.version}"
+    to_turn_on = [m for m in wanted if m.name in visible]
+    if to_turn_on:
+        cascade = await inst._cascade_required_mcps(
+            mcps=to_turn_on, source=source, target_slug=run.agent, installer_user_sub="", installer_role="",
+            batch_id=str(uuid.uuid4()))
+        on += cascade["ready_mcps"]
+    packages_on = [p for p in packages if p.name in visible]
+    if packages_on:
+        with contextlib.suppress(Exception):
+            cascade = await inst._cascade_skill_packages(
+                dataclasses.replace(run.new, skill_packages=packages_on), run.agent,
+                installer_user_sub="", installer_role="")
+            on += cascade.get("ready", [])
+            run.report["skills"]["moved"] += cascade.get("moved", [])
+    label = await run_db(notification_manager.agent_label, run.agent)
+    asked = [name for name, kind in [(m.name, "mcp") for m in wanted if m.name not in visible]
+             + [(p.name, "skill") for p in packages if p.name not in visible]
+             if await _ask_admins_once(run, name, kind, f"Version {run.new.version} of {label} needs it.")]
+    labels = await mcp_labels(on + asked)
+    run.report["tools_on"] = [labels.get(n, n) for n in on]
+    run.report["tools_asked"] = [labels.get(n, n) for n in asked]
+
+
+async def _ask_admins_once(run: _Run, name: str, kind: str, reason: str) -> bool:
+    """A tool the weekly update cannot turn on goes to the admins through
+    the request queue, once for this tool and agent: a request that ever
+    existed, open or answered, is never filed again. True when filed."""
+    from services.community.mcp_request_notices import notify_request_created
+    from storage.mcp import mcp_request_store
+    rows = await asyncio.to_thread(mcp_request_store.list_requests_for_agent, run.agent)
+    if any(r.get("mcp_name") == name for r in rows):
+        return False
+    try:
+        row = await asyncio.to_thread(mcp_request_store.create_request, name, run.agent, "", reason, None, kind)
+    except ValueError:
+        return False
+    with contextlib.suppress(Exception):
+        await notify_request_created(row)
+    return True
+
+
+def _mcp_plan(agent: str, new: CommunityAgentTemplate, old: CommunityAgentTemplate | None, enabled: set[str],
+              open_pairs: Container[tuple[str, str]]) -> tuple[list, list[str], list, list]:
+    """What an update does with the MCPs and skill packages: the required
+    MCPs it cascades, those a manager disabled (left so), the packages new
+    to the template, and those whose version alone moves."""
+    old_names = {m.name for m in old.mcps} if old else set()
+    old_packages = {p.name for p in old.skill_packages} if old else set()
+    wanted, removed = [], []
+    for m in new.mcps:
+        if m.name in enabled or (m.name, agent) in open_pairs:
+            continue
+        if m.name in old_names:
+            removed.append(m.name)
+            continue
+        wanted.append(m)
+    packages = [p for p in new.skill_packages if p.name not in old_packages]
+    # A package the installed version named and the agent still has: only its
+    # version moves, never an assign or a seed (one a manager removed stays so).
+    raises = [p for p in new.skill_packages if p.name in old_packages and p.name in enabled]
+    return wanted, removed, packages, raises
+
+
+def core_to_enable(new: CommunityAgentTemplate, old_data: dict, enabled: set[str]) -> list[str]:
+    """The platform's core MCPs an update enables for the agent: those the
+    platform gained since the record was written (a record without the list
+    is from before this rule, so every core MCP not enabled counts as new)."""
+    from services.mcp import mcp_registry
+    core: list[str] = []
+    if new.core_mcps != "none":
+        recorded = old_data.get("core_mcps")
+        known = set(recorded) if isinstance(recorded, list) else None
+        core = [n for n in mcp_registry.core_mcp_names()
+                if n not in enabled and (known is None or n not in known)]
+    return core
+
+
+async def _plan_skill_moves(run: _Run, packages: list) -> None:
+    """The packages an admin's update will move, named in its dialog with
+    the other agents that use them; a manager's update moves one only when
+    the weekly job would, so its plan names none."""
+    from services.community import community_agent_installer as inst
+    from services.mcp import mcp_registry
+    run.report["skills"] = {"moves": [], "moved": []}
+    if not roles.is_admin(run.by_role):
+        return
+    for p in packages:
+        manifest = await asyncio.to_thread(mcp_registry.get_manifest, p.name)
+        if inst.skill_below_named(p, manifest):
+            run.report["skills"]["moves"].append(await inst.skill_move_line(p, manifest, run.agent))
+
+
+async def _raise_one(run: _Run, package) -> None:
+    from services.community import community_agent_installer as inst
+    from services.mcp import mcp_registry
+    manifest = None
+    try:
+        manifest = await asyncio.to_thread(mcp_registry.get_manifest, package.name)
+        step = await inst.raise_skill_package(package, run.agent, installer_role=run.by_role, manifest=manifest)
+    except Exception:
+        logger.exception("update %s: the skill package %s was not moved", run.agent, package.name)
+        label = getattr(manifest, "label", "") or package.name
+        run.report.setdefault("notes", []).append(SKILL_NOT_MOVED.format(label=label))
+        return
+    if step and "moved" in step:
+        run.report["skills"]["moved"].append(step["label"])
+    elif step:
+        run.report.setdefault("notes", []).append(step["line"])
+
+
+async def _record_seen(slug: str, data: dict, template_slug: str, version: str,
+                       fetched: dict[tuple[str, str], CommunityAgentTemplate | None]) -> None:
+    """For an agent in two parts, what the weekly update may take: the newer
+    version as the notice saw it, whole (``agents_weekly.seen_mark``). The
+    same number with any part changed starts the day again. One fetch per
+    template and version a sweep."""
+    from services.community import agents_weekly, community_agents_catalog
+    if not await asyncio.to_thread(db_personas.community_texts, slug):
+        return
+    key = (template_slug, version)
+    if key not in fetched:
+        fetched[key] = None
+        try:
+            template, folder = await community_agents_catalog.fetch_template(template_slug)
+            fetched[key] = template
+            await asyncio.to_thread(shutil.rmtree, folder, True)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError, OSError, TemplateValidationError,
+                HTTPException) as exc:
+            logger.info("update notice: the template %s %s could not be read: %s", template_slug, version, exc)
+    template = fetched[key]
+    if template is None or template.version != version:
+        return
+    mark = await asyncio.to_thread(agents_weekly.seen_mark, template, datetime.now(timezone.utc), slug)
+    seen = data.get("seen") or {}
+    if seen.get("version") == mark["version"] and seen.get("whole") == mark["whole"]:
+        return
+    lock = agent_lock(slug)
+    if lock.locked():  # an update or a weekly take is at work: the next sweep looks again
+        return
+    async with lock:
+        if await asyncio.to_thread(agent_store.mark_community_template, slug,
+                                   str(data.get("version") or ""), "seen", mark):
+            data["seen"] = mark
 
 
 def _layer_default_for_new_users(run: _Run) -> None:
@@ -1157,27 +1062,62 @@ def _layer_default_for_new_users(run: _Run) -> None:
 # ── plan and apply ──────────────────────────────────────────────────────────
 
 
-def _load_old(data: dict | None) -> CommunityAgentTemplate | None:
+def _load_old(agent: str, data: dict | None) -> CommunityAgentTemplate | None:
+    """The installed version as the record keeps it, with its apps from
+    the agent's records of the apps this template brought."""
+    from services.community import template_app_seeder as seeder
+    from storage.apps import db_catalog_apps
     if not data:
         return None
     try:
-        return load_template_from_dict(data)
+        old = load_template_from_dict(data)
     except TemplateValidationError:
         return None
+    old.apps = [seeder.item_of(r) for r in db_catalog_apps.list_for_template(agent, old.slug)]
+    return old
+
+
+def _app_records(run: _Run, given: dict[str, dict]) -> dict[str, dict]:
+    """The new version's record of each of its apps: the consent the
+    presser gave, else the one the installed version's record holds (an
+    unchanged app keeps its entry: the same signature, the same person; a
+    changed one's stale signature no longer admits). A named app keeps its
+    catalog entry and its own version, as the install wrote them."""
+    from storage.apps import db_catalog_apps
+    held = {r["slug"]: r for r in db_catalog_apps.list_for_template(run.agent, run.new.slug)}
+    others = {r["slug"] for r in db_catalog_apps.list_for_agent(run.agent) if r["template"] != run.new.slug}
+    out = {}
+    for item in run.new.apps:
+        if item.slug in others:
+            continue
+        consent = given.get(item.slug) or (held.get(item.slug) or {}).get("consent") or {}
+        out[item.slug] = {"agent": run.agent, "slug": item.slug, "template": run.new.slug, "entry": item.entry,
+                          "kind": item.visibility, "version": item.version or run.new.version,
+                          "item": app_item_to_dict(item), "consent": dict(consent),
+                          "installed_by": (held.get(item.slug) or {}).get("installed_by") or run.by_sub}
+    return out
+
+
+# The update's layers in order, by name: the agents catalog's review walks the same
+# names. A step looks its function up when it runs.
+LAYERS: tuple[tuple[str, Callable[[_Run, dict], Awaitable[Any]]], ...] = (
+    ("persona", lambda run, _data: asyncio.to_thread(community_persona.layer, run)),
+    ("description", lambda run, _data: asyncio.to_thread(_layer_description, run)),
+    ("context", lambda run, _data: asyncio.to_thread(_layer_context, run)),
+    ("setup", lambda run, _data: asyncio.to_thread(_layer_setup, run)),
+    ("user_setup", lambda run, _data: asyncio.to_thread(_layer_user_setup, run)),
+    ("items", lambda run, _data: asyncio.to_thread(_layer_items, run)),
+    ("dashboards", lambda run, _data: asyncio.to_thread(_layer_dashboards, run)),
+    ("apps", lambda run, data: _layer_apps(run, data)),  # noqa: PLW0108 — looked up when it runs
+    ("checks", lambda run, data: asyncio.to_thread(community_checks.layer, run, data)),
+    ("tools", lambda run, _data: _layer_mcps(run)),
+    ("default_for_new_users", lambda run, _data: asyncio.to_thread(_layer_default_for_new_users, run)),
+)
 
 
 async def _run_layers(run: _Run, new_data: dict) -> dict:
-    await asyncio.to_thread(_layer_persona, run)
-    await asyncio.to_thread(_layer_description, run)
-    await asyncio.to_thread(_layer_context, run)
-    await asyncio.to_thread(_layer_setup, run)
-    await asyncio.to_thread(_layer_user_setup, run)
-    await asyncio.to_thread(_layer_items, run)
-    await asyncio.to_thread(_layer_dashboards, run)
-    await _layer_apps(run, new_data)
-    await asyncio.to_thread(_layer_checks, run, new_data)
-    await _layer_mcps(run)
-    await asyncio.to_thread(_layer_default_for_new_users, run)
+    for _name, step in LAYERS:
+        await step(run, new_data)
     return run.report
 
 
@@ -1187,41 +1127,53 @@ async def plan(agent_slug: str, by_sub: str, by_role: str) -> dict:
     row = await asyncio.to_thread(agent_store.get_agent, agent_slug)
     if not row:
         raise HTTPException(404, "no such agent")
-    template, extracted, _entry = await _fetch_new(row)
+    template, folder, _entry = await _fetch_new(row)
     try:
-        from services.community import community_agent_installer as inst
+        from services.community import (
+            catalog_apps,
+            community_agent_installer as inst,
+            template_app_seeder,
+        )
         template, pin_notes = await asyncio.to_thread(inst.resolve_task_pins, agent_slug, template)
         old_data = await asyncio.to_thread(agent_store.get_community_template_data, agent_slug) or {}
+        old = await asyncio.to_thread(_load_old, agent_slug, old_data)
         run = _Run(agent=agent_slug, agent_dir=config.get_agent_dir(agent_slug), new=template,
-                   old=_load_old(old_data), old_data=old_data, baseline=old_data.get("baseline") or {},
+                   old=old, old_data=old_data, baseline=old_data.get("baseline") or {},
                    apply=False, by_sub=by_sub, by_role=by_role, loop=asyncio.get_running_loop())
         run.report["task_pins_dropped"] = pin_notes
+        run.app_records = await asyncio.to_thread(_app_records, run, {})
         new_data = template_to_persistable_dict(template, agent_slug=agent_slug)
-        new_data["consent"] = old_data.get("consent") or {"apps": {}, "checks": {}}
+        new_data["consent"] = {"checks": dict((old_data.get("consent") or {}).get("checks") or {})}
         report = await _run_layers(run, new_data)
+        proven = template.checked is not None
         return {
             "agent_slug": agent_slug, "from_version": str(row.get("community_template_version") or ""),
             "to_version": template.version, "template_slug": template.slug,
             "display_name": template.display_name, **report,
-            **await asyncio.to_thread(consent_lines, agent_slug, template, run.old),
-            "consent_scope": "everyone" if roles.is_admin(by_role) else "own",
+            **await asyncio.to_thread(template_app_seeder.consent_lines, agent_slug, template, run.old),
+            "consent_scope": await asyncio.to_thread(catalog_apps.scope_now, by_sub, agent_slug, proven),
             "has_baseline": bool(run.baseline),
         }
     finally:
-        shutil.rmtree(extracted.parent, ignore_errors=True)
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 async def apply(agent_slug: str, by_sub: str, by_role: str, *, from_version: str,
                 app_consent: dict[str, str] | None, check_consent: dict[str, str] | None,
-                server_consent: list[str] | None = None) -> dict:
+                persona_sha256: str, server_consent: list[str] | None = None,
+                consent_scope: str | None = None) -> dict:
     """Start the update as a job: ``{job_id}``; 409 when the agent is not
-    at ``from_version`` any more or an update is already running."""
+    at ``from_version`` any more, an update is already running, the
+    catalog's persona is not the one the plan showed (``persona_sha256``),
+    or the box's ``consent_scope`` is wider than this download gives
+    (``catalog_apps.update_reach``). Until the job starts, any failure
+    frees the slot and removes the download."""
     row = await asyncio.to_thread(agent_store.get_agent, agent_slug)
     if not row:
         raise HTTPException(404, "no such agent")
     if str(row.get("community_template_version") or "") != from_version:
         raise HTTPException(409, f"already at {row.get('community_template_version') or 'another version'}")
-    lock = _agent_locks.setdefault(agent_slug, asyncio.Lock())
+    lock = agent_lock(agent_slug)
     if lock.locked() or (_jobs.get(agent_slug) or {}).get("status") in ("starting", "running"):
         raise HTTPException(409, "an update of this agent is already running")
     # The slot is taken before the fetch: a second press during the download
@@ -1229,10 +1181,18 @@ async def apply(agent_slug: str, by_sub: str, by_role: str, *, from_version: str
     job_id = uuid.uuid4().hex[:12]
     _jobs[agent_slug] = {"id": job_id, "status": "starting", "started_at": datetime.now(timezone.utc).isoformat(),
                          "by": by_sub, "to_version": "", "report": None, "error": ""}
+    folder: Path | None = None
     try:
-        template, extracted, _entry = await _fetch_new(row)
+        template, folder, _entry = await _fetch_new(row)
+        from services.community import catalog_apps
+        said = consent_scope if app_consent else None
+        reach = await asyncio.to_thread(catalog_apps.update_reach, by_sub, agent_slug, template.checked, said)
+        if db_personas.sha256(template.prompt_md) != persona_sha256 or reach is None:
+            raise HTTPException(409, catalog_apps.SCOPE_CHANGED if reach is None else community_persona.CATALOG_CHANGED)
     except BaseException:
         _jobs.pop(agent_slug, None)
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
         raise
     _jobs[agent_slug].update(status="running", to_version=template.version)
 
@@ -1245,7 +1205,7 @@ async def apply(agent_slug: str, by_sub: str, by_role: str, *, from_version: str
                                        "before this update ran")
                 report = await _apply_now(agent_slug, template, by_sub, by_role,
                                           app_consent=app_consent, check_consent=check_consent,
-                                          server_consent=server_consent)
+                                          server_consent=server_consent, reach=reach)
                 _jobs[agent_slug].update(status="done", report=report,
                                          finished_at=datetime.now(timezone.utc).isoformat())
                 await _notify_report(agent_slug, by_sub, report)
@@ -1255,15 +1215,17 @@ async def apply(agent_slug: str, by_sub: str, by_role: str, *, from_version: str
                                          finished_at=datetime.now(timezone.utc).isoformat())
                 await _notify_failed(agent_slug, by_sub, str(e))
             finally:
-                shutil.rmtree(extracted.parent, ignore_errors=True)
+                shutil.rmtree(folder, ignore_errors=True)
 
-    _jobs[agent_slug]["task"] = asyncio.create_task(_job())
+    _jobs[agent_slug]["task"] = background.spawn(_job(), name=f"update-{agent_slug}", owner="agent-updater",
+                                                at_stop=background.FINISH)
     return {"job_id": job_id, "to_version": template.version}
 
 
 async def _apply_now(agent_slug: str, template: CommunityAgentTemplate, by_sub: str, by_role: str, *,
                      app_consent: dict[str, str] | None, check_consent: dict[str, str] | None,
-                     server_consent: list[str] | None = None) -> dict:
+                     server_consent: list[str] | None = None, weekly: bool = False,
+                     reach: dict[str, Any] | None = None) -> dict:
     from services.community import (
         community_agent_installer as inst,
         template_app_seeder as seeder,
@@ -1272,35 +1234,58 @@ async def _apply_now(agent_slug: str, template: CommunityAgentTemplate, by_sub: 
     # compares and the record keeps them.
     template, pin_notes = await asyncio.to_thread(inst.resolve_task_pins, agent_slug, template)
     old_data = await asyncio.to_thread(agent_store.get_community_template_data, agent_slug) or {}
+    old = await asyncio.to_thread(_load_old, agent_slug, old_data)
     run = _Run(agent=agent_slug, agent_dir=config.get_agent_dir(agent_slug), new=template,
-               old=_load_old(old_data), old_data=old_data, baseline=old_data.get("baseline") or {},
-               apply=True, by_sub=by_sub, by_role=by_role, loop=asyncio.get_running_loop())
+               old=old, old_data=old_data, baseline=old_data.get("baseline") or {},
+               apply=True, by_sub=by_sub, by_role=by_role, loop=asyncio.get_running_loop(), weekly=weekly)
     run.report["task_pins_dropped"] = pin_notes
     # The new record, with the presser's consent for the new version's
-    # apps and checks over the old consent (an unchanged app keeps its
-    # entry: the same signature, the same person).
+    # checks over the old consent, and each app's record with its consent
+    # (an unchanged item keeps its entry: the same signature, the same person).
     new_data = template_to_persistable_dict(template, agent_slug=agent_slug)
     inst.stamp_core_mcps(new_data, template)
-    seeder.record_consent(new_data, template, app_consent, check_consent, by_sub, servers=server_consent)
-    old_consent = old_data.get("consent") or {}
-    for kind in ("apps", "checks"):
-        for key, entry in (old_consent.get(kind) or {}).items():
-            new_data["consent"][kind].setdefault(key, entry)
-    report = await _run_layers(run, new_data)
-    # The version moves LAST: what was applied above stands on its own.
-    await asyncio.to_thread(agent_store.set_community_template_data, agent_slug, new_data)
-    await asyncio.to_thread(agent_store.set_community_template_version, agent_slug, template.version)
+    _ignored, given = await asyncio.to_thread(seeder.record_consent, new_data, template, app_consent, check_consent,
+                                              by_sub, agent=agent_slug, servers=server_consent, **(reach or {}))
+    for key, entry in ((old_data.get("consent") or {}).get("checks") or {}).items():
+        new_data["consent"]["checks"].setdefault(key, entry)
+    run.app_records = await asyncio.to_thread(_app_records, run, given)
+    # Each copy's lineage, judged against the version it holds, before any
+    # copy or record moves.
+    from services.community import catalog_apps
+    from storage.apps import db_catalog_apps
+    for record in await asyncio.to_thread(db_catalog_apps.list_for_template, agent_slug, template.slug):
+        await asyncio.to_thread(catalog_apps.write_lineages, agent_slug, record)
+    try:
+        report = await _run_layers(run, new_data)
+        await move_version(agent_slug, template, new_data, run)
+    except Exception as exc:
+        raise UpdateFailed(exc, run.report) from exc
+    await community_persona.finish_move(run)
     report["from_version"] = str(old_data.get("version") or "")
     report["to_version"] = template.version
     report["agent_slug"] = agent_slug
     return report
 
 
+async def move_version(agent_slug: str, template: CommunityAgentTemplate, new_data: dict, run: _Run) -> None:
+    """The end of an update, after its layers: the apps' records, then the
+    record, the persona's community texts and the version in one write."""
+    # The version moves LAST: what was applied above stands on its own, and
+    # the apps' records move with it.
+    from storage.apps import db_catalog_apps
+    await asyncio.to_thread(db_catalog_apps.replace_template_rows, agent_slug, template.slug,
+                            list(run.app_records.values()))
+    await asyncio.to_thread(agent_store.move_template_version, agent_slug, new_data, template.version,
+                            run.persona_rows, run.by_sub)
+
+
+NAME_HELD = "not added, the agent has another app of that name"
+TAKE_ON_THE_CARD = "An app takes its new version from its own card: update, merge or replace it there."
+
+
 async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dict:
-    """"Take the new version" for a piece the update kept: the copy stored
+    """"Update this file" for a piece the update kept: the copy stored
     beside it replaces the live piece through the same writers."""
-    from services.apps import app_blueprints
-    from services.checks import documents
     from services.community import template_app_seeder as seeder
     from storage import database as task_store
     agent_dir = config.get_agent_dir(agent_slug)
@@ -1316,33 +1301,15 @@ async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dic
     if not seeder.unlinked(src, agent_dir):
         raise HTTPException(400, "not a stored new version")
     data = await asyncio.to_thread(agent_store.get_community_template_data, agent_slug) or {}
-    template = _load_old(data)
+    template = await asyncio.to_thread(_load_old, agent_slug, data)
     run = _Run(agent=agent_slug, agent_dir=agent_dir, new=template, old=None, old_data=data,
                baseline={}, apply=True, by_sub=by_sub, by_role=by_role,
                loop=asyncio.get_running_loop()) if template else None
     head = rel.parts[0]
-    if head in ("apps", "user-apps") and len(rel.parts) >= 2:
-        if not src.is_dir():
-            raise HTTPException(404, "the stored copy is gone")
-        slug = rel.parts[1]
-        username = "" if head == "apps" else (
-            await asyncio.to_thread(task_store.get_username_by_sub, by_sub) or "")  # type: ignore[arg-type]  # mypy solves to_thread's result from the "or" context (str) and then refuses the str | None callable
-        if head == "user-apps" and not username:
-            raise HTTPException(400, "you have no personal copy to replace")
-        item = next((a for a in (template.apps if template else []) if a.slug == slug), None)
-        entry = seeder.consent_entry(data, "apps", slug)
-        by, _why = await run_db(seeder.admits, item, entry, agent_slug, username, by_sub) if item else ("", "")
-        if by and not await asyncio.to_thread(seeder.copy_matches, cast("AppItem", item), src):  # by is "" without an item
-            by = ""
-        row = await asyncio.to_thread(task_store.get_app_by_slug, agent_slug, username, slug)
-        res = await app_blueprints.import_folder(
-            agent_slug, username, by_sub if username else None, slug, src,
-            template_slug=str(data.get("slug") or ""), tasks=seeder._blueprint_tasks(src), cold=True,
-            approve_as=by, **seeder.consent_reach(item, entry, row),
-            template_ref=seeder.template_ref(str(data.get("slug") or ""), slug),
-            triggers=seeder._blueprint_triggers(src),
-            origin=(str(data.get("slug") or ""), str(data.get("version") or "")))
-        return {"status": res.get("status"), "path": res.get("path")}
+    if head in ("apps", "user-apps"):
+        # An app's new version comes through its card (services/apps/app_follow.py):
+        # the update, the merge or the catalog's version in its place.
+        raise HTTPException(409, TAKE_ON_THE_CARD)
     if head == "checks" and len(rel.parts) >= 3:
         folder = src.parent
         try:
@@ -1350,29 +1317,24 @@ async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dic
             if raw is None:
                 raise FileNotFoundError(folder / "check.json")
             doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError("check.json must hold an object")
         except (OSError, ValueError) as exc:
             raise HTTPException(404, "the stored copy is gone") from exc
         script_name = (doc.get("script") or {}).get("run") if isinstance(doc.get("script"), dict) else None
         if script_name and not seeder.unlinked(folder / str(script_name), agent_dir):
             raise HTTPException(400, "not a stored new version")
         script = _read(folder / script_name) if script_name else None
-        try:
-            await asyncio.to_thread(documents.write_check, agent_slug, "", doc, script,
-                                    updated_by=f"template:{data.get('slug')}@{version}")
-        except documents.CheckError as e:
-            raise HTTPException(400, str(e)) from e
-        return {"status": "replaced", "path": f"config/checks/{rel.parts[1]}/check.json"}
+        return await asyncio.to_thread(community_checks.take, agent_slug, data, version, rel.parts[1], doc, script)
     text = _read(src)
     if text is None:
         raise HTTPException(404, "the stored copy is gone")
-    if str(rel) == "agent.md":
-        dest, commit = agent_dir / layout.CONFIG / "agent.md", True
-    elif str(rel) == "user-setup.md":
-        dest, commit = agent_dir / layout.CONFIG / "user-setup.md", False
+    if str(rel) == "user-setup.md":
+        dest = agent_dir / layout.CONFIG / "user-setup.md"
     elif str(rel) == "setup.md":
-        dest, commit = agent_dir / layout.CONFIG / layout.CONTEXT / "setup.md", False
+        dest = agent_dir / layout.CONFIG / layout.CONTEXT / "setup.md"
     elif head == layout.CONTEXT and len(rel.parts) >= 2:
-        dest, commit = agent_dir / layout.CONFIG / layout.CONTEXT / Path(*rel.parts[1:]), False
+        dest = agent_dir / layout.CONFIG / layout.CONTEXT / Path(*rel.parts[1:])
     elif head == "dashboards" and len(rel.parts) == 2:
         # A per-user dashboard's stored copy replaces the caller's own copy,
         # never the shared file.
@@ -1383,9 +1345,8 @@ async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dic
             dest = layout.user_dir(agent_dir, username) / layout.WORKSPACE / "apps" / rel.parts[1]
             if not username or _piece_kind(dest) != "file":
                 raise HTTPException(400, "you have no personal copy to replace")
-            commit = False
         else:
-            dest, commit = agent_dir / layout.WORKSPACE / "apps" / rel.parts[1], False
+            dest = agent_dir / layout.WORKSPACE / "apps" / rel.parts[1]
     else:
         raise HTTPException(400, "not a piece an update keeps")
     if not seeder.unlinked(dest, agent_dir):
@@ -1397,7 +1358,7 @@ async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dic
     except IsADirectoryError as exc:
         raise HTTPException(400, f"{dest.relative_to(agent_dir).as_posix()} is a folder: remove it first") from exc
     if run is not None:
-        _push(run, dest, commit=commit)
+        _push(run, dest)
     return {"status": "replaced", "path": dest.relative_to(agent_dir).as_posix()}
 
 
@@ -1407,13 +1368,16 @@ async def take(agent_slug: str, new_path: str, by_sub: str, by_role: str) -> dic
 def _report_words(report: dict) -> str:
     bits = []
     if report.get("replaced"):
-        bits.append(f"{len(report['replaced'])} piece(s) replaced")
+        bits.append(f"{len(report['replaced'])} updated")
     if report.get("added"):
         bits.append(f"{len(report['added'])} added")
     kept = [k for k in report.get("kept") or [] if k.get("reason") != REMOVED]
     removed = len(report.get("kept") or []) - len(kept)
-    if kept:
-        bits.append(f"{len(kept)} kept as you had them, the new version stored beside each")
+    changed = sum(1 for k in kept if k.get("reason") in CHANGED_REASONS)
+    if changed:
+        bits.append(f"{changed} not updated, because you changed them")
+    if len(kept) > changed:
+        bits.append(f"{len(kept) - changed} not updated")
     if removed:
         bits.append(f"{removed} left out (removed locally)")
     if report.get("pending_apps"):
@@ -1439,28 +1403,34 @@ async def _notify_failed(agent_slug: str, by_sub: str, error: str) -> None:
         label = await run_db(notification_manager.agent_label, agent_slug)
         await notification_manager.fire_notification(
             title=f"The update of {label} failed",
-            body=f"{error[:300]}. What was applied stands; press Update again to resume.",
+            body=f"{error[:300]}. What was applied stands. Press Update again to go on.",
             severity="warning", scope="user", target=by_sub,
             source="community_agent", source_id=agent_slug, href=f"/agents/{agent_slug}/config")
+
+
+#: The daily notice of an agent the weekly update will take by itself: the
+#: day's wait, and the weekly run after it, are at most eight days.
+BY_ITSELF = "If nobody updates it first, it updates by itself within about a week."
 
 
 async def maybe_notify_updates() -> int:
     """Once a day: the managers of every installed agent whose template has
     a newer catalog version hear about it, once per new version."""
     global _last_notify_sweep
+    from services.community import agents_weekly
     now = time.monotonic()
     if now - _last_notify_sweep < NOTIFY_SWEEP_S:
         return 0
     _last_notify_sweep = now
     from services.community import community_agents_catalog
     from services.notifications import notification_manager
-    from storage.identity import db_users
     try:
         registry = await community_agents_catalog.fetch_registry()
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError):
         return 0
     entries = {e.get("slug"): e for e in registry.get("agents", [])}
     told = 0
+    fetched: dict[tuple[str, str], CommunityAgentTemplate | None] = {}
     for slug, info in (await installed_versions()).items():
         entry = entries.get(info["template"])
         row = {"community_template": info["template"], "community_template_version": info["version"]}
@@ -1471,27 +1441,24 @@ async def maybe_notify_updates() -> int:
         if lock is not None and lock.locked():
             continue                  # an update is writing the record now
         data = await asyncio.to_thread(agent_store.get_community_template_data, slug) or {}
+        if data:
+            await _record_seen(slug, data, info["template"], found["catalog_version"], fetched)
         if not data or data.get("update_notified") == found["catalog_version"]:
             continue
-        managers = [m["sub"] for m in await asyncio.to_thread(db_users.get_agent_users, slug)
-                    if roles.can_manage(m.get("agent_role"))]
         label = slug
         with contextlib.suppress(Exception):
             label = await run_db(notification_manager.agent_label, slug)
         have = f" You have {found['installed_version']}." if found["installed_version"] else ""
-        for sub in managers:
-            with contextlib.suppress(Exception):
-                await notification_manager.fire_notification(
-                    title=f"A new version of {label} is ready",
-                    body=f"Version {found['catalog_version']}.{have} Open the agent's settings "
-                         f"to see what changes and to update.",
-                    severity="info", scope="user", target=sub, source="community_agent",
-                    source_id=slug, href=f"/agents/{slug}/config")
-                told += 1
+        template = fetched.get((info["template"], found["catalog_version"]))
+        by_itself = template is not None and await asyncio.to_thread(
+            agents_weekly.takes_by_itself, slug, data, template, entry or {})
+        told += await notification_manager.tell_agent_managers(
+            slug, title=f"A new version of {label} is ready",
+            body=f"Version {found['catalog_version']}.{have} Open the agent's settings to see what changes "
+                 f"and to update." + (f" {BY_ITSELF}" if by_itself else ""),
+            source="community_agent", href=f"/agents/{slug}/config")
         # The mark lands on the record as it is now: an update that saved
-        # a new record while the notices went out must not be undone.
-        fresh = await asyncio.to_thread(agent_store.get_community_template_data, slug) or {}
-        if fresh and fresh.get("version") == data.get("version"):
-            fresh["update_notified"] = found["catalog_version"]
-            await asyncio.to_thread(agent_store.set_community_template_data, slug, fresh)
+        # a new record while the notices went out keeps it.
+        await asyncio.to_thread(agent_store.mark_community_template, slug, str(data.get("version") or ""),
+                                "update_notified", found["catalog_version"])
     return told

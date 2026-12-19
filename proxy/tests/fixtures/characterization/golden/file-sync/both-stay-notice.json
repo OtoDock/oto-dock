@@ -1,0 +1,26 @@
+{
+ "may not write back 1": [
+  "Two versions of a file",
+  "“file-1.md” is different in OtoDock and on ben-laptop. OtoDock could not keep a copy, so it replaced neither. OtoDock will sync it once it can keep a copy."
+ ],
+ "may not write back 3": [
+  "Two versions of files",
+  "3 files are different in OtoDock and on ben-laptop: file-1.md, file-2.md and file-3.md. OtoDock could not keep copies, so it replaced none of them. OtoDock will sync them once it can keep copies."
+ ],
+ "may not write back 7": [
+  "Two versions of files",
+  "7 files are different in OtoDock and on ben-laptop: file-1.md, file-2.md, file-3.md and 4 more. OtoDock could not keep copies, so it replaced none of them. OtoDock will sync them once it can keep copies."
+ ],
+ "writes back 1": [
+  "Two versions of a file",
+  "“file-1.md” is different in OtoDock and on ben-laptop. OtoDock could not keep a copy, so it replaced neither. If they still differ, delete the version you do not want."
+ ],
+ "writes back 3": [
+  "Two versions of files",
+  "3 files are different in OtoDock and on ben-laptop: file-1.md, file-2.md and file-3.md. OtoDock could not keep copies, so it replaced none of them. If they still differ, delete the versions you do not want."
+ ],
+ "writes back 7": [
+  "Two versions of files",
+  "7 files are different in OtoDock and on ben-laptop: file-1.md, file-2.md, file-3.md and 4 more. OtoDock could not keep copies, so it replaced none of them. If they still differ, delete the versions you do not want."
+ ]
+}

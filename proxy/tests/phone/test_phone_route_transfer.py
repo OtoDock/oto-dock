@@ -96,8 +96,8 @@ class TestValidator:
         cases = [
             ({"transfer_targets": [{"label": "", "number": "200"}]}, "needs a label"),
             ({"transfer_targets": [{"label": "x" * 41, "number": "200"}]}, "needs a label"),
-            ({"transfer_targets": [{"label": "Reception", "number": "ext 200"}]}, "needs a number"),
-            ({"transfer_targets": [{"label": "A", "number": "200"}, {"label": "a", "number": "201"}]}, "used twice"),
+            ({"transfer_targets": [{"label": "Reception", "number": "ext 200"}]}, "needs 2 to 20 digits"),
+            ({"transfer_targets": [{"label": "A", "number": "200"}, {"label": "a", "number": "201"}]}, "is used for two transfer numbers"),
             ({"transfer_targets": [{"label": f"t{i}", "number": "200"} for i in range(21)]}, "at most 20"),
         ]
         for body, detail in cases:

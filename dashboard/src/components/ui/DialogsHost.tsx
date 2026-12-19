@@ -12,6 +12,7 @@ function Hosted({ request: r }: { request: DialogRequest }) {
         <AlertDialog
           title={r.options.title}
           tone={r.options.tone}
+          focusCancel={r.options.focusCancel}
           confirmLabel={r.options.confirmLabel}
           cancelLabel={r.options.cancelLabel}
           onConfirm={() => answerConfirm(r.id, true)}

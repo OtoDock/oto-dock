@@ -518,6 +518,7 @@
      "body": "Allow Bash?",
      "chat_id": "chat-pc-injected",
      "mid_turn": true,
+     "still_due": true,
      "title": "a1 needs your input"
     }
    ]

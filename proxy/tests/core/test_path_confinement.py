@@ -83,8 +83,7 @@ def test_get_agent_dir_joins_a_slug_and_refuses_anything_else(monkeypatch, tmp_p
 
 def test_normalize_rel_path_is_the_segment_guard():
     """The leading and trailing slashes go; an empty, ``.`` or ``..`` segment
-    and a NUL are refused; backslashes and unicode are names (core-seams
-    phase 3)."""
+    and a NUL are refused; backslashes and unicode are names."""
     assert normalize_rel_path("workspace/x") == "workspace/x"
     assert normalize_rel_path("/workspace/x/") == "workspace/x"
     assert normalize_rel_path("a\\b") == "a\\b"

@@ -167,7 +167,7 @@ def send_password_reset_email(to: str, reset_url: str) -> bool:
         If you didn't request this, you can safely ignore this email.</p>
     </div>
     """
-    return send_email(to, "OtoDock — Password Reset", body)
+    return send_email(to, "Reset your OtoDock password", body)
 
 
 def send_invite_email(to: str, invite_url: str, inviter_name: str = "") -> bool:
@@ -185,4 +185,4 @@ def send_invite_email(to: str, invite_url: str, inviter_name: str = "") -> bool:
         If it has expired, ask your administrator for a new one.</p>
     </div>
     """
-    return send_email(to, "OtoDock — You're Invited", body)
+    return send_email(to, "You are invited to OtoDock", body)

@@ -89,3 +89,26 @@ def test_the_credentials_purge_never_removes_through_a_persons_link(tmp_path):
     (agents / "a1" / "users" / "alice").symlink_to(outside)
     session_files.purge_agent_tree_credentials(agents)
     assert (outside / ".credentials" / "t.json").exists()
+
+
+def test_the_credentials_purge_removes_through_no_link_made_after_its_glob(tmp_path, monkeypatch):
+    """The folder the glob listed is swapped for a link before its removal:
+    the removal reaches it beneath the agents folder with no link followed,
+    so what lies behind the link stays."""
+    agents = tmp_path / "agents"
+    alice = agents / "a1" / "users" / "alice"
+    (alice / ".credentials").mkdir(parents=True)
+    (alice / ".credentials" / "t.json").write_text("{}")
+    outside = tmp_path / "elsewhere"
+    real = Path.glob
+
+    def swapped_after(self, pattern):
+        found = list(real(self, pattern))
+        if found and not outside.exists():
+            alice.rename(outside)
+            alice.symlink_to(outside)
+        yield from found
+
+    monkeypatch.setattr(Path, "glob", swapped_after)
+    session_files.purge_agent_tree_credentials(agents)
+    assert (outside / ".credentials" / "t.json").exists()

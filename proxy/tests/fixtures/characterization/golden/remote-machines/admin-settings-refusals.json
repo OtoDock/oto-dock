@@ -1,0 +1,220 @@
+{
+ "DELETE browser-token": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "Only the owner of this machine can change its browser mode. They do it in User Settings, Remote Machines."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT all-roles": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "This setting is for the machines an admin paired for the platform. A person's own computer runs only their chats."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT allow-full-fs": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   200,
+   {
+    "allow_full_fs": true,
+    "ok": true
+   }
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT auto-update": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   200,
+   {
+    "auto_update_enabled": false,
+    "ok": true
+   }
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-mode": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "Only the owner of this machine can change its browser mode. They do it in User Settings, Remote Machines."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-profile": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "Only the owner of this machine can change its browser mode. They do it in User Settings, Remote Machines."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-token": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "Only the owner of this machine can change its browser mode. They do it in User Settings, Remote Machines."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-unattended": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   403,
+   "Only the owner of this machine can change its browser mode. They do it in User Settings, Remote Machines."
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT device-grants": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   200,
+   {
+    "device_grants": [
+     "browser"
+    ],
+    "ok": true
+   }
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT max-sessions": {
+  "a_member_calling": [
+   403,
+   "Admin access required"
+  ],
+  "another_persons": [
+   200,
+   {
+    "max_sessions": 3,
+    "ok": true
+   }
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "another_persons_after": {
+  "all_roles_run_here": false,
+  "allow_full_fs": true,
+  "auto_update_enabled": false,
+  "browser_mode": "dedicated",
+  "device_grants": "[\"browser\"]",
+  "max_sessions": 3
+ },
+ "ceilings": [
+  [
+   "m-laptop",
+   3
+  ]
+ ],
+ "told": [
+  [
+   "tools_ahead_assignment",
+   "m-laptop"
+  ],
+  [
+   "tools_ahead_assignment",
+   "m-laptop"
+  ]
+ ]
+}

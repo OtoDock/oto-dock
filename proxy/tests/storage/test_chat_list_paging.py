@@ -7,6 +7,7 @@ import uuid
 
 from storage import database as task_store
 from storage.pg import get_conn
+from tests.tasks._run_rows import set_status
 
 AGENT = "agent-paging"
 OWNER = "user-pager"
@@ -25,13 +26,13 @@ def _chat(cid: str, at: str, *, owner: str = OWNER) -> str:
 
 
 def _task_chat(run_id: str, at: str, *, scope: str = "user",
-               created_by: str = OWNER) -> str:
+               created_by: str = OWNER, task_type: str | None = None) -> str:
     cid = f"task-{run_id}"
     task_store.create_chat(cid, created_by if scope == "user" else f"task::{AGENT}", AGENT)
     task_store.create_run(run_id, "t-paging", AGENT, "schedule", None, "p",
-                          scope=scope, created_by=created_by)
-    task_store.update_run(run_id, status="completed", chat_id=cid,
-                          started_at="2026-07-12T00:00:00+00:00")
+                          scope=scope, created_by=created_by, task_type=task_type)
+    set_status(run_id, status="completed", chat_id=cid,
+               started_at="2026-07-12T00:00:00+00:00")
     _stamp(cid, at)
     return cid
 
@@ -114,6 +115,19 @@ def test_task_chats_page_by_the_same_cursor():
     ids = [_task_chat(f"r{i:02d}", _at(i)) for i in range(12)]
     seen = _walk(lambda n, b: task_store.list_task_chats(AGENT, OWNER, limit=n, before=b), 5)
     assert seen == list(reversed(ids))
+
+
+def test_a_checks_run_is_in_no_task_list_page_or_search():
+    """A check's run is a step of the turn it judged: the task list leaves
+    its chat out before it pages, so no page is short of task rows, and so
+    does the task search."""
+    ids = [_task_chat(f"t{i:02d}", _at(2 * i)) for i in range(4)]
+    checks = [_task_chat(f"k{i:02d}", _at(2 * i + 1), task_type="check") for i in range(4)]
+    seen = _walk(lambda n, b: task_store.list_task_chats(AGENT, OWNER, limit=n, before=b), 2)
+    assert seen == list(reversed(ids))
+    for cid in ids + checks:
+        task_store.add_chat_message(cid, "user", "a shared word: lighthouse")
+    assert {r["id"] for r in task_store.search_task_chats(AGENT, "lighthouse", OWNER)} == set(ids)
 
 
 def test_own_only_holds_with_a_cursor():

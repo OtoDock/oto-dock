@@ -312,7 +312,7 @@ def test_a_file_over_the_bins_size_stays_and_is_counted(temp_db, monkeypatch):
 
 def test_the_sweep_leaves_half_the_bin_and_evicts_nobody(temp_db, monkeypatch):
     _grace_over()
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 40)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 40)
     theirs = recover_bin_store.capture(AGENT, "workspace/deleted-by-a-person.txt", b"x" * 30, "deleted")
     assert theirs is not None
     path = _put("workspace/uploads/files/next.pdf", data=b"y" * 20)
@@ -325,18 +325,18 @@ def test_the_sweep_leaves_half_the_bin_and_evicts_nobody(temp_db, monkeypatch):
 
 
 def test_room_left_is_half_the_cap_less_what_the_bin_holds(temp_db, monkeypatch):
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 100)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 100)
     assert recover_bin_store.room_left(AGENT) == 50
     assert recover_bin_store.capture(AGENT, "workspace/a.txt", b"x" * 40, "deleted") is not None
     assert recover_bin_store.room_left(AGENT) == 10
     assert recover_bin_store.capture(AGENT, "workspace/b.txt", b"y" * 40, "deleted") is not None
     assert recover_bin_store.room_left(AGENT) == 0
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 0)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 0)
     assert recover_bin_store.room_left(AGENT) is None
 
 
 def test_a_capture_that_may_not_evict_refuses_instead(temp_db, monkeypatch):
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 50)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 50)
     theirs = recover_bin_store.capture(AGENT, "workspace/theirs.txt", b"x" * 40, "deleted")
 
     refused = recover_bin_store.capture(AGENT, "workspace/ours.txt", b"y" * 20, "deleted", evict=False)
@@ -349,7 +349,7 @@ def test_a_capture_that_may_not_evict_refuses_instead(temp_db, monkeypatch):
 def test_a_race_for_the_last_room_keeps_the_file_and_evicts_nobody(temp_db, monkeypatch):
     """Room was there when the sweep looked; another delete took it first."""
     _grace_over()
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 40)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 40)
     theirs = recover_bin_store.capture(AGENT, "workspace/theirs.txt", b"x" * 35, "deleted")
     assert theirs is not None
     monkeypatch.setattr(recover_bin_store, "room_left", lambda _agent: 100)
@@ -441,7 +441,7 @@ def test_a_dry_run_counts_during_the_grace_and_writes_nothing(temp_db):
 def test_a_dry_runs_counts_match_the_real_run(temp_db, monkeypatch):
     _grace_over()
     monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 15)
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 30)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 30)
     _put("workspace/uploads/files/a.pdf", data=b"x" * 10, days=500)
     _put("workspace/uploads/files/b.pdf", data=b"y" * 10, days=450)
     _put("workspace/uploads/files/big.mov", data=b"z" * 20)

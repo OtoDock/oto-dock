@@ -10,8 +10,8 @@ from core.layers.providers.openai_compat_adapter import OllamaAdapter
 
 
 @pytest.mark.parametrize("stored, root", [
-    ("http://192.168.1.8:8080/v1", "http://192.168.1.8:8080"),
-    ("http://192.168.1.8:8080/v1/", "http://192.168.1.8:8080"),
+    ("http://192.168.1.30:8080/v1", "http://192.168.1.30:8080"),
+    ("http://192.168.1.30:8080/v1/", "http://192.168.1.30:8080"),
     ("http://host:11434/V1", "http://host:11434"),
     ("http://host:11434", "http://host:11434"),
     ("http://host:11434/", "http://host:11434"),
@@ -53,6 +53,6 @@ async def test_discover_requests_the_root_api_tags(monkeypatch):
             return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", _Client)
-    models = await OllamaAdapter().list_available_models("", "http://192.168.1.8:8080/v1")
-    assert seen == ["http://192.168.1.8:8080/api/tags"]
+    models = await OllamaAdapter().list_available_models("", "http://192.168.1.30:8080/v1")
+    assert seen == ["http://192.168.1.30:8080/api/tags"]
     assert [m["model_id"] for m in models] == ["gemma4:9b", "qwen3.6-35b-a3b"]

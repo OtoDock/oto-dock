@@ -156,12 +156,15 @@ def test_provider_renders_authorized_hosts():
     _MUX = ("-o ControlMaster=auto "
             '-o ControlPath="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C" '
             "-o ControlPersist=60s")
+    # The platform's sandbox wraps a local session: its host keys go to a
+    # file of its own home (ssh's own folder cannot be made there).
+    _KNOWN = "-o UserKnownHostsFile=/tmp/.ssh-known-hosts"
     assert ('`ssh -i "$OTO_SSH_KEY_DIR/prod_key.pub" -o IdentitiesOnly=yes '
-            f"-o StrictHostKeyChecking=accept-new {_MUX} "
+            f"-o StrictHostKeyChecking=accept-new {_KNOWN} {_MUX} "
             "-p 2222 root@10.0.0.5`") in text
     # No key / no port / no name → keyless line, default port, host as label.
     assert ("**backup.lan** — `ssh -o StrictHostKeyChecking=accept-new "
-            f"{_MUX} -p 22 oto@backup.lan`") in text
+            f"{_KNOWN} {_MUX} -p 22 oto@backup.lan`") in text
 
 
 def test_provider_mux_gated_by_target_os():
@@ -408,6 +411,65 @@ def test_format_ssh_host_command():
         "ssh -o StrictHostKeyChecking=accept-new -p 22 backup.lan"
     )
     assert format_ssh_host_command({"name": "x"}, mux=True) is None  # no host
+
+
+def test_a_sandboxed_sessions_line_keeps_its_host_keys_in_its_home():
+    """Where the platform's sandbox wraps the session, ssh's own folder (from
+    the system's user list) cannot be made: the line names a host-key file
+    directly in the session's home. A paired computer's and a Windows
+    machine's lines are as they were."""
+    from core.sandbox import sandbox_render
+    from services.mcp.dynamic_context import format_ssh_host_command
+    from services.mcp.dynamic_providers import SANDBOXED_KNOWN_HOSTS
+    fv = {"host": "10.0.0.5", "port": "2222", "username": "root", "key_name": "prod_key"}
+    assert format_ssh_host_command(fv, mux=False, sandboxed=True) == (
+        'ssh -i "$OTO_SSH_KEY_DIR/prod_key.pub" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
+        " -o UserKnownHostsFile=/tmp/.ssh-known-hosts -p 2222 root@10.0.0.5")
+    # Directly in the home: ssh makes no folder for it.
+    assert SANDBOXED_KNOWN_HOSTS.rsplit("/", 1)[0] == sandbox_render.SESSION_HOME
+    assert format_ssh_host_command(fv, mux=False) == (
+        'ssh -i "$OTO_SSH_KEY_DIR/prod_key.pub" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
+        " -p 2222 root@10.0.0.5")
+    assert format_ssh_host_command(fv, mux=False, pipe_agent=True) == (
+        '"${OTO_SSH:-ssh}" -i "$OTO_SSH_KEY_DIR/prod_key.pub" -o IdentitiesOnly=yes'
+        " -o StrictHostKeyChecking=accept-new -p 2222 root@10.0.0.5")
+
+
+@pytest.mark.parametrize("kind, sandboxed", [(placement.KIND_COMPUTE, True), (placement.KIND_ADMIN_REMOTE, False),
+                                             (placement.KIND_USER_REMOTE, False)])
+def test_the_block_and_the_tool_give_one_session_the_same_line(kind, sandboxed):
+    from fastapi.testclient import TestClient
+
+    from core.session import session_state
+    from services.mcp.dynamic_context import _ssh_hosts_context
+    where = placement.PlacementCapabilities(kind=kind, machine_id="m", satellite_version="0.5.215", os="linux")
+    rows = _instances({"name": "prod", "host": "10.0.0.5", "username": "root", "key_name": "prod_key"})
+    with patch("storage.mcp.mcp_store.get_mcp_instances_for_agent", return_value=rows):
+        block = _ssh_hosts_context("agent", placement=where, user_role="editor")
+    p1, p2, p3 = _endpoint_patches(rows)
+    client = TestClient(_ssh_hosts_app(_session_user()))
+    with p1, p2, p3, _live_session():
+        ctx = session_state.get_session_security("sid-1")
+        session_state.set_session_security("sid-1", dataclasses.replace(ctx, placement=where))
+        command = client.get("/v1/agents/agent/ssh-hosts").json()["hosts"][0]["command"]
+    assert f"`{command}`" in block
+    assert ("UserKnownHostsFile" in command) is sandboxed
+    assert ("UserKnownHostsFile" in block) is sandboxed
+
+
+def test_a_managers_own_call_names_no_session_home():
+    from fastapi.testclient import TestClient
+
+    from auth.providers import UserContext
+    rows = _instances({"name": "prod", "host": "10.0.0.5", "username": "root"})
+    p1, p2, p3 = _endpoint_patches(rows)
+    manager = UserContext(sub="u", email="", name="", role="admin", agents=["agent"],
+                          agent_roles={"agent": "manager"})
+    client = TestClient(_ssh_hosts_app(manager))
+    with p1, p2, p3:
+        resp = client.get("/v1/agents/agent/ssh-hosts")
+    assert resp.status_code == 200
+    assert "UserKnownHostsFile" not in resp.json()["hosts"][0]["command"]
 
 
 def test_provider_block_cross_links_the_tool():

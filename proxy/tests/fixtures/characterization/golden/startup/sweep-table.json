@@ -72,6 +72,11 @@
   },
   {
    "coroutine": true,
+   "function": "_sweep_community_apps_weekly",
+   "name": "community apps weekly update sweep"
+  },
+  {
+   "coroutine": true,
    "function": "_sweep_agent_updates",
    "name": "agent template update sweep"
   },
@@ -79,6 +84,11 @@
    "coroutine": true,
    "function": "_sweep_tools_idle",
    "name": "docker tools idle sweep"
+  },
+  {
+   "coroutine": true,
+   "function": "_sweep_tool_jobs",
+   "name": "tool job sweep"
   }
  ],
  "pairs": true,

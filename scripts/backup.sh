@@ -4,39 +4,40 @@
 # documentation has the details).
 #
 #   backups/otodock-<version>-<YYYYmmdd-HHMMSS>/
-#     db.sql.gz        the database (pg_dump --clean --if-exists)
-#     env              the env file (JWT_SECRET, the credential key, every secret), 0600
-#     agents.tar.gz    the agents tree: workspaces, knowledge, config, users, apps;
-#                      every SQLite database copied through the SQLite backup API
-#     ssh-keys.tar.gz  the ssh-hosts private keys the ssh_hosts rows name
-#     sessions.tar.gz  the sessions tree: the connected OAuth accounts' token files
-#                      (<provider>-tokens/<username>/, the only copy), the session index
-#     manifest         KEY=value: the version, the time, the topology, the credential
-#                      key fingerprints, what is in the directory, complete=1 last
+#     db.sql.gz           the database (pg_dump --clean --if-exists)
+#     env                 the env file (JWT_SECRET, the credential key, every secret), 0600
+#     agents.tar.gz       the agents tree: workspaces, knowledge, config, users, apps;
+#                         every SQLite database copied through the SQLite backup API
+#     ssh-keys.tar.gz     the ssh-hosts private keys the ssh_hosts rows name
+#     sessions.tar.gz     the sessions tree: the connected OAuth accounts' token files
+#                         (<provider>-tokens/<username>/, the only copy), the session index
+#     recover-bin.tar.gz  the deleted and overwritten files the dashboard can restore
+#     tools.tar.gz        the community tools as installed, without what a tool builds again
+#     skills.tar.gz       the installed skills
+#     previews.tar.gz     the earlier versions of documents shown in a chat
+#     docker-compose.override.yml  the install's override, when it has one
+#     manifest            KEY=value: the version, the time, the topology, the credential
+#                         key fingerprints and the pass's mark, what is in the
+#                         directory, complete=1 last
 #
-#   scripts/backup.sh                        # the full set, into ./backups
+#   scripts/backup.sh                        # the full set, into the install's backups/
 #   scripts/backup.sh --db-only              # the database, the env file and the manifest
 #   OTODOCK_BACKUP_DIR=/srv/backups scripts/backup.sh
 #   OTODOCK_BACKUP_RETAIN=30 scripts/backup.sh         # keep the 30 newest runs (0 = all)
 #   OTODOCK_BACKUP_RETAIN_TREES=5 scripts/backup.sh    # keep the trees of the 5 newest (0 = all)
-#   OTODOCK_COMPOSE_PROJECT=other scripts/backup.sh    # a second install on this daemon
+#   OTODOCK_COMPOSE_PROJECT=other scripts/backup.sh    # a stack started under another project name
 #   OTODOCK_POSTGRES_CONTAINER=otodock-postgres scripts/backup.sh   # a Postgres that is not the
 #                                                      # project's otodock-postgres service
 #
-# Topology-agnostic: the dump runs through `docker exec` into the running
-# otodock-postgres container, so it works for the bare-metal stack
-# (docker-compose.t1.yml) and the containerised one (docker-compose.yml). On
-# the containerised stack the env file and the trees are the proxy
-# container's: the env file is its bind mount, the trees its volumes, read
-# inside the running container or, when it is stopped, through a one-off
-# container on its image. On bare metal the env file is config.env
-# (OTODOCK_ENV_FILE, $PLATFORM_CONFIG_DIR/config.env, the install's
-# config.env or .env) and the trees are the agents directory on this host
-# (OTODOCK_AGENTS_DIR, else $PLATFORM_DATA_DIR/agents, else ./agents), the
-# ssh keys under the install's mcps/custom/ssh-hosts/keys (OTODOCK_SSH_KEYS_DIR)
-# and the sessions directory (OTODOCK_SESSIONS_DIR, else
-# $PLATFORM_DATA_DIR/sessions, else ./sessions; absent: skipped with a note).
-# Setting OTODOCK_AGENTS_DIR always means this host.
+# The dump runs through `docker exec` into the running otodock-postgres
+# container on every install. A Docker install's env file and trees are its
+# proxy container's (its bind mount, its volumes), read inside it or through a
+# one-off container on its image. An install without Docker (a checkout whose
+# database is the t1 file's postgres service, or a shell that sets
+# OTODOCK_AGENTS_DIR or PLATFORM_DATA_DIR) reads the env file and the trees on
+# this host: the shared block below names each place. Its tools and skills
+# live in its checkout and are in no backup. A Docker install with no server
+# container takes --db-only.
 #
 # A live backup is crash-consistent per part: the dump is a snapshot, the
 # tree is read after it. Stop the proxy first for a set that agrees to the
@@ -46,10 +47,11 @@
 #
 # Exit status: 0 when every file was written; 3 when the run is usable but
 # not whole: a tree archive was written but one or more files or folders could
-# not be read (each named on stderr, the archive holds the rest, the manifest
-# says errors=1), or the trees did not fit the output disk and the run holds the
-# dump, the env file and the manifest alone (agents=skipped); 1 on any other
-# failure, with the run directory removed.
+# not be read or changed while they were copied (each named on stderr, the
+# archive holds the rest, the manifest says errors=1), or the trees did not fit
+# the output disk and the run holds the dump, the env file and the manifest
+# alone (agents=skipped), or the env file lacks a key the stored secrets need;
+# 1 on any other failure, with the run directory removed.
 #
 # Retention runs before the new run is written and touches only directories
 # named like a run (otodock-<version>-<YYYYmmdd-HHMMSS>[-N]), removing the
@@ -67,15 +69,16 @@ umask 077
 
 DB_USER="${POSTGRES_USER:-otodock}"
 DB_NAME="${POSTGRES_DB:-otodock}"
-OUT_DIR="${OTODOCK_BACKUP_DIR:-./backups}"
 RETAIN="${OTODOCK_BACKUP_RETAIN:-14}"
 RETAIN_TREES="${OTODOCK_BACKUP_RETAIN_TREES:-3}"
 # The compose project the platform's containers belong to. Set explicitly, a
-# container is never found by its bare name (a second install on one daemon).
+# container is never found by its bare name.
 PROJECT="${OTODOCK_COMPOSE_PROJECT:-otodock}"
 NAME_FALLBACK=true
 [ -z "${OTODOCK_COMPOSE_PROJECT:-}" ] || NAME_FALLBACK=false
 DB_ONLY=false
+# The command a person types for the stack (set with the topology below).
+COMPOSE="docker compose"
 for arg in "$@"; do
   case "$arg" in
     --db-only) DB_ONLY=true ;;
@@ -90,6 +93,156 @@ done
 say()  { echo "backup.sh: $*"; }
 warn() { echo "backup.sh: $*" >&2; }
 fail() { echo "backup.sh: error: $*" >&2; exit 1; }
+
+# --- the trees: one block in backup.sh and restore.sh ---
+# What a backup holds and where each part lives, held equal byte for byte in
+# the two scripts by a test. Each line of TREES is
+# "<archive name>|<manifest key>|<path in the proxy container>|<place on this
+# host>"; a place of "-" is a tree a bare-metal install keeps in its source
+# checkout (the tools, the skills), which a backup does not take.
+# shellcheck disable=SC2034  # one block for both scripts: each reads its own part
+OLDEST_RELEASE=2.0.0
+VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+|-dev)?$'
+
+# The install folder: the script's own folder when it sits beside
+# docker-compose.yml (a Docker install), else the one above scripts/ (an
+# install from source). An install from source holds the server's code: what
+# the install is decides how its files are reached, never which containers run.
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+# This script as a line a person runs from any folder: its whole path, and the project when not the default.
+SELF="bash $SCRIPT_DIR/$(basename -- "$0")"
+[ "$PROJECT" = otodock ] || SELF="OTODOCK_COMPOSE_PROJECT=$PROJECT $SELF"
+INSTALL_DIR="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
+[ -f "$SCRIPT_DIR/docker-compose.yml" ] && INSTALL_DIR="$SCRIPT_DIR"
+SOURCE_INSTALL=false
+[ -f "$INSTALL_DIR/proxy/app.py" ] && SOURCE_INSTALL=true
+
+# The value of the last active KEY= line of an env file (quotes and a
+# trailing comment dropped); fails when there is none.
+env_value() { # env_value <KEY> <file>
+  awk -v k="$1" -v q="'" '
+    { line = $0; sub(/\r$/, "", line); sub(/^[ \t]*/, "", line); sub(/^export[ \t]+/, "", line)
+      if (match(line, "^" k "[ \t]*=")) { v = substr(line, RLENGTH + 1); found = 1 } }
+    END {
+      if (!found) exit 1
+      sub(/^[ \t]+/, "", v)
+      f = substr(v, 1, 1)
+      if ((f == "\"" || f == q) && length(v) > 1 && index(substr(v, 2), f)) {
+        v = substr(v, 2); v = substr(v, 1, index(v, f) - 1)
+      } else {
+        sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+      }
+      print v
+    }' "$2"
+}
+
+# The files that may hold an install's settings: the server's own first
+# (OTODOCK_ENV_FILE, $PLATFORM_CONFIG_DIR/config.env), then the install
+# folder's and the current folder's, then /etc/otodock/config.env, where a
+# native install keeps them outside the checkout.
+settings_files() {
+  local f
+  for f in "${OTODOCK_ENV_FILE:-}" "${PLATFORM_CONFIG_DIR:-}/config.env" "$INSTALL_DIR/.env" \
+           "$INSTALL_DIR/config.env" ./.env ./config.env /etc/otodock/config.env; do
+    case "$f" in /config.env|/.env|"") continue ;; esac
+    [ -f "$f" ] && printf '%s\n' "$f"
+  done
+  return 0
+}
+
+# A key's value from the first of those files that sets it; empty when none does.
+config_value() { # config_value <KEY>
+  local f v
+  while IFS= read -r f; do
+    v="$(env_value "$1" "$f" 2>/dev/null || true)"
+    if [ -n "$v" ]; then
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done < <(settings_files)
+  return 0
+}
+
+# The settings file of an install from source: the first of those files that
+# is there; empty when none is.
+host_settings_file() {
+  local f
+  for f in "${OTODOCK_ENV_FILE:-}" "${PLATFORM_CONFIG_DIR:-}/config.env" \
+           "$INSTALL_DIR/config.env" "$INSTALL_DIR/.env" ./config.env ./.env /etc/otodock/config.env; do
+    case "$f" in /config.env|/.env|"") continue ;; esac
+    if [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
+  done
+}
+
+# With no setting, the install's own folders, wherever the script is started
+# from: a line in cron runs it from /. The data folder is the shell's
+# PLATFORM_DATA_DIR, else the settings file's line, else the install folder.
+DATA_DIR="${PLATFORM_DATA_DIR:-$(config_value PLATFORM_DATA_DIR)}"
+DATA_DIR="${DATA_DIR:-$INSTALL_DIR}"
+# shellcheck disable=SC2034  # one block for both scripts: each reads its own part
+OUT_DIR="${OTODOCK_BACKUP_DIR:-$INSTALL_DIR/backups}"
+TREES="agents|agents|/opt/otodock/agents|${OTODOCK_AGENTS_DIR:-$DATA_DIR/agents}
+ssh-keys|ssh_keys|/opt/otodock/mcps/custom/ssh-hosts/keys|${OTODOCK_SSH_KEYS_DIR:-$INSTALL_DIR/mcps/custom/ssh-hosts/keys}
+sessions|sessions|/opt/otodock/sessions|${OTODOCK_SESSIONS_DIR:-$DATA_DIR/sessions}
+recover-bin|recover_bin|/opt/otodock/recover-bin|$DATA_DIR/recover-bin
+tools|tools|/opt/otodock/mcps/community|-
+skills|skills|/opt/otodock/mcps/skills|-
+previews|previews|/opt/otodock/preview-snapshots|$DATA_DIR/preview-snapshots"
+# What the tools' archive leaves out: at the volume's top the Python builds uv
+# fetched (mcp_installer.interpreter_dirs), at the top of each tool's folder
+# what a tool travels without (mcp_tarball._EXCLUDE_DIRS). Tests hold both
+# equal to their owners.
+# shellcheck disable=SC2034  # one block for both scripts: each reads its own part
+TOOLS_LEAVE_OUT_TOP=".uv-python"
+# shellcheck disable=SC2034  # one block for both scripts: each reads its own part
+TOOLS_LEAVE_OUT_EACH="venv,.venv,node_modules,__pycache__,.git,screenshots,.mypy_cache,.pytest_cache,.cache"
+# The server's own Python on this host and in its image, and the key function
+# they run: a settings file's text on standard input, "<fingerprint> <label>"
+# out per key the server decrypts with (credential_keys.key_fingerprints, held
+# equal by a test), read by the server's loader and importing none of its code.
+HOST_PY=python3
+[ -x "$INSTALL_DIR/proxy/venv/bin/python" ] && HOST_PY="$INSTALL_DIR/proxy/venv/bin/python"
+IMAGE_PY=/opt/otodock/proxy/venv/bin/python
+KEY_FUNCTION_PY='
+import hashlib, hmac, io, sys
+from dotenv import dotenv_values
+cfg = dotenv_values(stream=io.StringIO(sys.stdin.read()))
+fp = lambda v: hmac.new(v.encode(), b"otodock secret floor", hashlib.sha256).hexdigest()[:32]
+whole, out = cfg.get("CREDENTIAL_ENCRYPTION_KEY") or "", {}
+keys = [k.strip() for k in whole.split(",") if k.strip()]
+for n, key in enumerate(keys, 1): out.setdefault(fp(key), "CREDENTIAL_ENCRYPTION_KEY entry %d" % n)
+if whole and whole not in keys: out.setdefault(fp(whole), "CREDENTIAL_ENCRYPTION_KEY as one value")
+if cfg.get("JWT_SECRET"): out.setdefault(fp(cfg["JWT_SECRET"]), "JWT_SECRET")
+print("\n".join(f + " " + label for f, label in out.items()))'
+# -I: the folder it runs from (often / or root's home, from cron) is not on its import path.
+key_fingerprints_of() { # key_fingerprints_of <image>: in a one-off container on it, else on this host
+  if [ -n "${1:-}" ]; then docker run --rm -i --network none --entrypoint "$IMAGE_PY" "$1" -I -c "$KEY_FUNCTION_PY"
+  else "$HOST_PY" -I -c "$KEY_FUNCTION_PY"; fi
+}
+record_key() { # record_key <record> <label>: the fingerprint the record gives that label
+  printf '%s' "$1" | sed -nE 's/.*"([0-9a-f]{32})"[[:space:]]*:[[:space:]]*"'"$2"'".*/\1/p' | head -n1
+}
+# The keys a backup's secrets need: its first key alone when the server's pass
+# was done for it (credential_rows_key), else every key its record names but
+# the whole line read as one value (1.7.0's key), which no step can add.
+required_keys() { # required_keys <record> <rows key>
+  local first whole
+  first="$(record_key "$1" "CREDENTIAL_ENCRYPTION_KEY entry 1")"
+  whole="$(record_key "$1" "CREDENTIAL_ENCRYPTION_KEY as one value")"
+  if [ -n "$2" ] && [ "$2" = "$first" ]; then echo "$first"
+  else printf '%s' "$1" | grep -oE '[0-9a-f]{32}' | grep -vx "${whole:-none}" | sort -u || true; fi
+}
+key_names() { # key_names <record> <fingerprints, one a line>: " <label> <8 characters>…" each, ";" between
+  local fp label out=""
+  while IFS= read -r fp; do
+    [ -n "$fp" ] || continue
+    label="$(printf '%s' "$1" | sed -nE 's/.*"'"$fp"'"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n1)"
+    [ -n "$label" ] || label="$(printf '%s' "$1" | sed -nE 's/.*"([A-Z_]+)"[[:space:]]*:[[:space:]]*\[[^]]*"'"$fp"'".*/\1/p' | head -n1)"
+    out="$out ${label:-a key} ${fp:0:8}…;"
+  done <<< "$2"
+  printf '%s' "${out%;}"
+}
+# --- end of the trees ---
 
 # A run that stops before its manifest leaves nothing behind.
 RUN_DIR=""
@@ -119,7 +272,7 @@ ADMIN=(/opt/otodock/proxy/venv/bin/python /opt/otodock/proxy/admin_cli.py)
 COMPUTE_SIGNIN_S=120
 take_work_again() {
   $DRAIN_ASKED || return 0
-  docker exec "$PROXY_CID" "${ADMIN[@]}" resume >/dev/null 2>&1 || true
+  docker exec "$PROXY_CID" ${ADMIN[@]+"${ADMIN[@]}"} resume >/dev/null 2>&1 || true
   DRAIN_ASKED=false
 }
 compute_back() {
@@ -127,9 +280,9 @@ compute_back() {
   [ -z "$HOLD_PID" ] || { kill "$HOLD_PID" 2>/dev/null || true; wait "$HOLD_PID" 2>/dev/null || true; HOLD_PID=""; }
   if [ -n "$COMPUTE_CID" ]; then
     if ! docker start "$COMPUTE_CID" >/dev/null 2>&1; then
-      warn "the compute service did not start again: docker compose start otodock-compute"
-    elif $DRAIN_ASKED && ! docker exec "$PROXY_CID" "${ADMIN[@]}" compute --wait "$COMPUTE_SIGNIN_S" >/dev/null 2>&1; then
-      warn "the compute service did not sign in within $COMPUTE_SIGNIN_S seconds: chats, tasks and calls are refused until it does. To see why, run: docker compose logs otodock-compute"
+      warn "the compute service did not start again: $COMPOSE start otodock-compute"
+    elif $DRAIN_ASKED && ! docker exec "$PROXY_CID" ${ADMIN[@]+"${ADMIN[@]}"} compute --wait "$COMPUTE_SIGNIN_S" >/dev/null 2>&1; then
+      warn "the compute service did not sign in within $COMPUTE_SIGNIN_S seconds: chats, tasks and calls are refused until it does. To see why, run: $COMPOSE logs otodock-compute"
     fi
     COMPUTE_CID=""
   fi
@@ -149,7 +302,7 @@ renew_hold() {
   while :; do
     sleep "$HOLD_RENEW_S" & wait "$!" || exit 0
     kill -0 "$$" 2>/dev/null || exit 0
-    docker exec "$PROXY_CID" "${ADMIN[@]}" drain --quiet & wait "$!" || true
+    docker exec "$PROXY_CID" ${ADMIN[@]+"${ADMIN[@]}"} drain --quiet & wait "$!" || true
   done
 }
 
@@ -183,29 +336,6 @@ platform_container() {  # <compose service> [<bare-metal container_name>] [-a]
   printf '%s' "$ids"
 }
 
-# The value of the last active KEY= line of an env file (quotes and a
-# trailing comment dropped); fails when there is none.
-env_value() { # env_value <KEY> <file>
-  awk -v k="$1" -v q="'" '
-    { line = $0; sub(/\r$/, "", line); sub(/^[ \t]*/, "", line); sub(/^export[ \t]+/, "", line)
-      if (match(line, "^" k "[ \t]*=")) { v = substr(line, RLENGTH + 1); found = 1 } }
-    END {
-      if (!found) exit 1
-      sub(/^[ \t]+/, "", v)
-      f = substr(v, 1, 1)
-      if ((f == "\"" || f == q) && length(v) > 1 && index(substr(v, 2), f)) {
-        v = substr(v, 2); v = substr(v, 1, index(v, f) - 1)
-      } else {
-        sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
-      }
-      print v
-    }' "$2"
-}
-
-# The one version rule (storage/schema.py::parse_version): X.Y.Z, X.Y.Z-rcN
-# older than it, X.Y.Z-dev older than every rc; anything else is unknown.
-VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+|-dev)?$'
-
 # --- the containers and the topology -----------------------------------------
 PG_CID="$(platform_container otodock-postgres otodock-postgres)" || exit 1
 [ -n "$PG_CID" ] || fail "no running otodock-postgres container found (project $PROJECT; is the stack up?)"
@@ -217,14 +347,34 @@ if [ -n "$PROXY_CID" ]; then
   # The image by id: a tag can move under a stopped container (a rebuild).
   IMAGE="$(docker inspect -f '{{.Image}}' "$PROXY_CID" 2>/dev/null || true)"
 fi
-TOPOLOGY=host
-[ -n "$PROXY_CID" ] && [ -z "${OTODOCK_AGENTS_DIR:-}" ] && TOPOLOGY=docker
-
-# Where this script lives: the install folder is the one above scripts/, or
-# the script's own folder when it sits beside docker-compose.yml.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-INSTALL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-[ -f "$SCRIPT_DIR/docker-compose.yml" ] && INSTALL_DIR="$SCRIPT_DIR"
+# What the install is decides how its trees are read, never which containers
+# happen to run. A Docker install reads them through its server container: a
+# folder with the stack's compose file and no code always is one; a checkout is
+# one when its database is the stack's own service, otodock-postgres, and an
+# install without Docker when it runs the t1 file's postgres. A shell that
+# names the folders (OTODOCK_AGENTS_DIR, PLATFORM_DATA_DIR) means this host.
+PG_SERVICE="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$PG_CID" 2>/dev/null || true)"
+if [ -n "${OTODOCK_AGENTS_DIR:-}" ] || [ -n "${PLATFORM_DATA_DIR:-}" ]; then
+  TOPOLOGY=host
+elif [ -n "$PROXY_CID" ] || [ "$PG_SERVICE" = otodock-postgres ] || { [ -f "$SCRIPT_DIR/docker-compose.yml" ] && ! $SOURCE_INSTALL; }; then
+  TOPOLOGY=docker
+else
+  TOPOLOGY=host
+fi
+# The command a person types for the stack: scripts/compose.sh in a checkout
+# that runs in Docker, Compose in a Docker install's folder.
+if $SOURCE_INSTALL; then
+  COMPOSE="bash $INSTALL_DIR/scripts/compose.sh"
+  [ "$PROJECT" = otodock ] || COMPOSE="COMPOSE_PROJECT_NAME=$PROJECT $COMPOSE"
+else
+  COMPOSE="docker compose"
+  [ "$PROJECT" = otodock ] || COMPOSE="docker compose -p $PROJECT"
+fi
+if [ "$TOPOLOGY" = docker ] && [ -z "$PROXY_CID" ] && [ "$DB_ONLY" = false ]; then
+  fail "this install runs in Docker, and its server container is not there (project $PROJECT): the
+  backup reads the files through it. Start OtoDock once ($COMPOSE up -d) and run this backup again,
+  or take the database alone: $SELF --db-only"
+fi
 
 # A path inside the proxy container, as the running container or a one-off
 # on its image sees it. `in_proxy <cmd...>` runs a command there.
@@ -254,17 +404,14 @@ mount_source() { # mount_source <destination>: the host path bind-mounted there
 # --- the env file ------------------------------------------------------------
 ENV_FILE=""
 ENV_READER=""   # how to read it: "host" (cat) or "docker" (through the container)
-if [ "$TOPOLOGY" = docker ]; then
+if [ "$TOPOLOGY" = docker ] && [ -n "$PROXY_CID" ]; then
   ENV_FILE="$(mount_source /opt/otodock/config.env)"
   if [ -n "$ENV_FILE" ]; then
     if [ -r "$ENV_FILE" ]; then ENV_READER=host; else ENV_READER=docker; fi
   fi
 else
-  for f in "${OTODOCK_ENV_FILE:-}" "${PLATFORM_CONFIG_DIR:-}/config.env" \
-           "$INSTALL_DIR/config.env" "$INSTALL_DIR/.env" ./config.env ./.env; do
-    case "$f" in /config.env|/.env|"") continue ;; esac
-    if [ -f "$f" ]; then ENV_FILE="$f"; ENV_READER=host; break; fi
-  done
+  ENV_FILE="$(host_settings_file)"
+  [ -z "$ENV_FILE" ] || ENV_READER=host
 fi
 read_env_file() {
   if [ "$ENV_READER" = docker ]; then
@@ -286,32 +433,43 @@ if [ -z "$ENV_FILE" ]; then
 fi
 
 # --- the trees ---------------------------------------------------------------
-# The sessions tree holds the connected OAuth accounts' token files, the only
-# copy of them (the account rows in the database name the account, the file
-# holds the tokens), beside the session index and the build outputs the boot
-# rebuilds. Absent (a volume the proxy does not mount, a directory this host
-# does not have): skipped with a note, the rest of the backup unchanged.
-AGENTS_DIR=""
-AGENTS_VOL=""
-KEYS_DIR=""
-KEYS_VOL=""
-SESSIONS_DIR=""
-SESSIONS_VOL=""
+# Each tree of TREES: on Docker the volume the proxy mounts at its path, on bare
+# metal its folder on this host. One the proxy does not mount, or this host does
+# not have, is not in the run (its manifest line says skipped). The agents tree
+# is required. A missing sessions tree is named: it holds the connected OAuth
+# accounts' token files, the only copy of them.
+TREE_ROWS=()   # "<archive name>|<manifest key>|<path in the container>|<volume>|<host dir>"
+PARTS_LEFT=""  # the parts this install does not have, said with the archives
+skip_tree() { case "$1" in agents|sessions) ;; *) PARTS_LEFT="$PARTS_LEFT$1.tar.gz: not in this backup, $2.
+" ;; esac; }
 if [ "$DB_ONLY" = false ]; then
-  if [ "$TOPOLOGY" = docker ]; then
-    AGENTS_VOL="$(mount_name /opt/otodock/agents)"
-    KEYS_VOL="$(mount_name /opt/otodock/mcps/custom/ssh-hosts/keys)"
-    SESSIONS_VOL="$(mount_name /opt/otodock/sessions)"
-    [ -n "$AGENTS_VOL" ] || fail "the proxy container mounts no volume at /opt/otodock/agents"
-    [ -n "$SESSIONS_VOL" ] || warn "the proxy container mounts no volume at /opt/otodock/sessions: the connected OAuth accounts' tokens are not in this backup"
-  else
-    AGENTS_DIR="${OTODOCK_AGENTS_DIR:-${PLATFORM_DATA_DIR:-.}/agents}"
-    { [ -d "$AGENTS_DIR" ] && [ -r "$AGENTS_DIR" ] && [ -x "$AGENTS_DIR" ]; } || fail "agents directory not readable at $AGENTS_DIR (set OTODOCK_AGENTS_DIR)"
-    KEYS_DIR="${OTODOCK_SSH_KEYS_DIR:-$INSTALL_DIR/mcps/custom/ssh-hosts/keys}"
-    SESSIONS_DIR="${OTODOCK_SESSIONS_DIR:-${PLATFORM_DATA_DIR:-.}/sessions}"
-    if [ ! -d "$SESSIONS_DIR" ]; then
-      warn "no sessions directory at $SESSIONS_DIR (set OTODOCK_SESSIONS_DIR): the connected OAuth accounts' tokens are not in this backup"
-      SESSIONS_DIR=""
+  while IFS='|' read -r t_name t_key t_path t_dir; do
+    t_vol=""
+    if [ "$TOPOLOGY" = docker ]; then
+      t_vol="$(mount_name "$t_path")"
+      t_dir=""
+      [ -n "$t_vol" ] || { skip_tree "$t_name" "the server mounts no volume at $t_path"; continue; }
+    elif [ "$t_dir" = - ] || [ ! -d "$t_dir" ]; then
+      [ "$t_dir" = - ] || skip_tree "$t_name" "there is no folder $t_dir"
+      continue
+    fi
+    TREE_ROWS+=("$t_name|$t_key|$t_path|$t_vol|$t_dir")
+  done <<< "$TREES"
+  if ! grep -q '^agents|' <<< "$(printf '%s\n' ${TREE_ROWS[@]+"${TREE_ROWS[@]}"})"; then
+    if [ "$TOPOLOGY" = docker ]; then
+      fail "the proxy container mounts no volume at /opt/otodock/agents"
+    fi
+    fail "agents directory not readable at ${OTODOCK_AGENTS_DIR:-$DATA_DIR/agents} (set OTODOCK_AGENTS_DIR)"
+  fi
+  _agents_dir="$(printf '%s\n' ${TREE_ROWS[@]+"${TREE_ROWS[@]}"} | sed -n 's/^agents|[^|]*|[^|]*|[^|]*|//p')"
+  if [ -n "$_agents_dir" ] && ! { [ -r "$_agents_dir" ] && [ -x "$_agents_dir" ]; }; then
+    fail "agents directory not readable at $_agents_dir (set OTODOCK_AGENTS_DIR)"
+  fi
+  if ! grep -q '^sessions|' <<< "$(printf '%s\n' ${TREE_ROWS[@]+"${TREE_ROWS[@]}"})"; then
+    if [ "$TOPOLOGY" = docker ]; then
+      warn "the proxy container mounts no volume at /opt/otodock/sessions: the connected OAuth accounts' tokens are not in this backup"
+    else
+      warn "no sessions directory at ${OTODOCK_SESSIONS_DIR:-$DATA_DIR/sessions} (set OTODOCK_SESSIONS_DIR): the connected OAuth accounts' tokens are not in this backup"
     fi
   fi
 fi
@@ -331,14 +489,12 @@ if ! [[ "$VERSION" =~ $VERSION_RE ]]; then
   [[ "$VERSION" =~ $VERSION_RE ]] || VERSION=unknown
 fi
 VERSION="${VERSION#v}"
-KEYS_JSON="$(psql_value "SELECT value FROM platform_settings WHERE key = 'credential_key_fingerprints'")"
-FLOOR_JSON="$(psql_value "SELECT value FROM platform_settings WHERE key = 'secret_floor_fingerprints'")"
 
 # --- the output directory --------------------------------------------------------
 mkdir -p "$OUT_DIR"
 OUT_ABS="$(cd "$OUT_DIR" && pwd -P)"
-if [ -n "$AGENTS_DIR" ]; then
-  case "$OUT_ABS/" in "$(cd "$AGENTS_DIR" && pwd -P)"/*) fail "OTODOCK_BACKUP_DIR is inside the agents directory: the env file would be readable by agents and synced to remote machines, and the archive would hold itself" ;; esac
+if [ "$TOPOLOGY" = host ] && [ "$DB_ONLY" = false ]; then
+  case "$OUT_ABS/" in "$(cd "$_agents_dir" && pwd -P)"/*) fail "OTODOCK_BACKUP_DIR is inside the agents directory: the env file would be readable by agents and synced to remote machines, and the archive would hold itself" ;; esac
   # The bare-metal compute unit reads the whole install folder but its
   # backups/ folder (proxy/compute.service, InaccessiblePaths).
   _install="$(cd "$INSTALL_DIR" && pwd -P)"
@@ -357,7 +513,7 @@ fi
 _lock=0
 [ "$DB_ONLY" = true ] || { exec 9>>"$OUT_DIR/.backup.lock" && flock -n -E 40 9; } 2>/dev/null || _lock=$?
 [ "$_lock" != 40 ] || fail "Another backup is running. Wait for it to finish, then run this one again."
-if [ "$(stat -c '%a' "$OUT_DIR" 2>/dev/null || echo '')" != "700" ]; then
+if [ "$(stat -c '%a' "$OUT_DIR" 2>/dev/null || stat -f '%Lp' "$OUT_DIR" 2>/dev/null || echo '')" != "700" ]; then
   warn "$OUT_DIR is not 0700: backups there are readable by other accounts; chmod 700 it"
 fi
 
@@ -365,9 +521,8 @@ fi
 # Runs first, so the space it frees is there for the tree, and counts the run
 # about to be written as the newest: the N newest complete runs stay whole
 # (RETAIN), the trees of the runs past RETAIN_TREES go (the dump, the env file
-# and the manifest stay, the manifest marks the agents, ssh_keys and sessions
-# trees pruned). Only a directory
-# named like a run is a candidate, and pruning removes the files this script
+# and the manifest stay, the manifest marks each tree of the table pruned).
+# Only a directory named like a run is a candidate, and pruning removes the files this script
 # writes and then the empty directory, so a folder holding anything else
 # survives (a backup folder in $HOME or /srv has siblings). A run directory
 # without a manifest older than a day (a run killed before its trap) goes the
@@ -378,14 +533,14 @@ fi
 # default awk of Debian and Ubuntu, has no interval expressions ({8}), and a
 # match that never matches would sort every run as "0" and prune by name.
 RUN_RE='^otodock-(unknown|v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+|-dev)?)-[0-9]{8}-[0-9]{6}(-[0-9]+)?$'
-RUN_FILES="db.sql.gz env agents.tar.gz ssh-keys.tar.gz sessions.tar.gz manifest"
+RUN_FILES="db.sql.gz env manifest docker-compose.override.yml $(printf '%s\n' "$TREES" | cut -d'|' -f1 | sed 's/$/.tar.gz/' | paste -sd' ' -)"
 remove_run() { # remove_run <dir>: the files this script writes, then the directory when empty
   local f
   for f in $RUN_FILES; do rm -f "$1/$f" "$1/$f.part"; done
   rmdir "$1" 2>/dev/null || warn "$1 holds files this script did not write: left in place"
 }
 prune_runs() {
-  local runs dir tree i=1
+  local runs dir tree i=1 h=1 n
   runs="$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -type d -name 'otodock-*' 2>/dev/null \
     | awk 'BEGIN { d = "[0-9]"; re = d d d d d d d d "-" d d d d d d "(-[0-9]+)?$" }
            { t = $0; if (match(t, re)) t = substr(t, RSTART); else t = "0"; print t " " $0 }' \
@@ -397,18 +552,20 @@ prune_runs() {
       [ -z "$(find "$dir" -maxdepth 0 -mtime +0 2>/dev/null)" ] || remove_run "$dir"
       continue
     fi
+    # A run without the keys (credential_keys_held=0) never counts against one that holds them.
     i=$((i + 1))
-    if [ "$RETAIN" -gt 0 ] && [ "$i" -gt "$RETAIN" ]; then
+    if grep -qx 'credential_keys_held=0' "$dir/manifest"; then n=$i; else h=$((h + 1)); n=$h; fi
+    if [ "$RETAIN" -gt 0 ] && [ "$n" -gt "$RETAIN" ]; then
       remove_run "$dir"
       continue
     fi
     if [ "$RETAIN_TREES" -gt 0 ] && [ "$i" -gt "$RETAIN_TREES" ]; then
-      for tree in agents ssh-keys sessions; do
+      while IFS='|' read -r tree key _; do
         if [ -f "$dir/$tree.tar.gz" ]; then
           rm -f "$dir/$tree.tar.gz"
-          sed -i "s/^$(printf '%s' "$tree" | tr - _)=present$/$(printf '%s' "$tree" | tr - _)=pruned/" "$dir/manifest"
+          sed "s/^$key=present$/$key=pruned/" "$dir/manifest" > "$dir/manifest.part" && mv -f "$dir/manifest.part" "$dir/manifest"
         fi
-      done
+      done <<< "$TREES"
     fi
   done <<< "$runs"
 }
@@ -427,9 +584,12 @@ tree_kib() { # tree_kib <volume or ''> <path in the container> <host dir or ''>:
 }
 TREES_SKIPPED=""
 if [ "$DB_ONLY" = false ]; then
-  NEED_K="$(tree_kib "$AGENTS_VOL" /opt/otodock/agents "$AGENTS_DIR")"
-  SESSIONS_K="$(tree_kib "$SESSIONS_VOL" /opt/otodock/sessions "$SESSIONS_DIR")"
-  if [[ "$NEED_K" =~ ^[0-9]+$ ]] && [[ "$SESSIONS_K" =~ ^[0-9]+$ ]]; then NEED_K=$((NEED_K + SESSIONS_K)); fi
+  NEED_K=0
+  for row in ${TREE_ROWS[@]+"${TREE_ROWS[@]}"}; do
+    IFS='|' read -r _ _ t_path t_vol t_dir <<< "$row"
+    t_k="$(tree_kib "$t_vol" "$t_path" "$t_dir")"
+    if [[ "$t_k" =~ ^[0-9]+$ ]] && [[ "$NEED_K" =~ ^[0-9]+$ ]]; then NEED_K=$((NEED_K + t_k)); else NEED_K=""; fi
+  done
   FREE_K="$(df -Pk "$OUT_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
   if [[ "$NEED_K" =~ ^[0-9]+$ ]] && [[ "$FREE_K" =~ ^[0-9]+$ ]] && [ "$NEED_K" -gt "$FREE_K" ]; then
     TREES_SKIPPED="not enough free space in $OUT_DIR for the trees ($((NEED_K / 1024)) MB, $((FREE_K / 1024)) MB free): the database, the env file and the manifest are written, the trees are not. Free space, point OTODOCK_BACKUP_DIR elsewhere, or pass --db-only."
@@ -446,6 +606,11 @@ while ! mkdir "$RUN_DIR" 2>/dev/null; do
   RUN_DIR="$OUT_DIR/otodock-$VERSION-$TS-$_n"
 done
 say "writing $RUN_DIR (OtoDock $VERSION, $TOPOLOGY)"
+if [ -z "${OTODOCK_BACKUP_DIR:-}" ] && [ ! -f "$INSTALL_DIR/docker-compose.yml" ] \
+    && [ ! -f "$INSTALL_DIR/config.env" ] && [ ! -f "$INSTALL_DIR/.env" ]; then
+  warn "$INSTALL_DIR holds no docker-compose.yml and no settings file, so this script may not sit in
+  the install folder. The backup goes to $OUT_DIR. To choose the folder, set OTODOCK_BACKUP_DIR."
+fi
 
 # --- the compute machine -----------------------------------------------------------
 # A backup never reads a live compute machine: the server waits for the open
@@ -462,7 +627,7 @@ if [ -n "$_compute" ] && [ "$TOPOLOGY" = docker ] && [ "$DB_ONLY" = false ] \
   COMPUTE_CID="$_compute"
   if $PROXY_RUNNING; then
     DRAIN_ASKED=true
-    docker exec "$PROXY_CID" "${ADMIN[@]}" drain --quiet >&2 || true
+    docker exec "$PROXY_CID" ${ADMIN[@]+"${ADMIN[@]}"} drain --quiet >&2 || true
     renew_hold >/dev/null 2>&1 9>&- &
     HOLD_PID=$!
   fi
@@ -471,10 +636,18 @@ if [ -n "$_compute" ] && [ "$TOPOLOGY" = docker ] && [ "$DB_ONLY" = false ] \
 fi
 
 # --- the database ----------------------------------------------------------------
+# The pass's mark holds only for values written after it was set: it is read
+# before the dump and after it, and kept only when both reads agree.
+ROWS_KEY="$(psql_value "SELECT value FROM platform_settings WHERE key = 'credential_rows_key'")"
 DB_OUT="$RUN_DIR/db.sql.gz"
 docker exec "$PG_CID" pg_dump -U "$DB_USER" --clean --if-exists "$DB_NAME" | gzip > "$DB_OUT.part"
 mv "$DB_OUT.part" "$DB_OUT"
 say "database: $(du -h "$DB_OUT" | cut -f1)"
+# The record of the keys after the dump, the env file after the record: a record
+# never names a key the copied env file lacks, and the dump holds no secret
+# under a key the record does not name.
+KEYS_JSON="$(psql_value "SELECT value FROM platform_settings WHERE key = 'credential_key_fingerprints'")"
+[ "$(psql_value "SELECT value FROM platform_settings WHERE key = 'credential_rows_key'")" = "$ROWS_KEY" ] || ROWS_KEY=""
 
 # --- the env file -----------------------------------------------------------------
 HAS_ENV=0
@@ -484,6 +657,34 @@ if [ -n "$ENV_FILE" ]; then
   chmod 600 "$RUN_DIR/env"
   HAS_ENV=1
   say "env file: $ENV_FILE"
+fi
+# The env file copied must hold every key the record asks (a key set only in the environment opens
+# nothing). A run that fails or skips the check says so; one that fails it ends 3 and is marked
+# credential_keys_held=0, so it never pushes a run that holds the keys out of retention.
+KEY_MISSING=false
+if [ "$HAS_ENV" = 1 ] && [ -z "$KEYS_JSON" ]; then
+  say "credential keys: not checked, the database holds no record of them."
+elif [ "$HAS_ENV" = 1 ] && [ "$TOPOLOGY" = docker ] && [ -z "$IMAGE" ]; then
+  say "credential keys: not checked, no image of the server to read $ENV_FILE with."
+elif [ "$HAS_ENV" = 1 ]; then
+  HELD="$(key_fingerprints_of "$IMAGE" < "$RUN_DIR/env" 2>/dev/null | cut -d' ' -f1 | sort -u || true)"
+  MISSING="$(comm -23 <(required_keys "$KEYS_JSON" "$ROWS_KEY") <(printf '%s\n' "$HELD") || true)"
+  if [ -z "$HELD" ]; then
+    KEY_MISSING=true
+    warn "The keys to the stored passwords and sign-ins in $ENV_FILE could not be checked: the
+  server's Python did not run. Check that the file holds the CREDENTIAL_ENCRYPTION_KEY line."
+  elif [ -n "$MISSING" ]; then
+    KEY_MISSING=true
+    warn "This backup cannot open the stored passwords and sign-ins: $ENV_FILE lacks their key
+  (missing:$(key_names "$KEYS_JSON" "$MISSING")). Put its line back, or add it. Then run the backup again."
+  fi
+fi
+# The install's override is the only record of its shared folders.
+HAS_OVERRIDE=0
+if [ "$TOPOLOGY" = docker ] && [ -f "$INSTALL_DIR/docker-compose.override.yml" ]; then
+  cp "$INSTALL_DIR/docker-compose.override.yml" "$RUN_DIR/docker-compose.override.yml"
+  HAS_OVERRIDE=1
+  say "override: $INSTALL_DIR/docker-compose.override.yml"
 fi
 
 # --- the trees -------------------------------------------------------------------
@@ -496,12 +697,12 @@ fi
 # followed, a file read only once it is a regular file; links are kept as links,
 # FIFOs and devices skipped. SQLite opens by name, so its open runs in a child
 # with a time limit, and the files it opened must be the ones the walk holds.
-# Per-file errors are counted (exit 3, the archive whole), and so is a folder
-# that cannot be read; a file that vanished or changed between the walk and the
-# read, and an entry whose path is too long for restore.sh to write back, are
-# skipped and counted; only a failure of the stream itself, and a file that
-# shrinks while it is read, end the program mid-archive. A `.pre-restore-<TS>`
-# folder at the root is left out.
+# Per-file errors are counted (exit 3, the archive whole), and so are a folder
+# that cannot be read and a file that shrinks while it is read (padded to the
+# size its header names, and named); a file that vanished or changed between
+# the walk and the read, and an entry whose path is too long for restore.sh to
+# write back, are skipped and counted; only a failure of the stream itself ends
+# the program mid-archive. A `.pre-restore-<TS>` folder at the root is left out.
 TREE_PY=$(cat <<'PY'
 import sys
 
@@ -523,6 +724,10 @@ import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 root = os.path.abspath(sys.argv[1])
+# What a tree leaves out (the tools'): names at its top, names at the top of
+# each folder at its top. A deeper folder of such a name is kept.
+LEAVE_TOP = set(filter(None, (sys.argv[2] if len(sys.argv) > 2 else "").split(",")))
+LEAVE_EACH = set(filter(None, (sys.argv[3] if len(sys.argv) > 3 else "").split(",")))
 out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz")
 errors = skipped = n_db = n_files = 0
 MAGIC = b"SQLite format 3\x00"
@@ -774,19 +979,41 @@ def add_sqlite(folder, name, rel, st, fd):
             info.mtime = st.st_mtime
             info.uid, info.gid = st.st_uid, st.st_gid
             out.addfile(info, fh)
+            # The scratch copy goes; a later file on its inode is no link to it.
+            out.inodes.pop((held[1].st_ino, held[1].st_dev), None)
         n_db += 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+class Bounded:
+    """A file read up to the size its member's header names. A file that
+    shrank while it was read is padded with zeros to that size, so the archive
+    stays whole, and ``short`` says so."""
+
+    def __init__(self, fh, size):
+        self.fh, self.left, self.short = fh, size, False
+
+    def read(self, n=-1):
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        data = self.fh.read(n) if n else b""
+        if len(data) < n:
+            self.short = True
+            data += bytes(n - len(data))
+        self.left -= len(data)
+        return data
+
+
 def add_regular(folder, name, rel, st):
     """A regular file the walk listed, opened through ``leaf``: a database is
-    copied through SQLite, any other file archived from the descriptor."""
-    global n_files
+    copied through SQLite, any other file archived from the descriptor. One
+    that shrank while it was read is named and counted as an error, the run
+    goes on."""
+    global n_files, errors
     try:
         held = leaf(name, folder)
     except FileNotFoundError:
-        return skip(rel)
+        return skip(rel, "gone before it was copied")
     except OSError as e:
         if e.errno == errno.ELOOP:
             return skip(rel, "changed while being read")
@@ -806,8 +1033,14 @@ def add_regular(folder, name, rel, st):
     with os.fdopen(fd, "rb") as fh:
         if now.st_size != st.st_size:
             return skip(rel, "changed while being read")
-        out.addfile(out.gettarinfo(arcname="./" + rel, fileobj=fh), fh)
+        info = out.gettarinfo(arcname="./" + rel, fileobj=fh)
+        body = Bounded(fh, info.size)
+        out.addfile(info, body)
     n_files += 1
+    if body.short:
+        errors += 1
+        print(f"{os.path.join(root, rel)} changed while it was copied. The copy in this backup may be damaged.",
+              file=sys.stderr)
 
 
 # A scope's engine folder (<agent>/workspace/.claude, <agent>/users/<u>/.codex,
@@ -847,10 +1080,13 @@ def enter(folder, rel):
     if rel:
         out.addfile(out.gettarinfo(".", arcname="./" + rel))
     engine = engine_folder(rel)
+    left_out = LEAVE_TOP if not rel else LEAVE_EACH if "/" not in rel else ()
     folders = []
     for name in names:
         if engine and (name in ("own", SIGN_IN[engine])
                        or (engine == ".codex" and name.startswith(".auth-"))):
+            continue
+        if name in left_out:
             continue
         sub = f"{rel}/{name}" if rel else name
         if len(os.fsencode(sub)) > LONGEST:
@@ -933,13 +1169,19 @@ PY
 )
 
 TREE_RC=0
-archive_tree() { # archive_tree <out file> <volume or ''> <path in the container> <host dir or ''>
+archive_tree() { # archive_tree <out file> <volume or ''> <path in the container> <host dir or ''> [<left out at the top> <left out in each folder>]
   local out="$1" vol="$2" cpath="$3" hdir="$4" rc=0
+  shift 4
   if [ "$TOPOLOGY" = docker ]; then
-    printf '%s\n' "$TREE_PY" | in_proxy_volume "$vol" "$cpath" python3 - "$cpath" > "$out.part" || rc=$?
+    printf '%s\n' "$TREE_PY" | in_proxy_volume "$vol" "$cpath" python3 - "$cpath" "$@" > "$out.part" 2> "$out.err" || rc=$?
   else
-    printf '%s\n' "$TREE_PY" | python3 - "$hdir" > "$out.part" || rc=$?
+    printf '%s\n' "$TREE_PY" | python3 - "$hdir" "$@" > "$out.part" 2> "$out.err" || rc=$?
   fi
+  # The files the program names, a file inside the server's container named by
+  # its volume (<volume>:<path in it>); its last line, the counts, goes with
+  # the archive's size.
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then sed '$d' "$out.err"; else cat "$out.err"; fi \
+    | if [ -n "$vol" ]; then sed "s|$cpath/|$vol:|g"; else cat; fi >&2
   # 0: whole. 3: whole, files missing (named above). Anything else (no
   # python3, the container gone, a crash, a failed write mid-stream) is a cut
   # archive: fail, the trap removes the run directory.
@@ -948,23 +1190,22 @@ archive_tree() { # archive_tree <out file> <volume or ''> <path in the container
     *) fail "the tree archive failed (exit $rc, see above); no backup kept" ;;
   esac
   [ "$rc" = 0 ] || TREE_RC=3
-  say "$(basename "$out"): $(du -h "$out" | cut -f1)"
+  say "$(basename "$out"): $(du -h "$out" | cut -f1), $(tail -n1 "$out.err")"
+  rm -f "$out.err"
 }
 
-HAS_AGENTS=skipped
-HAS_KEYS=skipped
-HAS_SESSIONS=skipped
+TREES_TAKEN=" "
 if [ "$DB_ONLY" = false ] && [ -z "$TREES_SKIPPED" ]; then
-  archive_tree "$RUN_DIR/agents.tar.gz" "$AGENTS_VOL" /opt/otodock/agents "$AGENTS_DIR"
-  HAS_AGENTS=present
-  if { [ "$TOPOLOGY" = docker ] && [ -n "$KEYS_VOL" ]; } || { [ "$TOPOLOGY" = host ] && [ -d "$KEYS_DIR" ]; }; then
-    archive_tree "$RUN_DIR/ssh-keys.tar.gz" "$KEYS_VOL" /opt/otodock/mcps/custom/ssh-hosts/keys "$KEYS_DIR"
-    HAS_KEYS=present
-  fi
-  if [ -n "$SESSIONS_VOL" ] || [ -n "$SESSIONS_DIR" ]; then
-    archive_tree "$RUN_DIR/sessions.tar.gz" "$SESSIONS_VOL" /opt/otodock/sessions "$SESSIONS_DIR"
-    HAS_SESSIONS=present
-  fi
+  for row in ${TREE_ROWS[@]+"${TREE_ROWS[@]}"}; do
+    IFS='|' read -r t_name t_key t_path t_vol t_dir <<< "$row"
+    if [ "$t_name" = tools ]; then
+      archive_tree "$RUN_DIR/$t_name.tar.gz" "$t_vol" "$t_path" "$t_dir" "$TOOLS_LEAVE_OUT_TOP" "$TOOLS_LEAVE_OUT_EACH"
+    else
+      archive_tree "$RUN_DIR/$t_name.tar.gz" "$t_vol" "$t_path" "$t_dir"
+    fi
+    TREES_TAKEN="$TREES_TAKEN$t_key "
+  done
+  printf '%s' "$PARTS_LEFT" | while IFS= read -r line; do say "$line"; done
 fi
 
 compute_back
@@ -982,11 +1223,13 @@ TREE_ERRORS=0
   echo "database=$DB_NAME"
   echo "db=db.sql.gz"
   echo "env=$HAS_ENV"
-  echo "agents=$HAS_AGENTS"
-  echo "ssh_keys=$HAS_KEYS"
-  echo "sessions=$HAS_SESSIONS"
+  echo "override=$HAS_OVERRIDE"
+  while IFS='|' read -r _ t_key _; do
+    case "$TREES_TAKEN" in *" $t_key "*) echo "$t_key=present" ;; *) echo "$t_key=skipped" ;; esac
+  done <<< "$TREES"
   [ -z "$KEYS_JSON" ] || echo "credential_keys=$KEYS_JSON"
-  [ -z "$FLOOR_JSON" ] || echo "credential_keys_floor=$FLOOR_JSON"
+  [ -z "$ROWS_KEY" ] || echo "credential_rows_key=$ROWS_KEY"
+  [ "$KEY_MISSING" = false ] || echo "credential_keys_held=0"
   echo "errors=$TREE_ERRORS"
   echo "complete=1"
 } > "$RUN_DIR/manifest.part"
@@ -1002,3 +1245,4 @@ if [ "$TREE_RC" != 0 ]; then
   warn "INCOMPLETE: a file or database could not be copied (see above); the archive holds the rest"
   exit 3
 fi
+[ "$KEY_MISSING" = false ] || exit 3

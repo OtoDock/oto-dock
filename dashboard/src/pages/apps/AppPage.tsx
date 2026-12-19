@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { rollbackNoticeText, useApp, useHideAppForMe, usePurgeApp, useRollbackApp, useSendToSource, useStopFollowing, useUnpinApp, type AppPromptAction, type PinnedApp } from '../../api/apps'
+import { ownShareId, rollbackNoticeText, staysThrough, useApp, useHideAppForMe, usePurgeApp, useRollbackApp, useSendToSource, useStopFollowing, useUnpinApp, type AppPromptAction, type PinnedApp } from '../../api/apps'
 import { useAuth } from '../../contexts/AuthContext'
-import { isAdmin } from '../../lib/permissions'
+import { canOpenAgent } from '../../lib/permissions'
 import { appKind } from '../../lib/kinds/app'
 import { DEPLOY_STATE } from '../../lib/status/appDeploy'
 import { useDashboardWs } from '../../hooks/useDashboardWs'
@@ -12,13 +12,14 @@ import { RollbackConfirm, RollbackNotice, UnpinConfirm } from '../../components/
 import AppApprovalCard from '../../components/apps/AppApprovalCard'
 import AppDeployCard from '../../components/apps/AppDeployCard'
 import AppFollowCard, { FollowConfirm, FollowNotice } from '../../components/apps/AppFollowCard'
-import { FOLLOW_CONFIRM, dismissedRelease, showsFollowCard, type FollowConfirmKind, type FollowNoticeState } from '../../components/apps/AppFollowCard.helpers'
+import { FOLLOW_CONFIRM, dismissedRelease, followCardKey, offersSend, showsFollowCard, stoppedFollowingText, type FollowConfirmKind, type FollowNoticeState } from '../../components/apps/AppFollowCard.helpers'
 import AppLogsPanel from '../../components/apps/AppLogsPanel'
 import AppSettingsPanel from '../../components/apps/AppSettingsPanel'
 import SharePopover from '../../components/sharing/SharePopover'
 import { GRANTEE_KIND, useHideShare, usePatchShare } from '../../api/shares'
 import { toastError } from '../../lib/http/apiJson'
 import { appNeedsApproval } from '../../components/apps/AppApprovalCard.helpers'
+import { askPressRoute, awaitPressReply } from '../../components/apps/appPress'
 import Button from '../../components/ui/Button'
 import { CARD } from '../../components/ui/classes'
 import { Input } from '../../components/ui/Field'
@@ -42,14 +43,14 @@ export default function AppPage() {
   const navigate = useNavigate()
   const { user } = useAuth()
   const { data: app, isLoading } = useApp(appId)
-  // The platform's own render (APPS.md "Deploy pipeline") opens this page
+  // The platform's own render opens this page
   // with the copy to judge named by its hash: no dashboard socket (the
   // render principal has none) and no keep-warm.
   const [params] = useSearchParams()
   const renderSha = /^[0-9a-f]{64}$/.test(params.get('render') || '') ? (params.get('render') as string) : ''
   // The hook does not connect by itself (the chat page connects in its own
   // stream setup); without this the full-screen page had no socket, so no
-  // live reload, no feeds and no live-app frames (found live on T1).
+  // live reload, no feeds and no live-app frames.
   const ws = useDashboardWs({})
   useEffect(() => {
     if (renderSha) return
@@ -66,7 +67,7 @@ export default function AppPage() {
   const [sharing, setSharing] = useState(false)
   // The identity-provider confirm comes back here with `?share=1&tab=link`
   // (and `confirm_error` when it failed): the popover opens on that tab and
-  // the params are dropped (SHARING.md "The confirm").
+  // the params are dropped.
   const [searchParams, setSearchParams] = useSearchParams()
   const [shareTab, setShareTab] = useState<'people' | 'link' | undefined>(undefined)
   const [shareError, setShareError] = useState('')
@@ -119,9 +120,13 @@ export default function AppPage() {
   const hideShare = useHideShare()
   const patchShare = usePatchShare()
 
-  const member = !!app && !!user && (isAdmin(user) || user.agents.includes(app.agent))
+  const member = !!app && canOpenAgent(user, app.agent)
+  // A folder app's first release that waits: no release is live, so there
+  // is no page yet. The working copy's preview still shows.
+  const firstWaits = !!app && appKind(app).servesTree && app.deploy_state === DEPLOY_STATE.PENDING
+    && !app.release && !preview
   // Where "back", a hide and a removal land: the app's agent for a member,
-  // else the agent a share placed it in for this viewer (SHARING.md), else
+  // else the agent a share placed it in for this viewer, else
   // home.
   const home = !app ? '/' : member ? `/chat/${app.agent}` : app.placement ? `/chat/${app.placement.agent}` : '/'
   const hideForViewer = () => {
@@ -136,8 +141,14 @@ export default function AppPage() {
   const onSendPrompt = useCallback(
     async (row: PinnedApp, action: AppPromptAction, args: unknown) => {
       if (!app) return { status: 'unavailable', reason: 'not available in this view' }
-      navigate(`/chat/${app.agent}`, { state: { pendingAppAction: { app: row, action, args, key: `${Date.now()}` } } })
-      return { status: 'sent' }
+      // A refused press leaves the page where it is, and the page hears the
+      // delivery's own answer from the agent's home.
+      const route = await askPressRoute(row.id, action.id, args)
+      if (!route.ok) return route.ack
+      const key = `${Date.now()}`
+      const reply = awaitPressReply(key)
+      navigate(`/chat/${app.agent}`, { state: { pendingAppAction: { app: row, action, args, key, route } } })
+      return reply
     },
     [app, navigate],
   )
@@ -189,10 +200,10 @@ export default function AppPage() {
           fullScreen
           onHideForMe={app.scope === 'shared' || app.granted || app.placement ? hideForViewer : undefined}
           onUnpin={app.can_manage ? () => setConfirmUnpin(true) : undefined}
-          onRemoveForMe={app.placement?.kind === GRANTEE_KIND.PERSON ? () => setConfirmRemove(app.placement!.share_id) : undefined}
+          onRemoveForMe={ownShareId(app) ? () => setConfirmRemove(ownShareId(app)) : undefined}
           onShare={app.can_manage ? () => setSharing(true) : undefined}
           onRollback={app.can_manage ? () => { setConfirmUnpin(false); setConfirmRollback(true) } : undefined}
-          onSendToSource={app.can_manage && app.follows?.exists && app.follows.can_take ? () => setConfirmFollow(FOLLOW_CONFIRM.SEND) : undefined}
+          onSendToSource={offersSend(app) ? () => setConfirmFollow(FOLLOW_CONFIRM.SEND) : undefined}
           onStopFollowing={app.can_manage && app.follows ? () => setConfirmFollow(FOLLOW_CONFIRM.STOP) : undefined}
           onLogs={appKind(app).mayServe && app.can_manage ? () => setLogsOpen(true) : undefined}
           onSettings={appKind(app).hasSettings && app.can_manage ? () => setSettingsOpen(true) : undefined}
@@ -272,7 +283,7 @@ export default function AppPage() {
               })
             } else {
               stopFollowing.mutate(app.id, {
-                onSuccess: () => setFollowNotice({ text: `“${title}” no longer follows ${app.follows?.agent_name ?? 'its source'}’s app.`, error: false }),
+                onSuccess: () => setFollowNotice({ text: stoppedFollowingText(app), error: false }),
                 onError: (e) => setFollowNotice({ text: (e as Error).message, error: true }),
               })
             }
@@ -295,10 +306,12 @@ export default function AppPage() {
           onCancel={() => setConfirmUnpin(false)}
         />
       )}
-      {confirmRemove && app.placement?.kind === GRANTEE_KIND.PERSON && app.placement.share_id === confirmRemove && (
+      {confirmRemove && app.placement && ownShareId(app) === confirmRemove && (
         <div className={`mx-3 mt-2 flex flex-wrap items-center gap-2 px-3 py-2.5 text-xs ${CARD}`} data-testid="app-remove-confirm">
           <span className="text-primary">
-            Remove “{title}” from your apps? {app.placement.shared_by_name || 'The person who shared it'} can share it again.
+            {app.placement.kind === GRANTEE_KIND.PERSON
+              ? <>Remove “{title}” from your apps? {app.placement.shared_by_name || 'The person who shared it'} can share it again.</>
+              : <>End your own share of “{title}”? {staysThrough(app)}</>}
           </span>
           <div className="ml-auto flex shrink-0 items-center gap-2">
             <Button
@@ -309,7 +322,8 @@ export default function AppPage() {
                 // The page leaves at once: a refusal shows as a toast there.
                 patchShare.mutateAsync({ id: confirmRemove, revoke: true })
                   .catch(toastError(`“${title}” was not removed`))
-                navigate(home)
+                // Beside a team's share the app stays: so does the page.
+                if (app.placement?.kind === GRANTEE_KIND.PERSON) navigate(home)
               }}
             >
               Remove for me
@@ -323,14 +337,23 @@ export default function AppPage() {
       {app.deploy_state === DEPLOY_STATE.PENDING && <AppDeployCard key={`deploy-${app.id}`} app={app} agent={app.agent} />}
       {appNeedsApproval(app) && <AppApprovalCard key={app.id} app={app} agent={app.agent} />}
       {app.deploy_state !== DEPLOY_STATE.PENDING && showsFollowCard(app, dismissedRelease(app.id)) && (
-        <AppFollowCard key={`follow-${app.id}-${app.follows?.update?.release ?? 0}`} app={app} agent={app.agent} onResult={setFollowNotice} />
+        <AppFollowCard key={followCardKey(app)} app={app} agent={app.agent} onResult={setFollowNotice} />
       )}
       {logsOpen && <AppLogsPanel key={`logs-${app.id}`} app={app} onClose={() => setLogsOpen(false)} />}
       {settingsOpen && <AppSettingsPanel key={`settings-${app.id}`} app={app} agent={app.agent} onClose={() => setSettingsOpen(false)} />}
       <div className="relative isolate flex-1 min-h-0 p-2">
         {/* Keyed: a navigation from one app to another reuses this route
-            element, and a frame instance belongs to one app. */}
-        <AppFrame key={app.id} app={app} agent={app.agent} onSendPrompt={member ? onSendPrompt : undefined} preview={preview} renderSha={renderSha} />
+            element, and a frame instance belongs to one app. While the first
+            release waits nothing is live, so no frame asks for a page. */}
+        {firstWaits ? (
+          <p className="px-3 py-6 text-center text-sm text-tertiary" data-testid="app-first-release-waits">
+            {(app.pending_release ?? 0) > 1
+              ? `Nothing to show yet. Release ${app.pending_release} of the app waits for approval.`
+              : 'Nothing to show yet. The app’s first release waits for approval.'}
+          </p>
+        ) : (
+          <AppFrame key={app.id} app={app} agent={app.agent} onSendPrompt={member ? onSendPrompt : undefined} preview={preview} renderSha={renderSha} />
+        )}
       </div>
     </div>
   )

@@ -160,8 +160,7 @@ async def test_classify_rejects_cross_user_in_tree_file(local_session, tmp_agent
 def test_sandbox_to_host_collapses_slash_runs_before_the_join(tmp_agents_dir):
     """``/workspace//etc/passwd`` lands under the workspace, never at
     ``/etc/passwd``: ``pathlib`` restarts a join at an absolute component and
-    the policy verdict before the map had judged the collapsed form (core-seams
-    phase 10, audit A1)."""
+    the policy verdict before the map had judged the collapsed form."""
     from auth.path_policy import SecurityContext
     agent_dir = tmp_agents_dir / "personal-assistant"
     ctx = SecurityContext(role="manager", username="alice", agent="personal-assistant",
@@ -329,7 +328,7 @@ async def test_classify_judges_a_pulled_answer_where_it_lands(local_session, tmp
     (alice / "pic.png").write_bytes(b"alice's")
     monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
 
-    async def pulled(session_id, rel, held=None):
+    async def pulled(session_id, rel, held=None, clash=None):
         # The name turns into a link while the pull waited.
         (alice / "pic.png").unlink()
         (alice / "pic.png").symlink_to(bob / "notes.png")
@@ -354,7 +353,7 @@ async def test_resolve_path_judges_a_new_file_of_a_remote_session_where_it_lands
     (alice / "sub").mkdir()
     monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
 
-    async def not_on_the_machine(session_id, rel, held=None):
+    async def not_on_the_machine(session_id, rel, held=None, clash=None):
         (alice / "sub").rmdir()
         (alice / "sub").symlink_to(bob)
         return None
@@ -378,7 +377,7 @@ async def test_resolve_path_judges_a_remote_read_where_it_lands(local_session, t
     (alice / "own.png").write_bytes(b"alice's")
     monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
 
-    async def pulled(session_id, rel, held=None):
+    async def pulled(session_id, rel, held=None, clash=None):
         name = alice / "pic.png"
         if name.is_symlink() or name.exists():
             name.unlink()
@@ -390,7 +389,7 @@ async def test_resolve_path_judges_a_remote_read_where_it_lands(local_session, t
             await _route(local_session, "/users/alice/workspace/pic.png", writing=writing)
         assert err.value.status_code == 403
 
-    async def pulled_own(session_id, rel, held=None):
+    async def pulled_own(session_id, rel, held=None, clash=None):
         return alice / "own.png"
     monkeypatch.setattr(remote_file_flow, "pull_through", pulled_own)
     answer = await _route(local_session, "/users/alice/workspace/own.png")
@@ -558,3 +557,349 @@ async def test_the_engine_and_account_refusals_judge_where_a_climb_lands(local_s
     host, _resolution = await paths._classify_and_pull(
         local_session, f"personal-assistant/users/alice/workspace/../{rel}")
     assert host is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("proven", "words"), [
+    (True, "pic.png was changed here and on the computer. It can be written after the next sync."),
+    (False, "pic.png is being compared with the computer's copy. Try again in a minute."),
+])
+async def test_a_path_changed_on_the_computer_too_is_refused_to_a_writing_tool(
+        local_session, tmp_agents_dir, monkeypatch, proven, words):
+    """A tool that writes is told why, in a person's words. A read is served."""
+    from fastapi import HTTPException
+
+    from core.remote import remote_file_flow
+    _agent, alice, _bob = _people(tmp_agents_dir)
+    (alice / "pic.png").write_bytes(b"alice's")
+    monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
+
+    async def left(session_id, rel, held=None, clash=None):
+        clash.append((rel, proven))
+        return alice / "pic.png"
+
+    monkeypatch.setattr(remote_file_flow, "pull_through", left)
+    with pytest.raises(HTTPException) as err:
+        await _route(local_session, "/users/alice/workspace/pic.png", writing=True)
+    assert (err.value.status_code, err.value.detail) == (409, words)
+    host, resolution = await paths._classify_and_pull(local_session, "/users/alice/workspace/pic.png",
+                                                      writing=True)
+    assert host is None and resolution.error == words
+    host, resolution = await paths._classify_and_pull(local_session, "/users/alice/workspace/pic.png")
+    assert host is not None
+
+
+# --- The path's length, and a reading that fails ------------------------------
+
+def _models():
+    from api.hooks import app_deploy, artifacts, lifecycle, pins, preview
+    from api.mcp import local_templates
+    from api.media import images
+    return [
+        (paths.ResolvePathRequest, "path", {}),
+        (paths.ResolveToolArgItem, "value", {}),
+        (paths.ResolveToolArgItem, "relative_anchor", {"value": "a"}),
+        (paths.ResolveToolArgItem, "json_path", {"value": "a"}),
+        (images.TempImageRequest, "abs_path", {}),
+        (preview.HookDocumentPreviewRequest, "file_path", {}),
+        (artifacts.HookFileRequest, "path", {}),
+        (artifacts.HookMediaRequest, "source", {"media_kind": "video"}),
+        (artifacts.HookUiRequest, "save_path", {"html": "<p>x</p>"}),
+        (pins.HookFilePinRequest, "path", {}),
+        (lifecycle.HookFileWrittenRequest, "path", {}),
+        (app_deploy.HookImportRequest, "path", {}),
+        (local_templates.LocalTemplateBody, "path", {}),
+        (local_templates.InstallLocalTemplateBody, "path", {}),
+    ]
+
+
+@pytest.mark.parametrize("index", range(14))
+def test_every_path_field_of_a_hook_takes_the_longest_path_a_system_opens(index):
+    from pydantic import ValidationError
+
+    from auth import check_call
+    model, field, extra = _models()[index]
+    base = {"session_id": "s", **extra} if "session_id" in model.model_fields else dict(extra)
+    for size in (16 * 1024, check_call.PATH_FIELD_MAX_CHARS):
+        assert len(getattr(model(**base, **{field: "a" * size}), field)) == size
+    with pytest.raises(ValidationError):
+        model(**base, **{field: "a" * (check_call.PATH_FIELD_MAX_CHARS + 1)})
+
+
+def test_a_batch_holds_at_most_its_count_of_paths():
+    from pydantic import ValidationError
+
+    from auth import check_call
+    items = [{"value": "/workspace/a"}] * check_call.BATCH_MAX_ITEMS
+    assert len(paths.ResolveToolArgPathsRequest(session_id="s", items=items).items) == check_call.BATCH_MAX_ITEMS
+    with pytest.raises(ValidationError):
+        paths.ResolveToolArgPathsRequest(session_id="s", items=[*items, {"value": "/workspace/b"}])
+
+
+@pytest.mark.parametrize("route", sorted(_HOOK_ROUTES))
+def test_each_hook_route_refuses_a_path_past_its_length_before_any_judging(
+        route, local_session, monkeypatch):
+    from auth import check_call
+    from core import check_pool
+    read: list = []
+    monkeypatch.setattr(check_pool, "_reader", lambda sid, call: read.append(call))
+    resp, handed = _post_hook(route, local_session, "/workspace/" + "a" * check_call.PATH_FIELD_MAX_CHARS,
+                              monkeypatch)
+    assert resp.status_code == 422 and handed == [] and read == []
+
+
+def _failing(monkeypatch, failure):
+    """Every reading of the check fails with ``failure``."""
+    from auth.check_call import Answer
+    from core import check_pool
+    asked: list = []
+
+    async def reader(session_id, call):
+        asked.append(call.question)
+        return Answer(failure=failure)
+
+    monkeypatch.setattr(check_pool, "_reader", reader)
+    return asked
+
+
+def _sentences() -> list[str]:
+    from auth import check_call
+    return sorted(check_call.FAILURES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", _sentences())
+async def test_no_path_route_allows_on_a_reading_that_failed(failure, local_session, tmp_agents_dir, monkeypatch):
+    from fastapi import HTTPException
+
+    from auth import check_call
+    from core.remote import remote_file_flow
+    words = check_call.sentence(failure)
+    asked = _failing(monkeypatch, failure)
+    own = "/users/alice/workspace/report.docx"
+
+    with pytest.raises(HTTPException) as err:
+        await _route(local_session, own)
+    assert (err.value.status_code, err.value.detail) == (403, words)
+    with pytest.raises(HTTPException) as err:
+        await _route(local_session, "personal-assistant/users/alice/workspace/report.docx")
+    assert (err.value.status_code, err.value.detail) == (403, words)
+
+    from unittest.mock import AsyncMock, patch
+    with patch("api.hooks.paths.verify_session_match_async", new_callable=AsyncMock):
+        out = await paths.resolve_tool_arg_paths(paths.ResolveToolArgPathsRequest(
+            session_id=local_session, items=[{"value": own}, {"value": own, "write": True}]),
+            authorization="Bearer x")
+    assert [(i["allowed"], i["error"], i["access_path"]) for i in out["items"]] == [(False, words, "")] * 2
+
+    monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
+    for raw in (own, "personal-assistant/users/alice/workspace/report.docx"):
+        host, resolution = await paths._classify_and_pull(local_session, raw)
+        assert host is None and resolution is not None
+        assert (resolution.allowed, resolution.error) == (False, words)
+    assert asked == ["path", "path", "paths", "path", "path"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", _sentences())
+async def test_a_template_folder_is_refused_on_a_reading_that_failed(failure, local_session, monkeypatch):
+    from fastapi import HTTPException
+
+    from api.mcp import local_templates
+    from auth import check_call
+    from auth.providers import UserContext
+    _failing(monkeypatch, failure)
+    user = UserContext(sub="u-alice", email="a@x", name="alice", role="member", session_id=local_session)
+    assert user.acting_sub
+    with pytest.raises(HTTPException) as err:
+        await local_templates._resolve_template_dir(user, "/users/alice/workspace/tpl")
+    assert (err.value.status_code, err.value.detail) == (403, check_call.sentence(failure))
+
+
+@pytest.mark.parametrize("look, text", [
+    ("agent", "personal-assistant/../other-agent/workspace/x.png"),
+    ("agent", "personal-assistant/../../outside.png"),
+    ("agents", "../outside.png"),
+    ("agents", "personal-assistant/../../outside.png"),
+])
+def test_a_first_look_never_answers_a_place_outside_its_folder(look, text, local_session, tmp_agents_dir):
+    from auth import check_call, check_paths
+    from core.session import session_state
+    (tmp_agents_dir / "other-agent" / "workspace").mkdir(parents=True)
+    (tmp_agents_dir / "other-agent" / "workspace" / "x.png").write_bytes(b"theirs")
+    (tmp_agents_dir.parent / "outside.png").write_bytes(b"outside")
+    ctx = session_state.get_session_security(local_session)
+    [result] = check_paths.judge(check_call.PATH, ctx, [check_paths.item(text, first_look=look)])
+    assert result["direct"] == ""
+
+
+# A part past a system's length, and a path past it made of parts each a
+# system opens.
+_NO_SYSTEM_OPENS = ["a" * 300, "/".join(["b" * 250] * 20)]
+
+
+@pytest.mark.parametrize("look", ["agent", "agents"])
+@pytest.mark.parametrize("tail", range(len(_NO_SYSTEM_OPENS)))
+def test_a_first_look_at_a_name_no_system_opens_finds_no_file(look, tail, local_session):
+    from auth import check_call, check_paths
+    from core.session import session_state
+    ctx = session_state.get_session_security(local_session)
+    text = f"{ctx.agent}/users/alice/workspace/{_NO_SYSTEM_OPENS[tail]}"
+    [result] = check_paths.judge(check_call.PATH, ctx, [check_paths.item(text, first_look=look)])
+    assert result["direct"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", range(len(_NO_SYSTEM_OPENS)))
+async def test_the_single_path_answers_a_name_no_system_opens_as_the_resolver_does(tail, local_session):
+    from fastapi import HTTPException
+
+    from auth import check_call
+    try:
+        await _route(local_session, f"personal-assistant/users/alice/workspace/{_NO_SYSTEM_OPENS[tail]}")
+    except HTTPException as err:
+        assert err.status_code < 500
+        assert err.detail not in {check_call.sentence(f) for f in check_call.FAILURES}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paired", [False, True], ids=["platform", "paired-computer"])
+@pytest.mark.parametrize("raw", ["/" + "a" * 5_000, "a" * 5_000, "/workspace/" + "b" * 300,
+                                 "personal-assistant/users/alice/workspace/" + _NO_SYSTEM_OPENS[1]])
+async def test_a_path_no_system_opens_names_no_file(raw, paired, local_session, monkeypatch):
+    from auth import check_call
+    from core.remote import remote_file_flow
+    monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: paired)
+    host, resolution = await paths._classify_and_pull(local_session, raw)
+    assert host is None
+    if not paired:
+        assert resolution is None
+    elif resolution is not None:
+        assert resolution.error not in {check_call.sentence(f) for f in check_call.FAILURES}
+
+
+# Each judge of a session's path, as each module bound it.
+_JUDGES = (
+    ("auth.path_policy", "_path_under"), ("auth.path_policy", "check_host_path_access"),
+    ("auth.path_policy", "enforce_agent_tree_rbac"), ("api.hooks.paths", "_judge"),
+    ("api.hooks.paths", "_local_place"), ("api.hooks.paths", "heard_file"), ("api.hooks.pins", "_path_under"),
+    ("api.hooks.pins", "_parts_under"), ("api.hooks.pins", "_file_pin_candidates"),
+    ("api.hooks.lifecycle", "_session_may_write"), ("services.apps.app_json", "_path_under"),
+    ("services.apps.app_deploy", "confine_to_scope"), ("services.path_policy_v2", "resolve_path_for_session"),
+    ("services.path_policy_v2", "resolve_path_batch"),
+)
+_PATH_DOORS = (
+    ("/v1/hooks/resolve-path", "api.hooks.paths", {"path": "personal-assistant/users/alice/workspace/x.png"}),
+    ("/v1/hooks/resolve-path", "api.hooks.paths", {"path": "/users/alice/workspace/x.png"}),
+    ("/v1/hooks/resolve-path", "api.hooks.paths", {"path": "/users/alice/workspace/new.png", "writing": True}),
+    ("/v1/hooks/resolve-tool-arg-paths", "api.hooks.paths",
+     {"items": [{"value": "/users/alice/workspace/x.png"}, {"value": "/users/alice/workspace/y.md", "write": True}]}),
+    ("/v1/images/temp", "api.media.images", {"abs_path": "/users/alice/workspace/x.png"}),
+    ("/v1/hooks/file", "api.hooks.artifacts", {"path": "/users/alice/workspace/x.png"}),
+    ("/v1/hooks/media", "api.hooks.artifacts", {"source": "/users/alice/workspace/x.png", "media_kind": "video"}),
+    ("/v1/hooks/document-preview", "api.hooks.preview", {"file_path": "/users/alice/workspace/x.png"}),
+    ("/v1/hooks/files/pin", "api.hooks.pins", {"path": "x.png"}),
+    ("/v1/hooks/files/unpin", "api.hooks.pins", {"path": "x.png"}),
+    ("/v1/hooks/file-written", "api.hooks.lifecycle", {"path": "personal-assistant/users/alice/workspace/x.png"}),
+    ("/v1/hooks/apps/import", "api.hooks.app_deploy", {"path": "/users/alice/workspace/board.otoapp"}),
+    ("/v1/hooks/listen", "api.hooks.listen", {"path": "personal-assistant/users/alice/workspace/x.png",
+                                              "seconds": 5}),
+    ("/v1/hooks/ui", "api.hooks.artifacts", {"html": "<p>a</p>", "save_path": "/users/alice/workspace/a.html",
+                                             "display": False}),
+)
+
+
+@pytest.mark.asyncio
+async def test_no_path_door_judges_on_the_loops_thread(local_session, tmp_agents_dir, monkeypatch):
+    """A reader that reads in a thread, and a spy on every judge: each door
+    asks the reader or runs its judge in a thread, never in place."""
+    import asyncio
+    import contextlib
+    import importlib
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from fastapi import HTTPException
+
+    from api.mcp import local_templates
+    from app import app
+    from auth import check_call
+    from auth.providers import UserContext
+    from core import check_pool
+    from core.session import session_manager
+    loop_thread, ran = threading.get_ident(), []
+    for module, name in _JUDGES:
+        bound = importlib.import_module(module)
+        real = getattr(bound, name)
+
+        def spy(*a, _real=real, _name=f"{module}.{name}", **kw):
+            ran.append((_name, threading.get_ident() == loop_thread))
+            return _real(*a, **kw)
+
+        monkeypatch.setattr(bound, name, spy)
+
+    async def in_a_thread(session_id, call):
+        return await asyncio.to_thread(check_call.read_or_refuse, call)
+
+    monkeypatch.setattr(check_pool, "_reader", in_a_thread)
+    forwards = next(layer for layer in session_manager.get_all_layers().values()
+                    if layer.capabilities.behaviour.tool_sound_forward)
+    monkeypatch.setattr(session_manager, "find_layer_for_session",
+                        lambda _sid: SimpleNamespace(sound_refusal=AsyncMock(return_value="")))
+    monkeypatch.setattr(session_manager, "engine_layer_for_session", lambda _sid: forwards)
+    monkeypatch.setattr(importlib.import_module("api.hooks.listen"), "verify_api_key_async", AsyncMock())
+    monkeypatch.setattr(config, "COLLABORA_URL", "https://office.example")
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://platform.example")
+    monkeypatch.setattr(importlib.import_module("api.hooks.pins"), "_file_pin_scope",
+                        AsyncMock(return_value=("c-pin", None)))
+    workspace = tmp_agents_dir / "personal-assistant" / "users" / "alice" / "workspace"
+    (workspace / "tpl").mkdir()
+    (workspace / "x.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://check") as client:
+        for route, module, body in _PATH_DOORS:
+            monkeypatch.setattr(importlib.import_module(module), "verify_session_match_async", AsyncMock())
+            response = await client.post(route, json={"session_id": local_session, **body},
+                                         headers={"Authorization": "Bearer x"})
+            assert response.status_code < 500, (route, response.status_code, response.text[:200])
+        # file-written once more as a paired computer's session: its write rule before the push.
+        from core.remote import remote_file_flow
+        local = remote_file_flow.is_remote_session
+        monkeypatch.setattr(remote_file_flow, "is_remote_session", lambda sid: True)
+        response = await client.post("/v1/hooks/file-written", headers={"Authorization": "Bearer x"}, json={
+            "session_id": local_session, "path": "personal-assistant/users/alice/workspace/x.png"})
+        monkeypatch.setattr(remote_file_flow, "is_remote_session", local)
+        assert response.status_code < 500, response.text[:200]
+    user = UserContext(sub="u-alice", email="a@x", name="alice", role="member", session_id=local_session)
+    # The answer is not this row's: where the judge ran is.
+    with contextlib.suppress(HTTPException):
+        await local_templates._resolve_template_dir(user, "/users/alice/workspace/tpl")
+    judged = {name for name, _ in ran}
+    assert {"api.hooks.paths._judge", "api.hooks.paths._local_place", "api.hooks.paths.heard_file",
+            "api.hooks.lifecycle._session_may_write", "api.hooks.pins._file_pin_candidates"} <= judged, judged
+    assert [name for name, _ in ran].count("api.hooks.lifecycle._session_may_write") == 2
+    assert [name for name, on_loop in ran if on_loop] == []
+
+
+@pytest.mark.asyncio
+async def test_the_single_path_never_takes_a_first_looks_place_for_a_write(tmp_agents_dir, monkeypatch):
+    """The route holds a write out of the first look's place itself, even
+    when an answer hands it one: the write is resolved and its role checked."""
+    from fastapi import HTTPException
+
+    from auth import check_paths
+    sid = _member_session(tmp_agents_dir, monkeypatch, role="viewer")
+    (tmp_agents_dir / "personal-assistant" / "workspace").mkdir()
+    (tmp_agents_dir / "personal-assistant" / "workspace" / "x.png").write_bytes(b"shared")
+    real = check_paths._first_look
+
+    def any_look(context, it):
+        return real(context, {**it, "writing": False})
+
+    monkeypatch.setattr(check_paths, "_first_look", any_look)
+    with pytest.raises(HTTPException) as err:
+        await _route(sid, "personal-assistant/workspace/x.png", writing=True)
+    assert err.value.status_code == 403
+    out = await _route(sid, "personal-assistant/workspace/x.png")
+    assert out["agents_relative"] == "/personal-assistant/workspace/x.png"

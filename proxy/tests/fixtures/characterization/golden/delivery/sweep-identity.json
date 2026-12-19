@@ -1,7 +1,7 @@
 {
  "a person's chat whose owner left": [
   "user-viewer",
-  "viewer",
+  "",
   false,
   true
  ],
@@ -25,7 +25,7 @@
  ],
  "a shared chat below the editor tier": [
   "user-viewer",
-  "viewer",
+  "",
   true,
   true
  ],
@@ -53,6 +53,12 @@
   false,
   false
  ],
+ "a task chat, an admin creator with no row": [
+  null,
+  "admin",
+  false,
+  false
+ ],
  "a task chat, the creator's role read again": [
   null,
   "editor",
@@ -62,6 +68,12 @@
  "by the agent itself": [
   null,
   "editor",
+  false,
+  false
+ ],
+ "by the agent itself, a run's record": [
+  null,
+  "manager",
   false,
   false
  ],

@@ -1,5 +1,5 @@
 """The run's end owns the one-time task's row, and a failure after the
-verdict is a cleanup failure (core-seams phase 8, interlude part 2).
+verdict is a cleanup failure.
 
 A one-time task's ``dynamic_tasks`` row used to be deleted in the run
 body's ``finally`` under ``attempt >= max_attempts``: a run cancelled or
@@ -9,9 +9,9 @@ configured kept its row after a completed or cancelled run (no retry
 follows either). The frame ``_run_task`` now retires the row whenever the
 run ended without a retry successor (the dedup reservation says so).
 
-After the success path's verdict (``_end_run``), a raise in the delegate
+After the success path's verdict (``run_end.end``), a raise in the delegate
 delivery or the session close used to re-deliver a synthesized "failed",
-page "Task Failed" and, with retries configured, run the completed task
+page "Task failed" and, with retries configured, run the completed task
 again. The handler now re-delivers what the success path was delivering,
 pages nobody and retries nothing; the completion page goes out before the
 delivery so a raise there cannot lose it.
@@ -28,7 +28,8 @@ import contextlib
 
 import pytest
 
-from services.scheduler import runner, scheduler, shared
+from core.concurrency_scan import Admission
+from services.scheduler import run_end, runner, scheduler, shared
 from storage import database as task_store
 from storage.automation import db_tasks, run_status
 from tests.tasks.test_run_stream_terminal import _drive, _Layer, _settle
@@ -37,16 +38,34 @@ pytestmark = pytest.mark.asyncio
 
 
 def _one_time(task_id: str, *, notification_mode: str = "none",
-              max_attempts: int = 1) -> shared.TaskDefinition:
+              max_attempts: int = 1, delegated: bool = False,
+              delegator_session: str = "") -> shared.TaskDefinition:
+    """``delegated``: the run's result goes to a delegator, so its end owes
+    a report; ``delegator_session`` is where it goes."""
+    callback = {"on_complete_agent": "boss", "on_complete_prompt": "{{output}}"} if delegated else {}
+    if delegator_session:
+        callback["on_complete_session_id"] = delegator_session
     db_tasks.create_dynamic_task(task_id, "agent-x", "count", "count", "cli", "one_time",
                                  None, None, 0, 600, None, scope="agent",
-                                 notification_mode=notification_mode)
+                                 notification_mode=notification_mode, **callback)
     shared._dynamic_task_ids.add(task_id)
     return shared.TaskDefinition(
         id=task_id, name="count", agent="agent-x", prompt="count", scope="agent",
         notification_mode=notification_mode, delay_seconds=0,
-        retry=shared.RetryPolicy(max_attempts=max_attempts, delay_seconds=0),
+        retry=shared.RetryPolicy(max_attempts=max_attempts, delay_seconds=0), **callback,
     )
+
+
+class _TerminalLayer(_Layer):
+    """A start that registers its own terminal under the id, as a terminal
+    round's start does: the run's end closes that one (an inert stand-in no
+    chat's reader finds)."""
+
+    async def start_session(self, session_id, agent_cfg):
+        from types import SimpleNamespace
+
+        from core.session import interactive_session
+        interactive_session._sessions[session_id] = SimpleNamespace(session_id=session_id, chat_id="", alive=False)
 
 
 def _row_gone(task_id: str) -> bool:
@@ -57,7 +76,7 @@ def _row_gone(task_id: str) -> bool:
 @contextlib.asynccontextmanager
 async def _parked_slot(session_id, target="", execution_path=None, ring_key=""):
     await asyncio.sleep(3600)
-    yield
+    yield Admission(True)
 
 
 @pytest.fixture
@@ -159,13 +178,16 @@ async def test_a_failure_after_the_verdict_neither_pages_nor_retries(temp_db, mo
             raise RuntimeError("the PTY close blew up after the verdict")
 
     monkeypatch.setattr(interactive, "_close_interactive_task_session", _close_once)
-    t, q = _drive(monkeypatch, _Layer(hold=False), task, run_id, "44444444-4444-4444-8444-44444444row4")
+    sid = "44444444-4444-4444-8444-44444444row4"
+    t, q = _drive(monkeypatch, _TerminalLayer(hold=False), task, run_id, sid)
     try:
         await asyncio.wait_for(t, 20)
         await _settle(f"task-{run_id}")
         await _tick()
     finally:
         shared._run_subscribers.pop(run_id, None)
+        from core.session import interactive_session
+        interactive_session._sessions.pop(sid, None)
     assert len(closes) == 2  # the success path's close raised; the handler's went through
     row = temp_db.get_run(run_id)
     assert row["status"] == run_status.COMPLETED and row["error_message"] is None
@@ -191,7 +213,7 @@ async def test_a_failure_before_the_verdict_still_pages_retries_and_keeps_the_ro
         shared._run_subscribers.pop(run_id, None)
     row = temp_db.get_run(run_id)
     assert row["status"] == run_status.FAILED and row["error_message"] == "spawn failed"
-    assert notifications == ["Task Failed: count"]
+    assert notifications == ["Task failed: count"]
     assert [c["attempt"] for c in retries] == [2]
     assert q.dones() == [({"type": "done", "status": run_status.FAILED}, run_status.FAILED)]
     # The retry owns the row from here: kept, and the reservation is its.
@@ -202,26 +224,42 @@ async def test_a_failure_before_the_verdict_still_pages_retries_and_keeps_the_ro
 
 
 async def test_a_delivery_that_raises_after_the_verdict_is_retried_with_the_same_word(temp_db, monkeypatch, notifications, retries):
+    from core import background
     from services.scheduler import delivery
     run_id, task_id = "run-row6", "t-row6"
-    task = _one_time(task_id, notification_mode="auto", max_attempts=3)
-    deliveries: list[tuple[str, str]] = []
+    task = _one_time(task_id, notification_mode="auto", max_attempts=3, delegated=True,
+                     delegator_session="s-boss")
+    real_read = run_end._read_owed
+    reads: list[str] = []
+    bodies: list[tuple[str, str]] = []
 
-    async def _raise_once(task_def, final_status, final_output, **kw):
-        deliveries.append((final_status, final_output))
-        if len(deliveries) == 1:
+    def _read_fails_once(rid, shape, task_def):
+        reads.append(rid)
+        if len(reads) == 1:
             raise RuntimeError("the delivery's read failed")
+        return real_read(rid, shape, task_def)
 
-    monkeypatch.setattr(delivery, "_deliver_task_result", _raise_once)
+    async def _body(owed, *, run_id, output="", **kw):
+        # The send's body: what it delivers, then its transaction.
+        bodies.append((owed.shape["status"], output))
+        return await asyncio.to_thread(db_tasks.report_sent, run_id)
+
+    monkeypatch.setattr(run_end, "_read_owed", _read_fails_once)
+    monkeypatch.setattr(delivery, "finish_report", _body)
     t, _q = _drive(monkeypatch, _Layer(hold=False), task, run_id, "66666666-6666-4666-8666-66666666row6")
     try:
         await asyncio.wait_for(t, 20)
         await _settle(f"task-{run_id}")
+        await asyncio.gather(*background.running("delivery"))
         await _tick()
     finally:
         shared._run_subscribers.pop(run_id, None)
     assert temp_db.get_run(run_id)["status"] == run_status.COMPLETED
-    assert deliveries == [(run_status.COMPLETED, "1\n2\n"), (run_status.COMPLETED, "1\n2\n")]
+    # The first send raised in its read; the frame's second went through the
+    # one sender, with the first's word and output.
+    assert reads == [run_id, run_id]
+    assert bodies == [(run_status.COMPLETED, "1\n2\n")]
+    assert temp_db.get_run(run_id)["report_state"] == db_tasks.REPORT_SENT
     assert notifications == ["Task Complete: count"]  # sent before the delivery, once
     assert retries == []
     assert _row_gone(task_id)
@@ -245,7 +283,7 @@ def _recorded_deliveries(monkeypatch) -> list[dict]:
 async def test_a_failure_after_the_turn_finished_never_marks_the_report_cut(temp_db, monkeypatch, notifications, retries):
     from services.scheduler import lanes
     run_id, task_id = "run-rm1", "t-rm1"
-    task = _one_time(task_id)
+    task = _one_time(task_id, delegated=True)
     seen = _recorded_deliveries(monkeypatch)
 
     def _boom(chat_row):
@@ -266,7 +304,7 @@ async def test_a_failure_after_the_turn_finished_never_marks_the_report_cut(temp
 async def test_a_turn_the_engine_ends_half_way_is_cut_short(temp_db, monkeypatch, notifications, retries):
     from core.events.common_events import DONE, ERROR, TEXT, CommonEvent
     run_id, task_id = "run-rm2", "t-rm2"
-    task = _one_time(task_id)
+    task = _one_time(task_id, delegated=True)
     seen = _recorded_deliveries(monkeypatch)
 
     class _ErrorsHalfWay(_Layer):
@@ -287,3 +325,69 @@ async def test_a_turn_the_engine_ends_half_way_is_cut_short(temp_db, monkeypatch
     assert seen[0]["cut_short"] == "error"
     # The chat's last row when the turn ended: a later person's row continues the lane.
     assert seen[0]["turn_end_cursor"] > 0
+
+
+# ---------------------------------------------------------------------------
+# The row and the run's owed report: the frame does not retire it while the
+# report is owed; it marks it, and the send retires it by the mark
+# ---------------------------------------------------------------------------
+def _owed_run(task: shared.TaskDefinition, run_id: str) -> None:
+    task_store.create_run(run_id, task.id, "agent-x", "delegate", None, "count", task_type="delegate")
+    db_tasks.end_run(run_id, run_status.COMPLETED, owes_report=True,
+                     completed_at="2026-11-26T10:00:00+00:00")
+
+
+@pytest.fixture
+def deletes(monkeypatch) -> list[str]:
+    real = task_store.delete_dynamic_task
+    gone: list[str] = []
+
+    def _delete(task_id):
+        gone.append(task_id)
+        return real(task_id)
+    monkeypatch.setattr(task_store, "delete_dynamic_task", _delete)
+    return gone
+
+
+@pytest.mark.parametrize("frame_first", [True, False])
+async def test_the_frame_and_the_send_retire_a_one_time_row_once_in_either_order(
+        temp_db, deletes, frame_first):
+    from services.scheduler import run_end
+    run_id, task = f"run-ret-{frame_first}", _one_time(f"t-ret-{frame_first}", delegated=True)
+    _owed_run(task, run_id)
+    shared._active_task_ids[task.id] = run_id
+    shared._running_tasks[run_id] = asyncio.current_task()
+    try:
+        if frame_first:
+            await runner._retire(run_id, task)
+            assert deletes == [] and task_store.get_dynamic_task(task.id) is not None
+            await run_end._retire_after(db_tasks.report_sent(run_id), task)
+        else:
+            await run_end._retire_after(db_tasks.report_sent(run_id), task)
+            assert deletes == []
+            await runner._retire(run_id, task)
+    finally:
+        shared._running_tasks.pop(run_id, None)
+    assert deletes == [task.id] and _row_gone(task.id)
+
+
+@pytest.mark.parametrize("sent_before_the_frame_ends", [True, False])
+async def test_a_retrys_row_is_kept_through_the_first_report(temp_db, deletes,
+                                                             sent_before_the_frame_ends):
+    """The first attempt failed and a retry re-reserved the task under its
+    own run: the first report, sent before or after the first frame ends,
+    retires nothing, and the retry runs on the row."""
+    from services.scheduler import run_end
+    task = _one_time("t-retry-kept", delegated=True, max_attempts=2)
+    _owed_run(task, "run-first")
+    shared._active_task_ids[task.id] = "run-the-retry"
+    try:
+        if sent_before_the_frame_ends:
+            await run_end._retire_after(db_tasks.report_sent("run-first"), task)
+            await runner._retire("run-first", task)
+        else:
+            await runner._retire("run-first", task)
+            await run_end._retire_after(db_tasks.report_sent("run-first"), task)
+    finally:
+        shared._active_task_ids.pop(task.id, None)
+    assert deletes == [] and task_store.get_dynamic_task(task.id) is not None

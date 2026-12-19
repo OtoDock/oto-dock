@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.background import spawn
+from core.background import FINISH, spawn
 from core.credentials import mcp_gateway
 
 logger = logging.getLogger("otodock.mcp-gateway-push")
@@ -38,6 +38,12 @@ class _Pushed:
     pushed_at: float
     lease_s: float
     generation: float
+    # What its revoke needs once the broker no longer names it: the header,
+    # the upstream with its path as pushed, and the key of the tool it
+    # belongs to (an exit placeholder's is its bundle's). None is a secret.
+    header: str = ""
+    upstream: str = ""
+    tool: str = ""
 
 
 @dataclass
@@ -72,6 +78,12 @@ def registered(session_id: str) -> bool:
     return session_id in _registry
 
 
+def machine_of(session_id: str) -> str:
+    """The machine a session's values were pushed to, "" for none."""
+    entry = _registry.get(session_id)
+    return entry.machine_id if entry is not None else ""
+
+
 def forget(session_id: str) -> _Entry | None:
     return _registry.pop(session_id, None)
 
@@ -86,7 +98,8 @@ async def _send(cm, machine_id: str, msg: dict) -> bool:
         return False
 
 
-async def _push_one(cm, entry: _Entry, session_id: str, key: str, res: mcp_gateway.Resolved) -> bool:
+async def _push_one(cm, entry: _Entry, session_id: str, key: str, res: mcp_gateway.Resolved,
+                    tool: str = "") -> bool:
     lease: float = mcp_gateway.LEASE_S
     if res.expires_in is not None:
         lease = max(0.0, min(lease, res.expires_in))
@@ -107,30 +120,36 @@ async def _push_one(cm, entry: _Entry, session_id: str, key: str, res: mcp_gatew
         entry.pushed[key] = _Pushed(
             value_hash=hashlib.sha256(res.value.encode()).hexdigest(),
             pushed_at=time.monotonic(), lease_s=lease, generation=generation,
+            header=res.header, upstream=res.upstream + res.path, tool=tool or key,
         )
     return ok
 
 
 async def _revoke_one(cm, entry: _Entry, session_id: str, key: str,
-                      cred: mcp_gateway.GatewayCredential,
+                      cred: mcp_gateway.GatewayCredential | None,
                       refusal: mcp_gateway.Refusal | None = None) -> bool:
     """A credential the proxy now refuses leaves the machine at once: a
     token frame with a lease of zero (a satellite at 0.5.132 to 0.5.138
     stores it as already over and never serves it, 0.5.139 removes the
     entry, 0.5.140 also keeps the refusal's ``kind`` and ``reason`` to
     answer the session's next request with), built from the credential
-    itself since nothing resolved. The key leaves the record only when the
-    machine acknowledged, so a machine offline at this moment is told at
-    its reconnect (``tick_machine_soon``)."""
+    itself since nothing resolved, or with no credential (the broker names
+    the key no more) from the record of its push: a machine takes no frame
+    without a header, a value and an upstream. The key leaves the record
+    only when the machine acknowledged, so a machine offline at this moment
+    is told at its reconnect (``tick_machine_soon``)."""
+    record = entry.pushed.get(key)
+    header = cred.header if cred is not None else (record.header if record else "")
+    upstream = cred.upstream + cred.path if cred is not None else (record.upstream if record else "")
     ok = await _send(cm, entry.machine_id, {
         "type": "mcp_gateway_token",
         "session_id": session_id,
         "token_hash": entry.token_hash,
         "mcp": key,
-        "header": cred.header,
+        "header": header,
         "value": "-",
         "expires_in": 0,
-        "upstream": cred.upstream + cred.path,
+        "upstream": upstream,
         "kind": refusal.reason if refusal else "",
         "reason": refusal.detail if refusal else "",
     })
@@ -148,7 +167,7 @@ def tick_soon() -> None:
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    spawn(_tick_logged(), name="tick_logged", owner="mcp_gateway_push")
+    spawn(_tick_logged(), name="tick_logged", owner="mcp_gateway_push", at_stop=FINISH)
 
 
 async def _tick_logged() -> None:
@@ -176,10 +195,11 @@ def _exit_resolve(cred) -> mcp_gateway.Resolved | mcp_gateway.Refusal:
                                 proxy_local=False, expires_in=expires_in)
 
 
-def _exit_pairs(session_id: str) -> list[tuple[str, mcp_gateway.ExitCredential]]:
-    """``(placeholder, entry)`` for every exit entry a session holds: the
-    placeholder is the key the machine's table and this registry use."""
-    return [(cred.placeholder, cred) for creds in mcp_gateway.exit_credentials_of(session_id).values()
+def _exit_pairs(session_id: str) -> list[tuple[str, mcp_gateway.ExitCredential, str]]:
+    """``(placeholder, entry, tool key)`` for every exit entry a session
+    holds: the placeholder is the key the machine's table and this registry
+    use, the tool's key the bundle's."""
+    return [(cred.placeholder, cred, key) for key, creds in mcp_gateway.exit_credentials_of(session_id).items()
             for cred in creds]
 
 
@@ -211,7 +231,7 @@ async def push_session(session_id: str, machine_id: str, token_hash: str, *, cm=
             break  # purged meanwhile: nothing lands after a wipe
         if await _push_one(cm, entry, session_id, key, res):
             pushed += 1
-    for placeholder, exit_cred in exits:
+    for placeholder, exit_cred, tool in exits:
         res = await asyncio.to_thread(_exit_resolve, exit_cred)
         if isinstance(res, mcp_gateway.Refusal):
             logger.info("mcp-gateway: the exit's %s of session %s not pushed: %s", exit_cred.key,
@@ -219,7 +239,7 @@ async def push_session(session_id: str, machine_id: str, token_hash: str, *, cm=
             continue
         if session_id not in _registry:
             break
-        if await _push_one(cm, entry, session_id, placeholder, res):
+        if await _push_one(cm, entry, session_id, placeholder, res, tool):
             pushed += 1
     return pushed
 
@@ -242,7 +262,9 @@ async def tick(*, cm=None, now: float | None = None, machine_id: str = "") -> in
     rewrote the file), the machine reconnected, or the lease is within
     ``RENEW_BEFORE_S`` of its end; one the gateway now refuses (a
     disconnected account, an allowlist row removed) is revoked on the
-    machine when it had been pushed. The registry is checked again on the
+    machine when it had been pushed, and so is a key pushed that the
+    broker names no more (a tool taken out of the session, a placeholder
+    no bundle holds now). The registry is checked again on the
     loop before each send, so a push never lands after a purge. One pass
     runs at a time per machine: a machine whose pass already runs gets one
     more pass before this returns, so a revoke made meanwhile is told. A
@@ -274,7 +296,8 @@ def _pass(machine_id: str, cm=None, now: float | None = None) -> asyncio.Task | 
     if running is not None and running[0] is loop and not running[1].done():
         _machine_again.add(machine_id)
         return running[1]
-    task = loop.create_task(_machine_tick(machine_id, cm, now))
+    task = spawn(_machine_tick(machine_id, cm, now), name=f"tick-{machine_id[:8]}", owner="mcp_gateway_push",
+                 at_stop=FINISH)
     _machine_ticks[machine_id] = (loop, task)
     return task
 
@@ -320,12 +343,12 @@ async def _tick(cm, now: float, machine_id: str = "") -> int:
         # The gateway credentials by MCP key, then the exit's entries by
         # placeholder: one rule for both (a changed value, a reconnect, a
         # lease near its end push again; a refusal revokes what was pushed).
-        rows: list[tuple[str, Any, mcp_gateway.GatewayCredential]] = [
-            (key, cred, cred) for key, cred in creds.items() if not cred.forwarded_here]
-        from core.credentials import credential_exit
-        rows.extend((placeholder, exit_cred, exit_cred.gateway_for(credential_exit.probe_host(exit_cred) or "none"))
-                    for placeholder, exit_cred in _exit_pairs(session_id))
-        for key, cred, shape in rows:
+        rows: list[tuple[str, Any, mcp_gateway.GatewayCredential, str]] = [
+            (key, cred, cred, key) for key, cred in creds.items() if not cred.forwarded_here]
+        from core.credentials import credential_exit, mcp_broker
+        rows.extend((placeholder, exit_cred, exit_cred.gateway_for(credential_exit.probe_host(exit_cred) or "none"),
+                     tool) for placeholder, exit_cred, tool in _exit_pairs(session_id))
+        for key, cred, shape, tool in rows:
             resolve: Callable[[Any], mcp_gateway.Resolved | mcp_gateway.Refusal] = (
                 mcp_gateway.resolve_credential if cred is shape else _exit_resolve)
             res = await asyncio.to_thread(resolve, cred)
@@ -344,8 +367,21 @@ async def _tick(cm, now: float, machine_id: str = "") -> int:
                 or prior.generation != gen
                 or now >= prior.pushed_at + prior.lease_s - mcp_gateway.RENEW_BEFORE_S
             )
-            if due and await _push_one(cm, entry, session_id, key, res):
+            if due and await _push_one(cm, entry, session_id, key, res, tool):
                 pushed += 1
+        # A key pushed that the broker names no more leaves the machine too,
+        # with the refusal its tool's calls answer.
+        named = {row[0] for row in rows}
+        for key in [k for k in entry.pushed if k not in named]:
+            record = entry.pushed.get(key)
+            if _registry.get(session_id) is not entry:
+                break
+            if record is None:
+                continue
+            refusal = mcp_broker.left_refusal(session_id, record.tool)
+            logger.info("mcp-gateway: %s of session %s, no longer held, revoked on machine %s",
+                        key, session_id[:8], entry.machine_id[:8])
+            await _revoke_one(cm, entry, session_id, key, None, refusal)
     return pushed
 
 
@@ -377,7 +413,7 @@ def on_purge(session_id: str) -> None:
             "wait for the lease to lapse (no wipe sent)", session_id[:8], entry.machine_id[:8],
         )
         return
-    spawn(wipe_session(session_id, entry), name="wipe_session", owner="mcp_gateway_push")
+    spawn(wipe_session(session_id, entry), name="wipe_session", owner="mcp_gateway_push", at_stop=FINISH)
 
 
 async def reprovision_adopted(session_id: str, machine_id: str, *, cm=None) -> int:
@@ -386,13 +422,19 @@ async def reprovision_adopted(session_id: str, machine_id: str, *, cm=None) -> i
     reference, the values re-resolved for the identity and the chat's
     choice of account it records, and only on the account each tool was
     built on), provision them into the broker and push the gateway ones
-    again. The count pushed; nothing when the session left no descriptor."""
+    again. The count pushed; nothing when the session left no descriptor.
+    A tool built on an account the agent's own set no longer lends is
+    withdrawn first (``account_closing.withdraw_left``), so its value is
+    never in the broker again and never pushed, whatever the descriptor
+    holds."""
     from core.credentials import mcp_broker
     from services.oauth.credential_resolver import choice_kw
+    from services.remote import account_closing
     doc = await asyncio.to_thread(mcp_gateway.read_descriptor, session_id)
     if not doc or (not doc.get("credentials") and not doc.get("cli") and not doc.get("tokens")
                    and not doc.get("exits") and not doc.get("envs")):
         return 0
+    await account_closing.withdraw_left([session_id])
     creds: dict[str, mcp_gateway.GatewayCredential] = dict(doc["credentials"])
     cli: dict[str, mcp_gateway.CliCredential] = dict(doc.get("cli") or {})
     exits = _exits_from_descriptor(doc, cli)
@@ -451,6 +493,11 @@ async def reprovision_adopted(session_id: str, machine_id: str, *, cm=None) -> i
         bundle = bundles.get(key) or mcp_broker.SecretBundle()
         bundle.env = {**env, **bundle.env}
         bundles[key] = bundle
+    # Each tool's account as its build named it: what a reader of the
+    # session's accounts asks (``mcp_gateway.accounts_of``), as before the restart.
+    for key, account in (doc.get("accounts") or {}).items():
+        if key in bundles:
+            bundles[key].account = account
     mcp_broker.provision(session_id, bundles)
     token_hash = str(doc.get("token_hash") or "")
     if not token_hash or not (creds or any(bundle.exit for bundle in bundles.values())):

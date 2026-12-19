@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import type { FileNode } from '../../api/agents'
 import type { WorkspaceSection } from './sections'
 import type { useWorkspaceState } from '../../hooks/useWorkspaceState'
+import { isEditable } from '../../lib/ui/editable'
 import { blockedByModal } from '../../lib/ui/modalLayers'
 
 type WSState = ReturnType<typeof useWorkspaceState>['state']
@@ -30,15 +31,9 @@ export function useWorkspaceKeyboardShortcuts({
 }: WorkspaceKeyboardShortcutsArgs) {
   useEffect(() => {
     if (!state.open) return
-    const isEditable = () => {
-      const el = document.activeElement as HTMLElement | null
-      if (!el) return false
-      const tag = el.tagName
-      return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable
-    }
     const handler = (e: KeyboardEvent) => {
       // The delete confirm and the other dialogs over the workspace.
-      if (blockedByModal(e) || isEditable()) return
+      if (blockedByModal(e) || isEditable(document.activeElement)) return
       const meta = e.ctrlKey || e.metaKey
       const sel = state.selected
       const cb = actions.clipboard

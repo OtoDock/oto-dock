@@ -18,6 +18,11 @@ guide is the reference behind them.
 5. As moderator, call `end_meeting` to conclude — your response becomes the summary
 6. Any agent can call `propose_conclude` to suggest ending — you (moderator) decide
 
+On a chat several people use, a running meeting belongs to the person who
+convened it. Only their messages reach it. Everyone else reads "<name> is
+running a meeting in this chat. Please wait until the meeting has ended." A
+manager of the agent can stop it with the chat's Stop.
+
 Turns are strictly sequential. The platform routes your message only when your
 turn ENDS: the agents you addressed start speaking after your response is
 complete, and what they say reaches you as transcript in your next turn. So a

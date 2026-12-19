@@ -27,6 +27,7 @@ ALLOWED: dict[str, dict[tuple[str, str], str]] = {
     "meeting builder": {},
     "delivery context": {},
     "phone builder": {},
+    "a community agent's real prompts": {},
     "warmup of a new chat": {},
     "resume of an existing chat": {},
     "mode reconcile": {},
@@ -36,6 +37,8 @@ ALLOWED: dict[str, dict[tuple[str, str], str]] = {
     "install enabled state": {},
     "task permission": {},
     "task routes": {},
+    "acts on automations": {},
+    "delegation targets": {},
     "abort during spawn": {},
     "usage snapshot": {},
     "push title": {},
@@ -71,7 +74,7 @@ def rig(temp_db, monkeypatch, tmp_path):
 def _record(loop_db_guard, make_coro) -> set[tuple[str, str]]:
     async def scenario():
         # A warm platform timezone: its 60 s cache makes a per-turn read a
-        # once-a-minute one, which only this order would catch (roadmap).
+        # once-a-minute one, which only this order would catch.
         await asyncio.to_thread(config.get_platform_timezone)
         _cold_agents()
         with loop_db_guard.recording() as sites:
@@ -146,6 +149,128 @@ def test_phone_builder(rig, loop_db_guard):
     recorded |= _record(loop_db_guard, lambda: build_phone_agent_config(
         AGENT, call_type="inbound", route_identity=route, session_id="s-inv-user"))
     _check("phone builder", recorded)
+
+
+COMMUNITY = "# Inventory desk\n\nYou keep the desk in order.\n"
+
+
+def _real_prompts(monkeypatch) -> None:
+    """The rig's stand-ins for the permission context and the prompt put
+    back, so the flow reads what the real ones read."""
+    from auth.path_prompt import build_permission_context
+    from configuration.prompts import build_agent_prompt
+    from core.config import config_builder, phone_config_builder, task_config_builder
+    from services.meetings import meeting_context
+    for module in (config_builder, task_config_builder, phone_config_builder, meeting_context):
+        monkeypatch.setattr(module, "build_permission_context", build_permission_context)
+    monkeypatch.setattr(config, "build_agent_prompt", build_agent_prompt)
+
+
+def _from_the_catalog(parts: int) -> None:
+    from storage.agents import agent_store, db_personas
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE agents SET community_template = 'desk', community_template_version = '1.0.0' "
+                     "WHERE slug = %s", (AGENT,))
+        if parts == 2:
+            db_personas.put(conn, AGENT, version="1.0.0", text=COMMUNITY, why="install")
+        conn.commit()
+    agent_store._invalidate_cache()
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+def test_a_community_agents_real_prompts(rig, loop_db_guard, monkeypatch, parts):
+    """The chat, task and meeting builders with their real permission
+    context and prompt, for an agent of the catalog with one part and with
+    two: the persona's word is read off the loop and rides to the path
+    prompt, which makes no store call."""
+    from core.config.config_builder import build_agent_config
+    from core.config.task_config_builder import build_task_agent_config
+    from services.meetings.meeting_context import build_meeting_agent_config
+    _real_prompts(monkeypatch)
+    own = config.get_agent_dir(AGENT) / "config" / "agent.md"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("Sign as the desk.\n", encoding="utf-8")
+    _from_the_catalog(parts)
+    recorded: set = set()
+    for sub, role in (("user-admin", "admin"), ("user-viewer", "editor")):
+        recorded |= _record(loop_db_guard, functools.partial(
+            build_agent_config, AGENT, _user(sub), sub, role, client_type="dashboard", session_id="s-inv"))
+    for scope, creator in (("agent", "user-admin"), ("user", "user-viewer")):
+        task = SimpleNamespace(scope=scope, created_by=creator, task_type="scheduled",
+                               notification_mode="manual", name="t", id="dyn-inv")
+        recorded |= _record(loop_db_guard, functools.partial(build_task_agent_config, AGENT, task, "s-inv"))
+    recorded |= _record(loop_db_guard, functools.partial(
+        build_meeting_agent_config, AGENT, {"id": "meet-inv", "scope": "agent", "created_by": "user-manager"},
+        "s-inv"))
+    _check("a community agent's real prompts", recorded)
+    # The word reached the path prompt: a manager reads the words of its parts.
+    prompt = asyncio.run(build_agent_config(AGENT, _user("user-admin"), "user-admin", "admin",
+                                            client_type="dashboard", session_id="s-word")).system_prompt or ""
+    assert ("This agent's persona has two parts." in prompt) is (parts == 2)
+    assert ("The persona is `/config/agent.md`" in prompt) is (parts == 1)
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+def test_the_persona_word_reaches_a_task_a_meeting_and_a_wake(rig, monkeypatch, parts):
+    """Beside the chat: a person's task, meeting and wake carry the
+    persona's word to their path prompt, so a task of an agent in two parts
+    reads the own part's words (a session that runs as the agent alone sees
+    no `/config/`, so it has no persona words to read)."""
+    from auth.path_prompt import build_permission_context
+    from core.config.task_config_builder import (
+        build_delivery_security_context,
+        build_task_agent_config,
+    )
+    from services.meetings.meeting_context import build_meeting_agent_config
+    _real_prompts(monkeypatch)
+    own = config.get_agent_dir(AGENT) / "config" / "agent.md"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("Sign as the desk.\n", encoding="utf-8")
+    _from_the_catalog(parts)
+    task = SimpleNamespace(scope="user", created_by="user-admin", task_type="scheduled",
+                           notification_mode="manual", name="t", id="dyn-word")
+    task_prompt = asyncio.run(build_task_agent_config(AGENT, task, "s-word-task")).system_prompt or ""
+    meeting_prompt = asyncio.run(build_meeting_agent_config(
+        AGENT, {"id": "meet-word", "scope": "user", "created_by": "user-admin"}, "s-word-meet")).system_prompt or ""
+    wake = asyncio.run(build_delivery_security_context(AGENT, user_sub="user-admin", role="admin", target="local"))
+    assert wake.persona_parts == ("two" if parts == 2 else "")
+    wake_prompt = build_permission_context(wake)
+    own_words = "this agent's own instructions, read after the community's part of its persona"
+    for prompt in (task_prompt, meeting_prompt, wake_prompt):
+        assert (own_words in prompt) is (parts == 2)
+        assert ("This agent's persona has two parts." in prompt) is (parts == 2)
+
+
+@pytest.mark.parametrize("flow", ["chat", "task", "meeting"])
+def test_a_start_whose_persona_cannot_be_read_is_refused(rig, monkeypatch, flow):
+    """No session starts with the permission text alone: when the table
+    cannot answer, each builder refuses the start with its sentence."""
+    from core.config.config_builder import build_agent_config
+    from core.config.task_config_builder import build_task_agent_config
+    from services.community import community_persona
+    from services.meetings.meeting_context import build_meeting_agent_config
+    from storage.agents import db_personas
+    _real_prompts(monkeypatch)
+    own = config.get_agent_dir(AGENT) / "config" / "agent.md"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("Sign as the desk.\n", encoding="utf-8")
+    _from_the_catalog(2)
+
+    def _down(_agent):
+        raise OSError("the database did not answer")
+    monkeypatch.setattr(db_personas, "community_texts", _down)
+    task = SimpleNamespace(scope="agent", created_by="user-admin", task_type="scheduled",
+                           notification_mode="manual", name="t", id="dyn-down")
+    start = {
+        "chat": lambda: build_agent_config(AGENT, _user("user-admin"), "user-admin", "admin",
+                                           client_type="dashboard", session_id="s-down"),
+        "task": lambda: build_task_agent_config(AGENT, task, "s-down"),
+        "meeting": lambda: build_meeting_agent_config(
+            AGENT, {"id": "meet-down", "scope": "agent", "created_by": "user-manager"}, "s-down"),
+    }[flow]
+    with pytest.raises(community_persona.PersonaUnreadable):
+        asyncio.run(start())
 
 
 @pytest.fixture
@@ -270,7 +395,7 @@ def test_mode_reconcile(temp_db, monkeypatch, loop_db_guard, binding_writer):
     from storage import database as db
     from ws import dashboard_warmup_tail
     w = _warmup_rig(monkeypatch)
-    monkeypatch.setattr(dashboard_warmup_tail, "get_session_mode", lambda sid: "plan")
+    monkeypatch.setattr(dashboard_warmup_tail, "recorded_session_mode", lambda sid: "plan")
     seen = {}
 
     async def drive(ws):
@@ -316,6 +441,7 @@ def test_offline_machine(temp_db, monkeypatch, loop_db_guard, binding_writer):
     _check("offline machine", _ws_record(loop_db_guard, w.cookie, fell_back, pinned_offline))
     assert seen["ready"]["offline_machine_name"] == "Desk"
     assert "Rack" in seen["failed"]["error"]
+    assert seen["failed"]["reason"] == "target_unavailable"
 
 
 def test_implement_a_plan(temp_db, monkeypatch, loop_db_guard, binding_writer):
@@ -382,6 +508,7 @@ def test_install_enabled_state(temp_db, loop_db_guard, tmp_path):
 
 def test_task_permission(temp_db, loop_db_guard):
     from api.tasks import tasks as tasks_api
+    from auth import automations
     from auth.providers import UserContext
     from storage import database as db
     from storage.agents import agent_store
@@ -393,7 +520,7 @@ def test_task_permission(temp_db, loop_db_guard):
                            600, "user-viewer", scope="agent")
     editor = UserContext(sub="user-viewer", email="viewer@test.com", name="Viewer User",
                          role="member", agents=[AGENT], agent_roles={AGENT: "editor"})
-    recorded = _record(loop_db_guard, lambda: tasks_api._resolve_pause_resume_target(tid, editor, None))
+    recorded = _record(loop_db_guard, lambda: tasks_api.task_to_act_on(tid, editor, None, automations.STOP))
     _check("task permission", recorded)
 
 
@@ -405,6 +532,7 @@ def test_task_routes(temp_db, monkeypatch, loop_db_guard):
     permission check), on a cold agents cache."""
     import config
     from api.tasks import tasks as tasks_api
+    from auth import automations
     from auth.providers import UserContext
     from storage import database as db
     from storage.agents import agent_store
@@ -433,10 +561,92 @@ def test_task_routes(temp_db, monkeypatch, loop_db_guard):
     recorded = _record(loop_db_guard, create)
     recorded |= _record(loop_db_guard, functools.partial(
         tasks_api.list_tasks, agent=AGENT, audit=False, user=person))
-    recorded |= _record(loop_db_guard, lambda: tasks_api._resolve_pause_resume_target(
-        made["task_id"], session, None))
+    recorded |= _record(loop_db_guard, lambda: tasks_api.task_to_act_on(
+        made["task_id"], session, None, automations.STOP))
     _check("task routes", recorded)
     assert db.get_dynamic_task(made["task_id"])["scope"] == "agent"
+
+
+def test_acts_on_automations(temp_db, monkeypatch, loop_db_guard):
+    """A session with no person on a wired target: a run's cancel, the
+    triggers' list, one trigger and its test fire, the notifications' list
+    and a pause, on a cold agents cache."""
+    from fastapi import HTTPException
+
+    from api.events import triggers as triggers_api
+    from api.notifications import notifications as notifications_api
+    from api.tasks import tasks as tasks_api
+    from auth.providers import UserContext
+    from storage import database as db
+    from storage.agents import agent_store
+    from storage.automation import notification_store, trigger_store
+    agent_store.create_agent(AGENT, "Char Agent")
+    agent_store.create_agent("char-peer", "Char Peer")
+    agent_store.set_delegation_targets("char-peer", [AGENT])
+    nobody = UserContext(sub="session:s-inv", email="", name="", role="agent", is_api_key=True,
+                         session_id="s-inv", agent="char-peer")
+    trigger = trigger_store.create_trigger(slug="t-inv", name="t", scope="agent", agent=AGENT,
+                                           created_by="user-admin")
+    own = trigger_store.create_trigger(slug="t-own", name="t", scope="agent", agent="char-peer",
+                                       created_by="char-peer")
+    notif = notification_store.create_notification("n", "b", scope="agent", target="char-peer",
+                                                   created_by="char-peer", notification_type="recurring",
+                                                   schedule="0 9 * * 1")
+    db.create_run("run-inv", "t-gone", AGENT, "manual", "", "p", "delegate", "agent", "char-peer", None, "")
+
+    async def _fired(*_a, **_kw):
+        return {"status": "ok"}
+    monkeypatch.setattr(triggers_api.trigger_manager, "fire_trigger", _fired)
+
+    async def refused(coro):
+        with pytest.raises(HTTPException) as e:
+            await coro
+        assert e.value.status_code == 403
+
+    class _Body:
+        async def json(self):
+            return {}
+
+    async def flow():
+        await tasks_api.cancel_run("run-inv", user=nobody)
+        listed = await triggers_api.list_triggers_endpoint(agent=None, scope=None, audit=False, user=nobody)
+        assert {t["slug"] for t in listed["triggers"]} == {"t-inv", "t-own"}
+        await triggers_api.get_trigger_endpoint(trigger["id"], user=nobody)
+        await refused(triggers_api.fire_test_endpoint(trigger["id"], _Body(), user=nobody))
+        await triggers_api.fire_test_endpoint(own["id"], _Body(), user=nobody)
+        await notifications_api.list_notifications(
+            scope=None, source=None, agent=None, audit=False, view="definitions", user=nobody, x_agent_name=None)
+        await notifications_api.pause_notification(notif["id"], user=nobody)
+    _check("acts on automations", _record(loop_db_guard, flow))
+
+
+def test_delegation_targets_routes(temp_db, loop_db_guard):
+    """The settings' read, a save and a refused save, on a cold agents
+    cache."""
+    from fastapi import HTTPException
+
+    from api.agents import discovery
+    from auth.providers import UserContext
+    from storage.agents import agent_store
+    from storage.identity import db_users
+    for slug in (AGENT, "char-peer", "char-far"):
+        agent_store.create_agent(slug, slug.title())
+    db_users.add_user_agent("user-viewer", AGENT, "manager", "user-admin")
+    rows = {AGENT: "manager", "char-peer": "editor", "char-far": "viewer"}
+    manager = UserContext(sub="user-viewer", email="viewer@test.com", name="Viewer User",
+                          role="member", agents=list(rows), agent_roles=rows)
+
+    async def flow():
+        await discovery.get_delegation_targets(AGENT, user=manager)
+        await discovery.set_delegation_targets(
+            AGENT, discovery.DelegationTargetsRequest(targets=["char-peer"]), user=manager)
+        _cold_agents()
+        with pytest.raises(HTTPException) as e:
+            await discovery.set_delegation_targets(
+                AGENT, discovery.DelegationTargetsRequest(targets=["char-peer", "char-far"]), user=manager)
+        assert e.value.status_code == 403
+    _check("delegation targets", _record(loop_db_guard, flow))
+    assert agent_store.get_delegation_targets(AGENT) == ["char-peer"]
 
 
 def test_abort_during_spawn(temp_db, loop_db_guard):

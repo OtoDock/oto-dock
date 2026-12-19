@@ -758,16 +758,12 @@ async def _create_venv(
     timeout: int,
     run: Runner,
 ) -> tuple[bool, str, str]:
-    """Create ``venv_dir``; returns ``(ok, log, spec)`` with ``spec`` the
-    ``--python`` the venv was made with ("" for uv's default).
-
-    ``floor`` is a Python floor uv asked for: it must hold. ``pin`` is the
-    caller's preferred interpreter: a pin uv cannot satisfy falls back to
-    uv's default, never failing the install. With ``roots``, a venv whose
-    interpreter lies outside them (an interpreter the session sandbox does
-    not bind) is made again with ``--managed-python``, which fetches one into
-    ``UV_PYTHON_INSTALL_DIR``; when that fails too the first venv is made
-    again and the log says so."""
+    """Create ``venv_dir``; returns ``(ok, log, spec)`` with ``spec`` the ``--python`` the venv was made with
+    ("" for uv's default), a failure's log ending with its exit code. ``floor`` is a Python floor uv asked for:
+    it must hold. ``pin`` is the caller's preferred interpreter: a pin uv cannot satisfy falls back to uv's
+    default, never failing the install. With ``roots``, a venv whose interpreter lies outside them (one the
+    session sandbox does not bind) is made again with ``--managed-python``, which fetches one into
+    ``UV_PYTHON_INSTALL_DIR``; when that fails too the first venv is made again and the log says so."""
     global _managed_failed_at
     uv = uv_bin if uv_bin and os.path.isfile(uv_bin) else None  # noqa: ASYNC240  # one stat of the uv binary before a minutes-long install
     if uv is None:
@@ -777,7 +773,7 @@ async def _create_venv(
             [python_bin, "-m", "venv", str(venv_dir)], cwd=cwd, env=env, timeout=timeout,
             step="venv", mcp_dir=venv_dir.parent,
         )
-        return rc == 0, out, ""
+        return rc == 0, _with_exit_code(out, rc), ""
 
     async def _uv_venv(spec: str, managed: bool, bound: int) -> tuple[int, str]:
         cmd = [uv, "venv"]
@@ -801,7 +797,7 @@ async def _create_venv(
         rc, out = await _uv_venv("", False, timeout)
         log += "\n" + out
     if rc != 0:
-        return False, log, spec
+        return False, _with_exit_code(log, rc), spec
     if roots and venv_outside(venv_dir, roots):
         now = asyncio.get_running_loop().time()
         if _managed_failed_at is not None and now - _managed_failed_at < _MANAGED_RETRY_AFTER_S:
@@ -819,8 +815,12 @@ async def _create_venv(
         log += "\n" + out
         logger.warning("venv %s: uv venv --managed-python failed; its interpreter "
                        "stays outside the platform tree", venv_dir)
-        return rc == 0, log, spec
+        return rc == 0, _with_exit_code(log, rc), spec
     return True, log, spec
+
+
+def _with_exit_code(log: str, rc: int) -> str:
+    return log if rc == 0 else f"{log.rstrip()}\nexit code {rc}".lstrip()
 
 
 def remove_tree(path: Path) -> None:
@@ -1130,7 +1130,7 @@ async def install_mcp(
         # anomalous — fail rather than leave a non-deterministic "latest" pin.
         resolved = _node_installed_version(mcp_dir, pkg_name)
         if not resolved:
-            log += f"\nCould not read installed version of {pkg_name} from node_modules."
+            log += f"\nThe installed version of {pkg_name} could not be read from node_modules."
             await _emit(progress_cb, {"mcp": name, "phase": "failed", "pct": 100, "message": "version readback failed", "error": log})
             return InstallResult(ok=False, log=log)
 
@@ -1265,7 +1265,7 @@ async def install_mcp(
         if ok and parsed_pypi is not None:
             resolved = _python_installed_version(venv_dir, parsed_pypi.package)
             if not resolved:
-                log += f"\nInstalled {parsed_pypi.package} but could not read its version back; leaving manifest unpinned."
+                log += f"\nInstalled {parsed_pypi.package}, but its version could not be read back, so no version is pinned for it."
 
         phase = "done" if ok else "failed"
         await _emit(progress_cb, {"mcp": name, "phase": phase, "pct": 100, "message": log[-200:] if not ok else "installed"})
@@ -1274,7 +1274,7 @@ async def install_mcp(
                              venv_python=venv_spec if ok else "")
 
     if runtime == "docker":
-        return InstallResult(ok=True, log="Docker MCP — use Start button to build and run.")
+        return InstallResult(ok=True, log="This is a Docker MCP. Press Start to build and run it.")
 
     # Source-bundled Python MCP (custom/core MCPs like schedules-mcp, memory-mcp,
     # mcps-mcp etc.). The runtime is "python" but the source is the bundled

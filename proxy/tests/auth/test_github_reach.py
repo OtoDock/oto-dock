@@ -7,6 +7,7 @@ installation token's read permissions. The rule alone, no platform."""
 from __future__ import annotations
 
 import json
+from urllib.parse import urlencode
 
 import pytest
 
@@ -175,10 +176,14 @@ def test_a_search_naming_no_repository_gets_the_reachs_qualifiers():
     sent = json.loads(v.body)
     assert sent["id"] == 7 and sent["params"]["name"] == "search_code"
     assert sent["params"]["arguments"]["query"] == (
-        "foo -repo:octo/hello repo:octo/hello repo:otodock/otodock-git-test")
+        "repo:octo/hello repo:otodock/otodock-git-test foo -repo:octo/hello")
     big = gr.reach_of([f"o/r{i}" for i in range(gr.MAX_ADDED_QUALIFIERS + 1)], False)
     assert _judge(big, _call("search_code", query="foo")).refusal.endswith(
         "Add repo:owner/name to the search.")
+    # A query that names no repository may not hide a scope word the count
+    # cannot read: it would sit beside the list's own qualifiers.
+    assert _judge(SUBSET, _call("search_issues", query="x,repo:octo/secret")).refusal.endswith(
+        gr.SEARCH_OWN_WORD)
 
 
 def test_a_batch_is_judged_message_by_message_and_refused_whole():
@@ -513,7 +518,6 @@ def test_gh_search_is_held_to_its_repo_qualifiers_not_an_address(argv):
     (["search", "issues", "repo:acme/there", "bug"], ""),
     (["search", "prs", "--repo", "acme/there", "x"], ""),
     (["search", "issues", ADDRESS, "repo:acme/there"], ""),
-    (["extension", "install", "https://github.com/acme/there"], ""),
 ])
 def test_gh_a_source_gh_works_in_still_replaces_the_folders_repository(argv, gh_repo):
     """The capture's rows that stay: gh works in the repository these name,
@@ -580,6 +584,54 @@ def test_an_installation_token_asks_for_its_permissions_at_read():
     for account in ("otodock", ""):
         with pytest.raises(ValueError):       # never cut to a name of this account
             gr.repository_names(SUBSET, account)
+
+
+def test_a_narrowed_token_asks_for_the_tables_permissions_at_the_lower_level():
+    granted = {"contents": "write", "issues": "read", "metadata": "read", "workflows": "write",
+               "pull_requests": "admin", "members": "write", "administration": "write",
+               "organization_projects": "admin", "odd": "none", "checks": "maybe"}
+    assert gr.narrowed_permissions(granted, read_only=False) == {
+        "contents": "write", "issues": "read", "metadata": "read", "workflows": "write",
+        "pull_requests": "write", "members": "read"}
+    assert gr.narrowed_permissions(granted, read_only=True) == {
+        "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "members": "read"}
+    assert gr.narrowed_permissions({"administration": "admin"}, read_only=False) == {}
+    assert gr.narrowed_permissions(None, read_only=True) == {}
+    assert len(gr.NARROWED_PERMISSIONS) == 15
+    with pytest.raises(TypeError):
+        gr.NARROWED_PERMISSIONS["administration"] = "read"  # type: ignore[index]
+
+
+HELD = gr.Reach(held=True)
+HELD_READ_ONLY = gr.Reach(read_only=True, held=True)
+
+
+def test_a_held_reach_rides_the_dict_outside_the_digest():
+    assert HELD.to_dict() == {"repositories": [], "read_only": False, "held": True}
+    assert gr.Reach.from_dict(HELD.to_dict()) == HELD
+    assert gr.Reach.from_dict(HELD_READ_ONLY.to_dict()) == HELD_READ_ONLY
+    assert HELD_READ_ONLY.digest() == READ_ONLY.digest() and not HELD.narrows
+    # Only a reach with no list is held: one that names repositories is
+    # judged by them.
+    assert gr.Reach.from_dict({"repositories": ["octo/hello"], "read_only": False, "held": True}) == \
+        gr.reach_of(["octo/hello"], False)
+    assert gr.Reach.from_dict({"repositories": [], "read_only": False, "held": "yes"}).held is False
+    for stored in (["not a name"], "x", None):
+        assert gr.Reach.from_dict({"repositories": stored, "read_only": False, "held": True}).held is False
+
+
+def test_a_held_reach_keeps_only_the_token_commands_and_read_only_refused():
+    for argv in (["auth", "token"], ["auth", "git-credential", "get"], ["auth", "status", "--show-token"]):
+        assert gr.judge_gh(HELD, argv, []) == gr.GH_SHOWS_TOKEN
+        assert gr.judge_gh(HELD_READ_ONLY, argv, []) == gr.GH_SHOWS_TOKEN
+    for argv in (["api", "graphql", "-f", "query=query{viewer{login}}"], ["search", "code", "hello"],
+                 ["project", "list"], ["gist", "list"], ["issue", "create", "-R", "other/repo", "-t", "x"]):
+        assert gr.judge_gh(HELD, argv, []) == ""
+    assert gr.judge_gh(HELD_READ_ONLY, ["issue", "create", "-R", "other/repo", "-t", "x"], [])
+    assert gr.judge_gh(HELD_READ_ONLY, ["issue", "list", "-R", "other/repo"], []) == ""
+    assert gr.judge_git(HELD, "other/repo.git") == ""
+    assert gr.judge_request(HELD, "POST", "api.github.com", "/graphql", content_type="application/json",
+                            body=b'{"query":"mutation{x}"}') == gr.RequestVerdict()
 
 
 # --- who narrowed ---------------------------------------------------------------
@@ -749,3 +801,169 @@ def test_gh_api_stays_stricter_than_the_exit_where_it_was(argv):
     request go."""
     reach = gr.reach_of(["acme/app"], False)
     assert gr.judge_gh(reach, argv, ["https://github.com/acme/app.git"]) != ""
+
+
+# The text gh 2.103.3 sends for each command, from a capture at a stand-in
+# (its type: and state: qualifiers left out; gh sorts its qualifiers by name,
+# repo among them), whether the list holds it, and the command's GH_REPO.
+SEARCHES = [
+    (["search", "issues", "hello world", "-R", "acme/there"], '( "hello world" ) repo:acme/there', True, ""),
+    (["search", "issues", 'say "hi"', "-R", "acme/there"], '( "say \\"hi\\"" ) repo:acme/there', False, ""),
+    (["search", "issues", "label:needs review", "-R", "acme/there"], '( label:"needs review" ) repo:acme/there', True, ""),
+    (["search", "code", "a b", "-R", "acme/there"], '"a b" repo:acme/there', True, ""),
+    (["search", "issues", "x,repo:acme/far", "-R", "acme/there"], "( x,repo:acme/far ) repo:acme/there", False, ""),
+    (["search", "prs", "repo:acme/far x", "-R", "acme/there"], '( repo:"acme/far x" ) repo:acme/there', False, ""),
+    (["search", "issues", "repo:acme/there", "bug"], "( repo:acme/there bug )", True, ""),
+    (["search", "issues", "foo", "-R", "acme/there", "--", "repo:acme/far"],
+     "( foo repo:acme/far ) repo:acme/there", False, ""),
+    (["search", "issues", "bug"], "( bug )", False, ""),
+    (["search", "issues", "bug"], "( bug )", False, "acme/there"),
+    (["search", "issues", "bug", "-R", "acme/there", "--label", "needs review"],
+     '( bug ) label:"needs review" repo:acme/there', True, ""),
+    (["search", "prs", "x", "-R", "acme/there", "--author", 'a"b'], '( x ) author:"a\\"b" repo:acme/there', False, ""),
+    (["search", "code", "x", "-R", "acme/there", "--language", 'a"b'], 'x language:"a\\"b" repo:acme/there', False, ""),
+    (["search", "code", "foo", "NOT", "-R", "acme/there", "--size", ">100"], "foo NOT repo:acme/there size:>100",
+     False, ""),
+    (["search", "commits", "foo", "NOT", "-R", "acme/there"], "foo NOT repo:acme/there", False, ""),
+    (["search", "commits", "foo bar", "-R", "acme/there"], '"foo bar" repo:acme/there', True, ""),
+    (["search", "repos", "foo", "repo:acme/there"], "foo repo:acme/there", True, ""),
+    (["issue", "list", "--search", 'label:"needs review"'], '( label:"needs review" ) repo:acme/there', True,
+     "acme/there"),
+    (["issue", "list", "--search", "x,repo:acme/far"], "( x,repo:acme/far ) repo:acme/there", False, "acme/there"),
+    (["pr", "list", "-S", '"x repo:acme/there'], '( "x repo:acme/there ) repo:acme/there', False, "acme/there"),
+    (["pr", "list", "--label", "needs review"], 'label:"needs review" repo:acme/there', True, "acme/there"),
+    (["pr", "list", "--author", 'a"b'], 'author:"a\\"b" repo:acme/there', False, "acme/there"),
+    (["issue", "list", "--label", '"a""b"'], 'label:"a\\"b" repo:acme/there', False, "acme/there"),
+    (["issue", "list", "--label", "needs review", "--search", "bug"],
+     '( bug ) label:"needs review" repo:acme/there', True, "acme/there"),
+]
+
+
+@pytest.mark.parametrize(("argv", "sent", "held", "gh_repo"), SEARCHES)
+def test_every_search_is_held_by_one_reader(argv, sent, held, gh_repo):
+    """A search under a list is judged by one reader wherever OtoDock reads
+    it: the command check of gh, the exit's REST search and the tool's
+    search agree on the text gh sends (the tool gives a search that names no
+    repository the list's own qualifiers instead)."""
+    cmd = gr._gh_parse(argv)
+    if argv[0] == "search":
+        assert sent in gr._gh_search_texts(argv[1], cmd.words[2:], cmd.values(gr._GH_REPO_FLAGS),
+                                           gr._gh_qualifiers(cmd))
+    gh = gr.judge_gh(THERE, argv, [], gh_repo=gh_repo)
+    exit_ = gr.judge_request(THERE, "GET", "api.github.com", "/search/issues?" + urlencode({"q": sent})).refusal
+    assert (gh == "", exit_ == "") == (held, held), (gh, exit_)
+    if gr.named_in_query(sent):
+        tool = _judge(THERE, _call("search_issues", query=sent)).refusal
+        assert (tool == "") == held, tool
+
+
+@pytest.mark.parametrize(("argv", "refused"), [
+    (["pr", "view", "--", "https://github.com/acme/far/pull/1"], "acme/far is not one of them"),
+    (["issue", "view", "--", "https://github.com/acme/far/issues/1"], "acme/far is not one of them"),
+    (["repo", "view", "--", "acme/far"], "acme/far is not one of them"),
+    (["label", "clone", "--", "acme/far"], "acme/far is not one of them"),
+    (["pr", "--", "view", "https://github.com/acme/far/pull/1"], "acme/far is not one of them"),
+    (["repo", "clone", "acme/there", "--", "--reference", "https://github.com/acme/far"], ""),
+    (["repo", "clone", "--", "acme/far"], "acme/far is not one of them"),
+    (["repo", "clone", "--", "acme/there", "--depth", "1"], ""),
+    (["gist", "clone", "abc123", "--", "https://github.com/acme/far"], gr.GH_NO_REPOSITORY),
+])
+def test_gh_reads_the_words_after_a_double_dash(argv, refused):
+    """The words after a double dash are gh's own arguments, judged as the
+    words they are, but for the commands that hand the rest to git: their
+    own argument is read after the dash too, and the words after it are
+    git's."""
+    got = gr.judge_gh(THERE, argv, [], gh_repo="acme/there")
+    assert (refused in got) if refused else got == "", got
+
+
+@pytest.mark.parametrize("named", [[], ["https://github.com/acme/there"], ["--repo=acme/there"]])
+@pytest.mark.parametrize("gh_repo", ["", "acme/there"])
+@pytest.mark.parametrize("argv", [
+    ["gist", "list"], ["gist", "view", "abc"], ["gist", "edit", "abc"], ["gist", "delete", "abc"],
+    ["project", "list"], ["project", "view", "1"], ["org", "list"], ["status"], ["codespace", "list"],
+    ["ssh-key", "add", "k.pub"], ["gpg-key", "list"], ["extension", "install"],
+])
+def test_a_command_that_works_in_no_repository_is_refused_under_a_list(argv, gh_repo, named):
+    """GH_REPO and the folder's remotes name a repository only for a command
+    that works in one: a command of the account's own (its gists, projects,
+    keys) works in none, so a list refuses it, whatever it names (a listed
+    repository's address, a --repo=) and with or without GH_REPO, and says
+    what to use instead."""
+    got = gr.judge_gh(THERE, [*argv, *named], ["https://github.com/acme/there.git"], gh_repo=gh_repo)
+    assert got.endswith(gr.GH_NO_REPOSITORY), got
+    assert gr.judge_gh(gr.Reach(), [*argv, *named], [], gh_repo=gh_repo) == ""
+
+
+def test_gh_repo_names_the_repository_of_a_command_that_reads_it():
+    assert gr.judge_gh(THERE, ["pr", "list"], [], gh_repo="acme/there") == ""
+    assert gr.judge_gh(THERE, ["api", "repos/{owner}/{repo}/issues"], [], gh_repo="acme/there") == ""
+    assert "acme/far is not one of them" in gr.judge_gh(
+        THERE, ["api", "repos/{owner}/{repo}/issues"], ["https://github.com/acme/there.git"], gh_repo="acme/far")
+
+
+def test_a_flag_value_with_a_quotation_mark_gets_its_own_sentence():
+    """A quotation mark in a flag's value that gh writes into a search's text
+    is refused with a sentence of its own. A flag whose value never enters
+    the text (``--jq``, ``--template``) keeps its quotation marks."""
+    for argv in (["pr", "list", "--label", 'it"s'], ["issue", "list", "--author", 'a"b'],
+                 ["search", "issues", "bug", "-R", "acme/there", "--label", 'it"s']):
+        assert gr.judge_gh(THERE, argv, [], gh_repo="acme/there").endswith(gr.GH_FLAG_QUOTE), argv
+    for argv in (["pr", "list", "--jq", '.[] | "x"'], ["pr", "list", "--template", '{{"x"}}']):
+        assert gr.judge_gh(THERE, argv, [], gh_repo="acme/there") == "", argv
+
+
+@pytest.mark.parametrize(("argv", "remotes", "refused"), [
+    # gh fills its placeholders anywhere in the address, as {owner} or :owner
+    # (gh 2.103.3 at a stand-in), from the repository it works in. The
+    # repository's own place holds both braces or none, as before.
+    (["api", "repos/{owner}/{repo}/issues"], ["https://github.com/acme/there.git"], ""),
+    (["api", "repos/acme/there/compare/main...{owner}:x"], ["https://github.com/acme/there.git"], ""),
+    (["api", "repos/acme/there/compare/main...{owner}:x"], ["https://github.com/folk/here.git"],
+     "A compare may name only these repositories and their own branches."),
+    (["api", "repos/{owner}/{repo}/compare/main...:owner:x"], ["https://github.com/acme/there.git"], ""),
+    (["api", "repos/acme/there/branches/{branch}"], ["https://github.com/acme/there.git"],
+     "Write the branch's name in place of {branch}."),
+    (["api", "repos/{owner}/{repo}/branches/:branch"], ["https://github.com/acme/there.git"],
+     "Write the branch's name in place of {branch}."),
+    (["api", "repos/acme/there/compare/main...{owner}:x"], [], "This gh command names none of them."),
+    (["api", "repos/:owner/:repo/issues"], ["https://github.com/acme/there.git"], "*"),
+    (["api", "repos/acme/{repo}/issues"], ["https://github.com/acme/there.git"], "*"),
+])
+def test_gh_api_is_judged_after_its_placeholders_are_filled(argv, remotes, refused):
+    """Under a list a gh api address is judged as gh sends it: a placeholder
+    after the repository's name filled from the repository gh works in, and
+    the branch's refused, since the check does not know the branch."""
+    got = gr.judge_gh(THERE, argv, remotes)
+    if refused == "*":
+        assert got, argv
+    else:
+        assert (refused in got) if refused else got == "", got
+    assert gr.judge_gh(gr.Reach(), argv, remotes) == ""
+
+
+TWO_OWNERS = gr.reach_of(["acme/there", "folk/app"], False)
+HERE_THERE = ["https://github.com/acme/there.git"]
+
+
+def test_a_placeholder_ends_where_gh_ends_it():
+    """gh ends a ``:owner`` at an ASCII word boundary, so a letter outside
+    ASCII after it leaves it filled: gh 2.103.3 sends
+    repos/acme/there/compare/main...folk:appacme%C3%A9 for this address, and
+    the check judges that address, not the unfilled one."""
+    argv = ["api", "repos/acme/there/compare/main...folk:app:owneré"]
+    sent = gr.judge_request(TWO_OWNERS, "GET", "api.github.com",
+                            "/repos/acme/there/compare/main...folk:appacme%C3%A9")
+    assert sent.refusal != ""
+    assert gr.judge_gh(TWO_OWNERS, argv, HERE_THERE) != ""
+    branch = gr.judge_gh(TWO_OWNERS, ["api", "repos/acme/there/branches/:branché"], HERE_THERE)
+    assert "Write the branch's name in place of {branch}." in branch
+
+
+def test_gh_api_fills_its_placeholders_from_gh_repo_first():
+    """With GH_REPO set gh fills a placeholder from it, not from the folder's
+    remote: under GH_REPO=folk/app the compare names folk's fork of
+    acme/there, which is not listed."""
+    argv = ["api", "repos/acme/there/compare/main...{owner}:x"]
+    assert gr.judge_gh(TWO_OWNERS, argv, HERE_THERE, gh_repo="folk/app") != ""
+    assert gr.judge_gh(TWO_OWNERS, argv, HERE_THERE) == ""

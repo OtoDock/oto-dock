@@ -14,7 +14,17 @@ import ast
 import sys
 from pathlib import Path
 
-from services.notifications import notification_manager
+from services.notifications import (
+    audience,
+    chat_broadcasts,
+    connections,
+    file_updates,
+    notification_manager,
+    notify_queues,
+)
+
+# The manager and the modules it is built from.
+_MODULES = (notification_manager, notify_queues, connections, audience, chat_broadcasts, file_updates)
 
 
 def test_the_manager_holds_the_push_sender_module():
@@ -23,12 +33,14 @@ def test_the_manager_holds_the_push_sender_module():
 
 def test_no_function_imports_the_push_sender_on_its_own():
     """A function-level import would run on the loop at first use."""
-    tree = ast.parse(Path(notification_manager.__file__).read_text())
-    late = [
-        node.lineno
-        for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for node in ast.walk(fn)
-        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("push_sender")
-        or isinstance(node, ast.Import) and any(a.name.endswith("push_sender") for a in node.names)
-    ]
+    late = []
+    for module in _MODULES:
+        tree = ast.parse(Path(module.__file__).read_text())
+        late += [
+            (module.__name__, node.lineno)
+            for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for node in ast.walk(fn)
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("push_sender")
+            or isinstance(node, ast.Import) and any(a.name.endswith("push_sender") for a in node.names)
+        ]
     assert late == []

@@ -45,7 +45,7 @@ def resolved_dir(monkeypatch, tmp_path):
     # as the real resolver answers a folder inside the session's agent.
     monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
 
-    def _resolve(user, raw_path):
+    async def _resolve(user, raw_path):
         from fastapi import HTTPException
         if raw_path not in folders:
             raise HTTPException(403, "access denied")

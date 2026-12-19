@@ -49,6 +49,7 @@ from services.phone.phone_config import (
     groq_classifier_configured,
     notify_phone_config_changed,
 )
+from services.phone.phone_config_seed import DICTATION_MAX_SECONDS
 from storage import database as task_store
 from storage.identity import credential_store
 from storage.prefs import (
@@ -81,6 +82,11 @@ _AUDIO_SETTING_PREFIX = "audio_"
 # CPU count: the daemon runs the identifier on its own machine and clamps the
 # value again to its own CPUs on read.
 _IDENTIFY_THREADS_MAX = 8
+# The dictation limit an admin may set, in seconds (the dashboard's field
+# offers the same bounds in minutes).
+DICTATION_LIMIT_MIN_S = 60
+DICTATION_LIMIT_MAX_S = 3600
+_DICTATION_LIMIT_SAY = "The dictation limit is from 1 to 60 minutes."
 
 # Chat-audio policy keys (dedicated /policy endpoint; chat-only, no phone push).
 _POLICY_KEYS = {
@@ -208,7 +214,7 @@ async def create_provider(
 ):
     u = require_admin(user)
     if req.provider_type not in ("stt", "tts"):
-        raise HTTPException(status_code=400, detail="provider_type must be 'stt' or 'tts'")
+        raise HTTPException(status_code=400, detail="A provider is for speech to text or for text to speech.")
     data = req.model_dump()
     # Seed the engine's advanced defaults so a freshly added provider never runs
     # on hidden built-in fallbacks (e.g. Deepgram chat endpointing). An explicit
@@ -317,7 +323,7 @@ async def set_provider_credential(
         raise HTTPException(status_code=404, detail="Provider not found")
     cred_key = provider.get("credential_key")
     if not cred_key:
-        raise HTTPException(status_code=400, detail="Provider has no credential slot (local provider)")
+        raise HTTPException(status_code=400, detail="This provider runs on this server and takes no key.")
     await asyncio.to_thread(
         credential_store.set_infra_credentials, cred_key, {AUDIO_CREDENTIAL_KEY: req.value},
     )
@@ -424,6 +430,19 @@ async def get_audio_settings(user: UserContext | None = Depends(get_current_user
     }
 
 
+def _dictation_limit(value: object) -> int:
+    """A saved dictation limit: whole seconds within the bounds, else 400."""
+    if isinstance(value, bool):
+        raise HTTPException(status_code=400, detail=_DICTATION_LIMIT_SAY)
+    try:
+        seconds = int(str(value).strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=_DICTATION_LIMIT_SAY) from exc
+    if not DICTATION_LIMIT_MIN_S <= seconds <= DICTATION_LIMIT_MAX_S:
+        raise HTTPException(status_code=400, detail=_DICTATION_LIMIT_SAY)
+    return seconds
+
+
 @router.put("/v1/admin/audio/settings")
 async def update_audio_settings(
     req: dict, user: UserContext | None = Depends(get_current_user),
@@ -448,8 +467,10 @@ async def update_audio_settings(
             try:
                 threads = int(str(value).strip())
             except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail="language_identify_threads must be a whole number") from exc
+                raise HTTPException(status_code=400, detail="The threads for language detection must be a whole number.") from exc
             value = max(1, min(threads, _IDENTIFY_THREADS_MAX))
+        elif key == "chat_stt_max_seconds":
+            value = _dictation_limit(value)
         elif key == "language_identify_enabled":
             word = str(value).strip().lower()
             if word in ("true", "1", "yes"):
@@ -457,7 +478,7 @@ async def update_audio_settings(
             elif word in ("false", "0", "no"):
                 value = "false"
             else:
-                raise HTTPException(status_code=400, detail="language_identify_enabled must be true or false")
+                raise HTTPException(status_code=400, detail="Language detection is either on or off.")
         writes.append((f"{_AUDIO_SETTING_PREFIX}{key}", str(value)))
     for key, value in writes:
         await asyncio.to_thread(task_store.set_platform_setting, key, value)
@@ -528,7 +549,7 @@ async def update_my_ui_prefs(
         raise HTTPException(status_code=401, detail="Not authenticated")
     if len(json.dumps(req)) > _UI_PREFS_MAX_BYTES:
         raise HTTPException(
-            status_code=413, detail=f"ui-prefs payload too large (max {_UI_PREFS_MAX_BYTES} bytes)"
+            status_code=413, detail=f"These display settings are too large to save. The limit is {_UI_PREFS_MAX_BYTES} bytes."
         )
     try:
         out = await asyncio.to_thread(
@@ -595,7 +616,7 @@ async def tts_synthesize(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not audio_service.chat_audio_enabled():
-        raise HTTPException(status_code=403, detail="Chat audio is disabled")
+        raise HTTPException(status_code=403, detail="Chat audio is disabled.")
     if await asyncio.to_thread(audio_service.is_native_only_policy):
         raise HTTPException(status_code=403, detail="Admin policy: native speech only")
     text = (req.text or "").strip()
@@ -665,7 +686,7 @@ async def mint_stt_session(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not audio_service.chat_audio_enabled():
-        raise HTTPException(status_code=403, detail="Chat audio is disabled")
+        raise HTTPException(status_code=403, detail="Chat audio is disabled.")
     if await asyncio.to_thread(audio_service.is_native_only_policy):
         raise HTTPException(status_code=403, detail="Admin policy: native speech only")
 
@@ -678,7 +699,13 @@ async def mint_stt_session(
             raise HTTPException(status_code=503, detail="No chat STT provider configured")
         provider_id = default["id"]
 
-    max_seconds = _int_setting("audio_chat_stt_max_seconds", 300)
+    # Every road to the limit passes here: a value no save allows (an
+    # operator-forced one, one stored before the route checked, the legacy
+    # environment seed) is held to the bounds, and none at all is the default.
+    max_seconds = _int_setting("audio_chat_stt_max_seconds", DICTATION_MAX_SECONDS)
+    if max_seconds <= 0:
+        max_seconds = DICTATION_MAX_SECONDS
+    max_seconds = max(DICTATION_LIMIT_MIN_S, min(max_seconds, DICTATION_LIMIT_MAX_S))
     return ws_audio_token.create_ws_audio_token(user.sub, max_seconds=max_seconds, provider_id=provider_id)
 
 
@@ -694,7 +721,7 @@ async def mint_tts_session(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not audio_service.chat_audio_enabled():
-        raise HTTPException(status_code=403, detail="Chat audio is disabled")
+        raise HTTPException(status_code=403, detail="Chat audio is disabled.")
     if await asyncio.to_thread(audio_service.is_native_only_policy):
         raise HTTPException(status_code=403, detail="Admin policy: native speech only")
 

@@ -2,7 +2,8 @@
 // of the input (immediately left of Send).
 //
 // Two modes only:
-//   - **Dictation** (the mic): tap to toggle speech-to-text into the composer.
+//   - **Dictation** (the mic): tap to toggle speech-to-text into the box it
+//     sits beside (the composer, a question card's answer, which has no toggle).
 //     Nothing auto-sends — the user reviews and hits Send.
 //   - **Full duplex** (the phone toggle): a live conversation on the phone
 //     daemon's engine — open mic, spoken replies, barge-in BY VOICE (just
@@ -10,11 +11,10 @@
 //     slides out when the mic engages (same choreography the old headphones
 //     toggle had) or whenever a session is live; slide-left on the mic is
 //     the fast enable; HOLD the mic (or right-click it) for the dictation
-//     language menu. While active, the mic button is a MUTE TOGGLE
-//     (operator UX decision 2026-08-12 — the old tap-to-barge-in stop
-//     square is gone; spoken barge-in and the chat's red Stop cover it) and
-//     the live transcript renders in the composer through the dictation
-//     display path (interim text, cleared on dispatch).
+//     language menu. While active, the mic button is a MUTE TOGGLE (there is
+//     no tap-to-barge-in stop square; spoken barge-in and the chat's red Stop
+//     cover it) and the live transcript renders in the composer through the
+//     dictation display path (interim text, cleared on dispatch).
 //
 // The old half-duplex hands-free loop (listen → auto-send → speak → re-listen)
 // is gone — full duplex replaced it. Dictation is the only client-side speech
@@ -49,8 +49,8 @@ export interface DuplexControlProps {
   onRelease?: () => void
   /** Unmute tap during/after a hold: resume live listening and hand the
    *  held composer draft back to the engine — it becomes the pending turn
-   *  and auto-dispatches when the user finishes talking (operator design
-   *  2026-08-24). Returns false when the socket is closed. */
+   *  and auto-dispatches when the user finishes talking. Returns false
+   *  when the socket is closed. */
   onReleaseWithDraft?: (text: string) => boolean
   /** The composer's current draft (ChatInput provides it — the unmute tap
    *  reads it to hand the text back). */
@@ -302,9 +302,9 @@ export function VoiceControl({
     : 'Dictate. Hold to pick the language.'
 
   const micClass = dupPhase && dupMuted
-    // Muted: the slashed glyph alone — no background chip (operator
-    // decision 2026-08-14). The red pulsing chip means "live and hearing
-    // you"; any colored fill on the muted state reads as activity.
+    // Muted: the slashed glyph alone — no background chip. The red
+    // pulsing chip means "live and hearing you"; any colored fill on the
+    // muted state reads as activity.
     ? 'text-tertiary'
     : dupPhase ? 'text-status-danger-fg bg-status-danger-bg animate-pulse'
     : recording ? 'text-status-danger-fg bg-status-danger-bg animate-pulse'

@@ -101,7 +101,8 @@ def store_of(home: str | os.PathLike[str]) -> Path:
 
 
 def prepare(store: str | os.PathLike[str], session_id: str, links: Iterable[str],
-            seed: Mapping[str, Collection[str]] | None = None) -> Path:
+            seed: Mapping[str, Collection[str]] | None = None,
+            kept_out: Mapping[str, Collection[str]] | None = None) -> Path:
     """Make ``session_id``'s home in ``store`` and return it. The home and
     ``own`` are the owner's alone (mode 0700), made here or found.
 
@@ -114,9 +115,14 @@ def prepare(store: str | os.PathLike[str], session_id: str, links: Iterable[str]
     nothing an engine wrote there is lost or hidden. Each file of
     ``seed`` that the home lacks is copied from the store's copy with the
     named top-level keys left out (a JSON object; an unreadable copy seeds
-    nothing). Idempotent: a home that is already right is left as it is."""
+    nothing). ``kept_out`` names the top-level keys of a file that no home
+    keeps: they are left out of its seed too, and taken out of the home's own
+    copy at every prepare; a link, a file past the seed's cap, a file that
+    does not read as a JSON object or another kind of entry at that name is
+    removed first, so the seed makes the file again.
+    Idempotent: a home that is already right is left as it is."""
     ops = _PathOps() if _WINDOWS else _FdOps()
-    return ops.prepare(Path(store), session_id, tuple(links), dict(seed or {}))
+    return ops.prepare(Path(store), session_id, tuple(links), dict(seed or {}), dict(kept_out or {}))
 
 
 def drop(store: str | os.PathLike[str], session_id: str, links: Iterable[str]) -> bool:
@@ -139,20 +145,53 @@ def sweep(store: str | os.PathLike[str], live: Collection[str], links: Iterable[
     return ops.sweep(Path(store), set(live), tuple(links))
 
 
-def _without(data: bytes, keys: Collection[str]) -> bytes | None:
-    """``data`` as a JSON object without ``keys``; None when it is not one.
-    A seed that names no keys takes the bytes as they are (a bare id)."""
-    if not keys:
-        return data
+def _object(data: bytes) -> dict | None:
+    """``data`` read as a JSON object; None when it is not one. A document
+    nested past Python's reader is not one either: 3.10 and 3.11 stop near a
+    thousand levels, 3.13 near ten thousand, well inside the cap."""
     try:
         obj = json.loads(data)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
-    if not isinstance(obj, dict):
+    return obj if isinstance(obj, dict) else None
+
+
+def _dumped(obj: dict) -> bytes | None:
+    """``obj`` written as a home's record is; None when it nests past the
+    indented writer, which recurses in Python."""
+    try:
+        return json.dumps(obj, indent=2).encode()
+    except RecursionError:
+        return None
+
+
+def _without(data: bytes, keys: Collection[str]) -> bytes | None:
+    """``data`` as a JSON object without ``keys``; None when the start
+    cannot read it as one or write it back. A seed that names no keys takes
+    the bytes as they are (a bare id)."""
+    if not keys:
+        return data
+    obj = _object(data)
+    if obj is None:
         return None
     for key in keys:
         obj.pop(key, None)
-    return json.dumps(obj, indent=2).encode()
+    return _dumped(obj)
+
+
+def _kept_out(data: bytes, keys: Collection[str]) -> bytes | None:
+    """A home's own record with ``keys`` taken out: ``data`` itself when it
+    holds none of them, and None when the start cannot read it as a JSON
+    object or write it back. Such a record is removed by its name and the
+    seed makes it again: the engine may read it otherwise."""
+    obj = _object(data)
+    if obj is None:
+        return None
+    if not any(key in obj for key in keys):
+        return data
+    for key in keys:
+        obj.pop(key, None)
+    return _dumped(obj)
 
 
 class _FdOps:
@@ -197,7 +236,7 @@ class _FdOps:
             return None
 
     def prepare(self, store: Path, session_id: str, links: tuple[str, ...],
-                seed: dict[str, Collection[str]]) -> Path:
+                seed: dict[str, Collection[str]], kept_out: dict[str, Collection[str]]) -> Path:
         home = home_of(store, session_id)
         store_fd = self._open_dir(store)
         try:
@@ -209,8 +248,10 @@ class _FdOps:
             try:
                 for name in links:
                     self._link(name, store_fd, home_fd)
+                for name, keys in kept_out.items():
+                    self._keep_out(name, keys, home_fd)
                 for name, keys in seed.items():
-                    self._seed(name, keys, store_fd, home_fd)
+                    self._seed(name, (*keys, *kept_out.get(name, ())), store_fd, home_fd)
             finally:
                 os.close(home_fd)
         finally:
@@ -267,6 +308,34 @@ class _FdOps:
             while self._lstat(dest, dst_fd) is not None:
                 dest = f"{entry}.{secrets.token_hex(3)}"
             os.rename(entry, dest, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+
+    def _keep_out(self, name: str, keys: Collection[str], home_fd: int) -> None:
+        """Take ``keys`` out of the home's own ``name``, read with no link
+        followed; a link, another kind of entry or a file past the cap is
+        removed by its name, and so is a file the start cannot read as a
+        JSON object or write back (``_kept_out``): the seed makes it again."""
+        st = self._lstat(name, home_fd)
+        if st is None or stat.S_ISDIR(st.st_mode):
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_size > SEED_MAX_BYTES:
+            os.unlink(name, dir_fd=home_fd)
+            return
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(SEED_MAX_BYTES + 1)
+        data = _kept_out(raw, keys)
+        if data is None:
+            os.unlink(name, dir_fd=home_fd)
+            return
+        if data == raw:
+            return
+        tmp = f"{_TEMP}{secrets.token_hex(6)}"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=home_fd)
+        try:
+            os.write(out, data)
+        finally:
+            os.close(out)
+        os.rename(tmp, name, src_dir_fd=home_fd, dst_dir_fd=home_fd)
 
     def _seed(self, name: str, keys: Collection[str], store_fd: int, home_fd: int) -> None:
         if self._lstat(name, home_fd) is not None:
@@ -445,7 +514,7 @@ class _PathOps:
             os.unlink(path)
 
     def prepare(self, store: Path, session_id: str, links: tuple[str, ...],
-                seed: dict[str, Collection[str]]) -> Path:
+                seed: dict[str, Collection[str]], kept_out: dict[str, Collection[str]]) -> Path:
         home = home_of(store, session_id)
         self._real_dir(store, make=False)
         self._real_dir(store / OWN, make=True, own_only=True)
@@ -464,7 +533,10 @@ class _PathOps:
             elif link.exists():
                 os.unlink(link)
             self._make_link(shared, link)
+        for name, keys in kept_out.items():
+            self._keep_out(home / name, keys)
         for name, keys in seed.items():
+            keys = (*keys, *kept_out.get(name, ()))
             src, dst = store / name, home / name
             if dst.exists() or self._is_link(dst) or self._is_link(src) or not src.is_file():
                 continue
@@ -476,6 +548,25 @@ class _PathOps:
             if data is not None:
                 dst.write_bytes(data)
         return home
+
+    def _keep_out(self, path: Path, keys: Collection[str]) -> None:
+        """As ``_FdOps._keep_out``, by path, a link or a junction removed by its name."""
+        if self._is_link(path):
+            self._remove_link(path)
+            return
+        if not path.exists() or path.is_dir():
+            return
+        if not path.is_file() or path.stat().st_size > SEED_MAX_BYTES:
+            os.unlink(path)
+            return
+        with open(path, "rb") as fh:
+            raw = fh.read(SEED_MAX_BYTES + 1)
+        data = _kept_out(raw, keys)
+        if data is None:
+            os.unlink(path)
+            return
+        if data != raw:
+            path.write_bytes(data)
 
     def _merge(self, src: Path, dst: Path, depth: int) -> None:
         """As ``_FdOps._merge``, by paths, a link or a junction never entered."""

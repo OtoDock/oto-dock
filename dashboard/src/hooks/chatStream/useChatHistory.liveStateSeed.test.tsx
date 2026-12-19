@@ -5,7 +5,7 @@
  * already running. The held rows paint as they are on the next turn end or
  * after a short wait, and a switch to another chat drops them unpainted.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useChatStream } from '@/hooks/useChatStream'
 import { useChatStore } from '@/store/chatStore'
@@ -57,6 +57,8 @@ const texts = (result: any) => result.current.messages.map(
 
 describe('the one-paint open of a generating chat', () => {
   afterEach(() => { vi.useRealTimers() })
+  // The hold reads the chat's status: each test starts with none.
+  beforeEach(() => { useChatStore.setState({ byChat: {} }) })
 
   it('holds the history and paints it with the live state at once', () => {
     const { result } = renderStream()

@@ -149,33 +149,21 @@ async def test_a_stopped_commands_sentence_reaches_its_card(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_failed_mcp_call_is_not_charged(monkeypatch):
-    """An MCP call that failed (the error flag, a JSON-RPC error) reaches the
-    card flagged before the stream closes its block, and the fee is skipped;
-    the same call that succeeded is charged."""
-    from core.events.common_events import TOOL_RESULT, CommonEvent
-    from services.mcp import mcp_cost_engine
-    monkeypatch.setattr(mcp_cost_engine, "find_costs_block_for_tool",
-                        lambda name: ("image-gen-mcp", "generate_image", object()))
-    monkeypatch.setattr(mcp_cost_engine, "evaluate", lambda *a, **k: mcp_cost_engine.CostHit(
-        amount=0.04, provider="openai", model="gpt-image-1", currency="USD"))
+async def test_a_failed_mcp_calls_card_says_so(monkeypatch):
+    """An MCP call that failed (the error flag, a JSON-RPC error) reaches its
+    card flagged, with the text the model read. What the call costs is the
+    engine's own answer's to say (``test_tool_fees_pump.py``)."""
     name = "mcp__image-gen-mcp__generate_image"
     pump = _pump()
     try:
-        for tool_id, hook_input in (
-            ("toolu_bad", {"hook_event_name": "PostToolUseFailure", "error": "rpc failure on purpose"}),
-            ("toolu_ok", {"hook_event_name": "PostToolUse", "tool_response": [{"type": "text", "text": "Saved."}]}),
-        ):
-            block = _tool(tool_id, name, active=True)
-            pump._active_tools[tool_id] = block
-            body = _forwarded(monkeypatch, {"tool_name": name, "tool_input": {"model": "gpt-image"},
-                                            "tool_use_id": tool_id, **hook_input}, pump.session_id)
-            await pump._handle_perm_event(await _through_the_route(monkeypatch, body))
-            await pump._process_event(CommonEvent(type=TOOL_RESULT, data={"name": name, "tool_id": tool_id}))
-            if tool_id == "toolu_bad":
-                assert block["is_error"] is True and block["tool_result"] == "rpc failure on purpose"
-                assert pump._total_cost_delta == 0
-        assert pump._total_cost_delta == pytest.approx(0.04)
+        block = _tool("toolu_bad", name, active=True)
+        pump._active_tools["toolu_bad"] = block
+        body = _forwarded(monkeypatch, {
+            "hook_event_name": "PostToolUseFailure", "error": "rpc failure on purpose", "tool_name": name,
+            "tool_input": {"model": "gpt-image"}, "tool_use_id": "toolu_bad"}, pump.session_id)
+        await pump._handle_perm_event(await _through_the_route(monkeypatch, body))
+        assert block["is_error"] is True and block["tool_result"] == "rpc failure on purpose"
+        assert pump._total_cost_delta == 0
     finally:
         pump.producer.cancel()
         _active_pumps.pop(pump.chat_id, None)

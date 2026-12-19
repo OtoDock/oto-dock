@@ -13,6 +13,7 @@ import json
 import pytest
 
 import ws.dashboard  # noqa: F401  (resolves the dashboard↔dashboard_chat cycle)
+from core import drain
 from core.events import chat_writer, input_queue, stream_pump
 from core.events.common_events import (
     DONE,
@@ -26,6 +27,7 @@ from core.events.common_events import (
 )
 from core.session import session_kind
 from storage import database as task_store
+from tests.fixtures.wake_defaults import bare
 from tests.fixtures.ws_dashboard_harness import (
     ANY,
     FakeExecutionLayer,
@@ -44,8 +46,7 @@ from ws import wire_events as wire
 @pytest.fixture(autouse=True)
 def _fresh_queue(monkeypatch):
     input_queue._registry.clear()
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     monkeypatch.setattr(input_queue, "VIEWER_GRACE_S", 0.2)
     yield
     input_queue._registry.clear()
@@ -163,6 +164,71 @@ def test_a_message_queued_as_the_turn_ends_goes_out_with_no_viewer(temp_db, monk
                 ("user", "start"), ("assistant", "t1"), ("user", "one more"),
                 ("assistant", "t2")]
             assert task_store.list_chat_input_queue(chat_id) == []
+    run_ws_scenario(scenario)
+
+
+def test_the_pump_names_who_typed_each_turn(temp_db, monkeypatch):
+    """Each engine turn of a dashboard pump names the person who typed it:
+    the send and a queued message are its person's, a result the producer
+    runs after them is nobody's."""
+    seen: list[tuple[str, str]] = []
+
+    def turns(layer, gate, calls):
+        def turn(sid, prompt):
+            calls["n"] += 1
+            n = calls["n"]
+
+            async def gen():
+                pump = next(p for p in stream_pump._active_pumps.values() if p.session_id == sid)
+                seen.append((prompt, pump.typed_by))
+                yield CommonEvent(type=TEXT, data={"content": f"t{n}"})
+                if n == 1:
+                    await gate.wait()
+                yield CommonEvent(type=DONE, data={})
+            return gen()
+        return turn
+
+    layer, gate, slug = _setup(monkeypatch, turns)
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, _sid = await _start(ws, layer, slug)
+            ws.client_send({"type": "chat", "text": "one more", "chat_id": chat_id,
+                            "queue_id": "q-typed"})
+            await _until(ws, "queued")
+            stream_pump._active_pumps[chat_id].system_queue.append("a result arrived")
+            gate.set()
+            await _wait_for(lambda: len(seen) == 3)
+            assert seen == [("start", "user-admin"), ("one more", "user-admin"),
+                            ("a result arrived", "")]
+            await _wait_for(lambda: stream_pump._active_pumps.get(chat_id) is None)
+    run_ws_scenario(scenario)
+
+
+@pytest.mark.parametrize("queued", [
+    [("say it", True)], [("typed", False)], [("typed", False), ("say it", True)]])
+def test_an_utterance_queued_behind_a_typed_turn_is_sent_as_spoken(temp_db, monkeypatch, queued):
+    """Someone waits on the line for it, so the layer caps its tool calls: a
+    batch that holds an utterance too, and a typed message alone as ever."""
+    layer, gate, slug = _setup(monkeypatch)
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, sid = await _start(ws, layer, slug)
+            pump = stream_pump._active_pumps[chat_id]
+            for text, spoken in queued:
+                assert pump.queue_message(TurnInput(text, spoken=spoken)) >= 0
+            gate.set()
+            await _wait_for(lambda: len(layer.messages) == 2)
+            heard = any(spoken for _text, spoken in queued)
+            assert layer.messages[0] == (sid, "start", {"inject_time": True})
+            assert layer.messages[1] == (sid, "\n\n".join(t for t, _s in queued),
+                                         {"inject_time": True, **({"spoken": True} if heard else {})})
+            await _wait_for(lambda: stream_pump._active_pumps.get(chat_id) is None)
+            await chat_writer.drain(chat_id, timeout=5)
+            assert "spoken" not in json.dumps(task_store.get_chat_messages(chat_id), default=str)
     run_ws_scenario(scenario)
 
 
@@ -753,28 +819,35 @@ async def test_a_card_answer_is_not_cancelled_by_its_author_or_an_admin(temp_db,
 def test_a_shared_session_serves_only_the_person_it_was_warmed_for(monkeypatch):
     from types import SimpleNamespace
 
+    from core.config.spender import ServingFacts
     from core.session import session_state
     from ws.dashboard_chat_send import ChatSendMixin
     conn = SimpleNamespace(user_sub="user-b", user={"username": "bob"})
     serves = ChatSendMixin._session_serves_sender.__get__(conn)
+
+    def bob(payer):
+        return ServingFacts("bob", payer)
     monkeypatch.setattr(session_state, "get_session_security",
                         lambda sid: SimpleNamespace(username="alice"))
-    assert serves("s1", None, {"id": "c1"}) is False   # warmed as another person: recycled
+    assert serves("s1", bob(None), {"id": "c1"}) is False   # warmed as another person: recycled
     monkeypatch.setattr(session_state, "get_session_security",
                         lambda sid: SimpleNamespace(username="bob"))
-    assert serves("s1", None, {"id": "c1"}) is True    # the pool never bound it
-    assert serves("s1", "user-b", {"id": "c1"}) is True
-    assert serves("s1", "user-a", {"id": "c1"}) is False   # paid by another person
-    assert serves("s1", "", {"id": "c1"}) is False         # paid by the shared subscriptions
+    assert serves("s1", bob(None), {"id": "c1"}) is True    # the pool never bound it
+    assert serves("s1", bob("user-b"), {"id": "c1"}) is True
+    assert serves("s1", bob("user-a"), {"id": "c1"}) is False   # paid by another person
+    assert serves("s1", bob(""), {"id": "c1"}) is False         # paid by the shared subscriptions
+    # The person's username is read from their own row: the socket's copy
+    # of it is never what is compared.
+    assert serves("s1", ServingFacts("", None), {"id": "c1"}) is False
     # Built the unattended way, even as this very person: it serves nobody.
     monkeypatch.setitem(session_state._session_modes, "s1", "auto")
-    assert serves("s1", None, {"id": "c1"}) is False
+    assert serves("s1", bob(None), {"id": "c1"}) is False
     # A delegated lane's chat (a plain id, an agent-scope lane on the shared
     # owner) in the run's word: its person's message rides it, never recycled.
-    assert serves("s1", "user-b", {"id": "9f2c4c1e-uuid", "origin": "delegated"}) is True
+    assert serves("s1", bob("user-b"), {"id": "9f2c4c1e-uuid", "origin": "delegated"}) is True
     monkeypatch.delitem(session_state._session_modes, "s1")
     monkeypatch.setattr(session_state, "get_session_security", lambda sid: None)
-    assert serves("s1", None, {"id": "c1"}) is False   # unproven: fails closed
+    assert serves("s1", bob(None), {"id": "c1"}) is False   # unproven: fails closed
 
 
 @pytest.mark.asyncio
@@ -855,9 +928,10 @@ async def test_a_steer_during_an_open_tool_keeps_the_tool_live_and_after_the_ste
 @pytest.mark.asyncio
 async def test_a_restart_leaves_a_steered_satellite_turn_to_its_replay_once(temp_db):
     """A satellite turn the proxy re-adopts after a restart is replayed
-    whole: the blocks its steer saved early stay through the shutdown (a turn
-    nothing replays keeps them), named in the turn's open-turn record, and the
-    replay deletes them, so it writes them once (the steer's row stays)."""
+    whole: the blocks its steer saved early stay through the shutdown, named
+    in the turn's open-turn record, the steer's own row outside every range,
+    so the replay writes only what they do not hold
+    (tests/remote/test_replay_keeps_rows.py)."""
     from core.events.stream_pump import ChatStreamPump, _recovery_suppress_flush
     from storage.chat import open_turns
     cid = "chat-replay"
@@ -883,13 +957,59 @@ async def test_a_restart_leaves_a_steered_satellite_turn_to_its_replay_once(temp
         stream_pump.suppress_recovery_flush(cid)
         assert [m["content"] for m in task_store.get_chat_messages(cid)] == ["early", "steer"]
         early = open_turns.take_record(cid, pump._turn_token).early
-        assert task_store.delete_chat_message_ranges(cid, early) == 1
-        assert [m["content"] for m in task_store.get_chat_messages(cid)] == ["steer"]
+        assert [m["content"] for m in task_store.chat_rows_in_ranges(cid, early)] == ["early"]
     finally:
         _recovery_suppress_flush.discard(cid)
         stream_pump._active_pumps.pop(cid, None)
         pump.producer.cancel()
         pump.abort()
+
+
+def test_an_engine_turn_runs_from_its_send(temp_db, monkeypatch):
+    """A system prompt sent after the engine's result opens the turn's
+    engine turn at its send: before its first event the record already says
+    one runs, so a kill there leaves a turn the boot takes up."""
+    from services.scheduler import cut_turns
+    from storage.chat import open_turns
+    second = asyncio.Event()
+
+    def turns(_layer, gate, calls):
+        def turn(sid, prompt):
+            calls["n"] += 1
+            n = calls["n"]
+
+            async def gen():
+                if n == 1:
+                    yield CommonEvent(type=TEXT, data={"content": "t1"})
+                    await gate.wait()
+                else:
+                    await second.wait()   # the engine has not answered yet
+                    yield CommonEvent(type=TEXT, data={"content": "noted"})
+                yield CommonEvent(type=DONE, data={})
+            return gen()
+        return turn
+    layer, gate, slug = _setup(monkeypatch, turns)
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, _sid = await _start(ws, layer, slug)
+            stream_pump._active_pumps[chat_id].system_queue.append("a background job finished")
+            gate.set()
+            await _wait_for(lambda: len(layer.messages) == 2)
+            await chat_writer.drain(chat_id, timeout=5)
+            assert [r["engine_open"] for r in open_turns.list_open()] == [True]
+            try:
+                # The boot keeps it for its machine's report, not as a turn
+                # that had finished.
+                assert cut_turns.record_at_boot(clean_stop=False, catches_up=True) == {
+                    "waiting": 1, "pending": 0, "ended": 0}
+            finally:
+                cut_turns._parked.clear()
+            second.set()
+            await _until(ws, "done")
+
+    run_ws_scenario(scenario)
 
 
 # ---------------------------------------------------------------------------
@@ -1081,6 +1201,71 @@ def test_a_platform_prompt_while_reconnecting_is_kept_as_the_chats_wake(
             assert layer.prepared_resume == [] and layer.messages == []
             # Stored once: the delegate result's own fallback does not repeat it.
             assert len(task_store.claim_pending_delegate_wake(chat_id)) == 1
+    run_ws_scenario(scenario)
+
+
+@pytest.mark.parametrize("item", [
+    {"type": "continuation_prompt", "prompt": "check the upload", "task_id": "dyn-x"},
+    {"type": "task_result_prompt", "result_prompt": "check the upload",
+     "task_id": "t-1", "task_name": "lane", "delegate_agent": "pa"},
+], ids=["check-back", "delegate-result"])
+def test_a_wake_of_nobody_kept_while_reconnecting_keeps_its_creator_and_role(
+        temp_db, monkeypatch, item):
+    from core.session.session_state import _dashboard_notify_queues
+    layer, gate, slug = _setup(monkeypatch)
+    gate.set()
+    named = {"wake_person": "", "wake_by": "user-viewer", "wake_role": "editor"}
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, sid = await warm_new_chat(ws, layer, slug)
+            _reconnecting(layer, sid)
+            await _dashboard_notify_queues[sid].put(
+                {**item, **named, "session_id": sid, "chat_id": chat_id})
+            await _wait_for(lambda: bool(
+                (task_store.get_chat(chat_id) or {}).get("pending_delegate_wake")))
+            assert bare(task_store.claim_pending_wake_records(chat_id)) == [
+                {"prompt": "check the upload", "person": "", "role": "editor",
+                 "by": "user-viewer"}]
+    run_ws_scenario(scenario)
+
+
+def test_a_wake_the_engine_refused_rides_only_its_persons_own_turn(temp_db, monkeypatch):
+    """A server turn on the chat (a check-back) leaves stored a result the
+    engine refused a moment ago; the person's own message carries it."""
+    from datetime import datetime, timezone
+
+    from core.session.session_state import _dashboard_notify_queues
+    from storage.chat import db_chat_wakes
+    from storage.pg import get_conn
+    layer, gate, slug = _setup(monkeypatch)
+    gate.set()
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, sid = await warm_new_chat(ws, layer, slug)
+            now = datetime.now(timezone.utc).isoformat()
+            refused = {"prompt": "THE REFUSED RESULT", "person": "user-admin", "role": "admin",
+                       "by": "", "since": now, "tries": 1, db_chat_wakes.REFUSED: now}
+            with get_conn() as conn:
+                conn.execute("UPDATE chats SET pending_delegate_wake = %s WHERE id = %s",
+                             (json.dumps([refused]), chat_id))
+                conn.commit()
+            await _dashboard_notify_queues[sid].put({
+                "type": "continuation_prompt", "prompt": "check the upload", "task_id": "dyn-x",
+                "session_id": sid, "chat_id": chat_id})
+            await _wait_for(lambda: len(layer.messages) == 1)
+            assert "THE REFUSED RESULT" not in layer.messages[0][1]
+            await _wait_for(lambda: stream_pump._active_pumps.get(chat_id) is None)
+            assert [r["prompt"] for r in task_store.wake_records(
+                task_store.get_chat(chat_id)["pending_delegate_wake"])] == ["THE REFUSED RESULT"]
+            ws.client_send({"type": "chat", "text": "hello", "chat_id": chat_id})
+            await _wait_for(lambda: len(layer.messages) == 2)
+            said = layer.messages[1][1]
+            assert said.index("THE REFUSED RESULT") < said.index("hello")
+            assert task_store.claim_pending_wake_records(chat_id) == []
     run_ws_scenario(scenario)
 
 
@@ -1403,9 +1588,9 @@ def test_the_re_apply_writes_the_row_off_the_loop(temp_db, monkeypatch):
             await drain_startup(ws)
             chat_id, sid = await warm_new_chat(ws, layer, slug)
             conn = _conn()
-            conn.deferred_mode, conn.deferred_for = "plan", chat_id
+            conn.deferred_mode, conn.deferred_for = "plan", ""
             with pg.loop_guard():
-                await conn._reapply_deferred_after_warmup(chat_id)
+                await conn._reapply_deferred_after_warmup(chat_id, from_warmup=True)
             await chat_writer.drain(chat_id, timeout=5)
             assert await asyncio.to_thread(_chat_mode, chat_id) == "plan"
             assert layer.mode_changes == [(sid, "plan")]
@@ -1480,9 +1665,16 @@ def test_a_server_turn_is_kept_as_the_wake_while_another_starter_holds_the_chat(
             await conn._run_server_turn_or_keep(
                 "the job's review", target_session_id=sid, target_chat_id=chat_id,
                 target_layer=layer, cause=wire.CAUSE_BG_REVIEW)
+            await conn._run_server_turn_or_keep(
+                "check back", target_session_id=sid, target_chat_id=chat_id,
+                target_layer=layer, cause=wire.CAUSE_WAKE,
+                notification={"wake_person": "", "wake_by": "user-viewer", "wake_role": "editor"})
             assert started == []
             wakes = await asyncio.to_thread(task_store.claim_pending_wake_records, chat_id)
-            assert [w.get("prompt") for w in wakes] == ["the job's review"]
+            assert [w.get("prompt") for w in wakes] == ["the job's review", "check back"]
+            # A wake of nobody keeps who created it and the role it runs at.
+            assert (wakes[1]["person"], wakes[1]["by"], wakes[1]["role"]) == (
+                "", "user-viewer", "editor")
             q.release(claim)
     run_ws_scenario(scenario)
 
@@ -1708,6 +1900,39 @@ async def test_a_queued_turns_attachments_go_only_where_they_are_missing(tmp_pat
     assert pushes == []
 
 
+@pytest.mark.asyncio
+async def test_a_terminals_photo_goes_to_the_computer_its_session_is_placed_on(tmp_path, monkeypatch):
+    """A terminal's session is no headless session of the remote layer: the
+    photo still finds its computer, through the security context the
+    platform kept for the session, and goes there before the line."""
+    import config
+    from auth.path_policy import SecurityContext
+    from core import placement
+    from core.remote import remote_file_flow
+    from core.session import session_state
+    from services.remote import workspace_fanout
+    from ws.dashboard_chat_send import ChatSendMixin
+    agent_dir = tmp_path / "agent"
+    (agent_dir / "workspace").mkdir(parents=True)
+    (agent_dir / "workspace" / "photo.png").write_bytes(b"x" * 10)
+    monkeypatch.setattr(config, "get_agent_dir", lambda agent: agent_dir)
+    monkeypatch.setitem(session_state._session_security, "sid-term", SecurityContext(
+        role="editor", username="", agent="agent-a", is_admin_agent=False,
+        placement=placement.PlacementCapabilities(kind=placement.KIND_ADMIN_REMOTE, machine_id="m-term")))
+
+    async def _probe(sid, rel):
+        return {"exists": False}
+    pushes: list[tuple[str, str | None]] = []
+
+    async def _fan_out(agent, rel, source, **kw):
+        pushes.append((rel, kw.get("only_machine_id")))
+    monkeypatch.setattr(remote_file_flow, "stat_probe", _probe)
+    monkeypatch.setattr(workspace_fanout, "fan_out_write", _fan_out)
+    batch = TurnInput("t", image_meta=[{"path": "workspace/photo.png", "name": "photo.png"}])
+    await ChatSendMixin._push_batch_attachments("agent-a", batch, "sid-term")
+    assert pushes == [("workspace/photo.png", "m-term")]
+
+
 def test_a_send_while_the_chat_gets_ready_waits_behind_its_first_turn(temp_db, monkeypatch):
     """Every send typed during "Getting ready" is kept: it waits in the
     chat's queue (no ``done``, no turn of its own) and goes out after the
@@ -1827,7 +2052,7 @@ def test_stop_during_the_warmup_hands_the_sends_back(temp_db, monkeypatch):
 
 
 def test_the_first_turn_hold_ends_when_it_starts_or_never_runs(monkeypatch):
-    input_queue.hold_first_turn("c-hold")
+    input_queue.hold_first_turn("c-hold", "")
     assert input_queue.getting_ready("c-hold")
     assert input_queue.first_turn_started("c-hold") is True
     assert not input_queue.getting_ready("c-hold")
@@ -1838,7 +2063,7 @@ def test_the_first_turn_hold_ends_when_it_starts_or_never_runs(monkeypatch):
     armed: list[str] = []
     monkeypatch.setattr(input_queue, "arm", armed.append)
     monkeypatch.setattr(input_queue, "peek", lambda cid: ["waiting"])
-    input_queue.hold_first_turn("c-hold")
+    input_queue.hold_first_turn("c-hold", "")
     input_queue.first_turn_not_run("c-hold")
     assert armed == ["c-hold"] and not input_queue.getting_ready("c-hold")
     input_queue.first_turn_not_run("c-hold")
@@ -1851,7 +2076,7 @@ def test_the_first_turn_hold_ends_when_it_starts_or_never_runs(monkeypatch):
     assert armed == ["c-hold", "c-hold"]
     # A hold whose kick never came stops counting.
     monkeypatch.setattr(input_queue, "FIRST_TURN_HOLD_S", 0.0)
-    input_queue.hold_first_turn("c-hold")
+    input_queue.hold_first_turn("c-hold", "")
     assert not input_queue.getting_ready("c-hold")
 
 
@@ -1880,10 +2105,10 @@ def test_two_authors_on_a_personal_chat_ride_its_next_turn(temp_db, monkeypatch)
     run_ws_scenario(scenario)
 
 
-def test_on_a_shared_only_chat_each_queued_message_runs_as_its_author(temp_db, monkeypatch):
-    """A Shared-only chat runs every message as the person who typed it: the
-    producer drains its own person's, and the delivery at its end sends the
-    teammate's as the teammate."""
+def test_on_a_shared_only_chat_a_teammate_writes_when_the_turn_ends(temp_db, monkeypatch):
+    """A Shared-only chat runs every message as the person who typed it:
+    while one person's turn runs, a teammate's message is refused with whose
+    turn it is, and once it ends the teammate writes as themselves."""
     gate = asyncio.Event()
     calls = {"n": 0}
     layer = FakeExecutionLayer()
@@ -1905,22 +2130,27 @@ def test_on_a_shared_only_chat_each_queued_message_runs_as_its_author(temp_db, m
             chat_id, _sid = await _start(ws, layer, slug)
             ws2.client_send({"type": "chat", "text": "from a teammate", "chat_id": chat_id,
                              "queue_id": "q-team"})
-            await _until(ws2, "queued")
+            refused = await _until(ws2, "error")
+            assert refused["queue_id"] == "q-team"
+            assert refused["message"] == (
+                "Admin User is working in this chat. Please wait until the agent has finished.")
             ws.client_send({"type": "chat", "text": "from me", "chat_id": chat_id,
                             "queue_id": "q-me"})
-            # Every socket of the chat sees each chip: wait for this one's.
             while (await _until(ws, "queued")).get("queue_id") != "q-me":
                 pass
             gate.set()
-            await _wait_for(lambda: len(layer.messages) >= 3, timeout=8)
+            await _wait_for(lambda: len(layer.messages) >= 2, timeout=8)
             assert "from me" in layer.messages[1][1]
-            assert "from a teammate" not in layer.messages[1][1]
-            assert "from a teammate" in layer.messages[2][1]
+            await _until(ws, "done")
+            ws2.client_send({"type": "chat", "text": "now mine", "chat_id": chat_id,
+                             "queue_id": "q-team-2"})
+            await _wait_for(lambda: any("now mine" in m[1] for m in layer.messages), timeout=8)
+            assert not any("from a teammate" in m[1] for m in layer.messages)
             await chat_writer.drain(chat_id, timeout=5)
             authors = {m["content"]: m.get("author_sub")
                        for m in task_store.get_chat_messages(chat_id) if m["role"] == "user"}
             assert authors["from me"] == "user-admin"
-            assert authors["from a teammate"] == "user-manager"
+            assert authors["now mine"] == "user-manager"
     run_ws_scenario(scenario)
 
 
@@ -1955,6 +2185,7 @@ class _OwnTerminal:
         self.chat_id = chat_id
         self.session_id = sid
         self.alive = True
+        self.waits_for_machine = False
         self.typed: list[bytes] = []
 
     def may_drive(self, sub):
@@ -2125,15 +2356,12 @@ def test_a_message_typed_into_a_terminal_carries_the_chats_meeting_note(temp_db,
             await _until(ws, "queue_sent")
             await chat_writer.drain(chat_id, timeout=5)
             assert ("user", "what did they decide?") in _rows(chat_id)
-            assert task_store.claim_pending_wake_records(chat_id, notes=True) == []
+            assert bare(task_store.claim_pending_wake_records(chat_id, notes=True)) == []
     run_ws_scenario(scenario)
 
 
 def test_the_meeting_note_is_a_prelude_every_matcher_strips():
-    from core.session.codex_rollout_tailer import (
-        _title_from_prompt as codex_title,
-        _user_row_key,
-    )
+    from core.session.codex_rollout_tailer import _title_from_prompt as codex_title
     from core.session.transcript_tailer import _title_from_prompt
     from services.meetings.meeting_context import parent_note
     from storage.chat.chat_titles import PRELUDE_RE as ws_re, title_from_prompt
@@ -2146,7 +2374,6 @@ def test_the_meeting_note_is_a_prelude_every_matcher_strips():
         assert _title_from_prompt(text) == "what did they decide?"
         assert codex_title(text) == "what did they decide?"
         assert title_from_prompt(text) == "what did they decide?"
-        assert _user_row_key(text) == "what did they decide?"
         out = text
         for _ in range(3):
             out = ws_re.sub("", out, count=1)

@@ -218,6 +218,7 @@ _WHOLE_CONSUMERS = frozenset({"list", "tuple", "set", "sorted", "iter", "len"})
 _COPY_CONSUMERS = frozenset({"dict", "str", "repr"})
 WHOLE_ISSUE = "reads the whole operation"
 COPY_ISSUE = "copies the operation, which hides every later read"
+TYPE_ISSUE = "asks the operation's type, which a recorded run answers differently (use isinstance)"
 
 
 class _Scan(ast.NodeVisitor):
@@ -422,6 +423,9 @@ class _Scan(ast.NodeVisitor):
                 return
         if isinstance(parent, ast.Call) and node in parent.args:
             if isinstance(parent.func, ast.Name) and parent.func.id in _ALLOWED_CALLS:
+                return
+            if isinstance(parent.func, ast.Name) and parent.func.id == "type":
+                self.issues.append(f"{self.where(node)}: {TYPE_ISSUE}")
                 return
             if isinstance(parent.func, ast.Name) and parent.func.id in _WHOLE_CONSUMERS:
                 self.issues.append(f"{self.where(node)}: {WHOLE_ISSUE} ({parent.func.id})")

@@ -12,7 +12,7 @@
    {
     "chat_id": "<id10>",
     "error": "This agent's remote machine 'Rack-1' is currently offline. Please reconnect the remote machine or contact your admin.",
-    "reason": "session_error",
+    "reason": "target_unavailable",
     "type": "warmup_failed"
    },
    {
@@ -51,7 +51,7 @@
    },
    {
     "chat_id": "<id12>",
-    "error": "This chat's remote machine no longer exists — send again to continue with a fresh session on the agent's current target.",
+    "error": "This chat's remote machine is gone. Send again to go on with a fresh session where the agent runs now.",
     "reason": "session_error",
     "type": "warmup_failed"
    },
@@ -112,7 +112,7 @@
    {
     "chat_id": "<id11>",
     "error": "Your computer 'Office-PC' is offline. Reconnect it, or pick another place from the Runs on menu.",
-    "reason": "session_error",
+    "reason": "target_unavailable",
     "type": "warmup_failed"
    },
    {
@@ -192,12 +192,12 @@
   "messages": [],
   "mode_changes": [],
   "model_changes": [],
-  "prepared_resume": [],
-  "reconnect_waits": [
+  "prepared_resume": [
    "<id1>",
    "<id2>",
    "<id3>"
   ],
+  "reconnect_waits": [],
   "started": []
  },
  "slots": {

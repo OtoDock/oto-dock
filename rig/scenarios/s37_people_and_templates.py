@@ -9,6 +9,7 @@ import tarfile
 
 from lib.chat import ChatSession, TurnFailed, script, tool_rows
 from lib.scenario import CheckFailed, check, scenario
+from lib.tools import tool_on
 from run import ENGINES
 
 CLAUDE, CLAUDE_MODEL = ENGINES["claude"]
@@ -111,28 +112,25 @@ def template_task_pins(ctx, broken: bool = False):
     template declares neither, so the task holds the defaults."""
     owner = ctx.owner
     folder = f"/users/{owner.username}/workspace/{TEMPLATE}"
-    enabled = [m["name"] for m in owner.ok("GET", f"/v1/agents/{ctx.agent}/mcps")["mcps"]
-               if m.get("enabled") and m.get("category") != "skill"]
-    owner.ok("PUT", f"/v1/agents/{ctx.agent}/mcps", {"mcps": sorted({*enabled, "agent-creator-mcp"})})
     unpack = f"rm -rf {folder} && mkdir -p {folder} && echo {_template_bundle(with_pins=not broken)} | base64 -d | tar xz -C {folder}"
-    _remove_template_agent(ctx)
-    try:
-        chat = owner.chat(ctx.agent, engine=CLAUDE, model=CLAUDE_MODEL, text="Make the agent. " + script(
-            {"tool": "shell", "input": {"command": unpack}},
-            {"tool": "create_agent", "input": {"path": folder}}, {"text": "Made."}))
-        try:
-            chat.wait_done(timeout=300)
-            made = tool_rows(chat.rows(), "create_agent")
-        finally:
-            chat.close()
-        check(made and not made[-1].get("is_error"), f"create_agent answered: {str(made)[-400:]}")
-        listed = owner.ok("GET", f"/v1/tasks?agent={TEMPLATE}")
-        tasks = listed.get("tasks", listed) if isinstance(listed, dict) else listed
-        check(len(tasks) == 1, f"the template's task: {str(tasks)[:300]}")
-        task = tasks[0]
-        check(task.get("permission_mode") == TASK_MODE and task.get("timeout_seconds") == TASK_TIMEOUT,
-              f"the task holds the mode {task.get('permission_mode')!r} and {task.get('timeout_seconds')!r} s")
-    finally:
+    with tool_on(ctx, "agent-creator-mcp"):
         _remove_template_agent(ctx)
-        owner.ok("PUT", f"/v1/agents/{ctx.agent}/mcps", {"mcps": enabled})
+        try:
+            chat = owner.chat(ctx.agent, engine=CLAUDE, model=CLAUDE_MODEL, text="Make the agent. " + script(
+                {"tool": "shell", "input": {"command": unpack}},
+                {"tool": "create_agent", "input": {"path": folder}}, {"text": "Made."}))
+            try:
+                chat.wait_done(timeout=300)
+                made = tool_rows(chat.rows(), "create_agent")
+            finally:
+                chat.close()
+            check(made and not made[-1].get("is_error"), f"create_agent answered: {str(made)[-400:]}")
+            listed = owner.ok("GET", f"/v1/tasks?agent={TEMPLATE}")
+            tasks = listed.get("tasks", listed) if isinstance(listed, dict) else listed
+            check(len(tasks) == 1, f"the template's task: {str(tasks)[:300]}")
+            task = tasks[0]
+            check(task.get("permission_mode") == TASK_MODE and task.get("timeout_seconds") == TASK_TIMEOUT,
+                  f"the task holds the mode {task.get('permission_mode')!r} and {task.get('timeout_seconds')!r} s")
+        finally:
+            _remove_template_agent(ctx)
     return f"the template's task holds {TASK_MODE} and {TASK_TIMEOUT} s"

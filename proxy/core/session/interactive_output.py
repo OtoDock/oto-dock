@@ -9,19 +9,16 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-from core import placement
 from core.background import spawn
 from core.session import session_kind
 from core.session.interactive_common import (
     _POST_OUTPUT_TAIL_S,
-    _RESUME_TAIL_S,
     _SUBMIT_SETTLE_S,
     READY_MIN_S,
     READY_SETTLE_S,
 )
 from core.terminal_queries import (
     strip_clipboard_writes as _strip_clipboard_writes,
-    strip_queries as _strip_terminal_queries,
 )
 
 if TYPE_CHECKING:
@@ -41,7 +38,6 @@ class InteractiveOutputMixin(_Host):
     # Annotations only, no class attributes.
     _last_io_at: Any
     _render_started: Any
-    _resume_tail_handle: Any
     _settle_handle: Any
     _submit_settle_handle: Any
     _tail_handle: Any
@@ -55,13 +51,6 @@ class InteractiveOutputMixin(_Host):
     @property
     def has_viewer(self) -> bool:
         return bool(self._output_listeners)
-
-    @property
-    def is_remote(self) -> bool:
-        """Where this PTY runs: a satellite the proxy drives over the WS, or
-        the sandbox on this host (``core.placement``; ``target`` is the
-        stored value)."""
-        return not placement.is_local(self.target)
 
     def may_drive(self, sender_sub: str) -> bool:
         """Whether ``sender_sub`` may DRIVE this session (type, paste, answer a
@@ -158,16 +147,12 @@ class InteractiveOutputMixin(_Host):
         if self.pty is None:
             return b""
         sb = self.pty.scrollback()
-        # Mirror boundary (replay): strip the app's terminal queries so the
-        # attaching viewer has nothing stale to auto-answer — a raw replay makes
-        # the mirror re-answer every buffered query on each (re)attach (see
-        # core.terminal_queries). Remote rings are pre-stripped at feed
-        # (remote_pty._feed_output); a local PTY ring is raw, so strip here.
-        # Clipboard writes (OSC 52 set) are replay-stripped for BOTH targets:
-        # they pass live (the TUI's copy feature) but a replayed one would
-        # overwrite the viewer's clipboard on page open.
-        if not self.is_remote:
-            sb = _strip_terminal_queries(sb)
+        # Mirror boundary (replay): the ring holds no terminal query, so the
+        # attaching viewer has nothing stale to auto-answer: the machine's
+        # bytes are stripped at feed (remote_pty._feed_output, see
+        # core.terminal_queries). Clipboard writes (OSC 52 set) are
+        # replay-stripped here: they pass live (the TUI's copy feature) but a
+        # replayed one would overwrite the viewer's clipboard on page open.
         return _strip_clipboard_writes(sb)
 
     def remove_output_listener(self, cb: OutputListener) -> None:
@@ -259,27 +244,14 @@ class InteractiveOutputMixin(_Host):
             if self._tail_handle is not None:
                 self._tail_handle.cancel()
             self._tail_handle = self._loop.call_later(_POST_OUTPUT_TAIL_S, self._run_post_output_tail)
-            # Self-resume detection: output while the turn is CLOSED → check the
-            # transcript promptly (the debounce above is starved while output
-            # flows). NOT re-armed per chunk — one probe per fuse window, and
-            # only while the turn stays closed. Local only: remote turn state
-            # rides the forwarded transcript lines.
-            if (not self._turn_open and not self.is_remote
-                    and self._resume_tail_handle is None):
-                self._resume_tail_handle = self._loop.call_later(
-                    _RESUME_TAIL_S, self._run_resume_tail)
-        # Mirror boundary (live): listeners are dashboard mirrors — strip the
-        # app's terminal queries so xterm.js never auto-answers one (the answers
-        # would ride pty_input back as phantom keystrokes; see
-        # core.terminal_queries). Remote sessions arrive pre-stripped
-        # (remote_pty._feed_output); local PTY bytes are stripped here. The
-        # readiness/settle/tail logic above intentionally saw the RAW bytes.
-        mirror_data = _strip_terminal_queries(data) if not self.is_remote else data
-        if not mirror_data:
+        # Mirror boundary (live): listeners are dashboard mirrors, and the
+        # machine's bytes arrive with the app's terminal queries stripped
+        # (remote_pty._feed_output), so xterm.js never auto-answers one.
+        if not data:
             return
         for cb in list(self._output_listeners):
             try:
-                res = cb(mirror_data)
+                res = cb(data)
                 if asyncio.iscoroutine(res):
                     spawn(res, name="mirror_output", owner="interactive_session")
             except Exception:

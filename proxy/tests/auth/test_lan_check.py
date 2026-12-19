@@ -20,6 +20,13 @@ from auth import lan_check, rate_limiter
 from auth.password import hash_password
 from storage import database as db
 
+
+def _both_names(token: str) -> TestClient:
+    """An admin signed in on both kinds of install: the test turns the hosted
+    flag on mid-way, and a hosted install reads only its own cookie name."""
+    return TestClient(app, cookies={"session": token, "__Host-session": token})
+
+
 _PW = "correct-horse-battery-staple-77"
 _EDGE = "10.200.0.1"
 
@@ -371,8 +378,7 @@ def test_behind_a_trusted_edge_one_client_cannot_lock_out_another(monkeypatch):
 
 # ── the internal listener is not the local network ─────────────────────
 # Sandboxes, app servers, scripts and the satellite tunnel reach the proxy
-# on the internal listener from 127.0.0.1 (AUTH.md "Bucket key",
-# SECURITY-DECISIONS.md decision 15).
+# on the internal listener from 127.0.0.1.
 
 _INTERNAL = 45123
 
@@ -449,7 +455,7 @@ def test_the_2fa_step_on_the_internal_listener_refuses_local_only(monkeypatch):
     monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", _INTERNAL)
     email = _local_only_user()
     sub = db.get_user_by_email(email)["sub"]
-    token = create_2fa_session_token(sub)
+    token = create_2fa_session_token(sub, db.get_user(sub).get("password_changed_at") or "")
     r = _internal_client().post("/auth/login/2fa", json={"totp_session_token": token, "code": "123456"})
     assert r.status_code == 403, r.text
     assert ("2fa", "internal-listener") in rate_limiter._attempts
@@ -462,8 +468,10 @@ def test_a_flood_on_the_internal_listener_never_locks_the_hosts_loopback(monkeyp
     monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", _INTERNAL)
     db.create_local_user("host-lc@t.com", "H", "H", "member", hash_password(_PW))
     inner = _internal_client()
-    codes = [inner.post("/auth/login/local", json={"email": "nobody-lc@t.com", "password": "x" * 12}).status_code
-             for _ in range(_login_cap() + 1)]
+    # An email of its own each time: the address's bucket is measured, not
+    # the slow-down of one email.
+    codes = [inner.post("/auth/login/local", json={"email": f"nobody-lc-{i}@t.com", "password": "x" * 12}).status_code
+             for i in range(_login_cap() + 1)]
     assert codes[-1] == 429 and set(codes[:-1]) == {401}, codes
     outer = _loopback_client()
     outer.post("/auth/login/local", json={"email": "nobody-lc@t.com", "password": "x" * 12})
@@ -477,8 +485,10 @@ def test_a_flood_on_the_hosts_loopback_never_locks_the_internal_listener(monkeyp
     monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", _INTERNAL)
     db.create_local_user("inner2-lc@t.com", "I", "I", "member", hash_password(_PW))
     outer = _loopback_client()
-    codes = [outer.post("/auth/login/local", json={"email": "nobody-lc@t.com", "password": "x" * 12}).status_code
-             for _ in range(_login_cap() + 1)]
+    # An email of its own each time: the address's bucket is measured, not
+    # the slow-down of one email.
+    codes = [outer.post("/auth/login/local", json={"email": f"nobody-lc-{i}@t.com", "password": "x" * 12}).status_code
+             for i in range(_login_cap() + 1)]
     assert codes[-1] == 429, codes
     assert _internal_client().post(
         "/auth/login/local", json={"email": "inner2-lc@t.com", "password": _PW}).status_code == 200
@@ -569,8 +579,7 @@ def test_a_local_only_account_never_signs_in_on_a_hosted_install(monkeypatch, ca
 def test_the_lan_only_switch_cannot_be_turned_on_on_a_hosted_install(monkeypatch):
     from auth.providers import create_session_jwt
     sub = db.create_local_user("someone@t.com", "S", "S", "member", hash_password(_PW))
-    admin = TestClient(app, cookies={"session": create_session_jwt(
-        "user-admin", "admin@test.com", "Admin User", "admin")})
+    admin = _both_names(create_session_jwt("user-admin", "admin@test.com", "Admin User", "admin"))
     monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
     on = admin.put(f"/v1/admin/users/{sub}/local-only", json={"local_only": True})
     assert on.status_code == 400 and "no local network" in on.json()["detail"]

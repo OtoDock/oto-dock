@@ -2,11 +2,11 @@
 
 The Codex twin of :mod:`core.session.transcript_tailer` (which is Claude-JSONL-specific).
 Interactive sessions don't flow through the pump, so
-nothing writes their turns to the DB. On output-quiet / close / the idle-reaper sweep
-the proxy reads the Codex **rollout** JSONL and appends new user/assistant text to
-``chat_messages`` for dashboard visibility, and captures the thread id into
-``chats.codex_thread_id`` so the existing ``codex resume <id>`` path can continue the
-chat after a kill/reopen.
+nothing writes their turns to the DB. The machine that runs the terminal forwards
+the Codex **rollout** JSONL's new lines (``tail_lines``), and this module appends
+their user/assistant text to ``chat_messages`` for dashboard visibility and captures
+the thread id into ``chats.codex_thread_id`` so the existing ``codex resume <id>``
+path can continue the chat after a kill/reopen.
 
 Rollout format (``$CODEX_HOME/sessions/<Y>/<M>/<D>/rollout-<ts>-<uuid>.jsonl``): each
 line is ``{timestamp, type, payload}``. We read:
@@ -22,14 +22,6 @@ synthetic first ``user`` message (the AGENTS.md / ``<environment_context>`` /
 ``<INSTRUCTIONS>`` injection), and everything that isn't a message (reasoning,
 tool calls, events).
 
-CODEX_HOME is per-(user, agent) scope — shared across that scope's chats — so, unlike
-the Claude tailer (which finds ``<session_id>.jsonl`` by name), this DISCOVERS THIS
-session's rollout (originator==``codex-tui``, thread_source!=``subagent``, cwd match,
-created after spawn) and PINS it, excluding rollouts already pinned by sibling
-sessions. Persistence is idempotent across resume + proxy restart via a prefix-merge
-against already-persisted messages on the first tail (the line cursor handles
-subsequent tails within a session).
-
 Tool + reasoning rollout items ALSO persist, as the same ``role="event"`` rows the
 headless pump writes (mirroring ``transcript_tailer`` — see
 ``transcript_tool_events`` for the shared shape/policy): ``function_call`` /
@@ -44,21 +36,18 @@ checklist snapshot, the headless display names; ``tool_search_call`` /
 ``request_user_input`` persists an immediate ``question`` row (its answer output
 is never attached) and, while unanswered at batch end, folds the batch to a
 turn close with ``question_pending=True`` — the Claude ``AskUserQuestion``
-parity (see ``transcript_tailer`` + SESSIONS.md "AskUserQuestion parks the turn").
-The first-tail backstop covers event rows too: already-persisted tool ids /
-thinking texts are collected next to the text prefix and skipped on a
-post-restart re-read from line 0.
+parity (see ``transcript_tailer``).
 
 Like the Claude tailer, this is also the ONLY ``usage_records`` writer for
-interactive Codex sessions: ``event_msg``/``token_count`` events carry the per
-API call's ``last_token_usage``, summed per batch and flushed through the
-shared ``transcript_tool_events.record_batch_usage`` (model from the last
-``turn_context``; a post-restart line-0 re-read calibrates without recording —
-see ``_process_rollout_lines``).
+interactive Codex sessions: each ``event_msg``/``token_count`` event is one
+model call's report, read into its request by the session's
+``core.layers.codex.usage.CodexReports`` (a repeated report is no new call),
+kept per model (the last ``turn_context`` before the line names it) and
+flushed through the shared ``transcript_tool_events.record_batch_usage``,
+which prices each call on its own.
 """
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import logging
@@ -66,16 +55,12 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass, field
-from typing import Any
-
-import psycopg
+from typing import TYPE_CHECKING, Any
 
 from core.session.history_seed import strip_seed_prefix
 from core.session.transcript_tailer import author_sub_for, line_time
 from core.session.transcript_tool_events import (
     NOTE_ROW,
-    ROW_PRELUDE_RE,
-    TailLocks,
     ToolEventBuffer,
     attach_result,
     consume_sent_prompt,
@@ -84,6 +69,10 @@ from core.session.transcript_tool_events import (
 )
 from storage.chat.chat_titles import title_from_prompt, without_start_context
 from ws import wire_events as wire
+
+if TYPE_CHECKING:
+    from config import RequestTokens
+    from core.layers.codex.usage import CodexReports
 
 logger = logging.getLogger("otodock.codex_rollout_tailer")
 
@@ -98,79 +87,41 @@ def _record_rate_limits(session_id: str, snapshot: dict, timestamp) -> None:
     except Exception:  # noqa: BLE001  # a window sample spans the pool and the store: the tail goes on
         logger.debug("rollout tailer: window record failed", exc_info=True)
 
-# session_id → number of rollout lines already processed. The rollout JSONL is
-# append-only within a session, so a line offset is a sufficient, cheap cursor.
-_offsets: dict[str, int] = {}
 # session_id → tool call/output pairing + dedupe state (see ToolEventBuffer).
 _tool_events: dict[str, ToolEventBuffer] = {}
-# Serializes cursor+read+persist per session — overlapping tail triggers run in
-# separate threads and would otherwise persist the same slice twice.
-_tail_locks = TailLocks()
-# session_id → resolved rollout path (pinned on first successful resolve so a shared
-# CODEX_HOME's other rollouts can't be picked up later, and sibling sessions exclude
-# each other's pins).
-_resolved: dict[str, str] = {}
 # session_ids whose thread id has already been written to chats.codex_thread_id.
 _thread_saved: set[str] = set()
 # session_id → the model named by the last `turn_context` line seen — the
 # usage-row model (token_count events carry no model). Falls back to the chat
 # row's model in record_batch_usage when no turn_context arrived yet.
 _usage_models: dict[str, str] = {}
+# session_id → its thread's usage reports read so far (``CodexReports``):
+# a report that repeats the previous one is no new call.
+_usage_reports: dict[str, CodexReports] = {}
 # session_id → the (model, collaboration mode) of the last MAIN turn: a main
 # turn on another model in the same mode is a person's pick (``/model``), the
 # batch's ``model_chosen``. Each mode carries its own model, so a mode toggle
 # is no pick; the session's first turn is the model it started on, never one.
 _turn_models: dict[str, tuple[str, str]] = {}
 
-# Fresh-spawn lower bound slack: Codex writes its rollout within ~1 s of spawn; allow
-# clock/race slack so we never miss it but still exclude a sibling chat's older rollout.
-_RESOLVE_MTIME_MARGIN_S = 5.0
-
-# Read a generous prefix on resume — interactive chats never approach this, and a
-# truncated prefix would mis-align the merge.
-_PREFIX_LIMIT = 10000
-
-
 def seek_past_existing(session_id: str, chat_id: str = "") -> int:
-    """Initialize the tail cursor at the rollout's CURRENT end.
-
-    Called at interactive ATTACH, before the CLI starts — the Codex twin of
-    ``transcript_tailer.seek_past_existing``. Everything already in the rollout
-    at attach time was persisted by the pump or an earlier stint's tails, so
-    tailing it from line 0 would duplicate the conversation. The first-tail
-    ``_persisted_prefix`` dedup below stays as the backstop for post-restart
-    re-reads (where this seek never ran).
-    """
-    path = resolve_rollout_path(session_id, chat_id)
-    n = 0
-    if path and os.path.isfile(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                n = sum(1 for _ in fh)
-        except Exception:
-            logger.exception("seek_past_existing failed for %s", session_id[:8])
-            n = 0
-    _offsets[session_id] = n
+    """The engine's tailer interface at a terminal's attach: the session's
+    pairing state, and no cursor. Codex's rollout reaches the platform as
+    the lines its machine forwards (``tail_lines``), and the machine seeks
+    past the history itself."""
     _tool_events[session_id] = ToolEventBuffer()
-    if n:
-        logger.info(
-            "interactive %s: rollout seek past %d pre-existing line(s)",
-            session_id[:8], n,
-        )
-    return n
+    return 0
 
 
 def forget(session_id: str) -> None:
     """Drop all per-session state (called on interactive-session close).
     Still-pending tool blocks drop with it — a call whose output never arrived
     isn't persisted headless either."""
-    _offsets.pop(session_id, None)
-    _resolved.pop(session_id, None)
     _thread_saved.discard(session_id)
     _tool_events.pop(session_id, None)
     _usage_models.pop(session_id, None)
+    _usage_reports.pop(session_id, None)
     _turn_models.pop(session_id, None)
-    _tail_locks.forget(session_id)
 
 
 # What a search of a home's rollouts answers.
@@ -276,95 +227,13 @@ def read_session_meta(path: str, agent: str = "") -> dict | None:
     return payload if isinstance(payload, dict) else {}
 
 
-def resolve_rollout_path(session_id: str, chat_id: str) -> str | None:
-    """Locate THIS interactive Codex session's rollout JSONL under its CODEX_HOME.
-
-    Pins on first success. On resume (the chat carries a ``codex_thread_id``) prefers
-    the thread's own ``rollout-*-<tid>.jsonl`` (``codex resume`` appends to it);
-    otherwise picks the newest ``codex-tui`` rollout matching the sandbox CWD that was
-    created after spawn — never an app-server / exec / subagent rollout, never one
-    already pinned by another live session."""
-    pinned = _resolved.get(session_id)
-    if pinned and os.path.isfile(pinned):
-        return pinned
-
-    from core.session.session_state import get_session_codex_dir
-    ctx = get_session_codex_dir(session_id)
-    if not ctx:
-        return None
-    home = ctx.get("home") or ""
-    cwd = ctx.get("cwd") or ""
-    started_at = ctx.get("started_at") or 0.0
-    sessions_dir = os.path.join(home, "sessions")
-    if not os.path.isdir(sessions_dir):
-        return None
-
-    from storage import database as task_store
-    try:
-        rec = task_store.get_chat(chat_id)
-        tid = (rec or {}).get("codex_thread_id", "") or ""
-    except psycopg.Error:
-        tid = ""
-
-    others = {p for s, p in _resolved.items() if s != session_id}
-    candidates = glob.glob(
-        os.path.join(sessions_dir, "**", "rollout-*.jsonl"), recursive=True
-    )
-
-    # Resume: the thread's own rollout (codex resume <tid> appends to it).
-    if tid:
-        suffix = f"-{tid}.jsonl"
-        for path in candidates:
-            if path in others or not os.path.basename(path).endswith(suffix):
-                continue
-            meta = read_session_meta(path)
-            if meta and meta.get("thread_source") != "subagent":
-                _resolved[session_id] = path
-                return path
-
-    # Fresh (or a resume whose rollout wasn't found by name): the newest codex-tui
-    # rollout for this CWD created after spawn.
-    best: str | None = None
-    best_mtime = -1.0
-    for path in candidates:
-        if path in others:
-            continue
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            continue
-        if not tid and mtime < started_at - _RESOLVE_MTIME_MARGIN_S:
-            continue
-        meta = read_session_meta(path)
-        if not meta:
-            continue
-        if meta.get("originator") != "codex-tui":
-            continue
-        if meta.get("thread_source") == "subagent":
-            continue
-        if cwd and meta.get("cwd") != cwd:
-            continue
-        if mtime > best_mtime:
-            best, best_mtime = path, mtime
-    if best:
-        _resolved[session_id] = best
-        return best
-    return None
-
-
 def resolve_and_tail(session_id: str, chat_id: str) -> dict:
-    """Discover the rollout path (no hook dependency) and tail it.
-
-    Called on interactive-session close (so a killed/reaped/toggled-off chat persists
-    its conversation) and periodically by the idle-reaper sweep (so a proxy crash
-    can't lose the turns)."""
-    path = resolve_rollout_path(session_id, chat_id)
-    if not path:
-        return {"persisted": 0, "reason": "no_rollout"}
-    return tail_rollout(session_id, chat_id, path)
+    """The engine's tailer interface at a close and in the idle sweep:
+    nothing to read here. Codex's rollout reaches the platform as the lines
+    its machine forwards (``tail_lines``)."""
+    return {"persisted": 0, "reason": "no_rollout"}
 
 
-# The ``MessagePhase`` of an assistant message written between steps.
 _COMMENTARY = "commentary"
 
 _SYNTHETIC_USER_PREFIXES = ("# AGENTS.md instructions", "<user_instructions>",
@@ -402,127 +271,10 @@ def _title_from_prompt(text: str) -> str:
     return title_from_prompt(text)
 
 
-def _user_row_key(text: str) -> str:
-    """A user row as the prefix merge compares it: every leading prelude
-    dropped (the shapes ``transcript_tool_events.ROW_PRELUDE_RE`` names),
-    whitespace folded. The DB holds the RAW prompt where the dashboard
-    persisted it at send time (the cold first prompt, a composer send) and
-    the STAMPED one where this tailer persisted it (a line typed straight
-    into the PTY); the rollout holds the stamped line, single-lined on a
-    satellite. All of those are one row. The rollout holds a headless
-    turn's own text fenced (``start_context.fence_turn``) and the row holds
-    it as typed: both sides are fenced before the compare."""
-    from core.session.start_context import fence_turn
-    out = fence_turn(without_start_context(text or ""))
-    while True:
-        stripped = ROW_PRELUDE_RE.sub("", out, count=1)
-        if stripped == out:
-            break
-        out = stripped
-    return " ".join(out.split())
-
-
-def _same_persisted_row(persisted: tuple[str, str], role: str, text: str) -> bool:
-    """Whether a rollout line is the persisted row the merge expects next.
-    Assistant rows compare as bytes; user rows through ``_user_row_key``.
-    The compare is sequential, so a genuinely new user row can be taken for
-    a persisted one only when the DB holds a row the rollout lacks AND the
-    next rollout line repeats its words — the byte compare failed the same
-    case by re-inserting the whole history instead."""
-    p_role, p_text = persisted
-    if p_role != role:
-        return False
-    if role == "user":
-        return _user_row_key(p_text) == _user_row_key(text)
-    return p_text == text
-
-
-def _persisted_prefix(chat_id: str) -> tuple[list[tuple[str, str]], set[str]]:
-    """Already-persisted history for this chat — what a resumed/restarted tail
-    must skip so it doesn't double-insert. Two parts from one row fetch: the
-    chronological (role, content) TEXT prefix (consumed sequentially by the
-    merge through ``_same_persisted_row``), and the EVENT keys —
-    ``tool:<tool_id>`` / ``thinking:<content>`` — matched by membership (tool
-    ids are unique; a rollout re-read revisits each exactly once)."""
-    from storage import database as task_store
-    try:
-        # The newest rows, in chronological order: the merge walks them oldest first.
-        rows = task_store.get_chat_messages(chat_id, limit=_PREFIX_LIMIT)
-    except psycopg.Error:
-        return [], set()
-    out: list[tuple[str, str]] = []
-    event_keys: set[str] = set()
-    for r in rows:
-        role = r.get("role")
-        content = r.get("content") or ""
-        if role in ("user", "assistant") and content:
-            out.append((role, content))
-        elif role == "event" and r.get("event_data"):
-            try:
-                evt = json.loads(r["event_data"])
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-            if r.get("event_type") == wire.THINKING:
-                event_keys.add("thinking:" + (evt.get("content") or ""))
-            else:
-                tid = evt.get("tool_id") or evt.get("tool_use_id") or ""
-                if tid:
-                    event_keys.add("tool:" + tid)
-    return out, event_keys
-
-
-def tail_rollout(session_id: str, chat_id: str, rollout_path: str) -> dict:
-    """Process rollout lines added since the last tail (LOCAL file path).
-
-    Reads the on-disk rollout JSONL from the per-session line cursor and hands the
-    new lines to :func:`_process_rollout_lines`. On the FIRST tail it also computes
-    the already-persisted prefix so a resumed / post-restart chat (which re-reads
-    the rollout from line 0) doesn't double-insert history. Idempotent via the
-    cursor; returns simple stats.
-    """
-    if not rollout_path or not os.path.isfile(rollout_path):
-        return {"persisted": 0, "reason": "no_file"}
-
-    with _tail_locks.acquire(session_id):
-        first_tail = session_id not in _offsets
-        # On the first tail of a session, skip messages already in the DB (a resumed
-        # or post-restart chat re-reads the rollout from line 0). ``prefix[ptr]`` is
-        # the next persisted message we expect to re-encounter; matches are consumed,
-        # not re-added. ``known_events`` is the same backstop for tool/thinking rows.
-        prefix, known_events = _persisted_prefix(chat_id) if first_tail else ([], set())
-
-        start = _offsets.get(session_id, 0)
-        processed = start
-        new_lines: list[str] = []
-        try:
-            with open(rollout_path, encoding="utf-8", errors="replace") as fh:
-                for idx, raw in enumerate(fh):
-                    if idx < start:
-                        continue
-                    processed = idx + 1
-                    new_lines.append(raw)
-        except Exception:
-            logger.exception("tail_rollout read failed for session %s", session_id[:8])
-            return {"persisted": 0, "reason": "read_error"}
-
-        _offsets[session_id] = processed
-        # A first tail re-reads from line 0 (post-restart backstop): its
-        # token_count events were already recorded pre-restart, so usage runs
-        # in calibrate-only mode for that batch (see _process_rollout_lines).
-        result = _process_rollout_lines(session_id, chat_id, new_lines, prefix=prefix,
-                                        known_events=known_events,
-                                        calibrate_usage=first_tail)
-    result["from_line"] = start
-    result["to_line"] = processed
-    return result
-
-
 def _turn_context_pick(b: _RolloutBatch, payload: dict) -> None:
     """A main turn's ``turn_context`` (its ``turn_id`` is its root's, or it
     names none): its model and mode become the session's last, and a model
-    other than the last one in the same mode is a pick. A batch that re-reads
-    the rollout from its start (``calibrate_usage``) replays old turns: it
-    sets the last one and names no pick."""
+    other than the last one in the same mode is a pick."""
     root = payload.get("root_turn_id")
     if root and root != payload.get("turn_id"):
         return
@@ -530,7 +282,7 @@ def _turn_context_pick(b: _RolloutBatch, payload: dict) -> None:
     mode = str((payload.get("collaboration_mode") or {}).get("mode") or "")
     last = _turn_models.get(b.session_id)
     _turn_models[b.session_id] = (model, mode)
-    if last is not None and not b.calibrate_usage and last[1] == mode and last[0] != model:
+    if last is not None and last[1] == mode and last[0] != model:
         b.model_chosen = model
 
 
@@ -541,8 +293,8 @@ def tail_lines(session_id: str, chat_id: str, lines: list[str]) -> dict:
     arrive over the WS (``transcript_lines`` frame) from the satellite's
     ``CodexPtySession`` instead of a local file. The SATELLITE owns the once-only
     guarantee (a byte offset + a seek past pre-existing history on ``resume``), so
-    there is no proxy-side line cursor / prefix-merge here — :func:`_process_rollout_lines`
-    persists every message it is handed."""
+    there is no proxy-side line cursor here — :func:`_process_rollout_lines` persists
+    every message it is handed."""
     if not chat_id or not lines:
         return {"persisted": 0, "reason": "empty"}
     return _process_rollout_lines(session_id, chat_id, lines)
@@ -624,22 +376,14 @@ def _code_mode_bash(raw: str) -> str | None:
     return cmd if isinstance(cmd, str) and cmd else None
 
 
-def _persist_block(task_store, chat_id: str, block: dict, known_events) -> int:
-    """Persist one event block unless the first-tail backstop says it already
-    is (post-restart re-read from line 0). Returns rows written (0/1)."""
-    if known_events:
-        if block["type"] == wire.THINKING:
-            key = "thinking:" + (block.get("content") or "")
-        else:
-            key = "tool:" + (block.get("tool_id") or "")
-        if key in known_events:
-            return 0
+def _persist_block(task_store, chat_id: str, block: dict) -> int:
+    """Persist one event block. Returns rows written (1)."""
     persist_event(task_store, chat_id, block)
     return 1
 
 
 def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
-                          payload: dict, known_events,
+                          payload: dict,
                           open_questions: set[str]) -> int:
     """One ``function_call`` / ``custom_tool_call`` item. Most open a pending
     ``tool`` block that persists when the matching ``*_output`` lands;
@@ -655,6 +399,7 @@ def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
     batch to a turn CLOSE (see ``_process_rollout_lines``) — mirroring the
     Claude tailer's ``AskUserQuestion`` handling."""
     from core.layers.codex import tool_names
+    from core.layers.codex.codex_approvals import platform_line
     name = payload.get("name", "")
     call_id = payload.get("call_id") or payload.get("id") or ""
 
@@ -668,6 +413,7 @@ def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
             # input parses as one; the platform name is the table's.
             cmd = _code_mode_bash(raw) if name == "exec" else None
             if cmd:
+                cmd = platform_line(cmd)
                 name = tool_names.canonical(name)
                 summary = cmd[:100] + "..." if len(cmd) > 100 else cmd
             else:
@@ -686,8 +432,7 @@ def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
         if name == "request_user_input":
             # Question card, persisted immediately — the answer output is
             # never attached (the model's next message reflects it), matching
-            # the Claude question row. ``tool_id`` keys the post-restart
-            # ``known_events`` dedupe (``tool:<id>``).
+            # the Claude question row.
             if call_id:
                 if not buf.claim(call_id):
                     return 0
@@ -695,16 +440,20 @@ def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
             return _persist_block(task_store, chat_id, {
                 "type": wire.QUESTION, "tool_name": name,
                 "tool_input": args, "tool_id": call_id,
-            }, known_events)
+            })
         if name == "update_plan":
             if call_id and not buf.claim(call_id):
                 return 0
             return _persist_block(task_store, chat_id, {
                 "type": wire.PERSISTED_TOOL, "name": tool_names.canonical(name), "tool_id": call_id,
                 "tool_input": {"todos": _plan_todos(args)},
-            }, known_events)
+            })
         if name == "exec_command":
-            cmd = str(args.get("cmd") or "")
+            # Shown as the model wrote it, when the record holds the
+            # permission gate's wrapper (``platform_line``).
+            cmd = platform_line(str(args.get("cmd") or ""))
+            if isinstance(args.get("cmd"), str) and cmd != args["cmd"]:
+                args = {**args, "cmd": cmd}
             name = tool_names.canonical(name)
             summary = cmd[:100] + "..." if len(cmd) > 100 else cmd
         elif name in _MULTI_AGENT_TOOLS:
@@ -723,18 +472,18 @@ def _on_rollout_tool_call(buf: ToolEventBuffer, task_store, chat_id: str,
              "summary": summary, "active": False, "tool_input": args}
     if not call_id:
         # No id to pair the output with — persist input-only rather than lose it.
-        return _persist_block(task_store, chat_id, block, known_events)
+        return _persist_block(task_store, chat_id, block)
     if buf.claim(call_id):
         buf.pending[call_id] = block
     return 0
 
 
 def _on_rollout_tool_output(buf: ToolEventBuffer, task_store, chat_id: str,
-                            call_id: str, output, known_events,
+                            call_id: str, output,
                             session_id: str = "") -> int:
     """Pair a ``*_output`` item with its pending block and persist the pair.
-    Also the Codex terminal's ONE ``post_tool`` source (session_events /
-    HOOKS.md): the forwarder stands down under ``OTO_INTERACTIVE``."""
+    Also the Codex terminal's ONE ``post_tool`` source (session_events):
+    the forwarder stands down under ``OTO_INTERACTIVE``."""
     blk = buf.close(call_id) if call_id else None
     if blk is None:
         return 0  # pre-buffer call, or a deliberately skipped tool's output
@@ -758,7 +507,7 @@ def _on_rollout_tool_output(buf: ToolEventBuffer, task_store, chat_id: str,
             session_id, blk.get("name") or "", tool_use_id=call_id,
             tool_input=tool_input, is_error=bool(blk.get("is_error")), source="tailer",
         )
-    return _persist_block(task_store, chat_id, blk, known_events)
+    return _persist_block(task_store, chat_id, blk)
 
 
 #: The tool response items ``_rollout_tool_item`` reads (a call or its
@@ -773,24 +522,18 @@ class _RolloutBatch:
     """One batch of rollout lines: what the parse loop reads and the
     counters it fills, handed to the per-item functions and to the batch's
     end. The context first (the session, the chat, the store, the buffer
-    the pairing waits in, the persisted prefix a first tail skips and its
-    event keys, whether usage is calibrated only)."""
+    the pairing waits in)."""
     session_id: str
     chat_id: str
     task_store: Any
     buf: ToolEventBuffer
-    prefix: list
-    known_events: set | None
-    calibrate_usage: bool
-    ptr: int = 0
     # The model a person picked in this batch (``_turn_models``), or "".
     model_chosen: str = ""
     persisted: int = 0
     message_rows: int = 0
     # Early-title counters (interactive_session accumulates them across
     # batches and fires the LLM title upgrade mid-turn at char/tool
-    # thresholds). Incremented ONLY at actual persist sites, after the
-    # prefix/known_events dedup guards, so re-read history never counts;
+    # thresholds). Incremented ONLY at actual persist sites;
     # question/thinking/system rows are excluded (tool rows only).
     assistant_chars: int = 0
     tool_rows: int = 0
@@ -810,6 +553,8 @@ class _RolloutBatch:
     last_signal: str | None = None
     # The rollout line behind ``last_signal``: its own time (transcript_tailer).
     last_signal_at: float | None = None
+    # A prompt came in this batch (twin of transcript_tailer's).
+    prompted: bool = False
     # request_user_input call_ids fired this batch and not yet answered. The
     # TUI blocks on the bottom-pane picker (no further items until the
     # function_call_output), so an id still open at batch end means the CLI
@@ -820,48 +565,32 @@ class _RolloutBatch:
     compacted: bool = False
     # The typed ending a failed turn's ``task_complete`` carried.
     ending: Any = None
-    # Provider usage newly consumed this batch (single accumulator — the model
-    # rides _usage_models, keyed per turn_context). Flushed once at batch end.
-    usage_acc: dict[str, int] = field(default_factory=lambda: {
-        "input_tokens": 0, "output_tokens": 0, "cache_read": 0, "cache_write": 0})
+    # The model calls newly reported this batch, per the model the last
+    # ``turn_context`` before each named. Flushed once at batch end.
+    requests: dict[str, list[RequestTokens]] = field(default_factory=dict)
 
 
-def _process_rollout_lines(session_id: str, chat_id: str, lines, *, prefix=None,
-                           known_events=None, calibrate_usage: bool = False) -> dict:
+def _process_rollout_lines(session_id: str, chat_id: str, lines) -> dict:
     """Parse Codex rollout JSONL lines → persist user/assistant text + tool/
     thinking event rows to ``chat_messages``, capture the thread id into
     ``chats.codex_thread_id``, backfill the chat title, and report the per-turn
     ``task_complete`` signal.
 
-    Shared by :func:`tail_rollout` (local file, cursor-sliced, prefix-merged on the
-    first tail) and :func:`tail_lines` (remote forwarded, no prefix). ``prefix`` is
-    the chronological ``(role, content)`` already in the DB that a resumed/restarted
-    file tail must skip, and ``known_events`` its event-row twin (tool ids /
-    thinking texts); the forwarded path passes ``None`` (the satellite already
-    seeked past existing history). Persists EVERY non-prefix block it is handed
-    — once-only is the caller's responsibility (the file line-cursor / the
-    satellite's byte offset).
+    The lines are those :func:`tail_lines` is handed (the machine already
+    seeked past existing history). Persists EVERY block it is handed — once-only
+    is the machine's byte offset's, and a line sent again is claimed below.
 
-    Usage accounting: ``event_msg``/``token_count`` events carry
-    ``info.last_token_usage`` (the API call's own tokens — OpenAI semantics:
-    ``input_tokens`` INCLUDES ``cached_input_tokens``). The batch sums the
-    events it newly consumed (claimed per line so overlapping deliveries can't
-    double-count) and flushes one ``usage_records`` row via
-    ``record_batch_usage`` — headless parity split: ``input_tokens`` column =
-    non-cached non-written input, ``cache_read`` = cached, ``cache_write`` =
-    ``cache_write_input_tokens`` (codex-rs 0.145.0 added it to TokenUsage,
-    serde-defaulted — an older daemon's rollout simply omits the field and the
-    column stays 0, the historical undercount). Cache-written tokens are a
-    subset of the non-cached remainder, billed at 1.25x input on gpt-5.6+ (see
-    the translator's METADATA comment). ``calibrate_usage=True`` (a
-    post-restart re-read from line 0) claims the events but records NOTHING —
-    their usage was recorded pre-restart; recording the replay would
-    double-count the whole session."""
+    Usage accounting: each ``event_msg``/``token_count`` event is one model
+    call's report, ``info.last_token_usage`` that call's tokens. A line is
+    claimed once (overlapping deliveries), then read by the session's
+    ``CodexReports``: a report that repeats the previous one is no new call,
+    and the split (cached tokens inside the input, cache writes a part of the
+    uncached rest) is the headless reader's. The batch keeps each call under
+    its line's model and flushes one ``usage_records`` row per model via
+    ``record_batch_usage``, which prices every call on its own."""
     from storage import database as task_store
     b = _RolloutBatch(session_id=session_id, chat_id=chat_id, task_store=task_store,
-                      buf=_tool_events.setdefault(session_id, ToolEventBuffer()),
-                      prefix=prefix or [], known_events=known_events,
-                      calibrate_usage=calibrate_usage)
+                      buf=_tool_events.setdefault(session_id, ToolEventBuffer()))
     for raw in lines:
         raw = (raw or "").strip()
         if not raw:
@@ -935,22 +664,23 @@ def _rollout_event_msg(b: _RolloutBatch, obj: dict, payload: dict) -> None:
         info = payload.get("info") or {}
         last = info.get("last_token_usage") or {}
         total = info.get("total_token_usage") or {}
-        # Claim per event line — no id, so key on the envelope timestamp +
-        # the cumulative total (monotonic per session): unique per real
-        # event, identical on a re-delivery.
+        # Claim per event line: no id, so key on the envelope timestamp and
+        # the running total, identical on a re-delivery of the line. A report
+        # Codex itself sent again has a time of its own: CodexReports reads it.
         key = (f"usage:{obj.get('timestamp', '')}"
                f":{total.get('total_tokens', 0)}")
         fresh = b.buf.claim(key)
-        if last and fresh and not b.calibrate_usage:
-            inp = int(last.get("input_tokens") or 0)
-            cached = int(last.get("cached_input_tokens") or 0)
-            cw = int(last.get("cache_write_input_tokens") or 0)
-            non_cached = max(0, inp - cached)
-            cw = min(cw, non_cached)
-            b.usage_acc["input_tokens"] += non_cached - cw
-            b.usage_acc["cache_read"] += cached
-            b.usage_acc["cache_write"] += cw
-            b.usage_acc["output_tokens"] += int(last.get("output_tokens") or 0)
+        if last and fresh:
+            from core.layers.codex.usage import CodexReports
+            reports = _usage_reports.setdefault(b.session_id, CodexReports())
+            request = reports.take(
+                total=total.get("total_tokens"),
+                input_tokens=int(last.get("input_tokens") or 0),
+                cached=int(last.get("cached_input_tokens") or 0),
+                cache_write=int(last.get("cache_write_input_tokens") or 0),
+                output=int(last.get("output_tokens") or 0))
+            if request is not None:
+                b.requests.setdefault(_usage_models.get(b.session_id, ""), []).append(request)
         if fresh and isinstance(payload.get("rate_limits"), dict):
             # The account's window state rides next to the counts; the
             # envelope timestamp dates the observation, so a replayed
@@ -998,7 +728,7 @@ def _rollout_tool_item(b: _RolloutBatch, obj: dict, payload: dict, ptype: str) -
     buffer, a tool search and its answer, a web search's one row."""
     if ptype in ("function_call", "custom_tool_call"):
         rows = _on_rollout_tool_call(b.buf, b.task_store, b.chat_id,
-                                     payload, b.known_events,
+                                     payload,
                                      b.open_questions)
         b.persisted += rows
         # A persisted row here is a tool card (update_plan snapshot /
@@ -1016,7 +746,7 @@ def _rollout_tool_item(b: _RolloutBatch, obj: dict, payload: dict, ptype: str) -
         b.open_questions.discard(payload.get("call_id") or "")
         rows = _on_rollout_tool_output(
             b.buf, b.task_store, b.chat_id, payload.get("call_id") or "",
-            payload.get("output"), b.known_events, session_id=b.session_id)
+            payload.get("output"), session_id=b.session_id)
         b.persisted += rows
         b.tool_rows += rows
         return
@@ -1035,7 +765,7 @@ def _rollout_tool_item(b: _RolloutBatch, obj: dict, payload: dict, ptype: str) -
     if ptype == "tool_search_output":
         rows = _on_rollout_tool_output(
             b.buf, b.task_store, b.chat_id, payload.get("call_id") or "",
-            json.dumps(payload.get("tools") or []), b.known_events,
+            json.dumps(payload.get("tools") or []),
             session_id=b.session_id)
         b.persisted += rows
         b.tool_rows += rows
@@ -1053,7 +783,7 @@ def _rollout_tool_item(b: _RolloutBatch, obj: dict, payload: dict, ptype: str) -
             "type": wire.PERSISTED_TOOL, "name": tool_names.canonical(ptype), "tool_id": wid or tool_names.canonical(ptype),
             "summary": query, "active": False,
             "tool_input": {"query": query} if query else None,
-        }, b.known_events)
+        })
         b.persisted += rows
         b.tool_rows += rows
         return
@@ -1076,12 +806,12 @@ def _rollout_reasoning(b: _RolloutBatch, payload: dict) -> None:
         return
     b.persisted += _persist_block(b.task_store, b.chat_id, {
         "type": wire.THINKING, "content": content_text,
-    }, b.known_events)
+    })
 
 
 def _rollout_message(b: _RolloutBatch, obj: dict, payload: dict) -> None:
     """A ``message`` item: the role filter, the seed and synthetic strips,
-    the turn signal, the prefix merge, the sent-prompt skip, the row."""
+    the turn signal, the sent-prompt skip, the row."""
     role = payload.get("role")
     if role not in ("user", "assistant"):
         return  # developer (perms) + any other synthetic role
@@ -1102,19 +832,14 @@ def _rollout_message(b: _RolloutBatch, obj: dict, payload: dict) -> None:
     if role == "user" and b.first_user_text is None and _title_from_prompt(text):
         b.first_user_text = text
 
-    # Turn-relevant either way — a prefix-skipped record is still the
-    # batch's latest turn state (a resume's first tail re-reads history).
+    # Turn-relevant: the batch's latest turn state.
+    b.prompted = b.prompted or role == "user"
     b.last_signal = "user" if role == "user" else "tool_use"
     b.last_signal_at = line_time(obj)
 
-    # Prefix-merge: already persisted (resume/restart) → consume + skip.
-    if b.ptr < len(b.prefix) and _same_persisted_row(b.prefix[b.ptr], role, text):
-        b.ptr += 1
-        return
-
     # Claimed by the line's time, role and text (the twin of the Claude
     # tailer's line uuid): a machine sends a line again at a sign-in when its
-    # ack was lost, and the forwarded path has no prefix merge.
+    # ack was lost.
     stamp = obj.get("timestamp")
     if stamp and not b.buf.claim(
             f"msg:{stamp}:{role}:{hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()}"):
@@ -1165,10 +890,8 @@ def _finish_rollout_batch(b: _RolloutBatch) -> dict:
     title_set = _maybe_backfill_title(b.session_id, b.chat_id, b.first_user_text)
 
     usage_rows = 0
-    if any(b.usage_acc.values()) and b.chat_id:
-        usage_rows = record_batch_usage(
-            b.session_id, b.chat_id,
-            {_usage_models.get(b.session_id, ""): b.usage_acc}, b.task_store)
+    if b.requests and b.chat_id:
+        usage_rows = record_batch_usage(b.session_id, b.chat_id, b.requests, b.task_store)
 
     if b.persisted:
         logger.info(
@@ -1194,6 +917,8 @@ def _finish_rollout_batch(b: _RolloutBatch) -> dict:
         # Early-title counters (see the init comment above).
         "assistant_chars": b.assistant_chars,
         "tool_rows": b.tool_rows,
+        # A person's line came in this batch, only when one did.
+        **({"prompted": True} if b.prompted else {}),
         # The model a person picked inside the terminal, only when one was.
         **({"model_chosen": b.model_chosen} if b.model_chosen else {}),
         # A turn that ended short: its typed ending.

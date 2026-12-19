@@ -209,6 +209,43 @@ def is_shared_only(agent_name: str) -> bool:
     return not collaborative and default_scope == SCOPE_AGENT
 
 
+def hands_over(chat: dict) -> bool:
+    """Whether a live session of ``chat`` may act for someone other than the
+    person who reaches it now: any chat of a Shared-only agent, the agent's
+    shared chat in every mode, and a chat lane the agent works in as itself
+    (``lane_scope``), whoever owns it. Synchronous (reads the agent's mode):
+    the DB executor."""
+    return (is_shared_only(chat.get("agent") or "") or is_shared_chat_owner(chat.get("user_sub"))
+            or lane_scope(chat) is not None)
+
+
+def judged(chat: dict) -> bool:
+    """A chat whose running session takes only what its own person sends
+    (``spender.session_serves``): ``hands_over``, apart from a task run's
+    chat and a phone call's (the agent's conversation, and a chat while a
+    call writes in it, which only the call drives). A delegated lane's
+    session acts for nobody, and whoever may continue the run steers it
+    (``task_continue_refusal``), except in a chat the agent works in as
+    itself (``lane_scope``) while the session its row names is a person's
+    (``spender.names_the_round`` answers no): that turn is theirs alone.
+    Synchronous: the DB executor."""
+    cid = chat.get("id") or ""
+    if session_kind.is_task_chat_id(cid) or is_phone_chat_owner(chat.get("user_sub")) or call_chats.holds(cid):
+        return False
+    if chat.get("origin") == "delegated":
+        return lane_scope(chat) is not None and _typists_session(chat)
+    return hands_over(chat)
+
+
+def _typists_session(chat: dict) -> bool:
+    """The session ``chat``'s row names is a person's own typed turn in a
+    chat the agent works in as itself, not who the round is (nobody, or its
+    delegator on their own computer). Synchronous: the DB executor."""
+    from core.config import spender
+    sid = chat.get("session_id") or ""
+    return bool(sid) and not spender.names_the_round(chat.get("id") or "", sid, chat=chat)
+
+
 def nouser_read_targets(user) -> set[str]:
     """Agents a NO-USER session may additionally READ: its delegation roster
     (``agent_delegation_targets``, either source — merged observe semantics,
@@ -218,8 +255,10 @@ def nouser_read_targets(user) -> set[str]:
     Empty for every other principal: user-backed sessions follow the USER's
     access (locked rule 1 — an edge never widens a chat session), and
     service callers are unfiltered anyway. Every consuming surface clamps
-    edge reads to the target's AGENT-SCOPE rows, and an edge never grants
-    writes or fire authority (rule 2).
+    edge reads to the target's AGENT-SCOPE rows. An edge's one write is a task:
+    such a session makes agent-scope tasks on the target and acts on the ones
+    its own agent made there (``auth.automations.WIRED_TASKS``). It changes and fires no trigger
+    and no notification there (rule 2).
 
     EXTERNAL principals (phone callers who are not platform users) get
     nothing: the roster is an agent-to-agent grant, and a caller is neither.
@@ -266,6 +305,7 @@ def resolve_visibility(
     user_role: str = "",
     user_sub: str = "",
     scope_override: str | None = None,
+    agents_work: bool = False,
 ) -> VisibilityResolution:
     """Resolve an agent's visibility mode for one session.
 
@@ -283,6 +323,10 @@ def resolve_visibility(
         scope_override: a task re-warm's stored scope ("user"|"agent"), or
             None for ordinary chats. Honored (clamped to the mode's available
             scopes) so a continued task always rebuilds in its own scope.
+        agents_work: a person's turn in a chat the agent works in as itself
+            (``lane_scope``): the session answers as a person's chat on a
+            Shared-only agent does, the agent's mount, scopes and default,
+            and no memory of the person's own.
 
     Returns:
         A fully-populated :class:`VisibilityResolution`.
@@ -291,6 +335,8 @@ def resolve_visibility(
     master_user, master_agent = _read_memory_toggles(agent_name)
 
     available = available_scopes_for(collaborative, default_scope)
+    if agents_work and SCOPE_AGENT in available:
+        available, scope_override = (SCOPE_AGENT,), SCOPE_AGENT
     mount_shared = SCOPE_AGENT in available
     shared_only = (not collaborative and default_scope == SCOPE_AGENT)
 
@@ -367,6 +413,62 @@ def _run_for_chat(chat: dict) -> dict | None:
     return run
 
 
+def is_lane_chat(chat: dict) -> bool:
+    """A chat lane: of origin ``delegated``, never a task run's chat (a task
+    worker's, whose own run governs it)."""
+    return (chat.get("origin") or "") == "delegated" and not session_kind.is_task_chat_id(chat.get("id") or "")
+
+
+def _governing_run(chat: dict) -> dict | None:
+    """The run whose rule governs ``chat``: a chat lane's first round
+    (``lane_round``), else the chat's run (``_run_for_chat``, which also
+    covers the moment between a run's creation and its stamp on its chat).
+    Reads the store."""
+    if is_lane_chat(chat):
+        first = lane_round(chat.get("id") or "")
+        if first is not None:
+            return first
+    return _run_for_chat(chat)
+
+
+def lane_round(chat_id: str) -> dict | None:
+    """The first delegate round of a chat lane, which says what the lane is
+    for good (``db_tasks.first_delegate_round``); None for a task run's
+    chat, which its own run governs, and for a chat no delegation drives.
+    Reads the store: off the loop."""
+    if not chat_id or session_kind.is_task_chat_id(chat_id):
+        return None
+    from storage import database as task_store
+    return task_store.first_delegate_round(chat_id)
+
+
+def newest_lane_round(chat_id: str) -> dict | None:
+    """The newest delegate round of a chat a delegation drives: who the lane's
+    turn is now, and who pays it (``spender``, ``delivery_identity``); None for
+    a chat with no delegate run. Its rule is the first round's
+    (``lane_round``). A task worker's own run chat answers its run. Reads the
+    store: off the loop."""
+    from services.scheduler import task_kinds
+    from storage import database as task_store
+    run = task_store.get_run_for_chat(chat_id) if chat_id else None
+    return run if run and (run.get("task_type") or "") == task_kinds.DELEGATE else None
+
+
+def lane_scope(chat: dict) -> str | None:
+    """``SCOPE_AGENT`` for a chat lane the agent works in as itself: of
+    origin ``delegated``, never a task run's chat, whose first round ran at
+    the agent's scope on an agent whose modes offer it; None for any other
+    chat, a lane at a person's scope included. Reads the store: off the
+    loop."""
+    if not is_lane_chat(chat):
+        return None
+    first = lane_round(chat.get("id") or "")
+    if first is None or (first.get("scope") or SCOPE_AGENT) != SCOPE_AGENT:
+        return None
+    collaborative, default_scope = _read_agent_mode(chat.get("agent") or "")
+    return SCOPE_AGENT if SCOPE_AGENT in available_scopes_for(collaborative, default_scope) else None
+
+
 #: A fact :func:`may_open_chat` reads from the store unless its caller
 #: already holds it (the fan-out reads each chat's once for every candidate).
 _UNREAD = object()
@@ -378,6 +480,8 @@ def may_open_chat(chat: dict, sub: str, role: str, *, admin: bool = False,
     acting person's sub ("" for none), their role on the chat's agent and
     the admin flag, so a caller that holds no principal (the apps fan-out,
     one candidate after another) asks the same question as a request does.
+    A person with no place on the agent opens none of its chats, their own
+    included: nothing is deleted, and added again they open them all.
 
     ``role`` is a member's row word (``acting_role``), ``roles.SERVICE`` for
     the agent itself (a session with no person, on its own agent),
@@ -395,6 +499,8 @@ def may_open_chat(chat: dict, sub: str, role: str, *, admin: bool = False,
     store unless ``run`` / ``record`` hand them in."""
     if admin:
         return True
+    if role == roles.NO_ACCESS:
+        return False
     owner = chat.get("user_sub", "") or ""
     if is_phone_chat_owner(owner):
         return may_read_conversation(chat, role, record)
@@ -408,10 +514,10 @@ def may_open_chat(chat: dict, sub: str, role: str, *, admin: bool = False,
             return False
         if automations:
             return True
-        found = _run_for_chat(chat) if run is _UNREAD else cast("dict | None", run)
+        found = _governing_run(chat) if run is _UNREAD else cast("dict | None", run)
         return found is None or (found.get("scope") or SCOPE_AGENT) == SCOPE_USER
     if is_task_chat_owner(owner) or session_kind.of_chat(chat) is session_kind.TASK:
-        found = _run_for_chat(chat) if run is _UNREAD else cast("dict | None", run)
+        found = _governing_run(chat) if run is _UNREAD else cast("dict | None", run)
         if found is not None:
             if (found.get("scope") or SCOPE_AGENT) == SCOPE_USER:
                 return bool(sub) and found.get("created_by") == sub
@@ -425,7 +531,7 @@ def chat_facts(chat: dict) -> tuple[dict | None, dict | None]:
     if is_phone_chat_owner(chat.get("user_sub")):
         from storage.chat import conversation_store
         return None, conversation_store.get(chat.get("id", ""))
-    return _run_for_chat(chat), None
+    return _governing_run(chat), None
 
 
 def role_on(u: UserContext, agent: str) -> str:
@@ -440,6 +546,17 @@ def role_on(u: UserContext, agent: str) -> str:
     if u.is_service or u.is_no_user_session:
         return roles.SERVICE
     return u.acting_role(agent)
+
+
+def holds_place(who: UserContext | str, agent: str) -> bool:
+    """Whether a person has a place on ``agent``, the question
+    :func:`may_open_chat` asks first, for a reader that holds no chat: a
+    request's principal (:func:`role_on`), or a person's sub read from the
+    store (off the loop). An admin has a place on every agent."""
+    if isinstance(who, str):
+        from auth.providers import effective_role_of
+        return effective_role_of(who, agent) != roles.NO_ACCESS
+    return role_on(who, agent) != roles.NO_ACCESS
 
 
 def can_access_chat(u: UserContext, chat: dict, *, run: object = _UNREAD) -> bool:
@@ -484,6 +601,9 @@ def agent_work_audience(agent: str, *, fan_out: bool = False) -> list[str]:
 TASK_CONTINUE_REFUSED = "Access denied"
 KNOWLEDGE_RUN_REFUSED = ("Only a manager of this agent can continue this run. "
                          "It can change the agent's knowledge.")
+#: Why a person below the editor tier may not type into a chat lane the agent
+#: works in as itself.
+LANE_BELOW_EDITOR = "This chat works as the agent. Typing into it takes the editor role or above on this agent."
 
 
 def task_continue_refusal(run: dict, *, effective_role: str, user_sub: str) -> str:
@@ -501,11 +621,11 @@ def task_continue_refusal(run: dict, *, effective_role: str, user_sub: str) -> s
       delegated run: ``task_config_builder.run_holds_knowledge_write``)
       takes the manager tier: the write is the creator's, and whoever
       drives the run steers it.
-    - **User-scoped** task → the creator or a platform admin.
+    - **User-scoped** task → its creator and nobody else, a platform admin
+      included: the run goes on as its person, on their accounts.
 
     ``effective_role`` is the live per-agent role from
-    ``acting_role_of`` ("admin" for platform admins, which is why the
-    user-scope branch needs no separate admin check beyond it). A manager
+    ``acting_role_of`` ("admin" for platform admins). A manager
     is answered with no read; an editor's answer reads the store, so every
     caller on the loop runs it in a worker thread.
 
@@ -513,8 +633,7 @@ def task_continue_refusal(run: dict, *, effective_role: str, user_sub: str) -> s
     (history load) follows the broader REST ``_check_run_access`` rule.
     """
     if (run.get("scope") or SCOPE_AGENT) == SCOPE_USER:
-        own = run.get("created_by") == user_sub or roles.is_admin(effective_role)
-        return "" if own else TASK_CONTINUE_REFUSED
+        return "" if user_sub and run.get("created_by") == user_sub else TASK_CONTINUE_REFUSED
     if roles.can_manage(effective_role):
         return ""
     if not roles.can_edit(effective_role):
@@ -525,6 +644,7 @@ def task_continue_refusal(run: dict, *, effective_role: str, user_sub: str) -> s
 
 #: What a person reads when a chat is not theirs to drive.
 OUTSIDE_DRIVE_REFUSED = "Outside people cannot send into a chat."
+NO_PLACE_REFUSED = "You have no access to this agent. An admin can add you."
 TASK_RUN_NOT_FOUND = "Task run not found"
 PHONE_CHAT_READ_ONLY = "This is a phone call's conversation. Only the call writes here."
 CALL_IN_PROGRESS = "A phone call is writing in this chat. You can write here when it ends."
@@ -542,6 +662,8 @@ def drive_refusal(chat: dict, sub: str, role: str, *, admin: bool = False,
     ``sub`` is the acting person ("" for a session with no person), ``role``
     their role on the chat's agent, ``admin`` a platform admin, ``service``
     the platform's own caller. In order: an outside principal never drives;
+    a person with no place on the chat's agent drives none of its chats,
+    their own included (:func:`holds_place`, an admin aside);
     the agent's conversation is the call's for good, and a chat a call writes
     in now (a person's own, on a route tied to them) is the call's until it
     ends (``services.phone.call_chats``); a chat's run row decides
@@ -556,12 +678,15 @@ def drive_refusal(chat: dict, sub: str, role: str, *, admin: bool = False,
     """
     if roles.is_external(role):
         return OUTSIDE_DRIVE_REFUSED
+    if (sub and not service and not admin and not roles.is_admin(role)
+            and not holds_place(sub, chat.get("agent") or "")):
+        return NO_PLACE_REFUSED
     owner = chat.get("user_sub") or ""
     if is_phone_chat_owner(owner):
         return PHONE_CHAT_READ_ONLY
     if call_chats.holds(chat.get("id") or ""):
         return CALL_IN_PROGRESS
-    run = _run_for_chat(chat)
+    run = _governing_run(chat)
     if (run is None and session_kind.is_task_chat_id(chat.get("id") or "")
             and is_synthetic_owner(owner)):
         # Nothing says who may continue it; a person's own keeps its owner.
@@ -581,7 +706,8 @@ def drive_refusal(chat: dict, sub: str, role: str, *, admin: bool = False,
             run_holds_knowledge_write,
             session_holds_knowledge_write,
         )
-        if run_holds_knowledge_write(run) and not session_holds_knowledge_write(session_id):
+        if ((run_holds_knowledge_write(run) or _newer_round_writes_knowledge(chat, run, ""))
+                and not session_holds_knowledge_write(session_id)):
             return KNOWLEDGE_RUN_REFUSED
         return ""
     if is_shared_chat_owner(owner):
@@ -595,21 +721,63 @@ def drive_refusal(chat: dict, sub: str, role: str, *, admin: bool = False,
         except AgentStateRefused as e:
             return str(e)
     if run is not None:
-        return task_continue_refusal(run, effective_role=role, user_sub=sub)
+        said = task_continue_refusal(run, effective_role=role, user_sub=sub)
+        if not said and _newer_round_writes_knowledge(chat, run, role):
+            said = KNOWLEDGE_RUN_REFUSED
+        if (said == TASK_CONTINUE_REFUSED and is_lane_chat(chat)
+                and (run.get("scope") or SCOPE_AGENT) == SCOPE_AGENT):
+            return LANE_BELOW_EDITOR
+        return said
+    if session_kind.is_task_chat_id(chat.get("id") or "") and not is_synthetic_owner(owner):
+        # A person's own run whose row is gone is still that person's alone.
+        return "" if owner == sub else TASK_CONTINUE_REFUSED
     if is_synthetic_owner(owner) or owner == sub or admin or roles.is_admin(role):
         return ""
     return TASK_CONTINUE_REFUSED
 
 
+def lands_in_agents_folder(agent: str, chat_id: str) -> bool:
+    """Whether a person's file or photo sent in ``chat_id`` lands in the
+    agent's own folder: a Shared-only agent's chat, and a chat of the agent
+    it works in as itself (``lane_scope``), whose session mounts the agent's
+    scope. Reads the store: off the loop."""
+    if is_shared_only(agent):
+        return True
+    if not chat_id:
+        return False
+    from storage import database as task_store
+    chat = task_store.get_chat(chat_id)
+    if not chat:
+        return False
+    return (chat.get("agent") or "") == agent and lane_scope(chat) is not None
+
+
+def _newer_round_writes_knowledge(chat: dict, first: dict, role: str) -> bool:
+    """A chat lane at the agent's scope whose newest round, not its first
+    (``first``, whose scope rules the lane), writes the agent's knowledge:
+    driving it takes the manager role as at that round's run. Reads the
+    store: off the loop."""
+    if (not is_lane_chat(chat) or roles.can_manage(role)
+            or (first.get("scope") or SCOPE_AGENT) != SCOPE_AGENT):
+        return False
+    newest = newest_lane_round(chat.get("id") or "")
+    if newest is None or newest.get("id") == first.get("id"):
+        return False
+    from core.config.task_config_builder import run_holds_knowledge_write
+    return run_holds_knowledge_write(newest)
+
+
 def runs_as_chat(chat: dict) -> bool:
     """A chat whose turns a person's chat builds: a dashboard chat, or a chat
     a call wrote in a person's own space (a Shared-only agent's shared chat
-    included) once no call holds it. The row's kind stays the record."""
+    included) once no call holds it. A row the Conversations tab owns never
+    is, whatever its kind says. The row's kind stays the record."""
+    if is_phone_chat_owner(chat.get("user_sub") or ""):
+        return False
     kind = session_kind.of_chat(chat)
     if kind is session_kind.DASHBOARD:
         return True
-    return (kind is session_kind.PHONE and not is_phone_chat_owner(chat.get("user_sub") or "")
-            and not call_chats.holds(chat.get("id") or ""))
+    return kind is session_kind.PHONE and not call_chats.holds(chat.get("id") or "")
 
 
 def drive_refusal_for(u: UserContext, chat: dict) -> str:

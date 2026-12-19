@@ -69,13 +69,13 @@ def run_ceilings(session_id: str, *, cmd: float, sub: float) -> Iterator[RunCeil
 # streams before its result), a stale result from the replaced process's
 # dying flush racing past the send-start drain, or a whole BURST of
 # zero-content settlement mini-turns when the resumed transcript held
-# queued task-notifications / dangling subagent tool_uses (the 2026-07-20
-# incident: 6+ empty results closed the turn before the driven prompt's
-# first token). Foreign results are therefore ALWAYS skipped — a count can
-# never end a turn — and the post-skip silence valve is the sole closer for
-# the skip regime (see ForeignSkipGate). Applies to interactive AND task
-# turns: a foreign result must not enter settle either, or the 5s
-# job-done fast-grace closes the turn just the same.
+# queued task-notifications / dangling subagent tool_uses (6+ empty results
+# can come before the driven prompt's first token). Foreign results are
+# therefore ALWAYS skipped — a count can never end a turn — and the
+# post-skip silence valve is the sole closer for the skip regime (see
+# ForeignSkipGate). Applies to interactive AND task turns: a foreign result
+# must not enter settle either, or the 5s job-done fast-grace closes the
+# turn just the same.
 
 from core.layers.cli.translator import (
     RESUME_HANDSHAKE_RESULT,
@@ -89,8 +89,8 @@ FOREIGN_RESULT_SKIP_CAP = 5
 # events before closing the turn anyway (a legit empty-content result that
 # we mis-skipped must not hang the turn forever). Sized to also cover
 # first-token latency after a settlement burst on a big resumed context
-# (incident measured 24s TTFT; 60s left too little margin — a false expiry
-# orphans the driven turn).
+# (a 24s TTFT was measured; 60s leaves too little margin, and a false
+# expiry orphans the driven turn).
 FOREIGN_SKIP_SILENCE_S = 120.0
 
 

@@ -908,6 +908,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "a\nb\n",
       "summary": "3 lines",
       "tool_name": "Bash",

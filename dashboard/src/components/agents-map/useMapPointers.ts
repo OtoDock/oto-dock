@@ -22,7 +22,10 @@ import {
 } from './mapConstants'
 import type { MenuState, PopupState } from './mapConstants'
 import type { SceneBag } from './sceneBag'
+import { useDialogs } from '../ui/dialogs'
+import { moveQuestion } from '../../lib/departmentMove'
 import { apiJson, withMessage } from '../../lib/http/apiJson'
+import { detailSentence } from '../../lib/http/serverSentence'
 
 export function useMapPointers({
   bagRef, containerRef, nodeBySlug, qc, setLinkFrom, setNotice, setMoveFrom,
@@ -51,6 +54,7 @@ export function useMapPointers({
   setMenu: Dispatch<SetStateAction<MenuState | null>>
   setPopup: Dispatch<SetStateAction<PopupState | null>>
 }) {
+  const dialogs = useDialogs()
   // --- pointer interaction ------------------------------------------------
   const downPos = useRef<{ x: number; y: number } | null>(null)
   const longPress = useRef<number | null>(null)
@@ -125,7 +129,7 @@ export function useMapPointers({
         })
         if (!put.ok) {
           const e = await put.json().catch(() => ({}))
-          throw new Error(e.detail || `Could not let ${from} delegate to ${to}`)
+          throw new Error(detailSentence(e.detail) || `Could not let ${from} delegate to ${to}`)
         }
       }
       setNotice(`${fromName} can now delegate to ${toName}`)
@@ -155,7 +159,7 @@ export function useMapPointers({
         })
         if (!put.ok) {
           const e = await put.json().catch(() => ({}))
-          throw new Error(e.detail || `Could not stop ${agent} delegating to ${target}`)
+          throw new Error(detailSentence(e.detail) || `Could not stop ${agent} delegating to ${target}`)
         }
       }
       await removeDir(a, b)
@@ -169,13 +173,19 @@ export function useMapPointers({
     }
   }, [qc, setNotice])
 
-  const completeMove = useCallback((
+  const completeMove = useCallback(async (
     slug: string, deptId: string, levelId: string,
     deptName: string, levelName: string,
   ) => {
     setMoveFrom(null)
     setLevelPick(null)
-    const display = nodeBySlug.get(slug)?.displayName ?? slug
+    const node = nodeBySlug.get(slug)
+    const display = node?.displayName ?? slug
+    const question = moveQuestion(
+      { slug, displayName: display, departmentId: node?.departmentId ?? '' },
+      departments.find((d) => d.id === deptId),
+    )
+    if (question && !(await dialogs.confirm(question))) return
     updateAgent.mutate(
       { name: slug, department_id: deptId, department_level_id: levelId },
       {
@@ -188,7 +198,7 @@ export function useMapPointers({
         onError: (e) => setNotice(e.message),
       },
     )
-  }, [updateAgent, qc, nodeBySlug, setMoveFrom, setLevelPick, setNotice])
+  }, [updateAgent, qc, nodeBySlug, departments, dialogs, setMoveFrom, setLevelPick, setNotice])
 
   /** Move-mode department tap: the Independent blob/page clears the
    * assignment, single-level depts assign directly, multi-level ones open
@@ -227,7 +237,7 @@ export function useMapPointers({
       return
     }
     if (levels.length === 1) {
-      completeMove(slug, dept.id, levels[0].id, dept.name, levels[0].name)
+      void completeMove(slug, dept.id, levels[0].id, dept.name, levels[0].name)
       return
     }
     setLevelPick({ slug, departmentId, x, y })
@@ -264,10 +274,10 @@ export function useMapPointers({
   const onPointerDown = useCallback((e: React.PointerEvent) => {
     // Taps/long-presses belong to the canvas only (events bubbling up
     // from the CSS3D cards are the cards' business). On the PAGED levels
-    // — stage AND the whole-map view (round 16: it behaves exactly like
-    // the stage) — a swipe may START on a card too: cards cover much of
-    // a phone screen and a drag is never the card's gesture (the click
-    // guard swallows the release-click a real swipe would leak).
+    // — stage AND the whole-map view (it behaves exactly like the stage)
+    // — a swipe may START on a card too: cards cover much of a phone
+    // screen and a drag is never the card's gesture (the click guard
+    // swallows the release-click a real swipe would leak).
     const onCanvas = e.target instanceof HTMLCanvasElement
     const bag = bagRef.current
     const staged = bag != null && bag.stageId !== null
@@ -463,7 +473,7 @@ export function useMapPointers({
         // A real swipe: page to the prev/next department. The whole-map
         // view sees the ring from OUTSIDE while the stage sits inside
         // it, so screen-left/right maps to the opposite ring direction
-        // there (operator caught the mirror).
+        // there.
         const dir: 1 | -1 = dx < 0 ? 1 : -1
         const mapMode = bag != null
           && bag.stageId === null && bag.mapId !== null

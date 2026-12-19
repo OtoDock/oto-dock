@@ -83,13 +83,14 @@ class TestRemoteSteer:
         wait = AsyncMock(return_value=False)
         told = AsyncMock()
         monkeypatch.setattr(upload_inflight, "wait_settled", wait)
-        monkeypatch.setattr(upload_inflight, "_tell_chat_files_late", told)
+        monkeypatch.setattr(upload_inflight, "tell_chat", told)
         monkeypatch.setattr(sc, "get_connection_manager", lambda: SimpleNamespace(is_connected=lambda mid: True))
         layer = _layer(ack={"steered": True})
         assert await layer.steer("sess-1", "hi") is True
         wait.assert_awaited_once_with("agent-1", machine_id="machine-1",
                                       ceiling=upload_inflight.BARRIER_TIMEOUT_S)
-        told.assert_awaited_once_with("sess-1", "machine-1")
+        told.assert_awaited_once_with("sess-1", "files_late", upload_inflight.FILES_LATE,
+                                      machine_id="machine-1")
         assert layer._cm.send_command.await_args.args[1]["text"] == f"{upload_inflight.FILES_LATE_PROMPT}\n\nhi"
 
 

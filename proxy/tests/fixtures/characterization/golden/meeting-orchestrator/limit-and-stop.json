@@ -1,0 +1,220 @@
+{
+ "a stop": {
+  "host chat note": [],
+  "meeting row": {
+   "active": [
+    "head",
+    "alpha"
+   ],
+   "status": "active",
+   "summary": ""
+  },
+  "timeline": [
+   [
+    "system",
+    "meeting_started",
+    {
+     "max_turns": 30,
+     "meeting_id": "mtg-stop",
+     "moderator": "head",
+     "participants": [],
+     "topic": "Plan the launch"
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "head",
+     "agent_color": "#aa3300",
+     "agent_display_name": "Head",
+     "meeting_id": "mtg-stop"
+    }
+   ],
+   [
+    "send",
+    "head"
+   ],
+   [
+    "system",
+    "meeting_concluded",
+    {
+     "cancelled": true,
+     "cost_usd": 0.0,
+     "meeting_id": "mtg-stop",
+     "total_turns": 0
+    }
+   ],
+   [
+    "producer_done"
+   ]
+  ],
+  "turn rows": []
+ },
+ "the turn limit": {
+  "host chat note": [
+   {
+    "by": "",
+    "kind": "note",
+    "person": "user-admin",
+    "prompt": "[Meeting \"Plan the launch\" (mtg-limit) ended <time> UTC after 2 turns, with Head, Alpha. The moderator's last turn: Alpha, go. The person sees the whole meeting in this chat; you have only this note.]",
+    "role": "admin"
+   }
+  ],
+  "meeting row": {
+   "active": [
+    "head",
+    "alpha"
+   ],
+   "status": "active",
+   "summary": ""
+  },
+  "timeline": [
+   [
+    "system",
+    "meeting_started",
+    {
+     "max_turns": 2,
+     "meeting_id": "mtg-limit",
+     "moderator": "head",
+     "participants": [],
+     "topic": "Plan the launch"
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "head",
+     "agent_color": "#aa3300",
+     "agent_display_name": "Head",
+     "meeting_id": "mtg-limit"
+    }
+   ],
+   [
+    "send",
+    "head"
+   ],
+   [
+    "text",
+    "head",
+    "Alpha, go."
+   ],
+   [
+    "tool_use",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "tool_input",
+    "head",
+    "mcp__meetings-mcp__direct_to",
+    {
+     "agents": [
+      "alpha"
+     ]
+    }
+   ],
+   [
+    "tool_result",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "system",
+    "meeting_turn_end",
+    {
+     "agent": "head",
+     "cost_usd": 0
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "alpha",
+     "agent_color": "#0055aa",
+     "agent_display_name": "Alpha",
+     "meeting_id": "mtg-limit"
+    }
+   ],
+   [
+    "send",
+    "alpha"
+   ],
+   [
+    "text",
+    "alpha",
+    "Done on my side."
+   ],
+   [
+    "tool_use",
+    "alpha",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "tool_input",
+    "alpha",
+    "mcp__meetings-mcp__direct_to",
+    {
+     "agents": [
+      "head"
+     ]
+    }
+   ],
+   [
+    "tool_result",
+    "alpha",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "system",
+    "meeting_turn_end",
+    {
+     "agent": "alpha",
+     "cost_usd": 0
+    }
+   ],
+   [
+    "system",
+    "meeting_concluded",
+    {
+     "cost_usd": 0.0,
+     "meeting_id": "mtg-limit",
+     "total_turns": 2
+    }
+   ],
+   [
+    "producer_done"
+   ]
+  ],
+  "turn rows": [
+   [
+    1,
+    "head",
+    "assistant",
+    "Alpha, go.",
+    [
+     {
+      "name": "mcp__meetings-mcp__direct_to"
+     }
+    ],
+    "s-mtg-head",
+    0.0
+   ],
+   [
+    2,
+    "alpha",
+    "assistant",
+    "Done on my side.",
+    [
+     {
+      "name": "mcp__meetings-mcp__direct_to"
+     }
+    ],
+    "s-mtg-alpha",
+    0.0
+   ]
+  ]
+ }
+}

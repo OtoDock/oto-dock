@@ -27,7 +27,7 @@ export default function MeetingIndicator({ participants, currentSpeaker, leftPar
           Meeting
         </span>
 
-        <span className="w-px h-4 bg-border" />
+        <span className="w-px h-4 bg-[var(--ot-border-default)]" />
 
         {/* Participant avatars */}
         <div className="flex items-center -space-x-1">

@@ -4,14 +4,17 @@ A chat's pump writes its row when a turn starts and deletes it, by the turn's
 token, when the turn ends; a process that ends without its shutdown leaves the
 row, so the boot knows which turns it cut (``services/scheduler/cut_turns.py``).
 ``engine_open`` follows the engine's own turns inside the pump's turn: off
-when the engine's result arrived, so a row left with it off is a turn that
-had finished. The rows an engine turn saved before its end are named by
-``early_ranges``, appended in the same transaction as those rows: a replay of
-the turn after a restart deletes them before it writes the whole turn again,
-and a turn nothing replays keeps them. The row also says who the turn runs as
+when the engine's result arrived, in the transaction of its last rows, so a
+row left with it off is a turn that had finished. The rows of the engine turn
+that runs or last ran are named by ``early_ranges``, appended in the same
+transaction as those rows and emptied when the next engine turn begins: a
+replay of the turn after a restart keeps them and writes only what they do
+not hold. The row also says who the turn runs as
 and how (``FACTS``), written at the start because a killed process writes
-nothing, and the permission card that waits on a person (``set_card``): what
-a continue of the turn is built from (``storage/chat/cut_records.py``).
+nothing, who typed the engine turn that runs (``set_typist``, as the pump
+names each one), and the permission card that waits on a person
+(``set_card``): what a continue of the turn is built from
+(``storage/chat/cut_records.py``).
 
 Synchronous: the pump calls these on the chat's writer lane, the boot and the
 recovery on the DB executor or the lane.
@@ -32,14 +35,18 @@ logger = logging.getLogger("otodock")
 
 #: The columns a continue reads, beside the turn's own: the sub the session
 #: runs as ('' for the agent itself), the kind of session, its mode, the
-#: machine it runs on, the task run that drives it, the plan it implements.
-FACTS = ("person", "kind", "mode", "machine_id", "run_id", "plan")
+#: machine it runs on, the task run that drives it, the plan it implements,
+#: the role a session built below its person's role keeps ('' none), and
+#: the person who typed the engine turn that runs ('' nobody: a wake, a
+#: result, a review, and every row written before the column).
+FACTS = ("person", "kind", "mode", "machine_id", "run_id", "plan", "cap", "typist")
 
 
 class Taken(NamedTuple):
     """A cut turn's record as its replay took it."""
     early: list[tuple[int, int]]
     started_at: str
+    typist: str = ""
 
 
 def _now() -> str:
@@ -63,14 +70,16 @@ def open_turn(chat_id: str, token: str, session_id: str, **facts: str) -> None:
         conn.execute(
             """INSERT INTO chat_open_turns (chat_id, turn_token, session_id, started_at,
                                             engine_open, early_ranges, card,
-                                            person, kind, mode, machine_id, run_id, plan)
-               SELECT %s, %s, %s, %s, TRUE, '[]', '', %s, %s, %s, %s, %s, %s
+                                            person, kind, mode, machine_id, run_id, plan, cap,
+                                            typist)
+               SELECT %s, %s, %s, %s, TRUE, '[]', '', %s, %s, %s, %s, %s, %s, %s, %s
                WHERE EXISTS (SELECT 1 FROM chats WHERE id=%s)
                ON CONFLICT (chat_id) DO UPDATE SET turn_token=EXCLUDED.turn_token,
                    session_id=EXCLUDED.session_id, started_at=EXCLUDED.started_at,
                    engine_open=TRUE, early_ranges='[]', card='',
                    person=EXCLUDED.person, kind=EXCLUDED.kind, mode=EXCLUDED.mode,
-                   machine_id=EXCLUDED.machine_id, run_id=EXCLUDED.run_id, plan=EXCLUDED.plan""",
+                   machine_id=EXCLUDED.machine_id, run_id=EXCLUDED.run_id, plan=EXCLUDED.plan,
+                   cap=EXCLUDED.cap, typist=EXCLUDED.typist""",
             (chat_id, token, session_id, _now(), *values, chat_id),
         )
         conn.commit()
@@ -85,6 +94,15 @@ def set_card(chat_id: str, token: str, card: str) -> None:
         conn.commit()
 
 
+def set_typist(chat_id: str, token: str, typist: str) -> None:
+    """The turn ``token`` now runs an engine turn ``typist`` typed ('' nobody):
+    the pump names each engine turn's typist as its producer starts it."""
+    with get_conn() as conn:
+        conn.execute("UPDATE chat_open_turns SET typist=%s WHERE chat_id=%s AND turn_token=%s",
+                     (typist, chat_id, token))
+        conn.commit()
+
+
 def note_range_in(conn: psycopg.Connection, chat_id: str, token: str, after: int, upto: int) -> None:
     """Inside the caller's transaction (the rows' own): the engine turn saved
     the rows above ``after`` up to ``upto`` early."""
@@ -95,26 +113,36 @@ def note_range_in(conn: psycopg.Connection, chat_id: str, token: str, after: int
     )
 
 
-def _engine_turn(chat_id: str, token: str, *, running: bool) -> None:
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE chat_open_turns SET engine_open=%s, early_ranges='[]' "
-            "WHERE chat_id=%s AND turn_token=%s",
-            (running, chat_id, token),
-        )
-        conn.commit()
+def note_engine_done_in(conn: psycopg.Connection, chat_id: str, token: str, after: int,
+                        upto: int) -> None:
+    """Inside the caller's transaction (the engine turn's last rows): the
+    engine's result arrived. Its rows above ``after`` up to ``upto`` join the
+    engine turn's ranges, which stay until the next engine turn begins, so a
+    replay of the finished turn finds every row it already has."""
+    if upto > after:
+        note_range_in(conn, chat_id, token, after, upto)
+    conn.execute("UPDATE chat_open_turns SET engine_open=FALSE WHERE chat_id=%s AND turn_token=%s",
+                 (chat_id, token))
 
 
 def engine_turn_done(chat_id: str, token: str) -> None:
-    """The engine's result arrived: the rows saved so far are the chat's for
-    good (a replay covers a later engine turn only)."""
-    _engine_turn(chat_id, token, running=False)
+    """The engine's result arrived with no row left to save: the engine turn
+    is over, its ranges stay (``note_engine_done_in`` is the same with rows)."""
+    with get_conn() as conn:
+        note_engine_done_in(conn, chat_id, token, 0, 0)
+        conn.commit()
 
 
 def engine_turn_began(chat_id: str, token: str) -> None:
     """A new engine turn runs inside the pump's turn (a queued message, an
     interaction, a prompt the engine took on its own): its ranges start over."""
-    _engine_turn(chat_id, token, running=True)
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE chat_open_turns SET engine_open=TRUE, early_ranges='[]' "
+            "WHERE chat_id=%s AND turn_token=%s",
+            (chat_id, token),
+        )
+        conn.commit()
 
 
 def end_turn(chat_id: str, token: str) -> bool:
@@ -228,13 +256,13 @@ def write_closing(chat_id: str, event_type: str, event_data: str, *,
 
 def take_record(chat_id: str, token: str) -> Taken | None:
     """The cut turn ``token``'s record, taken before its replay pump writes
-    its own: its early ranges and its start, None when another turn holds
-    the chat."""
+    its own: its early ranges, its start and who typed it, None when another
+    turn holds the chat."""
     with get_conn() as conn:
         row = conn.execute(
             "DELETE FROM chat_open_turns WHERE chat_id=%s AND turn_token=%s "
-            "RETURNING early_ranges, started_at",
+            "RETURNING early_ranges, started_at, typist",
             (chat_id, token),
         ).fetchone()
         conn.commit()
-    return Taken(_ranges_of(row["early_ranges"]), row["started_at"]) if row else None
+    return Taken(_ranges_of(row["early_ranges"]), row["started_at"], row["typist"]) if row else None

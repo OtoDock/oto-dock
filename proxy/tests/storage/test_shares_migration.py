@@ -1,5 +1,5 @@
-"""The 1.7.0 ``shares`` table migrates forward (SHARING.md "The shares
-table"; DATABASE-SCHEMA.md "Init / migration mechanism"): the one-kind rows
+"""The 1.7.0 ``shares`` table migrates forward:
+the one-kind rows
 become person shares, a chat needs no decision, a link keeps no kind, the
 named CHECKs replace the auto-named one, the per-kind unique indexes replace
 the one that would refuse a re-share after a decline, and a second boot
@@ -226,3 +226,42 @@ def test_a_declined_share_never_blocks_a_re_share_and_leaves_one_unrevoked_row()
         )
         conn.execute("DROP INDEX idx_shares_internal_grant_probe")
         conn.commit()
+
+
+def test_a_check_whose_form_changed_with_no_new_word_is_rewritten():
+    """The rewrite compares Postgres's own form of each CHECK, so a change
+    that adds no quoted word is caught; the probe leaves no table behind."""
+    from storage.schema_base import _check_constraint_def
+    from storage.sharing.schema import DECISION_CHECK, expected_check_def
+    with get_conn() as conn:
+        good = _check_constraint_def(conn, "shares", "shares_decision_check")
+        # The same words, another structure: every row passes.
+        conn.execute("ALTER TABLE shares DROP CONSTRAINT shares_decision_check")
+        conn.execute("ALTER TABLE shares ADD CONSTRAINT shares_decision_check "
+                     "CHECK (decision IN ('pending', 'accepted', 'declined', '') OR TRUE)")
+        conn.commit()
+        assert _check_constraint_def(conn, "shares", "shares_decision_check") != good
+        assert expected_check_def(conn, "shares_decision_check", DECISION_CHECK) == good
+        assert conn.execute("SELECT to_regclass('_share_check_probe') AS t").fetchone()["t"] is None
+        conn.commit()
+    _migrate()
+    with get_conn() as conn:
+        assert _check_constraint_def(conn, "shares", "shares_decision_check") == good
+
+
+def test_a_check_already_at_the_code_s_form_is_left_alone_at_a_boot():
+    """A boot rewrites only a CHECK whose form differs: one at the code's
+    form keeps its own constraint, never dropped and added again."""
+    from storage.sharing.schema import _SHARE_CHECKS
+
+    def checks() -> dict:
+        with get_conn() as conn:
+            return {r["conname"]: r["oid"] for r in conn.execute(
+                "SELECT c.conname, c.oid FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                "WHERE t.relname = 'shares' AND c.contype = 'c'").fetchall()}
+
+    _migrate()
+    before = checks()
+    assert {name for name, _d, _w in _SHARE_CHECKS} <= set(before)
+    _migrate()
+    assert checks() == before

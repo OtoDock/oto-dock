@@ -3,8 +3,9 @@
 Handler-level tests with duck-typed WebSockets (the pattern of
 ``tests/phone/test_ws_phone_turns.py``): no real sockets, no daemon. These
 pin the LIFECYCLE — every exit path funnels through one idempotent
-``_teardown`` that kills the budget timer, aborts an in-flight attached
-turn, and unregisters — because leaks in a duplex system live exactly here.
+``_teardown`` that kills the budget timer, leaves an in-flight attached
+turn running, lets the conversation hand over the words it received, and
+unregisters — because leaks in a duplex system live exactly here.
 """
 
 import asyncio
@@ -14,6 +15,7 @@ import pytest
 
 import ws.duplex as ws_duplex
 import ws.duplex_attach as duplex_attach
+from tests.fixtures.wake_defaults import bare
 
 
 class FakeWebSocket:
@@ -73,6 +75,17 @@ def _bridge(**kw):
     return ws_duplex.DuplexBridge(**kwargs)
 
 
+def _a_person(sub: str = "user-a", agent: str = "agent-a") -> None:
+    """The speaker as the door reads them at each utterance: a person who
+    may open the agent's chats (the chat's own owner, or its editor)."""
+    from storage import database as task_store
+    from storage.agents import agent_store
+    if not agent_store.get_agent(agent):
+        agent_store.create_agent(agent, agent, default_scope="user", collaborative=True)
+    task_store.upsert_user(sub, f"{sub}@test.com", sub, "member")
+    task_store.add_user_agent(sub, agent, "editor", "test")
+
+
 # --- dial-back claims -------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -129,19 +142,13 @@ async def test_open_failed_wakes_waiter_with_reason():
 
 @pytest.mark.asyncio
 async def test_teardown_is_idempotent_and_resumes_inflight():
-    """Exiting spoken mode is NOT Stop (operator decision 2026-08-14): an
-    in-flight attached turn keeps producing into the chat — teardown queues
-    a mode-exit system note instead of aborting, exactly once."""
+    """Exiting spoken mode is NOT Stop: an in-flight attached turn keeps
+    producing into the chat — teardown queues a mode-exit system note
+    instead of aborting, exactly once."""
     from types import SimpleNamespace
 
     bridge = _bridge()
     ws_duplex._active["dx-1"] = bridge
-    aborts = []
-
-    async def _abort():
-        aborts.append(1)
-
-    bridge.abort_inflight_turn = _abort
     bridge.budget_task = asyncio.create_task(asyncio.sleep(60))
     st = duplex_attach._AttachState()
     st.pump = SimpleNamespace(system_queue=[])
@@ -150,8 +157,7 @@ async def test_teardown_is_idempotent_and_resumes_inflight():
     await ws_duplex._teardown(bridge, "test")
     await ws_duplex._teardown(bridge, "again")  # second call: no-op
 
-    assert aborts == []  # the turn was left running
-    assert len(st.pump.system_queue) == 1  # …with the mode-exit note queued
+    assert len(st.pump.system_queue) == 1  # the turn left running, the mode-exit note queued
     assert "exited spoken phone mode" in st.pump.system_queue[0]
     assert "dx-1" not in ws_duplex._active
     assert "dx-1" not in duplex_attach._states
@@ -305,9 +311,10 @@ async def test_interactive_feed_forwards_tool_rows_as_tool_end(temp_db):
     """A persisted tool row (event_type='tool'/'task_spawn') = the tool
     already completed — the feed must forward a tool_end boundary so the
     engine finalizes the pre-tool TTS segment instead of holding it until
-    the turn closes (live-hit 2026-08-10: pre-tool sentence sat silent for
-    27 s while a web search ran)."""
+    the turn closes (pre-tool sentence sat silent for 27 s while a web
+    search ran)."""
     from storage import database as task_store
+    _a_person()
     task_store.create_chat("chat-t", "user-a", "agent-a", "auto")
     bridge = _bridge(chat_id="chat-t")
     bridge.engine_ws = FakeWebSocket()
@@ -332,40 +339,33 @@ async def test_interactive_feed_forwards_tool_rows_as_tool_end(temp_db):
 
 
 @pytest.mark.asyncio
-async def test_abort_turn_interactive_sends_esc_and_notes_interruption(monkeypatch):
-    """Real barge-in on a PTY chat: the abort_turn frame triggers the same
-    graceful ESC the dashboard Stop button sends, and stamps the
-    interruption for the next prompt's note. A stale abort (older turn id)
-    must never fire — it could kill a newer turn."""
+async def test_a_talk_over_ends_the_cut_reply_for_the_phone_service(monkeypatch):
+    """The voice's talk-over: the open turn gets its ``done`` at once and
+    once, on a terminal chat too, with no Escape and the interruption noted
+    for the next words; a stale turn id gets nothing."""
     from core.session import interactive_session
 
     class FakeIsess:
-        def __init__(self):
-            self.esc_sent = 0
+        esc_sent = 0
 
         def interrupt_turn(self):
             self.esc_sent += 1
             return True
 
     isess = FakeIsess()
-    monkeypatch.setattr(
-        interactive_session, "find_live_for_chat", lambda cid: isess)
-
+    monkeypatch.setattr(interactive_session, "find_live_for_chat", lambda cid: isess)
     bridge = _bridge(chat_id="chat-a")
-    st = duplex_attach._AttachState(
-        chat_id="chat-a", interactive=True, active_turn=4)
+    bridge.engine_ws = FakeWebSocket()
+    bridge.open_turn = 4
+    st = duplex_attach._AttachState(chat_id="chat-a", interactive=True, active_turn=4)
     duplex_attach._states[bridge.duplex_id] = st
 
-    # Stale abort (turn 3 while 4 is active) → ignored.
     await duplex_attach.abort_turn(bridge, {"type": "abort_turn", "turn": 3})
-    assert isess.esc_sent == 0
-    assert st.interrupted_last_turn is False
-
-    # Current-turn abort → ESC + interruption stamped.
+    assert bridge.engine_ws.sent == [] and st.interrupted_last_turn is False
     await duplex_attach.abort_turn(bridge, {"type": "abort_turn", "turn": 4})
-    assert isess.esc_sent == 1
-    assert st.interrupted_last_turn is True
-
+    await duplex_attach.abort_turn(bridge, {"type": "abort_turn", "turn": 4})
+    assert bridge.engine_ws.sent == [{"type": "done", "turn": 4, "data": {}}]
+    assert isess.esc_sent == 0 and st.interrupted_last_turn is True and st.active_turn is None
     duplex_attach._states.clear()
 
 
@@ -398,8 +398,9 @@ async def test_teardown_unregisters_interactive_feed():
 async def test_interactive_state_resolves_once(temp_db, monkeypatch):
     """The duplex context must ride the FIRST utterance only — a fresh state
     per utterance re-injected the whole spoken-mode prompt into the terminal
-    on every turn (live-test regression)."""
+    on every turn."""
     from storage import database as task_store
+    _a_person()
     task_store.create_chat("chat-r", "user-a", "agent-a", "auto")
     task_store.update_chat("chat-r", session_id="sid-r1")
     task_store.set_platform_setting("chat_duplex_context", "SPOKEN RULES")
@@ -408,7 +409,7 @@ async def test_interactive_state_resolves_once(temp_db, monkeypatch):
     bridge.engine_ws = FakeWebSocket()
 
     class _FakeIsess:
-        is_remote = False
+        target = "m-stand-in"
         prompts: list = []
 
         def limit_ending(self):
@@ -454,13 +455,14 @@ async def test_a_voice_turn_on_a_terminal_whose_machine_is_away_hears_a_sentence
     from core.remote import satellite_connection, satellite_link
     from storage import database as task_store
     from tests._compute import serve, serve_none
+    _a_person()
     task_store.create_chat("chat-t", "user-a", "agent-a", "auto")
     task_store.update_chat("chat-t", session_id="sid-t1", execution_target=pin)
     bridge = _bridge(chat_id="chat-t")
     bridge.engine_ws = FakeWebSocket()
 
     class _AwayTerminal:
-        is_remote, target = True, "c-1" if pin == "local" else pin
+        target = "c-1" if pin == "local" else pin
         prompts: list = []
 
         def limit_ending(self):
@@ -506,13 +508,14 @@ async def test_a_voice_turn_into_a_terminal_at_its_limit_is_refused_at_once(temp
     from core.session.interactive_queue import InteractiveQueueMixin
     from core.session.interactive_turn import LimitMark
     from storage import database as task_store
+    _a_person()
     task_store.create_chat("chat-l", "user-a", "agent-a", "auto")
     task_store.update_chat("chat-l", session_id="sid-l1")
     bridge = _bridge(chat_id="chat-l")
     bridge.engine_ws = FakeWebSocket()
 
     class _TerminalAtLimit:
-        is_remote = False
+        target = "m-stand-in"
         session_id = "sid-l1"
         _served_at = 0.0
         prompts: list = []
@@ -558,13 +561,14 @@ async def test_a_voice_turn_into_a_terminal_whose_account_rests_is_refused_at_on
     from core.session.interactive_queue import InteractiveQueueMixin
     from services.engines import pool_rests, subscription_pool
     from storage import database as task_store
+    _a_person()
     task_store.create_chat("chat-r", "user-a", "agent-a", "auto")
     task_store.update_chat("chat-r", session_id="sid-r1")
     bridge = _bridge(chat_id="chat-r")
     bridge.engine_ws = FakeWebSocket()
 
     class _TerminalOnARestingAccount:
-        is_remote = False
+        target = "m-stand-in"
         session_id = "sid-r1"
         limit_mark = None
         _served_at = 0.0
@@ -603,12 +607,12 @@ async def test_a_voice_turn_into_a_terminal_whose_account_rests_is_refused_at_on
 
 @pytest.mark.asyncio
 async def test_interactive_feed_ignores_preopen_close_edge(temp_db):
-    """Cold-PTY race (live-hit 2026-08-12 06:07): the injected duplex
-    prompt's own echoed USER row persists seconds BEFORE the CLI opens the
-    turn, in a batch reporting turn_open=False. Closing on that edge sent an
-    empty `done` (daemon: "TTS playback done: 0 chunks") and the real reply
-    rows that followed were never forwarded — silent turn. The close edge
-    must only count once the turn was seen open or output was forwarded."""
+    """Cold-PTY race: the injected duplex prompt's own echoed USER row
+    persists seconds BEFORE the CLI opens the turn, in a batch reporting
+    turn_open=False. Closing on that edge sent an empty `done` (daemon: "TTS
+    playback done: 0 chunks") and the real reply rows that followed were
+    never forwarded — silent turn. The close edge must only count once the
+    turn was seen open or output was forwarded."""
     from storage import database as task_store
     task_store.create_chat("chat-p", "user-a", "agent-a", "auto")
 
@@ -669,92 +673,6 @@ async def test_interactive_feed_single_batch_turn_still_closes(temp_db):
 
 
 @pytest.mark.asyncio
-async def test_abort_turn_routes_to_foreign_pump_only_while_live():
-    """A duplex utterance queued onto a FOREIGN live pump (typed turn
-    streaming) records it as the abort target — a barge-in must interrupt
-    THAT generation (st.pump stays None by invariant, which used to drop
-    the abort silently). A later abort whose target is no longer the
-    chat's live pump is dropped: never kill a newer turn."""
-    from core.events.stream_pump import _active_pumps
-
-    class FakePump:
-        def __init__(self):
-            self.aborts = 0
-
-        def abort(self):
-            self.aborts += 1
-
-    class FakeLayer:
-        def __init__(self):
-            self.aborts = 0
-
-        async def abort(self, sid):
-            self.aborts += 1
-            return False  # not graceful → the hard path must hit the pump
-
-    bridge = _bridge(chat_id="chat-f")
-    layer = FakeLayer()
-    foreign = FakePump()
-    st = duplex_attach._AttachState(
-        chat_id="chat-f", session_id="s1", layer=layer, active_turn=7)
-    st.abort_target = foreign
-    duplex_attach._states[bridge.duplex_id] = st
-    _active_pumps["chat-f"] = foreign
-    try:
-        await duplex_attach.abort_turn(bridge, {"type": "abort_turn", "turn": 7})
-        assert layer.aborts == 1
-        assert foreign.aborts == 1
-        assert st.interrupted_last_turn is True
-
-        # The chat moved on to a NEWER pump → the stale abort is dropped.
-        st.interrupted_last_turn = False
-        st.abort_target = foreign
-        newer = FakePump()
-        _active_pumps["chat-f"] = newer
-        await duplex_attach.abort_turn(bridge, {"type": "abort_turn", "turn": 7})
-        assert layer.aborts == 1
-        assert foreign.aborts == 1
-        assert newer.aborts == 0
-        assert st.interrupted_last_turn is False
-    finally:
-        _active_pumps.pop("chat-f", None)
-
-
-@pytest.mark.asyncio
-async def test_an_utterance_during_a_typed_turn_queues_onto_its_pump(monkeypatch):
-    """Speaking while a typed turn streams queues the utterance onto that
-    pump (its producer's drain runs it as its own turn) — the call carries on."""
-    from core.events.common_events import TurnInput
-    from core.events.stream_pump import _active_pumps
-
-    class FakePump:
-        QUEUE_CLOSED = -2
-
-        def __init__(self):
-            self.queued: list = []
-
-        def queue_message(self, item):
-            self.queued.append(item)
-            return len(self.queued) - 1
-
-    bridge = _bridge(chat_id="chat-q")
-    bridge.engine_ws = FakeWebSocket()
-    st = duplex_attach._AttachState(chat_id="chat-q", session_id="s1", layer=object())
-    st.context_injected = True
-    duplex_attach._states[bridge.duplex_id] = st
-    live = FakePump()
-    _active_pumps["chat-q"] = live
-    monkeypatch.setattr(duplex_attach, "_start_forward", lambda *a, **k: None)
-    try:
-        await duplex_attach.run_utterance(bridge, {"turn": 3, "text": "and the other one"})
-        assert len(live.queued) == 1 and isinstance(live.queued[0], TurnInput)
-        assert "and the other one" in live.queued[0].text
-        assert st.abort_target is live
-    finally:
-        _active_pumps.pop("chat-q", None)
-
-
-@pytest.mark.asyncio
 async def test_a_voice_never_speaks_into_a_colleagues_terminal(temp_db, monkeypatch):
     """A live terminal runs as whoever warmed it: an utterance from someone
     who may not drive it is refused, nothing is queued."""
@@ -767,8 +685,10 @@ async def test_a_voice_never_speaks_into_a_colleagues_terminal(temp_db, monkeypa
     task_store.add_user_agent("user-a", "agent-a", "editor", "test")
 
     class _ColleaguesTerminal:
-        is_remote = False
+        target = "m-stand-in"
         prompts: list = []
+        turn_open = question_parked = submit_settling = _background_reported = False
+        session_id = "s-colleague"
 
         def may_drive(self, sender_sub):
             return sender_sub == "user-owner"
@@ -788,83 +708,6 @@ async def test_a_voice_never_speaks_into_a_colleagues_terminal(temp_db, monkeypa
     assert any(f.get("data", {}).get("message") == "access_denied"
                for f in bridge.engine_ws.sent if isinstance(f, dict))
     duplex_attach._interactive_feeds.clear()
-
-
-@pytest.mark.asyncio
-async def test_an_utterance_a_closing_pump_refuses_becomes_its_own_turn(monkeypatch):
-    """A typed turn past its producer's last drain refuses the utterance
-    (QUEUE_CLOSED): it runs as its own turn once that pump is done, never
-    dropped."""
-    from core.events.stream_pump import _active_pumps
-
-    class ClosingPump:
-        QUEUE_CLOSED = -2
-        is_done = False
-
-        def queue_message(self, item):
-            return self.QUEUE_CLOSED
-
-    bridge = _bridge(chat_id="chat-c")
-    bridge.engine_ws = FakeWebSocket()
-    st = duplex_attach._AttachState(chat_id="chat-c", session_id="s1", layer=object())
-    st.context_injected = True
-    duplex_attach._states[bridge.duplex_id] = st
-    live = ClosingPump()
-
-    async def _end():
-        await asyncio.sleep(0.01)
-        live.is_done = True
-        _active_pumps.pop("chat-c", None)
-
-    live._task = asyncio.create_task(_end())
-    _active_pumps["chat-c"] = live
-    started: list = []
-
-    async def _ensure(_bridge, _st):
-        return None
-
-    async def _new_turn(_bridge, _st, turn, text, _chars):
-        started.append((turn, text))
-
-    monkeypatch.setattr(duplex_attach, "_ensure_live_session", _ensure)
-    monkeypatch.setattr(duplex_attach, "_run_new_turn", _new_turn)
-    monkeypatch.setattr(duplex_attach, "_start_forward", lambda *a, **k: None)
-    try:
-        await duplex_attach.run_utterance(bridge, {"turn": 4, "text": "one more thing"})
-        assert started == [(4, "one more thing")]
-    finally:
-        _active_pumps.pop("chat-c", None)
-
-
-@pytest.mark.asyncio
-async def test_a_pump_that_does_not_end_reports_the_chat_busy(monkeypatch):
-    from core.events.stream_pump import _active_pumps
-
-    class StuckPump:
-        QUEUE_CLOSED = -2
-        is_done = False
-        _task = None
-
-        def queue_message(self, item):
-            return self.QUEUE_CLOSED
-
-    bridge = _bridge(chat_id="chat-s")
-    bridge.engine_ws = FakeWebSocket()
-    st = duplex_attach._AttachState(chat_id="chat-s", session_id="s1", layer=object())
-    st.context_injected = True
-    duplex_attach._states[bridge.duplex_id] = st
-    _active_pumps["chat-s"] = StuckPump()
-    sent: list = []
-
-    async def _send(_bridge, payload):
-        sent.append(payload)
-
-    monkeypatch.setattr(duplex_attach, "_engine_send", _send)
-    try:
-        await duplex_attach.run_utterance(bridge, {"turn": 5, "text": "hello"})
-        assert sent and sent[-1]["type"] == "error" and sent[-1]["turn"] == 5
-    finally:
-        _active_pumps.pop("chat-s", None)
 
 
 @pytest.mark.asyncio
@@ -918,6 +761,106 @@ async def test_a_failed_voice_turn_sends_nothing_more_into_its_session(temp_db, 
         assert kept == [("chat-f", ["typed meanwhile"])]
     finally:
         _active_pumps.pop("chat-f", None)
+
+
+@pytest.mark.asyncio
+async def test_every_turn_of_a_spoken_reply_says_it_is_spoken(temp_db, monkeypatch):
+    """The words, a message typed meanwhile and a delegated result: the line
+    waits for each, so a layer caps its tool calls."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from core.events import chat_writer
+    from core.events.common_events import DONE, CommonEvent, TurnInput
+    from core.events.stream_pump import _active_pumps
+    from storage import database as task_store
+
+    asked: list[tuple[str, dict]] = []
+
+    class FakeLayer:
+        def capabilities_for(self, _sid):
+            return SimpleNamespace(behaviour=SimpleNamespace(rebuilds_history_from_db=True))
+
+        @asynccontextmanager
+        async def session_lock(self, _sid):
+            yield
+
+        async def record_waiting_turns(self, _sid):
+            return None
+
+        async def send_message(self, _sid, text, **kw):
+            asked.append((text, kw))
+            if len(asked) == 1:
+                _active_pumps["chat-sp"].queue_message(TurnInput("typed meanwhile"))
+                _active_pumps["chat-sp"].system_queue.append("a result came")
+            yield CommonEvent(type=DONE, data={})
+
+    async def _no_focus(_bridge):
+        return ""
+
+    task_store.create_chat("chat-sp", "user-admin", "a1")
+    monkeypatch.setattr(duplex_attach, "_focus_for", _no_focus)
+    monkeypatch.setattr(duplex_attach, "_start_forward", lambda *a, **k: None)
+    bridge = _bridge(chat_id="chat-sp")
+    st = duplex_attach._AttachState(chat_id="chat-sp", session_id="s-sp", layer=FakeLayer())
+    st.context_injected = True
+    try:
+        await duplex_attach._run_new_turn(bridge, st, 1, "say it", 7)
+        await asyncio.wait_for(st.pump._task, timeout=5)
+        await chat_writer.drain("chat-sp", timeout=5)
+        assert len(asked) == 3 and "typed meanwhile" in asked[1][0] and "a result came" in asked[2][0]
+        assert [kw.get("spoken") for _text, kw in asked] == [True, True, True]
+    finally:
+        _active_pumps.pop("chat-sp", None)
+
+
+@pytest.mark.asyncio
+async def test_spoken_words_that_wait_behind_the_voice_turn_reach_the_engine(temp_db, monkeypatch):
+    """Words said while the voice conversation's own turn runs wait in its
+    queue, and its drain hands them to the engine as one more spoken turn."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from core.events import chat_writer
+    from core.events.common_events import DONE, CommonEvent, TurnInput
+    from core.events.stream_pump import _active_pumps
+    from storage import database as task_store
+
+    asked: list[tuple[str, dict]] = []
+
+    class FakeLayer:
+        def capabilities_for(self, _sid):
+            return SimpleNamespace(behaviour=SimpleNamespace(rebuilds_history_from_db=True))
+
+        @asynccontextmanager
+        async def session_lock(self, _sid):
+            yield
+
+        async def record_waiting_turns(self, _sid):
+            return None
+
+        async def send_message(self, _sid, text, **kw):
+            asked.append((text, kw))
+            if len(asked) == 1:
+                _active_pumps["chat-sw"].queue_message(TurnInput("said meanwhile", spoken=True))
+            yield CommonEvent(type=DONE, data={})
+
+    async def _no_focus(_bridge):
+        return ""
+
+    task_store.create_chat("chat-sw", "user-admin", "a1")
+    monkeypatch.setattr(duplex_attach, "_focus_for", _no_focus)
+    monkeypatch.setattr(duplex_attach, "_start_forward", lambda *a, **k: None)
+    st = duplex_attach._AttachState(chat_id="chat-sw", session_id="s-sw", layer=FakeLayer())
+    st.context_injected = True
+    try:
+        await duplex_attach._run_new_turn(_bridge(chat_id="chat-sw"), st, 1, "say it", None)
+        await asyncio.wait_for(st.pump._task, timeout=5)
+        await chat_writer.drain("chat-sw", timeout=5)
+        assert len(asked) == 2 and "said meanwhile" in asked[1][0]
+        assert asked[1][1].get("spoken") is True
+    finally:
+        _active_pumps.pop("chat-sw", None)
 
 
 @pytest.mark.asyncio
@@ -1057,7 +1000,7 @@ async def test_a_voice_turn_left_wake_is_stored_for_the_bridge_person(temp_db, m
         await asyncio.wait_for(st.pump._task, timeout=5)
         assert st.pump.wake_person == "user-admin"
         await chat_writer.drain("chat-w", timeout=5)
-        assert task_store.claim_pending_wake_records("chat-w") == [
+        assert bare(task_store.claim_pending_wake_records("chat-w")) == [
             {"prompt": "a delegated result", "person": "user-admin", "role": "admin", "by": ""}]
     finally:
         _active_pumps.pop("chat-w", None)
@@ -1070,6 +1013,7 @@ async def test_a_voice_never_drives_a_chat_locked_on_a_colleagues_computer(temp_
     computer is answered with the lock's sentence, and no turn starts."""
     from services.remote import chat_move
     from storage import database as task_store
+    _a_person("user-bob")
     task_store.create_chat("chat-l", "agent::agent-a", "agent-a", "auto")
     sentence = "This chat is running on Ann's computer."
     monkeypatch.setattr(chat_move, "lock_sentence",
@@ -1085,3 +1029,566 @@ async def test_a_voice_never_drives_a_chat_locked_on_a_colleagues_computer(temp_
     assert any(f.get("type") == "error" and f.get("turn") == 4
                and f.get("data", {}).get("message") == sentence
                for f in bridge.engine_ws.sent if isinstance(f, dict))
+
+
+# --- spoken words are typed words (core/events/chat_steer.py) ---------------
+
+class _VoicePump:
+    """A running turn's pump: the steer's record and the fan-out
+    subscriptions, which a test feeds."""
+
+    source_type = "chat"
+
+    def __init__(self, chat_id: str, session_id: str):
+        self.chat_id, self.session_id = chat_id, session_id
+        self.is_done = False
+        self.stop_and_send = None
+        self.message_queue: list = []
+        self.steers: list = []
+        self.subs: list[asyncio.Queue] = []
+
+    def record_steer(self, qi) -> bool:
+        if self.is_done:
+            return False
+        self.steers.append(qi)
+        return True
+
+    def leaves_steers_unread(self) -> bool:
+        return False
+
+    def attach(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        self.subs.append(q)
+        return q
+
+    def detach(self, q) -> None:
+        if q in self.subs:
+            self.subs.remove(q)
+
+    def say(self, text: str) -> None:
+        for q in self.subs:
+            q.put_nowait({"pump_type": "ws_event", "event": {"type": "text", "content": text}})
+
+
+class _VoiceLayer:
+    """Holds the chat's session; records what reached its steer, which a
+    gate can hold inside the engine's write."""
+
+    def __init__(self, steers: bool):
+        self.steers, self.steered, self.gate = steers, [], None
+        self.on_steer = None    # what else happens as the engine takes the words
+        self.answer = None      # held: the engine has the words, its answer is on its way
+        self.entered = 0        # steers that reached the engine's write
+
+    def owns_session(self, sid):
+        return True
+
+    def capabilities_for(self, _sid):
+        from types import SimpleNamespace
+        return SimpleNamespace(behaviour=SimpleNamespace(
+            supports_steer=self.steers, attach_images_inline=False, rebuilds_history_from_db=False))
+
+    async def steer(self, sid, text):
+        self.entered += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        self.steered.append((sid, text))
+        if self.on_steer is not None:
+            self.on_steer()
+        if self.answer is not None:
+            await self.answer.wait()
+        return True
+
+
+@pytest.fixture
+def voice(temp_db, monkeypatch):
+    """A voice conversation in Ana's own chat whose turn runs (a pump of a
+    typed turn), on a layer that steers unless a test says otherwise."""
+    from types import SimpleNamespace
+
+    from core.events import input_queue
+    from core.events.stream_pump import _active_pumps
+    from storage import database as task_store
+    from storage.agents import agent_store
+    agent_store.create_agent("agent-v", "Voice Desk", default_scope="user", collaborative=True)
+    task_store.upsert_user("user-a", "a@test.com", "Ana", "member")
+    task_store.add_user_agent("user-a", "agent-v", "editor", "test")
+    task_store.create_chat("chat-v", "user-a", "agent-v", "default")
+
+    async def _focus(_bridge):
+        return "[focus: the budget app]"
+    monkeypatch.setattr(duplex_attach, "_focus_for", _focus)
+    bridge = _bridge(chat_id="chat-v", sub="user-a")
+    bridge.engine_ws = FakeWebSocket()
+    layer = _VoiceLayer(steers=True)
+    st = duplex_attach._AttachState(chat_id="chat-v", session_id="s-v", agent="agent-v",
+                                    execution_path="claude-code-cli", layer=layer)
+    st.context_injected = True
+    duplex_attach._states[bridge.duplex_id] = st
+    pump = _VoicePump("chat-v", "s-v")
+    _active_pumps["chat-v"] = pump
+    yield SimpleNamespace(bridge=bridge, st=st, layer=layer, pump=pump)
+    _active_pumps.pop("chat-v", None)
+    input_queue._registry.clear()
+    input_queue._deleting.clear()
+
+
+def _frames(bridge, turn) -> list[dict]:
+    return [f for f in bridge.engine_ws.sent if isinstance(f, dict) and f.get("turn") == turn]
+
+
+async def _until(check, tries: int = 200):
+    for _ in range(tries):
+        if check():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never got there")
+
+
+@pytest.mark.asyncio
+async def test_spoken_words_steer_into_the_running_turn(voice):
+    """Spoken words go into the running turn where typed words would: the
+    engine reads them with the focus line, the row holds the words alone,
+    and the voice speaks the turn from the steer on under their turn id."""
+    from core.events import input_queue
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "and the other one"})
+    assert voice.layer.steered == [("s-v", "[focus: the budget app]\n\nand the other one")]
+    [qi] = voice.pump.steers
+    assert (qi.item.text, qi.item.spoken, qi.author_sub) == ("and the other one", True, "user-a")
+    assert voice.pump.message_queue == [] and input_queue.get("chat-v").items == []
+    assert len(voice.pump.subs) == 1 and voice.st.active_turn == 3
+    voice.pump.say("Sure.")
+    await _until(lambda: _frames(voice.bridge, 3))
+    assert _frames(voice.bridge, 3) == [{"type": "text", "turn": 3, "data": {"content": "Sure."}}]
+
+
+@pytest.mark.asyncio
+async def test_spoken_words_wait_as_typed_words_wait(voice):
+    """Not taken into the turn, spoken words wait in the chat's queue with
+    the speaker as author and the raw words in the table, the service's
+    turn stays open, and the turn that takes them is spoken from the take:
+    its forward is attached as the take happens."""
+    from core.events import input_queue
+    from storage.chat import db_chat_inputs
+    voice.layer.steers = False
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "count the hidden files too"})
+    q = input_queue.get("chat-v")
+    [qi] = q.items
+    assert (qi.author_sub, qi.item.text, qi.item.spoken) == ("user-a", "count the hidden files too", True)
+    assert "[focus: the budget app]" in qi.item.cli_text
+    [row] = db_chat_inputs.list_chat_input_queue("chat-v")
+    assert row["cli_text"] in ("", "count the hidden files too") and row["text"] == "count the hidden files too"
+    assert voice.pump.message_queue == [] and voice.pump.steers == []
+    assert _frames(voice.bridge, 3) == []
+    taken = q.take("user-a")
+    landed = q.accept_job(taken, pump=voice.pump)
+    await asyncio.wrap_future(landed) if hasattr(landed, "add_done_callback") and not asyncio.isfuture(landed) \
+        else await landed
+    assert len(voice.pump.subs) == 1 and voice.st.active_turn == 3
+    voice.pump.say("Done, there are four.")
+    await _until(lambda: _frames(voice.bridge, 3))
+    assert _frames(voice.bridge, 3)[0]["data"]["content"] == "Done, there are four."
+
+
+async def _waiting(voice):
+    from core.events import input_queue
+    voice.layer.steers = False
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "and one more"})
+    q = input_queue.get("chat-v")
+    return q, q.items[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["taken by an ended turn", "returned", "cancelled", "dropped",
+                                 "the chat deleted", "a late steer"])
+async def test_every_end_of_a_waiting_message_ends_the_services_turn(voice, how):
+    """Each way waiting spoken words leave the queue ends the service's open
+    turn, once, with its ``done`` (a return by its reason: the test below);
+    a turn that takes them while it still runs is spoken instead (the test
+    above)."""
+    from core.events import input_queue
+    if how == "a late steer":
+        # The engine takes the words as the turn ends: their row is written late.
+        voice.layer.on_steer = lambda: setattr(voice.pump, "is_done", True)
+        await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "and one more"})
+        await _until(lambda: _frames(voice.bridge, 3))
+    else:
+        q, qi = await _waiting(voice)
+        if how == "taken by an ended turn":
+            voice.pump.is_done = True
+            await q.accept_job(q.take("user-a"), pump=voice.pump)
+        elif how == "returned":
+            input_queue.end_items(q.take("user-a"), input_queue.RETURNED)
+            input_queue.end_items([qi], input_queue.RETURNED)     # never twice
+        elif how == "cancelled":
+            await q.remove(qi)
+        elif how == "dropped":
+            await input_queue.drop_where(author_sub="user-a", chat_id="chat-v")
+        else:
+            input_queue.mark_deleting("chat-v")
+        await _until(lambda: _frames(voice.bridge, 3))
+    await asyncio.sleep(0.05)
+    frames = _frames(voice.bridge, 3)
+    assert len(frames) == 1
+    assert frames[0]["type"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["turn_failed", "stopped", "revoked", "drive_refused", "past_day"])
+async def test_a_return_ends_the_services_turn_by_its_reason(voice, reason):
+    """S3: waiting spoken words that come back end the service's turn with
+    an ``error`` only when a turn that failed was to take them (the service
+    apologises); a Stop, a revocation, a refused drive and a computer back
+    after its day end it with its ``done``."""
+    from core.events import input_queue
+    await _waiting(voice)
+    await input_queue.return_all("chat-v", reason)
+    await _until(lambda: _frames(voice.bridge, 3))
+    await asyncio.sleep(0.05)
+    [frame] = _frames(voice.bridge, 3)
+    assert frame["type"] == ("error" if reason == input_queue.TURN_FAILED else "done")
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_turn_never_runs_on_another_persons_session(voice, monkeypatch):
+    """No turn runs and the chat's idle session acts for someone else: the
+    words never start a turn on it, they wait and go out as the speaker's
+    own turn through the typed send's gates."""
+    from core.events import chat_steer, input_queue
+    from core.events.stream_pump import _active_pumps
+    _active_pumps.pop("chat-v", None)
+    started: list = []
+
+    async def _live(_bridge, _st):
+        return None
+
+    async def _new_turn(*a):
+        started.append(a)
+
+    async def _not_theirs(session_id, chat, hand):
+        return False
+    monkeypatch.setattr(duplex_attach, "_ensure_live_session", _live)
+    monkeypatch.setattr(duplex_attach, "_run_new_turn", _new_turn)
+    monkeypatch.setattr(chat_steer, "serves", _not_theirs)
+    monkeypatch.setattr(input_queue, "arm", lambda cid, **kw: None)
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "what is on today"})
+    assert started == []
+    assert [(qi.author_sub, qi.item.text) for qi in input_queue.get("chat-v").items] == [
+        ("user-a", "what is on today")]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_heard(voice, monkeypatch):
+    """Every sentence the door can answer with reaches the service with its
+    spoken form (``say``, at most the service's 200 characters), never only
+    the written one, which the service would replace with its apology."""
+    from core.events import chat_steer
+    from core.session import turn_holder
+    olga = turn_holder.Holder("user-owner", "Olga")
+    refusals = [
+        chat_steer.Refusal(chat_steer.DELETED, chat_steer.DELETED),
+        chat_steer.Refusal(chat_steer.RUN_NOT_FOUND, chat_steer.SPOKEN_REFUSED),
+        chat_steer.Refusal("This chat is running on Ann's computer.", "This chat is running on Ann's computer."),
+        chat_steer.Refusal(turn_holder.send_refusal(olga, "user-a"), turn_holder.speak_refusal(olga, "user-a")),
+        chat_steer.Refusal(turn_holder.work_warning(olga), turn_holder.work_warning(olga, spoken=True)),
+        chat_steer.Refusal("w", turn_holder.work_refusal(olga, "user-a", "member", spoken=True)),
+        chat_steer.Refusal(chat_steer.FULL_TYPED, chat_steer.FULL_SPOKEN),
+    ]
+    for n, refusal in enumerate(refusals, start=10):
+        async def _door(chat_id, hand, r=refusal):
+            return r
+        monkeypatch.setattr(chat_steer, "door", _door)
+        await duplex_attach.run_utterance(voice.bridge, {"turn": n, "text": "go"})
+        [frame] = _frames(voice.bridge, n)
+        assert frame["type"] == "error" and frame["data"]["say"] == refusal.say
+        assert 0 < len(frame["data"]["say"]) <= 200
+    assert voice.layer.steered == []
+
+
+@pytest.mark.asyncio
+async def test_a_person_who_lost_the_chat_hears_nothing_more(voice, monkeypatch):
+    """S3: removed from the chat while its turn speaks to them, the person
+    hears the refusal once, nothing more of the running turn reaches them,
+    and the conversation closes after the line."""
+    from core.events import chat_steer
+    from ws import duplex as ws_duplex
+    closed: list[str] = []
+
+    async def _close(bridge, reason):
+        closed.append(reason)
+    monkeypatch.setattr(ws_duplex, "close", _close)
+    monkeypatch.setattr(duplex_attach, "_LOST_CHAT_CLOSE_S", 0)
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 3, "text": "read it to me"})
+    sub = voice.pump.subs[0]
+    monkeypatch.setattr(chat_steer, "_may_open", lambda sub, chat: False)
+    await duplex_attach.run_utterance(voice.bridge, {"turn": 4, "text": "and the next one"})
+    [refused] = _frames(voice.bridge, 4)
+    assert refused["data"]["say"] == chat_steer.SPOKEN_REFUSED
+    await _until(lambda: closed)
+    sub.put_nowait({"pump_type": "ws_event", "event": {"type": "text", "content": "secret figures"}})
+    await asyncio.sleep(0.05)
+    assert not [f for f in voice.bridge.engine_ws.sent if isinstance(f, dict) and f.get("type") == "text"]
+    assert closed == ["access_lost"] and len(voice.layer.steered) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_talk_over_on_words_still_handed_over_is_answered_at_once(voice):
+    """M1: a steer held inside the engine's write, new words arrive and are
+    talked over before the ordered hand-over reaches them: their ``done``
+    goes out at once, and their words still reach the agent."""
+    voice.layer.gate = asyncio.Event()
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 3, "text": "second"})
+    await asyncio.sleep(0.05)
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 4, "text": "third"})
+    await duplex_attach.abort_turn(voice.bridge, {"turn": 4})
+    assert _frames(voice.bridge, 4) == [{"type": "done", "turn": 4, "data": {}}]
+    assert voice.layer.steered == []
+    voice.layer.gate.set()
+    await _until(lambda: len(voice.layer.steered) == 2)
+    assert [text.rsplit("\n\n", 1)[-1] for _sid, text in voice.layer.steered] == ["second", "third"]
+    voice.pump.say("Both noted.")
+    await asyncio.sleep(0.05)
+    assert _frames(voice.bridge, 4) == [{"type": "done", "turn": 4, "data": {}}]
+
+
+@pytest.mark.asyncio
+async def test_a_hand_over_never_holds_the_socket(voice):
+    """The socket hands the words to the conversation's task and reads on:
+    while a steer waits on the engine, a talk-over of those very words is
+    answered at once."""
+    import inspect
+    voice.layer.gate = asyncio.Event()
+    handed = ws_duplex._handle_utterance(voice.bridge, {"turn": 3, "text": "second"})
+    assert not inspect.isawaitable(handed)
+    await asyncio.sleep(0.05)
+    await ws_duplex._handle_abort_turn(voice.bridge, {"turn": 3})
+    assert _frames(voice.bridge, 3) == [{"type": "done", "turn": 3, "data": {}}]
+    assert voice.layer.steered == []
+    voice.layer.gate.set()
+    await _until(lambda: voice.layer.steered)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["before the engine has the words", "with the engine's answer on its way"])
+async def test_a_closed_conversation_hands_over_what_it_received(voice, held):
+    """M1: two utterances received and the conversation closed while the
+    first is inside the engine's steer. Both reach the chat as steers with
+    their rows, the second as typed, nothing more is spoken, and the
+    conversation's state goes once the last is handed over."""
+    hold = asyncio.Event()
+    if held.startswith("before"):
+        voice.layer.gate = hold
+    else:
+        voice.layer.answer = hold
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 3, "text": "email John the report"})
+    await _until(lambda: voice.layer.steered if voice.layer.answer is not None else voice.layer.entered)
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 4, "text": "and copy Maria"})
+    await ws_duplex._teardown(voice.bridge, "browser_closed")
+    assert voice.bridge.duplex_id in duplex_attach._states
+    hold.set()
+    await _until(lambda: len(voice.pump.steers) == 2)
+    assert [qi.item.text for qi in voice.pump.steers] == ["email John the report", "and copy Maria"]
+    assert voice.layer.steered[1] == ("s-v", "and copy Maria")
+    await _until(voice.bridge.utterance_task.done)
+    assert voice.bridge.duplex_id not in duplex_attach._states
+    voice.pump.say("Sent.")
+    await asyncio.sleep(0.05)
+    assert _frames(voice.bridge, 3) == [] and _frames(voice.bridge, 4) == []
+
+
+@pytest.mark.asyncio
+async def test_a_closed_conversations_words_wait_as_typed_when_no_turn_runs(voice, monkeypatch):
+    """M1: the turn ends while the closed conversation still hands over.
+    The words start no voice turn: they wait in the chat's queue as a typed
+    message, for the chat's next turn."""
+    from core.events import input_queue
+    started: list = []
+    armed: list = []
+
+    async def _new_turn(*a):
+        started.append(a)
+    monkeypatch.setattr(duplex_attach, "_run_new_turn", _new_turn)
+    monkeypatch.setattr(input_queue, "arm", lambda cid, **kw: armed.append(cid))
+    voice.layer.gate = asyncio.Event()
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 3, "text": "email John the report"})
+    await _until(lambda: voice.layer.entered)
+    duplex_attach.receive_utterance(voice.bridge, {"turn": 4, "text": "and copy Maria"})
+    await ws_duplex._teardown(voice.bridge, "browser_closed")
+    voice.pump.is_done = True
+    voice.layer.gate.set()
+    await _until(voice.bridge.utterance_task.done)
+    assert started == [] and armed == ["chat-v"]
+    [qi] = input_queue.get("chat-v").items
+    assert (qi.author_sub, qi.item.text, qi.item.cli_text, qi.item.spoken) == (
+        "user-a", "and copy Maria", "and copy Maria", False)
+    assert _frames(voice.bridge, 3) == [] and _frames(voice.bridge, 4) == []
+
+
+# --- a conversation ends with the sign-in it was started from ---------------------
+
+def _signed_in_person(sub: str = "user-voice") -> None:
+    from storage import database as task_store
+    from storage.pg import get_conn
+    task_store.upsert_user(sub, f"{sub}@test.com", sub, "member")
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET created_at='2020-01-01T00:00:00+00:00' WHERE sub=%s", (sub,))
+        conn.commit()
+
+
+def _talking(sign_in: str, *, sub: str = "user-voice", duplex_id: str = "dx-1"):
+    import time
+    bridge = _bridge(duplex_id=duplex_id, sub=sub, sign_in=sign_in,
+                     sign_in_iat=int(time.time()) - 60, token_iat=int(time.time()) - 30)
+    ws_duplex._active[duplex_id] = bridge
+    return bridge
+
+
+def _ends(event: str, sub: str = "user-voice") -> None:
+    from api.auth import sign_ins
+    if event == "a sign-out of that device":
+        asyncio.run(sign_ins.end_sign_in(sub, "the phone"))
+    elif event == "everywhere else":
+        asyncio.run(sign_ins.end_other_sign_ins(sub, "the laptop"))
+    else:
+        asyncio.run(sign_ins.end_every_sign_in(sub, sub, "signed_out"))
+
+
+@pytest.mark.parametrize("event", ["a sign-out of that device", "everywhere else", "the admin's act"])
+def test_a_voice_conversation_ends_with_its_sign_in(temp_db, event):
+    from auth import session_revocation
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    phone = _talking("the phone")
+    laptop = _talking("the laptop", duplex_id="dx-2")
+    _ends(event)
+    assert phone.closed
+    assert {"type": "end", "reason": "signed_out"} in phone.browser_ws.sent
+    # The kept sign-in's conversation goes on but for the admin's act.
+    assert laptop.closed is (event == "the admin's act")
+    session_revocation.reset_for_tests()
+
+
+def test_a_voice_token_without_a_sign_in_follows_the_epoch(temp_db):
+    from auth import session_revocation
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    no_sign_in = _talking("")
+    _ends("everywhere else")
+    assert not no_sign_in.closed
+    _ends("the admin's act")
+    assert no_sign_in.closed
+    session_revocation.reset_for_tests()
+
+
+def test_a_token_from_an_ended_sign_in_opens_no_conversation(temp_db, monkeypatch):
+    import time
+
+    from api.auth import sign_ins
+    from auth import session_revocation
+    from services.media import audio_service, ws_audio_token
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    monkeypatch.setattr(audio_service, "duplex_capability", lambda: {"available": False})
+
+    def _opened(sign_in: str) -> FakeWebSocket:
+        token = ws_audio_token.create_duplex_token(
+            "user-voice", chat_id="chat-1", max_seconds=60, sign_in=sign_in,
+            sign_in_iat=int(time.time()) - 60)["ws_token"]
+        ws = FakeWebSocket()
+        ws.push_json({"type": "init", "token": token})
+        asyncio.run(ws_duplex.ws_duplex_handler(ws))
+        return ws
+    ended = _opened("the phone")
+    asyncio.run(sign_ins.end_sign_in("user-voice", "the phone"))
+    ended = _opened("the phone")
+    assert ended.closed_code == 4401
+    # A token of a sign-in that holds gets past the check (to the engine's own answer).
+    assert _opened("the laptop").closed_code == 4503
+    session_revocation.reset_for_tests()
+
+
+def test_a_conversation_waiting_for_its_engine_ends_with_its_sign_in(temp_db):
+    import time
+
+    from auth import session_revocation
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    waiting = _bridge(duplex_id="dx-w", sub="user-voice", sign_in="the phone",
+                      sign_in_iat=int(time.time()) - 60, token_iat=int(time.time()) - 30)
+    ws_duplex._pending["dx-w"] = waiting
+    _ends("a sign-out of that device")
+    assert waiting.closed
+    assert "dx-w" not in ws_duplex._pending
+    session_revocation.reset_for_tests()
+
+
+def _opened_with(sign_in: str, *, sub: str = "user-voice", before=None) -> FakeWebSocket:
+    import time
+
+    from services.media import ws_audio_token
+    token = ws_audio_token.create_duplex_token(
+        sub, chat_id="chat-1", max_seconds=60, sign_in=sign_in,
+        sign_in_iat=int(time.time()) - 60)["ws_token"]
+    if before is not None:
+        before()
+    ws = FakeWebSocket()
+    ws.push_json({"type": "init", "token": token})
+    asyncio.run(ws_duplex.ws_duplex_handler(ws))
+    return ws
+
+
+def test_a_token_of_no_sign_in_from_before_an_admins_act_opens_no_conversation(temp_db, monkeypatch):
+    import time
+
+    from api.auth import sign_ins
+    from auth import session_revocation
+    from services.media import audio_service
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    monkeypatch.setattr(audio_service, "duplex_capability", lambda: {"available": False})
+
+    def _admins_act():
+        time.sleep(1.1)
+        asyncio.run(sign_ins.end_every_sign_in("user-voice", "user-voice", "signed_out"))
+    assert _opened_with("", before=_admins_act).closed_code == 4401
+    # One minted after the act gets past the check (to the engine's own answer).
+    assert _opened_with("").closed_code == 4503
+    session_revocation.reset_for_tests()
+
+
+def test_a_deleted_persons_token_opens_no_conversation(temp_db, monkeypatch):
+    from services.media import audio_service
+    from storage.pg import get_conn
+    _signed_in_person()
+    monkeypatch.setattr(audio_service, "duplex_capability", lambda: {"available": False})
+
+    def _deleted():
+        with get_conn() as conn:
+            conn.execute("DELETE FROM users WHERE sub=%s", ("user-voice",))
+            conn.commit()
+    assert _opened_with("the phone", before=_deleted).closed_code == 4401
+
+
+def test_a_sign_out_while_the_conversation_starts_ends_it(temp_db, monkeypatch):
+    import time
+
+    from auth import session_revocation
+    from services.media import audio_service, duplex_service
+    from services.phone import phone_config
+    session_revocation.reset_for_tests()
+    _signed_in_person()
+    asked: list = []
+
+    def _signed_out_meanwhile():
+        # The sign-out lands after the token's check and before the
+        # conversation is registered.
+        session_revocation.revoke({"jti": "the phone", "exp": int(time.time()) + 3600}, lifetime_s=3600)
+        return {"available": True}
+    monkeypatch.setattr(audio_service, "duplex_capability", _signed_out_meanwhile)
+    monkeypatch.setattr(duplex_service, "chat_access_denied_reason", lambda *_a: None)
+    monkeypatch.setattr(phone_config, "pick_duplex_client", lambda: asked.append(1))
+    ws = _opened_with("the phone")
+    assert {"type": "end", "reason": "signed_out"} in ws.sent
+    assert asked == []
+    assert not ws_duplex._pending and not ws_duplex._active
+    session_revocation.reset_for_tests()

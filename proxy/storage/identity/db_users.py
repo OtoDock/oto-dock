@@ -7,7 +7,7 @@ synchronous (called via ``asyncio.to_thread`` from async code).
 
 import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 from auth import roles
@@ -76,10 +76,11 @@ def usernames_on_disk() -> frozenset[str]:
 
 
 def upsert_user(sub: str, email: str, name: str, role: str,
-                display_name: str = "") -> str | None:
+                display_name: str = "", *, keep_role: bool = False) -> str | None:
     """Create or refresh a user row; returns the platform role it had
     before (None for a new user), so a login that lowers it can run the
-    offboarding hook."""
+    offboarding hook. ``keep_role``: ``role`` is written only when the row
+    is made; a row that exists at the write keeps its own."""
     # The slug dedup in _make_username_slug is SELECT-then-INSERT — under two
     # concurrent first-logins with the same display name both can see a slug
     # as free. The uq_users_username partial unique index is the arbiter; the
@@ -90,15 +91,21 @@ def upsert_user(sub: str, email: str, name: str, role: str,
     taken = frozenset() if get_username_by_sub(sub) else usernames_on_disk()
     for _attempt in range(2):
         try:
-            return _upsert_user_once(sub, email, name, role, display_name, taken)
+            return _upsert_user_once(sub, email, name, role, display_name, taken, keep_role)
         except Exception as exc:
+            _email_in_use(exc, email)
             if "uq_users_username" not in str(exc):
                 raise
-    return _upsert_user_once(sub, email, name, role, display_name, taken)
+    try:
+        return _upsert_user_once(sub, email, name, role, display_name, taken, keep_role)
+    except Exception as exc:
+        _email_in_use(exc, email)
+        raise
 
 
 def _upsert_user_once(sub: str, email: str, name: str, role: str,
-                      display_name: str = "", taken: frozenset[str] = frozenset()) -> str | None:
+                      display_name: str = "", taken: frozenset[str] = frozenset(),
+                      keep_role: bool = False) -> str | None:
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         existing = conn.execute(
@@ -114,11 +121,12 @@ def _upsert_user_once(sub: str, email: str, name: str, role: str,
         # Generate username slug on first login
         if not username:
             username = _make_username_slug(name, conn, taken)
+        role_set = "" if keep_role else " role=EXCLUDED.role,"
         conn.execute(
             """INSERT INTO users
                (sub, email, name, role, created_at, last_login, default_agent, username, display_name)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (sub) DO UPDATE SET email=EXCLUDED.email, name=EXCLUDED.name, role=EXCLUDED.role,
+               ON CONFLICT (sub) DO UPDATE SET email=EXCLUDED.email, name=EXCLUDED.name,""" + role_set + """
                    last_login=EXCLUDED.last_login, default_agent=EXCLUDED.default_agent,
                    username=EXCLUDED.username, display_name=EXCLUDED.display_name""",
             (sub, email, name, role, created, now, default_agent, username, final_display),
@@ -357,7 +365,7 @@ def _cascade_remove_user_scope_items(conn, sub: str, agent: str | None) -> None:
         (agent, agent, sub),
     )
     # An app the person accepted into the agent returns to their "Shared
-    # with you" section to place elsewhere (SHARING.md); the read-time
+    # with you" section to place elsewhere; the read-time
     # membership join already hides the placement, this keeps the row true.
     if agent is not None:
         from storage.sharing import share_store
@@ -450,10 +458,10 @@ def delete_user(sub: str) -> bool:
     their user-scope tasks, triggers and notifications (no foreign key to
     ``users``) go in the same transaction on every agent (a platform admin
     holds them on agents without a row), so none fires for a person who no
-    longer exists; so do their waiting chat messages (``chat_input_queue``).
-    Their username retires with them (``retired_usernames``):
-    never minted again, and the offboarding archive finds their trees by
-    it. A name retired once before (an older dump restored, the person
+    longer exists; so do their waiting chat messages (``chat_input_queue``)
+    and their tool jobs (``tool_jobs``). Their username retires with them
+    (``retired_usernames``): never minted again, and the offboarding archive
+    finds their trees by it. A name retired once before (an older dump restored, the person
     deleted again) is stamped afresh."""
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
@@ -462,13 +470,16 @@ def delete_user(sub: str) -> bool:
             _cascade_remove_user_scope_items(conn, sub, agent)
         _cascade_remove_user_scope_items(conn, sub, None)
         # The apps they placed in agents and departments stay with the
-        # team (SHARING.md): the shares pass to the install owner before
+        # team: the shares pass to the install owner before
         # the row cascades the rest.
         from storage.sharing import share_store
         share_store.hand_over_team_shares(conn, sub)
         # Their waiting messages: nobody could send them as a person who no
         # longer exists (the offboarding clears the chips).
         conn.execute("DELETE FROM chat_input_queue WHERE author_sub=%s", (sub,))
+        # Their tool jobs and presses hold their words and results.
+        from storage.mcp import tool_job_store
+        tool_job_store.remove_for_person(sub, conn=conn)
         if row and row["username"]:
             conn.execute(
                 """INSERT INTO retired_usernames (username, sub, retired_at, archived_at)
@@ -491,6 +502,28 @@ def remove_user_scope_items(sub: str, agents: list[str] | None) -> None:
         for agent in ([None] if agents is None else agents):
             _cascade_remove_user_scope_items(conn, sub, agent)
         conn.commit()
+
+
+def user_scope_holders() -> dict[str, list[str]]:
+    """Every person holding a user-scope task or trigger they created or a
+    user-scope notification aimed at them (what ``remove_user_scope_items``
+    removes), with the ids of their user-scope tasks (the boot reconcile's
+    work list of deleted people's own rows)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT created_by AS sub, id AS task_id FROM dynamic_tasks
+               WHERE scope='user' AND created_by <> ''
+               UNION SELECT created_by, NULL FROM triggers
+               WHERE scope='user' AND created_by <> ''
+               UNION SELECT target, NULL FROM notifications
+               WHERE scope='user' AND target <> ''""",
+        ).fetchall()
+    held: dict[str, list[str]] = {}
+    for r in rows:
+        ids = held.setdefault(r["sub"], [])
+        if r["task_id"]:
+            ids.append(r["task_id"])
+    return held
 
 
 def list_retired_usernames(*, unarchived_only: bool = False) -> list[dict]:
@@ -580,23 +613,73 @@ def maybe_autoset_default_agent(sub: str) -> None:
 # --- Local Auth User Functions ---
 
 
+class EmailInUse(ValueError):
+    """Another account already uses this email (any case)."""
+
+
+def _email_in_use(exc: Exception, email: str) -> None:
+    """A write that met the one-account-per-email index (``uq_users_email``)
+    raises what the check before it would have raised."""
+    if "uq_users_email" in str(exc):
+        raise EmailInUse(f"Email already in use: {email}") from exc
+
+
 def email_taken_by_other(email: str, sub: str) -> bool:
     """Whether another account than ``sub`` already uses ``email`` (any
-    case)."""
+    case; an empty email names none)."""
     with get_conn() as conn:
         return conn.execute(
-            "SELECT 1 FROM users WHERE LOWER(email) = LOWER(%s) AND sub <> %s LIMIT 1",
+            "SELECT 1 FROM users WHERE LOWER(email) = LOWER(%s) AND email <> '' "
+            "AND sub <> %s LIMIT 1",
             (email, sub),
         ).fetchone() is not None
 
 
-def get_user_by_email(email: str) -> dict | None:
-    """Look up user by email (for local login)."""
+def shared_emails() -> list[str]:
+    """Every email that more than one account uses, lowered and sorted."""
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE LOWER(email) = LOWER(%s)", (email,)
-        ).fetchone()
-        return dict(row) if row else None
+        rows = conn.execute(
+            "SELECT LOWER(email) AS email FROM users WHERE email <> '' "
+            "GROUP BY LOWER(email) HAVING COUNT(*) > 1 ORDER BY 1"
+        ).fetchall()
+    return [r["email"] for r in rows]
+
+
+def users_with_email(email: str, *, password_accounts: bool = False) -> list[dict]:
+    """Every account with this email, in any case (an empty email names
+    none). Two accounts may share one where an older release made them
+    (``schema._email_index``): a caller that must name one account tells
+    them apart.
+    ``password_accounts``: only accounts that sign in with a password."""
+    sql = "SELECT * FROM users WHERE LOWER(email) = LOWER(%s) AND email <> ''"
+    if password_accounts:
+        sql += " AND auth_provider LIKE 'local%%' AND COALESCE(password_hash, '') <> ''"
+    with get_conn() as conn:
+        rows = conn.execute(sql + " ORDER BY sub", (email,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def users_with_username(username: str) -> list[dict]:
+    """Every account with this username (an empty one names none). Two may
+    share one where the unique index was skipped for duplicate slugs: a
+    caller that must name one account tells them apart."""
+    if not username:
+        return []
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM users WHERE username = %s ORDER BY sub",
+                            (username,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_user_by_email(email: str) -> dict | None:
+    """The one account with this email, in any case: None for none, and
+    for two or more (``users_with_email`` tells them apart)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM users WHERE LOWER(email) = LOWER(%s) AND email <> '' LIMIT 2",
+            (email,),
+        ).fetchall()
+    return dict(rows[0]) if len(rows) == 1 else None
 
 
 def create_local_user(
@@ -612,10 +695,10 @@ def create_local_user(
     with get_conn() as conn:
         # Check email uniqueness
         existing = conn.execute(
-            "SELECT sub FROM users WHERE LOWER(email) = LOWER(%s)", (email,)
+            "SELECT sub FROM users WHERE LOWER(email) = LOWER(%s) AND email <> ''", (email,)
         ).fetchone()
         if existing:
-            raise ValueError(f"Email already in use: {email}")
+            raise EmailInUse(f"Email already in use: {email}")
         try:
             sub = _insert_local_user(conn, email, name, display_name, role, password_hash,
                                      is_owner=is_owner,
@@ -623,6 +706,7 @@ def create_local_user(
             conn.commit()
         except Exception as e:
             conn.rollback()
+            _email_in_use(e, email)
             # The single-owner partial unique index (uq_users_single_owner) fired
             # — a second fresh-install setup raced this one. Surface as a clean
             # ValueError so the caller returns 409, not an opaque 500.
@@ -632,9 +716,13 @@ def create_local_user(
         return sub
 
 
-def create_first_owner(email: str, display_name: str, password_hash: str) -> str | None:
-    """Create the setup's owner admin, only while no user exists: the
-    owner's sub, or None when a user exists already.
+def create_first_owner(email: str, display_name: str, password_hash: str | None, *,
+                       sub: str | None = None, auth_provider: str = "local",
+                       name: str = "") -> str | None:
+    """Create the first owner admin, only while no user exists: the
+    owner's sub, or None when a user exists already. The setup's owner has
+    a password; a hosted install's owner arrives by single sign-on, with the
+    account service's ``sub`` and provider and no password.
 
     The count and the insert are one transaction under a table lock that
     conflicts with every insert into ``users`` (and with itself): a second
@@ -649,19 +737,21 @@ def create_first_owner(email: str, display_name: str, password_hash: str) -> str
         if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] > 0:
             conn.rollback()
             return None
-        sub = _insert_local_user(conn, email, display_name, display_name, "admin", password_hash,
-                                 is_owner=True, must_change_password=False, taken=taken)
+        sub = _insert_local_user(conn, email, name or display_name, display_name, "admin", password_hash,
+                                 is_owner=True, must_change_password=False, taken=taken, sub=sub,
+                                 auth_provider=auth_provider)
         conn.commit()
         return sub
 
 
 def _insert_local_user(conn, email: str, name: str, display_name: str, role: str,
-                       password_hash: str, *, is_owner: bool, must_change_password: bool,
-                       taken: frozenset[str]) -> str:
-    """Insert one local account on ``conn`` (the caller commits); returns
-    the generated sub."""
+                       password_hash: str | None, *, is_owner: bool, must_change_password: bool,
+                       taken: frozenset[str], sub: str | None = None,
+                       auth_provider: str = "local") -> str:
+    """Insert one account on ``conn`` (the caller commits); returns its sub,
+    a new ``local:`` one unless the account service named it."""
     import uuid
-    sub = f"local:{uuid.uuid4()}"
+    sub = sub or f"local:{uuid.uuid4()}"
     now = datetime.now(timezone.utc).isoformat()
     username = _make_username_slug(name or display_name or email.split("@")[0], conn, taken)
     conn.execute(
@@ -673,7 +763,7 @@ def _insert_local_user(conn, email: str, name: str, display_name: str, role: str
         # The first admin is signed in by the setup that creates it; an
         # account an admin adds has never signed in ("").
         (sub, email, name or display_name, role, now, now if is_owner else "", "",
-         username, display_name, password_hash, "local",
+         username, display_name, password_hash, auth_provider,
          is_owner, must_change_password, now),
     )
     return sub
@@ -712,15 +802,17 @@ def is_default_agents_assigned(sub: str) -> bool:
 
 
 def set_user_password(sub: str, password_hash: str) -> None:
-    """Update password hash, clear must_change_password flag. The change
-    ends the person's every sign-in and agent session token minted before
-    it: the password timeline and the token epoch move together."""
+    """Update password hash, clear must_change_password flag, and move the
+    password timeline, which makes an emailed reset link single use and
+    voids the other browsers' trusted-device marks. It ends no sign-in, no
+    session's pass and no API key: the form that changes a password asks
+    whether to sign the other devices out."""
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         conn.execute(
             "UPDATE users SET password_hash=%s, must_change_password=FALSE, "
-            "password_changed_at=%s, token_epoch_at=%s WHERE sub=%s",
-            (password_hash, now, now, sub),
+            "password_changed_at=%s WHERE sub=%s",
+            (password_hash, now, sub),
         )
         conn.commit()
 
@@ -738,14 +830,18 @@ def claim_totp_step(sub: str, step: int) -> bool:
         return cur.rowcount == 1
 
 
-def bump_token_epoch(sub: str) -> str:
+def bump_token_epoch(sub: str, *, conn=None) -> str:
     """Move the person's token epoch to now (an admin's "sign out
     everywhere"): every session cookie and agent session token minted
-    before it is refused from then on. Returns the stamp."""
+    before it is refused from then on. On ``conn`` the caller commits.
+    Returns the stamp."""
     now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
+    if conn is not None:
         conn.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (now, sub))
-        conn.commit()
+        return now
+    with get_conn() as own:
+        own.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (now, sub))
+        own.commit()
     return now
 
 
@@ -753,13 +849,18 @@ def update_user_email(sub: str, email: str) -> None:
     with get_conn() as conn:
         # Check uniqueness
         existing = conn.execute(
-            "SELECT sub FROM users WHERE LOWER(email) = LOWER(%s) AND sub!=%s",
+            "SELECT sub FROM users WHERE LOWER(email) = LOWER(%s) AND email <> '' AND sub!=%s",
             (email, sub),
         ).fetchone()
         if existing:
-            raise ValueError(f"Email already in use: {email}")
-        conn.execute("UPDATE users SET email=%s WHERE sub=%s", (email, sub))
-        conn.commit()
+            raise EmailInUse(f"Email already in use: {email}")
+        try:
+            conn.execute("UPDATE users SET email=%s WHERE sub=%s", (email, sub))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            _email_in_use(e, email)
+            raise
 
 
 def update_user_auth_fields(sub: str, **kwargs) -> None:
@@ -794,14 +895,19 @@ def clear_failed_logins(sub: str) -> None:
         conn.commit()
 
 
-def record_failed_login(sub: str) -> None:
-    """Atomically increment failed_login_attempts."""
-    now = datetime.now(timezone.utc).isoformat()
+def record_failed_login(sub: str, *, forget_s: float) -> None:
+    """Atomically count one failure; a count whose last failure is older than
+    ``forget_s`` starts again at one (the slow-down's one rule for
+    forgetting, ``rate_limiter.TARPIT_FORGET_S``)."""
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=forget_s)).isoformat()
     with get_conn() as conn:
         conn.execute(
-            "UPDATE users SET failed_login_attempts = failed_login_attempts + 1, "
-            "last_failed_login=%s WHERE sub=%s",
-            (now, sub),
+            "UPDATE users SET failed_login_attempts = CASE "
+            "WHEN last_failed_login IS NULL OR last_failed_login = '' THEN 1 "
+            "WHEN last_failed_login::timestamptz < %s::timestamptz THEN 1 "
+            "ELSE failed_login_attempts + 1 END, last_failed_login=%s WHERE sub=%s",
+            (cutoff, now.isoformat(), sub),
         )
         conn.commit()
 

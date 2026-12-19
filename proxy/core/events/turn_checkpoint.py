@@ -79,7 +79,9 @@ Twins = dict[int, tuple[dict, dict]]
 
 @dataclass(eq=False)
 class RowRef:
-    """The row a checkpoint wrote for the checklist block."""
+    """The row a save wrote for a block that still changes: the checklist
+    (a checkpoint's), a held document preview (any save before the turn's
+    flush)."""
     #: The row's id, set by the checkpoint's job on the chat's lane (a
     #: rewrite job queued after it reads it there); 0 when the row was refused.
     id: int = 0
@@ -89,11 +91,9 @@ class RowRef:
 class Stops:
     """What the pump knows about the blocks that may still change: a plan
     review's prompt pending (or just answered), the foreground subagents
-    whose spawn is done (its report came, or its tool or its run ended), the
-    held previews (identity -> block)."""
+    whose spawn is done (its report came, or its tool or its run ended)."""
     review_pending: Callable[[str], bool]
     spawns_done: frozenset[str] | set[str]
-    held: dict[str, dict]
 
 
 def rowed(block: dict) -> bool:
@@ -106,8 +106,8 @@ def rowed(block: dict) -> bool:
 def unsettled(block: dict, stops: Stops) -> bool:
     """A block the turn may still change or remove in a way no row rewrite
     follows: a plan review whose answer is pending, a saved placeholder its
-    artifact evicts, a foreground subagent whose report may still attach, a
-    held preview a later push replaces."""
+    artifact evicts, a foreground subagent whose report may still attach. A
+    held preview is settled: a later push rewrites its row."""
     kind = block.get("type")
     if kind == wire.PLAN_REVIEW:
         return "action" not in block and stops.review_pending(str(block.get("request_id") or ""))
@@ -115,12 +115,7 @@ def unsettled(block: dict, stops: Stops) -> bool:
         return (not block.get("run_in_background") and _REPORT not in block
                 and block.get("tool_use_id") not in stops.spawns_done)
     artifact = artifact_events.kind_of(kind)
-    if artifact is None or not artifact.saved:
-        return False
-    if artifact.placeholder:
-        return True
-    return bool(artifact.deferred and artifact.identity
-                and stops.held.get(block.get(artifact.identity) or "") is block)
+    return bool(artifact is not None and artifact.saved and artifact.placeholder)
 
 
 def live_of(block: dict, twins: Twins) -> dict:
@@ -180,7 +175,7 @@ def due_upto(pump: ChatStreamPump, *, suppressed: bool) -> int:
     if (last is None or asyncio.get_running_loop().time() - last < CHECKPOINT_S
             or (running is not None and not running.done())):
         return 0
-    stops = Stops(functools.partial(review_pending, pump), pump._spawns_done, pump._pending_previews)
+    stops = Stops(functools.partial(review_pending, pump), pump._spawns_done)
     return settled_prefix(pump._turn_blocks, pump._active_tools.values(), pump._live_twins, stops)
 
 
@@ -194,15 +189,12 @@ def trim_list(live_list: list[dict], kept: Iterable[dict], open_tools: Iterable[
     return [b for b in live_list if id(b) not in keep]
 
 
-def todo_ref(saved: list[dict], todo_block: dict | None) -> tuple[int, RowRef] | None:
-    """The checklist block's row among a checkpoint's rows: its index, a
-    reference to fill."""
-    if todo_block is None:
-        return None
-    for i, block in enumerate(b for b in saved if rowed(b)):
-        if block is todo_block:
-            return i, RowRef()
-    return None
+def row_refs(saved: list[dict], wanted: list[dict]) -> list[tuple[int, RowRef, dict]]:
+    """Each of ``wanted`` among a save's rows: its index, a reference to
+    fill, the block."""
+    want = {id(b) for b in wanted}
+    return [(i, RowRef(), block) for i, block in enumerate(b for b in saved if rowed(b))
+            if id(block) in want]
 
 
 def rewrite_row(chat_id: str, ref: RowRef, event_data: str) -> None:

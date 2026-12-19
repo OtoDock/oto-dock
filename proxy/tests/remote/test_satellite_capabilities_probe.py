@@ -142,7 +142,7 @@ class TestTheTableGatesTheProbes:
     def test_macos_never_reads_xdg_user_dirs(self, tmp_path, monkeypatch):
         """A ``~/.config/user-dirs.dirs`` on a Mac (a dotfiles repo, a cross-
         platform tool) must not turn the Finder layout into XDG folders — the
-        read is the LINUX row's fact alone (core-seams phase 10, audit B4)."""
+        read is the LINUX row's fact alone."""
         home = tmp_path / "Users" / "dave"
         (home / ".config").mkdir(parents=True)
         (home / ".config" / "user-dirs.dirs").write_text('XDG_VIDEOS_DIR="$HOME/Vids"\n')

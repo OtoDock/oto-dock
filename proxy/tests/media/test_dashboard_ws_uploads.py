@@ -14,10 +14,27 @@ prompt's sandbox-virtual paths (the agent-relative path with a leading `/`).
 
 import asyncio
 import base64 as _b64
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from core.events import input_queue
+from storage import database as task_store
+from tests.fixtures.ws_dashboard_harness import (
+    ANY,
+    FakeExecutionLayer,
+    dashboard_connection,
+    drain_startup,
+    make_test_agent,
+    run_ws_scenario,
+    session_cookie,
+    set_username,
+    stub_dashboard_seams,
+    warm_new_chat,
+)
+from tests.session import test_ws_dashboard_resume_controls as controls
 
 # 1×1 transparent PNG (smallest valid image we can decode round-trip)
 _TINY_PNG_B64 = (
@@ -629,6 +646,334 @@ def test_a_resolved_agent_root_is_compared_with_a_resolved_path(agents_root):
     assert got == [{"path": doc, "name": "n.md"}]
 
 
+def test_an_attached_path_past_the_longest_a_disk_holds_is_left_out_unresolved(agents_root, monkeypatch):
+    """A file attached in chat whose path is past ``PATH_MAX_CHARS`` is left
+    out before the worker thread resolves it, as a path out of scope is."""
+    import pathlib
+
+    from services.infra.path_confinement import PATH_MAX_CHARS
+    from ws.dashboard_chat_support import _scoped_files
+    doc = _saved_photo(agents_root, _SCOPE + "uploads/files/n.md", data=b"n")
+    long = _SCOPE + "a/" * (PATH_MAX_CHARS // 2) + "n.md"
+    seen: list[int] = []
+    real = pathlib.Path.resolve
+
+    def spy(self, *a, **kw):
+        seen.append(len(str(self)))
+        return real(self, *a, **kw)
+    monkeypatch.setattr(pathlib.Path, "resolve", spy)
+    got = _scoped_files(agents_root / _AGENT, _SCOPE, [{"path": long, "name": "n.md"}, {"path": doc, "name": "n.md"}])
+    assert got == [{"path": doc, "name": "n.md"}]
+    assert max(seen) < PATH_MAX_CHARS, max(seen)
+
+
+def _probe(monkeypatch, facts: dict) -> list[str]:
+    """The media probe's marks per file name (``sound_facts``): the file's
+    own size with the length and picture given, or None; asserted off the
+    loop. Returns the names it was asked about."""
+    from services.media import media_pipeline
+    asked: list[str] = []
+
+    def sound_facts(path: str):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"the probe ran on the event loop: {path}")
+        asked.append(Path(path).name)
+        answer = facts.get(Path(path).name)
+        return None if answer is None else {"bytes": Path(path).stat().st_size, **answer}
+    monkeypatch.setattr(media_pipeline, "sound_facts", sound_facts)
+    return asked
+
+
+def test_a_recording_carries_its_own_facts_and_the_path_line_stays(agents_root, monkeypatch):
+    """Each recording (a sound by its extension, or a WebM) is marked with its
+    size, its length and whether it holds a picture stream, read in the
+    check's worker thread; any other file, and a folder, is not probed. The
+    path line is the same for every engine."""
+    asked = _probe(monkeypatch, {
+        "note.mp3": {"seconds": 42.5, "video": False},
+        "screen.webm": {"seconds": 30.0, "video": True},
+        "voice.opus": {"seconds": 12.0, "video": False},
+    })
+    mp3 = _saved_photo(agents_root, _SCOPE + "uploads/files/note.mp3", data=b"m" * 10)
+    webm = _saved_photo(agents_root, _SCOPE + "uploads/files/screen.webm", data=b"w" * 20)
+    opus = _saved_photo(agents_root, _SCOPE + "uploads/files/voice.opus", data=b"o" * 30)
+    doc = _saved_photo(agents_root, _SCOPE + "uploads/files/notes.txt", data=b"hi")
+    folder = _SCOPE + "uploads/files/takes"
+    _saved_photo(agents_root, folder + "/take.wav", data=b"t")
+    cli, _a, _m, got = asyncio.run(_attach([], [
+        {"path": mp3, "name": "note.mp3"}, {"path": webm, "name": "screen.webm"},
+        {"path": opus, "name": "voice.opus"}, {"path": doc, "name": "notes.txt"},
+        {"path": folder, "name": "takes"},
+    ]))
+    assert got == [
+        {"path": mp3, "name": "note.mp3", "sound": {"bytes": 10, "seconds": 42.5, "video": False}},
+        {"path": webm, "name": "screen.webm", "sound": {"bytes": 20, "seconds": 30.0, "video": True}},
+        {"path": opus, "name": "voice.opus", "sound": {"bytes": 30, "seconds": 12.0, "video": False}},
+        {"path": doc, "name": "notes.txt"},
+        {"path": folder, "name": "takes", "folder": True},
+    ]
+    assert asked == ["note.mp3", "screen.webm", "voice.opus"]
+    assert cli == ("look\n\nThe user has attached 5 file(s):\n"
+                   f"- /{mp3} (MP3 audio)\n- /{webm} (WebM video)\n- /{opus} (Opus audio)\n"
+                   f"- /{doc} (Text file)\n- /{folder}/ (Folder)\n"
+                   "\nRead the file(s) using the Read tool to see their contents.\n"
+                   "List a folder's contents first, then read what the task needs.\n")
+
+
+def test_a_recording_with_no_marks_still_goes_as_a_file(agents_root, monkeypatch):
+    """A recording the probe gives no marks (its size cannot be read) is
+    listed with its path line and no marks: it goes as a file. What the
+    probe reads of a recording it can open: ``test_media_pipeline``."""
+    _probe(monkeypatch, {"gone.m4a": None})
+    rel = _saved_photo(agents_root, _SCOPE + "uploads/files/gone.m4a", data=b"x" * 4)
+    cli, _a, _m, got = asyncio.run(_attach([], [{"path": rel, "name": "gone.m4a"}]))
+    assert got == [{"path": rel, "name": "gone.m4a"}]
+    assert f"- /{rel} " in cli
+
+
+def test_the_facts_a_client_sends_are_never_taken(agents_root, monkeypatch):
+    """A recording's facts are the server's own reading, whatever the frame
+    says (a composer hands a cancelled message's files back with them)."""
+    _probe(monkeypatch, {"note.mp3": {"seconds": None, "video": False}})
+    mp3 = _saved_photo(agents_root, _SCOPE + "uploads/files/note.mp3", data=b"m" * 7)
+    _cli, _a, _m, got = asyncio.run(_attach([], [{
+        "path": mp3, "name": "note.mp3", "sound": {"bytes": 1, "seconds": 5.0, "video": False}}]))
+    assert got == [{"path": mp3, "name": "note.mp3",
+                    "sound": {"bytes": 7, "seconds": None, "video": False}}]
+
+
+# ---------------------------------------------------------------------------
+# A recording's marks on the roads a message takes to the engine's send.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_first_message_kicked_with_no_session_hands_on_its_recording(temp_db, monkeypatch):
+    """The first message of a new chat runs headless from its kick before its
+    session is known (the close's rescue): its recording is marked by its own
+    facts and goes to the turn's send beside its path line, where the engine
+    decides on the session it finds."""
+    import uuid
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import config
+    from services.media import media_pipeline
+    from ws.dashboard import DashboardConnection
+    slug = make_test_agent()
+    cid = str(uuid.uuid4())
+    task_store.create_chat(cid, "user-admin", slug, "default", model="gpt-6.3-astra",
+                           execution_path="codex-cli")
+    rel = "users/admin/workspace/uploads/files/note.mp3"
+    (config.AGENTS_DIR / slug / rel).parent.mkdir(parents=True, exist_ok=True)
+    (config.AGENTS_DIR / slug / rel).write_bytes(b"m" * 5)
+    monkeypatch.setattr(media_pipeline, "sound_facts", lambda _p: {"bytes": 5, "seconds": 3.0, "video": False})
+    conn = object.__new__(DashboardConnection)
+    conn.user = {"username": "admin"}
+    layer = SimpleNamespace(capabilities_for=lambda sid: SimpleNamespace(
+        behaviour=SimpleNamespace(attach_images_inline=False)))
+    monkeypatch.setattr(conn, "_resolve_layer_for_chat_async", AsyncMock(return_value=layer))
+    started: dict = {}
+
+    async def _turn(prompt, **kw):
+        started.update(kw, prompt=prompt)
+        return object()
+    monkeypatch.setattr(conn, "_run_server_turn", _turn)
+
+    await conn._run_kick_headless(cid, None, "what is said here", [], [{"path": rel, "name": "note.mp3"}])
+    assert started["target_session_id"] is None
+    assert started["files"] == [{"path": rel, "name": "note.mp3",
+                                 "sound": {"bytes": 5, "seconds": 3.0, "video": False}}]
+    assert started["prompt"].startswith("what is said here")
+    assert f"- /{rel} (MP3 audio)" in started["prompt"]
+
+
+def test_a_queued_rows_files_keep_their_facts_and_a_2_0_rows_have_none():
+    """The chat's queue keeps a message's files as written, facts and all; a
+    row queued by 2.0 has none, so its recording goes as a file. A guard: it
+    held before recordings had marks (``row_to_input`` keeps the files as
+    written)."""
+    marked = {"path": "users/a/workspace/uploads/files/n.mp3", "name": "n.mp3",
+              "sound": {"bytes": 5, "seconds": 3.0, "video": False}}
+    row = {"queue_id": "q", "chat_id": "c", "text": "t", "cli_text": "t",
+           "event_data": json.dumps({"files": [marked]})}
+    assert input_queue.row_to_input(row).item.files == [marked]
+    old = {**row, "event_data": json.dumps({"files": [{"path": marked["path"], "name": "n.mp3"}]})}
+    assert "sound" not in input_queue.row_to_input(old).item.files[0]
+
+
+class TestRecordingRoads:
+    """The dashboard's own sends through the REAL handler, on the chat and
+    the held turn of ``TestStreamingTurnControls``."""
+
+    _busy_turn = controls.TestStreamingTurnControls._busy_turn
+    _seed_upload = controls.TestStreamingTurnControls._seed_upload
+
+    def _seed_recording(self, slug: str, monkeypatch) -> tuple[str, dict]:
+        import config as cfg
+        from services.media import media_pipeline
+        rel = "users/admin/workspace/uploads/files/voice.m4a"
+        path = cfg.AGENTS_DIR / slug / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"a" * 9)
+        monkeypatch.setattr(media_pipeline, "sound_facts",
+                            lambda _p: {"bytes": 9, "seconds": 61.0, "video": False})
+        return rel, {"path": rel, "name": "voice.m4a",
+                     "sound": {"bytes": 9, "seconds": 61.0, "video": False}}
+
+    def test_an_idle_send_hands_its_files_to_the_engines_send(self, temp_db, monkeypatch):
+        # The first message of a new chat: the engine's send gets the
+        # person's own files with their facts beside the path lines, and
+        # the person's row keeps them.
+        import json
+        layer = FakeExecutionLayer()
+        stub_dashboard_seams(monkeypatch, layer)
+        slug = make_test_agent()
+        set_username("user-admin", "admin")
+        rel, marked = self._seed_recording(slug, monkeypatch)
+        rel_doc = self._seed_upload(slug)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                chat_id, _sid = await warm_new_chat(ws, layer, slug)
+                ws.client_send({"type": "chat", "text": "listen", "chat_id": chat_id,
+                                "files": [{"path": rel, "name": "voice.m4a"},
+                                          {"path": rel_doc, "name": "notes.txt"}]})
+                while (await ws.next_frame()).get("type") != "turn_complete":
+                    pass
+                _s, prompt, kwargs = layer.messages[0]
+                assert kwargs["files"] == [marked, {"path": rel_doc, "name": "notes.txt"}]
+                assert f"- /{rel} (M4A audio)" in prompt and "You hear" not in prompt
+                row = temp_db.get_chat_messages(chat_id)[0]
+                assert json.loads(row["event_data"])["files"][0] == marked
+                ws.client_send({"type": "close"})
+        run_ws_scenario(scenario)
+
+    def test_a_queued_recording_reaches_the_drained_send(self, temp_db, monkeypatch):
+        # A message queued while the agent works keeps its files' facts in
+        # the chat's queue, and the drained turn's send gets them.
+        layer = FakeExecutionLayer()
+        stub_dashboard_seams(monkeypatch, layer)
+        slug = make_test_agent()
+        set_username("user-admin", "admin")
+        rel, marked = self._seed_recording(slug, monkeypatch)
+
+        async def scenario():
+            hold = asyncio.Event()
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                chat_id, _sid = await self._busy_turn(ws, layer, slug, hold)
+                ws.client_send({"type": "chat", "text": "this one",
+                                "files": [{"path": rel, "name": "voice.m4a"}]})
+                queued = await ws.expect({
+                    "type": "queued", "index": 0, "text": "this one", "queue_id": ANY,
+                    "author_sub": "user-admin", "chat_id": chat_id, "files": [marked],
+                })
+                assert queued["files"] == [marked]
+                hold.set()
+                while (await ws.next_frame()).get("type") != "turn_complete":
+                    pass
+                assert "files" not in layer.messages[0][2]
+                _s, prompt, kwargs = layer.messages[1]
+                assert prompt.startswith("this one") and kwargs["files"] == [marked]
+                ws.client_send({"type": "close"})
+        run_ws_scenario(scenario)
+
+    @pytest.mark.asyncio
+    async def test_a_recording_queued_in_a_voice_conversation_reaches_the_drained_send(self, temp_db,
+                                                                                      monkeypatch):
+        # The voice conversation's producer drains the chat's queue as the
+        # dashboard's does: the waiting message's files, marks and all, go
+        # to the drained turn's send.
+        import uuid
+        from contextlib import asynccontextmanager
+
+        from core.events import chat_writer
+        from core.events.common_events import DONE, CommonEvent, TurnInput
+        from core.events.stream_pump import _active_pumps
+        from tests.audio import test_duplex_bridge as voice
+        from ws import duplex_attach
+        marked = {"path": "users/admin/workspace/uploads/files/voice.m4a", "name": "voice.m4a",
+                  "sound": {"bytes": 9, "seconds": 61.0, "video": False}}
+        cid = str(uuid.uuid4())
+        asked: list[tuple[str, dict]] = []
+
+        class Layer:
+            def capabilities_for(self, _sid):
+                return SimpleNamespace(behaviour=SimpleNamespace(rebuilds_history_from_db=True))
+
+            @asynccontextmanager
+            async def session_lock(self, _sid):
+                yield
+
+            async def record_waiting_turns(self, _sid):
+                return None
+
+            async def send_message(self, _sid, text, **kw):
+                asked.append((text, kw))
+                if len(asked) == 1:
+                    _active_pumps[cid].queue_message(TurnInput("hear this", files=[marked]))
+                yield CommonEvent(type=DONE, data={})
+
+        async def no_focus(_bridge):
+            return ""
+
+        task_store.create_chat(cid, "user-admin", make_test_agent())
+        monkeypatch.setattr(duplex_attach, "_focus_for", no_focus)
+        monkeypatch.setattr(duplex_attach, "_start_forward", lambda *a, **k: None)
+        st = duplex_attach._AttachState(chat_id=cid, session_id="s-rec", layer=Layer())
+        st.context_injected = True
+        try:
+            await duplex_attach._run_new_turn(voice._bridge(chat_id=cid), st, 1, "say it", None)
+            await asyncio.wait_for(st.pump._task, timeout=5)
+            await chat_writer.drain(cid, timeout=5)
+            assert len(asked) == 2 and "files" not in asked[0][1]
+            assert asked[1][0].startswith("hear this") and asked[1][1]["files"] == [marked]
+        finally:
+            _active_pumps.pop(cid, None)
+
+    def test_a_recording_the_session_hears_waits_instead_of_steering(self, temp_db, monkeypatch):
+        # A steer-capable engine whose session listens: the message with a
+        # recording waits for the next reply (its send decides), and what
+        # the person types after it waits behind it.
+        layer = FakeExecutionLayer()
+        layer.steer_accepts = True
+        layer.hears = True
+        stub_dashboard_seams(monkeypatch, layer)
+        slug = make_test_agent()
+        set_username("user-admin", "admin")
+        rel, marked = self._seed_recording(slug, monkeypatch)
+
+        async def scenario():
+            hold = asyncio.Event()
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                chat_id, _sid = await self._busy_turn(ws, layer, slug, hold)
+                ws.client_send({"type": "chat", "text": "hear this",
+                                "files": [{"path": rel, "name": "voice.m4a"}]})
+                await ws.expect({
+                    "type": "queued", "index": 0, "text": "hear this", "queue_id": ANY,
+                    "author_sub": "user-admin", "chat_id": chat_id, "files": [marked],
+                })
+                ws.client_send({"type": "chat", "text": "and go on"})
+                await ws.expect({"type": "queued", "index": 1, "text": "and go on",
+                                 "queue_id": ANY, "author_sub": "user-admin",
+                                 "chat_id": chat_id})
+                assert layer.steered == []
+                hold.set()
+                while (await ws.next_frame()).get("type") != "turn_complete":
+                    pass
+                _s, prompt, kwargs = layer.messages[1]
+                assert prompt.startswith("hear this") and kwargs["files"] == [marked]
+                ws.client_send({"type": "close"})
+        run_ws_scenario(scenario)
+
+
 class TestSharedPhotoAuthority:
     """A photo pasted into a Shared-only chat is a shared-workspace write: the
     workspace tier, read live, the same gate as the upload endpoint. A viewer
@@ -778,7 +1123,7 @@ def test_a_truncated_picture_is_a_warning_and_a_refused_save_an_error(tmp_path, 
 
     from PIL import Image
 
-    from ws import dashboard
+    from ws import dashboard, dashboard_photos
     buf = io.BytesIO()
     Image.new("RGB", (40, 40), (10, 20, 30)).save(buf, format="PNG")
     cut = "data:image/png;base64," + _b64.b64encode(buf.getvalue()[:60]).decode()
@@ -789,7 +1134,7 @@ def test_a_truncated_picture_is_a_warning_and_a_refused_save_an_error(tmp_path, 
 
     def _refused(*_a, **_k):
         raise PermissionError("the photo folder is not the person's to write")
-    monkeypatch.setattr(dashboard, "_land_photo", _refused)
+    monkeypatch.setattr(dashboard_photos, "_land_photo", _refused)
     with caplog.at_level(logging.INFO, logger="otodock"):
         assert dashboard._save_base64_image(_data_url_of("PNG", "image/png"), **_photo_folder(tmp_path)) is None
     assert [r.levelname for r in caplog.records if "image" in r.getMessage().lower()] == ["ERROR"]

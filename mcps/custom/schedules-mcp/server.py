@@ -27,6 +27,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT = os.environ.get("SCHEDULES_MCP_AGENT", "system-admin")
@@ -1111,6 +1112,9 @@ async def _tool_run_task(arguments: dict) -> list[TextContent]:
                     float(timeout_seconds + 30), connect=5.0,
                 ),
             ) as resp:
+                if resp.is_error:
+                    await resp.aread()  # the refusal's sentence, read before it is raised
+                    resp.raise_for_status()
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -1136,6 +1140,11 @@ async def _tool_run_task(arguments: dict) -> list[TextContent]:
         final_status = await asyncio.wait_for(_listen(), timeout_seconds)
     except (asyncio.TimeoutError, httpx.ReadTimeout):
         final_status = WAIT_TIMED_OUT
+    except httpx.HTTPStatusError as e:
+        return [TextContent(type="text", text=(
+            refused(f"Task triggered (run: {run_id}), but it could not be waited for.", e.response)
+            + f" The run continues in the background — check get_task_result('{task_id}') later."
+        ))]
     except httpx.HTTPError as e:
         return [TextContent(
             type="text",
@@ -1435,6 +1444,23 @@ _TOOL_HANDLERS = {
     "cancel_task_run": _tool_cancel_task_run,
 }
 
+# What was not done, per tool, when the platform refuses its call.
+_NOT_DONE = {
+    "create_scheduled_task": "The scheduled task was not created.",
+    "create_one_time_task": "The task was not created.",
+    "schedule_continuation": "The continuation was not scheduled.",
+    "run_task": "The task was not run.",
+    "get_task_result": "The task's result could not be read.",
+    "list_tasks": "The tasks could not be listed.",
+    "get_task": "The task could not be read.",
+    "delete_task": "The task was not deleted.",
+    "pause_task": "The task was not paused.",
+    "resume_task": "The task was not resumed.",
+    "edit_task": "The task was not changed.",
+    "get_task_history": "The task runs could not be listed.",
+    "cancel_task_run": "The run was not cancelled.",
+}
+
 
 @server.call_tool(validate_input=False)
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
@@ -1448,17 +1474,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         return await handler(arguments)
 
     except httpx.HTTPStatusError as e:
-        # The proxy's refusals carry their sentence under "detail": show the
-        # sentence itself, not the JSON around it; anything else verbatim.
-        error_body = e.response.text
-        try:
-            detail = json.loads(error_body).get("detail")
-        except (ValueError, AttributeError):
-            detail = None
-        return [TextContent(
-            type="text",
-            text=f"API error {e.response.status_code}: {detail if isinstance(detail, str) else error_body}",
-        )]
+        # What was not done, then the proxy's own sentence for why (its
+        # "detail"), never the raw answer around it.
+        what = _NOT_DONE.get(name, "The platform did not do it.")
+        return [TextContent(type="text", text=refused(what, e.response, starts_work=name == "run_task"))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 

@@ -556,12 +556,10 @@ async def test_a_busy_machine_connects_on_its_version_and_its_update_waits_for_a
 ):
     """A machine running a session takes the update when it is idle (the
     push would end the session): it connects on its version and is marked.
-    At zero sessions, on "Update now", and from a satellite that sends no
-    count it is pushed at the sign-in."""
+    At zero sessions, and from a satellite that sends no count, it is pushed
+    at the sign-in."""
     from api.remote import remote_machines as rm
     from core.remote.satellite_connection import get_connection_manager
-    from storage import remote_store
-    from storage.pg import run_db
     monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "deadbeef"))
     mid, secret = await _make_machine()
     old = _one_below(sat_ws.SATELLITE_VERSION_LATEST)
@@ -584,9 +582,6 @@ async def test_a_busy_machine_connects_on_its_version_and_its_update_waits_for_a
     sat_ws._pending_pushed_updates.pop(mid, None)
     assert await sign_in() == ["auth_result", "update_required"]
     sat_ws._pending_pushed_updates.pop(mid, None)
-    await run_db(remote_store.set_pending_update, mid, True)
-    assert await sign_in(active_sessions=2) == ["auth_result", "update_required"]
-    sat_ws._pending_pushed_updates.pop(mid, None)
     # A sign-in on the target version clears a mark.
     links.update_waits(mid, sat_ws.SATELLITE_VERSION_LATEST)
     ws = FakeSatelliteWS(_auth(mid, secret, capabilities={"active_sessions": 1}))
@@ -594,6 +589,56 @@ async def test_a_busy_machine_connects_on_its_version_and_its_update_waits_for_a
         await sat_ws.ws_satellite_handler(ws)
         await _settle()
     assert links.update_waiting(mid) == ""
+
+
+async def _queued_and_busy(loop_db_guard, monkeypatch, *, floor_is_latest: bool):
+    """A machine with automatic updates off and an "Update now" queued, and a
+    sign-in that reports ``active_sessions``."""
+    from api.remote import remote_machines as rm
+    from storage import remote_store
+    from storage.pg import run_db
+    monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "deadbeef"))
+    mid, secret = await _make_machine()
+    old = _one_below(sat_ws.SATELLITE_VERSION_LATEST)
+    monkeypatch.setattr(sat_ws, "MIN_SATELLITE_VERSION", sat_ws.SATELLITE_VERSION_LATEST if floor_is_latest else old)
+    await run_db(remote_store.set_auto_update_enabled, mid, False)
+    await run_db(remote_store.set_pending_update, mid, True)
+
+    async def sign_in(**caps):
+        ws = FakeSatelliteWS(_auth(mid, secret, version=old, capabilities=caps))
+        with loop_db_guard.active():
+            await sat_ws.ws_satellite_handler(ws)
+            await _settle()
+        return [f["type"] for f in ws.sent]
+    return mid, sign_in
+
+
+@pytest.mark.asyncio
+async def test_a_queued_update_waits_at_the_sign_in_with_automatic_updates_off(loop_db_guard, monkeypatch):
+    """"Update now" queued for a computer that then signs in running work waits
+    for the work to end, also with automatic updates off, and its flag stays
+    until the push: a restart of the platform keeps the press."""
+    from core.remote.satellite_connection import get_connection_manager
+    mid, sign_in = await _queued_and_busy(loop_db_guard, monkeypatch, floor_is_latest=False)
+    links = get_connection_manager().links
+    assert await sign_in(active_sessions=2) == ["auth_result"]
+    assert links.update_waiting(mid) == sat_ws.SATELLITE_VERSION_LATEST
+    assert (await _row(mid))["pending_update"]
+    # The platform restarts: the mark in memory is gone, the flag is not.
+    links.update_waits(mid, "")
+    assert await sign_in(active_sessions=1) == ["auth_result"]
+    assert (await _row(mid))["pending_update"]
+    assert await sign_in(active_sessions=0) == ["auth_result", "update_required"]
+    sat_ws._pending_pushed_updates.pop(mid, None)
+
+
+@pytest.mark.asyncio
+async def test_below_the_floor_the_update_goes_at_the_sign_in(loop_db_guard, monkeypatch):
+    """A computer below the platform's floor serves no session, so its queued
+    update is pushed at the sign-in whatever it reports running."""
+    mid, sign_in = await _queued_and_busy(loop_db_guard, monkeypatch, floor_is_latest=True)
+    assert await sign_in(active_sessions=2) == ["auth_result", "update_required"]
+    sat_ws._pending_pushed_updates.pop(mid, None)
 
 
 @pytest.mark.asyncio
@@ -813,3 +858,113 @@ async def test_a_machine_refused_for_its_version_is_recorded_and_its_next_sign_i
         assert machine_away.refused_version(mid) is None
     finally:
         machine_away.clear_refused(mid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plaintext", [False, True], ids=["updates-off", "plaintext"])
+async def test_a_refused_sign_in_hands_the_computer_to_the_notices_as_a_persons(loop_db_guard, monkeypatch,
+                                                                                  plaintext):
+    """Each refusal for the version hands the computer, as its sign-in reads
+    it, to the notices, and keeps the refusal as a person's when the
+    computer is one: a door aimed at it then tells that user to update it."""
+    from api.remote import machine_update
+    from services.remote import machine_away
+    from storage import remote_store
+    from storage.pg import run_db
+    told: list = []
+
+    async def tell(machines=None):
+        told.append(machines)
+    monkeypatch.setattr(machine_update, "tell_below_floor", tell)
+    mid, secret = await _make_machine(scope="user")
+    await run_db(remote_store.set_auto_update_enabled, mid, False)
+    old = _one_below(sat_ws.MIN_SATELLITE_VERSION)
+    try:
+        ws = FakeSatelliteWS(_auth(mid, secret, version=old, capabilities={"insecure_transport": True}
+                                   if plaintext else {}))
+        with loop_db_guard.active():
+            await sat_ws.ws_satellite_handler(ws)
+            await _settle()
+        assert [[m["id"] for m in machines] for machines in told] == [[mid]]
+        assert told[0][0]["satellite_version"] == old
+        assert machine_away._refused[mid] == (old, plaintext, True)
+    finally:
+        machine_away.clear_refused(mid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stamp", "known"), [(30.0, True), (None, False)], ids=["stamped", "a program of 2.0"])
+async def test_the_sign_in_sets_the_computers_clock(loop_db_guard, monkeypatch, stamp, known):
+    """A sign-in that carries the computer's time gives its connection the
+    clock before any step of the sign-in runs. One with no time leaves the
+    heartbeat to measure it, as before."""
+    from datetime import datetime, timedelta, timezone
+
+    from core.remote.satellite_connection import get_connection_manager
+    registered = []
+    cm = get_connection_manager()
+    real = cm.register
+
+    async def _register(*args, **kwargs):
+        conn = await real(*args, **kwargs)
+        registered.append((conn, conn.clock_known.is_set(), conn.clock_offset))
+        return conn
+    monkeypatch.setattr(cm, "register", _register)
+    mid, secret = await _make_machine()
+    frame = _auth(mid, secret)
+    if stamp is not None:
+        frame["timestamp"] = (datetime.now(timezone.utc) - timedelta(seconds=stamp)).isoformat()
+    ws = FakeSatelliteWS(frame)
+    with loop_db_guard.active():
+        await sat_ws.ws_satellite_handler(ws)
+        await _settle()
+    [(_conn, was_known, offset)] = registered
+    assert was_known is known
+    if known:
+        assert 30.0 <= offset < 35.0
+    else:
+        assert offset is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, ack_wait", [("0.5.197", 0.2), ("0.5.139", 30.0)],
+                         ids=("the-2.0.0-program", "before-the-update-ack"))
+async def test_a_program_below_the_floor_signs_in_to_be_pushed(loop_db_guard, monkeypatch, version, ack_wait):
+    """A computer on 2.0.0's program, and one older than the update's
+    acknowledgement, sign in below the floor with automatic updates on: each
+    is pushed the platform's program and never refused. The older one is
+    pushed with no wait for an acknowledgement it would never send."""
+    from api.remote import remote_machines as rm
+    monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "deadbeef"))
+    monkeypatch.setattr(sat_ws, "_UPDATE_ACK_WAIT_S", ack_wait)
+    mid, secret = await _make_machine()
+    ws = FakeSatelliteWS(_auth(mid, secret, version=version))
+    with loop_db_guard.active():
+        await asyncio.wait_for(sat_ws.ws_satellite_handler(ws), 10)
+    assert [f["type"] for f in ws.sent] == ["auth_result", "update_required"]
+    assert ws.sent[-1]["target_version"] == sat_ws.SATELLITE_VERSION_LATEST
+    assert ws.closed == (4007, "updating")
+
+
+@pytest.mark.asyncio
+async def test_the_2_0_0_program_with_updates_off_waits_for_update_now(loop_db_guard, monkeypatch):
+    """With automatic updates off it is refused with the sentence that names
+    Update now, and the sign-in after the press is pushed."""
+    from api.remote import remote_machines as rm
+    from storage import remote_store
+    from storage.pg import run_db
+    monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "deadbeef"))
+    monkeypatch.setattr(sat_ws, "_UPDATE_ACK_WAIT_S", 0.2)
+    mid, secret = await _make_machine()
+    await run_db(remote_store.set_auto_update_enabled, mid, False)
+    refused = FakeSatelliteWS(_auth(mid, secret, version="0.5.197"))
+    with loop_db_guard.active():
+        await sat_ws.ws_satellite_handler(refused)
+    assert refused.closed[0] == 4001
+    assert "update_required" not in [f.get("type") for f in refused.sent]
+    assert any("Update now" in str(f.get("message") or f.get("reason") or "") for f in refused.sent)
+    await run_db(remote_store.set_pending_update, mid, True)
+    pushed = FakeSatelliteWS(_auth(mid, secret, version="0.5.197"))
+    with loop_db_guard.active():
+        await sat_ws.ws_satellite_handler(pushed)
+    assert [f["type"] for f in pushed.sent] == ["auth_result", "update_required"]

@@ -202,19 +202,10 @@ async def test_a_catalog_install_takes_a_commit_pinned_git_source(mcps_dir, tmp_
 async def test_install_from_catalog_applies_the_catalog_rule(monkeypatch, tmp_path):
     seen = {}
 
-    async def _registry():
-        return {"mcps": []}
-    from services.community import community_catalog
-    monkeypatch.setattr(community_catalog, "fetch_registry", _registry)
-
-    async def _tarball(url=ci.CATALOG_TARBALL_URL):
-        return b""
-    monkeypatch.setattr(ci, "_fetch_catalog_tarball", _tarball)
-
-    def _extract(tarball, name, dest):
+    async def _checked(catalog, name, dest):
         (dest / name).mkdir()
-        return dest / name
-    monkeypatch.setattr(ci, "_extract_mcp_subfolder", _extract)
+        return dest / name, None
+    monkeypatch.setattr(ci, "checked_folder", _checked)
 
     async def _install(root, **kw):
         seen.update(kw)
@@ -241,7 +232,7 @@ async def test_a_changed_source_identity_is_refused_before_any_file_moves(
     with pytest.raises(HTTPException) as ei:
         await _install_packaged(tmp_path, _packaged(second, runtime=runtime), "b")
     assert ei.value.status_code == 409
-    assert "Update refused" in ei.value.detail and "switch it" in ei.value.detail
+    assert "The update was refused" in ei.value.detail and "switch it" in ei.value.detail
     assert (target / "README.md").read_text() == "Pkg a.\n"
     assert sorted(p.relative_to(target) for p in target.rglob("*")) == before
     assert not target.with_suffix(".bak").exists()

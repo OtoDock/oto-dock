@@ -1,8 +1,7 @@
 """What every scheduler piece shares: the task models (``TaskDefinition``,
-``RetryPolicy``), the in-memory registries of running and active runs, the
-shutdown flag and ``now_iso``. Registries are mutated in place and may be
-imported by name; ``_shutting_down`` is rebound and is read as
-``shared._shutting_down``.
+``RetryPolicy``), the in-memory registries of running and active runs and
+``now_iso``. Registries are mutated in place and may be imported by name.
+Whether the platform is going down is ``core.drain.stopping()``.
 
 One piece of the task scheduler; ``services/scheduler/scheduler.py`` is the
 facade that assembles them and holds the registry API. Every ``core.*`` and
@@ -11,10 +10,12 @@ this package without the platform.
 """
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 from datetime import datetime, timezone
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from auth import roles
 
@@ -32,9 +33,6 @@ _dynamic_task_ids: set[str] = set()
 # task_ids are NOT blocked — that re-delegation driver is fixed by reliable
 # terminal delivery, not here.)
 _active_task_ids: dict[str, str] = {}
-# Set during graceful shutdown so the per-run cancel handler skips delegate
-# result-delivery (the delegating session is being torn down too).
-_shutting_down: bool = False
 # The continuations a planned stop held (``core.drain``): task ids, fired
 # when the drain is called off (a restart finds them by their time instead).
 _held_wakes: list[str] = []
@@ -63,6 +61,30 @@ _open_rounds: set[str] = set()
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def lower_cap(stored: str, cap: str) -> str:
+    """The lower of two stored roles a run keeps ("" none of either)."""
+    if not cap or (stored and roles.rank(stored) <= roles.rank(cap)):
+        return stored
+    return cap
+
+
+# The role the runs a request starts keep for those runs alone (``started_at_most``).
+_start_cap: contextvars.ContextVar[str] = contextvars.ContextVar("start_cap", default="")
+
+
+@contextlib.contextmanager
+def started_at_most(cap: str):
+    """A run started inside runs at most at ``cap`` for that run alone, its
+    stored row unchanged: a session built below its person's role starts
+    existing work (``auth/providers.work_cap``). Read by
+    ``scheduler.trigger_task_now``."""
+    token = _start_cap.set(cap)
+    try:
+        yield
+    finally:
+        _start_cap.reset(token)
 
 
 class RetryPolicy(BaseModel):
@@ -147,6 +169,10 @@ class TaskDefinition(BaseModel):
     # shared with agents, None a row written before the column (or any
     # other task, whose creator answers).
     spender_sub: str | None = None
+    # The role a session built below its person's role created the task at,
+    # which its runs keep (``auth/providers.work_cap``); "" the role it runs
+    # at for its creator.
+    role_cap: str = ""
     # The run's permission mode, persisted: "" = Don't Ask (the unattended
     # word), the Auto word = the engine's own review.
     permission_mode: str = ""
@@ -154,6 +180,18 @@ class TaskDefinition(BaseModel):
     # role an agent-scope task's notifications reach, admins always. A new
     # task tells the editor tier; a row from before the column, every member.
     notify_audience: str = roles.EDITOR
+    # Who typed the turn that started this run: the person whose typed turn
+    # delegated the lane (``core/session/turn_holder.typist``), the person
+    # who pressed Run now; None for a run nobody typed. Its start reads that
+    # person's own usage limit beside its payer's (``runner._limit_refusal``).
+    # In-memory only, like the mode: it concerns the run's start, and no view
+    # of the task carries it.
+    typist: str | None = Field(default=None, exclude=True)
+    # The run this definition runs as (``as_run``): a run started again
+    # with no fire's payload, also one that waited before its first session,
+    # reads from that run's row whether a vendor's delivery started it
+    # (``account_context.run_pin``). In-memory only, like the typist.
+    run_id: str = Field(default="", exclude=True)
     # A delegate continue that changed the worker's model (``override_model``
     # is the new one, already on the chat row): the runner closes the chat's
     # live session before the round and never rides it warm, so the round
@@ -164,11 +202,14 @@ class TaskDefinition(BaseModel):
     # bound and/or stop time — a chat must never wake itself forever.
     max_runs: int | None = None
     until_at: str | None = None
-    # An app handler's schedule (task_type='app', APPS.md "Handlers"): the
+    # How many times a continuation fired (``dynamic_tasks.run_count``, its
+    # ``max_runs`` bound; dead-chat skips count too); 0 for every other kind.
+    run_count: int = 0
+    # An app handler's schedule (task_type='app'): the
     # app row and the handler; the runner writes a delivery, never a session.
     app_id: str | None = None
     app_handler: str | None = None
-    # Checks (CHECKS.md): the refs attached to this task's runs (persisted
+    # Checks: the refs attached to this task's runs (persisted
     # on dynamic_tasks.checks; copied onto each run's chat row at start).
     checks: list[str] = []
     # The first creator of a row the offboarding transfer moved (the
@@ -191,3 +232,20 @@ class TaskDefinition(BaseModel):
     # judged session's machine; ``judge_on: platform`` pins "local"). Empty
     # = resolve_execution_target as usual.
     execution_target_override: str = ""
+
+
+def as_run(task: TaskDefinition, run: dict) -> TaskDefinition:
+    """``task`` as one of its runs runs: at the lower of the task's stored
+    role and the run's own (``task_runs.role_cap``). A start that changed
+    nothing kept its role on the run's row alone, so a run started again
+    keeps the role it was started at. A run that keeps none runs at its
+    task's. It carries the run's id (``run_id``)."""
+    update: dict = {}
+    if run.get("role_cap"):
+        cap = lower_cap(task.role_cap, run["role_cap"])
+        if cap != task.role_cap:
+            update["role_cap"] = cap
+    run_id = str(run.get("id") or "")
+    if run_id != task.run_id:
+        update["run_id"] = run_id
+    return task.model_copy(update=update) if update else task

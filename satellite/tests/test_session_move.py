@@ -75,6 +75,17 @@ def test_a_frame_naming_anything_unsafe_is_refused(msg, why):
         mv.parse_scope({**base, **msg})
 
 
+@pytest.mark.parametrize("field", ["agent_slug", "username", "a part of the path"])
+def test_a_name_ending_in_a_line_break_is_refused_in_a_move(field):
+    base = {"engine": CLAUDE, "agent_slug": "alpha", "username": "alice", "refs": [_uuid()]}
+    if field != "a part of the path":
+        with pytest.raises(mv.MoveRefused, match=f"unsafe {field}"):
+            mv.parse_scope({**base, field: base[field] + "\n"})
+        return
+    sid = _uuid()
+    with pytest.raises(mv.MoveRefused, match="unsafe rel"):
+        mv.check_rel(_scope(refs=[sid]), f".claude/projects/p\n/{sid}.jsonl")
+
 def test_the_home_is_the_scope_root():
     assert _scope(username="alice").home_rel == "alpha/users/alice"
     assert _scope(username="").home_rel == "alpha/workspace"

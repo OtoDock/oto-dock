@@ -41,12 +41,14 @@ def test_422_never_echoes_the_body(client):
 
 
 def test_422_caps_the_number_of_errors(client):
-    body = {"session_id": "s", "items": [0] * 5000}  # one error per item
+    from auth import check_call
+    # One error per item, at the batch's own count: a longer list is one error.
+    body = {"session_id": "s", "items": [0] * check_call.BATCH_MAX_ITEMS}
     r = client.post("/v1/hooks/resolve-tool-arg-paths", json=body)
     assert r.status_code == 422
     data = r.json()
     assert len(data["detail"]) == 20
-    assert data["truncated"] > 4000
+    assert data["truncated"] == check_call.BATCH_MAX_ITEMS - 20
     assert len(r.content) < 4096
 
 
@@ -141,6 +143,13 @@ def test_a_database_outage_answers_503_from_a_middleware():
     mini.state.raise_on["middleware"] = pg.DatabaseUnavailable("breaker open")
     r = TestClient(mini, raise_server_exceptions=False).get("/x")
     assert r.status_code == 503
+    # The guard is outside the middleware that writes the cache rule and the
+    # security headers on every other answer.
+    assert r.headers.get_list("cache-control") == ["private, no-store"]
+    assert r.headers.get("retry-after") == "5"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert r.headers["referrer-policy"] == "same-origin"
 
 
 @pytest.mark.parametrize("exc", [

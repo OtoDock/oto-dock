@@ -1,0 +1,278 @@
+[
+ {
+  "case": "alpha's window",
+  "catalog": [
+   [
+    "file_changes",
+    [
+     "user-admin",
+     "user-viewer",
+     "user-viewer2"
+    ],
+    "alpha",
+    "docs/report.docx",
+    "YWxwaGEvZG9jcy9yZXBvcnQuZG9jeA",
+    "collabora"
+   ],
+   [
+    "file_changes",
+    [
+     "user-admin",
+     "user-manager",
+     "user-viewer",
+     "user-viewer2"
+    ],
+    "alpha",
+    "apps/board.html",
+    "",
+    "disk"
+   ],
+   [
+    "file_changes",
+    [
+     "user-admin",
+     "user-manager",
+     "user-viewer",
+     "user-viewer2"
+    ],
+    "alpha",
+    "notes/plan.md",
+    "",
+    "disk"
+   ],
+   [
+    "file_changes",
+    [
+     "user-viewer"
+    ],
+    "alpha",
+    "users/viewer/draft.md",
+    "",
+    "disk"
+   ],
+   [
+    "file_changes",
+    [
+     "user-admin"
+    ],
+    "alpha",
+    "config/CLAUDE.md",
+    "",
+    "disk"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "live": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvZG9jcy9yZXBvcnQuZG9jeA",
+      "rel_path": "docs/report.docx",
+      "source": "collabora",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvY29uZmlnL0NMQVVERS5tZA",
+      "rel_path": "config/CLAUDE.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-app": {
+    "live": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-web": {
+    "live": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "viewer-web": {
+    "live": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvZG9jcy9yZXBvcnQuZG9jeA",
+      "rel_path": "docs/report.docx",
+      "source": "collabora",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvdXNlcnMvdmlld2VyL2RyYWZ0Lm1k",
+      "rel_path": "users/viewer/draft.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "viewer2-web": {
+    "live": [
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvZG9jcy9yZXBvcnQuZG9jeA",
+      "rel_path": "docs/report.docx",
+      "source": "collabora",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvYXBwcy9ib2FyZC5odG1s",
+      "pin": true,
+      "rel_path": "apps/board.html",
+      "source": "disk",
+      "type": "file_updated"
+     },
+     {
+      "agent_slug": "alpha",
+      "file_id": "YWxwaGEvbm90ZXMvcGxhbi5tZA",
+      "rel_path": "notes/plan.md",
+      "source": "disk",
+      "type": "file_updated"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "pool's window",
+  "catalog": [
+   [
+    "file_changes",
+    [
+     "user-admin",
+     "user-manager"
+    ],
+    "pool",
+    "shared/list.md",
+    "cG9vbC9zaGFyZWQvbGlzdC5tZA",
+    "collabora"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "live": [
+     {
+      "agent_slug": "pool",
+      "file_id": "cG9vbC9zaGFyZWQvbGlzdC5tZA",
+      "rel_path": "shared/list.md",
+      "source": "collabora",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-app": {
+    "live": [
+     {
+      "agent_slug": "pool",
+      "file_id": "cG9vbC9zaGFyZWQvbGlzdC5tZA",
+      "rel_path": "shared/list.md",
+      "source": "collabora",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "agent_slug": "pool",
+      "file_id": "cG9vbC9zaGFyZWQvbGlzdC5tZA",
+      "rel_path": "shared/list.md",
+      "source": "collabora",
+      "type": "file_updated"
+     }
+    ]
+   },
+   "manager-web": {
+    "live": [
+     {
+      "agent_slug": "pool",
+      "file_id": "cG9vbC9zaGFyZWQvbGlzdC5tZA",
+      "rel_path": "shared/list.md",
+      "source": "collabora",
+      "type": "file_updated"
+     }
+    ]
+   }
+  }
+ }
+]

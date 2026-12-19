@@ -14,6 +14,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { useParams } from 'react-router-dom'
+import { useAgentInfo } from '../../api/agents'
 import { useAgentSkills, useSetAgentSkill, AgentSkill } from '../../api/mcps'
 import CommunitySkillsBrowser from '../../components/CommunitySkillsBrowser'
 import { useAuth } from '../../contexts/AuthContext'
@@ -22,7 +23,7 @@ import Button from '../../components/ui/Button'
 import { Input } from '../../components/ui/Field'
 import InfoTip from '../../components/ui/InfoTip'
 import { BADGE_BASE, BADGE_TONE, CARD, CARD_BORDERED } from '../../components/ui/classes'
-import { SaveState } from '../../components/ui/SettingsControls'
+import { SaveState, Badge } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
 
 interface SkillPatch {
@@ -32,15 +33,14 @@ interface SkillPatch {
 
 /** Loading-mode pill, shared by both sections. */
 function LoadingBadge({ loading }: { loading: string }) {
+  const label = loading === 'always' ? 'Always in context' : 'On demand'
   return (
-    <span
-      className={`${BADGE_BASE} ${loading === 'always' ? BADGE_TONE.info : BADGE_TONE.neutral}`}
-      title={loading === 'always'
-        ? 'Full skill body is inlined into the system prompt'
-        : 'Loaded on demand when the task matches the skill description'}
-    >
-      {loading === 'always' ? 'Always in context' : 'On demand'}
-    </span>
+    <Badge variant={loading === 'always' ? 'info' : 'neutral'}
+      info={loading === 'always'
+        ? 'The whole skill is part of the agent\'s instructions from the start of each chat.'
+        : 'The skill loads when a task matches its description.'}>
+      {label}
+    </Badge>
   )
 }
 
@@ -56,6 +56,7 @@ function ExclusionHint({ contexts }: { contexts: string[] }) {
 
 export default function AgentSkills() {
   const { name } = useParams<{ name: string }>()
+  const { data: info } = useAgentInfo(name!)
   const { data: skills, isLoading, refetch } = useAgentSkills(name!)
   const setSkill = useSetAgentSkill()
   const { stateOf, run } = useSaveState()
@@ -217,12 +218,9 @@ export default function AgentSkills() {
                       <span className="text-sm font-mono font-semibold text-primary">{skill.id}</span>
                     </label>
                     {skill.description && <InfoTip label={skill.id}>{skill.description}</InfoTip>}
-                    <span
-                      className={`${BADGE_BASE} ${BADGE_TONE.agent}`}
-                      title={`Standalone skill package: ${skill.mcp_label}`}
-                    >
+                    <Badge variant="agent" info="The skill package this skill comes from, installed on its own.">
                       {skill.mcp_label}
-                    </span>
+                    </Badge>
                     <LoadingBadge loading={skill.loading} />
                   </div>
                   <div className="pl-7">
@@ -300,6 +298,7 @@ export default function AgentSkills() {
         open={showBrowse}
         onClose={() => setShowBrowse(false)}
         agentSlug={name}
+        agentName={info?.display_name}
       />
     </div>
   )

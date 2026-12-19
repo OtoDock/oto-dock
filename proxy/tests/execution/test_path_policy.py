@@ -936,3 +936,240 @@ class TestContributorWrites:
     def test_other_user_dir_denied(self):
         d = _check_write_path(_resolve("personal-assistant/users/bob/workspace/n.md"), _ctx("contributor", "alice"))
         assert not d.allowed
+
+
+# ===== The agent's checks folder =====
+
+class TestAgentChecksFolder:
+    """A session writes nothing under its agent's ``config/checks``, at any
+    role, an admin on an admin agent included, and it says why; a read
+    stays allowed, and a project's own ``config/checks`` in a workspace is
+    no match."""
+
+    CONTEXTS = (
+        _ctx("viewer", "alice"), _ctx("contributor", "alice"), _ctx("editor", "alice"),
+        _ctx("manager", "alice"), _ctx("admin", "alice"), _ctx("manager", ""),
+        SecurityContext(role="manager", username="alice", agent="personal-assistant",
+                        is_admin_agent=False, session_scope="agent"),
+        _ctx("admin", "alice", is_admin_agent=True), _ctx("admin", "", is_admin_agent=True),
+    )
+    HOST = ("config/checks/lint/check.json", "config/checks/lint/run.py", "config/checks/lint",
+            "config/checks", "Config/CHECKS/lint/check.json")
+    SANDBOX = ("/config/checks/lint/check.json", "/config/checks/lint/run.py", "/config/checks",
+               "/config/context/../checks/x.json")
+    # A copy, a move or an extraction INTO the config folder names that folder
+    # as its target and touches no check: as on master.
+    INTO_CONFIG = ("cp /workspace/notes.md /config/", "cp /workspace/notes.md /config",
+                   "mv /workspace/setup.md /config/", "rsync -a /workspace/ctx/ /config/",
+                   "tar -xzf /workspace/ctx.tgz -C /config")
+    OWN_PROJECT = ("/workspace/app/config/checks/lint/check.json", "/workspace/config/checks/x.py",
+                   "/users/alice/workspace/app/config/checks/x.py")
+
+    @staticmethod
+    def _sentence() -> str:
+        from services import path_roles
+        return path_roles.AGENT_CHECKS_REFUSED
+
+    def test_a_write_is_refused_for_every_role(self):
+        for ctx in self.CONTEXTS:
+            for rel in self.HOST:
+                d = _check_write_path(_resolve(f"personal-assistant/{rel}"), ctx)
+                assert not d.allowed and self._sentence() in d.reason, (ctx.role, ctx.username, rel)
+
+    def test_a_tool_write_is_refused_for_every_role(self):
+        from auth.path_policy import check_tool_access
+        for ctx in self.CONTEXTS:
+            for path in self.SANDBOX:
+                for tool in ("Write", "Edit"):
+                    d, _ = check_tool_access(tool, {"file_path": path}, ctx)
+                    assert not d.allowed and self._sentence() in d.reason, (tool, ctx.role, path)
+            patch = f"*** Begin Patch\n*** Add File: {self.SANDBOX[0]}\n+x\n*** End Patch"
+            d, _ = check_tool_access("apply_patch", {"command": patch}, ctx)
+            assert not d.allowed and self._sentence() in d.reason, ctx.role
+
+    def test_a_shell_write_is_refused(self):
+        from auth.path_policy import check_tool_access
+        for ctx in self.CONTEXTS[:7]:
+            for command in ("echo x > /config/checks/lint/check.json",
+                            "cp /workspace/a.json /config/checks/lint/check.json"):
+                d, _ = check_tool_access("Bash", {"command": command}, ctx)
+                assert not d.allowed and self._sentence() in d.reason, (ctx.role, command)
+
+    def test_a_read_is_allowed(self):
+        from auth.path_policy import check_tool_access
+        for ctx in (_ctx("manager", "alice"), _ctx("admin", "alice"), _ctx("admin", "alice", is_admin_agent=True)):
+            assert _check_read_path(_resolve("personal-assistant/config/checks/lint/check.json"), ctx).allowed
+            for tool, key in (("Read", "file_path"), ("Glob", "path"), ("Grep", "path")):
+                d, _ = check_tool_access(tool, {key: "/config/checks/lint/check.json"}, ctx)
+                assert d.allowed, (tool, ctx.role)
+            d, _ = check_tool_access("Bash", {"command": "cat /config/checks/lint/check.json"}, ctx)
+            assert d.allowed, ctx.role
+
+    def test_a_projects_own_checks_folder_is_writable(self):
+        from auth.path_policy import check_tool_access
+        for ctx in (_ctx("manager", "alice"), _ctx("editor", "alice"), _ctx("admin", "alice", is_admin_agent=True)):
+            for path in self.OWN_PROJECT:
+                d, _ = check_tool_access("Write", {"file_path": path}, ctx)
+                assert d.allowed, (ctx.role, path, d.reason)
+            d, _ = check_tool_access("Bash", {"command": f"echo x > {self.OWN_PROJECT[0]}"}, ctx)
+            assert d.allowed, (ctx.role, d.reason)
+        manager = _ctx("manager", "alice")
+        for rel in ("config/context/doc.md", "config/checksum.md", "config/agent.md"):
+            assert _check_write_path(_resolve(f"personal-assistant/{rel}"), manager).allowed, rel
+
+    def test_a_write_into_the_config_folder_that_names_no_check_is_allowed(self):
+        from auth.path_policy import check_tool_access
+        for ctx in (_ctx("manager", "alice"), _ctx("admin", "alice"), self.CONTEXTS[6]):
+            for command in self.INTO_CONFIG:
+                d, _ = check_tool_access("Bash", {"command": command}, ctx)
+                assert d.allowed, (ctx.role, command, d.reason)
+
+    def test_the_sync_counts_the_config_folder_itself(self):
+        # A change at the config folder's own name replaces the folder that
+        # holds the checks: the sync's question, never the path judge's.
+        from services import path_roles
+        for path in ("/config", "/Config/", "/config/checks/x"):
+            assert path_roles.is_agent_checks_path(path, "", with_parent=True), path
+        for path in ("/config/agent.md", "/config/context/a.md"):
+            assert not path_roles.is_agent_checks_path(path, "", with_parent=True), path
+
+    @pytest.mark.parametrize("path,root,expected", [
+        ("/config/checks/lint/check.json", "", True),
+        ("/config/checks", "", True),
+        ("/config/", "", False),
+        ("/config", "", False),
+        ("/CONFIG/Checks/lint", "", True),
+        ("//config/checks/x", "", True),
+        ("/config/context/a.md", "", False),
+        ("/config/checksum.md", "", False),
+        ("/workspace/app/config/checks/x.py", "", False),
+        ("config/checks/x", "", False),
+        ("", "", False),
+        ("/srv/agents/a/config/checks/x", "/srv/agents/a", True),
+        ("/srv/agents/a/config", "/srv/agents/a/", False),
+        ("/srv/agents/a/workspace/../config/checks/x", "/srv/agents/a", True),
+        ("/srv/agents/a/workspace/config/checks/x", "/srv/agents/a", False),
+        ("/srv/agents/b/config/checks/x", "/srv/agents/a", False),
+        ("/srv/agents/a/config/checks/x", "", False),
+        ("C:\\Users\\f\\OtoDock\\agents\\a\\config\\checks\\x", "C:/Users/f/OtoDock/agents/a", True),
+        ("c:/users/F/otodock/AGENTS/a/Config/Checks/x", "C:/Users/f/OtoDock/agents/a", True),
+        ("C:/Users/f/OtoDock/agents/a/workspace/config/checks/x", "C:/Users/f/OtoDock/agents/a", False),
+        ("C:/config/checks/x", "", False),
+        ("/Users/d/.oto-dock/agents/a/CONFIG/checks/x", "/Users/d/.oto-dock/agents/a", True),
+    ])
+    def test_the_rule_names_the_anchored_forms_alone(self, path, root, expected):
+        from services import path_roles
+        assert path_roles.is_agent_checks_path(path, root) is expected
+
+
+# ===== A glob's pattern names a place =====
+
+class TestGlobPattern:
+    """A glob's pattern names no place its session may not read: the folders
+    before its first wild letter, for a pattern from a root or one with a
+    ``..`` part folded against the search's path, are judged as a search
+    under that place would be. A search tool's pattern is an expression,
+    never a place."""
+
+    PLACES = ("/workspace", "/workspace/docs", "/users/alice/workspace", "/users/bob/workspace",
+              "/users/bob", "/config", "/knowledge", "/workspace/.claude", "/home/office",
+              "/home/office/.ssh", "/etc", "/")
+
+    def test_a_pattern_answers_as_a_search_under_the_place_it_names(self):
+        from auth.path_policy import check_tool_access
+        from tests.auth.test_floor_corpus import _matrix
+        for name, ctx in _matrix().items():
+            for place in self.PLACES:
+                by_path, _ = check_tool_access("Glob", {"path": place}, ctx)
+                pattern = place.rstrip("/") + "/**/*.md"
+                by_pattern, _ = check_tool_access("Glob", {"pattern": pattern}, ctx)
+                assert by_pattern.allowed == by_path.allowed, (name, place, by_pattern, by_path)
+
+    def test_a_dotdot_pattern_is_folded_against_its_search_path(self):
+        from auth.path_policy import check_tool_access
+        for ctx in (_ctx("manager", "alice"), _ctx("viewer", "alice")):
+            d, _ = check_tool_access("Glob", {"pattern": "../../bob/workspace/*",
+                                              "path": "/users/alice/workspace"}, ctx)
+            assert not d.allowed and "other users" in d.reason, (ctx.role, d)
+            d, _ = check_tool_access("Glob", {"pattern": "../workspace/**/*.md",
+                                              "path": "/users/alice/workspace"}, ctx)
+            assert d.allowed, (ctx.role, d)
+
+    def test_the_daily_patterns_stay_open(self):
+        from auth.path_policy import check_tool_access
+        for ctx in (_ctx("manager", "alice"), _ctx("viewer", "alice"), _ctx("admin", "alice", is_admin_agent=True)):
+            for tool_input in ({"pattern": "**/*.py"}, {"pattern": "src/**/*.ts", "path": "/workspace"},
+                               {"pattern": "/workspace/**/*.md"}, {"pattern": "/users/alice/workspace/**/*.md"},
+                               {"pattern": "*.{ts,tsx}"}, {"pattern": "[ab]*/x.py"}):
+                d, _ = check_tool_access("Glob", tool_input, ctx)
+                assert d.allowed, (ctx.role, tool_input, d)
+
+    @pytest.mark.parametrize("pattern, place", [
+        ("~/.ssh/*", "~/.ssh"),
+        ("C:\\Users\\x\\*", "C:\\Users\\x"),
+        ("C:/Users/x/*.md", "C:/Users/x"),
+        ("C:\\*", "C:\\"),
+        ("\\Users\\bob\\*", "\\Users\\bob"),
+        ("\\\\server\\share\\*", "\\\\server\\share"),
+        ("//server/share/*", "//server/share"),
+        ("../x/*", "../x"),
+        ("**/*.py", ""),
+        ("src/*.ts", ""),
+    ])
+    def test_a_pattern_from_a_root_names_its_place(self, pattern, place):
+        # A home, a drive and its root, a leading backslash and a network
+        # share are roots as the engine reads them; a relative .. with no
+        # search path is folded from the session's own folder.
+        from auth.path_policy import _glob_place
+        assert _glob_place(pattern, {}) == place
+
+    def test_a_search_tools_expression_is_never_a_place(self):
+        from auth.path_policy import check_tool_access
+        for pattern in ("/users/bob/workspace", "/v1/agents", "/usr/local/bin", "../../bob/*", "/home/office/.ssh"):
+            for tool_input in ({"pattern": pattern}, {"pattern": pattern, "glob": "*.py"}):
+                d, _ = check_tool_access("Grep", tool_input, _ctx("viewer", "alice"))
+                assert d.allowed, (tool_input, d)
+
+
+# ===== _path_under =====
+
+_UNDER_PATHS = [
+    "/", "//", "/a", "/a/", "/a/b", "/a/b/c", "/ab", "/ab/c", "/a/bc", "//a", "//a/b", "/b/a",
+    "a", "a/b", "ab", "a/b/c", "b", ".", "..", "../a", "/..", "/a/..", "/a/./b",
+]
+
+
+class TestPathUnder:
+    @pytest.mark.parametrize("parent", _UNDER_PATHS)
+    def test_it_answers_as_the_standard_library_does(self, parent):
+        from auth.path_policy import _path_under
+        for child in _UNDER_PATHS:
+            resolved, folder = Path(child), Path(parent)
+            assert _path_under(resolved, folder) is resolved.is_relative_to(folder), (child, parent)
+
+    @pytest.mark.parametrize("child, parent", [
+        ("c:/Users/frank/a.txt", "C:/Users/frank"), ("C:/users/frank/a.txt", "C:/Users/frank"),
+        ("//server/SHARE/a.txt", "//server/share"), ("Docs/a.txt", "docs"),
+    ])
+    def test_a_windows_path_in_another_letter_case_is_not_under(self, child, parent):
+        """Where it answers otherwise than the standard library: exact letter
+        case. No caller hands a Windows path."""
+        from pathlib import PureWindowsPath
+
+        from auth.path_policy import _path_under
+        resolved, folder = PureWindowsPath(child), PureWindowsPath(parent)
+        assert resolved.is_relative_to(folder) and not _path_under(resolved, folder)
+
+    def test_a_path_of_any_length_is_judged_in_one_pass(self):
+        """The command check's private kit's path at twice the longest path
+        field; the row skips without the kit."""
+        from auth.path_policy import _path_under, check_host_path_access
+        from tests._timing import cpu_bound, thread_cpu
+        from tests.auth.test_check_time import private, text
+        workspace = _resolve("personal-assistant/workspace")
+        deep = workspace / text(private()["path"], 64 * 1024)
+        started = thread_cpu()
+        assert _path_under(deep, workspace) and not _path_under(deep, _resolve("personal-assistant/config"))
+        assert check_host_path_access(deep, _ctx("editor", "alice")).allowed
+        assert not check_host_path_access(deep, _ctx("viewer", "alice"), writing=True).allowed
+        assert thread_cpu() - started < cpu_bound(1)

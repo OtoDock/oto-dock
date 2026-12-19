@@ -41,6 +41,10 @@ from storage.billing import subscription_status, subscription_store
 logger = logging.getLogger(__name__)
 
 _UNREADABLE_LOGIN = "Could not read the ChatGPT sign-in. Start the sign-in again."
+# A login this server no longer holds: finished, replaced by the person's
+# newer start, swept after its time, lost to a restart, or never made. The
+# page says it and starts again; it never reads the answer as done.
+_LOGIN_ENDED = "This sign-in has ended. Start it again."
 # No route here takes an anonymous caller (auth.providers.require_user).
 router = APIRouter(dependencies=[Depends(require_user)])
 
@@ -206,7 +210,9 @@ async def oauth_start(
             all_output.append(raw)
             # Strip ANSI codes for parsing
             clean = _ANSI_RE.sub("", raw)
-            logger.info("codex device-auth: %s", clean[:200])
+            # One of these lines is the person's one-time code: the log says
+            # a line came, never what it held.
+            logger.info("codex device-auth: output line %d read", len(all_output))
 
             # Extract verification URL (e.g., https://auth.openai.com/codex/device)
             if not verification_url:
@@ -230,6 +236,9 @@ async def oauth_start(
         await _end_login(login_id, meta)
         raise HTTPException(409, "Replaced by a newer login")
     if not verification_url or not user_code:
+        # These lines may hold the person's one-time code. They are logged
+        # only because this same call ends the sign-in below, so the code
+        # names a sign-in that no longer exists.
         clean_output = [_ANSI_RE.sub("", l) for l in all_output]
         logger.error(
             "codex device-auth: missing url=%s "
@@ -239,8 +248,8 @@ async def oauth_start(
         await _end_login(login_id, meta)
         raise HTTPException(
             500,
-            "Failed to start device code auth — could not extract code. "
-            "Make sure device code login is enabled in your ChatGPT Security Settings.",
+            "The sign-in with a code could not start. "
+            "Turn on device code login in your ChatGPT security settings.",
         )
 
     logger.info("OpenAI device-auth started (id=%s, code_received=%s)", login_id[:8], bool(user_code))
@@ -258,7 +267,7 @@ async def oauth_status(
         await _sweep_logins()
     meta = _active_logins.get(login_id)
     if not meta:
-        raise HTTPException(404, "Login session not found")
+        raise HTTPException(404, _LOGIN_ENDED)
     if meta["user_sub"] != user.sub:
         raise HTTPException(403, "Not your login session")
 
@@ -272,7 +281,7 @@ async def oauth_status(
     if await asyncio.to_thread(_whole_login_file, meta["home"]) is not None:
         return {"status": "completed"}
     if _active_logins.get(login_id) is not meta:
-        raise HTTPException(404, "Login session not found")
+        raise HTTPException(404, _LOGIN_ENDED)
 
     if exited:
         await _end_login(login_id, meta)
@@ -280,7 +289,7 @@ async def oauth_status(
 
     if time.monotonic() - meta["started_at"] > _DEVICE_CODE_TTL_S:
         await _end_login(login_id, meta)
-        return {"status": "failed", "message": "Device code expired (15 minutes). Please try again."}
+        return {"status": "failed", "message": "The code expired after 15 minutes. Please start again."}
 
     return {"status": "pending"}
 
@@ -294,7 +303,7 @@ async def oauth_finish(
     user = require_human(user)
     meta = _active_logins.get(req.login_id)
     if not meta:
-        raise HTTPException(404, "Login session not found or already finished")
+        raise HTTPException(404, _LOGIN_ENDED)
     if meta["user_sub"] != user.sub:
         raise HTTPException(403, "Not your login session")
     # From here the login is the caller's own and ends on every path: its
@@ -397,11 +406,13 @@ async def _store_login(req: OAuthFinishRequest, meta: dict, user: UserContext) -
         new_status = (subscription_status.DISABLED if match.get("status") == subscription_status.DISABLED
                       else subscription_status.ACTIVE)
 
+        # The label is kept: a row the person renamed keeps its name, as in
+        # the Anthropic twin.
         def _apply_reconnect() -> None:
             with subscription_pool._refresh_lock(sub_id):
                 subscription_store.update_credential_data(sub_id, credential_data)
                 subscription_store.update_subscription(
-                    sub_id, status=new_status, label=label, oauth_email=identity,
+                    sub_id, status=new_status, oauth_email=identity,
                 )
                 subscription_pool.clear_refresh_backoff(sub_id)
 
@@ -421,7 +432,9 @@ async def _store_login(req: OAuthFinishRequest, meta: dict, user: UserContext) -
     # The account's window bars show right after the connect.
     from services.engines import subscription_windows
     subscription_windows.schedule_poll(str(cast("dict", sub).get("id") or ""))
-    return {"subscription": sub}
+    # ``created`` is false when the sign-in renewed an account already
+    # connected, as the Anthropic twin's exchange answers.
+    return {"subscription": sub, "created": match is None}
 
 
 # ---------------------------------------------------------------------------

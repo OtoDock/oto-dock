@@ -218,9 +218,9 @@ def test_skill_file_rule_accepts_the_shipped_shapes():
 
 
 class TestScrubSalvage:
-    """Invalid-YAML frontmatter (the unquoted-colon description footgun,
-    found live 2026-07-19: the tts-mcp voiceover skill was silently
-    frontmatter-stripped at scrub → codex rejected the whole skill)."""
+    """Invalid-YAML frontmatter (the unquoted-colon description footgun:
+    the skill is silently frontmatter-stripped at scrub → codex rejects
+    the whole skill)."""
 
     def test_unquoted_colon_description_salvaged(self):
         from services.mcp.skill_format import parse_frontmatter, scrub_frontmatter

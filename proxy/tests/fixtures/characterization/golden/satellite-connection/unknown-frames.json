@@ -1,0 +1,49 @@
+{
+ "capabilities_unchanged": true,
+ "frames": [
+  {
+   "frame": {
+    "type": "nope"
+   },
+   "raised": null
+  },
+  {
+   "frame": {
+    "type": "Heartbeat"
+   },
+   "raised": null
+  },
+  {
+   "frame": {
+    "type": "_frame_ack"
+   },
+   "raised": null
+  },
+  {
+   "frame": {
+    "type": 5
+   },
+   "raised": null
+  },
+  {
+   "frame": {
+    "type": [
+     "heartbeat"
+    ]
+   },
+   "raised": null
+  },
+  {
+   "frame": {
+    "type": null
+   },
+   "raised": null
+  },
+  {
+   "frame": {},
+   "raised": null
+  }
+ ],
+ "persisted": [],
+ "sent": []
+}

@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from api._guards import require_creator_or_admin
+from api.hooks.paths import PathText
 from auth import roles
 from auth.providers import UserContext, get_current_user, require_auth, require_user
 
@@ -51,11 +52,11 @@ _MAX_TOTAL_BYTES = 20 * 1024 * 1024
 
 
 class LocalTemplateBody(BaseModel):
-    path: str
+    path: PathText
 
 
 class InstallLocalTemplateBody(BaseModel):
-    path: str
+    path: PathText
     target_slug: str | None = None
 
 
@@ -75,12 +76,14 @@ class _Folder:
     agent: str
 
 
-def _resolve_template_dir(user: UserContext, raw_path: str) -> _Folder:
+async def _resolve_template_dir(user: UserContext, raw_path: str) -> _Folder:
     """Resolve a caller-supplied template path against the session's policy.
 
     Requires a real session principal: the path policy is built from the
     session's security context, and the RBAC re-imposition keys on the
     session's own username. A master-key or user-less principal has neither.
+    The resolution and the role check cross to the command check as one
+    question, and the folder is judged again in a thread where it resolves.
     """
     if not raw_path or not raw_path.strip():
         raise HTTPException(400, "path is required")
@@ -91,9 +94,10 @@ def _resolve_template_dir(user: UserContext, raw_path: str) -> _Folder:
             "signed-in user",
         )
 
-    from auth.path_policy import check_host_path_access, enforce_agent_tree_rbac
+    from auth import check_call, check_paths
+    from auth.path_policy import _path_under, check_host_path_access
+    from core import check_pool
     from core.session import session_state
-    from services import path_policy_v2
 
     ctx = session_state.get_session_security(user.session_id)
     if ctx is None:
@@ -101,8 +105,11 @@ def _resolve_template_dir(user: UserContext, raw_path: str) -> _Folder:
             409, "Session security context unavailable — retry in a moment",
         )
 
-    policy_ctx = path_policy_v2.context_from_security(ctx)
-    resolution = path_policy_v2.resolve_path_for_session(policy_ctx, raw_path.strip())
+    judged = await check_pool.read(user.session_id, check_call.Call(
+        question=check_call.PATH, context=ctx, items=(check_paths.item(raw_path.strip()),),
+    ))
+    result = judged.results[0]
+    resolution = check_paths.resolution_of(result)
     if not resolution.allowed:
         raise HTTPException(403, resolution.error or "access denied")
     ref = getattr(resolution, "path_ref", None)
@@ -115,19 +122,25 @@ def _resolve_template_dir(user: UserContext, raw_path: str) -> _Folder:
             "(e.g. /workspace/... or /users/<you>/workspace/...), not "
             "elsewhere on the machine's filesystem",
         )
-    decision = enforce_agent_tree_rbac(resolution, ctx, writing=False)
-    if not decision.allowed:
-        raise HTTPException(403, decision.reason or "access denied")
+    if not result["role_allowed"]:
+        raise HTTPException(403, result.get("role_reason") or "access denied")
 
     # ``access_path`` is the sandbox-virtual form on local sessions; the
     # agent-tree-relative slug on ``path_ref`` is what maps to proxy-side
     # disk, and it is the same value the RBAC check above authorized.
     import config
-    agent_root = config.get_agent_dir(ctx.agent).resolve()
-    resolved = (agent_root / ref.value).resolve()
-    # Judged again where it resolves NOW: a symlink swapped in since the
-    # check above must not lead into another person's tree.
-    if not resolved.is_relative_to(agent_root) or not check_host_path_access(resolved, ctx).allowed:
+
+    def judged_again() -> Path | None:
+        # Judged again where it resolves NOW: a symlink swapped in since the
+        # check above must not lead into another person's tree.
+        agent_root = config.get_agent_dir(ctx.agent).resolve()
+        resolved = (agent_root / ref.value).resolve()
+        if not _path_under(resolved, agent_root) or not check_host_path_access(resolved, ctx).allowed:
+            return None
+        return resolved
+
+    resolved = await asyncio.to_thread(judged_again)
+    if resolved is None:
         raise HTTPException(403, "access denied")
     return _Folder(
         raw=raw_path.strip(), rel=ref.value.strip("/"), platform=resolved, agent=ctx.agent,
@@ -588,7 +601,7 @@ async def validate_local_package(
     from services.community import community_installer
 
     u = _require_package_author(user)
-    folder = _resolve_template_dir(u, body.path)
+    folder = await _resolve_template_dir(u, body.path)
     skipped: list[str] = []
     snapshot = await _snapshot_folder(
         u, folder, skip_dirs=_PACKAGE_SKIP_DIRS, skipped=skipped, what="package",
@@ -644,20 +657,31 @@ def _validate_apps(template) -> list[str]:
 _MCP_UNAVAILABLE_RE = re.compile(r"MCP '([^']+)' is not available to this agent")
 
 
+# A dot-name: no template document or app folder is read from it.
+_NAMED_ENTRIES_DIR = ".catalog-entries"
+
+
 async def _load_snapshot(user: UserContext, raw_path: str):
     """Resolve → snapshot → parse. Returns ``(template, snapshot_dir)``.
 
     The caller owns the snapshot dir and must delete it.
     """
+    from services.community import community_agents_catalog
     from services.community.community_agent_template_store import (
         TemplateValidationError,
         load_template_from_dir,
+        named_entry_names,
     )
 
-    folder = _resolve_template_dir(user, raw_path)
+    folder = await _resolve_template_dir(user, raw_path)
     snapshot = await _snapshot_folder(user, folder)
     try:
-        template = await asyncio.to_thread(load_template_from_dir, snapshot)
+        # The catalog apps the template names come out of the catalog beside
+        # its files, inside the snapshot so they go with it.
+        names = await asyncio.to_thread(named_entry_names, snapshot)
+        entries = (await community_agents_catalog.fetch_entries_into(names, snapshot / _NAMED_ENTRIES_DIR)
+                   if names else None)
+        template = await asyncio.to_thread(lambda: load_template_from_dir(snapshot, entries=entries))
     except TemplateValidationError as exc:
         shutil.rmtree(snapshot, ignore_errors=True)
         # The parser names files by their snapshot path; the author knows

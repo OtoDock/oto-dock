@@ -4,7 +4,7 @@
  * `providers[]` entry's `effort_scale` / `effort_per_model`), never from a
  * hard-coded list or a provider name.
  *
- * Pure functions; unit-tested in tests/effort.test.ts on invented engines
+ * Pure functions; unit-tested in tests/lib/effort.test.ts on invented engines
  * and providers.
  */
 import type { EngineDescriptor, EngineProvider, LayerModelOption } from '../../api/engineDescriptor'

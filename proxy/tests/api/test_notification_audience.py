@@ -76,6 +76,156 @@ def test_a_row_below_the_editor_tier_carries_no_chat_link(monkeypatch):
     assert by_sub[ED]["chat_id"] == "task-r-1" and by_sub[ADMIN]["chat_id"] == "task-r-1"
 
 
+def test_a_notification_a_template_seeded_tells_its_agents_users(monkeypatch):
+    """The row names the agent in ``agent_slug`` and no target: its schedule
+    and a Fire now tell every member, as an agent-scope row does. One that
+    names no agent tells nobody."""
+    told: list[str] = []
+
+    async def _deliver(user_sub, delivery):
+        told.append(user_sub)
+    monkeypatch.setattr(nm, "_deliver_to_user", _deliver)
+
+    def _row(nid: str, **kw) -> dict:
+        return notification_store.create_notification(
+            "t", "b", notification_id=nid, source="template", source_id="tpl/x",
+            notification_type="recurring", schedule="0 9 * * 1", created_by=ADMIN, **kw)
+    item = {"community_template": "tpl", "community_template_item_slug": "weekly"}
+    seeded = _row("notif-tpl", scope="agent", target=None, agent_slug=AG, **item)
+    asyncio.run(nm._fire_scheduled_notification(seeded["id"]))
+    everyone = set(nm.resolve_targets("agent", AG))
+    assert {ED, CO, VI, MA} <= everyone and set(told) == everyone and len(told) == len(everyone)
+    told.clear()
+    assert len(asyncio.run(nm.fire_stored_notification(seeded))) == len(everyone)
+    told.clear()
+    # A row's own audience still narrows them, a person's row stays theirs.
+    asyncio.run(nm.fire_stored_notification(_row("n-ed", scope="agent", target=None, agent_slug=AG,
+                                                 audience="editor", **{**item, "community_template_item_slug": "daily"})))
+    assert VI not in told and ED in told
+    told.clear()
+    asyncio.run(nm.fire_stored_notification(_row("n-own", scope="user", target=ED, agent_slug=AG)))
+    assert told == [ED]
+    told.clear()
+    # A row that names no agent, or made by hand with no target, tells nobody.
+    for nid, kw in (("n-none", item | {"community_template_item_slug": "none"}), ("n-hand", {"agent_slug": AG})):
+        assert asyncio.run(nm.fire_stored_notification(_row(nid, scope="agent", target=None, **kw))) == [], nid
+    assert told == []
+
+
+# ── who may tell an agent's users ─────────────────────────────────────────
+
+NAMED = {"target": {"target": AG}, "agent_slug": {"agent_slug": AG}, "both": {"target": AG, "agent_slug": AG}}
+
+
+def _made_by(sub: str, role: str = "", platform: str = "member", **kw) -> UserContext:
+    return UserContext(sub=sub, email=f"{sub}@x.test", name=sub, role=platform,
+                       agents=[AG] if role else [], agent_roles={AG: role} if role else {}, **kw)
+
+
+def _notify(u: UserContext, **fields) -> dict | int:
+    from api.notifications import notifications as napi
+    req = napi.CreateNotificationRequest(**{"title": "t", "body": "b", "scope": "agent",
+                                            "run_at": "2099-01-01T09:00:00", **fields})
+    try:
+        return asyncio.run(napi.create_notification(req, user=u, x_agent_name=None))["notification"]
+    except HTTPException as e:
+        return e.status_code
+
+
+def _rows() -> list[dict]:
+    return notification_store.list_notifications(enabled_only=False)
+
+
+MAKERS = [
+    ("a member with no role", _made_by("aud-st"), False),
+    ("a creator with no role", _made_by("aud-cr", platform="creator"), False),
+    ("a viewer", _made_by(VI, "viewer"), False),
+    ("a creator who is a viewer there", _made_by(VI, "viewer", platform="creator"), False),
+    ("a contributor", _made_by(CO, "contributor"), False),
+    ("an editor", _made_by(ED, "editor"), True),
+    ("a manager", _made_by(MA, "manager"), True),
+    ("an admin", _made_by(ADMIN, platform="admin"), True),
+    ("an editor's session", _made_by(ED, "editor", is_api_key=True, session_id="s-1", agent=AG), True),
+    ("a viewer's session", _made_by(VI, "viewer", is_api_key=True, session_id="s-1", agent=AG), False),
+    ("an editor's session elsewhere", _made_by(ED, "editor", is_api_key=True, session_id="s-1", agent="other"), False),
+    ("an admin's session elsewhere",
+     _made_by(ADMIN, platform="admin", is_api_key=True, session_id="s-1", agent="other"), False),
+    ("the agent itself", _made_by("session:s-1", platform="agent", is_api_key=True, session_id="s-1", agent=AG), True),
+    ("another agent", _made_by("session:s-2", platform="agent", is_api_key=True, session_id="s-2", agent="other"),
+     False),
+]
+
+
+@pytest.mark.parametrize("named", list(NAMED))
+@pytest.mark.parametrize("who,u,may", MAKERS, ids=[m[0] for m in MAKERS])
+def test_an_agents_users_are_told_by_whoever_may_tell_them(who, u, may, named):
+    """The editor role or above on the agent the row would tell, a session's
+    own agent, whichever field names it. The row that is made names that
+    agent as its target, and tells its users."""
+    made = _notify(u, **NAMED[named])
+    if not may:
+        assert made == 403 and _rows() == []
+        return
+    assert made["target"] == AG
+    told = {d["user_sub"] for d in asyncio.run(nm.fire_stored_notification(made))}
+    assert told == set(nm.resolve_targets("agent", AG))
+
+
+@pytest.mark.parametrize("named", list(NAMED))
+def test_an_agent_that_offers_no_shared_scope_is_told_nothing(named):
+    agent_store.update_agent(AG, default_scope="user", collaborative=False)
+    assert _notify(_made_by(MA, "manager"), **NAMED[named]) == 400 and _rows() == []
+
+
+def test_the_target_is_the_agent_told_and_the_slug_where_the_row_came_from():
+    agent_store.create_agent("other", "Other")
+    u = UserContext(sub=ED, email="e@x.test", name="E", role="member", agents=[AG, "other"],
+                    agent_roles={AG: "editor", "other": "viewer"})
+    assert _notify(u, target=AG, agent_slug="other")["target"] == AG
+    assert _notify(u, target="other", agent_slug=AG) == 403
+
+
+def test_no_request_changes_whom_a_row_tells_or_writes_a_templates_mark():
+    from api.notifications import notifications as napi
+    fixed = {"scope", "target", "agent_slug", "community_template", "community_template_item_slug"}
+    assert not fixed & set(napi.EditNotificationRequest.model_fields)
+    assert not fixed & notification_store._EDITABLE_NOTIF_COLUMNS
+    marks = {"community_template", "community_template_item_slug"}
+    assert not marks & set(napi.CreateNotificationRequest.model_fields)
+    made = _notify(_editor(), target=AG, community_template_item_slug="weekly")
+    assert made["community_template_item_slug"] is None
+    before = notification_store.get_notification(made["id"])
+    req = napi.EditNotificationRequest(**{"title": "new", "target": "other", "agent_slug": "other",
+                                          "community_template_item_slug": "weekly"})
+    asyncio.run(napi.edit_notification(made["id"], req, user=_editor()))
+    after = notification_store.get_notification(made["id"])
+    assert {k for k in after if after[k] != before[k]} == {"title"}
+
+
+@pytest.mark.parametrize("args,may", [({}, True), ({"target": AG}, True), ({"target": "other"}, False)])
+def test_the_agents_own_tool_tells_its_own_agents_users(args, may, monkeypatch):
+    """What the tool sends, taken by the route as its session."""
+    from tests._paths import CUSTOM_MCPS, load_mcp_server
+    mod = load_mcp_server(CUSTOM_MCPS / "notifications-mcp")
+    sent: list[dict] = []
+
+    async def _post(path, payload):
+        sent.append(payload)
+        return {}
+
+    async def _session():
+        return {"chat_id": "c-1"}
+    monkeypatch.setattr(mod, "AGENT", AG)
+    monkeypatch.setattr(mod, "_post", _post)
+    monkeypatch.setattr(mod, "_get_current_session", _session)
+    asyncio.run(mod.call_tool("create_notification", {"title": "t", "body": "b", "scope": "agent",
+                                                      "run_at": "2099-01-01T09:00:00", **args}))
+    for session in (_made_by(ED, "editor", is_api_key=True, session_id="s-1", agent=AG),
+                    _made_by("session:s-1", platform="agent", is_api_key=True, session_id="s-1", agent=AG)):
+        made = _notify(session, **sent[0])
+        assert (made["target"] == AG) if may else (made == 403)
+
+
 # ── a task run's own sends ────────────────────────────────────────────────
 
 

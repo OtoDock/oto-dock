@@ -40,12 +40,15 @@ def hook(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "WOPI_BASE_URL", "https://w.example", raising=False)
     monkeypatch.setattr(config, "WOPI_SECRET", "test-secret", raising=False)
     monkeypatch.setattr(preview, "verify_session_match_async", _pass_async)
-    doc = tmp_path / "agents" / "test-agent" / "workspace" / "report.docx"
-    doc.parent.mkdir(parents=True)
-    doc.write_bytes(b"doc bytes")
+    workspace = tmp_path / "agents" / "test-agent" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "report.docx").write_bytes(b"doc bytes")
 
     async def _classify(session_id, path):
-        return doc, None
+        found = workspace / path.rsplit("/", 1)[-1]
+        if not found.exists():
+            found.write_bytes(b"%PDF-1.7 bytes" if found.suffix == ".pdf" else b"bytes")
+        return found, None
     monkeypatch.setattr(paths, "_classify_and_pull", _classify)
     monkeypatch.setattr(
         "api.hooks.preview.get_session_security",
@@ -60,19 +63,17 @@ def hook(monkeypatch, tmp_path):
         def put_nowait(self, item):
             pushed.append(item)
     monkeypatch.setattr(preview, "get_permission_queue", lambda sid: _Queue())
-    preview._wopi_token_cache.clear()
     app = FastAPI()
     app.include_router(hooks_mod.router)
     client = TestClient(app)
 
-    def push(session_id="sess-a"):
+    def push(session_id="sess-a", name="report.docx", status=200):
         resp = client.post("/v1/hooks/document-preview", json={
-            "session_id": session_id, "file_path": "/workspace/report.docx",
+            "session_id": session_id, "file_path": f"/workspace/{name}",
         }, headers={"Authorization": "Bearer test"})
-        assert resp.status_code == 200, resp.text
-        return pushed[-1]
+        assert resp.status_code == status, resp.text
+        return pushed[-1] if status == 200 else resp
     yield push
-    preview._wopi_token_cache.clear()
 
 
 def _persist(chat_id, item):
@@ -90,16 +91,28 @@ def _claims(item):
     return tokens.decode(item["access_token"], tokens.WOPI)
 
 
-def test_the_token_names_the_chat_and_is_never_shared_across_chats(temp_db, hook, people):
+def test_each_push_gets_a_pass_of_its_own_named_for_its_chat(temp_db, hook, people, monkeypatch):
+    """Each push mints its own pass, 15 minutes from that push, for its chat
+    and its document: two pushes of one file seconds apart in one chat hold
+    two passes, and another chat's push names that chat."""
+    import time as _time
+    from types import SimpleNamespace
+    clock = {"now": int(_time.time()) - 60}
+    monkeypatch.setattr("api.media.wopi_access.time",
+                        SimpleNamespace(time=lambda: clock["now"], monotonic=_time.monotonic))
     task_store.create_chat("chat-a", "user-a", "test-agent")
     task_store.create_chat("chat-b", "user-a", "test-agent")
     people("chat-a", "bob-sub")
     people("chat-b", "bob-sub", session="sess-b")
-    a1, a2, b1 = hook("sess-a"), hook("sess-a"), hook("sess-b")
-    assert _claims(a1)["chat_id"] == "chat-a"
-    assert a2["access_token"] == a1["access_token"]  # reused within a chat
+    a1 = hook("sess-a")
+    clock["now"] += 5
+    a2, b1 = hook("sess-a"), hook("sess-b")
+    first, second = _claims(a1), _claims(a2)
+    assert first["chat_id"] == second["chat_id"] == "chat-a"
+    assert second["generation"] == first["generation"]
+    assert second["iat"] == first["iat"] + 5 and second["exp"] == second["iat"] + 900
+    assert a2["access_token"] != a1["access_token"]
     assert _claims(b1)["chat_id"] == "chat-b"
-    assert b1["access_token"] != a1["access_token"]
 
 
 def test_a_push_with_no_chat_has_no_token_number_or_version_copy(temp_db, hook, tmp_path):
@@ -137,13 +150,14 @@ def test_a_push_trims_the_files_oldest_version_copies(temp_db, hook, monkeypatch
     assert (snaps / third["snapshot_id"]).exists()
 
 
-def test_expired_tokens_leave_the_cache(temp_db, hook, people):
-    from api.hooks import preview
+def test_the_push_pass_lasts_fifteen_minutes(temp_db, hook, people):
+    """A push's pass names no sign-in, so it is short: the pane trades it for a
+    pass of its own sign-in before it loads the document."""
     task_store.create_chat("chat-a", "user-a", "test-agent")
     people("chat-a", "bob-sub")
-    preview._wopi_token_cache[("old", "edit", "chat-x")] = {"token": "t", "ttl": 0, "expires": 0}
-    hook()
-    assert ("old", "edit", "chat-x") not in preview._wopi_token_cache
+    claims = _claims(hook())
+    assert claims["exp"] - claims["iat"] == 900
+    assert "sid" not in claims
 
 
 def _opened(item):
@@ -269,25 +283,18 @@ def test_the_persons_own_role_decides_the_write(temp_db, hook, people):
 def test_a_turn_without_a_person_pushes_no_token(temp_db, hook, people):
     # A task run, a wake: the push reaches nobody's connection in
     # particular, so it mints nothing and every viewer's pane mints its own.
-    from api.hooks import preview
     task_store.create_chat("chat-a", "user-a", "test-agent")
     assert "access_token" not in hook()
     people("chat-a", "")
     assert "access_token" not in hook()
-    assert preview._wopi_token_cache == {}
 
 
-def test_the_token_cache_is_per_person(temp_db, hook, people):
-    from api.hooks import preview
+def test_the_pushed_pass_names_its_person(temp_db, hook, people):
     task_store.create_chat("chat-a", "user-a", "test-agent")
     people("chat-a", "bob-sub")
-    first = hook()
-    assert hook()["access_token"] == first["access_token"]
+    assert _claims(hook())["user_sub"] == "bob-sub"
     people("chat-a", "vi-sub")
-    vis = hook()
-    assert _claims(vis)["user_sub"] == "vi-sub"
-    assert vis["access_token"] != first["access_token"]
-    assert len(preview._wopi_token_cache) == 2
+    assert _claims(hook())["user_sub"] == "vi-sub"
 
 
 def test_only_the_live_pump_of_the_push_names_the_person(temp_db, hook, people):
@@ -305,18 +312,15 @@ def test_only_the_live_pump_of_the_push_names_the_person(temp_db, hook, people):
 
 
 def test_the_pushed_token_opens_only_its_push_and_a_new_push_mints_again(temp_db, hook, people, tmp_path):
-    from api.hooks import preview
     task_store.create_chat("chat-a", "user-a", "test-agent")
     people("chat-a", "bob-sub")
     first = hook()
     assert _claims(first)["generation"] == _opened(first)[1]
-    assert hook()["access_token"] == first["access_token"]   # same document: reused
+    assert _claims(hook())["generation"] == _opened(first)[1]   # same document
     (tmp_path / "agents" / "test-agent" / "workspace" / "report.docx").write_bytes(b"new bytes")
     second = hook()
     assert _opened(second)[1] > _opened(first)[1]
     assert _claims(second)["generation"] == _opened(second)[1]
-    assert second["access_token"] != first["access_token"]
-    assert len(preview._wopi_token_cache) == 1               # replaced, not grown
 
 
 def test_a_meeting_participants_push_carries_no_token(temp_db, hook, people, monkeypatch):
@@ -371,7 +375,7 @@ def test_a_terminal_without_one_driver_pushes_no_token(temp_db, hook, people, te
     another chat, a closing or closed one, an owner who is no person (a
     delegated lane's source agent) and a session id a pump reads too: the
     push names nobody, so it carries no token and mints none."""
-    from api.hooks import preview, routing
+    from api.hooks import routing
     task_store.create_chat("chat-a", "user-a", "test-agent")
     task_store.create_chat("task-run-1", "user-a", "test-agent")
     monkeypatch.setattr(routing, "resolve_hook_chat_id",
@@ -388,7 +392,6 @@ def test_a_terminal_without_one_driver_pushes_no_token(temp_db, hook, people, te
     terminal("bob-sub")
     people("chat-a", "bob-sub")
     assert "access_token" not in hook()
-    assert preview._wopi_token_cache == {}
 
 
 def test_a_resumed_task_names_the_person_who_resumed_it(temp_db, hook, people, monkeypatch):
@@ -404,7 +407,6 @@ def test_a_resumed_task_names_the_person_who_resumed_it(temp_db, hook, people, m
 
 
 def test_a_takeover_switches_the_person(temp_db, hook, people, terminal):
-    from api.hooks import preview
     from core.session import interactive_session
     task_store.create_chat("chat-a", "agent::test-agent", "test-agent")
     terminal("bob-sub")
@@ -416,7 +418,6 @@ def test_a_takeover_switches_the_person(temp_db, hook, people, terminal):
     terminal("vi-sub")
     vis = hook()
     assert (_claims(bobs)["user_sub"], _claims(vis)["user_sub"]) == ("bob-sub", "vi-sub")
-    assert len(preview._wopi_token_cache) == 2
 
 
 def test_a_takeover_during_the_push_keeps_the_token_from_the_next_person(
@@ -713,3 +714,70 @@ def test_a_document_from_a_machine_names_where_it_lives(temp_db, hook, monkeypat
     token = hook()["download_url"].removeprefix("/v1/media/").split("?")[0]
     info = task_store.get_media_token(token)
     assert (info["origin_path"], info["machine_id"]) == ("C:/Users/bob/Desktop/notes.docx", "m-win")
+
+
+# ── a PDF or a picture, which the dashboard's viewer shows ──────────────────
+
+
+@pytest.mark.parametrize("name", ["plan.pdf", "photo.png", "logo.svg"])
+def test_a_pdf_or_a_picture_is_pushed_with_no_editor_when_collabora_is_off(temp_db, hook, people, monkeypatch, name):
+    import config
+    monkeypatch.setattr(config, "COLLABORA_URL", "", raising=False)
+    task_store.create_chat("chat-a", "user-a", "test-agent")
+    people("chat-a", "bob-sub")
+    item = hook(name=name)
+    assert item["wopi_url"] == ""
+    assert "access_token" not in item
+    assert item["filename"] == name
+    assert item["download_url"].startswith("/v1/media/") and item["download_url"].endswith("?download=1")
+    assert item["file_id"]
+
+
+@pytest.mark.parametrize("name", ["report.docx", "photo.avif", "photo.heic", "icon.ico", "mark.psd", "pdf", "notes.pdf.txt"])
+def test_what_the_viewer_does_not_show_is_still_refused_with_no_editor(temp_db, hook, monkeypatch, name):
+    import config
+    monkeypatch.setattr(config, "COLLABORA_URL", "", raising=False)
+    resp = hook(name=name, status=503)
+    assert "COLLABORA_URL" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize(("name", "shown"), [
+    ("plan.pdf", True), ("Plan.PDF", True), ("Photo.JpEg", True), ("a.b.Tiff", True),
+    ("pdf", False), ("PNG", False), ("svg", False), ("notes.pdf.txt", False), ("plan.pdf.", False), ("", False),
+])
+def test_the_viewer_shows_a_file_by_its_ending_in_any_case_and_never_by_a_bare_name(name, shown):
+    from api.hooks import preview
+    assert preview._shown_by_viewer(name) is shown
+
+
+def test_the_server_and_the_dashboard_name_the_same_viewer_files():
+    # Both sides read here: a push of a file only one of them knows would open
+    # the wrong way.
+    import re
+    from pathlib import Path
+
+    from api.hooks import preview
+    source = Path(__file__).parents[3] / "dashboard" / "src" / "lib" / "fileTypes.ts"
+    if not source.is_file():
+        pytest.skip("the dashboard's sources are not in this checkout")
+    text = source.read_text(encoding="utf-8")
+    shown: set[str] = set()
+    for name in ("IMAGE_EXTENSIONS", "PDF_EXTENSIONS"):
+        found = re.search(rf"export const {name} = new Set\(\[(.*?)\]\)", text, re.S)
+        assert found, name
+        shown |= set(re.findall(r"'(\.[a-z0-9]+)'", found.group(1)))
+    assert shown == set(preview.VIEWER_ENDINGS)
+    assert len(shown) > 5
+
+
+def test_with_collabora_a_pdf_push_keeps_every_field_a_released_page_reads(temp_db, hook, people):
+    # A page of an earlier release cached during an upgrade opens a pushed PDF in the editor:
+    # the push keeps its editor address and its token.
+    task_store.create_chat("chat-a", "user-a", "test-agent")
+    people("chat-a", "bob-sub")
+    item = hook(name="plan.pdf")
+    for key in ("wopi_url", "filename", "file_id", "download_url", "snapshot_id", "generation", "version",
+                "access_token", "access_token_ttl"):
+        assert key in item, key
+    assert item["wopi_url"].startswith("https://c.example/")
+    assert _claims(item)["chat_id"] == "chat-a"

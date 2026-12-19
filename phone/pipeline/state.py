@@ -72,11 +72,11 @@ class CallState:
     _stt_last_fed: float = 0.0
     _stt_guard_task: asyncio.Task | None = None
     _stt_reconnecting: bool = False
-    # Mute-session detection (guard failure mode #3, live-hit 2026-08-14):
-    # caller-speech seconds accumulated while the provider returned NOTHING.
-    # The listen loop adds SPEAKING frame time (STT active, no TTS playing);
-    # the guard resets it whenever the provider's last_result_monotonic moves
-    # and forces a reconnect past the threshold.
+    # Mute-session detection (guard failure mode #3): caller-speech seconds
+    # accumulated while the provider returned NOTHING. The listen loop adds
+    # SPEAKING frame time (STT active, no TTS playing); the guard resets it
+    # whenever the provider's last_result_monotonic moves and forces a
+    # reconnect past the threshold.
     _stt_unheard_speech_s: float = 0.0
     _stt_result_seen: float = 0.0
 
@@ -112,7 +112,7 @@ class CallState:
     _pause_speech_start: float = 0.0
     # True once ANY episode in the CURRENT pause ran past the duration gate
     # — a later short restart-blip then keeps a pending final instead of
-    # discarding it (the words belong to the long episode; audit B2).
+    # discarding it (the words belong to the long episode).
     _pause_long_episode: bool = False
     # The last text a dispatch consumed via the INTERIM fallback + when: the
     # real final often lands ~1s later and must be recognized as the SAME
@@ -244,6 +244,9 @@ class CallState:
     _utterance_task: asyncio.Task | None = None
     _warmup_done: asyncio.Event = field(default_factory=asyncio.Event)
     _warmup_task: asyncio.Task | None = None
+    # An outbound call's finalize, once it began: the record's outcome is
+    # written whatever ends the conversation (``_finalize_outbound_call``).
+    _finalize_task: asyncio.Task | None = None
 
     def __post_init__(self) -> None:
         self._user_silent.set()           # user is silent at start

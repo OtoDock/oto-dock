@@ -36,14 +36,17 @@ import {
 } from '../api/communityAgents'
 import RequiredTools from './RequiredTools'
 import TemplateApps from './common/TemplateApps'
+import { DEPRECATED_FACT } from '../lib/status/catalogFacts'
 import { memberOfLine } from '../lib/status/departmentSet'
-import TemplatePanel from './common/TemplatePanel'
+import { toolLabels } from '../lib/status/requiredTools'
+import { approvalHint } from '../lib/status/templateApps'
+import CatalogDialog from './catalog/CatalogDialog'
+import CatalogPanel from './catalog/CatalogPanel'
 import { errorText, refusalProblems } from '../lib/http/apiJson'
 import { isRecord } from '../lib/json/guards'
-import Dialog from './ui/Dialog'
 import Button from './ui/Button'
 import { Input, Select } from './ui/Field'
-import { DIALOG_PANEL } from './ui/classes'
+import { detailSentence } from '../lib/http/serverSentence'
 
 interface Props {
   open: boolean
@@ -82,7 +85,7 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
   // An install whose tasks lost their model choice holds the dialog on what
   // it did, so the notes are read before the agent's page opens.
   const [installed, setInstalled] = useState<{ slug: string; pins: string[]; department: string[] } | null>(null)
-  // The consent (COMMUNITY-AGENTS-REGISTRY.md "Consent"): approve the
+  // The consent: approve the
   // template's apps and checks at install — for every member's copy when
   // an admin installs, for the shared apps and one's own copy otherwise.
   // A copy whose manifest does things only its owner may approve always
@@ -216,7 +219,7 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
           continue
         }
         setProblems(refusalProblems(err))
-        setError((typeof detail.message === 'string' && detail.message) || errorText(err) || 'Install failed')
+        setError(detailSentence(detail) || errorText(err) || 'Install failed')
         return
       }
     }
@@ -229,12 +232,21 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
 
   if (installed) {
     return (
-      <Dialog
+      <CatalogDialog
+        titleId="agent-install-title"
+        title="Agent installed"
         onClose={onClose}
-        aria-labelledby="agent-install-title"
-        panelClassName={`${DIALOG_PANEL} p-6 max-w-lg max-h-[90vh] overflow-y-auto`}
+        footer={(
+          <>
+            <Button variant="secondary" size="md" onClick={onClose}>
+              Close
+            </Button>
+            <Button variant="primary" size="md" onClick={() => openAgent(installed.slug)}>
+              Open the agent
+            </Button>
+          </>
+        )}
       >
-        <h3 id="agent-install-title" className="text-sm font-semibold text-primary mb-3">Agent installed</h3>
         {installed.department.length > 0 && (
           <ul className="text-xs mb-4 space-y-0.5 text-secondary" data-testid="install-department">
             {installed.department.map((n, i) => <li key={i}>{n}</li>)}
@@ -248,15 +260,7 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
             </ul>
           </div>
         )}
-        <div className="flex justify-end gap-2">
-          <Button variant="secondary" size="md" onClick={onClose}>
-            Close
-          </Button>
-          <Button variant="primary" size="md" onClick={() => openAgent(installed.slug)}>
-            Open the agent
-          </Button>
-        </div>
-      </Dialog>
+      </CatalogDialog>
     )
   }
 
@@ -294,13 +298,40 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
   )
 
   return (
-    <Dialog
+    <CatalogDialog
+      titleId="agent-install-title"
+      title={title}
       onClose={onClose}
       busy={installing}
-      aria-labelledby="agent-install-title"
-      panelClassName={`${DIALOG_PANEL} p-6 max-w-lg max-h-[90vh] overflow-y-auto`}
+      after={problems.length > 0 ? (
+        // A refused template lists its problems apart.
+        <div className="text-xs text-status-danger-fg mb-3" data-testid="install-problems">
+          <p className="mb-1">This template cannot be installed:</p>
+          <ul className="list-disc pl-5 space-y-0.5">
+            {problems.map((p, i) => <li key={i}>{p}</li>)}
+          </ul>
+        </div>
+      ) : error && <p className="text-xs text-status-danger-fg mb-3">{error}</p>}
+      footer={(
+        <>
+          <Button size="md" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            onClick={handleSubmit}
+            disabled={installing || blockedMcps.length > 0}
+          >
+            {installing
+              ? mode === 'install' ? 'Installing…' : 'Creating…'
+              : mode === 'install'
+                ? approveAll && hasConsentItems ? 'Install and approve' : 'Install agent'
+                : 'Create'}
+          </Button>
+        </>
+      )}
     >
-        <h3 id="agent-install-title" className="text-sm font-semibold text-primary mb-4">{title}</h3>
 
         {/* Create mode: the form alone */}
         {mode === 'create' && fields}
@@ -341,7 +372,7 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
         {/* Install mode: the template's panel, the fields, the folded lines and the approval */}
         {mode === 'install' && template && (
           <div className="mb-4">
-            <TemplatePanel
+            <CatalogPanel
               kind="agent"
               variant="full"
               name={template.display_name}
@@ -351,6 +382,7 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
               summary={template.summary}
               description={template.description}
               features={template.highlights ?? []}
+              facts={template.deprecated ? [DEPRECATED_FACT] : []}
               memberOf={memberOf && (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="panel-member-of">
                   <span className="text-secondary">{memberOfLine(memberOf.name)}</span>
@@ -370,6 +402,9 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
               folded={(
                 <>
                   {preview.isLoading && <div className="text-xs text-secondary">Checking the tools it needs…</div>}
+                  {preview.isError && (
+                    <p className="text-xs text-status-danger-fg" data-testid="install-preview-unread">{errorText(preview.error)}</p>
+                  )}
                   {preview.data && (
                     <>
                       <RequiredTools tools={preview.data.required_mcps} />
@@ -390,14 +425,13 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
                       <TemplateApps
                         apps={previewApps}
                         checks={previewChecks}
+                        toolLabels={toolLabels(preview.data?.required_mcps)}
                         approval={{
                           checked: approveAll,
                           onChange: setApproveAll,
                           scope: consentScope,
                           testId: 'consent-checkbox',
-                          hint: approveAll
-                            ? 'Unticked, each app waits for approval on its card. Each check is offered, not mandatory.'
-                            : 'Each app will wait for approval on its card. Each check will be offered, not mandatory.',
+                          hint: approvalHint('install', approveAll),
                         }}
                       />
                     </div>
@@ -436,35 +470,6 @@ export default function AgentInstallModal({ open, mode, template, onClose, membe
             )}
           </div>
         )}
-
-        {/* Error: a refused template lists its problems apart. */}
-        {problems.length > 0 ? (
-          <div className="text-xs text-status-danger-fg mb-3" data-testid="install-problems">
-            <p className="mb-1">This template cannot be installed:</p>
-            <ul className="list-disc pl-5 space-y-0.5">
-              {problems.map((p, i) => <li key={i}>{p}</li>)}
-            </ul>
-          </div>
-        ) : error && <p className="text-xs text-status-danger-fg mb-3">{error}</p>}
-
-        {/* Actions */}
-        <div className="flex justify-end gap-2">
-          <Button size="md" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            onClick={handleSubmit}
-            disabled={installing || blockedMcps.length > 0}
-          >
-            {installing
-              ? mode === 'install' ? 'Installing…' : 'Creating…'
-              : mode === 'install'
-                ? approveAll && hasConsentItems ? 'Install and approve' : 'Install agent'
-                : 'Create'}
-          </Button>
-        </div>
-    </Dialog>
+    </CatalogDialog>
   )
 }

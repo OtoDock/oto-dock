@@ -53,12 +53,12 @@ def plaintext_proxy_refusal(url: str, resolve=socket.getaddrinfo) -> str | None:
     """Why the daemon must not start on ``url`` (None when it may): the
     proxy key and every call's audio cross this link, so plain http goes
     only to an address that is not globally routable (this machine, a
-    private network, the shared 100.64/10 range a tailnet uses). A
-    single-label name (the Docker service, ``otodock-proxy``) counts as
-    private; another name is refused only when none of its addresses is
-    private (a LAN host with a global IPv6 address beside its private one
-    stays on the LAN); a name that does not resolve is left to the
-    connection, which fails on its own.
+    private network, the shared 100.64/10 range a tailnet uses). A name,
+    a single-label one included (the Docker service ``otodock-proxy``
+    resolves to the Docker network's private address), is refused only
+    when none of its addresses is private (a LAN host with a global IPv6
+    address beside its private one stays on the LAN); a name that does not
+    resolve is left to the connection, which fails on its own.
     The proxy applies the same rule to its ``PHONE_SERVER_URL``."""
     parts = urlsplit(url or "")
     if (parts.scheme or "").lower() != "http":
@@ -70,8 +70,6 @@ def plaintext_proxy_refusal(url: str, resolve=socket.getaddrinfo) -> str | None:
         ipaddress.ip_address(host)
         addresses = [host]
     except ValueError:
-        if "." not in host.rstrip("."):
-            return None
         try:
             addresses = sorted({info[4][0] for info in resolve(host, None)})
         except OSError:

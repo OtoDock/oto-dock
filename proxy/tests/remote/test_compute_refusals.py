@@ -241,7 +241,7 @@ def test_the_link_refuses_a_compute_machine_with_its_own_close(monkeypatch):
     ("put", "/v1/admin/remote-machines/{id}/browser-mode", {"mode": "own"}),
     ("put", "/v1/admin/remote-machines/{id}/browser-profile", {"profile": "Work"}),
     ("put", "/v1/admin/remote-machines/{id}/browser-unattended", {"enabled": True}),
-    # an admin passes the owner check of these two on any machine
+    # the compute refusal comes before the owner check of these two
     ("put", "/v1/users/me/remote-machines/{id}/auto-update", {"enabled": True}),
     ("post", "/v1/users/me/remote-machines/{id}/update-now", None),
 ])
@@ -275,7 +275,7 @@ def test_a_compute_machine_is_not_removed_from_a_persons_page(temp_db, monkeypat
     made = _compute_row()
     r = _client(monkeypatch).delete(f"/v1/users/me/remote-machines/{made['id']}")
     assert r.status_code == 403 and "admin-paired" not in r.json()["detail"]
-    assert r.json()["detail"] == "A compute machine is removed from the admin Remote Machines page."
+    assert r.json()["detail"] == "A compute machine is removed in Admin, Remote Machines."
     assert remote_store.get_remote_machine(made["id"]) is not None
 
 
@@ -386,8 +386,11 @@ def test_a_terminal_is_taken_back_only_on_a_machine_it_may_be(monkeypatch, caplo
     monkeypatch.setattr(machine_sessions.task_store, "get_user_sub_by_username",
                         lambda name: {"alice": "sub-alice"}.get(name, ""))
     monkeypatch.setattr(remote_store, "get_remote_machine", lambda _mid: row)
-    from services.scheduler import run_recovery
-    monkeypatch.setattr(run_recovery, "lost_standing", lambda *_a, **_k: set())
+    from services.scheduler import run_readopt
+    monkeypatch.setattr(run_readopt, "lost_standing", lambda *_a, **_k: set())
+    # What a start would judge is its own test's (``test_take_back.py``):
+    # here it admits.
+    monkeypatch.setattr(run_readopt, "start_refusal", lambda *_a, **_k: "")
     monkeypatch.setattr(session_state, "reloaded_state", lambda _sid: ("ask", 0))
     from storage.chat import open_turns
     monkeypatch.setattr(open_turns, "get_open", lambda _cid: {})
@@ -408,7 +411,7 @@ def test_a_compute_terminal_is_taken_back_only_for_its_chat_on_its_place(monkeyp
     and a chat pinned ``local`` (the place compute serves) is taken back."""
     from core.session import session_state
     from services.remote import machine_sessions
-    from services.scheduler import run_recovery
+    from services.scheduler import run_readopt
     from storage.chat import open_turns
 
     ctx = type("Ctx", (), {"placement": placement.PlacementCapabilities(kind=_COMPUTE_KIND, machine_id="c-1"),
@@ -421,7 +424,9 @@ def test_a_compute_terminal_is_taken_back_only_for_its_chat_on_its_place(monkeyp
     monkeypatch.setattr(machine_sessions.task_store, "get_chat_by_session", lambda _sid: dict(chat))
     monkeypatch.setattr(machine_sessions.task_store, "get_user_sub_by_username", lambda name: "sub-alice")
     monkeypatch.setattr(remote_store, "get_remote_machine", lambda _mid: dict(_COMPUTE))
-    monkeypatch.setattr(run_recovery, "lost_standing", lambda *_a, **_k: lost)
+    monkeypatch.setattr(run_readopt, "lost_standing", lambda *_a, **_k: lost)
+    # What a start would judge is its own test's (``test_take_back.py``).
+    monkeypatch.setattr(run_readopt, "start_refusal", lambda *_a, **_k: "")
     monkeypatch.setattr(session_state, "reloaded_state", lambda _sid: ("ask", 0))
     monkeypatch.setattr(open_turns, "get_open", lambda _cid: {})
     assert machine_sessions._claim_facts("c-1", "s-1") is not None

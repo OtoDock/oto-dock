@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 import psycopg
 from fastapi import APIRouter, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from api.hooks import routing
@@ -29,7 +29,7 @@ from api.hooks.credentials import (  # noqa: F401
     hook_cli_credential,
     hook_mcp_credentials,
 )
-from api.hooks.limits import limit_refusal
+from api.hooks.limits import left_out_refusal, limit_refusal
 from api.hooks.questions import (
     _card_chat_of,
     ask_user_question,
@@ -37,15 +37,15 @@ from api.hooks.questions import (
     show_question_card,
 )
 from api.sessions.sessions import _session_payload, verify_session_match_async
-from auth import git_reads
+from auth import check_call, git_reads
 from auth.path_policy import (
     TIER_ADMIN,
     TIER_EDIT,
     TIER_READ,
     PathDecision,
     SecurityContext,
-    check_tool_access,
 )
+from core import check_pool
 from core.events import tool_roles
 from core.execution_layer import (
     ASK_MODE,
@@ -77,6 +77,7 @@ from core.session.session_state import (
     wait_for_permission,
     watch_prompt,
 )
+from services import path_roles
 from ws import wire_events as wire
 
 if TYPE_CHECKING:
@@ -166,6 +167,13 @@ class HookPermissionRequest(BaseModel):
     # recorded is kept under it, for the CLI's own ask that follows
     # (engine_prompts.note_gate_allow). Empty from an older gate script.
     tool_use_id: str = ""
+    # The folder Codex's own call for a patch names, which the patch's
+    # relative file names are judged in ("" is one that cannot be read).
+    # None for every other call and from an older gate script.
+    cwd: str | None = None
+    # The call of the shell line that handed Codex this patch ("" for a
+    # direct patch): only that line's Allow answers it.
+    parent_tool_use_id: str = ""
 
 
 # The ``hook_sent_at`` of the gate call being decided, for the park below
@@ -230,14 +238,32 @@ async def _wait_on_person(queue: asyncio.Queue, request_id: str, wait, *, chat_i
             logger.exception("Hook permission: the card of %s was not ended", request_id[:8])
 
 
+class CheckUnavailable(dict):
+    """A refusal because no reader of the command check lives
+    (``core/check_pool.py``). A plain deny for every caller, and for the
+    hook's stream once a byte of it has gone out. The hook's route answers
+    it as a 503 while its answer is still whole to give
+    (``_answer_with_keepalive``): the hook script holds such a call and asks
+    again, so the call runs when a reader is back and no round of the model
+    is spent on it."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(decision="deny", reason=reason)
+
+
 async def _answer_with_keepalive(decision, deny: dict):
     """The decision as plain JSON when it is quick; otherwise a streamed
     answer of whitespace keepalives and the JSON last. The stream always
     ends with one JSON object (``deny`` when the decision raised) and never
-    after it; a disconnect cancels the decision, so its wait is released."""
+    after it; a disconnect cancels the decision, so its wait is released.
+    A quick ``CheckUnavailable`` is answered as a 503 with its reason."""
     task = asyncio.ensure_future(decision)
     try:
-        return await asyncio.wait_for(asyncio.shield(task), _QUICK_S)
+        quick = await asyncio.wait_for(asyncio.shield(task), _QUICK_S)
+        if isinstance(quick, CheckUnavailable):
+            return JSONResponse(status_code=503, content={
+                "error": check_call.UNAVAILABLE_ERROR, "reason": quick["reason"]})
+        return quick
     except asyncio.TimeoutError:
         pass
     except BaseException:
@@ -282,7 +308,7 @@ async def hook_permission(req: HookPermissionRequest, authorization: str | None 
             req.session_id, req.tool_name, req.tool_input,
             live_permission_mode=req.permission_mode,
             wait_s=_prompt_wait_s(authorization, req.session_id),
-            tool_use_id=req.tool_use_id,
+            tool_use_id=req.tool_use_id, cwd=req.cwd, parent_tool_use_id=req.parent_tool_use_id,
         ),
         {"decision": "deny", "reason": "OtoDock could not decide this tool call"},
     )
@@ -341,7 +367,7 @@ def _park_interactive_on_dialog(session_id: str, tool_name: str) -> None:
 async def decide_tool_permission(
     session_id: str, tool_name: str, tool_input: dict | None = None,
     live_permission_mode: str = "", *, wait_s: float = PROMPT_WAIT_S,
-    tool_use_id: str = "",
+    tool_use_id: str = "", cwd: str | None = None, parent_tool_use_id: str = "",
 ) -> dict:
     """The single permission-decision authority for every execution layer.
 
@@ -388,14 +414,20 @@ async def decide_tool_permission(
     ask that follows it (``_record_gate_allow``): a Plan stage's, any allow
     where the hook is the only authority (Don't Ask, the unattended word),
     and the person's Allow on the hook's card in Ask.
+
+    ``cwd`` (Codex's own call for a patch) is the folder the patch's
+    relative file names are judged in (``check_tool_access``), and
+    ``parent_tool_use_id`` the shell line that handed the patch over: a
+    person's Allow of a line is kept under its ``tool_use_id`` for that
+    call alone (``_allow_keys``).
     """
     _pass1_out: dict = {}
     result = await _decide_tool_permission(
         session_id, tool_name, tool_input, _pass1_out, live_permission_mode,
-        wait_s=wait_s,
+        wait_s=wait_s, cwd=cwd, call_id=tool_use_id, parent_id=parent_tool_use_id,
     )
     if _pass1_out.get(_TERMINAL_ASK):
-        note_terminal_ask(session_id, tool_use_id)
+        note_terminal_ask(session_id, tool_use_id, judged=_pass1_out[_TERMINAL_ASK] == _JUDGED)
     if result.get("decision") == "allow" and tool_use_id:
         kind = _pass1_out.get(_GATE_RECORD) or (
             engine_prompts.HOOK_RECORD if _pass1_out.get(_GATE_MODE) in _HOOK_ONLY_MODES else "")
@@ -415,6 +447,8 @@ _GATE_MODE = "gate_mode"
 # The call went to a person's terminal, whose engine may ask on screen
 # (``session_state.note_terminal_ask``, ended at the call's PostToolUse).
 _TERMINAL_ASK = "terminal_ask"
+#: Its value for a call the terminal's own reviewer judges (``judged``).
+_JUDGED = "judged"
 #: The modes in which the hook is the only authority: every allow is recorded.
 _HOOK_ONLY_MODES = frozenset({DONT_ASK_MODE, UNATTENDED_MODE})
 #: ExitPlanMode's deny when the person pressed Cancel on the plan review.
@@ -523,6 +557,33 @@ def _call_key(role: str, tool_name: str, tool_input: dict) -> str:
             files = [path for _kind, path, _checks in _patch_files(tool_input)]
         return "files:" + "\n".join(sorted(str(f) for f in files)) if files else ""
     return ""
+
+
+def _patch_key(tool_name: str, tool_input: dict, line_id: str) -> str:
+    """What makes Codex's own PreToolUse for a patch the same call as the
+    shell line that handed it the patch: that line's call id and the patch
+    text. "" with no line: a direct patch takes no line's Allow."""
+    if not line_id or tool_roles.payload_of(tool_name) != tool_roles.PATCH:
+        return ""
+    text = tool_roles.payload_value(tool_name, tool_input)
+    return "patch:" + json.dumps([line_id, text]) if isinstance(text, str) and text else ""
+
+
+def _allow_keys(role: str, tool_name: str, tool_input: dict, call_id: str = "") -> list[str]:
+    """The keys a person's Allow on the hook's card is kept under: the
+    call's own, for the bridge's request for it. For a shell line that hands
+    a patch to Codex's own ``apply_patch`` (``patch_files.shell_patch``), also
+    the patch's files, for the bridge's request for that change, and the
+    patch under the line's ``call_id``, for the PreToolUse Codex raises for
+    it with that id as its parent: one write, one card."""
+    keys = [_call_key(role, tool_name, tool_input)]
+    if role == tool_roles.SHELL:
+        from auth.patch_files import shell_patch
+        body = shell_patch(str(tool_input.get("command") or ""))
+        if body:
+            patch = {"command": body}
+            keys += [_call_key(tool_roles.WRITE, "apply_patch", patch), _patch_key("apply_patch", patch, call_id)]
+    return [key for key in keys if key]
 
 
 def _remember_allowed_call(session_id: str, key: str) -> None:
@@ -640,12 +701,14 @@ async def _follow_terminal(session_id: str, mode: str, live: str) -> str:
 async def _decide_tool_permission(
     session_id: str, tool_name: str, tool_input: dict | None,
     _pass1_out: dict, live_permission_mode: str = "", *, wait_s: float = PROMPT_WAIT_S,
+    cwd: str | None = None, call_id: str = "", parent_id: str = "",
 ) -> dict:
     """Implementation of :func:`decide_tool_permission`. ``_pass1_out``
     carries Pass-1 side data (currently ``updated_input``) back to the
     wrapper without threading it through every mode-branch return."""
     call = await _ToolCall.resolve(session_id, tool_name, tool_input, _pass1_out,
-                                   live_permission_mode, wait_s=wait_s)
+                                   live_permission_mode, wait_s=wait_s, cwd=cwd,
+                                   call_id=call_id, parent_id=parent_id)
     _pass1_out[_GATE_MODE] = call.mode
     for stage in _STAGES:
         decision = await stage(call)
@@ -686,6 +749,12 @@ class _ToolCall:
     # The engine's live mode word with the call ("" for a call no hook
     # raised: the Codex bridge's requests).
     live: str = ""
+    # The folder Codex's own call for a patch names (None: none named).
+    cwd: str | None = None
+    # The hook's id for this call, and for Codex's own call for a patch the
+    # id of the shell line that handed it over ("" for none).
+    call_id: str = ""
+    parent_id: str = ""
     security_ctx: SecurityContext | None = field(init=False, repr=False)
     path_decision: PathDecision | None = field(init=False, repr=False)
     mcp_server: str = field(init=False, repr=False)
@@ -698,7 +767,8 @@ class _ToolCall:
     @classmethod
     async def resolve(cls, session_id: str, tool_name: str, tool_input: dict | None,
                       _pass1_out: dict, live_permission_mode: str, *,
-                      wait_s: float) -> "_ToolCall":
+                      wait_s: float, cwd: str | None = None, call_id: str = "",
+                      parent_id: str = "") -> "_ToolCall":
         """The call's facts: the platform's name and role for the tool, the
         session's mode and client (a meeting participant's are its chat's,
         an interactive terminal's live mode overrides), the hook activity
@@ -719,8 +789,16 @@ class _ToolCall:
         # on their own), the task list's reads, the checklist.
         auto_approved = role in _AUTO_APPROVED_ROLES
         # A file edit by path (auto-approved in Auto; a patch is not, and
-        # a delete never is).
+        # a delete never is), but for a shell's startup file, which runs
+        # before every later command: in Auto the engine's reviewer judges it.
+        # The bridge's change of several files lists them all (``_codex_paths``).
         file_edit = role == tool_roles.WRITE and payload == tool_roles.FILE_PATH
+        if file_edit:
+            security = get_session_security(session_id)
+            home = security.placement.home_dir if security is not None else ""
+            listed = tool_input.get("_codex_paths")
+            files = [tool_roles.payload_value(tool_name, tool_input), *(listed if isinstance(listed, list) else [])]
+            file_edit = not any(path_roles.is_shell_startup_file(str(f or ""), home) for f in files)
         mode = known_mode(get_session_mode(session_id))
         client_type = get_session_client_type(session_id)
         attended = session_kind.attended(client_type)
@@ -756,7 +834,7 @@ class _ToolCall:
         logger.info("Hook permission: session=%s, tool=%s, mode=%s, client=%s", session_id, tool_name, mode, client_type)
         return cls(session_id, tool_name, tool_input, _pass1_out, wait_s, layer, role,
                    auto_approved, file_edit, mode, client_type, route, reviews, attended,
-                   live_permission_mode)
+                   live_permission_mode, cwd, call_id, parent_id)
 
     async def no_context(self) -> dict | None:
         """A session with no security context is refused."""
@@ -969,10 +1047,14 @@ class _ToolCall:
             refusal = outside_floor(self.security_ctx, self.tool_name, self.role)
         else:
             refusal = unattended_floor(self.security_ctx, self.tool_name, self.role)
-        # The agent's tool limits (api/hooks/limits.py): the same floor for
-        # every session kind, read from the context the build resolved.
-        kind = "floor" if refusal else "limit"
-        refusal = refusal or limit_refusal(self.security_ctx, self.tool_name)
+        # A function of a tool the start left out, then the agent's tool
+        # limits (api/hooks/limits.py): the same floor for every session
+        # kind, read from the context the build resolved.
+        kind = "floor"
+        if not refusal:
+            refusal, kind = left_out_refusal(self.tool_name), "left out"
+        if not refusal:
+            refusal, kind = limit_refusal(self.security_ctx, self.tool_name), "limit"
         if refusal:
             logger.warning(
                 "Hook denied (%s): session=%s, tool=%s, agent=%s, reason=%s",
@@ -994,9 +1076,16 @@ class _ToolCall:
                 cast("SecurityContext", self.security_ctx).placement.machine_id, revoked
             )
             return {"decision": "deny", "reason": revoked}
-        self.path_decision, _new_plan_file = check_tool_access(
-            self.tool_name, self.tool_input or {}, cast("SecurityContext", self.security_ctx),
-        )
+        # The check reads the call's text, so it never runs on this loop: a
+        # reader process answers (``core/check_pool.py``). A reading that
+        # failed is a refusal with its own sentence.
+        tool_input = self.tool_input or {}
+        answer = await check_pool.read(self.session_id, check_call.Call(
+            check_call.ACCESS, cast("SecurityContext", self.security_ctx), tool_name=self.tool_name,
+            tool_input=tool_input, cwd=self.cwd))
+        self.path_decision = answer.path_decision(self.tool_name, tool_input)
+        if answer.failure:
+            return self._unread(answer)
         if not self.path_decision.allowed:
             logger.warning(
                 "Hook path denied: session=%s, tool=%s, "
@@ -1013,6 +1102,19 @@ class _ToolCall:
         if self.path_decision.updated_input is not None:
             self._pass1_out["updated_input"] = self.path_decision.updated_input
         return None
+
+    def _unread(self, answer: check_call.Answer) -> dict:
+        """The refusal of a call the check did not read: the failure's
+        sentence, and for want of a reader the kind the hook's route may
+        answer as a 503 (``CheckUnavailable``)."""
+        reason = check_call.sentence(answer.failure, self.tool_name)
+        logger.warning(
+            "Hook check failed: session=%s, tool=%s, agent=%s, failure=%s",
+            self.session_id, self.tool_name, cast("SecurityContext", self.security_ctx).agent, answer.failure,
+        )
+        if answer.failure == check_call.NO_WORKER:
+            return CheckUnavailable(reason)
+        return {"decision": "deny", "reason": reason}
 
     async def resolve_mcp_tier(self) -> dict | None:
         """An MCP tool's permission tier (never answers)."""
@@ -1150,7 +1252,7 @@ class _ToolCall:
 
     async def judge_mode(self) -> dict | None:
         """The judge profile: a judge reads, it does not write."""
-        # The judge profile (CHECKS.md): a check's judge session reads and
+        # The judge profile: a check's judge session reads and
         # never writes — the read tools and the read tier of the shell run, the
         # MCP tools the check listed run below the critical tier (the session
         # has no other MCPs), everything that writes is refused with a reason
@@ -1163,15 +1265,23 @@ class _ToolCall:
                     self.path_decision.permission_tier == "read"
                     and not getattr(self.path_decision, "destructive", False)):
                 return {"decision": "allow"}
+            reason = git_reads.JUDGE_REFUSAL
             if (self.role == tool_roles.SHELL and self.path_decision and self.path_decision.allowed
-                    and not getattr(self.path_decision, "destructive", False)
-                    and git_reads.read_only_git(tool_roles.payload_value(self.tool_name, self.tool_input))):
-                return {"decision": "allow"}
+                    and not getattr(self.path_decision, "destructive", False)):
+                command = tool_roles.payload_value(self.tool_name, self.tool_input)
+                answer = await check_pool.read(self.session_id, check_call.Call(
+                    check_call.GIT_READ, cast("SecurityContext", self.security_ctx), tool_name=self.tool_name,
+                    command=command if isinstance(command, str) else ""))
+                if answer.failure:
+                    return self._unread(answer)
+                # Only the check's own answer with no refusal lets the command run.
+                reason = answer.refusal
+                if not reason:
+                    return {"decision": "allow"}
             if (self.tool_name.startswith("mcp__")
                     and self.mcp_tier in ("open", "standard", "sensitive")):
                 return {"decision": "allow"}
-            return {"decision": "deny",
-                    "reason": "a judge reads, it does not write — report the finding instead"}
+            return {"decision": "deny", "reason": reason}
         return None
 
     async def dashboard(self) -> dict | None:
@@ -1203,6 +1313,11 @@ class _ToolCall:
                 if self.reviews:
                     # A satellite path rewrite rides the defer (the CLI
                     # applies it and its classifier judges the corrected call).
+                    # On a person's terminal the call is noted as judged: a
+                    # question shows there once the reviewer stopped judging.
+                    if (_is_interactive_session(self.session_id)
+                            and session_kind.attended(self.client_type)):
+                        self._pass1_out[_TERMINAL_ASK] = _JUDGED
                     return {"decision": "defer"}
                 if (_is_interactive_session(self.session_id)
                         and session_kind.attended(self.client_type)
@@ -1210,6 +1325,9 @@ class _ToolCall:
                     # As the terminal's residual below: a rewrite rides allow.
                     if self._pass1_out.get("updated_input") is not None:
                         return {"decision": "allow"}
+                    # The CLI's own rules decide, and a call they do not allow
+                    # is its question on screen (noted, as the residual below).
+                    self._pass1_out[_TERMINAL_ASK] = True
                     return {"decision": "defer"}
                 if not self.attended:
                     return self.refused_without_review()
@@ -1237,9 +1355,13 @@ class _ToolCall:
 
             # The bridge's request for a shell command or patch the person just
             # allowed through the hook's card (Codex asks again when the call
-            # crosses its sandbox): that Allow answers it, once.
-            if not self.live and self.role in (tool_roles.SHELL, tool_roles.WRITE):
-                key = _call_key(self.role, self.tool_name, self.tool_input)
+            # crosses its sandbox): that Allow answers it, once. So does the
+            # Allow of a shell line that handed Codex a patch answer Codex's
+            # own PreToolUse for that patch text with that line as its
+            # parent, once, which the path gate above judged as any patch.
+            if self.role in (tool_roles.SHELL, tool_roles.WRITE):
+                key = (_patch_key(self.tool_name, self.tool_input, self.parent_id) if self.live
+                       else _call_key(self.role, self.tool_name, self.tool_input))
                 if key and _take_allowed_call(self.session_id, key):
                     return {"decision": "allow"}
 
@@ -1284,14 +1406,13 @@ class _ToolCall:
             # Interactive TUI with a human at the keyboard: DEFER — the platform
             # has no opinion on the residual ask-tier, so the CLI's own
             # permission engine (the live Shift+Tab mode) governs, exactly like
-            # Claude Code outside the platform. Consequences, accepted and
-            # documented (PERMISSIONS.md + UPGRADING): trusted-dir Write/Edit
-            # run without a prompt in default mode (native CLI behavior,
-            # verified 2.1.215/changelog-reviewed to 2.1.243), and the old
-            # generic "OtoDock '<mode>' mode" prompt spam is gone. Hard denies
-            # (Pass-1) and the carve-outs below are unaffected; stored dontAsk
-            # still hard-allowed above (an explicit silence choice the TUI
-            # cannot express). Operator decision 2026-07-26.
+            # Claude Code outside the platform. In its default mode (Ask) the
+            # CLI asks before a Write or an Edit, under the workspace too, as
+            # Ask asks before a file change on every surface: a woken terminal
+            # waiting on that question tells its person (the ask is recorded
+            # below). Hard denies (Pass-1) and the carve-outs below are unaffected;
+            # stored dontAsk still hard-allowed above (an explicit silence
+            # choice the TUI cannot express).
             if _is_interactive_session(self.session_id) and session_kind.attended(self.client_type):
                 # A critical tool in Auto on an engine whose terminal cannot
                 # ask from the hook (Codex: the hook only denies, and in Auto
@@ -1321,10 +1442,12 @@ class _ToolCall:
                     }
                 # A satellite path rewrite only rides "allow"/"ask" — never lose
                 # it to silence (the tool would run against the sandbox-virtual
-                # path and fail). Write/Edit run promptless on allow, which
-                # matches their trusted-dir native behavior anyway.
+                # path and fail). It rides "ask": the CLI asks about the
+                # corrected call as it asks about a call with no rewrite, and
+                # an "allow" would run a file change in Ask unasked.
                 if self._pass1_out.get("updated_input") is not None:
-                    return {"decision": "allow"}
+                    self._pass1_out[_TERMINAL_ASK] = True
+                    return {"decision": "ask"}
                 # The engine's own rules decide; a call they do not allow is
                 # its question on screen (a woken terminal tells its person).
                 self._pass1_out[_TERMINAL_ASK] = True
@@ -1368,8 +1491,7 @@ class _ToolCall:
                 if self.mcp_tier != "critical" and _feeds_allow_memory(chat_id):
                     remember_session_tool_allow(self.session_id, self.tool_name)
             elif approved and self.live and self.role in (tool_roles.SHELL, tool_roles.WRITE):
-                key = _call_key(self.role, self.tool_name, self.tool_input)
-                if key:
+                for key in _allow_keys(self.role, self.tool_name, self.tool_input, self.call_id):
                     _remember_allowed_call(self.session_id, key)
             if approved and self.mode == ASK_MODE:
                 # The person allowed this call: the CLI's own ask for it

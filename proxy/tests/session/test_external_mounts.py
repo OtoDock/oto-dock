@@ -352,9 +352,10 @@ class TestCodexConfig:
             config_dir = tmp_path / ("outside" if apps_off else "own")
             config_dir.mkdir()
             _text, own = CodexCLIExecutionLayer._write_config_toml(config_dir, "P", apps_off=apps_off)
-            # The session's own switch, never in the home's shared file.
+            # The session's own switch rides its map; the home's shared file turns
+            # the account's apps off for every session.
             assert (own.get("features", {}).get("apps") is False) is apps_off
-            assert "apps =" not in (config_dir / "config.toml").read_text()
+            assert "\napps = false\n" in (config_dir / "config.toml").read_text()
 
     def test_the_web_key_is_written_only_for_an_outside_session_without_the_pick(self, tmp_path):
         from core.layers.codex.layer import CodexCLIExecutionLayer

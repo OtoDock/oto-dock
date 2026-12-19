@@ -1,0 +1,614 @@
+{
+ "after_cleanup": {
+  "00000000-0000-4000-8000-0000000000aa": false,
+  "sec-local": false,
+  "sec-phone": false
+ },
+ "cleanup_named_a_machine": {
+  "00000000-0000-4000-8000-0000000000aa": true,
+  "sec-local": false,
+  "sec-phone": true
+ },
+ "contexts": [
+  {
+   "built_for": "",
+   "decoded": {
+    "agent": "char-agent",
+    "agent_accounts": [],
+    "app_press": false,
+    "available_scopes": [
+     "user"
+    ],
+    "cli_session_id": "",
+    "config_visible": null,
+    "display_name": "Alice",
+    "email": "alice@example.test",
+    "external_channel": "",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "",
+    "external_verified": false,
+    "is_admin_agent": false,
+    "knowledge_libraries": [
+     [
+      "lib",
+      "",
+      true
+     ],
+     [
+      "docs",
+      "guides",
+      false
+     ]
+    ],
+    "knowledge_rw": false,
+    "no_shell": false,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [],
+    "outside_files_write": false,
+    "outside_grants": [],
+    "outside_knowledge": [],
+    "outside_web": false,
+    "persona_parts": "",
+    "placement": {
+     "agents_dir": "",
+     "allow_full_fs": false,
+     "claude_runtime_root": "",
+     "device_grants": [],
+     "exit_ok": false,
+     "exit_port": 0,
+     "exit_upstream": false,
+     "exit_why": "",
+     "has_display": null,
+     "home_dir": "",
+     "kind": "local",
+     "label": "",
+     "machine_id": "",
+     "mcps_dir": "",
+     "os": "",
+     "os_user": "",
+     "own_copy": false,
+     "reported_otodock_dir": "",
+     "satellite_version": "",
+     "session_homes": [],
+     "unresolved_home_dir": "",
+     "unresolved_otodock_dir": "",
+     "user_dirs": {}
+    },
+    "press_reach": "",
+    "principal": "user",
+    "read_only": false,
+    "role": "manager",
+    "role_cap": "",
+    "session_allowed_roots": [
+     "/srv/a",
+     "/srv/b"
+    ],
+    "session_scope": "user",
+    "ssh_hosts": [],
+    "subject_id": "",
+    "tool_limits": [],
+    "username": "alice",
+    "work_cwd": "/srv/a/work",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "decoded_equals_stored": true,
+   "entry": {
+    "_floor": 1700000000,
+    "_mode": "ask",
+    "agent": "char-agent",
+    "agent_accounts": [],
+    "app_press": false,
+    "available_scopes": [
+     "user"
+    ],
+    "cli_session_id": "",
+    "config_visible": null,
+    "display_name": "Alice",
+    "email": "alice@example.test",
+    "external_channel": "",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "",
+    "external_verified": false,
+    "is_admin_agent": false,
+    "knowledge_libraries": [
+     [
+      "lib",
+      "",
+      true
+     ],
+     [
+      "docs",
+      "guides",
+      false
+     ]
+    ],
+    "knowledge_rw": false,
+    "no_shell": false,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [],
+    "outside_files_write": false,
+    "outside_grants": [],
+    "outside_knowledge": [],
+    "outside_web": false,
+    "persona_parts": "",
+    "press_reach": "",
+    "principal": "user",
+    "read_only": false,
+    "role": "manager",
+    "role_cap": "",
+    "session_allowed_roots": [
+     "/srv/a",
+     "/srv/b"
+    ],
+    "session_scope": "user",
+    "ssh_hosts": [],
+    "subject_id": "",
+    "target_agents_dir": "",
+    "target_allow_full_fs": false,
+    "target_claude_runtime_root": "",
+    "target_device_grants": [],
+    "target_exit_ok": false,
+    "target_exit_port": 0,
+    "target_exit_upstream": false,
+    "target_exit_why": "",
+    "target_has_display": null,
+    "target_home_dir": "",
+    "target_kind": "local",
+    "target_label": "",
+    "target_machine_id": "",
+    "target_mcps_dir": "",
+    "target_os": "",
+    "target_os_user": "",
+    "target_otodock_dir": "",
+    "target_own_copy": false,
+    "target_satellite_version": "",
+    "target_session_homes": [],
+    "target_unresolved_home_dir": "",
+    "target_unresolved_otodock_dir": "",
+    "target_user_dirs": {},
+    "tool_limits": [],
+    "username": "alice",
+    "work_cwd": "/srv/a/work",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "fields_apart": [],
+   "live_state": [
+    "ask",
+    1700000000
+   ],
+   "mode": [
+    "ask",
+    "ask"
+   ],
+   "saved_at_is_a_number": true,
+   "sid": "sec-local",
+   "start_args": null,
+   "stored_cli_session_id": "",
+   "stored_equals_built": true
+  },
+  {
+   "built_for": "user-bob",
+   "decoded": {
+    "agent": "char-agent",
+    "agent_accounts": [
+     [
+      "tool",
+      "sub-1",
+      "Work"
+     ]
+    ],
+    "app_press": false,
+    "available_scopes": [
+     "user",
+     "agent"
+    ],
+    "cli_session_id": "00000000-0000-4000-8000-0000000000aa",
+    "config_visible": null,
+    "display_name": "",
+    "email": "",
+    "external_channel": "",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "",
+    "external_verified": false,
+    "is_admin_agent": true,
+    "knowledge_libraries": [],
+    "knowledge_rw": false,
+    "no_shell": true,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [],
+    "outside_files_write": false,
+    "outside_grants": [
+     [
+      "srv",
+      [
+       "read",
+       "write"
+      ]
+     ],
+     [
+      "srv2",
+      null
+     ]
+    ],
+    "outside_knowledge": [],
+    "outside_web": false,
+    "persona_parts": "",
+    "placement": {
+     "agents_dir": "/srv/agents",
+     "allow_full_fs": true,
+     "claude_runtime_root": "",
+     "device_grants": [
+      "browser",
+      "computer"
+     ],
+     "exit_ok": true,
+     "exit_port": 7000,
+     "exit_upstream": false,
+     "exit_why": "",
+     "has_display": true,
+     "home_dir": "/home/box",
+     "kind": "compute",
+     "label": "Box",
+     "machine_id": "compute-char",
+     "mcps_dir": "",
+     "os": "linux",
+     "os_user": "box",
+     "own_copy": false,
+     "reported_otodock_dir": "",
+     "satellite_version": "",
+     "session_homes": [
+      ".claude"
+     ],
+     "unresolved_home_dir": "",
+     "unresolved_otodock_dir": "",
+     "user_dirs": {
+      "desktop": "/home/box/Desktop"
+     }
+    },
+    "press_reach": "",
+    "principal": "user",
+    "read_only": false,
+    "role": "editor",
+    "role_cap": "",
+    "session_allowed_roots": [],
+    "session_scope": "user",
+    "ssh_hosts": [
+     [
+      "host",
+      "user"
+     ]
+    ],
+    "subject_id": "",
+    "tool_limits": [
+     [
+      "srv",
+      [
+       "read"
+      ]
+     ]
+    ],
+    "username": "bob",
+    "work_cwd": "",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "decoded_equals_stored": true,
+   "entry": {
+    "_built_for": "user-bob",
+    "_floor": 1700000000,
+    "_mode": "plan",
+    "_start": {
+     "files": [
+      "a.txt"
+     ],
+     "text": "begin"
+    },
+    "agent": "char-agent",
+    "agent_accounts": [
+     [
+      "tool",
+      "sub-1",
+      "Work"
+     ]
+    ],
+    "app_press": false,
+    "available_scopes": [
+     "user",
+     "agent"
+    ],
+    "cli_session_id": "00000000-0000-4000-8000-0000000000aa",
+    "config_visible": null,
+    "display_name": "",
+    "email": "",
+    "external_channel": "",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "",
+    "external_verified": false,
+    "is_admin_agent": true,
+    "knowledge_libraries": [],
+    "knowledge_rw": false,
+    "no_shell": true,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [],
+    "outside_files_write": false,
+    "outside_grants": [
+     [
+      "srv",
+      [
+       "read",
+       "write"
+      ]
+     ],
+     [
+      "srv2",
+      null
+     ]
+    ],
+    "outside_knowledge": [],
+    "outside_web": false,
+    "persona_parts": "",
+    "press_reach": "",
+    "principal": "user",
+    "read_only": false,
+    "role": "editor",
+    "role_cap": "",
+    "session_allowed_roots": [],
+    "session_scope": "user",
+    "ssh_hosts": [
+     [
+      "host",
+      "user"
+     ]
+    ],
+    "subject_id": "",
+    "target_agents_dir": "/srv/agents",
+    "target_allow_full_fs": true,
+    "target_claude_runtime_root": "",
+    "target_device_grants": [
+     "browser",
+     "computer"
+    ],
+    "target_exit_ok": true,
+    "target_exit_port": 7000,
+    "target_exit_upstream": false,
+    "target_exit_why": "",
+    "target_has_display": true,
+    "target_home_dir": "/home/box",
+    "target_kind": "compute",
+    "target_label": "Box",
+    "target_machine_id": "compute-char",
+    "target_mcps_dir": "",
+    "target_os": "linux",
+    "target_os_user": "box",
+    "target_otodock_dir": "",
+    "target_own_copy": false,
+    "target_satellite_version": "",
+    "target_session_homes": [
+     ".claude"
+    ],
+    "target_unresolved_home_dir": "",
+    "target_unresolved_otodock_dir": "",
+    "target_user_dirs": {
+     "desktop": "/home/box/Desktop"
+    },
+    "tool_limits": [
+     [
+      "srv",
+      [
+       "read"
+      ]
+     ]
+    ],
+    "username": "bob",
+    "work_cwd": "",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "fields_apart": [],
+   "live_state": [
+    "plan",
+    1700000000
+   ],
+   "mode": [
+    "plan",
+    "plan"
+   ],
+   "saved_at_is_a_number": true,
+   "sid": "00000000-0000-4000-8000-0000000000aa",
+   "start_args": {
+    "files": [
+     "a.txt"
+    ],
+    "text": "begin"
+   },
+   "stored_cli_session_id": "00000000-0000-4000-8000-0000000000aa",
+   "stored_equals_built": false
+  },
+  {
+   "built_for": "",
+   "decoded": {
+    "agent": "char-agent",
+    "agent_accounts": [],
+    "app_press": false,
+    "available_scopes": [
+     "user",
+     "agent"
+    ],
+    "cli_session_id": "",
+    "config_visible": false,
+    "display_name": "",
+    "email": "",
+    "external_channel": "phone",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "+100",
+    "external_verified": true,
+    "is_admin_agent": false,
+    "knowledge_libraries": [],
+    "knowledge_rw": false,
+    "no_shell": false,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [
+     "app"
+    ],
+    "outside_files_write": false,
+    "outside_grants": [],
+    "outside_knowledge": [
+     "kb"
+    ],
+    "outside_web": false,
+    "persona_parts": "",
+    "placement": {
+     "agents_dir": "",
+     "allow_full_fs": false,
+     "claude_runtime_root": "",
+     "device_grants": [],
+     "exit_ok": false,
+     "exit_port": 0,
+     "exit_upstream": false,
+     "exit_why": "",
+     "has_display": null,
+     "home_dir": "",
+     "kind": "user_remote",
+     "label": "",
+     "machine_id": "laptop-char",
+     "mcps_dir": "",
+     "os": "windows",
+     "os_user": "",
+     "own_copy": false,
+     "reported_otodock_dir": "",
+     "satellite_version": "",
+     "session_homes": [],
+     "unresolved_home_dir": "",
+     "unresolved_otodock_dir": "",
+     "user_dirs": {}
+    },
+    "press_reach": "",
+    "principal": "external",
+    "read_only": false,
+    "role": "viewer",
+    "role_cap": "",
+    "session_allowed_roots": [],
+    "session_scope": "agent",
+    "ssh_hosts": [],
+    "subject_id": "",
+    "tool_limits": [],
+    "username": "",
+    "work_cwd": "",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "decoded_equals_stored": true,
+   "entry": {
+    "_floor": 1700000000,
+    "_mode": "auto",
+    "agent": "char-agent",
+    "agent_accounts": [],
+    "app_press": false,
+    "available_scopes": [
+     "user",
+     "agent"
+    ],
+    "cli_session_id": "",
+    "config_visible": false,
+    "display_name": "",
+    "email": "",
+    "external_channel": "phone",
+    "external_claim": "",
+    "external_ephemeral": false,
+    "external_home": "",
+    "external_id": "+100",
+    "external_verified": true,
+    "is_admin_agent": false,
+    "knowledge_libraries": [],
+    "knowledge_rw": false,
+    "no_shell": false,
+    "no_web": false,
+    "open_line": false,
+    "outside_apps": [
+     "app"
+    ],
+    "outside_files_write": false,
+    "outside_grants": [],
+    "outside_knowledge": [
+     "kb"
+    ],
+    "outside_web": false,
+    "persona_parts": "",
+    "press_reach": "",
+    "principal": "external",
+    "read_only": false,
+    "role": "viewer",
+    "role_cap": "",
+    "session_allowed_roots": [],
+    "session_scope": "agent",
+    "ssh_hosts": [],
+    "subject_id": "",
+    "target_agents_dir": "",
+    "target_allow_full_fs": false,
+    "target_claude_runtime_root": "",
+    "target_device_grants": [],
+    "target_exit_ok": false,
+    "target_exit_port": 0,
+    "target_exit_upstream": false,
+    "target_exit_why": "",
+    "target_has_display": null,
+    "target_home_dir": "",
+    "target_kind": "user_remote",
+    "target_label": "",
+    "target_machine_id": "laptop-char",
+    "target_mcps_dir": "",
+    "target_os": "windows",
+    "target_os_user": "",
+    "target_otodock_dir": "",
+    "target_own_copy": false,
+    "target_satellite_version": "",
+    "target_session_homes": [],
+    "target_unresolved_home_dir": "",
+    "target_unresolved_otodock_dir": "",
+    "target_user_dirs": {},
+    "tool_limits": [],
+    "username": "",
+    "work_cwd": "",
+    "wrapup": "",
+    "wrapup_home": ""
+   },
+   "fields_apart": [],
+   "live_state": [
+    "auto",
+    1700000000
+   ],
+   "mode": [
+    "auto",
+    "auto"
+   ],
+   "saved_at_is_a_number": true,
+   "sid": "sec-phone",
+   "start_args": null,
+   "stored_cli_session_id": "",
+   "stored_equals_built": true
+  }
+ ],
+ "keys": [
+  "sec-local",
+  "00000000-0000-4000-8000-0000000000aa",
+  "sec-phone"
+ ],
+ "left_in_index": []
+}

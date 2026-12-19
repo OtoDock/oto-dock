@@ -6,7 +6,7 @@ import zlib from 'node:zlib'
 // Text assets worth a compressed sibling; fonts, images and audio are already
 // compressed and are skipped by extension. Anything under 1 KB is not worth
 // the extra file (the tiny Capacitor and OAuth chunks).
-const COMPRESSIBLE = new Set(['.js', '.css', '.svg', '.json', '.txt', '.html'])
+const COMPRESSIBLE = new Set(['.js', '.mjs', '.css', '.svg', '.json', '.txt', '.html'])
 const MIN_BYTES = 1024
 
 const brotli = promisify(zlib.brotliCompress)

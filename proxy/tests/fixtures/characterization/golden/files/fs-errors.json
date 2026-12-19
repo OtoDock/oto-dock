@@ -1,0 +1,182 @@
+{
+ "EACCES": {
+  "exception": "PermissionError",
+  "fs_error_reason": "OtoDock is not allowed to read or change this file.",
+  "fs_refusal": {
+   "detail": "OtoDock is not allowed to read or change this file.",
+   "status": 500
+  }
+ },
+ "EBUSY": {
+  "exception": "OSError",
+  "fs_error_reason": "The file is in use. Try again in a moment.",
+  "fs_refusal": {
+   "detail": "The file is in use. Try again in a moment.",
+   "status": 500
+  }
+ },
+ "EDQUOT": {
+  "exception": "OSError",
+  "fs_error_reason": "This folder reached its storage limit. An admin can raise it in Setup, System Settings.",
+  "fs_refusal": {
+   "detail": "This folder reached its storage limit. An admin can raise it in Setup, System Settings.",
+   "status": 507
+  }
+ },
+ "EEXIST": {
+  "exception": "FileExistsError",
+  "fs_error_reason": "Something with that name already exists.",
+  "fs_refusal": {
+   "detail": "Something with that name already exists.",
+   "status": 409
+  }
+ },
+ "EINVAL": {
+  "exception": "OSError",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "Could not change the file. The server log has the details.",
+   "status": 500
+  }
+ },
+ "EIO": {
+  "exception": "OSError",
+  "fs_error_reason": "The disk could not be read or written.",
+  "fs_refusal": {
+   "detail": "The disk could not be read or written.",
+   "status": 500
+  }
+ },
+ "EISDIR": {
+  "exception": "IsADirectoryError",
+  "fs_error_reason": "A folder is in the way of that file.",
+  "fs_refusal": {
+   "detail": "A folder is in the way of that file.",
+   "status": 409
+  }
+ },
+ "ELOOP": {
+  "exception": "OSError",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "Could not change the file. The server log has the details.",
+   "status": 500
+  }
+ },
+ "EMFILE": {
+  "exception": "OSError",
+  "fs_error_reason": "The server is busy. Try again in a moment.",
+  "fs_refusal": {
+   "detail": "The server is busy. Try again in a moment.",
+   "status": 500
+  }
+ },
+ "ENAMETOOLONG": {
+  "exception": "OSError",
+  "fs_error_reason": "The name is too long.",
+  "fs_refusal": {
+   "detail": "The name is too long.",
+   "status": 500
+  }
+ },
+ "ENFILE": {
+  "exception": "OSError",
+  "fs_error_reason": "The server is busy. Try again in a moment.",
+  "fs_refusal": {
+   "detail": "The server is busy. Try again in a moment.",
+   "status": 500
+  }
+ },
+ "ENOENT": {
+  "exception": "FileNotFoundError",
+  "fs_error_reason": "That file or folder no longer exists.",
+  "fs_refusal": {
+   "detail": "That file or folder no longer exists.",
+   "status": 404
+  }
+ },
+ "ENOSPC": {
+  "exception": "OSError",
+  "fs_error_reason": "The server's disk is full.",
+  "fs_refusal": {
+   "detail": "The server's disk is full.",
+   "status": 507
+  }
+ },
+ "ENOTDIR": {
+  "exception": "NotADirectoryError",
+  "fs_error_reason": "A file is in the way of that folder.",
+  "fs_refusal": {
+   "detail": "A file is in the way of that folder.",
+   "status": 409
+  }
+ },
+ "ENOTEMPTY": {
+  "exception": "OSError",
+  "fs_error_reason": "The folder is not empty.",
+  "fs_refusal": {
+   "detail": "The folder is not empty.",
+   "status": 500
+  }
+ },
+ "EPERM": {
+  "exception": "PermissionError",
+  "fs_error_reason": "OtoDock is not allowed to read or change this file.",
+  "fs_refusal": {
+   "detail": "OtoDock is not allowed to read or change this file.",
+   "status": 500
+  }
+ },
+ "EROFS": {
+  "exception": "OSError",
+  "fs_error_reason": "These files cannot be changed.",
+  "fs_refusal": {
+   "detail": "These files cannot be changed.",
+   "status": 500
+  }
+ },
+ "ETXTBSY": {
+  "exception": "OSError",
+  "fs_error_reason": "The file is in use. Try again in a moment.",
+  "fs_refusal": {
+   "detail": "The file is in use. Try again in a moment.",
+   "status": 500
+  }
+ },
+ "EXDEV": {
+  "exception": "OSError",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "Could not change the file. The server log has the details.",
+   "status": 500
+  }
+ },
+ "SafeFsError-ELOOP": {
+  "exception": "SafeFsError",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "That path is outside this agent's files.",
+   "status": 403
+  }
+ },
+ "SymlinkRefused-ELOOP": {
+  "exception": "SymlinkRefused",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "That path is outside this agent's files.",
+   "status": 403
+  }
+ },
+ "no-errno": {
+  "exception": "OSError",
+  "fs_error_reason": "Could not change the file. The server log has the details.",
+  "fs_refusal": {
+   "detail": "Could not change the file. The server log has the details.",
+   "status": 500
+  }
+ },
+ "shutil.Error": {
+  "exception": "Error",
+  "fs_error_reason": "Could not change the file. The server log has the details."
+ }
+}

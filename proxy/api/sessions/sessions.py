@@ -1,10 +1,11 @@
-"""Session management endpoints -- models, helpers, health, and a Direct
-LLM session's abort and close.
+"""Session management endpoints -- models, helpers, health, a session's
+close, and a Direct LLM session's abort.
 
 Also exports `verify_api_key_async` and `verify_session_match_async` for use by the
 `api.hooks` pieces.
 """
 
+import asyncio
 import hmac
 import logging
 
@@ -12,7 +13,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 
 import config
 from auth.providers import UserContext, get_current_user, require_admin
-from core.layers.direct import close_direct_session
+from core import background
+from core.session import (
+    chat_rebuild,
+    interactive_session,
+    prewarm_session_registry,
+    session_manager,
+)
 from core.session.session_state import get_pending_result
 from storage.agents import agent_store
 
@@ -23,7 +30,7 @@ router = APIRouter()
 # --- Auth ---
 
 # A session token names the person it was minted for (``user_sub``); that
-# person may be gone, or their credentials changed, since the mint. The
+# person may be gone, or signed out everywhere, since the mint. The
 # routes here judge that on the fast lane through ``auth.token_holder``,
 # whose answer cache the hook routes and the satellite tunnel share.
 from auth import token_holder
@@ -33,7 +40,7 @@ def _bearer_payload(authorization: str | None, *, accept_callback: bool = False)
     """The session token's payload, or None for the master key
     (service-to-service: Docker MCPs, the standalone scheduler, phone).
     401 for anything else. ``accept_callback``: a Docker tool's callback
-    token too (the five file callbacks, which the tool calls with the token
+    token too (the six tool callbacks, which the tool calls with the token
     its session's config handed it)."""
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
@@ -52,10 +59,12 @@ def _bearer_payload(authorization: str | None, *, accept_callback: bool = False)
     return payload
 
 
-async def verify_api_key_async(authorization: str | None) -> None:
+async def verify_api_key_async(authorization: str | None, *, accept_callback: bool = False) -> None:
     """Validate a Bearer token: the master API key, or a session JWT whose
-    person still exists and which is current."""
-    payload = _bearer_payload(authorization)
+    person still exists and which is current. ``accept_callback``: a Docker
+    tool's callback token as well, for a callback that judges the caller
+    before it reads a body."""
+    payload = _bearer_payload(authorization, accept_callback=accept_callback)
     if payload is not None and not await token_holder.holder_ok(payload):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -93,7 +102,7 @@ async def verify_session_match_async(authorization: str | None, session_id: str,
     resources for session B) and judge its holder. The master API key
     bypasses the check (service-to-service: Docker MCPs on the platform,
     the phone server, the standalone scheduler). ``accept_callback``: the
-    five file callbacks take a Docker tool's callback token as well."""
+    six tool callbacks take a Docker tool's callback token as well."""
     payload = _session_payload(authorization, session_id, accept_callback=accept_callback)
     if payload is not None and not await token_holder.holder_ok(payload):
         raise HTTPException(status_code=401, detail="Invalid API key")
@@ -140,7 +149,7 @@ async def admin_health(user: UserContext | None = Depends(get_current_user)):
     """The version payload (the admin footer, the fleet and version checks)
     and the loop's telemetry, for a platform admin."""
     require_admin(user)
-    from core import drain, log_queue, loop_watchdog
+    from core import check_pool, drain, log_queue, loop_watchdog
     from core.session.session_manager import get_all_layers
     from services.infra import health_parts
     from storage import pg
@@ -165,6 +174,8 @@ async def admin_health(user: UserContext | None = Depends(get_current_user)):
         # the descriptor headroom (how many sockets exhaust the proxy: never
         # in the public answer).
         "loop": loop_watchdog.stats(),
+        # The command check's readers and what they counted (core/check_pool.py).
+        "check": check_pool.stats(),
         "log": log_queue.stats(),
         "db": pg.pool_stats(),
         "fds": loop_watchdog.fd_stats(),
@@ -208,22 +219,28 @@ async def get_session_pending(session_id: str, authorization: str | None = Heade
     return result
 
 
-@router.post("/v1/sessions/{session_id}/abort")
-async def abort_session_endpoint(session_id: str, authorization: str | None = Header(None)):
-    """Stop a Direct LLM session the platform holds (its session is closed).
-    A session a machine runs is not found here: its Stop goes through its
-    chat."""
-    await verify_session_match_async(authorization, session_id)
-    killed = await close_direct_session(session_id)
-    logger.info("Abort request: session=%s, killed=%s", session_id, killed)
-    return {"status": "aborted" if killed else "not_found", "session_id": session_id}
+async def _end(session_id: str) -> bool:
+    """Everything that runs under the id, closed by the one owner of a close,
+    its machine there or not. False when nothing does. A turn that runs on it
+    ends first, as a Stop ends it: the chat's row says it was stopped before
+    anything ends, and what waits goes back to its authors."""
+    if session_manager.live_session(session_id) is None and interactive_session.get(session_id) is None:
+        return False
+    # The close forgets that it was stopped: who runs the turn reads it first.
+    await chat_rebuild.stop_running_turn(session_id, by=chat_rebuild.STOP_BY_PLATFORM)
+    await prewarm_session_registry.claim(session_id)
+    return await chat_rebuild.close_chat_session(
+        {"session_id": session_id}, reason="close route", require_idle=False, lock=False,
+        drop_away=True, terminal_by_id=True)
 
 
 @router.delete("/v1/sessions/{session_id}")
 async def close_session_endpoint(session_id: str, authorization: str | None = Header(None)):
-    """Close a Direct LLM session the platform holds. A session a machine
-    runs is not found here: its chat's close ends it."""
+    """Close a session, whatever engine runs it and wherever, a machine's and
+    a terminal's too. Its chat and its history stay."""
     await verify_session_match_async(authorization, session_id)
-    closed = await close_direct_session(session_id)
+    # Not cut with the request: the one who asks may be the process that ends,
+    # and a close that stops half-way leaks what the id holds.
+    closed = await asyncio.shield(background.spawn(_end(session_id), name="close", owner="sessions"))
     logger.info("Close session request: session=%s, closed=%s", session_id, closed)
     return {"status": "closed" if closed else "not_found", "session_id": session_id}

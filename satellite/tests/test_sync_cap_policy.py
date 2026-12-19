@@ -14,8 +14,8 @@ import hashlib
 import pytest
 
 from satellite.host import satellite_policy
+from satellite.tests.push_now import push_now
 from satellite.transport import file_sync
-from satellite.transport.file_sync import apply_file_push
 
 
 @pytest.fixture(autouse=True)
@@ -65,10 +65,10 @@ def test_inline_write_enforces_policy_cap(tmp_path):
     satellite_policy.set_policy({"sync_max_file_bytes": 8})
     agent = tmp_path / "agent"
     agent.mkdir()
-    with pytest.raises(ValueError, match="MAX_FILE_SIZE"):
-        apply_file_push(agent, _write_msg("workspace/big.bin", b"x" * 9))
+    refused = push_now(agent, _write_msg("workspace/big.bin", b"x" * 9))
+    assert refused.status == "error" and "MAX_FILE_SIZE" in refused.fields["error"]
     # At/below the cap commits fine.
-    apply_file_push(agent, _write_msg("workspace/ok.bin", b"x" * 8))
+    assert push_now(agent, _write_msg("workspace/ok.bin", b"x" * 8)).status == "ok"
     assert (agent / "workspace" / "ok.bin").read_bytes() == b"x" * 8
 
 
@@ -77,15 +77,15 @@ def test_chunked_write_enforces_policy_cap(tmp_path):
     agent = tmp_path / "agent"
     agent.mkdir()
     data = b"x" * 12
-    with pytest.raises(ValueError, match="MAX_FILE_SIZE"):
-        apply_file_push(agent, {
-            "path": "workspace/big.bin",
-            "action": "write_chunk",
-            "chunk_index": 0,
-            "total_chunks": 1,
-            "content_b64": base64.b64encode(data).decode(),
-            "hash": "sha256:" + hashlib.sha256(data).hexdigest(),
-        })
+    refused = push_now(agent, {
+        "path": "workspace/big.bin",
+        "action": "write_chunk",
+        "chunk_index": 0,
+        "total_chunks": 1,
+        "content_b64": base64.b64encode(data).decode(),
+        "hash": "sha256:" + hashlib.sha256(data).hexdigest(),
+    })
+    assert refused.status == "error" and "MAX_FILE_SIZE" in refused.fields["error"]
     # The staged .partial must not be left behind.
     assert not list(agent.rglob("*.partial"))
 

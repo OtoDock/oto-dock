@@ -111,6 +111,7 @@ RELAY_ERROR_MESSAGES = {
         "OtoDock does not host this model. "
         "Pick a hosted model, or use your own API key for it."
     ),
+    "relay_busy": "OtoDock is busy right now. Try again in a minute.",
     "activation_limit_reached": (
         "This license is already active on another install. "
         "Deactivate it there first, or use Move license."
@@ -166,6 +167,20 @@ CALLBACK_ERROR_MESSAGES = {
 RATE_LIMITED = "rate_limited"
 
 
+# A refusal the relay marks ``"reason": "switched_off"`` beside its code: a model or a
+# service OtoDock switched off for a while, by the code it comes with.
+RELAY_PAUSED_MESSAGES = {
+    "model_not_allowed": (
+        "OtoDock has paused this model for a while. "
+        "Try again later, or pick another hosted model."
+    ),
+    "vendor_disabled": (
+        "OtoDock has paused this service for a while. "
+        "Try again later, or use your own API key."
+    ),
+}
+
+
 def relay_error_message(code: str, default: str = "") -> str:
     """Map a relay rejection code to a user-facing message."""
     message = RELAY_ERROR_MESSAGES.get(code) if isinstance(code, str) else None
@@ -173,6 +188,43 @@ def relay_error_message(code: str, default: str = "") -> str:
         return message
     logger.warning("The OtoDock relay refused with a code that has no sentence: %r", code)
     return default or _UNKNOWN_REFUSAL
+
+
+def relay_refusal_message(refusal: Any, default: str, *, endpoint_url: str | None) -> str:
+    """The sentence for a provider call the relay refused, ``default`` for any
+    other failure. The one reading of a passthrough's refusal: the Direct LLM
+    chat's error and the titles' last attempt both take it.
+
+    ``refusal`` is what the caller holds: the error the provider's SDK raised,
+    an adapter's error that chains it, or the answer's body. ``endpoint_url`` is
+    the base the call went to: one outside ``OTODOCK_RELAY_BASE`` keeps
+    ``default``, since another server's ``detail`` is not the relay's code. The
+    relay refuses with its code as the body's ``detail``. ``"reason":
+    "switched_off"`` beside it marks a model or a service OtoDock paused for a
+    while, which says so. Any other code reads as :func:`relay_error_message`,
+    and a body with no code (a vendor's own error passed through carries
+    ``error``) keeps ``default``."""
+    base = (config.OTODOCK_RELAY_BASE or "").rstrip("/")
+    if not base or not (endpoint_url or "").startswith(base + "/"):
+        return default
+    body = refusal if isinstance(refusal, dict) else _error_body(refusal)
+    if not isinstance(body, dict) or not isinstance(body.get("detail"), str):
+        return default
+    code = body["detail"]
+    if body.get("reason") == "switched_off" and code in RELAY_PAUSED_MESSAGES:
+        return RELAY_PAUSED_MESSAGES[code]
+    return relay_error_message(code, default)
+
+
+def _error_body(error: Any) -> dict | None:
+    """The answer's body an SDK's error carries (``.body``), on the error
+    itself or on the one it chains: the adapters raise their own error
+    ``from`` the SDK's."""
+    for err in (error, getattr(error, "__cause__", None)):
+        body = getattr(err, "body", None)
+        if isinstance(body, dict):
+            return body
+    return None
 
 
 # Where the install stores the relay's per-install event forward secret
@@ -742,14 +794,15 @@ _app_info_lock = threading.Lock()
 _APP_INFO_TTL_S = 60.0
 
 
-def _relay_post_sync(path: str, payload: dict) -> dict:
+def _relay_post_sync(path: str, payload: dict, *, timeout: float = _RELAY_TIMEOUT_SECONDS) -> dict:
     """``_relay_post`` for a synchronous caller (a config build in a thread),
-    on the pinned sync client as ``mint_session_token`` uses."""
+    on the pinned sync client as ``mint_session_token`` uses. ``timeout``
+    is the client's wait for each step of the call (connect, send, read)."""
     from services.infra import pinned_http
 
     base = config.OTODOCK_RELAY_BASE.rstrip("/")
     with pinned_http.checked_sync_client(
-            base, pinned_http.control_plane, timeout=_RELAY_TIMEOUT_SECONDS) as client:
+            base, pinned_http.control_plane, timeout=timeout) as client:
         resp = client.post(f"{base}{path}", json=payload)
     if 400 <= resp.status_code < 500:
         raise RelayError(_refusal_code(resp))
@@ -836,6 +889,45 @@ def oauth_app_relist(*, provider_id: str, access_token: str) -> None:
     _relay_post_sync("/v1/oauth/app-relist", {
         **_relay_identity(), "provider_id": provider_id, "access_token": access_token,
     })
+
+
+# A session's build waits this long for each step of a narrowed-token call.
+SCOPED_TIMEOUT_SECONDS = 5.0
+
+
+def oauth_app_scoped_token(
+    *, provider_id: str, access_token: str, target_id: int,
+    repositories: list[str], permissions: dict[str, str],
+) -> dict:
+    """A user token of OtoDock's hosted GitHub App that GitHub narrows to
+    ``repositories`` of the installation account ``target_id``, made from
+    ``access_token`` (the account's own user token, never a narrowed one)
+    with ``permissions``: ``{access_token, expires_at}``, ``expires_at`` as
+    GitHub wrote it. Synchronous, waits ``SCOPED_TIMEOUT_SECONDS``;
+    ``RelayError`` on a refusal, an httpx error when the relay does not
+    answer, ``ValueError`` on an answer of another shape."""
+    _require_relay()
+    data = _relay_post_sync("/v1/oauth/app-scoped-token", {
+        **_relay_identity(), "provider_id": provider_id, "access_token": access_token,
+        "target_id": target_id, "repositories": list(repositories), "permissions": dict(permissions),
+    }, timeout=SCOPED_TIMEOUT_SECONDS)
+    token = data.get("access_token") if isinstance(data, dict) else None
+    expires_at = data.get("expires_at") if isinstance(data, dict) else None
+    if not (isinstance(token, str) and token and isinstance(expires_at, str) and expires_at):
+        raise ValueError("the relay's narrowed token answer has another shape")
+    return {"access_token": token, "expires_at": expires_at}
+
+
+def oauth_app_scoped_end(*, provider_id: str, access_token: str) -> bool:
+    """Ask the relay to end one narrowed token at GitHub: True when GitHub
+    then refuses it. Synchronous, waits ``SCOPED_TIMEOUT_SECONDS``;
+    ``RelayError`` on a refusal, an httpx error when the relay does not
+    answer."""
+    _require_relay()
+    data = _relay_post_sync("/v1/oauth/app-scoped-end", {
+        **_relay_identity(), "provider_id": provider_id, "access_token": access_token,
+    }, timeout=SCOPED_TIMEOUT_SECONDS)
+    return isinstance(data, dict) and data.get("ended") is True
 
 
 async def oauth_authorize_url(

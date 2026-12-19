@@ -1,0 +1,212 @@
+{
+ "darwin": [
+  [
+   "C:/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "C:\\Users\\e\\x.txt",
+   "admitted"
+  ],
+  [
+   "d:/data/report.pdf",
+   "admitted"
+  ],
+  [
+   "/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "\\Users\\e\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\Users\\\\e\\\\x.txt'"
+  ],
+  [
+   "//server/share/x.txt",
+   "admitted"
+  ],
+  [
+   "\\\\localhost\\c$\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\\\\\localhost\\\\c$\\\\x.txt'"
+  ],
+  [
+   "\\\\?\\C:\\Users\\e\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\\\\\?\\\\C:\\\\Users\\\\e\\\\x.txt'"
+  ],
+  [
+   "//./C:/x.txt",
+   "admitted"
+  ],
+  [
+   "C:x.txt",
+   "ValueError: satellite-host path must be absolute: 'C:x.txt'"
+  ],
+  [
+   "relative\\x.txt",
+   "ValueError: satellite-host path must be absolute: 'relative\\\\x.txt'"
+  ],
+  [
+   "C:/a/../b",
+   "ValueError: satellite-host path contains '..': 'C:/a/../b'"
+  ],
+  [
+   "C:\\a\\..\\b",
+   "ValueError: satellite-host path contains '..': 'C:\\\\a\\\\..\\\\b'"
+  ],
+  [
+   "/home/e/a/../b",
+   "ValueError: satellite-host path contains '..': '/home/e/a/../b'"
+  ],
+  [
+   "/home/e/x.txt",
+   "admitted"
+  ],
+  [
+   "",
+   "ValueError: empty satellite-host path"
+  ],
+  [
+   "C:/a\u0000b",
+   "ValueError: path contains NUL byte"
+  ]
+ ],
+ "linux": [
+  [
+   "C:/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "C:\\Users\\e\\x.txt",
+   "admitted"
+  ],
+  [
+   "d:/data/report.pdf",
+   "admitted"
+  ],
+  [
+   "/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "\\Users\\e\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\Users\\\\e\\\\x.txt'"
+  ],
+  [
+   "//server/share/x.txt",
+   "admitted"
+  ],
+  [
+   "\\\\localhost\\c$\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\\\\\localhost\\\\c$\\\\x.txt'"
+  ],
+  [
+   "\\\\?\\C:\\Users\\e\\x.txt",
+   "ValueError: satellite-host path must be absolute: '\\\\\\\\?\\\\C:\\\\Users\\\\e\\\\x.txt'"
+  ],
+  [
+   "//./C:/x.txt",
+   "admitted"
+  ],
+  [
+   "C:x.txt",
+   "ValueError: satellite-host path must be absolute: 'C:x.txt'"
+  ],
+  [
+   "relative\\x.txt",
+   "ValueError: satellite-host path must be absolute: 'relative\\\\x.txt'"
+  ],
+  [
+   "C:/a/../b",
+   "ValueError: satellite-host path contains '..': 'C:/a/../b'"
+  ],
+  [
+   "C:\\a\\..\\b",
+   "ValueError: satellite-host path contains '..': 'C:\\\\a\\\\..\\\\b'"
+  ],
+  [
+   "/home/e/a/../b",
+   "ValueError: satellite-host path contains '..': '/home/e/a/../b'"
+  ],
+  [
+   "/home/e/x.txt",
+   "admitted"
+  ],
+  [
+   "",
+   "ValueError: empty satellite-host path"
+  ],
+  [
+   "C:/a\u0000b",
+   "ValueError: path contains NUL byte"
+  ]
+ ],
+ "windows": [
+  [
+   "C:/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "C:\\Users\\e\\x.txt",
+   "admitted"
+  ],
+  [
+   "d:/data/report.pdf",
+   "admitted"
+  ],
+  [
+   "/Users/e/x.txt",
+   "admitted"
+  ],
+  [
+   "\\Users\\e\\x.txt",
+   "admitted"
+  ],
+  [
+   "//server/share/x.txt",
+   "ValueError: satellite-host path '//server/share/x.txt' is a network or device path, which sessions cannot use; state the drive path (C:/...)"
+  ],
+  [
+   "\\\\localhost\\c$\\x.txt",
+   "ValueError: satellite-host path '\\\\\\\\localhost\\\\c$\\\\x.txt' is a network or device path, which sessions cannot use; state the drive path (C:/...)"
+  ],
+  [
+   "\\\\?\\C:\\Users\\e\\x.txt",
+   "ValueError: satellite-host path '\\\\\\\\?\\\\C:\\\\Users\\\\e\\\\x.txt' is a network or device path, which sessions cannot use; state the drive path (C:/...)"
+  ],
+  [
+   "//./C:/x.txt",
+   "ValueError: satellite-host path '//./C:/x.txt' is a network or device path, which sessions cannot use; state the drive path (C:/...)"
+  ],
+  [
+   "C:x.txt",
+   "ValueError: satellite-host path must be absolute: 'C:x.txt'"
+  ],
+  [
+   "relative\\x.txt",
+   "ValueError: satellite-host path must be absolute: 'relative\\\\x.txt'"
+  ],
+  [
+   "C:/a/../b",
+   "ValueError: satellite-host path contains '..': 'C:/a/../b'"
+  ],
+  [
+   "C:\\a\\..\\b",
+   "ValueError: satellite-host path contains '..': 'C:\\\\a\\\\..\\\\b'"
+  ],
+  [
+   "/home/e/a/../b",
+   "ValueError: satellite-host path contains '..': '/home/e/a/../b'"
+  ],
+  [
+   "/home/e/x.txt",
+   "admitted"
+  ],
+  [
+   "",
+   "ValueError: empty satellite-host path"
+  ],
+  [
+   "C:/a\u0000b",
+   "ValueError: path contains NUL byte"
+  ]
+ ]
+}

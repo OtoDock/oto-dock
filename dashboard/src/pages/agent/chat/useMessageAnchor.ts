@@ -18,7 +18,7 @@ import type { useSearchParams } from 'react-router-dom'
 
 import type { DisplayMessage } from '../../../components/chat/types'
 import type { OlderPage } from '../../../hooks/useChatMessages'
-import { storedRowId } from '../../../lib/messageBlocks'
+import { storedRowId } from '../../../lib/chat/storedBubbles'
 
 /** About a thousand rows back; a reply further up is not looked for. */
 export const MAX_PAGES = 20

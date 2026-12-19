@@ -82,7 +82,9 @@ def test_collabora_fetches_what_a_document_links_unless_the_backend_removes_it(c
     listener.hits.clear()
     probes = [book, chunk, engine_probes.theme_picture_deck(tmp_path / "in" / "deck.pptx", base),
               engine_probes.function_book(tmp_path / "in" / "functions.xlsx", base),
-              engine_probes.field_document(tmp_path / "in" / "fields.docx", base)]
+              engine_probes.field_document(tmp_path / "in" / "fields.docx", base),
+              engine_probes.dde_book(tmp_path / "in" / "dde.xlsx", base),
+              engine_probes.dde_document(tmp_path / "in" / "dde.docx", base)]
     with caplog.at_level("INFO", logger="file-tools"):
         for probe in probes:
             pdf = asyncio.run(render_engine.to_pdf(str(probe), out_dir=str(tmp_path / "out")))

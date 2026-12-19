@@ -123,7 +123,7 @@ def test_step_token_is_single_use():
     # Success spent it: replay with a valid code is rejected outright.
     resp = client.post("/auth/login/2fa", json={"totp_session_token": step_token, "code": code})
     assert resp.status_code == 401
-    assert "expired" in resp.json()["detail"].lower()
+    assert resp.json()["detail"] == totp_mod.STEP_EXPIRED
 
 
 def test_recovery_code_login_consumes_the_code():
@@ -300,3 +300,79 @@ def test_the_migration_adds_the_step_column_to_a_populated_table():
         row = conn.execute("SELECT totp_last_step FROM users WHERE sub=%s", (sub,)).fetchone()
         assert row["totp_last_step"] == 0
         conn.rollback()
+
+
+def test_a_second_step_begun_before_a_password_change_does_not_complete_after_it():
+    sub = _mk_user()
+    setup = _enroll()
+    step_token = _login()["totp_session_token"]
+    db.set_user_password(sub, hash_password(_PW))
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": step_token,
+                                                "code": _next_code(setup["secret"])})
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": totp_mod.PASSWORD_CHANGED_DURING_SIGN_IN, totp_mod.START_AGAIN: True}
+    # A wrong code keeps the page on its step: no mark.
+    step_token = _login()["totp_session_token"]
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": step_token, "code": "000000"})
+    assert resp.status_code == 401 and totp_mod.START_AGAIN not in resp.json()
+    # A sign-in begun after the change completes, also within the same second.
+    step_token = _login()["totp_session_token"]
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": step_token,
+                                                "code": _next_code(setup["secret"])})
+    assert resp.status_code == 200, resp.text
+
+
+def test_a_second_step_compares_the_change_its_first_step_read():
+    """A change that lands after the first step read the account and before
+    its token was minted voids the step too, and an expired step sends the
+    page back to the first."""
+    sub = _mk_user()
+    setup = _enroll()
+    read_before = db.get_user(sub)["password_changed_at"]
+    db.set_user_password(sub, hash_password(_PW))
+    late = totp_mod.create_2fa_session_token(sub, read_before)
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": late, "code": _next_code(setup["secret"])})
+    assert resp.status_code == 401 and resp.json()[totp_mod.START_AGAIN] is True
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": "not-a-token", "code": "123456"})
+    assert resp.json() == {"detail": totp_mod.STEP_EXPIRED, totp_mod.START_AGAIN: True}
+    fresh = totp_mod.create_2fa_session_token(sub, db.get_user(sub)["password_changed_at"])
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": fresh, "code": _next_code(setup["secret"])})
+    assert resp.status_code == 200, resp.text
+
+
+
+def test_a_step_from_before_the_update_is_read_by_its_issue_time():
+    """A step token minted before the step carried the change time (a
+    sign-in under way while the install updated) completes when the
+    password did not change after it was issued, and starts again when it
+    did."""
+    from auth import tokens
+    sub = _mk_user()
+    setup = _enroll()
+    db.set_user_password(sub, hash_password(_PW))
+    assert db.get_user(sub)["password_changed_at"]
+
+    def older_step(issued: int) -> str:
+        return tokens.mint(tokens.TWO_FACTOR, {"sub": sub, "purpose": "2fa", "jti": f"older-{issued}",
+                                               "iat": issued, "exp": issued + 300})
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": older_step(int(time.time()) - 60),
+                                                "code": _next_code(setup["secret"])})
+    assert resp.status_code == 401 and resp.json()[totp_mod.START_AGAIN] is True
+    time.sleep(1.1)  # an issue time counts whole seconds: one past the change
+    resp = client.post("/auth/login/2fa", json={"totp_session_token": older_step(int(time.time())),
+                                                "code": _next_code(setup["secret"])})
+    assert resp.status_code == 200, resp.text
+
+def test_the_reset_link_and_the_trusted_mark_ask_the_same_question():
+    from datetime import datetime, timezone
+
+    from auth.password import issued_before_password_change
+    changed = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+    user = {"password_changed_at": changed.isoformat()}
+    at = changed.timestamp()
+    assert issued_before_password_change(at - 1, user) is True
+    assert issued_before_password_change(at + 0.5, user) is False
+    assert issued_before_password_change(at - 3, user, grace_s=5) is False
+    assert issued_before_password_change(at - 6, user, grace_s=5) is True
+    assert issued_before_password_change(at - 1, {"password_changed_at": ""}) is False
+    assert issued_before_password_change(at, {"password_changed_at": "not a time"}) is True

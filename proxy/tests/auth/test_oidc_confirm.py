@@ -1,4 +1,4 @@
-"""The identity-provider confirm (SHARING.md "The confirm"): an account
+"""The identity-provider confirm: an account
 that signed in through the provider proves the person at the keyboard
 with a round trip there. The start route mints the same login URL a
 sign-in uses, carrying a confirm-purpose state (a new login is asked for
@@ -359,18 +359,54 @@ def _login_with(monkeypatch, *, sub, email, verified):
     return c.post("/auth/callback", json={"code": "c", "state": state})
 
 
-def test_an_unverified_email_that_another_account_uses_is_refused(monkeypatch):
-    """F66, the operator's answer (2026-10-02): an unverified email is kept,
-    unless another account here already uses it."""
+def test_single_sign_on_with_a_password_accounts_email_is_refused(monkeypatch, caplog):
+    """A new single sign-on account whose email another account here uses is
+    refused with one sentence that sends the person to an admin, whether the
+    provider vouches for the email or not: nothing is made and nothing is
+    merged. The log says which, for the admin. An address nobody uses signs
+    in."""
     monkeypatch.setattr(identity, "check_seat_limit", lambda: (True, 1, 99))
-    r = _login_with(monkeypatch, sub="oidc-new-1", email=f"{LOCAL}@test.com", verified=False)
-    assert r.status_code == 403 and "does not confirm this email" in r.json()["detail"]
-    assert task_store.get_user("oidc-new-1") is None
-    # The provider vouching for it, or an address nobody uses, signs in.
-    assert _login_with(monkeypatch, sub="oidc-new-2", email="fresh-address@test.com",
+    for sub, email, verified, said in (("oidc-new-1", f"{LOCAL}@test.com", False, "does not confirm"),
+                                       ("oidc-new-2", f"{LOCAL.upper()}@test.com", True, "confirms")):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="otodock"):
+            r = _login_with(monkeypatch, sub=sub, email=email, verified=verified)
+        assert (r.status_code, r.json()["detail"]) == (403, identity.SSO_EMAIL_TAKEN)
+        assert task_store.get_user(sub) is None
+        assert [rec.getMessage().endswith(f"(the provider {said} the email)") for rec in caplog.records
+                if "OIDC login refused" in rec.getMessage()] == [True]
+    assert [u["sub"] for u in task_store.users_with_email(f"{LOCAL}@test.com")] == [LOCAL]
+    assert _login_with(monkeypatch, sub="oidc-new-3", email="fresh-address@test.com",
                        verified=False).status_code == 200
-    assert _login_with(monkeypatch, sub="oidc-new-3", email=f"{LOCAL}@test.com",
-                       verified=True).status_code == 200
+
+
+def test_an_existing_single_sign_on_account_keeps_signing_in_when_its_email_is_taken(monkeypatch):
+    """Its provider now sends an email another account here uses: the
+    account signs in, keeps the email it had, and the admins are told once."""
+    from api.auth import admin_users
+    from services.notifications import notification_manager
+    told = AsyncMock(return_value=[])
+    monkeypatch.setattr(notification_manager, "fire_notification", told)
+    for verified in (False, True, True):
+        r = _login_with(monkeypatch, sub=SUB, email=f"{LOCAL}@Test.com", verified=verified)
+        assert r.status_code == 200, r.text
+        assert task_store.get_user(SUB)["email"] == f"{SUB}@test.com"
+    assert told.await_count == 1
+    kwargs = told.await_args.kwargs
+    assert (kwargs["title"], kwargs["scope"]) == (admin_users.EMAIL_PAIRS_TITLE, "admin")
+    assert kwargs["body"] == (f"Oidc Person's identity provider now sends the email {LOCAL}@Test.com, "
+                              "which another account here uses. Oidc Person still signs in with "
+                              "the email they had.")
+    # Once the other account's email changes, nothing is left to tell, and
+    # the next sign-in takes the provider's email.
+    with __import__("storage.pg", fromlist=["get_conn"]).get_conn() as conn:
+        conn.execute("UPDATE users SET email='moved@test.com' WHERE sub=%s", (LOCAL,))
+        conn.commit()
+    assert asyncio.run(admin_users.tell_admins_of_email_pairs()) is None
+    assert task_store.get_platform_setting(admin_users.EMAIL_KEPT_BACK) == ""
+    assert _login_with(monkeypatch, sub=SUB, email=f"{LOCAL}@Test.com", verified=True).status_code == 200
+    assert task_store.get_user(SUB)["email"] == f"{LOCAL}@Test.com"
+    assert told.await_count == 1
 
 
 def test_callback_confirm_state_needs_the_browser_binding(monkeypatch):

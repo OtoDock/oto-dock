@@ -336,25 +336,40 @@ if ($SATELLITE_TARBALL_B64) {
 
 # ---- Step 6: venv + Python deps ---------------------------------------
 
+# Smart App Control blocks a program it does not trust and tells nobody: a
+# step that runs a program the installer made can then fail with no reason.
+# State 1 is on; state 2 only evaluates and blocks nothing.
+function Test-SmartAppControl {
+    $policy = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' `
+        -Name VerifiedAndReputablePolicyState -ErrorAction SilentlyContinue
+    if ($policy -and $policy.VerifiedAndReputablePolicyState -eq 1) {
+        Err "Smart App Control is on on this computer and may have blocked a program the installer needs."
+    }
+}
+
 if (-not (Test-Path $VenvDir)) {
     Info "Creating venv at $VenvDir ..."
     & $PythonCmd -m venv $VenvDir
     if ($LASTEXITCODE -ne 0) {
         Err "venv creation failed"
+        Test-SmartAppControl
         exit 1
     }
 }
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
-$VenvPip = Join-Path $VenvDir "Scripts\pip.exe"
 
 Info "Installing Python dependencies..."
 # --no-input: never block waiting on stdin (belt-and-suspenders alongside the
 # QuickEdit fix above). --progress-bar off: pip's animated bar is noise when
 # stdout isn't a TTY. -q keeps it quiet otherwise.
-& $VenvPy -m pip install -q --no-input --upgrade pip
-& $VenvPip install -q --no-input --progress-bar off -r (Join-Path $SatDir "requirements.txt")
+# pip through the environment's own Python: a script inside the environment
+# names the folder the environment was built in, and an update builds it in
+# another folder and renames that. The bundled pip installs only the files
+# whose SHA-256 the list names.
+& $VenvPy -m pip install -q --no-input --progress-bar off --require-hashes -r (Join-Path $SatDir "requirements.txt")
 if ($LASTEXITCODE -ne 0) {
-    Err "pip install failed"
+    Err "OtoDock's packages did not install. The lines above say why."
+    Test-SmartAppControl
     exit 1
 }
 # The credential exit's packages, best effort and from wheels alone: a host
@@ -362,7 +377,7 @@ if ($LASTEXITCODE -ne 0) {
 # needs no key; the tools that need one stay off there.
 $ExitReq = Join-Path $SatDir "requirements-exit.txt"
 if (Test-Path $ExitReq) {
-    & $VenvPip install -q --no-input --progress-bar off --only-binary :all: -r $ExitReq
+    & $VenvPy -m pip install -q --no-input --progress-bar off --only-binary :all: --require-hashes -r $ExitReq
     if ($LASTEXITCODE -ne 0) {
         Warn "Some packages have no build for this computer. Tools that need a key stay off on it."
     }
@@ -440,10 +455,11 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn -User $principalId
 $principal = New-ScheduledTaskPrincipal -UserId $principalId `
     -LogonType Interactive -RunLevel Limited
 # The restart setting (3x, 1 min apart) does not bring back a program that
-# started and then exited with an error: a start that died at import waits
-# for the next start (the sign-in or the Start Menu entry), and only then does
-# the boot guard's crash-attempt counter advance. A clean exit-0 (update /
-# rollback) is not restarted either -- the daemon relaunches
+# started and then exited with an error, so runner.ps1 starts it again
+# itself, through its swap section each time, and gives up after five quick
+# deaths in a row until the next start (the sign-in or the Start Menu
+# entry). A clean exit-0 (update / rollback) ends the runner and is not
+# restarted by the task either -- the daemon relaunches
 # itself via `schtasks /Run` (config.py::relaunch_self). IgnoreNew keeps a
 # second instance from starting if one is already running. ExecutionTimeLimit
 # 0 = run forever. Battery flags keep it alive on laptops.

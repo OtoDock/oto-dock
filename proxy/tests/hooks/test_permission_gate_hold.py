@@ -226,9 +226,9 @@ def test_the_hold_keeps_its_last_failure_in_words(gate, monkeypatch, failure, wo
 
 
 def test_the_deny_names_the_failure_its_address_and_the_hold(gate, monkeypatch, capsys):
-    """The reason keeps its prefix and says which link failed: the field
-    incident read "platform unreachable" for hours with nothing listening
-    on the machine's tunnel port."""
+    """The reason keeps its prefix and says which link failed: a bare
+    "platform unreachable" hides that nothing listens on the machine's
+    tunnel port."""
     import json
     _answers(gate, monkeypatch,
              [urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))] * 50)
@@ -264,3 +264,46 @@ def test_a_named_hold_ends_with_none_and_never_passes_its_cap(gate, monkeypatch)
     for body, least in ((b'{"hold_s": 999999}', gate._HOLD_MAX_S), (b'{"hold_s": true}', 0.0),
                         (b'{"hold_s": "600"}', 0.0), (b'{"hold_s": -5}', 0.0), (b'[600]', 0.0)):
         assert gate._hold_named(gate._body_of(_http_body(503, body))) == least
+
+
+def _unavailable(reason: bytes = b"OtoDock cannot check commands right now.") -> urllib.error.HTTPError:
+    return _http_body(503, b'{"error": "check-unavailable", "reason": "' + reason + b'"}')
+
+
+def test_the_word_of_a_call_the_platform_cannot_check_is_the_platforms_own(gate):
+    from auth import check_call
+    assert gate._CHECK_UNAVAILABLE == check_call.UNAVAILABLE_ERROR
+
+
+def test_a_call_the_platform_cannot_check_now_is_held_until_it_answers(gate, monkeypatch):
+    _answers(gate, monkeypatch, [_unavailable(), _unavailable(), b'{"decision": "allow"}'])
+    assert gate._request_decision(object()) == {"decision": "allow"}
+    assert gate._slept == [2.0, 4.0]
+
+
+def test_a_hold_that_ends_on_it_refuses_with_the_platforms_reason(gate, monkeypatch, capsys):
+    import json
+
+    from auth import check_call
+    sentence = check_call.sentence(check_call.NO_WORKER, "Bash").encode()
+    _answers(gate, monkeypatch, [_unavailable(sentence) for _ in range(50)])
+    for name, value in (("PROXY_URL", "http://127.0.0.1:57353"), ("PROXY_API_KEY", "k"),
+                        ("OTO_SESSION_ID", "s")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("OTO_HOOK_DENY_ONLY", raising=False)
+    monkeypatch.setattr(gate.sys, "stdin", io.StringIO('{"tool_name": "Bash", "tool_input": {}}'))
+    gate.main()
+    out = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert (out["permissionDecision"], out["permissionDecisionReason"]) == ("deny", sentence.decode())
+    assert sum(gate._slept) <= gate._HOLD_S
+
+
+@pytest.mark.parametrize("last", [
+    lambda: urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+    lambda: _http_body(503, b'{"error": "tunnel-not-connected", "reason": "not the platform"}'),
+    lambda: _http_body(502, b'{"error": "check-unavailable", "reason": "not a 503"}'),
+], ids=["refused", "tunnel-503", "a-502"])
+def test_a_hold_that_ends_on_another_failure_says_the_platform_was_unreachable(gate, monkeypatch, last):
+    _answers(gate, monkeypatch, [*(_unavailable() for _ in range(3)), *(last() for _ in range(50))])
+    assert gate._request_decision(object()) is None
+    assert gate._last_reason == ""

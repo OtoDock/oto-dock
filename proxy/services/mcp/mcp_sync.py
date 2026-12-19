@@ -33,6 +33,7 @@ from services.mcp import (
     mcp_pin,
     mcp_registry,
     mcp_tarball,
+    tool_envs,
 )
 from services.remote import machine_tools
 
@@ -1343,16 +1344,18 @@ def _gone(installed: dict[str, dict], desired=frozenset(), *, gc: bool = False) 
     """The tools a machine holds (``installed``, its verify) that a sync
     takes away: outside ``desired`` and no longer on the platform, with
     ``gc`` the ones it still has too. Nothing while the registry holds no
-    manifest (a failed scan must not wipe a working machine), and never a
-    tool an install is writing now: the machine that built it holds it
-    before the registry knows it. Tools only: a machine's verify also names
+    manifest (a failed scan must not wipe a working machine), never a tool
+    the scan left out because it could not read its manifest
+    (``tool_envs``), and never a tool an install is writing now: the machine
+    that built it holds it before the registry knows it. Tools only: a
+    machine's verify also names
     the folders an install or a copy staged, and a machine removes nothing
     under a name it would not install under (``machine_tools.safe_key``)."""
     known = mcp_registry.get_all_manifests()
     if not known:
         return set()
     gone = {name for name in installed if name not in desired and (gc or name not in known)
-            and machine_tools.safe_key(_key(name))}
+            and name not in tool_envs.unreadable_folders() and machine_tools.safe_key(_key(name))}
     return gone - _being_installed(gone)
 
 

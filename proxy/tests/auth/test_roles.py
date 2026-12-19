@@ -2,7 +2,7 @@
 spellings, the questions, the resolver over every principal shape, the
 mutation ladder against the three copies it replaced, the principal
 module's delegation, the MCP processes that carry no role table and the
-dashboard mirror in lock-step. Core-seams phase 5."""
+dashboard mirror in lock-step."""
 
 from __future__ import annotations
 
@@ -151,9 +151,8 @@ def test_the_resolver_over_the_principal_shapes(shape, platform_role, agent_role
 
 
 def test_may_mutate_shared_matches_the_three_ladders():
-    """The agent-scope half of ``_task_mutation_allowed`` (chats), the task
-    permission check and the trigger permission check, as they read before
-    the phase: owner tier any, editor own, viewer and a stranger nothing."""
+    """The agent-scope half of ``auth/automations``: owner tier any, editor
+    own, viewer and a stranger nothing."""
     for own in (True, False):
         assert roles.may_mutate_shared("admin", own=own)
         assert roles.may_mutate_shared("manager", own=own)
@@ -233,7 +232,7 @@ def test_the_dashboard_mirror_equals_the_authority():
     assert _ts_union(text, "PlatformRole") == list(roles.PLATFORM_ROLES)
     assert _ts_union(text, "AgentRole") == list(roles.AGENT_ROLES)
     for fn in ("isAdmin", "isCreatorOrAbove", "canManageAgent", "canEditAgent", "canWriteWorkspace",
-               "actingRole", "meetsFloor", "roleBadge", "roleLabel", "allowedOnSharedOnly"):
+               "actingRole", "meetsFloor", "roleLabel", "allowedOnSharedOnly"):
         assert f"export function {fn}(" in text, fn
 
 

@@ -1,4 +1,4 @@
-"""Shares (SHARING.md): who may hand an app or a chat to someone else, and
+"""Shares: who may hand an app or a chat to someone else, and
 the surfaces a recipient uses.
 
 Every route that creates or changes a share is HUMAN-ONLY (``require_human``):
@@ -56,6 +56,12 @@ MAX_EXPIRY_DAYS_HARD = 3650
 SETTING_DIRECTORY = share_store.SETTING_DIRECTORY
 SETTING_MAX_EXPIRY = "sharing_max_expiry_days"
 SETTING_EXTERNAL = "sharing_external_enabled"
+NO_LIST_FOR_A_LINK = ("This app does not say what visitors may reach yet, so it cannot be shared by link. Ask "
+                      "the agent to add the list to the app first.")
+ROLLED_BACK_FOR_A_LINK = "This app was rolled back and waits for a person's approval, so it cannot be shared by link yet."
+CLOSED_FOR_A_LINK = "This app has no release that can be read, so it cannot be shared by link."
+RECORD_FOR_A_LINK = ("This app's last roll back cannot be read. It can be shared by link once its next "
+                     "release goes live.")
 SETTING_PUBLIC = "sharing_public_links_enabled"
 SETTING_TO_AGENTS = share_store.SETTING_TO_AGENTS
 SETTING_TO_DEPARTMENTS = share_store.SETTING_TO_DEPARTMENTS
@@ -208,7 +214,7 @@ def _share_target(u: UserContext, target_kind: str, target_id: str) -> dict:
         return _app_share_target(u, target_id)
     if target_kind == "chat":
         return _chat_share_target(u, target_id)
-    raise HTTPException(status_code=400, detail="target_kind must be 'app' or 'chat'")
+    raise HTTPException(status_code=400, detail="Only an app or a chat can be shared.")
 
 
 def _may_still_share(u: UserContext, target_kind: str, target_id: str) -> None:
@@ -226,8 +232,8 @@ def _may_still_share(u: UserContext, target_kind: str, target_id: str) -> None:
 
 
 def _snapshot_for(u: UserContext, share: dict, chat: dict, include_tools: bool) -> None:
-    """Write the chat's snapshot for a fresh share; a snapshot past the cap
-    undoes the share. Sync."""
+    """Write the chat's snapshot for a fresh share; a snapshot that cannot be
+    made undoes the share, so no share stands with no copy behind it. Sync."""
     from services.sharing import chat_snapshot
     from storage.sharing import share_store as _ss
     username = task_store.get_username_by_sub(u.sub) or u.sub
@@ -236,7 +242,10 @@ def _snapshot_for(u: UserContext, share: dict, chat: dict, include_tools: bool) 
     except chat_snapshot.SnapshotTooLarge as exc:
         _ss.revoke_share(share["id"])
         raise HTTPException(status_code=400,
-                            detail="This chat's files exceed what one share may hold (50 MB)") from exc
+                            detail="This chat's files are larger than one share may hold, which is 50 MB.") from exc
+    except BaseException:
+        _ss.revoke_share(share["id"])
+        raise
     _ss.set_snapshot_ref(share["id"], ref)
     share["snapshot_ref"] = ref
 
@@ -248,7 +257,7 @@ def _check_chat_share_cap(u: UserContext) -> None:
     n = share_store.count_live_shares_by(u.sub, target_kind="chat")
     if n >= chat_snapshot.MAX_CHAT_SHARES_PER_USER:
         raise HTTPException(status_code=400,
-                            detail=f"You already have {n} live chat shares — revoke one first")
+                            detail=f"You already have {n} live chat shares. Revoke one first.")
 
 
 def _resolve_grantee(identifier: str) -> dict | None:
@@ -275,12 +284,12 @@ def _resolve_cap(req_cap: str, row: dict, u: UserContext, target_kind: str) -> s
     if target_kind != "app":
         return roles.VIEWER
     if cap not in roles.AGENT_ROLES:
-        raise HTTPException(status_code=400, detail="role_cap must be one of "
-                            + ", ".join(roles.AGENT_ROLES))
+        raise HTTPException(status_code=400, detail="A share's role is one of: "
+                            + ", ".join(roles.AGENT_ROLES) + ".")
     own = _mf.caller_role(row, u)
     if roles.rank(cap) > roles.rank(own):
         raise HTTPException(status_code=400,
-                            detail=f"You cannot share above your own role ({roles.label(own)})")
+                            detail=f"You cannot share above your own role, which is {roles.label(own)}.")
     return cap
 
 
@@ -391,7 +400,7 @@ async def _link_password_hash(plain: str) -> str:
 
 
 async def _create_external(req: ShareCreateRequest, u: UserContext, request: Request) -> dict:
-    """A link (SHARING.md "External links"): the platform switches, the
+    """A link: the platform switches, the
     confirm, then a token the caller sees once, with the generated
     password once. The row keeps the token's hash and the password's hash."""
     on, public_on = await asyncio.to_thread(
@@ -405,22 +414,26 @@ async def _create_external(req: ShareCreateRequest, u: UserContext, request: Req
     allowed, retry_after = rate_limiter.hit("share_create", u.sub)
     if not allowed:
         raise HTTPException(status_code=429,
-                            detail=f"Too many shares — try again in {retry_after} s")
+                            detail=f"You made too many shares just now. Try again in {retry_after} seconds.")
 
     def _authorized() -> dict:
         target = _share_target(u, req.target_kind, req.target_id)
         if req.target_kind == "chat":
             _check_chat_share_cap(u)
         else:
-            # A link's visitors are outside people: an app that reads a
-            # folder they may not see makes no link (the folder rule).
-            from services.mcp import outside_picks
-            folder = outside_picks.link_refusal(target)
-            if folder:
+            # A new link goes only to an app that says what visitors reach.
+            from services.apps import outside_reach
+            found = outside_reach.serving(target)
+            if not outside_reach.may_open(target, outside_reach.LINK, found=found):
+                shut = outside_reach.shut_by(target, found=found)
                 raise HTTPException(status_code=400, detail=(
-                    f"Visitors of a link are external identities, so this app cannot be shared by link while "
-                    f"it reads {folder}. Move what visitors may read into a knowledge folder added in "
-                    f"{outside_picks.CARD_PLACE}."))
+                    ROLLED_BACK_FOR_A_LINK if shut == outside_reach.ROLLED_BACK
+                    else RECORD_FOR_A_LINK if shut == outside_reach.RECORD
+                    else CLOSED_FOR_A_LINK if shut == outside_reach.CLOSED else NO_LIST_FOR_A_LINK))
+            # A link to an app that reads a workspace folder is a manager's.
+            refused = outside_reach.manager_refusal(target, u.sub, outside_reach.LINK)
+            if refused:
+                raise HTTPException(status_code=403, detail=refused)
         return target
 
     plain = ""
@@ -433,6 +446,9 @@ async def _create_external(req: ShareCreateRequest, u: UserContext, request: Req
 
     def _create() -> tuple[dict, str, str]:
         target = _authorized()
+        # The link that first opens such an app tells the agent's managers.
+        from services.apps import outside_reach
+        opens = outside_reach.link_opens(target) if req.target_kind == "app" else ()
         cap_days = _max_expiry_days()
         # A link made with no expiry gets 30 days, or the cap when it is shorter.
         default = f"{min(30, cap_days)}d" if cap_days else EXTERNAL_DEFAULT_EXPIRY
@@ -447,6 +463,8 @@ async def _create_external(req: ShareCreateRequest, u: UserContext, request: Req
         )
         if req.target_kind == "chat":
             _snapshot_for(u, share, target, bool(req.include_tools))
+        elif opens:
+            outside_reach.tell_opened(target, opens)
         return share, token, plain
 
     share, token, plain = await asyncio.to_thread(_create)
@@ -487,12 +505,12 @@ async def create_share(
         raise HTTPException(status_code=400, detail="scope must be 'internal' or 'external'")
     kind = (req.grantee_kind or share_store.PERSON).strip()
     if kind not in share_store.GRANTEE_KINDS:
-        raise HTTPException(status_code=400, detail="grantee_kind must be one of "
-                            + ", ".join(share_store.GRANTEE_KINDS))
+        raise HTTPException(status_code=400, detail="A share goes to one of: "
+                            + ", ".join(share_store.GRANTEE_KINDS) + ".")
     allowed, retry_after = rate_limiter.hit("share_create", u.sub)
     if not allowed:
         raise HTTPException(status_code=429,
-                            detail=f"Too many shares — try again in {retry_after} s")
+                            detail=f"You made too many shares just now. Try again in {retry_after} seconds.")
 
     def _create() -> dict:
         row = _share_target(u, req.target_kind, req.target_id)
@@ -503,7 +521,7 @@ async def create_share(
             # A chat share is a read-only copy for a person (an agent has no
             # section to read it from); a personal app runs on its owner's
             # authority and goes dormant when the owner leaves its agent, so
-            # a team never depends on one (the operator, 2026-10-04).
+            # a team never depends on one.
             if not is_app:
                 raise HTTPException(status_code=400, detail="A chat is shared with people only")
             if row.get("username"):
@@ -685,6 +703,15 @@ async def patch_share(
         own_only = bool(req.revoke) and not team_right and _own_app_grant(share)
         if not (req.revoke and team_right) and not own_only:
             _may_still_share(u, share["target_kind"], target_id)
+        # A link of an app that reads a workspace folder serves again, for
+        # longer or with its buttons only by a manager's change.
+        if (share.get("scope") == "external" and share["target_kind"] == "app" and not req.revoke
+                and (req.resume or req.expires_in is not None or req.allow_actions)):
+            from services.apps import outside_reach
+            row = task_store.get_app(target_id)
+            refused = outside_reach.manager_refusal(row, u, outside_reach.LINK) if row else ""
+            if refused:
+                raise HTTPException(status_code=403, detail=refused)
         if new_password and (share.get("scope") != "external" or share.get("public")):
             raise HTTPException(status_code=400, detail="Only a password link has a password")
         return share, target_id, own_only
@@ -708,7 +735,7 @@ async def patch_share(
                 row = task_store.get_app(target_id)
                 if not row or row.get("hidden"):
                     raise HTTPException(status_code=409,
-                                        detail="The app is unpinned — pin it again first")
+                                        detail="The app is no longer pinned. Pin it again first.")
             share_store.set_share_state(share_id, "active")
         if req.expires_in is not None and not req.revoke:
             share_store.set_share_expiry(share_id, _parse_expiry(req.expires_in, _max_expiry_days()))
@@ -761,7 +788,7 @@ def _inbox_item(r: dict) -> dict:
 
 @router.get("/v1/shares/inbox")
 async def share_inbox_read(user: UserContext | None = Depends(get_current_user)):
-    """The viewer's "Shared with you" section (SHARING.md): their own live
+    """The viewer's "Shared with you" section: their own live
     shares, pending first, with each item's actions, and the count of
     decisions waiting on them."""
     u = require_human(user)
@@ -769,7 +796,9 @@ async def share_inbox_read(user: UserContext | None = Depends(get_current_user))
     def _load() -> dict:
         rows = share_store.inbox_for(u.sub)
         pending = share_store.pending_count_for([u.sub]).get(u.sub, 0)
-        return {"items": [_inbox_item(r) for r in rows], "pending": pending}
+        hidden = [{**_inbox_item(r), "actions": ["restore"]}
+                  for r in share_store.hidden_inbox_for(u.sub)]
+        return {"items": [_inbox_item(r) for r in rows], "pending": pending, "hidden": hidden}
 
     return await asyncio.to_thread(_load)
 
@@ -855,29 +884,29 @@ def _place_for_shared_only_agent(u: UserContext, share: dict, row: dict, agent: 
     name = target_row.get("display_name") or agent
     if row.get("username"):
         raise HTTPException(status_code=400, detail=(
-            f"{name} is set to Shared only, so an app there goes to everyone on it, "
-            "and a personal app cannot be placed for a whole agent. Accept it into "
+            f"{name} is set to Shared only, so an app there goes to everyone on it. "
+            "A personal app cannot go to a whole agent. Accept it into "
             "another agent."))
     if not u.can_edit_agent(agent):
         raise HTTPException(status_code=403, detail=(
-            f"{name} is set to Shared only: its chats run as the agent, so an app goes "
+            f"{name} is set to Shared only, and its chats run as the agent. An app goes "
             "there for everyone, which takes the editor role. Accept it into another agent."))
     if not _setting_on(SETTING_TO_AGENTS):
         raise HTTPException(status_code=403, detail=(
-            f"{name} is set to Shared only, so an app there goes to everyone on it, and "
-            "sharing to agents is turned off by an admin. Accept it into another agent."))
+            f"{name} is set to Shared only, so an app there goes to everyone on it. "
+            "An admin turned off sharing to agents. Accept it into another agent."))
     from auth.providers import user_context_for_sub
     sharer = user_context_for_sub(share.get("created_by") or "")
     if sharer is None or not _can_manage(row, sharer):
         raise HTTPException(status_code=403, detail=(
-            f"{name} is set to Shared only, so an app there goes to everyone on it, and "
-            "the person who shared it can no longer share it. Accept it into another agent."))
+            f"{name} is set to Shared only, so an app there goes to everyone on it. "
+            "The person who shared it can no longer share it. Accept it into another agent."))
     if not sharer.can_edit_agent(agent):
         who = sharer.display_name or sharer.name or "The person who shared it"
         raise HTTPException(status_code=403, detail=(
-            f"{name} is set to Shared only, so an app there goes to everyone on it, which "
-            f"only someone who may share with {name} can do. Ask {who} to share it with "
-            f"{name}, or accept it into another agent."))
+            f"{name} is set to Shared only, so only someone who may share with {name} can "
+            f"place an app there. Ask {who} to share it with {name}, or accept it into "
+            "another agent."))
     already = share_store.placement_for(row["id"], agent)
     if already and already.get("source") in (share_store.AGENT, share_store.DEPARTMENT):
         raise HTTPException(status_code=409,
@@ -887,7 +916,7 @@ def _place_for_shared_only_agent(u: UserContext, share: dict, row: dict, agent: 
         placed = share_store.place_person_share_for_agent(share["id"], u.sub, agent, u.sub)
     except share_store.ShareExists:
         raise HTTPException(status_code=409, detail=(
-            f"An earlier share of this app to {name} (expired or paused) holds its place. "
+            f"An earlier share of this app to {name}, expired or paused, holds its place. "
             "Ask the person who made it to remove it, then accept again.")) from None
     if not placed:
         # Revoked, declined or expired since the read above.
@@ -1005,11 +1034,12 @@ async def unhide_share(
 
 def _snapshot_viewer(u: UserContext, share: dict) -> bool:
     """May this user read a chat share's snapshot: its grantee while the
-    share is live, its creator, whoever may still open the chat, an admin."""
+    share is live, whoever may still open the chat (its creator reads it so,
+    and not once they have no place on the chat's agent), an admin."""
     from core.session.visibility import can_access_chat
     if share.get("target_kind") != "chat":
         return False
-    if u.is_admin or share.get("created_by") == u.sub:
+    if u.is_admin:
         return True
     if share.get("scope") == "internal" and share.get("grantee_sub") == u.sub \
             and share_store.is_live(share):
@@ -1135,6 +1165,54 @@ _ADMIN_SCOPES = {share_store.INTERNAL: (share_store.INTERNAL,),
                  "all": share_store.SCOPES}
 
 
+def _serving_gap(r: dict, memo: dict[tuple, str]) -> str:
+    """Why a share the database calls live serves nothing now, or "": a
+    link by its own rule (``external.link_pause_reason``), a share of a
+    personal app whose owner left its agent. Each read is kept once per
+    target and creator in one request. Sync."""
+    if r.get("scope") == share_store.EXTERNAL:
+        from api.sharing import external
+        key: tuple = ("link", r.get("target_kind"), r.get("app_id") or r.get("chat_id"),
+                      r.get("created_by"), bool(r.get("password_hash")))
+        if key not in memo:
+            memo[key] = external.link_pause_reason(r)
+        return memo[key]
+    if r.get("target_kind") != "app":
+        return ""
+    key = ("app", r.get("app_id"))
+    if key not in memo:
+        row = task_store.get_app(r.get("app_id") or "")
+        if row and row.get("hidden"):
+            # A template's copy its owner unpinned or purged stays hidden.
+            memo[key] = "Its app was removed from the agent."
+        else:
+            memo[key] = ((task_store.dormant_reason(row) or "Its app's owner left the agent.")
+                         if row and task_store.app_row_dormant(row) else "")
+    return memo[key]
+
+
+def _admin_rows(scope: str, agent: str, standing: str, memo: dict[tuple, str]) -> list[dict]:
+    """One scope's rows for the admin list, at most ``ADMIN_LIST_MAX`` + 1:
+    a row the database calls live that serves nothing now reads ``paused``
+    with its reason, and the standing filter applies after, so ``paused``
+    lists it and ``live`` does not. Sync."""
+    cap = ADMIN_LIST_MAX + 1
+    live, paused = "live", "paused"
+    if standing and standing not in (live, paused):
+        return share_store.list_admin_shares(scope, agent=agent, standing=standing, limit=cap)
+    asked = [live, paused] if standing else [""]
+    rows = [r for word in asked for r in share_store.list_admin_shares(scope, agent=agent, standing=word, limit=cap)]
+    for r in rows:
+        if r.get("standing") == live:
+            why = _serving_gap(r, memo)
+            if why:
+                r["standing"], r["paused_reason"] = paused, why
+    if standing:
+        rows = [r for r in rows if r["standing"] == standing]
+    rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+    return rows[:cap]
+
+
 @router.get("/v1/admin/shares")
 async def admin_list_shares(
     kind: str = Query("all"),
@@ -1160,15 +1238,16 @@ async def admin_list_shares(
     def _load() -> dict:
         shares: list[dict] = []
         truncated: dict[str, bool] = {}
+        memo: dict[tuple, str] = {}
         for scope in scopes:
-            rows = share_store.list_admin_shares(scope, agent=agent, standing=standing,
-                                                 limit=ADMIN_LIST_MAX + 1)
+            rows = _admin_rows(scope, agent, standing, memo)
             truncated[scope] = len(rows) > ADMIN_LIST_MAX
             for r in rows[:ADMIN_LIST_MAX]:
                 shaped = _shape(r)
                 shaped["title"] = r.get("target_title") or ""
                 shaped["agent"] = r.get("agent") or ""
                 shaped["standing"] = r.get("standing") or ""
+                shaped["paused_reason"] = r.get("paused_reason") or ""
                 shares.append(shaped)
         return {"shares": shares, "truncated": truncated}
 

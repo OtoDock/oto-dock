@@ -52,7 +52,7 @@ from typing import Any
 
 import config
 from services.billing import relay_client
-from services.mcp import mcp_registry
+from services.mcp import mcp_registry, tool_envs
 from storage.automation import webhook_subscription_store
 from storage.identity import credential_store, oauth_app_kinds
 from storage.mcp import mcp_store
@@ -246,7 +246,13 @@ def relay_kinds(provider_id: str) -> list[str] | None:
     for row in webhook_subscription_store.list_subscriptions(provider_id=provider_id, delivery_mode="relay"):
         name = str(row.get("mcp_name") or "")
         manifest = mcp_registry.get_manifest(name)
-        if manifest is None or states.get(name, True) is False:
+        if states.get(name, True) is False:
+            continue
+        if manifest is None:
+            if name in tool_envs.unreadable_names():
+                # Its keys cannot be read without its manifest: every kind
+                # comes on, and the install still filters.
+                return None
             continue
         selected = _selected(row)
         if not selected:

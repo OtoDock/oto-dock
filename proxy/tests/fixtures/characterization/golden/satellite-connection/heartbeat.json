@@ -1,0 +1,138 @@
+[
+ {
+  "agent_fingerprints": {
+   "alpha": "fp-1"
+  },
+  "clock_offset_known": true,
+  "load": {
+   "cpu_pct": 12.5,
+   "mem_pct": 40.0
+  },
+  "memory": {
+   "available_bytes": 2147483648,
+   "capped": false,
+   "total_bytes": 8589934592
+  },
+  "persisted": [
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "local_tunnel_port": 40100,
+     "os": "linux",
+     "tunnel_ok": true
+    }
+   ]
+  ],
+  "reported_sessions": 2,
+  "sent": [
+   {
+    "type": "pong"
+   }
+  ],
+  "sessions_reported": true,
+  "step": "a full heartbeat",
+  "synced_fingerprints": {
+   "alpha": "fp-1"
+  },
+  "tunnel": [
+   true,
+   40100
+  ]
+ },
+ {
+  "agent_fingerprints": {
+   "alpha": "fp-2",
+   "beta": "fp-b"
+  },
+  "clock_offset_known": true,
+  "load": {
+   "cpu_pct": 12.5,
+   "mem_pct": 40.0
+  },
+  "memory": {
+   "available_bytes": 2147483648,
+   "capped": false,
+   "total_bytes": 8589934592
+  },
+  "persisted": [
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "local_tunnel_port": 40100,
+     "os": "linux",
+     "tunnel_ok": false
+    }
+   ]
+  ],
+  "reported_sessions": 0,
+  "sent": [
+   {
+    "type": "pong"
+   }
+  ],
+  "sessions_reported": true,
+  "step": "the next one",
+  "synced_fingerprints": {
+   "alpha": "fp-1",
+   "beta": "fp-b"
+  },
+  "tunnel": [
+   false,
+   40100
+  ]
+ },
+ {
+  "agent_fingerprints": {
+   "alpha": "fp-2",
+   "beta": "fp-b"
+  },
+  "clock_offset_known": true,
+  "load": {
+   "cpu_pct": 12.5,
+   "mem_pct": 40.0
+  },
+  "memory": {
+   "available_bytes": 2147483648,
+   "capped": false,
+   "total_bytes": 8589934592
+  },
+  "persisted": [],
+  "reported_sessions": 0,
+  "sent": [
+   {
+    "type": "pong"
+   }
+  ],
+  "sessions_reported": true,
+  "step": "a bare one",
+  "synced_fingerprints": {
+   "alpha": "fp-1",
+   "beta": "fp-b"
+  },
+  "tunnel": [
+   false,
+   40100
+  ]
+ },
+ {
+  "persisted": [],
+  "sent": [],
+  "step": "from a machine not connected"
+ }
+]

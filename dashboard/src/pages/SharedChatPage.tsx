@@ -1,8 +1,9 @@
-import { Fragment } from 'react'
+import { Fragment, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT } from '../components/ui/classes'
 import { useChatSnapshot, type SnapshotMessage } from '../api/shares'
-import MarkdownContent from '../components/chat/MarkdownContent'
+import MarkdownContent from '../components/chat/markdown/MarkdownContent'
+import ImageLightbox, { type LightboxImage } from '../components/chat/media/ImageLightbox'
 import { ReportSharedReplyButton } from '../components/chat/ReportReplyButton'
 import { formatRelativeTime } from '../lib/format'
 import { WIRE } from '../api/wireEvents'
@@ -10,7 +11,7 @@ import { attachmentsLine, cardPlaceholder, listPlaceholder, settingsPlaceholder 
 
 /**
  * /shared/:shareId — a chat someone shared with the signed-in user, as it
- * stood when it was shared (SHARING.md "Chat shares"). Read-only: text as
+ * stood when it was shared. Read-only: text as
  * markdown, artifacts in the same scripts-only sandbox as any artifact,
  * images, clips and files from the snapshot's own copies. Nothing here
  * talks to the live chat, so the page stays the same after the chat moves
@@ -81,7 +82,7 @@ export default function SharedChatPage() {
         </div>
       </header>
       <main className="flex-1 overflow-y-auto px-3 py-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-3">
+        <div data-copy="messages" className="mx-auto flex max-w-3xl flex-col gap-3">
           {data.messages.map((m, i) => {
             const reportOf = runs.get(i)
             return (
@@ -98,6 +99,31 @@ export default function SharedChatPage() {
           {!data.messages.length && <p className="text-center text-xs text-tertiary">Nothing to show.</p>}
         </div>
       </main>
+    </div>
+  )
+}
+
+/** A run's pictures: each is its place in the copy (the copy's own file or
+ * the address the picture was shown from), opened in the gallery on that same
+ * address. */
+function SnapshotImages({ images, base }: { images: Array<Record<string, string>> | undefined; base: string }) {
+  const [at, setAt] = useState<number | null>(null)
+  const shown: LightboxImage[] = (images ?? []).map((img) => ({
+    url: img.token ? `${base}/media/${encodeURIComponent(img.token)}` : img.url,
+    caption: img.caption || undefined,
+  }))
+  return (
+    <div className="flex flex-wrap gap-2">
+      {shown.map((img, i) => (
+        <figure key={i} className="max-w-xs overflow-hidden rounded-card bg-surface-card shadow-elevation-1">
+          <button type="button" onClick={() => setAt(i)} aria-label={img.caption ? `Open ${img.caption}` : `Open the picture ${i + 1}`}
+            className="block w-full cursor-zoom-in outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring">
+            <img src={img.url} alt={img.caption || ''} className="block max-h-72 w-full object-contain" />
+          </button>
+          {img.caption && <figcaption className="px-2 py-1 text-2xs text-tertiary">{img.caption}</figcaption>}
+        </figure>
+      ))}
+      {at != null && <ImageLightbox images={shown} initialIndex={at} onClose={() => setAt(null)} />}
     </div>
   )
 }
@@ -131,16 +157,7 @@ export function SnapshotBlock({ m, base }: { m: SnapshotMessage; base: string })
         </div>
       )
     case WIRE.IMAGES:
-      return (
-        <div className="flex flex-wrap gap-2">
-          {(d.images as Array<Record<string, string>> | undefined)?.map((img, i) => (
-            <figure key={i} className="max-w-xs overflow-hidden rounded-card bg-surface-card shadow-elevation-1">
-              <img src={img.token ? `${base}/media/${encodeURIComponent(img.token)}` : img.url} alt={img.caption || ''} className="block max-h-72 w-full object-contain" />
-              {img.caption && <figcaption className="px-2 py-1 text-2xs text-tertiary">{img.caption}</figcaption>}
-            </figure>
-          ))}
-        </div>
-      )
+      return <SnapshotImages images={d.images as Array<Record<string, string>> | undefined} base={base} />
     case WIRE.VIDEO:
     case WIRE.AUDIO: {
       const src = d.token ? `${base}/media/${encodeURIComponent(String(d.token))}` : String(d.url || '')

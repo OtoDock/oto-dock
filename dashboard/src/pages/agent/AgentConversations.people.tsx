@@ -34,10 +34,12 @@ function numberOf(p: { number: string }): string {
   return p.number || 'Unknown number'
 }
 
+// The PIN badge sits in the card's header, which is its toggle: what it
+// means is the open card's first line, a tap away.
+const PIN_WORDS = "This person entered the line's PIN."
+
 function PinBadge() {
-  return (
-    <span className={`${BADGE_BASE} ${BADGE_TONE.success}`} title="This person entered the line's PIN.">PIN</span>
-  )
+  return <span className={`${BADGE_BASE} ${BADGE_TONE.success}`}>PIN</span>
 }
 
 function OneLine({ text }: { text: string }) {
@@ -205,6 +207,7 @@ function PersonCard({ agent, person, open, onToggle, onForgotten }: {
         </span>
       )}
     >
+      {person.verified && <p className="text-xs text-secondary mb-2" data-testid="person-pin-line">{PIN_WORDS}</p>}
       <PersonDetails agent={agent} id={person.id} onForgotten={onForgotten} />
     </CollapsedCard>
   )

@@ -1,5 +1,5 @@
-"""The placement surface — the acceptance test of core-seams phase 7, in the
-shape of ``tests/execution/test_engine_id_surface.py``.
+"""The placement surface — one vocabulary, one owner, in the shape of
+``tests/execution/test_engine_id_surface.py``.
 
 One authority: ``core/placement.py`` (the stored target value, the resolved
 kind, the pairing scope, the check/app site, ``PlacementCapabilities`` and
@@ -48,7 +48,7 @@ _SCAN_ROOTS = ("proxy", "satellite", "mcps/custom")
 _EXCLUDED_PARTS = {"tests", "docs", "venv", ".venv", "_vendored", "skills", "node_modules", "__pycache__"}
 
 AUTHORITY = ("proxy/core/placement.py",)
-CODEC = ("proxy/core/session/session_state.py",)
+CODEC = ("proxy/core/session/state/security_codec.py",)
 
 _PREFIX_METHODS = ("startswith", "endswith")
 _OLD_FIELDS = frozenset({
@@ -62,11 +62,11 @@ _LEAF_NAMES_BY_NAME = frozenset({"PlacementCapabilities", "LOCAL_PLACEMENT"})
 # {path: (reason, count of "local" compare operands)} — sites outside the
 # authority that compare the word, each ANOTHER vocabulary sharing it.
 KNOWN_SITES: dict[str, tuple[str, int]] = {
-    "proxy/api/auth/identity.py": ("the auth provider (local | oidc:<name>), not a placement", 3),
+    "proxy/api/auth/identity.py": ("the auth provider (local | oidc:<name>), not a placement", 2),
     "proxy/api/auth/admin_users.py": ("the auth provider, not a placement", 2),
-    "proxy/auth/providers/local_provider.py": ("the auth provider, not a placement", 1),
     "proxy/services/mcp/mcp_session_config.py": ("the browser MCP's server key `local` on the servers map, not a placement", 2),
     "proxy/services/mcp/compose_rewrite.py": ("the Docker volume driver word local, not a placement", 1),
+    "proxy/services/containers/compose_own_folder.py": ("the Docker volume driver word local, not a placement", 1),
 }
 
 
@@ -231,8 +231,7 @@ _TS_MIRROR = "dashboard/src/lib/placement.ts"
 # {path: (reason, count)} — dashboard files that keep a quoted word, each
 # another vocabulary sharing it.
 KNOWN_TS_SITES: dict[str, tuple[str, int]] = {
-    "dashboard/src/pages/UserSettings.tsx": ("the auth provider (startsWith('local')), not a placement", 1),
-    "dashboard/src/pages/UserSettings.general.tsx": ("the auth provider, not a placement", 1),
+    "dashboard/src/pages/UserSettings.general.tsx": ("the auth provider (startsWith('local')), not a placement", 2),
     "dashboard/src/pages/admin/UsersPage.tsx": ("the auth provider, not a placement", 2),
 }
 

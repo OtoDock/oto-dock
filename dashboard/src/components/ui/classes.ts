@@ -53,9 +53,10 @@ export const SWITCH_TRACK =
   'transition-colors duration-base ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring ' +
   'focus-visible:ring-offset-1 focus-visible:ring-offset-surface-page ' +
-  'disabled:cursor-not-allowed disabled:opacity-40'
-export const SWITCH_ON = 'bg-action'
-export const SWITCH_OFF = 'bg-control-track'
+  'disabled:cursor-not-allowed'
+// A disabled switch fades by its state, so one that is on still reads as on.
+export const SWITCH_ON = 'bg-action disabled:opacity-70'
+export const SWITCH_OFF = 'bg-control-track disabled:opacity-40'
 export const SWITCH_THUMB =
   'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-action-fg shadow-elevation-1 ring-0 ' +
   'transition duration-base'
@@ -105,12 +106,32 @@ export const SEGMENT = {
     'forced-colors:border-[Highlight] forced-colors:bg-[Highlight] forced-colors:text-[HighlightText]',
 } as const
 
+// A notice in the chat: the status pill's tint, edge and foreground in one
+// box, its body text at full strength (a dimmed foreground on a tint falls
+// under AA). A neutral one sits on the muted surface.
+export const NOTICE_BOX = 'my-2 px-3 py-2 rounded-card border text-sm'
+export const NOTICE_TONE = {
+  info: 'bg-status-info-bg border-status-info-border text-status-info-fg',
+  success: 'bg-status-success-bg border-status-success-border text-status-success-fg',
+  warning: 'bg-status-warning-bg border-status-warning-border text-status-warning-fg',
+  danger: 'bg-status-danger-bg border-status-danger-border text-status-danger-fg',
+  neutral: 'bg-surface-muted border-subtle text-secondary',
+} as const
+
 // The dialog's panel without its width (the caller adds max-w-*).
 export const DIALOG_PANEL = 'relative w-full rounded-dialog bg-surface-overlay text-primary shadow-elevation-4'
 export const POPOVER = 'rounded-popover bg-surface-overlay text-primary shadow-elevation-3'
+// A pill floated over a phone's chat sits on the page colour under its own
+// tint: its fill is solid over the chat and the terminal, in light and dark.
+export const FLOAT_PILL = 'pointer-events-auto rounded-full bg-surface-page shadow-elevation-1'
 export const MENU_ITEM =
   'flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-secondary ' +
   'transition-colors duration-fast hover:bg-surface-hover hover:text-primary'
+// A destructive row of a menu: MENU_ITEM's shape in the danger colours, never
+// MENU_ITEM plus a red text class.
+export const MENU_ITEM_DANGER =
+  'flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-status-danger-fg ' +
+  'transition-colors duration-fast hover:bg-status-danger-bg'
 export const TOOLTIP = 'rounded-md bg-surface-inverse px-2.5 py-1.5 text-xs leading-snug text-inverse shadow-elevation-3'
 // The info button beside a setting's label: a 16 px glyph in a 32 px box
 // whose negative margins keep the label's line height, tertiary at rest and

@@ -58,10 +58,7 @@ async def publish_changes(
             if not path or _is_external_tree(path):
                 continue
             await asyncio.to_thread(file_tombstones_store.drop, agent_slug, path)
-            if writer_slug:
-                await asyncio.to_thread(
-                    file_author_store.record, agent_slug, path, writer_slug,
-                )
+            await asyncio.to_thread(file_author_store.record, agent_slug, path, writer_slug or "")
             shared_only = await workspace_fanout.shared_only_of(agent_slug, path)
             if workspace_fanout.has_fanout_candidates(agent_slug, path, include_idle=True,
                                                       shared_only=shared_only):

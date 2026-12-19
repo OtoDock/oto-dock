@@ -7,36 +7,41 @@ Import ``ws.dashboard`` before this module, as the warmup module needs.
 
 import functools
 import logging
-import uuid
 from typing import TYPE_CHECKING
 
 import config
+from auth import roles
 from auth.providers import acting_role_of
 from core import file_commit, placement
 from core.config.config_builder import build_agent_config, release_config_seat
 from core.config.task_config_builder import rewarm_task_identity
 from core.engine import Engine
 from core.events import chat_writer
-from core.execution_layer import ASK_MODE, ExecutionLayer, MachineReach, ResumeVerdict
-from core.session import interactive_session, session_kind
+from core.execution_layer import ASK_MODE, ExecutionLayer
+from core.session import (
+    chat_rebuild,
+    dead_session,
+    interactive_session,
+    session_closing,
+    session_kind,
+)
 from core.session.resume_probe import (
     RESUME_PROBE_BUDGET_INLINE_S,
     ResumeUndecided,
-    settle_resume,
 )
 from core.session.session_manager import (
+    alive_holder,
+    find_layer_for_session,
     get_execution_layer,
     get_layer_by_path,
     get_layer_capabilities,
 )
 from core.session.session_state import (
-    clear_session_liveness,
-    get_session_mode,
     get_user_tz,
+    recorded_session_mode,
     set_session_mode,
     set_session_user_tz,
 )
-from services.engines import subscription_pool
 from storage import database as task_store, remote_store
 from storage.pg import run_db, run_db_fast
 from ws import wire_events as wire
@@ -71,7 +76,9 @@ class WarmupSpawn(WarmupTail):
         and the engine's own control command where it has one. The caller
         skips this while a later pick waits (``deferred_mode``): that one
         lands after ``warmup_ready`` and wins."""
-        old = get_session_mode(sid) or ASK_MODE
+        # With none recorded the chat's is given, Ask too: the gate judges a
+        # session that recorded none as ``auto``.
+        old = recorded_session_mode(sid)
         if old == mode:
             return
         set_session_mode(sid, mode)
@@ -86,19 +93,21 @@ class WarmupSpawn(WarmupTail):
             "(pre-warmed as %s)", sid[:8], mode, old
         )
 
-    async def _deferred_mode_stands(self, chat_id: str, bound_pick: bool) -> bool:
-        """A chat's pick wrote its row when it was made: a row that holds
-        another mode since (a terminal's Shift+Tab lowered the chat, a later
-        pick) wins over this socket's copy, which would otherwise raise the
-        chat again. A new-chat page's pick has no row of its own: it stands."""
+    async def _deferred_pick_stands(self, chat_id: str, bound_pick: bool, column: str,
+                                    pick: str) -> bool:
+        """A chat's pick (``column``: its mode or its model) wrote its row when
+        it was made: a row that holds another value since (a terminal's
+        Shift+Tab lowered the chat, a ``/model`` typed in its terminal, a later
+        pick) wins over this socket's copy, which would otherwise undo it. A
+        new-chat page's pick has no row of its own: it stands."""
         if not bound_pick:
             return True
         row = await run_db(task_store.get_chat, chat_id) or {}
-        held = row.get("permission_mode") or ""
-        if not row or held == self.deferred_mode:
+        held = row.get(column) or ""
+        if not row or held == pick:
             return True
-        logger.info("WS dashboard post-warmup: deferred mode=%s dropped, chat=%s holds %s",
-                    self.deferred_mode, chat_id[:8], held)
+        logger.info("WS dashboard post-warmup: deferred %s=%s dropped, chat=%s holds %s",
+                    column, pick, chat_id[:8], held)
         return False
 
     async def _reapply_deferred_after_warmup(self, chat_id: str, *,
@@ -116,21 +125,31 @@ class WarmupSpawn(WarmupTail):
         if self.deferred_for != chat_id and not (from_warmup and not self.deferred_for):
             return
         try:
-            alive = await self.layer.is_session_alive(self.session_id)
+            holder = await alive_holder(self.session_id)
         except Exception:  # noqa: BLE001  # a failed liveness probe reads as not alive
-            alive = False
-        if not alive:
+            holder = None
+        if holder is None:
             return
         bound_pick = self.deferred_for == chat_id
         self.deferred_for = ""
-        if self.deferred_mode and not await self._deferred_mode_stands(chat_id, bound_pick):
+        if self.deferred_mode and not await self._deferred_pick_stands(
+                chat_id, bound_pick, "permission_mode", self.deferred_mode):
             self.deferred_mode = ""
+        if self.deferred_model and not await self._deferred_pick_stands(
+                chat_id, bound_pick, "model", self.deferred_model):
+            self.deferred_model = ""
+        # A pick for a session that acts for another person, or on a chat where
+        # another person's turn runs or starts, stays on the chat's row: the
+        # next session of the chat starts in it.
+        from ws import dashboard_turn_lock
+        row_only = bool((self.deferred_mode or self.deferred_model) and (
+            await self._acts_for_another(self.session_id)
+            or await dashboard_turn_lock.drive_refusal(self, chat_id)))
         if self.deferred_mode:
             pending = self.deferred_mode
             self.deferred_mode = ""
-            from ws.dashboard_chat_support import take_owed_engine_mode
-            take_owed_engine_mode(self.session_id)  # this deferral is that pick
-            set_session_mode(self.session_id, pending)
+            if not row_only:
+                set_session_mode(self.session_id, pending)
             if self.chat_id:
                 await chat_writer.submit(
                     self.chat_id,
@@ -138,7 +157,8 @@ class WarmupSpawn(WarmupTail):
                     label="mode_change",
                 )
             try:
-                await self.layer.change_mode(self.session_id, pending)
+                if not row_only:
+                    await holder.change_mode(self.session_id, pending)
             except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
                 logger.warning("Post-warmup mode re-apply failed: %s", e)
             await self._send({"type": wire.MODE_CHANGED, "mode": pending})
@@ -170,7 +190,8 @@ class WarmupSpawn(WarmupTail):
                     label="model_change",
                 )
             try:
-                await self.layer.change_model(self.session_id, pending)
+                if not row_only:
+                    await holder.change_model(self.session_id, pending)
             except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
                 logger.warning("Post-warmup model re-apply failed: %s", e)
             await self._send({"type": wire.MODEL_CHANGED, "model": pending})
@@ -203,7 +224,25 @@ class WarmupSpawn(WarmupTail):
         mid-spawn can't clobber the now-viewed chat — it adopts the returned
         ``_SpawnResult`` itself only if the user is still viewing the warmed
         chat. Always returns the ``_SpawnResult``.
+
+        One start in flight of ``sid`` from its first line to its end
+        (``session_closing.opening``): a close of the id that still runs is
+        waited for first, and leaves what the build and the admission write.
         """
+        async with session_closing.opening(sid):
+            return await self._open_session(
+                sid, agent, perm_mode, resume=resume, model=model, exec_path=exec_path,
+                resume_handle=resume_handle, chat_id=chat_id, pinned_target=pinned_target, adopt=adopt,
+                chat_exec_mode=chat_exec_mode, chat_theme=chat_theme, first_prompt=first_prompt,
+                focus_line=focus_line,
+            )
+
+    async def _open_session(self,
+        sid: str, agent: str, perm_mode: str, *, resume: bool, model: str, exec_path: str,
+        resume_handle: str, chat_id: str, pinned_target: str, adopt: bool, chat_exec_mode: str,
+        chat_theme: str, first_prompt: str, focus_line: str,
+    ) -> "_SpawnResult":
+        """``_create_or_resume_session``, its id in flight."""
         from ws.dashboard import _resolve_session_interactive, _SpawnResult
 
         # NB: the concurrency slot is acquired AFTER build_agent_config below,
@@ -221,14 +260,14 @@ class WarmupSpawn(WarmupTail):
             acting_role_of, self.user_sub, agent, fallback_user=self.user,
         )
 
-        # Spawn-collision guard (incident 2026-08-06): a LIVE interactive
-        # session already owns this session id — a second runtime on the same
-        # id (the observed headless pump twin) forks the transcript, and the
-        # stale twin's eventual close() tears down the SHARED permission +
-        # satellite secret state under the survivor. Reuse the live session
-        # instead of spawning. The mode-switch flow is unaffected:
-        # _handle_switch_execution_mode closes the old session BEFORE
-        # re-warming, so nothing live is registered under the sid there.
+        # Spawn-collision guard: a LIVE interactive session already owns this
+        # session id — a second runtime on the same id (the observed headless
+        # pump twin) forks the transcript, and the stale twin's eventual
+        # close() tears down the SHARED permission + satellite secret state
+        # under the survivor. Reuse the live session instead of spawning. The
+        # mode-switch flow is unaffected: _handle_switch_execution_mode
+        # closes the old session BEFORE re-warming, so nothing live is
+        # registered under the sid there.
         live_isess = interactive_session.get(sid)
         if live_isess is not None and live_isess.alive:
             logger.warning(
@@ -284,9 +323,8 @@ class WarmupSpawn(WarmupTail):
                 # by now — the retry fresh-resolves and auto-continues with
                 # the history seed.
                 raise RuntimeError(
-                    "This chat's remote machine no longer exists — send "
-                    "again to continue with a fresh session on the agent's "
-                    "current target."
+                    "This chat's remote machine is gone. Send again to go "
+                    "on with a fresh session where the agent runs now."
                 )
             machine_label = machine.get("name") or offline_machine_id[:8]
             is_admin_target = placement.machine_is_admin_paired(machine)
@@ -303,10 +341,7 @@ class WarmupSpawn(WarmupTail):
                     "another place from the Runs on menu."
                 )
             from services.remote import machine_away
-            if machine_away.held_out(offline_machine_id):
-                # Away for a reason the platform knows: its version, or its update.
-                raise machine_away.MachineAway(machine_away.away_sentence(offline_machine_id, machine_label, msg))
-            raise RuntimeError(msg)
+            raise machine_away.MachineAway(machine_away.away_sentence(offline_machine_id, machine_label, msg))
 
         # Acquire the concurrency slot now that the target is known. A LOCAL
         # session takes a unit of the local ceiling G; a denial carries the
@@ -405,8 +440,7 @@ class WarmupSpawn(WarmupTail):
         try:
             await resolved_layer.start_session(sid, agent_cfg)
         except Exception:
-            from core.concurrency import release_chat_slot
-            release_chat_slot(sid)
+            session_closing.release_slot_unstarted(sid)
             release_config_seat(sid, agent_cfg)
             raise
         # Propagate browser-detected TZ from the user's last client_info onto
@@ -464,8 +498,17 @@ class WarmupSpawn(WarmupTail):
         originating chat was reaped while the user views a DIFFERENT chat — warm
         it WITHOUT clobbering the viewed attributes and run headless on the
         returned ``_SpawnResult``. Raises on spawn failure (the caller handles)."""
-        from ws.dashboard import _resume_username_for_chat
+        from ws.dashboard import (
+            NotTheirsToStart,
+            _resume_username_for_chat,
+            _rewarm_chat_allowed,
+        )
         chat_rec = await run_db_fast(task_store.get_chat, t_chat_id) if t_chat_id else None
+        # The warm-up's own rule: a chat this person may not warm again is
+        # never started as them (an admin's turn on a colleague's own chat).
+        if chat_rec and not _rewarm_chat_allowed(chat_rec, t_chat_id, self.user_sub, self.user_agents,
+                                                 admin=roles.is_admin(self.user_role)):
+            raise NotTheirsToStart(chat_rec)
         chat_perm_mode = (chat_rec or {}).get("permission_mode", ASK_MODE)
         chat_model = (chat_rec or {}).get("model", "")
         chat_agent = (chat_rec or {}).get("agent") or self.agent_name
@@ -483,11 +526,6 @@ class WarmupSpawn(WarmupTail):
             raise TurnDeferred(dead_sid)
         if chat_rec and await run_db(no_compute_for, chat_rec):
             raise placement.NoComputeMachine()
-        # ORDER IS LOAD-BEARING: can_resume_session BEFORE prepare_resume — the
-        # remote resumability check needs the session info's machine_id, which
-        # prepare_resume pops; once popped the check returns False unconditionally
-        # (forcing a fresh session + dropping chat memory). Local derives its path
-        # from agent+username, so it's order-independent — this order keeps both.
         # This runs on the socket's own dispatch, so the probe waits the
         # inline budget only; a machine that did not answer defers the turn
         # (every caller of _start_new_stream handles TurnDeferred) with the
@@ -498,44 +536,58 @@ class WarmupSpawn(WarmupTail):
         resume_username = await run_db(
             _resume_username_for_chat, t_chat_id or "", chat_agent, self.user.get("username", ""),
         )
-        verdict = await settle_resume(
-            layer_for_chat, dead_sid, agent_name=chat_agent, username=resume_username,
-            budget_s=RESUME_PROBE_BUDGET_INLINE_S, keep_probe=True,
-        )
-        if verdict is ResumeVerdict.UNKNOWN:
-            reach = layer_for_chat.resume_machine_reach(
-                dead_sid, agent_name=chat_agent, username=resume_username)
-            if reach is MachineReach.LOCAL:
+        thread = (chat_rec or {}).get("codex_thread_id") or ""
+
+        async def _retired() -> tuple[dead_session.Settled, dead_session.Retired]:
+            settled = await dead_session.settle_dead(
+                layer_for_chat, dead_sid, agent=chat_agent, username=resume_username,
+                budget_s=RESUME_PROBE_BUDGET_INLINE_S, keep_probe=True, thread=thread)
+            return settled, await dead_session.retire(settled)
+
+        try:
+            settled, retired = await _retired()
+            if retired.alive and not await self._may_ride(dead_sid, t_chat_id):
+                # It came back acting for another person: the turn starts its
+                # own person's, never under another's running turn.
+                await chat_rebuild.close_chat_session(
+                    {**(chat_rec or {}), "session_id": dead_sid}, reason="turn start", require_idle=True,
+                    lock=False, headless_only=True, drop_away=True)
+                settled, retired = await _retired()
+                if retired.alive:
+                    raise chat_rebuild.ChatBusy(t_chat_id)
+        except chat_rebuild.ChatBusy:
+            raise RuntimeError("Someone else is using this chat right now. "
+                               "Send your message again in a moment.") from None
+        except ResumeUndecided as e:
+            if e.local:
                 # This server's disk could not read the files twice: no
                 # machine to wait for, the start fails as any other failure.
-                raise ResumeUndecided(dead_sid, local=True)
-            connected = reach is MachineReach.CONNECTED
-            if connected:
+                raise
+            if e.connected:
                 from ws import resume_wait
                 resume_wait.watch(layer_for_chat, dead_sid, t_chat_id or "", chat_pinned,
                                   agent_name=chat_agent, username=resume_username)
             logger.info("WS dashboard: the turn on session %s waits — its machine %s",
-                        dead_sid[:8], "did not answer the resume probe" if connected
+                        dead_sid[:8], "did not answer the resume probe" if e.connected
                         else "is away")
-            raise TurnDeferred(dead_sid, unanswered=connected)
-        await layer_for_chat.prepare_resume(dead_sid)
-        if verdict is ResumeVerdict.RESUMABLE:
-            return await self._create_or_resume_session(
-                dead_sid, chat_agent, chat_perm_mode, resume=True, model=chat_model,
-                exec_path=chat_exec_path, chat_id=t_chat_id, pinned_target=chat_pinned,
-                adopt=adopt,
-            )
-        # No conversation data → fresh session. Release the old slot and the
-        # old binding first (prepare_resume removed the session from the
-        # registry; a fresh id never meets the binding a resume would have
-        # handed over at bind time).
-        from core.concurrency import release_chat_slot
-        release_chat_slot(dead_sid)
-        subscription_pool.release_subscription(dead_sid)
-        # The dead session's background work died with it — clear any stuck
-        # liveness badges before the fresh session takes the chat over.
-        clear_session_liveness(dead_sid, reason="resume_failed")
-        new_sid = str(uuid.uuid4())
+            raise TurnDeferred(dead_sid, unanswered=e.connected) from None
+        if retired.alive:
+            return self._ride_came_back(dead_sid, layer_for_chat, chat_pinned, adopt=adopt)
+        if retired.resume:
+            try:
+                return await self._create_or_resume_session(
+                    dead_sid, chat_agent, chat_perm_mode, resume=True, model=chat_model,
+                    exec_path=chat_exec_path, chat_id=t_chat_id, pinned_target=chat_pinned,
+                    adopt=adopt,
+                )
+            except dead_session.SessionHeld:
+                # Another door's record of the id, of the other kind, was
+                # written while this start ran.
+                if not await self._may_ride(dead_sid, t_chat_id):
+                    raise RuntimeError("Someone else is using this chat right now. "
+                                       "Send your message again in a moment.") from None
+                return self._ride_came_back(dead_sid, layer_for_chat, chat_pinned, adopt=adopt)
+        new_sid = retired.session_id
         res = await self._create_or_resume_session(
             new_sid, chat_agent, chat_perm_mode, resume=False, model=chat_model,
             exec_path=chat_exec_path, chat_id=t_chat_id, pinned_target=chat_pinned,
@@ -549,10 +601,27 @@ class WarmupSpawn(WarmupTail):
             # can never run ahead of the flag.
             await chat_writer.submit(
                 t_chat_id,
-                functools.partial(
-                    task_store.update_chat, t_chat_id, session_id=new_sid,
-                    pending_history_seed="resume_failed",
-                ),
+                functools.partial(dead_session.write_fresh_row, t_chat_id, settled, new_sid),
                 label="resume_failed_flag",
             )
         return res
+
+    def _ride_came_back(self, sid: str, layer_for_chat: ExecutionLayer, pinned: str, *,
+                        adopt: bool) -> "_SpawnResult":
+        """A session that came back, or that another door started: the turn
+        runs on it."""
+        from ws.dashboard import _SpawnResult
+        logger.info("WS dashboard: session %s came back, the turn runs on it", sid[:8])
+        running = find_layer_for_session(sid) or layer_for_chat
+        if adopt:
+            self.session_id, self.layer = sid, running
+        return _SpawnResult(
+            session_id=sid, layer=running, execution_target=pinned or placement.LOCAL,
+            fallback_reason=None)
+
+    async def _may_ride(self, sid: str, chat_id: str) -> bool:
+        """Whether a turn of this connection's person may run on ``sid``: any
+        session on a chat that is not judged, on one that is, a session that
+        acts for them."""
+        chat = await self._judged_chat_row(chat_id)
+        return chat is None or self._session_serves_sender(sid, await self._serving_facts(sid), chat)

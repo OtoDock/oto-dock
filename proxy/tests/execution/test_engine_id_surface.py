@@ -1,14 +1,11 @@
-"""The engine-id surface — the acceptance test of the engine lane (phase 6),
-the executable twin of ``docs/execution-layers/ADDING-AN-ENGINE.md``
-section 6.
+"""The engine-id surface: what keeps an engine a descriptor and a layer.
 
 A fourth engine is a descriptor, a layer, a satellite row and its classes:
 shared code reads the descriptor and calls the layer, never compares an
 engine id. What still names an engine outside the engine's own package is
 listed here WITH its reason, and this test keeps the list exact in both
-directions — a new site fails ("read the descriptor, or add the site to
-ADDING-AN-ENGINE.md and here with its reason"), a retired site fails too
-("drop it from both").
+directions — a new site fails ("read the descriptor, or add the site
+here with its reason"), a retired site fails too ("drop it").
 
 Two passes over every tracked ``.py`` under ``proxy/``, ``satellite/`` and
 ``mcps/custom/`` (tests, docs, venvs, vendored copies and skills excluded;
@@ -28,7 +25,7 @@ exempt — an engine names itself):
    an id scan cannot see. Data tuples of config dirs (the sandbox's mount
    lists) are not branches and are not counted; the doc's table names them.
 
-3. (core-seams phase 2) the platform's canonical TOOL NAMES
+3. the platform's canonical TOOL NAMES
    (``core/events/tool_roles.TOOL_ROLES``) as a string constant EQUAL to a
    name, outside the authority — ``tool_roles.py``, the engine packages,
    the two tailers and the hook script's twin — with an allowlist of the
@@ -88,7 +85,7 @@ KNOWN_ENGINE_ID_SITES: dict[str, tuple[str, dict[str, int]]] = {
     "proxy/api/auth/openai_oauth.py": (
         "the vendor route's `layer` default; the device-code login is performed by the Codex CLI itself",
         {"codex-cli": 2}),
-    "proxy/core/concurrency.py": (
+    "proxy/core/concurrency_scan.py": (
         "the capacity evictor's source → engine map for the one engine that holds sessions in the proxy",
         {"direct-llm": 1}),
     "proxy/services/phone/phone_config.py": (
@@ -107,10 +104,10 @@ KNOWN_ENGINE_ID_SITES: dict[str, tuple[str, dict[str, int]]] = {
         "the local `otodock` client's subcommand → wire-id map; it runs standalone and cannot import the table",
         {"claude-code-cli": 1, "codex-cli": 1}),
     "mcps/custom/delegation-mcp/server.py": (
-        "a tool description names the engines as examples (roadmap: read the catalog like agent-config-mcp)",
+        "a tool description names the engines as examples (agent-config-mcp reads the catalog instead)",
         {"claude-code-cli": 1, "codex-cli": 1}),
     "mcps/custom/schedules-mcp/server.py": (
-        "a tool description names the engines as examples (roadmap: read the catalog like agent-config-mcp)",
+        "a tool description names the engines as examples (agent-config-mcp reads the catalog instead)",
         {"claude-code-cli": 1, "codex-cli": 1, "direct-llm": 1}),
 }
 _REGISTRY_ONLY = {"proxy/configuration/models.py"}   # MODEL_REGISTRY rows tag the engines a model runs on
@@ -126,11 +123,9 @@ KNOWN_SPELLING_BRANCHES: dict[str, tuple[str, dict[str, int]]] = {
     "proxy/core/sandbox/sandbox.py": (
         "a mount destination may never sit under a CLI dir",
         {".claude": 1, ".codex": 1}),
-    "proxy/core/remote/file_sync.py": (
-        "the host-local runtime-state helpers per config dir (one of the five file-sync blocks)",
-        {".claude": 1, ".codex": 1}),
-    "satellite/transport/file_sync.py": (
-        "the satellite's twin of the file-sync helpers",
+    "proxy/core/sync_rules.py": (
+        "the host-local runtime-state helpers of each config dir, with the rules of a manifest "
+        "(the satellite runs this module vendored)",
         {".claude": 1, ".codex": 1}),
     "proxy/configuration/models.py": (
         "a provider heuristic on MODEL ids (`model.startswith(\"claude\")`), not an engine",
@@ -149,6 +144,9 @@ TOOL_NAME_AUTHORITY = (
     "proxy/hooks/tool_result_forwarder.py",
 )
 KNOWN_TOOL_NAME_SITES: dict[str, tuple[str, dict[str, int]]] = {
+    "proxy/api/hooks/permission.py": (
+        "the keys of Codex's own apply_patch call for a patch a shell line writes, which the line's Allow "
+        "answers once: the engine's call name, not a role", {"apply_patch": 2}),
     "mcps/custom/file-tools-mcp/__tests__/test_pptx_measure.py": (
         "a slide's own text in a measuring test, not a tool", {"Read": 1}),
     "mcps/custom/file-tools-mcp/formats/xlsx/refshift.py": (
@@ -162,6 +160,11 @@ KNOWN_TOOL_NAME_SITES: dict[str, tuple[str, dict[str, int]]] = {
     "proxy/core/layers/providers/anthropic_adapter.py": (
         "the vendor's server-side web search tool, named by the provider adapter",
         {"web_search": 1}),
+    "proxy/hooks/permission_gate.py": (
+        "the shell's and the patch's names as Codex's hook reports them, read by the hook script, which runs in "
+        "the session and imports nothing of the platform: only a shell line is handed to bash, and only a "
+        "patch call sends the folder it is applied in",
+        {"Bash": 1, "apply_patch": 1}),
 }
 
 
@@ -282,8 +285,8 @@ def _scan_tree() -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]], 
 
 
 _HINT_NEW = ("read the descriptor or call the layer instead; if the site must stay, add it to "
-             "ADDING-AN-ENGINE.md section 6 and to this test with its reason")
-_HINT_GONE = "retired: drop it from ADDING-AN-ENGINE.md section 6 and from this test"
+             "this test with its reason")
+_HINT_GONE = "retired: drop it from this test"
 
 
 def test_every_engine_id_literal_outside_the_engine_packages_is_a_known_site():
@@ -313,9 +316,9 @@ def test_every_short_name_or_config_dir_branch_is_a_known_site():
 
 
 def test_every_tool_name_constant_outside_the_authority_is_a_known_site():
-    """Pass 3 (core-seams phase 2): generic code asks ``tool_roles`` a role;
-    a canonical tool name written anywhere else is a site this test names
-    with its reason — or a leak."""
+    """Pass 3: generic code asks ``tool_roles`` a role; a canonical tool
+    name written anywhere else is a site this test names with its reason —
+    or a leak."""
     dirs = _engine_package_dirs()
     owned = _satellite_engine_files()
     found: dict[str, dict[str, int]] = {}

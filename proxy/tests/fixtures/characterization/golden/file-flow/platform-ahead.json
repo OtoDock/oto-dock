@@ -7,12 +7,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": null,
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -21,12 +25,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 60.0,
     "machine": null,
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -35,12 +43,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 60.0,
     "machine": null,
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -49,12 +61,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": null,
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -63,6 +79,8 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -70,9 +88,11 @@
      "size": 1
     },
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -81,6 +101,8 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -88,9 +110,11 @@
      "size": 1
     },
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": true
+    "stale": true,
+    "tries": 0
    }
   },
   "stale_hold": true,
@@ -99,6 +123,8 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -106,9 +132,11 @@
      "size": 1
     },
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": true
+    "stale": true,
+    "tries": 0
    }
   },
   "stale_hold": true,
@@ -117,12 +145,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": null,
     "mtime_ns": 100,
+    "person": "",
     "retry_at": 0.0,
     "size": 10,
-    "stale": true
+    "stale": true,
+    "tries": 0
    }
   },
   "stale_hold": true,
@@ -131,12 +163,16 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": null,
     "mtime_ns": 200,
+    "person": "",
     "retry_at": 0.0,
     "size": 20,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,
@@ -150,6 +186,8 @@
  {
   "marks": {
    "sat-one-0|flow-agent|workspace/m.txt": {
+    "failed": false,
+    "failed_at": 0.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -157,9 +195,11 @@
      "size": 7
     },
     "mtime_ns": 200,
+    "person": "",
     "retry_at": 0.0,
     "size": 20,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "stale_hold": false,

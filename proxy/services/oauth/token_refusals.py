@@ -19,6 +19,13 @@ MCP server's 401, and tells this module:
   in the file (``credential_resolver.REFUSED_BY``). The card then says
   "Reconnect needed" and new sessions leave that MCP out; a session that
   holds it keeps calling.
+* The session's chat says it once (``_tell``): one line names the tool and
+  who can fix it (``Prepared.refused``, chosen where the credential was
+  built), never an account. A static key's at its first refusal, a token's
+  once no renewal out of turn won (``_tell_waiting``): a renewed token needs
+  no reconnect. A challenge that asks for more scope is no refused key and
+  says nothing. A session whose chat row is written after its first
+  request is looked up again for a minute; one with no chat says nothing.
 * ``served`` on a 2xx answer to a POST: an answer to a method the refusals
   carried ends the count, and an answer to a method the mark recorded clears
   the mark. An answered tool call does both whatever they recorded: new
@@ -60,6 +67,11 @@ _TABLE_MAX = 256
 _INSUFFICIENT_SCOPE = "insufficient_scope"
 _TOOL_CALL = "tools/call"
 _OWNER = "token-refusals"
+# A session whose chat row names it only after its first request (a
+# pre-warmed one) is looked up again this often, this many times.
+_CHAT_POLL_S = 3.0
+_CHAT_TRIES = 20
+_TOLD_MAX = 1024
 
 # Seam for tests (patch this, not the global clock).
 _monotonic = time.monotonic
@@ -73,6 +85,9 @@ class _Entry:
     sessions: dict[str, float] = field(default_factory=dict)
     methods: set[str] = field(default_factory=set)
     last_session: str = ""
+    # The sessions whose chat is told once no renewal won (``_tell_waiting``):
+    # each with the tool's name and its sentence alone, never the request.
+    lines: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 _Key = tuple[str, str, str]
@@ -82,6 +97,9 @@ _clearing: set[_Key] = set()
 # When a renewal out of turn won, per key: a fact of the file and the MCP, so
 # it outlives the entry of the token it replaced.
 _renewed_at: dict[_Key, float] = {}
+# ``(session, manifest)`` whose chat was told, and those being told now.
+_told: dict[tuple[str, str], None] = {}
+_telling: set[tuple[str, str]] = set()
 
 
 def forget() -> None:
@@ -90,6 +108,15 @@ def forget() -> None:
     _settling.clear()
     _clearing.clear()
     _renewed_at.clear()
+    _told.clear()
+    _telling.clear()
+
+
+def forget_session(session_id: str) -> None:
+    """The broker purged ``session_id`` (``mcp_gateway.add_purge_hook``): its
+    chat may be told again by a session that reuses the id."""
+    for told in [t for t in _told if t[0] == session_id]:
+        _told.pop(told, None)
 
 
 def _key(prepared: Prepared) -> _Key | None:
@@ -120,11 +147,15 @@ def _drop(key: _Key, entry: _Entry) -> None:
 
 def refused(prepared: Prepared, *, session_id: str, method: str, body: bytes, challenge: str) -> None:
     """The MCP server answered a forward of ``prepared`` with a 401. Cheap
-    and never blocking: the file work runs in a spawned task."""
-    if method != "POST" or prepared.marked or _INSUFFICIENT_SCOPE in (challenge or "").lower():
+    and never blocking: the chat's line and the file work run in spawned
+    tasks."""
+    if method != "POST" or _asks_more_scope(challenge):
         return
-    key = _key(prepared)
-    if key is None or prepared.token_ref is None:
+    key, ref = _key(prepared), prepared.token_ref
+    if key is None or ref is None or prepared.marked:
+        # A static key, a token marked already, a credential the count does
+        # not follow: no renewal will answer it, so the chat is told now.
+        _tell(session_id, prepared.manifest, prepared.refused)
         return
     now = _monotonic()
     entry = _entries.get(key)
@@ -138,6 +169,8 @@ def refused(prepared: Prepared, *, session_id: str, method: str, body: bytes, ch
     if entry is None:
         _prune(now)
         entry = _entries[key] = _Entry(digest=prepared.digest, first_at=now)
+    if prepared.refused:
+        entry.lines.setdefault(session_id, (prepared.manifest, prepared.refused))
     entry.methods.update(mcp_gateway.request_methods(body))
     last = entry.sessions.get(session_id)
     if last is not None and now - last < _SAME_SESSION_GAP_S:
@@ -147,7 +180,7 @@ def refused(prepared: Prepared, *, session_id: str, method: str, body: bytes, ch
     entry.events += 1
     if key not in _settling:
         _settling.add(key)
-        background.spawn(_settle(key, prepared.token_ref, prepared.manifest),
+        background.spawn(_settle(key, ref, prepared.manifest),
                          name="settle", owner=_OWNER)
 
 
@@ -244,7 +277,10 @@ async def _settle_once(key: _Key, entry: _Entry, ref: TokenRef, manifest_name: s
             _renewed_at[key] = _monotonic()
             return
         if outcome != oauth_refresh_worker.NOT_RENEWABLE:
+            if outcome == oauth_refresh_worker.GAVE_UP:
+                _tell_waiting(entry)
             return
+    _tell_waiting(entry)
     if entry.events < _EVENTS_TO_MARK and not _expired(raw):
         return
     methods = sorted(entry.methods) or [_TOOL_CALL]
@@ -296,3 +332,76 @@ async def _clear(key: _Key, ref: TokenRef, manifest_name: str, digest: str) -> N
                         "reconnect mark is cleared", manifest_name)
     finally:
         _clearing.discard(key)
+
+
+def _asks_more_scope(challenge: str) -> bool:
+    return _INSUFFICIENT_SCOPE in (challenge or "").lower()
+
+
+def answer(prepared: Prepared, challenge: str) -> str:
+    """The sentence the engine reads for a 401: the credential's own, which
+    names the tool and who can fix it, except where the server asks for
+    more scope, which no new key or reconnect of this one answers."""
+    if _asks_more_scope(challenge) or not prepared.refused:
+        return mcp_gateway._REFUSAL_VENDOR_401
+    return prepared.refused
+
+
+def _tell_waiting(entry: _Entry) -> None:
+    """No renewal won: each session the refusal waited for is told."""
+    lines, entry.lines = entry.lines, {}
+    for session_id, (manifest, sentence) in lines.items():
+        _tell(session_id, manifest, sentence)
+
+
+def _tell(session_id: str, manifest: str, sentence: str) -> None:
+    """The session's chat, once per tool: the line that names the tool and
+    who can fix it. Nothing for a credential with no sentence of its own."""
+    if not session_id or not sentence or not manifest:
+        return
+    told = (session_id, manifest)
+    if told in _told or told in _telling:
+        return
+    _telling.add(told)
+    background.spawn(_say(told, sentence), name="tell", owner=_OWNER)
+
+
+async def _say(told: tuple[str, str], sentence: str) -> None:
+    """Write the line into the session's chat, persisted and sent to its open
+    tabs, as the files-late line is (``core/remote/upload_inflight``). Marked
+    as told only once written. Never raises."""
+    import functools
+    import json
+
+    from core.events import chat_writer
+    from core.session.session_state import broadcast_chat_frame
+    from storage import database as task_store
+    from storage.pg import run_db
+    from ws import wire_events as wire
+    session_id, manifest = told
+    try:
+        chat_id = ""
+        for attempt in range(_CHAT_TRIES):
+            chat = await run_db(task_store.get_chat_by_session, session_id)
+            chat_id = str((chat or {}).get("id") or "")
+            if chat_id:
+                break
+            if attempt + 1 < _CHAT_TRIES:
+                await asyncio.sleep(_CHAT_POLL_S)
+        if not chat_id:
+            logger.info("mcp-gateway: %s refused the credential of session %s, which has no chat",
+                        manifest, session_id[:8])
+            return
+        block = {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_TOOL_REFUSED, "message": sentence}
+        await chat_writer.submit(chat_id, functools.partial(
+            task_store.add_chat_message, chat_id, "event", "",
+            event_type=wire.SYSTEM, event_data=json.dumps(block)), label="tool_refused")
+        broadcast_chat_frame(chat_id, {**block, "chat_id": chat_id})
+        _told[told] = None
+        while len(_told) > _TOLD_MAX:
+            _told.pop(next(iter(_told)))
+    except Exception:  # noqa: BLE001  # the line spans the store and the writer: the session goes on
+        logger.warning("mcp-gateway: the refused line of session %s was not written", session_id[:8],
+                       exc_info=True)
+    finally:
+        _telling.discard(told)

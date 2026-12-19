@@ -1,8 +1,9 @@
-"""The picture, music and video tools ask whether their save folder takes a
+"""The picture, music, speech and video tools ask whether their save folder takes a
 write before any paid call. A button pressed by someone who may only read the
 workspace, or who reaches no folder of the agent, runs those tools with a read
 only workspace or none: the vendor is never paid for a file that cannot be
-saved, and the person reads one plain sentence.
+saved, and the person reads one plain sentence. A tool with prices says it as
+an error result, which no engine counts.
 
 Stand-in folders in the test's own temporary folder, every vendor call
 stubbed to record that it ran.
@@ -17,8 +18,22 @@ from pathlib import Path
 import pytest
 
 from tests._paths import CUSTOM_MCPS, load_mcp_server
+from tests.mcp.media_charge import charge, text_of
 
-REFUSED = "This session cannot save files here, so nothing was made."
+REFUSED = "Error: This session cannot save files here, so nothing was made."
+
+
+def _png() -> bytes:
+    """A picture the tool saves as it came: its name says PNG."""
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+PNG = _png()
 
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read only folder")
 
@@ -45,10 +60,6 @@ def _load(monkeypatch, name: str, env: dict):
     return load_mcp_server(CUSTOM_MCPS / name)
 
 
-def _text(result) -> str:
-    return result[0].text
-
-
 @pytest.mark.parametrize("where", ["readonly", "missing"])
 def test_a_picture_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folders, where):
     mod = _load(monkeypatch, "image-gen-mcp", {"IMAGE_SAVE_DIR": str(folders[where]),
@@ -58,11 +69,11 @@ def test_a_picture_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folder
 
     async def vendor(*a, **kw):
         paid.append(a)
-        return [b"png"]
+        return [PNG]
 
     async def edit(*a, **kw):
         paid.append(a)
-        return b"png"
+        return PNG
 
     async def quiet(*a, **kw):
         return True
@@ -72,11 +83,14 @@ def test_a_picture_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folder
     monkeypatch.setattr(mod, "_edit_openai", edit)
     for helper in ("_push_generating", "_push_failed", "_push_image_preview", "_push_file_download"):
         monkeypatch.setattr(mod, helper, quiet)
-    assert _text(asyncio.run(mod._handle_generate({"prompt": "a cat"}))) == REFUSED
-    assert _text(asyncio.run(mod._handle_generate({"prompt": "a cat", "save_path": "pics/c.png",
-                                                    "model": "gpt-image", "num_images": 2}))) == REFUSED
-    edited = asyncio.run(mod._handle_edit({"image_path": str(Path(__file__)), "prompt": "brighter"}))
-    assert _text(edited) == REFUSED
+    calls = [("generate_image", mod._handle_generate, {"prompt": "a cat"}),
+             ("generate_image", mod._handle_generate, {"prompt": "a cat", "save_path": "pics/c.png",
+                                                       "model": "gpt-image", "num_images": 2}),
+             ("edit_image_ai", mod._handle_edit, {"image_path": str(Path(__file__)), "prompt": "brighter"})]
+    for tool, handler, args in calls:
+        result = asyncio.run(handler(dict(args)))
+        assert text_of(result) == REFUSED
+        assert charge(monkeypatch, "image-gen-mcp", tool, args, result) == (True, 0.0)
     assert paid == []
 
 
@@ -85,16 +99,35 @@ def test_a_picture_is_made_where_it_can_be_saved(monkeypatch, folders):
                                                 "GOOGLE_AI_API_KEY": "g-test"})
 
     async def vendor(*a, **kw):
-        return [b"png"]
+        return [PNG]
 
     async def quiet(*a, **kw):
         return True
     monkeypatch.setattr(mod, "_generate_nano_banana", vendor)
     for helper in ("_push_generating", "_push_failed", "_push_image_preview", "_push_file_download"):
         monkeypatch.setattr(mod, helper, quiet)
-    answer = _text(asyncio.run(mod._handle_generate({"prompt": "a cat"})))
+    answer = text_of(asyncio.run(mod._handle_generate({"prompt": "a cat"})))
     assert answer.startswith("Generated 1 image(s)")
     assert list((folders["open"] / "generated-assets").iterdir())
+
+
+def test_several_pictures_saved_into_a_folder_each_keep_their_kind(monkeypatch, folders):
+    mod = _load(monkeypatch, "image-gen-mcp", {"IMAGE_SAVE_DIR": str(folders["open"]),
+                                                "GOOGLE_AI_API_KEY": "g-test"})
+
+    async def vendor(*a, **kw):
+        return [PNG, PNG]
+
+    async def quiet(*a, **kw):
+        return True
+    monkeypatch.setattr(mod, "_generate_nano_banana", vendor)
+    for helper in ("_push_generating", "_push_failed", "_push_image_preview", "_push_file_download"):
+        monkeypatch.setattr(mod, helper, quiet)
+    answer = text_of(asyncio.run(mod._handle_generate({"prompt": "two cats", "num_images": 2,
+                                                      "save_path": "pics/"})))
+    assert answer.startswith("Generated 2 image(s)"), answer
+    saved = sorted((folders["open"] / "pics").iterdir())
+    assert len(saved) == 2 and all(p.name.startswith("generated_") and p.suffix == ".png" for p in saved)
 
 
 @pytest.mark.parametrize("where", ["readonly", "missing"])
@@ -107,8 +140,11 @@ def test_music_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folders, w
         paid.append(path)
         return b"ID3"
     monkeypatch.setattr(mod, "_eleven_post", vendor)
-    assert _text(asyncio.run(mod._handle_compose({"prompt": "a tune", "duration_seconds": 10}))) == REFUSED
-    assert _text(asyncio.run(mod._handle_sfx({"prompt": "a door"}))) == REFUSED
+    for tool, handler, args in (("compose_music", mod._handle_compose, {"prompt": "a tune", "duration_seconds": 10}),
+                                ("sound_effect", mod._handle_sfx, {"prompt": "a door"})):
+        result = asyncio.run(handler(dict(args)))
+        assert text_of(result) == REFUSED
+        assert charge(monkeypatch, "music-gen-mcp", tool, args, result) == (True, 0.0)
     assert paid == []
 
 
@@ -123,26 +159,62 @@ def test_music_is_made_where_it_can_be_saved(monkeypatch, folders):
         return True
     monkeypatch.setattr(mod, "_eleven_post", vendor)
     monkeypatch.setattr(mod, "_push_audio_player", player)
-    assert "Saved to:" in _text(asyncio.run(mod._handle_sfx({"prompt": "a door"})))
+    assert "Saved to:" in text_of(asyncio.run(mod._handle_sfx({"prompt": "a door"})))
 
 
 @pytest.mark.parametrize("where", ["readonly", "missing"])
 def test_a_video_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folders, where):
     mod = _load(monkeypatch, "video-gen-mcp", {"VIDEO_SAVE_DIR": str(folders[where]),
-                                                "GOOGLE_AI_API_KEY": "g-test", "RUNWAY_API_KEY": "r-test",
-                                                "FAL_API_KEY": "f-test"})
+                                                "GOOGLE_AI_API_KEY": "g-test", "FAL_API_KEY": "f-test"})
     paid: list = []
 
     async def vendor(*a, **kw):
         paid.append(a)
-    for name in [n for n in dir(mod) if n.startswith(("_omni_", "_veo_", "_fal_", "_seedance_", "_runway_"))
-                 and asyncio.iscoroutinefunction(getattr(mod, n))]:
-        monkeypatch.setattr(mod, name, vendor)
+    for sibling, name in (("_vg_omni", "generate"), ("_vg_fal", "run"), ("_vg_fal", "upload"),
+                          ("_vg_fal", "upload_bytes"), ("_vg_media", "probe"), ("_vg_media", "extract_frame")):
+        monkeypatch.setattr(getattr(mod, sibling), name, vendor)
     clip = folders["open"] / "clip.mp4"
     clip.write_bytes(b"MP4" * 8)
-    assert _text(asyncio.run(mod._handle_generate({"prompt": "a wave", "model": "omni-flash",
-                                                    "duration_seconds": 6}))) == REFUSED
-    assert _text(asyncio.run(mod._handle_transition({"video_a_path": str(clip), "video_b_path": str(clip),
-                                                      "model": "seedance", "duration_seconds": 5}))) == REFUSED
-    assert _text(asyncio.run(mod._handle_edit({"video_path": str(clip), "prompt": "rain"}))) == REFUSED
+    calls = [("generate_video", mod._handle_generate, {"prompt": "a wave", "model": "omni-flash",
+                                                       "duration_seconds": 6}),
+             ("generate_transition", mod._handle_transition, {"video_a_path": str(clip), "video_b_path": str(clip),
+                                                              "model": "seedance-2.5", "duration_seconds": 5}),
+             ("edit_video", mod._handle_edit, {"video_path": str(clip), "prompt": "rain",
+                                               "duration_seconds": 3})]
+    for tool, handler, args in calls:
+        result = asyncio.run(handler(dict(args)))
+        assert text_of(result) == REFUSED
+        assert charge(monkeypatch, "video-gen-mcp", tool, args, result) == (True, 0.0)
     assert paid == []
+
+
+@pytest.mark.parametrize("where", ["readonly", "missing"])
+def test_speech_is_never_paid_for_when_it_cannot_be_saved(monkeypatch, folders, where):
+    mod = _load(monkeypatch, "tts-mcp", {"AUDIO_SAVE_DIR": str(folders[where]),
+                                          "PROXY_URL": "http://127.0.0.1:9", "PROXY_API_KEY": "k-test"})
+    paid: list = []
+
+    async def provider(method, path, **kw):
+        paid.append(path)
+    monkeypatch.setattr(mod, "_proxy_request", provider)
+    result = asyncio.run(mod._handle_generate({"text": "Hello there"}))
+    assert text_of(result) == REFUSED
+    # No price row: the platform's audio route counts speech when it makes some.
+    assert charge(monkeypatch, "tts-mcp", "generate_speech", {"text": "Hello there"}, result)[1] == 0.0
+    assert paid == []
+
+
+def test_speech_is_made_where_it_can_be_saved(monkeypatch, folders):
+    import httpx
+
+    mod = _load(monkeypatch, "tts-mcp", {"AUDIO_SAVE_DIR": str(folders["open"]),
+                                          "PROXY_URL": "http://127.0.0.1:9", "PROXY_API_KEY": "k-test"})
+
+    async def provider(method, path, **kw):
+        return httpx.Response(200, content=b"RIFF", headers={"X-Audio-Seconds": "1"})
+
+    async def player(*a, **kw):
+        return True
+    monkeypatch.setattr(mod, "_proxy_request", provider)
+    monkeypatch.setattr(mod, "_push_audio_player", player)
+    assert "Saved to:" in text_of(asyncio.run(mod._handle_generate({"text": "Hello there"})))

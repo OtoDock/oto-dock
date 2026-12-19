@@ -2,8 +2,7 @@
 subscriptions, session bindings and models.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 
@@ -117,9 +116,11 @@ def init_execution_layers(conn) -> None:
     # a proxy restart). One row per (account, scope): ``scope`` '' is the
     # account-wide rest, else the model scope key the rest holds for.
     # ``until_at`` / ``rested_at`` are unix seconds; ``window_key`` names the
-    # window an account-wide rest waits on ('' = a plain cooldown, whose
-    # ``rested_at`` is not read back); ``hard`` marks a real account limit
-    # (the scope rebalance's trigger). No foreign key: a rest's write may
+    # window an account-wide rest waits on ('' = a plain cooldown); ``hard``
+    # marks a real account limit (the scope rebalance's trigger). A row with
+    # ``hard`` and no ``window_key``, account or model scope, is a refusal no
+    # reading has explained yet, which a later reading may widen or lengthen
+    # (a model scope's row is hard only so). No foreign key: a rest's write may
     # land after its account's delete, so subscription_pool.load_rests drops
     # the rows of accounts that are gone, with the expired ones, at boot.
     conn.execute("""

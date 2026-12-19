@@ -44,7 +44,7 @@ def _mk_pump(chat_id: str) -> ChatStreamPump:
 
 
 def _seed_live(chat_id: str, session_id: str) -> dict:
-    # Mirrors the dict the pump builds at _run entry (stream_pump.py).
+    # Mirrors the dict _init_live_state builds at _run entry (pump_loop.py).
     live = {
         "streaming": True,
         "session_id": session_id,

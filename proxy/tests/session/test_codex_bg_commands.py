@@ -3,7 +3,7 @@
 A ``commandExecution`` item may YIELD (unified_exec): the tool call returns to
 the model, the item stays open (possibly past ``turn/completed``), and the
 single ``item/completed`` arrives whenever the PTY exits — possibly while the
-thread is idle or during a later turn. CRUCIALLY (observed live, 0.145.0): the
+thread is idle or during a later turn. CRUCIALLY (0.145.0): the
 ``item/started`` our wire carries for a REAL background terminal is the
 approval-path SYNTHESIZED item with ``processId: null`` (the canonical item is
 deduped by the app-server), so a null processId proves nothing — EVERY command
@@ -164,7 +164,7 @@ def test_supervised_sweep_starts_but_never_ends():
 def test_cross_turn_completion_end_only_no_tool_result():
     # item/completed AFTER the sweep (cross-turn / idle arrival): BG_COMMAND_END
     # only — a TOOL_RESULT would attach the old transcript to a different live
-    # Bash card via the pump's unknown-id name-match fallback (audit F2).
+    # Bash card via the pump's unknown-id name-match fallback.
     sid = "s-cx-cross"
     try:
         tr = _tr(sid)

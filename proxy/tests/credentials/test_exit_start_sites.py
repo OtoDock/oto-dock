@@ -29,11 +29,10 @@ headless starter's and the re-adoption's behaviour are held by
 from __future__ import annotations
 
 import ast
-import subprocess
 from collections import Counter
 from pathlib import Path
 
-from tests._paths import PROXY_DIR, REPO_ROOT
+from tests._paths import PROXY_DIR, REPO_ROOT, tracked_files
 
 BUILD = "build_session_mcp_config"
 PROVISION = "provision"
@@ -77,12 +76,8 @@ _SKIP_PARTS = {"tests", "venv", ".venv", "__pycache__", "docs"}
 
 
 def _tracked_py() -> list[Path]:
-    out = subprocess.run(["git", "ls-files", "proxy"], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
-    files = []
-    for line in out.stdout.splitlines():
-        p = REPO_ROOT / line
-        if p.suffix == ".py" and not (set(p.relative_to(REPO_ROOT).parts) & _SKIP_PARTS):
-            files.append(p)
+    files = [p for p in tracked_files(("proxy",), (".py",)) if not (set(p.relative_to(REPO_ROOT).parts) & _SKIP_PARTS)]
+    assert len(files) > 500, "the guard read almost no file: a checkout problem, not a clean tree"
     return files
 
 

@@ -347,7 +347,7 @@ def test_a_log_or_control_socket_in_another_persons_folder_is_refused(cmd, use):
 def test_what_ssh_and_rsync_run_on_the_other_host_meets_the_floor_in_every_context(cmd):
     for name, ctx in _matrix().items():
         d = _d(cmd, ctx)
-        assert not d.allowed and "Recursive force-delete" in d.reason, (name, d)
+        assert not d.allowed and "Deleting the root" in d.reason, (name, d)
 
 
 def test_a_remote_path_a_far_side_shell_reads_is_judged_as_the_other_hosts():

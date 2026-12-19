@@ -9,7 +9,6 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-import config
 from core.session.interactive_common import _TOKEN_MARGIN_S
 
 if TYPE_CHECKING:
@@ -29,7 +28,6 @@ _REAPER_PERIOD_S = 60
 # ---------------------------------------------------------------------------
 
 _sessions: dict[str, InteractiveSession] = {}
-_reaper_task: asyncio.Task | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -47,49 +45,44 @@ def alive_on(session_id: str, machine_id: str) -> bool:
 
 
 def find_live_for_chat(
-    chat_id: str, *, target: str | None = None
+    chat_id: str, *, target: str | None = None, or_session: str = "",
 ) -> InteractiveSession | None:
-    """dual-control: the NEWEST live session for ``chat_id`` (optionally pinned
-    to the ``target`` machine). Used by ``otodock --resume`` to ATTACH to a running
-    PTY instead of killing + re-spawning it (the in-flight turn survives). Returns
-    the NEWEST-alive, not first-found: the spawn lease is per-session_id (not
-    per-chat), so a brief fresh-respawn race can transiently leave two live
-    sessions for one chat_id."""
-    if not chat_id:
-        return None
+    """The chat's live terminal: the NEWEST alive of ``chat_id`` (optionally
+    pinned to the ``target`` machine), not the first found. The spawn lease is
+    per session id, so a fresh respawn can leave two for a moment, and a
+    revival may run under another id than the chat's row or a socket holds:
+    the chat is asked, never the id. ``or_session`` is for a caller that
+    knows no chat, or that asks whether anything at all would be written
+    beside: the live terminal under that id answers too, whichever chat it
+    is of."""
     matches = [
-        s for s in _sessions.values()
-        if s.chat_id == chat_id and s.alive and (target is None or s.target == target)
+        s for s in list(_sessions.values())
+        if chat_id and s.chat_id == chat_id and s.alive and (target is None or s.target == target)
     ]
-    if not matches:
-        return None
-    return max(matches, key=lambda s: s.created_at)
+    if matches:
+        return max(matches, key=lambda s: s.created_at)
+    under = _sessions.get(or_session) if or_session else None
+    return under if under is not None and under.alive else None
 
 
-async def close_for_chat(chat_id: str, *, reason: str = "superseded") -> int:
-    """otodock-CLI take-over: close any LIVE session(s) for ``chat_id`` so a new
-    spawn/resume of the same chat is the single writer. The close fires each
-    session's ``_on_exit`` → for an otodock session that feeds an EXIT to the old
-    local terminal (it restores its tty + exits); a dashboard viewer sees the PTY
-    close. Returns how many were closed."""
-    if not chat_id:
-        return 0
-    victims = [s for s in list(_sessions.values()) if s.chat_id == chat_id and s.alive]
-    for s in victims:
-        try:
-            await s.close(reason=reason)
-        except Exception:
-            logger.exception("close_for_chat: failed to close %s", s.session_id[:8])
-    return len(victims)
+def terminals_to_ask(chat_id: str | None, session_id: str | None) -> list[InteractiveSession]:
+    """The terminals a guard of an act on a chat asks: the chat's live one,
+    and the one registered under the session's id, one that is ending
+    included. Any of them refuses the act."""
+    live = find_live_for_chat(chat_id or "")
+    under = _sessions.get(session_id) if session_id else None
+    return [t for t in (live, under if under is not live else None) if t is not None]
 
 
-def live_session_ids(local_only: bool = False) -> set[str]:
-    """Session ids with a live PTY — consumed by concurrency.reconcile_chat_slots
-    so interactive slots aren't released as orphans. With ``local_only``,
-    excludes remote (satellite) sessions: those belong to a satellite budget, not
-    the local ceiling G, so they must not appear in the local reconciler's live set."""
-    return {sid for sid, s in _sessions.items()
-            if s.alive and (not local_only or not s.is_remote)}
+def terminal_refuses(chat_id: str | None, session_id: str | None, sub: str) -> InteractiveSession | None:
+    """The terminal ``sub`` may not drive, of those a guard asks."""
+    return next((t for t in terminals_to_ask(chat_id, session_id) if not t.may_drive(sub)), None)
+
+
+def live_session_ids() -> set[str]:
+    """Session ids with a live PTY: consumed by concurrency.reconcile_chat_slots
+    so interactive slots aren't released as orphans."""
+    return {sid for sid, s in _sessions.items() if s.alive}
 
 
 def live_sessions() -> list[InteractiveSession]:
@@ -114,30 +107,6 @@ async def close_session(session_id: str, *, reason: str = "closed",
     return True
 
 
-async def close_all(reason: str = "shutdown", *, local_only: bool = False,
-                    timeout: float | None = None) -> None:
-    """Close every terminal: one after another, or with a ``timeout`` side
-    by side within it (the platform's stop, which cannot wait out each
-    close in turn). ``local_only``: the terminals this host runs (a machine
-    keeps its own). Each close tails its transcript into its chat's rows
-    first."""
-    async def _one(session: InteractiveSession) -> None:
-        try:
-            await session.close(reason=reason)
-        except Exception:
-            logger.exception("interactive %s: close_all failed", session.session_id[:8])
-
-    sessions = [s for s in list(_sessions.values()) if not (local_only and s.is_remote)]
-    if timeout is None:
-        for session in sessions:
-            await _one(session)
-    elif sessions:
-        _done, late = await asyncio.wait([asyncio.ensure_future(_one(s)) for s in sessions],
-                                         timeout=timeout)
-        if late:
-            logger.warning("interactive: %d terminal(s) did not close in %.0fs", len(late), timeout)
-
-
 # ---------------------------------------------------------------------------
 # Idle reaper
 # ---------------------------------------------------------------------------
@@ -155,7 +124,8 @@ def reap_spare_reason(session: InteractiveSession, timeout_s: float) -> str:
       headless reapers spare it; the prompt's own wait bounds it.
     * ``turn-open`` — mid-turn work with no viewer: a byte-quiet stretch of a
       long tool call can outlast the idle window. Capped at the per-TURN
-      ceiling (``config.get_session_timeout()``): a turn cannot legitimately
+      ceiling (``config.get_session_timeout()``, as the reaper's last pass read
+      it: ``liveness.turn_ceiling_now``): a turn cannot legitimately
       outlive it, so past that the flag is stuck and must not confer immortality.
     * ``hook-activity`` — tool hooks are still firing for this session id even
       though the PTY output stalled (satellite WS-down frames are dropped
@@ -170,19 +140,23 @@ def reap_spare_reason(session: InteractiveSession, timeout_s: float) -> str:
       a job that never ends, or a wake that never came, holds it no longer.
     """
     from core.session import background_leash, session_state
+    from core.session.state import liveness
     if (session.question_parked
             and session.idle_seconds < session_state.PROMPT_WAIT_S
             and time.time() < session.token_expires_at - _TOKEN_MARGIN_S):
         return "question-parked"
     if session_state.has_pending_prompt(session.session_id):
         return "prompt-pending"
-    if session.turn_open and session.idle_seconds < config.get_session_timeout():
+    if session.turn_open and session.idle_seconds < liveness.turn_ceiling_now():
         return "turn-open"
     last_hook = session_state.get_hook_activity(session.session_id)
     if last_hook and time.monotonic() - last_hook < timeout_s:
         return "hook-activity"
     if (session._background_reported and last_hook
             and time.monotonic() - last_hook <= background_leash.background_work_ceiling()):
+        return "background-pending"
+    if background_leash.holds_session(session.session_id) and session.idle_seconds <= (
+            background_leash.background_work_ceiling()):
         return "background-pending"
     return ""
 
@@ -201,11 +175,25 @@ def note_background_report(session_id: str, kinds: list[str]) -> None:
     session = _sessions.get(session_id)
     if session is None:
         return
-    from core.session import background_leash
+    from core.session import background_leash, session_state
     if kinds:
         logger.info("interactive %s: its Stop lists background work %r",
                     session_id[:8], kinds)
     session._background_reported = background_leash.names_terminal_work(kinds)
+    session_state.note_terminal_background(session_id, session._background_reported)
+
+
+def restore_background_report(session: InteractiveSession) -> None:
+    """A terminal taken back after a restart: its last Stop's report of
+    background work, and the clock its spare counts from, as the session
+    index kept them (``session_state.note_terminal_background``), while the
+    report is inside its ceiling."""
+    from core.session import background_leash, session_state
+    age = session_state.terminal_background_age(session.session_id)
+    if age is None or age > background_leash.background_work_ceiling():
+        return
+    session._background_reported = True
+    session_state.record_hook_activity(session.session_id, ago=age)
 
 
 def held_on_machine(machine_id: str, timeout_s: float) -> InteractiveSession | None:
@@ -240,18 +228,19 @@ async def reap_idle(timeout_s: float | None = None) -> int:
     if timeout_s is None:
         from core.session import session_state as _state
         timeout_s = await _state.cached_idle_timeout()
+    from core.session.state import liveness
+    await liveness.cached_turn_ceiling()         # read once a pass, off the loop
     reaped = 0
     for session in list(_sessions.values()):
         if session.has_viewer or session.otodock_attached or not session.alive:
             session._last_reap_spare = None
             continue
-        # A remote session whose satellite is mid-reconnect is held in
-        # PTY-grace — still `alive` but transiently unviewable. Don't reap it; the
-        # grace timer (or its reconcile on reconnect) decides its fate.
-        if session.is_remote:
-            from core.remote.satellite_connection import get_connection_manager
-            if get_connection_manager().is_pty_in_grace(session.target):
-                continue
+        # A session whose machine is mid-reconnect is held in PTY-grace:
+        # still `alive` but transiently unviewable. Don't reap it; the grace
+        # timer (or its reconcile on reconnect) decides its fate.
+        from core.remote.satellite_connection import get_connection_manager
+        if get_connection_manager().is_pty_in_grace(session.target):
+            continue
         if session.idle_seconds > timeout_s:
             spare = reap_spare_reason(session, timeout_s)
             if spare:
@@ -295,7 +284,8 @@ async def tail_live_sessions() -> None:
             )
 
 
-async def _reaper_loop() -> None:
+async def reaper_loop() -> None:
+    """The boot's job ``interactive-reaper``: the idle terminals reaped."""
     while True:
         await asyncio.sleep(_REAPER_PERIOD_S)
         try:
@@ -303,10 +293,3 @@ async def _reaper_loop() -> None:
             await reap_idle()
         except Exception:
             logger.exception("interactive idle reaper error")
-
-
-def start_idle_reaper() -> None:
-    """Start the idle-reaper background task (call once at app startup)."""
-    global _reaper_task
-    if _reaper_task is None or _reaper_task.done():
-        _reaper_task = asyncio.get_event_loop().create_task(_reaper_loop())

@@ -1,12 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
 import type { Run } from '../../api/runs'
-import { getTaskTypeLabel, getTaskTypeStyle, formatTrigger } from '../../lib/runs'
+import { getTaskTypeLabel, getTaskTypeTone, formatTrigger } from '../../lib/runs'
 import { formatDuration, formatRelativeTime } from '../../lib/format'
 import StatusBadge from '../StatusBadge'
 import { pushEscHandler } from '../../lib/escStack'
-import { RUN_STATUS } from '../../lib/status/run'
+import { RUN_STATUS, runStatusWord } from '../../lib/status/run'
 import { GLASS, GLASS_HOVER } from '../ui/glass'
-import { POPOVER } from '../ui/classes'
+import { BADGE_TONE, POPOVER } from '../ui/classes'
 
 interface Props {
   run: Run
@@ -42,6 +42,8 @@ export default function TaskMetadata({ run, costBilled }: Props) {
     run.status === RUN_STATUS.COMPLETED ? 'bg-status-success-solid' :
     run.status === RUN_STATUS.RUNNING ? 'bg-action' :
     run.status === RUN_STATUS.FAILED ? 'bg-status-danger-solid' :
+    run.status === RUN_STATUS.CANCELLED ? 'bg-[var(--ot-text-tertiary)]' :
+    run.status === RUN_STATUS.LIMIT_EXCEEDED ? 'bg-status-warning-solid' :
     'bg-status-info-solid'
 
   return (
@@ -51,7 +53,7 @@ export default function TaskMetadata({ run, costBilled }: Props) {
         onClick={() => setOpen(!open)}
         title={run.status === RUN_STATUS.PENDING
           ? 'Task run: queued, waiting for a free task slot'
-          : `Task run: ${run.status}`}
+          : `Task run: ${runStatusWord(run.status)}`}
         className={`relative flex size-control-md items-center justify-center rounded-xl ${GLASS} ${GLASS_HOVER}
                    transition-colors duration-fast`}
       >
@@ -95,7 +97,7 @@ export default function TaskMetadata({ run, costBilled }: Props) {
               <div>
                 <p className="text-xs text-tertiary uppercase">Type</p>
                 <p className="mt-0.5">
-                  <span className={`inline-flex items-center px-2 py-0.5 rounded-sm text-xs font-medium ${getTaskTypeStyle(run.task_type)}`}>
+                  <span className={`inline-flex items-center px-2 py-0.5 rounded-sm text-xs font-medium ${BADGE_TONE[getTaskTypeTone(run.task_type)]}`}>
                     {getTaskTypeLabel(run.task_type)}
                   </span>
                 </p>

@@ -3,8 +3,8 @@
 ``start_meeting()``'s early-exit paths (usage pre-check, participant config
 build, admission denial, participant spawn) used to fail the meeting with
 only a proxy log line: the moderator's ack turn had already said the meeting
-was set up, and the chat kept a live-looking meeting pill forever (found
-2026-07-11 filming — a 3-participant meeting vetoed by the live-RAM gate).
+was set up, and the chat kept a live-looking meeting pill forever (a
+3-participant meeting vetoed by the live-RAM gate).
 ``_notify_meeting_failed`` persists a ``meeting_failed`` system event through
 a minimal meeting pump and flips the row to failed with the reason as the
 summary (shown on the Meetings tabs).
@@ -19,8 +19,9 @@ import pytest
 
 from core.concurrency import Admission
 from core.events.stream_pump import _active_pumps
-from services.meetings import meeting_orchestrator as MO
+from services.meetings import meeting_failure, meeting_orchestrator as MO
 from storage import database as task_store
+from tests._session_state import set_state
 
 
 def _make_meeting(chat_id: str = "chat-mf-1", scope: str = "user",
@@ -37,7 +38,8 @@ def _make_meeting(chat_id: str = "chat-mf-1", scope: str = "user",
 async def test_a_refusal_carries_its_reason_to_the_card(monkeypatch):
     """The card offers to connect an engine only for a person-fixable
     refusal: the word rides the persisted event."""
-    monkeypatch.setattr(MO, "_FAIL_PUMP_LINGER_S", 0.05)
+    _fail_pump_linger_s = 0.05
+    monkeypatch.setattr(meeting_failure, "_FAIL_PUMP_LINGER_S", _fail_pump_linger_s)
     mid = _make_meeting()
     await MO._notify_meeting_failed(mid, "The meeting could not start: connect one.", refusal="auth_off")
     rows = [r for r in task_store.get_chat_messages("chat-mf-1") if r.get("event_type") == "system"]
@@ -46,7 +48,8 @@ async def test_a_refusal_carries_its_reason_to_the_card(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_notify_persists_event_and_fails_row(monkeypatch):
-    monkeypatch.setattr(MO, "_FAIL_PUMP_LINGER_S", 0.2)
+    _fail_pump_linger_s = 0.2
+    monkeypatch.setattr(meeting_failure, "_FAIL_PUMP_LINGER_S", _fail_pump_linger_s)
     mid = _make_meeting()
 
     notify = asyncio.create_task(
@@ -78,7 +81,8 @@ async def test_notify_persists_event_and_fails_row(monkeypatch):
 async def test_notify_waits_for_existing_pump(monkeypatch):
     """The usage pre-check fires while the moderator's ack turn may still be
     streaming — the helper must not stomp the live pump's registration."""
-    monkeypatch.setattr(MO, "_FAIL_PUMP_LINGER_S", 0.0)
+    _fail_pump_linger_s = 0.0
+    monkeypatch.setattr(meeting_failure, "_FAIL_PUMP_LINGER_S", _fail_pump_linger_s)
     mid = _make_meeting(chat_id="chat-mf-2")
 
     done = asyncio.Event()
@@ -164,7 +168,7 @@ async def test_config_build_failure_notifies():
         await MO.start_meeting("m1")
 
     notify.assert_awaited_once()
-    assert "failed to prepare participant sessions" in notify.await_args.args[1]
+    assert "sessions could not be prepared" in notify.await_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -261,7 +265,7 @@ async def test_pool_cap_continue_with_a_key_lets_the_meeting_start():
 
     avail.assert_called_once_with("claude-code-cli", "u-1")
     # Past the pre-check: the (stubbed) build is what failed, not the cap.
-    assert "failed to prepare participant sessions" in notify.await_args.args[1]
+    assert "sessions could not be prepared" in notify.await_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -315,11 +319,10 @@ async def test_a_chat_that_stays_busy_gets_the_line_without_a_pump(monkeypatch):
     """The failure's pump takes the chat's claim; another starter holding
     it past the wait leaves the line on the chat's lane and its viewers."""
     from core.events import chat_writer, input_queue
-    from core.session import session_state
-    monkeypatch.setattr(MO, "_FAIL_CLAIM_WAIT_S", 0.1)
+    _fail_claim_wait_s = 0.1
+    monkeypatch.setattr(meeting_failure, "_FAIL_CLAIM_WAIT_S", _fail_claim_wait_s)
     frames: list = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, f: frames.append((cid, f)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: frames.append((cid, f)))
     mid = _make_meeting(chat_id="chat-mf-3")
     q = input_queue.get("chat-mf-3")
     held = q.try_claim()
@@ -343,7 +346,8 @@ async def test_a_chat_that_stays_busy_gets_the_line_without_a_pump(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_handed_claim_is_released_once_the_failure_pump_registers(monkeypatch):
     from core.events import input_queue
-    monkeypatch.setattr(MO, "_FAIL_PUMP_LINGER_S", 0.2)
+    _fail_pump_linger_s = 0.2
+    monkeypatch.setattr(meeting_failure, "_FAIL_PUMP_LINGER_S", _fail_pump_linger_s)
     mid = _make_meeting(chat_id="chat-mf-4")
     q = input_queue.get("chat-mf-4")
     claim = q.try_claim()
@@ -390,12 +394,13 @@ async def test_a_meeting_with_no_parent_chat_fails_on_its_row_alone(monkeypatch,
     """A meeting made through the API has no requesting chat: its failure is
     the row's status and summary, and nothing is written to a chat."""
     from core.events import chat_writer, input_queue
-    from core.session import session_state
-    monkeypatch.setattr(MO, "_FAIL_PUMP_LINGER_S", 0.05)
-    monkeypatch.setattr(MO, "_FAIL_CLAIM_WAIT_S", 0.1)
+    _fail_pump_linger_s = 0.05
+    monkeypatch.setattr(meeting_failure, "_FAIL_PUMP_LINGER_S", _fail_pump_linger_s)
+    _fail_claim_wait_s = 0.1
+    monkeypatch.setattr(meeting_failure, "_FAIL_CLAIM_WAIT_S", _fail_claim_wait_s)
     written: list = []
     monkeypatch.setattr(chat_writer, "submit", lambda cid, *a, **k: written.append(cid))
-    monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda cid, f: written.append(cid))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: written.append(cid))
     m = task_store.create_meeting(
         "mtg-mf-none", "topic", json.dumps(["a1", "a2"]), "a1",
         "directed", 30, "", None, None, "user", None,

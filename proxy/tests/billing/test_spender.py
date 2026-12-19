@@ -327,38 +327,38 @@ class TestSpendEnv:
 
     def test_the_person_draws_on_their_own_accounts(self, pool):
         pool.accounts[ALICE] = "sub-alice"
-        got = spender.spend_env(spender.Spender(ALICE, "chat-lane"), "claude-code-cli",
+        got = spender.spend_env(spender.Spender(ALICE, "chat-lane"), "claude-code-cli", agent=SHARED,
                                 model="m", sticky_scope="k")
         assert got == spender.Spent("sub-alice", {"K": "v"}, ALICE)
         assert pool.calls == [("claude-code-cli", ALICE, "m", "k")]
 
     def test_the_pool_binds_nobody(self, pool):
         pool.accounts[None] = "sub-pool"
-        assert spender.spend_env(spender.POOL, "claude-code-cli").bound_sub == ""
+        assert spender.spend_env(spender.POOL, "claude-code-cli", agent=SHARED).bound_sub == ""
 
     def test_a_person_with_nothing_is_refused_never_the_pool(self, pool):
         pool.accounts[None] = "sub-pool"
         with pytest.raises(sp.NoSubscriptionError) as e:
             spender.spend_env(spender.Spender(ALICE, "chat-lane"), "claude-code-cli", agent=SHARED, lane=True)
-        assert "as their own chat on sp-shared would" in str(e.value)
+        assert "Their own chat on sp-shared would too." in str(e.value)
         assert [c[1] for c in pool.calls] == [ALICE]
 
     def test_a_call_to_a_persons_route_falls_back_and_binds_nobody(self, pool):
         pool.accounts[None] = "sub-pool"
-        got = spender.spend_env(spender.Spender(ALICE, "call-route"), "claude-code-cli", call_fallback=True)
+        got = spender.spend_env(spender.Spender(ALICE, "call-route"), "claude-code-cli", agent=SHARED, call_fallback=True)
         assert got.subscription_id == "sub-pool" and got.bound_sub == ""
         assert [c[1] for c in pool.calls] == [ALICE, None]
 
     def test_an_engine_with_no_single_vendor_carries_the_person(self, pool):
         pool.accounts[ALICE] = "sub-alice"
-        got = spender.spend_env(spender.Spender(ALICE, "task"), "direct-llm")
+        got = spender.spend_env(spender.Spender(ALICE, "task"), "direct-llm", agent=SHARED)
         assert got.env["_USER_SUB"] == ALICE
         pool.accounts[None] = "sub-pool"
-        assert spender.spend_env(spender.POOL, "direct-llm").env["_USER_SUB"] == ""
+        assert spender.spend_env(spender.POOL, "direct-llm", agent=SHARED).env["_USER_SUB"] == ""
 
     def test_a_vendor_engine_carries_no_person(self, pool):
         pool.accounts[ALICE] = "sub-alice"
-        got = spender.spend_env(spender.Spender(ALICE, "chat"), "claude-code-cli")
+        got = spender.spend_env(spender.Spender(ALICE, "chat"), "claude-code-cli", agent=SHARED)
         assert "_USER_SUB" not in got.env
 
 
@@ -373,6 +373,113 @@ class TestServes:
         sp.bind_session("sess-p", "sub-1", layer="claude-code-cli", user_sub="")
         assert spender.serves("sess-p", spender.POOL)
         assert not spender.serves("sess-p", spender.Spender(ALICE, "chat-lane"))
+
+
+def _serves(sid: str, chat: dict, sub: str) -> bool:
+    """``session_serves`` on the facts its one reader reads."""
+    return spender.session_serves(sid, chat, sub, spender.serving_facts(sid, sub))
+
+
+class TestWhomASessionActsFor:
+    """``session_serves``: the identity a session was warmed with and the
+    payer it is bound to, one answer for the send, the busy send, a card and
+    a wake, on the facts ``serving_facts`` reads."""
+
+    @staticmethod
+    def _warm(sid: str, sub: str, *, mode: str = "default") -> dict:
+        from auth.path_policy import SecurityContext
+        from core.session import session_state
+        session_state.set_session_mode(sid, mode)
+        session_state.set_session_security(sid, SecurityContext(
+            role=roles.EDITOR, username=task_store.get_username_by_sub(sub) or "",
+            agent=SHARED, is_admin_agent=False))
+        sp.bind_session(sid, "sub-1", layer="claude-code-cli", user_sub=sub)
+        return {"id": f"chat-{sid}", "agent": SHARED, "user_sub": f"agent::{SHARED}"}
+
+    def test_a_session_acts_for_the_person_who_warmed_it_only(self):
+        chat = self._warm("s-alice", ALICE)
+        assert _serves("s-alice", chat, ALICE)
+        assert not _serves("s-alice", chat, BOB)
+        assert not _serves("s-alice", chat, "")
+
+    def test_a_session_whose_identity_is_unknown_acts_for_no_person(self):
+        chat = {"id": "chat-s-none", "agent": SHARED}
+        assert not _serves("s-none", chat, ALICE)
+        assert spender.session_person("s-none") is None
+
+    def test_another_persons_payer_is_another_person(self):
+        chat = self._warm("s-mixed", ALICE)
+        sp.bind_session("s-mixed", "sub-2", layer="claude-code-cli", user_sub=BOB)
+        assert not _serves("s-mixed", chat, ALICE)
+
+    def test_an_unattended_session_takes_no_input_and_names_its_person(self):
+        """Its mode says whether a person may drive it, its context whom it
+        acts for: the two are never read for each other."""
+        from core.permission_modes import UNATTENDED_MODE
+        chat = self._warm("s-wake", ALICE, mode=UNATTENDED_MODE)
+        assert not _serves("s-wake", chat, ALICE)
+        assert not _serves("s-wake", chat, "")
+        assert spender.session_person("s-wake") == ALICE
+
+    def test_the_person_a_session_acts_for(self):
+        self._warm("s-who", ALICE)
+        assert spender.session_person("s-who") == ALICE
+
+    @pytest.mark.parametrize("agent", [SHARED, COLLAB])
+    def test_a_persons_own_input_reaches_only_an_attended_session_naming_them(self, agent):
+        """On a Shared-only agent's chat and on the shared chat of an agent
+        that is not Shared-only alike."""
+        from auth.path_policy import SecurityContext
+        from core.permission_modes import UNATTENDED_MODE
+        from core.session import session_state
+        chat = {"id": f"chat-in-{agent}", "agent": agent, "user_sub": f"agent::{agent}"}
+        alice = task_store.get_username_by_sub(ALICE) or ""
+        cells = [(alice, "default", True), (alice, UNATTENDED_MODE, False),
+                 (task_store.get_username_by_sub(BOB) or "", "default", False), ("", "default", False)]
+        for username, mode, reaches in cells:
+            sid = f"s-in-{agent}-{username or 'none'}-{mode}"
+            session_state.set_session_mode(sid, mode)
+            session_state.set_session_security(sid, SecurityContext(
+                role=roles.EDITOR, username=username, agent=agent, is_admin_agent=False))
+            assert _serves(sid, chat, ALICE) is reaches, (username, mode)
+
+    def test_a_person_with_no_name_is_never_the_person_a_session_acts_for(self):
+        """A session whose identity names nobody, asked about a person whose
+        name is not known: the two missing names prove nothing."""
+        from auth.path_policy import SecurityContext
+        from core.session import session_state
+        session_state.set_session_mode("s-noname", "default")
+        session_state.set_session_security("s-noname", SecurityContext(
+            role=roles.EDITOR, username="", agent=SHARED, is_admin_agent=False))
+        chat = {"id": "chat-s-noname", "agent": SHARED, "user_sub": f"agent::{SHARED}"}
+        assert not spender.session_serves("s-noname", chat, ALICE, spender.ServingFacts("", None))
+
+    def test_the_facts_are_the_persons_own_record(self):
+        """The username comes from the person's row by their sub and the
+        payer from the session's binding: one reader for every door."""
+        self._warm("s-facts", ALICE)
+        facts = spender.serving_facts("s-facts", ALICE)
+        assert facts == spender.ServingFacts(task_store.get_username_by_sub(ALICE) or "", ALICE)
+        assert spender.serving_facts("s-facts", "") == spender.ServingFacts("", ALICE)
+
+
+class TestWhichChatsAreJudged:
+    def test_a_chat_that_changes_hands_is_judged_a_run_and_a_lane_are_not(self):
+        from core.session import session_kind, visibility
+        pool = {"id": "c-pool", "agent": SHARED, "user_sub": f"agent::{SHARED}"}
+        assert visibility.judged(pool)
+        assert visibility.judged({"id": "c-left", "agent": COLLAB, "user_sub": f"agent::{COLLAB}"})
+        assert not visibility.judged({**pool, "origin": "delegated"})
+        assert not visibility.judged({**pool, "id": f"{session_kind.TASK_CHAT_ID_PREFIX}1234"})
+        assert not visibility.judged({"id": "c-own", "agent": COLLAB, "user_sub": ALICE})
+        # A call's conversation, and a chat while a call writes in it: the call's.
+        assert not visibility.judged({"id": "c-line", "agent": SHARED, "user_sub": "phone"})
+        from services.phone import call_chats
+        call_chats.hold("c-pool", "sid-call")
+        try:
+            assert not visibility.judged(pool)
+        finally:
+            call_chats._held.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +554,7 @@ class TestTheBuildersAskTheOwner:
         """BOB typed into ALICE's Shared-only lane chat, and a restart or BOB's
         own limit cut the turn. The platform resumes it as BOB's own session
         (``AS_CHAT``): BOB pays, never the lane's person."""
-        from core.session import chat_rebuild
+        from core.session import chat_rebuild, dead_session
         from core.session.visibility import shared_chat_owner
         from services.engines import subscription_pool
         from services.scheduler import wake_session
@@ -465,9 +572,30 @@ class TestTheBuildersAskTheOwner:
         started = run(wake_session._spawn_wake_session(
             SimpleNamespace(), "s-cut", RIG_SHARED, "go on", user_sub="user-viewer", role=roles.EDITOR,
             chat_id=chat["id"], chat_row=chat, exec_path="claude-code-cli", target="", username="viewer",
-            permission_mode="auto", client_type="dashboard", build=chat_rebuild.AS_CHAT, driven_by=source))
+            permission_mode="auto", client_type="dashboard", build=chat_rebuild.AS_CHAT, driven_by=source,
+            dead=dead_session.Settled("s-cut", dead_session.Outcome.RESUMABLE)))
         assert started == (False, None)
         assert drawn == ["user-viewer"], "the session runs as user-viewer on the lane's person's account"
+
+    def test_a_paused_agents_build_passes_only_the_last_step_of_work_under_way(self, rig, monkeypatch):
+        """On a hosted install a paused agent's run is refused at its build,
+        before any account is drawn; a check's judge, the last step of a run
+        that was under way at the pause, is built."""
+        import config
+        from auth import license
+        from services.engines import subscription_pool
+        from storage.agents import agent_store
+        from tests.fixtures.loop_builder_rig import AGENT
+        monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+        with agent_store._paused_lock:
+            agent_store.store_paused({AGENT})
+        run = self._task(AGENT, scope="agent", created_by=AGENT)
+        with pytest.raises(subscription_pool.NoSubscriptionError) as refused:
+            self._task_draws(rig, AGENT, run)
+        assert str(refused.value) == license.AGENT_PAUSED and not [
+            c for c in rig.calls if c["call"] == "resolve_subscription_env"]
+        check = self._task(AGENT, scope="agent", created_by=AGENT, task_type=task_kinds.CHECK)
+        assert self._task_draws(rig, AGENT, check)[0] == [None]
 
     def test_a_shared_only_chat_lane_draws_for_its_person(self, rig):
         from tests.fixtures.loop_builder_rig import AGENT, SHARED
@@ -549,11 +677,11 @@ class TestTheRunnerReadsTheOwner:
         monkeypatch.setattr(pool_caps, "evaluate", _evaluate)
         monkeypatch.setattr(runner, "_task_layer", lambda task: "claude-code-cli")
         lane = _lane(SHARED)
-        lane.id, lane.override_execution_path, lane.override_model = "dyn-x", None, None
+        lane.id, lane.override_execution_path, lane.override_model, lane.typist = "dyn-x", None, None, None
         own = SimpleNamespace(agent=SHARED, scope="user", created_by=ALICE, task_type="scheduled",
-                              spender_sub=None, target_chat_id=None, judge=None, id="dyn-y")
-        asyncio.run(runner._pool_cap_block(lane))
-        asyncio.run(runner._pool_cap_block(own))
+                              spender_sub=None, target_chat_id=None, judge=None, id="dyn-y", typist=None)
+        asyncio.run(runner._limit_refusal(lane))
+        asyncio.run(runner._limit_refusal(own))
         assert seen == [("user", ALICE), ("platform", "")]
 
     def test_a_chat_lanes_engine_is_its_persons(self, monkeypatch):
@@ -667,6 +795,42 @@ class TestOffboardingByBinding:
         assert not closer._outranked(v.role, roles.EDITOR, True)
 
 
+    @pytest.mark.parametrize(("new_role", "closed"), [
+        ("", True), (roles.CONTRIBUTOR, True), (roles.EDITOR, False)])
+    def test_a_typists_session_where_the_agent_works_is_theirs_to_lose(self, monkeypatch, new_role, closed):
+        """Its registered context names the typist at the agent's scope: they
+        lose it with the agent or below the role they typed at."""
+        import asyncio
+
+        from core.session import session_manager, session_state
+        from services.agents import offboarding, offboarding_sessions as closer
+        bob = task_store.get_username_by_sub(BOB)
+        ctx = SimpleNamespace(username=bob, is_external=False, session_scope="agent", agent=COLLAB,
+                              role=roles.EDITOR, placement=SimpleNamespace(user_paired=False))
+
+        class _Holder:
+            def local_session_ids(self):
+                return ["sess-typed"]
+        monkeypatch.setattr(session_manager, "_iter_session_holders", lambda: [_Holder()])
+        monkeypatch.setattr(session_state, "get_session_security", lambda sid: ctx)
+        monkeypatch.setattr(session_state, "get_session_client_type", lambda sid: "dashboard")
+        closing: list[str] = []
+
+        async def _close(victims, why, **_kw):
+            closing.extend(v.session_id for v in victims)
+        monkeypatch.setattr(closer, "close_sessions", _close)
+        if new_role:
+            task_store.set_user_agent_role(BOB, COLLAB, new_role)
+        else:
+            task_store.set_user_agents(BOB, [PERSONAL, SHARED], ROOT)
+        event = offboarding.OffboardEvent(
+            sub=BOB, reason=offboarding.REMOVED if not new_role else offboarding.DEMOTED,
+            agents=(offboarding.AgentLoss(COLLAB, roles.EDITOR, new_role, roles.EDITOR, new_role),),
+            actor_sub=ROOT, username=bob)
+        assert asyncio.run(closer.sweep(event)) == int(closed)
+        assert closing == (["sess-typed"] if closed else [])
+
+
 class TestTheEngineSwitchInATaskChat:
     def test_a_persons_own_task_on_a_shared_only_agent_switches_on_the_shared_subscriptions(self):
         task_store.create_run("r-sw", "dyn-sw", SHARED, "manual", None, "go", "scheduled", "user", ALICE)
@@ -727,7 +891,7 @@ class TestOneRuleForNobodyTyped:
             self, monkeypatch, driven_by):
         import asyncio
 
-        from core.session import chat_rebuild
+        from core.session import chat_rebuild, dead_session
         from services.scheduler import wake_session
         seen = {}
 
@@ -742,11 +906,13 @@ class TestOneRuleForNobodyTyped:
             asyncio.run(wake_session._spawn_wake_session(
                 SimpleNamespace(), "s-1", SHARED, "go", user_sub=BOB, role=roles.EDITOR, chat_id="c-x",
                 chat_row={"id": "c-x"}, exec_path="claude-code-cli", target="local", username="bob",
-                permission_mode="auto", client_type="", build=build, driven_by=driven_by))
+                permission_mode="auto", client_type="", build=build, driven_by=driven_by,
+                dead=dead_session.Settled("s-1", dead_session.Outcome.RESUMABLE)))
         assert seen == {"wake": driven_by != "api_key", "chat": False}
 
     @staticmethod
     async def _drawn_by_the_wake_builder(monkeypatch, chat_row, *, user_sub, woken):
+        import config
         from core.config import task_config_builder
         from core.sandbox import sandbox
         from services.scheduler import wake_session
@@ -766,7 +932,7 @@ class TestOneRuleForNobodyTyped:
             is_remote=False, user_paired=False, admin_paired=False))
         monkeypatch.setattr(remote_store, "get_target_browser_settings", lambda _p: None)
         monkeypatch.setattr(wake_session, "_wake_visibility",
-                            lambda *_a: SimpleNamespace(mount_username="", mount_scope="agent"))
+                            lambda *_a, **_k: SimpleNamespace(mount_username="", mount_scope="agent"))
         monkeypatch.setattr(task_config_builder, "build_delivery_security_context", _none)
         monkeypatch.setattr(wake_session, "_wake_delegation_targets", lambda *_a: [])
         monkeypatch.setattr(wake_session, "_wake_mcp_build", lambda *_a, **_k: (None, {}, {}, {}, set()))
@@ -774,6 +940,7 @@ class TestOneRuleForNobodyTyped:
         monkeypatch.setattr(wake_session, "_wake_prompt", lambda *_a, **_k: "")
         monkeypatch.setattr(wake_session, "_wake_credential_env", lambda *_a, **_k: (None, {}, {}, 0))
         monkeypatch.setattr(sandbox, "ensure_persistent_agent_dir", lambda *_a, **_k: "/tmp/engine-folder")
+        monkeypatch.setattr(config, "get_cli_model", lambda _a, layer=None: "claude-sonnet-5-5")
         monkeypatch.setattr(sp, "resolve_subscription_env", _stop)
         built = await wake_session._wake_built_config(
             "s-1", SHARED, user_sub=user_sub, role=roles.EDITOR, chat_id=chat_row["id"], chat_row=chat_row,
@@ -884,6 +1051,57 @@ class TestAWakeNeverRidesAViewersSession:
         monkeypatch.setattr(pool_bindings, "_BOOT_MONOTONIC", time.monotonic())
         assert not spender.wake_rides("c-dead", "s-dead")
 
+    @pytest.mark.parametrize("order", ["the round's session first", "the typist's session first"])
+    def test_a_typists_session_never_carries_a_turn_nobody_typed(self, monkeypatch, order):
+        """ALICE delegated the lane and types into it herself: her typed turn's
+        session pays as the round does, yet it is hers, so a wake or a result
+        builds the round's own. A session of nobody, or hers on her own
+        computer, where the round runs as her, carries it."""
+        from auth.path_policy import SecurityContext
+        from core import placement
+        from core.session import session_state
+        _shared_lane_chat("c-typed")
+        alice = task_store.get_username_by_sub(ALICE)
+
+        def _live(sid, username, kind=placement.KIND_LOCAL):
+            sp.bind_session(sid, "sub-1", layer="claude-code-cli", user_sub=ALICE)
+            monkeypatch.setitem(session_state._session_security, sid, SecurityContext(
+                role=roles.EDITOR, username=username, agent=SHARED, is_admin_agent=False, session_scope="agent",
+                placement=placement.PlacementCapabilities(kind=kind)))
+        sessions = [("s-round", ""), ("s-typed", alice)]
+        for sid, username in sessions if order.startswith("the round") else sessions[::-1]:
+            _live(sid, username)
+            task_store.update_chat("c-typed", session_id=sid)
+        assert spender.wake_rides("c-typed", "") is order.startswith("the typist")
+        assert spender.serves_lane("c-typed", "s-round")
+        assert not spender.serves_lane("c-typed", "s-typed")
+        _live("s-her-computer", alice, placement.KIND_USER_REMOTE)
+        assert spender.serves_lane("c-typed", "s-her-computer")
+        _live("s-bob-computer", task_store.get_username_by_sub(BOB), placement.KIND_USER_REMOTE)
+        assert not spender.serves_lane("c-typed", "s-bob-computer")
+
+    def test_a_round_drives_no_typists_terminal(self, monkeypatch):
+        """``interactive.lane_terminal`` asks what the wake asks: a terminal
+        of nobody is the lane's to drive, a typist's is theirs alone and is
+        there all the same."""
+        import asyncio
+
+        from auth.path_policy import SecurityContext
+        from core import placement
+        from core.session import interactive_session, session_state
+        from services.scheduler import interactive
+        _shared_lane_chat("c-borrow")
+        term = SimpleNamespace(alive=True, session_id="s-term", may_drive=lambda sub: True)
+        monkeypatch.setattr(interactive_session, "find_live_for_chat", lambda chat_id: term)
+        monkeypatch.setattr(session_state, "built_role", lambda sid: roles.MANAGER)
+        task = SimpleNamespace(created_by=ALICE, role_cap="")
+        for username, refusal in (("", ""), (task_store.get_username_by_sub(ALICE), interactive.TERMINAL_HOLDS_LANE)):
+            monkeypatch.setitem(session_state._session_security, "s-term", SecurityContext(
+                role=roles.EDITOR, username=username, agent=SHARED, is_admin_agent=False,
+                session_scope="agent", placement=placement.PlacementCapabilities()))
+            assert asyncio.run(interactive.lane_terminal("c-borrow", task)) == (term, refusal)
+            assert asyncio.run(interactive.lane_terminal("c-borrow")) == (term, "")
+
     def test_the_gate_judges_the_chats_current_session_not_the_callers(self):
         _shared_lane_chat("c-cur")
         sp.bind_session("s-was-own", "sub-1", layer="claude-code-cli", user_sub=ALICE)
@@ -912,9 +1130,10 @@ class TestAWakeNeverRidesAViewersSession:
         def _queue(text, source, **_kw):
             typed.append(source)
             return {"text": text, "source": source}
-        terminal = SimpleNamespace(alive=True, session_id=session_id, payer=payer, queue_prompt=_queue)
+        terminal = SimpleNamespace(alive=True, session_id=session_id, chat_id=chat_id, payer=payer,
+                                   queue_prompt=_queue)
         monkeypatch.setattr(interactive_session, "find_live_for_chat",
-                            lambda cid: terminal if cid == chat_id else None)
+                            lambda cid, **_kw: terminal if cid == chat_id else None)
         return typed
 
     @pytest.mark.parametrize("payer,bound_to", [(None, BOB), (BOB, None)])
@@ -964,6 +1183,81 @@ class TestAWakeNeverRidesAViewersSession:
         assert len(task_store.claim_pending_wake_records("c-real")) == 1
 
 
+    @pytest.mark.parametrize(("whose", "typed_in"), [
+        ("another person's", False), ("the payer's own typed one", False), ("the lane's own", True)])
+    def test_a_result_asks_the_terminal_that_starts_anew(self, monkeypatch, whose, typed_in):
+        """A person's terminal that starts anew runs under a new id before the
+        chat's row names it. A result of nobody asks that terminal, as a stored
+        wake is asked, and is kept unless the terminal serves the lane."""
+        import asyncio
+
+        from auth.path_policy import SecurityContext
+        from core import placement
+        from core.permission_modes import UNATTENDED_MODE
+        from core.session import chat_rebuild, session_state
+        from services.scheduler import delivery
+        _shared_lane_chat("c-anew")
+        typed = self._terminal_on(monkeypatch, "c-anew", "s-anew",
+                                  bound_to=BOB if whose == "another person's" else ALICE)
+        if whose == "the payer's own typed one":
+            monkeypatch.setitem(session_state._session_security, "s-anew", SecurityContext(
+                role=roles.EDITOR, username=task_store.get_username_by_sub(ALICE), agent=SHARED,
+                is_admin_agent=False, session_scope="agent", placement=placement.PlacementCapabilities()))
+        task_store.update_chat("c-anew", session_id="s-before")    # the row names the session before
+
+        async def _hook(outcome):
+            if outcome.path == "none":
+                await delivery._store_undelivered_wakes("c-anew", ["the lane's result"], role=roles.MANAGER)
+        outcome = asyncio.run(chat_rebuild.rebuild_and_resume(
+            "c-anew", "the lane's result", source="delegate_result", person=None, role=roles.MANAGER,
+            mode=UNATTENDED_MODE, kind="", build=chat_rebuild.AS_WAKE, session_id="s-before", agent=SHARED,
+            on_outcome=_hook))
+        assert (outcome.path, typed) == (("pty", ["delegate_result"]) if typed_in else ("none", [])), whose
+        assert len(task_store.claim_pending_wake_records("c-anew")) == (0 if typed_in else 1)
+
+    def test_a_result_after_a_warm_up_asks_the_terminal_the_warm_up_made(self, monkeypatch):
+        """The one-shot is refused while a warm-up holds the chat, and its
+        recovery waits for that warm-up: the terminal it made is a person's,
+        so the result of nobody is kept, never typed into it."""
+        import asyncio
+
+        from core.session import interactive_session, session_delivery, warmup_registry
+        _shared_lane_chat("c-warm")
+        sp.bind_session("s-warmed", "sub-1", layer="claude-code-cli", user_sub=BOB)
+        typed: list[str] = []
+        made: dict = {}
+
+        def _queue(text, source, **_kw):
+            typed.append(source)
+            return {"text": text, "source": source}
+        monkeypatch.setattr(interactive_session, "find_live_for_chat",
+                            lambda cid, **_kw: made.get(cid))
+
+        async def _oneshot(*_a, **_kw):
+            return "never"
+
+        recovery = session_delivery._queue_on_pty_after_warmup
+
+        async def scenario():
+            waits = asyncio.Event()
+
+            async def _recovery(*a, **kw):
+                waits.set()   # no await before the recovery's own wait
+                return await recovery(*a, **kw)
+            monkeypatch.setattr(session_delivery, "_queue_on_pty_after_warmup", _recovery)
+            await warmup_registry.register("c-warm", BOB, SHARED)
+            delivered = asyncio.create_task(session_delivery.deliver_prompt(
+                "c-warm", "the lane's result", source="delegate_result", session_id="s-dead", agent=SHARED,
+                oneshot_fn=_oneshot, role=roles.MANAGER, nobody_typed=True))
+            await asyncio.wait_for(waits.wait(), 10)
+            made["c-warm"] = SimpleNamespace(alive=True, session_id="s-warmed", chat_id="c-warm", payer=None,
+                                             queue_prompt=_queue)
+            await warmup_registry.unregister("c-warm")
+            return await delivered
+        outcome = asyncio.run(scenario())
+        assert outcome.path == "none" and typed == []
+
+
 class TestOneServesRule:
     def test_an_unbound_session_serves_anyone_a_bound_one_only_its_payer(self):
         assert spender.serves_payer(None, spender.Spender(ALICE, "chat"))
@@ -1011,12 +1305,14 @@ class TestTheReplayAtARelease:
 
     @staticmethod
     async def _settle():
+        """Both replays to their end: a release's, and a terminal's by its chat."""
         import asyncio
 
         from core import background
+        from core.events import stream_pump
         for _ in range(20):
             await asyncio.sleep(0)
-            pending = background.running("release-replay")
+            pending = [*background.running("release-replay"), *background.running(stream_pump.REPLAY_OWNER)]
             if pending:
                 await asyncio.gather(*pending)
 
@@ -1031,10 +1327,9 @@ class TestTheReplayAtARelease:
             from core.events import stream_pump
             sp.release_subscription("s-rel-viewer")
             await self._settle()
-            # A wake stored again on the chat: a second release of the same
-            # session pops nothing and replays nothing.
-            assert task_store.append_pending_delegate_wake("c-rel", "another", role=roles.MANAGER)
-            stream_pump.note_stored_wake("c-rel")
+            # A second release of the same session finds nothing noted: the
+            # replay ran once.
+            assert "c-rel" not in stream_pump._stored_wake_chats
             sp.release_subscription("s-rel-viewer")
             await self._settle()
         asyncio.run(go())
@@ -1057,12 +1352,12 @@ class TestTheReplayAtARelease:
     def test_a_release_from_a_thread_is_handed_to_the_loop(self, monkeypatch):
         import asyncio
 
-        from services.engines import token_fanout
+        from core import background
         self._viewer_holds_a_stored_wake("c-thr", "s-thr-viewer")
         asked = self._ladder(monkeypatch)
 
         async def go():
-            monkeypatch.setattr(token_fanout, "_loop", asyncio.get_running_loop())
+            background.bind_loop()
             await asyncio.to_thread(sp.release_subscription, "s-thr-viewer")
             await self._settle()
         asyncio.run(go())
@@ -1097,6 +1392,47 @@ class TestTheReplayAtARelease:
         asyncio.run(go())
         assert seen == [None]
         assert [(a["chat_id"], a["rides"]) for a in asked] == [("c-term", True)]
+
+
+    def test_a_session_that_held_no_seat_replays_at_its_close_too(self, monkeypatch):
+        import asyncio
+
+        from core.events import stream_pump
+        _shared_lane_chat("c-unbound")
+        task_store.update_chat("c-unbound", session_id="s-unbound")
+        assert task_store.append_pending_delegate_wake("c-unbound", "the lane's result",
+                                                       role=roles.MANAGER)
+        stream_pump.note_stored_wake("c-unbound")
+        asked = self._ladder(monkeypatch)
+
+        async def go():
+            sp.release_subscription("s-unbound")
+            await self._settle()
+        asyncio.run(go())
+        assert [(a["chat_id"], a["rides"]) for a in asked] == [("c-unbound", True)]
+
+    def test_a_terminal_replays_by_its_chat_when_the_chat_names_another_session(self, monkeypatch):
+        """Its id alone would not find the chat: the close asks by the chat."""
+        import asyncio
+
+        from core.events import stream_pump
+        from tests._terminal import register
+        _shared_lane_chat("c-term-row")
+        task_store.update_chat("c-term-row", session_id="s-term-row")
+        assert task_store.append_pending_delegate_wake("c-term-row", "the lane's result",
+                                                       role=roles.MANAGER)
+        stream_pump.note_stored_wake("c-term-row")
+        asked = self._ladder(monkeypatch)
+
+        async def go():
+            from core import concurrency
+            concurrency.init()
+            terminal = await register(session_id="s-term-old", chat_id="c-term-row",
+                                      agent_name=SHARED, payer=BOB)
+            await terminal.close(reason="idle")
+            await self._settle()
+        asyncio.run(go())
+        assert [(a["chat_id"], a["rides"]) for a in asked] == [("c-term-row", True)]
 
 
 class TestAWakeNobodyCanStart:

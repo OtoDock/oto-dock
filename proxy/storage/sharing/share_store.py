@@ -1,4 +1,4 @@
-"""Shares of apps and chats (SHARING.md).
+"""Shares of apps and chats.
 
 All functions are synchronous (call them on the DB executor). A share is
 LIVE when it is unrevoked, unexpired, ``active`` and not declined. An
@@ -42,9 +42,8 @@ ACCEPTED = "accepted"
 DECLINED = "declined"
 DECISIONS = (PENDING, ACCEPTED, DECLINED)
 
-# The admin switches (SHARING.md "Platform switches"): unset means on; off
-# refuses new shares of the kind, the existing ones stand (the operator,
-# 2026-10-04).
+# The admin switches: unset means on; off
+# refuses new shares of the kind, the existing ones stand.
 SETTING_TO_AGENTS = "sharing_to_agents_enabled"
 SETTING_TO_DEPARTMENTS = "sharing_to_departments_enabled"
 # Whether members read the user directory's names: unset means open, "0"
@@ -185,8 +184,8 @@ def set_decision(share_id: str, decision: str, decided_by: str,
 def place_person_share_for_agent(share_id: str, person_sub: str, agent: str,
                                  decided_by: str) -> bool:
     """A person's app share accepted into a Shared-only agent becomes the
-    agent's placement there (SHARING.md "Accepting into a Shared-only
-    agent"): the same row, its sharer, cap and expiry kept, its recipient
+    agent's placement there:
+    the same row, its sharer, cap and expiry kept, its recipient
     now ``agent``. Only while it is still that person's live internal app
     share: False when nothing changed (revoked, declined, expired, paused
     or already turned meanwhile). ``ShareExists`` when an unrevoked agent
@@ -434,16 +433,16 @@ def set_share_expiry(share_id: str, expires_at: str | None) -> bool:
         return cur.rowcount > 0
 
 
-def suspend_app_shares(conn, app_id: str) -> int:
+def suspend_app_shares(conn, app_id: str) -> list[dict]:
     """Mark the app's live shares suspended (a soft unpin), whatever their
-    recipient. Runs inside the caller's transaction so it lands with the
-    row's hide."""
-    cur = conn.execute(
+    recipient, and return them (their people's inboxes are told). Runs
+    inside the caller's transaction so it lands with the row's hide."""
+    rows = conn.execute(
         "UPDATE shares SET state = 'suspended' WHERE target_kind = 'app' "
-        "AND app_id = %s AND state = 'active' AND revoked_at IS NULL",
+        "AND app_id = %s AND state = 'active' AND revoked_at IS NULL RETURNING *",
         (app_id,),
-    )
-    return cur.rowcount
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ───────────────────────── the sharer's view ────────────────────────────────
@@ -710,9 +709,10 @@ _IDENTITY_ORDER = {AGENT: 0, DEPARTMENT: 1, PERSON: 2}
 
 def _merged(rows: list[dict], key: str) -> list[dict]:
     """One panel row per ``key``: the identity share by ``_IDENTITY_ORDER``
-    (its id, kind and hide), ``role_cap`` the highest cap among them and
+    (its id, kind and hide), ``role_cap`` the highest cap among them,
     ``person_cap`` the person's own cap when one of them is theirs (never
-    capped by their role on the agent)."""
+    capped by their role on the agent) and ``own_share_id`` that share's
+    id beside a team's row (theirs to remove)."""
     groups: dict[str, list[dict]] = {}
     for r in rows:
         groups.setdefault(r[key], []).append(r)
@@ -724,6 +724,8 @@ def _merged(rows: list[dict], key: str) -> list[dict]:
         row["role_cap"] = max((r["role_cap"] for r in group), key=roles.rank)
         row["person_cap"] = next((r["role_cap"] for r in group
                                   if r["placement_kind"] == PERSON), None)
+        row["own_share_id"] = next((r["share_id"] for r in group[1:]
+                                    if r["placement_kind"] == PERSON), None)
         out.append(row)
     return out
 
@@ -769,10 +771,10 @@ def placements_for_agent(agent: str, person_sub: str | None = None, *,
                 ORDER BY s.created_at DESC""",
             (agent, hide_sub, now, agent, agent, agent, person_sub or "", agent, roles.ADMIN),
         ).fetchall()
-    from storage import db_apps
+    from storage.apps import db_apps
     out = []
     for r in _merged([dict(x) for x in rows], "id"):
-        if db_apps.personal_row_dormant(r):
+        if db_apps.app_row_dormant(r):
             continue
         kind = r.pop("placement_kind")
         hidden = r.pop("hidden_by_grantee") if kind == PERSON else r.pop("placement_hidden")
@@ -784,9 +786,35 @@ def placements_for_agent(agent: str, person_sub: str | None = None, *,
             "from_agent_name": r.pop("from_agent_name"), "agent": agent,
             "role_cap": r.pop("role_cap"), "person_cap": r.pop("person_cap"),
             "shared_by": r.pop("shared_by"), "shared_by_name": r.pop("shared_by_name"),
+            "own_share_id": r.pop("own_share_id", None),
         }
         r.pop("shared_at", None)
         out.append(r)
+    return out
+
+
+def department_apps(department_ids: list[str]) -> dict[str, list[dict]]:
+    """What an agent gets by moving into each department: the apps its live
+    accepted shares place, by name, each ``{id, name, agent}`` (the agent
+    the app sits in, which never gets its own). The department list and the
+    move card read it."""
+    ids = [d for d in department_ids if d]
+    if not ids:
+        return {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""SELECT DISTINCT s.grantee_department AS department_id, a.id, a.agent, a.username,
+                       a.owner_sub, COALESCE(NULLIF(a.title, ''), a.slug) AS name
+                FROM shares s JOIN pinned_apps a ON a.id = s.app_id
+                WHERE {_PLACED_ROW} AND {_live_clause()}
+                  AND s.grantee_kind = 'department' AND s.grantee_department = ANY(%s)""",
+            (_now(), ids),
+        ).fetchall()
+    from storage.apps import db_apps
+    out: dict[str, list[dict]] = {}
+    for r in sorted((dict(x) for x in rows), key=lambda x: (x["name"].casefold(), x["id"])):
+        if not db_apps.app_row_dormant(r):
+            out.setdefault(r["department_id"], []).append({"id": r["id"], "name": r["name"], "agent": r["agent"]})
     return out
 
 
@@ -794,10 +822,13 @@ def _placement_rows(app_id: str, agent: str, person_sub: str | None) -> list[dic
     """The live accepted shares placing ``app_id`` in ``agent``: the agent
     shares to it, the department shares to the department it is in now and,
     with ``person_sub``, that person's own placement while they hold the
-    agent. Each ``{share_id, placement_kind, role_cap, id}``."""
+    agent. Each ``{share_id, placement_kind, role_cap, id}``. A personal app
+    whose owner left its agent is placed nowhere, as ``placements_for_agent``
+    lists it nowhere."""
     with get_conn() as conn:
         rows = conn.execute(
-            f"""SELECT s.id AS share_id, s.grantee_kind AS placement_kind, s.role_cap, a.id
+            f"""SELECT s.id AS share_id, s.grantee_kind AS placement_kind, s.role_cap, a.id,
+                       a.agent, a.username, a.owner_sub
                 FROM shares s JOIN pinned_apps a ON a.id = s.app_id
                 WHERE a.id = %s AND {_PLACED_ROW} AND {_live_clause()} AND a.agent <> %s
                   AND ((s.grantee_kind = 'agent' AND s.grantee_agent = %s)
@@ -809,7 +840,10 @@ def _placement_rows(app_id: str, agent: str, person_sub: str | None) -> list[dic
                         AND {_holds_agent_clause('s.grantee_sub', 's.placed_agent')}))""",
             (app_id, _now(), agent, agent, agent, person_sub or "", agent, roles.ADMIN),
         ).fetchall()
-    return [dict(r) for r in rows]
+    from storage.apps import db_apps
+    if rows and db_apps.app_row_dormant(dict(rows[0])):
+        return []
+    return [{k: r[k] for k in ("share_id", "placement_kind", "role_cap", "id")} for r in rows]
 
 
 def placement_for(app_id: str, agent: str, person_sub: str | None = None) -> dict | None:
@@ -838,7 +872,7 @@ def effective_placement_role(own: str, role_cap: str, person_cap: str | None) ->
 
 def placement_role(app_id: str, agent: str, person_sub: str | None, agent_role: str) -> dict | None:
     """The placement a session of ``agent`` acts through on ``app_id`` and
-    the role it acts at (APPS.md "Agents call apps"): ``{share_id, source,
+    the role it acts at: ``{share_id, source,
     role_cap, role}`` for the share giving the strongest role, the person's
     own on a tie; None when nothing places the app there. ``agent_role`` is
     the session's row on the receiving agent (``viewer`` without one; the
@@ -857,7 +891,7 @@ def placement_role(app_id: str, agent: str, person_sub: str | None, agent_role: 
 
 def describe_placements(app_id: str) -> list[dict]:
     """Every agent a live accepted agent or department share places the app
-    in, with its members (APPS.md "Platform catalog", the audience method):
+    in, with its members (the audience method):
     one entry per receiving agent, the identity share by ``_IDENTITY_ORDER``
     and the strongest cap when both kinds land on one agent, each
     ``{agent, agent_name, kind, share_id, role_cap, department, members}``
@@ -1000,15 +1034,13 @@ _INBOX_JOIN = """
     LEFT JOIN chats ch ON ch.id = s.chat_id
     LEFT JOIN agents sa ON sa.slug = COALESCE(a.agent, ch.agent)
 """
+HIDDEN_INBOX_MAX = 50
 INBOX_RECEIVED_MAX = 200
 
 
-def inbox_for(user_sub: str) -> list[dict]:
-    """The rows of a person's "Shared with you" section: their own live
-    person shares (hidden ones left out), with ``placed_now`` naming the
-    agent an accepted app sits in while they still hold it. Pending first,
-    newest first; the received rows capped. Soft-unpinned and dormant
-    targets are left out."""
+def _own_rows(user_sub: str, *, hidden: bool) -> list[dict]:
+    """The viewer's own live person shares, their hidden ones or the rest,
+    soft-unpinned and dormant targets left out: the section's one filter."""
     with get_conn() as conn:
         mine = conn.execute(
             f"""SELECT {_INBOX_COLS},
@@ -1017,25 +1049,43 @@ def inbox_for(user_sub: str) -> list[dict]:
                             THEN s.placed_agent END AS placed_now
                 {_INBOX_JOIN}
                 WHERE s.scope = 'internal' AND s.grantee_kind = %s AND s.grantee_sub = %s
-                  AND NOT s.hidden_by_grantee AND {_live_clause()}
+                  AND s.hidden_by_grantee = %s AND {_live_clause()}
                 ORDER BY s.created_at DESC""",
-            (roles.ADMIN, PERSON, user_sub, _now()),
+            (roles.ADMIN, PERSON, user_sub, hidden, _now()),
         ).fetchall()
-    from storage import db_apps
-    pending: list[dict] = []
-    received: list[dict] = []
+    from storage.apps import db_apps
+    out = []
     for r in [dict(x) for x in mine]:
         if r.get("app_hidden"):
             continue
-        if r.get("app_id") and db_apps.personal_row_dormant(
+        if r.get("app_id") and db_apps.app_row_dormant(
                 {"username": r.get("app_username"), "agent": r.get("agent"),
                  "owner_sub": r.get("app_owner_sub")}):
             continue
+        out.append(r)
+    return out
+
+
+def inbox_for(user_sub: str) -> list[dict]:
+    """The rows of a person's "Shared with you" section: their own live
+    person shares (hidden ones left out), with ``placed_now`` naming the
+    agent an accepted app sits in while they still hold it. Pending first,
+    newest first; the received rows capped. Soft-unpinned and dormant
+    targets are left out."""
+    pending: list[dict] = []
+    received: list[dict] = []
+    for r in _own_rows(user_sub, hidden=False):
         waiting = r["target_kind"] == "app" and r["decision"] == PENDING
         (pending if waiting else received).append(r)
     pending.sort(key=lambda r: r["created_at"], reverse=True)
     received.sort(key=lambda r: r["created_at"], reverse=True)
     return pending + received[:INBOX_RECEIVED_MAX]
+
+
+def hidden_inbox_for(user_sub: str) -> list[dict]:
+    """The viewer's own hidden received shares, newest first, at most 50:
+    the section's Restore list, read by the section's one filter."""
+    return _own_rows(user_sub, hidden=True)[:HIDDEN_INBOX_MAX]
 
 
 def pending_count_for(subs: list[str]) -> dict[str, int]:

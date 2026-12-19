@@ -15,6 +15,7 @@ import asyncio
 import errno
 import functools
 import logging
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -29,6 +30,7 @@ from auth.providers import (
     require_human,
     require_user,
 )
+from core import background
 from services.community import community_catalog, community_installer
 from services.infra import archive_read
 
@@ -47,9 +49,9 @@ _DISK_FULL = "The server's disk is full."
 
 
 def _catalog_refusal(route: str, what: str, url: str, exc: BaseException) -> HTTPException:
-    """The 502 of a catalog that could not be read: the sentence by cause
-    (the host this server must reach when it did not answer), the cause in
-    the log."""
+    """The 502 of a catalog that could not be read: the sentence by cause,
+    the cause in the log (the catalog's own line names the host this server
+    must reach)."""
     logger.warning("%s: could not load the %s: %s", route, what, exc)
     return HTTPException(502, community_catalog.load_refusal(what, url, exc))
 
@@ -180,12 +182,11 @@ async def get_community_mcp(
 # GET  /v1/admin/community/mcps/installs        (progress poll)
 # ---------------------------------------------------------------------------
 
-# Background catalog-install tasks. Held in a module set + discarded on done so
-# the event loop can't GC a still-running install (asyncio keeps only a weak
-# reference to a bare ``create_task`` result). NOT awaited at shutdown — a 900s
-# image pull must never block proxy shutdown; an orphaned install on shutdown is
-# the same outcome as a mid-install process kill, which the catalog tolerates.
-_install_tasks: set[asyncio.Task] = set()
+# The background catalog installs. A stop gives one the jobs' short grace and
+# then cancels it: a 900s image pull never holds the stop, and an install cut
+# there is the same outcome as a mid-install process kill, which the catalog
+# tolerates.
+INSTALL_OWNER = "catalog-install"
 
 
 async def _notify_install_failed(name: str, error: str, admin_sub: str) -> None:
@@ -293,9 +294,8 @@ async def install_community_mcp(
         label=entry.get("label") or name,
     )
     if is_new:
-        task = asyncio.create_task(_run_catalog_install(name, user.sub))
-        _install_tasks.add(task)
-        task.add_done_callback(_install_tasks.discard)
+        background.spawn(_run_catalog_install(name, user.sub), name=name, owner=INSTALL_OWNER,
+                         at_stop=background.FINISH)
 
     return JSONResponse(
         status_code=202, content={"job": job.to_dict(), "started": is_new},
@@ -357,6 +357,7 @@ async def list_community_skills(
         "platform_min_version": registry.get("platform_min_version"),
         "fetched_from": community_catalog.SKILLS_REGISTRY_RAW_URL,
         "catalog_unreachable": bool(registry.get("catalog_unreachable")),
+        "catalog_refused": registry.get("catalog_refused") or None,
         "skills": augmented,
     }
 
@@ -374,6 +375,8 @@ async def get_community_skill(
         (s for s in registry.get("skills", []) if s.get("name") == name), None,
     )
     if entry is None:
+        if registry.get("catalog_refused"):
+            raise HTTPException(502, registry["catalog_refused"])
         raise HTTPException(404, f"Skill package '{name}' not found in skills catalog")
 
     installed_versions, enabled_for_agents, pending_requests, installed_manifest_hashes = (
@@ -447,7 +450,7 @@ async def install_community_skill(
     )
     if entry is None:
         if registry.get("catalog_unreachable"):
-            raise HTTPException(502, "Skills catalog is unreachable")
+            raise HTTPException(502, registry.get("catalog_refused") or "Skills catalog is unreachable")
         raise HTTPException(404, f"Skill package '{name}' not found in skills catalog")
 
     job, is_new = await catalog_install_registry.start(
@@ -457,9 +460,8 @@ async def install_community_skill(
         label=entry.get("label") or name,
     )
     if is_new:
-        task = asyncio.create_task(_run_skill_catalog_install(name, user.sub))
-        _install_tasks.add(task)
-        task.add_done_callback(_install_tasks.discard)
+        background.spawn(_run_skill_catalog_install(name, user.sub), name=name, owner=INSTALL_OWNER,
+                         at_stop=background.FINISH)
 
     return JSONResponse(
         status_code=202, content={"job": job.to_dict(), "started": is_new},
@@ -627,6 +629,8 @@ async def create_mcp_request(
         skills_registry = await community_catalog.fetch_skills_registry()
         if not any(s.get("name") == body.mcp_name
                    for s in skills_registry.get("skills", [])):
+            if skills_registry.get("catalog_refused"):
+                raise HTTPException(502, skills_registry["catalog_refused"])
             raise HTTPException(
                 404,
                 f"Skill package '{body.mcp_name}' not found in skills catalog",
@@ -681,7 +685,7 @@ async def create_mcp_request(
         try:
             resolved = await community_installer.approve_request(
                 row["id"], user.sub,
-                admin_note="Auto-approved (admin self-request).",
+                admin_note="Approved at once, since an admin asked for it.",
             )
         except HTTPException:
             raise
@@ -796,11 +800,16 @@ async def reject_mcp_request(
 # Community agents catalog
 # ---------------------------------------------------------------------------
 
+# What the agents list answers of each catalog app: never its documents.
+_APP_WORDS = ("slug", "version", "kind", "sig", "title", "description", "summary", "tags", "category",
+              "deprecated")
+
 @router.get("/v1/community/agents")
 async def list_community_agents(
     user: UserContext = Depends(get_current_user),
 ) -> dict:
-    """List every agent template in the community-agents catalog.
+    """List every agent template in the community-agents catalog, and the
+    catalog's apps (``apps``).
 
     Each entry is augmented with ``installed_as`` — the list of agent slugs
     on this platform that were installed from this template.
@@ -823,14 +832,16 @@ async def list_community_agents(
     for entry in registry.get("agents", []):
         a = community_agents_catalog.augment_entry(entry, installed_as)
         # One template is often several agents: each with its version and
-        # whether the catalog is newer (COMMUNITY-AGENTS-REGISTRY.md "Updates").
-        a["installed"] = [{
-            "agent_slug": slug, "version": versions.get(slug, {}).get("version", ""),
-            "update_available": community_agent_updater.detect(
+        # whether the catalog is newer.
+        a["installed"] = []
+        for slug in a.get("installed_as") or []:
+            found = community_agent_updater.detect(
                 {"community_template": entry.get("slug"),
-                 "community_template_version": versions.get(slug, {}).get("version", "")}, entry,
-            )["update_available"],
-        } for slug in a.get("installed_as") or []]
+                 "community_template_version": versions.get(slug, {}).get("version", "")}, entry)
+            # A version this platform cannot take is never offered as an update.
+            a["installed"].append({"agent_slug": slug, "version": versions.get(slug, {}).get("version", ""),
+                                   "update_available": found["update_available"],
+                                   "compat_ok": found["compat_ok"]})
         augmented.append(a)
     # Each tool a card lists by the name a person reads.
     labels = await community_agents_catalog.mcp_labels(sorted({
@@ -838,17 +849,25 @@ async def list_community_agents(
     for a in augmented:
         a["required_mcps"] = [{**m, "label": labels.get(str(m.get("name")), m.get("name"))} if isinstance(m, dict) else m
                               for m in a.get("required_mcps") or []]
+    from services.community import catalog_apps
     return {
         "registry_version": registry.get("registry_version"),
         "updated_at": registry.get("updated_at"),
         "platform_min_version": registry.get("platform_min_version"),
         "fetched_from": community_agents_catalog.REGISTRY_RAW_URL,
         "agents": augmented,
+        # The catalog's apps beside its templates, in the words a session's
+        # search names one by in a template's apps.json. A read only: the
+        # install, the preview and the update are a person's
+        # (api/mcp/community_apps.py).
+        "apps": [{**{k: e.get(k) for k in _APP_WORDS},
+                  "platform_compat_ok": community_catalog.platform_version_ok(e.get("platform_min_version"))}
+                 for e in catalog_apps.registry_entries(registry)],
     }
 
 
 # ---------------------------------------------------------------------------
-# Template updates (COMMUNITY-AGENTS-REGISTRY.md "Updates")
+# Template updates
 # ---------------------------------------------------------------------------
 
 class ApplyTemplateUpdateBody(BaseModel):
@@ -858,22 +877,36 @@ class ApplyTemplateUpdateBody(BaseModel):
     # The apps whose server the dialog showed: only for those does the
     # consent let a server reach a copy that runs none.
     approve_servers: list[str] | None = None
+    # The new persona's hash the plan answered: another text is refused.
+    persona_sha256: str
+    # The scope the dialog's box said (the plan's ``consent_scope``): the
+    # consent is never wider. None from a dialog that sends none.
+    consent_scope: Literal["everyone", "own"] | None = None
 
 
 class TakeNewVersionBody(BaseModel):
     new_path: str
 
 
-def _require_updater(user: UserContext | None, agent_slug: str) -> UserContext:
+class WeeklyBody(BaseModel):
+    on: bool
+
+
+UPDATE_REFUSAL = "Only a manager of this agent can update it"
+PERSONA_REFUSAL = "Only a manager of this agent can read its persona."
+
+
+def _require_updater(user: UserContext | None, agent_slug: str,
+                     refusal: str = UPDATE_REFUSAL) -> UserContext:
     """A person at the dashboard who manages this agent, whatever their
     platform role (an admin manages every agent): a manager runs the agent
     entirely, and an update installs nothing an admin has not allowed — a
     non-admin's MCP cascade only requests — while the consent it records
-    reaches exactly what their role may approve (the shared apps and their
-    own copy)."""
+    reaches what their role may approve: the shared apps and their own copy,
+    or every copy over a version the catalog check proved (decision 74)."""
     u = require_human(user)
     if not u.can_manage_agent(agent_slug):
-        raise HTTPException(403, "Only a manager of this agent can update it")
+        raise HTTPException(403, refusal)
     return u
 
 
@@ -898,13 +931,15 @@ async def apply_template_update(
 ) -> dict:
     """Run the update as a job (202 with its id): the report reaches the
     presser by notification and ``…/update-template/status``. 409 when the
-    agent moved since the plan or an update is already running."""
+    agent moved since the plan, the catalog's persona is not the one the plan
+    showed, or an update is already running."""
     u = _require_updater(user, agent_slug)
     from services.community import community_agent_updater
     return await community_agent_updater.apply(
         agent_slug, u.sub, u.role, from_version=body.from_version,
         app_consent=body.approve_apps, check_consent=body.approve_checks,
-        server_consent=body.approve_servers)
+        persona_sha256=body.persona_sha256, server_consent=body.approve_servers,
+        consent_scope=body.consent_scope)
 
 
 @router.get("/v1/agents/{agent_slug}/update-template/status")
@@ -926,11 +961,63 @@ async def take_new_version(
     body: TakeNewVersionBody,
     user: UserContext = Depends(get_current_user),
 ) -> dict:
-    """"Take the new version" of a piece an update kept: the copy stored
+    """"Update this file" of a piece an update kept: the copy stored
     beside it replaces the live one."""
     u = _require_updater(user, agent_slug)
     from services.community import community_agent_updater
     return await community_agent_updater.take(agent_slug, body.new_path, u.sub, u.role)
+
+
+async def _persona_agent(user: UserContext | None, agent_slug: str) -> UserContext:
+    """A person at the dashboard who manages this agent, as for its updates:
+    the persona is ``config/``'s, which only its managers read."""
+    from storage.agents import agent_store
+    u = _require_updater(user, agent_slug, PERSONA_REFUSAL)
+    if not await asyncio.to_thread(agent_store.agent_exists, agent_slug):
+        raise HTTPException(404, "no such agent")
+    return u
+
+
+@router.get("/v1/agents/{agent_slug}/persona")
+async def get_persona(
+    agent_slug: str,
+    user: UserContext = Depends(get_current_user),
+) -> dict:
+    """The agent's persona as a manager reads it: the community's part, read
+    only, whether ``agent.md`` holds text of its own, and the kept texts."""
+    await _persona_agent(user, agent_slug)
+    from services.community import community_persona
+    return await asyncio.to_thread(community_persona.view, agent_slug)
+
+
+@router.get("/v1/agents/{agent_slug}/persona/kept/{row_id}")
+async def get_kept_persona(
+    agent_slug: str,
+    row_id: int,
+    user: UserContext = Depends(get_current_user),
+) -> dict:
+    """One kept text and its difference with the text that came after it."""
+    await _persona_agent(user, agent_slug)
+    from services.community import community_persona
+    try:
+        return await asyncio.to_thread(community_persona.kept_text, agent_slug, row_id)
+    except community_persona.PersonaError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/v1/agents/{agent_slug}/persona/weekly")
+async def set_persona_weekly(
+    agent_slug: str,
+    body: WeeklyBody,
+    user: UserContext = Depends(get_current_user),
+) -> dict:
+    """Whether the weekly update takes a new version of this agent by
+    itself: a manager's or an admin's choice."""
+    await _persona_agent(user, agent_slug)
+    from storage.agents import agent_store
+    if not await asyncio.to_thread(agent_store.set_weekly_persona_update, agent_slug, body.on):
+        raise HTTPException(404, "no such agent")
+    return {"weekly": body.on}
 
 
 @router.get("/v1/community/agents/{template_slug}")
@@ -1124,7 +1211,7 @@ class InstallFromCommunityBody(BaseModel):
     target_slug: str | None = None  # default to template_slug
     display_name: str | None = None  # default to the template's
     manager_user: str | None = None  # admin-only: install on behalf of someone
-    # The dialog's consent (COMMUNITY-AGENTS-REGISTRY.md "Consent"): the
+    # The dialog's consent: the
     # signature the caller saw per app and check they approve.
     approve_apps: dict[str, str] | None = None
     approve_checks: dict[str, str] | None = None

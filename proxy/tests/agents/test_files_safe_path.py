@@ -76,6 +76,143 @@ def test_symlink_inside_the_agent_is_authorized_at_its_target(agent_dir):
     assert ei.value.status_code == 403
 
 
+# --- a path past the longest a disk holds ------------------------------------
+
+# 4,096 characters of short folder names, and one past it.
+_AT_BOUND = "workspace/" + "a/" * 2042 + "bb"
+_PAST = "workspace/" + "a/" * 2043 + "b"
+
+
+def test_a_path_past_the_longest_a_disk_holds_is_refused_before_it_is_resolved(agent_dir, monkeypatch):
+    """Past ``PATH_MAX_CHARS`` the gate refuses with the sentence before any
+    resolution, whose cost grows by the square of the length; at the bound
+    the path resolves as any other."""
+    from api.agents import file_access
+    from services.infra.path_confinement import PATH_MAX_CHARS, PATH_TOO_LONG
+    assert len(_AT_BOUND) == PATH_MAX_CHARS and len(_PAST) == PATH_MAX_CHARS + 1
+    resolved: list[int] = []
+    real = file_access.resolve_under
+
+    def spy(path, root):
+        resolved.append(len(str(path)))
+        return real(path, root)
+    monkeypatch.setattr(file_access, "resolve_under", spy)
+    with pytest.raises(HTTPException) as ei:
+        safe_agent_path(agent_dir, "test-agent", _PAST, _manager())
+    assert (ei.value.status_code, ei.value.detail) == (400, PATH_TOO_LONG)
+    assert resolved == []
+    safe_agent_path(agent_dir, "test-agent", _AT_BOUND, _manager())
+    assert len(resolved) == 1
+
+
+@pytest.fixture
+def person_client(tmp_path, monkeypatch):
+    """The files routes with the caller a signed-in manager of the agent."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import config
+    from api.agents import agents
+    from auth.providers import get_current_user
+    from storage import database as task_store
+    from storage.agents import agent_store
+    root = tmp_path / "agents" / "test-agent"
+    (root / "workspace").mkdir(parents=True)
+    (root / "workspace" / "w.md").write_text("w")
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path / "agents")
+    monkeypatch.setattr(agent_store, "agent_exists", lambda name: name == "test-agent")
+    monkeypatch.setattr(task_store, "get_username_by_sub", lambda sub: "mgr")
+    person = _manager()
+
+    async def _user():
+        return person
+    app = FastAPI()
+    app.include_router(agents.router)
+    app.dependency_overrides[get_current_user] = _user
+    return TestClient(app)
+
+
+_FILES = "/v1/agents/test-agent"
+
+
+@pytest.mark.parametrize("method,route,body", [
+    ("get", f"{_FILES}/files/{_PAST}", None),
+    ("put", f"{_FILES}/files/{_PAST}", {"content": "x"}),
+    ("post", f"{_FILES}/create-file", {"path": _PAST}),
+    ("post", f"{_FILES}/mkdir", {"path": _PAST}),
+    ("post", f"{_FILES}/delete", {"path": _PAST}),
+    ("post", f"{_FILES}/rename", {"old_path": _PAST, "new_path": _PAST[:-1] + "c"}),
+    ("post", f"{_FILES}/move", {"src_paths": [_PAST], "dest_dir": "workspace"}),
+    ("post", f"{_FILES}/copy", {"src_paths": [_PAST], "dest_dir": "workspace"}),
+    ("post", f"{_FILES}/zip", {"paths": [_PAST]}),
+    ("post", f"{_FILES}/zip-url", {"paths": [_PAST]}),
+])
+def test_every_file_route_refuses_a_path_past_the_longest_with_its_sentence(person_client, method, route, body):
+    from services.infra.path_confinement import PATH_TOO_LONG
+    r = person_client.request(method.upper(), route, json=body)
+    assert (r.status_code, r.json().get("detail")) == (400, PATH_TOO_LONG), r.text[:200]
+
+
+@pytest.mark.parametrize("route", ["zip", "zip-url"])
+def test_a_download_of_more_paths_than_one_takes_is_refused_before_any_is_read(person_client, monkeypatch, route):
+    """The count comes first, on the list as sent: no path of it is normalized."""
+    import config
+    from api.agents import file_zip, files
+    monkeypatch.setattr(config, "ZIP_MAX_PATHS", 500)
+    normalized: list[str] = []
+    for module in (file_zip, files):
+        def spy(raw, _real=module._normalize_path):
+            normalized.append(raw)
+            return _real(raw)
+        monkeypatch.setattr(module, "_normalize_path", spy)
+    r = person_client.post(f"{_FILES}/{route}", json={"paths": [f"workspace/f{i}.md" for i in range(501)]})
+    assert (r.status_code, r.json().get("detail")) == (
+        413, "This download has 501 files and folders, and one download takes at most 500."), r.text[:200]
+    assert normalized == []
+
+
+@pytest.mark.parametrize("route", ["zip", "zip-url"])
+def test_a_downloads_paths_are_read_off_the_loop(person_client, monkeypatch, route):
+    """Each path of a download is read in a thread: on the loop, 500 paths at
+    the length bound would hold it for seconds."""
+    import asyncio
+
+    from api.agents import file_zip
+    on_loop: list[bool] = []
+
+    def spy(raw, _real=file_zip._normalize_path):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return _real(raw)
+    monkeypatch.setattr(file_zip, "_normalize_path", spy)
+    r = person_client.post(f"{_FILES}/{route}", json={"paths": ["workspace/w.md", "workspace/w.md"]})
+    assert r.status_code == 200, r.text[:200]
+    assert on_loop == [False, False]
+
+
+@pytest.mark.parametrize("route", ["move", "copy"])
+def test_a_move_or_copy_of_more_paths_than_one_takes_is_refused_before_any_is_read(person_client, monkeypatch, route):
+    """The count comes first, on the list as sent: neither the destination
+    nor any source is normalized."""
+    import config
+    from api.agents import file_access, files
+    monkeypatch.setattr(config, "FILE_OP_MAX_PATHS", 500, raising=False)
+    normalized: list[str] = []
+    for module in (file_access, files):
+        def spy(raw, _real=module._normalize_path):
+            normalized.append(raw)
+            return _real(raw)
+        monkeypatch.setattr(module, "_normalize_path", spy)
+    r = person_client.post(f"{_FILES}/{route}", json={
+        "src_paths": [f"workspace/f{i}.md" for i in range(501)], "dest_dir": "workspace"})
+    assert (r.status_code, r.json().get("detail")) == (
+        413, f"This {route} has 501 files and folders, and one {route} takes at most 500."), r.text[:200]
+    assert normalized == []
+
+
 # --- a no-user session: judged by its grant (the tree its sandbox mounts) ----
 
 SID = "11111111-2222-4333-8444-000000000006"

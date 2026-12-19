@@ -1,5 +1,5 @@
 """The role vocabulary: the platform role, the per-agent role and the
-effective role, named once (core-seams phase 5).
+effective role, named once.
 
 Three closed sets the store spells the same way (``users.role``,
 ``user_agents.agent_role``, ``phone_routes.role``; the CHECKs are the

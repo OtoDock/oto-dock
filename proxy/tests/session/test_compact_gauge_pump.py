@@ -2,9 +2,9 @@
 
 A Codex auto-compaction at/after turn end has no follow-up METADATA frame, so
 without this phase the gauge — and ``chats.context_used`` — kept showing the
-pre-compaction number until the NEXT turn completed (the stale-counter report
-from 2026-07-19 live testing). The "usage" phase is gauge state only: it must
-forward live, persist to the chat row, and never become a chip/turn block.
+pre-compaction number until the NEXT turn completed. The "usage" phase is
+gauge state only: it must forward live, persist to the chat row, and never
+become a chip/turn block.
 
 Run: env TEST_DATABASE_URL=... venv/bin/python -m pytest tests/session/test_compact_gauge_pump.py -q
 """

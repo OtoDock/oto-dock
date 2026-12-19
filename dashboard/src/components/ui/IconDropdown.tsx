@@ -8,7 +8,7 @@
 import { useState, useEffect, useRef, type JSX, type ReactNode } from 'react'
 
 import { TierMark } from '../common/TierMark'
-import { tierTitle } from '../../lib/tiers'
+import { tierTitle } from '../../lib/models/tiers'
 import { POPOVER } from './classes'
 
 export interface IconDropdownOption {

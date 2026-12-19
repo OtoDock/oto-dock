@@ -1,0 +1,8 @@
+{
+ "returncode": 1,
+ "stderr": [
+  "FATAL: the OtoDock config file at <TMP>/cfg/config.env is not readable by uid <UID>.",
+  "It holds every secret: make it owned by the account the proxy runs as, mode 600."
+ ],
+ "stdout": ""
+}

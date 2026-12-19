@@ -62,6 +62,26 @@ class TestLeash:
         assert background_leash.pending_background("nope") == (0, 0)
         assert "nope" not in _bg_command_registries and "nope" not in _subagent_registries
 
+    def test_the_sentence_of_a_close_names_each_job_and_counts_the_rest(self, registries):
+        sid = "s-ended"
+        assert background_leash.ended_sentence(sid) == ""
+        assert peek_bg_command_registry(sid) is None and peek_subagent_registry(sid) is None
+        cmds = get_bg_command_registry(sid)
+        cmds.register_spawn("b1", "tu-1", description="Run the tests")
+        assert background_leash.ended_sentence(sid) == 'This ended background work: "Run the tests".'
+        cmds.register_spawn("b2", "tu-2")
+        get_subagent_registry(sid).register_spawn("a1", "tu-3", description="Read  the\nlogs " + "x" * 80, background=True)
+        said = background_leash.ended_sentence(sid)
+        assert said.startswith('This ended background work: "Run the tests", a command and "Read the logs xxx')
+        assert said.endswith('x…".') and "\n" not in said
+        get_subagent_registry(sid).register_spawn("a2", "tu-4", description="Find it", background=True)
+        assert background_leash.ended_sentence(sid).endswith(' and 1 more.')
+        for job in ("b1", "b2"):
+            cmds.mark_done(job)
+        for job in ("a1", "a2"):
+            get_subagent_registry(sid).mark_done(job)
+        assert background_leash.ended_sentence(sid) == ""
+
     def test_reason_names_the_running_work_until_the_ceiling(self, registries, monkeypatch):
         monkeypatch.setattr(config, "BACKGROUND_WORK_CEILING_S", 100)
         _running_command("s1")
@@ -116,6 +136,9 @@ class _Remote:
 
     def owns_session(self, sid: str) -> bool:
         return sid in self._sessions
+
+    def record_of(self, sid: str) -> RemoteSessionInfo | None:
+        return self._sessions.get(sid)
 
     def machine_of_session(self, sid: str) -> str:
         info = self._sessions.get(sid)
@@ -186,7 +209,7 @@ def ledger(monkeypatch, remote, pool):
     """The admission ledger with deterministic gates (room for N HEAVY of
     1000 MB via ``ledger["budget"](n)``), every session reserved on the
     compute machine's box."""
-    from core import concurrency as C, concurrency_scan
+    from core import concurrency as C, concurrency_box, concurrency_scan
     monkeypatch.setattr(config, "SESSION_EST_HEAVY_MB", 1000)
     monkeypatch.setattr(config, "OTODOCK_MAX_LOCAL_SESSIONS", 0)
     monkeypatch.setattr(config, "MAX_SESSIONS_PER_USER", 0)
@@ -197,8 +220,9 @@ def ledger(monkeypatch, remote, pool):
                         ("_evicted_credit", {}), ("_reserved_mb", 0), ("_parked_tasks", 0),
                         ("_budget_mb", 1000), ("_floor_mb", 100)):
         monkeypatch.setattr(C, name, value)
-        if hasattr(concurrency_scan, name):
-            monkeypatch.setattr(concurrency_scan, name, value)
+        for owner in (concurrency_scan, concurrency_box):
+            if hasattr(owner, name):
+                monkeypatch.setattr(owner, name, value)
     monkeypatch.setattr(C, "_cond", asyncio.Condition())
     monkeypatch.setattr(C, "_live_available_mb", lambda: 100_000)
 
@@ -257,7 +281,7 @@ class TestRunRecord:
     def test_a_run_records_what_it_left_running(self):
         from storage import database as task_store
         task_store.create_run("run-bg-1", "dyn-1", "briefer", "schedule", None, "do it")
-        task_store.update_run("run-bg-1", status="completed", background_pending=2)
+        assert task_store.end_run("run-bg-1", "completed", background_pending=2)
         (run,) = [r for r in task_store.list_runs(limit=5) if r["id"] == "run-bg-1"]
         assert run["background_pending"] == 2
         assert run["status"] == "completed"
@@ -282,61 +306,6 @@ class TestEvictor:
         scan = await _oldest_evictable_local(60, pending_leash_s=450)
         assert scan.victim is not None and scan.victim[0] == busy.session_id
         assert scan.spared_background == 0
-
-    @pytest.mark.asyncio
-    async def test_a_terminal_its_report_holds_is_still_a_candidate(self, pool, registries, monkeypatch):
-        # The reaper reads a terminal's Stop report and the evictor does not:
-        # a stale report never blocks capacity on the platform host.
-        from core.session import interactive_session
-        pty = SimpleNamespace(last_activity=time.monotonic() - 500, turn_open=False,
-                              question_parked=False, _background_reported=True)
-        monkeypatch.setattr(interactive_session, "live_session_ids",
-                            lambda local_only=False: {"px"})
-        monkeypatch.setattr(interactive_session, "get", lambda sid: pty if sid == "px" else None)
-        _set_ledger(monkeypatch, "_sessions", {"px": "chat"})
-        scan = await _oldest_evictable_local(60, pending_leash_s=1000, turn_leash_s=1000)
-        assert scan.victim == ("px", "interactive", False)
-        assert scan.spared_background == 0 and scan.spared_live == 0
-
-    @pytest.mark.asyncio
-    async def test_live_turns_are_skipped_inside_the_leash(self, pool, registries, monkeypatch):
-        from core.layers.direct import session as direct_session
-        from core.layers.direct.layer import DirectLLMExecutionLayer
-        from core.session import interactive_session
-        now = time.monotonic()
-        claude = _mk_session(idle_s=500)
-        claude.turn_active = True
-        pool[claude.session_id] = claude
-        codex = _mk_session(idle_s=500, execution_path="codex-cli")
-        codex.turn_active = True
-        pool[codex.session_id] = codex
-        direct = SimpleNamespace(last_activity=now - 500)
-        pty = SimpleNamespace(last_activity=now - 500, turn_open=False, question_parked=True)
-        monkeypatch.setattr(direct_session, "_direct_sessions", {"dx": direct})
-        monkeypatch.setattr(interactive_session, "live_session_ids",
-                            lambda local_only=False: {"px"})
-        monkeypatch.setattr(interactive_session, "get", lambda sid: pty if sid == "px" else None)
-        streaming = asyncio.get_running_loop().create_future()
-        monkeypatch.setitem(DirectLLMExecutionLayer._active_streams, "dx", streaming)
-        _set_ledger(monkeypatch, "_sessions", {claude.session_id: "chat", codex.session_id: "chat",
-                                             "dx": "chat", "px": "chat"})
-        scan = await _oldest_evictable_local(60, turn_leash_s=1000)
-        assert scan.victim is None and scan.spared_live == 4
-        # A turn silent past the leash is reclaimable again.
-        scan = await _oldest_evictable_local(60, turn_leash_s=450)
-        assert scan.victim is not None and scan.spared_live == 0
-        # A Direct stream that finished is no live turn.
-        streaming.set_result(None)
-        scan = await _oldest_evictable_local(60, turn_leash_s=1000)
-        assert scan.victim is not None and scan.victim[0] == "dx" and scan.spared_live == 3
-        # A session between turns with a question parked on a person is live.
-        codex.turn_active = False
-        monkeypatch.setattr("core.session.session_state.has_pending_prompt",
-                            lambda sid: sid == codex.session_id)
-        streaming2 = asyncio.get_running_loop().create_future()
-        monkeypatch.setitem(DirectLLMExecutionLayer._active_streams, "dx", streaming2)
-        scan = await _oldest_evictable_local(60, turn_leash_s=1000)
-        assert scan.victim is None and scan.spared_live == 4
 
     @pytest.mark.asyncio
     async def test_only_chat_kind_is_a_candidate(self, pool, registries, monkeypatch):

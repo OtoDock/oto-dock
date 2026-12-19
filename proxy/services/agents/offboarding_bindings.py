@@ -96,7 +96,9 @@ async def clear_personal_only(agent_name: str | None = None) -> int:
     return emptied
 
 
-async def _clear_personal_only_after_boot() -> None:
+async def clear_personal_only_after_boot() -> None:
+    """The boot's job ``personal-only-accounts``: one pass over the
+    Personal-only agents once the boot settles."""
     try:
         await asyncio.sleep(BOOT_PASS_AFTER_S)
         await clear_personal_only()
@@ -170,7 +172,6 @@ async def clear_at_demotion(sub: str, agent_losses: Iterable[offboarding.AgentLo
     if task is None or task.done():
         task = asyncio.ensure_future(clear_unmanaged_bindings(sub))
         _inflight[sub] = task
-        offboarding._keep(task)
         task.add_done_callback(lambda t: _inflight.pop(sub, None) if _inflight.get(sub) is t else None)
     try:
         await asyncio.wait_for(asyncio.shield(task), DEMOTION_CLEAR_WAIT_S)
@@ -200,11 +201,9 @@ BOOT_PASS_AFTER_S = 30.0
 
 
 def register() -> None:
-    """Subscribe the clear and schedule the boot pass over Personal-only
-    agents. Called once from the lifespan (a running loop)."""
-    from core import background
+    """Subscribe the clear. Called once from the lifespan; its boot pass
+    over Personal-only agents is the boot's job
+    (``clear_personal_only_after_boot``)."""
     offboarding.subscribe(SUBSCRIBER, on_offboard, priority=30)
-    background.spawn(_clear_personal_only_after_boot(), name="personal-only-accounts",
-                     owner="offboarding")
     logger.info("offboarding: %s subscribed (a binding follows its lender's standing)",
                 SUBSCRIBER)

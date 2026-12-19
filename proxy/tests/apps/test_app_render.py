@@ -1,5 +1,5 @@
-"""The rendered check (services/apps/app_render.py, APPS.md "Deploy
-pipeline"): the verdict matrix, the pictures kept beside the releases, the
+"""The rendered check (services/apps/app_render.py):
+the verdict matrix, the pictures kept beside the releases, the
 render token and the check instance living exactly as long as the job, the
 fallback when no renderer answers, and the deploy that refuses a page
 which fails when loaded while it keeps one that merely warns.
@@ -60,7 +60,6 @@ def renderer(monkeypatch):
         calls.append({"token": token, "path": path, "live": rp.verify(token) is not None})
         return answers.pop(0) if answers else _raw()
     monkeypatch.setattr(app_render, "renderer_available", available)
-    app_render._probe["base"] = "http://file-tools:8932"
     monkeypatch.setattr(app_render, "_call_renderer", call)
     return {"calls": calls, "answers": answers}
 
@@ -94,6 +93,31 @@ def test_a_clean_render_keeps_its_pictures_and_frees_everything(renderer, _tree)
     assert "Rendered clean" in report.summary()
 
 
+def test_an_ask_past_the_bound_is_refused_and_a_deploy_s_check_never(renderer, _tree, monkeypatch):
+    """At most ``RENDER_ASKS_MAX`` asks of an agent wait for the one
+    renderer; the next is refused with its sentence, and the count comes
+    back down. A deploy's own check (``render_tree``) is no ask."""
+    one, src_one = _static_app(_tree, "one")
+    monkeypatch.setattr(app_render, "_call_renderer", lambda *a, **k: _async(_raw()))
+    monkeypatch.setattr(app_render, "_renderer_slot", asyncio.Lock(), raising=False)
+    monkeypatch.setattr(app_render, "_asks", app_render.RENDER_ASKS_MAX)
+    with pytest.raises(app_render.RenderBusy, match="The renderer is busy. Ask again in a minute."):
+        asyncio.run(app_render.render_working_tree(one, src_one, approved=True))
+    with pytest.raises(app_render.RenderBusy):
+        asyncio.run(app_render.render_live(one, approved=True))
+    assert app_render._asks == app_render.RENDER_ASKS_MAX
+    # A deploy's check is never counted: it is never refused.
+    report = asyncio.run(app_render.render_tree(one, src_one, approved=True, seed=False))
+    assert report.reason != app_render.RENDER_BUSY
+    monkeypatch.setattr(app_render, "_asks", 0)
+    asyncio.run(app_render.render_working_tree(one, src_one, approved=True))
+    assert app_render._asks == 0
+
+
+async def _async(value):
+    return value
+
+
 def test_two_renders_at_once_queue_for_the_one_renderer(renderer, _tree, monkeypatch):
     """file-tools renders one page at a time (a second call is a 503 that
     would read as "no renderer" and skip the check): two jobs at once wait
@@ -119,6 +143,33 @@ def test_two_renders_at_once_queue_for_the_one_renderer(renderer, _tree, monkeyp
 
     reports = asyncio.run(both())
     assert [r.status for r in reports] == ["ok", "ok"] and busy["max"] == 1
+
+
+def test_a_picture_the_render_browser_left_out_is_named_and_not_kept(renderer, _tree):
+    """A page whose picture passed 2 MB comes back with ``omitted``: the
+    verdict names it in a line, and no empty picture is attached or kept."""
+    row, src = _static_app(_tree)
+    pages = _raw()["pages"]
+    pages[0] = {"width": 390, "theme": "light", "omitted": "the picture is larger than 2 MB"}
+    renderer["answers"].append(_raw(pages=pages))
+    report = asyncio.run(app_render.render_working_tree(row, src, approved=True))
+    assert report.status == "soft"
+    assert "the picture at phone width (light) is larger than 2 MB, so it is not attached" in report.soft
+    assert [im["name"] for im in report.images] == ["tablet", "desktop", "desktop-dark"]
+    checks = releases.app_release_dir(row) / app_render.CHECKS_DIRNAME
+    assert not (checks / "phone.jpg").exists() and (checks / "tablet.jpg").exists()
+
+
+def test_each_call_mints_its_own_token_after_the_check_started(renderer, _tree):
+    """A second load (the first never became ready) is a new run of the
+    render browser: it gets a token of its own, live at its call, and the
+    first is dead by then. No token outlives the job."""
+    row, src = _static_app(_tree)
+    renderer["answers"] += [_raw(ready=False, banner="Starting Board…"), _raw()]
+    asyncio.run(app_render.render_working_tree(row, src, approved=True))
+    first, second = renderer["calls"]
+    assert first["token"] != second["token"] and first["live"] and second["live"]
+    assert rp.verify(first["token"]) is None and rp.verify(second["token"]) is None
 
 
 def test_the_verdict_matrix(renderer, _tree):
@@ -283,7 +334,8 @@ def test_a_working_tree_that_adds_a_server_renders_on_empty_data_with_no_site(re
     assert asyncio.run(app_render.render_working_tree(row, src, approved=True)).seeded is True
     hosts: list = []
 
-    async def start(row, name=app_supervisor.LIVE, *, release_dir=None, data_dir=None, allow_hosts=None):
+    async def start(row, name=app_supervisor.LIVE, *, release_dir=None, data_dir=None, allow_hosts=None,
+                    log=True):
         hosts.append(allow_hosts)
         return SimpleNamespace(state="up")
 
@@ -298,6 +350,50 @@ def test_a_working_tree_that_adds_a_server_renders_on_empty_data_with_no_site(re
     assert report.seeded is False and report.egress is False and hosts == [[]], (report, hosts)
 
 
+def test_a_working_tree_that_changes_the_server_of_an_app_with_secrets_renders_on_empty_data(
+        renderer, _tree, monkeypatch):
+    """check_app on a working tree that changes the server of an app whose
+    app.json declares a secret: its release would wait for a person, so its
+    check runs on empty data with no site. The same server unchanged runs on
+    the copy of the live data."""
+    from types import SimpleNamespace
+    hosts: list = []
+
+    async def start(row, name=app_supervisor.LIVE, *, release_dir=None, data_dir=None, allow_hosts=None,
+                    log=True):
+        if name == app_supervisor.CHECK:
+            hosts.append(allow_hosts)
+        return SimpleNamespace(state="up")
+
+    async def stop(*a, **kw):
+        return None
+
+    monkeypatch.setattr(app_supervisor, "start", start)
+    monkeypatch.setattr(app_supervisor, "stop", stop)
+    # A server that brings the app's secrets is a manager's to approve.
+    task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "member")
+    task_store.add_user_agent("alice-sub", AGENT, "manager", "test")
+    row, src = _static_app(_tree)
+    (src / "app.json").write_text(json.dumps(
+        {"title": "Board", "secrets": [{"name": "PAY_KEY", "required": False, "env": True}]}))
+    (src / "server").mkdir()
+    (src / "server" / "index.ts").write_text("Bun.serve({ fetch: () => new Response('1') });\n")
+
+    async def first() -> None:
+        one = await app_deploy.deploy_folder(AGENT, "", None, "board", src, "workspace/apps/board")
+        assert one["status"] == "pending approval", one
+        await app_deploy.approve_pending(task_store.get_app(row["id"]), "alice-sub")
+
+    asyncio.run(first())
+    row = task_store.get_app(row["id"])
+    _live_db(row)
+    assert asyncio.run(app_render.render_working_tree(row, src, approved=True)).seeded is True
+    hosts.clear()
+    (src / "server" / "index.ts").write_text("Bun.serve({ fetch: () => new Response('2') });\n")
+    report = asyncio.run(app_render.render_working_tree(row, src, approved=True))
+    assert report.seeded is False and report.egress is False and hosts == [[]], (report, hosts)
+
+
 def test_a_working_tree_is_judged_on_the_row_as_it_stands_under_the_lock(renderer, _tree, monkeypatch):
     """check_app is handed a row read before a person's Roll back took the
     live server away: the render reads the row again under the lock, so the
@@ -305,7 +401,8 @@ def test_a_working_tree_is_judged_on_the_row_as_it_stands_under_the_lock(rendere
     from types import SimpleNamespace
     hosts: list = []
 
-    async def start(row, name=app_supervisor.LIVE, *, release_dir=None, data_dir=None, allow_hosts=None):
+    async def start(row, name=app_supervisor.LIVE, *, release_dir=None, data_dir=None, allow_hosts=None,
+                    log=True):
         if name == app_supervisor.CHECK:
             hosts.append(allow_hosts)
         return SimpleNamespace(state="up")

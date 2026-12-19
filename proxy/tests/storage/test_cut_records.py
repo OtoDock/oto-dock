@@ -17,30 +17,37 @@ def _chat(chat_id: str) -> None:
 def test_the_open_turn_row_carries_the_facts_and_the_card(temp_db):
     _chat("cr-facts")
     open_turns.open_turn("cr-facts", "tok", "sid", person="user-admin", kind="dashboard",
-                         mode="ask", machine_id="m-1", run_id="run-1", plan="plan.md")
+                         mode="ask", machine_id="m-1", run_id="run-1", plan="plan.md", cap="manager",
+                         typist="user-admin")
     open_turns.set_card("cr-facts", "tok", '{"tool": "Bash"}')
     open_turns.set_card("cr-facts", "tok-other", '{"tool": "Write"}')
     row = _open("cr-facts")
     assert [row[name] for name in open_turns.FACTS] == [
-        "user-admin", "dashboard", "ask", "m-1", "run-1", "plan.md"]
+        "user-admin", "dashboard", "ask", "m-1", "run-1", "plan.md", "manager", "user-admin"]
     assert row["card"] == '{"tool": "Bash"}'
+    # The turn's next engine turn nobody typed; another turn's token changes nothing.
+    open_turns.set_typist("cr-facts", "tok", "")
+    open_turns.set_typist("cr-facts", "tok-other", "user-ben")
+    assert _open("cr-facts")["typist"] == ""
     # The next turn starts with no card and its own facts.
     open_turns.open_turn("cr-facts", "tok-2", "sid", kind="task")
     row = _open("cr-facts")
-    assert (row["card"], row["kind"], row["person"], row["plan"]) == ("", "task", "", "")
+    assert (row["card"], row["kind"], row["person"], row["plan"], row["cap"], row["typist"]) == (
+        "", "task", "", "", "", "")
 
 
 def test_a_local_row_is_moved_and_a_machine_row_is_copied(temp_db):
     _chat("cr-move")
     _chat("cr-copy")
-    open_turns.open_turn("cr-move", "tok", "sid-1", person="user-admin", kind="dashboard", mode="ask")
+    open_turns.open_turn("cr-move", "tok", "sid-1", person="user-admin", kind="dashboard", mode="ask",
+                         typist="user-admin")
     open_turns.set_card("cr-move", "tok", '{"tool": "Bash"}')
     moved = cut_records.move_open("cr-move", "tok", cause=cut_records.CAUSE_CRASH,
                                   state=cut_records.PENDING)
     assert _open("cr-move") is None
     assert (moved["person"], moved["kind"], moved["mode"], moved["card"], moved["cause"],
-            moved["state"], moved["engine_open"]) == (
-        "user-admin", "dashboard", "ask", '{"tool": "Bash"}', "crash", "pending", True)
+            moved["state"], moved["engine_open"], moved["typist"]) == (
+        "user-admin", "dashboard", "ask", '{"tool": "Bash"}', "crash", "pending", True, "user-admin")
     assert moved["started_at"] and moved["cut_at"] and moved["attempts"] == 0
     # A second move, or one after a new turn took the chat, writes nothing.
     assert cut_records.move_open("cr-move", "tok", cause="crash", state="pending") is None
@@ -206,3 +213,113 @@ def test_a_later_cut_settles_a_claimed_record_as_a_start_and_any_other_as_droppe
     assert cut_records.get(claimed["id"])["state"] == cut_records.CONTINUED
     assert cut_records.get(never["id"])["state"] == cut_records.DROPPED
     assert cut_records.continued_in_a_row("cr-later") == 1 and cut_records.continued_in_a_row("cr-never") == 0
+
+
+def test_a_waiting_row_from_before_its_cap_column_reads_as_none(temp_db):
+    """A database from 2.0.0: the boot's migrations add the column, empty, so
+    a reload or a move that waited across the upgrade keeps no role. The pool
+    is closed around the change of shape."""
+    from storage import pg, schema as pg_schema
+    from storage.chat import pending_rebuilds
+    temp_db.create_chat("pr-old", "user-admin", "a1")
+    pg.close_pool()
+    with get_conn() as conn:
+        conn.execute("ALTER TABLE chat_pending_rebuilds DROP COLUMN cap")
+        conn.execute(
+            "INSERT INTO chat_pending_rebuilds (chat_id, what, person, deadline, created_at) "
+            "VALUES ('pr-old', 'reload', 'user-admin', now()::text, now()::text)")
+        conn.commit()
+    pg.close_pool()
+    with get_conn() as conn:
+        pg_schema.init_schema(conn)
+        pg_schema.run_migrations(conn)
+        conn.commit()
+    pg.close_pool()
+    assert pending_rebuilds.take("pr-old")["cap"] == ""
+    pending_rebuilds.save("pr-old", pending_rebuilds.MOVE, person="user-admin", wait_s=60, cap="editor")
+    assert pending_rebuilds.take("pr-old")["cap"] == "editor"
+
+
+def test_a_cut_turn_keeps_the_role_its_session_was_capped_at(temp_db):
+    """Moved from its open-turn row or written with no row behind it, a
+    record keeps the cap, which the continue pass keeps at most."""
+    _chat("cr-cap")
+    _chat("cr-cap-add")
+    open_turns.open_turn("cr-cap", "tok", "sid", person="user-admin", kind="dashboard", cap="manager")
+    moved = cut_records.move_open("cr-cap", "tok", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING)
+    assert moved["cap"] == "manager" and cut_records.get(moved["id"])["cap"] == "manager"
+    added = cut_records.add("cr-cap-add", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                            person="user-admin", kind="dashboard", cap="manager")
+    assert cut_records.get(added["id"])["cap"] == "manager"
+
+
+def test_open_and_cut_turns_from_before_their_cap_column_read_as_none(temp_db):
+    """A database from 2.0.0: the boot's migrations add both columns, empty,
+    so a turn cut across the upgrade continues at its person's standing as
+    it did."""
+    from storage import pg, schema as pg_schema
+    _chat("cr-old")
+    open_turns.open_turn("cr-old", "tok", "sid", person="user-admin", kind="dashboard")
+    old = cut_records.add("cr-old", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                          person="user-admin", kind="dashboard")
+    pg.close_pool()
+    with get_conn() as conn:
+        conn.execute("ALTER TABLE chat_open_turns DROP COLUMN cap")
+        conn.execute("ALTER TABLE chat_cut_turns DROP COLUMN cap")
+        conn.commit()
+    pg.close_pool()
+    with get_conn() as conn:
+        pg_schema.init_schema(conn)
+        pg_schema.run_migrations(conn)
+        conn.commit()
+    pg.close_pool()
+    assert _open("cr-old")["cap"] == "" and cut_records.get(old["id"])["cap"] == ""
+
+
+def test_a_released_installs_open_turns_read_as_typed_by_nobody(temp_db):
+    """A database from before the column: the boot adds it, empty on both
+    tables, so a turn cut across the upgrade is continued as nobody's and a
+    side chat it opens gets no tools that need a person."""
+    from storage import pg, schema as pg_schema
+    _chat("cr-untyped")
+    open_turns.open_turn("cr-untyped", "tok", "sid", person="user-admin", kind="dashboard")
+    old = cut_records.add("cr-untyped", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                          person="user-admin", kind="dashboard")
+    pg.close_pool()
+    with get_conn() as conn:
+        conn.execute("ALTER TABLE chat_open_turns DROP COLUMN typist")
+        conn.execute("ALTER TABLE chat_cut_turns DROP COLUMN typist")
+        conn.commit()
+    pg.close_pool()
+    for _boot in range(2):
+        with get_conn() as conn:
+            pg_schema.init_schema(conn)
+            pg_schema.run_migrations(conn)
+            conn.commit()
+        pg.close_pool()
+    assert _open("cr-untyped")["typist"] == "" and cut_records.get(old["id"])["typist"] == ""
+    assert open_turns.take_record("cr-untyped", "tok").typist == ""
+
+
+def test_a_run_named_on_a_later_cut_stays_not_taken_up(temp_db):
+    """A boot that did not take the run up wrote its record; a turn on the
+    run's session before the next restart left a newer one, which the boot
+    names the run on. The run is still not taken up."""
+    _chat("cr-refused")
+    refused = cut_records.add("cr-refused", cause=cut_records.CAUSE_NOT_TAKEN_UP,
+                              state=cut_records.PENDING, session_id="s1", kind="task", run_id="run-r")
+    later = cut_records.add("cr-refused", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                            session_id="s1", kind="dashboard")
+    assert cut_records.supersede_older() == 1
+    assert cut_records.get(refused["id"])["state"] == cut_records.DROPPED
+    cut_records.name_run(later["id"], "run-r")
+    assert (cut_records.get(later["id"])["run_id"], cut_records.get(later["id"])["cause"]) == (
+        "run-r", cut_records.CAUSE_NOT_TAKEN_UP)
+    # Another run's older record, or none, leaves the cause as it is.
+    _chat("cr-other")
+    cut_records.add("cr-other", cause=cut_records.CAUSE_NOT_TAKEN_UP, state=cut_records.PENDING,
+                    session_id="s2", kind="task", run_id="run-x")
+    other = cut_records.add("cr-other", cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                            session_id="s2", kind="dashboard")
+    cut_records.name_run(other["id"], "run-y")
+    assert cut_records.get(other["id"])["cause"] == cut_records.CAUSE_CRASH

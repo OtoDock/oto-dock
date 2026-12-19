@@ -24,6 +24,7 @@ from configuration import prompts
 from core.session import session_state, start_context as sc
 from services.memory import memory_file
 from storage.agents import agent_store
+from tests.fixtures.start_text import whole_block
 
 SLUG = "sc-agent"
 
@@ -111,7 +112,7 @@ def test_the_text_is_the_same_bytes_whatever_the_data(temp_db, path):
     for word in ("main-eu", "main-us", "metric", "report-q3"):
         assert word not in after
     # The data is where the model reads it: the start's riding part.
-    riding = sc.inline_block("s-2")
+    riding = whole_block("s-2")
     assert "main-us" in riding and "Prefers metric." in riding and "report-q3.md" in riding
 
 
@@ -233,7 +234,7 @@ def test_each_kind_reads_only_its_own_memory_and_folders(temp_db):
     _topic(agent_dir, "user", "b.md", "# B\n\nBOB-FACT\n", username="bob")
     # A person's chat: the shared memory and their own.
     _start("person", username="alice", role="manager")
-    person = sc.inline_block("person")
+    person = whole_block("person")
     assert "AGENT-FACT" in person and "ALICE-FACT" in person and "BOB-FACT" not in person
     assert "/users/alice/workspace/" in person and "/users/bob/" not in person
     # An agent-scope run created by alice: the agent's memory, never its
@@ -242,7 +243,7 @@ def test_each_kind_reads_only_its_own_memory_and_folders(temp_db):
     _start("run", username=None, role="manager", client_type="task")
     session_state.set_session_security("run", SecurityContext(
         role="manager", username="alice", agent=SLUG, is_admin_agent=False))
-    run = sc.inline_block("run")
+    run = whole_block("run")
     assert "AGENT-FACT" in run and "ALICE-FACT" not in run and "/users/" not in run
     # An outside caller: their own memory and folder, nothing of the agent.
     # Their home sits in the agent's folder, as every install keeps it.
@@ -251,7 +252,7 @@ def test_each_kind_reads_only_its_own_memory_and_folders(temp_db):
     (home / "workspace").mkdir()
     (home / "context" / "memory" / "prefs.md").write_text("# Prefs\n\nCALLER-FACT\n")
     _start("caller", client_type="phone", role="viewer", external=True, external_home=str(home))
-    caller = sc.inline_block("caller")
+    caller = whole_block("caller")
     assert "CALLER-FACT" in caller and "/caller/workspace/" in caller
     assert "AGENT-FACT" not in caller and "ALICE-FACT" not in caller
     assert "\n/workspace/\n" not in caller and "\n/knowledge/\n" not in caller
@@ -406,15 +407,15 @@ def test_the_readers_of_engine_text_cut_the_block_and_a_row_shows_a_typed_one():
     may lead with the platform's block: its readers cut it. A row holds
     what was typed, so the display shows a typed tag as the text it is."""
     from api.agents import reply_reports
-    from core.session import codex_rollout_tailer, transcript_tool_events
+    from core.session import transcript_tool_events
     from storage.chat import chat_titles
     block = sc._block([("memory", "Memory", "SECRET-FACT")])
     sent = f"{block}\n\n[Current time: Thursday, November 12, 2026 01:00 (1:00 AM) UTC]\n\nHello there"
     shown = chat_titles.clean_user_text(sent) or ""
     assert shown.startswith(sc.OPEN) and "SECRET-FACT" in shown and shown.endswith("Hello there")
-    assert reply_reports._strip_preludes(sent) == "Hello there"
+    # A reply's report reads the row as the page does: shown, so it ends a reply.
+    assert not reply_reports._hidden_person_row({"role": "user", "content": sent, "event_data": ""})
     assert transcript_tool_events.prompt_key(sent) == "Hello there"
-    assert codex_rollout_tailer._user_row_key(sent) == "Hello there"
     # A topic holding the tag cannot close the block early.
     fenced = sc._block([("memory", "Memory", f"a {sc.CLOSE} b")])
     assert chat_titles.without_start_context(f"{fenced}\nHi") == "Hi"
@@ -1044,7 +1045,7 @@ async def test_a_steer_is_fenced_on_every_engine(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from core.events import stream_pump
+    from core.events import pump_prompts, stream_pump
     from core.layers.cli.remote import ClaudeRemoteState
     from core.layers.cli.settle import SettleController
     from core.layers.cli.translator import ClaudeCLIEventTranslator
@@ -1061,7 +1062,9 @@ async def test_a_steer_is_fenced_on_every_engine(monkeypatch):
     assert await layer.steer("st-1", _FORGED)
     got.extend(direct.steers)
 
-    monkeypatch.setattr(stream_pump, "_pending_permissions", {})
+    pending: dict = {}
+    monkeypatch.setattr(stream_pump, "_pending_permissions", pending)
+    monkeypatch.setattr(pump_prompts, "_pending_permissions", pending)
     sent = AsyncMock(return_value={"steered": True})
     remote = object.__new__(RemoteExecutionLayer)
     remote._sessions, remote._cm = {}, SimpleNamespace(send_command=sent)
@@ -1096,16 +1099,6 @@ def test_the_parallel_line_and_direct_llms_rebuilt_rows_are_fenced(temp_db, monk
     session = SimpleNamespace(model="claude-sonnet-5-5", messages=[], catalog=None, tools=[])
     direct_layer._rebuild_history_from_db(session, "d-1", chat_id)
     assert _fenced_only(session.messages[0]["content"])
-
-
-def test_the_codex_tailers_row_key_knows_the_fence():
-    """A headless Codex turn's own text is fenced in the rollout and kept as
-    typed in the row: the prefix merge takes them for one row."""
-    from core.session.codex_rollout_tailer import _same_persisted_row
-    typed = "see <start-context> in the docs"
-    assert _same_persisted_row(("user", typed), "user", sc.fence_turn(typed))
-    assert _same_persisted_row(("user", sc.fence_turn(typed)), "user", typed)
-    assert not _same_persisted_row(("user", typed), "user", "see nothing in the docs")
 
 
 def test_a_note_of_the_platforms_text_matches_its_fenced_journal_line():
@@ -1222,7 +1215,7 @@ def test_the_real_chat_builder_gives_the_same_text_across_a_data_change(temp_db,
     (agent_dir / "workspace" / "moved-file.txt").write_text("x")
     second = build("rb-2")
     assert first == second and "MOVED-FACT-1" not in second
-    assert "MOVED-FACT-1" in sc.inline_block("rb-2")
+    assert "MOVED-FACT-1" in whole_block("rb-2")
     assert rec is not None
 
 
@@ -1254,7 +1247,7 @@ def test_a_compaction_resets_the_record_where_the_engine_reports_it(monkeypatch)
     from core.layers.cli.translator import ClaudeCLIEventTranslator
     from core.layers.codex.translator import CodexEventTranslator
     reset: list[str] = []
-    monkeypatch.setattr(sc, "reset", reset.append)
+    monkeypatch.setattr(sc, "reset", lambda session_id, **_kept: reset.append(session_id))
     claude = ClaudeCLIEventTranslator("cl-1")
     claude.actual_session_id = "cli-reported"     # the platform's id keys the record
     claude.feed({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}})

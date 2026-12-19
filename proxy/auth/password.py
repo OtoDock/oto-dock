@@ -9,6 +9,7 @@ capped at 72 bytes, bcrypt's own limit, before either runs.
 import asyncio
 import contextlib
 import secrets
+from datetime import datetime
 
 import bcrypt
 import psycopg
@@ -23,8 +24,8 @@ _DEFAULT_MIN_LENGTH = 8
 # silently when it hashed; bcrypt 5 raises. A new password is refused past
 # it; a verify compares the first 72 bytes, as the stored hash does.
 MAX_PASSWORD_BYTES = 72
-_TOO_LONG = ("Password must be at most 72 bytes (fewer characters when it uses "
-             "accented letters or symbols).")
+_TOO_LONG = ("The password is too long. It takes at most 72 bytes, and an accented "
+             "letter or an emoji counts as more than one.")
 
 
 def _get_min_score() -> int:
@@ -53,6 +54,22 @@ def _get_min_length() -> int:
     except (ImportError, psycopg.Error, ValueError):
         pass
     return _DEFAULT_MIN_LENGTH
+
+
+def issued_before_password_change(issued_at: float, user: dict, *, grace_s: float = 0.0) -> bool:
+    """Whether a token issued at ``issued_at`` (epoch seconds) predates the
+    account's last password change: the trusted-device mark and the emailed
+    reset link ask it (a second sign-in step compares the change time its
+    first step read, ``StepToken.password_changed_since``). ``grace_s`` counts a
+    token minted that long before the change as minted after it. A change
+    time that cannot be read counts as a change after every token."""
+    changed = user.get("password_changed_at")
+    if not changed:
+        return False
+    try:
+        return issued_at < datetime.fromisoformat(changed).timestamp() - grace_s
+    except (TypeError, ValueError):
+        return True
 
 
 def hash_password(plain: str) -> str:

@@ -110,17 +110,22 @@ def mark_notified(report_id: int) -> int:
 
 def add(reporter_sub: str, chat_id: str, message_id: int, *, agent: str,
         reason: str, note: str, reply_text: str, chat_title: str = "") -> int | None:
-    """Store a report; the new row's id, or None when the person already
+    """Store a report with its reply's time, read from the reply's row in the
+    same statement; the new row's id, or None when the person already
     reported this reply (the first report stands). A chat deleted since the
     caller read it fails the foreign key (``psycopg.errors.ForeignKeyViolation``)."""
     with get_conn() as conn:
         row = conn.execute(
             """INSERT INTO reply_reports
-                   (reporter_sub, chat_id, message_id, agent, reason, note, reply_text, chat_title)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                   (reporter_sub, chat_id, message_id, agent, reason, note, reply_text, chat_title,
+                    reply_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                       COALESCE((SELECT created_at FROM chat_messages
+                                 WHERE id = %s AND chat_id = %s), ''))
                ON CONFLICT (reporter_sub, message_id) DO NOTHING
                RETURNING id""",
-            (reporter_sub, chat_id, message_id, agent, reason, note, reply_text, chat_title),
+            (reporter_sub, chat_id, message_id, agent, reason, note, reply_text, chat_title,
+             message_id, chat_id),
         ).fetchone()
         conn.commit()
     return int(row["id"]) if row else None
@@ -132,14 +137,16 @@ def list_page(limit: int, before_id: int | None = None, *,
     dismissed together), newest filed first (older than ``before_id`` when
     paging), each with its chat's title and agent while the chat exists
     (else the title stored with the report and no agent), the reply's time
-    (empty when its first row is gone), its state, who closed it and when;
-    and whether older ones remain."""
+    (kept with the report; from the reply's row for one filed before that,
+    empty when the row is gone), its state, who closed it and when; and
+    whether older ones remain."""
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT r.id, r.created_at, r.reporter_sub, r.chat_id,
                       CASE WHEN c.id IS NOT NULL THEN COALESCE(c.title, '')
                            ELSE r.chat_title END AS chat_title,
-                      c.agent AS chat_agent, r.message_id, m.created_at AS reply_at,
+                      c.agent AS chat_agent, r.message_id,
+                      COALESCE(NULLIF(r.reply_at, ''), m.created_at) AS reply_at,
                       r.agent, r.reason, r.note, r.reply_text,
                       CASE WHEN r.handled_at IS NOT NULL THEN 'handled'
                            WHEN r.dismissed_at IS NOT NULL THEN 'dismissed'

@@ -9,6 +9,7 @@ endpoints against `tmp_path`-backed agent dirs. Covers:
   protection, fallback to empty-only when `recursive=false`.
 """
 
+import asyncio
 import os
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -551,9 +552,9 @@ def test_move_same_parent_is_noop(tmp_path, monkeypatch):
 def _patch_remote(monkeypatch, machine_ids=("m1",)):
     """Mark the agent as having active remote sessions via workspace_fanout's
     target selector; return an AsyncMock connection manager whose push_file /
-    send_fire_and_forget can be asserted. The dashboard push helpers now delegate
-    to ``workspace_fanout`` (isolation-aware), which calls these same cm methods
-    with the same PathRef / delete-envelope shape, so the assertions are unchanged."""
+    begin_command (a delete, acked) can be asserted. The dashboard push helpers
+    delegate to ``workspace_fanout`` (isolation-aware), which calls these cm
+    methods with the PathRef / delete envelope."""
     monkeypatch.setattr(
         workspace_fanout, "fanout_targets",
         lambda agent_slug, rel_path, *, exclude_machine_id=None: list(machine_ids),
@@ -572,6 +573,14 @@ def _patch_remote(monkeypatch, machine_ids=("m1",)):
 
     cm.push_file = AsyncMock(side_effect=_push)
     cm.pushed = pushed
+
+    async def _command(mid, msg):
+        answer = asyncio.get_running_loop().create_future()
+        answer.set_result({"type": "ack", "command_id": "c", "status": "ok"})
+        return "c", answer
+
+    cm.begin_command = AsyncMock(side_effect=_command)
+    cm.forget_command = MagicMock()
     return cm
 
 
@@ -600,9 +609,9 @@ def test_move_pushes_new_file_and_deletes_old_on_remote(tmp_path, monkeypatch):
     assert ref.kind == "agent_tree"
     assert ref.value == "workspace/dest/f.md"
     assert fake_cm.pushed == {"workspace/dest/f.md": b"payload"}
-    # Old path delete pushed (fire-and-forget).
-    assert fake_cm.send_fire_and_forget.await_count == 1
-    del_msg = fake_cm.send_fire_and_forget.await_args.args[1]
+    # Old path delete pushed, and acked.
+    assert fake_cm.begin_command.await_count == 1
+    del_msg = fake_cm.begin_command.await_args.args[1]
     assert del_msg["action"] == "delete"
     assert del_msg["path"] == "workspace/src/f.md"
 
@@ -630,7 +639,7 @@ def test_copy_dir_pushes_every_file_on_remote(tmp_path, monkeypatch):
         "workspace/dest/src/sub/nested.md": b"nested",
     }
     # Copy is non-destructive — no delete pushes.
-    assert fake_cm.send_fire_and_forget.await_count == 0
+    assert fake_cm.begin_command.await_count == 0
 
 
 def test_move_noop_same_parent_skips_remote_push(tmp_path, monkeypatch):
@@ -649,7 +658,7 @@ def test_move_noop_same_parent_skips_remote_push(tmp_path, monkeypatch):
     assert resp.json()["moved"][0].get("noop") is True
     # No-op move must not push anything to the satellite.
     assert fake_cm.push_file.await_count == 0
-    assert fake_cm.send_fire_and_forget.await_count == 0
+    assert fake_cm.begin_command.await_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1547,7 +1556,7 @@ def test_zip_response_is_a_file_with_length_and_range(tmp_path, monkeypatch):
 def test_zip_second_build_for_same_user_is_429(tmp_path, monkeypatch):
     import threading
 
-    from api.agents import files as filesmod
+    from api.agents import file_zip, files as filesmod
     app, agent_dir = _make_app(tmp_path, monkeypatch)
     (agent_dir / "workspace").mkdir()
     (agent_dir / "workspace" / "r.md").write_text("x")
@@ -1561,6 +1570,7 @@ def test_zip_second_build_for_same_user_is_429(tmp_path, monkeypatch):
         return real_add(*a, **kw)
 
     monkeypatch.setattr(filesmod, "_zip_add_regular_file", _slow)
+    monkeypatch.setattr(file_zip, "_zip_add_regular_file", _slow)
     results: list[int] = []
 
     def _go():
@@ -1643,7 +1653,7 @@ def test_read_inline_over_cap_is_413_and_download_still_works(tmp_path, monkeypa
     client = TestClient(app)
     resp = client.get("/v1/agents/test-agent/files/workspace/big.log")
     assert resp.status_code == 413
-    assert "download" in resp.json()["detail"]
+    assert "Download it instead." in resp.json()["detail"]
     resp = client.get("/v1/agents/test-agent/files/workspace/big.log?download=true")
     assert resp.status_code == 200 and len(resp.content) == 3000
     assert resp.headers["content-disposition"].startswith("attachment")
@@ -2090,6 +2100,148 @@ def test_a_zip_download_takes_only_a_token_minted_for_it():
     assert tokens.decode(minted, tokens.ZIP_DOWNLOAD)["purpose"] == "zip_download"
     r = c.get(f"/v1/agents/zip-agent/zip-download?t={minted}")
     assert r.json().get("detail") != "Invalid download token"
+
+
+def _photo_name(i: int) -> str:
+    """An 80-character file name, as a camera and a person's renaming make one."""
+    import hashlib
+    stem = f"{i:03d}-{hashlib.sha256(str(i).encode()).hexdigest()[:24]}-summer-holidays-on-the-island-of-paros-with-the-whole-family"
+    return stem[:76] + ".jpg"
+
+
+def _through_the_server(tmp_path, monkeypatch):
+    """The whole server, its middleware and the address door in it, with the
+    caller a signed-in manager of the agent."""
+    from app import app
+    from auth.providers import UserContext, get_current_user
+    _, agent_dir = _make_app(tmp_path, monkeypatch)
+    user = UserContext(sub="user-alice-sub", email="alice@test.com", name="Alice", role="creator",
+                       agents=["test-agent"], agent_roles={"test-agent": "manager"})
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user)
+    return TestClient(app), agent_dir
+
+
+def _follow(app, link: str) -> tuple[int, bytes]:
+    """A GET of ``link`` handed to the app as the server's parser hands it: a
+    client library refuses an address past 64 KiB itself."""
+    path, _, query = link.partition("?")
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": query.encode(), "root_path": "",
+             "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+
+
+def test_a_download_of_500_long_names_in_one_folder_opens_through_the_server(tmp_path, monkeypatch):
+    """Every photo of a folder, 500 names of 80 characters: the link is made,
+    and the server opens it."""
+    import zipfile
+    client, agent_dir = _through_the_server(tmp_path, monkeypatch)
+    photos = agent_dir / "workspace" / "photos"
+    photos.mkdir(parents=True)
+    names = [_photo_name(i) for i in range(500)]
+    assert {len(n) for n in names} == {80}
+    for name in names:
+        (photos / name).write_bytes(b"jpg")
+    made = client.post("/v1/agents/test-agent/zip-url", json={"paths": [f"workspace/photos/{n}" for n in names]})
+    assert made.status_code == 200, made.text[:200]
+    status, body = _follow(client.app, made.json()["download_url"])
+    assert status == 200, (len(made.json()["download_url"]), body[:200])
+    with zipfile.ZipFile(BytesIO(body)) as archive:
+        assert len(archive.namelist()) == 500
+
+
+def test_a_download_whose_link_would_pass_the_address_door_is_refused_when_it_is_made(tmp_path, monkeypatch):
+    """Names that pack badly: no link past the door, a sentence that says what
+    to do instead."""
+    import hashlib
+    app, _ = _make_app(tmp_path, monkeypatch)
+    paths = ["workspace/" + "".join(hashlib.sha256(f"{i}-{k}".encode()).hexdigest() for k in range(2))[:120]
+             for i in range(500)]
+    r = TestClient(app).post("/v1/agents/test-agent/zip-url", json={"paths": paths})
+    assert (r.status_code, r.json()) == (413, {"detail": (
+        "The names in this download are too long for one link. "
+        "Select the folder that holds them, or fewer files and folders.")}), r.text[:200]
+
+
+def _packed_token(data: bytes, **claims) -> str:
+    """A zip link's token, signed by this server, whose packed paths are ``data``."""
+    import base64
+
+    from auth import tokens
+    return tokens.mint(tokens.ZIP_DOWNLOAD, {
+        "purpose": "zip_download", "agent": "test-agent", "user_sub": "user-alice-sub", "role": "manager",
+        "username": "alice", "packed_paths": base64.urlsafe_b64encode(data).decode("ascii"), **claims,
+    }, ttl_s=60)
+
+
+def test_a_signed_link_whose_paths_unpack_wrong_is_refused(tmp_path, monkeypatch):
+    """A token this server signed is never trusted for its size: past the
+    bound, bytes left over, or anything but a list of names in the count."""
+    import json
+    import zlib
+
+    import config
+    app, agent_dir = _make_app(tmp_path, monkeypatch)
+    (agent_dir / "workspace").mkdir()
+    (agent_dir / "workspace" / "a.md").write_text("a")
+    monkeypatch.setattr(config, "ZIP_MAX_PATHS", 2)
+    client = TestClient(app)
+
+    def packed(value) -> bytes:
+        return zlib.compress(json.dumps(value).encode())
+    for data in (packed(["workspace/" + "a" * 50_000] * 2),
+                 packed(["workspace/a.md"]) + b"x",
+                 packed({"paths": ["workspace/a.md"]}),
+                 packed(["workspace/a.md", 1]),
+                 packed(["workspace/a.md"] * 3),
+                 b"not packed"):
+        r = client.get(f"/v1/agents/test-agent/zip-download?t={_packed_token(data)}")
+        assert (r.status_code, r.json().get("detail")) == (403, "Invalid download token"), (data[:20], r.text[:200])
+    r = client.get(f"/v1/agents/test-agent/zip-download?t={_packed_token(packed(['workspace/a.md']))}")
+    assert r.status_code == 200, r.text[:200]
+
+
+def test_with_no_count_a_links_bound_is_the_body_cap_of_its_request(monkeypatch):
+    """A cap of 0 is the middleware's one-request cap, never no bound."""
+    import config
+    from api.agents.file_zip import _packed_paths_max
+    from middleware import body_cap
+    monkeypatch.setattr(config, "ZIP_MAX_PATHS", 0)
+    monkeypatch.setattr(config, "MAX_JSON_BODY_BYTES", 0)
+    assert _packed_paths_max() == body_cap("POST", "/v1/agents/test-agent/zip-url")[0] > 0
+
+
+def test_a_link_is_unpacked_only_after_its_signature_holds(tmp_path, monkeypatch):
+    import zlib
+
+    from api.agents.files import _create_zip_token
+    app, agent_dir = _make_app(tmp_path, monkeypatch)
+    (agent_dir / "workspace").mkdir()
+    (agent_dir / "workspace" / "a.md").write_text("a")
+    unpacked: list[int] = []
+    real = zlib.decompressobj
+
+    def spy(*args, **kwargs):
+        unpacked.append(1)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(zlib, "decompressobj", spy)
+    client = TestClient(app)
+    token = _create_zip_token("test-agent", ["workspace/a.md"], "user-alice-sub", "manager", "alice")
+    head, body, signature = token.split(".")
+    forged = f"{head}.{body}.{signature[:10]}{'B' if signature[10] == 'A' else 'A'}{signature[11:]}"
+    r = client.get(f"/v1/agents/test-agent/zip-download?t={forged}")
+    assert (r.status_code, r.json().get("detail"), unpacked) == (403, "Invalid download token", [])
+    r = client.get(f"/v1/agents/test-agent/zip-download?t={token}")
+    assert (r.status_code, unpacked) == (200, [1]), r.text[:200]
 
 
 # ---------------------------------------------------------------------------

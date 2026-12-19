@@ -1,17 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { pushEscHandler } from '../../lib/escStack'
 import { usePopoverPlacement } from '../ui/popoverPosition'
-import { MENU_ITEM, POPOVER } from '../ui/classes'
+import { MENU_ITEM, MENU_ITEM_DANGER, POPOVER } from '../ui/classes'
 
-// A destructive row: its own string, never MENU_ITEM plus a red text class.
-const DANGER_ITEM =
-  'flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-status-danger-fg ' +
-  'transition-colors duration-fast hover:bg-status-danger-bg'
-
+/** A menu's row: the workspace's and the map's menus take the same. */
 export interface MenuAction {
   key: string
   label: string
-  /** Tailwind color class for the icon + label. */
+  /** A destructive row reads `MENU_ITEM_DANGER`. */
   tone?: 'default' | 'danger'
   icon: React.ReactNode
   onClick: () => void
@@ -73,7 +69,7 @@ export default function FileContextMenu({ x, y, actions, onClose }: Props) {
             a.onClick()
             onClose()
           }}
-          className={a.tone === 'danger' ? DANGER_ITEM : MENU_ITEM}
+          className={a.tone === 'danger' ? MENU_ITEM_DANGER : MENU_ITEM}
         >
           {a.icon}
           <span>{a.label}</span>

@@ -159,7 +159,7 @@ async def test_capture_records_wake_turn_to_chat(temp_db):
 
 @pytest.mark.asyncio
 async def test_capture_never_displaces_an_active_pump(temp_db):
-    from core.events.stream_pump import _active_pumps
+    from core.events.stream_pump import _active_pumps, _chat_streaming_state
     from storage import database as task_store
     sid = "s-wake-cap-2"
     cid = "chat-wake-cap-2"
@@ -180,15 +180,17 @@ async def test_capture_never_displaces_an_active_pump(temp_db):
         assert "BG_MARKER_DONE" in json.dumps(task_store.get_chat_messages(cid))
     finally:
         _active_pumps.pop(cid, None)
+        # A pump that is not the chat's active one leaves its streaming state behind.
+        _chat_streaming_state.pop(cid, None)
 
 
 @pytest.mark.asyncio
 async def test_capture_bills_the_drivers_kind(temp_db, monkeypatch):
-    """The wake pump's ``source_type`` is the SESSION's kind, never the row's
-    (core-seams phase 4): the scheduler's own session on a task row says
-    ``task``; a dashboard session on the same row says ``chat`` (and flips
-    the finished run around the turn as before); a session nobody classified
-    says ``chat`` unless the row is externally driven."""
+    """The wake pump's ``source_type`` is the SESSION's kind, never the
+    row's: the scheduler's own session on a task row says ``task``; a
+    dashboard session on the same row says ``chat`` (and flips the finished
+    run around the turn as before); a session nobody classified says ``chat``
+    unless the row is externally driven."""
     from core.events import stream_pump
     from core.session import session_state
     from storage import database as task_store
@@ -203,9 +205,16 @@ async def test_capture_bills_the_drivers_kind(temp_db, monkeypatch):
     cases = (("s-wake-t", "task-run-w1", "task", "task"),
              ("s-wake-d", "task-run-w2", "dashboard", "chat"),
              ("s-wake-u", "task-run-w3", "", "chat"),
-             ("s-wake-p", "phone-w4", "", "phone"))
+             ("s-wake-p", "phone-w4", "", "phone"),
+             ("s-wake-h", "phone-mine-w5", "", "phone"),
+             ("s-wake-a", "phone-mine-w6", "", "chat"))
+    # A conversation, a person's chat while a call holds it, and the same
+    # chat after its call, which is theirs.
+    from services.phone import call_chats
+    monkeypatch.setitem(call_chats._held, "phone-mine-w5", "sid-call")
+    owners = {"phone-w4": "phone", "phone-mine-w5": "user-1", "phone-mine-w6": "user-1"}
     for sid, cid, client_type, _expected in cases:
-        task_store.create_chat(cid, "task::test-agent", "test-agent", "auto",
+        task_store.create_chat(cid, owners.get(cid, "task::test-agent"), "test-agent", "auto",
                                model="claude-sonnet-5", execution_path="claude-code-cli",
                                source_type="phone" if cid.startswith("phone-") else "task")
         task_store.update_chat(cid, session_id=sid)
@@ -337,18 +346,18 @@ def test_work_that_ended_during_the_turn_arms_no_monitor(monkeypatch, wakes):
 
 
 def test_a_background_agent_that_ended_during_the_turn_counts_a_foreground_one_not():
-    from core.session.background_frames import ended_during_turn, read_after_turn
+    from core.session.background_frames import ended_during_turn
     sid = "s-ended-agent"
     reg = get_subagent_registry(sid)
     reg.register_spawn("a-fg", "toolu_fg", label="fg", background=False)
     reg.mark_done("a-fg")
-    assert not ended_during_turn(sid) and not read_after_turn(sid)
+    assert not ended_during_turn(sid)
     reg.register_spawn("a-bg", "toolu_bg", label="bg", background=True)
-    assert read_after_turn(sid) and not ended_during_turn(sid)
+    assert not ended_during_turn(sid)
     reg.mark_done("a-bg")
-    assert ended_during_turn(sid) and read_after_turn(sid)
+    assert ended_during_turn(sid)
     reg.reset()
-    assert not ended_during_turn(sid) and not read_after_turn(sid)
+    assert not ended_during_turn(sid)
 
 
 @pytest.mark.asyncio
@@ -411,3 +420,83 @@ async def test_a_review_being_recorded_covers_the_work(monkeypatch):
     monkeypatch.setitem(wake_capture._capturing, sid, object())
     assert await _wake_grace_covers(layer, sid) is True
     assert layer.drains == 0
+
+
+def test_a_send_and_a_stop_meet_a_wake_whose_owner_is_still_read(temp_db, monkeypatch):
+    """Nothing is awaited between the chat's lookup and the turn's guard: from
+    its first step the wake is the chat's running turn, and whose usage it is
+    is read inside it, before a frame that costs."""
+    import asyncio
+    import contextlib
+    import threading
+
+    import ws.dashboard  # noqa: F401  (resolves the dashboard↔dashboard_chat cycle)
+    from core.events import pump_rows, stream_pump
+    from core.session import session_state
+    from storage import database as task_store
+    from storage.pg import get_conn
+    from tests.fixtures.ws_dashboard_harness import (
+        FakeExecutionLayer,
+        dashboard_connection,
+        drain_startup,
+        make_test_agent,
+        run_ws_scenario,
+        session_cookie,
+        set_username,
+        stub_dashboard_seams,
+        warm_new_chat,
+    )
+    reading, go_on = threading.Event(), threading.Event()
+
+    def held(*_a):
+        reading.set()
+        assert go_on.wait(10)
+        return "user"
+    monkeypatch.setattr(pump_rows, "usage_scope", held)
+    guarded: list[str] = []
+
+    @contextlib.contextmanager
+    def guard():
+        guarded.append("in")
+        yield
+        guarded.append("out")
+
+    layer = FakeExecutionLayer()
+    stub_dashboard_seams(monkeypatch, layer)
+    slug = make_test_agent()
+    set_username("user-admin", "admin")
+
+    async def frame_of(ws, kind: str) -> dict:
+        while True:
+            frame = await ws.next_frame(5)
+            if frame.get("type") == kind:
+                return frame
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, sid = await warm_new_chat(ws, layer, slug)
+            await asyncio.to_thread(task_store.update_chat, chat_id, session_id=sid)
+            session_state._sessions.setdefault(sid, {})["client_type"] = "dashboard"
+            bracket = _wake_bracket(_frames("bash"))
+            wake = asyncio.create_task(wake_capture.capture_wake_turn(
+                sid, bracket[0], _scripted_reader(bracket[1:]), source="test", turn_guard=guard))
+            await asyncio.sleep(0)   # one step of it, and no more
+            pump = stream_pump._active_pumps[chat_id]
+            assert pump.session_id == sid and pump.records_engine_turn
+            assert guarded == ["in"] and wake_capture.recently_captured(sid)
+            try:
+                assert await asyncio.to_thread(reading.wait, 5)
+                ws.client_send({"type": "chat", "text": "meanwhile", "chat_id": chat_id, "queue_id": "q-1"})
+                assert (await frame_of(ws, "queued"))["queue_id"] == "q-1"
+                assert stream_pump._active_pumps[chat_id] is pump and layer.messages == []
+                ws.client_send({"type": "abort"})
+                await frame_of(ws, "aborted")
+            finally:
+                go_on.set()
+            await asyncio.wait_for(wake, timeout=10)
+            assert guarded == ["in", "out"] and layer.messages == []
+            with get_conn() as conn:
+                assert conn.execute("SELECT count(*) AS n FROM usage_records WHERE source_id=%s",
+                                    (chat_id,)).fetchone()["n"] == 0
+    run_ws_scenario(scenario)

@@ -6,13 +6,12 @@ Pins the resolution `resolve_machine_sync_identity` must produce:
   * user-paired machine   → the owner's username + the owner's PER-AGENT
     role — for EVERYONE, platform admins included.
 
-The last rule is regression coverage for the prompt-deletion incident: a
-platform admin who was per-agent VIEWER used to get target_role="admin" on
-their personal machine, granting config/ push + write-back — so a satellite
-that lost its copy delete-attributed the agent's prompt at sync time.
-`_machine_sync_role` (the session-start path's equivalent) is pinned here
-too: same pairing-derived authority, session role only on admin-shared
-machines.
+The last rule keeps the agent's prompt: a platform admin who was per-agent
+VIEWER used to get target_role="admin" on their personal machine, granting
+config/ push + write-back — so a satellite that lost its copy
+delete-attributed the agent's prompt at sync time. `_machine_sync_role`
+(the session-start path's equivalent) is pinned here too: same
+pairing-derived authority, session role only on admin-shared machines.
 """
 
 import asyncio
@@ -46,9 +45,16 @@ def _no_jitter_and_a_clean_walk_map(monkeypatch):
     rws._idle_sync_inflight.clear()
 
 
+def _cm():
+    """A connection manager whose machines have measured their clocks."""
+    cm = MagicMock()
+    cm.clock_known = AsyncMock(return_value=True)
+    return cm
+
+
 def _layer_with_capture():
     """A layer whose _initial_workspace_sync just records (agent, username, role)."""
-    layer = RemoteExecutionLayer(MagicMock())
+    layer = RemoteExecutionLayer(_cm())
     calls = []
 
     async def _fake_sync(machine_id, agent_slug, *, target_username=None,
@@ -94,8 +100,8 @@ async def test_admin_paired_resolves_admin_shared():
 async def test_platform_admin_owner_user_paired_uses_per_agent_role():
     # A platform admin's OWN (user-paired) machine: scoped to them by username,
     # with their PER-AGENT role — the platform role never inflates machine-scope
-    # sync authority (the prompt-deletion incident: role "admin" here granted a
-    # per-agent VIEWER's machine config/ write-back).
+    # sync authority (role "admin" here would grant a per-agent VIEWER's machine
+    # config/ write-back).
     layer, calls = _layer_with_capture()
     with patch("storage.remote_store.get_remote_machine",
                return_value={"registered_by": "sub-admin", "pairing_scope": "user"}), \
@@ -176,7 +182,7 @@ def _identity(layer):
 
 @pytest.mark.asyncio
 async def test_reconnect_walks_wait_behind_the_gate(monkeypatch):
-    layer = RemoteExecutionLayer(MagicMock())
+    layer = RemoteExecutionLayer(_cm())
     _identity(layer)
     state = {"active": 0, "max": 0, "n": 0}
 
@@ -387,7 +393,7 @@ async def test_a_walk_after_the_window_and_one_after_a_cut_pass_run_at_once(monk
 
 @pytest.mark.asyncio
 async def test_a_kick_during_a_pass_reruns_after_the_window(monkeypatch):
-    layer = RemoteExecutionLayer(MagicMock())
+    layer = RemoteExecutionLayer(_cm())
     _identity(layer)
     monkeypatch.setattr(rws, "_RECONNECT_DEBOUNCE_S", 0.3)
     release = asyncio.Event()

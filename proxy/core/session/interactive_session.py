@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import logging
 import time
 from collections import deque
@@ -36,10 +35,10 @@ from typing import TYPE_CHECKING, cast
 
 import psycopg
 
+from auth import roles
 from core import placement
-from core.background import spawn
-from core.drain import PLATFORM_STOPPING
-from core.session import session_kind
+from core.background import CANCEL, FINISH, spawn
+from core.session import session_closing, session_kind
 from core.session.interactive_common import (  # noqa: F401
     _BREADCRUMB_MIN_CHARS,
     _COLD_RETRY_MAX,
@@ -48,9 +47,7 @@ from core.session.interactive_common import (  # noqa: F401
     _DIALOG_KEYS_RE,
     _INJECT_BACKSTOP_S,
     _INJECT_QUIET_S,
-    _MIDTURN_TAIL_S,
     _POST_OUTPUT_TAIL_S,
-    _RESUME_TAIL_S,
     _SATELLITE_INJECT_TIMEOUT_S,
     _SESSION_TOKEN_LIFE_S,
     _SUBMIT_ENTER_DELAY_S,
@@ -84,13 +81,11 @@ from core.session.interactive_output import (  # noqa: F401
     InteractiveOutputMixin,
 )
 from core.session.interactive_queue import (  # noqa: F401
+    DASHBOARD_SOURCE,
     InteractiveQueueMixin,
 )
 from core.session.interactive_registry import (  # noqa: F401
-    _reaper_loop,
     _sessions,
-    close_all,
-    close_for_chat,
     close_session,
     find_live_for_chat,
     get,
@@ -100,8 +95,10 @@ from core.session.interactive_registry import (  # noqa: F401
     note_background_report,
     reap_idle,
     reap_spare_reason,
-    start_idle_reaper,
+    restore_background_report,
     tail_live_sessions,
+    terminal_refuses,
+    terminals_to_ask,
 )
 from core.session.interactive_turn import (  # noqa: F401
     InteractiveTurnMixin,
@@ -118,6 +115,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("otodock.interactive")
 _lock: asyncio.Lock | None = None
+#: The closes the platform makes over a terminal's background work (its idle
+#: ceiling, room for another, a move over work past its ceiling, a machine
+#: that no longer runs its agent for the person's role): the chat gets one
+#: line. A person's own close does not.
+_CLOSES_OVER_WORK = frozenset({"idle", "evicted_for_capacity", "moved", "every_role_off"})
 
 
 def _get_lock() -> asyncio.Lock:
@@ -154,6 +156,26 @@ class InteractiveSession(InteractiveInputMixin):
     _dropped_turn_looks = 0
     # Monotonic stamp of the latest cold Enter (see _check_cold_flush).
     _cold_flush_enter_at = 0.0
+    # What the terminal's machine must have been heard from after before the
+    # watch judges: the time the line was due, counted from the last Enter or
+    # the terminal's return (see _arm_cold_flush_watch). It is asked then.
+    _cold_flush_heard_after = 0.0
+    _cold_flush_ask: asyncio.TimerHandle | None = None
+    # The watch's last look found the machine silent since that time.
+    _cold_flush_silent = False
+    # The watch's last look waited for the machine (see _close_held).
+    _cold_flush_stood_down = False
+    # A Stop kept for the open turn while the machine was away ("owed" or
+    # "unproven", see interactive_input.escape_back); the return's look (its
+    # own timer and looks, ``_returning`` until it passes); and when the
+    # machine's lines of this terminal last came.
+    _escape_kept = ""
+    _returning = False
+    _return_watch: asyncio.TimerHandle | None = None
+    _escape_back_at = 0.0
+    _escape_looked_at = 0.0
+    _escape_line_looks = 0
+    _lines_at = 0.0
     # The hook-driven park already pinged the open dialog (see
     # park_on_native_dialog) — the transcript fold must not ping it again.
     _native_park_pinged = False
@@ -165,10 +187,17 @@ class InteractiveSession(InteractiveInputMixin):
     _question_parked = False
     _composer_dirty = False
     _composer_dirty_at = 0.0
+    # The note of the terminal's ask for which a key was typed (``_answers_its_question``).
+    _answer_key_for = 0.0
+    # The mark a picker's moves during that note covered, and the stamp of
+    # their own mark (``_mark_draft``).
+    _mark_under_moves: tuple[bool, float] = (False, 0.0)
+    _moves_marked_at: float | None = None
     _park_seq = 0
     _dirty_at_park: tuple[bool, float] = (False, 0.0)
     _submit_park_seq = 0
     _held_enter_at: float | None = None
+    _held_enter_watch: asyncio.TimerHandle | None = None
     # No turn-end waiters on a partial instance (the turn-complete funnel
     # reads it); __init__ gives every real session its own list.
     _turn_end_waiters: list[TurnCompleteCb] | tuple[()] = ()
@@ -177,6 +206,8 @@ class InteractiveSession(InteractiveInputMixin):
     # (``quiet_seconds``).
     _last_activity = 0.0
     _last_io_at = 0.0
+    # The close let go of the id (``_let_go``), whole or cut.
+    _let_gone = False
 
     def __init__(
         self,
@@ -187,7 +218,7 @@ class InteractiveSession(InteractiveInputMixin):
         user_sub: str = "",
         role: str = "",
         username: str = "",
-        target: str = placement.LOCAL,
+        target: str,
         remote_os: str = "",
         rows: int = DEFAULT_ROWS,
         cols: int = DEFAULT_COLS,
@@ -205,9 +236,9 @@ class InteractiveSession(InteractiveInputMixin):
         self.role = role
         self.username = username
         self.target = target
-        # The remote satellite's OS ("windows"/"linux"/"darwin") from its reported
-        # capabilities, or "" for local — scopes the Windows-ConPTY cold-submit
-        # backstop (see _fire_submit). Set by register_remote.
+        # The machine's OS ("windows"/"linux"/"darwin") from its reported
+        # capabilities, "" when unreported: scopes the Windows-ConPTY
+        # cold-submit backstop (see _fire_submit). Set by register_remote.
         self.remote_os = remote_os
         self.rows = rows
         self.cols = cols
@@ -361,6 +392,9 @@ class InteractiveSession(InteractiveInputMixin):
         self._drainer: asyncio.Task | None = None
         self._closing = False
         self._closed = False
+        # The platform's stop gives this terminal's queue back
+        # (``give_back_at_stop``): it takes nothing more.
+        self._giving_back = False
 
         # Readiness gate (see module docs): input written before the TUI is ready
         # is buffered here and flushed by _mark_ready.
@@ -413,32 +447,27 @@ class InteractiveSession(InteractiveInputMixin):
         # flush; prepended (as a bracketed paste) to the first submission so the
         # fresh CLI continues with context. Cleared once consumed.
         self._pending_seed_digest = ""
+        # The person who sent a line into this terminal since the platform
+        # last typed a wake into it ("" for none): a chat lane its turn
+        # delegates is attended only by them (``api/tasks/delegation``).
+        self.typed_by = ""
+        # The life of the id its start registered (``session_closing.new_life``),
+        # and that registration's mode and token's mint: what a terminal it
+        # replaces kept is set anew from them.
+        self.life: object | None = None
+        self.permission_mode = ""
+        self.token_minted_at = 0
         # Post-turn transcript tail (debounced on output quiet — see _POST_OUTPUT_TAIL_S).
         self._tail_handle: asyncio.TimerHandle | None = None
         # Submit-triggered tails (dedicated handles): the post-output debounce
         # above is STARVED during generation (the TUI spinner redraws
         # continuously), so without these a prompt submitted in the terminal
         # never opens the turn — no sidebar dot / stop button — until the
-        # turn ends. Remote sessions don't need them (the satellite forwards
-        # transcript lines on its own cadence) but tolerate them (no-op tail).
+        # turn ends. Every terminal keeps them: its machine forwards the
+        # transcript's lines on its own cadence, and a compute machine's
+        # transcript is also read from the shared folder (a tail that finds
+        # no new line does nothing).
         self._submit_tail_handles: list = []
-        # Resume-check tail (LOCAL sessions): PTY output while the turn is
-        # CLOSED means the CLI may have resumed on its own (a bg subagent
-        # finished and re-invoked the main loop — no prompt, so no submit
-        # tail) or a viewer is answering a question in the TUI. The starved
-        # debounce above would only read the transcript after the resumed
-        # stint ENDS, so the whole stint would run invisibly closed (no live
-        # dot, dashboard Stop gated off). One short-fuse tail at a time,
-        # re-armed by further output only while the turn is still closed.
-        # Remote sessions don't need it (forwarded lines flow on the
-        # satellite's cadence regardless of turn state).
-        self._resume_tail_handle: asyncio.TimerHandle | None = None
-        # Mid-turn periodic tail (local only): armed on the turn-open
-        # transition, re-arms itself each _MIDTURN_TAIL_S while the turn stays
-        # open, cancelled on close. The task ref lets a beat be skipped while
-        # the previous tail is still off-thread (slow disk / huge batch).
-        self._midturn_tail_handle: asyncio.TimerHandle | None = None
-        self._midturn_tail_task: asyncio.Task | None = None
         # Server-prompt queue (delegate results …): injected at CLI quiescence,
         # FIFO, ONE item per turn. Items are dicts carrying full re-delivery
         # context (text/source/chat_id/agent/user_sub/role/hops + the ladder's
@@ -641,7 +670,8 @@ class InteractiveSession(InteractiveInputMixin):
     # -- drainer (permission queue → viewer) ---------------------------------
     def _start_drainer(self) -> None:
         if self._drainer is None:
-            self._drainer = self._loop.create_task(self._drain_loop())
+            self._drainer = spawn(self._drain_loop(), name=f"drainer-{self.session_id[:8]}",
+                                  owner="interactive-drainer", at_stop=CANCEL)
 
     async def _drain_loop(self) -> None:
         # Late import: session_state pulls in core deps; keep module load light.
@@ -711,45 +741,94 @@ class InteractiveSession(InteractiveInputMixin):
         # as a headless chat does (``close`` writes the card).
         self.ended_for_memory = getattr(self.pty, "exit_reason", "") == "memory"
         spawn(self.close(reason="exited", _signal_child=False),
-              name="close", owner="interactive_session")
+              name="close", owner="interactive_session", at_stop=FINISH)
 
-    async def close(self, *, reason: str = "closed", _signal_child: bool = True) -> None:
+    async def close(self, *, reason: str = "closed", _signal_child: bool = True, replaced: bool = False) -> None:
         """Tear down: stop the drainer, kill the PTY, release the slot, purge
         per-session security/permission state, and drop from the registry.
-        Idempotent."""
+        Idempotent. The id is held to the last step that clears by it, so a
+        start of it waits, and each of those steps is this session's alone
+        (``session_closing``). ``replaced``: the registration that takes its
+        place closes it, inside its own start."""
         if self._closing or self._closed:
             return
         self._closing = True
+        with session_closing.closing(self.session_id):
+            try:
+                placed = await self._close_held(reason, _signal_child)
+            except BaseException:
+                # Its caller cut it: the id is let go as its own end lets it go.
+                self._let_go()
+                raise
+        await self._close_told(reason)
+        # The context's removal is on disk before the close returns (a
+        # terminal on a machine is taken back after a restart by its context).
+        # Not for a registration's: it runs under the registry's lock, and the
+        # same id registers again at once.
+        if placed and not replaced:
+            from core.session.session_state import security_index_written
+            await security_index_written()
 
+    async def _close_held(self, reason: str, _signal_child: bool) -> bool:
+        """``close`` while the id is held: the process, the last rows, and
+        what is kept by the id. True when its context named a machine."""
         for h in (self._settle_handle, self._ready_max_handle, self._tail_handle,
-                  self._inject_backstop_handle, self._resume_tail_handle,
-                  self._midturn_tail_handle, self._title_timer, self._tools_recheck,
-                  self._dropped_turn_check):
+                  self._inject_backstop_handle, self._title_timer, self._tools_recheck,
+                  self._dropped_turn_check, self._held_enter_watch):
             if h is not None:
                 h.cancel()
+        self._held_enter_watch = None
         self._settle_handle = self._ready_max_handle = self._tail_handle = None
-        self._inject_backstop_handle = self._resume_tail_handle = None
-        self._midturn_tail_handle = None
+        self._inject_backstop_handle = None
         self._title_timer = None
         for _h in self._submit_tail_handles:
             with contextlib.suppress(Exception):
                 _h.cancel()
         self._submit_tail_handles = []
         self._cancel_deferred_submit()
+        deleted = reason == "chat_deleted"
+        if self._escape_kept and self._turn_open:
+            # A Stop its machine never got: the turn ends as stopped, and
+            # nothing continues it (the report leaves it out of the lost).
+            from core.events import turn_ending
+            self._set_turn_open(False)
+            self.end_waiters_with(turn_ending.TurnEnding(turn_ending.STOPPED))
+        self._forget_escape()
+        # The return's look ends with the terminal: its items are handed
+        # back below, never typed after the close.
+        if self._return_watch is not None:
+            self._return_watch.cancel()
+            self._return_watch = None
+        self._returning = False
+        # A first prompt the watch stood down for and nothing confirmed (no
+        # line, no hook of the turn): the chat's one trace of it, since a
+        # terminal's rows come from its transcript. A deleted chat has nobody
+        # to read it.
+        if (self._cold_flush_stood_down and self._cold_flush_pending and not self._turn_open and not deleted
+                and not self._cold_flush_confirmed_by_hooks()):
+            self._persist_undelivered_input(self._cold_flush_pending)
         self._clear_cold_flush()
 
         if self._drainer is not None:
             self._drainer.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            # A caller may close from a cancel it caught (a run's handler): only
+            # a cancel that came during the wait is this close's own.
+            me = asyncio.current_task()
+            cancels = me.cancelling() if me is not None else 0
+            try:
                 await self._drainer
+            except asyncio.CancelledError:
+                # The drainer's own end, unless this close was cancelled too.
+                if me is not None and me.cancelling() > cancels:
+                    raise
+            except Exception:  # noqa: BLE001  # the drainer's failure ends with it
+                logger.debug("terminal %s: its drainer failed at the close", self.session_id[:8], exc_info=True)
             self._drainer = None
 
         if self.pty is not None and not self.pty.closed:
             self.pty.close(signal_child=_signal_child)
 
-        from core import concurrency
         tailer = self._tailer()
-        deleted = reason == "chat_deleted"
         # Persist the conversation to chat_messages from the transcript/rollout JSONL
         # BEFORE clearing state. The native TUI does not reliably fire the Stop hook,
         # so this discover-and-tail on close is the robust persistence path — without
@@ -762,12 +841,15 @@ class InteractiveSession(InteractiveInputMixin):
             )
             # Backstop: a turn that ended exactly as the session closes (idle
             # reap / toggle-off) still fires the task completion (fire-once).
-            # A chat being deleted has no audience for it.
-            if _r.get("turn_complete") and not deleted:
+            # A chat being deleted has no audience for it. The tail reads by
+            # the id: beside a later session of it, the end may be that one's.
+            if _r.get("turn_complete") and not deleted and session_closing.alone(self.session_id, self):
                 self._maybe_fire_turn_complete(
                     _r.get("last_message", "") or "", _r.get("persisted", 0),
                     reopened=leaves_turn_open(_r.get("last_signal")),
                 )
+            # The paid calls its last lines answered, counted as every tail's.
+            self._count_paid_calls(_r.get("paid_answers") or [])
         except Exception:
             logger.exception(
                 "interactive %s: final transcript tail failed", self.session_id[:8]
@@ -784,51 +866,64 @@ class InteractiveSession(InteractiveInputMixin):
                 drop_sent_prompts(self.chat_id, owner=self.session_id)
 
         # Release concurrency + permission/security/broker state + tailer cursor.
-        from core.session.session_state import (
-            cleanup_session_permission_state,
-            resolve_session_permissions,
-        )
-        resolve_session_permissions(self.session_id, approved=False)
-        concurrency.release_chat_slot(self.session_id)
-        # Release the subscription seat acquired at config build. The engine
-        # layers' close_session() only runs for pump/daemon sessions — an
-        # interactive PTY is torn down here (idle reap, toggle-off, task end,
-        # shutdown) — so without this active_sessions drifts up until restart.
-        # Safe to call unconditionally: release pops the binding (idempotent,
-        # no-op when the session never bound one). The home a terminal on a
-        # compute machine ran from goes first, while the binding names it.
+        from core.session import session_state
+        sid = self.session_id
+        ctx = session_state.get_session_security(sid)
+        if session_closing.alone(sid, self):
+            session_state.resolve_session_permissions(sid, approved=False)
+        # The slot and the subscription seat acquired at config build go below.
+        # The engine layers' close_session() only runs for pump/daemon sessions
+        # — an interactive PTY is torn down here (idle reap, toggle-off, task
+        # end, shutdown) — so without this active_sessions drifts up until
+        # restart. The home a terminal on a compute machine ran from goes first,
+        # while the binding names it.
         from core import file_commit
         from core.sandbox.session_config_dir import close_session_home
-        await file_commit.run_in("session-homes", close_session_home, self.session_id)
+        await file_commit.run_in("session-homes", close_session_home, self.session_id, self)
         # Drop from the registry before the seat goes: a wake its release
         # replays must find no live terminal here, or it is stored again
         # with nothing left to fire it. No lock needed — the get/pop pair is
         # atomic under single-threaded asyncio, and close() runs while a
         # registration holds the registry lock during a supersede (taking it
         # here would deadlock).
-        if _sessions.get(self.session_id) is self:
-            _sessions.pop(self.session_id, None)
-            from core.session.session_state import mark_closing
-            mark_closing(self.session_id)
-        from services.engines.subscription_pool import release_subscription
-        release_subscription(self.session_id)
-        placed = cleanup_session_permission_state(self.session_id)
-        tailer.forget(self.session_id)
-        # A Codex terminal's own profile and text (a no-op for any other),
-        # and the stand-ins a first message was waiting for.
-        from core.layers.codex import session_text
-        from services.mcp import tool_listing
-        session_text.forget(self.session_id)
-        tool_listing.drop_listed(self.session_id)
+        placed = self._let_go(ctx)
+        if session_closing.free(sid, self):
+            tailer.forget(sid)
+            # A Codex terminal's own profile and text (a no-op for any other),
+            # and the stand-ins a first message was waiting for.
+            from core.layers.codex import session_text
+            from services.mcp import tool_listing
+            session_text.forget(sid)
+            tool_listing.drop_listed(sid)
+        await session_closing.end_strangers(sid, self)
+        return placed
 
+    def _let_go(self, ctx=None) -> bool:
+        """The registry, the seat, the slot and what is kept by the id, once:
+        a close's last steps, or what a close that was cut leaves undone.
+        True when the context named a machine."""
+        if self._let_gone:
+            return False
+        self._let_gone = True
+        from core.session import session_state
+        sid = self.session_id
+        ctx = ctx if ctx is not None else session_state.get_session_security(sid)
+        if _sessions.get(sid) is self:
+            _sessions.pop(sid, None)
+            session_state.mark_closing(sid)
+        session_closing.release_held(sid, self)
+        return session_state.forget_parts(sid, self, ctx)
+
+    async def _close_told(self, reason: str) -> None:
+        """``close`` after its last step by the id: the chat, the viewers and
+        whoever queued here hear it."""
+        deleted = reason == "chat_deleted"
         # A session dying mid-turn can never emit its end_turn signal — clear
         # the sidebar dot (and stamp the partial response) via the transition
         # broadcast. No-op when the turn already closed. A chat being deleted
         # gets no ready frame and no unread stamp: its row goes next, and the
         # frame would leave a finished row for an id no list carries.
-        if deleted or reason == PLATFORM_STOPPING:
-            # (the platform's stop: the turn's open-turn row stays for the
-            # boot, and nobody is told the turn ended)
+        if deleted:
             self._turn_open = False
         else:
             self._set_turn_open(False)
@@ -838,6 +933,14 @@ class InteractiveSession(InteractiveInputMixin):
             if self.chat_id and input_queue.peek(self.chat_id):
                 input_queue.clear_waiting(self.chat_id, input_queue.WAITING_TERMINAL)
                 input_queue.arm(self.chat_id)
+            if self.chat_id and self._background_reported and reason in _CLOSES_OVER_WORK:
+                # The platform closed it over the agent's background work,
+                # which may have ended with it: the chat says so once. The
+                # report can be stale, so the line never says it was running.
+                from core.session.interactive_turn import write_card
+                await write_card(self.chat_id, {"type": wire.SYSTEM,
+                                                "subtype": wire.SUBTYPE_TERMINAL_CLOSED_OVER_WORK},
+                                 label="closed_over_work")
 
         self._closed = True
         self._output_listeners.clear()
@@ -850,11 +953,32 @@ class InteractiveSession(InteractiveInputMixin):
         # now (the one-shot's live-PTY guard no longer sees this session).
         # Scheduled as a task: close() can run under the registry lock during a
         # supersede, and re-delivery does layer I/O.
-        if self._prompt_queue:
-            pending = list(self._prompt_queue)
-            self._prompt_queue.clear()
+        pending = list(self._prompt_queue)
+        self._prompt_queue.clear()
+        typing = (self._satellite_inject or {}).get("item")
+        if typing is not None and any(item is typing for item in pending):
+            # The machine may have typed it into the terminal already: handed
+            # back it would run twice, so it goes as a cancelled one does.
+            pending = [item for item in pending if item is not typing]
+            logger.info("interactive %s: the prompt its machine was typing [%s] is not handed back",
+                        self.session_id[:8], typing.get("source", "?"))
+        # A person's message held here (behind a parked question or a kept
+        # Stop) is not sent by itself once its terminal is gone: the chat
+        # keeps its text, a deleted chat nothing.
+        held = [item for item in pending if item.get("source") == DASHBOARD_SOURCE and item.get("raw")]
+        if held:
+            pending = [item for item in pending if not any(item is h for h in held)]
+            if not deleted:
+                for item in held:
+                    self._persist_undelivered_input(item["raw"], whole=True)
+        if pending:
             spawn(_redeliver_pending(self, pending),
-                  name="redeliver_pending", owner="interactive_session")
+                  name="redeliver_pending", owner="interactive_session", at_stop=FINISH)
+        else:
+            # A wake this terminal held back may run now (by the chat, the
+            # terminal's id may not be the row's).
+            from core.events.stream_pump import replay_noted_wakes
+            replay_noted_wakes(self.chat_id)
 
         for notify in ([self.on_close] if self.on_close is not None else []) + closers:
             try:
@@ -863,13 +987,6 @@ class InteractiveSession(InteractiveInputMixin):
                     await res
             except Exception:
                 logger.exception("interactive %s: on_close failed", self.session_id[:8])
-        # The context's removal is on disk before the close returns (a
-        # terminal on a machine is taken back after a restart by its context).
-        # Not for a supersede: it runs under the registry's lock, and the
-        # same id registers again at once.
-        if placed and reason != "superseded":
-            from core.session.session_state import security_index_written
-            await security_index_written()
 
 
 async def _note_memory_end(chat_id: str) -> None:
@@ -890,7 +1007,9 @@ async def _redeliver_pending(sess: InteractiveSession, items: list[dict]) -> Non
     persistent/one-shot rungs the item carried from its original delivery.
     ``hops`` caps the close→handback→close loop."""
     from core.session.session_delivery import deliver_prompt
+    from services.scheduler import delivery
 
+    judged_chats: set[str] = set()
     for item in items:
         hops = int(item.get("hops", 0))
         if hops >= 2:
@@ -900,16 +1019,22 @@ async def _redeliver_pending(sess: InteractiveSession, items: list[dict]) -> Non
             )
             continue
         try:
+            from core.session import chat_rebuild
+            # On a judged chat the turn running now may act for someone else,
+            # and a capped item's turn may run above its cap: a handed-back
+            # prompt never joins it, and is kept instead.
+            judged = await asyncio.to_thread(chat_rebuild.judged_chat, item.get("chat_id", ""))
+            capped = bool(_item_cap(item))
             outcome = await deliver_prompt(
                 item.get("chat_id", ""), item["text"],
                 source=item.get("source", "unknown"),
                 session_id=sess.session_id,
                 agent=item.get("agent", ""),
                 user_sub=item.get("user_sub"),
-                role=item.get("role", "manager"),
+                role=item.get("role") or roles.VIEWER,  # every item names its role
                 persistent_fn=item.get("persistent_fn"),
                 oneshot_fn=item.get("oneshot_fn"),
-                allow_pty=False, allow_ws=False,
+                allow_pty=False, allow_ws=False, allow_live_turn=not (judged or capped),
                 hops=hops + 1,
             )
             on_outcome = item.get("on_outcome")
@@ -917,6 +1042,16 @@ async def _redeliver_pending(sess: InteractiveSession, items: list[dict]) -> Non
                 res = on_outcome(outcome)
                 if asyncio.iscoroutine(res):
                     await res
+            record = item.get("record")
+            if outcome.path == "none" and on_outcome is None and isinstance(record, dict):
+                # A stored wake the terminal took but never typed goes back as
+                # it was stored, for its own person.
+                await delivery._store_undelivered_wakes(
+                    item.get("chat_id", ""), [record.get("prompt") or ""],
+                    person=record.get("person") or "", role=record.get("role") or "",
+                    by=record.get("by") or "", cap=record.get("cap") or "", records=[record])
+            if judged:
+                judged_chats.add(item.get("chat_id", ""))
             logger.info(
                 "interactive %s: handed back server prompt [%s] → %s",
                 sess.session_id[:8], item.get("source", "?"), outcome.path,
@@ -925,6 +1060,20 @@ async def _redeliver_pending(sess: InteractiveSession, items: list[dict]) -> Non
             logger.exception(
                 "interactive %s: server-prompt handback failed", sess.session_id[:8]
             )
+    # What was kept for its person on a judged chat runs once the terminal
+    # that held it is gone, not only at a later turn.
+    from core.events.stream_pump import replay_noted_wakes
+    for chat_id in judged_chats or {sess.chat_id}:
+        replay_noted_wakes(chat_id)
+
+
+def _item_cap(item: dict) -> str:
+    """The role a queued item keeps (``auth/providers.work_cap``): its own
+    ``cap``, its stored record's or its one-shot's, "" for none."""
+    record = item.get("record")
+    oneshot = getattr(item.get("oneshot_fn"), "keywords", None) or {}
+    return (item.get("cap") or (record.get("cap") if isinstance(record, dict) else "")
+            or oneshot.get("cap") or "")
 
 
 def settings_card_from_perm_item(item: dict) -> dict:
@@ -999,36 +1148,52 @@ async def _register_session(
     session: InteractiveSession,
     *,
     pty_factory,
+    client_type: str = "",
 ) -> InteractiveSession:
     """The registration spine of an interactive session.
 
     Enforces the lease (one live process per ``session_id``), acquires a chat
     slot, creates ``session.pty`` via ``pty_factory`` (a machine's
     ``remote_pty.spawn_remote_pty``, or the handle a reconnect adopts), stores
-    the session, and starts the drainer + readiness gate.
+    the session, and starts the drainer + readiness gate. ``client_type`` is
+    the start's kind: a chat's start on a stale build is refused right before
+    the store (``session_state.starts_stale``).
     """
     from core import concurrency
+
+    if placement.is_offline_sentinel(session.target) or not placement.machine_of(session.target):
+        # Every terminal is a machine's: a start with no machine to take it is
+        # refused by its build first, so this is a caller's error. Raised
+        # before the supersede close, the slot and the PTY.
+        raise ValueError(f"interactive {session.session_id[:8]}: a terminal runs on a machine, "
+                         f"not {session.target!r}")
 
     async with _get_lock():
         # Lease: a session_id maps to at most one live process.
         existing = _sessions.get(session.session_id)
         if existing is not None:
             logger.info("interactive %s: superseding existing process", session.session_id[:8])
-            await existing.close(reason="superseded")
+            await existing.close(reason="superseded", replaced=True)
+            # What the start registered was registered over the process that
+            # just ended: from here the id is the new one's alone.
+            from core.session import session_state
+            session_state.renew_life(session.session_id, session.permission_mode, session.token_minted_at)
 
-        # Target-aware: a REMOTE interactive PTY (and any satellite-initiated
-        # native-CLI session) runs on the satellite — it must NOT consume a
-        # local-G slot (acquire short-circuits to True for target != "local";
-        # the satellite enforces its own budget). Local interactive counts as a
-        # local session. A session spawned for a task is already tracked as
+        # The slot on the machine the terminal runs on (its budget is the
+        # machine's). A session spawned for a task is already tracked as
         # "task" by the scheduler's task_slot — the acquire here is then an
         # idempotent no-op (no double-count). The owner is recorded for the
         # per-person count; the cap never refuses here (the person asked for
         # this chat and the funnel already judged it).
-        adm = await concurrency.acquire_chat_slot(
-            session.session_id, target=session.target,
-            user_sub=session.user_sub or None, per_user_cap=False,
-        )
+        if existing is None:
+            adm = await concurrency.acquire_chat_slot(
+                session.session_id, target=session.target,
+                user_sub=session.user_sub or None, per_user_cap=False,
+            )
+        else:
+            # The slot the replaced terminal held, on the box this one runs on.
+            adm = await concurrency.rehome_slot(session.session_id, target=session.target,
+                                                user_sub=session.user_sub or None, per_user_cap=False)
         if not adm:
             raise CapacityError(
                 f"no chat slot for interactive session {session.session_id[:8]} ({adm.reason})"
@@ -1038,8 +1203,10 @@ async def _register_session(
         # CLI starts. Resuming an existing chat interactively reuses the same
         # on-disk transcript/rollout the headless turns already wrote; without
         # this the first tail reads from line 0 and re-persists the whole prior
-        # conversation into chat_messages as duplicates. Local files only — a
-        # remote session resolves nothing here (the satellite does its own seek).
+        # conversation into chat_messages as duplicates. It reads the platform's
+        # folder: a compute machine's Claude Code transcript is there (its
+        # start recorded the folder); a session on its own copy resolves
+        # nothing here (its machine does its own seek).
         try:
             await asyncio.to_thread(
                 session._tailer().seek_past_existing,
@@ -1053,9 +1220,32 @@ async def _register_session(
         try:
             session.pty = await pty_factory(session)
         except Exception:
-            concurrency.release_chat_slot(session.session_id)
+            # The slot is this start's alone: a record of the id beside it (the
+            # chat's headless session) keeps the one it holds.
+            if not any(r is not session for r in session_closing.records(session.session_id)):
+                concurrency.release_chat_slot(session.session_id)
             raise
 
+        if session_closing.headless_holds(session.session_id):
+            # One live record per id: a headless start of the id inserted while
+            # the machine answered for this PTY. The look is the last step
+            # before the write. The slot is the record's.
+            if session.pty is not None and not session.pty.closed:
+                session.pty.close(signal_child=True)
+            from core.session.dead_session import SessionHeld
+            raise SessionHeld(session.session_id)
+        from core.session import session_state
+        if session_state.starts_stale(session.session_id, client_type):
+            # A chat's terminal whose build read a row that changed while the
+            # machine answered: refused here, as the headless start's look
+            # before its insert refuses it.
+            if session.pty is not None and not session.pty.closed:
+                session.pty.close(signal_child=True)
+            if not any(r is not session for r in session_closing.records(session.session_id)):
+                concurrency.release_chat_slot(session.session_id)
+            session_state.refuse_stale(session.session_id, client_type)
+        if session.life is None:
+            session.life = session_closing.life_of(session.session_id)
         _sessions[session.session_id] = session
         session._start_drainer()
         if not session._ready:  # prompt_in_argv sessions start ready — no gate
@@ -1069,22 +1259,12 @@ async def _register_session(
     # Outside the lock — a DB hop must not serialize other spawns.
     if session.chat_id:
         try:
-            from core.config import spender
-            from storage import database as task_store
-            # A lane's wake is never typed into a terminal that serves
-            # another person: it stays stored for one that serves the lane.
-            serves = await asyncio.to_thread(functools.partial(
-                spender.serves_lane, session.chat_id, session.session_id, built_for=session.payer))
-            wakes = await asyncio.to_thread(
-                task_store.claim_pending_delegate_wake, session.chat_id,
-            ) if serves else []
-            for wake in wakes:
-                session.queue_prompt(wake, "delegate_result_replay",
-                                     chat_id=session.chat_id, note=True)
-            if wakes:
+            from services.scheduler import delivery
+            taken = await delivery.hand_stored_wakes_to(session)
+            if taken:
                 logger.info(
                     "interactive %s: queued %d pending delegate wake(s) for "
-                    "replay (chat=%s)", session.session_id[:8], len(wakes),
+                    "replay (chat=%s)", session.session_id[:8], taken,
                     session.chat_id[:8],
                 )
         except Exception:
@@ -1112,6 +1292,10 @@ async def register_remote(
     prompt_in_argv: bool = False,
     tui_theme: str = "dark",
     payer: str | None = None,
+    life: object | None = None,
+    permission_mode: str = "",
+    token_minted_at: int = 0,
+    client_type: str = "",
 ) -> InteractiveSession:
     """Register an interactive session whose PTY runs on a REMOTE satellite.
 
@@ -1121,7 +1305,9 @@ async def register_remote(
     payload the ``-p`` path uses, ``RemoteExecutionLayer._build_start_payload``)
     and spawns it under a PTY. ``target`` is the ``machine_id``. The PROXY-side
     identity (``set_session_security`` etc.) is set by the caller BEFORE this
-    call.
+    call: ``life`` is that registration's, and its mode and token's mint are
+    what a terminal it replaces leaves to be set anew. ``client_type`` is the
+    start's kind (``_register_session``).
     """
     from core.remote import remote_pty
     from core.remote.satellite_connection import get_connection_manager
@@ -1143,6 +1329,7 @@ async def register_remote(
         token_expires_at=_token_expires_at(config_payload.get("env")),
         payer=payer,
     )
+    session.life, session.permission_mode, session.token_minted_at = life, permission_mode, token_minted_at
 
     async def _make_remote_pty(s: InteractiveSession):
         return await remote_pty.spawn_remote_pty(
@@ -1153,7 +1340,7 @@ async def register_remote(
             scrollback_limit=scrollback_limit,
         )
 
-    sess = await _register_session(session, pty_factory=_make_remote_pty)
+    sess = await _register_session(session, pty_factory=_make_remote_pty, client_type=client_type)
     logger.info(
         "interactive %s registered REMOTE (machine=%s chat=%s agent=%s pid=%s)",
         session_id[:8], machine_id[:8], chat_id, agent_name, cast("RemotePtyProcess", sess.pty).pid,
@@ -1186,6 +1373,8 @@ def adopt_remote(
         on_output=sess._fanout_output, on_exit=sess._on_pty_exit,
     )
     session_state.restore_session_state(session_id, mode, token_floor)
+    restore_background_report(sess)
+    sess.life = session_closing.life_of(session_id)
     session_state._record_session_use(session_id, client_type=session_kind.DASHBOARD.name,
                                       agent=agent_name)
     if turn_token:
@@ -1197,7 +1386,7 @@ def adopt_remote(
     # machine's kept sessions are not all back yet (``reported_since_boot``).
     from core.remote import satellite_link
     satellite_link.adoption_begins(machine_id, session_id)
-    spawn(_finish_adoption(sess), name="adopt_remote", owner="interactive_session")
+    spawn(_finish_adoption(sess), name="adopt_remote", owner="interactive_session", at_stop=FINISH)
     logger.info("interactive %s adopted REMOTE (machine=%s chat=%s agent=%s turn=%s)",
                 session_id[:8], machine_id[:8], chat_id[:8], agent_name, "open" if turn_token else "idle")
     return sess
@@ -1215,7 +1404,6 @@ async def _finish_adoption(sess: InteractiveSession) -> None:
     from core import concurrency
     from core.session import session_state
     from core.session.session_manager import _get_remote_layer
-    from storage import database as task_store
     try:
         remote = _get_remote_layer()
         if remote is not None and sess.alive:
@@ -1226,17 +1414,14 @@ async def _finish_adoption(sess: InteractiveSession) -> None:
         if not on_compute:
             await concurrency.acquire_chat_slot(sess.session_id, target=sess.target,
                                                 user_sub=sess.user_sub or None, per_user_cap=False)
-        from core.config import spender
-        serves = await asyncio.to_thread(functools.partial(
-            spender.serves_lane, sess.chat_id, sess.session_id, built_for=sess.payer))
-        wakes = (await asyncio.to_thread(task_store.claim_pending_delegate_wake, sess.chat_id)
-                 if serves else [])
-        for wake in wakes:
-            sess.queue_prompt(wake, "delegate_result_replay", chat_id=sess.chat_id, note=True)
+        from services.scheduler import delivery
+        await delivery.hand_stored_wakes_to(sess)
         if remote is not None:
             await asyncio.to_thread(remote._restore_adopted_credentials, sess.session_id,
                                     sess.target, sess.agent_name, sess.execution_path,
                                     local_file=compute_pl is not None and not compute_pl.own_copy)
+        if _sessions.get(sess.session_id) is not sess:
+            session_closing.release_held(sess.session_id)   # closed inside those hops
     except Exception:
         logger.exception("interactive %s: the adoption's tail failed", sess.session_id[:8])
     finally:

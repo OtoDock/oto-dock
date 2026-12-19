@@ -24,6 +24,7 @@ from core.events.common_events import (
     TEXT,
     THINKING,
     TODO_UPDATE,
+    TOOL_ANSWER,
     TOOL_INPUT,
     TOOL_RESULT,
     TOOL_USE,
@@ -31,8 +32,10 @@ from core.events.common_events import (
     note_mark,
 )
 from core.layers.codex import tool_names
+from core.layers.codex.codex_approvals import platform_line
 from core.layers.codex.events import CodexEvent
 from core.layers.codex.helpers import will_retry
+from core.layers.codex.usage import CodexReports
 from storage.pg import run_db_fast
 
 logger = logging.getLogger("codex-layer")
@@ -59,6 +62,30 @@ def _codex_tool_summary(item_type: str, item: dict) -> str:
         q = item.get("query", "")
         return q if isinstance(q, str) else ""
     return ""
+
+
+def _as_written(item: dict) -> dict:
+    """``item`` with a command shown as the model wrote it: the permission
+    gate hands each line to bash in a wrapper (``platform_line``), and the
+    card, the record and a background command's label show the line."""
+    if item.get("type") == "commandExecution" and isinstance(item.get("command"), str):
+        line = platform_line(item["command"])
+        if line != item["command"]:
+            return {**item, "command": line}
+    return item
+
+
+def mcp_tool_answer(item: dict, tool_id: str) -> dict:
+    """The ``TOOL_ANSWER`` data of a completed ``mcpToolCall`` item, for what
+    it costs: every completed call has one, with its own arguments, a text or
+    none. The main agent's and a sub-agent's alike."""
+    server, tool = item.get("server", ""), item.get("tool", "")
+    output = _completed_tool_output("mcpToolCall", item)
+    text, failed = output if output is not None else ("", bool(item.get("error")))
+    given = item.get("arguments")
+    return {"tool_id": tool_id, "once": True,
+            "name": f"mcp__{server}__{tool}" if server and tool else "mcp_tool",
+            "is_error": failed, "tool_input": {} if given is None else given, "answer": text}
 
 
 def _completed_tool_output(item_type: str, item: dict) -> "tuple[str, bool] | None":
@@ -102,7 +129,12 @@ def _completed_tool_output(item_type: str, item: dict) -> "tuple[str, bool] | No
         if not body and result.get("structuredContent") is not None:
             import json as _json
             body = _json.dumps(result["structuredContent"], indent=1)
-        return (body, item.get("status") == "failed") if body else None
+        # A tool's own refusal comes back as a result with the MCP error flag:
+        # it failed, so it costs nothing.
+        failed = item.get("status") == "failed" or result.get("isError") is True
+        if failed:
+            return body or "(failed)", True
+        return (body, False) if body else None
     return None
 
 # The MCP content block kinds that carry bytes (the MCP schema's words).
@@ -186,10 +218,17 @@ _ASYNC_DELIVERY = "async"
 
 
 # ``TurnError.codexErrorInfo`` values that end a turn for a reason the
-# platform names (app-server schema of Codex 0.160.0 to 0.166.0): (reason, detail).
+# platform names (app-server schema of Codex 0.160.0 to 0.177.4): (reason, detail).
+# A limit's detail is Codex's own words. An OpenAI API spend limit (0.172)
+# names its scope there (the key, its project or its organisation) and no
+# window or reset: the pool rests the key by its rule for such a limit.
 _ENDING_INFO = {
     "usageLimitExceeded": (turn_ending.LIMIT, ""),
+    "apiKeySpendLimitExceeded": (turn_ending.LIMIT, ""),
+    "projectSpendLimitExceeded": (turn_ending.LIMIT, ""),
+    "organizationSpendLimitExceeded": (turn_ending.LIMIT, ""),
     "cyberPolicy": (turn_ending.DECLINED, "cyber"),
+    "bioPolicy": (turn_ending.DECLINED, "bio"),
     "misalignmentPolicyViolation": (turn_ending.DECLINED, "policy"),
     "tooManyDenials": (turn_ending.DECLINED, turn_ending.DENIALS),   # Guardian's circuit breaker (0.160)
 }
@@ -257,10 +296,11 @@ class CodexEventTranslator:
     def _compacted(self) -> None:
         """The summary took the start's data with it (``start_context``);
         where the engine reports the compaction, so every reader of the
-        stream gets it."""
+        stream gets it. A compaction inside a reply leaves that reply's own
+        message, and its recordings, in the conversation."""
         if self._session_id:
             from core.session import start_context
-            start_context.reset(self._session_id)
+            start_context.reset(self._session_id, keep_sent=True)
 
     def __init__(self, model: str = "", *, supervised_bg: bool = False,
                  session_id: str = "", supervised_bg_commands: bool = False) -> None:
@@ -296,9 +336,13 @@ class CodexEventTranslator:
         # BG_COMMAND_START was emitted, ``swept`` once a turn/completed passed
         # while the item was still open (its completion is then cross-turn).
         self._bg_commands: dict[str, dict] = {}
-        # Per-turn latest token breakdown (``tokenUsage.last`` is already
-        # per-turn — no cumulative diffing needed, unlike the exec model).
-        self._last_usage: dict = {}
+        # The main thread's usage reports, one per model call, and the calls
+        # of the reply under way (emptied at its ``turn/started`` and once
+        # priced): a reply costs every call, each priced on its own.
+        self._reports = CodexReports()
+        self._turn_requests: list[app_config.RequestTokens] = []
+        # The last report's prompt, for the context gauge.
+        self._last_input = 0
         self._ctx_window: int | None = None
         # Armed by a compaction (auto or manual, item or legacy notification):
         # the NEXT tokenUsage carries the post-compaction prompt size, which
@@ -395,8 +439,8 @@ class CodexEventTranslator:
             # yielded past that command. Idempotent: START once per item. Also
             # the first place the unified_exec ``processId`` reliably appears
             # on this wire (the approval-path ``item/started`` is synthesized
-            # with ``processId: null`` — observed live on 0.145.0): bind it for
-            # the drain's backgroundTerminals/list reconciliation.
+            # with ``processId: null`` on 0.145.0): bind it for the drain's
+            # backgroundTerminals/list reconciliation.
             rec = self._bg_commands.get(params.get("itemId", ""))
             if rec is not None:
                 rec["process_id"] = params.get("processId") or rec["process_id"]
@@ -405,10 +449,10 @@ class CodexEventTranslator:
             return []
 
         if method == "item/started":
-            return self._on_item_started(params.get("item", {}))
+            return self._on_item_started(_as_written(params.get("item", {})))
 
         if method == "item/completed":
-            return self._on_item_completed(params.get("item", {}))
+            return self._on_item_completed(_as_written(params.get("item", {})))
 
         if method == "turn/plan/updated":
             todos = [
@@ -429,11 +473,24 @@ class CodexEventTranslator:
 
         if method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage", {})
-            self._last_usage = usage.get("last", {}) or {}
+            call = usage.get("last", {}) or {}
+            # Every report since the reply's turn/started is one of its calls
+            # (a resumed process repeats the thread's last report before it),
+            # or since this translator's start when it saw none: a session
+            # re-adopted after a restart replays what its machine kept.
+            request = self._reports.take(
+                total=(usage.get("total") or {}).get("totalTokens"),
+                input_tokens=int(call.get("inputTokens", 0) or 0),
+                cached=int(call.get("cachedInputTokens", 0) or 0),
+                cache_write=int(call.get("cacheWriteInputTokens", 0) or 0),
+                output=int(call.get("outputTokens", 0) or 0))
+            if request is not None:
+                self._turn_requests.append(request)
+            self._last_input = int(call.get("inputTokens", 0) or 0)
             self._ctx_window = usage.get("modelContextWindow")
             if self._await_post_compact_usage:
                 self._await_post_compact_usage = False
-                post = int(self._last_usage.get("inputTokens", 0) or 0)
+                post = self._last_input
                 if post > 0:
                     # Gauge-only phase: moves the live counter (and the
                     # persisted chat context) to the compacted size — no chip.
@@ -455,6 +512,7 @@ class CodexEventTranslator:
             })]
 
         if method == "turn/started":
+            self._turn_requests = []
             # Turn-start hygiene: drop background-terminal candidates the drain
             # already resolved out-of-band (no longer pending in the registry)
             # while keeping cross-turn pending ones — a background terminal
@@ -477,7 +535,9 @@ class CodexEventTranslator:
                 # Codex retries it and goes on: the turn is not over.
                 logger.info("Codex: retrying after %s", err.get("message", "an error"))
                 return []
-            return [self._error_event(err, "Codex error")]
+            # Codex sends the final error ahead of the failed turn/completed,
+            # and the pump ends at the first ERROR: the calls are priced here.
+            return self.unpriced_cost() + [self._error_event(err, "Codex error")]
 
         if method == "account/rateLimits/updated":
             # The account's own window state. Recorded for the pool on a
@@ -558,8 +618,8 @@ class CodexEventTranslator:
             self._session_id, rate_limits if isinstance(rate_limits, dict) else params)
 
     def _on_goal_updated(self, params) -> list[CommonEvent]:
-        """``thread/goal/updated`` → GOAL_UPDATE. Wire shape verified live vs
-        0.142.5: params ``{threadId, turnId, goal}`` where the ThreadGoal is
+        """``thread/goal/updated`` → GOAL_UPDATE. Wire shape as of 0.142.5:
+        params ``{threadId, turnId, goal}`` where the ThreadGoal is
         ``{threadId, objective, status, tokenBudget (nullable), tokensUsed,
         timeUsedSeconds, createdAt, updatedAt}``. ``status`` observed values:
         ``active`` / ``complete`` (binary also defines paused/usageLimited/
@@ -602,7 +662,7 @@ class CodexEventTranslator:
         item_type = item.get("type", "")
 
         # The user's own message echoes back as a userMessage item — suppress
-        # (we persist the user turn ourselves; verified live).
+        # (we persist the user turn ourselves).
         if item_type == "userMessage":
             return []
 
@@ -630,12 +690,12 @@ class CodexEventTranslator:
                 # source says unified_exec items carry ``processId`` from
                 # item/started — but on this wire the approval-path started
                 # item is SYNTHESIZED with ``processId: null`` and the
-                # canonical one is deduped away (observed live, 0.145.0), so
-                # a null processId proves nothing. No badge yet either way:
-                # most commands finish inside the yield window and stay a
-                # plain Bash card; BG_COMMAND_START fires only on yield
-                # evidence (delta / terminalInteraction / turn-end sweep).
-                # processId, when it becomes known (terminalInteraction /
+                # canonical one is deduped away (0.145.0), so a null
+                # processId proves nothing. No badge yet either way: most
+                # commands finish inside the yield window and stay a plain
+                # Bash card; BG_COMMAND_START fires only on yield evidence
+                # (delta / terminalInteraction / turn-end sweep). processId,
+                # when it becomes known (terminalInteraction /
                 # backgroundTerminals/list), is bound into the rec for drain
                 # matching; the registry keys on itemId throughout.
                 self._bg_commands[item_id] = {
@@ -743,7 +803,8 @@ class CodexEventTranslator:
                 data["result_blocks"] = blocks
                 data["result_session_id"] = self._session_id
             self._record_tool(tool_name, item_id, item, bool(data.get("is_error")))
-            return [CommonEvent(type=TOOL_RESULT, data=data)]
+            return [CommonEvent(type=TOOL_RESULT, data=data),
+                    CommonEvent(type=TOOL_ANSWER, data=mcp_tool_answer(item, item_id))]
 
         # Collab sub-agents: the spawnAgent/completed item carries the new
         # agent id (receiverThreadIds) + its task (prompt) + agentsStates, and
@@ -825,7 +886,7 @@ class CodexEventTranslator:
 
     def _record_tool(self, tool_name: str, item_id: str, item: dict, is_error: bool) -> None:
         """The Codex app-server placement's ONE ``post_tool`` source
-        (session_events / HOOKS.md): every completed command, patch, web
+        (session_events): every completed command, patch, web
         search and MCP call, with a patch's paths. No session id (a
         translator built without one) → nothing to record."""
         if not self._session_id:
@@ -853,15 +914,15 @@ class CodexEventTranslator:
 
         Codex multi-agent collaboration surfaces as ``collabAgentToolCall`` items
         whose ``agentsStates: {agentId: {status, message}}`` is the authoritative
-        per-agent snapshot (verified live, 0.5). We diff it, keyed by the agent's
-        thread id (stable — also the ``receiverThreadIds`` of the spawn): first
-        sighting active (``pendingInit``/``running``) → SUBAGENT_START (description
-        from the spawn ``prompt``); first sighting terminal (``completed`` /
-        ``errored`` / ``shutdown`` / ``interrupted`` / ``notFound``) →
-        SUBAGENT_END. The snapshot is full on every collab item, so this converges
-        regardless of which item (spawn vs wait) carries which transition.
-        ``tool_use_id`` is the agent id, so the dashboard's existing per-id
-        subagent widgets light up + clear individually — no ``fg_agents_complete``.
+        per-agent snapshot. We diff it, keyed by the agent's thread id (stable —
+        also the ``receiverThreadIds`` of the spawn): first sighting active
+        (``pendingInit``/``running``) → SUBAGENT_START (description from the spawn
+        ``prompt``); first sighting terminal (``completed`` / ``errored`` /
+        ``shutdown`` / ``interrupted`` / ``notFound``) → SUBAGENT_END. The snapshot
+        is full on every collab item, so this converges regardless of which item
+        (spawn vs wait) carries which transition. ``tool_use_id`` is the agent id,
+        so the dashboard's existing per-id subagent widgets light up + clear
+        individually — no ``fg_agents_complete``.
         """
         events: list[CommonEvent] = []
         # spawnAgent carries the new agent's task in ``prompt`` + its id in
@@ -953,16 +1014,16 @@ class CodexEventTranslator:
     def _on_turn_completed(self, turn: dict) -> list[CommonEvent]:
         # Sub-agents still active (pendingInit/running) at the MAIN turn's
         # completion are BACKGROUND sub-agents (spawned without wait_agent) — the
-        # daemon keeps running them on their own threads past this turn
-        # (live-verified). With a bg supervisor (``supervised_bg`` — local layer)
-        # do NOT sweep them: the session's per-thread supervisor emits each one's
-        # SUBAGENT_END on real completion, so sweeping here would clear the badge
-        # prematurely; keep still-active entries tracked (drop only resolved ones).
-        # Without one (remote path) sweep them as before so a badge can't hang.
-        # Foreground (waited) sub-agents are terminal by main-turn end either way
-        # (``ended`` set in _handle_collab), so they are never in the sweep.
-        # A reasoning item still open (an interrupt) ends here, so the pump
-        # saves what streamed instead of carrying it into the next turn.
+        # daemon keeps running them on their own threads past this turn. With a bg
+        # supervisor (``supervised_bg`` — local layer) do NOT sweep them: the
+        # session's per-thread supervisor emits each one's SUBAGENT_END on real
+        # completion, so sweeping here would clear the badge prematurely; keep
+        # still-active entries tracked (drop only resolved ones). Without one
+        # (remote path) sweep them as before so a badge can't hang. Foreground
+        # (waited) sub-agents are terminal by main-turn end either way (``ended``
+        # set in _handle_collab), so they are never in the sweep. A reasoning item
+        # still open (an interrupt) ends here, so the pump saves what streamed
+        # instead of carrying it into the next turn.
         sweep: list[CommonEvent] = [
             CommonEvent(type=THINKING, data={"phase": "end", "text": ""})
             for _ in self._open_reasoning]
@@ -1003,57 +1064,55 @@ class CodexEventTranslator:
         status = turn.get("status", "completed")
         if status == "failed":
             err = turn.get("error", {}) or {}
-            return sweep + [self._error_event(err, "Turn failed"), CommonEvent(type=DONE)]
+            return sweep + self.unpriced_cost() + [
+                self._error_event(err, "Turn failed"), CommonEvent(type=DONE)]
         if status == "interrupted":
             # Abort path — the turn was interrupted; just close it out.
-            return sweep + [CommonEvent(type=DONE)]
+            return sweep + self.unpriced_cost() + [CommonEvent(type=DONE)]
 
-        # Success: per-turn token breakdown is tokenUsage.last (already per-turn).
-        # cacheWriteInputTokens landed in codex-rs 0.145.0's TokenUsage
-        # (serde-defaulted — older daemons simply omit it and the split below
-        # degrades to the historical undercount). OpenAI semantics:
-        # inputTokens INCLUDES cachedInputTokens; cache-WRITTEN tokens are a
-        # subset of the non-cached remainder, billed at the cache_write rate
-        # (1.25x input on gpt-5.6+) INSTEAD of the plain input rate.
-        u = self._last_usage
-        input_tokens = int(u.get("inputTokens", 0) or 0)
-        cached = int(u.get("cachedInputTokens", 0) or 0)
-        cache_write = int(u.get("cacheWriteInputTokens", 0) or 0)
-        output_tokens = int(u.get("outputTokens", 0) or 0)
-        non_cached = max(0, input_tokens - cached)
-        cache_write = min(cache_write, non_cached)
-        plain_input = non_cached - cache_write
-
-        cost = 0.0
-        if self._model:
-            # The registry's long-context tier applies past its line (OpenAI's
-            # 272K: the whole request at 2x input / 1.5x output). A window past
-            # the line is OpenAI's catalog for this Codex, not a platform choice.
-            model, rates = self.turn_rates or (self._model, _model_rates(self._model))
-            cost = app_config.price_usage(
-                model, input_tokens=plain_input, output_tokens=output_tokens,
-                cache_write_tokens=cache_write, cache_read_tokens=cached, rates=rates,
-            )
-
-        # Context gauge: Codex app-server reports the last turn's prompt size +
+        # Success: the reply's cost is every model call it made.
+        meta = self._reply_cost()
+        # Context gauge: Codex app-server reports the last call's prompt size +
         # the model context window, so (unlike exec mode) we CAN show it.
-        ctx_used = input_tokens if self._ctx_window else 0
-        ctx_max = int(self._ctx_window or 0)
-
-        meta = {
-            "cost_usd": cost,
-            "cost_is_delta": True,
-            "input_tokens": plain_input,
-            "output_tokens": output_tokens,
-            "cache_read": cached,
-            "cache_write": cache_write,
-            "context_used": ctx_used,
-            "context_max": ctx_max,
-        }
+        meta["context_used"] = self._last_input if self._ctx_window else 0
+        meta["context_max"] = int(self._ctx_window or 0)
         # Native wall-clock from the daemon (the layer also injects its own).
         if turn.get("durationMs") is not None:
             meta["duration_ms"] = int(turn["durationMs"])
         return sweep + [CommonEvent(type=METADATA, data=meta), CommonEvent(type=DONE)]
+
+    def _reply_cost(self) -> dict:
+        """The cost and the token columns of the reply's calls, each call
+        priced on its own (``config.price_requests``: OpenAI's long-context
+        tier, 2x input and 1.5x output past 272K, applies to a call whose own
+        prompt passes it, never to a reply whose calls together do). The
+        calls are then priced: a later ending of the same reply adds none."""
+        requests, self._turn_requests = self._turn_requests, []
+        cost = 0.0
+        if self._model and requests:
+            model, rates = self.turn_rates or (self._model, _model_rates(self._model))
+            cost = app_config.price_requests(model, requests=requests, rates=rates)
+        tokens = app_config.sum_requests(requests)
+        return {
+            "cost_usd": cost,
+            "cost_is_delta": True,
+            "input_tokens": tokens.input_tokens,
+            "output_tokens": tokens.output_tokens,
+            "cache_read": tokens.cache_read_tokens,
+            "cache_write": tokens.cache_write_tokens,
+        }
+
+    def unpriced_cost(self) -> list[CommonEvent]:
+        """The calls of a reply that ends any other way than complete (its
+        engine's error, a Stop, an ending the platform writes): one METADATA
+        marked ``cost_only``, which the pump counts in the reply's cost and
+        tokens with no frame and no saved row. A saved metadata row reads as
+        a reply its engine kept (``core.session.cut_turn``), and the chat
+        would show it a cost line. [] when the reply made no call, or its
+        calls are priced."""
+        if not self._turn_requests:
+            return []
+        return [CommonEvent(type=METADATA, data={**self._reply_cost(), "cost_only": True})]
 
     def pending_bg_subagents(self) -> list[dict]:
         """Background sub-agents still active at main-turn end (started, not yet

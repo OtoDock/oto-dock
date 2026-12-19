@@ -1,0 +1,7344 @@
+{
+ "ABORTED": {
+  "value": "aborted"
+ },
+ "ACTION_CARD": {
+  "value": "action_card"
+ },
+ "APP_ACTION": {
+  "value": "app_action"
+ },
+ "APP_ACTION_ACK": {
+  "value": "app_action_ack"
+ },
+ "APP_DEPLOYED": {
+  "value": "app_deployed"
+ },
+ "APP_PUSH": {
+  "value": "app_push"
+ },
+ "APP_STATE": {
+  "value": "app_state"
+ },
+ "ARTIFACT_ACK": {
+  "value": "artifact_ack"
+ },
+ "ARTIFACT_INTERACTION": {
+  "value": "artifact_interaction"
+ },
+ "AUDIO": {
+  "value": "audio"
+ },
+ "AbortedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ]
+  ]
+ },
+ "ActionCardFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "buttons",
+   "card_id",
+   "note",
+   "options",
+   "text",
+   "title"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "card_id",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "text",
+    "str"
+   ],
+   [
+    "note",
+    "str"
+   ],
+   [
+    "buttons",
+    "list"
+   ],
+   [
+    "options",
+    "list"
+   ]
+  ]
+ },
+ "AppActionAckFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "action_id",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ]
+  ]
+ },
+ "AppActionFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "slug",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "action_id",
+    "str"
+   ],
+   [
+    "label",
+    "str"
+   ],
+   [
+    "prompt",
+    "str"
+   ]
+  ]
+ },
+ "AppDeployedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "actions_sig",
+   "app_id",
+   "release"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "release",
+    "Any"
+   ],
+   [
+    "actions_sig",
+    "str"
+   ]
+  ]
+ },
+ "AppPushFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "app_id",
+   "payload",
+   "ts"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "payload",
+    "Any"
+   ],
+   [
+    "ts",
+    "int"
+   ]
+  ]
+ },
+ "AppStateFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "app_id",
+   "doc",
+   "rev"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "doc",
+    "Any"
+   ],
+   [
+    "rev",
+    "int"
+   ]
+  ]
+ },
+ "ArtifactAckFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "token",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ]
+  ]
+ },
+ "ArtifactInteractionFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "token",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "payload",
+    "Any"
+   ]
+  ]
+ },
+ "BG_AGENTS_COMPLETE": {
+  "value": "bg_agents_complete"
+ },
+ "BG_AGENT_DONE": {
+  "value": "bg_agent_done"
+ },
+ "BG_COMMANDS_COMPLETE": {
+  "value": "bg_commands_complete"
+ },
+ "BG_COMMAND_DONE": {
+  "value": "bg_command_done"
+ },
+ "BG_COMMAND_SPAWN": {
+  "value": "bg_command_spawn"
+ },
+ "BgAgentDoneFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "tool_use_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ]
+  ]
+ },
+ "BgCommandDoneFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ]
+  ]
+ },
+ "BgCommandSpawnFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "command",
+    "str"
+   ],
+   [
+    "description",
+    "str"
+   ]
+  ]
+ },
+ "CARD_REFUSED": {
+  "value": "card_refused"
+ },
+ "CATALOG": {
+  "value": "catalog"
+ },
+ "CAUSE_BG_REVIEW": {
+  "value": "bg_review"
+ },
+ "CAUSE_DELEGATE_RESULT": {
+  "value": "delegate_result"
+ },
+ "CAUSE_KICK": {
+  "value": "kick"
+ },
+ "CAUSE_WAKE": {
+  "value": "wake"
+ },
+ "CHAT_HISTORY": {
+  "value": "chat_history"
+ },
+ "CHAT_HISTORY_DELTA": {
+  "value": "chat_history_delta"
+ },
+ "CHAT_META": {
+  "value": "chat_meta"
+ },
+ "CHAT_MOVED": {
+  "value": "chat_moved"
+ },
+ "CHAT_MOVE_PROGRESS": {
+  "value": "chat_move_progress"
+ },
+ "CHAT_READ": {
+  "value": "chat_read"
+ },
+ "CHAT_ROWS": {
+  "value": "chat_rows"
+ },
+ "CHAT_STATUS": {
+  "value": "chat_status"
+ },
+ "CHAT_STATUS_SNAPSHOT": {
+  "value": "chat_status_snapshot"
+ },
+ "CHAT_VIEW_ONLY": {
+  "value": "chat_view_only"
+ },
+ "CHECK_VERDICT": {
+  "value": "check_verdict"
+ },
+ "CONTEXT_COMPACT": {
+  "value": "context_compact"
+ },
+ "CatalogFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "feed",
+    "str"
+   ],
+   [
+    "seq",
+    "int"
+   ],
+   [
+    "delta",
+    "Any"
+   ],
+   [
+    "snapshot",
+    "Any"
+   ]
+  ]
+ },
+ "ChatHistoryDeltaFrame": {
+  "bases": [
+   "ChatHistoryFrame",
+   "_ChatHistoryDeltaKeys"
+  ],
+  "required": [
+   "chat_id",
+   "messages",
+   "since_id"
+  ],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "messages",
+    "list"
+   ],
+   [
+    "has_more",
+    "bool"
+   ],
+   [
+    "restore",
+    "dict"
+   ],
+   [
+    "plans",
+    "list"
+   ],
+   [
+    "total_cost",
+    "float"
+   ],
+   [
+    "context_used",
+    "int"
+   ],
+   [
+    "context_max",
+    "int"
+   ],
+   [
+    "cache_read",
+    "int"
+   ],
+   [
+    "cache_write",
+    "int"
+   ],
+   [
+    "output_tokens",
+    "int"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "execution_mode",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ],
+   [
+    "mode",
+    "str"
+   ],
+   [
+    "process_alive",
+    "bool"
+   ],
+   [
+    "drive_refusal",
+    "str"
+   ],
+   [
+    "live_pending",
+    "bool"
+   ],
+   [
+    "turn_for",
+    "dict"
+   ],
+   [
+    "since_id",
+    "int"
+   ]
+  ]
+ },
+ "ChatHistoryFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "messages",
+    "list"
+   ],
+   [
+    "has_more",
+    "bool"
+   ],
+   [
+    "restore",
+    "dict"
+   ],
+   [
+    "plans",
+    "list"
+   ],
+   [
+    "total_cost",
+    "float"
+   ],
+   [
+    "context_used",
+    "int"
+   ],
+   [
+    "context_max",
+    "int"
+   ],
+   [
+    "cache_read",
+    "int"
+   ],
+   [
+    "cache_write",
+    "int"
+   ],
+   [
+    "output_tokens",
+    "int"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "execution_mode",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ],
+   [
+    "mode",
+    "str"
+   ],
+   [
+    "process_alive",
+    "bool"
+   ],
+   [
+    "drive_refusal",
+    "str"
+   ],
+   [
+    "live_pending",
+    "bool"
+   ],
+   [
+    "turn_for",
+    "dict"
+   ]
+  ]
+ },
+ "ChatMetaFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "delegate_role",
+    "str"
+   ],
+   [
+    "project_id",
+    "str"
+   ]
+  ]
+ },
+ "ChatMovedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "move_id",
+    "str"
+   ],
+   [
+    "ok",
+    "bool"
+   ],
+   [
+    "memory",
+    "str"
+   ],
+   [
+    "new_target",
+    "str"
+   ],
+   [
+    "label",
+    "str"
+   ],
+   [
+    "from_label",
+    "str"
+   ],
+   [
+    "message",
+    "str"
+   ]
+  ]
+ },
+ "ChatReadFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ]
+  ]
+ },
+ "ChatRowsFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ]
+  ]
+ },
+ "ChatStatusFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id",
+   "status",
+   "turn_for"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ],
+   [
+    "turn_for",
+    "NotRequired[dict]"
+   ]
+  ]
+ },
+ "ChatStatusSnapshotFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_ids"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_ids",
+    "list"
+   ]
+  ]
+ },
+ "CheckVerdictFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "check",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ],
+   [
+    "summary",
+    "str"
+   ],
+   [
+    "findings",
+    "list"
+   ],
+   [
+    "round",
+    "int"
+   ],
+   [
+    "rounds",
+    "int"
+   ],
+   [
+    "ran_on",
+    "str"
+   ]
+  ]
+ },
+ "CommandsCountFrame": {
+  "bases": [
+   "CountFrame"
+  ],
+  "required": [
+   "count",
+   "review",
+   "still_running"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "count",
+    "int"
+   ],
+   [
+    "review",
+    "NotRequired[bool]"
+   ],
+   [
+    "still_running",
+    "NotRequired[int]"
+   ]
+  ]
+ },
+ "ContextCompactFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "phase",
+    "str"
+   ],
+   [
+    "trigger",
+    "str"
+   ],
+   [
+    "pre_tokens",
+    "int"
+   ],
+   [
+    "post_tokens",
+    "int"
+   ],
+   [
+    "context_max",
+    "int"
+   ],
+   [
+    "messages_summarized",
+    "int"
+   ]
+  ]
+ },
+ "CountFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "count",
+   "review"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "count",
+    "int"
+   ],
+   [
+    "review",
+    "NotRequired[bool]"
+   ]
+  ]
+ },
+ "DELEGATE_RESULT": {
+  "value": "delegate_result"
+ },
+ "DELEGATE_SPAWN": {
+  "value": "delegate_spawn"
+ },
+ "DOCUMENT_PREVIEW": {
+  "value": "document_preview"
+ },
+ "DOCUMENT_REFUSED": {
+  "value": "document_refused"
+ },
+ "DONE": {
+  "value": "done"
+ },
+ "DelegateResultFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "task_id",
+    "str"
+   ],
+   [
+    "task_name",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "output_text",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ],
+   [
+    "resets_at",
+    "str"
+   ],
+   [
+    "verdict",
+    "dict"
+   ],
+   [
+    "background_pending",
+    "int"
+   ],
+   [
+    "report_missing",
+    "bool"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "files_skipped",
+    "list"
+   ],
+   [
+    "worker_chat_id",
+    "str"
+   ],
+   [
+    "run_id",
+    "str"
+   ]
+  ]
+ },
+ "DelegateSpawnFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "task_id",
+    "str"
+   ],
+   [
+    "task_name",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "surface",
+    "str"
+   ],
+   [
+    "prompt_preview",
+    "str"
+   ],
+   [
+    "prompt",
+    "str"
+   ]
+  ]
+ },
+ "DocumentPreviewFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "wopi_url",
+    "str"
+   ],
+   [
+    "access_token",
+    "str"
+   ],
+   [
+    "access_token_ttl",
+    "int"
+   ],
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "file_id",
+    "str"
+   ],
+   [
+    "download_url",
+    "str"
+   ],
+   [
+    "snapshot_id",
+    "str"
+   ],
+   [
+    "generation",
+    "int"
+   ],
+   [
+    "version",
+    "int"
+   ]
+  ]
+ },
+ "DoneFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ]
+  ]
+ },
+ "DuplexErrorFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "reason"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "reason",
+    "str"
+   ]
+  ]
+ },
+ "ENGINE_SWITCHED": {
+  "value": "engine_switched"
+ },
+ "ERROR": {
+  "value": "error"
+ },
+ "EXECUTION_MODE_CHANGED": {
+  "value": "execution_mode_changed"
+ },
+ "EngineSwitchedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id",
+   "execution_path",
+   "model"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ]
+  ]
+ },
+ "ErrorFrame": {
+  "bases": [
+   "_ErrorFrameBase"
+  ],
+  "required": [
+   "message"
+  ],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "message",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ],
+   [
+    "resets_at",
+    "str"
+   ],
+   [
+    "queue_id",
+    "str"
+   ],
+   [
+    "turn_for",
+    "dict"
+   ],
+   [
+    "turn_chat",
+    "str"
+   ],
+   [
+    "plan_path",
+    "str"
+   ]
+  ]
+ },
+ "ExecutionModeChangedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "execution_mode"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "execution_mode",
+    "str"
+   ]
+  ]
+ },
+ "FG_AGENTS_COMPLETE": {
+  "value": "fg_agents_complete"
+ },
+ "FILE": {
+  "value": "file"
+ },
+ "FILE_UPDATED": {
+  "value": "file_updated"
+ },
+ "FRAMES": {
+  "value": {
+   "dict": [
+    [
+     "text",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "thinking",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "thinking"
+       ]
+      ]
+     }
+    ],
+    [
+     "tool_start",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "tool"
+       ]
+      ]
+     }
+    ],
+    [
+     "tool_info",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "tool"
+       ]
+      ]
+     }
+    ],
+    [
+     "tool_end",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "tool"
+       ]
+      ]
+     }
+    ],
+    [
+     "tool_result",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "tool"
+       ]
+      ]
+     }
+    ],
+    [
+     "task_spawn",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "task_spawn"
+       ]
+      ]
+     }
+    ],
+    [
+     "bg_agent_done",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "bg_command_spawn",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "bg_command_spawn"
+       ]
+      ]
+     }
+    ],
+    [
+     "bg_command_done",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "bg_agents_complete",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "bg_commands_complete",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "fg_agents_complete",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "workflow_start",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "workflow_progress",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "workflow_end",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "delegate_spawn",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "delegate_spawn"
+       ]
+      ]
+     }
+    ],
+    [
+     "delegate_result",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "delegate_result"
+       ]
+      ]
+     }
+    ],
+    [
+     "schedule_wake",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "schedule_wake"
+       ]
+      ]
+     }
+    ],
+    [
+     "check_verdict",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        "check_verdict"
+       ]
+      ]
+     }
+    ],
+    [
+     "permission_prompt",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "permission_prompt"
+       ]
+      ]
+     }
+    ],
+    [
+     "plan_review",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "plan_review"
+       ]
+      ]
+     }
+    ],
+    [
+     "question",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "question"
+       ]
+      ]
+     }
+    ],
+    [
+     "settings_card",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "settings_card"
+       ]
+      ]
+     }
+    ],
+    [
+     "action_card",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "action_card"
+       ]
+      ]
+     }
+    ],
+    [
+     "list_card",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "list_card"
+       ]
+      ]
+     }
+    ],
+    [
+     "prompt_retired",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "permission_resolved",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "location_request",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "plan_mode",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "plan_mode"
+       ]
+      ]
+     }
+    ],
+    [
+     "system",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "system"
+       ]
+      ]
+     }
+    ],
+    [
+     "metadata",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "metadata"
+       ]
+      ]
+     }
+    ],
+    [
+     "mcp_cost",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "mcp_cost"
+       ]
+      ]
+     }
+    ],
+    [
+     "todo_update",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "goal_update",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "context_compact",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "context_compact"
+       ]
+      ]
+     }
+    ],
+    [
+     "done",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "error",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "aborted",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "live_state",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "limit_warning",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "limit_reached",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "tool_job",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "tool_job"
+       ]
+      ]
+     }
+    ],
+    [
+     "images",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "images"
+       ]
+      ]
+     }
+    ],
+    [
+     "image_generating",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "image_generating"
+       ]
+      ]
+     }
+    ],
+    [
+     "image_gen_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "url",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "url"
+       ]
+      ]
+     }
+    ],
+    [
+     "file",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "file"
+       ]
+      ]
+     }
+    ],
+    [
+     "video",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "video"
+       ]
+      ]
+     }
+    ],
+    [
+     "audio",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "audio"
+       ]
+      ]
+     }
+    ],
+    [
+     "media_processing",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "media_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "document_preview",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        "document_preview"
+       ]
+      ]
+     }
+    ],
+    [
+     "ui",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        "ui"
+       ]
+      ]
+     }
+    ],
+    [
+     "artifact_interaction",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        "artifact_interaction"
+       ]
+      ]
+     }
+    ],
+    [
+     "artifact_ack",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "app_action",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        "app_action"
+       ]
+      ]
+     }
+    ],
+    [
+     "app_action_ack",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "queued",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "queue_removed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "queue_sent",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "queue_cleared",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "queue_snapshot",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "steered",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "mode_changed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "model_changed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "execution_mode_changed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "plan_status",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "server_turn_start",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "card_refused",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "turn_refused",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "warmup_started",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "warmup_heartbeat",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "warmup_ready",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "warmup_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pre_warmup_ready",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pre_warmup_refused",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_history",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_history_delta",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_status",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_status_snapshot",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_read",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_rows",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_meta",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_moved",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_move_progress",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_view_only",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "engine_switched",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "switch_engine_denied",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "liveness",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "target_mismatch",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "title_updated",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "turn_complete",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_output",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_exit",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_permission",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_artifact",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_status",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        true
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "notification",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "notification_silent",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "notification_count",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "file_updated",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "document_refused",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "app_push",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "app_state",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "open_app",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "app_deployed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "catalog",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "share_inbox",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_started",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_mcp_plan",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_progress",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_heartbeat",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_verifying",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_done",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "install_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "mcp_install_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "transfer_started",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "transfer_machine_state",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "transfer_progress",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "transfer_done",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "transfer_state",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "satellite_updating",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "satellite_updated",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "satellite_update_failed",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "satellite_update_sync",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "machine_link",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "server_info",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ],
+    [
+     "pong",
+     {
+      "Frame": [
+       [
+        "per_chat",
+        false
+       ],
+       [
+        "persisted",
+        null
+       ]
+      ]
+     }
+    ]
+   ]
+  }
+ },
+ "FileFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "download_url",
+    "str"
+   ],
+   [
+    "description",
+    "str"
+   ]
+  ]
+ },
+ "FileUpdatedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "agent_slug",
+    "str"
+   ],
+   [
+    "rel_path",
+    "str"
+   ],
+   [
+    "file_id",
+    "str"
+   ],
+   [
+    "source",
+    "str"
+   ],
+   [
+    "pin",
+    "dict"
+   ]
+  ]
+ },
+ "Frame": {
+  "annotations": [
+   [
+    "per_chat",
+    "bool"
+   ],
+   [
+    "persisted",
+    "str | None"
+   ]
+  ],
+  "defaults": {
+   "dict": []
+  },
+  "namedtuple": [
+   "per_chat",
+   "persisted"
+  ]
+ },
+ "GOAL_UPDATE": {
+  "value": "goal_update"
+ },
+ "GoalUpdateFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "goal"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "goal",
+    "dict | None"
+   ]
+  ]
+ },
+ "HANDLED_BREAK": {
+  "value": "break"
+ },
+ "HANDLED_CLOSE": {
+  "value": "close"
+ },
+ "IMAGES": {
+  "value": "images"
+ },
+ "IMAGE_GENERATING": {
+  "value": "image_generating"
+ },
+ "IMAGE_GEN_FAILED": {
+  "value": "image_gen_failed"
+ },
+ "INBOUND": {
+  "value": {
+   "dict": [
+    [
+     "pre_warmup",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pre_warmup"
+       ],
+       [
+        "mid_stream",
+        "detach"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "warmup",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_warmup"
+       ],
+       [
+        "mid_stream",
+        "detach"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "chat",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_chat"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "artifact_interaction",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_artifact_interaction"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "app_action",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_app_action"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "resume_chat",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_resume_chat"
+       ],
+       [
+        "mid_stream",
+        "detach"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "leave_chat",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_leave_chat"
+       ],
+       [
+        "mid_stream",
+        "detach"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "chat_read",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_chat_read"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "permission_response",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_permission_response"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "question_response",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_question_response"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "location_response",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_location_response"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "plan_review_response",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_plan_review_response"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_attach",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pty_attach"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_takeover",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pty_takeover"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_input",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pty_input"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_resize",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pty_resize"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "pty_attachments",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_pty_attachments"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "mode_change",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_mode_change"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "model_change",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_model_change"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "execution_mode_change",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_execution_mode_change"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "execution_mode_switch",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_execution_mode_switch"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "compact_context",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_compact_context"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "move_chat",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_move_chat"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "switch_engine",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_switch_engine"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "probe_liveness",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_probe_liveness"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "target_check",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_target_check"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "implement_plan",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_implement_plan"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "abort",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_abort"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        true
+       ]
+      ]
+     }
+    ],
+    [
+     "cancel_queued",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_cancel_queued"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "cancel_all_queued",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_cancel_all_queued"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "client_info",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_client_info"
+       ],
+       [
+        "mid_stream",
+        "drop"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "user_active",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_user_active"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "user_idle",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_user_idle"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "focus",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_focus"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "catalog_subscribe",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_catalog_subscription"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "catalog_unsubscribe",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_catalog_subscription"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "ping",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_ping"
+       ],
+       [
+        "mid_stream",
+        "same"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ],
+    [
+     "close",
+     {
+      "Inbound": [
+       [
+        "handler",
+        "_on_close"
+       ],
+       [
+        "mid_stream",
+        "end"
+       ],
+       [
+        "drives",
+        false
+       ]
+      ]
+     }
+    ]
+   ]
+  }
+ },
+ "INSTALL_DONE": {
+  "value": "install_done"
+ },
+ "INSTALL_FAILED": {
+  "value": "install_failed"
+ },
+ "INSTALL_HEARTBEAT": {
+  "value": "install_heartbeat"
+ },
+ "INSTALL_MCP_PLAN": {
+  "value": "install_mcp_plan"
+ },
+ "INSTALL_PROGRESS": {
+  "value": "install_progress"
+ },
+ "INSTALL_STARTED": {
+  "value": "install_started"
+ },
+ "INSTALL_VERIFYING": {
+  "value": "install_verifying"
+ },
+ "IN_ABORT": {
+  "value": "abort"
+ },
+ "IN_APP_ACTION": {
+  "value": "app_action"
+ },
+ "IN_ARTIFACT_INTERACTION": {
+  "value": "artifact_interaction"
+ },
+ "IN_CANCEL_ALL_QUEUED": {
+  "value": "cancel_all_queued"
+ },
+ "IN_CANCEL_QUEUED": {
+  "value": "cancel_queued"
+ },
+ "IN_CATALOG_SUBSCRIBE": {
+  "value": "catalog_subscribe"
+ },
+ "IN_CATALOG_UNSUBSCRIBE": {
+  "value": "catalog_unsubscribe"
+ },
+ "IN_CHAT": {
+  "value": "chat"
+ },
+ "IN_CHAT_READ": {
+  "value": "chat_read"
+ },
+ "IN_CLIENT_INFO": {
+  "value": "client_info"
+ },
+ "IN_CLOSE": {
+  "value": "close"
+ },
+ "IN_COMPACT_CONTEXT": {
+  "value": "compact_context"
+ },
+ "IN_EXECUTION_MODE_CHANGE": {
+  "value": "execution_mode_change"
+ },
+ "IN_EXECUTION_MODE_SWITCH": {
+  "value": "execution_mode_switch"
+ },
+ "IN_FOCUS": {
+  "value": "focus"
+ },
+ "IN_IMPLEMENT_PLAN": {
+  "value": "implement_plan"
+ },
+ "IN_LEAVE_CHAT": {
+  "value": "leave_chat"
+ },
+ "IN_LOCATION_RESPONSE": {
+  "value": "location_response"
+ },
+ "IN_MODEL_CHANGE": {
+  "value": "model_change"
+ },
+ "IN_MODE_CHANGE": {
+  "value": "mode_change"
+ },
+ "IN_MOVE_CHAT": {
+  "value": "move_chat"
+ },
+ "IN_PERMISSION_RESPONSE": {
+  "value": "permission_response"
+ },
+ "IN_PING": {
+  "value": "ping"
+ },
+ "IN_PLAN_REVIEW_RESPONSE": {
+  "value": "plan_review_response"
+ },
+ "IN_PRE_WARMUP": {
+  "value": "pre_warmup"
+ },
+ "IN_PROBE_LIVENESS": {
+  "value": "probe_liveness"
+ },
+ "IN_PTY_ATTACH": {
+  "value": "pty_attach"
+ },
+ "IN_PTY_ATTACHMENTS": {
+  "value": "pty_attachments"
+ },
+ "IN_PTY_INPUT": {
+  "value": "pty_input"
+ },
+ "IN_PTY_RESIZE": {
+  "value": "pty_resize"
+ },
+ "IN_PTY_TAKEOVER": {
+  "value": "pty_takeover"
+ },
+ "IN_QUESTION_RESPONSE": {
+  "value": "question_response"
+ },
+ "IN_RESUME_CHAT": {
+  "value": "resume_chat"
+ },
+ "IN_SWITCH_ENGINE": {
+  "value": "switch_engine"
+ },
+ "IN_TARGET_CHECK": {
+  "value": "target_check"
+ },
+ "IN_USER_ACTIVE": {
+  "value": "user_active"
+ },
+ "IN_USER_IDLE": {
+  "value": "user_idle"
+ },
+ "IN_WARMUP": {
+  "value": "warmup"
+ },
+ "ITEM_ACTION_CARD": {
+  "value": "action_card"
+ },
+ "ITEM_KINDS": {
+  "value": {
+   "set": [
+    "action_card",
+    "audio",
+    "document_preview",
+    "file",
+    "image_gen_failed",
+    "image_generating",
+    "images",
+    "list_card",
+    "media_failed",
+    "media_processing",
+    "mode_restored",
+    "permission_prompt",
+    "plan_review",
+    "prompt_retired",
+    "question",
+    "question_prompt",
+    "settings_card",
+    "tool_result",
+    "ui",
+    "url",
+    "video"
+   ]
+  }
+ },
+ "ITEM_LIST_CARD": {
+  "value": "list_card"
+ },
+ "ITEM_MODE_RESTORED": {
+  "value": "mode_restored"
+ },
+ "ITEM_PERMISSION_PROMPT": {
+  "value": "permission_prompt"
+ },
+ "ITEM_PLAN_REVIEW": {
+  "value": "plan_review"
+ },
+ "ITEM_PROMPT_RETIRED": {
+  "value": "prompt_retired"
+ },
+ "ITEM_QUESTION": {
+  "value": "question"
+ },
+ "ITEM_QUESTION_PROMPT": {
+  "value": "question_prompt"
+ },
+ "ITEM_SETTINGS_CARD": {
+  "value": "settings_card"
+ },
+ "ITEM_TOOL_RESULT": {
+  "value": "tool_result"
+ },
+ "ImageGenFailedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ]
+  ]
+ },
+ "ImageGeneratingFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "prompt_preview",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ]
+  ]
+ },
+ "ImagesFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "images"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ]
+  ]
+ },
+ "Inbound": {
+  "annotations": [
+   [
+    "handler",
+    "str"
+   ],
+   [
+    "mid_stream",
+    "str"
+   ],
+   [
+    "drives",
+    "bool"
+   ]
+  ],
+  "defaults": {
+   "dict": [
+    [
+     "drives",
+     false
+    ]
+   ]
+  },
+  "namedtuple": [
+   "handler",
+   "mid_stream",
+   "drives"
+  ]
+ },
+ "InstallFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "machine_id",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "mcp",
+    "str"
+   ],
+   [
+    "phase",
+    "str"
+   ],
+   [
+    "pct",
+    "int"
+   ],
+   [
+    "message",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ],
+   [
+    "mcps_to_install",
+    "list"
+   ],
+   [
+    "mcps_to_update",
+    "list"
+   ],
+   [
+    "warmup_failures",
+    "list"
+   ]
+  ]
+ },
+ "LIMIT_REACHED": {
+  "value": "limit_reached"
+ },
+ "LIMIT_WARNING": {
+  "value": "limit_warning"
+ },
+ "LIST_CARD": {
+  "value": "list_card"
+ },
+ "LIVENESS": {
+  "value": "liveness"
+ },
+ "LIVE_AGENT": {
+  "value": "agent"
+ },
+ "LIVE_BLOCK_KINDS": {
+  "value": {
+   "set": [
+    "agent",
+    "command",
+    "delegate",
+    "text",
+    "thinking",
+    "tool"
+   ]
+  }
+ },
+ "LIVE_BLOCK_OF_WIRE": {
+  "value": {
+   "dict": [
+    [
+     "text",
+     "text"
+    ],
+    [
+     "thinking",
+     "thinking"
+    ],
+    [
+     "tool_start",
+     "tool"
+    ],
+    [
+     "task_spawn",
+     "agent"
+    ],
+    [
+     "bg_command_spawn",
+     "command"
+    ],
+    [
+     "delegate_spawn",
+     "delegate"
+    ]
+   ]
+  }
+ },
+ "LIVE_COMMAND": {
+  "value": "command"
+ },
+ "LIVE_DELEGATE": {
+  "value": "delegate"
+ },
+ "LIVE_STATE": {
+  "value": "live_state"
+ },
+ "LIVE_TEXT": {
+  "value": "text"
+ },
+ "LIVE_THINKING": {
+  "value": "thinking"
+ },
+ "LIVE_TOOL": {
+  "value": "tool"
+ },
+ "LOCATION_REQUEST": {
+  "value": "location_request"
+ },
+ "LimitFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "pool",
+    "dict"
+   ],
+   [
+    "monthly",
+    "dict | None"
+   ],
+   [
+    "weekly",
+    "dict | None"
+   ],
+   [
+    "self",
+    "dict"
+   ]
+  ]
+ },
+ "ListCardFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "filters",
+   "kind",
+   "person",
+   "title"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "kind",
+    "str"
+   ],
+   [
+    "filters",
+    "dict"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "person",
+    "str"
+   ]
+  ]
+ },
+ "LiveStateFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "streaming",
+    "bool"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "started_at",
+    "float"
+   ],
+   [
+    "live_blocks",
+    "list"
+   ],
+   [
+    "active_tools",
+    "list"
+   ],
+   [
+    "active_agents",
+    "list"
+   ],
+   [
+    "active_delegates",
+    "list"
+   ],
+   [
+    "active_commands",
+    "list"
+   ],
+   [
+    "pending_permission",
+    "dict | None"
+   ],
+   [
+    "thinking_active",
+    "bool"
+   ],
+   [
+    "thinking_text",
+    "str"
+   ],
+   [
+    "thinking_tokens",
+    "int"
+   ],
+   [
+    "todos",
+    "list"
+   ],
+   [
+    "goal",
+    "dict | None"
+   ],
+   [
+    "workflows",
+    "dict"
+   ],
+   [
+    "meeting_agent",
+    "str | None"
+   ],
+   [
+    "meeting_participants",
+    "list"
+   ]
+  ]
+ },
+ "LivenessFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id",
+   "process_alive"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "process_alive",
+    "bool"
+   ]
+  ]
+ },
+ "LocationRequestFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "request_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ]
+  ]
+ },
+ "MACHINE_LINK": {
+  "value": "machine_link"
+ },
+ "MCP_COST": {
+  "value": "mcp_cost"
+ },
+ "MCP_INSTALL_FAILED": {
+  "value": "mcp_install_failed"
+ },
+ "MEDIA_FAILED": {
+  "value": "media_failed"
+ },
+ "MEDIA_PROCESSING": {
+  "value": "media_processing"
+ },
+ "METADATA": {
+  "value": "metadata"
+ },
+ "MID_STREAM_DETACH": {
+  "value": "detach"
+ },
+ "MID_STREAM_DROP": {
+  "value": "drop"
+ },
+ "MID_STREAM_END": {
+  "value": "end"
+ },
+ "MID_STREAM_SAME": {
+  "value": "same"
+ },
+ "MODEL_CHANGED": {
+  "value": "model_changed"
+ },
+ "MODE_CHANGED": {
+  "value": "mode_changed"
+ },
+ "MOVED_ACCOUNT_CHANGED": {
+  "value": "account_changed"
+ },
+ "MOVED_ACCOUNT_CHANGE_WAITS": {
+  "value": "account_change_waits"
+ },
+ "MOVED_FAILED": {
+  "value": "failed"
+ },
+ "MOVED_PLACE_CHANGED": {
+  "value": "place_changed"
+ },
+ "MOVED_RESUME_SKIPPED": {
+  "value": "resume_skipped"
+ },
+ "MOVED_RESUME_STOPPED": {
+  "value": "resume_stopped"
+ },
+ "MOVE_PHASES": {
+  "value": [
+   "stage",
+   "copy",
+   "commit"
+  ]
+ },
+ "MOVE_PHASE_COMMIT": {
+  "value": "commit"
+ },
+ "MOVE_PHASE_COPY": {
+  "value": "copy"
+ },
+ "MOVE_PHASE_STAGE": {
+  "value": "stage"
+ },
+ "MachineLinkFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "machine_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "machine_id",
+    "str"
+   ]
+  ]
+ },
+ "McpCostFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "cost_billed",
+   "cost_usd",
+   "mcp",
+   "model",
+   "provider",
+   "tool"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "cost_usd",
+    "float"
+   ],
+   [
+    "cost_billed",
+    "bool"
+   ],
+   [
+    "provider",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ],
+   [
+    "tool",
+    "str"
+   ],
+   [
+    "mcp",
+    "str"
+   ]
+  ]
+ },
+ "MediaFailedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ]
+  ]
+ },
+ "MediaFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "src_kind",
+    "str"
+   ],
+   [
+    "url",
+    "str"
+   ],
+   [
+    "token",
+    "str"
+   ],
+   [
+    "media_url",
+    "str"
+   ],
+   [
+    "mime",
+    "str"
+   ],
+   [
+    "caption",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "poster",
+    "str"
+   ]
+  ]
+ },
+ "MediaProcessingFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "media_kind",
+    "str"
+   ],
+   [
+    "caption",
+    "str"
+   ]
+  ]
+ },
+ "MetadataFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "cost_usd",
+    "float"
+   ],
+   [
+    "cost_billed",
+    "bool"
+   ],
+   [
+    "duration_ms",
+    "int"
+   ],
+   [
+    "duration_api_ms",
+    "int"
+   ],
+   [
+    "context_used",
+    "int"
+   ],
+   [
+    "context_max",
+    "int"
+   ],
+   [
+    "cache_read",
+    "int"
+   ],
+   [
+    "cache_write",
+    "int"
+   ],
+   [
+    "input_tokens",
+    "int"
+   ],
+   [
+    "output_tokens",
+    "int"
+   ]
+  ]
+ },
+ "ModeChangedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "mode",
+   "refusal"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "mode",
+    "str"
+   ],
+   [
+    "refusal",
+    "NotRequired[str]"
+   ]
+  ]
+ },
+ "ModelChangedFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "model"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ]
+  ]
+ },
+ "NOTHING_REACHED_THE_AGENT": {
+  "value": "None of the photos or files reached the agent, so nothing was sent. Attach them again, with photos as JPEG or PNG."
+ },
+ "NOTIFICATION": {
+  "value": "notification"
+ },
+ "NOTIFICATION_COUNT": {
+  "value": "notification_count"
+ },
+ "NOTIFICATION_SILENT": {
+  "value": "notification_silent"
+ },
+ "NOTIFY_BG_COMMAND_NUDGE": {
+  "value": "bg_command_nudge"
+ },
+ "NOTIFY_BG_NUDGE": {
+  "value": "bg_nudge"
+ },
+ "NOTIFY_CHAT_UI_FRAME": {
+  "value": "chat_ui_frame"
+ },
+ "NOTIFY_CONTINUATION_PROMPT": {
+  "value": "continuation_prompt"
+ },
+ "NOTIFY_LIVENESS_CLEAR": {
+  "value": "liveness_clear"
+ },
+ "NOTIFY_LOCATION_REQUEST": {
+  "value": "location_request"
+ },
+ "NOTIFY_SERVER_KICK": {
+  "value": "_server_kick"
+ },
+ "NOTIFY_TASK_RESULT_PROMPT": {
+  "value": "task_result_prompt"
+ },
+ "NotificationCountFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "count"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "count",
+    "int"
+   ]
+  ]
+ },
+ "NotificationFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "delivery"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "delivery",
+    "dict"
+   ]
+  ]
+ },
+ "OPEN_APP": {
+  "value": "open_app"
+ },
+ "OpenAppFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "app_id",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "opened_by",
+    "str"
+   ],
+   [
+    "scope_chat_id",
+    "str"
+   ],
+   [
+    "scope_project_id",
+    "str"
+   ]
+  ]
+ },
+ "PERMISSION_PROMPT": {
+  "value": "permission_prompt"
+ },
+ "PERMISSION_RESOLVED": {
+  "value": "permission_resolved"
+ },
+ "PERSISTED_BG_COMMAND_NUDGE": {
+  "value": "bg_command_nudge"
+ },
+ "PERSISTED_BG_NUDGE": {
+  "value": "bg_nudge"
+ },
+ "PERSISTED_EVENT_TYPES": {
+  "value": {
+   "set": [
+    "action_card",
+    "app_action",
+    "artifact_interaction",
+    "audio",
+    "bg_command_nudge",
+    "bg_command_spawn",
+    "bg_nudge",
+    "check_verdict",
+    "context_compact",
+    "delegate_result",
+    "delegate_spawn",
+    "document_preview",
+    "file",
+    "image_generating",
+    "images",
+    "list_card",
+    "mcp_cost",
+    "metadata",
+    "permission_prompt",
+    "plan_mode",
+    "plan_review",
+    "question",
+    "schedule_wake",
+    "settings_card",
+    "system",
+    "task_spawn",
+    "thinking",
+    "tool",
+    "tool_job",
+    "ui",
+    "url",
+    "video"
+   ]
+  }
+ },
+ "PERSISTED_SCHEDULE_WAKE": {
+  "value": "schedule_wake"
+ },
+ "PERSISTED_TOOL": {
+  "value": "tool"
+ },
+ "PER_CHAT_FRAMES": {
+  "value": {
+   "set": [
+    "aborted",
+    "action_card",
+    "audio",
+    "bg_agent_done",
+    "bg_agents_complete",
+    "bg_command_done",
+    "bg_command_spawn",
+    "bg_commands_complete",
+    "card_refused",
+    "chat_history_delta",
+    "chat_meta",
+    "chat_rows",
+    "chat_view_only",
+    "context_compact",
+    "delegate_result",
+    "delegate_spawn",
+    "document_preview",
+    "done",
+    "error",
+    "fg_agents_complete",
+    "file",
+    "goal_update",
+    "image_gen_failed",
+    "image_generating",
+    "images",
+    "limit_reached",
+    "limit_warning",
+    "list_card",
+    "live_state",
+    "location_request",
+    "mcp_cost",
+    "media_failed",
+    "media_processing",
+    "metadata",
+    "mode_changed",
+    "model_changed",
+    "permission_prompt",
+    "permission_resolved",
+    "plan_mode",
+    "plan_review",
+    "prompt_retired",
+    "pty_artifact",
+    "pty_exit",
+    "pty_output",
+    "pty_permission",
+    "pty_status",
+    "question",
+    "schedule_wake",
+    "settings_card",
+    "steered",
+    "system",
+    "task_spawn",
+    "text",
+    "thinking",
+    "todo_update",
+    "tool_end",
+    "tool_info",
+    "tool_job",
+    "tool_result",
+    "tool_start",
+    "turn_refused",
+    "url",
+    "video",
+    "workflow_end",
+    "workflow_progress",
+    "workflow_start"
+   ]
+  }
+ },
+ "PHONE_CALL_CONTROL": {
+  "value": "call_control"
+ },
+ "PHONE_DONE": {
+  "value": "done"
+ },
+ "PHONE_ERROR": {
+  "value": "error"
+ },
+ "PHONE_FRAMES": {
+  "value": {
+   "set": [
+    "call_control",
+    "done",
+    "error",
+    "session",
+    "text",
+    "tool_end",
+    "tool_start",
+    "warmup_ready"
+   ]
+  }
+ },
+ "PHONE_IN_ABORT": {
+  "value": "abort"
+ },
+ "PHONE_IN_CALL_CONTROL_RESULT": {
+  "value": "call_control_result"
+ },
+ "PHONE_IN_CHAT": {
+  "value": "chat"
+ },
+ "PHONE_IN_CLOSE": {
+  "value": "close"
+ },
+ "PHONE_IN_WARMUP": {
+  "value": "warmup"
+ },
+ "PHONE_SESSION": {
+  "value": "session"
+ },
+ "PHONE_TEXT": {
+  "value": "text"
+ },
+ "PHONE_TOOL_END": {
+  "value": "tool_end"
+ },
+ "PHONE_TOOL_START": {
+  "value": "tool_start"
+ },
+ "PHONE_WARMUP_READY": {
+  "value": "warmup_ready"
+ },
+ "PHOTOS_NOT_ATTACHED_MANY": {
+  "value": "The photos did not reach the agent. Attach them again as JPEG or PNG."
+ },
+ "PHOTOS_NOT_ATTACHED_ONE": {
+  "value": "The photo did not reach the agent. Attach it again as JPEG or PNG."
+ },
+ "PLAN_MODE": {
+  "value": "plan_mode"
+ },
+ "PLAN_REVIEW": {
+  "value": "plan_review"
+ },
+ "PLAN_STATUS": {
+  "value": "plan_status"
+ },
+ "PLATFORM_UPDATING": {
+  "value": "OtoDock is updating. Send it again in a few minutes."
+ },
+ "PONG": {
+  "value": "pong"
+ },
+ "PRE_WARMUP_READY": {
+  "value": "pre_warmup_ready"
+ },
+ "PRE_WARMUP_REFUSED": {
+  "value": "pre_warmup_refused"
+ },
+ "PROMPT_RETIRED": {
+  "value": "prompt_retired"
+ },
+ "PTY_ARTIFACT": {
+  "value": "pty_artifact"
+ },
+ "PTY_EXIT": {
+  "value": "pty_exit"
+ },
+ "PTY_OUTPUT": {
+  "value": "pty_output"
+ },
+ "PTY_PERMISSION": {
+  "value": "pty_permission"
+ },
+ "PTY_STATUS": {
+  "value": "pty_status"
+ },
+ "PUMP_ALL_DONE": {
+  "value": "all_done"
+ },
+ "PUMP_APP_ACTION": {
+  "value": "app_action"
+ },
+ "PUMP_ARTIFACT_INTERACTION": {
+  "value": "artifact_interaction"
+ },
+ "PUMP_DETACHED": {
+  "value": "detached"
+ },
+ "PUMP_ENDED": {
+  "value": "pump_ended"
+ },
+ "PUMP_ERROR": {
+  "value": "error"
+ },
+ "PUMP_IS_DONE": {
+  "value": "is_done"
+ },
+ "PUMP_MODE_RESTORED": {
+  "value": "perm_mode_restored"
+ },
+ "PUMP_PERMISSION_PROMPT": {
+  "value": "perm_permission_prompt"
+ },
+ "PUMP_PLAN_REVIEW": {
+  "value": "perm_plan_review"
+ },
+ "PUMP_QUESTION_PROMPT": {
+  "value": "perm_question_prompt"
+ },
+ "PUMP_TERMINAL": {
+  "value": [
+   "all_done",
+   "pump_ended",
+   "error"
+  ]
+ },
+ "PUMP_WS_EVENT": {
+  "value": "ws_event"
+ },
+ "PermissionPromptFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ],
+   [
+    "tool_name",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ],
+   [
+    "description",
+    "str"
+   ],
+   [
+    "meeting_agent",
+    "str"
+   ]
+  ]
+ },
+ "PermissionResolvedFrame": {
+  "bases": [
+   "_PermissionResolvedBase"
+  ],
+  "required": [
+   "request_id"
+  ],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ],
+   [
+    "approved",
+    "bool"
+   ],
+   [
+    "action",
+    "str"
+   ]
+  ]
+ },
+ "PhoneErrorFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "turn",
+    "int"
+   ],
+   [
+    "data",
+    "dict"
+   ]
+  ]
+ },
+ "PlanModeFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "action",
+    "str"
+   ],
+   [
+    "plan",
+    "str"
+   ],
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ]
+  ]
+ },
+ "PlanReviewFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ],
+   [
+    "plan",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ],
+   [
+    "filename",
+    "str"
+   ]
+  ]
+ },
+ "PlanStatusFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "filename",
+   "status"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "status",
+    "str"
+   ]
+  ]
+ },
+ "PongFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "build_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "build_id",
+    "str"
+   ]
+  ]
+ },
+ "PreWarmupReadyFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "session_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "session_id",
+    "str"
+   ]
+  ]
+ },
+ "PreWarmupRefusedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ]
+  ]
+ },
+ "PromptRetiredFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "request_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ]
+  ]
+ },
+ "PtyArtifactFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "event",
+    "dict"
+   ]
+  ]
+ },
+ "PtyExitFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ],
+   [
+    "code",
+    "int"
+   ]
+  ]
+ },
+ "PtyOutputFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "data",
+    "str"
+   ],
+   [
+    "replay",
+    "bool"
+   ],
+   [
+    "reset",
+    "bool"
+   ]
+  ]
+ },
+ "PtyPermissionFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "kind",
+    "str"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ],
+   [
+    "tool_name",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ],
+   [
+    "plan",
+    "str"
+   ],
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "meeting_agent",
+    "str"
+   ]
+  ]
+ },
+ "PtyStatusFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "session_id",
+    "str"
+   ],
+   [
+    "state",
+    "str"
+   ],
+   [
+    "controller",
+    "str"
+   ],
+   [
+    "tui_theme",
+    "str"
+   ]
+  ]
+ },
+ "QUESTION": {
+  "value": "question"
+ },
+ "QUEUED": {
+  "value": "queued"
+ },
+ "QUEUE_CLEARED": {
+  "value": "queue_cleared"
+ },
+ "QUEUE_REMOVED": {
+  "value": "queue_removed"
+ },
+ "QUEUE_SENT": {
+  "value": "queue_sent"
+ },
+ "QUEUE_SNAPSHOT": {
+  "value": "queue_snapshot"
+ },
+ "QuestionFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "request_id",
+    "str"
+   ],
+   [
+    "tool_name",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ]
+  ]
+ },
+ "QueueClearedFrame": {
+  "bases": [
+   "_PerChat",
+   "_Returned"
+  ],
+  "required": [
+   "queue_ids",
+   "reason"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "card",
+    "dict"
+   ],
+   [
+    "returned",
+    "bool"
+   ],
+   [
+    "text",
+    "str"
+   ],
+   [
+    "queue_ids",
+    "list"
+   ],
+   [
+    "reason",
+    "str"
+   ]
+  ]
+ },
+ "QueueRemovedFrame": {
+  "bases": [
+   "_PerChat",
+   "_Returned"
+  ],
+  "required": [
+   "index",
+   "queue_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "card",
+    "dict"
+   ],
+   [
+    "returned",
+    "bool"
+   ],
+   [
+    "text",
+    "str"
+   ],
+   [
+    "queue_id",
+    "str"
+   ],
+   [
+    "index",
+    "int"
+   ]
+  ]
+ },
+ "QueueSentFrame": {
+  "bases": [
+   "_PerChat",
+   "_QueueAttachments"
+  ],
+  "required": [
+   "message_ids",
+   "queue_ids",
+   "text"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "card",
+    "dict"
+   ],
+   [
+    "queue_ids",
+    "list"
+   ],
+   [
+    "message_ids",
+    "list"
+   ],
+   [
+    "text",
+    "str"
+   ]
+  ]
+ },
+ "QueueSnapshotFrame": {
+  "bases": [
+   "_QueueSnapshotBase"
+  ],
+  "required": [
+   "messages"
+  ],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "messages",
+    "list"
+   ],
+   [
+    "queue_chat_id",
+    "str"
+   ]
+  ]
+ },
+ "QueuedFrame": {
+  "bases": [
+   "_QueueChip"
+  ],
+  "required": [
+   "author_sub",
+   "index",
+   "queue_id",
+   "text",
+   "view_chat_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "card",
+    "dict"
+   ],
+   [
+    "waiting",
+    "str"
+   ],
+   [
+    "queue_id",
+    "str"
+   ],
+   [
+    "text",
+    "str"
+   ],
+   [
+    "author_sub",
+    "str"
+   ],
+   [
+    "view_chat_id",
+    "str"
+   ],
+   [
+    "index",
+    "int"
+   ]
+  ]
+ },
+ "REASON_ADMIN_OAUTH_ONLY": {
+  "value": "admin_oauth_only"
+ },
+ "REASON_AUTH_OFF": {
+  "value": "auth_off"
+ },
+ "REASON_BELOW_EDITOR": {
+  "value": "below_editor"
+ },
+ "REASON_LOCAL_ONLY": {
+  "value": "local_only"
+ },
+ "REASON_NONE": {
+  "value": "none"
+ },
+ "REASON_NO_POOL": {
+  "value": "no_pool"
+ },
+ "REASON_OWN_SUB_EXPIRED": {
+  "value": "own_sub_expired"
+ },
+ "REASON_POOL_CAP": {
+  "value": "pool_cap"
+ },
+ "REASON_SESSION_ERROR": {
+  "value": "session_error"
+ },
+ "REASON_TARGET_UNAVAILABLE": {
+  "value": "target_unavailable"
+ },
+ "REASON_THROTTLED": {
+  "value": "throttled"
+ },
+ "REASON_UPDATING": {
+  "value": "updating"
+ },
+ "RESEEDED_QUESTION_CLOSED": {
+  "value": "question_closed"
+ },
+ "RESUME_TEXT": {
+  "value": "Continue from where you stopped."
+ },
+ "SATELLITE_UPDATED": {
+  "value": "satellite_updated"
+ },
+ "SATELLITE_UPDATE_FAILED": {
+  "value": "satellite_update_failed"
+ },
+ "SATELLITE_UPDATE_SYNC": {
+  "value": "satellite_update_sync"
+ },
+ "SATELLITE_UPDATING": {
+  "value": "satellite_updating"
+ },
+ "SCHEDULE_WAKE": {
+  "value": "schedule_wake"
+ },
+ "SEED_ENGINE_SWITCH": {
+  "value": "engine_switch"
+ },
+ "SEED_MACHINE_REMOVED": {
+  "value": "machine_removed"
+ },
+ "SEED_MOVED": {
+  "value": "moved"
+ },
+ "SEED_REASONS": {
+  "value": {
+   "set": [
+    "engine_switch",
+    "machine_removed",
+    "moved",
+    "resume_failed",
+    "retention"
+   ]
+  }
+ },
+ "SEED_RESUME_FAILED": {
+  "value": "resume_failed"
+ },
+ "SEED_RETENTION": {
+  "value": "retention"
+ },
+ "SERVER_INFO": {
+  "value": "server_info"
+ },
+ "SERVER_TURN_CAUSES": {
+  "value": {
+   "set": [
+    "bg_review",
+    "delegate_result",
+    "kick",
+    "wake"
+   ]
+  }
+ },
+ "SERVER_TURN_START": {
+  "value": "server_turn_start"
+ },
+ "SETTINGS_CARD": {
+  "value": "settings_card"
+ },
+ "SHARE_INBOX": {
+  "value": "share_inbox"
+ },
+ "STEERED": {
+  "value": "steered"
+ },
+ "SUBTYPE_BG_WAKE": {
+  "value": "bg_wake"
+ },
+ "SUBTYPE_CHAT_MOVED": {
+  "value": "chat_moved"
+ },
+ "SUBTYPE_CONTEXT_COMPRESSED": {
+  "value": "context_compressed"
+ },
+ "SUBTYPE_ENGINE_PROMPT_REFUSED": {
+  "value": "engine_prompt_refused"
+ },
+ "SUBTYPE_FILES_LATE": {
+  "value": "files_late"
+ },
+ "SUBTYPE_MACHINE_NOT_ANSWERING": {
+  "value": "machine_not_answering"
+ },
+ "SUBTYPE_MACHINE_RECONNECTING": {
+  "value": "machine_reconnecting"
+ },
+ "SUBTYPE_MEETING_AGENT_FAILED": {
+  "value": "meeting_agent_failed"
+ },
+ "SUBTYPE_MEETING_AGENT_LEFT": {
+  "value": "meeting_agent_left"
+ },
+ "SUBTYPE_MEETING_AGENT_STOPPED": {
+  "value": "meeting_agent_stopped"
+ },
+ "SUBTYPE_MEETING_CONCLUDED": {
+  "value": "meeting_concluded"
+ },
+ "SUBTYPE_MEETING_FAILED": {
+  "value": "meeting_failed"
+ },
+ "SUBTYPE_MEETING_STARTED": {
+  "value": "meeting_started"
+ },
+ "SUBTYPE_MEETING_TURN_END": {
+  "value": "meeting_turn_end"
+ },
+ "SUBTYPE_MEETING_TURN_START": {
+  "value": "meeting_turn_start"
+ },
+ "SUBTYPE_PHOTOS_NOT_ATTACHED": {
+  "value": "photos_not_attached"
+ },
+ "SUBTYPE_RUN_MODE": {
+  "value": "run_mode"
+ },
+ "SUBTYPE_SESSION_RELOADED": {
+  "value": "session_reloaded"
+ },
+ "SUBTYPE_SESSION_RESEEDED": {
+  "value": "session_reseeded"
+ },
+ "SUBTYPE_SET_ASIDE": {
+  "value": "set_aside"
+ },
+ "SUBTYPE_SOUND_AS_FILE": {
+  "value": "sound_as_file"
+ },
+ "SUBTYPE_TERMINAL_CLOSED_OVER_WORK": {
+  "value": "terminal_closed_over_work"
+ },
+ "SUBTYPE_TOOLS_INSTALLING": {
+  "value": "tools_installing"
+ },
+ "SUBTYPE_TOOL_REFUSED": {
+  "value": "tool_refused"
+ },
+ "SUBTYPE_TURN_DROPPED": {
+  "value": "turn_dropped"
+ },
+ "SUBTYPE_TURN_ENDED": {
+  "value": "turn_ended"
+ },
+ "SUBTYPE_TURN_WAITING": {
+  "value": "turn_waiting"
+ },
+ "SUBTYPE_UNDELIVERED_INPUT": {
+  "value": "undelivered_input"
+ },
+ "SWITCH_ENGINE_DENIED": {
+  "value": "switch_engine_denied"
+ },
+ "SYSTEM": {
+  "value": "system"
+ },
+ "SYSTEM_SUBTYPES": {
+  "value": {
+   "set": [
+    "bg_wake",
+    "chat_moved",
+    "context_compressed",
+    "engine_prompt_refused",
+    "files_late",
+    "machine_not_answering",
+    "machine_reconnecting",
+    "meeting_agent_failed",
+    "meeting_agent_left",
+    "meeting_agent_stopped",
+    "meeting_concluded",
+    "meeting_failed",
+    "meeting_started",
+    "meeting_turn_end",
+    "meeting_turn_start",
+    "photos_not_attached",
+    "run_mode",
+    "session_reloaded",
+    "session_reseeded",
+    "set_aside",
+    "sound_as_file",
+    "terminal_closed_over_work",
+    "tool_refused",
+    "tools_installing",
+    "turn_dropped",
+    "turn_ended",
+    "turn_waiting",
+    "undelivered_input"
+   ]
+  }
+ },
+ "SYSTEM_SUBTYPES_TRANSIENT": {
+  "value": [
+   "task_started",
+   "task_progress"
+  ]
+ },
+ "SatelliteUpdateFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "machine_id",
+    "str"
+   ],
+   [
+    "machine_name",
+    "str"
+   ],
+   [
+    "from_version",
+    "str"
+   ],
+   [
+    "to_version",
+    "str"
+   ],
+   [
+    "version",
+    "str"
+   ],
+   [
+    "started_at",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ],
+   [
+    "rolled_back_to",
+    "str"
+   ],
+   [
+    "attempts",
+    "int"
+   ],
+   [
+    "auto_update_paused",
+    "bool"
+   ],
+   [
+    "personal",
+    "bool"
+   ]
+  ]
+ },
+ "SatelliteUpdateSyncFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "inflight"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "inflight",
+    "list"
+   ]
+  ]
+ },
+ "ScheduleWakeFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "prompt",
+   "source",
+   "task_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "prompt",
+    "str"
+   ],
+   [
+    "task_id",
+    "NotRequired[str]"
+   ],
+   [
+    "source",
+    "NotRequired[str]"
+   ]
+  ]
+ },
+ "ServerInfoFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "build_id",
+   "updating",
+   "version"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "build_id",
+    "str"
+   ],
+   [
+    "version",
+    "str"
+   ],
+   [
+    "updating",
+    "NotRequired[bool]"
+   ]
+  ]
+ },
+ "ServerTurnStartFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "cause"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "cause",
+    "str"
+   ]
+  ]
+ },
+ "SettingsCardFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "catalog_version",
+   "label",
+   "setting"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "setting",
+    "str"
+   ],
+   [
+    "label",
+    "str"
+   ],
+   [
+    "catalog_version",
+    "int"
+   ]
+  ]
+ },
+ "ShareInboxFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "pending",
+    "int"
+   ],
+   [
+    "agents",
+    "list"
+   ]
+  ]
+ },
+ "SteeredFrame": {
+  "bases": [
+   "_PerChat",
+   "_QueueAttachments",
+   "_SteerMeta"
+  ],
+  "required": [
+   "text"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "images",
+    "list"
+   ],
+   [
+    "files",
+    "list"
+   ],
+   [
+    "card",
+    "dict"
+   ],
+   [
+    "event_data",
+    "dict"
+   ],
+   [
+    "queue_id",
+    "str"
+   ],
+   [
+    "message_id",
+    "int"
+   ],
+   [
+    "text",
+    "str"
+   ]
+  ]
+ },
+ "SwitchEngineDeniedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "message",
+    "str"
+   ],
+   [
+    "process_alive",
+    "bool"
+   ]
+  ]
+ },
+ "SystemFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "subtype",
+    "str"
+   ],
+   [
+    "message",
+    "str"
+   ],
+   [
+    "machine_name",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "agent_display_name",
+    "str"
+   ],
+   [
+    "agent_color",
+    "str"
+   ],
+   [
+    "round",
+    "int"
+   ],
+   [
+    "participants",
+    "list"
+   ],
+   [
+    "max_rounds",
+    "int"
+   ],
+   [
+    "max_turns",
+    "int"
+   ],
+   [
+    "meeting_id",
+    "str"
+   ],
+   [
+    "mcp",
+    "str"
+   ],
+   [
+    "pct",
+    "int"
+   ],
+   [
+    "phase",
+    "str"
+   ],
+   [
+    "terminal",
+    "bool"
+   ],
+   [
+    "resets_at",
+    "str"
+   ],
+   [
+    "why",
+    "str"
+   ]
+  ]
+ },
+ "TARGET_MISMATCH": {
+  "value": "target_mismatch"
+ },
+ "TASK_SPAWN": {
+  "value": "task_spawn"
+ },
+ "TEXT": {
+  "value": "text"
+ },
+ "THINKING": {
+  "value": "thinking"
+ },
+ "TITLE_UPDATED": {
+  "value": "title_updated"
+ },
+ "TODO_UPDATE": {
+  "value": "todo_update"
+ },
+ "TOOL_END": {
+  "value": "tool_end"
+ },
+ "TOOL_INFO": {
+  "value": "tool_info"
+ },
+ "TOOL_JOB": {
+  "value": "tool_job"
+ },
+ "TOOL_RESULT": {
+  "value": "tool_result"
+ },
+ "TOOL_START": {
+  "value": "tool_start"
+ },
+ "TRANSFER_DONE": {
+  "value": "transfer_done"
+ },
+ "TRANSFER_MACHINE_STATE": {
+  "value": "transfer_machine_state"
+ },
+ "TRANSFER_PROGRESS": {
+  "value": "transfer_progress"
+ },
+ "TRANSFER_STARTED": {
+  "value": "transfer_started"
+ },
+ "TRANSFER_STATE": {
+  "value": "transfer_state"
+ },
+ "TURN_COMPLETE": {
+  "value": "turn_complete"
+ },
+ "TURN_REFUSED": {
+  "value": "turn_refused"
+ },
+ "TargetMismatchFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "pinned_target",
+    "str"
+   ],
+   [
+    "pinned_label",
+    "str"
+   ],
+   [
+    "resolved_target",
+    "str"
+   ],
+   [
+    "resolved_label",
+    "str"
+   ]
+  ]
+ },
+ "TaskSpawnFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "description",
+    "str"
+   ],
+   [
+    "subagent_type",
+    "str"
+   ],
+   [
+    "run_in_background",
+    "bool"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ]
+  ]
+ },
+ "TextFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "content",
+   "note"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "content",
+    "str"
+   ],
+   [
+    "note",
+    "NotRequired[bool]"
+   ]
+  ]
+ },
+ "ThinkingFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "phase",
+    "str"
+   ],
+   [
+    "text",
+    "str"
+   ],
+   [
+    "estimated_tokens",
+    "int"
+   ],
+   [
+    "note",
+    "bool"
+   ]
+  ]
+ },
+ "TitleUpdatedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id",
+   "title"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ]
+  ]
+ },
+ "TodoUpdateFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "todos"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "todos",
+    "list"
+   ]
+  ]
+ },
+ "ToolEndFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "name",
+    "str"
+   ],
+   [
+    "tool_id",
+    "str"
+   ]
+  ]
+ },
+ "ToolInfoFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "name",
+    "str"
+   ],
+   [
+    "summary",
+    "str"
+   ],
+   [
+    "tool_input",
+    "Any"
+   ],
+   [
+    "file_path",
+    "str"
+   ]
+  ]
+ },
+ "ToolJobFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "answer",
+   "fraction",
+   "job_id",
+   "line",
+   "message",
+   "person",
+   "set_up_by",
+   "state",
+   "title"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "job_id",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "state",
+    "str"
+   ],
+   [
+    "fraction",
+    "float | None"
+   ],
+   [
+    "message",
+    "str"
+   ],
+   [
+    "person",
+    "str"
+   ],
+   [
+    "set_up_by",
+    "str"
+   ],
+   [
+    "line",
+    "NotRequired[str]"
+   ],
+   [
+    "answer",
+    "NotRequired[str]"
+   ]
+  ]
+ },
+ "ToolResultFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_name",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "summary",
+    "str"
+   ],
+   [
+    "result_content",
+    "str"
+   ],
+   [
+    "is_error",
+    "bool"
+   ]
+  ]
+ },
+ "ToolStartFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "name",
+    "str"
+   ],
+   [
+    "tool_id",
+    "str"
+   ]
+  ]
+ },
+ "TransferFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "transfer_id",
+    "str"
+   ],
+   [
+    "agent_slug",
+    "str"
+   ],
+   [
+    "rel_path",
+    "str"
+   ],
+   [
+    "filename",
+    "str"
+   ],
+   [
+    "kind",
+    "str"
+   ],
+   [
+    "bytes_total",
+    "int"
+   ],
+   [
+    "bytes_sent",
+    "int"
+   ],
+   [
+    "started_at",
+    "str"
+   ],
+   [
+    "machines",
+    "list"
+   ],
+   [
+    "done",
+    "bool"
+   ],
+   [
+    "machine_id",
+    "str"
+   ],
+   [
+    "state",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ],
+   [
+    "ok",
+    "bool"
+   ]
+  ]
+ },
+ "TurnCompleteFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "body",
+    "str"
+   ]
+  ]
+ },
+ "UI": {
+  "value": "ui"
+ },
+ "UNDELIVERED_NOT_READ": {
+  "value": "not_read"
+ },
+ "UNDELIVERED_QUEUED": {
+  "value": "queued"
+ },
+ "UNDELIVERED_STOPPED": {
+  "value": "stopped"
+ },
+ "UNDELIVERED_TURN_FAILED": {
+  "value": "turn_failed"
+ },
+ "URL": {
+  "value": "url"
+ },
+ "UiFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "token",
+    "str"
+   ],
+   [
+    "ui_url",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "height",
+    "int | None"
+   ],
+   [
+    "path",
+    "str"
+   ]
+  ]
+ },
+ "UrlFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "url",
+    "str"
+   ],
+   [
+    "title",
+    "str"
+   ],
+   [
+    "description",
+    "str"
+   ]
+  ]
+ },
+ "VIDEO": {
+  "value": "video"
+ },
+ "WAKE_SOURCE_CONTINUE": {
+  "value": "continue"
+ },
+ "WAKE_SOURCE_MOVE": {
+  "value": "move"
+ },
+ "WAKE_SOURCE_RELOAD": {
+  "value": "reload"
+ },
+ "WARMUP_FAILED": {
+  "value": "warmup_failed"
+ },
+ "WARMUP_FAILED_REASONS": {
+  "value": {
+   "set": [
+    "admin_oauth_only",
+    "auth_off",
+    "below_editor",
+    "local_only",
+    "no_pool",
+    "none",
+    "own_sub_expired",
+    "pool_cap",
+    "session_error",
+    "target_unavailable",
+    "throttled"
+   ]
+  }
+ },
+ "WARMUP_HEARTBEAT": {
+  "value": "warmup_heartbeat"
+ },
+ "WARMUP_READY": {
+  "value": "warmup_ready"
+ },
+ "WARMUP_STARTED": {
+  "value": "warmup_started"
+ },
+ "WIRE_OF_EVENT": {
+  "value": {
+   "dict": [
+    [
+     "text",
+     "text"
+    ],
+    [
+     "thinking",
+     "thinking"
+    ],
+    [
+     "tool_use",
+     "tool_start"
+    ],
+    [
+     "tool_input",
+     "tool_info"
+    ],
+    [
+     "tool_result",
+     "tool_end"
+    ],
+    [
+     "permission_request",
+     "permission_prompt"
+    ],
+    [
+     "subagent_start",
+     "task_spawn"
+    ],
+    [
+     "subagent_end",
+     "bg_agent_done"
+    ],
+    [
+     "bg_command_start",
+     "bg_command_spawn"
+    ],
+    [
+     "bg_command_end",
+     "bg_command_done"
+    ],
+    [
+     "workflow_start",
+     "workflow_start"
+    ],
+    [
+     "workflow_progress",
+     "workflow_progress"
+    ],
+    [
+     "workflow_end",
+     "workflow_end"
+    ],
+    [
+     "delegate_spawn",
+     "delegate_spawn"
+    ],
+    [
+     "check_verdict",
+     "check_verdict"
+    ],
+    [
+     "plan_mode",
+     "plan_mode"
+    ],
+    [
+     "system",
+     "system"
+    ],
+    [
+     "metadata",
+     "metadata"
+    ],
+    [
+     "todo_update",
+     "todo_update"
+    ],
+    [
+     "goal_update",
+     "goal_update"
+    ],
+    [
+     "context_compact",
+     "context_compact"
+    ],
+    [
+     "error",
+     "error"
+    ],
+    [
+     "queue_turn",
+     "queue_sent"
+    ],
+    [
+     "producer_done",
+     "done"
+    ]
+   ]
+  }
+ },
+ "WORKFLOW_END": {
+  "value": "workflow_end"
+ },
+ "WORKFLOW_PROGRESS": {
+  "value": "workflow_progress"
+ },
+ "WORKFLOW_START": {
+  "value": "workflow_start"
+ },
+ "WRAPUP": {
+  "value": "wrapup"
+ },
+ "WarmupFailedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "error",
+    "str"
+   ],
+   [
+    "reason",
+    "str"
+   ]
+  ]
+ },
+ "WarmupHeartbeatFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [
+   "chat_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ]
+  ]
+ },
+ "WarmupReadyFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "session_id",
+    "str | None"
+   ],
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "mode",
+    "str"
+   ],
+   [
+    "model",
+    "str"
+   ],
+   [
+    "needs_warmup",
+    "bool"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "execution_target",
+    "str"
+   ],
+   [
+    "execution_mode",
+    "str"
+   ],
+   [
+    "interactive",
+    "bool"
+   ],
+   [
+    "turn_open",
+    "bool"
+   ],
+   [
+    "fallback_reason",
+    "str | None"
+   ],
+   [
+    "offline_machine_name",
+    "str"
+   ],
+   [
+    "pinned_target",
+    "str"
+   ],
+   [
+    "pinned_label",
+    "str"
+   ],
+   [
+    "resolved_target",
+    "str"
+   ],
+   [
+    "resolved_label",
+    "str"
+   ]
+  ]
+ },
+ "WarmupStartedFrame": {
+  "bases": [
+   "TypedDict"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "agent",
+    "str"
+   ],
+   [
+    "execution_path",
+    "str"
+   ],
+   [
+    "execution_target",
+    "str"
+   ],
+   [
+    "new_chat",
+    "bool"
+   ]
+  ]
+ },
+ "WorkflowEndFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [
+   "tool_use_id"
+  ],
+  "total": true,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ]
+  ]
+ },
+ "WorkflowProgressFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "workflow_progress",
+    "list"
+   ]
+  ]
+ },
+ "WorkflowStartFrame": {
+  "bases": [
+   "_PerChat"
+  ],
+  "required": [],
+  "total": false,
+  "typeddict": [
+   [
+    "chat_id",
+    "str"
+   ],
+   [
+    "tool_use_id",
+    "str"
+   ],
+   [
+    "workflow_name",
+    "str"
+   ]
+  ]
+ },
+ "action_card_block": {
+  "function": "(card_id: 'str', title: 'str', text: 'str', note: 'str', buttons: 'list[dict]', options: 'list[dict]') -> 'dict'"
+ },
+ "client_frame": {
+  "function": "(msg: 'dict') -> 'dict'"
+ },
+ "list_card_block": {
+  "function": "(kind: 'str', filters: 'dict', title: 'str', person: 'str') -> 'dict'"
+ },
+ "persisted_of": {
+  "function": "(frame: 'str') -> 'str | None'"
+ },
+ "photos_not_attached_block": {
+  "function": "(count: 'int') -> 'dict'"
+ },
+ "settings_card_block": {
+  "function": "(setting: 'str', label: 'str', catalog_version: 'int') -> 'dict'"
+ }
+}

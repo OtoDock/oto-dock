@@ -12,11 +12,13 @@ this package without the platform.
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import NamedTuple, cast
 
 import config
@@ -108,8 +110,14 @@ def _cut_short_phrases() -> dict[str, str]:
 
 
 # The report's own line for what the caller must do (the delegation MCP asks
-# every worker for it): plain, bulleted, or in bold.
-_BLOCKED_ON_RE = re.compile(r"^\s*(?:[-*+>]\s+)?[*_]*\s*blocked on\s*[*_]*\s*:", re.IGNORECASE | re.MULTILINE)
+# every worker for it): plain, in bold, after a list's, a quote's, a
+# heading's or a number's mark. The one pattern of what a result carries and
+# of a lane that was cut short (``report_missing``). It reads every message a
+# lane writes, so a run of blanks stays inside its line and no two such runs
+# stand side by side: a message of blank lines costs its length.
+_BLOCKED_ON_RE = re.compile(
+    r"^[^\S\n]*(?:(?:[-*+>]|#{1,6}|\d{1,3}[.)])[^\S\n]+)?(?:[*_]+[^\S\n]*)?"
+    r"blocked on[^\S\n]*(?:[*_]+[^\S\n]*)?:", re.IGNORECASE | re.MULTILINE)
 # How ``_collect_lane_output_since`` labels a person's message in the lane.
 _INTERJECTED = "[User interjected]:"
 
@@ -190,47 +198,145 @@ def missing_report_note(cut_short: str, worker_chat_id: str) -> str:
     why = _cut_short_phrases().get(cut_short, "its turn ended early")
     cont = (f'delegate(continue_id="{worker_chat_id}")' if worker_chat_id
             else "delegate(continue_id=…)")
-    return (f"The worker ended without a report: {why}. Its last message "
-            f"below is not the outcome. Continue the lane with {cont} to get "
+    return (f"The worker ended without a report: {why}. Its last messages "
+            f"below are not the outcome. Continue the lane with {cont} to get "
             f"the report.")
 
 
+# The callback template's two words for what a lane brings: its report, or
+# every message of its round (``report_only`` of the collection below).
+REPORT_TOKEN, TRAIL_TOKEN = "{{report}}", "{{output}}"
+
+
+def left_out_note(count: int, worker_chat_id: str) -> str:
+    """The line in place of the messages a result leaves out."""
+    messages = "1 working message" if count == 1 else f"{count} working messages"
+    return (f'[{messages} left out. peek_session(chat_id="{worker_chat_id}", depth=50) '
+            f"shows the latest.]")
+
+
+class LaneOutput(NamedTuple):
+    """What a lane's result carries, and how many of the lane's messages it
+    leaves out."""
+    text: str
+    left_out: int = 0
+
+
+# A progress note past this length, or of more than one paragraph, is a
+# message of its own. One rule with the page's (``noteAsides``,
+# dashboard/src/lib/activityGroups.ts), which a test reads.
+ASIDE_MAX_CHARS = 280
+
+
+def _aside(note: str) -> bool:
+    """Whether a progress note is an aside, as the page folds it, and not a
+    message the page shows."""
+    text = note.strip()
+    return len(text) <= ASIDE_MAX_CHARS and "\n\n" not in text
+
+
+class _LaneRow(NamedTuple):
+    """A row of a lane's round: a person's, or the lane's own, a working
+    message when its engine marked it as a progress note and the page folds
+    it (``_aside``)."""
+    text: str
+    person: bool = False
+    working: bool = False
+
+
+# The last messages of the lane a result always carries: one of a round that
+# completed, three of any other.
+_LAST, _LAST_OF_A_CUT = 1, 3
+# The lane's messages after a person's that carry its reply. The first may be
+# the rest of a message the lane was writing when the person's came.
+_REPLY = 2
+
+
+def _carried(rows: list[_LaneRow], *, finished: bool) -> set[int]:
+    """The rows of a lane's round its result carries, by their index: a
+    person's messages, the lane's answers, and of its working messages those
+    a report or a reply may stand in. A short report with no line of its own
+    can still read as one of them."""
+    own = [i for i, row in enumerate(rows) if not row.person]
+    keep = {i for i, row in enumerate(rows) if not row.working}
+    keep.update(own[-(_LAST if finished else _LAST_OF_A_CUT):])
+    for i, row in enumerate(rows):
+        if row.person:
+            keep.update([j for j in own if j > i][:_REPLY])
+    report = next((i for i in own if _BLOCKED_ON_RE.search(rows[i].text)), None)
+    since: list[int] = []
+    for i in own:
+        # The lane's last message closes it as an answer does, when the turn
+        # ends on a tool call.
+        if rows[i].working and i not in (report, own[-1]):
+            since.append(i)
+            continue
+        if since:
+            # A report written before a closing tool call, then "Attached.":
+            # the longest working message since the answer before, and the
+            # last, where it is longer than this one.
+            longest = max(since, key=lambda j: len(rows[j].text))
+            keep.update(j for j in (longest, since[-1]) if len(rows[j].text) > len(rows[i].text))
+            since.clear()
+    if report is not None:
+        # From the report's first message to the end, working messages too.
+        keep.update(range(report, len(rows)))
+    return keep
+
+
 def _collect_lane_output_since(chat_id: str, after_id: int = 0,
-                               skip_row_id: int = 0, own_prompt: str = "") -> str:
-    """Batched delegate-lane collection: everything the lane produced after
-    the pre-run cursor — assistant turns verbatim, a PERSON's rows labelled
+                               skip_row_id: int = 0, own_prompt: str = "",
+                               until_id: int = 0, *, report_only: bool = False,
+                               finished: bool = True) -> LaneOutput:
+    """What a lane's round after the pre-run cursor brings its caller: the
+    lane's messages verbatim, a PERSON's rows labelled
     ``[User interjected]`` so the delegating agent sees redirects/steering in
     order (the platform's own rows, a delegated steer's included, are not a
-    person's). The run's own driven prompt is excluded: by row id when the
+    person's). ``report_only`` leaves the working messages out
+    (``_carried``; ``finished``: the round completed). The run's own driven
+    prompt is excluded: by row id when the
     run wrote it, by first-content-match otherwise (a lane from before the
     runs wrote their rows, where the transcript tailer backfilled it as a
     plain user row, possibly wrapped as pasted content and stamped — see
-    ``transcript_tool_events.prompt_key``)."""
+    ``transcript_tool_events.prompt_key``). ``until_id``: the last row it
+    takes (a later round's start), 0 for none."""
+    from core.events.common_events import ROW_ASSISTANT
+    from core.session.cut_turn import event_data
     from core.session.transcript_tool_events import prompt_key
     own_key = prompt_key(own_prompt)
     own_prompt_pending = bool(own_key) and not skip_row_id
-    messages = task_store.get_chat_messages(chat_id)
-    parts = []
-    for m in messages:
-        mid = m.get("id") or 0
-        if after_id and mid <= after_id:
-            continue
-        if skip_row_id and mid == skip_row_id:
-            continue
+    rows: list[_LaneRow] = []
+    spoke = False
+    # The whole round: a long one holds more rows than a chat's newest page.
+    for m in task_store.get_chat_messages_since({chat_id: after_id}, bare_events=True):
+        if until_id and m["id"] > until_id:
+            break
+        spoke, spoke_before = m["role"] == ROW_ASSISTANT, spoke
         content = m.get("content") or ""
-        if m["role"] == "assistant" and content:
-            parts.append(content)
-        elif _by_person(m) and content:
+        if not content.strip() or m["id"] == skip_row_id:
+            continue
+        if spoke:
+            working = event_data(m).get("note") is True and _aside(content)
+            if working and spoke_before and rows and rows[-1].working:
+                # Two rows of one message: an engine's summary of what it
+                # wrote, then words of its own, before one tool call.
+                rows[-1] = rows[-1]._replace(text=f"{rows[-1].text}\n\n{content}")
+            else:
+                rows.append(_LaneRow(content, working=working))
+        elif _by_person(m):
             if own_prompt_pending and prompt_key(content) == own_key:
                 own_prompt_pending = False
                 continue
-            parts.append(f"[User interjected]: {content}")
-    return "\n\n".join(parts)
+            rows.append(_LaneRow(f"{_INTERJECTED} {content}", person=True))
+    keep = _carried(rows, finished=finished) if report_only else set(range(len(rows)))
+    return LaneOutput("\n\n".join(row.text for i, row in enumerate(rows) if i in keep), len(rows) - len(keep))
 
 
 async def _await_lane_quiescence(chat_id: str, *, ceiling_seconds: float = 1800.0,
                                  settle_seconds: float = 5.0,
-                                 immediate_quiet_ok: bool = True) -> None:
+                                 immediate_quiet_ok: bool = True,
+                                 ends_at_ceiling: bool = False,
+                                 claim: object | None = None) -> None:
     """Wait until no live activity remains on a delegate lane's chat.
 
     A user may be steering the worker when its driven turn ends — a queued
@@ -244,22 +350,28 @@ async def _await_lane_quiescence(chat_id: str, *, ceiling_seconds: float = 1800.
     ``immediate_quiet_ok=False`` disables the first-probe fast path: an
     interrupted lane is quiet BECAUSE the user just stopped it — their
     redirect (and the worker's reply to it) is what the settle window is
-    there to capture."""
+    there to capture.
+
+    ``ends_at_ceiling``: a round that has not opened yet waits behind the
+    lane's turn, never ends it. A turn that still runs at the ceiling ends
+    the follow-up with its words (``LaneNotStarted``); a wedged pump returns,
+    for the reap. ``claim``: the asking round's own hold on the chat
+    (``settle_and_hold``), never waited for."""
     from core.events import input_queue
-    from core.events.stream_pump import _active_pumps
     from core.session import interactive_session
 
     start = time.monotonic()
     last_heartbeat = start
     quiet_since: float | None = None
     while True:
-        pump = _active_pumps.get(chat_id)
         # A message waiting in the chat's queue (or a turn starter about to
         # take it) still goes out as the lane's next turn.
-        busy = (pump is not None and not pump.is_done) or input_queue.busy(chat_id)
+        busy = _lane_turn_runs(chat_id) or input_queue.busy(chat_id, own=claim)
         if not busy:
             live = interactive_session.find_live_for_chat(chat_id)
             busy = live is not None and (live._turn_open or bool(live._prompt_queue))
+        if not busy:
+            busy = await judged_turn(chat_id, claim=claim)
         now = time.monotonic()
         if busy:
             quiet_since = None
@@ -270,6 +382,8 @@ async def _await_lane_quiescence(chat_id: str, *, ceiling_seconds: float = 1800.
         elif now - quiet_since >= settle_seconds:
             return
         if now - start >= ceiling_seconds:
+            if ends_at_ceiling and busy and not _lane_turn_wedged(chat_id):
+                raise LaneNotStarted(lane_words(LANE_STILL_BUSY, chat_id))
             logger.warning(
                 "Lane quiescence ceiling reached for chat %s "
                 "(%ss) — collecting anyway", chat_id[:8], int(ceiling_seconds)
@@ -284,6 +398,7 @@ async def _await_lane_quiescence(chat_id: str, *, ceiling_seconds: float = 1800.
 # Why a round on a lane's chat still waits, from the store (``_lane_waits``).
 LANE_WAITS_CUT = "cut"            # a cut turn of the chat nobody settled
 LANE_WAITS_EARLIER = "earlier"    # an earlier follow-up of the lane is still live
+LANE_WAITS_REPORT = "report"      # another run of the chat still owes its report
 _LANE_POLL_S = 2.0
 # A follow-up never starts a session beside a turn its machine may still
 # hold: at the gate's ceiling it ends with these words instead.
@@ -291,6 +406,11 @@ LANE_MACHINE_AWAY = ("The worker's machine has not come back, so this follow-up 
                      "started. Send it again with {call} once the machine is back.")
 LANE_NOT_TAKEN_UP = ("The lane's last turn was cut and has not been taken up again, so this "
                      "follow-up was not started. Send it again with {call} in a while.")
+
+
+#: What a follow-up says when the lane is still busy at the gate's ceiling: a
+#: turn, a waiting message or a terminal's open turn.
+LANE_STILL_BUSY = "The worker's chat is still busy. Send the follow-up again with {call} later."
 
 
 def lane_words(words: str, chat_id: str) -> str:
@@ -317,9 +437,12 @@ class LaneWait(NamedTuple):
 
 def _lane_waits(chat_id: str, run_id: str) -> LaneWait:
     """Why a round of ``run_id`` on a lane's chat must still wait: a cut turn
-    of the chat nobody settled, or an earlier follow-up of the lane still
-    live (rounds run in the order they were delegated). The run's own record
-    never holds it (a reopened run).
+    of the chat nobody settled, an earlier follow-up of the lane still live
+    (rounds run in the order they were delegated), or another run of the
+    chat whose report is still owed (``_report_owed``: read from the store,
+    never from the in-memory holds, which count this round's own). The run's
+    own record never holds it (a reopened run), and a round that opened
+    before a restart waits on no report.
 
     A cut turn's record is unsettled in four states, and a session started
     beside any of them would end the turn's process or run beside it:
@@ -359,15 +482,119 @@ def _lane_waits(chat_id: str, run_id: str) -> LaneWait:
         return LaneWait(LANE_WAITS_CUT, lane_words(words, chat_id), held=held, behind=behind)
     if earlier:
         return LaneWait(LANE_WAITS_EARLIER, behind=behind)
+    mine = next((r for r in rounds if r["id"] == run_id), None)
+    if (mine is None or not (mine.get("session_id") or "")) and _report_owed(chat_id, run_id):
+        return LaneWait(LANE_WAITS_REPORT)
     return LaneWait()
+
+
+#: This process's start: a report owed from before it holds a round for the
+#: settle's ceiling counted from here.
+_PROCESS_START = datetime.now(timezone.utc)
+
+
+def _report_owed(chat_id: str, run_id: str) -> bool:
+    """Another run of the chat owes its report, and it holds a round: for
+    the settle's ceiling counted from the later of its end and this
+    process's start. Synchronous: the DB executor."""
+    now = datetime.now(timezone.utc)
+    for row in task_store.owed_reports_of_chat(chat_id, run_id):
+        try:
+            ended = datetime.fromisoformat(row.get("completed_at") or "")
+        except ValueError:
+            ended = now
+        if ended.tzinfo is None:
+            ended = ended.replace(tzinfo=timezone.utc)
+        if (now - max(ended, _PROCESS_START)).total_seconds() < REPORT_SETTLE_CEILING_S:
+            return True
+    return False
 
 
 def _lane_turn_runs(chat_id: str) -> bool:
     """A turn runs on the lane's chat now (its pump is open): a taken-back
     turn among them (a replay's, the continue pass's)."""
-    from core.events.stream_pump import _active_pumps
-    pump = _active_pumps.get(chat_id)
-    return pump is not None and not pump.is_done
+    from core.session import turn_holder
+    return bool(turn_holder.taken({"id": chat_id}, (turn_holder.PUMP_RUNS,)))
+
+
+def _judged_row(chat_id: str) -> dict | None:
+    """The chat's row when it is a shared one (``visibility.judged``), None
+    for any other: a task run's chat is never judged, and a lane's only in a
+    chat the agent works in as itself while a person's own session is its
+    session, whose turn a round then waits for. Synchronous: the DB
+    executor."""
+    from core.session import visibility
+    chat = task_store.get_chat(chat_id) if chat_id else None
+    return chat if chat is not None and visibility.judged(chat) else None
+
+
+async def judged_turn(chat_id: str, *, claim: object | None = None) -> bool:
+    """A turn in any state on a shared chat a follow-up continues: the one
+    answer (``turn_holder.live``) on the chat's row, read on the loop after
+    the row (a card that waits, a key's turn before its pump, a first turn,
+    a delivery bringing a turn up, a starter holding the claim). A lane's
+    turn is its pump. A store that cannot be read holds nothing, as at the
+    lane gate.
+
+    A continuation after a usage limit that waits on the chat, and the first
+    turn it holds, are passed over for its person alone: that continuation
+    waits for the follow-up's round (``chat_move.open_turn`` counts it), so
+    the follow-up goes first and the continuation goes on after its round.
+    ``claim``: the round's own hold on the chat (``settle_and_hold``), which
+    is the round itself and no turn. Every reader of the follow-up asks
+    here."""
+    import psycopg
+
+    from core.session import turn_holder
+    from services.engines import pool_limits
+    from storage.pg import run_db
+    try:
+        chat = await run_db(_judged_row, chat_id)
+    except psycopg.Error:
+        return False
+    if chat is None:
+        return False
+    from core.events import input_queue
+    waiter = pool_limits.limit_waiter_person(chat_id)
+    own = set() if waiter is None else {("limit", waiter), ("first", waiter)}
+    found = turn_holder.live(chat, leave_out=own)
+    # The claim is the last fact ``live`` reads but a warm-up's: found as
+    # the round's own, nothing else holds the chat.
+    return found is not None and not (
+        input_queue.get(chat_id).holds(claim) and isinstance(found.token, tuple)
+        and found.token[:1] == ("claim",))
+
+
+async def settle_and_hold(chat_id: str, run_id: str, by: str) -> tuple[bool, object | None]:
+    """A round's last lane gate (``_settle_prior_lane``), then, with no
+    await after its last quiet read, the chat's claim for the round (``by``,
+    who set it up; it runs for no person): until its turn starts, a
+    person's send, a drain or a delivery finds the chat taken and its
+    message waits, so no turn of theirs is registered under the round's
+    pump or read as its report. A starter that took the chat during a
+    reap's wait is waited out and the gate read again. ``(reaped, claim)``,
+    no claim on a chat being deleted. The round frees it (``free_lane``)."""
+    from core.events import input_queue
+    reaped = False
+    while True:
+        reaped = await _settle_prior_lane(chat_id, run_id) or reaped
+        claim = input_queue.get(chat_id).try_claim("", by)
+        if claim is not None or input_queue.deleting(chat_id):
+            return reaped, claim
+        await _await_lane_quiescence(chat_id, ends_at_ceiling=True)
+        await asyncio.sleep(_LANE_POLL_S)
+
+
+def free_lane(chat_id: str, claim: object | None) -> None:
+    """A round's hold on its chat ends (a second call frees nothing)."""
+    from core.events import input_queue
+    input_queue.get(chat_id).release(claim)
+
+
+async def lane_busy(chat_id: str) -> bool:
+    """A turn the round waits behind before it opens: the chat's pump, or on
+    a shared chat a turn in any state (``judged_turn``)."""
+    return _lane_turn_runs(chat_id) or await judged_turn(chat_id)
 
 
 async def _await_lane_turn(chat_id: str, run_id: str, *,
@@ -404,6 +631,9 @@ async def _await_lane_turn(chat_id: str, run_id: str, *,
       come back, the pass has not taken it): the follow-up ends with its
       words (``LaneNotStarted``). A session started beside that turn would
       end its process.
+    * An earlier run's report still owed: the round goes on. That report
+      then collects the lane only up to this round's start
+      (``delivery._lane_until``).
 
     A store that cannot be read holds nothing."""
     import psycopg
@@ -445,6 +675,10 @@ async def _await_lane_turn(chat_id: str, run_id: str, *,
                     logger.warning("Lane gate ceiling reached for chat %s (%ss): an earlier "
                                    "follow-up is still live, going on", chat_id[:8], int(ceiling))
                     return
+            elif wait.why == LANE_WAITS_REPORT:
+                logger.warning("Lane gate ceiling reached for chat %s (%ss): an earlier run's "
+                               "report is still owed, going on", chat_id[:8], int(ceiling))
+                return
             elif not wait.held or stuck:
                 raise LaneNotStarted(wait.words)
         if now - last_heartbeat >= 60.0:
@@ -453,6 +687,14 @@ async def _await_lane_turn(chat_id: str, run_id: str, *,
                         ", behind an earlier follow-up" if wait.behind else "")
             last_heartbeat = now
         await asyncio.sleep(_LANE_POLL_S)
+
+
+def _lane_turn_wedged(chat_id: str) -> bool:
+    """The chat's open pump can no longer make progress (``_lane_pump_wedged``).
+    A terminal's turn or a waiting message is never wedged here."""
+    from core.events.stream_pump import _active_pumps
+    pump = _active_pumps.get(chat_id)
+    return pump is not None and not pump.is_done and _lane_pump_wedged(pump)
 
 
 def _lane_pump_wedged(pump) -> bool:
@@ -476,9 +718,10 @@ async def _settle_prior_lane(chat_id: str, run_id: str) -> bool:
     """Run-start lane gate: wait for the lane to be this round's by the
     store (``_await_lane_turn``: a cut turn nobody settled, an earlier
     follow-up; a turn that runs is never a reason to end the follow-up
-    there), then wait out a HEALTHY prior round / user turn (the
-    delivery-side quiescence gate never covered run START — the reap used to
-    cancel live turns), then reap only what is genuinely wedged. Returns True
+    there), then wait out a HEALTHY prior round / user turn, and on a shared
+    chat a turn in any state (``judged_turn``), never ending it (past the
+    ceiling the follow-up ends with its words instead), then
+    reap only what is genuinely wedged. Returns True
     when a reap happened — the round must then respawn, never reuse: a
     producer-cancel leaves the satellite's per-turn read loop running, so
     reusing would put two concurrent stdout readers on one CLI, while the
@@ -487,9 +730,11 @@ async def _settle_prior_lane(chat_id: str, run_id: str) -> bool:
     await _await_lane_turn(chat_id, run_id)
     prior = _active_pumps.get(chat_id)
     if prior is None or prior.is_done:
-        return False
-    if not _lane_pump_wedged(prior):
-        await _await_lane_quiescence(chat_id)
+        if not await judged_turn(chat_id):
+            return False
+        prior = None
+    if prior is None or not _lane_pump_wedged(prior):
+        await _await_lane_quiescence(chat_id, ends_at_ceiling=True)
         prior = _active_pumps.get(chat_id)
         if prior is None or prior.is_done:
             return False
@@ -497,18 +742,95 @@ async def _settle_prior_lane(chat_id: str, run_id: str) -> bool:
     return True
 
 
+#: Why a continue round closes its lane's live session before it starts.
+CLOSE_MODEL, CLOSE_ROLE, CLOSE_PAYER = "model-change", "above-role", "payer-change"
+#: A person's own session in a chat the agent works in as itself.
+CLOSE_PERSONS = "a-persons-session"
+#: A session built on an account that left the agent, or on a GitHub reach
+#: that changed since.
+CLOSE_ACCOUNT = "account-change"
+#: A call's own session that outlived its call, in a chat a call wrote for a
+#: person (``chat_rebuild.calls_leftover``).
+CLOSE_CALL = "a-calls-session"
+
+
+#: Why a continue that changes the worker's model is not typed into the
+#: chat's live terminal: a terminal keeps the model it runs.
+MODEL_TERMINAL_OPEN = ("The worker's chat has a live terminal open, and a follow-up is "
+                       "typed into that terminal on the model it runs. Continue without "
+                       "a model, or continue with it once the terminal is closed.")
+
+
+def runs_another_model(session_id: str, model: str) -> bool:
+    """The live session under ``session_id`` runs another model than
+    ``model``, by its holding layer's own record (a machine's session: the
+    model the machine reports when it is taken back). A continue changed
+    the worker's model and the round's own mark of it is gone (a restart).
+    False when the record names no model, or there is none."""
+    if not model or not session_id:
+        return False
+    from core.session.session_manager import find_layer_for_session
+    layer = find_layer_for_session(session_id)
+    record = layer.record_of(session_id) if layer is not None else None
+    held = str(getattr(record, "model", "") or "")
+    return bool(held) and held != model
+
+
+async def close_reason(task, session_id: str, chat_id: str, *, model: str = "") -> str:
+    """Why a continue round closes the lane's live session and resumes the
+    conversation in a new one, "" when it may keep it: the continue changed
+    the worker's model (its mark, or the live session runs another model
+    than the round's ``model``), the session was built above the role the round
+    keeps (a round never rides a session that runs above its stored role),
+    the session was built on an account that left the agent or on a GitHub
+    reach that changed since (``CLOSE_ACCOUNT``: the round that ran at the
+    change ended on it, the next builds again), the session is a person's own
+    in a chat the agent works in as itself
+    (``spender.names_the_round``: whoever pays, it carries no turn nobody
+    typed), or another person continued the lane and pays for this round,
+    never while a limit's continuation holds the chat. A call's own session
+    that outlived its call is never ridden (``CLOSE_CALL``, the one rule)."""
+    from core.config import spender
+    from core.session import chat_rebuild, session_state
+    from services.remote import chat_reload
+    from storage import database as task_store
+    from storage.pg import run_db
+    if await run_db(lambda: chat_rebuild.calls_leftover(task_store.get_chat(chat_id), session_id)):
+        return CLOSE_CALL
+    if task.respawn_for_model or runs_another_model(session_id, model):
+        return CLOSE_MODEL
+    if not chat_rebuild.within_cap(task.role_cap, session_state.built_role(session_id)):
+        return CLOSE_ROLE
+    if session_state.runs_built_before_change(session_id) or await run_db(_account_left, session_id):
+        return CLOSE_ACCOUNT
+    if not await run_db(spender.names_the_round, chat_id, session_id):
+        return CLOSE_PERSONS
+    if not chat_reload.waiting(chat_id) and await run_db(serves_another_payer, session_id, task):
+        return CLOSE_PAYER
+    return ""
+
+
+def _account_left(session_id: str) -> bool:
+    """Whether an account the session's tools were built on left the
+    agent's own set (``offboarding_sessions.account_left``). Synchronous."""
+    from core.session import session_state
+    from services.agents import offboarding_sessions
+    ctx = session_state.get_session_security(session_id)
+    return bool(getattr(ctx, "agent_accounts", ())) and offboarding_sessions.account_left(ctx)
+
+
 async def _try_reuse_warm_session(
-    layer, agent_cfg, session_id: str, run_id: str,
+    layer, agent_cfg, session_id: str, run_id: str, *, cap: str = "",
 ) -> bool:
     """A2 reuse decision for a delegate continue round: True = drive the turn
     on the already-alive warm REMOTE session instead of respawning.
 
     Remote-only: local start_session already reuses an alive process and
     re-stamps identity/binding internally, but the remote spawn path commands
-    the satellite, whose stale-live guard KILLS the existing CLI (the
-    2026-07-20 incident destroyed a healthy worker mid-round this way).
-    Every fall-through lands on the respawn path — the correct cleanup for
-    dead/reaped/foreign states. Conditions:
+    the satellite, whose stale-live guard KILLS the existing CLI (a
+    healthy worker mid-round included). Every fall-through lands on the
+    respawn path — the correct cleanup for dead/reaped/foreign states.
+    Conditions:
     - the resolved layer is the remote layer, it holds the session alive,
       no turn in flight, process not known-dead;
     - the session lives on the machine this run resolved to;
@@ -516,9 +838,11 @@ async def _try_reuse_warm_session(
       the lane chat runs under the viewer's context/subscription/env — a
       task round must not ride it;
     - the session is bound to the round's payer (``spender.serves``): a lane
-      continued by another person pays for that round, on their account."""
+      continued by another person pays for that round, on their account;
+    - the session was built at or below the role the round keeps (``cap``,
+      ``chat_rebuild.within_cap``)."""
     from core.config import spender
-    from core.session import session_state as _state
+    from core.session import chat_rebuild, session_state as _state
     from core.session.session_manager import _remote_layer
     if _remote_layer is None or layer is not _remote_layer:
         return False
@@ -529,6 +853,8 @@ async def _try_reuse_warm_session(
                              platform_machine=info.compute):
         return False
     if not (_state._sessions.get(session_id) or {}).get("is_task"):
+        return False
+    if not chat_rebuild.within_cap(cap, _state.built_role(session_id)):
         return False
     payer = spender.Spender(getattr(agent_cfg, "subscription_user_sub", "") or None, "round")
     if not await asyncio.to_thread(spender.serves, session_id, payer):
@@ -542,24 +868,55 @@ async def _try_reuse_warm_session(
     return True
 
 
-async def _close_for_model_change(session_id: str, run_id: str, *, slot_target: str,
-                                  reason: str = "model-change") -> bool:
-    """Close a continued lane's live session before a round that changed the
-    worker's model (``TaskDefinition.respawn_for_model``), or its payer
-    (``reason`` ``payer-change``: a lane continued by another person), so
-    the round's spawn resumes the conversation on the new model or account:
-    a live local process would be reused as it is, and a warm remote one
-    ridden.
 
-    Called after the round's last lane gate, so no turn of the lane is open;
-    the close runs under the holding layer's session lock, which a delivery
-    wake into the session holds while it sends. Background work the old
+async def retake_task_slot(session_id: str, *, target: str, execution_path: str | None,
+                           mcp_config_path: str, ring_key: str) -> None:
+    """A run's slot taken again inside the run (its build put it on another
+    box than the one it waited on, or a model change closed its session):
+    blocking up to the admin's bound, past which the run ends refused
+    (``SlotWaited``)."""
+    from core import concurrency
+    from core.concurrency_scan import BUSY_WAITED, SlotWaited, task_wait_s
+    admission = await concurrency.acquire(session_id, "task", target=target, execution_path=execution_path,
+                                          blocking=True, mcp_config_path=mcp_config_path, ring_key=ring_key,
+                                          wait_s=task_wait_s())
+    if admission.reason == BUSY_WAITED:
+        raise SlotWaited(admission.user_message)
+
+async def _close_for_model_change(session_id: str, run_id: str, *, slot_target: str,
+                                  reason: str = CLOSE_MODEL, retake: bool = True,
+                                  chat_id: str = "", execution_path: str = "",
+                                  mcp_config_path: str = "", ring_key: str = "",
+                                  claim: object | None = None) -> bool:
+    """Close a continued lane's live session before a round that changed the
+    worker's model (``TaskDefinition.respawn_for_model``), its payer
+    (``reason`` ``payer-change``: a lane continued by another person), that
+    keeps a role below the one the session was built with, or whose session
+    is a person's own (``close_reason``), so the round's spawn resumes the
+    conversation on the new model, account or role, as itself: a live local
+    process would be reused as it is, and a warm remote one ridden.
+
+    Called after the round's last lane gate, which waited out the lane's
+    pump. On a shared chat (``chat_id``) the one answer is read again right
+    before the close, and while it names a turn in any state the close
+    waits for that turn as the gate does (``judged_turn``), the round's own
+    hold on the chat (``claim``) passed over. The answer is
+    read before the close waits for the session's lock, and the close asks
+    for no idle session: a turn that starts during that wait is closed with
+    the session, and a wedged pump is closed on purpose
+    (``_lane_turn_wedged``). The close runs under the holding layer's
+    session lock, which a delivery wake into the session holds while it
+    sends. Background work the old
     process still ran ends with it. The close releases the admission slot
-    under ``session_id``, which is also this round's: it is taken back
-    (blocking, as the round's own ``task_slot`` took it) so the new process
-    is counted. Returns True when a live session was closed."""
+    under ``session_id``. When that is also this round's (``retake``) it is
+    taken back (blocking, as the round's own ``task_slot`` took it, sized by
+    the round's engine and MCP config) so the new process is counted; a
+    follow-up's own slot already counts it. Returns True when a live session
+    was closed."""
     from core.session import chat_rebuild
     from core.session.session_manager import find_layer_for_session
+    while chat_id and await judged_turn(chat_id, claim=claim) and not _lane_turn_wedged(chat_id):
+        await _await_lane_quiescence(chat_id, ends_at_ceiling=True, claim=claim)
     held = find_layer_for_session(session_id) is not None
     # Inside the run, so never an idle check: the round's last lane gate
     # passed, and the lock is what a delivery into the session holds. The
@@ -581,8 +938,9 @@ async def _close_for_model_change(session_id: str, run_id: str, *, slot_target: 
         "Task %s: closed live session %s (%s), the round resumes it",
         run_id, session_id[:8], reason
     )
-    from core import concurrency
-    await concurrency.acquire(session_id, "task", target=slot_target, blocking=True)
+    if retake:
+        await retake_task_slot(session_id, target=slot_target, execution_path=execution_path or None,
+                               mcp_config_path=mcp_config_path, ring_key=ring_key)
     return True
 
 
@@ -647,8 +1005,8 @@ async def _reap_prior_lane_pump(chat_id: str, run_id: str) -> None:
     await chat_writer.drain(chat_id, timeout=5.0)
 
 
-# Mirrors ws/dashboard.py's STALE_TURN_SECS (event silence that ARMS a
-# liveness probe — not death by itself; see the Mode D incident note there).
+# Mirrors ws/dashboard_chat_state.py's STALE_TURN_SECS (event silence that ARMS a
+# liveness probe — not death by itself; see the note there).
 _STALL_PROBE_SECS = 90.0
 _WATCHDOG_SLICE_S = 60.0
 
@@ -737,13 +1095,26 @@ async def _watch_task_pump(layer, pump, run_id: str, chat_id: str,
             logger.exception(
                 "Task watchdog: prepare_resume failed run=%s", run_id
             )
-        raise _TaskTurnStalled(f"reaped by platform: {reason}")
+        raise _TaskTurnStalled(RUN_STALLED)
 
+
+#: Why the platform ended a run whose turn stopped answering, as its row,
+#: its delegator and its page read it (the cause is in the watchdog's log
+#: line and on the turn's lost ending).
+RUN_STALLED = "It stopped answering, and the platform ended it."
+
+
+#: How long a report's collection waits for its lane to go quiet, and how
+#: long of quiet it waits for after a person's Stop (their redirect and the
+#: worker's answer to it are what that wait is for).
+REPORT_SETTLE_CEILING_S = 1800.0
+STOP_SETTLE_S = 120.0
 
 # A run owes its report from its start until its output is collected
-# (``delivery._finalize_and_deliver``): keyed by the run's chat and by its
-# session (a sibling chat can name the same session), counted because a
-# continue round can start while the previous run's collection still waits.
+# (``run_end.send``'s collection, ``delivery.finish_report``): keyed by the
+# run's chat and by its session (a sibling chat can name the same session),
+# counted because a continue round can start while the previous run's
+# collection still waits.
 _report_holds: dict[str, int] = {}
 
 
@@ -787,9 +1158,9 @@ async def tell_chat_waits(agent: str, chat_id: str, person: str,
     from services.notifications import notification_manager
     await notification_manager.fire_notification(
         "A chat waits on your answer",
-        f"{agent} was woken in a chat (a delegated result, a scheduled wake, a "
-        f"finished background job or a message sent with an API key) and its next "
-        f"step waits for your answer there. Open the chat to answer.",
+        f"{agent} woke up in a chat, and its next step waits for your answer there. "
+        "A delegated result, a scheduled wake-up, finished background work or a "
+        "message sent with an API key woke it. Open the chat to answer.",
         severity="info", scope="user", target=who, source="delegation",
         agent_slug=agent, chat_id=chat_id,
     )
@@ -803,6 +1174,8 @@ def hold_report(*keys: str) -> None:
 
 def release_report(*keys: str) -> None:
     for key in keys:
+        if not key:
+            continue
         n = _report_holds.get(key, 0) - 1
         if n > 0:
             _report_holds[key] = n
@@ -816,17 +1189,20 @@ def report_pending(chat_id: str, session_id: str) -> bool:
 
 
 def drives_own_session(chat: dict | None, session_id: str) -> bool:
-    """Whether ``chat`` is a dashboard or task chat whose row names
-    ``session_id``: a turn on it can run as the chat's own (a phone chat,
-    and a session the chat no longer runs, a meeting participant's on the
-    meeting's chat among them, cannot)."""
+    """Whether ``chat`` is a task chat, or one that runs as a person's chat
+    (``visibility.runs_as_chat``), whose row names ``session_id``: a turn on
+    it can run as the chat's own (a conversation, a chat while a call holds
+    it, a call's session that outlived its call, and a session the chat no
+    longer runs, a meeting participant's on the meeting's chat among them,
+    cannot)."""
     from core.session import session_kind
-    from core.session.visibility import is_phone_chat_owner
+    from core.session.chat_rebuild import calls_leftover
+    from core.session.visibility import runs_as_chat
     if not chat or not session_id or chat.get("session_id") != session_id:
         return False
-    if session_kind.of_chat(chat) not in (session_kind.DASHBOARD, session_kind.TASK):
-        return False
-    return not is_phone_chat_owner(chat.get("user_sub") or "")
+    if session_kind.of_chat(chat) is session_kind.TASK:
+        return True
+    return runs_as_chat(chat) and not calls_leftover(chat, session_id)
 
 
 def takes_chat_contract(chat: dict | None, session_id: str) -> bool:
@@ -859,6 +1235,44 @@ async def _chat_turn_produce(layer, session_id: str, prompt: str,
         await event_queue.put(CommonEvent(type=ERROR, data={"message": str(e)}))
     finally:
         await event_queue.put(CommonEvent(type=PRODUCER_DONE, data={}))
+
+
+#: Who typed the cut turn the continue pass goes on with ("" nobody), for the
+#: turn it starts inside ``continued_by``.
+_continued_typist: contextvars.ContextVar[str] = contextvars.ContextVar("continued_typist", default="")
+
+
+@contextlib.contextmanager
+def continued_by(typist: str):
+    """The continue pass's turn started inside goes on with a cut turn that
+    ``typist`` typed ("" nobody), as the cut record keeps it
+    (``open_turns.FACTS``): its pump names that typist (``_typist_of``)."""
+    token = _continued_typist.set(typist)
+    try:
+        yield
+    finally:
+        _continued_typist.reset(token)
+
+
+def lane_typist(task) -> str:
+    """The person whose limit a run's tool fees count in beside its payer's
+    rows: the one whose typed turn delegated the lane. "" for every other
+    run: a person's Run now of an agent's task stays the agent's, as its
+    scheduled runs are (its start still reads that person's limit)."""
+    from services.scheduler import task_kinds
+    return (task.typist or "") if task.task_type == task_kinds.DELEGATE else ""
+
+
+def _typist_of(source: str, person: str) -> str:
+    """Who typed a turn the platform drives ("" nobody): a key's message is
+    its person's (``chat_rebuild.TYPED``), a cut turn the continue pass goes
+    on with is whoever typed that turn (``continued_by``), and every other
+    turn (a result, a wake, a review) nobody's."""
+    from core.session import chat_rebuild
+    from ws import wire_events as wire
+    if source in chat_rebuild.TYPED:
+        return person
+    return _continued_typist.get() if source == wire.WAKE_SOURCE_CONTINUE else ""
 
 
 async def _run_echo_turn_pumped(layer, session_id: str, chat_id: str,
@@ -897,8 +1311,10 @@ async def _run_echo_turn_pumped(layer, session_id: str, chat_id: str,
     ``source``: what started the turn, as ``chat_rebuild.rebuild_and_resume``
     names it.
     """
+    from core.events.pump_rows import read_scope
     from core.events.stream_pump import ChatStreamPump, _active_pumps
     from core.events.task_producer import task_produce
+    from core.execution_layer import watching_prompt
     from core.session import visibility as _vis
     from core.session.session_state import get_permission_queue
     from storage.pg import run_db
@@ -920,17 +1336,23 @@ async def _run_echo_turn_pumped(layer, session_id: str, chat_id: str,
         return None   # a review never runs inside a run's report
     echo_id = f"echo-{chat_id[:8]}"
     event_queue: asyncio.Queue = asyncio.Queue()
-    producer = asyncio.create_task(
-        _chat_turn_produce(layer, session_id, result_prompt, event_queue)
-        if chat_turn else task_produce(
-            layer, session_id, result_prompt, event_queue, echo_id, settle_timeout=30.0))
+
+    async def _produce() -> None:
+        await read_scope(pump)
+        # The layer marks the send (``execution_layer.prompt_handed``): until
+        # then the records the pump took are still the store's to have back.
+        with watching_prompt(pump):
+            await (_chat_turn_produce(layer, session_id, result_prompt, event_queue)
+                   if chat_turn else task_produce(
+                       layer, session_id, result_prompt, event_queue, echo_id, settle_timeout=30.0))
+    producer = asyncio.create_task(_produce())
     pump = ChatStreamPump(
         chat_id=chat_id,
         session_id=session_id,
         producer=producer,
         event_queue=event_queue,
         perm_queue=get_permission_queue(session_id),
-        scope="agent" if _vis.is_shared_only(agent) else "user",
+        scope=_vis.SCOPE_AGENT,   # until ``read_scope``
         driver_tells_parked=True,   # _tell_parked below
     )
     # Who the platform runs this turn for and what started it (a delegated
@@ -938,7 +1360,14 @@ async def _run_echo_turn_pumped(layer, session_id: str, chat_id: str,
     # with these whether it goes on (``pool_limits.after_limit``). A caller
     # that names no source (a review, a monitor) keeps the limit's card.
     pump.driven_for, pump.driven_by = person or "", source
+    pump.typed_by = _typist_of(source, person or "")
+    # The stored records the delivery carries become this pump's as it
+    # registers, and the delivery's take is marked with no await between:
+    # unsent, the pump's end puts them back; a refusal at once is the rung's.
+    from services.scheduler import delivery as _delivery
+    pump.carried, pump.refusal_is_the_rungs = _delivery.take_carried(), True
     _active_pumps[chat_id] = pump
+    _delivery._took()
     q.release(claim)
     pump.start()
 
@@ -951,6 +1380,9 @@ async def _run_echo_turn_pumped(layer, session_id: str, chat_id: str,
     with contextlib.suppress(_TaskTurnStalled):
         await _watch_task_pump(layer, pump, echo_id, chat_id, session_id,
                                      on_parked=_tell_parked)
+    # The ended turn goes back to the ladder whose rung ran it.
+    from core.session import session_delivery
+    session_delivery.turn_ran(pump)
     if chat_turn:
         from core.events.pump_bg_monitors import arm_bg_monitors
         arm_bg_monitors(layer, session_id, chat_id)

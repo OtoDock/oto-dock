@@ -27,7 +27,7 @@ Credential schemas are read from MCP manifests via mcp_registry.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +38,7 @@ from auth import github_reach
 from auth.github_reach import Reach
 from core import layout
 from core.session.visibility import SCOPE_USER
+from services.infra import git_writer
 from storage import database as task_store
 from storage.identity import credential_store, oauth_app_kinds
 from storage.mcp import mcp_store
@@ -49,6 +50,8 @@ logger = logging.getLogger("otodock")
 
 # The credential type of an MCP that signs in with one person's own account.
 PER_USER = "per_user"
+# The credential type of an MCP an admin's shared key serves.
+INFRA = "infra"
 
 # The installation token's life margins (services/oauth/github_apps.py).
 MIN_REMAINING_S = 300
@@ -87,8 +90,15 @@ class ResolvedCredentials:
     bash_env_keys: set[str] = field(default_factory=set)
     # Per-MCP command-line credentials (``git_credential_helper`` manifests):
     # the token by reference, fetched per command through the broker; the
-    # config builder puts each on its MCP's bundle.
+    # config builder puts the one of each host's owner (``git_owner``) on its
+    # MCP's bundle.
     cli_credentials: dict[str, CliCredential] = field(default_factory=dict)
+    # git's hosts: the tools that delivered settings and a credential for one,
+    # in the agent's order ``(mcp, host)``, the hosts of tools withheld here,
+    # and each host's owner (``settle_git_hosts``).
+    git_order: list[tuple[str, str]] = field(default_factory=list)
+    git_withheld: list[str] = field(default_factory=list)
+    git_owner: dict[str, str] = field(default_factory=dict)
     # Per-MCP account tokens a stdio tool holds in its own environment
     # (``mcp_env_injection``): the value's reference, read at every fetch.
     token_credentials: dict[str, TokenCredential] = field(default_factory=dict)
@@ -129,6 +139,13 @@ class AccountNeedsReconnect(Exception):
 # The reason an MCP whose own server refused the file's token reads
 # (``services/oauth/token_refusals.py`` writes the mark).
 REFUSED_REASON = "refused"
+# Why a token GitHub narrowed for an account of OtoDock's GitHub App
+# (``services/oauth/github_scoped.py``) cannot serve: its life ended while the
+# worker renews it, GitHub's answers no longer hold the list, the list
+# changed or the account went.
+SCOPED_RENEWING = "github_scoped_renewing"
+SCOPED_NOT_HELD = "github_scoped_not_held"
+SCOPED_CHANGED = "github_scoped_changed"
 # ``extra.refused_by``: ``{<manifest name>: {"at": <iso>, "methods": [...]}}``,
 # one entry per MCP whose server refused the token, so another MCP of the
 # same file keeps its own verdict.
@@ -153,17 +170,21 @@ def account_unusable_reason(raw: dict, manifest, *, refused: bool = True) -> str
     """Why a token file cannot serve a session on this manifest, or ``""``:
     the file's own verdict (``oauth_account_store.token_dead_reason``), an
     installation token past its hour (the worker re-mints it; a session
-    never carries an expired one), the token-origin invariant of a
+    never carries an expired one), a token GitHub narrowed whose account no
+    longer serves, which is dead or past its life
+    (``github_scoped.dead_reason``), the token-origin invariant of a
     manifest that names its own authorization server
     (``mcp_authorization.token_origin_problem``), and the manifest's own
     MCP server refusing the token (``REFUSED_REASON``). ``refused=False``
     leaves that last one out: the gateway keeps forwarding for a session
     that already holds the MCP, so an answered call can clear the mark."""
-    from services.oauth import mcp_authorization, oauth_account_store
+    from services.oauth import github_scoped, mcp_authorization, oauth_account_store
     dead = oauth_account_store.token_dead_reason(raw)
     if dead:
         return dead
     extra = raw.get("extra") or {}
+    if github_scoped.is_scoped(raw):
+        return github_scoped.dead_reason(raw)
     if isinstance(extra, dict) and str(extra.get("flow") or "") == oauth_app_kinds.INSTALLATION_FLOW:
         expiry = oauth_account_store._parse_expiry(str(raw.get("expires_at") or ""))
         if expiry is None or expiry <= datetime.now(timezone.utc):
@@ -184,7 +205,7 @@ _RECONNECT_WORDING = {
     "issuer_changed": "the vendor's authorization server moved",
     REFUSED_REASON: "the vendor no longer accepts the account's access",
 }
-# An installation binding's reasons carry their own remedy.
+# An installation binding's reasons and a narrowed token's carry their own remedy.
 _INSTALLATION_WORDING = {
     oauth_app_kinds.APP_KEY_REJECTED: (
         "GitHub refused this install's GitHub App credentials; an admin updates them "
@@ -208,6 +229,12 @@ _INSTALLATION_WORDING = {
     oauth_app_kinds.INSTALLATION_REACH_OUTDATED: (
         "a repository the agent may reach is no longer in the installation; a manager "
         "picks the repositories again in Agent Settings, MCPs"),
+    SCOPED_RENEWING: "the agent's GitHub token is being renewed; try again in a few minutes",
+    SCOPED_NOT_HELD: (
+        "GitHub no longer lists the repositories this agent may reach; a manager picks "
+        "them again in Agent Settings, MCPs"),
+    SCOPED_CHANGED: (
+        "what this agent may do on GitHub changed; new work uses the new setting"),
 }
 
 
@@ -468,6 +495,7 @@ def resolve_credentials(
     team_floor_refusal: str = "",
     exit_carries: bool = False,
     git_exit: Mapping[str, str] | None = None,
+    may_mint: bool = False,
 ) -> ResolvedCredentials:
     """Resolve all credentials for a session's MCPs. Synchronous — call via asyncio.to_thread.
 
@@ -495,6 +523,10 @@ def resolve_credentials(
             token, the machine's exit variables (``credential_exit
             .machine_env``): git's entries then name the exit as the host's
             proxy and the machine's bundle as its trust file.
+        may_mint: a session's build, the one caller that may ask the relay
+            and GitHub for a token GitHub narrows to a list
+            (``github_scoped.ensure_held_token``); every other caller takes
+            a narrowed file that is ready, or today's checks.
     """
     from services.mcp import mcp_registry
 
@@ -564,7 +596,8 @@ def resolve_credentials(
                         mcp_name, cred_schema, user_sub, task_scope,
                         agent_name=agent_name, cli_credentials=result.cli_credentials,
                         token_credentials=result.token_credentials,
-                        only_owner=only_owner, picked=picks, git_exit=git_exit, **choice_kw(account_choices),
+                        only_owner=only_owner, picked=picks, git_exit=git_exit, may_mint=may_mint,
+                        **choice_kw(account_choices),
                     )
                 except AccountNeedsReconnect as needs:
                     result.excluded_mcps.add(mcp_name)
@@ -577,7 +610,9 @@ def resolve_credentials(
                     result.exclusion_reasons[mcp_name] = f"{label}: {why}."
                     continue
                 if oauth_env is not None:
-                    result.env_vars.update(oauth_env)
+                    if _GIT_COUNT in oauth_env:
+                        result.git_order.append((mcp_name, _git_host_of(manifest)))
+                    result.env_vars.update({k: v for k, v in oauth_env.items() if not k.startswith(_GIT_PREFIX)})
                     result.env_by_mcp[mcp_name] = oauth_env
                     # OAuth env = the git helper entries (GIT_CONFIG_*,
                     # bash-only, no covered value; on a Linux computer whose
@@ -604,7 +639,7 @@ def resolve_credentials(
                     if user_sub and task_scope == "user":
                         result.exclusion_reasons[mcp_name] = (
                             f"{label} is not connected. "
-                            f"Connect your {label} account in Settings > Integrations."
+                            f"Connect your {label} account in User Settings, Integrations."
                         )
                     elif chosen_account_gone(mcp_name, agent_name, account_choices):
                         result.exclusion_reasons[mcp_name] = _chosen_gone_reason(label)
@@ -612,11 +647,10 @@ def resolve_credentials(
                         result.exclusion_reasons[mcp_name] = _personal_only_reason(label)
                     else:
                         result.exclusion_reasons[mcp_name] = (
-                            f"No service account configured for {label}. "
-                            f"This agent acts with its own service identity here "
-                            f"(shared/agent scope) — a manager must bind one of "
-                            f"their connected {label} accounts as this agent's "
-                            f"service account in Agent Settings > MCPs."
+                            f"No service account is set up for {label}. "
+                            "Here the agent acts as itself. A manager picks "
+                            f"one of their connected {label} accounts for it "
+                            "in the agent's settings, MCPs."
                         )
                 continue
 
@@ -632,10 +666,10 @@ def resolve_credentials(
                 result.excluded_mcps.add(mcp_name)
                 result.exclusion_reasons[mcp_name] = (
                     f"{label} needs {fields}, which your account does not hold yet. "
-                    f"Update the account in Settings > Integrations."
+                    f"Update the account in User Settings, Integrations."
                     if user_sub and task_scope == "user" else
-                    f"The account bound to {label} for this agent lacks {fields}; "
-                    f"its owner updates it in Settings > Integrations."
+                    f"The account chosen for {label} on this agent lacks {fields}. "
+                    "Its owner updates it in User Settings, Integrations."
                 )
                 continue
             if env_vars is not None:
@@ -648,7 +682,7 @@ def resolve_credentials(
                 if user_sub and task_scope == "user":
                     result.exclusion_reasons[mcp_name] = (
                         f"{cred_schema.get('label', mcp_name)} is not configured. "
-                        f"Set up your credentials in Settings > Integrations."
+                        f"Set up your credentials in User Settings, Integrations."
                     )
                 elif chosen_account_gone(mcp_name, agent_name, account_choices):
                     result.exclusion_reasons[mcp_name] = _chosen_gone_reason(
@@ -658,18 +692,18 @@ def resolve_credentials(
                         cred_schema.get("label", mcp_name))
                 else:
                     result.exclusion_reasons[mcp_name] = (
-                        f"No service account configured for "
+                        f"No service account is set up for "
                         f"{cred_schema.get('label', mcp_name)}. "
-                        f"This agent acts with its own service identity here "
-                        f"(shared/agent scope) — a manager must bind one of "
-                        f"their connected accounts as this agent's service "
-                        f"account in Agent Settings > MCPs."
+                        "Here the agent acts as itself. A manager picks one "
+                        "of their connected accounts for it in the agent's "
+                        "settings, MCPs."
                     )
             continue
 
         # Unknown type — treat as available (no credentials needed)
         result.available_mcps.add(mcp_name)
 
+    settle_git_hosts(result)
     result.accounts = {m: ref for m, ref in picks.items() if m in result.available_mcps}
     if not (user_sub and task_scope == SCOPE_USER):
         result.agent_accounts = dict(result.accounts)
@@ -697,18 +731,74 @@ def _chosen_gone_reason(label: str) -> str:
             "An editor can switch the chat back to the default.")
 
 
+def _git_host_of(manifest) -> str:
+    """The command-line host a manifest's git helper serves, ``""`` for none."""
+    oauth = getattr(getattr(manifest, "credentials", None), "oauth", None) or {}
+    helper = oauth.get("git_credential_helper") or {}
+    return str(helper.get("host") or "").strip().lower() if isinstance(helper, dict) else ""
+
+
 def _keep_git_refusal(result: ResolvedCredentials, manifest) -> None:
     """A command-line host the platform holds an account for but withholds
     here keeps git pointed at the platform's helper (no secret: the git
     entries name the helper), so git stops with the platform's reason
-    instead of asking the machine's own credential manager."""
-    helper = (manifest.credentials.oauth or {}).get("git_credential_helper") or {}
-    host = str(helper.get("host") or "").strip().lower() if isinstance(helper, dict) else ""
-    if not host:
-        return
-    entries = git_helper_env(host)
-    result.env_vars.update(entries)
-    result.bash_env_keys.update(entries)
+    instead of asking the machine's own credential manager, unless another
+    tool gives git that host (``settle_git_hosts``)."""
+    host = _git_host_of(manifest)
+    if host:
+        result.git_withheld.append(host)
+
+
+def _session_pairs() -> list[tuple[str, str]]:
+    """The settings every session's git runs with (``git_writer.SESSION_SETTINGS``)."""
+    return [(key, value) for key, _, value in (s.partition("=") for s in git_writer.SESSION_SETTINGS)]
+
+
+def session_git_env() -> dict[str, str]:
+    """git's env-config entries of a session that keeps no tool: the
+    settings every session's git runs with, alone."""
+    return _git_config_env(_session_pairs())
+
+
+def settle_git_hosts(result: ResolvedCredentials, in_session: Collection[str] | None = None) -> None:
+    """For each host, the one tool that gives git and gh their credential,
+    settings and reach: the first in the agent's order that delivered them
+    and is in the session (``in_session``, the tools the session build keeps;
+    None for every tool), then the settings every session's git runs with.
+    A tool left out claims nothing. A host whose tools all stayed out keeps
+    git pointed at the platform's helper. git's settings are one numbered
+    list, so each host's entries go beside the others'."""
+    owners: dict[str, str] = {}
+    for mcp, host in result.git_order:
+        if host not in owners and (in_session is None or mcp in in_session):
+            owners[host] = mcp
+    pairs = [pair for mcp, host in result.git_order if owners.get(host) == mcp
+             for pair in _git_pairs(result.env_by_mcp.get(mcp, {}))]
+    for host in dict.fromkeys([*(h for _m, h in result.git_order), *result.git_withheld]):
+        if host and host not in owners:
+            pairs += _git_pairs(git_helper_env(host))
+    for key in [k for k in result.env_vars if k.startswith(_GIT_PREFIX)]:
+        del result.env_vars[key]
+    result.bash_env_keys -= {k for k in result.bash_env_keys if k.startswith(_GIT_PREFIX)}
+    # Last, so no tool's entry for the same key can take one back.
+    result.env_vars.update(_git_config_env([*pairs, *_session_pairs()]))
+    result.bash_env_keys.update(k for k in result.env_vars if k.startswith(_GIT_PREFIX))
+    result.git_owner = owners
+
+
+def _git_pairs(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    """The (key, value) entries of git's env-config form in ``env``."""
+    return [(env[f"GIT_CONFIG_KEY_{i}"], env.get(f"GIT_CONFIG_VALUE_{i}", ""))
+            for i in range(int(env.get(_GIT_COUNT) or 0)) if f"GIT_CONFIG_KEY_{i}" in env]
+
+
+def _git_config_env(pairs: list[tuple[str, str]]) -> dict[str, str]:
+    """git's env-config form of ``pairs`` (git ≥ 2.31)."""
+    env = {_GIT_COUNT: str(len(pairs))}
+    for i, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"] = k
+        env[f"GIT_CONFIG_VALUE_{i}"] = v
+    return env
 
 
 def _resolve_infra(
@@ -809,19 +899,19 @@ def _resolve_per_user(
     if missing:
         raise AccountMissingFields(missing)
 
-    # Merge the server config (e.g. email SMTP/IMAP): the admin's saved value,
-    # else the manifest's default. The person's own values override both.
-    # `_`-prefixed keys are internal control state (`_hosted_service_mode`,
-    # `_managed_instance_deleted`) and never reach the MCP subprocess env.
+    # The account's own values over the server config (the admin's saved
+    # value, else the manifest's default): its credentials fields as stored,
+    # and a setting each person may set where the account holds one. Nothing
+    # else of the record, and nothing of another account. `_`-prefixed keys
+    # are internal control state and never reach the MCP subprocess env.
     from services.mcp import mcp_registry
-    config_vals = mcp_registry.effective_config(
-        mcp_registry.get_manifest(mcp_name), mcp_store.get_mcp_config_values(mcp_name))
-    if config_vals:
-        merged = dict(config_vals)
-        merged.update(creds)
-        return merged if merged else None
-
-    return creds if creds else None
+    manifest = mcp_registry.get_manifest(mcp_name)
+    fields = {f["key"] for f in cred_type_info.get("fields", []) if isinstance(f, dict) and f.get("key")}
+    marked = {f.key for f in (manifest.config if manifest else []) if f.user_overridable}
+    own = {k: v for k, v in creds.items() if k in fields or (k in marked and v)}
+    merged = mcp_registry.effective_config(manifest, mcp_store.get_mcp_config_values(mcp_name))
+    merged.update(own)
+    return merged or None
 
 
 def _resolve_oauth_mcp(
@@ -836,6 +926,7 @@ def _resolve_oauth_mcp(
     account_choices: Mapping[str, str] | None = None,
     picked: dict[str, AccountRef] | None = None,
     git_exit: Mapping[str, str] | None = None,
+    may_mint: bool = False,
 ) -> dict[str, str] | None:
     """Resolve OAuth-based MCP credentials by checking token file existence.
 
@@ -852,11 +943,15 @@ def _resolve_oauth_mcp(
     entries that point the shell at the platform's helper and, when
     ``cli_credentials`` is given, a ``CliCredential`` recorded under the MCP
     name: the token by reference, fetched per command, never in the answer.
+    Where the reach names repositories GitHub holds for the account (a
+    token GitHub narrowed, ``github_scoped.ensure_held_token``), git and gh
+    get that token's file and the reach GitHub holds (no list, Read only as
+    set, ``held``); else the account's own file and the whole reach.
     ``picked``: where the account is recorded
     (``ResolvedCredentials.accounts``).
     """
     from services.mcp import mcp_registry
-    from services.oauth import oauth_account_store
+    from services.oauth import github_scoped, oauth_account_store
 
     if not agent_name:
         # No agent context — can't compute a destination dir.
@@ -871,11 +966,14 @@ def _resolve_oauth_mcp(
         return None
 
     # --- pick which account ---
+    chosen: dict[str, AccountRef] = {}
     source = _bound_token_source(
         mcp_name, provider_id,
         user_sub=user_sub, task_scope=task_scope, agent_name=agent_name,
-        only_owner=only_owner, picked=picked, **choice_kw(account_choices),
+        only_owner=only_owner, picked=chosen, **choice_kw(account_choices),
     )
+    if picked is not None:
+        picked.update(chosen)
     if source is None:
         logger.debug(
             "oauth resolve %s: no bound account (provider=%s) — declared "
@@ -970,18 +1068,37 @@ def _resolve_oauth_mcp(
         if git_host and access_token:
             reach = binding_reach(mcp_name, agent_name, user_sub=user_sub, task_scope=task_scope,
                                   only_owner=only_owner, **choice_kw(account_choices))
+            account = chosen.get(mcp_name)
+            held_file: Path | None = None
+            if reach is not None and reach.repositories and account is not None and not account.installation_id:
+                try:
+                    held_file = github_scoped.ensure_held_token(
+                        mcp_name, account.owner_sub, account.label, reach, may_mint=may_mint)
+                except github_scoped.NotHeld as why:
+                    # GitHub's or the relay's answer is logged where it came, at most once a
+                    # minute or an hour for a list (``github_scoped``).
+                    logger.debug("credentials: OtoDock checks the GitHub list of %s on %s (%s)",
+                                 mcp_name, agent_name, why)
+                except Exception:  # noqa: BLE001  # the narrowed token never stops a session's start
+                    logger.warning("credentials: the narrowed GitHub token of %s on %s failed; "
+                                   "OtoDock checks the list", mcp_name, agent_name, exc_info=True)
+            if held_file is not None and reach is not None:
+                reach = Reach(read_only=reach.read_only, personal=reach.personal, held=True)
             env_injection_vars.update(git_helper_env(
                 git_host, reach=reach, proxy=(git_exit or {}).get("HTTPS_PROXY", ""),
                 ca_info=(git_exit or {}).get("GIT_SSL_CAINFO", "")))
             if cli_credentials is not None:
                 from core.credentials.mcp_gateway import CliCredential, TokenRef
-                # The command-line tools of an installation binding get the
-                # installation's own token whatever the MCP server gets.
-                cli_dir, cli_label, _ = _bound_token_source(
-                    mcp_name, provider_id, user_sub=user_sub, task_scope=task_scope,
-                    agent_name=agent_name, purpose=PURPOSE_CLI, only_owner=only_owner,
-                    **choice_kw(account_choices),
-                ) or (source_dir, account_label, username)
+                if held_file is not None:
+                    cli_dir, cli_label = held_file.parent, held_file.stem
+                else:
+                    # The command-line tools of an installation binding get the
+                    # installation's own token whatever the MCP server gets.
+                    cli_dir, cli_label, _ = _bound_token_source(
+                        mcp_name, provider_id, user_sub=user_sub, task_scope=task_scope,
+                        agent_name=agent_name, purpose=PURPOSE_CLI, only_owner=only_owner,
+                        **choice_kw(account_choices),
+                    ) or (source_dir, account_label, username)
                 cli_credentials[mcp_name] = CliCredential(
                     host=git_host,
                     token_ref=TokenRef(str(cli_dir), cli_label),
@@ -1084,11 +1201,7 @@ def git_helper_env(
     if proxy and ca_info:
         pairs.append((f"http.https://{host}/.proxy", proxy))
         pairs.append((f"http.https://{host}/.sslCAInfo", ca_info))
-    env = {"GIT_CONFIG_COUNT": str(len(pairs))}
-    for i, (k, v) in enumerate(pairs):
-        env[f"GIT_CONFIG_KEY_{i}"] = k
-        env[f"GIT_CONFIG_VALUE_{i}"] = v
-    return env
+    return _git_config_env(pairs)
 
 
 def cli_token_env(
@@ -1101,15 +1214,18 @@ def cli_token_env(
     reads that environment). A step has no broker helper beside it; the
     session path never produces this shape. Only the MCPs enabled on the
     local placement count, where a step runs: a provider whose MCP is
-    enabled on a paired machine alone gives a step nothing. Synchronous."""
+    enabled on a paired machine alone gives a step nothing. A provider's
+    first tool with a usable account decides, as it owns the session's git:
+    a later tool never gives a step what the first withheld. Synchronous."""
     from core import placement
     from services.mcp import mcp_registry
     from services.oauth import oauth_account_store
     out: dict[str, str] = {}
+    decided: set[str] = set()
     for m in (mcp_registry.get_agent_mcps(agent_name, placement=placement.LOCAL_PLACEMENT) or []):
         oauth = (getattr(getattr(m, "credentials", None), "oauth", None) or {})
         provider_id = str(oauth.get("provider_id") or "")
-        if not provider_id or provider_id not in providers:
+        if not provider_id or provider_id not in providers or provider_id in decided:
             continue
         names = [str(n) for n in (oauth.get("env_injection") or [])]
         helper = oauth.get("git_credential_helper") or {}
@@ -1125,6 +1241,7 @@ def cli_token_env(
                 # installation's token, narrowed by GitHub itself, may go.
                 logger.warning("app step: no %s credential (the agent's GitHub reach is narrowed and "
                                "a user token cannot be)", provider_id)
+                decided.add(provider_id)
                 continue
         try:
             picked = _bound_token_source(
@@ -1147,8 +1264,13 @@ def cli_token_env(
             out[name] = token
         if isinstance(helper, dict) and helper.get("host") and helper.get("helper"):
             out.update(git_helper_env(str(helper["host"]).strip().lower(), str(helper["helper"])))
+        decided.add(provider_id)
     return out
 
+
+# git's env-config names (``GIT_CONFIG_COUNT``, ``_KEY_<n>``, ``_VALUE_<n>``).
+_GIT_PREFIX = "GIT_CONFIG_"
+_GIT_COUNT = "GIT_CONFIG_COUNT"
 
 # What a token source is asked for: the MCP server's bearer, or the
 # session's command-line tools (git, gh, an app step's script). An

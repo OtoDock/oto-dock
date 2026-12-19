@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useTasks, useRunTaskNow, useDeleteTask, usePauseTask, useResumeTask, type Task } from '../../api/tasks'
-import { formatNextRun, describeSchedule, browserTimeZone, rawCron } from '../../lib/format'
+import { formatNextRun, describeSchedule, browserTimeZone, rawCron, taskOwnerLabel } from '../../lib/format'
 import { useAuth } from '../../contexts/AuthContext'
 import { canEditAgent } from '../../lib/permissions'
 import { ScopeFilterSelect, type ScopeFilterValue } from '../../components/ScopeFilterSelect'
@@ -14,8 +14,9 @@ import { TaskSettingsDialog } from './AgentSchedules.modals'
 import { AUTO_REVIEW_MODE } from '../../lib/engines/modes'
 import EngineNotice from '../../components/common/EngineNotice'
 import Button from '../../components/ui/Button'
-import { BADGE_TONE, CARD, BUTTON_DANGER_QUIET } from '../../components/ui/classes'
+import { CARD, BUTTON_DANGER_QUIET } from '../../components/ui/classes'
 import { TaskStateBadge } from '../../components/common/TaskStateBadge'
+import { Badge } from '../../components/ui/SettingsControls'
 
 /** The task's own machine beside its model chip: "on <name>", offline said. */
 function TaskMachine({ task }: { task: Task }) {
@@ -32,8 +33,7 @@ function TaskMachine({ task }: { task: Task }) {
 function TaskAutoChip({ task }: { task: Task }) {
   if (task.permission_mode !== AUTO_REVIEW_MODE) return null
   return (
-    <span className={`px-1.5 py-0.5 rounded-sm text-2xs font-medium ${BADGE_TONE.action}`}
-          title="Auto: a tool that needs approval is checked by the engine's own reviewer first">Auto</span>
+    <Badge variant="action" info="Auto: before a tool that needs approval runs, the engine's own reviewer checks it.">Auto</Badge>
   )
 }
 
@@ -61,12 +61,11 @@ export default function AgentSchedules() {
   const [scopeFilter, setScopeFilter] = useState<ScopeFilterValue>('all')
   // The task whose settings dialog is open.
   const [settingsFor, setSettingsFor] = useState<Task | null>(null)
-  // Pause and resume carry the edit permission (the server's delete
-  // authority): one of the two is offered whenever the person may edit.
-  const canEdit = (task: Task) => task.can_pause || task.can_resume
-  // user-scoped tasks show the owner's name; agent-scoped show "Agent".
-  const scopeName = (scope: string) =>
-    scope === 'agent' ? 'Agent' : user?.display_name || user?.name || 'You'
+  // An edit takes what a run takes (the server's rule). Pause and resume are
+  // no sign of it: an admin may stop a task of another person.
+  const canEdit = (task: Task) => task.can_run
+  // The personal tasks listed here are the viewer's own.
+  const scopeName = (scope: string) => taskOwnerLabel(scope, user?.display_name || user?.name || 'You')
   const allTasks = tasks ?? []
   const filtered = allTasks.filter((t) => scopeFilter === 'all' || t.scope === scopeFilter)
 

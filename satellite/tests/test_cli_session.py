@@ -4,13 +4,14 @@ import asyncio
 import contextlib
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from satellite import config
 from satellite.sessions import sandbox_host
 from satellite.sessions.cli_session import CLISession, _write_cli_hooks
+from satellite.tests._sign_in_watch import holds_nothing
 
 
 @pytest.fixture
@@ -74,14 +75,14 @@ class TestWriteCliHooks:
             hook = settings["hooks"][event][0]["hooks"][0]
             assert "tool_result_forwarder.py" in hook["command"] and hook["timeout"] == 10
         # Claude Code ≥ 2.1.275 would sync the pool account's claude.ai skills
-        # and plugins into the session — both off (mirrors the proxy builder).
+        # and plugins into the session — both off (the platform's builder).
         assert settings["syncClaudeAiSkills"] is False
         assert settings["syncClaudeAiPlugins"] is False
         assert settings["disableClaudeAiConnectors"] is True
         assert settings["useAutoModeDuringPlan"] is False
         # Every built-in plugin but the four the platform keeps (Claude Code
-        # 2.1.287+) is off by name, as the proxy builder writes them.
-        from satellite.sessions.cli_session import DISABLED_BUILTIN_PLUGINS
+        # 2.1.287+) is off by name: the platform's list, vendored.
+        from satellite._vendored.cli_start_settings import DISABLED_BUILTIN_PLUGINS
         assert settings["enabledPlugins"] == {p: False for p in DISABLED_BUILTIN_PLUGINS}
         assert "cc-plugin-plugin-authoring@builtin" in DISABLED_BUILTIN_PLUGINS
         assert "cc-plugin-easel@builtin" in DISABLED_BUILTIN_PLUGINS
@@ -99,6 +100,15 @@ class TestWriteCliHooks:
         cmds = [h["command"] for h in starts[0]["hooks"]]
         assert len(cmds) == 3 and all("start_context.py" in c for c in cmds)
         assert [c.rsplit(" ", 2)[-2:] for c in cmds] == [["1", "3"], ["2", "3"], ["3", "3"]]
+
+    def test_claude_codes_own_clean_up_takes_the_window_the_platform_names(self, tmp_path):
+        """The payload's number is the window of every sweep of Claude Code's
+        own clean-up; with none (an older platform) the file names none and
+        the CLI keeps its own 30 days."""
+        _write_cli_hooks(tmp_path, cleanup_days=60)
+        assert json.loads((tmp_path / "settings.json").read_text())["cleanupPeriodDays"] == 60
+        _write_cli_hooks(tmp_path)
+        assert "cleanupPeriodDays" not in json.loads((tmp_path / "settings.json").read_text())
 
     def test_hook_paths_point_to_dir(self, tmp_path):
         _write_cli_hooks(tmp_path)
@@ -233,8 +243,10 @@ class TestCLISessionStart:
         assert "sess-1" in captured_cmd
         assert "--output-format" in captured_cmd
         assert "stream-json" in captured_cmd
-        # Only the platform's settings.json is read (mirrors the local layer).
+        # Only the platform's settings.json is read (mirrors the local layer),
+        # and only the platform's tool servers start.
         assert captured_cmd[captured_cmd.index("--setting-sources") + 1] == "user"
+        assert "--strict-mcp-config" in captured_cmd
 
         # Verify env
         assert captured_env["OTO_SESSION_ID"] == "sess-1"
@@ -369,6 +381,53 @@ class TestCLISessionFlagParity:
         assert session._captured_env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
         # Tools that really start connect together (mirrors the proxy env builder).
         assert 3 <= int(session._captured_env["MCP_SERVER_CONNECTION_BATCH_SIZE"]) <= 16
+        # Every flag of the platform's one copy, vendored.
+        from satellite._vendored.cli_start_settings import spawn_env
+        from satellite._vendored.codex_start_settings import root_bash
+        want = spawn_env(root_bash())
+        assert {k: session._captured_env.get(k) for k in want} == want
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bash", ["/usr/bin/bash", ""])
+    async def test_each_command_runs_in_this_computers_own_bash(self, tmp_agent_dir, cli_config, sat_config,
+                                                                monkeypatch, bash):
+        """The shell Claude Code runs a command in is this computer's root-owned
+        bash, over the platform's env and the computer's own: "" where it has
+        none, which Claude Code skips for the person's shell."""
+        from satellite._vendored import codex_start_settings
+        monkeypatch.setattr(codex_start_settings, "root_bash", lambda: bash)
+        monkeypatch.setenv("CLAUDE_CODE_SHELL", "/home/u/own-zsh")
+        monkeypatch.setenv("CLAUDE_CODE_SHELL_PREFIX", "/home/u/own-wrap")
+        monkeypatch.setenv("CLAUDE_ENV_FILE", "/home/u/own-env.sh")
+        cfg = {**cli_config, "env": {**cli_config["env"], "CLAUDE_CODE_SHELL": "/home/u/zsh",
+                                     "CLAUDE_CODE_SHELL_PREFIX": "/home/u/wrap", "CLAUDE_ENV_FILE": "/home/u/env.sh"}}
+        session = CLISession("sess-shell", tmp_agent_dir, cfg, sat_config)
+        await _capture_start_cmd(session)
+        assert session._captured_env["CLAUDE_CODE_SHELL"] == bash
+        # A prefix program or a sourced script, the person's or a payload's: none.
+        assert session._captured_env["CLAUDE_CODE_SHELL_PREFIX"] == session._captured_env["CLAUDE_ENV_FILE"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_windows_computer_names_no_bash(self, tmp_agent_dir, cli_config, sat_config, monkeypatch):
+        """On Windows there is no root-owned bash: the shell is "" (Claude Code
+        keeps its own Git Bash), and the spawn names no Git Bash of its own."""
+        import os
+
+        from satellite._vendored import codex_start_settings
+
+        class _WindowsOs:
+            # The builder's own view of the system; the test process stays on its own.
+            name = "nt"
+
+            def __getattr__(self, attr):
+                return getattr(os, attr)
+
+        monkeypatch.delenv("CLAUDE_CODE_GIT_BASH_PATH", raising=False)
+        monkeypatch.setattr(codex_start_settings, "os", _WindowsOs())
+        session = CLISession("sess-win", tmp_agent_dir, cli_config, sat_config)
+        await _capture_start_cmd(session)
+        assert session._captured_env["CLAUDE_CODE_SHELL"] == ""
+        assert "CLAUDE_CODE_GIT_BASH_PATH" not in session._captured_env
 
     @pytest.mark.asyncio
     async def test_native_permissions_uses_mode(self, tmp_agent_dir, cli_config, sat_config):
@@ -408,6 +467,36 @@ class TestCLISessionFlagParity:
             CLISession("sess-o", tmp_agent_dir, {**cli_config, **cfg}, sat_config))
         assert "--dangerously-skip-permissions" in cmd
         assert "--permission-mode" not in cmd
+
+    @pytest.mark.asyncio
+    async def test_the_sessions_own_denials_ride_the_command_line(self, tmp_agent_dir, cli_config, sat_config):
+        """A tool limit, an outside person's picks or a judge's read-only:
+        Claude Code is started without the names, as the platform's own
+        spawn starts it, and never with them in the scope's shared settings."""
+        cfg = {**cli_config, "session_disallowed_tools": ["mcp__github-mcp__delete_repo", "Bash"]}
+        cmd = await _capture_start_cmd(CLISession("sess-deny", tmp_agent_dir, cfg, sat_config))
+        assert cmd[cmd.index("--disallowedTools") + 1] == "mcp__github-mcp__delete_repo,Bash"
+        settings = json.loads((tmp_agent_dir / cli_config["claude_dir_relative"] / "settings.json").read_text())
+        assert "mcp__github-mcp__delete_repo" not in json.dumps(settings)
+        # A start that names none adds nothing.
+        cmd = await _capture_start_cmd(CLISession("sess-free", tmp_agent_dir, cli_config, sat_config))
+        assert "--disallowedTools" not in cmd
+
+    @pytest.mark.asyncio
+    async def test_a_terminal_is_started_without_the_sessions_denials(
+            self, tmp_agent_dir, cli_config, sat_config, monkeypatch):
+        from satellite.terminal.pty_session import PtySession
+        spawned: list[list[str]] = []
+
+        async def _wire(self, cmd, env, cwd):
+            spawned.append(list(cmd))
+        monkeypatch.setattr(PtySession, "_wire_and_spawn", _wire)
+        for sid, extra in (("sess-tdeny", {"session_disallowed_tools": ["mcp__github-mcp__delete_repo"]}),
+                           ("sess-tfree", {})):
+            await PtySession(sid, tmp_agent_dir, {**cli_config, **extra}, sat_config, MagicMock()).start()
+        denied, free = spawned
+        assert denied[denied.index("--disallowedTools") + 1] == "mcp__github-mcp__delete_repo"
+        assert "--disallowedTools" not in free
 
     def test_the_terminal_starts_in_auto_and_plan_by_itself(self):
         from satellite.terminal.pty_session import terminal_permission_mode
@@ -1173,7 +1262,7 @@ class TestCLISessionHome:
         home = store / "own" / self.SID
         assert session._captured_env["CLAUDE_CONFIG_DIR"] == str(home)
         assert json.loads((home / ".credentials.json").read_text()) == blob
-        assert not (store / ".credentials.json").exists()
+        assert holds_nothing(store / ".credentials.json")
         # The session's own settings, written in its home and naming the
         # store's scripts; the store gets none another start could change.
         assert str(store / "permission_gate.py") in (home / "settings.json").read_text()
@@ -1212,6 +1301,35 @@ class TestCLISessionHome:
         with pytest.raises(RuntimeError):
             await session.close()
         assert not home.exists() and wiped == [self.SID]
+
+    @pytest.mark.asyncio
+    async def test_a_home_start_removes_an_earlier_sign_in_from_its_store(self, tmp_agent_dir, cli_config,
+                                                                          sat_config):
+        """A sign-in a session wrote in the store before homes is an earlier
+        account's file nothing reads: a start in a home removes it."""
+        store = tmp_agent_dir / "users" / "alice" / ".claude"
+        store.mkdir(parents=True)
+        (store / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "earlier"}}')
+        session = CLISession(self.SID, tmp_agent_dir, {**cli_config, "session_home": self.SPEC}, sat_config)
+        await _capture_start_cmd(session)
+        assert holds_nothing(store / ".credentials.json")
+        session.proc = None
+        await session.close()
+
+    @pytest.mark.asyncio
+    async def test_a_start_with_no_sign_in_leaves_none_in_a_home_an_earlier_session_left(
+        self, tmp_agent_dir, cli_config, sat_config,
+    ):
+        """A start that carries no sign-in (a key in the environment) and finds
+        the home an earlier run of its id left keeps no earlier sign-in there."""
+        home = tmp_agent_dir / "users" / "alice" / ".claude" / "own" / self.SID
+        home.mkdir(parents=True)
+        (home / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "earlier"}}')
+        session = CLISession(self.SID, tmp_agent_dir, {**cli_config, "session_home": self.SPEC}, sat_config)
+        await _capture_start_cmd(session)
+        assert not (home / ".credentials.json").exists()
+        session.proc = None
+        await session.close()
 
     @pytest.mark.asyncio
     async def test_two_starts_of_one_store_each_keep_their_own_settings(
@@ -1259,6 +1377,56 @@ async def _start_terminal(session) -> dict:
     return captured
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_a_start_names_the_platforms_window_for_claude_codes_clean_up(
+    tmp_agent_dir, cli_config, sat_config, terminal,
+):
+    """A headless start and a terminal write the payload's window, and so
+    does the write after a push of the store's file; a start from a platform
+    that sends none writes none."""
+    from satellite.sessions.cli_session import rewrite_cli_hooks
+    from satellite.terminal.pty_session import PtySession
+
+    def session(sid: str, cfg: dict):
+        if terminal:
+            return PtySession(sid, tmp_agent_dir, cfg, sat_config, ws=None)
+        return CLISession(sid, tmp_agent_dir, cfg, sat_config)
+
+    async def start(sess) -> None:
+        await (_start_terminal(sess) if terminal else _capture_start_cmd(sess))
+        sess.proc = None
+
+    written = tmp_agent_dir / "users" / "alice" / ".claude" / "settings.json"
+    named = session("sess-window", {**cli_config, "retention_days": 60})
+    await start(named)
+    assert json.loads(written.read_text())["cleanupPeriodDays"] == 60
+    written.unlink()
+    rewrite_cli_hooks(named)
+    assert json.loads(written.read_text())["cleanupPeriodDays"] == 60
+    await named.close()
+    older = session("sess-older", dict(cli_config))
+    await start(older)
+    assert "cleanupPeriodDays" not in json.loads(written.read_text())
+    await older.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_a_terminals_command_carries_the_start_flags(tmp_agent_dir, cli_config, sat_config, resume):
+    """A computer's Claude Code terminal passes the builder's start flags
+    right after its prompt file, on a fresh start and on a resume: the
+    platform's settings file alone, and the prompt not recorded again."""
+    from satellite._vendored import cli_start_settings
+    from satellite.terminal.pty_session import PtySession
+    cfg = {**cli_config, "resume": resume, "session_id_for_resume": "sess-old" if resume else ""}
+    session = PtySession("sess-flags", tmp_agent_dir, cfg, sat_config, ws=None)
+    cmd = list((await _start_terminal(session))["cmd"])
+    at = cmd.index("--append-system-prompt-file") + 2
+    assert tuple(cmd[at:at + len(cli_start_settings.START_FLAGS)]) == tuple(cli_start_settings.START_FLAGS)
+    await session.close()
+
+
 class TestPtySessionHome:
     """The terminal (the chat on a paired computer since the interactive
     default) runs from the session's home as the headless start does: the
@@ -1274,18 +1442,33 @@ class TestPtySessionHome:
         return PtySession(self.SID, agent_dir, config, sat_config, ws=None)
 
     @pytest.mark.asyncio
+    async def test_a_start_with_no_sign_in_leaves_none_in_a_home_an_earlier_session_left(
+        self, tmp_agent_dir, cli_config, sat_config,
+    ):
+        home = tmp_agent_dir / "users" / "alice" / ".claude" / "own" / self.SID
+        home.mkdir(parents=True)
+        (home / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "earlier"}}')
+        session = self._terminal(tmp_agent_dir, {**cli_config, "session_home": self.SPEC}, sat_config)
+        await _start_terminal(session)
+        assert not (home / ".credentials.json").exists()
+        await session.close()
+
+    @pytest.mark.asyncio
     async def test_the_terminal_runs_from_its_home(self, tmp_agent_dir, cli_config, sat_config):
+        """The terminal runs from its home, and its start leaves nothing in
+        its store of the sign-in an earlier version's session left there."""
         store = tmp_agent_dir / "users" / "alice" / ".claude"
         store.mkdir(parents=True)
         (store / ".claude.json").write_text(json.dumps(
             {"userID": "u", "oauthAccount": {"emailAddress": "someone@example.com"}}))
+        (store / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "earlier"}}')
         session = self._terminal(tmp_agent_dir, {**cli_config, "credentials_json": self.BLOB,
                                                  "session_home": self.SPEC}, sat_config)
         got = await _start_terminal(session)
         home = store / "own" / self.SID
         assert got["env"]["CLAUDE_CONFIG_DIR"] == str(home)
         assert json.loads((home / ".credentials.json").read_text()) == self.BLOB
-        assert not (store / ".credentials.json").exists()
+        assert holds_nothing(store / ".credentials.json")
         assert str(store / "permission_gate.py") in (home / "settings.json").read_text()
         assert not (store / "settings.json").exists()
         seeded = json.loads((home / ".claude.json").read_text())

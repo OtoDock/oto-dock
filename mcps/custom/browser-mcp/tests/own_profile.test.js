@@ -21,14 +21,14 @@ function userData(cache, folders, withExtension) {
   return dir;
 }
 
-// The operator's desktop: two profiles he named, the extension in both.
+// A desktop with two profiles a person named, the extension in both.
 const two = userData(
-  { Default: { name: "Dimitris" }, "Profile 1": { name: "Work", is_using_default_name: false } },
+  { Default: { name: "Theodora" }, "Profile 1": { name: "Work", is_using_default_name: false } },
   ["Default", "Profile 1", "Guest Profile"], ["Default", "Profile 1"]);
 const profiles = browserProfiles(two, extensionInProfile);
 {
   assert.deepStrictEqual(profiles.map((p) => [p.folder, p.shown, p.extension]),
-    [["Default", "Dimitris", true], ["Profile 1", "Work", true]]);
+    [["Default", "Theodora", true], ["Profile 1", "Work", true]]);
   // The name maps to the folder, case and spaces aside; the folder name works too.
   assert.deepStrictEqual(pickProfile(" work ", profiles, "Chrome").folder, "Profile 1");
   assert.deepStrictEqual(pickProfile("Profile 1", profiles, "Chrome").folder, "Profile 1");
@@ -40,9 +40,9 @@ const profiles = browserProfiles(two, extensionInProfile);
   // A name nothing has: the profiles listed, the setting named.
   const none = pickProfile("Home", profiles, "Chrome");
   assert.strictEqual(none.error,
-    'No Chrome profile is named "Home". This browser has: Dimitris (Default), Work (Profile 1). ' +
+    'No Chrome profile is named "Home". This browser has: Theodora (Default), Work (Profile 1). ' +
     "Set Browser profile in the machine's settings to one of them.");
-  assert.strictEqual(profileList(profiles), "Dimitris (Default), Work (Profile 1)");
+  assert.strictEqual(profileList(profiles), "Theodora (Default), Work (Profile 1)");
 }
 
 // One profile with the extension: picked when the setting is empty.

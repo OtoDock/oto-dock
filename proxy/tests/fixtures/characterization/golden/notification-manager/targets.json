@@ -1,0 +1,83 @@
+{
+ "agent_audience": {
+  "alpha": [
+   "user-admin",
+   "user-manager",
+   "user-viewer",
+   "user-viewer2"
+  ],
+  "alpha, editor floor": [
+   "user-admin",
+   "user-manager"
+  ],
+  "no agent": [],
+  "pool": [
+   "user-admin",
+   "user-manager",
+   "user-viewer2"
+  ]
+ },
+ "chat_status_targets": {
+  "a Shared-only agent's chat": [
+   "user-admin",
+   "user-manager",
+   "user-viewer2"
+  ],
+  "a person's chat": [
+   "user-viewer"
+  ],
+  "a synthetic owner with no agent": [],
+  "a task run's chat, Shared-only agent": [
+   "user-admin",
+   "user-manager",
+   "user-viewer2"
+  ],
+  "a task run's chat, collaborative agent": [
+   "user-admin",
+   "user-manager"
+  ],
+  "no owner": [],
+  "the agent's own chat, collaborative agent": [
+   "user-admin",
+   "user-manager"
+  ]
+ },
+ "resolve_targets": {
+  "a scope nobody knows": [],
+  "admin": [
+   "user-admin"
+  ],
+  "agent": [
+   "user-admin",
+   "user-manager",
+   "user-viewer",
+   "user-viewer2"
+  ],
+  "agent, contributor floor": [
+   "user-admin",
+   "user-manager",
+   "user-viewer2"
+  ],
+  "agent, editor floor": [
+   "user-admin",
+   "user-manager"
+  ],
+  "agent, no target": [],
+  "agent, viewer floor": [
+   "user-admin",
+   "user-manager",
+   "user-viewer",
+   "user-viewer2"
+  ],
+  "global": [
+   "user-admin",
+   "user-manager",
+   "user-viewer",
+   "user-viewer2"
+  ],
+  "user": [
+   "user-viewer"
+  ],
+  "user, no target": []
+ }
+}

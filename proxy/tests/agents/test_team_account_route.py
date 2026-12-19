@@ -64,10 +64,16 @@ def test_a_manager_turns_it_on_and_the_chats_are_told_once(world):
 
 
 def test_a_session_token_and_an_api_key_may_not_change_it(world):
-    for user in (_ctx(session=True), _ctx(api_key=True)):
+    from auth.external_endpoints import FIELD_REFUSED
+    # A session's pass meets the field rule first (no tool sends the field);
+    # a person's own API key meets the route's own rule.
+    key = UserContext(sub="user-admin", email="a@b.c", name="N", role="admin", agent_roles={AGENT: "manager"},
+                      is_api_key=True, api_key_id="key-1")
+    for user, words in ((_ctx(session=True), FIELD_REFUSED), (_ctx(api_key=True), FIELD_REFUSED),
+                        (key, api.TEAM_ACCOUNT_WHO)):
         with pytest.raises(HTTPException) as e:
             _update(user, team_account=True)
-        assert e.value.status_code == 403 and e.value.detail == api.TEAM_ACCOUNT_WHO
+        assert e.value.status_code == 403 and e.value.detail == words
         with pytest.raises(HTTPException) as e:
             _update(user, team_account_floor="viewer")
         assert e.value.status_code == 403

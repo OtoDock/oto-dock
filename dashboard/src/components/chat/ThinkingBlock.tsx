@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import SearchHighlight from './SearchHighlight'
+import SearchHighlight from './markdown/SearchHighlight'
 import { useSearch } from '../../contexts/useSearch'
+import { countFinds } from '../../lib/chat/findMatcher'
 
 
 interface Props {
@@ -36,8 +37,7 @@ export default function ThinkingBlock({ content, collapsed: externalCollapsed = 
 
   // The block is held open while the current search match is inside it
   if (query && matchId && hasContent && collapsed) {
-    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const count = (content.match(new RegExp(escaped, 'gi')) || []).length
+    const count = countFinds(content, query)
     if (count > 0) {
       const offset = getGlobalOffset(matchId)
       if (currentMatch >= offset && currentMatch < offset + count) setCollapsed(false)

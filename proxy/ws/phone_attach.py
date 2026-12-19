@@ -5,7 +5,7 @@ in_session_calls.py``) at its warmup instead of asking for a session of its
 own: the call attaches to the chat's live session and runs as ONE call
 turn, a pump that lives for the whole call. The chat's queue sees a live
 pump, so a message typed meanwhile waits and is delivered at the call's
-end; the pump is of the phone kind, never steered into.
+end; the pump is of the phone kind, which only the call's own words steer.
 
 Each daemon utterance is one engine turn on the chat's session: the
 person's words land as a user row prefixed ``Phone (<number>):`` (the
@@ -15,7 +15,10 @@ already speaks, and the pump's turn boundary becomes that turn's ``done``.
 A ``system`` utterance (the opening prompt, the resume note) writes no row.
 The first utterance waits for the chat's current turn to end (the make_call
 turn is usually still finishing) in its own task, so the socket keeps
-reading meanwhile; after it, the utterances queue on the pump's producer.
+reading meanwhile. After it, each utterance is handed over in order, off the
+socket: the person the call acts for is read again, then the words go into
+the running engine turn when it takes them and nothing earlier waits, else
+onto the pump's producer. A talk-over cuts only the voice (``abort``).
 The attach never closes the chat's session nor releases its slot: the
 session is the chat's, the call only borrows it.
 
@@ -41,6 +44,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from core import background
 from storage import database as task_store
 from ws import wire_events as wire
 
@@ -104,6 +108,17 @@ class CallAttach:
     started: bool = False
     context_injected: bool = False
     interrupted_last_turn: bool = False
+    # The newest utterance received, from the moment its frame arrives (a
+    # talk-over that names it is answered at once), and the turns a talk-over
+    # cut: each got its ``done``, its later frames are dropped, and its
+    # engine turn's end pops it with no second ``done``.
+    open_turn: int | None = None
+    cut_turns: set = field(default_factory=set)
+    # The person's words handed over one at a time, off the socket: into the
+    # running engine turn when it takes them, else onto ``utterances``.
+    steers: asyncio.Queue = field(default_factory=asyncio.Queue)
+    steer_task: asyncio.Task | None = None
+    steer_labels: dict = field(default_factory=dict)   # queue id → the turn it answers
     resume_seen: bool = False
     ended: bool = False               # the daemon's socket is gone
     dead: bool = False                # the attach ended under a live call
@@ -172,21 +187,16 @@ async def _chat_layer(chat: dict, sub: str, agent: str) -> ExecutionLayer:
 
 
 async def _live_layer(chat: dict, sub: str, agent: str, sid: str) -> ExecutionLayer | None:
-    """The chat's layer while its session answers there, else None. A
-    reading taken while the session's machine reconnects is the platform's
-    own (``layer_for_chat`` takes a compute machine's session only over its
-    link), so the reconnect is waited for on the session's holder
-    (``live_session``) and, once it is back, the chat's layer is read again."""
-    from core.session.session_manager import live_session
+    """The chat's layer while its session answers there, else None. A machine
+    that reconnects is waited for on the session's holder, and the layer read
+    before it is the chat's after it too (``layer_for_chat`` names a
+    reconnecting compute machine's)."""
+    from core.session.session_manager import wait_reconnect
     try:
         layer = await _chat_layer(chat, sub, agent)
         if await layer.is_session_alive(sid):
             return layer
-        live = live_session(sid)
-        if live is None or not await live.layer.wait_session_reconnect(sid):
-            return None
-        layer = await _chat_layer(chat, sub, agent)
-        return layer if await layer.is_session_alive(sid) else None
+        return layer if await wait_reconnect(sid) and await layer.is_session_alive(sid) else None
     except Exception:  # noqa: BLE001  # a layer that cannot be read or probed reads as not alive
         logger.warning("phone attach: no live layer for session %s", sid[:8], exc_info=True)
         return None
@@ -210,21 +220,26 @@ def _context_text(route_id: str, can_transfer: bool = True) -> str:
     ])
 
 
-def _build_prompt(attach: CallAttach, text: str, barge_in_chars: int | None) -> str:
+def _build_prompt(attach: CallAttach, text: str, barge_in_chars: int | None, *,
+                  steered: bool = False) -> str:
+    """What the engine reads of an utterance: the call's context the first
+    time, and the note of what the person heard of a cut reply (``steered``:
+    words into the running turn, which carry no history rewrite, so the note
+    rides every engine's text)."""
+    from core.events import chat_steer
     parts: list[str] = []
     if not attach.context_injected:
         parts.append(f"<system-reminder>\n{attach.context_text}\n</system-reminder>")
         attach.context_injected = True
-    if attach.interrupted_last_turn or barge_in_chars:
+    note = chat_steer.heard_note(barge_in_chars, attach.interrupted_last_turn)
+    if note and not steered:
         # An engine that rebuilds its history from the DB gets the precise
         # annotation through the kwarg; the others need the note in text.
-        behaviour = attach.layer.capabilities_for(attach.session_id).behaviour
-        if not behaviour.rebuilds_history_from_db:
-            heard = (f"; they heard only the first {barge_in_chars} characters"
-                     if barge_in_chars else "")
-            parts.append("[The person interrupted your previous spoken reply"
-                         f"{heard} — they did not hear the rest.]")
-        attach.interrupted_last_turn = False
+        if attach.layer.capabilities_for(attach.session_id).behaviour.rebuilds_history_from_db:
+            note = ""
+    if note:
+        parts.append(note)
+    attach.interrupted_last_turn = False
     parts.append(text)
     return "\n\n".join(parts)
 
@@ -242,10 +257,95 @@ async def utterance(attach: CallAttach, frame: dict) -> None:
         await _send(attach, {"type": wire.ERROR, "turn": turn,
                              "data": {"message": DEAD_LINE}})
         return
-    attach.utterances.put_nowait((turn, text, system, frame.get("barge_in_chars"), resume))
+    attach.open_turn = turn
+    item = (turn, text, system, frame.get("barge_in_chars"), resume)
     if not attach.started:
+        attach.utterances.put_nowait(item)
         attach.started = True
-        attach.start_task = asyncio.create_task(_start_or_terminate(attach))
+        attach.start_task = background.spawn(_start_or_terminate(attach), name=attach.chat_id[:8],
+                                             owner="call-attach", at_stop=background.FINISH)
+        return
+    # Later utterances go in order through one task, so the socket keeps
+    # reading while a steer waits (the talk-over's frame included).
+    attach.steers.put_nowait(item)
+    if attach.steer_task is None or attach.steer_task.done():
+        attach.steer_task = background.spawn(_run_steers(attach), name=attach.chat_id[:8],
+                                             owner="call-steers", at_stop=background.CANCEL)
+
+
+async def _run_steers(attach: CallAttach) -> None:
+    while not attach.steers.empty():
+        item = attach.steers.get_nowait()
+        if item is None or attach.dead:
+            # The call's end, after every utterance before it.
+            attach.utterances.put_nowait(item)
+            continue
+        try:
+            if await _refused(attach, item):
+                continue
+        except Exception as e:
+            # A door that could not answer refuses: the words reach nothing,
+            # and the caller hears the turn's error, as on a call of its own.
+            logger.exception("phone attach: the door could not answer for an utterance")
+            if item[0] not in attach.cut_turns:
+                await _send(attach, {"type": wire.ERROR, "turn": item[0],
+                                     "data": {"message": str(e) or "The words were not handed over."}})
+            continue
+        try:
+            if not await _steer(attach, item):
+                attach.utterances.put_nowait(item)
+        except Exception:
+            logger.exception("phone attach: an utterance's hand-over failed")
+            attach.utterances.put_nowait(item)
+
+
+async def _refused(attach: CallAttach, item: tuple) -> bool:
+    """The person the call acts for read again for one utterance: a refusal
+    answers the words, which reach nothing. A note the phone service wrote
+    (``system``, ``resume``) asks nothing."""
+    from core.events import chat_steer
+    turn, _text, system, _barge_in_chars, resume = item
+    if system or resume:
+        return False
+    hand = chat_steer.Hand(sub=attach.sub, spoken=True, call=attach.pump or attach, layer=attach.layer)
+    refusal = await chat_steer.door(attach.chat_id, hand)
+    if refusal is None:
+        return False
+    if turn not in attach.cut_turns:
+        await _send(attach, {"type": wire.ERROR, "turn": turn,
+                             "data": {"message": refusal.sentence, "say": refusal.say}})
+    return True
+
+
+async def _steer(attach: CallAttach, item: tuple) -> bool:
+    """One utterance into the call's running engine turn, its door already
+    asked: the words, with the call's line prefix, steered when the engine
+    takes them and nothing earlier of the call waits. A note the phone
+    service wrote (``system``, ``resume``) never steers. False: the
+    utterance goes onto the call's queue, as before."""
+    from core.events import chat_steer, input_queue
+    from core.events.common_events import TurnInput
+    turn, text, system, barge_in_chars, resume = item
+    if system or resume:
+        return False
+    hand = chat_steer.Hand(sub=attach.sub, spoken=True, call=attach.pump or attach, layer=attach.layer)
+    task = attach.turn_task
+    if attach.pump is None or task is None or task.done() or turn in attach.cut_turns:
+        return False
+    line = f"Phone ({attach.number}): {text}" if attach.number else text
+    injected, interrupted = attach.context_injected, attach.interrupted_last_turn
+    steered_turn = TurnInput(line, cli_text=_build_prompt(attach, line, barge_in_chars, steered=True), spoken=True)
+    if not await chat_steer.steer_into(attach.pump, hand, steered_turn,
+                                       behind=lambda: not attach.utterances.empty(), lane=False):
+        # Not taken: the queue's turn builds the engine's text again.
+        attach.context_injected, attach.interrupted_last_turn = injected, interrupted
+        return False
+    qi = input_queue.QueuedInput(queue_id=input_queue.mint_queue_id(), chat_id=attach.chat_id,
+                                 author_sub=attach.sub, item=steered_turn)
+    attach.steer_labels[qi.queue_id] = turn
+    if not attach.pump.record_steer(qi):
+        await input_queue.record_steer_late(attach.chat_id, qi, attach.pump)
+    return True
 
 
 async def _start_or_terminate(attach: CallAttach) -> None:
@@ -262,6 +362,7 @@ async def _start(attach: CallAttach) -> bool:
     """Claim the chat once its current turn ends and start the one pump."""
     from core.events import input_queue
     from core.events.common_events import ERROR, PRODUCER_DONE, CommonEvent
+    from core.events.pump_rows import read_scope
     from core.events.stream_pump import ChatStreamPump, _active_pumps
     from core.session import session_kind, visibility as _vis
     from core.session.session_state import get_permission_queue
@@ -277,6 +378,7 @@ async def _start(attach: CallAttach) -> bool:
 
     async def _produce():
         try:
+            await read_scope(pump)
             await _run_call(attach, event_queue)
         except asyncio.CancelledError:
             raise
@@ -294,7 +396,7 @@ async def _start(attach: CallAttach) -> bool:
         producer=producer,
         event_queue=event_queue,
         perm_queue=get_permission_queue(attach.session_id),
-        scope="agent" if _vis.is_shared_only(attach.agent) else "user",
+        scope=_vis.SCOPE_AGENT,   # until ``read_scope``
         source_type=session_kind.PHONE.source_type,
     )
     pump.wake_person = attach.sub
@@ -303,7 +405,8 @@ async def _start(attach: CallAttach) -> bool:
     pump.start()
     attach.pump = pump
     attach.producer = producer
-    attach.forward_task = asyncio.create_task(_forward(attach, pump))
+    attach.forward_task = background.spawn(_forward(attach, pump), name=attach.chat_id[:8],
+                                           owner="call-forward", at_stop=background.CANCEL)
     return True
 
 
@@ -370,12 +473,11 @@ async def _run_call(attach: CallAttach, event_queue: asyncio.Queue) -> None:
 async def _session_alive(layer, sid: str) -> bool:
     """Whether the call's session still answers on its layer, after one
     short wait while its machine reconnects (the turn that failed was told)."""
-    from core.session.session_manager import live_session
+    from core.session.session_manager import wait_reconnect
     try:
         if await layer.is_session_alive(sid):
             return True
-        live = live_session(sid)
-        return live is not None and live.layer is layer and bool(await layer.wait_session_reconnect(sid))
+        return await wait_reconnect(sid) and bool(await layer.is_session_alive(sid))
     except Exception:  # noqa: BLE001  # a failed liveness probe reads as not alive
         return False
 
@@ -387,7 +489,7 @@ async def _engine_turn(layer, sid: str, prompt: str, barge_in_chars, event_queue
     outcome = _TurnOutcome()
     try:
         async for event in layer.send_message(
-                sid, prompt, barge_in_chars=barge_in_chars, inject_time=True):
+                sid, prompt, barge_in_chars=barge_in_chars, inject_time=True, spoken=True):
             if event.type == ERROR:
                 outcome.error = str((event.data or {}).get("message") or "engine error")
                 continue
@@ -403,28 +505,41 @@ async def _engine_turn(layer, sid: str, prompt: str, barge_in_chars, event_queue
 async def _forward(attach: CallAttach, pump) -> None:
     """The pump's items to the daemon, each stamped with the turn it belongs
     to (the producer's order); a turn boundary is that turn's ``done``."""
+    from services.phone import call_control
     from ws.phone import _pump_item_to_phone_ws
     q = pump.attach()
     try:
         while True:
             item = await q.get()
             pt = item.get("pump_type", "")
+            event = item.get("event") or {}
+            if pt == wire.PUMP_WS_EVENT and event.get("type") == wire.STEERED:
+                # The person's words this engine turn took: it answers them
+                # under their turn id from here on (the head label switches),
+                # and the call tools name that turn.
+                new = attach.steer_labels.pop(str(event.get("queue_id") or ""), None)
+                if new is not None and attach.turns:
+                    attach.turns[0] = new
+                    call_control.set_turn(attach.session_id, new)
+                continue
             turn = attach.turns[0] if attach.turns else 0
             if pt == wire.PUMP_IS_DONE:
                 if attach.turns:
                     attach.turns.popleft()
-                await _send(attach, {"type": wire.DONE, "turn": turn, "data": {}})
+                if turn not in attach.cut_turns:
+                    await _send(attach, {"type": wire.DONE, "turn": turn, "data": {}})
                 continue
             if pt in wire.PUMP_TERMINAL:
-                if pt == wire.PUMP_ERROR:
+                if pt == wire.PUMP_ERROR and turn not in attach.cut_turns:
                     await _send(attach, {"type": wire.ERROR, "turn": turn, "data": {
                         "message": item.get("message", "Unknown error")}})
                 while attach.turns:
-                    await _send(attach, {"type": wire.DONE, "turn": attach.turns.popleft(),
-                                         "data": {}})
+                    left = attach.turns.popleft()
+                    if left not in attach.cut_turns:
+                        await _send(attach, {"type": wire.DONE, "turn": left, "data": {}})
                 break
             msg = _pump_item_to_phone_ws(item, turn)
-            if msg is not None and msg.get("type") != wire.DONE:
+            if msg is not None and msg.get("type") != wire.DONE and turn not in attach.cut_turns:
                 await _send(attach, msg)
     except asyncio.CancelledError:
         pass
@@ -442,22 +557,19 @@ async def _forward(attach: CallAttach, pump) -> None:
 
 
 async def abort(attach: CallAttach, frame: dict) -> None:
-    """Barge-in: graceful first (the engine closes the turn itself), else
-    the turn's task is cancelled; the pump and the call go on."""
+    """A talk-over: it cuts only the voice. When the frame names the open
+    turn, that turn gets its ``done`` at once; its label stays in the list
+    marked cut, so its later frames are dropped and its engine turn's end
+    pops it with no second ``done``. The engine turn goes on, and the words
+    that follow carry the note of what was heard. No engine abort, no cancel:
+    a talk-over on a call never stops the chat's work."""
     turn = frame.get("turn")
-    task = attach.turn_task
-    if task is None or task.done() or (attach.turns and turn is not None
-                                        and attach.turns[-1] != turn):
+    if turn is None or turn != attach.open_turn or turn in attach.cut_turns:
         return
-    graceful = False
-    with contextlib.suppress(Exception):
-        graceful = bool(await attach.layer.abort(attach.session_id))
-    if not graceful and not task.done():
-        task.cancel()
+    attach.cut_turns.add(turn)
     attach.interrupted_last_turn = True
-    logger.info("phone attach: turn %s aborted "
-                "(%s) chat=%s",
-                turn, 'graceful' if graceful else 'cancelled', attach.chat_id[:8])
+    logger.info("phone attach: turn %s cut by a talk-over, chat=%s", turn, attach.chat_id[:8])
+    await _send(attach, {"type": wire.DONE, "turn": turn, "data": {}})
 
 
 async def _terminate(attach: CallAttach, why: str) -> None:
@@ -510,9 +622,13 @@ def end(attach: CallAttach) -> None:
         _store_note(attach, FALLBACK_RESUME_NOTE)
     if attach.started and not attach.dead and attach.producer is not None \
             and not attach.producer.done():
+        # Behind the utterances still being handed over (the resume note the
+        # daemon sent last among them), never ahead.
+        tail = attach.steers if attach.steer_task is not None and not attach.steer_task.done() \
+            else attach.utterances
         if not attach.resume_seen:
-            attach.utterances.put_nowait((0, FALLBACK_RESUME_NOTE, True, None, True))
-        attach.utterances.put_nowait(None)
+            tail.put_nowait((0, FALLBACK_RESUME_NOTE, True, None, True))
+        tail.put_nowait(None)
     else:
         _release(attach)
 

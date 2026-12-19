@@ -1400,6 +1400,21 @@
           "description": "Tooltips."
         },
         {
+          "name": "surface/white",
+          "type": "COLOR",
+          "values": {
+            "Light": {
+              "type": "VARIABLE_ALIAS",
+              "name": "color/white"
+            },
+            "Dark": {
+              "type": "VARIABLE_ALIAS",
+              "name": "color/white"
+            }
+          },
+          "description": "White in both themes: a QR code's quiet zone, a vendor's mark tile, a PDF page."
+        },
+        {
           "name": "text/primary",
           "type": "COLOR",
           "values": {
@@ -1778,6 +1793,21 @@
               "name": "color/navy/300"
             }
           }
+        },
+        {
+          "name": "hero/danger",
+          "type": "COLOR",
+          "values": {
+            "Light": {
+              "type": "VARIABLE_ALIAS",
+              "name": "color/red/400"
+            },
+            "Dark": {
+              "type": "VARIABLE_ALIAS",
+              "name": "color/red/400"
+            }
+          },
+          "description": "An error on the navy (the map's department field)."
         },
         {
           "name": "status/success/fg",

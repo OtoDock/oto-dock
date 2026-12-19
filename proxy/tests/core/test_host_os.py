@@ -1,7 +1,7 @@
 """The host OS table — ``core/host_os.py`` — its twin in ``satellite/config.py``
 (the boot-guard leaf that cannot import a vendored copy; the gate's twin rule
 pins the three functions, this file pins every value) and the dashboard's
-``lib/hostOs/os.ts``. Core-seams phase 10."""
+``lib/hostOs/os.ts``."""
 
 from __future__ import annotations
 

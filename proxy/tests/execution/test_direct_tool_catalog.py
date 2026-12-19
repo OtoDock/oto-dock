@@ -222,8 +222,8 @@ async def test_tool_search_builtin_loads_and_reports(monkeypatch, tmp_path):
 async def test_skill_loads_the_deferred_tools_its_guide_names(monkeypatch, tmp_path):
     """Reading a guide loads the deferred tools of the guide's own MCP that
     the guide mentions — the model asked for the guide because it is about
-    to call them (the live failure: a local model read `write_xlsx` in the
-    guide, had no such tool, and substituted the ones it had)."""
+    to call them (otherwise a weaker model reads `write_xlsx` in the
+    guide, has no such tool, and substitutes the ones it has)."""
     s = _session(monkeypatch, [MEM, SCHED, LIST, NOTIF])
     monkeypatch.setattr(app_config, "AGENTS_DIR", tmp_path / "agents")
     claude_dir = tmp_path / "agents" / "pa" / ".claude"

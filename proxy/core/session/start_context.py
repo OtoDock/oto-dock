@@ -32,8 +32,7 @@ The doors, one per engine, each a form the engine's own screen never draws
   nothing, and the next one carries the block only when the hook did not
   answer (``_awaiting``).
 * Direct LLM, and a start the hook did not answer: the block leads the
-  turn's text (``TurnStart.prefix``). An older satellite's terminal gets it
-  in its text (``inline_block``).
+  turn's text (``TurnStart.prefix``).
 
 The record, per session, in memory (``_pending``, ``_held``, ``_answered``,
 ``_hook_cache``), and who writes and clears it:
@@ -96,7 +95,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import config
-from core.session import session_state, sibling_awareness
+from core.session import session_state, sibling_awareness, sound_count
 from storage.chat.chat_titles import START_CONTEXT_TAG as TAG
 
 logger = logging.getLogger("otodock.start_context")
@@ -361,14 +360,18 @@ def engine_door(execution_path: str) -> str:
 
 # --- the record of what a conversation holds ---------------------------------
 
-def reset(session_id: str) -> None:
+def reset(session_id: str, *, keep_sent: bool = False) -> None:
     """The session's conversation holds none of the riding part any more:
     a fresh conversation under the same id, a resume the engine refused, a
     compaction, a first turn that never reached the engine. Its next turn
     carries every section; on the hook's door the hook inside that turn
-    does, and the turn after it when the hook did not answer."""
+    does, and the turn after it when the hook did not answer. Nor does it
+    hold the sound it had (``sound_count``), but for what the send under way
+    named when ``keep_sent`` (a compaction inside its reply, a new thread a
+    revive opened for it)."""
     if not session_id:
         return
+    sound_count.reset(session_id, keep_sent=keep_sent)
     _ensure_loaded()
     with _lock:
         if _held.pop(session_id, None) is not None:
@@ -397,14 +400,17 @@ def compacted(session_id: str) -> None:
     for one boundary, however late, and across a restart, where a replayed
     turn reads its boundary again), what that answer served stays held and
     the next turn carries only the rest. With no mark (an older machine, a
-    failed hook) the conversation holds none of it (``reset``)."""
+    failed hook) the conversation holds none of it (``reset``). The
+    summary holds none of the conversation's sound but the reply's own
+    message's (``sound_count``)."""
     if not session_id:
         return
+    sound_count.reset(session_id, keep_sent=True)
     with _lock:
         answered = session_id in _answered
         _answered.pop(session_id, None)
     if not answered:
-        reset(session_id)
+        reset(session_id, keep_sent=True)
         return
     with _lock:
         _awaiting.pop(session_id, None)
@@ -767,8 +773,3 @@ def hook_part(session_id: str, conversation: str, source: str, part: int,
         return texts[part - 1], changed or (first and len(served) == len(texts))
 
 
-def inline_block(session_id: str) -> str:
-    """The whole block for a terminal whose satellite cannot run the hook:
-    appended to its text, as the riding data was before."""
-    sections = _sections_sync(session_id, _chat_of(session_id))
-    return f"\n\n---\n\n{_block(sections)}" if sections else ""

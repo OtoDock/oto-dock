@@ -2,8 +2,7 @@
 platform settings, departments and the memory settings.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 
@@ -73,7 +72,10 @@ def init_agents(conn) -> None:
             -- role up; below it a person gets no account for those tools.
             team_account BOOLEAN NOT NULL DEFAULT FALSE,
             team_account_floor TEXT NOT NULL DEFAULT 'editor'
-                CHECK (team_account_floor IN ('viewer', 'contributor', 'editor', 'manager'))
+                CHECK (team_account_floor IN ('viewer', 'contributor', 'editor', 'manager')),
+            -- 2.1: a community agent in two parts takes the community's new
+            -- wording by itself in the weekly update; a manager turns it off.
+            weekly_persona_update BOOLEAN NOT NULL DEFAULT TRUE
         )
     """)
     conn.execute("""
@@ -125,6 +127,7 @@ def init_agents(conn) -> None:
             value TEXT NOT NULL DEFAULT ''
         )
     """)
+    init_community_personas(conn)
 
 
 def init_outside(conn) -> None:
@@ -408,6 +411,9 @@ def migrate_agents(conn, *, engines=()) -> None:
     # and whether it runs at all (the table is 2.0's own; an install that
     # made it before these columns gains them here, every agent's wrap-up
     # on as it was).
+    # 2.1: a hosted install's paused agent (``api/auth/seat_lock.py``): NULL
+    # runs, on every row of an upgraded install.
+    conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS paused_at TEXT")
     conn.execute("ALTER TABLE agent_outside ADD COLUMN IF NOT EXISTS "
                  "shared_notes BOOLEAN NOT NULL DEFAULT FALSE")
     conn.execute("ALTER TABLE agent_outside ADD COLUMN IF NOT EXISTS "
@@ -440,6 +446,9 @@ def migrate_agents(conn, *, engines=()) -> None:
         "CHECK (governs IN ('outside', 'runs', 'chats'))"
     )
     _widen_outside_tools_key(conn)
+    # 2.1: the weekly update's per-agent switch for the community's wording,
+    # on for every existing agent.
+    conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS weekly_persona_update BOOLEAN NOT NULL DEFAULT TRUE")
     engines = [e for e in engines if e]
     if not engines:
         return
@@ -482,3 +491,25 @@ def migrate_agents(conn, *, engines=()) -> None:
         conn.execute("ROLLBACK TO SAVEPOINT engine_allowlist")
         logging.getLogger(__name__).exception(
             "engine allowlist widening failed: will retry next startup")
+
+
+def init_community_personas(conn) -> None:
+    """A community agent's community texts (``storage/agents/db_personas.py``):
+    its community's part and the earlier texts updates replaced. Created
+    when absent, so a database from before it takes it at its next start."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_community_personas (
+            id BIGSERIAL PRIMARY KEY,
+            agent TEXT NOT NULL REFERENCES agents(slug) ON DELETE CASCADE,
+            version TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            why TEXT NOT NULL,
+            by_sub TEXT NOT NULL DEFAULT '',
+            at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_agent_community_personas_agent
+        ON agent_community_personas(agent, id DESC)
+    """)

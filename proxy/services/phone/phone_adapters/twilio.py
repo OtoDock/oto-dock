@@ -114,10 +114,9 @@ class TwilioAdapter(PhoneServerAdapter):
         base = resolve_twilio_public_base()
         if not base:
             raise PhoneAdapterError(
-                "Twilio needs a public HTTPS entrance: set the platform's "
-                "dashboard public URL (DASHBOARD_PUBLIC_URL, https) — calls "
-                "enter through it on /v1/twilio/. Forward-auth gateways must "
-                "exempt that path.",
+                "Twilio needs a public https address. Set DASHBOARD_PUBLIC_URL "
+                "to an https address: calls come in through it on /v1/twilio/. "
+                "A sign-in gateway in front must let that path through.",
                 status_code=400,
             )
         return base
@@ -146,8 +145,8 @@ class TwilioAdapter(PhoneServerAdapter):
             raise PhoneAdapterError(f"Twilio API unreachable: {e}") from e
         if resp.status_code in (401, 403):
             raise PhoneAdapterError(
-                "Twilio rejected the credentials — check the Account SID "
-                "and auth token.",
+                "Twilio refused the credentials. Check the Account SID "
+                "and the auth token.",
                 vendor_status=resp.status_code,
             )
         if resp.status_code >= 400:
@@ -171,8 +170,8 @@ class TwilioAdapter(PhoneServerAdapter):
             if normalize_did(number.get("phone_number", "")) == wanted:
                 return number
         raise PhoneAdapterError(
-            f"This Twilio account owns no phone number matching {did!r} — "
-            "buy the number (or fix the DID) first.",
+            f"This Twilio account has no phone number matching {did!r}. "
+            "Buy the number, or fix the DID, first.",
             status_code=400,
         )
 
@@ -216,32 +215,32 @@ class TwilioAdapter(PhoneServerAdapter):
             caller_id = str(route.get("ami_caller_id") or "").strip()
             if not caller_id:
                 raise PhoneAdapterError(
-                    "Outbound Twilio routes need a caller ID — the From "
-                    "number, a Twilio number on this account (E.164).",
+                    "An outbound Twilio route needs a caller ID: the From "
+                    "number, a Twilio number of this account in E.164 form.",
                     status_code=400,
                 )
             return RouteHandle(
                 adapter_data={},
                 instructions=(
-                    f"Outbound calls will originate from {caller_id} via the "
-                    "Twilio REST API — no number rewiring needed. The number "
-                    "must belong to this Twilio account."
+                    f"Outbound calls will come from {caller_id} through "
+                    "Twilio. The number needs no other setup, and it must "
+                    "belong to this Twilio account."
                 ),
             )
 
         did = str(route.get("did") or "").strip()
         if not did:
             raise PhoneAdapterError(
-                "Inbound Twilio routes need a DID (the Twilio number, E.164).",
+                "An inbound Twilio route needs a DID: the Twilio number in E.164 form.",
                 status_code=400,
             )
         webhook = self._webhook_url()
         number = await self._find_number(did)
         if number.get("voice_application_sid"):
             raise PhoneAdapterError(
-                f"Number {number.get('phone_number')} is attached to a TwiML "
-                "App (VoiceApplicationSid), which would override the webhook "
-                "— detach it in the Twilio console first.",
+                f"The number {number.get('phone_number')} is attached to a "
+                "TwiML App, which would override the webhook. Detach it in the "
+                "Twilio console first.",
                 status_code=400,
             )
         previous = str(number.get("voice_url") or "")
@@ -263,8 +262,8 @@ class TwilioAdapter(PhoneServerAdapter):
             did=did,
             instructions=(
                 f"Calls to {canonical} now stream to this install. Twilio "
-                "must reach the phone daemon at the server's public URL "
-                "(TLS-fronted /v1/twilio/* paths)."
+                "must reach this server's public https address on the paths "
+                "under /v1/twilio/."
             ),
         )
 

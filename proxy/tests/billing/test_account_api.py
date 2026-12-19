@@ -124,7 +124,7 @@ def test_an_offline_install_and_a_missing_address_say_what_to_do(temp_db, monkey
         account._callback_uri()
     except Exception as exc:  # noqa: BLE001  # the HTTPException is what this reads
         assert exc.detail == ("This install has no public address. Set DASHBOARD_PUBLIC_URL in "
-                              "config.env (.env on a Docker install) and restart.")
+                              "config.env, or in .env on a Docker install, and restart.")
     else:
         raise AssertionError("no refusal")
 
@@ -148,8 +148,9 @@ def test_every_relay_code_reads_as_short_sentences_and_an_unknown_one_is_logged(
         assert relay_client.relay_error_message(code) == message
         assert not any(ch in message for ch in "—–;→"), code
         assert all(len(s.split()) <= 15 for s in _sentences(message)), code
-    # The connect callback's sentences follow the same rules.
-    for code, message in relay_client.CALLBACK_ERROR_MESSAGES.items():
+    # A paused model or service, and the connect callback's sentences, follow
+    # the same rules.
+    for code, message in {**relay_client.RELAY_PAUSED_MESSAGES, **relay_client.CALLBACK_ERROR_MESSAGES}.items():
         assert not any(ch in message for ch in "—–;→"), code
         assert all(len(s.split()) <= 15 for s in _sentences(message)), code
     # The hosted GitHub App's refusals: a moved install's events, an app
@@ -161,8 +162,47 @@ def test_every_relay_code_reads_as_short_sentences_and_an_unknown_one_is_logged(
     assert "http_404" in caplog.text
 
 
+def test_a_refusal_body_reads_as_one_sentence(monkeypatch):
+    import functools
+
+    import config
+    from services.billing import relay_client
+    monkeypatch.setattr(config, "OTODOCK_RELAY_BASE", "https://relay.example/")
+    paused = relay_client.RELAY_PAUSED_MESSAGES
+    text = "the provider's text"
+    say = functools.partial(relay_client.relay_refusal_message, default=text,
+                            endpoint_url="https://relay.example/v1/relay/openai/v1")
+    assert say({"detail": "model_not_allowed", "reason": "switched_off", "model": "m"}) == paused["model_not_allowed"]
+    assert say({"detail": "vendor_disabled", "reason": "switched_off"}) == paused["vendor_disabled"]
+    # Without the reason the code keeps its own sentence.
+    assert say({"detail": "model_not_allowed"}) == relay_client.RELAY_ERROR_MESSAGES["model_not_allowed"]
+    # A reason beside a code that has no paused sentence changes nothing.
+    assert say({"detail": "no_credit", "reason": "switched_off"}) == relay_client.RELAY_ERROR_MESSAGES["no_credit"]
+    assert say({"detail": "relay_busy"}) == "OtoDock is busy right now. Try again in a minute."
+    assert say({"detail": "tool_not_allowed"}) == text
+    assert say({"error": {"message": "x"}}) == text
+    assert say("not a body") == text
+    # An error that carries no answer's body keeps the caller's text.
+    assert say(RuntimeError("busy")) == text
+
+
+def test_a_refusal_is_the_relays_only_under_its_base(monkeypatch):
+    """The same body from another server, or with no relay set, keeps the
+    caller's text: a ``detail`` is the relay's code only on the relay."""
+    import config
+    from services.billing import relay_client
+    body = {"detail": "model_not_allowed", "reason": "switched_off"}
+    monkeypatch.setattr(config, "OTODOCK_RELAY_BASE", "https://relay.example")
+    for endpoint in ("https://api.vendor.example/v1", "https://relay.example.evil/v1", None, ""):
+        assert relay_client.relay_refusal_message(body, "text", endpoint_url=endpoint) == "text"
+    monkeypatch.setattr(config, "OTODOCK_RELAY_BASE", "")
+    assert relay_client.relay_refusal_message(body, "text", endpoint_url="https://relay.example/v1") == "text"
+
+
 def test_the_license_messages_are_plain(temp_db, monkeypatch):
     from types import SimpleNamespace
+
+    from starlette.requests import Request
 
     from api.auth import platform
     from auth import license as L
@@ -183,7 +223,9 @@ def test_the_license_messages_are_plain(temp_db, monkeypatch):
         async def activate(key):
             raise failure
         monkeypatch.setattr(relay_client, "activate_license", activate)
-        out = asyncio.run(platform.set_license(platform.LicenseKeyRequest(license_key="k"), user=admin))
+        request = Request({"type": "http", "method": "POST", "path": "/v1/admin/license", "headers": []})
+        out = asyncio.run(platform.set_license(platform.LicenseKeyRequest(license_key="k"), request,
+                                               user=admin))
         return out["message"]
 
     assert answer(relay_client.RelayNotConfigured("x")) == (

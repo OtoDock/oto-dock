@@ -52,6 +52,19 @@
    }
   ],
   [
+   "tool_answer",
+   {
+    "answer": "Saved out/cat.png",
+    "is_error": false,
+    "name": "mcp__image-gen__generate",
+    "once": true,
+    "tool_id": "toolu_ig_1",
+    "tool_input": {
+     "prompt": "a cat"
+    }
+   }
+  ],
+  [
    "tool_use",
    {
     "name": "mcp__image-gen__generate",
@@ -73,6 +86,19 @@
    {
     "name": "mcp__image-gen__generate",
     "tool_id": "toolu_ig_2"
+   }
+  ],
+  [
+   "tool_answer",
+   {
+    "answer": "boom",
+    "is_error": true,
+    "name": "mcp__image-gen__generate",
+    "once": true,
+    "tool_id": "toolu_ig_2",
+    "tool_input": {
+     "prompt": "a dog"
+    }
    }
   ],
   [
@@ -441,20 +467,12 @@
      },
      "tool_result": "Saved out/cat.png",
      "type": "tool"
-    },
-    {
-     "cost_billed": true,
-     "cost_usd": 0.04,
-     "mcp": "image-gen",
-     "model": "nano-banana",
-     "provider": "google",
-     "tool": "generate",
-     "type": "mcp_cost"
     }
    ],
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "Saved out/cat.png",
       "summary": "ok",
       "tool_name": "mcp__image-gen__generate",
@@ -470,7 +488,129 @@
       "type": "tool_end"
      },
      "pump_type": "ws_event"
+    }
+   ],
+   "live": {
+    "active_agents": [],
+    "active_commands": [],
+    "active_delegates": [],
+    "active_tools": [],
+    "goal": null,
+    "live_blocks": [
+     {
+      "active": false,
+      "is_error": false,
+      "name": "mcp__image-gen__generate",
+      "result_summary": "ok",
+      "summary": "a cat",
+      "tool_id": "toolu_ig_1",
+      "tool_input": {
+       "prompt": "a cat"
+      },
+      "tool_result": "Saved out/cat.png",
+      "type": "tool"
+     }
+    ],
+    "meeting_agent": null,
+    "meeting_participants": [],
+    "pending_permission": null,
+    "session_id": "sid-pc-costs",
+    "streaming": true,
+    "thinking_active": false,
+    "thinking_text": "",
+    "thinking_tokens": 0,
+    "todos": [],
+    "workflows": {}
+   },
+   "state": {
+    "abort_requested": false,
+    "accepts_in_flight": 0,
+    "active_tools": [],
+    "cache": [
+     0,
+     0
+    ],
+    "completed": false,
+    "context": [
+     0,
+     0
+    ],
+    "cost_delta": 0.0,
+    "cumulative_cost": null,
+    "done": false,
+    "engine_prompts": [],
+    "gc_snapshots_pending": false,
+    "goal": null,
+    "has_pending_prompt": false,
+    "last_ending": null,
+    "last_error": "",
+    "last_session_cost": 0.0,
+    "leftover": [],
+    "llm_cost_delta": 0.0,
+    "mcp_cost_by_key": {},
+    "meeting_agent": null,
+    "pending_permission": null,
+    "pending_previews": [],
+    "pending_text": [],
+    "permission_active": null,
+    "permission_buffer": [],
+    "pinged": [],
+    "plan_filename": "",
+    "queue_closed": true,
+    "recovery_eligible": null,
+    "registry": {
+     "completed": [],
+     "has_pending": false,
+     "spawned": []
     },
+    "retried": [],
+    "session_mode": "auto",
+    "steer_saved_ranges": [],
+    "thinking_text": "",
+    "title_armed": true,
+    "todos": [],
+    "tokens": [
+     0,
+     0
+    ],
+    "tool_seen": 1,
+    "viewers": [
+     [
+      true,
+      false,
+      0
+     ]
+    ],
+    "workflows_forwarded": []
+   },
+   "step": "event:tool_result/mcp__image-gen__generate"
+  },
+  {
+   "blocks": [
+    {
+     "active": false,
+     "is_error": false,
+     "name": "mcp__image-gen__generate",
+     "result_summary": "ok",
+     "summary": "a cat",
+     "tool_id": "toolu_ig_1",
+     "tool_input": {
+      "prompt": "a cat"
+     },
+     "tool_result": "Saved out/cat.png",
+     "type": "tool"
+    },
+    {
+     "cost_billed": true,
+     "cost_usd": 0.04,
+     "mcp": "image-gen",
+     "model": "nano-banana",
+     "provider": "google",
+     "tool": "generate",
+     "type": "mcp_cost"
+    }
+   ],
+   "frames": [
     {
      "event": {
       "cost_billed": true,
@@ -579,7 +719,7 @@
     ],
     "workflows_forwarded": []
    },
-   "step": "event:tool_result/mcp__image-gen__generate"
+   "step": "event:tool_answer/mcp__image-gen__generate"
   },
   {
    "blocks": [
@@ -922,6 +1062,7 @@
    "frames": [
     {
      "event": {
+      "is_error": true,
       "result_content": "Error: the path is outside your allowed scope",
       "summary": "Error",
       "tool_name": "mcp__image-gen__generate",
@@ -1216,6 +1357,155 @@
     "workflows_forwarded": []
    },
    "step": "event:tool_result/mcp__image-gen__generate"
+  },
+  {
+   "blocks": [
+    {
+     "active": false,
+     "is_error": false,
+     "name": "mcp__image-gen__generate",
+     "result_summary": "ok",
+     "summary": "a cat",
+     "tool_id": "toolu_ig_1",
+     "tool_input": {
+      "prompt": "a cat"
+     },
+     "tool_result": "Saved out/cat.png",
+     "type": "tool"
+    },
+    {
+     "cost_billed": true,
+     "cost_usd": 0.04,
+     "mcp": "image-gen",
+     "model": "nano-banana",
+     "provider": "google",
+     "tool": "generate",
+     "type": "mcp_cost"
+    },
+    {
+     "active": false,
+     "is_error": true,
+     "name": "mcp__image-gen__generate",
+     "result_summary": "Error",
+     "summary": "a dog",
+     "tool_id": "toolu_ig_2",
+     "tool_input": {
+      "prompt": "a dog"
+     },
+     "tool_result": "Error: the path is outside your allowed scope",
+     "type": "tool"
+    }
+   ],
+   "frames": [],
+   "live": {
+    "active_agents": [],
+    "active_commands": [],
+    "active_delegates": [],
+    "active_tools": [],
+    "goal": null,
+    "live_blocks": [
+     {
+      "active": false,
+      "is_error": false,
+      "name": "mcp__image-gen__generate",
+      "result_summary": "ok",
+      "summary": "a cat",
+      "tool_id": "toolu_ig_1",
+      "tool_input": {
+       "prompt": "a cat"
+      },
+      "tool_result": "Saved out/cat.png",
+      "type": "tool"
+     },
+     {
+      "active": false,
+      "is_error": true,
+      "name": "mcp__image-gen__generate",
+      "result_summary": "Error",
+      "summary": "a dog",
+      "tool_id": "toolu_ig_2",
+      "tool_input": {
+       "prompt": "a dog"
+      },
+      "tool_result": "Error: the path is outside your allowed scope",
+      "type": "tool"
+     }
+    ],
+    "meeting_agent": null,
+    "meeting_participants": [],
+    "pending_permission": null,
+    "session_id": "sid-pc-costs",
+    "streaming": true,
+    "thinking_active": false,
+    "thinking_text": "",
+    "thinking_tokens": 0,
+    "todos": [],
+    "workflows": {}
+   },
+   "state": {
+    "abort_requested": false,
+    "accepts_in_flight": 0,
+    "active_tools": [],
+    "cache": [
+     0,
+     0
+    ],
+    "completed": false,
+    "context": [
+     0,
+     0
+    ],
+    "cost_delta": 0.04,
+    "cumulative_cost": null,
+    "done": false,
+    "engine_prompts": [],
+    "gc_snapshots_pending": false,
+    "goal": null,
+    "has_pending_prompt": false,
+    "last_ending": null,
+    "last_error": "",
+    "last_session_cost": 0.0,
+    "leftover": [],
+    "llm_cost_delta": 0.0,
+    "mcp_cost_by_key": {
+     "google/nano-banana": 0.04
+    },
+    "meeting_agent": null,
+    "pending_permission": null,
+    "pending_previews": [],
+    "pending_text": [],
+    "permission_active": null,
+    "permission_buffer": [],
+    "pinged": [],
+    "plan_filename": "",
+    "queue_closed": true,
+    "recovery_eligible": null,
+    "registry": {
+     "completed": [],
+     "has_pending": false,
+     "spawned": []
+    },
+    "retried": [],
+    "session_mode": "auto",
+    "steer_saved_ranges": [],
+    "thinking_text": "",
+    "title_armed": true,
+    "todos": [],
+    "tokens": [
+     0,
+     0
+    ],
+    "tool_seen": 2,
+    "viewers": [
+     [
+      true,
+      false,
+      0
+     ]
+    ],
+    "workflows_forwarded": []
+   },
+   "step": "event:tool_answer/mcp__image-gen__generate"
   },
   {
    "blocks": [

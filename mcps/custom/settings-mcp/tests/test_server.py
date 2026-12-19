@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 import server
+from _refusal import NOT_ACCEPTED, NOT_FINISHED
 
 SENTINEL = "SENTINEL-SESSION-TOKEN-NEVER-SHOWN"
 
@@ -127,13 +128,14 @@ def test_a_row_with_no_card_asks_for_none(monkeypatch):
     (403, {"detail": "An administrator changes this setting."}, "An administrator changes this setting."),
     (403, {"detail": "A card shows only in a chat with a person in it."}, "A card shows only in a chat with a person in it."),
     (409, {"detail": "This setting has no card in the chat."}, f"This setting has no card in the chat. {server.NO_CARD}"),
-    # Only the settings routes' own sentences are repeated: another route's
-    # refusal, a mechanism text and a failure are "no answer".
-    (401, {"detail": "Invalid API key"}, server.NO_ANSWER),
-    (403, {"detail": "Session token does not match request session_id"}, server.NO_ANSWER),
-    (404, {"detail": "Not Found"}, server.NO_ANSWER),
-    (422, {"detail": [{"loc": ["body", "setting"], "msg": "field required."}]}, server.NO_ANSWER),
-    (500, {"nothing": True}, server.NO_ANSWER),
+    # Any other refusal reads the route's detail, else the fixed sentence
+    # for its status (_refusal.py): never "no answer", which is for none at all.
+    (401, {"detail": "Invalid API key"}, "Invalid API key."),
+    (403, {"detail": "Session token does not match request session_id"},
+     "Session token does not match request session_id."),
+    (404, {"detail": "Not Found"}, "Not Found."),
+    (422, {"detail": [{"loc": ["body", "setting"], "msg": "field required."}]}, NOT_ACCEPTED),
+    (500, {"nothing": True}, NOT_FINISHED),
 ])
 def test_a_refusal_is_passed_on_as_its_sentence(monkeypatch, status, payload, expected):
     srv = _reload(monkeypatch)
@@ -149,7 +151,7 @@ def test_a_catalog_refusal_and_a_dead_platform_answer_sentences(monkeypatch, cap
     assert _call(srv, "find_settings", query="wake") == "No person is signed in here."
     srv.forget_catalog()
     srv.TRANSPORT = _Proxy(catalog=(401, {"detail": "Invalid API key"})).transport()
-    assert _call(srv, "find_settings", query="wake") == srv.NO_ANSWER
+    assert _call(srv, "find_settings", query="wake") == "Invalid API key."
 
     def dead(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("no route to host", request=request)
@@ -244,8 +246,8 @@ def test_show_list_posts_the_kind_and_filters_and_says_nothing_of_the_rows(monke
     (409, {"detail": "Only contributors, editors and managers hand files to the team."},
      "No card was drawn: Only contributors, editors and managers hand files to the team."),
     (403, {"error": "path-not-allowlisted"}, server.OLDER_SATELLITE_CARDS),
-    (401, {"detail": "Invalid API key"}, server.CARDS_NO_ANSWER),
-    (422, {"detail": [{"loc": ["body", "buttons"], "msg": "field required."}]}, server.CARDS_NO_ANSWER),
+    (401, {"detail": "Invalid API key"}, "No card was drawn: Invalid API key."),
+    (422, {"detail": [{"loc": ["body", "buttons"], "msg": "field required."}]}, f"No card was drawn: {NOT_ACCEPTED}"),
 ])
 def test_a_cards_refusal_is_passed_on_as_its_sentence(monkeypatch, status, payload, expected):
     srv = _reload(monkeypatch)
@@ -279,7 +281,7 @@ def test_the_cards_tools_never_show_the_token(monkeypatch, caplog):
     srv.TRANSPORT = _Cards(draw=(500, {"boom": SENTINEL})).transport()
     with caplog.at_level(logging.DEBUG, logger="settings-mcp"):
         text = _call(srv, "show_card", buttons=[{"kind": "say", "label": "Yes", "message": "Yes."}])
-    assert text == srv.CARDS_NO_ANSWER and SENTINEL not in text and SENTINEL not in caplog.text
+    assert text == f"No card was drawn: {NOT_FINISHED}" and SENTINEL not in text and SENTINEL not in caplog.text
 
 
 def test_check_card_quotes_the_id_so_it_reaches_no_other_route(monkeypatch):

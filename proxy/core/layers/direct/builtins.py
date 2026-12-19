@@ -39,10 +39,11 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.layers.direct import files as direct_files, sandbox_program
 from core.layers.direct.files import FileToolError
+from core.layers.direct.mcp import Failed
 from core.permission_modes import (
     AUTO_REVIEW_MODE,
     DONT_ASK_MODE,
@@ -50,6 +51,9 @@ from core.permission_modes import (
     PLAN_MODE,
     UNATTENDED_MODE,
 )
+
+if TYPE_CHECKING:
+    from auth.path_policy import PathDecision
 
 logger = logging.getLogger("direct-runner")
 
@@ -136,22 +140,22 @@ def decide(tier: str, mode: str) -> str:
     return "prompt"  # destructive in Ask / a held Auto
 
 
-def gate(session, tool_call: dict, mode: str) -> tuple[str, str]:
+async def gate(session, tool_call: dict, mode: str) -> tuple[str, str]:
     """Both passes for one builtin call → ``(outcome, reason)``; ``reason`` is
-    the tool-result text for a deny (empty otherwise)."""
+    the tool-result text for a deny (empty otherwise). Pass-1 is read off the
+    server's loop (``core/check_pool.py``)."""
     name = tool_call.get("name", "")
     builtin = _REGISTRY.get(name)
     if builtin is None:
         return "deny", f"Unknown tool '{name}'"
     args = tool_call.get("input") or {}
     if builtin.file_path_tool:
-        from auth.path_policy import check_tool_access
         from core.session.session_state import get_session_security
         ctx = get_session_security(session.session_id)
         if ctx is None:
             # Fail closed like the hook: a live session always has a context.
             return "deny", "Session is no longer active. Send a new message to continue."
-        decision, _ = check_tool_access(name, args, ctx)
+        decision = await _checked(session, ctx, name, args)
         if not decision.allowed:
             return "deny", decision.reason or f"{name} denied by the session's file policy"
     outcome = decide(builtin.tier, mode)
@@ -160,6 +164,17 @@ def gate(session, tool_call: dict, mode: str) -> tuple[str, str]:
             return "deny", f"{name} is not available to a judge — a judge reads, it does not write."
         return "deny", f"{name} is not available in plan mode (reads only)."
     return outcome, ""
+
+
+async def _checked(session, ctx, tool: str, tool_input: dict) -> PathDecision:
+    """Pass-1 for one call: the command check's answer, read by the pool
+    (a refusal with its sentence when the reading failed)."""
+    from auth import check_call
+    from core import check_pool
+    answer = await check_pool.read(session.session_id, check_call.Call(
+        question=check_call.ACCESS, context=ctx, tool_name=tool, tool_input=tool_input,
+    ))
+    return answer.path_decision(tool, tool_input)
 
 
 MEETING_ENDED = "The meeting this session belonged to has ended."
@@ -189,21 +204,22 @@ async def gate_for_session(session, tool_call: dict, mode: str) -> tuple[str, st
         return "deny", decision.get("reason") or f"{name} was not allowed in this meeting."
     if is_meeting_session(sid) and get_meeting_session_info(sid) is None:
         return "deny", MEETING_ENDED
-    return gate(session, tool_call, mode)
+    return await gate(session, tool_call, mode)
 
 
 async def execute(session, name: str, args: dict) -> str:
-    """Run a builtin in-process; every failure becomes result text."""
+    """Run a builtin in-process; every failure becomes result text, marked
+    as an MCP call's is (``mcp.Failed``)."""
     builtin = _REGISTRY.get(name)
     if builtin is None:
-        return f"Error: Unknown tool '{name}'"
+        return Failed(f"Error: Unknown tool '{name}'")
     try:
         return await builtin.handler(session, args or {})
     except FileToolError as e:
-        return f"Error: {e}"
+        return Failed(f"Error: {e}")
     except Exception as e:  # never let a tool bug kill the turn
         logger.exception("builtin %s failed", name)
-        return f"Error: {name} failed: {e}"
+        return Failed(f"Error: {name} failed: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -294,14 +310,13 @@ def _landing_judge(session, tool: str, key: str, *, writing: bool = False) -> di
     """What decides on the place a link lands, before the file program
     opens it: the text rules of the row (for ``writing``, a writable one),
     then Pass-1 of the gate on that place, as on the path the model gave."""
-    def judge(asked: str, landed: str) -> None:
+    async def judge(asked: str, landed: str) -> None:
         direct_files.landing(session.mount_table(), asked, landed, writing=writing)
-        from auth.path_policy import check_tool_access
         from core.session.session_state import get_session_security
         ctx = get_session_security(session.session_id)
         if ctx is None:
             raise FileToolError("Session is no longer active. Send a new message to continue.")
-        decision, _ = check_tool_access(tool, {key: landed}, ctx)
+        decision = await _checked(session, ctx, tool, {key: landed})
         if not decision.allowed:
             raise FileToolError(decision.reason or f"{tool} denied by the session's file policy")
     return judge
@@ -391,8 +406,8 @@ async def _delete(session, args: dict) -> str:
     # Whether the owner was asked to remove the file. From there on a
     # removal with no outcome is not known to have left the file.
     began = False
-    # What the removal came to: whether the Recover bin's capture was skipped
-    # for size, or the sentence of why nothing was removed.
+    # What the removal came to: whether the Recover bin kept no copy of the
+    # file, or the sentence of why nothing was removed.
     outcome: list[bool | FileToolError] = []
 
     async def remove(path: str, answer: dict) -> None:
@@ -437,7 +452,7 @@ async def _delete(session, args: dict) -> str:
     if isinstance(came_to, FileToolError):
         raise came_to
     if came_to:
-        return f"Deleted {vpath} (too large for the Recover bin: this cannot be undone)"
+        return f"Deleted {vpath} (no copy in the Recover bin: this cannot be undone)"
     return f"Deleted {vpath} (moved to the Recover bin)"
 
 
@@ -482,8 +497,8 @@ def _load_guide_tools(session, skill_id: str, body: str) -> str:
     load their definitions now and say so in a footer. The model asked for
     the guide because it is about to call those tools; without this a weaker
     model reads "use `write_xlsx`", finds no such tool in its list, and
-    reaches for whatever it has (seen live 2026-09-06 on a local model).
-    D8 forbids injecting guide BODIES on load, not loading schemas."""
+    reaches for whatever it has. The rule forbids injecting guide BODIES
+    on load, not loading schemas."""
     catalog = getattr(session, "catalog", None)
     if catalog is None or not catalog.deferred:
         return ""

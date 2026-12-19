@@ -1,5 +1,5 @@
-"""The permission authority's question branch (core-seams phase 2), keyed on
-the ``question`` role and the engine's ``nonblocking_question_tools``:
+"""The permission authority's question branch, keyed on the ``question``
+role and the engine's ``nonblocking_question_tools``:
 
 * an interactive TUI with a human present lets the tool run (both engines),
   parking the turn for a tool whose dialog holds it (not Codex's async one);

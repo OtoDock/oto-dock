@@ -1,12 +1,12 @@
 """Meeting turn text collection + thin-turn auto-restate.
 
-Found 2026-07-11 filming: participants gathered data with tools, left their
-findings in (non-streamed) thinking, and called ``direct_to`` believing the
-report was delivered — the moderator received only meta-lines and had to ask
-everyone to restate (a wasted round in every affected meeting). Only response
-TEXT is relayed, so the orchestrator now (a) tracks ``tail_text`` — chars of
-text after the last data-tool result — and auto-queues a one-shot "restate"
-turn when a tool-using turn wrote none, and (b) suppresses post-meeting-tool
+The failure: participants gathered data with tools, left their findings in
+(non-streamed) thinking, and called ``direct_to`` believing the report was
+delivered — the moderator received only meta-lines and had to ask everyone to
+restate (a wasted round in every affected meeting). Only response TEXT is
+relayed, so the orchestrator now (a) tracks ``tail_text`` — chars of text
+after the last data-tool result — and auto-queues a one-shot "restate" turn
+when a tool-using turn wrote none, and (b) suppresses post-meeting-tool
 transcript echo again (the matcher checked the UUID ``tool_id`` before
 ``name``, so the documented suppression never fired).
 """
@@ -81,6 +81,28 @@ async def _run_turn(events):
 
 DIRECT_TO = "mcp__meetings-mcp__direct_to"
 DATA_TOOL = "mcp__uptime-kuma__getMonitorSummary"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_adds_up_its_cost_events_and_keeps_them_when_its_session_is_lost():
+    """A per-turn engine's cost events add up (a reply's calls priced ahead
+    of an ending, then more), and a participant lost in the middle of its turn
+    still hands them to the meeting. A CLI reports its running total: the last
+    one stands."""
+    from core.events import turn_ending
+    from core.events.common_events import ERROR, METADATA
+    priced = CommonEvent(type=METADATA, data={"cost_usd": 0.03, "cost_is_delta": True, "cost_only": True})
+    more = CommonEvent(type=METADATA, data={"cost_usd": 0.02, "cost_is_delta": True})
+    result = await _run_turn([_text("p1 works"), priced, more])
+    assert result.cost == pytest.approx(0.05) and result.cost_is_delta
+    lost = CommonEvent(type=ERROR, data={"message": "gone", "ending": turn_ending.TurnEnding(
+        reason=turn_ending.LOST, detail="gone").as_dict()})
+    result = await _run_turn([_text("p1 works"), priced, lost])
+    assert "_failed" in result.tools_called
+    assert result.cost == pytest.approx(0.03) and result.cost_is_delta
+    result = await _run_turn([CommonEvent(type=METADATA, data={"cost_usd": 0.30}),
+                              CommonEvent(type=METADATA, data={"cost_usd": 0.45})])
+    assert result.cost == pytest.approx(0.45) and not result.cost_is_delta
 
 
 @pytest.mark.asyncio
@@ -222,9 +244,9 @@ async def test_restate_fires_only_once_per_agent():
 
 @pytest.mark.asyncio
 async def test_zero_text_turn_restated_regardless_of_tool_mix():
-    # Observed live (mtg-05a1091a6235 turn 3): a participant answered entirely
-    # in thinking, running only ToolSearch + direct_to — no data tool, zero
-    # text. Nothing to relay is always a restate, whatever tools ran.
+    # A participant can answer entirely in thinking, running only ToolSearch +
+    # direct_to — no data tool, zero text. Nothing to relay is always a
+    # restate, whatever tools ran.
     calls, _ = await _drive_meeting([
         _result("mod", "Please report.", directed=["p1"]),
         _result("p1", "", tools=("ToolSearch",), directed=["mod"]),
@@ -314,12 +336,12 @@ def test_build_turn_prompt_restate_footer():
 # Turn-end backstop state + end_meeting summary salvage (2026-09-09)
 # ---------------------------------------------------------------------------
 #
-# Live incident mtg-55a9c2cf4c90: the moderator called direct_to, kept
-# running tools for 304 s inside the same turn (the orchestrator routes only
-# at the turn boundary, so the participant never spoke), and wrote its summary
-# AFTER end_meeting — discarded by the echo guard. The hook now denies tools
-# after a routing call (api/hooks); the runner clears that state around the
-# turn and keeps a summary written after the MODERATOR's end_meeting.
+# What it stops: a moderator that calls direct_to, keeps running tools inside
+# the same turn (the orchestrator routes only at the turn boundary, so the
+# participant never speaks), and writes its summary AFTER end_meeting, where
+# the echo guard discards it. The hook now denies tools after a routing call
+# (api/hooks); the runner clears that state around the turn and keeps a
+# summary written after the MODERATOR's end_meeting.
 
 from core.session.session_state import (
     cleanup_meeting_session_info,
@@ -327,6 +349,7 @@ from core.session.session_state import (
     mark_meeting_turn_routed,
     set_meeting_session_info,
 )
+from services.meetings import meeting_turns
 
 END_MEETING = "mcp__meetings-mcp__end_meeting"
 
@@ -469,7 +492,7 @@ async def test_the_turn_start_reads_the_agent_row_off_the_loop():
     # The prompt builder (meeting_context) is judged on its own; here only
     # the runners' own reads.
     with patch.object(MO.agent_store, "get_agent", new=_agent_row_off_the_loop), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, layers):
         sessions = {"p1": "sid-p1", "p2": "sid-p2"}
         await MO._run_live_turn("p1", sessions, meeting, [], {}, queue, "m1")
@@ -502,7 +525,7 @@ async def test_a_parallel_batch_forwards_each_agents_text_and_tools_live_and_onc
     layers = {f"sid-{a}": _Held([_text(f"{a} says hello."), _tool_use(f"{a}_tool")]) for a in ("p1", "p2")}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=_agent_row_off_the_loop), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, layers):
         batch = asyncio.ensure_future(MO._run_parallel_batch(
             ["p1", "p2"], {"p1": "sid-p1", "p2": "sid-p2"}, meeting, [], {}, queue, "m1"))
@@ -545,8 +568,8 @@ async def _batch(layers, *, while_running=None):
                "participants": json.dumps(["mod", "p1", "p2"])}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=_agent_row_off_the_loop), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
-         patch.object(MO, "_start_participant_bg_monitors", new=lambda *a, **k: None), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "_start_participant_bg_monitors", new=lambda *a, **k: None), \
          patch.dict(MO._meeting_session_layers, layers):
         batch = asyncio.ensure_future(MO._run_parallel_batch(
             ["p1", "p2"], {"p1": "sid-p1", "p2": "sid-p2"}, meeting, [], {}, queue, "m1"))
@@ -761,6 +784,46 @@ async def test_a_round_reads_the_chats_queue_for_the_moderator():
     assert q.items == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("judged", [True, False])
+async def test_a_round_on_a_judged_chat_takes_only_its_conveners_messages(monkeypatch, judged):
+    """The meeting acts for its convener there: another person's message
+    stays in the queue and goes out after the meeting as their own turn.
+    Elsewhere a round takes every message."""
+    from core.events import input_queue
+    from core.events.common_events import QUEUE_TURN, TurnInput
+    from core.session import chat_rebuild
+    monkeypatch.setattr(chat_rebuild, "judged_chat", lambda chat_id: judged)
+    input_queue._registry.pop("chat-mtg", None)
+    q = input_queue.get("chat-mtg")
+    for queue_id, author in (("q-own", "user-admin"), ("q-other", "user-b")):
+        q.items.append(input_queue.QueuedInput(
+            queue_id=queue_id, chat_id="chat-mtg", author_sub=author,
+            item=TurnInput(f"from {author}", cli_text=f"from {author}")))
+    events: asyncio.Queue = asyncio.Queue()
+
+    async def fake_live(agent_slug, agent_sessions, meeting, transcript,
+                        pending, event_queue, meeting_id):
+        return _result("mod", "Thanks.", called=("end_meeting",))
+
+    try:
+        with patch.object(MO, "_run_live_turn", new=fake_live), \
+             patch.object(MO.task_store, "get_meeting",
+                          return_value={**_meeting_row(), "created_by": "user-admin"}), \
+             patch.object(MO.task_store, "update_meeting"), \
+             patch.object(MO.task_store, "add_meeting_turn"):
+            await MO.meeting_produce("m1", {"mod": "s-mod", "p1": "s-p1"}, events,
+                                     SimpleNamespace(chat_id="chat-mtg", system_queue=[]))
+        left = [qi.queue_id for qi in q.items]
+    finally:
+        input_queue._registry.pop("chat-mtg", None)
+    every = []
+    while not events.empty():
+        every.append(events.get_nowait())
+    taken = [qi.queue_id for e in every if e.type == QUEUE_TURN for qi in e.data["inputs"]]
+    assert (taken, left) == ((["q-own"], ["q-other"]) if judged else (["q-own", "q-other"], []))
+
+
 class _ReconnectingLayer(_ScriptedLayer):
     """A compute machine's layer whose link dropped: the session is held in
     the reconnect grace and a turn sent meanwhile is refused at once, as the
@@ -791,6 +854,7 @@ async def test_a_participants_turn_waits_while_its_compute_machine_reconnects():
     """One rule for every turn start: a participant whose compute machine is
     reconnecting waits for it, alone or in a parallel batch, and speaks once
     it is back. No failure line reaches the meeting."""
+    from core.session import session_manager
     from core.session.session_manager import LiveSession
     meeting = {
         "id": "m1", "topic": "t", "moderator": "mod",
@@ -800,8 +864,8 @@ async def test_a_participants_turn_waits_while_its_compute_machine_reconnects():
     layers = {f"sid-{a}": _ReconnectingLayer([_text(f"{a} is back.")]) for a in ("p1", "p2")}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=lambda slug: {"display_name": slug}), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
-         patch.object(meeting_sessions, "live_session", new=lambda sid: LiveSession(
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(session_manager, "live_session", new=lambda sid: LiveSession(
              layers[sid], "compute-1", linked=layers[sid].linked, grace=not layers[sid].linked)), \
          patch.dict(MO._meeting_session_layers, layers):
         sessions = {"p1": "sid-p1", "p2": "sid-p2"}
@@ -836,7 +900,7 @@ async def test_a_participant_whose_session_was_lost_mid_turn_fails_and_the_meeti
     layers = {"sid-p1": _ScriptedLayer(gone), "sid-p2": _ScriptedLayer([_text("p2 is fine.")])}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=lambda slug: {"display_name": slug}), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, layers):
         sessions = {"p1": "sid-p1", "p2": "sid-p2"}
         alone = await MO._run_live_turn("p1", sessions, meeting, [], {}, queue, "m1")
@@ -871,7 +935,7 @@ async def test_a_participant_the_memory_guard_stopped_gets_the_meetings_own_line
     layers = {"sid-p1": _ScriptedLayer(events), "sid-p2": _ScriptedLayer([_text("p2 is fine.")])}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=lambda slug: {"display_name": slug.upper()}), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, layers):
         sessions = {"p1": "sid-p1", "p2": "sid-p2"}
         alone = await MO._run_live_turn("p1", sessions, meeting, [], {}, queue, "m1")
@@ -927,10 +991,12 @@ async def test_a_participant_whose_session_is_gone_is_started_again_before_its_t
 
     from core import concurrency, placement
     from core.config import config_builder
+    from core.session import session_manager
     from core.session.session_manager import LiveSession
     where = placement.from_machine(placement.KIND_COMPUTE, {"id": "compute-2", "pairing_scope": "compute"})
-    cfg = NS(execution_path="claude-code-cli", execution_target="local", user_sub="", mcp_config_path="",
-             resume=False, security_context=NS(placement=where, role="editor", mount_username="alice"))
+    cfg = NS(execution_path="claude-code-cli", model="claude-opus-5-5", execution_target="local", user_sub="",
+             mcp_config_path="", resume=False,
+             security_context=NS(placement=where, role="editor", mount_username="alice"))
     gone = _GoneLayer()
     back = _ScriptedLayer([_text("I am back.")])
     back.started = []
@@ -944,13 +1010,13 @@ async def test_a_participant_whose_session_is_gone_is_started_again_before_its_t
     back.is_session_alive = _alive
     built: list = []
 
-    async def _build(slug, meeting, sid):
+    async def _build(slug, meeting, sid, *, kept=None):
         built.append((slug, sid))
         return cfg
     asks: list = []
     monkeypatch.setattr(meeting_sessions, "build_meeting_agent_config", _build)
     monkeypatch.setattr(meeting_sessions, "get_execution_layer", lambda slug, **kw: asks.append(kw) or back)
-    monkeypatch.setattr(meeting_sessions, "live_session",
+    monkeypatch.setattr(session_manager, "live_session",
                         lambda sid: LiveSession(gone) if sid == "sid-1" else None)
     monkeypatch.setattr(meeting_sessions, "_save_sessions", lambda: None)
     moved: list = []
@@ -965,7 +1031,7 @@ async def test_a_participant_whose_session_is_gone_is_started_again_before_its_t
                "participants": json.dumps(["mod", "p1"])}
     queue: asyncio.Queue = asyncio.Queue()
     with patch.object(MO.agent_store, "get_agent", new=lambda slug: {"display_name": slug}), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, {"sid-1": gone}):
         result = await MO._run_live_turn("p1", {"p1": "sid-1"}, meeting, [], {}, queue, "m1")
         assert MO._meeting_session_layers["sid-1"] is back
@@ -982,7 +1048,7 @@ async def test_a_participant_whose_session_is_gone_is_started_again_before_its_t
         raise placement.NoComputeMachine()
     back.start_session = _refused
     with patch.object(MO.agent_store, "get_agent", new=lambda slug: {"display_name": slug}), \
-         patch.object(MO, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
+         patch.object(meeting_turns, "build_turn_prompt", new=lambda *a, **k: "prompt"), \
          patch.dict(MO._meeting_session_layers, {"sid-1": gone}):
         result = await MO._run_live_turn("p1", {"p1": "sid-1"}, meeting, [], {}, queue, "m1")
     assert "_failed" in result.tools_called and freed == ["sid-1"]

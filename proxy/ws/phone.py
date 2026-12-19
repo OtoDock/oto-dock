@@ -24,22 +24,28 @@ from websockets.exceptions import ConnectionClosed
 
 import config
 from adapters.phone import INBOUND, OUTBOUND, is_outbound
+from core import background
 from core.config.phone_config_builder import (
     build_phone_agent_config,
     resolve_phone_execution_target,
 )
-from core.events import common_events as _ce, turn_ending
+from core.events import chat_steer, common_events as _ce, input_queue, turn_ending
 from core.events.common_events import (
     ERROR,
     PRODUCER_DONE,
     CommonEvent,
 )
 from core.events.stream_pump import ChatStreamPump, _active_pumps
-from core.execution_layer import AgentConfig, ExecutionLayer, ResumeVerdict
+from core.execution_layer import AgentConfig, ExecutionLayer
 from core.sandbox.sandbox import own_engine_home
-from core.session import external_identity, session_kind
-from core.session.resume_probe import RESUME_PROBE_BUDGET_INLINE_S, settle_resume
-from core.session.session_manager import get_execution_layer, live_session
+from core.session import dead_session, external_identity, session_closing, session_kind
+from core.session.resume_probe import RESUME_PROBE_BUDGET_INLINE_S, ResumeUndecided
+from core.session.session_manager import (
+    get_execution_layer,
+    live_session,
+    reconnecting,
+    wait_reconnect,
+)
 from core.session.visibility import PHONE_CHAT_OWNER, is_phone_chat_owner
 from services.phone import call_chats, call_control
 from services.phone.phone_identity import (
@@ -47,6 +53,7 @@ from services.phone.phone_identity import (
     IDENTITY_MODE_SHARED,
     IDENTITY_MODE_USER,
     RouteIdentity,
+    loggable_identity,
     pop_call_identity,  # noqa: F401 — re-exported for the handler + tests
     remember_call_identity,
     resolve_route_identity,
@@ -89,9 +96,11 @@ def _conversation_line(identity: RouteIdentity | None) -> str:
 def _create_call_chat(chat_id: str, agent: str, identity: RouteIdentity | None, *,
                       execution_path: str, session_id: str, identity_id: str,
                       call_type: str) -> dict:
-    """The call's chat row, linked to its session and its outside person, and
-    the conversation's record when the call is the agent's conversation. One
-    store job (a worker thread)."""
+    """The call's chat row, linked to its session and its outside person, the
+    compute machine that holds the session recorded on it as every door that
+    binds a chat to a session records it (``record_chat_place``), and the
+    conversation's record when the call is the agent's conversation. One store
+    job (a worker thread)."""
     from core.permission_modes import UNATTENDED_MODE
     from core.session.chat_rebuild import new_chat_mode
     from storage.chat import conversation_store
@@ -107,6 +116,8 @@ def _create_call_chat(chat_id: str, agent: str, identity: RouteIdentity | None, 
         source_type=session_kind.PHONE.source_type,
     )
     task_store.update_chat(chat_id, session_id=session_id, external_identity_id=identity_id)
+    from core.session.session_manager import record_chat_place
+    record_chat_place(chat_id, session_id)
     if owner == PHONE_CHAT_OWNER:
         conversation_store.create(
             chat_id, agent, line=_conversation_line(identity),
@@ -210,8 +221,8 @@ def _pump_item_to_phone_ws(item: dict, turn_id: int) -> dict | None:
             # silently dropped EVERY tool_start — the phone
             # pipeline never got the early pre-tool TTS flush and callers
             # sat through silent tool runs before hearing the pre-tool
-            # sentence (live-hit 2026-08-14, inbound home-assistant call:
-            # 10 s of dead air, pre-tool text played only with the final).
+            # sentence (10 s of dead air, the pre-tool text played only
+            # with the final).
             return {"type": wire.TOOL_START, "turn": turn_id, "data": {
                 "name": event.get("name", ""),
                 "tool_use_id": event.get("tool_id", ""),
@@ -341,9 +352,25 @@ class _PhoneCall:
         self.slot_box: str | None = None
         self.model_name: str = "personal-assistant"
         self.first_turn = True
-        # Set by a graceful abort; the NEXT turn's dispatch carries the duplex-
-        # style interruption note (CLI/Codex can't rewrite their own history).
+        # Set by a talk-over; the NEXT words carry the note of what the caller
+        # heard (CLI/Codex can't rewrite their own history).
         self.interrupted_last_turn = False
+        # The newest utterance received, from the moment its frame arrives: a
+        # talk-over that names it is answered at once. The turns a talk-over
+        # cut: each got its ``done``, and nothing more of it is sent.
+        self.open_turn: int | None = None
+        self.cut_turns: set[int] = set()
+        # The call's own running turn (its pump, while the chat's) and the
+        # utterances handed over one at a time, in order, off the socket.
+        self.pump: ChatStreamPump | None = None
+        self.utterances: asyncio.Queue = asyncio.Queue()
+        self.utterance_task: asyncio.Task | None = None
+        # Utterances that became turns of their own and have not started yet:
+        # a later one never steers ahead of them.
+        self.turns_waiting = 0
+        # The call's words a running turn took, by their queue id: the
+        # forward speaks under that turn id from its ``steered`` frame on.
+        self.steer_labels: dict[str, int] = {}
         # Call parameters captured at warmup so the dead-process heal of
         # run_turn can rebuild the SAME phone config. trigger_payload stays None
         # for a reused pre-warmed session (its enrichment lives in the resumed
@@ -396,10 +423,10 @@ class _PhoneCall:
         """Run one chat turn: producer -> pump -> WS frames stamped with turn_id."""
         producer: asyncio.Task | None = None
         t_sent = time.monotonic()   # sent→first_text: the engine leg, proxy-side
-        from core.events import input_queue
         # on_chat starts a turn only on a warmed call (session, layer, chat).
         queue = input_queue.get(cast("str", self.chat_id))
         claim = None
+        waiting = True
         try:
             # The chat's turn starters take turns: the call waits a moment
             # for another one bringing the chat a turn, and supersedes the
@@ -456,23 +483,15 @@ class _PhoneCall:
 
             # Interruption note for layers that can't rewrite their own
             # history (an engine that rebuilds it from the DB gets the precise
-            # annotation via the barge_in_chars kwarg instead). Same wording
-            # as the duplex chat attach. The DB row above keeps the RAW spoken
-            # words; only the dispatch carries the note.
+            # annotation via the barge_in_chars kwarg instead). The DB row
+            # above keeps the RAW spoken words; only the dispatch carries it.
             dispatch_prompt = prompt
             _rebuilds = bool(getattr(
                 getattr(getattr(self.layer, "capabilities", None), "behaviour", None),
                 "rebuilds_history_from_db", False))
-            if (not _rebuilds
-                    and (self.interrupted_last_turn or barge_in_chars)):
-                heard = (
-                    f"; they heard only the first {barge_in_chars} characters"
-                    if barge_in_chars else ""
-                )
-                dispatch_prompt = (
-                    "[The user interrupted your previous spoken reply"
-                    f"{heard} — they did not hear the rest.]\n\n" + prompt
-                )
+            note = chat_steer.heard_note(barge_in_chars, self.interrupted_last_turn)
+            if note and not _rebuilds:
+                dispatch_prompt = note + "\n\n" + prompt
             self.interrupted_last_turn = False
 
             event_queue: asyncio.Queue = asyncio.Queue()
@@ -516,18 +535,34 @@ class _PhoneCall:
                 source_type=session_kind.PHONE.source_type,
             )
             _active_pumps[cast("str", self.chat_id)] = pump
+            self.pump = pump
             queue.release(claim)
             claim = None
+            self.turns_waiting -= 1
+            waiting = False
             pump.start()
 
             # Attach as phone subscriber and stream events
             ws_queue = pump.attach()
 
             first_text_logged = False
+            label = turn_id
             while True:
                 item = await ws_queue.get()
+                event = item.get("event") or {}
+                if item.get("pump_type") == wire.PUMP_WS_EVENT and event.get("type") == wire.STEERED:
+                    # The caller's words this turn took: it answers them
+                    # under their turn id from here on, and the call tools
+                    # name that turn.
+                    new = self.steer_labels.pop(str(event.get("queue_id") or ""), None)
+                    if new is not None:
+                        label = new
+                        call_control.set_turn(local_session_id, new)
+                    continue
 
-                phone_msg = _pump_item_to_phone_ws(item, turn_id)
+                phone_msg = _pump_item_to_phone_ws(item, label)
+                if phone_msg and label in self.cut_turns:
+                    phone_msg = None
                 if phone_msg:
                     if (not first_text_logged
                             and phone_msg.get("type") == wire.TEXT):
@@ -556,6 +591,8 @@ class _PhoneCall:
                                  "data": {"message": str(e)}})
         finally:
             queue.release(claim)
+            if waiting:
+                self.turns_waiting -= 1
             self.turn_producers.pop(turn_id, None)
 
     def _layer_for(self, cfg, target: str) -> ExecutionLayer:
@@ -610,12 +647,10 @@ class _PhoneCall:
         sid = cast("str", self.session_id)
         async with cast("ExecutionLayer", self.layer).session_lock(sid):
             try:
-                live = live_session(sid)
-                if live is not None and live.grace:
-                    await live.layer.wait_session_reconnect(sid)
-                    live = live_session(sid)
+                if reconnecting(sid):
+                    await wait_reconnect(sid)
                 proc_dead = (
-                    not (live is not None and live.grace)
+                    not reconnecting(sid)
                     and (await cast("ExecutionLayer", self.layer).is_session_process_dead(sid)
                          or not await cast("ExecutionLayer", self.layer).is_session_alive(sid))
                 )
@@ -629,47 +664,55 @@ class _PhoneCall:
                 # A caller is on the line: the probe waits the inline
                 # budget, and a machine that did not answer ends the heal
                 # with nothing mutated (the call's cannot-continue path).
-                verdict = await settle_resume(
-                    cast("ExecutionLayer", self.layer), cast("str", self.session_id), agent_name=self.model_name, username="",
-                    external_home=_home_of(self.session_id,
-                                           _external_home_for(self.route_identity, self.model_name)),
-                    budget_s=RESUME_PROBE_BUDGET_INLINE_S,
-                )
-                if verdict is ResumeVerdict.UNKNOWN:
-                    raise RuntimeError("session_machine_busy")
-                can_resume = verdict is ResumeVerdict.RESUMABLE
-                await cast("ExecutionLayer", self.layer).prepare_resume(cast("str", self.session_id))
-                heal_cfg = await build_phone_agent_config(
-                    agent_name=self.model_name,
-                    call_type=self.call_type,
-                    phone_context_override=self.phone_context_override,
-                    trigger_payload=self.trigger_payload,
-                    route_identity=self.route_identity,
-                    session_id=cast("str", self.session_id),
-                    call_tools=self.call_tools,
-                    transfer_targets=self.transfer_targets,
-                )
-                heal_cfg.resume = can_resume
-                rebuilds = (not can_resume and cast("ExecutionLayer", self.layer)
-                            .capabilities_for(cast("str", self.session_id)).behaviour.rebuilds_history_from_db)
-                if rebuilds:
-                    # This engine holds the call in memory only: it comes back
-                    # from the chat's rows, less this turn's own.
-                    heal_cfg.chat_id = self.chat_id or ""
-                    if row_id:
-                        heal_cfg.extra_env["_RESUME_SKIP_ROW"] = str(row_id)
-                terms = self._slot_terms(heal_cfg, heal_cfg.execution_target)
+                # The call keeps its id, its seat and its slot: its start is
+                # in flight from here on, so a close of that id that hangs
+                # takes neither.
                 try:
-                    # Where the rebuilt config says: the compute machine came
-                    # or went since the warm-up, and the session follows it.
-                    heal_layer = self._layer_for(heal_cfg, heal_cfg.execution_target)
-                    await heal_layer.start_session(cast("str", self.session_id), heal_cfg)
-                except Exception:
-                    # The build's seat (and the dead session's stale
-                    # binding under this id) would otherwise stay counted.
-                    from core.config.config_builder import release_config_seat
-                    release_config_seat(cast("str", self.session_id), heal_cfg)
-                    raise
+                    settled = await dead_session.settle_dead(
+                        cast("ExecutionLayer", self.layer), sid, agent=self.model_name, username="",
+                        external_home=_home_of(sid, _external_home_for(self.route_identity, self.model_name)),
+                        budget_s=RESUME_PROBE_BUDGET_INLINE_S,
+                    )
+                except ResumeUndecided:
+                    raise RuntimeError("session_machine_busy") from None
+                retired = await dead_session.retire(settled, keep_id=True)
+                if retired.alive:
+                    return prompt   # the call's own session came back: its turn runs on it
+                can_resume = retired.resume
+                try:
+                    heal_cfg = await build_phone_agent_config(
+                        agent_name=self.model_name,
+                        call_type=self.call_type,
+                        phone_context_override=self.phone_context_override,
+                        trigger_payload=self.trigger_payload,
+                        route_identity=self.route_identity,
+                        session_id=sid,
+                        call_tools=self.call_tools,
+                        transfer_targets=self.transfer_targets,
+                    )
+                    heal_cfg.resume = can_resume
+                    rebuilds = (not can_resume and cast("ExecutionLayer", self.layer)
+                                .capabilities_for(sid).behaviour.rebuilds_history_from_db)
+                    if rebuilds:
+                        # This engine holds the call in memory only: it comes back
+                        # from the chat's rows, less this turn's own.
+                        heal_cfg.chat_id = self.chat_id or ""
+                        if row_id:
+                            heal_cfg.extra_env["_RESUME_SKIP_ROW"] = str(row_id)
+                    terms = self._slot_terms(heal_cfg, heal_cfg.execution_target)
+                    try:
+                        # Where the rebuilt config says: the compute machine came
+                        # or went since the warm-up, and the session follows it.
+                        heal_layer = self._layer_for(heal_cfg, heal_cfg.execution_target)
+                        await heal_layer.start_session(sid, heal_cfg)
+                    except Exception:
+                        # The build's seat (and the dead session's stale
+                        # binding under this id) would otherwise stay counted.
+                        from core.config.config_builder import release_config_seat
+                        release_config_seat(sid, heal_cfg)
+                        raise
+                finally:
+                    session_closing.end(retired.start)
                 moved = heal_layer is not self.layer or terms["target"] != self.slot_box
                 self.layer = heal_layer
                 if rebuilds or moved:
@@ -925,7 +968,8 @@ class _PhoneCall:
                 "WS warmup: reusing pre-warmed session=%s, "
                 "chat=%s, identity=%s "
                 "(%.0fms)",
-                self.session_id, self.chat_id, cast("RouteIdentity", self.route_identity).label,
+                self.session_id, self.chat_id,
+                loggable_identity(cast("RouteIdentity", self.route_identity).label),
                 (time.monotonic() - t_warm) * 1000
             )
             if self.call_tools:
@@ -1047,7 +1091,9 @@ class _PhoneCall:
             "%s), "
             "trigger=%s "
             "(%.0fms)",
-            self.session_id, self.chat_id, self.model_name, cast("RouteIdentity", self.route_identity).label, cast("RouteIdentity", self.route_identity).mode,
+            self.session_id, self.chat_id, self.model_name,
+            loggable_identity(cast("RouteIdentity", self.route_identity).label),
+            cast("RouteIdentity", self.route_identity).mode,
             ', fallback: ' + cast("RouteIdentity", self.route_identity).fallback_reason if cast("RouteIdentity", self.route_identity).fallback_reason else '',
             'yes' if self.trigger_payload else 'no', (time.monotonic() - t_warm) * 1000
         )
@@ -1084,8 +1130,9 @@ class _PhoneCall:
                          "data": {"message": self.refused, "say": turn_ending.SPOKEN_REFUSED}})
 
     async def on_chat(self, msg: dict) -> None:
-        """A caller's utterance: one turn as a task (an attach hands it to the
-        chat's call)."""
+        """A caller's utterance, handed over in order off the socket: into
+        the call's running turn when its engine takes it, else a turn of its
+        own as a task (an attach hands it to the chat's call)."""
         prompt = msg.get("prompt", "")
         if not prompt:
             await self.send({
@@ -1108,53 +1155,103 @@ class _PhoneCall:
             await self.send({"type": wire.ERROR, "turn": int(msg.get("turn") or 0), "data": data})
             return
 
+        # The open turn from the frame's arrival (a talk-over that names it
+        # is answered at once), and the words handed over one at a time, off
+        # the socket: a steer can wait on a paired computer.
+        self.open_turn = int(msg.get("turn") or 0)
+        self.utterances.put_nowait(msg)
+        if self.utterance_task is None or self.utterance_task.done():
+            self.utterance_task = background.spawn(self._run_utterances(), name="utterances",
+                                                   owner="phone-turns", at_stop=background.CANCEL)
+            self.turn_tasks.add(self.utterance_task)
+            self.utterance_task.add_done_callback(self.turn_tasks.discard)
+
+    async def _run_utterances(self) -> None:
+        while not self.utterances.empty():
+            msg = self.utterances.get_nowait()
+            try:
+                await self._hand_over(msg)
+            except Exception as e:  # the caller hears the turn's error, never silence
+                logger.exception("WS phone: an utterance's hand-over failed")
+                await self.send({"type": wire.ERROR, "turn": int(msg.get("turn") or 0),
+                                 "data": {"message": str(e) or "The words were not handed over."}})
+
+    def _acts_for(self) -> str:
+        """The person the call acts for ("" the agent or an outside caller)."""
+        identity = self.route_identity
+        if identity is not None and identity.mode == IDENTITY_MODE_USER and identity.user:
+            return str(identity.user.get("sub") or "")
+        return ""
+
+    async def _hand_over(self, msg: dict) -> None:
+        """One utterance of the call: when the call acts for a person, the one
+        door reads that person again; the person's words go into the call's
+        own running turn when its engine takes them, after any earlier
+        utterance of the call; otherwise, and for a note the phone service
+        wrote, a turn of its own, as before."""
         turn_id = int(msg.get("turn") or 0)
-        t = asyncio.create_task(
-            self.run_turn(turn_id, prompt, msg.get("barge_in_chars"))
-        )
+        prompt = msg.get("prompt", "")
+        barge_in_chars = msg.get("barge_in_chars")
+        chat_id = cast("str", self.chat_id)
+        pump = self.pump
+        note = bool(msg.get("system") or msg.get("resume"))
+        hand = chat_steer.Hand(sub=self._acts_for(), spoken=True, call=pump or self, layer=self.layer)
+        refusal = await chat_steer.door(chat_id, hand) if hand.sub and not note else None
+        if refusal is not None:
+            # The person the line acts for may no longer open the chat: these
+            # words reach nothing, and the caller hears it.
+            if turn_id not in self.cut_turns:
+                await self.send({"type": wire.ERROR, "turn": turn_id,
+                                 "data": {"message": refusal.sentence, "say": refusal.say}})
+            return
+        own = pump is not None and not pump.is_done and _active_pumps.get(chat_id) is pump and not note
+        if pump is not None and own and turn_id not in self.cut_turns:
+            from core.events.common_events import TurnInput
+            heard = chat_steer.heard_note(barge_in_chars, self.interrupted_last_turn)
+            item = TurnInput(prompt, cli_text=(heard + "\n\n" + prompt) if heard else prompt, spoken=True)
+            try:
+                steered = await chat_steer.steer_into(pump, hand, item, behind=lambda: self.turns_waiting > 0,
+                                                      lane=False)
+            except Exception:  # noqa: BLE001  # a steer that failed leaves the words a turn of their own
+                logger.warning("WS phone: the steer of turn %s failed", turn_id, exc_info=True)
+                steered = False
+            if steered:
+                self.interrupted_last_turn = False
+                qi = input_queue.QueuedInput(queue_id=input_queue.mint_queue_id(), chat_id=chat_id,
+                                             author_sub="", item=item)
+                self.steer_labels[qi.queue_id] = turn_id
+                if not pump.record_steer(qi):
+                    # The turn ended as it took the words (their row is
+                    # written late): nothing more of it comes to speak, so
+                    # their turn ends here.
+                    self.steer_labels.pop(qi.queue_id, None)
+                    await input_queue.record_steer_late(chat_id, qi, pump)
+                    if turn_id not in self.cut_turns:
+                        await self.send({"type": wire.DONE, "turn": turn_id, "data": {}})
+                return
+        self.turns_waiting += 1
+        t = background.spawn(self.run_turn(turn_id, prompt, barge_in_chars), name="turn",
+                             owner="phone-turns", at_stop=background.CANCEL)
         self.turn_tasks.add(t)
         t.add_done_callback(self.turn_tasks.discard)
 
     async def on_abort(self, msg: dict) -> None:
-        """Barge-in on an in-flight turn."""
-        # Barge-in: graceful-first, per layer — the same shape as the
-        # duplex chat attach. layer.abort() sends the CLI's stdin
-        # interrupt / Codex interrupt; the turn CLOSES normally with
-        # the partial reply persisted, so the producer is left
-        # running to drain it (the daemon's turn-id filter drops the
-        # tail frames). Direct returns False there and falls back to
-        # the producer cancel, whose CancelledError unwinds the API
-        # stream and pops the un-answered user message so the phone
-        # server can resend it batched with the caller's new speech.
-        # No-op if the turn already finished (its history stays
-        # committed — the client resends regardless, which the model
-        # absorbs harmlessly).
-        turn_id = msg.get("turn")
+        """A talk-over: the caller spoke over the agent's voice, which the
+        phone service already stopped. It cuts only the voice: when the frame
+        names the open turn, that turn gets its ``done`` at once and nothing
+        more of it is sent, and the words that follow carry the note of what
+        was heard. No engine abort and no producer cancel: the agent goes on."""
         if self.attach is not None:
             await phone_attach.abort(self.attach, msg)
             return
-        # A frame without a turn finds no producer.
-        producer = self.turn_producers.get(cast("int", turn_id))
-        if producer and not producer.done():
-            graceful = False
-            if self.layer is not None:
-                try:
-                    # A producer runs only on a warmed call.
-                    graceful = bool(await self.layer.abort(cast("str", self.session_id)))
-                except Exception:  # noqa: BLE001  # a failed abort reads as not graceful, the call ends either way
-                    graceful = False
-            logger.info(
-                "WS abort: turn %s "
-                "(%s, "
-                "session=%s)",
-                turn_id, 'graceful interrupt' if graceful else 'producer cancel',
-                self.session_id
-            )
-            if not graceful:
-                producer.cancel()
-            self.interrupted_last_turn = True
-        else:
-            logger.info("WS abort: turn %s not in flight", turn_id)
+        turn_id = msg.get("turn")
+        if turn_id is None or turn_id != self.open_turn or turn_id in self.cut_turns:
+            logger.info("WS abort: turn %s is not the open turn", turn_id)
+            return
+        self.cut_turns.add(cast("int", turn_id))
+        self.interrupted_last_turn = True
+        logger.info("WS talk-over: turn %s cut (session=%s)", turn_id, self.session_id)
+        await self.send({"type": wire.DONE, "turn": turn_id, "data": {}})
 
     async def on_call_control_result(self, msg: dict) -> None:
         """The daemon's answer to a call-control request."""
@@ -1206,8 +1303,8 @@ class _PhoneCall:
             # The wrap-up after the conversation reads the call's rows, so
             # it starts once they are written; it needs neither the session
             # nor the caller's scratch tree.
-            from core.background import spawn
-            spawn(_wrap_up(self.chat_id), name=self.chat_id[:8], owner="phone")
+            background.spawn(_wrap_up(self.chat_id), name=self.chat_id[:8], owner="phone",
+                             at_stop=background.FINISH)
 
 
 async def _wrap_up(chat_id: str) -> None:

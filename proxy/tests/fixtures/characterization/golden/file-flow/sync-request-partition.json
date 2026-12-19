@@ -2,8 +2,11 @@
  "deferred": [
   {
    "base_hash": "s1",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -13,8 +16,11 @@
   },
   {
    "base_hash": "s2",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -26,8 +32,11 @@
  "foreground": [
   {
    "base_hash": "s3",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -37,8 +46,11 @@
   },
   {
    "base_hash": "p",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -48,8 +60,11 @@
   },
   {
    "base_hash": "s4",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": "platform",
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -59,8 +74,11 @@
   },
   {
    "base_hash": null,
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": true,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -70,8 +88,11 @@
   },
   {
    "base_hash": "s5",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -81,8 +102,11 @@
   },
   {
    "base_hash": "s6",
+   "capture_based": null,
+   "capture_free_only": false,
    "capture_reason": null,
    "capture_side": null,
+   "capture_told": true,
    "clear_base": false,
    "drop_tombstone": false,
    "keep_mtime": null,
@@ -94,11 +118,19 @@
  "manifest_request": {
   "skipped=False": {
    "agent_slug": "flow-agent",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   },
   "skipped=True": {
    "agent_slug": "flow-agent",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "report_skipped": true,
    "type": "request_manifest"

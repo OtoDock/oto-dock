@@ -1,0 +1,239 @@
+{
+ "pump answers False": {
+  "answers": [
+   [
+    "resolve_bg_subagent",
+    true
+   ],
+   [
+    "resolve_bg_subagent again",
+    false
+   ],
+   [
+    "resolve_bg_subagent unknown",
+    false
+   ],
+   [
+    "resolve_bg_command",
+    true
+   ],
+   [
+    "resolve_bg_command again",
+    false
+   ]
+  ],
+  "bars": {
+   "active_agents": [
+    {
+     "active": true,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "pump": [
+   [
+    "push",
+    "char-chat",
+    {
+     "tool_use_id": "cx-1",
+     "type": "bg_agent_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "killed",
+     "tool_use_id": "tu-c1",
+     "type": "bg_command_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "failed",
+     "tool_use_id": "tu-c2",
+     "type": "bg_command_done"
+    }
+   ]
+  ],
+  "translator_ended": [
+   "cx-1"
+  ],
+  "unsurfaced": [
+   "sh-1"
+  ],
+  "viewer": [
+   {
+    "chat_id": "char-chat",
+    "frame": {
+     "tool_use_id": "cx-1",
+     "type": "bg_agent_done"
+    },
+    "type": "chat_ui_frame"
+   },
+   {
+    "chat_id": "char-chat",
+    "frame": {
+     "status": "killed",
+     "tool_use_id": "tu-c1",
+     "type": "bg_command_done"
+    },
+    "type": "chat_ui_frame"
+   },
+   {
+    "chat_id": "char-chat",
+    "frame": {
+     "status": "failed",
+     "tool_use_id": "tu-c2",
+     "type": "bg_command_done"
+    },
+    "type": "chat_ui_frame"
+   }
+  ]
+ },
+ "pump answers True": {
+  "answers": [
+   [
+    "resolve_bg_subagent",
+    true
+   ],
+   [
+    "resolve_bg_subagent again",
+    false
+   ],
+   [
+    "resolve_bg_subagent unknown",
+    false
+   ],
+   [
+    "resolve_bg_command",
+    true
+   ],
+   [
+    "resolve_bg_command again",
+    false
+   ]
+  ],
+  "bars": {
+   "active_agents": [
+    {
+     "active": true,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "pump": [
+   [
+    "push",
+    "char-chat",
+    {
+     "tool_use_id": "cx-1",
+     "type": "bg_agent_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "killed",
+     "tool_use_id": "tu-c1",
+     "type": "bg_command_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "failed",
+     "tool_use_id": "tu-c2",
+     "type": "bg_command_done"
+    }
+   ]
+  ],
+  "translator_ended": [
+   "cx-1"
+  ],
+  "unsurfaced": [
+   "sh-1"
+  ],
+  "viewer": []
+ }
+}

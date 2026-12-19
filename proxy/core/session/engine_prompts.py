@@ -80,7 +80,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from core.background import spawn
+from core.background import CANCEL, FINISH, spawn
 
 logger = logging.getLogger("otodock")
 
@@ -155,7 +155,8 @@ _PLAN_FLOOR_REASONS = frozenset({"mode", "other", "workingDir"})
 #: ``subcommandResults`` for that check inside a compound command; both with
 #: ``classifier_approvable`` false).
 _HOOK_CHECK_REASONS = frozenset({"safetyCheck", "subcommandResults"})
-# request id -> the CLI's own mode word an allow moves it to (``answer_frame``).
+# request id -> the platform's mode an allow moves the CLI to (``answer_frame``
+# sends it in the CLI's own word).
 _set_modes: dict[str, str] = {}
 
 
@@ -271,6 +272,7 @@ def answer_frame(request_id: str, approved: bool, tool_input: dict | None = None
     call's input unchanged when it is known (an empty one would replace it),
     a deny its message. An allow of ExitPlanMode's own question moves the
     CLI to the mode the person chose (``_set_modes``)."""
+    from core.permission_modes import cli_mode
     mode = _set_modes.pop(request_id, "")
     if approved:
         decision: dict = {"behavior": "allow"}
@@ -278,12 +280,18 @@ def answer_frame(request_id: str, approved: bool, tool_input: dict | None = None
             decision["updatedInput"] = dict(tool_input)
         if mode:
             decision["updatedPermissions"] = [
-                {"type": "setMode", "mode": mode, "destination": "session"}]
+                {"type": "setMode", "mode": cli_mode(mode), "destination": "session"}]
     else:
         decision = {"behavior": "deny", "message": _deny_messages.pop(
             request_id, "The request was not approved.")}
     return {"type": "control_response",
             "response": {"subtype": "success", "request_id": request_id, "response": decision}}
+
+
+def mode_the_answer_sets(request_id: str) -> str:
+    """The platform's mode an allow of ``request_id`` moves the CLI to, ""
+    when it moves none: read before ``answer_frame`` takes it."""
+    return _set_modes.get(request_id, "")
 
 
 def owns(request_id: str) -> bool:
@@ -341,7 +349,7 @@ def watch(session_id: str, data: dict, *, chat_id: str = "") -> None:
                                         "tool_use_id", "description") if k in data},
     )
     _pending[rid] = p
-    p.task = asyncio.get_running_loop().create_task(_wait_and_answer(p))
+    p.task = spawn(_wait_and_answer(p), name=f"wait-{rid[:8]}", owner="engine-prompt-wait", at_stop=CANCEL)
 
 
 def note_frame(session_id: str, data: dict, *, in_turn: bool = False) -> None:
@@ -378,7 +386,7 @@ def note_frame(session_id: str, data: dict, *, in_turn: bool = False) -> None:
         "description": request.get("description", ""),
         "session_id": session_id,
     }
-    spawn(_surface(session_id, surfaced), name="surface", owner="engine_prompts")
+    spawn(_surface(session_id, surfaced), name="surface", owner="engine_prompts", at_stop=FINISH)
 
 
 def _refuse_review_fallback(session_id: str, rid: str, tool_input: dict) -> None:
@@ -390,7 +398,7 @@ def _refuse_review_fallback(session_id: str, rid: str, tool_input: dict) -> None
     _mark_withdrawn_early(rid)
     _deny_messages[rid] = _REVIEW_LIMIT_MESSAGE
     spawn(_refuse_and_reenter(session_id, rid, dict(tool_input)),
-          name="review_limit", owner="engine_prompts")
+          name="review_limit", owner="engine_prompts", at_stop=FINISH)
 
 
 def _answer_gate_allow(session_id: str, rid: str, request: dict) -> bool:
@@ -405,25 +413,27 @@ def _answer_gate_allow(session_id: str, rid: str, request: dict) -> bool:
     _note_implement_mode(session_id, rid, str(request.get("tool_name") or ""))
     spawn(_answer_allowed(session_id, rid, dict(request.get("input") or {}),
                           str(request.get("tool_name") or "")),
-          name="plan_allow", owner="engine_prompts")
+          name="plan_allow", owner="engine_prompts", at_stop=FINISH)
     return True
 
 
 def _note_implement_mode(session_id: str, rid: str, tool_name: str) -> None:
-    """ExitPlanMode's own question after the person chose Implement in Auto
-    or in Ask: the answer moves the CLI to that mode (Claude Code otherwise
-    goes back to the mode it entered Plan from, ``default`` for a chat that
-    started in Plan, so its own reviewer would not run in Auto). A
-    satellite passes the field on with the allow (``updatedPermissions``,
+    """ExitPlanMode's own question after the person left Plan (Implement in
+    Auto or in Ask, or a mode picked while the review waited): the answer
+    moves the CLI to the session's mode (Claude Code otherwise goes back to
+    the mode it entered Plan from, ``default`` for a chat that started in
+    Plan, so its own reviewer would not run in Auto). The engine leaves Plan
+    with this answer, never with a frame beside it. A satellite passes the
+    field on with the allow (``updatedPermissions``,
     ``CLISession.send_permission_response``)."""
     from core.events import tool_roles
     if tool_roles.role_of(tool_name) != tool_roles.PLAN_EXIT:
         return
-    from core.permission_modes import ASK_MODE, AUTO_REVIEW_MODE, cli_mode
-    from core.session.session_state import get_session_mode
-    mode = get_session_mode(session_id)
-    if mode in (AUTO_REVIEW_MODE, ASK_MODE):
-        _set_modes[rid] = cli_mode(mode)
+    from core.permission_modes import PERMISSION_MODES, PLAN_MODE
+    from core.session.session_state import recorded_session_mode
+    mode = recorded_session_mode(session_id)
+    if mode in PERMISSION_MODES and mode != PLAN_MODE:
+        _set_modes[rid] = mode
 
 
 async def _answer_allowed(session_id: str, rid: str, tool_input: dict, tool_name: str) -> None:
@@ -597,8 +607,8 @@ def _note_refusal(p: EnginePrompt, why: str) -> None:
     from ws import wire_events as wire
     what = _call_label(p)
     block = {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_ENGINE_PROMPT_REFUSED,
-             "message": f"The engine asked to run {what}; {why}, so it was refused "
-                        f"and the agent went on.",
+             "message": f"The engine asked to run {what}, but {why}. It was refused, "
+                        "and the agent went on.",
              "request_id": p.request_id}
     chat_writer.submit(p.chat_id, functools.partial(
         task_store.add_chat_message, p.chat_id, "event", "",
@@ -805,11 +815,11 @@ def _ping_hook_card(session_id: str, chat_id: str, request_id: str, body: str,
     if meeting or not session_kind.attended(get_session_client_type(session_id)):
         return
     spawn(_fire_hook_ping(chat_id, request_id, body), name="hook_card_ping",
-          owner="engine_prompts")
+          owner="engine_prompts", at_stop=FINISH)
 
 
 async def _fire_hook_ping(chat_id: str, request_id: str, body: str) -> None:
-    from core.session.session_state import prompt_waits
+    from core.session.session_state import prompt_answered, prompt_waits
     from services.notifications import notification_manager
     from storage import database as task_store
     from storage.pg import run_db
@@ -828,6 +838,7 @@ async def _fire_hook_ping(chat_id: str, request_id: str, body: str) -> None:
             return
         await notification_manager.fire_ephemeral(
             chat["user_sub"], title=f"{label or chat.get('agent') or ''} needs your input",
-            body=body, chat_id=chat_id)
+            body=body, chat_id=chat_id,
+            still_due=(lambda: prompt_waits(request_id) and not prompt_answered(request_id)) if request_id else None)
     except Exception:
         logger.exception("hook card %s: the notice was not sent", request_id[:8])

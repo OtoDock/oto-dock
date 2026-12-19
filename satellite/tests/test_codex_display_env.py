@@ -3,8 +3,8 @@
 Codex spawns MCP children from the config.toml env tables ONLY, so on Linux
 a GUI-needing MCP (browser-control) lost the satellite's DISPLAY and the
 headed browser daemon could never launch from a codex session ("-32000
-browser unavailable" — found live 2026-07-19; claude sessions were fine
-because CLI children inherit the full env).
+browser unavailable"; claude sessions are fine because CLI children
+inherit the full env).
 """
 
 from satellite.sessions.codex_session import _inject_display_env_toml

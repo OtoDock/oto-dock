@@ -221,6 +221,16 @@ def docker_mcp_host(manifest) -> str:
     return "localhost"
 
 
+def platform_service_host(service: str) -> str:
+    """DNS host for the proxy → platform service hop
+    (``services/containers/platform_service.py``).
+
+    T1: ``127.0.0.1`` — the service's folder publishes a loopback port.
+    T2: the compose service's name on its network with the proxy.
+    """
+    return service if in_docker_compose() else "127.0.0.1"
+
+
 def proxy_callback_host() -> str:
     """Host a Docker MCP / Collabora uses to reach the proxy on its callbacks.
 
@@ -232,6 +242,14 @@ def proxy_callback_host() -> str:
     if in_docker_compose():
         return config.PROXY_SERVICE_NAME
     return "host.docker.internal"
+
+
+def proxy_url_for_docker() -> str:
+    """How a container on this host calls the proxy back, on the proxy's own
+    port (``config.PORT``): the tools' ``${platform.proxy_url_for_docker}``
+    and the render browser's bare-metal override read this one answer,
+    never the proxy's own ``PROXY_URL``."""
+    return f"http://{proxy_callback_host()}:{config.PORT}"
 
 
 def is_proxy_local_mcp_host(host: str, manifest=None) -> bool:

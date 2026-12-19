@@ -1,8 +1,9 @@
 """The stream pump's event handlers: one method per CommonEvent kind and
 the dispatcher that names them (``_process_event``, a table). ``ChatStreamPump``
-(``stream_pump.py``) inherits them; the loop, the hook items, the viewers,
-the saves and the turn's end stay there with the module-level state the
-tests patch. Two handlers live there too, beside the globals they read:
+(``stream_pump.py``) inherits them; the loop (``pump_loop``), the hook items
+(``pump_prompts``), the viewers (``pump_viewers``) and the saves
+(``pump_persist``) are its other mixins, and the turn's end stays there with
+the state the tests patch. Two handlers live there too, beside the globals they read:
 ``_on_context_compact`` (the status-surface test pins its compare to that
 file) and ``_on_workflow_progress`` (its clock window).
 """
@@ -12,7 +13,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from core.background import spawn
-from core.events import tool_roles
+from core.events import pump_rows, tool_roles
 from core.events.common_events import (
     BG_COMMAND_END,
     BG_COMMAND_START,
@@ -32,6 +33,7 @@ from core.events.common_events import (
     TEXT,
     THINKING,
     TODO_UPDATE,
+    TOOL_ANSWER,
     TOOL_INPUT,
     TOOL_RESULT,
     TOOL_USE,
@@ -42,7 +44,12 @@ from core.events.common_events import (
     goal_payload_to_state,
     is_note_mark,
 )
-from core.session.session_state import _chat_streaming_state, set_session_mode
+from core.events.tool_fees import fee_of
+from core.session.session_state import (
+    _chat_streaming_state,
+    meeting_session_of,
+    set_session_mode,
+)
 from core.session.transcript_tool_events import result_summary, truncate_result
 from services.title_generator import (
     TITLE_CHAR_THRESHOLD as _TITLE_CHAR_THRESHOLD,
@@ -63,6 +70,10 @@ _session_cumulative_cost: dict[str, float] = {}  # session_id -> last CLI cost
 # pump that never saw the goal being set.
 _GOAL_UNSET = object()
 
+#: The events by which the engine has answered a turn: anything of it is
+#: in the conversation from then on.
+_ANSWERS = frozenset({TEXT, THINKING, TOOL_USE})
+
 
 if TYPE_CHECKING:
     from core.events.pump_host import PumpHost as _Host
@@ -79,6 +90,7 @@ class PumpEventHandlers(_Host):
     # first. Annotations only, no class attributes.
     _current_goal: object
     _last_session_cost: float
+    answered: bool
     _pending_note: bool
     _title_armed: bool
     _todo_block: dict | None
@@ -91,6 +103,7 @@ class PumpEventHandlers(_Host):
         TOOL_USE: "_on_tool_use",
         TOOL_INPUT: "_on_tool_input",
         TOOL_RESULT: "_on_tool_result",
+        TOOL_ANSWER: "_on_tool_answer",
         SUBAGENT_START: "_on_subagent_start",
         SUBAGENT_END: "_on_subagent_end",
         BG_COMMAND_START: "_on_bg_command_start",
@@ -123,6 +136,8 @@ class PumpEventHandlers(_Host):
         """
         live = _chat_streaming_state.get(self.chat_id)
         ed = event.data
+        if event.type in _ANSWERS:
+            self.answered = self._prompt_answered = True
         handler = self._EVENT_HANDLERS.get(event.type)
         if handler is not None:
             await getattr(self, handler)(ed, live)
@@ -251,20 +266,15 @@ class PumpEventHandlers(_Host):
         # mcp_output_relocation can diff source dir by mtime on
         # TOOL_RESULT and move just the newly-written files.
         if tool_name.startswith("mcp__"):
-            try:
-                # mcp__{server_name}__{tool} → resolve server_name to MCP name
-                parts = tool_name.split("__", 2)
-                if len(parts) >= 2:
-                    from services.mcp import mcp_output_relocation, mcp_registry
-                    server_name = parts[1]
-                    for n, m in mcp_registry.get_all_manifests().items():
-                        if (m.server_name or m.name) == server_name and m.outputs:
-                            mcp_output_relocation.record_tool_start(
-                                self.session_id, n,
-                            )
-                            break
-            except ImportError:
-                logger.debug("record_tool_start failed", exc_info=True)
+            self._open_calls[ed.get("tool_id") or tool_name] = tool_name
+            # A call that starts under an answered id is another call (a model
+            # server may number its calls again): its answer counts.
+            self._answered_calls.discard(ed.get("tool_id") or "")
+            from core.layers.direct.tool_catalog import server_of
+            from services.mcp import mcp_output_relocation
+            out_tool = mcp_output_relocation.output_tool(server_of(tool_name))
+            if out_tool:
+                mcp_output_relocation.record_tool_start(self.session_id, out_tool)
         # Skip tool tracking for Agent/Task/PlanMode (they have dedicated events)
         if not self._skips_tool_persist(tool_name):
             tool_id = ed.get("tool_id") or tool_name
@@ -285,8 +295,10 @@ class PumpEventHandlers(_Host):
         name = ed.get("name", "")
         summary = ed.get("summary", "")
         tool_input = ed.get("tool_input")
-        for t in self._active_tools.values():
-            if t["name"] == name:
+        # An engine sends a call's input right after its start: with several
+        # open calls of one tool it is the newest one's that has none yet.
+        for t in reversed(self._active_tools.values()):
+            if t["name"] == name and t["tool_input"] is None:
                 t["summary"] = summary
                 t["tool_input"] = tool_input
                 break
@@ -318,7 +330,7 @@ class PumpEventHandlers(_Host):
                                            result_content or "", is_error=result_is_error)
         if result_content:
             result_content = truncate_result(result_content)
-            summary = result_summary(tool_name, result_content)
+            summary = result_summary(tool_name, result_content, failed=result_is_error)
             target = self._active_tools.get(tool_id)
             if target is None:
                 for t in self._active_tools.values():
@@ -334,7 +346,8 @@ class PumpEventHandlers(_Host):
                            "tool_name": tool_name,
                            "tool_use_id": tool_id,
                            "summary": summary,
-                           "result_content": result_content}})
+                           "result_content": result_content,
+                           "is_error": result_is_error}})
         await self._forward_event(TOOL_RESULT, ed)
         # A foreground subagent's call ended: its spawn block stops no
         # checkpoint any more, report or not.
@@ -352,93 +365,72 @@ class PumpEventHandlers(_Host):
         if live:
             live["active_tools"] = list(self._active_tools.values())
 
-        await self._relocate_mcp_outputs(tool_name, tool_evt)
-        await self._charge_mcp_tool(tool_name, tool_evt)
+        # A step that ends with a preview alone moves its files with its answer.
+        if "result_preview" not in ed:
+            await self._relocate_mcp_outputs(tool_name, (tool_evt or {}).get("tool_result"))
 
-    async def _relocate_mcp_outputs(self, tool_name: str, tool_evt: dict | None) -> None:
+    async def _on_tool_answer(self, ed: dict, live: dict | None) -> None:
+        """The engine's own answer of one MCP call: what it costs, when it
+        worked. An answer whose engine gives each call an id of its own is
+        counted once, however often its frames come."""
+        if ed.get("moves_files"):
+            await self._relocate_mcp_outputs(ed.get("name") or "", ed.get("answer"))
+        call_id = ed.get("tool_id") or ""
+        self._open_calls.pop(call_id or ed.get("name") or "", None)
+        if ed.get("timed_out"):
+            self._cut_calls.append(ed.get("name") or "")
+        if ed.get("once"):
+            if call_id in self._answered_calls:
+                return
+            self._answered_calls.add(call_id)
+        if not ed.get("is_error"):
+            await self._charge_mcp_tool(ed.get("name") or "", ed.get("tool_input"), ed.get("answer") or "",
+                                        speaker=ed.get("_meeting_agent") or "")
+
+    async def _relocate_mcp_outputs(self, tool_name: str, result_text: str | None) -> None:
         """The result landed: the files an MCP with declared outputs just
-        wrote move to the session's folder (TOOL_RESULT's second step)."""
+        wrote move to the session's folder. ``result_text`` is the tool's own,
+        whole: with TOOL_RESULT, or on Direct LLM with the answer after it
+        (Claude Code's comes by the hook, and may not be here yet: the move
+        then goes by the clock)."""
         # Relocate any files an MCP with `outputs` just produced into
         # the session-scoped workspace subdir. Camoufox screenshots
         # flow through here (privacy + cleanup). For remote sessions
         # the relocated files are also pushed to the satellite so the
         # agent CLI on the satellite can read them at the same path.
-        if tool_name.startswith("mcp__"):
+        from core.layers.direct.tool_catalog import bare_tool, server_of
+        from services.mcp import mcp_output_relocation
+        out_tool = mcp_output_relocation.output_tool(server_of(tool_name))
+        if out_tool:
             try:
-                parts = tool_name.split("__", 2)
-                if len(parts) >= 2:
-                    from services.mcp import mcp_output_relocation, mcp_registry
-                    server_name = parts[1]
-                    tool_only = parts[2] if len(parts) >= 3 else ""
-                    for n, m in mcp_registry.get_all_manifests().items():
-                        if (m.server_name or m.name) == server_name and m.outputs:
-                            # tool_evt carries the tool's result text (set by
-                            # the PostToolUse hook) → precise move-by-filename;
-                            # None on the Codex/interactive paths → mtime scan.
-                            await mcp_output_relocation.relocate_and_push_for_tool(
-                                self.session_id, n, tool_only,
-                                result_text=(tool_evt or {}).get("tool_result"),
-                            )
-                            break
+                # With the text a precise move by file name, else the mtime scan.
+                await mcp_output_relocation.relocate_and_push_for_tool(
+                    self.session_id, out_tool, bare_tool(tool_name), result_text=result_text,
+                )
             except Exception:  # noqa: BLE001  # output relocation spans fs, docker and satellite: the turn goes on
                 logger.debug("output relocation failed", exc_info=True)
 
-    async def _charge_mcp_tool(self, tool_name: str, tool_evt: dict | None) -> None:
-        """The result landed: the manifest's fee for the call, when one is
-        declared and the call did not fail (TOOL_RESULT's last step)."""
-        # Generic per-tool cost evaluation. Looks up the manifest's
-        # `costs` block (if any) and applies the first matching rule
-        # against the args we stashed when we saw the TOOL_INPUT event.
-        # See services/mcp/mcp_cost_engine.py.
-        #
-        # Caveats:
-        #   - Failed tool calls are NOT charged: the PostToolUse hook
-        #     reports `is_error` (the structured MCP flag, or an "Error…"
-        #     result for MCPs that return failures as plain text), which we
-        #     stashed on the tool block above. The direct/codex paths have
-        #     no such hook, so a failed tool there can still be charged
-        #     (secondary follow-up).
-        #   - Aborts between TOOL_USE and TOOL_RESULT are NOT charged
-        #     (TOOL_RESULT never fires).
-        if (
-            tool_evt is not None
-            and not tool_evt.get("is_error")
-            and tool_name.startswith("mcp__")
-        ):
-            try:
-                from services.mcp import mcp_cost_engine
-                found = mcp_cost_engine.find_costs_block_for_tool(tool_name)
-                if found is not None:
-                    mcp_name, plain_tool, costs_block = found
-                    hit = mcp_cost_engine.evaluate(
-                        mcp_name, plain_tool, tool_evt.get("tool_input"), costs_block,
-                        tool_result=tool_evt.get("tool_result"),
-                    )
-                    if hit is not None and hit.amount > 0:
-                        self._total_cost_delta += hit.amount
-                        key = (hit.provider, hit.model)
-                        self._mcp_cost_by_key[key] = round(
-                            self._mcp_cost_by_key.get(key, 0.0) + hit.amount, 6,
-                        )
-                        fee_event = {
-                            "type": wire.MCP_COST,
-                            "cost_usd": hit.amount,
-                            # A tool fee is money whatever credential the
-                            # LLM runs on: the cost icon shows it even on a
-                            # subscription / local-model chat.
-                            "cost_billed": True,
-                            "provider": hit.provider,
-                            "model": hit.model,
-                            "tool": plain_tool,
-                            "mcp": mcp_name,
-                        }
-                        await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": fee_event})
-                        # Its own row, so a reload adds the fee back up
-                        # (the metadata row carries the model's cost only).
-                        self._flush_pending_text()
-                        self._turn_blocks.append(fee_event)
-            except Exception:
-                logger.exception("mcp cost evaluation failed for %s", tool_name)
+    async def _charge_mcp_tool(self, tool_name: str, tool_input: object, answer: str, *,
+                               speaker: str = "") -> None:
+        """The fee of one call that worked: into the turn's totals (the chat's
+        cost, one usage row per provider, model and payer at the turn's end),
+        to the page, and as a row of its own, so a reload adds it back up (the
+        metadata row carries the model's cost only). Its payer is read now,
+        while the session holds the tool's account: the person who typed the
+        turn, else a lane's typist, and whose account the tool ran on, in a
+        meeting the ``speaker``'s session's (``pump_rows.fee_owner``)."""
+        fee = fee_of(tool_name, tool_input, answer)
+        if fee is None:
+            return
+        self._total_cost_delta += fee.amount
+        session_id = (meeting_session_of(self.session_id, speaker) if speaker else "") or self.session_id
+        key = (fee.provider, fee.model, pump_rows.fee_person_of(self),
+               pump_rows.tool_account(session_id, fee.mcp))
+        self._mcp_cost_by_key[key] = round(self._mcp_cost_by_key.get(key, 0.0) + fee.amount, 6)
+        fee_event = fee.event()
+        await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": fee_event})
+        self._flush_pending_text()
+        self._turn_blocks.append(fee_event)
 
     async def _on_subagent_start(self, ed: dict, live: dict | None) -> None:
         await self._forward_event(SUBAGENT_START, ed)
@@ -557,7 +549,7 @@ class PumpEventHandlers(_Host):
             self._live_twins[id(evt)] = (evt, delegate_block)
 
     async def _on_check_verdict(self, ed: dict, live: dict | None) -> None:
-        # A check's verdict (CHECKS.md "Rendering"): the card rides the
+        # A check's verdict: the card rides the
         # turn in order — forwarded live, kept in the live state for a
         # reconnect, persisted as an event row with the turn's blocks.
         evt = {**ed, "type": wire.CHECK_VERDICT}
@@ -728,6 +720,18 @@ class PumpEventHandlers(_Host):
             self._submit_chat_update("codex_thread_id", codex_thread_id=codex_tid)
             return  # internal metadata — don't forward to WS or save as turn block
 
+        if ed.get("cost_only"):
+            # The calls of a reply that did not complete (an engine error, a
+            # Stop, an ending the platform wrote): counted in the reply's
+            # cost and tokens with no frame and no saved block. A saved
+            # metadata row reads as a reply its engine kept (cut_turn), and
+            # the chat would show the reply a cost line.
+            turn_cost = ed.get("cost_usd", 0)
+            self._total_cost_delta += turn_cost
+            self._llm_cost_delta += turn_cost
+            self._track_usage(ed)
+            return
+
         # Display-only flag: the chat hides the cost line + gauge for a
         # subscription / local-model turn. Stamped here, the one place
         # every emitter (CLI, Codex, direct, satellite, meetings) passes
@@ -753,6 +757,10 @@ class PumpEventHandlers(_Host):
             self._turn_blocks.append(meta_event)
             self._total_cost_delta += turn_cost
             self._llm_cost_delta += turn_cost
+            if ed.get("_meeting_cost"):
+                key = (ed.get("_meeting_account") or "", ed.get("_meeting_payer"))
+                self._meeting_cost_by_account[key] = round(
+                    self._meeting_cost_by_account.get(key, 0.0) + turn_cost, 6)
         else:
             # Cost is CUMULATIVE session total (CLI). Compute per-turn delta.
             session_cost = ed.get("cost_usd", 0)
@@ -776,7 +784,11 @@ class PumpEventHandlers(_Host):
             self._turn_blocks.append({"type": wire.METADATA, **meta_event})
             self._total_cost_delta += turn_cost
             self._llm_cost_delta += turn_cost
-        # Track context + cache stats for persistence
+        self._track_usage(ed)
+
+    def _track_usage(self, ed: dict) -> None:
+        """The reply's context and token counts, for the turn's persistence:
+        the last value above 0 of each."""
         ctx_used = ed.get("context_used", 0)
         ctx_max = ed.get("context_max", 0)
         if ctx_used > 0 and ctx_max > 0:
@@ -805,11 +817,12 @@ class PumpEventHandlers(_Host):
         # Turn boundary — flush all pending data to DB in order
         self._flush_pending_text()
         await self._flush_pending_previews()
+        if self.stopped:
+            self._end_open_steps()      # a graceful Stop's turn ends here, its steps never ran out
         for tool_evt in self._active_tools.values():
             self._turn_blocks.append(tool_evt)
         self._active_tools.clear()
-        self._save_turn_blocks()
-        self._engine_turn_ended()
+        self._engine_turn_ended(noted=self._save_turn_blocks(engine_done=True) is not None)
         self._pending_text.clear()
         if live:
             # Don't reset live_blocks — keep accumulating for live_state

@@ -34,6 +34,7 @@ from core.config.task_config_builder import (
 )
 from core.sandbox.sandbox_render import ROOT_AGENT, ROOT_EMPTY, ROOT_NULL, Bind
 from core.session.visibility import KNOWLEDGE_RUN_REFUSED, task_continue_refusal
+from tests.tasks._run_rows import set_status
 
 
 def _task_continue_allowed(run: dict, *, effective_role: str, user_sub: str) -> bool:
@@ -255,12 +256,11 @@ class TestKnowledgeRwProvenance:
         assert self._ident(created_by="sub-m").knowledge_rw is False
 
     def test_task_type_gate(self):
-        # Scheduler fire shapes AND delegate workers opt in (operator
-        # decision 2026-08-24: a delegate's created_by is the real
-        # delegating user, so the manager-provenance check applies the same
-        # way — no-user delegations record the agent slug, which the
-        # provenance check fails closed on). Continuations / unknowns stay
-        # out.
+        # Scheduler fire shapes AND delegate workers opt in (a delegate's
+        # created_by is the real delegating user, so the manager-provenance
+        # check applies the same way — no-user delegations record the agent
+        # slug, which the provenance check fails closed on). Continuations
+        # / unknowns stay out.
         def _task(word):
             return SimpleNamespace(task_type=word, schedule="", interval_seconds=None)
         assert task_allows_knowledge_rw(_task("scheduled")) is True
@@ -270,9 +270,9 @@ class TestKnowledgeRwProvenance:
         assert task_allows_knowledge_rw(_task("continuation")) is False
         assert task_allows_knowledge_rw(_task("")) is False
         assert task_allows_knowledge_rw(_task(None)) is False
-        # The re-warm asks the RUN row's kind (core-seams phase 9): today's
-        # answers — the run column's ``one-time`` never matched the old
-        # word-set and a trigger task's run row read ``one-time`` too.
+        # The re-warm asks the RUN row's kind: today's answers — the run
+        # column's ``one-time`` never matched the old word-set and a
+        # trigger task's run row read ``one-time`` too.
         assert run_allows_knowledge_rw("scheduled") is True
         assert run_allows_knowledge_rw("delegate") is True
         assert run_allows_knowledge_rw("one-time") is False
@@ -333,7 +333,7 @@ class TestTaskContinueAllowed:
             {"created_by": None, "agent": "ops"}, effective_role="viewer", user_sub="u1",
         )
 
-    # --- user-scoped: creator or admin ---
+    # --- user-scoped: its creator alone ---
     def test_user_scope_creator_allowed(self):
         assert _task_continue_allowed(
             self._run("user", created_by="u1"), effective_role="viewer", user_sub="u1",
@@ -345,11 +345,17 @@ class TestTaskContinueAllowed:
             self._run("user", created_by="u1"), effective_role="manager", user_sub="u2",
         )
 
-    def test_user_scope_admin_allowed(self):
-        # Platform admin (effective_role "admin") may continue any user task.
-        assert _task_continue_allowed(
+    def test_user_scope_admin_denied(self):
+        # The run goes on as its person, on their accounts: not an admin's.
+        assert not _task_continue_allowed(
             self._run("user", created_by="u1"), effective_role="admin", user_sub="u2",
         )
+
+    def test_user_scope_that_nobody_made_is_nobodys(self):
+        for by in (None, ""):
+            for sub in ("", "u2"):
+                assert not _task_continue_allowed(
+                    self._run("user", created_by=by), effective_role="admin", user_sub=sub)
 
 
 class TestKnowledgeRunTakesAManager:
@@ -496,7 +502,7 @@ class TestKnowledgeRunGateAtItsCallers:
         cid = f"task-{run_id}"
         task_store.create_chat(cid, f"task::{slug}", slug, permission_mode="auto",
                                model="model-a", source_type="task")
-        task_store.update_run(run_id, status="completed", chat_id=cid)
+        set_status(run_id, status="completed", chat_id=cid)
         return slug, cid
 
     def _conn(self, slug, cid, sid=None):
@@ -541,7 +547,7 @@ class TestKnowledgeRunGateAtItsCallers:
         denied = [f for f in sent if f.get("type") == "switch_engine_denied"]
         assert len(denied) == 1 and denied[0]["message"].startswith(
             "Switching this task chat's engine needs the same access as continuing it.")
-        assert "a manager when the run can change the agent's knowledge" in denied[0]["message"]
+        assert "When the run can change the agent's knowledge, it is a manager" in denied[0]["message"]
         assert ";" not in denied[0]["message"]
         assert (task_store.get_chat(cid).get("execution_path") or "") != "codex-cli"
 
@@ -568,7 +574,7 @@ class TestKnowledgeRunGateAtItsCallers:
         task_store.create_run("run-agents-own", "dyn-y", slug, "scheduled", None, "go",
                               "scheduled", "agent", slug)
         task_store.create_chat("task-run-agents-own", f"task::{slug}", slug, source_type="task")
-        task_store.update_run("run-agents-own", status="completed", chat_id="task-run-agents-own")
+        set_status("run-agents-own", status="completed", chat_id="task-run-agents-own")
         own = task_store.get_chat("task-run-agents-own")
         assert duplex_service.chat_access_denied_reason(
             "task-run-agents-own", person("user-viewer2", "editor")) is None
@@ -982,7 +988,10 @@ class TestSharedOnlyBelowEditorRefused:
     def test_a_chat_below_the_editor_tier_is_refused_before_a_seat(self, temp_db, monkeypatch, tmp_path):
         from core.config import config_builder as cb
         from core.config.config_builder import build_agent_config
-        from core.sandbox.session_config_dir import AgentStateRefused
+        from core.sandbox.session_config_dir import (
+            SHARED_ONLY_BELOW_EDITOR,
+            AgentStateRefused,
+        )
         self._shared_only()
         _stub_heavy(monkeypatch, tmp_path)
         seats: list = []
@@ -990,13 +999,12 @@ class TestSharedOnlyBelowEditorRefused:
                             lambda *a, **k: seats.append(1) or ("test-sub", {}))
         for sub, role in (("sub-v", "viewer"), ("sub-c", "contributor")):
             user = {"username": sub, "display_name": sub, "email": "", "role": "member"}
-            with pytest.raises(AgentStateRefused, match="editor role") as err:
+            with pytest.raises(AgentStateRefused) as err:
                 asyncio.run(build_agent_config(
                     agent_name="voicebot", user=user, user_sub=sub, user_role=role,
                     client_type="dashboard", chat_id="agent::voicebot",
                 ))
-            assert f"run as {role}" in str(err.value)
-            assert "Shared only" in str(err.value)
+            assert str(err.value) == SHARED_ONLY_BELOW_EDITOR
         assert seats == []
         # An editor acts as the agent: built in the agent scope.
         editor = {"username": "sub-e", "display_name": "E", "email": "", "role": "member"}
@@ -1023,7 +1031,10 @@ class TestSharedOnlyBelowEditorRefused:
         from types import SimpleNamespace
 
         from core.config import task_config_builder as tcb
-        from core.sandbox.session_config_dir import AgentStateRefused
+        from core.sandbox.session_config_dir import (
+            SHARED_ONLY_BELOW_EDITOR,
+            AgentStateRefused,
+        )
         self._shared_only()
         monkeypatch.setattr(tcb.remote_status, "resolve_execution_target", lambda *a, **k: ("local", None))
         serve(monkeypatch)
@@ -1039,6 +1050,7 @@ class TestSharedOnlyBelowEditorRefused:
                                override_execution_path=None, override_execution_mode=None,
                                judge=None, execution_target_override="", agent="voicebot",
                                id="t1", name="t", prompt="p", timeout_seconds=60, extra_context=[])
-        with pytest.raises(AgentStateRefused, match="run as contributor"):
+        with pytest.raises(AgentStateRefused) as err:
             asyncio.run(tcb.build_task_agent_config("voicebot", task, "sess-t"))
+        assert str(err.value) == SHARED_ONLY_BELOW_EDITOR
         assert seats == []

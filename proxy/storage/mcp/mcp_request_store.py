@@ -24,10 +24,10 @@ from typing import Any
 
 from storage.pg import get_conn
 
-# The status vocabulary (``mcp_assignment_requests.status``, named once —
-# core-seams phase 8; the dashboard mirror is ``lib/status/mcpRequest.ts``,
-# bound to this set by a lock-step test) and the transitions allowed in
-# the engine. Any transition not listed here is rejected by ``update_status``.
+# The status vocabulary (``mcp_assignment_requests.status``, named once; the
+# dashboard mirror is ``lib/status/mcpRequest.ts``, bound to this set by a
+# lock-step test) and the transitions allowed in the engine. Any transition
+# not listed here is rejected by ``update_status``.
 PENDING = "pending"
 APPROVED = "approved"
 INSTALLING = "installing"

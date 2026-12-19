@@ -3,7 +3,7 @@
 The dashboard shows a live badge + inline block for every ``run_in_background``
 Bash command, mirroring the background-subagent badges — but the completion
 mechanics differ, which is why this is a SEPARATE registry from
-``SubagentRegistry`` (see core/session/session_state.py) rather than a reuse:
+``SubagentRegistry`` (see core/session/state/subagents.py) rather than a reuse:
 
   * A background **sub-agent** finishes via the out-of-band ``SubagentStop``
     HTTP hook, so its completion is known even after the spawning turn ends
@@ -202,6 +202,35 @@ def peek_bg_command_registry(session_id: str) -> "BackgroundCommandRegistry | No
     """The registry if the session ever tracked a command, else None: a read
     for the reapers and the evictor, which must never create an entry."""
     return _bg_command_registries.get(session_id)
+
+
+def kept_jobs(session_id: str) -> list[dict]:
+    """The background commands of a session still running, as the
+    platform's stop keeps them for its take-back after the restart
+    (``restore_jobs``): each its id, its spawning tool call, its label,
+    its text and the chat it serves."""
+    reg = _bg_command_registries.get(session_id)
+    if reg is None:
+        return []
+    return [{"task_id": tid, "tool_use_id": reg.task_to_tuid.get(tid, ""),
+             "label": reg.labels.get(tid, ""), "description": reg.descriptions.get(tid, ""),
+             "chat_id": reg.chat_id}
+            for tid in sorted(reg.spawned - reg.completed)]
+
+
+def restore_jobs(session_id: str, jobs: list[dict]) -> None:
+    """The background commands a stop left running, registered again on
+    the session taken back: the reaper spares it while they run, their
+    badges come back, and a line the computer kept across the stop
+    resolves them."""
+    if not jobs:
+        return
+    reg = get_bg_command_registry(session_id)
+    for job in jobs:
+        reg.register_spawn(job.get("task_id") or "", job.get("tool_use_id") or "",
+                           label=job.get("label") or "", description=job.get("description") or "")
+        if job.get("chat_id") and not reg.chat_id:
+            reg.chat_id = job["chat_id"]
 
 
 def reset_bg_command_registry(session_id: str) -> None:

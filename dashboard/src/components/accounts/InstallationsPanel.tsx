@@ -12,6 +12,7 @@ import type { AccountInstallation, AccountSummary, Integration } from '../../api
 import { useAppInstallUrl, useRefreshInstallations } from '../../api/oauth'
 import { eventCatalogKey } from '../../api/subscriptions'
 import { BADGE_BASE, BADGE_TONE } from '../ui/classes'
+import { Badge } from '../ui/SettingsControls'
 
 interface Props {
   integration: Integration
@@ -136,12 +137,9 @@ export function InstallationsPanel({ integration, account }: Props) {
                 </span>
               )}
               {!i.admin && (
-                <span
-                  className={`${BADGE_BASE} ${BADGE_TONE.neutral}`}
-                  title="You can reach this installation but do not own it. It cannot be an agent's identity."
-                >
+                <Badge info="You can reach this installation but do not own it. It cannot be an agent's identity.">
                   Not an owner
-                </span>
+                </Badge>
               )}
             </li>
           ))}

@@ -13,7 +13,7 @@ from ws.dashboard import _build_chat_restore
 
 
 def test_restore_enriches_slug_strings_to_objects():
-    meeting_row = {"participants": '["system-admin", "otodock-developer"]',
+    meeting_row = {"participants": '["system-admin", "web-developer"]',
                    "max_turns": 12}
     agents = {
         "system-admin": {"display_name": "System Admin", "color": "#123456"},
@@ -29,8 +29,8 @@ def test_restore_enriches_slug_strings_to_objects():
     assert parts[0] == {"slug": "system-admin",
                         "display_name": "System Admin", "color": "#123456"}
     # Deleted/unknown agent falls back to the slug — still an object.
-    assert parts[1] == {"slug": "otodock-developer",
-                        "display_name": "otodock-developer", "color": ""}
+    assert parts[1] == {"slug": "web-developer",
+                        "display_name": "web-developer", "color": ""}
     assert restore["meeting"]["max_turns"] == 12
 
 

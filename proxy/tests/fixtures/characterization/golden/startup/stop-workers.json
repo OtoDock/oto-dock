@@ -1,49 +1,95 @@
 {
  "clean": {
+  "bounds": [
+   [
+    "oauth-refresh",
+    5.0
+   ],
+   [
+    "subscription-renewer",
+    5.0
+   ],
+   [
+    "license-check",
+    5.0
+   ],
+   [
+    "release-check",
+    5.0
+   ],
+   [
+    "phone-health",
+    5.0
+   ],
+   [
+    "token-freshness",
+    5.0
+   ]
+  ],
   "logged": [],
   "order": [
-   "oauth_refresh_worker",
-   "subscription_renewer",
-   "license_check_worker",
-   "release_check",
-   "phone_health_worker",
-   "token_fanout"
+   "oauth-refresh",
+   "the refreshes in flight",
+   "subscription-renewer",
+   "license-check",
+   "release-check",
+   "phone-health",
+   "token-freshness"
   ]
  },
  "each one fails": {
+  "bounds": [
+   [
+    "oauth-refresh",
+    5.0
+   ],
+   [
+    "subscription-renewer",
+    5.0
+   ],
+   [
+    "license-check",
+    5.0
+   ],
+   [
+    "release-check",
+    5.0
+   ],
+   [
+    "phone-health",
+    5.0
+   ],
+   [
+    "token-freshness",
+    5.0
+   ]
+  ],
   "logged": [
    [
     "ERROR",
-    "OAuth refresh worker shutdown failed (continuing)"
+    "oauth-refresh stop failed (continuing)"
    ],
    [
     "ERROR",
-    "Subscription renewer shutdown failed (continuing)"
+    "subscription-renewer stop failed (continuing)"
    ],
    [
     "ERROR",
-    "License check worker shutdown failed (continuing)"
+    "license-check stop failed (continuing)"
    ],
    [
     "ERROR",
-    "Release check worker shutdown failed (continuing)"
+    "release-check stop failed (continuing)"
    ],
    [
     "ERROR",
-    "Phone health worker shutdown failed (continuing)"
+    "phone-health stop failed (continuing)"
    ],
    [
     "ERROR",
-    "Token-freshness worker shutdown failed (continuing)"
+    "token-freshness stop failed (continuing)"
    ]
   ],
-  "order": [
-   "oauth_refresh_worker",
-   "subscription_renewer",
-   "license_check_worker",
-   "release_check",
-   "phone_health_worker",
-   "token_fanout"
-  ]
+  "order": []
  }
 }

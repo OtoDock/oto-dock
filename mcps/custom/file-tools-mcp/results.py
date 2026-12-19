@@ -274,6 +274,7 @@ TEXT_CAP = 200_000
 # batch was kept and the note below the refusal names it.
 RESEND_WHOLE = "Fix them and send the whole batch again"
 RESEND_FIX = "Fix them (the note below says how)"
+NO_OPERATIONS = "No operations were given."
 
 _HELP_POINTER_KEYS = frozenset({Code.UNKNOWN_KEY, Code.MISSING_KEY, Code.BAD_TYPE, Code.ONE_OF})
 _HELP_POINTER = ' ({"op": "help", "name": "%s"} shows the full shape.)'
@@ -369,7 +370,7 @@ def _verdict(outcome: BatchOutcome, *, kind: str, shown: str, saved: bool, exist
     elif outcome.failed:
         reason = f"{outcome.failed} of {outcome.total} operations failed and none changed the file."
     elif outcome.total == 0:
-        reason = "No operations were given."
+        reason = NO_OPERATIONS
     else:
         reason = "No operation changed anything."
     return f"Nothing saved: {shown} {state}. {reason}"

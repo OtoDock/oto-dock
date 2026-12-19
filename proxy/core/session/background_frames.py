@@ -61,13 +61,16 @@ def _note_background_alive(session_id: str, data: dict) -> None:
 
 def resolve_background_frame(session_id: str, data: dict) -> str:
     """The one body for a line read between turns (the idle drains, the
-    stale drains, a steer's peek, the remote turn-end drain): resolves the
-    background commands and sub-agents it ends (badge clears and the
-    registries), applies a snapshot, stamps the agent it belongs to, and
-    says whose the line was (``FRAME_*``) for the readers' census."""
+    stale drains, a steer's peek, the remote turn-end drain): counts the paid
+    calls it answers, resolves the background commands and sub-agents it ends
+    (badge clears and the registries), applies a snapshot, stamps the agent
+    it belongs to, and says whose the line was (``FRAME_*``) for the readers'
+    census."""
     # The CLI's frame vocabulary is the translator's; imported here, since
     # the CLI package's own modules import this one.
+    from core.events import fees_between_turns
     from core.layers.cli.translator import FRAME_BACKGROUND, frame_kind
+    fees_between_turns.read(session_id, data)
     kind = frame_kind(data)
     if kind != FRAME_BACKGROUND:
         return kind
@@ -117,18 +120,6 @@ def ended_during_turn(session_id: str) -> bool:
     agents = _subagent_registries.get(session_id)
     return bool((commands is not None and commands.completed)
                 or (agents is not None and agents.completed & agents.background))
-
-
-def read_after_turn(session_id: str) -> bool:
-    """Whether the platform keeps reading a session after its turn ends:
-    background work still runs, or some ended during the turn and the
-    engine's own review of it may follow."""
-    from core.events.bg_command_state import peek_bg_command_registry
-    commands = peek_bg_command_registry(session_id)
-    agents = _subagent_registries.get(session_id)
-    return bool((commands is not None and commands.has_pending)
-                or (agents is not None and agents.has_pending)
-                or ended_during_turn(session_id))
 
 
 def log_between_turns_census(who: str, drained) -> None:

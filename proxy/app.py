@@ -27,13 +27,14 @@ Unified event format across layers:
   Types: session, text, tool_start, tool_end, done, error
 """
 
+import asyncio
 import logging
 import time
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
@@ -42,7 +43,7 @@ import config
 from api.remote.compute_machines import compute_machine_refused
 from auth import lan_check
 from core import log_queue
-from middleware import register_middlewares
+from middleware import register_middlewares, stamped
 from services.infra.path_confinement import PathOutsideRoot
 from startup import lifespan
 from static_assets import (
@@ -155,7 +156,7 @@ def _db_unavailable(exc: BaseException) -> bool:
     return state is None or state.startswith("08") or state in _DB_DOWN_SQLSTATES
 
 
-def _db_unavailable_response(path: str, exc: BaseException) -> JSONResponse:
+def _db_unavailable_response(path: str, exc: BaseException) -> Response:
     now = time.monotonic()
     if _db_log["at"] is None or now - _db_log["at"] >= _DB_LOG_EVERY_S:
         more = _db_log["suppressed"]
@@ -164,8 +165,9 @@ def _db_unavailable_response(path: str, exc: BaseException) -> JSONResponse:
                        type(exc).__name__, exc, f"; {more} more since the last line" if more else "")
     else:
         _db_log["suppressed"] += 1
-    return JSONResponse({"detail": "Database temporarily unavailable"},
-                        status_code=503, headers={"Retry-After": "5"})
+    # The guard sends it outside the middleware.
+    return stamped(JSONResponse({"detail": "Database temporarily unavailable"}, status_code=503,
+                                headers={"Retry-After": "5"}), path)
 
 
 async def _db_error_handler(request: Request, exc: Exception):
@@ -518,12 +520,14 @@ from api.internal import internal as internal_router, metrics as metrics_router
 from api.mcp import (
     bearer_allowlist as bearer_allowlist_router,
     community as community_router,
+    community_apps as community_apps_router,
     credentials as credentials_router,
     gateway as mcp_gateway_router,
     icons as mcp_icons_router,
     local_templates as local_templates_router,
     mcp_containers as mcp_containers_router,
     mcps as mcps_router,
+    tool_jobs as tool_jobs_router,
 )
 from api.media import (
     collabora_proxy as collabora_proxy_router,
@@ -599,8 +603,10 @@ app.include_router(openai_oauth_router.router)
 app.include_router(oauth_router.router)
 app.include_router(oauth_app_router.router)
 app.include_router(mcps_router.router)
+app.include_router(tool_jobs_router.router)
 app.include_router(mcp_containers_router.router)
 app.include_router(community_router.router)
+app.include_router(community_apps_router.router)
 app.include_router(mcp_icons_router.router)
 app.include_router(local_templates_router.router)
 app.include_router(execution_layers_router.router)
@@ -691,6 +697,10 @@ if config.DASHBOARD_ENABLED and config.KWS_ASSETS_DIR.exists():
     )
 
 
+#: No file of the dashboard's build has a longer path.
+_PAGE_PATH_MAX_CHARS = 1024
+
+
 def _safe_dashboard_file(path: str):
     """Resolve ``path`` under DASHBOARD_DIST, returning the file Path only if it
     stays inside DIST — else None (caller falls through to index.html / 404).
@@ -698,12 +708,20 @@ def _safe_dashboard_file(path: str):
     uvicorn has already percent-decoded ``scope['path']`` (so ``%2e%2f`` →
     ``../``) and the ``{path:path}`` convertor does NOT normalize dot-segments,
     so a substring ``".." not in path`` check is insufficient. Resolve and
-    confine instead.
+    confine instead. A path longer than any file of the build, a NUL, or a
+    name no system opens names no file. Blocking (a realpath and a stat):
+    the routes call it in a thread.
     """
-    dist = config.DASHBOARD_DIST.resolve()
-    candidate = (dist / path).resolve()
-    if candidate.is_relative_to(dist) and candidate.is_file():
-        return candidate
+    if len(path) > _PAGE_PATH_MAX_CHARS or "\x00" in path:
+        return None
+    from auth.path_policy import _path_under
+    try:
+        dist = config.DASHBOARD_DIST.resolve()
+        candidate = (dist / path).resolve()
+        if _path_under(candidate, dist) and candidate.is_file():
+            return candidate
+    except (OSError, ValueError):
+        return None
     return None
 
 
@@ -717,7 +735,7 @@ async def dashboard_legacy_redirect(path: str):
         return RedirectResponse(url=f"{config.DASHBOARD_PUBLIC_URL}/{path}")
     if not config.DASHBOARD_ENABLED or not config.DASHBOARD_DIST.exists():
         raise HTTPException(status_code=404, detail="Dashboard not enabled")
-    safe = _safe_dashboard_file(path)
+    safe = await asyncio.to_thread(_safe_dashboard_file, path)
     if safe is not None:
         return FileResponse(str(safe))
     return FileResponse(str(config.DASHBOARD_DIST / "index.html"))
@@ -746,7 +764,7 @@ async def spa_catchall(path: str, request: Request):
     if not config.DASHBOARD_ENABLED or not config.DASHBOARD_DIST.exists():
         raise HTTPException(status_code=404, detail="Dashboard not enabled")
     # Serve actual files from dist/ (favicon, APK downloads, etc.)
-    safe = _safe_dashboard_file(path)
+    safe = await asyncio.to_thread(_safe_dashboard_file, path)
     if safe is not None:
         if path.startswith("ui-kit/"):
             # Artifact iframes run at an OPAQUE origin (Origin: null), and
@@ -758,7 +776,7 @@ async def spa_catchall(path: str, request: Request):
             # kit names are stable across releases, so no immutable caching —
             # and `no-cache` (revalidate on every load, a 304 on the ETag),
             # or a browser's heuristic freshness keeps running the previous
-            # share-host.js after an upgrade (SHARING.md "External links").
+            # share-host.js after an upgrade.
             return negotiated_file_response(
                 safe, safe.stat(), request.headers,
                 extra_headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"})

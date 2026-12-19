@@ -360,34 +360,34 @@ class TestSessionJwtTriggerScoping:
     def test_mutation_authority_judges_a_sessions_cap(self, temp_db):
         """A session that acts below its person (a capped call) is judged at
         its cap: an admin acting as an editor manages only their own."""
-        from api.events.triggers import _check_trigger_mutation_authority
+        from api.events.triggers import _check_trigger_act
+        from auth.automations import USE
         from auth.providers import capped_principal
         self._seed()
         theirs = trigger_store.create_trigger(slug="tr-m-ag", name="mag", scope="agent", agent=AG,
                                               created_by=M)
         admin = UserContext(sub="user-admin", email="a@t.com", name="Admin", role="admin",
                             is_api_key=True, session_id="sess-a", agent=AG)
-        _check_trigger_mutation_authority(theirs, admin)  # the admin's own session: allowed
+        _check_trigger_act(theirs, admin, USE)  # the admin's own session: allowed
         with pytest.raises(HTTPException):
-            _check_trigger_mutation_authority(theirs, capped_principal(admin, AG, "editor"))
+            _check_trigger_act(theirs, capped_principal(admin, AG, "editor"), USE)
 
     def test_mutation_authority_nouser_own_agent_only(self, temp_db):
-        from api.events.triggers import (
-            _can_manage_trigger,
-            _check_trigger_mutation_authority,
-        )
+        from api.events.triggers import _check_trigger_act, _may_act
+        from auth.automations import RESUME, STOP, USE
         t1, _t2, t3, t4 = self._seed()
         nu = _nouser_session()
-        # Own agent's agent-scope: allowed.
-        _check_trigger_mutation_authority(t1, nu)
-        assert _can_manage_trigger(t1, nu) is True
-        # Another agent's agent-scope: denied (the pre-fix hole).
-        with pytest.raises(HTTPException):
-            _check_trigger_mutation_authority(t4, nu)
-        assert _can_manage_trigger(t4, nu) is False
-        # User-scope: denied (no identity).
-        with pytest.raises(HTTPException):
-            _check_trigger_mutation_authority(t3, nu)
+        for act in (USE, RESUME, STOP):
+            # Own agent's agent-scope: allowed.
+            _check_trigger_act(t1, nu, act)
+            assert _may_act(t1, nu, act) is True
+            # Another agent's agent-scope: denied (the pre-fix hole).
+            with pytest.raises(HTTPException):
+                _check_trigger_act(t4, nu, act)
+            assert _may_act(t4, nu, act) is False
+            # User-scope: denied (no identity).
+            with pytest.raises(HTTPException):
+                _check_trigger_act(t3, nu, act)
 
     def test_create_pinned_to_own_agent_for_sessions(self, temp_db):
         # Writes never cross agents: an agent session creates triggers only on
@@ -452,18 +452,19 @@ class TestSessionJwtNotificationScoping:
         assert self._titles(_admin(), agent=AG, audit=True) == {"n-ag", "n-m", "n-v"}
 
     def test_mutation_authority(self, temp_db):
-        from api.notifications.notifications import _check_notification_authority
+        from api.notifications.notifications import _check_notification_act
+        from auth.automations import RESUME, STOP, USE
         n1, n2, n3, n4 = self._seed()
-        us = _user_session()
-        with pytest.raises(HTTPException):
-            _check_notification_authority(n2, us)  # another user's row
-        _check_notification_authority(n3, us)      # own row
-        nu = _nouser_session()
-        _check_notification_authority(n1, nu)      # own agent's agent-scope
-        for foreign in (n4, n3):
+        us, nu = _user_session(), _nouser_session()
+        for act in (USE, RESUME, STOP):
             with pytest.raises(HTTPException):
-                _check_notification_authority(foreign, nu)
-        _check_notification_authority(n2, _apikey())  # master key: full s2s
+                _check_notification_act(n2, us, act)  # another user's row
+            _check_notification_act(n3, us, act)      # own row
+            _check_notification_act(n1, nu, act)      # own agent's agent-scope
+            for foreign in (n4, n3):
+                with pytest.raises(HTTPException):
+                    _check_notification_act(foreign, nu, act)
+            _check_notification_act(n2, _apikey(), act)  # master key: full s2s
 
     def test_create_scope_gate_pins_sessions(self, temp_db):
         from api.notifications.notifications import _enforce_scope
@@ -620,25 +621,25 @@ class TestNoUserEdgeReads:
         with pytest.raises(HTTPException) as e:
             asyncio.run(trig_mod.fire_test_endpoint(t["id"], _Req(), user=_nouser_session()))
         assert e.value.status_code == 403
-        assert "read-only" in e.value.detail
+        assert "only its own agent's triggers" in e.value.detail
 
     def test_trigger_mutation_still_own_agent(self, temp_db):
-        from api.events.triggers import (
-            _can_manage_trigger,
-            _check_trigger_mutation_authority,
-        )
+        from api.events.triggers import _check_trigger_act, _may_act
+        from auth.automations import RESUME, STOP, USE
         self._wire()
         t = trigger_store.create_trigger(slug="tr-obs", name="t", scope="agent", agent=OTHER, created_by="user-admin")
         nu = _nouser_session()
-        assert _can_manage_trigger(t, nu) is False
-        with pytest.raises(HTTPException):
-            _check_trigger_mutation_authority(t, nu)
+        for act in (USE, RESUME, STOP):
+            assert _may_act(t, nu, act) is False
+            with pytest.raises(HTTPException):
+                _check_trigger_act(t, nu, act)
 
     def test_notifications_list_gains_target(self, temp_db):
         from api.notifications.notifications import (
-            _check_notification_authority,
+            _check_notification_act,
             list_notifications,
         )
+        from auth.automations import USE
         self._wire()
         notification_store.create_notification("n-own", "b", scope="agent", target=AG, created_by="user-admin")
         n_obs = notification_store.create_notification("n-obs", "b", scope="agent", target=OTHER, created_by="user-admin")
@@ -649,7 +650,7 @@ class TestNoUserEdgeReads:
         assert {n["title"] for n in res["notifications"]} == {"n-own", "n-obs"}
         # Authority untouched: edge-visible rows stay read-only.
         with pytest.raises(HTTPException):
-            _check_notification_authority(n_obs, _nouser_session())
+            _check_notification_act(n_obs, _nouser_session(), USE)
 
     def test_runs_target_agent_scope_only(self, temp_db):
         self._wire()

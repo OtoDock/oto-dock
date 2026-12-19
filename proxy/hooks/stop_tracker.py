@@ -3,7 +3,7 @@
 
 Runs on both engines (Claude Code ``settings.json`` and Codex ``hooks.json``
 name it). It asks the platform's ``turn_end`` verdict, decided proxy-side
-(``api/hooks/lifecycle.py::hook_stop``, ``docs/architecture/HOOKS.md``).
+(``api/hooks/lifecycle.py::hook_stop``).
 ``transcript_path`` rides along as text; the proxy finds a terminal's
 transcript itself and never opens the posted path.
 

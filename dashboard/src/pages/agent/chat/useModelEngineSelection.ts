@@ -19,7 +19,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react'
 import type { useChatStream } from '../../../hooks/useChatStream'
 import type { AgentSummary, LayerCapabilities } from '../../../api/agents'
 import { useUserExecutionLayers } from '../../../api/executionLayers'
-import { computeModelGroups, inPersonOrder, pickSeedModel, visibleAgentPaths } from '../../../lib/modelGroups'
+import { computeModelGroups, inPersonOrder, newChatPick, visibleAgentPaths } from '../../../lib/models/modelGroups'
 import { seedMode } from '../../../lib/engines/modes'
 import { useAgentPrefsStore } from '../../../store/agentPrefsStore'
 
@@ -89,7 +89,7 @@ export function useModelEngineSelection({ agentExecutionPaths, agentExecutionPat
   const [engineSwitchError, setEngineSwitchError] = useState<string | null>(null)
   // (modelGroups — the layer::model_id dropdown groups — is declared further
   // down, after the viewedStreaming/warming state it depends on; the math
-  // itself lives in lib/modelGroups.)
+  // itself lives in lib/models/modelGroups.)
 
   // Helper: parse layer::model compound value
   const parseModelValue = useCallback((compound: string): { layer: string; model: string } => {
@@ -108,11 +108,18 @@ export function useModelEngineSelection({ agentExecutionPaths, agentExecutionPat
   }
 }
 
+/** The viewed turn waits on a card and this person may stop it (the
+ * Stop's rule, ``mayStop``): the picker offers the other engines, and a
+ * switch stops that turn first. */
+export function switchStopsCard(permissionPending: boolean, mayStop: boolean): boolean {
+  return permissionPending && mayStop
+}
+
 export function useModelEngineReconcile({
   layers, agentExecutionPaths, chatActiveLayer, processAlive, canRunLayer, viewedStreaming, warming, model,
   setPendingEngineSwitch, setEngineSwitchBusy, setEngineSwitchError, chatId, agentName, sessionId, setProcessAlive,
   urlChatId, agentDefaultModel, setModel, setMode, selectedLayer, setSelectedLayer, currentAgent,
-  engineForMe = '', modelForMe = '', localOnly,
+  engineForMe = '', modelForMe = '', localOnly, waitingOnCard = false, engineSwitchBusy = false,
 }: {
   layers: Record<string, LayerCapabilities> | undefined
   agentExecutionPaths: string[]
@@ -122,6 +129,11 @@ export function useModelEngineReconcile({
   modelForMe?: string
   /** The agent's engines restricted to local models. */
   localOnly?: string[]
+  /** The viewed turn waits on a card, and this person may stop it: the
+   *  other engines are offered (a switch stops that turn first). */
+  waitingOnCard?: boolean
+  /** A confirmed switch is on its way to the server. */
+  engineSwitchBusy?: boolean
   chatActiveLayer: Selection['chatActiveLayer']
   processAlive: Selection['processAlive']
   canRunLayer: Selection['canRunLayer']
@@ -158,7 +170,9 @@ export function useModelEngineReconcile({
     warming,
     activeModel: model,
     localOnly,
-  }), [layers, agentExecutionPaths, personOrder, chatActiveLayer, processAlive, canRunLayer, viewedStreaming, warming, model, localOnly])
+    waitingOnCard,
+  }), [layers, agentExecutionPaths, personOrder, chatActiveLayer, processAlive, canRunLayer, viewedStreaming, warming, model,
+    localOnly, waitingOnCard])
 
   // Centralized pendingEngineSwitch reset — the ONLY chat-exit clear. The
   // sidebar select path (handleSelectChat) pre-stamps lastResumedChatIdRef
@@ -172,13 +186,16 @@ export function useModelEngineReconcile({
   // A second tab / server-initiated turn revived the chat under an open
   // banner — the dropdown collapses back to the active engine; drop the
   // provisional pick instead of deadlocking send against a hidden group.
+  // A pick made under a waiting card goes once the card is answered and the
+  // turn goes on; a confirmed switch keeps its own answer on screen.
   useEffect(() => {
-    if (viewedStreaming || warming) {
+    if (((viewedStreaming && !waitingOnCard) || warming) && !engineSwitchBusy) {
       setPendingEngineSwitch(null)
       setEngineSwitchBusy(false)
       setEngineSwitchError(null)
     }
-  }, [viewedStreaming, warming, setPendingEngineSwitch, setEngineSwitchBusy, setEngineSwitchError])
+  }, [viewedStreaming, warming, waitingOnCard, engineSwitchBusy, setPendingEngineSwitch, setEngineSwitchBusy,
+      setEngineSwitchError])
   // warmup_ready adopted a session — the process is alive again.
   useEffect(() => { if (sessionId) setProcessAlive(true) }, [sessionId, setProcessAlive])
 
@@ -236,47 +253,27 @@ export function useModelEngineReconcile({
     if (!currentAgent) return
     if (!modelGroups || modelGroups.length === 0) return
 
-    // Find the group whose layer owns the current model. Set the SELECTED layer
-    // (NOT the committed chatActiveLayer) so warmup uses the right layer while
-    // the dropdown keeps showing every enabled layer until the chat starts.
-    // Engines resolve per person: with no sticky pick of the person's, the
-    // engine the server resolved for them (`engineForMe`) wins over the
-    // agent's default model's engine; a sticky pick on an engine they may
-    // run keeps winning.
-    const sticky = !!(agentName && useAgentPrefsStore.getState().lastModel[agentName])
-    const matching = modelGroups.find(g =>
-      g.models.some(m => m.value === `${g.layer}::${model}`),
-    )
-    const resolved = engineForMe ? modelGroups.find(g => g.layer === engineForMe) : undefined
-    if (matching && (sticky || !resolved || matching.layer === resolved.layer)) {
-      setSelectedLayer(matching.layer)
-      return
-    }
-    if (resolved) {
-      const offered = !!modelForMe && resolved.models.some(m => m.value === `${resolved.layer}::${modelForMe}`)
-      const seed = offered
-        ? { layer: resolved.layer, model: modelForMe }
-        : pickSeedModel([resolved], layers, [model, agentDefaultModel])
-      if (seed) {
-        setModel(seed.model)
-        setSelectedLayer(seed.layer)
-        return
-      }
-    }
-
-    // No group owns the current model — the agent has no default_model, its
-    // default belongs to a disabled layer, or the sticky pick or the default
-    // names a model the engine stopped offering (a retired id). Pick the
-    // offered model it runs as today, else the agent's default, else the
-    // engine's own default (pickSeedModel), but do NOT persist it as the
-    // sticky pref: this is an automatic reconciliation, not a user choice
-    // (handleModelChange is the only place a pick becomes sticky), and the
-    // person's pick applies again once it is offered again. Persisting here
-    // is G1 poisoning.
-    const seed = pickSeedModel(modelGroups, layers, [model, agentDefaultModel])
-    if (!seed) return
-    setModel(seed.model)
-    setSelectedLayer(seed.layer)
+    // Set the SELECTED layer (NOT the committed chatActiveLayer) so warmup
+    // uses the right layer while the dropdown keeps showing every enabled
+    // layer until the chat starts. The pick (newChatPick): a sticky pick on an
+    // engine the person may run, else the engine the server resolved for
+    // them (`engineForMe`) over the agent's default model's engine. A model
+    // the pick changes (the person's resolved model, or one the engine still
+    // offers in place of the default or the sticky pick: the agent has no
+    // default_model, its default belongs to a disabled layer, or the id was
+    // retired) is NOT persisted as the sticky pref: this is an automatic
+    // reconciliation, not a user choice (handleModelChange is the only place
+    // a pick becomes sticky), and the person's pick applies again once it is
+    // offered again. Persisting here would replace their pick.
+    const prefs = useAgentPrefsStore.getState()
+    const sticky = !!(agentName && prefs.lastModel[agentName])
+    const pick = newChatPick({
+      groups: modelGroups, layers, model, sticky, stickyLayer: agentName ? prefs.lastLayer[agentName] : undefined,
+      engineForMe, modelForMe, agentDefaultModel,
+    })
+    if (!pick) return
+    if (pick.model !== model) setModel(pick.model)
+    setSelectedLayer(pick.layer)
   }, [urlChatId, chatActiveLayer, selectedLayer, modelGroups, model, agentName, agentDefaultModel, currentAgent, layers, setModel, setSelectedLayer, engineForMe, modelForMe])
 
   return { modelGroups }
@@ -304,6 +301,7 @@ export function usePermissionModeInvariant(
 export function useModelEngineHandlers({
   ws, parseModelValue, agentName, chatId, chatActiveLayer, viewedStreaming, warming, isTaskChat,
   setEngineSwitchBusy, setEngineSwitchError, setPendingEngineSwitch, setModel, setSelectedLayer, pendingEngineSwitch,
+  waitingOnCard = false,
 }: {
   ws: Stream['ws']
   parseModelValue: Selection['parseModelValue']
@@ -321,6 +319,9 @@ export function useModelEngineHandlers({
   setModel: Stream['setModel']
   setSelectedLayer: Selection['setSelectedLayer']
   pendingEngineSwitch: Selection['pendingEngineSwitch']
+  /** The viewed turn waits on a card and this person may stop it: a pick of
+   *  another engine goes to the switch, which stops that turn first. */
+  waitingOnCard?: boolean
 }) {
   const handleModelChange = useCallback((compound: string) => {
     const { layer, model: modelId } = parseModelValue(compound)
@@ -332,7 +333,7 @@ export function useModelEngineHandlers({
     // poison later warmup-layer fallbacks). Gate on the PER-CHAT streaming
     // flag — ws.streaming is connection-global.
     if (chatActiveLayer && layer !== chatActiveLayer) {
-      if (viewedStreaming || warming) return  // stale expansion — chat revived
+      if ((viewedStreaming && !waitingOnCard) || warming) return  // stale expansion — chat revived
       setEngineSwitchBusy(false)
       setEngineSwitchError(null)
       setPendingEngineSwitch({ layer, model: modelId })
@@ -343,7 +344,7 @@ export function useModelEngineHandlers({
     // Sticky for the same agent's next new chat — but never from a task
     // chat: a one-off pick on a run's chat must not rewrite the user's
     // default.
-    if (agentName && !isTaskChat) useAgentPrefsStore.getState().setLastModel(agentName, modelId)
+    if (agentName && !isTaskChat) useAgentPrefsStore.getState().setLastModel(agentName, modelId, layer)
     // Track the selected layer (drives warmup + the dropdown highlight) WITHOUT
     // collapsing the dropdown — a not-yet-started chat keeps every layer visible.
     // The committed chatActiveLayer is set only when the chat actually starts.
@@ -351,7 +352,7 @@ export function useModelEngineHandlers({
       setSelectedLayer(layer)
     }
   }, [ws, parseModelValue, agentName, chatId, chatActiveLayer, viewedStreaming, warming, isTaskChat,
-    setEngineSwitchBusy, setEngineSwitchError, setPendingEngineSwitch, setModel, setSelectedLayer])
+    setEngineSwitchBusy, setEngineSwitchError, setPendingEngineSwitch, setModel, setSelectedLayer, waitingOnCard])
 
   // Cross-engine switch confirm/cancel (EngineSwitchBanner + its dialog).
   const handleEngineSwitchConfirm = useCallback(() => {

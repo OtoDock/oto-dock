@@ -391,34 +391,24 @@ def _edit(flat: _Flat, edits: list[tuple[int, int, str]], tracked: Any = None) -
     return cleared, bound
 
 
-class _Roots:
-    """Root elements of story parts for one call. A part python-docx holds
-    as bytes is parsed once and written back by ``save`` only if listed."""
+def _story_root(part: Any) -> Any | None:
+    """The root element of a story part: python-docx's own, else the
+    package's one parse of its bytes (``ooxml.parts.xml_root``), which every
+    reader and writer of the call shares. None when the bytes are not XML."""
+    from ooxml import parts
 
-    def __init__(self) -> None:
-        self._parsed: dict[int, tuple[Any, Any]] = {}
+    try:
+        return parts.xml_root(part)
+    except (ValueError, etree.XMLSyntaxError):
+        return None
 
-    def get(self, part: Any) -> Any | None:
-        element = getattr(part, "element", None)
-        if element is not None:
-            return element
-        key = id(part)
-        if key not in self._parsed:
-            from docx.oxml import parse_xml
 
-            try:
-                root = parse_xml(part.blob)
-            except etree.XMLSyntaxError:
-                root = None
-            self._parsed[key] = (part, root)
-        return self._parsed[key][1]
+def _write_back(changed: Iterable[Any]) -> None:
+    """Write the parsed bytes of every changed part back into it."""
+    from ooxml import parts
 
-    def save(self, parts: Iterable[Any]) -> None:
-        for part in parts:
-            entry = self._parsed.get(id(part))
-            if entry is not None and entry[1] is not None:
-                part._blob = etree.tostring(
-                    entry[1], xml_declaration=True, encoding="UTF-8", standalone=True)
+    for part in changed:
+        parts.flush_xml_roots(part.package, only=part)
 
 
 def _related(doc: Any, reltype: str) -> list[Any]:
@@ -441,7 +431,7 @@ def _section_parts(doc: Any, reference: str) -> list[Any]:
     return parts
 
 
-def _stories(doc: Any, kind: str, roots: _Roots) -> Iterator[tuple[str, Any, Any, list[Any]]]:
+def _stories(doc: Any, kind: str) -> Iterator[tuple[str, Any, Any, list[Any]]]:
     """(scope name, part, root, elements whose paragraphs are searched)."""
     if kind == "body":
         yield "body", doc.part, doc.part.element, [doc.element.body]
@@ -449,7 +439,7 @@ def _stories(doc: Any, kind: str, roots: _Roots) -> Iterator[tuple[str, Any, Any
     if kind in ("headers", "footers"):
         name = kind[:-1]
         for part in _section_parts(doc, name + "Reference"):
-            root = roots.get(part)
+            root = _story_root(part)
             if root is not None:
                 yield name, part, root, [root]
         return
@@ -459,7 +449,7 @@ def _stories(doc: Any, kind: str, roots: _Roots) -> Iterator[tuple[str, Any, Any
         sources = (("footnote", _RT_FOOTNOTES), ("endnote", _RT_ENDNOTES))
     for name, reltype in sources:
         for part in _related(doc, reltype):
-            root = roots.get(part)
+            root = _story_root(part)
             if root is None:
                 continue
             if name == "comment":
@@ -481,9 +471,9 @@ def _kinds(scope: str) -> tuple[str, ...]:
     return kinds
 
 
-def _iter_paragraphs(doc: Any, scope: str, roots: _Roots) -> Iterator[tuple[str, Any, Any, bool]]:
+def _iter_paragraphs(doc: Any, scope: str) -> Iterator[tuple[str, Any, Any, bool]]:
     for kind in _kinds(scope):
-        for name, part, _root, containers in _stories(doc, kind, roots):
+        for name, part, _root, containers in _stories(doc, kind):
             for container in containers:
                 for p in list(container.iter(_W_P)):
                     yield name, part, p, _in_fallback(p)
@@ -495,10 +485,11 @@ def iter_scope_paragraphs(doc: Any, scope: str = "all") -> Iterator[tuple[str, A
     footers, footnotes and endnotes; "body", "headers", "footers", "notes"
     and "comments" select one kind ("comments" is never part of "all").
 
-    Footnote and endnote paragraphs come from a fresh parse of the part's
-    bytes: editing them changes the file only through ``replace_all`` or
-    ``fill_template``."""
-    yield from _iter_paragraphs(doc, scope, _Roots())
+    Footnote and endnote paragraphs come from the package's one parse of
+    the part's bytes (``ooxml.parts.xml_root``): an edit reaches the file
+    when the part is written back (``flush_xml_roots``), as ``replace_all``
+    and ``fill_template`` do."""
+    yield from _iter_paragraphs(doc, scope)
 
 
 def _twin(p: Any, side: str, other: str) -> Any | None:
@@ -512,14 +503,13 @@ def _twin(p: Any, side: str, other: str) -> Any | None:
     return theirs[ours.index(p)] if len(ours) == len(theirs) else None
 
 
-def _entries(doc: Any, scope: str, paragraphs: Iterable[Any] | None,
-             roots: _Roots) -> list[tuple[str, Any, Any, bool]]:
+def _entries(doc: Any, scope: str, paragraphs: Iterable[Any] | None) -> list[tuple[str, Any, Any, bool]]:
     _kinds(scope)
     if paragraphs is None:
-        return list(_iter_paragraphs(doc, scope, roots))
+        return list(_iter_paragraphs(doc, scope))
     owners: dict[Any, tuple[str, Any]] = {}
     for kind in ("body", "headers", "footers", "comments"):
-        for name, part, root, _containers in _stories(doc, kind, roots):
+        for name, part, root, _containers in _stories(doc, kind):
             owners[root] = (name, part)
     entries: list[tuple[str, Any, Any, bool]] = []
     seen: set[int] = set()
@@ -566,13 +556,12 @@ def replace_all(doc: Any, pattern: "re.Pattern[str]", replacement: str, *,
             raise ValueError(f"The replacement template does not expand: {exc}.") from None
     if limit is not None and limit < 0:
         raise ValueError("The limit is negative: give 0 or more.")
-    roots = _Roots()
     plans = []
     remaining = limit
     counted: dict[Any, int] = {}
     why_skipped: set[str] = set()
     started = time.monotonic()
-    for name, part, p, fallback in _entries(doc, scope, paragraphs, roots):
+    for name, part, p, fallback in _entries(doc, scope, paragraphs):
         if time.monotonic() - started > SEARCH_BUDGET_S:
             raise ValueError(f"The search ran longer than {SEARCH_BUDGET_S:g} seconds. Give a simpler pattern, "
                              "plain text (regex: false), or a target to search one part of the document.")
@@ -627,7 +616,7 @@ def replace_all(doc: Any, pattern: "re.Pattern[str]", replacement: str, *,
         if edits:
             result.by_scope[name] = result.by_scope.get(name, 0) + len(edits)
     result.skipped_because = sorted(why_skipped)
-    roots.save(result.changed_parts)
+    _write_back(result.changed_parts)
     return result
 
 
@@ -637,9 +626,8 @@ _OFF_VALUES = ("0", "false", "off")
 def tracking_is_on(doc: Any) -> bool:
     """Whether the document records edits as tracked changes
     (``w:trackRevisions`` in its settings)."""
-    roots = _Roots()
     for part in _related(doc, _RT_SETTINGS):
-        settings = roots.get(part)
+        settings = _story_root(part)
         track = settings.find(_W + "trackRevisions") if settings is not None else None
         if track is not None:
             return track.get(_W_VAL, "true").lower() not in _OFF_VALUES
@@ -661,12 +649,11 @@ def fill_template(doc: Any, data: Mapping[str, str], *,
         if not isinstance(value, str):
             raise ValueError(f'The value of "{key}" is not text: give it as a string.')
         _check_storable(value, f'The value of "{key}"')
-    roots = _Roots()
     result = TemplateResult()
     counts: dict[str, int] = {}
     crossing: set[str] = set()
     plans = []
-    for name, part, p, fallback in _entries(doc, scope, None, roots):
+    for name, part, p, fallback in _entries(doc, scope, None):
         flat = _Flat(p)
         edits: list[tuple[int, int, str]] = []
         for match in pattern.finditer(flat.text):
@@ -690,7 +677,7 @@ def fill_template(doc: Any, data: Mapping[str, str], *,
     for part, flat, edits in plans:
         _edit(flat, edits)
         _add_part(result.changed_parts, part)
-    roots.save(result.changed_parts)
+    _write_back(result.changed_parts)
     result.filled = {key: counts[key] for key in data if key in counts}
     result.unused = [key for key in data if key not in counts and key not in crossing]
     return result

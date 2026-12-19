@@ -11,8 +11,10 @@ import psycopg
 import pytest
 
 import services.notifications.notification_manager as nm
+from core import background
 from services.agents import offboarding
 from services.agents.offboarding import AgentLoss, OffboardEvent
+from services.notifications import audience, chat_broadcasts, connections, file_updates
 from storage.identity import db_users
 
 pytestmark = pytest.mark.asyncio
@@ -41,8 +43,8 @@ def _set_role(sub: str, agent: str, role: str) -> None:
 
 
 async def _settle():
-    if nm._audience_tasks:
-        await asyncio.gather(*nm._audience_tasks)
+    if background.running("audience"):
+        await asyncio.gather(*background.running("audience"))
 
 
 async def test_second_read_within_the_ttl_makes_no_store_call(temp_db, loop_db_guard):
@@ -106,10 +108,11 @@ async def test_stale_entry_is_served_and_refreshed_off_the_loop(temp_db, loop_db
     nm.reset_audience_cache()
     nm.agent_audience(agent)
     await asyncio.to_thread(db_users.add_user_agent, "user-viewer2", agent, "viewer", ADMIN)
-    monkeypatch.setattr(nm, "_AUDIENCE_TTL_S", 0.0)
+    _audience_ttl_s = 0.0
+    monkeypatch.setattr(audience, "_AUDIENCE_TTL_S", _audience_ttl_s)
     with loop_db_guard.active():
         served = nm.agent_audience(agent)
-    assert "user-viewer2" not in served and nm._audience_tasks
+    assert "user-viewer2" not in served and background.running("audience")
     await _settle()
     assert "user-viewer2" in {sub for sub, _role in nm._audience[agent].members}
 
@@ -127,11 +130,12 @@ async def test_stale_entry_read_from_a_worker_thread_refreshes_there(temp_db, mo
     agent = _agent_with("user-viewer", shared_only=True)
     nm.reset_audience_cache()
     nm.agent_audience(agent)
-    await asyncio.to_thread(db_users.add_user_agent, "user-viewer2", agent, "viewer", ADMIN)
-    monkeypatch.setattr(nm, "_AUDIENCE_TTL_S", 0.0)
+    await asyncio.to_thread(db_users.add_user_agent, "user-viewer2", agent, "editor", ADMIN)
+    _audience_ttl_s = 0.0
+    monkeypatch.setattr(audience, "_AUDIENCE_TTL_S", _audience_ttl_s)
     subs = await asyncio.to_thread(nm.chat_status_targets, f"agent::{agent}", agent)
     assert set(subs) == {ADMIN, "user-viewer", "user-viewer2"}
-    assert not nm._audience_tasks
+    assert not background.running("audience")
 
 
 async def test_an_invalidation_during_a_worker_refresh_keeps_the_entry_stale(monkeypatch):
@@ -153,12 +157,14 @@ async def test_an_invalidation_during_a_worker_refresh_keeps_the_entry_stale(mon
     def add_b():  # an attach route, mid-read: the read answered before it
         members["now"] = ["a", "b"]
         nm.invalidate_audience("x")
-    monkeypatch.setattr(nm, "_AUDIENCE_TTL_S", 0.0)
+    _audience_ttl_s = 0.0
+    monkeypatch.setattr(audience, "_AUDIENCE_TTL_S", _audience_ttl_s)
     during.append(add_b)
     await asyncio.to_thread(nm.agent_audience, "x")
     during.clear()
     assert nm._audience["x"].stale
-    monkeypatch.setattr(nm, "_AUDIENCE_TTL_S", 30.0)
+    _audience_ttl_s = 30.0
+    monkeypatch.setattr(audience, "_AUDIENCE_TTL_S", _audience_ttl_s)
     assert await asyncio.to_thread(nm.agent_audience, "x") == ["a", "b"]
 
 
@@ -180,7 +186,7 @@ async def test_the_first_fan_out_read_on_the_loop_reads_off_the_loop(temp_db, lo
     with loop_db_guard.active():
         first = nm.chat_status_targets(f"agent::{agent}", agent)
     assert threading.get_ident() not in readers, "store read on the loop"
-    assert first == [] and nm._audience_tasks
+    assert first == [] and background.running("audience")
     await _settle()
     with loop_db_guard.active():
         assert set(nm.chat_status_targets(f"agent::{agent}", agent)) == {ADMIN, "user-viewer"}
@@ -313,8 +319,8 @@ async def test_a_platform_role_change_refreshes_every_audience(temp_db, loop_db_
 async def test_the_agents_own_runs_reach_the_editor_tier(temp_db, loop_db_guard):
     """A scheduled run's chat (``task::``) is what the agent does on its own
     behalf: its live frames reach the editors, managers and admins, never a
-    contributor or a viewer; the shared pool (``agent::``) reaches every
-    member; a demotion refreshes the entry."""
+    contributor or a viewer, and the shared pool's (``agent::``) the same; a
+    demotion refreshes the entry."""
     agent = _agent_with("user-viewer", shared_only=True)
     await asyncio.to_thread(db_users.add_user_agent, "user-viewer2", agent, "viewer", ADMIN)
     await asyncio.to_thread(db_users.add_user_agent, "user-manager", agent, "contributor", ADMIN)
@@ -322,8 +328,7 @@ async def test_the_agents_own_runs_reach_the_editor_tier(temp_db, loop_db_guard)
     assert set(nm.agent_audience(agent)) == {ADMIN, "user-viewer", "user-viewer2", "user-manager"}
     with loop_db_guard.active():
         assert set(nm.chat_status_targets(f"task::{agent}", agent)) == {ADMIN, "user-viewer"}
-        assert set(nm.chat_status_targets(f"agent::{agent}", agent)) == {
-            ADMIN, "user-viewer", "user-viewer2", "user-manager"}
+        assert set(nm.chat_status_targets(f"agent::{agent}", agent)) == {ADMIN, "user-viewer"}
         assert nm.agent_audience(agent, floor="contributor") == [
             s for s in nm.agent_audience(agent) if s != "user-viewer2"]
     await nm._on_offboard(OffboardEvent(
@@ -350,9 +355,14 @@ def two_modes(monkeypatch):
     nm.reset_audience_cache()
     monkeypatch.setattr(nm.notification_store, "get_agent_members", lambda agent: list(_MEMBERS))
     monkeypatch.setattr(visibility, "is_shared_only", lambda agent: agent == "pool")
-    conns = {sub: SimpleNamespace(queue=asyncio.Queue(), focus=None, live_queue=None)
+    # The audience decides here, not the person's place: every agent.
+    conns = {sub: SimpleNamespace(queue=asyncio.Queue(), focus=None, live_queue=None,
+                                  agents=frozenset(), every_agent=True)
              for sub, _ in _MEMBERS}
-    monkeypatch.setattr(nm, "_user_connections", {s: [c] for s, c in conns.items()})
+    _user_connections = {s: [c] for s, c in conns.items()}
+    monkeypatch.setattr(connections, "_user_connections", _user_connections)
+    monkeypatch.setattr(chat_broadcasts, "_user_connections", _user_connections)
+    monkeypatch.setattr(file_updates, "_user_connections", _user_connections)
     return conns
 
 
@@ -366,17 +376,16 @@ def _told(conns, frame_type: str) -> set[str]:
 
 
 _EDITOR_TIER = {"u-ed", "u-adm"}
-_EVERYONE = {"u-view", "u-contrib", "u-ed", "u-adm"}
 
 
-@pytest.mark.parametrize("agent,expected", [("collab", _EDITOR_TIER), ("pool", _EVERYONE)])
+@pytest.mark.parametrize("agent,expected", [("collab", _EDITOR_TIER), ("pool", _EDITOR_TIER)])
 async def test_every_frame_class_of_an_agent_owned_chat_follows_the_rule(two_modes, agent,
                                                                          expected):
     """A delegated worker's chat (an ``agent::`` owner on a collaborative
     agent) is the agent's own work: its status, title, read marker, engine
-    switch and move frames reach the editor tier only. A Shared-only pool
-    chat's reach every member. Read from a worker thread (the cache fills
-    there; on the loop a cold read answers nobody)."""
+    switch and move frames reach the editor tier only, and a Shared-only
+    pool's the same. Read from a worker thread (the cache fills there; on the
+    loop a cold read answers nobody)."""
     from ws import wire_events as wire
     conns, owner = two_modes, f"agent::{agent}"
     await asyncio.to_thread(nm.agent_audience, agent)
@@ -394,7 +403,7 @@ async def test_every_frame_class_of_an_agent_owned_chat_follows_the_rule(two_mod
         assert _told(conns, frame_type) == expected, frame_type
 
 
-@pytest.mark.parametrize("agent,expected", [("collab", _EDITOR_TIER), ("pool", _EVERYONE)])
+@pytest.mark.parametrize("agent,expected", [("collab", _EDITOR_TIER), ("pool", _EDITOR_TIER)])
 async def test_the_queue_frames_of_an_agent_owned_chat_follow_the_rule(two_modes, monkeypatch,
                                                                        agent, expected):
     """The input queue's ``queued``, ``queue_snapshot`` and ``steered`` frames
@@ -404,7 +413,8 @@ async def test_the_queue_frames_of_an_agent_owned_chat_follow_the_rule(two_modes
     from ws import wire_events as wire
     await asyncio.to_thread(nm.agent_audience, agent)
     pushed: list[tuple[str, str]] = []
-    monkeypatch.setattr(nm, "push_live", lambda sub, frame: pushed.append((sub, frame["type"])) or 1)
+    monkeypatch.setattr(nm, "push_live",
+                        lambda sub, frame, **_kw: pushed.append((sub, frame["type"])) or 1)
     q = input_queue.get(f"q-{agent}")
     q.owner_sub, q.agent = f"agent::{agent}", agent
     for frame_type in (wire.QUEUED, wire.QUEUE_SNAPSHOT, wire.STEERED):

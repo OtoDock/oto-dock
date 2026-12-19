@@ -54,6 +54,9 @@ interface AlertDialogProps {
   confirmLabel?: string
   cancelLabel?: string
   tone?: DialogTone
+  /** Open on Cancel whatever the tone: a key the person meant for what lies
+   *  under the dialog (an app's page that asked) answers no. */
+  focusCancel?: boolean
   /** The one-button form: an OK for a text that must be read. */
   hideCancel?: boolean
   busy?: boolean
@@ -73,7 +76,7 @@ interface AlertDialogProps {
  * condition); the promise form is `useDialogs()`.
  */
 export default function AlertDialog({
-  open = true, title, children, confirmLabel = 'OK', cancelLabel = 'Cancel', tone = 'default',
+  open = true, title, children, confirmLabel = 'OK', cancelLabel = 'Cancel', tone = 'default', focusCancel = false,
   hideCancel = false, busy = false, busyLabel, error, confirmDisabled = false, onConfirm, onCancel,
   ...rest
 }: AlertDialogProps) {
@@ -81,7 +84,7 @@ export default function AlertDialog({
   const cancelRef = useRef<HTMLButtonElement>(null)
   const confirmRef = useRef<HTMLButtonElement>(null)
   const clicks = useDeliberateClicks(open)
-  useDeferredFocus(open, FOCUS_CANCEL[tone] && !hideCancel ? cancelRef : confirmRef)
+  useDeferredFocus(open, (FOCUS_CANCEL[tone] || focusCancel) && !hideCancel ? cancelRef : confirmRef)
 
   return (
     <Dialog
@@ -127,13 +130,15 @@ interface PromptDialogProps {
   placeholder?: string
   confirmLabel?: string
   validate?: (value: string) => string | null
+  secret?: boolean
+  note?: string
   onSubmit: (value: string) => void
   onCancel: () => void
 }
 
 /** A name or a short text asked of the person (`useDialogs().prompt`). */
 export function PromptDialog({
-  title, label, defaultValue = '', placeholder, confirmLabel = 'OK', validate, onSubmit, onCancel,
+  title, label, defaultValue = '', placeholder, confirmLabel = 'OK', validate, secret = false, note, onSubmit, onCancel,
 }: PromptDialogProps) {
   const id = useId()
   const [value, setValue] = useState(defaultValue)
@@ -164,14 +169,20 @@ export function PromptDialog({
           id={`${id}-field`}
           value={value}
           placeholder={placeholder}
-          invalid={touched && !!refusal}
-          aria-describedby={touched && refusal ? `${id}-error` : undefined}
+          type={secret ? 'password' : undefined}
+          // Not the install's sign-in: a password store offers none of its own.
+          autoComplete={secret ? 'new-password' : undefined}
+          autoCapitalize={secret ? 'off' : undefined}
+          autoCorrect={secret ? 'off' : undefined}
+          spellCheck={secret ? false : undefined}
+          invalid={(touched && !!refusal) || !!note}
+          aria-describedby={(touched && refusal) || note ? `${id}-error` : undefined}
           onChange={(e) => setValue(e.target.value)}
           // The Enter that ends an input method's composition is the method's.
           onKeyDown={(e) => { if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault() }}
         />
         <p id={`${id}-error`} role="alert" className="mt-1 min-h-[1rem] text-xs text-status-danger-fg">
-          {touched ? refusal : null}
+          {touched && refusal ? refusal : note ?? null}
         </p>
         <div className="mt-3 flex justify-end gap-2">
           <Button onClick={(e) => { if (clicks.deliberate(e)) onCancel() }}>Cancel</Button>

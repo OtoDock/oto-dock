@@ -619,7 +619,7 @@ class TestAdminOverview:
 class TestTaskRunsCost:
     def test_update_run_with_cost(self, temp_db):
         task_store.create_run("run-1", "task-1", "agent-a", "manual", None, "test prompt", "one-time")
-        task_store.update_run("run-1", status="completed", cost_usd=1.234)
+        task_store.update_run("run-1", cost_usd=1.234)
         run = task_store.get_run("run-1")
         assert run is not None
         assert abs(run["cost_usd"] - 1.234) < 0.001

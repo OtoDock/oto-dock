@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
+from formats.xlsx.formulas import is_dde_link
 from formats.xlsx.refs import (
     MAX_COL,
     MAX_ROW,
@@ -328,7 +329,9 @@ class _Rewriter:
             new = rewrite_refs(text, lambda r: self.fn(r, own), bare=bare, other=self.other)
             self.cache[key] = new
         if new is None:
-            self.report.unparsed.append(where)
+            # A DDE link names another program's data, nothing here to shift.
+            if not is_dde_link(text):
+                self.report.unparsed.append(where)
             return None
         if new is text or new == text:
             return None

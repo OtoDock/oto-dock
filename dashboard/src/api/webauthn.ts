@@ -6,7 +6,7 @@
 // it natively but isn't available on all supported browsers yet.
 
 import type { User } from './auth'
-import { apiFetch } from './auth'
+import { apiFetch, signInError } from './auth'
 
 export interface PasskeyInfo {
   credential_id: string
@@ -51,7 +51,7 @@ interface PasskeyVerified {
 async function jsonOrThrow(res: Response, fallback: string) {
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || fallback)
+    throw signInError(detail, fallback)
   }
   return res.json()
 }
@@ -201,7 +201,7 @@ export async function nativePasskeyLogin(handoff: string): Promise<string> {
   return data.native_token
 }
 
-/** The confirm with the signed-in user's own passkey (SHARING.md): the
+/** The confirm with the signed-in user's own passkey: the
  * stand-in for the password on accounts without one. Returns the one-shot
  * token the confirming route consumes. */
 export async function passkeyConfirm(): Promise<string> {

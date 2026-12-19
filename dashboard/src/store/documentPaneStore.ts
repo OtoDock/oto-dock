@@ -3,7 +3,7 @@ import { createJSONStorage, persist } from 'zustand/middleware'
 import { isRecord } from '../lib/json/guards'
 
 /**
- * The document pane's state per chat (FEATURES.md "Document pane"): which
+ * The document pane's state per chat: which
  * documents are open, the one on show, Live or a version of it, and whether
  * the pane is shown, minimized or closed. Persisted per browser so a reload
  * shows the pane as it was left; it holds ids only, never a token or a URL.
@@ -236,6 +236,15 @@ export function registerPaneSave(chatId: string, save: PaneSave): () => void {
  * mounted, nothing unsaved). */
 export function saveDocumentPane(chatId: string, timeoutMs?: number): Promise<boolean> {
   return paneSaves.get(chatId)?.(timeoutMs) ?? Promise.resolve(true)
+}
+
+/** Save every open document's unsaved edits, each within its own wait: a
+ * sign-out on this device asks it first, so the documents land in their
+ * files before the sign-in ends (a save that does not land is kept by the
+ * server). True when every one confirmed. */
+export async function saveAllDocumentPanes(): Promise<boolean> {
+  const answers = await Promise.all([...paneSaves.values()].map((save) => save().catch(() => false)))
+  return answers.every(Boolean)
 }
 
 export function paneChat(chatId: string | null | undefined): PaneChat {

@@ -308,7 +308,7 @@ class TestRewriteMcpToml:
         from services.mcp import mcp_manifest_store
 
         plat = str(app_config.MCPS_DIR.resolve())
-        manifest = SimpleNamespace(name="google-workspace", server_name="", category="community",
+        manifest = SimpleNamespace(name="google-workspace", server_name="", category="community", tool_arg_paths=[],
                                    mcp_dir=app_config.MCPS_DIR / "community" / "workspace-mcp")
         monkeypatch.setattr(mcp_manifest_store, "_manifests", {"google-workspace": manifest})
         toml = (
@@ -336,6 +336,144 @@ class TestRewriteMcpToml:
         assert f"127.0.0.1:{SAT_PORT}/mcp/github-mcp/mcp" in result
         assert "[mcp_servers.github-mcp.http_headers]" in result
         assert '"Authorization" = "Bearer ghp_secret"' in result
+
+    def _declaring_tool(self):
+        from types import SimpleNamespace
+
+        decls = [SimpleNamespace(tool="display_images", json_path="images[*].source", mode="read", optional=False,
+                                 web_address=True, relative_anchor=""),
+                 SimpleNamespace(tool="send_file", json_path="path", mode="read", optional=True, web_address=False,
+                                 relative_anchor="workspace")]
+        return SimpleNamespace(name="display-mcp", tool_arg_paths=decls)
+
+    def _toml(self):
+        import config as app_config
+
+        plat = str(app_config.MCPS_DIR.resolve())
+        return (
+            '[mcp_servers.display-mcp]\n'
+            f'command = "{plat}/custom/display-mcp/venv/bin/python"\n'
+            f'args = ["{plat}/custom/display-mcp/display_server.py"]\n'
+            'env = { "AGENT_NAME" = "a" }\n'
+        )
+
+    def _rewritten(self, manifest, toml=None, **kw):
+        import tomllib
+
+        from core.remote.remote_execution import _rewrite_mcp_toml_for_remote
+
+        with patch(
+            "core.remote.remote_mcp_rewrite._resolve_satellite_mcp_path_info",
+            return_value=("core", "display-mcp", "/x/custom/display-mcp", manifest),
+        ):
+            text = _rewrite_mcp_toml_for_remote(toml or self._toml(), SAT_PORT, **kw)
+        return text, tomllib.loads(text)["mcp_servers"]["display-mcp"].get("env", {})
+
+    def test_toml_rewrite_gives_a_tool_its_path_declarations(self):
+        """A Codex tool on a computer gets the declarations the JSON twin
+        gives a Claude one, so the computer translates a workspace path before
+        the tool reads it (a picture shown by ``/users/<u>/workspace/...``)."""
+        import json
+
+        _, env = self._rewritten(self._declaring_tool(), session_id="s1", proxy_api_key="jwt")
+        assert json.loads(env["OTO_TOOL_ARG_PATHS"]) == [
+            {"tool": "display_images", "json_path": "images[*].source", "mode": "read", "optional": False,
+             "web_address": True},
+            {"tool": "send_file", "json_path": "path", "mode": "read", "optional": True,
+             "relative_anchor": "workspace"},
+        ]
+        assert env["AGENT_NAME"] == "a" and env["PROXY_API_KEY"] == "jwt"
+
+    def test_json_rewrite_gives_a_tool_its_path_declarations(self):
+        import json
+
+        from core.remote.remote_execution import _rewrite_mcp_json_for_remote
+
+        config = {"mcpServers": {"display-mcp": {"command": "venv/bin/python", "args": ["display_server.py"],
+                                                 "env": {"AGENT_NAME": "a"}}}}
+        with patch(
+            "core.remote.remote_mcp_rewrite._resolve_satellite_mcp_path_info",
+            return_value=("core", "display-mcp", "/x/custom/display-mcp", self._declaring_tool()),
+        ):
+            out = _rewrite_mcp_json_for_remote(config, SAT_PORT, session_id="s1")
+        env = (out.get("mcpServers") or out)["display-mcp"]["env"]
+        assert [(d["tool"], d.get("web_address", False), d.get("relative_anchor", ""))
+                for d in json.loads(env["OTO_TOOL_ARG_PATHS"])] == [
+            ("display_images", True, ""), ("send_file", False, "workspace")]
+
+    def test_toml_rewrite_adds_no_declarations_a_tool_lacks(self):
+        from types import SimpleNamespace
+
+        manifest = SimpleNamespace(name="display-mcp", tool_arg_paths=[])
+        text, env = self._rewritten(manifest, session_id="s1", proxy_api_key="jwt")
+        assert "OTO_TOOL_ARG_PATHS" not in text
+
+    def test_a_tool_with_no_manifest_gets_declarations_nothing_can_read(self):
+        """Both rewrites: its declarations are unknown, so the computer's
+        interceptor ends its start instead of running it unjudged."""
+        import json
+
+        from core.remote.remote_execution import _rewrite_mcp_json_for_remote
+
+        _, env = self._rewritten(None, session_id="s1", proxy_api_key="jwt")
+        assert json.loads(env["OTO_TOOL_ARG_PATHS"]) is None
+        with patch(
+            "core.remote.remote_mcp_rewrite._resolve_satellite_mcp_path_info",
+            return_value=("", "display-mcp", "", None),
+        ):
+            out = _rewrite_mcp_json_for_remote(
+                {"mcpServers": {"display-mcp": {"command": "python", "args": []}}}, SAT_PORT)
+        assert json.loads(out["mcpServers"]["display-mcp"]["env"]["OTO_TOOL_ARG_PATHS"]) is None
+
+    def test_toml_rewrite_adds_declarations_without_callbacks_too(self):
+        _, env = self._rewritten(self._declaring_tool(), session_id="s1", proxy_api_key="")
+        assert "send_file" in env["OTO_TOOL_ARG_PATHS"] and "PROXY_API_KEY" not in env
+
+    def test_a_section_with_no_env_line_gets_one_with_its_declarations(self):
+        """The computer wraps a section by what its env carries."""
+        import tomllib
+
+        from core.remote.remote_execution import _rewrite_mcp_toml_for_remote
+
+        bare = self._toml().replace('env = { "AGENT_NAME" = "a" }\n', "")
+        other = '[mcp_servers.other]\nurl = "https://example.com/mcp"\n[features]\nx = true\n'
+        for toml in (bare, bare + other, other + bare, bare.rstrip("\n"), bare + "tool_timeout_sec = 60\n" + other,
+                     '[mcp_servers.display-mcp]\ncommand = "python"'):
+            text, env = self._rewritten(self._declaring_tool(), toml, session_id="s1", proxy_api_key="jwt")
+            assert "send_file" in env["OTO_TOOL_ARG_PATHS"] and env["PROXY_API_KEY"] == "jwt", toml
+            assert text.count("OTO_TOOL_ARG_PATHS") == 1
+            assert "env" not in tomllib.loads(text)["mcp_servers"].get("other", {})
+        _, env = self._rewritten(None, bare, session_id="s1")
+        assert env["OTO_TOOL_ARG_PATHS"] == "null"
+        with patch(
+            "core.remote.remote_mcp_rewrite._resolve_satellite_mcp_path_info",
+            return_value=("core", "display-mcp", "/x", type("M", (), {"tool_arg_paths": []})()),
+        ):
+            assert "env =" not in _rewrite_mcp_toml_for_remote(bare, SAT_PORT, session_id="s1", proxy_api_key="jwt")
+        first = '[mcp_servers.display-mcp]\nenv = { "A" = "1" }\ncommand = "python"\n'
+        text, env = self._rewritten(self._declaring_tool(), first + other, session_id="s1", proxy_api_key="jwt")
+        assert env["A"] == "1" and text.count("env = ") == 1
+        before = '[mcp_servers.first]\ncommand = "x"\nenv = { "A" = "1" }\n'
+        after = '[profile]\nenv = { "Z" = "1" }\n'
+        for toml in (before + bare, bare + after):
+            _, env = self._rewritten(self._declaring_tool(), toml, session_id="s1", proxy_api_key="jwt")
+            assert "send_file" in env["OTO_TOOL_ARG_PATHS"], toml
+
+    def test_toml_rewrite_adds_declarations_once(self):
+        toml = self._toml().replace('{ "AGENT_NAME" = "a" }', '{ "AGENT_NAME" = "a", "OTO_TOOL_ARG_PATHS" = "[]" }')
+        text, env = self._rewritten(self._declaring_tool(), toml, session_id="s1", proxy_api_key="jwt")
+        assert text.count("OTO_TOOL_ARG_PATHS") == 1 and "send_file" in env["OTO_TOOL_ARG_PATHS"]
+        assert env["AGENT_NAME"] == "a" and env["PROXY_API_KEY"] == "jwt"
+
+    def test_the_manifests_declarations_win_wherever_the_table_names_the_key(self):
+        pair = '"OTO_TOOL_ARG_PATHS" = "[{\\"tool\\": \\"x, y\\"}]"'
+        for table in (f"{{ {pair} }}", f'{{ {pair}, "AGENT_NAME" = "a" }}', f'{{ "AGENT_NAME" = "a", {pair} }}',
+                      f'{{ "A" = "1", {pair}, "B" = "2" }}'):
+            toml = self._toml().replace('{ "AGENT_NAME" = "a" }', table)
+            text, env = self._rewritten(self._declaring_tool(), toml, session_id="s1", proxy_api_key="jwt")
+            assert text.count("OTO_TOOL_ARG_PATHS") == 1 and "send_file" in env["OTO_TOOL_ARG_PATHS"], table
+            assert {k for k in env if k in ("AGENT_NAME", "A", "B")} == {
+                k for k in ("AGENT_NAME", "A", "B") if f'"{k}"' in table}
 
     def test_toml_rewrite_injects_proxy_callback_env(self):
         """Codex does NOT propagate the daemon env to MCP subprocesses, so each
@@ -512,7 +650,7 @@ class TestRewriteStdioPaths:
 
 
 # The venv translation is the host OS table's (``core/host_os.translate_venv``,
-# tested in tests/core/test_host_os.py — core-seams phase 10).
+# tested in tests/core/test_host_os.py).
 
 
 class TestRewriteEnv:

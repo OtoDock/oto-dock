@@ -29,8 +29,7 @@ class _Terminal:
 
     def __init__(self, chat_id, session_id, *, user_sub=OWNER):
         self.chat_id, self.session_id, self.user_sub = chat_id, session_id, user_sub
-        self.username, self.agent_name, self.target = "admin", "agent", "local"
-        self.is_remote = False
+        self.username, self.agent_name, self.target = "admin", "agent", "m-stand-in"
         self.alive, self.turn_open, self.has_viewer = True, False, False
         self.created_at = 0.0
         self.closed: list[str] = []
@@ -233,7 +232,7 @@ def _model_change(temp_db, monkeypatch, *, live):
 
     async def _acquire(sid, kind, **kw):
         seen["acquired"].append([sid, kind, kw])
-        return True
+        return concurrency.Admission(True)
 
     monkeypatch.setattr(layer, "close_session", _close)
     monkeypatch.setattr(concurrency, "acquire", _acquire)

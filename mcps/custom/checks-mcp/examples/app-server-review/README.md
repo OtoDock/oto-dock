@@ -23,8 +23,9 @@ role, is this body checked enough.
 A manager of the agent adds it in one of three ways.
 
 - Copy `check.json` into the agent's folder as
-  `config/checks/app-server-review/check.json`. Copied as a file it is
-  mandatory, since its document says so.
+  `config/checks/app-server-review/check.json`, from the dashboard's file
+  editor. Copied as a file it is mandatory, since its document says so. An
+  agent's own session cannot write that folder.
 - Open the agent's Checks page and press New check. Name it
   `app-server-review`, tick Mandatory and write
   `**/apps/*/server/**, **/user-apps/*/server/**` under "Wrote where". Set

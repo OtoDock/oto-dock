@@ -1,0 +1,307 @@
+{
+ "host chat note": [
+  {
+   "by": "",
+   "kind": "note",
+   "person": "user-admin",
+   "prompt": "[Meeting \"Plan the launch\" (mtg-leave) ended <time> UTC after 4 turns, with Head, Alpha, Beta, Gamma. Summary: Closing. The person sees the whole meeting in this chat; you have only this note.]",
+   "role": "admin"
+  }
+ ],
+ "meeting row": {
+  "active": [
+   "head",
+   "beta"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "timeline": [
+  [
+   "system",
+   "meeting_started",
+   {
+    "max_turns": 30,
+    "meeting_id": "mtg-leave",
+    "moderator": "head",
+    "participants": [],
+    "topic": "Plan the launch"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-leave"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Alpha and Beta, anything left?"
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "alpha",
+     "beta"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "send",
+   "beta"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-leave"
+   }
+  ],
+  [
+   "text",
+   "alpha",
+   "Nothing more from me."
+  ],
+  [
+   "tool_use",
+   "alpha",
+   "mcp__meetings-mcp__leave_meeting"
+  ],
+  [
+   "tool_input",
+   "alpha",
+   "mcp__meetings-mcp__leave_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "alpha",
+   "mcp__meetings-mcp__leave_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "beta",
+    "agent_color": "#22aa44",
+    "agent_display_name": "Beta",
+    "meeting_id": "mtg-leave"
+   }
+  ],
+  [
+   "text",
+   "beta",
+   "Gamma should check the venue."
+  ],
+  [
+   "tool_use",
+   "beta",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "beta",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "gamma",
+     "alpha",
+     "head"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "beta",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "beta",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_agent_left",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha"
+   }
+  ],
+  [
+   "close",
+   "alpha"
+  ],
+  [
+   "system",
+   "meeting_agent_left",
+   {
+    "agent": "gamma",
+    "agent_color": "#7744aa",
+    "agent_display_name": "Gamma"
+   }
+  ],
+  [
+   "close",
+   "gamma"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-leave"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Closing."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_concluded",
+   {
+    "cost_usd": 0.0,
+    "meeting_id": "mtg-leave",
+    "total_turns": 4
+   }
+  ],
+  [
+   "producer_done"
+  ]
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Alpha and Beta, anything left?",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   2,
+   "alpha",
+   "assistant",
+   "Nothing more from me.",
+   [
+    {
+     "name": "mcp__meetings-mcp__leave_meeting"
+    }
+   ],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   3,
+   "beta",
+   "assistant",
+   "Gamma should check the venue.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-beta",
+   0.0
+  ],
+  [
+   4,
+   "head",
+   "assistant",
+   "Closing.",
+   [
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ]
+ ]
+}

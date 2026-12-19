@@ -111,4 +111,4 @@ environment instead.
 The `android` job builds the web bundle, syncs it into `dashboard/android`
 and runs `./gradlew assembleDebug` and `testDebugUnitTest` (JDK 21). It has no
 `google-services.json` and no signing values, as a contributor's clone
-builds it. It is not a required check.
+builds it. It is a required check.

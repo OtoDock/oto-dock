@@ -114,7 +114,7 @@ class AsteriskFreePBXAdapter(PhoneServerAdapter):
         if got != token:
             return BootstrapResult(
                 status="failed",
-                detail=f"AMI DB round-trip mismatch (wrote {token!r}, read {got!r}).",
+                detail=f"The AMI database check failed: it wrote {token!r} and read back {got!r}.",
             )
         return BootstrapResult(
             status="verified",
@@ -141,8 +141,8 @@ class AsteriskFreePBXAdapter(PhoneServerAdapter):
         number = self._route_number(route)
         if not number:
             raise PhoneAdapterError(
-                "An inbound FreePBX route needs a DID/number — it is the AstDB "
-                "key the bridge looks up.",
+                "An inbound FreePBX route needs a DID, its number. The bridge "
+                "looks it up in AstDB.",
                 status_code=400,
             )
         audiosocket_uuid = route.get("audiosocket_uuid") or ""
@@ -158,11 +158,11 @@ class AsteriskFreePBXAdapter(PhoneServerAdapter):
             audiosocket_uuid=audiosocket_uuid,
             did=number,
             instructions=(
-                f"{number} is mapped to this AI agent. One-time routing on "
-                f"FreePBX so calls reach the bridge: create a Custom Destination "
-                f"targeting 'oto-audiosocket-bridge,{number},1', then send {number} "
-                f"to it — via its Inbound Route (an external phone number / DID) "
-                f"or a Misc Application (an internal extension) → Apply Config."
+                f"{number} is mapped to this AI agent. Route it once on FreePBX "
+                "so calls reach the bridge. Create a Custom Destination aimed at "
+                f"'oto-audiosocket-bridge,{number},1', then send {number} to it. "
+                "Use its Inbound Route for an outside number or DID, or a Misc "
+                "Application for an inside extension. Then press Apply Config."
             ),
         )
 
@@ -170,9 +170,9 @@ class AsteriskFreePBXAdapter(PhoneServerAdapter):
         return RouteHandle(
             adapter_data={"mode": "ami"},
             instructions=(
-                "Outbound calls are placed by the phone server via AMI Originate "
+                "The phone server places outbound calls with AMI Originate, "
                 "using this server's AMI credentials and the route's dialplan "
-                "context — no inbound provisioning needed."
+                "context. This route needs no inbound setup."
             ),
         )
 

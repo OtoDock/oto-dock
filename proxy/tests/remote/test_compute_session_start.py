@@ -14,8 +14,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -28,6 +30,7 @@ from core.remote import tunnel_state
 from core.remote.remote_execution import RemoteExecutionLayer
 from core.sandbox import sandbox_render as render
 from core.session.session_manager import get_layer_by_path
+from tests.execution.test_sandbox import held_files
 
 COMPUTE = placement.PlacementCapabilities(kind=placement.KIND_COMPUTE, machine_id="c-1",
                                           label="Compute one", satellite_version="0.5.173")
@@ -207,14 +210,16 @@ class _Cm:
         self.queues: dict[str, asyncio.Queue] = {}
         self.links = satellite_link.MachineLinks(None)
 
+    own_copy = False
+
+    def owns_copy(self, machine_id):
+        return self.own_copy
+
     def exit_state(self, machine_id):
         return 0, False
 
     def exit_report(self, machine_id):
         return {}
-
-    def satellite_takes_start_context(self, mid):
-        return True
 
     def is_connected(self, mid):
         return mid == "c-1"
@@ -243,6 +248,9 @@ class _Cm:
 
     def remove_session_queue(self, mid, sid):
         self.queues.pop(sid, None)
+
+    def session_queue(self, mid, sid):
+        return self.queues.get(sid)
 
     def debit_reported_session(self, mid):
         pass
@@ -297,6 +305,24 @@ async def test_the_compute_payload_carries_the_plan_and_none_of_the_files(layer,
                    "system_prompt", "multi_value_envs", "disallowed_tools"):
         assert absent not in payload, absent
     assert plan.credential_file_delivered is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_copy, sign_in, waits", ((False, True, False), (True, True, True), (True, False, False)),
+                         ids=("beside", "own-copy", "own-copy-no-sign-in"))
+async def test_a_compute_machine_on_its_own_copy_waits_out_a_401_for_the_pushed_sign_in(
+        layer, tmp_path, own_copy, sign_in, waits):
+    """A rotation reaches a machine with its own copy of the folders by a push
+    over its link: its Claude Code start waits out a 401 for it, as a paired
+    computer's does. One beside the platform reads the rotation written in the
+    folder at once, and a start with no sign-in to push (an API key's) waits
+    for none."""
+    layer._cm.own_copy = own_copy
+    spawn = _plan(tmp_path, credential_file=sign_in)
+    config = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir)
+    with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+        plan = await layer._build_start_payload("s-1", config, "claude-code-cli", spawn=spawn)
+    assert plan.payload["env"].get("CLAUDE_CODE_OAUTH_401_WAIT_MS") == ("20000" if waits else None)
 
 
 @pytest.mark.asyncio
@@ -363,6 +389,7 @@ async def test_the_compute_start_sends_the_plan_syncs_nothing_and_binds_the_loca
     targets: list = []
     from services.engines import subscription_pool, token_fanout
     monkeypatch.setattr(token_fanout, "register_session_target", lambda sid, t: targets.append((sid, t)))
+    monkeypatch.setattr(token_fanout, "renews", lambda sub_id: True)     # a login's file
 
     def _bound(*_a, **_k):
         f: Future = Future()
@@ -424,6 +451,118 @@ async def test_a_start_the_machine_fails_records_no_place_and_holds_no_session(l
         await layer._start_session_impl("s-1", config, [])
     assert layer._cm.sent[-1]["type"] == "start_session"
     assert recorded == [] and "s-1" not in layer._sessions and "s-1" not in layer._cm.queues
+
+
+@pytest.mark.asyncio
+async def test_a_chats_start_on_a_list_that_changed_since_its_build_is_refused(layer, tmp_path, monkeypatch):
+    """A chat's session whose build read an account row before that row's
+    GitHub reach changed never runs a turn on the old list: when the change
+    landed first, its start is refused before it registers or sends
+    anything; when it lands while the machine starts the session, the start
+    is refused before its record is kept, and the machine's process goes,
+    a terminal's too. A task's run that started is left to its end, its
+    terminal too."""
+    import time
+
+    from core.session import interactive_session as isess, session_state
+    spawn = _plan(tmp_path)
+    config = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, chat_id="chat-1")
+    monkeypatch.setattr("storage.remote_store.set_chat_compute_machine", lambda c, m: None)
+    monkeypatch.setattr("services.remote.machine_tools.ask", lambda _machine_id: None)
+
+    async def _prepared(_sid, _cfg):
+        return spawn
+    monkeypatch.setattr(get_layer_by_path("claude-code-cli"), "prepare_spawn", _prepared)
+
+    async def _gateway(*_a, **_k):
+        pass
+    monkeypatch.setattr(layer, "_provision_gateway", _gateway)
+    row = ("personal-assistant", "github-mcp", "sub-alice", "work", True)
+    try:
+        session_state.note_built_agent_accounts("s-stale-1", row[0], (), read_at=time.monotonic(), reads=(row,))
+        session_state.note_reach_changed(*row[:4], personal=True)
+        with patch("storage.remote_store.get_remote_machine", return_value=_machine()), \
+                pytest.raises(session_state.StaleBuild):
+            await layer._start_session_impl("s-stale-1", config, [])
+        assert layer._cm.sent == [] and session_state.get_session_security("s-stale-1") is None
+        assert "s-stale-1" not in layer._sessions
+
+        async def _changes_meanwhile(mid, msg, timeout=60.0):
+            layer._cm.sent.append(msg)
+            if msg["type"] == "start_session":
+                session_state.note_reach_changed(*row[:4], personal=True)
+            return {}
+        monkeypatch.setattr(layer._cm, "send_command", _changes_meanwhile)
+        session_state.note_built_agent_accounts("s-stale-2", row[0], (), read_at=time.monotonic(), reads=(row,))
+        with patch("storage.remote_store.get_remote_machine", return_value=_machine()), \
+                pytest.raises(session_state.StaleBuild):
+            await layer._start_session_impl("s-stale-2", config, [])
+        assert any(m["type"] == "start_session" for m in layer._cm.sent)
+        assert "s-stale-2" not in layer._sessions and "s-stale-2" not in layer._cm.queues
+
+        session_state.note_built_agent_accounts("s-stale-3", row[0], (), read_at=time.monotonic(), reads=(row,))
+        session_state.note_reach_changed(*row[:4], personal=True)
+        task = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, chat_id="chat-1", client_type="task")
+        with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+            await layer._start_session_impl("s-stale-3", task, [])
+        assert "s-stale-3" in layer._sessions
+
+        # A terminal: the change lands after the registration, while the
+        # machine opens the terminal, and the terminal's record is never kept.
+        from core import concurrency
+        from core.remote import remote_pty, satellite_connection
+        from tests._terminal import StandInPty
+        opened: list[StandInPty] = []
+
+        async def _opens(**kw):
+            session_state.note_reach_changed(*row[:4], personal=True)
+            opened.append(StandInPty(rows=kw["rows"], cols=kw["cols"], on_output=kw["on_output"],
+                                     on_exit=kw["on_exit"], scrollback_limit=kw["scrollback_limit"]))
+            return opened[-1]
+
+        async def _no_row(_chat_id):
+            return {}
+        cm = layer._cm
+        cm.satellite_os = lambda _mid: "linux"
+        cm.is_pty_in_grace = lambda _mid: False
+        cm.is_compute = lambda _mid: False
+        cm.compute_machine_ids = frozenset
+        cm.machine_memory_report = lambda _mid, compute=False: None
+        monkeypatch.setattr(remote_pty, "spawn_remote_pty", _opens)
+        monkeypatch.setattr(satellite_connection, "get_connection_manager", lambda: cm)
+        monkeypatch.setattr(isess, "_load_chat_row", _no_row)
+        released: list[str] = []
+        release = concurrency.release_chat_slot
+
+        def _released(sid):
+            released.append(sid)
+            release(sid)
+        monkeypatch.setattr(concurrency, "release_chat_slot", _released)
+        concurrency.init()
+        isess._lock = None
+        session_state.note_built_agent_accounts("s-stale-4", row[0], (), read_at=time.monotonic(), reads=(row,))
+        terminal = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, chat_id="chat-1", interactive=True)
+        with patch("storage.remote_store.get_remote_machine", return_value=_machine()), \
+                pytest.raises(session_state.StaleBuild):
+            await layer._start_session_impl("s-stale-4", terminal, [])
+        assert len(opened) == 1 and opened[0].closed and "s-stale-4" not in isess._sessions
+        assert released == ["s-stale-4"] and "s-stale-4" not in concurrency._sessions
+
+        # A task's fresh terminal is running work: the same change while the
+        # machine opens it leaves it to run on the list it was built with.
+        session_state.note_built_agent_accounts("s-stale-5", row[0], (), read_at=time.monotonic(), reads=(row,))
+        run = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, chat_id="chat-1", interactive=True,
+                      client_type="task")
+        with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+            await layer._start_session_impl("s-stale-5", run, [])
+        assert len(opened) == 2 and not opened[1].closed and "s-stale-5" in isess._sessions
+    finally:
+        if "s-stale-5" in isess._sessions:
+            await isess._sessions["s-stale-5"].close(reason="test-teardown")
+        isess._sessions.pop("s-stale-4", None)
+        for sid in ("s-stale-1", "s-stale-2", "s-stale-3", "s-stale-4", "s-stale-5"):
+            session_state.cleanup_session_permission_state(sid)
+        session_state._reach_changes.pop(row, None)
 
 
 @pytest.mark.asyncio
@@ -772,6 +911,7 @@ async def test_a_machine_with_its_own_copy_gets_the_plan_the_sync_and_the_prepar
     targets: list = []
     from services.engines import subscription_pool, token_fanout
     monkeypatch.setattr(token_fanout, "register_session_target", lambda sid, t: targets.append(t))
+    monkeypatch.setattr(token_fanout, "renews", lambda sub_id: True)     # a login's file
 
     def _bound(*_a, **_k):
         f: Future = Future()
@@ -858,8 +998,6 @@ async def test_after_a_restart_a_chat_takes_back_its_live_session_on_another_hos
     monkeypatch.setattr(dw.task_store, "get_chat", lambda cid: chat)
     monkeypatch.setattr(dw, "layer_for_chat", lambda agent, row, **kw: remote)
     monkeypatch.setattr(dw, "get_execution_layer", lambda *a, **kw: local)
-    monkeypatch.setattr(dw, "grace_layer", lambda sid, fallback: fallback)
-    monkeypatch.setattr(dw, "get_session_mode", lambda sid: "default")
     # A machine holds the chat's session: the warm-up's check for a compute
     # machine finds it held and the chat answers for itself.
     from core.session import session_manager
@@ -869,7 +1007,7 @@ async def test_after_a_restart_a_chat_takes_back_its_live_session_on_another_hos
     async def _mode(cid, mode, path):
         return mode
     monkeypatch.setattr(dw, "coerce_chat_mode", _mode)
-    monkeypatch.setattr("ws.dashboard._rewarm_chat_allowed", lambda *a: True)
+    monkeypatch.setattr("ws.dashboard._rewarm_chat_allowed", lambda *a, **k: True)
 
     async def _slot(*a, **kw):
         return True
@@ -884,7 +1022,8 @@ async def test_after_a_restart_a_chat_takes_back_its_live_session_on_another_hos
         return None
     c._send, c._persist_first_prompt = _send, _persist
     c.user_sub, c.user_agents, c._view_only = "dev-admin", {"personal-assistant"}, False
-    c.chat_id, c.session_id, c.layer = "c1", None, None
+    c.user_role = "admin"
+    c.chat_id, c.session_id, c.layer, c.deferred_for = "c1", None, None, "c1"
     plan = dw._WarmupPlan(agent="personal-assistant", msg={"text": "hi"}, requested_model="",
                           requested_exec_mode="", requested_theme="", warmup_role="manager",
                           effective_exec_path="claude-code-cli", permission_mode="default",
@@ -920,7 +1059,7 @@ async def test_a_compute_sessions_plan_runs_from_its_own_home(roots):
     assert plan.argv[plan.argv.index("--append-system-prompt-file") + 1].startswith(
         "/users/alice/.claude/system-prompt-")
     assert json.loads((home / ".credentials.json").read_text())["claudeAiOauth"]["accessToken"] == "at"
-    assert not (store / ".credentials.json").exists()
+    assert _holds_nothing(store / ".credentials.json")
     assert (home / "settings.json").read_bytes() == (store / "settings.json").read_bytes()
     assert (home / "projects").is_symlink()
     desc = render.SandboxDescription.from_dict(json.loads(json.dumps(plan.sandbox)))
@@ -964,7 +1103,7 @@ async def test_a_codex_compute_session_runs_from_its_own_home(roots):
         assert (home / name).is_file(), name
     for name in ("config.toml", "hooks.json", "auth.json", "models.json",
                  f"{_SID}.config.toml", f"{_SID}.session.json"):
-        assert not (store / name).exists(), name
+        assert _holds_nothing(store / name), name
     assert json.loads((home / "auth.json").read_text())["tokens"]["access_token"] == "at"
     # The hooks name the store's scripts, which stay there.
     assert '"/users/alice/.codex/permission_gate.py' in (home / "hooks.json").read_text()
@@ -1006,25 +1145,51 @@ async def test_a_codex_session_on_an_openai_key_signs_in_from_its_file(roots, in
     assert plan.credential_file is True
 
 
+def _holds_nothing(path: Path) -> bool:
+    """A name a session in a home must not find in its store: absent, or its
+    neutral content (``store_leftovers``), the mask's mount point."""
+    return not path.exists() or path.read_text() == ("{}" if path.name == "hooks.json" else "")
+
+
+_STORE_SIGN_INS = [(".claude", ".credentials.json"), (".co" "dex", "auth.json")]
+
+
 @pytest.mark.asyncio
-async def test_a_store_a_live_session_still_reads_keeps_its_files(roots):
-    """A Codex session that runs from the store itself (started before this
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+async def test_a_store_a_live_session_still_reads_keeps_its_files(roots, engine, sign_in):
+    """A session that runs from the store itself (started before this
     version, alive on a compute machine through the platform's restart) keeps
     the files it reads while a session in a home starts beside it."""
     from services.engines import pool_bindings
     agents, _mcps = roots
-    store = agents / "personal-assistant" / "users" / "alice" / ".co" "dex"
-    (store / "config.toml").write_text("the live session's")
+    store = agents / "personal-assistant" / "users" / "alice" / engine
+    store.mkdir(parents=True, exist_ok=True)
+    (store / sign_in).write_text("the live session's")
     with pool_bindings._session_maps_lock:
         pool_bindings._session_scope_keys["s-old"] = f"c-1:{store}"
     try:
-        config = _config(agents, engine=".co" "dex", session_home=str(store / "own" / _SID))
-        await get_layer_by_path("codex-cli").prepare_spawn(_SID, config)
+        config = _config(agents, engine=engine, session_home=str(store / "own" / _SID))
+        await get_layer_by_path(config.execution_path).prepare_spawn(_SID, config)
     finally:
         with pool_bindings._session_maps_lock:
             pool_bindings._session_scope_keys.pop("s-old", None)
-    assert (store / "config.toml").read_text() == "the live session's"
-    assert (store / "own" / _SID / "config.toml").is_file()
+    assert (store / sign_in).read_text() == "the live session's"
+    assert (store / "own" / _SID).is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+async def test_a_home_start_removes_an_earlier_sign_in_from_its_store(roots, engine, sign_in):
+    """A sign-in a session wrote in the store before homes is an earlier
+    account's file nothing reads: a start in a home removes it, for every
+    engine."""
+    agents, _mcps = roots
+    store = agents / "personal-assistant" / "users" / "alice" / engine
+    store.mkdir(parents=True, exist_ok=True)
+    (store / sign_in).write_text("an earlier version's sign-in")
+    config = _config(agents, engine=engine, session_home=str(store / "own" / _SID))
+    await get_layer_by_path(config.execution_path).prepare_spawn(_SID, config)
+    assert _holds_nothing(store / sign_in)
 
 
 @pytest.mark.asyncio
@@ -1043,7 +1208,7 @@ async def test_a_live_session_in_a_home_keeps_none_of_the_stores_old_files(roots
     finally:
         with pool_bindings._session_maps_lock:
             pool_bindings._session_scope_keys.pop("s-other", None)
-    assert not (store / "config.toml").exists()
+    assert _holds_nothing(store / "config.toml")
 
 
 class _Machines:
@@ -1085,7 +1250,7 @@ async def test_a_paired_computers_session_keeps_nothing_in_the_platforms_store(r
     compute machine beside it, keeps the files."""
     agents, _mcps = roots
     store = await _start_beside(agents, monkeypatch, "pc-1", _Machines(connected={"pc-1"}))
-    assert not (store / "config.toml").exists()
+    assert _holds_nothing(store / "config.toml")
     store = await _start_beside(agents, monkeypatch, "c-1", _Machines(connected={"c-1"}, sharing={"c-1"}))
     assert (store / "config.toml").is_file()
     store = await _start_beside(agents, monkeypatch, "local", _Machines())
@@ -1114,7 +1279,7 @@ async def test_after_a_restart_the_store_waits_for_each_compute_machines_report(
     assert (store / "config.toml").is_file()
     reported.add("compute-beside")
     await layer.prepare_spawn(_SID, _config(agents, engine=".co" "dex", session_home=str(store / "own" / _SID)))
-    assert not (store / "config.toml").exists()
+    assert _holds_nothing(store / "config.toml")
 
 
 @pytest.mark.asyncio
@@ -1139,7 +1304,7 @@ async def test_after_a_restart_a_machine_list_that_cannot_be_read_keeps_the_stor
     # Past the grace nothing is waited for, readable list or not.
     monkeypatch.setattr(pool_bindings, "within_boot_grace", lambda: False)
     await layer.prepare_spawn(_SID, _config(agents, engine=".co" "dex", session_home=str(store / "own" / _SID)))
-    assert not (store / "config.toml").exists()
+    assert _holds_nothing(store / "config.toml")
 
 
 @pytest.mark.asyncio
@@ -1164,26 +1329,208 @@ async def test_a_kept_session_whose_adoption_has_not_bound_yet_still_holds_the_s
     assert (store / "config.toml").read_text() == "the kept session's"
     satellite_link.adoption_ends("compute-beside", "s-kept")
     await layer.prepare_spawn(_SID, _config(agents, engine=".co" "dex", session_home=str(store / "own" / _SID)))
-    assert not (store / "config.toml").exists()
+    assert _holds_nothing(store / "config.toml")
 
 
 @pytest.mark.asyncio
-async def test_a_codex_home_session_with_no_chatgpt_sign_in_drops_only_its_own_file(roots):
-    """A session with no sign-in file (a local model) removes one left in
-    its own home, never another live session's."""
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+async def test_a_start_with_no_sign_in_leaves_none_in_a_home_an_earlier_session_left(roots, engine, sign_in):
+    """A session with no sign-in file (a local model, a key in Claude Code's
+    environment) removes one an earlier run of its id left in its home, never
+    another live session's."""
     agents, _mcps = roots
-    store = agents / "personal-assistant" / "users" / "alice" / ".codex"
+    store = agents / "personal-assistant" / "users" / "alice" / engine
     sibling = store / "own" / _SIBLING
     sibling.mkdir(parents=True)
-    (sibling / "auth.json").write_text('{"tokens": {"access_token": "theirs"}}')
+    (sibling / sign_in).write_text('{"tokens": {"access_token": "theirs"}}')
     mine = store / "own" / _SID
     mine.mkdir(parents=True)
-    (mine / "auth.json").write_text('{"tokens": {"access_token": "stale"}}')
-    config = _config(agents, engine=".codex", session_home=str(mine))
-    plan = await get_layer_by_path("codex-cli").prepare_spawn(_SID, config)
+    (mine / sign_in).write_text('{"tokens": {"access_token": "stale"}}')
+    config = _config(agents, engine=engine, session_home=str(mine))
+    plan = await get_layer_by_path(config.execution_path).prepare_spawn(_SID, config)
     assert plan.credential_file is False
-    assert not (mine / "auth.json").exists()
-    assert json.loads((sibling / "auth.json").read_text())["tokens"]["access_token"] == "theirs"
+    assert not (mine / sign_in).exists()
+    assert json.loads((sibling / sign_in).read_text())["tokens"]["access_token"] == "theirs"
+
+
+def _caller_folder(agents: Path, engine: str) -> Path:
+    folder = agents / "personal-assistant" / "externals" / "phone" / "caller-a" / engine
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _bind_to(session_id: str, folder: Path) -> None:
+    from services.engines import pool_bindings
+    with pool_bindings._session_maps_lock:
+        pool_bindings._session_scope_keys[session_id] = f"local:{folder}"
+
+
+def _release(*session_ids: str) -> None:
+    from services.engines import pool_bindings
+    with pool_bindings._session_maps_lock:
+        for sid in session_ids:
+            pool_bindings._session_scope_keys.pop(sid, None)
+            pool_bindings._session_left_folder.discard(sid)
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_session_that_runs_from_a_folder_of_its_own_leaves_no_sign_in_there(roots, engine, sign_in):
+    """An outside caller's session runs from the caller's folder, which is
+    kept: its close removes the sign-in there, and the folder and its
+    conversation stay."""
+    from core.sandbox import session_config_dir
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    (folder / sign_in).write_text("this call's")
+    (folder / "conversation.jsonl").write_text("kept")
+    _bind_to(_SID, folder)
+    try:
+        session_config_dir.close_session_home(_SID)
+    finally:
+        _release(_SID)
+    assert not (folder / sign_in).exists()
+    assert (folder / "conversation.jsonl").read_text() == "kept"
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_sign_in_another_live_session_reads_stays_at_a_close(roots, engine, sign_in):
+    """Two calls of one caller share the folder: the first close leaves the
+    file to the second, the second removes it, and two closes at once leave
+    none."""
+    import concurrent.futures
+
+    from core.sandbox import session_config_dir
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    (folder / sign_in).write_text("both calls'")
+    _bind_to(_SID, folder)
+    _bind_to(_SIBLING, folder)
+    try:
+        session_config_dir.close_session_home(_SID)
+        assert (folder / sign_in).exists()
+        session_config_dir.close_session_home(_SIBLING)
+        assert not (folder / sign_in).exists()
+    finally:
+        _release(_SID, _SIBLING)
+    (folder / sign_in).write_text("both calls'")
+    _bind_to(_SID, folder)
+    _bind_to(_SIBLING, folder)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            list(pool.map(session_config_dir.close_session_home, (_SID, _SIBLING)))
+    finally:
+        _release(_SID, _SIBLING)
+    assert not (folder / sign_in).exists()
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_sign_in_a_start_just_wrote_stays_at_a_neighbours_close(roots, engine, sign_in):
+    """A second call of the caller started, wrote its sign-in and has not
+    bound yet (its start in flight alone): the first call's close leaves the
+    file."""
+    from core.sandbox import session_config_dir
+    from services.engines import pool_bindings
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    (folder / sign_in).write_text("the new call's")
+    key = f"local:{folder}"
+    _bind_to(_SID, folder)
+    with pool_bindings._session_maps_lock:
+        pool_bindings._starts_in_flight[key] = [("sub-new", time.time())]
+    try:
+        session_config_dir.close_session_home(_SID)
+    finally:
+        _release(_SID)
+        with pool_bindings._session_maps_lock:
+            pool_bindings._starts_in_flight.pop(key, None)
+    assert (folder / sign_in).read_text() == "the new call's"
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_session_bound_again_after_leaving_its_folder_reads_it_again(roots, engine, sign_in):
+    """A close marks its session as gone from the caller's folder. The same
+    id bound again (a call that starts again under its id) reads the folder
+    once more, so a neighbour's close keeps the file."""
+    from core.sandbox import session_config_dir
+    from services.engines import pool_bindings
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    key = f"local:{folder}"
+    try:
+        with patch.object(pool_bindings, "_queue_write"):
+            pool_bindings.bind_session(_SID, "sub-a", layer="claude-code-cli", user_sub="", scope_key=key)
+            pool_bindings.leave_folder(_SID)
+            pool_bindings.bind_session(_SID, "sub-a", layer="claude-code-cli", user_sub="", scope_key=key)
+        (folder / sign_in).write_text("the call's again")
+        _bind_to(_SIBLING, folder)
+        session_config_dir.close_session_home(_SIBLING)
+        assert (folder / sign_in).read_text() == "the call's again"
+    finally:
+        _release(_SID, _SIBLING)
+        with pool_bindings._session_maps_lock:
+            for held in (pool_bindings._session_subscriptions, pool_bindings._session_binding_ctx,
+                         pool_bindings._session_bound_at, pool_bindings._session_models):
+                held.pop(_SID, None)
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_start_in_flight_keeps_its_file_when_another_start_is_given_up(roots, engine, sign_in):
+    """Two calls of one caller start at once on one account, and the second
+    is given up before its bind, then a third call closes: each start counts
+    by itself, so the first start's sign-in, written and not yet bound,
+    stays."""
+    from core.sandbox import session_config_dir
+    from services.engines import pool_bindings
+    from services.engines.pool_writer import flush_binding_writes
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    (folder / sign_in).write_text("the first call's")
+    key = f"local:{folder}"
+    with pool_bindings._session_maps_lock:
+        for _ in range(2):  # the two acquires, as ``acquire_subscription`` leaves them
+            pool_bindings._scope_recent[key] = ("sub-a", time.time())
+            pool_bindings._starts_in_flight.setdefault(key, []).append(("sub-a", time.time()))
+    _bind_to(_SID, folder)
+    try:
+        with patch.object(pool_bindings.subscription_store, "decrement_active_sessions"):
+            pool_bindings.release_unbound_seat("sub-a", key)
+            flush_binding_writes()
+        session_config_dir.close_session_home(_SID)
+    finally:
+        _release(_SID)
+        with pool_bindings._session_maps_lock:
+            pool_bindings._scope_recent.pop(key, None)
+            pool_bindings._starts_in_flight.pop(key, None)
+    assert (folder / sign_in).read_text() == "the first call's"
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_start_with_no_sign_in_keeps_a_file_a_start_in_flight_wrote(roots, engine, sign_in):
+    """In a folder that is not a home another start of the same caller may
+    have written its sign-in and not bound yet: its start in flight keeps the
+    file. One start of the asking start's own account is its own and keeps
+    nothing; a second one on that account keeps the file."""
+    from services.engines import pool_bindings, token_fanout
+    agents, _mcps = roots
+    folder = _caller_folder(agents, engine)
+    (folder / sign_in).write_text("the other call's")
+    key = f"local:{folder}"
+    with pool_bindings._session_maps_lock:
+        pool_bindings._starts_in_flight[key] = [("sub-other", time.time())]
+    try:
+        token_fanout.write_start_sign_in(folder, sign_in, None, session_id=_SID, sub_id="sub-mine")
+        assert (folder / sign_in).read_text() == "the other call's"
+        with pool_bindings._session_maps_lock:
+            pool_bindings._starts_in_flight[key].append(("sub-other", time.time()))
+        token_fanout.write_start_sign_in(folder, sign_in, None, session_id=_SID, sub_id="sub-other")
+        assert (folder / sign_in).read_text() == "the other call's"
+        with pool_bindings._session_maps_lock:
+            pool_bindings._starts_in_flight[key].pop()
+        token_fanout.write_start_sign_in(folder, sign_in, None, session_id=_SID, sub_id="sub-other")
+        assert not (folder / sign_in).exists()
+    finally:
+        with pool_bindings._session_maps_lock:
+            pool_bindings._starts_in_flight.pop(key, None)
 
 
 def test_a_local_models_catalog_is_the_sessions_own(tmp_path):
@@ -1227,18 +1574,18 @@ def test_a_start_removes_no_catalog_through_a_link_at_its_folder(roots, tmp_path
 
 def test_a_start_drops_no_sign_in_through_a_link_at_its_folder(roots, tmp_path):
     """The same for the sign-in a session on a key leaves behind."""
-    from core.layers.codex.spawn import _CodexSpawn
+    from core.sandbox import session_config_dir
     agents, _mcps = roots
     home, outside = _home_behind_a_link(agents, tmp_path)
-    _CodexSpawn._drop_stale_auth_json(home)
+    with pytest.raises(OSError):
+        session_config_dir.drop_sign_in(home, "auth.json")
     assert (outside / "auth.json").read_text() == "another folder's"
     real = agents / "personal-assistant" / "users" / "alice" / ".co" "dex" / "own" / _SIBLING
     real.mkdir()
     (real / "auth.json").write_text("stale")
     (real / "models.json").symlink_to(outside / "models.json")
-    _CodexSpawn._drop_stale_auth_json(real)
+    session_config_dir.drop_sign_in(real, "auth.json")
     assert not (real / "auth.json").exists()
-    from core.sandbox import session_config_dir
     session_config_dir.unlink_in(real, "models.json")
     assert not (real / "models.json").is_symlink() and (outside / "models.json").is_file()
     session_config_dir.unlink_in(real, "models.json")
@@ -1258,7 +1605,7 @@ def _compute_host(desc, agents: Path) -> render.RenderHost:
         (sockets / desc.ssh_agent).touch()
     return render.RenderHost(agents_root=str(agents), mcps_root=str(agents.parent / "mcps"),
                              empty_dir=str(empty), launcher="/bin/true", uid=os.getuid(), gid=os.getgid(),
-                             ssh_agent_dir=str(sockets))
+                             ssh_agent_dir=str(sockets), **held_files(agents.parent / "state"))
 
 
 def _runs_under_bwrap(desc, agents: Path) -> None:
@@ -1275,8 +1622,8 @@ def _runs_under_bwrap(desc, agents: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_compute_session_without_a_home_still_masks_the_others(roots):
-    """A session that keeps its scope's folder (Codex, a judge) still sees no
-    other session's home there."""
+    """A session that keeps its scope's folder (one a program that made no
+    home started) still sees no other session's home there."""
     agents, _mcps = roots
     store = agents / "personal-assistant" / "users" / "alice" / ".claude"
     (store / "own" / _SIBLING).mkdir(parents=True)
@@ -1288,18 +1635,28 @@ async def test_a_compute_session_without_a_home_still_masks_the_others(roots):
 
 
 @pytest.mark.asyncio
-async def test_the_platforms_own_start_makes_no_home_and_still_masks_the_others(roots):
-    """The platform's own sandbox gets no home (the decision gives it none),
-    and like every sandbox over a store it sees no session's home there."""
+@pytest.mark.parametrize("engine", [".claude", ".co" "dex"])
+async def test_a_start_whose_machine_reported_no_home_still_masks_the_others(roots, engine):
+    """A compute machine that reported no session homes gets none (the
+    decision gives it none), and like every sandbox over a store it sees no
+    session's home there. Its session runs from the store, so no mask covers
+    what its engine reads there (its sign-in, its settings)."""
+    from core.session.session_manager import capabilities_for_path
     agents, _mcps = roots
-    store = agents / "personal-assistant" / "users" / "alice" / ".claude"
+    store = agents / "personal-assistant" / "users" / "alice" / engine
     (store / "own" / _SIBLING).mkdir(parents=True)
-    local = _config(agents, security_context=_ctx(placement=placement.PlacementCapabilities()))
-    ready = await get_layer_by_path("claude-code-cli")._prepare("s-3", local)
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    no_homes = _config(agents, engine=engine, security_context=_ctx(placement=COMPUTE))
+    ready = await get_layer_by_path(path)._prepare("s-3", no_homes)
     desc = ready.sandbox_builder.describe()
     assert desc.home is None and "home" not in desc.to_dict()
-    assert "/users/alice/.claude/own" in {m.sandbox for m in desc.home_masks}
+    assert f"/users/alice/{engine}/own" in {m.sandbox for m in desc.home_masks}
     assert [p.name for p in (store / "own").iterdir()] == [_SIBLING]
+    # The file that names its hooks stays read-only, as in every session.
+    from core.sandbox.session_config_dir import HOOK_FILE_OF_STATE_DIR
+    own = {f"/users/alice/{engine}/{name}" for name, _ in capabilities_for_path(path).auth.session_home.store_leftovers
+           if name != HOOK_FILE_OF_STATE_DIR[engine]}
+    assert own and not {b.sandbox for b in desc.binds} & own
 
 
 @pytest.mark.asyncio
@@ -1360,6 +1717,41 @@ async def test_a_compute_sessions_home_goes_at_its_close(layer, tmp_path, monkey
     _homed_close_checks(layer, store, home, monkeypatch)
     await layer.close_session(_SID)
     _homed_close_after(store, home)
+
+
+@pytest.mark.asyncio
+async def test_a_callers_close_through_the_platform_leaves_no_sign_in(layer, tmp_path, monkeypatch):
+    """The door every close of a session on the platform's compute machine
+    takes (a call's teardown among them) removes the sign-in in the caller's
+    folder the session ran from."""
+    from services.engines import pool_bindings
+    agents = tmp_path / "agents"
+    rel = "externals/phone/caller-a/.claude"
+    folder = agents / "personal-assistant" / rel
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(app_config, "AGENTS_DIR", agents)
+    spawn = _plan(tmp_path, config_dir=str(folder), config_dir_relative=rel)
+    config = _config(agents, sandbox_host_claude_dir=str(folder))
+    claude = get_layer_by_path("claude-code-cli")
+
+    async def _prepared(_sid, _cfg):
+        return spawn
+    monkeypatch.setattr(claude, "prepare_spawn", _prepared)
+
+    async def _none(*_a, **_k):
+        return None
+    monkeypatch.setattr(layer, "_provision_gateway", _none)
+    monkeypatch.setattr("storage.remote_store.set_chat_compute_machine", lambda c, m: None)
+    with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+        await layer._start_session_impl(_SID, config, [])
+    (folder / ".credentials.json").write_text("this call's")
+    with pool_bindings._session_maps_lock:
+        pool_bindings._session_scope_keys[_SID] = pool_bindings.scope_key_for("c-1", str(folder))
+    try:
+        await layer.close_session(_SID)
+    finally:
+        _release(_SID)
+    assert not (folder / ".credentials.json").exists()
 
 
 @pytest.mark.parametrize("held, stays", [(False, False), (True, True)])
@@ -1526,18 +1918,378 @@ async def test_every_sign_in_a_session_sees_is_its_own(roots, role, username, ad
         assert path.endswith(f"/own/{_SID}/{_SIGN_IN}") and json.loads(text) == _CREDS, (path, text)
 
 
-def test_the_stores_empty_sign_in_stays_at_a_home_start(roots):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role, username", [
+    ("manager", "alice"), ("editor", "alice"), ("viewer", "alice"), ("manager", ""), ("editor", ""),
+])
+async def test_every_sign_in_a_codex_session_sees_is_its_own(roots, role, username):
+    """The real description of a Codex session with a home, for each role and
+    scope, run under bwrap: every sign-in found on every mount of the agent's
+    folders is the session's own, or empty. A sibling's home, another
+    person's store and the agent's store each hold one; none is readable."""
+    import shutil
+    import subprocess
+    if shutil.which("bwrap") is None:
+        pytest.skip("requires bwrap on PATH")
+    agents, _mcps = roots
+    pa = agents / "personal-assistant"
+    engine, name = ".co" "dex", "auth.json"
+    stores = {"agent": pa / "workspace" / engine, "alice": pa / "users" / "alice" / engine,
+              "bob": pa / "users" / "bob" / engine}
+    for who, store in stores.items():
+        (store / "own" / _SIBLING).mkdir(parents=True, exist_ok=True)
+        (store / "own" / _SIBLING / name).write_text(f"SIBLING-{who}")
+        (store / name).write_text(f"STORE-{who}")
+    store = stores["alice" if username else "agent"]
+    ctx = SecurityContext(role=role, username=username, agent="personal-assistant",
+                          is_admin_agent=False, placement=COMPUTE)
+    config = _config(agents, engine=engine, extra_env={"_CODEX_AUTH_JSON": json.dumps(_AUTH)},
+                     security_context=ctx, sandbox_host_claude_dir=str(store),
+                     session_home=str(store / "own" / _SID))
+    plan = await get_layer_by_path("codex-cli").prepare_spawn(_SID, config)
+    desc = render.SandboxDescription.from_dict(json.loads(json.dumps(plan.sandbox)))
+    host = _compute_host(desc, agents)
+    script = ("find /workspace /users /knowledge -name auth.json "
+              "2>/dev/null | while read f; do printf '%s=%s\\n' \"$f\" \"$(cat \"$f\" 2>/dev/null)\"; done")
+    cmd = render.render(desc, host, ["/bin/sh", "-c", script])
+    out = await asyncio.to_thread(subprocess.run, cmd[cmd.index("bwrap"):], capture_output=True, text=True,
+                                  timeout=30)
+    assert out.returncode == 0, out.stderr
+    seen = dict(line.split("=", 1) for line in out.stdout.strip().splitlines() if "=" in line)
+    readable = {path: text for path, text in seen.items() if text}
+    assert readable, out.stdout
+    for path, text in readable.items():
+        assert path.endswith(f"/own/{_SID}/{name}") and json.loads(text) == _AUTH, (path, text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [".claude", ".co" "dex"])
+@pytest.mark.parametrize("interactive", [False, True], ids=["chat", "terminal"])
+@pytest.mark.parametrize("username", ["alice", ""], ids=["a person's", "the agent's"])
+async def test_a_session_cannot_leave_a_file_another_sessions_engine_reads(roots, engine, interactive, username):
+    """The real sandbox of a session that runs from a home, run under bwrap:
+    no name its engine reads from its scope's folder (the engine's
+    ``store_leftovers``) can be created or changed there, a name the engine
+    reads opens and holds its neutral content, and every other holds nothing,
+    though an earlier version left one before the
+    start, which leaves what it found there neutral."""
+    import shutil
+    import subprocess
+    if shutil.which("bwrap") is None:
+        pytest.skip("requires bwrap on PATH")
+    from core.session.session_manager import capabilities_for_path
+    agents, _mcps = roots
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    leftovers = dict(capabilities_for_path(path).auth.session_home.store_leftovers)
+    scope = "users/alice" if username else "workspace"
+    store = agents / "personal-assistant" / scope / engine
+    store.mkdir(parents=True, exist_ok=True)
+    for name in leftovers:
+        (store / name).write_text("an earlier version's")
+    ctx = SecurityContext(role="editor", username=username, agent="personal-assistant",
+                          is_admin_agent=False, placement=COMPUTE)
+    config = _config(agents, engine=engine, interactive=interactive, security_context=ctx,
+                     sandbox_host_claude_dir=str(store), session_home=str(store / "own" / _SID))
+    plan = await get_layer_by_path(path).prepare_spawn(_SID, config)
+    desc = render.SandboxDescription.from_dict(json.loads(json.dumps(plan.sandbox)))
+    host = _compute_host(desc, agents)
+    seen = f"/{scope}/{engine}"
+    script = "; ".join(
+        f'(printf planted > {seen}/{name}) 2>/dev/null && echo "{name}=written" || echo "{name}=refused"; '
+        f'echo "{name}:read=$(cat {seen}/{name} 2>/dev/null)"; '
+        f'cat {seen}/{name} >/dev/null 2>&1 && echo "{name}:opens=yes" || echo "{name}:opens=no"'
+        for name in leftovers)
+    cmd = render.render(desc, host, ["/bin/sh", "-c", script])
+    out = await asyncio.to_thread(subprocess.run, cmd[cmd.index("bwrap"):], capture_output=True, text=True,
+                                  timeout=30)
+    assert out.returncode == 0, out.stderr
+    lines = dict(line.split("=", 1) for line in out.stdout.strip().splitlines() if "=" in line)
+    for name, neutral in leftovers.items():
+        assert lines[name] == "refused", (name, out.stdout)
+        assert lines[f"{name}:read"] == (neutral or ""), (name, out.stdout)
+        if neutral is not None:
+            # The engine reads it as its project's settings: it must open.
+            assert lines[f"{name}:opens"] == "yes", (name, out.stdout)
+    # Codex reads these two whatever the declaration says: an unreadable
+    # config.toml stops its start.
+    for name in ("config.toml", "hooks.json") if engine != ".claude" else ():
+        assert lines.get(f"{name}:opens") == "yes", (name, out.stdout)
+
+
+@pytest.mark.parametrize("engine", [".claude", ".co" "dex"])
+@pytest.mark.parametrize("username", ["alice", ""], ids=["a person's", "the agent's"])
+def test_a_script_or_a_tool_cannot_leave_a_file_a_sessions_engine_reads(roots, engine, username):
+    """The sandbox a check's script or an app's tool runs in (no home, the
+    same builder) sees a scope's engine folder with the same masks: no name a
+    session's engine reads there can be created or changed from it."""
+    import shutil
+    import subprocess
+    if shutil.which("bwrap") is None:
+        pytest.skip("requires bwrap on PATH")
+    from core import layout
+    from core.sandbox.sandbox import SandboxBuilder, resolve_sandbox_config
+    from core.session.session_manager import capabilities_for_path
+    agents, _mcps = roots
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    leftovers = dict(capabilities_for_path(path).auth.session_home.store_leftovers)
+    scope = "users/alice" if username else "workspace"
+    store = agents / "personal-assistant" / scope / engine
+    store.mkdir(parents=True, exist_ok=True)
+    cfg = resolve_sandbox_config(
+        role="editor", username=username, agent_name="personal-assistant", is_admin_agent=False,
+        host_claude_dir=agents / "personal-assistant" / layout.WORKSPACE / ".claude",
+        user_sub="", mcp_sandbox_mounts=[], config_visible=False, mount_shared=True,
+        knowledge_rw=False, mcp_dir_binds=[], read_only=False,
+    )
+    desc = SandboxBuilder(cfg).describe()
+    host = _compute_host(desc, agents)
+    seen = f"/{scope}/{engine}"
+    script = "; ".join(
+        f'(printf planted > {seen}/{name}) 2>/dev/null && echo "{name}=written" || echo "{name}=refused"'
+        for name in leftovers)
+    cmd = render.render(desc, host, ["/bin/sh", "-c", script])
+    out = subprocess.run(cmd[cmd.index("bwrap"):], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    lines = dict(line.split("=", 1) for line in out.stdout.strip().splitlines() if "=" in line)
+    for name in leftovers:
+        assert lines[name] == "refused", (name, out.stdout)
+        assert _holds_nothing(store / name), name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+async def test_two_people_on_a_shared_only_agent_each_read_their_own_sign_in(roots, engine, sign_in):
+    """On a Shared-only agent every chat runs as the agent, in its store, and
+    each person pays with their own account: two people's sessions at once
+    each run from a home of their own with their own sign-in, and neither
+    start writes into the other's or into the store."""
+    agents, _mcps = roots
+    store = agents / "personal-assistant" / "workspace" / engine
+    store.mkdir(parents=True, exist_ok=True)
+    ctx = SecurityContext(role="editor", username="", agent="personal-assistant",
+                          is_admin_agent=False, placement=COMPUTE)
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    files = {}
+    for sid, who in ((_SID, "ana"), (_SIBLING, "bob")):
+        if engine == ".claude":
+            blob = {**_CREDS, "claudeAiOauth": {**_CREDS["claudeAiOauth"], "accessToken": f"at-{who}"}}
+            env = {"_CLAUDE_CREDS_BLOB": json.dumps(blob)}
+        else:
+            blob = {**_AUTH, "tokens": {**_AUTH["tokens"], "access_token": f"at-{who}"}}
+            env = {"_CODEX_AUTH_JSON": json.dumps(blob)}
+        files[sid] = blob
+        config = _config(agents, engine=engine, extra_env=env, security_context=ctx,
+                         sandbox_host_claude_dir=str(store), session_home=str(store / "own" / sid),
+                         user_sub=f"sub-{who}")
+        await get_layer_by_path(path).prepare_spawn(sid, config)
+    for sid, blob in files.items():
+        assert json.loads((store / "own" / sid / sign_in).read_text()) == blob
+    assert _holds_nothing(store / sign_in) or (store / sign_in).stat().st_size == 0
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_the_stores_empty_sign_in_stays_at_a_home_start(roots, engine, sign_in):
     """The store's empty sign-in is the mount point a live sandbox holds its
     mask over (``sandbox_render.home_args``): a home start that removed it
     would detach that mask in every live sandbox. A sign-in with content (an
-    earlier version's) goes."""
-    from core.layers.codex.config_dir import drop_store_leftovers
+    earlier version's) is emptied in place, on the same file."""
+    from core.session.session_manager import capabilities_for_path
+    from services.engines import token_fanout
+    agents, _mcps = roots
+    store = agents / "personal-assistant" / "users" / "alice" / engine
+    store.mkdir(parents=True, exist_ok=True)
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    leftovers = capabilities_for_path(path).auth.session_home.store_leftovers
+    (store / sign_in).write_bytes(b"")
+    inode = (store / sign_in).stat().st_ino
+    token_fanout.clear_store(store, leftovers)
+    assert (store / sign_in).stat().st_ino == inode
+    (store / sign_in).write_text("an earlier version's sign-in")
+    token_fanout.clear_store(store, leftovers)
+    assert (store / sign_in).stat().st_ino == inode and (store / sign_in).read_text() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_store_name_with_a_second_name_gets_a_file_of_its_own(roots):
+    """A Codex store's settings name with a second name on the disk (one an
+    earlier version's session made): a home start never writes into it, so
+    the other name keeps its content, and a session's sandbox started after
+    it, and a script's, read the neutral content there."""
+    import shutil
+    import subprocess
+    if shutil.which("bwrap") is None:
+        pytest.skip("requires bwrap on PATH")
+    from core.sandbox.sandbox import SandboxBuilder, resolve_sandbox_config
+    agents, _mcps = roots
+    scope = agents / "personal-assistant" / "users" / "alice"
+    store = scope / ".co" "dex"
+    store.mkdir(parents=True, exist_ok=True)
+    report = scope / "workspace" / "report.txt"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("precious")
+    os.link(report, store / "config.toml")
+    ctx = SecurityContext(role="editor", username="alice", agent="personal-assistant",
+                          is_admin_agent=False, placement=COMPUTE)
+    config = _config(agents, engine=".co" "dex", security_context=ctx, sandbox_host_claude_dir=str(store),
+                     session_home=str(store / "own" / _SID))
+    plan = await get_layer_by_path("codex-cli").prepare_spawn(_SID, config)
+    assert report.read_text() == "precious" and (store / "config.toml").stat().st_nlink == 1
+    os.unlink(store / "config.toml")
+    os.link(report, store / "config.toml")
+    script_cfg = resolve_sandbox_config(
+        role="editor", username="alice", agent_name="personal-assistant", is_admin_agent=False,
+        host_claude_dir=scope / ".cl" "aude", user_sub="", mcp_sandbox_mounts=[], config_visible=False,
+        mount_shared=True, knowledge_rw=False, mcp_dir_binds=[], read_only=False,
+    )
+    for desc in (render.SandboxDescription.from_dict(json.loads(json.dumps(plan.sandbox))),
+                 SandboxBuilder(script_cfg).describe()):
+        cmd = render.render(desc, _compute_host(desc, agents),
+                            ["/bin/sh", "-c", "cat /users/alice/.co''dex/config.toml; echo END"])
+        out = await asyncio.to_thread(subprocess.run, cmd[cmd.index("bwrap"):], capture_output=True, text=True,
+                                      timeout=30)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout == "END\n", out.stdout
+    assert report.read_text() == "precious"
+
+
+@pytest.mark.parametrize("name", ["config.toml", "hooks.json", "models.json"])
+def test_a_home_start_gives_a_second_named_leftover_a_file_of_its_own(roots, name):
+    """The home start's remover itself: a leftover with a second name on the
+    disk gets a file of its own with its neutral content, and the other name
+    keeps its own."""
+    from core.session.session_manager import capabilities_for_path
+    from services.engines import token_fanout
     agents, _mcps = roots
     store = agents / "personal-assistant" / "users" / "alice" / ".co" "dex"
-    (store / "auth.json").write_bytes(b"")
-    inode = (store / "auth.json").stat().st_ino
-    drop_store_leftovers(store)
-    assert (store / "auth.json").stat().st_ino == inode
-    (store / "auth.json").write_text("an earlier version's sign-in")
-    drop_store_leftovers(store)
-    assert not (store / "auth.json").exists()
+    store.mkdir(parents=True, exist_ok=True)
+    report = store.parent / "report.txt"
+    report.write_text("precious")
+    os.link(report, store / name)
+    leftovers = capabilities_for_path("codex-cli").auth.session_home.store_leftovers
+    token_fanout.clear_store(store, leftovers)
+    assert report.read_text() == "precious" and (store / name).stat().st_nlink == 1
+    assert (store / name).read_text() == (dict(leftovers)[name] or "")
+
+
+@pytest.mark.parametrize("engine, sign_in", _STORE_SIGN_INS)
+def test_a_store_sign_in_with_a_second_name_is_left_while_a_home_may_mask_it(roots, engine, sign_in):
+    """The store's sign-in keeps the writer's rule: with a second name on
+    the disk and a session's home in the agent, it is neither written into
+    nor replaced (a live home masks that very name); both names keep their
+    content."""
+    from core.session.session_manager import capabilities_for_path
+    from services.engines import token_fanout
+    agents, _mcps = roots
+    store = agents / "personal-assistant" / "users" / "alice" / engine
+    (store / "own" / _SID).mkdir(parents=True)
+    report = store.parent / "report.txt"
+    report.write_text("precious")
+    os.link(report, store / sign_in)
+    path = "claude-code-cli" if engine == ".claude" else "codex-cli"
+    token_fanout.clear_store(store, capabilities_for_path(path).auth.session_home.store_leftovers)
+    assert report.read_text() == "precious" and (store / sign_in).stat().st_nlink == 2
+
+
+def test_a_store_leftover_the_platform_cannot_open_never_fails_a_start(roots, caplog):
+    """A leftover the platform cannot open for writing is looked at first: a
+    neutral one stays as it is with nothing said, and one it cannot read is
+    logged and left, never a failed start. The other names are emptied all
+    the same."""
+    import logging
+
+    from core.session.session_manager import capabilities_for_path
+    from services.engines import token_fanout
+    caplog.set_level(logging.WARNING, logger="otodock.sandbox")
+    agents, _mcps = roots
+    store = agents / "personal-assistant" / "users" / "alice" / ".co" "dex"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "config.toml").write_text("")
+    (store / "hooks.json").write_text("an earlier version's")
+    (store / "models.json").write_text("an earlier version's")
+    os.chmod(store / "config.toml", 0o444)
+    os.chmod(store / "hooks.json", 0o000)
+    try:
+        token_fanout.clear_store(store, capabilities_for_path("codex-cli").auth.session_home.store_leftovers)
+    finally:
+        os.chmod(store / "hooks.json", 0o600)
+    assert (store / "config.toml").read_text() == "" and (store / "models.json").read_text() == ""
+    assert (store / "hooks.json").read_text() == "an earlier version's"
+    said = [r.getMessage() for r in caplog.records if r.name == "otodock.sandbox"]
+    assert any("hooks.json" in s for s in said) and not any("config.toml" in s for s in said), said
+
+def _priced_tools(tmp_path: Path, monkeypatch, *, limit_s: int = 600) -> Path:
+    """A session config naming a priced tool whose limit is ``limit_s`` (ten
+    minutes) and a tool with no price."""
+    from services.mcp import mcp_manifest_store
+    manifest = SimpleNamespace(name="walk-cost", server_name="walk-cost", costs=SimpleNamespace(rules=[object()]),
+                               server=SimpleNamespace(tool_timeout_sec=limit_s))
+    monkeypatch.setattr(mcp_manifest_store, "get_all_manifests", lambda: {"walk-cost": manifest})
+    monkeypatch.setattr(mcp_manifest_store, "get_manifest_by_config_key",
+                        lambda key: manifest if key == "walk-cost" else None)
+    path = tmp_path / "mcp-priced.json"
+    path.write_text(json.dumps({"mcpServers": {"walk-cost": {"command": "x"}, "plain": {"command": "y"}}}))
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive, wait", [(True, "660000"), (False, None)])
+async def test_a_terminal_with_a_priced_tool_waits_past_its_limit(layer, tmp_path, monkeypatch, interactive, wait):
+    """A compute terminal whose tools include a priced one waits for that
+    tool's own answer: its limit plus a minute. A headless session keeps
+    the CLI's own wait."""
+    spawn = _plan(tmp_path)
+    config = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, interactive=interactive,
+                     mcp_config_path=str(_priced_tools(tmp_path, monkeypatch)))
+    with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+        plan = await layer._build_start_payload("s-1", config, "claude-code-cli", spawn=spawn)
+    assert plan.payload["env"].get("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS") == wait
+
+
+@pytest.mark.asyncio
+async def test_a_priced_tools_short_limit_never_shortens_the_terminals_own_wait(layer, tmp_path, monkeypatch):
+    """The variable is the terminal's, not the tool's: a priced tool that
+    declares 30 seconds still gets the CLI's own two minutes plus a minute,
+    so no other tool of that terminal is answered by the CLI any sooner."""
+    spawn = _plan(tmp_path)
+    config = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, interactive=True,
+                     mcp_config_path=str(_priced_tools(tmp_path, monkeypatch, limit_s=30)))
+    with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+        plan = await layer._build_start_payload("s-1", config, "claude-code-cli", spawn=spawn)
+    assert plan.payload["env"].get("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS") == "180000"
+
+
+@pytest.mark.asyncio
+async def test_a_terminals_tool_config_is_read_once_per_start(layer, tmp_path, monkeypatch):
+    """The stand-ins a terminal's first message waits for and the wait its
+    priced tools get come from one read of the session's tool config."""
+    spawn = _plan(tmp_path)
+    path = _priced_tools(tmp_path, monkeypatch)
+    config = _config(tmp_path, sandbox_host_claude_dir=spawn.config_dir, interactive=True,
+                     mcp_config_path=str(path))
+    reads: list[str] = []
+    real = Path.read_text
+
+    def _counted(self, *args, **kwargs):
+        if self == path:
+            reads.append(str(self))
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", _counted)
+    with patch("storage.remote_store.get_remote_machine", return_value=_machine()):
+        plan = await layer._build_start_payload("s-1", config, "claude-code-cli", spawn=spawn)
+    assert plan.payload["env"].get("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS") == "660000"
+    assert reads == [str(path)]
+
+
+@pytest.mark.parametrize(("path", "refused"), [("codex-cli", True), ("claude-code-cli", False)])
+def test_a_start_that_names_no_model_is_refused_where_the_engine_picks_its_own(path, refused):
+    """Codex runs its catalog's default for a start that names none, at
+    another price: every start frame refuses an empty model for it."""
+    from core.remote.remote_start_payload import _refuse_an_unnamed_model
+    from core.session.session_manager import get_layer_by_path
+    adapter = get_layer_by_path(path).remote_adapter()
+    if refused:
+        with pytest.raises(RuntimeError, match="Pick a model for it"):
+            _refuse_an_unnamed_model(adapter, SimpleNamespace(model=" "))
+    else:
+        _refuse_an_unnamed_model(adapter, SimpleNamespace(model=""))
+    _refuse_an_unnamed_model(adapter, SimpleNamespace(model="gpt-6.2-sol"))

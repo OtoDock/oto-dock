@@ -1,7 +1,7 @@
 """Characterization pins for the dispatcher paths no other golden-master
-module drove before core-seams phase 6 folded the two client-message chains
-into one table: ``plan_review_response`` in both loops (reject, implement
-with accepted edits, implement in default mode), ``cancel_all_queued``
+module drove before one change folded the two client-message chains into
+one table: ``plan_review_response`` in both loops (reject, implement with
+accepted edits, implement in default mode), ``cancel_all_queued``
 mid-stream, and ``compact_context`` (the refusal without a session, the
 frames and the row with one).
 
@@ -169,31 +169,34 @@ class TestPlanReviewMidStream:
 
     @pytest.mark.parametrize("waits", [False, True])
     def test_reject_restores_the_pre_plan_mode(self, temp_db, monkeypatch, waits):
-        # Cancel denies a waiting ExitPlanMode (the engine stays in Plan for
-        # the rest of the turn) and the engine's own mode follows after it.
+        # Cancel denies a waiting ExitPlanMode: the engine stays in Plan for
+        # the rest of the turn, and nothing is sent to it now. The session
+        # records the mode before Plan, which the engine's next reply's start
+        # sends (``RemoteExecutionLayer.sync_engine_mode``).
+        from core.session.session_state import recorded_session_mode
         layer, seen = self._scenario(temp_db, monkeypatch, "reject", waits=waits)
         assert seen.get("approved", False) is False
         chat = temp_db.get_chat(seen["chat_id"])
         assert chat["permission_mode"] == "ask"
         plans = temp_db.get_chat_plans(seen["chat_id"])
         assert [(p["filename"], p["status"]) for p in plans] == [(PLAN_FILE, "rejected")]
-        assert layer.control_requests == [(seen["sid"], "set_permission_mode", {"mode": "ask"})]
-        assert layer.mode_changes == []
+        assert layer.control_requests == [] and layer.mode_changes == []
+        assert recorded_session_mode(seen["sid"]) == "ask"
 
     @pytest.mark.parametrize("waits", [False, True])
     @pytest.mark.parametrize("action,mode", [("implement_auto", "autoReview"), ("implement_ask", "ask")])
-    def test_implement_queues_the_control_request(self, temp_db, monkeypatch, action, mode, waits):
-        # Both answers tell the engine its mode after the turn (the CLI's
-        # own word for Auto is its classifier mode), whether the turn
-        # implements itself or the implement message does.
+    def test_implement_records_the_mode_for_the_engine(self, temp_db, monkeypatch, action, mode, waits):
+        # Both answers record the mode the engine takes: with the plan's
+        # own answer when its call waits, else at the implement reply's start.
+        from core.session.session_state import recorded_session_mode
         layer, seen = self._scenario(temp_db, monkeypatch, action, waits=waits)
         assert seen.get("approved", True) is True
         chat = temp_db.get_chat(seen["chat_id"])
         assert chat["permission_mode"] == mode
         plans = temp_db.get_chat_plans(seen["chat_id"])
         assert [(p["filename"], p["status"]) for p in plans] == [(PLAN_FILE, "implemented")]
-        assert (seen["sid"], "set_permission_mode", {"mode": mode}) in layer.control_requests
-        assert layer.mode_changes == []
+        assert recorded_session_mode(seen["sid"]) == mode
+        assert layer.control_requests == [] and layer.mode_changes == []
 
 
 class TestPlanReviewBetweenTurns:
@@ -201,9 +204,10 @@ class TestPlanReviewBetweenTurns:
     and the turn ended): the answer arrives between turns and acts while the
     plan row is pending. An implement starts the implement turn itself."""
 
-    def _scenario(self, temp_db, monkeypatch, action: str, *, answered_before: bool = False):
+    def _scenario(self, temp_db, monkeypatch, action: str, *, answered_before: bool = False,
+                  before_plan: str = ""):
         from core.events.common_events import DONE, TEXT, CommonEvent
-        from core.session.session_state import get_permission_queue
+        from core.session.session_state import get_permission_queue, set_session_mode
 
         layer = FakeExecutionLayer()
         stub_dashboard_seams(monkeypatch, layer)
@@ -233,6 +237,10 @@ class TestPlanReviewBetweenTurns:
                 await drain_startup(ws)
                 chat_id, sid = await warm_new_chat(ws, layer, slug)
                 seen["chat_id"], seen["sid"] = chat_id, sid
+                if before_plan:
+                    # The chat ran in ``before_plan`` and entered Plan from it.
+                    set_session_mode(sid, before_plan)
+                    set_session_mode(sid, "plan")
 
                 ws.client_send({"type": "chat", "text": "plan it", "chat_id": chat_id})
                 await ws.expect({"type": "title_updated", "chat_id": chat_id, "title": "plan it"})
@@ -310,6 +318,22 @@ class TestPlanReviewBetweenTurns:
         assert chat["permission_mode"] == mode
         assert layer.mode_changes == [(seen["sid"], mode)]
         assert layer.control_requests == []
+
+    def test_a_refused_plan_goes_back_to_the_mode_it_left(self, temp_db, monkeypatch):
+        layer, seen = self._scenario(temp_db, monkeypatch, "reject", before_plan="dontAsk")
+        assert self._answer_frames(seen, "reject") == [
+            {"type": "mode_changed", "mode": "dontAsk", "chat_id": seen["chat_id"]}]
+        assert temp_db.get_chat(seen["chat_id"])["permission_mode"] == "dontAsk"
+        assert layer.mode_changes == [(seen["sid"], "dontAsk")]
+
+    @pytest.mark.parametrize("action,mode", [("implement_auto", "autoReview"), ("implement_ask", "ask")])
+    def test_implementing_a_plan_runs_in_the_mode_its_button_names(self, temp_db, monkeypatch,
+                                                                    action, mode):
+        layer, seen = self._scenario(temp_db, monkeypatch, action, before_plan="dontAsk")
+        assert self._answer_frames(seen, action)[0] == {
+            "type": "mode_changed", "mode": mode, "chat_id": seen["chat_id"]}
+        assert temp_db.get_chat(seen["chat_id"])["permission_mode"] == mode
+        assert layer.mode_changes == [(seen["sid"], mode)]
 
     def test_an_answer_to_a_plan_no_longer_pending_changes_nothing(self, temp_db, monkeypatch):
         """The row is what a reload, a second tab and a restart read: an answer
@@ -410,7 +434,7 @@ class TestCompactContext:
                 await drain_startup(ws)
                 ws.client_send({"type": "compact_context"})
                 await ws.expect({"type": "error",
-                                 "message": "No active session — send a message first, then compact."})
+                                 "message": "This chat has no session yet. Send a message first, then compact it."})
                 ws.client_send({"type": "close"})
             ws.no_more_frames()
         run_ws_scenario(scenario)
@@ -449,8 +473,8 @@ class TestCompactContext:
             "type": "context_compact", "phase": "completed", "trigger": "manual",
             "post_tokens": 1234,
         }
-        # Core-seams phase 6 (D9a): the manual compaction's row carries the
-        # kind the pump writes for the same block (it wrote none before).
+        # The manual compaction's row carries the kind the pump writes for
+        # the same block (it wrote none before).
         assert events[0]["event_type"] == "context_compact"
         assert temp_db.get_chat(seen["chat_id"])["context_used"] == 1234
 
@@ -528,6 +552,7 @@ class _PlanConnection:
         conn._handle_mode_change = _handle_mode_change
         conn._handle_chat = _handle_chat
         conn._plan_row_pending = _plan_row_pending
+        conn._machine_terminal_controls = lambda: False
         self.conn = conn
 
 

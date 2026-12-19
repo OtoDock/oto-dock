@@ -1,0 +1,986 @@
+{
+ "a read-only library mirror, an admin-shared machine": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:cfg1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/guide.md": [
+     "sha256:g1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/same.md": [
+     "sha256:s1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "push_only_dirs": [
+     "config/",
+     "knowledge/shared/lib-src/"
+    ],
+    "scrub_dirs": [
+     "knowledge/shared/lib-src/"
+    ],
+    "session_username": "alice",
+    "target_role": "manager",
+    "target_username": null
+   },
+   "local": [
+    [
+     "config/agent.md",
+     "sha256:cfg2",
+     1.0
+    ],
+    [
+     "workspace/.claude/skills/s/SKILL.md",
+     "sha256:sk",
+     1.0
+    ],
+    [
+     "users/alice/.codex/prompts/p.md",
+     "sha256:pr",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/guide.md",
+     "sha256:g2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/same.md",
+     "sha256:s2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/new.md",
+     "sha256:n2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:cfg1",
+     "mtime": 1.0,
+     "path": "config/agent.md"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "config/extra.md"
+    },
+    {
+     "hash": "sha256:old",
+     "mtime": 1.0,
+     "path": "workspace/.claude/skills/old/SKILL.md"
+    },
+    {
+     "hash": "sha256:tok",
+     "mtime": 1.0,
+     "path": "users/alice/.credentials/github-tokens/t.json"
+    },
+    {
+     "hash": "sha256:mine",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "hash": "sha256:s1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "hash": "sha256:n1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "hash": "sha256:st",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/stray.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:cfg2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    },
+    {
+     "base_hash": "sha256:g2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "base_hash": "sha256:n2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "base_hash": "sha256:s2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "base_hash": "sha256:pr",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/.codex/prompts/p.md"
+    },
+    {
+     "base_hash": "sha256:sk",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/skills/s/SKILL.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "knowledge/shared/lib-src/stray.md",
+    "users/alice/.credentials/github-tokens/t.json",
+    "workspace/.claude/skills/old/SKILL.md"
+   ]
+  }
+ },
+ "an owner curates config": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:cfg1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/guide.md": [
+     "sha256:g1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/same.md": [
+     "sha256:s1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "push_only_dirs": [],
+    "target_role": "manager",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "config/agent.md",
+     "sha256:cfg2",
+     1.0
+    ],
+    [
+     "workspace/.claude/skills/s/SKILL.md",
+     "sha256:sk",
+     1.0
+    ],
+    [
+     "users/alice/.codex/prompts/p.md",
+     "sha256:pr",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/guide.md",
+     "sha256:g2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/same.md",
+     "sha256:s2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/new.md",
+     "sha256:n2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:cfg1",
+     "mtime": 1.0,
+     "path": "config/agent.md"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "config/extra.md"
+    },
+    {
+     "hash": "sha256:old",
+     "mtime": 1.0,
+     "path": "workspace/.claude/skills/old/SKILL.md"
+    },
+    {
+     "hash": "sha256:tok",
+     "mtime": 1.0,
+     "path": "users/alice/.credentials/github-tokens/t.json"
+    },
+    {
+     "hash": "sha256:mine",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "hash": "sha256:s1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "hash": "sha256:n1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "hash": "sha256:st",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/stray.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:cfg2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    },
+    {
+     "base_hash": "sha256:ex",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "config/extra.md"
+    },
+    {
+     "base_hash": "sha256:g2",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "base_hash": "sha256:n2",
+     "capture_based": false,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "base_hash": "sha256:s2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "base_hash": "sha256:pr",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/.codex/prompts/p.md"
+    },
+    {
+     "base_hash": "sha256:sk",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/skills/s/SKILL.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "users/alice/.credentials/github-tokens/t.json"
+   ]
+  }
+ },
+ "segments given by the caller": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:cfg1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/guide.md": [
+     "sha256:g1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/same.md": [
+     "sha256:s1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "push_only_dirs": [],
+    "push_only_segments": [
+     ".codex"
+    ],
+    "session_username": "alice",
+    "target_role": "manager",
+    "target_username": null
+   },
+   "local": [
+    [
+     "config/agent.md",
+     "sha256:cfg2",
+     1.0
+    ],
+    [
+     "workspace/.claude/skills/s/SKILL.md",
+     "sha256:sk",
+     1.0
+    ],
+    [
+     "users/alice/.codex/prompts/p.md",
+     "sha256:pr",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/guide.md",
+     "sha256:g2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/same.md",
+     "sha256:s2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/new.md",
+     "sha256:n2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:cfg1",
+     "mtime": 1.0,
+     "path": "config/agent.md"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "config/extra.md"
+    },
+    {
+     "hash": "sha256:old",
+     "mtime": 1.0,
+     "path": "workspace/.claude/skills/old/SKILL.md"
+    },
+    {
+     "hash": "sha256:tok",
+     "mtime": 1.0,
+     "path": "users/alice/.credentials/github-tokens/t.json"
+    },
+    {
+     "hash": "sha256:mine",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "hash": "sha256:s1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "hash": "sha256:n1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "hash": "sha256:st",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/stray.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:cfg2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    },
+    {
+     "base_hash": "sha256:ex",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "config/extra.md"
+    },
+    {
+     "base_hash": "sha256:g2",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "base_hash": "sha256:n2",
+     "capture_based": false,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "base_hash": "sha256:s2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "base_hash": "sha256:pr",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/.codex/prompts/p.md"
+    },
+    {
+     "base_hash": "sha256:sk",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/skills/s/SKILL.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the defaults, alice's own machine": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:cfg1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/guide.md": [
+     "sha256:g1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/same.md": [
+     "sha256:s1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "config/agent.md",
+     "sha256:cfg2",
+     1.0
+    ],
+    [
+     "workspace/.claude/skills/s/SKILL.md",
+     "sha256:sk",
+     1.0
+    ],
+    [
+     "users/alice/.codex/prompts/p.md",
+     "sha256:pr",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/guide.md",
+     "sha256:g2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/same.md",
+     "sha256:s2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/new.md",
+     "sha256:n2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:cfg1",
+     "mtime": 1.0,
+     "path": "config/agent.md"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "config/extra.md"
+    },
+    {
+     "hash": "sha256:old",
+     "mtime": 1.0,
+     "path": "workspace/.claude/skills/old/SKILL.md"
+    },
+    {
+     "hash": "sha256:tok",
+     "mtime": 1.0,
+     "path": "users/alice/.credentials/github-tokens/t.json"
+    },
+    {
+     "hash": "sha256:mine",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "hash": "sha256:s1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "hash": "sha256:n1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "hash": "sha256:st",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/stray.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:cfg2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    },
+    {
+     "base_hash": "sha256:g2",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "base_hash": "sha256:n2",
+     "capture_based": false,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "base_hash": "sha256:s2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "base_hash": "sha256:pr",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/.codex/prompts/p.md"
+    },
+    {
+     "base_hash": "sha256:sk",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/skills/s/SKILL.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "config/extra.md",
+    "users/alice/.credentials/github-tokens/t.json"
+   ]
+  }
+ },
+ "the defaults, an admin-shared machine": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:cfg1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/guide.md": [
+     "sha256:g1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/same.md": [
+     "sha256:s1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "viewer",
+    "target_username": null
+   },
+   "local": [
+    [
+     "config/agent.md",
+     "sha256:cfg2",
+     1.0
+    ],
+    [
+     "workspace/.claude/skills/s/SKILL.md",
+     "sha256:sk",
+     1.0
+    ],
+    [
+     "users/alice/.codex/prompts/p.md",
+     "sha256:pr",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/guide.md",
+     "sha256:g2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/same.md",
+     "sha256:s2",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/new.md",
+     "sha256:n2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:cfg1",
+     "mtime": 1.0,
+     "path": "config/agent.md"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "config/extra.md"
+    },
+    {
+     "hash": "sha256:old",
+     "mtime": 1.0,
+     "path": "workspace/.claude/skills/old/SKILL.md"
+    },
+    {
+     "hash": "sha256:tok",
+     "mtime": 1.0,
+     "path": "users/alice/.credentials/github-tokens/t.json"
+    },
+    {
+     "hash": "sha256:mine",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "hash": "sha256:s1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "hash": "sha256:n1",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "hash": "sha256:st",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/stray.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:cfg2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    },
+    {
+     "base_hash": "sha256:g2",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/guide.md"
+    },
+    {
+     "base_hash": "sha256:n2",
+     "capture_based": false,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/new.md"
+    },
+    {
+     "base_hash": "sha256:s2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "knowledge/shared/lib-src/same.md"
+    },
+    {
+     "base_hash": "sha256:pr",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/.codex/prompts/p.md"
+    },
+    {
+     "base_hash": "sha256:sk",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/skills/s/SKILL.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "users/alice/.credentials/github-tokens/t.json",
+    "workspace/.claude/skills/old/SKILL.md"
+   ]
+  }
+ }
+}

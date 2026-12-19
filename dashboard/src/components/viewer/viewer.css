@@ -1,0 +1,122 @@
+/*
+ * The viewer's own rules. The text layer's are pdf.js's (`web/pdf_viewer.css`
+ * of pdfjs-dist, Copyright Mozilla Foundation, Apache-2.0), kept to what the
+ * viewer uses: the layer sits over a page in the page's unturned space, its
+ * spans are transparent text placed in per cent and sized by
+ * `--total-scale-factor`, which the page sets to its zoom, so selection
+ * follows every zoom with no redraw.
+ */
+
+.viewer-scroll[data-dragging] {
+  cursor: grabbing;
+}
+
+.viewer-page {
+  --user-unit: 1;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+.viewer-text {
+  color-scheme: only light;
+  position: absolute;
+  text-align: initial;
+  left: 0;
+  top: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.viewer-text :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.viewer-text > :not(.markedContent),
+.viewer-text .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.viewer-text .markedContent {
+  display: contents;
+}
+
+.viewer-text span[role='img'] {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+.viewer-text ::selection {
+  background: rgb(0 0 255 / 0.25);
+  background: color-mix(in srgb, AccentColor, transparent 50%);
+  color: transparent;
+}
+
+.viewer-text br::selection {
+  background: transparent;
+}
+
+.viewer-text .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* A turned page: the layer is laid out unturned and turned here, clockwise. */
+.viewer-text[data-main-rotation='90'] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.viewer-text[data-main-rotation='180'] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.viewer-text[data-main-rotation='270'] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+/* Find: every match, and the one on show. */
+::highlight(viewer-find) {
+  background-color: color-mix(in srgb, var(--color-status-warning-solid) 30%, transparent);
+  color: transparent;
+}
+
+::highlight(viewer-find-current) {
+  background-color: color-mix(in srgb, var(--color-status-warning-solid) 65%, transparent);
+  color: transparent;
+}
+
+.viewer-text .viewer-find-mark {
+  background-color: color-mix(in srgb, var(--color-status-warning-solid) 30%, transparent);
+}
+
+.viewer-text .viewer-find-mark-current {
+  background-color: color-mix(in srgb, var(--color-status-warning-solid) 65%, transparent);
+}

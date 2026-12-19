@@ -100,7 +100,10 @@ def test_a_participant_below_the_editor_tier_is_refused_at_build(temp_db):
 
     import pytest
 
-    from core.sandbox.session_config_dir import AgentStateRefused
+    from core.sandbox.session_config_dir import (
+        SHARED_ONLY_BELOW_EDITOR,
+        AgentStateRefused,
+    )
     from services.meetings.meeting_context import build_meeting_agent_config
     agent_store.create_agent("caller", "Caller", default_scope="agent", collaborative=False)
     agent_store.create_agent("team", "Team", collaborative=True)
@@ -108,12 +111,12 @@ def test_a_participant_below_the_editor_tier_is_refused_at_build(temp_db):
     _mk_user(creator, "Pat")
     task_store.set_user_agents(creator, ["caller", "team"], "sub-admin",
                                agent_roles={"caller": "contributor", "team": "viewer"})
-    with pytest.raises(AgentStateRefused, match="set to Shared only") as e:
+    with pytest.raises(AgentStateRefused) as e:
         asyncio.run(build_meeting_agent_config("caller", _meeting("user", creator), "sid-1"))
-    assert "run as contributor" in str(e.value)
+    assert str(e.value) == SHARED_ONLY_BELOW_EDITOR
     with pytest.raises(AgentStateRefused, match="runs as the agent itself") as e:
         asyncio.run(build_meeting_agent_config("team", _meeting("agent", creator), "sid-2"))
-    assert "run as viewer" in str(e.value)
+    assert "Your role here is viewer" in str(e.value)
 
 
 def test_an_agent_scope_meeting_of_an_editor_builds_past_the_check(temp_db, monkeypatch):
@@ -136,3 +139,33 @@ def test_an_agent_scope_meeting_of_an_editor_builds_past_the_check(temp_db, monk
     from services.meetings.meeting_context import build_meeting_agent_config
     with pytest.raises(_Past):
         asyncio.run(build_meeting_agent_config("team", _meeting("agent", creator), "sid-3"))
+
+
+def test_a_meeting_runs_at_most_at_its_stored_role(temp_db, monkeypatch):
+    """A meeting a capped session convened keeps that role at every
+    participant's build: a manager's agent-scope meeting stored at viewer is
+    refused below the editor tier. A meeting from before the column stores
+    none and builds at its convener's own role."""
+    import asyncio
+
+    import pytest
+
+    from core.sandbox.session_config_dir import AgentStateRefused
+    agent_store.create_agent("team", "Team", collaborative=True)
+    creator = "sub-mona"
+    _mk_user(creator, "Mona")
+    task_store.set_user_agents(creator, ["team"], "sub-admin", agent_roles={"team": "manager"})
+    from services.meetings.meeting_context import build_meeting_agent_config
+    with pytest.raises(AgentStateRefused, match="runs as the agent itself") as e:
+        asyncio.run(build_meeting_agent_config(
+            "team", {**_meeting("agent", creator), "role_cap": "viewer"}, "sid-4"))
+    assert "Your role here is viewer" in str(e.value)
+
+    class _Past(Exception):
+        pass
+
+    def _reached(*a, **k):
+        raise _Past()
+    monkeypatch.setattr(agent_store, "get_delegation_targets", _reached)
+    with pytest.raises(_Past):
+        asyncio.run(build_meeting_agent_config("team", _meeting("agent", creator), "sid-5"))

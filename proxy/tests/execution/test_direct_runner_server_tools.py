@@ -1,8 +1,8 @@
 """run_direct_stream and SERVER-side tools (Anthropic web_search / web_fetch /
 code_execution): the adapter's ``tool_result`` event becomes the dashboard's
-``tool_end`` so the tool row stops spinning (live-hit 2026-09-07 — every
-server tool row spun until the page reloaded); the runner never executes
-such a tool and never stores a tool message for it.
+``tool_end`` so the tool row stops spinning (every server tool row spun
+until the page reloaded); the runner never executes such a tool and
+never stores a tool message for it.
 """
 
 from __future__ import annotations

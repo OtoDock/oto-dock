@@ -1,0 +1,609 @@
+[
+ {
+  "peek": false,
+  "step": "peeked before any"
+ },
+ {
+  "all_done": false,
+  "background": [],
+  "chat_id": "",
+  "completed": [],
+  "descriptions": {},
+  "has_pending": false,
+  "labels": {},
+  "owed": [],
+  "peek": true,
+  "pending_count": 0,
+  "pending_stops": [],
+  "reviewed": [],
+  "same": true,
+  "seen": [],
+  "spawned": [],
+  "step": "made",
+  "task_to_tuid": {}
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {},
+  "has_pending": false,
+  "labels": {},
+  "owed": [],
+  "pending_count": 0,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [],
+  "spawned": [],
+  "step": "no task id",
+  "task_to_tuid": {}
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-1": "one"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]"
+  },
+  "owed": [],
+  "pending_count": 1,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1"
+  ],
+  "spawned": [
+   "ag-1"
+  ],
+  "step": "a background spawn",
+  "task_to_tuid": {
+   "ag-1": "tu-1"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [],
+  "pending_count": 2,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2"
+  ],
+  "step": "a spawn with a label alone",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [],
+  "pending_count": 3,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "step": "a bare spawn",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": false,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [],
+  "pending_count": 3,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "step": "an unknown end, not buffered",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": false,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [],
+  "pending_count": 3,
+  "pending_stops": [
+   "ag-4"
+  ],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3"
+  ],
+  "step": "an unknown end, buffered",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-4"
+  ],
+  "pending_count": 3,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "its spawn lands after",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": true,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "pending_count": 2,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "ag-1 done",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": false,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "pending_count": 2,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "ag-1 done again",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-4"
+  ],
+  "pending_count": 2,
+  "pending_stops": [],
+  "reviewed": [
+   "ag-1"
+  ],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "reviewed: one done, one running",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-1",
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-4"
+  ],
+  "pending_count": 2,
+  "pending_stops": [],
+  "reviewed": [
+   "ag-1"
+  ],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "ag-2 alive",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "description_for": [
+   "one",
+   "two",
+   ""
+  ],
+  "label_for": [
+   "\"one\" [ag-1]",
+   ""
+  ],
+  "silent_since": [
+   5.0
+  ],
+  "step": "lookups",
+  "task_for_tuid": [
+   "ag-2",
+   "",
+   ""
+  ],
+  "tuid_for": [
+   "tu-1",
+   ""
+  ]
+ },
+ {
+  "all_done": false,
+  "answer": [
+   "ag-3"
+  ],
+  "background": [
+   "ag-1"
+  ],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-1",
+   "ag-3",
+   "ag-4"
+  ],
+  "descriptions": {
+   "ag-1": "one",
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-1": "\"one\" [ag-1]",
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-4"
+  ],
+  "pending_count": 1,
+  "pending_stops": [],
+  "reviewed": [
+   "ag-1",
+   "ag-3"
+  ],
+  "seen": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "spawned": [
+   "ag-1",
+   "ag-2",
+   "ag-3",
+   "ag-4"
+  ],
+  "step": "ag-3 abandoned with one done and one unknown",
+  "task_to_tuid": {
+   "ag-1": "tu-1",
+   "ag-2": "tu-2",
+   "ag-4": "tu-4"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {
+   "ag-2": "two"
+  },
+  "has_pending": true,
+  "labels": {
+   "ag-2": "two"
+  },
+  "owed": [],
+  "pending_count": 1,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-2"
+  ],
+  "spawned": [
+   "ag-2"
+  ],
+  "step": "a turn's reset keeps the running one",
+  "task_to_tuid": {
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": true,
+  "answer": true,
+  "background": [],
+  "chat_id": "char-chat",
+  "completed": [
+   "ag-2"
+  ],
+  "descriptions": {
+   "ag-2": "two"
+  },
+  "has_pending": false,
+  "labels": {
+   "ag-2": "two"
+  },
+  "owed": [
+   "ag-2"
+  ],
+  "pending_count": 0,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [
+   "ag-2"
+  ],
+  "spawned": [
+   "ag-2"
+  ],
+  "step": "ag-2 done",
+  "task_to_tuid": {
+   "ag-2": "tu-2"
+  }
+ },
+ {
+  "all_done": false,
+  "answer": null,
+  "background": [],
+  "chat_id": "char-chat",
+  "completed": [],
+  "descriptions": {},
+  "has_pending": false,
+  "labels": {},
+  "owed": [],
+  "pending_count": 0,
+  "pending_stops": [],
+  "reviewed": [],
+  "seen": [],
+  "spawned": [],
+  "step": "reset with nothing running",
+  "task_to_tuid": {}
+ },
+ {
+  "answer": null,
+  "peek": false,
+  "step": "a reset of a session with none"
+ }
+]

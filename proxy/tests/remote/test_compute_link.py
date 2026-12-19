@@ -67,7 +67,6 @@ def test_the_rule_admits_a_loopback_link_that_claims_compute_under_the_key(key_o
 def test_the_retired_word_local_no_longer_refuses_the_link(monkeypatch):
     """Every install runs its sessions on compute machines: the key that
     kept them in the platform is not obeyed, so its word refuses no link."""
-    monkeypatch.setattr(app_config, "OTODOCK_COMPUTE_SESSIONS", "local", raising=False)
     assert satellite.compute_link_refusal(_scope(), {"compute": True}) == ""
 
 
@@ -87,8 +86,8 @@ def test_the_rule_refuses_the_internal_listener_a_forwarder_and_another_address(
     for name in sorted(lan_check.EDGE_SIGNALS):
         assert "forwarder" in satellite.compute_link_refusal(
             _scope(headers=[(name.decode(), "x")]), {"compute": True}), name
-    assert "does not link from 192.168.130.10" in satellite.compute_link_refusal(
-        _scope("192.168.130.10"), {"compute": True})
+    assert "does not link from 192.168.1.10" in satellite.compute_link_refusal(
+        _scope("192.168.1.10"), {"compute": True})
     assert "does not link from 172.18.0.5" in satellite.compute_link_refusal(
         _scope("172.18.0.5"), {"compute": True})
 
@@ -145,7 +144,7 @@ def test_a_compute_row_is_refused_before_its_secret_when_the_rule_says_so(key_on
     monkeypatch.setattr(remote_store, "get_remote_machine", lambda _mid: dict(_COMPUTE))
     monkeypatch.setattr(remote_store, "verify_machine_secret",
                         lambda *_a: pytest.fail("refused before the secret"))
-    ws = _Socket(_scope("192.168.130.10"))
+    ws = _Socket(_scope("192.168.1.10"))
     assert asyncio.run(satellite._admitted_machine(ws, "c-1", "right", {"compute": True})) is None
     assert ws.closed == (4009, "not_served") and "action" not in ws.sent[0]
 

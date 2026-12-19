@@ -19,10 +19,10 @@
 // meaning (green for "selected") needs a person.
 import { readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
 import { bareUtility, classProblem } from './lint/no-raw-palette.mjs'
+import { isEntry } from './brand/export.mjs'
 
 const FAMILY = {
   amber: 'status-warning', yellow: 'status-warning', orange: 'status-warning',
@@ -289,7 +289,7 @@ function files(path, out = []) {
   return out
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isEntry(import.meta.url)) {
   const args = process.argv.slice(2)
   const write = args.includes('--write')
   let total = 0

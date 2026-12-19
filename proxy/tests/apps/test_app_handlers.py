@@ -1,4 +1,4 @@
-"""App handlers (APPS.md "Handlers").
+"""App handlers.
 
 Load-bearing: a delivery is a row before it is a wake, with a lease, a
 retry schedule and a dead end; an on_schedule handler is a task row that
@@ -30,6 +30,7 @@ from api.apps import app_proxy
 from app import app
 from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
+from core import drain
 from core.session import session_state
 from services.apps import (
     app_deploy,
@@ -41,8 +42,9 @@ from services.apps import (
     call_rate,
     catalog,
 )
-from services.scheduler import runner, scheduler, shared
-from storage import database as task_store, db_app_deliveries as deliveries
+from services.scheduler import runner, scheduler
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries
 from storage.automation import trigger_store
 from storage.pg import get_conn
 
@@ -150,9 +152,11 @@ def _clean(monkeypatch):
     app_handlers._index_lock = None  # bound to the loop that first waits on it
     app_handlers.mark_dirty()
     monkeypatch.setattr(call_rate, "RESERVE", 1000.0)
+    from services.scheduler import firing
+    monkeypatch.setattr(firing, "_jitter", lambda lo, hi: 0.0)
     yield
     app.dependency_overrides.pop(get_current_user, None)
-    shared._shutting_down = False
+    drain._stopping = False
     app_supervisor._instances.clear()
     app_supervisor._locks.clear()
     app_handlers._drains.clear()
@@ -251,9 +255,9 @@ def test_deliveries_are_rows_first_with_a_lease_and_a_dead_end(agent_tree):
     assert deliveries.enqueue(row["id"], "ping", "trigger:gh", {}, event_id="run-1:7") is None
     assert deliveries.find_event(row["id"], "ping", "run-1:7")["id"] == first["id"]
     # A payload over the cap is trimmed to its small fields and still wakes
-    # the app (a big GitHub push carried hundreds of file names and the
-    # wake was lost — the VM pass, 2026-09-18); one that stays over the cap
-    # even so is a dead row with the reason.
+    # the app (a big GitHub push carries hundreds of file names and its
+    # wake would be lost); one that stays over the cap even so is a dead
+    # row with the reason.
     big = deliveries.enqueue(row["id"], "ping", "schedule",
                              {"ref": "refs/heads/main", "commits": "y" * (300 * 1024)})
     assert big["status"] == "pending"
@@ -337,7 +341,7 @@ def test_a_schedule_handler_is_a_task_row_that_never_opens_a_session(agent_tree,
     tid = rows[0]["id"]
     # The editor refuses the row; pause and resume work.
     ok, err = asyncio.run(scheduler.update_dynamic_task(tid, {"schedule": "* * * * *"}))
-    assert ok is False and "manifest" in err
+    assert ok is False and "app.json" in err
     assert asyncio.run(scheduler.pause_dynamic_task(tid)) and asyncio.run(scheduler.resume_dynamic_task(tid))
     # A fire is a run row and a delivery, never a session.
     sessions: list = []
@@ -353,7 +357,7 @@ def test_a_schedule_handler_is_a_task_row_that_never_opens_a_session(agent_tree,
     pend = deliveries.recent(row["id"])
     assert pend[0]["handler"] == "digest" and pend[0]["status"] == "pending"
     # Boot recovery never blind-fails an app run.
-    task_store.mark_orphaned_runs_failed()
+    task_store.end_many()
     assert task_store.get_run(run_id)["status"] == "pending"
     # A new cron re-crons the same row; a departed handler removes it.
     manifest["handlers"]["on_schedule"]["digest"]["cron"] = "30 8 * * *"
@@ -749,12 +753,12 @@ def test_the_sweep_holds_a_draining_app_and_shutdown_wakes_nothing(agent_tree, m
         called.append(row_)
 
     monkeypatch.setattr(app_supervisor, "ensure_up", never)
-    shared._shutting_down = True
+    drain._stopping = True
     try:
         asyncio.run(app_handlers.drain_due())
         asyncio.run(app_handlers.drain(row["id"]))
     finally:
-        shared._shutting_down = False
+        drain._stopping = False
     assert not called and deliveries.get(d["id"])["status"] == "pending"
 
 
@@ -784,6 +788,70 @@ def test_a_dormant_personal_app_presses_nothing_and_its_server_stays_down(agent_
     assert app_supervisor.get(row["id"]) is None
 
 
+def test_an_unpinned_app_wakes_on_nothing_until_it_is_pinned_again(agent_tree, monkeypatch):
+    """Unpin for everyone keeps the app's schedule, its trigger and its
+    approval, and wakes nothing while the app is unpinned: a scheduled tick
+    runs nothing, a platform event queues nothing, and a trigger's delivery
+    ends before the server is asked. Pinned again, the same schedule, event
+    and trigger wake it."""
+    from services.scheduler import trigger_manager
+    manifest = {"title": "Flow", "handlers": {"on_schedule": {"digest": {"cron": "0 7 * * *"}},
+                                              "on_event": {"refresh": ["task_finished"]},
+                                              "on_trigger": ["ping"]}}
+    row = _deploy_approved(agent_tree, "flow", manifest)
+    r = client.post("/v1/triggers", json={"name": "Ping", "scope": "agent", "agent": AGENT,
+                                          "app_slug": "flow", "handler": "ping"})
+    assert r.status_code == 200, r.text
+    trig_id = r.json()["trigger"]["id"]
+    (tid,) = [t["id"] for t in task_store.list_app_handler_tasks(row["id"])]
+    woken: list[str] = []
+
+    async def ensure_up(r):
+        woken.append(r["id"])
+        raise app_supervisor.AppUnavailable("held by the test", 60)
+
+    monkeypatch.setattr(app_supervisor, "ensure_up", ensure_up)
+    monkeypatch.setattr(app_handlers, "schedule_drain", lambda app_id: None)
+
+    async def wake_all(seen: set[str]) -> list[tuple[str, str, str]]:
+        """A scheduled tick, a platform event and a trigger's call, each
+        new delivery then fired as the drain fires it."""
+        task_def = scheduler._row_to_task(task_store.get_dynamic_task(tid))
+        await runner._execute_task(task_def, trigger_type="scheduled")
+        app_handlers.mark_dirty()
+        catalog.emit(["alice-sub"], AGENT, "tasks",
+                     {"id": "t1", "task_type": "scheduled",
+                      "last_run": {"id": "run-1", "status": "completed"}}, shared=True)
+        await asyncio.sleep(0.6)
+        await trigger_manager.fire_trigger(trigger_store.get_trigger(trig_id), {"n": 1},
+                                           trigger_source="agent:x/ping")
+        new = [d for d in deliveries.recent(row["id"]) if d["id"] not in seen]
+        for d in new:
+            await app_handlers._fire(deliveries.get(d["id"]))
+        return sorted((d["event"], deliveries.get(d["id"])["status"],
+                       deliveries.get(d["id"])["last_error"] or "") for d in new)
+
+    assert client.delete(f"/v1/apps/{row['id']}").status_code == 200
+    hidden = task_store.get_app(row["id"])
+    assert hidden["hidden"] and task_store.app_actions_approved(hidden)
+    assert [t["id"] for t in task_store.list_app_handler_tasks(row["id"])] == [tid]
+    assert asyncio.run(wake_all(set())) == [("trigger:ping", "dead", "the app is unpinned")]
+    assert woken == []
+
+    seen = {d["id"] for d in deliveries.recent(row["id"])}
+    out = _hook("deploy", {"slug": "flow", "visibility": "agent"}).json()
+    assert out["app_id"] == row["id"] and out["status"] != "pending approval", out
+    back = task_store.get_app(row["id"])
+    assert not back["hidden"] and task_store.app_actions_approved(back)
+    assert [t["id"] for t in task_store.list_app_handler_tasks(row["id"])] == [tid]
+    assert asyncio.run(wake_all(seen)) == [
+        ("schedule", "pending", "held by the test"),
+        ("task_finished", "pending", "held by the test"),
+        ("trigger:ping", "pending", "held by the test"),
+    ]
+    assert woken == [row["id"]] * 3
+
+
 def test_an_anonymous_action_call_learns_nothing_of_a_dormant_personal_app(monkeypatch):
     """The dormancy answer follows a verified step claim; without one the
     caller falls to the cookie path and its 401."""
@@ -792,7 +860,7 @@ def test_an_anonymous_action_call_learns_nothing_of_a_dormant_personal_app(monke
 
     from api.apps import app_actions, app_proxy
     monkeypatch.setattr(task_store, "get_app", lambda app_id: {"id": app_id, "username": "bob"})
-    monkeypatch.setattr(task_store, "personal_row_dormant", lambda row: True)
+    monkeypatch.setattr(task_store, "app_row_dormant", lambda row: True)
     monkeypatch.setattr(app_proxy, "step_caller", AsyncMock(return_value=None))
 
     class _Req:
@@ -840,6 +908,123 @@ def test_a_delta_with_no_running_loop_builds_no_coroutine(monkeypatch):
         app_handlers.on_feed_delta(["u"], AGENT, "tasks", {"last_run": "x"}, None)
         gc.collect()
     assert not [w for w in caught if "never awaited" in str(w.message)]
+
+
+def test_at_most_eight_apps_drain_at_once_and_the_ninth_waits_for_a_slot(monkeypatch):
+    """Ten apps with a due row each: eight fire at once, the other two wait
+    for a slot and fire as the first ones end. Read from the fires in flight,
+    never from a fixed wait."""
+    apps = [f"app-{n}" for n in range(10)]
+    due = {a: [{"id": f"d-{a}", "handler": "h"}] for a in apps}
+    monkeypatch.setattr(task_store, "get_app", lambda app_id: None)
+    monkeypatch.setattr(deliveries, "claim_next",
+                        lambda app_id, exclude_handlers=(): (due[app_id] or [None]).pop(0) if due[app_id] else None)
+
+    async def go() -> tuple[int, int, int]:
+        flying: set[str] = set()
+        most = 0
+        eight = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fire(d, *, as_step=False):
+            nonlocal most
+            flying.add(d["id"])
+            most = max(most, len(flying))
+            if len(flying) == app_handlers.MAX_DRAINS:
+                eight.set()
+            await release.wait()
+            flying.discard(d["id"])
+
+        monkeypatch.setattr(app_handlers, "_fire", fire)
+        for a in apps:
+            app_handlers.schedule_drain(a)
+        await asyncio.wait_for(eight.wait(), 10)
+        for _ in range(20):  # let every drain that could start reach its fire
+            await asyncio.sleep(0)
+        at_once = len(flying)
+        release.set()
+        tasks = list(app_handlers._drains.values())
+        fired = sum(await asyncio.wait_for(asyncio.gather(*tasks), 10))
+        return at_once, most, fired
+
+    at_once, most, fired = asyncio.run(go())
+    assert app_handlers.MAX_DRAINS == 8
+    assert at_once == most == 8 and fired == 10
+
+
+def test_eight_apps_with_a_steady_backlog_leave_a_slot_to_a_ninth(monkeypatch):
+    """A drain takes its slot for each fire, not for its whole backlog: while
+    eight apps each have fifty due rows, a ninth app's one row fires as soon
+    as one of their fires ends, never after their backlogs."""
+    busy = [f"busy-{n}" for n in range(app_handlers.MAX_DRAINS)]
+    due = {a: [{"id": f"d-{a}-{i}", "handler": "h"} for i in range(50)] for a in busy}
+    due["late"] = [{"id": "d-late", "handler": "h"}]
+    monkeypatch.setattr(task_store, "get_app", lambda app_id: None)
+    monkeypatch.setattr(deliveries, "claim_next",
+                        lambda app_id, exclude_handlers=(): due[app_id].pop(0) if due[app_id] else None)
+
+    async def on_the_loop(fn, /, *args, **kwargs):
+        return fn(*args, **kwargs)
+    # The two stand-ins answer at once. In a worker thread each, the fires
+    # would go in the order the threads end, not the order of the slots.
+    monkeypatch.setattr(app_handlers, "run_db", on_the_loop)
+
+    async def go() -> list[str]:
+        fired: list[str] = []
+        flying = 0
+        eight = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def fire(d, *, as_step=False):
+            nonlocal flying
+            flying += 1
+            if flying == app_handlers.MAX_DRAINS:
+                eight.set()
+            await gate.wait()
+            fired.append(d["id"])
+            flying -= 1
+
+        monkeypatch.setattr(app_handlers, "_fire", fire)
+        for a in busy:
+            app_handlers.schedule_drain(a)
+        await asyncio.wait_for(eight.wait(), 10)
+        app_handlers.schedule_drain("late")
+        slots = app_handlers._drain_slot()
+        for _ in range(10_000):  # the ninth drain waits for a slot
+            if slots._waiters:
+                break
+            await asyncio.sleep(0)
+        assert slots._waiters, "the ninth drain never waited for a slot"
+        gate.set()
+        tasks = list(app_handlers._drains.values())
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        return fired
+
+    fired = asyncio.run(go())
+    assert len(fired) == 50 * app_handlers.MAX_DRAINS + 1
+    # The slots go in the order they were asked for: the ninth app's row is
+    # the next fire after the eight that held them.
+    assert fired.index("d-late") == app_handlers.MAX_DRAINS
+
+
+def test_a_scheduled_tick_is_spread_as_a_task_s_and_a_run_now_is_not(agent_tree, monkeypatch):
+    """The clock's tick waits its jitter before the app is read; a press of
+    Run now goes at once."""
+    from services.scheduler import firing
+    row = _deploy_approved(agent_tree, "flow",
+                           {"title": "Flow", "handlers": {"on_schedule": {"digest": {"cron": "0 7 * * *"}}}})
+    (tid,) = [r["id"] for r in task_store.list_app_handler_tasks(row["id"])]
+    monkeypatch.setattr(app_handlers, "schedule_drain", lambda app_id: None)
+    order: list[str] = []
+    monkeypatch.setattr(firing, "_jitter", lambda lo, hi: order.append(f"jitter {lo}-{hi}") or 0.0)
+    real_get = task_store.get_app
+    monkeypatch.setattr(task_store, "get_app", lambda app_id: order.append("read") or real_get(app_id))
+    task_def = scheduler._row_to_task(task_store.get_dynamic_task(tid))
+    assert asyncio.run(app_handlers.fire_scheduled(task_def, trigger_type="scheduled"))
+    assert order[:2] == [f"jitter 0.0-{firing._CRON_JITTER_S}", "read"]
+    order.clear()
+    assert asyncio.run(app_handlers.fire_scheduled(task_def, trigger_type="manual"))
+    assert not [o for o in order if o.startswith("jitter")]
 
 
 def test_a_schedule_skips_its_ticks_while_the_release_that_brings_its_server_waits(

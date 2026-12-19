@@ -20,7 +20,7 @@ from core.events import chat_writer
 from core.events.common_events import TurnInput
 from core.events.stream_pump import _active_pumps, _pending_permissions
 from core.execution_layer import ASK_MODE, AUTO_REVIEW_MODE
-from core.session import engine_prompts, interactive_session
+from core.session import engine_prompts
 from core.session.session_state import (
     broadcast_chat_frame,
     pre_plan_mode,
@@ -130,8 +130,7 @@ class PromptController(_Host):
         # controller, the human answers permissions in the native TUI — drop a
         # (stale) dashboard response so it can't advance the agent out from
         # under them.
-        _ds_isess = interactive_session.get(self.session_id) if self.session_id else None
-        if _ds_isess is not None and _ds_isess.otodock_attached:
+        if self._machine_terminal_controls():
             pass
         elif await self._may_resolve_permission(rid):
             if resolve_permission(rid, approved) and self.chat_id:
@@ -169,9 +168,10 @@ class PromptController(_Host):
 
     async def _on_location_response(self, msg: dict, *, stream: StreamCtx | None = None):
         # Only a connection that views a session and may drive its chat
-        # answers for it (a read-only viewer of a shared chat never does).
+        # answers for it (a read-only viewer of a shared chat never does),
+        # and on a shared chat only the running turn's person.
         if not self.session_id or self._view_only or await self._deny_task_continue(
-                self.chat_id, quiet=True):
+                self.chat_id, quiet=True) or await self._refuse_card(str(msg.get("request_id") or "")):
             logger.info("WS dashboard: location answer dropped (not the driving connection)")
             return None
         if not resolve_location(msg["request_id"], {
@@ -188,8 +188,7 @@ class PromptController(_Host):
             # Plan review between turns — can happen normally or after session death
             # dual-control: ignore a dashboard plan-review response while a local
             # `otodock` terminal controls the session (it reviews in the native TUI).
-            _ds_isess = interactive_session.get(self.session_id) if self.session_id else None
-            if _ds_isess is not None and _ds_isess.otodock_attached:
+            if self._machine_terminal_controls():
                 return None
         rid = msg["request_id"]
         if not await self._may_resolve_permission(rid):
@@ -268,13 +267,12 @@ class PromptController(_Host):
                 )
                 await self._send(mode_frame(restored_mode, self.chat_id))
                 # The engine stays in Plan for the rest of the turn (the deny):
-                # its own mode follows when the turn ends.
-                self.pending_control_requests.append(
-                    ("set_permission_mode", {"mode": restored_mode}))
+                # its own mode follows at its next reply's start
+                # (``RemoteExecutionLayer.sync_engine_mode``).
             if implement_mode:
-                # The engine's own mode follows (the CLI's word for it) before
-                # the implement turn: queued, flushed between turns.
-                self.pending_control_requests.append(("set_permission_mode", {"mode": implement_mode}))
+                # The engine's own mode follows with the plan's answer
+                # (``engine_prompts._note_implement_mode``) when its call waits,
+                # else at the implement reply's start.
                 chat_writer.submit(
                     cast("str", self.chat_id),
                     functools.partial(task_store.update_chat, cast("str", self.chat_id),

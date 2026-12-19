@@ -31,6 +31,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 from _url_guard import validate_outbound_url
 
@@ -151,9 +152,8 @@ async def resolve_and_transcribe(
             headers={"Authorization": f"Bearer {PROXY_API_KEY}"},
         )
     if resp.status_code != 200:
-        raise TranscribeError(
-            f"transcription service returned {resp.status_code}: {resp.text[:300]}"
-        )
+        # What was not done, then the platform's own sentence for why.
+        raise TranscribeError(refused("The audio was not transcribed.", resp))
     return resp.json()
 
 
@@ -517,14 +517,16 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "transcript_json": {
                         "type": "string",
-                        "description": "Path to the transcript JSON (workspace-relative "
-                                       "or sandbox-absolute).",
+                        "description": "Path to the transcript JSON: a full path such as "
+                                       "/workspace/transcripts/talk.json. A relative path "
+                                       "starts in the session's own folder.",
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "Where to write the subtitles (workspace-relative or "
-                                       "sandbox-absolute). The format extension is appended "
-                                       "if missing.",
+                        "description": "Where to write the subtitles: a full path such as "
+                                       "/workspace/subtitles/talk.srt. A relative path starts "
+                                       "in the session's own folder. The format extension is "
+                                       "appended if missing.",
                     },
                     "format": {
                         "type": "string",

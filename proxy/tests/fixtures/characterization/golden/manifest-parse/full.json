@@ -50,8 +50,7 @@
      "input_type": "select",
      "key": "CHAR_MODE",
      "label": "Mode",
-     "required": true,
-     "user_overridable": true
+     "required": true
     },
     {
      "key": "CHAR_RAW",
@@ -127,12 +126,6 @@
      ],
      "token_url": "https://auth.example.test/token"
     },
-    "server_config_fields": [
-     {
-      "key": "CHAR_SMTP",
-      "label": "SMTP"
-     }
-    ],
     "service_account": true,
     "type": "per_user",
     "ui_type": "custom",

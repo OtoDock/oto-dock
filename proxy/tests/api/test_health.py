@@ -24,7 +24,7 @@ from tests.conftest import live_session_token
 PUBLIC = {"status", "service", "build", "state", "ready", "parts"}
 PARTS = {"database", "tools", "scheduler", "compute"}
 ADMIN_ONLY = {"version", "claude_cli_version", "codex_cli_version", "cli_versions",
-              "satellite_min_version", "loop", "log", "db", "fds", "work"}
+              "satellite_min_version", "loop", "check", "log", "db", "fds", "work"}
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +64,7 @@ def test_admin_health_carries_the_telemetry_for_an_admin_cookie(temp_db):
     assert r.status_code == 200, r.text
     body = r.json()
     assert ADMIN_ONLY <= set(body)
+    assert body["check"] == {"workers": 0}      # no pool is started in a test's process
     assert "lane_queues" in body["db"]
     assert set(body["fds"]) == {"open", "limit"}
     assert "claude" in body["cli_versions"]
@@ -307,3 +308,155 @@ def test_the_busy_or_idle_counters_are_the_drains(temp_db, monkeypatch):
     admin = _cookie_client("user-admin", "admin@test.com", "Admin User", "admin")
     assert 'otodock_open_work{kind="turns"} 2' in admin.get("/metrics").text
     assert admin.get("/v1/admin/health").json()["work"]["open"]["turns"] == 2
+
+
+@pytest.fixture
+def disk_told(monkeypatch):
+    """The admins' notices about the disk, as fired, and a disk whose free
+    space a test sets (100 GB, the keys at their defaults)."""
+    import shutil
+    from collections import namedtuple
+
+    import config
+    from services.notifications import notification_manager
+    usage = namedtuple("usage", "total used free")
+    gib = 1024 ** 3
+    state = {"free": 50 * gib, "told": []}
+
+    async def fire(**kw):
+        state["told"].append((kw["title"], kw["body"], kw["scope"], kw["source_id"]))
+        return []
+
+    def read(_path):
+        if isinstance(state["free"], Exception):
+            raise state["free"]
+        return usage(100 * gib, 0, state["free"])
+    monkeypatch.setattr(notification_manager, "fire_notification", fire)
+    monkeypatch.setattr(shutil, "disk_usage", read)
+    monkeypatch.setattr(config, "MIN_FREE_DISK_MB", 5120)
+    monkeypatch.setattr(config, "MIN_FREE_DISK_PCT", 5.0)
+    monkeypatch.setattr(config, "RUNNING_IN_DOCKER", False)
+    monkeypatch.setattr(health_parts, "_ping", lambda: None)
+    return state
+
+
+def _round() -> None:
+    """One round of the loop, and the notice it started, as the loop that
+    keeps running lets it finish."""
+    async def run():
+        await health_parts.sample_once()
+        if health_parts._notice_inflight is not None:
+            await health_parts._notice_inflight
+    asyncio.run(run())
+
+
+def test_the_disk_is_read_before_the_database_ping(temp_db, monkeypatch, disk_told):
+    from storage.files import disk_floor
+    order: list[str] = []
+    real = disk_floor.sample
+
+    def sample(*a, **kw):
+        order.append("disk")
+        return real(*a, **kw)
+    monkeypatch.setattr(disk_floor, "sample", sample)
+    monkeypatch.setattr(health_parts, "_ping", lambda: order.append("database"))
+    asyncio.run(health_parts.sample_once())
+    assert order == ["disk", "database"]
+    assert disk_floor.last() is not None and not disk_floor.full()
+
+
+def test_a_disk_that_cannot_be_read_stops_no_other_read(temp_db, disk_told):
+    disk_told["free"] = PermissionError(13, "Permission denied")
+    _round()
+    assert health_parts.parts()["database"] == "ok"
+    assert [t[0] for t in disk_told["told"]] == ["The server's disk is not watched"]
+    _round()
+    assert len(disk_told["told"]) == 1, "told once, not at every round"
+
+
+def test_the_admins_are_told_once_per_crossing(temp_db, disk_told):
+    from services.infra import disk_watch
+    from storage.files import disk_floor
+    gib = 1024 ** 3
+
+    def round_at(free_gb: float) -> list[str]:
+        disk_told["free"] = int(free_gb * gib)
+        before = len(disk_told["told"])
+        _round()
+        return [t[0] for t in disk_told["told"][before:]]
+    assert round_at(50) == []
+    assert round_at(9) == ["The server's disk is almost full"]
+    assert round_at(8) == []
+    assert round_at(4) == ["New work has stopped: the server's disk is full"]
+    assert disk_floor.full()
+    assert round_at(3) == []
+    assert round_at(7) == [], "from full back to low tells nothing"
+    assert not disk_floor.full()
+    # A restart tells nothing it told before: the level is kept.
+    disk_watch.reset_for_tests()
+    assert round_at(7) == []
+    assert round_at(20) == []
+    assert round_at(9) == ["The server's disk is almost full"]
+    title, body, scope, source_id = disk_told["told"][1]
+    assert (scope, source_id) == ("admin", "disk/full")
+    assert body.startswith("4 GB is free on the disk that holds the agents' files, ")
+    assert body.endswith("New chats, tasks and meetings start again when more than 5 GB is free.")
+
+
+def test_where_new_work_never_stops_the_notice_names_no_floor(temp_db, monkeypatch, disk_told):
+    """``OTODOCK_MIN_FREE_DISK_MB=0``, the percentage kept: the "almost
+    full" notice still comes, and says no line at which new work stops."""
+    import config
+    monkeypatch.setattr(config, "MIN_FREE_DISK_MB", 0)
+    disk_told["free"] = 4 * 1024 ** 3
+    _round()
+    [(title, body, _scope, source_id)] = disk_told["told"]
+    assert (title, source_id) == ("The server's disk is almost full", "disk/low")
+    assert body.startswith("4 GB of 100 GB is free on the disk that holds the agents' files, ")
+    assert body.endswith("Free some space on the server.") and "stop" not in body
+
+
+@pytest.mark.parametrize("hangs", ["get_platform_setting", "fire_notification"])
+def test_a_notice_that_hangs_never_holds_the_databases_read(temp_db, monkeypatch, disk_told, hangs):
+    """The notice reads and writes the database: frozen there, the round
+    still reads the database within its bound and says what it found."""
+    import threading
+    import time as _time
+
+    from services.notifications import notification_manager
+    from storage import database as task_store
+    release = threading.Event()
+    disk_told["free"] = 4 * 1024 ** 3
+    if hangs == "get_platform_setting":
+        monkeypatch.setattr(task_store, "get_platform_setting", lambda key: release.wait(10) and "")
+    else:
+        async def stuck(**_kw):
+            await asyncio.sleep(10)
+        monkeypatch.setattr(notification_manager, "fire_notification", stuck)
+
+    def frozen():
+        raise TimeoutError("no answer")
+
+    async def scene():
+        t0 = _time.monotonic()
+        await health_parts.sample_once()
+        first = (_time.monotonic() - t0, health_parts.parts()["database"])
+        monkeypatch.setattr(health_parts, "_ping", frozen)
+        await health_parts.sample_once()
+        release.set()
+        return first, health_parts.parts()["database"]
+    (took, ok_word), down_word = asyncio.run(scene())
+    assert took < health_parts.DB_BOUND_S + 1 and ok_word == "ok"
+    assert down_word == "down", "a frozen database reads down while the notice hangs"
+
+
+def test_a_notice_whose_record_fails_is_sent_once(temp_db, monkeypatch, disk_told):
+    from storage import database as task_store
+
+    def fails(key, value):
+        raise RuntimeError("the database refused the write")
+    monkeypatch.setattr(task_store, "set_platform_setting", fails)
+    disk_told["free"] = 4 * 1024 ** 3
+    for _ in range(3):
+        _round()
+    assert [t[0] for t in disk_told["told"]] == ["New work has stopped: the server's disk is full"]

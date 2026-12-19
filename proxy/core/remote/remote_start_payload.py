@@ -78,8 +78,31 @@ def _gateway_facts(bundles: dict) -> dict[str, dict]:
         if cred is None:
             continue
         facts[key] = {"upstream": cred.upstream, "path": cred.path, "header": cred.header,
-                      "proxy_local": bool(cred.proxy_local), "tunneled": cred.forwarded_here}
+                      "proxy_local": bool(cred.proxy_local), "tunneled": cred.forwarded_here,
+                      "as_written": cred.body_as_written}
     return facts
+
+
+def _session_denied(execution_path: str, config) -> tuple[str, ...]:
+    """What the session itself may not have, as the engine names it
+    (``session_denied_tools``: its tool limits, an outside person's picks, no
+    shell or web, a judge's read-only); () for an engine that ships them
+    otherwise (Codex's ``enabled_tools``)."""
+    from core.session.external_identity import is_external_ctx
+    from core.session.session_manager import get_layer_by_path
+    deny = getattr(get_layer_by_path(execution_path), "session_denied_tools", None)
+    if deny is None:
+        return ()
+    ctx = config.security_context
+    return tuple(deny(external=is_external_ctx(ctx), read_only=bool(getattr(ctx, "read_only", False)), ctx=ctx))
+
+
+def _refuse_an_unnamed_model(adapter, config) -> None:
+    """Every start of an engine that would pick its own model names one: the
+    one place every start frame passes, so no builder can send an empty
+    model and run at another price."""
+    if adapter.names_its_model and not (config.model or "").strip():
+        raise RuntimeError("This chat has no model. Pick a model for it and send your message again.")
 
 
 def _strip_private_carriers(env: dict) -> None:
@@ -142,6 +165,7 @@ class RemoteStartPayloadMixin(_Host):
         adapter = engine.remote_adapter()
         if adapter is None:
             raise RuntimeError(f"{engine.capabilities.display_name} cannot run remotely")
+        _refuse_an_unnamed_model(adapter, config)
 
         # Resolve the MOUNT username for CWD — "" for ANY agent-scope mount
         # (Shared-only human chats included, where ctx.username is set but the
@@ -195,9 +219,9 @@ class RemoteStartPayloadMixin(_Host):
         sat_port = valid_port(self._cm.tunnel_port(machine_id)) or sat_port
         if not sat_port:
             raise RuntimeError(
-                f"Satellite {machine_id[:8]} has not reported "
-                f"a local_tunnel_port in its capabilities — start_session "
-                f"requires satellite 0.4.0+."
+                f"The satellite on {machine_id[:8]} has not reported its local "
+                "link, so a session cannot start there. Restart the satellite on "
+                "that machine."
             )
         # Scope the session JWT to the user (mirror env_builder.py:77) so
         # user-scoped tunnel calls carry the right identity. The AgentConfig
@@ -211,13 +235,12 @@ class RemoteStartPayloadMixin(_Host):
             _user_sub = _db_us.get_user_sub_by_username(_sec_username) or ""
         # The start's riding part (``core/session/start_context.py``): a fresh
         # conversation holds none of it, on a compute machine too; a Codex
-        # start takes it through its start hook where the machine writes the
-        # hook (a compute machine reads the platform's own hooks).
+        # start takes it through its start hook, which every machine writes
+        # (a compute machine reads the platform's own hooks).
         from core.session import start_context
         if not config.resume:
             start_context.reset(session_id)
-        if start_context.engine_door(execution_path) == start_context.DOOR_HOOK and (
-                spawn is not None or self._cm.satellite_takes_start_context(machine_id)):
+        if start_context.engine_door(execution_path) == start_context.DOOR_HOOK:
             start_context.set_door(session_id, start_context.DOOR_HOOK)
         if spawn is not None:
             return self._compute_payload(session_id, config, execution_path, spawn,
@@ -292,15 +315,10 @@ class RemoteStartPayloadMixin(_Host):
             "multi_value_envs": config.multi_value_envs or {},
         }
 
-        # A terminal whose satellite runs the start hook asks for the start's
-        # riding part at each start, and so does a headless Codex session;
-        # a terminal whose satellite cannot gets it in its text, as before.
-        # Asked of every start there: the settings file is the scope's.
-        if self._cm.satellite_takes_start_context(machine_id):
-            payload["start_context_parts"] = start_context.HOOK_PARTS
-        elif config.interactive:
-            payload["system_prompt"] = (config.system_prompt or "") + await asyncio.to_thread(
-                start_context.inline_block, session_id)
+        # A terminal asks its start hook for the start's riding part at each
+        # start, and so does a headless Codex session. Asked of every start
+        # there: the settings file is the scope's.
+        payload["start_context_parts"] = start_context.HOOK_PARTS
 
         # The session's SSH agent socket on the machine: the
         # satellite opens it and forwards each message to the proxy's
@@ -330,6 +348,10 @@ class RemoteStartPayloadMixin(_Host):
 
         # The engine's part: its config dir, credential file, MCP config in
         # its format, resume handle, effort and sandbox mapping.
+        from services.infra import retention
+        retention_days = await asyncio.to_thread(retention.engine_record_days)
+        # Off the loop: the first read of the tools' labels loads their table.
+        denied = await asyncio.to_thread(_session_denied, execution_path, config)
         plan = adapter.start_payload(payload, RemoteStartContext(
             session_id=session_id,
             machine_id=machine_id,
@@ -342,6 +364,8 @@ class RemoteStartPayloadMixin(_Host):
             secret_bundle_keys=secret_bundle_keys,
             gateway=gateway,
             cm=self._cm,
+            retention_days=retention_days,
+            session_denied=denied,
         ))
         _strip_private_carriers(env)
         return plan
@@ -362,6 +386,7 @@ class RemoteStartPayloadMixin(_Host):
         adapter = get_layer_by_path(execution_path).remote_adapter()
         if adapter is None:
             raise RuntimeError(f"{execution_path} cannot run remotely")
+        _refuse_an_unnamed_model(adapter, config)
         env = spawn.env
         payload = {
             "permission_mode": config.permission_mode,

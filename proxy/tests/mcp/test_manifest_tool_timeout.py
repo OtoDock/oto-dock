@@ -178,7 +178,7 @@ def test_every_bundled_limit_reaches_every_engine(monkeypatch):
     assert checked == 9
 
 
-def test_the_bundled_long_running_servers_declare_ten_minutes():
+def test_the_bundled_long_running_servers_declare_ten_minutes_and_video_thirty():
     from tests._paths import CUSTOM_MCPS
     declared = {
         p.parent.name: json.loads(p.read_text()).get("server", {}).get("tool_timeout_sec")
@@ -187,7 +187,9 @@ def test_the_bundled_long_running_servers_declare_ten_minutes():
     long_running = {"image-gen-mcp", "video-gen-mcp", "music-gen-mcp", "tts-mcp", "transcribe-mcp",
                     "file-tools-mcp", "browser-mcp", "agent-creator-mcp", "mcps-mcp"}
     assert {n for n, v in declared.items() if v} == long_running
-    assert {declared[n] for n in long_running} == {600}
+    # A Seedance 2.5 shot of 30 seconds at 1080p can take longer than ten
+    # minutes: the video tool asks for the 30 that Claude Code's stdio allows.
+    assert {n: declared[n] for n in long_running if declared[n] != 600} == {}
 
 
 # --- server.starts: when a session starts the program ------------------------

@@ -225,7 +225,7 @@ def test_provision_failure_rolls_back_and_502(cascade):
     r = client.post("/v1/admin/phone/routes", json={
         "direction": "inbound", "did": "+30211", "phone_server_id": s["id"]})
     assert r.status_code == 502
-    assert "provider returned 500" in r.json()["detail"]
+    assert "The provider answered with code 500." in r.json()["detail"]
     # the row must NOT survive a failed provision
     assert client.get("/v1/admin/phone/routes").json()["routes"] == []
 

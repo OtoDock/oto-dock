@@ -2,14 +2,14 @@
  {
   "pty": [
    "\u001b[200~earlier\nhistory\n\n\u001b[201~",
-   "please redeploy the internal install and verify the card"
+   "please redeploy the reporting script and verify the card"
   ],
   "slot_acquired": [
    [
     "sid-cold-retry",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -27,7 +27,7 @@
     "closing": false,
     "cold_flush": {
      "attempts": 0,
-     "pending": "please redeploy the internal install and verify the card\r"
+     "pending": "please redeploy the reporting script and verify the card\r"
     },
     "composer_dirty": false,
     "exit_code": null,
@@ -40,10 +40,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_submit",
-     "_fire_submit"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -74,7 +70,7 @@
     "closing": false,
     "cold_flush": {
      "attempts": 0,
-     "pending": "please redeploy the internal install and verify the card\r"
+     "pending": "please redeploy the reporting script and verify the card\r"
     },
     "composer_dirty": false,
     "exit_code": null,
@@ -87,11 +83,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_cold_flush",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -99,11 +90,15 @@
   "step": "the Enter arms the watcher",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -115,7 +110,7 @@
  {
   "pty": [
    "\u001b[200~earlier\nhistory\n\n\u001b[201~",
-   "please redeploy the internal install and verify the card"
+   "please redeploy the reporting script and verify the card"
   ],
   "state": {
    "sid-cold-retry": {
@@ -123,7 +118,7 @@
     "closing": false,
     "cold_flush": {
      "attempts": 1,
-     "pending": "please redeploy the internal install and verify the card\r"
+     "pending": "please redeploy the reporting script and verify the card\r"
     },
     "composer_dirty": false,
     "exit_code": null,
@@ -136,12 +131,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_submit",
-     "_fire_submit",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -162,7 +151,7 @@
   "pty": [
    "\r",
    "\u001b[200~earlier\nhistory\n\n\u001b[201~",
-   "please redeploy the internal install and verify the card"
+   "please redeploy the reporting script and verify the card"
   ],
   "state": {
    "sid-cold-retry": {
@@ -170,7 +159,7 @@
     "closing": false,
     "cold_flush": {
      "attempts": 2,
-     "pending": "please redeploy the internal install and verify the card\r"
+     "pending": "please redeploy the reporting script and verify the card\r"
     },
     "composer_dirty": false,
     "exit_code": null,
@@ -183,12 +172,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_submit",
-     "_fire_submit",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -196,11 +179,15 @@
   "step": "unconfirmed: replay 2",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -226,7 +213,7 @@
     "event",
     "",
     "system",
-    "{\"type\": \"system\", \"subtype\": \"undelivered_input\", \"message\": \"please redeploy the internal install and verify the card\"}"
+    "{\"type\": \"system\", \"subtype\": \"undelivered_input\", \"message\": \"please redeploy the reporting script and verify the card\"}"
    ]
   ],
   "state": {
@@ -248,10 +235,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -259,11 +242,15 @@
   "step": "exhausted: the breadcrumb",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -284,7 +271,7 @@
    ]
   ],
   "pty": [
-   "please redeploy the internal install and verify the card",
+   "please redeploy the reporting script and verify the card",
    "\r"
   ],
   "slot_acquired": [
@@ -292,7 +279,7 @@
     "sid-cold-turn",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -323,12 +310,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -348,11 +329,15 @@
     12.0
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -362,16 +347,12 @@
    [
     "_fire_title_timer",
     30.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ]
  },
  {
   "pty": [
-   "please redeploy the internal install and verify the card",
+   "please redeploy the reporting script and verify the card",
    "\r"
   ],
   "slot_acquired": [
@@ -379,7 +360,7 @@
     "sid-cold-hook",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -410,10 +391,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -433,11 +410,15 @@
     12.0
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -448,7 +429,7 @@
  },
  {
   "pty": [
-   "please redeploy the internal install and verify the card",
+   "please redeploy the reporting script and verify the card",
    "x"
   ],
   "rows": [
@@ -456,7 +437,7 @@
     "event",
     "",
     "system",
-    "{\"type\": \"system\", \"subtype\": \"undelivered_input\", \"message\": \"please redeploy the internal install and verify the card\"}"
+    "{\"type\": \"system\", \"subtype\": \"undelivered_input\", \"message\": \"please redeploy the reporting script and verify the card\"}"
    ]
   ],
   "slot_acquired": [
@@ -464,7 +445,7 @@
     "sid-cold-typed",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -495,7 +476,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -527,7 +507,7 @@
     "sid-cold-short",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -558,7 +538,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -585,7 +564,7 @@
     "sid-cold-argv",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -616,7 +595,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }

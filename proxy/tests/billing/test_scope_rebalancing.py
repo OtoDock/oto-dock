@@ -34,6 +34,7 @@ def _reset():
     sp._throttled_hard.clear()
     sp._window_rests.clear()
     sp._scoped_rests.clear()
+    sp._unexplained.clear()
     sp._scope_rebalance_last.clear()
     sp._refresh_backoff.clear()
 
@@ -488,9 +489,9 @@ def _fable_full():
 
 class TestModelAwareRebalance:
     """A scope is judged and re-homed by the model its sessions run: the
-    chat rows carry it (the binding context does not). Live-observed
-    2026-09-11: Fable sessions were moved onto the account whose Fable
-    window was full, trading one refusal for another."""
+    chat rows carry it (the binding context does not). Else Fable
+    sessions are moved onto the account whose Fable window is full,
+    trading one refusal for another."""
 
     def _chat_model(self, model):
         return patch("storage.database.get_chat_by_session",

@@ -165,6 +165,22 @@ class TestResolveExecutionTarget:
             mock_agent.return_value = {"execution_target": "machine-agent"}
             result = resolve_execution_target("test-agent", user_sub="user-1")
             assert result == ("machine-user", None)
+    def test_a_chat_the_agent_works_in_skips_the_persons_override(self, mock_db):
+        """The agent's own place, and the person still counts for the
+        machine's every-role switch."""
+        from services.remote.remote_status import resolve_execution_target
+        mock_db.execute.return_value.fetchone.return_value = {
+            "machine_id": "machine-user", "status": "online", "user_sub": "user-1",
+            "agent_slug": "test-agent", "name": "my-laptop", "capabilities": "{}",
+        }
+        with patch("storage.agents.agent_store.get_agent") as mock_agent, \
+             patch("services.remote.remote_status.is_reachable", return_value=True), \
+             patch("core.placement.admits_every_role", return_value=True):
+            mock_agent.return_value = {"execution_target": "machine-agent"}
+            assert resolve_execution_target("test-agent", user_sub="user-1", role="editor",
+                                            own_override=False) == ("machine-agent", "all-roles-on-admin-remote")
+            assert resolve_execution_target("test-agent", user_sub="user-1", role="editor")[0] == "machine-user"
+
     def test_user_offline_falls_back_to_agent(self, mock_db):
         from services.remote.remote_status import resolve_execution_target
         # Only the per-agent query runs. Legacy global fallback gone.

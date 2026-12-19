@@ -5,9 +5,11 @@
  * the finished turn's live bubble gives way to its rows, and the post-done
  * refetch asks the server for a delta.
  */
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useChatStream } from '@/hooks/useChatStream'
+import { useChatStore } from '@/store/chatStore'
+import { CHAT_PHASE } from '@/lib/status/chat'
 
 const wsMock = vi.hoisted(() => ({
   streaming: true,
@@ -45,6 +47,9 @@ function row(id: number, role: string, content: string, chat = 'task-run-1') {
   return { id, chat_id: chat, role, content, event_type: null, event_data: null, created_at: '2026-10-01T00:00:00Z' }
 }
 
+// The hold reads the chat's status: each test starts with none.
+beforeEach(() => { useChatStore.setState({ byChat: {} }) })
+
 function texts(result: any): string[] {
   return result.current.messages.map((m: any) =>
     m.blocks.filter((b: any) => b.type === 'text').map((b: any) => b.content).join(''))
@@ -65,6 +70,42 @@ describe('a task chat delta', () => {
       messages: [row(2, 'assistant', 'one'), row(4, 'assistant', 'two'), row(3, 'user', 'sib', 'task-run-2')],
     }))
     expect(texts(result)).toEqual(['first', 'one', 'sib', 'two'])
+  })
+
+  it('a delta with no live attach ends the turn: its timer and its status', () => {
+    const { result } = renderStream()
+    act(() => captured.cb.onChatHistory({
+      type: 'chat_history', chat_id: 'task-run-1', agent: 'a', live_pending: true,
+      messages: [row(1, 'user', 'first')], has_more: false,
+    }))
+    act(() => result.current.setTurnStartTime(Date.now()))
+    act(() => useChatStore.getState().setStreaming('task-run-1'))
+    act(() => captured.cb.onChatHistoryDelta({
+      type: 'chat_history_delta', chat_id: 'task-run-1', agent: 'a', since_id: 1,
+      messages: [row(2, 'assistant', 'done')],
+    }))
+    expect(result.current.turnStartTime).toBeNull()
+    expect(useChatStore.getState().byChat['task-run-1']?.status).not.toBe(CHAT_PHASE.STREAMING)
+    expect(texts(result)).toEqual(['first', 'done'])
+  })
+
+  it("paints a held history at the chat's ready, and at once when the chat is ready already", () => {
+    act(() => useChatStore.getState().setStreaming('task-run-1'))
+    const { result } = renderStream()
+    act(() => captured.cb.onChatHistory({
+      type: 'chat_history', chat_id: 'task-run-1', agent: 'a', live_pending: true,
+      messages: [row(1, 'user', 'first')], has_more: false,
+    }))
+    expect(texts(result)).toEqual([])
+    act(() => useChatStore.getState().setReady('task-run-1'))
+    expect(texts(result)).toEqual(['first'])
+
+    const again = renderStream()
+    act(() => captured.cb.onChatHistory({
+      type: 'chat_history', chat_id: 'task-run-1', agent: 'a', live_pending: true,
+      messages: [row(1, 'user', 'first'), row(2, 'assistant', 'done')], has_more: false,
+    }))
+    expect(texts(again.result)).toEqual(['first', 'done'])
   })
 
   it('drops a delta for another chat and keeps the view', () => {

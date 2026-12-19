@@ -16,10 +16,11 @@ import pytest
 
 def _fake_conn(session_queues, exec_paths=None):
     """A minimal stand-in for SatelliteConnection (deregister only touches
-    session_queues / session_execution_paths / writer_task)."""
+    session_queues / session_execution_paths / turn_seqs / writer_task)."""
     return types.SimpleNamespace(
         session_queues=session_queues,
         session_execution_paths=exec_paths or {},
+        turn_seqs={},
         writer_task=None,
     )
 
@@ -337,3 +338,209 @@ def test_the_session_records_on_one_machine():
             execution_path="claude-code-cli", event_queue=asyncio.Queue())
     assert layer.session_ids_on("m-1") == ["a", "c"]
     assert layer.session_ids_on("m-3") == []
+
+
+# -- after a restart of the platform -------------------------------------------------------------
+
+
+def _iso(seconds_ago: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat()
+
+
+def _restarted(monkeypatch, machines, *, down_for: float | None = 60.0):
+    """A platform that started again ``down_for`` seconds after its down mark
+    (None: a day down, a restore, or a database with no marks), with these
+    machine rows."""
+    from datetime import datetime, timedelta, timezone
+
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    from services.infra import platform_marks
+    from storage import remote_store
+    down = None if down_for is None else datetime.now(timezone.utc) - timedelta(seconds=down_for)
+    monkeypatch.setattr(platform_marks, "_boot", platform_marks.Boot(stamped=True, down_since=down))
+    monkeypatch.setattr(remote_store, "get_all_remote_machines", lambda: machines)
+    return SatelliteConnectionManager()
+
+
+@pytest.mark.asyncio
+async def test_a_machine_connected_when_the_platform_last_lived_is_waited_for(monkeypatch):
+    """A send in the window after a restart waits for a machine heard from up
+    to the platform's down mark, as within one process's life."""
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(30), "paused": False}])
+    assert not cm.machine_dropped_recently("m")
+    await cm._seed_drops_at_start()
+    assert cm.machine_dropped_recently("m")
+
+
+@pytest.mark.asyncio
+async def test_a_machine_away_before_the_platform_stopped_is_away(monkeypatch):
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(3600), "paused": False},
+                                  {"id": "never", "last_seen": None, "paused": False}])
+    await cm._seed_drops_at_start()
+    assert not cm.machine_dropped_recently("m") and not cm.machine_dropped_recently("never")
+
+
+@pytest.mark.asyncio
+async def test_a_paused_machine_is_not_waited_for(monkeypatch):
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(30), "paused": True}])
+    await cm._seed_drops_at_start()
+    assert not cm.machine_dropped_recently("m")
+
+
+@pytest.mark.asyncio
+async def test_no_machine_is_waited_for_after_a_long_downtime(monkeypatch):
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(30), "paused": False}], down_for=None)
+    await cm._seed_drops_at_start()
+    assert not cm.machine_dropped_recently("m")
+
+
+@pytest.mark.asyncio
+async def test_a_machine_that_signs_in_before_the_seed_is_not_seeded(monkeypatch):
+    """The seed reads the store off the loop: a machine that signed in or
+    dropped meanwhile keeps what its own link said."""
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(30), "paused": False},
+                                  {"id": "d", "last_seen": _iso(30), "paused": False}])
+    cm._connections["m"] = _fake_conn({})
+    cm._last_drop_at["d"] = -1e9
+    await cm._seed_drops_at_start()
+    assert "m" not in cm._last_drop_at and cm._last_drop_at["d"] == -1e9
+
+
+@pytest.mark.asyncio
+async def test_the_monitor_seeds_before_its_first_look(monkeypatch):
+    cm = _restarted(monkeypatch, [{"id": "m", "last_seen": _iso(30), "paused": False}])
+    monitor = asyncio.ensure_future(cm.heartbeat_monitor())
+    await asyncio.sleep(0.2)
+    monitor.cancel()
+    await asyncio.gather(monitor, return_exceptions=True)
+    assert cm.machine_dropped_recently("m")
+
+
+# -- the computer's return -----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_turn_taken_back_at_its_computers_return_gets_its_whole_silence(monkeypatch):
+    """Nothing of a turn can be read while its computer is away, so the turn's
+    silence counts from the return: a turn whose engine wrote nothing while the
+    computer slept is not ended at the next look as silent for the whole time
+    away. A session the platform does not hold here is passed over."""
+    import time
+
+    from core.remote.remote_execution import RemoteExecutionLayer
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    from core.session import session_manager
+    cm = SatelliteConnectionManager()
+    cm.send_command = AsyncMock()
+    layer = RemoteExecutionLayer(cm)
+    monkeypatch.setattr(session_manager, "_remote_layer", layer)
+    away = time.monotonic() - 10_000.0
+    info = types.SimpleNamespace(last_event_at=away, last_activity=away)
+    layer._sessions["s"] = info
+    cm._connections["m"] = _fake_conn({"s": asyncio.Queue(), "other": asyncio.Queue()})
+    await cm.deregister("m")
+    back = time.monotonic()
+    conn = await cm.register("m", MagicMock(), {})
+    try:
+        assert info.last_event_at >= back and info.last_activity >= back
+    finally:
+        if conn.writer_task:
+            conn.writer_task.cancel()
+
+
+# -- a person's Stop or answer while the computer is away for a moment ----------------------------
+
+
+async def _dropped(cm, machine_id="m"):
+    cm._connections[machine_id] = _fake_conn({})
+    await cm.deregister(machine_id)
+
+
+async def _back(cm, machine_id="m"):
+    """The machine signs in again; what its new socket was sent, in order."""
+    import json
+    ws = AsyncMock()
+    conn = await cm.register(machine_id, ws, {})
+    await asyncio.sleep(0.05)
+    conn.writer_task.cancel()
+    return [json.loads(call.args[0]) for call in ws.send_text.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_given_while_the_computer_is_away_reaches_it_at_its_return():
+    """The person answers the agent's question while the laptop's network is
+    gone for a few seconds: the answer reaches the laptop when it is back, so
+    the agent does not wait for it for ever."""
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    cm = SatelliteConnectionManager()
+    await _dropped(cm)
+    answer = {"type": "control_response", "session_id": "s", "request_id": "r", "approved": True}
+    await cm.send_fire_and_forget("m", answer)
+    sent = await _back(cm)
+    assert sent[0] == answer and sent.count(answer) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stop_given_while_the_computer_is_away_reaches_it_at_its_return():
+    """A Stop, hard or soft, given while the machine is away for a moment stops
+    the turn there at its return, once, in the order it was given."""
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    cm = SatelliteConnectionManager()
+    await _dropped(cm)
+    soft = {"type": "interrupt_turn", "session_id": "s"}
+    hard = {"type": "abort", "session_id": "s"}
+    await cm.send_fire_and_forget("m", soft)
+    await cm.send_fire_and_forget("m", hard)
+    sent = await _back(cm)
+    assert sent[:2] == [soft, hard]
+    assert await _back(cm) == []          # once: a second sign-in sends nothing again
+
+
+@pytest.mark.asyncio
+async def test_what_waits_for_a_computer_goes_before_the_sign_ins_other_frames(monkeypatch):
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    from services.engines import token_fanout
+    cm = SatelliteConnectionManager()
+
+    async def catch_up(machine_id):
+        await cm.send_fire_and_forget(machine_id, {"type": "credentials_update", "session_id": "s"})
+
+    monkeypatch.setattr(token_fanout, "machine_signed_in", catch_up)
+    await _dropped(cm)
+    await cm.send_fire_and_forget("m", {"type": "abort", "session_id": "s"})
+    sent = await _back(cm)
+    assert [f["type"] for f in sent][:2] == ["abort", "credentials_update"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_for_a_computer_away_past_its_window_is_not_sent():
+    """Past the window a Stop is not kept, and one kept is dropped when the
+    machine comes back too late or the window ends while it is away."""
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    cm = SatelliteConnectionManager()
+    await _dropped(cm)
+    cm._last_drop_at["m"] -= 1000.0
+    await cm.send_fire_and_forget("m", {"type": "abort", "session_id": "s"})
+    assert await _back(cm) == []
+    await _dropped(cm)
+    await cm.send_fire_and_forget("m", {"type": "abort", "session_id": "s"})
+    cm._last_drop_at["m"] -= 1000.0
+    cm.drop_kept_past_window()
+    assert "m" not in cm._kept_frames
+    await _dropped(cm, "n")
+    await cm.send_fire_and_forget("n", {"type": "abort", "session_id": "s"})
+    cm._last_drop_at["n"] -= 1000.0
+    assert await _back(cm, "n") == []
+
+
+@pytest.mark.asyncio
+async def test_only_a_persons_stop_and_answer_wait():
+    """Terminal keys, a turn's end and every other frame sent while the machine
+    is away are dropped as before."""
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    cm = SatelliteConnectionManager()
+    await _dropped(cm)
+    for kind in ("pty_input", "stop_turn", "pty_close", "transcript_ack"):
+        await cm.send_fire_and_forget("m", {"type": kind, "session_id": "s"})
+    assert await _back(cm) == []

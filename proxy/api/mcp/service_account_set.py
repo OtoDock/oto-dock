@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from auth import github_reach
 from auth.providers import UserContext, get_current_user, require_user
+from services.mcp import tool_listing
 from storage import database as task_store
 from storage.identity import credential_store, oauth_app_kinds, service_account_set
 
@@ -252,6 +253,7 @@ async def add_service_account(
     if why == service_account_set.IDENTITY:
         raise HTTPException(409, IDENTITY)
     await _default_moved(mcp_name, agent_name, prior)
+    tool_listing.credential_arrived(mcp_name, agents=(agent_name,))
     warning = ""
     row = await asyncio.to_thread(_row_of, mcp_name, agent_name, body.account_label)
     if new_row and row is not None:
@@ -294,6 +296,8 @@ async def set_service_reach(
         raise HTTPException(409, IDENTITY)
     warning = ""
     row = await asyncio.to_thread(_row_of, mcp_name, agent_name, body.account_label)
+    if row is not None and github_apps.reach_digest(row) != github_apps.reach_digest(held):
+        await github_apps.reach_changed(mcp_name, agent_name, user.sub, body.account_label, personal=False)
     if row is not None and row.installation_id and (
             github_apps.binding_reach_of(row).digest() != github_apps.binding_reach_of(held).digest()):
         # The file the old reach was served from goes when no row uses it.
@@ -320,6 +324,7 @@ async def set_service_default(
             service_account_set.set_service_default_account, mcp_name, agent_name, body.account_label):
         raise HTTPException(404, _not_in_the_set(mcp_name, body.account_label))
     await _default_moved(mcp_name, agent_name, prior)
+    tool_listing.credential_arrived(mcp_name, agents=(agent_name,))
     return await _answer(agent_name, mcp_name, user.sub or "")
 
 

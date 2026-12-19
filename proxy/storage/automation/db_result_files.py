@@ -1,5 +1,5 @@
 """The files a delegated worker attached to its result, per run
-(``delegate_result_files``; PROJECTS.md "Result files").
+(``delegate_result_files``).
 
 One row per file the attach landed in the delegator's tree, named where it
 already was (the same tree), or skipped with its reason. The attach writes

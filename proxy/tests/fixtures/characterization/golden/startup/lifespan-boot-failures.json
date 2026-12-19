@@ -3,9 +3,11 @@
   "order": [
    "_boot_process",
    "_boot_database",
+   "_boot_recover_bin",
    "_boot_registrations",
    "_boot_mcps",
    "_boot_subscriptions",
+   "_boot_check_pool",
    "_boot_services",
    {
     "args": [
@@ -16,6 +18,18 @@
    }
   ],
   "raised": "_boot_arm failed"
+ },
+ "_boot_check_pool": {
+  "order": [
+   "_boot_process",
+   "_boot_database",
+   "_boot_recover_bin",
+   "_boot_registrations",
+   "_boot_mcps",
+   "_boot_subscriptions",
+   "_boot_check_pool"
+  ],
+  "raised": "_boot_check_pool failed"
  },
  "_boot_database": {
   "order": [
@@ -28,6 +42,7 @@
   "order": [
    "_boot_process",
    "_boot_database",
+   "_boot_recover_bin",
    "_boot_registrations",
    "_boot_mcps"
   ],
@@ -39,10 +54,19 @@
   ],
   "raised": "_boot_process failed"
  },
+ "_boot_recover_bin": {
+  "order": [
+   "_boot_process",
+   "_boot_database",
+   "_boot_recover_bin"
+  ],
+  "raised": "_boot_recover_bin failed"
+ },
  "_boot_registrations": {
   "order": [
    "_boot_process",
    "_boot_database",
+   "_boot_recover_bin",
    "_boot_registrations"
   ],
   "raised": "_boot_registrations failed"
@@ -51,9 +75,11 @@
   "order": [
    "_boot_process",
    "_boot_database",
+   "_boot_recover_bin",
    "_boot_registrations",
    "_boot_mcps",
    "_boot_subscriptions",
+   "_boot_check_pool",
    "_boot_services"
   ],
   "raised": "_boot_services failed"
@@ -62,6 +88,7 @@
   "order": [
    "_boot_process",
    "_boot_database",
+   "_boot_recover_bin",
    "_boot_registrations",
    "_boot_mcps",
    "_boot_subscriptions"

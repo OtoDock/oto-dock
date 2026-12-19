@@ -1,0 +1,89 @@
+{
+ "an older report's frames": {
+  "adoption_callback": [],
+  "claims_asked": [],
+  "reports": [],
+  "sent": []
+ },
+ "persisted": [],
+ "sessions": {
+  "adoption_callback": [
+   [
+    "sat-char-1",
+    [
+     {
+      "session_id": "h-1"
+     }
+    ],
+    [
+     {
+      "session_id": "h-2"
+     },
+     "junk"
+    ]
+   ]
+  ],
+  "reports": [
+   {
+    "complete": true,
+    "current": true,
+    "headless": [
+     "h-1",
+     "h-2"
+    ],
+    "machine_id": "sat-char-1",
+    "other_sessions": [
+     {
+      "session_id": "h-2"
+     }
+    ],
+    "report_id": "report-1",
+    "sessions": [
+     {
+      "session_id": "h-1"
+     }
+    ],
+    "terminals": [
+     "t-claimed",
+     "t-orphan"
+    ]
+   }
+  ],
+  "sent": []
+ },
+ "terminals": {
+  "adopted_open": "tok-2",
+  "claims_asked": [
+   [
+    "sat-char-1",
+    [
+     "t-claimed",
+     "t-orphan"
+    ]
+   ]
+  ],
+  "fed": [
+   {
+    "ack_offset": null,
+    "lines": [
+     "line one",
+     "line two"
+    ]
+   }
+  ],
+  "held_by_the_platform": [
+   "t-claimed"
+  ],
+  "report_before_sessions": [],
+  "sent": [
+   {
+    "open_token": "tok-1",
+    "session_id": "t-orphan",
+    "type": "pty_close"
+   }
+  ],
+  "statuses": [
+   "reconnected"
+  ]
+ }
+}

@@ -20,7 +20,9 @@ person changes it in the card).
 | **Display Name** `user.general.display-name` | text | The name other people see on your messages. | any | yes |
 | **Email** (Update Email, Confirm password to change email) `user.general.email` | text | The address you sign in with. Changing it asks for your password. *A local account only. An account from a sign-in provider shows it read only.* | any | no |
 | **Role** `user.general.role` | shown only | Your platform role. An administrator changes it under Admin, Users. | read only | no |
-| **Change Password** (Current password, New password, Confirm new password) `user.general.change-password` | a button | Sets a new password after you confirm the current one. *A local account only.* | any | no |
+| **Where you are signed in** (Sign out) `user.general.sign-in` | per a sign-in | Lists the browsers and apps signed in to your account. Sign out ends one of them. | any | no |
+| **Sign out everywhere else** `user.general.sign-out-everywhere-else` | a button | Signs out every other browser and app. Your API keys, your computers and your running chats keep working. | any | no |
+| **Change Password** (Current password, New password, Confirm new password, Also sign out of your other devices) `user.general.change-password` | a button | Sets a new password after you confirm the current one. Your other devices stay signed in unless you tick the box. *A local account only.* | any | no |
 | **Add a passkey** (+ Add another passkey, Create passkey, Name, e.g. This laptop) `user.general.add-passkey` | a button | Adds a passkey to sign in with, after you confirm your password. *A local account only, and only when OtoDock is open at its secure address.* | any | no |
 | **Passkey** (Rename, Remove, Passkey name, Password) `user.general.passkey` | per a passkey | Renames or removes one of your passkeys. Each change asks for your password. | any | no |
 | **Use an authenticator app** (+ Set up an authenticator app, Verify and enable, Remove, 000000) `user.general.authenticator-app` | a button | Adds time-based codes as a second factor, with recovery codes to keep. Remove takes it off again. *A local account only.* | any | no |
@@ -38,7 +40,8 @@ person changes it in the card).
 | Setting | Control | What it does | Who | Card |
 | --- | --- | --- | --- | --- |
 | **Add an account** (Add another account) `user.integrations.add-account` | a button | Signs you in to a service your agents use on your behalf, or saves its credentials. A service that takes one account offers no second. *A service is listed when a tool of one of your agents uses it.* | any | no |
-| **Connected account** (Set as default, This is the default account, Edit, Close, Connect, Reconnect, Disconnect, Remove, Save, Add account, Save token, Grant for whole tenant, Get device code) `user.integrations.account` | per a connected account of a service | One account of a service: its label, the services it reaches, the default star, and Reconnect, Disconnect or Remove. An agent you gave no account of the service uses the default. *A personal access token takes an optional account label. An account whose sign-in can no longer be renewed shows Reconnect needed with the reason.* | any | no |
+| **Connected account** (Set as default, This is the default account, Edit, Close, Connect, Reconnect, Disconnect, Remove, Save, Add account, Save token, Grant for whole tenant, Get device code) `user.integrations.account` | per a connected account of a service | One account of a service: its label, the services it reaches, the default star, and Reconnect, Disconnect or Remove. An agent you gave no account of the service uses the default. *A personal access token takes an optional account label. An account whose sign-in can no longer be refreshed shows Reconnect needed with the reason.* | any | no |
+| **Additional settings** `user.integrations.own-settings` | per your own value for a setting of an account | Some tools let you use your own value for a setting of an account, such as your own server's address. Leave a field empty to use the default. *In the form that adds or edits the account. Chats and tasks use a saved value from their next start.* | any | no |
 | **Use this account for specific agents** (Make default, Change, Read only, All repositories the account reaches, Search repositories) `user.integrations.agent-binding` | per an agent the account serves | Lets one of your agents use this account. An agent can have several accounts of a service and starts on its default one. On GitHub you can limit the repositories the agent reaches in your chats, or make it read only. | any | no |
 | **Install on GitHub** (Change on GitHub, Refresh) `user.integrations.installations` | per a GitHub App installation | Picks the repositories on GitHub this account reaches. Until the app is installed somewhere, the account reaches nothing. *A GitHub account connected through a GitHub App.* | any | no |
 | **+ Subscribe to events** (Subscribe as, Subscribe to, Event types, Create subscription) `user.integrations.subscribe-to-events` | a button | Subscribes to a service's events, for yourself or for an agent this account serves. A personal subscription fires your own triggers and apps. *A service with an event API. Subscribing as an agent needs the manager role on it, and a Personal-only agent is not offered.* | any | no |
@@ -52,6 +55,7 @@ person changes it in the card).
 | --- | --- | --- | --- | --- |
 | **Pair Machine** (Pair, Machine Name, Allow full filesystem access, Operating system) `user.remote-machines.pair-machine` | a button | Connects your own computer, so agents can run on it. The pair command runs once on that machine. *Hidden when the build lacks the feature. A notice replaces the page when an administrator turned user pairing off.* | any | no |
 | **Remove machine** (Confirm) `user.remote-machines.remove-machine` | per a machine you paired | Unpairs the machine. A machine an administrator paired for the platform is removed under Admin, Remote Machines. | any | no |
+| **Update now** (Auto-update, Update now anyway) `user.remote-machines.updates` | per a machine you paired | The version of OtoDock on your computer, its automatic updates and Update now. Update now waits until nothing runs there. | any | no |
 | **Allow full FS** `user.remote-machines.allow-full-fs` | per a machine you paired | On, agents can read and write any path your OS user can reach. Off, they stay in their agent folders and your home folder. The home folder limit is a guardrail, not full isolation. | any | no |
 | **Computer control** (Browser control, App connectors, Grant) `user.remote-machines.device-control` | per a machine you paired | Grants agents the mouse, keyboard and screen, a browser on this computer, or the applications on it. Turn one on only on a computer you trust them with. | any | no |
 | **Browser mode** (Playwright Extension token, Save token, Clear, Browser profile, Also let unattended runs like scheduled tasks, triggers, calls, meetings and API keys use this browser. Off, they cannot use it at all.) `user.remote-machines.browser-mode` | per a machine with browser control | A dedicated profile, or your own browser through the Playwright Extension and its token. Browser profile names the profile that has the extension. With a saved token you can also let unattended runs use it. *Shown once browser control is granted.* | any | no |
@@ -63,7 +67,7 @@ person changes it in the card).
 | --- | --- | --- | --- | --- |
 | **Connect your Claude account** (Connect your ChatGPT account, Add another account, Connect, Open, Copy, Try again, Authorization code) `user.ai-engines.connect-account` | a button | Signs in to your Claude or ChatGPT subscription, so your own chats and agents run on it. The Claude popup uses the browser's session at platform.claude.com. | any | no |
 | **Use an API key instead** (Add, API key, Label, optional) `user.ai-engines.use-api-key` | a button | Saves an API key of the engine's vendor in place of a subscription. | any | no |
-| **Subscription** (Reconnect, Remove) `user.ai-engines.subscription` | per a connected account or API key | One connected account, with its status and usage windows. Reconnect revives an expired login or renews one that ends soon. Remove takes it off. | any | no |
+| **Subscription** (Reconnect, Remove) `user.ai-engines.subscription` | per a connected account or API key | One connected account, with its status and usage windows. Reconnect refreshes a login that expired or ends soon. Remove takes it off. | any | no |
 | **Personal use** `user.ai-engines.personal-use` | per a connected account | Use this account for your own chats. | any | no |
 | **Shared with agents** `user.ai-engines.shared-with-agents` | per a connected account | Add this account to the shared subscriptions your agents use. *Platform administrators only.* | admin | no |
 
@@ -109,7 +113,7 @@ person changes it in the card).
 
 | Setting | Control | What it does | Who | Card |
 | --- | --- | --- | --- | --- |
-| **Chat audio policy** (Add provider) `admin.platform.audio` | per a speech provider | The chat audio policy: Native only, Native preferred, Platform only or User's choice. Also the speech providers with their keys, voices and defaults. | admin | no |
+| **Chat audio policy** (Add provider, Dictation limit) `admin.platform.audio` | per a speech provider | The chat audio policy: Native only, Native preferred, Platform only or User's choice. The dictation limit, from 1 to 60 minutes. Also the speech providers with their keys, voices and defaults. | admin | no |
 
 ### Admin, Setup, Phone
 
@@ -138,14 +142,17 @@ person changes it in the card).
 | **Clean up old chat session files** `admin.platform.session-cleanup` | on or off | Chats left untouched for the set period lose their session files, here and on the machines they ran on. Their full history stays saved. | admin | yes |
 | **Clean up old uploads** `admin.platform.working-files-cleanup` | on or off | Uploads left untouched for the set period spend 7 days in the Recover bin, then go for good. | admin | yes |
 | **Archive of removed people** (Enabled) `admin.platform.archive-cleanup` | on or off | A removed person's folders are kept in an archive for the set number of days, then deleted. | admin | yes |
-| **Automatic MCP Updates** (Enabled) `admin.platform.mcp-auto-updates` | on or off | Once a week, in a quiet window, OtoDock applies available updates to community MCPs. Only failures notify admins. | admin | yes |
+| **MCPs** `admin.platform.mcp-auto-updates` | on or off | Community MCPs update by themselves once a week. | admin | yes |
+| **Apps** `admin.platform.community-apps-auto-updates` | on or off | Community apps update by themselves once a week. A version that changes what an app can do waits for a manager. | admin | yes |
+| **Skills** `admin.platform.community-skills-auto-updates` | on or off | Community skills update by themselves once a week. A version that changes more than their text waits for an admin. | admin | yes |
+| **Agents** `admin.platform.community-agents-auto-updates` | on or off | Community agents update by themselves once a week. | admin | yes |
 
 ### Admin, Users
 
 | Setting | Control | What it does | Who | Card |
 | --- | --- | --- | --- | --- |
 | **Add User** (Invite link, Temporary password) `admin.users.add-user` | a button | Adds a person with an invite link or a temporary password. | admin | no |
-| **User** (Platform role, Agent access, Platform API, Reset password, Delete) `admin.users.user` | per a person | A person's platform role and their role on each agent. Also whether they may use the platform's API credentials, a password reset and deletion. | admin | no |
+| **User** (Platform role, Agent access, Platform API, Where the user is signed in, Reset password, Delete) `admin.users.user` | per a person | A person's platform role and their role on each agent. Also whether they may use the platform's API credentials, where the user is signed in, a password reset and deletion. | admin | no |
 
 ### Admin, Usage
 
@@ -160,6 +167,12 @@ person changes it in the card).
 | **MCP server** (Check Updates, Install, Browse Community, Update, Switch, Revert to catalog, Forget) `admin.mcp-servers.server` | per an installed MCP | Every installed tool with its switch, settings, instances and updates. Install takes a ZIP, Browse Community the catalog. | admin | no |
 | **Keep running** `admin.mcp-servers.keep-running` | per a tool in its own container | A tool in its own container stops after 15 idle minutes by default. It starts again at its next use. Keep running keeps it up and uses memory all the time. *Not on a hosted install, where every tool sleeps when idle. A tool that runs with the platform has no switch.* | admin | no |
 | **Let the browser open pages on your local network** `admin.mcp-servers.browser-local-network` | on or off | Turned on, the browser reaches what this server reaches. Changing it restarts the browser. *Not on a hosted install. Callers and outside people lose the browser while it is on.* | admin | no |
+
+### Admin, Community Apps
+
+| Setting | Control | What it does | Who | Card |
+| --- | --- | --- | --- | --- |
+| **Agent** (Add an app, Update, Remove) `admin.community-apps.agent` | per an agent and its community apps | Every agent with the apps it has from the community catalog. Update takes a newer version, and Remove ends its updates. | admin | no |
 
 ### Admin, Skills
 

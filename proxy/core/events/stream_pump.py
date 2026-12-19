@@ -8,8 +8,9 @@ Runs independently of WebSocket connections:
 
 Execution-layer agnostic: consumes CommonEvent (not ClaudeStreamChunk).
 
-Module-level state (_active_pumps, _pending_permissions) lives here and is
-imported by ws/dashboard.py; _session_cumulative_cost and _GOAL_UNSET are
+Module-level state (_active_pumps here, _pending_permissions in
+pump_prompts.py and re-exported here) is imported by ws/dashboard.py;
+_session_cumulative_cost and _GOAL_UNSET are
 defined beside the handlers in pump_event_handlers.py and re-exported here
 for the tests.
 """
@@ -22,26 +23,62 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, cast
 
 import psycopg
 
-from core import drain
+from core import background, drain
 from core.events import (
-    artifact_events,
     chat_writer,
     input_queue,
-    tool_roles,
     turn_checkpoint,
     turn_ending,
 )
-from core.events.artifact_events import artifact_event_from_perm_item
 from core.events.pump_event_handlers import (  # _GOAL_UNSET and the cost map are re-exported here for the tests
     _GOAL_UNSET,
-    PumpEventHandlers,
     _session_cumulative_cost,
 )
+from core.events.pump_loop import PumpLoopMixin
+from core.events.pump_persist import (  # noqa: F401
+    DELEGATE_TOOL,
+    _recovery_suppress_flush,
+    suppress_recovery_flush,
+)
+from core.events.pump_prompts import (  # noqa: F401
+    _RETRY_QUIET_S,
+    _call_key,
+    _pending_permissions,
+)
+from core.events.pump_queue import (
+    PRESS_STEERED,
+    STEER_ACCEPTED,
+    VOID,
+)
+from core.events.pump_rows import (  # noqa: F401
+    _open_turn_row,
+    _record_usage,
+    _serialize_turn_rows,
+    _stored_binding,
+)
+from core.events.pump_viewers import (
+    _ViewerQueue,
+)
 from core.events.replay_overlap import ReplayOverlap
+from core.events.stored_wakes import (  # noqa: F401
+    _stored_wake_chats,
+    note_stored_wake,
+    store_chat_wake,
+    stored_wakes_noted,
+    take_stored_wake,
+)
+from core.events.tool_fees import paid_tool, untold
+from core.events.turn_cards import (  # noqa: F401
+    _card_frame,
+    _pass_takes,
+    shelve_undelivered,
+    the_pass_takes_it,
+    turn_ended_block,
+    undelivered_card,
+)
 from services.notifications import notification_manager
 from storage import database as task_store
 from storage.automation import run_status
@@ -49,17 +86,10 @@ from storage.chat import open_turns
 from storage.pg import run_db
 from ws import chat_phase, wire_events as wire
 
-#: The platform's own delegate MCP tool: its call renders as the delegate
-#: pill from the proxy's ``delegate_spawn`` frame, never as a tool block
-#: (the dashboard's skip set carries the same name — ``lib/tools/roles.ts``).
-DELEGATE_TOOL = "mcp__delegation-mcp__delegate"
-from core.background import spawn
+# isort: split
 from core.events.bg_command_state import get_bg_command_registry
 from core.events.common_events import (
-    ARTIFACT_TURN,
-    BG_REVIEW_TURN,
-    ERROR,
-    PRODUCER_DONE,
+    ERROR,  # noqa: F401
     QUEUE_TURN,
     TEXT,
     THINKING,
@@ -67,12 +97,11 @@ from core.events.common_events import (
     CommonEvent,
     TurnInput,
 )
-from core.permission_modes import ASK_MODE
-from core.session import session_kind
+from core.session import session_kind, turn_holder
 from core.session.session_state import (
+    SystemPrompt,
     _chat_streaming_state,
     get_subagent_registry,
-    prompt_waits,
 )
 
 # Min seconds between workflow_progress WS forwards per workflow (the live
@@ -107,26 +136,6 @@ _VIEWER_QUEUE_MAX = 2048
 # Pump-local item (not a wire type): the viewer fell behind and must resync
 # through a resume (chat_history, then a fresh live_state).
 PUMP_RESYNC = "resync"
-# A card retired because its hook caller went away is followed by the
-# hook's retry of the same call (hooks/permission_gate.py: a stream that
-# died silently is noticed at its 150 s read timeout, then retried with
-# backoff): the retry's card shows without a second ping until this long
-# after the retire; a later retry pings again.
-_RETRY_QUIET_S = 180.0
-# The drivers whose turns never ping for a held prompt: a task run reports
-# by its notification mode, a meeting turn is not the person's own.
-_NO_PING_DRIVERS = (session_kind.TASK.source_type, session_kind.MEETING.source_type)
-
-
-class _ViewerQueue(asyncio.Queue):
-    """One subscriber's queue. Only ``bounded`` ones (dashboard viewers) are
-    cut at ``_VIEWER_QUEUE_MAX``; phone and duplex keep every frame (their
-    consumers speak the text)."""
-
-    def __init__(self, bounded: bool) -> None:
-        super().__init__()
-        self.bounded = bounded
-        self.overflowed = False
 
 
 def _delta_key(event_type: str, payload: dict) -> tuple | None:
@@ -146,77 +155,19 @@ def _delta_key(event_type: str, payload: dict) -> tuple | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Module-level state for dashboard streaming
-# ---------------------------------------------------------------------------
-
-# Pending permission prompts per session (survives WebSocket reconnects)
-_pending_permissions: dict[str, dict] = {}  # session_id -> perm event data
-
-# A pump-internal event (never a layer's): a message the engine took into
-# the running turn, put on the pump's own event queue by ``record_steer`` so
-# its row lands in stream order. ``{"item": QueuedInput, "extra_meta",
-# "frame_extra"}``.
-STEER_ACCEPTED = "steer_accepted"
-
 # Active stream pumps per chat — decoupled from WebSocket connections.
 # When a WS detaches (chat switch, browser close), the pump keeps running.
 # When a WS reconnects, it attaches to the existing pump for live updates.
 _active_pumps: dict[str, "ChatStreamPump"] = {}  # chat_id -> pump
 
-# Chats whose in-flight turn will be RE-ADOPTED from the satellite after a
-# proxy restart (Mode C). During graceful shutdown the pump must NOT persist
-# the partial turn's blocks or cost — the recovery replay re-persists the
-# full turn, so a shutdown flush would duplicate content + double-count cost.
-_recovery_suppress_flush: set[str] = set()  # chat_id
-# Chats whose cut turn the continue pass takes (``the_pass_takes_it``): their
-# lost ending writes no card, which would tell the person to send again.
-_pass_takes: set[str] = set()  # chat_id
-
-# The platform is ending (the lifespan's shutdown began): a turn whose pump
-# ends now without its engine's result or a typed ending was cut by the
-# restart, and its open-turn record stays for the boot's closing row.
-_platform_ending = False
-
-
-def note_platform_ending() -> None:
-    """The platform is stopping: called at its stop signal and again as the
-    first step of the graceful shutdown (``startup``). From here a turn the
-    stop cuts keeps its open-turn record, and nothing new starts
-    (``core.drain``)."""
-    global _platform_ending
-    _platform_ending = True
-    drain.note_stopping()
-
-
-def note_platform_running() -> None:
-    """The platform starts (the lifespan's first step): nothing is ending."""
-    global _platform_ending
-    _platform_ending = False
-    drain.note_running()
-
-
-def _open_turn_row(chat_id: str, token: str, session_id: str, kind: str, run_id: str,
-                   plan: str) -> None:
-    """The turn's open-turn row with what a continue of it needs: who the
-    session runs as (its own security context, never a caller's word), its
-    mode and its machine. Synchronous: the chat's lane."""
-    from core.session import session_state
-    ctx = session_state.get_session_security(session_id) if session_id else None
-    username = getattr(ctx, "username", "") or ""
-    open_turns.open_turn(
-        chat_id, token, session_id, kind=kind, run_id=run_id, plan=plan,
-        person=(task_store.get_user_sub_by_username(username) or "") if username else "",
-        mode=session_state.recorded_session_mode(session_id) if session_id else "",
-        machine_id=getattr(getattr(ctx, "placement", None), "machine_id", "") or "",
-    )
 
 
 def pending_preview_snapshot(chat_id: str, file_id: str) -> str | None:
     """The snapshot of a document push the chat's pump holds for the turn's
-    flush (pushed this turn, not yet persisted), None when there is none. A
-    save from the document pane refreshes that version rather than the
-    file's previous one. Read on the loop."""
+    flush (pushed this turn; a checkpoint may have saved its row already,
+    the same version), None when there is none. A save from the document
+    pane refreshes that version rather than the file's previous one. Read on
+    the loop."""
     pump = _active_pumps.get(chat_id)
     if pump is None:
         return None
@@ -224,122 +175,13 @@ def pending_preview_snapshot(chat_id: str, file_id: str) -> str | None:
     return (evt or {}).get("snapshot_id") or None
 
 
-def the_pass_takes_it(chat_id: str) -> None:
-    """The chat's open turn ends lost and the continue pass carries it on
-    (a machine that came back without its session): its pump writes the
-    turn's rows and no card. The mark goes with the pump's end."""
-    _pass_takes.add(chat_id)
-
-
-def suppress_recovery_flush(chat_id: str) -> None:
-    """Mark a chat's in-flight turn for satellite re-adopt: its pump skips the
-    durable turn-block + cost persist so the post-restart replay doesn't
-    duplicate them, and leaves the turn's open-turn record. The rows a steer
-    or a checkpoint saved early stay: their ranges are in that record, and the
-    adoption deletes them before the replay writes the whole turn
-    (``run_recovery._recover_session``); a turn nothing replays keeps them,
-    with the boot's closing row."""
-    _recovery_suppress_flush.add(chat_id)
-
-
-def _evict_latest(blocks: list[dict], kind: str) -> None:
-    """Remove the LATEST block of ``kind`` (a placeholder the real artifact
-    or its failure replaces) from a block list, in place."""
-    for i in range(len(blocks) - 1, -1, -1):
-        if blocks[i].get("type") == kind:
-            blocks.pop(i)
-            return
-
-
-def undelivered_card(items: "list[TurnInput]", *, reason: str = wire.UNDELIVERED_QUEUED,
-                     ) -> dict | None:
-    """The undelivered-input card of queued messages nothing will send: the
-    ``system`` block a ``reason: queued`` row stores (and a viewing socket is
-    sent live), the texts joined as ``queue_cleared`` joins them and the
-    attachments named. None when there is nothing to show."""
-    text = "\n\n".join(i.text for i in items if i.text)
-    names = [m.get("name") or (m.get("path") or "").rsplit("/", 1)[-1]
-             for i in items for m in (*i.image_meta, *i.files)]
-    names = [n for n in names if n]
-    if names:
-        text = (text + "\n\n" if text else "") + "Attached: " + ", ".join(names)
-    if not text:
-        return None
-    return {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_UNDELIVERED_INPUT,
-            "reason": reason, "message": text}
-
-
-def shelve_undelivered(chat_id: str, items: "list[TurnInput]", *,
-                       reason: str = wire.UNDELIVERED_QUEUED) -> None:
-    """Queued messages nothing will send, kept in their chat as one
-    undelivered-input card (the system row an abandoned terminal flush writes
-    too) on the chat's writer lane, so the person finds the text there and
-    sends it again (``undelivered_card``). ``reason`` says why (the wire's
-    ``UNDELIVERED_*`` words)."""
-    if not chat_id or not items:
-        return
-    block = undelivered_card(items, reason=reason)
-    if block is None:
-        return
-    chat_writer.submit(
-        chat_id,
-        functools.partial(task_store.add_chat_message, chat_id, "event", "",
-                          event_type=wire.SYSTEM, event_data=json.dumps(block)),
-        label="undelivered_input",
-    )
-    logger.info("chat=%s: %s queued message(s) nothing sent, "
-                "kept as an undelivered-input card", chat_id[:8], len(items))
-
-
-def _card_frame(ending: turn_ending.TurnEnding, err_msg: str,
-                typed: turn_ending.TurnEnding | None) -> dict:
-    """The error frame a turn's card goes out with: the engine's own words for
-    a typed ending, the ending's line otherwise, and the line a caller on the
-    phone hears when it has one."""
-    frame = {"pump_type": wire.PUMP_ERROR,
-             "message": err_msg if typed else ending.line(),
-             "reason": ending.reason, "resets_at": ending.resets_at}
-    if ending.spoken():
-        frame["say"] = ending.spoken()
-    return frame
-
-
-def turn_ended_block(ending: "turn_ending.TurnEnding") -> dict:
-    """The ``system`` block of a turn's typed ending (subtype
-    ``turn_ended``): the reason, the line the card shows, the engine's
-    detail, a limit's reset and an exited process's code."""
-    block: dict[str, Any] = {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_TURN_ENDED,
-             "reason": ending.reason, "message": ending.line(),
-             "detail": ending.detail, "resets_at": ending.resets_at}
-    if ending.exit_code is not None:
-        block["exit_code"] = ending.exit_code
-    return block
-
-
-#: Chats holding a wake stored while another turn had them: the next pump's
-#: end on the chat replays it (``_replay_stored_wakes``), so a wake refused
-#: by a phone, voice or meeting turn is not left for the next warmup.
-_stored_wake_chats: set[str] = set()
-
-
-def note_stored_wake(chat_id: str) -> None:
-    """A wake was stored on ``chat_id``: its next pump end replays it."""
-    _stored_wake_chats.add(chat_id)
-
-
-def stored_wakes_noted() -> bool:
-    """Whether any chat holds a wake stored in this process: the word a
-    caller asks before a lookup it would otherwise spend on nothing."""
-    return bool(_stored_wake_chats)
-
-
-def take_stored_wake(chat_id: str) -> bool:
-    """Whether ``chat_id`` held a stored wake, its mark taken: one replay
-    takes it (a pump's end or the release of a session)."""
-    if chat_id not in _stored_wake_chats:
-        return False
-    _stored_wake_chats.discard(chat_id)
-    return True
+def replay_noted_wakes(chat_id: str) -> None:
+    """Replay the wakes stored on ``chat_id`` once, when this process noted
+    one there (``note_stored_wake``): what held them back, a turn, a session
+    or a terminal, has just gone. One replay takes the mark. Call it on the
+    loop."""
+    if chat_id and take_stored_wake(chat_id):
+        _spawn_replay(chat_id)
 
 
 async def _replay_stored_wakes(chat_id: str) -> None:
@@ -355,159 +197,21 @@ async def _replay_stored_wakes(chat_id: str) -> None:
         logger.exception("chat=%s: the stored wakes' replay failed", chat_id[:8])
 
 
-_replays: set[asyncio.Task] = set()
+#: The owner of a chat's stored wakes replayed at a turn's end (``core.background``).
+REPLAY_OWNER = "wake-replay"
+
+#: The endings of a turn whose chat the pass takes that the pass carries on
+#: (``cut_by_machine``): the machine's lost marker, and an engine's error or
+#: exit that reached the pump in the same instant ahead of it.
+_PASS_TAKES_ENDINGS = frozenset({turn_ending.LOST, turn_ending.ERROR, turn_ending.EXITED})
 
 
 def _spawn_replay(chat_id: str) -> None:
-    task = asyncio.create_task(_replay_stored_wakes(chat_id))
-    _replays.add(task)
-    task.add_done_callback(_replays.discard)
+    background.spawn(_replay_stored_wakes(chat_id), name=f"replay-{chat_id[:8]}", owner=REPLAY_OWNER,
+                     at_stop=background.FINISH)
 
 
-# The "needs your input" pings in flight (``ChatStreamPump._ping_needs_input``).
-_pings: set[asyncio.Task] = set()
-
-
-def _call_key(perm_data: dict) -> str:
-    """One tool call's identity across the hook's retries: its name and input."""
-    return f"{perm_data.get('tool_name') or ''}\0" + json.dumps(
-        perm_data.get("tool_input") or {}, sort_keys=True, default=str)
-
-
-def store_chat_wake(chat_id: str, prompt: str, person: str = "") -> bool:
-    """Store ``prompt`` as the chat's durable wake for ``person``, the person
-    the chat's turn runs as, at their role on the chat's agent now; "" names
-    no person. The redelivery sweep runs a stored person's wake as them
-    (TASKS.md "Stored wakes"). True when stored. Synchronous: call it on the
-    DB executor or the chat's writer lane."""
-    role = ""
-    if person:
-        from auth.providers import acting_role_of
-        agent = (task_store.get_chat(chat_id) or {}).get("agent") or ""
-        role = acting_role_of(person, agent)
-    stored = bool(task_store.append_pending_delegate_wake(
-        chat_id, prompt, person=person, role=role))
-    if stored:
-        note_stored_wake(chat_id)
-    return stored
-
-
-def _serialize_turn_rows(blocks: list[dict]) -> list[tuple[str, str, str, str]]:
-    """``(role, content, event_type, event_data)`` rows for the writer, built
-    ON THE LOOP: the block dicts are shared with live_state and keep changing
-    afterwards (a plan_review action, badge flags), and json.dumps on a worker
-    thread while the loop mutates one would raise mid-insert. The meeting
-    badge lookup is an agent_store cache read."""
-    rows: list[tuple[str, str, str, str]] = []
-    for block in blocks:
-        artifact = artifact_events.kind_of(block["type"])
-        if artifact is not None and not artifact.saved:
-            # A transient transcode skeleton — never persisted. If a turn
-            # ends while a transcode is still running, the placeholder is
-            # dropped rather than frozen into history (the table says which
-            # kinds; every non-artifact block is a row).
-            continue
-        if block["type"] == wire.LIVE_TEXT:
-            meeting_agent = block.get("_meeting_agent")
-            meta: dict = {"note": True} if block.get("note") else {}
-            if meeting_agent:
-                from storage.agents import agent_store
-                ad = agent_store.get_agent(meeting_agent)
-                meta.update({
-                    "agent_slug": meeting_agent,
-                    "agent_display_name": (ad or {}).get("display_name", meeting_agent),
-                    "agent_color": (ad or {}).get("color", ""),
-                    "badge": "meeting",
-                })
-            rows.append(("assistant", block["content"], "", json.dumps(meta) if meta else ""))
-        else:
-            stored = block
-            if artifact is not None and any(k in block for k in artifact_events.LIVE_ONLY_KEYS):
-                stored = {k: v for k, v in block.items() if k not in artifact_events.LIVE_ONLY_KEYS}
-            rows.append(("event", "", block["type"], json.dumps(stored)))
-    return rows
-
-
-def _stored_binding(session_id: str) -> dict | None:
-    """The session's persisted pool binding, None when it has none or the
-    read failed (the usage then goes to ``default``, as before)."""
-    from storage.billing import subscription_store
-    try:
-        row = subscription_store.get_session_binding(session_id)
-    except psycopg.Error:
-        logger.debug("usage snapshot: subscription lookup failed", exc_info=True)
-        return None
-    return row if isinstance(row, dict) else None
-
-
-def _record_usage(chat_row: dict, snap: dict) -> None:
-    """Record one usage_records row for the LLM + one per (provider, model)
-    for any per-tool MCP costs accumulated this turn — from the cost job, on
-    the DB executor, with the pump's values snapshotted on the loop.
-
-    The LLM row is always written (even at $0 cost) so token counts and the
-    message_count survive — analytics depends on them. MCP rows are only
-    written when their cost is positive.
-    """
-    try:
-        from config import get_model_provider
-        from services.billing import usage_service
-
-        chat_model = chat_row.get("model", "")
-        llm_provider = get_model_provider(chat_model) or "anthropic"
-        llm_cost = max(0.0, round(snap["llm_cost_delta"], 6))
-
-        common = {
-            "user_sub": chat_row.get("user_sub"),
-            "agent": chat_row.get("agent", ""),
-            "scope": snap["scope"],
-            "source_type": snap["source_type"],
-            "source_id": snap["chat_id"],
-        }
-        # Agent scope must mean platform-paid. A Shared-only agent's human
-        # chat mounts agent scope but runs on the interacting USER's
-        # subscription (the chat row's owner is the synthetic agent::{slug},
-        # not a person) — bill it to the payer so it lands in their Usage
-        # tab, not the agent bucket. Platform-paid sources (tasks, phone,
-        # meetings, service sessions) acquire agent-scope and have no payer,
-        # so they are untouched.
-        if snap["scope"] == "agent" and snap["payer"]:
-            common["user_sub"] = snap["payer"]
-            common["scope"] = "user"
-
-        rows: list[dict] = [{
-            **common,
-            "cost_usd": llm_cost,
-            "input_tokens": snap["input_tokens"],
-            "output_tokens": snap["output_tokens"],
-            "cache_read": snap["cache_read"],
-            "cache_write": snap["cache_write"],
-            "message_count": 1,
-            "provider": llm_provider,
-            "model": chat_model,
-            "source_key": snap["sub_id"],
-        }]
-        for (provider, model), cost in snap["mcp_cost_by_key"].items():
-            if cost <= 0:
-                continue
-            rows.append({
-                **common,
-                "cost_usd": round(cost, 6),
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_read": 0,
-                "cache_write": 0,
-                "message_count": 0,
-                "provider": provider,
-                "model": model,
-            })
-
-        usage_service.record_turn_usage(rows)
-    except (ImportError, psycopg.Error) as e:
-        logger.error("Failed to record usage: %s", e)
-
-
-class ChatStreamPump(PumpEventHandlers):
+class ChatStreamPump(PumpLoopMixin):
     """Decoupled stream processor for chat turns.
 
     Runs independently of WebSocket connections:
@@ -567,6 +271,9 @@ class ChatStreamPump(PumpEventHandlers):
         self._delta_sent_at = float("-inf")
         self._delta_timer: asyncio.TimerHandle | None = None
         self._abort_requested = False  # abort() sets; drives the resumed-task run-status close
+        # The run a person's turn on a finished task chat took up again, as the
+        # turn's open found it: the turn's close ends that run, no other.
+        self._flipped_run: list[str | None] = []
         self._task: asyncio.Task | None = None
         # Terminal engine/provider error, if the stream died on one. The
         # event loop BREAKS on ERROR, so a non-empty value here is terminal
@@ -578,11 +285,18 @@ class ChatStreamPump(PumpEventHandlers):
         # a limit, an error, an exit, a silence, a loss); the runner and the
         # delegator read it.
         self.last_ending: turn_ending.TurnEnding | None = None
+        # The engine answered something of this pump's turns (a text, a
+        # thought, a tool call): a limit that ends the turn then cut work
+        # the conversation holds (``session_delivery.refusal_of``).
+        self.answered = False
         # The platform's own stop ended the turn: its open-turn record stays
         # and the chat gets neither a card nor abort flags here. What the
         # chat reads is the continue pass's to write after the restart
         # (``services/scheduler/continue_pass.py``).
         self.cut_by_platform = False
+        # The platform's stop aborted the pump (``note_cut_by_stop``): its cut
+        # is settled when the loop ends (``_settle_stop_cut``).
+        self._stop_cut_noted = False
         # The task run that drives this pump ("" for a chat's own turn), for
         # the turn's record.
         self.run_id = ""
@@ -591,6 +305,28 @@ class ChatStreamPump(PumpEventHandlers):
         # through the reload (``chat_reload.schedule_for_limit``), a run's in
         # its next round (``TaskRun._limit_round``).
         self.limit_continues = False
+        # The stored wakes and notes this pump's turn took from the chat's
+        # store (a page's turn, a server turn's record): its end puts them
+        # back when its prompt was never handed to the session (``sent``, the
+        # layer's mark, ``handed``), or when the engine refused the turn at
+        # once. Once put back (``_carried_back``) the pump sends nothing.
+        self.carried: list[dict] = []
+        self.sent = False
+        self._carried_back = False
+        # The mark's state across this pump's sends: the last one not yet
+        # known taken, and how many were (a later send's refusal leaves
+        # the first turn's records sent).
+        self._send_open, self._sends_taken = False, 0
+        # A system prompt that carries stored records, while it is sent
+        # (``send_system_prompt``).
+        self.sending: SystemPrompt | None = None
+        # The system prompt whose engine turn runs in the stream (from its
+        # ``ENGINE_TURN_SENT``), and whether that turn answered anything.
+        self._prompt_turn: SystemPrompt | None = None
+        self._prompt_answered = False
+        # A headless rung's echo pump: a refusal at once is put back by the
+        # rung (``delivery._keep_refused``), never here.
+        self.refusal_is_the_rungs = False
         # A truncated replay's walk against the rows the turn saved before
         # the cut (``core/events/replay_overlap.py``), set by the recovery.
         self.replay_overlap: ReplayOverlap | None = None
@@ -601,13 +337,25 @@ class ChatStreamPump(PumpEventHandlers):
         # The run already took its one round after a limit (``TaskRun``).
         self.limit_round_taken = False
 
-        # Spoken utterances and the plan's implement message (never a typed
-        # message: those wait in the chat's own queue, input_queue.py), shared
+        # The plan's implement message (never a typed or spoken message:
+        # those wait in the chat's own queue, input_queue.py), shared
         # with a producer that drains them as its next turn while the queue
         # is open (``queue_message``); one left at the close is kept in the
         # chat as an undelivered card.
         self.message_queue: list[TurnInput] = []
         self._leftover_messages: list[TurnInput] = []
+        # Messages steered into the running turn with nothing from the engine
+        # since (cleared at its next event), and those a lost, exited or
+        # silent ending left so: the card at the pump's end tells their
+        # authors.
+        self._steers_unread: list[input_queue.QueuedInput] = []
+        self._steers_lost: list[input_queue.QueuedInput] = []
+        # An app's notes steered into the running turn with nothing from the
+        # engine since (``_unread_presses_wait``), and how many the engine
+        # took in this engine turn: at most ``artifact_events.QUEUE_CAP``,
+        # back to 0 when a turn begins (``_engine_turn_begins``).
+        self._presses_unread: list[dict] = []
+        self.press_steers = 0
         # Accept jobs this pump has in flight (a steer's row, a drained
         # batch's rows, a run's review rows): a resume drains the chat's lane
         # before its cut.
@@ -615,6 +363,12 @@ class ChatStreamPump(PumpEventHandlers):
         # The person pressed Stop (``ws/dashboard_dispatch._on_abort``): the
         # queue was returned there, nothing is returned at the end.
         self.stopped = False
+        # Who stopped it (``chat_rebuild.STOP_BY_PERSON`` or
+        # ``STOP_BY_PLATFORM``), set beside ``stopped`` by each door through
+        # ``chat_rebuild.mark_stopped``, which keeps a person's: only a
+        # person's Stop of this turn spends a wake's tries
+        # (``session_delivery.stopped_by_person``).
+        self.stop_by = ""
         # The chat is being deleted (``end_for_delete``): the turn ends now,
         # no alert fires, no title is asked, the queue goes to nobody.
         self.deleting = False
@@ -657,11 +411,21 @@ class ChatStreamPump(PumpEventHandlers):
         # as one (the dashboard and duplex turns): a system prompt left on
         # the queue at close is stored as their wake. "" stores no person.
         self.wake_person: str = ""
+        # The person the session's context names (``spender.session_person``):
+        # a system prompt the pump never ran is kept for them.
+        self.identity: str = ""
         # A turn the platform itself started with no socket (a delegated
         # result, a wake): the person its session was started for and what
         # started it (``lanes._run_echo_turn_pumped``). Both empty otherwise.
         self.driven_for: str = ""
         self.driven_by: str = ""
+        # The person a run's turns are for when nobody types them: a lane's
+        # typist (``TaskDefinition.typist``), whose limit its tools' fees
+        # count in (``pump_rows.fee_owner``). "" for none.
+        self.fee_person: str = ""
+        # Who typed the engine turn the pump runs now (``typed_by``).
+        self._typed_by: str = ""
+        self.convener: str | None = None  # a meeting's convener ("" the agent's own)
         # Artifact-interaction queue (shared with producer closure) — pending
         # otodock.send payloads from display_ui artifacts, delivered as their
         # own framed turn(s) at the boundary (ws/artifact_interactions.py).
@@ -678,7 +442,7 @@ class ChatStreamPump(PumpEventHandlers):
         self.artifact_leftover: list[dict] = []
 
         # Subagent spawn/finish tracking is authoritative in the per-session
-        # SubagentRegistry (core/session/session_state.py), keyed by session_id —
+        # SubagentRegistry (core/session/state/subagents.py), keyed by session_id —
         # the SubagentStop hook reaches it out-of-band, and it's id-keyed so
         # parallel agents finishing out of order are tracked correctly.
         # Live dynamic-workflow trees (keyed by tool_use_id) — last WS-forward
@@ -717,6 +481,8 @@ class ChatStreamPump(PumpEventHandlers):
         self._tool_seen = 0  # tool calls this pump — the title tool-count trigger
         self._active_tools: dict[str, dict] = {}
         self._pending_previews: dict[str, dict] = {}  # file_id -> latest preview (flushed at turn end)
+        # file_id -> the row a save wrote for its held preview, and the block
+        self._preview_rows: dict[str, tuple[turn_checkpoint.RowRef, dict]] = {}
         # Armed by a preview flush; _save_turn_blocks then prunes this chat's
         # unreferenced version-pinned snapshots (reference-driven GC — must run
         # AFTER the flushed rows persist, or their snapshots look orphaned).
@@ -728,9 +494,19 @@ class ChatStreamPump(PumpEventHandlers):
         # `_total_cost_delta - sum(_mcp_cost_by_key.values())` would drift due
         # to float subtraction; tracking it directly avoids that.
         self._llm_cost_delta = 0.0
-        # Per-(provider, model) MCP cost accumulated this turn — one
-        # usage_records row per key at PRODUCER_DONE. See mcp_cost_engine.
-        self._mcp_cost_by_key: dict[tuple[str, str], float] = {}
+        # MCP cost accumulated this turn by provider, model, the person the
+        # call was made for and whose account the tool ran on — one
+        # usage_records row per key at PRODUCER_DONE (``pump_rows.fee_owner``).
+        self._mcp_cost_by_key: dict[tuple[str, str, str, str], float] = {}
+        # A meeting's turns by the account and the payer that served the
+        # speaker (the orchestrator stamps them on each cost event): one usage
+        # row each at PRODUCER_DONE, so an account's card and cap count them.
+        self._meeting_cost_by_account: dict[tuple[str, str | None], float] = {}
+        # The MCP calls started and not answered (step id -> tool), and the
+        # ids of the answers read (``_on_tool_answer``).
+        self._open_calls: dict[str, str] = {}
+        self._cut_calls: list[str] = []
+        self._answered_calls: set[str] = set()
         # Seed from previous pump's last CLI cost (cumulative per process)
         self._last_session_cost = _session_cumulative_cost.get(session_id, 0.0)
         self._cost_saved = False
@@ -787,548 +563,30 @@ class ChatStreamPump(PumpEventHandlers):
         # (``wake_capture``): no driven turn to replay after a restart.
         self.records_engine_turn = False
 
-    # Tools that have dedicated events (task_spawn, plan_mode, the delegate
-    # pill) — skip tool persistence: by ROLE, plus the platform's own
-    # delegate MCP tool (the dashboard's skip set names the same constant).
-    _SKIP_TOOL_PERSIST_ROLES = frozenset({tool_roles.SUBAGENT, tool_roles.PLAN_ENTER, tool_roles.PLAN_EXIT})
-
-    @classmethod
-    def _skips_tool_persist(cls, name: str) -> bool:
-        return tool_roles.role_of(name) in cls._SKIP_TOOL_PERSIST_ROLES or name == DELEGATE_TOOL
 
     @property
     def is_done(self) -> bool:
         return self._done
 
     @property
-    def has_viewers(self) -> bool:
-        """Whether any consumer (a dashboard viewer, a phone or duplex
-        stream) is attached to the pump now."""
-        return bool(self._ws_queues)
+    def typed_by(self) -> str:
+        """The person who typed the engine turn the pump runs now ("" for a
+        turn nobody typed: a wake, a result, a review, an app's message),
+        set by its producer at each turn: a chat lane that turn delegates is
+        attended only by them (``api/tasks/delegation``), and a continue of
+        the turn after a cut is typed only by them (the open-turn row keeps
+        it, ``open_turns.set_typist``)."""
+        return self._typed_by
 
-    def attach(self, *, bounded: bool = False) -> asyncio.Queue:
-        """Attach a WS consumer. Returns queue to read pump events from.
-
-        Fan-out: every attached consumer gets every frame. A second viewer
-        (another device/tab of the same user, or a teammate on a shared chat)
-        must never displace the first — the old single-slot steal made the
-        viewers' 3s `_task_pump_poll` fight over the stream, wholesale-reloading
-        the chat on every takeover (the "chat refreshes mid-generation" bug).
-
-        The pending delta goes to the existing viewers BEFORE the new queue
-        joins: the newcomer's live_state snapshot already holds its text.
-        ``bounded`` (dashboard viewers) caps the queue (``_ViewerQueue``). A
-        pump that already ended answers ``pump_ended`` at once.
-        """
-        self._flush_deltas()
-        q = _ViewerQueue(bounded)
-        if self._ended:
-            q.put_nowait({"pump_type": wire.PUMP_ENDED})
-        self._ws_queues.append(q)
-        return q
-
-    def detach(self, q: asyncio.Queue):
-        """Detach ONE WS consumer's queue. Pump continues independently.
-
-        ``q`` is the queue the caller received from :meth:`attach` — removing
-        it never touches other viewers' queues, so a stale detach (an old
-        socket's close path racing a new viewer) is inherently harmless.
-        """
-        with contextlib.suppress(ValueError):
-            self._ws_queues.remove(cast("_ViewerQueue", q))
-
-    async def end_for_delete(self, timeout: float = 5.0) -> None:
-        """The chat is being deleted: the turn ends now and the pump's rows
-        and turn-end job are queued on the chat's lane before the route
-        queues the row delete. Stopped and deleting (no alert, no title,
-        the queue returned to nobody: its rows go with the chat), the
-        session told (a settling run ends), the interactions and system
-        prompts dropped, the producer ended on the hard path (the session
-        is closed right after), then the pump's task awaited within
-        ``timeout``. A pump already done but still unwinding is awaited the
-        same way."""
-        self.stopped = True
-        self.deleting = True
-        self._title_armed = False
-        if self.session_id:
-            from core.session import session_events
-            session_events.note_stop(self.session_id)
-        self.cancel_all_artifacts()
-        self.message_queue.clear()
-        self.system_queue.clear()
-        if not self._done:
-            self.abort()
-        if self._task is not None and not self._task.done():
-            ended, _ = await asyncio.wait({self._task}, timeout=timeout)
-            if not ended:
-                logger.warning(
-                    "chat=%s: the pump did not end within %.0fs of the chat's delete; "
-                    "the row delete goes ahead of its last writes", self.chat_id[:8], timeout)
-
-    def abort(self):
-        """Kill the producer — pump will exit its loop."""
-        self._abort_requested = True
-        self.producer.cancel()
-        # Flip live-state agents/delegates/workflows inactive so a late
-        # live_state snapshot (e.g. a reconnect after the abort) can't resurrect
-        # cleared work — the frontend badges derive from these blocks' active
-        # flags. The dicts are the same refs held in live_blocks, so this also
-        # updates the ordered reconstruction list.
-        live = _chat_streaming_state.get(self.chat_id)
-        if live:
-            for a in live.get("active_agents", []):
-                a["active"] = False
-            for d in live.get("active_delegates", []):
-                d["active"] = False
-            for c in live.get("active_commands", []):
-                c["active"] = False
-            for w in live.get("workflows", {}).values():
-                w["active"] = False
-
-    async def resolve_active_permission(self):
-        """Current permission resolved. Forward next from buffer if any."""
-        if self._permission_active is not None:
-            rid = self._permission_active.get("request_id") or ""
-            self._pinged.pop(rid, None)
-            if self._permission_active.get("event_type") == wire.ITEM_PLAN_REVIEW:
-                self._reviews_answered[rid] = time.monotonic()
-        self._permission_active = None
-        live = _chat_streaming_state.get(self.chat_id)
-        if live:
-            live["pending_permission"] = None
-
-        if self._permission_buffer:
-            # Show next queued permission
-            next_perm = self._permission_buffer.pop(0)
-            await self._show_permission(next_perm)
-        else:
-            # No more pending — clear reconnect storage
-            _pending_permissions.pop(self.session_id, None)
-            self._note_card(None)
-
-    def _note_card(self, perm_data: dict | None) -> None:
-        """The card this turn waits on, on its open-turn record, so a turn
-        the stop cuts while it waits is continued knowing it. Under the stop
-        nothing clears it: a hook request the closing sockets cancelled
-        retires its card here, and the person never answered."""
-        if not self._turn_token or (perm_data is None and drain.stopping()):
+    @typed_by.setter
+    def typed_by(self, sub: str) -> None:
+        if sub == self._typed_by:
             return
-        card = "" if perm_data is None else json.dumps({
-            "tool": perm_data.get("tool_name") or "",
-            "request_id": perm_data.get("request_id") or "",
-            "event_type": perm_data.get("event_type") or "",
-        })
-        chat_writer.submit(self.chat_id, functools.partial(
-            open_turns.set_card, self.chat_id, self._turn_token, card), label="turn_card")
+        self._typed_by = sub
+        if self._turn_token:
+            chat_writer.submit(self.chat_id, functools.partial(
+                open_turns.set_typist, self.chat_id, self._turn_token, sub), label="turn_typist")
 
-    async def _retire_prompt(self, request_id: str, *, caller_gone: bool) -> None:
-        """A prompt's wait ended with no answer (``api/hooks/permission``
-        ``_wait_on_person``): it leaves the buffer, the viewers drop its card,
-        and when it holds the slot the next prompt shows. A plan review whose
-        caller went away leaves the turn's blocks too, since the retried call
-        raises its own; one that ran out or was released stays the
-        transcript's record of the review."""
-        if not request_id:
-            return
-        key = self._pinged.pop(request_id, None)
-        if caller_gone and key is not None:
-            self._retried[key] = time.monotonic()
-        self._permission_buffer[:] = [
-            p for p in self._permission_buffer if p.get("request_id") != request_id]
-        if caller_gone:
-            # Only the turn's unsaved blocks: a plan review is never a live
-            # block (its card rides pending_permission).
-            self._turn_blocks[:] = [
-                b for b in self._turn_blocks
-                if not (b.get("type") == wire.PLAN_REVIEW and b.get("request_id") == request_id)]
-        await self._forward({"pump_type": wire.PUMP_WS_EVENT,
-                             "event": {"type": wire.PROMPT_RETIRED, "request_id": request_id}})
-        active = self._permission_active
-        if active is not None and active.get("request_id") == request_id:
-            await self.resolve_active_permission()
-
-    def clear_permission_state(self):
-        """Drop the active + buffered permission slots without advancing.
-
-        Stop-and-send companion: the graceful interrupt's auto-deny releases
-        the hook waiters (``resolve_session_permissions``) but nothing would
-        clear the PUMP's slot — the drain turn's next permission would then
-        buffer invisibly behind a dead card and hang the turn. (The Stop
-        button never hits this: no drain follows it.) Buffered prompts are
-        dropped, not shown — their waiters were just denied with the turn.
-        """
-        self._permission_active = None
-        self._permission_buffer.clear()
-        self._pinged.clear()
-        _pending_permissions.pop(self.session_id, None)
-        live = _chat_streaming_state.get(self.chat_id)
-        if live:
-            live["pending_permission"] = None
-
-    async def _show_permission(self, perm_data: dict):
-        """Set a permission as active and forward to WS."""
-        self._permission_active = perm_data
-        _pending_permissions[self.session_id] = perm_data
-        live = _chat_streaming_state.get(self.chat_id)
-        if live:
-            live["pending_permission"] = perm_data
-        self._note_card(perm_data)
-
-        evt_type = perm_data.get("event_type", "")
-        if evt_type == wire.ITEM_PLAN_REVIEW:
-            filename = perm_data.get("filename", "")
-            await self._forward(
-                {"pump_type": wire.PUMP_PLAN_REVIEW, "perm_data": perm_data,
-                 "filename": filename},
-            )
-            # The plan waits on the person like a permission does.
-            self._ping_needs_input(perm_data, "Review the plan")
-        elif evt_type == wire.ITEM_QUESTION_PROMPT:
-            # Codex request_user_input: the daemon HOLDS the turn open on this
-            # question, so the turn-end ping never fires for it. Do NOT touch
-            # chat_status — the turn is still streaming (no "ready" flip
-            # mid-held-turn).
-            await self._forward(
-                {"pump_type": wire.PUMP_QUESTION_PROMPT, "perm_data": perm_data},
-            )
-            qs = (perm_data.get("tool_input") or {}).get("questions") or []
-            first_q = (qs[0].get("question") if qs and isinstance(qs[0], dict)
-                       else "") or "Waiting for your answer"
-            self._ping_needs_input(perm_data, first_q)
-        else:
-            forward_data = {"pump_type": wire.PUMP_PERMISSION_PROMPT, "perm_data": perm_data}
-            # Include meeting agent identity so the frontend can show which agent is asking
-            if perm_data.get("meeting_agent"):
-                forward_data["meeting_agent"] = perm_data["meeting_agent"]
-            await self._forward(forward_data)
-            # The tool's input stays out of the body: it rides the push to
-            # the phone, and a command or a URL can carry a secret.
-            self._ping_needs_input(perm_data, f"Allow {perm_data.get('tool_name') or 'a tool'}?")
-
-    def _ping_needs_input(self, perm_data: dict, body: str) -> None:
-        """A held prompt just shown pings its person: the "needs your input"
-        ephemeral (away and FCM aware), the only signal of a card that waits
-        mid-turn (the turn-end ping waits for the turn). Never for a task or
-        meeting turn, a meeting participant's card, a driver that sends its
-        own parked notice, a card whose wait already ended (a dropped
-        connection retires several at once, and retiring the active one shows
-        the next for a moment), or the retry of a hook call whose first card
-        pinged before its caller went away. Synchronous up to the spawn: the
-        card is never held by the chat row read."""
-        rid = str(perm_data.get("request_id") or "")
-        if (not rid or (self.driver_tells_parked and not self.has_viewers)
-                or perm_data.get("meeting_agent")
-                or self.source_type in _NO_PING_DRIVERS or not prompt_waits(rid)):
-            return
-        key = _call_key(perm_data)
-        now = time.monotonic()
-        for k, at in list(self._retried.items()):
-            if now - at > _RETRY_QUIET_S:
-                del self._retried[k]
-        self._pinged[rid] = key
-        if self._retried.pop(key, None) is not None:
-            return
-        task = asyncio.create_task(self._send_ping(rid, key, body))
-        _pings.add(task)
-        task.add_done_callback(_pings.discard)
-
-    async def _send_ping(self, request_id: str, key: str, body: str) -> None:
-        sent = False
-        try:
-            sent = await self._fire_ping(request_id, body)
-        finally:
-            if not sent:
-                # Nothing reached the person, so the call's retry must not
-                # stay quiet: before its retire the card is forgotten, after
-                # it the retire's entry goes.
-                if self._pinged.pop(request_id, None) is None:
-                    self._retried.pop(key, None)
-
-    async def _fire_ping(self, request_id: str, body: str) -> bool:
-        chat_id = self.chat_id
-
-        def _row_meeting_label() -> tuple[dict | None, bool, str]:
-            row = task_store.get_chat(chat_id)
-            if not row:
-                return None, False, ""
-            return (
-                row,
-                bool(task_store.get_active_meeting_for_chat(chat_id)),
-                notification_manager.agent_label(row["agent"]) if row.get("agent") else "",
-            )
-
-        try:
-            chat, in_meeting, label = await run_db(_row_meeting_label)
-        except psycopg.Error:
-            logger.debug("chat=%s: the needs-input ping's chat read failed", chat_id[:8],
-                         exc_info=True)
-            return False
-        # Answered or released while the row was read: nothing waits.
-        if not chat or in_meeting or not prompt_waits(request_id):
-            return False
-        await notification_manager.fire_ephemeral(
-            chat["user_sub"],
-            title=f"{label or chat.get('agent') or ''} needs your input",
-            body=body,
-            chat_id=chat_id,
-            mid_turn=True,
-        )
-        return True
-
-    async def _queue_or_show_permission(self, perm_data: dict):
-        """Show permission if none active, otherwise buffer it."""
-        if self._permission_active is None:
-            await self._show_permission(perm_data)
-        else:
-            self._permission_buffer.append(perm_data)
-
-    # Cap the utterance backlog per pump (spoken turns arrive one by one).
-    _QUEUE_CAP = 64
-    # queue_message's refusal of a closed queue (-1 is the cap).
-    QUEUE_CLOSED = -2
-
-    def queue_message(self, item: TurnInput) -> int:
-        """Queue a spoken utterance (or the plan's implement message) for the producer's
-        next turn. Returns the index, -1 at the cap, ``QUEUE_CLOSED`` when
-        nothing drains the queue any more. A typed message never comes here:
-        it waits in the chat's queue (``core/events/input_queue.py``)."""
-        if self.queue_closed:
-            return self.QUEUE_CLOSED
-        if len(self.message_queue) >= self._QUEUE_CAP:
-            return -1
-        self.message_queue.append(item)
-        return len(self.message_queue) - 1
-
-    def record_steer(self, qi: "input_queue.QueuedInput", *,
-                     extra_meta: dict | None = None, frame_extra: dict | None = None) -> bool:
-        """A message the engine took into the running turn, recorded in
-        stream order: the event goes on the pump's own queue, so the blocks
-        the engine produced before it are saved first and its user row lands
-        after them, then ``steered`` with the row's id reaches the attached
-        viewers at that point of the stream. False when the pump is done (the
-        caller writes the row on the lane and fans the frame out)."""
-        if self._done:
-            return False
-        self.accepts_in_flight += 1
-        self.event_queue.put_nowait(CommonEvent(type=STEER_ACCEPTED, data={
-            "item": qi, "extra_meta": extra_meta, "frame_extra": frame_extra,
-        }))
-        return True
-
-    async def _accept_steer(self, data: dict) -> None:
-        """The STEER_ACCEPTED handler: the text so far flushed and the blocks
-        saved, the steer's row awaited on the lane after them, then the
-        frame forwarded in place."""
-        qi = data["item"]
-        # The person's message reached the turn: an answer waits no more.
-        self._asked = self._plan_waits = False
-        try:
-            self._flush_pending_text()
-            # Previews held for the turn's end are in the blocks this save
-            # writes: the dashboard gets them now, ahead of the steer.
-            await self._flush_pending_previews()
-            if self._recovery_eligible is None:
-                from services.scheduler import run_recovery
-                self._recovery_eligible = bool(await run_db(
-                    run_recovery.is_recovery_eligible, self.chat_id))
-            self._save_turn_blocks(note_range=self._recovery_eligible, early=True)
-            ids = await input_queue.get(self.chat_id).accept_job(
-                [qi], extra_meta=data.get("extra_meta"))
-        finally:
-            self.accepts_in_flight -= 1
-        await self._forward({"pump_type": wire.PUMP_WS_EVENT,
-                             "event": input_queue.steered_frame(
-                                 self.chat_id, qi, ids, data.get("frame_extra"))})
-
-    async def _accept_queue_turn(self, data: dict) -> None:
-        """The QUEUE_TURN handler: the producer drained the chat's queue (or
-        its spoken utterances) as its next turn. The blocks so far are saved
-        first, so the user rows land after them in DB order (the previous
-        turn's tail, a meeting turn's content), then the accept job, one
-        user row per message with its attachments and, in a meeting, the
-        moderator's badge. The producer waits on ``accepted`` before the
-        engine gets the batch, so a crash in between leaves the rows
-        queued, never answered twice. A nudge's ``text`` is a row of its
-        own."""
-        self._flush_pending_text()
-        if self._turn_blocks:
-            self._save_turn_blocks()
-        # The restart replay covers the engine turn starting now only.
-        self._steer_saved_ranges = []
-        self._engine_turn_begins()
-        self._asked = self._plan_waits = False
-        inputs = list(data.get("inputs") or [])
-        if not inputs and data.get("text"):
-            meta = data.get("event_data") or {}
-            inputs = [input_queue.QueuedInput(
-                queue_id="", chat_id=self.chat_id, author_sub="",
-                item=TurnInput(data["text"], image_meta=list(meta.get("images") or []),
-                               files=list(meta.get("files") or [])))]
-        meeting_agent = data.get("meeting_agent")
-        extra_meta: dict | None = None
-        if meeting_agent:
-            from storage.agents import agent_store as _agent_store
-            ad = _agent_store.get_agent(meeting_agent)
-            extra_meta = {
-                "agent_slug": meeting_agent,
-                "agent_display_name": (ad or {}).get("display_name", meeting_agent),
-                "agent_color": (ad or {}).get("color", ""),
-                "badge": "meeting prompt",
-            }
-        accepted = data.get("accepted")
-        self.accepts_in_flight += 1
-        try:
-            q = await input_queue.loaded(self.chat_id)
-            ids = await q.accept_job(inputs, extra_meta=extra_meta)
-        except Exception as e:
-            if accepted is not None and not accepted.done():
-                accepted.set_exception(e)
-            raise
-        finally:
-            self.accepts_in_flight -= 1
-        if accepted is not None and not accepted.done():
-            accepted.set_result(ids)
-        batch = TurnInput.combine([qi.item for qi in inputs])
-        # The live echo to every socket of the chat's audience and of the
-        # authors (the attached viewer among them): the joined bubble now,
-        # one bubble per row after a reload.
-        input_queue.fan_out(self.chat_id, {
-            "type": wire.QUEUE_SENT,
-            "queue_ids": [qi.queue_id for qi in inputs if qi.queue_id],
-            "message_ids": ids, "text": batch.text, **batch.frame_fields(),
-        }, authors={qi.author_sub for qi in inputs})
-
-    def cancel_all_queued(self, reason: str = "revoked") -> None:
-        """Everything queued behind this pump's turn, for a caller that stops
-        it outside a dashboard socket (offboarding): the turn is stopped,
-        the interactions and the utterances go, and the chat's queue goes
-        back to its authors."""
-        self.stopped = True
-        self.cancel_all_artifacts()
-        self.message_queue.clear()
-        input_queue.return_soon(self.chat_id, reason)
-
-    def cancel_all_artifacts(self) -> None:
-        """Drop the queued artifact interactions, a closed queue's leftover
-        included (they were never delivered, so nothing persists)."""
-        self.artifact_queue.clear()
-        self.artifact_leftover.clear()
-
-    def queue_artifact(self, interaction: dict) -> bool:
-        """Queue an artifact interaction for the boundary drain. False when
-        the queue is closed or the pending cap is hit (each delivery costs a
-        real agent turn)."""
-        from core.events.artifact_events import QUEUE_CAP
-        if self.queue_closed or len(self.artifact_queue) >= QUEUE_CAP:
-            return False
-        self.artifact_queue.append(interaction)
-        return True
-
-    def close_queue(self) -> None:
-        """Nothing drains the queues from here on: queue_message and
-        queue_artifact refuse, an utterance still queued is kept for the
-        pump's end (an undelivered card), and an interaction moves to the
-        leftover list (``take_artifact_leftover``). A typed message is the
-        chat's own queue's, delivered at this pump's end. A system prompt
-        still queued is not a viewer's to send: it goes to the chat's
-        durable wake (for ``wake_person``), which the chat's next turn
-        replays, and ``system_queue_consumer`` drops so the delivery ladder
-        takes its other rungs. Idempotent."""
-        self.queue_closed = True
-        self.system_queue_consumer = False
-        self._leftover_messages.extend(self.message_queue)
-        self.message_queue.clear()
-        self.artifact_leftover.extend(self.artifact_queue)
-        self.artifact_queue.clear()
-        for text in self.system_queue:
-            chat_writer.submit(
-                self.chat_id,
-                functools.partial(store_chat_wake, self.chat_id, text, self.wake_person),
-                label="queue_wake",
-            )
-        self.system_queue.clear()
-
-    def take_artifact_leftover(self) -> list[dict]:
-        """What the closed artifact queue held, once, in queue order."""
-        arts = list(self.artifact_leftover)
-        self.artifact_leftover.clear()
-        return arts
-
-    def _flush_pending_text(self):
-        """Flush accumulated text to _turn_blocks as a text segment.
-
-        Captures the current _meeting_agent so text blocks retain agent
-        identity even when saved later (e.g. at PRODUCER_DONE when
-        _meeting_agent has already been cleared by meeting_concluded).
-        """
-        text = "".join(self._pending_text)
-        if text:
-            block = self._stamp_speaker({"type": wire.TEXT, "content": text})
-            if self._pending_note:
-                block["note"] = True
-            self._turn_blocks.append(block)
-            live = _chat_streaming_state.get(self.chat_id)
-            shown = live.get("live_blocks") if live else None
-            if shown and shown[-1].get("type") == wire.LIVE_TEXT:
-                self._live_twins[id(block)] = (block, shown[-1])
-            self._pending_text.clear()
-
-    def _stamp_speaker(self, block: dict) -> dict:
-        """Stamp the current meeting speaker onto a block before it persists.
-
-        Layer events spread the orchestrator's tag via ``**ed``
-        (task_spawn/bg_command_spawn/delegate_spawn/system); this covers the
-        PUMP-built blocks — text, thinking, tool, checklist, and the
-        hook-queue artifact/question blocks — so their cards carry the
-        speaker identity too. No-op outside meetings.
-        """
-        if self._meeting_agent:
-            block["_meeting_agent"] = self._meeting_agent
-        return block
-
-    def _buffer_preview(self, evt: dict, identity: str, live: dict | None) -> None:
-        """A deferred artifact (the document preview): replace the push of
-        the same identity in place in the turn and live lists — dropping the
-        replaced push's snapshot, which the dashboard never saw because
-        previews forward only at the flush — else append; then hold the
-        latest per identity for ``_flush_pending_previews``."""
-        key = evt[identity]
-        replaced = False
-        for i, block in enumerate(self._turn_blocks):
-            if block.get("type") == evt["type"] and block.get(identity) == key:
-                old_snap = block.get("snapshot_id") or ""
-                if old_snap and old_snap != evt.get("snapshot_id"):
-                    from services.media import preview_snapshots
-                    chat_writer.submit(
-                        self.chat_id,
-                        functools.partial(preview_snapshots.delete_snapshot, self.chat_id, old_snap),
-                        label="snapshot_delete",
-                    )
-                self._turn_blocks[i] = evt
-                replaced = True
-                break
-        if not replaced:
-            self._turn_blocks.append(evt)
-        self._pending_previews[key] = evt
-        if live:
-            for i, lb in enumerate(live["live_blocks"]):
-                if lb.get("type") == evt["type"] and lb.get(identity) == key:
-                    live["live_blocks"][i] = evt
-                    break
-            else:
-                live["live_blocks"].append(evt)
-
-    async def _flush_pending_previews(self):
-        """Forward buffered document previews to dashboard (called at turn end)."""
-        if self._pending_previews:
-            self._gc_snapshots_pending = True
-        for evt in self._pending_previews.values():
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-        self._pending_previews.clear()
-
-    def _rewrite_row(self, ref: turn_checkpoint.RowRef, block: dict) -> None:
-        """The row a checkpoint saved for ``block`` rewritten as it is now."""
-        turn_checkpoint.rewrite_row(self.chat_id, ref, _serialize_turn_rows([block])[0][3])
 
     async def _maybe_checkpoint(self) -> None:
         """A long turn's settled blocks saved while it runs (``turn_checkpoint.due_upto``)."""
@@ -1336,194 +594,6 @@ class ChatStreamPump(PumpEventHandlers):
         if upto:
             self._checkpoint_fut = self._save_turn_blocks(upto=upto)
 
-    def _engine_turn_begins(self) -> None:
-        """A new engine turn inside this pump's turn (its ranges start over)."""
-        self._engine_done = False
-        turn_checkpoint.note_engine_turn(self.chat_id, self._turn_token, running=True)
-
-    def _engine_turn_ended(self) -> None:
-        """The engine's result arrived, after the DONE save: the rows are final."""
-        self._engine_done = True
-        turn_checkpoint.note_engine_turn(self.chat_id, self._turn_token, running=False)
-
-    def _save_turn_blocks(self, *, note_range: bool = False, early: bool = False,
-                          upto: int | None = None) -> asyncio.Future | None:
-        """Persist the turn blocks accumulated so far, in order, off the loop.
-
-        The rows are serialised HERE (the block dicts keep mutating on the
-        loop afterwards — plan_review actions, live badges), the saved blocks
-        leave the accumulator, and ONE writer job per call goes on the chat's
-        lane: inserts → snapshot GC → the last message id. When the job lands
-        the id-based cutoff advances and exactly the live blocks it persisted
-        are trimmed from live_state (``turn_checkpoint.trim_list``, taken now)
-        — never neither, never both for a viewer reconnecting. Returns the
-        job's future, or None when nothing was queued. ``note_range``: the
-        pump records the id range (a steer's save on a turn a restart may
-        replay); ``early`` (a steer, a checkpoint): the open-turn record gets
-        it inside the rows' transaction. ``upto`` makes it a checkpoint: the
-        first ``upto`` blocks (``settled_prefix``), the row-less ones kept in
-        front, the checklist segment going on, no search-row rebuild.
-        """
-        if self.chat_id in _recovery_suppress_flush:
-            # This turn will be re-adopted + re-persisted from the satellite
-            # after the restart — a shutdown flush here would duplicate it.
-            self._turn_blocks.clear()
-            return None
-        checkpoint = upto is not None
-        todo = self._todo_block
-        if not checkpoint:
-            # The segment ends here, saved or already checkpointed: a
-            # checklist after it is a new block.
-            self._todo_block = self._todo_ref = None
-        prefix = self._turn_blocks[:upto]
-        saved = [b for b in prefix if turn_checkpoint.rowed(b)] if checkpoint else prefix
-        if not saved:
-            if not checkpoint and self._search_owed:
-                # Nothing left to write: the checkpoints' text still owes
-                # the chat's search row.
-                self._search_owed = False
-                chat_writer.submit(self.chat_id, functools.partial(
-                    task_store.rebuild_chat_search, self.chat_id), label="search_row")
-            return None
-        # A truncated replay writes only what the chat does not hold: the
-        # rows and the checklist's reference read ``written``, everything
-        # that follows the turn's blocks (the open tools' positions, the live
-        # blocks' trim, the twins) reads ``saved``.
-        written = saved
-        if self.replay_overlap is not None:
-            written, todo_row = self.replay_overlap.keep(
-                saved, _serialize_turn_rows, todo_block=todo, early=early or checkpoint)
-            if todo_row and todo is not None:
-                # The checklist's row is the one saved before the cut.
-                held = turn_checkpoint.RowRef(id=todo_row)
-                if checkpoint:
-                    self._todo_ref = held
-                self._rewrite_row(held, todo)
-        rows = _serialize_turn_rows(written)
-        self._turn_blocks[:len(prefix)] = [b for b in prefix if not turn_checkpoint.rowed(b)] if checkpoint else []
-        ref = turn_checkpoint.todo_ref(written, self._todo_block) if checkpoint else None
-        if ref is not None:
-            self._todo_ref = ref[1]
-        # A tool still open is not in these rows: its live block stays, and
-        # it lands at its start position in the blocks that follow.
-        open_tools = list(self._active_tools.values())
-        for b in open_tools:
-            b["_insert_idx"] = b["_insert_idx"] - len(saved) if checkpoint else 0
-        # A checkpoint runs no snapshot GC (a held preview is not saved yet)
-        # and leaves the search row to the next full save.
-        gc_pending = search_owed = False
-        if checkpoint:
-            self._search_owed = True
-        else:
-            gc_pending, self._gc_snapshots_pending = self._gc_snapshots_pending, False
-            search_owed, self._search_owed = self._search_owed, False
-        chat_id = self.chat_id
-        live = _chat_streaming_state.get(chat_id)
-        live_list = live.get("live_blocks") if live else None
-        trim = turn_checkpoint.trim_list(live_list or [], self._turn_blocks, open_tools,
-                                         self._live_twins)
-        trim_ids = {id(b) for b in trim}
-        if checkpoint:
-            self._checkpoint_trims |= trim_ids
-            for b in saved:
-                self._live_twins.pop(id(b), None)
-        else:
-            self._live_twins.clear()
-        ranges = self._steer_saved_ranges if note_range else None
-        token = self._turn_token if early or checkpoint else ""
-        self._last_save_at = asyncio.get_running_loop().time()
-
-        def _job() -> int:
-            before = task_store.get_last_chat_message_id(chat_id) if ranges is not None or token else 0
-            ids: list[int] = []
-
-            def _note(conn: psycopg.Connection, written: list[int]) -> None:
-                if max(written, default=0):
-                    open_turns.note_range_in(conn, chat_id, token, before or 0, max(written))
-
-            # The row ids for a row rewritten later, the range note, the
-            # search row left to the next full save: none on the plain save.
-            extra: dict[str, Any] = {"ids": ids} if ref is not None else {}
-            if token:
-                extra["in_txn"] = _note
-            if checkpoint:
-                extra["search"] = False
-            # One transaction and ONE search-row rebuild for the turn's rows.
-            task_store.add_chat_messages_batch(chat_id, [
-                ("assistant", content, "", event_data) if role == "assistant"
-                else ("event", "", event_type, event_data)
-                for role, content, event_type, event_data in rows
-            ], **extra)
-            if ref is not None:
-                ref[1].id = ids[ref[0]] if ref[0] < len(ids) else 0
-            if search_owed and not any(role == "assistant" and content for role, content, _t, _d in rows):
-                task_store.rebuild_chat_search(chat_id)
-            if gc_pending:
-                # The flushed preview rows are persisted now — prune this
-                # chat's unreferenced version-pinned snapshots (dismissed
-                # history etc.).
-                try:
-                    from services.media import preview_snapshots
-                    preview_snapshots.gc_chat(chat_id)
-                except (ImportError, OSError, psycopg.Error):
-                    logger.debug("preview snapshot GC failed", exc_info=True)
-            last = task_store.get_last_chat_message_id(chat_id)
-            if ranges is not None:
-                ranges.append((before or 0, last or 0))
-            return last
-
-        fut = chat_writer.submit(chat_id, _job, label="turn_blocks")
-
-        def _landed(f: asyncio.Future) -> None:
-            if checkpoint:
-                self._checkpoint_trims -= trim_ids
-            if f.cancelled() or f.exception() is not None:
-                return
-            # Advance the cutoff so the saved content (completed meeting
-            # turns included) comes from chat_history on reconnect, not
-            # truncated as in-flight.
-            self._db_msg_cutoff_id = max(self._db_msg_cutoff_id or 0, f.result() or 0)
-            # Trim exactly the blocks this job persisted; blocks appended
-            # since (the next speaker) stay live. A superseding pump replaces
-            # the live dict — then there is nothing of ours to trim.
-            # ``trim`` keeps its dicts alive until here, so no block appended
-            # since can have taken the address of one an eviction dropped.
-            gone = {id(b) for b in trim}
-            cur = _chat_streaming_state.get(chat_id)
-            if (cur is not None and cur.get("live_blocks") is live_list
-                    and live_list is not None):
-                live_list[:] = [b for b in live_list if id(b) not in gone]
-
-        fut.add_done_callback(_landed)
-        return fut
-
-    def _submit_chat_update(self, label: str, **fields) -> None:
-        """A chat-row write that must land in order with this turn's rows but
-        that nothing waits for (goal, compaction gauge, modes, thread id)."""
-        chat_id = self.chat_id
-        chat_writer.submit(
-            chat_id, functools.partial(task_store.update_chat, chat_id, **fields),
-            label=label,
-        )
-
-    def _seed_cost_baseline(self, row: dict) -> None:
-        """The engine's saved running cost total for THIS session, off the
-        chat row (`engine_cost_total` / `engine_cost_session_id`, written at
-        every cumulative-cost turn): Claude Code ≥ 2.1.277 resumes a session
-        from its saved total, and the in-memory baseline
-        (`_session_cumulative_cost`) dies with the proxy process. Seeded only
-        when the map still has no entry (a late callback on a stalled lane
-        never overwrites what the METADATA branch already recorded) and only
-        for the SAME session id (a fresh session on this chat — an engine
-        switch, a rebuilt history — starts at 0, as ever)."""
-        if self.session_id in _session_cumulative_cost:
-            return
-        if (row.get("engine_cost_session_id") or "") != self.session_id:
-            return
-        seeded = float(row.get("engine_cost_total") or 0.0)
-        if seeded > 0:
-            self._last_session_cost = seeded
-            _session_cumulative_cost[self.session_id] = seeded
 
     def _submit_turn_start(self) -> None:
         """Turn-start persistence, never awaited: the cutoff read + the row
@@ -1547,15 +617,19 @@ class ChatStreamPump(PumpEventHandlers):
         session_id = self.session_id
         read_binding = None in subscription_pool.bound_attribution(session_id)
 
-        def _job() -> tuple[int, dict, dict | None]:
+        live = turn_holder.live_of_pump(self)
+
+        def _job() -> tuple[int, dict, dict | None, dict | None]:
             row = task_store.get_chat(chat_id) or {}
             return (task_store.get_last_chat_message_id(chat_id), row,
-                    _stored_binding(session_id) if read_binding else None)
+                    _stored_binding(session_id) if read_binding else None,
+                    turn_holder.line_on(row, live))
 
         def _started(f: asyncio.Future) -> None:
             if f.cancelled() or f.exception() is not None:
                 return
-            cutoff, row, binding = f.result()
+            cutoff, row, binding, turn_for = f.result()
+            turn_holder.announce(row, turn_for, self)
             self._stored_binding, self._binding_read = binding, read_binding
             self._db_msg_cutoff_id = max(self._db_msg_cutoff_id or 0, cutoff or 0)
             if row.get("title_generated"):
@@ -1585,7 +659,7 @@ class ChatStreamPump(PumpEventHandlers):
             chat_writer.submit(chat_id, functools.partial(
                 _open_turn_row, chat_id, self._turn_token,
                 "" if self.source_type == session_kind.MEETING.source_type else session_id,
-                kind, self.run_id, self.implementing_plan),
+                kind, self.run_id, self.implementing_plan, self._typed_by),
                 label="turn_open")
         if session_kind.is_task_chat_id(chat_id) and self.source_type != session_kind.TASK.source_type:
             # Dashboard-RESUMED task conversation (the scheduler's own runs are
@@ -1593,122 +667,13 @@ class ChatStreamPump(PumpEventHandlers):
             # row, which otherwise freezes on its pre-resume terminal state.
             # Terminal-states-only guard: never touch a run some other pump or
             # the scheduler still owns. The matching close is the turn-end job.
-            chat_writer.submit(
-                chat_id,
-                functools.partial(
-                    task_store.update_latest_run_status_for_chat, chat_id, run_status.RUNNING,
-                    only_from=tuple(sorted(run_status.TERMINAL)),
-                ),
-                label="run_open",
-            )
+            flipped = self._flipped_run
 
-    def _submit_cost_job(self) -> asyncio.Future | None:
-        """Persist cost + context + the usage rows, once per pump, as ONE lane
-        job: the total_cost read-modify-write and the usage rows are atomic
-        against any other writer of this chat. Fire on ANY token activity,
-        not only cost>0, so $0 turns (local / unpriced providers) still
-        persist token counts + message_count (analytics needs them). The
-        subscription attribution is snapshotted on the loop now — an engine
-        switch after the turn must not re-attribute it."""
-        has_activity = (self._total_cost_delta > 0
-                        or self._input_tokens or self._output_tokens)
-        if self.chat_id in _recovery_suppress_flush:
-            has_activity = False  # replay re-persists; don't double
-        if not has_activity or self._cost_saved:
-            return None
-        self._cost_saved = True
-        snap = self._usage_snapshot()
-        chat_id = self.chat_id
+            def _reopen() -> None:
+                flipped[:] = [task_store.reopen_for_person_turn(chat_id)]
 
-        def _job() -> None:
-            chat_row = task_store.get_chat(chat_id)
-            if not chat_row:
-                return
-            self._stored_attribution(snap)
-            old_cost = chat_row.get("total_cost") or 0
-            updates = {"total_cost": old_cost + snap["total_cost_delta"]}
-            if snap["context_used"] > 0:
-                updates["context_used"] = snap["context_used"]
-                updates["context_max"] = snap["context_max"]
-            if snap["cache_write"] > 0:
-                updates["cache_read"] = snap["cache_read"]
-                updates["cache_write"] = snap["cache_write"]
-                updates["output_tokens"] = snap["output_tokens"]
-            task_store.update_chat(chat_id, **updates)
-            _record_usage(chat_row, snap)
+            chat_writer.submit(chat_id, _reopen, label="run_open")
 
-        return chat_writer.submit(chat_id, _job, label="turn_cost")
-
-    def _usage_snapshot(self) -> dict:
-        """Plain values for the cost job. The subscription that served this
-        session is read NOW: the pool releases it on close/switch, which can
-        happen before the job runs."""
-        from services.engines import subscription_pool
-        snap = {
-            "session_id": self.session_id,
-            "chat_id": self.chat_id,
-            "scope": self.scope,
-            "source_type": self.source_type,
-            "total_cost_delta": self._total_cost_delta,
-            "llm_cost_delta": self._llm_cost_delta,
-            "input_tokens": self._input_tokens,
-            "output_tokens": self._output_tokens,
-            "cache_read": self._cache_read,
-            "cache_write": self._cache_write,
-            "context_used": self._context_used,
-            "context_max": self._context_max,
-            "mcp_cost_by_key": dict(self._mcp_cost_by_key),
-            "sub_id": "default",
-            "payer": None,
-        }
-        # Attribute the LLM turn to the subscription that served it, so the
-        # pool can route new chats to the least-consumed account. The pool's
-        # in-memory binding is read now; for a session it does not know
-        # (outside the pool, or bound before a restart) the stored binding
-        # the turn-start job read answers, or, when that job has not landed,
-        # the cost job reads it (``_stored_attribution``).
-        sub, payer = subscription_pool.bound_attribution(self.session_id)
-        if self._binding_read:
-            stored = self._stored_binding or {}
-            if sub is None:
-                sub = stored.get("subscription_id") or "default"
-            if payer is None:
-                payer = stored.get("user_sub") or ""
-        snap["sub_id"] = sub or "default"
-        snap["sub_unbound"] = sub is None
-        if self.scope == "agent":
-            snap["payer"] = payer
-            snap["payer_unbound"] = payer is None
-        return snap
-
-    @staticmethod
-    def _stored_attribution(snap: dict) -> None:
-        """The cost job's half of the usage snapshot: the stored binding of a
-        session the pool's memory did not know."""
-        sub_unbound = snap.pop("sub_unbound", False)
-        payer_unbound = snap.pop("payer_unbound", False)
-        if not (sub_unbound or payer_unbound):
-            return
-        stored = _stored_binding(snap["session_id"]) or {}
-        if sub_unbound:
-            snap["sub_id"] = stored.get("subscription_id") or "default"
-        if payer_unbound:
-            snap["payer"] = stored.get("user_sub") or ""
-
-    async def _cost_billed_for(self, session_id: str) -> bool:
-        """``cost_billed`` for a metadata event: does this session's credential
-        cost real money (API key / relay → shown) or is it a subscription /
-        local-model activity estimate (→ hidden)? Resolved per event, on the
-        DB executor (never the loop): one pump can span queued turns and a
-        direct-llm provider switch re-binds the session between them, so a
-        per-pump cache would stamp the previous kind. A failure answers True
-        (show — today's behaviour)."""
-        from services.engines import subscription_pool
-        try:
-            return await run_db(subscription_pool.session_cost_billed, session_id)
-        except psycopg.Error:
-            logger.debug("cost_billed lookup failed", exc_info=True)
-            return True
 
     def _submit_turn_end_job(self) -> asyncio.Future:
         """The turn's last lane job: ``last_response_at`` (after every message
@@ -1721,20 +686,20 @@ class ChatStreamPump(PumpEventHandlers):
         resumed_task = (session_kind.is_task_chat_id(chat_id)
                         and self.source_type != session_kind.TASK.source_type)
         aborted = self._abort_requested
+        flipped = self._flipped_run
 
         def _job() -> tuple[dict | None, bool, str]:
             with contextlib.suppress(Exception):
                 task_store.update_chat(chat_id, last_response_at=now_iso)
-            if resumed_task:
+            if resumed_task and flipped and flipped[0]:
                 # The user stopping the turn reads as cancelled, everything
-                # else as completed. only_from=("running",): close ONLY a turn
-                # this pump opened — a wedged-pump reap stamps failed + reason
-                # before aborting us, and that verdict must survive.
+                # else as completed, on the run this pump's open flipped and
+                # only while it is still live: a wedged-pump reap stamps
+                # failed + reason before aborting us, and that verdict must
+                # survive. A second end of the run: no page, no report.
                 try:
-                    task_store.update_latest_run_status_for_chat(
-                        chat_id, run_status.CANCELLED if aborted else run_status.COMPLETED,
-                        only_from=(run_status.RUNNING,),
-                    )
+                    task_store.end_run(
+                        flipped[0], run_status.CANCELLED if aborted else run_status.COMPLETED)
                 except psycopg.Error as e:
                     logger.debug("resumed-task run status close failed: %s", e)
             chat = task_store.get_chat(chat_id)
@@ -1746,20 +711,6 @@ class ChatStreamPump(PumpEventHandlers):
 
         return chat_writer.submit(chat_id, _job, label="turn_end")
 
-    async def _drain_writes(self) -> None:
-        """Await this chat's writer lane. Under a slow database the pump
-        coroutine parks here while the loop keeps serving everyone else; a
-        WARNING every 10 s names the wait (the loop watchdog cannot see a
-        wait that leaves the loop free)."""
-        waited = 0.0
-        while not await chat_writer.drain(self.chat_id, timeout=10.0):
-            if chat_writer.pending(self.chat_id) == 0:
-                break  # the lane was cancelled — nothing more will land
-            waited += 10.0
-            logger.warning(
-                "ChatStreamPump chat=%s: turn rows still landing "
-                "after %.0fs — database slow?", self.chat_id, waited
-            )
 
     def _deliver(self, item: dict) -> None:
         """Put ``item`` on every subscriber's queue; never waits on a viewer.
@@ -1789,16 +740,6 @@ class ChatStreamPump(PumpEventHandlers):
             self._delta_sent_at = time.monotonic()
             self._deliver(item)
 
-    async def _forward(self, item: dict):
-        """Forward event to every attached WS subscriber."""
-        self._flush_deltas()
-        self._deliver(item)
-
-    async def _forward_event(self, event_type: str, payload: dict):
-        """Forward a CommonEvent as the frame the catalogue names for it
-        (``wire.WIRE_OF_EVENT``), the payload spread in."""
-        await self._forward({"pump_type": wire.PUMP_WS_EVENT,
-                             "event": {"type": wire.WIRE_OF_EVENT[event_type], **payload}})
 
     async def _forward_delta(self, event_type: str, payload: dict):
         """``_forward_event`` for a text or thinking delta, coalesced: at once
@@ -1832,122 +773,6 @@ class ChatStreamPump(PumpEventHandlers):
         self._delta_timer = asyncio.get_running_loop().call_later(
             self._delta_sent_at + _DELTA_FLUSH_S - now, self._flush_deltas)
 
-    def push_ws_event(self, event: dict) -> bool:
-        """External push (scheduler / session_state): fan a ready-made ws_event
-        to every attached subscriber. Returns whether anyone received it."""
-        if not self._ws_queues:
-            return False
-        self._flush_deltas()
-        self._deliver({"pump_type": wire.PUMP_WS_EVENT, "event": event})
-        return True
-
-    def start(self) -> asyncio.Task:
-        """Start the pump's background processing task. The live state
-        exists from here on, so a viewer attaching before the task first
-        runs still gets its live_state snapshot."""
-        self._init_live_state()
-        self._task = asyncio.create_task(self._run())
-        return self._task
-
-    def _init_live_state(self) -> None:
-        self._live_ready = True
-        _chat_streaming_state[self.chat_id] = {
-            "streaming": True,
-            "session_id": self.session_id,
-            "started_at": time.time(),
-            "live_blocks": [],       # ordered list — preserves text/widget interleaving
-            "active_tools": [],      # still-running tools (for status bar)
-            "active_agents": [],     # all agents with active flag (for status bar)
-            "active_delegates": [],  # all delegates (for status bar)
-            "active_commands": [],   # background bash commands with active flag (for status bar)
-            "pending_permission": None,
-            "thinking_active": False,
-            "thinking_text": "",
-            "thinking_tokens": 0,    # live-only ~token gauge (adaptive-effort models)
-            "todos": [],             # current TodoWrite checklist for floating panel
-            "goal": None,            # codex thread goal for the GoalPanel
-            "meeting_agent": None,   # current speaker in meetings
-            "meeting_participants": [],  # participant list for MeetingIndicator
-            "workflows": {},         # tool_use_id → live dynamic-workflow tree
-        }
-        # Let the SubagentStop hook endpoint route per-agent completions back
-        # to this chat without a DB lookup (DB lookup is the fallback).
-        get_subagent_registry(self.session_id).chat_id = self.chat_id
-        get_bg_command_registry(self.session_id).chat_id = self.chat_id
-
-    async def _run(self):
-        """Main pump loop: reads CommonEvent objects, updates state, saves to DB."""
-        if not self._live_ready:
-            self._init_live_state()
-
-        try:
-            # Inside the try: whatever the start job does, the finally below
-            # must run — a pump that never leaves _active_pumps is the
-            # stuck-chat failure class. The matching "ready" fires in the
-            # finally when the turn genuinely ends.
-            self._submit_turn_start()
-            self._last_save_at = asyncio.get_running_loop().time()
-            while True:
-                # Poll permission queue (non-blocking)
-                if self.perm_queue is not None:
-                    try:
-                        perm_data = self.perm_queue.get_nowait()
-                        await self._handle_perm_event(perm_data)
-                    except asyncio.QueueEmpty:
-                        pass
-
-                # Read CommonEvent from event queue (faster poll when WS attached)
-                timeout = 0.15 if self._ws_queues else 2.0
-                try:
-                    event: CommonEvent = await asyncio.wait_for(
-                        self.event_queue.get(), timeout=timeout,
-                    )
-                except asyncio.TimeoutError:
-                    await self._maybe_checkpoint()
-                    continue
-
-                # Throttled sidebar-recency touch (see _activity_touch above).
-                _touch_now = time.monotonic()
-                if _touch_now - self._activity_touch >= 60.0:
-                    self._activity_touch = _touch_now
-                    with contextlib.suppress(Exception):
-                        await run_db(task_store.touch_chat, self.chat_id)
-
-                if event.type == ERROR:
-                    await self._on_error_event(event)
-                    break
-
-                if event.type == PRODUCER_DONE:
-                    await self._on_producer_done()
-                    break
-
-                if event.type in (QUEUE_TURN, STEER_ACCEPTED):
-                    await self._on_accept_event(event)
-                    continue
-
-                if event.type == ARTIFACT_TURN:
-                    await self._on_artifact_turn(event)
-                    continue
-
-                if event.type == BG_REVIEW_TURN:
-                    await self._on_review_turn(event)
-                    continue
-
-                # Process event (text, thinking, tools, metadata, etc.)
-                if self._engine_done and turn_checkpoint.opens_engine_turn(event):
-                    # A prompt the engine took after its result (a system
-                    # prompt is sent with no pump event): a new engine turn.
-                    self._engine_turn_begins()
-                await self._process_event(event)
-                await self._maybe_checkpoint()
-
-        except Exception as e:
-            logger.exception(
-                "ChatStreamPump error: chat=%s, error=%s", self.chat_id, e,
-            )
-        finally:
-            await self._persist_tail()
-            await self._end_turn()
 
     async def _on_error_event(self, event: CommonEvent) -> None:
         """An ERROR event ends the turn: the typed ending, the account
@@ -1962,15 +787,16 @@ class ChatStreamPump(PumpEventHandlers):
         ending = typed or turn_ending.TurnEnding(
             reason=turn_ending.ERROR, detail=err_msg or "engine error",
         )
-        if _platform_ending and ending.reason in (turn_ending.EXITED, turn_ending.LOST):
+        if drain.stopping() and ending.reason in (turn_ending.EXITED, turn_ending.LOST):
             # The shutdown closing the session is what ended the engine.
             ending = turn_ending.TurnEnding(reason=turn_ending.RESTARTED, detail=ending.detail)
             typed = None
             self.cut_by_platform = not (self.stopped or self.deleting)
         self.last_ending = ending
-        if self.chat_id in _pass_takes and ending.reason == turn_ending.LOST:
+        if self.chat_id in _pass_takes and ending.reason in _PASS_TAKES_ENDINGS:
             # Its machine came back without the session: the pass carries the
-            # turn on. Set before the first await below, for the run's reader.
+            # turn on, also when an engine error sat ahead of the lost marker.
+            # Set before the first await below, for the run's reader.
             self.cut_by_machine = not (self.stopped or self.deleting)
         # What follows (``pool_limits.follow_ending``, the one owner a
         # terminal's limit shares): the subscription rested by what ended the
@@ -1986,178 +812,6 @@ class ChatStreamPump(PumpEventHandlers):
         if self.limit_continues:
             self._flush_pending_text()
 
-    def close_turn(self) -> None:
-        """``follow_ending``'s close of a pump's turn: the queue."""
-        self.close_queue()
-
-    async def show_card(self, ending: turn_ending.TurnEnding, frame: dict) -> None:
-        """``follow_ending``'s card on a pump: the error frame, then the
-        ending as the chat's ``turn_ended`` row after the turn's text so far
-        (a reload shows the card where the live frame showed it; this loop
-        BREAKS on ERROR, and the ``finally`` saves the blocks in order), the
-        flags a lost partial turn needs on the same lane, and what was queued
-        until now goes back to its authors at the pump's end (a message sent
-        after it is the next turn)."""
-        self.last_ending = ending
-        await self._forward(frame)
-        self._flush_pending_text()
-        if not self.cut_by_platform and self.chat_id not in _pass_takes:
-            self._turn_blocks.append(self._stamp_speaker(turn_ended_block(ending)))
-            stamps = ending.abort_stamps()
-            if stamps:
-                self._submit_chat_update("abort_flags", **stamps)
-        self._return_upto = input_queue.get(self.chat_id).seq
-
-    async def _on_producer_done(self) -> None:
-        """The producer's end: the permission queue drained, the turn's
-        rest saved in order, the cost job, the title fire once."""
-        # Final perm queue drain
-        if self.perm_queue is not None:
-            while True:
-                try:
-                    perm_data = self.perm_queue.get_nowait()
-                    await self._handle_perm_event(perm_data)
-                except asyncio.QueueEmpty:
-                    break
-        # Save remaining text/events in order
-        self._flush_pending_text()
-        await self._flush_pending_previews()
-        for tool_evt in self._active_tools.values():
-            self._turn_blocks.append(tool_evt)
-        self._active_tools.clear()
-        save_fut = self._save_turn_blocks()
-        if save_fut is None and self._checkpoint_fut is not None and not self._checkpoint_fut.done():
-            save_fut = self._checkpoint_fut
-        self._submit_cost_job()
-        # LLM chat-title: a short first response never crossed the
-        # streaming threshold — fire once the turn-end save has
-        # landed (the service reads the first prompt + response
-        # from the DB). The atomic claim dedupes against the
-        # threshold fire. One pump == one turn.
-        if self._title_armed:
-            self._title_armed = False
-            from services import title_generator
-            _title_cid = self.chat_id
-
-            def _fire_title(_f=None, *, _cid=_title_cid) -> None:
-                spawn(title_generator.request_chat_title(_cid),
-                      name="request_chat_title", owner="stream_pump")
-
-            if save_fut is not None:
-                save_fut.add_done_callback(_fire_title)
-            else:
-                _fire_title()
-        # all_done goes out from the finally, after this turn's rows
-        # have landed: "done" means "persisted" to the queue drain
-        # and the resume re-send.
-        self._completed = True
-        if not self.run_id:
-            from services.remote import chat_reload
-            chat_reload.limit_turn_ended(self.chat_id)
-
-    async def _on_accept_event(self, event: CommonEvent) -> None:
-        """A queued turn or a steer the engine accepted: its row and its
-        frame, or the typed error that ends the turn."""
-        # An accept that fails (a lane or DB error) ends the turn
-        # typed, with its row and its card, like any error.
-        try:
-            await (self._accept_queue_turn if event.type == QUEUE_TURN
-                   else self._accept_steer)(event.data)
-        except Exception as e:
-            logger.exception("chat=%s: an accept failed", self.chat_id[:8])
-            await self.event_queue.put(CommonEvent(type=ERROR, data={
-                "message": f"the message could not be saved: {e}"}))
-
-    async def _on_artifact_turn(self, event: CommonEvent) -> None:
-        """Drained backchannel interactions: one event row each, forwarded
-        live."""
-        # Drained backchannel interactions (artifact sends AND
-        # app send_prompt actions, kind-tagged): one distinct
-        # event row per entry (NEVER a "user" row — the row type +
-        # the framed prompt carry the provenance), forwarded live
-        # so the sender's transcript shows the chip at delivery.
-        from core.events import artifact_events as _ai
-        self._engine_turn_begins()
-        _art_rows = [
-            (_ai.event_type(it), _ai.event_row_json(it))
-            for it in event.data.get("interactions", [])
-        ]
-        _art_cid = self.chat_id
-
-        def _art_job(_rows=_art_rows, *, _cid=_art_cid) -> None:
-            for _etype, _edata in _rows:
-                task_store.add_chat_message(
-                    _cid, "event", "", event_type=_etype, event_data=_edata,
-                )
-
-        if _art_rows:
-            chat_writer.submit(_art_cid, _art_job, label="artifact_turn")
-        for it in event.data.get("interactions", []):
-            frame = _ai.ws_frame(it, self.chat_id)
-            frame["pump_type"] = frame.pop("type")
-            await self._forward(frame)
-
-    async def _on_review_turn(self, event: CommonEvent) -> None:
-        """A run's review of its finished background work (the task
-        producer's): the blocks so far saved, then one nudge row per kind on
-        the lane after them, then the badges of the jobs it names cleared
-        (a completion read during the settle reaches no viewer when the
-        registry has no chat bound) and each kind's frame flagged ``review``
-        so the viewer ends the bubble there, as the rows draw it. Never a
-        person's row: nobody wrote the nudge."""
-        self._flush_pending_text()
-        if self._turn_blocks:
-            self._save_turn_blocks()
-        # The restart replay covers the engine turn starting now only.
-        self._steer_saved_ranges = []
-        self._engine_turn_begins()
-        nudges = [n for n in event.data.get("nudges") or () if n.get("event_type")]
-        if not nudges:
-            return
-        rows = [(n["event_type"], json.dumps({"count": n.get("count", 0),
-                                               "labels": list(n.get("labels") or ())}))
-                for n in nudges]
-        chat_id = self.chat_id
-
-        def _job() -> int:
-            # One transaction for both kinds: never one line without the other.
-            return task_store.add_chat_messages_batch(
-                chat_id, [("event", "", etype, edata) for etype, edata in rows])
-
-        def _landed(f: asyncio.Future) -> None:
-            # The rows are final and no live block holds them: a reconnect
-            # mid-review reads them from the history (only a person's row is
-            # exempt from the in-flight cut).
-            if f.cancelled() or f.exception() is not None:
-                return
-            self._db_msg_cutoff_id = max(self._db_msg_cutoff_id or 0, f.result() or 0)
-
-        # The rows land before the frames, as a queued turn's do, and are
-        # counted in flight the same way: a resume at the boundary drains
-        # the lane before its cut, so it reads them from the history. A
-        # failed write is logged by the lane; the frames still go out.
-        self.accepts_in_flight += 1
-        try:
-            fut = chat_writer.submit(chat_id, _job, label="review_turn")
-            fut.add_done_callback(_landed)
-            with contextlib.suppress(Exception):
-                await fut
-        finally:
-            self.accepts_in_flight -= 1
-        live = _chat_streaming_state.get(chat_id)
-        for n in nudges:
-            agents = n["event_type"] == wire.PERSISTED_BG_NUDGE
-            for tuid in n.get("tool_use_ids") or ():
-                if not tuid:
-                    continue
-                if agents:
-                    await self._on_subagent_end({"tool_use_id": tuid}, live)
-                else:
-                    # The producer knows the job ended, not how.
-                    await self._on_bg_command_end({"tool_use_id": tuid}, live)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": {
-                "type": wire.BG_AGENTS_COMPLETE if agents else wire.BG_COMMANDS_COMPLETE,
-                "count": n.get("count", 0), "review": True}})
 
     async def _persist_tail(self) -> None:
         """The loop's end, first half: nothing drains the queues any more,
@@ -2195,10 +849,13 @@ class ChatStreamPump(PumpEventHandlers):
                 "type": wire.THINKING, "content": self._thinking_text,
             }))
             self._thinking_text = ""
+        if self.stopped:
+            self._end_open_steps()
         for tool_evt in self._active_tools.values():
             self._turn_blocks.append(tool_evt)
         self._save_turn_blocks()
         self._submit_cost_job()
+        self._tell_unanswered()
         # A steer the engine accepted after the loop's last read: its row
         # lands after the final save, and its frame still reaches the
         # attached viewers before their done.
@@ -2207,13 +864,30 @@ class ChatStreamPump(PumpEventHandlers):
             if late.type == STEER_ACCEPTED:
                 with contextlib.suppress(Exception):
                     await self._accept_steer(late.data)
+            elif late.type == PRESS_STEERED:
+                with contextlib.suppress(Exception):
+                    await self._accept_press_steer(late.data)
+            elif late.type == QUEUE_TURN and not late.data.get(VOID):
+                # A batch the loop never took (a meeting round's): the chat's
+                # again. A producer's own batch is void by now (its end above).
+                self._give_back(late.data.get("inputs") or [])
+        # The ending's verdict holds for a steer accepted after it was shown.
+        if self.leaves_steers_unread():
+            self._steers_lost.extend(self._steers_unread)
+            self._unread_presses_wait()
+        self._steers_unread.clear()
+        self._presses_unread.clear()
         if self._leftover_messages:
-            # Spoken utterances nothing sent stay in the chat as a card.
+            # An implement message nothing sent stays in the chat as a card.
             shelve_undelivered(self.chat_id, self._leftover_messages)
             self._leftover_messages = []
+        if self._steers_lost:
+            shelve_undelivered(self.chat_id, [qi.item for qi in self._steers_lost],
+                               reason=wire.UNDELIVERED_NOT_READ)
+            self._steers_lost = []
 
         if self.implementing_plan and not self.cut_by_platform and not (
-                _platform_ending and not self._completed):
+                drain.stopping() and not self._completed):
             # (a turn the stop cut did not implement its plan: the continue
             # marks it when it ends)
             chat_writer.submit(
@@ -2225,6 +899,99 @@ class ChatStreamPump(PumpEventHandlers):
                 label="plan_status",
             )
 
+
+    def _tell_unanswered(self) -> None:
+        """One line for the paid calls with no answer at the turn's end: the
+        main agent's and a sub-agent's of a turn that was stopped or whose
+        session ended, and one Direct LLM stopped waiting for. None of them is
+        counted, and the vendor may bill them. A call Claude Code or Codex cut
+        or interrupted is an error answer there, neither counted nor named.
+        An answer that comes later is counted where it is read: by a later
+        turn, or with none running by ``fees_between_turns``, which has a line
+        for it. Not for a chat marked for a replay, which reads the turn again."""
+        if self.chat_id in _recovery_suppress_flush:
+            return
+        with contextlib.suppress(Exception):
+            names = [*self._open_calls.values(), *self._cut_calls, *untold(self.session_id)]
+            paid = sorted({mcp for name in names if (mcp := paid_tool(name))})
+            if paid:
+                logger.warning("chat=%s: paid tool calls had no answer when the reply ended: %s",
+                               self.chat_id[:8], ", ".join(paid))
+
+
+    def handed(self) -> bool:
+        """The layer is about to write this pump's prompt
+        (``execution_layer.prompt_handed``): from now on what it carries is
+        the turn's, and so are the records of the system prompt being sent.
+        False when it went back already: nothing is sent."""
+        if self._carried_back:
+            return False
+        # The send before this one was not refused: the computer took it.
+        self._sends_taken += self._send_open
+        self._send_open = self.sent = True
+        if self.sending is not None:
+            self.sending.handed()
+        return True
+
+    def refused(self) -> None:
+        """The session refused the frame: that prompt was not handed over.
+        Once an earlier send of this pump was taken, what the pump carries
+        stays that turn's."""
+        self._send_open = False
+        if not self._sends_taken:
+            self.sent = False
+        if self.sending is not None:
+            self.sending.refused()
+
+    async def give_back_unsent(self) -> None:
+        """What this pump carries goes back to the chat's store as it was, when
+        its prompt was never handed to the session (the pump's end, the
+        platform's stop that leaves the pump for the boot's replay); the pump
+        sends nothing after it."""
+        if not self.carried or self.sent or self._carried_back:
+            return
+        records, self.carried, self._carried_back = self.carried, [], True
+        from services.scheduler import delivery
+        from storage.pg import run_db
+        try:
+            await run_db(delivery.put_back_claimed, self.chat_id, records)
+        except Exception:
+            logger.exception("Unsent turn: chat %s, its %d stored record(s) were not put back",
+                             self.chat_id[:8], len(records))
+
+    async def _give_back_refused(self) -> None:
+        """What the turn carried from the chat's store goes back: unsent, as
+        it was (``give_back_unsent``); refused by the engine before it
+        answered anything (``session_delivery.refusal_of``), as a refused
+        wake (``delivery.keep_refused_turn``); sent and ended before it
+        answered anything, unrefused (``unanswered_of``), as a second copy
+        (``delivery.keep_unanswered``). Before the pump leaves
+        ``_active_pumps``, so the person's next send takes it again."""
+        if not self.carried:
+            return
+        if not self.sent:
+            await self.give_back_unsent()
+            return
+        if self.refusal_is_the_rungs:
+            return
+        from core.session.session_delivery import (
+            refusal_of,
+            stopped_by_person,
+            unanswered_of,
+        )
+        why = refusal_of(self)
+        if not why and not unanswered_of(self):
+            return
+        records, self.carried = self.carried, []
+        from services.scheduler import delivery
+        try:
+            if why:
+                await delivery.keep_refused_turn(self.chat_id, records, why=why, typed=bool(self.typed_by))
+            else:
+                await delivery.keep_unanswered(self.chat_id, records, stopped=stopped_by_person(self))
+        except Exception:
+            logger.exception("Ended turn: chat %s, its %d stored record(s) were not put back",
+                             self.chat_id[:8], len(records))
 
     async def _end_turn(self) -> None:
         """The loop's end, second half: the turn-end job (this pump's only
@@ -2255,6 +1022,8 @@ class ChatStreamPump(PumpEventHandlers):
             # _active_pumps, forwards all_done and declares the chat ready
             # — "done" means "persisted" to the post-turn queue drain and
             # the resume re-send. The loop stays free meanwhile.
+            await self._give_back_refused()
+            await self._give_back_unanswered_prompt()
             await self._drain_writes()
             if end_fut is not None and not end_fut.cancelled() and end_fut.exception() is None:
                 end_row, end_meeting, end_label = end_fut.result()
@@ -2323,8 +1092,11 @@ class ChatStreamPump(PumpEventHandlers):
                         self.chat_id, return_upto=self._return_upto,
                         viewers=self.has_viewers,
                     )
-                    if take_stored_wake(self.chat_id):
-                        _spawn_replay(self.chat_id)
+                    # A turn the pass carries on replays no stored wake: the
+                    # continued turn's end does, so the two never both start
+                    # the chat's session.
+                    if not self.cut_by_machine:
+                        replay_noted_wakes(self.chat_id)
 
             # Signal any remaining subscribers (a later attach gets it too)
             self._flush_deltas()
@@ -2356,6 +1128,7 @@ class ChatStreamPump(PumpEventHandlers):
                     "background subagents still running (nudge turn will fire it)",
                     self.chat_id
                 )
+                turn_holder.announce_over(end_row)
             else:
                 self._fire_end_of_turn(end_row, end_meeting, end_label)
         except Exception:  # noqa: BLE001  # the end-of-turn fan-out must not break the pump's teardown
@@ -2381,6 +1154,29 @@ class ChatStreamPump(PumpEventHandlers):
         )
 
 
+    def note_cut_by_stop(self) -> None:
+        """The platform's stop aborts this pump
+        (``startup_shutdown._flush_active_pumps``): a turn its engine had not
+        finished and nobody stopped is the platform's cut, as one whose
+        engine ends under the stop is (``cut_by_platform``). A run reads it
+        so and is left for its reopen, never ended with part of its answer.
+        Noted here whatever the loop has read so far (a next engine turn may
+        have begun unread), and judged when the loop ends alone
+        (``_settle_stop_cut``), after it read what had already arrived."""
+        self._stop_cut_noted = True
+
+    def _unfinished(self) -> bool:
+        """The turn's engine has not finished it, no ending came, and nobody
+        stopped or deleted it."""
+        return not (self._engine_done or self.last_ending is not None or self.stopped or self.deleting)
+
+    def _settle_stop_cut(self) -> None:
+        """The loop's end: the stop's cut stands only for a turn still
+        unfinished now. A result or an ending already on its way when the
+        stop marked it was read first: that turn had ended."""
+        if self._stop_cut_noted and self._unfinished():
+            self.cut_by_platform = True
+
     def _keeps_open_turn(self) -> bool:
         """The turn's open-turn record outlives the pump: the replay writes
         this turn (it takes the record), or the platform's stop cut it (its
@@ -2393,64 +1189,8 @@ class ChatStreamPump(PumpEventHandlers):
         if self.stopped or self.deleting:
             return False
         return self.cut_by_platform or (
-            _platform_ending and not self._engine_done and self.last_ending is None)
+            drain.stopping() and not self._engine_done and self.last_ending is None)
 
-    def _fire_end_of_turn(self, chat: dict | None, in_meeting: bool,
-                          agent_label: str) -> None:
-        """The turn genuinely ended: clear the sidebar dot on every device (a
-        background chat has no other live signal), then fire the origin-routed
-        end-of-turn alert. ``chat`` / ``in_meeting`` / ``agent_label`` come from
-        the turn-end job (read after the rows landed). The alert is skipped
-        during meetings (per-speaker turn ends are not completions) and for
-        a pump the scheduler drives (``source_type == session_kind.TASK.source_type``
-        — the DRIVER's kind, a captured wake into its warm session included) —
-        a task's completion alert is its ``notification_mode`` contract, and an
-        extra "finished" push on top is noise. A continued (re-warmed) task chat
-        runs through a dashboard-driven pump (``DASHBOARD.source_type``) and keeps the normal
-        per-turn signal — it is the only completion signal those follow-up
-        turns have."""
-        if not chat:
-            return
-        notification_manager.broadcast_chat_status(
-            chat["user_sub"], self.chat_id, chat_phase.READY,
-            agent=chat.get("agent") or "",
-        )
-        # A deleted chat's turn ended because the chat is going: the dot
-        # clears everywhere, nothing "finished".
-        if self.source_type == session_kind.TASK.source_type or self.deleting:
-            return
-        if not in_meeting:
-            title, body = notification_manager.turn_end_words(
-                agent_label or chat.get("agent") or "", asked=self._asked,
-                plan=self._plan_waits)
-            spawn(notification_manager.fire_ephemeral(
-                chat["user_sub"], title=title, body=body, chat_id=self.chat_id,
-            ), name="fire_ephemeral", owner="stream_pump")
-
-    def _live_append_text(self, live: dict, text: str, note: bool | None = None):
-        """Append text to the last text block in live_blocks when it is of the
-        same kind (a progress note or not; ``None``: either), or create a new
-        one (also instead of one a checkpoint in flight will trim)."""
-        blocks = live["live_blocks"]
-        last = blocks[-1] if blocks else None
-        if (last is not None and last.get("type") == wire.LIVE_TEXT and id(last) not in self._checkpoint_trims
-                and (note is None or bool(last.get("note")) == note)):
-            last["content"] += text
-        else:
-            blocks.append({"type": wire.TEXT, "content": text, **({"note": True} if note else {})})
-
-    async def _clear_orphan_thinking(self, live: dict | None):
-        """Real output started while a progress-only thinking was still live.
-
-        Defensive for CLI shapes that send `thinking_tokens` pings without the
-        empty thinking block's phase=end (the confirmed Opus 4.7+/4.8 shape
-        DOES send start+end, so this is normally a no-op — real flows clear at
-        phase=end first, and `_thinking_text` is only non-empty when content
-        actually streamed, which always ends with its own phase=end)."""
-        if live and live.get("thinking_active") and not self._thinking_text:
-            live["thinking_active"] = False
-            live["thinking_tokens"] = 0
-            await self._forward_event(THINKING, {"phase": "end", "text": ""})
 
     # The two handlers kept beside the globals they read while the rest
     # live in pump_event_handlers.py: this one's coalescing window and clock
@@ -2498,195 +1238,6 @@ class ChatStreamPump(PumpEventHandlers):
                     self._context_max = int(ed["context_max"])
                 if self.chat_id:
                     self._submit_chat_update("context_used", context_used=post)
-
-    async def _handle_perm_event(self, perm_data: dict):
-        """Handle a permission queue event — forward to WS or store for re-presentation."""
-        evt_type = perm_data.get("event_type", "")
-        live = _chat_streaming_state.get(self.chat_id)
-        artifact = artifact_events.kind_of(evt_type)
-
-        if artifact is not None:
-            # One arm for the eleven artifact kinds (core-seams phase 9); the
-            # table in core/events/artifact_events.py says what each does.
-            # A block kind (a gallery, a link, a file, a player, a ui page,
-            # a preview, a placeholder) is stamped with the meeting speaker,
-            # closes the pending text, evicts the latest placeholder of its
-            # twin from the turn and live lists and is appended to both; a
-            # removal kind (a failed generation or transcode) only evicts.
-            # A deferred kind (the document preview) replaces the push of
-            # the same file in place and waits for the turn's flush
-            # (``_flush_pending_previews``) instead of being forwarded now.
-            # Every artifact kind maps to a frame (artifact_events.KINDS).
-            evt = cast("dict", artifact_event_from_perm_item(perm_data))
-            if artifact.block:
-                evt = self._stamp_speaker(evt)
-                self._flush_pending_text()
-            if artifact.evicts:
-                _evict_latest(self._turn_blocks, artifact.evicts)
-                if live:
-                    _evict_latest(live["live_blocks"], artifact.evicts)
-            if artifact.deferred:
-                self._buffer_preview(evt, cast("str", artifact.identity), live)
-                return
-            if artifact.block:
-                self._turn_blocks.append(evt)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-            if live and artifact.block:
-                live["live_blocks"].append(evt)
-        elif evt_type == wire.ITEM_TOOL_RESULT:
-            tool_name = perm_data["tool_name"]
-            result_content = perm_data.get("result_content", "")
-            tool_use_id = perm_data.get("tool_use_id", "") or ""
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT,
-                "event": {"type": wire.TOOL_RESULT,
-                           "tool_name": tool_name,
-                           "tool_use_id": tool_use_id,
-                           "summary": perm_data["summary"],
-                           "result_content": result_content}})
-            # Attach result to its tool block. The hook's result and the CLI's
-            # own tool_result frame reach the pump on two channels, so the
-            # block may still be active or already closed into _turn_blocks
-            # (the same dict the live list holds): with an id, the block is
-            # found by that id alone, active first, then closed; a name match
-            # would hand a closed call's output to a parallel call of the
-            # same tool still running. The name is the key only for an older
-            # CLI that sends no id.
-            target = None
-            if tool_use_id:
-                target = self._active_tools.get(tool_use_id)
-                if target is None:
-                    target = next((b for b in reversed(self._turn_blocks)
-                                   if b.get("type") == wire.PERSISTED_TOOL
-                                   and b.get("tool_id") == tool_use_id), None)
-            else:
-                for t in self._active_tools.values():
-                    if t["name"] == tool_name:
-                        target = t
-                        break
-            if target is not None:
-                target["tool_result"] = result_content
-                target["result_summary"] = perm_data["summary"]
-                # Carried to the cost engine at TOOL_RESULT so a failed
-                # tool call (e.g. a failed image generation) isn't charged.
-                target["is_error"] = bool(perm_data.get("is_error", False))
-            elif tool_roles.role_of(tool_name) == tool_roles.SUBAGENT and tool_use_id:
-                # A FOREGROUND subagent's final report (Agent tools are not
-                # tracked in _active_tools — they have dedicated task_spawn
-                # blocks). Attach it to the spawn block so the dashboard's
-                # subagent pill can expand to the report; same dict ref is in
-                # _turn_blocks (persists at DONE) and live_blocks (reconnect).
-                # Background spawns are skipped — their PostToolUse result is
-                # just the "launched" ack, and the real report arrives via
-                # task_notification in a later turn.
-                for blk in reversed(self._turn_blocks):
-                    if (blk.get("type") == wire.TASK_SPAWN
-                            and blk.get("tool_use_id") == tool_use_id):
-                        if not blk.get("run_in_background"):
-                            blk["tool_result"] = result_content
-                        break
-                if live:
-                    for a in live.get("active_agents", []):
-                        if (a.get("tool_use_id") == tool_use_id
-                                and not a.get("background")):
-                            a["tool_result"] = result_content
-                            break
-        elif evt_type == wire.ITEM_QUESTION:
-            evt = self._stamp_speaker(
-                {"type": wire.QUESTION, "tool_name": perm_data["tool_name"],
-                 "tool_input": perm_data["tool_input"]})
-            self._asked = True
-            self._flush_pending_text()
-            self._turn_blocks.append(evt)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-            if live:
-                live["live_blocks"].append(evt)
-        elif evt_type == wire.ITEM_SETTINGS_CARD:
-            # A setting's card (api/settings): a block of the turn like the
-            # question card, no answer awaited, no value in it.
-            evt = self._stamp_speaker(wire.settings_card_block(
-                perm_data.get("setting", ""), perm_data.get("label", ""),
-                int(perm_data.get("catalog_version") or 0)))
-            self._flush_pending_text()
-            self._turn_blocks.append(evt)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-            if live:
-                live["live_blocks"].append(evt)
-        elif evt_type == wire.ITEM_ACTION_CARD:
-            # An action card (api/cards): a block of the turn like the
-            # settings card; the click goes to the act route, never here.
-            evt = self._stamp_speaker(wire.action_card_block(
-                str(perm_data.get("card_id") or ""), str(perm_data.get("title") or ""),
-                str(perm_data.get("text") or ""), str(perm_data.get("note") or ""),
-                list(perm_data.get("buttons") or []), list(perm_data.get("options") or [])))
-            self._flush_pending_text()
-            self._turn_blocks.append(evt)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-            if live:
-                live["live_blocks"].append(evt)
-        elif evt_type == wire.ITEM_LIST_CARD:
-            # A list card (api/cards): the kind and the filters alone; the
-            # dashboard fetches the rows for the person when it renders.
-            evt = self._stamp_speaker(wire.list_card_block(
-                str(perm_data.get("kind") or ""), dict(perm_data.get("filters") or {}),
-                str(perm_data.get("title") or ""), str(perm_data.get("person") or "")))
-            self._flush_pending_text()
-            self._turn_blocks.append(evt)
-            await self._forward({"pump_type": wire.PUMP_WS_EVENT, "event": evt})
-            if live:
-                live["live_blocks"].append(evt)
-        elif evt_type == wire.ITEM_PERMISSION_PROMPT:
-            # Gate: only show one blocking prompt at a time
-            await self._queue_or_show_permission(perm_data)
-        elif evt_type == wire.ITEM_QUESTION_PROMPT:
-            # Codex request_user_input — the daemon holds the turn open until
-            # question_response resolves it, so this MUST reach the blocking-
-            # prompt gate (card + reconnect replay); dropping it hangs the turn.
-            await self._queue_or_show_permission(perm_data)
-        elif evt_type == wire.ITEM_PLAN_REVIEW:
-            plan_content = perm_data.get("plan", "")
-            plan_tool_input = perm_data.get("tool_input", {})
-            # Nothing waits on a Codex plan's card (its mark,
-            # ``codex.plan_review.PLAN_BETWEEN_TURNS``): the turn ends with it.
-            if plan_tool_input.get("between_turns"):
-                self._plan_waits = True
-            plan_filename = ""
-            for key in ("planFilePath", "plan_file_path", "file_path"):
-                val = plan_tool_input.get(key, "")
-                if val:
-                    plan_filename = val.rsplit("/", 1)[-1]
-                    break
-            if not plan_filename:
-                # Reuse plan filename within the same chat to avoid duplicates
-                # when the user edits the plan (same CLI plan file, new request_id)
-                if self._plan_filename:
-                    plan_filename = self._plan_filename
-                else:
-                    plan_filename = f"plan-{perm_data['request_id'][:8]}.md"
-            self._plan_filename = plan_filename
-            if self.chat_id and plan_content:
-                chat_writer.submit(
-                    self.chat_id,
-                    functools.partial(task_store.add_chat_plan, self.chat_id,
-                                      plan_filename, plan_content),
-                    label="chat_plan",
-                )
-            enriched = {**perm_data, "filename": plan_filename}
-            # Save plan_review event for DB history reconstruction
-            self._flush_pending_text()
-            self._turn_blocks.append({
-                "type": wire.PLAN_REVIEW, "request_id": perm_data.get("request_id", ""),
-                "plan": plan_content, "tool_input": plan_tool_input,
-                "filename": plan_filename,
-            })
-            # Gate: only show one blocking prompt at a time
-            await self._queue_or_show_permission(enriched)
-        elif evt_type == wire.ITEM_PROMPT_RETIRED:
-            await self._retire_prompt(perm_data.get("request_id", ""),
-                                      caller_gone=bool(perm_data.get("caller_gone")))
-        elif evt_type == wire.ITEM_MODE_RESTORED:
-            mode = perm_data.get("mode") or ASK_MODE
-            self._submit_chat_update("mode_restored", permission_mode=mode)
-            await self._forward({"pump_type": wire.PUMP_MODE_RESTORED, "mode": mode})
 
 
 # The background-work monitors live in pump_bg_monitors.py; re-exported here

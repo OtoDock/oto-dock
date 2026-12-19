@@ -1,4 +1,4 @@
-"""The egress route (APPS.md "Secrets"): ``ANY /v1/apps/{id}/egress/{host}/
+"""The egress route: ``ANY /v1/apps/{id}/egress/{host}/
 {path}`` — an app's server calls a vendor through the platform, and the
 platform adds the headers its ``sends_to`` secrets declare for that host.
 The value never enters the sandbox: the server holds a name, the route
@@ -16,17 +16,15 @@ exchange — the headers least of all — is logged.
 
 import asyncio
 import logging
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
-import config
 from api.apps import app_proxy
 from auth.request_path import has_traversal
-from services.apps import app_secrets, app_supervisor, manifest as _mf
+from services.apps import app_secrets, app_supervisor
 from services.infra import pinned_http
 from services.infra.outbound_url import validate_outbound_url
 from storage import database as task_store
@@ -79,7 +77,8 @@ def _outbound_headers(request: Request, injected: dict[str, str]) -> list[tuple[
 
 def _own_host() -> str:
     """The host of the install's own public address, "" when none is set."""
-    return (urlsplit("//" + config.get_platform_public_url()).hostname or "").rstrip(".")
+    from services.apps.app_json import install_host
+    return install_host()
 
 
 def _raw_rest(request: Request, app_id: str, path: str) -> str:
@@ -102,7 +101,7 @@ async def app_egress(app_id: str, host: str, path: str, request: Request):
     if caller.basis != "app":
         raise app_proxy._refuse(403, "the app's own launch token is required")
     # The preview copy runs code nobody approved: it never spends the app's
-    # keys (APPS.md "Secrets").
+    # keys.
     if caller.instance != app_supervisor.LIVE:
         raise app_proxy._refuse(403, "the preview copy cannot call vendors with the app's keys: "
                                      "deploy the app to use its egress")
@@ -111,8 +110,12 @@ async def app_egress(app_id: str, host: str, path: str, request: Request):
     # `sends_to` targets here are the unapproved ones: nothing goes out.
     if not task_store.app_actions_approved(row):
         raise app_proxy._refuse(403, "the app's manifest is waiting for approval")
+    # The release whose launch token the call carried, as the token was
+    # checked (``Caller.inst``): its own copy's hosts and secrets rule the
+    # call, still live or not, never the row's.
+    declaration = caller.inst.declaration if caller.inst is not None else None
     host = (host or "").strip().lower().rstrip(".")
-    if not host or host not in _mf.parse_egress(row):
+    if not host or declaration is None or host not in declaration.egress:
         raise app_proxy._refuse(404, "not an egress host of this app")
     # The platform is reached by an app's own routes with its own token. Its
     # public name answers with a public address, so the check below would
@@ -132,7 +135,7 @@ async def app_egress(app_id: str, host: str, path: str, request: Request):
     if reason:
         raise app_proxy._refuse(403, f"egress refused: {reason}")
     body = await app_proxy._read_body(request)
-    injected = await asyncio.to_thread(app_secrets.outbound_headers, row, host)
+    injected = await asyncio.to_thread(app_secrets.outbound_headers, row, host, declaration.secrets)
     headers = _outbound_headers(request, injected)
     query = request.scope.get("query_string") or b""
     url = f"https://{host}{rest}"

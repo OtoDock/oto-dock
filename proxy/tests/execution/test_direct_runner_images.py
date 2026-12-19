@@ -166,8 +166,8 @@ async def test_run_direct_stream_empty_images_list_treated_as_none(direct_sessio
 async def test_run_direct_stream_keyless_cloud_provider_clean_error(direct_session):
     """A credential-less session on a keyed provider must surface ONE clean
     error event — not the legacy AttributeError from the removed
-    config.ANTHROPIC_API_KEY fallback (live-hit on relay-typed subscriptions
-    whose install isn't connected to hosted credits)."""
+    config.ANTHROPIC_API_KEY fallback (relay-typed subscriptions whose
+    install isn't connected to hosted credits hit it)."""
     from core.layers.direct.session import run_direct_stream
 
     direct_session.api_key = ""
@@ -177,7 +177,7 @@ async def test_run_direct_stream_keyless_cloud_provider_clean_error(direct_sessi
 
     errors = [e for e in events if e["type"] == "error"]
     assert len(errors) == 1
-    assert "No LLM credentials" in errors[0]["data"]["message"]
+    assert "Direct LLM has no account for" in errors[0]["data"]["message"]
     assert direct_session.provider in errors[0]["data"]["message"]
 
 

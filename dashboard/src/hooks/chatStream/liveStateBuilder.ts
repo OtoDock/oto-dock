@@ -2,6 +2,7 @@ import { liveBlockToMessageBlock } from '../../lib/messageBlocks'
 import type { DisplayMessage, MessageBlock } from '../../components/chat/types'
 import { LIVE_BLOCK, SYSTEM_SUBTYPE, WIRE, type LiveBlock } from '../../api/wireEvents'
 import { BG_COMMAND_BLOCK } from '../../lib/kinds/block'
+import { liveBubbleId } from '../../lib/chat/liveBubbleId'
 
 /**
  * Pure reconstruction of the live-state message list from ordered live_blocks.
@@ -17,7 +18,7 @@ export function buildLiveStateMessages(
 ): DisplayMessage[] {
   const newMsgs: DisplayMessage[] = []
   let msg: DisplayMessage = {
-    id: `live-${Date.now()}`,
+    id: liveBubbleId('live'),
     role: 'assistant',
     blocks: [],
     createdAt: new Date().toISOString(),
@@ -30,7 +31,7 @@ export function buildLiveStateMessages(
     if (lb.type === WIRE.SYSTEM && lb.subtype === SYSTEM_SUBTYPE.MEETING_TURN_START) {
       if (msg.blocks.length > 0) newMsgs.push(msg)
       msg = {
-        id: `live-turn-${lb.agent || Date.now()}`,
+        id: liveBubbleId('live-turn'),
         role: 'assistant',
         blocks: [],
         createdAt: new Date().toISOString(),
@@ -58,6 +59,7 @@ export function buildLiveStateMessages(
           toolId: lb.tool_id || lb.name || '',
           summary: lb.summary || '',
           status: lb.active !== false ? 'running' : 'done',
+          ...(lb.is_error ? { isError: true } : {}),
           toolInput: lb.tool_input,
           toolResult: lb.tool_result,
           resultSummary: lb.result_summary,

@@ -93,7 +93,7 @@ def test_allowlist_accepts_known_hook_paths():
 
 
 def test_allowlist_accepts_the_checks_routes():
-    """checks-mcp on a satellite session (CHECKS.md, 0.5.123): attached,
+    """checks-mcp on a satellite session (0.5.123): attached,
     attach, detach and run ride the tunnel; both lists admit them."""
     import sys
 
@@ -109,33 +109,34 @@ def test_allowlist_accepts_the_checks_routes():
 
 
 def test_allowlist_accepts_artifact_and_app_hooks():
-    """display-mcp on a satellite session: display_ui + the app tools —
-    the live 403 path-not-allowlisted found on the first trusted-VM test
-    (2026-07-10). Exact hook paths only; no wildcard under /v1/hooks/apps."""
+    """display-mcp on a satellite session: display_ui + the app tools (a path
+    off the list answers 403 path-not-allowlisted). Exact hook paths only; no
+    wildcard under /v1/hooks/apps."""
     assert _is_allowed_path("/v1/hooks/ui")
     assert _is_allowed_path("/v1/hooks/apps/pin")
     assert _is_allowed_path("/v1/hooks/apps/unpin")
     assert _is_allowed_path("/v1/hooks/apps/list")
-    # The live-apps hooks (found as a live 403 on the first T1 test of the
-    # lane, 2026-09-12: the satellite session's tools reached the pin hook
-    # and nothing else).
+    # The live-apps hooks: without them a satellite session's tools reach
+    # the pin hook and nothing else.
     assert _is_allowed_path("/v1/hooks/apps/push")
     assert _is_allowed_path("/v1/hooks/apps/state")
     assert _is_allowed_path("/v1/hooks/apps/describe")
     assert _is_allowed_path("/v1/hooks/apps/export")
     assert _is_allowed_path("/v1/hooks/apps/import")
     assert _is_allowed_path("/v1/hooks/apps/open")
-    # The rendered check's pictures (APPS.md "Deploy pipeline").
+    # The rendered check's pictures.
     assert _is_allowed_path("/v1/hooks/apps/screenshot")
-    # Releases (APPS.md "Releases and rollback").
+    # Releases.
     assert _is_allowed_path("/v1/hooks/apps/rollback")
-    # Folder apps (APPS.md): the deploy family.
+    # A chat linked to an item of an app.
+    assert _is_allowed_path("/v1/hooks/apps/item-chat")
+    # Folder apps: the deploy family.
     for op in ("deploy", "check", "status", "preview", "logs", "restart", "purge"):
         assert _is_allowed_path(f"/v1/hooks/apps/{op}"), op
     assert not _is_allowed_path("/v1/hooks/apps")
     assert not _is_allowed_path("/v1/hooks/apps/evil")
     assert not _is_allowed_path("/v1/hooks/uiX")
-    # Agents calling apps from a satellite sandbox (APPS.md): the app's own
+    # Agents calling apps from a satellite sandbox: the app's own
     # API, the platform methods and the push/state twins — never the client
     # files, the socket bridge or the human routes.
     app = "0f4d7c2e-1b3a-4c5d-8e6f-7a8b9c0d1e2f"
@@ -425,7 +426,55 @@ async def test_dispatch_drops_the_forwarding_headers():
             await asyncio.sleep(0.01)
 
     sent = fake_client.build_request.call_args.kwargs["headers"]
-    assert {k.lower() for k in sent} == {"authorization", "content-type"}
+    # The encoding the tunnel asks for when none was named is its own header.
+    assert {k.lower() for k in sent} == {"authorization", "content-type", "accept-encoding"}
+
+
+async def _direct_hop_headers(monkeypatch, sent: dict) -> dict:
+    """The headers a tunneled ``/mcp/<name>/`` request reaches its tool with
+    on the direct hop (no credential the gateway adds)."""
+    from core.remote import satellite_http_tunnel as tun
+
+    disp = SatelliteHttpTunnelDispatcher()
+    conn = FakeConnection()
+
+    async def _fake_iter_raw():
+        yield b"{}"
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.headers = {"content-type": "application/json"}
+    fake_resp.aiter_raw = _fake_iter_raw
+    fake_resp.aclose = AsyncMock()
+    fake_client = MagicMock()
+    fake_client.build_request = MagicMock(return_value="REQ")
+    fake_client.send = AsyncMock(return_value=fake_resp)
+    monkeypatch.setattr(tun, "_resolve_upstream_url", lambda p: f"http://tool{p}")
+    with patch.object(disp, "_get_client", return_value=fake_client):
+        await disp.handle_request_frame(FakeManager(conn), "m1", {
+            "stream_id": str(uuid.uuid4()), "method": "POST", "path": "/mcp/plain-tool/mcp",
+            "headers": sent, "body_b64": base64.b64encode(b"{}").decode(),
+            "body_eof": True, "timeout_s": 30,
+        })
+        for _ in range(50):
+            if fake_client.build_request.called:
+                break
+            await asyncio.sleep(0.01)
+    return fake_client.build_request.call_args.kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_request_that_names_no_encoding_asks_for_plain_bytes(monkeypatch):
+    """The tunnel's own client would otherwise name gzip, and the answer goes
+    back as it came, to a client that never asked for it."""
+    sent = await _direct_hop_headers(monkeypatch, {"Content-Type": "application/json"})
+    assert sent["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.asyncio
+async def test_a_tool_request_keeps_the_encoding_its_client_named(monkeypatch):
+    sent = await _direct_hop_headers(monkeypatch, {"accept-encoding": "gzip"})
+    assert [v for k, v in sent.items() if k.lower() == "accept-encoding"] == ["gzip"]
 
 
 @pytest.mark.asyncio
@@ -709,7 +758,7 @@ async def test_the_stop_hook_outlives_the_stream_clamp():
 
 def test_allowlist_accepts_delegation_and_continuations():
     # Twin of the satellite-side test — the task-mcp split's new endpoints
-    # must pass BOTH tunnels (missed hand-off, found live post-redeploy).
+    # must pass BOTH tunnels.
     assert _is_allowed_path("/v1/delegation/spawn")
     assert _is_allowed_path("/v1/delegation/sessions")
     assert _is_allowed_path("/v1/delegation/sessions/abc-123/peek")
@@ -1380,7 +1429,7 @@ async def test_a_narrowed_vendor_credential_is_forwarded_and_judged_by_the_platf
         await disp.handle_request_frame(mgr, "m1", call("search", "", tool="search_code"))
         assert (await _first_frame(conn, "search"))["status"] == 200
         sent = json.loads(up.bodies[-1])
-        assert sent["params"]["arguments"]["query"] == "TODO repo:octo/hello"
+        assert sent["params"]["arguments"]["query"] == "repo:octo/hello TODO"
     finally:
         mcp_broker.purge_session(sid)
         mcp_gateway.forget_memos()

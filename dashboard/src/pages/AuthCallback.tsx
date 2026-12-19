@@ -36,10 +36,9 @@ export default function AuthCallback() {
       // The provider sent the browser here with no answer. During a share
       // confirm that is the provider "launching" the application at its
       // callback address instead of finishing the request (Authentik's
-      // default Launch URL is the redirect URI — seen on the VM pass,
-      // 2026-09-18, under the strict confirm): back to the share with the
-      // reason. Otherwise a person opened the platform from the provider's
-      // portal: the home.
+      // default Launch URL is the redirect URI, under the strict confirm):
+      // back to the share with the reason. Otherwise a person opened the
+      // platform from the provider's portal: the home.
       const pending = peekPending(user?.sub || '')
       if (pending) {
         const reason = 'The identity provider sent you back without an answer. Try again. If it repeats, '
@@ -76,7 +75,7 @@ export default function AuthCallback() {
       .then((r) => {
         if (!aliveRef.current) return
         if (r.kind === 'confirm') {
-          // No session changes hands (SHARING.md "The confirm"): the
+          // No session changes hands: the
           // one-shot token waits for the share popover on the page that
           // started the round trip.
           saveConfirm(sub, r.token)

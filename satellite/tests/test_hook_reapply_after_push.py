@@ -19,9 +19,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from satellite._vendored import file_hash
 from satellite.config import hook_command
 from satellite.sessions.session_manager import SessionManager
-from satellite.transport import file_sync
 
 
 def _virtual_settings() -> str:
@@ -93,7 +93,7 @@ def test_claude_clobber_reapplied():
         assert sys.executable in cmd, cmd
         # snapshot refreshed to the on-disk (real) hash
         snap_hash = sess._file_snapshot.get(rel)
-        assert snap_hash == file_sync._hash_file(agent_dir / rel), sess._file_snapshot
+        assert snap_hash == file_hash.hash_path(agent_dir / rel), sess._file_snapshot
         print("ok: Claude live-session clobber re-applied to real paths + snapshot refreshed")
 
 

@@ -2,8 +2,9 @@ import { useState, useRef, useEffect, useCallback, useMemo, type SetStateAction 
 import { useDashboardWs } from './useDashboardWs'
 import type { ThreadGoal } from './useDashboardWs.types'
 import type { LimitPayload } from '../api/usage'
-import { getDeviceLocation } from '../lib/geolocation'
+import { getDeviceLocation } from '../lib/device/geolocation'
 import { TARGET_LOCAL } from '../lib/placement'
+import { SYSTEM_SUBTYPE } from '../api/wireEvents'
 import type { DisplayMessage } from '../components/chat/types'
 
 import type { ActiveAgent } from '../components/chat/ChatStatusBar'
@@ -24,6 +25,8 @@ import { BG_COMMAND_BLOCK } from '../lib/kinds/block'
 import { errorText } from '../lib/http/apiJson'
 import { ASK_MODE, AUTO_REVIEW_MODE } from '../lib/engines/modes'
 import { isForShownChat } from '../lib/chat/shownChat'
+import { liveBubbleId } from '../lib/chat/liveBubbleId'
+import { serverSentence } from '../lib/http/serverSentence'
 
 export { warmupFailSubtype } from './chatStream/useTurnEnd'
 
@@ -58,7 +61,7 @@ export function useChatStream(options: UseChatStreamOptions) {
   const {
     messages, setMessages, currentMsgRef, reviewNudgeRef, historyHeldRef,
     rawRowsRef, planRowsRef, oldestLoadedIdRef, loadingOlderRef, resetWindow,
-    hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder,
+    hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder, windowEpoch,
     appendBlock, seedDbHistory: seedDbRows, loadOlder, removePlaceholders,
     appendToLastTextBlock, updateToolBlock, updateToolBlockByName,
     resolvePermission, updateSubagentActive, updateCommandActive,
@@ -229,7 +232,7 @@ export function useChatStream(options: UseChatStreamOptions) {
     setTotalCost, setBilledCost, setToolCost, setCostBilled, setContextUsed, setContextMax, setCacheStats, setSessionPlans, setCurrentTodos,
     setCurrentGoal, setLimitWarning, setLimitReached, setLimitReachedInfo,
     messages, setMessages, currentMsgRef, reviewNudgeRef, historyHeldRef, rawRowsRef, planRowsRef, oldestLoadedIdRef,
-    loadingOlderRef, resetWindow, hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder, loadOlder,
+    loadingOlderRef, resetWindow, hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder, windowEpoch, loadOlder,
     appendBlock, removePlaceholders, appendToLastTextBlock, updateToolBlock, updateToolBlockByName,
     resolvePermission, updateSubagentActive, updateCommandActive, ensureAssistantMsg, upsertPreviewBlock,
     runningBackground, setRunningBackground, dropRunning,
@@ -307,6 +310,7 @@ export function useChatStream(options: UseChatStreamOptions) {
     paintHeldHistory: history.paintHeldHistory,
     flushPendingSteer,
     clearSentMarkers: queue.clearSentMarkers,
+    sentWithBubbleIdRef,
     finalizeAbortedTurn,
     // The rows this view lacks are enough; the server answers in full when
     // it holds no base for the chat.
@@ -340,6 +344,21 @@ export function useChatStream(options: UseChatStreamOptions) {
     onPreWarmupRefused: (data) => {
       if (discardingRef.current) return
       options.onPreWarmupRefused?.(data)
+    },
+    // A warmup a restart lost: the page's warmup ends as at a failed start,
+    // and the sends it held go back to the composer.
+    onWarmupLost: () => {
+      if (options.isWarmingUp) options.onWarmupReset?.()
+    },
+    // A plan's Implement refused before it started: offered again, and the
+    // card says why.
+    onPlanRefused: (planPath, message) => {
+      if (discardingRef.current) return
+      setSessionPlans((prev) => prev.map((p) => p.filename === planPath ? { ...p, status: 'pending' as const } : p))
+      ensureAssistantMsg()
+      appendBlock({ type: 'system', subtype: SYSTEM_SUBTYPE.QUEUE_REFUSED, message: serverSentence(message), plan: true })
+      // After the batched append, which reads this ref when it runs.
+      queueMicrotask(() => { currentMsgRef.current = null })
     },
 
     onTurnComplete: (data) => {
@@ -531,7 +550,7 @@ export function useChatStream(options: UseChatStreamOptions) {
         ws.sendMessage(response, chatId)
       } else {
         const userMsg: DisplayMessage = {
-          id: `user-${Date.now()}`,
+          id: liveBubbleId('user'),
           role: 'user',
           blocks: [{ type: 'text', content: response }],
           createdAt: new Date().toISOString(),
@@ -575,13 +594,13 @@ export function useChatStream(options: UseChatStreamOptions) {
         ws.sendMessage(text, chatId)
       } else {
         const userMsg: DisplayMessage = {
-          id: `user-${Date.now()}`,
+          id: liveBubbleId('user'),
           role: 'user',
           blocks: [{ type: 'text', content: text }],
           createdAt: new Date().toISOString(),
         }
         const placeholder: DisplayMessage = {
-          id: `stream-${Date.now()}`,
+          id: liveBubbleId('stream'),
           role: 'assistant',
           blocks: [],
           createdAt: new Date().toISOString(),
@@ -676,7 +695,7 @@ export function useChatStream(options: UseChatStreamOptions) {
     messages, setMessages,
     pendingSteers,
     // lazy chat-history pagination (scroll-back)
-    loadOlder, hasMoreOlder, loadingOlder, seedDbHistory,
+    loadOlder, hasMoreOlder, loadingOlder, windowEpoch, seedDbHistory,
     chatId, setChatId, chatIdRef,
     sessionId, setSessionId,
     mode, setMode,

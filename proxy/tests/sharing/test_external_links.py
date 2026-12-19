@@ -1,4 +1,4 @@
-"""External links (SHARING.md "External links"): the confirm, the
+"""External links: the confirm, the
 token that is never stored, the one 404 for unknown, expired and revoked,
 the password cookie bound to the share and its password, the failure
 buckets, what a link may and may not do, the daily cap, the creator
@@ -318,7 +318,8 @@ def test_the_page_pins_its_frames_and_its_config_carries_no_markup():
 def test_the_link_pages_paint_with_the_kits_page_and_text_colours():
     """Both link pages load the UI kit's sheet and, until the host script
     sets the person's theme, paint the kit's page and text colours of the
-    device's theme: a token change that left the shell behind fails here."""
+    device's theme in the kit body's text step: a token change that left the
+    shell behind fails here."""
     import re
 
     from api.sharing import external
@@ -340,6 +341,10 @@ def test_the_link_pages_paint_with_the_kits_page_and_text_colours():
     assert f"var(--p-text,{value(light, 'text')})" in shell
     assert (f"--p-bg:{value(dark, 'bg')};--p-text:{value(dark, 'text')};"
             f"--p-text-secondary:{value(dark, 'text-secondary')};color-scheme:dark") in shell
+    # The text is the kit body's step: its size and its line over that size.
+    size = int(value(light, "font-size-sm").removesuffix("px"))
+    line = int(value(light, "line-height-sm").removesuffix("px"))
+    assert f"font:{size}px/{round(line / size, 4):g} var(--p-font," in shell
 
     row = _app()
     page = client.get(f"/s/{_token(_link(row['id'])['link'])}")
@@ -583,8 +588,7 @@ def test_a_link_password_over_72_bytes_is_refused_with_400():
 def test_wrong_passwords_over_the_internal_listener_count_under_its_own_key(monkeypatch):
     """Sandboxes and the satellite tunnel reach the proxy on the internal
     listener from 127.0.0.1: their failures count under that listener's own
-    key, never against a person on the host's loopback (AUTH.md "Bucket
-    key")."""
+    key, never against a person on the host's loopback."""
     from auth import rate_limiter
     from auth.lan_check import INTERNAL_LISTENER_KEY
     monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", 45123)
@@ -595,3 +599,41 @@ def test_wrong_passwords_over_the_internal_listener_count_under_its_own_key(monk
     assert r.status_code == 403
     assert rate_limiter._attempts[("share_unlock_ip", INTERNAL_LISTENER_KEY)]["count"] == 1
     assert ("share_unlock_ip", "127.0.0.1") not in rate_limiter._attempts
+
+
+# ───────────────────────── a hosted install's link cookies ──────────────────
+
+
+def test_a_hosted_links_cookies_have_names_another_site_cannot_set(monkeypatch):
+    """On a hosted install the unlock cookie is ``__Host-``, Secure, on the
+    root; it still opens its own link alone."""
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    monkeypatch.setattr(config, "COOKIE_SECURE", True)
+    hosted = TestClient(app, base_url="https://testserver")
+    row = _app()
+    out = _link(row["id"])
+    token, pw = _token(out["link"]), out["password"]
+    ok = hosted.post(f"/s/{token}/unlock", json={"password": pw}, headers={"Origin": "https://testserver"})
+    assert ok.status_code == 200
+    cookie = ok.headers["set-cookie"]
+    assert cookie.startswith(f"__Host-share_{out['share']['id']}=")
+    assert "Path=/;" in cookie + ";" and "Secure" in cookie and "HttpOnly" in cookie
+    assert hosted.get(f"/s/{token}/html").status_code == 200
+    other = _link(row["id"])
+    assert hosted.get(f"/s/{_token(other['link'])}/html").status_code == 401
+
+
+@pytest.mark.parametrize("cloud", [True, False])
+def test_a_links_session_cookie_follows_the_install(monkeypatch, cloud):
+    from starlette.requests import Request
+
+    from api.sharing import external
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", cloud)
+    share = {"id": "s1"}
+    name = external._session_cookie_name(share)
+    assert name == ("__Host-share_session_s1" if cloud else "share_session_s1")
+    assert external._cookie_path("tok") == ("/" if cloud else "/s/tok")
+    cookie = f"{name}={external._mint_session(share, 'app-sess', 1)}"
+    request = Request({"type": "http", "method": "GET", "path": "/s/tok/api/x", "query_string": b"",
+                       "headers": [(b"cookie", cookie.encode())]})
+    assert external.session_of(request, share) == "app-sess"

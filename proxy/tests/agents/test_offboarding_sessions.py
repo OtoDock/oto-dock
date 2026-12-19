@@ -22,6 +22,7 @@ from services.agents import offboarding, offboarding_sessions as closer
 from services.agents.offboarding import AgentLoss, OffboardEvent
 from storage import database as db
 from tests._paths import PROXY_DIR
+from tests._session_state import set_state
 
 A, B = "offb-a", "offb-b"
 
@@ -42,6 +43,7 @@ class _Layer:
 class _Pump:
     def __init__(self, sid):
         self.session_id = sid
+        self.chat_id = ""
         self.is_done = False
         self.calls: list[str] = []
 
@@ -80,13 +82,14 @@ def world(temp_db, monkeypatch):
     monkeypatch.setattr(session_state, "get_session_security", w.ctx.get)
     monkeypatch.setattr(session_state, "get_session_client_type",
                         lambda sid: w.client_type.get(sid, "dashboard"))
-    monkeypatch.setattr(session_state, "_meeting_session_info", w.meetings)
+    set_state(monkeypatch, "_meeting_session_info", w.meetings)
     monkeypatch.setattr(prewarm, "_entries", {})
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set(w.interactive))
+    monkeypatch.setattr(interactive_session, "live_session_ids", lambda: set(w.interactive))
     monkeypatch.setattr(interactive_session, "get", w.interactive.get)
 
     async def _close_pty(sid, *, reason="closed", drop_queued=False):
         w.closed_pty.append((sid, reason))
+        w.interactive.pop(sid, None)
         if drop_queued:
             w.dropped.append(sid)
         return True
@@ -111,7 +114,7 @@ def _pool(w, sid, agent, username, role="contributor", *, external=False, client
 
 
 def _pty(w, sid, agent, sub, username, role="contributor", chat="chat-1"):
-    w.interactive[sid] = SimpleNamespace(agent_name=agent, user_sub=sub, role=role,
+    w.interactive[sid] = SimpleNamespace(session_id=sid, agent_name=agent, user_sub=sub, role=role,
                                          username=username, chat_id=chat, _prompt_queue=[{"text": "x"}])
 
 
@@ -207,9 +210,10 @@ async def test_a_live_turn_is_stopped_before_the_close(world):
 async def test_an_interactive_sessions_queued_prompts_are_not_handed_back(world):
     w = world
     _pty(w, "pty-a", A, w.pat, w.pat_name)
+    terminal = w.interactive["pty-a"]
     db.set_user_agents(w.pat, [B], "user-admin", agent_roles={B: "contributor"})
     await closer.sweep(_event(w, offboarding.REMOVED, AgentLoss(A, "contributor", "", "contributor", "")))
-    assert w.interactive["pty-a"]._prompt_queue == []
+    assert terminal._prompt_queue == []
 
 
 @pytest.mark.asyncio
@@ -222,7 +226,7 @@ async def test_user_scope_runs_on_a_lost_agent_stop_and_agent_scope_runs_do_not(
         w.runs[rid] = {"id": rid, "agent": agent, "scope": scope, "created_by": by}
     db.set_user_agents(w.pat, [B], "user-admin", agent_roles={B: "contributor"})
     await closer.sweep(_event(w, offboarding.REMOVED, AgentLoss(A, "contributor", "", "contributor", "")))
-    assert w.stopped == [("r-user-a", closer.REASON)]
+    assert w.stopped == [("r-user-a", "Its person no longer has access to the agent.")]
 
 
 @pytest.mark.asyncio
@@ -253,7 +257,7 @@ async def test_a_sign_out_drops_the_persons_reloaded_unheld_contexts(world, monk
     forgotten: list[str] = []
     monkeypatch.setattr(session_state, "_session_security", security)
     monkeypatch.setattr(session_state, "_reloaded_state", reloaded)
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: sid == "pat-held")
+    set_state(monkeypatch, "session_is_held", lambda sid: sid == "pat-held")
     monkeypatch.setattr(session_state, "cleanup_session_permission_state",
                         lambda sid: forgotten.append(sid) or security.pop(sid, None))
     assert await closer.close_person_sessions(w.pat, w.pat_name, "password changed") == 2
@@ -274,7 +278,7 @@ async def test_a_dropped_reloaded_context_is_on_disk_before_the_change_is_answer
     security = {"pat-reloaded": SimpleNamespace(agent=A, username=w.pat_name, role="contributor")}
     monkeypatch.setattr(session_state, "_session_security", security)
     monkeypatch.setattr(session_state, "_reloaded_state", {"pat-reloaded": ("default", 0)})
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: False)
+    set_state(monkeypatch, "session_is_held", lambda sid: False)
     monkeypatch.setattr(session_state, "cleanup_session_permission_state",
                         lambda sid: security.pop(sid, None))
     waited: list[bool] = []
@@ -364,16 +368,16 @@ async def test_the_reconcile_closes_what_no_longer_qualifies(world):
 
 
 @pytest.mark.asyncio
-async def test_register_subscribes_first_and_the_lifespan_calls_it(world, monkeypatch):
-    monkeypatch.setattr(closer, "BOOT_RECONCILE_AFTER_S", 3600)
+async def test_register_subscribes_first_and_the_lifespan_calls_it(world):
+    from core import background
     closer.register()
     try:
         priority, fn = offboarding._subscribers[closer.SUBSCRIBER]
         assert priority == 10 and fn is closer.on_offboard
     finally:
         offboarding.unsubscribe(closer.SUBSCRIBER)
-        for task in list(closer._background):
-            task.cancel()
+    # Its pass after the boot is the boot's job: the register starts nothing.
+    assert background.running("offboarding") == []
     tree = ast.parse((PROXY_DIR / "startup.py").read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Attribute) and n.func.attr == "register"
@@ -410,4 +414,4 @@ async def test_a_lane_on_the_persons_computer_closes_with_their_tier(world):
                                                                 "editor", "contributor")))
     await _settle()
     assert _closed(w) == {"lane-a"}
-    assert w.stopped == [("r-lane", closer.REASON)]
+    assert w.stopped == [("r-lane", "Its person's sign-in or access changed, and the platform ended it.")]

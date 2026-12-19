@@ -5,7 +5,7 @@
     "sid-tails",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -36,7 +36,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -88,10 +87,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -101,55 +96,6 @@
    [
     "_fire_title_timer",
     30.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
- },
- {
-  "broadcast_chat_rows": [
-   [
-    "user-admin",
-    "chat-tails",
-    {
-     "agent": "term-tails"
-    }
-   ]
-  ],
-  "state": {
-   "sid-tails": {
-    "alive": true,
-    "closing": false,
-    "cold_flush": {
-     "attempts": 0,
-     "pending": ""
-    },
-    "composer_dirty": false,
-    "exit_code": null,
-    "had_viewer": false,
-    "has_viewer": false,
-    "held": null,
-    "input_buffer": [],
-    "otodock_attached": false,
-    "question_parked": false,
-    "queue": [],
-    "ready": true,
-    "submitted_once": false,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
-    "title_armed": true,
-    "turn_open": true
-   }
-  },
-  "step": "rows while open: the mid-turn tail, armed again",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ]
  },
@@ -213,7 +159,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -256,7 +201,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -299,7 +243,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -346,20 +289,11 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
   },
-  "step": "the sweep's backstop opens the next turn",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
+  "step": "the sweep's backstop opens the next turn"
  },
  {
   "broadcast_chat_status": [
@@ -412,7 +346,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -479,7 +412,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -549,7 +481,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -626,20 +557,11 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
   },
-  "step": "a batch that reopens keeps the waiter",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
+  "step": "a batch that reopens keeps the waiter"
  },
  {
   "broadcast_chat_rows": [
@@ -680,7 +602,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -757,7 +678,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -794,7 +714,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -865,7 +784,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }
@@ -905,9 +823,6 @@
     ],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -959,21 +874,11 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
   },
-  "step": "the answer unparks",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
+  "step": "the answer unparks"
  },
  {
   "broadcast_chat_status": [
@@ -1027,9 +932,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1075,9 +977,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1123,9 +1022,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1181,21 +1077,11 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
   },
-  "step": "a line after the park reopens",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
+  "step": "a line after the park reopens"
  },
  {
   "broadcast_chat_rows": [
@@ -1254,9 +1140,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1330,9 +1213,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1409,9 +1289,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -1467,21 +1344,11 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_midturn_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
   },
-  "step": "an auto compact mid-turn is no end",
-  "timers": [
-   [
-    "_run_midturn_tail",
-    1.0
-   ]
-  ]
+  "step": "an auto compact mid-turn is no end"
  },
  {
   "broadcast_chat_status": [
@@ -1503,11 +1370,6 @@
    [
     "chat-tails",
     1,
-    true
-   ],
-   [
-    "chat-tails",
-    3,
     true
    ],
    [
@@ -1610,9 +1472,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop"
-    ],
     "title_armed": false,
     "turn_open": false
    }

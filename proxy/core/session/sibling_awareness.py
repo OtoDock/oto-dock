@@ -115,7 +115,12 @@ def chat_id_for_session_sync(session_id: str) -> str:
 
 def _gather_sync(agent: str, owner: str, own_chat_id: str) -> tuple[list, list]:
     """(sibling chats, running tasks) visible to (agent, owner), own lane
-    excluded, worker lanes deduped out of the task list."""
+    excluded, worker lanes deduped out of the task list. A call's
+    conversation (the Conversations tab's owner) is told of none: its
+    session is a caller's, an outside person's or the agent's own line."""
+    from core.session.visibility import is_phone_chat_owner
+    if is_phone_chat_owner(owner):
+        return [], []
     snap = _get_snapshot_sync()
     siblings: list[tuple[str, str]] = []
     sibling_ids: set[str] = set()

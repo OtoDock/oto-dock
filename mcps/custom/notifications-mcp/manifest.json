@@ -2,7 +2,7 @@
   "name": "notifications-mcp",
   "label": "Notifications",
   "description": "User notification creation and management",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "category": "core",
 
   "server": {
@@ -49,6 +49,14 @@
       {
         "tool": "list_notifications",
         "tier": "open"
+      },
+      {
+        "tool": "create_notification",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "cancel_notification",
+        "tier": "sensitive"
       }
     ]
   },

@@ -249,6 +249,41 @@ def test_the_registry_helpers_follow_the_page_order():
     assert "ollama" in er.local_providers_of(CODEX)
 
 
+class TestEngineOfWork:
+    """Work set up for a person runs on that person's own AI engine on the
+    agent; the agent's own work, and a person who holds nothing there, on
+    the agent's default engine."""
+
+    @pytest.fixture
+    def agent(self, temp_db):
+        from storage.agents import agent_store
+        agent_store.create_agent("eow-agent", "EOW", execution_path="claude-code-cli")
+        return "eow-agent"
+
+    def _resolves(self, monkeypatch, path: str, model: str):
+        asked = []
+
+        def _resolve(agent_name, person):
+            asked.append(person)
+            return er.Resolution(path, model, er.REASON_USE if path else er.REASON_NONE, (), (), {})
+        monkeypatch.setattr(er, "resolve_session_engine", _resolve)
+        return asked
+
+    def test_a_persons_work_runs_on_their_own_engine(self, agent, monkeypatch):
+        asked = self._resolves(monkeypatch, "codex-cli", "gpt-6.2-sol")
+        assert er.engine_of_work(agent, "sub-a") == er.Work("codex-cli", "gpt-6.2-sol", True)
+        assert asked == ["sub-a"]
+
+    def test_a_person_who_holds_nothing_gets_the_agents_default_and_no_hold(self, agent, monkeypatch):
+        self._resolves(monkeypatch, "", "")
+        assert er.engine_of_work(agent, "sub-a") == er.Work("claude-code-cli", "", False)
+
+    def test_the_agents_own_work_runs_on_its_default(self, agent, monkeypatch):
+        asked = self._resolves(monkeypatch, "codex-cli", "gpt-6.2-sol")
+        assert er.engine_of_work(agent, None) == er.Work("claude-code-cli", "", True)
+        assert asked == []
+
+
 class TestHoldings:
     @patch("services.engines.engine_resolution.subscription_pool", create=True)
     def test_own_and_pooled_providers_per_engine(self, _unused, temp_db):

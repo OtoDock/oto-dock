@@ -167,8 +167,7 @@ class _Context:
         # (generation is under way): the end-of-input close is only sent from
         # then on — a close right behind the flush on a FRESH context made
         # the server restart the utterance mid-word (the opening of every
-        # outbound call: half the first word, then the greeting again;
-        # live-hit 2026-09-07).
+        # outbound call: half the first word, then the greeting again).
         self.audio_started = False
         # End of input reached with NOTHING ever sent (a marker-only reply):
         # no init, no flush, and receive_audio returns at once.
@@ -521,9 +520,9 @@ class ElevenLabsTTS(TTSProvider):
 
         Only called when NOTHING has been yielded — after any audio played a
         replay would repeat speech (a truncated reply beats a stuttered
-        one). One attempt per context. The live-hit this fixes (2026-08-10):
-        the socket died mid-utterance before any audio and the whole reply
-        played as silence ("0 chunks, 0 bytes")."""
+        one). One attempt per context. Without it a socket that dies
+        mid-utterance before any audio plays the whole reply as silence ("0
+        chunks, 0 bytes")."""
         ctx.retried = True
         logger.warning(
             "ElevenLabs TTS produced no audio (socket died or context lost)"
@@ -785,8 +784,8 @@ class ElevenLabsTTS(TTSProvider):
         finalized. The multi-context server does NOT retire a context on
         flush-drain — it stays registered against the per-connection cap (5),
         and five drained-but-unclosed utterances make every later reply play
-        as silence (code 1008 ``max_active_conversations``, live-hit
-        2026-08-24). Fire-and-forget; tolerant of a dead/racing socket."""
+        as silence (code 1008 ``max_active_conversations``).
+        Fire-and-forget; tolerant of a dead/racing socket."""
         ws = self._ws
         if ws is None or ctx is None or ctx.init_gen < 0 or ctx.close_sent:
             return

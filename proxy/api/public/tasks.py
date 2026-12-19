@@ -32,10 +32,11 @@ from api.public.common import (
     require_agent,
     take_wait,
 )
+from auth import automations
 from auth.providers import UserContext
 from core.permission_modes import AUTO_REVIEW_MODE
 from core.session import visibility as _vis
-from services.scheduler import task_kinds
+from services.scheduler import task_fields, task_kinds
 from storage import database as task_store
 from storage.pg import run_db
 
@@ -75,7 +76,7 @@ class NewTask(BaseModel):
     scope: Literal["user", "agent"] = "user"
     run_now: bool = True
     notification_mode: Literal["auto", "manual", "none"] = "none"
-    timeout_seconds: int = Field(600, ge=30, le=7200)
+    timeout_seconds: task_fields.Timeout = task_fields.DEFAULT_TIMEOUT_S
     model: str | None = None
     layer: str | None = None
 
@@ -99,7 +100,7 @@ class RunView(BaseModel):
 
 def _task_view(row: dict) -> TaskView:
     return TaskView(id=row["id"], name=row.get("name") or "", agent=row.get("agent") or "",
-                    scope=row.get("scope") or _vis.SCOPE_AGENT,
+                    scope=automations.row_of(automations.TASK, row).scope,
                     kind=row.get("task_type") or "",
                     schedule=row.get("schedule") or "",
                     runs_without_asking=(row.get("permission_mode") or "") != AUTO_REVIEW_MODE)
@@ -110,19 +111,16 @@ def _sees_task(u: UserContext, row: dict) -> bool:
     agent = row.get("agent") or ""
     if not reaches(u, agent):
         return False
-    if (row.get("scope") or _vis.SCOPE_AGENT) == _vis.SCOPE_USER:
+    if automations.row_of(automations.TASK, row).scope == _vis.SCOPE_USER:
         return row.get("created_by") == u.sub
     return u.can_edit_agent(agent)
 
 
 def _may_run(u: UserContext, row: dict) -> bool:
-    """Whether the person may run a task the key reaches: the dashboard's
-    rule (``api/tasks/tasks.run_task_now``). An agent-scope task is a
-    manager's to run, and its maker's. A user-scope one the key reaches is
-    the person's own. Synchronous."""
-    if (row.get("scope") or _vis.SCOPE_AGENT) == _vis.SCOPE_USER:
-        return True
-    return u.can_manage_agent(row.get("agent") or "") or row.get("created_by") == u.sub
+    """Whether the person may run a task the key reaches: the one rule
+    (``auth/automations``). Synchronous."""
+    return automations.may(u, automations.TASK, automations.row_of(automations.TASK, row),
+                           automations.USE)
 
 
 def _runnable(row: dict) -> bool:

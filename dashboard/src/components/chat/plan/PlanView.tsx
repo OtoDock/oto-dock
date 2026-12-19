@@ -69,6 +69,7 @@ export default function PlanView({ action, toolInput, superseded, onImplement, o
     <div className="my-2 rounded-card bg-surface-card shadow-elevation-1 overflow-hidden">
       {/* Header */}
       <div
+        data-copy="skip"
         className="flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-surface-hover transition-colors"
         onClick={() => setCollapsed(!collapsed)}
       >

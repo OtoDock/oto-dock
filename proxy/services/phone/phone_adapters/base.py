@@ -237,8 +237,8 @@ class PhoneServerAdapter(ABC):
     async def apply_bootstrap(self, sftp_creds: dict) -> BootstrapResult:
         """Install the bootstrap over SSH/SFTP. Default: unsupported."""
         raise PhoneAdapterError(
-            "This adapter does not support automatic SSH bootstrap; "
-            "install the snippet manually and click Verify.",
+            "This kind of phone server cannot be set up over SSH. "
+            "Install the snippet by hand, then click Verify.",
             status_code=400,
         )
 

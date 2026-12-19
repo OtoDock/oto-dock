@@ -1,0 +1,83 @@
+{
+ "char-broken": {
+  "body": {
+   "docker_error": "docker compose up -d exited non-zero. Likely cause: Docker daemon not running, image build failed, or port conflict. Check proxy logs for the compose output.",
+   "docker_status": "failed",
+   "name": "char-broken",
+   "status": "enabled"
+  },
+  "status": 200
+ },
+ "char-docker": {
+  "body": {
+   "docker_error": null,
+   "docker_status": "started",
+   "name": "char-docker",
+   "status": "enabled"
+  },
+  "status": 200
+ },
+ "char-nobody": {
+  "body": {
+   "detail": "MCP 'char-nobody' not found"
+  },
+  "status": 404
+ },
+ "char-tools": {
+  "body": {
+   "docker_error": null,
+   "docker_status": null,
+   "name": "char-tools",
+   "status": "enabled"
+  },
+  "status": 200
+ },
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "states": {
+  "char-broken": true,
+  "char-docker": true,
+  "char-tools": true
+ },
+ "told": [
+  [
+   "relay_sync",
+   "char-tools"
+  ],
+  [
+   "tools_ahead_tool_change",
+   "char-tools",
+   "update=False"
+  ],
+  [
+   "relay_sync",
+   "char-docker"
+  ],
+  [
+   "tools_ahead_tool_change",
+   "char-docker",
+   "update=False"
+  ],
+  [
+   "start_container",
+   "char-docker",
+   "force_recreate=False"
+  ],
+  [
+   "relay_sync",
+   "char-broken"
+  ],
+  [
+   "tools_ahead_tool_change",
+   "char-broken",
+   "update=False"
+  ],
+  [
+   "start_container",
+   "char-broken",
+   "force_recreate=False"
+  ]
+ ]
+}

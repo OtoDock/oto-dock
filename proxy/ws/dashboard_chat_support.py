@@ -24,13 +24,14 @@ import psycopg
 import config
 from auth import roles
 from auth.providers import acting_role_of
-from core import drain, layout
-from core.events import chat_writer
+from core import drain, layout, work_gate
+from core.events import chat_writer, input_queue
 from core.events.common_events import TurnInput, carries_prompt, photos_not_attached
 from core.events.stream_pump import (
     ChatStreamPump,
     _active_pumps,
     _pending_permissions,
+    shelve_undelivered,
 )
 from core.execution_layer import (
     ASK_MODE,
@@ -47,25 +48,34 @@ from core.session import (
     visibility as _vis,
 )
 from core.session.session_manager import (
+    alive_holder,
+    find_layer_for_session,
     get_layer_capabilities,
     resolve_execution_path,
 )
 from core.session.session_state import (
     get_meeting_session_info,
     get_permission_request_session,
-    get_session_mode,
     get_session_user_tz,
     get_user_tz,
+    recorded_session_mode,
     resolve_permission,
     set_session_mode,
 )
 from services.infra import safe_fs
+from services.infra.path_confinement import PATH_MAX_CHARS
 from services.notifications import notification_manager
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.chat.chat_titles import title_from_prompt
 from storage.pg import run_db
-from ws import dashboard_restart, wire_events as wire
+from ws import (
+    dashboard_bind,
+    dashboard_restart,
+    dashboard_turn_lock,
+    wire_events as wire,
+)
+from ws.artifact_interactions import TASK_RUN_GONE
 
 # ws/dashboard.py assembles the connection from the mixins at its end, so
 # its helpers are imported inside the functions that call them: this
@@ -99,47 +109,6 @@ async def coerce_chat_mode(cid: str, stored: str, exec_path: str) -> str:
     return mode
 
 
-# Sessions whose engine still runs its earlier mode after a pick made while
-# the session was away (its machine reconnecting): the pick reached the row
-# and the hook's record at once; the engine's own mode follows at the
-# session's next turn start, whichever socket starts it (a socket's deferral
-# goes with the socket).
-_ENGINE_MODE_OWED_MAX = 4096
-_engine_mode_owed: dict[str, str] = {}
-
-
-def owe_engine_mode(sid: str, mode: str) -> None:
-    _engine_mode_owed.pop(sid, None)
-    if len(_engine_mode_owed) >= _ENGINE_MODE_OWED_MAX:
-        _engine_mode_owed.pop(next(iter(_engine_mode_owed)))
-    _engine_mode_owed[sid] = mode
-
-
-def take_owed_engine_mode(sid: str) -> str:
-    return _engine_mode_owed.pop(sid, "") if sid else ""
-
-
-async def apply_owed_engine_mode(layer, sid: str) -> None:
-    """Give a live session's engine the mode a pick made while it was away,
-    through the engine's control command where it has one."""
-    owed = take_owed_engine_mode(sid)
-    if not owed or layer is None:
-        return
-    if get_session_mode(sid) != owed:
-        # The session's mode moved since the pick (a terminal's Shift+Tab
-        # lowered the chat, a later pick): the engine takes the session's.
-        return
-    caps = layer.capabilities_for(sid)
-    if "set_permission_mode" not in (caps.control_commands if caps.supports_control_commands else []):
-        return
-    try:
-        await layer.change_mode(sid, owed)
-        logger.info("WS dashboard: session %s takes the mode %s picked while it was away",
-                    sid[:8], owed)
-    except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
-        logger.warning("Owed mode change failed for session %s: %s", sid[:8], e)
-
-
 def _declared_modes(chat: dict) -> set[str]:
     """The permission modes a stored chat's engine declares (the platform's
     list when it declares none): what a pick on the chat may name."""
@@ -169,7 +138,7 @@ logger = logging.getLogger("otodock")
 # needs the caller's role at all: an ordinary per-user chat pays no store
 # read at its drive frames.
 _CHAT_OWNER_CACHE_MAX = 4096
-_chat_owner_cache: dict[str, tuple[str, str, str]] = {}
+_chat_owner_cache: dict[str, tuple[str, str, str, str]] = {}
 
 # Photos are decoded, resized and re-encoded in a thread (a pasted phone
 # photo held the loop for seconds); two at a time across every connection
@@ -182,10 +151,11 @@ _photo_slots: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
 
 
 
-def _remember_chat(chat: dict) -> tuple[str, str, str]:
+def _remember_chat(chat: dict) -> tuple[str, str, str, str]:
     if len(_chat_owner_cache) >= _CHAT_OWNER_CACHE_MAX:
         _chat_owner_cache.clear()
-    entry = (chat.get("user_sub") or "", chat.get("agent") or "", chat.get("source_type") or "")
+    entry = (chat.get("user_sub") or "", chat.get("agent") or "", chat.get("source_type") or "",
+             chat.get("origin") or "")
     _chat_owner_cache[chat["id"]] = entry
     return entry
 
@@ -211,7 +181,7 @@ async def _save_photo_off_loop(fn, *args, late: list | None = None, **kwargs):
             await sem.acquire()
     except TimeoutError as exc:
         raise AttachmentsRefused(
-            "The server is busy saving other photos right now; send the message again "
+            "The server is busy saving other photos right now. Send the message again "
             "in a moment."
         ) from exc
     job = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
@@ -280,13 +250,25 @@ def _reattach_saved_photo(agent: str, agent_dir: Path, rel_path: str, expected_p
     }
 
 
+def _is_recording(path: Path) -> bool:
+    """A file the platform names a sound by its extension, or a WebM (a
+    recording or a video, which only its streams tell)."""
+    from api.media.uploads import FILE_TYPE_LABELS
+    ext = path.suffix.lower()
+    return ext == ".webm" or FILE_TYPE_LABELS.get(ext, "").endswith(" audio")
+
+
 def _scoped_files(agent_dir: Path, expected_prefix: str, files: list[dict]) -> list[dict]:
     """The attached files whose path stays inside the chat's scope root once
     resolved and names a regular file or a folder (a folder attached in
     chat, marked ``folder: True``), checked in one worker-thread job. Each
     is listed by its RESOLVED agent-relative path, never the client's text
     (the prompt prints it), and a path with a control character is left
-    out. Nothing is read here: the agent opens the file in its own sandbox."""
+    out. A recording carries its own marks (``sound``,
+    ``media_pipeline.sound_facts``): the engine's send decides what it takes
+    as sound. Nothing else is read here: the agent opens the file in its own
+    sandbox."""
+    from services.media import media_pipeline
     valid: list[dict] = []
     try:
         # Both roots resolved: ``relative_to`` against an unresolved one
@@ -298,7 +280,7 @@ def _scoped_files(agent_dir: Path, expected_prefix: str, files: list[dict]) -> l
     for f in files:
         fpath = f.get("path", "")
         fname = f.get("name", "")
-        if not (fpath and fname and fpath.startswith(expected_prefix)):
+        if not (fpath and fname and len(fpath) <= PATH_MAX_CHARS and fpath.startswith(expected_prefix)):
             continue
         try:
             full = (agent_dir / fpath).resolve()
@@ -308,7 +290,10 @@ def _scoped_files(agent_dir: Path, expected_prefix: str, files: list[dict]) -> l
             if _CONTROL_CHARS.search(rel) or _CONTROL_CHARS.search(fpath):
                 continue
             if full.is_file():
-                valid.append({"path": rel, "name": fname})
+                entry: dict = {"path": rel, "name": fname}
+                if _is_recording(full) and (marks := media_pipeline.sound_facts(str(full))) is not None:
+                    entry["sound"] = marks
+                valid.append(entry)
             elif full.is_dir():
                 valid.append({"path": rel, "name": fname, "folder": True})
         except (OSError, ValueError):
@@ -369,7 +354,10 @@ class ChatSupportMixin(_Host):
         if not chat_id:
             return text
         try:
-            notes = await run_db(task_store.claim_pending_notes, chat_id)
+            from core.session import chat_rebuild
+            take = await run_db(chat_rebuild.wake_taker, chat_id, self.session_id or "")
+            notes = await run_db(functools.partial(task_store.claim_pending_notes, chat_id,
+                                                   take=take))
         except psycopg.Error:
             logger.warning("chat=%s: its notes were not claimed", chat_id[:8], exc_info=True)
             return text
@@ -416,9 +404,9 @@ class ChatSupportMixin(_Host):
 
         rec = await chat_writer.submit(cid, _job, label="first_prompt")
         # Interactive spawns: the CLI journals this exact text and the tailer
-        # would re-insert it — note it so the tailer skips that one row (the
-        # live-observed duplicated first user row). Harmless for headless
-        # (nothing consumes the note; TTL-pruned).
+        # would re-insert it — note it so the tailer skips that one row (a
+        # duplicated first user row). Harmless for headless (nothing consumes
+        # the note; TTL-pruned).
         from core.session.transcript_tool_events import note_sent_prompt
         note_sent_prompt(cid, prompt_text)
         # Route the end-of-turn alert to the device that sent this prompt.
@@ -480,14 +468,38 @@ class ChatSupportMixin(_Host):
         msg["_photos_dropped"] = dropped
         return TurnInput(text="", image_meta=image_meta, files=valid_files).event_meta, dropped
 
-    async def _refuse_input(self, message: str, queue_id: str = "") -> None:
+    def _keep_unsent(self, cid: str, consumed: dict | None, taken: list, turn_input: TurnInput,
+                     artifact_framed: bool) -> None:
+        """A send whose rows are written (the waiting messages it took with
+        this one included) and whose turn never started: the abort flags it
+        read go back to the chat, and one card keeps every message of the
+        batch for a re-send (an interaction's turn keeps its own row)."""
+        self._restore_abort_flags(cid, consumed)
+        input_queue.end_items(taken, input_queue.RETURNED, reason=input_queue.TURN_FAILED)
+        if not artifact_framed:
+            shelve_undelivered(cid, [qi.item for qi in taken] + [turn_input],
+                               reason=wire.UNDELIVERED_QUEUED)
+
+    async def _refuse_input(self, message: str, queue_id: str = "", *,
+                            turn_for: dict | None = None, chat_id: str = "", ends_on: str = "",
+                            plan_path: str = "") -> None:
         """A message refused before any turn: the bare error frame, or, for
         a message the page drew no bubble for (a queue-only send during
         "Getting ready", a busy send), the frame naming its ``queue_id`` so
-        the page keeps its warmup and hands the text back."""
+        the page keeps its warmup and hands the text back. ``turn_for``: the
+        turn rule's refusal names whose turn runs on ``chat_id``. ``ends_on``:
+        the chat an idle send was refused for, named so the page puts that
+        chat's composer back to Send. ``plan_path``: a plan's Implement
+        refused, named so the page offers it again and says why."""
         frame: dict = {"type": wire.ERROR, "message": message}
         if queue_id:
             frame["queue_id"] = queue_id
+        if plan_path:
+            frame["plan_path"] = plan_path
+        if turn_for:
+            frame.update(turn_for=turn_for, turn_chat=chat_id)
+        if ends_on:
+            frame["chat_id"] = ends_on
         await self._send(frame)
 
     async def _prepare_turn_input(self,
@@ -501,8 +513,9 @@ class ChatSupportMixin(_Host):
         ``queue_id`` when the caller passes one: a message the page drew no
         bubble for).
 
-        Shared-only agent dashboard chats run as agent-scoped (one shared
-        history; the sandbox mounts only `/workspace/`, no `/users/{u}/`);
+        Shared-only agent dashboard chats and a chat the agent works in as
+        itself run as agent-scoped (``visibility.lands_in_agents_folder``: the
+        sandbox mounts only `/workspace/`, no `/users/{u}/`);
         every other agent's chats are user-scoped (`/users/{u}/` mounted,
         `/workspace/` too for managers) — the same derivation as the
         ``pump_scope`` in ``_start_new_stream``. ``session_id`` names the
@@ -511,13 +524,13 @@ class ChatSupportMixin(_Host):
         if not self.agent_name or not await run_db(agent_store.agent_exists, self.agent_name):
             await self._refuse_input("Unknown agent", queue_id)
             return None
-        is_agent_scoped = _vis.is_shared_only(self.agent_name)
+        is_agent_scoped = await run_db(_vis.lands_in_agents_folder, self.agent_name, self.chat_id or "")
         agent_dir = config.get_agent_dir(self.agent_name)
         username = self.user.get("username") or ""
         if not is_agent_scoped and not username:
             # A user-scoped chat without a username slug is a provisioning
             # gap (every account gets a slug on first login).
-            await self._refuse_input("User has no username configured", queue_id)
+            await self._refuse_input("User has no username configured.", queue_id)
             return None
         # Photos: CLI/Codex open the saved file with their built-in Read tool
         # (the sandbox-virtual path rides the prompt); Direct LLM has no Read
@@ -542,7 +555,8 @@ class ChatSupportMixin(_Host):
             await self._refuse_input(str(e), queue_id)
             return None
         return TurnInput(text=text, cli_text=cli_text, images=attached_images,
-                         image_meta=image_meta, files=valid_files)
+                         image_meta=image_meta, files=valid_files,
+                         photos_dropped=photos_not_attached(images, image_meta))
 
     async def _require_shared_photo_authority(self, agent: str) -> None:
         """Saving a pasted photo into the shared workspace needs the
@@ -551,8 +565,8 @@ class ChatSupportMixin(_Host):
         role = await run_db(acting_role_of, self.user_sub, agent, fallback_user=self.user)
         if not roles.can_write_workspace(role):
             raise AttachmentsRefused(
-                "Photos in this chat land in the agent's shared workspace, which "
-                "your role cannot write — contributor role or above is required."
+                "Photos in this chat go to the agent's shared workspace, and your "
+                "role cannot write there. It takes the contributor role or above."
             )
 
     async def _process_attachments(self,
@@ -719,8 +733,10 @@ class ChatSupportMixin(_Host):
         """Send queued control requests via the execution layer after a streaming turn ends."""
         if not self.pending_control_requests:
             return
-        if not self.session_id or not self.layer:
-            self.pending_control_requests.clear()
+        waiting = dashboard_bind.take_requests(self, self.chat_id)
+        # Another chat's, left from a turn this socket is no longer on.
+        dashboard_bind.leave_requests(self)
+        if not waiting or not self.session_id or not self.layer:
             return
         # Filter to only commands this session's ENGINE supports (per session:
         # a remote chat's layer is a placement, its engine answers here).
@@ -728,7 +744,7 @@ class ChatSupportMixin(_Host):
         supported = set(caps.control_commands) if caps.supports_control_commands else set()
         try:
             async with self.layer.session_lock(self.session_id):
-                for subtype, kwargs in self.pending_control_requests:
+                for _chat, _sid, subtype, kwargs in waiting:
                     if subtype not in supported:
                         logger.debug("Skipping unsupported control_request %s for %s", subtype, caps.name)
                         continue
@@ -736,10 +752,8 @@ class ChatSupportMixin(_Host):
                         await self.layer.send_control_request(self.session_id, subtype, **kwargs)
                     except Exception as e:  # noqa: BLE001  # one deferred control request must not stop the others
                         logger.warning("Deferred control_request %s error: %s", subtype, e)
-            self.pending_control_requests.clear()
-        except Exception as e:  # noqa: BLE001  # the deferred requests are cleared whatever the flush met
+        except Exception as e:  # noqa: BLE001  # the deferred requests are gone whatever the flush met
             logger.warning("Failed to flush control requests: %s", e)
-            self.pending_control_requests.clear()
 
     async def _may_resolve_permission(self, request_id: str) -> bool:
         """Whether THIS connection may answer a permission/plan prompt.
@@ -757,6 +771,7 @@ class ChatSupportMixin(_Host):
         connection's own session.
         """
         bound_sid = get_permission_request_session(request_id)
+        meeting = None
         if bound_sid is not None:
             allowed_sids = {bound_sid}
             meeting = get_meeting_session_info(bound_sid)
@@ -776,42 +791,22 @@ class ChatSupportMixin(_Host):
         # the session controller's identity, so a read-only viewer of someone
         # else's terminal must not be able to approve one. Blocking keystrokes
         # while allowing a click on "Allow" would be no boundary at all.
-        isess = interactive_session.get(self.session_id) if self.session_id else None
-        if isess is not None and not isess.may_drive(self.user_sub):
-            await self._send_pty_read_only(isess)
+        refuses = interactive_session.terminal_refuses(self.chat_id, self.session_id, self.user_sub)
+        if refuses is not None:
+            await self._send_pty_read_only(refuses)
             return False
-        return True
+        # A card a shared chat's turn raised is answered by its person alone
+        # (a meeting's by its convener): the page opens it again.
+        return not await self._refuse_card(request_id)
 
-    async def _onto_chat(self, chat: dict) -> None:
-        """Put this socket on ``chat`` with no session of it (it joins the
-        chat's warmup, or its message waits behind a move): the chat, its
-        agent of record and its own layer, and nothing of the chat the socket
-        was on (its session, its terminal viewer). A send then finds or starts
-        this chat's session, the one its gates judged: it never rides the
-        session the socket held, which may be one this person only watches."""
-        from ws.dashboard import _role_and_layer
-        self._detach_pty_viewer()   # the terminal of the chat the socket was on
-        self.chat_id, self.agent_name = chat["id"], chat["agent"]
-        self.session_id, self.layer = None, None
-        _, layer = await run_db(
-            _role_and_layer, self.user_sub, self.agent_name, chat, fallback_user=self.user,
-        )
-        # A warmup of this socket's own that ended meanwhile adopted its session.
-        if self.session_id is None:
-            self.layer = layer
-
-    def _off_chat(self) -> None:
-        """Put this socket on no chat: the page shows its new-chat view. The
-        chat it was on goes with its session, its terminal viewer and a
-        promised attach, so nothing of that chat counts as viewed here any
-        more (a result, a server turn, a chat's frame). Its notify
-        registrations stay, as on a switch: they serve that chat's kicks."""
-        self._detach_pty_viewer()
-        self.promised_pump_chat = None
-        self._resume_live = None
-        self._resume_cards = None
-        self.chat_id, self.session_id = None, None
-        self._view_only = False
+    async def _refuse_card(self, request_id: str) -> bool:
+        """Whether this person may not answer ``request_id`` because another
+        person's turn runs on the viewed chat: told with ``card_refused``."""
+        sentence = await dashboard_turn_lock.card_refusal(self, self.chat_id)
+        if sentence:
+            await self._send({"type": wire.CARD_REFUSED, "chat_id": self.chat_id or "",
+                              "request_id": request_id, "message": sentence})
+        return bool(sentence)
 
     async def _deny_task_continue(self, cid: str | None, chat: dict | None = None,
                                   *, quiet: bool = False) -> str:
@@ -829,8 +824,9 @@ class ChatSupportMixin(_Host):
         this person (``ws/dashboard_chat_move.drive_refusal``), so a live
         turn's prompt answers, picks and terminal keys, the mid-stream
         artifact and app actions and ``cancel_queued`` stop here; a person's
-        chat is answered from the cached owner, with no read on every frame;
-        and a task run's chat whose run is gone is refused.
+        own chat is answered for its owner from the cached owner, with no
+        read on every frame; and a task run's chat whose run is gone is
+        refused.
 
         ``chat`` is the row a caller already read; without it the owner is
         read once per chat per process.
@@ -855,13 +851,17 @@ class ChatSupportMixin(_Host):
             if not chat and not task_chat:
                 return ""  # nothing to protect; the caller's write is a no-op
             entry = _remember_chat(chat or {"id": cid})
-        owner, agent, source_type = entry
-        row = {"id": cid, "user_sub": owner, "agent": agent, "source_type": source_type}
-        if (not task_chat and owner and not _vis.is_synthetic_owner(owner)
-                and session_kind.of_chat(row) is not session_kind.PHONE):
-            # A person's chat: the open rule (``can_access_chat``) made it
-            # theirs or an admin's, and a worker they own carries their own
-            # run, so the rule answers "" here without a read on every frame.
+        owner, agent, source_type, origin = entry
+        row = {"id": cid, "user_sub": owner, "agent": agent, "source_type": source_type, "origin": origin}
+        if (not task_chat and owner and owner == self.user_sub
+                and not _vis.is_synthetic_owner(owner) and origin != "delegated"
+                and _vis.runs_as_chat(row)):
+            # A person's own chat: the rule answers "" for its owner, so it
+            # is not read on every frame. A worker they delegated has a run
+            # whose rule holds its owner too (the tier its scope takes).
+            # Anybody else, an admin who opened it, is asked the rule below:
+            # a person's ordinary chat is an admin's to drive, a run of
+            # theirs is not.
             return ""
         _sub, _fb = self.user_sub, self.user
 
@@ -873,7 +873,7 @@ class ChatSupportMixin(_Host):
             if task_chat:
                 run = task_store.get_run(session_kind.run_id_of_chat(cid))
                 if not run:
-                    return "Task run not found"
+                    return TASK_RUN_GONE
                 ag = ag or (run.get("agent") or "")
             role = acting_role_of(_sub, ag, fallback_user=_fb)
             return _vis.drive_refusal({**row, "agent": ag}, _sub or "", role)
@@ -954,24 +954,43 @@ class ChatSupportMixin(_Host):
         await self._echo_pick(cid, "mode")
         return True
 
-    async def _mode_pick_for_nobody(self, sid: str, cid: str, new_mode: str) -> bool:
-        """A mode pick on a headless session a wake built for nobody
-        (``runs_for_nobody``, a lane's chat aside): its word is never
-        relabelled. The pick goes to the chat's row, the session is closed
-        when no turn runs on it (a running wake's turn ends it by itself), and
-        the person's next start takes the pick. True when handled here."""
+    async def _mode_pick_for_another(self, sid: str, cid: str, new_mode: str) -> bool:
+        """A mode pick on a headless session that acts for someone else. On
+        one a wake built for nobody (``runs_for_nobody``, a lane's chat
+        aside), whose word is never relabelled, the pick goes to the chat's
+        row, the session is closed when no turn runs on it (a running wake's
+        turn ends it by itself), and the person's next start takes the pick.
+        On another person's (``_acts_for_another``) the row alone takes it:
+        that session keeps its mode and stays open. True when handled here."""
         from core.session.session_state import runs_for_nobody
-        if not runs_for_nobody(sid, cid):
+        if runs_for_nobody(sid, cid):
+            row = await run_db(task_store.get_chat, cid) or {}
+            if row.get("origin") == "delegated":
+                return False
+        elif await self._acts_for_another(sid):
+            # Another person's session keeps its mode and stays open: the row
+            # takes the pick, which the next session of the chat starts in.
+            await chat_writer.submit(
+                cid, functools.partial(task_store.update_chat, cid, permission_mode=new_mode),
+                label="mode_change")
+            await self._send(mode_frame(new_mode, cid))
+            return True
+        else:
             return False
-        row = await run_db(task_store.get_chat, cid) or {}
-        if row.get("origin") == "delegated":
-            return False
+        pump = _active_pumps.get(cid)
+        idle = pump is None or pump.is_done
+        if idle and (said := await dashboard_turn_lock.work_line(self, cid, pick=True, session_id=sid)):
+            # Its close would end another person's background work.
+            await self._echo_pick(cid, "mode", refusal=said)
+            return True
         await chat_writer.submit(
             cid, functools.partial(task_store.update_chat, cid, permission_mode=new_mode),
             label="mode_change")
         pump = _active_pumps.get(cid)
-        if (pump is None or pump.is_done) and self.layer is not None:
-            await self.layer.close_session(sid)
+        if pump is None or pump.is_done:
+            await chat_rebuild.close_chat_session(
+                {"id": cid, "session_id": sid}, reason="mode pick", require_idle=False, lock=False,
+                headless_only=True, drop_away=True)
             if cid == self.chat_id:
                 self.session_id = None
         self.deferred_mode = new_mode
@@ -1018,11 +1037,11 @@ class ChatSupportMixin(_Host):
         # being composed; the warmup that mints it consumes the deferral.
         sid = self.session_id if bound else self._pre_warmed_sid
         # Validate against the engine's declared permission modes: the live
-        # session's, else (a bound chat with no session) the chat's stored
-        # engine, else the platform's list.
+        # session's, read where it is held, else (a bound chat with no
+        # session) the chat's stored engine, else the platform's list.
         valid_modes = set(PERMISSION_MODES)
         if self.layer and sid:
-            caps = self.layer.capabilities_for(sid)
+            caps = (find_layer_for_session(sid) or self.layer).capabilities_for(sid)
             if caps.permission_modes:
                 valid_modes = set(caps.permission_modes)
         elif bound:
@@ -1061,12 +1080,15 @@ class ChatSupportMixin(_Host):
         # The hook keeps a stored mode over the terminal's own: switching a
         # colleague's live terminal to dontAsk would approve every tool call
         # it makes, so only whoever may drive it may change it.
-        live = interactive_session.get(sid) if bound else None
-        if live is not None and live.alive and not await self._may_drive_terminal(live):
+        if bound and not await self._may_drive_here():
             return
-        if bound and await self._mode_pick_for_nobody(sid, cid, new_mode):
+        if bound and await self._mode_pick_for_another(sid, cid, new_mode):
             return
-        old_mode = get_session_mode(sid) or ASK_MODE
+        old_mode = recorded_session_mode(sid)
+        if bound and not old_mode:
+            # The chat's own, before the pick writes it: a review that waits
+            # under a chat in Plan is answered by a pick that leaves it.
+            old_mode = (await run_db(task_store.get_chat, cid) or {}).get("permission_mode") or ASK_MODE
 
         # Always update session mode in memory — meeting agents' hooks
         # check get_session_mode(parent_session_id) and need this even
@@ -1079,19 +1101,16 @@ class ChatSupportMixin(_Host):
                 label="mode_change",
             )
 
-        if not await self.layer.is_session_alive(sid):
+        holder = await alive_holder(sid)
+        if holder is None:
             # The session is away (its machine reconnecting, or gone): the
-            # engine's side applies at the chat's next start.
+            # session's record holds the pick, and the engine's side takes it
+            # at its next reply's start (``RemoteExecutionLayer.change_mode``).
             self.deferred_mode = new_mode
             self.deferred_for = cid if bound else ""
-            if bound:
-                owe_engine_mode(sid, new_mode)
             await self._send(mode_frame(new_mode, cid if bound else ""))
             return
         if bound:
-            # This pick reaches the live session: an earlier one made while it
-            # was away must not come back at the next turn's start.
-            take_owed_engine_mode(sid)
             if self.deferred_for == cid and self.deferred_mode:
                 self.deferred_mode = ""
                 if not self.deferred_model:
@@ -1114,18 +1133,15 @@ class ChatSupportMixin(_Host):
 
         # Apply mode change via the engine's control channel (if supported —
         # the ENGINE's descriptor, read per session so a remote chat's placement
-        # layer cannot hide the command).
-        caps = self.layer.capabilities_for(sid)
+        # layer cannot hide the command), also while the agent works: the
+        # layer sends it at once where the engine takes it then, else at the
+        # engine's next reply's start (``RemoteExecutionLayer.change_mode``).
+        caps = holder.capabilities_for(sid)
         if "set_permission_mode" in (caps.control_commands if caps.supports_control_commands else []):
-            # The deferred queue flushes into the bound chat's session: a
-            # new-chat pick goes straight to its pre-warm.
-            if self.streaming and bound:
-                self.pending_control_requests.append(("set_permission_mode", {"mode": new_mode}))
-            else:
-                try:
-                    await self.layer.change_mode(sid, new_mode)
-                except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
-                    logger.warning("Mode change error: %s", e)
+            try:
+                await holder.change_mode(sid, new_mode)
+            except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
+                logger.warning("Mode change error: %s", e)
         # Note: session_state mode is always set (above) regardless of control
         # support — the hook system uses session_state, not CLI's internal mode.
 
@@ -1159,6 +1175,9 @@ class ChatSupportMixin(_Host):
         if bound and await self._deny_task_continue(cid, quiet=True):
             await self._echo_pick(cid, "model")
             return
+        # Another person's live session keeps its model: the row takes the
+        # pick for the next session.
+        row_only = bound and await self._acts_for_another(self.session_id or "")
         if session_kind.is_task_chat_id(cid):
             if await task_run_active_async(cid):
                 chat_rec = await run_db(task_store.get_chat, cid) or {}
@@ -1217,9 +1236,9 @@ class ChatSupportMixin(_Host):
                     "chat_id": cid,
                 })
                 return
-        if not bound:
+        if not bound or row_only:
             # Persist-only: the named chat is not the one this socket's
-            # session belongs to.
+            # session belongs to, or that session acts for another person.
             await self._send({"type": wire.MODEL_CHANGED, "model": new_model, "chat_id": cid})
             return
         await self._send({"type": wire.MODEL_CHANGED, "model": new_model})
@@ -1231,7 +1250,8 @@ class ChatSupportMixin(_Host):
             logger.info("WS dashboard model deferred: model=%s (no session yet)", new_model)
             return
 
-        if not await self.layer.is_session_alive(self.session_id):
+        holder = await alive_holder(self.session_id)
+        if holder is None:
             self.deferred_model = new_model
             self.deferred_for = cid
             logger.info("WS dashboard model deferred: model=%s (session not found)", new_model)
@@ -1240,14 +1260,14 @@ class ChatSupportMixin(_Host):
         logger.info("WS dashboard model changed: session=%s, model=%s, streaming=%s", self.session_id, new_model, self.streaming)
 
         # Apply model change via execution layer (the engine's descriptor, per session)
-        caps = self.layer.capabilities_for(self.session_id)
+        caps = holder.capabilities_for(self.session_id)
         if "set_model" in (caps.control_commands if caps.supports_control_commands else []) and self.streaming:
             # CLI path while streaming — queue for control channel
-            self.pending_control_requests.append(("set_model", {"model": new_model}))
+            dashboard_bind.queue_request(self, "set_model", model=new_model)
         else:
             # Direct change: CLI (not streaming) or direct-llm (always)
             try:
-                await self.layer.change_model(self.session_id, new_model)
+                await holder.change_model(self.session_id, new_model)
             except Exception as e:  # noqa: BLE001  # a change the engine refuses is logged, the chat keeps its session
                 logger.warning("Model change error: %s", e)
 
@@ -1264,7 +1284,7 @@ class ChatSupportMixin(_Host):
         brand-new chat (its mode rides the first warmup), and the
         connection's bound chat_id is the LAST chat opened on this socket,
         not the one being viewed — falling back to it rewrote the previous
-        chat's mode (found on T1, 2026-09-20)."""
+        chat's mode."""
         # Accepted: "interactive" (on), "-p" (explicit headless — OVERRIDES an
         # interactive per-agent default, which "" cannot, since "" falls through to
         # the agent default in the resolver), "" (unset → follow the default).
@@ -1318,10 +1338,19 @@ class ChatSupportMixin(_Host):
         # else's terminal may not (the rule a permission answer follows). The
         # close below ends every terminal of the chat, so the chat's live
         # terminal is the one judged, whatever id the row holds.
-        live = interactive_session.find_live_for_chat(cid) or (
-            interactive_session.get(old_sid) if old_sid else None)
-        if live is not None and live.alive and not live.may_drive(self.user_sub):
+        live = interactive_session.find_live_for_chat(cid)
+        if live is not None and not live.may_drive(self.user_sub):
             await self._send_pty_read_only(live)
+            await self._echo_pick(cid, "execution_mode", chat)
+            return
+        # The warm-up below would start another person's own chat as this one.
+        if said := self._not_theirs_to_start(chat):
+            await self._send_error(said)
+            await self._echo_pick(cid, "execution_mode", chat)
+            return
+        # The close below would end another person's background work.
+        if said := await dashboard_turn_lock.work_line(self, cid, pick=True):
+            await dashboard_turn_lock.refuse(self, cid, said, None)
             await self._echo_pick(cid, "execution_mode", chat)
             return
 
@@ -1351,6 +1380,18 @@ class ChatSupportMixin(_Host):
         await dashboard_restart.history_and_rewarm(
             self, cid, chat, execution_mode=new_mode, theme=msg.get("theme", ""))
 
+    def _not_theirs_to_start(self, chat: dict | None) -> str:
+        """Why a door that closes ``chat``'s session and starts its next one
+        may not, for this person: the warm-up's own rule
+        (``_rewarm_chat_allowed``), in words that hold while the session
+        still runs, "" when it may."""
+        from ws.dashboard import _rewarm_chat_allowed
+        from ws.dashboard_session_rules import not_theirs_to_change
+        if not chat or _rewarm_chat_allowed(chat, chat.get("id") or "", self.user_sub or "", self.user_agents,
+                                            admin=roles.is_admin(self.user_role)):
+            return ""
+        return not_theirs_to_change(chat)
+
     async def _handle_implement_plan(self, msg: dict):
 
         plan_path = msg.get("plan_path", "")
@@ -1361,29 +1402,59 @@ class ChatSupportMixin(_Host):
         if mode not in PERMISSION_MODES:
             await self._send_error(f"Invalid mode: {mode}")
             return
+        # It closes the chat's session on purpose and starts one: from its
+        # first await to the new session's bind it holds the chat for its
+        # person, as a press does, so no turn starts in between. The claim is
+        # refused while any turn runs on the chat, the person's own included
+        # (a second tab), and while another starter holds it.
+        held: tuple | None = None
+        if self.chat_id:
+            held, why = await dashboard_turn_lock.claim_for_press(self, self.chat_id)
+            if held is None:
+                await self._send_error(why)
+                return
+        try:
+            await self._implement_plan_held(plan_path, mode)
+        finally:
+            if held is not None:
+                held[0].release(held[1])
+
+    async def _implement_plan_held(self, plan_path: str, mode: str) -> None:
+        """``_handle_implement_plan`` under the chat's claim."""
         # It closes the bound session and starts one in the chosen mode: the
         # same authority as driving the chat.
         if await self._deny_task_continue(self.chat_id):
             return
         # Refused before the close: nothing is lost, and the plan waits.
+        if refused := work_gate.refusal(self.agent_name or ""):
+            await self._refuse_input(refused, plan_path=plan_path)
+            return
         if drain.holding():
-            await self._refuse_input(drain.refusal(wire.PLATFORM_UPDATING))
+            await self._refuse_input(drain.refusal(wire.PLATFORM_UPDATING), plan_path=plan_path)
             return
         # The close below ends every terminal of the chat: the chat's live
         # terminal is the one judged, whatever id the socket is bound to.
-        live = (interactive_session.find_live_for_chat(self.chat_id) if self.chat_id else None) or (
-            interactive_session.get(self.session_id) if self.session_id else None)
-        if live is not None and live.alive and not await self._may_drive_terminal(live):
+        live = interactive_session.find_live_for_chat(self.chat_id or "")
+        if live is not None and not await self._may_drive_terminal(live):
             return
+        # The start below would build another person's own chat as this one,
+        # and the close would end another person's background work.
+        if self.chat_id:
+            if said := self._not_theirs_to_start(await run_db(task_store.get_chat, self.chat_id)):
+                await self._send_error(said)
+                return
+            if said := await dashboard_turn_lock.work_line(self, self.chat_id, press=True):
+                await dashboard_turn_lock.refuse(self, self.chat_id, said, None)
+                return
 
         # Close the bound session: a live terminal of the chat through its own
         # close, anything else through the layer that holds it, and what a
-        # dead id still holds (its seat and its slot) through the socket's.
+        # dead id still holds (its seat and its slot) is given back.
         if self.session_id and self.layer:
             await chat_rebuild.close_chat_session(
                 {"id": self.chat_id or "", "session_id": self.session_id},
                 reason="implement-plan", require_idle=False, lock=False,
-                fallback_layer=self.layer)
+                drop_away=True, unheld_too=True)
 
         # Preserve model from current chat (the row and the agent's default
         # read in one job, off the loop)

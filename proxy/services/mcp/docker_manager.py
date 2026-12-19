@@ -1,7 +1,9 @@
 """Docker container lifecycle management for Docker-based MCPs.
 
 Provides start/stop/restart/status operations for MCP containers
-defined via docker-compose.yml in their manifest.
+defined via docker-compose.yml in their manifest. Of the stack's own
+containers, the proxy starts and stops only the platform services named in
+``services/containers/platform_service.py``, found by their labels.
 """
 
 import contextlib
@@ -29,18 +31,19 @@ from services.containers.compose_files import (  # noqa: F401  # moved, read her
     _SUBPATH_MIN_API,
     _compose_mounts_subpath,
     _odd_backslash_run_before_quote,
+    compose_files,
     dotenv_quote,
 )
 from services.mcp import compose_progress, mcp_manifest_types as _mt
 
 logger = logging.getLogger("otodock.docker-manager")
 
-# The container status vocabulary, named once (core-seams phase 8; the
-# dashboard mirror is ``lib/status/docker.ts``): the six words
-# ``get_container_status`` returns, plus the two the admin list route
-# stamps on a manifest it did not probe (``not_checked`` — the MCP is not
-# enabled; ``unknown`` — the probe raised). The enable route's own
-# ``docker_status`` answer (``started`` / ``failed``) is beside them.
+# The container status vocabulary, named once (the dashboard mirror is
+# ``lib/status/docker.ts``): the six words ``get_container_status``
+# returns, plus the two the admin list route stamps on a manifest it did
+# not probe (``not_checked`` — the MCP is not enabled; ``unknown`` — the
+# probe raised). The enable route's own ``docker_status`` answer
+# (``started`` / ``failed``) is beside them.
 RUNNING = "running"
 UNHEALTHY = "unhealthy"
 STARTING = "starting"
@@ -57,6 +60,8 @@ STATUSES: frozenset[str] = frozenset({RUNNING, UNHEALTHY, STARTING, STOPPED, NOT
                                       NOT_CHECKED, UNKNOWN, SLEEPING, DID_NOT_START})
 #: A container process exists (healthy or not): a recreate reaches it.
 PRESENT: frozenset[str] = frozenset({RUNNING, STARTING, UNHEALTHY})
+#: Docker's own words for a container that is not up (``compose ps``'s State).
+_DOWN_STATES = frozenset({"exited", "dead", "created"})
 #: Running or coming up: no start is needed.
 STARTED: frozenset[str] = frozenset({RUNNING, STARTING})
 ENABLE_STARTED = "started"
@@ -281,7 +286,7 @@ def _project_name(manifest) -> str:
     collides. Used for every compose op so start/stop/restart/down/ps all target
     the same containers.
     """
-    return f"otodock-{config.INSTALL_ID}-mcp-{manifest.name}".lower()
+    return getattr(manifest, "project", "") or f"otodock-{config.INSTALL_ID}-mcp-{manifest.name}".lower()
 
 
 def _compose_cmd(manifest, *args: str) -> list[str]:
@@ -293,13 +298,9 @@ def _compose_cmd(manifest, *args: str) -> list[str]:
     ``compose_rewrite.ensure_t1_override``) is merged in with a second ``-f`` when
     present, so every op (up/down/ps/pull/restart) sees the same effective config.
     """
-    compose_file = manifest.mcp_dir / manifest.server.docker_compose
-    cmd = [
-        "docker", "compose", "-p", _project_name(manifest), "-f", str(compose_file),
-    ]
-    override = manifest.mcp_dir / "docker-compose.override.yml"
-    if override.is_file():
-        cmd += ["-f", str(override)]
+    cmd = ["docker", "compose", "-p", _project_name(manifest)]
+    for path in compose_files(manifest):
+        cmd += ["-f", str(path)]
     return [*cmd, *args]
 
 
@@ -353,6 +354,32 @@ def image_stale(manifest, running_images: list[str]) -> bool:
     return normalize_image(want) not in {normalize_image(i) for i in running_images}
 
 
+def _project_rows(manifest) -> list[dict]:
+    """The rows of ``compose ps -a`` for the MCP's project, one per container
+    of every service ([] when compose names none or cannot answer: a denied
+    socket is logged). Raises on a timeout or a failed run."""
+    result = subprocess.run(
+        _compose_cmd(manifest, "ps", "--format", "json", "-a"),
+        capture_output=True, text=True, timeout=15,
+        env=_compose_env(),
+    )
+    if result.returncode != 0:
+        if _is_docker_perm_denied(result.stderr):
+            _log_docker_perm_denied(f"Docker status check for {manifest.name} failed")
+        return []
+    # docker compose ps --format json outputs one JSON object per line
+    # (the State / Health words are Docker's, not ours).
+    rows = []
+    for line in result.stdout.strip().splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
 def container_state(manifest) -> tuple[str, list[str]]:
     """``get_container_status``'s answer and the images of the MCP's running
     containers (one ``compose ps`` call). The MCP's own service decides
@@ -362,34 +389,9 @@ def container_state(manifest) -> tuple[str, list[str]]:
     boot's ``up -d`` brings it back. A project whose own service cannot be
     named is judged by its first container."""
     try:
-        result = subprocess.run(
-            _compose_cmd(manifest, "ps", "--format", "json", "-a"),
-            capture_output=True, text=True, timeout=15,
-            env=_compose_env(),
-        )
-        if result.returncode != 0:
-            if _is_docker_perm_denied(result.stderr):
-                _log_docker_perm_denied(
-                    f"Docker status check for {manifest.name} failed"
-                )
+        rows = _project_rows(manifest)
+        if not rows:
             return NOT_FOUND, []
-
-        output = result.stdout.strip()
-        if not output:
-            return NOT_FOUND, []
-
-        # docker compose ps --format json outputs one JSON object per line
-        # (the State / Health words are Docker's, not ours).
-        import json
-        rows = []
-        for line in output.splitlines():
-            if not line.strip():
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-
         target = _target_service(manifest)
         if target is None or not all("Service" in c for c in rows):
             status, images = _judge_rows(rows)
@@ -488,6 +490,24 @@ def _check_engine_for_subpath(manifest, engine_api: list) -> None:
         )
 
 
+def declared_env(manifest) -> dict[str, str]:
+    """The tool's own ``env`` and ``agent_env``, resolved by the shared
+    template resolver: both go into a Docker tool's ``.env``, since a
+    container serves many sessions (a call's session flows in its query
+    string). A secret template token (``_SECRET_TEMPLATE_TOKENS``, empty
+    today) is never baked in: the ``.env`` lives in the container's context,
+    and secrets reach a container through the per-session credential broker
+    alone."""
+    from services.mcp import mcp_registry
+    declared: dict[str, str] = {}
+    for k, v in {**(manifest.env or {}), **(manifest.agent_env or {})}.items():
+        if any(tok in str(v) for tok in mcp_registry._SECRET_TEMPLATE_TOKENS):
+            logger.warning("Refusing to write secret template %s into Docker .env for %s", k, manifest.name)
+            continue
+        declared[k] = mcp_registry._resolve_template(v, manifest)
+    return declared
+
+
 def _inject_mcp_env(manifest) -> bool:
     """Generate Docker MCP `.env` from manifest declarations + admin secrets.
 
@@ -524,33 +544,7 @@ def _inject_mcp_env(manifest) -> bool:
                 k, v = stripped.split("=", 1)
                 existing[k] = v
 
-    # Resolve manifest-declared values via the shared template resolver. We
-    # merge `env` and `agent_env` — for Docker MCPs, both end up in `.env`
-    # because containers don't have per-session context (they serve many
-    # sessions; per-call session_id flows via HTTP query string instead).
-    # Secret template tokens (_SECRET_TEMPLATE_TOKENS — empty today) must NEVER
-    # be baked into a Docker MCP's .env: that file lives in the container's
-    # context and would leak the secret to a (possibly untrusted) container.
-    # The per-session credential broker is the only path for secrets — Docker
-    # callbacks authenticate with the per-session JWT, not a baked secret.
-    def _safe_resolve(key: str, raw: str) -> str | None:
-        if any(tok in str(raw) for tok in mcp_registry._SECRET_TEMPLATE_TOKENS):
-            logger.warning(
-                "Refusing to write secret template %s into Docker .env for %s",
-                key, manifest.name,
-            )
-            return None
-        return mcp_registry._resolve_template(raw, manifest)
-
-    declared: dict[str, str] = {}
-    for k, v in (manifest.env or {}).items():
-        resolved = _safe_resolve(k, v)
-        if resolved is not None:
-            declared[k] = resolved
-    for k, v in (manifest.agent_env or {}).items():
-        resolved = _safe_resolve(k, v)
-        if resolved is not None:
-            declared[k] = resolved
+    declared = declared_env(manifest)
 
     # Admin-set infra credentials (Docker MCPs only — stdio MCPs get these
     # via env_builder per session). The credential keys are declared in
@@ -650,23 +644,22 @@ def _compose_config_hash(manifest) -> str | None:
     ``env_changed`` trigger already catches, and default-bound changes
     (``OTODOCK_MCP_DEFAULT_MEM_LIMIT``) materialize in the override TEXT via
     ``ensure_t1_override``. The one blind spot — interpolation straight from
-    the proxy's process env — is accepted (documented in
-    DOCKER-DEPLOYMENT.md). Filenames are part of the digest, so a renamed
+    the proxy's process env — is accepted.
+    Filenames are part of the digest, so a renamed
     compose file forces one recreate (harmless). Returns None when the base
     compose is missing/unreadable — callers degrade to the plain skip,
     never raise.
     """
     try:
-        base = manifest.mcp_dir / manifest.server.docker_compose
-        if not base.is_file():
+        files = compose_files(manifest)
+        if not files[0].is_file():
             return None
         h = hashlib.sha256()
-        for p in (base, manifest.mcp_dir / "docker-compose.override.yml"):
-            if p.is_file():
-                h.update(p.name.encode())
-                h.update(b"\0")
-                h.update(p.read_bytes())
-                h.update(b"\0")
+        for p in files:
+            h.update(p.name.encode())
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
         return h.hexdigest()
     except OSError as e:
         logger.debug("Compose hash for %s unavailable: %s", manifest.name, e)
@@ -877,6 +870,7 @@ def start_container(manifest, *, force_recreate: bool = False) -> bool:
             logger.error("Cannot start Docker MCP %s: %s", manifest.name, e)
             _state.failed_start(manifest.name, str(e))
             return False
+        _count_start(manifest)
 
         args = ["up", "-d"]
         if force_recreate:
@@ -930,6 +924,14 @@ def start_container(manifest, *, force_recreate: bool = False) -> bool:
         return False
 
 
+def _count_start(manifest, *, replaces: bool = False) -> None:
+    """A start the platform does not ask about (an admin's, an update's, the
+    boot's), debited while the container grows; nothing when it replaces one."""
+    from core import concurrency
+    from services.containers import lifecycle
+    concurrency.note_tool_start(0 if replaces else lifecycle.tool_estimate_mb(manifest))
+
+
 def _build_up(manifest, args: list[str]) -> bool:
     """An up for an MCP whose image compose builds here: with ``--no-build``
     when the last build is still current (the hash of its sources and the
@@ -943,6 +945,27 @@ def _build_up(manifest, args: list[str]) -> bool:
     if ok:
         _record_build(manifest, state)
     return ok
+
+
+def build_folder(subject, args: list[str]) -> bool:
+    """``_build_up``'s rule for a platform service's folder on a bare-metal
+    install (``platform_service.prepare_on_bare_metal``, whose ``subject``
+    carries its own project): built only when what it is made from changed,
+    recorded once it worked, then ``args`` (``up --no-start``). False on a
+    failure, logged."""
+    state = _build_state(subject)
+    current = _build_is_current(subject, state)
+    try:
+        rc, err = _run_up(subject, [*args, "--no-build" if current else "--build"], 120 if current else 900)
+    except subprocess.TimeoutExpired as e:
+        rc, err = -1, _ended(e)
+    if rc != 0:
+        logger.warning("%s: its image was not built and its container not made: %s", subject.name, err[-300:])
+        return False
+    if not current:
+        _record_build(subject, state)
+    logger.info("%s: %s, its container made", subject.name, "its image is current" if current else "built")
+    return True
 
 
 def _run_up(manifest, args: list[str], timeout: int) -> tuple[int, str]:
@@ -1020,8 +1043,18 @@ def _compose_up(manifest, args: list[str], *, timeout: int, t1_retry: bool = Fal
     A run ended before compose reached the containers (a hung build) leaves
     the running ones as they were; one cut while it recreated them gets its
     temporary-named container renamed back, or the way out logged
-    (``_settle_interrupted_recreate``).
+    (``_settle_interrupted_recreate``). In Docker the tool's own network is
+    made and joined first (``tool_network.ensure``); one that cannot be is a
+    start that failed.
     """
+    from services.containers import compose_own_folder, tool_network
+    try:
+        compose_own_folder.check_own_folder(manifest)
+        tool_network.ensure(manifest)
+    except ValueError as e:
+        logger.error("Cannot start Docker MCP %s: %s", manifest.name, e)
+        _state.failed_start(manifest.name, str(e))
+        return False
     try:
         started = _compose_up_attempts(manifest, args, timeout=timeout, t1_retry=t1_retry)
         if started:
@@ -1248,6 +1281,8 @@ def remove_container(manifest, *, prune_image: bool = True) -> bool:
         if ok:
             logger.info("Removed Docker MCP container + volumes: %s", manifest.name)
             _state.removed(manifest.name)
+            from services.containers import tool_network
+            tool_network.remove(manifest)
         else:
             logger.warning(
                 "compose down for %s exited %s: %s",
@@ -1290,7 +1325,13 @@ def restart_container(manifest, *, start_exited: bool = False) -> bool:
                 "" if state.get("enabled") else ", disabled",
             )
             return False
-        refresh_compose_form(manifest)
+        try:
+            refresh_compose_form(manifest)
+        except ValueError as e:
+            logger.error("Cannot restart Docker MCP %s: %s", manifest.name, e)
+            _state.failed_start(manifest.name, str(e))
+            return False
+        _count_start(manifest, replaces=status in PRESENT)
         return _compose_up(
             manifest,
             ["up", "-d", "--force-recreate", "--no-build", "--pull", "never"],
@@ -1306,9 +1347,9 @@ def startup_docker_mcps() -> None:
 
     Always re-injects the platform `.env` (PROXY_URL, HOST_AGENTS_DIR,
     WOPI_BASE_URL, COLLABORA_SERVICE_ROOT) so
-    containers see the current platform config. Note: NO master key — Docker
-    MCPs that call back authenticate with a per-session JWT (Authorization
-    header injected per session via server.proxy_callbacks), not PROXY_API_KEY.
+    containers see the current platform config. Note: NO master key — a Docker
+    MCP that calls back (server.proxy_callbacks) authenticates with the callback
+    token its door adds to each call it forwards, not PROXY_API_KEY.
     When the `.env` content actually changed, the affected container is
     force-recreated so it picks up the new values — without this, plain
     `up -d` would leave a running container untouched and env-only changes
@@ -1322,26 +1363,16 @@ def startup_docker_mcps() -> None:
     # containers left behind by a previous install identity.
     _warn_foreign_mcp_leftovers()
 
-    # T2 (Docker-Compose): Docker MCPs are NOT started from their per-MCP
-    # build-context compose files here. The core file-tools runs as an
-    # operator-managed compose *sibling* (brought up by the platform compose,
-    # reached by service-DNS), and community Docker MCPs are managed via the
-    # pull-based socket-proxy path — never `docker compose build`,
-    # which the socket-proxy blocks by design. Starting them from here would
-    # both fail (403 on build) and fight the operator over the sibling's
-    # lifecycle. Discovery (scan_manifests) + service-DNS routing already
-    # happened; nothing to start. No-op on bare-metal (T1), where the proxy
-    # owns the local-daemon lifecycle exactly as before.
-    # Only bare-metal T1 (managed-local) drives per-MCP container lifecycle from
-    # here. T2 Docker-Compose: community Docker MCPs are pull-managed siblings
-    # (started at install via the socket-proxy); starting them here would
-    # 403 on build and fight the operator, so it skips; only T1 proceeds.
-    if deployment.current_mode() != deployment.MANAGED_LOCAL:
-        logger.info(
-            "%s: skipping per-MCP docker startup — Docker MCPs are not "
-            "locally-managed in this topology",
-            deployment.current_mode(),
-        )
+    # T2 (Docker-Compose): Docker MCPs are NOT started from here. The core
+    # file-tools runs as an operator-managed compose *sibling*, and community
+    # Docker MCPs are pull-managed siblings (started at install, woken by the
+    # door): starting them here would 403 on build and fight the operator. The
+    # boot only joins the tools' own networks and moves a tool whose compose
+    # file changed (``tool_network.boot``). Only bare-metal T1 (managed-local)
+    # drives per-MCP container lifecycle from here.
+    if deployment.in_docker_compose():
+        from services.containers import tool_network
+        tool_network.boot()
         return
 
     states = mcp_store.get_all_mcp_states()
@@ -1381,6 +1412,20 @@ def _bring_up(name: str, manifest) -> None:
         logger.warning("Failed to refresh .env for %s: %s", name, e)
 
     status = get_container_status(manifest)
+    try:
+        from services.containers import compose_own_folder
+        compose_own_folder.check_own_folder(manifest)
+    except ValueError as e:
+        # Nothing of a refused tool keeps running: its own service, nor a
+        # helper while its own service sleeps (the state word reads stopped).
+        try:
+            up = any(str(c.get("State", "")).lower() not in _DOWN_STATES for c in _project_rows(manifest))
+        except (OSError, subprocess.SubprocessError):
+            up = True
+        if up:
+            stop_container(manifest)
+        _state.failed_start(name, str(e))
+        return
     if status != RUNNING:
         from services.containers import lifecycle
         if not lifecycle.starts_at_boot(manifest):
@@ -1412,10 +1457,12 @@ def refresh_compose_form(manifest) -> None:
     build-from-context file (the socket-proxy blocks builds; it raises when
     the MCP names no ``server.image``), on bare metal the override that pins
     its bridge to our pool, names its container and tags its image."""
+    from services.containers import compose_own_folder
     from services.mcp import compose_rewrite
     if deployment.in_docker_compose():
         compose_rewrite.ensure_pull_compose(manifest)
     else:
+        compose_own_folder.check_own_folder(manifest)
         compose_rewrite.ensure_t1_override(manifest)
 
 

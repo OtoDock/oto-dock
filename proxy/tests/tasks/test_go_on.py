@@ -26,6 +26,7 @@ from services.scheduler import (
     cut_turns,
     delivery,
     lanes,
+    run_readopt,
     run_recovery,
     runner,
     scheduler,
@@ -36,6 +37,7 @@ from services.scheduler import (
 from storage import database as task_store
 from storage.automation import db_tasks, run_status
 from storage.chat import cut_records
+from tests.tasks._run_rows import sent, set_status, task_of_row
 from tests.tasks.test_run_reopen import _boot, _pass
 from tests.tasks.test_run_stream_terminal import _drive, _Layer, _settle
 
@@ -55,8 +57,7 @@ def _a_boot_that_catches_up(monkeypatch):
     run_recovery._failed_at_boot.clear()
     shared._left_for_reopen.clear()
     cut_turns._held.clear()
-    shared._shutting_down = False
-    stream_pump._platform_ending = False
+    drain._stopping = False
 
 
 @pytest.fixture
@@ -66,6 +67,7 @@ def results(monkeypatch):
 
     async def _deliver(task, final_status, output, **kw):
         got.append({"status": final_status, "output": output, **kw})
+        await asyncio.to_thread(sent, kw.get("run_id") or "")
     monkeypatch.setattr(delivery, "_deliver_task_result", _deliver)
     monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
     return got
@@ -84,7 +86,8 @@ def _follow_up(task_id: str, chat_id: str) -> shared.TaskDefinition:
     db_tasks.create_dynamic_task(task_id, "agent-x", "follow up", "now the tests", "cli", "one_time",
                                  None, None, 0, 600, None, scope="agent",
                                  notification_mode="none", continue_session=SID,
-                                 target_chat_id=chat_id)
+                                 target_chat_id=chat_id, on_complete_agent="boss",
+                                 on_complete_prompt="{{output}}")
     shared._dynamic_task_ids.add(task_id)
     return _follow_up_definition(task_id, chat_id)
 
@@ -93,7 +96,7 @@ def _follow_up_definition(task_id: str, chat_id: str) -> shared.TaskDefinition:
     return shared.TaskDefinition(id=task_id, name="follow up", agent="agent-x",
                                  prompt="now the tests", scope="agent", notification_mode="none",
                                  delay_seconds=0, continue_session=SID, target_chat_id=chat_id,
-                                 on_complete_agent="boss")
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
 
 
 class _Gate:
@@ -149,16 +152,15 @@ class TestAFollowUpBehindARunningTurn:
 
     @pytest.mark.asyncio
     async def test_the_stop_leaves_it_and_the_boot_starts_it_again(self, temp_db, monkeypatch, results):
-        """The internal install's case: two follow-ups waited behind a
-        lane's turn at a deploy. They came back as failed, with no chat."""
+        """Two follow-ups waited behind a lane's turn at a restart. They
+        came back as failed, with no chat."""
         chat_id = _lane_chat()
         gate = _Gate(monkeypatch)
         run_id = "run-fu2"
         t, _q = _drive(monkeypatch, _ResumingLayer(hold=False), _follow_up("t-fu2", chat_id), run_id, SID)
         await asyncio.wait_for(gate.entered.wait(), 10)
         # The graceful stop: the runs are cancelled.
-        stream_pump.note_platform_ending()
-        shared._shutting_down = True
+        drain.note_stopping()
         t.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t
@@ -316,17 +318,144 @@ class TestAPlannedStopHoldsAFollowUp:
             drain.reset_for_tests()
 
 
+def _hold_the_second_gate(monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+    """The lane gate passes its first read at once and holds its second
+    until ``go`` is set; ``held`` is set when the second is reached."""
+    held, go = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def _settle_prior_lane(chat_id, run_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            held.set()
+            await go.wait()
+        return False
+    monkeypatch.setattr(lanes, "_settle_prior_lane", _settle_prior_lane)
+    return held, go
+
+
+class TestTheSecondGate:
+    """A follow-up reads the lane gate again after its build, and its round
+    opens after that read: while it waits it is a run that has not started,
+    and nothing of the chat is written."""
+
+    @pytest.mark.asyncio
+    async def test_a_report_owed_since_its_first_gate_holds_it_and_its_round_starts_after(
+            self, temp_db, monkeypatch, results):
+        """An earlier round of the lane ended while the follow-up built, its
+        report still owed: the follow-up waits at its second gate until the
+        report is sent, and its start comes after, so that report collects
+        its whole turn (``delivery._lane_until``)."""
+        from core.config import task_config_builder
+        chat_id = _lane_chat()
+        run_id = "run-sg2"
+        t = _drive_follow_up(monkeypatch, _ResumingLayer(hold=False), _follow_up("t-sg2", chat_id), run_id)
+        built = asyncio.Event()
+        build = task_config_builder.build_task_agent_config
+
+        async def _build_while_a_round_ends(*a, **kw):
+            cfg = await build(*a, **kw)
+            await asyncio.to_thread(_owed_round, "run-sg1", "t-sg1", chat_id)
+            built.set()
+            return cfg
+        monkeypatch.setattr(task_config_builder, "build_task_agent_config", _build_while_a_round_ends)
+        try:
+            await asyncio.wait_for(built.wait(), 10)
+            await asyncio.sleep(0.3)
+            waiting = temp_db.get_run(run_id)
+            assert waiting["status"] == run_status.PENDING
+            assert not waiting.get("session_id") and not waiting.get("started_at")
+            sent_at = datetime.now(timezone.utc).isoformat()
+            await asyncio.to_thread(db_tasks.report_sent, "run-sg1")
+            await asyncio.wait_for(t, 10)
+        finally:
+            if not t.done():
+                t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+            await _settle(chat_id)
+        row = temp_db.get_run(run_id)
+        assert row["status"] == run_status.COMPLETED and row["started_at"] >= sent_at
+        assert [r["status"] for r in results] == [run_status.COMPLETED]
+
+    @pytest.mark.asyncio
+    async def test_while_it_waits_the_chat_keeps_the_running_turns_flags(self, temp_db, monkeypatch, results):
+        """A turn of the person's that a Stop cut is on the lane's row when
+        the build ends: the follow-up waits at its second gate with its row
+        pending and clears nothing of that turn. Its round clears the flags
+        once it opens."""
+        chat_id = _lane_chat()
+        task_store.update_chat(chat_id, last_turn_aborted=True, last_abort_graceful=True)
+        held, go = _hold_the_second_gate(monkeypatch)
+        run_id = "run-sg3"
+        t, _q = _drive(monkeypatch, _ResumingLayer(hold=False), _follow_up("t-sg3", chat_id), run_id, SID)
+        try:
+            await asyncio.wait_for(held.wait(), 10)
+            waiting = temp_db.get_run(run_id)
+            assert waiting["status"] == run_status.PENDING and not waiting.get("started_at")
+            chat = task_store.get_chat(chat_id)
+            assert chat["last_turn_aborted"] and chat["last_abort_graceful"]
+            go.set()
+            await asyncio.wait_for(t, 10)
+        finally:
+            go.set()
+            await _settle(chat_id)
+        assert not task_store.get_chat(chat_id)["last_turn_aborted"]
+        assert [r["status"] for r in results] == [run_status.COMPLETED]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("meanwhile", ["its row ended", "a planned stop began"])
+    async def test_a_round_that_does_not_open_after_its_build_gives_its_seat_back(
+            self, temp_db, monkeypatch, results, meanwhile):
+        """Its build took a seat that nothing bound, and the frame's end gives
+        back no seat: the opening that finds its row ended, or a planned stop
+        begun while it waited, gives it back and starts nothing."""
+        from core.config import config_builder
+        released: list[str] = []
+        monkeypatch.setattr(config_builder, "release_config_seat",
+                            lambda sid, cfg, **kw: released.append(sid))
+        chat_id = _lane_chat()
+        held, go = _hold_the_second_gate(monkeypatch)
+        run_id, task_id = ("run-sg4", "t-sg4") if meanwhile == "its row ended" else ("run-sg5", "t-sg5")
+        t, _q = _drive(monkeypatch, _ResumingLayer(hold=False), _follow_up(task_id, chat_id), run_id, SID)
+        try:
+            await asyncio.wait_for(held.wait(), 10)
+            if meanwhile == "its row ended":
+                await asyncio.to_thread(set_status, run_id, status=run_status.CANCELLED)
+            else:
+                await drain.drain(60)
+            go.set()
+            await asyncio.wait_for(t, 10)
+        finally:
+            go.set()
+            drain.reset_for_tests()
+            shared._active_task_ids.pop(task_id, None)
+            await _settle(chat_id)
+        assert released == [SID]
+        row = temp_db.get_run(run_id)
+        assert not row.get("started_at") and not row.get("session_id")
+        assert row["status"] == (run_status.CANCELLED if meanwhile == "its row ended"
+                                 else run_status.PENDING)
+        assert results == []
+
+
 def _delegate_run(run_id: str, task_id: str, chat_id: str, *, opened: bool) -> None:
     db_tasks.create_dynamic_task(task_id, "agent-x", "n", "p", "cli", "one_time", None, None, 0, 600,
                                  None, scope="agent", notification_mode="none",
-                                 target_chat_id=chat_id)
+                                 target_chat_id=chat_id, on_complete_agent="boss",
+                                 on_complete_prompt="{{output}}")
     task_store.create_run(run_id, task_id, "agent-x", "manual", None, "p",
                           task_kinds.RUN_DELEGATE, "agent", None)
     if opened:
-        task_store.update_run(run_id, status=run_status.RUNNING, chat_id=chat_id, session_id=SID,
-                              started_at=datetime.now(timezone.utc).isoformat())
+        set_status(run_id, status=run_status.RUNNING, chat_id=chat_id, session_id=SID,
+                   started_at=datetime.now(timezone.utc).isoformat())
 
 
+# The gate's tests end a round with ``set_status``, which writes no ``owed``:
+# a real end of these delegated runs would leave a report owed, and the gate
+# would wait for it too (``LANE_WAITS_REPORT``). What they hold is a
+# follow-up's wait behind a cut turn and behind the follow-ups before it; the
+# report's wait has tests of its own (``TestALaneWhoseReportIsOwed``).
 class TestTheLaneGate:
     def test_a_cut_turn_nobody_settled_holds_a_follow_up(self, temp_db):
         chat_id = _lane_chat()
@@ -386,10 +515,10 @@ class TestTheLaneGate:
         assert lanes._lane_waits(chat_id, third) == earlier
         # The first one's round opened: it is the lane's running turn, and
         # the second is the next in line.
-        task_store.update_run(first, status=run_status.RUNNING, chat_id=chat_id, session_id=SID)
+        set_status(first, status=run_status.RUNNING, chat_id=chat_id, session_id=SID)
         assert lanes._lane_waits(chat_id, second) == lanes.LaneWait(lanes.LANE_WAITS_EARLIER)
         assert lanes._lane_waits(chat_id, third) == earlier
-        task_store.update_run(first, status=run_status.COMPLETED)
+        set_status(first, status=run_status.COMPLETED)
         assert lanes._lane_waits(chat_id, second) == lanes.LaneWait()
         assert lanes._lane_waits(chat_id, third) == earlier
         # A run that is no follow-up of the lane waits on no order.
@@ -573,11 +702,11 @@ class TestTheLaneGate:
             await asyncio.sleep(0.1)
             assert not second.done(), "passed the first follow-up when the record settled"
             # The first opens its round. Its session starts: no turn runs yet.
-            task_store.update_run("run-f1", status=run_status.RUNNING, chat_id=chat_id,
-                                  session_id=SID)
+            set_status("run-f1", status=run_status.RUNNING, chat_id=chat_id,
+                       session_id=SID)
             await asyncio.sleep(0.1)
             assert not second.done(), "started beside the first follow-up's session start"
-            task_store.update_run("run-f1", status=run_status.COMPLETED)
+            set_status("run-f1", status=run_status.COMPLETED)
             await asyncio.wait_for(second, 5)
         finally:
             stream_pump._active_pumps.pop(chat_id, None)
@@ -597,16 +726,40 @@ class TestTheLaneGate:
         _delegate_run("run-q2", "t-q2", chat_id, opened=False)
         pump = self._a_turn_runs(chat_id)
         monkeypatch.setattr(lanes.config, "LANE_GATE_CEILING_S", 1.0)
+        # The gate's clock is in hand and each step waits for the gate's
+        # next reads: the box's load moves no step past another.
+        from types import SimpleNamespace
+        now = [0.0]
+        monkeypatch.setattr(lanes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        reads = [0]
+        real_waits = lanes._lane_waits
+
+        def counted(*args):
+            reads[0] += 1
+            return real_waits(*args)
+        monkeypatch.setattr(lanes, "_lane_waits", counted)
+
+        async def two_more_reads():
+            target = reads[0] + 2
+            for _ in range(2000):
+                if reads[0] >= target:
+                    return
+                await asyncio.sleep(0.005)
+            raise AssertionError("the gate stopped reading")
         try:
             second = asyncio.ensure_future(lanes._settle_prior_lane(chat_id, "run-q2"))
-            await asyncio.sleep(1.3)             # past the ceiling
+            await two_more_reads()
+            now[0] = 1.3                         # past the ceiling
+            await two_more_reads()
             assert not second.done()
             pump.is_done = True                  # the turn they waited behind ended
-            task_store.update_run("run-q1", status=run_status.RUNNING, chat_id=chat_id,
-                                  session_id=SID)
-            await asyncio.sleep(0.5)             # the first starts its session: no pump yet
+            set_status("run-q1", status=run_status.RUNNING, chat_id=chat_id,
+                       session_id=SID)
+            await two_more_reads()
+            now[0] = 1.8                         # the first starts its session: no pump yet
+            await two_more_reads()
             assert not second.done(), "the second left the gate beside the first's session start"
-            task_store.update_run("run-q1", status=run_status.COMPLETED)
+            set_status("run-q1", status=run_status.COMPLETED)
             assert await asyncio.wait_for(second, 5) is False
         finally:
             stream_pump._active_pumps.pop(chat_id, None)
@@ -630,10 +783,10 @@ class TestTheLaneGate:
         await asyncio.sleep(0.75)            # past the ceiling, the record held, no turn
         assert not second.done()
         cut_records.settle(record["id"], cut_records.DROPPED)
-        task_store.update_run("run-q8", status=run_status.RUNNING, chat_id=chat_id, session_id=SID)
+        set_status("run-q8", status=run_status.RUNNING, chat_id=chat_id, session_id=SID)
         await asyncio.sleep(0.3)             # the first starts its session
         assert not second.done(), "left the gate the moment the record settled"
-        task_store.update_run("run-q8", status=run_status.COMPLETED)
+        set_status("run-q8", status=run_status.COMPLETED)
         await asyncio.wait_for(second, 5)
 
     @pytest.mark.asyncio
@@ -826,8 +979,9 @@ def test_the_gates_ceiling_cannot_be_set_under_five_minutes():
     seconds apart, and a session's start can take minutes."""
     import ast
     from pathlib import Path
-    tree = ast.parse(Path(lanes.config.__file__).read_text(encoding="utf-8"))
-    call = next(n for n in ast.walk(tree)
+    home = Path(lanes.config.__file__)
+    trees = [ast.parse(p.read_text(encoding="utf-8")) for p in (home, *home.parent.glob("config_*.py"))]
+    call = next(n for tree in trees for n in ast.walk(tree)
                 if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_cfg_int"
                 and n.args and getattr(n.args[0], "value", "") == "LANE_GATE_CEILING_S")
     floor = next(k.value.value for k in call.keywords if k.arg == "minimum")
@@ -844,9 +998,9 @@ class TestTheLaneRanAgain:
         _run, ran_again, _c, _e = run_recovery._lane_state("run-cut", chat_id)
         assert ran_again is False
         # A round that opened on the lane since is the lane's next round.
-        task_store.update_run("run-waits", status=run_status.RUNNING, chat_id=chat_id,
-                              session_id="55555555-5555-4555-8555-555555555555",
-                              started_at=datetime.now(timezone.utc).isoformat())
+        set_status("run-waits", status=run_status.RUNNING, chat_id=chat_id,
+                   session_id="55555555-5555-4555-8555-555555555555",
+                   started_at=datetime.now(timezone.utc).isoformat())
         _run, ran_again, _c, _e = run_recovery._lane_state("run-cut", chat_id)
         assert ran_again is True
 
@@ -896,10 +1050,12 @@ class _LostLayer(_Layer):
 
 def _delegated(task_id: str) -> shared.TaskDefinition:
     db_tasks.create_dynamic_task(task_id, "agent-x", "count", "count to four", "cli", "one_time",
-                                 None, None, 0, 600, None, scope="agent", notification_mode="none")
+                                 None, None, 0, 600, None, scope="agent", notification_mode="none",
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
     shared._dynamic_task_ids.add(task_id)
     return shared.TaskDefinition(id=task_id, name="count", agent="agent-x", prompt="count to four",
-                                 scope="agent", notification_mode="none", delay_seconds=0)
+                                 scope="agent", notification_mode="none", delay_seconds=0,
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
 
 
 class TestARunItsMachineCut:
@@ -959,7 +1115,7 @@ class TestARunItsMachineCut:
         from tests.remote.test_run_recovery import _mk_remote_run
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         cut_records.add(chat_id, cause=cut_records.CAUSE_STOP, state=cut_records.PENDING,
                         session_id="another-session", kind="dashboard")
         monkeypatch.setattr(continue_pass, "kick", lambda: None)
@@ -1024,7 +1180,7 @@ class TestAReplayedRunItsMachineCut:
         run_id, chat_id, _sid = _mk_remote_run(temp_db)
         pump = SimpleNamespace(cut_by_machine=True,
                                last_ending=turn_ending.TurnEnding(reason=turn_ending.LOST))
-        await run_recovery._finalize_run(run_id, chat_id, pump=pump)
+        await run_readopt._finalize_run(run_id, chat_id, pump=pump)
         assert task_store.get_run(run_id)["status"] == run_status.RUNNING
         assert results == []
 
@@ -1036,9 +1192,9 @@ class TestAReplayedRunItsMachineCut:
         from tests.remote.test_run_recovery import _mk_remote_run
         run_id, chat_id, _sid = _mk_remote_run(temp_db)
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         ending = turn_ending.TurnEnding(reason=turn_ending.EXITED, exit_code=1)
-        await run_recovery._finalize_run(run_id, chat_id,
+        await run_readopt._finalize_run(run_id, chat_id,
                                          pump=SimpleNamespace(cut_by_machine=False, last_ending=ending))
         row = task_store.get_run(run_id)
         assert row["status"] == run_status.FAILED and row["error_message"] == ending.summary()
@@ -1052,10 +1208,64 @@ class TestAReplayedRunItsMachineCut:
         from tests.remote.test_run_recovery import _mk_remote_run
         run_id, chat_id, _sid = _mk_remote_run(temp_db)
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
-        await run_recovery._finalize_run(run_id, chat_id,
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
+        await run_readopt._finalize_run(run_id, chat_id,
                                          pump=SimpleNamespace(cut_by_machine=False, last_ending=None))
         assert task_store.get_run(run_id)["status"] == run_status.COMPLETED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("reason", "status", "told", "title"), [
+        (turn_ending.STOPPED, run_status.CANCELLED, run_status.USER_INTERRUPTED, None),
+        (turn_ending.LIMIT, run_status.FAILED, run_status.FAILED, "Task stopped, usage limit: Count"),
+        (turn_ending.DECLINED, run_status.FAILED, run_status.FAILED, "Task stopped, declined: Count"),
+    ])
+    async def test_a_replayed_turn_ends_its_run_as_a_live_runs_turn_does(
+            self, temp_db, monkeypatch, results, reason, status, told, title):
+        """A person's Stop reads stopped and pages nobody; an engine's limit
+        or refusal pages as the engine's own end."""
+        from types import SimpleNamespace
+
+        from services.scheduler import run_end
+        from tests.remote.test_run_recovery import _mk_remote_run
+        run_id, chat_id, _sid = _mk_remote_run(temp_db)
+        monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
+        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: task_of_row(row).model_copy(
+            update={"name": "Count", "notification_mode": "auto"}))
+        pages: list[str] = []
+        monkeypatch.setattr(run_end, "_send_page", lambda task, page, chat: pages.append(page.title))
+        ending = turn_ending.TurnEnding(reason=reason, detail="the engine's words")
+        await run_readopt._finalize_run(run_id, chat_id,
+                                         pump=SimpleNamespace(cut_by_machine=False, last_ending=ending))
+        row = task_store.get_run(run_id)
+        assert row["status"] == status
+        if reason == turn_ending.STOPPED:
+            assert row["error_message"] == run_end.STOPPED_BY_PERSON
+        assert [r["status"] for r in results] == [told]
+        assert pages == ([title] if title else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["a check that did not pass", "a long ending"])
+    async def test_a_replayed_turn_ends_by_the_live_runs_table(self, temp_db, monkeypatch, results, case):
+        """A check that did not pass fails the run with its report, and an
+        ending's words are kept to the row's length, as on a live run."""
+        from types import SimpleNamespace
+
+        from tests.remote.test_run_recovery import _mk_remote_run
+        from tests.tasks.test_run_end import _CHECK_REPORT, _verdict
+        run_id, chat_id, _sid = _mk_remote_run(temp_db)
+        monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
+        ending = None
+        if case == "a long ending":
+            ending = turn_ending.TurnEnding(reason=turn_ending.ERROR, detail="x" * 3000)
+        else:
+            _verdict(chat_id, "fail")
+        await run_readopt._finalize_run(run_id, chat_id,
+                                         pump=SimpleNamespace(cut_by_machine=False, last_ending=ending))
+        row = task_store.get_run(run_id)
+        words = ending.summary()[:2000] if ending is not None else _CHECK_REPORT
+        assert (row["status"], row["error_message"]) == (run_status.FAILED, words)
+        assert [r["status"] for r in results] == [run_status.FAILED]
 
 
 class TestWhoATurnIsDrivenFor:
@@ -1087,6 +1297,37 @@ class TestWhoATurnIsDrivenFor:
         assert seen == [("user-1", "delegate_result"), ("", "")]
 
     @pytest.mark.asyncio
+    async def test_a_driven_turn_its_person_typed_names_them_as_its_typist(self, temp_db):
+        """A key's message is typed by its person, a cut turn the continue
+        pass goes on with by whoever typed that turn (``continued_by``), a
+        result and a wake by nobody. A lane the turn delegates reads it
+        (``turn_holder.typist``): attended only when typed."""
+        from core.session import turn_holder
+        chat_id = _lane_chat()
+        seen: list[str] = []
+
+        class _OneTurn(_Layer):
+            async def send_message(self, session_id, prompt, **kw):
+                seen.append(turn_holder.typist(chat_id, SID))
+                yield CommonEvent(type=TEXT, data={"content": "noted"})
+                yield CommonEvent(type=DONE, data={})
+
+        async def _turn(source: str) -> None:
+            assert await lanes._run_echo_turn_pumped(
+                _OneTurn(hold=False), SID, chat_id, "agent-x", "go on",
+                person="user-1", source=source) == ""
+
+        try:
+            await _turn("api_key")
+            await _turn("continue")
+            with lanes.continued_by("user-1"):
+                for source in ("continue", "delegate_result", "schedule_wake"):
+                    await _turn(source)
+        finally:
+            await _settle(chat_id)
+        assert seen == ["user-1", "", "user-1", "", ""]
+
+    @pytest.mark.asyncio
     async def test_the_persistent_rung_hands_the_source_on(self, temp_db, monkeypatch):
         from core.session import session_manager
         chat_id = _lane_chat()
@@ -1100,6 +1341,7 @@ class TestWhoATurnIsDrivenFor:
             async def is_session_alive(self, sid):
                 return True
         monkeypatch.setattr(delivery, "_run_echo_turn_pumped", _pumped)
+        monkeypatch.setattr("services.scheduler.wake_session._run_echo_turn_pumped", _pumped)
         monkeypatch.setattr(session_manager, "layer_for_chat", lambda *a, **k: _Alive())
         assert await delivery._deliver_via_persistent(
             SID, "agent-x", "a result", user_sub=None, role="manager", chat_id=chat_id,
@@ -1138,7 +1380,7 @@ class TestAStopOnARunThatWaits:
     def told(self, monkeypatch, results):
         monkeypatch.setattr(task_store, "get_dynamic_task",
                             lambda tid: {"id": tid, "name": "the lane"} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         return results
 
     @pytest.mark.asyncio
@@ -1399,7 +1641,8 @@ def _reopenable(temp_db):
     run_id, chat_id, sid, record = _waiting_run(temp_db, state=cut_records.PENDING,
                                                 cause=cut_records.CAUSE_MACHINE)
     db_tasks.create_dynamic_task("task-x", "pa", "the lane", "do it", "cli", "one_time", None, None,
-                                 0, 600, None, scope="agent", notification_mode="none")
+                                 0, 600, None, scope="agent", notification_mode="none",
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
     shared._dynamic_task_ids.add("task-x")
     return run_id, chat_id, sid, cut_records.claim(record["id"])
 
@@ -1461,10 +1704,10 @@ class TestAStopOnAReopenedRunBeforeItsRound:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("steps", [0, 1], ids=["before_its_first_step", "in_its_first_store_read"])
     async def test_a_stop_right_after_the_reopen_ends_the_run(self, temp_db, results, steps):
-        """The review's probe in both orders. Before its first step the
-        task's coroutine never starts, so nothing of the frame runs: the row
-        stayed ``running``, the reservation stayed for ever, and the next
-        boot reopened the run the person stopped."""
+        """Both orders. Before its first step the task's coroutine never
+        starts, so nothing of the frame runs: the row stayed ``running``,
+        the reservation stayed for ever, and the next boot reopened the run
+        the person stopped."""
         run_id, chat_id, sid, claimed = _reopenable(temp_db)
         from core.session import session_state
         try:
@@ -1495,7 +1738,7 @@ class TestAStopOnAReopenedRunBeforeItsRound:
         async def _full_box(session_id, target="", execution_path=None, ring_key=""):
             waiting.set()
             await asyncio.Event().wait()
-            yield
+            yield concurrency.Admission(True)
         monkeypatch.setattr(concurrency, "task_slot", _full_box)
         run_id, chat_id, sid, claimed = _reopenable(temp_db)
         try:
@@ -1534,7 +1777,7 @@ class TestAStopOnAReopenedRunBeforeItsRound:
         @contextlib.asynccontextmanager
         async def _closed_door(*_a, **_kw):
             await asyncio.Event().wait()
-            yield
+            yield concurrency.Admission(True)
         monkeypatch.setattr(concurrency, "task_slot", _closed_door)
         try:
             assert run_id not in shared._running_tasks
@@ -1572,7 +1815,7 @@ class TestAStopOnAReopenedRunBeforeItsRound:
         """No person stopped it: the run stays ``running`` with its task row."""
         from core.session import session_state
         run_id, _chat_id, sid, claimed = _reopenable(temp_db)
-        monkeypatch.setattr(shared, "_shutting_down", True)
+        monkeypatch.setattr(drain, "_stopping", True)
         try:
             assert await run_recovery.reopen_run(task_store.get_run(run_id), claimed) is True
             task_ = shared._running_tasks[run_id]
@@ -1731,7 +1974,7 @@ class TestADroppedRecordThatNamesARun:
         """A record the pass drops with no card (a kind with no resume, a
         chat that is gone) left its run live with nothing to end it."""
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         from tests.remote.test_run_recovery import _mk_remote_run
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         record = cut_records.add(chat_id, cause=cut_records.CAUSE_MACHINE, state=cut_records.PENDING,
@@ -1743,3 +1986,179 @@ class TestADroppedRecordThatNamesARun:
         assert [r["status"] for r in results] == [run_status.FAILED]
         assert not [r for r in task_store.get_chat_messages(chat_id)
                     if "turn_ended" in (r.get("event_data") or "")]
+
+
+# ---------------------------------------------------------------------------
+# A lane whose earlier report is owed (the gate's third reason, from the store)
+# ---------------------------------------------------------------------------
+def _owed_round(run_id: str, task_id: str, chat_id: str, *, ended_ago: float = 0.0) -> None:
+    _delegate_run(run_id, task_id, chat_id, opened=True)
+    ended = (datetime.now(timezone.utc) - timedelta(seconds=ended_ago)).isoformat()
+    db_tasks.end_run(run_id, run_status.CANCELLED, owes_report=True, completed_at=ended)
+
+
+class TestALaneWhoseReportIsOwed:
+    def test_a_follow_up_waits_until_the_earlier_report_is_sent(self, temp_db):
+        chat_id = _lane_chat()
+        _owed_round("run-r1", "t-r1", chat_id)
+        _delegate_run("run-r2", "t-r2", chat_id, opened=False)
+        assert lanes._lane_waits(chat_id, "run-r2") == lanes.LaneWait(lanes.LANE_WAITS_REPORT)
+        db_tasks.report_sent("run-r1")
+        assert lanes._lane_waits(chat_id, "run-r2") == lanes.LaneWait()
+
+    def test_a_first_round_and_a_lone_follow_up_never_wait_on_their_own_hold(self, temp_db):
+        chat_id = _lane_chat()
+        _delegate_run("run-r3", "t-r3", chat_id, opened=False)
+        lanes.hold_report(chat_id)      # the round's own, from its start
+        try:
+            assert lanes._lane_waits(chat_id, "run-r3") == lanes.LaneWait()
+        finally:
+            lanes.release_report(chat_id)
+
+    def test_two_follow_ups_wait_in_their_order(self, temp_db):
+        chat_id = _lane_chat()
+        _owed_round("run-r4", "t-r4", chat_id)
+        _delegate_run("run-r5", "t-r5", chat_id, opened=False)
+        time.sleep(0.002)
+        _delegate_run("run-r6", "t-r6", chat_id, opened=False)
+        assert lanes._lane_waits(chat_id, "run-r5") == lanes.LaneWait(lanes.LANE_WAITS_REPORT)
+        assert lanes._lane_waits(chat_id, "run-r6") == lanes.LaneWait(lanes.LANE_WAITS_EARLIER,
+                                                                      behind=True)
+
+    def test_a_reopened_round_waits_on_no_report(self, temp_db):
+        chat_id = _lane_chat()
+        _owed_round("run-r7", "t-r7", chat_id)
+        _delegate_run("run-r8", "t-r8", chat_id, opened=True)
+        assert lanes._lane_waits(chat_id, "run-r8") == lanes.LaneWait()
+
+    def test_a_report_owed_past_its_bound_holds_nothing(self, temp_db, monkeypatch):
+        """Counted from the later of its end and this process's start."""
+        chat_id = _lane_chat()
+        _owed_round("run-r9", "t-r9", chat_id, ended_ago=lanes.REPORT_SETTLE_CEILING_S + 60)
+        _delegate_run("run-r10", "t-r10", chat_id, opened=False)
+        monkeypatch.setattr(lanes, "_PROCESS_START", datetime.now(timezone.utc) - timedelta(hours=2))
+        assert lanes._lane_waits(chat_id, "run-r10") == lanes.LaneWait()
+        monkeypatch.setattr(lanes, "_PROCESS_START", datetime.now(timezone.utc))
+        assert lanes._lane_waits(chat_id, "run-r10").why == lanes.LANE_WAITS_REPORT
+
+    @pytest.mark.asyncio
+    async def test_the_gate_opens_once_the_report_is_sent(self, temp_db):
+        chat_id = _lane_chat()
+        _owed_round("run-r11", "t-r11", chat_id)
+        _delegate_run("run-r12", "t-r12", chat_id, opened=False)
+        waiter = asyncio.ensure_future(lanes._await_lane_turn(chat_id, "run-r12"))
+        await asyncio.sleep(0.15)
+        assert not waiter.done()
+        await asyncio.to_thread(db_tasks.report_sent, "run-r11")
+        await asyncio.wait_for(waiter, 5)
+
+    @pytest.mark.asyncio
+    async def test_at_the_ceiling_it_goes_on_and_the_earlier_report_stops_at_its_start(
+            self, temp_db, monkeypatch):
+        from services.scheduler import delivery
+        monkeypatch.setattr(lanes, "_LANE_POLL_S", 0.05)
+        chat_id = _lane_chat()
+        _delegate_run("run-r13", "t-r13", chat_id, opened=True)
+        task_store.add_chat_message(chat_id, "assistant", "the first round's answer")
+        db_tasks.end_run("run-r13", run_status.CANCELLED, owes_report=True,
+                         completed_at=datetime.now(timezone.utc).isoformat())
+        _delegate_run("run-r14", "t-r14", chat_id, opened=False)
+        await asyncio.wait_for(lanes._await_lane_turn(chat_id, "run-r14", ceiling_seconds=0.1), 5)
+        await asyncio.sleep(0.01)
+        set_status("run-r14", status=run_status.RUNNING, chat_id=chat_id, session_id=SID,
+                   started_at=datetime.now(timezone.utc).isoformat())
+        await asyncio.sleep(0.01)
+        task_store.add_chat_message(chat_id, "assistant", "the second round's answer")
+        until = await asyncio.to_thread(delivery._lane_until, "run-r13", chat_id)
+        assert lanes._collect_lane_output_since(chat_id, 0, 0, "", until).text == "the first round's answer"
+
+
+class TestARoundHoldsItsChat:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("follow_up", [False, True])
+    async def test_a_round_holds_its_chat_until_its_turn_is_registered(
+            self, temp_db, monkeypatch, results, follow_up):
+        """From its last lane gate's quiet read to its turn's start the
+        round holds its chat: a person's send, a drain or a delivery that
+        would start a turn there meanwhile finds it taken (and its message
+        waits), so the round's pump never replaces a person's and their rows
+        are never read as its report. Once its turn is registered the chat
+        is free again. A fresh round of a worker chat and a follow-up
+        through its second gate alike."""
+        from core.events import input_queue
+        chat_id = _lane_chat()
+        starting, go = asyncio.Event(), asyncio.Event()
+        seen: dict = {}
+
+        class _Starting(_ResumingLayer):
+            async def start_session(self, session_id, agent_cfg):
+                seen["person"] = input_queue.get(chat_id).try_claim("user-1")
+                starting.set()
+                await go.wait()
+
+            async def send_message(self, session_id, prompt, **kw):
+                seen["held while the turn runs"] = input_queue.get(chat_id).claimed
+                async for event in super().send_message(session_id, prompt, **kw):
+                    yield event
+
+        tag = "fu" if follow_up else "fresh"
+        if follow_up:
+            task, sid = _follow_up(f"t-hold-{tag}", chat_id), SID
+        else:
+            db_tasks.create_dynamic_task(f"t-hold-{tag}", "agent-x", "first round", "start", "cli",
+                                         "one_time", None, None, 0, 600, None, scope="agent",
+                                         notification_mode="none", target_chat_id=chat_id,
+                                         on_complete_agent="boss", on_complete_prompt="{{output}}")
+            shared._dynamic_task_ids.add(f"t-hold-{tag}")
+            task = shared.TaskDefinition(id=f"t-hold-{tag}", name="first round", agent="agent-x",
+                                         prompt="start", scope="agent", notification_mode="none",
+                                         delay_seconds=0, target_chat_id=chat_id,
+                                         on_complete_agent="boss", on_complete_prompt="{{output}}")
+            sid = str(uuid.uuid4())
+        t, _q = _drive(monkeypatch, _Starting(hold=False), task, f"run-hold-{tag}", sid)
+        try:
+            await asyncio.wait_for(starting.wait(), 10)
+            assert seen["person"] is None and input_queue.get(chat_id).claimed
+            go.set()
+            await asyncio.wait_for(t, 10)
+            assert seen["held while the turn runs"] is False
+            assert not input_queue.get(chat_id).claimed
+        finally:
+            go.set()
+            await _settle(chat_id)
+            input_queue._registry.pop(chat_id, None)
+
+    @pytest.mark.asyncio
+    async def test_a_round_a_planned_stop_leaves_after_its_gate_frees_its_chat(
+            self, temp_db, monkeypatch, results):
+        """A fresh round meets a planned stop right after its gate took the
+        chat: it opens nothing and is left for the reopen, and its end frees
+        the chat, so a person's send takes it."""
+        from core.events import input_queue
+        chat_id = _lane_chat()
+        real, stop = lanes.settle_and_hold, {"on": False}
+
+        async def _then_a_stop(*a, **kw):
+            held = await real(*a, **kw)
+            stop["on"] = True
+            return held
+        monkeypatch.setattr(lanes, "settle_and_hold", _then_a_stop)
+        monkeypatch.setattr(drain, "holding", lambda: stop["on"])
+        db_tasks.create_dynamic_task("t-hold-stop", "agent-x", "first round", "start", "cli",
+                                     "one_time", None, None, 0, 600, None, scope="agent",
+                                     notification_mode="none", target_chat_id=chat_id,
+                                     on_complete_agent="boss", on_complete_prompt="{{output}}")
+        shared._dynamic_task_ids.add("t-hold-stop")
+        task = shared.TaskDefinition(id="t-hold-stop", name="first round", agent="agent-x",
+                                     prompt="start", scope="agent", notification_mode="none",
+                                     delay_seconds=0, target_chat_id=chat_id,
+                                     on_complete_agent="boss", on_complete_prompt="{{output}}")
+        t, _q = _drive(monkeypatch, _ResumingLayer(hold=False), task, "run-hold-stop", str(uuid.uuid4()))
+        try:
+            await asyncio.wait_for(t, 10)
+            assert stop["on"] and task_store.get_run("run-hold-stop")["status"] == run_status.PENDING
+            assert not input_queue.get(chat_id).claimed
+            assert input_queue.get(chat_id).try_claim("user-1") is not None
+        finally:
+            await _settle(chat_id)
+            input_queue._registry.pop(chat_id, None)

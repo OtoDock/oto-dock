@@ -33,6 +33,7 @@ generic webhook).
 """
 
 import asyncio
+import functools
 import hashlib
 import logging
 import re
@@ -44,12 +45,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from api.events import webhook_body
-from auth import roles
-from auth.providers import UserContext, get_current_user, require_auth
+from auth import automations
+from auth.providers import UserContext, get_current_user, require_auth, work_cap
 from core.session import visibility as _vis
 from core.session.visibility import nouser_read_targets
 from services.infra import api_key_manager
-from services.scheduler import trigger_manager
+from services.scheduler import shared, trigger_manager
 from storage import database as task_store
 from storage.automation import notification_store, trigger_store
 from storage.identity import api_key_store
@@ -249,35 +250,19 @@ async def _verify_fire_key(request: Request, kind: str, owner: str, slug: str) -
 # =====================================================================
 
 
-def _can_manage_trigger(trigger: dict, user: UserContext) -> bool:
-    """Return True if the user can mutate (edit/pause/resume/delete) this trigger.
+def _may_act(trigger: dict, user: UserContext, act: str) -> bool:
+    """Whether ``user`` may do ``act`` to the trigger, by the one rule
+    (``auth/automations``): what the flags say and the routes ask."""
+    return automations.may(user, automations.TRIGGER,
+                           automations.row_of(automations.TRIGGER, trigger), act)
 
-    3-tier model:
-      - Agent-scoped: manager (any) or editor (own only).
-      - User-scoped: creator only (or admin).
 
-    Only the master key bypasses (``is_service``). A session JWT is
-    api-key-shaped but carries a real (or no-user) identity: any session
-    reaches ONLY its own agent's triggers (writes never cross agents, as at
-    create), a user-backed one then resolves the 3-tier model like a cookie
-    caller, and a no-user one may manage the agent-scope triggers.
-    """
-    if user.is_session and trigger.get("agent") != user.agent:
-        return False
-    if user.is_admin or user.is_service:
-        return True
-    if user.is_no_user_session:
-        return trigger.get("scope") == _vis.SCOPE_AGENT
-    scope = trigger.get("scope")
-    if scope == _vis.SCOPE_AGENT:
-        if user.can_manage_agent(trigger["agent"]):
-            return True  # owner: any
-        if user.can_edit_agent(trigger["agent"]) and trigger.get("created_by") == user.sub:
-            return True  # editor: only own
-        return False
-    if scope == _vis.SCOPE_USER:
-        return trigger.get("created_by") == user.sub
-    return False
+def _check_trigger_act(trigger: dict, user: UserContext, act: str) -> None:
+    """403 unless ``user`` may do ``act`` to the trigger (``_may_act``)."""
+    said = automations.refusal(user, automations.TRIGGER,
+                               automations.row_of(automations.TRIGGER, trigger), act)
+    if said:
+        raise HTTPException(403, said)
 
 
 def _can_view_trigger(trigger: dict, user: UserContext) -> bool:
@@ -285,10 +270,10 @@ def _can_view_trigger(trigger: dict, user: UserContext) -> bool:
 
     Keyed on ``is_service``, not ``is_api_key`` — a session JWT must stay
     inside its identity's reach (keying on ``is_api_key`` let any agent
-    session read AND test-fire any trigger by id). A NO-USER session
-    additionally sees the AGENT-SCOPE triggers of its delegation targets —
-    but test-fire takes the edit authority and pins every session to its
-    own agent (firing makes the target's agent RUN; the edge is read-only)."""
+    session read any trigger by id). A NO-USER session additionally sees
+    the AGENT-SCOPE triggers of its delegation targets, read only: every
+    act on a trigger asks ``_check_trigger_act``, which keeps a session on
+    its own agent."""
     if user.is_admin or user.is_service:
         return True
     if not user.can_access_agent(trigger["agent"]):
@@ -302,59 +287,6 @@ def _can_view_trigger(trigger: dict, user: UserContext) -> bool:
     if scope == _vis.SCOPE_USER:
         return trigger.get("created_by") == user.sub
     return False
-
-
-def _check_trigger_mutation_authority(trigger: dict, user: UserContext) -> None:
-    """Enforce mutation rights for api-key callers using the AUTHENTICATED
-    identity (never a client header).
-
-      - master key: full service-to-service access.
-      - any session: its OWN agent's triggers only (writes never cross
-        agents, as at create).
-      - no-user session (phone/agent service): DENIED on user-scoped triggers
-        (no identity); may manage agent-scope triggers on its agent.
-      - real-user-backed session token: user-scope → only the creator;
-        agent-scope → admin/manager any, editor only own.
-    """
-    if user.is_session and trigger.get("agent") != user.agent:
-        raise HTTPException(
-            403,
-            "This session can only manage its own agent's triggers "
-            "(to change another agent, delegate to it).",
-        )
-    acting = user.acting_sub
-    if acting is None:
-        if user.is_service:
-            return  # master key: full s2s
-        # No-user session: agent-scope management on ITS OWN agent only.
-        if trigger.get("scope") == _vis.SCOPE_USER:
-            raise HTTPException(
-                403,
-                "This session has no user identity and cannot manage "
-                "user-scoped triggers.",
-            )
-        return
-    scope = trigger.get("scope")
-    if scope == _vis.SCOPE_USER:
-        if trigger.get("created_by") != acting:
-            raise HTTPException(
-                403, "Cannot manage another user's trigger",
-            )
-    elif scope == _vis.SCOPE_AGENT:
-        # The principal's role: a session's cap included.
-        role = user.effective_role(trigger["agent"])
-        if roles.is_admin(role):
-            return  # platform admin: any
-        if roles.may_mutate_shared(role, own=trigger.get("created_by") == acting):
-            return  # owner: any; editor: only own
-        raise HTTPException(
-            403,
-            f"User lacks manager role on agent '{trigger['agent']}' "
-            f"(or editor on a trigger they created)",
-        )
-    else:
-        # A scope the vocabulary does not know never falls through to allow.
-        raise HTTPException(403, f"Unknown trigger scope {scope!r}")
 
 
 def _enforce_create_permission(
@@ -378,8 +310,8 @@ def _enforce_create_permission(
     if scope not in _avail:
         raise HTTPException(
             400,
-            f"This agent does not support {scope!r}-scoped triggers "
-            f"(mode offers: {', '.join(_avail)})",
+            f"This agent does not take {scope!r} triggers. "
+            f"Its scopes are {', '.join(_avail)}.",
         )
     # Writes never cross agents: an agent session (user-backed or not) creates
     # triggers only on ITS OWN agent — changing another agent goes through
@@ -387,8 +319,8 @@ def _enforce_create_permission(
     if user.is_session and agent != user.agent:
         raise HTTPException(
             403,
-            "Agent sessions can create triggers only on their own agent "
-            "(to change another agent, delegate to it).",
+            "An agent's session creates triggers only on its own agent. "
+            "To change another agent, delegate to it.",
         )
     acting = user.acting_sub
     if scope == _vis.SCOPE_AGENT:
@@ -411,8 +343,8 @@ def _enforce_create_permission(
                 )
             raise HTTPException(
                 400,
-                "User-scoped triggers cannot be created with the master API key; "
-                "they must be created from a user session.",
+                "The master API key cannot create a person's own triggers. "
+                "Create them from that person's session.",
             )
         # Real user — must have agent access.
         if not user.can_access_agent(agent):
@@ -451,7 +383,7 @@ class CreateTriggerRequest(BaseModel):
     # event. event_filter is an equality dict (see event_normalizer).
     subscription_id: str | None = None
     event_filter: dict | None = None
-    # The app action (APPS.md "Handlers"): the app by slug in the trigger's
+    # The app action: the app by slug in the trigger's
     # scope (never an id from the client) and one of its on_trigger names.
     app_slug: str | None = None
     handler: str | None = None
@@ -482,7 +414,7 @@ _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,128}$")
 
 def _event_id(request: Request) -> str:
     """``X-OtoDock-Event-Id``: the caller's idempotency key for an app
-    trigger's delivery (APPS.md "Handlers"); task and notify actions ignore
+    trigger's delivery; task and notify actions ignore
     it in this version."""
     raw = (request.headers.get("x-otodock-event-id") or "").strip()
     if not raw:
@@ -615,11 +547,14 @@ async def create_trigger_endpoint(
     created_by = _enforce_create_permission(
         scope=req.scope, agent=req.agent, user=u,
     )
+    _no_app_trigger(u, bool(req.app_slug or req.handler))
     notify = req.notify or NotifyConfig()
     from api.tasks.tasks import task_audience
     audience = await task_audience(u, notify.audience)
     app_id = (_resolve_app_target(req.agent, req.scope, created_by, req.app_slug)
               if req.app_slug else None)
+    await _lower_linked_cap({"task_id": req.task_id, "scope": req.scope, "agent": req.agent,
+                             "created_by": created_by}, u)
     try:
         row = trigger_manager.register_trigger(
             name=req.name,
@@ -671,9 +606,9 @@ async def create_trigger_endpoint(
         ]
         if siblings:
             response["warnings"] = [
-                f"Another trigger ('{s['slug']}') on this subscription has an "
-                f"identical event_filter — both will fire on every matching event. "
-                f"Consider deleting one if this wasn't intended."
+                f"The trigger {s['slug']} on this subscription has the same filter, "
+                "so both fire on every matching event. "
+                "Delete one if that is not what you want."
                 for s in siblings
             ]
     return response
@@ -754,12 +689,10 @@ async def _edit_impl(
     row = await run_db(trigger_store.get_trigger, trigger_id)
     if not row:
         raise HTTPException(404, "Trigger not found")
-    if not _can_manage_trigger(row, user):
-        raise HTTPException(403, "Forbidden")
-    if user.is_api_key:
-        _check_trigger_mutation_authority(row, user)
+    _check_trigger_act(row, user, automations.USE)
 
     fields = req.model_dump(exclude_unset=True)
+    _no_app_trigger(user, bool(row.get("app_id") or fields.get("app_slug") or fields.get("handler")))
     if "notify_audience" in fields:
         # No null state, as on a task: omit the field to leave it.
         from api.tasks.tasks import checked_audience
@@ -773,6 +706,7 @@ async def _edit_impl(
             fields["handler"] = None
     if not fields:
         raise HTTPException(400, "At least one editable field must be provided")
+    await _lower_linked_cap({**row, "task_id": fields.get("task_id", row.get("task_id"))}, user)
     try:
         ok, err = trigger_manager.update_trigger(
             trigger_id, fields, caller_is_admin=bool(user.is_admin or user.is_service))
@@ -783,6 +717,35 @@ async def _edit_impl(
     if not ok:
         raise HTTPException(404, "Trigger not found")
     return {"status": "updated", "trigger_id": trigger_id}
+
+
+async def _lower_linked_cap(row: dict, u: UserContext) -> None:
+    """A trigger a capped session makes, changes or resumes runs its task at
+    most at that session's role (``work_cap``), from before the change lands:
+    a task the trigger may link (its scope, agent and creator) is lowered
+    first, never one the change is then refused for."""
+    cap = work_cap(u, row.get("agent") or "")
+    if not (cap and row.get("task_id")):
+        return
+    try:
+        await run_db(functools.partial(
+            trigger_manager._validate_task_linkage, task_id=row["task_id"], trigger_scope=row.get("scope") or "",
+            trigger_owner=row.get("created_by") or "", trigger_agent=row.get("agent") or ""))
+    except trigger_manager.TriggerValidationError:
+        return
+    await run_db(task_store.lower_task_role_cap, row["task_id"], cap)
+
+
+#: A trigger aimed at an app's handler runs as the app's identity.
+APP_TRIGGER_REFUSAL = ("Triggers that run an app cannot be set up or fired from this session. "
+                       "Do it in the dashboard.")
+
+
+def _no_app_trigger(u: UserContext, aimed: bool) -> None:
+    """A session built below its person's role makes, changes, resumes or
+    fires no trigger aimed at an app's handler."""
+    if aimed and u.role_cap:
+        raise HTTPException(403, APP_TRIGGER_REFUSAL)
 
 
 @router.patch("/v1/triggers/{trigger_id}")
@@ -814,10 +777,7 @@ async def delete_trigger_endpoint(
     row = await run_db(trigger_store.get_trigger, trigger_id)
     if not row:
         raise HTTPException(404, "Trigger not found")
-    if not _can_manage_trigger(row, u):
-        raise HTTPException(403, "Forbidden")
-    if u.is_api_key:
-        _check_trigger_mutation_authority(row, u)
+    _check_trigger_act(row, u, automations.STOP)
     ok, err = trigger_manager.delete_trigger(trigger_id)
     if err:
         raise HTTPException(403, err)
@@ -835,10 +795,7 @@ async def pause_trigger_endpoint(
     row = await run_db(trigger_store.get_trigger, trigger_id)
     if not row:
         raise HTTPException(404, "Trigger not found")
-    if not _can_manage_trigger(row, u):
-        raise HTTPException(403, "Forbidden")
-    if u.is_api_key:
-        _check_trigger_mutation_authority(row, u)
+    _check_trigger_act(row, u, automations.STOP)
     ok, err = trigger_manager.pause_trigger(trigger_id)
     if err:
         raise HTTPException(403, err)
@@ -856,10 +813,9 @@ async def resume_trigger_endpoint(
     row = await run_db(trigger_store.get_trigger, trigger_id)
     if not row:
         raise HTTPException(404, "Trigger not found")
-    if not _can_manage_trigger(row, u):
-        raise HTTPException(403, "Forbidden")
-    if u.is_api_key:
-        _check_trigger_mutation_authority(row, u)
+    _check_trigger_act(row, u, automations.RESUME)
+    _no_app_trigger(u, bool(row.get("app_id")))
+    await _lower_linked_cap(row, u)
     ok, err = trigger_manager.resume_trigger(trigger_id)
     if err:
         raise HTTPException(403, err)
@@ -883,30 +839,21 @@ async def fire_test_endpoint(
     row = await run_db(trigger_store.get_trigger, trigger_id)
     if not row:
         raise HTTPException(404, "Trigger not found")
-    if not _can_view_trigger(row, u):
-        raise HTTPException(403, "Forbidden")
-    # Edge visibility is READ-ONLY — firing makes the target's agent
-    # run (rule 2: writes never cross agents), so a session may fire only
-    # its own agent's triggers no matter what it can see.
-    if u.is_session and row.get("agent") != u.agent:
-        raise HTTPException(
-            403,
-            "Cross-agent visibility is read-only — this session cannot fire "
-            "another agent's triggers (delegate to that agent instead).",
-        )
-    # A fire runs the linked task as the agent and sends the notify with the
-    # caller's body in its placeholders: the authority an edit needs, as
-    # running a task by id does.
-    if not _can_manage_trigger(row, u):
-        raise HTTPException(403, "Firing a trigger needs the right to edit it")
-    if u.is_api_key:
-        _check_trigger_mutation_authority(row, u)
+    # A fire runs the linked task as the agent, or as its person, and sends
+    # the notify with the caller's body in its placeholders: an edit's
+    # authority. A delegation edge shows a trigger and never fires it.
+    _check_trigger_act(row, u, automations.USE)
     if not row.get("enabled"):
         raise HTTPException(400, "Trigger is paused")
+    _no_app_trigger(u, bool(row.get("app_id")))
     body = await _json_object(request)
-    return await trigger_manager.fire_trigger(
-        row, body, trigger_source=f"test:{u.sub[:8]}",
-    )
+    # A vendor trigger's sample reaches it as a delivery would: normalized.
+    from services.webhooks import webhook_dispatcher
+    event = await webhook_dispatcher.sample_event(row, body)
+    # Its task runs at most at the session's role for this run alone.
+    with shared.started_at_most(work_cap(u, row.get("agent") or "")):
+        return await trigger_manager.fire_trigger(row, body, trigger_source=f"test:{u.sub[:8]}",
+                                                  vendor_event=event)
 
 
 # =====================================================================
@@ -1008,16 +955,11 @@ def _decorate_for_user(row: dict, user: UserContext, maps: dict | None = None) -
         maps = _decoration_maps([row])
     out = dict(row)
     out["transferred_from_name"] = maps["moved"].get(row.get("transferred_from") or "", "")
-    can_manage = _can_manage_trigger(row, user)
     is_enabled = bool(row.get("enabled", True))
-
-    out["can_edit"] = can_manage
-    out["can_delete"] = can_manage
-    out["can_pause"] = can_manage and is_enabled
-    out["can_resume"] = can_manage and not is_enabled
-    # Fire takes the edit authority (a session only on its own agent, which
-    # ``_can_manage_trigger`` already pins), so the flag must not lie.
-    out["can_fire"] = can_manage and _can_view_trigger(row, user)
+    out["can_edit"] = out["can_fire"] = _may_act(row, user, automations.USE)
+    out["can_delete"] = _may_act(row, user, automations.STOP)
+    out["can_pause"] = out["can_delete"] and is_enabled
+    out["can_resume"] = _may_act(row, user, automations.RESUME) and not is_enabled
 
     out["webhook_path"] = trigger_webhook_path(row, maps["usernames"])
     if row.get("scope") == _vis.SCOPE_USER:
@@ -1026,7 +968,7 @@ def _decorate_for_user(row: dict, user: UserContext, maps: dict | None = None) -
     # Linked task: its name and what it runs on (a trigger has no model of
     # its own; the linked task's pins or its agent's default decide).
     out.update(_linked_task_fields(row, maps["tasks"]))
-    # The app target in words (APPS.md "Handlers").
+    # The app target in words.
     if row.get("app_id"):
         app_row = maps["apps"].get(row["app_id"])
         out["app_slug"] = (app_row or {}).get("slug")

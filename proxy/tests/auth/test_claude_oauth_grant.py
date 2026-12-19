@@ -33,7 +33,7 @@ class TestGrantRefusal:
         assert reason
         assert "Console" in reason
         assert "user:profile" in reason and "api_individual" in reason
-        assert "Not logged in" in reason
+        assert "Claude Code cannot sign in with it" in reason
         assert "API key" in reason
 
     def test_subscription_grant_passes(self):

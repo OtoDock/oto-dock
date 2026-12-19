@@ -204,11 +204,11 @@ class LlmStreamingMixin:
             # utterance AND every continuation/queued-speech re-dispatch
             # (`continue` sites below). UI transports hook here so their
             # dispatch frames fire per REAL turn, not once per outer call
-            # (live-hit 2026-08-12 04:07: a queued re-dispatch sent no
-            # final/thinking frames — the dashboard composer kept showing
-            # the utterance for the whole think phase and the presence halo
-            # froze on the previous phase). Opening/injected prompts are
-            # internal text, never a user caption.
+            # (a queued re-dispatch sent no final/thinking frames — the
+            # dashboard composer kept showing the utterance for the whole
+            # think phase and the presence halo froze on the previous
+            # phase). Opening/injected prompts are internal text, never a
+            # user caption.
             if not is_opening:
                 self._on_turn_dispatch(transcript)
 
@@ -295,7 +295,7 @@ class LlmStreamingMixin:
                 # Check for [CALL_COMPLETE] in pre-collected response: the
                 # caller hears what precedes the marker and NOTHING after it
                 # (a report the model appends behind the marker stays in the
-                # transcript — live-hit 2026-09-07).
+                # transcript).
                 _m = _CALL_COMPLETE_RE.search(tts_text)
                 if _m:
                     transcript_text = _CALL_COMPLETE_RE.sub("", tts_text).strip()
@@ -567,13 +567,13 @@ class LlmStreamingMixin:
                                     try:
                                         await self.state._tts_task
                                     except asyncio.CancelledError:
-                                        # Scoped absorb (audit blocker): only a
-                                        # playback cancel from our own commit
-                                        # path (_cancel_tts sets the flag BEFORE
-                                        # cancelling) may be absorbed — a
-                                        # cancellation of THIS task (teardown)
-                                        # must propagate or _cleanup deadlocks
-                                        # awaiting an uncancellable task.
+                                        # Scoped absorb: only a playback cancel
+                                        # from our own commit path (_cancel_tts
+                                        # sets the flag BEFORE cancelling) may
+                                        # be absorbed — a cancellation of THIS
+                                        # task (teardown) must propagate or
+                                        # _cleanup deadlocks awaiting an
+                                        # uncancellable task.
                                         cur = asyncio.current_task()
                                         if cur is not None and cur.cancelling():
                                             raise
@@ -1141,7 +1141,7 @@ class LlmStreamingMixin:
                     # rules live in the SYSTEM prompt (phone context / duplex
                     # chat context). The old inline [VOICE: …] wrapper rode the
                     # utterance frame into the chat DB and showed inside the
-                    # user's own bubble (operator screenshot 2026-08-11).
+                    # user's own bubble.
                     next_prompt = next_transcript
 
                     # Reset pre-tool text state for this parallel LLM run

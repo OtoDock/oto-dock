@@ -11,15 +11,13 @@ import pytest
 
 import startup
 import startup_shutdown
+from services.scheduler import run_end
 from storage import pg as pg_pool
 
 
 @pytest.fixture(autouse=True)
 def _no_failsafe(monkeypatch):
     monkeypatch.setattr(startup_shutdown, "_ARM_EXIT_FAILSAFE", False)
-    startup._bg_tasks.clear()
-    yield
-    startup._bg_tasks.clear()
 
 
 def test_persists_drained_and_watchdog_stopped_before_pool_close(monkeypatch):
@@ -39,7 +37,7 @@ def test_persists_drained_and_watchdog_stopped_before_pool_close(monkeypatch):
 
     monkeypatch.setattr(startup_shutdown, "_flush_active_pumps", _fake_flush)
     monkeypatch.setattr(startup.task_store, "list_orphaned_runs", lambda: [])
-    monkeypatch.setattr(startup.task_store, "mark_orphaned_runs_failed",
+    monkeypatch.setattr(run_end, "end_many",
                         lambda exclude_ids=None: 0)
     monkeypatch.setattr(startup.task_store, "mark_orphaned_meetings_failed", lambda: 0)
     monkeypatch.setattr(startup.scheduler, "stop", lambda: order.append("scheduler"))
@@ -72,7 +70,7 @@ def test_slow_drain_is_bounded_and_never_blocks_close(monkeypatch, caplog):
 
     monkeypatch.setattr(startup_shutdown, "_flush_active_pumps", _fake_flush)
     monkeypatch.setattr(startup.task_store, "list_orphaned_runs", lambda: [])
-    monkeypatch.setattr(startup.task_store, "mark_orphaned_runs_failed",
+    monkeypatch.setattr(run_end, "end_many",
                         lambda exclude_ids=None: 0)
     monkeypatch.setattr(startup.task_store, "mark_orphaned_meetings_failed", lambda: 0)
     monkeypatch.setattr(startup.scheduler, "stop", lambda: None)

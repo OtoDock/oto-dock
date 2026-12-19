@@ -1,7 +1,9 @@
-"""A session's tool processes, read from inside a container, and the one call the rig
-makes to start a tool: the memory tool every agent has, which needs no account."""
+"""A session's tool processes, read from inside a container, the one call the rig
+makes to start a tool (the memory tool every agent has, which needs no account), and
+a tool turned on for the agent for one row."""
 from __future__ import annotations
 
+import contextlib
 import subprocess
 
 # Where a paired machine keeps its satellite and its tools, under the account's home.
@@ -70,3 +72,17 @@ def programs_of(lines: list[str], tool: str) -> list[str]:
 
 def stand_ins_of(lines: list[str]) -> list[str]:
     return [line for line in lines if STAND_IN in line]
+
+
+@contextlib.contextmanager
+def tool_on(ctx, name: str):
+    """The agent with one more tool for the block, its tools put back after it,
+    as an admin turns one on in the agent's settings."""
+    owner = ctx.owner
+    enabled = [m["name"] for m in owner.ok("GET", f"/v1/agents/{ctx.agent}/mcps")["mcps"]
+               if m.get("enabled") and m.get("category") != "skill"]
+    owner.ok("PUT", f"/v1/agents/{ctx.agent}/mcps", {"mcps": sorted({*enabled, name})})
+    try:
+        yield
+    finally:
+        owner.ok("PUT", f"/v1/agents/{ctx.agent}/mcps", {"mcps": enabled})

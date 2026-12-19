@@ -15,6 +15,10 @@ reports ``fixed``, so the line gets taken out. ``changes_with`` names the planne
 change that will change the expectation. ``Inconclusive`` is raised when the
 platform did its part and a real model did not do what it was asked: reported apart
 from a failure.
+
+A claim counts with the scripted model alone. ``scripted_only`` keeps a claim out of the
+live layer: one that hands a model the scripted marker, or reads the scripted model
+server's log, proves nothing with a real model.
 """
 from __future__ import annotations
 
@@ -55,6 +59,7 @@ class Scenario:
     needs_rig: bool = False
     retries: int = 0
     machine: bool = False
+    scripted_only: bool = False
 
 
 @dataclass
@@ -77,13 +82,18 @@ REGISTRY = Registry()
 
 def scenario(name: str, *, layer: str = "scripted", needs: tuple[str, ...] = (), known: str = "",
              known_match: str = "", changes_with: str = "", about: str = "", needs_rig: bool = False,
-             retries: int = 0, machine: bool = False):
+             retries: int = 0, machine: bool = False, scripted_only: bool = False):
     """Register the function as a scenario. ``needs_rig``: it installs or
     restarts something on this host, so it runs only where the rig's marker is.
-    ``machine``: it runs on the paired machine, which the runner finds online first."""
+    ``machine``: it runs on the paired machine, which the runner finds online first.
+    ``scripted_only``: a claim the live layer leaves out."""
+    if scripted_only and layer != "claims":
+        raise ValueError(f"{name}: only a claim runs in the scripted layer alone")
+
     def wrap(func: Callable) -> Callable:
         REGISTRY.add(Scenario(name, func, layer, needs, known, known_match, changes_with,
-                              about or (func.__doc__ or "").strip().split("\n")[0], needs_rig, retries, machine))
+                              about or (func.__doc__ or "").strip().split("\n")[0], needs_rig, retries, machine,
+                              scripted_only))
         return func
     return wrap
 

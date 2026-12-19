@@ -3,7 +3,16 @@
   "chat_id": "c-ws",
   "delegate_agent": "char-peer",
   "output_text": "the worker's answer",
+  "record": {
+   "by": "",
+   "person": "user-viewer",
+   "prompt": "[status=completed task=t-ws name=the-worker chat= agent=char-peer]\nthe worker's answer",
+   "role": "editor",
+   "run_id": "run-t-ws-1",
+   "since": "<stamp>"
+  },
   "result_prompt": "[status=completed task=t-ws name=the-worker chat= agent=char-peer]\nthe worker's answer",
+  "run_id": "run-t-ws-1",
   "session_id": "s-ws",
   "status": "completed",
   "task_id": "t-ws",
@@ -11,10 +20,38 @@
   "type": "task_result_prompt"
  },
  "pending": [],
- "rows": [],
+ "rows": [
+  {
+   "content": "",
+   "event_data": {
+    "agent": "char-peer",
+    "output_text": "the worker's answer",
+    "run_id": "run-t-ws-1",
+    "status": "completed",
+    "task_id": "t-ws",
+    "task_name": "the-worker"
+   },
+   "event_type": "delegate_result",
+   "role": "event"
+  }
+ ],
  "seen": {
   "admission": [],
-  "frames": [],
+  "frames": [
+   [
+    "c-ws",
+    {
+     "agent": "char-peer",
+     "chat_id": "c-ws",
+     "output_text": "the worker's answer",
+     "run_id": "run-t-ws-1",
+     "status": "completed",
+     "task_id": "t-ws",
+     "task_name": "the-worker",
+     "type": "delegate_result"
+    }
+   ]
+  ],
   "layer": [],
   "layers_asked": [],
   "released": [],

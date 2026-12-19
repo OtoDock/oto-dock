@@ -1,6 +1,6 @@
 """The tool-limits routes: the manager gate, the three columns, the
 validation, a change of one column leaving the rest, the outside column
-read here and written elsewhere, a session token that may only tighten,
+read here and written elsewhere, an agent's card that may only tighten,
 and the listing a Read only limit schedules."""
 
 from __future__ import annotations
@@ -12,7 +12,13 @@ from fastapi.testclient import TestClient
 
 import config
 from services.mcp import mcp_manifest_store, mcp_permissions
-from services.mcp.mcp_manifest_types import CredentialConfig, McpManifest, ServerConfig
+from services.mcp.mcp_manifest_types import (
+    CredentialConfig,
+    McpManifest,
+    PermissionRule,
+    PermissionsBlock,
+    ServerConfig,
+)
 from storage import database as task_store
 from storage.agents import agent_store, outside_store
 from tests.conftest import live_session_token
@@ -123,23 +129,31 @@ def test_the_limits_are_validated(client):
     assert outside_store.get_tool_picks(AGENT, governs="runs") == {}
 
 
-def test_a_session_token_only_tightens(client):
+def test_an_agents_card_asks_only_for_a_tighter_limit(client):
+    """The tighter-only rule an agent's card is drawn under
+    (``tool_limits.check_tightens``); a session's token never writes the route."""
+    from fastapi import HTTPException
+
+    from api.agents.tool_limits import ToolLimitsRequest, check_tightens
     token = live_session_token("sess-limits-1", AGENT, MANAGER)
-    session = {"Authorization": f"Bearer {token}"}
-    # Adding a limit where none exists: allowed.
-    r = _put(client, {"tools": [{"mcp": "crm", "chats": {"access": "custom", "functions": ["find", "update"]}}]}, session)
-    assert r.status_code == 200, r.text
-    # Narrowing the list: allowed.
-    r = _put(client, {"tools": [{"mcp": "crm", "chats": {"access": "custom", "functions": ["find"]}}]}, session)
-    assert r.status_code == 200
+    r = _put(client, {"tools": [{"mcp": "crm", "chats": {"access": "read_only"}}]},
+             {"Authorization": f"Bearer {token}"})
+    assert r.status_code == 403 and "needs a person" in r.json()["detail"]
+    # Adding a limit where none exists, and narrowing a list: allowed.
+    check_tightens(AGENT, ToolLimitsRequest(tools=[{"mcp": "crm", "chats": {"access": "custom",
+                                                                           "functions": ["find", "update"]}}]))
+    assert _put(client, {"tools": [{"mcp": "crm", "chats": {"access": "custom",
+                                                             "functions": ["find"]}}]}).status_code == 200
+    check_tightens(AGENT, ToolLimitsRequest(tools=[{"mcp": "crm", "chats": {"access": "custom",
+                                                                           "functions": ["find"]}}]))
     # Widening, changing the kind, or removing: refused with the sentence.
     for body in ({"tools": [{"mcp": "crm", "chats": {"access": "custom", "functions": ["find", "bare"]}}]},
                  {"tools": [{"mcp": "crm", "chats": {"access": "read_only"}}]},
                  {"remove": [{"mcp": "crm", "governs": "chats"}]}):
-        r = _put(client, body, session)
-        assert r.status_code == 403, body
-        assert r.json()["detail"] == "Only a manager, from Agent Settings, can widen what the agent may use."
-    assert outside_store.get_tool_picks(AGENT, governs="chats")["crm"]["functions"] == ["find"]
+        with pytest.raises(HTTPException) as e:
+            check_tightens(AGENT, ToolLimitsRequest(**body))
+        assert e.value.status_code == 403, body
+        assert e.value.detail == "Only a manager, from Agent Settings, can widen what the agent may use."
     # A manager at the dashboard may.
     assert _put(client, {"remove": [{"mcp": "crm", "governs": "chats"}]}).status_code == 200
     assert outside_store.get_tool_picks(AGENT, governs="chats") == {}
@@ -152,3 +166,13 @@ def test_the_outside_route_still_writes_its_own_column(client):
     page = client.get(f"/v1/agents/{AGENT}/tool-limits", headers=MANAGER_H()).json()
     assert page["tools"][0]["outside"] == {"access": "read_only", "functions": [], "changed": False}
     assert page["tools"][0]["runs"] is None
+
+
+def test_the_page_marks_no_function_its_manifest_rule_holds(client):
+    """A function labelled as one that only reads, under a rule above
+    ``open``: Read only does not give it, and the page does not mark it."""
+    mcp_manifest_store._manifests["crm"].permissions = PermissionsBlock(
+        default_tier="standard", rules=[PermissionRule(tool="find", tier="sensitive")])
+    tools = client.get(f"/v1/agents/{AGENT}/tool-limits", headers=MANAGER_H()).json()["tools"]
+    marks = {f["name"]: f["reads_only"] for f in tools[0]["known_functions"]}
+    assert marks["find"] is False

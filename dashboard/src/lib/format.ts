@@ -18,6 +18,22 @@ export function formatRelativeTime(iso: string): string {
   return new Date(iso).toLocaleDateString()
 }
 
+/** Whose a task is, as every task page says it: "Agent" for the agent's
+ * own, else its person's name, and "Personal" when the name is not known
+ * (an account that is gone). */
+export function taskOwnerLabel(scope: string, personName?: string | null): string {
+  return scope === 'agent' ? 'Agent' : personName || 'Personal'
+}
+
+/** The most names a sentence lists; past it the rest are counted. */
+const NAMED = 3
+
+/** Names in a sentence: "A", "A and B", "A, B and C", "A, B, C and 2 more". */
+export function listNames(names: string[]): string {
+  if (names.length > NAMED) return `${names.slice(0, NAMED).join(', ')} and ${names.length - NAMED} more`
+  return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
 /** An expiry in words: "expires in 12 days", "expires within a day", "expired";
  *  '' for no expiry. Days round up, so a link made an hour ago for 30 days
  *  still says 30. */

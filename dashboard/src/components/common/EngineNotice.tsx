@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import { ENGINE_CONNECT_REASONS } from '../../lib/engines/notice'
 import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT } from '../ui/classes'
+import { userSettingsPath } from '../settings/sections'
 
 /** One sentence where an AI engine is needed (the proxy's refusal, or its
  *  chip on a task), with the way to connect one when that cures it. */
@@ -19,7 +20,7 @@ export default function EngineNotice({ message, reason, className = '' }: {
       <span className="min-w-0">{message}</span>
       {connect && (
         <Link
-          to="/user-settings?tab=ai-engines"
+          to={userSettingsPath('ai-engines')}
           className={`${BUTTON_BASE} ${BUTTON_VARIANT.primary} ${BUTTON_SIZE.xs} shrink-0`}
         >
           Connect an AI engine

@@ -390,6 +390,72 @@ def test_upload_cap_reads_config_live_and_413_leaves_no_partial(
     assert _no_partials(agents_dir) == []
 
 
+def test_a_one_request_upload_stops_at_its_bound(app_with_router, monkeypatch):
+    """Under a larger file limit, one request carries its own bound and no
+    more: a bigger file is refused with the way it travels, in pieces, and
+    lands nowhere; a file of the bound lands."""
+    import config
+    app, agents_dir = app_with_router
+    client = TestClient(app)
+    monkeypatch.setattr(config, "MAX_UPLOAD_SIZE_BYTES", 2048 * 1024 * 1024)
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024 * 1024)
+    resp = client.post(
+        "/v1/upload",
+        files={"file": ("big.bin", BytesIO(b"x" * (1024 * 1024 + 1)), "application/octet-stream")},
+        data={"agent": "test-agent"},
+    )
+    assert resp.status_code == 413
+    assert resp.json()["detail"] == PIECES
+    assert not (agents_dir / "test-agent" / "users/alice/workspace/uploads/files/big.bin").exists()
+    assert _no_partials(agents_dir) == []
+    # Declared 10 KiB over the bound: the route's own length check.
+    resp = client.post(
+        "/v1/upload",
+        files={"file": ("big.bin", BytesIO(b"x" * (1024 * 1024 + 10 * 1024)), "application/octet-stream")},
+        data={"agent": "test-agent"},
+    )
+    assert (resp.status_code, resp.json()["detail"]) == (413, PIECES)
+    resp = client.post(
+        "/v1/upload",
+        files={"file": ("edge.bin", BytesIO(b"x" * (1024 * 1024)), "application/octet-stream")},
+        data={"agent": "test-agent"},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+PIECES = ("One request carries at most 1 MB. "
+          "Send this file in pieces: POST /v1/upload/chunked/init, then each piece.")
+
+
+def test_an_upload_over_its_bound_reads_one_sentence_behind_the_middleware(app_with_router, monkeypatch):
+    """Declared or streamed, a one-request upload over its bound reads the
+    route's sentence from the middleware too, and its connection closes. An
+    install whose file limit is the bound keeps the file limit's sentence."""
+    import config
+    import middleware
+    from auth.providers import create_session_jwt
+    app, _ = app_with_router
+    middleware.register_middlewares(app)
+    client = TestClient(app)
+    monkeypatch.setattr(config, "MAX_UPLOAD_SIZE_BYTES", 2048 * 1024 * 1024)
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024 * 1024)
+    headers = {"Cookie": f"session={create_session_jwt('user-test-sub', 'alice@test.com', 'Alice', 'creator')}",
+               "Content-Type": "multipart/form-data; boundary=x"}
+    body = b"x" * (2 * 1024 * 1024)
+    declared = client.post("/v1/upload", content=body, headers=headers)
+    streamed = client.post("/v1/upload", content=(body[i:i + 65536] for i in range(0, len(body), 65536)),
+                           headers=headers)
+    for resp in (declared, streamed):
+        assert (resp.status_code, resp.json()["detail"]) == (413, PIECES)
+        assert resp.headers["connection"] == "close"
+    monkeypatch.setattr(config, "MAX_UPLOAD_SIZE_BYTES", 1024 * 1024)
+    resp = client.post("/v1/upload", content=body, headers=headers)
+    assert (resp.status_code, resp.json()["detail"]) == (413, "This file is too large. The limit is 1 MB.")
+    # A request with no credential is refused for size alone, past its own small tier.
+    resp = client.post("/v1/upload", content=body, headers={"Content-Type": headers["Content-Type"]})
+    assert (resp.status_code, resp.json()["detail"]) == (413, "Request body too large")
+
+
 def test_upload_success_leaves_no_partial(app_with_router):
     app, agents_dir = app_with_router
     client = TestClient(app)
@@ -466,16 +532,19 @@ def test_upload_refuses_landing_dir_symlinked_out_of_agent(app_with_router, tmp_
 def test_an_agent_folder_that_is_a_link_to_another_agents_lands_nothing(app_with_router):
     """The landing rel starts with the agent's own name, never with where
     its folder resolves: an agent folder swapped for a link to another
-    agent's folder refuses the upload and the folder reservation, and
-    nothing lands in the other agent's folder."""
+    agent's folder refuses the upload and the folder reservation with the
+    sentence of a linked folder, and nothing lands in the other agent's
+    folder."""
     app, agents_dir = app_with_router
     other = agents_dir / "other-agent" / "users" / "alice" / "workspace"
     other.mkdir(parents=True)
     os.symlink(agents_dir / "other-agent", agents_dir / "test-agent")
+    from core import agent_folder
     client = TestClient(app)
-    assert _post_file(client).status_code == 403
+    r = _post_file(client)
+    assert r.status_code == 409 and r.json()["detail"] == agent_folder.LINKED_FOLDER
     r = client.post("/v1/upload/folder", json={"agent": "test-agent", "name": "pics"})
-    assert r.status_code == 403, r.text
+    assert r.status_code == 409, r.text
     assert list(other.rglob("*")) == []
 
 
@@ -1076,3 +1145,109 @@ def test_a_name_of_the_platforms_own_trees_is_refused_at_the_agents_root(app_wit
     resp = _post_into(TestClient(app), "workspace/root", "shares")
     assert resp.status_code == 403
     assert not (agents_dir / "test-agent" / "shares").exists()
+
+
+@pytest.mark.parametrize(("chat", "landing"), [
+    ("c-lane", "workspace/uploads/files/note.txt"),
+    ("c-own", "users/alice/workspace/uploads/files/note.txt"),
+    ("", "users/alice/workspace/uploads/files/note.txt"),
+])
+def test_a_chat_attachment_lands_where_its_chat_reads_it(app_with_internal_agent, monkeypatch, chat, landing):
+    """On an agent with personal chats: a file for a chat the agent works in
+    as itself lands in the agent's folder, any other in the person's own."""
+    from core.session import visibility as _vis
+    from storage import database as task_store
+    app, agents_dir, _ = app_with_internal_agent
+    monkeypatch.setattr(_vis, "is_shared_only", lambda name: False)
+    monkeypatch.setattr(task_store, "get_chat", lambda cid: {"id": cid, "agent": "internal-bot"})
+    monkeypatch.setattr(_vis, "lane_scope", lambda row: "agent" if row["id"] == "c-lane" else None)
+    resp = TestClient(app).post(
+        "/v1/upload", files={"file": ("note.txt", BytesIO(b"hi"), "text/plain")},
+        data={"agent": "internal-bot", "chat_id": chat})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["path"] == landing and (agents_dir / "internal-bot" / landing).is_file()
+
+
+@pytest.mark.parametrize("road", ["a chunked upload", "a folder's reservation"])
+def test_every_road_of_an_attachment_lands_where_its_chat_reads_it(app_with_internal_agent, tmp_path,
+                                                                    monkeypatch, road):
+    """A file too large for one request and a folder take their own roads:
+    each named for the chat the agent works in as itself lands in the
+    agent's folder, as the single upload does."""
+    import config
+    from api.media import uploads
+    from core.session import visibility as _vis
+    from storage import database as task_store
+    app, agents_dir, _ = app_with_internal_agent
+    monkeypatch.setattr(_vis, "is_shared_only", lambda name: False)
+    monkeypatch.setattr(task_store, "get_chat", lambda cid: {"id": cid, "agent": "internal-bot"})
+    monkeypatch.setattr(_vis, "lane_scope", lambda row: "agent" if row["id"] == "c-lane" else None)
+    client = TestClient(app)
+    if road == "a chunked upload":
+        monkeypatch.setattr(config, "UPLOAD_STAGING_DIR", tmp_path / "upload-staging")
+        monkeypatch.setattr(config, "UPLOAD_CHUNK_BYTES", 8, raising=False)
+        uploads._chunk_locks.clear()
+        init = client.post("/v1/upload/chunked/init", json={
+            "agent": "internal-bot", "filename": "big.bin", "size": 8, "chat_id": "c-lane"}).json()
+        assert client.put(f"/v1/upload/chunked/{init['upload_id']}/0", content=b"x" * 8).status_code == 200
+        resp = client.post(f"/v1/upload/chunked/{init['upload_id']}/complete")
+        assert resp.status_code == 200, resp.text
+        landed = resp.json()["path"]
+        assert landed == "workspace/uploads/files/big.bin" and (agents_dir / "internal-bot" / landed).is_file()
+    else:
+        resp = client.post("/v1/upload/folder", json={"agent": "internal-bot", "name": "site", "chat_id": "c-lane"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["path"] == "workspace/uploads/files/site"
+
+
+def test_an_attachment_in_the_agents_lane_takes_the_workspace_tier(app_with_internal_agent, monkeypatch):
+    from core.session import visibility as _vis
+    from storage import database as task_store
+    app, _, user = app_with_internal_agent
+    user.agent_roles["internal-bot"], user.role = "viewer", "member"
+    monkeypatch.setattr(_vis, "is_shared_only", lambda name: False)
+    monkeypatch.setattr(task_store, "get_chat", lambda cid: {"id": cid, "agent": "internal-bot"})
+    monkeypatch.setattr(_vis, "lane_scope", lambda row: "agent")
+    resp = TestClient(app).post(
+        "/v1/upload", files={"file": ("note.txt", BytesIO(b"hi"), "text/plain")},
+        data={"agent": "internal-bot", "chat_id": "c-lane"})
+    assert resp.status_code == 403
+
+
+def test_an_upload_into_or_named_a_git_folder_is_refused_and_the_rest_arrives(app_with_router):
+    """No server writer writes beneath a ``.git`` part: a file into
+    ``workspace/.git/`` and a file named ``.git`` are refused with the
+    sentence, a folder named so loses its dot, and the other files arrive."""
+    from services import path_roles
+    app, agents_dir = app_with_router
+    client = TestClient(app)
+    for target, name in (("workspace/.git", "config"), ("workspace/repo/.GIT/hooks", "post-commit"),
+                         ("workspace/repo", ".git")):
+        resp = client.post("/v1/upload", files={"file": (name, BytesIO(b"x"))},
+                           data={"agent": "test-agent", "target_dir": target})
+        assert resp.status_code == 403, (target, name, resp.text)
+        assert resp.json()["detail"] == path_roles.GIT_PART_REFUSED
+    # A folder's name loses its leading dots: ``.git`` lands as ``git``.
+    resp = client.post("/v1/upload/folder", json={"agent": "test-agent", "name": ".git", "target_dir": "workspace"})
+    assert resp.status_code == 200 and resp.json()["name"] == "git"
+    resp = client.post("/v1/upload", files={"file": ("readme.md", BytesIO(b"# hi"))},
+                       data={"agent": "test-agent", "target_dir": "workspace/repo"})
+    assert resp.status_code == 200, resp.text
+    assert not list((agents_dir / "test-agent").rglob(".git")) and not list((agents_dir / "test-agent").rglob(".GIT"))
+
+
+def test_an_upload_into_an_agent_whose_folder_is_a_link_says_so(app_with_router, tmp_path):
+    """An agent folder the operator made a link is not made to work: the
+    upload answers the one sentence, and writes nothing where it points."""
+    from core import agent_folder
+    app, agents_dir = app_with_router
+    real = tmp_path / "big-disk" / "test-agent"
+    (real / "workspace").mkdir(parents=True)
+    (agents_dir / "test-agent").symlink_to(real)
+    client = TestClient(app)
+    resp = client.post("/v1/upload", files={"file": ("note.md", BytesIO(b"x"))},
+                       data={"agent": "test-agent", "target_dir": "workspace/research"})
+    assert resp.status_code == 409 and resp.json()["detail"] == agent_folder.LINKED_FOLDER
+    resp = client.post("/v1/upload/folder", json={"agent": "test-agent", "name": "x", "target_dir": "workspace"})
+    assert resp.status_code == 409 and resp.json()["detail"] == agent_folder.LINKED_FOLDER
+    assert list((real / "workspace").iterdir()) == []

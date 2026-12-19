@@ -7,10 +7,12 @@
 
 import { apiFetch } from '../../api/auth'
 import { emitAppToast } from '../appToasts'
+import { detailSentence } from './serverSentence'
 
 export class ApiError extends Error {
   status: number
-  /** The body's `detail`: a sentence, or the object a route answers with. */
+  /** The body's `detail` as the server sent it, what a caller compares: a
+   * sentence, or the object a route answers with. */
   detail: unknown
   body: unknown
   constructor(status: number, message: string, detail: unknown, body: unknown) {
@@ -22,27 +24,12 @@ export class ApiError extends Error {
   }
 }
 
-/** The proxy's answer to an error no route handled: words for nobody, so a
- * refusal carrying only these shows the caller's sentence instead. */
-const UNHANDLED_ERROR_DETAIL = 'Internal Server Error'
-
 /** A call that got no answer (offline, the server down, a dropped
  * connection) when the caller gave no sentence of its own. */
 const NO_ANSWER = 'The server did not answer.'
 
 /** The status of the ApiError a call with no answer raises. */
 const NO_RESPONSE_STATUS = 0
-
-/** The sentence a refusal's `detail` carries: the string, or an object
- * detail's `message`; '' when it carries none. */
-function detailSentence(detail: unknown): string {
-  if (typeof detail === 'string' && detail && detail !== UNHANDLED_ERROR_DETAIL) return detail
-  if (detail && typeof detail === 'object') {
-    const m = (detail as { message?: unknown }).message
-    if (typeof m === 'string' && m) return m
-  }
-  return ''
-}
 
 /** The message a refusal shows: its `detail` sentence, else the caller's
  * fallback, else the status text. */

@@ -14,7 +14,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.meetings import meeting_orchestrator as MO, meeting_sessions
+from services.meetings import (
+    meeting_failure,
+    meeting_notes,
+    meeting_orchestrator as MO,
+    meeting_sessions,
+    meeting_turns,
+)
 
 
 def _meeting_row():
@@ -180,7 +186,7 @@ def test_every_later_site_of_a_meeting_reads_the_one_lookup():
     the session is still there)."""
     import inspect
     assert MO._session_layer is meeting_sessions._session_layer
-    orchestrator = inspect.getsource(MO)
+    orchestrator = "".join(inspect.getsource(m) for m in (MO, meeting_turns, meeting_notes, meeting_failure))
     sessions = inspect.getsource(meeting_sessions).replace(inspect.getsource(meeting_sessions._session_layer), "")
     assert "or get_execution_layer(" not in orchestrator and "or get_execution_layer(" not in sessions
     # A turn (alone and in a batch), a monitor and three closes in the

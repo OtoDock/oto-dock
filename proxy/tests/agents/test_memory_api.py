@@ -92,7 +92,16 @@ def _assign_role(user_sub: str, agent: str, role: str) -> None:
     _assign_roles(user_sub, {agent: role})
 
 
-def _headers(session_id: str, agent: str, user_sub: str | None = None) -> dict:
+def _headers(session_id: str, agent: str, user_sub: str | None = None, *, scope: str = "user") -> dict:
+    """A live session's headers. A session with a person has its registered
+    context, as its start writes one: ``scope`` is the scope it mounts."""
+    if user_sub:
+        from auth.path_policy import SecurityContext
+        from core.session import session_state
+        from storage import database as task_store
+        username = task_store.get_username_by_sub(user_sub) or user_sub
+        session_state.set_session_security(session_id, SecurityContext(
+            role="manager", username=username, agent=agent, is_admin_agent=False, session_scope=scope))
     h = {
         "Authorization": f"Bearer {_mint_jwt(session_id, agent, user_sub)}",
         "X-Agent-Name": agent,
@@ -571,6 +580,31 @@ def test_agent_scope_session_no_user_memory(client):
     assert "user/" not in r.json()["output"]
 
 
+def test_the_agents_phone_line_writes_the_agent_scope_named_for_the_line(client):
+    """A call on the agent's own line is an agent-scope session with no person:
+    it reads and writes the agent's shared memory, never a person's, and the
+    memory's history names the phone line as the writer."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    _seed_agent("acme")
+    h = _headers("s-line", "acme")
+    session_state.set_session_security("s-line", SecurityContext(
+        role="manager", username="", agent="acme", is_admin_agent=False, session_scope="agent",
+        no_shell=True, open_line=True))
+    r = _op(client, h, command="create", path="/memories/agent/deals.md", file_text="# Deals\n")
+    assert r.json()["is_error"] is False, r.json()
+    r = _op(client, h, command="str_replace", path="/memories/agent/deals.md",
+            old_str="# Deals", new_str="# Deals and prices")
+    assert r.json()["is_error"] is False, r.json()
+    r = _op(client, h, command="create", path="/memories/user/x.md", file_text="y")
+    assert r.json()["is_error"] is True
+    r = client.get("/v1/internal/git/log", params={"agent": "acme", "scope": "knowledge"},
+                   headers=_admin_cookie())
+    subjects = [c["subject"] for c in r.json()["commits"]]
+    assert any("by agent-phone-line" in subject for subject in subjects), subjects
+    assert not any("by agent-session" in subject for subject in subjects), subjects
+
+
 # ---------------------------------------------------------------------------
 # Toggles
 # ---------------------------------------------------------------------------
@@ -985,3 +1019,21 @@ def test_a_write_while_the_agents_folder_is_not_there_answers_a_sentence(client,
     assert r.status_code == 200, r.text
     assert r.json()["output"] == "Error: the memory folder could not be opened, so nothing was written."
     assert not config.get_agent_dir("acme").exists()
+
+
+@pytest.mark.parametrize("how", ["the agent's mount", "no registered context"])
+def test_a_persons_memory_is_closed_where_the_session_works_as_the_agent(client, how):
+    """A session whose context mounts the agent's scope (a chat the agent works
+    in as itself, a Shared-only agent's chat) has the agent's memory alone; a
+    token whose context is gone has no person's scope by its person alone."""
+    _seed_agent("acme")
+    _assign_role("user-manager", "acme", "manager")
+    if how == "the agent's mount":
+        h = _headers("s-lane-1", "acme", "user-manager", scope="agent")
+    else:
+        h = {"Authorization": f"Bearer {_mint_jwt('s-lane-2', 'acme', 'user-manager')}",
+             "X-Agent-Name": "acme", "Content-Type": "application/json", "X-On-Behalf-Of": "user-manager"}
+    r = _op(client, h, command="create", path="/memories/user/mine.md", file_text="y")
+    assert r.json()["is_error"] is True and "not available in this session" in r.json()["output"]
+    r = _op(client, h, command="create", path="/memories/agent/ours.md", file_text="# Ours\n")
+    assert r.json()["is_error"] is False

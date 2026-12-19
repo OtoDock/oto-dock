@@ -148,12 +148,24 @@ async def _sweep_mcp_autoupdate():
     await _mcp_autoupdate.maybe_run_weekly()
 
 
+async def _sweep_community_apps_weekly():
+    # Community apps: once a week, an app a manager added alone takes a newer
+    # catalog version that changes its page alone (services/community/catalog_auto_update.py).
+    from services.community import catalog_auto_update
+    await catalog_auto_update.maybe_run_weekly()
+
+
 async def _sweep_agent_updates():
     # Community agent templates: once a day, the managers of an
     # agent whose template has a newer catalog version hear it,
     # once per version (the update itself is theirs to press).
-    from services.community import community_agent_updater as _agent_updater
+    from services.community import (
+        catalog_apps as _catalog_apps,
+        community_agent_updater as _agent_updater,
+    )
     await _agent_updater.maybe_notify_updates()
+    # And the apps a manager added alone, once per new entry version.
+    await _catalog_apps.maybe_notify_updates()
 
 
 async def _sweep_catalog_installs():
@@ -167,6 +179,13 @@ async def _sweep_tools_idle():
     # A Docker tool's container put to sleep after its quiet spell.
     from services.containers import idle
     await idle.sweep_once()
+
+
+async def _sweep_tool_jobs():
+    # A tool's job past its ceiling, unheard while its session lives, or of a
+    # session neither live nor kept, ends lost (services/tool_jobs).
+    from services.tool_jobs import jobs as tool_jobs
+    await tool_jobs.sweep()
 
 
 def _sweep_items(_warmup_registry, _install_registry, _transfer_registry) -> list:
@@ -187,23 +206,20 @@ def _sweep_items(_warmup_registry, _install_registry, _transfer_registry) -> lis
         ("subscription health sweep", _sweep_subscription_health),
         ("subscription window alert sweep", _sweep_window_alerts),
         ("mcp auto-update sweep", _sweep_mcp_autoupdate),
+        ("community apps weekly update sweep", _sweep_community_apps_weekly),
         ("agent template update sweep", _sweep_agent_updates),
         ("docker tools idle sweep", _sweep_tools_idle),
+        ("tool job sweep", _sweep_tool_jobs),
     ]
     return sweep_items
 
 
-# The 60 s sweep's ticks in flight: a tick holds itself here until it ends.
-_sweep_ticks: set[asyncio.Task] = set()
-
-
-async def _registry_sweep_loop(sweep_items: list, ticks: set[asyncio.Task]) -> None:
+async def _registry_sweep_loop(sweep_items: list) -> None:
     """One tick a minute, each its own task."""
     # A tick is started, not awaited: an item that hangs is skipped at
     # the next tick and holds nothing of it (each tick has its own
     # slots), instead of holding every later tick back.
+    from core import background
     while True:
         await asyncio.sleep(60)
-        tick = asyncio.create_task(run_sweep_items(sweep_items))
-        ticks.add(tick)
-        tick.add_done_callback(ticks.discard)
+        background.spawn(run_sweep_items(sweep_items), name="tick", owner="sweeps", at_stop=background.FINISH)

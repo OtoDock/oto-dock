@@ -33,9 +33,9 @@ from core.events.stream_pump import (
     _pending_permissions,
 )
 from core.session.session_state import _chat_streaming_state
+from tests.fixtures.wake_defaults import bare
 from ws.dashboard_chat import (
     _STOP_AND_SEND_NOTE,
-    ChatController,
     _queued_outgoing,
 )
 
@@ -45,6 +45,9 @@ class _FakeLayer:
         self.calls: list[str] = []
         self.accept = accept
         self.raise_exc = raise_exc
+
+    def owns_session(self, session_id: str) -> bool:
+        return True
 
     async def interrupt_for_queued(self, session_id: str) -> bool:
         self.calls.append(session_id)
@@ -73,10 +76,21 @@ class _StubPump:
         self.perm_cleared += 1
 
 
-def _controller(layer) -> ChatController:
-    ctl = ChatController.__new__(ChatController)
-    ctl.layer = layer
-    return ctl
+class _Typist:
+    """The typed road's fire site: the one hand-over's stop-and-send, with
+    the layer the connection holds (asked only when it holds the pump's
+    session)."""
+
+    def __init__(self, layer):
+        self.layer = layer
+
+    def _maybe_stop_and_send(self, pump) -> None:
+        from core.events import chat_steer
+        chat_steer.stop_and_send(pump, chat_steer.Hand(sub="user-admin", layer=self.layer))
+
+
+def _controller(layer) -> _Typist:
+    return _Typist(layer)
 
 
 @pytest.fixture(autouse=True)
@@ -292,7 +306,7 @@ class TestPumpState:
         assert [b["subtype"] for b in blocks] == ["turn_ended", "undelivered_input"]
         assert blocks[1]["message"] == "first\n\nsecond\n\nAttached: notes.txt"
         # A system prompt belongs to the chat: the next turn replays it.
-        assert task_store.claim_pending_wake_records("chat-e") == [
+        assert bare(task_store.claim_pending_wake_records("chat-e")) == [
             {"prompt": "a nudge", "person": "", "role": "", "by": ""}]
 
     @pytest.mark.asyncio
@@ -311,7 +325,7 @@ class TestPumpState:
         pump.system_queue.append("a delegated result")
         pump.close_queue()
         await chat_writer.drain("chat-wp", timeout=5)
-        assert task_store.claim_pending_wake_records("chat-wp") == [
+        assert bare(task_store.claim_pending_wake_records("chat-wp")) == [
             {"prompt": "a delegated result", "person": "user-viewer", "role": "editor",
              "by": ""}]
 

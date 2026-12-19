@@ -74,7 +74,7 @@ def _prepared(name: str) -> bool:
     from core.sandbox import session_config_dir as scd
     return (file_sync.is_host_local_config_name(name) or file_sync.is_session_copy_name(name)
             or session_text.is_session_file(name)
-            or name in scd.HOOK_SCRIPTS or name == scd._INTERCEPTOR_SRC.name
+            or name in scd.BOUND_SCRIPTS
             or name == _TERMINAL_SEED)
 
 

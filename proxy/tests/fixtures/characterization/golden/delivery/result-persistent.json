@@ -6,6 +6,7 @@
    "event_data": {
     "agent": "char-peer",
     "output_text": "the worker's answer",
+    "run_id": "run-t-alive-1",
     "status": "completed",
     "task_id": "t-alive",
     "task_name": "the-worker"
@@ -24,6 +25,7 @@
    "event_data": {
     "agent": "char-peer",
     "output_text": "the chat's own session",
+    "run_id": "run-t-by-chat-1",
     "status": "user_interrupted",
     "task_id": "t-by-chat",
     "task_name": "the-worker"
@@ -47,6 +49,7 @@
      "agent": "char-peer",
      "chat_id": "c-alive",
      "output_text": "the worker's answer",
+     "run_id": "run-t-alive-1",
      "status": "completed",
      "task_id": "t-alive",
      "task_name": "the-worker",
@@ -59,6 +62,7 @@
      "agent": "char-peer",
      "chat_id": "c-alive",
      "output_text": "the chat's own session",
+     "run_id": "run-t-by-chat-1",
      "status": "user_interrupted",
      "task_id": "t-by-chat",
      "task_name": "the-worker",

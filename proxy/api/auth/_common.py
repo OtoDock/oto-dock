@@ -1,6 +1,19 @@
 """Shared helper for the core-auth API modules."""
 
+from fastapi import HTTPException
+
+import config
 from storage import database as task_store
+
+# A setting or an admin action OtoDock cloud manages on a hosted install.
+CLOUD_MANAGED_SENTENCE = "OtoDock cloud manages this setting."
+
+
+def refuse_cloud_managed() -> None:
+    """403 on a hosted install: the action belongs to a setting OtoDock cloud
+    manages (``config.CLOUD_MANAGED_KEYS``), hidden by the dashboard there."""
+    if config.OTODOCK_CLOUD:
+        raise HTTPException(status_code=403, detail=CLOUD_MANAGED_SENTENCE)
 
 # The apps' store review ask: on unless an admin turns it off, and the days
 # between the first ask and the second (the dashboard's hooks/storeReview).

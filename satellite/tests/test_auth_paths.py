@@ -38,6 +38,13 @@ def test_is_safe_slug_rejects_traversal_and_separators():
     assert not auth_paths.is_safe_slug("a:b")  # colon
 
 
+def test_a_name_ending_in_a_line_break_is_not_an_agent_name(tmp_path):
+    assert not auth_paths.is_safe_slug("alpha\n")
+    with pytest.raises(ValueError):
+        auth_paths.agent_rel("workspace/a.md", "alpha\n")
+    with pytest.raises(ValueError):
+        auth_paths.assert_agent_path_safe("workspace/a.md", "alpha\n", tmp_path)
+
 def test_is_authorized_relative_path_accepts_clean():
     assert auth_paths.is_authorized_relative_path("workspace/notes.md")
     assert auth_paths.is_authorized_relative_path("users/alice/file.txt")
@@ -52,6 +59,15 @@ def test_is_authorized_relative_path_rejects_traversal():
     assert not auth_paths.is_authorized_relative_path("workspace/../../../etc")
     assert not auth_paths.is_authorized_relative_path("/etc/passwd")
     assert not auth_paths.is_authorized_relative_path("file\0name")
+
+
+
+@pytest.mark.parametrize("rel", ["C:/x", "C:", "c:\\Windows\\x", "C:\\"])
+def test_a_relative_path_names_no_drive_on_any_system(rel):
+    """A drive reads as such on Windows, so no system takes one: a file's
+    path, a mounted folder and a start's folder alike."""
+    assert not auth_paths.is_authorized_relative_path(rel)
+    assert auth_paths.is_authorized_relative_path("workspace/C:x" if os.name == "posix" else "workspace/x")
 
 
 def test_assert_agent_path_safe_returns_resolved_target(tmp_path):
@@ -115,11 +131,11 @@ def test_is_path_under_root(tmp_path):
 
 
 def test_is_path_under_root_is_the_tar_and_frame_containment(tmp_path):
-    """The shapes the sync_mcps and self-update extractors hand it
-    (core-seams phase 3): a ``..`` member, an absolute member
-    (pathlib lets it win the join) and a sibling whose name extends the root
-    (the separator-less ``startswith(str(root))`` admitted it) are outside;
-    a member below the root and the root itself are inside."""
+    """The shapes the sync_mcps and self-update extractors hand it: a ``..``
+    member, an absolute member (pathlib lets it win the join) and a sibling
+    whose name extends the root (the separator-less
+    ``startswith(str(root))`` admitted it) are outside; a member below the
+    root and the root itself are inside."""
     root = tmp_path / "pkg.new"
     root.mkdir()
     (tmp_path / "pkg.newevil").mkdir()
@@ -224,3 +240,69 @@ def test_unpack_tarball_without_the_filter_refuses_before_writing(tmp_path, pyth
         auth_paths.unpack_tarball(tar, dest)
     assert list(dest.iterdir()) == []
     assert not (tmp_path / "x").exists()
+
+
+# --- unpack_tarball(program=True): the program's own update -------------------
+
+@pytest.mark.parametrize("filtered", [True, False])
+@pytest.mark.parametrize("kind", ["a link inside", "a hard link"])
+def test_the_program_unpacks_no_link(tmp_path, request, filtered, kind):
+    """The data filter lets a link that stays inside the folder through; the
+    program's package refuses it on every Python, before anything is written."""
+    if not filtered:
+        request.getfixturevalue("python_without_tar_filter")
+    dest = tmp_path / "new"
+    dest.mkdir()
+    with _archive(*_good(), (_bad_members()[kind], None)) as tar, pytest.raises(ValueError, match="refused"):
+        auth_paths.unpack_tarball(tar, dest, program=True)
+    assert list(dest.iterdir()) == []
+
+
+def _header_only(name, size):
+    """An archive whose one member claims ``size`` bytes and carries none."""
+    import io
+    import tarfile
+    info = tarfile.TarInfo(name)
+    info.size = size
+    return tarfile.open(fileobj=io.BytesIO(info.tobuf()), mode="r")
+
+
+def test_the_program_unpacks_within_its_bounds(tmp_path, monkeypatch):
+    import tarfile
+    dest = tmp_path / "new"
+    dest.mkdir()
+    at_count = [(_info(f"f{i}"), b"") for i in range(auth_paths.PROGRAM_MAX_MEMBERS)]
+    with _archive(*at_count) as tar:
+        auth_paths.unpack_tarball(tar, dest, program=True)
+    assert len(list(dest.iterdir())) == auth_paths.PROGRAM_MAX_MEMBERS
+
+    past = tmp_path / "past"
+    past.mkdir()
+    with _archive(*at_count, (_info("one-more", tarfile.DIRTYPE), None)) as tar, \
+            pytest.raises(ValueError, match="members"):
+        auth_paths.unpack_tarball(tar, past, program=True)
+    with _header_only("big", auth_paths.PROGRAM_MAX_BYTES + 1) as tar, pytest.raises(ValueError, match="bytes"):
+        auth_paths.unpack_tarball(tar, past, program=True)
+    assert list(past.iterdir()) == []
+
+    monkeypatch.setattr(auth_paths, "PROGRAM_MAX_BYTES", 10)
+    with _archive((_info("a"), b"x" * 5), (_info("b"), b"x" * 5)) as tar:
+        auth_paths.unpack_tarball(tar, past, program=True)
+    over = tmp_path / "over"
+    over.mkdir()
+    with _archive((_info("a"), b"x" * 5), (_info("b"), b"x" * 6)) as tar, pytest.raises(ValueError, match="bytes"):
+        auth_paths.unpack_tarball(tar, over, program=True)
+    assert list(over.iterdir()) == []
+
+
+def test_the_program_unpacks_only_into_an_empty_folder(tmp_path):
+    dest = tmp_path / "new"
+    dest.mkdir()
+    (dest / "left.py").write_bytes(b"kept")
+    with _archive(*_good()) as tar, pytest.raises(ValueError, match="empty"):
+        auth_paths.unpack_tarball(tar, dest, program=True)
+    assert [p.name for p in dest.iterdir()] == ["left.py"]
+    # A tool's package keeps today's rule.
+    with _archive(*_good()) as tar:
+        auth_paths.unpack_tarball(tar, dest)
+    assert (dest / "pkg" / "a.py").read_bytes() == b"a"

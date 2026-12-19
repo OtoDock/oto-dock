@@ -146,8 +146,8 @@ if [ "$OS_TYPE" = "macos" ]; then
 fi
 
 # Stop the login item and wait until launchd lets it go: `bootout` returns
-# before the job is gone, and a bootstrap right after it fails. A job an
-# older installer loaded over SSH may sit in the user domain instead.
+# before the job is gone, and a bootstrap right after it fails. A pairing over
+# SSH with nobody at the screen loads it in the user domain when macOS allows that.
 macos_stop_job() {
     launchctl bootout "gui/$UID_NUM/$LAUNCHD_LABEL" 2>/dev/null || true
     launchctl bootout "user/$UID_NUM/$LAUNCHD_LABEL" 2>/dev/null || true
@@ -257,13 +257,30 @@ fi
 if [ ! -d "$SATELLITE_DIR/venv" ]; then
     "$PYTHON_CMD" -m venv "$SATELLITE_DIR/venv"
 fi
-"$SATELLITE_DIR/venv/bin/pip" install -q --upgrade pip
-"$SATELLITE_DIR/venv/bin/pip" install -q -r "$SATELLITE_DIR/requirements.txt"
+# pip through the environment's own Python: a script inside the environment
+# names, on its first line, the folder the environment was built in, and an
+# update builds it in another folder and renames that. The bundled pip
+# installs only the files whose SHA-256 the list names. A computer with no
+# built file for one of them builds it from its source, which needs Python's
+# own build files: the baseline installs the compiler, not those. pip's own
+# lines say when a build missed them.
+pip_lines="$(mktemp)"
+if ! "$SATELLITE_DIR/venv/bin/python" -m pip install -q --require-hashes -r "$SATELLITE_DIR/requirements.txt" 2>&1 \
+        | tee "$pip_lines" >&2; then
+    if [ "$OS_TYPE" = "linux" ] && grep -q "Python\.h" "$pip_lines"; then
+        err "This computer must build some of OtoDock's packages, and it lacks Python's build files. Run sudo apt install python3-dev, then run this command again."
+    else
+        err "OtoDock's packages did not install. The lines above say why."
+    fi
+    rm -f "$pip_lines"
+    exit 1
+fi
+rm -f "$pip_lines"
 # The credential exit's packages, best effort and from wheels alone: a host
 # with no wheel for one of them still installs and runs every tool that
 # needs no key; the tools that need one stay off there.
 if [ -f "$SATELLITE_DIR/requirements-exit.txt" ]; then
-    "$SATELLITE_DIR/venv/bin/pip" install -q --only-binary :all: -r "$SATELLITE_DIR/requirements-exit.txt" \
+    "$SATELLITE_DIR/venv/bin/python" -m pip install -q --only-binary :all: --require-hashes -r "$SATELLITE_DIR/requirements-exit.txt" \
         || warn "Some packages have no build for this computer. Tools that need a key stay off on it."
 fi
 ok "Python dependencies installed"
@@ -272,13 +289,14 @@ ok "Python dependencies installed"
 # Some community MCPs (e.g. unifi-network) declare `python>=3.13` while
 # the platform default is 3.13. The satellite's mcp_installer auto-fetches
 # the right interpreter via uv. Without uv, those MCPs silently soft-fail
-# at install time. uv is small (~50MB) and installs into ~/.local/bin.
+# at install time.
 # The baseline step above put a uv on this shell's PATH: the pinned one in
 # /usr/local/bin on Linux, brew's on macOS (/opt/homebrew/bin on Apple
 # Silicon). That one is used, never replaced by Astral's latest. The daemon
 # looks in ~/.local/bin, /usr/local/bin and /usr/bin before its own PATH,
 # and launchd gives it no /opt/homebrew/bin, so a uv found only on PATH is
-# linked into ~/.local/bin. Astral's installer runs only when none is found.
+# linked into ~/.local/bin. With none, nothing is fetched: the baseline is
+# the one installer of the pinned uv.
 uv_on_path="$(command -v uv 2>/dev/null || true)"
 if [ -x "${HOME}/.local/bin/uv" ] || [ -x "/usr/local/bin/uv" ] || [ -x "/usr/bin/uv" ]; then
     ok "uv already present"
@@ -287,14 +305,7 @@ elif [ -n "$uv_on_path" ]; then
     ln -sf "$uv_on_path" "${HOME}/.local/bin/uv"
     ok "uv found at $uv_on_path (linked into ~/.local/bin for the satellite)"
 else
-    info "Installing uv (needed for Python-version-pinned MCPs)..."
-    if command -v curl &>/dev/null; then
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        ok "uv installed at ~/.local/bin/uv"
-    else
-        warn "curl not available; skipping uv install. Python-3.13-pinned MCPs"
-        warn "(e.g. unifi-network, ha-mcp) will not install on this satellite."
-    fi
+    warn "uv is missing, so tools that need their own Python version will not install here."
 fi
 
 # --- Step 6: write satellite.conf ---
@@ -421,7 +432,7 @@ $ASSOCIATED
     <key>WorkingDirectory</key><string>$SATELLITE_DIR</string>
     <key>KeepAlive</key><true/>
     <key>RunAtLoad</key><true/>
-    <key>StandardOutPath</key><string>$OTO_DIR/satellite.log</string>
+    <key>StandardOutPath</key><string>$OTO_DIR/satellite.err</string>
     <key>StandardErrorPath</key><string>$OTO_DIR/satellite.err</string>
     <key>EnvironmentVariables</key>
     <dict>
@@ -449,10 +460,20 @@ EOF
         fi
         ok "launchd service installed and started in your desktop session"
     else
-        warn "No one is signed in to this Mac's desktop, so the satellite starts in the background."
-        warn "Screen and input control, and the permission questions, need a desktop sign-in."
-        launchctl load "$PLIST_FILE"
-        ok "launchd service installed and started"
+        # Nobody is signed in at this Mac's screen as this person. Where macOS
+        # allows it, the login item starts from a remote session, in the
+        # background with no screen. macOS 27 refuses (launchctl load exits 134
+        # and prints nothing), so the try is quiet. Either way the pairing is
+        # complete on disk (satellite.conf holds the machine's secret, the
+        # platform keeps a machine that has not come online), and launchd starts
+        # the satellite from its plist at the next sign-in.
+        if launchctl load "$PLIST_FILE" >/dev/null 2>&1 && launchctl list "$LAUNCHD_LABEL" >/dev/null 2>&1; then
+            warn "No one is signed in to this Mac's desktop, so the satellite starts in the background."
+            warn "Screen and input control, and the permission questions, need a desktop sign-in."
+            ok "launchd service installed and started"
+        else
+            ok "This Mac comes online the next time you sign in at its screen as $(id -F 2>/dev/null || id -un)."
+        fi
     fi
 else
     warn "Could not install system service. Run manually:"

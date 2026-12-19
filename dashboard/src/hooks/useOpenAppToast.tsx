@@ -3,7 +3,7 @@ import type { NavigateFunction } from 'react-router-dom'
 import { onOpenApp, type OpenAppFrame } from '../lib/appLive'
 import OpenAppToast from '../components/apps/OpenAppToast'
 
-// The shell's half of open_app (APPS.md "Live apps"): whichever page
+// The shell's half of open_app: whichever page
 // owns the socket feeds the appLive bus; a chat page that can show the app
 // marks the frame handled synchronously, and this hook looks one tick later.
 // What is left over becomes a notice with an Open button that goes to the

@@ -1,6 +1,7 @@
 // Where an AI engine is needed: the refusal (`NoSubscriptionError`) names why,
 // and the page offers a way to connect one only when connecting cures it.
 import type { User } from '../../api/auth'
+import { serverSentence } from '../http/serverSentence'
 import { isAdmin } from '../permissions'
 
 /** The reasons a connection cures. `local_only` and `pool_cap` keep their
@@ -32,5 +33,5 @@ export function newChatEngineNotice(
   if (!refusal || chatId || refusal.agent !== agentName || refusal.executionPath !== preWarmPath) return null
   if (refusal.reason === 'throttled') return null
   if (isAdmin(user) && user?.has_own_engine === false) return null
-  return { message: refusal.error, reason: refusal.reason }
+  return { message: serverSentence(refusal.error), reason: refusal.reason }
 }

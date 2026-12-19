@@ -33,6 +33,7 @@ import AgentConversations from './pages/agent/AgentConversations'
 import ConversationView from './pages/ConversationView'
 import AgentMcps from './pages/agent/AgentMcps'
 import AgentSkills from './pages/agent/AgentSkills'
+import AgentApps from './pages/agent/AgentApps'
 import AgentConfig from './pages/agent/AgentConfig'
 import AgentChecks from './pages/agent/AgentChecks'
 import ChangePassword from './pages/ChangePassword'
@@ -58,6 +59,7 @@ const History = lazy(() => import('./pages/History'))
 const UsersPage = lazy(() => import('./pages/admin/UsersPage'))
 const UsagePage = lazy(() => import('./pages/admin/UsagePage'))
 const McpServersPage = lazy(() => import('./pages/admin/McpServersPage'))
+const CommunityAppsPage = lazy(() => import('./pages/admin/CommunityAppsPage'))
 const McpRequestsPage = lazy(() => import('./pages/admin/McpRequestsPage'))
 const SkillsPage = lazy(() => import('./pages/admin/SkillsPage'))
 const PlatformPage = lazy(() => import('./pages/admin/PlatformPage'))
@@ -162,14 +164,14 @@ export default function App() {
           {/* One app, full screen: the menu's "Open full screen", app
               navigation, notification taps */}
           <Route path="apps/:appId" element={<AppPage />} />
-          {/* A chat shared with the viewer, as a read-only snapshot (SHARING.md). */}
+          {/* A chat shared with the viewer, as a read-only snapshot. */}
           <Route path="shared/:shareId" element={<SharedChatPage />} />
 
           {/* Agent selector */}
           <Route
             path="agents"
             element={
-              <Suspense fallback={<div className="min-h-screen bg-p-bg" />}>
+              <Suspense fallback={<div className="min-h-screen bg-surface-page" />}>
                 <AgentsPage />
               </Suspense>
             }
@@ -185,6 +187,7 @@ export default function App() {
               <Route path="checks" element={<AgentChecks />} />
               <Route path="mcps" element={<AgentMcps />} />
               <Route path="skills" element={<AgentSkills />} />
+              <Route path="apps" element={<AgentApps />} />
               <Route path="triggers" element={<AgentTriggers />} />
               <Route path="notifications" element={<AgentNotifications />} />
               <Route path="meetings" element={<AgentMeetings />} />
@@ -205,6 +208,7 @@ export default function App() {
               <Route path="users" element={<UsersPage />} />
               <Route path="usage" element={<UsagePage />} />
               <Route path="mcp-servers" element={<McpServersPage />} />
+              <Route path="community-apps" element={<CommunityAppsPage />} />
               <Route path="skills" element={<SkillsPage />} />
               <Route path="mcp-requests" element={<McpRequestsPage />} />
               <Route path="remote-machines" element={<RemoteMachinesPage />} />

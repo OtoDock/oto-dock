@@ -194,8 +194,8 @@ def build_for_user(user) -> dict:
     agents_out: list[dict] = []
     # Agent-name lines carry their own rider pair (2026-09-11): the names
     # are multi-token English phrases and a non-native pronunciation lands
-    # the acoustic path near, not on, the trie — measured on an operator's
-    # own recordings, the boost + lower threshold doubled recall with zero
+    # the acoustic path near, not on, the trie — measured on real
+    # recordings, the boost + lower threshold doubled recall with zero
     # false fires on control speech. Same validation as the platform pair.
     agent_boost = _float_setting("audio_wake_word_agent_boost", 2.0)
     agent_thr = _float_setting("audio_wake_word_agent_threshold", 0.20)

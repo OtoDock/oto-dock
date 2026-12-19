@@ -1,5 +1,5 @@
-"""The credential adapter each engine implements (engine-contract lane,
-phase 3c-i): how an acquired subscription reaches a session of that engine.
+"""The credential adapter each engine implements: how an acquired
+subscription reaches a session of that engine.
 
 The pool asks the layer — ``subscription_env`` maps a ``SubscriptionHandle``
 to the engine's own env names; ``credential_file_payload`` is the full

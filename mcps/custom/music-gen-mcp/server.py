@@ -10,14 +10,14 @@ import asyncio
 import json
 import logging
 import os
-import uuid
 from pathlib import Path
 
 import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool, ToolAnnotations
+from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
+import _path_guard
 from _tool_args import ToolArgs
 
 # ---------------------------------------------------------------------------
@@ -56,6 +56,45 @@ logger = logging.getLogger("music-gen")
 # Music generation is slow (a 5-minute track can take a couple of minutes) —
 # allow a long read timeout.
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+
+
+_ERROR = "Error"
+
+
+def _error(text: str) -> CallToolResult:
+    """A refusal or a failure: an error result, so no cost row charges it."""
+    if not text.startswith(_ERROR):
+        text = f"Error: {text}"
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
+
+
+def _counted(what: str, why: str) -> list[TextContent]:
+    """A plain answer, so the call is counted: ElevenLabs bills what it made,
+    or may have made. Its first line holds the tool's own words alone."""
+    return [TextContent(type="text", text=f"Not saved, and counted: {what}\n{why}")]
+
+
+class _NoAudio(RuntimeError):
+    """An answer of 200 with no audio. ElevenLabs refuses with an HTTP error
+    (``bad_prompt``, a wrong length) and bills what it generates."""
+
+
+# The request went out and its answer was lost or cannot be read, so the
+# audio may be made.
+_LOST = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError, _NoAudio)
+
+
+def _lost(e: Exception) -> list[TextContent]:
+    logger.warning("ElevenLabs' answer was lost: %r", e)
+    how = "held no audio" if isinstance(e, _NoAudio) else f"was lost ({str(e) or type(e).__name__})"
+    return _counted("ElevenLabs may have made this audio and billed it.",
+                    f"Its answer {how}. Making it again is billed again.")
+
+
+def _unsaved(e: Exception) -> list[TextContent]:
+    logger.exception("The audio could not be saved: %s", e)
+    return _counted("ElevenLabs made this audio and billed it.",
+                    f"It could not be saved: {str(e) or type(e).__name__}. Making it again is billed again.")
 
 
 def _missing_key_msg() -> str:
@@ -182,7 +221,7 @@ async def list_tools() -> list[Tool]:
 
 
 @server.call_tool(validate_input=False)
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict) -> list[TextContent] | CallToolResult:
     arguments, refusal = TOOL_ARGS.check(name, arguments)
     if refusal is not None:
         return refusal
@@ -190,7 +229,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         return await _handle_compose(arguments)
     elif name == "sound_effect":
         return await _handle_sfx(arguments)
-    return [TextContent(type="text", text=f"Unknown tool: {name}")]
+    return _error(f"Unknown tool: {name}")
 
 
 # ---------------------------------------------------------------------------
@@ -235,79 +274,15 @@ async def _push_audio_player(file_path: str, title: str) -> bool:
 # Audio saving
 # ---------------------------------------------------------------------------
 
-# Default subdirectory under workspace for auto-generated audio — same
-# convention as image-gen's generated images, so all AI-generated assets
-# land in one predictable place.
-DEFAULT_SUBDIR = "generated-assets"
-
-
 def _get_save_path(save_path: str | None, prefix: str) -> str:
-    """Determine save path, always anchored under AUDIO_SAVE_DIR (workspace).
-
-    Same anchoring rules as image-gen's ``_get_save_path``:
-      - ``None`` / empty → ``<workspace>/generated-assets/<prefix>_<uuid>.mp3``
-      - relative path → joined under the workspace (bare filenames drop into
-        ``generated-assets/``; parent-traversal escapes are re-anchored there)
-      - absolute path under the workspace → used as-is
-      - absolute path elsewhere → re-anchored to
-        ``generated-assets/<basename>``
-
-    ``AUDIO_SAVE_DIR`` is injected by the platform via the manifest's
-    ``path_env`` declaration; if it's missing we fail loudly so the
-    misconfiguration surfaces during dev.
-    """
-    if not AUDIO_SAVE_DIR:
-        raise RuntimeError(
-            "AUDIO_SAVE_DIR is not set. The music-gen-mcp manifest must "
-            "declare `path_env: {\"AUDIO_SAVE_DIR\": {\"role\": \"workspace\"}}` "
-            "and the platform must inject it. Check proxy/services/path_roles.py."
-        )
-
-    workspace = AUDIO_SAVE_DIR.rstrip("/")
-    default_dir = os.path.join(workspace, DEFAULT_SUBDIR)
-
-    if not save_path:
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, f"{prefix}_{uuid.uuid4().hex[:8]}.mp3")
-
-    if os.path.isabs(save_path):
-        normalized = os.path.normpath(save_path)
-        if normalized == workspace or normalized.startswith(workspace + os.sep):
-            os.makedirs(os.path.dirname(normalized) or workspace, exist_ok=True)
-            return normalized
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, os.path.basename(normalized))
-
-    normalized = os.path.normpath(save_path)
-    if normalized.startswith(".." + os.sep) or normalized == "..":
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(
-            default_dir,
-            os.path.basename(normalized) or f"{prefix}_{uuid.uuid4().hex[:8]}.mp3",
-        )
-
-    if os.sep not in normalized and "/" not in save_path:
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, normalized)
-
-    full = os.path.join(workspace, normalized)
-    os.makedirs(os.path.dirname(full) or workspace, exist_ok=True)
-    return full
-
-
-# A button pressed by someone who may only read the workspace, or who reaches
-# no folder of the agent, runs this tool over a read only workspace or none.
-SAVE_REFUSED = "This session cannot save files here, so nothing was made."
+    """Where a track is saved, under AUDIO_SAVE_DIR (``_path_guard``)."""
+    return _path_guard.save_path(AUDIO_SAVE_DIR, save_path, ext="mp3", prefix=prefix,
+                                 root_name="AUDIO_SAVE_DIR")
 
 
 def _save_refusal() -> str | None:
-    """Asked before any paid call: the sentence when the workspace every save
-    is anchored under takes no write (read only, or not there), else None.
-    The vendor is never paid for a file that cannot be kept. An unset
-    ``AUDIO_SAVE_DIR`` is left to ``_get_save_path``'s own error."""
-    if AUDIO_SAVE_DIR and not os.access(AUDIO_SAVE_DIR, os.W_OK):
-        return SAVE_REFUSED
-    return None
+    """Asked before any paid call (``_path_guard.save_refusal``)."""
+    return _path_guard.save_refusal(AUDIO_SAVE_DIR)
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +313,7 @@ async def _eleven_post(path: str, body: dict) -> bytes:
         )
         resp.raise_for_status()
     if not resp.content:
-        raise RuntimeError("ElevenLabs returned no audio")
+        raise _NoAudio("ElevenLabs returned no audio")
     return resp.content
 
 
@@ -353,28 +328,28 @@ def _coerce_number(value, name: str) -> float:
 # Tool handlers
 # ---------------------------------------------------------------------------
 
-async def _handle_compose(args: dict) -> list[TextContent]:
+async def _handle_compose(args: dict) -> list[TextContent] | CallToolResult:
     prompt = (args.get("prompt") or "").strip()
     if not prompt:
-        return [TextContent(type="text", text="Error: prompt is required.")]
+        return _error("Error: prompt is required.")
     if not ELEVENLABS_API_KEY:
-        return [TextContent(type="text", text=_missing_key_msg())]
+        return _error(_missing_key_msg())
 
     try:
         duration = _coerce_number(args.get("duration_seconds", DEFAULT_MUSIC_SECONDS), "duration_seconds")
     except ValueError as e:
-        return [TextContent(type="text", text=f"Error: {e}")]
+        return _error(f"Error: {e}")
     # Explicit range error instead of silent clamping — a paid call should
     # produce what the agent asked for or fail loudly.
     if not MUSIC_MIN_SECONDS <= duration <= MUSIC_MAX_SECONDS:
-        return [TextContent(type="text", text=(
+        return _error(
             f"Error: duration_seconds must be between {MUSIC_MIN_SECONDS} and "
             f"{MUSIC_MAX_SECONDS} (got {duration:g})."
-        ))]
+        )
 
     model = args.get("model", MUSIC_MODELS[0])
     if model not in MUSIC_MODELS:
-        return [TextContent(type="text", text=f"Error: unknown model: {model}")]
+        return _error(f"Error: unknown model: {model}")
     instrumental = bool(args.get("instrumental", False))
 
     body = {
@@ -385,17 +360,22 @@ async def _handle_compose(args: dict) -> list[TextContent]:
     }
     refused = _save_refusal()
     if refused:
-        return [TextContent(type="text", text=refused)]
+        return _error(refused)
     try:
         audio = await _eleven_post("/v1/music", body)
     except httpx.HTTPStatusError as e:
-        return [TextContent(type="text", text=f"Error: {_api_error_message(e)}")]
+        return _error(f"Error: {_api_error_message(e)}")
+    except _LOST as e:
+        return _lost(e)
     except Exception as e:
         logger.exception("Music composition failed: %s", e)
-        return [TextContent(type="text", text=f"Error composing music: {e}")]
+        return _error(f"Error composing music: {e}")
 
-    path = _get_save_path(args.get("save_path"), "music")
-    await asyncio.to_thread(Path(path).write_bytes, audio)
+    try:
+        path = _get_save_path(args.get("save_path"), "music")
+        await asyncio.to_thread(Path(path).write_bytes, audio)
+    except Exception as e:  # noqa: BLE001  # _unsaved logs it
+        return _unsaved(e)
 
     played = await _push_audio_player(path, f"Music: {prompt[:80]}")
     suffix = " Audio player displayed to user." if played else ""
@@ -405,12 +385,12 @@ async def _handle_compose(args: dict) -> list[TextContent]:
     ))]
 
 
-async def _handle_sfx(args: dict) -> list[TextContent]:
+async def _handle_sfx(args: dict) -> list[TextContent] | CallToolResult:
     prompt = (args.get("prompt") or "").strip()
     if not prompt:
-        return [TextContent(type="text", text="Error: prompt is required.")]
+        return _error("Error: prompt is required.")
     if not ELEVENLABS_API_KEY:
-        return [TextContent(type="text", text=_missing_key_msg())]
+        return _error(_missing_key_msg())
 
     body: dict = {"text": prompt, "loop": bool(args.get("loop", False)), "model_id": SFX_MODEL}
 
@@ -418,43 +398,50 @@ async def _handle_sfx(args: dict) -> list[TextContent]:
         try:
             duration = _coerce_number(args["duration_seconds"], "duration_seconds")
         except ValueError as e:
-            return [TextContent(type="text", text=f"Error: {e}")]
+            return _error(f"Error: {e}")
         if not SFX_MIN_SECONDS <= duration <= SFX_MAX_SECONDS:
-            return [TextContent(type="text", text=(
+            return _error(
                 f"Error: duration_seconds must be between {SFX_MIN_SECONDS:g} and "
                 f"{SFX_MAX_SECONDS:g} (got {duration:g})."
-            ))]
+        )
         body["duration_seconds"] = duration
 
     if args.get("prompt_influence") is not None:
         try:
             influence = _coerce_number(args["prompt_influence"], "prompt_influence")
         except ValueError as e:
-            return [TextContent(type="text", text=f"Error: {e}")]
+            return _error(f"Error: {e}")
         if not 0 <= influence <= 1:
-            return [TextContent(type="text", text=(
+            return _error(
                 f"Error: prompt_influence must be between 0 and 1 (got {influence:g})."
-            ))]
+        )
         body["prompt_influence"] = influence
 
     refused = _save_refusal()
     if refused:
-        return [TextContent(type="text", text=refused)]
+        return _error(refused)
     try:
         audio = await _eleven_post("/v1/sound-generation", body)
     except httpx.HTTPStatusError as e:
-        return [TextContent(type="text", text=f"Error: {_api_error_message(e)}")]
+        return _error(f"Error: {_api_error_message(e)}")
+    except _LOST as e:
+        return _lost(e)
     except Exception as e:
         logger.exception("Sound effect generation failed: %s", e)
-        return [TextContent(type="text", text=f"Error generating sound effect: {e}")]
+        return _error(f"Error generating sound effect: {e}")
 
-    path = _get_save_path(args.get("save_path"), "sfx")
-    await asyncio.to_thread(Path(path).write_bytes, audio)
+    try:
+        path = _get_save_path(args.get("save_path"), "sfx")
+        await asyncio.to_thread(Path(path).write_bytes, audio)
+    except Exception as e:  # noqa: BLE001  # _unsaved logs it
+        return _unsaved(e)
 
     played = await _push_audio_player(path, f"SFX: {prompt[:80]}")
     suffix = " Audio player displayed to user." if played else ""
+    length = f"a {body['duration_seconds']:g}s sound effect" if "duration_seconds" in body else (
+        "a sound effect of automatic length")
     return [TextContent(type="text", text=(
-        f"Generated sound effect. Saved to: {path}.{suffix}"
+        f"Generated {length}. Saved to: {path}.{suffix}"
     ))]
 
 

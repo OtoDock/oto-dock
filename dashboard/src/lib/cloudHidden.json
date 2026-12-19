@@ -1,0 +1,149 @@
+{
+  "about": "Every place the dashboard reads the hosted-install flag (`cloud` from /auth/config or the platform settings, a local `cloud` taken from it, `cloudManaged`), by file, with the settings and routes each hidden part uses. cloudHidden.test.ts holds the counts to the code; proxy/tests/auth/test_cloud_walls.py proves the server refuses every listed setting and route on a hosted install.",
+  "files": {
+    "api/auth.ts": {
+      "uses": 2,
+      "hides": [
+        {"what": "The auth answer's field and its default", "settings": [], "routes": []}
+      ]
+    },
+    "pages/admin/PlatformPage.types.ts": {
+      "uses": 1,
+      "hides": [
+        {"what": "The platform settings' field", "settings": [], "routes": []}
+      ]
+    },
+    "components/settings/catalog.ts": {
+      "uses": 4,
+      "hides": [
+        {
+          "what": "The retention switches marked as the operator's on a hosted install",
+          "settings": ["session_retention_enabled", "working_files_retention_enabled", "offboarded_retention_enabled"],
+          "routes": []
+        }
+      ]
+    },
+    "components/settings/useSettingValue.ts": {
+      "uses": 3,
+      "hides": [
+        {
+          "what": "The marked switches read as managed",
+          "settings": ["session_retention_enabled", "working_files_retention_enabled", "offboarded_retention_enabled"],
+          "routes": []
+        }
+      ]
+    },
+    "components/admin/ForwardingBanner.tsx": {
+      "uses": 1,
+      "hides": [
+        {"what": "The reverse proxy banner, a notice", "settings": [], "routes": []}
+      ]
+    },
+    "components/admin/ReleaseBanner.tsx": {
+      "uses": 1,
+      "hides": [
+        {"what": "The new release banner, a notice", "settings": [], "routes": []}
+      ]
+    },
+    "components/admin/forwardingAdvice.ts": {
+      "uses": 7,
+      "hides": [
+        {"what": "The words of the reverse proxy advice", "settings": [], "routes": []}
+      ]
+    },
+    "pages/admin/OtodockTab.tsx": {
+      "uses": 6,
+      "hides": [
+        {
+          "what": "The release check's state and its button",
+          "settings": [],
+          "routes": [
+            {"route": "POST /v1/admin/release-check", "proof": "tests/core/test_release_check.py::test_check_now_on_a_hosted_install_dials_nothing"}
+          ]
+        },
+        {"what": "The plan's line", "settings": [], "routes": []},
+        {
+          "what": "The licence key entry, its release and its re-check",
+          "settings": [],
+          "routes": [
+            {"route": "POST /v1/admin/license", "body": {"license_key": "a.b"}, "refusal": "On OtoDock cloud the plan changes on the OtoDock website."},
+            {"route": "POST /v1/admin/license/deactivate", "body": {}, "refusal": "On OtoDock cloud the plan changes on the OtoDock website."},
+            {"route": "POST /v1/admin/license/recheck", "body": {}, "refusal": "On OtoDock cloud the plan changes on the OtoDock website."}
+          ]
+        }
+      ]
+    },
+    "pages/admin/SecurityTab.tsx": {
+      "uses": 3,
+      "hides": [
+        {"what": "The words of the reverse proxy advice", "settings": [], "routes": []},
+        {
+          "what": "Require two-factor, the passkey mode, the password policy, and SMTP with its test",
+          "settings": [
+            "require_2fa", "passkey_login_mode", "password_min_score", "password_min_length",
+            "smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_from", "smtp_tls"
+          ],
+          "routes": [
+            {"route": "POST /v1/admin/smtp/test", "body": {"host": "localhost", "port": 1, "user": "", "password": "", "from_addr": "", "tls": false}, "refusal": "OtoDock cloud manages this setting."}
+          ]
+        },
+        {
+          "what": "Turnstile's keys when the environment does not manage them",
+          "settings": ["turnstile_site_key", "turnstile_secret_key"],
+          "routes": []
+        }
+      ]
+    },
+    "pages/admin/SystemSettingsTab.tsx": {
+      "uses": 2,
+      "hides": [
+        {
+          "what": "Storage and retention, with its run now button",
+          "settings": [
+            "session_retention_enabled", "session_retention_days",
+            "working_files_retention_enabled", "working_files_retention_days"
+          ],
+          "routes": [
+            {"route": "POST /v1/admin/retention/run-now", "body": {"dry_run": true}, "refusal": "OtoDock cloud manages this setting."}
+          ]
+        },
+        {
+          "what": "Storage quotas",
+          "settings": ["quota_shared_folder_mb", "quota_user_folder_mb", "quota_shared_folder_inodes", "quota_user_folder_inodes"],
+          "routes": []
+        }
+      ]
+    },
+    "pages/admin/McpServersPage.row.tsx": {
+      "uses": 3,
+      "hides": [
+        {
+          "what": "Keep running, twice",
+          "settings": [],
+          "routes": [
+            {"route": "PUT /v1/admin/mcps/any-tool/docker/keep-running", "body": {"keep": true}, "refusal": "Keep running is unavailable on hosted OtoDock."}
+          ]
+        },
+        {
+          "what": "The local network row",
+          "settings": [],
+          "routes": [
+            {"route": "PUT /v1/admin/mcps/{name}/network-access", "proof": "tests/mcp/test_network_exit.py::test_the_switch_is_the_approval_closed_by_default_and_on_a_hosted_install"}
+          ]
+        }
+      ]
+    },
+    "pages/admin/UsersPage.tsx": {
+      "uses": 1,
+      "hides": [
+        {
+          "what": "The LAN-only switch",
+          "settings": [],
+          "routes": [
+            {"route": "PUT /v1/admin/users/any-person/local-only", "body": {"local_only": true}, "refusal": "A hosted install has no local network to limit a sign-in to."}
+          ]
+        }
+      ]
+    }
+  }
+}

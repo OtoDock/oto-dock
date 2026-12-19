@@ -20,8 +20,8 @@ for them is the upgrade.
 <!-- supported-versions:begin -->
 | Version | Supported |
 | ------- | --------- |
-| 2.0.x (the latest release line) | Yes |
-| 1.x and earlier | No |
+| 2.1.x (the latest release line) | Yes |
+| 2.0.x and earlier | No |
 <!-- supported-versions:end -->
 
 The table is rewritten by the release tooling at every release.
@@ -114,7 +114,9 @@ Especially interesting to us:
 No release reaches this repository until the maintainers' release gate has
 passed on the exact commit that ships:
 
-- the proxy, dashboard, audio, phone and satellite test suites
+- the audio, phone and satellite test suites
+- the proxy and dashboard test suites, in this repository's own `ci` workflow
+  on the exact tree that ships
 - ruff, shellcheck, hadolint, actionlint and gitleaks
 - Dependabot alerts, pip-audit, npm audit and trivy on every lockfile and
   Dockerfile

@@ -1,0 +1,242 @@
+{
+ "admin": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "editor": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "manager": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "master-key": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "session": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "user-session": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "status": "ok"
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "status": "ok"
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ },
+ "viewer": {
+  "fx-personal/agent": {
+   "detail": "This agent does not take 'agent' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user.",
+   "status": 400
+  },
+  "fx-personal/user": {
+   "status": "ok"
+  },
+  "fx-shared/agent": {
+   "detail": "Agent-scoped tasks require editor, manager, or admin role for this agent.",
+   "status": 403
+  },
+  "fx-shared/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-shared/user": {
+   "detail": "This agent does not take 'user' tasks. Its scopes are agent.",
+   "status": 400
+  },
+  "fx-tasks/agent": {
+   "detail": "Agent-scoped tasks require editor, manager, or admin role for this agent.",
+   "status": 403
+  },
+  "fx-tasks/team": {
+   "detail": "This agent does not take 'team' tasks. Its scopes are user, agent.",
+   "status": 400
+  },
+  "fx-tasks/user": {
+   "status": "ok"
+  }
+ }
+}

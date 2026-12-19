@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FileNode } from '../../api/agents'
-import { apiFetch } from '../../api/auth'
 import { apiJson } from '../../lib/http/apiJson'
+import { clickDownload } from '../../lib/http/download'
 import { getFileKind } from '../../lib/fileTypes'
+import { matchesFile, onFileUpdate } from '../../lib/fileUpdates'
 import { encodePathSegments } from '../../lib/paths'
 import { useCollaboraLiveReload } from '../../hooks/useCollaboraLiveReload'
 import { postSaveAndWait, useCollaboraIdle } from '../../hooks/useCollaboraIdle'
@@ -12,7 +13,12 @@ import VideoPlayer from '../chat/media/VideoPlayer'
 import AudioPlayer from '../chat/media/AudioPlayer'
 import { STAGE_FRAME, STAGE_TEXT, STAGE_TEXT_MUTED } from '../chat/media/stage'
 import CollaboraFrame, { type CollaboraFrameData } from '../chat/media/CollaboraFrame'
+import DocumentChangedBar, { DocumentNote } from '../chat/media/DocumentChangedBar'
+import { overOneSave, readOnlyOver, RENEW_REFUSED, useDocumentChanged } from '../chat/media/documentChanged'
+import { registerPaneSave } from '../../store/documentPaneStore'
 import Button from '../ui/Button'
+import Viewer from '../viewer/Viewer'
+import { VIEWER_KIND, viewerKind } from '../viewer/viewerSource'
 
 interface Props {
   agent: string
@@ -26,8 +32,9 @@ interface Props {
  * `FilePreviewPortal` chrome.
  *
  * - text  → embedded `FileEditor` (writable if `canWrite`)
- * - image → centered `<img>` with object-contain
- * - document → Collabora iframe (WOPI flow). Each load mints (the first,
+ * - picture and PDF → the platform's viewer, read through the preview's own
+ *   Download link and its check
+ * - Office document → Collabora iframe (WOPI flow). Each load mints (the first,
  *   Reload, a `file_updated` reload, the idle recovery), so a reload opens
  *   the file's newest document; React Query invalidation on the file tree
  *   does NOT re-derive the iframe key.
@@ -52,8 +59,8 @@ export default function FilePreviewBody({ agent, node, canWrite, onClose }: Prop
     )
   }
 
-  if (kind === 'image') {
-    return <ImagePreview agent={agent} node={node} downloadUrl={downloadUrl} onClose={onClose} />
+  if (viewerKind(node.name)) {
+    return <ViewerPreview agent={agent} node={node} downloadUrl={downloadUrl} onClose={onClose} />
   }
 
   if (kind === 'video') {
@@ -79,10 +86,12 @@ export default function FilePreviewBody({ agent, node, canWrite, onClose }: Prop
 }
 
 // ---------------------------------------------------------------------------
-// Image preview
+// Picture and PDF: the platform's viewer, which reads the file through the
+// link the header's Download uses (the same check), and reads it again when
+// the file changes, keeping the page and the zoom.
 // ---------------------------------------------------------------------------
 
-function ImagePreview({
+function ViewerPreview({
   agent,
   node,
   downloadUrl,
@@ -93,48 +102,23 @@ function ImagePreview({
   downloadUrl: string
   onClose: () => void
 }) {
-  const [src, setSrc] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    let blobUrl: string | null = null
-    let cancelled = false
-    apiFetch(`/v1/agents/${encodeURIComponent(agent)}/files/${encodePathSegments(node.path)}`)
-      .then(async (res) => {
-        if (!res.ok) throw new Error('Could not load the image.')
-        const blob = await res.blob()
-        blobUrl = URL.createObjectURL(blob)
-        // If we unmounted before the fetch resolved, the cleanup already ran
-        // (with blobUrl still null) — revoke here so this URL isn't orphaned.
-        if (cancelled) {
-          URL.revokeObjectURL(blobUrl)
-          blobUrl = null
-          return
-        }
-        setSrc(blobUrl)
-      })
-      .catch((e) => !cancelled && setError(e instanceof Error ? e.message : String(e)))
-    return () => {
-      cancelled = true
-      if (blobUrl) URL.revokeObjectURL(blobUrl)
-    }
-  }, [agent, node.path])
+  const kind = viewerKind(node.name) ?? VIEWER_KIND.picture
+  const [reloadKey, setReloadKey] = useState(0)
+  const reload = useCallback(() => setReloadKey((k) => k + 1), [])
+  useEffect(() => onFileUpdate((u) => {
+    if (matchesFile(u, { agentSlug: agent, relPath: node.path })) reload()
+  }), [agent, node.path, reload])
+  const link = `/v1/agents/${encodeURIComponent(agent)}/files/${encodePathSegments(node.path)}?download=true`
 
   return (
-    <FilePreviewPortal filename={node.name} onClose={onClose} downloadUrl={downloadUrl} bodyBg={STAGE_FRAME}>
-      <div className="h-full w-full flex items-center justify-center p-4 overflow-hidden">
-        {error && <span className={`${STAGE_TEXT} text-sm`}>{error}</span>}
-        {!error && !src && (
-          <span className={`${STAGE_TEXT_MUTED} text-sm`}>Loading…</span>
-        )}
-        {src && (
-          <img
-            src={src}
-            alt={node.name}
-            className="max-w-full max-h-full object-contain rounded-card shadow-elevation-2"
-          />
-        )}
-      </div>
+    <FilePreviewPortal filename={node.name} onClose={onClose} downloadUrl={downloadUrl} onReload={reload}
+      bodyBg={kind === VIEWER_KIND.picture ? STAGE_FRAME : 'bg-surface-sunken'}>
+      <Viewer
+        item={{ name: node.name, kind, link }}
+        reloadKey={reloadKey}
+        label={node.name}
+        onDownload={() => clickDownload(downloadUrl, node.name)}
+      />
     </FilePreviewPortal>
   )
 }
@@ -219,27 +203,43 @@ function DocumentPreview({
   const loadId = `${agent}|${node.path}|${canWrite}|${loadKey}`
   const [failed, setFailed] = useState<{ load: string; message: string } | null>(null)
   const error = failed?.load === loadId ? failed.message : null
+  // The bound a load's document is over, which opens it to read only.
+  const [over, setOver] = useState<{ load: string; bytes: number } | null>(null)
   const reload = useCallback(() => setLoadKey((k) => k + 1), [])
   const hostRef = useRef<HTMLDivElement | null>(null)
 
   // Live-reload when another user changes this same file,
-  // dirty-guarded so unsaved edits are never silently discarded.
-  const { iframeRef, reloadAvailable, doReload, modifiedRef } = useCollaboraLiveReload({
+  // dirty-guarded so unsaved edits are never silently discarded, and never
+  // while the bar shows.
+  const barShownRef = useRef(false)
+  const { iframeRef, reloadAvailable, doReload, clearReload, modifiedRef } = useCollaboraLiveReload({
     agentSlug: agent,
     relPath: node.path,
     reload,
+    holdRef: barShownRef,
   })
+  // A save the server refused for this load's document, or a change under
+  // unsaved edits: the bar, as the chat pane shows it. The next load after
+  // "Open the new version" mints ``fresh``.
+  const { bar, renewRefused, onRenewRefused, dismissRenewRefused } = useDocumentChanged({
+    loadKey, url: frame?.url, reloadAvailable, clearReload, holdRef: barShownRef,
+  })
+  const freshNext = useRef(false)
 
   useEffect(() => {
     let cancelled = false
-    apiJson<{ wopi_url: string; access_token: string; access_token_ttl: number }>('/v1/documents/wopi-url', {
+    const fresh = freshNext.current
+    freshNext.current = false
+    apiJson<{ wopi_url: string; access_token: string; access_token_ttl: number; read_only_over?: number }>('/v1/documents/wopi-url', {
       method: 'POST',
-      json: { file_path: node.path, agent, edit: canWrite },
+      json: { file_path: node.path, agent, edit: canWrite, ...(fresh ? { fresh: true } : {}) },
     }, 'Could not open the document')
       .then((data) => {
         if (cancelled) return
         setFrame({ url: data.wopi_url, token: data.access_token, ttl: data.access_token_ttl })
         setFrameKey(loadKey)
+        const bytes = readOnlyOver(data)
+        setOver(bytes ? { load: loadId, bytes } : null)
       })
       .catch((e) => {
         if (cancelled) return
@@ -253,17 +253,22 @@ function DocumentPreview({
   }, [agent, node.path, canWrite, loadKey, loadId])
 
   // Collabora's idle end: a resume in place when it can, else a fresh mint.
-  // Not while the Reload banner is up (the person decides); unsaved edits
-  // are saved first (bounded).
+  // Not while the bar shows (the person decides); unsaved edits are saved
+  // first (bounded).
   const recoverIdle = useCallback(() => {
-    if (reloadAvailable) return
+    if (barShownRef.current) return
     void (async () => {
       const win = iframeRef.current?.contentWindow
       if (modifiedRef.current && win) await postSaveAndWait(win, 5000)
       doReload()
     })()
-  }, [reloadAvailable, iframeRef, modifiedRef, doReload])
-  useCollaboraIdle({ iframeRef, hostRef, loadKey, token: frame?.token, recover: recoverIdle })
+  }, [iframeRef, modifiedRef, doReload])
+  useCollaboraIdle({ iframeRef, hostRef, loadKey, token: frame?.token, editorUrl: frame?.url, recover: recoverIdle, onRenewRefused })
+  // A sign-out on this device saves this document first, as it does the pane's.
+  useEffect(() => registerPaneSave(`file:${agent}/${node.path}`, async () => {
+    const win = iframeRef.current?.contentWindow
+    return modifiedRef.current && win ? postSaveAndWait(win, 5000) : true
+  }), [agent, node.path, iframeRef, modifiedRef])
 
   return (
     <FilePreviewPortal
@@ -273,12 +278,11 @@ function DocumentPreview({
       onReload={reload}
     >
       <div ref={hostRef} className="relative h-full w-full bg-surface-sunken">
-        {reloadAvailable && (
-          <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-2 px-3 py-1.5 bg-status-warning-bg text-status-warning-fg border-b border-status-warning-border text-xs">
-            <span>This document changed. Reload to see the latest. Your unsaved edits will be lost.</span>
-            <Button size="xs" className="shrink-0" onClick={doReload}>
-              Reload
-            </Button>
+        {(bar || renewRefused || over?.load === loadId) && (
+          <div className="absolute top-0 inset-x-0 z-20 flex flex-col">
+            {bar && <DocumentChangedBar state={bar} onOpenNew={() => { freshNext.current = true; doReload() }} />}
+            {renewRefused && <DocumentNote text={RENEW_REFUSED} onDismiss={dismissRenewRefused} />}
+            {over?.load === loadId && <DocumentNote text={overOneSave(over.bytes)} onDismiss={() => setOver(null)} />}
           </div>
         )}
         {error && (

@@ -13,6 +13,7 @@
   "handed_back": [
    {
     "agent": "term-handback",
+    "allow_live_turn": true,
     "allow_pty": false,
     "allow_ws": false,
     "chat_id": "chat-back",
@@ -39,7 +40,7 @@
     "sid-back",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ],
@@ -47,7 +48,7 @@
     "sid-drop",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ],
@@ -55,7 +56,7 @@
     "sid-capped",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -99,7 +100,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -180,7 +180,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }
@@ -235,7 +234,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [],
     "title_armed": true,
     "turn_open": false
    }

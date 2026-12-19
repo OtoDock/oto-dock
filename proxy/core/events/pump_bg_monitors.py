@@ -71,18 +71,34 @@ def compose_agent_nudge(count: int, labels: list[str] | None = None) -> str:
             f"Please review the results and continue.")
 
 
-def compose_command_nudge(count: int, labels: list[str] | None = None) -> str:
+def still_running_note(count: int) -> str:
+    """The sentence a review sent while ``count`` background jobs still run
+    ends with, so the agent does not read a half-written output as final
+    ("" with none). Both review roads end with it: the chat monitor's
+    (``compose_command_nudge``) and the task producer's."""
+    if not count:
+        return ""
+    return f" Note: {count} background job(s) are still running — do not treat their output as final."
+
+
+def compose_command_nudge(count: int, labels: list[str] | None = None, *, still_running: int = 0) -> str:
     """The bg-command completion nudge — single composition point (see
-    compose_agent_nudge)."""
+    compose_agent_nudge). ``still_running``: the jobs that run on beside the
+    ones it names (a stall's review)."""
     listed = format_job_list(labels or [])
     if listed:
         return (f"Your {count} background command(s) have finished: {listed}. "
-                f"Review their output and continue with the task.")
+                f"Review their output and continue with the task.") + still_running_note(still_running)
     return (f"Your {count} background command(s) have finished. "
-            f"Review their output and continue with the task.")
+            f"Review their output and continue with the task.") + still_running_note(still_running)
 
 
 _bg_monitors_running: set[str] = set()  # session_ids with an active bg-agent monitor
+
+# With a finished command the agent has not seen and nothing moving for this
+# long, the review of what finished runs while the rest runs on, on an engine
+# that does not review by itself. The task producer's stall review reads it.
+STALL_REVIEW_S = 120.0
 
 # Grace window for the CLI's OWN self-wake review turn (Claude ≥2.1.243):
 # after a background cohort resolves, the CLI wakes itself and reviews the
@@ -379,8 +395,8 @@ async def _bg_agent_monitor_impl(
         return None
 
     # Which agents finished — so the model can tell each completion apart
-    # (dogfooding find 2026-08-27: the count-only nudge made an agent read a
-    # still-running sibling's output file). Labels were captured at spawn.
+    # (a count-only nudge makes an agent read a still-running sibling's
+    # output file). Labels were captured at spawn.
     labels = [reg.label_for(t) for t in owed]
     count = len(owed)
     nudge = compose_agent_nudge(count, labels)
@@ -540,8 +556,33 @@ async def _bg_command_monitor_impl(
         "BG command monitor started: session=%s, "
         "chat=%s, count=%s", session_id[:8], chat_id[:8], count
     )
+    # A finished command the agent has not seen, beside one that runs on, is
+    # reviewed once nothing has moved for the stall's time, on an engine that
+    # does not review it by itself. A stall whose review is not sent watches
+    # the rest on (``watch_on``), and stalls again only once something moved.
+    wakes = await _self_wakes(layer, session_id)
+    state, moved_at = (bgreg.pending_count, bgreg.unsurfaced_count), time.monotonic()
+    held = False
+
+    def stalled() -> bool:
+        nonlocal state, moved_at, held
+        now = (bgreg.pending_count, bgreg.unsurfaced_count)
+        if now != state:
+            state, moved_at, held = now, time.monotonic(), False
+            return False
+        return (not wakes and not held and bool(bgreg.unsurfaced_count)
+                and time.monotonic() - moved_at >= STALL_REVIEW_S)
+
+    def watch_on() -> bool:
+        nonlocal held
+        held = stall and bgreg.has_pending
+        if held:
+            logger.info("BG command monitor: no review now — watching the %s command(s) "
+                        "still running (session=%s)", bgreg.pending_count, session_id[:8])
+        return held
 
     while True:
+        stall = False
         while (time.monotonic() - start) < MAX_WAIT:
             if not bgreg.has_pending:
                 break
@@ -553,10 +594,12 @@ async def _bg_command_monitor_impl(
             # drain_bg_commands backs off and returns False (the turn's own
             # translator resolves completions meanwhile); we just retry next poll.
             progressed = await layer.drain_bg_commands(session_id, budget=POLL_INTERVAL)
+            if stall := stalled():
+                break
             if not progressed and bgreg.has_pending:
                 await asyncio.sleep(0.3)  # nothing ready — back off before re-draining
 
-        if bgreg.has_pending:
+        if bgreg.has_pending and not stall:
             # Past the fast phase a still-running job is polled slowly, up to
             # the background-work ceiling: its completion frame lands on this
             # stdout and nobody else reads it between turns, and the idle
@@ -575,10 +618,16 @@ async def _bg_command_monitor_impl(
                     logger.info("BG command monitor: session %s gone, exiting", session_id[:8])
                     return None
                 progressed = await layer.drain_bg_commands(session_id, budget=POLL_INTERVAL)
+                if stall := stalled():
+                    break
                 if bgreg.has_pending and not progressed:
                     await asyncio.sleep(SLOW_POLL)
 
-        if bgreg.has_pending:
+        if stall:
+            logger.info("BG command monitor: %s command(s) finished beside %s still running, "
+                        "nothing moved for %.0fs — reviewing what finished (session=%s)",
+                        bgreg.unsurfaced_count, bgreg.pending_count, STALL_REVIEW_S, session_id[:8])
+        elif bgreg.has_pending:
             logger.warning(
                 "BG command monitor: %s command(s) still pending "
                 "at the background-work ceiling — giving up (no nudge)", bgreg.pending_count
@@ -592,6 +641,8 @@ async def _bg_command_monitor_impl(
         # commands it inherits (pending plus unseen); the checks below then read
         # what is left once that window closes.
         if await _wait_report_window(layer, session_id, chat_id) is None:
+            if watch_on():
+                continue
             return None
 
         # The user STOPPED this chat's last turn (graceful abort keeps the CLI —
@@ -603,6 +654,8 @@ async def _bg_command_monitor_impl(
                 "BG command monitor: last turn aborted by the user — skipping "
                 "nudge for chat=%s", chat_id[:8]
             )
+            if watch_on():
+                continue
             return None
 
         # Self-wake supersession — mirror of the subagent monitor: the CLI's own
@@ -621,6 +674,9 @@ async def _bg_command_monitor_impl(
                 "stands down (session=%s)", session_id[:8]
             )
             return None
+        # A turn meanwhile read what the stall found finished.
+        if not bgreg.unsurfaced_count and watch_on():
+            continue
         break
 
     # Every completion landed inside a later turn (the turn-start reset keeps
@@ -640,7 +696,8 @@ async def _bg_command_monitor_impl(
     # A later turn's command joined this monitor: the cohort is what the
     # registry resolved, not the count the first turn started with.
     count = max(count, len(labels))
-    nudge = compose_command_nudge(count, labels)
+    still_running = bgreg.pending_count
+    nudge = compose_command_nudge(count, labels, still_running=still_running)
 
     # Path 1: WS connected — deliver as a server turn via the notify queue. The
     # per-command badges are already cleared (resolve_bg_command), so unlike the
@@ -653,6 +710,7 @@ async def _bg_command_monitor_impl(
             "chat_id": chat_id,
             "count": count,
             "labels": labels,
+            "still_running": still_running,
         })
         logger.info("BG command monitor: nudge queued for session=%s", session_id[:8])
         return None

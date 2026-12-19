@@ -8,6 +8,7 @@ through this contract.
 
 import asyncio
 import contextlib
+import contextvars
 from abc import abstractmethod
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -64,6 +65,10 @@ from core.permission_modes import (
     terminal_mode as terminal_mode,
 )
 from core.remote_engine_adapter import (  # noqa: F401
+    SOUND_ACCOUNT,
+    SOUND_ENDPOINT,
+    SOUND_ENGINE,
+    SOUND_MODEL,
     RemoteEngineAdapter,
     RemoteStartContext,
     RemoteStartPlan,
@@ -77,6 +82,42 @@ from core.remote_engine_adapter import (  # noqa: F401
 # reads the session as dead: a satellite is back about a second after a
 # network blip, and a person's send must not wait for the whole grace.
 RECONNECT_WAIT_S = 10.0
+
+
+
+#: The holder of a turn's prompt and of the stored records it carries (a
+#: page's pump): a layer tells it right before it writes the prompt's frame
+#: (``prompt_handed``), and when the session refused that frame
+#: (``prompt_refused``). The holder puts back what it carries only while its
+#: prompt was not handed over, so a record is never both sent and put back.
+_prompt_watch: contextvars.ContextVar = contextvars.ContextVar("prompt_watch", default=None)
+
+
+@contextlib.contextmanager
+def watching_prompt(watch):
+    """``watch`` hears of the sends inside the block (its ``handed`` and
+    ``refused``)."""
+    token = _prompt_watch.set(watch)
+    try:
+        yield
+    finally:
+        _prompt_watch.reset(token)
+
+
+def prompt_handed() -> bool:
+    """A layer is about to write the turn's prompt, with no await before the
+    write: False when its holder put the records it carries back meanwhile,
+    and the layer then sends nothing."""
+    watch = _prompt_watch.get()
+    return True if watch is None else bool(watch.handed())
+
+
+def prompt_refused() -> None:
+    """The session refused the frame just written (no session, no process,
+    no link): the prompt was not handed over."""
+    watch = _prompt_watch.get()
+    if watch is not None:
+        watch.refused()
 
 
 class ExecutionLayer(Engine):
@@ -127,12 +168,13 @@ class ExecutionLayer(Engine):
         layer's ``_send_turn``: after each turn the platform's ``turn_end``
         (``session_events``) may answer "continue with this reason", and the
         reason runs as a follow-up turn on the same session — the
-        proxy-driven twin of a ``Stop`` hook block (HOOKS.md "Shapes per
-        event"). A follow-up turn keeps the settle window and drops the
-        per-message extras (attached images, barge-in, the time prefix).
+        proxy-driven twin of a ``Stop`` hook block.
+        A follow-up turn keeps the settle window and that someone waits on
+        the line (``spoken``), and drops the per-message extras (attached
+        images, barge-in, the time prefix).
         """
         from core.session import session_events
-        keep = {k: v for k, v in kwargs.items() if k == "settle_after_result"}
+        keep = {k: v for k, v in kwargs.items() if k in ("settle_after_result", "spoken")}
         first = True
 
         async def _turn(text: str):
@@ -179,6 +221,22 @@ class ExecutionLayer(Engine):
         live turn's stdin, which the CLI consumes at its next tool boundary.
         """
         return False
+
+    def hears_recording(self, session_id: str, files: list[dict]) -> bool:
+        """Whether the session's engine takes one of a message's own
+        ``files`` (``TurnInput.files``) as sound, or tells the chat why it
+        cannot: then the message waits for the next reply, whose send
+        decides, instead of steering in. Default: no engine listens."""
+        return False
+
+    async def sound_refusal(self, session_id: str) -> str:
+        """Whether the session may hand its model sound now: "" when it
+        may, else why (``SOUND_ENGINE``, ``SOUND_MODEL``, ``SOUND_ENDPOINT``,
+        ``SOUND_ACCOUNT``), the engine's own answer
+        (``RemoteEngineAdapter.sound_refusal``), read at this call. Asked by
+        the listen hook (``api/hooks/listen.py``). Default: no engine of this
+        layer takes sound."""
+        return SOUND_ENGINE
 
     async def interrupt_for_queued(self, session_id: str) -> bool:
         """Stop-and-send: gracefully stop the in-flight turn so a just-queued
@@ -254,6 +312,12 @@ class ExecutionLayer(Engine):
         """
 
     # --- Session ownership (the registry's view of who holds a session) ---
+
+    @abstractmethod
+    def record_of(self, session_id: str) -> object | None:
+        """The record this layer holds for ``session_id``, None for none. By
+        identity: ``core/session/session_closing.py`` tells two lives of one
+        id apart by it. Synchronous, one key."""
 
     @abstractmethod
     def owns_session(self, session_id: str) -> bool:

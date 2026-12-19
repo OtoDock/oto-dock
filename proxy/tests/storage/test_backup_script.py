@@ -15,6 +15,7 @@ import ast
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from storage.identity.credential_keys import _fingerprint
 from tests.deploy.fake_docker import write_fake
 
 REPO = Path(__file__).resolve().parents[3]
@@ -37,7 +39,8 @@ PG = {"id": "pg-t2", "name": "otodock-otodock-postgres-1",
       "labels": {"com.docker.compose.project": "otodock", "com.docker.compose.service": "otodock-postgres"}}
 PG_T1 = {"id": "pg-t1", "name": "otodock-postgres",
          "labels": {"com.docker.compose.project": "oto-dock", "com.docker.compose.service": "postgres"}}
-KEYS = json.dumps({"a" * 32: "JWT_SECRET"})
+# The record of the install's keys: the JWT_SECRET of the world's env file.
+KEYS = json.dumps({_fingerprint("s3cret"): "JWT_SECRET"})
 # The one file a run keeps in the output folder beside its run directories.
 LOCK = ".backup.lock"
 
@@ -85,6 +88,12 @@ def world(tmp_path):
 def _env(tmp_path, containers, out=None, env=None) -> dict:
     bindir = tmp_path / "bin"
     write_fake(bindir)
+    # The key function runs on this host's python3 when the install has no venv
+    # of its own: the test's own interpreter, which has the server's loader.
+    host_python = shutil.which("python3", path=os.environ.get("PATH")) or sys.executable
+    (bindir / "python3").write_text(f'#!/bin/sh\ncase "$*" in *dotenv*) exec "{sys.executable}" "$@" ;; esac\n'
+                                    f'exec "{host_python}" "$@"\n')
+    (bindir / "python3").chmod(0o755)
     world = tmp_path / "world"
     e = {k: v for k, v in os.environ.items()
          if not k.startswith(("POSTGRES_", "OTODOCK_", "PLATFORM_", "PROXY_"))}
@@ -96,6 +105,8 @@ def _env(tmp_path, containers, out=None, env=None) -> dict:
                                     "vol-sessions": str(world / "sessions")}),
         "FAKE_DB_VERSION": "1.8.0",
         "FAKE_KEYS": KEYS,
+        "FAKE_SERVER_PYTHON": sys.executable,
+        "FAKE_IMAGE_PYTHON": sys.executable,
         "OTODOCK_BACKUP_DIR": str(out or tmp_path / "backups"),
         "OTODOCK_BACKUP_RETAIN": "0",
         # Bare metal reads the install's ssh keys folder: point it away from this checkout's.
@@ -168,12 +179,25 @@ def test_a_proxy_without_a_sessions_volume_skips_the_tree_and_says_so(tmp_path, 
     assert manifest(d)["agents"] == "present"
 
 
+def test_a_part_the_install_does_not_have_is_named(tmp_path, world):
+    """A part the server mounts no volume for (an older server has no
+    document versions) is not in the run, and the run says so."""
+    r = run(tmp_path, containers=[PG, proxy(world)])
+    assert r.returncode == 0, r.stderr
+    for name, path in (("previews", "/opt/otodock/preview-snapshots"), ("tools", "/opt/otodock/mcps/community")):
+        assert f"{name}.tar.gz: not in this backup, the server mounts no volume at {path}." in r.stdout
+    assert manifest(runs(tmp_path / "backups")[0])["previews"] == "skipped"
+    assert "agents.tar.gz: not in this backup" not in r.stdout
+
+
 def test_the_tree_is_read_inside_the_running_proxy(tmp_path, world):
     r = run(tmp_path, containers=[PG, proxy(world)])
     assert r.returncode == 0, r.stderr
     execs = [c for c in calls(tmp_path) if c[0] == "exec"]
     assert any(c[1:3] == ["-i", "proxy-t2"] and "python3" in c for c in execs)
-    assert not any(c[0] == "run" for c in calls(tmp_path))
+    # The one run is the key function's, on the env file's text alone: no volume is mounted.
+    assert [c for c in calls(tmp_path) if c[0] == "run"] == [
+        c for c in calls(tmp_path) if c[0] == "run" and "/opt/otodock/proxy/venv/bin/python" in c and "-v" not in c]
 
 
 def test_a_stopped_proxy_is_served_by_a_one_off_container_on_its_image(tmp_path, world):
@@ -262,6 +286,239 @@ def test_the_postgres_container_can_be_named_outright(tmp_path, world):
     r = run(tmp_path, containers=[PG, {**PG_T1, "running": False}], out=tmp_path / "b3",
             env={**host, "OTODOCK_POSTGRES_CONTAINER": "otodock-postgres"})
     assert r.returncode == 1 and "is not running (exited)" in r.stderr
+
+
+# ── the key ──────────────────────────────────────────────────────────────────
+
+def test_a_backup_whose_env_file_lacks_a_key_is_named(tmp_path, world):
+    """The record names the install's key and the pass's mark says every
+    secret is under it: an env file without that key opens nothing (a key
+    set only in the environment). The backup is written, named, and ends 3."""
+    key = _fingerprint("the install's own key")
+    keys = json.dumps({key: "CREDENTIAL_ENCRYPTION_KEY entry 1", _fingerprint("s3cret"): "JWT_SECRET"})
+    r = run(tmp_path, containers=[PG, proxy(world)], env={"FAKE_KEYS": keys, "FAKE_ROWS_KEY": key})
+    assert r.returncode == 3
+    assert (f"This backup cannot open the stored passwords and sign-ins: {world / 'env'} lacks their key "
+            f"(missing: CREDENTIAL_ENCRYPTION_KEY entry 1 {key[:8]}…). Put its line back, or add it. Then run "
+            "the backup again.") in " ".join(r.stderr.split())
+    (d,) = runs(tmp_path / "backups")
+    assert manifest(d)["credential_rows_key"] == key and manifest(d)["complete"] == "1"
+    assert manifest(d)["credential_keys_held"] == "0"
+    (world / "env").write_text("JWT_SECRET=s3cret\nCREDENTIAL_ENCRYPTION_KEY=the install's own key\n")
+    r = run(tmp_path, containers=[PG, proxy(world)], out=tmp_path / "b2", env={"FAKE_KEYS": keys, "FAKE_ROWS_KEY": key})
+    assert r.returncode == 0, r.stderr
+    assert "cannot open the stored passwords" not in r.stderr
+    assert "credential_keys_held" not in manifest(runs(tmp_path / "b2")[0])
+
+
+def test_a_key_check_that_cannot_run_or_is_skipped_says_so(tmp_path, world):
+    """The key function printed nothing (the server's Python did not run):
+    that is no proof a key is missing, and no proof it is there. The run
+    says it could not check and ends 3. A run with nothing to check the
+    file with, or no record to check it against, says it did not check."""
+    broken = tmp_path / "broken" / "python"
+    broken.parent.mkdir()
+    broken.write_text("#!/bin/sh\nexit 1\n")
+    broken.chmod(0o755)
+    r = run(tmp_path, containers=[PG, proxy(world)], env={"FAKE_SERVER_PYTHON": str(broken)})
+    assert r.returncode == 3, r.stderr
+    said = " ".join(r.stderr.split())
+    assert (f"The keys to the stored passwords and sign-ins in {world / 'env'} could not be checked: the server's "
+            "Python did not run. Check that the file holds the CREDENTIAL_ENCRYPTION_KEY line.") in said
+    assert "lacks their key" not in said
+    assert manifest(runs(tmp_path / "backups")[0])["credential_keys_held"] == "0"
+    r = run(tmp_path, containers=[PG, proxy(world)], out=tmp_path / "b2", env={"FAKE_KEYS": ""})
+    assert r.returncode == 0 and "credential keys: not checked, the database holds no record of them." in r.stdout
+
+
+def test_runs_without_the_keys_never_push_out_a_run_that_holds_them(tmp_path, world):
+    """Every night's run ends 3 while the key line is lost: the runs that
+    held it are the only copy a person has. A run without the keys counts
+    against the other runs without them, never against those that hold
+    them."""
+    out = tmp_path / "backups"
+    out.mkdir(mode=0o700)
+    with_key = _old_run(out, "otodock-2.1.0-20261101-000000", 1)
+    older = _old_run(out, "otodock-2.1.0-20261031-000000", 0)
+    without = [_old_run(out, f"otodock-2.1.0-202611{d:02d}-000000", d, extra={"manifest": (
+        "otodock_version=2.1.0\nagents=present\nsessions=present\ncredential_keys_held=0\ncomplete=1\n")})
+        for d in range(2, 16)]
+    r = run(tmp_path, containers=[PG, proxy(world)], env={"OTODOCK_BACKUP_RETAIN": "14"})
+    assert r.returncode == 0, r.stderr
+    assert with_key.exists() and older.exists()
+    assert [d.exists() for d in without] == [False] + [True] * 13
+
+
+def test_a_mark_set_while_the_dump_runs_is_left_out(tmp_path, world):
+    """pg_dump reads one snapshot taken as it starts, and the server's pass
+    may set its mark after that: the dump can then hold values under the
+    sign-in secret. A mark the reads before and after the dump disagree on
+    is left out of the manifest; one set before the dump is kept."""
+    key = _fingerprint("the install's own key")
+    keys = json.dumps({key: "CREDENTIAL_ENCRYPTION_KEY entry 1", _fingerprint("s3cret"): "JWT_SECRET"})
+    (world / "env").write_text("JWT_SECRET=s3cret\nCREDENTIAL_ENCRYPTION_KEY=the install's own key\n")
+    r = run(tmp_path, containers=[PG, proxy(world)], env={"FAKE_KEYS": keys, "FAKE_DUMP_SETS_ROWS_KEY": key})
+    assert r.returncode == 0, r.stderr
+    (d,) = runs(tmp_path / "backups")
+    assert "credential_rows_key" not in manifest(d)
+    r = run(tmp_path, containers=[PG, proxy(world)], out=tmp_path / "b2", env={"FAKE_KEYS": keys})
+    assert r.returncode == 0, r.stderr
+    (d,) = runs(tmp_path / "b2")
+    assert manifest(d)["credential_rows_key"] == key
+
+
+_TEXTS = [
+    "JWT_SECRET=plain\n",
+    "JWT_SECRET='single quoted'\nCREDENTIAL_ENCRYPTION_KEY=\"first,second\"\n",
+    "export JWT_SECRET=exported\nexport CREDENTIAL_ENCRYPTION_KEY=one\n",
+    "JWT_SECRET=first\nJWT_SECRET=the-last-wins\nCREDENTIAL_ENCRYPTION_KEY=a\nCREDENTIAL_ENCRYPTION_KEY=b,c\n",
+    "JWT_SECRET=j\nCREDENTIAL_ENCRYPTION_KEY= k1 , k2 ,,k3\n",
+    "JWT_SECRET=j\nCREDENTIAL_ENCRYPTION_KEY=\" spaced one \"\n",
+    "JWT_SECRET=j # a comment\nCREDENTIAL_ENCRYPTION_KEY=\n",
+]
+
+
+@pytest.mark.parametrize("text", _TEXTS)
+def test_the_scripts_key_function_matches_the_server(text, monkeypatch):
+    """The scripts' key function (one block in backup.sh and restore.sh) and
+    the server's ``key_fingerprints`` name the same keys for the same text."""
+    import config
+    import config_env
+    from storage.identity import credential_keys
+    block = BACKUP.read_text()
+    program = block[block.index("KEY_FUNCTION_PY='") + len("KEY_FUNCTION_PY='"):]
+    program = program[:program.index("'\n")]
+    out = subprocess.run([sys.executable, "-I", "-c", program], input=text, capture_output=True, text=True,
+                         check=True)
+    scripts = dict(line.split(" ", 1) for line in out.stdout.splitlines() if line)
+    loaded = config._settings_of(text)
+    monkeypatch.delenv("CREDENTIAL_ENCRYPTION_KEY", raising=False)
+    file_cfg = {k: v for k, v in loaded.items() if v is not None}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config, "JWT_SECRET", loaded.get("JWT_SECRET") or "")
+    assert scripts == credential_keys.key_fingerprints()
+
+
+def test_the_key_function_starts_isolated():
+    """A backup runs as root from cron, from whatever folder: the key
+    function starts with -I, so no file of that folder is imported."""
+    for script in (BACKUP, BACKUP.parent / "restore.sh"):
+        starts = re.findall(r'(\S+) -c "\$KEY_FUNCTION_PY"', script.read_text())
+        assert len(starts) == 2 and set(starts) == {"-I"}, (script.name, starts)
+
+
+# ── what the install is ─────────────────────────────────────────────────────
+
+def _shaped(tmp_path, kind: str) -> tuple[Path, Path]:
+    """backup.sh in an install of one kind: "stack" (the compose file and
+    .env, no code), "checkout" (the code beside the scripts, its agents
+    folder holding one file of its own), "t1" (a checkout with the t1 file)
+    or "empty" (the script alone)."""
+    install = tmp_path / "install"
+    install.mkdir()
+    files = {"stack": ["docker-compose.yml", ".env"], "empty": [],
+             "checkout": ["proxy/app.py", "docker-compose.yml", "config.env"],
+             "t1": ["proxy/app.py", "docker-compose.yml", "docker-compose.t1.yml", "config.env"]}[kind]
+    for name in files:
+        (install / name).parent.mkdir(parents=True, exist_ok=True)
+        (install / name).write_text("JWT_SECRET=s3cret\n" if name.endswith("env") else "")
+    script = install / ("scripts/backup.sh" if kind in ("checkout", "t1") else "backup.sh")
+    if kind == "stack":
+        (install / "agents").mkdir()
+        (install / "agents" / "own.txt").write_text("not the install's files")
+    script.parent.mkdir(exist_ok=True)
+    shutil.copy2(BACKUP, script)
+    if kind in ("checkout", "t1"):
+        (install / "agents").mkdir()
+        (install / "agents" / "own.txt").write_text("the checkout's own")
+    return install, script
+
+
+def _backup_in(tmp_path, install: Path, script: Path, *args, containers, env=None):
+    return subprocess.run(["bash", str(script), *args], cwd=install, env=_env(tmp_path, containers, env=env),
+                          capture_output=True, text=True, timeout=120)
+
+
+def test_a_checkout_that_runs_in_docker_with_no_server_container_is_refused(tmp_path, world):
+    """A checkout run through scripts/compose.sh keeps its files in the
+    server's volumes: with its database alone running, a backup is refused
+    unless it takes the database alone, and the checkout's own folder is
+    never read in their place."""
+    install, script = _shaped(tmp_path, "checkout")
+    r = _backup_in(tmp_path, install, script, containers=[PG])
+    assert r.returncode == 1
+    said = " ".join(r.stderr.split())
+    assert "this install runs in Docker, and its server container is not there (project otodock)" in said
+    assert (f"Start OtoDock once (bash {install}/scripts/compose.sh up -d) and run this backup again, or take the "
+            f"database alone: bash {script} --db-only") in said
+    assert "docker compose" not in said
+    assert not runs(tmp_path / "backups") and not any("pg_dump" in c for c in calls(tmp_path))
+    r = _backup_in(tmp_path, install, script, "--db-only", containers=[PG])
+    assert r.returncode == 0, r.stderr
+    assert f"credential keys: not checked, no image of the server to read {install}/config.env with." in r.stdout
+    (d,) = runs(tmp_path / "backups")
+    assert manifest(d)["topology"] == "docker"
+    assert sorted(p.name for p in d.iterdir()) == ["db.sql.gz", "env", "manifest"]
+
+
+def test_the_database_alone_line_runs_as_printed_from_any_folder(tmp_path, world):
+    """Run by a relative path in a project of its own name, the refusal's
+    line for the database alone carries the script's whole path and the
+    project: typed as printed from any folder, it backs up that project."""
+    install, _script = _shaped(tmp_path, "checkout")
+    pg = {**PG, "labels": {**PG["labels"], "com.docker.compose.project": "walk"}}
+    env = _env(tmp_path, [pg], env={"OTODOCK_COMPOSE_PROJECT": "walk"})
+    r = subprocess.run(["bash", "scripts/backup.sh"], cwd=install, env=env, capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 1
+    line = f"OTODOCK_COMPOSE_PROJECT=walk bash {install}/scripts/backup.sh --db-only"
+    assert f"or take the database alone: {line}" in " ".join(r.stderr.split())
+    env.pop("OTODOCK_COMPOSE_PROJECT")
+    r = subprocess.run(["bash", "-c", line], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert manifest(runs(tmp_path / "backups")[0])["project"] == "walk"
+
+
+# Two databases Compose did not make as the stack's (found by the bare name):
+# in a folder with the stack's compose file and no code, the folder decides.
+PG_BY_HAND = {"id": "pg-hand", "name": "otodock-postgres", "labels": {}}
+PG_OTHER = {"id": "pg-db", "name": "otodock-postgres",
+            "labels": {"com.docker.compose.project": "otodock", "com.docker.compose.service": "db"}}
+
+
+@pytest.mark.parametrize("kind, pg, server", [
+    ("stack", PG, True), ("stack", PG, False), ("checkout", PG, True), ("checkout", PG, False),
+    ("t1", PG_T1, False), ("empty", None, False), ("stack", PG_BY_HAND, False), ("stack", PG_OTHER, False)])
+def test_the_backup_knows_the_install_by_what_it_is(tmp_path, world, kind, pg, server):
+    install, script = _shaped(tmp_path, kind)
+    containers = ([pg] if pg else []) + ([proxy(world)] if server else [])
+    shell = {"OTODOCK_COMPOSE_PROJECT": "oto-dock", "OTODOCK_POSTGRES_CONTAINER": "otodock-postgres"} \
+        if pg is PG_T1 else {}
+    r = _backup_in(tmp_path, install, script, containers=containers, env=shell)
+    said = " ".join(r.stderr.split())
+    compose = "docker compose" if kind == "stack" else f"bash {install}/scripts/compose.sh"
+    if pg is None:
+        assert r.returncode == 1 and "no running otodock-postgres container found" in said
+        assert not runs(tmp_path / "backups")
+    elif pg is PG_T1:
+        assert r.returncode == 0, r.stderr
+        (d,) = runs(tmp_path / "backups")
+        assert manifest(d)["topology"] == "host" and "./own.txt" in names(d / "agents.tar.gz")
+    elif server:
+        assert r.returncode == 0, r.stderr
+        (d,) = runs(tmp_path / "backups")
+        assert manifest(d)["topology"] == "docker"
+        assert "./helper/workspace/notes.md" in names(d / "agents.tar.gz")
+        assert "./own.txt" not in names(d / "agents.tar.gz")
+    else:
+        assert r.returncode == 1 and f"Start OtoDock once ({compose} up -d)" in said
+        assert "this install runs in Docker, and its server container is not there" in said
+        assert not runs(tmp_path / "backups") and not any("pg_dump" in c for c in calls(tmp_path))
+        r = _backup_in(tmp_path, install, script, "--db-only", containers=containers, env=shell)
+        assert r.returncode == 0, r.stderr
+        (d,) = runs(tmp_path / "backups")
+        assert manifest(d)["topology"] == "docker" and not (d / "agents.tar.gz").exists()
 
 
 # ── the tree program ─────────────────────────────────────────────────────────
@@ -378,10 +635,12 @@ def test_an_unreadable_file_is_an_error_not_the_end_of_the_backup(tmp_path, worl
     secret.write_text("x")
     secret.chmod(0)
     try:
-        r = run(tmp_path, containers=[PG, proxy(world)])
+        r = run(tmp_path, containers=[PG, proxy(world)], env={"FAKE_CONTAINER_PATHS": "1"})
     finally:
         secret.chmod(0o600)
     assert r.returncode == 3, r.stderr
+    # The file is named by its volume, as a person finds it: never by its path in the container.
+    assert "vol-agents:helper/workspace/locked" in r.stderr and "/opt/otodock/agents" not in r.stderr
     (d,) = runs(tmp_path / "backups")
     assert "./helper/workspace/notes.md" in names(d / "agents.tar.gz")
     assert "./helper/workspace/locked" not in names(d / "agents.tar.gz")
@@ -701,7 +960,7 @@ def test_retention_touches_only_the_runs_this_script_wrote(tmp_path, world):
     holding anything else."""
     out = tmp_path / "backups"
     out.mkdir(mode=0o700)
-    checkout = out / "otodock-commercial"
+    checkout = out / "otodock-website"
     (checkout / "src").mkdir(parents=True)
     (checkout / "src" / "important.txt").write_text("keep")
     snapshot = out / "otodock-public-snapshot"
@@ -862,12 +1121,12 @@ def test_a_compute_service_that_does_not_sign_in_again_is_said_and_work_comes_ba
     assert r.returncode == 0, r.stderr
     assert _order(tmp_path) == ["drain", "stop", "dump", "start", "compute", "resume"]
     assert ("the compute service did not sign in within 120 seconds: chats, tasks and calls are refused "
-            "until it does. To see why, run: docker compose logs otodock-compute") in r.stderr
+            f"until it does. To see why, run: bash {REPO}/scripts/compose.sh logs otodock-compute") in r.stderr
 
 
 def test_a_compute_service_that_does_not_start_again_is_said_and_work_comes_back(tmp_path, world):
     r = run(tmp_path, containers=[PG, proxy(world), COMPUTE], env={**SIGNED_IN, "FAKE_START_RC": "1"})
-    assert "the compute service did not start again: docker compose start otodock-compute" in r.stderr
+    assert f"the compute service did not start again: bash {REPO}/scripts/compose.sh start otodock-compute" in r.stderr
     assert _order(tmp_path)[-2:] == ["start", "resume"]
 
 
@@ -1156,9 +1415,10 @@ def test_a_backup_folder_the_compute_unit_can_read_is_named(tmp_path, world, fol
 
 # ── the walk by descriptor ───────────────────────────────────────────────────
 
-def _restore_check(archive: Path, into: Path) -> subprocess.CompletedProcess:
+def _restore_check(archive: Path, into: Path | str) -> subprocess.CompletedProcess:
     """restore.sh's own check of a tree archive (its archive filter and its
-    check program, taken from the script's text), as it runs it on this host."""
+    check program, taken from the script's text), as it runs it on this host.
+    ``into`` as a string is the place's name alone, a folder never made."""
     text = RESTORE.read_text()
 
     def heredoc(opener: str) -> str:
@@ -1166,7 +1426,8 @@ def _restore_check(archive: Path, into: Path) -> subprocess.CompletedProcess:
         return text[start:text.index("\nPY\n", start)]
 
     program = heredoc("FILTER_PY=$(cat <<'PY'\n") + "\n" + heredoc('VALIDATE_PY="$FILTER_PY"$(cat <<\'PY\'\n')
-    into.mkdir(exist_ok=True)
+    if isinstance(into, Path):
+        into.mkdir(exist_ok=True)
     return subprocess.run([sys.executable, "-c", program, str(into)], input=archive.read_bytes(),
                           capture_output=True, timeout=120)
 
@@ -1347,7 +1608,8 @@ def test_a_folder_that_vanished_before_the_walk_entered_it_is_counted(tmp_path, 
     counted as skipped, as a file that vanished is, with no line."""
     r = bounded(tmp_path, world, env={"PYTHONPATH": _swap_hook(tmp_path, "workspace", "gone")})
     assert r.returncode == 0, r.stderr
-    assert any(line.endswith(" copied, 1 skipped, 0 error(s)") for line in r.stderr.splitlines()), r.stderr
+    assert any(line.startswith("backup.sh: agents.tar.gz: ") and line.endswith(" copied, 1 skipped, 0 error(s)")
+               for line in r.stdout.splitlines()), r.stdout
     (d,) = runs(tmp_path / "backups")
     got = names(d / "agents.tar.gz")
     assert not any(n.startswith("./helper/workspace") for n in got) and "./helper/app-data/app1/app.db" in got
@@ -1563,6 +1825,9 @@ _TREE_CALLS = frozenset({
     "skip", "sorted", "sqlite3.connect", "stack.append", "stack.pop", "stat.S_ISDIR", "stat.S_ISLNK",
     "stat.S_ISREG", "str", "str(e).encode", "str(e).lower", "struct.pack", "sys.exit", "tarfile.open",
     "tempfile.mkdtemp", "walk",
+    # The left-out names of a tree, the bounded read of a file that shrinks.
+    "(sys.argv[2] if len(sys.argv) > 2 else '').split", "(sys.argv[3] if len(sys.argv) > 3 else '').split",
+    "filter", "Bounded", "bytes", "min", "self.fh.read", "out.inodes.pop",
 })
 _LEAF_CALLS = {"leaf(name, folder)", "leaf(name + suffix, folder)", "leaf(os.path.join(work, 'copy.db'))"}
 
@@ -1628,3 +1893,312 @@ def test_every_open_of_the_tree_program_goes_through_its_openers():
             assert "fileobj" in kw or where_ == "enter", where_
     assert seen == {"os.fork": {"copy_database"}, "sqlite3.connect": {"database_child"}, "os.fchdir": {"enter"}}
     assert "os._exit(code)" in source and "os.dup2(null, 1)" in source
+
+
+# ── a file that changes while it is copied ───────────────────────────────────
+
+# Loaded by the tree program's interpreter at start (PYTHONPATH): the file
+# named NAME shrinks to KEEP bytes once its member's header is made, before a
+# byte of it is read.
+_SHRINK = """\
+import os, tarfile
+_real = tarfile.TarFile.gettarinfo
+def gettarinfo(self, name=None, arcname=None, fileobj=None):
+    info = _real(self, name, arcname, fileobj)
+    if fileobj is not None and os.path.basename(str(arcname)) == {name!r}:
+        os.truncate(os.readlink(f"/proc/self/fd/{{fileobj.fileno()}}"), {keep})
+    return info
+tarfile.TarFile.gettarinfo = gettarinfo
+"""
+
+
+def test_a_file_that_shrinks_while_copied_is_named_and_the_run_kept(tmp_path, world):
+    """The member keeps the size its header names, zeros past what was left
+    of the file: the stream stays whole and the files after it are archived
+    as they are."""
+    workspace = world / "agents" / "helper" / "workspace"
+    body = bytes(range(256)) * 40
+    (workspace / "shrinks.bin").write_bytes(body)
+    (workspace / "tail.txt").write_text("after the short one")
+    site = tmp_path / "shrink-site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_SHRINK.format(name="shrinks.bin", keep=1000))
+    r = bounded(tmp_path, world, env={"PYTHONPATH": str(site)})
+    assert r.returncode == 3, r.stderr
+    assert f"{workspace}/shrinks.bin changed while it was copied" in r.stderr and "INCOMPLETE" in r.stderr
+    (d,) = runs(tmp_path / "backups")
+    assert manifest(d)["errors"] == "1" and manifest(d)["complete"] == "1"
+    assert subprocess.run(["gzip", "-t", str(d / "agents.tar.gz")]).returncode == 0
+    with tarfile.open(d / "agents.tar.gz") as tf:
+        assert tf.extractfile("./helper/workspace/shrinks.bin").read() == body[:1000] + bytes(len(body) - 1000)
+        assert tf.extractfile("./helper/workspace/tail.txt").read() == b"after the short one"
+        assert tf.extractfile("./helper/workspace/notes.md").read() == b"hello"
+        assert tf.extractfile("./helper/app-data/app1/app.db").read().startswith(b"SQLite format 3\x00")
+
+
+def test_a_file_that_vanishes_is_named(tmp_path, world):
+    """Gone between the listing and its open: one line names it, and the
+    rest of the run is whole."""
+    r = bounded(tmp_path, world, env={"PYTHONPATH": _swap_hook(tmp_path, "notes.md", "gone")})
+    assert r.returncode == 0, r.stderr
+    assert f"skip (gone before it was copied): {world}/agents/helper/workspace/notes.md\n" in r.stderr
+    (d,) = runs(tmp_path / "backups")
+    got = names(d / "agents.tar.gz")
+    assert "./helper/workspace/notes.md" not in got
+    assert "./helper/workspace/py" in got and "./helper/app-data/app1/app.db" in got
+    assert manifest(d)["errors"] == "0" and manifest(d)["complete"] == "1"
+
+
+# Loaded by the tree program's interpreter at start (PYTHONPATH): the file
+# named NAME is seen on the inode the last database's scratch copy held, with
+# a second link, as a file the file system put on the inode the copy freed
+# would be. MARK says it was.
+_ON_THE_COPYS_INODE = """\
+import os
+NAME, MARK = {name!r}, {mark!r}
+_fstat, copy = os.fstat, []
+def fstat(fd, *a, **k):
+    st = _fstat(fd, *a, **k)
+    try:
+        where = os.readlink(f"/proc/self/fd/{{fd}}")
+    except (OSError, TypeError):
+        return st
+    if where.endswith("/copy.db"):
+        copy[:] = [st]
+    elif os.path.basename(where) == NAME and copy:
+        open(MARK, "w").close()
+        fields = list(st)
+        fields[1:4] = [copy[0].st_ino, copy[0].st_dev, 2]
+        return os.stat_result(fields)
+    return st
+os.fstat = fstat
+"""
+
+
+def test_a_file_after_a_database_copy_is_never_archived_as_a_link(tmp_path, world):
+    """tarfile remembers the inode of every file it archived, and a database
+    is archived from a scratch copy that goes at once: a later file on the
+    inode the copy freed is no hard link to the database."""
+    (world / "agents" / "helper" / "workspace" / "later.txt").write_text("the later file's own bytes")
+    mark = tmp_path / "seen-on-the-copys-inode"
+    site = tmp_path / "inode-site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_ON_THE_COPYS_INODE.format(name="later.txt", mark=str(mark)))
+    r = bounded(tmp_path, world, env={"PYTHONPATH": str(site)})
+    assert r.returncode == 0, r.stderr
+    assert mark.exists()
+    (d,) = runs(tmp_path / "backups")
+    with tarfile.open(d / "agents.tar.gz") as tf:
+        later = tf.getmember("./helper/workspace/later.txt")
+        assert later.isreg() and not later.islnk(), later.linkname
+        assert tf.extractfile(later).read() == b"the later file's own bytes"
+        assert tf.extractfile("./helper/app-data/app1/app.db").read().startswith(b"SQLite format 3\x00")
+
+
+# ── where a backup writes, and what it holds ─────────────────────────────────
+
+def _install(tmp_path, override: str | None = None) -> Path:
+    """An install folder of the test's own: the script under scripts/, the
+    compose file, and the override when one is given."""
+    install = tmp_path / "install"
+    (install / "scripts").mkdir(parents=True)
+    shutil.copy2(BACKUP, install / "scripts" / "backup.sh")
+    (install / "docker-compose.yml").write_text("services: {}\n")
+    if override is not None:
+        (install / "docker-compose.override.yml").write_text(override)
+    return install
+
+
+def run_from(install: Path, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(install / "scripts" / "backup.sh")], cwd=cwd, env=env,
+                          capture_output=True, text=True, timeout=120)
+
+
+def test_a_backup_started_elsewhere_writes_into_the_install(tmp_path, world):
+    """A line in cron starts the script from /: with no setting the run goes
+    into the install's backups/, never into the folder it was started from."""
+    install = _install(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = _env(tmp_path, [PG, proxy(world)])
+    del env["OTODOCK_BACKUP_DIR"]
+    r = run_from(install, elsewhere, env)
+    assert r.returncode == 0, r.stderr
+    assert len(runs(install / "backups")) == 1 and list(elsewhere.iterdir()) == []
+    r = run_from(install, elsewhere, {**env, "OTODOCK_BACKUP_DIR": "kept"})
+    assert r.returncode == 0, r.stderr
+    assert len(runs(elsewhere / "kept")) == 1 and len(runs(install / "backups")) == 1
+
+
+# The volumes beside the agents, keys and sessions ones: where the proxy
+# mounts each, and the folder of the world that stands in for it.
+VOLUMES = {"vol-recover-bin": ("/opt/otodock/recover-bin", "recover-bin"),
+           "vol-tools": ("/opt/otodock/mcps/community", "tools"),
+           "vol-skills": ("/opt/otodock/mcps/skills", "skills"),
+           "vol-previews": ("/opt/otodock/preview-snapshots", "preview-snapshots")}
+
+
+def proxy_with(world: Path, *volumes: str) -> dict:
+    container = proxy(world)
+    for vol in volumes:
+        where, folder = VOLUMES[vol]
+        (world / folder).mkdir(exist_ok=True)
+        container["mounts"][where] = {"name": vol, "source": str(world / folder)}
+    return container
+
+
+def test_a_backup_holds_the_recover_bin_the_skills_and_the_preview_history(tmp_path, world):
+    """On bare metal the bin and the history are folders of the data folder;
+    the tools and skills live in the source checkout, which a backup does
+    not take, and the run says nothing of them."""
+    files = {"recover-bin": "helper/3f2a9c", "skills": "pdf-forms/SKILL.md",
+             "preview-snapshots": "helper/report.docx/1.docx"}
+    for folder, rel in files.items():
+        (world / folder / rel).parent.mkdir(parents=True)
+        (world / folder / rel).write_text(folder)
+    r = run(tmp_path, containers=[PG, proxy_with(world, "vol-recover-bin", "vol-skills", "vol-previews")])
+    assert r.returncode == 0, r.stderr
+    (d,) = runs(tmp_path / "backups")
+    m = manifest(d)
+    for archive, key, folder in (("recover-bin", "recover_bin", "recover-bin"), ("skills", "skills", "skills"),
+                                 ("previews", "previews", "preview-snapshots")):
+        assert m.get(key) == "present", key
+        assert f"./{files[folder]}" in names(d / f"{archive}.tar.gz")
+    assert m["tools"] == "skipped" and not (d / "tools.tar.gz").exists()
+    host = run(tmp_path, containers=[PG_T1], out=tmp_path / "host-backups",
+               env={"OTODOCK_ENV_FILE": str(world / "env"), "PLATFORM_DATA_DIR": str(world)})
+    assert host.returncode == 0, host.stderr
+    (d,) = runs(tmp_path / "host-backups")
+    m = manifest(d)
+    assert m["topology"] == "host" and m["agents"] == "present"
+    assert m.get("recover_bin") == "present" and "./helper/3f2a9c" in names(d / "recover-bin.tar.gz")
+    assert m.get("previews") == "present" and "./helper/report.docx/1.docx" in names(d / "previews.tar.gz")
+    assert m["tools"] == "skipped" and m["skills"] == "skipped"
+    assert not (d / "tools.tar.gz").exists() and not (d / "skills.tar.gz").exists()
+    assert "tools" not in host.stderr and "skills" not in host.stderr
+
+
+def _tools(tmp_path, world) -> list[str]:
+    """The names in the tools archive of a backup whose proxy mounts the
+    tools volume."""
+    r = run(tmp_path, containers=[PG, proxy_with(world, "vol-tools")])
+    assert r.returncode == 0, r.stderr
+    (d,) = runs(tmp_path / "backups")
+    assert manifest(d).get("tools") == "present"
+    return names(d / "tools.tar.gz")
+
+
+def test_a_backup_holds_the_tools_as_installed_without_what_they_travel_without(tmp_path, world):
+    """A tool's keys and its .env come with it: a backup is no computer a
+    tool travels to, and its run folder holds every secret already."""
+    tool = world / "tools" / "weather"
+    for rel in ("server.py", "keys/k", ".env", "venv/bin/python", "node_modules/x/index.js",
+                "__pycache__/server.cpython-312.pyc"):
+        (tool / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tool / rel).write_text("x")
+    got = _tools(tmp_path, world)
+    assert {"./weather/server.py", "./weather/keys/k", "./weather/.env"} <= set(got)
+    assert not any(n.startswith(("./weather/venv", "./weather/node_modules", "./weather/__pycache__")) for n in got)
+
+
+def test_the_tools_archive_leaves_out_what_a_tool_travels_without():
+    from services.mcp import mcp_installer, mcp_tarball
+
+    block = dict(line.split("=", 1) for line in BACKUP.read_text().splitlines()
+                 if line.startswith("TOOLS_LEAVE_OUT_"))
+    each = block.get("TOOLS_LEAVE_OUT_EACH", "").strip('"').split(",")
+    top = block.get("TOOLS_LEAVE_OUT_TOP", "").strip('"').split(",")
+    assert sorted(each) == sorted(mcp_tarball._EXCLUDE_DIRS)
+    assert sorted(top) == sorted({p.name for p in mcp_installer.interpreter_dirs(Path("/mcps"))})
+
+
+def test_the_tools_archive_leaves_out_the_python_builds_uv_fetched(tmp_path, world):
+    """They sit at the top of the tools volume, beside the tools: hundreds
+    of MB, and the wrong builds on a server of another processor type."""
+    build = world / "tools" / ".uv-python" / "cpython-3.12.8-linux-x86_64-gnu" / "bin"
+    build.mkdir(parents=True)
+    (build / "python3.12").write_text("x")
+    (world / "tools" / "weather").mkdir()
+    (world / "tools" / "weather" / "server.py").write_text("x")
+    got = _tools(tmp_path, world)
+    assert "./weather/server.py" in got and not any(".uv-python" in n for n in got)
+
+
+def test_a_deeper_folder_of_a_left_out_name_stays_in_the_backup(tmp_path, world):
+    """Below the top of a tool's folder such a name is the tool's own data."""
+    tool = world / "tools" / "weather"
+    (tool / "data" / "node_modules").mkdir(parents=True)
+    (tool / "data" / "node_modules" / "x").write_text("the tool's own")
+    (tool / "node_modules").mkdir()
+    got = _tools(tmp_path, world)
+    assert "./weather/data/node_modules/x" in got and "./weather/node_modules" not in got
+
+
+def test_the_override_file_is_kept_with_the_backup(tmp_path, world):
+    """The install's override is the only record of its shared folders."""
+    text = "services:\n  otodock-proxy:\n    volumes:\n      - /srv/shared:/opt/otodock/shared\n"
+    install = _install(tmp_path, override=text)
+    r = run_from(install, tmp_path, _env(tmp_path, [PG, proxy(world)]))
+    assert r.returncode == 0, r.stderr
+    (d,) = runs(tmp_path / "backups")
+    assert (d / "docker-compose.override.yml").is_file() and manifest(d).get("override") == "1"
+    assert (d / "docker-compose.override.yml").read_text() == text
+    (install / "docker-compose.override.yml").unlink()
+    r = run_from(install, tmp_path, _env(tmp_path, [PG, proxy(world)], out=tmp_path / "b2"))
+    assert r.returncode == 0 and "override" not in r.stderr, r.stderr
+    (d,) = runs(tmp_path / "b2")
+    assert not (d / "docker-compose.override.yml").exists() and manifest(d)["override"] == "0"
+
+
+# ── the dump, then the record of the keys, then the env file ─────────────────
+
+def test_a_backup_reads_its_dump_then_the_keys_then_the_env_file(tmp_path, world):
+    """A record never names a key the copied env file lacks, and the dump
+    holds no secret under a key the record does not name. The stand-in's
+    log orders the two reads of the database; the shell's own trace shows
+    when the env file is read."""
+    r = run(tmp_path, containers=[PG, proxy(world)], env={"SHELLOPTS": "xtrace", "PS4": "+ "})
+    assert r.returncode == 0, r.stderr
+    log = calls(tmp_path)
+    dump = next(i for i, c in enumerate(log) if c[0] == "exec" and "pg_dump" in c)
+    keys = next(i for i, c in enumerate(log) if any("credential_key_fingerprints" in a for a in c))
+    assert dump < keys
+    trace = [line.lstrip("+ ") for line in r.stderr.splitlines() if line.startswith("+")]
+
+    def first(command: str, word: str = "") -> int:
+        return next(i for i, line in enumerate(trace) if line.startswith(command) and word in line)
+
+    assert first("docker exec pg-t2 pg_dump") < first("psql_value", "credential_key_fingerprints") \
+        < first("read_env_file")
+    (d,) = runs(tmp_path / "backups")
+    assert manifest(d)["credential_keys"] == KEYS and (d / "env").read_text() == (world / "env").read_text()
+
+
+@pytest.mark.parametrize("where", ["install", "config-dir"])
+def test_a_cron_run_takes_the_data_folder_from_the_settings_file(tmp_path, world, where):
+    """A line in cron starts the script from / with nothing set: an install
+    from source finds its data folder in the settings file the server reads,
+    the install's config.env or the one in PLATFORM_CONFIG_DIR."""
+    install = tmp_path / "install"
+    (install / "scripts").mkdir(parents=True)
+    (install / "proxy").mkdir()
+    (install / "proxy" / "app.py").write_text("")
+    (install / "docker-compose.yml").write_text("")
+    shutil.copy2(BACKUP, install / "scripts" / "backup.sh")
+    data = tmp_path / "data"
+    (data / "agents" / "helper" / "workspace").mkdir(parents=True)
+    (data / "agents" / "helper" / "workspace" / "notes.md").write_text("from cron")
+    settings = f"JWT_SECRET=s3cret\nPLATFORM_DATA_DIR={data}\n"
+    env = {}
+    if where == "install":
+        (install / "config.env").write_text(settings)
+    else:
+        (tmp_path / "etc").mkdir()
+        (tmp_path / "etc" / "config.env").write_text(settings)
+        env["PLATFORM_CONFIG_DIR"] = str(tmp_path / "etc")
+    r = subprocess.run(["bash", str(install / "scripts" / "backup.sh")], cwd="/",
+                       env=_env(tmp_path, [PG_T1], env=env), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    [run_dir] = runs(tmp_path / "backups")
+    assert manifest(run_dir)["topology"] == "host"
+    assert "./helper/workspace/notes.md" in names(run_dir / "agents.tar.gz")

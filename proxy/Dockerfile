@@ -10,7 +10,7 @@
 # The live bare-metal install (T1) does NOT use this image; it keeps running the
 # proxy as a host process (systemd, proxy/setup.sh).
 #
-# Layout mirrors the bare-metal install root (/opt/otodock) so config.py's
+# Layout mirrors the bare-metal install root (/opt/otodock) so config_paths.py's
 # PLATFORM_ROOT-relative paths (mcps/, config.env, VERSIONS.md) resolve
 # identically:
 #     /opt/otodock/proxy   — app code + venv          (this build)
@@ -163,7 +163,7 @@ RUN mkdir -p /tmp/build \
 FROM base
 
 # Satellite source — the proxy reads its SATELLITE_VERSION at boot (ws/satellite.py)
-# and serves it as the pairing tarball (api/remote/remote_machines.py). Source only;
+# and serves it as the pairing tarball (api/remote/satellite_package.py). Source only;
 # .dockerignore strips its venv/__pycache__. Should the tree ever be absent,
 # the proxy degrades gracefully — see ws/satellite.py::satellite_source_available.
 COPY satellite/ /opt/otodock/satellite/

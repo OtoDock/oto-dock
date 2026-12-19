@@ -435,16 +435,23 @@ def perform_send_files(
     # Expand paths → (resolved source file, dest path relative to dest_base).
     picked: list[tuple[Path, Path]] = []
     skipped: list[str] = []
+    from services import path_roles
     for raw in paths:
         rel = validate_send_path(raw)
         src = src_root / rel
+        if path_roles.git_part(rel):
+            skipped.append(f"{rel} (a .git folder)")
+            continue
         if src.is_symlink():
             skipped.append(f"{rel} (symlink)")
             continue
         if src.is_dir():
             # Directories copy recursively, structure preserved under the
-            # directory's own name. Symlinks and torn `.partial` files skip.
+            # directory's own name. Symlinks, torn `.partial` files and a
+            # repository's own `.git` folder skip.
             for f in sorted(src.rglob("*")):
+                if path_roles.git_part(f.relative_to(src)):
+                    continue
                 if f.is_symlink():
                     skipped.append(f"{f.relative_to(src_root)} (symlink)")
                     continue

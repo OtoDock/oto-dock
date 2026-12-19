@@ -11,6 +11,9 @@ import asyncio
 import time
 import uuid
 
+import pytest
+
+from core import drain
 from tests.fixtures.ws_dashboard_harness import (
     ANY,
     TEST_MODEL,
@@ -25,6 +28,7 @@ from tests.fixtures.ws_dashboard_harness import (
     sync_dispatch,
     warm_new_chat,
 )
+from tests.tasks._run_rows import set_status
 
 # A 1x1 transparent PNG — enough for Pillow to validate and save.
 _PNG_DATA_URL = (
@@ -193,8 +197,10 @@ class TestByIdFramesFollowTheOpenRule:
                 ws.client_send({"type": "chat_read", "chat_id": pre_switch})
                 ws.client_send({"type": "chat", "text": "hello", "chat_id": pre_switch})
                 frames = await _frames_until_pong(ws)
-                assert all(f.get("chat_id") != pre_switch for f in frames), frames
-                assert not any(f["type"] == "chat_history" for f in frames), frames
+                # The drive gate refuses the send by the rule before its
+                # self-heal reads the chat: the refusal and the frame's own
+                # done, nothing of the chat.
+                assert frames == [denied, {"type": "done", "chat_id": pre_switch}], frames
 
                 # The shared pool stays reachable by id for the same editor.
                 ws.client_send({"type": "mode_change", "mode": "plan", "chat_id": pool})
@@ -336,10 +342,14 @@ class TestByIdFramesFollowTheOpenRule:
         """A contributor attached to a Shared-only chat
         watches it; it never becomes the session's notification sink, never
         sets its time zone and never answers its location request."""
+        from core.session import session_state
         from core.session.session_state import get_session_user_tz
         from core.session.visibility import shared_chat_owner
         from storage import database as task_store
         from ws import dashboard, dashboard_prompts
+        # A person's zone lives in the process's memory: this test's own, so
+        # no later test reads the viewer's zone.
+        monkeypatch.setattr(session_state, "_user_tz", {})
         layer = FakeExecutionLayer()
         stub_dashboard_seams(monkeypatch, layer)
         slug = make_test_agent(collaborative=False, default_scope="agent")
@@ -437,14 +447,15 @@ class TestByIdFramesFollowTheOpenRule:
         task_store.add_user_agent("user-viewer2", slug, "editor", "test")
         pool = _make_chat(slug, user_sub=shared_chat_owner(slug), session_id="sid-pool-term")
         term = _FakeTerminal(pool, "sid-pool-term", user_sub="user-admin", agent_name=slug)
-        monkeypatch.setitem(interactive_session._sessions, "sid-pool-term", term)
 
         async def scenario(sub):
-            # A permission answer on a headless session of the pool: the
-            # gate alone decides (a live terminal adds its own identity rule).
+            # A permission answer on a headless session of the pool, with no
+            # terminal of the chat beside it: the gate alone decides (a live
+            # terminal adds its own identity rule).
             headless = _bare_connection(pool, "sid-pool-headless", user_sub=sub,
                                         agent=slug, layer=layer)
             answered = await headless._may_resolve_permission("req-unknown")
+            monkeypatch.setitem(interactive_session._sessions, "sid-pool-term", term)
             conn = _bare_connection(pool, "sid-pool-term", user_sub=sub, agent=slug, layer=layer)
             await conn._handle_pty_takeover({"chat_id": pool})
             return conn.sent + headless.sent, answered
@@ -453,6 +464,7 @@ class TestByIdFramesFollowTheOpenRule:
         assert term.alive and term.closed == [] and answered is False
         assert any("editor role" in f.get("message", "") for f in sent), sent
 
+        monkeypatch.delitem(interactive_session._sessions, "sid-pool-term")
         sent, answered = asyncio.run(scenario("user-viewer2"))
         assert term.closed == ["taken_over"] and answered is True, sent
 
@@ -477,7 +489,7 @@ class TestByIdFramesFollowTheOpenRule:
         assert denied and any("editor role" in f.get("message", "") for f in sent)
         # Worded by what the chat runs as: the agent is not Shared-only.
         assert denied.startswith("This chat runs as the agent itself")
-        assert "Shared only" not in denied and "run as contributor" in denied
+        assert "Shared only" not in denied and "Your role here is contributor" in denied
         denied, sent = asyncio.run(scenario("user-viewer2"))
         assert not denied and sent == []
         # A per-user chat on the same agent is its owner's: nothing to gate.
@@ -616,10 +628,14 @@ class _FakeTerminal:
         self.user_sub = user_sub
         self.username = username
         self.agent_name = agent_name
-        self.alive = True
+        self.alive, self.closing = True, False
+        self.waits_for_machine = False
         self.created_at = 0.0
         self.limit_mark = None
         self._prompt_queue: list = []
+        # No turn is open on it (``chat_rebuild.open_turn`` reads these).
+        self.turn_open = self.question_parked = self.submit_settling = False
+        self._background_reported = False
         self.inputs: list = []
         self.resized: list = []
         self.interrupted = 0
@@ -656,6 +672,10 @@ def _bare_connection(chat_id, session_id, *, user_sub, agent, layer=None):
     conn.user_sub = user_sub
     conn.user = {"role": "member", "username": "viewer"}
     conn.user_role = "member"
+    # What the socket's first authorization reads in.
+    from storage import database as task_store
+    conn.agent_roles = task_store.get_user_agent_roles(user_sub)
+    conn.user_agents = list(conn.agent_roles)
     conn.chat_id = chat_id
     conn.agent_name = agent
     conn.session_id = session_id
@@ -1274,7 +1294,7 @@ class TestStreamingTurnControls:
                                  "text": "queued A", "author_sub": "user-admin",
                                  "chat_id": chat_id})
                 # A queued message cuts the turn: no check judges or
-                # continues it (CHECKS.md).
+                # continues it.
                 assert session_events.user_message_since(sid, t0)
                 ws.client_send({"type": "chat", "text": "queued B", "queue_id": "qb"})
                 await ws.expect({"type": "queued", "index": 1, "queue_id": "qb",
@@ -1803,6 +1823,7 @@ class TestStreamingTurnControls:
                 await drain_startup(ws)
                 chat_id, sid = await warm_new_chat(ws, layer, slug)
                 s = isess.InteractiveSession(
+                    target="m-stand-in",
                     session_id=sid, chat_id=chat_id, agent_name=slug,
                 )
                 s.pty = _FakePty()
@@ -2009,7 +2030,7 @@ class TestPlanFilenameCarryOver:
 class TestWedgedPumpReap:
     """resume_chat's stall-reap: event silence alone must not kill a turn —
     only a probe-confirmed dead process, a severed stream, or the hard
-    ceiling reaps (the Mode D false-reap incident)."""
+    ceiling reaps."""
 
     def _hanging_turn(self, layer):
         from core.events.common_events import TEXT, CommonEvent
@@ -2083,6 +2104,47 @@ class TestWedgedPumpReap:
                 assert layer.prepared_resume == [sid]
         run_ws_scenario(scenario)
 
+    @pytest.mark.parametrize("start_meanwhile", [False, True])
+    def test_a_reaped_pump_gives_back_its_slot_unless_a_start_took_it(self, temp_db, monkeypatch,
+                                                                      start_meanwhile):
+        """The reap waits for the pump and for the layer: a start of the id
+        inside those waits keeps the slot."""
+        from core import concurrency
+        from core.session import session_closing
+        layer = FakeExecutionLayer()
+        stub_dashboard_seams(monkeypatch, layer)
+        released: list[str] = []
+        monkeypatch.setattr(concurrency, "release_chat_slot", released.append)
+        slug = make_test_agent()
+        set_username("user-admin", "admin")
+        self._hanging_turn(layer)
+        starts: list = []
+        prepare = layer.prepare_resume
+
+        async def _prepare(sid):
+            await prepare(sid)
+            if start_meanwhile:
+                starts.append(session_closing._begin(session_closing.Start(sid, live=True)))
+        monkeypatch.setattr(layer, "prepare_resume", _prepare)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                chat_id, sid = await self._start_stalled_turn(ws, layer, slug)
+                layer.idle_seconds[sid] = 500.0
+                layer.probed_dead.add(sid)
+                ws.client_send({"type": "resume_chat", "chat_id": chat_id})
+                await self._drain_until(ws, "chat_history")
+                ws.client_send({"type": "ping"})
+                await self._drain_until(ws, "pong", timeout=8.0)
+                assert layer.prepared_resume == [sid]
+                assert (sid in released) is not start_meanwhile
+                assert [s.owes for s in starts] == ([True] if start_meanwhile else [])
+                for start in starts:
+                    start.owes = False
+                    session_closing.end(start)
+        run_ws_scenario(scenario)
+
     def test_a_viewer_resync_never_reaps(self, temp_db, monkeypatch):
         """A viewer that fell a full queue behind resyncs through a same-chat
         resume (fresh history + live_state) that never reaps the pump, even
@@ -2146,8 +2208,8 @@ class TestWedgedPumpReap:
         chat_id = f"task-run-{run_id}"
         task_store.create_run(f"run-{run_id}", "task-x", slug, "manual",
                               None, "do things")
-        task_store.update_run(f"run-{run_id}", status="running",
-                              chat_id=chat_id)
+        set_status(f"run-{run_id}", status="running",
+                   chat_id=chat_id)
         task_store.create_chat(chat_id, "user-admin", slug, "ask",
                                model=TEST_MODEL,
                                execution_path="claude-code-cli")
@@ -2176,8 +2238,7 @@ class TestWedgedPumpReap:
                 assert layer.prepared_resume == [sid]
                 run = task_store.get_run(f"run-{run_id}")
                 assert run["status"] == "failed"
-                assert "reaped by platform" in run["error_message"]
-                assert "process dead" in run["error_message"]
+                assert run["error_message"] == "It stopped answering, and the platform ended it."
                 assert run["completed_at"]
         run_ws_scenario(scenario, timeout=30.0)
 
@@ -2303,98 +2364,9 @@ class TestTaskChatModeRestore:
 
 
 # ---------------------------------------------------------------------------
-# Self-heal on a bare `chat` frame: a WS that lost its state (reconnect
-# before resume_chat) re-attaches to the chat's still-running pump.
-# ---------------------------------------------------------------------------
-
-class TestReattachToRunningPump:
-    """The recovered-pump branch of ``_handle_chat`` reads the chat row for
-    the frame it sends; it used to name a variable that only the resume path
-    binds, so every reattach raised before ``warmup_ready`` went out."""
-
-    def test_reattach_sends_warmup_ready_from_the_chat_row(self, monkeypatch):
-        import contextlib
-        from unittest.mock import AsyncMock, patch
-
-        import ws.dashboard  # noqa: F401  # assembles the controller first
-        from ws import dashboard_chat_send as mod
-
-        class _Stop(Exception):
-            pass
-
-        class _Pump:
-            session_id = "sess-live"
-            is_done = False
-
-        chat_row = {
-            "user_sub": "user-admin", "agent": "alpha",
-            "execution_path": "codex-cli", "execution_target": "local",
-            "model": TEST_MODEL, "permission_mode": "auto",
-        }
-        sent: list[dict] = []
-
-        class _Conn(mod.ChatSendMixin):
-            user_sub = "user-admin"
-            user_role = "admin"
-            user_agents: set[str] = set()
-            user = None
-            notify_connection_id = "conn-1"
-            chat_id = None
-            agent_name = None
-            session_id = None
-            layer = None
-            _view_only = False
-
-            async def _send(self, frame):
-                sent.append(frame)
-                if frame.get("type") == "warmup_ready":
-                    raise _Stop()
-
-            async def _send_error(self, text):
-                sent.append({"type": "error", "message": text})
-
-            async def _deny_task_continue(self, chat_id):
-                return False
-
-            def _viewer_context(self):
-                from auth.providers import UserContext
-                return UserContext(sub=self.user_sub, email="", name="",
-                                   role=self.user_role)
-
-        monkeypatch.setattr(mod.task_store, "get_chat", lambda cid: chat_row)
-        monkeypatch.setattr("ws.dashboard._role_and_layer",
-                            lambda *a, **k: ("admin", object()))
-        monkeypatch.setattr(mod, "get_session_mode", lambda sid: "")
-        monkeypatch.setattr(mod.notification_manager, "set_chat_turn_origin",
-                            lambda *a, **k: None)
-        monkeypatch.setitem(mod._active_pumps, "chat-1", _Pump())
-
-        acquire = AsyncMock(return_value=True)
-
-        async def run():
-            conn = _Conn()
-            with patch("core.concurrency.acquire_chat_slot", acquire), \
-                    contextlib.suppress(_Stop):
-                await conn._handle_chat({"text": "hi", "chat_id": "chat-1"})
-            return conn
-
-        conn = asyncio.run(run())
-        assert conn.session_id == "sess-live"
-        # A re-attach records the owner for the per-person count and is
-        # never refused on the cap (the session is already theirs).
-        assert acquire.await_args.kwargs["user_sub"] == conn.user_sub
-        assert acquire.await_args.kwargs["per_user_cap"] is False
-        ready = [f for f in sent if f.get("type") == "warmup_ready"]
-        assert ready == [{
-            "type": "warmup_ready", "session_id": "sess-live",
-            "chat_id": "chat-1", "mode": "auto", "model": TEST_MODEL,
-            "execution_path": "codex-cli",
-        }]
-
-
-# ---------------------------------------------------------------------------
 # A phone call's conversation is read-only on the dashboard.
 # ---------------------------------------------------------------------------
+
 
 class TestPhoneChatReadOnly:
     """A call's session runs as the person its route is tied to (or as the
@@ -2408,10 +2380,9 @@ class TestPhoneChatReadOnly:
         from core.session import session_kind
         from core.session.session_state import set_session_security
         from core.session.visibility import PHONE_CHAT_OWNER
-        from services.scheduler import shared
         from storage.identity import db_users
         input_queue._registry.clear()
-        monkeypatch.setattr(shared, "_shutting_down", False)
+        monkeypatch.setattr(drain, "_stopping", False)
         layer = FakeExecutionLayer()
         stub_dashboard_seams(monkeypatch, layer)
         slug = make_test_agent()

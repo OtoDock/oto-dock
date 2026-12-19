@@ -40,7 +40,7 @@ const IN_FLOW: CSSProperties = { ...BOX_RESET, position: 'relative', width: '100
 type Rect = { top: number; left: number; width: number; height: number }
 
 /**
- * The chat's document pane (FEATURES.md "Document pane"): one tab per
+ * The chat's document pane: one tab per
  * document pushed into the chat, newest first; Versions, Fullscreen,
  * Minimize, the options menu (Refresh and the downloads) and Close;
  * the editor on the document on show, live or a read-only version. A leave
@@ -311,6 +311,7 @@ export default function DocumentPane({ chatId, placement, shown }: Props) {
               snapshotId={snapshotId}
               shown={shown}
               pushed={pushed[fileId]}
+              downloadUrl={active?.downloadUrl || undefined}
               onDirtyChange={onDirtyChange}
               onLiveGone={() => setLiveGone(true)}
               onPermissions={onPermissions}

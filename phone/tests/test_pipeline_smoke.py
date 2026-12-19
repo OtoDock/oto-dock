@@ -5,7 +5,7 @@ Covers the deterministic, decomposition-sensitive logic: the
 opening-completes-call hangup (the "say X then hang up" fast path — previously
 untested), and per-instance state isolation (no shared mutable state across
 calls). Timing-sensitive paths (barge-in, paced playback, turn classification)
-are verified live on the FreePBX VM, not here.
+need a real call, so they are not here.
 
 Mutable per-call state lives on ``pipeline.state`` (a CallState dataclass);
 collaborators (conn/stt/tts/call_manager) stay on the pipeline itself.
@@ -52,7 +52,7 @@ def _stub_audio_plumbing(p):
     """Isolate the opening's control flow from the real audio path.
 
     ``_stream_tts_audio`` / ``_discard_incoming_frames`` exercise paced
-    playback + frame draining, which are verified live; here we only pin the
+    playback + frame draining, which need a real call; here we only pin the
     hangup decision, so they become no-ops.
     """
     async def _noop_stream():
@@ -130,8 +130,8 @@ def test_waits_for_a_running_pregen_and_adopts_its_connection(make_pipeline):
     """The callee answers while the opening is still being generated (a slow
     local model): the pipeline WAITS for it and adopts the connection that
     generated it — it never sends the task prompt a second time on that
-    session (live-hit 2026-09-07: the old 15 s fallback did, and the model
-    hung up on its second answer)."""
+    session (the old 15 s fallback did, and the model hung up on its
+    second answer)."""
     call = FakeCall(opening_ready=False)
     pw = FakeLLM(llm_mode="proxy", session_id="s1")
     p = make_pipeline(
@@ -665,8 +665,8 @@ def test_turn_dispatch_hook_fires_per_loop_iteration(make_pipeline):
     """``_on_turn_dispatch`` fires at the top of EVERY ``_process_utterance``
     loop iteration — the original utterance AND a continuation re-dispatch of
     queued speech. UI transports (the duplex session) hang their caption/state
-    frames on it; firing once per outer call left re-dispatched turns frameless
-    (live-hit 2026-08-12 04:07)."""
+    frames on it; firing once per outer call left re-dispatched turns
+    frameless."""
     llm = FakeLLM(responses=[
         ["Sure, tomorrow looks sunny."],
         ["Patras looks rainy."],

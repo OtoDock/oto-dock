@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from services.community import catalog_trust
 from services.infra import archive_read
 from services.mcp import mcp_manifest_types as _mt
 
@@ -114,8 +115,8 @@ def require_platform_compat(name: str, required: str | None) -> None:
     import config as app_config
     raise HTTPException(
         400,
-        f"'{name}' requires OtoDock {required} or newer (this install is "
-        f"{app_config.PINNED_OTODOCK_VERSION}). Upgrade the platform first.",
+        f"'{name}' needs OtoDock {required} or newer, and this install is "
+        f"{app_config.PINNED_OTODOCK_VERSION}. Upgrade OtoDock first.",
     )
 
 
@@ -164,13 +165,19 @@ def http_client(**kwargs) -> httpx.AsyncClient:
 
 def load_refusal(what: str, url: str, exc: BaseException) -> str:
     """The sentence a person reads when the ``what`` at ``url`` could not be
-    loaded, by cause: unreachable (the host to allow), not there, unreadable,
-    anything else."""
+    loaded, by cause: unreachable, not there, unreadable, anything else. No
+    sentence names an address: the host this server must reach goes to the
+    log, for the admin. A list that did not pass OtoDock's check, or an
+    older one, answers its own sentence."""
+    if isinstance(exc, (catalog_trust.CatalogRefused, catalog_trust.CatalogStale)):
+        return exc.sentence
     host = urlsplit(url).hostname or url
     if isinstance(exc, httpx.TransportError):
-        return f"Could not load the {what}. Check that this server can reach {host}."
+        logger.warning("could not load the %s: this server could not reach %s", what, host)
+        return f"Could not load the {what}."
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
-        return f"The {what} was not found at {host}."
+        logger.warning("the %s was not found at %s", what, host)
+        return f"The {what} was not found."
     if isinstance(exc, ValueError):
         return f"The {what} could not be read. Try again in a minute."
     return f"Could not load the {what}. Try again in a minute."
@@ -210,6 +217,20 @@ async def _http_get_json(url: str, etag: str | None) -> tuple[Any | None, str | 
     return resp.json(), resp.headers.get("etag"), resp.status_code
 
 
+async def _http_get_body(url: str, etag: str | None) -> tuple[bytes | None, str | None, int]:
+    """GET a catalog's list as its bytes, with optional ETag: the check
+    reads the body itself (``catalog_trust.accepted``)."""
+    headers = {"Accept": "application/json"}
+    if etag:
+        headers["If-None-Match"] = etag
+    async with http_client(timeout=HTTP_TIMEOUT_SECONDS) as client:
+        resp = await client.get(url, headers=headers)
+    if resp.status_code == 304:
+        return None, etag, 304
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("etag"), resp.status_code
+
+
 async def _http_get_text(url: str, etag: str | None) -> tuple[str | None, str | None, int]:
     """GET a text URL with optional ETag."""
     headers: dict[str, str] = {}
@@ -228,7 +249,10 @@ async def fetch_registry() -> dict[str, Any]:
 
     Cached for ~60s; revalidated via ETag once the TTL is up. If the network
     fails and we have a previously cached registry, we return the stale value
-    rather than 500ing the dashboard.
+    rather than 500ing the dashboard. The cache holds only a list that passed
+    ``catalog_trust.accepted``: a refused one drops the cached copy and its
+    ETag and raises ``CatalogRefused``; an older one serves the cached copy,
+    else raises ``CatalogStale``.
     """
     now = time.monotonic()
     cached = _registry_cache.value
@@ -242,19 +266,28 @@ async def fetch_registry() -> dict[str, Any]:
             return _registry_cache.value
 
         try:
-            body, etag, status = await _http_get_json(
+            raw, etag, status = await _http_get_body(
                 REGISTRY_RAW_URL, _registry_cache.etag,
             )
             if status == 304 and _registry_cache.value is not None:
                 _registry_cache.fetched_at = now
                 return _registry_cache.value
-            if body is None:
+            if raw is None:
                 # Unexpected — 304 without a prior body. Treat as miss.
                 raise RuntimeError("registry GET returned no body and no cache")
+            body = await catalog_trust.accepted("mcps", REGISTRY_RAW_URL, raw)
             _registry_cache.value = body
             _registry_cache.fetched_at = now
             _registry_cache.etag = etag
             return body
+        except catalog_trust.CatalogRefused:
+            _registry_cache.value, _registry_cache.etag, _registry_cache.fetched_at = None, None, 0.0
+            raise
+        except catalog_trust.CatalogStale:
+            if _registry_cache.value is not None:
+                _registry_cache.fetched_at = now
+                return _registry_cache.value
+            raise
         except Exception as exc:
             if _registry_cache.value is not None:
                 logger.warning(
@@ -319,7 +352,11 @@ async def fetch_skills_registry() -> dict[str, Any]:
     one deliberate difference: when the registry is unreachable AND uncached,
     this returns an EMPTY catalog flagged ``catalog_unreachable`` instead of
     raising — a fresh install (or a pre-repo-publish dev box) must show an
-    empty Skills catalog with a banner, never an erroring tab.
+    empty Skills catalog with a banner, never an erroring tab. A list that
+    did not pass ``catalog_trust.accepted`` drops the cached copy and its
+    ETag and answers the empty catalog with the refusal's sentence in
+    ``catalog_refused``; an older one serves the cached copy, else the
+    empty catalog.
     """
     now = time.monotonic()
     cached = _skills_registry_cache.value
@@ -332,18 +369,28 @@ async def fetch_skills_registry() -> dict[str, Any]:
             return _skills_registry_cache.value
 
         try:
-            body, etag, status = await _http_get_json(
+            raw, etag, status = await _http_get_body(
                 SKILLS_REGISTRY_RAW_URL, _skills_registry_cache.etag,
             )
             if status == 304 and _skills_registry_cache.value is not None:
                 _skills_registry_cache.fetched_at = now
                 return _skills_registry_cache.value
-            if body is None:
+            if raw is None:
                 raise RuntimeError("skills registry GET returned no body and no cache")
+            body = await catalog_trust.accepted("skills", SKILLS_REGISTRY_RAW_URL, raw)
             _skills_registry_cache.value = body
             _skills_registry_cache.fetched_at = now
             _skills_registry_cache.etag = etag
             return body
+        except catalog_trust.CatalogRefused as refusal:
+            _skills_registry_cache.value, _skills_registry_cache.etag = None, None
+            _skills_registry_cache.fetched_at = 0.0
+            return {"skills": [], "catalog_unreachable": True, "catalog_refused": refusal.sentence}
+        except catalog_trust.CatalogStale:
+            if _skills_registry_cache.value is not None:
+                _skills_registry_cache.fetched_at = now
+                return _skills_registry_cache.value
+            return {"skills": [], "catalog_unreachable": True}
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError) as exc:
             if _skills_registry_cache.value is not None:
                 logger.warning(

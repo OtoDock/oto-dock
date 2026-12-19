@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -206,7 +207,8 @@ class TestStart:
             conn.commit()
         resp = _start(rig)
         assert resp.status_code == 400
-        assert "An admin must allow mcp.example.com for notion-hosted" in resp.json()["detail"]
+        assert resp.json()["detail"] == (f"The host mcp.example.com is not approved for {PROVIDER}. "
+                                         "An admin can add it in Setup, Security, OAuth Bearer Allowlist.")
         assert rig.vendor.requests == []
 
     def test_a_catalog_install_connects_with_no_admin_row_and_a_zip_waits(self, rig):
@@ -222,9 +224,7 @@ class TestStart:
             assert manifest_hosts.after_install(MCP, from_catalog=False)["hosts"] == ["mcp.example.com"]
             resp = _start(rig)
             assert resp.status_code == 400
-            assert resp.json()["detail"] == (
-                f"An admin must allow mcp.example.com for {PROVIDER} in Admin > Security "
-                "before accounts can be connected.")
+            assert resp.json()["detail"] == bearer_allowlist.host_not_approved("mcp.example.com", PROVIDER)
             assert rig.vendor.requests == []
             assert manifest_hosts.after_install(MCP, from_catalog=True) is None
             resp = _start(rig)
@@ -381,6 +381,28 @@ class TestCallback:
                                params={"code": "c-1", "state": q["state"], "iss": ISSUER})
         assert "expired or was already used" in again.text and len(rig.posted["token"]) == 1
 
+    @pytest.mark.parametrize("mobile", [False, True])
+    def test_the_callback_asks_the_allowlist_again_before_the_exchange(self, rig, mobile):
+        """An admin removes the address between the start and the callback:
+        the code is never exchanged, nothing is written, and the person
+        reads the start's own sentence."""
+        q = self._consent(rig, mobile=mobile)
+        with get_conn() as conn:
+            conn.execute("DELETE FROM oauth_bearer_allowlist WHERE provider_id = %s", (PROVIDER,))
+            conn.commit()
+        sentence = bearer_allowlist.host_not_approved("mcp.example.com", PROVIDER)
+        if mobile:
+            resp = rig.client.post(f"/v1/oauth/{PROVIDER}/exchange",
+                                   json={"code": "c-1", "state": q["state"], "iss": ISSUER})
+            assert resp.status_code == 400 and resp.json()["detail"] == sentence
+        else:
+            resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
+                                  params={"code": "c-1", "state": q["state"], "iss": ISSUER})
+            assert html.escape(sentence) in resp.text
+        assert rig.posted["token"] == []
+        assert not rig.token_dir().is_dir() or not any(rig.token_dir().iterdir())
+        assert credential_store.list_user_accounts(rig.sub, MCP) == []
+
     def test_a_consent_page_on_another_origin_exchanges_at_the_issuer(self, rig):
         meta = dict(rig.vendor.routes[AS_META][1], authorization_endpoint="https://login.example.org/authorize")
         rig.vendor.routes[AS_META] = (200, meta, {})
@@ -403,7 +425,7 @@ class TestCallback:
         else:
             resp = rig.client.get("/v1/oauth/google/callback",
                                   params={"code": "c", "state": q["state"], "iss": ISSUER})
-            assert "Token exchange failed" in resp.text
+            assert "could not be connected" in resp.text
         assert rig.posted["token"] == []
 
     @pytest.mark.asyncio
@@ -429,13 +451,13 @@ class TestCallback:
         q = self._consent(rig)
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                               params={"code": "c", "state": q["state"], "iss": "https://evil.example"})
-        assert "Token exchange failed" in resp.text
+        assert "could not be connected" in resp.text
         assert rig.posted["token"] == []
 
     def test_iss_required_when_advertised(self, rig):
         q = self._consent(rig)
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback", params={"code": "c", "state": q["state"]})
-        assert "Token exchange failed" in resp.text and rig.posted["token"] == []
+        assert "could not be connected" in resp.text and rig.posted["token"] == []
 
     def test_iss_optional_when_not_advertised(self, rig):
         meta = dict(rig.vendor.routes[AS_META][1])
@@ -467,14 +489,14 @@ class TestCallback:
         q = self._consent(rig, mobile=True)
         resp = rig.client.post(f"/v1/oauth/{PROVIDER}/exchange",
                                json={"code": "c", "state": q["state"], "iss": "https://evil.example"})
-        assert resp.status_code == 400 and resp.json()["detail"] == "Token exchange failed (RuntimeError)"
+        assert resp.status_code == 400 and resp.json()["detail"] == "The account could not be connected. Try again. If it fails again, an admin finds the reason in the server log."
         assert rig.posted["token"] == []
         q = self._consent(rig, mobile=True)
         rig.vendor.routes[("POST", TOKEN)] = (400, {"error": "invalid_grant", "error_description": "secret vendor words"}, {})
         resp = rig.client.post(f"/v1/oauth/{PROVIDER}/exchange",
                                json={"code": "c", "state": q["state"], "iss": ISSUER})
         assert resp.status_code == 400 and "secret vendor words" not in resp.text
-        assert resp.json()["detail"] == "Token exchange failed (OAuthTokenError)"
+        assert resp.json()["detail"] == "The account could not be connected. Try again. If it fails again, an admin finds the reason in the server log."
 
     def test_a_vendor_label_with_a_path_in_it_stays_in_the_token_folder(self, rig):
         def token(request):
@@ -497,7 +519,7 @@ class TestCallback:
         oauth_engine._states[q["state"]].account_label_hint = "../x"
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                               params={"code": "c", "state": q["state"], "iss": ISSUER})
-        assert "Token exchange failed" in resp.text
+        assert "could not be connected" in resp.text
         assert rig.posted["revoke"] and rig.posted["revoke"][0]["token"] == "RT-1"
         assert not any(rig.token_dir().iterdir())
 
@@ -506,7 +528,7 @@ class TestCallback:
         regs.revoke(regs.list_all()[0]["id"], "forgotten")
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                               params={"code": "c", "state": q["state"], "iss": ISSUER})
-        assert "Token exchange failed" in resp.text and rig.posted["token"] == []
+        assert "could not be connected" in resp.text and rig.posted["token"] == []
 
     def test_a_replaced_registration_refuses_the_callback(self, rig):
         q = self._consent(rig)
@@ -517,14 +539,14 @@ class TestCallback:
             conn.commit()
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                               params={"code": "c", "state": q["state"], "iss": ISSUER})
-        assert "Token exchange failed" in resp.text and rig.posted["token"] == []
+        assert "could not be connected" in resp.text and rig.posted["token"] == []
 
     def test_invalid_client_revokes_the_registration(self, rig):
         q = self._consent(rig)
         rig.vendor.routes[("POST", TOKEN)] = (401, {"error": "invalid_client"}, {})
         resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                               params={"code": "c", "state": q["state"], "iss": ISSUER})
-        assert "Token exchange failed" in resp.text
+        assert "could not be connected" in resp.text
         assert regs.list_all()[0]["revoked_reason"] == "vendor_revoked"
         # the next start registers afresh
         _start(rig)
@@ -568,7 +590,7 @@ class TestCallback:
         with patch("services.oauth.oauth_account_store.persist_oauth_account", side_effect=OSError("disk")):
             resp = rig.client.get(f"/v1/oauth/{PROVIDER}/callback",
                                   params={"code": "c", "state": q["state"], "iss": ISSUER})
-        assert "Token exchange failed" in resp.text
+        assert "could not be connected" in resp.text
         assert rig.posted["revoke"] and rig.posted["revoke"][0]["token"] == "RT-1"
         assert rig.posted["revoke"][0]["client_id"] == "cid-live"
 
@@ -782,4 +804,4 @@ class TestTokenOrigin:
         with pytest.raises(sm.SubscriptionError) as info:
             sm._resolve_token_or_raise(provider_id=PROVIDER, scope="user", owner=rig.sub, agent=None,
                                        mcp_name=MCP, account_label="ws-1")
-        assert "serves the MCP server only" in str(info.value)
+        assert "serves that server only" in str(info.value)

@@ -154,14 +154,13 @@ def test_the_claude_task_process_env_carries_the_builders_token(rig, mount_user)
 
 
 @pytest.mark.parametrize("scope,person", [("user", CREATOR), ("agent", "")])
-def test_the_docker_mcp_bearer_follows_the_builders_person(rig, scope, person):
-    from auth.session_token import CALLBACK_JWT_SENTINEL_BEARER, swap_session_jwt_bearer
+def test_the_gateway_bearer_follows_the_builders_person(rig, scope, person):
+    from auth.session_token import SESSION_JWT_SENTINEL_BEARER, swap_session_jwt_bearer
     sid = f"tok-bearer-{scope}"
     _build(scope, CREATOR, sid)
-    bearer = swap_session_jwt_bearer(CALLBACK_JWT_SENTINEL_BEARER, sid, AGENT)
+    bearer = swap_session_jwt_bearer(SESSION_JWT_SENTINEL_BEARER, sid, AGENT)
     assert bearer is not None
-    from auth.session_token import validate_callback_token
-    claims = validate_callback_token(bearer.removeprefix("Bearer "))
+    claims = _claims(bearer.removeprefix("Bearer "))
     assert claims is not None and claims["user_sub"] == person
 
 

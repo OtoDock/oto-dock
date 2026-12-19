@@ -81,12 +81,14 @@ def install(monkeypatch, tmp_path) -> SimpleNamespace:
     mcp_store.set_mcp_enabled(files.name, True)
     mcp_store.set_mcp_enabled(phone.name, True)
 
-    rec = SimpleNamespace(calls=[])
+    rec = SimpleNamespace(calls=[], read_at=None)
 
     def _note(name, args, kwargs):
         rec.calls.append({"call": name, "args": list(args), "kwargs": dict(kwargs)})
 
     def _mcp_build(*args, **kwargs):
+        # The build's read time is a clock reading, kept out of the golden.
+        rec.read_at = kwargs.pop("read_at", None)
         _note("build_session_mcp_config", args, kwargs)
         return (None, {"MCP_CRED": "1"}, {}, {}, set())
 

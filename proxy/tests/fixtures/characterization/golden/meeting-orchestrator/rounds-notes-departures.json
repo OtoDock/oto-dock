@@ -1,0 +1,330 @@
+{
+ "host chat note": [],
+ "meeting row": {
+  "active": [
+   "head",
+   "gamma"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "rounds": [
+  {
+   "active": [
+    "head",
+    "alpha",
+    "beta",
+    "gamma"
+   ],
+   "restating": {},
+   "sent": [
+    [
+     "system",
+     "meeting_turn_start",
+     {
+      "agent": "head",
+      "agent_color": "#aa3300",
+      "agent_display_name": "Head",
+      "meeting_id": "mtg-lines"
+     }
+    ],
+    [
+     "send",
+     "head"
+    ],
+    [
+     "text",
+     "head",
+     "Alpha, report."
+    ],
+    [
+     "tool_use",
+     "head",
+     "mcp__meetings-mcp__direct_to"
+    ],
+    [
+     "tool_input",
+     "head",
+     "mcp__meetings-mcp__direct_to",
+     {
+      "agents": [
+       "alpha"
+      ]
+     }
+    ],
+    [
+     "tool_result",
+     "head",
+     "mcp__meetings-mcp__direct_to"
+    ],
+    [
+     "system",
+     "meeting_turn_end",
+     {
+      "agent": "head",
+      "cost_usd": 0
+     }
+    ]
+   ],
+   "transcript": [
+    [
+     "head",
+     "assistant",
+     "Alpha, report."
+    ],
+    [
+     "system",
+     "system",
+     "The background export finished."
+    ]
+   ],
+   "waiting": {
+    "alpha": [
+     [
+      "assistant",
+      "head"
+     ]
+    ],
+    "head": [
+     [
+      "system",
+      "system"
+     ]
+    ]
+   }
+  },
+  {
+   "active": [
+    "head",
+    "beta",
+    "gamma"
+   ],
+   "restating": {},
+   "sent": [
+    [
+     "send",
+     "head"
+    ],
+    [
+     "send",
+     "alpha"
+    ],
+    [
+     "system",
+     "meeting_turn_start",
+     {
+      "agent": "alpha",
+      "agent_color": "#0055aa",
+      "agent_display_name": "Alpha",
+      "meeting_id": "mtg-lines"
+     }
+    ],
+    [
+     "text",
+     "alpha",
+     "Reported; I am leaving."
+    ],
+    [
+     "tool_use",
+     "alpha",
+     "mcp__meetings-mcp__leave_meeting"
+    ],
+    [
+     "tool_input",
+     "alpha",
+     "mcp__meetings-mcp__leave_meeting",
+     {}
+    ],
+    [
+     "tool_result",
+     "alpha",
+     "mcp__meetings-mcp__leave_meeting"
+    ],
+    [
+     "system",
+     "meeting_turn_end",
+     {
+      "agent": "alpha",
+      "cost_usd": 0
+     }
+    ],
+    [
+     "system",
+     "meeting_turn_start",
+     {
+      "agent": "head",
+      "agent_color": "#aa3300",
+      "agent_display_name": "Head",
+      "meeting_id": "mtg-lines"
+     }
+    ],
+    [
+     "text",
+     "head",
+     "Beta, your turn."
+    ],
+    [
+     "tool_use",
+     "head",
+     "mcp__meetings-mcp__direct_to"
+    ],
+    [
+     "tool_input",
+     "head",
+     "mcp__meetings-mcp__direct_to",
+     {
+      "agents": [
+       "beta"
+      ]
+     }
+    ],
+    [
+     "tool_result",
+     "head",
+     "mcp__meetings-mcp__direct_to"
+    ],
+    [
+     "system",
+     "meeting_turn_end",
+     {
+      "agent": "head",
+      "cost_usd": 0
+     }
+    ],
+    [
+     "system",
+     "meeting_agent_left",
+     {
+      "agent": "alpha",
+      "agent_color": "#0055aa",
+      "agent_display_name": "Alpha"
+     }
+    ],
+    [
+     "close",
+     "alpha"
+    ]
+   ],
+   "transcript": [
+    [
+     "alpha",
+     "assistant",
+     "Reported; I am leaving."
+    ],
+    [
+     "system",
+     "system",
+     "Alpha (`alpha`) is no longer in the meeting; do not address them."
+    ],
+    [
+     "head",
+     "assistant",
+     "Beta, your turn."
+    ]
+   ],
+   "waiting": {
+    "beta": [
+     [
+      "assistant",
+      "head"
+     ]
+    ]
+   }
+  },
+  {
+   "active": [
+    "head",
+    "gamma"
+   ],
+   "restating": {},
+   "sent": [
+    [
+     "system",
+     "meeting_turn_start",
+     {
+      "agent": "beta",
+      "agent_color": "#22aa44",
+      "agent_display_name": "Beta",
+      "meeting_id": "mtg-lines"
+     }
+    ],
+    [
+     "send",
+     "beta"
+    ],
+    [
+     "system",
+     "meeting_agent_failed",
+     {
+      "agent": "beta",
+      "error": "the engine stopped"
+     }
+    ],
+    [
+     "close",
+     "beta"
+    ]
+   ],
+   "transcript": [
+    [
+     "system",
+     "system",
+     "Beta (`beta`) is no longer in the meeting; do not address them."
+    ]
+   ],
+   "waiting": {}
+  },
+  {
+   "active": [
+    "head",
+    "gamma"
+   ],
+   "over": true,
+   "restating": {},
+   "sent": [],
+   "transcript": [],
+   "waiting": {}
+  }
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Alpha, report.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   2,
+   "alpha",
+   "assistant",
+   "Reported; I am leaving.",
+   [
+    {
+     "name": "mcp__meetings-mcp__leave_meeting"
+    }
+   ],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   3,
+   "head",
+   "assistant",
+   "Beta, your turn.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ]
+ ]
+}

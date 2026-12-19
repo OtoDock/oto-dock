@@ -24,14 +24,18 @@ import { useInvokedForm } from '../common/useInvokedForm'
 import AlertDialog from '../ui/AlertDialog'
 import { toastError } from '../../lib/http/apiJson'
 import { useSaveState } from '../../hooks/useSaveState'
-import { SaveState } from '../ui/SettingsControls'
+import { Badge, SaveState } from '../ui/SettingsControls'
 
 // The rows' chips: a badge's tone by meaning, at the rows' small size.
-const CHIP = `${BADGE_BASE} px-1.5 text-3xs`
+const CHIP_SIZE = 'px-1.5 text-3xs'
+const CHIP = `${BADGE_BASE} ${CHIP_SIZE}`
 const CHIP_ACTION = `${CHIP} ${BADGE_TONE.action}`
-const CHIP_WARNING = `${CHIP} ${BADGE_TONE.warning}`
 const CHIP_SUCCESS = `${CHIP} ${BADGE_TONE.success}`
 const CHIP_NEUTRAL = `${CHIP} ${BADGE_TONE.neutral}`
+// What an instance's two chips mean, behind their info buttons.
+const PLATFORM_MANAGED_WORDS =
+  'Platform-managed: OtoDock hosts it. You can rename it or choose its agents. You can\'t delete it or switch it to self-managed.'
+const AVAILABLE_TO_ALL_WORDS = 'Available to every current and future agent'
 
 // The MCP's manifest `hosted.api_key_relay` block (if any), threaded
 // down so the instance form can offer the hosted toggle + billing link.
@@ -277,20 +281,14 @@ export default function McpInstanceManager({ mcpName, agents, apiKeyRelay, airGa
               </div>
               <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                 {instances[0].managed_by === 'system' && (
-                  <span
-                    className={CHIP_ACTION}
-                    title="Platform-managed: OtoDock hosts it. You can rename it or choose its agents. You can't delete it or switch it to self-managed."
-                  >
+                  <Badge variant="action" className={CHIP_SIZE} infoLabel={`Platform-managed: ${mcpName}`} info={PLATFORM_MANAGED_WORDS}>
                     Platform-managed
-                  </span>
+                  </Badge>
                 )}
                 {instances[0].assigned_to_all && (
-                  <span
-                    className={CHIP_WARNING}
-                    title="Available to every current and future agent"
-                  >
+                  <Badge variant="warning" className={CHIP_SIZE} infoLabel={`Available to all: ${mcpName}`} info={AVAILABLE_TO_ALL_WORDS}>
                     Available to all
-                  </span>
+                  </Badge>
                 )}
                 {instances[0].agents.map(a => (
                   <span key={a} className={CHIP_NEUTRAL}>{a}</span>
@@ -360,20 +358,14 @@ function InstanceRow({
         </div>
         <div className="flex items-center gap-1.5 mt-1 flex-wrap">
           {inst.managed_by === 'system' && (
-            <span
-              className={CHIP_ACTION}
-              title="Platform-managed: OtoDock hosts it. You can rename it or choose its agents. You can't delete it or switch it to self-managed."
-            >
+            <Badge variant="action" className={CHIP_SIZE} infoLabel={`Platform-managed: ${inst.instance_name}`} info={PLATFORM_MANAGED_WORDS}>
               Platform-managed
-            </span>
+            </Badge>
           )}
           {inst.assigned_to_all && (
-            <span
-              className={CHIP_WARNING}
-              title="Available to every current and future agent"
-            >
+            <Badge variant="warning" className={CHIP_SIZE} infoLabel={`Available to all: ${inst.instance_name}`} info={AVAILABLE_TO_ALL_WORDS}>
               Available to all
-            </span>
+            </Badge>
           )}
           {inst.agents.map(a => (
             <span key={a} className={CHIP_NEUTRAL}>{a}</span>
@@ -667,7 +659,7 @@ function InstanceForm({
           onClick={validateAndSave}
           disabled={isPending || !nameValid || !requiredFilled || hasFieldErrors}
         >
-          {isPending ? 'Saving...' : 'Save'}
+          {isPending ? 'Saving…' : 'Save'}
         </Button>
         <Button variant="ghost" size="xs" onClick={() => closeForm(onCancel)}>
           Cancel

@@ -152,9 +152,9 @@ def _require_agent_match(user: UserContext, agent: str) -> None:
     Runs AFTER the agent-existence check so an unknown agent stays a 404.
     """
     if user.is_session and user.agent and agent != user.agent:
-        raise HTTPException(403, "session token is not for this agent")
+        raise HTTPException(403, "This session's token is not for this agent.")
     if user.acting_sub is not None and not user.can_access_agent(agent):
-        raise HTTPException(403, "no access to this agent")
+        raise HTTPException(403, "You have no access to this agent.")
 
 
 def _scope_enabled(scope: str, settings: dict[str, Any], toggles: dict[str, Any]) -> bool:
@@ -163,13 +163,17 @@ def _scope_enabled(scope: str, settings: dict[str, Any], toggles: dict[str, Any]
     return bool(settings.get(key) and toggles.get(key))
 
 
-def _scope_unavailable(scope: str, *, username: str | None) -> str:
-    """Why a scope the session lacks is not there (the tool's text)."""
+def _scope_unavailable(scope: str, *, username: str | None, own_scope: bool = True) -> str:
+    """Why a scope the session lacks is not there (the tool's text).
+    ``own_scope``: the session has its person's own memory at all."""
     if scope == SCOPE_USER and not username:
         return (
             "user-scope memory is not available in this session "
             "(no user owner). Use /memories/agent/ instead."
         )
+    if scope == SCOPE_USER and not own_scope:
+        return ("user-scope memory is not available in this session: it works as the agent. "
+                "Use /memories/agent/ instead.")
     return f"The {scope} memory scope is disabled for this agent."
 
 
@@ -189,14 +193,12 @@ def _op_context(
 
 async def _session_scopes(u: UserContext, agent: str, agent_dir: Path, username: str | None,
                           settings: dict[str, Any], toggles: dict[str, Any], *,
-                          wrapup_chat: str, line: bool = False) -> dict[str, Path] | str:
+                          wrapup_chat: str) -> dict[str, Path] | str:
     """The memory scopes this session has, or the sentence why it has none.
     The wrap-up after a conversation writes the memory of the one outside
     person its token names, as its user scope, and no other. The agent's own
-    phone line has none: anyone who dials acts as the agent."""
+    phone line is an agent-scope session with no person: the agent scope."""
     scopes: dict[str, Path] = {}
-    if line:
-        return "The agent's memory is not open on its phone line."
     if u.subject_id:
         home = await run_db_fast(_subject_home, agent_dir, u.subject_id, agent)
         if home is None:
@@ -208,14 +210,27 @@ async def _session_scopes(u: UserContext, agent: str, agent_dir: Path, username:
     else:
         if _scope_enabled("agent", settings, toggles):
             scopes["agent"] = memory_file.scope_root(agent_dir, "agent")
-        if username and _scope_enabled("user", settings, toggles):
+        if username and _person_scope_open(u) and _scope_enabled("user", settings, toggles):
             scopes["user"] = memory_file.scope_root(agent_dir, "user", username)
     return scopes or "Memory is disabled for this agent."
 
 
+def _person_scope_open(u: UserContext) -> bool:
+    """Whether a session has its person's own memory: its registered context
+    mounts that person's scope. A chat the agent works in as itself, a
+    Shared-only agent's chat and a session token whose context is gone have
+    none, never by the token's person alone. A caller with no session (the
+    platform's own key) answers by its own rule."""
+    if not u.session_id:
+        return True
+    from core.session.session_state import get_session_security
+    ctx = get_session_security(u.session_id)
+    return ctx is not None and (getattr(ctx, "session_scope", "") or "user") == "user"
+
+
 def _line_of(u: UserContext) -> bool:
     """Whether a session is the agent's own phone line, from its registered
-    context."""
+    context: its writes are named for the line in the memory's history."""
     if not u.session_id or u.acting_sub is not None:
         return False
     from core.session.session_state import get_session_security
@@ -343,7 +358,7 @@ async def memory_op(
     caps = memory_file.Caps.from_settings(settings)
     wrapup_chat = _wrapup_chat_of(u)
     scopes = await _session_scopes(u, agent, agent_dir, username, settings, toggles,
-                                   wrapup_chat=wrapup_chat, line=_line_of(u))
+                                   wrapup_chat=wrapup_chat)
     if isinstance(scopes, str):
         return _err(scopes)
 
@@ -372,7 +387,7 @@ async def memory_op(
             if u.subject_id:
                 return _err("After a conversation the agent writes only this person's "
                             "memory, under /memories/user/.")
-            return _err(_scope_unavailable(scope, username=username))
+            return _err(_scope_unavailable(scope, username=username, own_scope=_person_scope_open(u)))
 
         # Role gate: writes to agent scope need editor+ (or an agent-scope
         # service session); user scope is always the caller's own.
@@ -430,7 +445,7 @@ async def memory_op(
                 # must be a scope this session has (a session with no user
                 # never reaches the promotion).
                 if new_scope not in scopes:
-                    return _err(_scope_unavailable(new_scope, username=username))
+                    return _err(_scope_unavailable(new_scope, username=username, own_scope=_person_scope_open(u)))
                 if scope == SCOPE_AGENT:
                     return _err(_DEMOTION)
                 new_rel = memory_file.validate_rel(new_rel, mutating=True)
@@ -473,7 +488,7 @@ async def memory_op(
                               {"kind": "memory", "name": rel})
     elif result.changed or result.deleted:
         _log_outcome(agent, scope, command, rel, result=result)
-        writer = username or "agent-session"
+        writer = username or ("agent-phone-line" if _line_of(u) else "agent-session")
         await asyncio.to_thread(
             memory_publish.commit, agent_dir, scope, username, result,
             command, writer,

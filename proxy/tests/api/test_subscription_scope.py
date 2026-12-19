@@ -120,7 +120,7 @@ class TestEnforceCreatePermission:
         with pytest.raises(HTTPException) as ei:
             _enforce_create_permission(scope="service", agent=SOLO, user=_manager(SOLO))
         assert ei.value.status_code == 400
-        assert "agent-scope" in ei.value.detail
+        assert "does not take agent subscriptions" in ei.value.detail
 
     def test_service_manager_ok(self, temp_db):
         from api.events.subscriptions import _enforce_create_permission
@@ -308,7 +308,7 @@ class TestListDecoration:
         _sub(scope="service", owner="", agent=AG, vendor_target="o/r", created_by=M)
         res = asyncio.run(list_subscriptions(
             scope="service", agent=AG, mcp_name=None, provider_id=None,
-            account_label=None, user=_viewer()))
+            account_label=None, user=_manager()))
         assert res["subscriptions"][0]["created_by_name"] == "Manager User"
 
     def test_mcp_state(self, temp_db, monkeypatch):
@@ -322,7 +322,7 @@ class TestListDecoration:
         def listed():
             res = asyncio.run(list_subscriptions(
                 scope="service", agent=AG, mcp_name=None, provider_id=None,
-                account_label=None, user=_viewer()))
+                account_label=None, user=_manager()))
             return res["subscriptions"][0]["mcp_state"]
         monkeypatch.setattr(mcp_registry, "get_manifest", lambda name: _manifest() if name == MCP else None)
         assert listed() == "on"

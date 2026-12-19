@@ -2,11 +2,12 @@
 preferences, credentials and the bearer allowlist.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 import logging
+import math
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,8 @@ def init_identity(conn) -> None:
             -- New users default to NOT borrowing the shared platform pool: each
             -- user connects their OWN AI engine (Claude Code / Codex) for their
             -- user-scoped chats. Admins still contribute to the pool for
-            -- agent-scoped tasks. An admin can flip this per-user. (Existing
-            -- installs get the same new-user default via run_migrations' ALTER.)
+            -- agent-scoped tasks. New people do not borrow the shared keys
+            -- until an admin turns it on.
             allow_platform_auth BOOLEAN NOT NULL DEFAULT FALSE,
             password_hash TEXT,
             auth_provider TEXT DEFAULT 'local',
@@ -45,16 +46,21 @@ def init_identity(conn) -> None:
             password_changed_at TEXT,
             default_agents_assigned BOOLEAN NOT NULL DEFAULT FALSE,
             -- The person's token epoch: every session cookie and agent
-            -- session token minted before it is refused. Stamped by a
-            -- password set and by an admin "sign out everywhere"; NULL =
-            -- never bumped (auth/providers.py).
+            -- session token minted before it is refused. Moved by an
+            -- admin's "sign out everywhere" and a lowered platform role;
+            -- NULL = never moved (auth/providers.py).
             token_epoch_at TEXT,
             -- The TOTP time step the account accepted last: a code is good
             -- only for a later step (auth/totp.py, RFC 6238 replay).
-            totp_last_step BIGINT NOT NULL DEFAULT 0
+            totp_last_step BIGINT NOT NULL DEFAULT 0,
+            -- "Sign out everywhere else": every sign-in cookie issued in an
+            -- earlier second is refused but the kept sign-in's
+            -- (auth/session_revocation.py). NULL = never pressed.
+            sign_in_floor_at BIGINT,
+            sign_in_floor_keep TEXT
         )
     """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+    _email_index(conn)
     # The sign-in ids a logout revoked (auth/session_revocation.py), kept
     # until the cookie they revoked could no longer be presented.
     conn.execute("""
@@ -69,6 +75,21 @@ def init_identity(conn) -> None:
         "CREATE INDEX IF NOT EXISTS idx_revoked_session_ids_expires "
         "ON revoked_session_ids(expires_at)"
     )
+    # Where a person is signed in (storage/identity/db_sign_ins.py): one row
+    # per sign-in, made at its first use, gone when it ends or lapses. The
+    # device is a label from a closed set; no address and no header are kept.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sign_ins (
+            id TEXT PRIMARY KEY,
+            user_sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
+            device TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_used_at TEXT NOT NULL,
+            iat BIGINT NOT NULL,
+            exp BIGINT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sign_ins_user ON sign_ins(user_sub)")
     # Single-owner invariant, enforced at the DB so the setup wizard can't race
     # two concurrent fresh-install POSTs into two ``is_owner`` admins. The
     # partial unique index allows at most one row with is_owner=TRUE; the second
@@ -414,6 +435,13 @@ def migrate_identity(conn) -> None:
     conn.execute("ALTER TABLE users DROP COLUMN IF EXISTS preferred_execution_path")
     _migrate_account_sets(conn)
     _migrate_service_sets(conn)
+    _migrate_sign_ins(conn)
+    # 2.1: a hosted install's seat lock (``api/auth/seat_lock.py``): NULL
+    # holds a seat, on every row of an upgraded install.
+    conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS seat_locked_at TEXT")
+    # 2.1: every email lookup reads LOWER(email) (``_email_index``).
+    conn.execute("DROP INDEX IF EXISTS idx_users_email")
+    _drop_broad_allowlist_rows(conn)
 
 
 # The four-column key of an agent's set (``init_identity`` names the same).
@@ -606,3 +634,119 @@ def _migrate_account_sets(conn) -> None:
         "CREATE INDEX IF NOT EXISTS idx_cac_binding "
         "ON chat_account_choices(user_sub, mcp_name, agent_name, account_label)"
     )
+
+
+def _email_index(conn) -> None:
+    """One account per email, in any case (an empty email names none). A
+    database where an older release gave two accounts one email keeps both:
+    a plain index on the same expression and a warning, so the start goes
+    on, and the first start with no such pair makes it unique. The admins
+    are told of each pair (``admin_users.tell_admins_of_email_pairs``)."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM ("
+        "  SELECT LOWER(email) FROM users WHERE email <> ''"
+        "  GROUP BY LOWER(email) HAVING COUNT(*) > 1"
+        ") pairs"
+    ).fetchone()
+    pairs = row["c"] if row else 0
+    if pairs == 0:
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email "
+                     "ON users (LOWER(email)) WHERE email <> ''")
+        conn.execute("DROP INDEX IF EXISTS idx_users_email_lower")
+    else:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email_lower "
+                     "ON users (LOWER(email)) WHERE email <> ''")
+        logger.warning(
+            "Skipping uq_users_email: %d emails each belong to more than one "
+            "account. The admins are told; one email per account is NOT "
+            "enforced until then.", pairs,
+        )
+
+
+def _migrate_sign_ins(conn) -> None:
+    """2.1: the person's sign-in floor. NULL on every pre-existing row: nobody
+    pressed "Sign out everywhere else", so nothing signed in is refused. The
+    ``sign_ins`` table is ``init_identity``'s, empty on an install that
+    upgrades: a sign-in made before joins it at its next use."""
+    conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS sign_in_floor_at BIGINT")
+    conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS sign_in_floor_keep TEXT")
+
+
+# The done mark of ``catch_up_epochs``, holding the instant of 2.1's first
+# start (``storage/identity/db_sign_ins.SINCE_SETTING`` reads it).
+_SIGN_INS_SINCE = "sign_ins_since"
+
+
+def catch_up_epochs(conn) -> None:
+    """2.1: a password set no longer moves the token epoch, so a cookie a
+    password change before 1.7.1 ended (the password rule alone refused it)
+    must stay ended once that rule is gone. Each person with no epoch gets
+    one at the password time less 5 s, rounded up to the whole second:
+    exactly the cookies the password rule refused stay refused. Before 2.1
+    an epoch is empty or at or after the password time (since 1.7.1 every
+    password set wrote both), so "empty" is the whole set; an account that
+    never changed its password gets an epoch at its creation, which ends
+    nothing the creation rule did not.
+
+    It runs before 2.1's first password set, or never: last in
+    ``run_migrations`` (after every column it reads exists), in the
+    migration's own transaction at 2.1's first start, its done mark written
+    in the same transaction, so a start never goes on without the mark. A row whose time
+    cannot be read is skipped (the password rule passed it); any other
+    failure raises and stops the start. Once marked it never runs again: a
+    late run would turn every later password change into an epoch."""
+    done = conn.execute("SELECT 1 FROM platform_settings WHERE key = %s",
+                        (_SIGN_INS_SINCE,)).fetchone()
+    if done:
+        return
+    rows = conn.execute(
+        "SELECT sub, password_changed_at FROM users "
+        "WHERE (token_epoch_at IS NULL OR token_epoch_at = '') "
+        "AND password_changed_at IS NOT NULL AND password_changed_at <> ''"
+    ).fetchall()
+    stamp = datetime.now(timezone.utc)
+    # No epoch at or after the stamp, whatever the clock read at a password
+    # set: a key made before 2.0 ends only at an act after the update.
+    latest = math.floor(stamp.timestamp()) - 1
+    moved = 0
+    for row in rows:
+        try:
+            changed = datetime.fromisoformat(row["password_changed_at"]).timestamp()
+        except (TypeError, ValueError):
+            continue
+        epoch = datetime.fromtimestamp(min(math.ceil(changed - 5), latest), timezone.utc).isoformat()
+        conn.execute("UPDATE users SET token_epoch_at = %s WHERE sub = %s", (epoch, row["sub"]))
+        moved += 1
+    conn.execute("INSERT INTO platform_settings (key, value) VALUES (%s, %s)",
+                 (_SIGN_INS_SINCE, stamp.isoformat()))
+    if moved:
+        logger.info("Sign-ins: %d password time(s) carried into the token epoch", moved)
+
+
+def _drop_broad_allowlist_rows(conn) -> None:
+    """2.1: a pattern of the sign-in allowlist that reaches past one domain
+    (``bearer_allowlist.pattern_refusal``) goes from the list and from the
+    MCPs' approved ledger, in the caller's transaction, last in
+    ``migrate_identity``. The matcher applies no such row and nothing adds
+    one, so after the first start it finds nothing, and a restored older
+    backup is cleared at its first start. In a SAVEPOINT: a failure leaves
+    rows that apply to nothing, and the next start tries again."""
+    from storage.identity import bearer_allowlist
+    conn.execute("SAVEPOINT drop_broad_allowlist_rows")
+    try:
+        rows = conn.execute(
+            "SELECT host_pattern FROM oauth_bearer_allowlist "
+            "UNION SELECT host_pattern FROM oauth_bearer_allowlist_mcp_approved"
+        ).fetchall()
+        broad = sorted({r["host_pattern"] for r in rows if bearer_allowlist.pattern_refusal(r["host_pattern"])})
+        if broad:
+            conn.execute("DELETE FROM oauth_bearer_allowlist WHERE host_pattern = ANY(%s)", (broad,))
+            conn.execute("DELETE FROM oauth_bearer_allowlist_mcp_approved WHERE host_pattern = ANY(%s)", (broad,))
+        conn.execute("RELEASE SAVEPOINT drop_broad_allowlist_rows")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT drop_broad_allowlist_rows")
+        logger.exception("Sign-in allowlist: broad patterns not removed, the next start tries again")
+        return
+    if broad:
+        logger.info("Sign-in allowlist: %d pattern(s) reaching past one domain removed: %s",
+                    len(broad), ", ".join(broad))

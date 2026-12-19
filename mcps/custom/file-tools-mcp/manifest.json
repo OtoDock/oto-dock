@@ -1,7 +1,7 @@
 {
   "name": "file-tools",
   "label": "File Tools",
-  "description": "Document reading, creation, editing, conversion, image manipulation, and live Collabora preview",
+  "description": "Document reading, creation, editing, conversion, image manipulation, and the chat's live preview",
   "version": "1.4.0",
   "category": "core",
 

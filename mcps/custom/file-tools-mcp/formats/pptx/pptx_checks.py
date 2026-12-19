@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import checks
+from colors import contrast_ratio
 
 OVERFLOW = "overflow"
 WRAP_TRAP = "wrap_trap"
@@ -274,12 +275,15 @@ def off_slide(ctx: checks.CheckContext) -> list[checks.Finding]:
                 if result is not None:
                     grown = result.needed_pt * EMU_PER_PT + shape.frame.insets[1] + shape.frame.insets[3]
                     y1 = max(y1, y0 + grown)
+            table = bool(shape.table_rows)
+            if table:
+                y1 = max(y1, y0 + pptx_measure.table_height(shape))
             past = {"left": -x0, "top": -y0, "right": x1 - deck.width, "bottom": y1 - deck.height}
             side, amount = max(past.items(), key=lambda item: item[1])
             if amount <= EDGE_SLACK:
                 continue
             outside = x1 <= 0 or y1 <= 0 or x0 >= deck.width or y0 >= deck.height
-            texty = pptx_measure.has_text(shape)
+            texty = pptx_measure.has_text(shape) or any(any(row) for row in shape.table or ())
             if outside:
                 severity, message = checks.Severity.WARNING, "the shape lies wholly outside the slide and never shows"
                 fix = "Move it onto the slide with set_shape_format left and top, or remove it."
@@ -289,6 +293,9 @@ def off_slide(ctx: checks.CheckContext) -> list[checks.Finding]:
                             checks.Severity.INFO if shape.kind == "picture" else checks.Severity.WARNING)
                 message = f"the shape runs {amount / EMU_PER_CM:.1f} cm past the slide's {side} edge, so it is cut off"
                 fix = "Move or shrink it with set_shape_format (left, top, width, height) to stay on the slide."
+                if table and side == "bottom":
+                    fix = ("Its rows grow to their text: move it up with set_shape_format top, make the text "
+                           "smaller with format_table_cell font_size, or split the rows over two slides.")
             found.append(_finding(deck, slide, shape, severity, OFF_SLIDE, message, fix, key=side))
     return found
 
@@ -335,19 +342,6 @@ def overlap(ctx: checks.CheckContext) -> list[checks.Finding]:
                         "Move one of them with set_shape_format, or shorten one text.",
                         excerpt=_excerpt(other.text), key=f"text {shape.shape_id}"))
     return found
-
-
-def _luminance(hex_value: str) -> float:
-    channels = []
-    for i in (0, 2, 4):
-        c = int(hex_value[i:i + 2], 16) / 255
-        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
-    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
-
-
-def contrast_ratio(fg: str, bg: str) -> float:
-    light, dark = sorted((_luminance(fg), _luminance(bg)), reverse=True)
-    return (light + 0.05) / (dark + 0.05)
 
 
 def _behind(deck: _Deck, slide: Any, shape: Any, leaves: list[Any], extent: tuple[float, ...]) -> tuple[str, ...]:

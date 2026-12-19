@@ -228,3 +228,42 @@ def test_sharepoint_properties_are_dropped_with_a_warning(tmp_path):
     assert ("dropped by the save: SharePoint document properties (the library sets them again on upload)"
             in out)
     assert "parts_lost" not in out
+
+
+def _dde_book(tmp_path: Path) -> Path:
+    import engine_probes
+
+    return engine_probes.dde_book(tmp_path / "linked.xlsx", "file:///nowhere")
+
+
+def test_a_workbook_with_a_dde_link_reads(tmp_path):
+    """Excel saves a DDE link with no relationships part, which openpyxl's
+    link reader cannot open: the read skips the links and shows the cells."""
+    from formats.xlsx.read import read_xlsx
+
+    path = _dde_book(tmp_path)
+    text = read_xlsx(str(path), None, 20, show_formulas=True)
+    assert "dde-formula.ods" in text and "DDE(" in text
+
+
+@pytest.mark.parametrize("allow_loss", [False, True])
+def test_an_edit_that_would_drop_a_dde_link_is_refused(tmp_path, allow_loss):
+    """openpyxl writes the link back empty, so no edit saves the workbook,
+    even with allow_loss: the answer says why and where to make it."""
+    path = _dde_book(tmp_path)
+    before = path.read_bytes()
+    text = _write(path, [{"op": "write_cells", "sheet": "Sheet", "start_cell": "B1", "values": [[1]]}],
+                  **({"allow_loss": True} if allow_loss else {}))
+    assert text == (f"Nothing saved: {path} is unchanged. It has a link to another program (a DDE or OLE link), "
+                    "which write_xlsx cannot keep, and saving without it would leave its formulas pointing at "
+                    "nothing. Make this change in Excel.")
+    assert path.read_bytes() == before
+
+
+def test_check_document_reads_a_dde_workbook_and_names_the_link(tmp_path):
+    formula_checks.register_all()
+    path = _dde_book(tmp_path)
+    with checks.CheckContext(str(path), "xlsx") as ctx:
+        found = [f for f in checks.run_checks(ctx, phase=checks.DOCUMENT) if f.check == "xlsx.roundtrip_loss"]
+    assert [f.message for f in found] == [
+        "an edit with write_xlsx would drop a link to another program (a DDE or OLE link)"]

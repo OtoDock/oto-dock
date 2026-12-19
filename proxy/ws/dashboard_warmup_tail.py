@@ -30,12 +30,18 @@ import config
 from core import execution_mode, placement
 from core.events import chat_writer, input_queue
 from core.events.common_events import carries_prompt, photos_not_attached
-from core.execution_layer import ExecutionLayer, MachineReach, ResumeVerdict
+from core.execution_layer import ExecutionLayer
 from core.sandbox.session_config_dir import AgentStateRefused
-from core.session import interactive_session, visibility as _vis, warmup_registry
+from core.session import (
+    dead_session,
+    interactive_session,
+    visibility as _vis,
+    warmup_registry,
+)
 from core.session.history_seed import consume_pending_seed_digest
-from core.session.resume_probe import ResumeUndecided, settle_resume
-from core.session.session_state import clear_session_liveness, get_session_mode
+from core.session.resume_probe import ResumeUndecided
+from core.session.session_manager import find_layer_for_session
+from core.session.session_state import recorded_session_mode
 from services.engines import subscription_pool
 from services.remote import remote_status
 from storage import database as task_store, remote_store
@@ -129,6 +135,8 @@ class _TailRun:
     statement that settles it (a raise after ``res`` is set still finds it
     set; ``aborted`` is set before the abort's await)."""
     res: "_SpawnResult | None" = None
+    # ``res`` runs already: nothing was started, so nothing of it is stopped.
+    came_back: bool = False
     aborted: bool = False
     still_viewing: bool = False
     wants_interactive: bool = False
@@ -170,7 +178,7 @@ def _stamp_abort(chat_id: str) -> None:
     """The abort-during-spawn stamp. A stamp that fails changes nothing: the
     stop stands."""
     try:
-        task_store.update_chat(chat_id, last_turn_aborted=True)
+        task_store.mark_turn_aborted(chat_id)
     except psycopg.Error:
         logger.warning("abort-during-spawn: the chat=%s row was not stamped", chat_id)
 
@@ -242,7 +250,10 @@ class WarmupTail(_Host):
                 )
                 old_layer = layer_for_prewarm(old_sid, old_exec_path)
                 if old_layer:
-                    await old_layer.close_session(old_sid)
+                    # Never cut by the next pre-warm's cancel of this task.
+                    from core.background import spawn
+                    await asyncio.shield(spawn(old_layer.close_session(old_sid), name="prewarm_close",
+                                               owner="dashboard_warmup_tail"))
                 else:
                     release_unheld(old_sid)
             except Exception:  # noqa: BLE001  # closing a pre-warmed session nobody will use
@@ -257,10 +268,8 @@ class WarmupTail(_Host):
         resolver's reason. The platform when the chat's engine runs only
         there (the resolver reads the agent's main engine, the build the
         chat's own); a database error reads as the platform."""
-        from core.session.session_manager import get_layer_capabilities
-        caps = get_layer_capabilities(exec_path) if exec_path else None
-        if caps is not None and not caps.runtime.supports_remote_execution:
-            return placement.LOCAL, None
+        if engine_only := remote_status.engine_place(exec_path):
+            return engine_only, None
         from ws import dashboard_warmup
         try:
             return await dashboard_warmup.run_db(
@@ -341,113 +350,97 @@ class WarmupTail(_Host):
             await self._tail_new_chat(w, run)
 
     async def _tail_resume_or_fresh(self, w: _TailArgs, run: _TailRun) -> None:
-        """An existing chat: the one-shot delivery awaited, the resume probe
-        settled, the session resumed or a fresh one started with the reseed
-        flagged."""
-        # A one-shot delivery (--resume echo to this dead chat) may
-        # still be writing the same JSONL: resuming NOW renders the
-        # transcript as-of-open (the delivered turn stays invisible
-        # until the next toggle) and dual-writes the file. Await it;
-        # the heartbeat loop keeps the user informed meanwhile. Past
-        # the cap, proceed — degrades to the pre-guard behavior.
-        from core.session import session_delivery
+        """An existing chat's dead session (``dead_session``): resumed, or a
+        fresh one started with the reseed flagged."""
+        # Does the engine still have the conversation? If the proxy
+        # restarted / the session was reaped its file may be gone — a fresh
+        # session then. Only a definite "no" takes that branch: a machine away
+        # or not answering is waited on within the budget and then refused
+        # (ResumeUndecided, caught by the tail), since the fresh branch
+        # replaces the chat's context for good. A one-shot delivery still
+        # writing the file is awaited first: resuming now renders the
+        # transcript as-of-open and dual-writes the file. The heartbeat loop
+        # keeps the user informed meanwhile.
         from ws import dashboard_warmup
         from ws.dashboard import _resume_username_for_chat
-        inflight = session_delivery.oneshot_inflight(w.wcid)
-        if inflight is not None:
-            logger.info(
-                "WS dashboard warmup: awaiting in-flight one-shot "
-                "delivery on chat=%s before resume", w.wcid
-            )
-            try:
-                await asyncio.wait_for(inflight.wait(), timeout=120)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "WS dashboard warmup: one-shot still running after "
-                    "120s on chat=%s — resuming anyway", w.wcid
-                )
-        # Does the CLI session file still have conversation data on
-        # disk? If the proxy restarted / the session was reaped the
-        # file may be gone — create a fresh session in that case.
-        # Only a definite "no" takes that branch: a machine away
-        # or not answering is waited on within the budget and
-        # then refused (ResumeUndecided, caught below), since the
-        # fresh branch replaces the chat's context for good.
-        verdict = ResumeVerdict.FRESH
-        resume_username = ""
+        old_sid = cast("str", w.old_session_id)
+        settled = dead_session.Settled(old_sid, dead_session.Outcome.FRESH, None, w.w_thread)
         if w.w_layer:
-            resume_username = await dashboard_warmup.run_db(
-                _resume_username_for_chat, w.wcid, w.w_agent, self.user.get("username", ""),
-            )
-            verdict = await settle_resume(
-                w.w_layer, cast("str", w.old_session_id), agent_name=w.w_agent,
-                username=resume_username,
-                budget_s=dashboard_warmup.RESUME_PROBE_BUDGET_WARMUP_S,
-            )
-        if verdict is ResumeVerdict.UNKNOWN:
-            # UNKNOWN comes only from the probe above, which ran on a layer.
-            reach = cast("ExecutionLayer", w.w_layer).resume_machine_reach(
-                cast("str", w.old_session_id), agent_name=w.w_agent,
-                username=resume_username)
-            raise ResumeUndecided(cast("str", w.old_session_id), local=reach is MachineReach.LOCAL)
-        if verdict is ResumeVerdict.RESUMABLE:
+            settled = await dead_session.settle_dead(
+                w.w_layer, old_sid, agent=w.w_agent,
+                username=await dashboard_warmup.run_db(
+                    _resume_username_for_chat, w.wcid, w.w_agent, self.user.get("username", "")),
+                budget_s=dashboard_warmup.RESUME_PROBE_BUDGET_WARMUP_S, chat_id=w.wcid, thread=w.w_thread,
+                oneshot_wait_s=dead_session.ONESHOT_WAIT_S)
+        retired = await dead_session.retire(settled)
+        if retired.alive:
+            await self._tail_came_back(w, run, old_sid)
+            return
+        try:
             run.res = await self._create_or_resume_session(
-                cast("str", w.old_session_id), w.w_agent, w.permission_mode, resume=True,
-                model=w.chat_model, exec_path=w.effective_exec_path,
-                resume_handle=w.w_thread, chat_id=w.wcid,
+                retired.session_id, w.w_agent, w.permission_mode, resume=retired.resume,
+                model=w.chat_model, exec_path=w.effective_exec_path, chat_id=w.wcid,
                 pinned_target=w.w_pinned, adopt=False,
                 chat_exec_mode=w.w_exec_mode, chat_theme=w.w_theme,
+                **({"resume_handle": w.w_thread} if retired.resume else
+                   {"first_prompt": run.argv_first_prompt, "focus_line": w.msg.get("_focus_line", "")}),
             )
+        except dead_session.SessionHeld:
+            # Another door's record of the id was written while this start
+            # ran, the other kind (a terminal, or a headless session).
+            await self._tail_came_back(w, run, retired.session_id)
+            return
+        if retired.resume:
             logger.info(
                 "WS dashboard warmup (resume): session=%s, "
                 "chat=%s, agent=%s, model=%s",
-                w.old_session_id, w.wcid, w.w_agent, w.chat_model
+                old_sid, w.wcid, w.w_agent, w.chat_model
             )
-        else:
-            # The dead session's binding would outlive it: a
-            # resume hands it over at bind time, a fresh id never
-            # meets it, and nothing else releases a seat under an
-            # id no session runs.
-            subscription_pool.release_subscription(cast("str", w.old_session_id))
-            new_sid = str(uuid.uuid4())
-            run.res = await self._create_or_resume_session(
-                new_sid, w.w_agent, w.permission_mode, resume=False,
-                model=w.chat_model, exec_path=w.effective_exec_path,
-                resume_handle=w.w_thread, chat_id=w.wcid,
-                pinned_target=w.w_pinned, adopt=False,
-                chat_exec_mode=w.w_exec_mode, chat_theme=w.w_theme,
-                first_prompt=run.argv_first_prompt,
-                focus_line=w.msg.get("_focus_line", ""),
-            )
-            # The resume gate legitimately refused (missing JSONL,
-            # RPC timeout, satellite mid-reconnect) — this fresh
-            # session starts with no context, so flag the DB-digest
-            # reseed; and the dead session's background work died
-            # with it, so clear any stuck liveness badges.
-            # The interactive digest claim above ran BEFORE this
-            # branch decided fresh — claim again so the digest
-            # still rides the PTY paste (the -p path claims at
-            # the _start_new_stream chokepoint). The flag and the
-            # claim are one lane job.
-            reclaim = run.wants_interactive and not run.seed_digest
-            wcid = w.wcid
+            return
+        # The resume gate refused: this fresh session starts with no context,
+        # so the DB-digest reseed is flagged. The interactive digest claim
+        # above ran BEFORE this branch decided fresh — claim again so the
+        # digest still rides the PTY paste (the -p path claims at the
+        # _start_new_stream chokepoint). The flag and the claim are one lane
+        # job.
+        reclaim = run.wants_interactive and not run.seed_digest
+        wcid, new_sid = w.wcid, retired.session_id
 
-            def _fresh_job() -> tuple[str, str] | None:
-                task_store.update_chat(wcid, session_id=new_sid,
-                                       pending_history_seed="resume_failed")
-                return consume_pending_seed_digest(wcid, max_chars=16_000) if reclaim else None
+        def _fresh_job() -> tuple[str, str] | None:
+            dead_session.write_fresh_row(wcid, settled, new_sid)
+            return consume_pending_seed_digest(wcid, max_chars=16_000) if reclaim else None
 
-            claimed = await chat_writer.submit(wcid, _fresh_job, label="resume_failed")
-            clear_session_liveness(
-                cast("str", w.old_session_id), reason="resume_failed",
-            )
-            if claimed is not None:
-                run.seed_digest, run.seed_notice = claimed
-            logger.info(
-                "WS dashboard warmup (fresh, old session gone): session=%s, "
-                "chat=%s, agent=%s, model=%s",
-                new_sid, w.wcid, w.w_agent, w.chat_model
-            )
+        claimed = await chat_writer.submit(wcid, _fresh_job, label="resume_failed")
+        if claimed is not None:
+            run.seed_digest, run.seed_notice = claimed
+        logger.info(
+            "WS dashboard warmup (fresh, old session gone): session=%s, "
+            "chat=%s, agent=%s, model=%s",
+            new_sid, w.wcid, w.w_agent, w.chat_model
+        )
+
+    async def _tail_came_back(self, w: _TailArgs, run: _TailRun, session_id: str) -> None:
+        """It came back, or another door started it: attached to, never
+        started beside. The send that asked for this warm-up judges the
+        session it ends on."""
+        run.res, run.came_back = self._running_session(w, session_id), True
+        if run.seed_reason_claimed:
+            # It needs no history: the claim is for a start.
+            await _restore_seed(w.wcid, run.seed_reason_claimed)
+            run.seed_digest = run.seed_notice = run.seed_reason_claimed = ""
+        logger.info("WS dashboard warmup (came back): session=%s, chat=%s, agent=%s",
+                    session_id, w.wcid, w.w_agent)
+
+    def _running_session(self, w: _TailArgs, session_id: str) -> "_SpawnResult":
+        """A session that runs already, as the spawn phase's answer: the
+        chat's live terminal, or the layer that holds it."""
+        from ws.dashboard import _SpawnResult
+        terminal = interactive_session.find_live_for_chat(w.wcid, or_session=session_id)
+        sid = terminal.session_id if terminal is not None else session_id
+        return _SpawnResult(
+            session_id=sid, layer=cast("ExecutionLayer", find_layer_for_session(sid) or w.w_layer),
+            execution_target=w.w_pinned or placement.LOCAL, fallback_reason=None,
+            interactive=terminal is not None, first_prompt_in_argv=False)
 
     async def _tail_new_chat(self, w: _TailArgs, run: _TailRun) -> None:
         """A minted chat: the eager pre-warm awaited and reused when it still
@@ -614,7 +607,8 @@ class WarmupTail(_Host):
             run.aborted = True
             self._drop_warmup_mark(w.wcid)
             try:
-                await run.res.layer.abort(run.res.session_id)
+                if not run.came_back:
+                    await run.res.layer.abort(run.res.session_id)
             except Exception:  # noqa: BLE001  # an abort during teardown: the chat is being released anyway
                 logger.warning("abort-during-spawn teardown failed for chat=%s", w.wcid)
             # Deliberately NOT stamping last_abort_graceful: this abort
@@ -670,7 +664,7 @@ class WarmupTail(_Host):
 
         # Reconcile chat row + warmup_ready mode with the spawned
         # session's actual mode (a mode_change may have raced the spawn).
-        eff_mode = get_session_mode(res.session_id) or w.permission_mode
+        eff_mode = recorded_session_mode(res.session_id) or w.permission_mode
         if eff_mode != w.permission_mode:
             await chat_writer.submit(
                 w.wcid,

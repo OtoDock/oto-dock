@@ -1,6 +1,6 @@
 // The side of the chat page the minimized windows' dock sits on, per device:
 // a chip dragged past the middle of the chat moves the dock there, and the
-// next visit keeps it. localStorage, per browser like lib/pipDismissals; a
+// next visit keeps it. localStorage, per browser like lib/chat/pipDismissals; a
 // refused read or write degrades to the left, the default side.
 
 import { useSyncExternalStore } from 'react'

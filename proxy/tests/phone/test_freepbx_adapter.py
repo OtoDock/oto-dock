@@ -89,7 +89,7 @@ def test_verify_bootstrap_round_trip(monkeypatch):
 def test_verify_bootstrap_mismatch_is_failed(monkeypatch):
     _patch_ami(monkeypatch, get_override="tampered")
     res = asyncio.run(_adapter().verify_bootstrap())
-    assert res.status == "failed" and "mismatch" in res.detail
+    assert res.status == "failed" and "check failed" in res.detail
 
 
 def test_verify_bootstrap_ami_down_is_failed_not_raise(monkeypatch):

@@ -38,7 +38,12 @@ from proxy.client import fetch_pin_failures, report_call
 from proxy.management_ws import ManagementWSClient
 from telephony.ami_events import CHANNEL_RE, UNIQUEID_RE, AmiListenerManager
 from telephony.audio_socket import AudioSocketConnection, AudioSocketError
-from telephony.transfer import AmiOutboundTransfer, AmiTransfer, dial_outcome
+from telephony.transfer import (
+    AmiOutboundTransfer,
+    AmiTransfer,
+    dial_outcome,
+    loggable_number,
+)
 
 # Track active calls
 _active_calls: dict[str, asyncio.Task] = {}
@@ -302,8 +307,8 @@ async def _run_call(
             "(%s/%s active calls)",
             conn.peer_addr, len(_active_calls), cfg.max_live_calls
         )
-        # The operator wants rejected callers visible in the route's call
-        # log (outbound rejects surface via the CallManager watchdog).
+        # Rejected callers are visible in the route's call log (outbound
+        # rejects surface via the CallManager watchdog).
         if not is_outbound:
             _spawn_call_report(_inbound_report(
                 conn, resolution_uuid, route, caller_info,
@@ -367,12 +372,8 @@ async def _run_call(
         )
     except asyncio.TimeoutError:
         logger.warning("Call %s exceeded max duration (%ss)", resolution_uuid, cfg.call_max_duration_s)
-        if is_outbound and outbound_call.status not in (CallStatus.COMPLETED, CallStatus.FAILED):
-            # The cap cancelled the pipeline before its own terminal edge:
-            # the record ends here, so the call log gets its row.
-            _call_manager.update_status(
-                outbound_call.call_id, CallStatus.FAILED,
-                error="ended at the call's maximum duration")
+        if is_outbound:
+            _close_at_the_cap(pipeline, outbound_call)
     except Exception as e:
         logger.exception("Call %s error: %s", resolution_uuid, e)
         outcome_override = "error"
@@ -400,6 +401,18 @@ async def _run_call(
                 session_id=getattr(pipeline.llm, "session_id", "") or "",
             ))
         logger.info("Call %s ended (%s active calls)", resolution_uuid, len(_active_calls))
+
+
+def _close_at_the_cap(pipeline, outbound_call) -> None:
+    """An outbound call the maximum duration cut: when no finalize began,
+    the record ends here, so the call log gets its row. A finalize that
+    began wrote the outcome itself before the pipeline's cleanup ended."""
+    if pipeline.state._finalize_task is not None:
+        return
+    if outbound_call.status in (CallStatus.COMPLETED, CallStatus.FAILED):
+        return
+    pipeline._call_manager.update_status(
+        outbound_call.call_id, CallStatus.FAILED, error="ended at the call's maximum duration")
 
 
 async def _handle_connection(
@@ -483,11 +496,9 @@ async def _handle_connection(
         caller_info = call_registry.pop_for_uuid(call_uuid)
         if caller_info:
             logger.info(
-                "Call %s: caller phone=%r, "
-                "did=%r "
-                "(from call_registry, source=%r)",
-                call_uuid, caller_info.get('phone', ''), caller_info.get('did', ''),
-                caller_info.get('source', '')
+                "Call %s: caller %s on line %s (from call_registry, source=%r)",
+                call_uuid, loggable_number(caller_info.get('phone', '')),
+                loggable_number(caller_info.get('did', '')), caller_info.get('source', '')
             )
         else:
             logger.warning(

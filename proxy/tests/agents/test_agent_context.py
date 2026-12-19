@@ -293,6 +293,46 @@ class TestTokenMap:
         # No user.* tokens for agent-scope
         assert "user.email" not in tokens
 
+    def test_a_person_on_the_agents_accounts_reads_the_agents_account(
+        self, agent_name, mcp_name, user_sub,
+    ):
+        """``accounts_sub=""``: the agent's own account for ``account.*``, the
+        person for ``user.*``; the person's own account is not read."""
+        from storage import database as task_store
+        task_store.add_user_agent(user_sub, agent_name, "manager", "test")
+        credential_store.set_user_credentials(
+            user_sub, mcp_name, {"GOOGLE_EMAIL": "mine@example.com", "GOOGLE_SERVICES": "gmail"},
+            account_label="mine@example.com")
+        credential_store.set_account_display_email(user_sub, mcp_name, "mine@example.com", "mine@example.com")
+        credential_store.set_user_credentials(
+            user_sub, mcp_name, {"GOOGLE_EMAIL": "service@example.com", "GOOGLE_SERVICES": "gmail"},
+            account_label="default")
+        credential_store.set_account_display_email(user_sub, mcp_name, "default", "service@example.com")
+        service_account_set.add_service_account_to_agent(
+            mcp_name, agent_name, account_label="default", owner_sub=user_sub)
+        tokens = dynamic_context._build_token_map(
+            mcp_name, agent_name, user_sub=user_sub, user_role="manager", session_ctx={}, accounts_sub="")
+        assert tokens["account.email"] == "service@example.com"
+        assert tokens["user.email"].endswith("@example.test")
+
+    def test_the_account_extras_read_the_accounts_person(self, agent_name, mcp_name, monkeypatch):
+        """The vendor extras of the account (``account.extra.*``) are read in
+        the accounts' person's token file, never the person's own."""
+        from types import SimpleNamespace
+
+        from services.mcp import account_context
+        from services.oauth import credential_resolver
+        seen: list[str] = []
+        monkeypatch.setattr(account_context, "reader_scope", lambda agent, sub: ("user", None))
+        monkeypatch.setattr(credential_resolver, "pick_account",
+                            lambda *a, **k: SimpleNamespace(label="acc", owner_sub=k.get("user_sub")))
+        monkeypatch.setattr(credential_store, "list_user_accounts", lambda sub, mcp: [])
+        monkeypatch.setattr(dynamic_context, "_populate_account_extras",
+                            lambda tokens, mcp, provider, label, *, user_sub: seen.append(user_sub))
+        dynamic_context._build_token_map(mcp_name, agent_name, user_sub="user-typist", user_role="",
+                                         session_ctx={}, accounts_sub="user-accounts")
+        assert seen == ["user-accounts"]
+
     def test_agent_scope_no_binding_leaves_account_tokens_absent(
         self, agent_name, mcp_name,
     ):
@@ -396,6 +436,52 @@ class TestBlockResolution:
         )
         assert rendered == []
 
+    async def test_a_person_on_the_agents_accounts_gets_the_agents_blocks_and_keeps_their_name(
+        self, reset_manifests, user_sub, agent_name, mcp_name,
+    ):
+        """A person's turn in a chat the agent works in as itself
+        (``accounts_sub=""``): the agent's blocks and account, the person's
+        own name."""
+        from storage import database as task_store
+        task_store.add_user_agent(user_sub, agent_name, "manager", "test")
+        for label, email in (("mine@example.com", "mine@example.com"), ("default", "service@example.com")):
+            credential_store.set_user_credentials(
+                user_sub, mcp_name, {"GOOGLE_EMAIL": email, "GOOGLE_SERVICES": "gmail"}, account_label=label)
+            credential_store.set_account_display_email(user_sub, mcp_name, label, email)
+        service_account_set.add_service_account_to_agent(
+            mcp_name, agent_name, account_label="default", owner_sub=user_sub)
+        mcp_manifest_store._manifests[mcp_name] = _make_manifest(mcp_name, [
+            AgentContextBlock(template="agent only", scope=["agent"]),
+            AgentContextBlock(template="user only", scope=["user"]),
+            AgentContextBlock(template="for ${user.email} on ${account.email}"),
+        ])
+        rendered = await dynamic_context._resolve_manifest_blocks(
+            mcp_name, agent_name, user_sub=user_sub, user_role="manager", session_ctx={}, accounts_sub="",
+        )
+        assert rendered[0] == "agent only" and len(rendered) == 2
+        assert "@example.test on service@example.com" in rendered[1]
+
+    async def test_a_builder_block_reads_the_accounts_person(
+        self, reset_manifests, user_sub, agent_name, mcp_name, monkeypatch,
+    ):
+        """A block's builder runs with the accounts' person's account, the
+        agent's in a chat the agent works in as itself."""
+        from services.mcp import builder_executor
+        seen: list[str] = []
+
+        async def _build(*, block, tokens, trigger_payload, mcp_name, agent_name, user_sub, **_kw):
+            seen.append(user_sub)
+            return "built"
+        monkeypatch.setattr(builder_executor, "execute_builder", _build)
+        mcp_manifest_store._manifests[mcp_name] = _make_manifest(mcp_name, [
+            AgentContextBlock(template="${builder.result}",
+                              builder=AgentContextBuilder(tool=f"mcp__{mcp_name}__look", args={})),
+        ])
+        await dynamic_context._resolve_manifest_blocks(
+            mcp_name, agent_name, user_sub=user_sub, user_role="manager", session_ctx={}, accounts_sub="",
+        )
+        assert seen == [""]
+
     async def test_scope_omitted_renders_in_both_scopes(
         self, reset_manifests, user_sub, agent_name, mcp_name,
     ):
@@ -462,6 +548,28 @@ class TestPythonAndManifestCoexist:
             ]
         finally:
             dynamic_context._providers.pop(mcp_name, None)
+
+    async def test_every_reader_of_the_agents_accounts_takes_the_accounts_person(
+        self, reset_manifests, agent_name, mcp_name, user_sub, monkeypatch,
+    ):
+        """The reach lines and the blocks read ``accounts_sub``; a Python
+        provider is handed no such word, and the person stays ``user_sub``."""
+        reach: list[str] = []
+        seen: list[dict] = []
+        monkeypatch.setattr(dynamic_context, "_reach_lines",
+                            lambda agent, names, sub, choices: reach.append(sub) or {})
+
+        def fake(agent_name, **kwargs):
+            seen.append(kwargs)
+            return ""
+        dynamic_context.register(mcp_name, fake)
+        try:
+            mcp_manifest_store._manifests[mcp_name] = _make_manifest(mcp_name, [])
+            await dynamic_context.get_dynamic_contexts(
+                agent_name, [mcp_name], user_sub=user_sub, user_role="manager", session_ctx={}, accounts_sub="")
+        finally:
+            dynamic_context._providers.pop(mcp_name, None)
+        assert reach == [""] and "accounts_sub" not in seen[0] and seen[0]["user_sub"] == user_sub
 
     async def test_a_lookup_only_mcp_runs_its_builder_blocks_alone(
         self, reset_manifests, agent_name, mcp_name, monkeypatch,
@@ -981,7 +1089,7 @@ def _team(rows: list[tuple[str, str, str]]) -> dict:
     return team_line.data(TEAM_AGENT)
 
 
-FOUR = [("u-ang", "Angelos", "manager"), ("u-tha", "Thanos", "editor"),
+FOUR = [("u-and", "Andreas", "manager"), ("u-tha", "Thanos", "editor"),
         ("u-mar", "Maria", "editor"), ("u-nik", "Nikos", "contributor")]
 
 
@@ -995,7 +1103,7 @@ def test_the_team_line_counts_by_role_and_names_the_persons_own_role(temp_db):
     # An editor with the directory open reads the names, grouped by role.
     assert team_line.render(team, "u-tha", "editor") == (
         "This agent serves 4 people: 1 manager, 2 editors and 1 contributor. "
-        "The manager is Angelos. The editors are Maria and Thanos. The contributor is Nikos. "
+        "The manager is Andreas. The editors are Maria and Thanos. The contributor is Nikos. "
         "You are talking with an editor.")
     # A platform admin (assigned or not) reads the names and their own role.
     assert team_line.render(team, "u-admin", "admin").endswith(
@@ -1013,8 +1121,8 @@ def test_the_team_line_keeps_names_where_the_dashboard_hides_them(temp_db):
     db_settings.set_platform_setting(SETTING_DIRECTORY, "0")
     closed = team_line.data(TEAM_AGENT)
     assert closed["directory_open"] is False
-    assert "Angelos" not in team_line.render(closed, "u-tha", "editor")
-    assert "The manager is Angelos." in team_line.render(closed, "u-admin", "admin")
+    assert "Andreas" not in team_line.render(closed, "u-tha", "editor")
+    assert "The manager is Andreas." in team_line.render(closed, "u-admin", "admin")
     # Past the cap the counts alone, whoever reads.
     many = _team([(f"u-v{i}", f"Viewer {i}", "viewer") for i in range(10)])
     assert len(many["people"]) == 14

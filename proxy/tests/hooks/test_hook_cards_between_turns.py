@@ -21,6 +21,7 @@ from api.hooks import permission, routing
 from auth.path_policy import SecurityContext
 from core.events import chat_writer, stream_pump
 from core.session import engine_prompts, session_state
+from tests._session_state import set_state
 
 SID = "sess-hook-cards"
 CHAT = "chat-hook-cards"
@@ -46,7 +47,7 @@ def seen(monkeypatch):
     from services.notifications import notification_manager
     from storage import database as task_store
 
-    out: dict[str, list] = {"frames": [], "rows": [], "pings": []}
+    out: dict[str, list] = {"frames": [], "rows": [], "pings": [], "due": []}
     session_state._sessions[SID] = {"client_type": "dashboard"}
     session_state._session_security[SID] = SecurityContext(
         role="admin", username="", agent="demo", is_admin_agent=True)
@@ -56,8 +57,7 @@ def seen(monkeypatch):
     async def _chat_id(session_id):
         return CHAT
     monkeypatch.setattr(routing, "resolve_hook_chat_id", _chat_id)
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda chat_id, frame: out["frames"].append(frame))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda chat_id, frame: out["frames"].append(frame))
 
     def _submit(chat_id, fn, *, label=""):
         out["rows"].append((label, fn.args, dict(fn.keywords)))
@@ -72,6 +72,8 @@ def seen(monkeypatch):
 
     async def _ping(user_sub, title, body, chat_id=None, **kw):
         out["pings"].append((user_sub, title, body, chat_id))
+        out["due"].append(kw.get("still_due"))
+        return True
     monkeypatch.setattr(notification_manager, "fire_ephemeral", _ping)
     yield out
     for table in (session_state._sessions, session_state._session_modes,
@@ -119,10 +121,15 @@ async def test_an_ask_with_no_turn_running_shows_its_card_at_once(seen):
     [p] = engine_prompts.pending_for_chat(CHAT)
     assert engine_prompts.card_frame(p) == frame
     assert seen["pings"] == [("u-1", "Demo needs your input", f"Allow {TOOL}?", CHAT)]
+    # The notice asks the card's own wait after its reads (``fire_ephemeral``).
+    assert [due() for due in seen["due"]] == [True]
     # No row while it waits: a reload draws the waiting card from the re-send.
     assert seen["rows"] == []
     assert session_state.resolve_permission(frame["request_id"], True)
+    # Answered, its waiter not gone yet: the card waits no more.
+    assert [due() for due in seen["due"]] == [False]
     assert (await asyncio.wait_for(task, 2))["decision"] == "allow"
+    assert [due() for due in seen["due"]] == [False]
     assert engine_prompts.pending_for_chat(CHAT) == []
     [row] = _rows(seen, "hook_card")
     assert row["request_id"] == frame["request_id"]
@@ -469,6 +476,7 @@ async def test_the_answer_between_turns_reaches_the_hook(seen, monkeypatch):
     async def _may(rid):
         return True
     conn._may_resolve_permission = _may
+    conn._machine_terminal_controls = lambda: False
     task = await _card(seen, permission.decide_tool_permission(SID, TOOL, {}))
     rid = seen["frames"][0]["request_id"]
     monkeypatch.setattr("ws.dashboard_prompts.broadcast_chat_frame",

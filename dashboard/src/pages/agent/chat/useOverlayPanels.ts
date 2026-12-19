@@ -33,6 +33,7 @@ import { useAppsAutoOpen } from '../../../hooks/useAppsAutoOpen'
 import { useApps, useChatPins, type AppPromptAction, type PinnedApp } from '../../../api/apps'
 import type { useChats, usePinnedChatList, useTaskChats } from '../../../api/chats'
 import { apiFetch } from '../../../api/auth'
+import { answerPress, askPressRoute, awaitPressReply, dropMadeChat, sayPressRefused, type PressRoute } from '../../../components/apps/appPress'
 import { onFileUpdate } from '../../../lib/fileUpdates'
 import { onOpenApp } from '../../../lib/appLive'
 import { setPageFocus } from '../../../lib/focus'
@@ -213,8 +214,8 @@ export function useOverlayPanels({
     }
   }), [queryClient])
 
-  // An agent asked to show one of its apps (open_app, APPS.md "Live
-  // apps"): handled here when it belongs to this page, else left to the
+  // An agent asked to show one of its apps (open_app):
+  // handled here when it belongs to this page, else left to the
   // shell's toast. A standing app opens in the overlay on its tab; a chat
   // pin opens the Dock when the viewer is in that chat. The list refetches
   // at once when the id is unknown (the agent may have pinned it this turn).
@@ -269,7 +270,7 @@ export function useOverlayPanels({
   }, [searchParams, workspace])
 
   return {
-    workspace, canManageThisAgent, canWriteThisWorkspace, recoverRequested, setRecoverRequested,
+    workspace, lastAssistantMessageId, canManageThisAgent, canWriteThisWorkspace, recoverRequested, setRecoverRequested,
     appsActive, setAppsOpen, showHomeActive, toggleApps, appsActiveId, selectApp,
     setProjectsOpen, toggleDock, isProjectChat, chatPins, dockAvailable, projectsActive,
   }
@@ -306,7 +307,9 @@ export function useAppSendPrompt({
   // then deliver (retrying past the resume race). fire_task never comes here
   // (AppFrame routes it over REST). A button declared with `new_chat`
   // never uses the open chat: it takes the front page's path whatever is
-  // on screen (the frame asked for a real click before it came here).
+  // on screen (the frame asked for a real click before it came here). A
+  // button that names an item's chat (`chat_of`) goes where the platform
+  // answers: into the item's chat, or a new chat of the person's own.
   // The members the router calls (the bundle is rebuilt every render).
   const { sessionInteractive, interactiveMode, routeSend, setShowRichView } = interactive
   const navigate = useNavigate()
@@ -315,25 +318,71 @@ export function useAppSendPrompt({
       app: PinnedApp,
       action: AppPromptAction,
       args: unknown,
+      asked?: PressRoute,
     ): Promise<{ status: string; reason?: string }> => {
       const substituted = substituteArgs(action.prompt, args)
-      const fresh = !!action.new_chat
+      // A press that makes a chat, or names an item's chat, is asked first:
+      // a refusal makes none, and the answer says where it goes. A press
+      // handed over from another page carries the answer it was given.
+      let route = asked
+      if (!route && (action.new_chat || !chatId || action.chat_of)) {
+        route = await askPressRoute(app.id, action.id, args, !!chatId, agentName ?? '')
+      }
+      if (route && !route.ok) return route.ack
+      const where = route?.ok ? route.where : 'new'
+      const fresh = where === 'own' || (where !== 'item' && !!action.new_chat)
+
+      // Open `target` and deliver there through the door a press in the
+      // open chat uses, retrying past the resume race. A chat made for this
+      // press goes again on a refusal and the page goes back; the item's
+      // chat stays. Either way the panel is closed by then, so the person
+      // reads the door's sentence in a toast.
+      const pressInto = async (target: string, made: boolean) => {
+        setAppsOpen(false)
+        keepAppsOnChatEntryRef.current = false // app-action chats close the panel
+        handleSelectChat(target)
+        const back = async (ack: { status: string; reason?: string }) => {
+          sayPressRefused(ack)
+          if (!made) return
+          await dropMadeChat(target)
+          if (chatId) handleSelectChat(chatId)
+          else handleNewChat()
+        }
+        for (let i = 0; i < 6; i++) {
+          await new Promise((r) => setTimeout(r, 700))
+          const ack = await sendAppAction(app, action.id, action.label, substituted, args)
+          if (!(ack.status === 'denied' && ack.reason === 'not the viewed chat')) {
+            if (ack.status !== 'sent' && ack.status !== 'queued') await back(ack)
+            return ack
+          }
+        }
+        const late = { status: 'denied', reason: 'chat not ready' }
+        await back(late)
+        return late
+      }
+
+      if (route?.ok && route.where === 'item' && route.chatId && route.chatId !== chatId) {
+        return pressInto(route.chatId, false)
+      }
       if (fresh && interactiveMode && agentName && (chatId || sessionId || warmingUp)) {
         // A terminal belongs to the chat it runs in: the press goes to the
         // agent's home, where a new terminal opens with it (the path a
         // press on the full-screen app page takes). The page is the same
         // component there, so the open chat is left first: the home
-        // delivers only with no chat open.
+        // delivers only with no chat open. The page hears the delivery's
+        // own answer.
+        const key = `${Date.now()}`
+        const reply = awaitPressReply(key)
         handleNewChat()
         navigate(`/chat/${agentName}`, {
-          state: { pendingAppAction: { app, action, args, key: `${Date.now()}` } },
+          state: { pendingAppAction: { app, action, args, key, route } },
         })
-        return { status: 'sent' }
+        return reply
       }
       if (!fresh && sessionInteractive && chatId) {
         const built = buildAppActionText(app.title || app.slug, action.label, substituted)
         if ('error' in built) return { status: 'denied', reason: built.error }
-        ws.sendPtyInput(chatId, ptyPasteB64(withInteractiveTime(built.framed)), true)
+        ws.sendPtyInput(chatId, ptyPasteB64(withInteractiveTime(built.framed, agentName)), true)
         return { status: 'sent' }
       }
       // No live terminal but interactive is the effective mode (agent default
@@ -369,16 +418,7 @@ export function useAppSendPrompt({
           body: JSON.stringify({ agent: agentName }),
         })
         if (!res.ok) return { status: 'denied', reason: 'could not start a chat' }
-        const chat = (await res.json()).chat
-        setAppsOpen(false)
-        keepAppsOnChatEntryRef.current = false // app-action chats close the panel
-        handleSelectChat(chat.id)
-        for (let i = 0; i < 6; i++) {
-          await new Promise((r) => setTimeout(r, 700))
-          const ack = await sendAppAction(app, action.id, action.label, substituted, args)
-          if (!(ack.status === 'denied' && ack.reason === 'not the viewed chat')) return ack
-        }
-        return { status: 'denied', reason: 'chat not ready' }
+        return await pressInto((await res.json()).chat.id, true)
       } catch {
         return { status: 'denied', reason: 'could not start a chat' }
       }
@@ -409,11 +449,12 @@ export function usePendingAppAction({ chatId, agentName, connected, handleAppSen
   // home, so the guard is the press's own key, never "once per page".
   const doneRef = useRef<string | null>(null)
   useEffect(() => {
-    const pending = (location.state as { pendingAppAction?: { app: PinnedApp; action: AppPromptAction; args: unknown; key?: string } } | null)?.pendingAppAction
+    const pending = (location.state as { pendingAppAction?: { app: PinnedApp; action: AppPromptAction; args: unknown; key?: string; route?: PressRoute } } | null)?.pendingAppAction
     const key = pending?.key || 'first'
     if (!pending || chatId || !agentName || !connected || doneRef.current === key) return
     doneRef.current = key
     navigate(location.pathname + location.search, { replace: true, state: null })
-    void handleAppSendPrompt(pending.app, pending.action, pending.args)
+    void handleAppSendPrompt(pending.app, pending.action, pending.args, pending.route)
+      .then((ack) => answerPress(pending.key, ack))
   }, [location.state, location.pathname, location.search, chatId, agentName, connected, handleAppSendPrompt, navigate])
 }

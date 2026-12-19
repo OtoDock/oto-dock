@@ -3,8 +3,7 @@
 Two CLIs (Claude Code, Codex) and one in-process loop (Direct LLM) each have
 their own way of saying "a tool is about to run", "a tool ran", "a subagent
 finished" and "the turn ended". The platform cares about a fixed set of
-events and wants ONE answer to each wherever the session runs
-(``docs/architecture/HOOKS.md``):
+events and wants ONE answer to each wherever the session runs:
 
 - ``pre_tool``        may this tool run? → ``decide_tool_permission`` (the
                       permission authority stays where it is; this is the
@@ -16,7 +15,7 @@ events and wants ONE answer to each wherever the session runs
                       something to say first? A ``TurnEndVerdict`` — stop, or
                       continue with a reason the agent reads as a new
                       message. Nothing registers a handler in this module
-                      itself; the checks of lane 3 do.
+                      itself; the checks do.
 - ``session_start`` / ``session_end`` / ``prompt_submit``   declared, unwired
 
 Who calls what (one source per placement, so nothing is counted twice):
@@ -68,7 +67,7 @@ MAX_COMMAND_BYTES = 2048
 # kept: the answer ends with what matters); the Stop hook caps its own.
 MAX_LAST_MESSAGE_BYTES = 8192
 # A terminal's Stop hook is reachable from the agent's own shell with the
-# same token (HOOKS.md "Residuals"): a second hook evaluation of one session
+# same token: a second hook evaluation of one session
 # within this interval is an observation, so a curl cannot burn rounds.
 HOOK_MIN_INTERVAL_S = 1.0
 
@@ -160,7 +159,7 @@ _turn_end_locks: dict[str, asyncio.Lock] = {}
 
 def register_turn_end_handler(handler: TurnEndHandler) -> None:
     """Add a handler consulted at ``turn_end``; the first continue verdict
-    wins. Handlers are platform code only (a check, lane 3)."""
+    wins. Handlers are platform code only (a check)."""
     if handler not in _turn_end_handlers:
         _turn_end_handlers.append(handler)
 
@@ -429,8 +428,7 @@ async def turn_end(
 # ---------------------------------------------------------------------------
 
 def session_start(session_id: str, *, engine: str = "", source: str = "startup") -> None:
-    """A session started or resumed. No consumer yet; the CLIs' hooks for it
-    are documented in HOOKS.md "Available and unused"."""
+    """A session started or resumed. No consumer yet."""
     logger.debug("session_start session=%s engine=%s source=%s", session_id[:8], engine, source)
 
 

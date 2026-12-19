@@ -123,6 +123,14 @@ class TestCatalog:
         assert waiting["hosts"] == ["*.vendor-h7.example", "10.0.0.9"]  # a bare * never applies
         assert waiting["provider"] == "vendor-h7" and waiting["mcp_name"] == n
 
+    def test_a_host_broader_than_one_domain_is_left_out_and_the_mcp_loads(self, reg):
+        n = _name()
+        m = reg(_data(n, hosts=("mcp.vendor-h7.example", "*.example", "*example", "*.lan")))
+        waiting = manifest_hosts.after_install(n, from_catalog=False)
+        assert waiting["hosts"] == ["*.lan", "mcp.vendor-h7.example"]
+        manifest_hosts.confirm(n, provider="vendor-h7", hosts=waiting["hosts"], shown=manifest_hosts.digest(m), by="a")
+        assert _rows(n) == {("vendor-h7", "*.lan"), ("vendor-h7", "mcp.vendor-h7.example")}
+
     def test_an_http_server_host_waits(self, reg):
         n = _name()
         reg(_data(n, url="http://mcp.vendor-h7.example/mcp"))
@@ -523,6 +531,22 @@ class TestRoutes:
         assert client.delete(f"/v1/admin/oauth-bearer-allowlist/{row['id']}").status_code == 200
         assert _rows(n) == set() and bearer_allowlist.approved_hosts(n) == set()
         assert len(reg.ticks) == ticks + 1  # the paired machines are told now
+
+    def test_a_row_of_a_tool_the_start_could_not_read_is_not_removed_by_hand(self, reg, client, monkeypatch):
+        """Out of the registry because its manifest could not be read: its
+        rows stay for its return, as an installed tool's do."""
+        from services.mcp import tool_envs
+        n = _name()
+        reg(_data(n))
+        manifest_hosts.after_install(n, from_catalog=True)
+        row = next(r for r in bearer_allowlist.list_allowed() if r["source"] == n)
+        mcp_manifest_store._manifests.pop(n)
+        monkeypatch.setattr(tool_envs, "_unreadable", (tool_envs.Unreadable(name=n, folder=n),))
+        resp = client.delete(f"/v1/admin/oauth-bearer-allowlist/{row['id']}")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == (f"OtoDock could not read the tool {n}. An admin needs to install it "
+                                         "again. Its addresses stay until then.")
+        assert _rows(n) == {("vendor-h7", "mcp.vendor-h7.example")}
 
     def test_removing_the_admin_rows_tells_the_paired_machines_at_once(self, reg, client):
         """An admin's own row goes at the removal, so a machine holding a

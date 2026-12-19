@@ -1,8 +1,9 @@
 import { apiFetch } from './auth'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { withMessage, apiJson } from '../lib/http/apiJson'
+import { detailSentence } from '../lib/http/serverSentence'
 
-// Checks (proxy CHECKS.md): named units that judge an agent's work at the
+// Checks: named units that judge an agent's work at the
 // end of a turn. The agent's checks live in its config (managers write
 // them); a person's own in their tree; the verdicts in the verdict store.
 
@@ -60,6 +61,29 @@ export interface CheckItem {
   updated_at?: string
   /** A broken document on disk, in words (managers). */
   problems?: string[]
+  /** The catalog's new version of this check, kept beside it for a manager
+   *  to take (the weekly update holds one that runs or reaches more). */
+  new_version_path?: string
+  /** What that version runs or reaches, as a sentence. */
+  new_version_words?: string
+}
+
+/** A check the agent does not have yet that the weekly update holds for a
+ *  manager, because it runs or reaches (managers). */
+export interface WaitingCheck {
+  name: string
+  description: string
+  /** What it runs or reaches, as a sentence. */
+  words: string
+  new_path: string
+}
+
+export interface ChecksPage {
+  checks: CheckItem[]
+  waiting_checks?: WaitingCheck[]
+  can_manage: boolean
+  username: string
+  tool_enabled?: boolean
 }
 
 export interface CheckFinding {
@@ -113,8 +137,8 @@ export function useChecks(agent: string) {
     queryKey: ['checks', agent],
     // `tool_enabled`: whether the checks MCP is on for the agent (a core MCP
     // reaches only agents created after its release; older ones turn it on).
-    queryFn: async (): Promise<{ checks: CheckItem[]; can_manage: boolean; username: string; tool_enabled?: boolean }> => {
-      return apiJson<{ checks: CheckItem[]; can_manage: boolean; username: string; tool_enabled?: boolean }>(`/v1/agents/${agent}/checks`)
+    queryFn: async (): Promise<ChecksPage> => {
+      return apiJson<ChecksPage>(`/v1/agents/${agent}/checks`)
         .catch(withMessage('Failed to fetch checks'))
     },
     enabled: !!agent,
@@ -123,7 +147,7 @@ export function useChecks(agent: string) {
 
 async function _fail(res: Response, fallback: string): Promise<never> {
   const e = await res.json().catch(() => ({}))
-  throw new Error(e.detail || fallback)
+  throw new Error(detailSentence(e.detail) || fallback)
 }
 
 export function useSaveCheck() {

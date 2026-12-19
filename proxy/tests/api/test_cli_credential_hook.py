@@ -19,6 +19,7 @@ import jwt
 from fastapi.testclient import TestClient
 
 import config
+from api.hooks import credentials
 from app import app
 from auth.session_token import CLI_TOKEN_ENV, attach_cli_token, create_session_token
 from core.credentials import mcp_broker
@@ -432,6 +433,27 @@ def test_a_placeholder_the_session_does_not_hold_and_one_of_a_tool_are_refused(t
             r = _ask(sid, _cli(sid), placeholder, "GET", "api.github.com", "/repos/acme/app")
             assert r.status_code == 200 and r.json()["verdict"]["status"] == 403
             assert r.json()["verdict"]["detail"] == "This session holds no such credential"
+    finally:
+        mcp_broker.purge_session(sid)
+
+
+def test_a_remote_past_the_longest_honest_one_is_refused(tmp_path):
+    """A remote address is at most 8,192 characters, past the longest an
+    honest repository has, and the session reads what to do about a longer
+    one. One at the bound is judged as any."""
+    sid = str(uuid.uuid4())
+    cred = _provision(sid, tmp_path)
+    cred.reach = {"repositories": ["octo/hello"], "read_only": True}
+    try:
+        cli = _cli(sid)
+        hello, deep = "git@github.com:octo/hello.git", "https://gitlab.example/"
+        deep += "g/" * ((8192 - len(deep) - 6) // 2)
+        deep += "x" * (8192 - len(deep) - 4) + ".git"
+        assert len(deep) == 8192
+        assert _post_named(sid, cli, command=["pr", "list"], remotes=[hello, deep]).status_code == 200
+        r = _post_named(sid, cli, command=["pr", "list"], remotes=[hello, "x" + deep])
+        assert r.status_code == 400 and r.json()["detail"] == credentials.REMOTE_TOO_LONG
+        assert "longer than 8,192 characters" in credentials.REMOTE_TOO_LONG
     finally:
         mcp_broker.purge_session(sid)
 

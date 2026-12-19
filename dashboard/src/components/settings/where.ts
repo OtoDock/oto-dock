@@ -18,7 +18,7 @@ export const SECTION_LABELS: Record<SettingsArea, Record<string, string>> = {
   agent: {},
   admin: {
     overview: 'Overview', platform: 'Setup', users: 'Users', usage: 'Usage', 'mcp-servers': 'MCP Servers',
-    skills: 'Skills', 'mcp-requests': 'MCP Requests', 'remote-machines': 'Remote Machines', shares: 'Shares',
+    'community-apps': 'Community Apps', skills: 'Skills', 'mcp-requests': 'MCP Requests', 'remote-machines': 'Remote Machines', shares: 'Shares',
     reports: 'Reports', 'scheduled-tasks': 'Scheduled Tasks', triggers: 'Triggers', notifications: 'Notifications',
     'task-history': 'Task History', meetings: 'Meetings',
   },

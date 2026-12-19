@@ -21,6 +21,20 @@ export const RUN_STATUS = {
 } as const
 export type RunStatus = (typeof RUN_STATUS)[keyof typeof RUN_STATUS]
 
+/** The word a page shows for a stored status where it is not the status
+ * itself: a queued run, a run a person stopped, and a run its usage limit
+ * refused. No status reaches a page as its code. */
+const RUN_STATUS_WORDS: Partial<Record<RunStatus, string>> = {
+  pending: 'queued',
+  cancelled: 'stopped',
+  limit_exceeded: 'over the limit',
+}
+
+/** The word for a run's status on a page (any other value as it is). */
+export function runStatusWord(status: string): string {
+  return RUN_STATUS_WORDS[status as RunStatus] ?? status
+}
+
 /** Queued or running — a row that has not ended (an unknown or absent
  * value reads as not live). */
 export function isLiveRunStatus(status: string | null | undefined): boolean {

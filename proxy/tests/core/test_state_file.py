@@ -15,17 +15,50 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
+import weakref
+from pathlib import Path
 
 import pytest
 
-from core import file_commit
+from core import drain, file_commit, loop_watchdog
+
+PROXY = Path(__file__).resolve().parents[2]
+
+# The holds a test made, released at its teardown whatever it did.
+_HOLDS: list[_Held] = []
+
+
+@pytest.fixture(autouse=True)
+def _own_lanes(monkeypatch):
+    """Each test's files write on threads of their own, and the shutdown's flush
+    walks this test's files alone. Without it every test here shares one thread
+    per file name (all name theirs ``t``) and one set of state files per worker:
+    a write an earlier test left held on a loaded box takes this test's turn, and
+    ``flush_all`` spends its whole budget on a file nobody reads. At teardown every
+    hold is released and the test's threads are shut, so none of its writes runs
+    into the next test."""
+    lanes: dict = {}
+    monkeypatch.setattr(file_commit, "_lanes", lanes)
+    monkeypatch.setattr(file_commit, "_daemon_lanes", {})
+    monkeypatch.setattr(file_commit, "_state_files", weakref.WeakSet())
+    monkeypatch.setattr(loop_watchdog, "_executors", dict(loop_watchdog._executors))
+    _HOLDS.clear()
+    yield
+    for held in _HOLDS:
+        held.release.set()
+    for pool in lanes.values():
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 class _Held:
     """The file's writes, held until the test releases them."""
 
     def __init__(self, monkeypatch) -> None:
+        _HOLDS.append(self)
         self.release = threading.Event()
         self.entered = threading.Event()
         self.blobs: list[str] = []
@@ -58,11 +91,12 @@ def _read(tmp_path, name: str = "t") -> dict:
     return json.loads((tmp_path / f"{name}.json").read_text())
 
 
-async def _ticks_while(cond, *, limit_s: float) -> int:
-    """Loop ticks counted while ``cond()`` holds: the loop is free when they grow."""
+async def _ticks_while(cond, *, ticks: int) -> int:
+    """Loop ticks counted while ``cond()`` holds, up to ``ticks``: the loop is free
+    when they reach it. Counted by turns, never by time, so a starved loop counts
+    the same."""
     n = 0
-    deadline = asyncio.get_running_loop().time() + limit_s
-    while cond() and asyncio.get_running_loop().time() < deadline:
+    while cond() and n < ticks:
         await asyncio.sleep(0.005)
         n += 1
     return n
@@ -85,8 +119,8 @@ def test_the_write_leaves_inside_the_call_and_the_loop_ticks_while_it_is_held(tm
         waiter = asyncio.ensure_future(f.written(timeout=10))
         await held.wait_entered()
         assert held.threads[0] != threading.get_ident()
-        ticks = await _ticks_while(lambda: not waiter.done(), limit_s=0.3)
-        assert ticks > 10 and not waiter.done()
+        ticks = await _ticks_while(lambda: not waiter.done(), ticks=11)
+        assert ticks == 11 and not waiter.done()
         held.release.set()
         assert await waiter is True
 
@@ -603,3 +637,50 @@ def test_the_shutdown_flush_bounds_its_wait_for_a_write_in_flight(tmp_path, monk
 
     asyncio.run(scenario())
     assert _read(tmp_path) == {"v": 1}
+
+
+def test_each_test_starts_with_lanes_and_files_of_its_own():
+    # Whatever the tests before it left in this worker.
+    assert file_commit._lanes == {} and len(file_commit._state_files) == 0
+
+
+
+# ── the lanes ``submit_in`` serves ────────────────────────────────────────────
+
+
+def test_a_job_on_a_copy_lane_never_holds_the_exit():
+    """A process that queued a job waiting on an event, then returned from its
+    main, ends at once with code 0. A pool's threads are joined at the exit, so
+    the job would hold the process its whole 30 seconds: in the container, where
+    the proxy is the first process, until the platform's exit failsafe."""
+    code = ("import threading\n"
+            "from core import file_commit\n"
+            "file_commit.submit_in('app-media-copies', threading.Event().wait, 30, name='held')\n"
+            "print('queued', flush=True)\n")
+    started = time.monotonic()
+    out = subprocess.run([sys.executable, "-c", code], cwd=str(PROXY), capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "queued" in out.stdout
+    assert time.monotonic() - started < 25
+
+
+def test_a_copy_lane_refuses_work_once_the_stop_began(monkeypatch):
+    monkeypatch.setattr(drain, "stopping", lambda: True)
+    with pytest.raises(RuntimeError):
+        file_commit.submit_in("app-media-copies", lambda: None, name="late")
+
+
+def test_a_job_that_raises_ends_on_its_future_and_the_lane_goes_on():
+    def boom():
+        raise KeyboardInterrupt
+    failed = file_commit.submit_in("app-media-copies", boom, name="boom")
+    with pytest.raises(KeyboardInterrupt):
+        failed.result(timeout=10)
+    assert file_commit.submit_in("app-media-copies", lambda: None, name="next").result(timeout=10) is None
+
+
+def test_the_watchdog_reads_a_copy_lane_as_it_reads_a_pool():
+    file_commit.submit_in("app-media-copies", lambda: None, name="one").result(timeout=10)
+    lane = loop_watchdog.stats()["executors"]["app-media-copies"]
+    assert lane == {"workers": 2, "threads": 2, "queued": 0}

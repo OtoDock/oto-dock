@@ -29,6 +29,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT_NAME = os.environ.get("OTO_AGENT_NAME", "")
@@ -59,12 +60,8 @@ async def _get(path: str, params: dict[str, Any]) -> Any:
     except httpx.HTTPError as exc:
         raise _ApiError(f"platform unreachable ({exc})") from exc
     if r.status_code != 200:
-        detail = ""
-        try:
-            detail = (r.json() or {}).get("detail", "")
-        except ValueError:
-            detail = r.text[:200]
-        raise _ApiError(f"platform returned {r.status_code}: {detail}")
+        # What was not done, then the platform's own sentence for why.
+        raise _ApiError(refused("The SSH hosts could not be listed.", r))
     return r.json()
 
 

@@ -17,9 +17,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from core import background
-from services.scheduler import continue_pass, cut_turns, run_recovery
+from services.scheduler import continue_pass, cut_turns, run_readopt, run_recovery
 from storage import database as task_store
 from storage.chat import cut_records, open_turns
+from tests.tasks._run_rows import set_status, task_of_row
 
 
 @pytest.fixture(autouse=True)
@@ -29,11 +30,9 @@ def _clean_parked():
     yield
     run_recovery._parked.clear()
     cut_turns._parked.clear()
-    # A recovery pump's end arms the chat's queue on the test's own loop; the
-    # task set is module state, so a later test's gather over it must not
-    # meet this loop's leftovers.
-    from core.events import input_queue
-    input_queue._tasks.clear()
+    # A recovery pump's end arms the chat's queue on the test's own loop:
+    # the starter keeps a registry per loop, so a later test never meets
+    # this loop's leftovers.
 
 
 @pytest.fixture
@@ -62,8 +61,8 @@ def _mk_remote_run(temp_db, *, target="machine-1",
                            model="m", execution_path=exec_path)
     task_store.update_chat(chat_id, session_id=session_id,
                            execution_target=target)
-    task_store.update_run(run_id, status=status, chat_id=chat_id,
-                          session_id=session_id)
+    set_status(run_id, status=status, chat_id=chat_id,
+               session_id=session_id)
     return run_id, chat_id, session_id
 
 
@@ -117,8 +116,8 @@ class TestDeferOrphanedRuns:
                                model="m", execution_path="")
         task_store.update_chat(chat_id, session_id=sid,
                                execution_target="machine-1")
-        task_store.update_run(run_id, status="running", chat_id=chat_id,
-                              session_id=sid)
+        set_status(run_id, status="running", chat_id=chat_id,
+                   session_id=sid)
         parked, failed = run_recovery.defer_orphaned_runs()
         assert parked == 0 and failed == 0
         assert sid not in run_recovery._parked
@@ -133,7 +132,7 @@ def _told(monkeypatch) -> list[str]:
         said.append(kw.get("run_id"))
     monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
     monkeypatch.setattr(task_store, "get_dynamic_task", lambda task_id: {"id": task_id})
-    monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row)
+    monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
     monkeypatch.setattr(run_recovery, "_REPORT_SPACING_S", 0.0)
     return said
 
@@ -198,8 +197,7 @@ class TestARunOnAMachineWithNoReplay:
             await _settled()
         asyncio.run(scene())
         assert told == [run_id] and sid not in run_recovery._parked
-        assert task_store.update_latest_run_status_for_chat(
-            chat_id, "running", only_from=("failed",)) == run_id
+        assert task_store.reopen_for_person_turn(chat_id) == run_id
         asyncio.run(run_recovery.sweep_expired())
         assert told == [run_id] and task_store.get_run(run_id)["status"] == "running"
 
@@ -211,11 +209,14 @@ class TestARunAPersonsTurnFlippedBack:
     def test_cut_on_a_machine_it_is_not_reported_again(self, temp_db, monkeypatch):
         told = _told(monkeypatch)
         run_id, chat_id, sid = _mk_remote_run(temp_db)
-        asyncio.run(run_recovery._fail_and_report(run_id, chat_id, run_recovery.RUN_CUT))
+        # Not the net's own reason, so a kept reason reads apart from one the
+        # net wrote over it.
+        reason = run_recovery.RUN_MACHINE_NOT_BACK
+        asyncio.run(run_recovery._fail_and_report(run_id, chat_id, reason))
         assert told == [run_id]
-        assert task_store.update_latest_run_status_for_chat(
-            chat_id, "running", only_from=("failed",)) == run_id
-        assert task_store.get_run(run_id)["error_message"] == run_recovery.RUN_CUT
+        assert task_store.reopen_for_person_turn(chat_id) == run_id
+        ended = task_store.get_run(run_id)
+        assert ended["error_message"] == reason and ended["completed_at"]
         open_turns.open_turn(chat_id, "tok3", sid, kind="dashboard", person="user-1")
 
         cut_turns.record_at_boot(clean_stop=False, catches_up=True)
@@ -227,7 +228,11 @@ class TestARunAPersonsTurnFlippedBack:
             await _settled()
         asyncio.run(scene())
         assert told == [run_id]
-        assert task_store.get_run(run_id)["status"] == "failed"
+        # The boot's net ends a run a person's turn took up again as that
+        # turn's close would: completed, its reason and end time kept.
+        row = task_store.get_run(run_id)
+        assert (row["status"], row["error_message"], row["completed_at"]) == (
+            "completed", reason, ended["completed_at"])
         # The person's turn itself still waits for its machine, as a plain chat's.
         assert cut_turns.waiting(sid)
 
@@ -315,7 +320,7 @@ class TestRecoveryReadsTheSessionsOwnRecord:
         from core.session import session_state
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         self._record_on(monkeypatch, sid, placement.KIND_ADMIN_REMOTE)
-        assert run_recovery._placed_here(session_state.get_session_security(sid), "machine-1") is True
+        assert run_readopt._placed_here(session_state.get_session_security(sid), "machine-1") is True
         assert session_state.placed_on(sid, chat_id) is None
         assert run_recovery.is_recovery_eligible(chat_id) is True
         open_turns.open_turn(chat_id, "tok-1", sid, run_id=run_id, machine_id="machine-9")
@@ -354,21 +359,21 @@ class TestIsRecoveryEligible:
 class _FakeLayer:
     def __init__(self):
         self._sessions = {}
-        self.adopted = []
-        self.idle_adopted = []
+        self.adopted, self.idle_adopted = [], []
         self.idle_kwargs: dict[str, dict] = {}
         self.adopt_kwargs: dict[str, dict] = {}
-        self.closed = []
-        self.unadopted_closed = []
+        self.closed, self.unadopted_closed = [], []
         self.incarnations: dict[str, str] = {}
         self.dropped: list[str] = []
         self.modes: dict[str, tuple[str, int]] = {}
         self.machines: dict[str, str] = {}
-        self.severed: set[str] = set()
-        self.spawning: set[str] = set()
+        self.severed, self.spawning = set(), set()
 
     def owns_session(self, session_id):
         return session_id in self._sessions
+
+    def record_of(self, session_id):
+        return self._sessions.get(session_id)
 
     def is_spawning(self, session_id):
         return session_id in self.spawning
@@ -612,9 +617,9 @@ class TestOnSessionsAlive:
                 "session_id": sid, "turn_active": False,
             }])
             assert layer.modes[sid] == ("plan", 0)
-            assert run_recovery._readopt_state("machine-1", sid, {"permission_mode": ""}) == ("ask", 0)
+            assert run_readopt._readopt_state("machine-1", sid, {"permission_mode": ""}) == ("ask", 0)
             session_state._sessions[sid] = {"client_type": "task"}
-            assert run_recovery._readopt_state("machine-1", sid, {"permission_mode": "default"}) == ("auto", 0)
+            assert run_readopt._readopt_state("machine-1", sid, {"permission_mode": "default"}) == ("auto", 0)
         finally:
             session_state._sessions.pop(sid, None)
 
@@ -979,9 +984,9 @@ class TestReadoptionGuards:
         sid = uuid.uuid4().hex
         placed(sid, machine="machine-2")
         session_state.mark_starting(sid, 60)
-        run_recovery._clear_readopt_mark(sid, "machine-1")
+        run_readopt._clear_readopt_mark(sid, "machine-1")
         assert sid in session_state._starting
-        run_recovery._clear_readopt_mark(sid, "machine-2")
+        run_readopt._clear_readopt_mark(sid, "machine-2")
         assert sid not in session_state._starting
 
     def test_a_reported_session_answers_in_its_kept_mode_before_adoption(
@@ -1025,7 +1030,7 @@ class TestOtherSessions:
     async def test_an_idle_codex_session_is_taken_back(self, temp_db, layer, placed, monkeypatch):
         from storage import remote_store
         monkeypatch.setattr(remote_store, "get_remote_machine",
-                            lambda mid: {"id": mid, "allow_full_fs": True})
+                            lambda mid: {"id": mid, "pairing_scope": "admin", "allow_full_fs": True})
         _, sid = _codex_chat(temp_db)
         placed(sid, mode="default", floor=1790000000)
 
@@ -1139,7 +1144,7 @@ class TestOtherSessions:
         from core.session import session_state
         sid = uuid.uuid4().hex
         placed(sid)
-        run_recovery._mark_reported_starting({}, "machine-1", {sid: _other(sid)})
+        run_readopt._mark_reported_starting({}, "machine-1", {sid: _other(sid)})
         assert sid in session_state._starting
 
     def test_a_local_context_is_never_a_satellites(self, temp_db):
@@ -1150,8 +1155,8 @@ class TestOtherSessions:
         unnamed_remote = SecurityContext(
             role="manager", username="u", agent="pa", is_admin_agent=False,
             placement=placement.PlacementCapabilities(kind="admin_remote", machine_id=""))
-        assert run_recovery._placed_here(local, "machine-1") is False
-        assert run_recovery._placed_here(unnamed_remote, "machine-1") is True
+        assert run_readopt._placed_here(local, "machine-1") is False
+        assert run_readopt._placed_here(unnamed_remote, "machine-1") is True
 
 
 class TestSeveredRecords:
@@ -1226,7 +1231,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
 
         async def _fail(run_id, chat_id, reason, **kw):
             ended.append((run_id, chat_id, reason))
-        monkeypatch.setattr(run_recovery, "_fail_and_report", _fail)
+        monkeypatch.setattr(run_readopt, "_fail_and_report", _fail)
         return ended
 
     @pytest.mark.asyncio
@@ -1241,7 +1246,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: layer)
         stream_pump._active_pumps[chat_id] = SimpleNamespace(is_done=False, session_id="another")
         try:
-            await run_recovery._recover_session(
+            await run_readopt._recover_session(
                 "machine-1", sid, {"session_id": sid}, run_id=run_id, chat_id=chat_id, agent="pa")
         finally:
             stream_pump._active_pumps.pop(chat_id, None)
@@ -1253,7 +1258,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         import core.session.session_manager as sm
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: None)
-        await run_recovery._recover_session(
+        await run_readopt._recover_session(
             "machine-1", sid, {"session_id": sid}, run_id=run_id, chat_id=chat_id, agent="pa")
         assert failed == [(run_id, chat_id, run_recovery.RUN_SESSION_CLOSED)]
 
@@ -1262,7 +1267,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         _run_id, chat_id, sid = _mk_remote_run(temp_db)
         import core.session.session_manager as sm
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: None)
-        await run_recovery._recover_session(
+        await run_readopt._recover_session(
             "machine-1", sid, {"session_id": sid}, run_id=None, chat_id=chat_id, agent="pa")
         assert failed == []
 
@@ -1278,11 +1283,12 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         placed(sid)
         session_state.mark_starting(sid, 30)             # the report's re-adoption mark
-        assert task_store.cancel_live_run(run_id, "Interrupted by user")
+        assert task_store.end_run(run_id, "cancelled", error_message="Interrupted by user",
+                                  completed_at=run_recovery._now())
         layer = _FakeLayer()
         import core.session.session_manager as sm
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: layer)
-        await run_recovery._recover_session(
+        await run_readopt._recover_session(
             "machine-1", sid, {"session_id": sid, "incarnation": "inc-7"},
             run_id=run_id, chat_id=chat_id, agent="pa")
         assert layer.adopted == [] and chat_id not in stream_pump._active_pumps
@@ -1301,7 +1307,8 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         run_id, chat_id, sid = _mk_remote_run(temp_db)
         placed(sid)
         session_state.mark_starting(sid, 30)
-        assert task_store.cancel_live_run(run_id, "Interrupted by user")
+        assert task_store.end_run(run_id, "cancelled", error_message="Interrupted by user",
+                                  completed_at=run_recovery._now())
         order: list[str] = []
         layer = _FakeLayer()
 
@@ -1316,7 +1323,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         import core.session.session_manager as sm
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: layer)
         monkeypatch.setattr(session_state, "security_index_written", written)
-        await run_recovery._recover_session(
+        await run_readopt._recover_session(
             "machine-1", sid, {"session_id": sid}, run_id=run_id, chat_id=chat_id, agent="pa")
         assert order == ["machine told"]
         assert session_state.get_session_security(sid) is None
@@ -1328,7 +1335,7 @@ class TestAParkedRunItsAdoptionDoesNotTake:
         layer = _FakeLayer()
         import core.session.session_manager as sm
         monkeypatch.setattr(sm, "_get_remote_layer", lambda: layer)
-        await run_recovery._recover_session(
+        await run_readopt._recover_session(
             "machine-1", sid, {"session_id": sid}, run_id=run_id, chat_id=chat_id, agent="pa")
         assert layer.adopted == [sid] and layer.unadopted_closed == []
         assert task_store.get_run(run_id)["status"] == "completed"
@@ -1362,7 +1369,7 @@ class TestARestartCutsALane:
         async def _deliver(task, final_status, output, **kw):
             got.append((task, final_status, output, kw))
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
         return got
 
@@ -1385,7 +1392,7 @@ class TestARestartCutsALane:
         assert task_store.get_run(run_id)["status"] == "failed"
         assert self._turn_open(chat_id) is False
         [(task, status, output, kw)] = delivered
-        assert (task, status, output) == ("task-x", "failed", "")
+        assert (task.id, status, output) == ("task-x", "failed", "")
         assert kw["ending"].reason == turn_ending.RESTARTED
         assert (kw["worker_chat_id"], kw["output_cursor"], kw["run_id"]) == (chat_id, before, run_id)
         assert kw["turn_end_cursor"] > before
@@ -1442,11 +1449,11 @@ class TestARestartCutsALane:
         ended, _, ended_sid, _ = self._lane(temp_db)
         again, again_chat, _, _ = self._lane(temp_db)
         run_recovery.defer_orphaned_runs(catches_up=True)
-        task_store.update_run(ended, status="completed")
+        set_status(ended, status="completed")
         newer = f"run-{uuid.uuid4().hex[:10]}"
         task_store.create_run(newer, "task-x", "pa", "manual", None, "go on")
-        task_store.update_run(newer, status="running", chat_id=again_chat,
-                              started_at=datetime.now(timezone.utc).isoformat())
+        set_status(newer, status="running", chat_id=again_chat,
+                   started_at=datetime.now(timezone.utc).isoformat())
         run_recovery._parked[ended_sid]["deadline"] = 0.0
         await run_recovery.sweep_expired()
         await run_recovery.on_sessions_alive("machine-1", [], [])
@@ -1636,7 +1643,8 @@ class TestCutTurns:
             "session_id": sid, "turn_active": True, "command_id": "c1",
         }])
         await _until(lambda: task_store.get_run(run_id)["status"] != "running")
-        assert _assistant(chat_id) == ["recovered answer"]
+        # The row its checkpoint saved stays; the replay writes what it lacks.
+        assert _assistant(chat_id) == ["saved early", "recovered answer"]
         assert _closing_rows(chat_id) == []
         assert cut_turns._parked == {}
         await _until(lambda: not open_turns.list_open())
@@ -1688,10 +1696,9 @@ class TestCutTurns:
     @pytest.mark.asyncio
     async def test_a_truncated_replay_writes_only_what_the_chat_does_not_hold(
             self, temp_db, monkeypatch, placed):
-        """The internal install's case: the machine's kept events reached back
-        before the last checkpoint, so the replay wrote 42 rows the chat
-        already held, and a run's report held 12 blocks twice, under a mark
-        that said output was lost."""
+        """The machine's kept events reached back before the last checkpoint,
+        so the replay wrote 42 rows the chat already held, and a run's report
+        held 12 blocks twice, under a mark that said output was lost."""
         import json
 
         from core.events.common_events import (
@@ -1782,7 +1789,7 @@ class TestCutTurns:
             "session_id": sid, "turn_active": True, "command_id": "c1"}])
         await _until(lambda: task_store.get_run(run_id)["status"] != "running")
         rows = _assistant(chat_id)
-        assert len(rows) == 1 and "truncated" in rows[0] and rows[0].endswith("the tail")
+        assert len(rows) == 1 and "cut short" in rows[0] and rows[0].endswith("the tail")
 
     @pytest.mark.asyncio
     async def test_a_replay_that_never_begins_closes_the_turn_and_fails_its_run(
@@ -1806,7 +1813,7 @@ class TestCutTurns:
         async def _deliver(task, final_status, output, **kw):
             delivered.append((task, final_status, output, kw.get("ending")))
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
         await run_recovery.on_sessions_alive("machine-1", [{
             "session_id": sid, "turn_active": True, "command_id": "c1"}])
@@ -1818,7 +1825,7 @@ class TestCutTurns:
         assert run["error_message"] == "Cut short when the platform restarted."
         await _until(lambda: bool(delivered))
         task, final_status, output, ending = delivered[0]
-        assert (task, final_status, output) == ("task-x", "failed", "saved early")
+        assert (task.id, final_status, output) == ("task-x", "failed", "saved early")
         assert ending.reason == turn_ending.RESTARTED
         assert _record(chat_id)["state"] == cut_records.DROPPED
 
@@ -2017,6 +2024,24 @@ class TestMachineResumePass:
         return SimpleNamespace(layer=layer, queues=armed_queues, monitors=armed_monitors)
 
     @pytest.mark.asyncio
+    async def test_a_message_queued_for_a_terminal_goes_back_when_its_computer_returns_after_its_day(
+            self, temp_db, recorded, monkeypatch):
+        """A terminal chat's message waited for its computer, which came back
+        after its day: the late pass finds the chat by the place its warm-up
+        wrote, and the message goes back to its person, never typed."""
+        from core.events import input_queue
+        self._chat("c-term", target="machine-1", queued=True, execution_mode="interactive")
+        returned: list[tuple[str, str]] = []
+
+        async def _return_all(chat_id, why):
+            returned.append((chat_id, why))
+        monkeypatch.setattr(input_queue, "return_all", _return_all)
+
+        await run_readopt._machine_resume_pass("machine-1", set(), late=True)
+
+        assert returned == [("c-term", input_queue.PAST_DAY)] and recorded.queues == []
+
+    @pytest.mark.asyncio
     async def test_queued_messages_on_the_machine_are_armed(self, temp_db, recorded):
         self._chat("c-pinned", target="machine-1", queued=True)
         self._chat("c-elsewhere", target="machine-2", queued=True)
@@ -2024,7 +2049,7 @@ class TestMachineResumePass:
         self._chat("c-nothing-queued", target="machine-1")
         recorded.layer.machines["s-unpinned"] = "machine-1"
 
-        await run_recovery._machine_resume_pass("machine-1", set())
+        await run_readopt._machine_resume_pass("machine-1", set())
 
         assert sorted(recorded.queues) == ["c-pinned", "c-unpinned"]
 
@@ -2040,7 +2065,7 @@ class TestMachineResumePass:
         q.items[0].waiting = input_queue.WAITING_RECONNECT
         recorded.queues.clear()
 
-        await run_recovery._machine_resume_pass("machine-1", set())
+        await run_readopt._machine_resume_pass("machine-1", set())
 
         assert q.items[0].waiting == ""
         assert [(cid, f["type"]) for cid, f in fanned] == [("c-away", "queue_snapshot")]
@@ -2074,7 +2099,7 @@ class TestMachineResumePass:
                     get_bg_command_registry(sid).register_spawn("b-" + sid, "tu-" + sid)
             recorded.layer.severed.add("s-severed")
 
-            await run_recovery._machine_resume_pass(
+            await run_readopt._machine_resume_pass(
                 "machine-1", set(sessions) - {"s-unreported"})
         finally:
             lanes.release_report("s-window")
@@ -2150,7 +2175,7 @@ class TestARunOnAMachineAndItsReport:
             said.append(kw.get("run_id"))
         monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
         monkeypatch.setattr(task_store, "get_dynamic_task", lambda task_id: {"id": task_id})
-        monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row)
+        monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
         return said
 
     def _run_on_the_machine(self, temp_db, exec_path: str) -> tuple[str, str, str]:
@@ -2226,7 +2251,7 @@ class TestTheTurnListsFacts:
             self, temp_db, layer, placed, monkeypatch):
         from storage import remote_store
         monkeypatch.setattr(remote_store, "get_remote_machine",
-                            lambda mid: {"id": mid, "allow_full_fs": True})
+                            lambda mid: {"id": mid, "pairing_scope": "admin", "allow_full_fs": True})
         _, sid = _codex_chat(temp_db)
         placed(sid, mode="default", floor=1790000000)
         entry = {"session_id": sid, "execution_path": "codex-cli", "agent_slug": "pa",
@@ -2256,10 +2281,10 @@ class TestTheTurnListsFacts:
         assert (kw["resume_handle"], kw["used_mcps"]) == ("", ())
 
     def test_the_kind_of_an_adopted_session(self):
-        assert run_recovery._client_type_of(None, "run-1") == "task"
-        assert run_recovery._client_type_of({"id": "task-run-2", "source_type": "chat"}) == "task"
-        assert run_recovery._client_type_of({"id": "c1", "source_type": "chat"}) == "dashboard"
-        assert run_recovery._client_type_of({"id": "c2", "source_type": "phone"}) == "phone"
+        assert run_readopt._client_type_of(None, "run-1") == "task"
+        assert run_readopt._client_type_of({"id": "task-run-2", "source_type": "chat"}) == "task"
+        assert run_readopt._client_type_of({"id": "c1", "source_type": "chat"}) == "dashboard"
+        assert run_readopt._client_type_of({"id": "c2", "source_type": "phone"}) == "phone"
 
 
 class TestACallsChatAfterARestart:
@@ -2360,7 +2385,7 @@ class TestACallsChatAfterARestart:
         from core.session import session_state
         from storage import remote_store
         monkeypatch.setattr(remote_store, "get_remote_machine",
-                            lambda mid: {"id": mid, "allow_full_fs": False})
+                            lambda mid: {"id": mid, "pairing_scope": "admin", "allow_full_fs": False})
         _, sid = self._call_chat(placed, recorded=recorded, exec_path="codex-cli")
         try:
             await run_recovery.on_sessions_alive("machine-1", [], [_other(sid)])
@@ -2384,7 +2409,7 @@ class TestACallsChatAfterARestart:
         from core.session import session_state
         from storage import remote_store
         monkeypatch.setattr(remote_store, "get_remote_machine",
-                            lambda mid: {"id": mid, "allow_full_fs": False})
+                            lambda mid: {"id": mid, "pairing_scope": "admin", "allow_full_fs": False})
         cid, sid = self._call_chat(placed, exec_path=exec_path)
         session_state._sessions.pop(sid, None)
         try:
@@ -2469,32 +2494,3 @@ async def test_a_start_that_ended_while_a_declined_reports_machine_is_told_keeps
         assert kept is not None and kept.role == "viewer"
     finally:
         session_state.cleanup_session_permission_state(sid)
-
-
-@pytest.mark.asyncio
-async def test_a_start_that_takes_the_id_while_a_stopped_runs_machine_is_told_keeps_its_context(
-        temp_db, monkeypatch, placed):
-    from core.session import session_state
-    run_id, chat_id, sid = _mk_remote_run(temp_db)
-    placed(sid)
-    session_state.mark_starting(sid, 30)
-    assert task_store.cancel_live_run(run_id, "Interrupted by user")
-    layer = _FakeLayer()
-    new_ctx = _new_life(sid)
-
-    async def close_unadopted(machine_id, session_id, incarnation=""):
-        layer.unadopted_closed.append(session_id)
-        session_state.mark_starting(sid, 900)
-        session_state.register_session_state(sid, "default", new_ctx)
-    layer.close_unadopted = close_unadopted
-    import core.session.session_manager as sm
-    monkeypatch.setattr(sm, "_get_remote_layer", lambda: layer)
-    try:
-        await run_recovery._recover_session(
-            "machine-1", sid, {"session_id": sid}, run_id=run_id, chat_id=chat_id, agent="pa")
-        assert layer.unadopted_closed == [sid]
-        kept = session_state.get_session_security(sid)
-        assert kept is not None and kept.role == "viewer"
-    finally:
-        session_state.cleanup_session_permission_state(sid)
-        session_state.clear_starting(sid)

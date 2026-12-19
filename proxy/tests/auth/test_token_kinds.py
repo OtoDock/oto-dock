@@ -170,9 +170,9 @@ def test_the_wopi_kind_signs_under_its_own_setting(monkeypatch):
 
 _SECRETS = {"JWT_SECRET", "WOPI_SECRET"}
 # The modules that may read the platform secrets: the token helper, an app's
-# own key derivation, the credential store's encryption keys, the settings.
+# own key derivation, the stored secrets' keys, the settings.
 _SECRET_READERS = {"auth/tokens.py", "services/apps/app_tokens.py",
-                   "storage/identity/credential_store.py", "config.py"}
+                   "storage/identity/credential_keys.py", "config.py"}
 # The key registry names a key and reads none: in it, a secret's name may be
 # an element of these module-level sets, and nothing else.
 _KEY_REGISTRY = {"configuration/readers.py": {"INTERNAL_CONFIG_KEYS", "LAZY_CONFIG_KEYS",

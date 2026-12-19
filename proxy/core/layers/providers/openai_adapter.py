@@ -232,13 +232,13 @@ class OpenAIAdapter(ProviderAdapter):
     def _effort_allowed_with_tools(self) -> bool:
         """Chat Completions only: whether ``reasoning_effort`` may accompany
         function tools. OpenAI's ``/v1/chat/completions`` REJECTS the pair
-        (verified live 2026-09-06 on gpt-5.6-luna: 400 "Function tools with
-        reasoning_effort are not supported … use /v1/responses or set
-        reasoning_effort to 'none'"), so the base keeps the no-tools condition
-        for the chat path — which the ``openai`` provider only takes for a
-        custom base URL or under ``DIRECT_LLM_OPENAI_API=chat``; its normal
-        path is the Responses API, where effort rides with tools. Providers
-        verified to accept the pair on chat completions override to True."""
+        (gpt-5.6-luna answers 400 "Function tools with reasoning_effort are
+        not supported … use /v1/responses or set reasoning_effort to 'none'"),
+        so the base keeps the no-tools condition for the chat path — which the
+        ``openai`` provider only takes for a custom base URL or under
+        ``DIRECT_LLM_OPENAI_API=chat``; its normal path is the Responses API,
+        where effort rides with tools. Providers verified to accept the pair
+        on chat completions override to True."""
         return False
 
     def _uses_responses_api(self, endpoint_url: str | None) -> bool:

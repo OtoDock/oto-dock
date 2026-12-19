@@ -1,0 +1,210 @@
+{
+ "a stop word": [],
+ "a task's name is not searched": [],
+ "a word of a chat": [],
+ "a word of a stamped title": [
+  {
+   "id": "task-r1",
+   "match_message_id": "task-r1#1",
+   "match_snippet": "\u0002Nightly\u0003 budget digest for the team",
+   "run_created_by": "user-viewer",
+   "run_id": "r1b",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Nightly budget digest for the team",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:07+00:00"
+  }
+ ],
+ "a word, another person": [
+  {
+   "id": "c-sourced",
+   "match_message_id": "c-sourced#1",
+   "match_snippet": "Sourced \u0002budget\u0003 run",
+   "run_created_by": "user-viewer",
+   "run_id": "r5",
+   "run_scope": "agent",
+   "task_name": "Morning roundup",
+   "title": "",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:10+00:00"
+  },
+  {
+   "id": "task-r3",
+   "match_message_id": "task-r3#1",
+   "match_snippet": "Their \u0002budget\u0003 report",
+   "run_created_by": "user-viewer2",
+   "run_id": "r3",
+   "run_scope": "user",
+   "task_name": null,
+   "title": "Their budget report",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:09+00:00"
+  },
+  {
+   "id": "task-r2",
+   "match_message_id": "task-r2#1",
+   "match_snippet": "Agent \u0002budget\u0003 sweep",
+   "run_created_by": "user-viewer2",
+   "run_id": "r2",
+   "run_scope": "agent",
+   "task_name": null,
+   "title": "Agent budget sweep",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:08+00:00"
+  }
+ ],
+ "a word, every run": [
+  {
+   "id": "c-sourced",
+   "match_message_id": "c-sourced#1",
+   "match_snippet": "Sourced \u0002budget\u0003 run",
+   "run_created_by": "user-viewer",
+   "run_id": "r5",
+   "run_scope": "agent",
+   "task_name": "Morning roundup",
+   "title": "",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:10+00:00"
+  },
+  {
+   "id": "task-r4",
+   "match_message_id": "task-r4#1",
+   "match_snippet": "Own \u0002budget\u0003 check",
+   "run_created_by": "user-viewer",
+   "run_id": "r4",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Own budget check",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:09+00:00"
+  },
+  {
+   "id": "task-r3",
+   "match_message_id": "task-r3#1",
+   "match_snippet": "Their \u0002budget\u0003 report",
+   "run_created_by": "user-viewer2",
+   "run_id": "r3",
+   "run_scope": "user",
+   "task_name": null,
+   "title": "Their budget report",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:09+00:00"
+  },
+  {
+   "id": "task-r2",
+   "match_message_id": "task-r2#1",
+   "match_snippet": "Agent \u0002budget\u0003 sweep",
+   "run_created_by": "user-viewer2",
+   "run_id": "r2",
+   "run_scope": "agent",
+   "task_name": null,
+   "title": "Agent budget sweep",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:08+00:00"
+  },
+  {
+   "id": "task-r1",
+   "match_message_id": "task-r1#1",
+   "match_snippet": "Nightly \u0002budget\u0003 digest for the team",
+   "run_created_by": "user-viewer",
+   "run_id": "r1b",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Nightly budget digest for the team",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:07+00:00"
+  }
+ ],
+ "a word, one row": [
+  {
+   "id": "c-sourced",
+   "match_message_id": "c-sourced#1",
+   "match_snippet": "Sourced \u0002budget\u0003 run",
+   "run_created_by": "user-viewer",
+   "run_id": "r5",
+   "run_scope": "agent",
+   "task_name": "Morning roundup",
+   "title": "",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:10+00:00"
+  }
+ ],
+ "a word, the owner": [
+  {
+   "id": "c-sourced",
+   "match_message_id": "c-sourced#1",
+   "match_snippet": "Sourced \u0002budget\u0003 run",
+   "run_created_by": "user-viewer",
+   "run_id": "r5",
+   "run_scope": "agent",
+   "task_name": "Morning roundup",
+   "title": "",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:10+00:00"
+  },
+  {
+   "id": "task-r4",
+   "match_message_id": "task-r4#1",
+   "match_snippet": "Own \u0002budget\u0003 check",
+   "run_created_by": "user-viewer",
+   "run_id": "r4",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Own budget check",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:09+00:00"
+  },
+  {
+   "id": "task-r2",
+   "match_message_id": "task-r2#1",
+   "match_snippet": "Agent \u0002budget\u0003 sweep",
+   "run_created_by": "user-viewer2",
+   "run_id": "r2",
+   "run_scope": "agent",
+   "task_name": null,
+   "title": "Agent budget sweep",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:08+00:00"
+  },
+  {
+   "id": "task-r1",
+   "match_message_id": "task-r1#1",
+   "match_snippet": "Nightly \u0002budget\u0003 digest for the team",
+   "run_created_by": "user-viewer",
+   "run_id": "r1b",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Nightly budget digest for the team",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:07+00:00"
+  }
+ ],
+ "a word, the owner's own runs": [
+  {
+   "id": "task-r4",
+   "match_message_id": "task-r4#1",
+   "match_snippet": "Own \u0002budget\u0003 check",
+   "run_created_by": "user-viewer",
+   "run_id": "r4",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Own budget check",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:09+00:00"
+  },
+  {
+   "id": "task-r1",
+   "match_message_id": "task-r1#1",
+   "match_snippet": "Nightly \u0002budget\u0003 digest for the team",
+   "run_created_by": "user-viewer",
+   "run_id": "r1b",
+   "run_scope": "user",
+   "task_name": "Morning roundup",
+   "title": "Nightly budget digest for the team",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:07+00:00"
+  }
+ ],
+ "another agent": []
+}

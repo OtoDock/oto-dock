@@ -4,6 +4,9 @@
   and its rename; a satellite pull's commit) on the file-commit pool.
   ``run_in(lane, fn, ...)``: the same on a lane of its own, for work that can
   hold a thread for long (``docker cp`` after a tool call).
+  ``submit_in(lane, fn, ...)``: work on a lane of daemon threads that
+  outlives the request that started it (a copy into an app's media) and
+  never holds the process's exit; nobody reads its result.
 - ``behind(fn, ..., key=session_id)``: disk work nobody waits on (a closed
   session's folders, its gateway descriptor). ``settled(key)`` waits for what
   is left under a key: every start of a session id does, through
@@ -25,6 +28,7 @@ import asyncio
 import contextlib
 import functools
 import logging
+import queue
 import threading
 import time
 import weakref
@@ -33,7 +37,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import config
-from core import loop_watchdog
+from core import drain, loop_watchdog
 
 logger = logging.getLogger("otodock")
 
@@ -44,6 +48,11 @@ _executor: ThreadPoolExecutor | None = None
 _LANES: dict[str, int] = {"tool-outputs": 2, "session-homes": 2, "session-probes": 2}
 _lanes: dict[str, ThreadPoolExecutor] = {}
 _lanes_lock = threading.Lock()
+# The lanes ``submit_in`` serves, of daemon threads: name -> workers.
+# "app-media-copies": the bytes of a copy into an app's own media, up to the
+# upload's size each; a third copy waits its turn here.
+_DAEMON_LANES: dict[str, int] = {"app-media-copies": 2}
+_daemon_lanes: dict[str, "_DaemonLane"] = {}
 # key -> the ``behind`` jobs not done yet (written by the worker threads too).
 _behind: dict[str, set[Future]] = {}
 _behind_lock = threading.Lock()
@@ -75,6 +84,55 @@ def _lane(name: str, workers: int) -> ThreadPoolExecutor:
         return pool
 
 
+class _DaemonLane:
+    """A lane whose workers never hold the process's exit: daemon threads
+    that take jobs from one queue. A pool's threads are joined at the
+    interpreter's exit, and in the container the proxy is the first process,
+    so a stop would wait for a long job there. ``submit`` refuses new work
+    once the stop began (``drain.stopping``), as a pool refuses after its
+    shutdown, so its caller takes back what it started. A job's exception,
+    a ``BaseException`` too, ends on its future and never ends the worker.
+    It carries the three attributes ``loop_watchdog`` reads of a pool."""
+
+    def __init__(self, name: str, workers: int) -> None:
+        self._max_workers = workers
+        self._work_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._threads = [threading.Thread(target=self._work, name=f"{name}-{i}", daemon=True)
+                         for i in range(workers)]
+        for thread in self._threads:
+            thread.start()
+
+    def submit(self, fn, /, *args) -> Future:
+        if drain.stopping():
+            raise RuntimeError("the platform is stopping")
+        job: Future = Future()
+        self._work_queue.put((job, fn, args))
+        return job
+
+    def _work(self) -> None:
+        while True:
+            job, fn, args = self._work_queue.get()
+            if not job.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args)
+            except BaseException as exc:  # noqa: BLE001  # the job's own end, never the worker's
+                job.set_exception(exc)
+            else:
+                job.set_result(result)
+
+
+def _daemon_lane(name: str) -> _DaemonLane:
+    """A daemon lane of ``_DAEMON_LANES``, created on first use and reported
+    to the watchdog."""
+    with _lanes_lock:
+        lane = _daemon_lanes.get(name)
+        if lane is None:
+            lane = _daemon_lanes[name] = _DaemonLane(name.replace(":", "-"), _DAEMON_LANES[name])
+            loop_watchdog.watch_executor(name, lane)  # type: ignore[arg-type]
+        return lane
+
+
 async def run(fn, /, *args, **kwargs):
     """Run ``fn(*args, **kwargs)`` on the file-commit pool and await it."""
     loop = asyncio.get_running_loop()
@@ -98,13 +156,30 @@ def _logged(fn, args: tuple, name: str) -> None:
         logger.exception("disk work %s failed", name)
 
 
+def submit_in(lane: str, fn, /, *args, name: str) -> Future:
+    """Queue ``fn(*args)`` on one of ``_DAEMON_LANES`` and return at once,
+    from a worker thread or the loop alike. Nobody waits for it, so a
+    failure is logged here, as ``behind`` logs one. The lane's workers are
+    daemon threads, so a stop never waits for a job: on bare metal the
+    process ends by its signal once the server has drained (``app.py``), and
+    in the container, where the proxy is the first process and the signal it
+    raises again does nothing, the interpreter's exit does not join them. A
+    job that runs or waits is cut then. Once the stop began the lane refuses
+    new work with ``RuntimeError``."""
+    return _daemon_lane(lane).submit(_logged, fn, args, name)
+
+
 def behind(fn, /, *args, name: str, key: str = "") -> None:
     """Run ``fn(*args)`` and let the caller go on: queued on the file-commit
     pool when a loop runs on this thread, at once otherwise (a worker thread,
     a script, a sync test). A failure is logged. The job is a pool job, not a
-    task, so a shutdown's cancel of the loop's tasks never drops it: the
-    interpreter's exit runs the pool's queue. ``key`` (a session id) lets
-    ``settled`` wait for it."""
+    task, so a shutdown's cancel of the loop's tasks never drops it. A stop
+    by signal can: on bare metal the process ends by its signal once the
+    server has drained (``app.py``) and the queue never runs, while in the
+    container, where the proxy is the first process, the interpreter's exit
+    runs the queue until the platform's three-second exit failsafe. A job a
+    stop drops leaves undone what it would have removed. ``key`` (a session
+    id) lets ``settled`` wait for it."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:

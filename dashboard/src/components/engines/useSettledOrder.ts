@@ -18,7 +18,7 @@ import { boxOf, slide, type Box } from '../chat/artifacts/fold'
 import { DURATION, canAnimate, useReducedMotion } from '../chat/artifacts/motion'
 
 /** The quiet spell after the person's last change before the list orders
- *  itself again. The operator decides the number from the clip. */
+ * itself again. */
 export const REORDER_AFTER_MS = 3000
 
 /** How long an opened list takes the next answer's order (the open's own

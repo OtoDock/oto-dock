@@ -201,7 +201,7 @@ def _clean_tables():
 # The test client arrives on port 80: an internal listener bound there puts
 # it inside, one bound elsewhere puts it on the public side.
 _INSIDE, _ELSEWHERE = 80, 45123
-_CALLBACKS = ("resolve-path", "file", "file-written", "document-preview", "images")
+_CALLBACKS = ("resolve-path", "file", "file-written", "document-preview", "images", "listen")
 
 
 @pytest.fixture
@@ -234,11 +234,12 @@ def _refused_outside(r) -> bool:
 
 
 def _off_list(r) -> bool:
-    from auth.external_endpoints import SESSION_ROUTE_DETAIL
+    """The off-list answer: the list's sentence, or a person's route's own."""
+    from auth.external_endpoints import PERSON_ROUTES_DETAIL, SESSION_ROUTE_DETAIL
     if r.status_code != 403:
         return False
     try:
-        return r.json().get("detail") == SESSION_ROUTE_DETAIL
+        return r.json().get("detail") in (SESSION_ROUTE_DETAIL, PERSON_ROUTES_DETAIL)
     except ValueError:
         return False
 
@@ -287,7 +288,7 @@ class TestListener:
     @pytest.mark.parametrize("name", _CALLBACKS)
     def test_a_docker_tools_callback_token_passes_on_either_side(self, public_side, monkeypatch, name):
         """The Docker tools call back with a token of their own kind: a POST
-        to one of the five callbacks answers (the route's own checks, its own
+        to one of the six callbacks answers (the route's own checks, its own
         body errors), on the public side where the container arrives and
         inside; another method or another route is refused with its own
         sentence, and a session token on the public side reaches nothing."""
@@ -307,15 +308,38 @@ class TestListener:
         monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", _ELSEWHERE)
         assert _refused_outside(client.post(f"/v1/hooks/{name}", headers=headers, json={"session_id": sid}))
 
+    def test_the_callback_tokens_refusal_names_the_tool_callbacks(self):
+        """The token reaches the listen hook too, which is no file callback."""
+        from auth.external_endpoints import CALLBACK_OUTSIDE_DETAIL
+        assert CALLBACK_OUTSIDE_DETAIL == "A tool's callback token works only on the tool callbacks"
+
     def test_a_callback_token_of_a_dead_session_reads_dead(self, public_side):
         from auth.session_token import create_callback_token
         r = client.post("/v1/hooks/file", headers=_bearer(create_callback_token(_sid(), "alpha", "")),
                         json={"session_id": "x"})
         assert (r.status_code, r.json()["detail"]) == (401, SESSION_DEAD_DETAIL)
 
-    def test_the_callback_list_is_these_five_post_routes(self):
+    def test_the_listen_hook_answers_its_one_caller_200_for_a_body_it_cannot_read(self, public_side, monkeypatch):
+        """A Docker tool's callback token of a live session is the one caller
+        the hook answers: a body it cannot read is a 200 "no" with its
+        sentence, on either listener. The master key is kept to its service
+        routes."""
+        import config
+        from api.hooks import listen
+        sid, _ = _live()
+        callback = {**_callback(sid), "Content-Type": "application/json"}
+        master = {**_bearer(config.API_KEY), "Content-Type": "application/json"}
+        for listener in (_ELSEWHERE, _INSIDE):
+            monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", listener)
+            for body in (b"", b"[]"):
+                r = client.post("/v1/hooks/listen", headers=callback, content=body)
+                assert (r.status_code, r.json()) == (200, {"hear": False, "sentence": listen.UNREADABLE})
+                r = client.post("/v1/hooks/listen", headers=master, content=body)
+                assert (r.status_code, r.json()["detail"]) == (403, "This endpoint is not available to the service key")
+
+    def test_the_callback_list_is_these_six_post_routes(self):
         """The list is what a Docker tool may call back with its own token
-        (``server.proxy_callbacks``), each name a route; the five take the
+        (``server.proxy_callbacks``), each name a route; the six take the
         callback kind in their own verifier, the other hooks do not."""
         from auth.external_endpoints import (
             CALLBACK_ROUTES,
@@ -332,7 +356,7 @@ class TestListener:
             assert is_callback_endpoint_allowed("POST", f"/v1/hooks/{name}")
             assert not is_callback_endpoint_allowed("GET", f"/v1/hooks/{name}")
         assert not is_callback_endpoint_allowed("POST", "/v1/hooks/media")
-        # Inside, the callback kind reaches a hook outside the five through
+        # Inside, the callback kind reaches a hook outside the six through
         # no verifier: the route's own 401, never the route's answer.
         sid, _headers = _live()
         import config
@@ -425,7 +449,7 @@ _ON_LIST = [
     ("POST", f"/v1/notifications/{_UUID}/pause"), ("GET", "/v1/triggers"), ("POST", f"/v1/triggers/{_UUID}/fire"),
     ("GET", "/v1/subscriptions"), ("POST", "/v1/meetings"), ("POST", f"/v1/meetings/{_UUID}/leave"),
     ("POST", "/v1/delegation/spawn"), ("GET", "/v1/delegation/sessions"), ("GET", "/v1/delegation/notebook"),
-    ("POST", "/v1/chats/agent-move"), ("POST", "/v1/internal/memory/op"),
+    ("DELETE", f"/v1/delegation/notebook/{'a' * 32}"), ("POST", "/v1/chats/agent-move"), ("POST", "/v1/internal/memory/op"),
     ("GET", "/v1/internal/memory/agent-settings/alpha"), ("GET", "/v1/agents/alpha/checks"),
     ("GET", "/v1/checks/attached"), ("POST", "/v1/checks/run"), ("GET", "/v1/agents/alpha/info"),
     ("PATCH", "/v1/agents/alpha"), ("GET", "/v1/agents/alpha/files"),
@@ -461,9 +485,10 @@ _OFF_LIST = [
     ("PUT", "/v1/agents/alpha/files/workspace/a.txt"), ("GET", "/v1/agents"), ("GET", "/v1/tasks/stats"),
     ("PATCH", f"/v1/tasks/{_UUID}"), ("POST", "/v1/notifications/mark-all-read"),
     ("PATCH", f"/v1/triggers/{_UUID}"), ("GET", "/v1/meetings"), ("GET", "/v1/notebook"),
+    ("DELETE", "/v1/delegation/notebook"), ("DELETE", f"/v1/delegation/notebook/{_UUID}/x"),
     ("GET", f"/v1/apps/{_UUID}"), ("GET", "/v1/apps"), ("GET", "/v1/usage/me"),
     ("GET", "/v1/admin/users"), ("GET", "/v1/admin/execution-layers"), ("GET", "/v1/api/agents"),
-    ("GET", "/v1/user-api-keys"), ("GET", "/auth/me"), ("PUT", "/v1/users/me/password"),
+    ("GET", "/v1/api/otodock-platform.zip"), ("GET", "/v1/user-api-keys"), ("GET", "/auth/me"), ("PUT", "/v1/users/me/password"),
     ("GET", "/v1/remote-machines"), ("POST", "/v1/agents"), ("GET", "/v1/agents/alpha/api-keys"),
     ("POST", "/v1/internal/fire-task"), ("POST", "/v1/phone/calls/report"),
     ("POST", f"/v1/apps/{_UUID}/approve"), ("GET", "/metrics"),

@@ -14,10 +14,10 @@ export function buildDais({
   // the meadow (the staged slab grows under the amphitheater and its
   // frame brightens: the base literally becomes the stage floor). The
   // slab bodies are the raycast targets for department taps.
-  // Overview slabs must never overlap (round 12 — big departments did):
-  // the square's circumscribed circle is capped by the ring-slot
-  // spacing. The staged slab still grows freely under its amphitheater;
-  // its neighbors are dimmed then, so the cap only binds at overview.
+  // Overview slabs must never overlap, big departments included: the
+  // square's circumscribed circle is capped by the ring-slot spacing.
+  // The staged slab still grows freely under its amphitheater; its
+  // neighbors are dimmed then, so the cap only binds at overview.
   const slotChord = layout.clusters.length > 1
     ? 2 * RING_RADIUS * Math.sin(Math.PI / layout.clusters.length)
     : Infinity
@@ -49,9 +49,9 @@ export function buildDais({
     )
     const size = r * 2
     const dais = new THREE.Group()
-    // Premium SQUARE walnut slab (operator round 9): the wood shows in
-    // its natural color — the department identity lives in the glowing
-    // frame inset on the top face. Rounded corners, real thickness.
+    // Premium SQUARE walnut slab: the wood shows in its natural color —
+    // the department identity lives in the glowing frame inset on the
+    // top face. Rounded corners, real thickness.
     const slab = new THREE.Mesh(
       new RoundedBoxGeometry(size, 1.3, size, 4, 0.16),
       new THREE.MeshStandardMaterial({
@@ -102,10 +102,10 @@ export function buildDais({
       bar.position.set(bx, FLOOR_Y + 1.23, bz)
       dais.add(bar)
     }
-    // Brass jewellery (round 10): a thin metallic inlay line just inside
-    // the light frame, corner caps where the frame bars meet, and a
-    // lighter beveled highlight strip along the outer top rim — the
-    // moonlight and the env map do the rest.
+    // Brass jewellery: a thin metallic inlay line just inside the light
+    // frame, corner caps where the frame bars meet, and a lighter
+    // beveled highlight strip along the outer top rim — the moonlight
+    // and the env map do the rest.
     const brassMat = new THREE.MeshStandardMaterial({
       color: 0xd9b36a,
       metalness: 0.9,
@@ -182,9 +182,9 @@ export function buildDais({
       dais.add(shadow)
       // The base's light ON THE GROUND at every zoom level: one soft
       // warm additive pool under each slab, neutral warm like the
-      // bollards, never the dept color. TIGHT (round 13) — the round-12
-      // size read as an unfocused glow wash at overview; the focused
-      // light is the spot's job.
+      // bollards, never the dept color. TIGHT: a larger one reads as an
+      // unfocused glow wash at overview; the focused light is the
+      // spot's job.
       const pool = new THREE.Mesh(
         new THREE.PlaneGeometry(size * 1.3, size * 1.3),
         new THREE.MeshBasicMaterial({
@@ -200,10 +200,9 @@ export function buildDais({
       pool.position.set(0, FLOOR_Y + 0.06, 0)
       dais.add(pool)
     }
-    // Corner bollard lamps (round 11 — the operator's "furniture"): a
-    // small warm lantern on each corner of the slab, always burning at
-    // night. Warm and NEUTRAL — the dept-color spill pools of round 10
-    // read as stains and were cut.
+    // Corner bollard lamps: a small warm lantern on each corner of the
+    // slab, always burning at night. Warm and NEUTRAL — dept-color
+    // spill pools read as stains.
     const postMat = new THREE.MeshStandardMaterial({
       color: 0x2a2622, metalness: 0.6, roughness: 0.5,
       transparent: true, opacity: dimOther ? 0.2 : 1,
@@ -238,8 +237,7 @@ export function buildDais({
         dais.add(halo)
       }
     }
-    // EVERY department's light burns all night (round 14 — the operator
-    // kept the look and wanted it everywhere): one warm SpotLight per
+    // EVERY department's light burns all night: one warm SpotLight per
     // dais, always on. The light COUNT only changes with the department
     // list, so shader recompiles stay rare; the staged one brightens
     // and the others soften while a stage is up. Local coordinates —

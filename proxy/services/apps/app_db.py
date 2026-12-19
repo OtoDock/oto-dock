@@ -1,4 +1,4 @@
-"""An app's database copies (APPS.md "Releases"): the snapshot taken before
+"""An app's database copies: the snapshot taken before
 a release goes live, before a rollback, for a preview and for a check, and
 the restore of one.
 
@@ -160,7 +160,7 @@ def _copy_once(root: Path, data_fd: int, base_rel: str, dst_rel: str,
                         and _identity(live.st) == linked.get(f"{DB_NAME}-journal")):
                     return None
                 raise _refused(MID_WRITE) from e
-            raise _refused(f"the app's database could not be copied ({e}). The deploy stops here "
+            raise _refused(f"the app's database could not be copied: {e}. The deploy stops here "
                            "so nothing is lost") from e
         if changed:
             return None

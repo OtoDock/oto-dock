@@ -1,5 +1,5 @@
 /**
- * The identity-provider confirm round trip (SHARING.md "The confirm").
+ * The identity-provider confirm round trip.
  *
  * Making a link from an account that signed in through the provider means
  * leaving the page for the provider to answer for the account and coming

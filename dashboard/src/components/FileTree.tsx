@@ -4,7 +4,7 @@ import { formatFileSize } from '../lib/fileTypes'
 import { encodePathSegments, toSandboxVirtualPath } from '../lib/paths'
 import FileIcon, { FolderIcon } from './workspace/FileIcon'
 import { useLongPress } from '../hooks/useLongPress'
-import { HOVER_REVEAL_FLEX, POPOVER } from './ui/classes'
+import { HOVER_REVEAL_FLEX, MENU_ITEM, MENU_ITEM_DANGER, POPOVER } from './ui/classes'
 
 const INTERNAL_PATHS_MIME = 'application/x-otodock-paths'
 const INTERNAL_PATH_MIME = 'application/x-otodock-path'
@@ -282,7 +282,7 @@ function TreeNode(props: TreeNodeProps) {
         {Array.from({ length: depth }, (_, i) => (
           <span
             key={i}
-            className="absolute top-0 bottom-0 w-px bg-border/50"
+            className="absolute top-0 bottom-0 w-px bg-[var(--ot-border-default)]/50"
             style={{ left: `${i * 16 + 12}px` }}
           />
         ))}
@@ -358,7 +358,7 @@ function TreeNode(props: TreeNodeProps) {
                   href={`/v1/agents/${encodeURIComponent(agentName)}/files/${encodePathSegments(node.path)}?download=true&fn=${encodeURIComponent(node.name)}`}
                   download={node.name}
                   onClick={() => setLegacyMenuOpen(false)}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover"
+                  className={MENU_ITEM}
                 >
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -373,7 +373,7 @@ function TreeNode(props: TreeNodeProps) {
                     setLegacyMenuOpen(false)
                     onDelete!(node.path, node.type as 'file' | 'dir')
                   }}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-status-danger-fg hover:bg-status-danger-bg"
+                  className={MENU_ITEM_DANGER}
                 >
                   <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 16 16">
                     <path fillRule="evenodd" d="M5 3.25V4H2.75a.75.75 0 000 1.5h.3l.815 8.15A1.5 1.5 0 005.357 15h5.285a1.5 1.5 0 001.493-1.35l.815-8.15h.3a.75.75 0 000-1.5H11v-.75A2.25 2.25 0 008.75 1h-1.5A2.25 2.25 0 005 3.25zm2.25-.75a.75.75 0 00-.75.75V4h3v-.75a.75.75 0 00-.75-.75h-1.5z" clipRule="evenodd" />

@@ -172,6 +172,27 @@ def test_shapes_past_the_edge(tmp_path):
     assert "Rectangle 4" not in found                                   # inside the half-centimetre slack
 
 
+def test_a_table_whose_rows_grow_past_the_bottom_is_reported(tmp_path):
+    f = tmp_path / "t.pptx"
+    # Ten rows stored at 0.1 in each sit in a 1 in frame at 6 in, but a row
+    # of 18 pt text with its margins needs about 0.4 in: the table draws
+    # down to about 10 in on a 7.5 in slide.
+    _write(f, [{"op": "add_slide"},
+               {"op": "add_table", "slide_index": 0, "headers": ["Item", "Cost"],
+                "rows": [[f"row {n}", n] for n in range(9)], "left": 1, "top": 6, "width": 8, "height": 1}])
+    found = _findings(f, "off_slide")
+    assert len(found) == 1 and found[0].severity is checks.Severity.ERROR, found
+    assert "past the slide's bottom edge" in found[0].message and "rows grow to their text" in found[0].fix
+
+
+def test_a_table_that_fits_the_slide_is_not_reported(tmp_path):
+    f = tmp_path / "t.pptx"
+    _write(f, [{"op": "add_slide"},
+               {"op": "add_table", "slide_index": 0, "headers": ["Item", "Cost"],
+                "rows": [["Paper", 10], ["Ink", 4]], "left": 1, "top": 1, "width": 8, "height": 2}])
+    assert _findings(f, "off_slide") == []
+
+
 def test_a_picture_past_the_edge_is_a_note(tmp_path):
     from PIL import Image
 

@@ -3,10 +3,10 @@ first, then a fallback that falls DOWN the tiers from it and never up, both
 restricted to providers the platform pool can serve.
 
 Direct LLM declares ``claude-sonnet-5-5`` (tier 3 — the first usable tier for
-real work; the operator's call, phone conversations included). Before the
-engine-contract lane the no-pin default was whatever came first in
-``MODEL_REGISTRY`` insertion order — Haiku 4.5 at the time (the rows below
-keep that id as a fixture; the registry retired it onto Haiku 5.5).
+real work, phone conversations included). Otherwise the no-pin default is
+whatever comes first in ``MODEL_REGISTRY`` insertion order — Haiku 4.5 at the
+time (the rows below keep that id as a fixture; the registry retired it onto
+Haiku 5.5).
 """
 
 import sys

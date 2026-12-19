@@ -4,10 +4,10 @@ the engines that do not read them themselves.
 Neither CLI loads a nested repository's files where the platform runs it
 (Codex reads AGENTS.md only from the root down to its working folder;
 Claude Code reads CLAUDE.md as project memory only with the ``project``
-setting source, which every spawn leaves out: probed on T1 on 2.1.289,
-neither file of a cloned repository attached). The prompt's last section
-carries the engine's own file per repository, from the person's OWN
-workspace only (an editor writes the shared one), within a budget.
+setting source, which every spawn leaves out: on 2.1.289 neither file of
+a cloned repository attached). The prompt's last section carries the
+engine's own file per repository, from the person's OWN workspace only
+(an editor writes the shared one), within a budget.
 """
 
 from __future__ import annotations

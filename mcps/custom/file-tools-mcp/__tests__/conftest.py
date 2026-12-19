@@ -8,8 +8,9 @@ Inline mode keeps those seams testable and the suite fast.
 The real spawn path is covered explicitly: test_isolation.py and the
 per-core spawn smokes in test_worker_cores.py delenv the flag.
 
-Tests marked ``office`` run real LibreOffice; neither the dev box nor CI has
-it, so they are skipped there and run in the image's test runner.
+Tests marked ``office`` run real LibreOffice; neither a development machine
+nor CI needs it, so they are skipped there and run in the image's test
+runner.
 """
 
 import shutil
@@ -22,6 +23,8 @@ _OFFICE_BINARIES = ("libreoffice", "soffice")
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "office: runs real LibreOffice (skipped where it is not installed)")
+    config.addinivalue_line(
+        "markers", "image: picture tests the image's test runner runs too, on the image's own Pillow")
 
 
 def pytest_collection_modifyitems(config, items):

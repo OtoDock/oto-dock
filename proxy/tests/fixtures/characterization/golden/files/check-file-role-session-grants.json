@@ -1,0 +1,903 @@
+{
+ "session-config-visible": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  }
+ },
+ "session-editor-config-visible": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's config",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  }
+ },
+ "session-judge-read-only": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   },
+   "write": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session writes no files",
+    "status": 403
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session writes no files",
+    "status": 403
+   }
+  }
+ },
+ "session-knowledge-rw": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   },
+   "write": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  }
+ },
+ "session-press-reaches-none": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   },
+   "write": {
+    "detail": "This button's call reaches none of the agent's files",
+    "status": 403
+   }
+  }
+ },
+ "session-task": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   },
+   "write": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "status": "ok"
+   }
+  }
+ },
+ "session-viewer-tier": {
+  "config": {
+   "path": "config/agent.md",
+   "read": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   },
+   "write": {
+    "detail": "This session does not see the agent's config",
+    "status": 403
+   }
+  },
+  "credentials-folder": {
+   "path": "knowledge/.credentials/left.json",
+   "read": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   },
+   "write": {
+    "detail": "OAuth credentials are protected. Manage accounts in User Settings, Integrations.",
+    "status": 403
+   }
+  },
+  "engine-state": {
+   "path": "workspace/.claude/settings.json",
+   "read": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: engine state is not accessible",
+    "status": 403
+   }
+  },
+  "knowledge": {
+   "path": "knowledge/docs/k.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "library-mirror": {
+   "path": "knowledge/shared/lib-src/guide.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot change the agent's knowledge",
+    "status": 403
+   }
+  },
+  "other-users-folder": {
+   "path": "users/alex/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "own-folder": {
+   "path": "users/jim/notes.md",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-app-releases": {
+   "path": "app-releases/a1/index.html",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "platform-only-shares": {
+   "path": "shares/users/jim/s1/chat.json",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "shared-workspace": {
+   "path": "workspace/report.md",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot write the workspace",
+    "status": 403
+   }
+  },
+  "users-root": {
+   "path": "users",
+   "read": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   },
+   "write": {
+    "detail": "Access denied: path outside allowed scope",
+    "status": 403
+   }
+  },
+  "workspace-root": {
+   "path": "workspace",
+   "read": {
+    "status": "ok"
+   },
+   "write": {
+    "detail": "This session cannot write the workspace",
+    "status": 403
+   }
+  }
+ }
+}

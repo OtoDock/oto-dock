@@ -1,4 +1,4 @@
-"""Boot-time credential-key canary (storage.identity.credential_store.startup_key_canary).
+"""Boot-time credential-key canary (storage.identity.credential_keys.startup_key_canary).
 
 The Fernet key derives from JWT_SECRET; a recreated config.env orphans every
 encrypted row. The canary samples each store at boot and logs one loud ERROR
@@ -15,8 +15,8 @@ import psycopg
 import pytest
 
 from storage.database import get_conn
-from storage.identity import credential_store
-from storage.identity.credential_store import startup_key_canary
+from storage.identity import credential_keys, credential_store
+from storage.identity.credential_keys import startup_key_canary
 
 
 def _foreign_ciphertext(value: str = "orphaned") -> str:
@@ -64,7 +64,7 @@ class TestStartupKeyCanary:
         # the boot down — the canary is diagnosis only.
         def _boom():
             raise psycopg.OperationalError("db is gone")
-        monkeypatch.setattr(credential_store, "get_conn", _boom)
+        monkeypatch.setattr(credential_keys, "get_conn", _boom)
         startup_key_canary()  # must not raise
 
 
@@ -83,18 +83,18 @@ def _key_setting(monkeypatch):
     process environment) and rebuild the store's key for each value."""
     import config
     monkeypatch.delenv("CREDENTIAL_ENCRYPTION_KEY", raising=False)
-    monkeypatch.setattr(credential_store, "_fernet", None)
+    monkeypatch.setattr(credential_keys, "_fernet", None)
 
     def _set(value: str | None) -> None:
         if value is None:
             config._file_cfg.pop("CREDENTIAL_ENCRYPTION_KEY", None)
         else:
             config._file_cfg["CREDENTIAL_ENCRYPTION_KEY"] = value
-        credential_store._fernet = None
+        credential_keys._fernet = None
 
     yield _set
     config._file_cfg.pop("CREDENTIAL_ENCRYPTION_KEY", None)
-    credential_store._fernet = None
+    credential_keys._fernet = None
 
 
 class TestCredentialKey:
@@ -164,11 +164,11 @@ def _floor(monkeypatch, _key_setting):
     def _clear():
         with get_conn() as conn:
             conn.execute("DELETE FROM platform_settings WHERE key=%s",
-                         (credential_store.FLOOR_SETTING,))
+                         (credential_keys.FLOOR_SETTING,))
 
     _clear()
     state = {"users": True}
-    monkeypatch.setattr(credential_store, "_install_has_users", lambda: state["users"])
+    monkeypatch.setattr(credential_keys, "_install_has_users", lambda: state["users"])
 
     def _set(jwt: str, *, users: bool = True, key: str | None = None) -> None:
         monkeypatch.setattr(config, "JWT_SECRET", jwt)
@@ -186,69 +186,71 @@ class TestSecretFloor:
     def test_a_long_secret_passes_silently(self, _floor, caplog):
         _floor(self.LONG)
         with caplog.at_level(logging.WARNING):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
         assert "JWT_SECRET" not in caplog.text
 
     def test_a_short_secret_in_use_at_the_upgrade_warns(self, _floor, caplog):
         _floor(self.SHORT, users=True)
         with caplog.at_level(logging.WARNING):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
         assert "JWT_SECRET is 12 characters" in caplog.text
         # The next boot with the same value still only warns.
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
         assert "JWT_SECRET is 12 characters" in caplog.text
 
     def test_a_short_secret_on_a_fresh_install_is_refused(self, _floor):
         _floor(self.SHORT, users=False)
         with pytest.raises(RuntimeError, match="JWT_SECRET"):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
 
     def test_a_newly_set_short_secret_is_refused(self, _floor):
         _floor(self.LONG)
-        credential_store.judge_secret_floor()
+        credential_keys.judge_secret_floor()
         _floor(self.SHORT)
         with pytest.raises(RuntimeError, match="at least 32 characters"):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
 
     def test_restoring_a_short_secret_seen_before_only_warns(self, _floor, caplog):
         _floor(self.SHORT)
-        credential_store.judge_secret_floor()       # grandfathered at the upgrade
+        credential_keys.judge_secret_floor()       # grandfathered at the upgrade
         _floor(self.LONG)
-        credential_store.judge_secret_floor()       # rotated
+        credential_keys.judge_secret_floor()       # rotated
         _floor(self.SHORT)                          # restored, as the canary advises
         with caplog.at_level(logging.WARNING):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
         assert "JWT_SECRET is 12 characters" in caplog.text
 
     def test_the_configured_key_is_held_to_the_floor(self, _floor):
         _floor(self.LONG)
-        credential_store.judge_secret_floor()
+        credential_keys.judge_secret_floor()
         _floor(self.LONG, key="tiny-key")
         with pytest.raises(RuntimeError, match="CREDENTIAL_ENCRYPTION_KEY"):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
 
     def test_an_extra_decrypt_only_key_is_not(self, _floor, caplog):
         _floor(self.LONG)
-        credential_store.judge_secret_floor()
+        credential_keys.judge_secret_floor()
         _floor("n" * 40, key=f"{'w' * 40},{self.SHORT}")
         with caplog.at_level(logging.WARNING):
-            credential_store.judge_secret_floor()
+            credential_keys.judge_secret_floor()
         assert "CREDENTIAL_ENCRYPTION_KEY" not in caplog.text
 
-    def test_the_canary_runs_the_judge(self, _floor):
+    def test_the_start_runs_the_judge(self, _floor, tmp_path, monkeypatch):
+        import config
+        monkeypatch.setattr(config, "_config_env", tmp_path / "config.env")
         _floor(self.SHORT, users=False)
         with pytest.raises(RuntimeError):
-            startup_key_canary()
+            credential_keys.settle_at_start()
 
     def test_a_database_error_skips_the_judge(self, _floor, monkeypatch):
         _floor(self.SHORT, users=False)
 
         def _boom():
             raise psycopg.OperationalError("db is gone")
-        monkeypatch.setattr(credential_store, "get_conn", _boom)
-        credential_store.judge_secret_floor()  # must not raise
+        monkeypatch.setattr(credential_keys, "get_conn", _boom)
+        credential_keys.judge_secret_floor()  # must not raise
 
 
 class TestKeyFingerprintRecord:
@@ -259,15 +261,15 @@ class TestKeyFingerprintRecord:
     def _record(self):
         with get_conn() as conn:
             row = conn.execute("SELECT value FROM platform_settings WHERE key=%s",
-                               (credential_store.KEY_FINGERPRINTS_SETTING,)).fetchone()
+                               (credential_keys.KEY_FINGERPRINTS_SETTING,)).fetchone()
         import json
         return json.loads(row["value"]) if row else None
 
     def test_every_decrypting_key_is_recorded_with_its_label(self, _floor):
         _floor("J" * 64, key="K1" * 20 + "," + "K2" * 20)
-        credential_store.record_key_fingerprints()
+        credential_keys.record_key_fingerprints()
         rec = self._record()
-        fp = credential_store._fingerprint
+        fp = credential_keys._fingerprint
         assert rec[fp("J" * 64)] == "JWT_SECRET"
         assert rec[fp("K1" * 20)] == "CREDENTIAL_ENCRYPTION_KEY entry 1"
         assert rec[fp("K2" * 20)] == "CREDENTIAL_ENCRYPTION_KEY entry 2"
@@ -276,15 +278,19 @@ class TestKeyFingerprintRecord:
         for secret in ("J" * 64, "K1" * 20, "K2" * 20):
             assert secret not in json_dumps(rec)
 
-    def test_the_canary_writes_the_record_and_a_new_boot_replaces_it(self, _floor, _clean_infra):
+    def test_the_start_writes_the_record_and_a_new_boot_replaces_it(self, _floor, _clean_infra, tmp_path,
+                                                                    monkeypatch):
+        import config
+        monkeypatch.setattr(config, "_config_env", tmp_path / "config.env")
         _floor("A" * 64)
-        credential_store.startup_key_canary()
+        credential_keys.settle_at_start()
         first = self._record()
-        assert set(first.values()) == {"JWT_SECRET"}
+        assert set(first.values()) == {"JWT_SECRET", "CREDENTIAL_ENCRYPTION_KEY entry 1"}
         _floor("B" * 64)
-        credential_store.startup_key_canary()
+        credential_keys.settle_at_start()
         second = self._record()
-        assert set(second) != set(first) and set(second.values()) == {"JWT_SECRET"}
+        assert set(second) != set(first)
+        assert set(second.values()) == {"JWT_SECRET", "CREDENTIAL_ENCRYPTION_KEY entry 1"}
 
 
 def json_dumps(value) -> str:

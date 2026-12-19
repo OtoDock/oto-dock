@@ -46,7 +46,7 @@ async def mint_duplex_session(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not req.chat_id:
-        raise HTTPException(status_code=422, detail="chat_id is required")
+        raise HTTPException(status_code=422, detail="A voice conversation needs a chat.")
     cap = await asyncio.to_thread(audio_service.duplex_capability)
     if not cap.get("available"):
         raise HTTPException(status_code=503, detail=cap.get("reason") or "unavailable")
@@ -63,6 +63,7 @@ async def mint_duplex_session(
         max_seconds = int(raw) if raw else max_seconds
     return ws_audio_token.create_duplex_token(
         user.sub, chat_id=req.chat_id, max_seconds=max_seconds,
+        sign_in=user.sign_in_id, sign_in_iat=user.sign_in_iat,
     )
 
 

@@ -256,10 +256,10 @@ def test_swap_filling_with_a_runaway_is_stopped_above_the_reserve(monkeypatch):
 
 
 def test_swap_falling_while_the_machine_has_room_stops_nothing(monkeypatch):
-    """The review's probe inverted: 9 GB free, a command grew 600 MB, swap fell
-    300 MB in a second (a container at its own cap, a slice with MemoryHigh):
-    nothing is stopped, so a test suite's start is left alone (mutation: the
-    swap rule at any reading)."""
+    """9 GB free, a command grew 600 MB, swap fell 300 MB in a second (a
+    container at its own cap, a slice with MemoryHigh): nothing is stopped, so
+    a test suite's start is left alone (mutation: the swap rule at any
+    reading)."""
     _engine_age_patch(monkeypatch, {})
     g = Planted([Unit(100, "s-a", "session", "claude")], swap=2_000)
     a = _session(g, 100)
@@ -509,10 +509,10 @@ def test_a_leak_slower_than_the_window_is_still_stopped_at_the_reserve(monkeypat
 
 
 def test_a_resting_chat_is_not_ended_for_what_its_engine_grew_over_an_hour(monkeypatch):
-    """The review's probe: 1,500 MB free (under ``guard + 2 x min_stop``) for an
-    hour while a resting chat's engine grows 10 MB a minute, then a dip the
-    sessions did not cause. Growth older than the window is excused, so nothing
-    is stopped (mutation: baselines that never age)."""
+    """1,500 MB free (under ``guard + 2 x min_stop``) for an hour while a
+    resting chat's engine grows 10 MB a minute, then a dip the sessions did not
+    cause. Growth older than the window is excused, so nothing is stopped
+    (mutation: baselines that never age)."""
     _engine_age_patch(monkeypatch, {})
     g = Planted([Unit(100, "s-a", "session", "claude")])
     a = _session(g, 100)

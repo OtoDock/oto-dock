@@ -88,22 +88,22 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("api/agents/conversations.py", "_export_zip"): Site(
         OWN, "tempfile.TemporaryFile zipfile.ZipFile",
         "an unnamed temp file under SESSIONS_DIR/zip-tmp, the zip writes to its handle"),
-    ("api/agents/files.py", "_build_zip_file"): Site(
+    ("api/agents/file_zip.py", "_build_zip_file"): Site(
         OWN, "tempfile.TemporaryFile zipfile.ZipFile",
         "an unnamed temp file under SESSIONS_DIR/zip-tmp, the zip writes to its handle"),
     ("api/agents/files.py", "_init_blank_templates._zip"): Site(
         NOT_A_PATH, "zipfile.ZipFile",
         "a zip written into an in-memory BytesIO"),
-    ("api/agents/files.py", "_rmdir_empty_sync"): Site(
+    ("api/agents/file_io.py", "_rmdir_empty_sync"): Site(
         AGENTS, "os.rmdir",
         "A22: the files API delete, rmdir of one name on a held parent handle"),
-    ("api/agents/files.py", "_tree_level"): Site(
+    ("api/agents/file_tree.py", "_tree_level"): Site(
         NOT_A_PATH, "os.scandir",
         "A10: lists the folder handle open_dir_beneath gave, one level of the files tree"),
-    ("api/agents/files.py", "_zip_add_regular_file"): Site(
+    ("api/agents/file_zip.py", "_zip_add_regular_file"): Site(
         NOT_A_PATH, "Path.open",
         "zf.open of an archive member, its source a no-follow descriptor"),
-    ("api/agents/files.py", "_zip_tmp_dir"): Site(
+    ("api/agents/file_zip.py", "_zip_tmp_dir"): Site(
         OWN, "os.makedirs",
         "makes SESSIONS_DIR/zip-tmp, the server's own scratch folder"),
     ("api/agents/outside.py", "knowledge_choices"): Site(
@@ -170,26 +170,26 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("api/mcp/local_templates.py", "validate_local_template"): Site(
         COPY, "shutil.rmtree",
         "removes the template's private mkdtemp snapshot"),
-    ("api/mcp/mcps.py", "_delete_mcp_locked"): Site(
-        OWN, "shutil.rmtree",
-        "an installed community tool or skill folder under MCPS_DIR, an admin's delete"),
     ("api/mcp/mcps.py", "_extract_upload_zip"): Site(
         COPY, "Archive.extractall Path.write_bytes zipfile.ZipFile",
         "the admin's upload zip, sizes and names checked, extracted inside a private mkdtemp folder"),
+    ("api/mcp/mcps.py", "_remove_tool"): Site(
+        OWN, "remove_tree",
+        "an installed community tool or skill folder under MCPS_DIR, an admin's delete"),
     ("api/mcp/mcps.py", "_zip_root_with"): Site(
         COPY, "Path.iterdir",
         "the extracted upload inside a private mkdtemp folder"),
-    ("api/mcp/mcps.py", "delete_ssh_key"): Site(
+    ("api/mcp/agent_mcps.py", "delete_ssh_key"): Site(
         OWN, "Path.unlink",
         "the ssh-hosts tool's keys under MCPS_DIR, an admin-only folder"),
     ("api/mcp/mcps.py", "install_mcp"): Site(
         COPY, "Path.read_text shutil.rmtree",
         "manifest.json of the upload and its private mkdtemp folder"),
     ("api/mcp/mcps.py", "install_skill_zip"): Site(COPY, "shutil.rmtree", "removes its private mkdtemp upload folder"),
-    ("api/mcp/mcps.py", "list_ssh_keys"): Site(
+    ("api/mcp/agent_mcps.py", "list_ssh_keys"): Site(
         OWN, "Path.iterdir Path.mkdir",
         "the ssh-hosts tool's keys under MCPS_DIR, an admin-only folder"),
-    ("api/mcp/mcps.py", "upload_ssh_key"): Site(
+    ("api/mcp/agent_mcps.py", "upload_ssh_key"): Site(
         OWN, "Path.chmod Path.mkdir Path.write_bytes",
         "the ssh-hosts tool's keys under MCPS_DIR, an admin-only folder"),
     ("api/media/document_downloads.py", "_copy_fd"): Site(
@@ -198,8 +198,14 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("api/media/document_downloads.py", "_prepare"): Site(
         OWN, "Path.mkdir shutil.rmtree shutil.rmtree",
         "a prepared download under PLATFORM_DATA_DIR/host-media-cache/converted"),
+    ("api/media/document_downloads.py", "_make_room"): Site(
+        OWN, "shutil.rmtree",
+        "a prepared download under PLATFORM_DATA_DIR/host-media-cache/converted"),
     ("api/media/document_downloads.py", "_prune"): Site(
-        OWN, "Path.iterdir shutil.rmtree",
+        OWN, "shutil.rmtree",
+        "a prepared download under PLATFORM_DATA_DIR/host-media-cache/converted"),
+    ("api/media/document_downloads.py", "_standing"): Site(
+        OWN, "Path.iterdir",
         "a prepared download under PLATFORM_DATA_DIR/host-media-cache/converted"),
     ("api/media/document_downloads.py", "_save_answer"): Site(
         OWN, "open",
@@ -242,10 +248,10 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
         OWN, "FileResponse",
         "the repository's shipped satellite/terminal/otodock_api.py"),
     ("api/public/me.py", "description"): Site(OWN, "FileResponse", "the shipped openapi.json beside the module"),
-    ("api/remote/remote_machines.py", "_build_bootstrap_script"): Site(
+    ("api/remote/satellite_package.py", "_build_bootstrap_script"): Site(
         OWN, "Path.read_bytes Path.read_bytes Path.read_text",
         "the repository's shipped satellite install templates and scripts"),
-    ("api/remote/remote_machines.py", "_discover_satellite_package_files"): Site(
+    ("api/remote/satellite_package.py", "_discover_satellite_package_files"): Site(
         OWN, "Path.rglob",
         "the repository's shipped satellite source tree"),
     ("api/settings/catalog.py", "_load"): Site(OWN, "Path.open", "the shipped settings catalog.json beside the module"),
@@ -253,6 +259,10 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
         OWN, "FileResponse FileResponse",
         "the dashboard build under DASHBOARD_DIST, confined to it"),
     ("app.py", "spa_catchall"): Site(OWN, "FileResponse", "the dashboard build under DASHBOARD_DIST, confined to it"),
+    ("auth/check_worker.py", "_statm"): Site(
+        OWN, "open", "the command check's reader, its own process: /proc/self/statm"),
+    ("auth/check_worker.py", "_step_back"): Site(
+        OWN, "open", "the command check's reader, its own process: /proc/self/oom_score_adj"),
     ("auth/lan_check.py", "_docker_gateway"): Site(OWN, "open", "/proc/net/route"),
     ("compute_start.py", "_pasta_floor"): Site(
         OWN, "Path.read_text",
@@ -272,6 +282,9 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("compute_start.py", "marker_problem"): Site(
         AGENTS, "Path.read_text",
         "new: a compute machine's start, before any session: the agents root's marker, which only the proxy writes, read and compared, never shown"),
+    ("compute_start.py", "read_input_sign_in"): Site(
+        OWN, "os.open",
+        "a compute machine's start: /dev/null in the place of its input, which it read to the end and closed"),
     ("compute_start.py", "wait_for_credential"): Site(
         OWN, "Path.read_text",
         "a compute machine's start: the credential in its link folder, which only the proxy writes"),
@@ -282,11 +295,10 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
         OWN, "Path.mkdir os.open os.replace",
         "a compute machine's start: its satellite.conf in its own HOME"),
     ("config.py", "<module>"): Site(OWN, "Path.mkdir Path.mkdir", "makes SESSIONS_DIR and the shipped hooks folder"),
-    ("config.py", "_persist_secret"): Site(OWN, "Path.read_text", "the platform's config.env"),
-    ("config.py", "_read_pinned_version"): Site(OWN, "Path.read_text", "the shipped VERSIONS.md"),
-    ("config.py", "_set_config_line"): Site(OWN, "Path.read_text", "the platform's config.env"),
-    ("config.py", "_tighten_config_mode"): Site(OWN, "os.chmod", "the platform's config.env"),
-    ("config.py", "_write_config_env"): Site(OWN, "os.open", "the platform's config.env"),
+    ("config.py", "_edit_config_env"): Site(OWN, "Path.read_text os.open", "the platform's config.env"),
+    ("config.py", "config_file_value"): Site(OWN, "Path.read_text", "the platform's config.env"),
+    ("config_paths.py", "_read_pinned_version"): Site(OWN, "Path.read_text", "the shipped VERSIONS.md"),
+    ("config_paths.py", "_tighten_config_mode"): Site(OWN, "os.chmod", "the platform's config.env"),
     ("configuration/prompts.py", "_scan_tree._walk"): Site(
         NOT_A_PATH, "os.scandir",
         "F1: lists a folder handle open_dir_beneath gave beneath the agent's real folder, a link listed by name and never entered"),
@@ -341,18 +353,24 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/credentials/mcp_gateway.py", "write_descriptor"): Site(
         OWN, "os.open os.replace",
         "a session's descriptor and its temp under SESSIONS_DIR/mcp-gateway"),
-    ("core/credentials/ssh_signer.py", "_bind"): Site(
-        OWN, "Path.mkdir os.chmod os.chmod os.unlink",
-        "SESSIONS_DIR/ssh-agent, a socket an earlier process left there, and the socket the signer binds"),
     ("core/credentials/ssh_signer.py", "_load_key"): Site(
         OWN, "Path.read_bytes",
         "an ssh-hosts key in the installed tool's keys folder, admin-only, never mounted"),
-    ("core/credentials/ssh_signer.py", "_unbind"): Site(
-        OWN, "os.unlink",
-        "the session's agent socket under SESSIONS_DIR/ssh-agent, removed while it is the one the signer bound"),
-    ("core/credentials/ssh_signer.py", "sweep_at_boot"): Site(
-        OWN, "Path.glob Path.unlink",
-        "leftover sockets under SESSIONS_DIR/ssh-agent"),
+    ("core/file_hash.py", "hash_path"): Site(
+        AGENTS, "os.open",
+        "F22: hashes a descriptor's path or a file the caller made, non-blocking, regular checked"),
+    ("core/file_hash.py", "self_hash"): Site(
+        OWN, "open",
+        "its own module source, hashed for the satellite's drift check"),
+    ("core/sync_rules.py", "self_hash"): Site(
+        OWN, "open",
+        "its own module source, hashed for the satellite's drift check"),
+    ("core/sync_rules.py", "walk_folders"): Site(
+        AGENTS, "os.walk",
+        "F22, G1: the one walk of both sides lists names only, each folder it visits judged where it stands by the side's refused (beneath the agent's handle, or the satellite's hold), every read goes through the side"),
+    ("core/layers/cli/cli_start_settings.py", "self_hash"): Site(
+        OWN, "open",
+        "its own module source, hashed for the satellite's drift check"),
     ("core/layers/cli/layer.py", "CLIExecutionLayer._legacy_file_has_user_message"): Site(
         OWN, "Path.open",
         "the legacy transcript in the proxy account's own home (~/.claude), which no session writes"),
@@ -362,19 +380,19 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/layers/cli/layer.py", "_store_settings"): Site(
         AGENTS, "Path.read_bytes",
         "new: raw only for a store in no agent's folder, which no running server passes, an agent's store is read beneath agent_root, capped"),
-    ("core/layers/cli/layer.py", "expect_terminal_tools"): Site(
+    ("core/layers/cli/layer.py", "terminal_tool_servers"): Site(
         OWN, "Path.read_text",
         "the session's generated tool config under SESSIONS_DIR"),
     ("core/layers/cli/remote.py", "ClaudeRemoteAdapter.start_payload"): Site(
         OWN, "Path.read_text",
         "the session's generated tool config under SESSIONS_DIR"),
-    ("core/layers/cli/spawn.py", "ClaudeSpawn._build_persistent_cmd"): Site(
-        OWN, "Path.mkdir",
-        "SESSIONS_DIR/prompt-files, the prompt fallback folder"),
     ("core/layers/codex/app_server_client.py", "self_hash"): Site(
         OWN, "open",
         "its own module source, hashed for the satellite's drift check"),
     ("core/layers/codex/codex_approvals.py", "self_hash"): Site(
+        OWN, "open",
+        "its own module source, hashed for the satellite's drift check"),
+    ("core/layers/codex/codex_start_settings.py", "self_hash"): Site(
         OWN, "open",
         "its own module source, hashed for the satellite's drift check"),
     ("core/layers/codex/local_model_catalog.py", "base_instructions"): Site(
@@ -459,12 +477,6 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/loop_watchdog.py", "self_hash"): Site(
         OWN, "open",
         "its own module source, hashed for the satellite's drift check"),
-    ("core/remote/file_sync.py", "_hash_file"): Site(
-        AGENTS, "os.open",
-        "F22: hashes a descriptor's path or a file the caller made, non-blocking, regular checked"),
-    ("core/remote/file_sync.py", "_manifest_beneath"): Site(
-        AGENTS, "os.walk",
-        "F22: the walk lists names, each folder it enters is checked beneath the agent's handle, every file opened beneath it, regular and capped"),
     ("core/remote/file_sync.py", "_prune_empty_parents_beneath"): Site(
         AGENTS, "os.rmdir",
         "B10: rmdir by name on a handle opened beneath the agent's folder"),
@@ -477,18 +489,21 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/remote/remote_start_payload.py", "_load_hook_scripts"): Site(
         OWN, "Path.read_text",
         "the shipped hook scripts in proxy/hooks"),
-    ("core/remote/remote_workspace_apply.py", "RemoteWorkspaceApplyMixin._sync_apply"): Site(
-        COPY, "shutil.rmtree",
-        "the merge's recovery folder made by tempfile.mkdtemp"),
-    ("core/remote/remote_workspace_apply.py", "RemoteWorkspaceApplyMixin._sync_pull_bytes"): Site(
-        COPY, "Path.read_bytes Path.unlink",
-        "a pulled file in the merge's mkdtemp recovery folder"),
-    ("core/remote/remote_workspace_apply.py", "_keep_mtime"): Site(
-        NOT_A_PATH, "os.utime",
-        "utime on a descriptor safe_fs opened beneath AGENTS_DIR (B13)"),
+    ("core/remote/sync/keep.py", "_gone"): Site(
+        OWN, "Path.unlink",
+        "a machine's copy pulled into the agent's folder of the recover bin, gone when its capture did not take it"),
+    ("core/remote/sync/push.py", "_pulled_hash"): Site(
+        COPY, "shutil.rmtree tempfile.mkdtemp",
+        "the private mkdtemp folder a compare pulls the machine's copy into, never under the agents folder"),
+    ("core/remote/sync/told.py", "load_told"): Site(
+        OWN, "Path.glob Path.mkdir Path.read_text",
+        "sync-told/<machine>.json under PLATFORM_DATA_DIR, the server's own files, read at a start"),
     ("core/remote/satellite_file_verbs.py", "SatelliteFileVerbsMixin._open_pull_root"): Site(
         OWN, "Path.mkdir",
         "a pull's parent outside AGENTS_DIR, the host-media cache or a private temp (B12)"),
+    ("core/remote/satellite_file_verbs.py", "SatelliteFileVerbsMixin._commit_pull_sync"): Site(
+        NOT_A_PATH, "os.utime",
+        "utime on the pull's own staging file, by the descriptor it wrote through, before its rename"),
     ("core/remote/satellite_file_verbs.py", "SatelliteFileVerbsMixin.push_file"): Site(
         AGENTS, "open",
         "F18: opens only an open descriptor's path (safe_fs.fd_path), any other source is refused"),
@@ -522,6 +537,9 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/sandbox/sandbox.py", "mcp_dir_binds_from_config"): Site(
         OWN, "Path.read_text",
         "the pre-sandbox tool config under SESSIONS_DIR"),
+    ("core/sandbox/sandbox_render.py", "_held_file_source"): Site(
+        OWN, "os.open",
+        "on a machine, the satellite's held file in its compute state folder, opened no-follow after its checks (a regular file of this user, one name, outside the agents tree)"),
     ("core/sandbox/sandbox_render.py", "_reads"): Site(
         OWN, "open",
         "the kernel's user namespace switches under /proc/sys"),
@@ -581,6 +599,12 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/sandbox/session_config_dir.py", "sweep_private_ssh_keys._folders"): Site(
         NOT_A_PATH, "os.scandir",
         "F21: lists a folder handle open_dir_beneath gave beneath agent_root, folders only"),
+    ("core/sandbox/session_config_dir.py", "_neutralize_name"): Site(
+        AGENTS, "os.open os.open os.open os.unlink os.unlink",
+        "new: one name reached from the folder handle _open_folder gave (dir_fd), judged by lstat there first, every open O_NOFOLLOW; a file with a second name is unlinked and made again O_EXCL, one written in place is checked the same regular file with one name by fstat, a link at a name goes, never its target"),
+    ("core/sandbox/session_config_dir.py", "drop_sign_in"): Site(
+        AGENTS, "os.unlink",
+        "new: names removed from the folder handle _open_folder gave (dir_fd), each judged by lstat there, a link at a name goes, never its target"),
     ("core/sandbox/session_config_dir.py", "unlink_in"): Site(
         AGENTS, "os.unlink",
         "new: one name removed from the folder handle _open_folder gave (dir_fd), a link at the name goes, never its target"),
@@ -599,6 +623,10 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/sandbox/session_home.py", "_FdOps._empty"): Site(
         AGENTS, "os.rmdir",
         "D16: removal by name on a held no-follow folder descriptor"),
+    ("core/sandbox/session_home.py", "_FdOps._keep_out"): Site(
+        AGENTS, "os.open os.open os.rename os.unlink os.unlink",
+        "new: the home's own record read O_NOFOLLOW O_NONBLOCK and capped from a held no-follow folder descriptor, "
+        "written again by an O_EXCL temp and a rename in that handle, or removed by its name"),
     ("core/sandbox/session_home.py", "_FdOps._link"): Site(
         AGENTS, "os.rename os.symlink os.unlink",
         "new: symlink, rename and unlink by name on held no-follow folder descriptors"),
@@ -625,6 +653,9 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
         "Windows-only path walk, runs only in a Windows machine's vendored copy"),
     ("core/sandbox/session_home.py", "_PathOps._empty"): Site(
         ELSEWHERE, "os.listdir os.rmdir os.unlink",
+        "Windows-only path walk, runs only in a Windows machine's vendored copy"),
+    ("core/sandbox/session_home.py", "_PathOps._keep_out"): Site(
+        ELSEWHERE, "Path.write_bytes open os.unlink os.unlink",
         "Windows-only path walk, runs only in a Windows machine's vendored copy"),
     ("core/sandbox/session_home.py", "_PathOps._make_link"): Site(
         ELSEWHERE, "os.symlink",
@@ -653,23 +684,18 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("core/sandbox/skills_materializer.py", "_materialize_locked"): Site(
         OWN, "os.open",
         "a config dir's lock file under SESSIONS_DIR"),
-    ("core/session/codex_rollout_tailer.py", "resolve_rollout_path"): Site(
-        AGENTS, "glob.glob",
-        "D13: accepted, the roadmap's entry 'Codex's local rollout tailer is unreachable'"),
-    ("core/session/codex_rollout_tailer.py", "seek_past_existing"): Site(
-        AGENTS, "open",
-        "D13: accepted, the roadmap's entry 'Codex's local rollout tailer is unreachable'"),
-    ("core/session/codex_rollout_tailer.py", "tail_rollout"): Site(
-        AGENTS, "open",
-        "D13: accepted, the roadmap's entry 'Codex's local rollout tailer is unreachable'"),
+    ("core/sandbox/skills_materializer.py", "skill_archive"): Site(
+        COPY, "Path.read_bytes Path.rglob shutil.rmtree tempfile.mkdtemp zipfile.ZipFile",
+        "the skill's copy the one builder wrote, with no link followed, into a folder of its own under "
+        "SESSIONS_DIR/zip-tmp, zipped and removed"),
     ("core/session/external_identity.py", "touch_home"): Site(
         NOT_A_PATH, "os.utime",
         "utime on a descriptor safe_fs opened beneath the agent's real folder"),
     ("core/session/session_state.py", "_load_sessions"): Site(OWN, "Path.read_text", "SESSIONS_DIR/index.json"),
-    ("core/session/session_state.py", "_save_pending_result"): Site(
+    ("core/session/state/engine_dirs.py", "_save_pending_result"): Site(
         OWN, "Path.write_text",
         "a pending result file under SESSIONS_DIR"),
-    ("core/session/session_state.py", "get_pending_result"): Site(
+    ("core/session/state/engine_dirs.py", "get_pending_result"): Site(
         OWN, "Path.read_text Path.unlink",
         "a pending result file under SESSIONS_DIR"),
     ("core/session/session_state.py", "load_session_security"): Site(
@@ -750,12 +776,19 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/apps/viewer_data.py", "write"): Site(
         AGENTS, "Path.iterdir",
         "C26: counts files in the viewers folder, names only, only the server writes it"),
+    ("services/community/catalog_trust.py", "prove"): Site(
+        COPY, "shutil.rmtree tempfile.mkdtemp",
+        "a fresh mkdtemp folder under the caller's private scratch folder for one entry's extract, removed when the "
+        "entry is refused"),
+    ("services/community/catalog_trust.py", "proved_entry"): Site(
+        COPY, "shutil.rmtree",
+        "removes an entry's folder that failed its check from the fresh folder its caller made for the extract"),
     ("services/community/community_agent_installer.py", "_create_agent_folder"): Site(
         AGENTS, "Path.mkdir Path.mkdir Path.mkdir Path.write_text",
         "new: the new agent's folder, made before its record exists, no session reaches it yet"),
     ("services/community/community_agent_installer.py", "install_from_catalog"): Site(
         COPY, "shutil.rmtree",
-        "removes the catalog template's private mkdtemp extract"),
+        "removes the catalog template's private mkdtemp extract after the install"),
     ("services/community/community_agent_installer.py", "install_from_extracted_template"): Site(
         AGENTS, "shutil.rmtree shutil.rmtree",
         "new: removes the folder this install made before its record exists, rmtree follows no link"),
@@ -771,55 +804,88 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/community/community_agent_template_store.py", "load_template_from_dir"): Site(
         COPY, "Path.read_text Path.read_text Path.read_text Path.read_text Path.read_text Path.rglob",
         "C26: a template in a private mkdtemp copy (catalog extract or local snapshot)"),
+    ("services/community/community_agent_updater.py", "_record_seen"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog template's private mkdtemp extract"),
     ("services/community/community_agent_updater.py", "_fetch_new"): Site(
         COPY, "shutil.rmtree",
         "removes the catalog template's private mkdtemp extract"),
-    ("services/community/community_agent_updater.py", "_layer_apps"): Site(
-        COPY, "Path.read_text",
-        "an app manifest in the new version's private mkdtemp extract"),
     ("services/community/community_agent_updater.py", "_layer_dashboards"): Site(
         AGENTS, "Path.iterdir",
         "F16: lists the person folders' names in users/, which only the server writes, each page checked and written through safe_fs"),
+    ("services/community/community_agent_updater.py", "apply"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog template's private mkdtemp extract when the persona the plan showed is not the catalog's"),
     ("services/community/community_agent_updater.py", "apply._job"): Site(
         COPY, "shutil.rmtree",
         "removes the catalog template's private mkdtemp extract"),
-    ("services/community/community_agent_updater.py", "consent_lines"): Site(
-        COPY, "Path.read_text",
-        "an app manifest in the new version's private mkdtemp extract"),
     ("services/community/community_agent_updater.py", "plan"): Site(
         COPY, "shutil.rmtree",
         "removes the catalog template's private mkdtemp extract"),
-    ("services/community/community_agents_catalog.py", "_extract_template_subfolder"): Site(
+    ("services/community/agents_weekly.py", "_drop"): Site(
+        COPY, "shutil.rmtree",
+        "removes the private mkdtemp extracts of the catalog templates a weekly run fetched"),
+    ("services/community/community_agents_catalog.py", "fetch_template"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog template's private mkdtemp extract when the template does not load"),
+    ("services/community/catalog_apps.py", "install_entry"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog entry's private mkdtemp extract"),
+    ("services/community/catalog_auto_update.py", "_look"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog entry's private mkdtemp extract"),
+    ("services/community/catalog_apps.py", "update_entry"): Site(
+        COPY, "shutil.rmtree",
+        "removes the catalog entry's private mkdtemp extract"),
+    ("services/community/template_app_seeder.py", "consent_lines"): Site(
+        COPY, "Path.read_text",
+        "an app manifest in the new version's private mkdtemp extract"),
+    ("services/community/template_app_seeder.py", "drop_copy"): Site(
+        COPY, "shutil.rmtree",
+        "removes the private mkdtemp copy matched_copy made of a stored copy"),
+    ("services/community/community_agents_catalog.py", "fetch_entries_into"): Site(
+        COPY, "shutil.rmtree",
+        "removes the fresh mkdtemp folder the named entries were extracted and checked in"),
+    ("services/community/community_agents_catalog.py", "_move_entries"): Site(
+        COPY, "Path.iterdir",
+        "lists the fresh mkdtemp folder the checked entries were extracted into"),
+    ("services/community/community_agents_catalog.py", "fetch_and_extract_template"): Site(
+        COPY, "shutil.rmtree",
+        "removes its own mkdtemp extract when the template or a named entry is refused"),
+    ("services/community/community_agents_catalog.py", "fetch_and_extract_entry"): Site(
+        COPY, "shutil.rmtree",
+        "removes its own mkdtemp extract when the entry is refused"),
+    ("services/community/community_agents_catalog.py", "_extract_folders"): Site(
         COPY, "Path.mkdir Path.mkdir Path.write_bytes shutil.rmtree",
         "unpacks the catalog tarball into a private mkdtemp folder (caps are row C12)"),
     ("services/community/community_catalog.py", "_collect_installed_manifest_hashes"): Site(
         OWN, "Path.read_text",
         "C15: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
-    ("services/community/community_installer.py", "_apply_extracted_files"): Site(
+    ("services/community/mcp_folder_swap.py", "_apply_extracted_files"): Site(
         OWN, "Path.iterdir Path.iterdir Path.rename Path.unlink remove_tree remove_tree shutil.copy2 shutil.copytree shutil.copytree shutil.copytree shutil.rmtree shutil.rmtree shutil.rmtree",
         "C13: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
-    ("services/community/community_installer.py", "_check_incoming_tree"): Site(
+    ("services/community/mcp_install_rules.py", "_check_incoming_tree"): Site(
         COPY, "Path.read_text Path.rglob Path.unlink",
         "C26: the incoming tool folder, a private mkdtemp extract"),
-    ("services/community/community_installer.py", "_drop_backup"): Site(
+    ("services/community/mcp_folder_swap.py", "_drop_backup"): Site(
         OWN, "Path.rename remove_tree",
         "the install's backup beside the tool under MCPS_DIR"),
-    ("services/community/community_installer.py", "_drop_package_manager_files"): Site(
+    ("services/community/mcp_install_rules.py", "_drop_package_manager_files"): Site(
         COPY, "Path.unlink",
         "lock files at the root of the private mkdtemp extract"),
-    ("services/community/community_installer.py", "_extract_mcp_subfolder"): Site(
+    ("services/community/mcp_catalog_fetch.py", "_extract_mcp_subfolder"): Site(
         COPY, "Path.mkdir Path.mkdir Path.open",
         "unpacks the catalog tarball into a private mkdtemp folder (caps are row C12)"),
-    ("services/community/community_installer.py", "_patch_set"): Site(
+    ("services/community/mcp_folder_swap.py", "_patch_set"): Site(
         OWN, "Path.glob Path.read_bytes",
         "C13: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
-    ("services/community/community_installer.py", "_refuse_shipped_trees"): Site(
+    ("services/community/mcp_install_rules.py", "_refuse_shipped_trees"): Site(
         COPY, "Path.rglob",
         "walks the incoming tool folder, a private mkdtemp extract"),
-    ("services/community/community_installer.py", "_remnant_owner"): Site(
+    ("services/community/mcp_folder_swap.py", "_remnant_owner"): Site(
         OWN, "Path.read_text",
         "C15: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
-    ("services/community/community_installer.py", "_rollback_extracted_files"): Site(
+    ("services/community/mcp_folder_swap.py", "_rollback_extracted_files"): Site(
         OWN, "Path.rename Path.rename remove_tree remove_tree shutil.move",
         "C13: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
     ("services/community/community_installer.py", "install_from_catalog"): Site(
@@ -828,7 +894,7 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/community/community_installer.py", "install_from_extracted_folder"): Site(
         OWN, "Path.mkdir",
         "makes MCPS_DIR/community"),
-    ("services/community/community_installer.py", "sweep_failed_asides"): Site(
+    ("services/community/mcp_folder_swap.py", "sweep_failed_asides"): Site(
         OWN, "Path.glob remove_tree",
         "failed install folders under MCPS_DIR, swept at boot"),
     ("services/community/mcp_source_swap.py", "_read_manifest"): Site(
@@ -849,6 +915,12 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/community/package_check.py", "check_package"): Site(
         COPY, "Path.read_text Path.rglob",
         "a private mkdtemp snapshot of the author's package"),
+    ("services/community/skills_installer.py", "_file_digests"): Site(
+        OWN, "Path.read_bytes os.walk",
+        "an installed skill package under MCPS_DIR/skills, or the new version's private mkdtemp extract"),
+    ("services/community/skills_installer.py", "_installed_manifest"): Site(
+        OWN, "Path.read_text",
+        "an installed skill package's manifest under MCPS_DIR/skills"),
     ("services/community/skills_installer.py", "_scrub_package_skills"): Site(
         COPY, "Path.read_text Path.write_text",
         "skill files in the private mkdtemp extract"),
@@ -867,6 +939,9 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/community/skills_installer.py", "package_has_scripts"): Site(
         OWN, "Path.iterdir Path.rglob",
         "an installed skill package under MCPS_DIR/skills"),
+    ("services/community/skills_installer.py", "text_only_change"): Site(
+        COPY, "Path.read_text",
+        "the skill texts of the new version's private mkdtemp extract"),
     ("services/containers/compose_files.py", "_compose_mounts_subpath"): Site(
         OWN, "Path.read_text",
         "C14: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
@@ -980,6 +1055,17 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/mcp/compose_rewrite.py", "_plan_pull_compose"): Site(
         OWN, "Path.read_text",
         "a T2 tool's compose under MCPS_DIR, the installer only writes it"),
+    ("services/containers/compose_files.py", "env_values"): Site(
+        OWN, "Path.read_text",
+        "a tool's .env under MCPS_DIR (or the incoming folder of its install), read to judge the agents-tree "
+        "form, the start and the installer only write it"),
+    ("services/containers/compose_own_folder.py", "check_own_folder"): Site(
+        OWN, "Path.read_text",
+        "a tool's compose file and the override beside it under MCPS_DIR (or the incoming folder of its "
+        "install), read to judge their sources, the installer and the start only write them"),
+    ("services/mcp/compose_rewrite.py", "own_memory_mb"): Site(
+        OWN, "Path.read_text",
+        "a tool's compose under MCPS_DIR, read for its own memory limit, the installer only writes it"),
     ("services/mcp/compose_rewrite.py", "_read_recorded_subnet"): Site(
         OWN, "Path.read_text",
         "C14: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
@@ -989,6 +1075,10 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/mcp/compose_rewrite.py", "ensure_t1_override"): Site(
         OWN, "Path.read_text Path.read_text Path.write_text",
         "C14: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
+    ("services/mcp/compose_rewrite.py", "ensure_t1_project_override"): Site(
+        OWN, "Path.read_text Path.write_text",
+        "the bare-metal override beside a platform service's folder in the checkout (render-browser/), "
+        "never under the agents folder"),
     ("services/mcp/docker_manager.py", "_build_state"): Site(
         OWN, "open",
         "C16: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
@@ -1059,6 +1149,9 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
         OWN, "Path.iterdir remove_tree",
         "on a machine, the satellite's own builds folder"),
     ("services/mcp/mcp_manifest_parse.py", "_parse_manifest"): Site(
+        OWN, "Path.read_text",
+        "C15: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
+    ("services/mcp/mcp_manifest_store.py", "_left_out_package"): Site(
         OWN, "Path.read_text",
         "C15: accepted, the roadmap's entry 'The installed tool folders' remainder'"),
     ("services/mcp/mcp_manifest_store.py", "scan_manifests"): Site(
@@ -1215,6 +1308,12 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("services/oauth/github_apps.py", "remint_file"): Site(
         OWN, "Path.unlink",
         "an installation's token file under SESSIONS_DIR/{provider}-tokens/_app"),
+    ("services/oauth/github_scoped.py", "_account_files"): Site(
+        OWN, "Path.glob",
+        "an account's narrowed token files under SESSIONS_DIR/{provider}-tokens/_app"),
+    ("services/oauth/github_scoped.py", "_sweep_one"): Site(
+        OWN, "Path.unlink",
+        "a dead narrowed token file under SESSIONS_DIR/{provider}-tokens/_app"),
     ("services/oauth/oauth_account_store.py", "_read_oauth_token"): Site(
         OWN, "Path.read_text",
         "a token file under SESSIONS_DIR/{provider}-tokens"),
@@ -1295,13 +1394,29 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("storage/catalog_schema.py", "read_plain"): Site(
         OWN, "Path.open",
         "the catalog check's default reader, used by the release gate on the repository's catalog. The server passes template_sig.read_file"),
+    ("storage/files/disk_floor.py", "_mount_root"): Site(
+        OWN, "open", "/proc/self/mountinfo, the kernel's list of the process's mounts"),
+    ("storage/files/recover_bin_store.py", "_at_floor"): Site(
+        OWN, "Path.mkdir", "the agent's folder of the recover bin under RECOVER_BIN_DIR"),
+    ("storage/files/recover_bin_store.py", "_capture"): Site(
+        OWN, "Path.unlink", "the capture's own staged copy in the recover bin, once it is taken or not kept"),
+    ("storage/files/recover_bin_store.py", "_copy_in"): Site(
+        OWN, "os.open", "a new staged copy in the recover bin under RECOVER_BIN_DIR, made with no link followed"),
+    ("storage/files/recover_bin_store.py", "_hash_of"): Site(
+        OWN, "os.open", "a copy staged in the recover bin under RECOVER_BIN_DIR, opened with no link followed"),
     ("storage/files/recover_bin_store.py", "capture"): Site(
-        OWN, "Path.mkdir Path.unlink Path.write_bytes",
-        "the recover bin under RECOVER_BIN_DIR"),
+        OWN, "Path.unlink", "a copy staged in the recover bin and handed in, gone when the capture returns"),
+    ("storage/files/recover_bin_store.py", "_give_way"): Site(
+        OWN, "Path.unlink", "an older entry of the recover bin under RECOVER_BIN_DIR"),
+    ("storage/files/recover_bin_store.py", "_write_entry"): Site(
+        OWN, "Path.mkdir Path.unlink Path.write_bytes os.replace",
+        "the recover bin under RECOVER_BIN_DIR: a staged copy there takes its entry's name"),
     ("storage/files/recover_bin_store.py", "delete"): Site(OWN, "Path.unlink", "the recover bin under RECOVER_BIN_DIR"),
     ("storage/files/recover_bin_store.py", "delete_expired"): Site(
         OWN, "Path.rmdir Path.unlink",
         "the recover bin under RECOVER_BIN_DIR"),
+    ("storage/files/recover_bin_store.py", "open_bytes"): Site(
+        OWN, "os.open", "an entry of the recover bin under RECOVER_BIN_DIR, opened with no link followed to restore it"),
     ("storage/files/recover_bin_store.py", "prune_orphan_blobs"): Site(
         OWN, "Path.iterdir Path.rmdir Path.unlink os.listdir",
         "the recover bin under RECOVER_BIN_DIR"),
@@ -1311,6 +1426,8 @@ PROXY_SITES: dict[tuple[str, str], Site] = {
     ("storage/files/recover_bin_store.py", "remove_agent_files"): Site(
         OWN, "shutil.rmtree",
         "the recover bin under RECOVER_BIN_DIR"),
+    ("storage/files/recover_bin_store.py", "staging_path"): Site(
+        OWN, "Path.mkdir", "the agent's folder of the recover bin under RECOVER_BIN_DIR"),
     ("storage/identity/db_users.py", "usernames_on_disk"): Site(
         AGENTS, "os.scandir os.scandir",
         "new: names only, of AGENTS_DIR and each agent's users folder, no file opened"),
@@ -1337,6 +1454,9 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("__main__.py", "_install_crash_diagnostics"): Site(
         OWN, "Path.read_text Path.replace open",
         "its satellite-fault.log under otodock_dir"),
+    ("__main__.py", "_own_launchd_output"): Site(
+        OWN, "os.open os.replace",
+        "satellite.err and its one older copy in the program's own OtoDock folder, on a Mac"),
     ("__main__.py", "_main"): Site(
         AGENTS, "Path.mkdir Path.mkdir Path.mkdir Path.mkdir",
         "new: makes the configured agents and tools roots themselves, sessions write only below"),
@@ -1364,6 +1484,9 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("config.py", "force_rmtree"): Site(
         AGENTS, "shutil.rmtree",
         "new: the shared removal itself, each caller is a listed site with its own judgement"),
+    ("config.py", "hold_install_lock"): Site(
+        OWN, "Path.mkdir os.open",
+        "the install's lock file in the program's own OtoDock folder, never the agents tree"),
     ("config.py", "write_command_wrappers"): Site(
         PERSON, "Path.mkdir Path.unlink os.scandir os.unlink shutil.rmtree",
         "B27: command wrappers in .claude or .codex, a _compute start returns before them"),
@@ -1371,9 +1494,10 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
         PERSON, "os.open os.replace os.unlink os.unlink os.unlink shutil.rmtree",
         "B27: hook and settings files of paired starts, a _compute start writes none"),
     ("host/auth_paths.py", "unpack_tarball"): Site(
-        OWN, "Archive.extractall Archive.extractall",
+        OWN, "Archive.extractall Archive.extractall Path.iterdir",
         "the update's staging folder and a tool's .new folder, each made empty by its caller under "
-        "otodock_dir or mcps_dir; every member checked before anything is written"),
+        "otodock_dir or mcps_dir (the update's checked empty here); every member checked before anything "
+        "is written"),
     ("host/host_probe.py", "_detect_user_dirs"): Site(
         OWN, "Path.read_text",
         "user-dirs.dirs in its own account's home, read for its capabilities"),
@@ -1402,9 +1526,6 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("sessions/codex_files.py", "chmod_private"): Site(
         PERSON, "Path.chmod",
         "B27: .codex config of a paired Codex start, a compute start returns before it"),
-    ("sessions/codex_files.py", "write_or_drop_auth_json"): Site(
-        PERSON, "Path.unlink Path.write_text",
-        "B27: auth.json of a paired Codex start, a compute start returns before it"),
     ("sessions/codex_files.py", "write_or_drop_model_catalog"): Site(
         PERSON, "Path.unlink Path.write_text",
         "B27: models.json of a paired Codex start, a compute start returns before it"),
@@ -1461,9 +1582,9 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
         NOT_A_PATH, "Path.walk",
         "the memory guard's own walk of its cgroups, a method of the same name"),
     ("sessions/memory_guard.py", "_stat"): Site(OWN, "open", "/proc/{pid}/stat"),
-    ("sessions/sandbox_host.py", "_resolv_conf"): Site(
-        OWN, "Path.mkdir Path.read_text Path.write_text",
-        "its generated resolver file in its compute state folder under otodock_dir"),
+    ("sessions/sandbox_host.py", "_held_file"): Site(
+        OWN, "Path.mkdir Path.read_bytes os.chmod os.replace os.unlink shutil.rmtree tempfile.mkstemp",
+        "the sandbox's held files (the empty file, Codex's rule, the resolver file) in its compute state folder, by its real path, written whole under a mkstemp name and renamed into place"),
     ("sessions/sandbox_host.py", "_write_private"): Site(
         OWN, "os.open",
         "a build's trust file in its compute state folder, opened no-follow"),
@@ -1492,8 +1613,8 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
         AGENTS, "Path.mkdir",
         "B6: makes the agent folder of this copy itself, every folder and file below through the safe_fs twin"),
     ("sessions/session_files.py", "purge_agent_tree_credentials"): Site(
-        AGENTS, "Path.glob shutil.rmtree",
-        "B6: at the start, before any session, only a folder reached with no link from the agents folder is removed, rmtree follows no link inside"),
+        AGENTS, "Path.glob",
+        "B6: the start's sweep lists names by a glob, every removal through rmtree_beneath, which refuses a link on the way and inside"),
     ("sessions/session_files.py", "purge_agent_tree_mcp_configs"): Site(
         AGENTS, "Path.glob",
         "B6: the start's sweep lists names by a glob, every removal through unlink_beneath, which refuses a link on the way"),
@@ -1506,30 +1627,30 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("sessions/session_homes.py", "_stores"): Site(
         AGENTS, "Path.iterdir Path.iterdir",
         "new: lists agent and users folder names, folders no session writes, links skipped"),
+    ("sessions/session_homes.py", "write_or_drop_sign_in"): Site(
+        PERSON, "Path.unlink",
+        "B27: a paired start's earlier sign-in in its engine folder, a compute start returns before it"),
     ("sessions/session_homes.py", "write_sign_in_beneath"): Site(
         AGENTS, "Path.mkdir",
         "B25: makes the agents root only, the sign-in goes through the safe_fs twin"),
     ("sessions/session_manager.py", "SessionManager._agent_dir_for"): Site(
         AGENTS, "Path.mkdir",
         "new: makes agents/{slug} by a checked slug on its own copy, no session writes that root"),
-    ("sessions/session_manager.py", "SessionManager._file_pull"): Site(
+    ("sessions/file_channel.py", "FileChannelMixin._file_pull"): Site(
         PERSON, "open",
         "B24 and B27: agent paths open via safe_fs, the raw open is a host path, never on compute"),
     ("sessions/session_manager.py", "SessionManager.cleanup_orphans"): Site(
         AGENTS, "Path.glob Path.iterdir Path.read_text Path.unlink",
         "new: old pid files in agents/.satellite-pids, no session writes there, and its tools"),
-    ("sessions/session_manager.py", "SessionManager.compute_agent_fingerprints"): Site(
+    ("sessions/file_channel.py", "FileChannelMixin.compute_agent_fingerprints"): Site(
         PERSON, "Path.iterdir",
         "lists the agent folders, the heartbeat skips it when _compute"),
-    ("sessions/session_manager.py", "SessionManager.file_push"): Site(
-        AGENTS, "Path.mkdir",
-        "B24: the push goes through the safe_fs twin, this makes agents/{slug} by a checked slug"),
-    ("sessions/session_manager.py", "SessionManager.sync_mcps"): Site(
+    ("sessions/mcp_sync.py", "McpSyncMixin.sync_mcps"): Site(
         OWN, "Path.mkdir Path.mkdir Path.unlink Path.unlink Path.unlink Path.write_text atomic_replace force_rmtree force_rmtree force_rmtree shutil.move shutil.move shutil.rmtree shutil.rmtree",
         "its installed tools folder: extract through auth_paths.unpack_tarball, swap, removal by a checked name"),
-    ("sessions/session_manager.py", "_apply_satellite_host_push"): Site(
-        PERSON, "Path.mkdir Path.mkdir Path.unlink Path.unlink Path.write_bytes open open os.replace os.replace",
-        "B27: host paths, the platform sends them to paired machines only, never to compute"),
+    ("transport/pushed_files.py", "Place.make_parent"): Site(
+        PERSON, "os.makedirs",
+        "B27: a host path's folder, judged by the host policy; the platform sends host paths to paired machines only"),
     ("sessions/session_move.py", "discard"): Site(
         AGENTS, "Path.iterdir",
         "B9: asks only whether the staging parent is empty after _real_dir, the removals go through rmtree_beneath and rmdir_beneath"),
@@ -1597,15 +1718,9 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("transport/compute_link.py", "note_refused_sign_in"): Site(
         OWN, "Path.mkdir Path.write_text os.replace",
         "its compute-refused mark under otodock_dir"),
-    ("transport/file_sync.py", "_hash_file"): Site(
-        AGENTS, "os.open",
-        "G1: a hash only, of a file this satellite just wrote or a pull's partial, non-blocking and regular checked, the scan reads through _open_listed"),
     ("transport/file_sync.py", "_open_listed"): Site(
         AGENTS, "os.open",
         "G1: on POSIX open_regular_for_read beneath the walk's hold, os.open by name only on Windows, a paired computer"),
-    ("transport/file_sync.py", "_walk_sync_tree"): Site(
-        AGENTS, "os.walk",
-        "G1: lists names, each folder it visits checked beneath the walk's hold, every read goes through _open_listed"),
     ("transport/file_sync.py", "prune_empty_parents"): Site(
         AGENTS, "Path.rmdir",
         "new: nothing in the satellite calls it, and an rmdir removes only an empty folder"),
@@ -1615,9 +1730,36 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
     ("transport/lifecycle_update.py", "_self_uninstall_and_exit"): Site(
         OWN, "Path.unlink shutil.rmtree shutil.rmtree shutil.rmtree",
         "its whole state folder and its own systemd unit, a compute machine refuses it"),
-    ("transport/lifecycle_update.py", "_self_update_and_restart"): Site(
-        OWN, "Path.mkdir Path.read_text Path.read_text Path.unlink Path.unlink Path.unlink Path.write_text Path.write_text os.replace os.replace os.replace shutil.copytree shutil.move shutil.rmtree shutil.rmtree shutil.rmtree shutil.rmtree shutil.rmtree shutil.rmtree",
+    ("transport/lifecycle_update.py", "_apply_steps"): Site(
+        OWN, "Path.mkdir shutil.copytree shutil.rmtree shutil.rmtree shutil.rmtree shutil.rmtree",
         "B26: its update staging and install under otodock_dir, hash checked, unpacked by auth_paths.unpack_tarball"),
+    ("transport/lifecycle_update.py", "_apply_steps.same"): Site(
+        OWN, "Path.read_text Path.read_text",
+        "the installed and the staged package lists, under otodock_dir"),
+    ("transport/lifecycle_update.py", "_self_update_and_restart"): Site(
+        OWN, "Path.unlink Path.write_text Path.write_text shutil.rmtree",
+        "the boot guard's marker and the stage mark under otodock_dir, and its staging folder after a failed swap"),
+    ("transport/lifecycle_update.py", "_swap_new_tree"): Site(
+        OWN, "os.replace os.replace os.replace os.replace os.replace",
+        "the program's own tree, its staged tree and its kept environment under otodock_dir, renamed in place"),
+    ("transport/sync_mounts.py", "_Tree.begin"): Site(
+        AGENTS, "os.listdir",
+        "new: the names of the agent folder itself, never a file opened"),
+    ("transport/sync_mounts.py", "_read_note"): Site(
+        OWN, "Path.read_text",
+        "an agent's mounts note or its kept copy under otodock_dir/sync-mounts, written by this program alone"),
+    ("transport/sync_mounts.py", "_write_whole"): Site(
+        OWN, "os.open",
+        "the folder of the agents' mounts notes, opened to fsync it after a note's rename"),
+    ("transport/sync_mounts.py", "_Tree.save"): Site(
+        OWN, "Path.mkdir",
+        "the folder of the agents' mounts notes, otodock_dir/sync-mounts"),
+    ("transport/sync_mounts.py", "_mountinfo"): Site(
+        OWN, "open",
+        "/proc/self/mountinfo, the program's own view of its mounts"),
+    ("transport/sync_mounts.py", "_names"): Site(
+        AGENTS, "os.listdir",
+        "new: the names of the mount point the agents folder stands on, never a file opened"),
     ("transport/ws_client.py", "_sweep_satellite_screenshots"): Site(
         PERSON, "Path.glob Path.glob Path.iterdir Path.unlink",
         "B27: workspace .screenshots trimmed, the heartbeat skips it when _compute"),
@@ -1626,7 +1768,7 @@ SATELLITE_SITES: dict[tuple[str, str], Site] = {
 #: The roots of ``test_safe_fs_roots.py`` that the test cannot name, by file
 #: and function, each root as written and as often as it is handed.
 PROXY_ROOTS: dict[tuple[str, str], Site] = {
-    ("api/agents/files.py", "_build_tree"): Site(
+    ("api/agents/file_tree.py", "_build_tree"): Site(
         AGENTS, "base",
         "new: the agent's folder as the config names it, opened by its real place as agent_root gives it"),
     ("api/media/media.py", "open_media_row"): Site(
@@ -1647,9 +1789,6 @@ PROXY_ROOTS: dict[tuple[str, str], Site] = {
     ("core/remote/file_sync.py", "compute_manifest"): Site(
         AGENTS, "agent_dir",
         "new: an agent's folder from the config, opened by its real place as agent_root gives it"),
-    ("core/remote/file_sync.py", "prepare_outgoing_files"): Site(
-        AGENTS, "agent_dir.parent",
-        "new: only tests call it, with an agent's folder from the config, whose parent is the agents folder"),
     ("core/remote/remote_file_cache.py", "_cached_regular"): Site(
         AGENTS, "_host_cache_root().parent",
         "new: the agents folder, the parent of its host cache folder"),
@@ -1659,14 +1798,14 @@ PROXY_ROOTS: dict[tuple[str, str], Site] = {
     ("core/remote/remote_file_cache.py", "_read_old_host_meta"): Site(
         AGENTS, "_host_cache_root().parent",
         "new: the agents folder, the parent of its host cache folder"),
+    ("core/remote/remote_file_flow.py", "_holds_its_record"): Site(
+        AGENTS, "remote_file_cache._host_cache_root().parent",
+        "new: the agents folder, the parent of its host cache folder"),
     ("core/remote/remote_file_flow.py", "_remove_host_cache"): Site(
         AGENTS, "root",
         "new: the agents folder for the host cache, the sessions folder for its records"),
-    ("core/remote/remote_workspace_apply.py", "_platform_bytes"): Site(
-        AGENTS, "agent.parent",
-        "new: the agents folder, the parent of an agent's folder from the config"),
-    ("core/remote/satellite_file_transfer.py", "SatelliteFileTransferMixin._capture_pre_overwrite._read"): Site(
-        AGENTS, "agent.parent",
+    ("core/remote/sync/landing.py", "_remove_file"): Site(
+        AGENTS, "agent_dir.parent",
         "new: the agents folder, the parent of an agent's folder from the config"),
     ("core/remote/satellite_file_transfer.py", "SatelliteFileTransferMixin._workspace_path_checked._check"): Site(
         AGENTS, "agent.parent",
@@ -1680,6 +1819,9 @@ PROXY_ROOTS: dict[tuple[str, str], Site] = {
     ("core/sandbox/sandbox.py", "SandboxBuilder._ready_mask_point"): Site(
         AGENTS, "root root root root",
         "new: the agent's real folder, as _agent_root_real gives it, handed in by _shared_text_masks"),
+    ("core/sandbox/sandbox.py", "SandboxBuilder._ready_neutral_file"): Site(
+        AGENTS, "root root root root",
+        "new: the agent's real folder, as _agent_root_real gives it, handed in by _store_masks"),
     ("core/sandbox/sandbox.py", "_mkdirs_held"): Site(
         AGENTS, "root_real",
         "new: the agent's real folder, as agent_root gives it"),
@@ -1695,7 +1837,7 @@ PROXY_ROOTS: dict[tuple[str, str], Site] = {
     ("services/apps/app_blueprints.py", "import_folder._write"): Site(
         AGENTS, "src_root",
         "new: the agent's one root, or a temporary folder of its own with an unpacked bundle or template"),
-    ("services/apps/app_deploy.py", "require_entry_page"): Site(
+    ("services/apps/app_json.py", "require_entry_page"): Site(
         AGENTS, "root",
         "new: the agent's one root, or a temporary folder of its own with an unpacked bundle or template"),
     ("services/apps/releases.py", "_kind_in_tree"): Site(
@@ -1713,15 +1855,22 @@ PROXY_ROOTS: dict[tuple[str, str], Site] = {
     ("services/apps/releases.py", "read_tree_file"): Site(
         AGENTS, "root",
         "new: as tree_root picks, the agent's one root or a temporary folder of its own with a bundle or template"),
-    ("services/community/community_agent_updater.py", "_Run.kept"): Site(
-        COPY, "*releases.tree_root(new_tree)",
-        "a template app's folder in the server's own temporary unpack of the catalog"),
+    ("services/community/catalog_trust.py", "files_sha256"): Site(
+        COPY, "folder folder",
+        "an entry's folder an extract just wrote into a private mkdtemp folder: no other process holds it"),
+    ("services/community/community_agents_catalog.py", "_move_entries"): Site(
+        COPY, "root root root root root",
+        "the folder that holds a local template's named entries: the private mkdtemp snapshot of the template, "
+        "which no other process holds; the entries' folder below it is reached with no link followed"),
     ("services/community/community_icons.py", "installed_icon"): Site(
         OWN, "manifest.mcp_dir",
         "an installed tool's own folder in the tool folders, made by the installer"),
     ("services/community/template_app_seeder.py", "write_seed_source"): Site(
         COPY, "src_root",
         "a template app's folder in the server's own temporary unpack or copy of the template"),
+    ("services/community/catalog_apps.py", "_copy_plain"): Site(
+        COPY, "src_root",
+        "the private mkdtemp copy matched_copy made of the stored copy, unpacked beside the copy for a merge"),
     ("services/delegation/result_files.py", "attach"): Site(
         AGENTS, "src_fd",
         "new: a held handle on the worker agent's folder, opened beneath the agents folder"),
@@ -1774,7 +1923,7 @@ SATELLITE_ROOTS: dict[tuple[str, str], Site] = {
     ("sessions/session_files.py", "wipe_agent_files"): Site(
         AGENTS, "agent_dir",
         "new: the agent's folder kept at the write, the config's agents folder and a checked name"),
-    ("sessions/session_manager.py", "SessionManager._file_pull.opener"): Site(
+    ("sessions/file_channel.py", "FileChannelMixin._file_pull.opener"): Site(
         AGENTS, "_root",
         "new: the config's agents folder, bound as the opener's default"),
     ("sessions/session_move.py", "commit"): Site(
@@ -1810,7 +1959,40 @@ SATELLITE_ROOTS: dict[tuple[str, str], Site] = {
     ("transport/file_sync.py", "_open_listed"): Site(
         AGENTS, "root",
         "new: the walk's held handle on the agent's folder"),
-    ("transport/file_sync.py", "apply_file_push"): Site(
-        AGENTS, "Path(agent_dir).parent",
-        "new: the config's agents folder, the parent of an agent's folder named by a checked name"),
+    ("transport/file_sync.py", "_prune_empty_parents_beneath"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle on the agent's folder (pushed_files, under the root's shape lock)"),
+    ("transport/pushed_files.py", "Place.held"): Site(
+        AGENTS, "self.base self.base",
+        "new: the config's agents folder, the slug below it reached strictly; or a host path's parent by its realpath, judged by the host policy, paired machines only"),
+    ("transport/pushed_files.py", "Pushes._beside_host_name"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "Pushes._chunk"): Site(
+        AGENTS, "root root root root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "Pushes._delete"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "Pushes._drop"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "Pushes._mkdir"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "Pushes._whole"): Site(
+        AGENTS, "root root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "_look"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "_other_spelling"): Site(
+        AGENTS, "root",
+        "new: the writer's held handle (Place.held): an agent's folder reached strictly beneath the agents folder, or a judged host path's parent"),
+    ("transport/pushed_files.py", "sweep_staging"): Site(
+        AGENTS, "os.path.abspath(agents_dir) root",
+        "new: the config's agents folder, and the walk's hold on each agent folder in it (file_sync._held)"),
+    ("transport/sync_mounts.py", "_write_whole"): Site(
+        OWN, "str(folder)",
+        "the folder of the agents' mounts notes, otodock_dir/sync-mounts, which this program alone writes"),
 }

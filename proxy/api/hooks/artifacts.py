@@ -87,7 +87,7 @@ async def hook_images(req: HookImagesRequest, authorization: str | None = Header
 class HookImageGeneratingRequest(BaseModel):
     session_id: str
     prompt_preview: str = ""
-    model: str = "nano-banana"
+    model: str = "nano-banana-3"
 
 
 @router.post("/v1/hooks/image-generating")
@@ -140,7 +140,7 @@ async def hook_url(req: HookUrlRequest, authorization: str | None = Header(None)
 
 class HookFileRequest(BaseModel):
     session_id: str
-    path: str
+    path: paths.PathText
     filename: str = ""
     description: str = ""
 
@@ -224,7 +224,7 @@ async def hook_file(req: HookFileRequest, authorization: str | None = Header(Non
 
 class HookMediaRequest(BaseModel):
     session_id: str
-    source: str
+    source: paths.PathText
     media_kind: str  # "video" | "audio"
     caption: str = ""
     title: str = ""
@@ -350,7 +350,7 @@ class HookUiRequest(BaseModel):
     html: str
     title: str = ""
     height: int | None = None  # fixed pixel height hint; None = auto-size
-    save_path: str = ""  # sandbox-virtual; MCP sends its scope-correct default
+    save_path: paths.PathText = ""  # sandbox-virtual; MCP sends its scope-correct default
     display: bool = True  # False = save the file only, no chat block/token
 
 
@@ -372,12 +372,25 @@ def _as_page(target: Path) -> Path:
     return target if target.suffix.lower() == ".html" else target.with_suffix(".html")
 
 
+def _asked_place(raw: str, ctx) -> str:
+    """The place ``raw`` names, in the session's own form. On a paired
+    computer the tool holds the computer's form of it (the judge's answer):
+    one in the agent's tree is mapped back, and one outside it is no place a
+    page is saved at: ""."""
+    from services import path_policy_v2 as policy
+    if not ctx.placement.needs_path_translation:
+        return raw
+    place = policy.normalize_path(raw)
+    virtual = policy._satellite_host_to_virtual(place, policy.context_from_security(ctx))
+    return virtual if virtual or policy.classify_path(place) == "satellite_host" else raw
+
+
 def _save_page(session_id: str, ctx, agent_dir: Path, scope_root: Path,
                raw: str, title: str, html: str) -> str:
     """Write the page and answer its rel beneath ``AGENTS_DIR``. Blocking:
-    one file-commit worker. The asked place is judged where it lands
-    (``paths._judge``): the session's own agent, a role that may write
-    there, an ``.html`` page. Anything else goes to the caller's own
+    one file-commit worker. The asked place (``_asked_place``) is judged
+    where it lands (``paths._judge``, which refuses a ``.git`` part): the session's own agent, a role
+    that may write there, an ``.html`` page. Anything else goes to the caller's own
     ``generated-ui/`` as written, the platform's choice as it always was (no
     role check: an editor on a Shared-only agent who asks for a place the
     role may not write gets the page in the shared one). The bytes go through ``safe_fs`` beneath the agent's real
@@ -390,9 +403,10 @@ def _save_page(session_id: str, ctx, agent_dir: Path, scope_root: Path,
         raise PermissionError(paths._WRITES_NO_FILES)
     rel = None
     try:
-        asked = _as_page(Path(paths._sandbox_to_host(raw, ctx, agent_dir))
-                         if raw.startswith("/") else scope_root / raw)
-        answer, _why = paths._judge(session_id, ctx, asked, writing=True)
+        place = _asked_place(raw, ctx)
+        asked = _as_page(Path(paths._sandbox_to_host(place, ctx, agent_dir))
+                         if place.startswith("/") else scope_root / place)
+        answer, _why = paths._judge(session_id, ctx, asked, writing=True) if place else (None, "")
         if answer is not None:
             judged = safe_fs.rel_under(answer, config.AGENTS_DIR)
             if judged.startswith(ctx.agent + "/") and judged.lower().endswith(".html"):

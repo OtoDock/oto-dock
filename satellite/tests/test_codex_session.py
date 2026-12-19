@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from satellite import config
+from satellite.sessions.codex_audio import audio_paths_only
 from satellite.sessions.codex_session import CodexSession, _write_codex_hooks
 
 
@@ -112,6 +113,27 @@ class TestWriteCodexHooks:
 
 
 class TestCodexSessionStart:
+    @pytest.mark.asyncio
+    async def test_the_daemon_takes_the_builders_environment(self, tmp_agent_dir, codex_config, sat_config,
+                                                             monkeypatch):
+        """Every Codex spawn sets the builder's variables
+        (``codex_start_settings.spawn_env``), the one place a variable of
+        every Codex session goes."""
+        from satellite._vendored import codex_start_settings
+        monkeypatch.setattr(codex_start_settings, "spawn_env", lambda: {"OTO_CODEX_PROBE": "1"})
+        session = CodexSession("sess-env", tmp_agent_dir, codex_config, sat_config)
+        seen: dict = {}
+
+        async def _connect(env):
+            seen.update(env)
+            session._client = _thread_client()
+        with patch.object(session, "_connect_with_retry", new=AsyncMock(side_effect=_connect)), \
+                patch.object(session, "_warm_mcps", new=AsyncMock()), \
+                patch.object(session, "_run_forwarder", new=AsyncMock()):
+            await session.start()
+            await session.close()
+        assert seen.get("OTO_CODEX_PROBE") == "1"
+
     @pytest.mark.asyncio
     async def test_creates_config_files(self, tmp_agent_dir, codex_config, sat_config):
         session = CodexSession("sess-1", tmp_agent_dir, codex_config, sat_config)
@@ -1156,7 +1178,7 @@ def test_pty_config_toml_puts_codex_worktrees_beside_the_codex_dir():
 # (``local_model_provider``) — twin of the proxy's provider block
 # ---------------------------------------------------------------------------
 
-_LOCAL = {"base_url": "http://192.168.1.8:8080/v1", "env_key": "OTO_LOCAL_API_KEY"}
+_LOCAL = {"base_url": "http://192.168.1.30:8080/v1", "env_key": "OTO_LOCAL_API_KEY"}
 
 
 _CATALOG = '{"models": [{"slug": "qwen3.6-35b-a3b", "supports_search_tool": true}]}\n'
@@ -1233,7 +1255,7 @@ def test_pty_config_toml_local_provider_block(tmp_path):
     assert cfg["model_provider"] == "oto_local"
     assert text.index('model_provider = "oto_local"') < text.index("[memories]")
     prov = cfg["model_providers"]["oto_local"]
-    assert prov["base_url"] == "http://192.168.1.8:8080/v1"
+    assert prov["base_url"] == "http://192.168.1.30:8080/v1"
     assert prov["wire_api"] == "responses"
     assert prov["env_key"] == "OTO_LOCAL_API_KEY"
     # Header keys unchanged; the MCP section survives after the provider table.
@@ -1302,7 +1324,7 @@ class TestCodexSessionLocalProvider:
         assert cfg["tools"]["update_plan"]["enabled"] is True
         assert text.index("[tools]") < text.index("[mcp_servers")
         prov = cfg["model_providers"]["oto_local"]
-        assert prov["base_url"] == "http://192.168.1.8:8080/v1"
+        assert prov["base_url"] == "http://192.168.1.30:8080/v1"
         assert prov["wire_api"] == "responses"
         assert prov["env_key"] == "OTO_LOCAL_API_KEY"
         assert "task-mcp" in cfg["mcp_servers"]
@@ -1417,7 +1439,7 @@ class TestCodexSessionLocalProvider:
         codex_dir.mkdir(parents=True)
         (codex_dir / "config.toml").write_text(
             'model_provider = "oto_local"\n\n[model_providers.oto_local]\n'
-            'base_url = "http://192.168.1.8:8080/v1"\nenv_key = "OTO_LOCAL_API_KEY"\n'
+            'base_url = "http://192.168.1.30:8080/v1"\nenv_key = "OTO_LOCAL_API_KEY"\n'
         )
         from satellite.tests._toml import toml_loads
         path = await self._start(
@@ -1434,7 +1456,7 @@ class TestCodexSessionLocalProvider:
             "project_doc_max_bytes": 300000,
             "tools": {"update_plan": {"enabled": True}},
             "memories": {"use_memories": False, "generate_memories": False},
-            "features": {"plugins": False},
+            "features": {"plugins": False, "apps": False, "omit_skill_descriptions": False},
         }
 
     @pytest.mark.asyncio
@@ -1455,19 +1477,10 @@ class TestCodexSessionLocalProvider:
         assert not (codex_dir / "auth.json").exists()
 
 
-def test_write_or_drop_auth_json(tmp_path):
-    from satellite.sessions.codex_files import write_or_drop_auth_json
-    write_or_drop_auth_json(tmp_path, {"auth_mode": "chatgpt", "tokens": {}})
-    assert json.loads((tmp_path / "auth.json").read_text())["auth_mode"] == "chatgpt"
-    if sys.platform != "win32":
-        assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
-    write_or_drop_auth_json(tmp_path, None)
-    assert not (tmp_path / "auth.json").exists()
-    write_or_drop_auth_json(tmp_path, {})  # empty payload value == absent; idempotent
-    assert not (tmp_path / "auth.json").exists()
-    # An OpenAI key's file (2.0) is written as given, as a login's is.
+def test_an_openai_key_rides_the_same_sign_in_file(tmp_path):
+    from satellite.sessions import session_homes
     key_file = {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-stand-in"}
-    write_or_drop_auth_json(tmp_path, key_file)
+    session_homes.write_or_drop_sign_in(tmp_path, "auth.json", key_file, indent=2)
     assert json.loads((tmp_path / "auth.json").read_text()) == key_file
     if sys.platform != "win32":
         assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
@@ -1531,7 +1544,8 @@ class TestHooksFloor:
             tmp_agent_dir, sat_config, self._config(codex_hooks_floor=True),
         )
         cfg = toml_loads(text)
-        assert cfg["features"] == {"plugins": False, "hooks": True}
+        assert cfg["features"] == {"plugins": False, "apps": False, "omit_skill_descriptions": False,
+                                   "hooks": True}
         assert text.count("[features]") == 1
         start = next(p for m, p in calls if m == "thread/start")
         assert start["config"] == {"bypass_hook_trust": True}
@@ -1550,7 +1564,9 @@ class TestHooksFloor:
         text, calls, env = await self._start(tmp_agent_dir, sat_config, self._config(
             codex_attended_floor=True, permission_mode="dontAsk",
             sandbox_mode="danger-full-access"))
-        assert toml_loads(text)["features"] == {"plugins": False, "hooks": True}
+        assert toml_loads(text)["features"] == {
+            "plugins": False, "apps": False, "omit_skill_descriptions": False, "hooks": True,
+        }
         start = next(p for m, p in calls if m == "thread/start")
         assert start["config"] == {"bypass_hook_trust": True}
         assert start["approvalPolicy"] == "never" and start["approvalsReviewer"] == "user"
@@ -1612,7 +1628,7 @@ class TestHooksFloor:
         from satellite.tests._toml import toml_loads
         text, calls, env = await self._start(tmp_agent_dir, sat_config, self._config())
         cfg = toml_loads(text)
-        assert cfg["features"] == {"plugins": False}
+        assert cfg["features"] == {"plugins": False, "apps": False, "omit_skill_descriptions": False}
         assert "hooks" not in cfg["features"]
         start = next(p for m, p in calls if m == "thread/start")
         assert "config" not in start
@@ -1648,7 +1664,8 @@ class TestHooksFloor:
         cfg = toml_loads(text)
         assert text.count("[features]") == 1
         assert cfg["features"] == {
-            "plugins": False, "default_mode_request_user_input": True, "hooks": True,
+            "plugins": False, "apps": False, "omit_skill_descriptions": False,
+            "default_mode_request_user_input": True, "hooks": True,
         }
         assert "task-mcp" in cfg["mcp_servers"]
         # Root keys still first, the provider table still closes the file.
@@ -1671,23 +1688,20 @@ def test_features_table_shapes():
     from satellite.sessions.codex_files import features_table
     mcp = '[mcp_servers.task-mcp]\ncommand = "python3"'
     prepended = "[features]\ndefault_mode_request_user_input = true\n# note\n\n" + mcp
+    # The builder's own keys, which lead every table.
+    lead = "[features]\nplugins = false\napps = false\nomit_skill_descriptions = false"
 
-    assert features_table(False, "") == ("[features]\nplugins = false", "")
-    assert features_table(True, mcp) == ("[features]\nplugins = false\nhooks = true", mcp)
-    assert features_table(False, prepended) == (
-        "[features]\nplugins = false\ndefault_mode_request_user_input = true", mcp,
-    )
+    assert features_table(False, "") == (lead, "")
+    assert features_table(True, mcp) == (lead + "\nhooks = true", mcp)
+    assert features_table(False, prepended) == (lead + "\ndefault_mode_request_user_input = true", mcp)
     assert features_table(True, prepended) == (
-        "[features]\nplugins = false\ndefault_mode_request_user_input = true\nhooks = true",
-        mcp,
+        lead + "\ndefault_mode_request_user_input = true\nhooks = true", mcp,
     )
     # A prepended block that is the whole TOML leaves no MCP sections.
-    assert features_table(True, "[features]\nhooks = true") == (
-        "[features]\nplugins = false\nhooks = true", "",
-    )
+    assert features_table(True, "[features]\nhooks = true") == (lead + "\nhooks = true", "")
     # A key the proxy already set is not repeated.
     block, _ = features_table(True, "[features]\nplugins = false\nhooks = true\n\n" + mcp)
-    assert block == "[features]\nplugins = false\nhooks = true"
+    assert block == lead + "\nhooks = true"
 
 
 class TestRetriedErrorKeepsTheTurn:
@@ -1775,6 +1789,250 @@ class TestSubAgentThreadNeverEndsTheMainTurn:
             ("error", "t-sub", False), ("turn/completed", "t-sub", False),
             ("item/completed", "t-main", False), ("turn/completed", "t-main", False)]
         assert session._main_turn_done.is_set()
+
+
+class TestRecordingsTheModelHears:
+    """``sounds`` (the platform's paths) become one ``localAudio`` item each,
+    after the text: translated on a paired computer, as sent on a compute
+    machine, and only for a regular file inside the session's workspace.
+    Each kept item adds the agent's "You hear" line, by the path the text
+    shows, at the end of the text; a dropped one adds none."""
+
+    _FILES = "/users/alice/workspace/uploads/files"
+
+    @staticmethod
+    def _heard(*paths) -> str:
+        return "\n\n" + "\n".join(f"You hear {p} with this message." for p in paths)
+
+    @staticmethod
+    def _recording(agent_dir: Path, rel: str) -> Path:
+        path = agent_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"RIFF" + b"\0" * 64)
+        return path
+
+    @staticmethod
+    async def _turn_input(session, prompt: str = "hello", **kw) -> list:
+        sent: list = []
+
+        async def fake_request(method, params=None):
+            sent.append((method, params))
+            session._main_turn_done.set()
+            return {"turn": {"id": "u1"}}
+
+        session.thread_id = "t1"
+        session._client = AsyncMock()
+        session._client.request = fake_request
+        await asyncio.wait_for(session.run_turn(prompt, **kw), 5)
+        (method, params), = sent
+        assert method == "turn/start"
+        return params["input"]
+
+    @pytest.mark.asyncio
+    async def test_the_items_follow_the_text_in_their_order_translated(
+            self, tmp_agent_dir, codex_config, sat_config):
+        b = self._recording(tmp_agent_dir, "users/alice/workspace/uploads/files/b.wav")
+        a = self._recording(tmp_agent_dir, "users/alice/workspace/uploads/files/a.m4a")
+        session = CodexSession("sess-snd", tmp_agent_dir, codex_config, sat_config)
+        session._username = "alice"
+        prompt = f"Listen.\n- {self._FILES}/b.wav\n- {self._FILES}/a.m4a"
+        items = await self._turn_input(session, prompt,
+                                       sounds=[f"{self._FILES}/b.wav", f"{self._FILES}/a.m4a"])
+        here = f"{tmp_agent_dir}{self._FILES}"
+        assert items[0]["type"] == "text" and f"{here}/b.wav" in items[0]["text"]
+        assert items[1:] == [{"type": "localAudio", "path": str(b.resolve())},
+                             {"type": "localAudio", "path": str(a.resolve())}]
+        assert items[0]["text"].endswith(f"/files/a.m4a{self._heard(f'{here}/b.wav', f'{here}/a.m4a')}")
+
+    @pytest.mark.asyncio
+    async def test_the_line_names_the_path_the_text_shows_and_the_item_the_real_one(
+            self, tmp_path, codex_config, sat_config):
+        """The agent's folder behind a link: the line names the link's path,
+        as the text's path line does, and the item the file's real path."""
+        note = self._recording(tmp_path / "disk", "users/alice/workspace/uploads/files/a.m4a")
+        (tmp_path / "test-agent").symlink_to(tmp_path / "disk", target_is_directory=True)
+        session = CodexSession("sess-snd6", tmp_path / "test-agent", codex_config, sat_config)
+        items = await self._turn_input(session, f"- {self._FILES}/a.m4a", sounds=[f"{self._FILES}/a.m4a"])
+        shown = f"{tmp_path}/test-agent{self._FILES}/a.m4a"
+        assert items[0]["text"] == f"- {shown}{self._heard(shown)}"
+        assert items[1:] == [{"type": "localAudio", "path": str(note.resolve())}]
+
+    @pytest.mark.asyncio
+    async def test_a_compute_session_hands_the_path_as_sent(self, tmp_agent_dir, codex_config, sat_config):
+        self._recording(tmp_agent_dir, "users/alice/workspace/uploads/files/a.m4a")
+        session = CodexSession("sess-snd2", tmp_agent_dir, codex_config, sat_config)
+        session._compute = True
+        items = await self._turn_input(session, sounds=[f"{self._FILES}/a.m4a", f"{self._FILES}/gone.m4a"])
+        assert items[1:] == [{"type": "localAudio", "path": f"{self._FILES}/a.m4a"}]
+        assert items[0]["text"] == "hello" + self._heard(f"{self._FILES}/a.m4a")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("compute", [False, True])
+    async def test_a_path_outside_the_sessions_folder_or_a_missing_file_gives_no_item(
+            self, tmp_agent_dir, tmp_path, codex_config, sat_config, compute):
+        """Another person's folder, the person's own above the workspace (the
+        session's ``.codex``, plainly, by its virtual root and by a link in the
+        workspace), a ``..`` out of the folder, a link inside it that points
+        out, a path that is not the platform's, a folder and a missing file:
+        none becomes an item or adds a "You hear" line, and with none kept
+        the text stays as it was."""
+        kept = self._recording(tmp_agent_dir, "users/alice/workspace/uploads/files/kept.wav")
+        signin = self._recording(tmp_agent_dir, "users/alice/.codex/auth.wav")
+        self._recording(tmp_agent_dir, "users/alice/context/n.wav")
+        (kept.parent / "in.wav").symlink_to(signin)
+        self._recording(tmp_agent_dir, "users/bob/workspace/uploads/files/bob.wav")
+        self._recording(tmp_agent_dir, "workspace/uploads/files/shared.wav")
+        outside = tmp_path / "outside.wav"
+        outside.write_bytes(b"RIFF")
+        (kept.parent / "link.wav").symlink_to(outside)
+        session = CodexSession("sess-snd3", tmp_agent_dir, codex_config, sat_config)
+        session._compute = compute
+        session._username = "alice"
+        refused = [
+            "/users/alice/.codex/auth.wav", "/.codex/auth.wav", "/users/alice/context/n.wav",
+            f"{self._FILES}/in.wav", "/users/bob/workspace/uploads/files/bob.wav",
+            "/users/alice/../bob/workspace/uploads/files/bob.wav", "/workspace/uploads/files/shared.wav",
+            f"{self._FILES}/link.wav", str(outside), f"{self._FILES}", f"{self._FILES}/missing.m4a",
+        ]
+        items = await self._turn_input(session, "hello", sounds=[*refused, f"{self._FILES}/kept.wav"])
+        kept_path = f"{self._FILES}/kept.wav" if compute else str(kept.resolve())
+        assert items[0] == {"type": "text", "text": "hello" + self._heard(kept_path), "text_elements": []}
+        assert items[1:] == [{"type": "localAudio", "path": kept_path}]
+        assert await self._turn_input(session, "hello", sounds=refused) == [
+            {"type": "text", "text": "hello", "text_elements": []}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("compute", [False, True])
+    async def test_an_agent_scoped_session_hears_the_shared_workspace(
+            self, tmp_agent_dir, codex_config, sat_config, compute):
+        shared = self._recording(tmp_agent_dir, "workspace/uploads/files/n.mp3")
+        self._recording(tmp_agent_dir, "users/alice/workspace/uploads/files/a.m4a")
+        for rel in ("knowledge/n.mp3", "workspace/.codex/auth.wav", "workspace/.claude/n.wav"):
+            self._recording(tmp_agent_dir, rel)
+        session = CodexSession("sess-snd4", tmp_agent_dir, {
+            **codex_config, "cwd_relative": "workspace", "codex_dir_relative": "workspace/.codex"}, sat_config)
+        session._compute = compute
+        sent = "/workspace/uploads/files/n.mp3"
+        items = await self._turn_input(session, sounds=[sent, f"{self._FILES}/a.m4a", "/knowledge/n.mp3", "/.codex/auth.wav",
+                                                        "/workspace/.codex/auth.wav", "/.claude/n.wav"])
+        path = sent if compute else str(shared.resolve())
+        assert items[1:] == [{"type": "localAudio", "path": path}]
+        assert items[0]["text"] == "hello" + self._heard(path)
+
+    @pytest.mark.asyncio
+    async def test_a_turn_without_sounds_is_the_text_alone(self, tmp_agent_dir, codex_config, sat_config):
+        session = CodexSession("sess-snd5", tmp_agent_dir, codex_config, sat_config)
+        assert await self._turn_input(session) == [{"type": "text", "text": "hello", "text_elements": []}]
+        assert await self._turn_input(session, sounds=[]) == [
+            {"type": "text", "text": "hello", "text_elements": []}]
+
+
+class TestTheForwarderKeepsARecordingsPathOnly:
+    """Codex echoes the person's input back (a ``userMessage`` item whose
+    content is the turn's input, and the turn's items). The platform's link
+    refuses a frame over 16 MiB and closes the machine's connection with
+    every chat on it: what the forwarder sends keeps an audio entry's type
+    and path alone."""
+
+    _DATA_URL = "data:audio/wav;base64," + "A" * (20 * 1024 * 1024)
+    _PATH = "/users/alice/workspace/uploads/files/note.m4a"
+
+    def _user_message(self) -> dict:
+        return {"type": "userMessage", "id": "um1", "content": [
+            {"type": "text", "text": "What does this say?", "text_elements": []},
+            {"type": "audio", "url": self._DATA_URL},
+            {"type": "localAudio", "path": self._PATH, "data": "QUJD" * 4096},
+        ]}
+
+    @pytest.mark.asyncio
+    async def test_a_user_message_with_a_20_mib_data_url_leaves_under_64_kib(
+            self, tmp_agent_dir, codex_config, sat_config):
+        session = CodexSession("sess-au", tmp_agent_dir, codex_config, sat_config)
+        session.thread_id = "T"
+        frames: list[str] = []
+
+        async def forward(event):
+            frames.append(json.dumps(event))
+
+        session._forward_event = forward
+        session._client = _Notifications()
+        item = self._user_message()
+        q = session._client.notif_queue
+        q.put_nowait(("item/started", {"threadId": "T", "turnId": "u1", "item": item}))
+        q.put_nowait(("item/completed", {"threadId": "T", "turnId": "u1", "item": item}))
+        q.put_nowait(("turn/completed", {"threadId": "T", "turn": {
+            "id": "u1", "status": "completed",
+            "items": [item, {"type": "agentMessage", "id": "m1", "text": "A greeting."}]}}))
+        q.put_nowait(("__daemon_exit__", {}))
+        await asyncio.wait_for(session._run_forwarder(), timeout=10)
+        assert len(frames) == 4
+        assert all(len(frame) < 64 * 1024 for frame in frames)
+        kept = [{"type": "text", "text": "What does this say?", "text_elements": []},
+                {"type": "audio"}, {"type": "localAudio", "path": self._PATH}]
+        started, completed, turn = (json.loads(f)["params"] for f in frames[:3])
+        assert started["item"]["content"] == kept
+        assert completed["item"]["content"] == kept
+        assert turn["turn"]["items"][0]["content"] == kept
+        assert turn["turn"]["items"][1] == {"type": "agentMessage", "id": "m1", "text": "A greeting."}
+        # The daemon's own event is not changed in place.
+        assert item["content"][1]["url"] == self._DATA_URL
+
+    @pytest.mark.asyncio
+    async def test_an_event_with_no_audio_leaves_as_it_came(self, tmp_agent_dir, codex_config, sat_config):
+        session = CodexSession("sess-au2", tmp_agent_dir, codex_config, sat_config)
+        session.thread_id = "T"
+        received: list = []
+
+        async def forward(event):
+            received.append(event)
+
+        session._forward_event = forward
+        session._client = _Notifications()
+        params = {"threadId": "T", "turn": {"id": "u1", "status": "completed", "items": [
+            {"type": "userMessage", "id": "um1", "content": [
+                {"type": "text", "text": "hi", "text_elements": []},
+                {"type": "localImage", "path": "/users/alice/workspace/uploads/photos/p.png"}]},
+            {"type": "commandExecution", "id": "c1", "aggregatedOutput": "x" * 4096}]}}
+        snapshot = json.loads(json.dumps(params))
+        session._client.notif_queue.put_nowait(("turn/completed", params))
+        session._client.notif_queue.put_nowait(("__daemon_exit__", {}))
+        await asyncio.wait_for(session._run_forwarder(), timeout=5)
+        assert received[0]["params"] is params
+        assert params == snapshot
+
+    def test_every_audio_entry_keeps_its_type_and_path_alone(self):
+        event = {"method": "rawResponseItem/completed", "params": {"item": {
+            "type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "hi"},
+                {"type": "input_audio", "audio_url": self._DATA_URL[:4096]},
+                {"type": "input_audio", "file_id": "file-1"}]}},
+            "tool": [{"type": "inputAudio", "audioUrl": "data:audio/wav;base64,QUJD"}],
+            "fileOnly": {"type": "audio", "fileId": "file-2"},
+            "odd": {"type": "localAudio", "path": ["not", "a", "path"]}}
+        out = audio_paths_only(event)
+        assert out["params"]["item"]["content"] == [
+            {"type": "input_text", "text": "hi"}, {"type": "input_audio"}, {"type": "input_audio"}]
+        assert out["tool"] == [{"type": "inputAudio"}]
+        assert out["fileOnly"] == {"type": "audio"}
+        assert out["odd"] == {"type": "localAudio"}
+        assert out["method"] == "rawResponseItem/completed"
+        assert event["params"]["item"]["content"][1]["audio_url"].startswith("data:")
+        assert audio_paths_only({"type": "localAudio", "path": "/p", "data": "QUJD"}) == {
+            "type": "localAudio", "path": "/p"}
+
+    def test_a_deep_event_meets_no_recursion_limit(self):
+        plain: list = []
+        deep = plain
+        for _ in range(sys.getrecursionlimit() * 3):
+            deep.append([])
+            deep = deep[0]
+        assert audio_paths_only(plain) is plain
+        deep.append({"type": "audio", "url": "data:audio/wav;base64,QUJD"})
+        out = audio_paths_only(plain)
+        node = out
+        while node and isinstance(node[0], list):
+            node = node[0]
+        assert node == [{"type": "audio"}]
 
 
 class _PipedDaemon:
@@ -2201,266 +2459,41 @@ def test_the_codex_start_hooks_carry_the_text_and_the_starts_data(tmp_path):
     assert "SessionStart" not in json.loads((tmp_path / "hooks.json").read_text())["hooks"]
 
 
-# ---------------------------------------------------------------------------
-# a Codex session in a home of its own
-# ---------------------------------------------------------------------------
-
-_HOME_SPEC = {"links": ["sessions", "skills", "prompts", "thread-writer-locks", "rules", "archived_sessions"],
-              "own_files": ["auth.json", "config.toml", "hooks.json", "models.json"],
-              "seed": {"installation_id": []}}
-_SID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
-_LEFTOVERS = ("config.toml", "hooks.json", "auth.json", "models.json")
-
-
-def _store_with_leftovers(agent_dir):
-    store = agent_dir / "users" / "alice" / ".codex"
-    store.mkdir(parents=True)
-    for name in _LEFTOVERS:
-        (store / name).write_text("left by an earlier version")
-    return store
-
-
-class TestCodexSessionHome:
-    """A paired computer runs a Codex session from its home when the start asks:
-    its settings, hooks, model catalog, text and sign-in there, the hook
-    scripts and the rollouts the store's, the databases in the store."""
-
-    @pytest.mark.asyncio
-    async def test_the_app_server_runs_from_its_home(self, tmp_agent_dir, codex_config, sat_config):
-        store = _store_with_leftovers(tmp_agent_dir)
-        cfg = {**codex_config, "session_home": _HOME_SPEC, "codex_session_text": True,
-               "hook_scripts": {"permission_gate.py": "print(1)\n"},
-               "auth_json": {"auth_mode": "chatgpt", "tokens": {"access_token": "at"}},
-               "local_model_provider": {"base_url": "http://127.0.0.1:11434/v1",
-                                        "catalog_json": '{"models": []}'}}
-        session = CodexSession(_SID, tmp_agent_dir, cfg, sat_config)
-        seen: dict = {}
-
-        async def _connect(env):
-            seen.update(env)
-            session._client = _thread_client()
-        home = store / "own" / _SID
-        with patch.object(session, "_connect_with_retry", new=AsyncMock(side_effect=_connect)), \
-                patch.object(session, "_warm_mcps", new=AsyncMock()), \
-                patch.object(session, "_run_forwarder", new=AsyncMock()):
-            await session.start()
-            assert session._engine_dir == home and session._codex_dir == store
-            assert seen["CODEX_HOME"] == str(home) and seen["CODEX_SQLITE_HOME"] == str(store)
-            assert seen["OTO_HOOKS_DIR"] == str(store)
-            for name in (*_LEFTOVERS, f"{_SID}.session.json"):
-                assert (home / name).is_file(), name
-                assert not (store / name).exists(), name
-            assert (store / "permission_gate.py").is_file()
-            assert str(store / "permission_gate.py") in (home / "hooks.json").read_text()
-            assert str(home / "models.json") in (home / "config.toml").read_text()
-            assert json.loads((home / "auth.json").read_text())["tokens"]["access_token"] == "at"
-            for link in _HOME_SPEC["links"]:
-                assert (home / link).is_symlink(), link
-            await session.close()
-        assert not home.exists()
-
-    @pytest.mark.asyncio
-    async def test_a_close_whose_first_step_raises_still_removes_the_home(self, tmp_agent_dir, codex_config,
-                                                                           sat_config):
-        """Whatever a close's earlier step raises, the home with the sign-in
-        goes: nothing else removes it while the satellite runs."""
-        store = _store_with_leftovers(tmp_agent_dir)
-        cfg = {**codex_config, "session_home": _HOME_SPEC, "codex_session_text": True,
-               "auth_json": {"auth_mode": "chatgpt", "tokens": {"access_token": "at"}}}
-        session = CodexSession(_SID, tmp_agent_dir, cfg, sat_config)
-
-        async def _connect(env):
-            session._client = _thread_client()
-        home = store / "own" / _SID
-        with patch.object(session, "_connect_with_retry", new=AsyncMock(side_effect=_connect)), \
-                patch.object(session, "_warm_mcps", new=AsyncMock()), \
-                patch.object(session, "_run_forwarder", new=AsyncMock()):
-            await session.start()
-            assert (home / "auth.json").is_file()
-            with patch.object(session, "_stop_forwarder", new=AsyncMock(side_effect=RuntimeError("stuck"))), \
-                    pytest.raises(RuntimeError):
-                await session.close()
-        assert not home.exists()
-
-    @pytest.mark.asyncio
-    async def test_a_terminals_close_that_raises_still_removes_the_home(self, tmp_agent_dir, codex_config,
-                                                                         sat_config, monkeypatch):
-        from satellite.sessions import ssh_agent
-        from satellite.terminal.codex_pty_session import CodexPtySession
-        store = _store_with_leftovers(tmp_agent_dir)
-        cfg = {**codex_config, "session_home": _HOME_SPEC, "codex_session_text": True,
-               "auth_json": {"auth_mode": "chatgpt", "tokens": {"access_token": "at"}}}
-        session = CodexPtySession(_SID, tmp_agent_dir, cfg, sat_config, ws=None)
-
-        async def _spawn(cmd, env, cwd):
-            return None
-
-        async def _files():
-            return {}
-        with patch.object(session, "_wire_and_spawn", new=_spawn), \
-                patch.object(session, "_session_agent_env", new=_files):
-            await session.start()
-        home = store / "own" / _SID
-        assert (home / "auth.json").is_file()
-
-        def _stuck(_sid):
-            raise RuntimeError("stuck")
-        monkeypatch.setattr(ssh_agent, "stop", _stuck)
-        with pytest.raises(RuntimeError):
-            await session.close()
-        assert not home.exists()
-
-    @pytest.mark.asyncio
-    async def test_a_session_with_no_home_keeps_the_store(self, tmp_agent_dir, codex_config, sat_config):
-        """A start that asks no home (an older platform) runs from the store as before."""
-        store = _store_with_leftovers(tmp_agent_dir)
-        session = CodexSession(_SID, tmp_agent_dir, {**codex_config, "codex_session_text": True}, sat_config)
-        seen: dict = {}
-
-        async def _connect(env):
-            seen.update(env)
-            session._client = _thread_client()
-        with patch.object(session, "_connect_with_retry", new=AsyncMock(side_effect=_connect)), \
-                patch.object(session, "_warm_mcps", new=AsyncMock()), \
-                patch.object(session, "_run_forwarder", new=AsyncMock()):
-            await session.start()
-            await session.close()
-        assert seen["CODEX_HOME"] == str(store) and "CODEX_SQLITE_HOME" not in seen
-        assert session._engine_dir == store
-        assert (store / "config.toml").read_text() != "left by an earlier version"
-        assert not (store / "own").exists()
-
-    @pytest.mark.asyncio
-    async def test_the_terminal_runs_from_its_home(self, tmp_agent_dir, codex_config, sat_config):
-        from satellite.terminal.codex_pty_session import CodexPtySession
-        store = _store_with_leftovers(tmp_agent_dir)
-        cfg = {**codex_config, "session_home": _HOME_SPEC, "codex_session_text": True,
-               "auth_json": {"auth_mode": "chatgpt", "tokens": {"access_token": "at"}}}
-        session = CodexPtySession(_SID, tmp_agent_dir, cfg, sat_config, ws=None)
-        seen: dict = {}
-
-        async def _spawn(cmd, env, cwd):
-            seen["cmd"], seen["env"] = cmd, env
-
-        async def _files():
-            return {}
-        with patch.object(session, "_wire_and_spawn", new=_spawn), \
-                patch.object(session, "_session_agent_env", new=_files):
-            await session.start()
-        home = store / "own" / _SID
-        assert session._engine_dir == home
-        assert seen["env"]["CODEX_HOME"] == str(home) and seen["env"]["CODEX_SQLITE_HOME"] == str(store)
-        assert seen["env"]["OTO_HOOKS_DIR"] == str(store)
-        assert seen["cmd"][seen["cmd"].index("-p") + 1] == _SID
-        for name in ("config.toml", "hooks.json", "auth.json", f"{_SID}.config.toml"):
-            assert (home / name).is_file(), name
-            assert not (store / name).exists(), name
-        # The worktrees stay beside the store, never in a home.
-        assert str(store.parent / ".codex-worktrees") in (home / "config.toml").read_text()
-        await session.close()
-        assert not home.exists()
-
-
-class _HomeStop(Exception):
-    """Ends a compute start right after it read the session's files."""
-
-
 @pytest.mark.asyncio
-async def test_a_compute_session_reads_its_text_in_its_home(tmp_agent_dir, codex_config, sat_config):
-    from satellite._vendored import session_text
-    from satellite.sessions import codex_session as cs
-    rel = "users/alice/.codex"
-    home = tmp_agent_dir / rel / "own" / _SID
-    home.mkdir(parents=True)
-    session_text.write_session_files(home, _SID, text="INSTR-H", config={"h": 1}, writer=config.write_if_changed)
-    cfg = {**codex_config, "codex_dir_relative": rel, "codex_session_text": True, "session_home": _HOME_SPEC}
-    session = CodexSession(_SID, tmp_agent_dir, cfg, sat_config)
-    with patch.object(cs.sandbox_host, "ready_own_copy", new=AsyncMock(return_value=False)), \
-            patch.object(cs.sandbox_host, "spawn_env", side_effect=_HomeStop), \
-            pytest.raises(_HomeStop):
-        await session._start_compute()
-    assert session._developer_instructions == "INSTR-H" and session._session_config == {"h": 1}
-    assert session._engine_dir == home
+@pytest.mark.parametrize("signal", ("thread/compacted", "item/completed"), ids=("thread-compacted", "item"))
+async def test_a_compaction_completes_on_either_signal(tmp_agent_dir, sat_config, signal):
+    """A compaction's end: the contextCompaction item, or the older
+    ``thread/compacted`` notification alone; the turn's end then returns the
+    size the usage update named."""
+    config = {"cwd_relative": "users/alice", "codex_dir_relative": "users/alice/.codex",
+              "env": {}, "thread_id": "thread-c"}
+    session = CodexSession("sess-compact", tmp_agent_dir, config, sat_config)
+    params = {"item": {"type": "contextCompaction"}} if signal == "item/completed" else {}
 
-
-@pytest.mark.asyncio
-async def test_a_compute_terminal_finds_its_profile_in_its_home(tmp_agent_dir, codex_config, sat_config):
-    from satellite._vendored import session_text
-    from satellite.terminal.codex_pty_session import CodexPtySession
-    rel = "users/alice/.codex"
-    home = tmp_agent_dir / rel / "own" / _SID
-    home.mkdir(parents=True)
-    session_text.write_session_files(home, _SID, text="INSTR-H", config={}, profile="",
-                                     writer=config.write_if_changed)
-    cfg = {**codex_config, "codex_dir_relative": rel, "codex_session_text": True, "session_home": _HOME_SPEC}
-    session = CodexPtySession(_SID, tmp_agent_dir, cfg, sat_config, ws=None)
-    with patch("satellite.sessions.sandbox_host.ready_own_copy", new=AsyncMock(return_value=False)), \
-            patch.object(session, "_apply_resume_guard", side_effect=_HomeStop), \
-            pytest.raises(_HomeStop):
-        await session._start_compute()
-    assert session._engine_dir == home
-
-
-# ---------------------------------------------------------------------------
-# the store's databases: no start deletes what another session reads
-# ---------------------------------------------------------------------------
-
-_DATABASES = ("state_5.sqlite", "state_5.sqlite-wal", "logs_2.sqlite", "goals_1.sqlite")
-
-
-def _store_with_databases(agent_dir):
-    store = agent_dir / "users" / "alice" / ".codex"
-    store.mkdir(parents=True, exist_ok=True)
-    for name in _DATABASES:
-        (store / name).write_bytes(b"another session's")
-    return store
-
-
-@pytest.mark.asyncio
-async def test_a_terminals_start_leaves_the_stores_databases(tmp_agent_dir, codex_config, sat_config):
-    """Codex 0.169 opens the databases another version wrote and rebuilds a
-    damaged one itself; the store's are every session's (CODEX_SQLITE_HOME)."""
-    from satellite.terminal.codex_pty_session import CodexPtySession
-    store = _store_with_databases(tmp_agent_dir)
-    session = CodexPtySession(_SID, tmp_agent_dir, {**codex_config, "session_home": _HOME_SPEC}, sat_config, ws=None)
-
-    async def _spawn(cmd, env, cwd):
-        return None
-
-    async def _files():
+    async def fake_request(method, params_=None, timeout=None):
+        sniffer = session._sniffers[-1]
+        for note in (("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 1234}}}),
+                     (signal, params), ("turn/completed", {})):
+            sniffer.put_nowait(note)
         return {}
-    with patch.object(session, "_wire_and_spawn", new=_spawn), \
-            patch.object(session, "_session_agent_env", new=_files):
-        await session.start()
-    for name in _DATABASES:
-        assert (store / name).read_bytes() == b"another session's", name
+
+    session._client = AsyncMock()
+    session._client.is_alive = True
+    session._client.request = fake_request
+    assert await asyncio.wait_for(session.compact(), 10) == {"post_tokens": 1234}
 
 
 @pytest.mark.asyncio
-async def test_a_retried_app_server_start_leaves_the_stores_databases(tmp_agent_dir, codex_config, sat_config):
-    from satellite.sessions import codex_session as cs
-    store = _store_with_databases(tmp_agent_dir)
-    session = CodexSession(_SID, tmp_agent_dir, codex_config, sat_config)
-    session._codex_dir = store
-    session._cwd = tmp_agent_dir
-    tries: list[int] = []
+async def test_a_compaction_turn_with_no_signal_is_no_compaction(tmp_agent_dir, sat_config):
+    config = {"cwd_relative": "users/alice", "codex_dir_relative": "users/alice/.codex",
+              "env": {}, "thread_id": "thread-c"}
+    session = CodexSession("sess-compact2", tmp_agent_dir, config, sat_config)
 
-    class _Client:
-        def __init__(self, **_k):
-            self.proc = None
+    async def fake_request(method, params_=None, timeout=None):
+        session._sniffers[-1].put_nowait(("turn/completed", {}))
+        return {}
 
-        def set_server_request_handler(self, _h):
-            return None
-
-        async def start(self, _params):
-            tries.append(1)
-            if len(tries) == 1:
-                raise cs.AppServerError("the first start failed")
-
-        async def close(self):
-            return None
-    with patch.object(cs, "AppServerClient", _Client):
-        await session._connect_with_retry({})
-    assert len(tries) == 2
-    for name in _DATABASES:
-        assert (store / name).read_bytes() == b"another session's", name
+    session._client = AsyncMock()
+    session._client.is_alive = True
+    session._client.request = fake_request
+    assert await asyncio.wait_for(session.compact(), 10) is None

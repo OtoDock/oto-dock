@@ -1,0 +1,80 @@
+{
+ "no inject callback": false,
+ "pump answers False": {
+  "answers": [
+   false,
+   false,
+   false,
+   false
+  ],
+  "calls": [
+   [
+    "push",
+    "char-chat",
+    {
+     "type": "x"
+    }
+   ],
+   [
+    "queue",
+    "char-chat",
+    "hello",
+    false
+   ],
+   [
+    "queue",
+    "char-chat",
+    "note",
+    true
+   ],
+   [
+    "inject",
+    "char-chat",
+    {
+     "type": "y"
+    }
+   ]
+  ]
+ },
+ "pump answers True": {
+  "answers": [
+   true,
+   true,
+   true,
+   true
+  ],
+  "calls": [
+   [
+    "push",
+    "char-chat",
+    {
+     "type": "x"
+    }
+   ],
+   [
+    "queue",
+    "char-chat",
+    "hello",
+    false
+   ],
+   [
+    "queue",
+    "char-chat",
+    "note",
+    true
+   ],
+   [
+    "inject",
+    "char-chat",
+    {
+     "type": "y"
+    }
+   ]
+  ]
+ },
+ "unset": [
+  false,
+  false,
+  false
+ ]
+}

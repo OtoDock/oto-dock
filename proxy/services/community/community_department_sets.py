@@ -16,14 +16,18 @@ lives in ``department_set_installer``.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from services.checks import words
 from services.community import template_app_seeder, template_sig
 from storage import catalog_schema
 from storage.agents import db_departments
+
+logger = logging.getLogger("otodock.community-agents-catalog")
 
 REGISTRY_KEY = "departments"
 MANIFEST = "department.json"
@@ -242,10 +246,16 @@ def consent_preview(entry: dict[str, Any]) -> tuple[list[dict], list[dict]]:
     """A template entry's apps and checks the way the install dialog shows
     them (the approval card's row shape, the signature the consent
     carries, each check's words).
-    An older registry entry carries none."""
+    An older registry entry carries none. An app whose documents do not give
+    its signature is left out: nobody consents to words the app does not
+    hold, and it lands waiting on its card."""
     apps = []
     for a in entry.get("apps") or []:
         if not isinstance(a, dict) or not isinstance(a.get("app_json"), dict):
+            continue
+        if not template_sig.registry_item_holds(a):
+            logger.warning("Catalog entry %s: the app %s does not match its signature", entry.get("slug"),
+                           a.get("slug"))
             continue
         visibility = str(a.get("visibility") or "agent")
         bp = a.get("blueprint_json") if isinstance(a.get("blueprint_json"), dict) else None
@@ -257,6 +267,7 @@ def consent_preview(entry: dict[str, Any]) -> tuple[list[dict], list[dict]]:
             "slug": row["slug"], "title": row["title"] or row["slug"], "visibility": visibility,
             "sig": str(a.get("sig") or ""), "owner_approval": bool(a.get("owner_approval")),
             "adds_server": has_server,
+            "guide": str(a.get("guide") or "").strip(),
             "description": str(a.get("description") or ""),
             "picture_url": str(a.get("picture_url") or ""),
             "row": row,
@@ -271,9 +282,23 @@ def consent_preview(entry: dict[str, Any]) -> tuple[list[dict], list[dict]]:
         "name": str(c.get("name") or ""), "description": str(c.get("description") or ""),
         "mandatory": bool(c.get("mandatory")), "applies": list(c.get("applies") or []),
         "script": str(c.get("script") or ""), "sig": str(c.get("sig") or ""),
-        "words": template_app_seeder.check_words(c),
+        "words": words.check_words(c),
     } for c in (entry.get("checks") or []) if isinstance(c, dict) and c.get("name")]
     return apps, checks
+
+
+def mark_follows(apps: list[dict], dset: DepartmentSet) -> list[dict]:
+    """The set dialog's apps, each binding whose agent is a member template
+    marked as read inside the department (``bindings_follow``, the field of
+    a ``GET /v1/apps`` row): the install records every member's place, so
+    such a binding reaches the member the department holds for that
+    template, whatever slug the install gives it (``binding_target``)."""
+    templates = set(dset.templates)
+    for a in apps:
+        row = a["row"]
+        row["bindings_follow"] = [str(b.get("name") or "") for b in row.get("bindings") or []
+                                  if str(b.get("agent") or "") in templates]
+    return apps
 
 
 def consent_of(entry: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:

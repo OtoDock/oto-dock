@@ -223,3 +223,71 @@ def test_a_chart_renders_in_a_worker_and_the_loop_stays_free(_capture_push, monk
     elapsed = __import__("time").monotonic() - began
     assert out.startswith("line chart created") and _capture_push["bytes"].startswith(b"\x89PNG")
     assert len(ticks) >= elapsed / 0.01 * 0.5, (len(ticks), elapsed)
+
+
+# ───────────────────── a series never vanishes into the background ─────────
+
+
+def test_every_default_colour_reads_on_every_style():
+    import charts
+    from colors import contrast_ratio, parse_color
+
+    for name, style in charts.STYLES.items():
+        background = parse_color(style["figure.facecolor"]).hex
+        for color in charts.DEFAULT_COLORS:
+            assert contrast_ratio(color[1:], background) >= charts.MIN_CONTRAST, (name, color)
+
+
+def test_a_series_coloured_like_the_background_is_drawn_in_a_default_colour(_capture_push):
+    out = _run({"chart_type": "bar", "style": "dark", "categories": ["a", "b"],
+                "series": [{"name": "Costs", "values": [1, 2], "color": "#111827"},
+                           {"name": "Rent", "values": [2, 3], "color": "#F59E0B"}]})
+    assert not out.startswith("Error"), out
+    assert "The colour of 'Costs' was too close to the background, so it is drawn in #4F46E5." in out
+    assert "Rent" not in out
+
+
+def test_the_replacement_skips_a_colour_another_series_uses():
+    import charts
+
+    args, changed = charts._visible_colors({"chart_type": "line", "series": [
+        {"name": "A", "values": [1], "color": "white"},
+        {"name": "B", "values": [1], "color": "#4F46E5"},
+        {"name": "C", "values": [1], "color": "#FAFAFA"}]}, "modern")
+    assert changed == [("A", "#F59E0B"), ("C", "#10B981")]
+    assert [s["color"] for s in args["series"]] == ["#F59E0B", "#4F46E5", "#10B981"]
+
+
+def test_a_pie_slice_coloured_like_the_background_is_named_by_its_category():
+    import charts
+
+    args, changed = charts._visible_colors({"chart_type": "pie", "categories": ["North", "South"],
+                                            "series": [{"values": [1, 2]}], "colors": ["#ffffff", "navy"]},
+                                           "minimal")
+    assert changed == [("North", "#4F46E5")] and args["colors"] == ["#4F46E5", "navy"]
+
+
+def test_a_pie_with_fewer_colours_than_slices_still_has_its_colours_checked():
+    """The slices past the colours given take the default ones; a given
+    colour the background hides is still replaced."""
+    import charts
+
+    args, changed = charts._visible_colors({"chart_type": "pie", "categories": ["North", "South", "East"],
+                                            "series": [{"values": [1, 2, 3]}], "colors": ["#ffffff"]},
+                                           "minimal")
+    assert changed == [("North", "#4F46E5")]
+    assert args["colors"][0] == "#4F46E5" and len(args["colors"]) == 3 and "#ffffff" not in args["colors"]
+
+def test_a_chart_with_readable_or_unread_colours_is_left_as_it_is():
+    import charts
+
+    given = {"chart_type": "bar", "series": [{"name": "A", "values": [1], "color": "tab:blue"},
+                                             {"name": "B", "values": [1], "color": "#123456"}]}
+    assert charts._visible_colors(given, "modern") == (given, [])
+
+
+def test_several_changes_are_named_in_one_sentence():
+    import charts
+
+    assert charts._color_note([("A", "#1"), ("B", "#2"), ("C", "#3")]) == (
+        " The colours of 'A', 'B' and 'C' were too close to the background, so they are drawn in #1, #2 and #3.")

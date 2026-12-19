@@ -1,4 +1,4 @@
-"""The verdict card in the chat (CHECKS.md "Rendering"): the evaluator
+"""The verdict card in the chat: the evaluator
 injects a CHECK_VERDICT event into the chat's live pump, which forwards the
 frame, keeps it in the live state for a reconnect, and persists it as an
 event row in order with the turn's blocks — the history reload renders the

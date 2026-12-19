@@ -1,32 +1,25 @@
 /**
- * useDashboardWs — the single dashboard WebSocket connection plus its frame
- * dispatch. Kept whole on purpose: the connect / reconnect / ping / idle
- * lifecycle and the large onmessage switch share a web of refs (callbacksRef
- * reads the latest state, streamingRef, reconnect timers) that only behaves
- * correctly as one closure. The frame TYPES + callback shape are split out
- * into useDashboardWs.types.
+ * useDashboardWs: the single dashboard WebSocket connection, its connect,
+ * reconnect, ping and idle lifecycle and its senders. Each frame goes to the
+ * handlers of `dashboardWs/` (the turn's stream, the chat around it, the
+ * platform's own frames) over one context the hook builds per frame from its
+ * refs, so they read the hook's latest state. The frame
+ * types and the callbacks' shape are in useDashboardWs.types.
  */
 import { useRef, useState, useCallback, useEffect, useMemo, useLayoutEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { ActiveChat, ChatList } from '../api/chats'
+import { fetchActiveChats } from '../api/chats'
 
-import { useChatStore, targetMismatchOf } from '@/store/chatStore'
-import { cardKey } from '@/api/cards'
-import { toQueuedMessage } from '@/store/types'
+import { useChatStore } from '@/store/chatStore'
 import { useInstallStore } from '@/store/installStore'
 import { useTransferStore } from '@/store/transferStore'
-import { useMachineUpdateStore } from '@/store/machineUpdateStore'
-import { emitFileUpdate } from '../lib/fileUpdates'
 import { CATALOG_RESYNC, emitAppLive, releaseCatalogSender, resendCatalogSubscriptions, setCatalogSender } from '../lib/appLive'
 import { releaseFocusSender, resendFocus, setFocusSender } from '../lib/focus'
-import { markChatRead, readMarkConfirmed, releaseReadSender, setReadSender } from '../lib/chat/readMarks'
-import { noteServerBuild } from '../lib/buildId'
-import { noteServerUpdating, noteServerVersion } from '../lib/session/serverInfo'
-import type { RefusedSend, WsCallbacks } from './useDashboardWs.types'
-import { isTaskChatId } from '../lib/session/kind'
+import { markChatRead, releaseReadSender, setReadSender } from '../lib/chat/readMarks'
+import type { WsCallbacks } from './useDashboardWs.types'
 import { CHAT_PHASE } from '../lib/status/chat'
-import { OUT, WIRE, isWireType, type WireFrame, type WireType } from '../api/wireEvents'
-import { frameIsForShownChat, isForShownChat } from '../lib/chat/shownChat'
+import { OUT, isWireType, type WireFrame, type WireType } from '../api/wireEvents'
+import { frameIsForShownChat } from '../lib/chat/shownChat'
 import { callNative } from '../lib/nativeBridge'
 import { sessionStillValid } from '../api/auth'
 import { debugWarn, logError } from '../lib/debug/log'
@@ -34,7 +27,12 @@ import { isRecord } from '../lib/json/guards'
 import { isNativePlatform } from '../audio/types'
 import { noteFold } from '../lib/nativeBridge'
 import { AUTO_REVIEW_MODE } from '../lib/engines/modes'
-import { chatTargetsKey, refreshMachinePlaces, type ChatTargets } from '../api/remoteMachines'
+import { refreshMachinePlaces } from '../api/remoteMachines'
+import { mintQueueId, wireImage, type WireImage } from './dashboardWs/sends'
+import type { FrameContext } from './dashboardWs/frameContext'
+import { streamFrames } from './dashboardWs/streamFrames'
+import { chatFrames } from './dashboardWs/chatFrames'
+import { platformFrames } from './dashboardWs/platformFrames'
 
 // The frames, their per-chat flag (a per-chat frame of another chat, or one
 // carrying words that name no chat, is dropped before dispatch by
@@ -47,16 +45,13 @@ import { chatTargetsKey, refreshMachinePlaces, type ChatTargets } from '../api/r
 const warnedFrameTypes = new Set<string>()
 
 /** The close code of a dashboard socket held by the forced password change
- *  or 2FA enrolment (proxy ``ws/dashboard.py`` ``WS_CLOSE_GATE``); the close
+ *  or 2FA enrolment (proxy ``ws/dashboard_socket_life.py`` ``WS_CLOSE_GATE``); the close
  *  reason names the gate. */
 export const WS_CLOSE_GATE = 4403
 // The server closes an open socket 4001 when its session no longer holds
-// (signed out, the password changed, the person removed); the tab asks
+// (signed out, signed out everywhere, the person removed); the tab asks
 // /auth/me before it reconnects into the same refusal.
 export const WS_CLOSE_SESSION = 4001
-// How long after a machine's frame the page reads its places again: one
-// read for the burst of machines a platform restart brings back.
-const PLACES_REFRESH_MS = 300
 
 function warnUnknownFrame(type: unknown): void {
   const key = String(type)
@@ -66,59 +61,22 @@ function warnUnknownFrame(type: unknown): void {
 }
 export function _resetUnknownFrameWarningsForTests(): void { warnedFrameTypes.clear() }
 
-/** A photo on the wire: a fresh one travels as its data URL, one the chat's
- * scope already holds (handed back from a cancelled queued message) travels
- * by its saved path and is used in place. */
-export type WireImage = { name: string; base64?: string; path?: string }
-const wireImage = (i: WireImage) =>
-  i.base64 ? { data: i.base64, name: i.name } : { path: i.path, name: i.name }
-
-/** A message's id in its chat's queue. `crypto.randomUUID` exists only in
- *  a secure context (a dashboard served over plain http on a LAN address
- *  has none), `getRandomValues` everywhere. */
-export function mintQueueId(): string {
-  const bytes = new Uint8Array(16)
-  crypto.getRandomValues(bytes)
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-}
-
-/** A queued message handed back to its author: into the composer of the
- *  chat this view shows (the page's callback), or into the stored draft
- *  and pending attachments of the chat it was typed into when the author
- *  is elsewhere. A photo comes back by its saved path, or, for a send
- *  refused before anything was saved, as the data it was sent with. */
-function returnToComposer(
-  chatId: string | null | undefined,
-  frame: { text?: string; images?: Array<{ name: string; path?: string; base64?: string }>;
-           files?: Array<{ path: string; name: string; folder?: boolean }>; chat_id?: string },
-  cb: WsCallbacks,
-): void {
-  if (!chatId || chatId === cb.viewedChatId) {
-    cb.onQueueEditReturn?.({ type: WIRE.QUEUE_REMOVED, queue_id: '', index: -1,
-                             text: frame.text, images: frame.images, files: frame.files,
-                             chat_id: frame.chat_id })
-    return
-  }
-  const st = useChatStore.getState()
-  if (frame.text) {
-    const draft = st.byChat[chatId]?.draftInput ?? ''
-    st.setDraftInput(chatId, draft ? `${draft}\n\n${frame.text}` : frame.text)
-  }
-  const images = (frame.images ?? []).filter((i) => i.path || i.base64)
-  if (images.length) {
-    st.addPendingImages(chatId, images.map((i, n) => ({
-      id: i.path ? `img-${i.path}` : `img-returned-${n}-${i.name}`,
-      path: i.path, base64: i.base64, name: i.name })))
-  }
-  if (frame.files?.length) {
-    st.addPendingFiles(chatId, frame.files.map((f) => ({
-      id: `file-${f.path}`, name: f.name, size: 0, uploadedPath: f.path,
-      ...(f.folder ? { folder: true } : {}) })))
-  }
-}
-
 // The idle clock: five minutes without input on the tab.
 const IDLE_MS = 5 * 60 * 1000
+
+// A socket's drop: close it and run its teardown at once. A dead socket's
+// close event can come minutes after its close() (or never), when a newer
+// socket already took its place.
+const socketDrops = new WeakMap<WebSocket, () => void>()
+
+function dropSocket(ws: WebSocket) {
+  const drop = socketDrops.get(ws)
+  if (drop) drop()
+  else ws.close()
+}
+
+// The sends remembered by their queue id, newest kept.
+const SENT_MEMORY = 16
 
 export function useDashboardWs(callbacks: WsCallbacks) {
   const wsRef = useRef<WebSocket | null>(null)
@@ -128,7 +86,7 @@ export function useDashboardWs(callbacks: WsCallbacks) {
   // Generic frame subscribers (frameType → set of handlers), used by features
   // that own their own state outside the WsCallbacks object — currently the
   // interactive terminal (pty_output/pty_exit/pty_permission). Dispatched after
-  // the main switch, so per-chat gating still applies. Keeps interactive logic
+  // the frame handlers, so per-chat gating still applies. Keeps interactive logic
   // out of the useChatStream monolith.
   const frameSubsRef = useRef<Map<string, Set<(msg: WireFrame) => void>>>(new Map())
   const [connected, setConnected] = useState(false)
@@ -177,13 +135,33 @@ export function useDashboardWs(callbacks: WsCallbacks) {
   // typed into. Small and bounded (the newest sends).
   const sentRef = useRef<Map<string, { chatId: string; text: string; images?: WireImage[];
                                         files?: Array<{ path: string; name: string; folder?: boolean }> }>>(new Map())
-  const SENT_MEMORY = 16
   const forgetSent = (chatId: string) => {
     for (const [id, sent] of sentRef.current) {
       if (!chatId || sent.chatId === chatId) sentRef.current.delete(id)
     }
   }
+  /** A send kept by its queue id until its turn or its refusal (a few at most). */
+  const rememberSent = useCallback((id: string, sent: { chatId: string; text: string; images?: WireImage[];
+                                                         files?: Array<{ path: string; name: string; folder?: boolean }> }) => {
+    const all = sentRef.current
+    all.set(id, sent)
+    while (all.size > SENT_MEMORY) {
+      const oldest = all.keys().next().value
+      if (oldest === undefined) break
+      all.delete(oldest)
+    }
+  }, [])
   const reconnectedRef = useRef(false)
+  // The viewed chat when a turn began there that this page neither drives
+  // nor saw (another device drove it, a phone call): no done reaches a
+  // socket that never attached, so its ready reloads the chat. A history
+  // read since then, or a done, clears it.
+  const unseenTurnRef = useRef<string | null>(null)
+  // Each open socket's number, and the one a cold send's warmup began on: a
+  // warmup the server lost with a restart is ended only when it began on an
+  // earlier socket than the one that reads the active chats.
+  const socketGenRef = useRef(0)
+  const warmupGenRef = useRef(0)
   // Minted chat ids whose warmup_started already moved the new-chat draft:
   // a reconnect replays a still-warming chat's frame (resume_chat) and the
   // draft typed on the new-chat page since then must stay where it is.
@@ -284,8 +262,8 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       if (!pongReceived.current) {
         missedPongs.current++
         if (missedPongs.current >= 3) {
-          // 3 consecutive missed pongs — connection is dead
-          ws.close()
+          noteFold('socket dropped: three pings with no pong')
+          dropSocket(ws)
           return
         }
       } else {
@@ -295,7 +273,8 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       try {
         ws.send(JSON.stringify({ type: OUT.PING }))
       } catch {
-        ws.close()
+        noteFold('socket dropped: a ping could not be sent')
+        dropSocket(ws)
         return
       }
       // Schedule next ping
@@ -328,6 +307,7 @@ export function useDashboardWs(callbacks: WsCallbacks) {
     ws.onopen = () => {
       noteFold('socket open')
       setConnected(true)
+      socketGenRef.current += 1
       reconnectDelay.current = 1000
       pongReceived.current = true
       missedPongs.current = 0
@@ -360,7 +340,7 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       resendFocus()
       // Catalog subscriptions live per connection too: re-send them, then
       // every live server feed re-requests its snapshot, since deltas may
-      // have been missed while the socket was down (APPS.md).
+      // have been missed while the socket was down.
       setCatalogSender(sendFrame)
       resendCatalogSubscriptions()
       emitAppLive({ type: CATALOG_RESYNC })
@@ -388,14 +368,45 @@ export function useDashboardWs(callbacks: WsCallbacks) {
         // stale forever (it has no poll, unlike the history list) — refetch
         // the seed once per reconnect. One GET per tab; observers dedupe.
         queryClient.invalidateQueries({ queryKey: ['active-chats'] })
+        // The active chats list every warmup still running: a chat the list
+        // does not show warming lost its warmup (a restart), so its warming
+        // dot ends, and so does the page's cold send when it began on an
+        // earlier socket (a send since this socket opened keeps its chip).
+        const gen = socketGenRef.current
+        void queryClient.fetchQuery({ queryKey: ['active-chats'], queryFn: fetchActiveChats })
+          .then((rows) => {
+            if (socketGenRef.current !== gen) return
+            const warming = new Set(rows.filter((r) => r.status === CHAT_PHASE.WARMING).map((r) => r.id))
+            const st = useChatStore.getState()
+            for (const [id, chat] of Object.entries(st.byChat)) {
+              if (chat?.status === CHAT_PHASE.WARMING && !warming.has(id)) st.setReady(id)
+            }
+            const viewed = currentChatId.current
+            if (warmupGenRef.current > 0 && warmupGenRef.current < gen && !(viewed && warming.has(viewed))) {
+              callbacksRef.current.onWarmupLost?.()
+            }
+          })
+          .catch(() => { /* the next reconnect reads again */ })
         // A machine that came or went meanwhile told a socket that was gone.
         refreshMachinePlaces(queryClient)
       }
       reconnectedRef.current = true
     }
 
-    ws.onclose = (event?: CloseEvent) => {
+    // This socket's teardown, once: at its close event, or at its drop. It
+    // lets go of its own senders, and touches the page's state only while no
+    // newer socket holds it.
+    let ended = false
+    const endSocket = (event?: CloseEvent) => {
+      if (ended) return
+      ended = true
       noteFold(`socket closed code=${event?.code ?? '?'}`)
+      if (wsRef.current !== ws && wsRef.current !== null) {
+        releaseFocusSender(sendFrame)
+        releaseCatalogSender(sendFrame)
+        releaseReadSender(sendFrame)
+        return
+      }
       if (event?.code === WS_CLOSE_SESSION) {
         void sessionStillValid().then((ok) => {
           if (!ok) window.location.href = '/'
@@ -449,15 +460,15 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       // reload bypasses that by rebuilding all React state from DB.
       // For background-only state (no chat actively streaming on the
       // currently-displayed chat), auto-reconnect is enough and reload
-      // would be needlessly disruptive — that path keeps the per-chat
-      // resume_chat fan-out from onopen.
+      // would be needlessly disruptive — that path keeps the shown chat's
+      // resume_chat from onopen.
       if (wasStreaming && !intentionalClose.current) {
         setTimeout(() => window.location.reload(), 500)
         return
       }
 
       // Auto-reconnect for the non-streaming case. State recovery
-      // happens via the per-chat resume_chat fan-out in onopen + the
+      // happens via the shown chat's resume_chat in onopen + the
       // backend warmup_registry attach + history replay.
       if (!intentionalClose.current) {
         reconnectTimer.current = setTimeout(() => {
@@ -466,6 +477,11 @@ export function useDashboardWs(callbacks: WsCallbacks) {
         }, reconnectDelay.current)
       }
     }
+    ws.onclose = endSocket
+    socketDrops.set(ws, () => {
+      ws.close()
+      endSocket()
+    })
 
     ws.onerror = () => {
       // onclose will fire after this
@@ -489,780 +505,11 @@ export function useDashboardWs(callbacks: WsCallbacks) {
         // The parse boundary: a frame has the mirror's shape by its type
         // (api/wireEvents.ts, lock-step with the proxy's catalogue).
         const msg = raw as WireFrame
-        switch (msg.type) {
-          case WIRE.TEXT:
-            cb.onText?.(msg.content, msg.note === true)
-            break
-          case WIRE.THINKING:
-            cb.onThinking?.(msg)
-            break
-          case WIRE.TOOL_START:
-            cb.onToolStart?.(msg)
-            break
-          case WIRE.TOOL_INFO:
-            cb.onToolInfo?.(msg)
-            break
-          case WIRE.TOOL_END:
-            cb.onToolEnd?.(msg)
-            break
-          case WIRE.TASK_SPAWN:
-            cb.onTaskSpawn?.(msg)
-            break
-          case WIRE.DELEGATE_SPAWN:
-            cb.onDelegateSpawn?.(msg)
-            break
-          case WIRE.DELEGATE_RESULT:
-            cb.onDelegateResult?.(msg)
-            break
-          case WIRE.SCHEDULE_WAKE:
-            cb.onScheduleWake?.(msg)
-            break
-          case WIRE.BG_AGENT_DONE:
-            cb.onBgAgentDone?.(msg)
-            break
-          case WIRE.BG_COMMAND_SPAWN:
-            cb.onBgCommandSpawn?.(msg)
-            break
-          case WIRE.BG_COMMAND_DONE:
-            cb.onBgCommandDone?.(msg)
-            break
-          case WIRE.BG_AGENTS_COMPLETE:
-            cb.onBgAgentsComplete?.(msg)
-            break
-          case WIRE.BG_COMMANDS_COMPLETE:
-            cb.onBgCommandsComplete?.(msg)
-            break
-          case WIRE.WORKFLOW_START:
-            cb.onWorkflowStart?.(msg)
-            break
-          case WIRE.WORKFLOW_PROGRESS:
-            cb.onWorkflowProgress?.(msg)
-            break
-          case WIRE.WORKFLOW_END:
-            cb.onWorkflowEnd?.(msg)
-            break
-          case WIRE.FG_AGENTS_COMPLETE:
-            cb.onFgAgentsComplete?.()
-            break
-          case WIRE.PERMISSION_PROMPT:
-            cb.onPermissionPrompt?.(msg)
-            break
-          case WIRE.PROMPT_RETIRED:
-            cb.onPromptRetired?.(msg)
-            break
-          case WIRE.PERMISSION_RESOLVED:
-            cb.onPermissionResolved?.(msg)
-            break
-          case WIRE.LOCATION_REQUEST:
-            cb.onLocationRequest?.(msg)
-            break
-          case WIRE.PLAN_MODE:
-            cb.onPlanMode?.(msg)
-            break
-          case WIRE.PLAN_REVIEW:
-            cb.onPlanReview?.(msg)
-            break
-          case WIRE.SYSTEM:
-            cb.onSystem?.(msg)
-            break
-          case WIRE.METADATA:
-            cb.onMetadata?.(msg)
-            break
-          case WIRE.DONE:
-            setStreaming(false)
-            {
-              // Prefer the chat_id the backend stamps on the event over
-              // currentChatId.current, which only reflects the chat the
-              // user is currently viewing. If the user navigated to a
-              // different chat mid-stream (or started a 2nd new chat in
-              // the same WS session), currentChatId points to the wrong
-              // chat and the sidebar streaming dot would stick on the
-              // original chat forever. Backend emits chat_id on every
-              // done frame (proxy/ws/dashboard.py) so this is reliable.
-              const doneChatId: string = msg.chat_id || currentChatId.current || ''
-              if (doneChatId) {
-                useChatStore.getState().setReady(doneChatId)
-              }
-            }
-            forgetSent(msg.chat_id || currentChatId.current || '')
-            cb.onDone?.()
-            break
-          case WIRE.ERROR: {
-            // A pump's error carries the chat it ends: the turn is over, so
-            // the composer goes back to Send and the next message starts a
-            // new turn (a `done` follows once the rows landed). A bare error
-            // (one refused message, no chat_id) changes nothing; one naming
-            // a queue id refuses that send alone: what was sent goes back to
-            // the composer of the chat it was typed into, viewed or not,
-            // before the page sees the refusal.
-            if (msg.chat_id && msg.chat_id === cb.viewedChatId) {
-              setStreaming(false)
-              useChatStore.getState().setReady(msg.chat_id)
-            }
-            if (msg.chat_id) forgetSent(msg.chat_id)
-            let refused: RefusedSend | undefined
-            if (msg.queue_id) {
-              const sent = sentRef.current.get(msg.queue_id)
-              sentRef.current.delete(msg.queue_id)
-              if (sent) {
-                returnToComposer(sent.chatId, { text: sent.text, images: sent.images, files: sent.files }, cb)
-              }
-              refused = { queueId: msg.queue_id, chatId: sent?.chatId, returned: !!sent }
-            }
-            const ending = msg.reason ? { reason: msg.reason, resets_at: msg.resets_at } : undefined
-            if (refused) cb.onError?.(msg.message, ending, refused)
-            else cb.onError?.(msg.message, ending)
-            break
-          }
-          case WIRE.IMAGES:
-            cb.onImages?.(msg)
-            break
-          case WIRE.VIDEO:
-            cb.onVideo?.(msg)
-            break
-          case WIRE.AUDIO:
-            cb.onAudio?.(msg)
-            break
-          case WIRE.MEDIA_PROCESSING:
-            cb.onMediaProcessing?.(msg)
-            break
-          case WIRE.MEDIA_FAILED:
-            cb.onMediaFailed?.(msg)
-            break
-          case WIRE.IMAGE_GENERATING:
-            cb.onImageGenerating?.(msg)
-            break
-          case WIRE.MCP_COST:
-            cb.onMcpCost?.(msg)
-            break
-          case WIRE.IMAGE_GEN_FAILED:
-            cb.onImageGenFailed?.()
-            break
-          case WIRE.LIMIT_WARNING:
-            cb.onLimitWarning?.(msg)
-            break
-          case WIRE.LIMIT_REACHED:
-            cb.onLimitReached?.(msg)
-            break
-          case WIRE.URL:
-            cb.onUrl?.(msg)
-            break
-          case WIRE.FILE:
-            cb.onFile?.(msg)
-            break
-          case WIRE.DOCUMENT_PREVIEW:
-            cb.onDocumentPreview?.(msg)
-            break
-          case WIRE.FILE_UPDATED:
-            // Fan out to any open Collabora preview (module bus) + let the host
-            // invalidate the workspace file-tree query.
-            emitFileUpdate(msg)
-            cb.onFileUpdated?.(msg)
-            break
-          case WIRE.APP_PUSH:
-          case WIRE.APP_STATE:
-          case WIRE.OPEN_APP:
-          case WIRE.APP_DEPLOYED:
-          case WIRE.CATALOG:
-            // Live-app frames (APPS.md "Live apps") reach their app
-            // frames and the overlay through the module bus, not props.
-            emitAppLive(msg)
-            break
-          case WIRE.PRE_WARMUP_READY:
-            cb.onPreWarmupReady?.(msg)
-            break
-          case WIRE.PRE_WARMUP_REFUSED:
-            cb.onPreWarmupRefused?.(msg)
-            break
-          case WIRE.WARMUP_READY:
-            if (msg.chat_id) {
-              useChatStore.getState().finishWarmup(msg.chat_id, {
-                execution_path: msg.execution_path,
-                execution_target: msg.execution_target,
-                fallback_reason: msg.fallback_reason,
-                turn_open: msg.turn_open,
-                // Pin-vs-current-target mismatch (owner/admin frames only).
-                // null when the fields are absent so a stale mismatch clears
-                // — the fresh warmup after a successful move carries none.
-                target_mismatch: targetMismatchOf(msg),
-              })
-            }
-            cb.onWarmupReady?.(msg)
-            break
-          case WIRE.WARMUP_STARTED:
-            // Order matters: transfer the new-chat draft FIRST so the slice
-            // for the freshly-minted chat_id carries it; beginWarmup then
-            // merges (does not replace) so the draft survives.
-            // Three guards, each load-bearing. `new_chat`: the frame also
-            // fires for an existing chat re-warmed by a send, and that frame
-            // must never take the new-chat page's draft. Strict null: only
-            // the new-chat page (viewedChatId === null) holds a draft that
-            // may move — an open chat (a string) or an opt-out consumer
-            // (undefined) keeps its hands off. Once per id: a reconnect from
-            // the new-chat page replays the still-warming minted chat's
-            // frame, new_chat and all, and would move a draft typed since.
-            if (msg.chat_id && msg.agent && msg.new_chat === true
-                && cb.viewedChatId === null
-                && !transferredNewChats.current.has(msg.chat_id)) {
-              transferredNewChats.current.add(msg.chat_id)
-              useChatStore.getState().transferNewChatToChat(msg.agent, msg.chat_id)
-            }
-            useChatStore.getState().beginWarmup(msg.chat_id, {
-              agent: msg.agent,
-              execution_path: msg.execution_path,
-              execution_target: msg.execution_target,
-            })
-            // Adopt the new chat_id as the current focus. The previous
-            // `if (!currentChatId.current)` guard was wrong: a 2nd new
-            // chat in the same WS session would leave currentChatId
-            // pointing at the FIRST chat, so subsequent done/aborted
-            // events would mark the wrong chat as ready and the sidebar
-            // streaming dot would stick on the new chat. warmup_started
-            // is the signal that "this is the chat we're now working on" —
-            // EXCEPT when the user already navigated to a different chat
-            // while the spawn ran in the background (viewedChatId set and
-            // mismatched): repointing then would mis-key done/aborted/
-            // live-state handling at a chat the user left.
-            {
-              const vc = cb.viewedChatId
-              if (vc === undefined || vc === msg.chat_id || (vc === null && msg.new_chat === true)) {
-                currentChatId.current = msg.chat_id
-              }
-            }
-            cb.onWarmupStarted?.(msg)
-            break
-          case WIRE.WARMUP_HEARTBEAT:
-            useChatStore.getState().touchHeartbeat(msg.chat_id)
-            break
-          case WIRE.WARMUP_FAILED:
-            if (msg.chat_id) useChatStore.getState().failWarmup(msg.chat_id, msg.error || 'warmup failed')
-            cb.onWarmupFailed?.(msg)
-            break
-          case WIRE.CHAT_MOVE_PROGRESS:
-            // A running move's copy: into the chat's targets entry when one
-            // is cached (every chip that shows the chat draws the ring);
-            // chat_moved's refetch ends it.
-            queryClient.setQueryData<ChatTargets>(chatTargetsKey(msg.chat_id), (old) => (old
-              ? { ...old, moving: { to_label: old.moving?.to_label || msg.to_label,
-                                    progress: { done: msg.done, total: msg.total, phase: msg.phase } } }
-              : old))
-            break
-          case WIRE.CHAT_MOVED:
-            // A move's outcome, broadcast to every tab that sees the chat (the
-            // mover's included): ok, memory, move_id, label, from_label and the
-            // message. The consumer re-resumes the chat so the fresh warmup runs
-            // where it went (or where it stayed). A refusal comes as a standard
-            // error frame instead.
-            cb.onChatMoved?.(msg)
-            break
-          case WIRE.CHAT_VIEW_ONLY:
-            // The resume was answered read-only: a call drives the chat. The
-            // frame precedes that history; the ready status ends the state.
-            viewOnlyChatRef.current = msg.chat_id
-            viewOnlyArmedRef.current = true
-            cb.onChatViewOnly?.(msg)
-            break
-          case WIRE.ENGINE_SWITCHED:
-            // Cross-engine switch: direct ack to the acting socket AND a
-            // per-user broadcast to sibling tabs — consumers must be
-            // idempotent (the actor receives it twice).
-            cb.onEngineSwitched?.(msg)
-            break
-          case WIRE.SWITCH_ENGINE_DENIED:
-            // Dedicated frame (NOT the generic error rail — that only
-            // renders into an open stream bubble, invisible on the idle dead
-            // chats this op runs on). Rendered inside the switch dialog.
-            cb.onSwitchEngineDenied?.(msg)
-            break
-          case WIRE.LIVENESS:
-            // probe_liveness answer — lazy process_alive refresh for the
-            // bound chat (fired when the model dropdown opens).
-            cb.onLiveness?.(msg)
-            break
-          // ── Install lifecycle (keyed by machine_id + agent, NOT chat_id) ──
-          case WIRE.INSTALL_STARTED:
-            useInstallStore.getState().begin(msg)
-            break
-          case WIRE.INSTALL_MCP_PLAN:
-            useInstallStore.getState().setPlan(msg)
-            break
-          case WIRE.INSTALL_PROGRESS:
-            useInstallStore.getState().recordProgress({
-              machine_id: msg.machine_id,
-              agent: msg.agent,
-              mcp: msg.mcp,
-              phase: msg.phase,
-              pct: msg.pct,
-              message: msg.message || '', files_total: msg.files_total,
-            })
-            break
-          case WIRE.INSTALL_HEARTBEAT:
-            useInstallStore.getState().touchHeartbeat(msg)
-            break
-          case WIRE.MCP_INSTALL_FAILED:
-            useInstallStore.getState().recordFailure({
-              machine_id: msg.machine_id,
-              agent: msg.agent,
-              mcp: msg.mcp,
-              error: msg.error || 'install failed',
-            })
-            break
-          case WIRE.INSTALL_VERIFYING:
-            useInstallStore.getState().verifying(msg)
-            break
-          case WIRE.INSTALL_DONE:
-            useInstallStore.getState().finish(msg)
-            break
-          case WIRE.INSTALL_FAILED:
-            useInstallStore.getState().fail({
-              machine_id: msg.machine_id,
-              agent: msg.agent,
-              error: msg.error || 'install failed',
-            })
-            break
-          // ── Workspace transfer progress (keyed by transfer_id) ──
-          case WIRE.TRANSFER_STARTED:
-            useTransferStore.getState().applyStarted(msg)
-            break
-          case WIRE.TRANSFER_MACHINE_STATE:
-            useTransferStore.getState().applyMachineState(msg)
-            break
-          case WIRE.TRANSFER_PROGRESS:
-            useTransferStore.getState().applyProgress(msg)
-            break
-          case WIRE.TRANSFER_DONE:
-            useTransferStore.getState().applyDone(msg)
-            break
-          case WIRE.TRANSFER_STATE:
-            useTransferStore.getState().applySnapshot(msg)
-            break
-          case WIRE.SATELLITE_UPDATING:
-            useMachineUpdateStore.getState().beginUpdate(msg)
-            cb.onSatelliteUpdating?.(msg)
-            break
-          case WIRE.SATELLITE_UPDATED:
-            useMachineUpdateStore.getState().markUpdated(msg)
-            cb.onSatelliteUpdated?.(msg)
-            break
-          case WIRE.SATELLITE_UPDATE_FAILED:
-            useMachineUpdateStore.getState().markFailed(msg)
-            cb.onSatelliteUpdateFailed?.(msg)
-            break
-          case WIRE.SATELLITE_UPDATE_SYNC:
-            // Connect-time reconciliation: clears stale 'updating' banners whose
-            // update finished while we were briefly disconnected (missed the
-            // transient 'satellite_updated'), + surfaces any in-flight update.
-            useMachineUpdateStore.getState().reconcile(msg.inflight || [])
-            break
-          case WIRE.MACHINE_LINK:
-            // A machine connected or left: the page reads every place it
-            // shows again, once for a burst (the first frame arms it), and
-            // asks again about the banner of the chat this socket is on.
-            if (!placesRefreshTimer.current) {
-              placesRefreshTimer.current = setTimeout(() => {
-                placesRefreshTimer.current = null
-                refreshMachinePlaces(queryClient)
-                if (wsRef.current?.readyState === WebSocket.OPEN) {
-                  wsRef.current.send(JSON.stringify({ type: OUT.TARGET_CHECK }))
-                }
-              }, PLACES_REFRESH_MS)
-            }
-            break
-          case WIRE.TARGET_MISMATCH:
-            useChatStore.getState().setTargetMismatch(msg.chat_id, targetMismatchOf(msg))
-            break
-          case WIRE.MODE_CHANGED:
-            cb.onModeChanged?.(msg.mode, msg.refusal)
-            break
-          case WIRE.MODEL_CHANGED:
-            cb.onModelChanged?.(msg.model)
-            break
-          case WIRE.EXECUTION_MODE_CHANGED:
-            cb.onExecutionModeChanged?.(msg)
-            break
-          case WIRE.CHAT_HISTORY:
-            // A history no view-only frame announced (the chat is its own
-            // again), or another chat's (a navigation): the state ends.
-            if (viewOnlyChatRef.current !== null
-                && (!viewOnlyArmedRef.current || viewOnlyChatRef.current !== msg.chat_id)) {
-              viewOnlyChatRef.current = null
-              cb.onChatViewOnly?.(null)
-            }
-            viewOnlyArmedRef.current = false
-            cb.onChatHistory?.(msg)
-            break
-          case WIRE.CHAT_HISTORY_DELTA:
-            // The pump poll's deltas repeat the frame; one without it says
-            // the chat is its own again.
-            if (!viewOnlyArmedRef.current && viewOnlyChatRef.current === msg.chat_id) {
-              viewOnlyChatRef.current = null
-              cb.onChatViewOnly?.(null)
-            }
-            viewOnlyArmedRef.current = false
-            cb.onChatHistoryDelta?.(msg)
-            break
-          case WIRE.QUEUED: {
-            // The chat's queue (any chat: the frame is chat-routed). A chip
-            // from a 1.7.0 proxy (no queue id) takes the page's own path. A
-            // chip of a task chat viewed through a sibling run is filed
-            // under the viewed chat and remembers the queue's own chat (the
-            // cancel names it).
-            const qChat = msg.view_chat_id || msg.chat_id
-            if (msg.queue_id && qChat) {
-              const chip = toQueuedMessage(msg)
-              if (msg.view_chat_id && msg.chat_id && msg.chat_id !== msg.view_chat_id) {
-                chip.queueChatId = msg.chat_id
-              }
-              useChatStore.getState().addQueuedMessage(qChat, msg.index, chip)
-            }
-            if (msg.queue_id) sentRef.current.delete(msg.queue_id)
-            if (!qChat || qChat === cb.viewedChatId) cb.onQueued?.(msg)
-            break
-          }
-          case WIRE.STEERED:
-            // Mid-turn steer accepted by the engine — the message is part of
-            // the RUNNING turn (no queue entry, no new turn starts).
-            if (msg.queue_id) sentRef.current.delete(msg.queue_id)
-            cb.onSteered?.(msg)
-            break
-          case WIRE.QUEUE_REMOVED: {
-            // The chip leaves whichever slice holds it (a task chat viewed
-            // through a sibling run files it under the viewed chat; the
-            // frame names the queue's chat).
-            const rChat = msg.chat_id || currentChatId.current
-            const held = msg.queue_id ? useChatStore.getState().findQueuedChat(msg.queue_id) : null
-            if (msg.queue_id && rChat) {
-              useChatStore.getState().removeQueuedMessage(rChat, { queueId: msg.queue_id })
-            }
-            // The author's copy hands the text and the attachments back to
-            // the composer of the chat they were typed into. A 1.7.0 proxy
-            // sends them on every copy, with no `returned`.
-            if ((msg.returned || !msg.queue_id)
-                && (msg.text || msg.images?.length || msg.files?.length)) {
-              returnToComposer(held ?? rChat, msg, cb)
-            }
-            cb.onQueueRemoved?.(msg)
-            break
-          }
-          case WIRE.QUEUE_SENT: {
-            // Key the slice by the FRAME's chat, not the viewed chat: its
-            // chips go (from whichever slice holds them) and its turn runs;
-            // the socket's own turn state moves only for the chat this view
-            // shows.
-            const qsChatId = msg.chat_id || currentChatId.current
-            if (qsChatId) {
-              const st = useChatStore.getState()
-              // A turn that took no queued message (a nudge, an utterance)
-              // names none: the chips stay.
-              if (msg.queue_ids?.length) st.clearQueuedMessages(qsChatId, msg.queue_ids)
-              st.setStreaming(qsChatId)
-            }
-            for (const id of msg.queue_ids ?? []) sentRef.current.delete(id)
-            if ((!msg.chat_id || msg.chat_id === cb.viewedChatId)
-                && viewOnlyChatRef.current !== qsChatId) {
-              // A call's turns emit this for the chat they drive; this
-              // socket streams nothing of it and no done would clear the flag.
-              setStreaming(true)
-              cb.onQueueSent?.(msg)
-            }
-            break
-          }
-          case WIRE.QUEUE_CLEARED:
-            // The chips of the chat the frame names leave (a cancel, a Stop,
-            // a failed turn, a refused delivery), whichever chat this view
-            // shows; the author's copy hands them back to its composer. An
-            // untagged frame acknowledges a clear the page already applied.
-            if (msg.chat_id) {
-              const st = useChatStore.getState()
-              const held = msg.queue_ids?.length ? st.findQueuedChat(msg.queue_ids[0]) : null
-              // A card's answer that left unsent opened its card again: the
-              // card reads its state anew and offers its buttons.
-              const cleared = new Set(msg.queue_ids ?? [])
-              for (const slice of Object.values(st.byChat)) {
-                for (const m of slice.queuedMessages) {
-                  if (m.card && m.queueId && cleared.has(m.queueId)) {
-                    void queryClient.invalidateQueries({ queryKey: cardKey(m.card.card_id) })
-                  }
-                }
-              }
-              st.clearQueuedMessages(msg.chat_id, msg.queue_ids)
-              if (msg.returned && (msg.text || msg.images?.length || msg.files?.length)) {
-                returnToComposer(held ?? msg.chat_id, msg, cb)
-              }
-            }
-            break
-          case WIRE.QUEUE_SNAPSHOT: {
-            // Backend-authoritative reconciliation on resume_chat — replaces
-            // any reload-persisted queuedMessages with the chat's queue as
-            // the proxy holds it. Strict replace, backend wins. The resume's
-            // snapshot of a task chat viewed through a sibling run names the
-            // queue's chat (`queue_chat_id`); the audience's names it as
-            // `chat_id` and each entry the chat its author viewed: either
-            // way a chip is filed under the viewed chat and remembers the
-            // queue's.
-            if (msg.chat_id) {
-              const entries = Array.isArray(msg.messages) ? msg.messages : []
-              const groups = new Map<string, ReturnType<typeof toQueuedMessage>[]>([[msg.chat_id, []]])
-              for (const e of entries) {
-                const chip = toQueuedMessage(e)
-                const view = msg.queue_chat_id ? msg.chat_id : (e.view_chat_id || msg.chat_id)
-                const queueChat = msg.queue_chat_id || msg.chat_id
-                if (queueChat !== view) chip.queueChatId = queueChat
-                const list = groups.get(view) ?? []
-                list.push(chip)
-                groups.set(view, list)
-              }
-              const st = useChatStore.getState()
-              for (const [cid, list] of groups) st.setQueuedMessages(cid, list)
-            }
-            break
-          }
-          case WIRE.SERVER_TURN_START:
-            // A server-initiated turn (bg-nudge review / delegate-result
-            // synthesis) is now streaming on this chat. No user-send flipped the
-            // generating state, so do it here — the timer shows + Send becomes
-            // Stop. The existing 'done'/'aborted' handlers clear it. Only the
-            // view of that chat: another chat's turn lights its dot alone.
-            if (isForShownChat(msg.chat_id, cb.viewedChatId)) {
-              setStreaming(true)
-              cb.onServerTurnStart?.(msg)  // start the live turn timer (no user-send did)
-            }
-            {
-              const sChatId: string = msg.chat_id || currentChatId.current || ''
-              if (sChatId) useChatStore.getState().setStreaming(sChatId)
-            }
-            break
-          case WIRE.CHAT_STATUS:
-            // Authoritative per-chat live-dot signal, broadcast to ALL this user's
-            // connections — lights/clears the sidebar dot for a chat generating
-            // in the BACKGROUND, regardless of which chat this socket is viewing.
-            if (msg.chat_id) {
-              if (msg.status === CHAT_PHASE.STREAMING) {
-                useChatStore.getState().setStreaming(msg.chat_id)
-                // Auto-attach: a pump started server-side on the chat this
-                // socket is ALREADY viewing (delegate echo, queued task run
-                // leaving the park) — the open page never re-attaches on its
-                // own (resume fires only on navigation), so the stream stayed
-                // invisible until a reload.
-                {
-                  const viewed = cb.viewedChatId
-                  if (viewed && msg.chat_id === viewed
-                      && currentChatId.current === viewed
-                      && !streamingRef.current
-                      && !cb.isViewedChatPtyLive?.()
-                      && autoAttachRef.current !== viewed
-                      && viewOnlyChatRef.current !== viewed) {
-                    autoAttachRef.current = viewed
-                    ws.send(JSON.stringify({ type: OUT.RESUME_CHAT, chat_id: viewed }))
-                  }
-                }
-              } else {
-                if (autoAttachRef.current === msg.chat_id) autoAttachRef.current = null
-                useChatStore.getState().setReady(msg.chat_id)
-                if (viewOnlyChatRef.current === msg.chat_id) {
-                  // The call that drove the chat ended: the chat is its own
-                  // again, so the page reloads it whole (the call's rows and
-                  // the reply that closed it). This socket streamed nothing
-                  // of the chat, so its own flag is cleared, not consulted:
-                  // a queue_sent that came before the first frame set it, and
-                  // no done ever reached a socket that never attached.
-                  viewOnlyChatRef.current = null
-                  viewOnlyArmedRef.current = false
-                  cb.onChatViewOnly?.(null)
-                  setStreaming(false)
-                  const viewed = cb.viewedChatId
-                  if (viewed && msg.chat_id === viewed
-                      && currentChatId.current === viewed
-                      && !cb.isViewedChatPtyLive?.()) {
-                    ws.send(JSON.stringify({ type: OUT.RESUME_CHAT, chat_id: viewed }))
-                  }
-                }
-                // A turn just finished somewhere the user isn't looking →
-                // flip the sidebar unread dot immediately (the server row
-                // confirms on the next list refetch). A finish on the VIEWED
-                // chat while the tab is visible is read on arrival — the
-                // page's chat_read triggers clear it. Task chats never flip:
-                // tasks carry no unread state anywhere (notifications cover
-                // completion) — this is the flag's only true-setter.
-                const viewed = cb.viewedChatId
-                if (!isTaskChatId(msg.chat_id)
-                    && (msg.chat_id !== viewed || document.visibilityState === 'hidden')) {
-                  useChatStore.getState().setUnread(msg.chat_id, true)
-                }
-              }
-            }
-            break
-          case WIRE.CHAT_STATUS_SNAPSHOT: {
-            // The authoritative "streaming right now" set, sent on connect and
-            // again after the proxy's notify queue dropped a status frame —
-            // clears stale streaming dots from missed frames and lights ones
-            // this client never saw start (mirror of satellite_update_sync).
-            const live = new Set<string>((msg.chat_ids as string[]) || [])
-            const store = useChatStore.getState()
-            for (const [cid, slice] of Object.entries(store.byChat)) {
-              if (slice.status === CHAT_PHASE.STREAMING && !live.has(cid)) store.setReady(cid)
-            }
-            for (const cid of live) store.setStreaming(cid)
-            break
-          }
-          case WIRE.CHAT_READ:
-            // Someone (this tab, this user's other tab, or any user of a
-            // shared-only chat) opened the chat — drop the unread dot everywhere.
-            if (msg.chat_id) {
-              useChatStore.getState().setUnread(msg.chat_id, false)
-              readMarkConfirmed(msg.chat_id)
-            }
-            break
-          case WIRE.PLAN_STATUS:
-            cb.onPlanStatus?.(msg)
-            break
-          case WIRE.QUESTION:
-            cb.onQuestion?.(msg)
-            break
-          case WIRE.SETTINGS_CARD:
-            cb.onSettingsCard?.(msg)
-            break
-          case WIRE.ACTION_CARD:
-            cb.onActionCard?.(msg)
-            break
-          case WIRE.LIST_CARD:
-            cb.onListCard?.(msg)
-            break
-          case WIRE.TOOL_RESULT:
-            cb.onToolResult?.(msg)
-            break
-          case WIRE.TITLE_UPDATED: {
-            // Patch the Active-now seed in place: its rows render straight from
-            // this cache, and a retitle landing AFTER the seed fetch (auto-title
-            // of a still-streaming chat) otherwise shows the stale pre-title
-            // until the next natural refetch.
-            let matched = false
-            queryClient.setQueryData<ActiveChat[]>(['active-chats'], (old) =>
-              old?.map((r) => {
-                if (r.id !== msg.chat_id) return r
-                matched = true
-                return { ...r, title: msg.title }
-              }))
-            if (!matched) {
-              // No row to patch — the frame beat the chat's appearance in the
-              // widget cache. Refetch the seed, BOUNDED: once per chat id +
-              // a per-id 5s cooldown, so a rename burst (task-definition
-              // rename fans one frame per live run) can't turn into a
-              // refetch storm — and can't swallow another chat's only frame,
-              // which a shared timestamp did. Renamed idle chats hit this
-              // too — the per-id set is what keeps that cheap. If the burned
-              // invalidate's refetch races empty (chat still warming), the
-              // hook's bounded reseed retry is the backstop.
-              const now = Date.now()
-              if (!titleInvalidatedIds.current.has(msg.chat_id) &&
-                  now - (lastTitleInvalidateAt.current.get(msg.chat_id) ?? 0) > 5000) {
-                titleInvalidatedIds.current.add(msg.chat_id)
-                lastTitleInvalidateAt.current.set(msg.chat_id, now)
-                queryClient.invalidateQueries({ queryKey: ['active-chats'] })
-              }
-            }
-            // Task rows label from task_name/chat title — keep the task list
-            // fresh on OTHER clients. Scoped to task- ids (uuid worker chats
-            // ride onTitleUpdated → refetchChats) and debounced.
-            if (typeof msg.chat_id === 'string' && isTaskChatId(msg.chat_id)) {
-              if (taskChatsInvalidateTimer.current) {
-                clearTimeout(taskChatsInvalidateTimer.current)
-              }
-              taskChatsInvalidateTimer.current = setTimeout(() => {
-                taskChatsInvalidateTimer.current = null
-                queryClient.invalidateQueries({ queryKey: ['task-chats'] })
-              }, 400)
-            }
-            cb.onTitleUpdated?.(msg)
-            break
-          }
-          case WIRE.CHAT_ROWS:
-            cb.onChatRows?.(msg)
-            break
-          case WIRE.CHAT_META:
-            // Orchestrator stamp (project adoption / first delegation): patch
-            // the cached chat rows so the sidebar accent + Dock gate flip
-            // immediately instead of on the chats poll.
-            queryClient.setQueriesData<ChatList>({ queryKey: ['chats'] }, (old) => old && {
-              ...old,
-              chats: old.chats.map((c) => (c.id === msg.chat_id
-                ? {
-                    ...c,
-                    ...(msg.delegate_role ? { delegate_role: msg.delegate_role } : {}),
-                    ...(msg.project_id ? { project_id: msg.project_id } : {}),
-                  }
-                : c)),
-            })
-            if (msg.chat_id) {
-              queryClient.invalidateQueries({ queryKey: ['chat-project', msg.chat_id] })
-            }
-            break
-          case WIRE.ABORTED:
-            setStreaming(false)
-            {
-              // Same chat_id preference as 'done' above — see comment.
-              const abortChatId: string = msg.chat_id || currentChatId.current || ''
-              if (abortChatId) {
-                useChatStore.getState().setReady(abortChatId)
-              }
-            }
-            forgetSent(msg.chat_id || currentChatId.current || '')
-            cb.onAborted?.(msg)
-            break
-          case WIRE.LIVE_STATE: {
-            // streaming === false is a residual snapshot (turn ended, bg
-            // subagents still running) — restore badges without flipping the
-            // input/stop state to "live".
-            setStreaming(msg.streaming !== false)
-            const lsChatId = msg.chat_id || currentChatId.current
-            if (lsChatId && msg.streaming !== false) {
-              useChatStore.getState().setStreaming(lsChatId)
-            }
-            cb.onLiveState?.(msg)
-            break
-          }
-          case WIRE.TODO_UPDATE:
-            cb.onTodoUpdate?.(msg)
-            break
-          case WIRE.GOAL_UPDATE:
-            cb.onGoalUpdate?.(msg)
-            break
-          case WIRE.CONTEXT_COMPACT:
-            cb.onContextCompact?.(msg)
-            break
-          case WIRE.NOTIFICATION:
-            cb.onNotification?.(msg)
-            break
-          case WIRE.NOTIFICATION_SILENT:
-            cb.onNotificationSilent?.(msg)
-            break
-          case WIRE.NOTIFICATION_COUNT:
-            cb.onNotificationCount?.(msg)
-            break
-          case WIRE.SHARE_INBOX:
-            cb.onShareInbox?.(msg)
-            break
-          case WIRE.TURN_COMPLETE:
-            cb.onTurnComplete?.(msg)
-            break
-          case WIRE.PONG:
-            pongReceived.current = true
-            // The build the server serves rides every pong (and the
-            // connect-time server_info): a page running an older build
-            // reloads once — lib/buildId decides.
-            if (typeof msg.build_id === 'string') noteServerBuild(msg.build_id)
-            break
-          case WIRE.SERVER_INFO:
-            noteServerBuild(msg.build_id)
-            noteServerVersion(msg.version)
-            // Sent at connect and again at every change: a frame without
-            // `updating` says the platform holds nothing.
-            noteServerUpdating(msg.updating)
-            break
-          default:
-            if (!isWireType(frameType)) warnUnknownFrame(frameType)
+        const frame: FrameContext = { autoAttachRef, cb, currentChatId, forgetSent, lastTitleInvalidateAt, msg, placesRefreshTimer, pongReceived, queryClient, sentRef, setStreaming, streamingRef, taskChatsInvalidateTimer, titleInvalidatedIds, transferredNewChats, unseenTurnRef, viewOnlyArmedRef, viewOnlyChatRef, ws, wsRef }
+        if (!streamFrames(frame) && !chatFrames(frame) && !platformFrames(frame)) {
+          if (!isWireType(frameType)) warnUnknownFrame(frameType)
         }
-        // Generic subscribers (after the switch + per-chat gating). A handler
+        // Generic subscribers (after the handlers + per-chat gating). A handler
         // throw is isolated per-subscriber so one bad listener can't drop the
         // frame for others.
         const subs = typeof frameType === 'string' ? frameSubsRef.current.get(frameType) : undefined
@@ -1303,6 +550,7 @@ export function useDashboardWs(callbacks: WsCallbacks) {
      prompt?: { text: string; images?: WireImage[]; files?: Array<{ path: string; name: string }> },
      executionMode?: string, theme?: string, opts?: { place?: boolean }): string | undefined => {
       if (chatId) currentChatId.current = chatId
+      warmupGenRef.current = socketGenRef.current
       // Carry the first prompt WITH warmup so the backend persists it
       // at send-time and server-kicks the turn on warmup_ready (survives
       // navigate-away / refresh during spawn — no client-side deferred send).
@@ -1327,11 +575,13 @@ export function useDashboardWs(callbacks: WsCallbacks) {
         if (prompt.files?.length) msg.files = prompt.files
         id = mintQueueId()
         msg.queue_id = id
+        // Kept like any send: a refusal of it hands it back to the composer.
+        rememberSent(id, { chatId: chatId ?? '', text: prompt.text, images: prompt.images, files: prompt.files })
       }
       send(msg)
       return id
     },
-    [send],
+    [send, rememberSent],
   )
 
   // The `chat` frame: the message's id in the chat's queue (a re-send after a
@@ -1349,17 +599,11 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       if (files?.length) {
         msg.files = files
       }
-      const sent = sentRef.current
-      sent.set(id, { chatId, text, images, files })
-      while (sent.size > SENT_MEMORY) {
-        const oldest = sent.keys().next().value
-        if (oldest === undefined) break
-        sent.delete(oldest)
-      }
+      rememberSent(id, { chatId, text, images, files })
       send(msg)
       return id
     },
-    [send],
+    [send, rememberSent],
   )
 
   const sendMessage = useCallback(
@@ -1413,7 +657,7 @@ export function useDashboardWs(callbacks: WsCallbacks) {
 
   // display_ui backchannel: an artifact's otodock.send payload, forwarded for
   // server-side validation + AskUserQuestion-style delivery. The server acks
-  // with `artifact_ack` (generic subscribe registry — no switch case).
+  // with `artifact_ack` (generic subscribe registry, no handler's case).
   const sendArtifactInteraction = useCallback(
     (chatId: string, token: string, title: string, payload: unknown) => {
       send({ type: OUT.ARTIFACT_INTERACTION, chat_id: chatId, token, title, payload })
@@ -1671,14 +915,15 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       try {
         ws.send(JSON.stringify({ type: OUT.PING }))
       } catch {
-        ws.close()
+        noteFold('socket dropped: the health check could not send')
+        dropSocket(ws)
         return
       }
       healthCheckTimer.current = setTimeout(() => {
         healthCheckTimer.current = null
         if (!pongReceived.current) {
-          noteFold('socket closed: no pong within 4 s')
-          ws.close()  // triggers onclose → auto-reconnect
+          noteFold('socket dropped: no pong within 4 s')
+          dropSocket(ws)
         }
       }, 4000)
     }
@@ -1768,7 +1013,11 @@ export function useDashboardWs(callbacks: WsCallbacks) {
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
       if (pingTimer.current) clearTimeout(pingTimer.current)
       if (healthCheckTimer.current) clearTimeout(healthCheckTimer.current)
+      // A timer id the frame handlers set (hooks/dashboardWs), read when
+      // the hook goes: no node React renders.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       if (taskChatsInvalidateTimer.current) clearTimeout(taskChatsInvalidateTimer.current)
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       if (placesRefreshTimer.current) clearTimeout(placesRefreshTimer.current)
       wsRef.current?.close()
     }

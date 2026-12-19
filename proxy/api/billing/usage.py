@@ -92,7 +92,7 @@ def _write_pool_cap(scope: str, target: str, req: PoolCapRequest, by: str) -> No
         if values[f] is not None and values[f] <= 0:
             raise HTTPException(400, f"{f} must be above 0")
     if on_reached not in pool_caps.ON_REACHED:
-        raise HTTPException(400, "on_reached must be stop or continue")
+        raise HTTPException(400, "At the cap, work either stops or continues.")
     subscription_store.upsert_pool_cap(
         scope, target, on_reached=on_reached, updated_by=by, **values,
     )
@@ -186,7 +186,7 @@ async def set_my_limit(
         )
         return {"ok": True}
     if req.cost_limit_usd < 0:
-        raise HTTPException(400, "cost_limit_usd must be 0 or more")
+        raise HTTPException(400, "The cost limit must be 0 or more.")
     await asyncio.to_thread(
         task_store.upsert_usage_limit,
         "user_self", user.sub, req.period, req.cost_limit_usd, user.sub,
@@ -239,7 +239,7 @@ async def admin_set_limit(
 ):
     require_admin(user)
     if req.limit_type not in ("role_default", "user_override", "agent"):
-        raise HTTPException(400, "limit_type must be role_default, user_override, or agent")
+        raise HTTPException(400, "A limit is a role's default, one person's, or an agent's.")
     if req.period not in ("weekly", "monthly"):
         raise HTTPException(400, "period must be weekly or monthly")
     if req.limit_type == "role_default" and req.target not in roles.PLATFORM_ROLES:

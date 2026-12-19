@@ -14,7 +14,7 @@ import { emitAppToast } from '../../lib/appToasts'
 import {
   canRead, leftOutNote, FOLDER_UPLOAD_MAX_FILES, UNREADABLE_ITEM, type CollectedItems,
 } from '../../lib/droppedItems'
-import { isNetworkError, reserveUploadFolder, uploadWithProgress } from '../../lib/uploadWithProgress'
+import { isNetworkError, reserveUploadFolder, uploadWithProgress } from '../../lib/http/uploadWithProgress'
 import { registerBatch, useTransferStore } from '../../store/transferStore'
 
 /** Network errors in a row that stop a batch. */

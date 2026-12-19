@@ -17,6 +17,8 @@ from lib.scenario import CheckFailed, check, scenario
 #: The install's own address (a numeric private one on the rig) is checked beside it.
 LAN_HOST = "localhost"
 FLAG = "OTODOCK_CLOUD=true"
+#: The answer of a control the dashboard hides on a hosted install, the mail test among them.
+CLOUD_MANAGED = "OtoDock cloud manages this setting."
 #: A Docker tool's name glibc reads as 169.254.169.254, the cloud metadata address.
 METADATA_AS_A_NAME = "2852039166"
 
@@ -71,9 +73,10 @@ def _approval(ctx) -> tuple[bool | None, int]:
 @scenario("claim-hosted-no-private-address", layer="claims", needs=("sign-in",), needs_rig=True)
 def hosted_no_private_address(ctx, broken: bool = False):
     """With the flag: the local-network approval reads off and is refused, the phone
-    offers Twilio only, a mail server and a model endpoint on this machine and on the
-    install's own private address are refused, a LAN-only sign-in cannot be turned on,
-    and a Docker tool named as a number cannot be installed. Broken: the flag left off."""
+    offers Twilio only, the mail test is OtoDock cloud's (refused whatever the server), a
+    model endpoint on this machine and on the install's own private address is refused, a
+    LAN-only sign-in cannot be turned on, and a Docker tool named as a number cannot be
+    installed. Broken: the flag left off."""
     ctx.require_rig()
     made: list[str] = []
     own = urlsplit(ctx.base).hostname or ""
@@ -86,12 +89,12 @@ def hosted_no_private_address(ctx, broken: bool = False):
               f"the local-network approval reads {reads} and its switch answered {put}")
         types = ctx.owner.ok("GET", "/v1/admin/phone-servers").get("types")
         check(types == ["twilio"], f"the phone offers {types}")
+        status, smtp = ctx.owner.call("POST", "/v1/admin/smtp/test",
+                                      {"host": LAN_HOST, "port": 25, "user": "", "password": "",
+                                       "from_addr": "", "tls": False},
+                                      timeout=30)
+        check(status == 403 and CLOUD_MANAGED in str(smtp), f"the mail test answered {status}: {smtp}")
         for host in (LAN_HOST, own):
-            smtp = ctx.owner.ok("POST", "/v1/admin/smtp/test",
-                                {"host": host, "port": 25, "user": "", "password": "", "from_addr": "",
-                                 "tls": False},
-                                timeout=30)
-            check("may not reach" in str(smtp), f"a mail server at {host}: {smtp}")
             status, body = ctx.owner.call(
                 "POST", "/v1/admin/execution-layers/direct-llm/subscriptions",
                 {"provider": "openai", "auth_type": "local_endpoint", "endpoint_url": f"http://{host}:8080/v1"})
@@ -116,5 +119,5 @@ def hosted_no_private_address(ctx, broken: bool = False):
         if not broken:
             _set_flag(ctx, False)
     time.sleep(1)
-    return (f"approval off, Twilio only, mail and model at {LAN_HOST} and {own} refused, no LAN-only, "
+    return (f"approval off, Twilio only, the mail test walled, a model at {LAN_HOST} and {own} refused, no LAN-only, "
             f"a tool named {METADATA_AS_A_NAME} refused")

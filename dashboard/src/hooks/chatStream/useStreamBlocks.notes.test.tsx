@@ -132,6 +132,16 @@ describe('progress notes from history and from a live-state snapshot', () => {
       ['text', 'Now the list.', true], ['text', 'Listed.', false], ['thinking', '**Weighing it**', false]])
     expect(msgs[0].blocks[2]).toMatchObject({ collapsed: false })
   })
+
+  it('gives each meeting turn its own id, when one agent speaks twice too', () => {
+    const turn = (agent: string) => ({ type: 'system', subtype: 'meeting_turn_start', agent } as any)
+    const said = (content: string) => ({ type: 'text', content } as any)
+    const msgs = buildLiveStateMessages(
+      [turn('alpha'), said('First.'), turn('beta'), said('Second.'), turn('alpha'), said('Third.')], {},
+    )
+    expect(msgs.map((m) => m.agentSlug)).toEqual(['alpha', 'beta', 'alpha'])
+    expect(new Set(msgs.map((m) => m.id)).size).toBe(3)
+  })
 })
 
 describe('useChatMessages: the text append keeps notes and answers apart', () => {

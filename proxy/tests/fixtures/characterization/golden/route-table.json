@@ -154,14 +154,6 @@
  {
   "kind": "APIRoute",
   "methods": [
-   "POST"
-  ],
-  "name": "admin_sign_out_everywhere",
-  "path": "/v1/admin/users/{sub}/sign-out-everywhere"
- },
- {
-  "kind": "APIRoute",
-  "methods": [
    "GET"
   ],
   "name": "auth_me",
@@ -274,6 +266,14 @@
  {
   "kind": "APIRoute",
   "methods": [
+   "GET"
+  ],
+  "name": "get_license_in_force",
+  "path": "/v1/admin/license"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
    "POST"
   ],
   "name": "deactivate_license_binding",
@@ -342,6 +342,54 @@
   ],
   "name": "mark_release_card_seen",
   "path": "/v1/users/me/release-card/seen"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "my_sign_ins",
+  "path": "/v1/users/me/sign-ins"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "sign_out_one_of_mine",
+  "path": "/v1/users/me/sign-ins/{ref}/sign-out"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "sign_out_my_others",
+  "path": "/v1/users/me/sign-out-others"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "a_persons_sign_ins",
+  "path": "/v1/admin/users/{sub}/sign-ins"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "sign_out_one_of_theirs",
+  "path": "/v1/admin/users/{sub}/sign-ins/{ref}/sign-out"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "admin_sign_out_everywhere",
+  "path": "/v1/admin/users/{sub}/sign-out-everywhere"
  },
  {
   "kind": "APIRoute",
@@ -480,14 +528,6 @@
   ],
   "name": "get_session_pending",
   "path": "/v1/sessions/{session_id}/pending"
- },
- {
-  "kind": "APIRoute",
-  "methods": [
-   "POST"
-  ],
-  "name": "abort_session_endpoint",
-  "path": "/v1/sessions/{session_id}/abort"
  },
  {
   "kind": "APIRoute",
@@ -814,6 +854,14 @@
   "methods": [
    "POST"
   ],
+  "name": "hook_app_item_chat",
+  "path": "/v1/hooks/apps/item-chat"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
   "name": "hook_document_preview",
   "path": "/v1/hooks/document-preview"
  },
@@ -872,6 +920,14 @@
   ],
   "name": "hook_usage_report",
   "path": "/v1/hooks/usage-report"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "hook_listen",
+  "path": "/v1/hooks/listen"
  },
  {
   "kind": "APIRoute",
@@ -1353,6 +1409,14 @@
   ],
   "name": "command",
   "path": "/v1/api/otodock.py"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "platform_skill",
+  "path": "/v1/api/otodock-platform.zip"
  },
  {
   "kind": "APIRoute",
@@ -3047,6 +3111,86 @@
  {
   "kind": "APIRoute",
   "methods": [
+   "POST"
+  ],
+  "name": "open_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "beat_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs/{job_id}/beat"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "hand_on_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs/{job_id}/hand-on"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "finish_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs/{job_id}/finish"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "kept_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs/kept/{ref}"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "collected_tool_job",
+  "path": "/v1/agents/{agent}/tool-jobs/{job_id}/collected"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "chat_tool_jobs",
+  "path": "/v1/chats/{chat_id}/tool-jobs"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "cancel_tool_job",
+  "path": "/v1/tool-jobs/{job_id}/cancel"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "press_job",
+  "path": "/v1/apps/{app_id}/jobs/{job_id}"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "PUT"
+  ],
+  "name": "memory_limit",
+  "path": "/v1/admin/mcps/{name}/docker/memory-limit"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
    "PUT"
   ],
   "name": "keep_running",
@@ -3209,6 +3353,30 @@
   "methods": [
    "GET"
   ],
+  "name": "get_persona",
+  "path": "/v1/agents/{agent_slug}/persona"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "get_kept_persona",
+  "path": "/v1/agents/{agent_slug}/persona/kept/{row_id}"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "PUT"
+  ],
+  "name": "set_persona_weekly",
+  "path": "/v1/agents/{agent_slug}/persona/weekly"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
   "name": "get_community_agent",
   "path": "/v1/community/agents/{template_slug}"
  },
@@ -3241,6 +3409,62 @@
   "methods": [
    "GET"
   ],
+  "name": "list_community_apps",
+  "path": "/v1/community/apps"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "agent_community_apps",
+  "path": "/v1/agents/{agent}/community-apps"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "admin_community_apps",
+  "path": "/v1/admin/community-apps"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "preview_community_app",
+  "path": "/v1/community/apps/{entry}/preview"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "install_community_app",
+  "path": "/v1/agents/{agent}/apps/from-community"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "update_community_app",
+  "path": "/v1/agents/{agent}/apps/from-community/{slug}/update"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "DELETE"
+  ],
+  "name": "remove_community_app",
+  "path": "/v1/agents/{agent}/apps/from-community/{slug}"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
   "name": "mcp_icon",
   "path": "/v1/mcps/{name}/icon.png"
  },
@@ -3251,6 +3475,22 @@
   ],
   "name": "template_app_picture",
   "path": "/v1/community/agents/{slug}/pictures/{app}.png"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "community_app_icon",
+  "path": "/v1/community/apps/{entry}/icon.png"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "GET"
+  ],
+  "name": "community_app_picture",
+  "path": "/v1/community/apps/{entry}/picture.png"
  },
  {
   "kind": "APIRoute",
@@ -3735,6 +3975,22 @@
  {
   "kind": "APIRoute",
   "methods": [
+   "POST"
+  ],
+  "name": "route_app_press",
+  "path": "/v1/apps/{app_id}/actions/{action_id}/route"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "clear_app_media",
+  "path": "/v1/apps/{app_id}/media/clear"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
    "OPTIONS"
   ],
   "name": "preflight_app_media",
@@ -4059,6 +4315,14 @@
  {
   "kind": "APIRoute",
   "methods": [
+   "DELETE"
+  ],
+  "name": "remove_entry",
+  "path": "/v1/delegation/notebook/{entry_id}"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
    "GET"
   ],
   "name": "agent_notebook",
@@ -4332,6 +4596,15 @@
  {
   "kind": "APIRoute",
   "methods": [
+   "GET",
+   "HEAD"
+  ],
+  "name": "share_app_media",
+  "path": "/s/{token}/app-media"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
    "DELETE",
    "GET",
    "PATCH",
@@ -4388,6 +4661,14 @@
   ],
   "name": "generate_wopi_url",
   "path": "/v1/documents/wopi-url"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "renew_wopi_pass",
+  "path": "/v1/documents/wopi-renew"
  },
  {
   "kind": "APIRoute",
@@ -5268,6 +5549,14 @@
   ],
   "name": "internal_work",
   "path": "/v1/internal/work"
+ },
+ {
+  "kind": "APIRoute",
+  "methods": [
+   "POST"
+  ],
+  "name": "internal_sign_out_everywhere",
+  "path": "/v1/internal/users/sign-out-everywhere"
  },
  {
   "kind": "APIRoute",

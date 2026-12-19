@@ -74,8 +74,9 @@ AUDIO_TTS = Kind("audio_tts", ("purpose", "audio_tts"))
 DUPLEX = Kind("duplex", ("purpose", "duplex_session"))
 MCP_CREDENTIALS = Kind("mcp_credentials", ("type", "mcp_cred"))
 RENDER = Kind("render", ("purpose", "app_render"))
-# The Docker tools' file callbacks (``server.proxy_callbacks``): good for the
-# five callback routes alone, on either listener.
+# The Docker tools' callbacks (``server.proxy_callbacks``): good for the six
+# callback routes alone, the five file callbacks and the listen hook, on either
+# listener.
 TOOL_CALLBACK = Kind("tool_callback", None)
 # A stdio tool's renewal of its account's access token (``mcp_broker.mint_renewal``):
 # good for that token's names alone, on the route that hands a tool its bundle.

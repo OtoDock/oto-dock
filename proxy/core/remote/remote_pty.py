@@ -49,7 +49,6 @@ import asyncio
 import base64
 import logging
 import secrets
-import time
 from collections import deque
 from collections.abc import Iterable
 
@@ -80,41 +79,44 @@ from core.terminal_queries import (
 # removed when the handle's exit fires (satellite-reported or local close).
 _remote_ptys: dict[tuple[str, str], RemotePtyProcess] = {}
 
-# machine_id -> when its reconnect window ran out with terminals held. The
+# The machines whose reconnect window ran out with terminals held. The
 # window ends only the waiting: the handles stay, the viewers keep their
 # "reconnecting", and the machine's report decides each terminal at its
-# return (re-adopted or ended). A machine away past ``TERMINAL_AWAY_MAX_S``
-# has its terminals ended by the reaper's sweep, as the window did at 90 s
-# before 2.0.
-_away_since: dict[str, float] = {}
-TERMINAL_AWAY_MAX_S = 24 * 3600.0
+# return (re-adopted or ended). A machine away past its day
+# (``services/remote/away_day.py``) has its terminals ended by the reaper's
+# sweep (``machine_sessions.sweep_away_terminals``), as the window did at
+# 90 s before 2.0.
+_away: set[str] = set()
 
 
 def machine_away(machine_id: str) -> None:
     """The machine's reconnect window ran out: its terminals wait for it."""
-    _away_since.setdefault(machine_id, time.monotonic())
+    _away.add(machine_id)
 
 
 def machine_back(machine_id: str) -> None:
-    _away_since.pop(machine_id, None)
+    _away.discard(machine_id)
 
 
 def is_machine_away(machine_id: str) -> bool:
-    return machine_id in _away_since
+    return machine_id in _away
 
 
-def sweep_away(now: float | None = None) -> int:
-    """End the terminals of every machine away longer than
-    ``TERMINAL_AWAY_MAX_S``. Returns how many machines were swept."""
-    now = time.monotonic() if now is None else now
-    swept = 0
-    for machine_id, since in list(_away_since.items()):
-        if now - since >= TERMINAL_AWAY_MAX_S:
-            _away_since.pop(machine_id, None)
-            cancel_machine_ptys(machine_id)
-            swept += 1
-            logger.info("Satellite %s: away for a day, its held terminals are ended", machine_id[:8])
-    return swept
+def away_machines() -> list[str]:
+    """The machines whose terminals wait for them."""
+    return list(_away)
+
+
+def end_away(machine_id: str) -> bool:
+    """End the terminals that wait for a machine away past its day. False
+    when it is no longer away: it came back meanwhile, and its report
+    decides its terminals."""
+    if machine_id not in _away:
+        return False
+    _away.discard(machine_id)
+    cancel_machine_ptys(machine_id)
+    logger.info("Satellite %s: away past its day, its held terminals are ended", machine_id[:8])
+    return True
 
 
 def feed_output(machine_id: str, session_id: str, data: bytes) -> None:
@@ -143,9 +145,9 @@ def feed_exit(machine_id: str, session_id: str, code: int | None, open_token: st
 
 
 def cancel_machine_ptys(machine_id: str) -> None:
-    """Fire-exit every remote PTY on a machine away for
-    ``TERMINAL_AWAY_MAX_S`` (``sweep_away``). Each InteractiveSession tears
-    down, and its chat resumes at the next send.
+    """Fire-exit every remote PTY on a machine away past its day
+    (``end_away``). Each InteractiveSession tears down, and its chat resumes
+    at the next send.
     """
     for (mid, _sid), rp in list(_remote_ptys.items()):
         if mid == machine_id:
@@ -161,9 +163,11 @@ def has_machine_ptys(machine_id: str) -> bool:
     return any(mid == machine_id for (mid, _sid) in _remote_ptys)
 
 
-def machine_pty_session_ids(machine_id: str) -> set[str]:
-    """Session ids of every remote PTY currently held for ``machine_id``."""
-    return {sid for (mid, sid) in _remote_ptys if mid == machine_id}
+def machine_pty_session_ids(machine_id: str, *, opened: bool = False) -> set[str]:
+    """Session ids of every remote PTY currently held for ``machine_id``;
+    with ``opened``, only those whose open was answered."""
+    return {sid for (mid, sid), rp in list(_remote_ptys.items())
+            if mid == machine_id and not (opened and rp.opening)}
 
 
 def reconcile_machine_ptys(
@@ -185,13 +189,18 @@ def reconcile_machine_ptys(
         (we grace-expired it / the chat was closed / the proxy restarted) — so the
         caller sends ``pty_close`` to reap the satellite child (no reverse-orphan).
 
+    A handle whose open waits for its answer is none of the three: the answer
+    judges it (the open is sent again at the sign-in, ``send_command``), so a
+    report sent before the machine read the open sent again ends nothing.
+
     Returns ``(readopted, exited, orphans)`` lists of session ids.
     """
     alive = set(alive_session_ids)
-    held = {sid for (mid, sid) in list(_remote_ptys) if mid == machine_id}
+    every = machine_pty_session_ids(machine_id)
+    held = machine_pty_session_ids(machine_id, opened=True)
     readopted = sorted(held & alive)
     exited = sorted(held - alive)
-    orphans = sorted(alive - held)
+    orphans = sorted(alive - every)
     # Re-adopted handles are kept as-is. The viewer re-syncs size + does a clean
     # reset+replay on the `reconnected` status (refresh-on-reconnect),
     # so there's no resize kick here (it would only add a competing repaint).
@@ -245,6 +254,8 @@ class RemotePtyProcess:
         # The machine's reason for the exit (``feed_exit``): "memory" when its
         # guard ended the engine.
         self.exit_reason = ""
+        # Its ``pty_open`` waits for its answer: a report judges it not.
+        self.opening = False
         _remote_ptys[(machine_id, session_id)] = self
 
     # -- output: satellite -> proxy (fed by handle_message) -------------------
@@ -431,6 +442,7 @@ async def spawn_remote_pty(
     )
     from core.remote.satellite_connection import get_connection_manager
     mgr = get_connection_manager()
+    rp.opening = True
     try:
         ack = await mgr.send_command(machine_id, {
             "type": "pty_open",
@@ -442,11 +454,14 @@ async def spawn_remote_pty(
             "cols": cols,
             "open_token": rp.open_token,
         }, timeout=timeout)
-    except Exception:
-        # Its own entry only, as ``_fire_exit``.
+    except BaseException:
+        # Every end with no handle goes, a cancel too; its own entry only, as
+        # ``_fire_exit``.
         if _remote_ptys.get((machine_id, session_id)) is rp:
             del _remote_ptys[(machine_id, session_id)]
         raise
+    finally:
+        rp.opening = False
     rp.pid = ack.get("pid")
     logger.info(
         "remote pty spawned machine=%s session=%s pid=%s (%dx%d)",

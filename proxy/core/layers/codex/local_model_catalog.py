@@ -6,14 +6,13 @@ Codex only emits ``tool_search`` + ``defer_loading`` for a model whose catalog
 entry has ``supports_search_tool``; an unknown slug gets the built-in fallback
 (``models-manager/src/model_info.rs::model_info_from_slug``) with it off, so a
 local model receives every MCP server as a ``namespace`` tool on every request
-(T1 capture 2026-09-07: 25 tools, 98 functions, 200 KB; the desktop: 47k-113k
-prompt tokens a turn). ``model_catalog_json = "<abs path>"`` in config.toml
-(0.149.1 through 0.170.0 alike) replaces the bundled catalog with the file's
-entries (longest slug-prefix match); with an entry for the session's model
-Codex sends its built-ins, ``tool_search`` (searched client-side in Codex) and
-``web_search`` — 12 tools, 35 KB — and Ollama 0.34+ returns the model's
-``tool_search_call`` item, so the matches arrive on the next request only. See
-CODEX.md "Local models and MCP tools".
+(measured: 25 tools, 98 functions, 200 KB, or 47k-113k prompt tokens a turn).
+``model_catalog_json = "<abs path>"`` in config.toml (0.149.1 through 0.177.4
+alike) replaces the bundled catalog with the file's entries (longest
+slug-prefix match); with an entry for the session's model Codex sends its
+built-ins, ``tool_search`` (searched client-side in Codex) and ``web_search``
+— 12 tools, 35 KB — and Ollama 0.34+ returns the model's ``tool_search_call``
+item, so the matches arrive on the next request only.
 
 The entry mirrors the fallback of the PINNED Codex field by field and changes
 only what the deferral needs, so nothing else about the session moves — the
@@ -22,10 +21,10 @@ EMPTY instructions for an entry without a template, and the legacy top-level
 ``base_instructions`` is promoted into it on load, so the entry carries
 ``codex_base_instructions.md`` next to this module: the verbatim
 ``codex-rs/models-manager/prompt.md`` of the pinned Codex, which is exactly what
-the fallback sends (T1 capture on 0.149.1: 20,751 chars; since 0.162 the text
+the fallback sends (captured on 0.149.1: 20,751 chars; since 0.162 the text
 rides as the request's first input item instead of its top-level
 ``instructions`` field; the file is identical from rust-v0.149.1 to
-rust-v0.170.0). Refresh it on every Codex bump against the
+rust-v0.177.4). Refresh it on every Codex bump against the
 file at the new tag (VERSIONS.md "To bump a CLI version"; attribution in
 ``codex_base_instructions.NOTICE``).
 
@@ -89,7 +88,7 @@ def catalog_provider_supported(provider: str) -> bool:
 
 def local_model_catalog_entry(model: str, context_window: int = 0) -> dict:
     """The ``ModelInfo`` for ``model``: Codex's fallback entry
-    (``model_info_from_slug``, the fields written here the same from 0.149.1 to the pinned 0.170.0) with ``supports_search_tool``
+    (``model_info_from_slug``, the fields written here the same from 0.149.1 to 0.170.0) with ``supports_search_tool``
     on, ``tool_mode`` direct, the model LISTED (an unavailable requested model
     is replaced by the first listed one when the app-server allows a provider
     fallback — an unlisted catalog would resolve to no model at all) and the

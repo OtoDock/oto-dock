@@ -22,6 +22,11 @@ services:
       # LibreOffice takes over when Collabora does not answer. The service
       # root comes from the generated .env, as Collabora's own settings read it.
       COLLABORA_INTERNAL_URL: "http://collabora:9980${COLLABORA_SERVICE_ROOT:-}"
+      # The folder the image builds matplotlib's font list in (Dockerfile).
+      # The image sets it too. A running native file-tools is rebuilt only
+      # when this file or its .env changes, so the line carries the image's
+      # change there.
+      MPLCONFIGDIR: /opt/matplotlib
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

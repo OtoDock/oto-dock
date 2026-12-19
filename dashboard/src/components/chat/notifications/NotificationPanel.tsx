@@ -24,14 +24,17 @@ interface Props {
   onAcknowledge: (id: string) => void
   onNavigate?: (agentSlug: string, chatId: string, href?: string) => void
   onClose: () => void
-  /** "Shared with you" (SHARING.md): the block above the groups, fed by
+  /** "Shared with you": the block above the groups, fed by
    * the hook that owns the panel so this component calls no query itself. */
   inbox?: ShareInboxItem[]
+  /** The viewer's hidden shares, with Restore. */
+  inboxHidden?: ShareInboxItem[]
   inboxBusyId?: string
   inboxError?: string
   onAcceptShare?: (item: ShareInboxItem, agent: string) => void
   onDeclineShare?: (item: ShareInboxItem) => void
   onHideShare?: (item: ShareInboxItem) => void
+  onRestoreShare?: (item: ShareInboxItem) => void
   onOpenShare?: (item: ShareInboxItem) => void
 }
 
@@ -91,7 +94,7 @@ function groupByDate(items: NotificationDelivery[]): { label: string; items: Not
 
 export default function NotificationPanel({
   deliveries, loading, agents, onMarkRead, onMarkAllRead, onDismiss, onAcknowledge, onNavigate, onClose,
-  inbox, inboxBusyId, inboxError, onAcceptShare, onDeclineShare, onHideShare, onOpenShare,
+  inbox, inboxHidden, inboxBusyId, inboxError, onAcceptShare, onDeclineShare, onHideShare, onRestoreShare, onOpenShare,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const originRef = useRef<FocusOrigin | null>(null)
@@ -131,6 +134,7 @@ export default function NotificationPanel({
 
   const groups = groupByDate(deliveries)
   const inboxItems = inbox ?? []
+  const hiddenItems = inboxHidden ?? []
 
   // Above the composer, below the toast region (ui/Toast.tsx, z-50), so an
   // arriving toast is never covered.
@@ -165,9 +169,11 @@ export default function NotificationPanel({
       {/* Content: the shares block first (it has its own data and shows
           while the deliveries load), then the dated groups. */}
       <div className="flex-1 overflow-y-auto">
-        {inboxItems.length > 0 && (
+        {(inboxItems.length > 0 || hiddenItems.length > 0) && (
           <ShareInboxSection
             items={inboxItems}
+            hidden={hiddenItems}
+            onRestore={(item) => onRestoreShare?.(item)}
             agents={agents}
             busyId={inboxBusyId}
             error={inboxError}

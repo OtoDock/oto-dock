@@ -681,6 +681,101 @@ def windows_schedule_oneshot(
     return True, ""
 
 
+# --- One program per install ---------------------------------------------------
+
+#: The install's lock file, under its OtoDock folder (``hold_install_lock``).
+INSTALL_LOCK_NAME = "satellite.lock"
+#: How long a second program waits for the lock before it leaves, and how
+#: often it tries meanwhile: an update's restart frees it within seconds.
+INSTALL_LOCK_WAIT_S = 60.0
+_INSTALL_LOCK_TRY_S = 1.0
+#: The byte the Windows lock takes: past the process id the file holds, since
+#: a byte lock there is mandatory and would hide the number from a second
+#: program.
+_WINDOWS_LOCK_BYTE = 4096
+#: The lock's file, open for the whole life of the program that holds it.
+_install_lock_fd: int | None = None
+
+
+def _try_install_lock(fd: int) -> None:
+    """One non-blocking try of the install's lock on ``fd``; raises
+    ``OSError`` when it is not taken. Windows' blocking form answers
+    ``EDEADLOCK`` after its own ten tries, which would read as "start anyway",
+    so only the non-blocking form is ever called."""
+    if HOST.posix:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        import msvcrt
+        os.lseek(fd, _WINDOWS_LOCK_BYTE, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+
+
+def _install_lock_held(exc: OSError) -> bool:
+    """Whether a failed try means another process holds the lock: ``flock``'s
+    ``EWOULDBLOCK``/``EAGAIN`` on POSIX, ``_locking``'s ``EACCES`` (a locking
+    violation) on Windows. Anything else is a home with no locks."""
+    import errno
+    held = (errno.EWOULDBLOCK, errno.EAGAIN) if HOST.posix else (errno.EACCES,)
+    return exc.errno in held
+
+
+def hold_install_lock(wait_s: float | None = None) -> bool:
+    """One program per install. The first program to start holds
+    ``<otodock dir>/satellite.lock`` with the system's own file lock for its
+    whole life, and the system frees it when the process ends, however it
+    ends. A second program tries again every second for ``wait_s`` (an
+    update's restart frees it within seconds), then writes one line naming
+    the running program's process and answers False: it stops with exit
+    code 0. Never raises: any failure other than "another process holds it"
+    (the open, the lock call, the write of the number) starts the program
+    with one log line. The process id in the file is for that line alone;
+    nothing judges by it."""
+    global _install_lock_fd
+    wait = INSTALL_LOCK_WAIT_S if wait_s is None else wait_s
+    path = otodock_dir() / INSTALL_LOCK_NAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        logger.warning("The install's lock %s could not be opened (%s): this program starts without it", path, exc)
+        return True
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            _try_install_lock(fd)
+            break
+        except OSError as exc:
+            if not _install_lock_held(exc):
+                logger.warning("The install's lock %s cannot be taken here (%s): this program starts without it",
+                               path, exc)
+                os.close(fd)
+                return True
+        except Exception as exc:  # noqa: BLE001  # a lock that cannot be read never stops the program
+            logger.warning("The install's lock %s failed (%s): this program starts without it", path, exc)
+            os.close(fd)
+            return True
+        if time.monotonic() >= deadline:
+            holder = ""
+            with contextlib.suppress(Exception):
+                os.lseek(fd, 0, os.SEEK_SET)
+                holder = os.read(fd, 64).decode("ascii", "replace").strip().split("\n")[0]
+            os.close(fd)
+            logger.warning("Another OtoDock program already runs for this install, process %s. This one stops.",
+                           holder or "unknown")
+            return False
+        time.sleep(_INSTALL_LOCK_TRY_S)
+    _install_lock_fd = fd
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        if HOST.posix:
+            os.ftruncate(fd, len(f"{os.getpid()}\n"))
+    except OSError as exc:
+        logger.warning("The install's lock %s holds no process number (%s)", path, exc)
+    return True
+
+
 def relaunch_self() -> None:
     """(Re)start the satellite via the per-user service manager.
 
@@ -896,24 +991,28 @@ _DEFAULT_CONFIG_PATH = otodock_dir() / "satellite.conf"
 # this on any change to the satellite<->proxy contract; a purely additive frame
 # an older proxy can safely ignore needs a bump only when the proxy must gate
 # behaviour on it (e.g. satellite_supports_pty). Per-change history is in git.
-SATELLITE_VERSION = "0.5.197"
+SATELLITE_VERSION = "0.5.218"
+SHARED_CLI_START_SETTINGS_HASH = "dcfa53370700f3ef50f37897fbe9bf0ea1288f6009afd49e9f5d167a753360f6"
+SHARED_CODEX_START_SETTINGS_HASH = "e2b4a401409ea7d7328b0ece507ed080b5f14aad831c435a504318cb328c9482"
+SHARED_SYNC_RULES_HASH = "23a46405e2ce8ceac31d9236fca5e1e84ae3174c6d40752554ea15e81c3e2162"
+SHARED_FILE_HASH_HASH = "669db9c0d7435a2145485b1bb25827f24c64ffcc6ec99a5e1beb505db6782759"
 SHARED_MCP_PIN_HASH = "de9087df4defcd6d7e8fa4ba48691f3c59489e30798cef8ae7adfbc53b1fc515"
-SHARED_SESSION_HOME_HASH = "9aea03e2ea3a037755556fd300e9f11c90f37f0982a67f1132558be08f2d36c5"
-SHARED_SESSION_TEXT_HASH = "1da6b167ee9aa057355d928c1482410b423f1110a0900286324995aee7e35f87"
-SHARED_OUTBOUND_URL_HASH = "4af1675a1aedb59270d82f115e375eb1a0b12e8984f728dba208c8dfd610b8be"
+SHARED_SESSION_HOME_HASH = "0662aeb73e17d310b58bbfd557ed3ec6c28e8ffaffa992869ddfc1bb41520c1b"
+SHARED_SESSION_TEXT_HASH = "8b321254917fd39578469127c1e0ddcd962063c972e0cb21dc3c253b7557ec90"
+SHARED_OUTBOUND_URL_HASH = "15bd622f4277bda4ef2a8fa2365c8b9301f81d419dd26385eb20f1e24056b12f"
 SHARED_EXIT_AUTHORITY_HASH = "5752e2ea4f8eba4f0195c4d80f0c7064af6eec01b0b35de2bc3d6148960c006d"
 SHARED_EXIT_RELAY_HASH = "c8d87872160a401d8aa6d9bff451e65acc33e78c1dda55da5b6f2cde8a3ce40e"
 SHARED_HOST_RESOURCES_HASH = "a845ce9d3487477cdf08cabaaee6f7a14b89927792f5d723ef4b1535187b2d3b"
 SHARED_SANDBOX_NET_HASH = "de1c6df674edf8e849c03b3af5c4c1dfffd84217e1645a40abbb271f7ec50f00"
-SHARED_SANDBOX_RENDER_HASH = "4fa704d415aff2e634d2b2026b88dbe3a84a9bf6b95befa8cf218ee6d1ca4153"
+SHARED_SANDBOX_RENDER_HASH = "daffd0bfd55601f984e61b919f352f9f08a0b05945f1ee782a3e69d291631900"
 SHARED_LOOP_WATCHDOG_HASH = "3627e437d8e1d3c373c2a4f96a9f0cfe3978be4050850e56e71764f3358d2dc4"
-SHARED_LAYOUT_HASH = "2addd8b41902ccd73df4135667a276d215d83e635cc5d94587f764ba58d38ad9"
+SHARED_LAYOUT_HASH = "b983d50ef585f7f99913275933811903696633aa34de78631d64d385cc6bdc54"
 SHARED_TERMINAL_QUERIES_HASH = "3cbc0e533e4aef2d4a532f7e97117bb30a1cdc4bfcf73bad82aee1385e95e0ac"
-SHARED_STDIO_INTERCEPTOR_HASH = "d1695cca39afaed265daa9a5a8cdfd4837cfa095e473d865cac2991fbd527d36"
-SHARED_CODEX_APPROVALS_HASH = "44ec5c5b74db9887db72831c7f6b1c6f61c39c6f1f4bec44e852a1bf9ff8f661"
+SHARED_STDIO_INTERCEPTOR_HASH = "2791a3f11cbd50410443b53c9247943a0e67e042084bf680bc95df17a712f1b0"
+SHARED_CODEX_APPROVALS_HASH = "f99698b5adec30fe7ad1c7e500b39cee7bdb0f35f74bc75c2df51079544cb5f1"
 SHARED_APP_SERVER_CLIENT_HASH = "fd47d77ad68d1cb6fd9c3e1955401969c586a5f2b945c4a8f58c7e448f9f509b"
 SHARED_MCP_SYSTEM_DEPS_HASH = "a6de0494fcbd81b19397b9d9512156b2d63dfc65d4f102b13446ae0eac1051fe"
-SHARED_MCP_INSTALLER_HASH = "4575a3b3d0b50c67ef96d9c72676c0f8fe74695ad78bdddd3f393fcf98df89ff"
+SHARED_MCP_INSTALLER_HASH = "b27d1abd9b9dc658dafd927ab1bb76c107a1ac94a9151594d827c4c60737cc35"
 
 
 def _default_cli_bins() -> dict[str, str]:
@@ -971,8 +1070,10 @@ class SatelliteConfig:
         return self.cli_bins.get(binary) or binary
 
 
-def load_config(path: Path | None = None) -> SatelliteConfig:
-    """Load configuration from INI file."""
+def load_config(path: Path | None = None, *, machine_secret: str | None = None) -> SatelliteConfig:
+    """Load configuration from INI file. ``machine_secret``: the secret when
+    the file holds none (a compute machine on another server takes it on a
+    pipe, ``compute_link.take_secret``)."""
     config_path = path or _DEFAULT_CONFIG_PATH
     if not config_path.exists():
         raise FileNotFoundError(
@@ -994,7 +1095,7 @@ def load_config(path: Path | None = None) -> SatelliteConfig:
     own_copy = compute and (sat.get("files", fallback="") or "").strip().lower() == OWN_FILES
     return SatelliteConfig(
         machine_id=sat["machine_id"],
-        machine_secret=sat["machine_secret"],
+        machine_secret=sat["machine_secret"] if machine_secret is None else machine_secret,
         platform_url=sat["platform_url"],
         agents_dir=(
             Path(agents_str).expanduser() if agents_str

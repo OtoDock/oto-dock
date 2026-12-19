@@ -15,6 +15,7 @@ from core.layers.cli.settle import SettleController
 from core.layers.cli.translator import ClaudeCLIEventTranslator
 from core.remote import remote_reaper as rr
 from core.remote.remote_execution import RemoteExecutionLayer, RemoteSessionInfo
+from tests._away_rig import machine, machines_there
 from tests._timing import bound
 
 
@@ -40,7 +41,7 @@ def _engine_gone(machine_id: str, *, turn_active: bool = False) -> SimpleNamespa
 @pytest.fixture
 def world(monkeypatch):
     from core.session import session_manager, session_state
-    from services.remote import chat_move, switch_leftovers
+    from services.remote import chat_move, machine_sessions, switch_leftovers
     from services.scheduler import run_recovery
     closed: list[tuple[str, float]] = []
     spawning: set[str] = set()
@@ -60,8 +61,10 @@ def world(monkeypatch):
     monkeypatch.setattr(session_state, "cached_idle_timeout", AsyncMock(return_value=60.0))
     monkeypatch.setattr(session_state, "has_pending_prompt", lambda sid: False)
     monkeypatch.setattr(rr, "_idle_session_has_pending_work", lambda *a, **k: False)
-    sweeps = SimpleNamespace(recovery=AsyncMock(), move=AsyncMock(), leftovers=AsyncMock())
+    sweeps = SimpleNamespace(recovery=AsyncMock(), move=AsyncMock(), leftovers=AsyncMock(),
+                             terminals=AsyncMock())
     monkeypatch.setattr(run_recovery, "sweep_expired", sweeps.recovery)
+    monkeypatch.setattr(machine_sessions, "sweep_away_terminals", sweeps.terminals)
     monkeypatch.setattr(chat_move, "sweep", sweeps.move)
     monkeypatch.setattr(switch_leftovers, "sweep", sweeps.leftovers)
     rr._running.clear()
@@ -173,17 +176,20 @@ async def test_a_sweep_that_still_runs_holds_neither_the_tick_nor_the_reaping(wo
     await asyncio.sleep(0.02)
     assert world.sweeps.move.await_count == 1
     assert world.sweeps.recovery.await_count == 2 and world.sweeps.leftovers.await_count == 2
+    assert world.sweeps.terminals.await_count == 2
     stuck.set()
     await rr.settle()
 
 
 @pytest.mark.asyncio
-async def test_an_away_machines_open_turn_is_ended_for_its_reader_before_the_close(world, monkeypatch):
-    """A held turn silent past the turn ceiling while its machine is away:
-    the close alone told the reader nothing, and a turn with a tool open
-    waited for ever."""
+async def test_an_away_machines_open_turn_is_ended_for_its_reader_before_the_close(
+        world, temp_db, monkeypatch):
+    """A held turn of a machine away past its day: the close alone told the
+    reader nothing, and a turn with a tool open waited for ever."""
     import config as app_config
     from services.remote import machine_sessions
+    machines_there(monkeypatch)
+    away = machine(seen_hours=30)
     monkeypatch.setattr(app_config, "CLAUDE_TIMEOUT", 100)
     monkeypatch.setattr(world.layer._cm, "is_connected", lambda mid: False, raising=False)
     monkeypatch.setattr(world.layer._cm, "is_session_in_grace", lambda mid, sid: True, raising=False)
@@ -198,11 +204,43 @@ async def test_an_away_machines_open_turn_is_ended_for_its_reader_before_the_clo
         order.append(f"closed:{sid}")
         await real_close(sid)
     world.layer.close_session = _close
-    world.layer._sessions["s-away"] = _idle("m-away", turn_active=True)
-    world.layer._sessions["s-idle"] = _idle("m-away")
+    world.layer._sessions["s-away"] = _idle(away, turn_active=True)
+    world.layer._sessions["s-idle"] = _idle(away)
     await rr.reap_once()
     await rr.settle()
-    assert order == ["turn ended:m-away", "closed:s-away", "closed:s-idle"]
+    assert order == [f"turn ended:{away}", "closed:s-away", "closed:s-idle"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_turn_waits_for_its_machine_up_to_the_machines_day(world, temp_db, monkeypatch):
+    """A turn held for a machine that is away is kept within the machine's
+    day (``away_day``), past the turn ceiling too: back within it, its
+    report takes the turn up. Past the day it is ended for its reader, then
+    closed. An idle session of an away machine and a connected machine's
+    turn are judged as before."""
+    import config as app_config
+    from services.remote import machine_sessions
+    there = machines_there(monkeypatch)
+    within, past, back = machine(seen_hours=3), machine(seen_hours=30), machine(seen_hours=3)
+    there.add(back)
+    monkeypatch.setattr(app_config, "CLAUDE_TIMEOUT", 100)
+    monkeypatch.setattr(world.layer._cm, "is_connected", lambda mid: mid == back, raising=False)
+    monkeypatch.setattr(world.layer._cm, "is_session_in_grace", lambda mid, sid: mid != back,
+                        raising=False)
+    ended: list[str] = []
+
+    async def _end(layer, info):
+        ended.append(info.machine_id)
+    monkeypatch.setattr(machine_sessions, "end_away_turn", _end)
+    for mid in (within, past, back):
+        world.layer._sessions[f"turn-{mid}"] = _idle(mid, turn_active=True)
+    world.layer._sessions["idle-within"] = _idle(within)
+    await rr.reap_once()
+    await rr.settle()
+    assert ended == [past]
+    assert sorted(sid for sid, _ in world.closed) == sorted(
+        [f"turn-{past}", f"turn-{back}", "idle-within"])
+    assert set(world.layer._sessions) == {f"turn-{within}"}
 
 
 @pytest.mark.asyncio
@@ -217,6 +255,35 @@ async def test_a_connected_machines_turn_is_closed_as_before(world, monkeypatch)
     await rr.reap_once()
     await rr.settle()
     assert ended == [] and [sid for sid, _ in world.closed] == ["s-dead"]
+
+
+@pytest.mark.asyncio
+async def test_a_machine_whose_day_cannot_be_read_keeps_its_sessions_for_the_tick(world, monkeypatch):
+    """The reaper reaps nothing of a machine whose day it could not read at
+    that tick: its held turn is neither ended nor closed, nor its idle
+    session. Another machine's are reaped as before."""
+    import config as app_config
+    from services.remote import away_day, machine_sessions
+    monkeypatch.setattr(app_config, "CLAUDE_TIMEOUT", 100)
+    monkeypatch.setattr(world.layer._cm, "is_connected", lambda mid: mid == "m-ok", raising=False)
+    monkeypatch.setattr(world.layer._cm, "is_session_in_grace", lambda mid, sid: mid == "m-dark",
+                        raising=False)
+
+    def _unread(machine_id):
+        raise RuntimeError("the store did not answer")
+    monkeypatch.setattr(away_day, "away", _unread)
+    ended: list[str] = []
+
+    async def _end(layer, info):
+        ended.append(info.machine_id)
+    monkeypatch.setattr(machine_sessions, "end_away_turn", _end)
+    world.layer._sessions["turn-dark"] = _idle("m-dark", turn_active=True)
+    world.layer._sessions["idle-dark"] = _idle("m-dark")
+    world.layer._sessions["idle-ok"] = _idle("m-ok")
+    await rr.reap_once()
+    await rr.settle()
+    assert ended == [] and [sid for sid, _ in world.closed] == ["idle-ok"]
+    assert set(world.layer._sessions) == {"turn-dark", "idle-dark"}
 
 
 # ---------------------------------------------------------------------------
@@ -272,3 +339,106 @@ async def test_an_event_of_the_turns_stream_restarts_the_idle_seconds():
     finally:
         await stream.aclose()
         await asyncio.sleep(0)   # the stop the closed stream sends goes out on its own task
+
+
+_KEEP_ALIVE = {"type": "keep_alive"}
+
+
+@pytest.mark.asyncio
+async def test_a_keep_alive_line_moves_neither_clock_of_the_turn():
+    """Claude Code's liveness line is no event of the turn: the turn's
+    silence and the session's idle seconds count through it, and the next
+    real event restarts them."""
+    layer, info = _held(idle_s=100.0)
+    info.last_event_at = before = info.last_activity
+    translator = ClaudeCLIEventTranslator(info.session_id)
+    info.engine_state = ClaudeRemoteState(
+        translator=translator, settle=SettleController(info.session_id, 0, translator))
+    info.current_send_command_id = "cmd-1"
+    info.event_queue.put_nowait({**_KEEP_ALIVE, "_command_id": "cmd-1"})
+    stream = layer._adapter(info).stream_turn(info, layer._cm)
+    nxt = asyncio.ensure_future(stream.__anext__())
+    try:
+        await _until(info.event_queue.empty)
+        await asyncio.sleep(0)
+        assert not nxt.done()
+        assert info.last_activity == before and info.last_event_at == before
+        assert layer.session_idle_seconds("s-1") > 99.0
+        info.event_queue.put_nowait({"type": "stream_event", "_command_id": "cmd-1", "event": {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "On it."}}})
+        await asyncio.wait_for(nxt, 5)
+        assert layer.session_idle_seconds("s-1") < bound(5.0)
+    finally:
+        if not nxt.done():
+            nxt.cancel()
+            await asyncio.gather(nxt, return_exceptions=True)
+        await stream.aclose()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_keep_alive_line_slides_no_skip_valve(monkeypatch):
+    """The turn's foreign-skip valve slides on an event of the turn, never on
+    a liveness line."""
+    from core.layers.cli import remote as cli_remote
+    slid: list[int] = []
+    monkeypatch.setattr(cli_remote.ForeignSkipGate, "note_event", lambda self: slid.append(1))
+    layer, info = _held(idle_s=100.0)
+    translator = ClaudeCLIEventTranslator(info.session_id)
+    info.engine_state = ClaudeRemoteState(
+        translator=translator, settle=SettleController(info.session_id, 0, translator))
+    info.current_send_command_id = "cmd-1"
+    info.event_queue.put_nowait({**_KEEP_ALIVE, "_command_id": "cmd-1"})
+    stream = layer._adapter(info).stream_turn(info, layer._cm)
+    nxt = asyncio.ensure_future(stream.__anext__())
+    try:
+        await _until(info.event_queue.empty)
+        await asyncio.sleep(0)
+        assert slid == []
+        info.event_queue.put_nowait({"type": "stream_event", "_command_id": "cmd-1", "event": {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "On it."}}})
+        await asyncio.wait_for(nxt, 5)
+        assert slid == [1]
+    finally:
+        if not nxt.done():
+            nxt.cancel()
+            await asyncio.gather(nxt, return_exceptions=True)
+        await stream.aclose()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_the_peek_after_a_steered_result_reads_past_a_keep_alive_line():
+    """The frame after a steered result is the turn's own, never a liveness
+    line, and the line moves no idle clock."""
+    from core.layers.cli.remote import _peek_after_result
+    _layer, info = _held(idle_s=100.0)
+    before = info.last_activity
+    frame = {"type": "system", "subtype": "init", "_command_id": "cmd-2"}
+    info.event_queue.put_nowait(dict(_KEEP_ALIVE))
+    info.event_queue.put_nowait(frame)
+    assert await _peek_after_result(info, "cmd-2") == frame
+    info.last_activity = before
+    info.event_queue.put_nowait(dict(_KEEP_ALIVE))
+    assert await _peek_after_result(info, "cmd-2") is None
+    assert info.last_activity == before
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_hears_only_keep_alive_lines_between_turns_is_still_reaped(monkeypatch):
+    """The one reader between turns reads them as nobody's lines and moves
+    no activity clock, so the idle reaper still closes the session."""
+    from core.remote.remote_bg_commands import read_between_turns
+    from core.session import session_state
+    monkeypatch.setattr(session_state, "has_pending_prompt", lambda sid: False)
+    monkeypatch.setattr(rr, "_idle_session_has_pending_work", lambda *a, **k: False)
+    layer, info = _held(idle_s=10_000.0)
+    before = info.last_activity
+    for _ in range(3):
+        info.event_queue.put_nowait(dict(_KEEP_ALIVE))
+    progressed, census = await read_between_turns(info, layer._cm, quiet_s=0, source="t")
+    assert not progressed and dict(census) == {"neutral": 3}
+    assert info.last_activity == before
+    assert rr._verdict(layer, "s-1", info, time.monotonic(), 60.0) == rr.REAP

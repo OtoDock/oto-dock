@@ -1,0 +1,169 @@
+{
+ "answers": {
+  "knowledge/facts.md": {
+   "both": null,
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": null
+  },
+  "knowledge/shared": {
+   "both": null,
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": null
+  },
+  "knowledge/shared/lib-src": {
+   "both": [
+    "lib-src",
+    ""
+   ],
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": [
+    "lib-src",
+    ""
+   ]
+  },
+  "knowledge/shared/lib-src/guide.md": {
+   "both": [
+    "lib-src",
+    ""
+   ],
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": [
+    "lib-src",
+    ""
+   ]
+  },
+  "knowledge/shared/lib-src/marketing-extra/plan.md": {
+   "both": [
+    "lib-src",
+    ""
+   ],
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": [
+    "lib-src",
+    ""
+   ]
+  },
+  "knowledge/shared/lib-src/marketing/plan.md": {
+   "both": [
+    "lib-src",
+    "marketing"
+   ],
+   "empty": null,
+   "marketing": [
+    "lib-src",
+    "marketing"
+   ],
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": [
+    "lib-src",
+    ""
+   ]
+  },
+  "knowledge/shared/lib-src/marketing/q3/plan.md": {
+   "both": [
+    "lib-src",
+    "marketing"
+   ],
+   "empty": null,
+   "marketing": [
+    "lib-src",
+    "marketing"
+   ],
+   "nested": [
+    "lib-src",
+    "marketing/q3"
+   ],
+   "none": null,
+   "other-source": null,
+   "whole-folder": [
+    "lib-src",
+    ""
+   ]
+  },
+  "knowledge/shared/other-src/doc.md": {
+   "both": null,
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": [
+    "other-src",
+    ""
+   ],
+   "whole-folder": null
+  },
+  "workspace/shared/lib-src/x.md": {
+   "both": null,
+   "empty": null,
+   "marketing": null,
+   "nested": null,
+   "none": null,
+   "other-source": null,
+   "whole-folder": null
+  }
+ },
+ "libraries": {
+  "both": [
+   [
+    "other-src",
+    "x"
+   ],
+   [
+    "lib-src",
+    "marketing"
+   ],
+   [
+    "lib-src",
+    ""
+   ]
+  ],
+  "empty": [],
+  "marketing": [
+   [
+    "lib-src",
+    "marketing"
+   ]
+  ],
+  "nested": [
+   [
+    "lib-src",
+    "marketing/q3"
+   ]
+  ],
+  "none": null,
+  "other-source": [
+   [
+    "other-src",
+    ""
+   ]
+  ],
+  "whole-folder": [
+   [
+    "lib-src",
+    ""
+   ]
+  ]
+ }
+}

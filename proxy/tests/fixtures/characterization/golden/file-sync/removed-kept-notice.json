@@ -1,0 +1,22 @@
+{
+ "1": [
+  "Recover a file",
+  "The version of “file-1.md” on studio-pc is kept in the Recover bin, because the file was deleted or moved."
+ ],
+ "2": [
+  "Recover files",
+  "2 files on studio-pc were deleted or moved. Their versions are kept in the Recover bin: file-1.md and file-2.md."
+ ],
+ "3": [
+  "Recover files",
+  "3 files on studio-pc were deleted or moved. Their versions are kept in the Recover bin: file-1.md, file-2.md and file-3.md."
+ ],
+ "4": [
+  "Recover files",
+  "4 files on studio-pc were deleted or moved. Their versions are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 1 more."
+ ],
+ "7": [
+  "Recover files",
+  "7 files on studio-pc were deleted or moved. Their versions are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 4 more."
+ ]
+}

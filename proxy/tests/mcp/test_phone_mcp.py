@@ -17,8 +17,9 @@ from tests._paths import CUSTOM_MCPS
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch):
     path = CUSTOM_MCPS / "phone-mcp" / "make_call_server.py"
+    monkeypatch.syspath_prepend(str(path.parent))  # its sibling ``_refusal`` imports by bare name
     spec = importlib.util.spec_from_file_location("phone_mcp_make_call_server", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

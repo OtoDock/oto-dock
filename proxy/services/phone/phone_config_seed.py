@@ -1,7 +1,8 @@
 """One-time seed: populate audio + phone settings and the built-in providers.
 
 Runs at proxy startup. Settings are written only for keys missing from
-platform_settings; audio providers seed idempotently (ON CONFLICT).
+platform_settings, and once for a value an earlier release seeded whose default
+changed since; audio providers seed idempotently (ON CONFLICT).
 
 Phone routes are NOT seeded here — a route requires a phone_server FK, which
 is provisioned via the admin UI + adapter. The platform ships with zero
@@ -14,11 +15,17 @@ import logging
 import os
 from datetime import datetime, timezone
 
+import config
 from adapters.phone import PHONE_CONTEXT, PHONE_OUTBOUND
 from storage import database as task_store
 from storage.pg import get_conn
 
 logger = logging.getLogger("phone_config_seed")
+
+#: The longest a dictation through the platform's speech provider runs, in
+#: seconds, when no admin set ``audio_chat_stt_max_seconds``. Nothing ends a
+#: dictation on silence, so this is the guard against a microphone left on.
+DICTATION_MAX_SECONDS = 900
 
 # Default audio (shared chat+call) + phone (call-only) settings, seeded only
 # when the key is absent.
@@ -64,8 +71,7 @@ _DEFAULT_SETTINGS: dict[str, str] = {
     # (user_audio_prefs.wake_word_enabled, default off). Threshold is the
     # spotter's acoustic trigger probability — RAISE it to cut false
     # accepts, lower toward the model default 0.25 if wakes are missed.
-    # 0.35 missed real accented speech in live testing (2026-08-14);
-    # 0.30 is the field-tuned default.
+    # 0.35 misses real accented speech; 0.30 is the tuned default.
     "audio_wake_word_enabled": "true",
     "audio_wake_word_threshold": "0.30",
     # Per-line sensitivity for the PLATFORM ("hey OtoDock") keyword lines
@@ -76,14 +82,14 @@ _DEFAULT_SETTINGS: dict[str, str] = {
     # these defaults in code and are never emitted.
     "audio_wake_word_platform_boost": "2.0",
     "audio_wake_word_platform_threshold": "0.20",
-    # The same pair for the AGENT-NAME lines (2026-09-11, measured on an
-    # operator's real recordings: an accented "hey personal assistant" went
-    # from 14 % to 30 % recall with these riders and a beam of 8, with zero
-    # false fires on control speech; boost above 3 pollutes the beam).
+    # The same pair for the AGENT-NAME lines (measured on real recordings:
+    # an accented "hey personal assistant" went from 14 % to 30 % recall
+    # with these riders and a beam of 8, with zero false fires on control
+    # speech; boost above 3 pollutes the beam).
     "audio_wake_word_agent_boost": "2.0",
     "audio_wake_word_agent_threshold": "0.20",
     # Chat STT defaults (per-VAD/limits for the WS session)
-    "audio_chat_stt_max_seconds": "300",
+    "audio_chat_stt_max_seconds": str(DICTATION_MAX_SECONDS),
     "audio_tts_max_chars_per_request": "5000",
     "audio_tts_rate_limit_chars_per_min": "10000",
     "audio_transcribe_max_upload_mb": "100",
@@ -112,12 +118,12 @@ _DEFAULT_SETTINGS: dict[str, str] = {
     "phone_turn_incomplete_timeout_s": "2.0",
     "phone_turn_classifier_grace_s": "0.0",
     "phone_turn_classifier_lang_map": "",
-    # groq since 2026-08-25 (operator decision after live A/B): the text
-    # classifier judges sentence completeness better than SmartTurn's
-    # audio prosody in EVERY tested language, English included (SmartTurn
-    # dispatched "Final thing I wanted to ask here is" as complete). The
-    # dispatcher still falls back to smart_turn automatically when no
-    # Groq relay/key is configured.
+    # groq since 2026-08-25: the text classifier judges sentence
+    # completeness better than SmartTurn's audio prosody in EVERY tested
+    # language, English included (SmartTurn dispatched "Final thing I
+    # wanted to ask here is" as complete). The dispatcher still falls
+    # back to smart_turn automatically when no Groq relay/key is
+    # configured.
     "phone_turn_classifier_default_backend": "groq",
     # Fillers — phone. Enable/disable is per-route (phone_routes
     # backchannel_mode / thinking_filler_mode toggles); these tune timing.
@@ -263,6 +269,23 @@ _DEFAULT_PROVIDERS = [
 #: rows (a JSON list): a later explicit pick of the same id stays.
 FORMER_DEFAULTS_WALKED = "audio_former_defaults_walked"
 
+# Every value an earlier release seeded for a plain setting whose default
+# changed since: a stored value that is one of them follows the current default
+# once, at the first boot that knows it, and the marker keeps each pair walked,
+# so an admin's later pick of the same value stays. A value no release seeded is
+# an admin's and stays. A release that changes such a default adds the value it
+# replaces here, never the current one, and every key here has its current
+# default in _DEFAULT_SETTINGS.
+FORMER_SETTING_DEFAULTS: dict[str, frozenset[str]] = {
+    # "60" in releases before 1.9.0, "300" from 1.9.0 to 2.0.
+    "audio_chat_stt_max_seconds": frozenset({"60", "300"}),
+}
+
+#: The pairs of FORMER_SETTING_DEFAULTS the boot walk has passed (a JSON list of
+#: "key=value"). No ``audio_`` prefix: the audio settings route neither lists
+#: nor writes it.
+FORMER_SETTING_DEFAULTS_WALKED = "former_setting_defaults_walked"
+
 # Every call prompt an earlier release seeded (the dashboard's Restore Default
 # wrote the oldest), as ``_prompt_digest`` of the text: a stored prompt that
 # still reads as one of them was never edited and follows the adapter's
@@ -304,6 +327,36 @@ def remap_shipped_call_prompts() -> list[str]:
         task_store.set_platform_setting(key, _DEFAULT_SETTINGS[key])
         logger.info("%s read as an earlier release's default; it follows the current text", key)
         changed.append(key)
+    return changed
+
+
+def remap_former_setting_defaults(stored: dict[str, str]) -> list[str]:
+    """The boot walk over FORMER_SETTING_DEFAULTS: a value in ``stored`` (the
+    settings as they were before this boot's seed, so a key seeded now is
+    never walked) that an earlier release seeded takes the current default,
+    once per pair. Returns the keys changed."""
+    try:
+        walked = json.loads(stored.get(FORMER_SETTING_DEFAULTS_WALKED) or "[]")
+    except (TypeError, ValueError):
+        walked = []
+    done = {pair for pair in walked if isinstance(pair, str)} if isinstance(walked, list) else set()
+    forced = config.forced_settings()
+    # A forced key is neither walked nor marked: a write to it is dropped,
+    # and the row under the force is walked at the first boot after the
+    # force is gone, so it never comes back holding a former default.
+    pairs = {f"{key}={value}" for key, values in FORMER_SETTING_DEFAULTS.items() if key not in forced
+             for value in values}
+    changed: list[str] = []
+    for key, values in FORMER_SETTING_DEFAULTS.items():
+        value = (stored.get(key) or "").strip()
+        if key in forced or value not in values or f"{key}={value}" in done:
+            continue
+        task_store.set_platform_setting(key, _DEFAULT_SETTINGS[key])
+        logger.info("%s read as an earlier release's default %s; it follows the current one, %s",
+                    key, value, _DEFAULT_SETTINGS[key])
+        changed.append(key)
+    if not pairs <= done:
+        task_store.set_platform_setting(FORMER_SETTING_DEFAULTS_WALKED, json.dumps(sorted(done | pairs)))
     return changed
 
 
@@ -395,8 +448,10 @@ def _seed_audio_providers() -> None:
 def seed_phone_config() -> None:
     """Seed audio/phone settings + the built-in audio providers.
 
-    Idempotent: settings are only written for keys absent from DB; providers
-    insert with ON CONFLICT DO NOTHING.
+    Idempotent: settings are only written for keys absent from DB, besides
+    the one-time walk over the defaults earlier releases seeded
+    (``remap_former_setting_defaults``); providers insert with ON CONFLICT DO
+    NOTHING.
     """
     existing = task_store.get_all_platform_settings()
     seeded_settings = 0
@@ -412,5 +467,10 @@ def seed_phone_config() -> None:
 
     if seeded_settings:
         logger.info("Seeded %s audio/phone settings", seeded_settings)
+    # Must never kill boot, as the other boot walks.
+    try:
+        remap_former_setting_defaults(existing)
+    except Exception:
+        logger.exception("former setting defaults walk failed (non-fatal)")
 
     _seed_audio_providers()

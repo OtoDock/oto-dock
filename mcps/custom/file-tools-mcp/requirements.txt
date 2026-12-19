@@ -18,7 +18,6 @@ dwml==0.3
 et-xmlfile==2.0.0
 flatbuffers==25.12.19
 fonttools==4.62.1
-greenlet==3.5.5
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.28.1
@@ -46,7 +45,6 @@ openpyxl==3.1.5
 packaging==26.1
 pillow==13.0.0
 platformdirs==4.9.6
-playwright==1.63.0
 pooch==1.9.0
 protobuf==7.34.1
 pycparser==3.0
@@ -54,7 +52,6 @@ pydantic==2.13.3
 pydantic-core==2.46.3
 pydantic-settings==2.14.2
 pydyf==0.12.1
-pyee==13.0.1
 pygments==2.20.0
 pyjwt==2.15.1
 pymatting==1.1.15

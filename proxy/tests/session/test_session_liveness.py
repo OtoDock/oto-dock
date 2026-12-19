@@ -1,4 +1,4 @@
-"""The session liveness authority (``core/session/session_state.py``): what
+"""The session liveness authority (``core/session/state/liveness.py``): what
 makes a session id live, the token floor a session's current life sets, and
 the closing marks every registry pop leaves.
 
@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 from core.session import session_state
+from core.session.state import liveness
 
 
 @pytest.fixture(autouse=True)
@@ -27,8 +28,8 @@ def _clean():
 def clock(monkeypatch):
     """The tables' clock, advanced by the test."""
     state = {"now": 1000.0}
-    monkeypatch.setattr(session_state, "_now", lambda: state["now"])
-    monkeypatch.setattr(session_state, "_next_sweep", 0.0)
+    monkeypatch.setattr(liveness, "_now", lambda: state["now"])
+    monkeypatch.setattr(liveness, "_next_sweep", 0.0)
     return state
 
 
@@ -206,7 +207,7 @@ class TestStartMarks:
 
         async def _impl(session_id, config):
             seen["live"] = session_state.session_is_live(session_id)
-            seen["starting"] = session_id in session_state._starting
+            seen["starting"] = session_state.is_starting(session_id)
             seen["floor"] = session_state._session_token_floor.get(session_id)
 
         monkeypatch.setattr(layer, "_start_session_impl", _impl)
@@ -434,7 +435,7 @@ class TestReadoptionMarks:
     def test_reported_sids_are_marked_by_context_and_engine(self):
         from auth.path_policy import SecurityContext
         from core import placement
-        from services.scheduler.run_recovery import _mark_reported_starting
+        from services.scheduler.run_readopt import _mark_reported_starting
         with_ctx, no_ctx, codex, direct = _sid(), _sid(), _sid(), _sid()
         ctx = SecurityContext(role="manager", username="", agent="pa", is_admin_agent=False,
                               placement=placement.PlacementCapabilities(
@@ -482,11 +483,13 @@ class TestReadoptionMarks:
         process's token still passes and an earlier life's does not."""
         from unittest.mock import MagicMock
 
+        from core.remote import remote_resume
         from core.remote.remote_execution import RemoteExecutionLayer
         from core.session import session_manager
         layer = RemoteExecutionLayer(MagicMock())
         monkeypatch.setattr(session_manager, "_remote_layer", layer)
         monkeypatch.setattr(layer, "_restore_adopted_credentials", lambda *a, **k: None)
+        monkeypatch.setattr(remote_resume, "may_take_back", lambda sid: True)
         sid = _sid()
         session_state.mark_starting(sid, 60)
         minted = int(time.time()) - 3600  # the process's token, an hour old
@@ -495,7 +498,9 @@ class TestReadoptionMarks:
                                        mode="ask", token_floor=minted)
         try:
             assert session_state.get_session_mode(sid) == "ask"
-            assert layer._sessions[sid].mode == "ask"
+            # The engine's own mode is not known after a restart: its next
+            # reply's start sends the session's (``sync_engine_mode``).
+            assert layer._sessions[sid].mode == ""
             assert session_state.session_token_refusal({"sid": sid, "iat": minted}) == ""
             assert session_state.session_token_refusal({"sid": sid, "iat": minted - 10}) == "stale"
         finally:
@@ -506,11 +511,13 @@ class TestReadoptionMarks:
     async def test_the_adoption_clears_the_mark(self, monkeypatch):
         from unittest.mock import MagicMock
 
+        from core.remote import remote_resume
         from core.remote.remote_execution import RemoteExecutionLayer
         from core.session import session_manager
         layer = RemoteExecutionLayer(MagicMock())
         monkeypatch.setattr(session_manager, "_remote_layer", layer)
         monkeypatch.setattr(layer, "_restore_adopted_credentials", lambda *a, **k: None)
+        monkeypatch.setattr(remote_resume, "may_take_back", lambda sid: True)
         sid = _sid()
         session_state.mark_starting(sid, 60)
         assert await layer.adopt_idle_session(machine_id="m1", session_id=sid, agent_name="pa",

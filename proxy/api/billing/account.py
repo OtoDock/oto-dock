@@ -59,8 +59,8 @@ def _callback_uri() -> str:
     if not base:
         raise HTTPException(
             500,
-            "This install has no public address. Set DASHBOARD_PUBLIC_URL in config.env "
-            "(.env on a Docker install) and restart.",
+            "This install has no public address. Set DASHBOARD_PUBLIC_URL in config.env, "
+            "or in .env on a Docker install, and restart.",
         )
     return f"{base}/v1/account/connect/callback"
 

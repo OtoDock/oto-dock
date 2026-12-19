@@ -31,7 +31,7 @@
   },
   {
    "chat_id": "<id1>",
-   "error": "The machine running this chat is not answering. Your message above was not delivered; send it again in a moment.",
+   "error": "The machine running this chat is not answering. Your message above was not delivered. Send it again in a moment.",
    "reason": "target_unavailable",
    "type": "warmup_failed"
   },
@@ -49,9 +49,7 @@
   "mode_changes": [],
   "model_changes": [],
   "prepared_resume": [],
-  "reconnect_waits": [
-   "<id2>"
-  ],
+  "reconnect_waits": [],
   "started": []
  },
  "slots": {

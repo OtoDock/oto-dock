@@ -39,6 +39,7 @@ from .otodock_proto import (
     T_OPENED,
     T_OUTPUT,
     T_RESIZE,
+    T_WAITING,
     encode,
     encode_json,
     read_frame,
@@ -46,10 +47,30 @@ from .otodock_proto import (
 
 logger = logging.getLogger("satellite")
 
+#: How often a resume that waits for the chat's reply asks the platform again.
+_ASK_AGAIN_S = 1.0
+
+#: A resume whose wait reached the turn's own ceiling.
+REPLY_STILL_RUNS = "The reply in the dashboard is still running. Run the command again once it is done."
+
 # Bounded output buffer per connection (frames). Local + fast, so overflow only
 # happens if the terminal client truly wedges — then we drop with a log rather
 # than stall the PTY read (which would also stall the proxy mirror).
 _OUT_QUEUE_MAX = 4096
+
+
+def _turn_running(resp: dict) -> bool:
+    return resp.get("type") == "local_session_error" and resp.get("code") == "turn_running"
+
+
+async def _client_left(reader: asyncio.StreamReader, timeout: float) -> bool:
+    """Whether the waiting client closed its end within ``timeout``. It sends
+    nothing before the open is answered, so a read that ends is its leaving."""
+    try:
+        data = await asyncio.wait_for(reader.read(1), timeout)
+    except asyncio.TimeoutError:
+        return False
+    return not data
 
 
 def socket_path() -> Path:
@@ -522,7 +543,7 @@ class LocalControlServer:
                 return
 
             try:
-                resp = await self.ws.request_local_session(args)
+                resp = await self._open_when_free(reader, writer, args)
             except asyncio.TimeoutError:
                 await self._reply_error(
                     writer, "the platform did not respond — please try again"
@@ -534,6 +555,8 @@ class LocalControlServer:
                     writer, "internal error contacting the platform"
                 )
                 return
+            if resp is None:
+                return  # the client left while it waited: nothing was opened
 
             if resp.get("type") == "local_session_error":
                 await self._reply_error(
@@ -602,6 +625,29 @@ class LocalControlServer:
                     await self.ws.send_local_detached(session_id)
             with contextlib.suppress(Exception):
                 writer.close()
+
+    async def _open_when_free(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                              args: dict) -> dict | None:
+        """The platform's answer to the open. While the chat's reply still
+        runs (the named answer ``turn_running``) the client is told once and
+        the platform is asked again every ``_ASK_AGAIN_S``, up to the turn's
+        own ceiling (``wait_s``). A client that leaves (Ctrl-C) ends the wait
+        with nothing opened: None. A platform older than this program never
+        names the answer, and its refusal is passed on as before."""
+        ask = {**args, "wait": True}
+        resp = await self.ws.request_local_session(ask)
+        if not _turn_running(resp):
+            return resp
+        writer.write(encode_json(T_WAITING, {"reason": resp.get("reason") or ""}))
+        await writer.drain()
+        deadline = asyncio.get_running_loop().time() + float(resp.get("wait_s") or 7200)
+        while _turn_running(resp):
+            if asyncio.get_running_loop().time() >= deadline:
+                return {"type": "local_session_error", "reason": REPLY_STILL_RUNS}
+            if await _client_left(reader, _ASK_AGAIN_S):
+                return None
+            resp = await self.ws.request_local_session(ask)
+        return resp
 
     @staticmethod
     async def _reply_error(writer: asyncio.StreamWriter, reason: str) -> None:

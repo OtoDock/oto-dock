@@ -1,9 +1,8 @@
 """Schema for the MCP domain: MCP state and config, agent MCPs and skills,
-ssh hosts, instances, assignment requests and the auto-update log.
+ssh hosts, instances, assignment requests, the auto-update log and tool jobs.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 import json
@@ -32,6 +31,9 @@ def init_mcp(conn) -> None:
     # An admin's "Keep running" on a Docker tool: its container never sleeps
     # (services/containers/idle.py).
     conn.execute("ALTER TABLE mcp_state ADD COLUMN IF NOT EXISTS keep_running BOOLEAN NOT NULL DEFAULT FALSE")
+    # An admin's memory limit for a Docker tool ("2g"...; '' = the tool's own,
+    # services/mcp/compose_rewrite.memory_limit).
+    conn.execute("ALTER TABLE mcp_state ADD COLUMN IF NOT EXISTS mem_limit TEXT NOT NULL DEFAULT ''")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS agent_mcps (
             agent_name TEXT NOT NULL,
@@ -190,8 +192,9 @@ def init_mcp_tool_listings(conn) -> None:
 def init_mcp_autoupdate(conn) -> None:
     """Weekly MCP auto-update run log."""
     # --- Automatic MCP updates run log (services/mcp/mcp_autoupdate.py) ---
-    # One row per MCP touched in a weekly run. `status`:
-    #   updated | no_change | skipped_in_use | failed | held | needs_approval
+    # One row per MCP touched in a weekly run, and per app or agent whose
+    # newer version the community catalogs' run looked at. `status`:
+    #   updated | no_change | skipped_in_use | failed | held | needs_approval | waits_for_admin | waits
     # (the last two: a `.hold` marker, a catalog source change left to the
     # admin). `run_id` groups a single run; `trigger` is 'auto' (weekly) or
     # 'manual'. Pruned by the daily retention sweep.
@@ -209,6 +212,10 @@ def init_mcp_autoupdate(conn) -> None:
             ts TEXT NOT NULL
         )
     """)
+    # The apps and agents of the community catalogs' weekly run joined it:
+    # which kind a row is, and its name as a person reads it.
+    conn.execute("ALTER TABLE mcp_auto_update_log ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE mcp_auto_update_log ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_autoupdate_ts ON mcp_auto_update_log(ts DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_autoupdate_run ON mcp_auto_update_log(run_id)")
 
@@ -323,3 +330,63 @@ def _drop_retired_memory_skill_rows(conn) -> None:
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT memory_usage_rows")
         logger.exception("memory skill rows migration failed: will retry next startup")
+
+
+def init_tool_jobs(conn) -> None:
+    """A tool call whose work may outlast its caller's wait
+    (``services/tool_jobs``): a tool's own job, or a press's job. A row
+    lives while its job runs and seven days after it ended, or until the day
+    its tool kept it for (a draft's fourteen). The job's key
+    is kept only as its hash; ``owner`` is the fee's owner written at the
+    job's open, never read again from the session."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tool_jobs (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            mcp TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            chat_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            machine_id TEXT NOT NULL DEFAULT '',
+            in_platform BOOLEAN NOT NULL DEFAULT FALSE,
+            person TEXT NOT NULL DEFAULT '',
+            person_name TEXT NOT NULL DEFAULT '',
+            set_up_by TEXT NOT NULL DEFAULT '',
+            set_up_by_name TEXT NOT NULL DEFAULT '',
+            cap TEXT NOT NULL DEFAULT '',
+            key_hash TEXT NOT NULL DEFAULT '',
+            owner TEXT NOT NULL DEFAULT '{}',
+            arguments TEXT NOT NULL DEFAULT '{}',
+            app_id TEXT NOT NULL DEFAULT '',
+            action_id TEXT NOT NULL DEFAULT '',
+            presser TEXT NOT NULL DEFAULT '',
+            flight TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL,
+            fraction REAL,
+            message TEXT NOT NULL DEFAULT '',
+            asked TEXT NOT NULL DEFAULT '',
+            asked_by TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            answer TEXT NOT NULL DEFAULT '',
+            fee_counted BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            ended_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tool_jobs_live ON tool_jobs (session_id) "
+                 "WHERE ended_at = ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tool_jobs_chat ON tool_jobs (chat_id)")
+    # A job's work a later call names (a draft finished later): its name, the
+    # first job that claimed it, and the day until which its row is kept.
+    conn.execute("ALTER TABLE tool_jobs ADD COLUMN IF NOT EXISTS ref TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE tool_jobs ADD COLUMN IF NOT EXISTS keep_until TEXT NOT NULL DEFAULT ''")
+    # A Docker tool's call the platform's door holds (``services/containers/
+    # door_jobs.py``): no key, and no session holds it once handed on.
+    conn.execute("ALTER TABLE tool_jobs ADD COLUMN IF NOT EXISTS door BOOLEAN NOT NULL DEFAULT FALSE")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_jobs_ref ON tool_jobs (agent, ref) WHERE ref <> ''")
+    # The provider had started a stopped job's work: its count is kept on the
+    # row, so every later end, a restart's among them, reads it.
+    conn.execute("ALTER TABLE tool_jobs ADD COLUMN IF NOT EXISTS made BOOLEAN NOT NULL DEFAULT FALSE")

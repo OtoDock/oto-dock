@@ -31,6 +31,8 @@ import httpx
 import psycopg
 
 import config
+from auth import github_reach
+from core.session.visibility import SCOPE_AGENT, SCOPE_USER
 from services.mcp import mcp_registry
 from services.oauth import credential_resolver
 from services.oauth.oauth_account_store import (
@@ -159,7 +161,7 @@ def _prepare_create(
     invalid = [e for e in (selected_events or []) if e not in catalog_keys]
     if invalid:
         raise SubscriptionError(
-            f"unknown event keys: {invalid} (valid: {sorted(catalog_keys)})",
+            f"unknown event keys: {invalid}. The keys it knows: {sorted(catalog_keys)}",
             status=400,
         )
     if not selected_events:
@@ -182,9 +184,8 @@ def _prepare_create(
     for evk, entry in zip(selected_events, gated, strict=False):
         if entry.get("admin_only") and not (caller_is_admin and scope == "service"):
             raise SubscriptionPermissionError(
-                f"event {evk!r} is admin-only: it requires an admin creating "
-                f"an agent-scope (service) subscription on a platform "
-                f"service account",
+                f"event {evk!r} is for admins: an admin must create it as an "
+                "agent subscription on a platform service account",
             )
     if any(e.get("delivery", "user") == "bot" for e in gated):
         bot_extra = _resolve_account_extra(
@@ -196,9 +197,9 @@ def _prepare_create(
             bot_keys = [k for k, e in zip(selected_events, gated, strict=False)
                         if e.get("delivery", "user") == "bot"]
             raise SubscriptionError(
-                f"events {bot_keys} are delivered to the company bot and need "
-                f"a bot-install credential — the bot-install flow is not yet "
-                f"available on this account",
+                f"events {bot_keys} go to the company's bot, so they need the "
+                "bot's install credential. This account cannot install the bot "
+                "yet",
                 status=400,
             )
 
@@ -280,8 +281,8 @@ def _prepare_create(
     )
     if effective_mode == "relay" and not config.DASHBOARD_PUBLIC_URL:
         raise SubscriptionError(
-            "DASHBOARD_PUBLIC_URL must be set for hosted event delivery "
-            "(the relay needs a reachable URL to forward events to)",
+            "DASHBOARD_PUBLIC_URL must be set for events through the hosted "
+            "relay, which needs an address it can reach to forward them",
             status=400,
         )
     return vendor_target, target_kind, kind_entry, effective_mode
@@ -746,7 +747,7 @@ async def _vendor_create(
     create_block = registration_call(webhooks_block, row.get("target_kind") or "", "create")
     if not create_block:
         raise SubscriptionError(
-            "manifest declares registration.mode=auto but no registration.create block",
+            "the tool's manifest.json sets registration.mode=auto but has no registration.create block",
             status=500,
         )
     token, account_extra = await run_db(
@@ -915,7 +916,7 @@ async def _call_vendor(
             ) from e
     if resp.status_code not in expected:
         raise VendorAPIError(
-            f"vendor returned unexpected status {resp.status_code} (expected {sorted(expected)})",
+            f"the vendor answered {resp.status_code}, not one of {sorted(expected)}",
             vendor_status=resp.status_code,
             vendor_body=resp.text,
         )
@@ -940,12 +941,12 @@ def _username_for(owner_sub: str) -> str:
     """
     if not owner_sub:
         raise SubscriptionError(
-            "user-scope subscription requires a user_sub", status=400,
+            "A personal subscription needs the person who owns it.", status=400,
         )
     username = task_store.get_username_by_sub(owner_sub)
     if not username:
         raise SubscriptionError(
-            f"could not resolve username for user_sub {owner_sub!r}", status=500,
+            f"OtoDock could not find the username of {owner_sub!r}, who owns this subscription.", status=500,
         )
     return username
 
@@ -958,6 +959,48 @@ def service_account(mcp_name: str, agent: str, account_label: str) -> credential
     if not account_label or not agent:
         return None
     return credential_resolver.pick_account(mcp_name, agent, account_choices={mcp_name: account_label})
+
+
+def trigger_reaches(sub: dict, trigger: dict) -> tuple[github_reach.Reach | None, github_reach.Reach | None]:
+    """The GitHub reaches an event must fall within to fire a trigger of
+    this subscription, on the trigger's agent (``credential_resolver.
+    binding_reach``, ``None`` where no list narrows). First the list of the
+    account the event arrived through on that agent: the subscription's own
+    account, a person's own entry for it (the set's default when the set
+    does not hold it), or the agent's own row of that label for a service
+    subscription. What the agent hears through an account is what it may
+    reach through it. Then the list of the account the fired work would run
+    as there: the identity its run resolves in
+    (``account_context.credential_identity``, the agent's own on an agent
+    whose people use its accounts), on that identity's default account,
+    since a fired run is handed none. Each list that exists holds the event.
+    Synchronous store reads."""
+    from services.mcp import account_context
+    mcp_name = str(sub.get("mcp_name") or "")
+    choice = {mcp_name: str(sub.get("account_label") or "")}
+    if str(sub.get("scope") or "user") == "service":
+        agent, owner = str(sub.get("agent") or ""), None
+        arrived = credential_resolver.binding_reach(
+            mcp_name, agent, user_sub=None, task_scope=SCOPE_AGENT, account_choices=choice)
+    else:
+        agent, owner = str(trigger.get("agent") or ""), str(sub.get("owner") or "")
+        arrived = credential_resolver.binding_reach(
+            mcp_name, agent, user_sub=owner, task_scope=SCOPE_USER, account_choices=choice)
+    runs_as = account_context.credential_identity(agent, owner, mount_scope=SCOPE_USER if owner else SCOPE_AGENT)
+    return arrived, credential_resolver.binding_reach(
+        mcp_name, agent, user_sub=runs_as.sub, task_scope=runs_as.scope)
+
+
+def event_in_reach(reach: github_reach.Reach | None, event: Any) -> bool:
+    """Whether an event may fire a trigger under that reach: without a list
+    every event, with one only an event of a listed repository, never one
+    that names none. Every action of a trigger is held alike (a task, an
+    app's wake, a notification). Read only changes nothing: an event is a
+    read."""
+    if reach is None or not reach.repositories:
+        return True
+    name = github_reach.normalize(str((getattr(event, "target", None) or {}).get("id") or ""))
+    return bool(name) and name in reach.repositories
 
 
 def service_row_covers(mcp_name: str, agent: str, account_label: str, installation_id: str) -> bool:
@@ -1013,8 +1056,8 @@ def _resolve_token_or_raise(
     path = account_token_path(token_dir, account_label)
     if not path.exists():
         raise SubscriptionError(
-            f"OAuth token file not found for {provider_id}/{account_label} "
-            f"(owner={username!r})",
+            f"no OAuth token file for {provider_id}/{account_label}, owned "
+            f"by {username!r}",
             status=400,
         )
     payload = _read_oauth_token(path)
@@ -1026,7 +1069,7 @@ def _resolve_token_or_raise(
     token = payload.get("access_token", "")
     if not token:
         raise SubscriptionError(
-            f"OAuth token has no access_token field for {provider_id}/{account_label}",
+            f"The sign-in saved for {provider_id}/{account_label} holds no token. Connect the account again.",
             status=400,
         )
     # A token the MCP server's own authorization server issued is meant for
@@ -1036,7 +1079,7 @@ def _resolve_token_or_raise(
     if isinstance(extra, dict) and extra.get("flow") == MCP_AUTHORIZATION_FLOW:
         raise SubscriptionError(
             f"The {provider_id} account {account_label!r} signed in through the MCP "
-            "server's own authorization server; its token serves the MCP server only. "
+            "server's own authorization server, so its token serves that server only. "
             "Events need an account connected through OtoDock or the vendor's app.",
             status=400,
         )

@@ -46,6 +46,7 @@ const fs = require("fs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
+const { guardScript, isOwnAddress, ownOrigins } = require("./own_origins.js");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -120,9 +121,9 @@ function sanitizeTakeName(name) {
 // ffmpeg argv for a take — VIDEO ONLY, always. Audio is captured by a
 // SEPARATE single-input ffmpeg (buildAudioArgs) and muxed at stop
 // (buildMuxArgs): a combined x11grab+raw-PCM process is a triple trap with
-// this pinned static build (verified live) — PCM on stdin makes it deaf to
-// SIGINT/SIGTERM, and either way the zero-based PCM pts fight x11grab's
-// wallclock pts, so its dup/drop logic compresses the video timeline.
+// this pinned static build — PCM on stdin makes it deaf to SIGINT/SIGTERM,
+// and either way the zero-based PCM pts fight x11grab's wallclock pts, so
+// its dup/drop logic compresses the video timeline.
 function buildRecordArgs({ display, width, height, fps, crf, drawMouse, outPath }) {
   return [
     "-hide_banner", "-loglevel", "warning",
@@ -162,9 +163,8 @@ function buildMuxArgs(videoPath, audioPath, offset, outPath) {
 // of real hardware (the studio display has none) and the mic permission
 // prompt auto-accepts — no bubble on camera. Chrome opens the file lazily at
 // EACH capture start, so overwriting it between turns swaps the next
-// utterance without a relaunch (verified live). Default is
-// play-once-then-silence (%noloop): a looping prompt would re-trigger STT
-// before its silence endpoint fires.
+// utterance without a relaunch. Default is play-once-then-silence (%noloop):
+// a looping prompt would re-trigger STT before its silence endpoint fires.
 function fakeMicArgs(wavPath, loop) {
   return [
     "--use-fake-device-for-media-stream",
@@ -576,10 +576,24 @@ function originList(name) {
   return raw.split(";").map((v) => v.trim()).filter(Boolean);
 }
 
-// The studio drives a raw CDP attach that @playwright/mcp's context.route
-// never sees, so the two origin lists it honours for the everyday tools are
+// The one switch on the studio and the address OtoDock knows as its own.
+// As shipped it allows: the studio may open this OtoDock itself, because
+// filming it is the studio's job. Turned to refuse, the start, every
+// studio_goto and every address a page leads to are refused there
+// (assertStudioUrlAllowed), and every page of the studio's context is
+// guarded (guardStudioContext). The everyday tools refuse the address apart
+// (own_origins.js) and never read this switch. The skill's sentence on the
+// studio says what it holds.
+const OWN_ADDRESS = { refused: false };
+
+// May the studio open this address: the one answer for its start address,
+// every studio_goto and every address a page leads its main frame to. The
+// studio drives a raw CDP attach that @playwright/mcp's context.route never
+// sees, so the two origin lists it honours for the everyday tools are
 // applied here with the same semantics: a blocked match refuses, and when an
-// allow-list is set anything outside it refuses (deny wins on both).
+// allow-list is set anything outside it refuses (deny wins on both). While
+// OWN_ADDRESS refuses, the address OtoDock knows as its own is refused
+// before both.
 function assertStudioUrlAllowed(rawUrl) {
   let u;
   try {
@@ -589,6 +603,9 @@ function assertStudioUrlAllowed(rawUrl) {
   }
   if (!/^https?:$/.test(u.protocol)) {
     throw new Error("studio_goto takes http(s) URLs only");
+  }
+  if (OWN_ADDRESS.refused && isOwnAddress(u.href)) {
+    throw new Error(`${u.origin} is this OtoDock's own address: the studio does not open it`);
   }
   const hit = (name) => originList(name).some((e) => originEntryRegex(e).test(u.href));
   if (hit("PLAYWRIGHT_MCP_BLOCKED_ORIGINS")) {
@@ -600,6 +617,27 @@ function assertStudioUrlAllowed(rawUrl) {
       `${u.origin} is outside this agent's allowed origins; ask the admin to add it`,
     );
   }
+}
+
+// Every page of the studio's context: while OWN_ADDRESS refuses, a document
+// of OtoDock's own address is emptied before its scripts run (a redirect, a
+// frame or a tab brought it), and a main frame led to an address the studio
+// may not open goes blank.
+async function guardStudioContext(context) {
+  const own = ownOrigins();
+  if (own.length && OWN_ADDRESS.refused) await context.addInitScript(guardScript(own));
+  context.on("page", watchStudioPage);
+}
+
+function watchStudioPage(page) {
+  page.on("framenavigated", (frame) => {
+    if (frame !== page.mainFrame() || !/^https?:/.test(frame.url())) return;
+    try {
+      assertStudioUrlAllowed(frame.url());
+    } catch (_) {
+      page.goto("about:blank").catch(() => {});
+    }
+  });
 }
 
 // True when something answers on the display's unix socket.
@@ -721,6 +759,7 @@ class Studio {
     if (this.s) {
       throw new Error(`a studio is already running on :${this.s.display} — studio_stop first`);
     }
+    if (opts.url) assertStudioUrlAllowed(opts.url);
     if (process.platform !== "linux") throw new Error("the capture studio requires Linux (Xvfb/X11)");
     const width = Math.round(opts.width || 1920);
     const height = Math.round(opts.height || 1080);
@@ -873,7 +912,8 @@ class Studio {
       ];
       if (!audio) chromeArgs.push("--mute-audio");
       if (fakeMic) chromeArgs.push(...fakeMicArgs(fakeMic.wav, fakeMic.loop));
-      chromeArgs.push(opts.url || "about:blank");
+      // The start address opens once the guards hold (below).
+      chromeArgs.push("about:blank");
       const chromeEnv = { ...process.env, DISPLAY: `:${display}` };
       if (audio) chromeEnv.PULSE_SINK = audio.sink;
       const chrome = spawn(chromeBin, chromeArgs, { stdio: "ignore", env: chromeEnv });
@@ -900,7 +940,9 @@ class Studio {
         }
       }
       const context = browser.contexts()[0];
+      await guardStudioContext(context);
       const page = context.pages()[0] || (await context.newPage());
+      watchStudioPage(page);
       await page.bringToFront();
 
       const x11 = new X11Client();
@@ -931,7 +973,10 @@ class Studio {
         await page.emulateMedia({ colorScheme: opts.theme });
         this.s.theme = opts.theme;
       }
-      if (opts.url) await this._settleAfterNav();
+      if (opts.url) {
+        await page.goto(opts.url, { waitUntil: "load" });
+        await this._settleAfterNav();
+      }
 
       const dpr = await this._dpr();
       return [
@@ -1650,6 +1695,6 @@ module.exports = {
   keycodeForKeysym, mergeToolsResult,
   buildHandshake, parseSetup, buildQueryExtension, buildGetKeyboardMapping,
   buildGetInputFocus, buildFakeInput, overlayScript, X11Client,
-  assertStudioUrlAllowed, originEntryRegex,
+  assertStudioUrlAllowed, originEntryRegex, guardStudioContext, watchStudioPage, Studio, OWN_ADDRESS,
   DISPLAY_CANDIDATES: displayCandidates(), ZOOM_LADDER, POINTER_STYLES,
 };

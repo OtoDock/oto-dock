@@ -34,7 +34,7 @@ function spanIndices(run: ActivityRun): number[] {
  * (tool / thinking / subagent / bgcommand), expanding to the real cards.
  *
  * The chip is a single muted line on the chat background (no card border):
- * finished runs show "N steps" (+ amber "M failed"), thinking-only runs show
+ * finished runs show "N steps" (+ red "M failed"), thinking-only runs show
  * "Thought", live runs pulse with "Working · {the agent's newest words}"
  * (`headline`: the running step's title only when the span has no note).
  * The span's latest progress note reads as one faint line under the
@@ -108,7 +108,7 @@ export default function ActivityGroup({
             </svg>
             <span className="font-medium shrink-0">{steps}</span>
             {run.failedCount > 0 && (
-              <span className="text-status-warning-fg shrink-0">{'·'} {run.failedCount} failed</span>
+              <span className="text-status-danger-fg shrink-0">{'·'} {run.failedCount} failed</span>
             )}
           </>
         ) : (

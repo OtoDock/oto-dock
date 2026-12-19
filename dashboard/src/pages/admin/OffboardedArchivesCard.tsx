@@ -8,6 +8,8 @@ import { apiJson, withMessage } from '../../lib/http/apiJson'
 import { useDialogs } from '../../components/ui/dialogs'
 import { Input } from '../../components/ui/Field'
 import { CARD } from '../../components/ui/classes'
+import { SettingsUnread } from './PlatformPage.shared'
+import { detailSentence } from '../../lib/http/serverSentence'
 
 // The archive of removed people (Setup → System Settings): when a person is
 // deleted, their folders on every agent move into the archive. The sweep
@@ -42,7 +44,7 @@ function useOffboardedArchives() {
 const day = (iso: string) => (iso ? new Date(iso).toLocaleDateString() : '')
 
 export default function OffboardedArchivesCard({
-  enabled, days, onEnabledChange, onDaysChange, onSaveDays, stateOf, forcedKeys,
+  enabled, days, onEnabledChange, onDaysChange, onSaveDays, stateOf, forcedKeys, unread,
 }: {
   enabled: boolean
   days: string
@@ -52,6 +54,8 @@ export default function OffboardedArchivesCard({
   /** The tab's save state per setting (`useSaveState().stateOf`). */
   stateOf: (key: string) => SaveStatus
   forcedKeys: string[]
+  /** The settings were not read: the two settings stay inert and say so. */
+  unread: boolean
 }) {
   const dialogs = useDialogs()
   const qc = useQueryClient()
@@ -61,7 +65,7 @@ export default function OffboardedArchivesCard({
     mutationFn: async (username: string) => {
       const res = await apiFetch(`/v1/admin/offboarded/${encodeURIComponent(username)}`, { method: 'DELETE' })
       const body = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(body.detail || 'The archive was not deleted. Try again.')
+      if (!res.ok) throw new Error(detailSentence(body.detail) || 'The archive was not deleted. Try again.')
       return body as { username: string; bytes: number }
     },
     onSuccess: (r) => {
@@ -84,6 +88,7 @@ export default function OffboardedArchivesCard({
   return (
     <div className={`${CARD} p-5 space-y-5`}>
       <h3 className="text-sm font-semibold text-primary">Archive of removed people</h3>
+      {unread && <SettingsUnread />}
 
       <SettingRow
         label="Delete old archives"
@@ -100,7 +105,7 @@ export default function OffboardedArchivesCard({
           type="checkbox"
           aria-label="Delete old archives"
           checked={enabled}
-          disabled={enabledForced}
+          disabled={unread || enabledForced}
           onChange={(e) => onEnabledChange(e.target.checked)}
           className="h-4 w-4 accent-action"
         />
@@ -122,7 +127,7 @@ export default function OffboardedArchivesCard({
             onBlur={onSaveDays}
             min={0}
             max={3650}
-            disabled={!enabled || daysForced}
+            disabled={unread || !enabled || daysForced}
             className="max-w-20 text-right"
           />
         </div>

@@ -1,0 +1,88 @@
+{
+ "all-at-once": {
+  "answer": {
+   "detail": "name, prompt, timeout_seconds, notification_mode, notify_severity, notify_audience cannot be null"
+  },
+  "body": {
+   "name": null,
+   "notification_mode": null,
+   "notify_audience": null,
+   "notify_severity": null,
+   "prompt": null,
+   "timeout_seconds": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "name": {
+  "answer": {
+   "detail": "name cannot be null"
+  },
+  "body": {
+   "name": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "notification_mode": {
+  "answer": {
+   "detail": "notification_mode cannot be null"
+  },
+  "body": {
+   "notification_mode": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "notify_audience": {
+  "answer": {
+   "detail": "notify_audience cannot be null"
+  },
+  "body": {
+   "notify_audience": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "notify_severity": {
+  "answer": {
+   "detail": "notify_severity cannot be null"
+  },
+  "body": {
+   "notify_severity": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "prompt": {
+  "answer": {
+   "detail": "prompt cannot be null"
+  },
+  "body": {
+   "prompt": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "timeout_seconds": {
+  "answer": {
+   "detail": "timeout_seconds cannot be null"
+  },
+  "body": {
+   "timeout_seconds": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "with-a-timing-null": {
+  "answer": {
+   "detail": "name cannot be null"
+  },
+  "body": {
+   "name": null,
+   "run_at": null
+  },
+  "changed": {},
+  "status": 400
+ }
+}

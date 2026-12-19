@@ -6,9 +6,9 @@ drains the session queue — events the dying CLI flushed during the kill window
 must not leak into the next auto-resumed turn. A GRACEFUL codex abort reuses
 the same ``abort`` wire frame but keeps its producer ALIVE to consume the
 closing turn's tail (terminal turn event included); draining on its ack would
-steal that terminal event and strand the producer until its timeout. Observed
-live 2026-07-09 (session b998cc06): the ack lands ~100ms after the interrupt,
-squarely inside the window where codex's terminal event is still in flight.
+steal that terminal event and strand the producer until its timeout. The ack
+lands ~100ms after the interrupt, squarely inside the window where codex's
+terminal event is still in flight.
 """
 
 import asyncio

@@ -478,7 +478,7 @@ class TestApproveWithInstanceId:
         by_id = {i["id"]: i for i in mcp_store.get_mcp_instances("prometheus")}
         assert "test-agent" in by_id[second]["agents"]
         assert "test-agent" not in by_id[first]["agents"]
-        assert "admin-selected" in (updated["install_log"] or "")
+        assert "which the admin chose when approving" in (updated["install_log"] or "")
 
     def test_wrong_mcp_instance_id_400s_before_any_transition(self, temp_db):
         """An instance belonging to ANOTHER MCP is rejected — and the row
@@ -710,7 +710,7 @@ class TestAdminAgentInstallZeroInstances:
         assert len(result["created_requests"]) == 1
         req = result["created_requests"][0]
         assert req["status"] == "install_failed"
-        assert "Create an instance" in (req["install_log"] or "")
+        assert "needs an instance before an agent can use it" in (req["install_log"] or "")
         assert result["ready_mcps"] == []
         # The enable was rolled back — no non-functional row for the UI.
         from storage.mcp import mcp_store

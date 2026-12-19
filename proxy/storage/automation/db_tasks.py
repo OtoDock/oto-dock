@@ -6,6 +6,7 @@ synchronous (called via ``asyncio.to_thread`` from async code).
 """
 
 import contextlib
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,33 +19,40 @@ def create_run(run_id: str, task_id: str, agent: str, trigger_type: str,
                trigger_source: str | None, prompt: str,
                task_type: str | None = None,
                scope: str = "agent", created_by: str | None = None,
-               spender_sub: str | None = None) -> None:
+               spender_sub: str | None = None, role_cap: str = "") -> None:
     """Write a run row. ``spender_sub`` is its task's recorded spender
-    (``core/config/spender.py``), copied as it is."""
+    (``core/config/spender.py``) and ``role_cap`` the role it keeps
+    (``auth/providers.work_cap``), each copied as it is."""
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO task_runs (id, task_id, agent, trigger_type, trigger_source,
-               status, prompt_preview, prompt_text, task_type, scope, created_by, spender_sub)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               status, prompt_preview, prompt_text, task_type, scope, created_by, spender_sub,
+               role_cap)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (run_id, task_id, agent, trigger_type, trigger_source,
-             run_status.PENDING, prompt[:200], prompt, task_type, scope, created_by, spender_sub),
+             run_status.PENDING, prompt[:200], prompt, task_type, scope, created_by, spender_sub,
+             role_cap or ""),
         )
         conn.commit()
 
 
-def update_run(run_id: str, *, status: str | None = None, output_text: str | None = None,
+def update_run(run_id: str, *, output_text: str | None = None,
                error_message: str | None = None, session_id: str | None = None,
                started_at: str | None = None, completed_at: str | None = None,
                duration_ms: int | None = None, cost_usd: float | None = None,
                chat_id: str | None = None,
                background_pending: int | None = None,
-               execution_target: str | None = None) -> None:
-    """Write the given columns of a run. ``execution_target`` is where the
-    run actually ran (``local`` or a machine id), stamped when its layer is
-    bound."""
+               execution_target: str | None = None,
+               judged_chat_id: str | None = None) -> None:
+    """Write the given columns of a run, never its status: a run's status is
+    written by ``create_run``, ``open_round``, ``end_run``, ``end_many`` and
+    the person's turn on a finished task chat (``reopen_for_person_turn``).
+    ``execution_target`` is where the run actually ran (``local`` or a
+    machine id), stamped when its layer is bound; ``judged_chat_id`` the
+    chat a check's run judged."""
     fields: list[tuple[str, Any]] = []
-    if status is not None:
-        fields.append(("status", status))
+    if judged_chat_id is not None:
+        fields.append(("judged_chat_id", judged_chat_id))
     if execution_target is not None:
         fields.append(("execution_target", execution_target))
     if background_pending is not None:
@@ -73,14 +81,216 @@ def update_run(run_id: str, *, status: str | None = None, output_text: str | Non
     with get_conn() as conn:
         conn.execute(sql, values)
         conn.commit()
-    if status is not None and run_status.is_terminal(status):
-        _tell_finished(run_id, status)
+
+
+#: The columns an end may write beside the status.
+_END_COLUMNS = frozenset({
+    "output_text", "error_message", "session_id", "completed_at", "duration_ms",
+    "cost_usd", "chat_id", "background_pending",
+})
+
+
+#: A run's report to its delegator (``task_runs.report_state``): none, owed
+#: since its first end, sent once (``services/scheduler/run_end.send``).
+REPORT_OWED, REPORT_SENT = "owed", "sent"
+#: The longest report shape kept (``report_ending``): what the send reads
+#: back, never the output or the prompt.
+REPORT_SHAPE_MAX = 4096
+
+
+def _shape_json(shape: dict | None) -> str:
+    if not shape:
+        return ""
+    text = json.dumps(shape, sort_keys=True, default=str)
+    if len(text.encode()) > REPORT_SHAPE_MAX:
+        raise ValueError(f"a report shape over {REPORT_SHAPE_MAX} bytes")
+    return text
+
+
+def end_run(run_id: str, status: str, *, owes_report: bool = False,
+            shape: dict | None = None, **fields: Any) -> dict | None:
+    """End a run still live, in one statement: of every writer that races to
+    end it, one is answered with the row and the others with None. The
+    answer's ``first_end`` says whether the run had not ended before (no
+    ``completed_at``): a finished run a person's turn took up again ends a
+    second time, and only a first end pages anybody or owes a report. Only
+    the columns the caller hands in are written. ``owes_report``: the run
+    has a delegator; a first end of a row that owed nothing yet writes
+    ``owed`` (and ``shape``, the report's shape, when given) in the same
+    statement, and the answer's ``owes`` says it did. No end clears a
+    report's state. A first end handed no ``completed_at`` writes the time
+    itself, so the next end of the row is never a first end."""
+    if not run_status.is_terminal(status):
+        raise ValueError(f"not an end: {status!r}")
+    unknown = set(fields) - _END_COLUMNS
+    if unknown:
+        raise ValueError(f"not a column an end writes: {sorted(unknown)}")
+    stamped = bool(fields.get("completed_at"))
+    cols = [("status", status)] + [(k, v) for k, v in fields.items()
+                                   if v is not None and (k != "completed_at" or stamped)]
+    sets = ", ".join(f"{k}=%s" for k, _ in cols)
+    if not stamped:
+        sets += ", completed_at = CASE WHEN o.first_end THEN %s ELSE t.completed_at END"
+        cols.append(("completed_at", datetime.now(timezone.utc).isoformat()))
+    ending = _shape_json(shape)
+    with get_conn() as conn:
+        row = conn.execute(
+            f"""UPDATE task_runs t SET {sets},
+                       report_state = CASE WHEN o.owes THEN %s ELSE t.report_state END,
+                       report_ending = CASE WHEN o.owes AND %s <> '' THEN %s ELSE t.report_ending END
+                  FROM (SELECT id, (completed_at IS NULL OR completed_at = '') AS first_end,
+                               ((completed_at IS NULL OR completed_at = '') AND report_state = ''
+                                AND %s) AS owes
+                          FROM task_runs WHERE id=%s AND status = ANY(%s) FOR UPDATE) o
+                 WHERE t.id = o.id AND t.status = ANY(%s) RETURNING t.*, o.first_end, o.owes""",
+            [v for _, v in cols] + [REPORT_OWED, ending, ending, bool(owes_report), run_id,
+                                    sorted(run_status.LIVE), sorted(run_status.LIVE)],
+        ).fetchone()
+        conn.commit()
+    if row is None:
+        return None
+    _tell_finished(run_id, status)
+    return dict(row)
+
+
+def write_report_shape(run_id: str, shape: dict) -> bool:
+    """The shape of a report still owed, written once: refused (False) on a
+    row not owed or with a shape already. A ``retire`` the frame marked
+    first is kept."""
+    with get_conn() as conn:
+        n = conn.execute(
+            """UPDATE task_runs SET report_ending = (%s::jsonb || jsonb_build_object('retire',
+                     COALESCE(COALESCE(NULLIF(report_ending, ''), '{}')::jsonb -> 'retire',
+                              'false'::jsonb)))::text
+                WHERE id = %s AND report_state = %s
+                  AND NOT (COALESCE(NULLIF(report_ending, ''), '{}')::jsonb ? 'status')""",
+            (_shape_json(shape), run_id, REPORT_OWED),
+        ).rowcount
+        conn.commit()
+    return n > 0
+
+
+def mark_report_retire(run_id: str) -> bool:
+    """The frame's word that its own rule would retire the run's definition
+    now, on a row whose report is still owed: the send retires it then.
+    False when the row owes nothing (never, or sent already): the frame
+    retires it itself."""
+    with get_conn() as conn:
+        n = conn.execute(
+            """UPDATE task_runs SET report_ending =
+                      (COALESCE(NULLIF(report_ending, ''), '{}')::jsonb
+                       || '{"retire": true}'::jsonb)::text
+                WHERE id = %s AND report_state = %s""",
+            (run_id, REPORT_OWED),
+        ).rowcount
+        conn.commit()
+    return n > 0
+
+
+def report_sent(run_id: str, *, chat_id: str = "", event_data: str = "",
+                record: dict | None = None) -> dict | None:
+    """The send's one transaction: the report's state ``owed`` to ``sent``
+    (the compare-and-set that makes a send once), and with ``chat_id`` the
+    ``delegate_result`` event row (``event_data``) and, given, the wake
+    ``record``'s first store on that chat. Answers the run's row as the
+    compare-and-set left it (its ``report_ending`` carries the frame's
+    ``retire``) and whether the record was stored (``stored``), or None
+    when the report was not owed: then nothing is written. The event row
+    is written by this function's own INSERT, so that it rides the one
+    transaction, beside ``db_chats.add_chat_message``, which writes an
+    event row the same way: a change to one of the two needs the other."""
+    from storage.chat import db_chat_wakes
+    with get_conn() as conn:
+        row = conn.execute(
+            "UPDATE task_runs SET report_state = %s WHERE id = %s AND report_state = %s RETURNING *",
+            (REPORT_SENT, run_id, REPORT_OWED),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return None
+        stored = False
+        if chat_id and event_data:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                """INSERT INTO chat_messages (chat_id, role, content, event_type, event_data,
+                       author_sub, created_at) VALUES (%s, 'event', '', 'delegate_result', %s, '', %s)""",
+                (chat_id, event_data, now))
+            conn.execute("UPDATE chats SET updated_at = %s WHERE id = %s", (now, chat_id))
+            if record is not None:
+                stored = db_chat_wakes.append_record_on(conn, chat_id, record)
+        conn.commit()
+    return {**dict(row), "stored": stored}
+
+
+def owed_runs() -> list[dict]:
+    """The runs whose report is owed, oldest end first."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM task_runs WHERE report_state = %s ORDER BY COALESCE(completed_at, '')",
+            (REPORT_OWED,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def next_round_of_chat(chat_id: str, run_id: str) -> dict | None:
+    """The first run of ``chat_id`` whose round opened after ``run_id``
+    ended, None for none (or a run with no end)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT t.* FROM task_runs t, task_runs o
+                WHERE o.id = %s AND COALESCE(o.completed_at, '') <> ''
+                  AND t.chat_id = %s AND t.id <> o.id
+                  AND COALESCE(t.started_at, '') > o.completed_at
+                ORDER BY t.started_at LIMIT 1""",
+            (run_id, chat_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def owed_reports_of_chat(chat_id: str, run_id: str) -> list[dict]:
+    """The other runs of ``chat_id`` whose report is owed: ``id`` and
+    ``completed_at`` each."""
+    if not chat_id:
+        return []
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, completed_at FROM task_runs WHERE chat_id = %s AND id <> %s "
+            "AND report_state = %s",
+            (chat_id, run_id, REPORT_OWED),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def open_round(run_id: str, *, started_at: str, chat_id: str, session_id: str) -> bool:
+    """A run's round opens: ``running``, its start, its chat and its session
+    in one statement, on a row still live. False: the run ended meanwhile,
+    and the round opens nothing."""
+    with get_conn() as conn:
+        n = conn.execute(
+            "UPDATE task_runs SET status=%s, started_at=%s, chat_id=%s, session_id=%s "
+            "WHERE id=%s AND status = ANY(%s)",
+            (run_status.RUNNING, started_at, chat_id, session_id, run_id, sorted(run_status.LIVE)),
+        ).rowcount
+        conn.commit()
+    return n > 0
+
+
+def stamp_running(run_id: str, *, started_at: str) -> bool:
+    """A run with no round of its own (an app's handler or step) starts:
+    ``running`` and its start, on a row still live."""
+    with get_conn() as conn:
+        n = conn.execute(
+            "UPDATE task_runs SET status=%s, started_at=%s WHERE id=%s AND status = ANY(%s)",
+            (run_status.RUNNING, started_at, run_id, sorted(run_status.LIVE)),
+        ).rowcount
+        conn.commit()
+    return n > 0
 
 
 # The listeners told after a terminal write commits (the platform catalog's
-# ``tasks`` feed, APPS.md). Every writer of a terminal status while the
-# platform runs goes through ``update_run`` or ``fail_live_run``, and both come
-# here; the vocabulary is ``storage/automation/run_status.py``.
+# ``tasks`` feed, ``run_wait``). Every end comes here: ``end_run`` for one
+# run, ``end_many`` for the nets; the vocabulary is
+# ``storage/automation/run_status.py``.
 _run_finished_hooks: list = []
 
 
@@ -106,76 +316,40 @@ def list_orphaned_runs() -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def fail_live_run(run_id: str, reason: str) -> bool:
-    """Fail a run still live, in one statement: of two that race to end a
-    run, one is told it did, and that one reports it."""
-    return _end_live_run(run_id, run_status.FAILED, reason)
-
-
-def cancel_live_run(run_id: str, reason: str) -> bool:
-    """A person stopped a run still live that no task of this process
-    drives (it waits for its reopen or its replay): cancelled, in the one
-    statement ``fail_live_run`` uses, so one of two that end it is told."""
-    return _end_live_run(run_id, run_status.CANCELLED, reason)
-
-
-def _end_live_run(run_id: str, status: str, reason: str) -> bool:
-    with get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE task_runs SET status=%s, error_message=%s, completed_at=%s "
-            "WHERE id=%s AND status = ANY(%s)",
-            (status, reason, datetime.now(timezone.utc).isoformat(), run_id,
-             sorted(run_status.LIVE)),
-        )
-        conn.commit()
-        ended = cur.rowcount > 0
-    if ended:
-        _tell_finished(run_id, status)
-    return ended
-
-
 #: Why a run nothing takes up again ends at a restart, as its row and the
 #: task history say it (``services/scheduler/run_recovery.RUN_CUT`` is the
 #: same sentence).
 RUN_CUT_REASON = "Cut short when the platform restarted"
 
 
-def mark_orphaned_runs_failed(
-    reason: str = RUN_CUT_REASON, exclude_ids: list[str] | None = None,
-) -> int:
-    """Mark task_runs stuck in running/pending as failed (proxy restart recovery).
-
-    ``exclude_ids`` skips rows the recovery path has parked for re-adoption
-    (Mode C) so they aren't blind-failed out from under it.
-
-    Returns the number of rows updated.  Idempotent — safe to call on every
-    startup even if no runs are orphaned.
-    """
+def end_many(reason: str = RUN_CUT_REASON, exclude_ids: list[str] | None = None) -> int:
+    """End the live runs nothing takes up again (the boot's and the
+    shutdown's net): ``failed`` with ``reason``, but a finished run a
+    person's turn took up again ends ``completed``, the word its turn's
+    close writes. ``exclude_ids`` skips rows the recovery path has parked
+    for re-adoption (Mode C). An app handler's run follows its delivery row,
+    which survives the restart, and is never ended here. Each ended row's
+    listeners are told; nobody is paged and nothing is reported. Returns the
+    number of rows ended."""
     from services.scheduler import task_kinds
     now = datetime.now(timezone.utc).isoformat()
-    # An app handler's run follows its delivery row, which survives the
-    # restart (APPS.md "Handlers") — never blind-failed here.
     with get_conn() as conn:
-        if exclude_ids:
-            cur = conn.execute(
-                "UPDATE task_runs SET status=%s, "
-                "error_message=%s, completed_at=%s "
-                "WHERE status = ANY(%s) "
-                "AND COALESCE(task_type, '') <> %s "
-                "AND id != ALL(%s)",
-                (run_status.FAILED, reason, now, sorted(run_status.LIVE), task_kinds.RUN_APP,
-                 list(exclude_ids)),
-            )
-        else:
-            cur = conn.execute(
-                "UPDATE task_runs SET status=%s, "
-                "error_message=%s, completed_at=%s "
-                "WHERE status = ANY(%s) "
-                "AND COALESCE(task_type, '') <> %s",
-                (run_status.FAILED, reason, now, sorted(run_status.LIVE), task_kinds.RUN_APP),
-            )
+        rows = conn.execute(
+            """UPDATE task_runs SET
+                   status = CASE WHEN completed_at IS NULL OR completed_at = '' THEN %s ELSE %s END,
+                   error_message = CASE WHEN completed_at IS NULL OR completed_at = ''
+                                        THEN %s ELSE error_message END,
+                   completed_at = CASE WHEN completed_at IS NULL OR completed_at = ''
+                                       THEN %s ELSE completed_at END
+                 WHERE status = ANY(%s) AND COALESCE(task_type, '') <> %s AND id != ALL(%s)
+             RETURNING id, status""",
+            (run_status.FAILED, run_status.COMPLETED, reason, now, sorted(run_status.LIVE),
+             task_kinds.RUN_APP, list(exclude_ids or [])),
+        ).fetchall()
         conn.commit()
-        return cur.rowcount
+    for r in rows:
+        _tell_finished(r["id"], r["status"])
+    return len(rows)
 
 
 def delete_run(run_id: str) -> bool:
@@ -266,11 +440,24 @@ def has_live_run(chat_id: str) -> bool:
     has no ``started_at`` and sorts LAST on a multi-run worker chat."""
     if not chat_id:
         return False
+    statuses = sorted(run_status.LIVE)
     with get_conn() as conn:
         row = conn.execute(
             """SELECT 1 AS live FROM task_runs
                 WHERE chat_id=%s AND status = ANY(%s) LIMIT 1""",
-            (chat_id, sorted(run_status.LIVE)),
+            (chat_id, statuses),
+        ).fetchone()
+        return row is not None
+
+
+def has_live_run_of_task(task_id: str) -> bool:
+    """True when a run of the task is running or pending."""
+    if not task_id:
+        return False
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 AS live FROM task_runs WHERE task_id=%s AND status = ANY(%s) LIMIT 1",
+            (task_id, sorted(run_status.LIVE)),
         ).fetchone()
         return row is not None
 
@@ -321,14 +508,8 @@ def list_runs(limit: int = 50, offset: int = 0, agent: str | None = None,
     """
     conditions, params = _run_conditions(
         "tr.", agent, status, scope_user_sub, created_by, exclude_task_type,
-        agents_filter, edge_agents_filter, shared_agents,
+        agents_filter, edge_agents_filter, shared_agents, task_id=task_id, session_id=session_id,
     )
-    if task_id:
-        conditions.append("tr.task_id=%s")
-        params.append(task_id)
-    if session_id:
-        conditions.append("tr.session_id=%s")
-        params.append(session_id)
     if chat_id:
         conditions.append("tr.chat_id=%s")
         params.append(chat_id)
@@ -356,7 +537,8 @@ def _run_conditions(prefix: str, agent: str | None, status: str | None,
                     scope_user_sub: str | None, created_by: str | None,
                     exclude_task_type: str | None, agents_filter: list[str] | None,
                     edge_agents_filter: list[str] | None,
-                    shared_agents: list[str] | None = None,
+                    shared_agents: list[str] | None = None, *,
+                    task_id: str | None = None, session_id: str | None = None,
                     ) -> tuple[list[str], list[Any]]:
     """The WHERE terms the run listing and its count share, so a page and
     its total always agree. A reach of exactly one agent is an equality
@@ -402,37 +584,31 @@ def _run_conditions(prefix: str, agent: str | None, status: str | None,
     if created_by:
         conditions.append(f"{prefix}created_by=%s")
         params.append(created_by)
+    if task_id:
+        conditions.append(f"{prefix}task_id=%s")
+        params.append(task_id)
+    if session_id:
+        conditions.append(f"{prefix}session_id=%s")
+        params.append(session_id)
     return conditions, params
 
 
-def update_latest_run_status_for_chat(
-    chat_id: str, status: str, only_from: tuple[str, ...] | None = None,
-) -> str | None:
-    """Flip the LATEST run row of a task-run chat to ``status``.
-
-    Dashboard-resumed task conversations run through the chat pump — no new
-    run row is created — so without this the Task History freezes on the
-    pre-resume terminal state. The scheduler's own runs are never clobbered:
-    a chat-sourced pump only exists on a task chat while no scheduler run
-    drives it. ``only_from`` guards the transition: the pump's terminal flip
-    passes ``(run_status.RUNNING,)`` so it only closes a turn IT opened — a
-    wedged-pump reap stamps ``failed`` + reason first, and that richer
-    verdict must win. Returns the flipped run id (None: no runs / guard
-    didn't match)."""
+def reopen_for_person_turn(chat_id: str) -> str | None:
+    """A person's turn on a task chat whose newest run has ended: that run
+    reads ``running`` again for the turn, so the Task History does not
+    freeze on the earlier end. Its ``completed_at`` stays, the mark that it
+    already ended and reported. The run's id is the answer, and the turn's
+    close ends that run (``end_run``); None when the chat has no ended run
+    (a scheduler run of the chat still drives it)."""
     if not chat_id:
         return None
-    guard = ""
-    params: list[Any] = [status, chat_id]
-    if only_from:
-        guard = " AND status = ANY(%s)"
-        params.append(list(only_from))
     with get_conn() as conn:
         row = conn.execute(
-            f"""UPDATE task_runs SET status=%s WHERE id = (
+            """UPDATE task_runs SET status=%s WHERE id = (
                    SELECT id FROM task_runs WHERE chat_id=%s
                     ORDER BY COALESCE(started_at, '') DESC LIMIT 1
-               ){guard} RETURNING id""",
-            params,
+               ) AND status = ANY(%s) RETURNING id""",
+            (run_status.RUNNING, chat_id, sorted(run_status.TERMINAL)),
         ).fetchone()
         conn.commit()
         return row["id"] if row else None
@@ -468,6 +644,52 @@ def live_delegate_run_ids_for_chat(chat_id: str) -> list[str]:
             (task_kinds.RUN_DELEGATE, sorted(run_status.LIVE), chat_id, chat_id),
         ).fetchall()
     return [row["id"] for row in rows]
+
+
+def first_delegate_round(chat_id: str) -> dict | None:
+    """A lane's first delegated-worker round, the run that started the
+    chat's work, whatever became of it: tied to the chat by its row
+    (``task_runs.chat_id``) or by its task's ``target_chat_id`` (a round
+    that has not opened yet), the earliest started, else the earliest
+    delegated. Before any run exists, the delegation's own task row, which
+    carries the same ``scope`` and ``created_by``. None for a chat no
+    delegation drives."""
+    return first_delegate_rounds([chat_id]).get(chat_id) if chat_id else None
+
+
+def first_delegate_rounds(chat_ids: list[str]) -> dict[str, dict]:
+    """``chat_id -> first_delegate_round`` for many chats in one go (a
+    listing's rows), the chats no delegation drives left out. Each side of the
+    join reads by its own index (``idx_runs_chat_started``,
+    ``idx_dyn_tasks_target_chat``): every gate and build of a lane reads it."""
+    from services.scheduler import task_kinds
+    ids = sorted({c for c in chat_ids if c})
+    if not ids:
+        return {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            "WITH targeted AS MATERIALIZED ("
+            " SELECT id, target_chat_id FROM dynamic_tasks WHERE target_chat_id = ANY(%s))"
+            " SELECT DISTINCT ON (x.cid) x.cid AS lane_chat_id, tr.* FROM ("
+            " SELECT chat_id AS cid, id FROM task_runs WHERE chat_id = ANY(%s)"
+            " UNION ALL"
+            " SELECT t.target_chat_id, r.id FROM targeted t JOIN task_runs r ON r.task_id = t.id) x"
+            " JOIN task_runs tr ON tr.id = x.id LEFT JOIN dynamic_tasks dt ON dt.id = tr.task_id"
+            " WHERE tr.task_type = %s"
+            " ORDER BY x.cid, COALESCE(NULLIF(tr.started_at, ''), dt.created_at) NULLS LAST, tr.id",
+            (ids, ids, task_kinds.RUN_DELEGATE),
+        ).fetchall()
+        found = {r["lane_chat_id"]: {k: v for k, v in r.items() if k != "lane_chat_id"} for r in rows}
+        missing = [c for c in ids if c not in found]
+        if missing:
+            for r in conn.execute(
+                    "SELECT DISTINCT ON (target_chat_id) target_chat_id, scope, created_by, task_type"
+                    " FROM dynamic_tasks WHERE task_type=%s AND target_chat_id = ANY(%s)"
+                    " ORDER BY target_chat_id, created_at",
+                    (task_kinds.DELEGATE, missing)).fetchall():
+                found[r["target_chat_id"]] = {"scope": r["scope"], "created_by": r["created_by"],
+                                              "task_type": r["task_type"]}
+    return found
 
 
 def live_delegate_rounds(chat_id: str) -> list[dict]:
@@ -536,10 +758,12 @@ def get_run_count(agent: str | None = None, status: str | None = None,
                   exclude_task_type: str | None = None,
                   agents_filter: list[str] | None = None,
                   edge_agents_filter: list[str] | None = None,
-                  shared_agents: list[str] | None = None) -> int:
+                  shared_agents: list[str] | None = None, *,
+                  task_id: str | None = None, session_id: str | None = None) -> int:
+    """How many runs ``list_runs`` pages through with the same filters."""
     conditions, params = _run_conditions(
         "", agent, status, scope_user_sub, created_by, exclude_task_type,
-        agents_filter, edge_agents_filter, shared_agents,
+        agents_filter, edge_agents_filter, shared_agents, task_id=task_id, session_id=session_id,
     )
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     with get_conn() as conn:
@@ -604,11 +828,13 @@ def create_dynamic_task(task_id: str, agent: str, name: str, prompt: str, llm_mo
                         checks: str = "",
                         target_machine: str = "",
                         notify_audience: str = roles.EDITOR,
-                        spender_sub: str | None = None) -> None:
+                        spender_sub: str | None = None,
+                        role_cap: str = "",
+                        attended_by_turn: bool = False) -> None:
     """Insert a dynamic_tasks row.
 
     ``app_id`` + ``app_handler`` mark an app handler's schedule row
-    (``task_type='app'``, APPS.md "Handlers"): the runner writes a delivery
+    (``task_type='app'``): the runner writes a delivery
     for it instead of opening a session.
 
     ``community_template`` + ``community_template_item_slug`` are populated
@@ -635,7 +861,10 @@ def create_dynamic_task(task_id: str, agent: str, name: str, prompt: str, llm_mo
 
     ``spender_sub`` is the person whose accounts a lane or a judge spends,
     as the platform recorded it (``core/config/spender.py``); None for any
-    other row.
+    other row. ``role_cap`` is the role the task keeps
+    (``auth/providers.work_cap``), "" for none. ``attended_by_turn``: a
+    person's own turn delegated the task's chat lane (the spawn route's
+    answer, ``task_config_builder.attended_chat_worker`` reads it).
     """
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
@@ -649,8 +878,8 @@ def create_dynamic_task(task_id: str, agent: str, name: str, prompt: str, llm_mo
                 community_template, community_template_item_slug,
                 target_chat_id, max_runs, until_at,
                 override_model, override_execution_path, permission_mode, app_id, app_handler,
-                checks, target_machine, notify_audience, spender_sub)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                checks, target_machine, notify_audience, spender_sub, role_cap, attended_by_turn)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (task_id, agent, name, prompt, llm_mode, task_type, schedule, run_at,
              delay_seconds, interval_seconds, timeout_seconds, now, created_by,
              on_complete_agent, on_complete_prompt, on_complete_session_id,
@@ -660,7 +889,41 @@ def create_dynamic_task(task_id: str, agent: str, name: str, prompt: str, llm_mo
              target_chat_id, max_runs, until_at,
              override_model or "", override_execution_path or "", permission_mode or "",
              app_id, app_handler, checks or "", target_machine or "", notify_audience or roles.EDITOR,
-             spender_sub),
+             spender_sub, role_cap or "", bool(attended_by_turn)),
+        )
+        conn.commit()
+
+
+#: Ranks of the roles a stored ``role_cap`` may hold, each ``roles.rank``'s
+#: (``external`` -1, a word outside the table 0, with viewer) and none ('')
+#: above every role: the lower of two is kept in one statement.
+_CAP_RANK_SQL = ("CASE {col} WHEN '' THEN " + str(len(roles.EFFECTIVE_ROLES)) + " "
+                 + " ".join(f"WHEN '{role}' THEN {roles.rank(role)}"
+                            for role in (*roles.EFFECTIVE_ROLES, roles.EXTERNAL))
+                 + " ELSE 0 END")
+
+
+def lower_task_role_cap(task_id: str, cap: str) -> None:
+    """Keep the lower of the task's stored ``role_cap`` and ``cap`` ("" is
+    none, ranked above every role), in one statement, so an edit that stores
+    none never raises a capped one."""
+    _lower_role_cap("dynamic_tasks", task_id, cap)
+
+
+def lower_meeting_role_cap(meeting_id: str, cap: str) -> None:
+    """``lower_task_role_cap`` for a meeting that has not started yet: its
+    one run is its start."""
+    _lower_role_cap("meetings", meeting_id, cap, "status = 'pending'")
+
+
+def _lower_role_cap(table: str, row_id: str, cap: str, also: str = "TRUE") -> None:
+    if not cap:
+        return
+    have, new = _CAP_RANK_SQL.format(col="role_cap"), _CAP_RANK_SQL.format(col="%s")
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE {table} SET role_cap = %s WHERE id = %s AND {new} < {have} AND {also}",
+            (cap, row_id, cap),
         )
         conn.commit()
 
@@ -680,7 +943,7 @@ def find_template_task(agent: str, item_slug: str, created_by: str | None = None
 
 
 def list_app_handler_tasks(app_id: str) -> list[dict]:
-    """The schedule rows of one app's handlers (APPS.md "Handlers")."""
+    """The schedule rows of one app's handlers."""
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM dynamic_tasks WHERE app_id=%s ORDER BY app_handler", (app_id,),
@@ -1112,7 +1375,7 @@ _EDITABLE_TASK_COLUMNS = {
     "notify_severity",
     "task_type",  # auto-derived by the service helper when timing fields change
     "user_tz",  # IANA timezone snapshot — change forces re-register with new trigger TZ
-    "checks",  # CHECKS.md: the refs attached to the task's runs (a JSON list, '' = none)
+    "checks",  # the refs attached to the task's runs (a JSON list, '' = none)
     "notify_audience",  # who is told: the lowest per-agent role its notifications reach
     # Per-task execution overrides — retune a live schedule onto another
     # model / engine, or pass "" to fall back to the agent's default. Both
@@ -1160,17 +1423,38 @@ def update_dynamic_task(task_id: str, fields: dict) -> bool:
         return cur.rowcount > 0
 
 
+def drop_continue_session(task_id: str) -> None:
+    """The task continues no session from here: the one it named failed the
+    rule when it fired (``runner._continues_none``)."""
+    with get_conn() as conn:
+        conn.execute("UPDATE dynamic_tasks SET continue_session = NULL WHERE id = %s", (task_id,))
+        conn.commit()
+
+
 def get_task_session(task_id: str) -> str | None:
-    """Return session_id from the most recent completed run of a task."""
+    """The session of a task's newest ended run that has one: a lane a person
+    stopped is continued as one that finished."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT session_id FROM task_runs WHERE task_id=%s AND status=%s "
-            "ORDER BY started_at DESC LIMIT 1", (task_id, run_status.COMPLETED),
+            "SELECT session_id FROM task_runs WHERE task_id=%s AND status = ANY(%s) "
+            "AND COALESCE(session_id, '') <> '' ORDER BY started_at DESC LIMIT 1",
+            (task_id, sorted(run_status.TERMINAL)),
         ).fetchone()
         return row["session_id"] if row else None
 
 
 # --- Session → run lookup ---
+
+
+def chats_of_session(session_id: str) -> list[dict]:
+    """Every chat row whose session is ``session_id``, newest first: what a
+    task that continues the session reaches."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chats WHERE session_id = %s ORDER BY updated_at DESC",
+            (session_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def round_chats_of_session(session_id: str) -> list[str]:

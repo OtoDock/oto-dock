@@ -25,7 +25,7 @@ best available HOW:
    fork) and an in-flight warmup (the mode-toggle re-warm window). The pump
    is what makes these turns VISIBLE — chat_status broadcasts, live attach
    for a viewer opening the chat mid-turn, unread stamping; the pre-pump
-   direct collection ran them silently (2026-07-13 incident).
+   direct collection ran them silently.
 
 The persistent/one-shot rungs are INJECTED callables (``persistent_fn`` /
 ``oneshot_fn``) rather than imports: they carry caller-specific identity
@@ -34,15 +34,19 @@ monkeypatch them on the scheduler module — resolving them by name at each call
 keeps that surface intact.
 
 Event-persistence asymmetry (deliberate, mirrors the pre-extraction ladder):
-the WS rung does NOT invoke ``persist_event`` — the dashboard handler persists
-after rendering; every other chosen path invokes it exactly once BEFORE the
-delivery attempt, so the caller's event (e.g. ``delegate_result``) is never
-lost even when the echo delivery fails. The PTY rung persists at ENQUEUE time
-(the injection may happen much later, or be handed back on close).
+the WS rung does NOT invoke ``persist_event`` — the dashboard handler writes
+the row of the prompt it runs (a continuation's wake); every other chosen
+path invokes it exactly once BEFORE the delivery attempt, so the caller's
+event is never lost even when the echo delivery fails. The PTY rung persists
+at ENQUEUE time (the injection may happen much later, or be handed back on
+close). A delegate result passes none: its row is its send's transaction's,
+written before the ladder (``services/scheduler/delivery._do_deliver``).
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -70,6 +74,11 @@ DeliverFn = Callable[..., "Awaitable[str | None]"]
 # moment it refuses, so a concurrent start resolves deterministically and no
 # wait cycle exists (the one-shot never waits while holding a claim).
 _oneshot_inflight: dict[str, asyncio.Event] = {}
+# Whose turn a delivery brings up on a chat while its ride of a live session
+# or its one-shot runs: ``(person, by)``, "" nobody, ``by`` the person who
+# set up a turn of no person. The turn is theirs from its first moment
+# (``turn_holder.live``). Keyed by chat; the entry object is the holder's.
+_delivering: dict[str, tuple[str, str]] = {}
 
 # How long a refused one-shot waits for the blocking warmup to settle before
 # giving up on the PTY retry (the event row is already persisted either way).
@@ -109,6 +118,29 @@ def oneshot_inflight(chat_id: str) -> asyncio.Event | None:
     return _oneshot_inflight.get(chat_id) if chat_id else None
 
 
+def delivering_for(chat_id: str) -> tuple[str, str] | None:
+    """``(person, by)`` of the turn a delivery brings up on ``chat_id`` now,
+    None when none does."""
+    return _delivering.get(chat_id) if chat_id else None
+
+
+@contextlib.contextmanager
+def delivering(chat_id: str, person: str | None, by: str = ""):
+    """Record whose turn a delivery brings up on ``chat_id`` for as long as it
+    runs (``delivering_for``). Another delivery's record already there stays:
+    the turn being brought up is that one."""
+    if not chat_id or chat_id in _delivering:
+        yield
+        return
+    entry = (person or "", by or "")
+    _delivering[chat_id] = entry
+    try:
+        yield
+    finally:
+        if _delivering.get(chat_id) is entry:
+            _delivering.pop(chat_id, None)
+
+
 @dataclass
 class DeliveryOutcome:
     """Which rung delivered, plus the anchors the caller needs afterwards.
@@ -123,11 +155,88 @@ class DeliveryOutcome:
     ``chat_id`` / ``session_id``: the RESOLVED anchors (the chat row may point
     at a newer session than the caller knew about) — use these to persist an
     echo or a pending result.
+    ``tried``: a persistent or one-shot rung was asked (a "none" with it
+    false kept the prompt for a later turn without trying any).
+    ``refusal``: why the engine refused the turn that rung ran before the
+    turn answered anything (``refusal_of``): ``turn_ending.LIMIT`` or
+    ``turn_ending.REFUSED_SIGN_IN``, "" when it did not.
+    ``unanswered``: that turn went out and ended before it answered
+    anything, with no refusal (``unanswered_of``).
+    ``stopped``: a person pressed Stop on that turn (``stopped_by_person``).
     """
     path: str
     response: str | None = None
     chat_id: str = ""
     session_id: str = ""
+    tried: bool = False
+    refusal: str = ""
+    unanswered: bool = False
+    stopped: bool = False
+
+
+#: The turns a persistent or one-shot rung ran, as their pumps ended them:
+#: the rung's echo turn hands its pump back here (``turn_ran``), and the
+#: ladder that asked the rung reads the last one.
+_rung_turns: contextvars.ContextVar[list | None] = contextvars.ContextVar("rung_turns", default=None)
+
+
+@contextlib.contextmanager
+def _handed_back():
+    """The list the rungs asked inside it hand their turns back to."""
+    turns: list = []
+    token = _rung_turns.set(turns)
+    try:
+        yield turns
+    finally:
+        _rung_turns.reset(token)
+
+
+def turn_ran(pump) -> None:
+    """A rung's turn ended (``lanes._run_echo_turn_pumped``): its pump goes
+    back to the ladder that asked the rung, none outside one."""
+    turns = _rung_turns.get()
+    if turns is not None:
+        turns.append(pump)
+
+
+def refusal_of(pump, *, answered: bool | None = None) -> str:
+    """Why the engine ended the pump's turn before the turn answered
+    anything, with no other account taking the turn on: its usage limit
+    (``turn_ending.LIMIT``) or a sign-in the AI provider refused
+    (``turn_ending.REFUSED_SIGN_IN``); "" when it answered or ended otherwise.
+    ``answered``: whether the turn in question answered, when it is one
+    engine turn of the pump (a system prompt's, ``_give_back_unanswered_prompt``).
+    The engine keeps the refused prompt in its own history, so a result put
+    back after it may reach the agent a second time (``delivery._keep_refused``)."""
+    from core.events import turn_ending
+    if (pump.answered if answered is None else answered) or pump.limit_continues:
+        return ""
+    ending = pump.last_ending
+    if ending is not None and ending.reason == turn_ending.LIMIT:
+        return turn_ending.LIMIT
+    if turn_ending.refuses_sign_in(ending):
+        return turn_ending.REFUSED_SIGN_IN
+    return ""
+
+
+def stopped_by_person(pump) -> bool:
+    """Whether a person pressed Stop on the pump's turn
+    (``ChatStreamPump.stop_by``), not a stop no person pressed on it (an
+    access change, an account that left, a session closed by its id, the
+    platform's own stop) and not a chat's delete."""
+    from core.session.chat_rebuild import STOP_BY_PERSON
+    return (bool(getattr(pump, "stopped", False)) and getattr(pump, "stop_by", "") == STOP_BY_PERSON
+            and not getattr(pump, "deleting", False))
+
+
+def unanswered_of(pump) -> bool:
+    """Whether the pump's prompt went out (the layer's mark) and its turn
+    ended before it answered anything, with no refusal and no other account
+    taking it on: a turn lost or stopped, a frame the computer did not
+    answer. The engine may hold the prompt, so what the turn carried goes
+    back as a second copy (``delivery.keep_unanswered``)."""
+    return (bool(getattr(pump, "sent", False)) and not pump.answered and not pump.limit_continues
+            and not refusal_of(pump))
 
 
 async def deliver_prompt(
@@ -149,6 +258,10 @@ async def deliver_prompt(
     allow_ws: bool = True,
     allow_live_turn: bool = True,
     hops: int = 0,
+    by: str = "",
+    cap: str = "",
+    nobody_typed: bool = False,
+    records: list[dict] | None = None,
 ) -> DeliveryOutcome:
     """Deliver ``text`` to the chat's session over the best available path.
 
@@ -176,6 +289,14 @@ async def deliver_prompt(
     ``allow_live_turn=False`` never steers into or queues on a turn already
     streaming on the chat (rungs 3a and 3): a person's message sent with a
     key is never folded into someone else's turn, and lands on "none".
+
+    ``cap`` is the role work a capped session set up keeps: a terminal's
+    queued item carries it, so its hand-back joins no running turn.
+
+    ``nobody_typed``: a turn no person typed (``chat_rebuild.nobody_typed``).
+    It goes into a terminal only when that terminal takes it
+    (``_terminal_takes``), at rung 1 and at the one-shot's recovery alike; a
+    refusal lands on "none", which the caller keeps.
     """
     from core.session.session_state import (
         _dashboard_notify_queues,
@@ -212,14 +333,38 @@ async def deliver_prompt(
         text = await sibling_awareness.prepend_if_changed(target_chat_id, text)
 
     # Rung 1: a live interactive PTY owns this chat — queue for quiescence
-    # injection. Chat-first lookup (newest-alive) is robust to session-id drift
-    # across mode toggles / re-warms; the sid lookup covers chat-less callers.
+    # injection. The chat is asked, so a session id that drifted across mode
+    # toggles / re-warms finds it, and one that names another chat's terminal
+    # types nothing into that one; the id answers for a caller with no chat.
     if allow_pty and not drain.holding():
         from core.session import interactive_session
-        isess = interactive_session.find_live_for_chat(target_chat_id) if target_chat_id else None
-        if isess is None and session_id:
-            isess = interactive_session.get(session_id)
-        if isess is not None and isess.alive:
+        isess = interactive_session.find_live_for_chat(
+            target_chat_id or "", or_session="" if target_chat_id else session_id or "")
+        if isess is not None and getattr(isess, "waits_for_machine", False):
+            # Its computer is away or has just come back: nothing is typed
+            # into nothing. The caller stores the wake, which the terminal's
+            # return look hands to it (``hand_stored_wakes_to``).
+            logger.info(
+                "deliver_prompt[%s]: the chat's terminal waits for its computer, kept: "
+                "chat=%s session=%s", source, (target_chat_id or "-")[:8], isess.session_id[:8]
+            )
+            return await _finish(
+                DeliveryOutcome("none", chat_id=target_chat_id or "", session_id=session_id),
+                on_outcome,
+            )
+        if isess is not None and nobody_typed and not await _terminal_takes(target_chat_id or "", isess):
+            # A person's own terminal carries no turn nobody typed: the event
+            # is written and the caller keeps the turn for that session's end.
+            _persist_once(target_chat_id or "")
+            logger.info(
+                "deliver_prompt[%s]: the chat's terminal does not take it, kept: "
+                "chat=%s session=%s", source, (target_chat_id or "-")[:8], isess.session_id[:8]
+            )
+            return await _finish(
+                DeliveryOutcome("none", chat_id=target_chat_id or "", session_id=session_id),
+                on_outcome,
+            )
+        if isess is not None:
             # steer=True: a LOCAL PTY with an open turn injects mid-turn (both
             # TUIs consume typed input between tool calls) — mirrors rung 3a's
             # steer-first semantics for headless. With the turn closed, or on
@@ -233,7 +378,7 @@ async def deliver_prompt(
                 chat_id=target_chat_id or "",
                 agent=agent, user_sub=user_sub, role=role, hops=hops,
                 persistent_fn=persistent_fn, oneshot_fn=oneshot_fn,
-                on_outcome=on_outcome,
+                on_outcome=on_outcome, cap=cap,
             )
             if queued:
                 # Persist right after the enqueue (synchronous — the drain task
@@ -257,8 +402,8 @@ async def deliver_prompt(
     # Rung 2: WS connected — the dashboard handler drives the turn AND owns
     # the event persistence on this path. The chat's CURRENT session is
     # preferred over the caller's captured anchor: a queue registered under a
-    # replaced/reaped sid is stale (registrations are never cleaned on session
-    # close), and routing under it hands the handler a dead target.
+    # replaced sid is stale until that session's close drops it, and routing
+    # under it hands the handler a dead target.
     notify_queue = None
     if chat and chat.get("session_id"):
         current_sid = chat["session_id"]
@@ -342,9 +487,12 @@ async def deliver_prompt(
         from core.events.stream_pump import _active_pumps
         from core.session import session_kind as _kind
         _pump = _active_pumps.get(target_chat_id)
+        from core.events import input_queue
+        # A turn whose session a close waits to take at its end (a team
+        # switch's) takes no prompt in: it waits for the next session.
         if (_pump is not None and not _pump.is_done
                 and getattr(_pump, "source_type", _kind.DASHBOARD.source_type)
-                in _kind.STEERABLE_SOURCE_TYPES):
+                in _kind.STEERABLE_SOURCE_TYPES and not input_queue.close_waits(target_chat_id)):
             _layer = await chat_layer(chat or {})
             if _layer is not None and await _layer.steer(_pump.session_id, text):
                 if pump_event:
@@ -365,7 +513,8 @@ async def deliver_prompt(
     # after the current turn (system=True: no user bubble). Only pumps whose
     # producer drains system_queue accept (pump.system_queue_consumer) — a
     # task/scheduler pump refuses instead of swallowing the prompt forever.
-    if allow_live_turn and target_chat_id and queue_pump_prompt(target_chat_id, text, system=True):
+    if allow_live_turn and target_chat_id and queue_pump_prompt(target_chat_id, text, system=True,
+                                                                records=records):
         if pump_event:
             push_pump_event(target_chat_id, pump_event)
         logger.info(
@@ -403,78 +552,104 @@ async def deliver_prompt(
     # collects the response text directly for the pending-result flow.
     response: str | None = None
     path = "none"
-    if persistent_fn is not None:
-        response = await persistent_fn(
-            session_id, agent, text, user_sub=user_sub, role=role,
-            chat_id=target_chat_id or "",
-        )
-        if response is not None:
-            path = "persistent"
+    tried = False
+    # The ride and the one-shot bring a turn up for ``user_sub`` (``by``: who
+    # set up a turn of no person) from their first moment. With neither, no
+    # turn comes up here (a kept wake). Its rung bounds the mark: the probe, admission and
+    # start time out, and a running turn is its pump's, which the stall watchdog ends.
+    with (delivering(target_chat_id if persistent_fn or oneshot_fn else "", user_sub, by),
+          _handed_back() as turns):
+        if persistent_fn is not None:
+            tried = True
+            response = await persistent_fn(
+                session_id, agent, text, user_sub=user_sub, role=role,
+                chat_id=target_chat_id or "",
+            )
+            if response is not None:
+                path = "persistent"
 
-    # Rung 5: session dead — one-shot --resume. Guarded: a --resume while a
-    # live PTY holds this session/chat would spawn a SECOND CLI on the same
-    # transcript (dual-writer fork); an in-flight warmup (mode-toggle re-warm)
-    # is about to own it the same way. A refusal no longer strands the echo:
-    # the event is already persisted, and when the blocker is a warmup/live
-    # PTY we wait for it to settle and queue on the fresh session's PTY
-    # instead (the operator's design: interactive chats get their delegate
-    # results interactively).
-    if response is None and oneshot_fn is not None:
-        inflight_evt: asyncio.Event | None = None
+        # Rung 5: session dead — one-shot --resume. Guarded: a --resume while a
+        # live PTY holds this session/chat would spawn a SECOND CLI on the same
+        # transcript (dual-writer fork); an in-flight warmup (mode-toggle re-warm)
+        # is about to own it the same way. A refusal no longer strands the echo:
+        # the event is already persisted, and when the blocker is a warmup/live
+        # PTY we wait for it to settle and queue on the fresh session's PTY
+        # instead (interactive chats get their delegate results interactively).
+        if response is None and oneshot_fn is not None:
+            inflight_evt: asyncio.Event | None = None
 
-        def _release_inflight() -> None:
-            nonlocal inflight_evt
-            if inflight_evt is None:
-                return
-            if _oneshot_inflight.get(target_chat_id) is inflight_evt:
-                _oneshot_inflight.pop(target_chat_id, None)
-            inflight_evt.set()
-            inflight_evt = None
+            def _release_inflight() -> None:
+                nonlocal inflight_evt
+                if inflight_evt is None:
+                    return
+                if _oneshot_inflight.get(target_chat_id) is inflight_evt:
+                    _oneshot_inflight.pop(target_chat_id, None)
+                inflight_evt.set()
+                inflight_evt = None
 
-        if target_chat_id:
-            # Registered BEFORE the blocked check (see _oneshot_inflight).
-            inflight_evt = asyncio.Event()
-            _oneshot_inflight[target_chat_id] = inflight_evt
-        try:
-            if _oneshot_blocked(session_id, target_chat_id):
-                _release_inflight()  # refusing — never wait while holding a claim
-                logger.info(
-                    "deliver_prompt[%s]: one-shot refused — live interactive "
-                    "session/warmup holds chat=%s",
-                    source, target_chat_id[:8] if target_chat_id else '-'
-                )
-                if allow_pty and target_chat_id and not drain.holding():
-                    retry = await _queue_on_pty_after_warmup(
-                        target_chat_id, text, source,
-                        agent=agent, user_sub=user_sub, role=role, hops=hops,
-                        persistent_fn=persistent_fn, oneshot_fn=oneshot_fn,
-                        on_outcome=on_outcome,
+            if target_chat_id:
+                # Registered BEFORE the blocked check (see _oneshot_inflight).
+                inflight_evt = asyncio.Event()
+                _oneshot_inflight[target_chat_id] = inflight_evt
+            try:
+                if _oneshot_blocked(session_id, target_chat_id):
+                    _release_inflight()  # refusing — never wait while holding a claim
+                    logger.info(
+                        "deliver_prompt[%s]: one-shot refused — live interactive "
+                        "session/warmup holds chat=%s",
+                        source, target_chat_id[:8] if target_chat_id else '-'
                     )
-                    if retry is not None:
-                        return await _finish(retry, on_outcome)
-            else:
-                response = await oneshot_fn(
-                    session_id, agent, text, user_sub=user_sub, role=role,
-                    chat_id=target_chat_id or "",
-                )
-                if response is not None:
-                    path = "oneshot"
-        finally:
-            _release_inflight()
+                    if allow_pty and target_chat_id and not drain.holding():
+                        retry = await _queue_on_pty_after_warmup(
+                            target_chat_id, text, source, nobody_typed=nobody_typed,
+                            agent=agent, user_sub=user_sub, role=role, hops=hops,
+                            persistent_fn=persistent_fn, oneshot_fn=oneshot_fn,
+                            on_outcome=on_outcome,
+                        )
+                        if retry is not None:
+                            return await _finish(retry, on_outcome)
+                else:
+                    tried = True
+                    response = await oneshot_fn(
+                        session_id, agent, text, user_sub=user_sub, role=role,
+                        chat_id=target_chat_id or "",
+                    )
+                    if response is not None:
+                        path = "oneshot"
+            finally:
+                _release_inflight()
 
     return await _finish(
         DeliveryOutcome(
             path, response=response,
-            chat_id=target_chat_id or "", session_id=session_id,
+            chat_id=target_chat_id or "", session_id=session_id, tried=tried,
+            refusal=refusal_of(turns[-1]) if path != "none" and turns else "",
+            unanswered=path != "none" and bool(turns) and unanswered_of(turns[-1]),
+            stopped=path != "none" and bool(turns) and stopped_by_person(turns[-1]),
         ),
         on_outcome,
     )
+
+
+async def _terminal_takes(chat_id: str, isess) -> bool:
+    """Whether a turn nobody typed may go into ``isess``, the chat's live
+    terminal: asked of that terminal's own session (``spender.serves_lane``),
+    as the hand-off of stored wakes asks it, never of the session the chat's
+    row names. A terminal that starts anew runs under a new id before the row
+    is written."""
+    if not chat_id:
+        return True
+    from core.config import spender
+    return await asyncio.to_thread(
+        spender.serves_lane, chat_id, isess.session_id, built_for=getattr(isess, "payer", None))
 
 
 async def _queue_on_pty_after_warmup(
     chat_id: str,
     text: str,
     source: str,
+    *,
+    nobody_typed: bool = False,
     **context,
 ) -> DeliveryOutcome | None:
     """A refused one-shot's recovery: wait (bounded) for the blocking warmup
@@ -498,6 +673,9 @@ async def _queue_on_pty_after_warmup(
     isess = interactive_session.find_live_for_chat(chat_id)
     if isess is None or not isess.alive:
         return None
+    if nobody_typed and not await _terminal_takes(chat_id, isess):
+        # The warm-up made a person's own terminal: the turn is kept.
+        return None
     if not isess.queue_prompt(text, source, chat_id=chat_id, note=True, **context):
         return None
     logger.info(
@@ -512,18 +690,8 @@ def _oneshot_blocked(session_id: str, chat_id: str) -> bool:
     """True when a ``--resume`` one-shot would dual-write a live interactive
     session's transcript (same sid OR any live PTY on the chat — mode toggles
     reuse the JSONL under a new sid) or race an in-flight warmup re-warm."""
-    from core.session import interactive_session, warmup_registry
-
-    live = interactive_session.get(session_id) if session_id else None
-    if live is not None and live.alive:
-        return True
-    if chat_id:
-        by_chat = interactive_session.find_live_for_chat(chat_id)
-        if by_chat is not None:
-            return True
-        if warmup_registry.get(chat_id) is not None:
-            return True
-    return False
+    from core.session import turn_holder as th
+    return bool(th.taken({"id": chat_id}, (th.TERMINAL, th.WARMING), session_id=session_id))
 
 
 async def _finish(

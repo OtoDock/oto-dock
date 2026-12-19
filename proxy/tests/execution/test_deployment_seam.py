@@ -335,9 +335,9 @@ def test_egress_phone_mcp_needs_no_daemon_carve(monkeypatch, registry):
 
     monkeypatch.setattr(config, "OTODOCK_CLOUD", False)
     monkeypatch.setattr(config, "RUNNING_IN_DOCKER", False)
-    monkeypatch.setattr(config, "PHONE_SERVER_URL", "http://192.168.110.10:9093")
+    monkeypatch.setattr(config, "PHONE_SERVER_URL", "http://192.168.1.10:9093")
     forwards, allow = registry.resolve_sandbox_egress("a")
     assert "9093" not in forwards
-    assert "192.168.110.10" not in allow
+    assert "192.168.1.10" not in allow
     assert str(config.PORT) in forwards  # the proxy relay rides this
 

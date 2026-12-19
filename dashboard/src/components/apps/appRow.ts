@@ -4,8 +4,8 @@ import { GRANTEE_KIND } from '../../api/shares'
 import type { SummaryLine } from './AppApprovalCard'
 
 /**
- * What a row of the Apps strip looks like (APPS.md; SHARING.md "A placed
- * app in the Apps panel"). The fill follows ownership: the action blue for
+ * What a row of the Apps strip looks like.
+ * The fill follows ownership: the action blue for
  * the viewer's own (a personal row, and a person's own share, placed here or
  * granted on a colleague's personal app), the agent accent for the team's (a
  * shared row, an agent or department placement). A row a share brought
@@ -51,12 +51,15 @@ export function appChipClass(app: ChipRow, active: boolean): string {
 type UnpinRow = Pick<PinnedApp, 'scope' | 'kind' | 'has_server' | 'title' | 'slug'>
 
 /** A folder app whose live release has a server entry (`has_server`): its
- * soft unpin stops that server (APPS.md "Apps with a server", "Lifecycle"),
+ * soft unpin stops that server,
  * so the menu says so. A single-file app, or a folder app whose live release
  * has none, unpins. */
 export function stopsServer(app: Pick<PinnedApp, 'kind' | 'has_server'>): boolean {
   return appKind(app).mayServe && !!app.has_server
 }
+
+/** True for an app with shares and one with none: the row does not say. */
+const SHARES_PAUSED = 'If it is shared, its shares stay paused until they are resumed.'
 
 /** The words of the soft unpin, the same in the menu and in its confirm:
  * the action (the menu item and the confirm's button), the question naming
@@ -68,13 +71,14 @@ export function unpinWords(app: UnpinRow): { action: string; question: string; d
     return {
       action: everyone ? 'Stop app for everyone' : 'Stop app',
       question: everyone ? `Stop “${title}” for everyone?` : `Stop “${title}”?`,
-      detail: 'Stops the app and keeps its data. Pin it again to start it.',
+      detail: 'Stops the app and keeps its data. To start it, ask the agent to pin it again. '
+        + `Pinning it again deploys the working copy, which may need an approval. ${SHARES_PAUSED}`,
     }
   }
   return {
     action: everyone ? 'Unpin for everyone' : 'Unpin',
     question: everyone ? `Unpin “${title}” for everyone?` : `Unpin “${title}”?`,
-    detail: 'The workspace file and the approved actions are kept. Ask the agent to pin it back anytime.',
+    detail: `The workspace file and the approved actions are kept. Ask the agent to pin it back anytime. ${SHARES_PAUSED}`,
   }
 }
 
@@ -99,4 +103,27 @@ export function mediaServerSentence(
   if (!server || !app.actions.some((a) => a.method === 'files.media')) return ''
   return 'While the app is open, its program can get the videos, audio and pictures it shows you.'
     + ((app.egress?.length ?? 0) > 0 ? ' It can send them to the sites it may reach.' : '')
+}
+
+
+/** Whether this viewer may set the app's keys (`can_set_secrets`; an older
+ *  proxy that sends none: the manage right, as before). */
+export function canSetSecrets(app: Pick<PinnedApp, 'can_set_secrets' | 'can_manage'>): boolean {
+  return app.can_set_secrets ?? app.can_manage
+}
+
+/** What a person reads who may not set a shared app's keys. */
+export const KEYS_SET_BY_MANAGER = 'A manager of this agent sets this app’s keys.'
+
+/** What the settings and the release card say of a live release whose own
+ * app.json cannot be read, or names what today's rules refuse; '' otherwise. */
+export function liveCopyLine(r: { live_damaged?: boolean; live_dropped?: string[] }): string {
+  if (r.live_damaged) {
+    return 'The live release’s app.json cannot be read, so the app runs with no key and reaches no outside site. Ask the agent to deploy the app again.'
+  }
+  const left = r.live_dropped ?? []
+  if (!left.length) return ''
+  const named = left.length === 1 ? left[0] : `${left.slice(0, -1).join(', ')} and ${left[left.length - 1]}`
+  const them = left.length === 1 ? 'it' : 'them'
+  return `Today’s rules leave ${named} out of the live release’s app.json, so the app runs without ${them}. Ask the agent to take ${them} out of app.json and deploy the app again.`
 }

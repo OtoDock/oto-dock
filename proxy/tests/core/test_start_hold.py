@@ -1,5 +1,5 @@
 """The bundled tools and the start's hold at a boot (``startup._boot_mcps``,
-``_end_start_hold``, ``_boot_continue``): a boot scans the tools and builds
+``startup_jobs._end_start_hold``, ``startup_jobs._boot_continue``): a boot scans the tools and builds
 none, a tool the scan found stale is left out of sessions and named to
 admins once, and what the start held for the compute machine goes out in
 the boot's order."""
@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 import startup
-from core import drain
+import startup_jobs
+from core import background, drain
 from services.infra import platform_marks
 from services.mcp import docker_manager, mcp_registry, mcp_venv_bootstrap, tool_envs
 
@@ -20,7 +21,6 @@ from services.mcp import docker_manager, mcp_registry, mcp_venv_bootstrap, tool_
 def _fresh(monkeypatch):
     drain.reset_for_tests()
     tool_envs.reset_for_tests()
-    monkeypatch.setattr(startup, "_bg_tasks", [])
     monkeypatch.setattr(mcp_registry, "scan_manifests", lambda: None)
     monkeypatch.setattr(docker_manager, "startup_docker_mcps", lambda: None)
     marks: list[str] = []
@@ -42,7 +42,7 @@ def _boot_the_tools(caplog) -> list[str]:
     async def scene():
         await startup._boot_mcps()
         await asyncio.sleep(0.05)
-        for task in startup._bg_tasks:
+        for task in background.running(startup_jobs.OWNER):
             task.cancel()
     with caplog.at_level(logging.INFO):
         asyncio.run(scene())
@@ -113,7 +113,7 @@ def test_a_start_with_a_stale_tool_tells_the_admins_once(monkeypatch, _fresh, ca
     monkeypatch.setattr(mcp_venv_bootstrap, "prune_unused_pythons", list)
     logged = _boot_the_tools(caplog)
     assert told == []                                  # the boot's scan itself tells nobody: the start is not over
-    assert asyncio.run(mcp_venv_bootstrap.tell_admins()) == "2 tools named to the admins"
+    assert asyncio.run(mcp_venv_bootstrap.tell_admins()) == "2 tools whose environment is not built named to the admins"
     (notice,) = told
     assert notice == {"title": "Tools need their environment built", "body": logged[0], "severity": "warning",
                       "scope": "admin", "source": "platform", "source_id": "tools/environment"}
@@ -140,7 +140,7 @@ def _other_steps_stand_in(monkeypatch, seen: list) -> None:
 
     async def sleep(_s):
         return None
-    monkeypatch.setattr(startup.asyncio, "sleep", sleep)
+    monkeypatch.setattr(startup_jobs.asyncio, "sleep", sleep)
 
     def step(name):
         async def run(*_a, **_k):
@@ -175,11 +175,34 @@ def test_the_admins_are_told_in_the_continue_once_the_start_is_over(monkeypatch,
 
     async def scene():
         drain.hold_for_start()
-        await startup._boot_continue()
+        await startup_jobs._boot_continue()
     with caplog.at_level(logging.INFO):
         asyncio.run(scene())
     assert held_when_told == [False] and len(told) == 1 and told[0]["scope"] == "admin"
-    assert "Startup, the tools whose environment is not built: 1 tools named to the admins" in caplog.text
+    assert ("Startup, the tools left out of sessions: 1 tools whose environment is not built "
+            "named to the admins") in caplog.text
+
+
+def test_the_continue_names_the_tools_the_start_could_not_read_as_such(monkeypatch, _fresh, caplog, told):
+    """The step that tells the admins of left-out tools logs a package the
+    start could not read as one, never as a tool whose environment is not
+    built: the two kinds part in ``tell_admins``, one notice and one phrase
+    each."""
+    monkeypatch.setattr(mcp_venv_bootstrap, "scan_bundled_venvs", _plan)
+    monkeypatch.setattr(mcp_venv_bootstrap, "prune_unused_pythons", list)
+    _boot_the_tools(caplog)
+    tool_envs.note_unreadable([tool_envs.Unreadable(name="kept-tool", folder="kept-tool", label="Kept Tool")])
+    _other_steps_stand_in(monkeypatch, [])
+    caplog.clear()
+
+    async def scene():
+        await startup_jobs._boot_continue()
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scene())
+    assert [n["source_id"] for n in told] == ["tools/unreadable"]
+    assert ("Startup, the tools left out of sessions: 1 tools the start could not read "
+            "named to the admins") in caplog.text
+    assert "environment is not built" not in caplog.text
 
 
 def test_the_hold_ends_once_the_compute_machine_is_back(monkeypatch):
@@ -197,7 +220,7 @@ def test_the_hold_ends_once_the_compute_machine_is_back(monkeypatch):
     async def scene():
         gate["go"] = asyncio.Event()
         drain.hold_for_start()
-        ending = asyncio.create_task(startup._end_start_hold())
+        ending = asyncio.create_task(startup_jobs._end_start_hold())
         await asyncio.sleep(0.05)
         assert drain.holding(), "the hold ended before the machine was back"
         gate["go"].set()
@@ -218,7 +241,7 @@ def test_a_stop_during_the_wait_drops_the_hold_with_no_hook(monkeypatch):
 
     async def scene():
         drain.hold_for_start()
-        ending = asyncio.create_task(startup._end_start_hold())
+        ending = asyncio.create_task(startup_jobs._end_start_hold())
         await asyncio.sleep(0.02)
         assert drain.starting()
         ending.cancel()
@@ -236,7 +259,7 @@ def test_the_continue_ends_the_hold_before_it_takes_anything_up(monkeypatch, _fr
 
     async def scene():
         drain.hold_for_start()
-        await startup._boot_continue()
+        await startup_jobs._boot_continue()
     asyncio.run(scene())
     names = [n for n, _ in seen]
     assert all(not held for _, held in seen), seen

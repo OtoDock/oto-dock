@@ -23,6 +23,8 @@ export interface ConfirmOptions {
   confirmLabel?: string
   cancelLabel?: string
   tone?: DialogTone
+  /** Open on Cancel whatever the tone (`AlertDialog`'s `focusCancel`). */
+  focusCancel?: boolean
 }
 
 export interface AlertOptions {
@@ -40,6 +42,12 @@ export interface PromptOptions {
   confirmLabel?: string
   /** The reason a value is refused, or null when it is fine. */
   validate?: (value: string) => string | null
+  /** A password: the field hides what is typed. */
+  secret?: boolean
+  /** A sentence under the field from the start (why the question comes again). */
+  note?: string
+  /** Withdraws the question: it answers null and closes. */
+  signal?: AbortSignal
 }
 
 /** The kinds of request, named once (the host and the store compare them). */
@@ -131,7 +139,12 @@ function dialogsFor(owner: string): Dialogs {
   return {
     confirm: (options) => new Promise((resolve) => add({ kind: DIALOG_KIND.CONFIRM, id: next(), owner, options, resolve })),
     alert: (options) => new Promise((resolve) => add({ kind: DIALOG_KIND.ALERT, id: next(), owner, options, resolve })),
-    prompt: (options) => new Promise((resolve) => add({ kind: DIALOG_KIND.PROMPT, id: next(), owner, options, resolve })),
+    prompt: (options) => new Promise((resolve) => {
+      const id = next()
+      if (options.signal?.aborted) { resolve(null); return }
+      options.signal?.addEventListener('abort', () => answerPrompt(id, null), { once: true })
+      add({ kind: DIALOG_KIND.PROMPT, id, owner, options, resolve })
+    }),
   }
 }
 

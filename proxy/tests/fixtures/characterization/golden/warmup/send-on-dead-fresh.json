@@ -76,7 +76,7 @@
   },
   {
    "chat_id": "<id1>",
-   "message": "The previous session could not be resumed — this chat continued with a fresh session. The conversation was restored from history; the previous session's working files may no longer be available.",
+   "message": "The previous session could not be resumed, so this chat started a fresh one. Its history was restored, but the previous session's working files may be gone.",
    "subtype": "session_reseeded",
    "type": "system"
   },
@@ -185,7 +185,7 @@
     "mode": "autoReview",
     "model": "test-model",
     "resume": false,
-    "resume_handle": null,
+    "resume_handle": "",
     "role": "admin",
     "session_id": "<id3>",
     "user_sub": "user-admin",

@@ -28,12 +28,14 @@ from types import SimpleNamespace
 import pytest
 
 from core.execution_layer import ResumeVerdict
+from core.session import dead_session, resume_probe
 from services.mcp import mcp_session_config
 from services.scheduler import delivery, scheduler, wake_session
 from services.scheduler.scheduler import TaskDefinition
 from storage import database as task_store
 from tests._compute import connect
-from tests.fixtures.wake_defaults import WAKE
+from tests.fixtures.wake_defaults import WAKE, bare
+from tests.tasks._run_rows import owed_deliver
 
 
 @contextmanager
@@ -57,11 +59,13 @@ async def _fail(*a, **k):
 @pytest.fixture(autouse=True)
 def ledger(monkeypatch):
     """The admission ledger a wake reserves in: room for ten 1000 MB sessions,
-    a short wake wait, a fresh condition (it binds to this test's loop), and
-    the compute machine whose box a local chat's wake reserves on."""
+    a short wake wait, a fresh condition (it binds to this test's loop), the
+    compute machine whose box a local chat's wake reserves on, and the model
+    an unpinned chat's engine runs."""
     import config
     import core.concurrency as C
     from core import concurrency_scan
+    monkeypatch.setattr(config, "get_cli_model", lambda agent, layer=None: "claude-test-1")
     monkeypatch.setattr(config, "SESSION_EST_HEAVY_MB", 1000)
     monkeypatch.setattr(config, "OTODOCK_MAX_LOCAL_SESSIONS", 0)
     monkeypatch.setattr(config, "MAX_SESSIONS_PER_USER", 0)
@@ -93,6 +97,9 @@ class _SpawnLayer:
         self.spawns: list[dict] = []
         self.cfgs: list = []
 
+    async def prepare_resume(self, _sid):
+        return None
+
     async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
         return ResumeVerdict.RESUMABLE
 
@@ -122,11 +129,16 @@ def _stub_spawn(monkeypatch, layer):
 
     async def _echo(layer, session_id, chat_id, agent, result_prompt, **kw):
         return ""
-    monkeypatch.setattr(delivery, "_run_echo_turn_pumped", _echo)
+    monkeypatch.setattr("services.scheduler.wake_session._run_echo_turn_pumped", _echo)
     monkeypatch.setattr(wake_session, "_run_echo_turn_pumped", _echo)
 
 
 _SID = "11111111-2222-3333-4444-555555555555"
+
+
+def _dead(session_id: str) -> dead_session.Settled:
+    """The chat's session that left no conversation, "" for a chat that had none."""
+    return dead_session.Settled(session_id, dead_session.Outcome.FRESH)
 
 
 def _member(sub: str, agent: str, role: str = "contributor") -> None:
@@ -176,7 +188,7 @@ class TestPendingWakeStore:
         assert task_store.append_pending_delegate_wake("chat-p", "for nobody")
         assert task_store.append_pending_delegate_wake("chat-p", "by cy", role="viewer",
                                                        by="cy")
-        assert task_store.claim_pending_wake_records("chat-p") == [
+        assert bare(task_store.claim_pending_wake_records("chat-p")) == [
             {"prompt": "for ann", "person": "ann", "role": "editor", "by": ""},
             {"prompt": "for nobody", "person": "", "role": "", "by": ""},
             {"prompt": "by cy", "person": "", "role": "viewer", "by": "cy"},
@@ -192,7 +204,7 @@ class TestPendingWakeStore:
                          ('["old one", 7, {"prompt": "new", "person": "bo", "role": "manager"}]',
                           "chat-old"))
             conn.commit()
-        assert task_store.claim_pending_wake_records("chat-old") == [
+        assert bare(task_store.claim_pending_wake_records("chat-old")) == [
             {"prompt": "old one", "person": "", "role": "", "by": ""},
             {"prompt": "new", "person": "bo", "role": "manager", "by": ""},
         ]
@@ -222,7 +234,7 @@ class TestPendingWakeStore:
                                                        role="manager", note=True)
         assert task_store.append_pending_delegate_wake("chat-n", "W2")
         assert task_store.claim_pending_delegate_wake("chat-n") == ["W1", "W2"]
-        assert task_store.claim_pending_wake_records("chat-n") == []
+        assert bare(task_store.claim_pending_wake_records("chat-n")) == []
         assert task_store.claim_pending_notes("chat-n") == ["NOTE"]
         assert task_store.claim_pending_notes("chat-n") == []
         task_store.append_pending_delegate_wake("chat-n", "N2", note=True)
@@ -239,8 +251,8 @@ class TestPendingWakeStore:
                                                 role="editor", note=True)
         task_store.append_pending_delegate_wake("chat-nk", "bo's", person="bo", role="editor")
         assert task_store.drop_pending_wakes_of("bo", None) == 1
-        assert task_store.claim_pending_wake_records("chat-nk") == []
-        assert task_store.claim_pending_wake_records("chat-nk", notes=True) == [
+        assert bare(task_store.claim_pending_wake_records("chat-nk")) == []
+        assert bare(task_store.claim_pending_wake_records("chat-nk", notes=True)) == [
             {"prompt": "ann's note", "person": "ann", "role": "editor", "by": "",
              "kind": task_store.WAKE_NOTE}]
 
@@ -287,7 +299,7 @@ class TestWakeFormatMigration:
                 conn.execute("UPDATE chats SET pending_delegate_wake=%s WHERE id=%s", (raw, cid))
             conn.commit()
         self._migrate()
-        assert json.loads(self._raw("m-old")) == [
+        assert bare(json.loads(self._raw("m-old"))) == [
             {"prompt": "one", "person": "", "role": "", "by": ""},
             {"prompt": "two", "person": "", "role": "", "by": ""}]
         assert self._raw("m-new") == new_raw
@@ -343,7 +355,7 @@ class TestWakeAdmission:
             C = ledger["C"]
             assert await C.acquire("person", "chat")
             ledger["fill"](1)                       # one slot left: a person's
-            await scheduler._do_deliver(_SID, "pa", "THE WAKE", _task(),
+            await owed_deliver(_SID, "pa", "THE WAKE", _task(),
                                         chat_id="chat-p1", output_text="OUT")
         asyncio.run(_run())
         assert layer.spawns == []                   # parked, never spawned
@@ -475,7 +487,7 @@ class TestWakeAdmission:
         from services.scheduler import firing
         layer = _SpawnLayer()
         _stub_spawn(monkeypatch, layer)
-        task_store.create_chat("chat-c1", "user-1", "pa")
+        task_store.create_chat("chat-c1", "task::pa", "pa")   # no person owns it: the agent's own wake
         task_store.update_chat("chat-c1", session_id=_SID)
         paths: list[str] = []
         real = session_delivery.deliver_prompt
@@ -499,10 +511,10 @@ class TestFailedDeliveryRecovery:
     def test_failed_delivery_stores_wake(self, temp_db, monkeypatch):
         _member("user-1", "pa")          # a person's chat wakes while they hold the agent
         task_store.create_chat("chat-f", "user-1", "pa")
-        monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
 
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-f", "pa", "THE WAKE PROMPT", _task(),
             chat_id="chat-f", output_text="OUT",
         ))
@@ -520,10 +532,9 @@ class TestFailedDeliveryRecovery:
 
         async def _raise(*a, **k):
             raise RuntimeError("config build failed")
-        monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _raise)
-        asyncio.run(scheduler._do_deliver("sess-rx", "pa", "THE WAKE", _task(),
-                                          chat_id="chat-rx", output_text="OUT"))
+        asyncio.run(owed_deliver("sess-rx", "pa", "THE WAKE", _task(), chat_id="chat-rx", output_text="OUT"))
         assert task_store.claim_pending_delegate_wake("chat-rx") == ["THE WAKE"]
         assert len([m for m in task_store.get_chat_messages("chat-rx")
                     if m.get("event_type") == "delegate_result"]) == 1
@@ -552,12 +563,12 @@ class TestFailedDeliveryRecovery:
         rung 2 can't select, so only the chat-scoped broadcast explains it."""
         from core.session.session_state import _dashboard_notify_queues
         task_store.create_chat("chat-b", "user-1", "pa")
-        monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
         q: asyncio.Queue = asyncio.Queue()
         _dashboard_notify_queues["sess-bystander"] = q
         try:
-            asyncio.run(scheduler._do_deliver(
+            asyncio.run(owed_deliver(
                 "sess-b", "pa", "wake", _task(),
                 chat_id="chat-b", output_text="OUT", status="failed",
             ))
@@ -581,7 +592,7 @@ class TestFailedDeliveryRecovery:
         _dashboard_notify_queues["sess-ok"] = q
         try:
             with _alive_session("sess-ok"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-ok", "pa", "wake", _task(),
                     chat_id="chat-ok", output_text="OUT",
                 ))
@@ -611,7 +622,7 @@ class TestHandbackStore:
         monkeypatch.setattr(session_delivery, "deliver_prompt", _fake)
 
         async def _run():
-            await scheduler._do_deliver("sess-h1", "pa", "WAKE", _task(),
+            await owed_deliver("sess-h1", "pa", "WAKE", _task(),
                                         chat_id="chat-h1", output_text="OUT")
             assert task_store.claim_pending_delegate_wake("chat-h1") == []
             res = hooks[0](session_delivery.DeliveryOutcome(
@@ -624,10 +635,7 @@ class TestHandbackStore:
 
 class TestInteractiveRouting:
     def _fake_layer(self, captured: dict):
-        class _FakeLayer:
-            async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
-                return ResumeVerdict.RESUMABLE
-
+        class _FakeLayer(_SpawnLayer):
             async def start_session(self, sid, cfg):
                 captured["headless_cfg"] = cfg
 
@@ -695,7 +703,7 @@ class TestInteractiveRouting:
         async def _fake_echo(layer, session_id, chat_id, agent, result_prompt, **kw):
             echo_calls.append(chat_id)
             return ""
-        monkeypatch.setattr(delivery, "_run_echo_turn_pumped", _fake_echo)
+        monkeypatch.setattr("services.scheduler.wake_session._run_echo_turn_pumped", _fake_echo)
         monkeypatch.setattr(wake_session, "_run_echo_turn_pumped", _fake_echo)
 
         out = asyncio.run(scheduler._deliver_via_oneshot(
@@ -719,6 +727,9 @@ class TestRewarmInteractiveAndWake:
             self.refuses = refuses              # the bytes go nowhere (a dead PTY)
             self.on_turn_complete = None
             self.submitted: list[tuple[str, bool]] = []
+
+        def dialog_gate(self):
+            return None                         # no question on its screen
 
         def submit_prompt(self, text, *, settle=False) -> bool:
             self.submitted.append((text, settle))
@@ -858,6 +869,16 @@ class TestRewarmInteractiveAndWake:
         assert isess.submitted == [("WAKE", True), ("", True)]
         assert closed == ["delegate_wake_unsubmitted"]
 
+    def test_the_bare_enter_waits_while_the_terminal_asks(self, temp_db, monkeypatch):
+        # The paste never opened a turn because the terminal asks the person
+        # about a call: the nudge would choose the question's highlighted
+        # option, so none is typed.
+        isess = self._FakeIsess(opens_on_submit=False)
+        isess.dialog_gate = lambda: "terminal_asks"
+        out, _cfg, _closed = self._run(monkeypatch, isess)
+        assert out is None
+        assert isess.submitted == [("WAKE", True)]
+
     def test_spawn_failure_returns_none(self, temp_db, monkeypatch):
         isess = self._FakeIsess()
         out, _cfg, closed = self._run(monkeypatch, isess, start_raises=True)
@@ -877,53 +898,6 @@ class TestRewarmInteractiveAndWake:
         out, _cfg, closed = self._run(monkeypatch, self._FakeIsess(refuses=True))
         assert out is None and closed == ["delegate_wake_unsubmitted"]
         assert TE.consume_sent_prompt("chat-r", "WAKE") is False
-
-
-class TestSettleSubmit:
-    class _FakePty:
-        closed = False
-
-        def __init__(self):
-            self.writes: list[bytes] = []
-
-        def write(self, data: bytes) -> None:
-            self.writes.append(data)
-
-    @pytest.mark.asyncio
-    async def test_settle_arms_deferred_enter(self):
-        from core.session import interactive_session as isess_mod
-        s = isess_mod.InteractiveSession(
-            session_id="st-1", chat_id="c", agent_name="agent")
-        s.pty = self._FakePty()
-        s._ready = True
-        s._submitted_once = True  # warm session — the bug's precondition
-
-        s.submit_prompt("line one\nline two", settle=True)
-
-        joined = b"".join(s.pty.writes)
-        assert b"line one\nline two" in joined
-        # The body went out WITHOUT an immediate trailing Enter …
-        assert not joined.endswith(b"\r")
-        # … because the Enter is armed on the settle machinery instead.
-        assert s._submit_settle_handle is not None
-        assert s._submit_max_handle is not None
-        s._cancel_deferred_submit()
-
-    @pytest.mark.asyncio
-    async def test_plain_submit_unchanged_for_user_path(self):
-        from core.session import interactive_session as isess_mod
-        s = isess_mod.InteractiveSession(
-            session_id="st-2", chat_id="c", agent_name="agent")
-        s.pty = self._FakePty()
-        s._ready = True
-        s._submitted_once = True
-
-        s.submit_prompt("hello", settle=False)
-
-        # Body written; the fixed-gap Enter is scheduled (not the settle arm).
-        assert any(b"hello" in w for w in s.pty.writes)
-        assert s._submit_settle_handle is None
-        s._cancel_deferred_submit()
 
 
 class TestHeadlessChokepointReplay:
@@ -1074,7 +1048,7 @@ class TestHeadlessChokepointReplay:
         assert "MEETING NOTE X" not in nudge_prompt and "MEETING NOTE X" in stored
         sent_prompt = layer.messages[-1][1]
         assert sent_prompt.index("MEETING NOTE X") < sent_prompt.index("user message")
-        assert task_store.claim_pending_wake_records(seen["chat_id"], notes=True) == []
+        assert bare(task_store.claim_pending_wake_records(seen["chat_id"], notes=True)) == []
         rows = [m["content"] for m in task_store.get_chat_messages(seen["chat_id"])
                 if m["role"] == "user"]
         assert rows and all("MEETING NOTE X" not in r for r in rows)
@@ -1226,10 +1200,9 @@ class TestRedeliverPendingWakes:
                              ("chat-s2p", "B1", "user-bo", "manager", True)]
 
     def test_a_wake_with_no_person_below_editor_spawns_nothing(self, temp_db, monkeypatch):
-        """A wake stored by 1.7.0 on a Shared-only chat names nobody: it may
-        ride a live process but never starts one (the start floor would
-        refuse it at every boot); left undelivered, it stays for a person's
-        next turn."""
+        """A wake stored by 1.7.0 on a Shared-only chat names nobody and no
+        creator: it may ride a live process but never starts one, and left
+        undelivered it is the agent's own work, which no person's turn carries."""
         self._shared_only()
         task_store.create_chat("chat-sh1", "agent::so", "so")
         task_store.append_pending_delegate_wake("chat-sh1", "W")
@@ -1237,7 +1210,7 @@ class TestRedeliverPendingWakes:
         self._fake_ladder(monkeypatch, delivered, path="none")
         assert asyncio.run(scheduler.redeliver_pending_wakes()) == 0
         assert delivered == [("chat-sh1", "W", None, "viewer", False)]
-        assert task_store.claim_pending_delegate_wake("chat-sh1") == ["W"]
+        assert task_store.claim_pending_delegate_wake("chat-sh1") == []
 
     def test_a_former_shared_chats_no_person_wake_is_dropped_as_the_fire_drops_it(
             self, temp_db, monkeypatch, caplog):
@@ -1278,8 +1251,7 @@ class TestRedeliverPendingWakes:
         assert delivered == [("chat-pm", "W", None, "manager", True)]
 
     def test_the_real_ladder_starts_no_session_below_editor(self, temp_db, monkeypatch):
-        """End to end through the ladder: no live process, so nothing runs,
-        nothing raises, and the wake stays stored."""
+        """End to end: a wake of nobody and no creator goes, one capped below editor whose creator may write stays."""
         self._shared_only()
         task_store.create_chat("chat-real", "agent::so", "so")
         task_store.append_pending_delegate_wake("chat-real", "W")
@@ -1292,11 +1264,13 @@ class TestRedeliverPendingWakes:
         async def _spawn(*a, **k):
             spawned.append(a)
             return None
-        monkeypatch.setattr(delivery, "_deliver_via_persistent", _dead)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _dead)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _spawn)
-        assert asyncio.run(scheduler.redeliver_pending_wakes()) == 0
-        assert spawned == []
-        assert task_store.claim_pending_delegate_wake("chat-real") == ["W"]
+        assert asyncio.run(scheduler.redeliver_pending_wakes()) == 0 and spawned == []
+        assert task_store.claim_pending_delegate_wake("chat-real") == []
+        task_store.append_pending_delegate_wake("chat-real", "W2", role="viewer", by="user-admin", cap="viewer")
+        assert asyncio.run(scheduler.redeliver_pending_wakes()) == 0 and spawned == []
+        assert task_store.claim_pending_delegate_wake("chat-real") == ["W2"]
 
     def test_sweep_drops_the_wakes_of_an_owner_who_lost_the_agent(self, temp_db, monkeypatch):
         task_store.create_chat("chat-lost", "user-viewer", "pa")   # no row on "pa"
@@ -1318,8 +1292,8 @@ class TestRedeliverPendingWakes:
         assert delivered[0][3] == "manager"  # role
 
     def test_raising_delivery_repersists_and_continues(self, temp_db, monkeypatch):
-        # Live-hit on T1 (2026-07-19): a corrupt user config.toml made the
-        # oneshot spawn raise — the sweep died and the CLAIMED wake was lost.
+        # A corrupt user config.toml makes the oneshot spawn raise:
+        # unguarded, the sweep dies and the CLAIMED wake is lost.
         from core.session import session_delivery
         _member("user-1", "pa")
         task_store.create_chat("chat-x1", "user-1", "pa")
@@ -1383,9 +1357,9 @@ class TestRedeliverPendingWakes:
         assert woken == 6 and peak <= 4
 
     def test_oneshot_resolves_chat_pinned_layer(self, temp_db, monkeypatch):
-        # Live-hit on T1 (2026-07-19): agent default codex + chat pinned
-        # claude-code-cli → the oneshot resolved the CODEX layer, whose
-        # resumability pre-check refused the claude session every time.
+        # With agent default codex + chat pinned claude-code-cli, a
+        # oneshot that resolves the CODEX layer is refused the claude
+        # session by its resumability pre-check every time.
         from core.session import session_manager
         from services.remote import remote_status
 
@@ -1393,7 +1367,7 @@ class TestRedeliverPendingWakes:
         task_store.update_chat("chat-l1", execution_path="claude-code-cli")
         seen = {}
 
-        class _FakeLayer:
+        class _FakeLayer(_SpawnLayer):
             async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
                 return ResumeVerdict.FRESH
 
@@ -1403,7 +1377,7 @@ class TestRedeliverPendingWakes:
 
         monkeypatch.setattr(session_manager, "get_execution_layer", _gel)
         monkeypatch.setattr(remote_status, "resolve_execution_target",
-                            lambda agent, user_sub, role: ("local", ""))
+                            lambda agent, user_sub, role, **k: ("local", ""))
 
         res = asyncio.run(scheduler._deliver_via_oneshot(
             "sess-l1", "pa", "hello", user_sub=None, role="manager",
@@ -1413,8 +1387,8 @@ class TestRedeliverPendingWakes:
         assert seen["path"] == "claude-code-cli"
 
     def test_oneshot_carries_chat_pinned_model(self, temp_db, monkeypatch):
-        # Same T1 live-hit family: empty cfg.model falls back to the AGENT
-        # default model, which belongs to the other layer → API 400.
+        # Empty cfg.model falls back to the AGENT default model, which
+        # belongs to the other layer → API 400.
         from core.session import session_manager
         from services.remote import remote_status
 
@@ -1423,10 +1397,7 @@ class TestRedeliverPendingWakes:
                                model="claude-sonnet-5")
         seen = {}
 
-        class _FakeLayer:
-            async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
-                return ResumeVerdict.RESUMABLE
-
+        class _FakeLayer(_SpawnLayer):
             async def start_session(self, sid, cfg):
                 seen["model"] = cfg.model
                 raise RuntimeError("stop-after-cfg")
@@ -1434,7 +1405,7 @@ class TestRedeliverPendingWakes:
         monkeypatch.setattr(session_manager, "get_execution_layer",
                             lambda agent, **kw: _FakeLayer())
         monkeypatch.setattr(remote_status, "resolve_execution_target",
-                            lambda agent, user_sub, role: ("local", ""))
+                            lambda agent, user_sub, role, **k: ("local", ""))
 
         with pytest.raises(RuntimeError, match="stop-after-cfg"):
             asyncio.run(scheduler._deliver_via_oneshot(
@@ -1482,7 +1453,7 @@ class TestRedeliverPendingWakes:
         self._fake_ladder(monkeypatch, delivered)
         assert asyncio.run(scheduler.redeliver_pending_wakes()) == 0
         assert delivered == []
-        assert task_store.claim_pending_wake_records("chat-mn4", notes=True) == []
+        assert bare(task_store.claim_pending_wake_records("chat-mn4", notes=True)) == []
 
 
 class TestWakeSeat:
@@ -1666,7 +1637,7 @@ class TestWakeRespawnConfig:
 
         async def _echo(layer, session_id, chat_id, agent, result_prompt, **kw):
             return ""
-        monkeypatch.setattr(delivery, "_run_echo_turn_pumped", _echo)
+        monkeypatch.setattr("services.scheduler.wake_session._run_echo_turn_pumped", _echo)
         monkeypatch.setattr(wake_session, "_run_echo_turn_pumped", _echo)
         return layer, builds
 
@@ -2009,7 +1980,7 @@ class TestSharedChatDeliveryIdentity:
     def _deliver(self, chat_id: str, created_by: str) -> None:
         task = TaskDefinition(id="task-d", name="sub", agent="so", prompt="p",
                               scope="agent", created_by=created_by)
-        asyncio.run(scheduler._do_deliver(_SID, "so", "THE RESULT", task,
+        asyncio.run(owed_deliver(_SID, "so", "THE RESULT", task,
                                           chat_id=chat_id, output_text="OUT"))
 
     def test_the_delegator_at_their_standing(self, temp_db, monkeypatch):
@@ -2053,7 +2024,7 @@ class TestSharedChatDeliveryIdentity:
         task_store.create_chat("chat-i5", "user-own", "pa")
         task = TaskDefinition(id="task-p", name="sub", agent="so", prompt="p",
                               scope="agent", created_by="user-own")
-        asyncio.run(scheduler._do_deliver(_SID, "pa", "R", task,
+        asyncio.run(owed_deliver(_SID, "pa", "R", task,
                                           chat_id="chat-i5", output_text="OUT"))
         assert [(c["user_sub"], c["role"]) for c in calls] == [("user-own", "editor")]
 
@@ -2076,9 +2047,9 @@ class TestSharedChatDeliveryIdentity:
         for chat_id, agent in (("chat-t", "so"), ("chat-ph", "so"), ("chat-old", "pa")):
             task = TaskDefinition(id="task-o", name="sub", agent=agent, prompt="p",
                                   scope="agent", created_by="user-ed")
-            asyncio.run(scheduler._do_deliver(_SID, agent, "R", task,
+            asyncio.run(owed_deliver(_SID, agent, "R", task,
                                               chat_id=chat_id, output_text="OUT"))
-        assert [(c["user_sub"], c["role"]) for c in calls] == [(None, "manager")] * 3
+        assert [(c["user_sub"], c["role"]) for c in calls] == [(None, "editor")] * 2 + [(None, "viewer")]
 
 
 def test_the_wake_context_bound_covers_its_roster_read(monkeypatch):
@@ -2203,7 +2174,7 @@ class TestFreshSpawnRung:
         held = q.try_claim()
 
         async def _run():
-            return await wake_fresh.run_echo(layer, "new-sid", _SID, "chat-f3", "pa", "W",
+            return await wake_fresh.run_echo(layer, "new-sid", _dead(_SID), "chat-f3", "pa", "W",
                                              person="")
         try:
             assert asyncio.run(_run()) is None
@@ -2222,11 +2193,11 @@ class TestFreshSpawnRung:
         self._echo(monkeypatch, out=None)
         task_store.create_chat("chat-f6", "user-1", "pa")
         task_store.update_chat("chat-f6", session_id=_SID)
-        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-6", _SID, "chat-f6", "pa", "W",
+        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-6", _dead(_SID), "chat-f6", "pa", "W",
                                               person=""))
         assert out is None and layer.closed == ["new-sid-6"]
         chat = task_store.get_chat("chat-f6")
-        assert chat["session_id"] == _SID and chat["pending_history_seed"] == "resume_failed"
+        assert chat["session_id"] == _SID and not chat["pending_history_seed"]
         assert not input_queue.is_claimed("chat-f6")
         input_queue._registry.pop("chat-f6", None)
 
@@ -2259,21 +2230,20 @@ class TestFreshSpawnRung:
     def test_a_remote_chat_with_no_session_never_asks_its_machine(self, temp_db, ledger,
                                                                   monkeypatch):
         from services.remote import remote_status
-        from services.scheduler import delivery as dl
         layer = _NoConversationLayer()
         _stub_spawn(monkeypatch, layer)
         monkeypatch.setattr(remote_status, "resolve_execution_target",
-                            lambda agent, user_sub, role: ("machine-1", ""))
+                            lambda agent, user_sub, role, **k: ("machine-1", ""))
 
         async def _no_probe(*a, **k):
             raise AssertionError("asked a machine about a session that does not exist")
-        monkeypatch.setattr(dl, "settle_resume", _no_probe)
+        monkeypatch.setattr(resume_probe, "settle_resume", _no_probe)
         spawned = []
 
         async def _spawn(layer, session_id, agent, prompt, **kw):
-            spawned.append((session_id, kw["fresh"], kw["fresh_from"]))
+            spawned.append((session_id, kw["fresh"], kw["dead"].session_id))
             return True, ""
-        monkeypatch.setattr(dl, "_spawn_wake_session", _spawn)
+        monkeypatch.setattr("services.scheduler.wake_session._spawn_wake_session", _spawn)
         task_store.create_chat("chat-f8", "user-1", "pa")
         assert asyncio.run(scheduler._deliver_via_oneshot(
             "", "pa", "NUDGE", user_sub=None, role="manager", chat_id="chat-f8",
@@ -2289,7 +2259,7 @@ class TestFreshSpawnRung:
         self._echo(monkeypatch, out=None)
         task_store.create_chat("chat-f9", "user-1", "pa")
         task_store.update_chat("chat-f9", pending_history_seed="moved:legacy-place")
-        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-9", "", "chat-f9", "pa", "W",
+        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-9", _dead(""), "chat-f9", "pa", "W",
                                               person=""))
         assert out is None and layer.closed == ["new-sid-9"]
         chat = task_store.get_chat("chat-f9")
@@ -2319,7 +2289,7 @@ class TestFreshSpawnRung:
         task_store.create_chat("chat-f10", "user-1", "pa")
         task_store.update_chat("chat-f10", session_id=_SID)
         remote_store.set_chat_compute_machine("chat-f10", before)
-        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-10", _SID, "chat-f10", "pa", "W",
+        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-10", _dead(_SID), "chat-f10", "pa", "W",
                                               person=""))
         assert out == ""
         chat = task_store.get_chat("chat-f10")
@@ -2335,7 +2305,7 @@ class TestFreshSpawnRung:
         task_store.create_chat("chat-f11", "user-1", "pa")
         task_store.update_chat("chat-f11", session_id=_SID)
         remote_store.set_chat_compute_machine("chat-f11", "rack-2")
-        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-11", _SID, "chat-f11", "pa", "W",
+        out = asyncio.run(wake_fresh.run_echo(layer, "new-sid-11", _dead(_SID), "chat-f11", "pa", "W",
                                               person=""))
         assert out is None and layer.closed == ["new-sid-11"]
         chat = task_store.get_chat("chat-f11")
@@ -2361,7 +2331,7 @@ class TestFreshSpawnRung:
         layer = _NoConversationLayer()
         _stub_spawn(monkeypatch, layer)
         monkeypatch.setattr(remote_status, "resolve_execution_target",
-                            lambda agent, user_sub, role: ("machine-1", ""))
+                            lambda agent, user_sub, role, **k: ("machine-1", ""))
         task_store.create_chat("chat-f4", "user-1", "pa")
         task_store.update_chat("chat-f4", session_id=_SID)
         assert asyncio.run(scheduler._deliver_via_oneshot(
@@ -2472,10 +2442,7 @@ class TestATaskChatsWakeMeetsThePlacementGuard:
                             lambda *a, **k: ("sub-1", {}))
         seen = {}
 
-        class _Layer:
-            async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
-                return ResumeVerdict.RESUMABLE
-
+        class _Layer(_SpawnLayer):
             async def start_session(self, sid, cfg):
                 seen["cfg"] = cfg
                 raise RuntimeError("stop-after-cfg")

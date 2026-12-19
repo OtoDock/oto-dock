@@ -96,7 +96,7 @@ final class AppHardeningTests: XCTestCase {
         let entitlements = try plist("App.entitlements")
         XCTAssertEqual("development", entitlements["aps-environment"] as? String, "the store export switches it to production")
         XCTAssertEqual(true, entitlements["com.apple.developer.usernotifications.time-sensitive"] as? Bool)
-        XCTAssertNil(entitlements["com.apple.developer.usernotifications.critical-alerts"], "the operator's decision after the first release")
+        XCTAssertNil(entitlements["com.apple.developer.usernotifications.critical-alerts"], "the app asks for no critical alerts")
     }
 
     func testThePrivacyManifestNamesTheReasonsForTheApisTheShellUses() throws {

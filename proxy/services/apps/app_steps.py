@@ -1,4 +1,4 @@
-"""App steps (APPS.md "Steps"): a handler whose name is in the manifest's
+"""App steps: a handler whose name is in the manifest's
 ``steps`` block runs a script where the agent's sessions run, instead of
 the server route: the compute machine that serves the platform's place, in
 the sandbox with the app identity's mount row, or the machine
@@ -12,12 +12,13 @@ finished step wakes the server handlers subscribed to ``step:<name>``
 through the ordinary event path.
 
 Where things run mirrors sessions: a shared app's step is an agent-scoped
-run (the approver's provenance decides knowledge RW and, on manager
-provenance only, the provider tokens the app ``requires``); a personal
-app's step runs as its owner. The drain in ``app_handlers`` claims the row
+run as the agent itself (the role recorded with the approval decides
+knowledge RW and, a manager's or an admin's only, the provider tokens the
+app ``requires``); a personal app's step runs as its owner. The drain in
+``app_handlers`` claims the row
 and hands it here (``fire``); every verdict goes back through the same
 store, so ``deploy_status`` lists steps like any wake. The run itself is
-``services/scripts/runner`` (CHECKS.md's script kind shares it).
+``services/scripts/runner`` (a check's script kind shares it).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from services.infra import safe_fs
 from services.infra.path_confinement import join_under
 from services.scripts import runner as _runner
 from services.scripts.runner import ScriptRefused, ScriptSpec, ScriptUnavailable
-from storage import db_app_deliveries as deliveries
+from storage.apps import db_app_deliveries as deliveries
 from storage.automation import run_status
 from storage.pg import run_db
 
@@ -110,25 +111,47 @@ class StepPlan:
 
 
 def approver_grants(row: dict) -> bool:
-    """Manager provenance: the approver is a platform admin or a per-agent
-    manager of the app's agent (the rule knowledge RW already has)."""
-    from core.config.task_config_builder import _creator_grants_knowledge_rw
-    return _creator_grants_knowledge_rw(row.get("agent") or "", row.get("approved_by") or None)
+    """Manager provenance: the approval was given by a platform admin or a
+    manager of the app's agent, as the role recorded with it says
+    (``approved_role``, read when it was given; the approver's role now
+    decides nothing). An approval that recorded no role grants nothing."""
+    return roles.can_manage(row.get("approved_role") or "")
+
+
+def steps_wait(row: dict) -> bool:
+    """An approved shared app whose steps declare the agent's accounts
+    (``manifest.steps_need_manager``) and whose approval was not a
+    manager's: its scripts run without them until a manager approves it."""
+    from storage import database as task_store
+    return (_mf.steps_need_manager(row) and task_store.app_actions_approved(row)
+            and not approver_grants(row))
+
+
+def say_waiting() -> list[str]:
+    """Name in the log, at every start, the shared apps whose scripts wait
+    for a manager's approval (:func:`steps_wait`): a standing state the rows
+    hold, so it is named until a manager approves. Synchronous."""
+    from storage import database as task_store
+    waiting = sorted(f"{r['agent']}/{r['slug']}" for r in task_store.list_shared_step_apps() if steps_wait(r))
+    if waiting:
+        logger.warning("App scripts run without the agent's accounts until a manager approves the app: %s",
+                       ", ".join(waiting))
+    return waiting
 
 
 def identity_for(row: dict):
-    """``(TaskIdentity, VisibilityResolution)``: a shared app runs
-    agent-scoped with the approver's provenance (knowledge RW when a manager
-    approved), a personal app as its owner with the owner's role and the
-    agent's mode; ``config_visible`` is never true here."""
+    """``(TaskIdentity, VisibilityResolution)``: a shared app runs as the
+    agent itself, with no person behind it (knowledge RW when the approval
+    was a manager's, ``approver_grants``), a personal app as its owner with
+    the owner's role and the agent's mode; ``config_visible`` is never true
+    here."""
     from core.config.task_config_builder import resolve_task_identity
     from core.session.visibility import resolve_visibility
     agent = row.get("agent") or ""
     if row.get("username"):
         identity = resolve_task_identity(agent, "user", row.get("owner_sub") or None)
     else:
-        identity = resolve_task_identity(agent, "agent", row.get("approved_by") or None,
-                                         allow_knowledge_rw=True)
+        identity = resolve_task_identity(agent, "agent", None)._replace(knowledge_rw=approver_grants(row))
     vis = resolve_visibility(
         agent, username=identity.username, user_role=identity.role,
         user_sub=identity.creds_user_sub or "", scope_override=identity.scope,
@@ -249,8 +272,8 @@ def step_claim(row: dict, d: dict, timeout: int) -> str:
 
 
 def step_env(plan: StepPlan, claim: str) -> dict[str, str]:
-    """What every placement gives the script (APPS.md lists these for
-    authors); the placement adds the four paths it alone knows
+    """What every placement gives the script;
+    the placement adds the four paths it alone knows
     (``OTODOCK_PROXY_URL``, ``OTODOCK_STEP_PAYLOAD``, ``OTODOCK_WORKSPACE_DIR``,
     ``OTODOCK_KNOWLEDGE_DIR``). The token is env-only: never in argv, never
     in a log."""
@@ -387,7 +410,7 @@ async def _record(d: dict, status: str, result: StepResult | None, reason: str) 
 async def _wake_subscribers(row: dict, d: dict, status: str, result: StepResult | None,
                             reason: str) -> None:
     """``step:<name>`` to every server handler that asked for it, through
-    the ordinary delivery path (APPS.md "Steps")."""
+    the ordinary delivery path."""
     from services.apps import app_handlers
     event = f"step:{d['handler']}"
     subscribed = [h for h, evs in (_mf.parse_handlers(row).get("on_event") or {}).items()

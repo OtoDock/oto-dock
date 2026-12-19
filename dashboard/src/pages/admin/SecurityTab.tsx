@@ -380,7 +380,7 @@ export default function SecurityTab() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="primary" size="xs" onClick={saveSmtp} disabled={saveMutation.isPending}>
-            {saveMutation.isPending ? 'Saving...' : 'Save SMTP'}
+            {saveMutation.isPending ? 'Saving…' : 'Save SMTP'}
           </Button>
           <Input compact type="email" value={testEmail} onChange={e => setTestEmail(e.target.value)}
             placeholder="test@example.com"
@@ -398,7 +398,7 @@ export default function SecurityTab() {
 
       </>}
 
-      {/* Sharing (SHARING.md): the platform-wide switches for shares to
+      {/* Sharing: the platform-wide switches for shares to
           agents and departments and for links. */}
       <div className={`${CARD} p-4 space-y-4`}>
         <div>
@@ -434,6 +434,23 @@ export default function SecurityTab() {
             onBlur={(e) => { if (e.target.value !== (data?.sharing_max_expiry_days || '')) save('sharing_max_expiry_days', e.target.value.trim()) }}
             className="max-w-24" />
         </div>
+      </div>
+
+      {/* Apps: who approves the releases of a new app. */}
+      <div className={`${CARD} p-4 space-y-4`}>
+        <div>
+          <h3 className="text-sm font-semibold text-primary">Apps</h3>
+          <p className="text-xs text-tertiary mt-1">Whether the releases of a new app wait for a person.</p>
+        </div>
+        <SettingRow
+          label="Approval at every release"
+          description="Every new app needs a person’s approval at every release."
+          info="Each release of a new app waits for a person before it goes live. Pages of one file are not covered. Only a manager of the agent, an admin or a personal app’s owner can turn that off for an app."
+          save={stateOf('apps_every_release_waits')}
+        >
+          <Switch aria-label="Approval at every release" checked={!!data?.apps_every_release_waits}
+            onChange={(on) => save('apps_every_release_waits', on)} />
+        </SettingRow>
       </div>
 
       {/* Login Security (Cloudflare Turnstile). Sits OUTSIDE the cloud-managed guard:

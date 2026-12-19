@@ -1,0 +1,490 @@
+{
+ "host chat note": [
+  {
+   "by": "",
+   "kind": "note",
+   "person": "user-admin",
+   "prompt": "[Meeting \"Plan the launch\" (mtg-propose) ended <time> UTC after 7 turns, with Head, Alpha, Beta, Gamma, Delta. Summary: Done. The person sees the whole meeting in this chat; you have only this note.]",
+   "role": "admin"
+  }
+ ],
+ "meeting row": {
+  "active": [
+   "head",
+   "alpha",
+   "beta",
+   "gamma",
+   "delta"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "timeline": [
+  [
+   "system",
+   "meeting_started",
+   {
+    "max_turns": 30,
+    "meeting_id": "mtg-propose",
+    "moderator": "head",
+    "participants": [],
+    "topic": "Plan the launch"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Alpha, Beta, Delta: are we done?"
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "alpha",
+     "beta",
+     "delta"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "send",
+   "beta"
+  ],
+  [
+   "send",
+   "delta"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "beta",
+    "agent_color": "#22aa44",
+    "agent_display_name": "Beta",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "text",
+   "beta",
+   "One open point: Gamma's venue check."
+  ],
+  [
+   "tool_use",
+   "beta",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "beta",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "gamma"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "beta",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "beta",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "text",
+   "alpha",
+   "I think we are done."
+  ],
+  [
+   "tool_use",
+   "alpha",
+   "mcp__meetings-mcp__propose_conclude"
+  ],
+  [
+   "tool_input",
+   "alpha",
+   "mcp__meetings-mcp__propose_conclude",
+   {}
+  ],
+  [
+   "tool_result",
+   "alpha",
+   "mcp__meetings-mcp__propose_conclude"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "delta",
+    "agent_color": "#555555",
+    "agent_display_name": "Delta",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "text",
+   "delta",
+   "Agreed."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "delta",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Not yet. Alpha, the budget first."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "alpha"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "send",
+   "gamma"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "text",
+   "alpha",
+   "The budget holds."
+  ],
+  [
+   "tool_use",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "alpha",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "head"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "gamma",
+    "agent_color": "#7744aa",
+    "agent_display_name": "Gamma",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "text",
+   "gamma",
+   "The venue is booked."
+  ],
+  [
+   "tool_use",
+   "gamma",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "gamma",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "head"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "gamma",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "gamma",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-propose"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Done."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_concluded",
+   {
+    "cost_usd": 0.0,
+    "meeting_id": "mtg-propose",
+    "total_turns": 7
+   }
+  ],
+  [
+   "producer_done"
+  ]
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Alpha, Beta, Delta: are we done?",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   2,
+   "beta",
+   "assistant",
+   "One open point: Gamma's venue check.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-beta",
+   0.0
+  ],
+  [
+   3,
+   "alpha",
+   "assistant",
+   "I think we are done.",
+   [
+    {
+     "name": "mcp__meetings-mcp__propose_conclude"
+    }
+   ],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   4,
+   "head",
+   "assistant",
+   "Not yet. Alpha, the budget first.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   5,
+   "alpha",
+   "assistant",
+   "The budget holds.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   6,
+   "gamma",
+   "assistant",
+   "The venue is booked.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-gamma",
+   0.0
+  ],
+  [
+   7,
+   "head",
+   "assistant",
+   "Done.",
+   [
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ]
+ ]
+}

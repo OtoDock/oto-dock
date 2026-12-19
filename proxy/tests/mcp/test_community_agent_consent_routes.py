@@ -1,5 +1,4 @@
-"""The install dialog's consent over the routes (COMMUNITY-AGENTS-REGISTRY.md
-"Consent").
+"""The install dialog's consent over the routes.
 
 Load-bearing: the preview carries each template app in the approval card's
 row shape with its signature and each check with its words; the install
@@ -19,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from app import app
 from auth.providers import UserContext, get_current_user
+from services.community import template_sig
 
 client = TestClient(app)
 
@@ -30,10 +30,13 @@ ENTRY = {
     "platform_min_version": "1.4.0",
     "apps": [{"slug": "home", "title": "Home", "visibility": "user", "app_json": HOME,
               "blueprint_json": {"format": 1, "tasks": [{"slug": "report", "description": "The report", "prompt": "do it"}]},
-              "tree_sha": "t", "sig": "sig-home", "owner_approval": True}],
+              "tree_sha": "t", "owner_approval": True}],
     "checks": [{"name": "lint", "description": "Lint it", "sections": ["script", "judge"], "applies": ["chats"],
                 "mandatory": True, "script": "lint.sh", "sig": "sig-lint"}],
 }
+HOME_BP = ENTRY["apps"][0]["blueprint_json"]
+SIG_HOME = template_sig.template_app_sig(HOME, HOME_BP, "t")
+ENTRY["apps"][0]["sig"] = SIG_HOME
 
 
 def _as(user: UserContext | None) -> None:
@@ -60,7 +63,7 @@ def test_the_preview_carries_the_apps_and_checks_in_the_cards_shape(temp_db):
         body = client.get("/v1/community/agents/pa/preview").json()
     assert body["consent_scope"] == "everyone"
     (home,) = body["apps"]
-    assert home["slug"] == "home" and home["visibility"] == "user" and home["sig"] == "sig-home"
+    assert home["slug"] == "home" and home["visibility"] == "user" and home["sig"] == SIG_HOME
     assert home["owner_approval"] is True
     row = home["row"]
     assert row["scope"] == "personal" and row["kind"] == "folder" and row["actions_approved"] is False
@@ -71,7 +74,8 @@ def test_the_preview_carries_the_apps_and_checks_in_the_cards_shape(temp_db):
     assert home["blueprint_tasks"] == [{"slug": "report", "description": "The report", "prompt": "do it"}]
     (lint,) = body["checks"]
     assert lint["mandatory"] is True and lint["sig"] == "sig-lint"
-    assert lint["words"] == "runs a script in your members' sessions, on their machines; a judge run per turn (on chats)"
+    assert lint["words"] == ("Its script runs in each chat or task it checks, on that chat's files. "
+                             "It has a manager's role at most. A judge reads the work. It applies to chats only.")
     # A creator's consent covers the shared apps and their own copy only.
     _as(UserContext(sub="c", email="c@test.com", name="C", role="creator", agents=[], agent_roles={}))
     with patch("services.community.community_agents_catalog.fetch_registry",
@@ -111,7 +115,7 @@ def test_the_preview_names_each_tool_and_says_which_every_agent_has(temp_db):
     not an admin: an admin's install adds it at once."""
     manifests = {"schedules-mcp": SimpleNamespace(label="Schedules", assignment_mode="auto"),
                  "phone-mcp": SimpleNamespace(label="Phone Calls", assignment_mode="explicit")}
-    entry = {**ENTRY, "required_mcps": [{"name": n} for n in ("schedules-mcp", "notion-mcp", "navis-mcp", "phone-mcp")]}
+    entry = {**ENTRY, "required_mcps": [{"name": n} for n in ("schedules-mcp", "notion-mcp", "ledger-mcp", "phone-mcp")]}
 
     def rows(user: UserContext) -> dict[str, dict]:
         _as(user)
@@ -128,9 +132,9 @@ def test_the_preview_names_each_tool_and_says_which_every_agent_has(temp_db):
     admin = rows(_admin())
     assert {n: (m["label"], m["core"]) for n, m in admin.items()} == {
         "schedules-mcp": ("Schedules", True), "notion-mcp": ("Notion", False),
-        "navis-mcp": ("navis-mcp", False), "phone-mcp": ("Phone Calls", False)}
+        "ledger-mcp": ("ledger-mcp", False), "phone-mcp": ("Phone Calls", False)}
     assert admin["notion-mcp"]["request_type"] == "install" and admin["notion-mcp"]["needs_request"] is False
-    assert admin["navis-mcp"]["blocked"] is True and admin["phone-mcp"]["blocked"] is True
+    assert admin["ledger-mcp"]["blocked"] is True and admin["phone-mcp"]["blocked"] is True
     assert admin["schedules-mcp"]["needs_request"] is False and admin["schedules-mcp"]["blocked"] is False
     creator = rows(UserContext(sub="c", email="c@test.com", name="C", role="creator", agents=[], agent_roles={}))
     assert creator["notion-mcp"]["needs_request"] is True and creator["notion-mcp"]["label"] == "Notion"
@@ -140,7 +144,7 @@ def test_the_store_lists_each_tool_by_the_name_a_person_reads(temp_db):
     """The browse list names each tool as the install preview does: the
     installed one's label, else the community catalog's, else its id."""
     _as(_admin())
-    entry = {**ENTRY, "required_mcps": [{"name": "schedules-mcp"}, {"name": "notion-mcp"}, {"name": "navis-mcp"}]}
+    entry = {**ENTRY, "required_mcps": [{"name": "schedules-mcp"}, {"name": "notion-mcp"}, {"name": "ledger-mcp"}]}
     with patch("services.community.community_agents_catalog.fetch_registry",
                new=AsyncMock(return_value={"agents": [entry]})), \
             patch("services.community.community_catalog.fetch_registry",
@@ -149,7 +153,7 @@ def test_the_store_lists_each_tool_by_the_name_a_person_reads(temp_db):
                   side_effect={"schedules-mcp": SimpleNamespace(label="Schedules")}.get):
         (card,) = client.get("/v1/community/agents").json()["agents"]
     assert [(m["name"], m["label"]) for m in card["required_mcps"]] == [
-        ("schedules-mcp", "Schedules"), ("notion-mcp", "Notion"), ("navis-mcp", "navis-mcp")]
+        ("schedules-mcp", "Schedules"), ("notion-mcp", "Notion"), ("ledger-mcp", "ledger-mcp")]
 
 
 def test_the_install_route_takes_a_person_and_passes_their_consent(temp_db):
@@ -202,8 +206,21 @@ def test_the_dialogs_pass_the_apps_whose_server_they_showed(temp_db):
     assert r.status_code == 200 and calls[-1]["server_consent"] == ["home"], r.text
     with patch("services.community.community_agent_updater.apply", new=fake_apply):
         r = client.post("/v1/agents/pa/update-template", json={
-            "from_version": "2.0.0", "approve_apps": {"home": "sig-home"}, "approve_servers": ["home"]})
-    assert r.status_code == 202 and calls[-1]["server_consent"] == ["home"], r.text
+            "from_version": "2.0.0", "approve_apps": {"home": "sig-home"}, "approve_servers": ["home"],
+            "persona_sha256": "sha-shown"})
+        assert r.status_code == 202 and calls[-1]["server_consent"] == ["home"], r.text
+        assert calls[-1] == {"from_version": "2.0.0", "app_consent": {"home": "sig-home"}, "check_consent": None,
+                             "persona_sha256": "sha-shown", "server_consent": ["home"], "consent_scope": None}
+        r = client.post("/v1/agents/pa/update-template", json={
+            "from_version": "2.0.0", "persona_sha256": "sha-shown", "consent_scope": "own"})
+        assert r.status_code == 202 and calls[-1]["consent_scope"] == "own", r.text
+        r = client.post("/v1/agents/pa/update-template", json={
+            "from_version": "2.0.0", "persona_sha256": "sha-shown", "consent_scope": "all"})
+        assert r.status_code == 422
+        # The dialog's persona hash is required: an apply without it is refused.
+        n = len(calls)
+        r = client.post("/v1/agents/pa/update-template", json={"from_version": "2.0.0"})
+        assert r.status_code == 422 and len(calls) == n
 
 
 def test_any_manager_of_the_agent_may_see_and_run_its_update(temp_db):

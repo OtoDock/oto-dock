@@ -18,6 +18,7 @@ from services.phone import phone_config
 from storage import database as task_store
 from storage.identity import credential_store
 from storage.prefs import audio_provider_store
+from tests.tasks._run_rows import set_status
 
 
 def _set(key, value):
@@ -129,6 +130,12 @@ def _mk_chat(chat_id, user_sub, agent="agent-a", source_type="chat"):
 
 def _ctx(sub, role="member", agent_roles=None):
     agent_roles = agent_roles or {}
+    # A person holds in the store the rows the principal claims: the drive
+    # rule reads them there.
+    if role != "admin" and not task_store.get_user(sub):
+        task_store.upsert_user(sub, f"{sub}@t.io", sub, role)
+    for agent, agent_role in agent_roles.items():
+        task_store.add_user_agent(sub, agent, agent_role, "test")
     return UserContext(sub=sub, email="", name="", role=role,
                        agents=list(agent_roles), agent_roles=agent_roles)
 
@@ -198,16 +205,36 @@ def test_access_pooled_chat_takes_the_editor_tier(temp_db):
     assert duplex_service.chat_access_denied_reason("c-pool2", viewer)
     assert duplex_service.chat_access_denied_reason("c-pool2", editor) is None
     _mk_chat("c-own3", "user-c", agent="agent-a")
-    assert duplex_service.chat_access_denied_reason("c-own3", contributor) is None
+    owner = _ctx("user-c", agent_roles={"agent-so2": "contributor", "agent-a": "contributor"})
+    assert duplex_service.chat_access_denied_reason("c-own3", owner) is None
+
+
+def test_a_viewer_speaks_nothing_into_a_task_runs_chat(temp_db):
+    """The voice conversation's door on a task run's chat is the run's own
+    continue rule: a viewer of the agent is refused, so nothing they say goes
+    in; an editor passes."""
+    from core.session.visibility import task_chat_owner
+    from storage.agents import agent_store
+    from storage.automation import db_tasks
+    agent_store.create_agent("agent-tr", "Runs", collaborative=True, default_scope="agent")
+    _mk_chat("task-run-vw", task_chat_owner("agent-tr"), agent="agent-tr", source_type="task")
+    task_store.create_run("run-vw", "t-vw", "agent-tr", "manual", None, "go")
+    assert db_tasks.open_round("run-vw", started_at="2026-11-28T08:00:00+00:00", chat_id="task-run-vw",
+                               session_id="s-vw")
+    viewer = _ctx("user-v", agent_roles={"agent-tr": "viewer"})
+    editor = _ctx("user-e", agent_roles={"agent-tr": "editor"})
+    assert duplex_service.chat_access_denied_reason("task-run-vw", viewer)
+    assert duplex_service.chat_access_denied_reason("task-run-vw", editor) is None
 
 
 @pytest.mark.asyncio
-async def test_attach_resolve_refuses_a_contributor_on_a_pooled_chat(temp_db):
-    """The first utterance re-checks the tier from the live role: a
-    contributor's pooled chat gets the sentence, an editor's proceeds to the
-    session lookup."""
+async def test_an_utterance_refuses_a_contributor_on_a_pooled_chat(temp_db):
+    """Each utterance asks the one door with the live role: a contributor's
+    pooled chat gets the sentence (heard as the short refusal), an editor's
+    proceeds to the session lookup."""
     from types import SimpleNamespace
 
+    from core.events import chat_steer
     from core.session.visibility import shared_chat_owner
     from storage.agents import agent_store
     from ws import duplex_attach
@@ -219,9 +246,10 @@ async def test_attach_resolve_refuses_a_contributor_on_a_pooled_chat(temp_db):
     task_store.add_user_agent("user-e3", "agent-so3", "editor", "test")
     _mk_chat("c-pool3", shared_chat_owner("agent-so3"), agent="agent-so3")
     try:
-        got = await duplex_attach._resolve(
-            SimpleNamespace(duplex_id="dx-c3", sub="user-c3", chat_id="c-pool3"))
-        assert isinstance(got, str) and "editor role" in got
+        told = SimpleNamespace(told_of_work=None)
+        refused = await chat_steer.door("c-pool3", chat_steer.Hand(sub="user-c3", spoken=True, told=told))
+        assert "editor role" in refused.sentence and refused.say == chat_steer.SPOKEN_REFUSED
+        assert await chat_steer.door("c-pool3", chat_steer.Hand(sub="user-e3", spoken=True, told=told)) is None
         got = await duplex_attach._resolve(
             SimpleNamespace(duplex_id="dx-e3", sub="user-e3", chat_id="c-pool3"))
         assert got == "no_session"
@@ -358,10 +386,10 @@ def test_session_config_overlays_user_voice_picks(temp_db):
     """The user's dashboard voice picks (``tts_voice_map``) must OVERLAY the
     provider row's voices map in the duplex session config — the spoken
     conversation uses the same voice as every other chat TTS surface
-    (live-hit 2026-08-11: fillers + replies played the row/stock voice,
-    not the chosen one). Native-source picks (device voices the engine
-    can't synthesize with) and malformed entries are ignored; languages
-    the user never picked keep the row's voice."""
+    (fillers + replies played the row/stock voice, not the chosen one).
+    Native-source picks (device voices the engine can't synthesize with)
+    and malformed entries are ignored; languages the user never picked
+    keep the row's voice."""
     from storage.prefs import user_audio_prefs_store
 
     p = audio_provider_store.create_provider({
@@ -438,7 +466,7 @@ def test_an_editors_voice_never_drives_a_worker_whose_run_writes_knowledge(temp_
     _mk_chat("c-worker", shared_chat_owner("agent-kw"), agent="agent-kw")
     task_store.create_run("run-kw1", "dyn-kw", "agent-kw", "delegate", None, "go",
                           "delegate", "agent", "user-mgr")
-    task_store.update_run("run-kw1", status="completed", chat_id="c-worker")
+    set_status("run-kw1", status="completed", chat_id="c-worker")
     editor = _ctx("user-ed", agent_roles={"agent-kw": "editor"})
     manager = _ctx("user-mgr", agent_roles={"agent-kw": "manager"})
     denial = duplex_service.chat_access_denied_reason("c-worker", editor)

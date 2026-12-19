@@ -20,6 +20,8 @@ from services.scheduler import firing, scheduler
 from services.scheduler.scheduler import TaskDefinition
 from storage import database as task_store
 from storage.agents import agent_store
+from tests._session_state import set_state
+from tests.fixtures.wake_defaults import bare
 
 AGENT = "pa"
 SESSION = "33333333-3333-3333-3333-333333333333"
@@ -127,6 +129,13 @@ class TestCreateContinuation:
             "prompt": "p", "at": "2099-01-01T00:00:00",
             "max_runs": 0}).status_code == 400
 
+    def test_a_capped_sessions_check_back_stores_its_role(self, client):
+        import dataclasses
+        client.app_ref.state.user = dataclasses.replace(_session_user(), role_cap="editor")
+        r = client.post("/v1/continuations", json={"prompt": "look again", "in_seconds": 600})
+        assert r.status_code == 200, r.text
+        assert task_store.get_dynamic_task(r.json()["task_id"])["role_cap"] == "editor"
+
     def test_shared_chat_agent_scope(self, client):
         shared_chat = str(uuid.uuid4())
         task_store.create_chat(shared_chat, f"agent::{AGENT}", AGENT)
@@ -170,7 +179,7 @@ class TestContinuationCaps:
         assert self._schedule(client, 2).status_code == 200
         r = self._schedule(client, 3)
         assert r.status_code == 429
-        assert "2 pending self-continuations" in r.json()["detail"]
+        assert "This chat already has 2 wake-ups waiting, and the limit is 2." in r.json()["detail"]
         assert task_store.count_active_continuations(target_chat_id=client.chat_id) == 2
 
     def test_the_agent_cap_counts_every_chat(self, client, monkeypatch):
@@ -184,7 +193,7 @@ class TestContinuationCaps:
             "2099-01-01T10:00:00", None, 600, "user-bob", scope="user", target_chat_id=other)
         assert self._schedule(client, 1).status_code == 200
         r = self._schedule(client, 2)
-        assert r.status_code == 429 and "This agent already has 2" in r.json()["detail"]
+        assert r.status_code == 429 and "This agent already has 2 wake-ups waiting" in r.json()["detail"]
 
     def test_a_resumed_continuation_counts(self, client, monkeypatch):
         import config
@@ -212,12 +221,12 @@ class _Outcome:
 @pytest.fixture
 def fire_env(temp_db, monkeypatch):
     """A chat + captured deliver_prompt for _fire_continuation tests. The
-    tasks' creator (``_cont_task``) holds the agent: a wake fires only for a
-    person who still does."""
+    chat is its tasks' creator's own (``_cont_task``), who holds the agent:
+    a person's own chat wakes as its owner, and only while they still do."""
     agent_store.create_agent(AGENT, "PA", collaborative=True, default_scope="user")
     task_store.add_user_agent("user-viewer2", AGENT, "editor", "test")
     chat_id = str(uuid.uuid4())
-    task_store.create_chat(chat_id, "user-alice", AGENT)
+    task_store.create_chat(chat_id, "user-viewer2", AGENT)
 
     calls: list[dict] = []
 
@@ -236,6 +245,19 @@ def fire_env(temp_db, monkeypatch):
     yield {"chat_id": chat_id, "calls": calls}
     scheduler._continuation_cursors.clear()
     scheduler._continuation_skip_counts.clear()
+
+
+def _shared_chat() -> str:
+    """The agent's shared chat, which no person owns."""
+    chat_id = str(uuid.uuid4())
+    task_store.create_chat(chat_id, f"agent::{AGENT}", AGENT)
+    return chat_id
+
+
+def _own_chat(owner: str) -> str:
+    chat_id = str(uuid.uuid4())
+    task_store.create_chat(chat_id, owner, AGENT)
+    return chat_id
 
 
 def _skips(task_id):
@@ -272,7 +294,7 @@ class TestFireContinuation:
         """A shared chat's wake scheduled by a viewer is delivered as a
         viewer, never the manager role an agent-scope wake otherwise takes;
         a wake the agent itself scheduled keeps it."""
-        chat_id = fire_env["chat_id"]
+        chat_id = _shared_chat()
         task_store.add_user_agent("user-viewer", AGENT, "viewer", "test")
         by_viewer = _cont_task(chat_id, delay_seconds=60).model_copy(
             update={"scope": "agent", "created_by": "user-viewer"})
@@ -301,9 +323,9 @@ class TestFireContinuation:
         assert call["oneshot_fn"].keywords["permission_mode"] not in ("auto", "dontAsk")
 
     def test_a_wake_with_nobody_behind_it_keeps_the_unattended_build(self, fire_env):
-        """The agent's own wake of a chat runs as nobody: the delivery's own
-        builder, the unattended mode, no kind."""
-        chat_id = fire_env["chat_id"]
+        """The agent's own wake of a chat no person owns runs as nobody: the
+        delivery's own builder, the unattended mode, no kind."""
+        chat_id = _shared_chat()
         task = _cont_task(chat_id, delay_seconds=60).model_copy(
             update={"scope": "agent", "created_by": AGENT})
         self._persist(task)
@@ -311,7 +333,7 @@ class TestFireContinuation:
         (call,) = fire_env["calls"]
         assert call["oneshot_fn"].keywords == {
             "permission_mode": "auto", "client_type": "", "build": "wake",
-            "fresh_without_session": False, "driven_by": "schedule_wake"}
+            "fresh_without_session": False, "driven_by": "schedule_wake", "cap": ""}
 
     def test_missing_chat_self_cancels(self, fire_env):
         task = _cont_task("no-such-chat", delay_seconds=60)
@@ -552,11 +574,11 @@ class TestWakeCursor:
         assert len(fire_env["calls"]) == 2
 
     def test_the_afternoon_of_2026_11_16(self, fire_env, monkeypatch):
-        """The internal install's log, replayed: the watchdog warms the closed
-        terminal and its turn runs to its end inside the ladder. Inside that
-        turn a one-shot is steered in, and the turn schedules a second one.
-        Nobody writes in the chat afterwards. The second one-shot arrives at
-        its time, and so does every later run of the watchdog."""
+        """A recorded log, replayed: the watchdog warms the closed terminal
+        and its turn runs to its end inside the ladder. Inside that turn a
+        one-shot is steered in, and the turn schedules a second one. Nobody
+        writes in the chat afterwards. The second one-shot arrives at its
+        time, and so does every later run of the watchdog."""
         chat_id = fire_env["chat_id"]
         watchdog = _cont_task(chat_id, interval_seconds=3000, max_runs=40, prompt="watchdog")
         first = _cont_task(chat_id, delay_seconds=2400, prompt="gate wake one")
@@ -651,7 +673,7 @@ class TestUndeliverableWake:
         assert task_store.claim_pending_delegate_wake(chat_id) == ["carry on"]
 
     def test_not_stored_for_a_person_without_the_agent(self, fire_env, monkeypatch):
-        chat_id = fire_env["chat_id"]
+        chat_id = _own_chat("user-alice")
         task = _cont_task(chat_id, delay_seconds=60, prompt="carry on").model_copy(
             update={"created_by": "user-alice"})
         self._fire(monkeypatch, chat_id, task)
@@ -661,7 +683,7 @@ class TestUndeliverableWake:
         # The standing gate runs before the ladder, not only before the store:
         # no rung is tried for a person who no longer holds the agent.
         from core.session import session_delivery
-        chat_id = fire_env["chat_id"]
+        chat_id = _own_chat("user-alice")
         task = _cont_task(chat_id, delay_seconds=60, prompt="carry on").model_copy(
             update={"created_by": "user-alice"})
         delivered: list = []
@@ -680,7 +702,7 @@ class TestUndeliverableWake:
 
     def test_a_refused_recurring_wake_still_counts_toward_max_runs(self, fire_env, monkeypatch):
         from core.session import session_delivery
-        chat_id = fire_env["chat_id"]
+        chat_id = _own_chat("user-alice")
         task = _cont_task(chat_id, schedule="*/10 * * * *", max_runs=2).model_copy(
             update={"created_by": "user-alice"})
 
@@ -694,19 +716,19 @@ class TestUndeliverableWake:
         assert task_store.get_dynamic_task(task.id) is None
 
     def test_a_stored_wake_names_its_person_or_its_creator(self, fire_env, monkeypatch):
-        chat_id = fire_env["chat_id"]
         task_store.add_user_agent("user-viewer", AGENT, "editor", "test")
+        chat_id = _own_chat("user-viewer")
         task = _cont_task(chat_id, delay_seconds=60, prompt="mine").model_copy(
             update={"created_by": "user-viewer"})
         self._fire(monkeypatch, chat_id, task)
-        assert task_store.claim_pending_wake_records(chat_id) == [
+        assert bare(task_store.claim_pending_wake_records(chat_id)) == [
             {"prompt": "mine", "person": "user-viewer", "role": "editor", "by": ""}]
         phone = str(uuid.uuid4())
         task_store.create_chat(phone, "phone", AGENT)
         task = _cont_task(phone, delay_seconds=60, prompt="call back").model_copy(
             update={"created_by": "user-viewer", "scope": "agent"})
         self._fire(monkeypatch, phone, task)
-        assert task_store.claim_pending_wake_records(phone) == [
+        assert bare(task_store.claim_pending_wake_records(phone)) == [
             {"prompt": "call back", "person": "", "role": "editor", "by": "user-viewer"}]
 
     def test_a_wake_below_the_editor_tier_with_no_person_starts_nothing(
@@ -803,10 +825,8 @@ class TestWakeFrame:
     socket of their own broadcast the frame where they write the row."""
 
     def test_a_fired_wake_broadcasts_its_card_with_its_row(self, fire_env, monkeypatch):
-        from core.session import session_state
         frames: list = []
-        monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                            lambda cid, frame: frames.append((cid, frame)))
+        set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
         chat_id = fire_env["chat_id"]
         task = _cont_task(chat_id, delay_seconds=60)
         asyncio.run(scheduler.add_dynamic_task(task))
@@ -816,3 +836,69 @@ class TestWakeFrame:
             "type": "schedule_wake", "chat_id": chat_id,
             "prompt": task.prompt, "task_id": task.id,
         })]
+
+
+class TestAContinuationOnASharedChat:
+    """On the agent's shared chat a continuation acts for the person who
+    created it: it rides their own live session, waits while another
+    person's session is live, and a fire that waits never ages its series."""
+
+    @staticmethod
+    def _shared_chat(monkeypatch, serves: str) -> str:
+        from core.config import spender
+        from core.session import interactive_session, session_manager
+        from services.scheduler import firing
+        monkeypatch.setattr(firing, "_continuation_kept", set())
+        chat_id = str(uuid.uuid4())
+        task_store.create_chat(chat_id, f"agent::{AGENT}", AGENT)
+        task_store.update_chat(chat_id, session_id="s-live")
+        monkeypatch.setattr(session_manager, "live_session",
+                            lambda sid: object() if sid == "s-live" else None)
+        monkeypatch.setattr(spender, "session_person",
+                            lambda sid: serves if sid == "s-live" else None)
+        monkeypatch.setattr(interactive_session, "find_live_for_chat", lambda cid: None)
+        return chat_id
+
+    @staticmethod
+    def _recurring(chat_id) -> TaskDefinition:
+        task = _cont_task(chat_id, interval_seconds=600, max_runs=3).model_copy(
+            update={"scope": "agent", "created_by": "user-viewer2"})
+        asyncio.run(scheduler.add_dynamic_task(task))
+        return task
+
+    def test_it_rides_its_creators_own_session_fire_after_fire(self, fire_env, monkeypatch):
+        chat_id = self._shared_chat(monkeypatch, "user-viewer2")
+        task = self._recurring(chat_id)
+        for _ in range(2):
+            asyncio.run(scheduler._fire_continuation(task))
+            task_store.add_chat_message(chat_id, "assistant", "on it")
+        assert len(fire_env["calls"]) == 2
+        for call in fire_env["calls"]:
+            assert call["persistent_fn"] is not None
+            payload = call["notify_payload"]
+            assert (payload["wake_person"], payload["wake_by"]) == ("", "user-viewer2")
+
+    def test_a_kept_fire_counts_once_and_never_ages_its_series(self, fire_env, monkeypatch):
+        chat_id = self._shared_chat(monkeypatch, "user-other")
+        task = self._recurring(chat_id)
+        for _ in range(5):
+            asyncio.run(scheduler._fire_continuation(task))
+        (call,) = fire_env["calls"]
+        assert call["persistent_fn"] is None and call["oneshot_fn"] is None
+        row = task_store.get_dynamic_task(task.id)
+        assert row is not None and row["run_count"] == 1
+        assert _skips(task.id) == 0
+        assert [r["by"] for r in task_store.claim_pending_wake_records(chat_id)] == ["user-viewer2"]
+
+    def test_a_kept_fire_joins_whatever_the_chat_holds_since(self, fire_env, monkeypatch):
+        """The person who holds the chat writes between the fires: the kept
+        fire still waits once, one stored copy and one counted run."""
+        chat_id = self._shared_chat(monkeypatch, "user-other")
+        task = self._recurring(chat_id)
+        for i in range(4):
+            asyncio.run(scheduler._fire_continuation(task))
+            task_store.add_chat_message(chat_id, "user", f"meanwhile {i}", author_sub="user-other")
+        assert len(fire_env["calls"]) == 1
+        row = task_store.get_dynamic_task(task.id)
+        assert row is not None and row["run_count"] == 1
+        assert [r["by"] for r in task_store.claim_pending_wake_records(chat_id)] == ["user-viewer2"]

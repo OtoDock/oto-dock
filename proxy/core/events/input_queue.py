@@ -31,9 +31,11 @@ import math
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from core import background
 from core.events import chat_writer
 from core.events.common_events import TurnInput
 from storage import database as task_store
@@ -60,12 +62,24 @@ DUPLICATE = "duplicate"
 ACCEPTED = "accepted"
 FULL = "full"
 
+#: The author a turn that acts for nobody takes the messages of
+#: (``take``): no message carries it, so it takes none.
+NOBODY = "\0"
+
 #: What a delivery's driver answers (``_deliver_queued``): the turn went
 #: out, the author may not run it (the messages go back with the card), or
 #: the turn could not start (the messages wait for the next end or touch).
 DELIVERY_SENT = "sent"
 DELIVERY_GATED = "gated"
 DELIVERY_DEFERRED = "deferred"
+
+
+class ChatCause(str):
+    """A refusal's sentence that everyone who may open the chat may read:
+    the only kind a returned message's card carries (``return_items``). The
+    sender's gates mark it (``_sender_refusal``). Any other sentence, one
+    about the sender's own account in a chat others open among them, stays a
+    plain ``str`` and the card names no cause."""
 
 #: A message waits for its chat's machine to reconnect (the ``queued`` chip's
 #: ``waiting``, FROZEN wire): held in memory on the item, cleared when the
@@ -99,11 +113,21 @@ IDLE_EVICT_S = 600.0
 _deleting: dict[str, float] = {}
 DELETED_LINGER_S = 60.0
 
+#: The return of the messages typed for a computer that came back after its
+#: day (``run_readopt._machine_resume_pass``): none goes out by itself.
+PAST_DAY = "past_day"
+#: The return of the messages a turn that failed was to take: the one return
+#: a spoken message's conversation answers with an error.
+TURN_FAILED = "turn_failed"
+#: The queue row's own key for ``TurnInput.photos_dropped`` (its
+#: ``event_data``, never the person's row).
+PHOTOS_DROPPED = "photos_dropped"
 #: The return reasons the server decides: the author also gets the card,
 #: since the live frame that restores the composer can be lost.
 _CARD_REASONS = {
-    "turn_failed": wire.UNDELIVERED_TURN_FAILED,
+    TURN_FAILED: wire.UNDELIVERED_TURN_FAILED,
     "drive_refused": wire.UNDELIVERED_QUEUED,
+    PAST_DAY: wire.UNDELIVERED_QUEUED,
 }
 
 
@@ -125,6 +149,13 @@ class QueuedInput:
     view_chat_id: str = ""
     conn: Any = field(default=None, repr=False)
     waiting: str = ""
+    # The words' one ending (``end_items``), in this process only: ``(outcome,
+    # the pump that took them or None, a return's reason or "")``, called
+    # once, on the loop, at every way the item leaves the queue. A spoken message's conversation follows
+    # its words with it. Never in the table: after a restart the item comes
+    # back without it and goes out as a typed message.
+    on_end: Any = field(default=None, repr=False)
+    ended: bool = field(default=False, repr=False)
 
     def chip(self) -> dict:
         """The keys a ``queued`` frame and a ``queue_snapshot`` entry carry."""
@@ -137,7 +168,8 @@ class QueuedInput:
         return out
 
 
-def _row_to_input(row: dict) -> QueuedInput:
+def row_to_input(row: dict) -> QueuedInput:
+    """A ``chat_input_queue`` row as the waiting message it holds."""
     meta = json.loads(row.get("event_data") or "{}") if row.get("event_data") else {}
     images = json.loads(row.get("images") or "[]") if row.get("images") else []
     return QueuedInput(
@@ -146,9 +178,63 @@ def _row_to_input(row: dict) -> QueuedInput:
         item=TurnInput(text=row.get("text") or "", cli_text=row.get("cli_text") or "",
                        images=images, image_meta=list(meta.get("images") or []),
                        files=list(meta.get("files") or []),
-                       card=meta.get("card") if isinstance(meta.get("card"), dict) else None),
+                       card=meta.get("card") if isinstance(meta.get("card"), dict) else None,
+                       photos_dropped=int(meta.get(PHOTOS_DROPPED) or 0)),
         origin_conn=row.get("origin_conn") or "",
     )
+
+
+#: How a waiting message left the queue (``QueuedInput.on_end``).
+TAKEN, RETURNED, CANCELLED, DROPPED = "taken", "returned", "cancelled", "dropped"
+
+
+def end_items(items: list[QueuedInput], outcome: str, pump=None, *, reason: str = "") -> None:
+    """Each item's one ending: its ``on_end`` called once with ``outcome``,
+    the pump that took it (TAKEN) and a return's reason (``return_items``),
+    never twice for one item."""
+    for qi in items:
+        if qi.ended:
+            continue
+        qi.ended = True
+        if qi.on_end is None:
+            continue
+        try:
+            qi.on_end(outcome, pump, reason)
+        except Exception:  # one item's ending must not stop the others'
+            logger.exception("chat=%s: a waiting message's ending failed", qi.chat_id[:8])
+
+
+def accepted_rows(taken: list[QueuedInput], extra_meta: dict | None = None) -> list[dict]:
+    """The rows ``task_store.accept_chat_inputs`` writes for ``taken``: one
+    user message per entry, its attachment meta with ``extra_meta``, and
+    the photo notice right after an entry whose photos did not all reach
+    the agent."""
+    rows = []
+    for qi in taken:
+        meta = dict(qi.item.event_meta)
+        if extra_meta:
+            meta.update(extra_meta)
+        row: dict[str, Any] = {"queue_id": qi.queue_id, "text": qi.item.text,
+                               "event_data": json.dumps(meta) if meta else "", "author_sub": qi.author_sub}
+        if qi.item.photos_dropped:
+            row["notice"] = (wire.SYSTEM, json.dumps(wire.photos_not_attached_block(qi.item.photos_dropped)))
+        rows.append(row)
+    return rows
+
+
+def tell_photos(chat_id: str, taken: list[QueuedInput], *, joined: bool = False) -> None:
+    """The notice ``accepted_rows`` wrote after each of ``taken`` that lost a
+    photo, to the chat's audience and its author: sent after the frame of the
+    message itself, as the idle send tells its sender. ``joined``: the
+    messages went out as one row (typed into a terminal), with one notice."""
+    lost = [qi for qi in taken if qi.item.photos_dropped]
+    if joined and lost:
+        fan_out(chat_id, wire.photos_not_attached_block(sum(qi.item.photos_dropped for qi in lost)),
+                authors={qi.author_sub for qi in lost})
+        return
+    for qi in lost:
+        fan_out(chat_id, wire.photos_not_attached_block(qi.item.photos_dropped),
+                authors=(qi.author_sub,))
 
 
 def combined_fields(items: list[QueuedInput]) -> dict:
@@ -168,8 +254,11 @@ class ChatInputQueue:
     agent: str = ""
     # A turn starter that takes queued input holds it from its check of the
     # chat until its pump is registered (``try_claim`` / ``release``): the
-    # holder's token, so only that holder's release frees it.
+    # holder's token, so only that holder's release frees it. Whose turn it
+    # brings up rides beside it (``(person, by)``, ``turn_holder.live``):
+    # None when the holder names nobody it starts a turn for.
     _claim: object | None = None
+    _claim_for: tuple[str, str] | None = None
     _seq: int = 0
     _loaded: bool = False
     _loading: asyncio.Future | None = None
@@ -195,7 +284,7 @@ class ChatInputQueue:
             rows, chat = await run_db(lambda: (task_store.list_chat_input_queue(cid),
                                                task_store.get_chat(cid)))
             known = {qi.queue_id for qi in self.items}
-            restored = [_row_to_input(r) for r in rows if r["queue_id"] not in known]
+            restored = [row_to_input(r) for r in rows if r["queue_id"] not in known]
             for qi in restored:
                 qi.seq = self._next_seq()
             # The rows waited before anything added in this process.
@@ -253,13 +342,15 @@ class ChatInputQueue:
         """``token`` is the claim the chat is held by."""
         return token is not None and self._claim is token
 
-    def try_claim(self) -> object | None:
+    def try_claim(self, person: str | None = None, by: str = "") -> object | None:
         """The chat for one turn starter: its token when no pump drives the
         chat, no other starter holds it and it is not being deleted, else
         None. A check and a set with no await between. A chat getting ready
         is not refused here: its own first turn takes the claim (the kick,
         headless when the person left during the spawn); the delivery and
-        the viewer's drain ask the hold themselves."""
+        the viewer's drain ask the hold themselves. ``person``: whom the turn
+        it brings up acts for ("" nobody, ``by`` then the person who set it
+        up), None for a hold that starts no turn of its own."""
         from core.events.stream_pump import _active_pumps
         if deleting(self.chat_id):
             return None
@@ -271,7 +362,13 @@ class ChatInputQueue:
                 not live.is_done or getattr(live, "_return_upto", None) is not None)):
             return None
         self._claim = object()
+        self._claim_for = None if person is None else (person, by)
         return self._claim
+
+    def claimed_for(self) -> tuple[str, str] | None:
+        """``(person, by)`` of the turn the claim's holder brings up, None
+        when nobody holds the chat or the holder starts no turn."""
+        return self._claim_for if self._claim is not None else None
 
     def release(self, token: object | None, *, rearm: bool = True) -> None:
         """Free the chat if ``token`` still holds it (a second release, or a
@@ -283,6 +380,7 @@ class ChatInputQueue:
         if token is None or self._claim is not token:
             return
         self._claim = None
+        self._claim_for = None
         if not rearm:
             return
         from core.events.stream_pump import _active_pumps
@@ -292,12 +390,15 @@ class ChatInputQueue:
 
     async def add(self, queue_id: str, author_sub: str, item: TurnInput, *,
                   origin_conn: str = "", conn: Any = None, view_chat_id: str = "",
-                  waiting: str = "",
+                  waiting: str = "", on_end: Any = None,
                   ) -> tuple[str, QueuedInput | None, int]:
         """Queue one message: ``(QUEUED, the entry, its index)``, or
         ``DUPLICATE`` with the entry still waiting under that id for the same
         author, ``ACCEPTED`` for an id a turn already took, ``FULL`` at the
-        cap. An id another person already holds is re-minted."""
+        cap. An id another person already holds is re-minted. ``on_end``:
+        the entry's one ending. A spoken message's table row holds its raw
+        words: what the engine reads of it lives only while its conversation
+        does, so a restart sends it as a typed message."""
         await self.load()
         found = self.find(queue_id)
         if found is not None:
@@ -314,14 +415,16 @@ class ChatInputQueue:
                 waiting = WAITING_UPDATING
         qi = QueuedInput(queue_id=queue_id, chat_id=self.chat_id, author_sub=author_sub,
                          item=item, origin_conn=origin_conn, seq=self._next_seq(),
-                         view_chat_id=view_chat_id, conn=conn, waiting=waiting)
+                         view_chat_id=view_chat_id, conn=conn, waiting=waiting, on_end=on_end)
         self.items.append(qi)
         meta = item.event_meta
+        if item.photos_dropped:
+            meta[PHOTOS_DROPPED] = item.photos_dropped
         await chat_writer.submit(
             self.chat_id,
             functools.partial(
                 task_store.enqueue_chat_input, self.chat_id, queue_id, author_sub,
-                text=item.text, cli_text=item.cli_text,
+                text=item.text, cli_text=item.text if item.spoken else item.cli_text,
                 event_data=json.dumps(meta) if meta else "",
                 images=json.dumps(item.images) if item.images else "",
                 origin_conn=origin_conn,
@@ -337,6 +440,7 @@ class ChatInputQueue:
         if index < 0 or self.items[index] is not qi:
             return -1
         self.items.pop(index)
+        end_items([qi], CANCELLED)
         await self.drop_job([qi])
         return index
 
@@ -356,9 +460,11 @@ class ChatInputQueue:
         return taken
 
     def put_back(self, taken: list[QueuedInput]) -> None:
-        """Entries a taker could not send go back ahead of the rest (an
-        entry dropped meanwhile stays gone)."""
-        self.items[:0] = [qi for qi in taken if qi.queue_id not in self._dropped]
+        """Entries a taker could not send go back ahead of the rest, once
+        each (an entry dropped meanwhile stays gone)."""
+        held = {qi.queue_id for qi in self.items}
+        self.items[:0] = [qi for qi in taken
+                          if qi.queue_id not in self._dropped and qi.queue_id not in held]
         self.items.sort(key=lambda qi: qi.seq)
 
     @property
@@ -369,31 +475,34 @@ class ChatInputQueue:
                 and time.monotonic() - self.touched > IDLE_EVICT_S)
 
     def accept_job(self, taken: list[QueuedInput], *, extra_meta: dict | None = None,
-                   ) -> asyncio.Future:
+                   pump=None) -> asyncio.Future:
         """The turn took ``taken``: their queue rows go and one user message
         per entry lands, in one lane job submitted NOW (the caller orders it
         by submitting it before anything else of the turn). The future
         resolves to the message ids. An entry with no queue id (a voice
-        utterance, a nudge) is a row only."""
-        rows = []
-        for qi in taken:
-            meta = dict(qi.item.event_meta)
-            if extra_meta:
-                meta.update(extra_meta)
-            rows.append({"queue_id": qi.queue_id, "text": qi.item.text,
-                         "event_data": json.dumps(meta) if meta else "",
-                         "author_sub": qi.author_sub})
-            if qi.queue_id:
-                self.accepted.append(qi.queue_id)
-        return chat_writer.submit(
+        utterance, a nudge) is a row only. Once the rows landed each entry
+        ends as taken by ``pump``, before the caller's own continuation and
+        so before the engine has the batch; a failed write ends nothing (the
+        entries wait again)."""
+        rows = accepted_rows(taken, extra_meta)
+        self.accepted.extend(qi.queue_id for qi in taken if qi.queue_id)
+        fut = chat_writer.submit(
             self.chat_id,
             functools.partial(task_store.accept_chat_inputs, self.chat_id, rows),
             label="queue_accept",
         )
 
+        def _landed(f: asyncio.Future) -> None:
+            if not f.cancelled() and f.exception() is None:
+                end_items(taken, TAKEN, pump)
+        fut.add_done_callback(_landed)
+        return fut
+
     def drop_job(self, taken: list[QueuedInput]) -> asyncio.Future:
         """The rows of entries that leave without a turn (a cancel, a
-        return, a refusal, a revocation)."""
+        return, a refusal, a revocation, a terminal that took them as one
+        typed message): each ends as dropped unless it ended already."""
+        end_items(taken, DROPPED)
         ids = [qi.queue_id for qi in taken if qi.queue_id]
         cid = self.chat_id
 
@@ -404,19 +513,31 @@ class ChatInputQueue:
 
 
 _registry: OrderedDict[str, ChatInputQueue] = OrderedDict()
-_tasks: set[asyncio.Task] = set()
+#: The owner of the queue's background work (``core.background``).
+OWNER = "input-queue"
 
-#: A warmup's server-kicked first turn, enqueued and not yet started, per chat
-#: (the monotonic time it was enqueued). A kick starts within seconds of it;
-#: past ``FIRST_TURN_HOLD_S`` the hold no longer counts (a kick that never ran).
-_first_turns: dict[str, float] = {}
+#: A warmup's server-kicked first turn, enqueued and not yet started, per chat:
+#: the monotonic time it was enqueued and the person it is for ("" nobody). A
+#: kick starts within seconds of it; past ``FIRST_TURN_HOLD_S`` the hold no
+#: longer counts (a kick that never ran).
+_first_turns: dict[str, tuple[float, str]] = {}
 FIRST_TURN_HOLD_S = 120.0
 
 
-def hold_first_turn(chat_id: str) -> None:
-    """The chat's first turn is enqueued: a message sent now, and the queued
-    delivery, wait behind it (its producer drains them after it)."""
-    _first_turns[chat_id] = time.monotonic()
+def hold_first_turn(chat_id: str, person: str) -> None:
+    """The chat's first turn, for ``person``, is enqueued: a message sent
+    now, and the queued delivery, wait behind it (its producer drains them
+    after it)."""
+    _first_turns[chat_id] = (time.monotonic(), person)
+
+
+def first_turn_person(chat_id: str) -> str | None:
+    """The person the chat's held first turn is for ("" nobody), None when no
+    first turn is held (``getting_ready``'s hold, its age included)."""
+    held = _first_turns.get(chat_id)
+    if held is None or time.monotonic() - held[0] > FIRST_TURN_HOLD_S:
+        return None
+    return held[1]
 
 
 def first_turn_started(chat_id: str) -> bool:
@@ -444,6 +565,7 @@ def mark_deleting(chat_id: str) -> None:
     _deleting[chat_id] = math.inf
     q = _registry.get(chat_id)
     if q is not None:
+        end_items(q.items, DROPPED)
         q.items.clear()
 
 
@@ -480,29 +602,25 @@ def getting_ready(chat_id: str) -> bool:
     from core.session import warmup_registry
     if warmup_registry.get(chat_id) is not None:
         return True
-    at = _first_turns.get(chat_id)
-    if at is None:
+    held = _first_turns.get(chat_id)
+    if held is None:
         return False
-    if time.monotonic() - at > FIRST_TURN_HOLD_S:
+    if time.monotonic() - held[0] > FIRST_TURN_HOLD_S:
         _first_turns.pop(chat_id, None)
         return False
     return True
 
 
 def frozen() -> bool:
-    """The proxy is shutting down (the scheduler's flag, raised before any
-    session closes), or holds new work for a planned stop (``core.drain``):
-    no return and no delivery, what waits stays in the table for the next
-    process, or for the drain's resume."""
+    """The proxy is shutting down or holds new work for a planned stop
+    (``core.drain``): no return and no delivery, what waits stays in the
+    table for the next process, or for the drain's resume."""
     from core import drain
-    from services.scheduler import shared
-    return bool(shared._shutting_down) or drain.holding()
+    return drain.holding()
 
 
 def _spawn(coro) -> None:
-    task = asyncio.create_task(coro)
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    background.spawn(coro, name=coro.__name__, owner=OWNER, at_stop=background.FINISH)
 
 
 def get(chat_id: str) -> ChatInputQueue:
@@ -533,11 +651,11 @@ def _evict_idle() -> None:
 
 
 async def claim_when_free(chat_id: str, *, timeout: float, supersede: bool = False,
-                          ) -> object | None:
+                          person: str | None = None, by: str = "") -> object | None:
     """The chat's claim for a starter that may wait for it: polled until no
     other starter holds it and (unless ``supersede``: the caller replaces its
     own pump, as a phone call's next turn does) no pump drives the chat, or
-    ``timeout`` passes (None)."""
+    ``timeout`` passes (None). ``person`` and ``by`` as ``try_claim``'s."""
     from core.events.stream_pump import _active_pumps
     if deleting(chat_id):
         return None
@@ -547,9 +665,10 @@ async def claim_when_free(chat_id: str, *, timeout: float, supersede: bool = Fal
         if supersede:
             if q._claim is None:
                 q._claim = object()
+                q._claim_for = None if person is None else (person, by)
                 return q._claim
         else:
-            claim = q.try_claim()
+            claim = q.try_claim(person, by)
             if claim is not None:
                 return claim
         if time.monotonic() >= deadline:
@@ -579,10 +698,27 @@ def peek(chat_id: str) -> list[QueuedInput]:
     return list(q.items) if q is not None else []
 
 
-def busy(chat_id: str) -> bool:
-    """Something of the chat's queue is still to go out (lane quiescence)."""
+def busy(chat_id: str, *, own: object | None = None) -> bool:
+    """The chat's queue still sends a turn: a starter holds the chat for one
+    (not the asker's own hold, ``own``),
+    or, while the queue may deliver at all (``deliver``'s own questions:
+    nothing ``frozen``, the chat not ``deleting``), a waiting message has an
+    author a delivery can run it as (``_driver_for``: a connection of
+    theirs). A message no connection can deliver (restored after a restart
+    while its author was away) waits for its author's next touch of the chat
+    and sends nothing now. The lane gate waits on it
+    (``lanes._await_lane_quiescence``)."""
     q = _registry.get(chat_id)
-    return q is not None and (bool(q.items) or q.claimed)
+    if q is None:
+        return False
+    if q.claimed and not q.holds(own):
+        return True
+    if frozen() or deleting(chat_id):
+        return False
+    authors: dict[str, list[QueuedInput]] = {}
+    for qi in q.items:
+        authors.setdefault(qi.author_sub, []).append(qi)
+    return any(_driver_for(author, items) is not None for author, items in authors.items())
 
 
 def chats_queued_by(author_sub: str) -> list[str]:
@@ -595,6 +731,13 @@ def is_claimed(chat_id: str) -> bool:
     """A turn starter holds the chat for the turn it is bringing up."""
     q = _registry.get(chat_id)
     return q is not None and q.claimed
+
+
+def claimed_for(chat_id: str) -> tuple[str, str] | None:
+    """``(person, by)`` of the turn a starter holding the chat brings up,
+    None when none does (``ChatInputQueue.claimed_for``)."""
+    q = _registry.get(chat_id)
+    return q.claimed_for() if q is not None else None
 
 
 def mint_queue_id() -> str:
@@ -624,7 +767,7 @@ def fan_out(chat_id: str, frame: dict, *, authors=(), returned_to: dict[str, dic
         if extra is not None:
             copy.update(extra)
             copy["returned"] = True
-        if push_live(sub, copy) == 0 and extra is not None:
+        if push_live(sub, copy, chat_agent=q.agent) == 0 and extra is not None:
             unreached.add(sub)
     return unreached
 
@@ -638,15 +781,36 @@ def steered_frame(chat_id: str, qi: QueuedInput, ids: list[int],
             **qi.item.frame_fields(), **(extra or {})}
 
 
-async def record_steer_late(chat_id: str, qi: QueuedInput, *,
+async def record_steer_late(chat_id: str, qi: QueuedInput, pump, *,
                             extra_meta: dict | None = None,
                             frame_extra: dict | None = None) -> None:
     """A steer the engine accepted on a pump already done (its final save
     is queued on the lane, so the row lands after it): the row, then the
-    frame to the chat's audience and the author."""
+    frame to the chat's audience and the author, and the card of a message
+    the engine may never have read when ``pump``'s ending says so. Waiting
+    words the take ends are told of the chat's live pump, if any."""
+    from core.events.stream_pump import _active_pumps
     q = await loaded(chat_id)
-    ids = await q.accept_job([qi], extra_meta=extra_meta)
+    live = _active_pumps.get(chat_id)
+    ids = await q.accept_job([qi], extra_meta=extra_meta,
+                             pump=live if live is not None and not live.is_done else None)
     fan_out(chat_id, steered_frame(chat_id, qi, ids, frame_extra), authors=(qi.author_sub,))
+    tell_photos(chat_id, [qi])
+    if pump.leaves_steers_unread():
+        from core.events.turn_cards import shelve_undelivered
+        shelve_undelivered(chat_id, [qi.item], reason=wire.UNDELIVERED_NOT_READ)
+
+
+async def record_press_steer_late(chat_id: str, interaction: dict) -> None:
+    """An app's note the engine took on a pump already done
+    (``ChatStreamPump.record_press_steer``'s twin): the same ``app_action``
+    row marked steered, on the lane after the pump's final save, then its
+    frame to the chat's audience. Never a person's row."""
+    from core.events import artifact_events
+    await chat_writer.submit(chat_id, functools.partial(
+        task_store.add_chat_message, chat_id, "event", "", event_type=wire.APP_ACTION,
+        event_data=artifact_events.event_row_json(interaction, steered=True)), label="press_steer_late")
+    fan_out(chat_id, artifact_events.ws_frame(interaction, chat_id, steered=True))
 
 
 def fan_out_snapshot(chat_id: str) -> None:
@@ -696,17 +860,19 @@ async def _reopen_cards(taken: list[QueuedInput]) -> None:
             logger.exception("a card's click could not be given back (card %s)", card.get("card_id"))
 
 
-async def return_items(chat_id: str, taken: list[QueuedInput], reason: str) -> None:
+async def return_items(chat_id: str, taken: list[QueuedInput], reason: str, *, why: str = "") -> None:
     """``taken`` leave without a turn and go back to their authors:
     ``queue_cleared`` with the reason to the chat's audience, the composer
     fields to each author's sockets, and the undelivered card for a reason
-    the server decided (always: the live frame can be lost) or for a Stop's
-    return an author has no socket to take. A card's answer among them
-    gives its click back and goes nowhere else: back in a composer or on
-    an undelivered card it would answer the reopened card a second time."""
+    the server decided (always: the live frame can be lost; ``why``, the
+    refusal's own sentence, on it only when it is a ``ChatCause``) or for a
+    Stop's return an author has no socket to take. A card's answer among them gives its click back and goes
+    nowhere else: back in a composer or on an undelivered card it would
+    answer the reopened card a second time."""
     if not taken:
         return
     q = get(chat_id)
+    end_items(taken, CANCELLED if reason == "cancel" else RETURNED, reason=reason)
     await q.drop_job(taken)
     await _reopen_cards(taken)
     by_author: dict[str, list[QueuedInput]] = {}
@@ -722,7 +888,8 @@ async def return_items(chat_id: str, taken: list[QueuedInput], reason: str) -> N
     card = _CARD_REASONS.get(reason)
     for sub, items in by_author.items():
         if card:
-            shelve_undelivered(chat_id, [qi.item for qi in items], reason=card)
+            shelve_undelivered(chat_id, [qi.item for qi in items], reason=card,
+                               why=why if isinstance(why, ChatCause) else "")
         elif reason in ("stopped", "revoked") and (not sub or sub in unreached):
             shelve_undelivered(chat_id, [qi.item for qi in items],
                                reason=wire.UNDELIVERED_STOPPED)
@@ -738,9 +905,10 @@ async def return_all(chat_id: str, reason: str, *, upto_seq: int | None = None,
     return taken
 
 
-def return_soon(chat_id: str, reason: str) -> None:
-    """``return_all`` from synchronous code (a task of its own)."""
-    _spawn(return_all(chat_id, reason))
+def return_soon(chat_id: str, reason: str, *, items: list[QueuedInput] | None = None) -> None:
+    """``return_all`` from synchronous code (a task of its own), or the
+    return of ``items`` alone."""
+    _spawn(return_all(chat_id, reason) if items is None else return_items(chat_id, items, reason))
 
 
 async def cancel_own(chat_id: str, author_sub: str) -> list[QueuedInput]:
@@ -780,6 +948,7 @@ async def drop_where(*, conn_id: str = "", author_sub: str = "", chat_id: str = 
                 and (not author_sub or qi.author_sub == author_sub)]
         if gone:
             q._dropped.update(qi.queue_id for qi in gone if qi.queue_id)
+            end_items(gone, DROPPED)
             ids = {id(qi) for qi in gone}
             q.items[:] = [qi for qi in q.items if id(qi) not in ids]
             known = by_chat.setdefault(q.chat_id, [])
@@ -795,14 +964,116 @@ async def drop_where(*, conn_id: str = "", author_sub: str = "", chat_id: str = 
 # Delivery
 # ---------------------------------------------------------------------------
 
+@dataclass(eq=False)
+class EndClaim:
+    """A starter that waits for a chat's turn to end (a local resume) for
+    ``person``: the chat's claim is taken at the pump's end, before the
+    queue's delivery, as a hold that starts no turn, and kept in ``token``
+    until the starter comes back for it or lets it go (``drop_end_claim``).
+    A close that waits for the turn's end (``close_at_pump_end``) is told by
+    ``taken`` once its claim was taken."""
+    person: str
+    token: object | None = None
+    taken: Callable[[], None] | None = None
+
+
+#: The starters waiting for each chat's pump to end, by chat.
+_end_claims: dict[str, EndClaim] = {}
+#: The closes waiting for each chat's pump to end, by chat: beside the
+#: starter, never in its place.
+_end_closes: dict[str, EndClaim] = {}
+
+
+def claim_at_pump_end(chat_id: str, person: str) -> EndClaim:
+    """Wait for ``chat_id``'s pump to end and take its claim then, for
+    ``person``'s starter. One waiter per chat: a second one for the same
+    person is the first, one for another person replaces it. No await."""
+    held = _end_claims.get(chat_id)
+    if held is None or held.person != person:
+        if held is not None:
+            drop_end_claim(chat_id, held)
+        held = _end_claims[chat_id] = EndClaim(person)
+    return held
+
+
+def take_end_claim(chat_id: str, person: str) -> object | None:
+    """The claim a pump's end took for ``person``, handed to them; None when
+    none was taken. No await."""
+    held = _end_claims.get(chat_id)
+    if held is None or held.person != person or held.token is None:
+        return None
+    del _end_claims[chat_id]
+    return held.token
+
+
+def give_up_end_claim(chat_id: str, person: str) -> None:
+    """``person`` waits no more: their waiter, and a claim their pump's end
+    took, go (``drop_end_claim``). Another person's waiter stays. No await."""
+    held = _end_claims.get(chat_id)
+    if held is not None and held.person == person:
+        drop_end_claim(chat_id, held)
+
+
+def drop_end_claim(chat_id: str, held: EndClaim) -> None:
+    """The waiter gave up: a claim its pump's end took goes to a close that
+    waits for the same end (``close_at_pump_end``), else back, and what waits
+    in the queue goes out as the next turn."""
+    for waiters in (_end_claims, _end_closes):
+        if waiters.get(chat_id) is held:
+            del waiters[chat_id]
+    if held.token is None:
+        return
+    closing = _end_closes.get(chat_id)
+    if closing is not None and closing.token is None:
+        closing.token, held.token = held.token, None
+        if closing.taken is not None:
+            closing.taken()
+        return
+    get(chat_id).release(held.token)
+    held.token = None
+
+
+def close_at_pump_end(chat_id: str, taken: Callable[[], None] | None = None) -> EndClaim:
+    """Wait for ``chat_id``'s pump to end and take its claim then for a
+    close of the chat's session, after a person's waiting starter
+    (``claim_at_pump_end``) had its turn at it: ``taken`` is called when it
+    was taken, and the closer takes the token or lets it go
+    (``drop_end_claim``). One a chat: a later one takes the earlier one's
+    place and the claim its pump's end took (``taken`` is called at once
+    then), so the earlier one's drop gives nothing back. No await."""
+    held = _end_closes.get(chat_id)
+    new = _end_closes[chat_id] = EndClaim("", taken=taken)
+    if held is not None:
+        drop_end_claim(chat_id, held)   # after the new one is in: its claim goes there
+    return new
+
+
+def close_waits(chat_id: str) -> bool:
+    """A close of the chat's session waits for its pump to end
+    (``close_at_pump_end``): nothing more goes into that session, neither a
+    producer's next turn nor a steer, so the pump ends and what waits starts
+    the session the close leaves. No await."""
+    return chat_id in _end_closes
+
+
 def on_pump_end(chat_id: str, *, return_upto: int | None, viewers: bool) -> None:
     """A chat's active pump ended. When it ended other than cleanly, what
     was queued up to ``return_upto`` goes back to its authors; what is left
     (a message sent after the error or the Stop) is delivered as the next
     turn: after an attached viewer's own drain (``VIEWER_GRACE_S``), or at
-    once with no viewer."""
+    once with no viewer. A starter that waits for this end takes the chat's
+    claim first (``claim_at_pump_end``), else a close that waits for it
+    (``close_at_pump_end``), and the delivery waits for its release."""
     if frozen():
         return
+    waiting = _end_claims.get(chat_id)
+    if waiting is not None and waiting.token is None:
+        waiting.token = get(chat_id).try_claim()   # a hold that starts no turn
+    closing = _end_closes.get(chat_id)
+    if closing is not None and closing.token is None:
+        closing.token = get(chat_id).try_claim()   # None while the starter holds it
+        if closing.token is not None and closing.taken is not None:
+            closing.taken()
     _spawn(_after_pump_end(chat_id, return_upto=return_upto, viewers=viewers))
 
 
@@ -812,7 +1083,7 @@ async def _after_pump_end(chat_id: str, *, return_upto: int | None, viewers: boo
             return
         q = await loaded(chat_id)
         if return_upto is not None:
-            await return_items(chat_id, q.take(None, upto_seq=return_upto), "turn_failed")
+            await return_items(chat_id, q.take(None, upto_seq=return_upto), TURN_FAILED)
         if not q.items:
             return
         if viewers:
@@ -910,7 +1181,7 @@ async def deliver(chat_id: str) -> bool:
         conn = _driver_for(author, mine)
         if conn is None:
             continue
-        claim = q.try_claim()
+        claim = q.try_claim(author)
         if claim is None:
             return False   # the holder's release re-arms what is left
         taken = q.take(author)
@@ -932,7 +1203,7 @@ async def deliver(chat_id: str) -> bool:
             return True
         if outcome == DELIVERY_GATED:
             logger.info("chat=%s: queued message(s) not sent: %s", chat_id[:8], why)
-            await return_items(chat_id, taken, "drive_refused")
+            await return_items(chat_id, taken, "drive_refused", why=why)
             continue
         logger.info("chat=%s: queued message(s) wait for the next turn "
                     "(%s)",

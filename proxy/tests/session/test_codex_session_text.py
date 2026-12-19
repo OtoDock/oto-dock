@@ -1,4 +1,4 @@
-"""A Codex session's text and settings are its own (lane SESSION-STARTS).
+"""A Codex session's text and settings are its own.
 
 A Codex home serves every session of its scope; a file every start rewrote
 (``AGENTS.md``, the tool sections of ``config.toml``) gave a running or
@@ -202,3 +202,17 @@ def test_a_home_that_is_a_link_is_never_read_or_emptied_through(tmp_path):
     session_text.drop(target, "sid-L")
     assert not (target / "AGENTS.md").exists()
     assert not (target / f"sid-L{session_text.SESSION_SUFFIX}").exists()
+
+
+def test_codex_makes_no_snapshot_where_the_platforms_sandbox_wraps_it(tmp_path):
+    """A compute machine's session starts each command with no shell
+    snapshot; a person's computer keeps Codex's own."""
+    for for_compute in (False, True):
+        home = tmp_path / str(for_compute)
+        home.mkdir()
+        _text, config = _Layer._write_config_toml(
+            home, "INSTR", "", sandbox_codex_dir="/users/a/codex", session_id="sid-A",
+            for_compute=for_compute, interactive=True, trusted_cwd="/users/a")
+        assert (config.get("features", {}).get("shell_snapshot") is False) is for_compute
+        assert "shell_snapshot" not in (home / "config.toml").read_text()
+

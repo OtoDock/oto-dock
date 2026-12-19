@@ -29,12 +29,14 @@ import pytest
 from fastapi import HTTPException
 
 from tests._paths import PROXY_DIR
+from tests.tasks._run_rows import set_status
 
 _proxy_root = str(PROXY_DIR)
 if _proxy_root not in sys.path:
     sys.path.insert(0, _proxy_root)
 
 from api.tasks import tasks
+from auth import automations
 from auth.providers import UserContext
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -181,8 +183,18 @@ def test_real_user_cannot_mutate_another_users_task():
 
 
 def test_real_user_can_mutate_own_task():
-    task = {"scope": "user", "created_by": "user-alice", "agent": "x"}
+    task = {"scope": "user", "created_by": "user-alice", "agent": "personal-assistant"}
     tasks._check_task_permission(task, _real_user_session(sub="user-alice"))  # no raise
+
+
+def test_a_persons_own_task_acts_only_where_they_still_reach_its_agent():
+    """A task on an agent its person cannot open any more is theirs to stop
+    and delete, never to run or to change."""
+    task = {"scope": "user", "created_by": "user-alice", "agent": "x"}
+    tasks._check_task_permission(task, _real_user_session(sub="user-alice"), automations.STOP)  # no raise
+    with pytest.raises(HTTPException) as exc:
+        tasks._check_task_permission(task, _real_user_session(sub="user-alice"), automations.USE)
+    assert exc.value.status_code == 403
 
 
 def test_agent_scope_editor_only_own(monkeypatch):
@@ -411,7 +423,7 @@ def _run(agent: str, scope: str, created_by: str, output: str = "") -> str:
     task_store.create_run(rid, "dyn-gone", agent, "manual", None, "secret prompt",
                           "one_time", scope, created_by)
     if output:
-        task_store.update_run(rid, status="completed", output_text=output, session_id=f"s-{rid}")
+        set_status(rid, status="completed", output_text=output, session_id=f"s-{rid}")
     return rid
 
 
@@ -477,7 +489,8 @@ def test_a_session_cancels_with_the_persons_role(routes):
     assert routes.post(f"/v1/tasks/runs/{theirs}/cancel", headers=editor).status_code == 403
     own = _run(X, "agent", "user-viewer2")
     r = routes.post(f"/v1/tasks/runs/{own}/cancel", headers=editor)
-    assert r.status_code == 200 and r.json()["status"] == "not_running"
+    # A run that waits to start with no task here: the Stop ends it.
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"
 
 
 def test_a_no_user_session_cancels_on_its_own_agent_not_on_an_edge_target(routes):

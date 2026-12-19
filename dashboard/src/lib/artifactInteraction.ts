@@ -16,10 +16,10 @@ export function buildArtifactInteractionText(
   try {
     payloadJson = JSON.stringify(payload ?? null)
   } catch {
-    return { error: 'payload not JSON-serializable' }
+    return { error: 'The data sent cannot be stored as JSON.' }
   }
   if (new TextEncoder().encode(payloadJson).length > ARTIFACT_PAYLOAD_MAX_BYTES) {
-    return { error: 'payload too large' }
+    return { error: 'The data sent is too large.' }
   }
   // Fence-safe: break backtick runs so a crafted payload can't escape the block.
   const safe = payloadJson.replace(/```/g, '`​``')

@@ -11,8 +11,11 @@ import uuid
 import pytest
 
 from core import placement
+from services.notifications import chat_broadcasts, connections, file_updates
 from services.remote import chat_move, chat_targets
 from storage import move_schema
+from tests.remote.sync_rig import until
+from tests.tasks._run_rows import set_status
 
 
 def _user(sub, role="member", name=None):
@@ -37,9 +40,14 @@ def _agent(**kw):
     return make_test_agent(**kw)
 
 
-def _chat(agent, owner, *, pin="local", sid=None, thread=None, engine="claude-code-cli"):
+def _chat(agent, owner, *, pin="local", sid=None, thread=None, engine="claude-code-cli",
+          holds=True):
     from storage import database as db
     cid = str(uuid.uuid4())
+    # A person's own chat is on an agent they hold, unless the test takes the
+    # place away (``holds=False``): the drive rule reads it.
+    if holds and db.get_user(owner):
+        db.add_user_agent(owner, agent, "editor", "test")
     db.create_chat(cid, owner, agent, "default", execution_path=engine)
     db.update_chat(cid, execution_target=pin, session_id=sid, codex_thread_id=thread)
     return cid
@@ -713,6 +721,34 @@ def test_a_chat_summarised_to_the_platform_stays_there(temp_db, online):
     assert cb._moved_pin(other) == ""
 
 
+def test_a_fresh_start_goes_where_the_person_moved_the_chat_else_where_the_resolver_says(
+        temp_db, online, monkeypatch):
+    """The place the builders and the dashboard's door read for a start
+    with no session to resume (``fresh_start_target``): a chat its person
+    moved goes where it went, with no reason and no resolver asked; any
+    other chat goes where the resolver places it, the build's two words
+    passed on."""
+    from core.config import config_builder as cb
+    from services.remote import remote_status
+    from storage import remote_store
+    asked: list = []
+    monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **k: (
+        asked.append((a, k)) or ("m-default", "agent-default-offline")))
+    _machine("m-ann", "Ann laptop", owner="u-ann")
+    online.add("m-ann")
+    slug = _agent()
+    moved = _chat(slug, "u-ann", pin="m-ann")
+    remote_store.create_chat_move({"id": str(uuid.uuid4()), "chat_id": moved, "target": "m-ann",
+                                   "memory": move_schema.MEMORY_SUMMARY,
+                                   "state": move_schema.SETTLED, "created_at": chat_move._now()})
+    assert cb.fresh_start_target(moved, slug, "u-ann", "editor") == ("m-ann", None)
+    assert asked == []
+    never = _chat(slug, "u-ann", pin="local")
+    assert cb.fresh_start_target(never, slug, "u-ann", "editor", own_override=False,
+                                 updating_stands=False) == ("m-default", "agent-default-offline")
+    assert asked == [((slug, "u-ann", "editor"), {"own_override": False, "updating_stands": False})]
+
+
 # -- the progress ------------------------------------------------------------------
 
 class _Clock:
@@ -730,7 +766,7 @@ def test_the_progress_frames_go_at_two_points_and_half_a_second(monkeypatch):
     frames = []
     monkeypatch.setattr(nm, "broadcast_chat_move_progress",
                         lambda owner, agent, actor, frame, **kw: frames.append(frame))
-    job = chat_move._Job("mv-1", "c-1", "drill-sat", "m-1")
+    job = chat_move._Job("mv-1", "c-1", "forge-box", "m-1")
     p = chat_move._Progress(job, {"user_sub": "u-ann", "agent": "a"}, "u-ann", set())
     total = 1000
     p(0, total, "stage")                    # the first report goes
@@ -745,7 +781,7 @@ def test_the_progress_frames_go_at_two_points_and_half_a_second(monkeypatch):
     # A slow line: a report every 0.125 s, 0.5 points each: a frame once two
     # points AND half a second passed, never faster.
     frames.clear()
-    q = chat_move._Progress(chat_move._Job("mv-2", "c-1", "drill-sat", "m-1"),
+    q = chat_move._Progress(chat_move._Job("mv-2", "c-1", "forge-box", "m-1"),
                             {"user_sub": "u-ann", "agent": "a"}, "u-ann", set())
     q(0, total, "copy")
     for i in range(1, 41):
@@ -769,11 +805,17 @@ def test_a_move_frame_reaches_a_focused_tab_only_when_its_person_may_read_the_ch
             self.items.append(item)
 
     class _C:
+        # The audience decides here, not the person's place: every agent.
+        agents, every_agent = frozenset(), True
+
         def __init__(self):
             self.focus = {"surface": "chat", "chat_id": cid}
             self.queue = _Q()
     tabs = {"u-ann": _C(), "u-eve": _C(), "u-root": _C()}
-    monkeypatch.setattr(nm, "_user_connections", {s: [c] for s, c in tabs.items()})
+    _user_connections = {s: [c] for s, c in tabs.items()}
+    monkeypatch.setattr(connections, "_user_connections", _user_connections)
+    monkeypatch.setattr(chat_broadcasts, "_user_connections", _user_connections)
+    monkeypatch.setattr(file_updates, "_user_connections", _user_connections)
     from storage import database as db
     readers = asyncio.run(chat_move._readers(db.get_chat(cid)))
     assert readers == {"u-ann", "u-root"}       # Eve's tab says it shows the chat: it may not
@@ -801,13 +843,13 @@ def test_the_chips_answer_mid_move_carries_the_last_progress(temp_db, online):
 # -- the words ---------------------------------------------------------------------
 
 def test_a_place_reads_with_its_article_and_a_machine_by_its_name(temp_db):
-    _machine("m-ann", "drill-sat", owner="u-ann")
+    _machine("m-ann", "forge-box", owner="u-ann")
     _machine("m-look", "OtoDock Platform", owner="u-ann")
     assert chat_targets.LOCAL_LABEL == "OtoDock platform"
     assert chat_targets.place_phrase("local") == "the OtoDock platform"
     assert chat_targets.place_phrase("", start=True) == "The OtoDock platform"
-    assert chat_targets.place_phrase("m-ann") == "drill-sat"
-    assert chat_targets.place_phrase("m-ann", "drill-sat", start=True) == "drill-sat"
+    assert chat_targets.place_phrase("m-ann") == "forge-box"
+    assert chat_targets.place_phrase("m-ann", "forge-box", start=True) == "forge-box"
     # A machine named like the platform says it is a computer, and takes no article.
     assert chat_targets.label_of("m-look") == "OtoDock Platform (computer)"
     assert chat_targets.place_phrase("m-look") == "OtoDock Platform (computer)"
@@ -828,17 +870,17 @@ def test_the_platform_is_found_by_its_names_before_a_machine(temp_db, online):
 
 def test_the_summary_card_opens_its_sentence_plainly():
     assert chat_move.summary_notice(
-        "OtoDock platform", "drill-sat", move_schema.WHY_OFFLINE, source="local",
-        target="m-1") == ("This chat moved from the OtoDock platform to drill-sat. The OtoDock "
+        "OtoDock platform", "forge-box", move_schema.WHY_OFFLINE, source="local",
+        target="m-1") == ("This chat moved from the OtoDock platform to forge-box. The OtoDock "
                           "platform was offline, so it continues from a summary of the "
                           "conversation.")
     assert chat_move.summary_notice(
-        "drill-sat", "OtoDock platform", move_schema.WHY_OFFLINE, source="m-1",
-        target="local") == ("This chat moved from drill-sat to the OtoDock platform. drill-sat "
+        "forge-box", "OtoDock platform", move_schema.WHY_OFFLINE, source="m-1",
+        target="local") == ("This chat moved from forge-box to the OtoDock platform. forge-box "
                             "was offline, so it continues from a summary of the conversation.")
     assert chat_move.summary_notice(
-        "drill-sat", "Ann laptop", move_schema.WHY_NO_FILES, source="m-1", target="m-2") == (
-        "This chat moved from drill-sat to Ann laptop. The previous session left no file to "
+        "forge-box", "Ann laptop", move_schema.WHY_NO_FILES, source="m-1", target="m-2") == (
+        "This chat moved from forge-box to Ann laptop. The previous session left no file to "
         "take, so it continues from a summary of the conversation.")
     assert chat_move.DIRECT_LOCAL == "Direct LLM chats run on the OtoDock platform."
 
@@ -850,7 +892,7 @@ def test_the_builder_names_where_a_refused_chat_is(temp_db):
     _machine("m-srv", "Server", scope="admin", owner="u-admin")
     assert cb._placement_refusal("m-ann", "u-ann", "editor", "local") == ""
     assert cb._placement_refusal("m-ann", "u-bob", "admin", "local") == (
-        "This chat is on Ann's computer (Ann laptop). Move it to one of your places from "
+        "This chat is on Ann's computer, Ann laptop. Move it to one of your places from "
         "the Runs on menu.")
     assert cb._placement_refusal("m-srv", "u-bob", "editor", "m-srv").startswith(
         "This chat is on Server")
@@ -972,7 +1014,7 @@ def test_an_agent_scope_tasks_chat_moves_itself_as_the_task(temp_db, online, mon
     sid = str(uuid.uuid4())
     db.create_chat(cid, f"task::{slug}", slug, "auto", execution_path="claude-code-cli")
     db.update_chat(cid, execution_target="m-srv", session_id=sid)
-    db.update_run(run_id, status="completed")
+    set_status(run_id, status="completed")
     monkeypatch.setattr(db, "get_chat_by_session", lambda s: db.get_chat(cid) if s == sid else None)
     started = []
 
@@ -995,9 +1037,9 @@ def test_a_user_scope_tasks_chat_moves_itself_as_its_creator(temp_db, online, mo
                                                               token_names_the_creator):
     """A user-scope run moves its own chat as its creator, at the creator's
     role on the agent, whatever the session's token resolves to: a Codex
-    task's MCPs carry a token that names no person (the walk on T1, where an
-    admin's task was refused "Only someone who can continue this chat can
-    move it."), a Claude task's names the creator."""
+    task's MCPs carry a token that names no person (read alone, an admin's
+    task would be refused "Only someone who can continue this chat can move
+    it."), a Claude task's names the creator."""
     from api.remote import chat_placement as routes
     from core.session import session_kind
     from storage import database as db
@@ -1012,7 +1054,7 @@ def test_a_user_scope_tasks_chat_moves_itself_as_its_creator(temp_db, online, mo
     sid = str(uuid.uuid4())
     db.create_chat(cid, "u-adm", slug, "auto", execution_path="codex-cli")
     db.update_chat(cid, execution_target="local", session_id=sid)
-    db.update_run(run_id, status="completed")
+    set_status(run_id, status="completed")
     monkeypatch.setattr(db, "get_chat_by_session", lambda s: db.get_chat(cid) if s == sid else None)
     started = []
 
@@ -1052,7 +1094,7 @@ def test_an_agent_scope_tasks_own_move_is_offered_only_the_agents_places(temp_db
     sid = str(uuid.uuid4())
     db.create_chat(cid, f"task::{slug}", slug, "auto", execution_path="claude-code-cli")
     db.update_chat(cid, execution_target="local", session_id=sid)
-    db.update_run(run_id, status="completed")
+    set_status(run_id, status="completed")
     monkeypatch.setattr(db, "get_chat_by_session", lambda s: db.get_chat(cid) if s == sid else None)
     me = _user_ctx(f"session:{sid}", agents=[slug], session_id=sid, agent=slug, is_api_key=True)
     listed = asyncio.run(routes.agent_move(routes.AgentMoveRequest(), user=me))
@@ -1080,7 +1122,7 @@ def test_a_managers_run_whose_session_writes_knowledge_moves_its_own_chat(temp_d
     sid = str(uuid.uuid4())
     db.create_chat(cid, f"task::{slug}", slug, "auto", execution_path="claude-code-cli")
     db.update_chat(cid, execution_target="local", session_id=sid)
-    db.update_run(run_id, status="completed", session_id=sid)
+    set_status(run_id, status="completed", session_id=sid)
     monkeypatch.setattr(db, "get_chat_by_session", lambda s: db.get_chat(cid) if s == sid else None)
     monkeypatch.setattr(task_config_builder, "run_holds_knowledge_write", lambda run: True)
     monkeypatch.setattr(task_config_builder, "session_holds_knowledge_write", lambda s: s == sid)
@@ -1143,7 +1185,8 @@ def test_the_agents_own_move_continues_on_the_new_place_by_itself(temp_db, onlin
     assert call["user_sub"] == "u-ann" and call["allow_ws"] is False and call["allow_pty"] is False
     one = call["oneshot_fn"].keywords
     assert one == {"permission_mode": "autoReview", "client_type": "dashboard",
-                   "build": "chat", "fresh_without_session": True, "driven_by": "move_resume"}
+                   "build": "chat", "fresh_without_session": True, "driven_by": "move_resume",
+                   "cap": ""}
     # The wake row the transcript shows, at the head of the resumed turn (the
     # ladder writes it on the chat's lane, on the loop).
     async def persist():
@@ -1231,16 +1274,17 @@ def test_the_agents_later_move_replaces_its_earlier_one(temp_db, online, monkeyp
     monkeypatch.setattr(chat_move, "_wait_and_move", _wait)
 
     async def go():
+        # Each step waits for what it checks: a fixed pause is too short on a loaded box.
         await chat_move.schedule_after_turn(cid, "m-ann", asker=_asker("u-ann", "manager"))
-        await asyncio.sleep(0.01)
+        await until(lambda: waiting == ["m-ann"])
         first = chat_move._waiters[cid]
         await chat_move.schedule_after_turn(cid, "m-box", asker=_asker("u-ann", "manager"))
-        await asyncio.sleep(0.01)
+        await until(lambda: waiting == ["m-ann", "m-box"])
         second = chat_move._waiters[cid]
+        await until(first.done)
         assert first.cancelled() and not second.done() and first is not second
         second.cancel()
-        await asyncio.sleep(0.01)
-        assert cid not in chat_move._waiters
+        await until(lambda: cid not in chat_move._waiters)
     asyncio.run(go())
     assert waiting == ["m-ann", "m-box"]
 
@@ -1345,6 +1389,41 @@ def test_a_resume_whose_spawn_is_refused_is_undone_with_its_card(temp_db, online
     rows = db.get_chat_messages(cid)
     assert [m.get("event_type") for m in rows] == ["system"]
     assert "did not continue on Ann laptop on its own" in rows[0]["event_data"]
+
+
+def test_a_persons_turn_that_starts_while_the_resume_is_prepared_is_never_joined(temp_db, online,
+                                                                                monkeypatch):
+    """A person's turn that starts after the resume looked at the chat, while
+    it reads whom it acts for, keeps the chat to itself: the resume either
+    stands down or starts with no live turn to ride."""
+    from core.config import spender
+    from core.session import chat_rebuild
+    from storage import database as db
+    _user("u-ann")
+    cid = _chat(_agent(), "u-ann", sid=str(uuid.uuid4()), pin="m-ann")
+    job = chat_move._Job("mv-1", cid, "Ann laptop", "m-ann")
+    turn = {"open": False}
+    real_typist = spender.typist_of_lane
+
+    def _typist(chat, sub):
+        turn["open"] = True                 # a person's turn starts here
+        return real_typist(chat, sub)
+    monkeypatch.setattr(spender, "typist_of_lane", _typist)
+    monkeypatch.setattr(chat_move, "_turn_holds_chat", lambda chat_id: turn["open"])
+    resumed: list = []
+
+    async def _resume(*a, **kw):
+        resumed.append(kw)
+    monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _resume)
+    asyncio.run(chat_move._deliver_resume(db.get_chat(cid), job, _asker("u-ann", "manager")))
+    assert turn["open"] and all(kw.get("allow_live_turn") is False for kw in resumed)
+    # With no turn of the person's, the resume starts, and a turn that starts
+    # inside its own start is still never ridden.
+    monkeypatch.setattr(spender, "typist_of_lane", real_typist)
+    turn["open"] = False
+    resumed.clear()
+    asyncio.run(chat_move._deliver_resume(db.get_chat(cid), job, _asker("u-ann", "manager")))
+    assert len(resumed) == 1 and resumed[0].get("allow_live_turn") is False
 
 
 def test_the_resume_stands_down_when_a_persons_turn_took_the_chat_first(temp_db, online,
@@ -1472,7 +1551,7 @@ def test_a_clean_stop_leaves_the_row_and_the_next_boot_arms_the_move_again(temp_
     from storage.chat import pending_rebuilds
     started, cid = _waiting_move(monkeypatch, online)
     turn = {"open": True}
-    monkeypatch.setattr(chat_move, "open_turn", lambda chat: turn["open"])
+    monkeypatch.setattr(chat_move, "open_turn", lambda chat, **_: turn["open"])
 
     async def go():
         await _a_move_waits_then_the_stop_cuts_it(cid)
@@ -1511,7 +1590,7 @@ def test_a_move_that_ended_during_the_stop_takes_its_row(temp_db, online, monkey
 def test_a_cancel_of_a_move_that_is_not_the_stop_takes_its_row(temp_db, online, monkeypatch):
     from storage.chat import pending_rebuilds
     _, cid = _waiting_move(monkeypatch, online)
-    monkeypatch.setattr(chat_move, "open_turn", lambda chat: True)
+    monkeypatch.setattr(chat_move, "open_turn", lambda chat, **_: True)
 
     async def go():
         await chat_move.schedule_after_turn(cid, "m-ann", asker=_asker("u-ann", "manager"))
@@ -1529,10 +1608,12 @@ def test_the_agents_move_of_a_terminal_chat_waits_for_its_turn_to_end(temp_db, o
     for it instead of failing with "Finish or stop the current turn"."""
     from types import SimpleNamespace
 
-    from core.session import interactive_session
+    from core.session import interactive_registry, interactive_session
     from storage import database as db
     started, cid = _waiting_move(monkeypatch, online)
-    term = SimpleNamespace(turn_open=True)
+    term = SimpleNamespace(turn_open=True, question_parked=False, submit_settling=False,
+                           session_id="s-term", runs_for_nobody=False, sole_driver="u-ann")
+    monkeypatch.setattr(interactive_registry, "background_reported", lambda isess: False)
     polls = {"n": 0}
 
     def _find(chat_id):
@@ -1968,7 +2049,7 @@ def _role_case(case, online):
         return db.get_chat(_chat(slug, "u-ed")), _asker("u-ed", "editor")
     if case == "admin-on-owner":
         return db.get_chat(_chat(slug, "u-ann")), _asker("u-admin", "admin", admin=True)
-    if case == "phone":
+    if case in ("phone", "phone-after"):
         cid = _chat(slug, "u-ann")
         from storage.pg import get_conn
         with get_conn() as conn:
@@ -1981,6 +2062,7 @@ def _role_case(case, online):
         tid = _task_row(slug)
         db.create_run(run_id, tid, slug, "manual", None, "go", scope="user", created_by="u-ann")
         cid = session_kind.task_chat_id(run_id)
+        db.add_user_agent("u-ann", slug, "editor", "test")
         db.create_chat(cid, "u-ann", slug, "default", execution_path="claude-code-cli")
         return db.get_chat(cid), _asker("u-ann", "editor")
     raise AssertionError(case)
@@ -1997,8 +2079,10 @@ def _role_case(case, online):
     ("contributor", {"local"}, "local", chat_move.NOT_MOVER),
     # A task-run chat: the run's person (its creator, an editor here).
     ("task", {"local", "m-ann"}, "local", ""),
-    # A phone chat stays where it runs.
+    # A person's chat stays where it runs while a call holds it, and after
+    # the call it moves as any chat of theirs.
     ("phone", {"local", "m-ann", "m-srv"}, "m-srv", chat_move.KIND_STAYS),
+    ("phone-after", {"local", "m-ann", "m-srv"}, "m-srv", ""),
     # A platform admin on a colleague's chat: the owner's default and the
     # owner's machines (the admin machines only for an owner-tier owner).
     ("admin-on-owner", {"local", "m-ann"}, "local", ""),
@@ -2007,6 +2091,9 @@ def test_the_chip_offers_each_role_its_places(temp_db, online, monkeypatch, case
                                               default, refusal):
     from storage import database as db
     chat, asker = _role_case(case, online)
+    if case == "phone":
+        from services.phone import call_chats
+        monkeypatch.setitem(call_chats._held, chat["id"], "sid-call")
     if case == "admin-on-owner":
         db.add_user_agent("u-ann", chat["agent"], "editor", "test")
     from core.config import task_config_builder as tcb
@@ -2191,3 +2278,77 @@ def test_a_typists_move_of_a_lanes_chat_resumes_their_own_turn(temp_db, monkeypa
     asyncio.run(chat_move._deliver_resume(db.get_chat(cid), job, _asker(asker, "editor")))
     assert (seen["build"], seen["person"] or "") == (build, asker)
     assert chat_rebuild.nobody_typed(seen["source"], seen["build"]) is (build == "wake")
+    # Where another person holds the chat the resume reads "none" and is
+    # undone: it is never told the turn was kept.
+    assert seen["stores_when_held"] is False
+
+
+def test_a_capped_sessions_ask_stands_no_higher_when_the_move_fires(monkeypatch):
+    """The asker's standing is read again when the agent's move fires: a
+    session built below its person's role asks at that role, not at the
+    person's own."""
+    from auth import providers
+    monkeypatch.setattr(providers, "effective_role_of", lambda sub, agent: "manager")
+    chat = {"id": "c-capped-ask", "agent": "a-capped"}
+    capped = chat_move._asker_now(chat, chat_move.Asker(
+        sub="u-ann", role="editor", platform_admin=False, cap="editor"))
+    assert (capped.role, capped.cap) == ("editor", "editor")
+    honest = chat_move._asker_now(chat, chat_move.Asker(sub="u-ann", role="editor", platform_admin=False))
+    assert honest.role == "manager"
+
+
+def test_a_principals_cap_rides_its_asker():
+    from types import SimpleNamespace
+
+    from api.remote import chat_placement
+    user = SimpleNamespace(sub="u-ann", role_cap="editor", acting_role=lambda agent: "editor")
+    assert chat_placement.asker_of(user, "a-capped").cap == "editor"
+
+
+def test_the_resume_of_a_capped_askers_move_keeps_its_cap(temp_db, online, monkeypatch):
+    """The session the move's resume builds is built at most at the role the
+    move was asked at."""
+    from core.session import chat_rebuild
+    from storage import database as db
+    _user("u-ann")
+    cid = _chat(_agent(), "u-ann", sid=str(uuid.uuid4()), pin="m-ann")
+    job = chat_move._Job("mv-cap", cid, "Ann laptop", "m-ann")
+    caps = []
+
+    async def _resume(chat_id, text, **kw):
+        caps.append(kw.get("cap"))
+    monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _resume)
+    asker = chat_move.Asker(sub="u-ann", role="editor", platform_admin=False, cap="editor")
+    asyncio.run(chat_move._deliver_resume(db.get_chat(cid), job, asker))
+    assert caps == ["editor"]
+
+
+@pytest.mark.parametrize("started_by", ["the agent", "a person"])
+def test_a_chat_the_agent_started_is_offered_no_persons_computer(temp_db, online, started_by):
+    """A lane whose first round no person created runs on no person's own
+    computer; a side chat a person started may still go to their computer."""
+    from storage import database as db
+    _user("u-ann")
+    _machine("m-ann", "Ann laptop", owner="u-ann")
+    online.add("m-ann")
+    slug = _agent(collaborative=False, default_scope="agent")
+    db.add_user_agent("u-ann", slug, "manager", "test")
+    cid = str(uuid.uuid4())
+    db.create_chat(cid, f"agent::{slug}", slug, "default", execution_path="claude-code-cli", origin="delegated")
+    run_id = str(uuid.uuid4())
+    db.create_run(run_id, f"t-{run_id}", slug, "delegate", None, "go", task_type="delegate", scope="agent",
+                  created_by=slug if started_by == "the agent" else "u-ann")
+    db.update_run(run_id, chat_id=cid, started_at="2026-11-26T05:00:00+00:00")
+    chat = db.get_chat(cid)
+    asker = _asker("u-ann", "manager")
+    view = chat_move.targets_view(chat, asker)
+    rows = {t["target"]: t for t in view["targets"]}
+    offered = {t for t, row in rows.items() if row["pickable"]}
+    if started_by == "the agent":
+        assert "m-ann" not in offered and placement.LOCAL in offered
+        # Listed with why, so the menu offers no pairing in its place.
+        assert rows["m-ann"]["why_not"] == chat_targets.AGENTS_OWN_PLACE and not rows["m-ann"]["allowed"]
+        with pytest.raises(chat_move.MoveRefused, match="This chat works as the agent, so it runs on the agent's"):
+            chat_move._validate(chat, "m-ann", asker, expect_from=None, check_turn=False)
+    else:
+        assert "m-ann" in offered

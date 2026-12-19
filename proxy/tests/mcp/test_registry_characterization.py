@@ -360,7 +360,9 @@ def _get(name: str):
 # ── the manifest store ────────────────────────────────────────────────────
 
 
-def test_the_scan_finds_the_catalog_first_tree_wins_and_a_refused_manifest_stops_it(world, monkeypatch):
+def test_the_scan_finds_the_catalog_first_tree_wins_and_a_refused_manifest_is_left_out(world, monkeypatch):
+    from services.mcp import tool_envs
+
     def _context(name: str) -> list:
         return normalize(_get(name).agent_context)
 
@@ -369,14 +371,14 @@ def test_the_scan_finds_the_catalog_first_tree_wins_and_a_refused_manifest_stops
         "shadowed_label": _get("char-tools").label,
         "states": mcp_store.get_all_mcp_states(),
         "builder_blocks_kept": _context("char-tools"),
+        "left_out_of_the_catalog": sorted(tool_envs.unreadable_names()),
     }
-    # A strict refusal stops the scan, and the registry stays what it was.
-    _write_catalog(world.tmp_path / "refused", {"custom": {"char-refused": _m("Refused", audience="team")}})
+    # A strict refusal leaves that package out, and the scan goes on.
+    _write_catalog(world.tmp_path / "refused", {"custom": {"char-refused": _m("Refused", audience="team"),
+                                                           "char-beside": _m("Beside")}})
     monkeypatch.setattr(config, "MCPS_DIR", world.tmp_path / "refused")
-    with pytest.raises(ValueError) as refused:
-        mcp_registry.scan_manifests()
-    got["refused"] = str(refused.value)
-    got["registry_after_the_refusal"] = len(mcp_registry.get_all_manifests()) == len(world.found)
+    got["found_beside_the_refusal"] = list(mcp_registry.scan_manifests())
+    got["left_out"] = sorted(tool_envs.unreadable_names())
     check_golden("registry/manifest-scan", _scrub(world, got))
 
 

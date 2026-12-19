@@ -46,6 +46,7 @@
     "force_config": false,
     "memory_agent_enabled": true,
     "memory_user_enabled": true,
+    "persona_parts": "",
     "platform_role": "member",
     "session_id": "<sid>",
     "task_type": "",
@@ -215,6 +216,7 @@
    "event_data": {
     "agent": "char-peer",
     "output_text": "the worker's answer",
+    "run_id": "run-t-dead-1",
     "status": "completed",
     "task_id": "t-dead",
     "task_name": "the-worker"
@@ -245,6 +247,7 @@
      "agent": "char-peer",
      "chat_id": "c-dead",
      "output_text": "the worker's answer",
+     "run_id": "run-t-dead-1",
      "status": "completed",
      "task_id": "t-dead",
      "task_name": "the-worker",

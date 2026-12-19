@@ -17,7 +17,7 @@ sentence that says why not. Nothing here changes the defaults model.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from auth import roles
 from core import placement
@@ -80,6 +80,38 @@ class Target:
         return d
 
 
+#: Why a person's own computer is no place for a chat the agent started (the
+#: Move menu's row), and what to do when such a chat already sits on one.
+AGENTS_OWN_PLACE = "This chat works as the agent, so it runs on the agent's default target."
+AGENTS_OWN_WORK = AGENTS_OWN_PLACE + " Move it there."
+
+
+def agent_started(chat: dict) -> bool:
+    """A chat the agent works in as itself (``visibility.lane_scope``) that
+    the agent started: its first round no person created. On a Shared-only
+    agent every worker chat has the agent's owner, a person's too, so the
+    chat's owner says nothing of it. Reads the store."""
+    from core.session import visibility
+    from storage import database as task_store
+    if visibility.lane_scope(chat) is None:
+        return False
+    first = visibility.lane_round(chat.get("id") or "")
+    by = (first or {}).get("created_by") or ""
+    return first is not None and (not by or task_store.get_user(by) is None)
+
+
+def agents_places(chat: dict, targets: list[Target]) -> list[Target]:
+    """``targets`` as ``chat`` may take them: a chat the agent started runs on
+    the platform or a machine an admin set up, never on a person's own
+    computer (the agent's next round has no person to run there for). That
+    computer stays listed, never pickable, with ``AGENTS_OWN_PLACE``: the menu
+    says why instead of offering to pair one. Reads the store."""
+    if not any(t.pairing == placement.PAIRING_USER for t in targets) or not agent_started(chat):
+        return targets
+    return [replace(t, pickable=False, allowed=False, why_not=AGENTS_OWN_PLACE)
+            if t.pairing == placement.PAIRING_USER else t for t in targets]
+
+
 def label_of(target: str | None, machine: dict | None = None) -> str:
     """A place's name as a person reads it; a machine whose name reads as the
     platform's says it is a computer."""
@@ -134,7 +166,6 @@ def offered(agent: str, person: RunPerson, *, engine_path: str,
     """``(default_target, targets)`` for ``person`` on ``agent``: the server,
     the run person's default, their own machines and, for a platform admin
     asker, the admin machines the run person may use. Synchronous."""
-    from core.session.session_manager import get_layer_capabilities
     from services.remote import remote_status
     from storage import remote_store
     from storage.agents import agent_store
@@ -143,9 +174,8 @@ def offered(agent: str, person: RunPerson, *, engine_path: str,
     default = placement.machine_of(resolved) or placement.LOCAL
     out = [Target(placement.LOCAL, LOCAL_LABEL, "", "", True, placement.is_local(default),
                   True, "")]
-    caps = get_layer_capabilities(engine_path) if engine_path else None
-    if caps is not None and not caps.runtime.supports_remote_execution:
-        return placement.LOCAL, out
+    if engine_only := remote_status.engine_place(engine_path):
+        return engine_only, out
 
     allowed_user = user_machines_allowed()
     can_manage = roles.can_manage(person.role)

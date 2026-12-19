@@ -115,7 +115,7 @@ async def test_a_relay_on_loopback_is_refused_at_the_dial_and_fails_open(monkeyp
         (2, 1, 6, "", ("127.0.0.1", port))])
     monkeypatch.setattr(relay_client, "_ssl_context", ssl.create_default_context())
     relay_client.reset_relay_client_state()
-    with pytest.raises(httpx.ConnectError, match=r"may not reach \(127\.0\.0\.1\)"):
+    with pytest.raises(httpx.ConnectError, match=r"may not reach, 127\.0\.0\.1"):
         await relay_client._relay_post("/v1/relay/ping", {})
     monkeypatch.setattr(relay_client, "_require_relay", lambda: None)
     monkeypatch.setattr(relay_client, "is_connected", lambda: True)

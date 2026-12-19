@@ -44,6 +44,8 @@ import logging
 import time
 from collections.abc import Coroutine
 
+from core import background
+
 logger = logging.getLogger("otodock.upload-inflight")
 
 # How long a turn waits with nothing moving on its machine's lane (every chunk
@@ -84,7 +86,7 @@ def track(agent_slug: str, coro: Coroutine, *, machines: set[str] | None = None)
     helpers are best-effort by contract and swallow their own errors.
     ``machines``: the machines the push is bound for (read at each wait,
     so the caller may add to the set), None when unknown."""
-    task = asyncio.create_task(coro)
+    task = background.spawn(coro, name="push", owner="upload-push", at_stop=background.FINISH)
     _inflight.setdefault(agent_slug, set()).add(task)
     if machines is not None:
         _bound_for[task] = machines
@@ -199,18 +201,21 @@ async def turn_goes_on_without_files(session_id: str, machine_id: str, agent_slu
     the chat says that itself."""
     from core.remote import machine_push_lane
     from core.remote.satellite_connection import get_connection_manager
+    from ws import wire_events as wire
     if not get_connection_manager().is_connected(machine_id):
         return text
     machine_push_lane.release_turns(machine_id, agent_slug)
-    await _tell_chat_files_late(session_id, machine_id)
+    await tell_chat(session_id, wire.SUBTYPE_FILES_LATE, FILES_LATE, machine_id=machine_id)
     return f"{FILES_LATE_PROMPT}\n\n{text}"
 
 
-async def _tell_chat_files_late(session_id: str, machine_id: str) -> None:
-    """The session's chat, in one line, so a person who attached a file knows
-    why the agent may not see it: a history row on the chat's lane and the same
-    block to whoever views the chat. A session with no chat of its own (a
-    meeting participant) has no line. Never raises: the turn goes on either way."""
+async def tell_chat(session_id: str, subtype: str, sentence: str, *, machine_id: str = "") -> None:
+    """One notice in the session's chat about the files of the message it
+    sends now, so a person who attached a file knows what the agent got: a
+    history row on the chat's lane and the same block to whoever views the
+    chat. ``machine_id``: the sentence names that machine as ``{machine}``.
+    A session with no chat of its own (a meeting participant) has no line.
+    Never raises: the turn goes on either way."""
     import functools
     import json
 
@@ -223,7 +228,7 @@ async def _tell_chat_files_late(session_id: str, machine_id: str) -> None:
 
     def _facts() -> tuple[str, str]:
         chat = task_store.get_chat_by_session(session_id)
-        machine = remote_store.get_remote_machine(machine_id) or {}
+        machine = (remote_store.get_remote_machine(machine_id) or {}) if machine_id else {}
         return ((chat or {}).get("id") or "",
                 chat_targets.label_of(machine_id, machine) if machine.get("name") else "")
 
@@ -231,12 +236,12 @@ async def _tell_chat_files_late(session_id: str, machine_id: str) -> None:
         chat_id, place = await run_db(_facts)
         if not chat_id:
             return
-        block = {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_FILES_LATE,
-                 "message": FILES_LATE.format(machine=place or FILES_LATE_NO_NAME)}
+        message = sentence.format(machine=place or FILES_LATE_NO_NAME) if machine_id else sentence
+        block = {"type": wire.SYSTEM, "subtype": subtype, "message": message}
         await chat_writer.submit(chat_id, functools.partial(
             task_store.add_chat_message, chat_id, "event", "",
-            event_type=wire.SYSTEM, event_data=json.dumps(block)), label="files_late")
+            event_type=wire.SYSTEM, event_data=json.dumps(block)), label=subtype)
         broadcast_chat_frame(chat_id, {**block, "chat_id": chat_id})
     except Exception:  # noqa: BLE001  # the line spans the store and the writer: the turn goes on
-        logger.warning("session %s: the files-late line was not written", session_id[:8],
+        logger.warning("session %s: the %s line was not written", session_id[:8], subtype,
                        exc_info=True)

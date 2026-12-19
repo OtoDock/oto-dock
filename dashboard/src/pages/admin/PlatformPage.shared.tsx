@@ -4,6 +4,12 @@ import { BADGE_BASE, BADGE_TONE } from '../../components/ui/classes'
 import { SaveState, SettingRow } from '../../components/ui/SettingsControls'
 import type { SaveStatus } from '../../hooks/useSaveState'
 
+/** What a card of System Settings says while the settings are not read: its
+ *  fields save nothing then, and show no number or hint of their own. */
+export function SettingsUnread() {
+  return <p role="alert" className="text-sm text-status-danger-fg">The settings could not be read. Reload the page.</p>
+}
+
 // ---------------------------------------------------------------------------
 // Concurrency row (reusable for chat/task/meeting)
 // ---------------------------------------------------------------------------

@@ -84,11 +84,11 @@ def catalog(tmp_path, temp_db, monkeypatch):
         folders[slug] = _write_template(tmp_path / "catalog", slug=slug, tasks=tasks)
     import shutil
 
-    async def fake_extract(template_slug: str) -> Path:
+    async def fake_extract(template_slug: str) -> tuple[Path, None]:
         src = folders[template_slug]
         dst = tmp_path / "extracted" / f"{template_slug}-{len(list((tmp_path / 'extracted').glob('*'))) if (tmp_path / 'extracted').is_dir() else 0}"
         shutil.copytree(src, dst)
-        return dst
+        return dst, None
 
     monkeypatch.setattr("services.community.community_agents_catalog.fetch_and_extract_template", fake_extract)
     monkeypatch.setattr("services.community.community_agents_catalog.fetch_registry",
@@ -110,7 +110,7 @@ def _not_done(job: dict) -> list[str]:
     return [job["lines"][i] for i in job["not_done"]]
 
 
-def _run_install(u, name="Lady G", consent=False, choices=None):
+def _run_install(u, name="Aurora", consent=False, choices=None):
     """Start the job and run it to its end in one loop."""
     dset = sets.load_set_from_dict(SET)
 
@@ -257,10 +257,10 @@ def test_a_choice_outside_the_usable_agents_is_refused(catalog, case):
     elif case == "unknown":
         choice = "ghost"
     elif case == "kept here":
-        first = _run_install(_admin(), name="Lady G", choices={"head": "head-own"})
+        first = _run_install(_admin(), name="Aurora", choices={"head": "head-own"})
         assert first["status"] == db_set_installs.DONE, first["lines"]
-        name, choice = "Lady G", "head-own"
-        # head is kept in Lady G: its member has no line, so no choice.
+        name, choice = "Aurora", "head-own"
+        # head is kept in Aurora: its member has no line, so no choice.
         assert {r["template"]: r for r in installer.plan_members(dset, REGISTRY, _admin(), None, name)}["head"][
             "options"] == []
     elif case == "api key":
@@ -282,16 +282,16 @@ def test_a_department_a_creator_sees_but_may_not_place_into_is_left_alone(catalo
     set under the same name: the preview names the kept agent's department,
     the install makes the creator's own department and places nothing in the
     admin's, whose record stays as it was."""
-    first = _run_install(_admin(), name="Lady G")
+    first = _run_install(_admin(), name="Aurora")
     theirs = db_departments.get_department(first["department_id"])
     creator = _creator(["head"])
     assert assignment.can_see_department(creator, theirs, db_departments.member_slugs(theirs["id"])) is True
     assert assignment.may_place_into(creator, theirs) is False
-    assert installer.reusable_department(sets.load_set_from_dict(SET), "Lady G", creator) is None
+    assert installer.reusable_department(sets.load_set_from_dict(SET), "Aurora", creator) is None
     plan = {r["template"]: r for r in installer.plan_members(sets.load_set_from_dict(SET), REGISTRY, creator,
-                                                             None, "Lady G")}
+                                                             None, "Aurora")}
     assert plan["head"]["action"] == installer.ACTION_NEW and plan["head"]["options"] == []
-    job = _run_install(creator, name="Lady G")
+    job = _run_install(creator, name="Aurora")
     assert job["status"] == db_set_installs.DONE, job["lines"]
     assert job["department_id"] != theirs["id"]
     assert db_departments.member_slugs(theirs["id"]) == ["clerk", "head", "scribe"]
@@ -299,7 +299,7 @@ def test_a_department_a_creator_sees_but_may_not_place_into_is_left_alone(catalo
     assert db_departments.set_member(job["department_id"], "head") == "head-2"
     # The admin installs under the creator's name again: the newest department
     # of that name is reused, and the admin may place into any department.
-    again = _run_install(_admin(), name="Lady G")
+    again = _run_install(_admin(), name="Aurora")
     assert again["status"] == db_set_installs.DONE and again["department_id"] == job["department_id"]
     assert db_departments.set_member(job["department_id"], "head") == "head-2"
 
@@ -356,8 +356,8 @@ def test_a_chosen_agent_moves_through_the_one_move_and_its_other_managers_are_to
     assert "Head moved here from Marketing." not in _not_done(job)
     moved = [kw for kw in told if kw.get("source_id") == "head"]
     assert [kw["target"] for kw in moved] == [CREATOR]
-    assert moved[0]["title"] == "Head moved to Lady G"
-    assert moved[0]["body"] == "It left the Marketing department when the Lady G department was installed."
+    assert moved[0]["title"] == "Head moved to Aurora"
+    assert moved[0]["body"] == "It left the Marketing department when the Aurora department was installed."
     assert moved[0]["href"] == "/agents/head"
 
 
@@ -385,9 +385,9 @@ def test_a_choice_made_stale_before_the_install_acts_places_nothing(catalog, mon
 
 
 def test_the_department_name_is_a_library_name_too(catalog):
-    assert installer.department_name_problem("Lady G") is None
+    assert installer.department_name_problem("Aurora") is None
     assert installer.department_name_problem("") == "Give the department a name."
-    assert "may not contain" in (installer.department_name_problem("a/b") or "")
+    assert "cannot hold" in (installer.department_name_problem("a/b") or "")
     assert installer.department_name_problem("x" * 65) == "A department name has at most 64 characters."
     assert installer.department_name_problem("x" * 64) is None
 
@@ -399,7 +399,7 @@ def test_a_set_install_makes_the_department_places_shares_and_proves_the_schedul
     assert job["status"] == db_set_installs.DONE, job["lines"]
     assert [m["status"] for m in job["members"]] == [installer.MEMBER_INSTALLED] * 3
     dept = db_departments.get_department(job["department_id"])
-    assert dept["name"] == "Lady G" and dept["mode"] == "down_across" and dept["reach"] == "adjacent"
+    assert dept["name"] == "Aurora" and dept["mode"] == "down_across" and dept["reach"] == "adjacent"
     assert [lv["name"] for lv in dept["levels"]] == ["Head", "Team"]
     assert dept["community_set"] == "office" and dept["community_set_version"] == "0.1.0"
     levels = {lv["name"]: lv["id"] for lv in dept["levels"]}
@@ -410,18 +410,18 @@ def test_a_set_install_makes_the_department_places_shares_and_proves_the_schedul
     assert set(agent_store.get_delegation_targets("head")) == {"clerk", "scribe"}
     assert set(agent_store.get_delegation_targets("clerk")) == {"scribe"}
     # The library: the head's facts folder, named after the department, read only to the two.
-    assert db_knowledge_libraries.library_name("head", "facts") == "Lady G"
+    assert db_knowledge_libraries.library_name("head", "facts") == "Aurora"
     attached = {(a["consumer_agent"], bool(a["writable"])) for a in db_knowledge_libraries.consumers_of("head", "facts")}
     assert attached == {("clerk", False), ("scribe", False)}
     assert (app_config.get_agent_dir("head") / "knowledge" / "facts").is_dir()
     # The schedule is paused, the lines say what happened, the person was told.
     text = "\n".join(job["lines"])
-    assert "Installed Head as head." in text and "The department Lady G holds Head, Clerk and Scribe." in text
-    assert "The library Lady G is shared from Head to Clerk and Scribe, read only." in text
+    assert "Installed Head as head." in text and "The department Aurora holds Head, Clerk and Scribe." in text
+    assert "The library Aurora is shared from Head to Clerk and Scribe, read only." in text
     assert "1 schedule is paused. Its agent's setup page says whether to start it." in text
     assert "The brief" not in text
     assert _not_done(job) == []
-    assert catalog["fired"] and catalog["fired"][-1]["title"] == "Lady G is installed"
+    assert catalog["fired"] and catalog["fired"][-1]["title"] == "Aurora is installed"
     # The record of who fills each member of the set: what a binding reads.
     assert {t: db_departments.set_member(dept["id"], t) for t in ("head", "clerk", "scribe")} == {
         "head": "head", "clerk": "clerk", "scribe": "scribe"}
@@ -455,14 +455,14 @@ def test_a_failing_member_leaves_standalone_agents_and_no_department(catalog, mo
     assert job["status"] == db_set_installs.DONE, job["lines"]
     assert [m["status"] for m in job["members"]] == [installer.MEMBER_ADOPTED, installer.MEMBER_ADOPTED,
                                                       installer.MEMBER_INSTALLED]
-    assert "Uses Head (head), installed before." in "\n".join(job["lines"])
+    assert "Uses Head, head, installed before." in "\n".join(job["lines"])
     assert len(db_departments.list_departments()) == 1
 
 
 def test_a_second_department_from_the_same_set_takes_suggested_slugs_and_records_them(catalog):
-    first = _run_install(_admin(), name="Lady G")
+    first = _run_install(_admin(), name="Aurora")
     assert first["status"] == db_set_installs.DONE
-    second = _run_install(_admin(), name="Lady H")
+    second = _run_install(_admin(), name="Boreas")
     assert second["status"] == db_set_installs.DONE, second["lines"]
     assert {m["slug"] for m in second["members"]} == {"head-2", "clerk-2", "scribe-2"}
     assert len(db_departments.list_departments()) == 2
@@ -472,7 +472,7 @@ def test_a_second_department_from_the_same_set_takes_suggested_slugs_and_records
     # No line says the app reads nothing any more.
     text = "\n".join(second["lines"])
     assert "first name" not in text and "shows nothing" not in text
-    assert db_knowledge_libraries.library_name("head-2", "facts") == "Lady H"
+    assert db_knowledge_libraries.library_name("head-2", "facts") == "Boreas"
 
 
 def test_a_new_copy_in_a_reused_department_replaces_the_recorded_member(catalog):
@@ -498,13 +498,13 @@ def test_a_retry_with_the_same_name_reuses_the_department_and_the_library(catalo
     assert again["status"] == db_set_installs.DONE and again["department_id"] == dept_id
     # The members the department holds are used, never copied.
     assert [m["status"] for m in again["members"]] == [installer.MEMBER_ADOPTED] * 3
-    assert "Uses Head (head), in the department already." in "\n".join(again["lines"])
-    assert "The department Lady G existed already and was used." in "\n".join(again["lines"])
-    assert "The library Lady G was shared already." in "\n".join(again["lines"])
+    assert "Uses Head, head, in the department already." in "\n".join(again["lines"])
+    assert "The department Aurora existed already and was used." in "\n".join(again["lines"])
+    assert "The library Aurora was shared already." in "\n".join(again["lines"])
     assert len(db_departments.list_departments()) == 1
     assert len([a for a in agent_store.get_all_agents() if a.get("community_template")]) == 3
     # Another name: a second department with new copies.
-    other = _run_install(_admin(), name="Lady H")
+    other = _run_install(_admin(), name="Boreas")
     assert other["status"] == db_set_installs.DONE and other["department_id"] != dept_id
 
 
@@ -524,14 +524,14 @@ def test_a_retry_finds_the_persons_own_department_among_namesakes(catalog):
 def test_a_set_above_the_platform_is_refused_on_every_path(catalog):
     newer = sets.load_set_from_dict({**SET, "platform_min_version": "99.0.0"})
     with pytest.raises(installer.SetInstallRefused) as exc:
-        asyncio.run(installer.start(newer, REGISTRY, "Lady G", _admin(), consent=False))
+        asyncio.run(installer.start(newer, REGISTRY, "Aurora", _admin(), consent=False))
     assert exc.value.status == 400 and "needs OtoDock 99.0.0 or newer" in exc.value.detail
     agent_store.create_agent("clerk", "Clerk", created_by=ADMIN, community_template="clerk",
                              community_template_version="1.0.0")
     agent_store.create_agent("head", "Head", created_by=ADMIN, community_template="head",
                              community_template_version="1.0.0")
     with pytest.raises(installer.SetInstallRefused) as exc:
-        asyncio.run(installer.place_from_set(newer, REGISTRY, "Lady G", _admin(), "clerk"))
+        asyncio.run(installer.place_from_set(newer, REGISTRY, "Aurora", _admin(), "clerk"))
     assert exc.value.status == 400
     registry = {**REGISTRY, "departments": [{**SET, "platform_min_version": "99.0.0"}]}
     assert installer.offer_for(registry, "clerk", _admin()) is None
@@ -555,31 +555,31 @@ def test_a_wider_library_is_not_reused_for_the_set(catalog):
 
 def test_one_job_per_set_at_a_time_and_a_bad_name_are_refused(catalog):
     dset = sets.load_set_from_dict(SET)
-    db_set_installs.create("office", "0.1.0", "Lady G", ADMIN, [])
+    db_set_installs.create("office", "0.1.0", "Aurora", ADMIN, [])
     with pytest.raises(installer.SetInstallRefused) as exc:
-        asyncio.run(installer.start(dset, REGISTRY, "Lady G", _admin(), consent=False))
+        asyncio.run(installer.start(dset, REGISTRY, "Aurora", _admin(), consent=False))
     assert exc.value.status == 409
     with pytest.raises(installer.SetInstallRefused) as exc:
         asyncio.run(installer.start(dset, REGISTRY, "a/b", _admin(), consent=False))
     assert exc.value.status == 400
     with pytest.raises(assignment.AssignmentRefused):
-        asyncio.run(installer.start(dset, REGISTRY, "Lady G", _member([]), consent=False))
+        asyncio.run(installer.start(dset, REGISTRY, "Aurora", _member([]), consent=False))
 
 
 def test_the_store_holds_one_running_job_per_set(catalog, monkeypatch):
-    db_set_installs.create("office", "0.1.0", "Lady G", ADMIN, [])
+    db_set_installs.create("office", "0.1.0", "Aurora", ADMIN, [])
     with pytest.raises(db_set_installs.AlreadyRunning):
-        db_set_installs.create("office", "0.1.0", "Lady H", ADMIN, [])
+        db_set_installs.create("office", "0.1.0", "Boreas", ADMIN, [])
     # Two starts that both passed the early check: the second insert is refused.
     monkeypatch.setattr(installer, "running_job", lambda _slug: None)
     with pytest.raises(installer.SetInstallRefused) as exc:
-        asyncio.run(installer.start(sets.load_set_from_dict(SET), REGISTRY, "Lady H", _admin(), consent=False))
+        asyncio.run(installer.start(sets.load_set_from_dict(SET), REGISTRY, "Boreas", _admin(), consent=False))
     assert exc.value.status == 409 and exc.value.detail == installer.ALREADY_RUNNING
     assert len([j for j in (db_set_installs.running_for_set("office"),) if j]) == 1
 
 
 def test_a_restart_marks_the_running_job_interrupted(catalog):
-    job = db_set_installs.create("office", "0.1.0", "Lady G", ADMIN, [])
+    job = db_set_installs.create("office", "0.1.0", "Aurora", ADMIN, [])
     assert installer.interrupt_at_boot() == [job["id"]]
     after = db_set_installs.get(job["id"])
     assert after["status"] == db_set_installs.INTERRUPTED and after["lines"] == [installer.INTERRUPTED_LINE]
@@ -587,9 +587,9 @@ def test_a_restart_marks_the_running_job_interrupted(catalog):
     assert after["ended_at"]
     # Cut off between the department's create and the placement: the empty
     # department goes, the agents stand alone.
-    empty = db_departments.create_department("Lady H", ADMIN, level_names=["Head", "Team"],
+    empty = db_departments.create_department("Boreas", ADMIN, level_names=["Head", "Team"],
                                              community_set="office", community_set_version="0.1.0")
-    job = db_set_installs.create("office", "0.1.0", "Lady H", ADMIN, [])
+    job = db_set_installs.create("office", "0.1.0", "Boreas", ADMIN, [])
     db_set_installs.update(job["id"], department_id=empty["id"])
     assert installer.interrupt_at_boot() == [job["id"]]
     assert db_set_installs.get(job["id"])["lines"] == [installer.INTERRUPTED_LINE]
@@ -614,16 +614,16 @@ def test_a_creator_installs_and_wires_what_it_manages(catalog):
     assert job["status"] == db_set_installs.DONE, job["lines"]
     dept = db_departments.get_department(job["department_id"])
     assert dept["created_by_sub"] == CREATOR
-    assert db_knowledge_libraries.library_name("head", "facts") == "Lady G"
+    assert db_knowledge_libraries.library_name("head", "facts") == "Aurora"
 
 
 def test_the_departments_from_a_set_follow_the_visibility_rule(catalog):
     job = _run_install(_admin())
     dset = sets.load_set_from_dict(SET)
     assert installer.departments_from(dset, _admin()) == [
-        {"id": job["department_id"], "name": "Lady G", "version": "0.1.0", "members": ["clerk", "head", "scribe"]}]
+        {"id": job["department_id"], "name": "Aurora", "version": "0.1.0", "members": ["clerk", "head", "scribe"]}]
     assert installer.departments_from(dset, _creator([])) == []
-    assert installer.departments_from(dset, _creator(["clerk"]))[0]["name"] == "Lady G"
+    assert installer.departments_from(dset, _creator(["clerk"]))[0]["name"] == "Aurora"
 
 
 # --- the offer -------------------------------------------------------------------------
@@ -635,12 +635,12 @@ def test_the_offer_places_the_new_agent_with_the_standalone_members(catalog):
                              community_template_version="1.0.0")
     (app_config.get_agent_dir("head") / "knowledge").mkdir(parents=True, exist_ok=True)
     dset = sets.load_set_from_dict(SET)
-    out = asyncio.run(installer.place_from_set(dset, REGISTRY, "Lady G", _admin(), "clerk"))
+    out = asyncio.run(installer.place_from_set(dset, REGISTRY, "Aurora", _admin(), "clerk"))
     dept = out["department"]
     assert dept is not None and set(out["members"]) == {"head", "clerk"}
     assert agent_store.get_agent("head")["department_id"] == dept["id"]
     assert agent_store.get_agent("clerk")["department_id"] == dept["id"]
-    assert "The department Lady G holds Head and Clerk." in "\n".join(out["lines"])
+    assert "The department Aurora holds Head and Clerk." in "\n".join(out["lines"])
     # The record names the whole set: the place nobody fills is empty, never
     # left for a binding to look outside the department.
     assert db_departments.set_member(dept["id"], "head") == "head"
@@ -650,7 +650,7 @@ def test_the_offer_places_the_new_agent_with_the_standalone_members(catalog):
     agent_store.create_agent("scribe-x", "Scribe", created_by=ADMIN, community_template="scribe",
                              community_template_version="1.0.0")
     with pytest.raises(installer.SetInstallRefused) as exc:
-        asyncio.run(installer.place_from_set(dset, REGISTRY, "Lady H", _admin(), "scribe-x"))
+        asyncio.run(installer.place_from_set(dset, REGISTRY, "Boreas", _admin(), "scribe-x"))
     assert exc.value.status == 409
 
 

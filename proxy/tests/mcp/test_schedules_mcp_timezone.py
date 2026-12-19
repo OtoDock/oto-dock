@@ -91,7 +91,7 @@ def test_the_proxys_refusal_is_shown_as_its_sentence(monkeypatch):
 
     monkeypatch.setattr(mod, "_post", _post)
     text = _call(mod, "edit_task", {"task_id": "dyn-1", "timezone": "Mars/Olympus"})
-    assert text == "API error 400: That time zone is not known. Use a name like Europe/Athens."
+    assert text == "The task was not changed. That time zone is not known. Use a name like Europe/Athens."
 
 
 def test_get_task_names_the_zone_a_task_fires_in(monkeypatch):

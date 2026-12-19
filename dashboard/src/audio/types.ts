@@ -78,8 +78,8 @@ export function isNativePlatform(): boolean {
 }
 
 /** Bounded wait for a plugin availability probe: a wedged speech engine can
- * hold the plugin call open indefinitely (device report 2026-07-12), which
- * must read as "not available now" — never block the capability resolve. */
+ * hold the plugin call open indefinitely, which must read as "not available
+ * now" — never block the capability resolve. */
 export function probeWithTimeout(probe: Promise<boolean>, ms = 4000): Promise<boolean> {
   return Promise.race([probe, new Promise<boolean>(r => setTimeout(() => r(false), ms))])
 }

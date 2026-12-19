@@ -1,6 +1,6 @@
-"""App handlers (APPS.md "Handlers"): the wakes an app's server asked for
+"""App handlers: the wakes an app's server asked for
 in its manifest — a schedule, a trigger, a platform event, another app's
-event — delivered durably: a row first (``storage/db_app_deliveries.py``),
+event — delivered durably: a row first (``storage/apps/db_app_deliveries.py``),
 the wake after, with a lease, retries and a dead end the owner can read.
 
 Who enqueues: the runner for a schedule (a ``dynamic_tasks`` row of
@@ -17,7 +17,7 @@ failed pre-check is ``dead`` with the reason; an unapproved app waits
 (re-armed, not counted) until the day-long cap; nothing wakes while the
 proxy shuts down; a drain holds its instance against the idle stop.
 
-Steps (APPS.md "Steps") ride the same queue in their own lane: the drain
+Steps ride the same queue in their own lane: the drain
 hands a step handler's row to its own task and moves on, so a running
 script never holds the server's wakes; one run at a time per step handler
 (the next row of that handler waits), at most ``MAX_STEPS_PER_APP`` per app
@@ -37,14 +37,16 @@ from datetime import datetime, timezone
 
 import httpx
 
-from core.background import spawn
+from core import drain as platform_drain
+from core.background import FINISH, spawn
 from services.scheduler import task_kinds
-from storage import database as task_store, db_app_deliveries as deliveries
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries
 from storage.automation import run_status
 from storage.pg import run_db
 
-#: A delivery's verdict as the run row it carries reads it (APPS.md
-#: "Handlers"): the one mapping between the two machines.
+#: A delivery's verdict as the run row it carries reads it:
+#: the one mapping between the two machines.
 RUN_STATUS_OF = {deliveries.DONE: run_status.COMPLETED, deliveries.DEAD: run_status.FAILED}
 #: ``_precheck``'s hold reason — the delivery waits for the manifest's
 #: approval instead of dying; a reason word, not a delivery status.
@@ -65,7 +67,7 @@ FEED_EVENTS = {
     "file_changes": "file_changed",
     "trigger_fires": "trigger_fired",
     "notifications": "notification_created",
-    # CHECKS.md: a verdict landed; a sessions delta carrying ``turn`` is
+    # Checks: a verdict landed; a sessions delta carrying ``turn`` is
     # ``turn_finished`` instead of ``chat_created`` (on_feed_delta).
     "check_verdicts": "check_verdict",
 }
@@ -73,7 +75,11 @@ FEED_EVENTS = {
 _drains: dict[str, asyncio.Task] = {}
 _drain_locks: dict[str, asyncio.Lock] = {}
 _drain_again: set[str] = set()
-# (app id, handler) → the task running that step right now (APPS.md "Steps").
+# The install's drains that fire at once, each one app's; a further app's
+# drain waits for a slot (steps have their own bound below).
+MAX_DRAINS = 8
+_drain_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+# (app id, handler) → the task running that step right now.
 _step_runs: dict[tuple[str, str], asyncio.Task] = {}
 MAX_STEPS_PER_APP = 4
 MAX_STEPS_PLATFORM = 8
@@ -186,7 +192,7 @@ def on_feed_delta(users, agent: str, feed: str, delta: dict, shared: bool | None
     if not event:
         return
     if feed == "sessions" and delta.get("turn"):
-        event = "turn_finished"       # CHECKS.md: a chat's turn ended
+        event = "turn_finished"       # Checks: a chat's turn ended
     elif feed == "sessions" and not delta.get("created"):
         return
     if feed == "tasks" and not delta.get("last_run"):
@@ -204,7 +210,7 @@ def on_feed_delta(users, agent: str, feed: str, delta: dict, shared: bool | None
         logger.debug("handler dispatch skipped: no running loop")
         return
     spawn(_dispatch(list(users), agent, feed, event, dict(delta), shared),
-          name="dispatch", owner="app_handlers")
+          name="dispatch", owner="app_handlers", at_stop=FINISH)
 
 
 async def _dispatch(users: list[str], agent: str, feed: str, event: str, delta: dict,
@@ -240,9 +246,13 @@ async def fire_scheduled(task, trigger_type: str = "scheduled") -> str:
     is an app whose waiting release brings the server the live one lacks:
     a tick queued there would reach that server at the approval with every
     tick of the wait. A trigger's wake and a platform event are held
-    instead (``_fire``): each carries an event that must not be lost."""
+    instead (``_fire``): each carries an event that must not be lost. A
+    scheduled tick is spread first as a task's is, so the apps of one cron
+    minute do not wake in one instant; the app is read after the wait."""
     from services.apps import manifest as _mf
-    from services.scheduler import scheduler as _api
+    from services.scheduler import firing, scheduler as _api
+    if task_kinds.spaced(trigger_type):
+        await asyncio.sleep(firing._jitter(0.0, firing._CRON_JITTER_S))
     row = await run_db(task_store.get_app, task.app_id or "")
     if row is None:
         logger.info("App handler task %s: the app is gone — removing", task.id)
@@ -265,7 +275,7 @@ async def fire_scheduled(task, trigger_type: str = "scheduled") -> str:
     d = await enqueue(row, handler, "schedule", {"cron": task.schedule, "task_id": task.id},
                       task_run_id=run_id)
     if d is None or d["status"] != deliveries.PENDING:
-        await asyncio.to_thread(task_store.update_run, run_id, status=run_status.FAILED,
+        await asyncio.to_thread(task_store.end_run, run_id, run_status.FAILED,
                                 error_message=(d or {}).get("last_error") or "not queued",
                                 completed_at=_now_iso())
     return run_id
@@ -338,6 +348,15 @@ def _drain_lock(app_id: str) -> asyncio.Lock:
     return _drain_locks.setdefault(app_id, asyncio.Lock())
 
 
+def _drain_slot() -> asyncio.Semaphore:
+    """The slots of this loop's drains (``MAX_DRAINS``)."""
+    global _drain_slots
+    loop = asyncio.get_running_loop()
+    if _drain_slots is None or _drain_slots[0] is not loop:
+        _drain_slots = (loop, asyncio.Semaphore(MAX_DRAINS))
+    return _drain_slots[1]
+
+
 def draining(app_id: str) -> bool:
     t = _drains.get(app_id)
     return t is not None and not t.done()
@@ -347,17 +366,18 @@ def schedule_drain(app_id: str) -> None:
     """Start the app's drain, or tell the running one to look again before
     it stops (a row enqueued while the drain was taking its last row would
     otherwise wait for the next sweep)."""
-    from services.scheduler import shared as _shared
-    if _shared._shutting_down:
+    # A planned stop holds the app's due rows in their queue; its resume
+    # drains them again (``drain_due``).
+    if platform_drain.holding():
         return
     if draining(app_id):
         _drain_again.add(app_id)
         return
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return
-    _drains[app_id] = loop.create_task(drain(app_id))
+    _drains[app_id] = spawn(drain(app_id), name=f"drain-{app_id[:8]}", owner="app_handlers", at_stop=FINISH)
 
 
 def running_steps(app_id: str | None = None) -> set[str]:
@@ -386,49 +406,52 @@ def _start_step(app_id: str, d: dict) -> None:
             _step_runs.pop(key, None)
             schedule_drain(app_id)
 
-    _step_runs[key] = asyncio.get_running_loop().create_task(_run())
+    _step_runs[key] = spawn(_run(), name=f"step-{key[0][:8]}-{key[1]}", owner="app_handlers", at_stop=FINISH)
 
 
 async def drain(app_id: str) -> int:
     """Fire the app's due rows one after another until none is due; a step
-    row goes to its own task (``_start_step``) and the loop continues."""
+    row goes to its own task (``_start_step``) and the loop continues. Each
+    claim and its fire hold one of the install's ``MAX_DRAINS`` slots, given
+    back before the next row: an app with a steady backlog never keeps
+    another app's rows waiting until it is empty (the slots are taken in
+    the order they were asked for)."""
     from services.apps import manifest as _mf
-    from services.scheduler import shared as _shared
     fired = 0
     async with _drain_lock(app_id):
-        while not _shared._shutting_down:
-            row = await run_db(task_store.get_app, app_id)
-            steps = set(_mf.parse_steps(row)) if row else set()
-            busy = running_steps(app_id)
-            skip = set(busy)
-            if steps and (len(busy) >= MAX_STEPS_PER_APP
-                          or len(running_steps()) >= MAX_STEPS_PLATFORM):
-                skip |= steps
-            d = await run_db(deliveries.claim_next, app_id, exclude_handlers=sorted(skip))
-            if d is None:
-                if app_id in _drain_again:
-                    _drain_again.discard(app_id)
+        while not platform_drain.holding():
+            async with _drain_slot():
+                row = await run_db(task_store.get_app, app_id)
+                steps = set(_mf.parse_steps(row)) if row else set()
+                busy = running_steps(app_id)
+                skip = set(busy)
+                if steps and (len(busy) >= MAX_STEPS_PER_APP
+                              or len(running_steps()) >= MAX_STEPS_PLATFORM):
+                    skip |= steps
+                d = await run_db(deliveries.claim_next, app_id, exclude_handlers=sorted(skip))
+                if d is None:
+                    if app_id in _drain_again:
+                        _drain_again.discard(app_id)
+                        continue
+                    break
+                fired += 1
+                if d["handler"] in steps:
+                    _start_step(app_id, d)
                     continue
-                break
-            fired += 1
-            if d["handler"] in steps:
-                _start_step(app_id, d)
-                continue
-            try:
-                await _fire(d)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.exception("App delivery %s: fire failed", d["id"])
-                await run_db(deliveries.retry, d["id"], error=f"internal error: {e}")
+                try:
+                    await _fire(d)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.exception("App delivery %s: fire failed", d["id"])
+                    await run_db(deliveries.retry, d["id"], error=f"internal error: {e}")
     return fired
 
 
 async def drain_due() -> None:
     """The sweep's call (and the boot's): reclaim passed leases, then start a
     drain for every app with a due row."""
-    from services.scheduler import shared as _shared
-    if _shared._shutting_down:
+    if platform_drain.holding():
         return
     await run_db(deliveries.reclaim_expired)
     for app_id in await run_db(deliveries.due_app_ids):
@@ -489,8 +512,8 @@ def _precheck(row: dict | None, d: dict) -> str:
         return "a Dock app has no handlers"
     if not task_store.app_actions_approved(row):
         return HOLD_UNAPPROVED
-    if task_store.personal_row_dormant(row):
-        return "the owner no longer has access to this agent"
+    if task_store.app_row_dormant(row):
+        return task_store.dormant_reason(row) or "the owner no longer has access to this agent"
     if d["handler"] not in _mf.handler_names(row):
         return "the handler is not in the manifest"
     if d.get("trigger_id"):
@@ -504,9 +527,17 @@ def _precheck(row: dict | None, d: dict) -> str:
     return ""
 
 
-async def _run_update(d: dict, **fields) -> None:
-    if d.get("task_run_id"):
-        await asyncio.to_thread(task_store.update_run, d["task_run_id"], **fields)
+async def _run_update(d: dict, *, status: str, **fields) -> None:
+    """The delivery's run row: ``running`` on a row still live, or its end
+    (``db_tasks.end_run``: one winner, no page and no report, the delivery
+    row is the run's truth)."""
+    run_id = d.get("task_run_id")
+    if not run_id:
+        return
+    if status == run_status.RUNNING:
+        await asyncio.to_thread(task_store.stamp_running, run_id, started_at=fields["started_at"])
+    else:
+        await asyncio.to_thread(task_store.end_run, run_id, status, **fields)
 
 
 async def _dead(d: dict, reason: str) -> None:
@@ -553,7 +584,7 @@ async def _read_capped(upstream: httpx.Response) -> str:
 
 def basis_for(d: dict) -> str:
     """What the app sees the wake as: ``inbound`` for a vendor's event
-    (APPS.md "Inbound hooks" — server-only, the claim is no write
+    (server-only, the claim is no write
     authority), ``platform`` for every other wake."""
     return "inbound" if str(d.get("event") or "").startswith("inbound:") else "platform"
 
@@ -596,8 +627,8 @@ async def _fire(d: dict, *, as_step: bool = False) -> None:
         await _rearm(d, "the handler changed lanes with the manifest", 5)
         return
     if is_step:
-        # A step runs where the agent's sessions run, server or no server
-        # (APPS.md "Steps"); its verdict comes back through the same store.
+        # A step runs where the agent's sessions run, server or no server;
+        # its verdict comes back through the same store.
         from services.apps import app_steps
         await app_steps.fire(d, row)
         return
@@ -662,14 +693,14 @@ def wakes(row: dict, limit: int = 10) -> list[dict]:
             for w in deliveries.recent(row["id"], limit)]
 
 
-# A check's handler wake (CHECKS.md "The handler kind") is a synchronous
+# A check's handler wake is a synchronous
 # POST with no delivery row: the run is registered here for its minute so
 # the handler's platform calls verify like a handler's.
 _inflight_checks: dict[str, dict] = {}
 
 
 def register_inflight_check(run_id: str, app_id: str, handler: str, event: str, *, ttl_s: int) -> None:
-    from storage import db_app_deliveries as deliveries
+    from storage.apps import db_app_deliveries as deliveries
     _inflight_checks[run_id] = {"id": run_id, "app_id": app_id, "handler": handler, "event": event,
                                 "status": deliveries.INFLIGHT, "payload": {},
                                 "expires": time.monotonic() + ttl_s}

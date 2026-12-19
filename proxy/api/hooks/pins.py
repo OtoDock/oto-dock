@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import PurePosixPath
 from typing import Any, cast
 
 import psycopg
@@ -19,13 +20,15 @@ import config
 from api.hooks import artifacts, paths
 from api.sessions.sessions import verify_session_match_async
 from auth import roles
+from auth.path_policy import _parts_under, _path_under
 from core import layout
 from core.session import session_kind
 from core.session.session_state import (
     get_session_security,
 )
 from core.session.visibility import is_task_chat_owner
-from storage import database as task_store, db_apps
+from storage import database as task_store
+from storage.apps import db_apps
 from storage.pg import run_db
 from ws import wire_events as wire
 
@@ -61,14 +64,14 @@ class HookAppSlugRequest(BaseModel):
 
 
 class HookAppOpenRequest(HookAppSlugRequest):
-    # The home agent of an app a share placed in this one (APPS.md "Live
-    # apps"): empty looks among this agent's own rows, then the placed ones.
+    # The home agent of an app a share placed in this one:
+    # empty looks among this agent's own rows, then the placed ones.
     agent: str = ""
 
 
 def placement_identity(ctx, session_id: str) -> tuple[str, str | None]:
-    """``(own role, person_sub)`` for a session's placement reads
-    (SHARING.md "Agents use a placed app"): the role is the row the session
+    """``(own role, person_sub)`` for a session's placement reads:
+    the role is the row the session
     ``session_id`` presents for its person (``session_row_role``) when the
     session carries a person, else the no-user word; ``person_sub`` names the
     person only when the session mounts their scope (``mount_username``), so
@@ -144,8 +147,7 @@ def _resolve_pin_visibility(ctx, requested: str) -> tuple[str, str | None]:
             # Service sessions AND Shared-only human chats (agent mount).
             # The MOUNT is ground truth here — it must win even over a
             # missing/odd agents row, so a shared-only chat can never
-            # default into a per-user dir its mode doesn't have (the
-            # 2026-07-10 live bug class).
+            # default into a per-user dir its mode doesn't have.
             vis = "agent"
         elif not roles.can_edit(ctx.role) and "user" in available:
             # A viewer or a contributor cannot pin for the team (below),
@@ -281,12 +283,12 @@ async def hook_app_pin(req: HookAppPinRequest, authorization: str | None = Heade
     target = scope_root / "apps" / f"{slug}.html"
     # Path derived from the validated slug only, but assert confinement
     # anyway — this write is otherwise un-RBAC-gated.
-    if not target.resolve().is_relative_to(agent_dir.resolve()):
+    if not _path_under(target.resolve(), agent_dir.resolve()):
         raise HTTPException(status_code=400, detail="invalid slug")
     rel = target.relative_to(agent_dir).as_posix()
 
     # A folder at apps/<slug>/ with an app.json is a folder app: pin_app
-    # aliases deploy_app for it (APPS.md "Deploy pipeline"); the html and
+    # aliases deploy_app for it; the html and
     # actions arguments do not apply — app.json is the manifest.
     if not req.html.strip() and scope == "standing":
         folder_manifest = scope_root / "apps" / slug / "app.json"
@@ -305,7 +307,7 @@ async def hook_app_pin(req: HookAppPinRequest, authorization: str | None = Heade
             return out
         # A template-seeded folder app the owner opted out of (purged or
         # unpinned: the row stays hidden, the folder is gone) comes back
-        # from the template's copy (COMMUNITY-AGENTS-REGISTRY.md).
+        # from the template's copy.
         parked = await asyncio.to_thread(task_store.get_app_by_slug, ctx.agent, username, slug)
         if parked is not None and parked.get("template_ref") and parked.get("hidden"):
             from services.community import template_app_seeder
@@ -387,7 +389,7 @@ async def hook_app_pin(req: HookAppPinRequest, authorization: str | None = Heade
     lint: dict = {}
     if req.html.strip():
         # The client rules a folder app's deploy applies, on the page a
-        # single-file app IS (APPS.md "Deploy pipeline"): a raw fetch, a
+        # single-file app IS: a raw fetch, a
         # form, storage or a self-navigation would fail only in the viewer's
         # browser, so the pin is refused with the line and the fix instead.
         # Warnings ride the pin's answer.
@@ -437,13 +439,14 @@ async def hook_app_pin(req: HookAppPinRequest, authorization: str | None = Heade
         if old and old["id"] != row["id"]:
             # The replaced owner's row is gone; its release copies go too.
             await asyncio.to_thread(releases.remove_release_dir, old)
-    # Every pin cuts a release: the copy viewers are served from now on
-    # (APPS.md "Releases and rollback"). An html-less restore deploys
+    # Every pin cuts a release: the copy viewers are served from now on.
+    # An html-less restore deploys
     # the working file as it stands.
     release_n = 0
     if await asyncio.to_thread(target.is_file):
-        from api.apps.apps import cut_and_point
-        row = await cut_and_point(row, target)
+        row, waits = await _release_page(row, target, req.session_id)
+        if waits is not None:
+            return {**waits, **lint}
         release_n = releases.current_number(row)
     # Broadcast on EVERY pin, not just html writes: a revived/registered row
     # must refresh open overlay tab strips (they invalidate the registry on
@@ -491,6 +494,21 @@ async def hook_app_pin(req: HookAppPinRequest, authorization: str | None = Heade
     return out
 
 
+async def _release_page(row: dict, target, session_id: str) -> tuple[dict, dict | None]:
+    """A single-file pin's release: cut and live at once, a page that waits
+    giving way to it, or from a session built below its person's role
+    waiting for a person as a deploy's release does (``release_hold``), with
+    the deploy's answer. Returns the row and that answer, None when live."""
+    from api.apps.apps import cut_and_point
+    from services.apps import release_hold, releases
+    if release_hold.waits_for_a_person(session_id):
+        try:
+            return row, await release_hold.park_page(row, target)
+        except releases.ReleaseInvalid as e:
+            raise HTTPException(status_code=400, detail=f"{e.reason}: pin it again with html") from e
+    return await cut_and_point(await release_hold.drop_waiting_page(row), target), None
+
+
 @router.post("/v1/hooks/apps/unpin")
 async def hook_app_unpin(req: HookAppSlugRequest, authorization: str | None = Header(None)):
     """Retire a pinned app: the HARD delete (registration, manifest and
@@ -504,12 +522,12 @@ async def hook_app_unpin(req: HookAppSlugRequest, authorization: str | None = He
     found_vis, row = await _find_app_row(ctx, req.slug, req.visibility)
     if found_vis == "agent":
         _require_shared_pin_authority(ctx, "")
-    # A folder app's server stops with its row (APPS.md "Lifecycle").
+    # A folder app's server stops with its row.
     from services.apps import app_lifecycle, app_supervisor, releases
     await app_supervisor.stop(row["id"])
     await app_lifecycle.forget_rows([row])
-    # A template-seeded row stays behind hidden as the owner's opt-out
-    # (COMMUNITY-AGENTS-REGISTRY.md): no seed recreates it; pin_app(slug)
+    # A template-seeded row stays behind hidden as the owner's opt-out:
+    # no seed recreates it; pin_app(slug)
     # brings it back.
     if row.get("template_ref"):
         await asyncio.to_thread(task_store.set_template_state, row["id"], "opted_out", hidden=True)
@@ -531,8 +549,8 @@ async def hook_app_unpin(req: HookAppSlugRequest, authorization: str | None = He
 
 @router.post("/v1/hooks/apps/rollback")
 async def hook_app_rollback(req: HookAppSlugRequest, authorization: str | None = Header(None)):
-    """Point the app back at its previous release (APPS.md "Releases
-    and rollback"); the working file is untouched."""
+    """Point the app back at its previous release;
+    the working file is untouched."""
     await verify_session_match_async(authorization, req.session_id)
     ctx = get_session_security(req.session_id)
     if ctx is None:
@@ -540,7 +558,13 @@ async def hook_app_rollback(req: HookAppSlugRequest, authorization: str | None =
     found_vis, row = await _find_app_row(ctx, req.slug, req.visibility)
     if found_vis == "agent":
         _require_shared_pin_authority(ctx, "")
+    from services.apps import release_hold
+    if release_hold.waits_for_a_person(req.session_id):
+        raise HTTPException(status_code=409, detail=release_hold.ROLLBACK_WAITS.format(
+            slug=row.get("slug") or req.slug, app_id=row["id"]))
     from api.apps.apps import rollback_app_row
+    # The agent never takes a roll back that brings an app's secrets to
+    # another program: the person uses the app's menu (``rollback_folder``).
     out = await rollback_app_row(row, by_person=False)
     logger.info("Hook app rollback: session=%s, slug=%s, "
                 "release=%s", req.session_id[:8], req.slug, out['release'])
@@ -583,7 +607,7 @@ async def _find_app_row(ctx, slug: str, visibility: str) -> tuple[str, dict]:
     return next(iter(rows.items()))
 
 
-# ── Live apps: push, state, open (APPS.md "Live apps") ────────────────
+# ── Live apps: push, state, open ────────────────
 # Push and state write into a page the agent authored, so they carry the pin
 # authority and no approval; open moves a viewer's screen, so it needs a human
 # on the session, that human's own access to the row, their setting and a
@@ -653,7 +677,7 @@ async def write_state_row(row: dict, patch, *, replace: bool, updated_by: str) -
     """The state write itself, after the caller's authority was judged
     (the hook above, the REST twin in ``api/apps/app_proxy.py``)."""
     if not isinstance(patch, dict):
-        raise HTTPException(status_code=400, detail="patch (or doc) must be a JSON object")
+        raise HTTPException(status_code=400, detail="The state to save must be a JSON object.")
     from api.apps.app_actions import _check_fire_rate
     _check_fire_rate(row["id"], "\x00state", "", interval=0.5)
     try:
@@ -674,7 +698,7 @@ async def write_state_row(row: dict, patch, *, replace: bool, updated_by: str) -
 async def hook_app_open(req: HookAppOpenRequest, authorization: str | None = Header(None)):
     """Put the app on the screen of the human in this conversation: the
     sender of the chat's last turn when known, else the session user. The
-    app is this agent's own, or one a share placed here (SHARING.md): by
+    app is this agent's own, or one a share placed here: by
     slug, with ``agent`` naming the home agent when a native app shares
     the slug; the hide read for a placed app is that human's hide HERE."""
     await verify_session_match_async(authorization, req.session_id)
@@ -698,12 +722,14 @@ async def hook_app_open(req: HookAppOpenRequest, authorization: str | None = Hea
                 raise
     session_sub = await run_db(task_store.get_user_sub_by_username, ctx.username) or ""
 
-    def _placed_for(sub: str) -> dict | None:
+    def _placed_for(sub: str | None) -> dict | None:
         # The placements of one person (their own person placements
         # included); a shared row before a personal one of the same slug;
         # the slug placed from two home agents needs ``agent`` to pick one.
+        # The hide read is the session's person's, as the list hook reads
+        # it, also where a Shared-only chat sees no person placement.
         from storage.sharing import share_store
-        rows = [r for r in share_store.placements_for_agent(ctx.agent, sub)
+        rows = [r for r in share_store.placements_for_agent(ctx.agent, sub, hide_sub=session_sub)
                 if r.get("slug") == slug and (not home or r.get("agent") == home)]
         homes = sorted({r.get("agent") or "" for r in rows})
         if len(homes) > 1:
@@ -714,7 +740,10 @@ async def hook_app_open(req: HookAppOpenRequest, authorization: str | None = Hea
         rows.sort(key=lambda r: bool(r.get("username")))
         return rows[0] if rows else None
 
-    placed = await run_db(_placed_for, session_sub) if home != ctx.agent else None
+    # The placements read as the other doors read them: a Shared-only chat
+    # and an agent-scope task see no person placement (``placement_identity``).
+    person = (await asyncio.to_thread(placement_identity, ctx, req.session_id))[1]
+    placed = await run_db(_placed_for, person) if home != ctx.agent else None
     if own is not None and placed is not None:
         raise HTTPException(
             status_code=400,
@@ -827,8 +856,8 @@ async def hook_app_list(req: HookAppSlugRequest, authorization: str | None = Hea
     soft-unpinned rows flagged ``unpinned`` — pin_app(slug) restores one
     with its manifest and approval intact. Chat/project-scoped Dock pins are
     appended after the standing list with their ``pin_scope``. The apps a
-    share placed in this agent ride a separate ``placed`` list (SHARING.md
-    "Agents use a placed app"): another agent's rows, named by their home
+    share placed in this agent ride a separate ``placed`` list:
+    another agent's rows, named by their home
     agent and slug with their id, the role this session acts at on them and
     their exported methods; never in the pinned order of ``apps``."""
     from services.apps import manifest as _mf, releases as _releases
@@ -844,7 +873,7 @@ async def hook_app_list(req: HookAppSlugRequest, authorization: str | None = Hea
     rows += await asyncio.to_thread(
         task_store.list_scoped_apps, ctx.agent, username,
     )
-    # APPS.md "Secrets": why a release waits when a required secret has
+    # Secrets: why a release waits when a required secret has
     # no value (a names-only read; only rows that declare secrets).
     waiting: dict[str, str] = {}
     for r in rows:
@@ -924,9 +953,9 @@ def _waiting_reason(row: dict) -> str:
 
 class HookFilePinRequest(BaseModel):
     session_id: str
-    path: str = ""        # workspace-relative ("projects/x/plan.md"); an
-    #                       agent-root path (workspace/…, users/…, knowledge/…)
-    #                       is accepted too. Empty on unpin = the whole scope.
+    path: paths.PathText = ""  # workspace-relative ("projects/x/plan.md"); an
+    #                           agent-root path (workspace/…, users/…, knowledge/…)
+    #                           is accepted too. Empty on unpin = the whole scope.
     title: str = ""       # empty → the filename
     # "chat" (default) | "project" — which Dock the file rides. Scope ids are
     # SESSION-DERIVED only (the session's chat / its project), never
@@ -980,11 +1009,13 @@ def _file_pin_candidates(ctx, path: str) -> list[str]:
     for base in (scope_root, agent_dir):
         if base is agent_dir and layout.head_of(p) not in layout.FILE_HEADS:
             continue
-        resolved = (base / p).resolve()
-        if not resolved.is_relative_to(agent_dir.resolve()):
+        parts = _parts_under((base / p).resolve(), agent_dir.resolve())
+        if parts is None:
             raise HTTPException(status_code=403,
                                 detail="path traversal not allowed")
-        rel = resolved.relative_to(agent_dir.resolve()).as_posix()
+        if not parts:
+            continue  # the agent's own folder is no file to pin or unpin
+        rel = "/".join(parts)
         _check_oauth_protected(rel)
         if rel not in candidates:
             candidates.append(rel)
@@ -1002,7 +1033,7 @@ async def hook_file_pin(req: HookFilePinRequest,
     existence, text extension). Re-pinning the same path updates the title.
     Remote sessions pin the platform MIRROR path — content refreshes when
     the satellite syncs (end of turn)."""
-    from api.agents.files import TEXT_EXTENSIONS
+    from api.agents.file_io import TEXT_EXTENSIONS, text_type
 
     await verify_session_match_async(authorization, req.session_id)
     ctx = get_session_security(req.session_id)
@@ -1016,7 +1047,7 @@ async def hook_file_pin(req: HookFilePinRequest,
 
     agent_dir = config.get_agent_dir(ctx.agent)
     rel = ""
-    for cand in _file_pin_candidates(ctx, req.path):
+    for cand in await asyncio.to_thread(_file_pin_candidates, ctx, req.path):
         if await asyncio.to_thread((agent_dir / cand).is_file):
             rel = cand
             break
@@ -1026,14 +1057,16 @@ async def hook_file_pin(req: HookFilePinRequest,
             detail=f"no file at '{req.path}' in your workspace — pin an "
                    "existing file (the Dock renders it, it can't create it)",
         )
-    ext = "." + rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
-    if ext not in TEXT_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"'{ext or rel}' is not a renderable text type — file pins "
-                   "render markdown/text only "
-                   f"({', '.join(sorted(TEXT_EXTENSIONS))})",
-        )
+    if not text_type(rel):
+        leaf = PurePosixPath(rel)
+        typed = leaf.suffix.lower() not in ("", ".example") or PurePosixPath(leaf.stem).suffix
+        # A name with no type (``.env``) is told so alone: the list of
+        # endings would name its own ending as one a pin shows.
+        detail = (f"Only a text file can be pinned, and '{leaf.name}' is not one. A pin shows a file "
+                  f"ending in {', '.join(sorted(TEXT_EXTENSIONS))}, or a copy of one named like "
+                  "config.env.example." if typed
+                  else f"'{leaf.name}' has no file type, so it cannot be pinned.")
+        raise HTTPException(status_code=400, detail=detail)
 
     pins = await asyncio.to_thread(
         task_store.list_file_pins,
@@ -1089,7 +1122,7 @@ async def hook_file_unpin(req: HookFilePinRequest,
     rels: list[str] = []
     if req.path.strip():
         # Lexical resolution — the pinned file may be gone from disk.
-        rels = _file_pin_candidates(ctx, req.path)
+        rels = await asyncio.to_thread(_file_pin_candidates, ctx, req.path)
         for rel in rels:
             removed += await asyncio.to_thread(
                 task_store.delete_file_pins,

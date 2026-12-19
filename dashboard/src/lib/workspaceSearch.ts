@@ -6,6 +6,7 @@
 // Purely client-side over the already-loaded section subtree; no backend.
 
 import type { FileNode } from '../api/agents'
+import { fold } from './searchFold'
 
 export const SEARCH_RESULT_CAP = 200
 
@@ -21,11 +22,12 @@ export interface SearchResult {
   truncated: boolean
 }
 
-/** Case-insensitive substring filter over the whole section subtree. */
+/** Substring filter over the whole section subtree, with no accent and any
+ *  case (`fold`). */
 export function searchSection(
   roots: FileNode[], sectionPrefix: string, query: string,
 ): SearchResult {
-  const q = query.trim().toLowerCase()
+  const q = fold(query.trim())
   const matches: SearchMatch[] = []
   let truncated = false
   if (!q) return { matches, truncated }
@@ -34,7 +36,7 @@ export function searchSection(
   const walk = (nodes: FileNode[]) => {
     for (const n of nodes) {
       if (truncated) return
-      if (n.name.toLowerCase().includes(q)) {
+      if (fold(n.name).includes(q)) {
         if (matches.length >= SEARCH_RESULT_CAP) {
           truncated = true
           return
@@ -62,12 +64,12 @@ export function searchSection(
  * auto-expands all returned folders.
  */
 export function pruneTree(roots: FileNode[], query: string): FileNode[] {
-  const q = query.trim().toLowerCase()
+  const q = fold(query.trim())
   if (!q) return roots
   const prune = (nodes: FileNode[]): FileNode[] => {
     const out: FileNode[] = []
     for (const n of nodes) {
-      const selfMatch = n.name.toLowerCase().includes(q)
+      const selfMatch = fold(n.name).includes(q)
       if (n.type === 'dir') {
         const kept = prune(n.children ?? [])
         if (selfMatch || kept.length) {

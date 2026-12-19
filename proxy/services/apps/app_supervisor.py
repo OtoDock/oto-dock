@@ -1,4 +1,4 @@
-"""One process per app server (APPS.md "The supervisor").
+"""One process per app server.
 
 The registry lives in this process only: port, pid, launch token, activity,
 open bridged sockets and backoff per ``(row id, instance)``, where the
@@ -17,7 +17,8 @@ minutes without a request or an open bridged socket; a crash restarts with
 backoff (1 s doubling to 60 s) on the next request, the routes answering
 503 meanwhile; a crash into backoff notifies the owner or every editor once
 per episode; the idle sweep also stops any entry whose row is gone or
-is a personal app whose owner lost the agent.
+is a personal app whose owner lost the agent, and a live one whose row is
+hidden or whose approval is no longer the one it started under.
 """
 
 from __future__ import annotations
@@ -30,9 +31,10 @@ import os
 import socket
 import stat
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import httpx
 
@@ -40,8 +42,11 @@ from auth import roles
 from core import agent_folder, background
 from services.apps import app_compute, app_sandbox, app_tokens, releases
 from services.infra import safe_fs
-from services.scripts.runner import scrub
+from services.scripts.runner import ScrubForms, scrub, scrub_forms
 from storage import database as task_store
+
+if TYPE_CHECKING:
+    from services.apps.app_json import CopyDeclaration
 
 logger = logging.getLogger("otodock.apps")
 
@@ -54,15 +59,19 @@ HEALTHY_RESET_S = 10 * 60
 DRAIN_S = 5.0
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_TAIL_LINES = 200
+# The lines one instance writes to the app's log in a second; the rest are
+# counted and named in one line, so a chatty server never floods the file.
+# The in-memory tail keeps every line: a crash's last lines live there.
+LOG_LINES_PER_S = 200
 # The pipe reader's line limit (asyncio's default is 64 KB).
 PIPE_LINE_LIMIT = 1024 * 1024
 # Marks in the last log lines that classify an exit as the bucket being
 # full rather than a bug.
 QUOTA_MARKS = ("EDQUOT", "Disk quota exceeded", "SQLITE_FULL", "database or disk is full")
 
-# The server state vocabulary, named once (core-seams phase 8; the dashboard
-# mirror is ``lib/status/appServer.ts``). ``Instance.state`` takes the first
-# six; ``AppUnavailable.state`` adds the two holds. The state rides
+# The server state vocabulary, named once (the dashboard mirror is
+# ``lib/status/appServer.ts``). ``Instance.state`` takes the first six;
+# ``AppUnavailable.state`` adds the two holds. The state rides
 # ``X-OtoDock-Server`` on a 503, the app shape's ``server``, the logs and
 # deploy-status routes, and the runtime shim posts it into the iframe as
 # ``server_status.state`` — with its own ``failed`` (``SHIM_FAILED``) for a
@@ -124,15 +133,25 @@ class Instance:
     next_start_at: float = 0.0
     last_error: str = ""
     notified: bool = False
+    # False for a picture drawn as a person (``app_render``, decision 56):
+    # its output is read and dropped, no line in the app's log, no tail.
+    log: bool = True
     stop_requested: bool = False
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     _pump: asyncio.Task | None = None
     _watch: asyncio.Task | None = None
     _tail: list[str] = field(default_factory=list)
-    # APPS.md "Secrets": the values the child was handed (its `env`
+    # Secrets: the values the child was handed (its `env`
     # secrets and the launch token), replaced by "[redacted]" in every
     # line the pump sees, so nothing the server prints keeps one.
-    scrub: list[str] = field(default_factory=list)
+    scrub: ScrubForms = field(default_factory=ScrubForms)
+    # The secrets this instance's release declares in its own copy: the only
+    # ones it is given, at its start and on its egress calls.
+    secret_names: frozenset[str] = frozenset()
+    # A live instance's own copy's declaration (``app_json.copy_declaration``):
+    # how each secret is used, its hosts and its hooks, never the app's row.
+    # None for a preview, a check, or a copy that cannot be read.
+    declaration: CopyDeclaration | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -174,16 +193,17 @@ def instances() -> list[Instance]:
     return list(_instances.values())
 
 
-def _allow_hosts(row: dict) -> list[str]:
-    """The approved egress hosts of the row resolved to addresses; an
-    unresolvable name is skipped (logged), never a wildcard. Public
-    addresses only: a carve is a /32 that outranks the private-range
-    blackholes, so a name its author points at a LAN or container address
-    would open that address to the server."""
+def _allow_hosts(row: dict, hosts: Sequence[str] | None = None) -> list[str]:
+    """The egress hosts resolved to addresses: ``hosts`` (a live release's
+    own copy's), else the row's approved ones; an unresolvable name is
+    skipped (logged), never a wildcard. Public addresses only: a carve is a
+    /32 that outranks the private-range blackholes, so a name its author
+    points at a LAN or container address would open that address to the
+    server."""
     from services.apps import manifest as _mf
     from services.infra.outbound_url import ip_blocked
     out: list[str] = []
-    for host in _mf.parse_egress(row):
+    for host in (_mf.parse_egress(row) if hosts is None else hosts):
         try:
             infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
         except OSError:
@@ -223,7 +243,7 @@ def _clear_odd_name(root: Path, rel: str) -> None:
 
 async def append_log(row: dict, line: str) -> None:
     """One line into the app's log (``app.log``, rotated at 5 MB): the
-    server's pump and a step's trailer (APPS.md "Steps") share it. Written
+    server's pump and a step's trailer share it. Written
     beneath the agent's real folder with no link followed and never waiting
     on a pipe. A log that cannot be written loses the line, with one WARNING
     per app, and the pump goes on."""
@@ -255,9 +275,9 @@ async def append_log(row: dict, line: str) -> None:
 
 # What the network launcher prints on every start when the host has no
 # IPv6 route, a loopback stub resolver and no syslog — four lines of pasta
-# that mean nothing to an app's author and buried every real line of
-# app_logs on the internal install. Dropped from the log and the tail; a
-# line that is not exactly one of these is kept.
+# that mean nothing to an app's author and bury every real line of
+# app_logs. Dropped from the log and the tail; a line that is not exactly
+# one of these is kept.
 _LAUNCHER_NOISE = (
     "Failed to send ", " bytes to syslog",
     "No external routable interface for IPv6",
@@ -282,6 +302,13 @@ async def _pump(inst: Instance) -> None:
     if proc is None or proc.stdout is None:
         return
     stamp = f"[{inst.name}]"
+    second, kept, dropped = time.monotonic(), 0, 0
+
+    async def _say_dropped() -> None:
+        if dropped:
+            await _write_log(inst, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {stamp} [platform] "
+                                   f"{dropped:,} lines dropped: the server wrote more than "
+                                   f"{LOG_LINES_PER_S} lines a second.\n")
     try:
         while True:
             try:
@@ -292,7 +319,10 @@ async def _pump(inst: Instance) -> None:
                 # blocks on its next write for good.
                 raw = f"[a line longer than {PIPE_LINE_LIMIT} bytes was not kept]\n".encode()
             if not raw:
+                await _say_dropped()
                 return
+            if not inst.log:
+                continue
             text = raw.decode("utf-8", "replace")
             if is_launcher_noise(text):
                 continue
@@ -300,6 +330,14 @@ async def _pump(inst: Instance) -> None:
                 text = scrub(text, inst.scrub)
             inst._tail.append(text.rstrip("\n"))
             del inst._tail[:-LOG_TAIL_LINES]
+            now = time.monotonic()
+            if now - second >= 1.0:
+                await _say_dropped()
+                second, kept, dropped = now, 0, 0
+            if kept >= LOG_LINES_PER_S:
+                dropped += 1
+                continue
+            kept += 1
             await _write_log(inst, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {stamp} {text}")
     except asyncio.CancelledError:
         raise
@@ -352,8 +390,8 @@ async def _notify_crash(inst: Instance) -> None:
         targets = [u["sub"] for u in db_users.get_agent_users(row["agent"])
                    if roles.can_edit(u.get("agent_role"))]
     title = f"{row.get('title') or row.get('slug')} stopped"
-    body = (f"The app's server {inst.last_error}. It restarts when someone opens it; "
-            "the menu's Logs entry shows why.")
+    body = (f"The app's server {inst.last_error}. It restarts when someone opens it, "
+            "and Logs in the app's menu shows why.")
     for sub in [t for t in targets if t]:
         await fire_notification(
             title, body, severity="warning", scope="user", target=sub,
@@ -390,9 +428,13 @@ async def _launch(inst: Instance, *, preview: bool, allow_hosts: list[str] | Non
     approved egress (the render of an unapproved manifest runs with none);
     ``secrets`` are the app's ``env`` secrets, merged for the live instance
     only: a preview or a check runs code nobody approved and never receives
-    a value (APPS.md "Secrets")."""
+    a value."""
     row = inst.row
-    allow = allow_hosts if allow_hosts is not None else await asyncio.to_thread(_allow_hosts, row)
+    # A live release reaches the hosts its own copy declares, and none when
+    # that copy cannot be read: never the row's, which may be another
+    # release's manifest.
+    own = (tuple(inst.declaration.egress) if inst.declaration else ()) if inst.name == LIVE else None
+    allow = allow_hosts if allow_hosts is not None else await asyncio.to_thread(_allow_hosts, row, own)
     if inst.name != LIVE:
         secrets = None
     machine = app_compute.place()
@@ -411,8 +453,31 @@ async def _kill(proc: app_compute.RemoteProcess) -> None:
     await proc.end(DRAIN_S)
 
 
+def _say_fewer_names(row: dict, release_dir: Path, declaration) -> None:
+    """The log's line when a live start gives its release fewer secrets than
+    the app's row declares: the names, never a value. A copy whose
+    ``app.json`` cannot be read gets no secret and no host, and its status
+    says the release is damaged (``app_deploy.status``)."""
+    from services.apps import app_secrets
+    row_names = {s["name"] for s in app_secrets.declared(row)}
+    given = {s["name"] for s in declaration.secrets} if declaration else set()
+    left = sorted(row_names - given)
+    if declaration is None:
+        logger.warning("App %s: release %s: its app.json cannot be read, so it starts with no secret "
+                       "and reaches no host",
+                       row.get("slug"), release_dir.name)
+        return
+    if declaration.dropped:
+        logger.warning("App %s: release %s: today's rules refuse %s in its app.json, so it starts without them",
+                       row.get("slug"), release_dir.name, ", ".join(declaration.dropped))
+    if left:
+        logger.warning("App %s: release %s declares fewer secrets than the app, so it starts without %s",
+                       row.get("slug"), release_dir.name, ", ".join(left))
+
+
 async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
-                data_dir: Path | None = None, allow_hosts: list[str] | None = None) -> Instance:
+                data_dir: Path | None = None, allow_hosts: list[str] | None = None,
+                log: bool = True) -> Instance:
     """Start (or return the running) instance of ``row``. Raises
     ``AppStartError`` when it cannot come up; the previous instance of the
     same key, if any, is replaced only after the new one is healthy when
@@ -427,21 +492,31 @@ async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
             return existing
         if name != CHECK and not task_store.app_actions_approved(row):
             raise AppUnavailable("the app is waiting for approval", 30, state=UNAPPROVED)
-        # A personal app whose owner lost the agent never starts, whichever
-        # route asked (APPS.md "Lifecycle").
-        if name != CHECK and await asyncio.to_thread(task_store.personal_row_dormant, row):
-            raise app_sandbox.AppStartError("the owner no longer has access to this agent")
-        # APPS.md "Secrets": a required secret without a value keeps the
+        # A dormant app (a personal app whose owner lost the agent, an app
+        # paused with its agent) never starts, whichever route asked.
+        if name != CHECK and await asyncio.to_thread(task_store.app_row_dormant, row):
+            raise app_sandbox.AppStartError(await asyncio.to_thread(task_store.dormant_reason, row)
+                                            or "the owner no longer has access to this agent")
+        # Secrets: a required secret without a value keeps the
         # live server down the way a waiting approval does; a preview or a
-        # check runs without any value and so waits for none.
+        # check runs without any value and so waits for none. A live release
+        # runs by its own copy's declaration, read once here: which secrets
+        # it needs, how each is used, its hosts and its hooks. The row may
+        # carry a waiting release's manifest (an approved one stays there).
         secrets: dict[str, str] = {}
+        declaration = None
         if name == LIVE:
             from services.apps import app_secrets
-            missing = await asyncio.to_thread(app_secrets.missing_required, row)
+            from services.apps.app_json import copy_declaration
+            copy = release_dir if release_dir is not None else await asyncio.to_thread(
+                releases.live_release_dir, row)
+            declaration = await asyncio.to_thread(copy_declaration, copy) if copy is not None else None
+            declared = declaration.secrets if declaration else ()
+            missing = await asyncio.to_thread(app_secrets.missing_required, row, declared)
             if missing:
                 raise AppUnavailable("waiting for a secret to be set: " + ", ".join(missing),
                                      30, state=SECRETS)
-            secrets = await asyncio.to_thread(app_secrets.env_values, row)
+            secrets = await asyncio.to_thread(app_secrets.env_values, row, declared)
         # Before the launch's try, where a raise would be booked as a crash.
         if name == LIVE and release_dir is None and app_compute.awaited():
             raise AppUnavailable("the app is starting again", 2, state=STARTING)
@@ -460,17 +535,22 @@ async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
                 release_dir = releases.live_release_dir(row)
             if release_dir is None:
                 raise app_sandbox.AppStartError("the app has no release to run")
-        # A preview of code that brings a server the live release has not
-        # reaches no outside host before a person approves that server
-        # (``releases.adds_server``), at this start and at every restart.
+        # A preview of code that waits for a person for its server (a new
+        # one, or a changed one of an app that holds secrets) reaches no
+        # outside host before then (``releases.held_for_a_person``), at this
+        # start and at every restart.
         if name == PREVIEW and allow_hosts is None and await asyncio.to_thread(
-                releases.adds_server, row, release_dir):
+                releases.held_for_a_person, row, release_dir):
             allow_hosts = []
         if data_dir is None:
             data_dir = (release_dir / "data") if name == PREVIEW else releases.app_data_dir(row)
         entry = app_sandbox.server_entry(release_dir)
         inst = Instance(row_id=row["id"], name=name, row=row, release_dir=release_dir,
-                        data_dir=data_dir, entry=entry)
+                        data_dir=data_dir, entry=entry, log=log)
+        if name == LIVE:
+            inst.declaration = declaration
+            inst.secret_names = frozenset(s["name"] for s in declaration.secrets) if declaration else frozenset()
+            _say_fewer_names(row, release_dir, declaration)
         if existing is not None:
             inst.backoff_s = existing.backoff_s
             inst.notified = existing.notified
@@ -493,7 +573,7 @@ async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
                                      app_tokens.LAUNCH_TTL_S)
         inst.state = STARTING
         inst.started_at = time.monotonic()
-        inst.scrub = [v for v in [inst.token, *secrets.values()] if isinstance(v, str) and len(v) >= 8]
+        inst.scrub = scrub_forms([inst.token, *secrets.values()])
         try:
             await _launch(inst, preview=(name == PREVIEW), allow_hosts=allow_hosts,
                           secrets=secrets or None)
@@ -506,7 +586,7 @@ async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
             # The caller gave up (a check's budget, a request that went
             # away): nothing may keep running unregistered, holding a port.
             if inst.proc is not None:
-                background.spawn(inst.proc.end(DRAIN_S), name="app-server-stop", owner="apps")
+                background.spawn(inst.proc.end(DRAIN_S), name="app-server-stop", owner="apps", at_stop=background.FINISH)
             if inst._pump is not None:
                 inst._pump.cancel()
             inst.state = STOPPED
@@ -528,7 +608,7 @@ async def start(row: dict, name: str = LIVE, *, release_dir: Path | None = None,
         inst.healthy_since = time.monotonic()
         inst.backoff_s = BACKOFF_MIN_S
         inst.touch()
-        inst._watch = asyncio.create_task(_watch(inst))
+        inst._watch = background.spawn(_watch(inst), name="watch", owner="app-watch", at_stop=background.CANCEL)
         old = _instances.get(key)
         _instances[key] = inst
         if old is not None and old is not inst and old.proc is not None:
@@ -671,7 +751,9 @@ def read_log_tail(row: dict, lines: int = LOG_TAIL_LINES) -> str:
 async def smoke(row: dict, tree_dir: Path) -> dict:
     """``check_app``'s smoke: start the working tree's server on a scratch
     port with a scratch data directory, wait for health, stop. Never touches
-    the live database."""
+    the live database. It waits for the app's deploy lock, as a render
+    does: a start under the same key replaces the check instance a render
+    (a picture as a person among them) draws on."""
     entry = app_sandbox.server_entry(tree_dir)
     if not entry:
         return {"ok": True, "server": "none"}
@@ -682,22 +764,23 @@ async def smoke(row: dict, tree_dir: Path) -> dict:
         # (the rendered check's rule); a smoke of an unapproved manifest
         # runs with none.
         allow: list[str] | None = None if task_store.app_actions_approved(row) else []
-        try:
-            inst = await start(row, CHECK, release_dir=tree_dir, data_dir=scratch,
-                               allow_hosts=allow)
-        except (app_sandbox.AppStartError, AppUnavailable) as e:
-            failed = _instances.pop(key, None)
-            tail = "\n".join(failed._tail[-20:]) if failed else ""
-            return {"ok": False, "server": "failed", "reason": str(e), "log": tail}
-        tail = "\n".join(inst._tail[-20:])
-        await stop(row["id"], CHECK)
+        async with releases._deploy_lock(row["id"]):
+            try:
+                inst = await start(row, CHECK, release_dir=tree_dir, data_dir=scratch,
+                                   allow_hosts=allow)
+            except (app_sandbox.AppStartError, AppUnavailable) as e:
+                failed = _instances.pop(key, None)
+                tail = "\n".join(failed._tail[-20:]) if failed else ""
+                return {"ok": False, "server": "failed", "reason": str(e), "log": tail}
+            tail = "\n".join(inst._tail[-20:])
+            await stop(row["id"], CHECK)
         return {"ok": True, "server": "up", "log": tail}
     finally:
         await asyncio.to_thread(releases.remove_tree, scratch)
 
 
 async def sweep_once() -> None:
-    # Due handler deliveries wake their apps first (APPS.md "Handlers"); a
+    # Due handler deliveries wake their apps first; a
     # draining app is never idle-stopped under its drain.
     from services.apps import app_handlers
     try:
@@ -709,8 +792,9 @@ async def sweep_once() -> None:
         row, dormant = await asyncio.to_thread(_row_and_dormancy, inst.row_id)
         # A dormant personal app's server stops here too: the offboarding
         # event is sent once, and a request in flight at the removal could
-        # have started it again just after.
-        if row is None or dormant or (row.get("hidden") and inst.name == LIVE):
+        # have started it again just after. So does a live server whose
+        # approval left the row after a request read the row it started.
+        if row is None or dormant or (inst.name == LIVE and (row.get("hidden") or _approval_left(inst, row))):
             await stop(inst.row_id)
             continue
         if inst.state == UP and inst.ws_count == 0 and now - inst.last_activity > IDLE_STOP_S \
@@ -725,9 +809,17 @@ async def sweep_once() -> None:
             _instances.pop(inst.key, None)
 
 
+def _approval_left(inst: Instance, row: dict) -> bool:
+    """Whether the approval a live instance started under is no longer the
+    row's: voided, or another manifest's since. A release that waits
+    with a changed manifest leaves the approval in place, and the live
+    server with it."""
+    return (row.get("actions_approved_sig") or "") != (inst.row.get("actions_approved_sig") or "")
+
+
 def _row_and_dormancy(row_id: str) -> tuple[dict | None, bool]:
     row = task_store.get_app(row_id)
-    return row, bool(row) and task_store.personal_row_dormant(cast("dict", row))
+    return row, bool(row) and task_store.app_row_dormant(cast("dict", row))
 
 
 async def sweep_loop() -> None:

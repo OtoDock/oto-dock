@@ -4,11 +4,10 @@ decides not to spawn, and never asks an engine for a foreign model.
 `_handle_pre_warmup` builds the agent config FIRST (that is where the
 subscription seat is acquired) and only then learns that the target is a
 remote satellite or that the agent is interactive — both skip the spawn.
-Returning without releasing leaked one seat per chat opened on such an
-agent (T1 log 2026-09-10: two ``Pool: acquired`` lines per remote
-interactive chat, counter 2 → 3, one seat never released — public issue
-#3's "stale active_sessions"). Driven by direct method calls on a stub
-controller; the WS-level flow is pinned by tests/session/test_ws_dashboard_*.
+Returning without releasing leaked one seat per chat opened on such an agent (two
+``Pool: acquired`` lines per remote interactive chat, one seat never released: the
+"stale active_sessions" of public issue #3). Driven by direct method calls on a
+stub controller; the WS-level flow is pinned by tests/session/test_ws_dashboard_*.
 The detached pre-warm and the model-foreign check live in ws/dashboard_prewarm.py.
 """
 
@@ -17,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core import background
 from tests._pool_store import pool_store
 
 
@@ -148,7 +148,8 @@ async def test_detached_prewarm_skips_return_the_seat(monkeypatch):
     # The detached spawn's own globals live on ws.dashboard_prewarm.
     monkeypatch.setattr(dp, "run_db", _run_db)
     monkeypatch.setattr(dp, "acting_role_of", lambda *a, **k: "manager")
-    monkeypatch.setattr(dp, "resolve_execution_path", lambda agent, p: "codex-cli")
+    from services.engines.engine_resolution import Work
+    monkeypatch.setattr(dp.engine_resolution, "engine_of_work", lambda agent, person: Work("codex-cli", "", True))
     monkeypatch.setattr(dp.config, "get_model_layers", lambda m: [])
     from core import concurrency
     monkeypatch.setattr(concurrency, "prewarm_allowed", lambda *a, **kw: True)
@@ -200,7 +201,7 @@ async def test_cancelled_prewarm_returns_the_seat_and_the_slot(monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.gather(*dp._ROLLBACK_TASKS)
+        await asyncio.gather(*background.running(dp.ROLLBACK_OWNER))
         store.decrement_active_sessions.assert_called_once_with("sub-S")
     assert len(released) == 1
     assert closed == []  # never bound: the seat, not the session, is what goes back
@@ -234,7 +235,7 @@ async def test_prewarm_cancelled_inside_the_build_still_returns_the_seat(monkeyp
             await task
         store.decrement_active_sessions.assert_not_called()  # the build is still running
         finish.set()
-        await asyncio.gather(*dp._ROLLBACK_TASKS)
+        await asyncio.gather(*background.running(dp.ROLLBACK_OWNER))
         store.decrement_active_sessions.assert_called_once_with("sub-S")
 
 
@@ -297,7 +298,8 @@ async def test_detached_prewarm_asks_the_ledger_before_building(monkeypatch):
         return fn(*a, **k)
     monkeypatch.setattr(dp, "run_db", _run_db)
     monkeypatch.setattr(dp, "acting_role_of", lambda *a, **k: "manager")
-    monkeypatch.setattr(dp, "resolve_execution_path", lambda agent, req: "codex-cli")
+    from services.engines.engine_resolution import Work
+    monkeypatch.setattr(dp.engine_resolution, "engine_of_work", lambda agent, person: Work("codex-cli", "", True))
     monkeypatch.setattr(dp, "_model_foreign_to_engine", lambda m, p: False)
     monkeypatch.setattr(concurrency, "prewarm_allowed", lambda *a, **kw: False)
     sid = await dp.spawn_detached_prewarm(
@@ -447,19 +449,20 @@ def test_the_layer_for_a_prewarm_is_the_one_that_holds_it(monkeypatch):
 
 
 def test_what_a_session_nobody_holds_still_owns_is_given_back(monkeypatch):
-    """The permission state, the broker's secrets, the seat and the slot:
-    what a layer's close gives back after its own pool's."""
+    """What its process gathered, what its start registered (the broker's
+    secrets with it), the seat and the slot: what a layer's close gives back
+    after its own pool's."""
     from core import concurrency
-    from core.credentials import mcp_broker
     from core.session import session_manager as sm, session_state
     from services.engines import subscription_pool
     given = []
-    monkeypatch.setattr(session_state, "cleanup_session_permission_state", lambda sid: given.append(("state", sid)))
-    monkeypatch.setattr(mcp_broker, "purge_session", lambda sid: given.append(("secrets", sid)))
+    monkeypatch.setattr(session_state, "forget_files_gathered", lambda sid, ctx: given.append(("files", sid)))
+    monkeypatch.setattr(session_state, "forget_gathered", lambda sid: given.append(("gathered", sid)))
+    monkeypatch.setattr(session_state, "forget_started", lambda sid: given.append(("started", sid)))
     monkeypatch.setattr(subscription_pool, "release_subscription", lambda sid: given.append(("seat", sid)))
     monkeypatch.setattr(concurrency, "release_chat_slot", lambda sid: given.append(("slot", sid)))
     sm.release_unheld("s1")
-    assert given == [("state", "s1"), ("secrets", "s1"), ("seat", "s1"), ("slot", "s1")]
+    assert given == [("files", "s1"), ("gathered", "s1"), ("started", "s1"), ("seat", "s1"), ("slot", "s1")]
 
 
 def test_the_prewarm_registry_takes_no_unknown_role():
@@ -508,7 +511,8 @@ def test_no_prewarm_close_reads_a_role_default():
     connection loop, so its fence is this pin beside the helper's tests)."""
     from tests._paths import PROXY_DIR
     for rel in ("core/session/prewarm_session_registry.py", "ws/dashboard_warmup.py", "ws/dashboard_warmup_spawn.py",
-                "ws/dashboard_warmup_tail.py", "ws/dashboard.py"):
+                "ws/dashboard_warmup_tail.py", "ws/dashboard.py", "ws/dashboard_photos.py",
+                "ws/dashboard_chat_state.py", "ws/dashboard_session_rules.py", "ws/dashboard_socket_life.py"):
         text = (PROXY_DIR / rel).read_text()
         assert 'or "manager"' not in text, rel
     socket_close = (PROXY_DIR / "ws/dashboard.py").read_text()
@@ -534,7 +538,7 @@ def _stub_place(monkeypatch, answer):
 async def test_a_prewarm_for_a_machine_pick_builds_nothing(monkeypatch):
     conn = _controller()
     calls = _stub_seams(monkeypatch, built_cfg=_cfg())
-    asked = _stub_place(monkeypatch, ("m-1", "drill-sat", "local", ""))
+    asked = _stub_place(monkeypatch, ("m-1", "forge-box", "local", ""))
     await conn._handle_pre_warmup({"agent": "alpha", "model": "some-model",
                                    "execution_path": "codex-cli", "target": "m-1"})
     assert asked == [("alpha", "m-1", "codex-cli")]
@@ -576,7 +580,7 @@ async def test_a_pick_elsewhere_closes_the_prewarm_made_for_another_place(monkey
     from core.session import prewarm_session_registry as reg, session_manager
     conn = _controller()
     _stub_seams(monkeypatch, built_cfg=_cfg())
-    _stub_place(monkeypatch, ("m-1", "drill-sat", "local", ""))
+    _stub_place(monkeypatch, ("m-1", "forge-box", "local", ""))
     conn._pre_warmed_sid = "pw-local"
     conn._pre_warmed_agent = "alpha"
     conn._pre_warmed_exec_path = "codex-cli"
@@ -603,7 +607,7 @@ async def test_a_prewarm_nobody_holds_any_more_gives_back_what_it_owns(monkeypat
     from core.session import prewarm_session_registry as reg, session_manager
     conn = _controller()
     _stub_seams(monkeypatch, built_cfg=_cfg())
-    _stub_place(monkeypatch, ("m-1", "drill-sat", "local", ""))
+    _stub_place(monkeypatch, ("m-1", "forge-box", "local", ""))
     conn._pre_warmed_sid = "pw-gone"
     conn._pre_warmed_agent = "alpha"
     conn._pre_warmed_exec_path = "codex-cli"
@@ -938,7 +942,7 @@ async def test_a_later_pre_warmup_reads_the_pick_as_checked_now(monkeypatch):
     await reg.register("pw-pick", agent="alpha", user_sub="user-pw", role="manager",
                        exec_path="codex-cli", model="some-model", place="m-1")
     rec = _place_seams(monkeypatch, conn, resolved=("local", "viewer-on-admin-remote"))
-    asked = _stub_place(monkeypatch, ("", "drill-sat", "m-1", ""))
+    asked = _stub_place(monkeypatch, ("", "forge-box", "m-1", ""))
     try:
         await conn._handle_pre_warmup({"agent": "alpha", "model": "some-model",
                                        "execution_path": "codex-cli", "target": "m-1"})
@@ -959,7 +963,69 @@ async def test_a_later_pre_warmup_for_a_pick_now_refused_closes_the_prewarm(monk
     await reg.register("pw-pick", agent="alpha", user_sub="user-pw", role="manager",
                        exec_path="codex-cli", model="some-model", place="m-1")
     rec = _place_seams(monkeypatch, conn, resolved=("local", None))
-    _stub_place(monkeypatch, ("", "", "local", "drill-sat is offline."))
+    _stub_place(monkeypatch, ("", "", "local", "forge-box is offline."))
     await conn._handle_pre_warmup({"agent": "alpha", "model": "some-model",
                                    "execution_path": "codex-cli", "target": "m-1"})
     assert rec.closed == ["pw-pick"] and conn._pre_warmed_sid is None
+
+
+def _detached_world(monkeypatch, work):
+    import ws.dashboard  # noqa: F401  (the pre-warm module needs it loaded first)
+    from ws import dashboard_prewarm as dp
+
+    async def _run_db(fn, *a, **k):
+        return fn(*a, **k)
+    monkeypatch.setattr(dp, "run_db", _run_db)
+    monkeypatch.setattr(dp, "acting_role_of", lambda *a, **k: "manager")
+    monkeypatch.setattr(dp.engine_resolution, "engine_of_work", lambda agent, person: work)
+    monkeypatch.setattr(dp.config, "get_model_layers", lambda m: [])
+    from core import concurrency
+    monkeypatch.setattr(concurrency, "prewarm_allowed", lambda *a, **kw: True)
+    built: list = []
+
+    async def _build(**kwargs):
+        built.append(kwargs)
+        return _cfg(execution_target="mach-1")
+    monkeypatch.setattr(dp, "build_agent_config", _build)
+    return dp, built
+
+
+@pytest.mark.asyncio
+async def test_a_prewarm_starts_the_engine_and_model_the_first_message_takes(monkeypatch):
+    """The person's own AI engine on the agent and its model, so the first
+    message, which takes that engine, claims the pre-warm."""
+    from services.engines.engine_resolution import Work
+    dp, built = _detached_world(monkeypatch, Work("codex-cli", "gpt-6.2-sol", True))
+    with pool_store():
+        await dp.spawn_detached_prewarm(agent="alpha", user={"username": "pw", "role": "manager"},
+                                        user_sub="user-pw", requested_model="")
+    assert [(b["execution_path"], b["model"]) for b in built] == [("codex-cli", "gpt-6.2-sol")]
+
+
+@pytest.mark.asyncio
+async def test_a_person_with_no_engine_gets_no_prewarm(monkeypatch):
+    from services.engines.engine_resolution import Work
+    dp, built = _detached_world(monkeypatch, Work("claude-code-cli", "", False))
+    with pool_store():
+        sid = await dp.spawn_detached_prewarm(agent="alpha", user={"username": "pw", "role": "manager"},
+                                              user_sub="user-pw", requested_model="")
+    assert sid is None and built == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_chat_frame_with_no_engine_takes_the_persons_engine(monkeypatch):
+    """A pre-warm frame that names no engine: the person's own AI engine on
+    the agent, never the agent's primary by default."""
+    from services.engines.engine_resolution import Work
+    from ws import dashboard_warmup as dw
+    conn = _controller()
+    calls = _stub_seams(monkeypatch, built_cfg=_cfg(execution_target="mach-1"))
+    asked: list = []
+
+    def _engine_of_work(agent, person):
+        asked.append(person)
+        return Work("codex-cli", "gpt-6.2-sol", True)
+    monkeypatch.setattr(dw, "engine_of_work", _engine_of_work)
+    with pool_store():
+        await conn._handle_pre_warmup({"agent": "alpha", "model": ""})
+    assert asked == ["user-pw"] and [c["execution_path"] for c in calls] == ["codex-cli"]

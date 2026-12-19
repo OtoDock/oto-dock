@@ -238,7 +238,8 @@ def test_a_switch_flipped_after_a_check_hides_the_facts(fresh, github, notified,
     n = release_check.notice()
     assert n["enabled"] is False and n["newer"] is False and n["latest"] == ""
     assert n["running"] == "1.8.0"
-    assert release_check.start_worker() is None
+    assert release_check.not_started_reason() == (
+        f"Release check worker not started ({release_check.disabled_reason()})")
 
 
 def test_the_cooldown_answers_the_stored_state(fresh, github, notified):
@@ -276,19 +277,40 @@ def test_the_notice_route_is_the_admins_and_the_check_route_runs_a_check(fresh, 
     assert member.post("/v1/admin/release-check").status_code == 403
 
 
-def test_a_custom_release_url_is_never_dialled_on_a_hosted_install(monkeypatch):
+def test_check_now_on_a_hosted_install_dials_nothing(fresh, github, notified, monkeypatch):
+    """The OtoDock tab hides "Check now" on a hosted install; its route
+    answers the stored notice there and fetches nothing."""
+    from app import app
+    from auth.providers import create_session_jwt
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    admin = TestClient(app, base_url="https://testserver",
+                       cookies={"__Host-session": create_session_jwt("user-admin", "admin@test.com", "U", "admin")})
+    r = admin.post("/v1/admin/release-check")
+    assert r.status_code == 200, r.text
+    assert r.json()["enabled"] is False and r.json()["latest"] == ""
+    assert github["handler"].requests == [] and github["policies"] == [] and notified.calls == []
+    assert _state() == {}
+
+
+def test_a_custom_release_url_is_never_dialled_on_a_hosted_install(monkeypatch, caplog):
     """A custom ``OTODOCK_RELEASE_CHECK_URL`` dials on an allow-all rule: on
-    a hosted install the check itself never runs."""
+    a hosted install the check itself never runs. The boot's real ``start``
+    of the row says why and starts nothing."""
     import asyncio
+    import logging
 
     import config
+    import startup_jobs
+    from core import background
     from services.infra import release_check
     monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
     monkeypatch.setattr(config, "RELEASE_CHECK_ENABLED", True)
     assert release_check.disabled_reason()
-    monkeypatch.setattr(release_check, "_worker_task", None)
-    assert asyncio.run(_start(release_check)) is None
+    (row,) = [r for r in startup_jobs.BOOT_JOBS if r.name == "release-check"]
+    monkeypatch.setattr(startup_jobs, "BOOT_JOBS", (row,))
 
-
-async def _start(release_check):
-    return release_check.start_worker()
+    async def boot():
+        return startup_jobs.start(startup_jobs.SERVICES), background.running(startup_jobs.OWNER)
+    with caplog.at_level(logging.INFO, logger="otodock"):
+        assert asyncio.run(boot()) == ([], [])
+    assert release_check.not_started_reason() in caplog.text

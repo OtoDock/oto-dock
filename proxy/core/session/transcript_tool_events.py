@@ -18,10 +18,10 @@ of that policy BOTH tailers (``transcript_tailer`` for Claude JSONL,
   per call, keyed by the CLI's tool id. A pending block whose result never
   arrives (abort/kill) is dropped, matching the pump (an aborted tool call has
   no TOOL_RESULT and never reaches ``_turn_blocks``);
-- the shared usage flush (:func:`record_batch_usage`): both tailers accumulate
-  the provider tokens their batch newly consumed and write them to
-  ``usage_records`` here, attributed to the serving subscription so the pool's
-  headroom routing sees interactive burn;
+- the shared usage flush (:func:`record_batch_usage`): both tailers keep the
+  model calls their batch newly reported and write them to ``usage_records``
+  here, each call priced on its own, attributed to the serving subscription so
+  the pool's headroom routing sees interactive burn;
 - the progress note's row (:data:`NOTE_ROW`): the agent's words before a step,
   an assistant row with the pump's ``event_data``.
 """
@@ -33,9 +33,13 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from core.events import tool_roles
 from core.session import session_kind
+
+if TYPE_CHECKING:
+    from config import RequestTokens
 
 logger = logging.getLogger("otodock.transcript_tool_events")
 
@@ -72,9 +76,9 @@ class TailLocks:
     Tails run in worker threads off the event loop, and several trigger paths
     (post-output debounce, pre-inject freshness tail, the 60s sweep, close, the
     Stop hook) can overlap — two threads that both read the line cursor before
-    either advances it persist the same slice twice (live-observed as duplicate
-    user rows). Tool/thinking rows are additionally claim-deduped, but text
-    rows rely on this serialization."""
+    either advances it persist the same slice twice (duplicate user rows).
+    Tool/thinking rows are additionally claim-deduped, but text rows rely on
+    this serialization."""
 
     def __init__(self) -> None:
         self._locks: dict[str, threading.Lock] = {}
@@ -331,9 +335,13 @@ def truncate_result(text: str) -> str:
     return text
 
 
-def result_summary(tool_name: str, result_text: str) -> str:
+def result_summary(tool_name: str, result_text: str, *, failed: bool = False) -> str:
     """One-line result summary — the hook's ``_extract_summary`` heuristics,
-    by role."""
+    by role, and its ``_failure_summary`` for a call that ``failed`` (the
+    engine's flag, never a word of the text)."""
+    if failed:
+        first_line = result_text.strip().splitlines()[0] if result_text.strip() else ""
+        return f"error: {first_line[:80]}" if first_line else "error"
     role = tool_roles.role_of(tool_name)
     if role == tool_roles.SHELL:
         lines = result_text.count("\n") + 1 if result_text.strip() else 0
@@ -350,17 +358,35 @@ def result_summary(tool_name: str, result_text: str) -> str:
         if not result_text.strip():
             return "empty file"
         return f"{result_text.count(chr(10)) + 1} lines"
-    if role == tool_roles.WRITE:
-        if "error" in result_text.lower()[:100]:
-            first_line = result_text.strip().splitlines()[0] if result_text.strip() else ""
-            return f"error: {first_line[:80]}"
-        return "ok"
-    if not result_text.strip():
-        return "ok"
-    first_line = result_text.strip().splitlines()[0]
-    if "error" in first_line.lower()[:100]:
-        return f"error: {first_line[:80]}"
     return "ok"
+
+
+# A step of a cut turn as the next turn's context names it, one line: the
+# tool, what its input asked (never what it answered), and whether it ended.
+TOOL_LINE_MAX = 160
+
+
+def tool_call_line(block: dict) -> str | None:
+    """A stored tool row's block as one line for an engine, or None for a
+    block that names no tool or is a checklist's restore-only snapshot
+    (``panel_only``). The name and the input's summary lose any square
+    bracket and the summary folds to one line of at most ``TOOL_LINE_MAX``
+    characters, so a summary can neither run long nor imitate the context's
+    own markers."""
+    name = block.get("name") if isinstance(block, dict) else None
+    if not isinstance(name, str) or not name or block.get("panel_only"):
+        return None
+    name = name.replace("[", "").replace("]", "")
+    summary = " ".join(str(block.get("summary") or "").replace("[", "").replace("]", "").split())
+    if len(summary) > TOOL_LINE_MAX:
+        summary = summary[:TOOL_LINE_MAX - 1].rstrip() + "…"
+    # A row says ``active: false`` once its tool ended; Direct LLM's end
+    # carries a preview only, so its rows never hold a result. A step that
+    # failed is said so: the agent may take it again.
+    state = ("failed" if block.get("is_error")
+             else "finished" if block.get("active") is False or "tool_result" in block
+             else "no answer, it may have run")
+    return f"{name}: {summary} ({state})" if summary else f"{name} ({state})"
 
 
 def attach_result(block: dict, result_text: str, *, is_error: bool = False) -> dict:
@@ -369,17 +395,20 @@ def attach_result(block: dict, result_text: str, *, is_error: bool = False) -> d
     if skips_result_attach(block.get("name", "")):
         return block
     block["tool_result"] = truncate_result(result_text)
-    block["result_summary"] = result_summary(block.get("name", ""), result_text)
+    block["result_summary"] = result_summary(block.get("name", ""), result_text, failed=is_error)
     block["is_error"] = bool(is_error)
     return block
 
 
-def record_batch_usage(session_id: str, chat_id: str, usage_by_model: dict,
-                       task_store) -> int:
+def record_batch_usage(session_id: str, chat_id: str,
+                       requests_by_model: dict[str, list[RequestTokens]], task_store) -> int:
     """Write one tail batch's provider usage to ``usage_records`` — one row per
-    model in ``usage_by_model`` (each value: input_tokens/output_tokens/
-    cache_read/cache_write sums for tokens NEWLY consumed this batch; the
-    caller owns the dedupe that makes "newly" true). Returns rows written
+    model in ``requests_by_model`` (each value: the model calls NEWLY reported
+    this batch, one ``RequestTokens`` each; the caller owns the dedupe that
+    makes "newly" true). The row's columns are the calls' sums
+    (``config.sum_requests``), its cost each call priced on its own
+    (``config.price_requests``: the long-context line is judged per call,
+    never on a batch). Returns rows written
     (0 on any failure: usage accounting must never break transcript
     persistence, hence the blanket except). Shared by both tailers — the
     ONLY ``usage_records`` writers for interactive sessions (the pump records
@@ -388,10 +417,10 @@ def record_batch_usage(session_id: str, chat_id: str, usage_by_model: dict,
     Attribution mirrors the pump's ``_record_usage``: ``source_key`` is the
     subscription that served the session (the pool's binding, ``'default'``
     when unbound — e.g. admin OAuth outside the pool), scope follows the chat
-    row's agent (Shared-only → agent scope). Cost is computed from
-    ``config.price_usage`` (the model's rates: DB → registry → provider
-    default, a long-context tier applied) because the CLIs only emit a cost
-    figure on headless result events — and ``message_count=1``
+    row's agent (Shared-only → agent scope). Cost is computed at the model's
+    rates (DB → registry → provider default, read once per model) because the
+    CLIs only emit a cost figure on headless result events — and
+    ``message_count=1``
     keeps a $0 row through ``record_turn_usage``'s filter (pump parity: token
     counts survive even when pricing resolves to zero). Batch granularity (not
     turn) is deliberate: pool routing consumes a SUM, and a batch is the
@@ -407,7 +436,7 @@ def record_batch_usage(session_id: str, chat_id: str, usage_by_model: dict,
                 "interactive %s: usage batch dropped — no chat row for %s",
                 session_id[:8], chat_id)
             return 0
-        from config import get_model_provider, price_usage
+        from config import get_model_provider, price_requests, sum_requests
         from core.session import visibility as _vis
         from core.session.session_state import get_session_client_type
         from services.billing import usage_service
@@ -427,17 +456,14 @@ def record_batch_usage(session_id: str, chat_id: str, usage_by_model: dict,
                 user_sub = payer
                 scope = "user"
         rows: list[dict] = []
-        for model, acc in usage_by_model.items():
-            if not any((acc["input_tokens"], acc["output_tokens"],
-                        acc["cache_read"], acc["cache_write"])):
+        for model, requests in requests_by_model.items():
+            acc = sum_requests(requests)
+            if not any(acc):
                 continue  # synthetic zero-usage lines — nothing to bill
             if not model:
                 model = rec.get("model") or ""
             provider = get_model_provider(model) or "anthropic"
-            cost = price_usage(
-                model, provider,
-                input_tokens=acc["input_tokens"], output_tokens=acc["output_tokens"],
-                cache_write_tokens=acc["cache_write"], cache_read_tokens=acc["cache_read"])
+            cost = price_requests(model, provider, requests=requests)
             rows.append({
                 "user_sub": user_sub,
                 "agent": agent,
@@ -447,14 +473,15 @@ def record_batch_usage(session_id: str, chat_id: str, usage_by_model: dict,
                 # person's session as a chat turn; "interactive" only for a
                 # row that carries no kind at all.
                 "source_type": (session_kind.driver_source_type(
-                                    get_session_client_type(session_id), rec)
+                                    get_session_client_type(session_id), rec,
+                                    as_chat=_vis.runs_as_chat(rec))
                                 if rec.get("source_type") else "interactive"),
                 "source_id": chat_id,
                 "cost_usd": max(0.0, round(cost, 6)),
-                "input_tokens": acc["input_tokens"],
-                "output_tokens": acc["output_tokens"],
-                "cache_read": acc["cache_read"],
-                "cache_write": acc["cache_write"],
+                "input_tokens": acc.input_tokens,
+                "output_tokens": acc.output_tokens,
+                "cache_read": acc.cache_read_tokens,
+                "cache_write": acc.cache_write_tokens,
                 "message_count": 1,
                 "provider": provider,
                 "model": model,

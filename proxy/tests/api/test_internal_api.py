@@ -162,3 +162,71 @@ def test_the_master_key_reaches_the_stop_routes_through_the_whole_app(temp_db):
     assert near.get("/v1/internal/work").status_code in (401, 403)
     assert TestClient(app, client=("10.0.0.9", 50000)).get(
         "/v1/internal/work", headers=key).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# The admin command's sign-out everywhere
+# ---------------------------------------------------------------------------
+
+def _epoch(sub: str) -> float | None:
+    from datetime import datetime
+
+    from storage import database as task_store
+    stamp = task_store.get_user(sub)["token_epoch_at"]
+    return datetime.fromisoformat(stamp).timestamp() if stamp else None
+
+
+def test_the_internal_sign_out_runs_the_users_page_function(monkeypatch):
+    import time
+
+    from api.auth import sign_ins
+    seen: list[tuple] = []
+
+    async def _the_function(sub, username, reason, *, unless_since=None):
+        seen.append((sub, reason, unless_since))
+        return True
+    monkeypatch.setattr(sign_ins, "end_every_sign_in", _the_function)
+    at = time.time()
+    r = _from("127.0.0.1").post("/v1/internal/users/sign-out-everywhere",
+                                json={"sub": "user-viewer", "at": at})
+    assert r.json() == {"state": "signed out"}
+    assert seen == [("user-viewer", "signed_out", at)]
+    # From another machine, nothing.
+    r = _from("203.0.113.7").post("/v1/internal/users/sign-out-everywhere",
+                                  json={"sub": "user-viewer", "at": at})
+    assert r.status_code == 403 and len(seen) == 1
+
+
+def test_a_second_ask_of_the_command_moves_the_epoch_once():
+    import time
+    from datetime import datetime, timezone
+
+    from api.auth import sign_ins
+    from storage.pg import get_conn
+    client = _from("127.0.0.1")
+    asked_at = time.time() - 30
+    # After the update nearly every person has an epoch: one older than the
+    # command's instant moves at the first ask.
+    older = datetime.fromtimestamp(asked_at - 3600, timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (older, "user-viewer"))
+        conn.commit()
+    with patch.object(sign_ins, "spawn", side_effect=lambda coro, **_: coro.close()):
+        assert client.post("/v1/internal/users/sign-out-everywhere",
+                           json={"sub": "user-viewer", "at": asked_at}).json() == {"state": "signed out"}
+        first = _epoch("user-viewer")
+        # The epoch is the server's own now, never the command's instant.
+        assert first is not None and first >= time.time() - 5
+        time.sleep(1.1)
+        assert client.post("/v1/internal/users/sign-out-everywhere",
+                           json={"sub": "user-viewer", "at": asked_at}).json() == {"state": "signed out"}
+    assert _epoch("user-viewer") == first
+
+
+def test_the_internal_sign_out_refuses_a_body_it_cannot_read():
+    client = _from("127.0.0.1")
+    assert client.post("/v1/internal/users/sign-out-everywhere", json={"sub": "user-viewer"}).status_code == 400
+    assert client.post("/v1/internal/users/sign-out-everywhere",
+                       json={"sub": "user-viewer", "at": True}).status_code == 400
+    assert client.post("/v1/internal/users/sign-out-everywhere",
+                       json={"sub": "nobody-here", "at": 1.0}).json() == {"state": "no account"}

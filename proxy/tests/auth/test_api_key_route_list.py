@@ -22,6 +22,7 @@ LISTED = {
     ("GET", "/v1/api/agents"),
     ("GET", "/v1/api/openapi.json"),
     ("GET", "/v1/api/otodock.py"),
+    ("GET", "/v1/api/otodock-platform.zip"),
     ("GET", "/v1/api/chats"),
     ("POST", "/v1/api/chats"),
     ("GET", "/v1/api/chats/{chat_id}"),

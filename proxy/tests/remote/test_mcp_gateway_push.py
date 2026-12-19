@@ -380,6 +380,41 @@ def test_the_descriptor_names_the_identity_the_credentials_resolve_in(temp_db, m
         mcp_broker.purge_session(sid)
 
 
+def test_a_session_taken_back_is_found_by_a_persons_change_of_its_account(tmp_path, monkeypatch):
+    """A session taken back after a restart holds the account each tool was
+    built on, as before it, so a person's change of that account's list
+    finds it like any other session of theirs."""
+    from unittest.mock import MagicMock
+
+    from auth.path_policy import SecurityContext
+    from core import placement
+    from core.credentials.mcp_gateway import CliCredential
+    from core.remote.remote_execution import RemoteExecutionLayer
+    from core.session import session_manager, session_state
+    from services.oauth import github_apps
+    (tmp_path / "acct.json").write_text(json.dumps({"access_token": "at-7", "expires_at": "", "extra": {}}))
+    reach = {"repositories": ["acme/app"], "read_only": False}
+    cli = {"github-mcp": CliCredential(host="github.com", token_ref=TokenRef(str(tmp_path), "acct", ""),
+                                       env_names=("GH_TOKEN",), manifest="github-mcp", reach=reach)}
+    sid = str(uuid.uuid4())
+    mcp_gateway.write_descriptor(sid, {}, cli=cli, machine_id="m-1", token_hash="h" * 64, agent="pa",
+                                 user_sub="u-1", task_scope="user", accounts={"github-mcp": "u-1|acct"})
+    remote = RemoteExecutionLayer(MagicMock())
+    remote._sessions[sid] = MagicMock(machine_id="m-1", alive=True)
+    monkeypatch.setattr(session_manager, "_remote_layer", remote)
+    session_state.set_session_security(sid, SecurityContext(
+        role="member", username="ann", agent="pa", is_admin_agent=False, session_scope="user",
+        placement=placement.PlacementCapabilities(kind=placement.KIND_USER_REMOTE, machine_id="m-1")))
+    try:
+        assert asyncio.run(push.reprovision_adopted(sid, "m-1", cm=_Cm())) == 0
+        assert mcp_gateway.cli_credentials_of(sid)["github-mcp"].reach == reach
+        assert mcp_gateway.accounts_of(sid) == {"github-mcp": "u-1|acct"}
+        assert github_apps._own_sessions_on("github-mcp", "pa", "u-1", "acct") == [sid]
+    finally:
+        mcp_broker.purge_session(sid)
+        session_state.cleanup_session_permission_state(sid)
+
+
 def test_a_re_adoption_restores_the_command_line_credential_too(tmp_path):
     """The descriptor carries the git/gh credential by reference beside the
     gateway half; a session holding only that half is written and restored
@@ -592,3 +627,120 @@ def test_env_values_for_resolves_only_the_names_asked(monkeypatch):
     monkeypatch.setattr(mcp_registry, "get_manifest", lambda name: None)
     got = mcp_gateway.env_values_for("pa", "u", "user", {"mail-mcp": ("mail-mcp", ("MAIL_KEY", "EMPTY"))})
     assert got == {"mail-mcp": {"MAIL_KEY": "k"}}
+
+
+# -- a tool taken out of a session ------------------------------------------------------
+
+LEFT = "This account no longer works for the agent. The tool did not use it."
+
+
+class _Machine(_Cm):
+    """A machine whose table is the satellite's own: a frame it does not take
+    (a missing header, value or upstream) is not acknowledged. ``compute``: a
+    compute machine, which takes only a token keyed by an exit placeholder."""
+
+    def __init__(self, *, compute: bool = False):
+        super().__init__()
+        from satellite.transport.mcp_gateway import GatewayTable
+        self.table, self.compute = GatewayTable(), compute
+
+    def is_compute(self, machine_id):
+        return self.compute
+
+    async def send_command(self, machine_id, msg, *, timeout=30.0, command_id=None):
+        from satellite.sessions.credential_exit import takes_gateway_frame
+        if self.fail:
+            raise RuntimeError("not connected")
+        if msg["type"] == "mcp_gateway_token" and not (
+                (not self.compute or takes_gateway_frame(msg["type"], msg)) and self.table.push(msg)):
+            raise RuntimeError("gateway unavailable or frame incomplete")
+        self.sent.append((machine_id, msg))
+        return {"status": "ok"}
+
+
+def _exit_entry(key: str):
+    from core.credentials import credential_exit
+    from core.credentials.mcp_gateway import ExitCredential
+    return ExitCredential(placeholder=credential_exit.new_placeholder(), header="Authorization",
+                          hosts=("mcp.example.com",), allowlist_key=key, manifest="probe",
+                          env_name="PROBE_KEY", prefix="Bearer ", value="tok-exit")
+
+
+def test_a_value_of_a_tool_taken_out_is_revoked_at_the_next_pass_in_a_frame_the_machine_takes():
+    """A paired computer holds a gateway value and an exit value of the
+    tool: once the tool is taken out of the session, the next pass revokes
+    both from the record of their push, in frames the machine's own table
+    takes, and the machine answers the tool's next call with the sentence.
+    The session's other tool stays."""
+    from satellite.transport.mcp_gateway import token_hash_of
+    sid, key, bearer = str(uuid.uuid4()), _allow(), "the-session-token"
+    exit_cred = _exit_entry(key)
+    mcp_broker.provision(sid, {
+        "mail-x": mcp_broker.SecretBundle(gateway=_static(key), env={"PROBE_KEY": exit_cred.placeholder},
+                                          exit=(exit_cred,)),
+        "drive-x": mcp_broker.SecretBundle(gateway=_static(key, "tok-drive")),
+    })
+    cm, th = _Machine(), token_hash_of(bearer)
+    try:
+        assert asyncio.run(push.push_session(sid, "m-1", th, cm=cm)) == 3
+        assert {"mail-x", "drive-x", exit_cred.placeholder} <= {k[1] for k in cm.table._entries}
+        mcp_broker.withdraw(sid, {"mail-x"})
+        assert asyncio.run(push.tick(cm=cm)) == 0
+        revokes = {m["mcp"]: m for _, m in cm.sent if m["expires_in"] == 0}
+        assert set(revokes) == {"mail-x", exit_cred.placeholder}
+        for frame in revokes.values():
+            assert frame["value"] == "-" and frame["header"] == "Authorization" and frame["upstream"]
+            assert (frame["kind"], frame["reason"]) == ("account_left", LEFT)
+        assert cm.table.revoked(th, "mail-x") == LEFT
+        assert cm.table.revoked(th, exit_cred.placeholder) == LEFT
+        assert set(push._registry[sid].pushed) == {"drive-x"}
+        assert {k[1] for k in cm.table._entries} == {"drive-x"}
+        # Nothing more to revoke: the next pass sends nothing.
+        sent = len(cm.sent)
+        assert asyncio.run(push.tick(cm=cm)) == 0 and len(cm.sent) == sent
+    finally:
+        mcp_broker.purge_session(sid)
+
+
+def test_an_exit_value_of_a_tool_taken_out_leaves_a_compute_machine_at_its_next_pass():
+    from satellite.transport.mcp_gateway import token_hash_of
+    sid, key = str(uuid.uuid4()), _allow()
+    exit_cred = _exit_entry(key)
+    mcp_broker.provision(sid, {"mail-x": mcp_broker.SecretBundle(env={"PROBE_KEY": exit_cred.placeholder},
+                                                                 exit=(exit_cred,))})
+    cm, th = _Machine(compute=True), token_hash_of("the-session-token")
+    try:
+        assert asyncio.run(push.push_session(sid, "c-1", th, cm=cm)) == 1
+        mcp_broker.withdraw(sid, {"mail-x"})
+        asyncio.run(push.tick(cm=cm))
+        assert cm.table.revoked(th, exit_cred.placeholder) == LEFT
+        assert cm.table._entries == {} and push._registry[sid].pushed == {}
+    finally:
+        mcp_broker.purge_session(sid)
+
+
+def test_a_machine_offline_at_the_pass_loses_the_value_at_its_reconnect(monkeypatch):
+    """The pass finds the machine away: the record stays, and the pass of
+    its reconnect revokes the value."""
+    from satellite.transport.mcp_gateway import token_hash_of
+    sid, key = str(uuid.uuid4()), _allow()
+    mcp_broker.provision(sid, {"mail-x": mcp_broker.SecretBundle(gateway=_static(key))})
+    cm, th = _Machine(), token_hash_of("the-session-token")
+
+    async def reconnect():
+        cm.fail, cm.conn = False, _Conn(500.0)
+        push.tick_machine_soon("m-1")
+        await push._machine_ticks["m-1"][1]
+    try:
+        assert asyncio.run(push.push_session(sid, "m-1", th, cm=cm)) == 1
+        mcp_broker.withdraw(sid, {"mail-x"})
+        cm.fail = True
+        assert asyncio.run(push.tick(cm=cm)) == 0
+        assert "mail-x" in push._registry[sid].pushed and cm.table.revoked(th, "mail-x") is None
+        monkeypatch.setattr(push, "_manager", lambda: cm)
+        asyncio.run(reconnect())
+        assert cm.table.revoked(th, "mail-x") == LEFT
+        assert push._registry[sid].pushed == {}
+    finally:
+        push._machine_ticks.clear()
+        mcp_broker.purge_session(sid)

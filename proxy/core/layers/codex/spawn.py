@@ -23,14 +23,19 @@ from core.execution_layer import (
 )
 from core.layers.codex import session_text
 from core.layers.codex.app_server_client import mcp_server_names_from_toml
-from core.layers.codex.env import daemon_env
+from core.layers.codex.codex_start_settings import (
+    LOCAL_PROVIDER,
+    configured_provider,
+    feature_keys,
+    terminal_flags,
+)
+from core.layers.codex.env import LOCAL_SIGN_OUT, daemon_env
 from core.layers.codex.helpers import (
     LOCAL_ENDPOINT_KEY_ENV as _LOCAL_ENDPOINT_KEY_ENV,
     LOCAL_ENDPOINT_STREAM_IDLE_TIMEOUT_MS as _STREAM_IDLE_TIMEOUT_MS,
     codex_hooks_floor,
     map_effort_to_codex as _map_effort_to_codex,
     permission_to_sandbox as _permission_to_sandbox,
-    tui_box_network_flags,
     with_box_network_note,
     with_local_provider_note,
 )
@@ -67,72 +72,68 @@ def _tui_env(session_id: str, agent_name: str, username: str, user_role: str,
              codex_bin: str, extra_env: dict[str, str]) -> dict[str, str]:
     """The bare Codex TUI's env: the daemon's (``env.daemon_env``) with
     TERM and ``OTO_INTERACTIVE`` (the PostToolUse forwarder no-ops;
-    ``decide_tool_permission`` answers "ask" for the ask tier, the deny-only
-    gate stays silent on it, so Codex's own ``-a on-request`` prompts), and,
+    ``decide_tool_permission`` answers "ask" for the ask tier: the gate
+    hands a shell line to bash and leaves the rest to Codex's own
+    ``-a on-request`` prompt), and,
     last, the shell's command-line token over the final session token."""
     import os
 
     from auth.session_token import attach_cli_token
+    from core.layers.codex.codex_start_settings import spawn_env
     from core.sandbox.env_builder import build_session_env
     proc_env = build_session_env(session_id, agent_name, username=username, user_role=user_role)
     codex_dir = os.path.dirname(os.path.realpath(codex_bin))
     if codex_dir and codex_dir not in proc_env.get("PATH", ""):
         proc_env["PATH"] = codex_dir + ":" + proc_env.get("PATH", "/usr/bin:/bin")
     proc_env.update(extra_env)  # CODEX_HOME + subscription + credential + proxy vars
+    # The variables every Codex spawn sets, over the extra env as the paired
+    # program lays them.
+    proc_env.update(spawn_env())
     proc_env["TERM"] = proc_env.get("TERM") or "xterm-256color"
     # xterm.js renders 24-bit; without the hint the TUI downgrades to
     # 256-color SGR (see the Claude twin in cli/spawn.py).
     proc_env.setdefault("COLORTERM", "truecolor")
     proc_env["OTO_INTERACTIVE"] = "1"
-    # Codex's PreToolUse hook rejects permissionDecision:"allow" — tell
-    # permission_gate.py to emit JSON only to DENY (allow/defer → silent
-    # exit 0 → Codex proceeds). The hard-deny FLOOR still enforces.
+    # Under Codex the gate prints a deny, and for a shell line it lets
+    # through an allow that carries the line into bash; any other answer is
+    # Codex's own (its -a on-request prompt). The hard-deny FLOOR still
+    # enforces.
     proc_env["OTO_HOOK_DENY_ONLY"] = "1"
+    # A ``/logout`` typed here ends this terminal's sign-in alone.
+    proc_env.update(LOCAL_SIGN_OUT)
     attach_cli_token(proc_env)
     return proc_env
 
 def _tui_flags(*, sandbox_mode: str, cwd: str, model: str, permission_mode: str,
-               effort: str) -> list[str]:
-    """The bare Codex TUI's flags, which precede the optional PROMPT
-    (``codex [opts] [PROMPT]``). ``--no-alt-screen`` = inline mode (matches
-    Claude's inline model + keeps xterm scrollback); the command-level FLOOR
-    runs via .codex/hooks.json (config has hooks=true) with
-    ``--dangerously-bypass-hook-trust`` (the platform vets the hook source).
-    Sandbox/approval are derived from the permission mode (same mapping as
-    the app-server), the box's network is off in every mode
-    (``tui_box_network_flags``). ``--no-daemon``: Codex 0.157 auto-starts a
-    shared background server (its own Codex install, outside the pin) for
-    eligible TUIs; the trust flag already keeps this TUI out of it, and
-    ``--no-daemon`` turns the auto-start off with the "Running without the
-    shared background server" line it printed at start (the flag exists on
-    the previous pin 0.156.1 too)."""
+               effort: str, profile: str = "") -> list[str]:
+    """The bare Codex TUI's flags (``codex_start_settings.terminal_flags``,
+    the one copy the satellite's terminal runs too), which precede the
+    optional PROMPT (``codex [opts] [PROMPT]``). Sandbox/approval are derived
+    from the permission mode (same mapping as the app-server), the box's
+    network is off in every mode (``box_network_flags``), and
+    ``profile`` is the session's own profile."""
     from core.layers.codex.codex_approvals import (
         approval_for_sandbox,
         tui_reviewer_flags,
     )
-    flags = [
-        "--no-alt-screen",
-        "-s", sandbox_mode,
-        "-a", approval_for_sandbox(sandbox_mode),
-        "--dangerously-bypass-hook-trust",
-        "--no-daemon",
-        "-C", cwd,
-    ]
-    if model:
-        flags += ["-m", model]
-    flags += tui_reviewer_flags(permission_mode)
-    flags += tui_box_network_flags()
-    if effort:
-        flags += ["-c", f'model_reasoning_effort="{effort}"']
-    return flags
+    return terminal_flags(
+        sandbox_mode=sandbox_mode,
+        approval=approval_for_sandbox(sandbox_mode),
+        cwd=cwd,
+        model=model,
+        reviewer_flags=tui_reviewer_flags(permission_mode),
+        effort=effort,
+        profile=profile,
+    )
 
 def _resume_provider_changed(host_codex_home: str, thread_id: str, local: bool, agent: str = "") -> bool:
     """Whether the thread's rollout recorded another model provider than the
-    one this spawn writes (``oto_local`` for a local endpoint, else Codex's
-    built-in ``openai``). Unknown reads as unchanged. The only check on a
-    terminal's provider: from 0.168 ``codex resume <id>`` resumes a thread on
-    the provider its rollout recorded, whatever ``config.toml`` names, with
-    no notice (0.166 exited, 0.167 parked on a notice). The rollout is found
+    one this spawn writes (``codex_start_settings.configured_provider``: the
+    local endpoint's, else Codex's built-in one). Unknown reads as unchanged.
+    The only check on a terminal's provider: from 0.168 ``codex resume <id>``
+    resumes a thread on the provider its rollout recorded, whatever
+    ``config.toml`` names, with no notice (0.166 exited, 0.167 parked on a
+    notice). The rollout is found
     and its first record read beneath the agent's real folder
     (``codex_rollout_tailer.find_rollout``, ``read_session_meta``), named by
     ``agent`` when the caller knows it. Blocking: off the event loop."""
@@ -144,7 +145,7 @@ def _resume_provider_changed(host_codex_home: str, thread_id: str, local: bool, 
     recorded = payload.get("model_provider") if payload else None
     if not isinstance(recorded, str) or not recorded:
         return False
-    return recorded != ("oto_local" if local else "openai")
+    return recorded != configured_provider(local)
 
 def _log_invalid_toml(label: str, config_path: Path, text: str,
                       e: tomllib.TOMLDecodeError) -> None:
@@ -320,6 +321,7 @@ class _CodexSpawn(Engine):
             # The session's own home, bound in over the masked homes
             # (``session_config_dir.session_home_for``).
             session_home=config.session_home,
+            runs_from_store=not config.session_home,
             # A compute machine on another server opens no tool's local
             # address: its network is not the platform's.
             own_copy=bool(getattr(getattr(_ctx, "placement", None), "own_copy", False)),
@@ -372,7 +374,7 @@ class _CodexSpawn(Engine):
                                              config.sandbox_host_claude_dir,
                                              sandbox_config_dir=sandbox_codex_dir,
                                              machine=machine)
-        await ssh_signer.attach_sandbox(session_id, _ctx, sandbox_builder, extra_env, compute=machine is not None)
+        await ssh_signer.attach_sandbox(session_id, _ctx, sandbox_builder, extra_env)
 
         # Read MCP TOML content (generated by build_session_mcp_config with format="toml")
         mcp_toml_content = ""
@@ -385,8 +387,8 @@ class _CodexSpawn(Engine):
             mcp_toml_content = _inject_session_id_toml(
                 mcp_toml_content, session_id,
             )
-            # Swap the session-JWT sentinel (Docker MCPs w/ server.proxy_callbacks,
-            # e.g. file-tools) for a real session JWT now that session_id is known.
+            # Swap the gateway entries' session-JWT sentinel for the session's
+            # own token now that session_id is known.
             mcp_toml_content = _inject_session_jwt_toml(
                 mcp_toml_content, session_id, config.agent_name,
             )
@@ -475,14 +477,12 @@ class _CodexSpawn(Engine):
         # CODEX_HOME.
         auth_json = self.credential_file_from_env(extra_env)
         wrote_auth_json = auth_json is not None
-        if wrote_auth_json:
-            from services.engines.token_fanout import write_credential_file
-            write_credential_file(
-                codex_home,
-                cast("CredentialFileSpec", self.capabilities.auth.credential_file).filename, cast("dict", auth_json),
-            )
-        else:
-            self._drop_stale_auth_json(codex_home)
+        from services.engines.token_fanout import write_start_sign_in
+        await asyncio.to_thread(
+            write_start_sign_in, codex_home,
+            cast("CredentialFileSpec", self.capabilities.auth.credential_file).filename,
+            auth_json, session_id=session_id, sub_id=config.subscription_id,
+        )
 
         # Create session (thread_id from DB enables resume after proxy restart)
         codex_effort = _map_effort_to_codex(config.effort, config.model)
@@ -539,11 +539,11 @@ class _CodexSpawn(Engine):
         flags, or the flags with the cold first prompt last) and whether the
         prompt rides it. A thread recorded with another model provider is
         not resumed (Codex would run it on that provider)."""
-        flags = _tui_flags(sandbox_mode=ready.sandbox_mode, cwd=sandbox_cwd, model=config.model,
-                           permission_mode=config.permission_mode, effort=ready.codex_effort)
         # The session's own profile (its text and settings, layered over the
         # home's config.toml): no other session of the home writes it.
-        flags += ["-p", session_text.checked_name(session_id)]
+        flags = _tui_flags(sandbox_mode=ready.sandbox_mode, cwd=sandbox_cwd, model=config.model,
+                           permission_mode=config.permission_mode, effort=ready.codex_effort,
+                           profile=session_text.checked_name(session_id))
         prompt_in_argv = False
         if (config.resume_handle and config.resume
                 and await file_commit.run_in("session-probes", _resume_provider_changed,
@@ -613,7 +613,7 @@ class _CodexSpawn(Engine):
             "web_off": ((external and not getattr(ctx, "outside_web", False))
                         or bool(getattr(ctx, "no_web", False))),
             "tool_grants": tool_limits.engine_pairs(ctx),
-            "apps_off": no_shell,
+            "apps_off": True,
         }
 
     @staticmethod
@@ -643,9 +643,9 @@ class _CodexSpawn(Engine):
         text and its settings as that map. ``AGENTS.md`` is never written
         and is removed: Codex reads it for every session of the home.
 
-        ``apps_off`` (an outside session) writes ``apps = false`` under
-        ``[features]``: the signed-in ChatGPT account's apps connector, whose
-        tools the floor refuses one by one, is not offered at all.
+        ``apps_off`` (every session) writes ``apps = false`` under
+        ``[features]``: the signed-in ChatGPT account's apps connector is not
+        offered at all, so an agent has only the tools its managers gave it.
 
         ``tool_grants`` (an outside session's picks, by server key and
         function names) writes ``enabled_tools`` under each server's section
@@ -712,7 +712,7 @@ class _CodexSpawn(Engine):
         # one its rollout recorded), so it stays in the home's file with the
         # login (auth.json): one subscription per home.
         if local_endpoint:
-            shared.append('model_provider = "oto_local"')
+            shared.append(f'model_provider = "{LOCAL_PROVIDER}"')
         # The per-session model catalog that makes Codex defer its MCP tools
         # (tool_search) on a local model — root key, absolute SANDBOX path.
         if local_catalog_json:
@@ -742,9 +742,7 @@ class _CodexSpawn(Engine):
         # self-hoster's own `codex` keeps the picker). Applies to REMOTE too:
         # the satellite writes this same config.toml and the remote rewriter
         # passes non-MCP lines through unchanged.
-        shared.append("[features]")
-        shared.append("plugins = false")
-        # Enable Codex's hook system so our PreToolUse permission_gate.py runs
+        # And Codex's hook system on, so our PreToolUse permission_gate.py runs
         # as the command-level FLOOR (baseline restricted-tools + dangerous +
         # RBAC + path) — the SAME decide_tool_permission authority every other
         # surface uses. Interactive TUI: trusted via
@@ -753,9 +751,9 @@ class _CodexSpawn(Engine):
         # under `never` the JSON-RPC bridge never fires, so the hook is the
         # gate there. An attended chat's gate judges every call too, and the
         # bridge takes what crosses the sandbox. Every session of the scope
-        # writes the same line. The key is default-on upstream; explicit on purpose.
-        # Canonical key is `hooks` (the older `codex_hooks` is deprecated).
-        shared.append("hooks = true")
+        # writes the same lines (``codex_start_settings.feature_keys``).
+        shared.append("[features]")
+        shared.extend(feature_keys(hooks=True))
         own_features: list[str] = []
         # request_user_input (the AskUserQuestion analogue): expose it in the
         # DEFAULT collaboration mode for every interactive session — the bare TUI
@@ -769,7 +767,7 @@ class _CodexSpawn(Engine):
         # answers → the model must not ask; the config flag is the primary
         # gate). Native to plan mode regardless of this flag. Upstream marks it
         # under-development — drop this line (+ suppress_unstable_features_warning)
-        # when a Codex bump graduates it to default-on (see CODEX.md).
+        # when a Codex bump graduates it to default-on.
         if interactive or client_type == session_kind.DASHBOARD.name:
             own_features.append("default_mode_request_user_input = true")
         if no_shell:
@@ -783,6 +781,13 @@ class _CodexSpawn(Engine):
             own_features.append("shell_tool = false")
         if apps_off:
             own_features.append("apps = false")
+        if for_compute:
+            # Codex sources its shell snapshot (in the session's home) before
+            # each command. Where the platform's sandbox wraps the session it
+            # makes none: each command's login shell then reads only the laid
+            # start-up files. A person's computer keeps it (their own
+            # environment is in it).
+            own_features.append("shell_snapshot = false")
         if own_features:
             own.append("[features]")
             own.extend(own_features)
@@ -839,7 +844,7 @@ class _CodexSpawn(Engine):
         if local_endpoint:
             _esc_ep = local_endpoint.replace("\\", "\\\\").replace('"', '\\"')
             provider_lines = [
-                "[model_providers.oto_local]",
+                f"[model_providers.{LOCAL_PROVIDER}]",
                 'name = "Local"',
                 f'base_url = "{_esc_ep}"',
                 'wire_api = "responses"',
@@ -889,30 +894,20 @@ class _CodexSpawn(Engine):
         compute machine beside it shares (``session_config_dir.make_session_home``):
         the links and the agent's ``installation_id`` (written once into the
         store when it has none). The store keeps nothing the session's
-        terminal would read as its project's (``drop_store_leftovers``),
-        unless a session that runs from the store itself still lives (one
-        started before this version, on a compute machine that outlived the
-        platform's restart)."""
+        terminal would read as its project's (the engine's
+        ``store_leftovers``), unless a session that runs from the store itself
+        still lives (one started before this version, on a compute machine
+        that outlived the platform's restart) or starts
+        (``token_fanout.drop_unread``)."""
         import uuid
 
-        from core.layers.codex.config_dir import drop_store_leftovers
+        from core.layers.codex import session_text
         from core.sandbox import session_config_dir
+        from services.engines import token_fanout
         spec = cast("SessionHomeSpec", self.capabilities.auth.session_home)
         if not (store / "installation_id").exists():
             session_config_dir.write_no_follow(store / "installation_id", str(uuid.uuid4()).encode())
         session_config_dir.make_session_home(store, session_id, spec)
-        from services.engines import pool_bindings
-        if not pool_bindings.folder_bound(str(store)):
-            drop_store_leftovers(store)
+        if token_fanout.clear_store(store, spec.store_leftovers):
+            session_text.remove_shared_text(store)
 
-    @staticmethod
-    def _drop_stale_auth_json(config_dir: Path) -> None:
-        """A session with no sign-in file of its own (a local endpoint) must not
-        load a previous session's ``auth.json`` from this persistent CODEX_HOME:
-        Codex would take the stale, refresh-neutralized token and loop on
-        refreshing it every request ("Failed to refresh token: 400 …
-        refresh_token: empty string" — verified 2026-09-07 on a local-endpoint
-        session that followed a ChatGPT one). The satellite writers do the same
-        (``codex_files.write_or_drop_auth_json``)."""
-        with contextlib.suppress(OSError):
-            unlink_in(config_dir, "auth.json")

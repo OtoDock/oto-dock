@@ -300,7 +300,7 @@ async def test_the_config_cap_is_enforced_before_any_frame(monkeypatch):
 async def test_a_given_content_hash_is_sent_and_the_source_is_not_hashed(tmp_path, monkeypatch):
     def _no_hash(*_a, **_k):
         raise AssertionError("the source was hashed again")
-    monkeypatch.setattr("core.remote.file_sync._hash_file", _no_hash)
+    monkeypatch.setattr("core.file_hash.hash_path", _no_hash)
     pinned = "sha256:" + "ab" * 32
     mgr = SatelliteConnectionManager()
     conn = _AckingConn(mgr, "m1")

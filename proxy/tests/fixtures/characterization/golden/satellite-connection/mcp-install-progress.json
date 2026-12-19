@@ -1,0 +1,33 @@
+{
+ "heard": [
+  [
+   "plain",
+   {
+    "command_id": "cmd-plain",
+    "mcp": "files",
+    "pct": 10,
+    "phase": "download",
+    "type": "mcp_install_progress"
+   }
+  ],
+  [
+   "awaited",
+   {
+    "command_id": "cmd-awaited",
+    "mcp": "files",
+    "phase": "venv",
+    "type": "mcp_install_progress"
+   }
+  ],
+  [
+   "broken",
+   {
+    "command_id": "cmd-broken",
+    "phase": "done",
+    "type": "mcp_install_progress"
+   }
+  ]
+ ],
+ "persisted": [],
+ "sent": []
+}

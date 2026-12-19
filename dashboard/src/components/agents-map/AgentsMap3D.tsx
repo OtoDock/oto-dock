@@ -1,25 +1,24 @@
 /**
- * AgentsMap3D — the 3D company map, round 7: a TWO-LEVEL semantic-zoom map
- * inside a real environment.
+ * AgentsMap3D — the 3D company map: a TWO-LEVEL semantic-zoom map inside a
+ * real environment.
  *
- * ENVIRONMENT (round 11 — the NIGHT world, continuity cut): a real 3D
- * near-field under a photographic panorama, the same architecture games
- * use. The distant scenery is a generated ground-level NIGHT panorama —
- * starry sky, milky way band, moonlit pine treeline in the mid-distance
- * (mirror-wrapped equirect — mathematically seamless; rendered SHARP, no
- * background blur: blur read as "outside the world") — doubling as the
- * environment map. There is NO scene fog: the near-field blends into the
- * pano purely via the terrain's radial alpha fade plus color-matching the
- * moonlit meadow. Continuity is geometric too: the pano's bright meadow
- * band is authored ~5° BELOW the equirect midline — exactly where the
- * TERRAIN's far edge appears from typical camera poses — and the terrain
- * itself is large enough (760²) that its edge meets the treeline instead
- * of ending mid-view (round 10's small plane + toy-scale 3D conifers and
- * flat lake broke the illusion; all three are gone). The meadow is real
- * displaced geometry (flattened into clearings around every base)
- * carrying a night grass texture with TWO-SCALE anti-tiling (mirrored
- * repeat + low-frequency vertex-color mottling), color-matched to the
- * measured pano band; instanced crossed-quad GRASS TUFTS sway in a
+ * ENVIRONMENT (the NIGHT world): a real 3D near-field under a photographic
+ * panorama, the same architecture games use. The distant scenery is a
+ * generated ground-level NIGHT panorama — starry sky, milky way band,
+ * moonlit pine treeline in the mid-distance (mirror-wrapped equirect —
+ * mathematically seamless; rendered SHARP, no background blur: blur read
+ * as "outside the world") — doubling as the environment map. There is NO
+ * scene fog: the near-field blends into the pano purely via the terrain's
+ * radial alpha fade plus color-matching the moonlit meadow. Continuity is
+ * geometric too: the pano's bright meadow band is authored ~5° BELOW the
+ * equirect midline — exactly where the TERRAIN's far edge appears from
+ * typical camera poses — and the terrain itself is large enough (760²)
+ * that its edge meets the treeline instead of ending mid-view (a small
+ * plane, toy-scale 3D conifers or a flat lake break the illusion). The
+ * meadow is real displaced geometry (flattened into clearings around
+ * every base) carrying a night grass texture with TWO-SCALE anti-tiling
+ * (mirrored repeat + low-frequency vertex-color mottling), color-matched
+ * to the measured pano band; instanced crossed-quad GRASS TUFTS sway in a
  * vertex-shader wind (the FPS gate freezes the clock). Lighting is a
  * moonlit hemisphere + cool key bright enough that the ground reads as
  * ALIVE as the photo. Every department sits SUNK into the ground on a
@@ -27,12 +26,12 @@
  * highlight + warm bollard lamps on the corners — and the STAGED
  * department gets a real SpotLight from above: entering a department
  * turns its light on. The slabs are the department tap targets; no
- * colored card shadows anywhere (dept-color spill pools were cut —
- * they read as stains).
+ * colored card shadows anywhere (dept-color spill pools were cut — they
+ * read as stains).
  *
  * The map OPENS directly on the department stage of the agent the person
- * came from (the chat page's agent pill), else the favorite agent's
- * (operator round 7) — overview is one zoom-out away.
+ * came from (the chat page's agent pill), else the favorite agent's —
+ *overview is one zoom-out away.
  *
  * OVERVIEW: agents are compact GLASS PILLS ([chip][name][⋯] — the same
  * glass language as the stage, smaller); spaced-caps dept name + member
@@ -62,11 +61,12 @@
  * map's "Link…" mode creates ONE direction (matching config semantics);
  * "Unlink" still severs both directions as a convenience.
  *
- * Camera discipline (the round-3 "pinned on one agent" bug): programmatic
- * overview tweens are cancelled the moment the user grabs the controls and
- * carry a convergence deadline; the favorite-department opening placement
- * is INSTANT, never a tween. On stage MapControls is disabled entirely and
- * the camera pose is owned by the stage state machine.
+ * Camera discipline (the map must never stay pinned on one agent):
+ * programmatic overview tweens are cancelled the moment the user grabs the
+ * controls and carry a convergence deadline; the favorite-department
+ * opening placement is INSTANT, never a tween. On stage MapControls is
+ * disabled entirely and the camera pose is owned by the stage state
+ * machine.
  *
  * Bloom: UnrealBloomPass behind a runtime quality gate — sustained slow
  * frames permanently drop the composer back to the plain renderer.
@@ -266,17 +266,16 @@ export default function AgentsMap3D({
   }, [stage, layout, rowCap])
 
   // The map OPENS directly ON the anchor agent's department stage (the
-  // agent the person came from, else the favorite; operator round 7) —
-  // decided in RENDER on purpose (2026-08-15): the old
-  // post-paint effect let the chips build once at whole-map scatter, paint,
-  // and only then rebuild into the amphitheater — the ~1s load jump. A
-  // render-phase setState is the legal derived-state pattern (React
-  // re-invokes before commit; no effect ever sees the undecided render), so
-  // the FIRST data-bearing chip build is already staged. The bag stays out
-  // of render — bag.firstFocus (armed at construction) makes the pose
-  // effects SNAP instead of fly. Round-15 rule intact: wait for BOTH
-  // queries (agents alone files everyone under Independent). Round-3 rule
-  // intact: a user who grabbed the controls is never repositioned.
+  // agent the person came from, else the favorite) — decided in RENDER on
+  // purpose: a post-paint effect lets the chips build once at whole-map
+  // scatter, paint, and only then rebuild into the amphitheater — a ~1s
+  // load jump. A render-phase setState is the legal derived-state pattern
+  // (React re-invokes before commit; no effect ever sees the undecided
+  // render), so the FIRST data-bearing chip build is already staged. The
+  // bag stays out of render — bag.firstFocus (armed at construction) makes
+  // the pose effects SNAP instead of fly. Wait for BOTH queries (agents
+  // alone files everyone under Independent). And a user who grabbed the
+  // controls is never repositioned.
   if (!opened && agentsReady && deptsReady
       && layout.nodes.length > 0 && !userMoved) {
     setOpened(true)
@@ -285,14 +284,14 @@ export default function AgentsMap3D({
       setStage({ deptId: anchor.departmentId })
     } else if (layout.clusters[0]) {
       // No anchor: open on the paged whole-map view behind the first
-      // department (round 16 — free-roam is only the last resort).
+      // department (free-roam is only the last resort).
       setMapDept(layout.clusters[0].departmentId)
     }
   }
   // The anchor's department (null until resolvable) — the pose-park
   // writer gates on it so the parked pose is BY CONSTRUCTION the
-  // anchor's own stage, never the last visited department (live-hit
-  // 2026-08-15: "map opens rotated to Engineering").
+  // anchor's own stage, never the last visited department (the map
+  // would open rotated to another one).
   const anchorDeptRef = useRef<string | null>(null)
   useEffect(() => {
     anchorDeptRef.current = anchorAgent
@@ -537,11 +536,11 @@ export default function AgentsMap3D({
         </div>
       )}
 
-      {/* The pager strip (both paged levels — round 16): the XCOM
-          tab-strip idiom — dept names in ring order, Independents last.
-          On stage a tap dollies there; at the whole-map view it swings
-          the camera behind that department. In move mode a tap targets
-          the department instead. */}
+      {/* The pager strip (both paged levels): the XCOM tab-strip idiom
+          — dept names in ring order, Independents last. On stage a tap
+          dollies there; at the whole-map view it swings the camera
+          behind that department. In move mode a tap targets the
+          department instead. */}
       {(stage !== null || mapDept !== null) && layout.clusters.length > 1 && (
         /* Desktop: one strip on the hero surface. Phones: a full-bleed
            center-locked carousel — each chip carries its own fill and the huge side
@@ -631,7 +630,7 @@ export default function AgentsMap3D({
               label: lv.name,
               icon: <MenuIcon d="M12 5l7 4-7 4-7-4 7-4zM5 15l7 4 7-4" />,
               onClick: () =>
-                completeMove(levelPick.slug, dept.id, lv.id, dept.name, lv.name),
+                void completeMove(levelPick.slug, dept.id, lv.id, dept.name, lv.name),
             }))}
           />
         )

@@ -1,4 +1,4 @@
-"""Live apps (APPS.md "Live apps"): the state document store, the push
+"""Live apps: the state document store, the push
 / state / open hooks, the audience rule, the per-connection live queue and
 viewer focus.
 
@@ -22,7 +22,7 @@ from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
 from core.session import session_state
 from services.apps import audience, focus_context
-from services.notifications import notification_manager as nm
+from services.notifications import connections, notification_manager as nm
 from storage import database as task_store
 
 client = TestClient(app)
@@ -61,7 +61,7 @@ def _fresh_state():
     apps_api._fire_rate.clear()
     audience._cache.clear()
     focus_context._prefs_cache.clear()
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     nm._chat_turn_origin.clear()
     nm._chat_turn_user.clear()
     rate_limiter._attempts.clear()
@@ -69,7 +69,7 @@ def _fresh_state():
     apps_api._fire_rate.clear()
     audience._cache.clear()
     focus_context._prefs_cache.clear()
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     nm._chat_turn_origin.clear()
     nm._chat_turn_user.clear()
     rate_limiter._attempts.clear()
@@ -336,29 +336,81 @@ def test_format_focus_line_flattens_the_title():
 def test_focus_line_only_for_a_visible_app_and_honours_the_setting(people):
     app_row = _row("ops", title="Ops [live] \n board")
     cid = _connect("alice-sub", focus={"surface": "app", "app_id": app_row["id"]})
-    line = focus_context.focus_line("alice-sub", connection_id=cid)
+    line = focus_context.focus_line("alice-sub", connection_id=cid, agent=AGENT)
     assert line == '[The user is looking at the app "Ops live board" (ops) right now.]'
-    # A spoken turn reads the newest screen of the user.
-    assert focus_context.focus_line("alice-sub") == line
+    # A spoken turn reads the newest screen of the user; with no agent of
+    # its own the line names the app's home.
+    assert focus_context.focus_line("alice-sub") == \
+        f'[The user is looking at the app "Ops live board" (ops, from {AGENT}) right now.]'
     # Chat or home on the sending screen: nothing, even with the app open elsewhere.
     other = _connect("alice-sub", focus={"surface": "chat", "chat_id": "c"})
-    assert focus_context.focus_line("alice-sub", connection_id=other) == ""
+    assert focus_context.focus_line("alice-sub", connection_id=other, agent=AGENT) == ""
     # A user who cannot see the row gets nothing however she focuses it.
     ccid = _connect("carol-sub", focus={"surface": "app", "app_id": app_row["id"]})
-    assert focus_context.focus_line("carol-sub", connection_id=ccid) == ""
+    assert focus_context.focus_line("carol-sub", connection_id=ccid, agent=AGENT) == ""
     # The setting turns the agent side off.
     from storage.prefs import user_ui_prefs_store
     user_ui_prefs_store.upsert_prefs("alice-sub", {"share_focus_with_agents": False})
     focus_context.invalidate_prefs("alice-sub")
-    assert focus_context.focus_line("alice-sub", connection_id=cid) == ""
+    assert focus_context.focus_line("alice-sub", connection_id=cid, agent=AGENT) == ""
     user_ui_prefs_store.upsert_prefs("alice-sub", {"share_focus_with_agents": True})
     focus_context.invalidate_prefs("alice-sub")
-    assert focus_context.focus_line("alice-sub", connection_id=cid) == line
+    assert focus_context.focus_line("alice-sub", connection_id=cid, agent=AGENT) == line
     # A soft-unpinned row is nobody's screen.
     task_store.set_app_hidden(app_row["id"], True)
-    assert focus_context.focus_line("alice-sub", connection_id=cid) == ""
+    assert focus_context.focus_line("alice-sub", connection_id=cid, agent=AGENT) == ""
     # An unknown connection: nothing.
-    assert focus_context.focus_line("alice-sub", connection_id="gone") == ""
+    assert focus_context.focus_line("alice-sub", connection_id="gone", agent=AGENT) == ""
+
+
+def test_the_focus_line_names_a_placed_app_s_home_and_stays_inside_the_matchers(people):
+    """An app a share placed in the turn's agent is named with its home, the
+    handle describe_app and open_app take; an own app's line is unchanged;
+    a turn that names no agent reads the agent of the chat on the screen."""
+    from storage.agents import agent_store
+    from storage.sharing import share_store
+    home = "live-home"
+    for slug in (AGENT, home):
+        if not agent_store.get_agent(slug):
+            agent_store.create_agent(slug, slug.title(), created_by="alice-sub")
+    placed = task_store.upsert_app(home, "", None, "ledger", title="Ledger",
+                                   rel_path="workspace/apps/ledger.html")
+    share_store.create_internal_share(
+        target_kind="app", target_id=placed["id"], created_by="alice-sub",
+        grantee_kind=share_store.AGENT, grantee_agent=AGENT,
+        decision=share_store.ACCEPTED, decided_by="alice-sub")
+    audience._cache.clear()
+    chat = task_store.create_chat(str(uuid.uuid4()), "alice-sub", AGENT, title="t")
+    cid = _connect("alice-sub", focus={"surface": "app", "app_id": placed["id"], "chat_id": chat["id"]})
+    line = '[The user is looking at the app "Ledger" (ledger, from live-home) right now.]'
+    assert focus_context.focus_line("alice-sub", connection_id=cid, agent=AGENT) == line
+    assert focus_context.focus_line("alice-sub", connection_id=cid, agent=home) == \
+        '[The user is looking at the app "Ledger" (ledger) right now.]'
+    own = _row("ops", title="Ops")
+    ocid = _connect("alice-sub", focus={"surface": "app", "app_id": own["id"], "chat_id": chat["id"]})
+    assert focus_context.focus_line("alice-sub", connection_id=ocid, agent=AGENT) == \
+        '[The user is looking at the app "Ops" (ops) right now.]'
+    # A turn with no agent of its own names the home, always true.
+    assert focus_context.focus_line("alice-sub", connection_id=cid) == line
+    assert focus_context.focus_line("alice-sub", connection_id=ocid) == \
+        f'[The user is looking at the app "Ops" (ops, from {AGENT}) right now.]'
+    # The longest title, slug and agent together stay matched by every matcher
+    # (a reply's report reads the titles' rule).
+    from core.session.transcript_tool_events import ROW_PRELUDE_RE
+    from storage.chat.chat_titles import PRELUDE_RE as title_re
+    longest = focus_context.format_focus_line("t" * 500, "s" * 40, "a" * 64)
+    assert "from " + "a" * 64 in longest
+    for rx in (focus_context.FOCUS_PRELUDE_RE, ROW_PRELUDE_RE, title_re):
+        assert rx.match(longest + "\n\nhello"), rx.pattern
+    # An emoji title is cut by the dashboard's units, never inside a character.
+    emoji = focus_context.format_focus_line("\U0001F680" * 150, "s" * 40, "a" * 64)
+    assert len(emoji.encode("utf-16-le")) // 2 <= 200 + len("[The user is looking at the app ]")
+    assert "\ufffd" not in emoji.encode("utf-16-le").decode("utf-16-le")
+    for rx in (focus_context.FOCUS_PRELUDE_RE, ROW_PRELUDE_RE, title_re):
+        assert rx.match(emoji + "\n\nhello"), rx.pattern
+    # A home too long to leave the title any room is left out, never the bound.
+    assert focus_context.format_focus_line("Ops", "s" * 40, "a" * 200) == \
+        focus_context.format_focus_line("Ops", "s" * 40)
 
 
 def test_prelude_matchers_strip_the_focus_line_for_titles():
@@ -381,10 +433,7 @@ def test_prelude_matchers_strip_a_task_runs_parallel_activity_line():
     # A task run's first prompt carries the parallel-activity line after the
     # time; a satellite single-lines a Codex launch prompt.
     import ws.dashboard  # noqa: F401 — module import order
-    from core.session.codex_rollout_tailer import (
-        _title_from_prompt as codex_title,
-        _user_row_key,
-    )
+    from core.session.codex_rollout_tailer import _title_from_prompt as codex_title
     from core.session.transcript_tailer import _title_from_prompt
     from storage.chat.chat_titles import PRELUDE_RE as ws_re, title_from_prompt
     stamp = "[Current time: Friday, October 9, 2026 06:00 (6:00 AM) UTC (UTC+00:00)]"
@@ -396,7 +445,6 @@ def test_prelude_matchers_strip_a_task_runs_parallel_activity_line():
         assert _title_from_prompt(text) == "summarise the inbox"
         assert codex_title(text) == "summarise the inbox"
         assert title_from_prompt(text) == "summarise the inbox"
-        assert _user_row_key(text) == "summarise the inbox"
         out = text
         for _ in range(3):
             out = ws_re.sub("", out, count=1)

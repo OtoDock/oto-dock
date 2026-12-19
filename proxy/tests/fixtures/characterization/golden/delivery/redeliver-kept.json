@@ -22,41 +22,38 @@
    "c-keep": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP ONE",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     },
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP TWO",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-other": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "NOT THIS SWEEP",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-pinned": [
     {
      "by": "",
-     "person": "user-viewer",
-     "prompt": "FOR THAT MACHINE",
-     "role": ""
-    }
-   ],
-   "c-so": [
-    {
-     "by": "",
      "person": "",
-     "prompt": "NO PERSON BELOW EDITOR",
-     "role": "viewer"
+     "prompt": "FOR THAT MACHINE",
+     "role": "",
+     "since": "<stamp>"
     }
    ],
+   "c-so": [],
    "c-task": []
   },
   "woken": 0
@@ -67,41 +64,38 @@
    "c-keep": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP ONE",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     },
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP TWO",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-other": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "NOT THIS SWEEP",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-pinned": [
     {
      "by": "",
-     "person": "user-viewer",
-     "prompt": "FOR THAT MACHINE",
-     "role": ""
-    }
-   ],
-   "c-so": [
-    {
-     "by": "",
      "person": "",
-     "prompt": "NO PERSON BELOW EDITOR",
-     "role": "viewer"
+     "prompt": "FOR THAT MACHINE",
+     "role": "",
+     "since": "<stamp>"
     }
    ],
+   "c-so": [],
    "c-task": []
   },
   "woken": 0
@@ -121,20 +115,24 @@
     "vic"
    ],
    [
+    "can_resume_session",
+    "s-pinned",
+    "char-agent",
+    "vic"
+   ],
+   [
+    "can_resume_session",
+    "s-pinned",
+    "char-agent",
+    "vic"
+   ],
+   [
     "is_session_alive",
     "s-keep"
    ],
    [
     "is_session_alive",
-    "s-other2"
-   ],
-   [
-    "is_session_alive",
     "s-pinned"
-   ],
-   [
-    "is_session_alive",
-    "s-so"
    ],
    [
     "is_session_alive",
@@ -145,47 +143,56 @@
    "c-keep": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP ONE",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     },
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP TWO",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-other": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "NOT THIS SWEEP",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-pinned": [
     {
      "by": "",
-     "person": "user-viewer",
-     "prompt": "FOR THAT MACHINE",
-     "role": ""
-    }
-   ],
-   "c-so": [
-    {
-     "by": "",
      "person": "",
-     "prompt": "NO PERSON BELOW EDITOR",
-     "role": "viewer"
+     "prompt": "FOR THAT MACHINE",
+     "role": "",
+     "since": "<stamp>"
     }
    ],
+   "c-so": [],
    "c-task": []
   },
   "woken": 0
  },
  "one machine's": {
   "layer": [
+   [
+    "can_resume_session",
+    "s-pinned",
+    "char-agent",
+    "vic"
+   ],
+   [
+    "can_resume_session",
+    "s-pinned",
+    "char-agent",
+    "vic"
+   ],
    [
     "is_session_alive",
     "s-pinned"
@@ -195,41 +202,38 @@
    "c-keep": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP ONE",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     },
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "KEEP TWO",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-other": [
     {
      "by": "",
-     "person": "user-viewer",
+     "person": "",
      "prompt": "NOT THIS SWEEP",
-     "role": ""
+     "role": "",
+     "since": "<stamp>"
     }
    ],
    "c-pinned": [
     {
      "by": "",
-     "person": "user-viewer",
-     "prompt": "FOR THAT MACHINE",
-     "role": ""
-    }
-   ],
-   "c-so": [
-    {
-     "by": "",
      "person": "",
-     "prompt": "NO PERSON BELOW EDITOR",
-     "role": "viewer"
+     "prompt": "FOR THAT MACHINE",
+     "role": "",
+     "since": "<stamp>"
     }
    ],
+   "c-so": [],
    "c-task": []
   },
   "woken": 0

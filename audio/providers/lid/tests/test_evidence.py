@@ -1,6 +1,6 @@
 """The word evidence, pure: two streams' ledgers of the same speech in, a
-verdict out. The fixtures are the measured numbers of the operator's clips
-(mean word confidence per stream, nova-3) laid out as ledgers."""
+verdict out. The fixtures are the measured numbers of real clips (mean
+word confidence per stream, nova-3) laid out as ledgers."""
 
 import pytest
 from audio.providers.lid import evidence as E

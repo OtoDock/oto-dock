@@ -123,10 +123,10 @@ class UpdateModelRequest(BaseModel):
 
 def _validate_tier_fields(tier: int | None, good_at: str | None) -> None:
     if tier is not None and tier not in config.MODEL_TIER_LABELS:
-        raise HTTPException(400, "tier must be 1 (frontier) to 4 (fast)")
+        raise HTTPException(400, "The tier is a number from 1, the most capable, to 4, the fastest.")
     if good_at is not None and len(good_at) > config.MODEL_GOOD_AT_MAX_CHARS:
         raise HTTPException(
-            400, f"good_at must be at most {config.MODEL_GOOD_AT_MAX_CHARS} characters")
+            400, f"What a model is good at can be up to {config.MODEL_GOOD_AT_MAX_CHARS} characters.")
 
 
 class SetPlatformAuthRequest(BaseModel):
@@ -153,8 +153,8 @@ def _valid_layers() -> set[str]:
 # all; a provider no engine declares there gets this message (a typo gets
 # it too — stated).
 _CLOUD_LOCAL_MSG = (
-    "Local model endpoints are unavailable on hosted OtoDock — "
-    "they would need access to your own network."
+    "Hosted OtoDock cannot use a local model server. "
+    "It would need to reach your own network."
 )
 
 
@@ -345,7 +345,7 @@ async def admin_list_layers(user: UserContext = Depends(get_current_user)):
                 layer=path, use_personal=True, include_disabled=True,
             )
             # Get models (sync builtins first)
-            subscription_store.sync_builtin_models(path, caps.get("models", []))
+            subscription_store.sync_builtin_models(path, caps.get("models", []), config.MODEL_SUCCESSORS)
             models = subscription_store.list_models(layer=path)
             # Pool stats
             pool = subscription_store.get_pool_stats(path)
@@ -437,7 +437,7 @@ async def admin_add_subscription(
         # stored a row with an EMPTY credential.
         raise HTTPException(400, "Connect an account through its login flow, not as a key")
     if req.auth_type not in caps.auth.auth_types:
-        raise HTTPException(400, f"Invalid auth_type for {layer}: {req.auth_type}")
+        raise HTTPException(400, f"The engine {layer} cannot use an account of the kind {req.auth_type}.")
     if req.auth_type == "local_endpoint" and config.OTODOCK_CLOUD:
         # A vendor's provider with an address of the admin's choosing is a
         # local endpoint too: none on hosted OtoDock.
@@ -474,11 +474,11 @@ async def admin_add_subscription(
     cred_data = {}
     if req.auth_type == "api_key":
         if not req.api_key:
-            raise HTTPException(400, "api_key required for api_key auth type")
+            raise HTTPException(400, "Enter the API key.")
         cred_data["api_key"] = req.api_key
     elif req.auth_type == "local_endpoint":
         if not req.endpoint_url:
-            raise HTTPException(400, "endpoint_url required for local_endpoint auth type")
+            raise HTTPException(400, "Enter the address of the local model server.")
         cred_data["endpoint_url"] = req.endpoint_url
         # Optional bearer for a key-protected local server (llama.cpp
         # --api-key, a LiteLLM master key, …). Blank = keyless.
@@ -586,7 +586,7 @@ def _local_group(group: str) -> dict:
     for g in subscription_store.list_local_endpoint_groups():
         if g["group"] == group:
             return g
-    raise HTTPException(404, "Local endpoint not found")
+    raise HTTPException(404, "This local model server was not found.")
 
 
 def _require_group_owner(g: dict, user: UserContext) -> None:
@@ -594,7 +594,7 @@ def _require_group_owner(g: dict, user: UserContext) -> None:
     # the connecting admin's sub (an admin never edits another admin's).
     for eng in g["engines"].values():
         if eng.get("owner_sub") not in ("", user.sub):
-            raise HTTPException(403, "Not your endpoint")
+            raise HTTPException(403, "Another admin connected this local model server. Only they can change it.")
 
 
 def _annotate_local_group(g: dict, user: UserContext) -> dict:
@@ -630,12 +630,12 @@ def _own_endpoint_conflict(groups: list[dict], owner_sub: str, provider: str,
             if eng is not None and eng.get("owner_sub") == owner_sub:
                 return (
                     f"You already connected {g['endpoint_url']} for this provider on "
-                    f"{layer}: one endpoint per provider and engine, remove that one first"
+                    f"{layer}. An engine takes one server per provider. Remove that one first."
                 )
     return ""
 
 
-_RACED_MSG = "An endpoint for this provider was just connected on that engine: reload the list"
+_RACED_MSG = "A server for this provider was just connected on that engine. Reload the list."
 
 
 async def _local_endpoint_changed(layers) -> None:
@@ -657,10 +657,10 @@ async def admin_add_local_endpoint(
         raise HTTPException(400, _CLOUD_LOCAL_MSG)
     layers = [layer for layer in dict.fromkeys(req.layers) if layer]
     if not layers:
-        raise HTTPException(400, "Pick at least one engine for the endpoint")
+        raise HTTPException(400, "Pick at least one engine for this server.")
     bad = [layer for layer in layers if layer not in _layers_with_auth_type("local_endpoint")]
     if bad:
-        raise HTTPException(400, f"Local endpoints cannot serve: {', '.join(bad)}")
+        raise HTTPException(400, f"A local model server cannot serve {', '.join(bad)}.")
     # Every named engine must declare the provider as a LOCAL one (a
     # contract test keeps one id's kind and api_path equal across engines).
     entries = [provider_entry(capabilities_for_path(layer), req.provider) for layer in layers]
@@ -668,7 +668,7 @@ async def admin_add_local_endpoint(
         raise HTTPException(400, f"Invalid local provider: {req.provider}")
     url = subscription_store.normalize_endpoint_url(req.endpoint_url)
     if not url:
-        raise HTTPException(400, "endpoint_url required")
+        raise HTTPException(400, "Enter the address of the local model server.")
     api_path = cast("dict", entries[0]).get("api_path") or ""
     if api_path and not url.lower().endswith(api_path):
         # The provider's OpenAI-compatible API answers under this path (Ollama:
@@ -683,7 +683,7 @@ async def admin_add_local_endpoint(
     def _job() -> str:
         groups = subscription_store.list_local_endpoint_groups()
         if any(g["group"] == key for g in groups):
-            return "This endpoint is already connected — use its engine checkboxes"
+            return "This server is already connected. Tick its engines in its row instead."
         conflict = _own_endpoint_conflict(groups, user.sub, req.provider, layers)
         if conflict:
             return conflict
@@ -720,7 +720,7 @@ async def admin_set_local_endpoint_engine(
     hidden from the pickers while no active row serves their provider."""
     require_admin(user)
     if req.layer not in _layers_with_auth_type("local_endpoint"):
-        raise HTTPException(400, f"Local endpoints cannot serve: {req.layer}")
+        raise HTTPException(400, f"A local model server cannot serve {req.layer}.")
 
     def _job() -> str:
         g = _local_group(group)
@@ -776,9 +776,8 @@ async def admin_delete_local_endpoint(
             busy.append(f"{layer} ({live})")
     if busy and not force:
         raise HTTPException(
-            409, f"Endpoint has live sessions on {', '.join(busy)}. Wait for "
-            "them to close, or delete with force=true to move them to another "
-            "subscription.",
+            409, f"This local model server is in use on {', '.join(busy)}. Wait for "
+            "that work to end, or remove the server anyway.",
         )
 
     def _delete_job() -> None:
@@ -807,7 +806,7 @@ async def admin_list_models(
 
     def _job() -> list[dict]:
         if caps:
-            subscription_store.sync_builtin_models(layer, caps.get("models", []))
+            subscription_store.sync_builtin_models(layer, caps.get("models", []), config.MODEL_SUCCESSORS)
         return subscription_store.list_models(layer=layer)
 
     return {"models": await run_db(_job)}
@@ -823,7 +822,7 @@ async def admin_add_model(
     if layer not in _valid_layers():
         raise HTTPException(400, f"Invalid layer: {layer}")
     if not req.model_id or not req.display_name:
-        raise HTTPException(400, "model_id and display_name required")
+        raise HTTPException(400, "Enter the model's ID and its display name.")
     _validate_tier_fields(req.tier, req.good_at)
     model = await run_db(
         subscription_store.add_model,
@@ -941,7 +940,7 @@ async def admin_toggle_model(
                 raise HTTPException(404, "Model not found")
             if row.get("is_builtin"):
                 raise HTTPException(
-                    400, "A builtin model's tier comes with the platform; tag custom models only")
+                    400, "A built-in model's tier comes with OtoDock. Set the tier of the models you added.")
             _validate_tier_fields(req.tier, req.good_at)
         return subscription_store.update_model(
             model_id,
@@ -1089,12 +1088,12 @@ async def user_add_subscription(
             400, f"API keys can be added on {', '.join(eligible) or 'no engine'}",
         )
     if req.auth_type != "api_key":
-        raise HTTPException(400, "Only api_key is supported for user subscriptions")
+        raise HTTPException(400, "Your own account on this engine takes an API key.")
     if req.provider != provider:
         raise HTTPException(400, f"provider must be {provider} for {layer}")
     api_key = (req.api_key or "").strip()
     if not api_key:
-        raise HTTPException(400, "api_key is required")
+        raise HTTPException(400, "Enter the API key.")
 
     try:
         sub = await run_db(
@@ -1142,7 +1141,7 @@ async def user_update_subscription(
         if not sub or sub.get("owner_sub") != user.sub:
             raise HTTPException(404, "Subscription not found")
         if req.contribute_platform is not None and not roles.is_admin(user.role):
-            raise HTTPException(403, "Only admins can change agent-pool contribution")
+            raise HTTPException(403, "Only an admin can change whether this account is shared with agents.")
         return subscription_store.update_subscription(
             sub_id,
             label=req.label,

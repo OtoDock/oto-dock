@@ -76,8 +76,8 @@ export function CreateTriggerModal({ agent, onClose, canCreateAgentScope }: { ag
     () => tasks.filter((t) => t.task_type === TASK_KIND.TRIGGER && t.scope === scope),
     [tasks, scope],
   )
-  // Apps with a server that declared on_trigger handlers, in this scope
-  // (APPS.md "Handlers"): the fire wakes the handler instead of a task.
+  // Apps with a server that declared on_trigger handlers, in this scope:
+  // the fire wakes the handler instead of a task.
   const [appTarget, setAppTarget] = useState('')   // "<slug>|<handler>"
   // A subscription, an app handler and a task each belong to one scope:
   // a scope change drops the picks made for the other, which the select no

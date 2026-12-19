@@ -300,8 +300,6 @@ async def test_the_resume_gates_name_the_agent_so_an_unlistable_agents_folder_lo
     (day / "rollout-2026-11-13T00-00-00-tid-9.jsonl").write_text(json.dumps(meta) + "\n")
     temp_db.create_chat("ul1", "user-admin", "ag")
     temp_db.update_chat("ul1", session_id="sess-ul1", codex_thread_id="tid-9")
-    monkeypatch.setattr("core.session.session_state.get_session_codex_dir",
-                        lambda sid: {"home": str(home)} if sid == "sess-ul1" else None)
     cfg = AgentConfig(agent_name="ag", interactive=True, resume=False, resume_handle="tid-9",
                       sandbox_host_claude_dir=str(home), permission_mode="auto")
     layer = CodexCLIExecutionLayer()

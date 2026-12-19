@@ -12,14 +12,25 @@ heal path works over the socket alone.
 Skipped without a usable docker daemon or the pinned image (never pulled here).
 Each test owns one Postgres and chains its cases: under xdist the functions of
 a module land on different workers, so a case cannot depend on a sibling.
+
+A stack's names carry the suite's run (``OTO_TEST_RUN_ID``: the run's start
+and its controller's process) and the worker. A stack removes itself when the
+test ends, when the process is told to stop (TERM, HUP) and, for a run killed
+outright, at the next run's start, which removes the stacks of runs that are
+gone and keeps those of runs still going.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 import uuid
+from datetime import datetime
 
 import pytest
 import yaml
@@ -32,6 +43,16 @@ _COMPOSE = REPO_ROOT / "docker-compose.yml"
 _SOCK = "/var/run/postgresql"
 _APP_PW = "app-pw-" + uuid.uuid4().hex[:12]
 _SUPER_Q = "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+_PREFIX = "b2t-"
+_RUN = os.environ["OTO_TEST_RUN_ID"]
+_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "main")
+# A name made before the names carried their run: removed only once older than
+# any run of this module can be (its tests stop at 300 s).
+_UNNAMED_RUN_AGE_S = 3600
+# The removals inside a signal handler: short, the process is on its way out.
+_SIGNAL_RM_TIMEOUT_S = 10
+# A start's sweep of earlier runs: a slow daemon leaves them to the next start.
+_SWEEP_TIMEOUT_S = 30
 
 
 def _docker(*args: str, input: str | None = None, check: bool = True, timeout: int = 90):
@@ -67,7 +88,131 @@ def image() -> str:
     img = _image()
     if _docker("image", "inspect", img, check=False).returncode != 0:
         pytest.skip(f"{img} is not present locally (docker pull {img})")
+    _reap_leftovers()
     return img
+
+
+def _process_started(pid: int) -> float | None:
+    """When a process started, in seconds of the epoch; None when unknown."""
+    try:
+        ticks = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+        boot = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _run_alive(run: str) -> bool:
+    """Whether the run named by an ``OTO_TEST_RUN_ID`` still goes: its controller
+    lives, and is the process that started the run, not a later one that took its
+    number."""
+    try:
+        started, pid = int(run[:8], 16), int(run[8:], 16)
+    except ValueError:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    born = _process_started(pid)
+    return born is None or born <= started + 2
+
+
+# Docker's times: "2026-11-20T04:21:56.748547471Z" (a container),
+# "2026-11-06 19:34:22.862055893 +0000 UTC" (a network), "2026-11-14T11:22:08Z" (a volume).
+_DOCKER_TIME = re.compile(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)")
+
+
+def _epoch(raw: str) -> float | None:
+    m = _DOCKER_TIME.match(raw.strip())
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)[:3] + ":" + m.group(3)[-2:]
+    return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{zone}").timestamp()
+
+
+def _created(kind: str, name: str) -> float | None:
+    field = "{{.CreatedAt}}" if kind == "volume" else "{{.Created}}"
+    inspect = ["inspect"] if kind == "container" else [kind, "inspect"]
+    try:
+        return _epoch(_docker(*inspect, "-f", field, name, check=False, timeout=_SWEEP_TIMEOUT_S).stdout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _gone(kind: str, name: str) -> bool:
+    """Whether a stack's object belongs to no run that still goes."""
+    parts = name.split("-")
+    if len(parts) == 5:                     # b2t-<run>-<worker>-<id>-<what>
+        return not _run_alive(parts[1])
+    if len(parts) == 3:                     # b2t-<id>-<what>, before names carried their run
+        made = _created(kind, name)
+        return made is not None and time.time() - made > _UNNAMED_RUN_AGE_S
+    return False
+
+
+def _reap_leftovers() -> list[str]:
+    """Remove what killed runs left: containers first, then what they held. What
+    docker does not answer in time is left to the next start."""
+    listings = (("container", ["ps", "-a", "--format", "{{.Names}}"], ["rm", "-f", "-v"]),
+                ("network", ["network", "ls", "--format", "{{.Name}}"], ["network", "rm"]),
+                ("volume", ["volume", "ls", "--format", "{{.Name}}"], ["volume", "rm"]))
+    removed = []
+    for kind, listing, remove in listings:
+        try:
+            names = _docker(*listing, "--filter", f"name={_PREFIX}", check=False, timeout=_SWEEP_TIMEOUT_S).stdout.split()
+        except subprocess.TimeoutExpired:
+            continue
+        for name in names:
+            if name.startswith(_PREFIX) and _gone(kind, name):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _docker(*remove, name, check=False, timeout=_SWEEP_TIMEOUT_S)
+                    removed.append(name)
+    return removed
+
+
+# The stacks of this process still open, and the handlers they replaced: the
+# handlers go in with the first stack and come back with the last, so stacks
+# closed in any order leave them as they were.
+_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+_OPEN: list[_Stack] = []
+_PREVIOUS: dict[int, object] = {}
+
+
+def _on_signal(signum, frame) -> None:
+    """Remove every open stack, then let the signal do what it did before."""
+    previous = _PREVIOUS.get(signum)
+    try:
+        for stack in list(_OPEN):
+            stack.close(timeout=_SIGNAL_RM_TIMEOUT_S)
+    finally:
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            os.kill(os.getpid(), signum)
+
+
+def _watch(stack: _Stack) -> None:
+    """Remove the stacks on TERM and HUP too, which end the process with no
+    finally: a run timed out from outside, a terminal closed. A signal the
+    process ignores (a run under nohup) ends nothing, so it is left alone and
+    the stacks stay for their tests."""
+    if not _PREVIOUS and threading.current_thread() is threading.main_thread():
+        for signum in _SIGNALS:
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                _PREVIOUS[signum] = signal.signal(signum, _on_signal)
+    _OPEN.append(stack)
+
+
+def _unwatch(stack: _Stack) -> None:
+    if stack in _OPEN:
+        _OPEN.remove(stack)
+    if not _OPEN:
+        for signum, previous in _PREVIOUS.items():
+            signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+        _PREVIOUS.clear()
 
 
 class _Stack:
@@ -77,10 +222,12 @@ class _Stack:
         uid = uuid.uuid4().hex[:8]
         self.image = image
         self.script = script
-        self.net = f"b2t-{uid}-net"
-        self.sock = f"b2t-{uid}-sock"
-        self.pg = f"b2t-{uid}-pg"
+        name = f"{_PREFIX}{_RUN}-{_WORKER}-{uid}"
+        self.net = f"{name}-net"
+        self.sock = f"{name}-sock"
+        self.pg = f"{name}-pg"
         self._up: list[str] = []
+        _watch(self)
         try:
             _docker("network", "create", "--internal", self.net)
             self._up.append("net")
@@ -142,14 +289,16 @@ class _Stack:
         _docker("start", self.pg)
         self.wait_tcp()
 
-    def close(self) -> None:
-        if "pg" in self._up:
-            _docker("rm", "-f", "-v", self.pg, check=False)
-        if "net" in self._up:
-            _docker("network", "rm", self.net, check=False)
-        if "sock" in self._up:
-            _docker("volume", "rm", self.sock, check=False)
+    def close(self, timeout: int = 90) -> None:
+        """Remove what the stack made. A removal docker does not finish in time is
+        left to the next run's start."""
+        for part, remove in (("pg", ("rm", "-f", "-v", self.pg)), ("net", ("network", "rm", self.net)),
+                             ("sock", ("volume", "rm", self.sock))):
+            if part in self._up:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _docker(*remove, check=False, timeout=timeout)
         self._up.clear()
+        _unwatch(self)
 
 
 def _ok(r: subprocess.CompletedProcess) -> str:
@@ -383,3 +532,181 @@ def test_an_unusable_public_schema_stops_db_init_with_the_fix(image):
         assert "can use and create in schema public" in out
     finally:
         st.close()
+
+
+# --- what a stack leaves, against a docker of the test's own ------------------
+#
+# These reach no container engine: PATH holds the fake alone, so a missing fake
+# is a FileNotFoundError, never the real binary.
+
+_FAKE_DOCKER = r'''#!{python}
+import json, os, sys, time
+args = sys.argv[1:]
+path = os.environ["FAKE_DOCKER_STATE"]
+state = json.load(open(path)) if os.path.exists(path) else {"container": {}, "network": {}, "volume": {}}
+with open(os.environ["FAKE_DOCKER_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\n")
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+kinds = {("network", "create"): "network", ("volume", "create"): "volume"}
+removes = {("rm", "-f"): "container", ("network", "rm"): "network", ("volume", "rm"): "volume"}
+lists = {("ps", "-a"): "container", ("network", "ls"): "network", ("volume", "ls"): "volume"}
+head = tuple(args[:2])
+if head in kinds:
+    state[kinds[head]][args[-1]] = now
+elif head == ("run", "-d"):
+    state["container"][args[args.index("--name") + 1]] = now
+elif head in removes:
+    state[removes[head]].pop(args[-1], None)
+elif head in lists:
+    prefix = next((a.split("=", 1)[1] for a in args if a.startswith("name=")), "")
+    print("\n".join(n for n in state[lists[head]] if n.startswith(prefix)))
+elif args[0] == "inspect" and "{{.State.Running}}" in args:
+    print("true")
+elif args[0] == "inspect" or args[1:2] == ["inspect"]:
+    kind = "container" if args[0] == "inspect" else args[0]
+    print(state[kind].get(args[-1], ""))
+elif args[0] != "exec":
+    sys.exit(1)
+json.dump(state, open(path, "w"))
+'''
+
+
+@pytest.fixture
+def fake_docker(tmp_path, monkeypatch):
+    import sys
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text(_FAKE_DOCKER.replace("{python}", sys.executable))
+    (bin_dir / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("FAKE_DOCKER_STATE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("FAKE_DOCKER_LOG", str(tmp_path / "docker.log"))
+    assert shutil.which("docker") == str(bin_dir / "docker")
+    # This test's own open stacks and saved handlers: a stack another test of the
+    # worker left open (one cut by the suite's timeout) changes nothing here.
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_OPEN", [])
+    monkeypatch.setattr(module, "_PREVIOUS", {})
+    return tmp_path
+
+
+def _state(world) -> dict:
+    import json
+    path = world / "state.json"
+    return json.loads(path.read_text()) if path.exists() else {"container": {}, "network": {}, "volume": {}}
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_stack_told_to_stop_removes_itself_before_the_process_ends(fake_docker, signum):
+    # A run timed out from outside, or a terminal closed: no finally runs.
+    import sys
+    # The child sets both signals to their default first: a run started under
+    # nohup hands its children SIGHUP ignored.
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time\nfrom tests.deploy import test_db_init_converge as t\n"
+                               "signal.signal(signal.SIGTERM, signal.SIG_DFL)\nsignal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+                               "t._Stack('img', bootstrap_user='otodock_admin', script='true')\n"
+                               "print('up', flush=True)\ntime.sleep(120)\n"],
+        cwd=str(REPO_ROOT / "proxy"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "up", child.stderr.read()
+        assert all(len(v) == 1 for v in _state(fake_docker).values())
+        child.send_signal(signum)
+        child.wait(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == -signum
+    assert _state(fake_docker) == {"container": {}, "network": {}, "volume": {}}
+
+
+def test_a_stack_closed_puts_the_handlers_back(fake_docker):
+    before = signal.getsignal(signal.SIGTERM)
+    st = _Stack("img", bootstrap_user="otodock_admin", script="true")
+    assert signal.getsignal(signal.SIGTERM) == _on_signal
+    assert st.net.startswith(f"{_PREFIX}{_RUN}-{_WORKER}-") and len(st.net.split("-")) == 5
+    st.close()
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_signal_the_process_ignores_leaves_the_stack_to_its_test(fake_docker):
+    # Under nohup a closed terminal ends nothing: the test goes on and needs its stack.
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        st = _Stack("img", bootstrap_user="otodock_admin", script="true")
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN and list(_PREVIOUS) == [signal.SIGTERM]
+        st.close()
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_removal_docker_does_not_finish_leaves_the_rest_to_go(fake_docker, monkeypatch):
+    st = _Stack("img", bootstrap_user="otodock_admin", script="true")
+    real = subprocess.run
+
+    def slow_rm(args, **kw):
+        if args[1:3] == ["rm", "-f"]:
+            raise subprocess.TimeoutExpired(args, kw.get("timeout"))
+        return real(args, **kw)
+    monkeypatch.setattr(subprocess, "run", slow_rm)
+    st.close(timeout=1)
+    left = _state(fake_docker)
+    assert list(left["container"]) == [st.pg] and left["network"] == {} and left["volume"] == {}
+
+
+def test_a_start_removes_the_stacks_of_runs_that_are_gone_and_keeps_the_others(fake_docker):
+    import json
+    import sys
+    gone_pid = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone_pid.wait()
+    now = time.time()
+    me_born = _process_started(os.getpid())
+    runs = {
+        "gone": f"{int(now) - 100:08x}{gone_pid.pid:x}",              # its controller ended
+        "reused": f"{int(me_born) - 1000:08x}{os.getpid():x}",       # a later process took its number
+        "live": _RUN,                                                  # this run
+        "other-user": f"{int(now) - 100:08x}1",                        # pid 1: not ours to signal, so alive
+    }
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 2 * _UNNAMED_RUN_AGE_S))
+    fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    state = {"container": {}, "network": {}, "volume": {}}
+    for label, run in runs.items():
+        for kind, what in (("container", "pg"), ("network", "net"), ("volume", "sock")):
+            state[kind][f"{_PREFIX}{run}-gw0-{label[:4]}abcd-{what}"] = fresh
+    state["network"].update({f"{_PREFIX}0a1b2c3d-net": old, f"{_PREFIX}4e5f6a7b-net": fresh, "otodock-net": old})
+    (fake_docker / "state.json").write_text(json.dumps(state))
+    removed = _reap_leftovers()
+    left = _state(fake_docker)
+    for kind in ("container", "network", "volume"):
+        names = set(left[kind])
+        assert not [n for n in names if runs["gone"] in n or runs["reused"] in n], kind
+        assert [n for n in names if runs["live"] in n] and [n for n in names if runs["other-user"] in n], kind
+    assert f"{_PREFIX}0a1b2c3d-net" in removed and f"{_PREFIX}4e5f6a7b-net" in left["network"]
+    assert "otodock-net" in left["network"]
+    # Containers first: a network or a volume a container holds cannot go before it.
+    log = [json.loads(line) for line in (fake_docker / "docker.log").read_text().splitlines()]
+    removes = [a for a in log if a[:2] in (["rm", "-f"], ["network", "rm"], ["volume", "rm"])]
+    assert [a[0] for a in removes[:2]] == ["rm", "rm"] and removes[-1][:2] == ["volume", "rm"]
+
+
+def test_stacks_closed_in_any_order_leave_the_handlers_as_they_were(fake_docker):
+    before = signal.getsignal(signal.SIGTERM)
+    first = _Stack("img", bootstrap_user="otodock_admin", script="true")
+    second = _Stack("img", bootstrap_user="otodock_admin", script="true")
+    first.close()
+    assert signal.getsignal(signal.SIGTERM) == _on_signal and _OPEN == [second]
+    second.close()
+    assert signal.getsignal(signal.SIGTERM) == before and _OPEN == [] and _PREVIOUS == {}
+
+
+def test_a_start_whose_docker_does_not_answer_goes_on(fake_docker, monkeypatch):
+    # The module's first fixture sweeps: a slow daemon must not fail every real test.
+    real = subprocess.run
+
+    def silent(args, **kw):
+        if args[0] == "docker":
+            raise subprocess.TimeoutExpired(args, kw.get("timeout"))
+        return real(args, **kw)
+    monkeypatch.setattr(subprocess, "run", silent)
+    assert _reap_leftovers() == []

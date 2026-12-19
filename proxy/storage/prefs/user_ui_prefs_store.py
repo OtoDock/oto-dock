@@ -111,8 +111,8 @@ def upsert_prefs(user_sub: str, data: dict) -> dict:
     merged = {**get_prefs(user_sub), **data}
     if len(json.dumps(merged)) > _MERGED_PREFS_MAX_BYTES:
         raise ValueError(
-            f"ui-prefs bag would exceed {_MERGED_PREFS_MAX_BYTES} bytes — "
-            f"remove stale keys before adding more"
+            f"Your saved screen settings would pass {_MERGED_PREFS_MAX_BYTES} bytes, "
+            "so this change was not saved."
         )
     now = _now()
     with get_conn() as conn:

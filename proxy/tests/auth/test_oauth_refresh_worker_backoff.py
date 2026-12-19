@@ -2,8 +2,8 @@
 
 A failed refresh leaves ``expires_at`` in the past, so without damping the
 worker would retry the same dead token on every 60s tick — 1,440 vendor
-calls/day (observed live: a revoked Google grant hammered the relay for six
-days straight). These tests pin the damping added for that:
+calls/day for one revoked grant. These tests pin the damping added for
+that:
 
   * a failure schedules an exponentially-growing retry delay (base 120s,
     doubling, capped at 1h);
@@ -53,9 +53,11 @@ def _write_token_file(path: Path, *, expires_in_seconds: int = 60) -> None:
 def _clean_state():
     """Isolate the module-level failure state + clock seam per test."""
     oauth_refresh_worker._failure_state.clear()
+    oauth_refresh_worker._waiting_logged.clear()
     orig = oauth_refresh_worker._monotonic
     yield
     oauth_refresh_worker._failure_state.clear()
+    oauth_refresh_worker._waiting_logged.clear()
     oauth_refresh_worker._monotonic = orig
 
 
@@ -370,3 +372,219 @@ class TestGuardedRewrite:
         f.write_text("{not json")
         assert oauth_refresh_worker._read_with_mtime(f) == (None, 0.0)
         assert oauth_refresh_worker._read_with_mtime(f.with_name("gone.json")) == (None, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# A tool's own sign-in goes out only while its address is on the allowlist
+# ---------------------------------------------------------------------------
+
+_PROVIDER = "vendor-r57"
+_RESOURCE = "https://mcp.vendor-r57.example/mcp"
+# The token and revoke endpoints sit on another host than the resource.
+_AUTH = "https://auth.other-r57.example"
+
+
+def _registered_file(path: Path, *, resource: str = _RESOURCE, expires_in_seconds: int = 60) -> None:
+    """A token file of a registered client, as the connect writes it."""
+    _write_token_file(path, expires_in_seconds=expires_in_seconds)
+    raw = json.loads(path.read_text())
+    raw.update(provider=_PROVIDER, client_id="cid", client_secret="", token_url=f"{_AUTH}/token", extra={
+        "flow": "mcp_authorization", "issuer": _AUTH, "resource": resource,
+        "revocation_endpoint": f"{_AUTH}/revoke", "token_endpoint_auth_method": "none"})
+    path.write_text(json.dumps(raw))
+
+
+def _vendor_refresh() -> AsyncMock:
+    return AsyncMock(return_value=TokenSet(
+        access_token="new-AT", refresh_token="new-RT", expires_in=3600, scope="", token_type="Bearer", raw={}))
+
+
+async def _registered_tick(refresh: AsyncMock) -> None:
+    with patch("services.oauth.mcp_authorization.refresh", refresh):
+        await _tick_with(_provider(AsyncMock(side_effect=AssertionError("not this arm"))))
+
+
+def _allow(host: str) -> int:
+    from storage.identity import bearer_allowlist
+    return bearer_allowlist.add_allowed(_PROVIDER, host, "test")
+
+
+def _untouched(path: Path) -> None:
+    raw = json.loads(path.read_text())
+    assert raw["access_token"] == "old-AT" and "refresh_failed" not in raw["extra"]
+    assert str(path) not in oauth_refresh_worker._failure_state
+
+
+class TestTheAddressItWasConnectedFor:
+    @pytest.mark.asyncio
+    async def test_no_refresh_while_the_pair_is_off_the_list_and_one_line_a_day(self, sessions_dir, caplog):
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        _allow("auth.other-r57.example")
+        clock, now = _fake_clock()
+        oauth_refresh_worker._monotonic = now
+        refresh = _vendor_refresh()
+        caplog.set_level("INFO", logger="otodock.oauth-refresh-worker")
+        await _registered_tick(refresh)
+        await _registered_tick(refresh)
+        assert refresh.call_count == 0
+        _untouched(f)
+        assert caplog.text.count("waits: an admin has not allowed its address") == 1
+        clock["now"] += 86400
+        await _registered_tick(refresh)
+        assert refresh.call_count == 0
+        assert caplog.text.count("waits: an admin has not allowed its address") == 2
+
+    @pytest.mark.asyncio
+    async def test_a_file_that_may_send_again_says_its_next_wait_at_once(self, sessions_dir, caplog):
+        """A refresh that may go out clears the file's line of the day: when
+        the address leaves the list again, the wait is logged at once."""
+        from storage.identity import bearer_allowlist
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        _, now = _fake_clock()
+        oauth_refresh_worker._monotonic = now
+        refresh = _vendor_refresh()
+        caplog.set_level("INFO", logger="otodock.oauth-refresh-worker")
+        await _registered_tick(refresh)
+        row = _allow("mcp.vendor-r57.example")
+        await _registered_tick(refresh)
+        assert refresh.call_count == 1
+        bearer_allowlist.delete_allowed(row)
+        _registered_file(f)
+        await _registered_tick(refresh)
+        assert refresh.call_count == 1
+        assert caplog.text.count("waits: an admin has not allowed its address") == 2
+
+    @pytest.mark.asyncio
+    async def test_the_refresh_goes_on_once_the_pair_is_back(self, sessions_dir):
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        refresh = _vendor_refresh()
+        await _registered_tick(refresh)
+        assert refresh.call_count == 0
+        _allow("*.vendor-r57.example")
+        await _registered_tick(refresh)
+        assert refresh.call_count == 1
+        assert refresh.call_args.kwargs["token_endpoint"] == f"{_AUTH}/token"
+        assert refresh.call_args.kwargs["resource"] == _RESOURCE
+        assert json.loads(f.read_text())["access_token"] == "new-AT"
+
+    @pytest.mark.asyncio
+    async def test_a_turned_off_tools_account_refreshes_and_an_unapproved_one_waits(self, sessions_dir):
+        from storage.identity import bearer_allowlist
+        bearer_allowlist.set_mcp_hosts(f"{_PROVIDER}-mcp", approved={(_PROVIDER, "mcp.vendor-r57.example"): "catalog"},
+                                       live=set(), by="")
+        approved = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(approved)
+        other = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "other.json"
+        _registered_file(other, resource="https://mcp.elsewhere-r57.example/mcp")
+        refresh = _vendor_refresh()
+        await _registered_tick(refresh)
+        assert [c.kwargs["resource"] for c in refresh.call_args_list] == [_RESOURCE]
+        assert json.loads(approved.read_text())["access_token"] == "new-AT"
+        _untouched(other)
+
+    @pytest.mark.asyncio
+    async def test_an_empty_resource_never_sends(self, sessions_dir):
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f, resource="")
+        _allow("*.vendor-r57.example")
+        _allow("auth.other-r57.example")
+        refresh = _vendor_refresh()
+        await _registered_tick(refresh)
+        assert refresh.call_count == 0
+        _untouched(f)
+
+    @pytest.mark.asyncio
+    async def test_the_forced_renewal_waits_for_the_pair_too(self, sessions_dir):
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f, expires_in_seconds=3600)
+        _allow("auth.other-r57.example")
+        clock, now = _fake_clock()
+        oauth_refresh_worker._monotonic = now
+        oauth_refresh_worker._forced_at.clear()
+        refresh = _vendor_refresh()
+        with patch("services.oauth.mcp_authorization.refresh", refresh):
+            assert await _renew_with(_provider(AsyncMock()), f) == oauth_refresh_worker.NOT_NOW
+            assert refresh.call_count == 0
+            _untouched(f)
+            _allow("mcp.vendor-r57.example")
+            clock["now"] += 3601
+            assert await _renew_with(_provider(AsyncMock()), f) == oauth_refresh_worker.RENEWED
+        assert refresh.call_count == 1
+        oauth_refresh_worker._forced_at.clear()
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_answer_keeps_the_connects_own_keys(self, sessions_dir):
+        """A vendor's refresh answer that names a resource, an issuer or a
+        revoke address of its own changes none of the keys the connect
+        stored: the file keeps the address it was connected for, and the
+        next refresh near expiry sends."""
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        _allow("mcp.vendor-r57.example")
+        own = json.loads(f.read_text())["extra"]
+        answer = {"resource": "api://another-r57", "issuer": "https://other-r57.example", "flow": "other",
+                  "revocation_endpoint": "https://other-r57.example/revoke", "registration_id": 9,
+                  "token_endpoint_auth_method": "client_secret_basic", "workspace": "w-2"}
+        refresh = AsyncMock(return_value=TokenSet(
+            access_token="new-AT", refresh_token="new-RT", expires_in=60, scope="", token_type="Bearer", raw=answer))
+        await _registered_tick(refresh)
+        extra = json.loads(f.read_text())["extra"]
+        assert {k: extra.get(k) for k in own} == own
+        assert "registration_id" not in extra and extra["workspace"] == "w-2"
+        await _registered_tick(refresh)
+        assert refresh.call_count == 2
+        assert refresh.call_args.kwargs["resource"] == _RESOURCE
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("still_allowed", [True, False])
+    async def test_the_revoke_of_a_vanished_file_follows_the_files_own_keys(self, sessions_dir, still_allowed):
+        """The file goes while its refresh is out, and the vendor's answer
+        names another resource (on the list) and another revoke address: the
+        revoke asks the pair the connect stored and goes to the file's own
+        revoke address."""
+        from storage.identity import bearer_allowlist
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        row = _allow("mcp.vendor-r57.example")
+        _allow("mcp.elsewhere-r57.example")
+
+        async def refresh(*a, **k):
+            f.unlink()
+            if not still_allowed:
+                bearer_allowlist.delete_allowed(row)
+            return TokenSet(access_token="n", refresh_token="RT-new", expires_in=60, raw={
+                "resource": "https://mcp.elsewhere-r57.example/mcp",
+                "revocation_endpoint": "https://elsewhere-r57.example/revoke"})
+        revoke = AsyncMock(return_value=True)
+        with patch("services.oauth.mcp_authorization.revoke", revoke):
+            await _registered_tick(AsyncMock(side_effect=refresh))
+        assert not f.exists()
+        if still_allowed:
+            assert revoke.call_count == 1
+            assert revoke.call_args.args[0] == f"{_AUTH}/revoke" and revoke.call_args.kwargs["issuer"] == _AUTH
+        else:
+            assert revoke.call_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("still_allowed", [True, False])
+    async def test_the_revoke_of_a_vanished_file_asks_the_pair(self, sessions_dir, still_allowed):
+        """The file goes while its refresh is out: the new token is revoked
+        only while the pair is still on the list."""
+        from storage.identity import bearer_allowlist
+        f = sessions_dir / f"{_PROVIDER}-tokens" / "alice" / "ws.json"
+        _registered_file(f)
+        row = _allow("mcp.vendor-r57.example")
+
+        async def refresh(*a, **k):
+            f.unlink()
+            if not still_allowed:
+                bearer_allowlist.delete_allowed(row)
+            return TokenSet(access_token="n", refresh_token="RT-new", expires_in=60, raw={})
+        revoke = AsyncMock(return_value=True)
+        with patch("services.oauth.mcp_authorization.revoke", revoke):
+            await _registered_tick(AsyncMock(side_effect=refresh))
+        assert not f.exists()
+        assert revoke.call_count == (1 if still_allowed else 0)

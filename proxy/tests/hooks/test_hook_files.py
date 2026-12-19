@@ -1,5 +1,5 @@
-"""The hook files the platform writes for both CLIs (HOOKS.md "The hook
-files" and "Trust"): the same four events and four scripts per scope, the
+"""The hook files the platform writes for both CLIs:
+the same four events and four scripts per scope, the
 Codex object schema, the Stop hook's long timeout, and the stale-trust
 assertions — nothing the platform writes can make a Codex hook silently
 untrusted, and the TUI and app-server spawns carry their bypass."""
@@ -62,9 +62,10 @@ def test_a_failed_call_runs_the_forwarder_too():
     command, a missing file, an MCP error): both name the forwarder, the
     card's one source on a headless chat, with the same timeout and no
     block on a forwarder failure."""
+    from core.layers.cli.cli_start_settings import TOOL_RESULT_EVENTS
     s = cli_cd.build_settings("/users/alice/.claude")
-    assert cli_cd.TOOL_RESULT_EVENTS == ("PostToolUse", "PostToolUseFailure")
-    for ev in cli_cd.TOOL_RESULT_EVENTS:
+    assert TOOL_RESULT_EVENTS == ("PostToolUse", "PostToolUseFailure")
+    for ev in TOOL_RESULT_EVENTS:
         (group,) = s["hooks"][ev]
         (hook,) = group["hooks"]
         assert group["matcher"] == ""
@@ -73,20 +74,24 @@ def test_a_failed_call_runs_the_forwarder_too():
         assert "onFailure" not in hook
 
 
-def test_the_satellite_names_the_same_result_events():
+def test_the_satellite_names_the_same_result_events(tmp_path):
     """A paired computer's satellite writes its own settings
-    (``cli_session._write_cli_hooks``): its list of the result events is the
-    proxy's, read from the file as a literal."""
+    (``cli_session._write_cli_hooks``) from the vendored builder: the result
+    events its file names the forwarder on are the platform's list, and the
+    program keeps no list of its own."""
     import ast
 
+    from core.layers.cli.cli_start_settings import TOOL_RESULT_EVENTS
+    from satellite.sessions import cli_session
     from tests._paths import REPO_ROOT
+    cli_session._write_cli_hooks(tmp_path)
+    hooks = json.loads((tmp_path / "settings.json").read_text())["hooks"]
+    named = [ev for ev, groups in hooks.items()
+             if groups[0]["hooks"][0]["command"].endswith('tool_result_forwarder.py"')]
+    assert tuple(named) == TOOL_RESULT_EVENTS
     tree = ast.parse((REPO_ROOT / "satellite" / "sessions" / "cli_session.py").read_text(encoding="utf-8"))
-    twin = None
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "TOOL_RESULT_EVENTS" for t in node.targets):
-            twin = ast.literal_eval(node.value)
-    assert twin == cli_cd.TOOL_RESULT_EVENTS
+    assert not [node for node in tree.body if isinstance(node, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "TOOL_RESULT_EVENTS" for t in node.targets)]
 
 
 def test_codex_hooks_json_is_an_object_with_the_same_four_events():
@@ -153,7 +158,7 @@ def test_both_dirs_carry_the_four_scripts_per_scope(tmp_path, monkeypatch, scope
 def test_a_second_start_of_the_scope_replaces_no_bound_file(tmp_path, monkeypatch, scope, username):
     """A replace detaches the read-only bind a running sandbox holds on the
     name, so the files the sandbox binds by name hold nothing a later start
-    of the same scope could change (SANDBOX.md)."""
+    of the same scope could change."""
     _agents(tmp_path, monkeypatch)
     monkeypatch.setattr(
         "core.sandbox.skills_materializer.materialize_skills_for_sandbox",
@@ -220,8 +225,7 @@ def test_the_wrapper_directory_holds_exactly_the_wrappers_after_a_spawn(tmp_path
 class TestWriteIfChanged:
     """The hook files are written at every session start; a sibling session
     of the scope may launch a hook from them at that moment. An unchanged
-    file is not touched, a changed one replaced whole (HOOKS.md "The hook
-    files")."""
+    file is not touched, a changed one replaced whole."""
 
     def test_an_unchanged_file_keeps_its_inode_and_mtime(self, tmp_path):
         f = tmp_path / "permission_gate.py"
@@ -380,7 +384,7 @@ def stat_is_reg(st) -> bool:
 
 def test_no_writer_emits_a_codex_trust_table():
     """Trust is the per-invocation bypass, never a ``[hooks.state]`` hash a
-    later edit would silently stale (HOOKS.md "Trust")."""
+    later edit would silently stale."""
     from pathlib import Path
     root = Path(app_config.BASE_DIR)
     writers = [
@@ -396,16 +400,20 @@ def test_no_writer_emits_a_codex_trust_table():
 
 def test_the_two_codex_spawns_carry_their_bypass():
     from pathlib import Path
+
+    from core.layers.codex.spawn import _tui_flags
+    from satellite.terminal.codex_pty_session import terminal_flags
     root = Path(app_config.BASE_DIR)
-    tui = (root / "core" / "layers" / "codex" / "spawn.py").read_text()
-    assert '"--dangerously-bypass-hook-trust"' in tui
-    sat_tui = (root.parent / "satellite" / "terminal" / "codex_pty_session.py").read_text()
-    assert '"--dangerously-bypass-hook-trust"' in sat_tui
+    # Both terminals take their flags from the one builder
+    # (``codex_start_settings.terminal_flags``), the computer's vendored.
+    tui = _tui_flags(sandbox_mode="workspace-write", cwd="/users/u", model="", permission_mode="ask", effort="")
+    sat_tui = terminal_flags({"sandbox_mode": "workspace-write", "permission_mode": "ask"}, "/home/u")
+    assert "--dangerously-bypass-hook-trust" in tui and "--dangerously-bypass-hook-trust" in sat_tui
     # Codex 0.157 auto-starts a shared background server (its own Codex
     # install, outside the pin) for eligible TUIs; the trust flag already keeps
     # both TUIs out of it, and both opt out explicitly, which also drops the
     # line it printed at start (the flag exists on the previous pin 0.156.1 too).
-    assert '"--no-daemon"' in tui and '"--no-daemon"' in sat_tui
+    assert "--no-daemon" in tui and "--no-daemon" in sat_tui
     # Every app-server thread trusts its hook, an attended chat's included
     # (its gate stands aside while the bridge asks).
     sat = (root.parent / "satellite" / "sessions" / "codex_session.py").read_text()

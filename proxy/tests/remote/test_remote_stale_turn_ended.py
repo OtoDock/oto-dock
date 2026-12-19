@@ -32,6 +32,12 @@ from core.layers.cli.translator import ClaudeCLIEventTranslator
 from core.remote.remote_execution import RemoteExecutionLayer, RemoteSessionInfo
 
 
+@pytest.fixture(autouse=True)
+def _nothing_has_their_ids(monkeypatch):
+    """The ids these tests take back: nothing here has them, their contexts are there."""
+    from core.remote import remote_resume
+    monkeypatch.setattr(remote_resume, "may_take_back", lambda sid: True)
+
 def _make_info(session_id: str = "sess-1", machine_id: str = "m-1") -> RemoteSessionInfo:
     translator = ClaudeCLIEventTranslator(session_id)
     settle = SettleController(session_id, 0, translator)
@@ -198,42 +204,18 @@ async def test_drain_until_turn_ended_keeps_a_turn_that_opens_after_the_result(m
 
 
 @pytest.mark.asyncio
-async def test_a_turn_whose_command_ended_inside_it_keeps_the_machine_sending():
-    """The stop asks the machine to keep sending after the turn when work
-    still runs, and when a background command ended during the turn: the
-    CLI's review of that end may follow the result."""
-    from core.events.bg_command_state import (
-        get_bg_command_registry,
-        reset_bg_command_registry,
-    )
-    sid = "sess-ended-inside"
-    info = _make_info(session_id=sid)
+async def test_the_stop_asks_the_machine_to_keep_sending_between_turns():
+    """The stop asks the machine to keep sending after the turn and until
+    the next one, whatever the registries know: the CLI's review of work
+    that ended inside the turn may follow the result, and a turn the engine
+    starts by itself is read."""
+    info = _make_info(session_id="sess-ended-inside")
     cm = MagicMock()
     cm.send_fire_and_forget = AsyncMock()
-    cm.satellite_streams_between_turns = lambda machine_id: False  # an older satellite
-    reset_bg_command_registry(sid)
-    try:
-        await cli_remote.send_stop_turn(cm, info)
-        assert cm.send_fire_and_forget.await_args.args[1]["drain_bg"] is False
-        reg = get_bg_command_registry(sid)
-        reg.register_spawn("b-1", "toolu_1")
-        await cli_remote.send_stop_turn(cm, info)
-        assert cm.send_fire_and_forget.await_args.args[1]["drain_bg"] is True
-        reg.mark_done("b-1")
-        await cli_remote.send_stop_turn(cm, info)
-        assert cm.send_fire_and_forget.await_args.args[1]["drain_bg"] is True
-        reg.reset()  # the next turn begins: nothing ended during it
-        await cli_remote.send_stop_turn(cm, info)
-        frame = cm.send_fire_and_forget.await_args.args[1]
-        assert frame["drain_bg"] is False and "stream_between_turns" not in frame
-        # A satellite that streams between turns is asked to, whatever the
-        # registries know.
-        cm.satellite_streams_between_turns = lambda machine_id: True
-        await cli_remote.send_stop_turn(cm, info)
-        frame = cm.send_fire_and_forget.await_args.args[1]
-        assert frame["drain_bg"] is True and frame["stream_between_turns"] is True
-    finally:
-        reset_bg_command_registry(sid)
+    await cli_remote.send_stop_turn(cm, info)
+    frame = cm.send_fire_and_forget.await_args.args[1]
+    assert frame["type"] == "stop_turn" and frame["drain_bg"] is True
+    assert frame["stream_between_turns"] is True
 
 
 @pytest.mark.asyncio
@@ -284,6 +266,48 @@ async def test_codex_turn_filters_stale_turn_ended():
     assert turn_ending.from_dict(events[0].data["ending"]).reason == turn_ending.LOST
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [
+    {"type": "_turn_ended", "command_id": "cmd"},
+    {"type": "_turn_ended", "command_id": "cmd", "reason": "memory"},
+    {"type": "_turn_ended", "command_id": "cmd", "reason": "exited", "exit_code": 1},
+    {"type": "_turn_ended", "command_id": "cmd", "reason": "interrupted"},
+    {"type": "error", "message": "refused"},
+    None,
+], ids=["lost", "memory", "exited", "machine-stop", "machine-error", "session-gone"])
+async def test_a_codex_reply_ended_on_its_machine_costs_its_calls_first(ending):
+    """Every ending this side writes for a Codex reply prices the calls the
+    reply made, once, ahead of the ending: a METADATA marked cost_only, which
+    the pump counts with no frame and no row."""
+    from config import price_usage
+    from core.layers.codex.remote import CodexRemoteState
+    from core.layers.codex.translator import CodexEventTranslator
+    layer = RemoteExecutionLayer.__new__(RemoteExecutionLayer)
+    layer._cm = MagicMock()
+    layer._sessions = {}
+    info = _make_info()
+    info.execution_path = "codex-cli"
+    info.current_send_command_id = "cmd"
+    state = CodexRemoteState(translator=CodexEventTranslator(model="gpt-6.1-sol", supervised_bg=True))
+    state.default_consumer = asyncio.Queue()
+    info.engine_state = state
+    state.default_consumer.put_nowait({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": "thr", "turnId": "turn", "tokenUsage": {
+            "last": {"inputTokens": 1_000, "cachedInputTokens": 500, "outputTokens": 10},
+            "total": {"totalTokens": 1_010}, "modelContextWindow": 475_000}}})
+    state.default_consumer.put_nowait(ending)
+
+    events = [event async for event in _stream(layer, info)]
+
+    metas = [e for e in events if e.type == METADATA]
+    assert len(metas) == 1 and events[0] is metas[0]
+    assert metas[0].data["cost_only"] is True
+    model, rates = state.translator.turn_rates
+    assert metas[0].data["cost_usd"] == pytest.approx(price_usage(
+        model, input_tokens=500, output_tokens=10, cache_read_tokens=500, rates=rates))
+    assert len(events) > 1
+
+
 def _text_event(text: str) -> dict:
     return {"type": "assistant",
             "message": {"content": [{"type": "text", "text": text}]}}
@@ -312,16 +336,16 @@ def _mk_layer() -> RemoteExecutionLayer:
 class TestForeignResultGate:
     """A `result` that cannot belong to the driven prompt (resume handshake,
     stale flush from a replaced process) must re-arm the turn instead of
-    closing it — the Mode D incident ended the pump blocks=0 one second
-    after send while the real answer streamed 50s later with no consumer."""
+    closing it: closed, the pump ends with blocks=0 one second after send
+    while the real answer streams 50s later with no consumer."""
 
     @pytest.mark.asyncio
     async def test_empty_foreign_result_rearms_until_real_answer(self):
         layer = _mk_layer()
         info = _make_info()
         info.current_send_command_id = "new-cmd"
-        # Incident shape: a zero-content success result races in first, the
-        # driven turn streams after it.
+        # A zero-content success result races in first, the driven turn
+        # streams after it.
         info.event_queue.put_nowait(_result_event("No response requested."))
         info.event_queue.put_nowait(_text_event("THE REAL ANSWER"))
         info.event_queue.put_nowait(_result_event("THE REAL ANSWER"))
@@ -408,10 +432,10 @@ class TestForeignResultGate:
 
     @pytest.mark.asyncio
     async def test_burst_beyond_cap_still_streams_real_answer(self):
-        """The 2026-07-20 incident: a poisoned --resume flushes MORE
-        zero-content settlement results than the old skip cap (5); the 6th
-        used to close the turn empty while the real answer ran orphaned.
-        The count must never end the turn — only the real result does."""
+        """A poisoned --resume flushes MORE zero-content settlement
+        results than the old skip cap (5); the 6th used to close the turn
+        empty while the real answer ran orphaned. The count must never end
+        the turn — only the real result does."""
         from core.layers.cli.settle import FOREIGN_RESULT_SKIP_CAP
         layer = _mk_layer()
         info = _make_info()
@@ -496,7 +520,7 @@ class TestForeignResultGate:
     async def test_task_mode_foreign_result_does_not_enter_settle(self):
         """Task turns (settle_after_result > 0) must not enter settle on a
         foreign result — the job-done 5s fast-grace would close the turn
-        before the driven prompt's first token (incident empty turn #2)."""
+        before the driven prompt's first token."""
         layer = _mk_layer()
         info = _make_info()
         info.engine_state.settle = SettleController(
@@ -559,9 +583,6 @@ class TestAdoptSession:
             def tunnel_port(self, machine_id):
                 return 41000
 
-            def satellite_streams_between_turns(self, machine_id):
-                return False
-
             def is_compute(self, machine_id):
                 return False
 
@@ -584,6 +605,7 @@ class TestAdoptSession:
         layer = RemoteExecutionLayer.__new__(RemoteExecutionLayer)
         layer._cm = _CM()
         layer._sessions = {}
+        layer._spawning = set()
 
         events = []
         async for e in layer.adopt_session(
@@ -609,9 +631,6 @@ class TestAdoptSession:
             def tunnel_port(self, machine_id):
                 return 41000
 
-            def satellite_streams_between_turns(self, machine_id):
-                return False
-
             def is_compute(self, machine_id):
                 return False
 
@@ -630,6 +649,7 @@ class TestAdoptSession:
         layer = RemoteExecutionLayer.__new__(RemoteExecutionLayer)
         layer._cm = _CM()
         layer._sessions = {}
+        layer._spawning = set()
         events = [e async for e in layer.adopt_session(
             machine_id="m-1", session_id="s-1", agent_name="pa",
             execution_path="claude-code-cli", command_id="cmd-1")]
@@ -637,7 +657,7 @@ class TestAdoptSession:
         begin = events[0]
         assert begin.type == REPLAY_BEGIN
         assert begin.data == {"truncated": True, "marker": TRUNCATED_LINE}
-        assert not any("truncated" in (e.data.get("content") or "")
+        assert not any("cut short" in (e.data.get("content") or "")
                        for e in events[1:] if e.type not in (DONE,))
 
 

@@ -1,5 +1,5 @@
-"""The placement descriptor (core-seams phase 7): the leaf, its questions, the
-store's one builder, and the dashboard mirror in lock-step.
+"""The placement descriptor: the leaf, its questions, the store's one builder,
+and the dashboard mirror in lock-step.
 
 ``core/placement.py`` names the stored target value, the resolved kind, the
 pairing scope and the check/app site once; ``remote_store.placement_of``
@@ -190,7 +190,7 @@ def test_admin_paired_is_the_kind_not_the_row():
     """An admin-scoped machine a person attached as their own override
     resolves user-remote: the object says not admin-paired, the row says
     admin-paired — the prompt section and the key-material rules follow
-    the kind (audit A3)."""
+    the kind."""
     row = {"id": "m", "name": "Office", "pairing_scope": placement.PAIRING_ADMIN, "capabilities": "{}"}
     p = placement.from_machine(placement.KIND_USER_REMOTE, row)
     assert p.user_paired and not p.admin_paired
@@ -384,22 +384,25 @@ def test_the_dashboard_mirror_equals_the_authority():
 
 def test_the_state_root_derives_from_the_home_and_the_os_family():
     P = placement.PlacementCapabilities
-    assert P(os="linux", home_dir="/home/office").otodock_dir == "/home/office/.oto-dock"
-    assert P(os="darwin", home_dir="/Users/alice").otodock_dir == "/Users/alice/.oto-dock"
-    assert P(os="windows", home_dir="C:/Users/e").otodock_dir == "C:/Users/e/OtoDock"
+    assert P(os="linux", home_dir="/home/office").state_dirs[0] == "/home/office/.oto-dock"
+    assert P(os="darwin", home_dir="/Users/alice").state_dirs[0] == "/Users/alice/.oto-dock"
+    assert P(os="windows", home_dir="C:/Users/e").state_dirs[0] == "C:/Users/e/OtoDock"
     # An unreported family takes the path shape, like os_family does.
-    assert P(home_dir="C:/Users/e").otodock_dir == "C:/Users/e/OtoDock"
-    assert P(home_dir="/home/office/").otodock_dir == "/home/office/.oto-dock"
+    assert P(home_dir="C:/Users/e").state_dirs[0] == "C:/Users/e/OtoDock"
+    assert P(home_dir="/home/office/").state_dirs[0] == "/home/office/.oto-dock"
+    # The root the machine reports comes first, the derivation beside it.
+    assert P(os="linux", home_dir="/home/office", reported_otodock_dir="/data/oto").state_dirs == (
+        "/data/oto", "/home/office/.oto-dock")
 
 
 def test_the_state_root_falls_back_to_the_agents_root_then_to_nothing():
     P = placement.PlacementCapabilities
-    assert P(os="linux", agents_dir="/srv/box/.oto-dock/agents").otodock_dir == "/srv/box/.oto-dock"
-    assert P(os="windows", agents_dir="D:/OtoDock/agents").otodock_dir == "D:/OtoDock"
+    assert P(os="linux", agents_dir="/srv/box/.oto-dock/agents").state_dirs == ("/srv/box/.oto-dock",)
+    assert P(os="windows", agents_dir="D:/OtoDock/agents").state_dirs[0] == "D:/OtoDock"
     # An agents root that is not the platform's own shape names no state root.
-    assert P(os="linux", agents_dir="/srv/agents").otodock_dir == ""
-    assert P(os="linux", agents_dir="/srv/work/agents").otodock_dir == ""
-    assert P().otodock_dir == ""
+    assert P(os="linux", agents_dir="/srv/agents").state_dirs == ()
+    assert P(os="linux", agents_dir="/srv/work/agents").state_dirs == ()
+    assert P().state_dirs == ()
 
 
 def test_the_state_dirs_cover_the_browser_profiles_on_windows_too():
@@ -411,13 +414,12 @@ def test_the_state_dirs_cover_the_browser_profiles_on_windows_too():
 
 
 def test_the_reported_state_root_wins_and_the_derived_one_stays_refused():
-    """A 0.5.130 satellite reports its OtoDock root and its MCP folder; the
-    placement keeps the derived root too (a symlinked home makes them
-    differ) and refuses the MCP folder wherever the operator put it."""
+    """A satellite reports its OtoDock root and its MCP folder; the placement
+    keeps the derived root too (a symlinked home makes them differ) and
+    refuses the MCP folder wherever the operator put it."""
     P = placement.PlacementCapabilities
     p = P(os="linux", home_dir="/home/office", reported_otodock_dir="/srv/real/.oto-dock",
           mcps_dir="/opt/mcps")
-    assert p.otodock_dir == "/srv/real/.oto-dock"
     assert p.state_dirs == ("/srv/real/.oto-dock", "/home/office/.oto-dock", "/opt/mcps")
     # The same root reported and derived is listed once; a folder under a
     # listed root is not repeated.
@@ -427,7 +429,8 @@ def test_the_reported_state_root_wins_and_the_derived_one_stays_refused():
     win = P(os="windows", home_dir="C:/Users/e", reported_otodock_dir="c:/users/e/OtoDock",
             mcps_dir="D:/mcps")
     assert win.state_dirs == ("c:/users/e/OtoDock", "D:/mcps", "C:/Users/e/.oto-dock")
-    # A 0.5.129 report carries neither: today's derivation, unchanged.
+    # A report that carries neither (a row read before the machine reported):
+    # the derivation alone.
     assert P(os="linux", home_dir="/home/office").state_dirs == ("/home/office/.oto-dock",)
 
 
@@ -442,7 +445,7 @@ def test_from_machine_reads_the_two_state_keys_and_tolerates_their_absence():
     old = placement.from_machine(placement.KIND_ADMIN_REMOTE, {
         "id": "m", "capabilities": json.dumps({"os": "linux", "home_dir": "/home/office"})})
     assert old.reported_otodock_dir == "" and old.mcps_dir == ""
-    assert old.otodock_dir == "/home/office/.oto-dock"
+    assert old.state_dirs == ("/home/office/.oto-dock",)
 
 
 def test_a_placement_carries_the_satellites_version_from_its_row():

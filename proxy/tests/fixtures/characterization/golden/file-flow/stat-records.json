@@ -5,10 +5,10 @@
    "mtime_ns": 9,
    "size": 3
   },
-  "live",
-  "live",
-  "live",
-  "live"
+  null,
+  null,
+  null,
+  null
  ],
  "push_ack_stale": "stale",
  "stale_stats": [

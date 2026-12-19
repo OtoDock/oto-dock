@@ -6,7 +6,7 @@
     "sid-drain",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -37,9 +37,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -124,9 +121,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -231,9 +225,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }

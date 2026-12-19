@@ -21,7 +21,7 @@ cookies). Then the requester is checked against the token's provenance:
 is not part of this rule. Sharing does not widen it either: a chat share
 copies each artifact and media file into its snapshot and serves the copy
 from its own routes (``/v1/shares/{id}/…``, ``/s/{token}/…``), which never
-read a ``media_tokens`` row (SHARING.md "Chat shares are snapshots").
+read a ``media_tokens`` row.
 """
 
 from auth.providers import UserContext

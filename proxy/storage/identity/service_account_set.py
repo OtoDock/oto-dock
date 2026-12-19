@@ -218,21 +218,23 @@ def chats_choosing(mcp_name: str, agent_name: str, account_labels: list[str]) ->
 def chats_without_a_choice(
     mcp_name: str, agent_name: str, *, chat_owner: str, any_owner: bool = False,
 ) -> list[str]:
-    """The dashboard chats of ``chat_owner`` on the agent (with ``any_owner``,
-    of every owner: an agent that runs a person's chat in its own space) that
-    have started a session and hold no choice for this tool: they run on the
-    set's default. A task's and a call's chats are none of them."""
-    from core.session.session_kind import PHONE, TASK, TASK_CHAT_ID_PREFIX, source_types
-    # ``session_kind.of_chat`` in SQL: no row kind but a dashboard's, no task id.
+    """The chats of ``chat_owner`` on the agent that run as a person's chat
+    (with ``any_owner``, of every owner: an agent that runs a person's chat in
+    its own space), have started a session and hold no choice for this tool:
+    they run on the set's default. A task's chat and a conversation of the
+    Conversations tab are none of them; a chat a call wrote for a person is
+    one, and its caller leaves out one a call holds now."""
+    from core.session.session_kind import TASK, TASK_CHAT_ID_PREFIX, source_types
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT c.id FROM chats c WHERE c.agent=%s AND (c.user_sub=%s OR %s) "
             "AND NOT (COALESCE(c.source_type, '') = ANY(%s)) AND c.id NOT LIKE %s "
+            "AND NOT (c.source_type = 'phone' AND c.user_sub = 'phone') "
             "AND COALESCE(c.session_id, '') <> '' AND NOT EXISTS ("
             "  SELECT 1 FROM chat_service_account_choices s "
             "  WHERE s.chat_id = c.id AND s.mcp_name = %s"
             ") ORDER BY c.id",
-            (agent_name, chat_owner, any_owner, source_types(PHONE, TASK),
+            (agent_name, chat_owner, any_owner, source_types(TASK),
              f"{TASK_CHAT_ID_PREFIX}%", mcp_name),
         ).fetchall()
     return [r["id"] for r in rows]

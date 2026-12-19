@@ -81,15 +81,18 @@ def test_the_docker_env_carries_the_config_quoted(tmp_path, saved, monkeypatch):
 
 
 def test_the_per_user_resolver_layers_person_over_admin_over_default(tmp_path, saved, monkeypatch):
+    """A setting each person may set takes the account's value over the
+    admin's and the default; a stored key of any other setting does not."""
     from services.oauth import credential_resolver
     from storage.identity import credential_store
     m = _manifest(tmp_path)
+    m.config[3] = ConfigField(key="PORT", label="Port", default=465, user_overridable=True)
     monkeypatch.setattr(mcp_registry, "get_manifest", lambda n: m if n == m.name else None)
     monkeypatch.setattr(credential_resolver, "pick_account",
                         lambda mcp, agent, user_sub=None: credential_resolver.AccountRef(
                             label="default", owner_sub="u1"))
     monkeypatch.setattr(credential_store, "get_user_credentials",
-                        lambda sub, mcp, label: {"TOKEN": "t", "PORT": "587"})
+                        lambda sub, mcp, label: {"TOKEN": "t", "PORT": "587", "EXPOSED": "all"})
     saved["cfg-mcp"] = {"SAFE": "false"}
     env = credential_resolver._resolve_per_user(
         "cfg-mcp", {"fields": [{"key": "TOKEN"}]}, "u1", "user", agent_name="agent")

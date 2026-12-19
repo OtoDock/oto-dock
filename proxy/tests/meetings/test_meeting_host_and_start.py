@@ -37,6 +37,12 @@ def agents(temp_db):
     agent_store.create_agent("a2", "A2", collaborative=True)
     agent_store.create_agent("a3", "A3", collaborative=True)
     agent_store.create_agent("pool", "Pool", default_scope="agent", collaborative=False)
+    # The people hold in the store the places their principals claim: the
+    # drive rule reads them there.
+    for sub in ("u-1", "u-2"):
+        task_store.upsert_user(sub, f"{sub}@x.test", "U", "member")
+        for agent in ("a1", "a2", "a3", "pool"):
+            task_store.add_user_agent(sub, agent, "editor", "test")
 
 
 def _person(sub: str = "u-1", roles: dict[str, str] | None = None) -> UserContext:
@@ -115,6 +121,58 @@ def test_without_a_host_chat_a_session_keeps_its_own_session(agents):
     assert task_store.get_meeting(out["meeting_id"])["parent_session_id"] is None
 
 
+def test_the_hosting_session_starts_and_ends_a_meeting_only_for_its_convener(agents, monkeypatch):
+    """A shared chat's session serves whoever writes there next: it starts and
+    ends the meeting it hosts only while it acts for the meeting's convener,
+    a person or nobody (the agent's own meeting)."""
+    from api.meetings.meetings import end_meeting_endpoint, start_meeting_endpoint
+    from core.session.visibility import shared_chat_owner
+
+    async def _quiet(meeting_id, *a, **kw):
+        return {"status": "concluding"}
+    monkeypatch.setattr(MO, "start_meeting", _quiet)
+    monkeypatch.setattr(MO, "end_meeting", _quiet)
+    roles = {"a1": "editor", "pool": "editor"}
+    _chat("c-pool", shared_chat_owner("pool"), agent="pool", session_id="s-pool")
+
+    def _on_pool(sub: str | None) -> UserContext:
+        if sub is None:
+            return UserContext(sub="session:s-pool", email="", name="", role="agent",
+                               is_api_key=True, session_id="s-pool", agent="pool")
+        return UserContext(sub=sub, email=f"{sub}@x.test", name="U", role="member", agents=list(roles),
+                           agent_roles=dict(roles), is_api_key=True, session_id="s-pool", agent="pool")
+
+    def _meeting(by: UserContext) -> str:
+        req = CreateMeetingRequest(topic="t", agents=["pool", "a1"], scope="agent", parent_chat_id="c-pool")
+        mid = asyncio.run(create_meeting(req, user=by, x_agent_name="pool"))["meeting_id"]
+        assert task_store.get_meeting(mid)["parent_session_id"] == "s-pool"
+        return mid
+
+    def _verbs(mid: str, as_: UserContext) -> tuple:
+        task_store.update_meeting(mid, status=meeting_status.PENDING)
+        try:
+            started = asyncio.run(start_meeting_endpoint(mid, user=as_, x_agent_name=None))["status"]
+        except HTTPException as e:
+            started = e.status_code
+        task_store.update_meeting(mid, status=meeting_status.ACTIVE)
+        try:
+            ended = asyncio.run(end_meeting_endpoint(mid, user=as_, x_agent_name=None))["status"]
+        except HTTPException as e:
+            ended = e.status_code
+        return started, ended
+
+    persons = _meeting(UserContext(sub="u-1", email="u-1@x.test", name="U", role="member",
+                                   agents=list(roles), agent_roles=dict(roles)))
+    assert _verbs(persons, _on_pool("u-2")) == (403, 403)
+    assert _verbs(persons, _on_pool(None)) == (403, 403)
+    assert _verbs(persons, _on_pool("u-1")) == ("starting", "concluding")
+    task_store.update_meeting(persons, status=meeting_status.CONCLUDED)
+    agent_store.set_delegation_targets("pool", ["a1"])
+    agents_own = _meeting(_on_pool(None))
+    assert _verbs(agents_own, _on_pool("u-2")) == (403, 403)
+    assert _verbs(agents_own, _on_pool(None)) == ("starting", "concluding")
+
+
 # ── the moderator ─────────────────────────────────────────────────────────
 
 
@@ -186,6 +244,22 @@ def test_a_start_whose_meeting_failed_meanwhile_runs_nothing(agents):
     _run_with(patches, lambda: MO.start_meeting(mid))
     assert built.await_count == 0
     assert task_store.get_meeting(mid)["status"] == meeting_status.FAILED
+
+
+def test_a_meetings_start_holds_its_chat_for_its_convener(agents):
+    """From its claim through the participants' build the chat is the
+    convener's turn."""
+    from core.events import input_queue
+    mid = _pending_meeting()
+    seen = []
+    built, patches = _start_stubs()
+
+    def _record(*_a, **_kw):
+        seen.append(input_queue.claimed_for("c-start"))
+        raise RuntimeError("stop after the build")
+    built.side_effect = _record
+    _run_with(patches, lambda: MO.start_meeting(mid))
+    assert seen and seen[0] == ("u-1", "")
 
 
 def test_two_starts_of_one_meeting_run_it_once(agents):

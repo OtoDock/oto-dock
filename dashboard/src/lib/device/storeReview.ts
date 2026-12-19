@@ -24,6 +24,7 @@ import { CHAT_PHASE } from '../status/chat'
 import { micBusy } from '../../audio/micCoordinator'
 import { isSpeaking } from '../../audio/speechActivity'
 import { useChatStore } from '../../store/chatStore'
+import { isEditable } from '../ui/editable'
 
 /** The device's copy, per person: local storage is per origin, so per
  *  installation, and two people may sign in on one phone. */
@@ -200,10 +201,7 @@ function blocker(e: Engine, now: number): string | null {
 /** The person is in the middle of something: typing, talking or dictating,
  *  a reply read aloud, or a reply streaming. */
 function busy(e: Engine): string | null {
-  const el = typeof document !== 'undefined' ? document.activeElement : null
-  if (el instanceof HTMLElement && (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {
-    return 'the person is typing'
-  }
+  if (typeof document !== 'undefined' && isEditable(document.activeElement)) return 'the person is typing'
   if (micBusy()) return 'a voice conversation or dictation is on'
   if (isSpeaking()) return 'a reply is being read aloud'
   const chatId = e.view?.chatId

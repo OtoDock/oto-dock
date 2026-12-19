@@ -40,7 +40,7 @@ def test_real_session_cookie_validates():
 
 def test_2fa_token_rejected_as_session_cookie():
     # Handed to the client after ONLY the password — must never authenticate.
-    tok = create_2fa_session_token("local:victim")
+    tok = create_2fa_session_token("local:victim", "")
     assert validate_session_jwt(tok) is None
 
 

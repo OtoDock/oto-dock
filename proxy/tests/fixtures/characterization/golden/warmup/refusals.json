@@ -30,7 +30,7 @@
     "type": "error"
    },
    {
-    "error": "This agent is set to Shared only, so its chats and tasks run as the agent itself, which takes the editor role or above (this one would run as viewer). Ask a manager of the agent for the editor role, or to turn on personal chats.",
+    "error": "You need the editor role to chat with this agent. Ask an admin for it, or ask the agent's manager to turn on personal chats.",
     "reason": "below_editor",
     "type": "warmup_failed"
    },
@@ -61,7 +61,7 @@
   ],
   [
    {
-    "message": "Agent 'no-such-agent' no longer exists",
+    "message": "The agent 'no-such-agent' no longer exists.",
     "type": "error"
    },
    {

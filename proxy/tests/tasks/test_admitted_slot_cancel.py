@@ -17,10 +17,12 @@ import contextlib
 
 import pytest
 
+from core.concurrency_scan import Admission
 from services.scheduler import runner, scheduler, shared
 from storage import database as task_store
 from storage.automation import run_status
 from tests._compute import serve
+from tests.tasks._run_rows import set_status
 
 pytestmark = pytest.mark.asyncio
 
@@ -28,7 +30,7 @@ pytestmark = pytest.mark.asyncio
 @contextlib.asynccontextmanager
 async def _parked_slot(session_id, target="", execution_path=None, ring_key=""):
     await asyncio.sleep(3600)  # never admits — the cancel target
-    yield
+    yield Admission(True)
 
 
 class _Subscriber(asyncio.Queue):
@@ -100,10 +102,10 @@ async def test_user_cancel_while_parked_stamps_cancelled_and_tells_the_stream(te
 
 async def test_platform_cancel_while_parked_stamps_failed_with_its_reason(temp_db, monkeypatch):
     q = await _cancel_parked("run-park2", "t-park2", monkeypatch, user_stop=False,
-                             reason="the check's judge timed out")
+                             reason="It ran out of time, and the platform ended it.")
     run = temp_db.get_run("run-park2")
     assert run["status"] == run_status.FAILED
-    assert run["error_message"] == "the check's judge timed out"
+    assert run["error_message"] == "It ran out of time, and the platform ended it."
     assert q.seen == [({"type": "done", "status": run_status.FAILED}, run_status.FAILED)]
     assert _released("run-park2", "t-park2")
 
@@ -112,7 +114,7 @@ async def test_a_bare_cancel_while_parked_says_cancelled_while_queued(temp_db, m
     q = await _cancel_parked("run-park3", "t-park3", monkeypatch, user_stop=False)
     run = temp_db.get_run("run-park3")
     assert run["status"] == run_status.FAILED
-    assert run["error_message"] == "Cancelled while queued"
+    assert run["error_message"] == "It was cancelled before it started."
     assert [e["status"] for e, _ in q.seen] == [run_status.FAILED]
     assert _released("run-park3", "t-park3")
 
@@ -122,13 +124,13 @@ async def test_a_row_the_body_stamped_is_left_alone(temp_db, monkeypatch):
     # cancel; a row past ``pending`` is that handler's verdict (or the
     # shutdown path's deliberately still-running run) and stays.
     temp_db.create_run("run-park4", "t-park4", "agent-x", "schedule", None, "p")
-    task_store.update_run("run-park4", status=run_status.CANCELLED, error_message="Interrupted by user")
+    set_status("run-park4", status=run_status.CANCELLED, error_message="Interrupted by user")
     shared._run_event_buffer["run-park4"] = []
     q = _Subscriber("run-park4")
     shared._run_subscribers.setdefault("run-park4", []).append(q)
     try:
         await runner._end_unstamped("run-park4")
-        task_store.update_run("run-park4", status=run_status.RUNNING)
+        set_status("run-park4", status=run_status.RUNNING)
         await runner._end_unstamped("run-park4")
     finally:
         shared._run_event_buffer.pop("run-park4", None)
@@ -167,7 +169,7 @@ async def test_a_cancel_between_the_config_build_and_the_session_start_gives_the
 
     @contextlib.asynccontextmanager
     async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-        yield
+        yield concurrency.Admission(True)
 
     async def _cfg(agent, task_def, sid, **kw):
         return cfg

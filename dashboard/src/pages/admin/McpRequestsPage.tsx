@@ -29,6 +29,7 @@ import Button from '../../components/ui/Button'
 import { Select } from '../../components/ui/Field'
 import { BADGE_BASE, BADGE_TONE, CARD, CARD_BORDERED, DIALOG_PANEL, FIELD, FIELD_BORDER, FIELD_REGULAR } from '../../components/ui/classes'
 import { PAGE_TITLE } from '../../components/ui/classes'
+import { Badge } from '../../components/ui/SettingsControls'
 
 const NEEDS_INSTANCE_TONE = BADGE_TONE.warning
 
@@ -302,11 +303,8 @@ function Row({
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span
-              className={`${BADGE_BASE} ${BADGE_TONE.info}`}
-              title={kind === 'skill' ? 'Community skill package request' : 'Community MCP request'}
-            >
-              {kind === 'skill' ? 'Skill' : 'MCP'}
+            <span className={`${BADGE_BASE} ${BADGE_TONE.info}`}>
+              {kind === 'skill' ? 'Community skill' : 'Community MCP'}
             </span>
             <span className="text-sm font-medium text-primary">{req.mcp_name}</span>
             <span className="text-xs text-tertiary">for</span>
@@ -315,12 +313,9 @@ function Row({
               {needsInstance ? 'Needs instance' : STATUS_LABEL[req.status]}
             </span>
             {isPending && !!req.needs_instance && (
-              <span
-                className={`${BADGE_BASE} ${NEEDS_INSTANCE_TONE}`}
-                title="This MCP has no instance for this agent yet. Approving asks you to pick or create one."
-              >
+              <Badge variant="warning" info="This MCP has no instance for this agent yet. Approving asks you to pick or create one.">
                 Needs instance
-              </span>
+              </Badge>
             )}
           </div>
           <p className="text-2xs text-tertiary mt-1">

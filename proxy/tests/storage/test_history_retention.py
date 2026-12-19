@@ -2,6 +2,7 @@
 and, above all, what it must leave."""
 
 import asyncio
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ from services.infra import history_retention, retention
 from storage import database as task_store
 from storage.checks import db_checks
 from storage.pg import get_conn
+from tests._paths import REPO_ROOT
+from tests.tasks._run_rows import set_status
 
 AGENT = "alpha"
 OTHER = "beta"
@@ -109,10 +112,10 @@ def test_runs_verdicts_and_judge_chats_go_under_the_agent_window(temp_db):
     _window()
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "the prompt")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90))
+    set_status(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90))
     judge_run = _uuid()
     task_store.create_run(judge_run, "t2", AGENT, "check", None, "judge this")
-    task_store.update_run(judge_run, status="completed", started_at=_iso(90), completed_at=_iso(90))
+    set_status(judge_run, status="completed", started_at=_iso(90), completed_at=_iso(90))
     judge_chat = f"task-{judge_run}"
     task_store.create_chat(judge_chat, OWNER, AGENT, source_type="task")
     with get_conn() as conn:
@@ -180,13 +183,18 @@ def test_another_agents_chat_stays_and_its_files_too(temp_db):
     assert _exists(cid) and path.exists()
 
 
-def test_a_phone_chat_is_not_this_pass(temp_db):
+def test_a_conversation_is_not_this_pass_and_a_persons_call_chat_is(temp_db):
+    """A conversation of the Conversations tab is the caller-data pass's; a
+    chat a call wrote for a person is that person's chat and ages as theirs."""
+    from core.session.visibility import PHONE_CHAT_OWNER
     _window()
-    cid = _chat(source_type="phone")
+    conversation = _chat(source_type="phone", owner=PHONE_CHAT_OWNER)
+    persons = _chat(source_type="phone")
 
     _run_pass()
 
-    assert _exists(cid)
+    assert _exists(conversation)
+    assert not _exists(persons)
 
 
 def test_a_meetings_parent_chat_stays(temp_db):
@@ -509,8 +517,8 @@ def test_a_dry_run_counts_a_runs_session_once(temp_db):
     cid = _chat(sid=sid)
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90),
-                          chat_id=cid, session_id=sid)
+    set_status(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90),
+               chat_id=cid, session_id=sid)
 
     dry, _ = _run_pass(dry_run=True)
     real, _ = _run_pass()
@@ -527,8 +535,8 @@ def test_a_runs_session_a_fresher_chat_names_keeps_its_file(temp_db):
     _chat(days=2, sid=sid)
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90),
-                          session_id=sid)
+    set_status(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90),
+               session_id=sid)
 
     _run_pass()
 
@@ -591,7 +599,7 @@ def test_a_running_worker_whose_task_fired_keeps_its_chat(temp_db):
     _insert_task(task_id, task_type="delegate", target_chat_id=cid, fired=True)
     run_id = _uuid()
     task_store.create_run(run_id, task_id, AGENT, "delegate", None, "p")
-    task_store.update_run(run_id, status="running", started_at=_iso(1))
+    set_status(run_id, status="running", started_at=_iso(1))
 
     stats, _ = _run_pass()
 
@@ -642,8 +650,8 @@ def test_a_run_whose_chat_survives_stays(temp_db):
     cid = _chat(days=2)
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90),
-                          completed_at=_iso(90), chat_id=cid)
+    set_status(run_id, status="completed", started_at=_iso(90),
+               completed_at=_iso(90), chat_id=cid)
 
     _run_pass()
 
@@ -654,7 +662,7 @@ def test_a_live_run_stays(temp_db):
     _window()
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="running", started_at=_iso(90))
+    set_status(run_id, status="running", started_at=_iso(90))
 
     _run_pass()
 
@@ -665,7 +673,7 @@ def test_a_run_newer_than_the_window_stays(temp_db):
     _window()
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(5), completed_at=_iso(5))
+    set_status(run_id, status="completed", started_at=_iso(5), completed_at=_iso(5))
 
     _run_pass()
 
@@ -682,8 +690,8 @@ def test_a_dry_run_deletes_nothing_and_counts_the_same(temp_db):
     chat_with_run = _chat(sid=sid)
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90),
-                          completed_at=_iso(90), chat_id=chat_with_run)
+    set_status(run_id, status="completed", started_at=_iso(90),
+               completed_at=_iso(90), chat_id=chat_with_run)
     _verdict(days=90)
     keys = history_retention.STAT_KEYS
 
@@ -724,7 +732,7 @@ def test_the_chat_rows_window_leaves_runs_and_verdicts(temp_db, monkeypatch):
     _chat()
     run_id = _uuid()
     task_store.create_run(run_id, "t1", AGENT, "scheduled", None, "p")
-    task_store.update_run(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90))
+    set_status(run_id, status="completed", started_at=_iso(90), completed_at=_iso(90))
     verdict = _verdict(days=90)
 
     stats, _ = _run_pass()
@@ -874,6 +882,53 @@ def test_a_bad_window_is_refused(temp_db, bad):
 def test_zero_turns_the_window_off(temp_db):
     _window(days=30)
     assert _update(_ctx("admin"), 0)["history_retention_days"] == 0
+
+
+def _info(user) -> dict:
+    from api.agents import discovery
+    return json.loads(asyncio.run(discovery.get_agent_info(AGENT, user=user)).body)
+
+
+def test_the_settings_page_reads_the_window_that_was_saved(temp_db):
+    """The page reads the window from the info route, not from the update's
+    answer: a save shows there for the admin and for a manager, and a save
+    of 0 shows it off."""
+    from auth.providers import UserContext
+    manager = UserContext(sub="user-manager", email="m@b.c", name="M", role="member",
+                          agents=[AGENT], agent_roles={AGENT: "manager"})
+    _window(days=0)
+    _update(_ctx("admin"), 30)
+    assert _info(_ctx("admin"))["history_retention_days"] == 30
+    assert _info(manager)["history_retention_days"] == 30
+    _update(_ctx("admin"), 0)
+    assert _info(_ctx("admin"))["history_retention_days"] == 0
+
+
+def test_only_a_manager_or_an_admin_reads_the_window(temp_db):
+    """The window is the owners' setting: an editor and a viewer get no
+    history_retention_days."""
+    from auth.providers import UserContext
+    _window(days=30)
+    for role in ("editor", "viewer"):
+        member = UserContext(sub=f"user-{role}", email="x@b.c", name="X", role="member",
+                             agents=[AGENT], agent_roles={AGENT: role})
+        assert "history_retention_days" not in _info(member), role
+    manager = UserContext(sub="user-manager", email="m@b.c", name="M", role="member",
+                          agents=[AGENT], agent_roles={AGENT: "manager"})
+    assert _info(manager)["history_retention_days"] == 30
+
+
+def test_the_pages_fixture_is_what_the_info_route_answers(temp_db):
+    """``agentInfo.json`` is the answer the page's test renders: every key
+    it holds comes from the route with the same JSON type, the window with
+    its value."""
+    fixture = json.loads((REPO_ROOT / "dashboard/src/tests/fixtures/agentInfo.json").read_text())
+    _window(days=fixture["history_retention_days"])
+    answer = _info(_ctx("admin"))
+    for key, value in fixture.items():
+        assert key in answer, key
+        assert type(answer[key]) is type(value), key
+    assert answer["history_retention_days"] == fixture["history_retention_days"]
 
 
 def test_the_column_arrives_on_an_existing_database(temp_db):

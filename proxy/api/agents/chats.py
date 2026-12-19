@@ -6,7 +6,6 @@ CRUD endpoints for chats and messages, authenticated via JWT session cookie.
 import asyncio
 import functools
 import logging
-import re
 import time
 import unicodedata
 import uuid
@@ -17,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from api.agents._common import json_body, json_response
-from auth import roles
+from auth import automations, roles
 from auth.providers import (
     UserContext,
     get_current_user,
@@ -28,9 +27,10 @@ from auth.providers import (
 )
 from core import layout, placement
 from core.events import chat_writer
+from core.plain_words import one_line
 from core.session import session_kind, visibility as _vis
 from core.session.visibility import (
-    _run_for_chat,
+    _governing_run,
     can_access_chat,
     is_phone_chat_owner,
     is_task_chat_owner,
@@ -45,15 +45,9 @@ logger = logging.getLogger("otodock.chat-api")
 router = APIRouter(dependencies=[Depends(require_user)])
 
 # Manual-rename titles fan out to OTHER users' sidebars (title_updated), so
-# sanitization is a spoofing defense, not cosmetics: strip C0/C1 controls,
-# bidi embeddings/overrides/isolates, zero-width + word-joiner + BOM. ZWNJ/ZWJ
-# (200c/200d) are deliberately KEPT — composite emoji and Persian/Indic text
-# need them. Whitespace is collapsed separately (before this strip, so a
-# newline separates words instead of gluing them).
-_TITLE_STRIP_RE = re.compile(
-    "[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f"
-    "\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]"
-)
+# sanitization is a spoofing defense, not cosmetics: one line with the marks
+# OtoDock never puts into a sentence of its own taken out
+# (``core.plain_words.one_line``).
 _TITLE_MAX_LEN = 160  # code points, matching the client input's maxLength
 
 
@@ -79,55 +73,38 @@ class ResolvePathRequest(BaseModel):
 
 
 def _sanitize_title(raw: str) -> str:
-    """Normalize + defang a manual rename: NFC, collapse whitespace, strip
-    the hostile invisibles (``_TITLE_STRIP_RE``), re-collapse, clip. Returns
-    '' for a title that was nothing but whitespace/invisibles — the handler
+    """Normalize + defang a manual rename: NFC, then one line with the
+    hostile invisibles gone (``plain_words.one_line``), clipped. Returns ''
+    for a title that was nothing but whitespace/invisibles — the handler
     rejects that with a 400."""
-    t = unicodedata.normalize("NFC", raw or "")
-    t = " ".join(t.split())
-    t = _TITLE_STRIP_RE.sub("", t)
-    t = " ".join(t.split())
-    return t[:_TITLE_MAX_LEN].rstrip()
-
-
-def _task_mutation_allowed(role: str, acting: str, scope: str,
-                           created_by: str) -> bool:
-    """The task mutation matrix (mirrors ``api/tasks``' ``_check_task_permission``):
-    user-scope → creator only; agent-scope → admin/manager any, editor only
-    their own, viewer never."""
-    if roles.is_admin(role):
-        return True
-    own = bool(acting) and created_by == acting
-    if (scope or _vis.SCOPE_AGENT) == _vis.SCOPE_USER:
-        return own
-    return roles.may_mutate_shared(role, own=own)
+    return one_line(unicodedata.normalize("NFC", raw or ""))[:_TITLE_MAX_LEN].rstrip()
 
 
 def can_mutate_chat(u: UserContext, chat: dict, run: dict | None = None,
-                    *, run_resolved: bool = False) -> bool:
-    """May this user RENAME or DELETE this chat? Stricter than view:
+                    *, act: str = automations.STOP, run_resolved: bool = False) -> bool:
+    """May this user RENAME (``automations.USE``) or DELETE
+    (``automations.STOP``) this chat? Stricter than view:
 
-    - admin — any chat.
     - Task-history chats (a ``task_runs`` row exists: ``task-`` ids AND
-      chat-surface delegate workers with uuid ids) — the task matrix
-      (``_task_mutation_allowed``) judged on the RUN row.
-    - Shared-only chats (synthetic ``agent::`` owner, no run row) — editor+.
+      chat-surface delegate workers with uuid ids): the one rule on the RUN
+      row (``auth/automations``), an admin included. A session with no person
+      reaches no chat route and changes none.
+    - admin: any other chat.
+    - Shared-only chats (synthetic ``agent::`` owner, no run row): editor+.
       Viewers keep read access but no longer mutate shared history.
-    - Everything else (per-user chats; phone's synthetic owner) — owner only.
+    - Everything else (per-user chats; phone's synthetic owner): owner only.
 
     ``run``/``run_resolved`` let listing endpoints pass a batch-resolved run
     (or its absence) so the flags they stamp use EXACTLY this logic without a
     per-row query."""
     from core.session.visibility import is_shared_chat_owner
+    if not run_resolved:
+        run = _governing_run(chat)
+    if run is not None:
+        row = automations.row_of(automations.RUN, {**run, "agent": chat.get("agent", "")})
+        return not u.is_no_user_session and automations.may(u, automations.RUN, row, act)
     if u.is_admin:
         return True
-    if not run_resolved:
-        run = _run_for_chat(chat)
-    if run is not None:
-        return _task_mutation_allowed(
-            u.acting_role(chat.get("agent", "")), u.acting_sub or "",
-            run.get("scope") or "agent", run.get("created_by") or "",
-        )
     owner = chat.get("user_sub", "")
     if is_shared_chat_owner(owner):
         return u.can_edit_agent(chat.get("agent", ""))
@@ -182,16 +159,19 @@ def _list_chats_sync(u: UserContext, agent: str | None, kind: str,
         _stamp_mutation_flags(u, chats)
         return chats
     # Shared-only agents have ONE shared chat list (synthetic owner); every
-    # other mode lists the user's own. A global (no-agent) list stays per-user.
+    # other mode lists the user's own. A global (no-agent) list stays per-user,
+    # on the agents the person holds.
     from core.session.visibility import chat_history_owner
     owner = chat_history_owner(agent, u.sub) if agent else u.sub
     hide = False
+    if agent:
+        require_agent_access(u, agent)
     if owner != u.sub:
-        require_agent_access(u, cast("str", agent))  # the shared pool is its members' only
         # The pool's delegated workers are the agent's own work.
         hide = not u.sees_agent_automations(cast("str", agent))
     chats = task_store.list_chats(owner, agent=agent, limit=limit, hide_agent_runs=hide,
-                                  before=before, pinned_by=pinned_by)
+                                  before=before, pinned_by=pinned_by,
+                                  on_agents=None if agent or u.is_admin else list(u.agents))
     _stamp_mutation_flags(u, chats)
     return chats
 
@@ -231,7 +211,7 @@ async def list_chats(
     u = require_auth(user)
     if (before_updated_at is None) != (before_chat_id is None):
         raise HTTPException(status_code=400,
-                            detail="Send before_updated_at and before_chat_id together.")
+                            detail="Send the time and the id of the last chat together, or neither.")
     before = (before_updated_at, before_chat_id) if before_updated_at and before_chat_id else None
     return json_response(await run_db(_list_page_sync, u, agent, kind, limit, before, pinned))
 
@@ -262,6 +242,10 @@ def _stamp_mutation_flags(u: UserContext, rows: list[dict]) -> None:
         return
     need_lookup = [r.get("id", "") for r in rows if "run_id" not in r]
     runs_by_chat = task_store.get_runs_for_chats(need_lookup) if need_lookup else {}
+    # A chat lane is judged by its first round, as the drive rule judges it
+    # (``visibility._governing_run``).
+    lanes = [r.get("id", "") for r in rows if "run_id" not in r and _vis.is_lane_chat(r)]
+    runs_by_chat.update(task_store.first_delegate_rounds(lanes) if lanes else {})
     pin_owner = _pin_owner(u)
     pinned = chat_pins.pinned_ids(pin_owner, need_lookup)
     for r in rows:
@@ -272,8 +256,8 @@ def _stamp_mutation_flags(u: UserContext, rows: list[dict]) -> None:
         else:
             run = runs_by_chat.get(r.get("id", ""))
         r["can_delete"] = can_mutate_chat(u, r, run, run_resolved=True)
-        r["can_rename"] = r["can_delete"]
-        # Sharing a chat as a snapshot (SHARING.md): the owner of a per-user
+        r["can_rename"] = can_mutate_chat(u, r, run, act=automations.USE, run_resolved=True)
+        # Sharing a chat as a snapshot: the owner of a per-user
         # chat, editor and above on a shared-only agent's chat, never a task
         # run — the same rule the share routes apply.
         r["can_share"] = run is None and can_share_chat(u, r)
@@ -300,12 +284,15 @@ def can_share_chat(u: UserContext, chat: dict) -> bool:
 
 def sub_can_share_chat(sub: str, chat: dict) -> bool:
     """``can_share_chat`` for a stored sub (a link's creator, re-checked at
-    every click): their CURRENT platform and per-agent role."""
+    every click): their CURRENT platform and per-agent role. A creator with
+    no place on the chat's agent shares nothing: the link pauses, and works
+    again once they are added again."""
     from core.session.visibility import is_shared_chat_owner
     if not sub:
         return False
     user = task_store.get_user(sub)
-    if not user:
+    from auth import license
+    if not user or license.seat_locked(user):
         return False
     owner = chat.get("user_sub", "") or ""
     if is_task_chat_owner(owner) or is_phone_chat_owner(owner) or session_kind.of_chat(chat) is session_kind.TASK:
@@ -313,6 +300,8 @@ def sub_can_share_chat(sub: str, chat: dict) -> bool:
     role = roles.effective_role(user.get("role"), task_store.get_user_agent_roles(sub), chat.get("agent", ""))
     if roles.is_admin(role):
         return True
+    if role == roles.NO_ACCESS:
+        return False
     if is_shared_chat_owner(owner):
         return roles.can_edit(role)
     return owner == sub
@@ -322,22 +311,23 @@ def _widget_shows_agent(u: UserContext, agent: str) -> bool:
     """Assignment-scoped agent gate for the Active-now widget — deliberately
     NOT ``can_access_agent`` (admin bypass): an admin CAN open any agent's
     chats, but the widget ADVERTISES work and must not surface agents the
-    viewer never added to their list (live-observed 2026-07-11: the sample
-    agents' unread chats on an admin's widget). Mirrors the ``chat_status``
-    WS fan-out, which already scopes to the agent's assigned users."""
+    viewer never added to their list (the sample agents' unread chats on
+    an admin's widget). Mirrors the ``chat_status`` WS fan-out, which
+    already scopes to the agent's assigned users."""
     return agent in (u.agents or ()) or \
         (u.is_session and bool(u.agent) and agent == u.agent)
 
 
 def _widget_chat_visible(u: UserContext, chat: dict) -> bool:
     """May this chat appear in the viewer's Active-now widget? Own chats
-    always; shared-only chats when the agent is on the viewer's list. Other
-    users' personal chats never — even for admins (``can_access_chat`` still
-    governs actually OPENING them; the widget is discovery, not audit)."""
+    the viewer may open; shared-only chats when the agent is on the viewer's
+    list. Other users' personal chats never — even for admins
+    (``can_access_chat`` still governs actually OPENING them; the widget is
+    discovery, not audit)."""
     from core.session.visibility import is_shared_chat_owner
     owner = chat.get("user_sub", "")
     if owner == u.sub:
-        return True
+        return can_access_chat(u, chat)
     return is_shared_chat_owner(owner) and _widget_shows_agent(u, chat.get("agent", ""))
 
 
@@ -630,10 +620,10 @@ def _search_chats_sync(u: UserContext, agent: str, kind: str, q: str,
         _stamp_mutation_flags(u, results)
         return results
     from core.session.visibility import chat_history_owner
+    require_agent_access(u, agent)
     owner = chat_history_owner(agent, u.sub)
     hide = False
     if owner != u.sub:
-        require_agent_access(u, agent)
         hide = not u.sees_agent_automations(agent)
     results = task_store.search_chats(owner, agent, q, limit=limit, hide_agent_runs=hide,
                                       pinned_by=pinned_by)
@@ -1057,7 +1047,8 @@ def _mutable_chat(u: UserContext, chat_id: str, action: str) -> dict:
     chat = task_store.get_chat(chat_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
-    if not can_access_chat(u, chat) or not can_mutate_chat(u, chat):
+    act = automations.USE if action == "rename" else automations.STOP
+    if not can_access_chat(u, chat) or not can_mutate_chat(u, chat, act=act):
         raise HTTPException(
             status_code=403,
             detail=f"You don't have permission to {action} this chat")
@@ -1171,11 +1162,10 @@ async def delete_chat(
     if await run_db(task_store.has_live_run, chat_id):
         raise HTTPException(
             status_code=409,
-            detail="A task run is still active on this chat — cancel it "
-                   "first, then delete the history entry.")
-    from core.events import input_queue
+            detail="A task is still running in this chat. Cancel it first, "
+                   "then delete the chat.")
     from core.events.stream_pump import _active_pumps
-    from core.session import session_delivery, warmup_registry
+    from core.session import turn_holder as th
     pump = _active_pumps.get(chat_id)
     live_pump = pump is not None and not pump.is_done
     if pump is not None and live_pump and pump.source_type == session_kind.MEETING.source_type:
@@ -1185,10 +1175,14 @@ async def delete_chat(
     # continued after a restart) starts until its turn's pump is on the
     # chat: from then its session is in its layer and the close below ends
     # it, a plan review it waits on included.
-    if warmup_registry.get(chat_id) is not None \
-            or (session_delivery.oneshot_inflight(chat_id) is not None and not live_pump) \
-            or input_queue.getting_ready(chat_id):
+    if th.taken(chat, (th.GETTING_READY,) if live_pump else (th.GETTING_READY, th.ONESHOT)):
         raise HTTPException(status_code=409, detail=_STILL_STARTING)
+    # Deleting a shared chat ends its running turn: its person's or a
+    # manager's to do. The removal marks the chat before its first await.
+    said = th.delete_refusal(await th.holder(chat), u.acting_sub or "",
+                             u.acting_role(chat.get("agent") or ""))
+    if said:
+        raise HTTPException(status_code=409, detail=said)
     from services.agents import chat_removal
     await chat_removal.remove_chat(chat)
     return {"status": "ok"}

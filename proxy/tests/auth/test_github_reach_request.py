@@ -632,3 +632,27 @@ def test_a_persons_own_narrowing_is_worded_as_theirs_at_the_exit_too():
         == "You limited this agent to acme/app in your GitHub connection. other/repo is not one of them."
     assert _judge(MINE, "POST", API, "/repos/acme/app/issues").refusal.startswith(
         "You made this agent read only in your GitHub connection.")
+
+
+@pytest.mark.parametrize("target, held", [
+    ("/repos/acme/app/compare/main...feature", True),
+    ("/repos/acme/app/compare/main...acme:feature/x", True),
+    ("/repos/acme/app/compare/acme:main..acme:feature", True),
+    ("/repos/acme/app/compare/main...acme:tools:feature", True),
+    ("/repos/acme/app/compare/main...folk:feature", False),
+    ("/repos/acme/app/compare/folk:main...feature", False),
+    ("/repos/acme/app/compare/main..folk:feature", False),
+    ("/repos/acme/app/compare/main...folk:app:feature", False),
+    ("/repos/acme/app/compare/main...acme:secret:feature", False),
+    ("/repos/acme/app/compare/main...FOLK%3Afeature", False),
+])
+def test_a_compare_names_only_listed_repositories(target, held):
+    """Under a list each side of a compare names the repository itself (its
+    owner's branch) or a listed repository: another owner's fork is
+    refused. Without a list nothing is read."""
+    verdict = _judge(LISTED, "GET", API, target)
+    if held:
+        assert verdict.refusal == "", verdict.refusal
+    else:
+        assert verdict.refusal.endswith(gr.COMPARE_REFUSED), verdict.refusal
+    assert _goes(READ_ONLY, "GET", API, target)

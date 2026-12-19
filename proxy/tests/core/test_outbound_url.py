@@ -1,6 +1,6 @@
-"""``services.infra.outbound_url`` — the outbound-URL validator (core-seams
-phase 3): the address classes, the client-identical hostname encoding, the
-reasons, and the two MCPs' byte copies."""
+"""``services.infra.outbound_url`` — the outbound-URL validator: the
+address classes, the client-identical hostname encoding, the reasons, and
+the two MCPs' byte copies."""
 
 from __future__ import annotations
 

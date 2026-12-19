@@ -1,32 +1,28 @@
 {
   "_comment": "The files of this repository written for people, read by scripts/prose/prose_check.py. WRITING.md is the rules page. A markdown file no group claims and no entry excludes fails the check. A folder with its own .prose.json is judged by that file alone.",
   "groups": [
-    {"name": "reader", "use": "reader", "files": ["README.md", "SECURITY.md"]},
+    {"name": "reader", "use": "reader", "files": ["README.md", "SECURITY.md", "scripts/README.md"]},
     {"name": "developer", "use": "developer", "files": [
-      "CONTRIBUTING.md", "WRITING.md", ".github/PULL_REQUEST_TEMPLATE.md",
+      "ARCHITECTURE.md", "CONTRIBUTING.md", "WRITING.md", ".github/PULL_REQUEST_TEMPLATE.md",
       "audio/README.md", "audio/CONTRIBUTING_PROVIDERS.md",
       "dashboard/README.md", "dashboard/design/brand/README.md", "dashboard/ios/README.md",
       "mcps/README.md", "mcps/_shared/README.md", "mcps/custom/checks-mcp/README.md",
       "mcps/custom/checks-mcp/examples/app-server-review/README.md", "mcps/custom/ssh-hosts/README.md",
       "phone/README.md", "phone/assets/ambience/README.md",
-      "proxy/README.md", "proxy/tests/README.md", "satellite/bin/README.md"]},
+      "proxy/README.md", "proxy/tests/README.md", "rig/README.md", "satellite/README.md", "satellite/bin/README.md"]},
     {"name": "contributors", "use": "developer", "files": ["CONTRIBUTORS.md"],
      "skip": {"version": "it names the release that first carried each contribution"}},
     {"name": "bundled models", "use": "developer", "files": ["audio/models/README.md"],
      "skip": {"version": "it names the bundled models' own versions"}},
-    {"name": "waiting reader", "use": "reader", "files": ["scripts/README.md"], "level": "warn",
-     "reason": "its rewrite waits for the next release"},
-    {"name": "waiting developer", "use": "developer", "files": ["ARCHITECTURE.md", "satellite/README.md", "rig/README.md"],
-     "level": "warn", "reason": "their rewrite waits for the next release"},
-    {"name": "pins", "use": "developer", "extras": ["budget"], "files": ["VERSIONS.md"], "level": "warn",
-     "reason": "its rewrite waits for the next release",
+    {"name": "pins", "use": "developer", "extras": ["budget"], "files": ["VERSIONS.md"],
      "skip": {"version": "it holds the pins"}, "budgets": {"VERSIONS.md": 5600}},
-    {"name": "wire reference", "use": "developer", "files": ["satellite/PROTOCOL.md"], "level": "warn",
-     "reason": "its rewrite waits for the next release",
+    {"name": "wire reference", "use": "developer", "files": ["satellite/PROTOCOL.md"],
      "skip": {"version": "it states the version each message arrived in"}},
     {"name": "env example", "use": "reader", "read": "hash-comments", "files": ["config.env.example"]},
     {"name": "manifest texts", "use": "developer", "read": "json-fields", "files": ["mcps/custom/*/manifest.json"],
-     "fields": ["description", "config[].help", "instances.fields[].help", "system_requirements.notes"]}
+     "fields": ["description", "config[].help", "instances.fields[].help", "system_requirements.notes"]},
+    {"name": "server sentences", "use": "screen", "read": "python-sentences", "readers": ".prose-readers.json",
+     "files": ["proxy/**/*.py"]}
   ],
   "between": [
     {"file": "SECURITY.md", "from": "<!-- supported-versions:begin -->", "to": "<!-- supported-versions:end -->",
@@ -40,8 +36,9 @@
     "CHANGELOG.md": "its own lint judges it, and a released section is never rewritten",
     "mcps/custom/*/skills/**": "an agent loads these skills",
     "mcps/custom/*/docs/**": "an agent loads these guides",
+    "proxy/tests/**/*.py": "the server's tests",
     "proxy/core/layers/codex/codex_base_instructions.md": "an engine's instructions, read by the model",
-    "**/tests/fixtures/**": "test fixtures",
+    "**/tests/fixtures/**": "test fixtures", "proxy/tests/storage/fixtures/**": "test fixtures",
     "mcps/custom/file-tools-mcp/__tests__/**": "test corpora",
     "mcps/custom/file-tools-mcp/THIRD-PARTY-NOTICES.md": "third-party notices, as their licences require",
     "phone/assets/*/SOURCES.md": "the licence records of the bundled sounds",
@@ -53,6 +50,18 @@
        "reason": "the policy names the three security boundaries, and a reporter needs their names"},
       {"phrase": "From 1.8.0 every release image", "rule": "version",
        "reason": "older images carry no attestation, and a person who verifies one must know"}
+    ],
+    "satellite/README.md": [
+      {"phrase": "On a Mac paired before 1.9.1", "rule": "version",
+       "reason": "it says which Macs must be paired again, and their owner must know"}
+    ],
+    "scripts/README.md": [
+      {"phrase": "4 from a source checkout older than 2.0, 2 on a Docker install older than 2.0", "rule": "version",
+       "reason": "the meaning of two exit codes, in the words the command line prints"},
+      {"phrase": "4 older than 2.0", "rule": "version",
+       "reason": "the meaning of an exit code, in the words the command line prints"},
+      {"phrase": "The flat files of earlier releases are left alone.", "rule": "present-tense",
+       "reason": "it says what the script does today with files an upgraded install still holds"}
     ],
     "WRITING.md": [
       {"phrase": "A Mac paired before 1.9.1", "rule": "version",
@@ -77,6 +86,278 @@
     "mcps/custom/mcps-mcp/manifest.json": [
       {"phrase": "Lets agents browse the community MCP and skills catalogs, see what is installed/enabled for the current agent, request the admin to install or enable an MCP or skill package, and check an MCP package an agent authored (editors and above).", "rule": "long-sentence",
        "reason": "each agent's prompt carries a description's first sentence whole, so it is not split"}
+    ],
+    "proxy/api/media/uploads.py": [
+      {"phrase": "with OTODOCK_UPLOAD_MAX_OPEN", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"},
+      {"phrase": "with OTODOCK_UPLOAD_STAGING_USER_MB", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/auth/admin_users.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/auth/oauth.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"},
+      {"phrase": "_ @ + -", "rule": "dash",
+       "reason": "the signs a label may hold, listed one by one for the person"}
+    ],
+    "proxy/api/auth/webauthn.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/remote/remote_machines.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/remote/compute_machines.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/billing/account.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/mcp/mcps.py": [
+      {"phrase": "manifest.json", "rule": "screen-words",
+       "reason": "the file name the zip must hold, named so the person can find the file"}
+    ],
+    "proxy/api/media/wopi.py": [
+      {"phrase": "COLLABORA_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/auth/providers/oidc_provider.py": [
+      {"phrase": "OIDC_DISCOVERY_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"},
+      {"phrase": "OIDC_ISSUER", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"},
+      {"phrase": "OIDC_JWKS_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/core/sandbox/sandbox_render.py": [
+      {"phrase": "unprivileged_userns_clone", "rule": "code-name",
+       "reason": "the kernel setting the admin turns on, named as sysctl takes it"},
+      {"phrase": "user namespaces", "rule": "screen-words",
+       "reason": "the kernel's own name for what the admin turns on"}
+    ],
+    "proxy/services/community/skills_installer.py": [
+      {"phrase": "manifest.json", "rule": "screen-words",
+       "reason": "the file name the package must hold, named so its author can find the file"}
+    ],
+    "proxy/services/containers/tool_network.py": [
+      {"phrase": "OTODOCK_MCP_ADDRESS_POOL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/services/infra/credential_key_notice.py": [
+      {"phrase": "JWT_SECRET", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/services/mcp/compose_rewrite.py": [
+      {"phrase": "manifest.json", "rule": "screen-words",
+       "reason": "the file name the package must hold, named so its author can find the file"}
+    ],
+    "proxy/services/phone/phone_adapters/twilio.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/services/remote/compute_pairing.py": [
+      {"phrase": "OTODOCK_REMOTE_COMPUTE_IMAGE", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/services/billing/relay_client.py": [
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"}
+    ],
+    "proxy/api/phone/phone.py": [
+      {"phrase": "acknowledge_no_pin", "rule": "code-name",
+       "reason": "a frozen sentence: a program compares these words, so they stay as they are"}
+    ],
+    "proxy/auth/license.py": [
+      {"phrase": "OTODOCK_CLOUD", "rule": "code-name",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"}
+    ],
+    "proxy/config.py": [
+      {"phrase": "uid Value (Value)", "rule": "brackets",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "Cannot persist generated Value: config.env at Value is not writable by uid Value (Value). In Docker, ensure the init sidecar chowns config.env to the proxy's uid; or pre-set Value in the environment so no write is needed.", "rule": "long-sentence",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "sidecar", "rule": "screen-words",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "Cannot persist generated Value: config.env at Value is not writable by uid Value (Value). In Docker, ensure the init sidecar chowns config.env to the proxy's uid; or pre-set Value in the environment so no write is needed.", "rule": "semicolon",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "(a misspelt key is silently ignored; config.env.example lists every key)", "rule": "brackets",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "WARNING: Value sets keys no OtoDock component reads: Value (a misspelt key is silently ignored; config.env.example lists every key).", "rule": "semicolon",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"}
+    ],
+    "proxy/config_rules.py": [
+      {"phrase": "OTODOCK_FORCED_SETTINGS", "rule": "code-name",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"}
+    ],
+    "proxy/configuration/readers.py": [
+      {"phrase": "(1/0, yes/no, on/off)", "rule": "brackets",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"}
+    ],
+    "proxy/core/events/turn_ending.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"},
+      {"phrase": "⚠ The AI provider did not answer this request, so the turn ended here. This is usually an outage on the provider's side, not a problem with your sign-in or with this OtoDock install.Value Send the message again in a few minutes.", "rule": "long-sentence",
+       "reason": "a false finding: the value after 'install.' opens a sentence of its own"}
+    ],
+    "proxy/core/remote/remote_resume.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/core/remote/satellite_grace.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/services/apps/app_blueprints.py": [
+      {"phrase": "node_modules", "rule": "code-name",
+       "reason": "a folder's own name, as the person sees it on disk"},
+      {"phrase": "permission_mode", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "timeout_seconds", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "task_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/apps/app_deploy.py": [
+      {"phrase": "node_modules", "rule": "code-name",
+       "reason": "a folder's own name, as the person sees it on disk"}
+    ],
+    "proxy/services/checks/documents.py": [
+      {"phrase": "handler", "rule": "screen-words",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "judge_on", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/community/community_agent_template_store.py": [
+      {"phrase": "team_account", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "on_trigger", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "handlers", "rule": "screen-words",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/community/community_installer.py": [
+      {"phrase": "docker_compose", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/departments/assignment.py": [
+      {"phrase": "department_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "department_level_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/mcp/mcp_installer.py": [
+      {"phrase": "node_modules", "rule": "code-name",
+       "reason": "a folder's own name, as the person sees it on disk"}
+    ],
+    "proxy/services/oauth/mcp_authorization.py": [
+      {"phrase": "authorization_endpoint", "rule": "code-name",
+       "reason": "the field of the sign-in server's own document, named as the vendor writes it"}
+    ],
+    "proxy/services/phone/phone_adapters/manual_asterisk.py": [
+      {"phrase": "[oto-audiosocket-bridge]", "rule": "brackets",
+       "reason": "the command the admin types on the PBX, as Asterisk takes it"},
+      {"phrase": "On the Asterisk server, map this DID to the call: asterisk -rx \"database put Value Value\" Then route Value into [oto-audiosocket-bridge] with EXTEN=Value, for example with a Custom Destination or Goto oto-audiosocket-bridge,Value,1.", "rule": "long-sentence",
+       "reason": "the command the admin types on the PBX, as Asterisk takes it"},
+      {"phrase": "route_uuid", "rule": "code-name",
+       "reason": "the command the admin types on the PBX, as Asterisk takes it"}
+    ],
+    "proxy/services/remote/machine_sessions.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/services/scheduler/run_end.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/services/scheduler/scheduler.py": [
+      {"phrase": "interval_seconds", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/scheduler/stranded_runs.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/services/scheduler/task_fields.py": [
+      {"phrase": "timeout_seconds", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/scheduler/task_run.py": [
+      {"phrase": "⚠", "rule": "symbol",
+       "reason": "the warning sign at the head of a chat's notice of how a reply ended, which the chat shows"}
+    ],
+    "proxy/services/scheduler/trigger_manager.py": [
+      {"phrase": "notify_target_scope", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "notify_target", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "task_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "task_type", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "handlers", "rule": "screen-words",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "on_trigger", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "handler", "rule": "screen-words",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "debounce_seconds", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "app_slug", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "notify_enabled", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "subscription_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "event_filter", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "event_type", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "notify_title", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "notify_body", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/services/webhooks/subscription_manager.py": [
+      {"phrase": "selected_events", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "DASHBOARD_PUBLIC_URL", "rule": "code-name",
+       "reason": "the setting in config.env an admin changes, named so the person can ask for it"},
+      {"phrase": "manifest.json", "rule": "screen-words",
+       "reason": "the file name the package must hold, named so its author can find the file"},
+      {"phrase": "success_path", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/startup.py": [
+      {"phrase": "(see docker-compose.yml)", "rule": "brackets",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"},
+      {"phrase": "sidecar", "rule": "screen-words",
+       "reason": "a line the server prints when it starts, read in its log by the admin who runs it"}
+    ],
+    "proxy/storage/catalog_schema.py": [
+      {"phrase": "(not a link)", "rule": "brackets",
+       "reason": "the catalogs' check runs a copy of these words, and a release-check test proves the two agree"},
+      {"phrase": "(got Value)", "rule": "brackets",
+       "reason": "the catalogs' check runs a copy of these words, and a release-check test proves the two agree"}
+    ],
+    "proxy/storage/remote_store.py": [
+      {"phrase": "pairing_scope", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/ws/dashboard_chat_resume.py": [
+      {"phrase": "chat_id", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
+    ],
+    "proxy/ws/dashboard_chat_support.py": [
+      {"phrase": "execution_mode", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"},
+      {"phrase": "plan_path", "rule": "code-name",
+       "reason": "a field name an agent, a builder or the dashboard writes, named as it is written"}
     ]
   }
 }

@@ -13,6 +13,7 @@ import dataclasses
 
 import pytest
 
+import config
 from auth.path_policy import SecurityContext, check_tool_access
 from core import placement
 
@@ -188,7 +189,7 @@ async def test_a_wake_resolves_the_platforms_engine_folder_on_every_machine(monk
     monkeypatch.setattr(remote_store, "get_target_browser_settings",
                         lambda _p: remote_store.BrowserTargetSettings())
     monkeypatch.setattr(wake_session, "_wake_visibility",
-                        lambda *_a: SimpleNamespace(mount_username="alice", mount_scope="user"))
+                        lambda *_a, **_k: SimpleNamespace(mount_username="alice", mount_scope="user"))
     monkeypatch.setattr(task_config_builder, "build_delivery_security_context", _security)
     monkeypatch.setattr(wake_session, "_wake_delegation_targets", lambda *_a: [])
     monkeypatch.setattr(wake_session, "_wake_mcp_build", lambda *_a, **_k: (None, {}, {}, {}, set()))
@@ -197,6 +198,7 @@ async def test_a_wake_resolves_the_platforms_engine_folder_on_every_machine(monk
     monkeypatch.setattr(wake_session, "_wake_credential_env", lambda *_a, **_k: (None, {}, {}, 0))
     monkeypatch.setattr(sandbox, "ensure_persistent_agent_dir", _folder)
     monkeypatch.setattr(agent_store, "get_agent", lambda _a: {})
+    monkeypatch.setattr(config, "get_cli_model", lambda _a, layer=None: "claude-sonnet-5-5")
     monkeypatch.setattr(subscription_pool, "resolve_subscription_env", _no_seat)
     built = await wake_session._wake_built_config(
         "s-1", "agent-a", user_sub="sub-a", role="manager", chat_id="", chat_row=None,
@@ -238,7 +240,7 @@ async def test_a_wake_on_a_paired_computer_that_makes_homes_names_its_home(monke
     monkeypatch.setattr(remote_store, "get_target_browser_settings",
                         lambda _p: remote_store.BrowserTargetSettings())
     monkeypatch.setattr(wake_session, "_wake_visibility",
-                        lambda *_a: SimpleNamespace(mount_username="alice", mount_scope="user"))
+                        lambda *_a, **_k: SimpleNamespace(mount_username="alice", mount_scope="user"))
     monkeypatch.setattr(task_config_builder, "build_delivery_security_context", _security)
     monkeypatch.setattr(wake_session, "_wake_delegation_targets", lambda *_a: [])
     monkeypatch.setattr(wake_session, "_wake_mcp_build", lambda *_a, **_k: (None, {}, {}, {}, set()))
@@ -247,6 +249,7 @@ async def test_a_wake_on_a_paired_computer_that_makes_homes_names_its_home(monke
     monkeypatch.setattr(wake_session, "_wake_credential_env", lambda *_a, **_k: (None, {}, {}, 0))
     monkeypatch.setattr(sandbox, "ensure_persistent_agent_dir", lambda agent, **kw: "/tmp/engine-folder")
     monkeypatch.setattr(agent_store, "get_agent", lambda _a: {})
+    monkeypatch.setattr(config, "get_cli_model", lambda _a, layer=None: "claude-sonnet-5-5")
     monkeypatch.setattr(subscription_pool, "resolve_subscription_env", _seat)
     built = await wake_session._wake_built_config(
         sid, "agent-a", user_sub="sub-a", role="manager", chat_id="", chat_row=None,

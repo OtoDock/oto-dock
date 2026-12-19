@@ -5,7 +5,13 @@ Part of the ``storage.database`` facade; import names from
 synchronous (called via ``asyncio.to_thread`` from async code).
 """
 
+import re
+
 from storage.pg import get_conn
+
+# A whole number a bigint holds: at most 18 digits, no sign.
+_WHOLE_NUMBER_DIGITS = 18
+_WHOLE_NUMBER = re.compile(r"^[0-9]{1,18}$")
 
 
 def get_platform_setting(key: str) -> str:
@@ -34,6 +40,44 @@ def set_platform_setting(key: str, value: str) -> None:
             (key, value),
         )
         conn.commit()
+
+
+def read_setting_ints(keys: list[str]) -> dict[str, int]:
+    """The stored whole numbers of ``keys``, read from the table itself: a
+    number that only rises (``raise_setting_int``) is no operator's setting,
+    so the forced-settings overlay never reads for it. A key with no row or
+    no whole number is left out."""
+    if not keys:
+        return {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT key, value FROM platform_settings WHERE key = ANY(%s)", (list(keys),),
+        ).fetchall()
+    return {r["key"]: int(r["value"]) for r in rows if _WHOLE_NUMBER.fullmatch(r["value"] or "")}
+
+
+def raise_setting_int(key: str, value: int) -> int:
+    """Store ``value`` under ``key`` when it is higher than the stored
+    number, or when no whole number is stored, in one statement; answer the
+    number stored after it. Two raises at once keep the higher, and the
+    forced-settings overlay neither reads nor holds it down."""
+    if type(value) is not int or value < 0 or len(str(value)) > _WHOLE_NUMBER_DIGITS:
+        raise ValueError(f"not a whole number a setting keeps: {value!r}")
+    with get_conn() as conn:
+        # The column is text: compare as bigint, and only a stored value that
+        # is a whole number is cast (CASE keeps the cast from reading others).
+        row = conn.execute(
+            "INSERT INTO platform_settings (key, value) VALUES (%s, %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value "
+            "WHERE CASE WHEN platform_settings.value ~ %s "
+            "THEN platform_settings.value::bigint < EXCLUDED.value::bigint ELSE true END "
+            "RETURNING value",
+            (key, str(value), _WHOLE_NUMBER.pattern),
+        ).fetchone()
+        if row is None:
+            row = conn.execute("SELECT value FROM platform_settings WHERE key=%s", (key,)).fetchone()
+        conn.commit()
+    return int(row["value"])
 
 
 def seed_platform_timezone_if_unset() -> None:

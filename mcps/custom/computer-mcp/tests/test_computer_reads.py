@@ -1,8 +1,7 @@
 """The computer tool's reads: the still wait on made-up frame series, the cells
 of two frames, the spot under a click, the mapping of a patch and a zoom, the
 bounded reads, and each system's window reads with its library faked (Windows,
-macOS and X11 code cannot run on this box; the operator's test and the rig
-prove them on real desktops)."""
+macOS and X11 code needs a real desktop)."""
 
 from __future__ import annotations
 

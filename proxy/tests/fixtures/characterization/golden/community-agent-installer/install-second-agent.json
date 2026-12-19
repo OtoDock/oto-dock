@@ -1,0 +1,19 @@
+{
+ "counts": {
+  "seeded_dashboards": 3,
+  "seeded_notifications": 4,
+  "seeded_tasks": 6,
+  "seeded_triggers": 1
+ },
+ "trigger_tasks": [
+  {
+   "id": "task-trig-char-desk-tpl-on-deploy-char-desk-two-user-admin"
+  }
+ ],
+ "triggers": [
+  {
+   "id": "trig-char-desk-tpl-on-deploy-char-desk-two-user-admin",
+   "task_id": "task-trig-char-desk-tpl-on-deploy-char-desk-two-user-admin"
+  }
+ ]
+}

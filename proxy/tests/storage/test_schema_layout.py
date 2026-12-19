@@ -1,4 +1,4 @@
-"""The per-domain schema layout (DATABASE-SCHEMA.md "Package layout").
+"""The per-domain schema layout.
 
 ``storage.schema`` stays the facade: ``init_schema`` runs the per-domain
 ``init_*`` functions in the foreign-key order pinned here, and each function
@@ -37,6 +37,7 @@ EXPECTED_ORDER = [
     "init_notifications",
     "init_mcp_autoupdate",
     "init_mcp_tool_listings",
+    "init_tool_jobs",
     "init_push",
     "init_webhooks",
     "init_triggers",
@@ -51,6 +52,9 @@ EXPECTED_ORDER = [
     "init_pinned_files",
     "init_file_sync",
     "init_file_transfers",
+    "init_recover_bin_notice",
+    "init_recover_bin_based",
+    "init_document_bases",
     "init_knowledge_libraries",
     "init_checks",
     "init_reply_reports",
@@ -69,9 +73,10 @@ HOMES = {
         "init_tasks", "init_notifications", "init_push", "init_webhooks", "init_triggers",
     ],
     "storage.mcp.schema": ["init_mcp", "init_community_requests", "init_mcp_autoupdate",
-                           "init_mcp_tool_listings"],
+                           "init_mcp_tool_listings", "init_tool_jobs"],
     "storage.files.schema": [
         "init_recover_bin", "init_pinned_files", "init_file_sync", "init_file_transfers",
+        "init_recover_bin_notice", "init_recover_bin_based", "init_document_bases",
     ],
     "storage.phone.schema": ["init_audio_telephony", "init_phone_call_log"],
     "storage.billing.schema": ["init_usage", "init_execution_layers"],

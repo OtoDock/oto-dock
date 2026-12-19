@@ -353,7 +353,7 @@ elif [ "$(cat "$_userns_sysctl" 2>/dev/null || echo 0)" = "1" ]; then
         # No tty → sudo can't prompt; try passwordless, else stop with the
         # manual instructions instead of hanging.
         if [ ! -t 0 ]; then _sudo=(sudo -n); fi
-        if ! command -v sudo >/dev/null 2>&1 || ! "${_sudo[@]}" bash setup-apparmor-userns.sh; then
+        if ! command -v sudo >/dev/null 2>&1 || ! ${_sudo[@]+"${_sudo[@]}"} bash setup-apparmor-userns.sh; then
             # Starting anyway would boot-loop the server against the kernel
             # restriction — a clear stop beats a broken start.
             fail "could not install the profile (sudo unavailable or declined). Run once,
@@ -387,7 +387,7 @@ if [ "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 0)" -gt 10 ]; then
             && mv setup-host-tuning.sh.tmp setup-host-tuning.sh; then
         _sudo=(sudo)
         if [ ! -t 0 ]; then _sudo=(sudo -n); fi
-        if ! command -v sudo >/dev/null 2>&1 || ! "${_sudo[@]}" bash setup-host-tuning.sh; then
+        if ! command -v sudo >/dev/null 2>&1 || ! ${_sudo[@]+"${_sudo[@]}"} bash setup-host-tuning.sh; then
             say "skipped (sudo unavailable or declined) — OtoDock runs fine without it.
   For smoother behaviour under memory pressure, run once when convenient:
       sudo bash $(pwd)/setup-host-tuning.sh"

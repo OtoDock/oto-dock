@@ -44,8 +44,8 @@ export interface AccountsOps {
   /** Each agent's set of accounts is user-side only: which of the user's
    * accounts the agent may use in *user-scope* chats, and the one it starts
    * on. The agent's own accounts live in Agent Settings → MCPs
-   * (``AgentAccounts``), NOT in this card. Optional so
-   * service-side ops can omit them entirely. */
+   * (``AgentAccounts``), NOT in this card. The person's own page
+   * (``UserAccountsManager``) builds the one bundle and passes all three. */
   addAgentAccount?: UseMutationResult<unknown, Error, AddAgentAccountVars, unknown>
   removeAgentAccount?: UseMutationResult<unknown, Error, AgentAccountVars, unknown>
   setAgentDefault?: UseMutationResult<unknown, Error, AgentAccountVars, unknown>

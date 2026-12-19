@@ -6,7 +6,11 @@
     "task",
     {
      "blocking": true,
-     "target": "local"
+     "execution_path": null,
+     "mcp_config_path": "",
+     "ring_key": "",
+     "target": "local",
+     "wait_s": 86400.0
     }
    ]
   ],

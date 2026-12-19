@@ -1,4 +1,4 @@
-"""The static checks of an app folder (APPS.md "Deploy pipeline"): every
+"""The static checks of an app folder: every
 rule fires on the mistake and stays quiet on the allowed form, comments
 never count, the shipped templates lint clean, and a single-file app gets
 the client FAIL rules.
@@ -171,6 +171,8 @@ def test_client_markup_warn_rules(tmp_path):
                      Declared(feeds={"sessions"}))
     assert {"client.download", "client.base", "client.module"} <= set(_rules(findings, "warn"))
     assert _rules(findings, "fail") == []
+    download = next(f for f in findings if f.rule == "client.download")
+    assert "a web address opens as any link does, a link of another kind is cancelled" in download.message
 
 
 def test_a_reconnect_of_the_pages_own_is_a_warning(tmp_path):
@@ -591,6 +593,22 @@ def test_the_egress_route_names_a_declared_host(tmp_path):
     assert findings[0].message == "api.other.com is not in app.json egress. The /egress/ route refuses it."
 
 
+def test_a_platform_call_with_no_args_is_told(tmp_path):
+    call = (GOOD_SERVER + "\nawait fetch(`${proxy}/v1/apps/${id}/platform/notifications.create`, "
+            "{method: 'POST', body: JSON.stringify({title: 'x'})});\n"
+            "await fetch(`${proxy}/v1/apps/${id}/platform/notifications.create`, "
+            "{method: 'POST', body: JSON.stringify({args: {title: 'x'}})});\n")
+    findings = _lint(tmp_path, {"client/index.html": "<p>x</p>", "server/index.ts": call},
+                     Declared(handlers={"gate"}))
+    rows = [(f.rule, f.severity, f.line) for f in findings if f.rule == "server.platform-args"]
+    first = GOOD_SERVER.count("\n") + 2
+    assert rows == [("server.platform-args", "warn", first)]
+    # A route of the app's own that merely mentions the word is no call.
+    quiet = GOOD_SERVER + "\nconst note = 'see /platform/ docs';\n"
+    assert not [f for f in _lint(tmp_path / "q", {"client/index.html": "<p>x</p>", "server/index.ts": quiet},
+                                 Declared(handlers={"gate"})) if f.rule == "server.platform-args"]
+
+
 @pytest.mark.parametrize("snippet,refused", [
     ('import {\n  Hono,\n  type Context,\n} from "hono";', True),
     ('import "reflect-metadata";', True),
@@ -948,6 +966,20 @@ def test_the_brand_keeps_to_the_variables_it_may_set(tmp_path, kit_dist):
     assert any("code slab" in f.message for f in findings if f.rule == "brand.reserved")
     assert ("brand.not-hex", 3) in rules
     assert ("brand.one-theme", 4) in rules and ("brand.one-theme", 7) in rules
+
+
+def test_a_brand_that_sets_a_name_the_kit_keeps_is_told(tmp_path, kit_dist):
+    """A kit colour a brand may not set (the scrim) and a kit name with no
+    colour (an elevation) warn ``brand.kept``; a name it may set does not."""
+    css = (":root {\n  --p-scrim: #00000080;\n  --p-elevation-2: 0 2px 4px #0003;\n  --p-radius: 6px;\n}\n"
+           ":root.dark {\n  --p-scrim: #00000080;\n}\n")
+    findings = _lint(tmp_path, {"client/index.html": GOOD_PAGE, "client/brand.css": css},
+                     Declared(feeds={"sessions"}))
+    kept = {(f.line, f.message) for f in findings if f.rule == "brand.kept"}
+    assert (2, "--p-scrim stays the kit's. A brand sets the surfaces, text, borders, action, link, "
+               "focus ring, fonts and radii.") in kept
+    assert {line for line, _m in kept} == {2, 3, 7}
+    assert all(f.severity == "warn" for f in findings if f.rule == "brand.kept")
 
 
 def test_without_the_kit_file_the_brand_is_not_measured(tmp_path, monkeypatch):

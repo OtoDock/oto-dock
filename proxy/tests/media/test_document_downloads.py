@@ -4,7 +4,10 @@ they end in, the bounds, the locks and the one-shot token file-tools checks."""
 
 import asyncio
 import base64
+import json
 import os
+import threading
+import time
 
 import httpx
 import pytest
@@ -34,7 +37,6 @@ class _Rig:
         import config
         from api.media import document_downloads, media
         from auth.providers import UserContext, get_current_user
-        from services.apps import app_render
         from services.infra import pinned_http
         from services.media import media_pipeline, preview_snapshots
         from storage import database as db
@@ -58,7 +60,7 @@ class _Rig:
                             lambda cid, sid: self.snapshots.get(sid))
         monkeypatch.setattr(preview_snapshots, "snapshot_path",
                             lambda cid, sid: (self.snaps / cid / sid) if (self.snaps / cid / sid).exists() else None)
-        monkeypatch.setattr(app_render, "renderer_base_url", lambda: "http://file-tools.test")
+        monkeypatch.setattr(document_downloads, "_file_tools_base_url", lambda: "http://file-tools.test")
         self.calls: list[httpx.Request] = []
         self.answer = lambda req: httpx.Response(200, content=b"%PDF-1.7 converted")
         rig = self
@@ -176,10 +178,10 @@ async def test_file_tools_is_in_use_before_it_is_woken_and_until_the_conversion_
     """No sweep can put the tool to sleep between its wake and the call."""
     from types import SimpleNamespace
 
-    from services.apps import app_render
+    from api.media import document_downloads
     from services.containers import door, state
     state.reset_for_tests()
-    monkeypatch.setattr(app_render, "_renderer_tool", lambda: SimpleNamespace(name="file-tools"))
+    monkeypatch.setattr(document_downloads, "_file_tools", lambda: SimpleNamespace(name="file-tools"))
     seen: list[bool] = []
 
     async def ready(manifest, **_kw):
@@ -239,6 +241,28 @@ async def test_a_version_downloads_as_it_is_and_as_pdf(rig):
         converted = await rig.ask(fid, "pdf", snapshot_id="v1abc", client=c)
     assert converted.status_code == 200
     assert rig.calls[0].content == b"PK version one"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "body"), [
+    ("plan.pdf", b"%PDF-1.7\n" + bytes(range(200))), ("photo.png", b"\x89PNG" + bytes(range(200)))])
+async def test_nobody_keeps_the_copy_of_a_version(rig, name, body):
+    """A version's copy through the platform's own middleware, whole and in a
+    range: kept by nobody, the reader's own browser included."""
+    import middleware
+    fid = rig.push(f"test-agent/workspace/{name}", body)
+    rig.version(fid, "v1abc", body, filename=name)
+    through = httpx.ASGITransport(app=middleware.PlatformHttpMiddleware(rig.app))
+    async with httpx.AsyncClient(transport=through, base_url="http://t") as c:
+        made = await rig.ask(fid, "", snapshot_id="v1abc", client=c)
+        assert made.headers["cache-control"] == "private, no-store"
+        link = made.json()["download_url"]
+        whole = await c.get(link)
+        part = await c.get(link, headers={"range": "bytes=10-19"})
+        assert (whole.status_code, whole.content) == (200, body)
+        assert (part.status_code, part.content) == (206, body[10:20])
+        for answer in (whole, part):
+            assert answer.headers.get_list("cache-control") == ["private, no-store"]
 
 
 # ── the proof ───────────────────────────────────────────────────────────────
@@ -366,8 +390,8 @@ async def test_file_tools_refusals_become_sentences(rig):
 
 @pytest.mark.asyncio
 async def test_no_file_tools_is_503(rig, monkeypatch):
-    from services.apps import app_render
-    monkeypatch.setattr(app_render, "renderer_base_url", lambda: "")
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "_file_tools_base_url", lambda: "")
     fid = rig.push(DOCX)
     r = await rig.ask(fid)
     assert r.status_code == 503 and "not available" in r.json()["detail"]
@@ -464,6 +488,357 @@ async def test_a_persons_next_download_removes_their_previous_one(rig):
     assert folders == [second.split("/v1/media/")[1].split("?")[0]]
     async with rig.client() as c:
         assert (await c.get(first)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_version_as_it_is_takes_no_lock_and_no_slot(rig, monkeypatch):
+    # The pane's viewer reads a version as it is while a conversion runs:
+    # neither the person's own conversion nor two busy slots refuse it.
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "SLOT_WAIT_S", 0.3)
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    gate = asyncio.Event()
+    both = asyncio.Event()
+    started: list[int] = []
+
+    async def _held(req):
+        started.append(1)
+        if len(started) == 2:
+            both.set()
+        await gate.wait()
+        return httpx.Response(200, content=b"%PDF")
+    rig.answer = _held
+    async with rig.client() as c:
+        tasks = [asyncio.create_task(rig.ask(fid, client=c, person=p)) for p in ("alice-sub", "p1")]
+        await both.wait()
+        mine = await rig.ask(fid, "", snapshot_id="v1abc", client=c)
+        other = await rig.ask(fid, "", snapshot_id="v1abc", client=c, person="p2")
+        assert (mine.status_code, other.status_code) == (200, 200)
+        gate.set()
+        assert [(await t).status_code for t in tasks] == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_a_version_as_it_is_never_removes_a_prepared_download(rig):
+    # A download handed to a phone's download manager is fetched later: a
+    # view of another version in between leaves it there.
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    rig.version(fid, "v2abc", b"PK version two")
+    async with rig.client() as c:
+        first = (await rig.ask(fid, "", snapshot_id="v1abc", client=c)).json()["download_url"]
+        second = (await rig.ask(fid, "", snapshot_id="v2abc", client=c)).json()["download_url"]
+        converted = (await rig.ask(fid, "pdf", client=c)).json()["download_url"]
+        assert (await c.get(first)).content == b"PK version one"
+        assert (await c.get(second)).content == b"PK version two"
+        assert (await c.get(converted)).status_code == 200
+
+
+def _plain_folders(sub: str = "") -> list[str]:
+    from api.media import document_downloads as dd
+    prefix = dd._plain_prefix(sub) if sub else dd._PLAIN
+    root = dd.converted_root()
+    return [p.name for p in root.iterdir() if p.name.startswith(prefix)] if root.is_dir() else []
+
+
+@pytest.mark.asyncio
+async def test_a_persons_views_never_remove_another_persons_prepared_download(rig):
+    # Twenty views of versions by one person: their own newest two stay, and
+    # another person's conversion and copy are still there to fetch.
+    from api.media import document_downloads as dd
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    async with rig.client() as c:
+        theirs = (await rig.ask(fid, client=c, person="bob")).json()["download_url"]
+        their_copy = (await rig.ask(fid, "", snapshot_id="v1abc", client=c, person="bob")).json()["download_url"]
+        # The order of a person's copies is their folders' mtime, and the
+        # kernel's clock is coarse: each view gets a stamp of its own.
+        start = time.time() - 60
+        views = []
+        for i in range(20):
+            view = (await rig.ask(fid, "", snapshot_id="v1abc", client=c)).json()["download_url"]
+            token = view.split("/v1/media/")[1].split("?")[0]
+            os.utime(dd.converted_root() / f"{dd._plain_prefix('alice-sub')}{token}", (start + i, start + i))
+            views.append(view)
+        assert (await c.get(theirs)).status_code == 200
+        assert (await c.get(their_copy)).content == b"PK version one"
+        assert [(await c.get(v)).status_code for v in views[-3:]] == [404, 200, 200]
+    assert len(_plain_folders("alice-sub")) == 2
+    assert len(_plain_folders("bob")) == 1
+
+
+@pytest.mark.asyncio
+async def test_conversions_never_remove_a_copy_of_a_version(rig, monkeypatch):
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "MAX_STANDING", 1)
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    async with rig.client() as c:
+        copy = (await rig.ask(fid, "", snapshot_id="v1abc", client=c)).json()["download_url"]
+        old = time.time() - 60
+        for p in document_downloads.converted_root().iterdir():
+            os.utime(p, (old, old))
+        first = (await rig.ask(fid, client=c, person="p1")).json()["download_url"]
+        for p in document_downloads.converted_root().iterdir():
+            if not p.name.startswith(document_downloads._PLAIN):
+                os.utime(p, (old, old))
+        second = (await rig.ask(fid, client=c, person="p2")).json()["download_url"]
+        assert (await c.get(copy)).content == b"PK version one"
+        assert [(await c.get(u)).status_code for u in (first, second)] == [404, 200]
+
+
+@pytest.mark.asyncio
+async def test_a_person_copies_one_version_at_a_time_and_the_next_waits(rig, monkeypatch):
+    from api.media import document_downloads
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    gate = threading.Event()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    at_once = {"now": 0, "most": 0}
+    real = document_downloads._copy_fd
+
+    def _held(fd, target):
+        at_once["now"] += 1
+        at_once["most"] = max(at_once["most"], at_once["now"])
+        loop.call_soon_threadsafe(started.set)
+        gate.wait(5)
+        real(fd, target)
+        at_once["now"] -= 1
+    monkeypatch.setattr(document_downloads, "_copy_fd", _held)
+    async with rig.client() as c:
+        mine = [asyncio.create_task(rig.ask(fid, "", snapshot_id="v1abc", client=c)) for _ in range(3)]
+        await asyncio.wait_for(started.wait(), 5)
+        await asyncio.sleep(0.3)
+        assert at_once["most"] == 1
+        gate.set()
+        assert [(await t).status_code for t in mine] == [200, 200, 200]
+    assert at_once["most"] == 1
+    assert len(_plain_folders("alice-sub")) == 2
+    assert not document_downloads._copying
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_waits_too_long_is_told_and_one_persons_wait_is_nobody_elses(rig, monkeypatch):
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "PLAIN_WAIT_S", 0.2)
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    document_downloads._copying.add("alice-sub")
+    async with rig.client() as c:
+        refused = await rig.ask(fid, "", snapshot_id="v1abc", client=c)
+        other = await rig.ask(fid, "", snapshot_id="v1abc", client=c, person="bob")
+    assert refused.status_code == 503
+    assert refused.json()["detail"] == "The server is busy. Try again in a moment."
+    assert other.status_code == 200
+    assert not _plain_folders("alice-sub")
+
+
+@pytest.mark.asyncio
+async def test_a_full_install_refuses_a_copy_and_removes_nobodys(rig, monkeypatch):
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "MAX_PLAIN_STANDING", 2)
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    async with rig.client() as c:
+        theirs = [(await rig.ask(fid, "", snapshot_id="v1abc", client=c, person=p)).json()["download_url"] for p in ("p1", "p2")]
+        assert (await rig.ask(fid, "", snapshot_id="v1abc", client=c)).status_code == 503
+        assert [(await c.get(u)).status_code for u in theirs] == [200, 200]
+        # A person with a copy of their own makes its room themselves.
+        assert (await rig.ask(fid, "", snapshot_id="v1abc", client=c, person="p1")).status_code == 200
+        assert [(await c.get(u)).status_code for u in theirs] == [404, 200]
+    assert "alice-sub" not in document_downloads._copying
+
+
+@pytest.mark.asyncio
+async def test_a_version_as_it_is_over_the_cap_is_413_and_leaves_no_copy(rig, monkeypatch):
+    from api.media import document_downloads
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    monkeypatch.setattr(document_downloads, "MAX_ANSWER_BYTES", len(b"PK version one") - 1)
+    r = await rig.ask(fid, "", snapshot_id="v1abc")
+    assert r.status_code == 413
+    assert r.json()["detail"] == "This file is too large to download here."
+    assert not _plain_folders()
+    monkeypatch.setattr(document_downloads, "MAX_ANSWER_BYTES", len(b"PK version one"))
+    assert (await rig.ask(fid, "", snapshot_id="v1abc")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_version_that_is_refused_leaves_the_persons_older_copies(rig, monkeypatch):
+    from api.media import document_downloads
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    rig.version(fid, "v2abc", b"PK version two, a larger one")
+    rig.version(fid, "v3abc", b"PK gone soon")
+    async with rig.client() as c:
+        mine = [(await rig.ask(fid, "", snapshot_id="v1abc", client=c)).json()["download_url"] for _ in range(2)]
+        monkeypatch.setattr(document_downloads, "MAX_ANSWER_BYTES", len(b"PK version one"))
+        assert (await rig.ask(fid, "", snapshot_id="v2abc", client=c)).status_code == 413
+        (rig.snaps / "c1" / "v3abc").unlink()
+        assert (await rig.ask(fid, "", snapshot_id="v3abc", client=c)).status_code == 404
+        assert [(await c.get(u)).status_code for u in mine] == [200, 200]
+
+
+def _scope(body: bytes) -> dict:
+    return {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/v1/documents/download", "raw_path": b"/v1/documents/download", "query_string": b"", "root_path": "",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        "client": ("t", 1), "server": ("t", 80),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_copy_ends_with_its_request_and_takes_no_turn(rig, monkeypatch):
+    # The pane withdraws a version it no longer shows: the version on show
+    # never waits behind it, and no copy of it is made.
+    from api.media import document_downloads
+    monkeypatch.setattr(document_downloads, "PLAIN_WAIT_S", 20)
+    fid = rig.push(DOCX, b"PK live")
+    rig.version(fid, "v1abc", b"PK version one")
+    document_downloads._copying.add("alice-sub")
+    body = json.dumps({"chat_id": "c1", "file_id": fid, "snapshot_id": "v1abc", "format": ""}).encode()
+    inbox: asyncio.Queue = asyncio.Queue()
+    inbox.put_nowait({"type": "http.request", "body": body, "more_body": False})
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+    task = asyncio.create_task(rig.app(_scope(body), inbox.get, send))
+    await asyncio.sleep(0.4)
+    assert not task.done()
+    inbox.put_nowait({"type": "http.disconnect"})
+    await asyncio.wait_for(task, 3)
+    assert sent[0]["status"] == 499
+    document_downloads._copying.discard("alice-sub")
+    await asyncio.sleep(0.2)
+    assert not document_downloads._copying
+    assert not _plain_folders()
+
+
+def _is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _closes(fd: int) -> bool:
+    """Whether a descriptor is closed within five seconds. Blocking."""
+    give_up = time.monotonic() + 5
+    while _is_open(fd) and time.monotonic() < give_up:
+        time.sleep(0.01)
+    return not _is_open(fd)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["", "pdf"])
+async def test_a_request_cut_off_under_a_read_closes_its_file_only_after_it(rig, monkeypatch, fmt):
+    # A descriptor closed under a read is the next file's: the read would go on
+    # in that file, into a person's copy or past its reader's place.
+    from api.media import document_downloads as dd
+    from services.infra import safe_fs
+    monkeypatch.setattr(dd, "_CHUNK", 4)
+    opened: list[int] = []
+    real_open = safe_fs.open_regular_for_read
+
+    def _open(root, rel):
+        fd, st = real_open(root, rel)
+        opened.append(fd)
+        return fd, st
+    monkeypatch.setattr(safe_fs, "open_regular_for_read", _open)
+    reading, go = threading.Event(), threading.Event()
+    reads: list[bytes] = []
+    real_read = os.read
+
+    def _read(fd, size):
+        if opened and fd == opened[0]:
+            if reads:
+                reading.set()
+                go.wait(5)
+            reads.append(real_read(fd, size))
+            return reads[-1]
+        return real_read(fd, size)
+    monkeypatch.setattr(dd.os, "read", _read)
+
+    async def _take(req):
+        async for _ in req.stream:
+            pass
+        return httpx.Response(200, content=b"%PDF")
+    rig.answer = _take
+    written: list[bytes] = []
+    real_copy = dd._copy_fd
+
+    def _copy(held, target):
+        try:
+            real_copy(held, target)
+        finally:
+            written.append(target.read_bytes() if target.exists() else b"")
+    monkeypatch.setattr(dd, "_copy_fd", _copy)
+    fid = rig.push(DOCX, b"AAAABBBBCCCC")
+    rig.version(fid, "v1abc", b"AAAABBBBCCCC")
+    other = rig.tmp / "somebody-elses"
+    other.write_bytes(b"SECRET-OF-ANOTHER-PERSON")
+    task = asyncio.create_task(rig.ask(fid, fmt, snapshot_id="v1abc"))
+    assert await asyncio.to_thread(reading.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _is_open(opened[0])
+    theirs = os.open(other, os.O_RDONLY)
+    try:
+        assert theirs != opened[0]
+        go.set()
+        assert await asyncio.to_thread(_closes, opened[0])
+        # The other file is read by its own reader alone, from its start.
+        assert real_read(theirs, 6) == b"SECRET"
+        assert b"SECRET" not in b"".join(reads + written)
+        assert b"".join(reads) == b"AAAABBBB"
+    finally:
+        os.close(theirs)
+    assert not dd._copying and not dd._busy
+    assert not list(dd.converted_root().iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["", "pdf"])
+async def test_a_request_that_ends_by_itself_closes_its_file(rig, monkeypatch, fmt):
+    from api.media import document_downloads as dd
+    made: list = []
+
+    class _Recorded(dd._Held):
+        def __init__(self, fd: int) -> None:
+            super().__init__(fd)
+            made.append(self)
+    monkeypatch.setattr(dd, "_Held", _Recorded)
+    fid = rig.push(DOCX, b"AAAABBBBCCCC")
+    rig.version(fid, "v1abc", b"AAAABBBBCCCC")
+    assert (await rig.ask(fid, fmt, snapshot_id="v1abc")).status_code == 200
+    assert len(made) == 1
+    assert made[0]._fd == -1
+
+
+def test_a_closed_file_is_read_no_more_and_closed_once(tmp_path):
+    from api.media.document_downloads import _Held
+    path = tmp_path / "a"
+    path.write_bytes(b"one")
+    fd = os.open(path, os.O_RDONLY)
+    held = _Held(fd)
+    assert held.read(2) == b"on"
+    held.close()
+    assert not _is_open(fd)
+    again = os.open(path, os.O_RDONLY)
+    try:
+        assert again == fd
+        held.close()
+        assert _is_open(again)
+        with pytest.raises(OSError):
+            held.read(1)
+    finally:
+        os.close(again)
 
 
 # ── the one-shot token file-tools checks ────────────────────────────────────
@@ -568,8 +943,6 @@ async def test_file_tools_that_do_not_answer_is_a_sentence(rig):
 
 @pytest.mark.asyncio
 async def test_the_media_sweep_removes_an_expired_download_and_its_folder(rig):
-    import time
-
     from api.media import document_downloads
     from services.media import media_pipeline
     from storage import database as db
@@ -593,8 +966,6 @@ async def test_the_media_sweep_removes_an_expired_download_and_its_folder(rig):
 
 
 def test_the_media_sweep_takes_a_folder_a_cut_conversion_left(rig):
-    import time
-
     from api.media import document_downloads
     from services.media import media_pipeline
     root = document_downloads.converted_root()

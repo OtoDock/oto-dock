@@ -11,6 +11,7 @@ import asyncio
 import base64
 import uuid
 
+from services.notifications import connections
 from tests.fixtures.ws_dashboard_harness import (
     ANY,
     TEST_MODEL,
@@ -327,7 +328,7 @@ class TestNotificationDelivery:
             "delivered_at": "2026-07-07T00:00:00+00:00",
             "agent_slug": "", "chat_id": "",
         }
-        # Golden-frame change note: ``href`` (the page a tap opens, SHARING.md)
+        # Golden-frame change note: ``href`` (the page a tap opens)
         # was ADDED to the delivery payload deliberately; empty when the
         # notification has no page of its own.
         payload = {
@@ -372,12 +373,11 @@ class TestNotificationDelivery:
         # input-idle). Pin the dispatch wiring: the flag must land on the
         # ConnectionInfo (it drives the end-of-turn FCM fallthrough), and both
         # user_active and a plain (hidden-tab) user_idle must clear it.
-        from services.notifications import notification_manager
 
         stub_dashboard_seams(monkeypatch, FakeExecutionLayer())
 
         def _conn_state():
-            conns = notification_manager._user_connections.get("user-admin", [])
+            conns = connections._user_connections.get("user-admin", [])
             assert len(conns) == 1
             return conns[0].active, conns[0].away
 
@@ -495,7 +495,7 @@ class TestInteractiveColdFirstPromptArgv:
     SERVER where the argv delivery is decided — time and viewer-focus line,
     the same shape the PTY submit path builds — so the dashboard sends raw
     text on every engine and the rollout tailer's duplicate-skip meets what
-    the TUI journals (engine-contract phase 5e)."""
+    the TUI journals."""
 
     def _run(self, temp_db, monkeypatch, *, focus: str):
         import dataclasses

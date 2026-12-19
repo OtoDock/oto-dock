@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useSearchParams } from 'react-router-dom'
-import { rollbackNoticeText, useApps, useHideAppForMe, usePurgeApp, useReorderApps, useRollbackApp, useSendToSource, useStopFollowing, useUnhideAppForMe, useUnpinApp, type PinnedApp } from '../../api/apps'
+import { ownShareId, rollbackNoticeText, staysThrough, useApps, useHideAppForMe, usePurgeApp, useReorderApps, useRollbackApp, useSendToSource, useStopFollowing, useUnhideAppForMe, useUnpinApp, type PinnedApp } from '../../api/apps'
 import { GRANTEE_KIND, useHideShare, usePatchShare, useUnhideShare } from '../../api/shares'
 import { toastError } from '../../lib/http/apiJson'
-import { roleLabel } from '../../lib/permissions'
+import { canManageAgent, roleLabel } from '../../lib/permissions'
+import { useAuth } from '../../contexts/AuthContext'
 import { onFileUpdate } from '../../lib/fileUpdates'
 import { onAppDeployed } from '../../lib/appLive'
 import { appKind } from '../../lib/kinds/app'
@@ -11,10 +13,11 @@ import { DEPLOY_STATE } from '../../lib/status/appDeploy'
 import { useQueryClient } from '@tanstack/react-query'
 import AppFrame from './AppFrame'
 import AppMenu from './AppMenu'
+import Fold from '../ui/Fold'
 import { appChipClass, cameByShare, stopsServer, unpinWords } from './appRow'
 
 /** The sentence of "Where it comes from" that says which sessions may call
- * a placed app's exported methods (SHARING.md "Agents use a placed app"):
+ * a placed app's exported methods:
  * worded from the share's kind and cap, never from `viewer_role` (the
  * strongest share across every panel). */
 function placedCallsNote(a: PinnedApp): string {
@@ -29,13 +32,19 @@ import SharePopover from '../sharing/SharePopover'
 import AppApprovalCard from './AppApprovalCard'
 import AppDeployCard from './AppDeployCard'
 import AppFollowCard, { FollowConfirm, FollowNotice } from './AppFollowCard'
-import { FOLLOW_CONFIRM, dismissedRelease, showsFollowCard, type FollowConfirmKind, type FollowNoticeState } from './AppFollowCard.helpers'
+import { FOLLOW_CONFIRM, dismissedRelease, followCardKey, offersSend, showsFollowCard, stoppedFollowingText, type FollowConfirmKind, type FollowNoticeState } from './AppFollowCard.helpers'
 import AppLogsPanel from './AppLogsPanel'
 import AppSettingsPanel from './AppSettingsPanel'
 import { appNeedsApproval } from './AppApprovalCard.helpers'
 import Button from '../ui/Button'
 import { CARD } from '../ui/classes'
 import { Input } from '../ui/Field'
+
+/** The community store, loaded when a manager opens it from the panel. */
+const CommunityAgentsBrowser = lazy(() => import('../CommunityAgentsBrowser'))
+
+/** The look of the strip's own chips (the hidden apps). */
+const STRIP_CHIP = 'whitespace-nowrap rounded-full border border-dashed border-default px-3 py-1 text-xs text-tertiary transition-colors hover:bg-surface-hover hover:text-secondary'
 
 /**
  * Pinned apps overlay — swaps the message-list slot like
@@ -59,16 +68,24 @@ import { Input } from '../ui/Field'
  * and keeps its data). The active tab rides `?app=<id>` so a reload or a
  * shared link lands on the same dashboard.
  *
- * A row placed here by a share (SHARING.md; `placement` set) belongs to
+ * A row placed here by a share (`placement` set) belongs to
  * another agent: its frame and cards get the row's own agent, its menu is
  * the reduced one (open, hide for me, where it comes from, remove from this
  * agent; on a person's own placement "Remove for me", the revoke of their
  * share, in place of hide), it is never reordered, and its hide is the
  * share's, so the home agent's list is untouched.
+ *
+ * A manager of the agent finds "Add from the community" in the empty
+ * panel: it opens the community store on its apps, the install dialog on
+ * this agent. Once the agent has apps, the door is Agent Settings' Apps
+ * tab, where the community apps update too.
  */
 
 interface Props {
   agent: string
+  /** Sends a text as the person's message (the follow card's merge request);
+      absent where no chat may take it. */
+  onSendText?: (text: string) => void
   onSendPrompt?: (app: PinnedApp, action: { id: string; label: string; prompt: string }, args: unknown) => Promise<{ status: string; reason?: string }>
   /** False when the host page already renders content above (the agent
       home's live-sessions strip carries the floating-TopBar clearance). */
@@ -77,6 +94,11 @@ interface Props {
       absent, the overlay keeps its own from `?app=`. */
   activeId?: string | null
   onSelect?: (id: string) => void
+  /** The chat page folds the tab strip to a handle while the app has the
+      focus on a screen short of room (useDockedAppFocus); a tap on it opens
+      the strip and the chat's input again. */
+  folded?: boolean
+  onUnfold?: () => void
 }
 
 const IS_DESKTOP = typeof window !== 'undefined'
@@ -155,9 +177,13 @@ export function RollbackNotice({ notice, onClose }: {
 }
 
 export default function AppsOverlay({
-  agent, onSendPrompt, activeId: controlledActiveId, onSelect,
+  agent, onSendPrompt, onSendText, activeId: controlledActiveId, onSelect, folded = false, onUnfold,
 }: Props) {
   const { data: apps, isLoading } = useApps(agent)
+  const { user } = useAuth()
+  // A manager of this agent adds a first app from the community store.
+  const canAdd = canManageAgent(user, agent)
+  const [browsing, setBrowsing] = useState(false)
   const unpin = useUnpinApp(agent)
   const hideForMe = useHideAppForMe(agent)
   const unhide = useUnhideAppForMe(agent)
@@ -206,10 +232,10 @@ export default function AppsOverlay({
   const [confirmFollow, setConfirmFollow] = useState<{ appId: string; kind: FollowConfirmKind } | null>(null)
   const [shareId, setShareId] = useState<string | null>(null)
   const [showHidden, setShowHidden] = useState(false)
-  // Folder apps (APPS.md): the logs panel and the working-copy preview are
+  // Folder apps: the logs panel and the working-copy preview are
   // per app id, so switching tabs never carries them over.
   const [logsId, setLogsId] = useState<string | null>(null)
-  // The settings panel (APPS.md "Secrets"), per app id like the logs.
+  // The settings panel, per app id like the logs.
   const [settingsId, setSettingsId] = useState<string | null>(null)
   const [previewIds, setPreviewIds] = useState<Set<string>>(() => new Set())
   // "Delete app and its data": the slug typed back, on the active tab only.
@@ -262,7 +288,7 @@ export default function AppsOverlay({
   const runStop = (a: PinnedApp) => {
     setConfirmFollow(null)
     stopFollowing.mutate(a.id, {
-      onSuccess: () => setFollowNotice({ appId: a.id, text: `“${a.title || a.slug}” no longer follows ${a.follows?.agent_name ?? 'its source'}’s app.`, error: false }),
+      onSuccess: () => setFollowNotice({ appId: a.id, text: stoppedFollowingText(a), error: false }),
       onError: (e) => setFollowNotice({ appId: a.id, text: (e as Error).message, error: true }),
     })
   }
@@ -386,6 +412,11 @@ export default function AppsOverlay({
     setWhereFromId(null)
     setConfirmRemove({ appId: a.id, shareId: a.placement.share_id, kind: a.placement.kind })
   }
+  // The viewer's own share, the row's or one beside a team's row.
+  const armRemoveForMe = (a: PinnedApp) => {
+    setWhereFromId(null)
+    setConfirmRemove({ appId: a.id, shareId: ownShareId(a), kind: GRANTEE_KIND.PERSON })
+  }
   const restoreRow = (a: PinnedApp) => {
     if (a.placement) unhideShare.mutateAsync({ id: a.placement.share_id, agent }).catch(toastError('The app was not restored'))
     else unhide.mutateAsync(a.id).catch(toastError('The app was not restored'))
@@ -397,11 +428,11 @@ export default function AppsOverlay({
       onHideForMe={a.scope === 'shared' || a.granted || a.placement ? () => hideRow(a) : undefined}
       onWhereFrom={a.placement ? () => { setConfirmRemove(null); setWhereFromId(a.id) } : undefined}
       onRemoveFromAgent={a.placement?.can_remove ? () => armRemove(a) : undefined}
-      onRemoveForMe={a.placement?.kind === GRANTEE_KIND.PERSON ? () => armRemove(a) : undefined}
+      onRemoveForMe={ownShareId(a) ? () => armRemoveForMe(a) : undefined}
       onUnpin={a.can_manage ? () => setConfirmUnpinId(a.id) : undefined}
       onShare={a.can_manage ? () => setShareId(a.id) : undefined}
       onRollback={a.can_manage ? () => { setConfirmUnpinId(null); setConfirmRollbackId(a.id) } : undefined}
-      onSendToSource={a.can_manage && a.follows?.exists && a.follows.can_take ? () => setConfirmFollow({ appId: a.id, kind: FOLLOW_CONFIRM.SEND }) : undefined}
+      onSendToSource={offersSend(a) ? () => setConfirmFollow({ appId: a.id, kind: FOLLOW_CONFIRM.SEND }) : undefined}
       onStopFollowing={a.can_manage && a.follows ? () => setConfirmFollow({ appId: a.id, kind: FOLLOW_CONFIRM.STOP }) : undefined}
       onLogs={appKind(a).mayServe && a.can_manage ? () => setLogsId(a.id) : undefined}
       onSettings={appKind(a).hasSettings && a.can_manage ? () => setSettingsId(a.id) : undefined}
@@ -409,6 +440,11 @@ export default function AppsOverlay({
       previewing={previewIds.has(a.id)}
       onDelete={appKind(a).deletable && a.can_manage ? () => { setDeleteTyped(''); setConfirmDeleteId(a.id) } : undefined}
     />
+  )
+  const browser = browsing && (
+    <Suspense fallback={null}>
+      <CommunityAgentsBrowser open onClose={() => setBrowsing(false)} section="apps" agent={agent} />
+    </Suspense>
   )
   const shareTarget = shareId ? (apps ?? []).find((a) => a.id === shareId) ?? null : null
 
@@ -451,6 +487,12 @@ export default function AppsOverlay({
             as an app”. It then shows here on every visit, kept fresh by tasks.
           </p>
         )}
+        {canAdd && (
+          <Button size="sm" onClick={() => setBrowsing(true)} data-testid="apps-add-from-community">
+            Add from the community
+          </Button>
+        )}
+        {browser}
       </div>
     )
   }
@@ -463,14 +505,32 @@ export default function AppsOverlay({
   return (
     <div className="flex flex-1 min-h-0 flex-col bg-surface-page pt-14">
       {/* Chip strip (ScopeChips design; scope colors match the workspace).
-          Hidden with a SINGLE visible app — personal OR shared alike
-          (operator call, 2026-08-15): the common shape is one agent
-          dashboard, and the front-page auto-open shows it clean, no tab
-          chrome. The menu moves to the frame's corner then. The strip
-          returns the moment a second app is pinned — and stays whenever
-          hidden apps exist: the "+N hidden" restore chips have no other
-          home. */}
+          Hidden with a SINGLE visible app — personal OR shared alike:
+          the common shape is one agent dashboard, and the front-page
+          auto-open shows it clean, no tab chrome. The menu moves to the
+          frame's corner then. The strip returns the moment a second app
+          is pinned — and stays whenever hidden apps exist: the "+N
+          hidden" restore chips have no other home. */}
+      {/* Folded while the app has the focus on a short screen, the strip
+          stands back for a handle: the bar alone, no words (a screen reader
+          hears the app's name), the whole row a target. A tap opens the strip
+          and the message box, and the focus lands on the active tab. */}
       {stripVisible && (
+      <Fold folded={folded} standIn={(
+        <button
+          type="button"
+          onClick={() => {
+            flushSync(() => onUnfold?.())
+            activeChipRef.current?.focus()
+          }}
+          data-testid="apps-strip-handle"
+          aria-label={active?.title || active?.slug || 'Apps'}
+          title="Show the apps"
+          className="flex h-7 w-full shrink-0 items-center justify-center border-b border-subtle transition-colors hover:bg-surface-hover"
+        >
+          <span aria-hidden="true" className="h-1 w-10 rounded-full border-2 border-strong" />
+        </button>
+      )}>
       <div className="relative border-b border-subtle">
         <div
           ref={scrollRef}
@@ -542,7 +602,7 @@ export default function AppsOverlay({
             <div className="flex shrink-0 snap-start items-center gap-1.5">
               <button
                 onClick={() => setShowHidden((v) => !v)}
-                className="whitespace-nowrap rounded-full border border-dashed border-default px-3 py-1 text-xs text-tertiary transition-colors hover:bg-surface-hover hover:text-secondary"
+                className={STRIP_CHIP}
                 title="Shared apps you hid from your strip"
               >
                 +{hiddenList.length} hidden
@@ -567,6 +627,7 @@ export default function AppsOverlay({
           <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-6 bg-linear-to-l from-surface-page to-transparent" />
         )}
       </div>
+      </Fold>
       )}
 
       {/* Unpin confirmation — always names its target; reached from the
@@ -604,10 +665,14 @@ export default function AppsOverlay({
         </div>
       )}
       {active?.placement && confirmRemove?.appId === active.id
-        && confirmRemove.shareId === active.placement.share_id && confirmRemove.kind === active.placement.kind && (
+        && (confirmRemove.kind === GRANTEE_KIND.PERSON
+          ? confirmRemove.shareId === ownShareId(active)
+          : confirmRemove.shareId === active.placement.share_id && confirmRemove.kind === active.placement.kind) && (
         <div className={`mx-3 mt-2 flex flex-wrap items-center gap-2 px-3 py-2.5 text-xs ${CARD}`} data-testid="app-remove-confirm">
           <span className="text-primary">
-            {active.placement.kind === GRANTEE_KIND.PERSON
+            {confirmRemove.kind === GRANTEE_KIND.PERSON && active.placement.kind !== GRANTEE_KIND.PERSON
+              ? <>End your own share of “{active.title || active.slug}”? {staysThrough(active)}</>
+              : active.placement.kind === GRANTEE_KIND.PERSON
               ? <>Remove “{active.title || active.slug}” from your apps? {active.placement.shared_by_name || 'The person who shared it'} can share it again.</>
               : active.placement.kind === GRANTEE_KIND.DEPARTMENT
               ? <>Remove “{active.title || active.slug}” from every agent of the department? The share ends for all of them. The app stays with {active.placement.from_agent_name || active.placement.from_agent}.</>
@@ -620,15 +685,17 @@ export default function AppsOverlay({
               onClick={() => {
                 const id = confirmRemove.shareId
                 const what = `“${active.title || active.slug}” was not removed`
+                // Beside a team's share the app stays: its tab stays open.
+                const stays = confirmRemove.kind === GRANTEE_KIND.PERSON && active.placement?.kind !== GRANTEE_KIND.PERSON
                 setConfirmRemove(null)
-                setActiveId(null)
+                if (!stays) setActiveId(null)
                 // The tab is gone at once: a refusal (a decline or the
                 // sharer's revoke landed first) shows as a toast, and the
                 // refetch brings the chip back.
                 patchShare.mutateAsync({ id, revoke: true }).catch(toastError(what))
               }}
             >
-              {active.placement.kind === GRANTEE_KIND.PERSON ? 'Remove for me' : active.placement.kind === GRANTEE_KIND.DEPARTMENT ? 'Remove from the department' : 'Remove from this agent'}
+              {confirmRemove.kind === GRANTEE_KIND.PERSON ? 'Remove for me' : active.placement.kind === GRANTEE_KIND.DEPARTMENT ? 'Remove from the department' : 'Remove from this agent'}
             </Button>
             <Button size="xs" onClick={() => setConfirmRemove(null)}>
               Cancel
@@ -701,8 +768,8 @@ export default function AppsOverlay({
         <AppApprovalCard key={active.id} app={active} agent={active.agent ?? agent} />
       )}
       {active && active.deploy_state !== DEPLOY_STATE.PENDING && showsFollowCard(active, dismissedRelease(active.id)) && (
-        <AppFollowCard key={`follow-${active.id}-${active.follows?.update?.release ?? 0}`} app={active} agent={active.agent ?? agent}
-          onResult={(n) => setFollowNotice({ appId: active.id, ...n })} />
+        <AppFollowCard key={followCardKey(active)} app={active} agent={active.agent ?? agent}
+          onResult={(n) => setFollowNotice({ appId: active.id, ...n })} onSendText={onSendText} />
       )}
       {active && logsId === active.id && (
         <AppLogsPanel key={`logs-${active.id}`} app={active} onClose={() => setLogsId(null)} />
@@ -722,7 +789,7 @@ export default function AppsOverlay({
         {/* Keyed by the app: a tab switch mounts a fresh frame. A reused
             instance kept the first tab's closures (its message handler is
             registered once), so a folder app opened after a file app never
-            got its viewer token (found live on the internal install). */}
+            got its viewer token. */}
         {active && (
           <AppFrame
             key={active.id}
@@ -734,7 +801,9 @@ export default function AppsOverlay({
         )}
         {/* Solo app: no strip, so the menu sits in the frame's top-right
             corner (small, translucent; z-20 clears the frame's own overlays
-            — the openurl chip is z-10). */}
+            — the openurl chip is z-10). A folded strip keeps its menu: one
+            tap on the handle brings both back, and the app's own bar (its
+            name, its settings) stays uncovered. */}
         {!stripVisible && active && (
           <div className="absolute top-3.5 right-3.5 z-20">
             {menuFor(active, false)}
@@ -742,6 +811,8 @@ export default function AppsOverlay({
         )}
       </div>
       {shareTarget && <SharePopover app={shareTarget} onClose={() => setShareId(null)} />}
+      {/* The store opened from the empty panel stays open once its install lands. */}
+      {browser}
     </div>
   )
 }

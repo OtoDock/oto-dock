@@ -1,0 +1,144 @@
+[
+ {
+  "answered": {
+   "rq-1": false,
+   "rq-2": false,
+   "rq-3": false
+  },
+  "has_pending_prompt": false,
+  "session_of": {
+   "rq-1": null,
+   "rq-2": null,
+   "rq-3": null
+  },
+  "step": "nothing open",
+  "waits": {
+   "rq-1": false,
+   "rq-2": false,
+   "rq-3": false
+  }
+ },
+ {
+  "answered": {
+   "rq-1": false,
+   "rq-2": false,
+   "rq-3": false
+  },
+  "has_pending_prompt": true,
+  "session_of": {
+   "rq-1": "char-perm",
+   "rq-2": "char-perm",
+   "rq-3": null
+  },
+  "step": "three opened, two on the session",
+  "waits": {
+   "rq-1": true,
+   "rq-2": true,
+   "rq-3": true
+  }
+ },
+ {
+  "answered": {
+   "rq-1": true,
+   "rq-2": false
+  },
+  "answers": [
+   true,
+   false
+  ],
+  "has_pending_prompt": true,
+  "session_of": {
+   "rq-1": "char-perm",
+   "rq-2": "char-perm"
+  },
+  "step": "rq-1 answered yes, then again no",
+  "waits": {
+   "rq-1": true,
+   "rq-2": true
+  }
+ },
+ {
+  "answered": {
+   "rq-1": false,
+   "rq-2": false
+  },
+  "approved": true,
+  "has_pending_prompt": true,
+  "session_of": {
+   "rq-1": null,
+   "rq-2": "char-perm"
+  },
+  "step": "rq-1's waiter comes: it adopts the answer",
+  "waits": {
+   "rq-1": false,
+   "rq-2": true
+  }
+ },
+ {
+  "answered": {
+   "rq-2": true
+  },
+  "has_pending_prompt": false,
+  "released": 1,
+  "released_again": 0,
+  "session_of": {
+   "rq-2": "char-perm"
+  },
+  "step": "the session's waits released",
+  "waits": {
+   "rq-2": true
+  }
+ },
+ {
+  "answered": {
+   "rq-2": false
+  },
+  "approved": false,
+  "has_pending_prompt": false,
+  "session_of": {
+   "rq-2": null
+  },
+  "step": "rq-2's waiter comes",
+  "took_no_answer": [
+   true,
+   false
+  ],
+  "waits": {
+   "rq-2": false
+  }
+ },
+ {
+  "answer": true,
+  "answered": {
+   "rq-3": false
+  },
+  "approved": false,
+  "has_pending_prompt": false,
+  "session_of": {
+   "rq-3": null
+  },
+  "step": "rq-3, on no session, answered no",
+  "waits": {
+   "rq-3": false
+  }
+ },
+ {
+  "answer": false,
+  "answered": {
+   "rq-unknown": false
+  },
+  "has_pending_prompt": false,
+  "session_of": {
+   "rq-unknown": null
+  },
+  "step": "an unknown request",
+  "waits": {
+   "rq-unknown": false
+  }
+ },
+ {
+  "same_queue": true,
+  "size": 0,
+  "step": "the session's permission queue"
+ }
+]

@@ -1,0 +1,244 @@
+[
+ [
+  "a home file",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/home/Documents/report.txt",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the home itself",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/home",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "a sibling of the state root",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock-notes/a.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "outside the home",
+  {
+   "full_fs": "admitted",
+   "home_only": "ValueError: satellite-host path '<TMP>/elsewhere/x.txt' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+   "own_agent": "a1",
+   "path": "<TMP>/elsewhere/x.txt",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "a system file",
+  {
+   "full_fs": "admitted",
+   "home_only": "ValueError: satellite-host path '/etc/hosts' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+   "own_agent": "a1",
+   "path": "/etc/hosts",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the filesystem root",
+  {
+   "full_fs": "admitted",
+   "home_only": "ValueError: satellite-host path '/' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+   "own_agent": "a1",
+   "path": "/",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the state root",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the machine's configuration",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/satellite.conf' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/satellite.conf' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/satellite.conf",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the browser profiles",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/browser-profiles/x' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/browser-profiles/x' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/browser-profiles/x",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "an installed MCP",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/mcps/core/fixture-mcp/server.py' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/mcps/core/fixture-mcp/server.py' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/mcps/core/fixture-mcp/server.py",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the agents root",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/agents",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the own agent's tree",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/agents/a1/workspace/x.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the own agent's engine home",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/agents/a1/users/alice/.claude/history.jsonl",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "another agent's tree",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a2/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a2/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/.oto-dock/agents/a2/workspace/x.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the own tree under an unsafe slug",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a1/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a1/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "..",
+   "path": "<TMP>/home/.oto-dock/agents/a1/workspace/x.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the own tree with no slug",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a1/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/.oto-dock/agents/a1/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "",
+   "path": "<TMP>/home/.oto-dock/agents/a1/workspace/x.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "a link into another agent's tree",
+  {
+   "full_fs": "ValueError: satellite-host path '<TMP>/home/Desktop/lnk/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "home_only": "ValueError: satellite-host path '<TMP>/home/Desktop/lnk/workspace/x.md' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+   "own_agent": "a1",
+   "path": "<TMP>/home/Desktop/lnk/workspace/x.md",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the runtime tree, a file",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/systmp/claude-<UID>/-home-x/sid-1/scratchpad/notes.txt",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the runtime tree, a new file",
+  {
+   "full_fs": "admitted",
+   "home_only": "admitted",
+   "own_agent": "a1",
+   "path": "<TMP>/systmp/claude-<UID>/-home-x/sid-1/scratchpad/new.txt",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "the runtime tree, a link out of it",
+  {
+   "full_fs": "admitted",
+   "home_only": "ValueError: satellite-host path '<TMP>/systmp/claude-<UID>/-home-x/sid-1/link' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+   "own_agent": "a1",
+   "path": "<TMP>/systmp/claude-<UID>/-home-x/sid-1/link",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "another account's runtime root",
+  {
+   "full_fs": "admitted",
+   "home_only": "ValueError: satellite-host path '<TMP>/systmp/claude-99999/x/f.txt' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+   "own_agent": "a1",
+   "path": "<TMP>/systmp/claude-99999/x/f.txt",
+   "structure": "admitted"
+  }
+ ],
+ [
+  "a relative path",
+  {
+   "own_agent": "a1",
+   "path": "relative/x.txt",
+   "structure": "ValueError: satellite-host path must be absolute: 'relative/x.txt'"
+  }
+ ],
+ [
+  "an empty path",
+  {
+   "own_agent": "a1",
+   "path": "",
+   "structure": "ValueError: empty satellite-host path"
+  }
+ ],
+ [
+  "a NUL byte",
+  {
+   "own_agent": "a1",
+   "path": "<TMP>/home/a\u0000b",
+   "structure": "ValueError: path contains NUL byte"
+  }
+ ],
+ [
+  "a '..' segment",
+  {
+   "own_agent": "a1",
+   "path": "<TMP>/home/a/../b",
+   "structure": "ValueError: satellite-host path contains '..': '<TMP>/home/a/../b'"
+  }
+ ]
+]

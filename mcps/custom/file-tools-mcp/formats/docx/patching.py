@@ -256,9 +256,6 @@ def _op_xml_patch(job: Any, ctx: OpCtx, op: dict) -> None:
     doc = job.doc
     xpath = op["xpath"].strip()
     if op.get("target") is not None:
-        if op.get("part") is not None:
-            raise OpError(Code.BAD_VALUE, "give target or part, not both",
-                          hint="target names a block (its part follows); part names a whole part.")
         if not (xpath == "." or xpath.startswith("./")):
             raise OpError(Code.BAD_VALUE, f"with target, the xpath starts at the block: {xpath!r} does not start "
                           "with ./", hint="Give a path inside the block, such as ./w:pPr or .//w:t.")
@@ -314,7 +311,8 @@ def _ops() -> list[OpSpec]:
                     help="document, styles, numbering, settings, fontTable, theme, footnotes, endnotes, comments, "
                          "header0, footer1.first, or a part name such as word/styles.xml"),
             TARGET, EXPECT,
-        ), "XML", note="the last resort when no operation does it; read_document shows a block's address and text, "
+        ), "XML", exclusive=(("target", "part"),),
+            note="the last resort when no operation does it; read_document shows a block's address and text, "
                  "its XML follows the Word schema (WordprocessingML)",
             detail="Refused, with nothing changed: the package's plumbing and parts that hold code or custom "
                    "data; adding, changing or removing a field, or anything inside a field's code; anything that "

@@ -232,7 +232,7 @@ def test_a_full_box_refuses_the_start_in_one_sentence(rig, monkeypatch):
 
 @pytest.fixture
 def admission(monkeypatch):
-    """The admission's ledger for this test's loop, the walk's session
+    """The admission's ledger for this test's loop, the test's session
     tracked at the Direct floor (its marked tools counted late)."""
     from core import concurrency as C, concurrency_scan
     monkeypatch.setattr(C, "_cond", None)

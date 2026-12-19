@@ -24,6 +24,8 @@ export interface MachineUpdateSlice {
   // pushes of it (autoUpdatePaused) until an admin clicks "Update now".
   attempts?: number
   autoUpdatePaused?: boolean
+  // A person's own computer: Update now is in that user's Settings.
+  personal?: boolean
 }
 
 interface MachineUpdateStoreState {
@@ -50,6 +52,7 @@ interface MachineUpdateStoreState {
     rolled_back_to?: string
     attempts?: number
     auto_update_paused?: boolean
+    personal?: boolean
   }) => void
 
   dismiss: (machineId: string) => void
@@ -120,6 +123,7 @@ export const useMachineUpdateStore = create<MachineUpdateStoreState>((set) => ({
             rolledBackTo: data.rolled_back_to,
             attempts: data.attempts,
             autoUpdatePaused: !!data.auto_update_paused,
+            personal: !!data.personal,
           },
         },
       }

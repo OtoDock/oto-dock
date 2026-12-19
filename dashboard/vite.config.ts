@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { viteStaticCopy } from 'vite-plugin-static-copy'
 import path from 'path'
 import { precompressDir } from './build/precompress'
+import { pdfjsCopyTargets } from './build/pdfjsData'
 import { stampBuildId } from './build/buildId'
 
 // The resolved output directory, so a build with `--outDir` writes its kit
@@ -100,7 +101,7 @@ function bundleThreeIife(): Plugin {
   }
 }
 
-// The external link's host page (SHARING.md "External links"): the proxy's
+// The external link's host page: the proxy's
 // /s/<token> HTML loads dist/ui-kit/share-host.js by a stable, un-hashed
 // path (the /ui-kit/ prefix is already login-exempt), so it is built here
 // like the other kit scripts, from src/sharehost/main.ts.
@@ -125,7 +126,7 @@ function bundleShareHostIife(): Plugin {
   }
 }
 
-// The widget kit (proxy APPS.md "The widget kit"): standard shapes for app
+// The widget kit: standard shapes for app
 // pages, bound to the catalog feeds through the runtime, built like the
 // share host from src/uikit/widgets.ts to a stable un-hashed kit path.
 function bundleWidgetsIife(): Plugin {
@@ -221,6 +222,8 @@ export default defineConfig({
           dest: 'setup-fonts',
           rename: { stripBase: true },
         },
+        // The PDF viewer's engine data (build/pdfjsData.ts).
+        ...pdfjsCopyTargets(__dirname),
       ],
     }),
     bundleAnimeIife(),

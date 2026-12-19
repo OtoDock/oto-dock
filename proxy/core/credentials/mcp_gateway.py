@@ -142,6 +142,9 @@ class GatewayCredential:
     kind: str = ""
     callbacks: bool = False
     wakes_early: bool = False
+    # What the session reads when the server refuses this credential: the
+    # tool and who can fix it (``mcp_server_resolve.gateway_entry``).
+    refused: str = ""
 
     @property
     def secretless(self) -> bool:
@@ -154,6 +157,15 @@ class GatewayCredential:
         machine session too: a sidecar, or a credential a reach narrows
         (judged here, its token never pushed to a machine)."""
         return self.proxy_local or bool(self.reach)
+
+    @property
+    def body_as_written(self) -> bool:
+        """A paired computer's tunnel passes this credential's request body
+        as the agent wrote it (``BODY_MARK``): a vendor's account the proxy
+        forwards itself, never a sidecar, whose tool judges sandbox paths.
+        The one answer the session's config writers and the proxy's door
+        read."""
+        return self.forwarded_here and not self.proxy_local
 
     @property
     def host(self) -> str:
@@ -183,7 +195,7 @@ class GatewayCredential:
             value_from=str(d.get("value_from") or ""),
             reach=d.get("reach") if isinstance(d.get("reach"), dict) else None,
             kind=str(d.get("kind") or ""), callbacks=bool(d.get("callbacks")),
-            wakes_early=bool(d.get("wakes_early")),
+            wakes_early=bool(d.get("wakes_early")), refused=str(d.get("refused") or ""),
         )
 
 
@@ -515,6 +527,13 @@ def account_text(ref) -> str:
     return f"{ref.owner_sub}|{ref.label}" if ref is not None else ""
 
 
+def account_label_of(text: str) -> str:
+    """The label of an account a session's records name (``account_text``):
+    what follows the last bar. A label never holds one, and an owner's sub
+    may (a single sign-on person's is the provider's own)."""
+    return text.rpartition("|")[2]
+
+
 def env_names_of(session_id: str) -> dict[str, list[str]]:
     """Per tool key, the names a stdio tool's bundle sets in its environment
     (names alone: the values never leave memory), less the account token's
@@ -698,11 +717,8 @@ def resolve_credential(cred: GatewayCredential) -> Resolved | Refusal:
     host = cred.host
     allow_host = _SIDECAR_ALLOWLIST_HOST if cred.proxy_local else host
     if not _host_allowed(cred.allowlist_key, allow_host):
-        return Refusal(
-            "host_not_allowed",
-            f"The host {host} is not approved for {cred.allowlist_key}; an admin "
-            "can approve it in Admin > Security (the bearer allowlist).",
-        )
+        from storage.identity import bearer_allowlist
+        return Refusal("host_not_allowed", bearer_allowlist.host_not_approved(host, cred.allowlist_key))
     if not cred.proxy_local:
         why = _egress_refusal(cred.upstream)
         if why:
@@ -1071,12 +1087,18 @@ _HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
     "trailer", "trailers", "transfer-encoding", "upgrade",
 })
+# The request header a session's config puts on a vendor entry whose body a
+# paired computer's tunnel must pass as the agent wrote it
+# (``GatewayCredential.body_as_written``); the config writers own the name,
+# and no vendor ever receives it.
+BODY_MARK = "X-OtoDock-Body"
+BODY_AS_WRITTEN = "as-written"
 # Request headers never forwarded: the hop-by-hop set, the client's own
 # host and length, every credential of the session (the bearer is the
-# session token, a cookie is a person's) and anything naming a client
-# address.
+# session token, a cookie is a person's), anything naming a client
+# address, and the body's mark.
 _REQUEST_DROP = _HOP_BY_HOP | frozenset({
-    "host", "content-length", "authorization", "cookie", "forwarded", "x-real-ip",
+    "host", "content-length", "authorization", "cookie", "forwarded", "x-real-ip", BODY_MARK.lower(),
 })
 # Response headers never passed back: a vendor's challenge would start the
 # CLIs' OAuth discovery against the proxy, a redirect is never followed, a
@@ -1095,19 +1117,27 @@ _REFUSAL_VENDOR_401 = (
 )
 
 
+def ask_identity(headers: dict[str, str]) -> dict[str, str]:
+    """``headers`` with ``Accept-Encoding: identity`` when the client named no
+    encoding: the answer's bytes pass through untouched, and an HTTP client
+    left to itself would ask for a compressed answer the caller never asked
+    for and may not read."""
+    if not any(k.lower() == "accept-encoding" for k in headers):
+        headers["Accept-Encoding"] = "identity"
+    return headers
+
+
 def forward_request_headers(items) -> dict[str, str]:
     """The request headers that reach the upstream: everything the client
-    sent minus the dropped set, with ``Accept-Encoding: identity`` when the
-    client named none (the response bytes pass through untouched)."""
+    sent minus the dropped set, asking for plain bytes when the client named
+    no encoding (``ask_identity``)."""
     out: dict[str, str] = {}
     for k, v in items:
         lk = k.lower()
         if lk in _REQUEST_DROP or lk.startswith("x-forwarded-"):
             continue
         out[k] = v
-    if not any(k.lower() == "accept-encoding" for k in out):
-        out["Accept-Encoding"] = "identity"
-    return out
+    return ask_identity(out)
 
 
 def forward_response_headers(items) -> list[tuple[str, str]]:
@@ -1175,6 +1205,7 @@ class Prepared:
     manifest: str = ""
     digest: str = ""
     marked: tuple[str, ...] = ()
+    refused: str = ""
 
 
 def _writes(mcp: str, manifest: str):
@@ -1387,9 +1418,14 @@ async def prepare_forward(
     is the door's (``Answered``), once the session's grants and limits
     passed."""
     import asyncio
+
+    from core.credentials import mcp_broker
+    from services.mcp import tool_envs
+    if mcp in tool_envs.unreadable_keys():
+        return Refusal("unreadable", tool_envs.unreadable_reason(mcp))
     cred = credential(session_id, mcp)
     if cred is None:
-        return Refusal("no_credential", _REFUSAL_NO_CREDENTIAL)
+        return mcp_broker.left_refusal(session_id, mcp) or Refusal("no_credential", _REFUSAL_NO_CREDENTIAL)
     if not path_matches(cred.path, rest):
         return Refusal("path_refused", _REFUSAL_PATH)
     content: bytes | None = None
@@ -1437,7 +1473,7 @@ async def prepare_forward(
         url=upstream_url(res, query, session_id), headers=headers,
         proxy_local=res.proxy_local, client=client(res.proxy_local, res.upstream),
         content=content, token_ref=cred.token_ref, manifest=cred.manifest,
-        digest=res.digest, marked=res.marked,
+        digest=res.digest, marked=res.marked, refused=cred.refused,
     )
 
 

@@ -46,6 +46,7 @@ def build_oto_env(
     external_verified: bool = False,
     wrapup: bool = False,
     wrapup_person: bool = False,
+    persona_parts: str = "",
 ) -> dict[str, str]:
     """Build the standard ``OTO_*`` env vars dict.
 
@@ -91,6 +92,11 @@ def build_oto_env(
         task_type: task-type label for task sessions; empty string for
             chat / phone / non-task sessions. Generic session metadata any
             MCP may read to distinguish task shapes.
+        persona_parts: ``"two"`` for an agent whose persona has the
+            community's part and its own (``community_persona.parts_word``,
+            read by the caller off the event loop), else empty. Exposed as
+            ``OTO_PERSONA_PARTS`` to every stdio tool, like every word here;
+            the agent's own settings tool picks its persona words by it.
 
     Returns:
         dict of ``OTO_*`` env var names → values. Always contains all keys
@@ -187,6 +193,7 @@ def build_oto_env(
         "OTO_EXTERNAL_VERIFIED": "true" if external_verified else "false",
         # The wrap-up's person: the memory tool's user scope is theirs.
         "OTO_MEMORY_PERSON": "true" if wrapup and wrapup_person else "false",
+        "OTO_PERSONA_PARTS": persona_parts,
     }
 
 

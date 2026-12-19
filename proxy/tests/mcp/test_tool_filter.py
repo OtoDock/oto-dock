@@ -351,7 +351,7 @@ class TestToolFilterSave:
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from api.mcp import mcps as mcps_api
+        from api.mcp import agent_mcps, mcp_controls, mcps as mcps_api
         from auth.providers import get_current_user
         from storage.mcp import mcp_store
         manifest = MagicMock()
@@ -364,6 +364,8 @@ class TestToolFilterSave:
         app.include_router(mcps_api.router)
         app.dependency_overrides[get_current_user] = lambda: MagicMock(is_admin=True, role="admin")
         monkeypatch.setattr(mcps_api, "require_admin", lambda u: None)
+        monkeypatch.setattr(mcp_controls, "require_admin", lambda u: None)
+        monkeypatch.setattr(agent_mcps, "require_admin", lambda u: None)
         return TestClient(app), saved
 
     @pytest.mark.parametrize("regex", ["a\nb", "ends\\"])

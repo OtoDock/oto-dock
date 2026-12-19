@@ -1,0 +1,119 @@
+[
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-origin-1",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "origin browser, active"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-origin-2",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "origin browser, hidden"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-origin-3",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/chat/alpha/chat-nmc-origin-3",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "origin browser away, nobody else active"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-origin-4",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "origin browser away, another tab active"
+ },
+ {
+  "frames": {},
+  "scenario": "origin browser gone"
+ },
+ {
+  "frames": {},
+  "scenario": "origin app in the foreground"
+ },
+ {
+  "frames": {},
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/chat/alpha/chat-nmc-origin-7",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "origin app in the background"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "live": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-origin-8",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "a mid-turn prompt, origin browser"
+ }
+]

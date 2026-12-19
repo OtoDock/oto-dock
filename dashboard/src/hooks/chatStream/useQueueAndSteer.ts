@@ -5,12 +5,14 @@
 import { useCallback, useRef, useState } from 'react'
 import { useChatStore } from '@/store/chatStore'
 import { toQueuedMessage, type QueuedMessage } from '@/store/types'
-import { WIRE, type SteeredFrame } from '../../api/wireEvents'
+import { WIRE } from '../../api/wireEvents'
+import type { SteeredFrame } from '../../api/wire/queueFrames'
 import type { WsCallbacks } from '../useDashboardWs.types'
 import type { DisplayMessage } from '../../components/chat/types'
 import { attachmentBlocks, delegatePromptCard } from '../../lib/messageBlocks'
 import { cleanUserMessageText } from '../../lib/transcriptCleanup'
 import type { StreamCore } from './core'
+import { liveBubbleId } from '../../lib/chat/liveBubbleId'
 
 /** A steer accepted by the engine, waiting for the block boundary where it
  * lands: the text, the attachment meta and (a delegated steer) the
@@ -175,7 +177,12 @@ export function useQueueAndSteer(core: StreamCore, meetingActive: boolean) {
       if (!data.queue_ids) options.queue.clearQueued()
       // If the page already added a user bubble + placeholder for THIS message,
       // don't duplicate — just refresh the timer for the actual streaming start.
-      if (sentWithBubbleRef.current === data.text) {
+      // By its queue id when the send had one: a waiting message with the
+      // same words ("yes") is another message and keeps its own bubble.
+      const mine = sentWithBubbleIdRef.current
+        ? !!data.queue_ids?.includes(sentWithBubbleIdRef.current)
+        : sentWithBubbleRef.current === data.text
+      if (mine) {
         sentWithBubbleRef.current = null
         sentWithBubbleIdRef.current = null
         setTurnStartTime(Date.now())
@@ -187,7 +194,7 @@ export function useQueueAndSteer(core: StreamCore, meetingActive: boolean) {
         // page just added.
         const fresh = sentWithBubbleRef.current
         const drained: DisplayMessage = {
-          id: `user-${Date.now()}`,
+          id: liveBubbleId('user'),
           role: 'user',
           blocks: [...attachmentBlocks(data.images, data.files), { type: 'text', content: data.text }],
           createdAt: new Date().toISOString(),
@@ -207,7 +214,7 @@ export function useQueueAndSteer(core: StreamCore, meetingActive: boolean) {
       // Queue processed — add user bubble (chips + text) + assistant placeholder.
       // A card's say message wears the caption, as its stored row will.
       const userMsg: DisplayMessage = {
-        id: `user-${Date.now()}`,
+        id: liveBubbleId('user'),
         role: 'user',
         blocks: [...attachmentBlocks(data.images, data.files), { type: 'text', content: data.text }],
         createdAt: new Date().toISOString(),
@@ -221,7 +228,7 @@ export function useQueueAndSteer(core: StreamCore, meetingActive: boolean) {
         return
       }
       const placeholder: DisplayMessage = {
-        id: `stream-${Date.now()}`,
+        id: liveBubbleId('stream'),
         role: 'assistant',
         blocks: [],
         createdAt: new Date().toISOString(),
@@ -252,9 +259,9 @@ export function useQueueAndSteer(core: StreamCore, meetingActive: boolean) {
       // render at the live position and continue the assistant's response
       // in a NEW message below it.
       const userMsg = steeredUserMessage(
-        held, data.message_id ? `db-${data.message_id}` : `user-${Date.now()}`)
+        held, data.message_id ? `db-${data.message_id}` : liveBubbleId('user'))
       const continuation: DisplayMessage = {
-        id: `stream-${Date.now()}`,
+        id: liveBubbleId('stream'),
         role: 'assistant',
         blocks: [],
         createdAt: new Date().toISOString(),

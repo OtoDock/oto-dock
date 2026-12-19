@@ -99,7 +99,9 @@ OTODOCK_PASST_BUILD="${OTODOCK_PASST_BUILD:-auto}"
 # PYTHON_VERSION), brew's standard places, and Homebrew's own installer.
 OTODOCK_PYTHON_MINOR="${OTODOCK_PYTHON_MINOR:-3.13}"
 BREW_CANDIDATES="${BREW_CANDIDATES:-/opt/homebrew/bin/brew /usr/local/bin/brew}"
-HOMEBREW_INSTALL_URL="${HOMEBREW_INSTALL_URL:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh}"
+HOMEBREW_INSTALL_COMMIT="${HOMEBREW_INSTALL_COMMIT:-f51df25fab7edc69fc5912cca126462bb64a6b9c}"
+HOMEBREW_INSTALL_SHA256="${HOMEBREW_INSTALL_SHA256:-f51df25fab7edc69fc5912cca126462bb64a6b9c:34090c61925f5d5c4caca7f1f7089efac33056b1603b4d62b4671d8d22f28fb3}"
+HOMEBREW_INSTALL_URL="${HOMEBREW_INSTALL_URL:-https://raw.githubusercontent.com/Homebrew/install/$HOMEBREW_INSTALL_COMMIT/install.sh}"
 
 # --- Auto-restart flag ---
 RESTART_PLATFORM=false
@@ -287,7 +289,7 @@ install_bun() {
     # before VERSIONS.md is copied in, so the default is carried here). The
     # release zip is fetched straight from GitHub: no curl-pipe-bash, no rc
     # edits, the same bytes on every host.
-    local bun_ver="${BUN_VERSION:-1.4.4}"
+    local bun_ver="${BUN_VERSION:-1.4.4}" sum
     if command -v bun &>/dev/null && [ "$(bun --version 2>/dev/null)" = "$bun_ver" ]; then
         ok "bun ${bun_ver} already installed"
         return 0
@@ -302,18 +304,35 @@ install_bun() {
     if [ "$arch" = "x64" ] && ! grep -q avx2 /proc/cpuinfo 2>/dev/null; then
         arch="x64-baseline"
     fi
+    case "$arch" in
+        x64) sum="${BUN_SHA256_LINUX_X64:-1.4.4:bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c}" ;;
+        x64-baseline) sum="${BUN_SHA256_LINUX_X64_BASELINE:-1.4.4:e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76}" ;;
+        *) sum="${BUN_SHA256_LINUX_AARCH64:-1.4.4:baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e}" ;;
+    esac
     local url="https://github.com/oven-sh/bun/releases/download/bun-v${bun_ver}/bun-linux-${arch}.zip"
     local tmp
     tmp="$(mktemp -d)"
     info "Installing bun ${bun_ver} (${arch}) to /usr/local/bin..."
-    if curl -fsSL "$url" -o "$tmp/bun.zip" \
+    if ! curl -fsSL "$url" -o "$tmp/bun.zip"; then
+        warn "bun download failed (${url}) — app servers will not start until it is installed"
+    elif _download_matches "$tmp/bun.zip" "$sum" "$bun_ver" "Bun" \
         && python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/bun.zip" "$tmp"; then
         $SUDO install -m 0755 "$tmp/bun-linux-${arch}/bun" /usr/local/bin/bun
         ok "bun $(bun --version 2>/dev/null || echo "$bun_ver") installed"
-    else
-        warn "bun download failed (${url}) — app servers will not start until it is installed"
     fi
     rm -rf "$tmp"
+    # The image takes no Bun but the pinned one.
+    if [ "$OTODOCK_PASST_BUILD" = required ] && [ "$(bun --version 2>/dev/null)" != "$bun_ver" ]; then exit 1; fi
+}
+
+# A download runs or is installed only when its SHA-256 is the one VERSIONS.md
+# names for its version: $2 is "<version>:<sha256>", $3 the version in use.
+_download_matches() {
+    local sum
+    if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum "$1")"; else sum="$(shasum -a 256 "$1")"; fi
+    [ "${2%%:*}" = "$3" ] && [ "${sum%% *}" = "${2#*:}" ] && return 0
+    err "The download of $4 is not the file this version of OtoDock expects, so it was not installed. Run this command again. If it says this again, OtoDock needs an update."
+    return 1
 }
 
 install_linux_tier_2() {
@@ -367,8 +386,8 @@ install_netns_tools() {
             err "pasta ${passt_ver} did not build, and this install takes no other (OTODOCK_PASST_BUILD=required)."; exit 1; }
     fi
 
-    # The fallbacks a host had before the pinned build: what the distro
-    # offers, then upstream's moving static build (x86_64 only).
+    # The fallbacks a host had before the pinned build: the pasta it has, then
+    # what the distro offers. Upstream's moving build is never taken.
     if [ -n "$have" ] || command -v pasta >/dev/null 2>&1; then
         warn "pasta $(pasta --version 2>&1 | head -1) stays, below the floor ${passt_min}"; return
     fi
@@ -376,20 +395,11 @@ install_netns_tools() {
         warn "passt installed from the distro — $(pasta --version 2>&1 | head -1), below the floor ${passt_min}"; return
     fi
     # distro (a paired machine's bootstrap): such a host runs no agent
-    # sandbox, so a missing pasta is no reason to fetch a moving build or fail.
+    # sandbox, so a missing pasta is no reason to fail.
     if [ "$OTODOCK_PASST_BUILD" = distro ]; then
         warn "no pasta on this host (OTODOCK_PASST_BUILD=distro): an agent sandbox here cannot start"; return
     fi
-    local tmp
-    tmp="$(mktemp -d)"
-    if [ "$(uname -m)" = x86_64 ] && warn "fetching upstream's latest static pasta build (not the pin)..." \
-            && curl -fsSL https://passt.top/builds/latest/x86_64/pasta -o "$tmp/passt" \
-            && _install_passt "$tmp/passt" && pasta --version >/dev/null 2>&1; then
-        rm -rf "$tmp"; ok "pasta installed (upstream static) — $(pasta --version 2>&1 | head -1)"; return
-    fi
-    rm -rf "$tmp"
-    err "Could not obtain 'pasta' (sandbox network isolation is mandatory). Build passt ${passt_ver}"
-    err "  from https://passt.top/passt (make passt, plus passt.avx2 on x86_64) into /usr/local/bin, pasta linked to it, and re-run."
+    err "pasta could not be built here, so agent sandboxes cannot start on this computer. The lines above say why."
     exit 1
 }
 
@@ -491,13 +501,16 @@ _install_homebrew() {
     ( while kill -0 "$$" 2>/dev/null; do $SUDO -n true 2>/dev/null; sleep 60; done ) >/dev/null 2>&1 &
     local keep=$! tmp rc=0; disown "$keep" 2>/dev/null || true  # no "Terminated" line
     tmp="$(mktemp -d)"
-    if curl -fsSL -o "$tmp/install.sh" "$HOMEBREW_INSTALL_URL"; then
+    if ! curl -fsSL -o "$tmp/install.sh" "$HOMEBREW_INSTALL_URL"; then
+        rc=1; err "Could not download Homebrew's installer from $HOMEBREW_INSTALL_URL"
+    elif _download_matches "$tmp/install.sh" "$HOMEBREW_INSTALL_SHA256" "$HOMEBREW_INSTALL_COMMIT" "Homebrew's installer"; then
         NONINTERACTIVE=1 /bin/bash "$tmp/install.sh" </dev/null || rc=$?
     else
-        rc=1; err "Could not download Homebrew's installer from $HOMEBREW_INSTALL_URL"
+        rc=2
     fi
     kill "$keep" 2>/dev/null || true
     rm -rf "$tmp"
+    [ "$rc" -ne 2 ] || exit 1
     [ "$rc" -eq 0 ] || _brew_failed
     ok "Homebrew installed"
 }
@@ -558,8 +571,8 @@ install_sympy() {
 # runs this script before VERSIONS.md is copied in; a pairing or a bare-metal
 # run may override them by the env vars), and
 # proxy/tests/execution/test_engine_descriptor.py holds them equal to the rows.
-CLAUDE_CODE_VERSION="${CLAUDE_CODE_VERSION:-2.1.325}"
-CODEX_VERSION="${CODEX_VERSION:-0.170.0}"
+CLAUDE_CODE_VERSION="${CLAUDE_CODE_VERSION:-2.1.346}"
+CODEX_VERSION="${CODEX_VERSION:-0.177.4}"
 
 # The bare x.y.z of a CLI's --version ("2.1.177 (Claude Code)", "codex-cli
 # 0.139.0"). Never fails under set -e, never waits on stdin (a corepack shim).
@@ -617,18 +630,36 @@ _repair_npm_files() {
     done
 }
 
+# On a Mac, npm's global folder is Homebrew's, which belongs to the account
+# that installed it: root never writes there (its files break that account's
+# next install). Where the person cannot write it (another account's Homebrew,
+# or a folder root owns), they are asked nothing, and the satellite installs
+# its own pinned copy for them at its start, in ~/.npm-global
+# (satellite/host/cli_versions.py, _npm_install).
+_npm_folder_not_yours_on_a_mac() { [ "$OS_TYPE" = "macos" ] && [ -n "$(_npm_sudo)" ]; }
+
+# The CLIs left to the satellite, named for the person ("Claude Code and Codex").
+CLIS_LEFT=""
+
 # Install OR upgrade an npm-global CLI to the EXACT pin: a mismatched install is
 # upgraded, never skipped, so the copy the proxy spawns from PATH stays in step
 # with VERSIONS.md. --allow-scripts lets the CLI's own install step run under
 # npm 12, which blocks it (without it `claude` is a stub that exits 1).
 _install_pinned_cli() {
     local label="$1" pkg="$2" bin="$3" want="$4"
+    local have=""
     if command -v "$bin" &>/dev/null; then
-        local have; have="$(_cli_ver "$bin")"
+        have="$(_cli_ver "$bin")"
         if [ "$have" = "$want" ]; then
             ok "${label} at pinned ${want}"
             return
         fi
+    fi
+    if command -v npm &>/dev/null && _npm_folder_not_yours_on_a_mac; then
+        CLIS_LEFT="${CLIS_LEFT:+$CLIS_LEFT and }${label% CLI}"
+        return 0
+    fi
+    if command -v "$bin" &>/dev/null; then
         if command -v npm &>/dev/null; then
             info "Upgrading ${label} ${have:-unknown} → ${want}..."
             $(_npm_sudo) npm install -g --allow-scripts="${pkg}" "${pkg}@${want}"
@@ -655,6 +686,11 @@ install_clis() {
     if [ "$SKIP_CODEX_CLI" != "true" ]; then
         _install_pinned_cli "Codex CLI" "@openai/codex" "codex" "${CODEX_VERSION}"
     fi
+    if [ -n "${CLIS_LEFT:-}" ]; then
+        local copies="copy"
+        case "$CLIS_LEFT" in *" and "*) copies="copies" ;; esac
+        info "OtoDock installs its own ${copies} of ${CLIS_LEFT} for you when it starts, since this Mac's shared tools are not yours to change."
+    fi
 }
 
 # ──────────────────────────────────────────────────────────────────────
@@ -679,8 +715,9 @@ install_credential_helper() {
         # Homebrew's bin (on every PATH a session gets) and brew git's system
         # config, no sudo: a fresh Apple silicon Mac has no /usr/local/bin.
         prefix="$(brew --prefix)"; dst="$prefix/bin/oto-git-credential-helper"; as=""
-        # An older run left that config root's.
-        [ ! -e "$prefix/etc/gitconfig" ] || [ -w "$prefix/etc/gitconfig" ] \
+        # An older run left that config root's: given back in the person's own
+        # Homebrew alone. Another account's is theirs (the helper is left out).
+        [ ! -e "$prefix/etc/gitconfig" ] || [ -w "$prefix/etc/gitconfig" ] || [ ! -w "$prefix/bin" ] \
             || $SUDO chown "$(id -u):$(id -g)" "$prefix/etc/gitconfig" \
             || warn "$prefix/etc/gitconfig belongs to root. Give it back with: sudo chown $(id -un) $prefix/etc/gitconfig"
     else

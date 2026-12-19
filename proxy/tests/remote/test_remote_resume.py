@@ -42,6 +42,12 @@ from core.layers.cli.translator import ClaudeCLIEventTranslator
 from core.remote.remote_execution import RemoteExecutionLayer, RemoteSessionInfo
 
 
+@pytest.fixture(autouse=True)
+def _nothing_has_their_ids(monkeypatch):
+    """The ids these tests take back: nothing here has them, their contexts are there."""
+    from core.remote import remote_resume
+    monkeypatch.setattr(remote_resume, "may_take_back", lambda sid: True)
+
 def _make_info(
     session_id: str = "sess-1",
     machine_id: str = "m-1",
@@ -105,6 +111,7 @@ def _make_layer(cm: _FakeCM | None = None) -> RemoteExecutionLayer:
     layer = RemoteExecutionLayer.__new__(RemoteExecutionLayer)
     layer._cm = cm if cm is not None else _FakeCM(answer={"resumable": True})
     layer._sessions = {}
+    layer._spawning = set()
     return layer
 
 
@@ -579,7 +586,7 @@ class TestResumeMachineReach:
             assert layer.resume_machine_reach("sess-x", agent_name="agent-1") is MachineReach.AWAY
 
 
-# --- _resume_username_for_chat (ws/dashboard.py) -----------------------------
+# --- _resume_username_for_chat (ws/dashboard_session_rules.py) ---------------
 #
 # The username handed to can_resume_session decides WHICH .claude/ dir the
 # check probes (users/<u>/ vs the shared workspace/). A Shared-only agent's
@@ -610,12 +617,13 @@ def test_resume_username_regular_chat_shared_only_agent(monkeypatch):
 def test_resume_username_task_chat_agent_scope(monkeypatch):
     """Agent-scope task: the run's identity (no user dir) wins over the viewer."""
     import ws.dashboard as dashboard
+    from ws import dashboard_session_rules
     monkeypatch.setattr(
         dashboard.task_store, "get_run",
         lambda run_id: {"scope": "agent", "created_by": "sub-1"},
     )
     monkeypatch.setattr(
-        dashboard, "resolve_task_identity",
+        dashboard_session_rules, "resolve_task_identity",
         lambda agent, scope, created_by, **kw: SimpleNamespace(username=""),
     )
     assert dashboard._resume_username_for_chat("task-r1", "agent-1", "alice") == ""
@@ -624,12 +632,13 @@ def test_resume_username_task_chat_agent_scope(monkeypatch):
 def test_resume_username_task_chat_user_scope(monkeypatch):
     """User-scope task: the CREATOR's dir, not the viewer's."""
     import ws.dashboard as dashboard
+    from ws import dashboard_session_rules
     monkeypatch.setattr(
         dashboard.task_store, "get_run",
         lambda run_id: {"scope": "user", "created_by": "sub-bob"},
     )
     monkeypatch.setattr(
-        dashboard, "resolve_task_identity",
+        dashboard_session_rules, "resolve_task_identity",
         lambda agent, scope, created_by, **kw: SimpleNamespace(username="bob"),
     )
     assert dashboard._resume_username_for_chat("task-r1", "agent-1", "alice") == "bob"
@@ -838,18 +847,125 @@ async def test_the_engines_state_is_built_after_the_replays_begin_marker(monkeyp
     assert events[0] == remote_resume.REPLAY_BEGIN and events[-1] == DONE
 
 
+@pytest.mark.asyncio
+async def test_a_turn_taken_back_mid_run_registers_the_kept_background_work_again(monkeypatch):
+    """The stop kept a session's running job and left its turn running: the
+    take-back of that turn registers the job again before the turn streams,
+    as an idle take-back does."""
+    from core.events import bg_command_state
+    from core.events.common_events import DONE, CommonEvent
+    from core.remote import remote_resume
+    from core.session import session_state
+    cm = _AdoptCM()
+    layer = _make_layer(cm)
+    seen = {}
+
+    class _Adapter:
+        def adopt_state(self, info, cm_):
+            return None
+
+        async def stream_turn(self, info, cm_):
+            seen["pending"] = bg_command_state.get_bg_command_registry("s-mid").pending_count
+            yield CommonEvent(type=DONE)
+
+    from core.remote import satellite_link
+    monkeypatch.setattr(satellite_link, "_adopting", {})
+    monkeypatch.setattr(layer, "_adapter", lambda info: _Adapter())
+    monkeypatch.setattr(layer, "_adoptable", lambda sid, path, idle=False: True)
+    monkeypatch.setattr(remote_resume, "_record_session_use", lambda *a, **k: None)
+    monkeypatch.setattr(layer, "_restore_adopted_credentials", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(layer, "_reprovision_gateway", staticmethod(_noop))
+    monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
+    session_state.keep_background("s-mid", [{"task_id": "t-1", "tool_use_id": "tu-1", "label": "npm test",
+                                             "chat_id": "c-mid"}])
+
+    async def feed():
+        await cm.queues["s-mid"].put({"type": "_resume_replay_begin", "truncated": False})
+    task = asyncio.ensure_future(feed())
+    try:
+        async for _ev in layer.adopt_session(
+                machine_id="m-1", session_id="s-mid", agent_name="pa", execution_path="claude-code-cli",
+                command_id="cmd-1", client_type="dashboard"):
+            pass
+        await task
+    finally:
+        bg_command_state._bg_command_registries.pop("s-mid", None)
+        session_state._sessions.pop("s-mid", None)
+    assert seen == {"pending": 1}
+
+
 async def _noop(*a, **k):
     return None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing", [False, True])
+async def test_an_adoption_asks_after_a_close_and_inserts_with_nothing_between(monkeypatch, closing):
+    """Whether its id is taken is asked once a close of the id is over, and
+    nothing else runs between that answer and the record's insert."""
+    import contextlib
+
+    from core.events.common_events import DONE, CommonEvent
+    from core.remote import remote_resume, satellite_link
+    from core.session import session_closing
+    cm = _AdoptCM()
+    layer = _make_layer(cm)
+    seen: list[bool] = []
+
+    def _ask(sid):
+        asyncio.get_running_loop().call_soon(lambda: seen.append(sid in layer._sessions))
+        return True
+
+    class _Adapter:
+        def adopt_state(self, info, cm_):
+            pass
+
+        async def stream_turn(self, info, cm_):
+            yield CommonEvent(type=DONE)
+    monkeypatch.setattr(remote_resume, "may_take_back", _ask)
+    monkeypatch.setattr(satellite_link, "_adopting", {})
+    monkeypatch.setattr(layer, "_adapter", lambda info: _Adapter())
+    monkeypatch.setattr(layer, "_adoptable", lambda sid, path, idle=False: True)
+    monkeypatch.setattr(remote_resume, "_record_session_use", lambda *a, **k: None)
+    monkeypatch.setattr(layer, "_restore_adopted_credentials", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(layer, "_reprovision_gateway", staticmethod(_noop))
+
+    async def adopt():
+        return [ev.type async for ev in layer.adopt_session(
+            machine_id="m-1", session_id="s-ask", agent_name="pa", execution_path="codex-cli",
+            command_id="cmd-1", resume_handle="thread-3", client_type="dashboard")]
+
+    made = cm.create_session_queue
+
+    def _queue(*a, **kw):
+        q = made(*a, **kw)
+        q.put_nowait({"type": "_resume_replay_begin", "truncated": False})     # the machine's replay
+        return q
+    monkeypatch.setattr(cm, "create_session_queue", _queue)
+    with session_closing.closing("s-ask") if closing else contextlib.nullcontext():
+        task = asyncio.create_task(adopt())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if closing:
+            assert seen == [] and "s-ask" not in layer._sessions
+    assert (await asyncio.wait_for(task, 5))[-1] == DONE
+    assert seen == [True]
+
+
 def test_the_codex_adapter_registers_a_main_consumer_for_a_replayed_turn_only():
+    from core.background import spawn as real_spawn
     from core.layers.codex.remote import CodexRemoteAdapter, CodexRemoteState
 
     async def run():
         adapter = CodexRemoteAdapter(SimpleNamespace())
         cm = SimpleNamespace()
+
         def _drop(coro, **k):
+            # The control requests are dropped; the router starts as it does.
+            if k.get("owner") != "remote":
+                return real_spawn(coro, **k)
             coro.close()
+            return None
         with patch("core.layers.codex.remote.spawn", _drop), \
                 patch("core.layers.codex.remote._server_to_manifest_name", lambda: {}):
             live = _make_info("s-live", execution_path="codex-cli")

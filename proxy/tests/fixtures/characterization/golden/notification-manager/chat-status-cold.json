@@ -1,0 +1,78 @@
+[
+ {
+  "case": "the first frame",
+  "catalog": [
+   [
+    "sessions",
+    [],
+    "chat-s7",
+    "streaming",
+    "pool"
+   ]
+  ],
+  "frames": {}
+ },
+ {
+  "case": "once the audience is read",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-admin",
+     "user-manager",
+     "user-viewer2"
+    ],
+    "chat-s7",
+    "ready",
+    "pool"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s7",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s7",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s7",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s7",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "viewer2-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s7",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ }
+]

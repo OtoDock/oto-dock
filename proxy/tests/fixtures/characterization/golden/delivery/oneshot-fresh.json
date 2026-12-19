@@ -12,7 +12,7 @@
    "content": "",
    "event_data": {
     "machine_name": "",
-    "message": "The previous session could not be resumed — this chat continued with a fresh session. The conversation was restored from history; the previous session's working files may no longer be available.",
+    "message": "The previous session could not be resumed, so this chat started a fresh one. Its history was restored, but the previous session's working files may be gone.",
     "reason": "resume_failed",
     "subtype": "session_reseeded",
     "type": "system"

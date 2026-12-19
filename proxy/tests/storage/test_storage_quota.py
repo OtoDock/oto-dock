@@ -56,7 +56,7 @@ def test_scope_dirs(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
     dirs = sq.shared_scope_dirs("acme")
     # The three workspace roots plus the shared apps' release copies and
-    # databases (APPS.md: both live outside the workspace).
+    # databases (both live outside the workspace).
     assert [d.relative_to(tmp_path / "acme").as_posix() for d in dirs] == [
         "workspace", "knowledge", "config", "app-releases/shared", "app-data/shared"]
     assert sq.user_scope_dir("acme", "bob") == tmp_path / "acme" / "users" / "bob"
@@ -67,6 +67,15 @@ def test_scope_dirs(monkeypatch, tmp_path):
 
 
 # --- limits (settings are the single source of truth) ----------------------
+
+def test_an_agents_shared_folder_holds_50_gb_and_a_persons_own_10_gb_unless_set():
+    """The shipped limits, read when no admin set a number; a number an
+    install set stays its own."""
+    assert sq.limits_for("shared")[0] == 50 * 1024 * 1024 * 1024
+    assert sq.limits_for("user")[0] == 10 * 1024 * 1024 * 1024
+    database.set_platform_setting("quota_user_folder_mb", "2048")
+    assert sq.limits_for("user")[0] == 2048 * 1024 * 1024
+
 
 def test_limits_defaults():
     sb, si = sq.limits_for("shared")
@@ -514,3 +523,34 @@ def test_the_helper_refuses_when_it_cannot_read_its_cgroup(tmp_path, monkeypatch
     monkeypatch.setattr(h.sys, "argv", ["oto-quota", "check", "/"])
     with pytest.raises(SystemExit):
         h.main()
+
+
+@pytest.fixture
+def admin_client(temp_db):
+    from fastapi.testclient import TestClient
+
+    from app import app
+    from auth.providers import UserContext, get_current_user
+
+    async def _admin():
+        return UserContext(sub="quota-admin", email="qa@t.com", name="A", role="admin")
+    app.dependency_overrides[get_current_user] = _admin
+    yield TestClient(app)
+    app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.parametrize("key", ["quota_shared_folder_mb", "quota_user_folder_mb",
+                                 "quota_shared_folder_inodes", "quota_user_folder_inodes"])
+@pytest.mark.parametrize("value", ["", "soon", "-5"])
+def test_a_limit_that_is_no_number_is_refused_and_the_stored_one_stays(admin_client, key, value):
+    """An empty field is never "no limit": the save is refused before
+    anything is written, the other fields of the same save included."""
+    database.set_platform_setting(key, "3072")
+    database.set_platform_setting("company_name", "Acme")
+    r = admin_client.put("/v1/admin/platform-settings", json={key: value, "company_name": "Other"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Enter a whole number, or 0 for no limit."
+    assert database.get_platform_setting(key) == "3072"
+    assert database.get_platform_setting("company_name") == "Acme"
+    assert admin_client.put("/v1/admin/platform-settings", json={key: "0"}).status_code == 200
+    assert database.get_platform_setting(key) == "0"

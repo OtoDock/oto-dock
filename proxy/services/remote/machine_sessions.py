@@ -7,7 +7,8 @@ Three entries, all registered at boot (``register``):
   machine still runs and the platform does not hold (the platform restarted,
   or the machine was away longer than the reconnect window) is taken back as
   the chat's terminal, with the context the security index kept for it and
-  the open-turn row it was in;
+  the open-turn row it was in, when a start of the chat would build it there
+  now;
 * the terminals the machine lost (``satellite_link.add_terminals_lost_hook``):
   a terminal the platform held with a turn open that the machine's report no
   longer lists gets its record once its registry entry is gone;
@@ -29,8 +30,13 @@ drove is recorded with the run's name: the run is left as it is (its own
 task reads the pump's ``cut_by_machine``) and the pass reopens it. A task
 chat's lost session with no such run is left to its run's own ending.
 
-The reaper's entry (``end_away_turn``): a held turn whose machine stayed away
-past the bound is ended for its reader before the session is closed.
+The reaper's entries: a held turn whose machine stayed away past its day
+(``end_away_turn``) is ended for its reader before the session is closed, and
+the terminals held for such a machine are ended (``sweep_away_terminals``).
+
+An admin machine that no longer runs its agents for every role stops, at
+once, the sessions there that the placement guard now refuses
+(``every_role_switched_off``).
 """
 
 from __future__ import annotations
@@ -39,8 +45,10 @@ import asyncio
 import dataclasses
 import logging
 import time
+import weakref
 from typing import NamedTuple
 
+from auth import license
 from core import placement
 from core.remote import remote_pty, satellite_link
 from core.remote.satellite_grace import lost_frame
@@ -64,11 +72,22 @@ _TERMINAL_GONE_WAIT_S = 300.0
 _TURN_END_WAIT_S = 30.0
 # The lost marker the pump reads as the ``lost`` ending (the one the window's
 # expiry wrote before 2.0).
-LOST_LINE = ("⚠ stream interrupted — the machine running this chat came back "
-             "without this session; output may be incomplete")
+LOST_LINE = ("⚠ The machine running this chat came back without this "
+             "session. The output may be incomplete.")
 # The marker of a held turn whose machine stayed away past the bound.
-AWAY_LINE = ("⚠ stream interrupted — the machine running this chat stayed away "
-             "too long; output may be incomplete")
+AWAY_LINE = ("⚠ The machine running this chat stayed away too long. The "
+             "output may be incomplete.")
+
+
+#: Why the switch's stop closed a session: a terminal's close over its
+#: background work writes its card (``interactive_session._CLOSES_OVER_WORK``).
+ROLES_OFF = "every_role_off"
+#: The chat's line when its machine no longer runs the agent for a role.
+_ROLES_OFF_STOPPED = "{machine} no longer runs this agent for {whom}. This chat was stopped there."
+ROLES_OFF_LINE = _ROLES_OFF_STOPPED + " Your next message continues it in its default place."
+#: A worker's chat: its next message is refused until it is moved
+#: (``chat_move.LANE_HANDOVER``).
+ROLES_OFF_LANE_LINE = _ROLES_OFF_STOPPED + " Move it from the Runs on menu to continue it."
 
 
 class TurnEnded(NamedTuple):
@@ -115,30 +134,40 @@ def _claim_facts(machine_id: str, session_id: str) -> dict | None:
         return None
     machine = remote_store.get_remote_machine(machine_id)
     compute = placement.machine_is_compute(machine)
-    if not placement.runs_on(chat.get("execution_target"), machine_id, platform_machine=compute):
+    pin = chat.get("execution_target") or ""
+    # No pin refuses nothing: the chat runs on its agent's default place.
+    if pin and not placement.runs_on(pin, machine_id, platform_machine=compute):
         logger.info("terminal claim: %s on %s refused: the chat runs elsewhere", session_id[:8], machine_id[:8])
         return None
     if getattr(ctx, "is_external", False):
         logger.info("terminal claim: %s on %s refused: an outside person's", session_id[:8], machine_id[:8])
         return None
     user_sub = task_store.get_user_sub_by_username(ctx.username) or "" if ctx.username else ""
-    # An admin's machine takes back the terminal of any person its sessions
-    # ran for; a person's own takes back its owner's only (an empty sub owns
-    # nothing); a missing row takes back nothing. A compute machine has no
-    # owner: it takes back a person's terminal the platform placed on it (a
-    # compute placement in the security index, which no machine can write),
-    # never one with no person, whose standing nothing could read.
+    # A person's own machine takes back its owner's terminal only (an empty
+    # sub owns nothing); a missing row takes back nothing. A compute machine
+    # has no owner: it takes back a person's terminal the platform placed on
+    # it (a compute placement in the security index, which no machine can
+    # write), never one with no person, whose standing nothing could read.
+    # Each machine then takes back only a terminal a start of its chat would
+    # build there now (``run_readopt.start_refusal``): its folder, its place.
+    from services.scheduler import run_readopt
+    why = ""
     if compute:
-        refused = placement.compute_of(pl) is None or not user_sub
-    else:
-        refused = not machine or (not placement.machine_is_admin_paired(machine) and (
-            not user_sub or (machine.get("registered_by") or "") != user_sub))
-    if refused:
-        logger.info("terminal claim: %s on %s refused: %s", session_id[:8], machine_id[:8],
-                    "no person, or not placed there as compute" if compute else "not the machine's owner")
+        why = "no person, or not placed there as compute" if (
+            placement.compute_of(pl) is None or not user_sub) else ""
+    elif not machine or not placement.machine_is_admin_paired(machine):
+        why = "not the machine's owner" if (
+            not machine or not user_sub or (machine.get("registered_by") or "") != user_sub) else ""
+    if not why and machine:
+        why = run_readopt.start_refusal(machine_id, session_id, ctx, chat, machine)
+    if why:
+        logger.info("terminal claim: %s on %s refused: %s", session_id[:8], machine_id[:8], why)
         return None
-    from services.scheduler import run_recovery
-    if session_id in run_recovery.lost_standing(machine_id, {session_id: {}}, stops=False):
+    row = open_turns.get_open(chat["id"]) or {}
+    token = row.get("turn_token") if row.get("session_id") == session_id else ""
+    # A terminal whose turn was open is work under way, which a pause never cuts.
+    if session_id in run_readopt.lost_standing(machine_id, {session_id: {}}, stops=False, starts=False,
+                                               working={session_id} if token else (), setup=False):
         logger.info("terminal claim: %s on %s refused: the person's standing changed",
                     session_id[:8], machine_id[:8])
         return None
@@ -148,8 +177,6 @@ def _claim_facts(machine_id: str, session_id: str) -> dict | None:
     if not mode:
         from core.permission_modes import ASK_MODE
         mode = chat.get("permission_mode") or ASK_MODE
-    row = open_turns.get_open(chat["id"]) or {}
-    token = row.get("turn_token") if row.get("session_id") == session_id else ""
     # The open turn's prompt, whose row the earlier process wrote.
     prompt = task_store.get_last_user_message_text(chat["id"]) if token else ""
     return {
@@ -177,6 +204,10 @@ async def claim_terminals(machine_id: str, unheld: frozenset[str]) -> set[str]:
         if facts is None:
             continue
         chat, ctx = facts["chat"], facts["ctx"]
+        if not session_state.may_take_back(session_id):
+            logger.info("terminal claim: %s on %s refused: its id is taken, or its session is closed",
+                        session_id[:8], machine_id[:8])
+            continue
         if interactive_session.find_live_for_chat(chat["id"]) is not None:
             continue   # a start of this chat took it meanwhile
         try:
@@ -195,6 +226,10 @@ async def claim_terminals(machine_id: str, unheld: frozenset[str]) -> set[str]:
         # A page whose socket came back before the machine showed the chat's
         # history: it reopens the chat on the terminal, as after a reload.
         chat_reload._watch_terminal(chat["id"])
+        if license.agent_paused(chat.get("agent") or ""):
+            # Its open turn was taken back; the paused agent's terminal
+            # closes once that turn is over, as the pause's live half does.
+            chat_reload.close_when_idle(chat["id"], reason=license.PAUSE_CLOSE)
         taken.add(session_id)
         logger.info("terminal claim: %s on %s taken back for chat %s", session_id[:8], machine_id[:8],
                     chat["id"][:8])
@@ -202,6 +237,17 @@ async def claim_terminals(machine_id: str, unheld: frozenset[str]) -> set[str]:
 
 
 # -- a session the machine lost ----------------------------------------------
+
+#: The terminals a machine came back without, marked when its report names
+#: them (``terminals_lost``): a run that drives one reads it at its end
+#: (``lost_by_its_machine``) and leaves its turn to the continue pass.
+_lost_terminals: weakref.WeakSet[object] = weakref.WeakSet()
+
+
+def lost_by_its_machine(session: object) -> bool:
+    """The terminal ``session`` ended because its machine came back without
+    it. Reads memory alone."""
+    return session in _lost_terminals
 
 async def machine_lost_session(chat_id: str, session_id: str, machine_id: str,
                                facts: session_state.SessionFacts | None = None, *,
@@ -211,7 +257,9 @@ async def machine_lost_session(chat_id: str, session_id: str, machine_id: str,
     ``continue_pass.session_gone``, made of ``facts`` (read before the
     session's close, which forgets them; read now when none are given). A
     session with no recorded kind (one re-adopted before 2.0) takes its
-    chat's, so ``continue_pass.judge`` reads one. ``run_id``: the run whose
+    chat's, so ``continue_pass.judge`` reads one: in a chat a call wrote for
+    a person, such a session is the call's (``chat_rebuild.calls_leftover``),
+    and is never resumed as the chat's. ``run_id``: the run whose
     turn the pass takes (``_end_turn``'s answer: its pump named it and was
     told so). The record names it and the pass reopens it, in a task's own
     chat too. Such a run was left live by its own task, so it never stays
@@ -269,8 +317,14 @@ async def terminals_lost(machine_id: str, lost: list[satellite_link.LostTerminal
     same id, so no record is written while that close can still reach its
     cleanup: past ``_TERMINAL_GONE_WAIT_S`` the chat gets none, and a
     warning says so. A terminal started again under the id meanwhile does
-    not hold the record back."""
+    not hold the record back. A run that drove the terminal
+    (``interactive.driving_run``) is named on the record, so the pass
+    reopens it; with no record it fails with its one report."""
+    from services.scheduler import interactive
     for item in lost:
+        _lost_terminals.add(item.session)
+    for item in lost:
+        run_id = interactive.driving_run(item.session_id)
         for _ in range(int(_TERMINAL_GONE_WAIT_S / 0.2)):
             if interactive_session.get(item.session_id) is not item.session:
                 break
@@ -278,8 +332,11 @@ async def terminals_lost(machine_id: str, lost: list[satellite_link.LostTerminal
         if interactive_session.get(item.session_id) is item.session:
             logger.warning("machine %s lost terminal %s of chat %s: its close is still running, no record",
                            machine_id[:8], item.session_id[:8], item.chat_id[:8])
+            if run_id:
+                await _end_left_run(run_id, item.chat_id)
             continue
-        await machine_lost_session(item.chat_id, item.session_id, machine_id, item.facts)
+        await machine_lost_session(item.chat_id, item.session_id, machine_id, item.facts,
+                                   run_id=run_id)
 
 
 def _held_before(remote, machine_id: str, signed_in_at: float) -> list[tuple[str, object]]:
@@ -295,7 +352,8 @@ def _held_before(remote, machine_id: str, signed_in_at: float) -> list[tuple[str
     return out
 
 
-async def _end_turn(remote, info, chat_id: str, *, to_the_pass: bool = True) -> TurnEnded:
+async def _end_turn(remote, info, chat_id: str, *, to_the_pass: bool = True,
+                    gives_way: bool = False) -> TurnEnded:
     """End a lost session's open turn for whoever reads it, before the close
     and before anything records it: the queue gets the lost marker and the
     end, and the reader's end is awaited. A chat's pump, so the record never
@@ -310,7 +368,10 @@ async def _end_turn(remote, info, chat_id: str, *, to_the_pass: bool = True) -> 
     when it names none or the pass takes nothing) and the record whose
     holder runs the turn, found from the pump while it still runs. A running
     pump of another session of the chat is not this turn's reader: it gets no
-    mark, and its end is not waited for."""
+    mark, and its end is not waited for. ``gives_way``: a record of another
+    turn of the chat waits for the pass, which gives way to a person's turn
+    since: a person's own turn that no holder runs gets no mark, so it ends
+    lost with its card."""
     from core.events import turn_ending
     from core.events.stream_pump import _active_pumps, the_pass_takes_it
     pump = _active_pumps.get(chat_id) if chat_id else None
@@ -322,9 +383,11 @@ async def _end_turn(remote, info, chat_id: str, *, to_the_pass: bool = True) -> 
         # pump of this session reads this turn's end: a pump that drives
         # another session of the chat keeps its own endings and its card.
         from services.scheduler import cut_turns
-        the_pass_takes_it(chat_id)
-        run_id = getattr(pump, "run_id", "") or ""
         held = cut_turns.holder_of(pump)
+        pumps_run = str(getattr(pump, "run_id", "") or "")
+        if held or not gives_way or pumps_run:
+            the_pass_takes_it(chat_id)
+            run_id = pumps_run
     queue = info.event_queue
     try:
         queue.put_nowait(lost_frame(LOST_LINE) if to_the_pass
@@ -339,6 +402,13 @@ async def _end_turn(remote, info, chat_id: str, *, to_the_pass: bool = True) -> 
     while getattr(info, "turn_active", False) and time.monotonic() < deadline:  # noqa: ASYNC110  # the turn's flag is the layer's, cleared in its stream's finally: no event to wait on
         await asyncio.sleep(0.05)
     return TurnEnded(run_id, held)
+
+
+def _chat_and_record(session_id: str) -> tuple[dict | None, bool]:
+    """A lost session's chat, and whether a record of the chat waits for the
+    pass already (``cut_records.unsettled_of``). Synchronous."""
+    chat = task_store.get_chat_by_session(session_id)
+    return chat, chat is not None and cut_records.unsettled_of(chat["id"]) is not None
 
 
 async def end_away_turn(remote, info) -> None:
@@ -370,7 +440,7 @@ async def on_alive_report(report) -> None:
     for sid, info in _held_before(remote, report.machine_id, report.signed_in_at):
         if sid in report.headless or not report.is_current():
             continue
-        chat = await run_db(task_store.get_chat_by_session, sid)
+        chat, waits = await run_db(_chat_and_record, sid)
         # Read after the store's answer, with no await between them and the
         # facts: a start that replaced the session or a close elsewhere during
         # the read is seen here.
@@ -387,7 +457,7 @@ async def on_alive_report(report) -> None:
         # and the close takes the record out of the registry before the pass
         # can run: nothing awaits between the record's write and that.
         facts = session_state.session_facts(sid)
-        ended = await _end_turn(remote, info, chat_id) if turn_open else TurnEnded()
+        ended = await _end_turn(remote, info, chat_id, gives_way=waits) if turn_open else TurnEnded()
         run_id = ended.run_id
         # Its machine said the session is gone: no round rides it as a warm one.
         if info is not None:
@@ -425,8 +495,86 @@ async def on_alive_report(report) -> None:
 
 # -- what a machine's terminals wait for when it is away ----------------------
 
-def sweep_away_terminals() -> int:
-    """Terminals held for a machine away longer than
-    ``remote_pty.TERMINAL_AWAY_MAX_S`` are ended, as the window ended them
-    at 90 s before 2.0 (the reaper's tick)."""
-    return remote_pty.sweep_away()
+async def sweep_away_terminals() -> int:
+    """Terminals held for a machine away past its day are ended
+    (``away_day.terminals_past_day``: a compute machine's day counts from its
+    last contact), as the window ended them at 90 s before 2.0 (the reaper's
+    tick). A machine that came back while its day was read keeps its
+    terminals for its report. Returns how many machines were swept."""
+    from services.remote import away_day
+    swept = 0
+    for machine_id in remote_pty.away_machines():
+        if await run_db(away_day.terminals_past_day, machine_id) and remote_pty.end_away(machine_id):
+            swept += 1
+    return swept
+
+
+async def every_role_switched_off(machine_id: str) -> int:
+    """An admin turned "Every role of its agents runs here" off for an admin
+    machine: each person's chat session and pre-warm there that the
+    placement guard now refuses stops at once, through the platform's one
+    stop of a person's sessions (``offboarding_sessions.close_sessions``),
+    and each chat says so in one line, with the background work that ended.
+    A start that read the switch on is refused at its registration (the
+    mark on the agents whose default is the machine). A task's run, a
+    worker's round (headless or in the terminal it started for itself), a
+    call, a meeting's turn and an app's session run to their end; a terminal
+    a person opened in a worker's chat is theirs and stops, with a round that
+    runs in it. A session at the owner tier and one with no person stay.
+    Returns how many sessions stopped. On the loop."""
+    from core.session import background_leash
+    from services.agents import offboarding_sessions as closer
+    from services.remote import chat_reload
+    from storage.agents import agent_store
+    agents = await run_db(lambda: [a["slug"] for a in agent_store.get_all_agents()
+                                   if a.get("execution_target") == machine_id])
+    for agent in agents:
+        session_state.note_setup_changed(agent)
+    live = [v for v in closer.live_sessions() if v.kind != closer.WORKER and not _rounds_own_terminal(v)]
+    stopping = await run_db(_refused_there, machine_id, live)
+    told = {v.session_id: (chat_id, " ".join(filter(None, [line, background_leash.ended_sentence(v.session_id)])))
+            for v, chat_id, line in stopping}
+
+    async def _tell(v) -> None:
+        chat_id, line = told[v.session_id]
+        if chat_id:
+            await chat_reload.note_place_change(chat_id, line)
+    await closer.close_sessions([v for v, _chat, _line in stopping], f"every role off on {machine_id[:8]}",
+                                reason=ROLES_OFF, revoked=False, after=_tell)
+    return len(stopping)
+
+
+def _rounds_own_terminal(v) -> bool:
+    """The terminal a worker's round started for itself: the closer lists it
+    as its delegator's terminal. The round marks its session a task's
+    (``TaskRun``) and takes that mark off a person's terminal it types into;
+    the mark outlives a restart, the session's kind does not. The round's
+    end closes it."""
+    from services.agents import offboarding_sessions as closer
+    return v.kind == closer.INTERACTIVE and bool((session_state._sessions.get(v.session_id) or {}).get("is_task"))
+
+
+def _refused_there(machine_id: str, live: list) -> list[tuple]:
+    """The sessions of ``live`` placed on the machine whose chat the guard
+    now refuses at its person's role now (``chat_move.placement_blocked``),
+    each with its chat's id ("" for a pre-warm) and its line. Synchronous."""
+    from auth.providers import acting_role_of
+    from core.session.visibility import shared_chat_owner
+    from services.remote import chat_move
+    from storage import remote_store
+    machine = remote_store.get_remote_machine(machine_id)
+    if machine is None:
+        return []
+    out = []
+    for v in live:
+        ctx = session_state.get_session_security(v.session_id)
+        sub = v.user_sub or task_store.get_user_sub_by_username(v.username) or ""
+        if ctx is None or ctx.placement.machine_id != machine_id or not sub:
+            continue
+        chat = task_store.get_chat_by_session(v.session_id) or {"id": "", "agent": v.agent, "user_sub": sub}
+        if not chat_move.placement_blocked({**chat, "execution_target": machine_id}, sub, acting_role_of(sub, v.agent)):
+            continue
+        whom = "people below Manager" if chat.get("user_sub") == shared_chat_owner(v.agent) else "your role"
+        line = ROLES_OFF_LANE_LINE if chat.get("parent_chat_id") else ROLES_OFF_LINE
+        out.append((v, chat.get("id") or "", line.format(machine=machine.get("name") or "", whom=whom)))
+    return out

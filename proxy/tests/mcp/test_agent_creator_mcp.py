@@ -106,9 +106,11 @@ class TestManifestSanity:
         manifest = json.loads((_MCP_DIR / "manifest.json").read_text())
         tiers = {r["tool"]: r["tier"] for r in manifest["permissions"]["rules"]}
         assert tiers["search_community_agents"] == tiers["list_departments"] == tiers["check_card"] == "open"
+        # The template's dry run creates nothing: it stays among the reads Read only gives.
+        assert tiers["validate_agent_template"] == "open"
         assert tiers["propose_install"] == tiers["propose_department_install"] == tiers["propose_move"] == "standard"
         assert "create_agent" not in tiers and manifest["permissions"]["default_tier"] == "sensitive"
-        assert manifest["version"] == "1.3.4"
+        assert manifest["version"] == "1.3.7"
 
 
 class TestCards:
@@ -155,12 +157,12 @@ class TestCards:
         asyncio.run(mod._TOOL_HANDLERS["propose_install"](
             {"template_slug": "yacht-crew", "department_id": "dept-1", "level_id": "lvl-2"}))
         asyncio.run(mod._TOOL_HANDLERS["propose_department_install"](
-            {"set_slug": "yacht-office", "department_name": "Lady G"}))
+            {"set_slug": "yacht-office", "department_name": "Aurora"}))
         install, dept = (c[2]["buttons"][0] for c in calls)
         assert install == {"id": "install", "kind": "do", "action": "install_agent",
                            "params": {"template_slug": "yacht-crew", "department_id": "dept-1", "level_id": "lvl-2"}}
         assert dept == {"id": "install", "kind": "do", "action": "install_department_set",
-                        "params": {"set_slug": "yacht-office", "department_name": "Lady G"}}
+                        "params": {"set_slug": "yacht-office", "department_name": "Aurora"}}
 
     def test_a_refusal_repeats_the_routes_sentence_and_nothing_else(self, monkeypatch):
         import asyncio
@@ -170,7 +172,7 @@ class TestCards:
         assert out == "No card was drawn: Manager or admin access required for this agent."
         self._serve(monkeypatch, mod, lambda m, u: (422, {"detail": [{"loc": ["body"], "msg": "x"}]}))
         out = asyncio.run(mod._TOOL_HANDLERS["propose_move"]({"agent": "alpha", "department_id": "d", "level_id": "l"}))
-        assert out == f"No card was drawn: {mod.NO_ANSWER}"
+        assert out == "No card was drawn: One of the values was not accepted. Check them and call again."
         # A paired machine's older satellite refuses the draw at its tunnel.
         self._serve(monkeypatch, mod, lambda m, u: (403, {"error": "path-not-allowlisted"}))
         out = asyncio.run(mod._TOOL_HANDLERS["propose_move"]({"agent": "alpha", "department_id": "d", "level_id": "l"}))
@@ -331,9 +333,9 @@ class TestRetries:
         import httpx
         mod = self._mod()
         calls = self._serve(monkeypatch, mod, httpx.ReadTimeout("slow"), (200, {"mcps": []}),
-                            (200, {}))
+                            (200, {"apps": []}), (200, {}))
         asyncio.run(mod._tool_list_building_blocks())
-        assert len(calls) == 3 and calls[-1].endswith("/v1/execution-layers")
+        assert len(calls) == 4 and calls[-1].endswith("/v1/execution-layers")
 
 
 class TestEngines:
@@ -359,9 +361,9 @@ class TestEngines:
         retries = TestRetries()
         mod = retries._mod()
         calls = retries._serve(monkeypatch, mod, (200, {"mcps": [], "agent_slugs": ["a"]}),
-                               (200, self._ENGINES))
+                               (200, {"apps": []}), (200, self._ENGINES))
         text = asyncio.run(mod._tool_list_building_blocks())
-        assert calls[1].endswith("/v1/execution-layers")
+        assert calls[2].endswith("/v1/execution-layers")
         section = text.split("# Engines a task pin may name", 1)[1].split("# Slugs already taken")[0]
         rows = [line for line in section.splitlines() if line.startswith("| `")]
         assert rows == [
@@ -378,7 +380,7 @@ class TestEngines:
         mod = retries._mod()
         layers = {"odd": "not a dict", "weird": {"identity": "x", "models": []},
                   "late": {"identity": {"role": "coding", "sort_order": "ten"}, "models": [{"value": "m"}]}}
-        retries._serve(monkeypatch, mod, (200, {"mcps": []}), (200, layers))
+        retries._serve(monkeypatch, mod, (200, {"mcps": []}), (200, {"apps": []}), (200, layers))
         text = asyncio.run(mod._tool_list_building_blocks())
         assert "| `late` | yes | no | `m` |" in text and "| `weird` |" in text and "`odd`" not in text
 
@@ -388,7 +390,271 @@ class TestEngines:
         mod = retries._mod()
         retries._serve(monkeypatch, mod, (200, {"mcps": [{"name": "m", "installed": True}],
                                                 "agent_slugs": ["a"]}),
-                       (403, {"detail": "no"}))
+                       (200, {"apps": []}), (403, {"detail": "no"}))
         text = asyncio.run(mod._tool_list_building_blocks())
         assert "| `m` | yes |" in text and "# Slugs already taken" in text
         assert "The engines could not be read" in text and "without a pin" in text
+
+
+_SIG = "a" * 64
+_SIG2 = "b" * 64
+# A template that names its app, the app, an unrelated app; a core tool that
+# speaks of Blender, the catalog's Blender tool and another catalog tool.
+_CATALOG = {
+    "agents": [
+        {"slug": "3d-studio", "display_name": "3D Studio", "version": "1.0.0", "tags": ["blender"],
+         "description": "Scenes and renders.", "installed_as": [],
+         "apps": [{"slug": "render-queue", "entry": "render-queue", "version": "1.2.0", "kind": "agent", "sig": _SIG}]},
+        {"slug": "personal-assistant", "display_name": "Personal Assistant", "version": "3.1.2", "tags": [],
+         "description": "Your everyday assistant.", "installed_as": []},
+    ],
+    "apps": [
+        # Its words match the query more than the template's: the order is
+        # the kind of part, never the score.
+        {"slug": "render-queue", "title": "Blender render queue", "version": "1.2.0", "kind": "agent",
+         "sig": _SIG, "description": "Queue Blender renders and watch them finish.", "tags": ["blender"],
+         "platform_compat_ok": True},
+        {"slug": "hiring-board", "title": "Hiring board", "version": "1.0.0", "kind": "user", "sig": _SIG2,
+         "description": "Candidates and interviews.", "tags": [], "platform_compat_ok": True},
+    ],
+}
+_BLOCKS = {
+    "mcps": [
+        {"name": "display", "label": "Display", "description": "Show Blender renders in the chat.",
+         "category": "core", "installed": True},
+        {"name": "blender", "label": "Blender", "description": "Drive a running Blender on this machine.",
+         "category": "community", "installed": False},
+        {"name": "github", "label": "GitHub", "description": "Repositories and pull requests.",
+         "category": "community", "installed": False},
+    ],
+    "skill_packages": [], "agent_slugs": ["personal-assistant"], "check_examples": [], "catalog_error": "",
+}
+
+
+class TestTheOrder:
+    """The creator looks for parts in one order: a community template or
+    set, then a community tool, then a community app, then a tool of one's
+    own for an admin. The tools' answers hold that order with no model."""
+
+    def _serve(self, monkeypatch, *, blocks=(200, _BLOCKS)):
+        import httpx
+        calls: list[str] = []
+
+        async def _request(self, method, url, **kw):
+            calls.append(url)
+            if url.endswith("/v1/community/agents"):
+                status, body = 200, _CATALOG
+            elif url.endswith("/v1/community/departments"):
+                status, body = 200, {"departments": []}
+            elif url.endswith("/v1/agents/local-template/building-blocks"):
+                status, body = blocks
+            else:
+                status, body = 200, {}
+            return httpx.Response(status, json=body, request=httpx.Request(method, url))
+
+        monkeypatch.setattr(httpx.AsyncClient, "request", _request)
+        return calls
+
+    def _mod(self):
+        return _load_server({
+            "OTO_AGENT_NAME": "x", "OTO_PLATFORM_ROLE": "creator", "OTO_CAN_CREATE_AGENTS": "true",
+            "PROXY_URL": "http://test", "PROXY_API_KEY": "k",
+        })
+
+    def test_blender_the_template_then_the_tool_then_the_app(self, monkeypatch):
+        import asyncio
+        mod = self._mod()
+        self._serve(monkeypatch)
+        out = asyncio.run(mod._TOOL_HANDLERS["search_community_agents"]({"query": "Blender"}))
+        template = out.index("template `3d-studio`")
+        tool = out.index("tool `blender`")
+        app = out.index("app `render-queue`")
+        assert template < tool < app, out
+        # A core tool is every agent's already, and what does not match stays out.
+        assert "`display`" not in out and "github" not in out
+        assert "personal-assistant" not in out and "hiring-board" not in out
+        # The app's row names it as a template's apps.json does: its version,
+        # signature and kind, and the template it comes with.
+        pin = json.dumps({"name": "render-queue", "version": "1.2.0", "sig": _SIG, "kind": "agent"})
+        assert pin in out[app:]
+        assert "Comes with the template `3d-studio`." in out[app:]
+        assert "one copy for the team" in out[app:]
+        assert "`mcps.json`" in out[tool:app]
+
+    def test_with_no_template_and_no_tool_the_answer_says_so(self, monkeypatch):
+        import asyncio
+        mod = self._mod()
+        self._serve(monkeypatch)
+        out = asyncio.run(mod._TOOL_HANDLERS["search_community_agents"]({"query": "hiring"}))
+        assert "No template or set fits." in out
+        # The last step: a tool of one's own, which an admin installs.
+        assert "No tool in the catalog fits." in out and "`mcp-authoring`" in out
+        row = out[out.index("app `hiring-board`"):]
+        assert json.dumps({"name": "hiring-board", "version": "1.0.0", "sig": _SIG2, "kind": "user"}) in row
+        assert "one copy for each member" in row
+        assert out.index("No template or set fits.") < out.index("No tool in the catalog fits.") < out.index(
+            "app `hiring-board`")
+
+    def test_a_tools_read_refused_keeps_the_templates_and_the_apps(self, monkeypatch):
+        import asyncio
+        mod = self._mod()
+        self._serve(monkeypatch, blocks=(403, {"detail": "This session may not use list_building_blocks."}))
+        out = asyncio.run(mod._TOOL_HANDLERS["search_community_agents"]({"query": "Blender"}))
+        assert "template `3d-studio`" in out and "app `render-queue`" in out
+        assert "The tools could not be read: This session may not use list_building_blocks." in out
+
+    def test_list_building_blocks_names_the_catalogs_apps(self, monkeypatch):
+        import asyncio
+        mod = self._mod()
+        calls = self._serve(monkeypatch)
+        text = asyncio.run(mod._tool_list_building_blocks())
+        assert any(c.endswith("/v1/community/agents") for c in calls)
+        section = text.split("# Community apps", 1)[1].split("\n# ", 1)[0]
+        assert "`apps.json`" in section
+        assert f"| `render-queue` | 1.2.0 | agent | `{_SIG}` |" in section
+        assert f"| `hiring-board` | 1.0.0 | user | `{_SIG2}` |" in section
+        assert text.index("# Community apps") < text.index("# Engines a task pin may name")
+
+    def test_the_skill_orders_the_community_first(self):
+        """The skill's sentence holds the order and a note: an app is
+        optional, an app of another agent may be named too, and a named app
+        waits on its card."""
+        text = (_MCP_DIR / "skills" / "agent-creation" / "SKILL.md").read_text(encoding="utf-8")
+        section = text.split("## The community first", 1)[1].split("\n## ", 1)[0]
+        steps = ["1. **A community template or set.**", "2. **A community tool.**",
+                 "3. **A community app.**", "4. **A tool of your own, for an admin.**"]
+        at = [section.index(s) for s in steps]
+        assert at == sorted(at)
+        app = section[at[2]:at[3]]
+        for words in ("optional", "another agent", "`apps.json`", "waits for approval on its card",
+                      "Browse Community"):
+            assert words in app, words
+        assert "`mcp-authoring`" in section[at[3]:]
+
+
+# The test client arrives on port 80: an internal listener bound there puts
+# it inside, where a session's token is judged by its list.
+_INSIDE = 80
+
+
+@pytest.fixture
+def _inside(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "INTERNAL_LISTENER_PORT", _INSIDE)
+
+
+def _creators_token(agent: str = "alpha") -> dict:
+    """The bearer the creator's session hands its tools: a platform creator
+    who manages ``agent``."""
+    import uuid
+
+    from storage import database as db
+    from storage.agents import agent_store
+    from tests.conftest import live_session_token
+    if not agent_store.get_agent(agent):
+        agent_store.create_agent(agent, agent.title(), collaborative=True)
+    db.add_user_agent("user-manager", agent, "manager", assigned_by="test")
+    return {"Authorization": f"Bearer {live_session_token(f'sess-{uuid.uuid4().hex[:12]}', agent, 'user-manager')}"}
+
+
+class TestTheCreatorsToken:
+    """The creator's session reads the catalog's apps and never installs,
+    previews or updates one: a catalog app's consent is a person's at the
+    dashboard (decision 58)."""
+
+    _ENTRY = {"slug": "render-queue", "version": "1.2.0", "kind": "agent", "sig": _SIG,
+              "title": "Blender render queue", "description": "Queue Blender renders.", "tags": ["blender"],
+              "category": "creative", "app_json": {"title": "Blender render queue"}, "blueprint_json": None,
+              "tree_sha": "t", "owner_approval": False, "has_server": False, "required_mcps": []}
+
+    def test_the_community_list_answers_the_catalogs_apps(self, _inside, temp_db):
+        from unittest.mock import AsyncMock, patch
+
+        from fastapi.testclient import TestClient
+
+        from app import app
+        with patch("services.community.community_agents_catalog.fetch_registry",
+                   new=AsyncMock(return_value={"agents": [], "apps": [self._ENTRY, {"version": "x"}]})), \
+             patch("services.community.community_catalog.fetch_registry", new=AsyncMock(return_value={"mcps": []})):
+            r = TestClient(app).get("/v1/community/agents", headers=_creators_token())
+        assert r.status_code == 200, r.text[:300]
+        (entry,) = r.json()["apps"]
+        assert {k: entry[k] for k in ("slug", "version", "kind", "sig", "title")} == {
+            "slug": "render-queue", "version": "1.2.0", "kind": "agent", "sig": _SIG, "title": "Blender render queue"}
+        assert entry["platform_compat_ok"] is True
+        # The words a search names it by, never the app's own documents.
+        assert "app_json" not in entry and "blueprint_json" not in entry
+
+    def test_the_creators_token_never_installs_or_updates_a_catalog_app(self, _inside, temp_db, monkeypatch):
+        from unittest.mock import AsyncMock, patch
+
+        from fastapi.testclient import TestClient
+
+        from app import app
+        from auth.external_endpoints import SESSION_ROUTE_DETAIL
+        client = TestClient(app)
+        headers = _creators_token()
+        body = {"entry": "render-queue", "sig": _SIG, "kind": "agent", "approve": True, "approve_server": True}
+        install = AsyncMock(return_value={"status": "seeded"})
+        update = AsyncMock(return_value={"slug": "render-queue"})
+        with patch("services.community.community_agents_catalog.fetch_registry",
+                   new=AsyncMock(return_value={"agents": [], "apps": [self._ENTRY]})), \
+             patch("services.community.catalog_apps.install_entry", new=install), \
+             patch("services.community.catalog_apps.update_entry", new=update):
+            # Off the session's list: the route never runs.
+            for method, path in (("POST", "/v1/agents/alpha/apps/from-community"),
+                                 ("GET", "/v1/community/apps"),
+                                 ("GET", "/v1/community/apps/render-queue/preview?agent=alpha"),
+                                 ("DELETE", "/v1/agents/alpha/apps/from-community/render-queue"),
+                                 ("POST", "/v1/agents/alpha/apps/from-community/render-queue/update")):
+                r = client.request(method, path, headers=headers, json=body if method == "POST" else None)
+                assert r.status_code == 403 and r.json()["detail"] == SESSION_ROUTE_DETAIL, (method, path, r.text)
+            # And were the list ever to take it, the route's own gate wants a
+            # person at the dashboard.
+            monkeypatch.setattr("auth.external_endpoints.is_session_endpoint_allowed", lambda *_a: True)
+            for path in ("/v1/agents/alpha/apps/from-community",
+                         "/v1/agents/alpha/apps/from-community/render-queue/update"):
+                r = client.post(path, headers=headers, json=body)
+                assert r.status_code == 403 and r.json()["detail"] == "This needs a person who is signed in, not an API key.", r.text
+        install.assert_not_awaited()
+        update.assert_not_awaited()
+
+    def test_a_search_limited_session_still_reads_the_tools(self, _inside, temp_db):
+        """The search reads the building blocks for the catalog's tools: a
+        session limited to the search keeps that read, as it keeps the tool."""
+        from fastapi.testclient import TestClient
+
+        from app import app
+        from auth.external_endpoints import route_tools
+        from auth.path_policy import SecurityContext
+        from core.session import session_state
+        from tests.conftest import live_session_token
+        assert ("agent-creator-mcp", "search_community_agents") in route_tools(
+            "GET", "/v1/agents/local-template/building-blocks")
+        sid = "sess-search-only"
+        session_state.register_session_state(sid, "dontAsk", SecurityContext(
+            role="manager", username="admin", agent="alpha", is_admin_agent=False, session_scope="user",
+            tool_limits=(("agent-creator-mcp", ("search_community_agents",)),)))
+        try:
+            headers = {"Authorization": f"Bearer {live_session_token(sid, 'alpha', 'user-admin')}"}
+            r = TestClient(app).get("/v1/agents/local-template/building-blocks", headers=headers)
+            assert "may not use" not in r.text, r.text[:300]
+            r = TestClient(app).post("/v1/agents/local-template/validate", headers=headers, json={"path": "/x"})
+            assert r.status_code == 403 and "may not use validate_agent_template" in r.json()["detail"], r.text
+        finally:
+            session_state.cleanup_session_permission_state(sid)
+
+
+def test_the_creators_skill_says_the_packet_rule():
+    """A template's persona holds role and standards, procedures are skills
+    it names with a version, and a copy of an agent holds no community text."""
+    from pathlib import Path
+    skill = (Path(__file__).resolve().parents[3] / "mcps" / "custom" / "agent-creator-mcp" / "skills"
+             / "agent-creation" / "SKILL.md").read_text(encoding="utf-8")
+    text = " ".join(skill.split())
+    assert ("So a template's `agent.md` holds role and standards only: procedures and sector knowledge are skills "
+            "the template names in `skills.json`.") in text
+    assert '{"required": [{"name": "theme-factory", "version": "1.2.0"}]}' in text
+    assert "can only be added by an admin" not in text
+    assert ("A zip of an agent's folder, or a local template built from its files, holds its own instructions "
+            "alone, not the community's text.") in text

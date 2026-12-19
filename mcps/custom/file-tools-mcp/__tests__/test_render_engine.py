@@ -347,6 +347,31 @@ def test_a_bad_probe_means_libreoffice(cool, probe):
     assert Path(out).read_bytes() == b"made" and run.argv and not fake.posts()
 
 
+def test_the_engine_is_named_by_the_last_probe(cool, monkeypatch):
+    """/health names the engine that draws documents now, from the probe it
+    already made (an admin reads it there, not in the log)."""
+    tmp_path, run, fake = cool
+    assert render_engine.engine_name() == "unknown"
+    _pdf(tmp_path, _docx(tmp_path))
+    assert render_engine.engine_name() == "collabora"
+    render_engine.reset_backend()
+    fake.probe = (500, b"{}")
+    _pdf(tmp_path, _docx(tmp_path))
+    assert render_engine.engine_name() == "libreoffice"
+    monkeypatch.delenv(render_engine.URL_SETTING)
+    assert render_engine.engine_name() == "libreoffice"
+
+
+def test_health_names_the_engine(monkeypatch):
+    from starlette.testclient import TestClient
+
+    import server
+
+    monkeypatch.setattr(render_engine, "engine_name", lambda: "collabora")
+    body = TestClient(server.starlette_app).get("/health").json()
+    assert body["status"] == "ok" and body["render_engine"] == "collabora" and "render" not in body
+
+
 @pytest.mark.parametrize("answer, marks_down", [
     ((503, b"busy"), True),
     ((502, b"gateway"), True),
@@ -781,7 +806,9 @@ def test_the_image_engine_fetches_nothing_a_document_links(tmp_path, monkeypatch
         listener.hits.clear()
         probes = [deck, book, engine_probes.chunk_document(tmp_path / "in" / "chunk.docx", base),
                   engine_probes.function_book(tmp_path / "in" / "functions.xlsx", base),
-                  engine_probes.field_document(tmp_path / "in" / "fields.docx", base)]
+                  engine_probes.field_document(tmp_path / "in" / "fields.docx", base),
+                  engine_probes.dde_book(tmp_path / "in" / "dde.xlsx", base),
+                  engine_probes.dde_document(tmp_path / "in" / "dde.docx", base)]
         for probe in probes:
             pdf = asyncio.run(render_engine.to_pdf(str(probe), out_dir=str(tmp_path / "out")))
             assert engine_probes.CANARY.encode() not in Path(pdf).read_bytes()
@@ -816,7 +843,7 @@ THEME_VARIANTS = {
 @pytest.mark.office
 @pytest.mark.parametrize("variant", [*THEME_VARIANTS, "named .ppt", "named .odp"])
 def test_no_disguise_of_a_linked_picture_gets_it_fetched(tmp_path, monkeypatch, variant):
-    """The ways round 1's copy was bypassed: each variant of the theme's
+    """The ways a copy can be bypassed: each variant of the theme's
     linked picture reaches the listener straight from LibreOffice, and
     nothing through render_engine."""
     import shutil

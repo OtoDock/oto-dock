@@ -7,8 +7,10 @@ import { holdBack } from '../../../lib/ui/backLayer'
 import { useReturnFocus, wrapTab } from '../../ui/focusReturn'
 import { usePortalRoot } from '../../ui/portalRoot'
 import { useSwipeGesture } from '../../../hooks/useSwipeGesture'
+import Viewer from '../../viewer/Viewer'
+import type { Size } from '../../viewer/zoomMath'
 import { triggerDownload } from './imageDownload'
-import { ON_STAGE, STAGE, STAGE_TEXT, STAGE_TEXT_MUTED } from './stage'
+import { ON_STAGE, STAGE_FRAME, STAGE_TEXT, STAGE_TEXT_MUTED } from './stage'
 
 export interface LightboxImage {
   /** Either url (external) or imageData+mimeType (base64) must be set. */
@@ -29,18 +31,28 @@ interface Props {
   onClose: () => void
 }
 
+/** Whether an element shows the keyboard's ring: a key, not a click, put
+ * the focus there. */
+function ringShown(el: Element | null): boolean {
+  try {
+    return !!el?.matches(':focus-visible')
+  } catch {
+    return false
+  }
+}
+
 function imageSrc(img: LightboxImage): string {
   if (img.url) return img.url
   if (img.imageData) return `data:${img.mimeType || 'image/jpeg'};base64,${img.imageData}`
   return ''
 }
 
-// Zoom bounds for the pinch/wheel/double-tap gestures.
-const ZOOM_MAX = 5
-const ZOOM_DOUBLE_TAP = 2.5
-
-interface View { z: number; x: number; y: number }
-
+/**
+ * The gallery around the platform's viewer: the stage, the counter,
+ * previous and next, the caption, Download and the source link, Back and
+ * Escape. The picture on show is the viewer's (zoom, pan, a quarter turn);
+ * at the fit a swipe or an arrow changes the picture.
+ */
 export default function ImageLightbox({ images, initialIndex = 0, onClose }: Props) {
   const [idx, setIdx] = useState(initialIndex)
   const total = images.length
@@ -52,170 +64,47 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
   // closed it "by itself": the history effect's cleanup ran the async
   // `history.back()` for its old entry while the re-armed effect had already
   // pushed a new one and attached a fresh popstate listener — the back()
-  // landed on that listener → onClose(). Dictation interims / streaming
-  // turns re-render hosts continuously, so the viewer died within a second
-  // (2026-08-13 operator report; reproduced with one synthetic input event).
+  // landed on that listener → onClose().
   const onCloseRef = useRef(onClose)
   useEffect(() => { onCloseRef.current = onClose }, [onClose])
-  const [imgDim, setImgDim] = useState<{ w: number; h: number } | null>(null)
-  const imgRef = useRef<HTMLImageElement | null>(null)
+  const [size, setSize] = useState<{ idx: number; size: Size } | null>(null)
+  const [atFit, setAtFit] = useState(true)
   const outerRef = useRef<HTMLDivElement | null>(null)
+  const viewRef = useRef<HTMLDivElement | null>(null)
   const portalRoot = usePortalRoot()
-  const closeRef = useRef<HTMLButtonElement | null>(null)
   useReturnFocus(true)
-  // The keyboard starts inside the viewer, and Tab stays there.
-  useEffect(() => { closeRef.current?.focus({ preventScroll: true }) }, [])
-  const containRef = useRef<HTMLDivElement | null>(null)
+  // The keyboard starts on the picture (its zoom keys) and moves to each
+  // picture shown after it, unless the person put it on a button here; Tab
+  // stays inside. A passive effect: the opener, where the focus goes back
+  // on close, is recorded first. The ring shows only while keys are in use,
+  // never around the whole screen after a click or a swipe.
+  const byKeys = useRef<boolean | null>(null)
+  const setView = useCallback((el: HTMLDivElement | null) => { viewRef.current = el }, [])
+  useEffect(() => {
+    const el = viewRef.current
+    if (!el) return
+    const active = document.activeElement
+    if (byKeys.current == null) byKeys.current = ringShown(active)
+    else if (active && active !== document.body && outerRef.current?.contains(active)) return
+    el.focus({ preventScroll: true, focusVisible: byKeys.current })
+  }, [idx])
+  useEffect(() => {
+    const key = () => { byKeys.current = true }
+    const pointer = () => { byKeys.current = false }
+    window.addEventListener('keydown', key, true)
+    window.addEventListener('pointerdown', pointer, true)
+    return () => {
+      window.removeEventListener('keydown', key, true)
+      window.removeEventListener('pointerdown', pointer, true)
+    }
+  }, [])
 
-  // Zoom/pan state. The transform is `translate(x,y) scale(z)` around the
-  // image center (which coincides with the container center at rest), so x/y
-  // are plain screen pixels. Gesture handlers read `viewRef` (never stale);
-  // `smooth` animates programmatic jumps (double-tap) but not live gestures.
-  const [view, setView] = useState<View>({ z: 1, x: 0, y: 0 })
-  const viewRef = useRef(view)
-  useLayoutEffect(() => { viewRef.current = view })
-  const [smooth, setSmooth] = useState(false)
-  const [dragging, setDragging] = useState(false)
-  const pointersRef = useRef(new Map<number, { x: number; y: number }>())
-  const pinchRef = useRef<{ d: number; z: number; x: number; y: number; mx: number; my: number } | null>(null)
-  const panRef = useRef<{ px: number; py: number; x: number; y: number } | null>(null)
-  const tapRef = useRef({ t: 0, x: 0, y: 0 })
-
-  /** Show another image: the gesture state and the zoom start over with it. */
   const showIndex = useCallback((i: number) => {
-    setImgDim(null)
-    pointersRef.current.clear()
-    pinchRef.current = null
-    panRef.current = null
-    setDragging(false)
-    setSmooth(false)
-    setView({ z: 1, x: 0, y: 0 })
+    setAtFit(true)
     setIdx(i)
   }, [])
   const goPrev = useCallback(() => showIndex((idx - 1 + total) % total), [idx, total, showIndex])
   const goNext = useCallback(() => showIndex((idx + 1) % total), [idx, total, showIndex])
-
-  /** Pointer position relative to the container CENTER (the transform origin). */
-  const focal = useCallback((clientX: number, clientY: number) => {
-    const rect = containRef.current?.getBoundingClientRect()
-    if (!rect) return { x: 0, y: 0 }
-    return { x: clientX - rect.left - rect.width / 2, y: clientY - rect.top - rect.height / 2 }
-  }, [])
-
-  /** Clamp zoom to bounds and pan so the image can't be pushed off-screen. */
-  const applyView = useCallback((next: View, animate: boolean) => {
-    const z = Math.min(ZOOM_MAX, Math.max(1, next.z))
-    let x = 0
-    let y = 0
-    if (z > 1) {
-      const img = imgRef.current
-      const cont = containRef.current
-      const maxX = img && cont ? Math.max(0, (img.offsetWidth * z - cont.clientWidth) / 2 + 24) : 0
-      const maxY = img && cont ? Math.max(0, (img.offsetHeight * z - cont.clientHeight) / 2 + 24) : 0
-      x = Math.min(maxX, Math.max(-maxX, next.x))
-      y = Math.min(maxY, Math.max(-maxY, next.y))
-    }
-    setSmooth(animate)
-    setView({ z, x, y })
-  }, [])
-
-  /** Double-tap / double-click: zoom in around the point, or reset. */
-  const toggleZoomAt = useCallback((clientX: number, clientY: number) => {
-    const v = viewRef.current
-    if (v.z > 1) {
-      applyView({ z: 1, x: 0, y: 0 }, true)
-    } else {
-      const f = focal(clientX, clientY)
-      applyView({ z: ZOOM_DOUBLE_TAP, x: f.x * (1 - ZOOM_DOUBLE_TAP), y: f.y * (1 - ZOOM_DOUBLE_TAP) }, true)
-    }
-  }, [applyView, focal])
-
-  const onPointerDown = useCallback((e: React.PointerEvent) => {
-    const cont = containRef.current
-    if (!cont) return
-    try { cont.setPointerCapture(e.pointerId) } catch { /* ignore */ }
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    if (pointersRef.current.size === 2) {
-      const [p1, p2] = [...pointersRef.current.values()]
-      const v = viewRef.current
-      panRef.current = null
-      pinchRef.current = {
-        d: Math.hypot(p1.x - p2.x, p1.y - p2.y) || 1,
-        z: v.z, x: v.x, y: v.y,
-        mx: (p1.x + p2.x) / 2, my: (p1.y + p2.y) / 2,
-      }
-      return
-    }
-    if (e.pointerType === 'touch') {
-      const now = Date.now()
-      const lt = tapRef.current
-      if (now - lt.t < 300 && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) < 40) {
-        tapRef.current = { t: 0, x: 0, y: 0 }
-        e.preventDefault() // suppress the synthesized dblclick — it would re-toggle
-        toggleZoomAt(e.clientX, e.clientY)
-        return
-      }
-      tapRef.current = { t: now, x: e.clientX, y: e.clientY }
-    }
-    if (viewRef.current.z > 1) {
-      panRef.current = { px: e.clientX, py: e.clientY, x: viewRef.current.x, y: viewRef.current.y }
-      setDragging(true)
-    }
-  }, [toggleZoomAt])
-
-  const onPointerMove = useCallback((e: React.PointerEvent) => {
-    if (!pointersRef.current.has(e.pointerId)) return
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    const pinch = pinchRef.current
-    if (pointersRef.current.size >= 2 && pinch) {
-      const [p1, p2] = [...pointersRef.current.values()]
-      const d = Math.hypot(p1.x - p2.x, p1.y - p2.y) || 1
-      const z = Math.min(ZOOM_MAX, Math.max(1, pinch.z * (d / pinch.d)))
-      // Keep the image point that started under the pinch midpoint pinned
-      // under the CURRENT midpoint (covers two-finger drag too).
-      const f0 = focal(pinch.mx, pinch.my)
-      const m = focal((p1.x + p2.x) / 2, (p1.y + p2.y) / 2)
-      applyView({
-        z,
-        x: m.x - ((f0.x - pinch.x) / pinch.z) * z,
-        y: m.y - ((f0.y - pinch.y) / pinch.z) * z,
-      }, false)
-      return
-    }
-    const pan = panRef.current
-    if (pan) {
-      applyView({ z: viewRef.current.z, x: pan.x + (e.clientX - pan.px), y: pan.y + (e.clientY - pan.py) }, false)
-    }
-  }, [applyView, focal])
-
-  const onPointerEnd = useCallback((e: React.PointerEvent) => {
-    pointersRef.current.delete(e.pointerId)
-    if (pointersRef.current.size < 2) pinchRef.current = null
-    if (pointersRef.current.size === 1 && viewRef.current.z > 1) {
-      const [p] = [...pointersRef.current.values()]
-      panRef.current = { px: p.x, py: p.y, x: viewRef.current.x, y: viewRef.current.y }
-    } else if (pointersRef.current.size === 0) {
-      panRef.current = null
-      setDragging(false)
-    }
-  }, [])
-
-  // Wheel zoom needs a NON-passive listener (React's delegated onWheel is
-  // passive, so preventDefault there is a no-op warning).
-  useEffect(() => {
-    const cont = containRef.current
-    if (!cont) return
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault()
-      const v = viewRef.current
-      const z = Math.min(ZOOM_MAX, Math.max(1, v.z * (e.deltaY < 0 ? 1.25 : 0.8)))
-      if (z === v.z) return
-      const f = focal(e.clientX, e.clientY)
-      applyView({ z, x: f.x - ((f.x - v.x) / v.z) * z, y: f.y - ((f.y - v.y) / v.z) * z }, false)
-    }
-    cont.addEventListener('wheel', onWheel, { passive: false })
-    return () => cont.removeEventListener('wheel', onWheel)
-  }, [applyView, focal])
 
   // Back closes the lightbox: the browser's (a history entry) and the
   // Android and iOS apps' (the window members their back script reads),
@@ -234,57 +123,48 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
     }
   }, [])
 
+  // The arrows change the picture at the fit from anywhere in the lightbox
+  // (it is modal); the viewer takes them first when it has the keyboard.
+  const atFitRef = useRef(atFit)
+  useLayoutEffect(() => { atFitRef.current = atFit })
   useEffect(() => {
+    if (total <= 1) return
     const onKey = (e: KeyboardEvent) => {
-      if (blockedByModal(e)) return
+      if (e.defaultPrevented || blockedByModal(e) || !atFitRef.current) return
       if (e.key === 'ArrowLeft') goPrev()
       else if (e.key === 'ArrowRight') goNext()
     }
-    if (total > 1) {
-      window.addEventListener('keydown', onKey)
-      return () => window.removeEventListener('keydown', onKey)
-    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [goPrev, goNext, total])
 
-  // Touch-swipe gesture inside the lightbox — mobile only (desktop has
-  // arrow keys + the ‹ › buttons). Swipe-LEFT goes to next, swipe-RIGHT
-  // goes to previous (matches the carousel scroll direction). Disabled
-  // while zoomed — a one-finger PAN would otherwise switch images.
+  // Touch-swipe gesture inside the lightbox, mobile only (desktop has the
+  // arrow keys and the ‹ › buttons). Swipe-LEFT goes to next, swipe-RIGHT
+  // to previous. Only at the fit: zoomed, one finger moves the picture.
   useSwipeGesture(outerRef, {
-    onSwipeLeft: total > 1 && view.z === 1 ? goNext : undefined,
-    onSwipeRight: total > 1 && view.z === 1 ? goPrev : undefined,
+    onSwipeLeft: total > 1 && atFit ? goNext : undefined,
+    onSwipeRight: total > 1 && atFit ? goPrev : undefined,
     mobileOnly: true,
   })
 
-  const onImgLoad = () => {
-    const el = imgRef.current
-    if (el) setImgDim({ w: el.naturalWidth, h: el.naturalHeight })
-  }
-
   if (!current) return null
+  const shownSize = size?.idx === idx ? size.size : null
 
   return createPortal(
-    // Three-row flex column with explicit slot sizing:
-    //   header (top): shrink-0 fixed height — reserves room for the close
-    //                 button + page counter without overlapping content
-    //   main  (mid): flex-1 min-h-0 — image scales to fit this slot
-    //   footer (bot): shrink-0 — caption + buttons always render in full
-    // `h-dvh` is the modern "dynamic viewport height" (excludes the area
-    // covered by OS gesture-bar / browser address-bar). On older browsers
-    // `inset-0` provides the fallback dimension. `safe-area-inset-bottom`
-    // adds the iOS home-indicator strip on top of our default footer pad.
+    // Three rows: the header (the close button and the counter), the
+    // picture (the viewer fills it), the footer (the caption and the
+    // buttons). `h-dvh` keeps clear of the phone's own bars; the safe area
+    // pads the footer.
     <div
       ref={outerRef}
-      className={`fixed inset-0 z-50 flex flex-col ${STAGE} overflow-hidden h-dvh`}
+      className={`fixed inset-0 z-50 flex flex-col ${STAGE_FRAME} overflow-hidden h-dvh`}
       onClick={onClose}
       onKeyDown={(e) => { if (outerRef.current) wrapTab(e, outerRef.current) }}
       style={{
         paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
       }}
     >
-      {/* Close button — pinned to the header row (z-10 so it sits above the image) */}
       <button
-        ref={closeRef}
         onClick={onClose}
         className={`absolute top-3 right-3 z-10 w-9 h-9 flex items-center justify-center rounded-full ${ON_STAGE} text-lg transition-colors`}
         title="Close"
@@ -293,13 +173,13 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
         &times;
       </button>
 
-      {/* Prev / next nav (only when gallery has >1 image) */}
       {total > 1 && (
         <>
           <button
             onClick={(e) => { e.stopPropagation(); goPrev() }}
             className={`absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-10 w-10 h-10 flex items-center justify-center rounded-full ${ON_STAGE} text-2xl transition-colors`}
             title="Previous (←)"
+            aria-label="Previous picture"
           >
             ‹
           </button>
@@ -307,6 +187,7 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
             onClick={(e) => { e.stopPropagation(); goNext() }}
             className={`absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-10 w-10 h-10 flex items-center justify-center rounded-full ${ON_STAGE} text-2xl transition-colors`}
             title="Next (→)"
+            aria-label="Next picture"
           >
             ›
           </button>
@@ -316,39 +197,22 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
         </>
       )}
 
-      {/* Header row — fixed 56px to clear the close button + counter pill */}
       <div className="shrink-0 h-14" />
 
-      {/* Main image row — fills middle; image constrained by max-h-full.
-          Owns the zoom gestures: pinch (touch), wheel (desktop), double-tap /
-          double-click toggle, one-finger / mouse drag pan while zoomed.
-          touch-none hands the browser's pinch/scroll defaults to us;
-          overflow-hidden clips the scaled image at the row edges. */}
-      <div
-        ref={containRef}
-        className="flex-1 min-h-0 flex items-center justify-center px-3 overflow-hidden touch-none"
-        style={{ cursor: view.z > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in' }}
-        onClick={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => toggleZoomAt(e.clientX, e.clientY)}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerEnd}
-        onPointerCancel={onPointerEnd}
-      >
-        <img
-          ref={imgRef}
-          src={imageSrc(current)}
-          alt={current.caption || 'Image'}
-          draggable={false}
-          className={`max-w-full max-h-full object-contain rounded-card shadow-elevation-4 select-none ${
-            smooth ? 'transition-transform duration-200' : ''
-          }`}
-          style={{ transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.z})` }}
-          onLoad={onImgLoad}
+      <div className="flex-1 min-h-0" onClick={(e) => e.stopPropagation()}>
+        <Viewer
+          key={idx}
+          item={{ name: current.caption || 'Image', kind: 'picture', src: imageSrc(current) }}
+          surface="stage"
+          label={current.caption || 'Image'}
+          onAtFit={setAtFit}
+          onPrev={total > 1 ? goPrev : undefined}
+          onNext={total > 1 ? goNext : undefined}
+          onPictureSize={(s) => setSize({ idx, size: s })}
+          viewRef={setView}
         />
       </div>
 
-      {/* Footer — shrink-0, always renders fully */}
       <div
         className={`shrink-0 flex flex-col items-center gap-0.5 text-center ${STAGE_TEXT} px-4 pt-3`}
         onClick={(e) => e.stopPropagation()}
@@ -359,10 +223,8 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
         {current.attribution && (
           <p className={`text-xs ${STAGE_TEXT_MUTED} line-clamp-1 max-w-2xl`}>{current.attribution}</p>
         )}
-        {imgDim && (
-          <p className={`text-3xs ${STAGE_TEXT_MUTED}`}>
-            {imgDim.w} × {imgDim.h}{view.z > 1 ? ` · ${Math.round(view.z * 100)}%` : ''}
-          </p>
+        {shownSize && (
+          <p className={`text-3xs ${STAGE_TEXT_MUTED}`}>{shownSize.w} × {shownSize.h}</p>
         )}
         <div className="mt-2 flex flex-wrap justify-center gap-2">
           <button
@@ -388,4 +250,3 @@ export default function ImageLightbox({ images, initialIndex = 0, onClose }: Pro
     portalRoot,
   )
 }
-

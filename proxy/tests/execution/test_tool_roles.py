@@ -1,7 +1,7 @@
 """The tool vocabulary (``core/events/tool_roles``): the tables agree with
 each other, the payload keys are the engines' real ones, the hook script's
 twin and the dashboard's mirror equal the authority, and the persisted
-snapshot name is a checklist tool. Core-seams phase 2."""
+snapshot name is a checklist tool."""
 
 from __future__ import annotations
 
@@ -128,3 +128,12 @@ def test_the_dashboards_mirror_equals_the_authority():
     assert f"'{tool_roles.TODO_SNAPSHOT}'" in text
     from core.events.stream_pump import DELEGATE_TOOL
     assert f"'{DELEGATE_TOOL}'" in text
+
+
+def test_a_globs_pattern_is_a_payload_of_its_own_and_a_searchs_never():
+    assert tool_roles.glob_pattern("Glob", {"pattern": "/users/bob/*", "path": "/workspace"}) == "/users/bob/*"
+    assert tool_roles.payload_value("Glob", {"pattern": "/users/bob/*"}) == ""
+    for name in ("Grep", "view_image", "Read", ""):
+        assert tool_roles.glob_pattern(name, {"pattern": "/users/bob/*"}) == "", name
+    assert tool_roles.glob_pattern("Glob", {"pattern": 3}) == ""
+    assert tool_roles.glob_pattern("Glob", "pattern") == ""

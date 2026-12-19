@@ -306,56 +306,56 @@ class TestSigninLabel:
             body["extra"]["via_relay"] = True
         (d / f"{label}.json").write_text(json.dumps(body))
 
-    def _pick(self, d, *, hint="", own="Dimitris M", identity="fb-2", email="Dimitris M",
+    def _pick(self, d, *, hint="", own="Theodora M", identity="fb-2", email="Theodora M",
               issued="app:cid", named=()):
         from services.oauth import oauth_account_store as store
         return store.account_label_for(d, hint=hint, identity_label=own, identity=identity, email=email,
                                        issued=issued, named_elsewhere=lambda label: label in named)
 
     def test_the_same_login_shares_one_file(self, tmp_path):
-        self._file(tmp_path, "Dimitris M", "fb-1")
-        assert self._pick(tmp_path, identity="fb-1", named=("Dimitris M",)) == "Dimitris M"
+        self._file(tmp_path, "Theodora M", "fb-1")
+        assert self._pick(tmp_path, identity="fb-1", named=("Theodora M",)) == "Theodora M"
 
     def test_another_login_with_the_same_name_gets_a_number(self, tmp_path):
-        self._file(tmp_path, "Dimitris M", "fb-1")
-        assert self._pick(tmp_path) == "Dimitris M 2"
-        self._file(tmp_path, "Dimitris M 2", "fb-2")
-        assert self._pick(tmp_path) == "Dimitris M 2"
-        assert self._pick(tmp_path, identity="fb-3") == "Dimitris M 3"
+        self._file(tmp_path, "Theodora M", "fb-1")
+        assert self._pick(tmp_path) == "Theodora M 2"
+        self._file(tmp_path, "Theodora M 2", "fb-2")
+        assert self._pick(tmp_path) == "Theodora M 2"
+        assert self._pick(tmp_path, identity="fb-3") == "Theodora M 3"
 
     def test_a_login_already_on_file_under_another_label_lands_there(self, tmp_path):
-        self._file(tmp_path, "Dimitris M", "fb-1")
+        self._file(tmp_path, "Theodora M", "fb-1")
         self._file(tmp_path, "Work", "fb-2")
         assert self._pick(tmp_path) == "Work"
 
     def test_a_reconnect_keeps_its_card_unless_another_mcp_shares_it(self, tmp_path):
-        self._file(tmp_path, "Dimitris M", "fb-1")
+        self._file(tmp_path, "Theodora M", "fb-1")
         # only this MCP names it: the card is rewritten, as before
-        assert self._pick(tmp_path, hint="Dimitris M") == "Dimitris M"
+        assert self._pick(tmp_path, hint="Theodora M") == "Theodora M"
         # a sibling MCP names it: the other login goes to its own label
-        assert self._pick(tmp_path, hint="Dimitris M", named=("Dimitris M",)) == "Dimitris M 2"
+        assert self._pick(tmp_path, hint="Theodora M", named=("Theodora M",)) == "Theodora M 2"
         # the same login reconnects the shared card
-        assert self._pick(tmp_path, hint="Dimitris M", identity="fb-1", named=("Dimitris M",)) == "Dimitris M"
+        assert self._pick(tmp_path, hint="Theodora M", identity="fb-1", named=("Theodora M",)) == "Theodora M"
 
     def test_a_reconnect_takes_its_cards_missing_file(self, tmp_path):
-        assert self._pick(tmp_path, hint="Dimitris M", named=("Dimitris M",)) == "Dimitris M"
-        assert self._pick(tmp_path) == "Dimitris M"
+        assert self._pick(tmp_path, hint="Theodora M", named=("Theodora M",)) == "Theodora M"
+        assert self._pick(tmp_path) == "Theodora M"
 
     def test_an_add_never_lands_on_a_siblings_dangling_row(self, tmp_path):
         """A sibling's row whose file is gone (a disconnect before 1.9.1 left
         it): the new login is numbered, and the row waits for its own card's
         Reconnect, which takes it back."""
-        assert self._pick(tmp_path, named=("Dimitris M",)) == "Dimitris M 2"
-        self._file(tmp_path, "Dimitris M 2", "fb-2")
-        assert self._pick(tmp_path, identity="fb-2", named=("Dimitris M",)) == "Dimitris M 2"
-        assert self._pick(tmp_path, hint="Dimitris M", identity="fb-1", named=("Dimitris M",)) == "Dimitris M"
+        assert self._pick(tmp_path, named=("Theodora M",)) == "Theodora M 2"
+        self._file(tmp_path, "Theodora M 2", "fb-2")
+        assert self._pick(tmp_path, identity="fb-2", named=("Theodora M",)) == "Theodora M 2"
+        assert self._pick(tmp_path, hint="Theodora M", identity="fb-1", named=("Theodora M",)) == "Theodora M"
 
     def test_a_file_issued_another_way_is_kept_from_a_sibling(self, tmp_path):
-        self._file(tmp_path, "Dimitris M", "fb-1", issued="relay")
+        self._file(tmp_path, "Theodora M", "fb-1", issued="relay")
         # app-scoped ids of two apps cannot be compared: only this MCP holds it, overwrite
-        assert self._pick(tmp_path, identity="fb-1") == "Dimitris M"
+        assert self._pick(tmp_path, identity="fb-1") == "Theodora M"
         # a sibling holds it: never overwritten
-        assert self._pick(tmp_path, identity="fb-1", named=("Dimitris M",)) == "Dimitris M 2"
+        assert self._pick(tmp_path, identity="fb-1", named=("Theodora M",)) == "Theodora M 2"
 
     def test_no_vendor_id_keeps_the_label_unless_a_sibling_holds_it(self, tmp_path):
         self._file(tmp_path, "postiz", "postiz")
@@ -380,7 +380,7 @@ class TestSigninLabel:
 
     def test_a_vendor_name_the_label_rule_refuses_is_cleaned(self):
         from services.oauth import oauth_account_store as store
-        assert store.clean_label("Dimitris M", provider_id="facebook", identity="1") == "Dimitris M"
+        assert store.clean_label("Theodora M", provider_id="facebook", identity="1") == "Theodora M"
         assert store.clean_label("O'Brien  Ann", provider_id="facebook", identity="1") == "O Brien Ann"
         assert store.clean_label("Δημήτρης", provider_id="facebook", identity="10023456789") == "facebook 23456789"
         assert store.clean_label("x" * 200, provider_id="facebook", identity="1") == "x" * 128
@@ -402,14 +402,17 @@ def test_two_sign_ins_at_once_never_share_a_label(monkeypatch, tmp_path):
     logins of one name signing in together land on two labels."""
     import asyncio
     import json
+    from types import SimpleNamespace
 
     import config
     from auth.oauth_providers.base import UserInfo
+    from services.mcp import mcp_registry
     from services.oauth import oauth_account_store as store
     from storage import database as task_store
     monkeypatch.setattr(config, "SESSIONS_DIR", tmp_path)
     monkeypatch.setattr(task_store, "get_username_by_sub", lambda sub: "alice")
     monkeypatch.setattr(store, "other_mcps_naming", lambda *a: [])
+    monkeypatch.setattr(mcp_registry, "get_manifest", lambda name: SimpleNamespace(name=name))
 
     async def sign_in(login: str) -> str:
         async with store.signin_label(

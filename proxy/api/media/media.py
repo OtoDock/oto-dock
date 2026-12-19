@@ -32,6 +32,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.staticfiles import NotModifiedResponse
 
 import config
 from api.media.access import can_serve_token
@@ -41,9 +43,11 @@ from auth.providers import (
     require_agent_access,
     require_auth,
 )
+from core import agent_folder
 from services.infra import safe_fs
 from services.media import media_pipeline
 from services.media.media_pipeline import MediaUnserveable, locate_media_row
+from static_assets import is_not_modified
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.pg import run_db
@@ -69,6 +73,11 @@ class FdFileResponse(FileResponse):
     response has been sent, on a client disconnect and on an exception alike
     (a ``BackgroundTask`` would be skipped on disconnect). A caller that
     holds a file object hands over ``os.dup(f.fileno())``.
+
+    A reader whose own copy still is the file (its ``If-None-Match`` names
+    the validator this answer would carry, no range asked) gets a 304
+    instead of the bytes: the route's access check ran before this answer
+    was made.
     """
 
     def __init__(self, fd: int, stat_result: os.stat_result, **kwargs) -> None:
@@ -83,9 +92,18 @@ class FdFileResponse(FileResponse):
             scope = {**scope, "extensions": {k: v for k, v in extensions.items()
                                              if k != "http.response.pathsend"}}
         try:
-            await super().__call__(scope, receive, send)
+            if self._still_current(scope):
+                await NotModifiedResponse(self.headers)(scope, receive, send)
+            else:
+                await super().__call__(scope, receive, send)
         finally:
             self.close()
+
+    def _still_current(self, scope) -> bool:
+        if scope["type"] != "http" or scope["method"] not in ("GET", "HEAD") or self.status_code != 200:
+            return False
+        asked = Headers(scope=scope)
+        return "if-none-match" in asked and "range" not in asked and is_not_modified(self.headers, asked)
 
     def close(self) -> None:
         fd, self._fd = self._fd, -1
@@ -144,8 +162,8 @@ async def _repull_satellite_media(token: str, info: dict) -> tuple[Path, str] | 
 async def _open_or_repull(token: str, info: dict) -> tuple[int, os.stat_result, str, dict]:
     """The checked descriptor for a row, re-pulling satellite-host media that
     aged out of its cache. Every refusal is the client's 404, the 503 only
-    for a machine with no connection: a holder learns nothing about what a
-    path points at."""
+    for a machine with no connection and the 409 for an agent whose folder
+    is a link: a holder learns nothing about what a path points at."""
     try:
         fd, st, rel = await asyncio.to_thread(open_media_row, info)
         return fd, st, rel, info
@@ -158,6 +176,10 @@ async def _open_or_repull(token: str, info: dict) -> tuple[int, os.stat_result, 
     except (safe_fs.SafeFsError, OSError) as exc:
         logger.warning("media token %s (%s) refused: %s", token[:8],
                        info.get("media_kind") or "?", type(exc).__name__)
+        agent = (info.get("agent") or "").strip()
+        if config.is_safe_agent_name(agent) and agent_folder.is_link(agent):
+            # The install's layout, never where a path points.
+            raise HTTPException(status_code=409, detail=agent_folder.LINKED_FOLDER) from exc
         raise HTTPException(status_code=404, detail="media not found or expired") from exc
     # Satellite-host (Desktop/Downloads) media isn't retained on the
     # platform: re-pull it from the laptop on demand if it's connected.

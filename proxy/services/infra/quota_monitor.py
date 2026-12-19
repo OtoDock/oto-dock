@@ -190,12 +190,12 @@ def _message(scope: "storage_quota.QuotaScope", metric: str, threshold: int,
         amount = f"{used:,} of {limit:,} files"
         noun = "file-count"
     if threshold >= 100:
-        title = f"Storage full — {scope.agent_slug}"
-        body = (f"The {where} {noun} quota is full ({amount}). "
-                f"New writes will fail until space is freed.")
+        title = f"Storage full: {scope.agent_slug}"
+        body = (f"The {where} {noun} quota is full, at {amount}. "
+                "New writes fail until space is freed.")
     else:
-        title = f"Storage {threshold}% full — {scope.agent_slug}"
-        body = f"The {where} is at {threshold}% of its {noun} quota ({amount})."
+        title = f"Storage {threshold}% full: {scope.agent_slug}"
+        body = f"The {where} is at {threshold}% of its {noun} quota, {amount}."
     return title, body
 
 

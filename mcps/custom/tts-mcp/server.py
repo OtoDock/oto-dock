@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import uuid
 from pathlib import Path
 
 import httpx
@@ -30,6 +29,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+import _path_guard
+from _refusal import refused
 from _tool_args import ToolArgs
 
 logging.basicConfig(level=logging.INFO)
@@ -42,9 +43,6 @@ AUDIO_SAVE_DIR = os.environ.get("AUDIO_SAVE_DIR", "")
 # Per-instance TTS provider binding (the instance's tts_provider_select field).
 INSTANCE_PROVIDER_ID = os.environ.get("TTS_PROVIDER_ID", "").strip()
 
-# Default subdirectory under workspace for generated audio — same convention
-# as image-gen / music-gen, so all AI-generated assets land in one place.
-DEFAULT_SUBDIR = "generated-assets"
 
 # Generation is synthesis-time bound (a 5k-char narration takes a while).
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=60.0, pool=10.0)
@@ -91,61 +89,16 @@ async def _proxy_request(method: str, path: str, **kwargs) -> httpx.Response:
         )
 
 
-def _proxy_error(resp: httpx.Response) -> str:
-    try:
-        detail = resp.json().get("detail", "")
-    except (ValueError, AttributeError):
-        detail = resp.text[:300]
-    return f"speech service returned {resp.status_code}: {detail}"
-
-
-# Path contract: ``save_path`` is declared in the manifest's ``tool_arg_paths``,
-# so the platform's stdio interceptor has already gated and rewritten it to a
-# real absolute path when it's given. The anchoring below (same rules as
-# music-gen/image-gen) is the fallback shaping for defaults/relative forms.
-
 def _get_save_path(save_path: str | None) -> str:
-    """Save location, always anchored under AUDIO_SAVE_DIR (workspace):
-    default → ``generated-assets/voiceover_<uuid>.wav``; relative joins under
-    the workspace (bare filenames drop into ``generated-assets/``); absolute
-    outside the workspace re-anchors to ``generated-assets/<basename>``."""
-    if not AUDIO_SAVE_DIR:
-        raise TtsError(
-            "AUDIO_SAVE_DIR is not set. The tts-mcp manifest must declare "
-            "`path_env: {\"AUDIO_SAVE_DIR\": {\"role\": \"workspace\"}}`."
-        )
-    workspace = AUDIO_SAVE_DIR.rstrip("/")
-    default_dir = os.path.join(workspace, DEFAULT_SUBDIR)
-
-    if not save_path:
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, f"voiceover_{uuid.uuid4().hex[:8]}.wav")
-
-    if not save_path.endswith(".wav"):
-        save_path += ".wav"
-
-    if os.path.isabs(save_path):
-        normalized = os.path.normpath(save_path)
-        if normalized == workspace or normalized.startswith(workspace + os.sep):
-            os.makedirs(os.path.dirname(normalized) or workspace, exist_ok=True)
-            return normalized
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, os.path.basename(normalized))
-
-    normalized = os.path.normpath(save_path)
-    if normalized.startswith(".." + os.sep) or normalized == "..":
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(
-            default_dir, os.path.basename(normalized) or f"voiceover_{uuid.uuid4().hex[:8]}.wav",
-        )
-
-    if os.sep not in normalized and "/" not in save_path:
-        os.makedirs(default_dir, exist_ok=True)
-        return os.path.join(default_dir, normalized)
-
-    full = os.path.join(workspace, normalized)
-    os.makedirs(os.path.dirname(full) or workspace, exist_ok=True)
-    return full
+    """Where a voice-over is saved, under AUDIO_SAVE_DIR (``_path_guard``),
+    always a ``.wav``. The guard places the path first, so a folder gets a
+    made-up name in it, and a file name then gets ``.wav`` when it has none."""
+    try:
+        path = _path_guard.save_path(AUDIO_SAVE_DIR, save_path, ext="wav", prefix="voiceover",
+                                     root_name="AUDIO_SAVE_DIR")
+    except RuntimeError as exc:
+        raise TtsError(str(exc)) from None
+    return path if path.endswith(".wav") else path + ".wav"
 
 
 async def _push_audio_player(file_path: str, title: str, caption: str = "") -> bool:
@@ -362,7 +315,7 @@ async def _handle_list_voices(args: dict) -> list[TextContent]:
         params["provider_id"] = pid
     resp = await _proxy_request("GET", "/v1/audio/tts/voices", params=params)
     if resp.status_code != 200:
-        return _err(_proxy_error(resp))
+        return _err(refused("The voices could not be listed.", resp))
     body = resp.json()
     voices = body.get("voices") or []
     # A language the admin left blank speaks the engine's shipped voice: not listed.
@@ -389,7 +342,7 @@ async def _handle_search(args: dict) -> list[TextContent]:
         params["provider_id"] = pid
     resp = await _proxy_request("GET", "/v1/audio/tts/voices/search", params=params)
     if resp.status_code != 200:
-        return _err(_proxy_error(resp))
+        return _err(refused("The voice library could not be searched.", resp))
     voices = resp.json().get("voices") or []
     if not voices:
         return _text("No library voices matched — loosen the filters or try different search terms.")
@@ -424,7 +377,7 @@ async def _handle_add_voice(args: dict) -> list[TextContent]:
                     "ElevenLabs' limited voice slots for good: ask a platform admin to run "
                     "this. Cartesia voices need no adding: pass the voice_id to generate_speech")
     if resp.status_code != 200:
-        return _err(_proxy_error(resp))
+        return _err(refused("The voice was not added.", resp))
     added = resp.json().get("voice_id", vid)
     return _text(f"Voice added to the workspace. Use it with `generate_speech(voice_id=\"{added}\")`.")
 
@@ -448,9 +401,12 @@ async def _handle_generate(args: dict) -> list[TextContent]:
     if args.get("sample_rate") is not None:
         payload["sample_rate"] = int(args["sample_rate"])
 
+    unsaved = _path_guard.save_refusal(AUDIO_SAVE_DIR)
+    if unsaved:
+        return [TextContent(type="text", text=unsaved)]
     resp = await _proxy_request("POST", "/v1/audio/tts/generate", json=payload)
     if resp.status_code != 200:
-        return _err(_proxy_error(resp))
+        return _err(refused("No speech was generated.", resp))
     if not resp.content:
         return _err("speech service returned no audio")
 

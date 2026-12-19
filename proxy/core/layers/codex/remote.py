@@ -23,16 +23,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
 
-from core.background import spawn
+import config as app_config
+from core.background import CANCEL, FINISH, spawn
 from core.events import turn_ending, turn_life
 from core.events.common_events import DONE, ERROR, METADATA, CommonEvent
 from core.execution_layer import (
+    SOUND_ACCOUNT,
+    SOUND_ENDPOINT,
+    SOUND_MODEL,
     AgentConfig,
     RemoteEngineAdapter,
     RemoteStartContext,
@@ -45,6 +50,7 @@ from core.layers.cli.remote import (
     _memory_events,
     _satellite_error_events,
 )
+from core.layers.codex.env import LOCAL_SIGN_OUT
 from core.layers.codex.events import _TOOL_ITEM_TYPES, CodexEvent
 from core.layers.codex.helpers import (
     LOCAL_ENDPOINT_KEY_ENV,
@@ -94,6 +100,40 @@ CONTROL_REQUEST_FRAME = "control_request"   # set_model / set_permission_mode �
 STEER_FRAME = "codex_steer"                 # turn/steer into the running turn
 COMPACT_FRAME = "codex_compact"             # thread/compact/start
 BG_TERMINALS_FRAME = "codex_bg_terminals"   # thread/backgroundTerminals/list
+# The ``send_message`` field naming the recordings the session hears, by the
+# platform's paths: the program builds Codex's ``localAudio`` items from it,
+# each only for a regular file inside the session's workspace
+# (``users/<u>/workspace``, or ``workspace`` for a session that runs as the
+# agent; never the engine's own folder there), and writes the agent's "You
+# hear" line for each item it keeps; an older program ignores it.
+SOUNDS_FRAME_KEY = "sounds"
+
+# What Codex takes in as sound: its own list of extensions (a WebM that holds
+# a picture stream is a video), within OpenAI's limits for one recording, 50
+# MiB inline once in base64 and 20 minutes.
+SOUND_EXTENSIONS = (".wav", ".mp3", ".m4a", ".ogg", ".webm")
+SOUND_MAX_BYTES = 37 * 1024 * 1024
+SOUND_MAX_SECONDS = 20 * 60
+# The chat's notice when only those limits keep a recording a file. They say
+# what the platform sent: an agent on a model that listens may still hear the
+# file through its own tools.
+SOUND_TOO_LONG = (
+    "A recording longer than 20 minutes goes to the agent as a file, not as sound. "
+    "It may still listen to it with its own tools.")
+SOUND_TOO_LARGE = (
+    "A recording larger than 37 MB goes to the agent as a file, not as sound. "
+    "It may still listen to it with its own tools.")
+SOUND_FORMAT = (
+    "Only .wav, .mp3, .m4a, .webm and .ogg recordings go to the agent as sound. "
+    "This one went as a file, which it may still open.")
+# A recording of a format the model takes whose length the probe did not
+# read: no ffprobe on the proxy, a file it cannot read, or no sound in it.
+SOUND_NO_LENGTH = (
+    "OtoDock cannot read how long this recording is, so it went as a file. "
+    "Save it as MP3 or M4A and attach it again.")
+# The sign-in whose account hears a recording: a ChatGPT one (an API key is
+# not measured yet).
+_LISTENING_SIGN_IN = "oauth"
 
 # The local-endpoint variables the pool hands a Codex session: they never ride
 # the satellite env in this form (the provider travels as a payload field, the
@@ -124,18 +164,29 @@ class CodexRemoteState:
     # The live turn's open tool items: its life while the stream is silent
     # (core/events/turn_life), read by the turn loop and by ``steer``.
     open_items: set = field(default_factory=set)
+    # The session runs on a local endpoint (the start's account), which
+    # takes no recording. The sign-in check (``_signed_in_to_listen``) is the
+    # one that decides, since such an account is no ChatGPT sign-in: the flag
+    # only saves its database read. A session taken back after a restart
+    # learns it from that read, and until then one message with a recording
+    # on such a session waits for the next reply (``hears_recording``).
+    local_endpoint: bool = False
+    # Whether the session's account is a ChatGPT sign-in, as the last send
+    # with a recording read it; None before any.
+    chatgpt_sign_in: bool | None = None
 
 
 async def _reseed_after_revive(session_id: str) -> None:
     """The chat of a session whose revive opened a new Codex thread: its next
     turn restores the history (``history_seed.mark_resume_refused``), and the
     new thread holds none of the start's data (``start_context.reset``; a
-    satellite without the start hook has no ``startup`` source to send it)."""
+    satellite without the start hook has no ``startup`` source to send it).
+    The revive opens it for the send under way, whose recordings it holds."""
     from core.session import start_context
     from core.session.history_seed import mark_resume_refused
     from storage import database as task_store
     from storage.pg import run_db
-    start_context.reset(session_id)
+    start_context.reset(session_id, keep_sent=True)
     chat = await run_db(task_store.get_chat_by_session, session_id)
     if chat:
         await run_db(mark_resume_refused, chat.get("id") or "")
@@ -150,6 +201,76 @@ def _silence_ends(info: RemoteSessionInfo, open_items: set) -> bool:
     )
 
 
+def _count_child_call(session_id: str, thread_id: str, item) -> None:
+    """A sub-agent's completed call is counted as its parent's would be
+    (``fees_between_turns.count_answer``): its thread's items reach no
+    translator. Keyed by the session, the thread and the call's id, so a
+    call is counted once whoever reads it again; its id in the pump is the
+    thread's, so a parent's call of the same id stays its own."""
+    if not isinstance(item, dict) or item.get("type") != "mcpToolCall" or not item.get("id"):
+        return
+    from core.events import fees_between_turns
+    from core.layers.codex.translator import mcp_tool_answer
+    item_id = str(item["id"])
+    answer = mcp_tool_answer(item, f"{thread_id}:{item_id}")
+    answer["call_key"] = f"{session_id}:{thread_id}:{item_id}"
+    try:
+        fees_between_turns.count_answer(session_id, answer)
+    except Exception:
+        logger.exception("session %s: a sub-agent's paid call was not counted", session_id[:8])
+
+
+def _sound_verdict(entry: dict) -> str | None:
+    """What becomes of one of a message's own files on a session that
+    listens: "" it goes as sound, the notice's sentence when only its limits
+    keep it a file, None when it is no recording (a folder, a video, any
+    other file). The facts are the file's own, read when it was attached
+    (``sound``); a file without them never goes as sound."""
+    marks = entry.get("sound")
+    if entry.get("folder") or not isinstance(marks, dict) or not entry.get("path"):
+        return None
+    ext = PurePosixPath(str(entry["path"])).suffix.lower()
+    if ext not in SOUND_EXTENSIONS:
+        return SOUND_FORMAT
+    if ext == ".webm" and marks.get("video"):
+        return None
+    size = marks.get("bytes")
+    if type(size) is not int or size < 0 or size > SOUND_MAX_BYTES:
+        return SOUND_TOO_LARGE
+    seconds = marks.get("seconds")
+    if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+            or not math.isfinite(seconds) or seconds <= 0):
+        return SOUND_NO_LENGTH
+    if seconds > SOUND_MAX_SECONDS:
+        return SOUND_TOO_LONG
+    return ""
+
+
+def _send_verdicts(files: list[dict]) -> list[tuple[dict, str | None]]:
+    """``_sound_verdict`` of each of a send's files, each path once, in the
+    send's order, on the send's whole: Codex sends a request's recordings as
+    one, so the ones that pass alone go as sound while their running sum
+    keeps one recording's limits, and from the one whose sum passes a limit
+    on each gets that limit's notice. A file named twice (by one message,
+    or by two of a drained batch) is one item."""
+    once: dict[str, dict] = {}
+    for entry in files:
+        once.setdefault(str(entry.get("path") or ""), entry)
+    verdicts: list[tuple[dict, str | None]] = []
+    total_bytes, total_seconds = 0, 0.0
+    for entry in once.values():
+        verdict = _sound_verdict(entry)
+        if verdict == "":
+            total_bytes += entry["sound"]["bytes"]
+            total_seconds += entry["sound"]["seconds"]
+            if total_bytes > SOUND_MAX_BYTES:
+                verdict = SOUND_TOO_LARGE
+            elif total_seconds > SOUND_MAX_SECONDS:
+                verdict = SOUND_TOO_LONG
+        verdicts.append((entry, verdict))
+    return verdicts
+
+
 class CodexRemoteAdapter(RemoteEngineAdapter):
     private_env_keys = frozenset({
         CodexCLIExecutionLayer._AUTH_JSON_ENV,
@@ -157,6 +278,7 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         LOCAL_MODEL_ROWS_ENV,
     })
     owns_event_queue = True
+    names_its_model = True
 
     def __init__(self, layer) -> None:
         self.layer = layer
@@ -220,6 +342,9 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         # hook for what is then typed into it: its shell and editor escapes
         # are off on the machine as on the platform.
         env["LESSSECURE"] = "1"
+        # A sign-out typed in a terminal there ends that session's sign-in
+        # alone, as on the platform.
+        env.update(LOCAL_SIGN_OUT)
         local_model_provider: dict | None = None
         if local_endpoint:
             # Dialed by the SATELLITE host exactly as configured: no loopback
@@ -342,21 +467,23 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         # a terminal's own prompt is its gate.
         if payload.get(MCP_CONFIG_PAYLOAD_KEY) and not config.interactive:
             payload[MCP_CONFIG_PAYLOAD_KEY] = with_tool_approvals(payload[MCP_CONFIG_PAYLOAD_KEY])
-        # Enable request_user_input in DEFAULT collaboration mode for remote
-        # HEADLESS dashboard chats (plan mode gets it natively). The shipped
-        # headless remote config carries only [mcp_servers.*] sections, so a
-        # standalone [features] block is safe there. NEVER for INTERACTIVE:
-        # the satellite's TUI preamble (_build_codex_config_toml) already
-        # emits [features] — with this flag in it — and a second [features]
-        # table is a DUPLICATE KEY the strict TUI hard-exits on (the
-        # "interactive codex terminal is empty" bug; the tolerant app-server
-        # masked it on headless). OFF for autonomous runs (task/phone/
-        # meeting/trigger — nobody answers).
-        if (config.client_type == session_kind.DASHBOARD.name and not config.interactive
-                and payload.get(MCP_CONFIG_PAYLOAD_KEY)):
+        # One leading [features] block for a HEADLESS session, which every
+        # program since 0.5.118 merges into its own table
+        # (``codex_files.features_table``), alone when no tool section ships:
+        # the signed-in ChatGPT account's own apps off in every session, and
+        # request_user_input in DEFAULT collaboration mode for a dashboard
+        # chat (plan mode gets it natively; off for autonomous runs, nobody
+        # answers). NEVER for INTERACTIVE: the satellite's TUI preamble
+        # (_build_codex_config_toml) already emits [features] and a second
+        # [features] table is a DUPLICATE KEY the strict TUI hard-exits on;
+        # an older terminal strips a leading block, so its apps stay until
+        # its program carries the builder's keys.
+        if not config.interactive:
+            keys = ["apps = false"]
+            if config.client_type == session_kind.DASHBOARD.name:
+                keys.append("default_mode_request_user_input = true")
             payload[MCP_CONFIG_PAYLOAD_KEY] = (
-                "[features]\ndefault_mode_request_user_input = true\n\n"
-                + payload[MCP_CONFIG_PAYLOAD_KEY]
+                "[features]\n" + "\n".join(keys) + "\n\n" + (payload.get(MCP_CONFIG_PAYLOAD_KEY) or "")
             )
         return RemoteStartPlan(
             payload=payload, credential_file_delivered=delivered,
@@ -397,8 +524,12 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         active turn and each background sub-agent thread to its own buffer.
         Every
         satellite that can connect forwards bg-thread events past the main
-        turn (that landed in 0.5.18, far below ``MIN_SATELLITE_VERSION``)."""
+        turn (that landed in 0.5.18, far below ``MIN_SATELLITE_VERSION``).
+        Whether the start's account is a local endpoint is read from the
+        private variable ``start_payload`` took it from."""
         self._build_state(info, config.model)
+        state = cast("CodexRemoteState", info.engine_state)
+        state.local_endpoint = bool((config.extra_env or {}).get(_ENDPOINT_URL_ENV))
 
     def adopt_state(self, info: RemoteSessionInfo, cm) -> None:
         """An idle session the satellite kept across a proxy restart: the
@@ -408,7 +539,10 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         session's mode and model go to the satellite again: its sandbox
         follows the mode and the machine's file policy as they are now, not
         at spawn, and the model is the one the adoption chose. The MCP server
-        keys the satellite reported become manifest names, as a start's are."""
+        keys the satellite reported become manifest names, as a start's are.
+        Whether the start's account is a local endpoint is the pool
+        binding's, a database read this call may not make on the loop: the
+        first sign-in read sets it (``_signed_in_to_listen``)."""
         server_to_name = _server_to_manifest_name()
         info.used_mcps = {server_to_name.get(key, key) for key in info.used_mcps}
         self._build_state(info, info.model)
@@ -420,10 +554,24 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         if info.mode:
             spawn(self.control_request(
                 info, cm, "set_permission_mode", mode=info.mode),
-                  name="control_request", owner="remote")
+                  name="control_request", owner="remote", at_stop=FINISH)
         if info.model:
             spawn(self.control_request(
-                info, cm, "set_model", model=info.model), name="control_request", owner="remote")
+                info, cm, "set_model", model=info.model), name="control_request", owner="remote", at_stop=FINISH)
+
+    def restore_background(self, info: RemoteSessionInfo, jobs: list[dict]) -> None:
+        """The background terminals a platform's stop left running, back on
+        the translator's list as started and swept by their turn's end, as
+        they were at the stop: a late ``item/completed`` between turns
+        resolves them as completions nobody saw yet (their review), and the
+        session's drain matches them by their process id."""
+        state = cast("CodexRemoteState", info.engine_state)
+        for job in jobs:
+            if job.get("task_id") and job.get("process_id") is not None:
+                state.translator._bg_commands[job["task_id"]] = {
+                    "process_id": job["process_id"], "command": job.get("label") or "",
+                    "started": True, "swept": True,
+                }
 
     def _build_state(self, info: RemoteSessionInfo, model: str) -> None:
         state = CodexRemoteState(translator=CodexEventTranslator(
@@ -431,9 +579,9 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
             session_id=info.session_id, supervised_bg_commands=True,
         ))
         info.engine_state = state
-        state.router_task = asyncio.create_task(
+        state.router_task = spawn(
             self._route_notifications(info),
-            name=f"remote-codex-router-{info.session_id[:8]}",
+            name=f"router-{info.session_id[:8]}", owner="codex-router", at_stop=CANCEL,
         )
 
     async def close_state(self, info: RemoteSessionInfo) -> None:
@@ -458,8 +606,7 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         for sub_tid, task in sups:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            # A cancelled supervisor's own finally already resolved it; this is
-            # the idempotent backstop for one that never reached its finally.
+            # A cancelled supervisor resolves nothing: the close resolves each.
             self._resolve_bg_subagent(info, sub_tid)
         # Background terminals died with their satellite session (thread close
         # kills unified_exec PTYs, and a resumed thread knows nothing of old
@@ -489,6 +636,112 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         # fresh main-turn consumer for the router to feed.
         state = cast("CodexRemoteState", info.engine_state)
         state.default_consumer = asyncio.Queue()
+
+    def _listens(self, info: RemoteSessionInfo) -> bool:
+        """The session's named model listens, and the session reaches
+        OpenAI itself (no local endpoint)."""
+        return app_config.model_listens(info.model) and not self._on_local_endpoint(info)
+
+    async def _signed_in_to_listen(self, info: RemoteSessionInfo) -> bool:
+        """Whether the session's account is a ChatGPT sign-in: its pool
+        binding's row, read off the loop (it outlives a restart and follows
+        a change of account), kept on the state for the steer, and a local
+        endpoint's on it too (``adopt_state`` cannot read the account). A
+        read that fails answers no and leaves what the state holds as it
+        was: it learned nothing of the account."""
+        import psycopg
+
+        from core.engine_records import AUTH_LOCAL
+        from services.engines import subscription_pool
+        from storage.billing import subscription_store
+        from storage.pg import run_db
+
+        def _read() -> str:
+            sub_id = subscription_pool.get_session_subscription(info.session_id)
+            row = subscription_store.get_subscription(sub_id) if sub_id else None
+            return str((row or {}).get("auth_type") or "")
+
+        try:
+            auth_type = await run_db(_read)
+        except psycopg.Error:
+            logger.warning("session %s: its sign-in was not read; recordings go as files",
+                           info.session_id[:8], exc_info=True)
+            return False
+        ok = auth_type == _LISTENING_SIGN_IN
+        if isinstance(info.engine_state, CodexRemoteState):
+            info.engine_state.chatgpt_sign_in = ok
+            if auth_type == AUTH_LOCAL:
+                info.engine_state.local_endpoint = True
+        return ok
+
+    async def sound_refusal(self, info: RemoteSessionInfo) -> str:
+        """Whether this session may hand its model sound now, the one answer
+        the send of a person's recording (``turn_files``) and the listen hook
+        ask: "" when the session's current model listens, no local endpoint
+        serves it and its account, read at this call
+        (``_signed_in_to_listen``), is a ChatGPT sign-in; else why. The model
+        and the endpoint are known without a read: a session that fails
+        either reads nothing."""
+        if not app_config.model_listens(info.model):
+            return SOUND_MODEL
+        if self._on_local_endpoint(info):
+            return SOUND_ENDPOINT
+        if not await self._signed_in_to_listen(info):
+            # The read may have just learned a taken-back session's endpoint.
+            return SOUND_ENDPOINT if self._on_local_endpoint(info) else SOUND_ACCOUNT
+        return ""
+
+    @staticmethod
+    def _on_local_endpoint(info: RemoteSessionInfo) -> bool:
+        state = info.engine_state
+        return isinstance(state, CodexRemoteState) and state.local_endpoint
+
+    async def turn_files(self, info: RemoteSessionInfo, message: str, files: list[dict], *,
+                         late: bool) -> tuple[str, dict]:
+        """A recording of the person's own files goes as sound when the
+        session may send sound now (``sound_refusal``), the files are on the
+        machine and the recording keeps OpenAI's limits: the frame names
+        it (``sounds``) beside its path line, and the program, which keeps
+        its item only for a file it can read, tells the agent that it hears
+        it. The limits hold for the send's recordings together
+        (``_send_verdicts``). A recording only its limits keep a file gets
+        the chat's notice, once a sentence. Files still on their way have
+        their own notice; every other case is the path line alone. Each
+        send tells the conversation's count (``sound_count``) the length of
+        the recordings it names, none included: a compaction inside its
+        reply keeps exactly those."""
+        heard = await self._heard(info, files, late=late)
+        from core.session import sound_count
+        sound_count.add(info.session_id, sum(entry["sound"]["seconds"] for entry in heard))
+        if not heard:
+            return message, {}
+        return message, {SOUNDS_FRAME_KEY: [f"/{entry['path']}" for entry in heard]}
+
+    async def _heard(self, info: RemoteSessionInfo, files: list[dict], *, late: bool) -> list[dict]:
+        """The send's recordings that go as sound, after the chat's notices
+        for those only their limits keep a file (``turn_files``)."""
+        verdicts = _send_verdicts(files)
+        if late or all(v is None for _e, v in verdicts):
+            return []
+        if await self.sound_refusal(info):
+            return []
+        from core.remote import upload_inflight
+        from ws import wire_events as wire
+        for sentence in dict.fromkeys(v for _e, v in verdicts if v):
+            await upload_inflight.tell_chat(info.session_id, wire.SUBTYPE_SOUND_AS_FILE, sentence)
+        return [entry for entry, v in verdicts if v == ""]
+
+    def hears_recording(self, info: RemoteSessionInfo, files: list[dict]) -> bool:
+        """A recording or its notice waits for the send's decision when the
+        session listens and its sign-in, as last read, is not known to be
+        another than ChatGPT's. It keeps that last read rather than ask
+        ``sound_refusal``: it runs on the loop for a steer, where no
+        database read may run, and decides only that a message waits; the
+        send that follows asks the one verdict."""
+        state = info.engine_state
+        known_other = isinstance(state, CodexRemoteState) and state.chatgpt_sign_in is False
+        return (any(_sound_verdict(entry) is not None for entry in files)
+                and self._listens(info) and not known_other)
 
     async def stream_turn(self, info: RemoteSessionInfo, cm) -> AsyncIterator[CommonEvent]:
         """Stream one Codex turn to the pump using the shared translator: the
@@ -536,6 +789,10 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         open_items.clear()
         completed = False
         await state.translator.read_turn_rates()
+
+        def _ending(events) -> list[CommonEvent]:
+            """An ending this side writes: the reply's calls are priced first."""
+            return state.translator.unpriced_cost() + list(events)
         while True:
             try:
                 raw = await asyncio.wait_for(q.get(), timeout=_SILENCE_SLICE_S)
@@ -560,23 +817,26 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
                 ending = turn_ending.TurnEnding(
                     reason=turn_ending.SILENT, detail=f"no output for {int(silent_for)} s",
                 )
-                yield CommonEvent(type=ERROR, data={"message": ending.line(),
-                                                    "ending": ending.as_dict()})
-                yield CommonEvent(type=DONE)
+                for event in _ending([
+                        CommonEvent(type=ERROR, data={"message": ending.line(),
+                                                      "ending": ending.as_dict()}),
+                        CommonEvent(type=DONE)]):
+                    yield event
                 return
 
             if raw is None:
                 if info.proxy_killed:
-                    yield CommonEvent(type=DONE)
+                    for event in _ending([CommonEvent(type=DONE)]):
+                        yield event
                     return
                 info.cli_dead = True   # the next send re-warms the session
-                for event in _lost_events("the machine ended the session mid-turn"):
+                for event in _ending(_lost_events("the machine ended the session mid-turn")):
                     yield event
                 return
 
             rtype = raw.get("type", "")
             if rtype == "error":
-                for event in _satellite_error_events(raw):
+                for event in _ending(_satellite_error_events(raw)):
                     yield event
                 return
             if rtype == "_turn_ended":
@@ -594,26 +854,27 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
                 if raw.get("reason") == "memory" and not info.proxy_killed:
                     # The machine's memory guard ended the engine.
                     info.cli_dead = True
-                    for event in _memory_events():
+                    for event in _ending(_memory_events()):
                         yield event
                     return
                 if raw.get("reason") == "exited" and not info.proxy_killed:
                     # The machine says the daemon exited inside the turn.
                     info.cli_dead = True
-                    for event in _exited_events(raw):
+                    for event in _ending(_exited_events(raw)):
                         yield event
                     return
                 if raw.get("reason") == "interrupted":
                     # The daemon did not take the interrupt this side sent, so
                     # the machine dropped it and ended the turn: stopped, as
                     # asked. Its next turn re-warms on the same thread.
-                    yield CommonEvent(type=DONE)
+                    for event in _ending([CommonEvent(type=DONE)]):
+                        yield event
                     return
                 if not completed and not info.proxy_killed:
                     # The satellite closed the turn before turn/completed:
                     # its process went mid-turn.
                     info.cli_dead = True
-                    for event in _lost_events("the machine ended the turn before its result"):
+                    for event in _ending(_lost_events("the machine ended the turn before its result")):
                         yield event
                     return
                 await _plan_review()
@@ -864,7 +1125,7 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
                         # A revive whose thread would not open: the turn under
                         # way runs without the memory, the next one restores it.
                         spawn(_reseed_after_revive(info.session_id),
-                              name="codex-revive-reseed", owner="codex-remote")
+                              name="codex-revive-reseed", owner="codex-remote", at_stop=FINISH)
                     continue
                 # Other markers (_turn_ended / satellite error) → the active turn.
                 if state.default_consumer is not None:
@@ -873,6 +1134,8 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
             params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
             tid = params.get("threadId")
             if tid and info.resume_handle and tid != info.resume_handle:
+                if raw.get("method") == "item/completed":
+                    _count_child_call(info.session_id, tid, params.get("item"))
                 cq = state.thread_consumers.get(tid)
                 if cq is None:
                     cq = asyncio.Queue()
@@ -950,9 +1213,9 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
             state.thread_consumers.setdefault(aid, asyncio.Queue())
             reg.register_spawn(aid, aid, label=shorten_label(p.get("description", "")),
                                background=True)
-            state.bg_supervisors[aid] = asyncio.create_task(
+            state.bg_supervisors[aid] = spawn(
                 self._supervise_bg_subagent(info, aid),
-                name=f"remote-codex-bgsup-{info.session_id[:8]}-{aid[-6:]}",
+                name=f"bgsup-{info.session_id[:8]}-{aid[-6:]}", owner="codex-bg-supervisor", at_stop=CANCEL,
             )
         logger.info(
             "Remote session %s: %d background sub-agent(s) running past turn end "
@@ -969,6 +1232,7 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
         state = cast("CodexRemoteState", info.engine_state)
         reg = get_subagent_registry(info.session_id)
         q = state.thread_consumers.get(sub_tid)
+        cancelled = False
         try:
             while q is not None:
                 try:
@@ -986,8 +1250,15 @@ class CodexRemoteAdapter(RemoteEngineAdapter):
                     break
                 if method == "error" and not will_retry(raw.get("params") if isinstance(raw, dict) else None):
                     break
+        except asyncio.CancelledError:
+            # Whoever cancels it resolves the agent: the session's close does
+            # (``close_state``); a stop leaves the session open for its
+            # re-adoption, so its agent is not done and no waiter is told so.
+            cancelled = True
+            raise
         finally:
-            self._resolve_bg_subagent(info, sub_tid)
+            if not cancelled:
+                self._resolve_bg_subagent(info, sub_tid)
 
     def _resolve_bg_subagent(self, info: RemoteSessionInfo, sub_tid: str) -> None:
         """Mark a remote background sub-agent done + clear its badge via the shared

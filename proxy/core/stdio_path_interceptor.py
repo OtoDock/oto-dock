@@ -6,9 +6,11 @@ intercepts ``tools/call`` requests, and applies path translation before
 forwarding the (possibly rewritten) message to the real MCP's stdin:
 
   * **Path translation** — for tools declared in
-    ``OTO_TOOL_ARG_PATHS``, path args are resolved/translated via
-    ``/v1/hooks/resolve-tool-arg-paths`` (a denied path synthesizes a JSON-RPC
-    error).
+    ``OTO_TOOL_ARG_PATHS``, every text at a declared place is judged and
+    translated via ``/v1/hooks/resolve-tool-arg-paths``, whatever its shape
+    (a denied path synthesizes a JSON-RPC error). Three values name no file
+    and need no judge: none, the empty text, and a web address at a place
+    declared ``web_address``. Whatever else cannot be judged is refused.
 
 Stdout + stderr stream byte-for-byte from the MCP back to the agent; the
 interceptor never parses outbound traffic.
@@ -131,61 +133,108 @@ def _tokenize_jsonpath(path: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _walk(
-    obj: Any, tokens: list[tuple[str, str]],
-) -> list[tuple[Any, Any]]:
-    """Walk an object tree, returning ``(parent, key)`` pairs where
-    ``parent[key]`` is a matched value. The caller can read or write
-    ``parent[key]`` to rewrite the value in-place.
-    """
-    if not tokens:
-        return []
-    cur_kind, cur_name = tokens[0]
-    rest = tokens[1:]
-    out: list[tuple[Any, Any]] = []
-    if cur_kind == "field":
-        if not isinstance(obj, dict) or cur_name not in obj:
-            return []
-        if not rest:
-            out.append((obj, cur_name))
-        else:
-            out.extend(_walk(obj[cur_name], rest))
-    elif cur_kind == "wildcard":
-        if not isinstance(obj, list):
-            return []
-        for idx in range(len(obj)):
-            if not rest:
-                out.append((obj, idx))
+# ---------------------------------------------------------------------------
+# The declared values of a call
+# ---------------------------------------------------------------------------
+
+
+class _Refused(Exception):
+    """A call this process does not forward; the message is the sentence."""
+
+
+_UNREADABLE = "This call could not be read, so its paths could not be checked."
+_WEB_PREFIXES = ("http://", "https://")
+# What a web address holds after its scheme: a host, no white space, no
+# control character, no backslash, and no part between slashes that is one
+# dot or two, the host and the last part included.
+_WEB_REST_RE = re.compile(r"(?![/?#])(?!(?:.*/)?\.{1,2}(?:/|\Z))[^\s\\\x00-\x1f\x7f\ufeff]+")
+# How much of a refused value a refusal quotes.
+_QUOTED = 200
+
+
+def _web_address(value: str) -> str:
+    """``value`` as a web address, its scheme in lower case; "" when it is no
+    plain one. With no part of dots, such a text stays inside the tool's own
+    working folder even if a tool opens it as a file."""
+    scheme, _, rest = value.partition("://")
+    if not value.lower().startswith(_WEB_PREFIXES) or not _WEB_REST_RE.fullmatch(rest):
+        return ""
+    return f"{scheme.lower()}://{rest}"
+
+
+# One declared text of a call: ``parent[key]`` holds it, the declaration says
+# how to judge it, and the name is the argument's place as the agent wrote it
+# (``images[0].source``).
+_Place = tuple[Any, Any, dict, str]
+
+
+def _form(rest: list[tuple[list[tuple[str, str]], dict]], many: bool = False) -> str:
+    """The shape the declarations ``rest`` read at one place, in words an
+    agent can write the value by."""
+    fields = list(dict.fromkeys(tokens[0][1] for tokens, _ in rest if tokens and tokens[0][0] == "field"))
+    items = [(tokens[1:], decl) for tokens, decl in rest if tokens and tokens[0][0] == "wildcard"]
+    out = []
+    if any(not tokens for tokens, _ in rest):
+        out.append("paths in plain text" if many else "a path in plain text")
+    if items:
+        out.append(f"{'lists' if many else 'a list'} of {_form(items, many=True)}")
+    if fields:
+        names = " and ".join(f"'{name}'" for name in fields)
+        out.append(f"{'objects' if many else 'an object'} with {names}")
+    return " or ".join(out)
+
+
+def _collect(
+    parent: Any, key: Any, rest: list[tuple[list[tuple[str, str]], dict]],
+    name: str, out: list[_Place],
+) -> None:
+    """Add to ``out`` every text the declarations ``rest`` (each with the
+    tokens left of its path) name at ``parent[key]`` or below. A value of a
+    shape none of them covers is refused: no judge could answer for it, and a
+    tool may still read it as a path."""
+    value = parent[key]
+    if value is None or value == "":
+        return
+    here = [decl for tokens, decl in rest if not tokens]
+    fields = [(tokens, decl) for tokens, decl in rest if tokens and tokens[0][0] == "field"]
+    items = [(tokens[1:], decl) for tokens, decl in rest if tokens and tokens[0][0] == "wildcard"]
+    if here and isinstance(value, str):
+        for decl in here:
+            if decl.get("web_address") is True and value.strip().lower().startswith(_WEB_PREFIXES):
+                address = _web_address(value.strip())
+                if not address:
+                    raise _Refused(f"Write the web address in '{name}' with a host, and with no space, "
+                                   "no backslash and no part that is '.' or '..'.")
+                parent[key] = address
             else:
-                out.extend(_walk(obj[idx], rest))
+                out.append((parent, key, decl, name))
+    elif fields and isinstance(value, dict):
+        for child in dict.fromkeys(tokens[0][1] for tokens, _ in fields):
+            if child in value:
+                below = [(tokens[1:], decl) for tokens, decl in fields if tokens[0][1] == child]
+                _collect(value, child, below, f"{name}.{child}" if name else child, out)
+    elif items and isinstance(value, list):
+        for index in range(len(value)):
+            _collect(value, index, items, f"{name}[{index}]", out)
+    else:
+        raise _Refused(f"Write '{name or 'arguments'}' as {_form(rest)}.")
+
+
+def _declared_values(tool_args: Any, tool_decls: list[dict]) -> list[_Place]:
+    """Every text of a call the platform must judge. Raises ``_Refused`` for
+    a value no judge can answer for."""
+    rest: list[tuple[list[tuple[str, str]], dict]] = []
+    for decl in tool_decls:
+        try:
+            tokens = _tokenize_jsonpath(decl.get("json_path") or "")
+        except (TypeError, ValueError):
+            tokens = []
+        if not tokens:
+            raise _Refused("A path declaration of this tool could not be read.")
+        rest.append((tokens, decl))
+    out: list[_Place] = []
+    _collect({"": tool_args}, "", rest, "", out)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Path type detection (mirrors path_policy_v2.is_path_string)
-# ---------------------------------------------------------------------------
-
-
-_NON_PATH_PREFIXES = (
-    "http://", "https://", "ftp://", "ftps://", "file://",
-    "data:", "base64:", "blob:",
-)
-_TEMPLATE_MARKERS = ("${", "{{")
-
-
-def _looks_like_path(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    lo = value.lower()
-    for prefix in _NON_PATH_PREFIXES:
-        if lo.startswith(prefix):
-            return False
-    for marker in _TEMPLATE_MARKERS:
-        if marker in value:
-            return False
-    if len(value) > 500 and "/" not in value and "\\" not in value:
-        return False
-    return True
 
 
 _URLLIB = {"opener_owed": False}
@@ -394,29 +443,6 @@ def _per_tool_declarations(
     return [d for d in all_decls if d.get("tool") == tool_name]
 
 
-def _build_resolve_items(
-    tool_args: Any, tool_decls: list[dict],
-) -> list[tuple[Any, Any, dict]]:
-    """For each declaration, walk the args and collect (parent, key, decl)
-    triples where the value at parent[key] looks like a path.
-    """
-    out: list[tuple[Any, Any, dict]] = []
-    if not isinstance(tool_args, dict):
-        return out
-    for decl in tool_decls:
-        json_path = decl.get("json_path") or ""
-        try:
-            tokens = _tokenize_jsonpath(json_path)
-        except ValueError:
-            _log(f"skipping malformed json_path {json_path!r}")
-            continue
-        for parent, key in _walk(tool_args, tokens):
-            value = parent[key]
-            if _looks_like_path(value):
-                out.append((parent, key, decl))
-    return out
-
-
 def _synthesize_error_response(
     request_msg: dict, summary: str,
 ) -> bytes:
@@ -432,6 +458,10 @@ def _synthesize_error_response(
     return (json.dumps(err) + "\n").encode("utf-8")
 
 
+def _quoted(value: str) -> str:
+    return repr(value if len(value) <= _QUOTED else value[:_QUOTED] + "...")
+
+
 def _process_inbound_line(
     line: bytes,
     declarations: list[dict],
@@ -440,40 +470,51 @@ def _process_inbound_line(
     """Process one JSON-RPC line from the agent.
 
     Returns ``(to_mcp, to_cli_error)``:
-      * ``to_mcp`` — bytes to forward to the MCP's stdin (the rewritten
-        line, or the original line if no rewrite was needed).
+      * ``to_mcp`` — bytes to forward to the MCP's stdin (the line written
+        again, or the line as it came for a server without declarations).
       * ``to_cli_error`` — bytes to write to the agent's stdout when the
         request is rejected (synthesized JSON-RPC error). When empty,
         the call is forwarded normally.
+
+    For a server with declarations it fails closed: a line it cannot read,
+    and any error of its own, is answered and never forwarded.
     """
-    stripped = line.rstrip(b"\r\n")
-    if not stripped:
+    if not declarations or not line.strip():
         return line, b""
+    msg: Any = None
     try:
-        msg = json.loads(stripped)
-    except json.JSONDecodeError:
-        return line, b""
+        msg = json.loads(line)
+        return _judged_line(msg, declarations, session_id), b""
+    except _Refused as e:
+        summary = str(e)
+    except Exception as e:  # noqa: BLE001  # whatever could not be judged is refused, never forwarded
+        _log(f"inbound exception, refused: {e!r}")
+        summary = _UNREADABLE
+    _log(summary)
+    return b"", _synthesize_error_response(msg if isinstance(msg, dict) else {}, summary)
+
+
+def _judged_line(msg: Any, declarations: list[dict], session_id: str) -> bytes:
+    """The line the MCP gets for the parsed ``msg``: every line is written
+    again from what was read here, so the MCP reads nothing else in it.
+    Raises ``_Refused`` with the sentence for a call that is not forwarded."""
     if not isinstance(msg, dict):
-        return line, b""
-    if msg.get("method") != "tools/call":
-        return line, b""
+        raise _Refused(_UNREADABLE)
+    if msg.get("method") == "tools/call":
+        params = _dict(msg.get("params"))
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str):
+            raise _Refused(_UNREADABLE)
+        tool_decls = _per_tool_declarations(declarations, tool_name)
+        places = _declared_values(params.get("arguments"), tool_decls) if tool_decls else []
+        if places:
+            _judge(places, tool_name, session_id)
+    return (json.dumps(msg, allow_nan=False) + "\n").encode("utf-8")
 
-    params = msg.get("params") or {}
-    if not isinstance(params, dict):
-        return line, b""
-    tool_name = params.get("name") or ""
-    if not tool_name:
-        return line, b""
-    tool_args = params.get("arguments")
 
-    tool_decls = _per_tool_declarations(declarations, tool_name)
-    if not tool_decls:
-        return line, b""
-
-    triples = _build_resolve_items(tool_args, tool_decls)
-    if not triples:
-        return line, b""
-
+def _judge(places: list[_Place], tool_name: str, session_id: str) -> None:
+    """Put the platform's answer for each declared value in its place.
+    Raises ``_Refused`` when one is denied or has no answer."""
     body = {
         "session_id": session_id,
         "tool": tool_name,
@@ -482,41 +523,35 @@ def _process_inbound_line(
                 "value": parent[key],
                 "write": (decl.get("mode") == "write"),
                 "json_path": decl.get("json_path", ""),
+                **({"relative_anchor": decl["relative_anchor"]} if decl.get("relative_anchor") else {}),
             }
-            for parent, key, decl in triples
+            for parent, key, decl, _name in places
         ],
     }
     try:
         resp = _hook_post("/v1/hooks/resolve-tool-arg-paths", body)
     except HookError as e:
-        summary = f"path policy unavailable: {e}"
-        _log(summary)
-        return b"", _synthesize_error_response(msg, summary)
+        raise _Refused(f"path policy unavailable: {e}") from None
 
     resolutions = resp.get("items") or []
-    if len(resolutions) != len(triples):
-        summary = (
+    if len(resolutions) != len(places):
+        raise _Refused(
             f"path policy returned {len(resolutions)} items for "
-            f"{len(triples)} requested"
+            f"{len(places)} requested"
         )
-        _log(summary)
-        return b"", _synthesize_error_response(msg, summary)
 
     denials: list[str] = []
-    for (parent, key, _decl), resolution in zip(triples, resolutions, strict=True):
-        if not resolution.get("allowed", False):
-            denials.append(
-                f"{parent[key]!r}: {resolution.get('error', 'rejected')}"
-            )
+    for (parent, key, decl, name), resolution in zip(places, resolutions, strict=True):
+        access_path = resolution.get("access_path")
+        if resolution.get("allowed") is True and isinstance(access_path, str) and access_path:
+            parent[key] = access_path
         else:
-            parent[key] = resolution.get("access_path", parent[key])
+            why = str(resolution.get("error") or "rejected")
+            if decl.get("optional") is True:
+                why = f"{why.rstrip('.')}. Leave '{name}' out, or name a place in your workspace."
+            denials.append(f"'{name}' is {_quoted(parent[key])}: {why}")
     if denials:
-        summary = "Path policy rejected: " + "; ".join(denials)
-        _log(summary)
-        return b"", _synthesize_error_response(msg, summary)
-
-    rewritten = (json.dumps(msg) + "\n").encode("utf-8")
-    return rewritten, b""
+        raise _Refused("Path policy rejected: " + "; ".join(denials))
 
 
 # ---------------------------------------------------------------------------
@@ -537,13 +572,7 @@ def _pump_inbound(
         line = src.readline()
         if not line:
             break
-        try:
-            to_mcp, to_cli_err = _process_inbound_line(
-                line, declarations, session_id,
-            )
-        except Exception as e:  # noqa: BLE001  # the MCP pipe must keep flowing: a bad line passes through unchanged
-            _log(f"inbound exception, passing through: {e}")
-            to_mcp, to_cli_err = line, b""
+        to_mcp, to_cli_err = _process_inbound_line(line, declarations, session_id)
         if to_cli_err:
             try:
                 cli_stdout.write(to_cli_err)
@@ -1178,11 +1207,7 @@ class StandIn:
                 self.inflight.add(rid)
             else:
                 self.tracking = False  # called: the program stays for the session
-        try:
-            to_mcp, to_cli_err = _process_inbound_line(line, self.declarations, self.session_id)
-        except Exception as e:  # noqa: BLE001  # the pipe must keep flowing: a bad line passes through unchanged
-            _log(f"inbound exception, passing through: {e}")
-            to_mcp, to_cli_err = line, b""
+        to_mcp, to_cli_err = _process_inbound_line(line, self.declarations, self.session_id)
         if to_cli_err:
             with self.out_lock:
                 with contextlib.suppress(BrokenPipeError, OSError):
@@ -1324,7 +1349,7 @@ def _is_call(line: bytes) -> bool:
 def _parse(line: bytes) -> dict | None:
     try:
         msg = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return None
     return msg if isinstance(msg, dict) else None
 
@@ -1360,10 +1385,12 @@ def main() -> int:
     if raw_decls:
         try:
             parsed = json.loads(raw_decls)
-            if isinstance(parsed, list):
-                declarations = [d for d in parsed if isinstance(d, dict)]
-        except json.JSONDecodeError:
-            _log("ignoring malformed OTO_TOOL_ARG_PATHS")
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, list) or not all(isinstance(d, dict) for d in parsed):
+            sys.stderr.write("interceptor: the tool's path declarations could not be read\n")
+            return 2
+        declarations = parsed
 
     session_id = os.environ.get("OTO_SESSION_ID", "")
     if declarations and not session_id:

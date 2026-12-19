@@ -17,6 +17,9 @@ interface Props {
 export default function MachineUpdateBanner({ machineId }: Props) {
   const slice = useMachineUpdateSlice(machineId)
   const dismiss = useMachineUpdateStore((s) => s.dismiss)
+  // Update now for a person's own computer is in that user's Settings; for
+  // any other machine it is on the admin page.
+  const retryPlace = slice?.personal ? 'Settings, Remote Machines' : 'Admin, Remote Machines'
 
   // Auto-dismiss "updated" banners after 4s. Failures stay until manual
   // dismiss so the user actually sees the error.
@@ -84,7 +87,7 @@ export default function MachineUpdateBanner({ machineId }: Props) {
             {slice.error ? `: ${slice.error}` : ''}.
             {slice.rolledBackTo ? ` It rolled back to ${slice.rolledBackTo}.` : ''}
             {slice.autoUpdatePaused
-              ? ' Automatic updates are paused for this machine. Retry with Update now in Admin, Remote Machines.'
+              ? ` Automatic updates are paused for this machine. Retry with Update now in ${retryPlace}.`
               : ''}
           </span>
         </div>

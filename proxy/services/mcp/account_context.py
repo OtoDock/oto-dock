@@ -31,11 +31,15 @@ builders append it (``account_lines``) when ``choice_scope`` answers.
 ``reader_scope`` names the identity every other reader of a session's
 account resolves in (the prompt's account tokens, a builder block's bearer,
 the network a tool may reach), so they name the account the tools run on.
+
+A run a vendor's event started through a subscription (``run_subscription``)
+uses, for the subscription's tool, the account the subscription was made on,
+or none (``subscription_pin``): at its fire, at every build and at a wake.
 """
 
 import dataclasses
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 from auth import roles
 from core.session.visibility import SCOPE_AGENT, SCOPE_USER
@@ -55,7 +59,15 @@ WHOSE_HEADING = "## Whose accounts this chat uses"
 #: A person below the team account's floor: every per-user tool is left out
 #: of their sessions with this sentence.
 TEAM_FLOOR = ("The agent's own accounts are for the {floor} role and above on this agent. "
-              "Ask a manager for that role.")
+              "Ask an admin for that role.")
+
+#: A run's tool left out because the account its event came from is gone.
+EVENT_ACCOUNT_GONE = "The account this event came from is no longer connected."
+#: A run's own switch of the tool its event's account holds.
+EVENT_ACCOUNT_KEPT = "This task uses the account the event came from. It cannot be switched here."
+
+#: The answers of ``subscription_pin``.
+GONE, NOT_APPLIED, PINNED = "gone", "not_applied", "pinned"
 
 # A label or an address as the prompt carries it (a label is the person's
 # own text, an address the vendor's).
@@ -153,6 +165,124 @@ def reader_scope(agent_name: str, user_sub: str | None) -> tuple[str, str]:
     return SCOPE_AGENT, ""
 
 
+@dataclasses.dataclass(frozen=True)
+class Pin:
+    """What the subscription a run stands on decides for its tools
+    (``subscription_pin``): ``GONE``, every tool of its provider
+    (``tools``) withheld; ``NOT_APPLIED``, nothing; ``PINNED``, its tool
+    (``tools``) on ``label``, the account it was made on."""
+    state: str
+    tools: tuple[str, ...] = ()
+    label: str = ""
+
+    @property
+    def fixed(self) -> tuple[str, ...]:
+        """The tools the run holds on no other account."""
+        return () if self.state == NOT_APPLIED else self.tools
+
+
+def run_subscription(*, payload: Mapping | None = None, source: str = "",
+                     trigger_type: str = "") -> tuple[str, str] | None:
+    """Which subscription a run stands on, ``(provider_id, subscription_id)``,
+    for a run a vendor's delivery started through one, else None. A build
+    reads its fire's ``payload``, which names one when the fire filled its
+    provider (``trigger_manager``, a vendor's event alone); a wake reads the
+    run row's ``source`` with what started the run (``trigger_type``,
+    ``webhook_dispatcher.subscription_of_source``). The fire writes both
+    from one event, so a build and a wake agree, and a key's call, a test
+    fire or a run started by hand names none in either."""
+    if payload is not None:
+        provider = str(payload.get("provider_id") or "")
+        subscription = str(payload.get("subscription_id") or "")
+        return (provider, subscription) if provider and subscription else None
+    from services.webhooks import webhook_dispatcher
+    return webhook_dispatcher.subscription_of_source(source, trigger_type)
+
+
+def subscription_pin(provider_id: str, subscription_id: str, identity: Identity, *, agent: str) -> Pin:
+    """The one judge of the subscription a run on ``agent`` stands on
+    (``run_subscription``), for the identity its tools resolve in
+    (``credential_identity``). ``GONE`` when its row is gone or its set
+    holds its label no more: every tool of ``provider_id`` (the row that
+    named the tool may be gone). ``NOT_APPLIED`` when its set is not the
+    run's (a person's own subscription on an agent whose runs use the
+    agent's accounts): the label is never read in the run's set. Else
+    ``PINNED``, its tool on its label. A subscription row lives while its
+    account is in its set (a removal drops its subscriptions first).
+    Synchronous store reads."""
+    from services.webhooks import subscription_manager
+    from storage.automation import webhook_subscription_store
+    from storage.identity import credential_store
+    row = webhook_subscription_store.get_subscription(subscription_id) or {}
+    tool, label = str(row.get("mcp_name") or ""), str(row.get("account_label") or "")
+    owner, home = str(row.get("owner") or ""), str(row.get("agent") or "")
+    if row.get("scope") == "service":
+        held = bool(home) and subscription_manager.service_account(tool, home, label) is not None
+        ours = identity.agents and home == agent
+    else:
+        held = bool(owner) and any(str(a["account_label"]) == label
+                                   for a in credential_store.list_user_accounts(owner, tool))
+        ours = not identity.agents and identity.sub == owner
+    if not (tool and label and held):
+        return Pin(GONE, _provider_tools(provider_id))
+    return Pin(PINNED, (tool,), label) if ours else Pin(NOT_APPLIED)
+
+
+def _provider_tools(provider_id: str) -> tuple[str, ...]:
+    """Every loaded tool that signs in or subscribes through ``provider_id``."""
+    from services.mcp import mcp_registry
+    from services.webhooks import relay_events
+    return tuple(sorted(name for name, manifest in mcp_registry.get_all_manifests().items()
+                        if provider_id and provider_id in relay_events.manifest_providers(manifest)))
+
+
+def run_pin(chat_id: str, agent: str, identity: Identity, *, payload: Mapping | None = None,
+            run_id: str = "") -> Pin | None:
+    """The pin of a run (``subscription_pin``): from its build's ``payload``
+    when it has one, else from its run's row: the run its definition
+    carries (``shared.as_run``: a run started again, also before its first
+    session), else the run of its own chat (``task-<run>``: a wake, a
+    re-warm); None for any other chat and for a run no vendor's delivery
+    started. Synchronous store reads."""
+    source = kind = ""
+    if payload is None:
+        from core.session import session_kind
+        from storage import database as task_store
+        if not run_id and not session_kind.is_task_chat_id(chat_id):
+            return None
+        row = task_store.get_run(run_id or session_kind.run_id_of_chat(chat_id)) or {}
+        source, kind = str(row.get("trigger_source") or ""), str(row.get("trigger_type") or "")
+    on = run_subscription(payload=payload, source=source, trigger_type=kind)
+    return subscription_pin(*on, identity, agent=agent) if on else None
+
+
+def pinned_build(pin: Pin | None, choices: Mapping[str, str] | None) -> tuple[dict[str, str], dict[str, str]]:
+    """A run's choices of account and the tools its build withholds
+    (``build_session_mcp_config``'s ``withheld``) under its pin: the pinned
+    label outranks the run chat's own choice for its tool, which the build
+    keeps only when it resolved the tool on that label; a gone pin's tools
+    have no choice and are left out."""
+    out = dict(choices or {})
+    if pin is None:
+        return out, {}
+    for tool in pin.fixed:
+        out.pop(tool, None)
+        if pin.state == PINNED:
+            out[tool] = pin.label
+    return out, dict.fromkeys(pin.fixed, EVENT_ACCOUNT_GONE)
+
+
+def run_switch_refusal(chat: Mapping, person: str, role: str, tools: Collection[str]) -> str:
+    """The sentence for a run's own switch (``chat_reload.schedule_for_run``,
+    as ``person`` at ``role``) of a tool its event's account holds
+    (``run_pin``), ``""`` for any other. Synchronous store reads."""
+    agent = str(chat.get("agent") or "")
+    identity = credential_identity(agent, person or None, mount_scope=SCOPE_USER if person else SCOPE_AGENT,
+                                   role=role)
+    pin = run_pin(str(chat.get("id") or ""), agent, identity)
+    return EVENT_ACCOUNT_KEPT if pin is not None and set(pin.fixed) & set(tools) else ""
+
+
 def _chat_of_kind(chat_id: str, kind) -> dict | None:
     """The chat's row when it is of session kind ``kind`` (``session_kind``)
     on an agent, else None. Synchronous store read."""
@@ -161,9 +291,12 @@ def _chat_of_kind(chat_id: str, kind) -> dict | None:
     if not chat_id or (kind is session_kind.DASHBOARD and session_kind.is_task_chat_id(chat_id)):
         return None
     chat = task_store.get_chat(chat_id)
-    if not chat or not chat.get("agent") or session_kind.of_chat(chat) is not kind:
+    if not chat or not chat.get("agent"):
         return None
-    return chat
+    if kind is session_kind.DASHBOARD:
+        from core.session import visibility
+        return chat if visibility.runs_as_chat(chat) else None
+    return chat if session_kind.of_chat(chat) is kind else None
 
 
 def choice_scope(chat_id: str, *, mount_scope: str, role: str = "", task: bool = False) -> str:
@@ -237,7 +370,7 @@ def session_choices(chat_id: str, person: str, *, mount_scope: str = SCOPE_USER,
 def account_lines(
     agent_name: str, assigned_mcps: list[str], *, user_sub: str,
     account_choices: Mapping[str, str] | None = None,
-    scope: str = SCOPE_USER, run: bool = False,
+    scope: str = SCOPE_USER, run: bool = False, fixed: Collection[str] = (),
 ) -> str:
     """The block for one session, or ``""``: whose accounts the session runs
     on when they are a person's (``whose_accounts_line``, ``run`` for a
@@ -245,15 +378,16 @@ def account_lines(
     chat's (``choice_scope``): ``"user"`` lists the person's own sets,
     ``"agent"`` the agent's own sets, ``""`` none. No switch line with no
     ``agent-config-mcp`` among the assigned MCPs, on an engine a choice does
-    not reach, or with no tool whose set holds more than one account. The
+    not reach, with no tool whose set holds more than one account, or for a
+    tool in ``fixed`` (a run's event's account holds it, ``Pin.fixed``). The
     account in use is the one ``credential_resolver.pick_account`` picks
     with ``account_choices`` (the session's own, ``session_choices``), the
     others follow in the set's order. Synchronous store reads: call off the
     loop."""
     try:
         whose = whose_accounts_line(agent_name, user_sub, assigned_mcps, account_choices, run=run)
-        lines = (_switch_lines(agent_name, assigned_mcps, user_sub, account_choices, scope,
-                               attended=not run)
+        lines = (_switch_lines(agent_name, [m for m in assigned_mcps if m not in fixed], user_sub,
+                               account_choices, scope, attended=not run)
                  if AGENT_CONFIG_MCP in assigned_mcps else [])
     except Exception as e:  # noqa: BLE001  # the block spans the store and the resolver, the prompt goes on
         logger.warning("accounts block for %s not built: %s", agent_name, e)

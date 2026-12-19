@@ -11,6 +11,7 @@ import pytest
 
 from core import placement
 from services.mcp import mcp_manifest_store, mcp_registry as reg, mcp_server_resolve
+from tests._git_env import git_keys
 from tests._paths import REPO_ROOT as _ROOT
 
 _MANIFEST = _ROOT / "mcps" / "custom" / "browser-mcp" / "manifest.json"
@@ -38,9 +39,9 @@ def test_manifest_device_fields(manifest):
 
 
 def test_manifest_ships_no_origin_blocklist(manifest):
-    """Restricting the Local Browser will not be built (F46, the operator,
-    2026-09-30): whatever the machine reaches, the agent reaches, loopback
-    included. The per-agent allow-list stays the admin's optional limit."""
+    """The Local Browser is not restricted: whatever the machine reaches,
+    the agent reaches, loopback included. The per-agent allow-list stays
+    the admin's optional limit."""
     assert "PLAYWRIGHT_MCP_BLOCKED_ORIGINS" not in manifest.env
 
 
@@ -256,8 +257,9 @@ def test_build_session_config_threads_target_browser(monkeypatch, tmp_path):
     assert local["env"] == {
         "PLAYWRIGHT_MCP_BLOCKED_ORIGINS": "http://localhost:*",
         "OTO_BROWSER_MODE": "own", "OTO_BROWSER_TOKEN_EXPECTED": "1",
-        # The shell's command-line token: stripped by the wrap, blank anyway.
-        "OTO_STRIP_KEYS": "OTO_CLI_TOKEN", "OTO_CLI_TOKEN": "",
+        # The shell's command-line token and every session's git settings:
+        # stripped by the wrap, the token blank anyway.
+        "OTO_STRIP_KEYS": ",".join(sorted({"OTO_CLI_TOKEN", *git_keys({})})), "OTO_CLI_TOKEN": "",
     }
     assert bundles["local"].env == {"PLAYWRIGHT_MCP_EXTENSION_TOKEN": "V" * 43}
     # No target_browser (local builders never pass one): the entry keeps only
@@ -268,7 +270,8 @@ def test_build_session_config_threads_target_browser(monkeypatch, tmp_path):
     local = json.loads(path.read_text())["mcpServers"]["local"]
     assert json.loads(local["env"].pop("OTO_TOOL_STANDIN"))["fetch"] is False
     assert local["env"] == {"PLAYWRIGHT_MCP_BLOCKED_ORIGINS": "http://localhost:*",
-                            "OTO_STRIP_KEYS": "OTO_CLI_TOKEN", "OTO_CLI_TOKEN": ""}
+                            "OTO_STRIP_KEYS": ",".join(sorted({"OTO_CLI_TOKEN", *git_keys({})})),
+                            "OTO_CLI_TOKEN": ""}
     # Its bundle is the stand-in's empty one: nothing to fetch.
     assert not bundles["local"].env and bundles["local"].token is None
 
@@ -328,7 +331,7 @@ def test_a_session_a_keys_turn_builds_takes_the_rule_for_unattended_runs(monkeyp
         server_entries={"browser-control": {"type": "stdio", "command": "node", "args": ["index.js"]}},
     )
     where = placement.PlacementCapabilities(kind=placement.KIND_USER_REMOTE, machine_id="m")
-    key_rows.hold("chat-key", "req-1")
+    key_rows.hold("chat-key", "req-1", "sub-key")
     try:
         _p, _e, _x, bundles, _b = reg.build_session_mcp_config(
             "agent", "u-1", placement=where, chat_id="chat-key", target_browser=_own("V" * 43, unattended=tick))

@@ -308,7 +308,7 @@ def test_the_sign_in_leaves_a_queue_that_is_held_for_a_waiter_alone(temp_db, mon
             chat_id, _sid = await warm_new_chat(ws, layer, slug)
             q = await input_queue.loaded(chat_id)
             await q.add("q-held", "user-admin", TurnInput("waits for the new account"))
-            input_queue.hold_first_turn(chat_id)
+            input_queue.hold_first_turn(chat_id, "")
             await compute_bootstrap._arm_waiting()
             await asyncio.sleep(0.3)
             assert layer.messages == [] and [qi.queue_id for qi in q.items] == ["q-held"]
@@ -320,12 +320,12 @@ def test_the_sign_in_leaves_a_queue_that_is_held_for_a_waiter_alone(temp_db, mon
     run_ws_scenario(scenario)
 
 
-def test_a_chat_id_of_another_person_is_refused_as_a_new_chat_and_keeps_nothing(temp_db, monkeypatch):
+def test_a_cold_send_into_another_persons_chat_is_refused_by_the_gate_and_keeps_nothing(temp_db, monkeypatch):
     """A cold send that names a chat the sender may not open, while the
-    compute machine restarts: it is refused as a new chat is, with the
-    sentence. Nothing is queued in the other person's chat and no row is
-    written there, wait or no wait."""
-    from core import placement
+    compute machine restarts: the drive gate refuses it with the rule's
+    sentence before anything waits. Nothing is queued in the other
+    person's chat and no row is written there."""
+    from core.session import visibility
     layer, gate, slug = _setup(monkeypatch)
     gate.set()
     from storage.identity import db_users
@@ -348,7 +348,8 @@ def test_a_chat_id_of_another_person_is_refused_as_a_new_chat_and_keeps_nothing(
                 seen.append(frame["type"])
                 if frame["type"] in ("queued", "warmup_ready", wire.WARMUP_FAILED, "error"):
                     break
-            assert frame["type"] == "error" and placement.NO_COMPUTE_SENTENCE in frame["message"], seen
+            assert frame == {"type": wire.WARMUP_FAILED, "chat_id": chat_id, "error": visibility.TASK_CONTINUE_REFUSED,
+                             "reason": wire.REASON_SESSION_ERROR}, seen
         await chat_writer.drain(chat_id)
         assert _rows(chat_id) == before
         assert task_store.list_chat_input_queue(chat_id) == []
@@ -380,4 +381,156 @@ def test_a_new_chat_with_no_compute_machine_is_refused_before_any_row(temp_db, m
             assert placement.NO_COMPUTE_SENTENCE in error["message"]
             assert {c["id"] for c in task_store.list_chats("user-admin", agent=slug, limit=50)} == before
             assert layer.started == [] and layer.messages == []
+    run_ws_scenario(scenario)
+
+
+# A connected admin machine while no compute machine is connected: a start
+# on it never asks for one; a start built on OtoDock's own place is refused.
+_OFFICE = "m-office-0123456789"
+
+
+def _a_connected_admin_machine(monkeypatch, *, default: str) -> None:
+    """The admin machine ``_OFFICE`` is online and runs every engine, the
+    person's default place for the agent is ``default`` (its id or
+    ``local``), and no compute machine serves. The harness's stand-ins
+    answer as production does for it: the machine's own placement, and
+    its row as the guard and the menu read it."""
+    from core import placement
+    from services.remote import chat_targets, remote_status
+    from storage import remote_store
+    from storage.pg import get_conn
+    from tests._compute import serve_none
+    with get_conn() as conn:
+        conn.execute("INSERT INTO remote_machines (id, name, registered_by, pairing_scope, created_at) "
+                     "VALUES (%s, 'Office', 'user-admin', 'admin', '2026-12-01T00:00:00+00:00')", (_OFFICE,))
+        conn.commit()
+    serve_none(monkeypatch)
+    live = remote_status.get_live_machine_status
+    monkeypatch.setattr(remote_status, "get_live_machine_status", lambda mid, **k: (
+        {"state": "online", "reachable": True, "last_heartbeat_age_s": 1, "last_seen_iso": "",
+         "link_ok": True, "link_down_s": None, "link_error": ""} if mid == _OFFICE else live(mid, **k)))
+    monkeypatch.setattr(chat_targets, "_engines_ok", lambda mid, path: True)
+    monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **k: (default, None))
+    harness_placement = remote_store.placement_of
+    monkeypatch.setattr(remote_store, "placement_of", lambda target, *a, **k: (
+        placement.from_machine(placement.KIND_ADMIN_REMOTE, remote_store.get_remote_machine(target))
+        if target == _OFFICE else harness_placement(target, *a, **k)))
+
+
+def _chats(slug: str) -> set[str]:
+    return {c["id"] for c in task_store.list_chats("user-admin", agent=slug, limit=50)}
+
+
+@pytest.mark.parametrize("case", ["its default", "the page's pick", "a chat with no session yet"])
+def test_a_start_on_a_paired_computer_runs_with_no_compute_machine(temp_db, monkeypatch, case):
+    """A new chat of an agent whose default is the machine, a new chat whose
+    page picked it on an agent whose default is OtoDock, and an existing
+    chat that never started (its row holds the column's default) on an
+    agent whose default is the machine: each starts there."""
+    layer, gate, slug = _setup(monkeypatch)
+    gate.set()
+    _a_connected_admin_machine(monkeypatch, default="local" if case == "the page's pick" else _OFFICE)
+    frame: dict = {"type": "warmup", "agent": slug}
+    if case == "the page's pick":
+        frame["target"] = _OFFICE
+    if case == "a chat with no session yet":
+        frame["chat_id"] = "c-never-started"
+        task_store.create_chat("c-never-started", "user-admin", slug, "default",
+                               execution_path="claude-code-cli")
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            ws.client_send(frame)
+            ready = await _until(ws, "warmup_ready")
+            assert ready.get("execution_target") == _OFFICE
+            assert [sid for sid, _cfg in layer.started] == [ready["session_id"]]
+    run_ws_scenario(scenario)
+
+
+@pytest.mark.parametrize("case", ["Direct LLM", "the page picks OtoDock", "the page picks its default"])
+def test_a_start_built_on_otodocks_own_place_is_refused_before_any_row(temp_db, monkeypatch, case):
+    """On an agent whose default is the connected machine: a Direct LLM chat,
+    whose model runs in the proxy and whose tools need the compute machine,
+    and a new chat whose page picked OtoDock are refused with the sentence
+    before any row. The same for a page that picked OtoDock on an agent
+    whose default is OtoDock."""
+    from core import placement
+    layer, gate, slug = _setup(monkeypatch)
+    _a_connected_admin_machine(monkeypatch, default="local" if case == "the page picks its default" else _OFFICE)
+    frame: dict = {"type": "warmup", "agent": slug, "text": "hello"}
+    if case == "Direct LLM":
+        frame["execution_path"] = "direct-llm"
+    else:
+        frame["target"] = placement.LOCAL
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            before = _chats(slug)
+            ws.client_send(frame)
+            error = await _until(ws, "error")
+            assert placement.NO_COMPUTE_SENTENCE in error["message"]
+            assert _chats(slug) == before
+            assert layer.started == [] and layer.messages == []
+    run_ws_scenario(scenario)
+
+
+@pytest.mark.parametrize("default", [_OFFICE, "local"])
+def test_a_message_typed_into_a_chat_that_never_started_while_the_compute_machine_restarts(
+        temp_db, monkeypatch, default):
+    """The install's own compute machine dropped a moment ago. A message
+    typed into a chat that never started, on an agent whose default is the
+    connected machine, starts there; on an agent whose default is OtoDock's
+    own place it waits for the machine's sign-in, nothing started."""
+    from services.remote import compute_bootstrap
+    layer, gate, slug = _setup(monkeypatch)
+    gate.set()
+    monkeypatch.setattr(input_queue, "VIEWER_GRACE_S", 0.05)
+    _a_connected_admin_machine(monkeypatch, default=default)
+    monkeypatch.setattr(compute_bootstrap, "back_soon", lambda: True)
+    task_store.create_chat("c-never-started", "user-admin", slug, "default", execution_path="claude-code-cli")
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            ws.client_send({"type": "chat", "text": "first words", "chat_id": "c-never-started",
+                            "queue_id": "q-first"})
+            if default == _OFFICE:
+                await _wait_for(lambda: len(layer.messages) == 1)
+                assert layer.messages[0][1] == "first words"
+                assert [cfg.execution_target for _sid, cfg in layer.started] == [_OFFICE]
+            else:
+                queued = await _until(ws, "queued")
+                assert queued["waiting"] == input_queue.WAITING_RECONNECT
+                await asyncio.sleep(0.2)
+                assert layer.started == [] and layer.messages == []
+    run_ws_scenario(scenario)
+
+
+def test_a_direct_llm_chat_that_never_started_is_refused_at_the_door(temp_db, monkeypatch):
+    """A Direct LLM chat that never started, on an agent whose default is
+    the connected machine: its model runs in the proxy and its tools need
+    the compute machine, so the door refuses it with the sentence before
+    anything of a session is built."""
+    from core import placement
+    from ws import dashboard_warmup, dashboard_warmup_spawn
+    layer, gate, slug = _setup(monkeypatch)
+    gate.set()
+    _a_connected_admin_machine(monkeypatch, default=_OFFICE)
+    task_store.create_chat("c-direct", "user-admin", slug, "default", execution_path="direct-llm")
+    built: list = []
+    for module in (dashboard_warmup, dashboard_warmup_spawn):
+        def _spy(*a, _real=module.build_agent_config, **k):
+            built.append(k.get("chat_id"))
+            return _real(*a, **k)
+        monkeypatch.setattr(module, "build_agent_config", _spy)
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            ws.client_send({"type": "warmup", "agent": slug, "chat_id": "c-direct"})
+            failed = await _until(ws, wire.WARMUP_FAILED)
+            assert failed["error"] == placement.NO_COMPUTE_SENTENCE
+            assert built == [] and layer.started == []
     run_ws_scenario(scenario)

@@ -1,5 +1,5 @@
-"""The path-guard surface — the acceptance test of core-seams phase 3, in
-the shape of ``tests/execution/test_engine_id_surface.py``.
+"""The path-guard surface — one vocabulary, one owner, in the shape of
+``tests/execution/test_engine_id_surface.py``.
 
 One helper per guard: ``services/infra/path_confinement.py`` (``resolve_under``,
 ``join_under``, ``normalize_rel_path``; ``config.get_agent_dir`` joins an agent name
@@ -52,7 +52,7 @@ AUTHORITY = (
 
 _MCP = ("an MCP process cannot import the helper: the interceptor gates its declared path "
         "arguments on a satellite and bwrap's mount set locally; the resolver re-anchors an "
-        "escape under the workspace as a courtesy (MCP-FRAMEWORK.md)")
+        "escape under the workspace as a courtesy")
 
 # {path: (reason, count of ".." branch operands)}
 KNOWN_DOTDOT_SITES: dict[str, tuple[str, int]] = {
@@ -60,29 +60,36 @@ KNOWN_DOTDOT_SITES: dict[str, tuple[str, int]] = {
     "proxy/api/apps/app_proxy.py": ("the app's Location: header — a response, not a request path", 1),
     "proxy/api/media/collabora_proxy.py": ("the editor relay's path, judged decoded: its WOPISrc segment "
                                            "is an encoded URL, a %2F has_traversal refuses", 1),
-    "proxy/auth/path_policy.py": ("the candidate-order heuristic of a relative tool path, never a verdict", 1),
+    "proxy/auth/path_policy.py": ("the candidate-order heuristic of a relative tool path, and whether a Glob's "
+                                  "pattern names a place to judge as well (_glob_place): never a verdict", 2),
+    "proxy/auth/path_shell_segments.py": ("a brace range (`{a..b}`) in a shell word, which the word reader "
+                                          "decodes: the text of a command, never a path", 1),
     "proxy/config.py": ("the agent-name rule; get_agent_dir is its barrier form", 1),
     "proxy/core/layers/direct/file_program.py": ("a glob PATTERN and a skill's NAME, inside a session's sandbox, "
                                                  "which imports no helper: the walk enters no link", 2),
     "proxy/core/layers/direct/files.py": ("a glob PATTERN, checked to word the refusal; the file program checks it "
                                           "again inside the sandbox, where the walk enters no link", 1),
-    "proxy/core/remote/file_sync.py": ("sync-rule NAMES (a twin of the satellite's, the gate pins it)", 1),
+    "proxy/core/layers/codex/codex_start_settings.py": ("the system bash's path walked name by name as the "
+                                                        "system resolves it, a link's target too, to check that "
+                                                        "root owns each step: a path of the computer, never a "
+                                                        "request's (vendored, it imports no helper)", 2),
+    "proxy/core/sync_rules.py": ("sync-rule NAMES (the satellite runs this module vendored)", 1),
     "proxy/core/sandbox/sandbox_render.py": ("a description's bind REL, judged by the render a machine runs, "
                                              "which imports no helper (vendored)", 1),
     "proxy/core/sandbox/session_config_dir.py": ("an ssh key NAME must be a bare basename", 1),
     "proxy/services/mcp/mcp_manifest_blocks.py": ("a JSONPath expression's recursive descent, not a path", 1),
     "proxy/services/mcp/mcp_output_relocation.py": ("a basename scraped from a tool's output text", 1),
-    "proxy/services/path_policy_v2.py": ("the UX reject of a relative '..' tool path (frozen)", 1),
+    "proxy/services/path_policy_v2.py": ("the UX reject of a relative '..' tool path (frozen), the walk of a "
+                                         "computer's path as it is written, which folds nothing, and the refusal "
+                                         "of a file tool's rooted path that holds one", 3),
     "proxy/services/webhooks/vendor_http.py": ("a vendor URL's path value; it never names a file", 1),
-    "satellite/sessions/session_manager.py": ("the satellite-host ABSOLUTE path rule, and the credentials_update slug (a NAME)", 2),
+    "satellite/sessions/session_manager.py": ("the credentials_update slug (a NAME)", 1),
+    "satellite/sessions/host_paths.py": ("the satellite-host ABSOLUTE path rule", 1),
     "satellite/config.py": ("a command wrapper's RELATIVE NAME from the start payload, judged in the boot leaf, which imports no helper", 1),
-    "satellite/transport/file_sync.py": ("sync-rule NAMES (the twin)", 1),
     "mcps/custom/delegation-mcp/server.py": ("an output_dir validator in the MCP; the proxy re-validates with the helper", 1),
-    "mcps/custom/image-gen-mcp/server.py": (_MCP, 1),
-    "mcps/custom/image-search-mcp/server.py": (_MCP, 5),
-    "mcps/custom/music-gen-mcp/server.py": (_MCP, 1),
-    "mcps/custom/tts-mcp/server.py": (_MCP, 1),
-    "mcps/custom/video-gen-mcp/server.py": (_MCP, 1),
+    "mcps/custom/image-search-mcp/server.py": ("an image path the tool reads, resolved under its workspace", 3),
+    **{f"mcps/custom/{tool}/_path_guard.py": (_MCP, 1)
+       for tool in ("image-gen-mcp", "image-search-mcp", "music-gen-mcp", "tts-mcp", "video-gen-mcp")},
 }
 
 _TRAVERSAL_DEFS = ("_has_traversal", "has_traversal")

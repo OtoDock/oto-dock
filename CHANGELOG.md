@@ -13,6 +13,70 @@ migration, a changed default, is called out explicitly under its version.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-18
+
+### Upgrade notes
+
+- **Before you update, 1: shared apps.** After the update, an app that outside people open by link or phone call shows them nothing until it lists what they may reach. Warn them now: the list comes only after the update.
+- **Before 2: which apps.** Admin, Shares, External links, and each agent's External identities card show them. An app whose menu has no Delete app and its data keeps working.
+- **Before 3: old chats.** Chats untouched for 60 days lose the engine's working files and go on from their messages. To keep 180 days, save 181 now in Admin, Setup, System Settings, Days to keep session files.
+- **Before 4: disk and time.** The update needs 13 GB free where Docker keeps its images, and 5 GB there after it, or no new work starts. It waits up to ten minutes for running work, then OtoDock is down while chat search rebuilds, about 6 minutes a gigabyte.
+- **Before 5: chat search's size.** `docker compose exec otodock-postgres psql -U otodock -d otodock -c "SELECT pg_size_pretty(pg_total_relation_size('chat_search'))"` shows it. Over 1 GB, give the update 400 seconds a gigabyte: `OTODOCK_UPGRADE_WAIT_S=2000 bash upgrade.sh` for 5 GB. If it runs out, OtoDock still starts.
+- **Before 6: backups.** Download `backup.sh` and `restore.sh` from the 2.1.0 tag on GitHub and take a backup.
+- **Before 7: tool sign-ins.** OAuth Bearer Allowlist rows wider than one domain, such as `*.com`, are removed: list each tool server instead, in Admin, Setup, Security.
+- **Before 8: Docker tools.** Each gets a network from `10.201.0.0/16`: if yours uses it, set another as `OTODOCK_MCP_ADDRESS_POOL` in `.env`. Tools restart once, and none reaches another tool or its folder.
+- **Before 9: paired computers** update themselves and restart once, cutting a reply that runs there. They need PyPI or a mirror of it. One whose `satellite.conf` has the line `allow_insecure_transport = true`, which someone added by hand, is refused until its install command runs there again.
+- **Before 10: phone lines.** Callers of a line set to The agent itself can now change its memory. For outside callers, pick Per caller in Admin, Setup, Phone, or require a PIN. Per caller gives each caller private notes and the External identities card's picks, never the agent's memory.
+- **Before 11: old versions and calls.** A chat's Versions menu loses the versions from before the update: download one you need first. Delete old history also deletes old calls on a line tied to a person.
+- **After the update: shared apps.** Ask the agent to add the list to each app the notification "Apps now say what outside people reach" names. An editor approves it, a manager if the app reads the agent's files.
+- **After the update: computers.** Press Update now for a computer whose updates are off or paused, in Admin, Remote Machines. People update their own computers in User Settings. Press Pair again for a compute machine on another server.
+- **After the update: a backup.** The first start adds `CREDENTIAL_ENCRYPTION_KEY` to `.env`, which locks the stored passwords and sign-ins. Never delete it. Take a backup now: older copies of `.env` lack it.
+- **Going back** to 2.0.0 loses what people did since. Copy the compose files back from `backups/upgrade-<time>`, set `OTODOCK_VERSION=2.0.0` in `.env` and run `docker compose stop otodock-proxy otodock-compute file-tools`. Restore the update's database copy: bash restore.sh <that folder>. Then run `docker compose up -d`.
+- **Costs count in more places:** Direct LLM chats, terminals, agents Claude Code starts, app buttons, music, sound effects and every answered Codex call. A tool on the company's key counts in its person's limit.
+- **Shared chats.** In a chat several people use, the agent works for one person at a time.
+- **AI engines.** Codex agents no longer get ChatGPT's own apps, and Claude Code starts only tools added in OtoDock.
+- **Sound on GPT-6.3 Astra.** With a ChatGPT sign-in, a recording you attach goes to OpenAI as sound. On any account the agent can listen to a sound file it can read. To stop both, pick another model for the agent.
+- **Pictures and video.** Nano Banana 3 replaces Nano Banana Pro and 2.1, and their old names still work. Saved tasks and app buttons that name Veo, Seedance 2.0 or Runway Aleph are refused.
+- **Commands.** OtoDock checks every command an agent runs. Some now ask first or are refused, as is one over 1 MB or too slow to check. The check takes about 150 MB, up to 500 MB for a moment: on a small machine set `COMMAND_CHECK_WORKERS=1` in `.env`.
+- **Storage.** One file can be 2 GB, not 1 GB. A person's folder may hold 10 GB and an agent's 50 GB. One move or copy takes at most 500 files and folders.
+- **Apps with keys.** Only a manager, an admin or a personal app's owner sets their keys or approves a new program. Buttons that stopped when their approver left now work again. Stop an app with Unpin or Stop app for everyone.
+- **Managers approve community agent and app updates for every member,** except an app acting in a member's name.
+- **Community updates.** Skills and agents update weekly. Admin, Setup, System Settings, Automatic updates turns them off.
+- **GitHub.** Changing an agent's repositories or Read only stops its running chats.
+- **Passwords.** A password change or reset signs people out elsewhere only if its box is ticked. An admin's Sign Out Everywhere in Admin, Users also ends API keys made before 2.0.
+- **Also changed.** The document preview no longer edits a PDF.
+- **Rare setups: installs without Docker.** Stop OtoDock, run the new version's `scripts/dev-setup.sh`, then start it.
+- **Rare setups: catalog addresses.** OtoDock's own catalog on GitHub is checked whatever its branch or commit. If yours pins a commit older than 16 December 2026, move the pin or remove it.
+- **Rare setups: other.** A paired 32-bit Raspberry Pi needs `sudo apt install python3-dev` first, then runs no tools that need a key. Clear a CDN in front of OtoDock once and drop rules that override it.
+- **Rare setups: builds in a chat.** On the server and compute machines, chats and app and check scripts write only in their folders and `/tmp`. Maven needs `-Duser.home=/tmp`, Rust's installer `--no-modify-path`.
+- **Rare setups: app pictures.** A new container draws apps on `10.206.0.0/24` with up to 1 GB of memory. `OTODOCK_RENDER_SUBNET` with `OTODOCK_RENDER_PROXY_ADDRESS`, and `OTODOCK_RENDER_MEM_LIMIT`, change that.
+- **Rare setups: long file paths.** A file whose path is over 4,096 characters no longer opens, renames, moves or deletes by its own path. Rename or move a folder above it first.
+
+### Added
+
+- **Apps** take dictation, can show files to outside people, and grey out what needs a tool their agent lacks.
+
+### Fixed
+
+- **Files.** An older copy never replaces a newer save.
+- **Personal only agents.** On one such as the setup's Personal Assistant, a tool's reading functions run as on any other agent, and its Read only choices work.
+- **Removed accounts.** Running work and apps stop using an account taken out of an agent.
+
+### Security
+
+- **Paired computers.** OtoDock checks commands written in ways that 2.0.0 let through, and installs only the package files this version names.
+- **Commands on a Windows computer.** A command inside another command is blocked when it would be on its own line. Two commands joined by one ampersand are each checked.
+- **A very long command, web address or file path can no longer stop OtoDock for everyone.** A web address longer than about 32,000 characters is refused.
+- **Community catalogs.** OtoDock checks that what its catalogs offer comes from OtoDock before it installs it. A list that fails installs nothing, and the admins are told.
+- **Community apps.** A community app's copy for a member or the team starts as exactly the approved version. A change made on this install to the app's files is never approved with it. A copy you merged keeps your changes at the next version.
+- **Personal apps that call other apps.** Each member now approves such an app themselves, also after an admin's install or update.
+- **Chats and tools** reach only their own folders.
+- **A cache** is told to keep no copy of OtoDock's answers.
+- **App keys** go only to a program a manager approved.
+- **Sign-in** gives the same answer whether an account exists or not.
+- **GitHub.** For git and gh on an account of OtoDock's GitHub App, GitHub itself refuses the private repositories outside an agent's list.
+- **Dependencies** with security advisories: react-router 7.18.7, filelock 4.3.3.
+
 ## [2.0.0] - 2026-11-21
 
 ### Upgrade notes
@@ -1291,7 +1355,8 @@ a coding tool into a team of coworkers.
 - **Self-hosted install** via Docker Compose, with your chats, files, memory and
   credentials staying on hardware you run.
 
-[Unreleased]: https://github.com/OtoDock/oto-dock/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/OtoDock/oto-dock/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/OtoDock/oto-dock/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/OtoDock/oto-dock/compare/v1.9.1...v2.0.0
 [1.9.1]: https://github.com/OtoDock/oto-dock/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/OtoDock/oto-dock/compare/v1.8.1...v1.9.0

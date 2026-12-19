@@ -39,18 +39,11 @@ def paragraph_at(job: Any, index: int, *, allow_end: bool = False) -> Any:
     return paras[index] if index < len(paras) else None
 
 
-def one_of(op: dict, legacy: str) -> None:
-    if op.get("target") is not None and op.get(legacy) is not None:
-        raise OpError(Code.BAD_VALUE, f"give target or {legacy}, not both",
-                      hint=f"target is an address from the read; {legacy} counts the document as it is now.")
-
-
 def target_paragraph(job: Any, ctx: OpCtx, op: dict, legacy: str, *, destructive: bool = True,
                       default: int | None = 0) -> Any:
     """The paragraph an op acts on: its target, else the legacy index."""
     from docx.text.paragraph import Paragraph
 
-    one_of(op, legacy)
     if op.get("target") is not None:
         located = locate(job.book, ctx, op, kinds=(addr.PARAGRAPH,), destructive=destructive)
         job.book.touch(located.part)

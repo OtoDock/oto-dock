@@ -1,4 +1,4 @@
-"""Blueprints (APPS.md "Blueprints and templates").
+"""Blueprints.
 
 Load-bearing: an export packs the working folder with its buttons by slug
 and the tasks they point at, never the database; an import seeds those
@@ -126,6 +126,37 @@ def _template_apps(tdir: Path) -> list:
     return tpl._discover_apps(tdir, document)
 
 
+def _record(item, template: str = "ops-team", consent: dict | None = None) -> dict:
+    """An agent's record of an app a template brought."""
+    return {"agent": AGENT, "slug": item.slug, "template": template, "entry": "", "kind": item.visibility,
+            "version": "1.0.0", "item": tpl.app_item_to_dict(item), "consent": consent or {}}
+
+
+def _store_record(item, template: str = "ops-team", consent: dict | None = None, *,
+                  drop: tuple[str, ...] = ()) -> None:
+    """Write that record (``drop``: item fields an older record lacks)."""
+    from storage.apps import db_catalog_apps
+    record = _record(item, template, consent)
+    for key in drop:
+        record["item"].pop(key, None)
+    db_catalog_apps.upsert(AGENT, item.slug, template=template, entry="", kind=item.visibility,
+                           version="1.0.0", item=record["item"], consent=record["consent"], installed_by="")
+
+
+async def _seed_shared(template, data: dict) -> dict:
+    """Each shared app of ``template`` through ``seed_shared_copy`` with the
+    consent ``data`` names, in the install envelope's shape."""
+    out: dict = {"seeded": [], "pending": [], "failed": []}
+    for item in template.apps:
+        consent = ((data.get("consent") or {}).get("apps") or {}).get(item.slug)
+        status, detail = await seeder.seed_shared_copy(AGENT, item, _record(item, template.slug, consent))
+        if status == "seeded":
+            out["seeded"].append(item.slug)
+        else:
+            out[status].append({"slug": item.slug, "reason": detail})
+    return out
+
+
 def _bundle(files: dict[str, bytes], blueprint: dict | None, *, link: str | None = None,
             mode: str = "w:gz") -> bytes:
     buf = io.BytesIO()
@@ -250,7 +281,7 @@ def test_an_overlay_import_keeps_the_approval_the_data_folder_and_the_bound_task
     assert (root / "data" / "sub" / "keep.txt").read_text() == "kept"
     assert (root / "data" / "app.db").read_bytes() == b"never travels"
     assert json.loads((root / "app.json").read_text())["actions"][0]["task_id"] == "task-bp-keep"
-    assert app_follow._seeded_tasks(AGENT, "board") == set()
+    assert app_follow._seeded_tasks(AGENT, "bundle:board") == set()
 
 
 def test_an_import_never_pulls_a_bundle_the_session_may_not_write_back(agent_tree, monkeypatch):
@@ -329,7 +360,7 @@ def test_a_bundle_task_may_declare_its_mode_and_timeout(agent_tree):
 
 @pytest.mark.parametrize(("field", "value", "words"), [
     ("permission_mode", "bypassPermissions", "permission_mode must be"),
-    ("timeout_seconds", 30, "timeout_seconds must be"),
+    ("timeout_seconds", 29, "timeout_seconds must be"),
     ("timeout_seconds", "600", "timeout_seconds must be"),
 ])
 def test_a_bundle_task_with_a_bad_field_is_refused_with_the_task_named(agent_tree, field, value, words):
@@ -350,7 +381,7 @@ def test_the_export_carries_a_mode_and_timeout_only_when_the_import_would_take_t
                for k in ("auto", "long", "plain")]
     task_store.create_dynamic_task("task-exp-auto", AGENT, "A", "p", "cli", "trigger", None, None, None, 1800, AGENT,
                                    scope="agent", permission_mode="autoReview")
-    task_store.create_dynamic_task("task-exp-long", AGENT, "L", "p", "cli", "trigger", None, None, None, 14400, AGENT,
+    task_store.create_dynamic_task("task-exp-long", AGENT, "L", "p", "cli", "trigger", None, None, None, 90000, AGENT,
                                    scope="agent")
     task_store.create_dynamic_task("task-exp-plain", AGENT, "P", "p", "cli", "trigger", None, None, None, 600, AGENT,
                                    scope="agent")
@@ -512,7 +543,7 @@ def test_a_template_ships_apps_that_land_pending_with_their_needs(agent_tree, tm
         _template_apps(tdir)
     template = SimpleNamespace(slug="ops-team", apps=items)
     # Without the installer's consent the shared app lands pending, cold.
-    seeded = asyncio.run(seeder.seed_shared(AGENT, template, {}))
+    seeded = asyncio.run(_seed_shared(template, {}))
     assert [p["slug"] for p in seeded["pending"]] == ["board"] and seeded["seeded"] == []
     row = task_store.get_app_by_slug(AGENT, "", "board")
     assert row and row["kind"] == "folder" and row["deploy_state"] == "pending"
@@ -526,15 +557,15 @@ def test_a_template_ships_apps_that_land_pending_with_their_needs(agent_tree, tm
     assert stored["actions"][0]["task_id"] == dyn["id"]
     # Seeding again is idempotent on the task; while release 1 still waits
     # the deploy REPLACES the waiting copy (the supersede rule of
-    # 2026-09-14, APPS.md "Deploy pipeline") under a new number; once
+    # 2026-09-14) under a new number; once
     # approved, the next seed of the same manifest goes live as release 3
     # under that approval (a template seed never voids a standing approval;
     # a changed manifest stales it on its own).
-    asyncio.run(seeder.seed_shared(AGENT, template, {}))
+    asyncio.run(_seed_shared(template, {}))
     assert task_store.get_app(row["id"])["pending_release"] == 2
     assert task_store.find_template_task(AGENT, "board__report")["id"] == dyn["id"]
     assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
-    asyncio.run(seeder.seed_shared(AGENT, template, {}))
+    asyncio.run(_seed_shared(template, {}))
     assert task_store.find_template_task(AGENT, "board__report")["id"] == dyn["id"]
     row = task_store.get_app(row["id"])
     assert row["pending_release"] == 0 and row["release_path"].endswith("/3")
@@ -549,10 +580,7 @@ def test_a_template_copy_opts_out_on_hard_unpin_and_pin_app_restores_it(agent_tr
         {"id": "me", "label": "Me", "type": "platform", "method": "viewer.me"}]})
     items = _template_apps(tdir)
     seeder.write_seed_source(AGENT, items[0])
-    agent_store.set_community_template_data(AGENT, {
-        "slug": "ops-team", "version": "1.0.0", "tasks": [], "triggers": [], "notifications": [],
-        "dashboards": [], "user_apps": [{"slug": "home", "sig": items[0].sig, "tree_sha": items[0].tree_sha}],
-        "consent": {"apps": {"home": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}})
+    _store_record(items[0], consent={"sig": items[0].sig, "by": "alice-sub", "at": "now"})
     assert asyncio.run(seeder.seed_user_copy(AGENT, "alice-sub", "home")) == ("seeded", "release 1")
     row = task_store.get_app_by_slug(AGENT, "alice", "home")
     assert task_store.app_actions_approved(row) and row["template_ref"] == "ops-team:home"
@@ -589,7 +617,7 @@ def test_a_consented_shared_template_app_goes_live_without_a_server_start(agent_
     task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "admin")
     data = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
     with patch.object(app_supervisor, "start", side_effect=AssertionError("a seed never starts a server")):
-        seeded = asyncio.run(seeder.seed_shared(AGENT, template, data))
+        seeded = asyncio.run(_seed_shared(template, data))
     assert seeded["seeded"] == ["board"], seeded
     row = task_store.get_app_by_slug(AGENT, "", "board")
     assert row["deploy_state"] == "idle" and row["release_path"] and row["approved_by"] == "alice-sub"
@@ -600,7 +628,7 @@ def test_a_consented_shared_template_app_goes_live_without_a_server_start(agent_
         {"id": "me", "label": "Me", "type": "platform", "method": "viewer.me"}]})
     changed = SimpleNamespace(slug="ops-team", apps=_template_apps(tdir))
     stale = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
-    seeded = asyncio.run(seeder.seed_shared(AGENT, changed, stale))
+    seeded = asyncio.run(_seed_shared(changed, stale))
     assert [p["slug"] for p in seeded["pending"]] == ["board"], seeded
     assert "changed since" in seeded["pending"][0]["reason"]
     assert not task_store.app_actions_approved(task_store.get_app_by_slug(AGENT, "", "board"))
@@ -648,10 +676,7 @@ def test_a_template_copy_makes_each_members_folder_and_an_export_carries_the_key
     items = _template_apps(tdir)
     assert items[0].owner_approval is False
     seeder.write_seed_source(AGENT, items[0])
-    agent_store.set_community_template_data(AGENT, {
-        "slug": "video-team", "version": "1.0.0", "tasks": [], "triggers": [], "notifications": [],
-        "dashboards": [], "user_apps": [{"slug": "timeline", "sig": items[0].sig, "tree_sha": items[0].tree_sha}],
-        "consent": {"apps": {"timeline": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}})
+    _store_record(items[0], "video-team", {"sig": items[0].sig, "by": "alice-sub", "at": "now"})
     for sub, name in (("alice-sub", "alice"), ("bob-sub", "bob")):
         assert asyncio.run(seeder.seed_user_copy(AGENT, sub, "timeline")) == ("seeded", "release 1")
         assert (agent_tree / "users" / name / "workspace/videos/projects").is_dir(), name
@@ -689,11 +714,8 @@ def _template_copy(agent_tree: Path, tmp_path: Path, *, server: bool, seed: bool
         (home / "server" / "index.ts").write_text(SERVER)
     items = _template_apps(tdir)
     seeder.write_seed_source(AGENT, items[0])
-    agent_store.set_community_template_data(AGENT, {
-        "slug": "ops-team", "version": "1.0.0", "tasks": [], "triggers": [], "notifications": [],
-        "dashboards": [], "user_apps": [{"slug": "home", "sig": items[0].sig,
-                                         **({"tree_sha": items[0].tree_sha} if record_tree else {})}],
-        "consent": {"apps": {"home": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}} if consent else {}}})
+    _store_record(items[0], consent={"sig": items[0].sig, "by": "alice-sub", "at": "now"} if consent else None,
+                  drop=() if record_tree else ("tree_sha",))
     if seed:
         assert asyncio.run(seeder.seed_user_copy(AGENT, "alice-sub", "home")) == ("seeded", "release 1")
     return items
@@ -731,11 +753,11 @@ def test_the_update_dialog_reads_whether_the_installed_version_runs_a_server(age
     task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "admin")
     assert upd._installed_runs_server(AGENT, items[0]) is False
     data = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
-    assert asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=items), data))["seeded"]
+    assert asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=items), data))["seeded"]
     assert upd._installed_runs_server(AGENT, items[0]) is True
     (home,) = _template_copy(agent_tree, tmp_path / "user", server=True, seed=False)
     assert upd._installed_runs_server(AGENT, home) is True
-    source = seeder.seed_source_dir(AGENT, "home")
+    source = seeder.seed_source_dir(AGENT, "home", "user")
     aside = tmp_path / "aside"
     source.rename(aside)
     os.symlink(aside, source)
@@ -759,17 +781,21 @@ def test_a_consent_says_the_server_only_where_the_dialog_showed_one_and_the_app_
     template = SimpleNamespace(apps=items, checks=[])
     sigs = {i.slug: i.sig for i in items}
     data: dict = {}
-    seeder.record_consent(data, template, sigs, None, "alice-sub", servers=["board", "page"])
-    assert data["consent"]["apps"]["board"]["server"] is True
-    assert "server" not in data["consent"]["apps"]["page"]
-    seeder.record_consent(data, template, sigs, None, "alice-sub")
-    assert "server" not in data["consent"]["apps"]["board"]
+    _ignored, apps = seeder.record_consent(data, template, sigs, None, "alice-sub", agent=AGENT,
+                                           servers=["board", "page"])
+    assert apps["board"]["server"] is True
+    assert "server" not in apps["page"]
+    assert "apps" not in data["consent"]
+    _ignored, apps = seeder.record_consent(data, template, sigs, None, "alice-sub", agent=AGENT)
+    assert "server" not in apps["board"]
     board_item = next(i for i in items if i.slug == "board")
     flagged = {"sig": board_item.sig, "by": "alice-sub", "server": True}
     assert seeder.consent_reach(board_item, flagged, None) == {"consent_tree": board_item.tree_sha,
-                                                               "consent_server": True}
+                                                               "consent_server": True,
+                                                               "consent_recorded": False}
+    assert seeder.consent_reach(board_item, {**flagged, "reach": "team"}, None)["consent_recorded"] is True
     assert seeder.consent_reach(board_item, flagged, {"template_state": "opted_out"}) == {
-        "consent_tree": "", "consent_server": False}
+        "consent_tree": "", "consent_server": False, "consent_recorded": False}
 
 
 def test_a_consented_restore_of_a_template_copy_with_a_server_waits_for_a_person(agent_tree, tmp_path):
@@ -824,14 +850,14 @@ def test_a_consented_template_update_that_adds_a_server_waits_for_a_person(agent
     items = _template_apps(tdir)
     task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "admin")
     data = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
-    seeded = asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=items), data))
+    seeded = asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=items), data))
     assert seeded["seeded"] == ["board"], seeded
     (board / "server").mkdir()
     (board / "server" / "index.ts").write_text(SERVER)
     newer = _template_apps(tdir)
     data = {"consent": {"apps": {"board": {"sig": newer[0].sig, "by": "alice-sub", "at": "now"}}}}
     with patch.object(app_supervisor, "start", side_effect=AssertionError("an update never starts a server")):
-        seeded = asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=newer), data))
+        seeded = asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=newer), data))
     assert [p["slug"] for p in seeded["pending"]] == ["board"], seeded
     row = task_store.get_app_by_slug(AGENT, "", "board")
     assert row["pending_release"] == 2 and task_store.app_actions_approved(row)
@@ -864,21 +890,21 @@ def test_a_wake_held_while_an_update_waits_for_its_server_is_delivered_after_the
     with its manifest approved: a wake in the wait is held as an unapproved
     manifest's is, never dead, and the same delivery reaches the server
     once a person approved the release."""
-    from storage import db_app_deliveries as deliveries
+    from storage.apps import db_app_deliveries as deliveries
     me = {"id": "me", "label": "Me", "type": "platform", "method": "viewer.me"}
     tdir = tmp_path / "template"
     board = _folder(tdir / "apps" / "board", {"title": "Board", "actions": [me]})
     items = _template_apps(tdir)
     task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "admin")
     data = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
-    assert asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=items), data))["seeded"]
+    assert asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=items), data))["seeded"]
     (board / "app.json").write_text(json.dumps({"title": "Board", "actions": [me],
                                                 "handlers": {"on_trigger": ["ping"]}}))
     (board / "server").mkdir()
     (board / "server" / "index.ts").write_text(HANDLER_SERVER)
     newer = _template_apps(tdir)
     data = {"consent": {"apps": {"board": {"sig": newer[0].sig, "by": "alice-sub", "at": "now"}}}}
-    seeded = asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=newer), data))
+    seeded = asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=newer), data))
     assert [p["slug"] for p in seeded["pending"]] == ["board"], seeded
     row = task_store.get_app_by_slug(AGENT, "", "board")
     assert task_store.app_actions_approved(row) and row["pending_release"] == 2
@@ -956,7 +982,7 @@ def test_a_restore_no_consent_covers_that_brings_a_server_waits(agent_tree, tmp_
     _template_copy(agent_tree, tmp_path, server=False)
     from services.apps import app_lifecycle
     asyncio.run(app_lifecycle.purge(task_store.get_app_by_slug(AGENT, "alice", "home")))
-    source = seeder.seed_source_dir(AGENT, "home")
+    source = seeder.seed_source_dir(AGENT, "home", "user")
     (source / "server").mkdir()
     (source / "server" / "index.ts").write_text(SERVER)
     with patch.object(app_supervisor, "start", side_effect=AssertionError("nothing starts")):
@@ -976,8 +1002,21 @@ def test_an_honest_shared_seed_with_a_server_goes_live_with_no_card(agent_tree, 
     task_store.upsert_user("alice-sub", "alice-sub@test.com", "Alice", "admin")
     data = {"consent": {"apps": {"board": {"sig": items[0].sig, "by": "alice-sub", "at": "now"}}}}
     with patch.object(app_supervisor, "start", side_effect=AssertionError("a seed never starts a server")):
-        seeded = asyncio.run(seeder.seed_shared(AGENT, SimpleNamespace(slug="ops-team", apps=items), data))
+        seeded = asyncio.run(_seed_shared(SimpleNamespace(slug="ops-team", apps=items), data))
     assert seeded["seeded"] == ["board"], seeded
     row = task_store.get_app_by_slug(AGENT, "", "board")
     assert row["release_path"] and not row["pending_release"]
     assert releases.code_sha(releases.app_release_dir(row) / "1") == items[0].tree_sha
+
+
+def test_a_seed_whose_keys_wait_names_who_approves_them():
+    """A seeded release with keys waits once a consent no longer decides
+    the app: its report names the manager (the owner on a personal copy),
+    and a refusal or a missing key is named first."""
+    from services.apps import outside_reach
+    keys = {"brings_secrets": True}
+    assert seeder.waits_because("", keys, "") == outside_reach.LOWERS_MANAGER
+    assert seeder.waits_because("", keys, "alice") == outside_reach.LOWERS_OWNER
+    assert seeder.waits_because("The consent is gone.", keys, "") == "The consent is gone."
+    assert seeder.waits_because("", {**keys, "waiting": "A key has no value."}, "") == "A key has no value."
+    assert seeder.waits_because("", {"brings_secrets": False}, "") == ""

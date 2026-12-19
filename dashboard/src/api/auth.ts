@@ -2,6 +2,7 @@
 import type { AgentRole, PlatformRole } from '../lib/permissions'
 import { callNative, hasNativeBridge, openNativeBrowser } from '../lib/nativeBridge'
 import { isNativePlatform } from '../audio/types'
+import { detailSentence } from '../lib/http/serverSentence'
 
 export interface User {
   sub: string
@@ -129,7 +130,7 @@ function waitWords(seconds: number): string {
  * `fallback`. */
 async function startRefusal(res: Response, fallback: string): Promise<Error> {
   const d = await res.json().catch(() => ({}))
-  let message = typeof d?.detail === 'string' && d.detail ? d.detail : fallback
+  let message = detailSentence(d?.detail) || fallback
   const wait = Number(res.headers?.get?.('Retry-After') ?? '')
   if (Number.isInteger(wait) && wait > 0) message += ` Try again in ${waitWords(wait)}.`
   return new Error(message)
@@ -169,7 +170,7 @@ export async function startLogin(): Promise<void> {
 }
 
 /** What the OIDC callback did: a login (the session is set), or a confirm
- * (SHARING.md "The confirm": no session changes hands; the one-shot
+ * (no session changes hands; the one-shot
  * token goes back to the page that started it). */
 export type CallbackResult =
   | { kind: 'login'; user: User }
@@ -189,13 +190,13 @@ export async function handleCallback(code: string, state: string): Promise<Callb
     // server's reason rides along as `detail` for the page or the popover.
     const d = await res.json().catch(() => ({}))
     const err = new Error('ACCESS_DENIED') as Error & { detail?: string }
-    err.detail = typeof d.detail === 'string' ? d.detail : undefined
+    err.detail = detailSentence(d.detail) || undefined
     throw err
   }
   if (res.status === 402) throw new Error('USER_LIMIT_REACHED')
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || 'Could not finish the sign-in')
+    throw new Error(detailSentence(detail.detail) || 'Could not finish the sign-in')
   }
   const data = await res.json()
   if (data.purpose === 'confirm') {
@@ -204,7 +205,7 @@ export async function handleCallback(code: string, state: string): Promise<Callb
   return { kind: 'login', user: data.user }
 }
 
-/** The identity-provider confirm (SHARING.md): a login round trip to the
+/** The identity-provider confirm: a login round trip to the
  * provider that comes back to `returnTo` as a confirm token. Leaves the
  * page: on the web the whole tab goes to the provider, on Android the
  * system browser opens and the deep link brings the app back. */
@@ -216,7 +217,7 @@ export async function startOidcConfirm(returnTo: string): Promise<void> {
   if (res.status === 404) throw new Error('This platform needs an update to confirm with your identity provider.')
   if (!res.ok) {
     const d = await res.json().catch(() => ({}))
-    throw new Error(typeof d.detail === 'string' ? d.detail : 'Could not start the confirmation')
+    throw new Error(detailSentence(d.detail) || 'Could not start the confirmation')
   }
   const { url } = await res.json()
   if (isNative && hasNativeBridge()) {
@@ -239,9 +240,23 @@ export async function localLogin(
   })
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || 'Login failed')
+    throw new Error(detailSentence(detail.detail) || 'Login failed')
   }
   return res.json()
+}
+
+// A second sign-in step that can never complete (the password changed while
+// the person was signing in, or the step ran out): the server marks its
+// answer, and the sign-in page goes back to its first step.
+
+export const START_AGAIN = 'start_again'
+
+export class StartAgainError extends Error {}
+
+/** The error a refused sign-in answer throws, marked when the step can never complete. */
+export function signInError(body: { detail?: string; [START_AGAIN]?: boolean }, fallback: string): Error {
+  const message = detailSentence(body.detail) || fallback
+  return body[START_AGAIN] ? new StartAgainError(message) : new Error(message)
 }
 
 export async function verify2FA(
@@ -255,7 +270,7 @@ export async function verify2FA(
   })
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || '2FA verification failed')
+    throw signInError(detail, '2FA verification failed')
   }
   const data = await res.json()
   return data.user
@@ -280,7 +295,7 @@ export async function setupFirstUser(
   })
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || 'Setup failed')
+    throw new Error(detailSentence(detail.detail) || 'Setup failed')
   }
   const data = await res.json()
   return { user: data.user, dashboardUrlCaptured: !!data.dashboard_url_captured }
@@ -309,18 +324,39 @@ export async function logout(): Promise<void> {
   window.location.href = data.logout_url || '/'
 }
 
-// An admin ends every sign-in and every running session's token of a
+// An admin ends every sign-in, API key and running session's token of a
 // person; their open tabs close within a moment.
-export async function signOutEverywhere(sub: string): Promise<{ sessions_closed: number }> {
+export async function signOutEverywhere(sub: string): Promise<{ status: string }> {
   const res = await apiFetch(`/v1/admin/users/${encodeURIComponent(sub)}/sign-out-everywhere`, {
     method: 'POST',
   })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))
-    throw new Error(data.detail || 'Sign out everywhere failed')
+    throw new Error(detailSentence(data.detail) || 'Sign out everywhere failed')
   }
   return res.json()
 }
+
+// --- Where a person is signed in ---
+
+/** One browser or app signed in to the dashboard. `id` names the row, never
+ *  the sign-in itself. */
+export interface SignIn {
+  id: string
+  device: string
+  last_used_at: string
+  current: boolean
+}
+
+export interface SignInList {
+  sign_ins: SignIn[]
+}
+
+/** The query key of the person's own list. */
+export const MY_SIGN_INS_KEY = ['my-sign-ins'] as const
+
+/** The query key of a person's list on the Users page. */
+export const signInsOfKey = (sub: string) => ['sign-ins-of', sub] as const
 
 // --- Password reset ---
 
@@ -334,15 +370,16 @@ export async function forgotPassword(email: string): Promise<string> {
   return data.message || 'If your email is registered, you will receive a reset link.'
 }
 
-export async function resetPassword(token: string, newPassword: string): Promise<void> {
+export async function resetPassword(token: string, newPassword: string,
+                                    signOutOthers = false): Promise<void> {
   const res = await fetch('/auth/reset-password', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token, new_password: newPassword }),
+    body: JSON.stringify({ token, new_password: newPassword, sign_out_others: signOutOthers }),
   })
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || 'Password reset failed')
+    throw new Error(detailSentence(detail.detail) || 'Password reset failed')
   }
 }
 
@@ -356,7 +393,7 @@ export async function acceptInvite(token: string, newPassword: string): Promise<
   })
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw new Error(detail.detail || 'Failed to activate account')
+    throw new Error(detailSentence(detail.detail) || 'Failed to activate account')
   }
   return res.json()
 }

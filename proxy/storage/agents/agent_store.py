@@ -4,6 +4,7 @@ All functions are synchronous (called via asyncio.to_thread from async code).
 Uses an in-memory cache for hot-path reads (agent lookups on every request).
 """
 
+import itertools
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 import config
 from auth import roles
 from core import layout
-from storage.agents import db_departments
+from storage.agents import db_departments, db_personas
 from storage.agents.schema import DEFAULT_EXECUTION_PATH
 from storage.pg import get_conn
 
@@ -23,9 +24,23 @@ _DEFAULT_ROLE_CHOICES = (roles.NO_ACCESS, *roles.AGENT_ROLES)
 
 logger = logging.getLogger(__name__)
 
-# In-memory cache: slug -> agent dict. Invalidated on every write.
-_cache: dict[str, dict] | None = None
+# In-memory cache: slug -> agent dict, with the generation it was read at.
+# Every write moves the generation on after its commit, and a read serves the
+# map only while its generation is the current one: a load whose read began
+# before a write's commit may store its map after that write, never serve it.
+_generations = itertools.count(1)
+_cache_generation = next(_generations)
+_cache: tuple[int, dict[str, dict]] | None = None
 _cache_lock = threading.Lock()
+# The agents paused on a hosted install's plan (``agents.paused_at``), held in
+# memory so a start never reads the database for it. Written only under
+# ``_paused_lock`` by the writers of the column (``storage/identity/db_seats``:
+# each holds the lock across its transaction and the store) and by an
+# agent's delete, so the set is always the last commit's. A row's dict never
+# carries the column, so no answer that returns an agent's row changes on any
+# install.
+_paused: frozenset[str] = frozenset()
+_paused_lock = threading.Lock()
 
 
 def _now() -> str:
@@ -63,25 +78,41 @@ def _run_hooks(hooks: list[Callable[[str], None]], event: str, slug: str) -> Non
 
 
 def _invalidate_cache():
-    global _cache
-    _cache = None
+    global _cache_generation
+    _cache_generation = next(_generations)
 
 
 def _get_cached() -> dict[str, dict]:
     """Return cached agents dict, populating from DB if needed."""
     global _cache
-    if _cache is not None:
-        return _cache
+    held = _cache
+    if held is not None and held[0] == _cache_generation:
+        return held[1]
     with _cache_lock:
-        if _cache is not None:
-            return _cache
-        agents = get_all_agents()
-        _cache = {a["slug"]: a for a in agents}
-        return _cache
+        held = _cache
+        if held is not None and held[0] == _cache_generation:
+            return held[1]
+        generation = _cache_generation
+        agents = {a["slug"]: a for a in get_all_agents()}
+        _cache = (generation, agents)
+        return agents
+
+
+def paused_slugs() -> frozenset[str]:
+    """The agents paused on a hosted install's plan, from memory."""
+    return _paused
+
+
+def store_paused(slugs) -> None:
+    """The paused set, as the caller's committed transaction left it. The
+    caller holds ``_paused_lock`` across that transaction and this store."""
+    global _paused
+    _paused = frozenset(slugs)
 
 
 def _row_to_dict(row: dict) -> dict:
     d = dict(row)
+    d.pop("paused_at", None)
     d["admin_only"] = bool(d["admin_only"])
     # ``collaborative`` ships with the visibility-modes column; coerce defensively
     # (older rows / partial selects default to True = collaborative).
@@ -162,7 +193,19 @@ def get_delegation_targets_detailed(agent_name: str) -> list[dict]:
         ]
 
 
-def set_delegation_targets(agent_name: str, targets: list[str]) -> None:
+# The one insert of a connection (``manual`` or ``department``), between two
+# agents that are there as it is written: the table has no foreign key, and a
+# row left for a name is held by the next agent of that name.
+_INSERT_TARGET = """
+    INSERT INTO agent_delegation_targets (agent_name, target_agent, source)
+    SELECT source.slug, target.slug, %s FROM agents source, agents target
+    WHERE source.slug = %s AND target.slug = %s
+    ON CONFLICT (agent_name, target_agent) DO NOTHING
+"""
+
+
+def set_delegation_targets(agent_name: str, targets: list[str],
+                           may_add: Callable[[str], bool] | None = None) -> str:
     """Replace the MANUAL delegation targets for an agent.
 
     Source-scoped: department-compiled rows are owned by the edge compiler
@@ -171,33 +214,41 @@ def set_delegation_targets(agent_name: str, targets: list[str]) -> None:
     every compiled edge for the agent). A target that already exists as a
     compiled row stays compiled (ON CONFLICT DO NOTHING) — the UI excludes
     locked compiled edges from the manual set, so this is defensive only.
+
+    ``may_add`` (pure: no store read inside the transaction) says whether the
+    saver may make a connection to a target. A wanted one that is neither
+    there now nor theirs to make changes nothing and is returned ("" when the
+    set was written). Only what they may make is inserted: a kept connection
+    stays by not being deleted, so one that another save or a recompile
+    removes meanwhile is not made again by this one.
     """
     with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT target_agent FROM agent_delegation_targets WHERE agent_name = %s",
+            (agent_name,),
+        ).fetchall()
+        there = {r["target_agent"] for r in rows}
+        wanted = list(dict.fromkeys(targets))
+        added = [t for t in wanted if may_add is None or may_add(t)]
+        for target in wanted:
+            if target not in there and target not in added:
+                return target
         conn.execute(
             "DELETE FROM agent_delegation_targets "
-            "WHERE agent_name = %s AND source = 'manual'",
-            (agent_name,),
+            "WHERE agent_name = %s AND source = 'manual' AND target_agent <> ALL(%s::text[])",
+            (agent_name, wanted),
         )
-        for target in targets:
-            conn.execute(
-                "INSERT INTO agent_delegation_targets "
-                "(agent_name, target_agent, source) "
-                "VALUES (%s, %s, 'manual') "
-                "ON CONFLICT (agent_name, target_agent) DO NOTHING",
-                (agent_name, target),
-            )
+        for target in added:
+            conn.execute(_INSERT_TARGET, ("manual", agent_name, target))
         conn.commit()
+    return ""
 
 
 def add_manual_delegation_target(agent_name: str, target: str) -> bool:
     """One manual edge, added without reading the set back (a card's tick
     beside the config page's whole-set save). True when the row is new."""
     with get_conn() as conn:
-        cur = conn.execute(
-            "INSERT INTO agent_delegation_targets (agent_name, target_agent, source) "
-            "VALUES (%s, %s, 'manual') ON CONFLICT DO NOTHING",
-            (agent_name, target),
-        )
+        cur = conn.execute(_INSERT_TARGET, ("manual", agent_name, target))
         conn.commit()
         return cur.rowcount > 0
 
@@ -209,19 +260,14 @@ def replace_department_edges(desired: set[tuple[str, str]]) -> None:
     per-department bookkeeping). Manual rows are never touched; a desired
     edge that already exists as a manual row stays manual, so it survives
     the department later retracting it (the user explicitly asked for it).
+    An edge of an agent that is gone is not made, and refuses nothing.
     """
     with get_conn() as conn:
         conn.execute(
             "DELETE FROM agent_delegation_targets WHERE source = 'department'"
         )
         for agent_name, target in sorted(desired):
-            conn.execute(
-                "INSERT INTO agent_delegation_targets "
-                "(agent_name, target_agent, source) "
-                "VALUES (%s, %s, 'department') "
-                "ON CONFLICT (agent_name, target_agent) DO NOTHING",
-                (agent_name, target),
-            )
+            conn.execute(_INSERT_TARGET, ("department", agent_name, target))
         conn.commit()
 
 
@@ -304,6 +350,7 @@ def create_agent(
     execution_paths: list[str] | None = None,
     team_account: bool = False,
     team_account_floor: str = "editor",
+    community_persona: str | None = None,
 ) -> dict:
     """Insert a new agent and return its record.
 
@@ -325,6 +372,10 @@ def create_agent(
     the shared agent spaces; non-collaborative agents are single-space
     (Personal only when scope=user, Shared only when scope=agent). See
     ``core/session/visibility.py``.
+
+    ``community_persona`` is the community's part of a catalog install's
+    persona (``storage/agents/db_personas.py``): written with the agent's
+    row in one transaction, so the agent is born with it. None: none.
     """
     if default_scope not in ("user", "agent"):
         raise ValueError(f"default_scope must be 'user' or 'agent', got {default_scope!r}")
@@ -346,6 +397,9 @@ def create_agent(
              collaborative, json.dumps(extras) if extras else "",
              bool(team_account), team_account_floor or "editor"),
         )
+        if community_persona is not None:
+            db_personas.put(conn, slug, version=community_template_version or "",
+                            text=community_persona, why="install", by_sub=created_by)
         conn.commit()
         row = conn.execute("SELECT * FROM agents WHERE slug = %s", (slug,)).fetchone()
         result = _row_to_dict(row)
@@ -372,6 +426,16 @@ def create_agent(
     return result
 
 
+def set_weekly_persona_update(slug: str, on: bool) -> bool:
+    """A manager's switch: whether the weekly update takes the community's
+    new text for this agent by itself. False when no such agent."""
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE agents SET weekly_persona_update = %s WHERE slug = %s", (on, slug))
+        conn.commit()
+    _invalidate_cache()
+    return cur.rowcount == 1
+
+
 def set_community_template_data(slug: str, data: dict) -> None:
     """Persist the parsed community-agent template as JSONB.
 
@@ -382,22 +446,71 @@ def set_community_template_data(slug: str, data: dict) -> None:
     items without going back to the catalog.
     """
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE agents SET community_template_data = %s::jsonb, updated_at = %s WHERE slug = %s",
-            (json.dumps(data), _now(), slug),
+        _write_template_data(conn, slug, data)
+        conn.commit()
+    _invalidate_cache()
+
+
+def _write_template_data(conn, slug: str, data: dict) -> None:
+    conn.execute(
+        "UPDATE agents SET community_template_data = %s::jsonb, updated_at = %s WHERE slug = %s",
+        (json.dumps(data), _now(), slug),
+    )
+
+
+#: The marks on a template record that a step writes alone.
+RECORD_MARKS = ("seen", "update_notified", "stopped", "held_checks")
+
+
+def mark_community_template(slug: str, version: str, field: str, value) -> bool:
+    """One of the record's marks (``RECORD_MARKS``: the daily notice's two,
+    what a stopped weekly update had changed, and the checks whose version
+    the weekly update held) on the record, in
+    one statement, only while the record still names ``version``: an update
+    or a weekly take that landed since keeps its own record. False when it
+    did not."""
+    if field not in RECORD_MARKS:
+        raise ValueError(f"not a mark of the record: {field!r}")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE agents SET community_template_data = jsonb_set(community_template_data, %s::text[], %s::jsonb)"
+            " WHERE slug = %s AND community_template_data->>'version' = %s",
+            ([field], json.dumps(value), slug, version),
         )
         conn.commit()
     _invalidate_cache()
+    return cur.rowcount == 1
 
 
 def set_community_template_version(slug: str, version: str) -> None:
     """The template version an agent now carries (a template update moves
     it last, after every piece it replaced)."""
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE agents SET community_template_version = %s, updated_at = %s WHERE slug = %s",
-            (version, _now(), slug),
-        )
+        _write_template_version(conn, slug, version)
+        conn.commit()
+    _invalidate_cache()
+
+
+def _write_template_version(conn, slug: str, version: str) -> None:
+    conn.execute(
+        "UPDATE agents SET community_template_version = %s, updated_at = %s WHERE slug = %s",
+        (version, _now(), slug),
+    )
+
+
+def move_template_version(slug: str, data: dict, version: str,
+                          persona_rows: list[tuple[str, str, str, str | None]], by_sub: str = "") -> None:
+    """An update's last write, in ONE transaction: the new record, the
+    persona's community rows ``(version, text, why, expected_sha)``, oldest
+    first, each the act of ``by_sub`` (empty for the weekly update), and the
+    version. So at rest the agent's community's part is the text of the
+    version its record names."""
+    with get_conn() as conn:
+        _write_template_data(conn, slug, data)
+        for row_version, text, why, expected in persona_rows:
+            db_personas.put(conn, slug, version=row_version, text=text, why=why, by_sub=by_sub,
+                            expected_sha=expected)
+        _write_template_version(conn, slug, version)
         conn.commit()
     _invalidate_cache()
 
@@ -582,6 +695,8 @@ def delete_agent(slug: str) -> bool:
         conn.execute("DELETE FROM user_agents WHERE agent = %s", (slug,))
         conn.execute("DELETE FROM agent_delegation_targets WHERE agent_name = %s", (slug,))
         conn.execute("DELETE FROM agent_delegation_targets WHERE target_agent = %s", (slug,))
+        # Its tool jobs hold its people's words; a running one stops at its next beat.
+        conn.execute("DELETE FROM tool_jobs WHERE agent = %s", (slug,))
         # A department's place the agent filled is emptied, never left naming
         # a slug a later agent may take.
         conn.execute("UPDATE department_set_members SET agent = '' WHERE agent = %s", (slug,))
@@ -611,6 +726,13 @@ def delete_agent(slug: str) -> bool:
             (slug,),
         )
         conn.execute("DELETE FROM notifications WHERE agent_slug = %s", (slug,))
+        # A notice delivered with no scheduled notification behind it (a run's,
+        # a kept copy's) stays in its person's inbox.
+        # The merge bases of the libraries it read and served, in this
+        # transaction: a new agent of the same name merges from none, also
+        # when the server stops before the mirror's teardown runs.
+        conn.execute("DELETE FROM library_mirror_state WHERE consumer_agent = %s OR source_agent = %s",
+                     (slug, slug))
         # Chats + their search index. chat_messages / chat_plans / media_tokens
         # cascade off the chats delete via their chat_id FK; chat_search has no FK.
         conn.execute("DELETE FROM chat_search WHERE agent = %s", (slug,))
@@ -623,10 +745,11 @@ def delete_agent(slug: str) -> bool:
         # task-session artifacts) — their files live under the agent folder
         # being removed, so the rows would only ever serve 404s.
         conn.execute("DELETE FROM media_tokens WHERE agent = %s", (slug,))
+        conn.execute("DELETE FROM wopi_document_bases WHERE agent = %s", (slug,))
         # Pinned apps registry (shared + every user's personal rows —
         # their HTML files live under the agent folder being removed).
         conn.execute("DELETE FROM pinned_apps WHERE agent = %s", (slug,))
-        # Shares that place apps of OTHER agents here (SHARING.md): the
+        # Shares that place apps of OTHER agents here: the
         # agent's own shares cascaded with its rows above; a person's app
         # accepted into this agent returns to their section unplaced.
         from storage.sharing import share_store
@@ -655,7 +778,7 @@ def delete_agent(slug: str) -> bool:
         # Task-run history + per-agent usage/cost ledger.
         conn.execute("DELETE FROM task_runs WHERE agent = %s", (slug,))
         conn.execute("DELETE FROM usage_records WHERE agent = %s", (slug,))
-        # Checks (CHECKS.md): the index and the settings cascade off the
+        # Checks: the index and the settings cascade off the
         # agents FK; the verdict store has none.
         conn.execute("DELETE FROM check_verdicts WHERE agent = %s", (slug,))
         # Webhook trigger subscriptions. The endpoint's cleanup_agent_subscriptions
@@ -675,6 +798,8 @@ def delete_agent(slug: str) -> bool:
         conn.commit()
         deleted = cursor.rowcount > 0
     _invalidate_cache()
+    with _paused_lock:
+        store_paused(_paused - {slug})
     # The quota release (services/agents/agent_provisioning.py).
     if deleted:
         _run_hooks(_deleted_hooks, "deleted", slug)

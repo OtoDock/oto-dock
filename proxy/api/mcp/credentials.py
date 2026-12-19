@@ -24,7 +24,7 @@ from auth.providers import (
     require_auth,
     require_user,
 )
-from services.mcp import account_context, mcp_registry
+from services.mcp import account_context, mcp_registry, tool_listing
 from services.oauth import credential_resolver, github_apps, oauth_account_store
 from storage import database as task_store
 from storage.agents import agent_store
@@ -80,6 +80,24 @@ class SetAgentBindingRequest(BaseModel):
 def _get_cred_schema(mcp_name: str) -> dict | None:
     """Get credential schema from manifest."""
     return mcp_registry.get_credential_schema(mcp_name)
+
+
+def _own_keys(manifest: "McpManifest | None") -> set[str]:
+    """The settings a person's own value may stand for on this tool's card
+    and save: its marked rows (``mcp_manifest_types.own_settings``), never
+    a key that is one of the account's fields or that any row or field
+    calls a password, whatever the package marks. A key that is no text
+    names nothing."""
+    rows = [f for f in (manifest.config if manifest else []) if isinstance(f.key, str)]
+    marked = {f.key for f in rows if f.user_overridable}
+    if manifest is None or not marked:
+        return set()
+    fields = [f for f in manifest.credentials.fields or []
+              if isinstance(f, dict) and isinstance(f.get("key"), str)]
+    account = {f["key"] for f in fields}
+    secret = {f["key"] for f in fields if f.get("input_type") == "password"}
+    secret |= {f.key for f in rows if f.input_type == "password"}
+    return marked - account - secret
 
 
 def _is_app_credential(name: str) -> bool:
@@ -210,9 +228,7 @@ async def list_my_integrations(
     # yet — surfacing it adds noise to the Integrations page. Every placement:
     # a tool that loads only on a remote machine (an app connector) needs the
     # person's account as much as any other. A tool with no account of its
-    # own is not listed: a person has nothing to set on its card (a
-    # ``user_overridable`` config row is listed on an account's card but
-    # nothing stores a person's value for it).
+    # own is not listed: a person has nothing to set on its card.
     for agent_name in user_agents:
         enabled = await asyncio.to_thread(
             mcp_registry.get_agent_mcps_all_placements, agent_name,
@@ -268,6 +284,9 @@ async def list_my_integrations(
             credential_store.list_service_agent_bindings, mcp_name,
         )
         service_rows = [b for b in service_rows if b.get("account_owner_sub") == user.sub]
+        # The settings each person may set (``mcp_manifest_types.own_settings``):
+        # an account's own value of one of them, never a credentials field's.
+        marked = _own_keys(manifest)
         for acc in accounts_raw:
             acc_creds = await asyncio.to_thread(
                 credential_store.get_user_credentials,
@@ -305,7 +324,8 @@ async def list_my_integrations(
                 "display_email": acc.get("display_email", "") or acc_creds.get(email_key, ""),
                 "is_default": acc["is_default"],
                 "created_at": acc["created_at"],
-                "configured_keys": list(acc_creds.keys()),
+                "configured_keys": [k for k in acc_creds if k not in marked],
+                "own_values": {k: v for k, v in acc_creds.items() if k in marked and v},
                 # A GitHub-App account: the kind and the installations the
                 # person can reach (the card lists them and offers the
                 # install page); absent on every other account.
@@ -340,17 +360,20 @@ async def list_my_integrations(
                 "flow": flow,
             })
 
-        # Build user-overridable config fields with admin defaults
-        overridable_config = []
-        if manifest:
-            admin_defaults = mcp_store.get_mcp_config_values(mcp_name)
+        # The settings each person may set, each with the value in effect when
+        # a person sets none: the admin's, else the tool's own.
+        overridable_config: list[dict[str, str]] = []
+        if manifest and marked:
+            in_effect = mcp_registry.effective_config(manifest, mcp_store.get_mcp_config_values(mcp_name))
             for f in manifest.config:
-                if f.user_overridable:
+                if f.key in marked and f.key not in {c["key"] for c in overridable_config}:
+                    value = in_effect.get(f.key, "")
                     overridable_config.append({
                         "key": f.key,
                         "label": f.label,
                         "input_type": f.input_type,
-                        "default_value": admin_defaults.get(f.key, f.default),
+                        "description": f.description,
+                        "default_value": value,
                     })
 
         # Per-agent binding candidates. Two filters, both required:
@@ -476,7 +499,7 @@ async def set_my_integration(
     if not cred_info or cred_info.get("type") != "per_user":
         raise HTTPException(400, f"'{mcp_name}' is not a per-user MCP")
     if cred_info.get("oauth"):
-        raise HTTPException(400, f"'{mcp_name}' uses OAuth — connect via Settings page")
+        raise HTTPException(400, f"{mcp_name} signs in through its provider. Connect it in User Settings, Integrations.")
 
     # Every required field must be in this save or already on the account
     # (an edit that adds an optional field alone keeps the rest); a field
@@ -492,14 +515,17 @@ async def set_my_integration(
     if missing:
         raise HTTPException(400, f"Missing required credentials: {', '.join(sorted(missing))}")
 
-    # Filter to only allow known keys
-    allowed_keys = {f["key"] for f in cred_info.get("fields", [])} | {
-        f["key"] for f in cred_info.get("server_config_fields", [])
-    }
-    filtered = {k: v for k, v in body.credentials.items() if k in allowed_keys}
+    # Only the credentials fields and the settings each person may set; an
+    # emptied setting loses its row, so the admin's value counts again.
+    manifest = mcp_registry.get_manifest(mcp_name)
+    marked = _own_keys(manifest)
+    allowed_keys = {f["key"] for f in cred_info.get("fields", [])} | marked
+    filtered = {k: v for k, v in body.credentials.items()
+                if k in allowed_keys and not (k in marked and not v)}
+    cleared = [k for k, v in body.credentials.items() if k in marked and not v]
 
     await asyncio.to_thread(
-        credential_store.set_user_credentials,
+        functools.partial(credential_store.set_user_credentials, clear=cleared),
         user.sub, mcp_name, filtered, label,
     )
     # For plain-credential MCPs that carry an email field, mirror to
@@ -512,6 +538,7 @@ async def set_my_integration(
                 user.sub, mcp_name, label, filtered[k],
             )
             break
+    tool_listing.credential_arrived(mcp_name, person=user.sub)
 
     return {"status": "ok", "mcp_name": mcp_name, "account_label": label}
 
@@ -567,6 +594,7 @@ async def set_default_account(
         raise HTTPException(
             404, f"Account '{body.account_label}' not found for {mcp_name}",
         )
+    tool_listing.credential_arrived(mcp_name, person=user.sub)
     return {"status": "ok"}
 
 
@@ -584,6 +612,10 @@ async def set_agent_binding(
     """
     await _own_choice_gates(user, mcp_name, body.agent_name, body.account_label)
     await _check_own_reach(body, mcp_name, user)
+    before = await asyncio.to_thread(
+        credential_store.get_account_agent_binding, user.sub, mcp_name, body.agent_name,
+        body.account_label,
+    )
     ok = await asyncio.to_thread(
         functools.partial(
             credential_store.set_account_agent_binding,
@@ -595,10 +627,13 @@ async def set_agent_binding(
         raise HTTPException(
             404, f"Account '{body.account_label}' not found for {mcp_name}",
         )
+    tool_listing.credential_arrived(mcp_name, agents=(body.agent_name,), person=user.sub)
     row = await asyncio.to_thread(
         credential_store.get_account_agent_binding, user.sub, mcp_name, body.agent_name,
         body.account_label,
     )
+    if github_apps.reach_digest(row) != github_apps.reach_digest(before):
+        await github_apps.reach_changed(mcp_name, body.agent_name, user.sub, body.account_label, personal=True)
     return {
         "status": "ok",
         "repositories": list(row.repositories) if row else [],
@@ -741,10 +776,14 @@ async def remove_agent_binding(
     set is empty (idempotent).
     """
     await _assigned_gate(user, agent_name)
+    labels = {r["account_label"] for r in await asyncio.to_thread(
+        credential_store.list_agent_account_bindings, user.sub, mcp_name) if r["agent_name"] == agent_name}
     await asyncio.to_thread(
         credential_store.remove_account_agent_binding,
         user.sub, mcp_name, agent_name,
     )
+    from services.oauth import github_scoped
+    await github_scoped.mark_left(mcp_name, {(user.sub, label) for label in labels})
     return {"status": "ok"}
 
 
@@ -1036,6 +1075,8 @@ async def set_infra_integration(
         from auth.oauth_providers import github_app
         github_app.forget_jwts()
         await asyncio.to_thread(github_apps.mark_installation_tokens_for_remint, github_app_provider)
+    if is_infra:
+        tool_listing.credential_arrived(mcp_name)
 
     return {"status": "ok", "mcp_name": mcp_name}
 

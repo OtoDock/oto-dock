@@ -1,7 +1,7 @@
 """Versioned file-sync base state — the ``base`` of the 3-way merge.
 
 One row per ``(machine_id, agent_slug, rel_path)``: the hash the platform last
-**converged** with that satellite for that file. ``core/remote/file_sync.py::diff_manifests``
+**converged** with that satellite for that file. ``core/remote/sync/merge.py::diff_manifests``
 reads it to tell who changed since the last sync (platform / satellite / neither),
 which is what turns "proxy-always-wins" into "newest-version-wins".
 
@@ -11,7 +11,8 @@ it is reconciled from every manifest, so a stale or missing row degrades to
 ``services/infra/file_bookkeeping.py`` reads the rows to know WHICH paths a
 machine holds; what authorizes a delete is still the tombstone it writes.) ``base_mtime`` is the PLATFORM file's mtime
 (platform clock) — a re-hash-cache hint, NOT a merge input (the merge attributes
-by hash, not time).
+by hash, not time). The scan reads it to tell a copy that came back after a
+delete from one a push carried from before it (``came_back_after``).
 
 All functions are synchronous (called via ``asyncio.to_thread`` from async code).
 The pooled connection commits on clean context exit (see ``storage/pg.py``).
@@ -67,6 +68,18 @@ def get_one(
     return (row["base_hash"], row["base_mtime"]) if row is not None else None
 
 
+def bases_of_other_cases(machine_id: str, agent_slug: str, rel_path: str) -> dict[str, str]:
+    """``{rel_path: base_hash}`` of the other names of one (machine, agent) that
+    differ from ``rel_path`` by case alone (the caller folds them exactly)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT rel_path, base_hash FROM sync_state "
+            "WHERE machine_id=%s AND agent_slug=%s AND lower(rel_path)=lower(%s) AND rel_path<>%s",
+            (machine_id, agent_slug, rel_path, rel_path),
+        ).fetchall()
+    return {r["rel_path"]: r["base_hash"] for r in rows}
+
+
 def record_one(
     machine_id: str, agent_slug: str, rel_path: str,
     base_hash: str, base_mtime: float,
@@ -114,6 +127,22 @@ def paths_for_agent(agent_slug: str) -> dict[str, str]:
             (agent_slug,),
         ).fetchall()
     return {r["rel_path"]: r["updated_at"] for r in rows}
+
+
+def came_back_after(agent_slug: str, rel_path: str, deleted_at: str, deleted_at_mtime: float) -> bool:
+    """Whether a paired machine converged on ``rel_path`` after a delete
+    recorded at ``deleted_at``, on a copy no older than the delete
+    (``deleted_at_mtime``). A row written later on a copy from before the
+    delete (a push that landed after it) says nothing came back. A row with
+    no copy time (``base_mtime`` 0) is dated by when it was written."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM sync_state s JOIN remote_machines m ON m.id = s.machine_id "
+            "WHERE s.agent_slug=%s AND s.rel_path=%s AND s.updated_at > %s "
+            "AND (s.base_mtime <= 0 OR s.base_mtime >= %s) LIMIT 1",
+            (agent_slug, rel_path, deleted_at, deleted_at_mtime),
+        ).fetchone()
+    return row is not None
 
 
 def agents_with_paths() -> set[str]:

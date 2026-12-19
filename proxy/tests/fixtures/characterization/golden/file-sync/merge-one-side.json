@@ -1,0 +1,744 @@
+{
+ "a viewer may not delete it": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/gone.md",
+     "sha256:v1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v1",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "an empty file is never read as deleted": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/gone.md",
+     "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "config is never read as deleted": {
+  "case": {
+   "base": {
+    "config/agent.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "push_only_dirs": [],
+    "target_role": "manager",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "config/agent.md",
+     "sha256:v1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v1",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "config/agent.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "gone on both sides, a base left": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": null,
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": true,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "gone on both sides, a tombstone left": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ],
+   "tombstones": {
+    "workspace/gone.md": 5.0
+   }
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "only on the machine, a viewer's": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 1.0,
+     "path": "workspace/gone.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "only on the machine, no tombstone": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 1.0,
+     "path": "workspace/gone.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v3",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "re-created on the machine after the delete": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 200.0,
+     "path": "workspace/gone.md"
+    }
+   ],
+   "tombstones": {
+    "workspace/gone.md": 100.0
+   }
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v3",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": true,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "re-created, but a viewer's": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 200.0,
+     "path": "workspace/gone.md"
+    }
+   ],
+   "tombstones": {
+    "workspace/gone.md": 100.0
+   }
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the delete wins inside the margin": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 101.0,
+     "path": "workspace/gone.md"
+    }
+   ],
+   "tombstones": {
+    "workspace/gone.md": 100.0
+   }
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v3",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": true,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the delete wins with no clock offset": {
+  "case": {
+   "base": {
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    },
+    {
+     "hash": "sha256:v3",
+     "mtime": 900.0,
+     "path": "workspace/gone.md"
+    }
+   ],
+   "tombstones": {
+    "workspace/gone.md": 100.0
+   }
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": null,
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": "deleted",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": true,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "delete_satellite",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the machine deleted it": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/gone.md",
+     "sha256:v1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": null,
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": "deleted",
+     "capture_side": "platform",
+     "capture_told": true,
+     "clear_base": true,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "delete_platform",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the machine's tree is empty": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/gone.md",
+     "sha256:v1",
+     1.0
+    ]
+   ],
+   "remote": []
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v1",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/gone.md"
+    },
+    {
+     "base_hash": "sha256:keep",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/keep.txt"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the platform edited it since": {
+  "case": {
+   "base": {
+    "workspace/gone.md": [
+     "sha256:v1",
+     1.0
+    ],
+    "workspace/keep.txt": [
+     "sha256:keep",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/keep.txt",
+     "sha256:keep",
+     1.0
+    ],
+    [
+     "workspace/gone.md",
+     "sha256:v2",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:keep",
+     "mtime": 1.0,
+     "path": "workspace/keep.txt"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:v2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/gone.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ }
+}

@@ -84,12 +84,12 @@ export default function CollapsedCard({
         aria-expanded={open}
         aria-controls={bodyId}
         className={`w-full text-left rounded-control ${buttonClassName} hover:bg-surface-hover transition-colors
-                   focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring/60`}
+                   focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-focus-ring/60`}
       >
         <span className="flex items-center gap-2 min-w-0">
           {header}
           <svg
-            className={`ml-auto w-4 h-4 shrink-0 text-tertiary transition-transform ${open ? 'rotate-90' : ''}`}
+            className={`ml-auto w-4 h-4 shrink-0 text-tertiary transition-transform motion-reduce:transition-none ${open ? 'rotate-90' : ''}`}
             fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"
           >
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />

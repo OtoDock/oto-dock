@@ -51,6 +51,17 @@ _JWT_RENEW_BEFORE_S = 60
 _PAGE = 100
 _MAX_INSTALLATION_PAGES = 5
 _MAX_REPOSITORY_PAGES = 2
+# One GraphQL query asks for this many repositories at most, one alias each.
+GRAPHQL_BATCH = 100
+# What a GraphQL lookup of one repository answered: found, refused by
+# GitHub (``FORBIDDEN`` or ``NOT_FOUND`` at its alias), or anything else.
+FOUND = "found"
+REFUSED = "refused"
+UNREAD = "unread"
+_GRAPHQL_REFUSALS = frozenset({"FORBIDDEN", "NOT_FOUND"})
+# GitHub's "not now" to a user token: a limit, by REST or by GraphQL.
+RATE_LIMITED = "rate_limited"
+_GRAPHQL_LIMIT = "RATE_LIMITED"
 
 # The bundle keys the slug and the name are written under after a save.
 APP_SLUG_KEY = "GITHUB_APP_SLUG"
@@ -80,6 +91,27 @@ class GitHubApp:
     @property
     def issuer(self) -> str:
         return self.client_id or self.app_id
+
+
+@dataclass
+class RepositoryListing:
+    """One installation's repositories as GitHub lists them for a user
+    token: their full names, the ones GitHub marks public (a repository
+    whose ``private`` is not ``false`` is not among them), GitHub's
+    ``total_count`` (None when it did not say), its
+    ``repository_selection``, and whether the listing stopped at its
+    bound."""
+
+    names: list[str] = field(default_factory=list)
+    public: frozenset[str] = frozenset()
+    total_count: int | None = None
+    selection: str = ""
+    truncated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        """Every repository GitHub counts is listed."""
+        return not self.truncated and self.total_count == len(self.names)
 
 
 @dataclass
@@ -260,7 +292,7 @@ def verify_app_credentials(creds: dict[str, str], fields: list[dict[str, Any]]) 
         raise ValueError(f"GitHub answered {exc.status} to the app's own request") from exc
     if str(info.get("id") or "") != app.app_id:
         raise ValueError(
-            f"The key belongs to another app (GitHub says {info.get('id')}, the form says {app.app_id})",
+            f"This key belongs to another GitHub App. GitHub says {info.get('id')}, and the form says {app.app_id}.",
         )
     out = dict(creds)
     for f in fields:
@@ -348,24 +380,50 @@ def get_hook_delivery(app: GitHubApp, delivery_id: int) -> dict[str, Any]:
 # As the person (the user token)
 # ---------------------------------------------------------------------------
 
+def _limited(resp: httpx.Response) -> bool:
+    """GitHub's "not now": a 429, or a 403 that carries one of its limit
+    headers or says so in its message."""
+    return resp.status_code == 429 or (resp.status_code == 403 and (
+        resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
+        or "rate limit" in _message(resp).lower()))
+
+
 def _user_refused(action: str, resp: httpx.Response) -> OAuthTokenError:
-    code = INVALID_GRANT if resp.status_code == 401 else f"http_{resp.status_code}"
+    code = (INVALID_GRANT if resp.status_code == 401 else RATE_LIMITED if _limited(resp)
+            else f"http_{resp.status_code}")
     return OAuthTokenError(PROVIDER_ID, action, code, _message(resp), resp.status_code)
 
 
-def _paged(action: str, path: str, *, token: str, key: str, pages: int) -> list[dict[str, Any]]:
+def _count(payload: dict[str, Any]) -> int | None:
+    value = payload.get("total_count")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _waits(timeout: float | None) -> dict[str, Any]:
+    """A call's own wait for each step, when it has one shorter than the client's."""
+    return {"timeout": timeout} if timeout else {}
+
+
+def _paged(
+    action: str, path: str, *, token: str, key: str, pages: int, timeout: float | None = None,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Up to ``pages`` pages of ``key``'s rows, with GitHub's
+    ``total_count`` of the last page read (None when it did not say)."""
     out: list[dict[str, Any]] = []
+    total: int | None = None
     for page in range(1, pages + 1):
-        resp = _request(action, "GET", path, token=token, params={"per_page": _PAGE, "page": page})
+        resp = _request(action, "GET", path, token=token, params={"per_page": _PAGE, "page": page},
+                        **_waits(timeout))
         payload = _json(resp)
         if resp.status_code != 200 or not isinstance(payload, dict):
             raise _user_refused(action, resp)
+        total = _count(payload)
         items = payload.get(key)
         rows = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
         out.extend(rows)
         if len(rows) < _PAGE:
             break
-    return out
+    return out, total
 
 
 def _account_of(inst: dict[str, Any]) -> dict[str, Any]:
@@ -413,34 +471,115 @@ def installation_record(
     }
 
 
-def list_installation_repositories(user_token: str, installation_id: int) -> tuple[list[str], str, bool]:
-    """The repositories of an installation the person can reach (``GET
-    /user/installations/{id}/repositories``), at most two pages (the third
-    value says the list was cut there), and GitHub's
+def list_installation_repositories(
+    user_token: str, installation_id: int, *, limit: int = _PAGE * _MAX_REPOSITORY_PAGES,
+    timeout: float | None = None,
+) -> RepositoryListing:
+    """The repositories of an installation a user token reaches (``GET
+    /user/installations/{id}/repositories``), ``limit`` at most (pages of
+    100; ``truncated`` says the listing stopped there), with GitHub's
+    ``total_count``, which repositories are public, and its
     ``repository_selection`` (``all`` means the list is what the person
-    sees, not the installation's bound)."""
+    sees, not the installation's bound). GitHub lists the whole
+    installation even for a token it narrowed to some of its repositories.
+    ``timeout``: the wait for each step of each call, when it is shorter
+    than the client's own (the same in the two readers below)."""
+    listing = RepositoryListing()
     names: list[str] = []
-    selection = ""
-    truncated = False
-    for page in range(1, _MAX_REPOSITORY_PAGES + 1):
+    public: set[str] = set()
+    page_names: list[str] = []
+    pages = max(1, -(-int(limit) // _PAGE))
+    for page in range(1, pages + 1):
         resp = _request(
             "repositories", "GET", f"/user/installations/{int(installation_id)}/repositories",
-            token=user_token, params={"per_page": _PAGE, "page": page},
+            token=user_token, params={"per_page": _PAGE, "page": page}, **_waits(timeout),
         )
         payload = _json(resp)
         if resp.status_code != 200 or not isinstance(payload, dict):
             raise _user_refused("repositories", resp)
-        selection = str(payload.get("repository_selection") or selection)
+        listing.selection = str(payload.get("repository_selection") or listing.selection)
+        listing.total_count = _count(payload)
         rows = payload.get("repositories")
-        page_names = [
-            str(r.get("full_name") or "") for r in rows if isinstance(r, dict) and r.get("full_name")
-        ] if isinstance(rows, list) else []
+        page_names = []
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("full_name"):
+                name = str(row["full_name"])
+                page_names.append(name)
+                if row.get("private") is False:
+                    public.add(name)
         names.extend(page_names)
         if len(page_names) < _PAGE:
             break
     else:
-        truncated = len(page_names) == _PAGE
-    return names, selection, truncated
+        listing.truncated = len(page_names) == _PAGE
+    listing.names = names
+    listing.public = frozenset(public)
+    return listing
+
+
+def token_installations(user_token: str, *, timeout: float | None = None) -> tuple[list[dict[str, Any]], bool]:
+    """The installations GitHub names for a user token (``GET
+    /user/installations``), and whether that listing is complete (its rows
+    number GitHub's ``total_count``). A token GitHub narrowed still names
+    every installation of the person."""
+    rows, total = _paged("installations", "/user/installations", token=user_token,
+                         key="installations", pages=_MAX_INSTALLATION_PAGES, timeout=timeout)
+    return rows, total == len(rows)
+
+
+def read_repositories(user_token: str, names: list[str], *, timeout: float | None = None) -> dict[str, str]:
+    """What GitHub's GraphQL answers a user token for each ``owner/name``:
+    ``FOUND``, ``REFUSED`` (null with GitHub's ``FORBIDDEN`` or
+    ``NOT_FOUND`` at its alias) or ``UNREAD`` (any other answer). One query
+    per 100 names, one ``repository(owner, name)`` alias each, the names
+    passed as variables. ``OAuthTokenError`` when a query is not answered,
+    or answered with GitHub's limit or another error than a refusal
+    (``RATE_LIMITED`` or ``unreachable``: GitHub said nothing of the names)."""
+    out: dict[str, str] = {}
+    unique = list(dict.fromkeys(names))
+    for start in range(0, len(unique), GRAPHQL_BATCH):
+        batch = unique[start:start + GRAPHQL_BATCH]
+        params: list[str] = []
+        fields: list[str] = []
+        variables: dict[str, str] = {}
+        for i, full in enumerate(batch):
+            owner, _, name = full.partition("/")
+            params.append(f"$o{i}: String!, $n{i}: String!")
+            fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{ id }}")
+            variables[f"o{i}"] = owner
+            variables[f"n{i}"] = name
+        query = f"query({', '.join(params)}) {{ {' '.join(fields)} }}"
+        resp = _request("graphql", "POST", "/graphql", token=user_token,
+                        json={"query": query, "variables": variables}, **_waits(timeout))
+        payload = _json(resp)
+        if resp.status_code != 200 or not isinstance(payload, dict):
+            raise _user_refused("graphql", resp)
+        data = payload.get("data")
+        listed = payload.get("errors")
+        errors = listed if isinstance(listed, list) else []
+        seen = {str(e.get("type") or "") for e in errors if isinstance(e, dict)}
+        if not isinstance(data, dict) or (listed is not None and not isinstance(listed, list)) \
+                or seen - _GRAPHQL_REFUSALS:
+            # A limit, a timeout or a fault of GitHub's: it did not answer for these names.
+            raise OAuthTokenError(PROVIDER_ID, "graphql",
+                                  RATE_LIMITED if _GRAPHQL_LIMIT in seen else "unreachable")
+        refused: set[str] = set()
+        for error in errors:
+            if not isinstance(error, dict) or str(error.get("type") or "") not in _GRAPHQL_REFUSALS:
+                continue
+            path = error.get("path")
+            if isinstance(path, list) and len(path) == 1 and isinstance(path[0], str):
+                refused.add(path[0])
+        for i, full in enumerate(batch):
+            alias = f"r{i}"
+            node = data.get(alias)
+            if isinstance(node, dict) and node.get("id"):
+                out[full] = FOUND
+            elif alias in data and node is None and alias in refused:
+                out[full] = REFUSED
+            else:
+                out[full] = UNREAD
+    return out
 
 
 def user_installations(user_token: str, *, app_id: str) -> UserInstallations:
@@ -453,8 +592,8 @@ def user_installations(user_token: str, *, app_id: str) -> UserInstallations:
         raise _user_refused("user", resp)
     user_id = int(me.get("id") or 0)
     login = str(me.get("login") or "")
-    rows = _paged("installations", "/user/installations", token=user_token,
-                  key="installations", pages=_MAX_INSTALLATION_PAGES)
+    rows, _total = _paged("installations", "/user/installations", token=user_token,
+                          key="installations", pages=_MAX_INSTALLATION_PAGES)
     out: list[dict[str, Any]] = []
     for inst in rows:
         if str(inst.get("app_id") or "") != str(app_id):
@@ -463,9 +602,8 @@ def user_installations(user_token: str, *, app_id: str) -> UserInstallations:
         truncated = False
         if str(inst.get("repository_selection") or "") == "selected":
             try:
-                repositories, _selection, truncated = list_installation_repositories(
-                    user_token, int(inst.get("id") or 0),
-                )
+                listing = list_installation_repositories(user_token, int(inst.get("id") or 0))
+                repositories, truncated = listing.names, listing.truncated
             except OAuthTokenError as exc:
                 logger.warning("installation %s: its repositories could not be listed (%s)",
                                inst.get("id"), exc.code)

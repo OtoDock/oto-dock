@@ -2,20 +2,20 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   useRemoteMachines, usePairMachine, useDeleteMachine, useAssignAgent, useUnassignAgent,
-  useSetAutoUpdate, useTriggerUpdateNow, useSetAllowFullFs, useSetDeviceGrants,
+  useSetAllowFullFs, useSetDeviceGrants,
   useSetMaxSessions, useSetAllRolesRunHere,
-  DEVICE_CAPABILITY_INFO, MACHINE_UPDATE_STATE,
+  DEVICE_CAPABILITY_INFO,
   deviceGrantBody,
   type DeviceCapabilityInfo,
   type RemoteMachine, type PairResult,
 } from '../../api/remoteMachines'
 import { PAIRING_SCOPE } from '../../lib/placement'
-import { MACHINE_STATE, type MachineState } from '../../lib/status/machine'
+import { type MachineState } from '../../lib/status/machine'
 import { useAgents, useExecutionLayers } from '../../api/agents'
 import { useFlag } from '../../hooks/useFlag'
 import { hasAgentScope, modeOfAgent } from '../../lib/visibility'
 import { engineLabels, installedCliBinaries, runsRemote } from '../../lib/engines'
-import { cliChipInfo } from '../../lib/cliChip'
+import { cliChipInfo } from '../../lib/remote/cliChip'
 import RemoteBadge, { MachineLinkNotice } from '../../components/RemoteBadge'
 import PairInstallCommand from '../../components/PairInstallCommand'
 import { BrowserModeSelect, BrowserTokenField } from '../../components/BrowserModeControls'
@@ -30,7 +30,8 @@ import { Input, Select } from '../../components/ui/Field'
 import { BADGE_BASE, BADGE_TONE, CARD, DIALOG_PANEL } from '../../components/ui/classes'
 import InfoTip from '../../components/ui/InfoTip'
 import MachineToolsLine from '../../components/MachineToolsLine'
-import { CheckboxRow, SaveState } from '../../components/ui/SettingsControls'
+import MachineUpdateControls from '../../components/common/MachineUpdateControls'
+import { Badge, CheckboxRow, SaveState } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
 
 // Per-satellite live stats from /v1/admin/concurrency-stats (5s poll), the same
@@ -150,7 +151,7 @@ function MachineCapacityControls({
         <div className="flex items-center gap-2 shrink-0">
           <span>
             <label className="text-xs text-tertiary">Max sessions</label>
-            <InfoTip label="Max sessions">The most sessions OtoDock sends to this machine at once. The machine also stops at its own hard limit.</InfoTip>
+            <InfoTip label={`Max sessions on ${machine.name}`}>The most sessions OtoDock sends to this machine at once. The machine also stops at its own hard limit.</InfoTip>
             <SaveState state={stateOf('max_sessions')} />
           </span>
           <Input
@@ -180,157 +181,6 @@ const STATUS_COLORS: Record<MachineState, string> = {
   never_connected: BADGE_TONE.neutral,
 }
 
-// Per-machine update controls — version + auto-update toggle +
-// manual "Update now" button. Rendered inside the expanded machine row.
-/** What the update confirm says about the sessions a press stops: the
- *  card's own count, or a sentence without one while none is known. */
-function updateConfirmBody(sessions: number | null): string {
-  if (sessions == null) return 'The update stops the sessions on this machine. Chats that are working continue by themselves after it. Idle chats start again at their next message.'
-  if (sessions === 1) return 'This machine runs 1 session now. The update stops it. If its chat is working, it continues by itself after the update. An idle chat starts again at its next message.'
-  return `This machine runs ${sessions} sessions now. The update stops them. Chats that are working continue by themselves after it. Idle chats start again at their next message.`
-}
-
-function MachineUpdateControls({ machine, stat }: { machine: RemoteMachine; stat?: SatelliteStat }) {
-  const setAutoUpdate = useSetAutoUpdate()
-  const { stateOf, run } = useSaveState()
-  const triggerUpdate = useTriggerUpdateNow()
-  const [confirming, setConfirming] = useState(false)
-  const autoEnabled = machine.auto_update_enabled ?? true
-  const version = machine.satellite_version || 'unknown'
-  const updateError = machine.last_update_error
-  const state = machine.update_state || ''
-  // The proxy's state decides; a row without one (no update offered) keeps
-  // the queued mark as it stands.
-  const queued = state ? state === MACHINE_UPDATE_STATE.QUEUED : (machine.pending_update ?? false)
-  const current = state === MACHINE_UPDATE_STATE.CURRENT
-  const running = state === MACHINE_UPDATE_STATE.RUNNING
-  const manual = state === MACHINE_UPDATE_STATE.MANUAL
-  const refused = state === MACHINE_UPDATE_STATE.REFUSED
-  const waiting = state === MACHINE_UPDATE_STATE.WAITING
-  // Proxy-side budget (ws/satellite.py MAX_AUTO_UPDATE_ROLLBACKS = 2): once
-  // the same target rolled back twice, automatic pushes of it stop and only
-  // "Update now" retries — say so, or the admin keeps waiting for an update
-  // that will never come by itself.
-  const rollbackCount = machine.update_rollback_count ?? 0
-  const rollbackTarget = machine.update_rollback_target || ''
-  const showButton = !current && !manual
-  const pressable = showButton && !running && !queued
-  // The notice asks for a press: only while one is possible.
-  const autoPaused = autoEnabled && pressable && !waiting && !!rollbackTarget && rollbackCount >= 2
-  const online = machine.status === MACHINE_STATE.ONLINE
-  // null while the machine has not reported a count since it signed in.
-  const sessions = stat ? stat.active_sessions : null
-  // A press that stops sessions asks first. The request ends with its
-  // condition (the update started or ended meanwhile), so the confirm never
-  // comes back by itself: a press is a person's act each time.
-  const asks = online && sessions !== 0
-  const offered = pressable && asks
-  // Ended in render, on the change, as the capacity field's buffer is.
-  if (confirming && !offered) setConfirming(false)
-
-  const update = () => {
-    setConfirming(false)
-    void triggerUpdate.mutateAsync(machine.id).catch(toastError('The update was not started'))
-  }
-
-  return (
-    <div className="pt-2 border-t border-subtle space-y-2">
-      <p className="text-xs font-medium text-tertiary">Updates<SaveState state={stateOf('auto_update')} /></p>
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex flex-col gap-0.5 min-w-0">
-          <p className="text-xs text-primary">
-            Satellite version: <span className="font-mono">{version}</span>
-            {current && (
-              <span className={`${BADGE_BASE} ${BADGE_TONE.success} ml-2`} data-testid="update-state">Up to date</span>
-            )}
-            {running && (
-              <span className={`${BADGE_BASE} ${BADGE_TONE.info} ml-2`} data-testid="update-state">Updating</span>
-            )}
-            {waiting && (
-              <span className={`${BADGE_BASE} ${BADGE_TONE.info} ml-2`} data-testid="update-state">Update waiting</span>
-            )}
-            {queued && (
-              <span className={`${BADGE_BASE} ${BADGE_TONE.warning} ml-2`} data-testid="update-state">
-                Update queued
-              </span>
-            )}
-            {refused && (
-              <span className={`${BADGE_BASE} ${BADGE_TONE.warning} ml-2`} data-testid="update-state">
-                Update needed
-              </span>
-            )}
-          </p>
-          {updateError && (
-            <p className="text-xs text-status-danger-fg">
-              Last update failed: {updateError}
-            </p>
-          )}
-          {autoPaused && (
-            <p className="text-xs text-status-warning-fg" data-testid="auto-update-paused">
-              Automatic updates are paused. The update to{' '}
-              <span className="font-mono">{rollbackTarget}</span> rolled back{' '}
-              {rollbackCount} times. Click "Update now" to try again.
-            </p>
-          )}
-          {running && <p className="text-xs text-secondary">This machine is updating. Chats that were working continue by themselves when it is back.</p>}
-          {waiting && <p className="text-xs text-secondary">The update starts when nothing runs on this machine.</p>}
-          {queued && <p className="text-xs text-secondary">The update runs when this machine connects.</p>}
-          {manual && <p className="text-xs text-secondary">Run the installer on this machine again to update it.</p>}
-        </div>
-        <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-1.5 text-xs text-primary cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoEnabled}
-              disabled={setAutoUpdate.isPending}
-              onChange={e => {
-                const enabled = e.target.checked
-                void run('auto_update', () => setAutoUpdate.mutateAsync({ machine_id: machine.id, enabled }),
-                  { failTitle: 'The auto-update setting was not saved' })
-              }}
-              className="accent-action"
-            />
-            Auto-update
-          </label>
-          {showButton && (
-            <Button
-              size="xs"
-              type="button"
-              onClick={() => { if (asks) setConfirming(true); else update() }}
-              disabled={triggerUpdate.isPending || !pressable}
-              title={
-                !pressable
-                  ? undefined
-                  : online
-                    ? 'Send the latest version to this machine now'
-                    : 'Update this machine the next time it connects'
-              }
-            >
-              {triggerUpdate.isPending ? 'Triggering…' : 'Update now'}
-            </Button>
-          )}
-        </div>
-      </div>
-      {!autoEnabled && (
-        <p className="text-3xs text-tertiary">
-          Auto-update is off. OtoDock refuses this machine when it needs a
-          newer version.{pressable && ' Click "Update now" to update it.'}
-        </p>
-      )}
-      <AlertDialog
-        open={confirming && offered}
-        title={`Update ${machine.name} now?`}
-        confirmLabel="Update now"
-        onConfirm={update}
-        onCancel={() => setConfirming(false)}
-        data-testid="update-confirm"
-      >
-        {updateConfirmBody(sessions)}
-      </AlertDialog>
-    </div>
-  )
-}
-
 // Per-machine filesystem-access policy toggle. When enabled,
 // the path framework admits any path the satellite-user's OS account
 // can reach; when disabled, only the agent tree + the OS user's home
@@ -344,7 +194,7 @@ function MachineFsPolicyControls({ machine }: { machine: RemoteMachine }) {
     <div className="pt-2 border-t border-subtle space-y-2">
       <p className="text-xs font-medium text-tertiary">
         Filesystem access
-        <InfoTip label="Filesystem access">
+        <InfoTip label={`Filesystem access on ${machine.name}`}>
           {allowFullFs ? "The machine's own OtoDock folder stays off limits." : "Agents stay in their agent folders and the OS user's home folder."}
         </InfoTip>
         <SaveState state={stateOf('fs')} />
@@ -435,7 +285,7 @@ function MachineDeviceGrantsControls({ machine }: { machine: RemoteMachine }) {
                   />
                   <span className="font-medium">{cap.label}</span>
                 </label>
-                <InfoTip label={cap.label}>{desc}</InfoTip>
+                <InfoTip label={`${cap.label} on ${machine.name}`}>{desc}</InfoTip>
                 {isBrowser && on && <BrowserModeSelect machine={machine} scope="admin" />}
               </div>
               {/* Own mode's token block belongs to this row, not to the list. */}
@@ -484,7 +334,7 @@ function MachineRolesControls({ machine }: { machine: RemoteMachine }) {
           />
           <span className="font-medium">Every role of its agents runs here</span>
         </label>
-        <InfoTip label="Every role of its agents runs here">{ALL_ROLES_INFO}</InfoTip>
+        <InfoTip label={`Every role of its agents runs here on ${machine.name}`}>{ALL_ROLES_INFO}</InfoTip>
       </div>
     </div>
   )
@@ -631,7 +481,7 @@ export default function RemoteMachinesPage() {
                 <p className="font-medium text-primary truncate">{m.name}</p>
                 <p className="text-xs text-tertiary truncate">{m.id.slice(0, 8)} · {m.capabilities?.os || 'unknown'}</p>
                 <MachineLinkNotice linkOk={m.link_ok} downS={m.link_down_s} error={m.link_error} detail={expandedId === m.id} />
-                <MachineToolsLine machine={m} />
+                <MachineToolsLine machine={m} engines={layers} />
               </div>
             </div>
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
@@ -664,26 +514,16 @@ export default function RemoteMachinesPage() {
                   {(m.capabilities.installed_clis ?? []).map(cli => {
                     const info = cliChipInfo(cli, m.capabilities.cli_status, m.cli_pins, cliBinaries)
                     return (
-                      <span
-                        key={cli}
-                        title={info.title}
-                        className={`${BADGE_BASE} ${BADGE_TONE[info.mismatch ? 'warning' : 'info']}`}
-                      >
-                        {info.label}
-                      </span>
+                      <Badge key={cli} variant={info.mismatch ? 'warning' : 'info'} info={info.title}>{info.label}</Badge>
                     )
                   })}
-                  {/* The engines this satellite runs (its `engines` capability,
-                      0.5.124+), named through the catalog. An older satellite
-                      advertises none and shows no chips. */}
+                  {/* The engines this satellite runs (its `engines` capability),
+                      named through the catalog. A machine that has not
+                      reported yet shows no chips. */}
                   {(m.capabilities.engines ?? []).map(engine => (
-                    <span
-                      key={`engine:${engine}`}
-                      title={`Runs ${engineNames[engine] ?? engine} sessions`}
-                      className={`${BADGE_BASE} ${BADGE_TONE.neutral}`}
-                    >
+                    <Badge key={`engine:${engine}`} info={`Runs ${engineNames[engine] ?? engine} sessions`}>
                       {engineNames[engine] ?? engine}
-                    </span>
+                    </Badge>
                   ))}
                 </div>
                 {m.capabilities.os_user && (
@@ -721,9 +561,9 @@ export default function RemoteMachinesPage() {
                     <option value="">+ Add agent</option>
                     {eligibleAgents
                       .filter(a => !m.assigned_agents.includes(a.name))
-                      // A satellite that says which engines it runs (0.5.124+)
-                      // gets only agents on one of them; an older one is offered
-                      // every eligible agent, as before.
+                      // A satellite that said which engines it runs gets only
+                      // agents on one of them; a machine that has not reported
+                      // yet is offered every eligible agent.
                       .filter(a => !m.capabilities.engines || m.capabilities.engines.includes(a.execution_path))
                       .map(a => (
                         <option key={a.name} value={a.name}>{a.display_name}</option>
@@ -736,7 +576,7 @@ export default function RemoteMachinesPage() {
               <MachineCapacityControls machine={m} stat={statByMachine.get(m.id)} />
 
               {/* Auto-update controls */}
-              <MachineUpdateControls machine={m} stat={statByMachine.get(m.id)} />
+              <MachineUpdateControls machine={m} sessions={statByMachine.get(m.id)?.active_sessions ?? null} />
 
               {/* Filesystem-access policy */}
               <MachineFsPolicyControls machine={m} />
@@ -831,7 +671,7 @@ export default function RemoteMachinesPage() {
                         {m.capabilities?.os || 'unknown'}
                       </p>
                       <MachineLinkNotice linkOk={m.link_ok} downS={m.link_down_s} />
-                      <MachineToolsLine machine={m} />
+                      <MachineToolsLine machine={m} engines={layers} />
                     </div>
                     <span className={`${BADGE_BASE} ${STATUS_COLORS[m.status] ?? STATUS_COLORS.never_connected} shrink-0`}>
                       {m.status}

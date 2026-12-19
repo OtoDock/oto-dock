@@ -4,7 +4,7 @@ import { isNarrowViewport } from '@/components/settings/useNarrow'
 import { useDocumentPaneStore, useDocumentPushStore, type PaneChat } from '@/store/documentPaneStore'
 import { eventToBlock } from '@/lib/messageBlocks'
 import { replayableDisplayEvents } from '@/lib/displayReplay'
-import { loadDismissedPips, recordDismissedPip } from '@/lib/pipDismissals'
+import { loadDismissedPips, recordDismissedPip } from '@/lib/chat/pipDismissals'
 import { fetchChatPage } from '@/api/chats'
 import type { InteractiveWs } from './useInteractiveTerminal'
 import { keepDock, keptDock, nextWindowId } from '@/store/artifactDockStore'
@@ -32,7 +32,7 @@ import { evictedBy, identityKey, isArtifactBlock } from '../lib/kinds/artifact'
  * FINAL TURN's popups (rule + cap in `lib/displayReplay`), so a user who was
  * away — or who reloaded — still gets the displays. The row id is the dedupe
  * key between the seed and any frames that raced in live, and the X-dismiss
- * memory key (`lib/pipDismissals`, per-browser localStorage).
+ * memory key (`lib/chat/pipDismissals`, per-browser localStorage).
  *
  * KEPT PER CHAT WHILE THE PAGE LIVES (`store/artifactDockStore`): a switch to
  * another chat and back finds the windows as they were left, open, minimized
@@ -281,7 +281,7 @@ export function useArtifactWindows(
 
   const close = useCallback((id: number) => {
     // X = permanent for this browser: remember the persisted row id so the
-    // replay-on-open seed never re-opens this popup (see lib/pipDismissals —
+    // replay-on-open seed never re-opens this popup (see lib/chat/pipDismissals —
     // cross-device re-show is the documented v1 limit).
     const dbId = dockRef.current.windows.find((w) => w.id === id)?.dbId
     if (dbId !== undefined && chatId) recordDismissedPip(chatId, dbId)

@@ -1,7 +1,7 @@
-"""The task kinds at their readers (core-seams phase 9): the one-time
-route's accepted kinds, the runner's classifier on a trigger task fired by
-its trigger and by Run now (the ``"triggered"`` dead branch fixed), and the
-retire rule the frame asks.
+"""The task kinds at their readers: the one-time route's accepted kinds,
+the runner's classifier on a trigger task fired by its trigger and by Run
+now (the ``"triggered"`` dead branch fixed), and the retire rule the frame
+asks.
 
 Run: env TEST_DATABASE_URL=... venv/bin/python -m pytest tests/tasks/test_task_kinds.py -q
 """
@@ -55,7 +55,7 @@ def test_the_one_time_route_refuses_a_kind_that_needs_a_clock(word):
     assert kind is None or not kind.unscheduled
     with pytest.raises(HTTPException) as e:
         if kind is None or not kind.unscheduled:
-            raise HTTPException(400, f"Invalid task_type: {word!r}")
+            raise HTTPException(400, f"There is no task kind {word!r}.")
     assert e.value.status_code == 400
     assert tasks_api.task_kinds is task_kinds  # the route reads the leaf
 

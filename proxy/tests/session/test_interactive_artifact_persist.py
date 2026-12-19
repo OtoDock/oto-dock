@@ -20,7 +20,7 @@ from core.events.artifact_events import (
 )
 from core.session import interactive_session as isess
 from core.session.session_state import get_permission_queue
-from tests._terminal import register
+from tests._terminal import close_all, register
 from ws import wire_events as wire
 
 # ─────────────────────────── persist function (unit) ─────────────────────────
@@ -144,7 +144,7 @@ async def _clean_registry():
     concurrency._live_available_mb = lambda: 32768
     yield
     concurrency._live_available_mb = real_live
-    await isess.close_all(reason="test-teardown")
+    await close_all(reason="test-teardown")
     isess._sessions.clear()
     concurrency._sessions.clear()
     concurrency._session_added_at.clear()

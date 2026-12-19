@@ -12,6 +12,7 @@ import pytest
 
 from core.session import sibling_awareness as sa
 from storage import database as task_store
+from tests.tasks._run_rows import set_status
 
 AGENT = "pa"
 OWNER = "user-alice"
@@ -56,8 +57,8 @@ def _running_task(task_id="dyn-sib1", name="Daily PR review", scope="user",
     run_id = f"run-{task_id}"
     task_store.create_run(run_id, task_id, agent, "manual", None, "p",
                           task_type="one-time", scope=scope, created_by=created_by)
-    task_store.update_run(run_id, status="running",
-                          chat_id=chat_id or f"task-{run_id}")
+    set_status(run_id, status="running",
+               chat_id=chat_id or f"task-{run_id}")
     return task_id
 
 

@@ -1,8 +1,12 @@
 """Shared module-level state and accessor functions for the CLI session system.
 
-This file is THE HUB — all module-level dicts/sets/vars live here.
-Other core/ modules import from here; this file only imports config, the
-stdlib leaves (the wire catalogue, the run vocabulary) and the stdlib.
+This file is THE HUB: the session index, the security contexts and the
+modes that read them live here, and the rest of the per-session state (the
+sub-agents, the pump bridge, liveness, the hook's marks, the engines'
+folders, the security codec) lives in ``core/session/state/`` and is
+re-exported here. Other core/ modules import from here; at import this file
+takes only config, its pieces, ``file_commit``, ``permission_modes``,
+``session_closing``, ``location_bridge`` and the stdlib.
 """
 
 import asyncio
@@ -13,16 +17,122 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-
-import psycopg
 
 import config
 from core import file_commit
-from core.permission_modes import ASK_MODE, PLAN_MODE, terminal_mode
-from storage.automation import run_status
-from ws import wire_events as wire
+from core.permission_modes import PLAN_MODE, terminal_mode
+from core.session import session_closing, session_kind
+from core.session.state.engine_dirs import (  # noqa: F401
+    _save_pending_result,
+    _session_claude_dirs,
+    get_pending_result,
+    get_session_claude_dir,
+    set_session_claude_dir,
+)
+from core.session.state.hook_state import (  # noqa: F401
+    PROMPT_WAIT_S,
+    _live_words,
+    _meeting_session_info,
+    _permission_decisions,
+    _permission_emitters,
+    _permission_events,
+    _permission_request_sessions,
+    _pre_plan_modes,
+    _prompt_watch,
+    _review_paused,
+    _review_reentries,
+    _session_hook_activity,
+    _session_judged_calls,
+    _session_permission_requests,
+    _session_terminal_ask,
+    _session_tool_allows,
+    cleanup_meeting_session_info,
+    clear_meeting_turn_routed,
+    clear_terminal_asks,
+    end_terminal_ask,
+    get_hook_activity,
+    get_meeting_session_info,
+    get_permission_queue,
+    get_permission_request_session,
+    has_pending_prompt,
+    is_session_tool_allowed,
+    mark_meeting_turn_routed,
+    meeting_session_of,
+    note_live_word,
+    note_meeting_turn_text,
+    note_review_reentry,
+    note_terminal_ask,
+    open_permission_wait,
+    pause_review,
+    pre_plan_mode,
+    prompt_answered,
+    prompt_waits,
+    record_hook_activity,
+    remember_session_tool_allow,
+    remembers_tool_allows,
+    resolve_permission,
+    resolve_session_permissions,
+    review_paused,
+    set_meeting_session_info,
+    terminal_ask_newest,
+    terminal_ask_since,
+    terminal_may_ask,
+    took_no_answer,
+    wait_for_permission,
+    watch_prompt,
+)
+from core.session.state.liveness import (  # noqa: F401
+    _SWEEP_EVERY_S,
+    CLOSING_WINDOW_S,
+    READOPT_MARK_TTL_S,
+    _session_token_floor,
+    _starting,
+    cached_idle_timeout,
+    clear_headless_live,
+    clear_starting,
+    is_starting,
+    mark_closing,
+    mark_headless_live,
+    mark_starting,
+    reset_liveness_for_tests,
+    session_is_held,
+    session_is_live,
+)
+from core.session.state.pump_bridge import (  # noqa: F401
+    SystemPrompt,
+    _chat_streaming_state,
+    _dashboard_notify_queues,
+    _push_to_chat,
+    broadcast_chat_frame,
+    clear_bg_command,
+    clear_ended_bg_commands,
+    clear_session_liveness,
+    inject_pump_event,
+    mark_bg_agents_completed,
+    mark_command_done,
+    mark_delegate_completed,
+    mark_subagent_done,
+    push_pump_event,
+    queue_pump_prompt,
+    reconcile_background_snapshot,
+    resolve_bg_command,
+    resolve_bg_command_frame,
+    resolve_bg_subagent,
+    set_pump_callbacks,
+)
+from core.session.state.security_codec import (
+    _deserialize_security_ctx,
+    _serialize_security_ctx,
+)
+from core.session.state.subagents import (  # noqa: F401
+    SubagentRegistry,
+    _subagent_registries,
+    get_subagent_registry,
+    peek_subagent_registry,
+    reset_subagent_registry,
+)
 
 logger = logging.getLogger("otodock")
 
@@ -56,40 +166,9 @@ _session_locks: dict[str, asyncio.Lock] = {}
 
 # Permission gate state (for hook-based permission system)
 _session_modes: dict[str, str] = {}  # session_id -> permission_mode (core/permission_modes)
-# session_id -> the mode a session left when it entered Plan (a reject
-# goes back to it).
-_pre_plan_modes: dict[str, str] = {}
-# Sessions whose engine's own review is paused after its decline limit:
-# Auto answers with the platform's cards until the next mode change.
-_review_paused: set[str] = set()
-# session_id -> how often the engine re-entered its review after that limit.
-_review_reentries: dict[str, int] = {}
-# session_id -> the last mode word an interactive terminal reported in a
-# hook call (the terminal follows Shift+Tab on a change of it).
-_live_words: dict[str, str] = {}
-# session_id -> MCP tool names the user already clicked Allow for this session.
-# One Allow per tool per session: without this, default mode re-prompts on
-# EVERY call (N cards for N calls of the same tool). MCP tools only — Bash
-# risk varies per command, so shell approvals are never remembered.
-_session_tool_allows: dict[str, set[str]] = {}
-_permission_events: dict[str, asyncio.Event] = {}  # request_id -> event (unblocks hook)
-_permission_decisions: dict[str, bool] = {}  # request_id -> approved
-# session_id -> set of its pending request_ids. The waiters above are keyed by
-# request_id only, so without this index there is no way to release a session's
-# pending prompts on abort/close. A warm app-server daemon (Codex) + its MCP
-# subprocesses + the stdio interceptor all SURVIVE turn/interrupt, so a pending
-# MCP-permission wait would otherwise hang to its 7-day timeout and hold the
-# interceptor pipe. resolve_session_permissions() walks this to deny them.
-_session_permission_requests: dict[str, set[str]] = {}  # session_id -> {request_id}
-_permission_request_sessions: dict[str, str] = {}  # request_id -> session_id (reverse)
-# The prompts whose card a caller retires when their wait ends with no answer
-# (``watch_prompt``): request_id -> True once the wait ran out or an abort /
-# close released it. Only watched ids are recorded, and the caller always
-# takes its id back (``took_no_answer``), so the table holds live waits only.
-_prompt_watch: dict[str, bool] = {}
-# SSE emitters: when a hook requests permission in Ask, this callback
-# emits the permission_request/question event to the downstream SSE stream
-_permission_emitters: dict[str, asyncio.Queue] = {}  # session_id -> queue of permission requests
+# A session a wake that named nobody started on a chat whose session may act
+# for someone else -> the person who created that wake (``note_built_for``).
+_built_for: dict[str, str] = {}
 
 # Per-session security context for path-based access control.
 # Set when session is created. Used by hook_permission() to enforce file restrictions.
@@ -116,15 +195,6 @@ _SECURITY_INDEX = config.SESSIONS_DIR / "security_index.json"
 # can't be replayed anyway, so this bounds the file across non-graceful crashes.
 _SECURITY_TTL_S = 24 * 3600
 
-# Per-session persistent .claude/ directory path (host path).
-# Read by can_resume_session and the terminal's transcript tailer.
-_session_claude_dirs: dict[str, str] = {}  # session_id -> host path to .claude/
-
-# Per-session Codex interactive context for the rollout tailer (CODEX_HOME is
-# per-(user, agent) scope — shared across that scope's chats — so the tailer needs
-# the sandbox CWD + spawn time to pick THIS session's rollout). Parallel to
-# _session_claude_dirs. session_id -> {"home", "cwd", "started_at"}.
-_session_codex_dirs: dict[str, dict] = {}
 
 # The location bridge (wait_for_location / resolve_location + its event/result
 # maps) lives in location_bridge.py; re-exported so `from core.session.session_state
@@ -134,687 +204,10 @@ from core.session.location_bridge import (  # noqa: F401
     wait_for_location,
 )
 
-# Hook activity tracking: updated every time a permission hook fires for a session.
-# Used by settle mode to detect that internal background agents are still working
-# (they fire hooks but don't produce stdout stream events).
-_session_hook_activity: dict[str, float] = {}  # session_id -> monotonic timestamp
-_session_terminal_ask: dict[str, dict[str, float]] = {}  # session_id -> {tool_use_id: monotonic}
-
-# Per-session notification queue for server-initiated events (bg agent completion,
-# task delegation results) to reach the dashboard WebSocket between turns.
-# Stored in this shared module to avoid circular imports — the WS layer
-# (ws/dashboard.py), api/tasks and the scheduler all push/read these queues.
-_dashboard_notify_queues: dict[str, asyncio.Queue] = {}  # session_id → queue
-
-# Meeting session mapping: links meeting agent sessions back to parent + pump.
-# Used by hook_permission() to inherit the parent chat's permission mode and
-# route permission prompts to the meeting pump's perm_queue.
-_meeting_session_info: dict[str, dict] = {}  # agent_session_id → {parent_session_id, pump_session_id, agent_slug}
-
-# Per-chat live streaming state — enables reconnecting clients to see in-progress work.
-# Updated by _stream_chat_turn(), read by _handle_resume_chat() on reconnect
-# (both in ws/dashboard.py).
-_chat_streaming_state: dict[str, dict] = {}  # chat_id → state dict
-
-
 # Per-user IANA timezone (browser-detected). In-memory only; reseeded by the next
 # `client_info` WS message after a restart. Session-scoped TZ lives on
 # _sessions[sid]["user_tz"] and persists to sessions/index.json via _save_sessions().
 _user_tz: dict[str, str] = {}  # user_sub → IANA tz name
-
-
-# ---------------------------------------------------------------------------
-# Hook activity tracking
-# ---------------------------------------------------------------------------
-
-
-def record_hook_activity(session_id: str) -> None:
-    """Record that a permission hook fired for this session (tool call in progress)."""
-    _session_hook_activity[session_id] = time.monotonic()
-
-
-def get_hook_activity(session_id: str) -> float:
-    """Get the last hook activity monotonic timestamp for a session."""
-    return _session_hook_activity.get(session_id, 0)
-
-
-def note_terminal_ask(session_id: str, tool_use_id: str = "") -> None:
-    """The hook handed a call to a terminal's engine, which may ask the
-    person on screen: the moment, per call, read by a woken terminal's wait
-    and ended when that call ran (``end_terminal_ask``)."""
-    _session_terminal_ask.setdefault(session_id, {})[tool_use_id] = time.monotonic()
-
-
-def end_terminal_ask(session_id: str, tool_use_id: str = "") -> None:
-    """A call finished (``session_events.post_tool``, every placement's
-    result of a call, a terminal's tailers included): its question, if it was
-    one, is answered. A record with no call id ends at any call that ran."""
-    asks = _session_terminal_ask.get(session_id)
-    if not asks:
-        return
-    asks.pop(tool_use_id, None)
-    asks.pop("", None)
-    if not asks:
-        _session_terminal_ask.pop(session_id, None)
-
-
-def clear_terminal_asks(session_id: str) -> None:
-    """The turn ended: no call of it waits on the person any more (a
-    sub-agent's spawn, or an engine whose hook id differs from its result's,
-    never reaches ``end_terminal_ask``)."""
-    _session_terminal_ask.pop(session_id, None)
-
-
-def terminal_ask_since(session_id: str) -> float:
-    """When the oldest call still waiting on the terminal's engine was
-    handed to it, 0 when none waits. The tailers end records from a worker
-    thread: the values are copied before they are read."""
-    asks = _session_terminal_ask.get(session_id)
-    return min(list(asks.values()), default=0.0) if asks else 0.0
-
-
-# ---------------------------------------------------------------------------
-# Subagent registry — deterministic spawn/finish tracking (BOTH layers)
-# ---------------------------------------------------------------------------
-
-# Per-session subagent registry, fed by BOTH execution layers:
-#  - Claude CLI: the translator on `task_started` + the SubagentStop hook on
-#    completion.
-#  - Codex: the per-thread background-sub-agent supervisor (`register_spawn` /
-#    `mark_done` in core/layers/codex/remote.py).
-# `reg.has_pending` / `reg.wait_all_done()` then drive the shared
-# `_bg_agent_monitor` (chat nudge) + `ExecutionLayer.wait_for_bg_subagents`
-# (tasks/delegation) for either layer. Replaces the old FIFO `task_notification`
-# counting + 10s hook-silence heuristic with id-keyed, order-independent tracking.
-_subagent_registries: dict[str, "SubagentRegistry"] = {}  # session_id → registry
-
-
-class SubagentRegistry:
-    """Deterministic per-session subagent tracking, fed by BOTH layers.
-
-    **Claude CLI:** emits, for every subagent (foreground OR background), a
-    ``task_started`` event carrying a stable ``task_id`` plus the spawning
-    ``tool_use_id``; when the subagent finishes it fires a ``SubagentStop``
-    hook whose ``agent_id`` equals that ``task_id`` (idle-safe, out-of-band
-    HTTP) and a ``task_notification`` on stdout (a backup that stalls while
-    the ``-p`` process is idle). This registry binds the two so completion is
-    KNOWN, not guessed. Only ``task_type == "local_agent"`` agents are tracked —
-    backgrounded ``local_bash`` work emits ``task_started`` + ``task_notification``
-    but NO ``SubagentStop``, so gating on it would hang the completion wait.
-    Workflow-internal agents live only inside ``task_progress`` and never emit a
-    top-level ``task_started``, so they can't pollute the gate either.
-
-    **Codex:** the session's per-thread background-sub-agent supervisor calls
-    ``register_spawn(agent_id, agent_id)`` at main-turn end for each still-active
-    (background) sub-agent and ``mark_done(agent_id)`` when its thread reaches its
-    terminal — keyed by the sub-agent's thread id (which is also the dashboard
-    ``tool_use_id``). Foreground/waited Codex subs aren't registered here (they
-    complete within the turn).
-
-    Keyed internally by ``task_id`` (CLI ``agent_id`` / Codex thread id). The
-    dashboard correlates by ``tool_use_id``.
-    """
-
-    __slots__ = (
-        "spawned", "completed", "reviewed", "pending_stops",
-        "task_to_tuid", "labels", "descriptions", "workflow_tuids", "chat_id",
-        "last_seen", "owned_alive", "background", "_all_done_event",
-    )
-
-    def __init__(self) -> None:
-        self.spawned: set[str] = set()        # task_ids registered via task_started (whitelist)
-        self.completed: set[str] = set()       # task_ids marked done (⊆ spawned)
-        # Completed task_ids a review turn already named (a run's producer or
-        # a chat monitor): only ``completed - reviewed`` is still owed one.
-        self.reviewed: set[str] = set()
-        self.pending_stops: set[str] = set()   # SubagentStop that raced ahead of task_started
-        self.task_to_tuid: dict[str, str] = {}  # task_id → spawning tool_use_id
-        # task_id → model-facing label ('"probe auth flow" [a7b95…]' for CLI
-        # agents — the description from ``task_started`` plus the agentId the
-        # model already holds as its SendMessage handle; bare description for
-        # Codex subs). Composed by the registering layer; consumed by the
-        # completion nudges. Empty → the nudge degrades to count-only.
-        self.labels: dict[str, str] = {}
-        # task_id → the description a person reads (the badge's text when the
-        # page has no block for it); the label when the layer gives none.
-        self.descriptions: dict[str, str] = {}
-        self.workflow_tuids: set[str] = set()  # tool_use_ids of active Workflow tools
-        # task_id → monotonic time of the agent's last sign of life (its spawn,
-        # a line of its own on stdout, a tool call's hook, a Codex thread
-        # event): the chat monitor stops waiting for an agent only after it
-        # was silent for the background-work ceiling.
-        self.last_seen: dict[str, float] = {}
-        # Commands a sub-agent started that the CLI's last
-        # ``background_tasks_changed`` snapshot still lists (their
-        # ``parent_task_id`` names the agent). The sub-agent handles them
-        # itself (the CLI starts it again under the same id when one ends,
-        # then wakes the main agent), so they are no badge and no gate: the
-        # monitor only keeps reading the session while one runs.
-        self.owned_alive: set[str] = set()
-        # The spawns that run in the background (Claude's ``is_backgrounded``,
-        # every agent a Codex supervisor hands over): the history's running
-        # list names these alone (a foreground agent ends inside its turn, a
-        # terminal's Task call is the tailer's).
-        self.background: set[str] = set()
-        # The chat the session serves (the pump binds it at each turn start,
-        # a monitor at its start): it names the chat, not the turn, so the
-        # per-turn reset keeps it and a completion read mid-turn or between
-        # turns still reaches the chat's viewers.
-        self.chat_id: str = ""
-        self._all_done_event = asyncio.Event()
-
-    def register_spawn(self, task_id: str, tool_use_id: str,
-                       label: str = "", description: str = "",
-                       background: bool = False) -> None:
-        """Record a subagent spawn (CLI ``task_started``, local_agent only)."""
-        if not task_id:
-            return
-        self.spawned.add(task_id)
-        if background:
-            self.background.add(task_id)
-        self.last_seen[task_id] = time.monotonic()
-        if tool_use_id:
-            self.task_to_tuid[task_id] = tool_use_id
-        if label:
-            self.labels[task_id] = label
-        if description or label:
-            self.descriptions[task_id] = description or label
-        # Reconcile a SubagentStop that arrived before its task_started.
-        if task_id in self.pending_stops:
-            self.pending_stops.discard(task_id)
-            self.completed.add(task_id)
-        self._refresh()
-
-    def mark_done(self, task_id: str, *, buffer: bool = False) -> bool:
-        """Mark a subagent finished. Idempotent.
-
-        Returns True only on the transition to completed (so callers emit the
-        WS completion exactly once across the SubagentStop + task_notification
-        paths). ``buffer=True`` (SubagentStop hook) parks an id whose
-        ``task_started`` hasn't been parsed yet; ``buffer=False``
-        (task_notification backup) ignores unknown ids — they're local_bash
-        or noise, not tracked agents.
-        """
-        if not task_id or task_id in self.completed:
-            return False
-        if task_id in self.spawned:
-            self.completed.add(task_id)
-            self._refresh()
-            return True
-        if buffer:
-            self.pending_stops.add(task_id)
-        return False
-
-    def mark_reviewed(self, task_ids) -> None:
-        self.reviewed.update(t for t in task_ids if t in self.completed)
-
-    def note_alive(self, task_id: str) -> None:
-        """A sign of life from a still-running agent."""
-        if task_id in self.spawned and task_id not in self.completed:
-            self.last_seen[task_id] = time.monotonic()
-
-    def task_for_tuid(self, tool_use_id: str) -> str:
-        """The agent a spawning ``tool_use_id`` names ("" when unknown)."""
-        if not tool_use_id:
-            return ""
-        for task_id, tuid in self.task_to_tuid.items():
-            if tuid == tool_use_id:
-                return task_id
-        return ""
-
-    def silent_since(self, task_id: str, floor: float) -> float:
-        """When the agent last showed life, never earlier than ``floor`` (the
-        moment a watcher began: a turn that read its lines itself leaves no
-        stamp)."""
-        return max(self.last_seen.get(task_id, floor), floor)
-
-    def abandon(self, task_ids) -> list[str]:
-        """Stop waiting for still-running agents: they count as finished and
-        already reviewed, so no later cohort waits on them and no review
-        names them. Returns the ids that were pending."""
-        gone = [t for t in task_ids if t in self.spawned and t not in self.completed]
-        self.completed.update(gone)
-        self.reviewed.update(gone)
-        self._refresh()
-        return gone
-
-    def description_for(self, task_id: str) -> str:
-        return self.descriptions.get(task_id) or self.labels.get(task_id, "")
-
-    @property
-    def owed(self) -> set[str]:
-        """Finished agents no review turn has named yet."""
-        return self.completed - self.reviewed
-
-    def tuid_for(self, task_id: str) -> str:
-        """Resolve a task_id to its spawning tool_use_id (dashboard key)."""
-        return self.task_to_tuid.get(task_id, "")
-
-    def label_for(self, task_id: str) -> str:
-        """Model-facing label for a tracked subagent ("" when never captured)."""
-        return self.labels.get(task_id, "")
-
-    @property
-    def has_pending(self) -> bool:
-        """True if any tracked subagent hasn't finished yet."""
-        return bool(self.spawned - self.completed)
-
-    @property
-    def pending_count(self) -> int:
-        return len(self.spawned - self.completed)
-
-    def _refresh(self) -> None:
-        # Fire only when agents WERE spawned and all of them have finished
-        # (never on the vacuous empty-set case — the monitor waits on this).
-        if self.spawned and self.spawned <= self.completed:
-            self._all_done_event.set()
-        else:
-            self._all_done_event.clear()
-
-    async def wait_all_done(self) -> None:
-        """Block until every spawned subagent has finished."""
-        await self._all_done_event.wait()
-
-    def reset(self) -> None:
-        """Reset per-turn state, but PRESERVE still-pending subagents.
-
-        A background subagent can outlive the turn that spawned it (CLI
-        ``run_in_background``; Codex background ``spawn_agent``). The CLI resets
-        the registry at the start of every turn — so without preserving pending
-        entries, a follow-up user turn fired *while a bg agent is still running*
-        would wipe it, and the _bg_agent_monitor awaiting it would never see it
-        finish (the "can't talk / lost nudge while bg runs" bug). Keep only the
-        still-running agents; drop fully-resolved entries + this-turn foreground
-        bookkeeping. Preserves the Event object so a monitor awaiting it across
-        the reset isn't orphaned. (CLI never had cross-turn pending before, so
-        preserving-pending is a no-op for the common case — only the talk-while-bg
-        case changes.)"""
-        pending = self.spawned - self.completed
-        self.spawned = set(pending)         # keep only still-running agents
-        self.completed = set()              # none of `pending` is completed by definition
-        self.reviewed = set()
-        self.task_to_tuid = {
-            t: u for t, u in self.task_to_tuid.items() if t in pending
-        }
-        self.labels = {t: l for t, l in self.labels.items() if t in pending}
-        self.descriptions = {t: d for t, d in self.descriptions.items() if t in pending}
-        self.last_seen = {t: v for t, v in self.last_seen.items() if t in pending}
-        self.background &= pending
-        self.pending_stops.clear()          # a Stop with no task_started is stale across turns
-        self.workflow_tuids.clear()
-        self._refresh()                     # recompute all-done for the carried-over set
-
-
-def get_subagent_registry(session_id: str) -> SubagentRegistry:
-    """Get or create the subagent registry for a session."""
-    reg = _subagent_registries.get(session_id)
-    if reg is None:
-        reg = SubagentRegistry()
-        _subagent_registries[session_id] = reg
-    return reg
-
-
-def peek_subagent_registry(session_id: str) -> SubagentRegistry | None:
-    """The registry if the session ever tracked a subagent, else None: a read
-    for the reapers and the evictor, which must never create an entry."""
-    return _subagent_registries.get(session_id)
-
-
-def reset_subagent_registry(session_id: str) -> None:
-    """Reset a session's subagent registry at the start of a new turn."""
-    reg = _subagent_registries.get(session_id)
-    if reg is not None:
-        reg.reset()
-
-
-# ---------------------------------------------------------------------------
-# Pump callbacks (set by startup.py at boot to avoid circular imports)
-# ---------------------------------------------------------------------------
-
-_push_pump_event_fn = None   # (chat_id, event) -> bool
-_queue_pump_message_fn = None  # (chat_id, text, system) -> bool
-_inject_pump_event_fn = None  # (chat_id, common_event) -> bool
-
-
-def set_pump_callbacks(push_event_fn, queue_message_fn, inject_event_fn=None):
-    """Register pump access callbacks (called by startup.py at boot)."""
-    global _push_pump_event_fn, _queue_pump_message_fn, _inject_pump_event_fn
-    _push_pump_event_fn = push_event_fn
-    _queue_pump_message_fn = queue_message_fn
-    _inject_pump_event_fn = inject_event_fn
-
-
-def push_pump_event(chat_id: str, event: dict) -> bool:
-    """Push a WS event to the active pump for immediate frontend delivery. Best-effort."""
-    if _push_pump_event_fn:
-        return _push_pump_event_fn(chat_id, event)
-    return False
-
-
-def inject_pump_event(chat_id: str, event) -> bool:
-    """Inject a CommonEvent into the active pump's stream for in-order processing
-    (persisted in the turn's blocks + live-state, then forwarded to the
-    frontend). Best-effort; returns False if there's no live pump for chat_id.
-    Used by the proxy to emit a delegate_spawn at task-create time so the badge
-    appears only once the delegate actually starts.
-    """
-    if _inject_pump_event_fn:
-        return _inject_pump_event_fn(chat_id, event)
-    return False
-
-
-def queue_pump_prompt(chat_id: str, text: str, system: bool = False) -> bool:
-    """Queue a prompt on the active pump for in-context delivery after current turn.
-    system=True suppresses user bubble (used for notification prompts).
-    """
-    if _queue_pump_message_fn:
-        return _queue_pump_message_fn(chat_id, text, system)
-    return False
-
-
-def mark_delegate_completed(chat_id: str, task_name: str, task_id: str = "",
-                            status: str = run_status.COMPLETED):
-    """Update live state when a delegate task reaches a terminal. Matches by task_id
-    (the stable correlation key) when present, else falls back to task_name. Records
-    the terminal ``status`` (a ``run_status.DELEGATE_RESULTS`` word: completed /
-    failed / cancelled / user_interrupted) so the badge resolves to the right icon
-    instead of a misleading green check. Mutates in-place so the shared
-    dict ref in live_blocks also updates.
-    """
-    live = _chat_streaming_state.get(chat_id)
-    if live:
-        for d in live["active_delegates"]:
-            if (task_id and d.get("task_id") == task_id) or \
-                    (not task_id and d.get("task_name") == task_name):
-                d["active"] = False
-                d["status"] = status
-                break
-
-
-def mark_bg_agents_completed(chat_id: str):
-    """Update live state when all background agents have settled (nudge)."""
-    live = _chat_streaming_state.get(chat_id)
-    if live:
-        for a in live["active_agents"]:
-            a["active"] = False
-
-
-def mark_subagent_done(chat_id: str, tool_use_id: str) -> None:
-    """Update live state when one subagent finishes — keyed by tool_use_id.
-
-    Order-independent (replaces the old FIFO oldest-active match) so parallel
-    agents that finish out of order each clear their own widget. Mutates in
-    place so the shared dict ref in live_blocks updates too.
-    """
-    if not tool_use_id:
-        return
-    live = _chat_streaming_state.get(chat_id)
-    if live:
-        for a in live["active_agents"]:
-            if a.get("tool_use_id") == tool_use_id:
-                a["active"] = False
-                break
-
-
-def resolve_bg_subagent(session_id: str, sub_tid: str, translator=None) -> bool:
-    """Resolve a finished background sub-agent's completion side-effects.
-
-    Marks the per-session ``SubagentRegistry`` done, clears the sub-agent's
-    dashboard badge (live-state + WS ``bg_agent_done``), and tombstones it in the
-    translator so a later ``collabAgentToolCall`` snapshot can't re-open a phantom
-    badge. The single source of truth of the Codex bg supervisor (the remote
-    adapter's, ``core/layers/codex/remote.py``, fed by the events a machine
-    forwards).
-
-    Idempotent: ``reg.mark_done`` returns True only on the resolving transition,
-    so the badge/WS clear fires exactly once across a supervisor's ``finally`` and
-    the teardown backstop. The caller pops its own per-thread buffer/supervisor
-    bookkeeping before calling this (that state is layer-specific)."""
-    reg = get_subagent_registry(session_id)
-    if not reg.mark_done(sub_tid):
-        return False
-    chat_id = reg.chat_id
-    if chat_id:
-        mark_subagent_done(chat_id, sub_tid)
-        _push_to_chat(chat_id, {"type": wire.BG_AGENT_DONE, "tool_use_id": sub_tid})
-    if translator is not None:
-        with contextlib.suppress(Exception):
-            translator.subagent_end_event(sub_tid)
-    return True
-
-
-def mark_command_done(chat_id: str, tool_use_id: str) -> None:
-    """Update live state when one background bash command finishes — keyed by
-    tool_use_id. Mirror of mark_subagent_done: mutates the shared active_commands
-    dict ref in place so the ordered live_blocks reconstruction updates too."""
-    if not tool_use_id:
-        return
-    live = _chat_streaming_state.get(chat_id)
-    if live:
-        for c in live.get("active_commands", []):
-            if c.get("tool_use_id") == tool_use_id:
-                c["active"] = False
-                break
-
-
-def resolve_bg_command(session_id: str, task_id: str, status: str = "completed") -> bool:
-    """Resolve a finished background bash command's completion side-effects: mark
-    the BackgroundCommandRegistry done, clear its dashboard badge (live-state
-    active_commands + WS ``bg_command_done``). Mirror of resolve_bg_subagent for
-    the paths that have no pump event loop in scope — the bg-command monitor and
-    the stale-output drain (background bash has NO completion hook, so completion
-    is only observed by actively reading stdout).
-
-    Idempotent: ``mark_done`` returns True only on the resolving transition, so
-    the badge clear fires exactly once across the drain + monitor paths."""
-    from core.events.bg_command_state import get_bg_command_registry
-    reg = get_bg_command_registry(session_id)
-    # Every caller here observes the completion AFTER the turn's generation
-    # (idle/stale stdout drains + the post-turn monitor) — the model never saw
-    # it, so it must count toward the task producer's review-turn decision.
-    if not reg.mark_done(task_id, surfaced=False):
-        return False
-    if reg.chat_id:
-        clear_bg_command(reg.chat_id, reg.tuid_for(task_id), status)
-    return True
-
-
-def clear_bg_command(chat_id: str, tool_use_id: str, status: str = "completed") -> None:
-    """One finished background command's badge, cleared on its chat: the
-    live state and the ``bg_command_done`` frame (``_push_to_chat``). The one
-    body for a resolve here and for a completion a translator already marked
-    in the registry (Codex's between-turns ``item/completed``)."""
-    mark_command_done(chat_id, tool_use_id)
-    _push_to_chat(chat_id, {
-        "type": wire.BG_COMMAND_DONE, "tool_use_id": tool_use_id, "status": status,
-    })
-
-
-def clear_ended_bg_commands(session_id: str, events: list) -> None:
-    """The badges of the background commands a between-turns translation
-    ended: no pump consumes those events, so each ``BG_COMMAND_END`` is
-    cleared on the session's chat here."""
-    from core.events.bg_command_state import peek_bg_command_registry
-    from core.events.common_events import BG_COMMAND_END
-    reg = peek_bg_command_registry(session_id)
-    if reg is None or not reg.chat_id:
-        return
-    for ev in events:
-        if ev.type == BG_COMMAND_END:
-            data = ev.data or {}
-            clear_bg_command(reg.chat_id, data.get("tool_use_id", ""),
-                             data.get("status", "completed"))
-
-
-def _push_to_chat(chat_id: str, event: dict) -> None:
-    """A background-work frame for a chat: to its pump while a turn runs,
-    else to every socket viewing the chat (a completion a monitor or a
-    drain reads between turns clears its badge live too)."""
-    if not push_pump_event(chat_id, event):
-        broadcast_chat_frame(chat_id, event)
-
-
-def resolve_bg_command_frame(session_id: str, data: dict) -> bool:
-    """If a raw stream-json ``system`` frame is a background-command completion
-    (``task_updated{patch.status in TERMINAL}`` or ``task_notification``) for a
-    tracked command, resolve it. Returns True only on the resolving transition.
-    Lets the idle/stale stdout drains clear a bg command WITHOUT the per-turn
-    translator (which is reset between turns)."""
-    # The CLI's frame vocabulary is the translator's, which imports this module.
-    from core.layers.cli.translator import terminal_task_status
-    status = terminal_task_status(data)
-    task_id = data.get("task_id", "")
-    if status is None or not task_id:
-        return False
-    return resolve_bg_command(session_id, task_id, status)
-
-
-def reconcile_background_snapshot(session_id: str, data: dict) -> bool:
-    """Apply a ``system/background_tasks_changed`` snapshot (CLI ≥2.1.243) to
-    BOTH registries: any PENDING entry absent from the snapshot's task list is
-    resolved done (its completion frame was lost — idle router windows,
-    truncated drains). Additions are ignored — ``task_started`` remains the
-    authoritative spawn signal (a snapshot row carries no tool_use_id to bind
-    a badge to). Returns True when the frame was a snapshot (callers suppress
-    it from chat blocks). Only ever called in stream order by the single
-    reader that owns the session's stdout/event-queue."""
-    if (data.get("type") != "system"
-            or data.get("subtype") != "background_tasks_changed"):
-        return False
-    tasks = [t for t in (data.get("tasks") or []) if isinstance(t, dict)]
-    alive = {t.get("task_id") for t in tasks}
-    reg = _subagent_registries.get(session_id)
-    if reg is not None:
-        # A sub-agent's own command (``parent_task_id``), one still listed
-        # after the CLI forgot its parent (it drops the field once the agent
-        # is evicted, about 30 s after its end), and a finished agent the CLI
-        # starts again to read that command's end: all work the monitor reads
-        # on for, until the CLI's wake.
-        prev = reg.owned_alive
-        reg.owned_alive = {
-            t.get("task_id", "") for t in tasks
-            if t.get("parent_task_id") or t.get("task_id") in prev
-            or t.get("task_id") in reg.completed
-        }
-        for task_id in list(reg.spawned - reg.completed):
-            # The snapshot lands before the agent's SubagentStop hook, which
-            # then answers a duplicate: this is where its badge clears.
-            if task_id not in alive and reg.mark_done(task_id) and reg.chat_id:
-                tuid = reg.tuid_for(task_id)
-                if tuid:
-                    mark_subagent_done(reg.chat_id, tuid)
-                    _push_to_chat(reg.chat_id, {"type": wire.BG_AGENT_DONE, "tool_use_id": tuid})
-    from core.events.bg_command_state import _bg_command_registries
-    bgreg = _bg_command_registries.get(session_id)
-    if bgreg is not None:
-        for task_id in list(bgreg.spawned - bgreg.completed):
-            if task_id not in alive:
-                resolve_bg_command(session_id, task_id, "completed")
-    return True
-
-
-def clear_session_liveness(session_id: str, *, reason: str = "") -> None:
-    """Clear a DEAD session's dashboard liveness — agent badges and
-    background-command spinners — everywhere they could outlive it.
-
-    The normal clears ride the session's own lifecycle signals (SubagentStop
-    hooks, stdout ``task_updated`` frames, the ``*_complete`` WS frames), which
-    a dead CLI can no longer emit — so every place the proxy declares a session
-    dead calls this instead: the layer close paths
-    (``cleanup_session_permission_state`` covers the remote, terminal and
-    meeting closes), the explicit dashboard Stop
-    (CLI only — the abort kills the whole process group), and the warmup fresh
-    branch that replaces a dead session. Death-only by design: background work
-    legitimately outlives turn ends, so this must NEVER run on a mere turn end
-    — and it is NOT called on a satellite reconnect blip (grace-held sessions
-    are alive; only the post-grace reaper close lands here).
-
-    Three effects, all idempotent:
-      * pops the session's chats from ``_chat_streaming_state`` (matched by the
-        entry's ``session_id``, so a chat already re-warmed onto a NEW session
-        is never touched) — a reconnect can't resurrect badges via
-        ``live_state``;
-      * broadcasts a ``liveness_clear`` item to every live dashboard socket —
-        the WS consumer emits the ``*_complete`` frames to sockets viewing an
-        affected chat, clearing live badges without a reload;
-      * drops both per-session registries so stale pending entries can't leak
-        (a monitor still watching them exits on its own ``is_session_alive``
-        poll; ``_subagent_registries`` was already popped on cleanup, the
-        bg-command registry previously leaked).
-    """
-    from core.events.bg_command_state import _bg_command_registries
-
-    chats: set[str] = set()
-    reg = _subagent_registries.pop(session_id, None)
-    if reg is not None and reg.chat_id:
-        chats.add(reg.chat_id)
-    bgreg = _bg_command_registries.pop(session_id, None)
-    if bgreg is not None and bgreg.chat_id:
-        chats.add(bgreg.chat_id)
-    from core.events import wake_capture as _wake
-    _wake.forget_session(session_id)
-    for cid, live in list(_chat_streaming_state.items()):
-        if live.get("session_id") == session_id:
-            chats.add(cid)
-            _chat_streaming_state.pop(cid, None)
-    if not chats:
-        return
-
-    logger.info(
-        "clear_session_liveness: session=%s reason=%s "
-        "chats=%s", session_id[:8], reason or '-', sorted(chats)
-    )
-    for queue in _viewer_queues():
-        for cid in chats:
-            with contextlib.suppress(Exception):
-                queue.put_nowait({
-                    "type": wire.NOTIFY_LIVENESS_CLEAR,
-                    "chat_id": cid,
-                    "session_id": session_id,
-                    "reason": reason,
-                })
-
-
-def _viewer_queues() -> list:
-    """Every live dashboard socket's notify queue, once each: the session
-    sinks and every connection, a view-only one or a second tab on the same
-    chat included (only the last socket to warm a session holds its sink).
-    Each socket's handler keeps what is for the chat it views."""
-    from core.events.input_queue import _connections_by_user
-    queues: list = []
-    seen: set[int] = set()
-    conns = [c for group in list(_connections_by_user.values()) for c in list(group)]
-    for queue in [*_dashboard_notify_queues.values(), *(getattr(c, "notify_queue", None) for c in conns)]:
-        if queue is None or id(queue) in seen:
-            continue
-        seen.add(id(queue))
-        queues.append(queue)
-    return queues
-
-
-def broadcast_chat_frame(chat_id: str, frame: dict, *, skip: object = None) -> None:
-    """Push a chat-scoped UI frame to every live dashboard socket.
-
-    Each socket's server-events handler forwards ``frame`` verbatim only when
-    it is viewing ``chat_id`` — a chat-targeted sibling of the
-    ``liveness_clear`` broadcast above. Used for UI-state frames that must
-    reach a live viewer INDEPENDENT of any delivery path (e.g. the terminal
-    ``delegate_result`` badge frame when the wake itself lands on the
-    pty/persistent/one-shot/none rungs, which carry no socket). Fire-and-
-    forget; sockets not viewing the chat drop it. ``skip`` is the one queue
-    left out: the socket that already sent the frame itself.
-    """
-    if not chat_id:
-        return
-    for queue in _viewer_queues():
-        if queue is skip:
-            continue
-        with contextlib.suppress(Exception):
-            queue.put_nowait({
-                "type": wire.NOTIFY_CHAT_UI_FRAME,
-                "chat_id": chat_id,
-                "frame": frame,
-            })
 
 
 # ---------------------------------------------------------------------------
@@ -892,7 +285,7 @@ def reap_task_sessions(now: datetime | None = None) -> int:
 
 
 async def reap_idle_task_sessions(interval_seconds: int = 300) -> None:
-    """Periodic backstop loop for ``reap_task_sessions`` (mounted in startup.py).
+    """Periodic backstop loop for ``reap_task_sessions`` (the boot's job ``task-session-reaper``).
 
     Runs the sweep immediately on start (clears any backlog left by older code
     that never reaped task sessions), then every ``interval_seconds``.
@@ -958,6 +351,51 @@ def mark_recover_pending(session_id: str) -> None:
         _save_sessions()
 
 
+def keep_background(session_id: str, jobs: list[dict]) -> None:
+    """The graceful shutdown left this session open with background work
+    running (``bg_command_state.kept_jobs``): its take-back after the
+    restart registers it again (``take_background``)."""
+    if session_id and jobs:
+        entry = _sessions.setdefault(session_id, {"created": True, "message_count": 0})
+        entry["background_kept"] = jobs
+        entry.setdefault("last_active", datetime.now(timezone.utc).isoformat())
+        _save_sessions()
+
+
+def take_background(session_id: str) -> list[dict]:
+    """The background work the shutdown kept for this session; the mark
+    goes with the read. A take-back of the same id onto a new process finds
+    none: the mark is taken by the first."""
+    entry = _sessions.get(session_id)
+    jobs = entry.pop("background_kept", None) if entry else None
+    if jobs is None:
+        return []
+    _save_sessions()
+    return [j for j in jobs if isinstance(j, dict)]
+
+
+def note_terminal_background(session_id: str, reported: bool) -> None:
+    """A terminal's Stop listed background work (``reported``), or no longer
+    does: kept in the session index with its time, so a terminal taken back
+    after a restart keeps its report and its clock
+    (``terminal_background_age``)."""
+    entry = _sessions.get(session_id)
+    if reported:
+        entry = entry if entry is not None else _sessions.setdefault(
+            session_id, {"created": True, "message_count": 0})
+        entry["terminal_background_at"] = time.time()
+        _save_sessions()
+    elif entry is not None and entry.pop("terminal_background_at", None) is not None:
+        _save_sessions()
+
+
+def terminal_background_age(session_id: str) -> float | None:
+    """How long ago a terminal's last Stop listed background work, by the
+    session index (``note_terminal_background``); None when it did not."""
+    at = (_sessions.get(session_id) or {}).get("terminal_background_at")
+    return max(0.0, time.time() - at) if isinstance(at, (int, float)) else None
+
+
 def take_recover_pending(session_id: str) -> bool:
     """Whether the shutdown marked the session for its turn's replay; the mark
     goes with the read."""
@@ -1009,51 +447,6 @@ def _record_session_use(session_id: str, client_type: str = "", agent: str = "")
     _save_sessions()
 
 
-# ---------------------------------------------------------------------------
-# The reapers' idle timeout: one read per tick, off the loop, cached
-# ---------------------------------------------------------------------------
-
-_IDLE_TIMEOUT_TTL_S = 60.0
-_STOCK_GET_IDLE_TIMEOUT = config.get_idle_timeout
-# (getter, value, monotonic time): the getter is kept so a replaced
-# config.get_idle_timeout (tests) never sees a value cached for another.
-_idle_timeout_cache: tuple | None = None
-
-
-def _read_idle_timeout_strict() -> int:
-    """``config.get_idle_timeout`` without its error fallback: a database
-    error raises, so it is never cached as the setting."""
-    from storage import database as _db
-    val = _db.get_platform_setting("session_idle_timeout")
-    try:
-        return int(val) if val else config.PERSISTENT_SESSION_TIMEOUT
-    except (TypeError, ValueError):
-        return config.PERSISTENT_SESSION_TIMEOUT
-
-
-async def cached_idle_timeout() -> int:
-    """The unified idle timeout for a reaper tick, read on the DB executor
-    and cached for ``_IDLE_TIMEOUT_TTL_S``. A failed read serves the last good
-    value (the env fallback when there is none yet) and is not cached."""
-    global _idle_timeout_cache
-    getter = config.get_idle_timeout
-    hit = _idle_timeout_cache
-    now = time.monotonic()
-    if hit is not None and hit[0] is getter and now - hit[2] < _IDLE_TIMEOUT_TTL_S:
-        return hit[1]
-    from storage.pg import run_db
-    try:
-        value = await run_db(
-            _read_idle_timeout_strict if getter is _STOCK_GET_IDLE_TIMEOUT else getter)
-    except psycopg.Error:
-        logger.warning("idle timeout read failed; using the last known value", exc_info=True)
-        if hit is not None and hit[0] is getter:
-            return hit[1]
-        return config.PERSISTENT_SESSION_TIMEOUT
-    _idle_timeout_cache = (getter, value, now)
-    return value
-
-
 def get_session_client_type(session_id: str) -> str:
     """Get the client_type stored for a session (e.g. 'dashboard', 'phone')."""
     return _sessions.get(session_id, {}).get("client_type", "")
@@ -1094,30 +487,6 @@ def get_session_user_tz(session_id: str) -> str | None:
     return _sessions.get(session_id, {}).get("user_tz")
 
 
-def _save_pending_result(
-    session_id: str,
-    text: str,
-    cost_usd: float = 0.0,
-    duration_ms: int = 0,
-    prompt: str = "",
-) -> None:
-    """Save a pending result for later retrieval (client disconnected mid-stream)."""
-    pending_path = config.SESSIONS_DIR / f"{session_id}_pending.json"
-    data = {
-        "session_id": session_id,
-        "text": text,
-        "cost_usd": cost_usd,
-        "duration_ms": duration_ms,
-        "prompt": prompt,
-        "timestamp": time.time(),
-    }
-    try:
-        pending_path.write_text(json.dumps(data, indent=2))
-        logger.info("Saved pending result for session %s (%s chars)", session_id, len(text))
-    except OSError as e:
-        logger.error("Failed to save pending result for %s: %s", session_id, e)
-
-
 # ---------------------------------------------------------------------------
 # Permission mode / security context / plan files
 # ---------------------------------------------------------------------------
@@ -1133,6 +502,23 @@ def recorded_session_mode(session_id: str) -> str:
     if mode is None:
         mode = _reloaded_state.get(session_id, ("", 0))[0]
     return mode or ""
+
+
+def note_built_for(session_id: str, person: str) -> None:
+    """A wake that named nobody, created by ``person``, started ``session_id``:
+    the session's context names no person, and it runs at that person's
+    role or below (``chat_rebuild.carries_wake`` reads it). Kept in the
+    session's entry of the security index, so a restart keeps it, and void
+    when the id starts a new life (``register_session_state``)."""
+    if session_id and person:
+        _built_for[session_id] = person
+        _save_session_security()  # kept in the session's own entry of the index
+
+
+def built_for(session_id: str) -> str:
+    """The person whose own wake started ``session_id`` (``note_built_for``),
+    "" when none."""
+    return _built_for.get(session_id, "")
 
 
 def runs_for_nobody(session_id: str, chat_id: str, *, lane: bool = False) -> bool:
@@ -1155,39 +541,6 @@ def get_session_mode(session_id: str) -> str:
     return recorded_session_mode(session_id) or "auto"
 
 
-def pre_plan_mode(session_id: str) -> str:
-    """The mode the session left when it entered Plan, Ask when unknown."""
-    return _pre_plan_modes.get(session_id) or ASK_MODE
-
-
-def pause_review(session_id: str) -> None:
-    """The engine's own review paused (its decline limit came back twice):
-    Auto answers with the platform's cards until the mode changes."""
-    _review_paused.add(session_id)
-
-
-def review_paused(session_id: str) -> bool:
-    return session_id in _review_paused
-
-
-def note_review_reentry(session_id: str) -> int:
-    """Count one re-entry of the engine's review; the count before it."""
-    done = _review_reentries.get(session_id, 0)
-    _review_reentries[session_id] = done + 1
-    return done
-
-
-def note_live_word(session_id: str, word: str) -> bool:
-    """Record the mode word an interactive terminal reported with a hook
-    call; True when it differs from the last one (the word the session was
-    spawned with, recorded at its registration, before the first). With no
-    word recorded (a session re-adopted after a restart) the first report is
-    recorded and is not a change."""
-    prev = _live_words.get(session_id)
-    _live_words[session_id] = word
-    return prev is not None and word != prev
-
-
 def set_session_mode(session_id: str, mode: str) -> None:
     """Set the permission mode for a session.
 
@@ -1206,109 +559,6 @@ def set_session_mode(session_id: str, mode: str) -> None:
         _save_session_security()
 
 
-def remember_session_tool_allow(session_id: str, tool_name: str) -> None:
-    """Record a user-approved MCP tool so the same tool doesn't re-prompt for
-    the rest of this session. Never called for a critical-tier tool — those
-    re-prompt per call by design."""
-    _session_tool_allows.setdefault(session_id, set()).add(tool_name)
-
-
-def is_session_tool_allowed(session_id: str, tool_name: str) -> bool:
-    """True if the user already clicked Allow for this tool this session."""
-    return tool_name in _session_tool_allows.get(session_id, ())
-
-
-def remembers_tool_allows(session_id: str) -> bool:
-    """True if this session holds any tool the user allowed: such a tool
-    runs with no card for as long as the session lives."""
-    return bool(_session_tool_allows.get(session_id))
-
-
-# The security index's keys for the placement (FROZEN — a pre-upgrade file
-# still loads): index key → ``PlacementCapabilities`` field. The index
-# flattens the object into them and rebuilds it from them; ``target_os``
-# joined in core-seams phase 7 (absent in an older file → the family is
-# inferred from the paths, as it always was).
-_PLACEMENT_KEYS = {
-    "target_kind": "kind",
-    "target_label": "label",
-    "target_agents_dir": "agents_dir",
-    "target_machine_id": "machine_id",
-    "target_home_dir": "home_dir",
-    "target_allow_full_fs": "allow_full_fs",
-    "target_claude_runtime_root": "claude_runtime_root",
-    "target_os_user": "os_user",
-    "target_os": "os",
-    "target_user_dirs": "user_dirs",
-    "target_device_grants": "device_grants",
-    "target_otodock_dir": "reported_otodock_dir",
-    "target_mcps_dir": "mcps_dir",
-    "target_unresolved_home_dir": "unresolved_home_dir",
-    "target_unresolved_otodock_dir": "unresolved_otodock_dir",
-    "target_own_copy": "own_copy",
-}
-
-
-def _serialize_security_ctx(ctx) -> dict:
-    """Serialize a SecurityContext to a JSON-safe dict. No secrets in it (see
-    _session_security). The placement is flattened into the index's own
-    ``target_*`` keys; ``target_device_grants`` is a set → a sorted list."""
-    import dataclasses
-    d = dataclasses.asdict(ctx)
-    d.pop("placement", None)
-    for key, name in _PLACEMENT_KEYS.items():
-        d[key] = getattr(ctx.placement, name)
-    d["target_device_grants"] = sorted(ctx.placement.device_grants or ())
-    return d
-
-
-def _deserialize_security_ctx(d: dict):
-    """Rebuild a SecurityContext from a persisted dict, tolerant of field drift
-    (unknown keys dropped, missing keys default)."""
-    import dataclasses
-
-    from auth.path_policy import SecurityContext
-    from core.placement import PlacementCapabilities
-    fields = {f.name for f in dataclasses.fields(SecurityContext)}
-    kw = {k: v for k, v in d.items() if k in fields and k != "placement"}
-    pkw = {name: d[key] for key, name in _PLACEMENT_KEYS.items() if key in d}
-    pkw["device_grants"] = set(pkw.get("device_grants") or ())
-    if pkw.get("user_dirs") is None:
-        pkw["user_dirs"] = {}
-    for name in ("kind", "label", "agents_dir", "machine_id", "home_dir",
-                 "claude_runtime_root", "os_user", "os", "reported_otodock_dir", "mcps_dir",
-                 "unresolved_home_dir", "unresolved_otodock_dir"):
-        if pkw.get(name) is None and name in pkw:
-            pkw[name] = ""
-    kw["placement"] = PlacementCapabilities(**pkw) if pkw else PlacementCapabilities()
-    # JSON has no tuple type — restore the tuple-typed fields so a reloaded
-    # context compares equal to a freshly-built one.
-    for _tup in ("session_allowed_roots", "available_scopes", "outside_knowledge", "outside_apps"):
-        if isinstance(kw.get(_tup), list):
-            kw[_tup] = tuple(kw[_tup])
-    # outside_grants is a tuple of (server key, names | None) PAIRS, and
-    # tool_limits one of (server key, names) pairs.
-    if isinstance(kw.get("outside_grants"), list):
-        kw["outside_grants"] = tuple(
-            (p[0], None if p[1] is None else tuple(p[1])) for p in kw["outside_grants"]
-        )
-    if isinstance(kw.get("tool_limits"), list):
-        kw["tool_limits"] = tuple((p[0], tuple(p[1] or ())) for p in kw["tool_limits"])
-    if isinstance(kw.get("agent_accounts"), list):
-        kw["agent_accounts"] = tuple(tuple(t) for t in kw["agent_accounts"])
-    # knowledge_libraries is a tuple of (slug, subdir, writable) TRIPLES —
-    # restore both levels or the reloaded context stops comparing equal. A
-    # PRE-SUBDIR persisted pair (slug, writable) — a session that survived
-    # the upgrade restart — normalizes to (slug, '', writable): the old
-    # rows were whole-folder attachments, which IS subdir ''.
-    if isinstance(kw.get("knowledge_libraries"), list):
-        kw["knowledge_libraries"] = tuple(
-            (p[0], "", p[1]) if len(p) == 2 else tuple(p)
-            for p in kw["knowledge_libraries"]
-        )
-    return SecurityContext(**kw)
-
-
 def _encode_session_security() -> str:
     """The security index's whole file from memory, each entry encoded on its
     own: one the encoder refuses is skipped with a warning, the others are
@@ -1325,6 +575,7 @@ def _encode_session_security() -> str:
                 "_mode": _session_modes.get(sid, kept_mode),
                 "_floor": _session_token_floor.get(sid, kept_floor),
                 **({"_start": _session_start_args[sid]} if sid in _session_start_args else {}),
+                **({"_built_for": _built_for[sid]} if sid in _built_for else {}),
             }, separators=(",", ":"))
         except (TypeError, ValueError) as e:
             # One entry that cannot be written must not lose the others.
@@ -1403,6 +654,8 @@ def load_session_security() -> None:
             _session_security[sid] = _deserialize_security_ctx(d)
             _session_security_ts[sid] = saved_at or now
             _reloaded_state[sid] = (str(d.get("_mode") or ""), int(d.get("_floor") or 0))
+            if isinstance(d.get("_built_for"), str) and d["_built_for"]:
+                _built_for[sid] = d["_built_for"]
             if isinstance(d.get("_start"), dict):
                 _session_start_args[sid] = d["_start"]
                 started.append(sid)
@@ -1435,14 +688,18 @@ def set_session_security(session_id: str, ctx) -> None:
         with contextlib.suppress(ValueError, AttributeError, TypeError):
             uuid.UUID(session_id)
             ctx = dataclasses.replace(ctx, cli_session_id=session_id.lower())
-    with _built_accounts_lock:
-        built = _built_accounts.pop(session_id, None)
+    with _builds_lock:
+        builds = _builds.get(session_id)
+        built = builds.waiting if builds is not None else None
+        if builds is not None and built is not None:
+            builds.running, builds.waiting = built, None
     if built is not None:
         with contextlib.suppress(TypeError):
-            ctx = dataclasses.replace(ctx, agent_accounts=built[1])
+            ctx = dataclasses.replace(ctx, agent_accounts=built.accounts)
     _session_security[session_id] = ctx
     _session_security_ts[session_id] = time.time()
     _save_session_security()
+    _check_build(session_id)
 
 
 def get_session_security(session_id: str):
@@ -1450,35 +707,221 @@ def get_session_security(session_id: str):
     return _session_security.get(session_id)
 
 
-# The agent's own accounts a build took, per session id: ``(agent, ((tool,
-# lender's sub, label), ...))``. Noted by the build (off the loop) and folded
-# into the session's context when it registers, so the index keeps it across
-# a restart; a build that runs after the registration stays noted here.
-_built_accounts: dict[str, tuple[str, tuple]] = {}
-_built_accounts_lock = threading.Lock()
+def may_take_back(session_id: str) -> bool:
+    """Whether what a machine still runs under ``session_id`` is taken back:
+    nothing here has the id, and its context is there (a close forgets it).
+    Asked after every wait, with none between it and the insert."""
+    return get_session_security(session_id) is not None and session_closing.untaken(session_id)
 
 
-def note_built_agent_accounts(session_id: str, agent: str, accounts: tuple) -> None:
-    """Record which of the agent's own accounts a build of ``session_id``
-    took (``accounts``: ``(tool, lender's sub, label)`` triples, empty when
-    it took none). Any thread."""
-    with _built_accounts_lock:
-        _built_accounts[session_id] = (agent, tuple(accounts))
+def built_role(session_id: str) -> str:
+    """The role ``session_id`` was built with (its registered context's), ""
+    with no context: what a prompt kept for a session of no person runs at."""
+    ctx = _session_security.get(session_id) if session_id else None
+    role = getattr(ctx, "role", "") if ctx is not None else ""
+    return role if isinstance(role, str) else ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Build:
+    """One build of a session's tools: the agent, the agent's own accounts it
+    took (``(tool, lender's sub, label)``), and with ``read_at``
+    (``time.monotonic()`` before it read its identity, limits and rows) the
+    rows of every account it took, in both scopes (``(agent, tool, owner's
+    sub, label, a person's own row)``)."""
+    agent: str
+    accounts: tuple
+    read_at: float | None = None
+    reads: tuple = ()
+
+
+@dataclasses.dataclass
+class _Builds:
+    """The builds of one session id: the one its registered session stands
+    on, and one noted since that waits for the next start under the id (a
+    continued round builds before it rides the warm session or closes it)."""
+    running: _Build | None = None
+    waiting: _Build | None = None
+
+
+# The builds per session id. A build is noted as waiting
+# (``note_built_agent_accounts``); the registration makes it the running one
+# and folds its accounts into the session's context, which the index keeps
+# across a restart (``set_session_security``). The running one goes with the
+# session's state (``forget_started``); a waiting one goes with the config no
+# start takes (``drop_waiting_build``) or with the whole state
+# (``cleanup_session_permission_state``). Nothing else reads or writes it.
+_builds: dict[str, _Builds] = {}
+_builds_lock = threading.Lock()
+# When an account row's GitHub reach last changed (``note_reach_changed``),
+# by ``(agent, tool, owner's sub, label, a person's own row)``: a build that
+# read a row before its latest change is stale. In memory: after a restart
+# every session builds again.
+_reach_changes: dict[tuple[str, str, str, str, bool], float] = {}
+# When an agent's team account last changed (``note_setup_changed``): a build
+# of the agent that read whose accounts its chats use before then is stale.
+_setup_changes: dict[str, float] = {}
+_lenders_left: dict[str, float] = {}  # by sub: when they stopped lending (``note_lender_left``)
+_stale_handed: set[str] = set()
+_stale_build_hooks: list[Callable[[str, str, tuple], None]] = []
+
+
+def note_built_agent_accounts(session_id: str, agent: str, accounts: tuple, *,
+                              read_at: float | None = None, reads: tuple = ()) -> None:
+    """Record a build of ``session_id`` as the one waiting for its next
+    start: which of the agent's own accounts it took (``accounts``: ``(tool,
+    lender's sub, label)`` triples, empty when it took none), and with
+    ``read_at`` (``time.monotonic()`` before the build read its identity, its
+    limits and its rows) the rows of every account it took (``reads``). A
+    session already registered under the id keeps the build it stands on,
+    and is checked against this one now; any other is checked as it
+    registers (``_check_build``). Any thread."""
+    with _builds_lock:
+        _builds.setdefault(session_id, _Builds()).waiting = _Build(
+            agent, tuple(accounts), read_at, tuple(reads) if read_at is not None else ())
+        _stale_handed.discard(session_id)
+    if session_id in _session_security:
+        _check_build(session_id)
+
+
+def drop_waiting_build(session_id: str) -> None:
+    """Forget the build that waits for a start of ``session_id`` that will
+    not come (its config given back unstarted,
+    ``config_builder.release_config_seat``). The session that runs under the
+    id keeps its own. Any thread."""
+    with _builds_lock:
+        builds = _builds.get(session_id)
+        if builds is not None:
+            builds.waiting = None
+            if builds.running is None:
+                del _builds[session_id]
+
+
+def note_reach_changed(agent: str, mcp_name: str, owner_sub: str, label: str, *, personal: bool) -> None:
+    """A row's reach changed now (``personal``: a person's own row for the
+    agent, else the agent's own). Any thread."""
+    with _builds_lock:
+        _reach_changes[(agent, mcp_name, owner_sub, label, personal)] = time.monotonic()
+
+
+def note_setup_changed(agent: str) -> None:
+    """Whose accounts the agent's chats use changed now: its team account
+    went on or off, or its floor moved. Any thread."""
+    with _builds_lock:
+        _setup_changes[agent] = time.monotonic()
+
+
+def note_lender_left(sub: str) -> None:
+    """``sub`` lends nothing to agents from now (no seat). Any thread."""
+    with _builds_lock:
+        _lenders_left[sub] = time.monotonic()
+
+
+def add_stale_build_hook(hook: Callable[[str, str, tuple], None]) -> None:
+    """``hook(session_id, agent, rows)`` runs for a session registered on a build that read ``rows`` before
+    their latest change, or with no rows on one that took an account before its lender stopped lending."""
+    if hook not in _stale_build_hooks:
+        _stale_build_hooks.append(hook)
+
+
+def _stale_rows(build: _Build | None) -> tuple:
+    """The rows ``build`` read before their latest change. Under the lock."""
+    if build is None or build.read_at is None:
+        return ()
+    read_at = build.read_at
+    return tuple(row for row in build.reads if _reach_changes.get(row, float("-inf")) >= read_at)
+
+
+def _newest(session_id: str) -> _Build | None:
+    """The build a start of ``session_id`` stands on: the one waiting for
+    it, else the one its registration took. Under the lock."""
+    builds = _builds.get(session_id)
+    return None if builds is None else builds.waiting or builds.running
+
+
+def built_before_change(session_id: str) -> bool:
+    """Whether a row ``session_id``'s newest build read changed its reach
+    since (``note_reach_changed``), or its agent's team account changed since
+    the build began to read (``note_setup_changed``): a chat's start on that
+    build is refused (``refuse_stale``). Any thread."""
+    with _builds_lock:
+        build = _newest(session_id)
+        return bool(_stale_rows(build)) or (
+            build is not None and build.read_at is not None
+            and _setup_changes.get(build.agent, float("-inf")) >= build.read_at)
+
+
+def runs_built_before_change(session_id: str) -> bool:
+    """Whether the session that runs under ``session_id`` stands on a build
+    that read a row before its latest change. A build that waits does not
+    answer for it: a continued round builds its own config under the lane's
+    id before it asks whether to ride the warm session
+    (``lanes.close_reason``). Any thread."""
+    with _builds_lock:
+        builds = _builds.get(session_id)
+        return bool(_stale_rows(builds.running if builds is not None else None))
+
+
+class StaleBuild(RuntimeError):
+    """A chat's session start refused: its build read an account row whose
+    GitHub reach changed since (``built_before_change``)."""
+
+
+#: What a person reads when their chat's start was refused so.
+STALE_START = "What this agent may do changed while this chat was starting. Send your message again."
+
+
+def starts_stale(session_id: str, client_type: str) -> bool:
+    """Whether the start of ``session_id`` as ``client_type`` is refused: a
+    chat's session (the dashboard's kind: a new chat, a fresh session of an
+    old chat, a pre-warm, a chat's terminal) whose newest build read a row
+    whose reach changed since (``built_before_change``). A task's, a call's
+    and a meeting's starting session is running work, which keeps the old
+    list to its end. The one condition every start's look asks. Any
+    thread."""
+    return client_type == session_kind.DASHBOARD.name and built_before_change(session_id)
+
+
+def refuse_stale(session_id: str, client_type: str) -> None:
+    """Refuse the start of ``session_id`` as ``client_type`` when
+    ``starts_stale``: a live session of the id is handed to the hooks
+    (closed, its chat told), and the start raises before it registers or
+    keeps anything. The layers ask it before the registration and right
+    before the session's record is kept. Any thread."""
+    if starts_stale(session_id, client_type):
+        _check_build(session_id)
+        raise StaleBuild(STALE_START)
+
+
+def _check_build(session_id: str) -> None:
+    """Hand ``session_id`` to the hooks when its newest build read a row before that row's latest change (once
+    per build), or took an account before its lender stopped lending (``note_lender_left``). Any thread."""
+    with _builds_lock:
+        build = None if session_id in _stale_handed else _newest(session_id)
+        stale, lent = _stale_rows(build), build is not None and any(
+            _lenders_left.get(t[1], -1.0) >= (build.read_at or 0) for t in build.accounts)
+        if stale:
+            _stale_handed.add(session_id)
+    for hook in list(_stale_build_hooks) if stale or lent else ():
+        hook(session_id, getattr(build, "agent", ""), stale)
 
 
 def sessions_built_on(agent: str, mcp_name: str, accounts: set[tuple[str, str]]) -> list[str]:
     """The sessions of ``agent`` whose tools were built on one of
     ``accounts`` (``(lender's sub, label)`` pairs of its own set of
-    ``mcp_name``): registered ones, a context the index kept across a restart
-    included. On the loop."""
-    with _built_accounts_lock:
-        noted = dict(_built_accounts)
+    ``mcp_name``): a running session by the accounts its context names (a
+    context the index kept across a restart included), and a build that
+    waits for its start by its own. On the loop."""
+    with _builds_lock:
+        waiting = {sid: b.waiting for sid, b in _builds.items() if b.waiting is not None}
+
+    def on(owner: str, built: tuple) -> bool:
+        return owner == agent and any(t[0] == mcp_name and (t[1], t[2]) in accounts for t in built)
     out = []
-    for sid in set(_session_security) | set(noted):
-        ctx = _session_security.get(sid)
-        owner, built = noted.get(sid) or (getattr(ctx, "agent", ""),
-                                          getattr(ctx, "agent_accounts", ()) or ())
-        if owner == agent and any(t[0] == mcp_name and (t[1], t[2]) in accounts for t in built):
+    for sid in set(_session_security) | set(waiting):
+        ctx, build = _session_security.get(sid), waiting.get(sid)
+        if (ctx is not None and on(getattr(ctx, "agent", ""), getattr(ctx, "agent_accounts", ()) or ())) \
+                or (build is not None and on(build.agent, build.accounts)):
             out.append(sid)
     return sorted(out)
 
@@ -1512,12 +955,14 @@ def placed_on(session_id: str, chat_id: str = "") -> str | None:
 @dataclasses.dataclass(frozen=True)
 class SessionFacts:
     """What a cut turn's record is made of: the session's person (their
-    username), its client kind and its mode. A close forgets all three, so
-    they are read while the session is still held."""
+    username), its client kind, its mode and the role it keeps when it was
+    built below its person's (``cap``, "" for none). A close forgets all
+    four, so they are read while the session is still held."""
 
     username: str = ""
     kind: str = ""
     mode: str = ""
+    cap: str = ""
 
 
 def session_facts(session_id: str) -> SessionFacts:
@@ -1525,7 +970,8 @@ def session_facts(session_id: str) -> SessionFacts:
     ctx = get_session_security(session_id)
     return SessionFacts(username=getattr(ctx, "username", "") or "",
                         kind=get_session_client_type(session_id),
-                        mode=recorded_session_mode(session_id))
+                        mode=recorded_session_mode(session_id),
+                        cap=getattr(ctx, "role_cap", "") or "")
 
 
 def register_session_state(session_id: str, permission_mode: str, security_context,
@@ -1546,19 +992,92 @@ def register_session_state(session_id: str, permission_mode: str, security_conte
     holds yet (:func:`session_is_held`): a re-warm of a live session keeps
     the running process's token valid.
     """
+    start = session_closing.current_start(session_id)
+    replaced = _registration_of(session_id) if start is not None else None
+    if not _same_person(_session_security.get(session_id), security_context):
+        # An Allow covers its tool for the person who gave it: a resumed
+        # conversation that runs as another remembers none.
+        _session_tool_allows.pop(session_id, None)
     if not session_is_held(session_id):
         _session_token_floor[session_id] = int(token_minted_at or time.time())
         # The word a terminal of this life starts in (a re-warm of a live
         # session keeps the running terminal's).
         _live_words[session_id] = terminal_mode(permission_mode)
-        # A new life of the id: a replay mark of an earlier one is void.
+        # A new life of the id: a replay mark of an earlier one is void, so
+        # is the background work the stop kept for it, and so is the person
+        # whose wake built it (a kept process re-adopted after a restart goes
+        # through ``restore_session_state``, which keeps them).
+        _built_for.pop(session_id, None)
         entry = _sessions.get(session_id)
-        if entry is not None and entry.pop("recover_pending", False):
+        if entry is not None and any([entry.pop("recover_pending", False),
+                                      entry.pop("background_kept", None)]):
             _save_sessions()
     _session_modes[session_id] = permission_mode
     _reloaded_state.pop(session_id, None)
+    life = session_closing.new_life(session_id)
+    if start is not None and replaced is not None:
+        session_closing.registered(start, replaced["life"], life=life, replaced=replaced)
     if security_context is not None:
         set_session_security(session_id, security_context)  # persists mode + floor
+
+
+def _registration_of(session_id: str) -> dict:
+    """What a registration of ``session_id`` replaces."""
+    allows = _session_tool_allows.get(session_id)
+    return {"life": session_closing.life_of(session_id), "context": _session_security.get(session_id),
+            "mode": _session_modes.get(session_id), "floor": _session_token_floor.get(session_id),
+            "word": _live_words.get(session_id), "allows": set(allows) if allows is not None else None,
+            "built_for": _built_for.get(session_id)}
+
+
+def put_back_registration(start: session_closing.Start) -> None:
+    """A start that registered and failed beside a record of the id: what its
+    registration replaced is that record's again, while nobody registered
+    after it. The secrets it put in their place too, while they are its own."""
+    sid, was = start.session_id, start.replaced
+    if was is None or start.life is None or session_closing.life_of(sid) is not start.life:
+        # A later start registered over this one: what this one replaced is
+        # that start's to put back.
+        session_closing.hand_on(start)
+        session_closing.put_back_life(sid, start)
+        return
+    tables: tuple[tuple[dict, str], ...] = (
+        (_session_security, "context"), (_session_modes, "mode"), (_session_token_floor, "floor"),
+        (_live_words, "word"), (_session_tool_allows, "allows"), (_built_for, "built_for"))
+    for table, key in tables:
+        if was[key] is None:
+            table.pop(sid, None)
+        else:
+            table[sid] = was[key]
+    secrets = was.get("secrets")
+    if secrets is not None:
+        from core.credentials import mcp_broker
+        before, mine = secrets
+        if mcp_broker.installed(sid) is mine:
+            mcp_broker.reinstall(sid, before)
+    session_closing.put_back_life(sid, start)
+    if sid in _session_security or was["context"] is None:
+        _save_session_security()
+
+
+def _same_person(before, now) -> bool:
+    """Two contexts act for one person (or both for the agent itself). With
+    one of them unknown nothing proves it."""
+    if before is None or now is None:
+        return False
+    return all(getattr(before, f, "") == getattr(now, f, "")
+               for f in ("username", "external_channel", "external_id"))
+
+
+def renew_life(session_id: str, permission_mode: str, token_minted_at: int = 0) -> None:
+    """The process a start replaced has ended: its floor, its live word and
+    whom it was built for were kept while it ran (``register_session_state``
+    over a held id), and are the new life's from here."""
+    _session_token_floor[session_id] = int(token_minted_at or time.time())
+    _live_words[session_id] = terminal_mode(permission_mode or _session_modes.get(session_id, ""))
+    _built_for.pop(session_id, None)
+    if session_id in _session_security:
+        _save_session_security()
 
 
 def security_context_expired(session_id: str) -> bool:
@@ -1586,7 +1105,7 @@ def live_state(session_id: str) -> tuple[str, int]:
 def drop_reloaded_contexts_of(username: str) -> list[str]:
     """Forget the person's reloaded contexts nothing holds yet: sessions the
     index kept across a restart whose machine has not reported them. A
-    sign-out of the person (a password change, sign out everywhere) reaches
+    sign-out of the person (a sign out everywhere, a lowered platform role) reaches
     only held sessions through the closer; without this, such a session
     came back with its old token when the machine reported. A missing
     context is the record that it was closed: the re-adoption then ends the
@@ -1604,6 +1123,20 @@ def drop_reloaded_contexts_of(username: str) -> list[str]:
     return dropped
 
 
+def kept_unheld(agent: str) -> list[str]:
+    """The sessions of a person's chats on ``agent`` that the index keeps
+    placed on a machine and that nothing holds: their computer is away, or
+    has not reported since a restart. Any thread."""
+    return [
+        sid for sid, ctx in list(_session_security.items())
+        if getattr(ctx, "agent", "") == agent and getattr(ctx, "username", "")
+        and not getattr(ctx, "is_external", False)
+        and getattr(getattr(ctx, "placement", None), "is_remote", False)
+        and get_session_client_type(sid) in (session_kind.DASHBOARD.name, "")
+        and not session_is_held(sid)
+    ]
+
+
 def restore_session_state(session_id: str, permission_mode: str, token_floor: int) -> None:
     """A session its satellite kept across a restart, re-adopted: its mode as
     it was and the floor of the token its process carries (0 = no floor, as
@@ -1613,6 +1146,7 @@ def restore_session_state(session_id: str, permission_mode: str, token_floor: in
     The context is the reloaded one; its load-time stamp is kept, so a
     restart never extends the index's prune window."""
     _session_modes[session_id] = permission_mode
+    session_closing.new_life(session_id)
     if token_floor:
         _session_token_floor[session_id] = int(token_floor)
     else:
@@ -1622,136 +1156,16 @@ def restore_session_state(session_id: str, permission_mode: str, token_floor: in
         _save_session_security()
 
 
-# ---------------------------------------------------------------------------
-# Session liveness: the one authority a session token is judged by
-# ---------------------------------------------------------------------------
-#
-# A session token is accepted only while its session is live, and a token
-# minted for an earlier life of the same session id is refused
-# (``middleware.py``, the app proxy, the tunnel, the phone relay, the
-# principal resolver all ask here). Live means: a layer registry, the
-# interactive registry or the headless exec pool holds the id (held), or the
-# id is starting or closing inside its window. The tables are per process
-# and never persisted: after a restart a session is live again only once a
-# layer holds it (a satellite's report marks its sessions starting for the
-# re-adoption window).
-
-# The window a session stays live after its registry pop: at least the
-# close's own waits (10 s local, 15 s remote), so the Stop hook and a last
-# MCP call of a closing session resolve.
-CLOSING_WINDOW_S = 30.0
-# The starting marks' backstops (each start clears its mark in a ``finally``):
-# a local start's (the startup reap grace), a remote start's (refreshed on
-# every install progress event and before the start command), a session
-# re-adopted from a satellite's report after a restart.
-START_MARK_TTL_S = 600.0
-REMOTE_START_MARK_TTL_S = 900.0
-READOPT_MARK_TTL_S = 180.0
-_SWEEP_EVERY_S = 60.0
-
-_starting: dict[str, float] = {}       # session_id -> monotonic deadline
-_closing: dict[str, float] = {}        # session_id -> monotonic deadline
-_headless_live: set[str] = set()       # the headless exec pool's sids
-_session_token_floor: dict[str, int] = {}   # session_id -> the iat floor (epoch s)
-_next_sweep = 0.0
-
-# The one clock the tables read (a test advances it).
-_now = time.monotonic
-
-
-def mark_starting(session_id: str, ttl_s: float) -> None:
-    """The session is starting: live for ``ttl_s`` seconds or until
-    :func:`clear_starting`. Marked again to extend a long start."""
-    if session_id:
-        _starting[session_id] = _now() + ttl_s
-
-
-def clear_starting(session_id: str) -> None:
-    _starting.pop(session_id, None)
-
-
-def is_starting(session_id: str) -> bool:
-    """A layer is starting this session right now (:func:`mark_starting`)."""
-    return _in_window(_starting, session_id, _now())
-
-
-def mark_closing(session_id: str, ttl_s: float | None = None) -> None:
-    """The session's registry entry was just popped: live for the closing
-    window so the hooks and MCP calls of its last moments resolve."""
-    if session_id:
-        _closing[session_id] = _now() + (CLOSING_WINDOW_S if ttl_s is None else ttl_s)
-
-
-def mark_headless_live(session_id: str) -> None:
-    if session_id:
-        _headless_live.add(session_id)
-
-
-def clear_headless_live(session_id: str) -> None:
-    _headless_live.discard(session_id)
-
-
-def session_is_held(session_id: str) -> bool:
-    """A layer registry, the interactive registry or the headless exec pool
-    holds the id: a process (or its record) exists for it."""
-    if not session_id:
-        return False
-    if session_id in _headless_live:
-        return True
-    from core.session import interactive_session
-    if interactive_session.get(session_id) is not None:
-        return True
-    from core.session.session_manager import find_layer_for_session
-    return find_layer_for_session(session_id) is not None
-
-
-def _in_window(table: dict[str, float], session_id: str, now: float) -> bool:
-    deadline = table.get(session_id)
-    if deadline is None:
-        return False
-    if deadline < now:
-        table.pop(session_id, None)
-        return False
-    return True
-
-
-def _sweep_liveness(now: float) -> None:
-    """Drop marks past their deadline and the floors of sessions nothing
-    holds or marks; once a minute, from a liveness read."""
-    global _next_sweep
-    if now < _next_sweep:
-        return
-    _next_sweep = now + _SWEEP_EVERY_S
-    for table in (_starting, _closing):
-        for sid in [s for s, deadline in table.items() if deadline < now]:
-            table.pop(sid, None)
-    for sid in [s for s in _session_token_floor
-                if s not in _starting and s not in _closing and not session_is_held(s)]:
-        _session_token_floor.pop(sid, None)
-
-
-def session_is_live(session_id: str) -> bool:
-    """True while the session is held, or starting or closing inside its
-    window."""
-    if not session_id:
-        return False
-    now = _now()
-    _sweep_liveness(now)
-    return (
-        session_is_held(session_id)
-        or _in_window(_starting, session_id, now)
-        or _in_window(_closing, session_id, now)
-    )
-
-
 def session_token_refusal(payload: dict) -> str:
     """Why a session token's session refuses it: ``"not live"`` when nothing
     holds or marks its id, ``"stale"`` when the id is held and the token was
     minted before the current life's floor; ``""`` when it is accepted. The
     comparison is skipped for a token without ``iat``, a session without a
-    floor, and a session that is only starting or closing, except a reloaded
-    session in its re-adoption window: its token is compared with the floor
-    the security index kept for its running process."""
+    floor, and a session that is only closing, or only awaited from its
+    machine, except a reloaded session in its re-adoption window: its token is
+    compared with the floor the security index kept for its running process.
+    A start in flight that registered is compared as a held session is: its
+    floor is its own, and the new process's token is never older."""
     sid = payload.get("sid") or ""
     if not isinstance(sid, str) or not session_is_live(sid):
         return "not live"
@@ -1762,16 +1176,9 @@ def session_token_refusal(payload: dict) -> str:
     if floor is None:
         kept = _reloaded_state.get(sid, ("", 0))[1]
         return "stale" if kept and iat < kept else ""
-    if iat >= floor or not session_is_held(sid):
+    if iat >= floor or not (session_is_held(sid) or session_closing.start_in_flight(sid)):
         return ""
     return "stale"
-
-
-def reset_liveness_for_tests() -> None:
-    _starting.clear()
-    _closing.clear()
-    _headless_live.clear()
-    _session_token_floor.clear()
 
 
 def refresh_target_allow_full_fs(machine_id: str, allow_full_fs: bool) -> int:
@@ -1846,249 +1253,10 @@ def refresh_target_device_grants(machine_id: str, device_grants: set) -> int:
     return updated
 
 
-def set_session_claude_dir(session_id: str, host_path: str) -> None:
-    """Store the host path to this session's persistent .claude/ directory."""
-    _session_claude_dirs[session_id] = host_path
-
-
-def get_session_claude_dir(session_id: str) -> str | None:
-    """Get the host path to this session's .claude/ directory, or None."""
-    return _session_claude_dirs.get(session_id)
-
-
-def set_session_codex_dir(session_id: str, host_codex_home: str, sandbox_cwd: str) -> None:
-    """Record the host CODEX_HOME + sandbox CWD for a Codex interactive session so the
-    rollout tailer can locate this session's rollout JSONL (stamps the spawn time used
-    as the fresh-rollout lower bound)."""
-    _session_codex_dirs[session_id] = {
-        "home": host_codex_home, "cwd": sandbox_cwd, "started_at": time.time(),
-    }
-
-
-def get_session_codex_dir(session_id: str) -> dict | None:
-    """Get the Codex interactive context ({home, cwd, started_at}) for a session."""
-    return _session_codex_dirs.get(session_id)
-
-
-def get_permission_queue(session_id: str) -> asyncio.Queue:
-    """Get or create a permission request queue for a session."""
-    if session_id not in _permission_emitters:
-        _permission_emitters[session_id] = asyncio.Queue()
-    return _permission_emitters[session_id]
-
-
-# How long a prompt waits on a person (a permission card, a plan review, a
-# question), local and remote alike. A parked prompt keeps its engine process
-# alive (the reapers spare a session while one is pending), so it is bounded.
-PROMPT_WAIT_S = 3 * 24 * 3600
-
-
-def has_pending_prompt(session_id: str) -> bool:
-    """Whether the session waits on a person: a permission card or a plan
-    review (a question waits on nothing: its card is a block of the turn).
-    The reapers spare it meanwhile; the prompt's own wait (``PROMPT_WAIT_S``)
-    bounds that."""
-    return any(
-        rid in _permission_events
-        for rid in _session_permission_requests.get(session_id, ())
-    )
-
-
-def prompt_waits(request_id: str) -> bool:
-    """Whether this prompt's wait is still open (its card can be answered)."""
-    return request_id in _permission_events
-
-
-async def wait_for_permission(
-    request_id: str, session_id: str = "", timeout: float = 120.0,
-) -> bool:
-    """Block until the user responds to a permission request. Returns True if approved.
-
-    ``session_id`` indexes the request so an abort/close can release it;
-    pass it for every gate that a warm daemon could leave pending. A request
-    opened before (``open_permission_wait``) is adopted with any answer it
-    already has.
-    """
-    event = open_permission_wait(request_id, session_id)
-    try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-        return _permission_decisions.pop(request_id, True)
-    except asyncio.TimeoutError:
-        # Fail CLOSED: an unanswered gate must never turn into an approval
-        # (matches the hook gate's transport-failure posture).
-        _note_no_answer(request_id)
-        return False
-    finally:
-        _permission_events.pop(request_id, None)
-        if session_id:
-            _permission_request_sessions.pop(request_id, None)
-            reqs = _session_permission_requests.get(session_id)
-            if reqs is not None:
-                reqs.discard(request_id)
-                if not reqs:
-                    _session_permission_requests.pop(session_id, None)
-
-
-def open_permission_wait(request_id: str, session_id: str = "") -> asyncio.Event:
-    """Register a permission request now (it counts as pending and can be
-    answered or released) for a wait that starts later."""
-    event = _permission_events.get(request_id)
-    if event is None:
-        event = asyncio.Event()
-        _permission_events[request_id] = event
-    if session_id:
-        _session_permission_requests.setdefault(session_id, set()).add(request_id)
-        _permission_request_sessions[request_id] = session_id
-    return event
-
-
-def watch_prompt(request_id: str) -> None:
-    """Record whether this prompt's wait ends with no answer: it runs out, or
-    an abort or a session close releases it. The caller takes the verdict
-    with ``took_no_answer`` once the wait is over."""
-    _prompt_watch[request_id] = False
-
-
-def took_no_answer(request_id: str) -> bool:
-    """Whether the watched prompt's wait ended with no answer; forgets it."""
-    return _prompt_watch.pop(request_id, False)
-
-
-def _note_no_answer(request_id: str) -> None:
-    if request_id in _prompt_watch:
-        _prompt_watch[request_id] = True
-
-
-def resolve_permission(request_id: str, approved: bool) -> bool:
-    """Resolve a pending permission request. True when this answer took it:
-    a request that is unknown, or already answered (the waiter leaves a
-    loop tick after the first answer, and a second socket's answer can
-    land in that tick), is refused so one answer wins."""
-    event = _permission_events.get(request_id)
-    if event is None or event.is_set():
-        return False
-    _permission_decisions[request_id] = approved
-    event.set()
-    return True
-
-
-def prompt_answered(request_id: str) -> bool:
-    """Whether the prompt's wait was answered and its waiter has not left
-    yet (an answer in that tick must change nothing more)."""
-    event = _permission_events.get(request_id)
-    return event is not None and event.is_set()
-
-
-def get_permission_request_session(request_id: str) -> str | None:
-    """The session a pending permission request is bound to.
-
-    ``None`` for an unknown request or one whose ``wait_for_permission``
-    call didn't pass a session_id. Responder paths use this to check that
-    whoever answers a permission/plan prompt is actually driving the
-    session it belongs to.
-    """
-    return _permission_request_sessions.get(request_id)
-
-
-def resolve_session_permissions(session_id: str, approved: bool = False) -> int:
-    """Release every pending permission request for a session (deny).
-
-    Called on abort / session close / daemon death. Under the warm app-server
-    model the daemon, its MCP subprocesses and the stdio interceptor all survive
-    ``turn/interrupt`` — nothing drops the in-flight hook connection — so without
-    an explicit release a pending wait hangs to its 7-day timeout and holds the
-    interceptor pipe. Returns the number of waiters released.
-    """
-    rids = list(_session_permission_requests.get(session_id, ()))
-    released = 0
-    for rid in rids:
-        _note_no_answer(rid)
-        if resolve_permission(rid, approved):
-            released += 1
-    _session_permission_requests.pop(session_id, None)
-    if released:
-        logger.info(
-            "resolve_session_permissions: released %s pending "
-            "permission(s) for session=%s (approved=%s)",
-            released, session_id[:8], approved
-        )
-    return released
-
-
-def set_meeting_session_info(
-    agent_session_id: str,
-    parent_session_id: str,
-    pump_session_id: str,
-    agent_slug: str,
-    parent_chat_id: str,
-    is_moderator: bool = False,
-) -> None:
-    """Register a meeting agent session's parent and pump context.
-
-    Called by the meeting orchestrator after creating agent sessions.
-    The hook route resolver (api/hooks) uses this to inherit the parent
-    chat's permission mode and rebind every out-of-band hook event —
-    permission prompts, tool results, media artifacts, subagent stops —
-    to the meeting pump's queue and the meeting's parent chat.
-    """
-    _meeting_session_info[agent_session_id] = {
-        "parent_session_id": parent_session_id,
-        "pump_session_id": pump_session_id,
-        "agent_slug": agent_slug,
-        "parent_chat_id": parent_chat_id,
-        "is_moderator": is_moderator,
-        # Per-turn state of the turn-end backstop (api/hooks): the routing
-        # tool the hook saw this turn ("" = none yet) and how much response
-        # text the orchestrator has collected — the deny reason and the
-        # end_meeting summary salvage read the same number.
-        "routed_tool": "",
-        "turn_text_chars": 0,
-    }
-
-
 def is_meeting_session(session_id: str) -> bool:
     """Whether the session was started for a meeting (the orchestrator marks
     its record). Still true once its meeting mapping is gone."""
     return bool(_sessions.get(session_id, {}).get("is_meeting"))
-
-
-def get_meeting_session_info(agent_session_id: str) -> dict | None:
-    """Get meeting context for an agent session, or None if not a meeting session."""
-    return _meeting_session_info.get(agent_session_id)
-
-
-def mark_meeting_turn_routed(agent_session_id: str, tool: str) -> None:
-    """Record that a meeting participant's turn passed a routing tool
-    (``direct_to`` / ``end_meeting`` / ``propose_conclude`` /
-    ``leave_meeting``). No-op for non-meeting sessions."""
-    info = _meeting_session_info.get(agent_session_id)
-    if info is None:
-        return
-    # First routing call wins, except that a CLOSING call (end_meeting /
-    # leave_meeting) after a direct_to supersedes it — it is the stronger,
-    # final signal and unlocks the on-the-way-out memory writes.
-    if not info.get("routed_tool") or tool in ("end_meeting", "leave_meeting"):
-        info["routed_tool"] = tool
-
-
-def clear_meeting_turn_routed(agent_session_id: str) -> None:
-    """Reset the per-turn backstop state at a turn boundary."""
-    info = _meeting_session_info.get(agent_session_id)
-    if info is not None:
-        info["routed_tool"] = ""
-        info["turn_text_chars"] = 0
-
-
-def note_meeting_turn_text(agent_session_id: str, chars: int) -> None:
-    """Record the response text collected so far in the current turn."""
-    info = _meeting_session_info.get(agent_session_id)
-    if info is not None:
-        info["turn_text_chars"] = chars
-
-
-def cleanup_meeting_session_info(agent_session_id: str) -> None:
-    """Remove meeting session mapping (agent left or meeting ended)."""
-    _meeting_session_info.pop(agent_session_id, None)
 
 
 def set_start_args(session_id: str, args: dict | None) -> None:
@@ -2106,58 +1274,215 @@ def get_start_args(session_id: str) -> dict | None:
     return _session_start_args.get(session_id)
 
 
-def cleanup_session_permission_state(session_id: str) -> bool:
-    """Clean up permission state when a session's stream ends. True when the
-    removed context named a machine (``forget_session`` waits for its
-    removal on disk then). A close calls ``forget_session``; a direct call
-    is the one-door list's exception, with its reason."""
-    # Release any waiter still blocked on this session FIRST (deny) so a close
-    # that races an in-flight prompt doesn't strand it (and its MCP pipe).
+def forget_gathered(session_id: str) -> None:
+    """What a session's process gathered while it ran, forgotten at its close.
+    Its waiting cards are released first (denied), so a close that races a
+    prompt in flight strands neither its waiter nor its MCP pipe, and the
+    badges it left are cleared (which takes both registries). The card a page
+    would show again on its return to the id goes with them."""
+    from core.events import pump_prompts
     resolve_session_permissions(session_id, approved=False)
-    # The session is being forgotten for good — clear any liveness badges it
-    # left behind (also pops both registries, incl. the bg-command one).
+    pump_prompts._pending_permissions.pop(session_id, None)
     clear_session_liveness(session_id, reason="session_closed")
-    _session_modes.pop(session_id, None)
+    _built_for.pop(session_id, None)
     _session_terminal_ask.pop(session_id, None)
+    _session_judged_calls.pop(session_id, None)
     _session_hook_activity.pop(session_id, None)
     _pre_plan_modes.pop(session_id, None)
     _review_paused.discard(session_id)
     _review_reentries.pop(session_id, None)
-    _live_words.pop(session_id, None)
     _session_tool_allows.pop(session_id, None)
     _permission_emitters.pop(session_id, None)
+    _meeting_session_info.pop(session_id, None)
+    _subagent_registries.pop(session_id, None)
+    # A dashboard's registration as the session's notification sink: a page
+    # that runs a turn on the chat again registers under the id it adopts.
+    _dashboard_notify_queues.pop(session_id, None)
+    # The session's tool records and turn-end rounds (core/session/session_events).
+    from core.session import key_rows, session_events
+    session_events.cleanup_session(session_id)
+    key_rows.forget_session(session_id)
+    # The command check's slot for the session, and what its readings took.
+    from core import check_pool
+    check_pool.forget_session(session_id)
+    # The session's tool jobs end with it (their program ends with it): out
+    # of the index now, each ended with its line and its wake soon after.
+    from services.tool_jobs import jobs as tool_jobs
+    tool_jobs.session_forgotten(session_id)
+    with contextlib.suppress(RuntimeError):  # no loop runs here
+        asyncio.get_running_loop().call_soon(_end_docker_sessions, session_id)
+
+
+def _end_docker_sessions(session_id: str) -> None:
+    """The session's server sessions with the Docker tools end with it (the
+    browser's pages close at once), unless another session of the id is there
+    by now. Best-effort; never blocks teardown, never wakes a tool."""
+    if not session_closing.alone(session_id):
+        return
+    with contextlib.suppress(Exception):
+        from services.containers import door
+        door.end_session(session_id)
+
+
+def forget_started(session_id: str) -> bool:
+    """The state a session's start registered: its context, its mode, its
+    floor, its start's data, its secrets and the build it stood on (a build
+    that waits is the next start's). True when the removed context named a
+    machine (``forget_session`` waits for its removal on disk then)."""
+    _session_modes.pop(session_id, None)
+    _live_words.pop(session_id, None)
     removed = _session_security.pop(session_id, None)
-    _had_security = removed is not None
-    with _built_accounts_lock:
-        _built_accounts.pop(session_id, None)
+    with _builds_lock:
+        builds = _builds.get(session_id)
+        if builds is not None:
+            # A build that waits is the next start's.
+            builds.running = None
+            if builds.waiting is None:
+                del _builds[session_id]
+        _stale_handed.discard(session_id)
     _session_security_ts.pop(session_id, None)
     _session_token_floor.pop(session_id, None)
     _reloaded_state.pop(session_id, None)
     _session_start_args.pop(session_id, None)
+    session_closing.forget_life(session_id)
     from core.session import start_context
     start_context.ended(session_id)
-    if _had_security:
+    if removed is not None:
         _save_session_security()  # drop from disk so a replayed JWT is denied
     _session_claude_dirs.pop(session_id, None)
-    _session_codex_dirs.pop(session_id, None)
-    _meeting_session_info.pop(session_id, None)
-    _subagent_registries.pop(session_id, None)
-    # The session's tool records and turn-end rounds (core/session/session_events).
-    from core.session import session_events
-    session_events.cleanup_session(session_id)
     # Drop the session's brokered MCP secrets (in-memory only) so a
     # replayed capability token finds nothing after close. Late import keeps this
     # hub module free of core-package deps at load time.
     from core.credentials import mcp_broker
     mcp_broker.purge_session(session_id)
-    # The session's server sessions with the Docker tools end with it (the
-    # browser's pages close at once). Best-effort, fire-and-forget; never
-    # blocks teardown, never wakes a tool.
-    with contextlib.suppress(Exception):
-        from services.containers import door
-        door.schedule_end(session_id)
     placement = getattr(removed, "placement", None)
     return bool(placement is not None and placement.is_remote)
+
+
+def cleanup_session_permission_state(session_id: str) -> bool:
+    """Forget a session's state whole (``forget_gathered``, ``forget_started``,
+    a build that waits). True when the removed context named a machine. A
+    close calls ``forget_session``; a direct call is the one-door list's
+    exception, with its reason."""
+    forget_gathered(session_id)
+    placed = forget_started(session_id)
+    drop_waiting_build(session_id)
+    return placed
+
+
+def give_back_started(session_id: str, *, keep_slot: bool = False) -> None:
+    """Everything a start registered under an id nobody owns any more: its
+    state, its home, its seat and its slot (``session_closing.give_back``),
+    and what a put-back left of a session closed meanwhile (its Allows,
+    whom it was built for). No wait of the disk: the home goes behind the
+    caller. ``keep_slot``: the caller holds the id's slot for a start under
+    another id (``dead_session.retire``)."""
+    from core import file_commit
+    from core.concurrency import release_chat_slot
+    from core.layers.codex import session_text
+    from core.sandbox.session_config_dir import drop_unstarted_home
+    from services.engines import pool_bindings, subscription_pool
+    from services.mcp import tool_listing
+    forget_gathered(session_id)
+    forget_started(session_id)
+    home = pool_bindings.bound_folder(session_id)
+    if home:
+        file_commit.behind(drop_unstarted_home, session_id, home, name="left_home_removal", key=session_id)
+    subscription_pool.release_subscription(session_id)
+    if not keep_slot:
+        release_chat_slot(session_id)
+    session_text.forget(session_id)
+    tool_listing.drop_listed(session_id)
+
+
+session_closing.on_give_back(give_back_started)
+
+
+def forget_parts(session_id: str, record: object | None = None, ctx=None) -> bool:
+    """A close's forgetting, each part while it is the closed session's
+    (``session_closing``): what its process gathered, the files it pulled and
+    its relocated outputs (``ctx`` names their place) included, then what its
+    start registered. What is another's is left to it. True when the removed
+    context named a machine."""
+    if session_closing.alone(session_id, record):
+        forget_files_gathered(session_id, ctx)
+        forget_gathered(session_id)
+    if session_closing.free(session_id, record):
+        return forget_started(session_id)
+    session_closing.leave_to_starts(session_id)
+    return False
+
+
+async def forget_closed(session_id: str, record: object | None = None, ctx=None) -> None:
+    """``forget_parts``, its removal on disk before this returns when the
+    context named a machine."""
+    if forget_parts(session_id, record, ctx):
+        await security_index_written()
+
+
+async def reap(session_id: str, close: Callable[[str], Awaitable[object]]) -> None:
+    """An idle reaper's close of one session whose record it took out: what
+    the session kept by its id, its chat slot and its subscription seat go
+    whatever ``close`` does, while nobody else owns them, and a close that
+    raises is logged, never ending the reaper's batch. Nothing held the id
+    between the record's removal and here, so a start that began in between
+    keeps all of it, what ``close`` would end by the id included."""
+    ctx = get_session_security(session_id)
+    with session_closing.closing(session_id):
+        placed = False
+        try:
+            if session_closing.free(session_id):
+                await close(session_id)
+        except Exception:  # one session's close must not leak its seat nor end the batch
+            logger.exception("Reaping session %s: the close failed", session_id[:8])
+        finally:
+            try:
+                placed = forget_parts(session_id, None, ctx)
+            finally:
+                session_closing.release_held(session_id)
+        if placed:
+            await security_index_written()
+
+
+def forget_failed_start(start: session_closing.Start, *, held: bool) -> bool:
+    """A start that registered and failed gives up its state, when nobody
+    else owns it. Beside a record of the id (``held`` at its first line, or
+    found now) what its registration replaced is that record's again; with
+    another start in flight, it is left to that. True when the removed
+    context named a machine, whose removal on disk a caller may wait for. No
+    wait here: a cancel never awaits."""
+    sid = start.session_id
+    if not start.registered:
+        return False
+    if held or session_closing.records(sid):
+        # A record of the id: one held when the start began, or one an earlier
+        # start inserted while this one ran.
+        put_back_registration(start)
+        return False
+    if not session_closing.free(sid, start=start):
+        session_closing.leave_to_starts(sid)
+        return False
+    if session_closing.alone(sid):
+        forget_gathered(sid)
+    return forget_started(sid)
+
+
+def forget_files_gathered(session_id: str, ctx) -> None:
+    """The files a session's tools left for it alone: what it pulled from a
+    machine, and the outputs kept per session (under its agent's workspace,
+    by ``ctx``). Off the loop, and the next start of the id waits for both."""
+    try:
+        from core.remote import remote_file_flow
+        remote_file_flow.cleanup_session(session_id)
+    except Exception:  # noqa: BLE001  # a cache's purge must not stop a close
+        logger.warning("the pulled files of %s were not purged", session_id[:8], exc_info=True)
+    if ctx is None:
+        return
+    try:
+        from services.mcp import mcp_output_relocation
+        mcp_output_relocation.cleanup_session(session_id, ctx.agent, ctx.username)
+    except Exception:  # noqa: BLE001  # an output folder's purge must not stop a close
+        logger.warning("the relocated outputs of %s were not purged", session_id[:8], exc_info=True)
 
 
 async def forget_session(session_id: str) -> None:
@@ -2172,26 +1497,3 @@ async def forget_session(session_id: str) -> None:
         await security_index_written()
 
 
-# ---------------------------------------------------------------------------
-# Location bridge (MCP → proxy → WS → dashboard → WS → proxy → MCP)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Pending result retrieval / adapter context
-# ---------------------------------------------------------------------------
-
-
-def get_pending_result(session_id: str) -> dict | None:
-    """Read and delete a pending result file (one-time retrieval)."""
-    pending_path = config.SESSIONS_DIR / f"{session_id}_pending.json"
-    if not pending_path.exists():
-        return None
-    try:
-        data = json.loads(pending_path.read_text())
-        pending_path.unlink()
-        logger.info("Retrieved pending result for session %s", session_id)
-        return data
-    except (json.JSONDecodeError, OSError) as e:
-        logger.error("Failed to read pending result for %s: %s", session_id, e)
-        return None

@@ -5,7 +5,9 @@
     "by": "",
     "person": "user-viewer",
     "prompt": "RESULT a rung raises",
-    "role": "editor"
+    "role": "editor",
+    "run_id": "run-t-none-2",
+    "since": "<stamp>"
    }
   ],
   "rows": [
@@ -14,6 +16,7 @@
     "event_data": {
      "agent": "char-peer",
      "output_text": "out",
+     "run_id": "run-t-none-2",
      "status": "failed",
      "task_id": "t-none",
      "task_name": "the-worker"
@@ -31,6 +34,7 @@
       "agent": "char-peer",
       "chat_id": "c-raise",
       "output_text": "out",
+      "run_id": "run-t-none-2",
       "status": "failed",
       "task_id": "t-none",
       "task_name": "the-worker",
@@ -65,6 +69,7 @@
     "event_data": {
      "agent": "char-peer",
      "output_text": "out",
+     "run_id": "run-t-none-3",
      "status": "failed",
      "task_id": "t-none",
      "task_name": "the-worker"
@@ -82,6 +87,7 @@
       "agent": "char-peer",
       "chat_id": "c-revoked",
       "output_text": "out",
+      "run_id": "run-t-none-3",
       "status": "failed",
       "task_id": "t-none",
       "task_name": "the-worker",
@@ -143,6 +149,7 @@
      "reason": "exited",
      "report_missing": true,
      "resets_at": "",
+     "run_id": "run-t-none-1",
      "status": "failed",
      "task_id": "t-none",
      "task_name": "the-worker"
@@ -154,7 +161,7 @@
     "content": "",
     "event_data": {
      "machine_name": "",
-     "message": "The previous session could not be resumed — this chat continued with a fresh session. The conversation was restored from history; the previous session's working files may no longer be available.",
+     "message": "The previous session could not be resumed, so this chat started a fresh one. Its history was restored, but the previous session's working files may be gone.",
      "reason": "resume_failed",
      "subtype": "session_reseeded",
      "type": "system"
@@ -189,6 +196,7 @@
       "reason": "exited",
       "report_missing": true,
       "resets_at": "",
+      "run_id": "run-t-none-1",
       "status": "failed",
       "task_id": "t-none",
       "task_name": "the-worker",
@@ -214,7 +222,7 @@
     [
      "send_message",
      "<uuid>",
-     "[Context restore: this conversation previously ran in a different session. The transcript below is a digest restored from the platform's database. Files, working directories, and any other on-disk state from the previous machine/session are NOT available — verify with tools before assuming they exist.]\n\n[delegate result: char-peer · the-worker · ended without a report] half an answer\n\n[End of restored conversation digest. The latest message follows.]\n\n[The worker ended without a report: the program stopped. Its last message below is not the outcome. Continue the lane with delegate(continue_id=…) to get the report.]\n\n[status=failed task=t-none name=the-worker chat= agent=char-peer]\nhalf an answer\n\n[The worker's engine process exited before it answered. Its session resumes where it left off: continue it with delegate(continue_id=…).]\n\n[The worker's run ended with 2 background job(s) still running; their results are not in this report. Continue the worker with delegate(continue_id=…) to collect them.]"
+     "[Context restore: this conversation previously ran in a different session. The transcript below is a digest restored from the platform's database. Files, working directories, and any other on-disk state from the previous machine/session are NOT available — verify with tools before assuming they exist.]\n\n[delegate result: char-peer · the-worker · ended without a report] half an answer\n\n[End of restored conversation digest. The latest message follows.]\n\n[The worker ended without a report: the program stopped. Its last messages below are not the outcome. Continue the lane with delegate(continue_id=…) to get the report.]\n\n[status=failed task=t-none name=the-worker chat= agent=char-peer]\nhalf an answer\n\n[The worker's engine process exited before it answered. Its session resumes where it left off: continue it with delegate(continue_id=…).]\n\n[The worker's run ended with 2 background job(s) still running; their results are not in this report. Continue the worker with delegate(continue_id=…) to collect them.]"
     ]
    ],
    "layers_asked": [

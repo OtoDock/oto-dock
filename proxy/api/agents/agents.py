@@ -159,7 +159,7 @@ def _check_default_effort(effort: str | None) -> None:
     if effort not in offered:
         from core.execution_layer import EFFORT_LADDER
         levels = ", ".join(lvl for lvl in EFFORT_LADDER if lvl in offered)
-        raise HTTPException(400, f"default_effort must be one of: {levels} (or empty for the default)")
+        raise HTTPException(400, f"The effort is one of {levels}, or empty for the default.")
 
 
 class SetDefaultForNewUsersBody(BaseModel):
@@ -196,19 +196,12 @@ async def create_agent(req: CreateAgentRequest, user: UserContext = Depends(get_
     if agent_dir.exists():
         raise HTTPException(409, f"Agent directory '{slug}' already exists on disk")
 
-    # Agent-count limit. Gates two cases: cloud free tier (1 agent)
-    # and a self-hosted license expired > 30 days (stage-2 graceful downgrade).
-    # Self-hosted community/licensed-valid installs are unlimited (allowed=True).
-    from auth.license import check_agent_count_limit
-    allowed, current, max_agents = await asyncio.to_thread(check_agent_count_limit)
-    if not allowed:
-        raise HTTPException(
-            status_code=402,
-            detail=(
-                f"Agent limit reached ({current}/{max_agents}). "
-                "The license in Setup, OtoDock sets the limit."
-            ),
-        )
+    # Agent-count limit: a hosted install's plan (its cloud licence's agents,
+    # the free plan's one without one), asked as every installing door asks
+    # it. A self-hosted install is never refused here, at any licence status.
+    from auth import license
+    if full := await asyncio.to_thread(license.refuse_new_agents):
+        raise HTTPException(status_code=402, detail=full)
 
     # Resolve the execution layer (AI engine). When the client doesn't pin one
     # (the dashboard create flow never does), auto-enable the first engine that's
@@ -220,7 +213,7 @@ async def create_agent(req: CreateAgentRequest, user: UserContext = Depends(get_
     if req.execution_path:
         if req.execution_path not in valid_paths:
             raise HTTPException(
-                400, f"Invalid execution_path. Valid: {sorted(valid_paths)}")
+                400, f"This engine is not known. Pick one of {sorted(valid_paths)}.")
         # Same platform-configured gate as PATCH (cookie-admin bypass; see
         # update_agent). The no-picker auto-default below is deliberately NOT
         # gated — it may fall back to claude-code-cli on a bare platform so a
@@ -244,7 +237,7 @@ async def create_agent(req: CreateAgentRequest, user: UserContext = Depends(get_
 
     # Validate default_scope
     if req.default_scope not in ("user", "agent"):
-        raise HTTPException(400, "default_scope must be 'user' or 'agent'")
+        raise HTTPException(400, "The default scope is user or agent.")
     _check_default_effort(req.default_effort)
 
     # Create folder structure
@@ -358,7 +351,7 @@ async def update_agent(name: str, req: UpdateAgentRequest, user: UserContext = D
         fields["default_for_new_users_role"] = ""
     # Keep the PRIMARY execution layer consistent with the default model whenever
     # EITHER is updated. A no-picker session/task uses (primary layer + default
-    # model), and a model only runs on its OWN layer (e.g. gpt-6.2-astra is codex-cli-
+    # model), and a model only runs on its OWN layer (e.g. gpt-6.3-astra is codex-cli-
     # only), so a mismatch makes delegated/no-picker runs hard-reject the model
     # (the personal-assistant delegate bug). resolve_execution_path reads the
     # scalar `execution_path`, so reconciling it here is what fixes those runs.
@@ -460,7 +453,7 @@ async def _check_scope_and_effort(name: str, req: UpdateAgentRequest, u: UserCon
     # optional field on their ``_Req`` subclass.
     _req_default_scope = getattr(req, "default_scope", None)
     if _req_default_scope is not None and _req_default_scope not in ("user", "agent"):
-        raise HTTPException(400, "default_scope must be 'user' or 'agent'")
+        raise HTTPException(400, "The default scope is user or agent.")
     _check_default_effort(getattr(req, "default_effort", None))
 
 
@@ -472,7 +465,7 @@ async def _check_execution_mode(name: str, req: UpdateAgentRequest, u: UserConte
     _req_exec_mode = getattr(req, "default_execution_mode", None)
     if _req_exec_mode is not None:
         if _req_exec_mode not in ("", "interactive", "-p"):
-            raise HTTPException(400, "default_execution_mode must be '', 'interactive', or '-p'")
+            raise HTTPException(400, "The default session mode is interactive, -p, or empty.")
         if _req_exec_mode in ("interactive", "-p"):
             _existing = agent_store.get_agent(name) or {}
             _dm = req.default_model or _existing.get("default_model", "")
@@ -480,7 +473,7 @@ async def _check_execution_mode(name: str, req: UpdateAgentRequest, u: UserConte
             # The CLI layer must be one THIS AGENT uses: a local model served
             # by both Direct LLM and Codex resolves to codex-cli too, which
             # would let a Direct-LLM-only agent store an interactive default
-            # it can never run (live-hit 2026-09-07).
+            # it can never run.
             _paths = set(
                 req.execution_paths if req.execution_paths is not None
                 else _get_execution_paths(_existing)
@@ -493,9 +486,8 @@ async def _check_execution_mode(name: str, req: UpdateAgentRequest, u: UserConte
             if _layers and not (_pty_layers & _layers & _paths):
                 raise HTTPException(
                     400,
-                    "default_execution_mode can only be set when the agent's default "
-                    "model runs on an engine with an interactive terminal "
-                    f"({' or '.join(sorted(_pty_layers))}) that this agent uses.",
+                    "A default session mode can be set only when the agent's model runs on "
+                    f"{' or '.join(sorted(_pty_layers))}, an engine this agent uses.",
                 )
 
 
@@ -524,10 +516,9 @@ async def _check_execution_target(name: str, req: UpdateAgentRequest, u: UserCon
         if not placement.machine_is_admin_paired(machine):
             raise HTTPException(
                 403,
-                "Agent default execution targets must be admin-paired machines. "
-                "Machine '" + (machine.get("name") or req.execution_target) + "' "
-                "is user-paired; user-paired machines are for "
-                "personal session overrides only.",
+                "Pick a machine an admin paired as the agent's default. "
+                "The machine " + (machine.get("name") or req.execution_target) + " "
+                "was paired by a person, for their own chats only.",
             )
         # An engine that cannot run on a satellite refuses a remote target
         agent = agent_store.get_agent(name)
@@ -544,17 +535,10 @@ async def _check_department(name: str, req: UpdateAgentRequest, u: UserContext) 
     # (can_manage_agent) still applies — this field gate NARROWS within it,
     # same layering as execution_target: a manager reaches the endpoint and is
     # rejected only on this field. Wiring an agent into a department creates
-    # delegation edges into OTHER teams, so it is platform-role territory.
-    # WIDENED 2026-08-15 (operator decision, shared-libraries design
-    # § D-MCP) from cookie-only to
-    # ``acting_sub``-backed principals: a REAL-USER session token with
-    # admin/creator platform role may now assign departments too — the
-    # agent-config-mcp ``set_department`` tool rides this, sitting in the
-    # CRITICAL permission tier — always prompts, in EVERY mode incl.
-    # dontAsk, and is denied outright in no-human contexts — so a human
-    # approves each call in chat (the mitigation for the prompt-injection
-    # vector the old cookie-only predicate defended against). Master key +
-    # no-user sessions stay out.
+    # delegation edges into OTHER teams, so it is platform-role territory. A
+    # session's pass never sends these keys (``_check_session_fields``): the
+    # agent-config-mcp ``set_department`` tool puts a ``move_agent`` card in
+    # the chat, whose press runs the placement service with the presser.
     _req_dept = getattr(req, "department_id", None)
     _req_dept_level = getattr(req, "department_level_id", None)
     if _req_dept is not None or _req_dept_level is not None:
@@ -575,7 +559,7 @@ async def _check_history_window(name: str, req: UpdateAgentRequest, u: UserConte
     days = req.history_retention_days
     if days is None:
         return
-    if u.is_session or not u.is_admin:
+    if not u.is_admin:
         raise HTTPException(403, "Only an admin can change how long this agent's history is kept.")
     from services.infra import history_retention
     if days != 0 and not history_retention.MIN_DAYS <= days <= history_retention.MAX_DAYS:
@@ -595,10 +579,11 @@ async def _check_team_account(name: str, req: UpdateAgentRequest, u: UserContext
     floor one of the agent roles."""
     if req.team_account is None and req.team_account_floor is None:
         return
-    if u.is_session or u.is_api_key:
+    if u.is_api_key:
         raise HTTPException(403, TEAM_ACCOUNT_WHO)
     if req.team_account_floor is not None and req.team_account_floor not in roles.AGENT_ROLES:
-        raise HTTPException(400, "The floor is one of: " + ", ".join(roles.AGENT_ROLES) + ".")
+        raise HTTPException(400, "The lowest role that may use the agent's own accounts is one of: "
+                            + ", ".join(roles.AGENT_ROLES) + ".")
     if req.team_account:
         collaborative = req.collaborative
         if collaborative is None:
@@ -607,7 +592,27 @@ async def _check_team_account(name: str, req: UpdateAgentRequest, u: UserContext
             raise HTTPException(409, TEAM_ACCOUNT_MODE)
 
 
+async def _check_session_fields(name: str, req: UpdateAgentRequest, u: UserContext) -> None:
+    """A session's pass sends only the fields a tool of the platform sends
+    here, and under a tool limit only those an allowed tool sends
+    (``auth/external_endpoints.session_route_refusal`` with the fields). The
+    department's keys are a person's own act: the agent's tool puts a card
+    in the chat for them. A person's sign-in is not judged here."""
+    if not u.is_session:
+        return
+    from auth.external_endpoints import PERSON_ROUTES_DETAIL, session_route_refusal
+    sent = sorted(req.model_fields_set)
+    if {"department_id", "department_level_id"} & set(sent):
+        raise HTTPException(403, PERSON_ROUTES_DETAIL)
+    from core.session.session_state import get_session_security
+    ctx = get_session_security(u.session_id) if u.session_id else None
+    refusal = session_route_refusal("PATCH", f"/v1/agents/{name}", ctx, words=sent)
+    if refusal:
+        raise HTTPException(403, refusal)
+
+
 _UPDATE_CHECKS = (
+    _check_session_fields,
     _check_history_window,
     _check_team_account,
     _check_engines,
@@ -741,7 +746,7 @@ async def _shared_only_switch(name: str, u: UserContext, collaborative: bool | N
         raise HTTPException(
             403,
             f"{n} {'person holds' if n == 1 else 'people hold'} the viewer or contributor "
-            "role on this agent and would lose that assignment: a manager confirms the "
+            "role on this agent and would lose it. A manager confirms the "
             "switch to Shared only in the agent's settings.")
     if confirm_removals is None or set(confirm_removals) != set(switch["subs"]):
         raise HTTPException(409, {
@@ -852,7 +857,7 @@ async def delete_agent(name: str, req: DeleteAgentRequest, user: UserContext = D
         )
 
     # App servers stop BEFORE the tree goes (a process on an unlinked
-    # release would linger until its idle stop; APPS.md "Lifecycle").
+    # release would linger until its idle stop).
     try:
         from services.apps import app_lifecycle
         await app_lifecycle.stop_agent_apps(name)
@@ -903,6 +908,10 @@ async def delete_agent(name: str, req: DeleteAgentRequest, user: UserContext = D
     except (ImportError, OSError) as e:
         logger.warning("Failed to remove recover-bin files for %s: %s", name, e)
 
+    # After the removal's last write: the next agent in the rule's order runs
+    # in the place it freed (a hosted install).
+    from api.auth import seat_lock
+    await seat_lock.after_removal()
     return {"status": "deleted", "slug": name}
 
 

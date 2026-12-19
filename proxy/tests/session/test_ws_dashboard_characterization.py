@@ -257,7 +257,8 @@ class TestConnectionLifecycle:
     @pytest.mark.parametrize("shared_only,role,shown", [
         (False, "viewer", False),     # a collaborative agent's worker: the agent's own work
         (False, "editor", True),
-        (True, "viewer", True),       # a Shared-only pool chat: every member
+        (True, "viewer", False),      # a Shared-only pool chat: the same tier
+        (True, "editor", True),
     ])
     def test_connect_snapshot_floors_an_agent_owned_chat_off_a_shared_only_agent(
             self, temp_db, monkeypatch, shared_only, role, shown):
@@ -362,7 +363,7 @@ class TestWarmupValidation:
                 ws.client_send({"type": "warmup", "agent": "no-such-agent"})
                 await ws.expect(
                     {"type": "error",
-                     "message": "Agent 'no-such-agent' no longer exists"})
+                     "message": "The agent 'no-such-agent' no longer exists."})
                 await ws.expect({"type": "notification_count", "count": 0})
         run_ws_scenario(scenario)
 

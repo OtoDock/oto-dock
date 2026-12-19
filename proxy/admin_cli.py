@@ -2,8 +2,9 @@
 server (``scripts/otodock-admin.sh`` runs it in the proxy container or the
 source install's venv).
 
-    admin_cli.py user reset-password <email> [--password-stdin]
-    admin_cli.py user disable-2fa <email> [--passkeys]
+    admin_cli.py user reset-password <email, username or sub> [--password-stdin]
+    admin_cli.py user disable-2fa <email, username or sub> [--passkeys]
+    admin_cli.py user sign-out-everywhere <email, username or sub>
     admin_cli.py support-info
     admin_cli.py jobs list
     admin_cli.py jobs run <job>
@@ -18,8 +19,10 @@ database. A command that changes something first names the config file
 and the database it is about to change, and writes a log line to stderr
 and the platform's log file: the dashboard's line for a password reset,
 the same words with the command line as the actor for 2FA and passkeys.
-``drain``, ``resume`` and ``status`` ask the running server instead, on
-its own address with the master key, and open no database.
+``drain``, ``resume``, ``status`` and ``user sign-out-everywhere`` ask the
+running server instead, on its own address with the master key; the first
+three open no database, and the sign-out writes it only when no server
+answers.
 Exit status: 0 done, 1 refused, 2 usage; for the server's commands also 3 when
 no server runs and 4 when it is older than 2.0.
 """
@@ -138,12 +141,34 @@ def audit(message: str, *args: object) -> None:
 # user
 # ---------------------------------------------------------------------------
 
-def _local_user(email: str) -> dict:
+def _local_user(account: str) -> dict:
+    """The one account a name names: read as an email or a username first,
+    and as an account's id (its sub) only when no account has it as either.
+    An email or a username that two accounts share names neither: the
+    refusal lists another name of each, so the command reaches one of them
+    by that name."""
     from storage import database as task_store
-    user = task_store.get_user_by_email(email.strip().lower())
-    if not user:
-        raise Refused(f"no account has the email {email}")
-    return user
+    from storage.identity import db_users
+    account = account.strip()
+    kind = "email" if "@" in account else "username"
+    if kind == "email":
+        users = db_users.users_with_email(account.lower())
+    else:
+        users = db_users.users_with_username(account)
+    if len(users) == 1:
+        return users[0]
+    if kind == "email" and users:
+        names = sorted(u.get("username") or u["sub"] for u in users)
+        raise Refused(f"{len(users)} accounts have the email {account}: "
+                      f"{', '.join(names[:-1])} and {names[-1]}. Name one by its username")
+    if users:
+        named = sorted(f"{u.get('email') or 'no email'} (id {u['sub']})" for u in users)
+        raise Refused(f"{len(users)} accounts have the username {account}: "
+                      f"{', '.join(named[:-1])} and {named[-1]}. Name one by its email or its id.")
+    user = task_store.get_user(account)
+    if user:
+        return user
+    raise Refused(f"no account has the {kind} {account}")
 
 
 def _read_new_password(stdin) -> str:
@@ -186,8 +211,49 @@ def reset_password(email: str, *, from_stdin: bool, stdin=sys.stdin, out=sys.std
         print("They choose a new one at their next sign-in.", file=out)
     else:
         print(f"The password of {user['email']} is set.", file=out)
-    print("The running platform refuses their older sign-ins and session tokens within a "
-          "minute; their open chats stop at their next tool call. A restart ends them at once.",
+    print("Their other sign-ins stay. To end them, run: bash otodock-admin.sh user "
+          f"sign-out-everywhere {user.get('username') or user['sub']}", file=out)
+    return DONE
+
+
+SIGN_OUT_PATH = "/v1/internal/users/sign-out-everywhere"
+# The master key's route list is judged before routing, so a server older
+# than this command answers 403 like a wrong key.
+SIGN_OUT_REFUSED_LINE = ("The server refused the request. This is not its master key, or the command "
+                         "runs on another machine. Or the server is older than this command: restart "
+                         "it, then run this again.")
+
+
+def sign_out_everywhere(account: str, *, out=sys.stdout) -> int:
+    """The Users page's "Sign out everywhere", asked of the running server:
+    every browser and app of the person, every API key and the running
+    chats' access end, and the server follows at once. Every ask
+    carries the command's one instant, so a silent server asked again never
+    makes a second epoch. With nobody listening on the server's address the
+    command ends the sign-ins in the database itself; any answer of the
+    server but a done one writes nothing."""
+    from auth.providers import mask_email
+    from storage.identity import db_sign_ins
+
+    user = _local_user(account)
+    instant = time.time()
+    try:
+        answer = ask_until_answered("POST", SIGN_OUT_PATH, {"sub": user["sub"], "at": instant},
+                                    what=" the sign-out")
+    except Unanswered as exc:
+        if str(exc) == FORBIDDEN_LINE:
+            raise Unanswered(SIGN_OUT_REFUSED_LINE, exc.code) from None
+        if exc.code != NOT_RUNNING:
+            raise
+        db_sign_ins.end_all(user["sub"], unless_since=instant)
+        audit("Admin %s signed %s out everywhere", actor(), mask_email(user["email"]))
+        print("Nothing answered on the server's address. Their sign-ins end now.", file=out)
+        return DONE
+    if answer.get("state") != "signed out":
+        raise Refused(f"no account is {user['email']} any more")
+    audit("Admin %s signed %s out everywhere", actor(), mask_email(user["email"]))
+    print(f"Signed {user['email']} out everywhere: every browser and app, and every API key. "
+          "Their running chats restart at their next message. Their computers and tasks stay.",
           file=out)
     return DONE
 
@@ -374,9 +440,12 @@ JOBS: list[tuple[str, str, str, Callable[[], int] | None]] = [
     ("subscription-windows", "subscription window alert sweep",
      "warns when an engine's weekly window fills", None),
     ("mcp-auto-update", "mcp auto-update sweep", "applies MCP updates once a week", None),
+    ("community-apps-weekly", "community apps weekly update sweep",
+     "takes a community app's new version once a week when it changes the page alone", None),
     ("agent-template-updates", "agent template update sweep",
      "tells managers a newer agent template exists", None),
     ("tools-idle", "docker tools idle sweep", "stops Docker tools nobody used for their quiet spell", None),
+    ("tool-jobs", "tool job sweep", "ends tool jobs past their limits and removes old ones", None),
 ]
 
 
@@ -397,7 +466,7 @@ def jobs_run(slug: str, out=sys.stdout) -> int:
         raise Refused(f"{slug} reads the running platform's own state: it runs inside the "
                       "platform every minute")
     count = run()
-    print(f"{slug}: done, {count} removed ({what}).", file=out)
+    print(f"{slug}: done, {count} removed. The job {what}.", file=out)
     return DONE
 
 
@@ -429,11 +498,11 @@ WORK_KINDS = (
     ("moves", "chat move", "chat moves"),
     ("background", "background job", "background jobs"),
 )
-NO_ANSWER = "The server did not answer{}. It is not running, or it is older than 2.0."
+NO_ANSWER = "The server did not answer{}. It is not running, or it is older than this command."
 NOT_RUNNING_LINE = "Nothing answers on the server's address: it is not running."
-OLDER_LINE = "The server has no such route: it is older than 2.0."
-FORBIDDEN_LINE = ("The server refused the request: this is not its master key, "
-                  "or the command does not run on the server's own machine.")
+OLDER_LINE = "The server does not offer this, so it is older than this command."
+FORBIDDEN_LINE = ("The server refused the request. This is not its master key, "
+                  "or the command runs on another machine.")
 UNREADABLE_LINE = "The server answered something this command cannot read."
 # Why one request got no report (``_ask_once``).
 _SILENT, _NOBODY, _NO_ROUTE, _FORBIDDEN, _UNREADABLE = "silent", "nobody", "no_route", "forbidden", "unreadable"
@@ -497,10 +566,10 @@ def ask_server(method: str, path: str, body: dict | None = None) -> dict | None:
 
 
 def ask_until_answered(method: str, path: str, body: dict | None = None, *, what: str = "") -> dict:
-    """The server's report for ``drain``, ``resume`` and ``status``: a silent
-    server is asked again for ``ASK_FOR_S``; a server that is not running,
-    is older than 2.0 or refuses the key is said at once, each with its own
-    exit status (``Unanswered``)."""
+    """The server's report for ``drain``, ``resume``, ``status`` and the
+    sign-out: a silent server is asked again for ``ASK_FOR_S``; a server
+    that is not running, is older than 2.0 or refuses the key is said at
+    once, each with its own exit status (``Unanswered``)."""
     start = time.monotonic()
     while True:
         answer, why = _ask_once(method, path, body)
@@ -686,7 +755,7 @@ def compute(*, wait: int = 0, out=sys.stdout) -> int:
         block = block if isinstance(block, dict) else {}
         taking = signed_in(block) and work is not None and work.get("starting") is not True
         if work is not None and (taking or not compute_line(work)):
-            print(compute_line(work) or "This server is older than 2.0: it runs no compute machine.", file=out)
+            print(compute_line(work) or "This server is older than this command, so it runs no compute machine.", file=out)
             return DONE
         if time.monotonic() >= deadline:
             if work is None:
@@ -717,13 +786,18 @@ def _parser() -> argparse.ArgumentParser:
     user = sub.add_parser("user", help="sign-in recovery for one account").add_subparsers(
         dest="action", required=True)
     reset = user.add_parser("reset-password", help="a temporary password, or one from stdin")
-    reset.add_argument("email")
+    reset.add_argument("email", metavar="account", help="the account's email, username or sub")
     reset.add_argument("--password-stdin", action="store_true",
                        help="read the new password from stdin and set it as given")
     reset.set_defaults(run=lambda a: reset_password(a.email, from_stdin=a.password_stdin),
                        changes=True)
+    out_everywhere = user.add_parser(
+        "sign-out-everywhere",
+        help="end every sign-in and API key of a person, through the running server")
+    out_everywhere.add_argument("account", help="the account's email, username or sub")
+    out_everywhere.set_defaults(run=lambda a: sign_out_everywhere(a.account), changes=True)
     off = user.add_parser("disable-2fa", help="turn the authenticator code off")
-    off.add_argument("email")
+    off.add_argument("email", metavar="account", help="the account's email, username or sub")
     off.add_argument("--passkeys", action="store_true", help="also delete the account's passkeys")
     off.set_defaults(run=lambda a: disable_2fa(a.email, passkeys=a.passkeys), changes=True)
     info = sub.add_parser("support-info", help="versions, counts and settings, secrets left out")

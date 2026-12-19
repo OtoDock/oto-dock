@@ -183,13 +183,15 @@ function AdminTriggerRow({ trigger }: { trigger: Trigger }) {
           )}
         </div>
         <div className="flex items-center gap-1.5 flex-wrap justify-end">
-          <Button
-            variant="secondary"
-            size="xs"
-            onClick={() => { void fireM.mutateAsync({ id: trigger.id, body: {} }).catch(toastError('The trigger was not fired')) }}
-          >
-            Test
-          </Button>
+          {trigger.can_fire && (
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => { void fireM.mutateAsync({ id: trigger.id, body: {} }).catch(toastError('The trigger was not fired')) }}
+            >
+              Test
+            </Button>
+          )}
           {trigger.can_pause && (
             <Button
               variant="secondary"

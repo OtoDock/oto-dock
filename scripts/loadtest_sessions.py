@@ -2,7 +2,7 @@
 """Concurrency load-test + memory/CPU calibration harness.
 
 Calibrates the per-session reservation estimates used by the live-RAM admission
-gates (``SESSION_EST_HEAVY_MB`` / ``SESSION_EST_LIGHT_MB`` in ``proxy/config.py``,
+gates (``SESSION_EST_HEAVY_MB`` / ``SESSION_EST_LIGHT_MB`` in ``proxy/config_capacity.py``,
 read by ``proxy/core/host_resources.py``) by spawning K concurrent agent sessions
 through the REAL dashboard WebSocket and measuring the proxy process tree's RSS +
 CPU at each step. Run it on an otherwise-idle proxy for a clean baseline.
@@ -301,7 +301,7 @@ async def run(args) -> None:
         per_vals = sorted(p for k, _, p, _ in rows if k >= 2) or [rows[-1][2]]
         per_mb = per_vals[len(per_vals) // 2] / 1024 / 1024
         peak_cpu_per = max((c / k for k, _, _, c in rows), default=0)
-        print("\n=== suggested constants (proxy/config.py) ===")
+        print("\n=== suggested constants (proxy/config_capacity.py) ===")
         print(f"  SESSION_EST_HEAVY_MB = {per_mb:.0f}    # measured Δ RSS per CLI/Codex session")
         print(f"  SESSION_EST_LIGHT_MB = 350    # Direct-LLM (no CLI process); measure separately with a direct-llm agent")
         if peak_cpu_per > 0:

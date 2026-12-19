@@ -28,7 +28,7 @@
  },
  "result": {
   "local": true,
-  "message": "the session files of sid-unde did not answer the resume probe",
+  "message": "The session files of sid-unde did not answer when asked to resume.",
   "raised": "ResumeUndecided",
   "session_id": "sid-undecided"
  },

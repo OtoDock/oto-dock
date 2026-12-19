@@ -97,20 +97,6 @@ _HOSTING_OPENERS = frozenset({
 _NUDGES = frozenset({wire.PERSISTED_BG_NUDGE, wire.PERSISTED_BG_COMMAND_NUDGE})
 # A web address's scheme: the inbox links every one (lib/linkify.ts).
 _SCHEME_RE = re.compile(r"https?://", re.IGNORECASE)
-# A person's row the history builder hides (``cleanUserMessageText`` in
-# dashboard lib/transcriptCleanup.ts): stamps the platform prepends, a
-# slash-command record, a /context report, a task notification. It does not
-# end a reply there, so it does not end one here.
-_PRELUDE_RE = re.compile(
-    r"^\[(?:(?:Current time: |The user is looking at the app )[^\]\n]{1,200}"
-    r"|Parallel activity \u2014 [^\n]{0,2000}?\(peek_session / get_task_result\)\."
-    r'|Meeting "[^\n]{0,4000}? you have only this note\.)\](?:[ \t]*(?:\r?\n+|$)|[ \t]+)'
-)
-_REMINDER_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>")
-_COMMAND_RE = re.compile(
-    r"<(command-name|command-message|command-args|local-command-stdout)>[\s\S]*?</\1>")
-_COMMAND_START_RE = re.compile(
-    r"^<(command-name|command-message|command-args|local-command-stdout)>")
 
 
 class ReportRequest(BaseModel):
@@ -136,34 +122,17 @@ def _meeting_start(row: dict) -> bool:
             and _event_data(row).get("subtype") == wire.SUBTYPE_MEETING_TURN_START)
 
 
-def _strip_preludes(text: str) -> str:
-    from storage.chat.chat_titles import without_start_context
-    text = without_start_context(text)
-    while True:
-        cut = _PRELUDE_RE.sub("", text, count=1)
-        if cut == text:
-            return text
-        text = cut
-
-
 def _hidden_person_row(row: dict) -> bool:
-    """A person's row the history builder hides: nothing the person wrote
-    survives the cleanup, and it carries no attachment."""
+    """A person's row the history builder hides (dashboard
+    lib/messageBlocks.ts), so it ends no reply here either: nothing the
+    person wrote survives the one cleanup (``chat_titles.clean_user_text``,
+    the twin of the page's ``cleanUserMessageText``), and it carries no
+    attachment and no agent's prompt card."""
+    from storage.chat.chat_titles import clean_user_text
     data = _event_data(row)
-    if data.get("images") or data.get("files"):
+    if data.get("images") or data.get("files") or data.get("agent_slug"):
         return False
-    raw = row.get("content") or ""
-    text = _strip_preludes(raw)
-    if text.lstrip().startswith("<system-reminder>"):
-        text = _strip_preludes(_REMINDER_RE.sub("", text).lstrip())
-    kept = text.strip()
-    if not kept:
-        return bool(raw.strip())
-    if _COMMAND_START_RE.match(kept):
-        return not _COMMAND_RE.sub("", kept).strip()
-    if kept.startswith("## Context Usage") and "**Tokens:**" in kept:
-        return True
-    return kept.startswith("<task-notification>") and "</task-notification>" in kept
+    return clean_user_text(row.get("content") or "") is None
 
 
 def _ends_reply(row: dict) -> bool:
@@ -172,7 +141,11 @@ def _ends_reply(row: dict) -> bool:
 
 
 def _hosts_bubble(row: dict) -> bool:
-    return (row.get("event_type") or "") in _HOSTING_OPENERS or _meeting_start(row)
+    if (row.get("event_type") or "") in _HOSTING_OPENERS:
+        # A note the running reply took stays inside it (``steeredNote`` in
+        # dashboard lib/messageBlocks.ts).
+        return not _event_data(row).get("steered")
+    return _meeting_start(row)
 
 
 def _is_nudge(row: dict) -> bool:

@@ -1,12 +1,12 @@
 """Regression: a satellite that no longer has the session must route the
 send into the dashboard's auto-resume path, not brick the chat.
 
-Bug (2026-07-20 incident): a transient satellite WS drop/reconnect killed and
-dropped in-flight sessions, but the proxy kept a stale, connected-looking
-``RemoteSessionInfo`` — so ``is_session_process_dead`` read False and let the
-next user message through to ``send_message``. The satellite answered the
-send with an ACK error ``"Session not found"`` (session gone from its
-registry), which the proxy surfaced verbatim as
+Bug: a transient satellite WS drop/reconnect killed and dropped in-flight
+sessions, but the proxy kept a stale, connected-looking ``RemoteSessionInfo``
+— so ``is_session_process_dead`` read False and let the next user message
+through to ``send_message``. The satellite answered the send with an ACK
+error ``"Session not found"`` (session gone from its registry), which the
+proxy surfaced verbatim as
 ``"Satellite command error: Session not found"`` WITHOUT setting
 ``info.cli_dead``. Every resend repeated it: the chat was permanently bricked
 with no auto-resume.
@@ -164,3 +164,89 @@ async def test_unrelated_command_error_does_not_flag_cli_dead():
 
     assert info.cli_dead is False
     assert [e.type for e in events] == [ERROR, DONE]
+
+
+class _Watch:
+    """A pump's two answers to the layer's mark (``handed``, ``refused``);
+    ``back`` is the stop having put its records back."""
+
+    def __init__(self) -> None:
+        self.sent = self.back = False
+
+    def handed(self) -> bool:
+        if self.back:
+            return False
+        self.sent = True
+        return True
+
+    def refused(self) -> None:
+        self.sent = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    "Satellite command error: Session not found",
+    "Satellite command error: CLI process not running",
+    "Satellite m-1 is not connected",
+    None,
+], ids=["no-session", "no-process", "no-link", "taken"])
+async def test_a_send_the_computer_refused_is_not_sent(error):
+    """The layer marks the prompt handed right before it writes the frame,
+    and a frame the computer refused (no session, no process, no link)
+    leaves it unsent: what the turn carried goes back."""
+    from core.execution_layer import watching_prompt
+    layer, _info = _layer_with_live_session(RuntimeError(error) if error else None)
+    watch = _Watch()
+    with watching_prompt(watch):
+        await _drive_until_sent(layer)
+    assert layer._cm.send_command.await_count == 1
+    assert watch.sent is (error is None)
+
+
+async def _drive_until_sent(layer):
+    """The turn up to its send: a taken frame is followed by the turn's
+    stream, which this harness does not run."""
+    stream = layer.send_message("sess-1", "did you finish?").__aiter__()
+    try:
+        await asyncio.wait_for(stream.__anext__(), 0.5)
+    except (StopAsyncIteration, asyncio.TimeoutError):
+        pass
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_whose_records_went_back_before_its_frame_writes_nothing():
+    """The stop puts back an unsent pump's records while its send still
+    waits (here for an abort's ack): the mark comes after every wait, so
+    the layer writes no frame and the records are never both sent and
+    stored."""
+    from core.execution_layer import watching_prompt
+    layer, _info = _layer_with_live_session(None)
+    watch = _Watch()
+
+    async def _ack(*a, **k):
+        if not watch.sent:
+            watch.back = True                     # the stop's flush, while the send waits
+        return True
+    layer._cm.wait_abort_acked = AsyncMock(side_effect=_ack)
+    with watching_prompt(watch):
+        await _drive_until_sent(layer)
+    assert watch.back and not watch.sent
+    assert layer._cm.send_command.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["Satellite m-1 command timeout (30s)", "Satellite m-1 not connected"],
+                         ids=["timed out", "held past its window"])
+async def test_a_frame_written_and_not_answered_stays_sent(why):
+    """The frame went out and its answer never came: the computer may hold
+    the prompt, so it is not a refusal. The turn ends before it answered,
+    and its result goes back as a second copy (the pump's end)."""
+    from core.execution_layer import watching_prompt
+    from core.remote.connection.commands import CommandUnanswered
+    layer, _info = _layer_with_live_session(CommandUnanswered(why))
+    watch = _Watch()
+    with watching_prompt(watch):
+        await _drive_until_sent(layer)
+    assert layer._cm.send_command.await_count == 1 and watch.sent is True

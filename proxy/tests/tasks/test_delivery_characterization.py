@@ -20,7 +20,7 @@ import pytest
 from core import background, placement
 from core.events import turn_ending
 from core.events.common_events import DONE, TEXT, CommonEvent
-from core.execution_layer import ResumeVerdict
+from core.execution_layer import MachineReach, ResumeVerdict, prompt_handed
 from core.session import session_kind
 from core.session.visibility import shared_chat_owner, task_chat_owner
 from services.scheduler import delivery
@@ -29,9 +29,11 @@ from storage import database as task_store
 from storage.identity import db_users
 from storage.pg import get_conn
 from tests._compute import serve
+from tests._session_state import set_state
 from tests.fixtures.characterization.golden_master import check_golden
 from tests.fixtures.loop_builder_rig import AGENT, PEER, SHARED, install, normalize
 from tests.fixtures.wake_defaults import WAKE
+from tests.tasks._run_rows import owed_deliver, owed_result
 
 SID = "11111111-2222-3333-4444-555555555555"
 TASK_CHAT = session_kind.task_chat_id("run-char")
@@ -72,6 +74,8 @@ class _Layer:
         self.calls.append(["send_message", sid, prompt])
         if self.send_raises:
             raise BrokenPipeError("the pipe broke")
+        if not prompt_handed():       # a real layer's mark, right before its frame
+            return
         for part in self.parts:
             yield CommonEvent(type=TEXT, data={"content": part})
         yield CommonEvent(type=DONE, data={})
@@ -85,6 +89,9 @@ class _Layer:
     async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
         self.calls.append(["can_resume_session", sid, agent_name, username])
         return self.resume
+
+    def resume_machine_reach(self, sid, *, agent_name="", username=""):
+        return MachineReach.LOCAL
 
     async def start_session(self, sid, cfg):
         self.calls.append(["start_session", sid])
@@ -127,6 +134,11 @@ def rig(temp_db, monkeypatch, tmp_path):
     from services.notifications import notification_manager
 
     rec = install(monkeypatch, tmp_path)
+    # A model on each engine a chat here runs on: a session a wake starts
+    # names the chat's model, else the agent's for the chat's engine.
+    from storage.billing import subscription_store
+    subscription_store.add_model("codex-cli", "gpt-char-1", "Char", provider="openai", tier=2)
+    subscription_store.add_model("direct-llm", "claude-char-1", "Char", provider="anthropic", tier=2)
     # A wake of a chat on the platform's place is built on the compute
     # machine that serves it, and takes its slot there.
     serve(monkeypatch)
@@ -163,8 +175,7 @@ def rig(temp_db, monkeypatch, tmp_path):
                         lambda sid: rig.released.append(sid) or True)
     monkeypatch.setattr(config_builder, "release_config_seat",
                         lambda sid, cfg: rig.seats.append(sid))
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda chat_id, frame: rig.frames.append([chat_id, frame]))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda chat_id, frame: rig.frames.append([chat_id, frame]))
     monkeypatch.setattr(notification_manager, "fire_ephemeral", _quiet)
     # A prelude of what else runs now, from a snapshot kept for two seconds.
     monkeypatch.setattr(sibling_awareness, "prepend_if_changed", _no_siblings)
@@ -301,6 +312,38 @@ def test_a_chat_built_rung_runs_a_left_over_shared_chat_where_its_row_says(rig):
 
     assert asyncio.run(target(chat_rebuild.AS_CHAT)) == online
     assert asyncio.run(target(chat_rebuild.AS_WAKE)) == "local"
+
+
+@pytest.mark.parametrize("judged", [True, False])
+def test_a_judged_chats_one_shot_gives_way_to_a_session_that_came_alive(rig, judged):
+    """On a judged chat the wake's place was decided with nothing live: a
+    session that came alive on the chat since, under the id the one-shot
+    resumes or the one the chat names now (a warm-up that finished), makes
+    it start nothing, and the wake is kept for that turn. Another chat is
+    not asked this."""
+    from core.session import session_manager, visibility
+    _chat("c-came-alive", "user-viewer", session_id="s-row-now")
+    rig.monkeypatch.setattr(visibility, "judged",
+                            lambda chat: judged and chat.get("id") == "c-came-alive")
+    alive: set[str] = set()
+    # Held, on a layer that says it does not run: what the rung itself asks.
+    rig.monkeypatch.setattr(session_manager, "live_session",
+                            lambda sid: session_manager.LiveSession(_Layer()) if sid in alive else None)
+    rig.reserve = "superseded"
+
+    async def gives_way() -> bool:
+        rig.admission.clear()
+        rig.layer = _Layer()
+        assert await delivery._deliver_via_oneshot(
+            SID, AGENT, "WAKE", user_sub="user-viewer", role="editor", chat_id="c-came-alive",
+            **WAKE) is None
+        return rig.admission[0]["superseded"]
+
+    assert asyncio.run(gives_way()) is False
+    for sid in (SID, "s-row-now"):
+        alive.clear()
+        alive.add(sid)
+        assert asyncio.run(gives_way()) is judged
 
 
 def test_a_keys_turn_runs_in_the_mode_the_chat_has_when_its_session_is_built(rig):
@@ -594,7 +637,7 @@ def test_store_undelivered_wakes(rig, monkeypatch):
     queued: list = []
 
     def _terminal(session_id, chat_id, answer):
-        def queue_prompt(text, source, *, chat_id="", note=False):
+        def queue_prompt(text, source, *, chat_id="", note=False, **_ride):
             queued.append({"text": text, "source": source, "chat_id": chat_id, "note": note})
             return answer
         return SimpleNamespace(alive=True, session_id=session_id, chat_id=chat_id, payer="user-viewer",
@@ -618,9 +661,9 @@ def test_store_undelivered_wakes(rig, monkeypatch):
     answers = asyncio.run(scene())
     noted = sorted(c for c in ("c-store", "c-live", "c-refused", "c-none")
                    if c in stream_pump._stored_wake_chats)
-    check_golden("delivery/undelivered-store", {
+    check_golden("delivery/undelivered-store", _norm({
         "answers": answers, "queued": queued, "noted_for_the_pump_end": noted,
-        "stored": {c: _pending(c) for c in ("c-store", "c-live", "c-refused")}})
+        "stored": {c: _pending(c) for c in ("c-store", "c-live", "c-refused")}}))
     stream_pump._stored_wake_chats.difference_update({"c-store", "c-live", "c-refused"})
 
 
@@ -649,9 +692,9 @@ def test_a_result_with_nowhere_to_go(rig):
     no_prompt = TaskDefinition(id="t-noprompt", name="w", agent=PEER, prompt="p", on_complete_agent=AGENT)
 
     async def scene():
-        await delivery._deliver_task_result(bare, "completed", "out")
-        await delivery._deliver_task_result(no_session, "completed", "out")
-        await delivery._deliver_task_result(no_prompt, "completed", "out")
+        await owed_result(bare, "completed", "out")
+        await owed_result(no_session, "completed", "out")
+        await owed_result(no_prompt, "completed", "out")
         tasks = background.running("delivery")
         return len(tasks)
 
@@ -665,9 +708,9 @@ def test_a_result_to_a_live_idle_session(rig):
     by_chat = _result_task("t-by-chat", chat_id="c-alive", created_by="user-viewer")
 
     async def scene():
-        await delivery._deliver_task_result(task, "completed", "the worker's answer")
+        await owed_result(task, "completed", "the worker's answer")
         await _delivered()
-        await delivery._deliver_task_result(by_chat, "user_interrupted", "the chat's own session")
+        await owed_result(by_chat, "user_interrupted", "the chat's own session")
         await _delivered()
 
     asyncio.run(scene())
@@ -681,7 +724,7 @@ def test_a_result_to_a_dead_session_spawns_the_wake(rig):
     task = _result_task("t-dead", chat_id="c-dead", session_id=SID, created_by="user-viewer")
 
     async def scene():
-        await delivery._deliver_task_result(task, "completed", "the worker's answer")
+        await owed_result(task, "completed", "the worker's answer")
         await _delivered()
 
     asyncio.run(scene())
@@ -703,7 +746,7 @@ def test_a_result_no_rung_takes_is_stored(rig):
 
     async def deliver(name, layer, chat):
         rig.layer = layer
-        await delivery._do_deliver("s-none", AGENT, f"RESULT {name}", task, chat_id=chat,
+        await owed_deliver("s-none", AGENT, f"RESULT {name}", task, chat_id=chat,
                                    output_text="out", status="failed")
         got[name] = {"seen": _seen(rig), "rows": _rows(chat), "pending": _pending(chat)}
 
@@ -713,7 +756,7 @@ def test_a_result_no_rung_takes_is_stored(rig):
 
     async def scene():
         rig.layer = _Layer(resume=ResumeVerdict.FRESH)
-        await delivery._deliver_task_result(task, "failed", "half an answer", ending=ending,
+        await owed_result(task, "failed", "half an answer", ending=ending,
                                             background_pending=2)
         await _delivered()
         got["the session moved on, no conversation"] = {
@@ -736,10 +779,10 @@ def test_a_result_for_a_person_who_left_is_kept_as_an_event(rig):
                                 created_by="user-viewer2")
 
     async def scene():
-        await delivery._deliver_task_result(task, "completed", "for nobody")
+        await owed_result(task, "completed", "for nobody")
         await _delivered()
-        await delivery._do_deliver("s-left", AGENT, "RESULT", by_session, output_text="by session")
-        await delivery._do_deliver("s-unknown", AGENT, "RESULT", by_session, output_text="lost")
+        await owed_deliver("s-left", AGENT, "RESULT", by_session, output_text="by session")
+        await owed_deliver("s-unknown", AGENT, "RESULT", by_session, output_text="lost")
 
     asyncio.run(scene())
     check_golden("delivery/result-refused", _norm({
@@ -757,7 +800,7 @@ def test_a_result_that_wakes_nobody_writes_its_row_and_runs_no_rung(rig, session
     ending = turn_ending.TurnEnding(reason=turn_ending.RESTARTED)
 
     async def scene():
-        await delivery._deliver_task_result(task, "cancelled", "cut, the lane goes on", ending=ending,
+        await owed_result(task, "cancelled", "cut, the lane goes on", ending=ending,
                                             lane_chat_id="c-lane", wake=False)
         await _delivered()
 
@@ -782,7 +825,7 @@ def test_a_result_over_the_dashboard_socket(rig, monkeypatch):
     monkeypatch.setitem(_dashboard_notify_queues, "s-ws", queue)
 
     async def scene():
-        await delivery._deliver_task_result(task, "completed", "the worker's answer")
+        await owed_result(task, "completed", "the worker's answer")
         await _delivered()
         return queue.get_nowait()
 
@@ -798,7 +841,7 @@ def test_a_result_with_no_chat_saves_its_echo_as_pending(rig, monkeypatch):
                         lambda sid, text, *a, **k: saved.append([sid, text]))
     rig.layer = _Layer(alive=True)
     task = TaskDefinition(id="t-pend", name="w", agent=PEER, prompt="p", scope="agent")
-    asyncio.run(delivery._do_deliver("s-pend", AGENT, "RESULT", task, output_text="out"))
+    asyncio.run(owed_deliver("s-pend", AGENT, "RESULT", task, output_text="out"))
     check_golden("delivery/result-pending", _norm({"saved": saved, "seen": _seen(rig)}))
 
 
@@ -823,7 +866,7 @@ def test_a_lane_is_finalized_before_its_result(rig):
     calls: list = []
 
     async def scene():
-        await delivery._deliver_task_result(
+        await owed_result(
             task, "failed", "the run's own text", worker_chat_id="c-worker", output_cursor=cursor,
             prompt_row_id=own, prompt_text="do the work", run_started_at="2000-01-01T00:00:00+00:00",
             ending=turn_ending.TurnEnding(turn_ending.SILENT, detail="quiet"),
@@ -983,6 +1026,9 @@ class _Terminal:
         self.target, self.created_at, self.on_turn_complete = "", 1.0, None
         self.submitted: list = []
 
+    def dialog_gate(self):
+        return None                             # no question on its screen
+
     def submit_prompt(self, text, *, settle=False):
         self.submitted.append([text, settle])
         if self.refuses:
@@ -1065,14 +1111,20 @@ def test_sweep_identity(rig):
     shared = {"id": "c3", "agent": SHARED, "user_sub": shared_chat_owner(SHARED)}
     task = {"id": "c4", "agent": AGENT, "user_sub": task_chat_owner(AGENT)}
     phone = {"id": "c5", "agent": AGENT, "user_sub": "phone"}
-    check_golden("delivery/sweep-identity", {name: identity(*args) for name, args in {
+
+    def of(chat, person, role, by, run_id=""):
+        wake = identity(chat, {"person": person, "role": role, "by": by, "run_id": run_id})
+        return [wake.person or None, wake.role, wake.shared, wake.refused]
+    check_golden("delivery/sweep-identity", {name: of(*args) for name, args in {
         "a person's own chat": (own, "", "", ""),
         "a person's chat whose owner left": (left, "", "", ""),
         "a shared chat as the person": (shared, "user-manager", "", ""),
         "a shared chat below the editor tier": (shared, "user-viewer", "", ""),
         "a task chat as a stored person": (task, "user-viewer", "", ""),
         "a task chat, the creator's role read again": (task, "", "viewer", "user-viewer"),
+        "a task chat, an admin creator with no row": (task, "", "viewer", "user-admin"),
         "by the agent itself": (task, "", "editor", AGENT),
+        "by the agent itself, a run's record": (task, "", "viewer", AGENT, "run-1"),
         "a stored role": (task, "", "editor", ""),
         "a task chat with nothing stored": (task, "", "", ""),
         "a shared chat with nothing stored": (shared, "", "", ""),
@@ -1127,7 +1179,10 @@ def test_a_failing_sweep_keeps_its_wakes(rig):
     append("c-so", "NO PERSON BELOW EDITOR", role="viewer")
     _chat("c-task", task_chat_owner(AGENT), session_id="s-task2")
     append("c-task", "DROPPED: NOBODY BELOW EDITOR", role="viewer")
-    _chat("c-pinned", "user-viewer", session_id="s-pinned", execution_target=_machine("m-pin"))
+    # m-pin is there; m-other is away, so no sweep offers its chat: its
+    # wake waits for the machine's return (``away_day``).
+    _chat("c-pinned", "user-viewer", session_id="s-pinned",
+          execution_target=_machine("m-pin", online=True, rig=rig))
     append("c-pinned", "FOR THAT MACHINE")
     _chat("c-other", "user-viewer", session_id="s-other2", execution_target=_machine("m-other"))
     append("c-other", "NOT THIS SWEEP")

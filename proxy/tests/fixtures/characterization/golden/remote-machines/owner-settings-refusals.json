@@ -1,0 +1,147 @@
+{
+ "DELETE browser-token": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its browser mode in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT allow-full-fs": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change this setting in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT auto-update": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its automatic updates in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-mode": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its browser mode in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-profile": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its browser mode in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-token": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its browser mode in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT browser-unattended": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to change its browser mode in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "PUT device-grants": {
+  "a_platform_machine": [
+   403,
+   "An admin paired this machine for the platform. Ask an admin to set what agents may control on it, in Admin, Remote Machines."
+  ],
+  "another_persons": [
+   403,
+   "Not your machine"
+  ],
+  "compute": [
+   400,
+   "This setting is not used on compute machines."
+  ],
+  "unknown": [
+   404,
+   "Machine not found"
+  ]
+ },
+ "told": []
+}

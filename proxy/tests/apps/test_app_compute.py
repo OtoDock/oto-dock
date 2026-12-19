@@ -439,7 +439,7 @@ def test_a_held_request_answers_the_503_the_page_retries(agent_tree, in_the_grac
 
     async def run():
         request = SimpleNamespace(scope={"query_string": b""}, method="GET")
-        caller = SimpleNamespace(instance=app_supervisor.LIVE)
+        caller = SimpleNamespace(instance=app_supervisor.LIVE, basis="viewer")
         response = await app_proxy.proxy_request(row, caller, request, "/x")
         assert response.status_code == 503 and response.headers["retry-after"] == "2"
         assert response.headers["x-otodock-server"] == app_supervisor.STARTING
@@ -794,7 +794,7 @@ def test_a_compute_servers_failed_dial_answers_the_503_the_page_retries(agent_tr
         monkeypatch.setattr(app_proxy, "_read_body", fake_body)
         monkeypatch.setattr(app_proxy, "_forward_headers", lambda r, c: [])
         request = SimpleNamespace(scope={"query_string": b""}, method="GET")
-        response = await app_proxy.proxy_request(row, SimpleNamespace(), request, "/x")
+        response = await app_proxy.proxy_request(row, SimpleNamespace(basis="viewer"), request, "/x")
         assert response.status_code == 503 and response.headers["retry-after"] == "1"
         assert response.headers["x-otodock-server"] == app_supervisor.STARTING
 

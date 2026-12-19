@@ -26,7 +26,6 @@ from services.engines import subscription_pool
 from services.mcp import dynamic_context, mcp_registry
 from storage import database as task_store
 from storage.agents import agent_store
-from storage.agents.schema import DEFAULT_EXECUTION_PATH
 
 logger = logging.getLogger("otodock")
 
@@ -62,8 +61,11 @@ async def build_meeting_agent_config(
     agent_name: str,
     meeting: dict,
     session_id: str,
+    *,
+    kept: tuple[str, str] | None = None,
 ) -> AgentConfig:
-    """Build AgentConfig for a meeting participant session."""
+    """Build AgentConfig for a meeting participant session. ``kept``: the
+    engine and model the participant's session ran on, for a start again."""
     scope = meeting["scope"]
     created_by = meeting.get("created_by")
 
@@ -83,7 +85,8 @@ async def build_meeting_agent_config(
         # Every read of the participant's identity, one worker-thread job: the
         # identity and visibility, the delegation targets (user scope: the
         # creator's own agents), the agent row.
-        identity = resolve_task_identity(agent_name, scope, created_by)
+        identity = resolve_task_identity(agent_name, scope, created_by,
+                                         cap=meeting.get("role_cap") or "")
         vis = resolve_visibility(
             agent_name,
             username=identity.username or "",
@@ -103,6 +106,17 @@ async def build_meeting_agent_config(
 
     (identity, vis, _shared_only, resolved_targets,
      is_admin_only, agent_info) = await asyncio.to_thread(_participant_reads)
+    # The engine: the payer's own AI engine on the agent (``engine_of_work``),
+    # chosen once at the participant's first start. A start again keeps the
+    # engine and model its session ran on, so it resumes its own conversation.
+    if kept:
+        execution_path, work_model = kept
+    else:
+        from core.config import spender as _spender
+        from services.engines.engine_resolution import engine_of_work
+        payer_sub = (await asyncio.to_thread(_spender.meeting_spender, meeting, agent_name)).sub
+        work = await asyncio.to_thread(engine_of_work, agent_name, payer_sub)
+        execution_path, work_model = work.engine, work.model
     task_username = identity.username           # REAL creator (attribution); "" for agent scope
     task_role = identity.role
     user_sub_for_creds = identity.creds_user_sub  # None for agent scope
@@ -122,6 +136,8 @@ async def build_meeting_agent_config(
             return acting_role_of(created_by, agent_name) if task_store.get_user(created_by) else None
 
         creator_role = await run_db(_creator_role)
+        if creator_role is not None and identity.role_cap:
+            creator_role = _roles.capped(creator_role, identity.role_cap)
         if creator_role is not None and not _roles.can_edit(creator_role):
             refuse_agent_state_below_editor(SCOPE_AGENT, creator_role, shared_only=_shared_only)
 
@@ -136,27 +152,28 @@ async def build_meeting_agent_config(
     # fall to the agent-level default (admin-paired). Resolve ONCE (user
     # override > agent default > local) so SecurityContext metadata and
     # AgentConfig.execution_target agree; placement_of expects the RESOLVED
-    # target (the raw DB default mislabeled user-override targets).
+    # target (the raw DB default mislabeled user-override targets). The
+    # payer's engine may run on the platform's place alone, whatever the
+    # agent's place is.
     from core import placement as _placement
     from services.remote import remote_status
     from storage import remote_store as _remote_store
-    resolved_target = (await asyncio.to_thread(
+    resolved_target = remote_status.engine_place(execution_path) or (await asyncio.to_thread(functools.partial(
         remote_status.resolve_execution_target,
-        agent_name, user_sub_for_creds, task_role,
-    ))[0]
+        agent_name, user_sub_for_creds, task_role, updating_stands=True,
+    )))[0]
     # The compute machine that serves the platform's place takes the
     # participant: its session on Claude Code and Codex, its tool processes
     # on an engine whose tools the proxy manages. One that shares the
     # platform's folders: every participant of a meeting works on one copy.
     compute_row = await asyncio.to_thread(functools.partial(
-        remote_status.compute_row_for, resolved_target,
-        (agent_info or {}).get("execution_path") or DEFAULT_EXECUTION_PATH,
-        shared_folder=True,
+        remote_status.compute_row_for, resolved_target, execution_path, shared_folder=True,
     ))
-    target = await asyncio.to_thread(
-        _remote_store.placement_of, resolved_target, user_sub_for_creds, agent_name,
-        **({"compute": compute_row} if compute_row else {}),
-    )
+    # A machine still in its update is waited for, a bounded time, before its
+    # tools are built; past the wait the participant is refused.
+    from services.remote import machine_away
+    target = await machine_away.settled_placement(resolved_target, user_sub_for_creds, agent_name,
+                                                  compute=compute_row)
     target_browser = await asyncio.to_thread(
         _remote_store.get_target_browser_settings, target,
     )
@@ -166,19 +183,16 @@ async def build_meeting_agent_config(
     # descriptor: a remote participant fail-closes satellite paths and
     # device tools, is reached by neither live refresher nor the
     # revocation check, and a Codex participant's sandbox mode ignores the
-    # machine's flag. Carrying the full object would open all five (the
-    # task builder does); that is the operator's decision, not this
-    # refactor's (core-seams phase 7, D17). A compute placement stays whole:
-    # the layer and admission read the machine off it, the relayed tools
-    # open by its id and their callbacks are admitted by it.
+    # machine's flag. Carrying the full object would open all five (the task
+    # builder does), so it is not carried here. A compute placement stays
+    # whole: the layer and admission read the machine off it, the relayed
+    # tools open by its id and their callbacks are admitted by it.
     context_placement = (target if target.kind == _placement.KIND_COMPUTE
                          else _placement.PlacementCapabilities(kind=target.kind, label=target.label))
 
     # Codex needs the MCP config in TOML (config.toml [mcp_servers.*]), not the
     # Claude JSON format — a JSON blob written into config.toml makes Codex's
     # parser exit 1. Mirrors core/config/config_builder.py (the chat path).
-    execution_path = ((agent_info or {}).get("execution_path")
-                      or DEFAULT_EXECUTION_PATH)
     from core.session.session_manager import capabilities_for_path
     mcp_format = capabilities_for_path(execution_path).mcp_config_format
 
@@ -223,7 +237,7 @@ async def build_meeting_agent_config(
     credential_env = credential_env if credential_env is not None else {}
     token_minted_at = mint_session_env(
         credential_env, session_id, agent_name, user_sub_for_creds or "", external="",
-        role=task_role or "",
+        role=task_role or "", cap=identity.role_cap,
     )
 
     # A Codex config gets the credential environment written in; the
@@ -237,13 +251,17 @@ async def build_meeting_agent_config(
         mcp_registry.get_agent_mcps, agent_name, placement=target) or [])
         if m.name not in (excluded_mcps or {})]
     limit_pairs = tool_limits.grants(limits, _attached, forced=("meetings-mcp",))
+    from services.community import community_persona
+    persona_parts = await asyncio.to_thread(community_persona.parts_word, agent_name)
     task_security = SecurityContext(
         role=task_role,
+        role_cap=identity.role_cap,
         username=task_username,
         agent=agent_name,
         is_admin_agent=is_admin_only,
         placement=context_placement,
         tool_limits=limit_pairs,
+        persona_parts=persona_parts,
         # Visibility-modes: a Shared-only participant mounts agent scope even in a
         # user-scope meeting (no user dirs; shared workspace) — drives the prompt's
         # scope/folder variants + the sandbox mount decouple.
@@ -315,7 +333,8 @@ async def build_meeting_agent_config(
 
     # Resolve model and effort from agent's configured defaults (store reads)
     resolved_model, resolved_effort = await asyncio.to_thread(
-        lambda: (config.get_cli_model(agent_name), config.get_cli_effort(agent_name)))
+        lambda: (work_model or config.get_cli_model(agent_name, layer=execution_path),
+                 config.get_cli_effort(agent_name)))
 
     # PROXY_TASK_OWNER/USERNAME/SCOPE flow to MCPs via manifest agent_env
     # declarations using ${session.*} tokens (resolved at config-build time

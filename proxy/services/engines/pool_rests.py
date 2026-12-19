@@ -47,6 +47,15 @@ _window_rests: dict[str, tuple[str, float]] = {}
 _scoped_rests: dict[tuple[str, str], tuple[float, float]] = {}
 
 
+# A refusal no reading has explained yet (``pool_limits.rest_unexplained``):
+# (account, scope) → the rested-at instant its row carries, scope "" the
+# account-wide rest. A later reading may widen or lengthen such a rest
+# (``pool_limits.settle_rests``), never end it early. Its row is the one with
+# ``hard`` set and no ``window_key``, account and scope alike: every hard
+# cooldown of the account is one, and a model scope's row is hard only so.
+_unexplained: dict[tuple[str, str], float] = {}
+
+
 # A transient, server-side overload (Anthropic 529 "Overloaded") is NOT an account
 # limit: the account is fine, the provider is momentarily busy, and the CLI already
 # retries. So it gets a tiny cooldown — a one-turn failover nudge for multi-account
@@ -93,11 +102,13 @@ def _end_account_rest(sub_id: str) -> None:
     _throttled_until.pop(sub_id, None)
     _throttled_hard.discard(sub_id)
     _window_rests.pop(sub_id, None)
+    _unexplained.pop((sub_id, ""), None)
     _queue_write("clearing a rest", subscription_store.clear_rest, sub_id, "")
 
 
 def _end_scoped_rest(sub_id: str, scope_key: str) -> None:
     _scoped_rests.pop((sub_id, scope_key), None)
+    _unexplained.pop((sub_id, scope_key), None)
     _queue_write("clearing a rest", subscription_store.clear_rest, sub_id, scope_key)
 
 
@@ -107,8 +118,12 @@ def _rest_account(sub_id: str, until: float, *, window: str = "", hard: bool = F
     window the rest waits on, which a reading with headroom may end early;
     a rest that outlasts a window's drops the key (no reading ends it).
     ``hard`` marks a real account limit (``_throttled_hard``), on a rest
-    already held too. The row is written as the structures then hold it.
-    Returns whether the rest was set or extended."""
+    already held too. The row is written as the structures then hold it,
+    and a hard rest that waits on no window is a refusal no reading has
+    explained (``_unexplained``). Returns whether the rest was set or
+    extended. A rest whose time has passed ends first, so a new rest never
+    takes the class of an old one."""
+    _is_throttled(sub_id)
     extended = until > _throttled_until.get(sub_id, 0.0)
     if extended:
         _throttled_until[sub_id] = until
@@ -121,18 +136,45 @@ def _rest_account(sub_id: str, until: float, *, window: str = "", hard: bool = F
         _throttled_hard.add(sub_id)
     if extended or marked:
         key, rested_at = _window_rests.get(sub_id, ("", time.time()))
+        if sub_id in _throttled_hard and not key:
+            _unexplained[(sub_id, "")] = rested_at
+        else:
+            _unexplained.pop((sub_id, ""), None)
         _queue_write("saving a rest", subscription_store.save_rest, sub_id, "",
                      _throttled_until.get(sub_id, until), rested_at, key,
                      sub_id in _throttled_hard)
     return extended
 
 
+def _rest_scope(sub_id: str, scope: str, until: float, now: float, *, unexplained: bool = False) -> bool:
+    """Rest the account for spawns of one model family's scope until
+    ``until``. ``unexplained``: a refusal no reading explains yet, its usual
+    cooldown (``_unexplained``). A longer rest held keeps its end, and an
+    explained rest over a held unexplained one explains it. The row's
+    ``hard`` is the mark. Returns whether the rest or its mark changed."""
+    key = (sub_id, scope)
+    held = _scoped_rests.get(key)
+    if held is not None and held[0] >= until:
+        if unexplained or key not in _unexplained:
+            return False
+        until = held[0]
+    _scoped_rests[key] = (until, now)
+    if unexplained:
+        _unexplained[key] = now
+    else:
+        _unexplained.pop(key, None)
+    _queue_write("saving a rest", subscription_store.save_rest,
+                 sub_id, scope, until, now, "", unexplained)
+    return True
+
+
 def clear_rests_with_headroom(sub_id: str, reading) -> None:
     """A window reading of the account (the poll or an in-band sample) that
     was observed after a window rest began and shows the rested window below
     its spill mark and not reached ends that rest early, account-wide or for
-    one model scope. A plain cooldown waits on no window and is left alone.
-    Safe from worker threads."""
+    one model scope. A plain cooldown waits on no window and is left alone,
+    and so is a model scope's refusal no reading has explained. Safe from
+    worker threads."""
     observed = reading.observed_at.timestamp()
     entry = _window_rests.get(sub_id)
     if entry is not None:
@@ -142,7 +184,7 @@ def clear_rests_with_headroom(sub_id: str, reading) -> None:
             logger.info("Pool: subscription %s has %s headroom again "
                         "(rest ended)", sub_id[:8], window)
     for (rested_sub, scope), (_until, rested_at) in list(_scoped_rests.items()):
-        if (rested_sub == sub_id and observed > rested_at
+        if (rested_sub == sub_id and observed > rested_at and (rested_sub, scope) not in _unexplained
                 and _windows.has_headroom(reading, f"scoped:{scope}")):
             _end_scoped_rest(rested_sub, scope)
             logger.info("Pool: subscription %s has %s headroom again "
@@ -156,6 +198,8 @@ def load_rests() -> int:
     rows = subscription_store.load_rests(time.time())
     for row in rows:
         sub_id, scope = row["account_id"], row["scope"]
+        if row["hard"] and not row["window_key"]:
+            _unexplained[(sub_id, scope)] = row["rested_at"]
         if scope:
             _scoped_rests[(sub_id, scope)] = (row["until_at"], row["rested_at"])
             continue
@@ -167,6 +211,19 @@ def load_rests() -> int:
     return len(rows)
 
 
+def awaiting_reading() -> dict[str, float]:
+    """The accounts with a refusal no reading has explained yet, each with
+    the newest rested-at among its rests that still run: a rest found ended
+    here is dropped with its mark. The tick reads them
+    (``subscription_windows.poll_due``)."""
+    out: dict[str, float] = {}
+    for (sub_id, scope), rested_at in list(_unexplained.items()):
+        running = _scope_resting(sub_id, scope) if scope else _is_throttled(sub_id)
+        if running and (sub_id, scope) in _unexplained:
+            out[sub_id] = max(out.get(sub_id, 0.0), rested_at)
+    return out
+
+
 # Provider errors that mean the ACCOUNT hit a real rate/usage/quota limit → rest it
 # the full cooldown so the next turn fails over to a fresh account.
 _LIMIT_ERROR_MARKERS = (
@@ -175,27 +232,30 @@ _LIMIT_ERROR_MARKERS = (
 )
 
 
-# Transient, server-side overload (Anthropic 529 "Overloaded") — NOT the account's
-# fault. Kept separate so it gets the short nudge, not the 15-minute lockout.
-_OVERLOAD_MARKERS = ("overloaded", "529")
+# A provider that is down or overloaded (``turn_ending.is_provider_down_text``):
+# the account rests this long, so the next start goes to another account when
+# there is one. None: an outage rests nothing.
+_OUTAGE_COOLDOWN_S: int | None = _OVERLOAD_COOLDOWN_S
 
 
 def throttle_cooldown_for(message: str) -> int | None:
     """Cooldown (seconds) to rest the subscription bound to a failed turn, or ``None``
     to not throttle at all. Distinguishes a genuine account rate/usage limit (the full
-    cooldown — fail over to another account) from a transient server overload (a brief
-    nudge — the account is fine and the CLI retries). Conservative substring match — a
-    false negative just skips failover; a false positive briefly rests one account.
-    The vendor's brief throttle is the overload's class, whatever else its words hold
-    ("not your usage limit", a 429)."""
+    cooldown — fail over to another account) from a provider that is down or
+    overloaded (``_OUTAGE_COOLDOWN_S``, read by the one reader of the provider's words,
+    ``turn_ending.is_provider_down_text``: the account is fine and the CLI retries).
+    The limit's markers are a conservative substring match — a false negative just
+    skips failover; a false positive briefly rests one account. The vendor's brief
+    throttle is the overload's class, whatever else its words hold ("not your usage
+    limit", a 429)."""
     from core.events import turn_ending
     m = (message or "").lower()
     if turn_ending.is_brief_throttle_text(m):
         return _OVERLOAD_COOLDOWN_S
     if any(marker in m for marker in _LIMIT_ERROR_MARKERS):
         return _THROTTLE_COOLDOWN_S
-    if any(marker in m for marker in _OVERLOAD_MARKERS):
-        return _OVERLOAD_COOLDOWN_S
+    if turn_ending.is_provider_down_text(message):
+        return _OUTAGE_COOLDOWN_S
     return None
 
 

@@ -2,7 +2,7 @@
   "name": "mcps-mcp",
   "label": "MCPs Manager",
   "description": "Lets agents browse the community MCP and skills catalogs, see what is installed/enabled for the current agent, request the admin to install or enable an MCP or skill package, and check an MCP package an agent authored (editors and above). Permission-aware: viewers see zero tools. Also ships the platform's built-in skills (otodock-platform, skill-creator): on-demand only, available to every agent regardless of role. Also ships, for editors and above, the MCP-authoring skill with its package check tool.",
-  "version": "1.4.21",
+  "version": "1.4.28",
   "category": "core",
 
   "server": {
@@ -59,6 +59,22 @@
       {
         "tool": "get_request_status",
         "tier": "open"
+      },
+      {
+        "tool": "disable_mcp_for_agent",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "request_mcp_access",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "request_mcp_install",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "request_skill_install",
+        "tier": "sensitive"
       }
     ]
   },

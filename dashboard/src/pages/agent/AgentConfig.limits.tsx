@@ -13,14 +13,17 @@ import Button from '../../components/ui/Button'
 import Dialog from '../../components/ui/Dialog'
 import InfoTip from '../../components/ui/InfoTip'
 import { Select } from '../../components/ui/Field'
-import { BADGE_BASE, BADGE_TONE } from '../../components/ui/classes'
-import { CheckboxRow, SaveState, SectionCard } from '../../components/ui/SettingsControls'
+import { CheckboxRow, SaveState, SectionCard, Badge } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
 
 export const TOOL_LIMITS_ID = 'tool-limits'
 
 const NOTHING_READS = 'This tool has nothing that only reads, so nothing is used.'
-const NOT_LISTED = 'Its tools are not listed yet. Save a choice and the list is read.'
+// The page holds no reason the list is missing, so neither line says when it
+// comes. Under a saved Read only limit the tool is left out of the sessions,
+// as its sibling line says; in the dialog nothing is saved.
+const NOT_LISTED = 'Its tools are not listed yet.'
+const NOT_LISTED_NOTHING_USED = 'Its tools are not listed yet, so nothing is used.'
 const SOME_TOOLS = 'some'
 
 /** The two columns a manager sets, in the card's order. */
@@ -145,7 +148,7 @@ function ToolRow({ tool, onChoose }: {
   const nothingReads = tool.known_functions !== null && !tool.known_functions.some((f) => f.reads_only)
   const note = (limit: ToolLimit | null): string | null => {
     if (!limit || limit.access !== OUTSIDE_ACCESS.READ_ONLY) return null
-    if (tool.known_functions === null) return NOT_LISTED
+    if (tool.known_functions === null) return NOT_LISTED_NOTHING_USED
     return nothingReads ? NOTHING_READS : null
   }
   return (
@@ -153,9 +156,10 @@ function ToolRow({ tool, onChoose }: {
       <p className="text-sm text-primary min-w-0">
         {tool.label}
         {COLUMNS.some((c) => tool[c]?.changed) && (
-          <span className={`ml-2 ${BADGE_BASE} ${BADGE_TONE.warning}`} title="The tool's maker changed which of its tools only read.">
+          <Badge variant="warning" className="ml-2" infoLabel={`Changed: ${tool.label}`}
+            info="The tool's maker changed which of its tools only read.">
             Changed
-          </span>
+          </Badge>
         )}
       </p>
       <p className="text-xs text-tertiary md:pt-1.5">

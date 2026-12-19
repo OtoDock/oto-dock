@@ -12,7 +12,8 @@ import asyncio
 
 import pytest
 
-from core.events import stream_pump
+from core import background
+from core.events import pump_loop, pump_persist, pump_prompts, pump_queue, stream_pump
 from core.events.stream_pump import ChatStreamPump, _pending_permissions
 
 
@@ -268,8 +269,12 @@ def pings(monkeypatch):
     fired: list[dict] = []
 
     async def _fake_ephemeral(user_sub, title, body, chat_id=None, **kw):
+        still_due = kw.get("still_due")
+        if still_due is not None and not still_due():
+            return False
         fired.append({"user_sub": user_sub, "title": title, "body": body, "chat_id": chat_id,
-                      "mid_turn": kw.get("mid_turn", False)})
+                      "mid_turn": kw.get("mid_turn", False), "still_due": still_due})
+        return True
 
     monkeypatch.setattr(stream_pump.notification_manager, "fire_ephemeral", _fake_ephemeral)
     maps = (session_state._permission_events, session_state._permission_decisions,
@@ -292,8 +297,8 @@ def _end_wait(rid: str) -> None:
 
 
 async def _settle() -> None:
-    while stream_pump._pings:
-        await asyncio.gather(*list(stream_pump._pings))
+    while pings := background.running(pump_prompts.PING_OWNER):
+        await asyncio.gather(*pings)
 
 
 def _browser(rid: str) -> dict:
@@ -601,6 +606,42 @@ async def test_a_ping_that_never_went_out_leaves_the_retry_to_ping(temp_db, ping
 
 
 @pytest.mark.asyncio
+async def test_a_card_answered_while_its_ping_reads_the_place_pings_nothing(temp_db, pings, monkeypatch):
+    """The ping hands the alert its card's own wait, which the alert asks after
+    it reads the person's place: answered, or its caller gone, during that read,
+    nothing goes out, and the call's retry is no repeat of a ping."""
+    temp_db.create_chat("np14", "user-admin", "a1")
+    fake = stream_pump.notification_manager.fire_ephemeral
+
+    async def _answered_during_the_read(*a, **kw):
+        _end_wait("req-1")
+        return await fake(*a, **kw)
+    monkeypatch.setattr(stream_pump.notification_manager, "fire_ephemeral", _answered_during_the_read)
+    pump = _mk_pump("np14")
+    try:
+        _wait(pump, "req-1")
+        await pump._handle_perm_event(_browser("req-1"))
+        await _settle()
+        await pump._handle_perm_event({"event_type": "prompt_retired", "request_id": "req-1",
+                                       "caller_gone": True})
+        assert pings == [] and pump._retried == {}
+        monkeypatch.setattr(stream_pump.notification_manager, "fire_ephemeral", fake)
+        _wait(pump, "req-2")
+        await pump._handle_perm_event(_browser("req-2"))
+        await _settle()
+        assert len(pings) == 1 and pings[0]["still_due"]() is True
+        # Answered, its waiter not gone yet: the card waits no more.
+        from core.session import session_state
+        assert session_state.resolve_permission("req-2", True)
+        assert pings[0]["still_due"]() is False
+        _end_wait("req-2")
+        assert pings[0]["still_due"]() is False
+    finally:
+        _pending_permissions.pop(pump.session_id, None)
+        pump.producer.cancel()
+
+
+@pytest.mark.asyncio
 async def test_the_card_never_waits_on_the_chat_read(temp_db, pings, monkeypatch):
     temp_db.create_chat("np12", "user-admin", "a1")
     gate = asyncio.Event()
@@ -609,7 +650,8 @@ async def test_the_card_never_waits_on_the_chat_read(temp_db, pings, monkeypatch
     async def _slow_run_db(fn, *a, **kw):
         await gate.wait()
         return await real_run_db(fn, *a, **kw)
-    monkeypatch.setattr(stream_pump, "run_db", _slow_run_db)
+    for module in (stream_pump, pump_loop, pump_persist, pump_prompts, pump_queue):
+        monkeypatch.setattr(module, "run_db", _slow_run_db)
     pump = _mk_pump("np12")
     try:
         _wait(pump, "req-x")

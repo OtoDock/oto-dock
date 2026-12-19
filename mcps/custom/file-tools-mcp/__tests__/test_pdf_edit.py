@@ -245,7 +245,7 @@ def test_ocr_op_capped_output_keeps_text_layer(tmp_path):
     text = _text(out_path)
     assert "raster page" in text  # OCR produced a searchable layer
     # RGB raster capped at the 150 dpi source: the old unconditional 300 dpi
-    # swap quadrupled the pixel count for zero OCR gain (536MB incident).
+    # swap quadrupled the pixel count for zero OCR gain (a 536MB file).
     assert out_path.stat().st_size < f.stat().st_size * 6
 
 

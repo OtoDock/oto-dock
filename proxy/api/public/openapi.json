@@ -480,7 +480,7 @@
      },
      "timeout_seconds": {
       "default": 600,
-      "maximum": 7200.0,
+      "maximum": 86400.0,
       "minimum": 30.0,
       "title": "Timeout Seconds",
       "type": "integer"

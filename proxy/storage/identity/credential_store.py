@@ -27,22 +27,17 @@ Six tables:
                                  writers but the removal, and a chat's choice
                                  among it, are ``service_account_set``.
 
-All values are Fernet-encrypted at rest under a MultiFernet: the keys of
-``CREDENTIAL_ENCRYPTION_KEY`` (config.env or the environment; the first one
-encrypts) and then the key derived from JWT_SECRET, so a row written before
-a key was configured still opens.
+All values are Fernet-encrypted at rest under the install's key
+(``credential_keys``).
 
 All functions are synchronous (called via asyncio.to_thread from async code).
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
@@ -51,63 +46,16 @@ from cryptography.fernet import InvalidToken
 
 import config
 from storage.identity import oauth_app_kinds
+from storage.identity.credential_keys import (
+    _decrypt as _decrypt,
+    _encrypt as _encrypt,
+    _get_fernet as _get_fernet,
+    decrypt_secret as decrypt_secret,
+    encrypt_secret as encrypt_secret,
+)
 from storage.pg import get_conn
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Encryption helpers
-# ---------------------------------------------------------------------------
-
-_fernet = None
-
-
-def _configured_keys() -> list[str]:
-    return [k.strip() for k in config.credential_key_setting().split(",") if k.strip()]
-
-
-def _derived_key(raw: str) -> bytes:
-    """A value's Fernet key: ``sha256(value)``, the derivation 1.7.0 used for
-    ``CREDENTIAL_ENCRYPTION_KEY`` and ``JWT_SECRET`` alike, so any string
-    works and a key set in the environment before keeps its rows."""
-    return base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest())
-
-
-def _get_fernet():
-    global _fernet
-    if _fernet is not None:
-        return _fernet
-    try:
-        from cryptography.fernet import Fernet, MultiFernet
-    except ImportError as exc:
-        raise RuntimeError("cryptography package required – pip install cryptography") from exc
-    keys = _configured_keys()
-    # 1.7.0 took the whole value as one key: one with a comma or surrounding
-    # whitespace in it still opens the rows it wrote (decrypt only).
-    whole = config.credential_key_setting()
-    raws = keys + ([whole] if whole and whole not in keys else []) + [config.JWT_SECRET]
-    _fernet = MultiFernet([Fernet(_derived_key(raw)) for raw in raws])
-    return _fernet
-
-
-def _encrypt(value: str) -> str:
-    return _get_fernet().encrypt(value.encode()).decode()
-
-
-def _decrypt(enc: str) -> str:
-    return _get_fernet().decrypt(enc.encode()).decode()
-
-
-def encrypt_secret(value: str) -> str:
-    """Encrypt a secret another table stores (e.g. a machine's browser
-    extension token) with the credential-store key, so it shares the same
-    at-rest guarantees. The boot key canary does not sample such columns:
-    a key mismatch surfaces where the value is read (the reader degrades)."""
-    return _encrypt(value)
-
-
-def decrypt_secret(enc: str) -> str:
-    return _decrypt(enc)
 
 
 def _now() -> str:
@@ -142,9 +90,11 @@ def get_user_credentials(
 
 def set_user_credentials(
     user_sub: str, mcp_name: str, credentials: dict[str, str],
-    account_label: str,
+    account_label: str, *, clear: Iterable[str] = (),
 ) -> None:
-    """Insert or update credentials for one account.
+    """Insert or update credentials for one account; ``clear`` names keys
+    whose rows go in the same save (a person's own setting emptied, which
+    then means the admin's value).
 
     Also creates the matching ``user_credential_accounts`` row (idempotent)
     so the account is visible to the resolver / dashboard. The first
@@ -155,6 +105,12 @@ def set_user_credentials(
     now = _now()
     with get_conn() as conn:
         # 1. Persist the credential rows.
+        for key in clear:
+            conn.execute(
+                "DELETE FROM user_credentials WHERE user_sub=%s AND mcp_name=%s "
+                "AND account_label=%s AND credential_key=%s",
+                (user_sub, mcp_name, account_label, key),
+            )
         for key, value in credentials.items():
             enc = _encrypt(value)
             conn.execute(
@@ -308,6 +264,18 @@ def list_all_user_accounts(user_sub: str) -> list[dict]:
             "SELECT mcp_name, account_label, meta FROM user_credential_accounts "
             "WHERE user_sub=%s ORDER BY mcp_name, created_at ASC",
             (user_sub,),
+        ).fetchall()
+        return [_account_row(r) for r in rows]
+
+
+def list_mcp_accounts(mcp_name: str) -> list[dict]:
+    """Every person's account of one MCP:
+    ``[{user_sub, account_label, meta}, ...]``."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT user_sub, account_label, meta FROM user_credential_accounts "
+            "WHERE mcp_name=%s ORDER BY user_sub, created_at ASC",
+            (mcp_name,),
         ).fetchall()
         return [_account_row(r) for r in rows]
 
@@ -795,186 +763,6 @@ def clear_chat_account_choice(chat_id: str, user_sub: str, mcp_name: str) -> Non
         conn.commit()
 
 
-#: The platform setting that remembers the fingerprint of every value the
-#: secret floor accepted, per secret (never listed by any route).
-FLOOR_SETTING = "secret_floor_fingerprints"
-#: The platform setting that names every key this install can decrypt with,
-#: by fingerprint, written at every boot: a backup's manifest copies the
-#: source's, and restore.sh compares it with the target's before it restores
-#: (features/BACKUP-RESTORE.md "Restore", item 3, "Keys this install cannot
-#: read").
-KEY_FINGERPRINTS_SETTING = "credential_key_fingerprints"
-_FLOOR_LABEL = b"otodock secret floor"
-_FLOOR_KEEP = 16
-
-
-def _fingerprint(value: str) -> str:
-    return hmac.new(value.encode(), _FLOOR_LABEL, hashlib.sha256).hexdigest()[:32]
-
-
-def key_fingerprints() -> dict[str, str]:
-    """``{fingerprint: label}`` of the decrypting set ``_get_fernet`` builds:
-    the comma entries of CREDENTIAL_ENCRYPTION_KEY in order, the whole value
-    when it differs, then JWT_SECRET. Labels name a line of config.env, never
-    a value."""
-    keys = _configured_keys()
-    out: dict[str, str] = {}
-    for n, raw in enumerate(keys, 1):
-        out.setdefault(_fingerprint(raw), f"CREDENTIAL_ENCRYPTION_KEY entry {n}")
-    whole = config.credential_key_setting()
-    if whole and whole not in keys:
-        out.setdefault(_fingerprint(whole), "CREDENTIAL_ENCRYPTION_KEY as one value")
-    out.setdefault(_fingerprint(config.JWT_SECRET), "JWT_SECRET")
-    return out
-
-
-def record_key_fingerprints() -> None:
-    """Write ``KEY_FINGERPRINTS_SETTING`` for this boot's decrypting set. A
-    database error skips it: the boot must not fail on it."""
-    try:
-        with get_conn() as conn:
-            conn.execute(
-                "INSERT INTO platform_settings (key, value) VALUES (%s, %s) "
-                "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
-                (KEY_FINGERPRINTS_SETTING, json.dumps(key_fingerprints(), sort_keys=True)))
-            conn.commit()
-    except psycopg.Error as e:
-        logger.debug("credential key fingerprints not written: %s", e)
-
-
-def _install_has_users() -> bool:
-    with get_conn() as conn:
-        return conn.execute("SELECT EXISTS (SELECT 1 FROM users) AS e").fetchone()["e"]
-
-
-def judge_secret_floor() -> None:
-    """The length floor on ``JWT_SECRET`` and on the first configured
-    credential key (``config.SECRET_MIN_LENGTH``), judged at boot after the
-    schema. A short value an install already ran on only warns: one seen at
-    an earlier boot, or, at the first boot that judges (the upgrade), the
-    value an install with users is running on. A short value never seen
-    before (a fresh install, or a value newly set) refuses the boot. Every
-    accepted fingerprint is remembered, so restoring an earlier value (the
-    key canary's own advice) is never refused. A database error skips the
-    judge: the boot must not fail on it."""
-    checks = [("JWT_SECRET", config.JWT_SECRET)]
-    keys = _configured_keys()
-    if keys:
-        checks.append(("CREDENTIAL_ENCRYPTION_KEY", keys[0]))
-    try:
-        with get_conn() as conn:
-            row = conn.execute("SELECT value FROM platform_settings WHERE key=%s",
-                               (FLOOR_SETTING,)).fetchone()
-        record = json.loads(row["value"]) if row and row["value"] else None
-        has_users = _install_has_users() if record is None else True
-    except (psycopg.Error, ValueError) as e:
-        logger.debug("secret floor skipped: %s", e)
-        return
-    seen: dict[str, list[str]] = record if isinstance(record, dict) else {}
-    floor = config.SECRET_MIN_LENGTH
-    refused: list[str] = []
-    for name, value in checks:
-        fp = _fingerprint(value)
-        known = list(seen.get(name) or [])
-        if len(value) >= floor or fp in known or (record is None and has_users):
-            if fp not in known:
-                seen[name] = (known + [fp])[-_FLOOR_KEEP:]
-            if len(value) < floor:
-                logger.warning(_floor_advice(name, len(value)))
-        else:
-            refused.append(name)
-    if refused:
-        msg = (f"{' and '.join(refused)} must be at least {floor} characters: a new value "
-               f"shorter than that is refused. Set a random value (openssl rand -base64 48) "
-               f"in config.env and restart.")
-        logger.critical(msg)
-        raise RuntimeError(msg)
-    try:
-        with get_conn() as conn:
-            conn.execute(
-                "INSERT INTO platform_settings (key, value) VALUES (%s, %s) "
-                "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
-                (FLOOR_SETTING, json.dumps(seen, sort_keys=True)))
-            conn.commit()
-    except psycopg.Error as e:
-        logger.debug("secret floor record not written: %s", e)
-
-
-def _floor_advice(name: str, length: int) -> str:
-    if name == "JWT_SECRET":
-        return (f"JWT_SECRET is {length} characters, shorter than the "
-                f"{config.SECRET_MIN_LENGTH} the platform asks for. Replacing it alone "
-                "makes every stored secret unreadable; rotate it this way: in config.env "
-                "set CREDENTIAL_ENCRYPTION_KEY=<a new random value>,<the current JWT_SECRET>, "
-                "then set JWT_SECRET to a new random value (openssl rand -base64 48) and "
-                "restart. Everyone signs in again.")
-    return (f"CREDENTIAL_ENCRYPTION_KEY's first key is {length} characters, shorter than "
-            f"the {config.SECRET_MIN_LENGTH} the platform asks for: put a new random value "
-            "first and keep this one after it (it then only decrypts), and restart.")
-
-
-def startup_key_canary() -> None:
-    """Boot-time probe: can the current key decrypt what's already stored?
-
-    The Fernet key derives from JWT_SECRET (or CREDENTIAL_ENCRYPTION_KEY), so
-    a recreated config.env silently orphans every encrypted row: 2FA 500s at
-    login, provider subscriptions report "no subscription", MCP/phone creds
-    read back empty. Sampling a few rows per store at boot turns that
-    multi-hour mystery into one log line. The probe itself is diagnosis
-    only and never raises; the secret floor it runs first refuses a new
-    short secret (``judge_secret_floor``), and the decrypting set is then
-    recorded by fingerprint for restore.sh (``record_key_fingerprints``).
-    """
-    judge_secret_floor()
-    record_key_fingerprints()
-    probes = [
-        ("user MCP credentials",
-         "SELECT credential_value_enc AS v FROM user_credentials "
-         "WHERE credential_value_enc <> '' LIMIT 5"),
-        ("infrastructure credentials",
-         "SELECT credential_value_enc AS v FROM infra_credentials "
-         "WHERE credential_value_enc <> '' LIMIT 5"),
-        ("provider subscriptions",
-         "SELECT credential_data_enc AS v FROM execution_layer_subscriptions "
-         "WHERE credential_data_enc <> '' LIMIT 5"),
-        ("2FA/TOTP enrollments",
-         "SELECT totp_secret_enc AS v FROM users "
-         "WHERE totp_secret_enc IS NOT NULL AND totp_secret_enc <> '' LIMIT 5"),
-        ("app secrets",
-         "SELECT value_enc AS v FROM app_secrets WHERE value_enc <> '' LIMIT 5"),
-    ]
-    bad: list[str] = []
-    try:
-        with get_conn() as conn:
-            for store, sql in probes:
-                try:
-                    rows = conn.execute(sql).fetchall()
-                except psycopg.Error:
-                    continue  # table absent (partial install) — not this probe's job
-                for r in rows:
-                    try:
-                        _decrypt(r["v"])
-                    except (InvalidToken, UnicodeDecodeError):
-                        bad.append(store)
-                        break
-    except Exception as e:  # noqa: BLE001  # the boot's key canary must never take the boot down with it
-        logger.debug("credential key canary skipped: %s", e)
-        return
-    if bad:
-        logger.error(
-            "CREDENTIAL KEY MISMATCH: stored %s cannot be decrypted with the "
-            "current key. The encryption key derives from JWT_SECRET (and "
-            "CREDENTIAL_ENCRYPTION_KEY when set) in config.env — if config.env was recreated (e.g. the install moved "
-            "to a new folder), every previously saved secret is unreadable: "
-            "2FA login will fail with 500, provider subscriptions will report "
-            "'no subscription', MCP/phone credentials will read back empty. "
-            "Fix: restore the original JWT_SECRET in config.env and restart; "
-            "or re-enroll 2FA and re-connect the affected credentials under "
-            "the new key.",
-            " + ".join(bad),
-        )
-
-
 # ---------------------------------------------------------------------------
 # Infrastructure credentials (shared, admin-only)
 # ---------------------------------------------------------------------------
@@ -1187,11 +975,11 @@ def _owner_manages(owner_sub: str, agent_name: str) -> bool:
     """Whether the bound account's owner still manages ``agent_name``: a
     platform admin, or a per-agent manager. The binding lends the manager's
     OWN account, so it stands only while they hold that standing — the same
-    re-check a share link's creator gets at every click (SHARING.md)."""
+    re-check a share link's creator gets at every click."""
     from auth import roles
     from storage.identity import db_users
     user = db_users.get_user(owner_sub)
-    if not user:
+    if not user or (config.OTODOCK_CLOUD and user.get("seat_locked_at")):
         return False
     return roles.can_manage(roles.effective_role(
         user.get("role"), db_users.get_user_agent_roles(owner_sub), agent_name))

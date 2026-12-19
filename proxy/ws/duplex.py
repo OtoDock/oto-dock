@@ -20,7 +20,9 @@ peer, never as a user.
 
 Lifecycle anchor rule (the leak-proofing): a duplex session's lifetime is
 anchored to its sockets — when EITHER side drops, ``_teardown`` runs once,
-aborts any in-flight attached turn, closes both sockets, and unregisters.
+leaves an in-flight attached turn running into the chat, lets the
+conversation's ordered task hand over the utterances it received, closes
+both sockets, and unregisters.
 A daemon that dials back after the browser gave up is refused (4404); a
 duplicate dial-back for a claimed id is refused (4409). The session budget
 (``max_seconds`` from the token) is enforced here with a timer.
@@ -57,6 +59,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed
 
 import config
+from core import background
 from services.media import audio_service, duplex_service, ws_audio_token
 from ws import wire_events as wire
 
@@ -80,19 +83,62 @@ class DuplexBridge:
     chat_id: str
     max_seconds: int
     browser_ws: WebSocket
+    # The dashboard sign-in the token was minted from ("" for none) and the
+    # token's own issue time: the conversation lives while they are current
+    # (``_still_signed_in``).
+    sign_in: str = ""
+    sign_in_iat: int = 0
+    token_iat: int = 0
     engine_ws: WebSocket | None = None
     engine_ready: asyncio.Event = field(default_factory=asyncio.Event)
     open_failed_reason: str | None = None
     closed: bool = False
     budget_task: asyncio.Task | None = None
-    # A4: the attached-turn runner registers its abort hook here so teardown
-    # can kill an in-flight turn (graceful-first, per layer).
-    abort_inflight_turn = None  # async callable | None
+    # Whose background work the speaker was told a turn would end, by its
+    # jobs: said again, the turn goes on (``chat_steer.door``).
+    told_of_work: object = None
+    # The newest utterance received, from the moment its frame arrives: a
+    # talk-over that names it is answered at once (``duplex_attach``).
+    open_turn: int | None = None
+    # The turns a talk-over cut: each got its ``done``, and nothing more.
+    cut_turns: set = field(default_factory=set)
+    # The utterances waiting for the one ordered task that hands them over.
+    utterances: asyncio.Queue = field(default_factory=asyncio.Queue)
+    utterance_task: asyncio.Task | None = None
 
 
 # Sessions awaiting the daemon dial-back / live sessions, by duplex_id.
 _pending: dict[str, DuplexBridge] = {}
 _active: dict[str, DuplexBridge] = {}
+
+
+def _still_signed_in(sign_in: str, sign_in_iat: int, token_iat: int, user: dict | None) -> bool:
+    """Whether the sign-in a conversation's token was minted from still
+    holds, by the rule a cookie meets (``auth.providers.sign_in_current``);
+    a token minted from no sign-in follows its person's token epoch."""
+    from auth.providers import session_token_is_current, sign_in_current
+    if not user:
+        return False
+    if sign_in:
+        return sign_in_current(user, sign_in, sign_in_iat)
+    return session_token_is_current(user, {"iat": token_iat})
+
+
+async def recheck_person(sub: str) -> int:
+    """End each conversation of ``sub`` whose sign-in no longer holds (a
+    sign-out, "everywhere else", the admin's "everywhere"). Returns how many
+    ended."""
+    from storage import database as task_store
+    bridges = [b for b in (*_active.values(), *_pending.values()) if b.sub == sub and not b.closed]
+    if not bridges:
+        return 0
+    user = await asyncio.to_thread(task_store.get_user, sub)
+    ended = 0
+    for bridge in bridges:
+        if not _still_signed_in(bridge.sign_in, bridge.sign_in_iat, bridge.token_iat, user):
+            await _teardown(bridge, "signed_out")
+            ended += 1
+    return ended
 
 
 def live_for_chat(chat_id: str) -> DuplexBridge | None:
@@ -135,17 +181,21 @@ async def _teardown(bridge: DuplexBridge, reason: str) -> None:
     if bridge.budget_task is not None:
         bridge.budget_task.cancel()
         bridge.budget_task = None
+    # What the conversation received still reaches the chat, whatever
+    # closes it: its one ordered task hands over every utterance it holds,
+    # as a steer or a waiting message, speaks nothing more, and drops the
+    # conversation's state at its end.
+    held = bridge.utterance_task is not None and not bridge.utterance_task.done()
     # A dead duplex session must never leave a running producer behind.
-    # Exiting spoken mode is NOT Stop (operator decision 2026-08-14): an
-    # in-flight attached turn keeps producing into the chat — the dashboard
-    # Stop button owns deliberate aborts. duplex_attach queues a mode-exit
-    # system note the agent sees once the turn drains.
+    # Exiting spoken mode is NOT Stop: an in-flight attached turn keeps
+    # producing into the chat — the dashboard Stop button owns deliberate
+    # aborts. duplex_attach queues a mode-exit system note the agent sees
+    # once the turn drains.
     from ws import duplex_attach
     resumed = False
     with contextlib.suppress(Exception):
         resumed = duplex_attach.on_teardown_resume(bridge.duplex_id)
-    bridge.abort_inflight_turn = None
-    duplex_attach.on_teardown_state(bridge.duplex_id)
+    duplex_attach.on_teardown_state(bridge.duplex_id, held=held)
     await _send_json(bridge.browser_ws, {"type": "end", "reason": reason})
     await _send_json(bridge.engine_ws, {"type": "end", "reason": reason})
     await _close_ws(bridge.browser_ws)
@@ -154,6 +204,12 @@ async def _teardown(bridge: DuplexBridge, reason: str) -> None:
         "Duplex %s: closed (%s)%s", bridge.duplex_id[:8], reason,
         " — in-flight turn left running" if resumed else "",
     )
+
+
+async def close(bridge: DuplexBridge, reason: str) -> None:
+    """End the conversation from the chat-attach layer (a person who lost
+    the chat): the one teardown."""
+    await _teardown(bridge, reason)
 
 
 async def _budget_loop(bridge: DuplexBridge) -> None:
@@ -190,6 +246,16 @@ async def ws_duplex_handler(websocket: WebSocket):
 
     sub = str(claims.get("sub") or "")
     chat_id = str(claims.get("chat_id") or "")
+    from storage import database as task_store
+    sign_in = str(claims.get("sign_in") or "")
+    sign_in_iat = int(claims.get("sign_in_iat") or 0)
+    token_iat = int(claims.get("iat") or 0)
+    # The sign-in the token came from may have ended within its minutes.
+    person = await asyncio.to_thread(task_store.get_user, sub)
+    if not _still_signed_in(sign_in, sign_in_iat, token_iat, person):
+        await _send_json(websocket, {"type": wire.ERROR, "reason": "bad_token"})
+        await _close_ws(websocket, 4401)
+        return
 
     from core import drain
     if drain.holding():
@@ -219,8 +285,14 @@ async def ws_duplex_handler(websocket: WebSocket):
         duplex_id=uuid.uuid4().hex, sub=sub, chat_id=chat_id,
         max_seconds=int(claims.get("max_seconds") or 0) or 1800,
         browser_ws=websocket,
+        sign_in=sign_in, sign_in_iat=sign_in_iat, token_iat=token_iat,
     )
     _pending[bridge.duplex_id] = bridge
+    # A sign-out that landed after the check above found no conversation to
+    # end: judge it again now that it is registered.
+    await recheck_person(sub)
+    if bridge.closed:
+        return
 
     # Ask the daemon (newest duplex-capable management connection) to dial
     # back a per-session engine socket.
@@ -262,7 +334,8 @@ async def ws_duplex_handler(websocket: WebSocket):
         await _teardown(bridge, bridge.open_failed_reason)
         return
 
-    bridge.budget_task = asyncio.create_task(_budget_loop(bridge))
+    bridge.budget_task = background.spawn(_budget_loop(bridge), name=bridge.duplex_id[:8],
+                                          owner="duplex-budget", at_stop=background.CANCEL)
     await _send_json(websocket, {
         "type": "ready", "duplex_id": bridge.duplex_id,
         "rate_in": RATE_IN, "rate_out": RATE_OUT,
@@ -301,7 +374,7 @@ async def ws_duplex_handler(websocket: WebSocket):
             elif ftype == "release":
                 # Sticky-mute release: mic live again; an optional held
                 # draft rides along to re-seed the engine's pending turn —
-                # a bare-type relay would silently strip it (audit F2).
+                # a bare-type relay would silently strip it.
                 await _send_json(bridge.engine_ws, {
                     "type": "release",
                     "text": str(frame.get("text") or "")[:8000],
@@ -382,7 +455,7 @@ async def ws_duplex_engine_handler(websocket: WebSocket, duplex_id: str):
                          "pause", "resume"):
                 await _send_json(bridge.browser_ws, frame)
             elif ftype == "utterance":
-                await _handle_utterance(bridge, frame)
+                _handle_utterance(bridge, frame)
             elif ftype == "abort_turn":
                 await _handle_abort_turn(bridge, frame)
             elif ftype == "end":
@@ -400,9 +473,11 @@ async def ws_duplex_engine_handler(websocket: WebSocket, duplex_id: str):
 # Turn frames — filled in by the chat-attach layer (A4)
 # ---------------------------------------------------------------------------
 
-async def _handle_utterance(bridge: DuplexBridge, frame: dict) -> None:
+def _handle_utterance(bridge: DuplexBridge, frame: dict) -> None:
+    """The words join the conversation's ordered task: the socket goes on
+    reading (the talk-over's frame, the audio) while a hand-over waits."""
     from ws import duplex_attach
-    await duplex_attach.run_utterance(bridge, frame)
+    duplex_attach.receive_utterance(bridge, frame)
 
 
 async def _handle_abort_turn(bridge: DuplexBridge, frame: dict) -> None:

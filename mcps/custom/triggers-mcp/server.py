@@ -33,6 +33,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT = os.environ.get("TRIG_MCP_AGENT", "")
@@ -52,6 +53,10 @@ _MCP_STATE_STATUS = {
 
 _client = httpx.AsyncClient(timeout=30)
 
+#: What a refusal says was not done (the request helpers serve every tool),
+#: before the platform's own sentence for why.
+NOT_DONE = "Nothing was done with the trigger."
+
 
 def _headers() -> dict:
     # Identity is token-authoritative server-side: the proxy attributes the
@@ -69,11 +74,7 @@ async def _post(path: str, body: dict) -> dict:
         f"{PROXY_URL}{path}", json=body, headers=_headers(),
     )
     if r.status_code >= 400:
-        try:
-            detail = r.json().get("detail", r.text)
-        except (ValueError, AttributeError):
-            detail = r.text
-        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+        raise RuntimeError(refused(NOT_DONE, r))
     return r.json()
 
 
@@ -82,22 +83,14 @@ async def _patch(path: str, body: dict) -> dict:
         f"{PROXY_URL}{path}", json=body, headers=_headers(),
     )
     if r.status_code >= 400:
-        try:
-            detail = r.json().get("detail", r.text)
-        except (ValueError, AttributeError):
-            detail = r.text
-        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+        raise RuntimeError(refused(NOT_DONE, r))
     return r.json()
 
 
 async def _delete(path: str) -> dict:
     r = await _client.delete(f"{PROXY_URL}{path}", headers=_headers())
     if r.status_code >= 400:
-        try:
-            detail = r.json().get("detail", r.text)
-        except (ValueError, AttributeError):
-            detail = r.text
-        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+        raise RuntimeError(refused(NOT_DONE, r))
     return r.json()
 
 
@@ -106,11 +99,7 @@ async def _get(path: str, params: dict | None = None) -> dict:
         f"{PROXY_URL}{path}", params=params, headers=_headers(),
     )
     if r.status_code >= 400:
-        try:
-            detail = r.json().get("detail", r.text)
-        except (ValueError, AttributeError):
-            detail = r.text
-        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+        raise RuntimeError(refused(NOT_DONE, r))
     return r.json()
 
 
@@ -585,7 +574,7 @@ async def _handle_create(args: dict) -> list[TextContent]:
         payload["slug"] = slug
     if task_id := args.get("task_id"):
         payload["task_id"] = task_id
-    # The app action (APPS.md "Handlers").
+    # The app action.
     if app_slug := args.get("app_slug"):
         payload["app_slug"] = app_slug
         payload["handler"] = args.get("handler") or ""

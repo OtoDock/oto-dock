@@ -30,9 +30,9 @@ cleanly and historical artifacts pick up wrapper improvements automatically.
 A full document (leading ``<!doctype``/``<html``) keeps its own markup and
 head (it opts out of the tokens CSS), but the BYTE-STATIC runtime script is
 injected before its closing ``</body>`` — without it a full-document
-artifact or app silently loses theme sync, auto-height, actions, feeds
-AND links, the exact trap the efpolis field test hit. This is not a splice
-of agent markup: the runtime carries no per-request interpolation.
+artifact or app silently loses theme sync, auto-height, actions, feeds AND
+links. This is not a splice of agent markup: the runtime carries no
+per-request interpolation.
 """
 
 import asyncio
@@ -77,7 +77,9 @@ _ORIGIN_SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https
 #     host delivers into the chat (consent + rate-limited + provenance-framed;
 #     see ws/artifact_interactions.py). The host answers with an "action_ack"
 #     message, re-fired in-frame as an `otodock:action-ack` window event
-#     (detail: {status: sent|queued|blocked|denied|unavailable, reason}).
+#     (detail: {status: sent|queued|blocked|denied|unavailable, reason,
+#     sentence}: the reason is the code a page matches, the sentence the
+#     plain words a host gives a refusal a person met, "" otherwise).
 # Tailwind's browser build reads this style element: the ``dark:`` variant
 # follows the ``.dark`` class the runtime toggles, never the device's scheme.
 # Inert without tailwind.js, byte-static, allowed by style-src 'unsafe-inline'.
@@ -101,7 +103,7 @@ UI_RUNTIME = DARK_VARIANT_STYLE + """<script>
       try {
         window.dispatchEvent(new CustomEvent('otodock:action-ack', {
           detail: {status: String(e.data.status || ''), reason: String(e.data.reason || ''),
-                   call_id: String(e.data.call_id || '')}
+                   sentence: String(e.data.sentence || ''), call_id: String(e.data.call_id || '')}
         }));
       } catch (err) {}
     }
@@ -124,18 +126,23 @@ UI_RUNTIME = DARK_VARIANT_STYLE + """<script>
   // PATH hrefs (relative / root-relative) are also intercepted, but only to
   // CANCEL them: nothing relative can load under this CSP, so letting the
   // click through replaced the whole artifact with the browser's
-  // "refused to connect" error page (verified live on T1). Cancelling keeps
+  // "refused to connect" error page. Cancelling keeps
   // the artifact alive and the host's ack tells the page why. In-page
   // anchors ('#…') and other schemes (mailto:, tel:, data:, blob:) are left
-  // completely alone, as is any [download] link.
+  // alone. A [download] link is one like the others: the frame may start no
+  // download, and following one would take the frame off its page, so one
+  // of another scheme is cancelled too.
   addEventListener('click', function(e){
     var t = e.target;
     var a = t && t.closest ? t.closest('a[href]') : null;
-    if (!a || a.hasAttribute('download')) return;
+    if (!a) return;
     var raw = a.getAttribute('href') || '';
     if (!raw || raw.charAt(0) === '#') return;
     var scheme = /^[a-z][a-z0-9+.\\-]*:/i.test(raw);
-    if (scheme && !/^https?:\\/\\//i.test(raw)) return;
+    if (scheme && !/^https?:\\/\\//i.test(raw)) {
+      if (a.hasAttribute('download')) e.preventDefault();
+      return;
+    }
     e.preventDefault();
     parent.postMessage({source:'otodock-artifact', v:1, type:'open_url', url:raw}, '*');
   }, true);
@@ -206,13 +213,12 @@ def request_origin(request: "HTTPConnection") -> str:
     URL's origin is used VERBATIM: behind a reverse-proxy chain
     (cloudflared → nginx → proxy) a dropped/re-set ``X-Forwarded-Proto``
     otherwise pins an ``http://`` CSP under an ``https://`` page and the
-    browser blocks every kit subresource — artifacts render unstyled (found
-    live on the trusted-VM install, 2026-07-10). All other accesses (LAN-IP
-    dev boxes, secondary hostnames) derive from the request: the ``Host``
-    header and the scheme a trusted hop's ``X-Forwarded-Proto`` names
-    (``lan_check.trusted_forwarded_proto``, which the ASGI shim also stamps on
-    the scope), else the socket's own, a WebSocket's ``ws``/``wss`` read as
-    ``http``/``https``."""
+    browser blocks every kit subresource — artifacts render unstyled. All
+    other accesses (LAN-IP dev boxes, secondary hostnames) derive from the
+    request: the ``Host`` header and the scheme a trusted hop's
+    ``X-Forwarded-Proto`` names (``lan_check.trusted_forwarded_proto``, which
+    the ASGI shim also stamps on the scope), else the socket's own, a
+    WebSocket's ``ws``/``wss`` read as ``http``/``https``."""
     host = (request.headers.get("host") or request.url.netloc or "").strip()
     pub = (config.DASHBOARD_PUBLIC_URL or "").strip().rstrip("/")
     if pub and host:
@@ -228,7 +234,7 @@ def request_origin(request: "HTTPConnection") -> str:
 
 def _csp(origin: str, connect: tuple[str, ...] = ()) -> str:
     """``connect`` names the path-scoped sources a folder app with a server
-    may reach (APPS.md); every other document keeps ``'none'``."""
+    may reach; every other document keeps ``'none'``."""
     connect_src = " ".join(connect) if connect else "'none'"
     return (
         "sandbox allow-scripts; default-src 'none'; "

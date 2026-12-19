@@ -49,6 +49,12 @@ export function micBusy(): boolean {
   return owners.size > 0
 }
 
+/** `owner` holds the mic now (a voice conversation, for a dictation that
+ *  must not record beside it). */
+export function micHeldBy(owner: string): boolean {
+  return owners.has(owner)
+}
+
 /** A capture that runs without owning the mic: noted from just before its
  * microphone opens until its tracks stop. */
 export function noteCapture(name: string, live: boolean): void {

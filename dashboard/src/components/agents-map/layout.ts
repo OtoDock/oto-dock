@@ -1,7 +1,7 @@
 /**
  * Pure layout math for the 3D agents map — no three.js, no DOM.
  *
- * Round 6 is a two-level semantic-zoom map:
+ * A two-level semantic-zoom map:
  *  - OVERVIEW (the Stellaris layer): each department is a soft tinted
  *    territory blob on the glass floor around a ring slot; agents are
  *    micro-cards placed by the same branching-tree math as before (level
@@ -154,7 +154,7 @@ export function computeMapLayout(
 
     // Overview scatter: rank 0 fans off the anchor; each deeper rank steps
     // further out with deterministic sideways/vertical drift — an organic
-    // tree-shaped cloud (no lines drawn over it since round 6).
+    // tree-shaped cloud (no lines drawn over it).
     let extent = 6
     let prevRing: { x: number; y: number; z: number }[] = []
     const occupiedRanks = [...tiers.keys()].sort((a, b) => a - b)
@@ -227,9 +227,9 @@ export function computeMapLayout(
     // Golden-angle spiral (centered case only), radial constant sized for
     // the CSS3D cards. The spiral starts at r=c, NEVER r=0: an agent at
     // the exact origin put the camera tween's target directly above the
-    // polar clamp's forbidden pole, where the lerp could never converge —
-    // the round-3 "map pinned on one agent" bug. The center stays empty
-    // by design.
+    // polar clamp's forbidden pole, where the lerp can never converge and
+    // the map stays pinned on one agent. The center stays empty by
+    // design.
     const GOLDEN = Math.PI * (3 - Math.sqrt(5))
     const tx = -oz
     const tz = ox
@@ -308,8 +308,8 @@ const STAGE_ROW_CAP = 8
 // scale ≈ 13.3 world units wide) — cards must never touch.
 const STAGE_LAT_SPACING = 16
 // Row separation is generous on purpose: at the composed camera angle the
-// perspective compresses depth, and round 7's 7/2.2 steps left the rear
-// row visually touching the front one on phones.
+// perspective compresses depth, and 7/2.2 steps leave the rear row
+// visually touching the front one on phones.
 const STAGE_ROW_STEP = 10
 const STAGE_ROW_RISE = 4.2
 const STAGE_FRONT_BACK = 6
@@ -319,12 +319,12 @@ const STAGE_FRONT_BACK = 6
  * INSIDE the ring looking outward (-out): rank 0 (Head) is the FRONT row —
  * closest to the camera, so the top role reads biggest — and each deeper
  * rank steps away and slightly higher (visible over the rows in front,
- * shrinking naturally with distance: the perspective now AGREES with the
- * hierarchy — the round-6 build had it inverted and a Senior card rendered
- * bigger than the Head). Edge seats bow toward the camera. Oversized tiers
- * wrap into balanced sub-rows; `rowCap` comes from the screen (2 on
- * phones, up to 8 on desktop) so no card ever leaves the screen. Row
- * order within a tier is alphabetical — deterministic, never reshuffles.
+ * shrinking naturally with distance: the perspective AGREES with the
+ * hierarchy — inverted, a Senior card renders bigger than the Head). Edge
+ * seats bow toward the camera. Oversized tiers wrap into balanced
+ * sub-rows; `rowCap` comes from the screen (2 on phones, up to 8 on
+ * desktop) so no card ever leaves the screen. Row order within a tier is
+ * alphabetical — deterministic, never reshuffles.
  */
 export function computeStageLayout(
   cluster: MapCluster,
@@ -359,15 +359,14 @@ export function computeStageLayout(
     // i = 0 is the Head row: FRONT (smallest outward offset) + lowest.
     const back = STAGE_FRONT_BACK + i * STAGE_ROW_STEP
     const y = 0.8 + i * STAGE_ROW_RISE
-    // Theater-brick stagger, clearance-checked (round 17): the fixed
-    // alternating quarter-pitch of round 12 broke exactly when adjacent
-    // rows had DIFFERENT length parity — a 2-seat front row shifted +4
-    // with a single rear seat at 0 left them 4 units apart, and on the
-    // phone rowCap the rear card hid behind the front one (the
-    // Independent stage bug). Each row now tries both quarter-pitch
-    // shifts and keeps the one that clears the row in front the most;
-    // ties keep the old alternating sign, so the arc stays centered and
-    // deterministic.
+    // Theater-brick stagger, clearance-checked: a fixed alternating
+    // quarter-pitch breaks exactly when adjacent rows have DIFFERENT
+    // length parity — a 2-seat front row shifted +4 with a single rear
+    // seat at 0 leaves them 4 units apart, and on the phone rowCap the
+    // rear card hides behind the front one. Each row now tries both
+    // quarter-pitch shifts and keeps the one that clears the row in
+    // front the most; ties keep the old alternating sign, so the arc
+    // stays centered and deterministic.
     const latsFor = (offset: number) =>
       row.map((_, j) => (j - (row.length - 1) / 2) * STAGE_LAT_SPACING + offset)
     let stagger = 0
@@ -410,7 +409,7 @@ export function computeStageLayout(
   }
 }
 
-// --- environment scatter (round 10: the night world) ------------------------
+// --- environment scatter (the night world) ----------------------------------
 
 export interface EnvZone {
   x: number

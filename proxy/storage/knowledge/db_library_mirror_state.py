@@ -5,7 +5,7 @@ the consumer's mirror and the source last CONVERGED on, plus the size/mtime
 quick-check pair. Written by ``services/knowledge/library_projector`` after
 every projection/adoption; read at the start of every reconcile pass. The
 projector is the only writer. Semantics (why this exists) are documented on
-the table DDL in ``storage/knowledge/schema.py`` and in KNOWLEDGE-LIBRARIES.md.
+the table DDL in ``storage/knowledge/schema.py``.
 
 All functions are synchronous (called via ``asyncio.to_thread``).
 """

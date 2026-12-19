@@ -13,6 +13,15 @@ the one that flows on: the check is on the string the scanner tracks.
 import os
 from pathlib import Path
 
+#: The longest path a person's request may name, in characters: a path's
+#: resolution costs by the square of its length in characters, whatever its
+#: letters, so a longer text is refused before anything reads it. The system
+#: counts its own limit in bytes (4,096 with the end), so a path in Greek
+#: letters stops opening there first, at about half the characters.
+PATH_MAX_CHARS = 4096
+PATH_TOO_LONG = ("This path is longer than 4,096 characters, the longest OtoDock opens. "
+                 "Use shorter folder or file names.")
+
 
 class PathOutsideRoot(ValueError):
     """The candidate path does not lie inside the root it must stay under."""

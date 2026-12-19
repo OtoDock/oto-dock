@@ -1,11 +1,11 @@
 import type { User } from '../api/auth'
 
 /**
- * The role vocabulary — the dashboard mirror of `proxy/auth/roles.py`
- * (core-seams phase 5). The proxy's `tests/auth/test_roles.py` reads this
- * file and keeps the members, the tiers and the ranks in lock-step; its
- * acceptance test keeps a quoted role out of every other file's branches,
- * so the dashboard compares `ROLE.*` and asks the questions below.
+ * The role vocabulary — the dashboard mirror of `proxy/auth/roles.py`.
+ * The proxy's `tests/auth/test_roles.py` reads this file and keeps the
+ * members, the tiers and the ranks in lock-step; its acceptance test
+ * keeps a quoted role out of every other file's branches, so the
+ * dashboard compares `ROLE.*` and asks the questions below.
  *
  * Two independent axes: the PLATFORM role (`users.role`: admin / creator /
  * member — what a person may do platform-wide) and the per-AGENT role
@@ -141,6 +141,15 @@ export function actingRole(user: User | null | undefined, agent: string): Effect
   return user.agent_roles?.[agent] ?? ROLE.VIEWER
 }
 
+/**
+ * Whether the user may open this agent's pages: a platform admin, or a person
+ * the agent is assigned to (the session's list: a grant made since the
+ * sign-in shows after the next refresh, as the agent guard heals it).
+ */
+export function canOpenAgent(user: User | null | undefined, agent: string): boolean {
+  return !!user && (isAdmin(user) || user.agents.includes(agent))
+}
+
 export function rank(role: string | null | undefined): number {
   if (role === ROLE.EXTERNAL) return -1
   return ROLE_RANK[role ?? ''] ?? 0
@@ -157,18 +166,6 @@ export function meetsFloor(action: { min_role?: string | null }, role: string | 
   return wanted in ROLE_RANK && rank(role) >= ROLE_RANK[wanted]
 }
 
-// Each role's chip in the semantic tokens (src/tokens.css): one class per
-// slot, the same in both themes.
-const BADGE: Record<string, string> = {
-  admin: 'bg-status-danger-bg text-status-danger-fg',
-  creator: 'bg-action-subtle text-link',
-  member: 'bg-surface-muted text-secondary',
-  manager: 'bg-action-subtle text-link',
-  editor: 'bg-status-warning-bg text-status-warning-fg',
-  contributor: 'bg-accent-media-bg text-accent-media-fg',
-  viewer: 'bg-surface-muted text-tertiary',
-}
-
 const LABEL: Record<string, string> = {
   admin: 'Admin',
   creator: 'Creator',
@@ -177,11 +174,6 @@ const LABEL: Record<string, string> = {
   editor: 'Editor',
   contributor: 'Contributor',
   viewer: 'Viewer',
-}
-
-/** The badge classes for a role; an unknown word wears the viewer's. */
-export function roleBadge(role: string | null | undefined): string {
-  return BADGE[role ?? ''] ?? BADGE.viewer
 }
 
 /** The capitalised word a chip shows; an unknown word reads Viewer. */

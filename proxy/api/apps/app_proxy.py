@@ -1,5 +1,4 @@
-"""The routes of a folder app (APPS.md "Proxied routes", "Client files",
-"Viewer identity", "Agents call apps").
+"""The routes of a folder app.
 
 ``/v1/apps/{id}/api/*`` and ``/v1/apps/{id}/ws/*`` reach the app's own
 server through the supervisor's splice; their caller is resolved from the
@@ -61,7 +60,8 @@ from services.apps.app_supervisor import forward
 
 # The one token bucket of every app route (and its table, which the tests clear).
 from services.apps.call_rate import _buckets, take as _take  # noqa: F401
-from storage import database as task_store, db_apps
+from storage import database as task_store
+from storage.apps import db_apps
 from storage.automation import notification_severity
 from storage.pg import run_db
 
@@ -86,8 +86,8 @@ LOG_TAIL_MAX = 2000
 _APP_ID_RE = re.compile(r"^[0-9a-f-]{36}$")
 _CORS = {
     "Access-Control-Allow-Origin": "*",
-    # `x-otodock-challenge` rides a link page's call to a challenged path
-    # (APPS.md "External links"); the proxy consumes it and never forwards it.
+    # `x-otodock-challenge` rides a link page's call to a challenged path;
+    # the proxy consumes it and never forwards it.
     "Access-Control-Allow-Headers": "authorization, content-type, x-otodock-challenge",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Expose-Headers": "content-type, retry-after, x-otodock-server",
@@ -100,10 +100,14 @@ _HOP_BY_HOP = {
 _DROP_REQUEST = _HOP_BY_HOP | {"cookie", "authorization", "host", "origin", "referer",
                                "content-length"}
 _DROP_REQUEST_PREFIXES = ("x-forwarded-", "x-otodock-", "sec-", "cf-")
+# An upstream's word to a gateway in front of the install (the four
+# ``X-Accel-*`` / ``X-Sendfile`` names) ends here: the app answers the
+# platform, never the gateway.
 _DROP_RESPONSE = _HOP_BY_HOP | {
     "set-cookie", "content-security-policy", "content-security-policy-report-only",
     "strict-transport-security", "x-frame-options", "link", "www-authenticate",
     "clear-site-data", "content-length",
+    "x-accel-redirect", "x-accel-limit-rate", "x-accel-charset", "x-sendfile",
 }
 _ASSET_TYPES = {
     ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
@@ -137,8 +141,12 @@ class Caller:
     user: UserContext | None = None
     extra: dict = field(default_factory=dict)
     # Which process answers: the live release, the owner's preview copy, or
-    # the check instance a render runs against (APPS.md "Deploy pipeline").
+    # the check instance a render runs against.
     instance: str = app_supervisor.LIVE
+    # The app's own server: the instance whose launch token the call
+    # carried, as the token was checked (its own copy's declaration rules
+    # its calls out). Held for one request, never kept.
+    inst: app_supervisor.Instance | None = None
 
     @property
     def wire_basis(self) -> str:
@@ -165,8 +173,8 @@ class Caller:
             # An outside person's session: its own bucket.
             return f"outside:{self.extra['outside']}"
         if self.basis == "external":
-            # A link's viewers are actors by their app session (APPS.md
-            # "External links"), else by their client IP (the link routes
+            # A link's viewers are actors by their app session,
+            # else by their client IP (the link routes
             # hand it in) — never one actor per link.
             session = str(self.extra.get("session") or "")
             if session:
@@ -219,7 +227,7 @@ async def caller_from_token(token: str, row: dict) -> Caller:
             inst = app_supervisor.get(app_id, name)
             if inst is not None and inst.token == token:
                 return Caller(basis="app", sub=app_id, role="app", claim="",
-                              exp=int(launch.get("exp") or 0), extra=launch, instance=name)
+                              exp=int(launch.get("exp") or 0), extra=launch, instance=name, inst=inst)
         raise _refuse(401, "the launch token is not the running instance's")
     payload = validate_session_token(token)
     if not payload:
@@ -232,7 +240,7 @@ async def _agent_caller(payload: dict, row: dict) -> Caller:
     user's personal apps on that same agent (a personal app lives in its
     agent's tree, and a session never crosses one), and, through a share
     that placed the app in the session's agent, the app's signed exports
-    at the capped role (SHARING.md "Agents use a placed app"). A session of
+    at the capped role. A session of
     an outside person (``ext`` and no person) is ``app_outside.outside_caller``; a
     route tied to a person carries ``ext`` too and is that person's."""
     if payload.get("ext") and not payload.get("user_sub"):
@@ -254,8 +262,8 @@ async def _agent_caller(payload: dict, row: dict) -> Caller:
     ctx = get_session_security(sid)
     person_scope = ctx is not None and ctx.session_scope == SCOPE_USER
     holder_ok, user, username, placement = await run_db(_agent_principal, payload, row, person_scope)
-    # A token whose person is gone, or was minted before their last password
-    # change, reaches no app, never the no-user principal.
+    # A token whose person is gone, or was minted before their token epoch,
+    # reaches no app, never the no-user principal.
     if not holder_ok:
         raise _refuse(401, "the session token is no longer valid")
     allowed = bool(agent) and row.get("agent") == agent
@@ -363,10 +371,18 @@ def _row_or_404(app_id: str) -> dict:
     if not _APP_ID_RE.match(app_id):
         raise _refuse(404, "App not found")
     row = task_store.get_app(app_id)
-    if not row or row.get("hidden") or not db_apps.app_kind_of(row).may_serve \
-            or db_apps.personal_row_dormant(row):
+    if not row or row.get("hidden") or not db_apps.app_kind_of(row).may_serve:
         raise _refuse(404, "App not found")
+    _refuse_dormant(row)
     return row
+
+
+def _refuse_dormant(row: dict) -> None:
+    """A dormant app answers as a missing one, or with its sentence where it
+    has one (an app paused with its agent)."""
+    if db_apps.app_row_dormant(row):
+        reason = db_apps.dormant_reason(row)
+        raise _refuse(403, reason) if reason else _refuse(404, "App not found")
 
 
 def _forward_headers(request: Request, caller: Caller) -> list[tuple[str, str]]:
@@ -399,10 +415,19 @@ def _redirect_ok(location: str, app_id: str) -> bool:
     return bool(re.match(r"^[A-Za-z0-9_][^:/]*$", location)) and ".." not in location
 
 
-def _unavailable(e: app_supervisor.AppUnavailable) -> JSONResponse:
+# What an outside person reads while the app's server is not up: the
+# reason can carry the server's own failure, which is its writer's to read.
+OUTSIDE_UNAVAILABLE = "The app is starting. Try again in a moment."
+
+
+def unavailable_reason(e: app_supervisor.AppUnavailable, caller: Caller | None = None) -> str:
+    return OUTSIDE_UNAVAILABLE if caller is not None and caller.basis == "external" else e.reason
+
+
+def _unavailable(e: app_supervisor.AppUnavailable, caller: Caller | None = None) -> JSONResponse:
     headers = {**_CORS, "Retry-After": str(max(1, e.retry_after)),
                "X-OtoDock-Server": e.state}
-    return JSONResponse({"detail": e.reason, "state": e.state,
+    return JSONResponse({"detail": unavailable_reason(e, caller), "state": e.state,
                          "retry_after": max(1, e.retry_after)}, status_code=503, headers=headers)
 
 
@@ -436,7 +461,7 @@ def _rest_path(request: Request, app_id: str, path: str, prefix: str = "") -> st
 
 
 async def instance_for(row: dict, caller: Caller) -> app_supervisor.Instance:
-    """The process the caller's claim names (APPS.md "Deploy pipeline"):
+    """The process the caller's claim names:
     the live release wakes on demand, the preview copy too (an approver's
     claim), the check instance never — it exists only while a render job
     runs it, and a claim that outlives it answers 503."""
@@ -457,7 +482,7 @@ async def proxy_request(row: dict, caller: Caller, request: Request, rest: str):
     try:
         inst = await instance_for(row, caller)
     except app_supervisor.AppUnavailable as e:
-        return _unavailable(e)
+        return _unavailable(e, caller)
     if inst.state == app_supervisor.STATIC:
         raise _refuse(404, "this app has no server")
     body = await _read_body(request)
@@ -471,7 +496,7 @@ async def proxy_request(row: dict, caller: Caller, request: Request, rest: str):
     except (httpx.ConnectError, httpx.ConnectTimeout):
         # The server's compute machine went away: the page's runtime retries a 503.
         return _unavailable(app_supervisor.AppUnavailable("the app's server is starting again", 1,
-                                                          state=app_supervisor.STARTING))
+                                                          state=app_supervisor.STARTING), caller)
     except httpx.HTTPError as e:
         logger.warning("App %s: upstream error on %s: %s", row.get("slug"), rest, e)
         raise _refuse(502, "the app's server did not answer") from e
@@ -509,7 +534,7 @@ async def proxy_api(app_id: str, path: str, request: Request):
     caller = await resolve_caller(request, row)
     if caller.basis == "external" and not caller.extra.get("outside"):
         # A link's claim works under the link's own prefix, where the share
-        # is re-read on every request (SHARING.md); lifted here it would
+        # is re-read on every request; lifted here it would
         # outlive a revoke.
         raise _refuse(401, "a link's claim is for the link's own routes")
     rest = _rest_path(request, app_id, path)
@@ -517,7 +542,7 @@ async def proxy_api(app_id: str, path: str, request: Request):
     if caller.extra.get("placement") or caller.extra.get("outside"):
         if caller.extra.get("outside"):
             from api.apps.app_outside import check_outside_method
-            check_outside_method(row, path)
+            await check_outside_method(row, path)
         else:
             _check_placed_export(row, path, caller)
         # The exported method's own route, where the broker forwards a
@@ -530,7 +555,7 @@ async def proxy_api(app_id: str, path: str, request: Request):
 
 def _check_placed_export(row: dict, path: str, caller: Caller) -> None:
     """A placed agent's session reaches the app's signed ``exports.methods``
-    alone (SHARING.md "Agents use a placed app"), as a brokered call does:
+    alone, as a brokered call does:
     the manifest approved, the first path segment an exported method, its
     floor met at the role the share gives."""
     from services.apps import manifest as _mf
@@ -663,7 +688,7 @@ async def bridge_ws(websocket: WebSocket, row: dict, path: str, caller: Caller) 
         try:
             inst = await instance_for(row, caller)
         except app_supervisor.AppUnavailable as e:
-            await _close(websocket, 1013, e.reason)
+            await _close(websocket, 1013, unavailable_reason(e, caller))
             return
         if inst.state == app_supervisor.STATIC:
             await _close(websocket, 1008, "this app has no server")
@@ -799,17 +824,20 @@ async def mint_viewer_token(app_id: str, preview: int = 0,
     if not row:
         raise HTTPException(status_code=404, detail="App not found")
     render = bool(u.render_app) and u.render_app == app_id
+    # A render drawn as a person (decision 56) gets the claim a press of
+    # theirs would: their username, their role, the share that admits them.
+    person = render and u.render_person
     if not render:
         _check_fire_rate(app_id, "\x00viewer-token", u.sub, interval=VIEWER_TOKEN_INTERVAL_S)
     from storage.sharing import share_store
-    username = "" if render else await run_db(_viewer_username, u)
+    username = "" if render and not person else await run_db(_viewer_username, u)
     grant = ""
-    direct = render or u.is_admin or (
+    direct = (render and not person) or u.is_admin or (
         (row.get("owner_sub") or "") == u.sub if row.get("username")
         else u.can_access_agent(row.get("agent") or ""))
     if not direct:
         # The share that admits them: their own, else the strongest
-        # placement on an agent they hold (SHARING.md).
+        # placement on an agent they hold.
         def _admitting_share() -> str:
             share = share_store.internal_grant("app", app_id, u.sub)
             if share:
@@ -833,19 +861,24 @@ async def mint_viewer_token(app_id: str, preview: int = 0,
     if render:
         claims["render"] = u.render_jti or "render"
         ttl = RENDER_VIEWER_TTL_S
+    if person:
+        claims["person"] = True
     token = app_tokens.mint(app_id, app_tokens.PURPOSE_VIEWER, claims, ttl)
     return {"token": token, "exp": int(time.time()) + ttl, "ttl": ttl}
 
 
 @router.get("/v1/internal/render/verify")
 async def verify_render_token(request: Request) -> Response:
-    """file-tools asks whether the bearer is a live render token before it
-    starts a browser (``auth/render_principal.py``): 204 while the job runs,
-    401 after, so a token that leaks from a log is dead with the job."""
+    """The render browser asks whether the bearer is a live render token
+    before it starts a browser (``auth/render_principal.py``): 200 with the
+    app it was minted for while the job runs, so the browser draws that
+    app's page alone, and 401 after, so a token that leaks from a log is
+    dead with the job."""
     from auth import render_principal
-    if render_principal.verify(_bearer(request.headers)) is None:
+    claims = render_principal.verify(_bearer(request.headers))
+    if claims is None:
         raise HTTPException(status_code=401, detail="not a live render token")
-    return Response(status_code=204)
+    return JSONResponse({"app": str(claims.get("app") or "")})
 
 
 # ── client files ────────────────────────────────────────────────────────────
@@ -869,14 +902,14 @@ def document_response(row: dict, release_dir, origin: str, base: str = ""):
 
 
 def _document_response(row: dict, release_dir, origin: str, base: str = ""):
-    from api.apps.apps import APP_RUNTIME
+    from api.apps.app_runtime import APP_RUNTIME
     from services.apps import app_sandbox
     try:
         data = releases.read_release_file(release_dir, "client/index.html")
     except releases.ReleaseDamaged:
         data = None
     if data is None:
-        return _ui_response(_placeholder("This app's release copy is damaged — ask the agent to deploy it again."),
+        return _ui_response(_placeholder("This app's release is damaged. Ask the agent to deploy it again."),
                             origin, 404)
     content = data.decode("utf-8", "replace")
     connect = connect_sources(origin, row["id"], base) if app_sandbox.server_entry(release_dir) else ()
@@ -925,9 +958,10 @@ async def folder_document(row: dict, user: UserContext, request: Request, sha: s
     else:
         d = await asyncio.to_thread(_resolve_document_dir, row, user, sha, preview)
     if d is None:
-        words = ("This app's first release waits for approval on its card."
+        from api.apps.apps import release_waits
+        words = (release_waits(row)
                  if int(row.get("pending_release") or 0) and not row.get("release_path")
-                 else "This app has no release yet — ask the agent to deploy it.")
+                 else "This app has no release yet. Ask the agent to deploy it.")
         return _ui_response(_placeholder(words), origin, 404)
     return await asyncio.to_thread(_document_response, row, d, origin)
 
@@ -1046,29 +1080,37 @@ async def read_logs(app_id: str, tail: int = 200,
     return {"log": text, **app_supervisor.status(app_id)}
 
 
-# ── platform methods for servers (APPS.md) ────────────────────────────────
+# ── platform methods for servers ────────────────────────────────
 
 def _platform_actor(request_headers, row: dict, caller: Caller) -> str:
     """Whose reserve a platform call takes from (``call_rate``): the viewer
     of a claim the app's server forwards (the signature alone, no store
     read: the call is paced before any work), so a person's page and a
-    server that relays for them share one reserve, else the caller."""
+    server that relays for them share one reserve, else the caller. A link's
+    visitor draws on their app session's reserve, else on the link's, never
+    on the app's."""
     if caller.basis == "app":
         forwarded = request_headers.get("x-otodock-viewer", "")
         claims = app_tokens.verify(forwarded, row["id"], app_tokens.PURPOSE_VIEWER) if forwarded else None
-        if claims and claims.get("sub") and not claims.get("external"):
+        if claims and claims.get("external"):
+            grant = str(claims.get("grant") or "")
+            session = str(claims.get("session") or "")
+            if session:
+                return f"share:{grant}:s:{hashlib.sha256(session.encode('utf-8')).hexdigest()[:16]}"
+            return f"link:{grant}"
+        if claims and claims.get("sub"):
             return f"user:{claims['sub']}"
     return caller.actor
 
 
 async def inflight_delivery(claim: str, row: dict) -> dict:
     """The delivery a forwarded claim of principal ``platform`` belongs to,
-    while it is in flight (APPS.md "Handlers"); a refusal otherwise. The
+    while it is in flight; a refusal otherwise. The
     launch token alone never unlocks a write — every request handler in the
     app holds it — so the claim the proxy sent with the fire plus the row
     it names are the gate. A check's wake (``kind: check``) is in flight
     while its registration lives."""
-    from storage import db_app_deliveries as deliveries
+    from storage.apps import db_app_deliveries as deliveries
     claims = app_tokens.verify(claim, row["id"], app_tokens.PURPOSE_CALLER)
     if not claims or claims.get("principal") != "platform":
         raise _refuse(400, "the forwarded viewer claim is not this app's")
@@ -1084,7 +1126,7 @@ async def inflight_delivery(claim: str, row: dict) -> dict:
 
 
 async def step_caller(request_headers, row: dict) -> tuple[Caller, dict] | None:
-    """A step's script calling the platform (APPS.md "Steps"): the bearer is
+    """A step's script calling the platform: the bearer is
     the caller claim the fire minted (``OTODOCK_STEP_TOKEN``, purpose
     ``app_caller``, ``kind: step``) and its delivery is in flight. None when
     the bearer is not such a claim (the other callers decide then); a step
@@ -1129,16 +1171,22 @@ async def _viewer_behind(request_headers, row: dict, caller: Caller):
                 # claim passed on by the server reaches no more than that.
                 raise _refuse(403, "not available to a placed agent's session")
             if relayed.get("principal") == app_tokens.PRINCIPAL_AGENT:
-                # An agent's call the server passes on (APPS.md "Agents call
-                # apps"): the session's user, as the agent's own call to this
+                # An agent's call the server passes on:
+                # the session's user, as the agent's own call to this
                 # route runs; a no-user session runs as the app.
-                user = await run_db(user_context_for_sub, str(relayed.get("sub") or ""))
+                relayed_sub = str(relayed.get("sub") or "")
+                user = await run_db(user_context_for_sub, relayed_sub)
                 if user is None:
+                    # On a hosted install a person with no seat on the plan
+                    # is refused, never run as the app.
+                    from auth import license
+                    if relayed_sub and await run_db(license.sub_seat_locked, relayed_sub):
+                        raise _refuse(403, license.NO_SEAT_WORK)
                     return catalog.app_principal(row), False, "agent", None
                 role = str(relayed.get("role") or "")
                 return user, True, "agent", (role if role in roles.RANK else roles.VIEWER)
             await inflight_delivery(forwarded, row)
-            # An inbound wake's claim (APPS.md "Inbound hooks") is server-only:
+            # An inbound wake's claim is server-only:
             # the basis says so and the write gate below refuses it.
             kind = relayed.get("kind")
             return catalog.app_principal(row), False, ("inbound" if kind == "inbound" else "platform"), None
@@ -1166,13 +1214,15 @@ NOTIFY_PER_HOUR = 30
 async def _notify_from_handler(row: dict, args: dict) -> dict:
     """``notifications.create`` on the platform basis: a shared app tells
     every member of its agent, a personal app its owner; never a named user,
-    never everyone (APPS.md "Handlers")."""
+    never everyone."""
     from services.notifications.notification_manager import fire_notification
     title = str((args or {}).get("title") or "").strip()[:200]
     body = str((args or {}).get("body") or "").strip()[:2000]
     severity = notification_severity.normalize((args or {}).get("severity"))
     if not title:
-        raise _refuse(400, "args.title is required")
+        # The viewer's claim answers it this way (``catalog.run_method``):
+        # a server reads ``ok`` on every claim.
+        return {"ok": False, "reason": "title is required"}
     if not _take(f"{row['id']}|notify", NOTIFY_PER_HOUR / 3600.0, float(NOTIFY_PER_HOUR)):
         raise _refuse(429, "too many notifications this hour")
     personal = bool(row.get("username"))
@@ -1203,7 +1253,7 @@ async def platform_method(app_id: str, method: str, request: Request):
     stepping = await step_caller(request.headers, row)
     if stepping is not None:
         # A step's script: the app identity on the platform basis for the
-        # life of its delivery (APPS.md "Steps"), as a handler's forwarded
+        # life of its delivery, as a handler's forwarded
         # claim gives its server.
         caller, _d = stepping
     else:
@@ -1220,11 +1270,18 @@ async def platform_method(app_id: str, method: str, request: Request):
         raise _refuse(403, "not available to a placed agent's session")
     if method not in catalog.METHODS:
         raise _refuse(404, "unknown platform method")
-    # A media link is an address that needs no credential: it is made for a
-    # person's own page alone, never for a server (which has egress) or an
-    # agent, whatever claim the call forwards.
+    # The app's own media: its live server alone, for the viewer whose claim
+    # it forwards, a link's visitor's too (read before ``_viewer_behind``'s
+    # refusal of a link's claim).
+    if method in catalog.SERVER_ROAD:
+        from api.apps import app_media
+        return await app_media.server_media_call(request, row, caller, method)
+    # A media link is an address that needs no credential, and a copy into
+    # the app's media asks the person first: each is a person's own page's,
+    # never a server's (which has egress) or an agent's, whatever claim the
+    # call forwards.
     if method in catalog.PAGE_METHODS:
-        raise _refuse(403, "a media link is made on a person's own page")
+        raise _refuse(403, f"{method} is asked from a person's own page")
     actor = _platform_actor(request.headers, row, caller)
     try:
         call_rate.platform_call(app_id, actor, method)
@@ -1235,12 +1292,12 @@ async def platform_method(app_id: str, method: str, request: Request):
     else:
         principal, has_viewer, basis, floor_role = await _viewer_behind(request.headers, row, caller)
     # Writes: a viewer behind the call, or the platform basis of a wake in
-    # flight. An inbound wake (basis `inbound`) is server-only (APPS.md
-    # "Inbound hooks"). `notifications.create` has one more caller: the app
+    # flight. An inbound wake (basis `inbound`) is server-only.
+    # `notifications.create` has one more caller: the app
     # identity alone — the launch token with no forwarded claim — tells its
     # own people (the members, or the owner of a personal app), which is how
     # a server says "a booking landed" from a customer's request or a
-    # vendor's event alike (APPS.md "Secrets" / "Inbound hooks").
+    # vendor's event alike.
     on_platform = basis == "platform"   # a handler's wake or a step in flight
     own_notify = method == "notifications.create" and basis == "app" and not has_viewer
     # The app reads its own audience the same way, and so does a session of
@@ -1355,8 +1412,9 @@ def _row_or_404_any(app_id: str) -> dict:
     if not _APP_ID_RE.match(app_id):
         raise _refuse(404, "App not found")
     row = task_store.get_app(app_id)
-    if not row or row.get("hidden") or db_apps.personal_row_dormant(row):
+    if not row or row.get("hidden"):
         raise _refuse(404, "App not found")
+    _refuse_dormant(row)
     return row
 
 

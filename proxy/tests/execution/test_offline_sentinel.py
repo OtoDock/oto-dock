@@ -1,4 +1,4 @@
-"""The offline sentinel's reach (core-seams phase 7, D14 / D16).
+"""The offline sentinel's reach.
 
 ``resolve_execution_target`` answers ``__offline__:<machine_id>`` when the
 intended machine is unreachable and no fallback is allowed; a builder keeps
@@ -7,7 +7,7 @@ the sentinel on ``AgentConfig.execution_target`` while
 harmless only because every consumer refuses BEFORE a session starts — these
 are the first unit pins of that order (the affinity test holds the column's
 persistence only; the dashboard warmup and the task runner carry the same
-guard, exercised on T1 by the offline card).
+guard).
 """
 
 from __future__ import annotations

@@ -1,0 +1,84 @@
+{
+ "a clean template": {
+  "notes": [],
+  "tasks": [
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "plain"
+   },
+   {
+    "layer": "claude-code-cli",
+    "override_model": "claude-opus-5-5",
+    "permission_mode": "",
+    "slug": "pinned"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "autoReview",
+    "slug": "auto"
+   }
+  ],
+  "unchanged": true
+ },
+ "a mixed template": {
+  "notes": [
+   "The task 'turned-off' runs with no model choice, on its person's own engine or the agent's default engine. The model claude-sonnet-5-5 is not turned on for Claude Code CLI.",
+   "The task 'no-engine' runs with no model choice, on its person's own engine or the agent's default engine. Direct LLM API is not turned on for this agent.",
+   "The task 'bad-pin-and-auto' runs with no model choice, on its person's own engine or the agent's default engine. The model no-such-model is not turned on for Claude Code CLI."
+  ],
+  "tasks": [
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "plain"
+   },
+   {
+    "layer": "claude-code-cli",
+    "override_model": "claude-opus-5-5",
+    "permission_mode": "",
+    "slug": "retired"
+   },
+   {
+    "layer": null,
+    "override_model": "gpt-6.2-sol",
+    "permission_mode": "",
+    "slug": "model-only"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "turned-off"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "no-engine"
+   },
+   {
+    "layer": "codex-cli",
+    "override_model": null,
+    "permission_mode": "autoReview",
+    "slug": "auto-on-codex"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "autoReview",
+    "slug": "auto-unpinned"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "autoReview",
+    "slug": "bad-pin-and-auto"
+   }
+  ],
+  "unchanged": false
+ }
+}

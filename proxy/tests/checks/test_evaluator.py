@@ -1,4 +1,4 @@
-"""services/checks/evaluator — the one turn_end handler (CHECKS.md): which
+"""services/checks/evaluator — the one turn_end handler: which
 sessions it judges, what it attaches, a schema check end to end through
 ``session_events.turn_end`` (the findings as the continue reason, the
 verdict rows, the chat card, the rounds), the cancel on a new message.
@@ -88,6 +88,41 @@ def test_a_failing_schema_check_holds_the_turn_then_passes(rig):
     rows = db_checks.list_verdicts(AGENT)
     assert [r["status"] for r in rows] == ["pass", "fail"]
     assert se.rounds(SID) == 0
+
+
+@pytest.mark.parametrize("change", ["demoted", "removed from the agent", "account deleted"])
+def test_an_agents_check_stays_as_it_was_whatever_becomes_of_its_saver(rig, monkeypatch, change):
+    # A check is part of the agent's configuration: after its saver's role
+    # changes it still applies where it applied, a required one stays
+    # required, and its script runs with the judged session's role.
+    from services.checks.kinds import script_kind
+    from services.scripts import runner
+    from storage.identity import db_users
+    task_store.upsert_user("mona-sub", "mona@test.com", "Mona", "member")
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username=%s WHERE sub=%s", ("mona", "mona-sub"))
+        conn.commit()
+    task_store.add_user_agent("mona-sub", AGENT, "manager", "test")
+    d.write_check(AGENT, "", {"name": "lint", "mandatory": True, "applies": ["chats"],
+                              "condition": {"always": True}, "script": {"run": "lint.sh"}},
+                  "#!/bin/sh\nexit 0\n", updated_by="mona")
+    if change == "demoted":
+        db_users.set_user_agent_role("mona-sub", AGENT, "contributor")
+    elif change == "removed from the agent":
+        db_users.set_user_agents("mona-sub", [], "test")
+    else:
+        db_users.delete_user("mona-sub")
+    saved = d.load_check(AGENT, "", "lint")
+    assert saved is not None and saved.mandatory and saved.applies == ["chats"]
+    ran: list = []
+
+    async def on_the_platforms_place(spec):
+        ran.append(spec.role)
+        return runner.ScriptResult(exit_code=0, output="", timed_out=False, ran_on="local", seconds=0.1)
+    monkeypatch.setattr(script_kind, "_run_on_the_platforms_place", on_the_platforms_place)
+    assert not _turn("done").should_continue
+    assert [(r["check_name"], r["status"]) for r in db_checks.list_verdicts(AGENT)] == [("lint", "pass")]
+    assert ran == ["manager"]
 
 
 def test_rounds_bound_the_re_prompting(rig):
@@ -199,7 +234,7 @@ def test_resolve_target_kinds(rig):
     assert asyncio.run(evaluator.resolve_target(SID, "claude")) is None
     # A task row minted BEFORE the column was written (the default 'chat'
     # with a task- id), continued from the dashboard: judged as a task — the
-    # row's kind says so (core-seams phase 4).
+    # row's kind says so.
     task_store.create_run("run-4", "task-4", AGENT, "scheduled", None, "p", task_type="scheduled",
                           scope="user", created_by="alice-sub")
     task_store.create_chat("task-run-4", "alice-sub", AGENT, "auto")
@@ -273,3 +308,37 @@ def test_loading_one_check_by_name_leaves_the_others_rows_alone(rig):
     assert db_checks.get_index(AGENT, "", "two")["updated_by"] == "alice-sub"
     d.load_checks(AGENT, "")
     assert db_checks.get_index(AGENT, "", "two")["updated_by"] == "alice-sub"
+
+
+def _a_long_turn(steps: int = 27) -> None:
+    """A Codex turn's rows after the person's request: at each step a
+    thought, a tool call and a progress note, about 80 rows."""
+    for i in range(steps):
+        task_store.add_chat_message(CHAT, "event", "", event_type="thinking",
+                                    event_data=json.dumps({"text": f"thinking about step {i}"}))
+        task_store.add_chat_message(CHAT, "event", "", event_type="tool_use",
+                                    event_data=json.dumps({"name": "shell", "input": {"cmd": f"step {i}"}}))
+        task_store.add_chat_message(CHAT, "assistant", f"Step {i} done.")
+
+
+def test_the_request_is_read_by_role_past_a_long_turns_rows(rig):
+    """The request a check reads is the person's newest message with text,
+    however many rows the turn wrote after it: a photo with no words is
+    passed over. The result a check run by hand reads is the agent's newest
+    row with text, read the same way."""
+    seen: list[tuple[str, str]] = []
+
+    async def capture(check, target, changed, *, round_no):
+        from services.checks.render import Verdict
+        seen.append((changed["request"], changed["result"]))
+        return Verdict(section="schema", status="pass", passed=True)
+    kinds.RUNNERS["schema"] = capture
+    _write()
+    task_store.add_chat_message(CHAT, "user", "")             # a photo with no words
+    _a_long_turn()
+    task_store.add_chat_message(CHAT, "assistant", "")
+    assert len(task_store.get_chat_messages(CHAT)) > 80
+    assert not _turn("Migrated, and the docs are updated.").should_continue
+    asyncio.run(evaluator.run_by_hand(SID, "answer"))
+    assert seen == [("write the answer as JSON", "Migrated, and the docs are updated."),
+                    ("write the answer as JSON", "Step 26 done.")]

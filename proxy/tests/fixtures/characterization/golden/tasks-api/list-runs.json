@@ -1,0 +1,623 @@
+{
+ "admin": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-9",
+    "scope": "user",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-5",
+    "scope": "agent",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 4
+ },
+ "admin?audit=true": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-9",
+    "scope": "user",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": null,
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-8",
+    "scope": null,
+    "task_id": "t-gone",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-5",
+    "scope": "agent",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-mgr",
+    "execution_target_label": "manager-laptop",
+    "id": "r-3",
+    "scope": "user",
+    "task_id": "t-once",
+    "task_type": "one-time",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 8
+ },
+ "admin?audit=true&include_delegates=true": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-9",
+    "scope": "user",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": null,
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-8",
+    "scope": null,
+    "task_id": "t-gone",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-6",
+    "scope": "agent",
+    "task_id": "t-deleg",
+    "task_type": "delegate",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-5",
+    "scope": "agent",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-mgr",
+    "execution_target_label": "manager-laptop",
+    "id": "r-3",
+    "scope": "user",
+    "task_id": "t-once",
+    "task_type": "one-time",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 9
+ },
+ "admin?created_by=user-viewer&audit=true": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 1
+ },
+ "editor": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 3
+ },
+ "editor?limit=2&offset=1": {
+  "limit": 2,
+  "offset": 1,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 3
+ },
+ "manager": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-mgr",
+    "execution_target_label": "manager-laptop",
+    "id": "r-3",
+    "scope": "user",
+    "task_id": "t-once",
+    "task_type": "one-time",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 3
+ },
+ "manager?task_id=t-deleg": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-6",
+    "scope": "agent",
+    "task_id": "t-deleg",
+    "task_type": "delegate",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 1
+ },
+ "master-key": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-9",
+    "scope": "user",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": null,
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-8",
+    "scope": null,
+    "task_id": "t-gone",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-5",
+    "scope": "agent",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-mgr",
+    "execution_target_label": "manager-laptop",
+    "id": "r-3",
+    "scope": "user",
+    "task_id": "t-once",
+    "task_type": "one-time",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 8
+ },
+ "session": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-other",
+    "created_by": "user-admin",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-5",
+    "scope": "agent",
+    "task_id": "t-other",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 3
+ },
+ "user-session": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "m-rack",
+    "execution_target_label": "rack-1",
+    "id": "r-2",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer2",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-7",
+    "scope": "user",
+    "task_id": "t-ed-user",
+    "task_type": "scheduled",
+    "unread": false
+   },
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-manager",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-1",
+    "scope": "agent",
+    "task_id": "t-sched",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 3
+ },
+ "viewer": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 1
+ },
+ "viewer?created_by=user-manager": {
+  "limit": 50,
+  "offset": 0,
+  "runs": [
+   {
+    "agent": "fx-tasks",
+    "created_by": "user-viewer",
+    "execution_target": "local",
+    "execution_target_label": "OtoDock platform",
+    "id": "r-4",
+    "scope": "user",
+    "task_id": "t-view-own",
+    "task_type": "scheduled",
+    "unread": false
+   }
+  ],
+  "status": 200,
+  "total": 1
+ }
+}

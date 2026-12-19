@@ -9,6 +9,7 @@ from typing import Any
 
 import psycopg
 
+import config
 from auth import roles
 from storage.pg import get_conn
 
@@ -233,12 +234,29 @@ def create_delivery(
         return dict(row)
 
 
+# A delivery that tells of the work of an agent its person has no place on
+# (a chat's or a run's notice of that agent) is not shown, nor counted
+# (``visibility.holds_place``, read in the query): an admin holds every
+# agent, and a row with no agent, or whose agent is gone, stays. A notice
+# that reached the person for another reason stays whichever agent sent it:
+# one to everybody or to the admins (its scope), a share's or an app's (its
+# source). Added to the agent again, the person sees the rows again.
+_ON_A_HELD_AGENT = (
+    "(COALESCE(d.agent_slug, '') = '' "
+    "OR d.scope IN ('global', 'admin') "
+    "OR d.source IN ('share', 'app') "
+    "OR NOT EXISTS (SELECT 1 FROM agents a WHERE a.slug = d.agent_slug) "
+    "OR EXISTS (SELECT 1 FROM user_agents ua WHERE ua.sub = d.user_sub AND ua.agent = d.agent_slug) "
+    "OR EXISTS (SELECT 1 FROM users u WHERE u.sub = d.user_sub AND u.role = %s))"
+)
+
+
 def get_unread_count(user_sub: str) -> int:
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM notification_deliveries "
-            "WHERE user_sub=%s AND read=FALSE AND dismissed=FALSE",
-            (user_sub,),
+            "SELECT COUNT(*) AS cnt FROM notification_deliveries d "
+            f"WHERE d.user_sub=%s AND d.read=FALSE AND d.dismissed=FALSE AND {_ON_A_HELD_AGENT}",
+            (user_sub, roles.ADMIN),
         ).fetchone()
         return row["cnt"] if row else 0
 
@@ -249,16 +267,16 @@ def list_deliveries(
     offset: int = 0,
     include_dismissed: bool = False,
 ) -> list[dict]:
-    conditions = ["user_sub=%s"]
-    params: list[Any] = [user_sub]
+    conditions = ["d.user_sub=%s", _ON_A_HELD_AGENT]
+    params: list[Any] = [user_sub, roles.ADMIN]
     if not include_dismissed:
-        conditions.append("dismissed=FALSE")
+        conditions.append("d.dismissed=FALSE")
     where = f"WHERE {' AND '.join(conditions)}"
     params += [limit, offset]
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM notification_deliveries {where} "
-            f"ORDER BY delivered_at DESC LIMIT %s OFFSET %s",
+            f"SELECT d.* FROM notification_deliveries d {where} "
+            f"ORDER BY d.delivered_at DESC LIMIT %s OFFSET %s",
             params,
         ).fetchall()
         return [dict(r) for r in rows]
@@ -315,10 +333,12 @@ def save_push_subscription(
     user_sub: str,
     platform: str,
     subscription_data: str,
+    sign_in_id: str = "",
 ) -> dict:
     """Save or update a push subscription. Returns the row. A token
     registered again takes the platform it now names (a token stored under
-    the wrong app platform reached no phone)."""
+    the wrong app platform reached no phone) and the sign-in that registered
+    it now."""
     now = _now()
     with get_conn() as conn:
         # Check for existing
@@ -329,8 +349,8 @@ def save_push_subscription(
         ).fetchone()
         if existing:
             conn.execute(
-                "UPDATE push_subscriptions SET platform=%s, updated_at=%s WHERE id=%s",
-                (platform, now, existing["id"]),
+                "UPDATE push_subscriptions SET platform=%s, updated_at=%s, sign_in_id=%s WHERE id=%s",
+                (platform, now, sign_in_id, existing["id"]),
             )
             row = conn.execute(
                 "SELECT * FROM push_subscriptions WHERE id=%s",
@@ -340,9 +360,9 @@ def save_push_subscription(
         sid = str(uuid.uuid4())
         conn.execute(
             """INSERT INTO push_subscriptions
-               (id, user_sub, platform, subscription_data, created_at, updated_at)
-               VALUES (%s,%s,%s,%s,%s,%s)""",
-            (sid, user_sub, platform, subscription_data, now, now),
+               (id, user_sub, platform, subscription_data, created_at, updated_at, sign_in_id)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (sid, user_sub, platform, subscription_data, now, now, sign_in_id),
         )
         row = conn.execute(
             "SELECT * FROM push_subscriptions WHERE id=%s", (sid,)
@@ -351,7 +371,16 @@ def save_push_subscription(
 
 
 def get_push_subscriptions(user_sub: str) -> list[dict]:
+    """The person's push registrations. On a hosted install a person with no
+    seat on the plan gets none; the registrations are kept for the seat."""
     with get_conn() as conn:
+        if config.OTODOCK_CLOUD:
+            rows = conn.execute(
+                "SELECT * FROM push_subscriptions WHERE user_sub=%s AND NOT EXISTS "
+                "(SELECT 1 FROM users WHERE sub=%s AND seat_locked_at IS NOT NULL) ORDER BY created_at",
+                (user_sub, user_sub),
+            ).fetchall()
+            return [dict(r) for r in rows]
         rows = conn.execute(
             "SELECT * FROM push_subscriptions WHERE user_sub=%s ORDER BY created_at",
             (user_sub,),
@@ -367,14 +396,26 @@ def delete_push_subscription(subscription_id: str) -> bool:
         return cur.rowcount > 0
 
 
-def delete_push_subscriptions_of(user_sub: str) -> int:
-    """Every push registration of the person (a sign-out everywhere ends the
-    devices' feed with the sign-ins); a device registers again at its next
-    launch. Returns how many went."""
-    with get_conn() as conn:
-        cur = conn.execute(
-            "DELETE FROM push_subscriptions WHERE user_sub=%s", (user_sub,)
-        )
+def delete_push_subscriptions_of(user_sub: str, *, sign_in_ids: list[str] | None = None,
+                                 keep_sign_in: str | None = None, conn=None) -> int:
+    """The person's push registrations that ended sign-ins made: every one
+    (a sign-out everywhere), the ones ``sign_in_ids`` made (a device's own
+    sign-out), or every one but those ``keep_sign_in`` made ("Sign out
+    everywhere else": a registration no sign-in is known for goes too). A
+    device registers again at its next launch. On ``conn`` the caller
+    commits. Returns how many went."""
+    sql = "DELETE FROM push_subscriptions WHERE user_sub=%s"
+    params: list[object] = [user_sub]
+    if sign_in_ids is not None:
+        sql += " AND sign_in_id <> '' AND sign_in_id = ANY(%s)"
+        params.append(list(sign_in_ids))
+    elif keep_sign_in is not None:
+        sql += " AND (sign_in_id = '' OR sign_in_id <> %s)"
+        params.append(keep_sign_in)
+    if conn is not None:
+        return conn.execute(sql, params).rowcount
+    with get_conn() as own:
+        cur = own.execute(sql, params)
         return cur.rowcount
 
 
@@ -406,7 +447,7 @@ def delete_push_subscription_by_data(
 
 def resolve_username_to_sub(username: str) -> str | None:
     """Resolve a username to the user's sub — the ``username`` column (the
-    slug minted once at first login, TRIGGERS.md "Webhook URLs"), falling
+    slug minted once at first login), falling
     back to the display name, which is what these lookups matched until
     2026-09-19 (an address or a notification target written with the
     display name keeps working). Returns the input unchanged when it

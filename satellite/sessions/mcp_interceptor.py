@@ -73,10 +73,11 @@ def wrap_interceptor_in_mcp_config(mcp_config: dict) -> None:
 _TOML_SECTION_RE = re.compile(r'^\[mcp_servers\.([^\]]+)\]\s*$')
 _TOML_ANY_SECTION_RE = re.compile(r'^\[[^\]]+\]\s*$')
 _TOML_COMMAND_RE = re.compile(r'^(\s*)command\s*=\s*"(.*)"\s*$')
-_TOML_ARGS_RE = re.compile(r'^(\s*)args\s*=\s*(\[[^\]]*\])\s*$')
-# Loose detector: tells "no args line" (wrap empty) apart from a malformed
-# args line (leave the section alone).
-_TOML_ARGS_LOOSE_RE = re.compile(r'^\s*args\s*=')
+_TOML_ARGS_RE = re.compile(r'^(\s*)args\s*=\s*(\[.*\])\s*$')
+# Loose detectors: they tell "no such line" (no command: not a program, no
+# args: wrapped with none) apart from a line the wrap cannot read.
+_TOML_COMMAND_LOOSE_RE = re.compile(r'^\s*"?command"?\s*=')
+_TOML_ARGS_LOOSE_RE = re.compile(r'^\s*"?args"?\s*=')
 
 
 def _toml_escape(value: str) -> str:
@@ -91,46 +92,33 @@ def _maybe_wrap_codex_toml_section(
 ) -> list[str]:
     """Wrap a single [mcp_servers.<slug>] section's command/args with the
     interceptor IF its env carries ``OTO_TOOL_ARG_PATHS`` or
-    ``OTO_MCP_FETCH_TOKEN`` (credential broker).
+    ``OTO_MCP_FETCH_TOKEN`` (credential broker). A program's section that
+    cannot be wrapped ends the tool's start: without the interceptor its
+    paths would reach it unjudged.
     """
     full = "\n".join(section_lines)
     if "OTO_TOOL_ARG_PATHS" not in full and "OTO_MCP_FETCH_TOKEN" not in full:
+        return section_lines
+    if not any(_TOML_COMMAND_LOOSE_RE.match(ln) for ln in section_lines):
+        # Non-stdio (SSE/streamable-http, no command) — nothing to wrap.
         return section_lines
 
     cmd_idx = -1
     args_idx = -1
     orig_cmd = ""
-    orig_args_repr = ""
+    args_list: list[str] | None = []
     for i, ln in enumerate(section_lines):
         m_cmd = _TOML_COMMAND_RE.match(ln)
         if m_cmd:
             cmd_idx = i
             orig_cmd = m_cmd.group(2)
-            continue
-        m_args = _TOML_ARGS_RE.match(ln)
-        if m_args:
+        elif _TOML_ARGS_LOOSE_RE.match(ln):
             args_idx = i
-            orig_args_repr = m_args.group(2)
-    if cmd_idx < 0:
-        # Non-stdio (SSE/streamable-http, no command) — nothing to wrap.
-        return section_lines
-
-    if args_idx >= 0:
-        try:
-            # TOML array of basic strings ≈ JSON array of strings for
-            # typical command args (no special TOML-only escapes in
-            # practice). json.loads is the safe roundtrip.
-            args_list = json.loads(orig_args_repr)
-            if not isinstance(args_list, list) or not all(
-                isinstance(a, str) for a in args_list
-            ):
-                return section_lines
-        except (json.JSONDecodeError, ValueError):
-            return section_lines
-    elif any(_TOML_ARGS_LOOSE_RE.match(ln) for ln in section_lines):
-        return section_lines  # an args line is present but malformed — leave it.
-    else:
-        args_list = []  # stdio MCP with no args line — wrap with empty args.
+            args_list = _toml_args(ln)
+    if cmd_idx < 0 or args_list is None:
+        # The interceptor with no command behind ``--`` says so and exits.
+        return [section_lines[0], f'command = "{_toml_escape(interpreter)}"',
+                f"args = {json.dumps([_INTERCEPTOR_SCRIPT, '--'])}", ""]
 
     new_args = [_INTERCEPTOR_SCRIPT, "--", orig_cmd, *args_list]
     new_args_repr = json.dumps(new_args)  # JSON ≈ TOML for these strings
@@ -143,6 +131,18 @@ def _maybe_wrap_codex_toml_section(
     else:
         out.insert(cmd_idx + 1, new_args_line)  # add the args line after command
     return out
+
+
+def _toml_args(line: str) -> list[str] | None:
+    """The strings of an ``args`` line, or None for one that cannot be read.
+    A TOML array of basic strings ≈ a JSON array of strings for typical
+    command args (no special TOML-only escapes in practice)."""
+    m = _TOML_ARGS_RE.match(line)
+    try:
+        args = json.loads(m.group(2)) if m else None
+    except ValueError:
+        return None
+    return args if isinstance(args, list) and all(isinstance(a, str) for a in args) else None
 
 
 def wrap_interceptor_in_mcp_config_toml(toml_text: str) -> str:

@@ -1,4 +1,4 @@
-"""App bindings (APPS.md "Bindings"): one app calling another over the org
+"""App bindings: one app calling another over the org
 chart. An app names the apps it uses in its signed ``bindings`` block; the
 other side names what it offers in its signed ``exports`` block; an editor
 of each side approved; and at call time the proxy checks the delegation
@@ -63,7 +63,8 @@ from services.apps import (
     releases,
 )
 from services.apps.app_supervisor import forward
-from storage import database as task_store, db_app_deliveries as deliveries
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries
 from storage.pg import run_db
 
 logger = logging.getLogger("otodock.apps")
@@ -118,7 +119,7 @@ def gate(caller: dict, target: dict | None) -> dict:
 
 
 # The brokered caller claim's ``role`` for a principal that holds no role on
-# the target agent (APPS.md "The broker") — a wire word, written from the
+# the target agent — a wire word, written from the
 # resolver's ``NO_ACCESS``, never compared.
 CLAIM_ROLE_NONE = "none"
 
@@ -158,7 +159,7 @@ async def _caller_context(request: Request, row: dict) -> tuple[dict, dict | Non
                 raise _refuse(403, "not available to outside people")
             if (platform or {}).get("placement"):
                 # A placed agent's session reaches the app's exports alone;
-                # its claim is never brokered on (APPS.md "Agents call apps").
+                # its claim is never brokered on.
                 raise _refuse(403, "not available to a placed agent's session")
             relayed = (platform or {}).get("principal")
             if relayed not in (app_tokens.PRINCIPAL_PLATFORM, app_tokens.PRINCIPAL_AGENT):
@@ -489,15 +490,40 @@ def _reached_by(sub_row: dict, bname: str, emitter: dict) -> dict | None:
 # ── describe ────────────────────────────────────────────────────────────────
 
 
-def describe(target: dict) -> dict:
-    """An app's exports with their words, for ``describe_app``."""
+def _template_form(agent: str, session_agent: str) -> str:
+    """The template ``agent`` was installed from, when ``agent`` is the
+    member the session agent's department recorded for that template and
+    that name reaches it from the session agent's apps; '' otherwise."""
+    from storage.agents import agent_store, db_departments
+    if not agent or not session_agent:
+        return ""
+    department = db_departments.department_of(agent_store.get_agent(session_agent))
+    template = str((agent_store.get_agent(agent) or {}).get("community_template") or "")
+    if not department or not template or db_departments.filled_by(department, template) != agent:
+        return ""
+    reached = binding_target.agent_of({"agent": session_agent}, {"agent": template})
+    return template if reached == agent else ""
+
+
+def describe(target: dict, session_agent: str = "") -> dict:
+    """An app's exports with their words, for ``describe_app``. Blocking.
+    The binding names the target's agent by its template's slug when that
+    agent is the recorded member of the session agent's department for it:
+    every department from the set reads that name as its own member."""
+    from services.apps import app_guide
     ex = _mf.parse_exports(target)
+    agent = target.get("agent") or ""
+    template = _template_form(agent, session_agent)
+    guide = app_guide.live_guide(target)
     return {
-        "app_id": target["id"], "agent": target.get("agent") or "", "slug": target.get("slug") or "",
+        "guide": guide, "guide_note": app_guide.NOTE if guide else "",
+        "app_id": target["id"], "agent": agent, "slug": target.get("slug") or "",
         "title": target.get("title") or target.get("slug") or "",
+        "description": target.get("description") or "",
         "approved": task_store.app_actions_approved(target),
         "exports": {k: ex.get(k) or {} for k in ("methods", "snapshots", "events")},
-        "binding": {"agent": target.get("agent") or "", "app": target.get("slug") or ""},
+        "binding": {"agent": template or agent, "app": target.get("slug") or ""},
+        "binding_follows_department": bool(template),
     }
 
 

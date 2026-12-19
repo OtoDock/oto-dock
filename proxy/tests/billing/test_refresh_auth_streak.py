@@ -1,10 +1,10 @@
 """Sustained-401 refresh streak → expired verdict (subscription_pool).
 
 Not every provider confirms a dead login with ``invalid_grant`` — OpenAI
-answers a generic 401 ``invalid_request_error`` forever (observed live:
-118+ attempts at the 10-min backoff cap, no notification ever). The streak
-escalation flips such rows to ``expired`` once BOTH thresholds hold
-(≥ _AUTH_STREAK_MIN_ATTEMPTS auth-shaped 401s spanning
+answers a generic 401 ``invalid_request_error`` forever (118+ attempts at
+the 10-min backoff cap, with no notification). The streak escalation flips
+such rows to ``expired`` once BOTH thresholds hold (≥
+_AUTH_STREAK_MIN_ATTEMPTS auth-shaped 401s spanning
 ≥ _AUTH_STREAK_MIN_SPAN_S), which fires the existing one-time
 "login expired" health notification. Everything non-401 (or non-JSON)
 neither counts nor resets. Sub ids here are unique to this file; the

@@ -27,12 +27,16 @@ A ``path_env`` entry is one of two shapes:
 
 from __future__ import annotations
 
+import fnmatch
+import functools
+import posixpath
 import re
 from pathlib import Path
 
 from auth.roles import OWNER_TIER, WORKSPACE_TIER
 from core import layout
 from core.layers.codex import session_text
+from core.sandbox import sandbox_render, session_config_dir as _session_config_dir
 
 # Literal token left in path values for session-scoped roles. Expanded at
 # subprocess-spawn time by the bwrap launcher (local) and the satellite
@@ -62,6 +66,7 @@ def is_protected_credentials_path(path: Path | str) -> bool:
       * Lookalike folder names — only EXACT subpath matches count, so
         ``my-design-tokens/`` is safe while ``google-tokens/`` is
         protected. The set is a frozen list of names, not a glob pattern.
+      * A name in another case, on every system (``_folded``)
     """
     if not path:
         return False
@@ -72,10 +77,27 @@ def is_protected_credentials_path(path: Path | str) -> bool:
     if not protected:
         return False
     try:
-        parts = Path(str(path)).parts
+        parts = _folded(Path(str(path)).parts)
     except (TypeError, ValueError):
         return False
-    return any(part in protected for part in parts)
+    return not {name.casefold() for name in protected}.isdisjoint(parts)
+
+
+def _folded(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """``parts`` without their case: the disks of Windows and of most Macs
+    open a protected folder by any case of its name, and on a disk that keeps
+    case the twin is an odd name nobody loses by its refusal. Never a scope
+    root's own name (``_at_scope_root``): a Mac's and a Windows computer's
+    ``/Users/<name>`` is the person's home, not the agent's ``users``, and a
+    twin of a root inside the agent's tree is no place of the session."""
+    return tuple(folded_name(part) for part in parts)
+
+
+def folded_name(name: str) -> str:
+    """One name without its case. Upper case first: Windows folds the dotless
+    i onto i, which ``casefold`` alone leaves. Unicode's other forms of a
+    letter (a composed one, a character a disk drops) are not folded."""
+    return name.upper().casefold()
 
 
 def command_references_protected_path(command: str) -> bool:
@@ -109,7 +131,7 @@ def command_references_protected_path(command: str) -> bool:
             + _re.escape(sub)
             + r'(?:/|$|[\s"\']\s*)'  # boundary after
         )
-        if _re.search(pattern, command):
+        if _re.search(pattern, command, _re.IGNORECASE):
             return True
     return False
 
@@ -121,11 +143,9 @@ def command_references_protected_path(command: str) -> bool:
 # The platform's own hook and interceptor scripts, copied into every
 # session's ``.claude`` / ``.codex`` dir, executable, and run on every tool
 # call: writable, they would let an agent remove the permission authority
-# for the rest of the session (no bwrap behind it on a satellite).
-_HOOK_SCRIPTS = frozenset({
-    "permission_gate.py", "tool_result_forwarder.py", "subagent_tracker.py",
-    "stop_tracker.py", "stdio_path_interceptor.py", "usage_report.py",
-})
+# for the rest of the session (no bwrap behind it on a satellite). The same
+# set the sandbox binds read-only over them (``SandboxBuilder._hook_file_binds``).
+_HOOK_SCRIPTS = frozenset(_session_config_dir.BOUND_SCRIPTS)
 _CODEX_SECRET_FILES = frozenset({"config.toml", "auth.json"})
 
 
@@ -136,7 +156,9 @@ def is_protected_agent_config_path(path: Path | str, *, writing: bool = False) -
     the Codex model token (``auth.json``), and instance-config field values —
     or, for a WRITE, one of the files the permission system itself runs from.
 
-    Matched: ``.claude/*.json`` and ``.codex/{config.toml,auth.json}`` located at
+    Matched: ``.claude/*.json``, the names Claude Code declares as a session's
+    own (``SessionHomeSpec.own_files``: the account record's backups, with all
+    their folder holds) and ``.codex/{config.toml,auth.json}`` located at
     a session SCOPE ROOT — i.e. the ``.claude``/``.codex`` dir sits directly under
     ``users/<u>/``, ``workspace/`` or ``knowledge/`` (where the platform points
     ``CLAUDE_CONFIG_DIR``/``CODEX_HOME``), or directly under ``/tmp``, the
@@ -162,8 +184,9 @@ def is_protected_agent_config_path(path: Path | str, *, writing: bool = False) -
     ``open()`` the file directly, unmediated by path policy (everything in
     one session shares a single trust domain).
 
-    Handles Path or str (host, sandbox-virtual, or satellite-absolute form);
-    callers should ``.resolve()`` host paths first.
+    The folder and what is below it are compared without their case
+    (``_folded``). Handles Path or str (host, sandbox-virtual, or satellite-absolute form); callers
+    should ``.resolve()`` host paths first.
     """
     if not path:
         return False
@@ -173,24 +196,29 @@ def is_protected_agent_config_path(path: Path | str, *, writing: bool = False) -
         return False
     if len(parts) < 2:
         return False
-    dotdir, name = parts[-2], parts[-1].lower()
+    low = _folded(parts)
+    dotdir, name = low[-2], low[-1]
     if dotdir == "tmp" and name == ".claude.json":
         return len(parts) == 3 and parts[0] == "/"
     if _in_session_home(parts, writing=writing):
         return True
+    for i in range(len(parts) - 2):
+        if low[i] == _STATE_DIRS[0] and low[i + 1] in _store_names() and _at_scope_root(parts[:i]):
+            return True
     if writing:
-        if parts[-1] in _STATE_DIRS:
+        if name in _STATE_DIRS:
             return _at_scope_root(parts[:-1])
         for i in range(len(parts) - 2):
-            if (parts[i] in _STATE_DIRS and parts[i + 1] == _DEV_MODS_DIR
+            if (((low[i] in _STATE_DIRS and low[i + 1] == _DEV_MODS_DIR)
+                 or (low[i] == _STATE_DIRS[1] and low[i + 1] == _RULES_DIR))
                     and _at_scope_root(parts[:i])):
                 return True
-        if (len(parts) >= 3 and parts[-3] in _STATE_DIRS and name.startswith("__init__.")
+        if (len(parts) >= 3 and low[-3] in _STATE_DIRS and name.startswith("__init__.")
                 and _at_scope_root(parts[:-3])):
             return True
         return dotdir in _STATE_DIRS and _at_scope_root(parts[:-2])
     if dotdir == ".claude":
-        if not name.endswith(".json"):
+        if not name.endswith(".json") and name not in _store_names():
             return False
     elif dotdir == ".codex":
         # A session's own files and a thread's record: its text and tool
@@ -205,30 +233,149 @@ def is_protected_agent_config_path(path: Path | str, *, writing: bool = False) -
 _STATE_DIRS = (".claude", ".codex")
 
 
+def is_shell_startup_file(path: Path | str, home: str = "") -> bool:
+    """``path`` names a file a shell an engine starts reads before every
+    command, in a home (``~``, ``$HOME``, ``/tmp`` the sandbox's, ``/root``,
+    ``/var/root``, ``/home/<name>``, ``/Users/<name>``, and ``home``, the one
+    the placement names): a write to it asks at least. zsh's files count in
+    ``.config/zsh`` of a home too, the common place its ``ZDOTDIR`` names.
+    The path is read as the shell resolves it, its ``..`` taken out, a glob
+    in its last part matched against the names (``_glob_names``), and the
+    name without its case. Not read: a file such a file sources, a path
+    relative to the home folder, a ``ZDOTDIR`` elsewhere, a glob in a folder
+    of the path, and a glob that matches only with ``dotglob`` set."""
+    try:
+        parts = Path(posixpath.normpath(str(path))).parts
+    except (TypeError, ValueError):
+        return False
+    if len(parts) < 2:
+        return False
+    low = _folded(parts)
+    for name in _glob_names(low[-1]):
+        name = name.removesuffix(".zwc")
+        if name in _STARTUP_NAMES and (_a_home(low[:-1], home) or (
+                name in _ZSH_NAMES and low[-3:-1] == (".config", "zsh") and _a_home(low[:-3], home))):
+            return True
+        if (name.endswith("profile.ps1") and len(low) >= 4 and low[-2] == "powershell"
+                and low[-3] == ".config" and _a_home(low[:-3], home)):
+            return True
+    return False
+
+
+def _glob_names(part: str) -> list[str]:
+    """Every startup file name a glob in a path's last part can match, as bash
+    matches a file name (a leading dot matched only by a dot written first;
+    ``[^x]`` is bash's ``[!x]``; a class in brackets is read as any one
+    character), or ``part`` itself: ``.bashr[c]`` and ``.b*`` write
+    ``.bashrc`` when it is there. A part longer than ``_GLOB_PART_MAX`` is no
+    name's own spelling: it is taken to match every name, and no pattern is
+    built from it."""
+    if not any(c in part for c in "*?["):
+        return [part]
+    if len(part) > _GLOB_PART_MAX:
+        return list(_GLOB_NAMES)
+    pattern = _BRACKET_CLASS.sub("?", part).replace("[^", "[!")
+    return [name for name in _GLOB_NAMES
+            if fnmatch.fnmatchcase(name, pattern) and (part[:1] == "." or name[:1] != ".")] or [part]
+
+
+def _a_home(low: tuple[str, ...], home: str = "") -> bool:
+    if len(low) == 1:
+        return low[0] in _HOME_WORDS
+    if low[0] != "/":
+        return False
+    if home and low == _folded(Path(posixpath.normpath(home)).parts):
+        return True
+    return low[1:] in ((_TMP_DIR,), ("root",), ("var", "root")) or (len(low) == 3 and low[1] in ("home", "users"))
+
+
 def _in_session_home(parts: tuple[str, ...], *, writing: bool) -> bool:
     """A session's home in a scope's state dir (``core/sandbox/session_home``:
     ``<scope root>/.claude/own/<id>/``) holds that session's sign-in, its
-    account record and its settings: every direct file of a home is guarded
-    for reads and writes, and a home itself for a write (``own`` is a direct
+    account record and its settings: every direct file of a home, and all
+    below a name the engines declare there (the account record's backups),
+    is guarded for reads and writes, and a home itself for a write (``own`` is a direct
     child of the state dir, guarded below). The engine reads its mods from
     the home's ``dev-mods``, so everything under it is a write, as under the
     store's. The home's links reach the store's folders (the conversations,
     the skills), under their own rules."""
     from core.sandbox import session_home
+    low = _folded(parts)
     for i in range(len(parts) - 2):
-        if parts[i] in _STATE_DIRS and parts[i + 1] == session_home.OWN and _at_scope_root(parts[:i]):
-            rest = parts[i + 2:]
+        if low[i] in _STATE_DIRS and low[i + 1] == session_home.OWN and _at_scope_root(parts[:i]):
+            rest = low[i + 2:]
             if not session_home.valid_id(rest[0]):
                 return False
-            if len(rest) == 2 or (writing and len(rest) == 1):
+            if len(rest) == 2 or (writing and len(rest) == 1) or (len(rest) > 2 and rest[1] in _home_names()):
                 return True
             return writing and rest[1] == _DEV_MODS_DIR
     return False
 
 
+@functools.cache
+def _home_names() -> frozenset[str]:
+    """The names the engines declare as a session's own in its home
+    (``SessionHomeSpec.own_files``), without their case: a folder's name
+    with all it holds."""
+    return frozenset(folded_name(name) for name in _declared_names())
+
+
+@functools.cache
+def _store_names() -> frozenset[str]:
+    """The names Claude Code declares as a session's own, which a session
+    that runs from its scope's ``.claude`` folder (the platform's own
+    sandbox makes no home) keeps there: guarded there as in a home."""
+    return frozenset(folded_name(name) for name in _declared_names(claude_only=True))
+
+
+def _declared_names(*, claude_only: bool = False) -> list[str]:
+    from core.layers.cli.layer import _CLI_CAPABILITIES
+    from core.layers.codex.capabilities import _CODEX_CAPABILITIES
+    engines = (_CLI_CAPABILITIES,) if claude_only else (_CLI_CAPABILITIES, _CODEX_CAPABILITIES)
+    return sorted({name for caps in engines if caps.auth.session_home is not None
+                   for name in caps.auth.session_home.own_files})
+
+
 # Where Claude Code 2.1.287+ keeps the mods Claude writes during a session
 # (judged under either state dir: the rule needs no engine branch).
 _DEV_MODS_DIR = "dev-mods"
+# A scope's Codex store's ``rules`` folder: a Codex session's home links
+# it, and Codex reads its ``default.rules`` to let a command skip its own
+# approval and sandbox. Written by Codex itself, never through a tool.
+# Claude Code's folder of that name holds instructions and no home links it:
+# it keeps the role matrix.
+_RULES_DIR = "rules"
+
+# The files a shell an engine starts reads before it runs a command, in the
+# person's home (``is_shell_startup_file``): the render's one list (bash's,
+# zsh's and POSIX sh's login file), and their compiled ``.zwc``.
+# PowerShell's profiles stand under ``.config/powershell``.
+_STARTUP_NAMES = frozenset(sandbox_render.HOME_STARTUP_FILES)
+_HOME_WORDS = frozenset({"~", "$home", "${home}"})
+# A glob longer than this in a path's last part is taken to match every name
+# below: a startup file's name is short, and the matcher looks for a closing
+# bracket from each opening one.
+_GLOB_PART_MAX = 256
+# A bracket that holds a class (``[[:alpha:]]``), read as any one character.
+_BRACKET_CLASS = re.compile(r"\[[^\]]*\[:[a-z]+:\][^\]]*\]")
+
+# The names a glob in a path's last part is matched against: the startup
+# files, their compiled forms and PowerShell's two profile names.
+_GLOB_NAMES = (*sorted(_STARTUP_NAMES), *sorted(n + ".zwc" for n in _STARTUP_NAMES), "profile.ps1",
+               "microsoft.powershell_profile.ps1")
+
+# zsh's own startup files, read from its ``ZDOTDIR`` when one is set.
+_ZSH_NAMES = frozenset(sandbox_render.ZSH_STARTUP_FILES)
+
+
+# The scope roots that are no mount of a person's or the agent's folder: the
+# sandbox's HOME, an outside caller's own folder in the sandbox, and on disk
+# an outside caller's tree, ``externals/<channel>/<id>`` or
+# ``externals/<channel>/_ephemeral/<session>``.
+_TMP_DIR = "tmp"
+_CALLER_DIR = "caller"
+_EXTERNALS_DIR = "externals"
+_EXTERNAL_DEPTHS = (2, 3)
 
 
 def _at_scope_root(before: tuple[str, ...]) -> bool:
@@ -241,19 +388,63 @@ def _at_scope_root(before: tuple[str, ...]) -> bool:
         return True
     if len(before) >= 2 and before[-2] == layout.USERS:  # users/<username>/.<dir>
         return True
-    if before == ("/", "tmp"):  # the sandbox HOME
+    if before == ("/", _TMP_DIR):  # the sandbox HOME
         return True
     # An external caller's tree — CLAUDE_CONFIG_DIR / CODEX_HOME of a phone
     # session that is not a platform user: sandbox-virtual ``/caller/.<dir>``,
     # host ``externals/<channel>/<id>/.<dir>`` or the ephemeral
     # ``externals/<channel>/_ephemeral/<session>/.<dir>``.
-    if before[-1] == "caller" and len(before) <= 2:
+    if before[-1] == _CALLER_DIR and len(before) <= 2:
         return True
-    if "externals" in before:
-        rest = before[before.index("externals") + 1:]
-        if len(rest) in (2, 3):
+    if _EXTERNALS_DIR in before:
+        rest = before[before.index(_EXTERNALS_DIR) + 1:]
+        if len(rest) in _EXTERNAL_DEPTHS:
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# The agent's checks folder — changed only by a person
+# ---------------------------------------------------------------------------
+
+#: What a write into the agent's checks folder is told.
+AGENT_CHECKS_REFUSED = "A check changes only through a card in the chat or the agent's Checks page."
+
+
+def is_agent_checks_path(path: Path | str, agent_dir: Path | str, *, with_parent: bool = False) -> bool:
+    """True for the agent's checks folder (``config/checks``,
+    ``services/checks/documents.py``) and anything below it, anchored at the
+    sandbox's root (``/config/checks``) or at ``agent_dir``, the agent's own
+    folder in the form of the place that judges: the platform's resolved
+    ``AGENTS_DIR/<agent>``, a computer's ``<agents_dir>/<agent>`` (``""``:
+    the sandbox's form alone). A write INTO the ``config`` folder that names
+    no check is no match: a shell's copy or extraction names its target
+    folder. ``with_parent`` adds the ``config`` folder itself, for the sync,
+    where a change at that name replaces the folder that holds the checks.
+    A ``config/checks`` anywhere else, a project's in a workspace, is no
+    match, and so is a relative path. Either slash separates, as on Windows,
+    and the case is folded (``_folded``). Asked for a write alone: a read of
+    a check stays open."""
+    if not path:
+        return False
+    from services.checks.documents import CHECKS_DIR_NAME
+    folder = _folded((layout.CONFIG, CHECKS_DIR_NAME))
+    parts = _anchored_parts(path)
+    for base in (("/",), _anchored_parts(agent_dir) if agent_dir else ()):
+        if base and parts[:len(base)] == base:
+            rest = parts[len(base):]
+            if rest[:2] == folder or (with_parent and rest == folder[:1]):
+                return True
+    return False
+
+
+def _anchored_parts(path: Path | str) -> tuple[str, ...]:
+    """``path``'s parts without their case, either slash a separator and its
+    dots folded by text; an absolute path's first part is ``/`` (a drive's
+    letter is a Windows path's first part)."""
+    text = str(path).replace("\\", "/")
+    parts = _folded(tuple(p for p in posixpath.normpath(text).split("/") if p))
+    return ("/", *parts) if text.startswith("/") else parts
 
 
 def in_session_state_dir(path: Path | str) -> bool:
@@ -264,7 +455,27 @@ def in_session_state_dir(path: Path | str) -> bool:
         return False
     parts = Path(str(path)).parts
     return any(part in _STATE_DIRS and _at_scope_root(parts[:i])
-               for i, part in enumerate(parts))
+               for i, part in enumerate(_folded(parts)))
+
+
+#: The answer to a write beneath a ``.git`` part of an agent's folder.
+GIT_PART_REFUSED = "OtoDock does not write into a folder named .git."
+
+
+def git_part(path: Path | str) -> bool:
+    """True for a path with a part named ``.git`` at any depth, in any case
+    and with any trailing dots or spaces (which Windows drops): a
+    repository's own folder, which no server writer creates or writes
+    beneath. ``.gitignore`` and ``x.git`` are no such part."""
+    if not path:
+        return False
+    return any(folded_name(part).rstrip(". ") == ".git" for part in _BG_PATH_SPLIT.split(str(path)))
+
+
+def git_parts_of(_rel_dir: str, names: list[str]) -> list[str]:
+    """The names of one folder that are ``.git`` parts: a tree copy's
+    ``ignore`` (``safe_fs.copytree_beneath``), which leaves them out."""
+    return [n for n in names if git_part(n)]
 
 
 _BG_PATH_SPLIT = re.compile(r"[\\/]+")
@@ -344,10 +555,11 @@ _HOOK_SCRIPTS_ALT = "|".join(re.escape(s) for s in sorted(_HOOK_SCRIPTS))
 _AGENT_CONFIG_CMD_RE = re.compile(
     r'(?:^|[\s/\\"\'=])'                                   # boundary before
     r'(?:(?:users/[^/\s"\']+|workspace|knowledge|tmp)/'    # session scope root
-    r'\.(?:claude/(?:[^/\s"\']*\.json|(?:dev-mods|own)(?:/[^\s"\';|&)<>]*)?|' + _HOOK_SCRIPTS_ALT + r')'
+    # The folder and what is below it in any case, the scope root as written.
+    r'(?i:\.(?:claude/(?:[^/\s"\']*\.json|(?:dev-mods|own)(?:/[^\s"\';|&)<>]*)?|' + _HOOK_SCRIPTS_ALT + r')'
     r'|codex/(?:config\.toml|auth\.json|hooks\.json|(?:dev-mods|own)(?:/[^\s"\';|&)<>]*)?|'
-    + _HOOK_SCRIPTS_ALT + r'))'
-    r'|tmp/\.claude\.json)'                                # the sandbox HOME's own
+    + _HOOK_SCRIPTS_ALT + r')))'
+    r'|tmp/(?i:\.claude\.json))'                           # the sandbox HOME's own
     r'(?:$|[\s"\';|&)<>])'                                 # boundary after
 )
 
@@ -372,6 +584,59 @@ def command_references_protected_agent_config(command: str) -> bool:
     if not command:
         return False
     return bool(_AGENT_CONFIG_CMD_RE.search(command))
+
+
+_GLOB_LETTERS = re.compile(r"([*?\[\]\\])")
+
+
+def _state_read_globs() -> list[str]:
+    """What ``is_protected_agent_config_path`` refuses to read below one
+    scope root, in the engine's rule form (a ``*`` is one name, never a
+    slash), built from the names the judge and the engines keep: the
+    ``.claude/*.json`` files, the ``.codex`` files with a session's secrets
+    and its records (``session_text``'s suffixes), and the names the engines
+    declare in a session's home (``SessionHomeSpec.own_files``), by name in
+    either state dir, Claude Code's also in the store's ``.claude``. The
+    engine reads a rule as a folder's too: a declared folder (the account
+    record's backups) is refused with all it holds, and no rule names a
+    home's other folders, so a file below them (a skill's second file, a
+    plan) stays readable. A home's other direct files are the path judge's
+    alone."""
+    from core.sandbox import session_home
+    claude, codex = _STATE_DIRS
+    own = _declared_names()
+    suffixes = (session_text.PROFILE_SUFFIX, session_text.SESSION_SUFFIX, session_text.RECORD_SUFFIX)
+    return [f"{claude}/*.json",
+            *(f"{claude}/{name}" for name in _declared_names(claude_only=True) if not name.endswith(".json")),
+            *(f"{codex}/{name}" for name in sorted(_CODEX_SECRET_FILES)),
+            *(f"{codex}/*{suffix}" for suffix in suffixes),
+            *(f"{state}/{session_home.OWN}/*/{name}" for state in _STATE_DIRS for name in own)]
+
+
+def engine_read_denials(agent_root: str = "") -> list[str]:
+    """What the path judge refuses to read in a session's own state, as
+    Claude Code's ``Read(...)`` deny rules: the engine then refuses the same
+    files on the reads no hook sees (a file a loaded skill names). The rules
+    depend on the scope roots alone, so every session of a scope may share
+    them (the scope's settings file). ``agent_root`` is the agent's folder on
+    a computer, ``<agents_dir>/<agent>``, either slash, a drive letter
+    written as the engine writes it (``C:`` becomes ``/c``); ``""`` is the
+    sandbox, whose roots are the mount points, an outside caller's folder and
+    the sandbox's HOME. A lookalike state folder outside these roots holds no
+    secret of a session: the path judge alone refuses it."""
+    if agent_root:
+        root = re.sub(r"[\\/]+", "/", agent_root).rstrip("/")
+        if re.match(r"^[A-Za-z]:", root):
+            root = f"/{root[0].lower()}{root[2:]}"
+        root = _GLOB_LETTERS.sub(r"\\\1", root)
+        roots = [f"{root}/{layout.WORKSPACE}", f"{root}/{layout.KNOWLEDGE}", f"{root}/{layout.USERS}/*",
+                 *(f"{root}/{_EXTERNALS_DIR}" + "/*" * depth for depth in _EXTERNAL_DEPTHS)]
+        extra: list[str] = []
+    else:
+        roots = [f"/{layout.WORKSPACE}", f"/{layout.KNOWLEDGE}", f"/{layout.USERS}/*", f"/{_CALLER_DIR}",
+                 f"/{_TMP_DIR}"]
+        extra = [f"Read(//{_TMP_DIR}/.claude.json)"]
+    return [f"Read(/{r}/{g})" for r in roots for g in _state_read_globs()] + extra
 
 
 # Public role names. Every manifest path_env entry must reference one of

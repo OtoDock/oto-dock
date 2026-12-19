@@ -1,11 +1,12 @@
 """A Docker tool's container on the admin's MCP page: the words its row
-reads beside Docker's (asleep until its next use, or its last wake failed)
-and the admin's "Keep running".
+reads beside Docker's (asleep until its next use, or its last wake failed),
+the admin's "Keep running" and its memory limit.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,9 +15,15 @@ from pydantic import BaseModel
 import config
 from auth.providers import UserContext, get_current_user, require_admin
 from services.containers import door, idle, lifecycle, state
-from services.mcp import docker_manager, mcp_manifest_types as _mt, mcp_registry
+from services.mcp import (
+    compose_rewrite,
+    docker_manager,
+    mcp_manifest_types as _mt,
+    mcp_registry,
+)
 from storage.mcp import mcp_store
 
+logger = logging.getLogger("otodock.mcp-api")
 router = APIRouter()
 
 
@@ -46,6 +53,73 @@ def row_facts(manifest, keep_running: set[str]) -> dict:
         # It says it is working, so the sweep keeps it awake this much longer.
         "docker_working_minutes": int(left // 60) + 1 if held and left > 0 else 0,
     }
+
+
+def memory_facts(manifests: dict) -> dict[str, dict]:
+    """The memory field of every Docker tool's row: the admin's choice (""
+    for the tool's own), the tool's own limit in MB, and whether the hosting
+    sets it instead. Reads the database and the tools' files: run it in a
+    thread, once for the page."""
+    chosen = mcp_store.get_mem_limits()
+    hosted = compose_rewrite.memory_managed()
+    return {
+        name: {"docker_mem_limit": chosen.get(name, ""), "docker_mem_own": compose_rewrite.own_memory_mb(m),
+               "docker_mem_forced": hosted}
+        for name, m in manifests.items() if lifecycle.managed(m)
+    }
+
+
+#: The route's answer by what ``lifecycle.update_memory`` did.
+MEMORY_SAVED = {
+    lifecycle.MEMORY_NOW: "Saved. The tool has the new limit now.",
+    lifecycle.MEMORY_AT_START: "Saved. The tool takes it when it starts.",
+    lifecycle.MEMORY_AT_RESTART: "Saved. It applies when the tool starts again.",
+}
+MEMORY_REFUSED = "Docker did not change the tool's memory, so nothing was saved. {why}"
+MEMORY_HOSTED = "Your hosting plan sets the memory of each tool."
+
+
+class MemoryLimit(BaseModel):
+    limit: str = ""
+
+
+def _set_memory(manifest, limit: str) -> str:
+    """The choice saved and given to the tool at once, under the tool's lock:
+    on Docker's refusal the earlier choice and its compose form come back.
+    Reads the database and runs Docker: run it in a thread."""
+    with state.of(manifest.name).lock:
+        before = mcp_store.get_mem_limit(manifest.name)
+        mcp_store.set_mem_limit(manifest.name, limit)
+        done = lifecycle.update_memory(manifest)
+        if done not in lifecycle.MEMORY_DONE:
+            mcp_store.set_mem_limit(manifest.name, before)
+            try:
+                docker_manager.refresh_compose_form(manifest)
+            except (OSError, ValueError) as e:
+                logger.warning("Docker MCP %s: compose form not written back: %s", manifest.name, e)
+        return done
+
+
+@router.put("/v1/admin/mcps/{name}/docker/memory-limit")
+async def memory_limit(name: str, req: MemoryLimit, user: UserContext = Depends(get_current_user)):
+    """The admin's memory limit for a Docker tool's own container, one of
+    ``compose_rewrite.MEMORY_CHOICES`` or "" for the tool's own. A running
+    container takes it at once (``lifecycle.update_memory``); nothing is
+    saved when Docker refuses."""
+    require_admin(user)
+    if compose_rewrite.memory_managed():
+        raise HTTPException(403, MEMORY_HOSTED)
+    manifest = mcp_registry.get_manifest(name)
+    if not manifest or not _mt.is_container(manifest.server):
+        raise HTTPException(400, "Not a Docker MCP")
+    if not lifecycle.managed(manifest):
+        raise HTTPException(409, "This tool runs with the platform, so its memory is set with the platform's.")
+    if req.limit and req.limit not in compose_rewrite.MEMORY_CHOICES:
+        raise HTTPException(422, f"Choose one of {', '.join(compose_rewrite.MEMORY_CHOICES)}, or the tool's own.")
+    done = await asyncio.to_thread(_set_memory, manifest, req.limit)
+    if done not in lifecycle.MEMORY_DONE:
+        raise HTTPException(502, MEMORY_REFUSED.format(why=done))
+    return {"name": name, "memory_limit": req.limit, "message": MEMORY_SAVED[done]}
 
 
 class KeepRunning(BaseModel):

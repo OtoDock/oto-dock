@@ -10,7 +10,7 @@ export type MessageBlock =
   // in the steps group.
   | { type: 'text'; content: string; note?: boolean }
   | { type: 'thinking'; content: string; collapsed: boolean; done?: boolean; tokens?: number }
-  | { type: 'tool'; name: string; toolId: string; summary: string; status: 'running' | 'done' | 'failed'; toolInput?: unknown; toolResult?: string; resultSummary?: string }
+  | { type: 'tool'; name: string; toolId: string; summary: string; status: 'running' | 'done' | 'failed'; isError?: boolean; toolInput?: unknown; toolResult?: string; resultSummary?: string }
   | { type: 'subagent'; description: string; subagentType: string; isActive?: boolean; failed?: boolean; _toolId?: string | null; _background?: boolean; toolInput?: unknown; toolResult?: string }
   | { type: 'delegate'; taskName: string; agent: string; promptPreview: string; status: DelegateBlockStatus; _taskId?: string; prompt?: string; workerChatId?: string }
   // The files a delegated worker attached to its result, as they landed in
@@ -18,11 +18,12 @@ export type MessageBlock =
   // ones that did not land with the proxy's reason. Rides the worker's
   // response bubble; a files-only result shows the list alone.
   | { type: 'delegate_files'; files: Array<{ path: string; bytes: number }>; skipped: Array<{ path: string; reason: string }> }
-  // A check's verdict on this turn (CHECKS.md): the compact card.
+  // A check's verdict on this turn: the compact card.
   | { type: 'checkverdict'; check: string; status: string; pass: boolean; score?: number | null; summary: string; findings: Array<{ location: string; severity: string; text: string }>; findingsTotal: number; round: number; rounds: number; ranOn: string; costUsd: number; verdictId?: string }
   // The wrap-up after a call (WrapupCard): how it ended, the outcome, the
   // follow-ups and what it wrote, under the phone conversation.
   | { type: 'wrapup'; state: string; outcome: string; followUps: string[]; wrote: Array<{ kind: string; name: string }> }
+  | { type: 'tooljob'; line: string; state: string; answer: string }
   | { type: typeof BG_COMMAND_BLOCK; command: string; description?: string; isActive?: boolean; failed?: boolean; _toolId?: string | null }
   | {
       type: 'permission'
@@ -33,13 +34,15 @@ export type MessageBlock =
       resolved?: boolean
       approved?: boolean
       meetingAgent?: { slug: string; displayName: string; color: string }
+      // The server refused this person's answer: why, under the card.
+      refusal?: string
     }
   // `followedInTurn`: later blocks of the same assistant message follow the
   // card (an interactive terminal's continuation after the picker answer,
   // which writes no user row); the renderer treats it as answered on
   // interactive chats only, since a headless turn's closing metadata block
   // follows every card.
-  | { type: 'question'; toolName: string; toolInput: unknown; answered?: boolean; requestId?: string; followedInTurn?: boolean }
+  | { type: 'question'; toolName: string; toolInput: unknown; answered?: boolean; requestId?: string; followedInTurn?: boolean; refusal?: string }
   // A setting's card (SettingCard): the catalog's id and label, never a value.
   | { type: 'setting'; settingId: string; label: string; catalogVersion: number }
   // An action card (ActionCard): the server's words, the agent's note, the
@@ -54,8 +57,8 @@ export type MessageBlock =
   // `resolved`: a later message followed the approval card — an interactive
   // terminal's read-only hint stands down (`followedInTurn` as above).
   | { type: 'plan'; action: string; toolInput?: unknown; superseded?: boolean; resolved?: boolean; followedInTurn?: boolean }
-  | { type: 'plan_review'; requestId: string; plan: string; toolInput: unknown; filename?: string; resolved?: boolean; action?: string; unanswered?: boolean }
-  | { type: 'system'; subtype: string; agentName?: string; agentColor?: string; message?: string; reason?: string; resetsAt?: string; returned?: boolean; count?: number }
+  | { type: 'plan_review'; requestId: string; plan: string; toolInput: unknown; filename?: string; resolved?: boolean; action?: string; unanswered?: boolean; refusal?: string }
+  | { type: 'system'; subtype: string; agentName?: string; agentColor?: string; message?: string; reason?: string; resetsAt?: string; returned?: boolean; count?: number; why?: string; plan?: boolean }
   | { type: 'images'; images: GalleryImage[] }
   | { type: 'video'; srcKind: 'url' | 'token'; url?: string; mediaUrl?: string; token?: string; mime?: string; caption?: string; title?: string; poster?: string }
   | { type: 'audio'; srcKind: 'url' | 'token'; url?: string; mediaUrl?: string; token?: string; mime?: string; caption?: string; title?: string }
@@ -104,6 +107,14 @@ export interface DisplayMessage {
   /** Sent with this API key of the person (the row's `event_data.api_key`):
    *  the bubble names it. */
   sentWithKey?: string
+  /** The stored rows this bubble holds (the history builder's): a rebuild
+   *  that merges rows into it finds the bubble it was by them. */
+  rows?: number[]
+  /** The key the list draws this bubble under when it is not its id: the
+   *  key of the bubble it was before a rebuild merged rows into it, and the
+   *  row that key came from (`carryRenderKeys`). */
+  renderKey?: string
+  keyRow?: number
 }
 
 /** What the page may ask of the message list (`ChatMessages`' ref). */

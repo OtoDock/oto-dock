@@ -26,11 +26,12 @@ import { SetupBanner } from './ExecutionLayersTab.sections'
 import { BalanceHint } from '../../components/engines/SubscriptionWindows'
 import {
   acceptsLocalEndpoints, acceptsRelay, accountLabel, codingEngineNames, engineLabel, isCoding, isLocalProvider,
-  keyProviders, sortEngineRows, supportsOAuth, vendorBadge,
+  keyProviders, oauthFlow, sortEngineRows, supportsOAuth, vendorBadge,
 } from '../../lib/engines'
 import { ENGINE_SUBSCRIPTION_STATUS } from '../../lib/status/engineSubscription'
 import { CARD } from '../../components/ui/classes'
 import { useSettledOrder } from '../../components/engines/useSettledOrder'
+import DeviceCodeSignIn from '../../components/engines/DeviceCodeSignIn'
 
 // ---------------------------------------------------------------------------
 // Layer Card
@@ -248,9 +249,11 @@ function LayerCard({ layer }: { layer: ExecutionLayerInfo }) {
             <BalanceHint oauthCount={rowSubs.filter((s) => s.auth_type === 'oauth' && s.status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE).length} />
 
             {/* A connect is several steps: it opens in a dialog. */}
-            {showOAuth && (
+            {showOAuth && (oauthFlow(engine) === 'device_code' ? (
+              <DeviceCodeSignIn engine={engine} ownerType="platform" onClose={() => { changed(); setShowOAuth(false) }} />
+            ) : (
               <ConnectOAuth engine={engine} ownerType="platform" onDone={() => { changed(); setShowOAuth(false) }} />
-            )}
+            ))}
           </div>
 
           {/* Local models — shared across the engines that dial OpenAI-compatible servers */}

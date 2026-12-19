@@ -18,30 +18,28 @@ export interface MenuState {
 
 export const FLOOR_Y = -9
 // Cards are authored ~2x in DOM px (crisp when the GPU scales them DOWN)
-// and shrunk into world units here. Overview pills grew in rounds 12 and
-// 16 (operator: "a little bigger" against the night world, twice).
+// and shrunk into world units here. Overview pills are a little bigger
+// than they need to be, to hold against the night world.
 export const OVERVIEW_SCALE = 0.048
 export const STAGE_SCALE = 0.046
 export const LABEL_SCALE = 0.055
 // Spark canvas extension past the card, authored px.
 export const SPARK_MARGIN = 30
 export const DEFAULT_TINT = '#146bb5'
-// Delegation edges: DARK-GLASS RIBBON (round 18, thinned in round 19).
-// Round 17's additive silver thread died on the bright meadow (additive
-// only LIGHTENS — over lit grass there is nothing to add) and read as
-// plain white over the walnut. The cards were the answer all along: they
-// stay legible on every background because they are a DARK body with a
-// lit edge — so the lines are the same material language: a slim
-// near-black navy ribbon (normal blending — real contrast on wood AND
-// bright grass) with one faint light-catch hugging its TOP edge
-// (additive — the glass sheen, and the visibility over the darkest night
-// areas), plus the traveling glint. The dark glass is the line; the
-// sheen only suggests it (round 18's 0.38 lift split them into a "white
-// line with a shadow under it" on phones — the glow must never outrank
-// the glass).
-// Dark navy-GLASS, not black — pure near-black read as a flat shadow
-// stripe on the wood (round 19 phone check); a hint of blue in the body
-// is what makes it a material.
+// Delegation edges: a thin DARK-GLASS RIBBON. An additive silver thread
+// dies on the bright meadow (additive only LIGHTENS — over lit grass
+// there is nothing to add) and reads as plain white over the walnut. The
+// cards are the answer: they stay legible on every background because
+// they are a DARK body with a lit edge — so the lines are the same
+// material language: a slim near-black navy ribbon (normal blending —
+// real contrast on wood AND bright grass) with one faint light-catch
+// hugging its TOP edge (additive — the glass sheen, and the visibility
+// over the darkest night areas), plus the traveling glint. The dark
+// glass is the line; the sheen only suggests it (a 0.38 lift splits
+// them into a white line with a shadow under it on phones — the glow
+// must never outrank the glass). Dark navy-GLASS, not black — pure
+// near-black reads as a flat shadow stripe on the wood; a hint of blue
+// in the body is what makes it a material.
 export const EDGE_BODY = 0x161d33
 export const EDGE_LIGHT = 0xdce8f4
 // The light-catch rides this far above the body — tight enough that body

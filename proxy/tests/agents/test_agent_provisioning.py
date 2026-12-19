@@ -23,7 +23,9 @@ def test_the_app_installs_the_hooks_before_anything_else_at_start():
     boot = next(n for n in tree.body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "_boot_registrations")
     calls = [n for stmt in boot.body for n in ast.walk(stmt) if isinstance(n, ast.Call)]
-    first = calls[0].func
+    # Only the loop's bind comes first: it records the loop and creates nothing.
+    assert ast.unparse(calls[0]) == "background.bind_loop()"
+    first = calls[1].func
     assert isinstance(first, ast.Attribute) and first.attr == "install"
     assert isinstance(first.value, ast.Name) and first.value.id == "agent_provisioning"
 

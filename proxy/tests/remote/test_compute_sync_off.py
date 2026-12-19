@@ -128,8 +128,11 @@ async def test_a_compute_turn_waits_for_no_upload(monkeypatch):
     class _Cm2(_Cm):
         async def wait_abort_acked(self, mid, sid):
             raise _Ended()
+    class _Adapter:
+        async def turn_files(self, info, message, files, *, late):
+            return message, {}
     layer = _layer(_Cm2(), _info("s-c"), _info("s-m", "m-1", files_synced=True))
-    monkeypatch.setattr(RemoteExecutionLayer, "_adapter", staticmethod(lambda info: object()))
+    monkeypatch.setattr(RemoteExecutionLayer, "_adapter", staticmethod(lambda info: _Adapter()))
     for sid in ("s-c", "s-m"):
         with pytest.raises(_Ended):
             async for _ev in layer._send_turn(sid, "hello"):
@@ -343,6 +346,7 @@ async def test_a_task_placed_on_compute_holds_its_slot_on_the_machines_box(monke
 
     async def _acquire(sid, kind, *, target, **kw):
         calls.append(("acquire", sid, kind, target, kw.get("blocking")))
+        return concurrency.Admission(True)
     monkeypatch.setattr(concurrency, "acquire", _acquire)
 
     async def _run_db(fn, *a, **k):
@@ -389,6 +393,7 @@ def test_a_compute_machines_sign_in_kicks_no_tool_check_and_no_catch_up(monkeypa
     check and its workspace catch-up, a compute machine the row refresh
     alone (it would refuse the other two)."""
     from core.remote import satellite_connection as sc
+    from core.remote.connection import frames, machine_socket, machines
     from core.remote.satellite_connection import (
         SatelliteConnection,
         SatelliteConnectionManager,
@@ -402,10 +407,11 @@ def test_a_compute_machines_sign_in_kicks_no_tool_check_and_no_catch_up(monkeypa
     monkeypatch.setattr(cm._links, "kick", lambda mid, name, fn: kicked.append((mid, name)))
     spawned: list[str] = []
 
-    def _spawn(coro, *, name="", owner=""):
+    def _spawn(coro, *, name="", owner="", at_stop=None):
         coro.close()
         spawned.append(name)
-    monkeypatch.setattr(sc, "spawn", _spawn)
+    for module in (sc, frames, machine_socket, machines):
+        monkeypatch.setattr(module, "spawn", _spawn)
     cm._kick_reconnect_steps("c-1")
     assert kicked == [("c-1", "machine_row")] and spawned == []
     cm._kick_reconnect_steps("m-1")
@@ -418,11 +424,16 @@ def test_a_compute_connection_is_known_as_one_while_its_sign_in_steps_run(monkey
     from types import SimpleNamespace
 
     from core.remote import satellite_connection as sc
+    from core.remote.connection import frames, machine_socket, machines
     from core.remote.satellite_connection import SatelliteConnectionManager
     cm = SatelliteConnectionManager()
     seen: list[bool] = []
     monkeypatch.setattr(cm, "_kick_reconnect_steps", lambda mid: seen.append(cm.is_compute(mid)))
-    monkeypatch.setattr(sc, "spawn", lambda coro, **k: coro.close())
+
+    def _spawn(coro, **k):
+        coro.close()
+    for module in (sc, frames, machine_socket, machines):
+        monkeypatch.setattr(module, "spawn", _spawn)
     ws = SimpleNamespace(client=("127.0.0.1", 1), scope={"client": ("127.0.0.1", 1), "headers": []})
     asyncio.run(cm.register("c-1", ws, {"compute": True}, compute=True))  # type: ignore[arg-type]
     asyncio.run(cm.register("m-1", ws, {}))  # type: ignore[arg-type]
@@ -707,6 +718,7 @@ async def test_a_workers_rounds_stay_where_its_record_is(monkeypatch, row, built
     run.chat_id = "worker-chat"
     await run._read_chat_place()
     await run._build_config()
+    await run._place_build()
     assert asked["prefer"] == (prefer or built) and asked["stay_shared"] is shared
     # A lane whose record lives on another host stays there: its next round
     # resumes by id, whatever tool of its agent reaches a local address.
@@ -825,6 +837,31 @@ async def test_a_run_waits_for_a_compute_machine_and_is_refused_when_none_comes(
 
 
 @pytest.mark.asyncio
+async def test_a_direct_llm_runs_slot_is_taken_on_the_platforms_place_whatever_its_machine(monkeypatch):
+    """A run on Direct LLM is built on the platform's place whatever the
+    task's machine or the agent's default names, and its slot is taken
+    there: on the compute machine that serves, refused when none comes."""
+    from core import concurrency
+    from core.config import task_config_builder as tcb
+    from core.session import session_manager
+    from services.scheduler import runner, shared as sched_shared
+    serving = {"on": True}
+    monkeypatch.setattr(session_manager, "compute_placement_for",
+                        lambda path, **kw: COMPUTE if serving["on"] else None)
+    monkeypatch.setattr(tcb, "task_target", lambda task, ident: SimpleNamespace(target="m-1"))
+    monkeypatch.setattr(runner, "_task_layer", lambda task: "direct-llm")
+
+    async def _wait(serves, **kw):
+        return serves()
+    monkeypatch.setattr(concurrency, "wait_for_compute", _wait)
+    task = sched_shared.TaskDefinition(id="dl-run", name="t", agent="personal-assistant", prompt="go",
+                                       notification_mode="none", scope="agent")
+    assert await runner._slot_target_of(task, None) == str(COMPUTE.machine_id)
+    serving["on"] = False
+    assert await runner._slot_target_of(task, None) == placement.NO_COMPUTE
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("judge", [True, False])
 async def test_a_judges_slot_is_taken_where_its_build_goes(monkeypatch, judge):
     # A judge needs the platform's own folder: its slot is asked of the
@@ -873,6 +910,7 @@ async def test_a_slot_follows_a_build_that_lands_on_the_platform(monkeypatch, sl
 
     async def _acquire(sid, kind, *, target, **kw):
         calls.append(("acquire", sid, kind, target, kw.get("blocking")))
+        return concurrency.Admission(True)
     monkeypatch.setattr(concurrency, "acquire", _acquire)
 
     async def _run_db(fn, *a, **k):
@@ -895,8 +933,8 @@ async def test_a_slot_follows_a_build_that_lands_on_the_platform(monkeypatch, sl
 
 @pytest.mark.asyncio
 async def test_a_runs_own_session_on_its_chat_is_no_record_of_a_place(monkeypatch):
-    # The round names its own session on the chat row before the build: a
-    # fresh run's chat is read before that, so its run goes where the room
+    # The round names its own session on the chat row after the build: a
+    # fresh run's chat is read before both, so its run goes where the room
     # is, never kept on a shared machine by its own new id.
     from core.config import task_config_builder as tcb
     from core.config.task_config_builder import TaskIdentity
@@ -909,6 +947,8 @@ async def test_a_runs_own_session_on_its_chat_is_no_record_of_a_place(monkeypatc
     monkeypatch.setattr(remote_store, "set_chat_compute_machine", lambda c, m: None)
 
     async def _run_db(fn, *a, **k):
+        if fn is database.open_round:
+            return True  # the round's row is live: it opens
         return fn(*a, **k) if fn is database.get_chat or fn is remote_store.set_chat_compute_machine else None
     monkeypatch.setattr("storage.pg.run_db", _run_db)
 
@@ -933,10 +973,11 @@ async def test_a_runs_own_session_on_its_chat_is_no_record_of_a_place(monkeypatc
                            TaskIdentity(username="", role="manager", scope="agent", creds_user_sub=None),
                            str(COMPUTE.machine_id))
     run.chat_id = "task-run-1"
-    await run._open_round()
-    assert "run_start" in order and row["session_id"] == "s-task"
+    await run._settle_lane()
     await run._build_config()
     assert asked["stay_shared"] is False
+    await run._open_round()
+    assert "run_start" in order and row["session_id"] == "s-task"
 
 
 def _bare_run(chat_id: str = "worker-chat"):

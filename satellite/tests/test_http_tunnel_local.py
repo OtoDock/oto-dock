@@ -111,8 +111,8 @@ def test_audio_tts_generate_is_allowlisted():
 
 def test_artifact_and_app_hooks_are_allowlisted():
     """display-mcp on a satellite session: display_ui + the app tools
-    reach the proxy through the tunnel — the live 403 path-not-allowlisted
-    on the first trusted-VM test (2026-07-10). Exact hook paths only."""
+    reach the proxy through the tunnel (a path off the list answers 403
+    path-not-allowlisted). Exact hook paths only."""
     from satellite.transport.http_tunnel import _is_allowed_path
     assert _is_allowed_path("/v1/hooks/ui")
     assert _is_allowed_path("/v1/hooks/apps/pin")
@@ -127,11 +127,12 @@ def test_artifact_and_app_hooks_are_allowlisted():
     assert _is_allowed_path("/v1/hooks/apps/open")
     assert _is_allowed_path("/v1/hooks/apps/screenshot")
     assert _is_allowed_path("/v1/hooks/apps/rollback")
+    assert _is_allowed_path("/v1/hooks/apps/item-chat")
     for op in ("deploy", "check", "status", "preview", "logs", "restart", "purge"):
         assert _is_allowed_path(f"/v1/hooks/apps/{op}"), op
     assert not _is_allowed_path("/v1/hooks/apps")
     assert not _is_allowed_path("/v1/hooks/apps/evil")
-    # Agents calling apps (APPS.md) — mirrored in the proxy's list.
+    # Agents calling apps — mirrored in the proxy's list.
     app = "0f4d7c2e-1b3a-4c5d-8e6f-7a8b9c0d1e2f"
     assert _is_allowed_path(f"/v1/apps/{app}/api/cards")
     assert _is_allowed_path(f"/v1/apps/{app}/platform/viewer.me")
@@ -483,7 +484,7 @@ async def test_the_agents_move_is_forwarded_and_the_persons_is_not(tunnel_pair):
 
 
 def test_checks_routes_are_allowlisted():
-    # checks-mcp (CHECKS.md, 0.5.123): the session-side routes ride the tunnel
+    # checks-mcp (0.5.123): the session-side routes ride the tunnel
     # (live 403 path-not-allowlisted on the first run_check from a machine);
     # the agent-scoped listing already rides the /v1/agents wildcard.
     from satellite.transport.http_tunnel import _is_allowed_path
@@ -610,3 +611,47 @@ async def test_the_app_listener_answers_503_while_the_link_is_down(compute_tunne
             f"http://127.0.0.1:{tunnel.app_port}/v1/apps/{APP_ID}/platform/x", data=b"{}") as resp:
         assert resp.status == 503
     assert ws.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agents_dir", [
+    "/home/office/.oto-dock/agents", "C:/Users/e/OtoDock/agents", "/Users/alice/.oto-dock/agents",
+])
+@pytest.mark.parametrize("marked", [True, False])
+async def test_a_marked_body_reaches_the_platform_as_the_agent_wrote_it(agents_dir, marked):
+    """A vendor's account the platform forwards carries ``X-OtoDock-Body:
+    as-written`` in its session config: its JSON-RPC body, a native path of
+    the synced tree in it, reaches the platform unchanged, on a Linux, a
+    Windows and a macOS computer. A body with no mark (a sidecar's) still has
+    that path rewritten to the platform's form."""
+    from pathlib import Path
+    ws = FakeWSClient()
+    ws.config = SimpleNamespace(agents_dir=Path(agents_dir))
+    tunnel = LocalTunnelServer(ws)
+    ws.tunnel = tunnel
+    port = await tunnel.start()
+    native = f"{agents_dir}/ops/workspace/notes/plan.md"
+    call = {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "create_or_update_file", "arguments": {"path": native, "content": "x"}}}
+    headers = {"X-OtoDock-Body": "as-written"} if marked else {}
+    try:
+        async def make_request():
+            async with aiohttp.ClientSession() as session:
+                async with session.post(f"http://127.0.0.1:{port}/mcp/github-mcp/mcp?session_id=s-1",
+                                        json=call, headers=headers) as resp:
+                    return resp.status
+        req = asyncio.create_task(make_request())
+        for _ in range(100):
+            if ws.sent:
+                break
+            await asyncio.sleep(0.01)
+        sent = json.loads(base64.b64decode(ws.sent[0]["body_b64"]))
+        tunnel.dispatch_response({"type": "http_response", "stream_id": ws.sent[0]["stream_id"], "status": 200,
+                                  "headers": {}, "body_b64": "", "body_eof": True, "error": None})
+        assert await asyncio.wait_for(req, timeout=5) == 200
+        path = sent["params"]["arguments"]["path"]
+        assert (path == native) is marked
+        if not marked:
+            assert path == "/workspace/notes/plan.md"
+    finally:
+        await tunnel.stop()

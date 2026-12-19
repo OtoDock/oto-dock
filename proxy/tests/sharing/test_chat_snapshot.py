@@ -1,4 +1,4 @@
-"""Chat shares are snapshots (SHARING.md "Chat shares"): what is kept, what
+"""Chat shares are snapshots: what is kept, what
 is copied, where it lives, who may read it, and that the copy needs
 nothing from the chat once made.
 """
@@ -383,6 +383,46 @@ def test_chat_link_serves_the_snapshot_outside():
     # A link never gets an app's routes for a chat.
     assert client.get(f"/s/{token}/html").status_code == 404
     assert client.get(f"/s/{token}/state").status_code == 404
+
+
+def test_a_links_picture_asks_the_password_like_the_page():
+    # The page opens a snapshot's picture at full size on its own address: the
+    # address alone answers nothing before the password, and nothing after the
+    # password changed or the link ended.
+    chat_id = _chat()
+    r = client.post("/v1/shares", json={"target_kind": "chat", "target_id": chat_id,
+                                        "scope": "external", "password": ACCOUNT_PW})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    token = out["link"].rsplit("/s/", 1)[1]
+    picture = f"/s/{token}/media/img-1"
+    visitor = TestClient(client.app)
+    assert visitor.get(picture, cookies={"session": "whatever"}).status_code == 401
+    ok = visitor.post(f"/s/{token}/unlock", json={"password": out["password"]}, headers={"sec-fetch-site": "same-origin"})
+    assert ok.status_code == 200, ok.text
+    assert visitor.get(picture).status_code == 200
+    assert TestClient(client.app).get(picture).status_code == 401
+    client.patch(f"/v1/shares/{out['share']['id']}", json={"link_password": "brand-new-1"})
+    assert visitor.get(picture).status_code == 401
+    client.patch(f"/v1/shares/{out['share']['id']}", json={"revoke": True})
+    assert visitor.get(picture).status_code == 404
+
+
+def test_a_share_whose_copy_cannot_be_made_does_not_stand(monkeypatch):
+    chat_id = _chat()
+
+    def _broken(*a, **kw):
+        raise OSError("disk gone")
+    monkeypatch.setattr(chat_snapshot, "build", _broken)
+    with pytest.raises(OSError):
+        client.post("/v1/shares", json={"target_kind": "chat", "target_id": chat_id, "grantee": OTHER})
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT revoked_at FROM shares WHERE {share_store._target_col('chat')} = %s", (chat_id,),
+        ).fetchall()
+    assert rows and all(r["revoked_at"] for r in rows)
+    assert share_store.list_target_shares("chat", chat_id) == []
 
 
 def test_snapshot_copy_refuses_swapped_symlink(tmp_path):

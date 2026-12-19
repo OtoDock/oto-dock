@@ -15,8 +15,11 @@ import { DELEGATE_RESULT, type DelegateBlockStatus } from '../../lib/status/run'
 import { CHAT_PHASE } from '../../lib/status/chat'
 import { evictedBy } from '../../lib/kinds/artifact'
 import { BG_COMMAND_BLOCK } from '../../lib/kinds/block'
+import { reopenRefusedCard } from './cardRefused'
+import { noteRefused } from '../../store/turnHolderStore'
 import type { WsCallbacks } from '../useDashboardWs.types'
 import type { MeetingParticipant, StreamCore } from './core'
+import { liveBubbleId } from '../../lib/chat/liveBubbleId'
 
 // Tools that should NOT generate tool_start/tool_end blocks (they have dedicated display
 // events): the plan-mode tools by ROLE (lib/tools/roles), and the platform's delegate MCP
@@ -105,7 +108,7 @@ export function useStreamBlocks(core: StreamCore, deps: {
     const host: DisplayMessage = {
       // Its own prefix: the bubble it ends may have been minted this very
       // millisecond, and the two must not share an id.
-      id: `stream-review-${Date.now()}`,
+      id: liveBubbleId('stream-review'),
       role: 'assistant',
       blocks: [block],
       createdAt: new Date().toISOString(),
@@ -121,7 +124,7 @@ export function useStreamBlocks(core: StreamCore, deps: {
     | 'onDelegateSpawn' | 'onDelegateResult' | 'onScheduleWake' | 'onBgAgentDone' | 'onBgCommandSpawn' | 'onBgCommandDone'
     | 'onBgAgentsComplete' | 'onBgCommandsComplete' | 'onWorkflowStart' | 'onWorkflowProgress' | 'onWorkflowEnd'
     | 'onFgAgentsComplete' | 'onPermissionPrompt' | 'onPlanMode' | 'onPlanReview' | 'onPromptRetired'
-    | 'onPermissionResolved' | 'onSystem'
+    | 'onPermissionResolved' | 'onCardRefused' | 'onSystem'
     | 'onImages' | 'onImageGenerating' | 'onMcpCost' | 'onImageGenFailed' | 'onLimitWarning' | 'onLimitReached'
     | 'onUrl' | 'onFile' | 'onVideo' | 'onAudio' | 'onMediaProcessing' | 'onMediaFailed' | 'onDocumentPreview'
     | 'onQuestion' | 'onSettingsCard' | 'onActionCard' | 'onListCard' | 'onMetadata' | 'onContextCompact' | 'onTodoUpdate' | 'onGoalUpdate'> = {
@@ -131,7 +134,7 @@ export function useStreamBlocks(core: StreamCore, deps: {
         if (!content) return  // the note mark opens no bubble
         const speaker = meetingSpeakerRef.current
         const msg: DisplayMessage = {
-          id: `stream-${Date.now()}`,
+          id: liveBubbleId('stream'),
           role: 'assistant',
           blocks: [note ? { type: 'text', content, note: true } : { type: 'text', content }],
           createdAt: new Date().toISOString(),
@@ -278,8 +281,14 @@ export function useStreamBlocks(core: StreamCore, deps: {
         )
         return
       }
-      // Attach result content to the most recent matching tool block
-      updateToolBlockByName(data.tool_name, { toolResult: data.result_content, resultSummary: data.summary })
+      // A result belongs to its own call: several steps of one tool can be
+      // open, and a step can be done on the page before its tool has run. The
+      // name is the key only for a frame with no id.
+      const result = {
+        toolResult: data.result_content, resultSummary: data.summary, ...(data.is_error ? { isError: true } : {}),
+      }
+      if (data.tool_use_id) updateToolBlock(data.tool_use_id, result)
+      else updateToolBlockByName(data.tool_name, result)
     },
 
     onToolEnd: (data) => {
@@ -376,7 +385,7 @@ export function useStreamBlocks(core: StreamCore, deps: {
         if (seen.has(seenKey)) return
         seen.set(seenKey, now)
         const result: DisplayMessage = {
-          id: `${dedupPrefix}${Date.now()}`,
+          id: liveBubbleId(dedupPrefix.slice(0, -1)),
           role: 'assistant' as const,
           blocks,
           createdAt: new Date().toISOString(),
@@ -392,7 +401,7 @@ export function useStreamBlocks(core: StreamCore, deps: {
         // message), as the stored rows lay it out.
         const streaming = currentMsgRef.current
         const continuation: DisplayMessage | null = streaming ? {
-          id: `stream-${Date.now()}`,
+          id: liveBubbleId('stream'),
           role: 'assistant',
           blocks: [],
           createdAt: new Date().toISOString(),
@@ -408,13 +417,13 @@ export function useStreamBlocks(core: StreamCore, deps: {
       reviewNudgeRef.current = null
       // Its own prefix: a bubble minted this very millisecond must not share
       // the id.
-      const card = wakeMessage(data, `wake-${Date.now()}`, new Date().toISOString())
+      const card = wakeMessage(data, liveBubbleId('wake'), new Date().toISOString())
       // A wake typed into a streaming turn (a steer into an open terminal
       // turn): the turn goes on in a fresh bubble below the card, as the
       // stored rows lay it out; otherwise the answer's first words open one.
       const streaming = currentMsgRef.current
       const continuation: DisplayMessage | null = streaming ? {
-        id: `stream-${Date.now()}`,
+        id: liveBubbleId('stream'),
         role: 'assistant',
         blocks: [],
         createdAt: new Date().toISOString(),
@@ -502,6 +511,10 @@ export function useStreamBlocks(core: StreamCore, deps: {
         return
       }
       noteReviewNudge(SYSTEM_SUBTYPE.BG_COMMANDS_COMPLETED, msg.count)
+      // A review while other commands run on (`still_running`): each finished
+      // one's badge went with its own bg_command_done, and the running ones
+      // stay lit.
+      if (msg.still_running) return
       dropRunning('commands')
       // All background commands finished (sent by bg_command_nudge before the
       // review turn). The per-command bg_command_done can't deliver post-turn
@@ -682,9 +695,9 @@ export function useStreamBlocks(core: StreamCore, deps: {
           ...msg,
           blocks: msg.blocks.map((b): MessageBlock => {
             if (!gatesHere(b)) return b
-            if (b.type === 'permission') return { ...b, resolved: true, approved: data.approved !== false }
-            if (b.type === WIRE.PLAN_REVIEW) return { ...b, resolved: true, action: data.action || 'reject' }
-            if (b.type === WIRE.QUESTION) return { ...b, answered: true }
+            if (b.type === 'permission') return { ...b, resolved: true, approved: data.approved !== false, refusal: undefined }
+            if (b.type === WIRE.PLAN_REVIEW) return { ...b, resolved: true, action: data.action || 'reject', refusal: undefined }
+            if (b.type === WIRE.QUESTION) return { ...b, answered: true, refusal: undefined }
             return b
           }),
         }
@@ -695,6 +708,18 @@ export function useStreamBlocks(core: StreamCore, deps: {
       if (cid && useChatStore.getState().byChat[cid]?.status === CHAT_PHASE.STREAMING) {
         setTurnStartTime(Date.now())
       }
+    },
+
+    // A card answer the server refused (another person's turn runs on the
+    // shared chat): the card opens again here, with why.
+    onCardRefused: (data) => {
+      if (discardingRef.current || !data.request_id) return
+      const next = reopenRefusedCard(messagesRef.current, data.request_id, data.message)
+      // An answer with no card on this page (a location answer): the
+      // sentence shows in place of the line.
+      if (next === messagesRef.current) return noteRefused(data.chat_id || '', data.message)
+      setMessages((prev) => reopenRefusedCard(prev, data.request_id, data.message))
+      setPermissionPending(true)
     },
 
     onSystem: (data) => {
@@ -721,17 +746,8 @@ export function useStreamBlocks(core: StreamCore, deps: {
     onImages: (data) => {
       if (discardingRef.current) return
       ensureAssistantMsg()
-      // Remove the placeholder a gallery evicts (the first one — the inline
-      // chat's own quantity rule) before appending the gallery
-      setMessages(prev => {
-        const last = prev[prev.length - 1]
-        if (!last || last.role !== 'assistant') return prev
-        const genIdx = last.blocks.findIndex(b => b.type === evictedBy(WIRE.IMAGES))
-        if (genIdx === -1) return prev
-        const blocks = [...last.blocks]
-        blocks.splice(genIdx, 1)
-        return [...prev.slice(0, -1), { ...last, blocks }]
-      })
+      // The placeholder a gallery evicts goes before the gallery is appended.
+      removePlaceholders(evictedBy(WIRE.IMAGES))
       // Normalize wire field names (snake_case from backend → camelCase for the renderer).
       const galleryImages = (data.images || []).map(it => ({
         url: it.url || undefined,

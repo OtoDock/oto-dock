@@ -6,13 +6,20 @@ from __future__ import annotations
 from core.events import tool_roles
 from core.layers.cli.layer import CLIExecutionLayer
 from core.layers.cli.spawn import ClaudeSpawn
+from tests._engines import stub_builder
+
+
+def _cfg():
+    from types import SimpleNamespace
+    return SimpleNamespace(host_claude_dir=None, username="", role="")
 
 
 def _cmd(**kw) -> list[str]:
     s = ClaudeSpawn(
-        session_id="00000000-0000-4000-8000-000000000000", agent_prompt="x",
+        session_id="00000000-0000-4000-8000-000000000000", agent_prompt=None,
         mcp_config_path=None, permission_mode="auto", model="claude-sonnet-5",
-        effort="medium", agent_name="support", **kw,
+        effort="medium", agent_name="support",
+        sandbox_builder=stub_builder(_cfg()), **kw,
     )
     return s._build_persistent_cmd()
 

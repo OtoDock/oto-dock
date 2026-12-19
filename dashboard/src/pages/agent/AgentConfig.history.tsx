@@ -67,7 +67,7 @@ function EditableHistory({ name, stored }: { name: string; stored: number }) {
       <div className="mb-3">
         <p className="text-xs font-semibold text-secondary uppercase">History</p>
         <p className="text-xs text-tertiary mt-0.5">
-          How long this agent keeps its chats and task results.
+          How long this agent's chats and task results are kept.
         </p>
       </div>
       <SettingRow save={stateOf('history_retention_days')}
@@ -75,8 +75,7 @@ function EditableHistory({ name, stored }: { name: string; stored: number }) {
         description="Deletes for every member of this agent, and cannot be undone."
         info={<>
           Chats, task results and check results older than the period below are deleted for good,
-          with their session files. A chat still in use waits. Phone calls, meetings and reports
-          about replies are not touched.
+          with their session files.
         </>}
       >
         <Switch

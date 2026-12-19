@@ -1,15 +1,17 @@
 /**
- * The settings pages' shared pieces: the save indication, the badge, the
- * collapsible section card and the two row shapes. A row's label stands
- * alone; `description` is the one visible hint (a cost, a risk, a restart,
- * who else is affected) and `info` the longer text behind the InfoTip
- * beside the label. Pure presentational components, no data fetching.
+ * The settings pages' shared pieces: the save indication, the badge and
+ * the role chip, the collapsible section card and the two row shapes. A
+ * row's label stands alone; `description` is the one visible hint (a
+ * cost, a risk, a restart, who else is affected) and `info` the longer
+ * text behind the InfoTip beside the label. Pure presentational
+ * components, no data fetching.
  */
 
 import { useId, useState, type ReactNode } from 'react'
 
 import type { SaveStatus } from '../../hooks/useSaveState'
-import { BADGE_BASE, BADGE_TONE, CARD } from './classes'
+import { BADGE_BASE, BADGE_TONE } from './classes'
+import CollapsedCard from './CollapsedCard'
 import InfoTip from './InfoTip'
 
 /** The state `useSaveState` keeps for one field. The region is always
@@ -40,29 +42,70 @@ export function SaveState({ state, besideButton = false }: { state: SaveStatus; 
 
 type BadgeTone = keyof typeof BADGE_TONE
 
-export function Badge({ children, variant = 'neutral' }: { children: React.ReactNode; variant?: BadgeTone }) {
-  return <span className={`${BADGE_BASE} ${BADGE_TONE[variant]}`}>{children}</span>
-}
-
-export function SectionCard({ title, children, defaultOpen = true }: { title: string; children: React.ReactNode; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(defaultOpen)
+/** A badge: a short word in one tone. `info` is what it means, behind an
+ *  info button beside it that a tap opens, never a hover title. The button
+ *  is named by the badge's word, or by `infoLabel` where the word is not
+ *  plain text or repeats down a page (each row's button names its row).
+ *  `className` adds to the badge itself (a margin, a smaller size). */
+export function Badge({ children, variant = 'neutral', info, infoLabel, className, testId }: {
+  children: ReactNode
+  variant?: BadgeTone
+  info?: ReactNode
+  infoLabel?: string
+  className?: string
+  testId?: string
+}) {
+  const badge = (
+    <span className={`${BADGE_BASE} ${BADGE_TONE[variant]}${className ? ` ${className}` : ''}`} data-testid={testId}>
+      {children}
+    </span>
+  )
+  if (!info) return badge
   return (
-    <div className={CARD}>
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
-        className="w-full flex items-center justify-between p-4 text-left"
-      >
-        <h3 className="text-sm font-semibold text-primary">{title}</h3>
-        <span className="text-secondary text-xs" aria-hidden="true">{open ? '−' : '+'}</span>
-      </button>
-      {open && <div className="px-4 pb-4 space-y-4">{children}</div>}
-    </div>
+    <span className="inline-flex items-center">
+      {badge}
+      <InfoTip label={infoLabel ?? String(children)}>{info}</InfoTip>
+    </span>
   )
 }
 
-/** Label and hint on the left, the control on the right. */
+/** A role's chip: one quiet tone for every role, so the word alone says the
+ *  role and no role wears a status or an accent. `small` is the agents
+ *  popover's chip beside an agent's name. */
+export function RoleChip({ children, small = false, className }: { children: ReactNode; small?: boolean; className?: string }) {
+  if (small) {
+    return <span className={`px-1 py-px rounded-sm text-3xs font-medium leading-none ${BADGE_TONE.neutral}`}>{children}</span>
+  }
+  return <Badge className={className}>{children}</Badge>
+}
+
+/** A settings group that folds: the collapsed card, its title as the header. */
+export function SectionCard({ title, children, defaultOpen = true }: { title: string; children: React.ReactNode; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <CollapsedCard
+      open={open}
+      onToggle={() => setOpen(!open)}
+      header={<h3 className="text-sm font-semibold text-primary">{title}</h3>}
+      buttonClassName="p-4"
+      bodyClassName="px-4 pb-4 space-y-4"
+    >
+      {children}
+    </CollapsedCard>
+  )
+}
+
+// A label's info button never starts a line alone. Chromium breaks before an
+// inline button whatever white-space holds around it, so the label keeps room
+// for the button as its own end padding, which wraps with its last word, and
+// the button is pulled back over that room by as much: it takes no width on
+// the line and always sits where the label ended.
+const LABEL_TIP_ROOM = 'pr-6'
+const TIP_OVER_ROOM = '-ml-6'
+
+/** Label and hint on the left, the control on the right. The label keeps
+ *  at least 40 percent of the row, and the control gives way first: a wide
+ *  select shows less of its value before the label wraps word by word. */
 export function SettingRow({ label, description, info, save, htmlFor, labelId, children }: {
   label: string
   /** The one visible hint, one short sentence. */
@@ -79,15 +122,15 @@ export function SettingRow({ label, description, info, save, htmlFor, labelId, c
 }) {
   return (
     <div className="flex items-center justify-between gap-4">
-      <div className="flex-1 min-w-0">
+      <div className="flex-1 min-w-[40%] break-words">
         <p className="text-sm font-medium text-primary">
-          <label id={labelId} htmlFor={htmlFor}>{label}</label>
-          {info && <InfoTip label={label}>{info}</InfoTip>}
+          <label id={labelId} htmlFor={htmlFor} className={info ? LABEL_TIP_ROOM : undefined}>{label}</label>
+          {info && <span className={TIP_OVER_ROOM}><InfoTip label={label}>{info}</InfoTip></span>}
           {save !== undefined && <SaveState state={save} />}
         </p>
         {description && <p className="text-xs text-tertiary">{description}</p>}
       </div>
-      <div className="flex items-center gap-2 shrink-0">{children}</div>
+      <div className="flex items-center gap-2 min-w-0 max-w-[60%]">{children}</div>
     </div>
   )
 }
@@ -119,10 +162,10 @@ export function CheckboxRow({ label, description, info, save, checked, onChange,
         onChange={(e) => onChange(e.target.checked)}
         className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-action rounded-control disabled:cursor-not-allowed"
       />
-      <div className="min-w-0">
+      <div className="min-w-0 break-words">
         <p className="text-sm font-medium text-primary">
-          <label htmlFor={inputId} className={`after:absolute after:inset-0 ${disabled ? 'cursor-not-allowed after:cursor-not-allowed' : 'cursor-pointer after:cursor-pointer'}`}>{label}</label>
-          {info && <span className="relative z-10"><InfoTip label={label}>{info}</InfoTip></span>}
+          <label htmlFor={inputId} className={`${info ? `${LABEL_TIP_ROOM} ` : ''}after:absolute after:inset-0 ${disabled ? 'cursor-not-allowed after:cursor-not-allowed' : 'cursor-pointer after:cursor-pointer'}`}>{label}</label>
+          {info && <span className={`relative z-10 ${TIP_OVER_ROOM}`}><InfoTip label={label}>{info}</InfoTip></span>}
           {save !== undefined && <SaveState state={save} />}
         </p>
         {description && <p id={hintId} className="text-xs text-tertiary">{description}</p>}

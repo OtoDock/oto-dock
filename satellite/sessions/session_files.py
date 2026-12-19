@@ -151,11 +151,13 @@ def purge_agent_tree_credentials(agents_dir: Path | None) -> None:
                     f"*/{layout.USERS}/*/{layout.CREDENTIALS_DIR}"):
         for d in agents_dir.glob(pattern):
             # The glob passes through a person's own link (``users/<u>``):
-            # only a folder reached with no link from the agents folder goes.
-            # This runs before any session, so nothing swaps a part after.
-            if not _folder_beneath(agents_dir, d):
+            # only a folder reached with no link from the agents folder goes,
+            # entry by entry with no link followed inside (``rmtree_beneath``).
+            from ..host import safe_fs
+            try:
+                safe_fs.rmtree_beneath(agents_dir, d.relative_to(agents_dir).as_posix())
+            except (OSError, ValueError):
                 continue
-            shutil.rmtree(d, ignore_errors=True)
             removed += 1
     if removed:
         logger.info(
@@ -185,14 +187,3 @@ def purge_agent_tree_mcp_configs(agents_dir: Path | None) -> None:
                     removed += 1
     if removed:
         logger.info("session-files: purged %d session MCP config copy(ies)", removed)
-
-
-def _folder_beneath(root: Path, path: Path) -> bool:
-    """``path`` is a folder reached beneath ``root`` with no link on the way."""
-    import stat
-
-    from ..host import safe_fs
-    try:
-        return stat.S_ISDIR(safe_fs.lstat_beneath(root, path.relative_to(root).as_posix()).st_mode)
-    except (OSError, ValueError):
-        return False

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useLayoutEffect } from 'react'
-import { onIframeSwipe } from '../lib/iframeGestures'
+import { onIframeSwipe } from '../lib/ui/iframeGestures'
 
 interface SwipeOptions {
   onSwipeLeft?: () => void

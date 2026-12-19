@@ -1,4 +1,4 @@
-"""App steps (APPS.md "Steps").
+"""App steps.
 
 Load-bearing: a step is declared once beside its wake and the script's
 sha256 is inside the signed manifest (an edit voids the approval, a
@@ -32,7 +32,7 @@ from api.apps import app_proxy
 from app import app
 from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
-from core import placement
+from core import drain, placement
 from core.session import session_state
 from services.apps import (
     app_deploy,
@@ -45,9 +45,9 @@ from services.apps import (
     manifest as _mf,
     releases,
 )
-from services.scheduler import shared
 from services.scripts import runner as script_runner
-from storage import database as task_store, db_app_deliveries as deliveries
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries
 from storage.pg import get_conn
 from tests.apps.conftest import MACHINE
 
@@ -89,7 +89,7 @@ def _clean(monkeypatch):
     monkeypatch.setattr(call_rate, "RESERVE", 1000.0)
     yield
     app.dependency_overrides.pop(get_current_user, None)
-    shared._shutting_down = False
+    drain._stopping = False
     app_handlers._drains.clear()
     app_handlers._step_runs.clear()
     app_supervisor._instances.clear()
@@ -178,9 +178,9 @@ STEP_MANIFEST = {
 
 
 def test_a_deploy_that_replaces_the_waiting_copy_rings_no_second_time(agent_tree, monkeypatch):
-    """One pending-release notification per waiting episode: three deploys
-    of one lane rang three times on the internal install, and the approver
-    approved twice."""
+    """One pending-release notification per waiting episode: without it
+    three deploys in a row ring three times, and the approver approves
+    twice."""
     sent: list = []
 
     async def fake_fire(title, body, **kw):
@@ -196,6 +196,30 @@ def test_a_deploy_that_replaces_the_waiting_copy_rings_no_second_time(agent_tree
     again = _hook("deploy", {"slug": "twice", "visibility": "agent"}).json()
     assert again["status"] == "pending approval" and again["superseded"] == 1, again
     assert sent == ["Release 1 of Stepper is waiting for approval"]
+
+
+def test_a_release_the_editors_approve_after_steps_with_the_accounts_tells_the_editors(agent_tree, monkeypatch):
+    """A waiting release whose steps receive the agent's accounts is told to
+    the managers; the release that replaces it with steps that take none is
+    told to the editors, who never heard of the first."""
+    told: list = []
+
+    async def fake_fire(title, body, **kw):
+        told.append(kw.get("target"))
+        return [{"id": "x"}]
+    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", fake_fire)
+    monkeypatch.setattr("storage.identity.db_users.get_agent_users", lambda agent: [
+        {"sub": "m-sub", "agent_role": "manager"}, {"sub": "e-sub", "agent_role": "editor"}])
+    _folder(agent_tree, "accounts", {**STEP_MANIFEST, "requires": {"providers": ["github"]}},
+            {"scripts/sync.sh": SCRIPT})
+    first = _hook("deploy", {"slug": "accounts", "visibility": "agent"}).json()
+    assert first["status"] == "pending approval", first
+    assert told == ["m-sub"]
+    told.clear()
+    _folder(agent_tree, "accounts", STEP_MANIFEST, {"scripts/sync.sh": SCRIPT})
+    again = _hook("deploy", {"slug": "accounts", "visibility": "agent"}).json()
+    assert again["status"] == "pending approval" and again["superseded"] == 1, again
+    assert told == ["e-sub"]
 
 
 def _result(**over) -> app_steps.StepResult:
@@ -413,8 +437,9 @@ def test_verdicts_by_exit_code_timeout_and_refusals(agent_tree, placed, monkeypa
         task_store.approve_app_actions(fresh["id"], task_store.manifest_sig(fresh), "alice-sub")
         got = await _run_step(task_store.get_app(fresh["id"]), "sync")
         assert got["status"] == "dead" and "changed since the approval" in got["last_error"]
-        # A step whose approver lost the manager role runs with knowledge
-        # read-only; the fake runner sees the identity.
+        # A step a manager approved keeps the knowledge write after its
+        # approver lost the role: the role recorded with the approval
+        # decides; the fake runner sees the identity.
         plans: list = []
 
         async def spy(plan, claim, machine_id):
@@ -425,7 +450,7 @@ def test_verdicts_by_exit_code_timeout_and_refusals(agent_tree, placed, monkeypa
         row2 = _deploy_approved(agent_tree, "flow2", STEP_MANIFEST, {"scripts/sync.sh": SCRIPT})
         task_store.set_user_agent_role("alice-sub", AGENT, "editor")
         await _run_step(row2, "sync")
-        assert plans[0].identity.knowledge_rw is False
+        assert plans[0].identity.knowledge_rw is True and plans[0].identity.creds_user_sub is None
         task_store.set_user_agent_role("alice-sub", AGENT, "manager")
 
     asyncio.run(go())
@@ -483,61 +508,71 @@ def test_steps_run_beside_the_server_lane_one_per_handler_under_the_caps(agent_t
                 "steps": {"a": {"run": "scripts/a.sh"}, "b": {"run": "scripts/b.sh"}}}
     row = _deploy_approved(agent_tree, "lanes", manifest,
                            {"scripts/a.sh": SCRIPT, "scripts/b.sh": SCRIPT})
-    gates: dict[str, asyncio.Event] = {}
+    # Each script run waits on a gate of its own, opened by the test in the
+    # order the runs began; each step waits for the state it reads, never
+    # for one drain's end (a step starts from whichever drain takes its row).
+    runs: dict[str, list[asyncio.Event]] = {"a": [], "b": []}
 
     async def fake_run(plan, claim, machine_id):
-        await gates[plan.name].wait()
+        gate = asyncio.Event()
+        runs[plan.name].append(gate)
+        await gate.wait()
         return _result(output=plan.name)
 
     monkeypatch.setattr(app_steps, "run_remote", fake_run)
 
+    async def until(check) -> None:
+        for _ in range(2000):
+            if check():
+                return
+            await asyncio.sleep(0.005)
+
+    def status(d: dict) -> str:
+        return deliveries.get(d["id"])["status"]
+
+    async def end(name: str) -> None:
+        """The oldest waiting run of ``name`` ends, and its step task with it."""
+        task = app_handlers._step_runs[(row["id"], name)]
+        next(g for g in runs[name] if not g.is_set()).set()
+        await task
+
     async def go():
-        gates["a"], gates["b"] = asyncio.Event(), asyncio.Event()
         a1 = await app_handlers.enqueue(row, "a", "trigger:t", {})
-        await app_handlers._drains[row["id"]]
+        await until(lambda: len(runs["a"]) == 1)
         a2 = await app_handlers.enqueue(row, "a", "trigger:t", {})
         b1 = await app_handlers.enqueue(row, "b", "trigger:t", {})
         ping = await app_handlers.enqueue(row, "ping", "trigger:t", {})
-        await app_handlers._drains[row["id"]]
+        await until(lambda: len(runs["b"]) == 1 and status(ping) == "dead")
         # Two different steps run at once; the second row of a waits; the
         # server's wake went through while both scripts were still running.
         assert app_handlers.running_steps(row["id"]) == {"a", "b"}
-        assert deliveries.get(a1["id"])["status"] == "inflight"
-        assert deliveries.get(a2["id"])["status"] == "pending"
-        assert deliveries.get(b1["id"])["status"] == "inflight"
-        assert deliveries.get(ping["id"])["status"] == "dead"      # no server, but not blocked
-        gates["a"].set()
-        await app_handlers._step_runs[(row["id"], "a")]
-        await app_handlers._drains[row["id"]]                      # the follow-up drain took a2
-        assert deliveries.get(a1["id"])["status"] == "done"
-        assert deliveries.get(a2["id"])["status"] == "inflight"
-        await app_handlers._step_runs[(row["id"], "a")]
-        gates["b"].set()
-        await app_handlers._step_runs[(row["id"], "b")]
-        assert {deliveries.get(x["id"])["status"] for x in (a1, a2, b1)} == {"done"}
+        assert status(a1) == "inflight" and status(a2) == "pending" and status(b1) == "inflight"
+        assert status(ping) == "dead"                              # no server, but not blocked
+        await end("a")
+        await until(lambda: len(runs["a"]) == 2)                   # the follow-up drain took a2
+        assert status(a1) == "done" and status(a2) == "inflight"
+        await end("a")
+        await end("b")
+        assert {status(x) for x in (a1, a2, b1)} == {"done"}
         # The per-app cap: with one slot, b waits until a ends.
         monkeypatch.setattr(app_handlers, "MAX_STEPS_PER_APP", 1)
-        gates["a"], gates["b"] = asyncio.Event(), asyncio.Event()
         a3 = await app_handlers.enqueue(row, "a", "trigger:t", {})
         b2 = await app_handlers.enqueue(row, "b", "trigger:t", {})
-        await app_handlers._drains[row["id"]]
+        await until(lambda: len(runs["a"]) == 3)
         assert app_handlers.running_steps(row["id"]) == {"a"}
-        assert deliveries.get(b2["id"])["status"] == "pending"
-        gates["a"].set()
-        gates["b"].set()
-        await app_handlers._step_runs[(row["id"], "a")]
-        await app_handlers._drains[row["id"]]
-        await app_handlers._step_runs[(row["id"], "b")]
-        assert {deliveries.get(x["id"])["status"] for x in (a3, b2)} == {"done"}
+        assert status(b2) == "pending" and len(runs["b"]) == 1
+        await end("a")
+        await until(lambda: len(runs["b"]) == 2)
+        await end("b")
+        assert {status(x) for x in (a3, b2)} == {"done"}
         # A manifest that dropped the step sends a claimed row back to the
         # queue rather than running it in the wrong lane.
         d = await app_handlers.enqueue(row, "a", "trigger:t", {})
-        await app_handlers._drains[row["id"]]
+        await until(lambda: len(runs["a"]) == 4)
         assert app_handlers.running_steps(row["id"]) == {"a"}
         monkeypatch.setattr(_mf, "is_step", lambda row, handler: False)
-        gates["a"].set()
-        await app_handlers._step_runs[(row["id"], "a")]
-        assert deliveries.get(d["id"])["status"] in ("pending", "done", "dead")
+        await end("a")
+        assert status(d) in ("pending", "done", "dead")
 
     asyncio.run(go())
 
@@ -575,6 +610,118 @@ def test_the_card_learns_the_steps_their_place_the_link_and_who_may_approve(agen
     assert none["steps"] == {} and "step_target" not in none and none["steps_need_manager"] is False
 
 
+
+def test_a_waiting_release_whose_steps_receive_the_accounts_is_told_to_the_managers(agent_tree, monkeypatch):
+    """One answer says who approves for the card and the notice
+    (``manifest.steps_need_manager``): the editors, whom the card refuses,
+    are not told; an app whose steps take no account tells them as before."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from services.apps import audience
+    from storage.identity import db_users
+    told = AsyncMock(return_value=[])
+    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", told)
+    monkeypatch.setattr(db_users, "get_agent_users", lambda agent: [
+        {"sub": "alice-sub", "agent_role": "manager"}, {"sub": "carol-sub", "agent_role": "editor"}])
+    accounts = _row("accounts", [], handlers={"on_trigger": ["sync"]},
+                    steps={"sync": {"run": "scripts/x.sh", "timeout": 60, "sha256": SHA}},
+                    requires={"providers": ["github"]}, approve=False)
+    asyncio.run(audience._notify_pending(accounts, 2))
+    assert [c.kwargs.get("target") for c in told.await_args_list] == ["alice-sub"]
+    told.reset_mock()
+    plain = _row("plainsteps", [], handlers={"on_trigger": ["sync"]},
+                 steps={"sync": {"run": "scripts/x.sh", "timeout": 60, "sha256": SHA}}, approve=False)
+    asyncio.run(audience._notify_pending(plain, 2))
+    assert sorted(c.kwargs.get("target") for c in told.await_args_list) == ["alice-sub", "carol-sub"]
+
+
+def _approve_as(user: UserContext, row: dict) -> None:
+    _as(user)
+    r = client.post(f"/v1/apps/{row['id']}/approve", json={"sig": task_store.manifest_sig(row)})
+    assert r.status_code == 200, r.text
+    _as(ALICE)
+
+
+def test_a_steps_grant_follows_the_role_recorded_with_its_approval(agent_tree, monkeypatch, caplog):
+    """A shared app's script gets the agent's accounts and writes its
+    knowledge on a manager's approval, as the role recorded with the
+    approval says, never the approver's role now: an editor's approval
+    leaves it waiting (the list says so, the start names it) whatever the
+    editor becomes, a manager's approval of the same signature lifts it and
+    holds after that manager is demoted, and an editor's approval after it
+    never lowers it. A script that needs no account never waits."""
+    import logging
+
+    from api.apps.apps import shape_app_rows
+    from services.oauth import credential_resolver
+    monkeypatch.setattr(credential_resolver, "cli_token_env", lambda *a, **k: {"GH_TOKEN": "ghp_x"})
+    steps = {"sync": {"run": "scripts/x.sh", "timeout": 60, "sha256": SHA}}
+    row = _row("accounts", [], handlers={"on_trigger": ["sync"]}, steps=steps,
+               requires={"providers": ["github"]}, approve=False)
+    plain = _row("noaccount", [], handlers={"on_trigger": ["sync"]}, steps=steps, approve=False)
+
+    def state() -> tuple[str, bool, bool, dict, bool]:
+        fresh = task_store.get_app(row["id"])
+        identity, _vis = app_steps.identity_for(fresh)
+        shaped = shape_app_rows([fresh], ALICE)[0]
+        assert shaped["steps_wait"] is app_steps.steps_wait(fresh)
+        return (fresh["approved_role"], shaped["steps_wait"], identity.knowledge_rw,
+                app_steps.credential_env_for(fresh, identity), shaped["can_approve"])
+
+    _approve_as(CAROL, row)
+    _approve_as(CAROL, plain)
+    assert state() == ("editor", True, False, {}, True)
+    assert shape_app_rows([task_store.get_app(plain["id"])], ALICE)[0]["steps_wait"] is False
+    with caplog.at_level(logging.WARNING, logger="otodock.apps"):
+        releases.reconcile()
+    assert f"{AGENT}/accounts" in caplog.text and f"{AGENT}/noaccount" not in caplog.text
+    task_store.set_user_agent_role("carol-sub", AGENT, "manager")
+    assert state() == ("editor", True, False, {}, True)
+    task_store.set_user_agent_role("carol-sub", AGENT, "editor")
+    _approve_as(ALICE, row)
+    assert state() == ("manager", False, True, {"GH_TOKEN": "ghp_x"}, True)
+    assert task_store.get_app(row["id"])["approved_by"] == "alice-sub"
+    assert app_steps.say_waiting() == []
+    task_store.set_user_agent_role("alice-sub", AGENT, "viewer")
+    try:
+        assert state()[:4] == ("manager", False, True, {"GH_TOKEN": "ghp_x"})
+        _approve_as(CAROL, row)
+        fresh = task_store.get_app(row["id"])
+        assert (fresh["approved_role"], fresh["approved_by"]) == ("manager", "alice-sub")
+    finally:
+        task_store.set_user_agent_role("alice-sub", AGENT, "manager")
+
+
+def test_a_managers_yes_on_the_deploy_card_lifts_a_waiting_script(agent_tree, monkeypatch):
+    """A release that waits on the deploy card while the manifest it carries
+    stands approved by an editor: a manager's approval of it records the
+    manager's role, so its scripts get the agent's accounts; an editor's
+    approval of the next one keeps it."""
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("services.notifications.notification_manager.fire_notification",
+                        AsyncMock(return_value=[]))
+    _folder(agent_tree, "lift", {**STEP_MANIFEST, "requires": {"providers": ["github"]}},
+            {"scripts/sync.sh": SCRIPT})
+
+    def deploy_and_approve(user: UserContext) -> dict:
+        body = _hook("deploy", {"slug": "lift", "visibility": "agent"}).json()
+        assert body["status"] == "pending approval", body
+        _as(user)
+        r = client.post(f"/v1/apps/{body['app_id']}/deploy/approve")
+        _as(ALICE)
+        assert r.status_code == 200, r.text
+        return task_store.get_app(body["app_id"])
+
+    row = deploy_and_approve(CAROL)
+    assert row["approved_role"] == "editor" and app_steps.steps_wait(row)
+    task_store.set_deploy_state(row["id"], requires_approval=True)
+    row = deploy_and_approve(ALICE)
+    assert row["approved_role"] == "manager" and not app_steps.steps_wait(row)
+    row = deploy_and_approve(CAROL)
+    assert (row["approved_role"], row["approved_by"]) == ("manager", "alice-sub")
+
+
 # ── small pieces ────────────────────────────────────────────────────────────
 
 
@@ -584,6 +731,39 @@ def test_the_argv_rule_and_the_scrub():
     assert app_steps.argv_for(b"echo no shebang\n", "/app/x.sh") == ["/bin/sh", "/app/x.sh"]
     assert app_steps.argv_for(b"#!\n", "/app/x.sh") == ["/bin/sh", "/app/x.sh"]
     assert app_steps.scrub("token=abcdefghij tail short", ["abcdefghij", "short"]) == "token=[redacted] tail short"
+
+
+def test_the_scrub_catches_a_value_s_encoded_forms():
+    """A value is replaced in each form a script may print it: as it is, in
+    a URL, in hex, and in base64 at any of the three byte alignments, a Basic
+    header's ``user:value`` included; a short value and other text stay."""
+    import base64
+    from urllib.parse import quote, quote_plus
+
+    from services.scripts.runner import ScrubForms, scrub_forms
+    secret = "s3cr3t/val+ue=xyz"
+    forms = scrub_forms([secret, "short"])
+    assert isinstance(forms, ScrubForms)
+    printed = {
+        "raw": secret,
+        "url": quote(secret, safe=""),
+        "url-plus": quote_plus(secret),
+        "hex": secret.encode().hex(),
+        "HEX": secret.encode().hex().upper(),
+        "b64": base64.b64encode(secret.encode()).decode(),
+        "b64-url": base64.urlsafe_b64encode(secret.encode()).decode(),
+        "basic": base64.b64encode(b"admin:" + secret.encode()).decode(),
+        "basic-1": base64.b64encode(b"a:" + secret.encode()).decode(),
+        "basic-2": base64.b64encode(b"ab:" + secret.encode()).decode(),
+    }
+    for how, text in printed.items():
+        out = app_steps.scrub(f"before {text} after", forms)
+        assert "[redacted]" in out, how
+        # What is left of an encoding is a few characters at its edges.
+        assert len(out) < len(f"before {text} after") - 6, (how, out)
+    assert app_steps.scrub("a short note and plain words", forms) == "a short note and plain words"
+    # Raw values still work where no forms were made.
+    assert app_steps.scrub(f"x {base64.b64encode(secret.encode()).decode()}", [secret]).count("[redacted]") == 1
 
 
 # The Windows table, the same on the satellite's twin (satellite/tests/test_step_runner.py).
@@ -713,8 +893,9 @@ def test_a_compute_steps_sandbox_holds_its_signed_script_alone(agent_tree, place
 
 def test_a_compute_steps_sandbox_is_the_identitys_mount_row_and_never_config(agent_tree, placed):
     """A shared app's step: the agent's workspace writable, the shared
-    knowledge writable while its approver is a manager and read-only once
-    they are not, no ``/config``, and the claim in the environment alone."""
+    knowledge writable on a manager's approval, also once its approver is
+    no manager, and read-only on an approval that recorded no role; no
+    ``/config``, and the claim in the environment alone."""
     from services.scripts import runner as _runner
     row = _deploy_approved(agent_tree, "mounts", STEP_MANIFEST, {"scripts/sync.sh": SCRIPT})
 
@@ -740,7 +921,13 @@ def test_a_compute_steps_sandbox_is_the_identitys_mount_row_and_never_config(age
         later = {b["sandbox"]: b for b in frame_of("d-mounts-2")["sandbox"]["binds"]}
     finally:
         task_store.set_user_agent_role("alice-sub", AGENT, "manager")
-    assert later["/workspace"]["rw"] and not later["/knowledge"]["rw"]
+    assert later["/workspace"]["rw"] and later["/knowledge"]["rw"]
+    with get_conn() as conn:
+        conn.execute("UPDATE pinned_apps SET approved_role='' WHERE id=%s", (row["id"],))
+        conn.commit()
+    row = task_store.get_app(row["id"])
+    unrecorded = {b["sandbox"]: b for b in frame_of("d-mounts-3")["sandbox"]["binds"]}
+    assert unrecorded["/workspace"]["rw"] and not unrecorded["/knowledge"]["rw"]
 
 
 def test_a_compute_steps_scratch_is_removed_after_its_run(agent_tree, placed):

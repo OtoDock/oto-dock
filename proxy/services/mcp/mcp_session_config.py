@@ -10,6 +10,9 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,7 @@ from services.mcp.mcp_server_resolve import (
     _apply_browser_allowed_origins,
     _apply_browser_mode,
     _generate_instance_config_file,
-    _inject_session_jwt_sentinel,
+    declared_values,
     gateway_entry,
     resolve_server_config,
 )
@@ -40,13 +43,16 @@ from services.mcp.mcp_session_filter import (
     audience_refusal,
     session_exclusion_reason,
 )
-from services.mcp.mcp_templating import _SECRET_TEMPLATE_TOKENS
+from services.mcp.mcp_templating import _SECRET_TEMPLATE_TOKENS, own_origins
 from services.oauth.credential_resolver import choice_kw
 from storage.mcp import mcp_store
 
 # The hosted key relay's per-person token in a tool's environment; its host
 # is this install's relay base, not a name a manifest could declare.
 RELAY_TOKEN_ENV = "OTODOCK_RELAY_TOKEN"
+#: The addresses this install knows as its own, ``;``-joined origins, on every
+#: stdio tool's entry: a tool that opens addresses refuses them (the browser).
+OWN_ORIGINS_ENV = "OTODOCK_OWN_ORIGINS"
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +100,8 @@ def build_session_mcp_config(
     outside_picks=None,
     kind_rule=None,
     limits=None,
+    withheld: Mapping[str, str] | None = None,
+    read_at: float | None = None,
 ) -> tuple[Path | None, dict[str, str], dict[str, str], dict, set]:
     """Main entry point: build a complete MCP config for a session.
 
@@ -109,8 +117,14 @@ def build_session_mcp_config(
     Shared-only chat's among the agent's own accounts (agent scope), a wake of
     either chat included. Every account is read through it
     (``credential_resolver.pick_account``): the resolved credentials and the
-    gateway's bearer and reach. A task, call, meeting, worker or outside
-    person's build ignores it.
+    gateway's bearer and reach. A call, meeting or outside person's build
+    ignores it.
+
+    ``withheld``: the tools of a run that hold only the account its event
+    came from (``account_context.pinned_build``), each with the sentence it
+    is left out with: a tool is kept only when the build resolved it, and
+    its gateway read its token, on the label ``account_choices`` names for
+    it.
 
     ``call_ask_back`` is a phone session's fact (a daemon-driven outbound
     call: an agent waits for questions) exposed to stdio MCPs as
@@ -123,9 +137,11 @@ def build_session_mcp_config(
     identity never rewrites it between this build and its start; without
     one the identity's shared file is written (a pooled build). It also
     notes which of the agent's own accounts the session took
-    (``session_state.note_built_agent_accounts``).
+    (``session_state.note_built_agent_accounts``), with ``read_at``: the
+    caller's ``time.monotonic()`` taken before it read the identity and the
+    limits it passes in, else the time this build begins.
 
-    ``only_mcps`` (CHECKS.md, the judge profile) keeps ONLY the named MCPs
+    ``only_mcps`` (the judge profile) keeps ONLY the named MCPs
     of what the agent's assignment and the gates above resolved — an
     intersection, never an addition (``[]`` = no MCP at all).
 
@@ -199,6 +215,7 @@ def build_session_mcp_config(
     from services.mcp import account_context
     from services.oauth import credential_resolver
 
+    read_at = time.monotonic() if read_at is None else read_at
     creds = account_context.credential_identity(
         agent_name, user_sub, mount_scope=task_scope, role=user_role)
     exclusion_contexts = _exclusion_contexts(
@@ -210,6 +227,13 @@ def build_session_mcp_config(
     assigned, exclusion_reasons = _get_agent_mcps_with_device_exclusions(
         agent_name, placement=placement,
     )
+    if external:
+        # A tool the start could not read is named to an outside person only
+        # when a manager picked it for outside people.
+        from services.mcp import tool_envs
+        left_out = tool_envs.unreadable_names()
+        exclusion_reasons = {name: why for name, why in exclusion_reasons.items()
+                             if name not in left_out or (outside_picks is not None and outside_picks.admits(name))}
     # Whether the session's machine holds its own copy of the files (a paired
     # computer, a compute machine on another host): the compute machine
     # beside the platform reads the platform's folder, so a file the platform
@@ -236,7 +260,8 @@ def build_session_mcp_config(
         # excluded_mcps, secret_bundles, bash_env_keys) — a 4-tuple here crashes any
         # session that resolves to zero MCPs ("not enough values to unpack").
         _note_left_out(session_id, agent_name, exclusion_reasons)
-        return None, {}, exclusion_reasons, {}, set()
+        git_env = credential_resolver.session_git_env()
+        return None, git_env, exclusion_reasons, {}, set(git_env)
 
     # A session on the agent's accounts on a person's own machine: the owner
     # filter, on even when no owner was found (then it matches nobody).
@@ -263,24 +288,26 @@ def build_session_mcp_config(
     # Resolve credentials for all assigned MCPs
     cred_result = credential_resolver.resolve_credentials(
         agent_name, creds.sub,
-        task_scope=creds.scope, exit_carries=exit_carries, git_exit=git_exit or None,
+        task_scope=creds.scope, exit_carries=exit_carries, git_exit=git_exit or None, may_mint=True,
         **owner_kw, **choice_kw(choices),
     )
+    # A run's tool held only on its event's account: compared with what the
+    # resolver read, which in a person's scope falls back to their default
+    # when the label went since the run's judge read it.
+    off = {name: why for name, why in (withheld or {}).items()
+           if name not in choices or getattr(cred_result.accounts.get(name), "label", None) != choices[name]}
+    exclusion_reasons.update({m.name: off[m.name] for m in assigned if m.name in off})
+    assigned = [m for m in assigned if m.name not in off]
     if session_id:
         # Which of the agent's own accounts this session holds: a removal
         # from the set closes the sessions built on what it removed.
         from core.session import session_state
         session_state.note_built_agent_accounts(session_id, agent_name, tuple(sorted(
-            (mcp, ref.owner_sub, ref.label) for mcp, ref in cred_result.agent_accounts.items())))
-
-    # The flat env that reaches the CLI/daemon process + the codex TOML is
-    # stripped of PURE MCP secrets — each MCP gets those via its broker bundle
-    # instead. The git helper entries + paths + OTO_* STAY (bash + the MCP need
-    # them in-process); no token value is among them.
-    flat_env = {
-        k: v for k, v in cred_result.env_vars.items()
-        if k not in cred_result.secret_keys
-    }
+            (mcp, ref.owner_sub, ref.label) for mcp, ref in cred_result.agent_accounts.items()
+            if mcp not in off)),
+            read_at=read_at, reads=tuple(
+                (agent_name, mcp, ref.owner_sub, ref.label, mcp not in cred_result.agent_accounts)
+                for mcp, ref in cred_result.accounts.items()))
 
     # Build mcpServers dict
     servers: dict[str, dict] = {}
@@ -315,8 +342,28 @@ def build_session_mcp_config(
         limits=limits or None,
         creds=creds,
     )
-    for manifest in assigned:
+    # The tools the session keeps, then git's hosts settled over them: a tool
+    # the session does not hold gives git and gh nothing.
+    kept = [m for m in assigned if not build._excluded(m, m.name)]
+    credential_resolver.settle_git_hosts(cred_result, {m.name for m in kept})
+    # The flat env that reaches the CLI/daemon process + the codex TOML is
+    # stripped of PURE MCP secrets — each MCP gets those via its broker bundle
+    # instead. The git helper entries + paths + OTO_* STAY (bash + the MCP need
+    # them in-process); no token value is among them.
+    flat_env = {
+        k: v for k, v in cred_result.env_vars.items()
+        if k not in cred_result.secret_keys
+    }
+    held_on = dict(withheld or {})
+    for manifest in kept:
         build.add(manifest)
+        key = manifest.server_name or manifest.name
+        # A held tool's gateway reads its token file itself: on that label, or not at all.
+        ref = getattr(getattr(secret_bundles.get(key), "gateway", None), "token_ref", None)
+        if manifest.name in held_on and ref is not None and ref.account_label != choices.get(manifest.name):
+            servers.pop(key, None)
+            secret_bundles.pop(key, None)
+            exclusion_reasons[manifest.name] = held_on[manifest.name]
     _note_left_out(session_id, agent_name, exclusion_reasons)
     if not servers:
         return None, flat_env, exclusion_reasons, {}, cred_result.bash_env_keys
@@ -331,13 +378,33 @@ def build_session_mcp_config(
     return config_path, flat_env, exclusion_reasons, secret_bundles, cred_result.bash_env_keys
 
 
+#: The last builds' left-out tools by session id, for the caller that opened
+#: the session (the tool listing reads why it got no tool): bounded, each
+#: read once.
+_LEFT_OUT_KEPT = 64
+_left_out: dict[str, dict[str, str]] = {}
+_left_out_lock = threading.Lock()
+
+
 def _note_left_out(session_id: str, agent_name: str, reasons: dict[str, str]) -> None:
     """One line per build for the tools a session did not get, each with its
     reason: the sentences the prompt's excluded-tools section shows, which
-    name no value and no path."""
+    name no value and no path. The reasons are kept for ``left_out``."""
     if reasons:
         logger.info("MCP build session=%s agent=%s: %d tool(s) left out: %s", (session_id or "-")[:8],
                     agent_name, len(reasons), "; ".join(f"{n}: {r}" for n, r in sorted(reasons.items())))
+        if session_id:
+            with _left_out_lock:
+                _left_out[session_id] = dict(reasons)
+                while len(_left_out) > _LEFT_OUT_KEPT:
+                    _left_out.pop(next(iter(_left_out)))
+
+
+def left_out(session_id: str) -> dict[str, str]:
+    """The tools the build of ``session_id`` left out, by name, with the
+    reason it logged; empty when it left none out or the answer was read."""
+    with _left_out_lock:
+        return _left_out.pop(session_id, {})
 
 
 def _force_include(assigned: list[McpManifest], extra_mcps: list[str] | None,
@@ -515,8 +582,8 @@ class _SessionMcpBuild:
         return self.creds
 
     def add(self, manifest: McpManifest) -> None:
-        """One assigned MCP: its entry and secret bundle, or the reason it
-        is left out."""
+        """One MCP the session keeps (``_excluded`` said so): its entry and
+        secret bundle, or the reason it is left out after all."""
         from core.credentials.mcp_broker import SecretBundle
         (agent_name, task_mode, task_scope, mcp_config_format, chat_id, task_owner,
          task_username, call_ask_back, exclusion_reasons, cred_result, servers, secret_bundles) = (
@@ -525,8 +592,6 @@ class _SessionMcpBuild:
             self.call_ask_back, self.exclusion_reasons, self.cred_result, self.servers,
             self.secret_bundles)
         mcp_name = manifest.name
-        if self._excluded(manifest, mcp_name):
-            return
         # Build server config (session ctx populated for ${session.*} token
         # resolution in manifest agent_env declarations)
         session_ctx = {
@@ -565,10 +630,6 @@ class _SessionMcpBuild:
                 _val = (server_entry.get("env") or {}).pop(_env_key, "")
                 if _val:
                     bundle_env[_env_key] = _val
-        # Per-session JWT for Docker/HTTP MCPs that call back to the proxy hooks
-        # (manifest ``server.proxy_callbacks``; today only file-tools). See
-        # _inject_session_jwt_sentinel.
-        server_entry = _inject_session_jwt_sentinel(server_entry, manifest)
         if self._instance_delivery(manifest, mcp_name, server_entry, bundle_env):
             return
         # Use server_name (backward-compatible key) for the mcpServers dict
@@ -627,6 +688,8 @@ class _SessionMcpBuild:
         # by reference on the bundle, fetched per command through the broker;
         # the token itself only where the exit cannot carry it.
         cli_cred = cred_result.cli_credentials.get(mcp_name)
+        if cli_cred is not None and cred_result.git_owner.get(cli_cred.host.lower()) != mcp_name:
+            cli_cred = None             # another tool of the session gives git this host
         if cli_cred is not None and cli_per_command(self.placement):
             cli_cred = dataclasses.replace(cli_cred, per_command=True)
         # An HTTP MCP has no process: its account token rides the gateway.
@@ -918,7 +981,7 @@ class _SessionMcpBuild:
                 else:
                     # Instance field_values are secret → broker bundle only,
                     # never the config file.
-                    bundle_env.update(chosen["field_values"])
+                    bundle_env.update(declared_values(manifest, [chosen["field_values"]])[0])
         return False
 
 
@@ -959,9 +1022,12 @@ def _finish_session_servers(servers: dict[str, dict], secret_bundles: dict, cred
     # The shell's command-line token never reaches an MCP: Claude starts a
     # stdio MCP with its own env and the entry's on top, so every stdio entry
     # names the key empty (a wrapped one also strips it, above).
+    own = ";".join(own_origins())
     for entry in servers.values():
         if isinstance(entry, dict) and "command" in entry:
             entry.setdefault("env", {})[CLI_TOKEN_ENV] = ""
+            if own:
+                entry["env"][OWN_ORIGINS_ENV] = own
     _settle_stand_ins(servers, secret_bundles)
 
 
@@ -1260,6 +1326,49 @@ def call_limit_s(name: str, entry: dict, engine_default_s: int) -> int:
     if not declared and not start:
         return 0
     return (declared or engine_default_s) + start
+
+
+#: What every engine waits at least for a call of a tool that declares no
+#: limit (Codex's own default, the shortest of the engines').
+_LEAST_ENGINE_WAIT_S = 60
+
+
+def tool_wait_s(name: str) -> int:
+    """How long a call of this MCP's tool is waited for, the start aside:
+    its declared limit, since every engine waits at least that
+    (``call_limit_s`` adds the start), else the shortest engine's own. A
+    tool's own job hands its work on before it (``services/tool_jobs``)."""
+    from services.mcp.mcp_manifest_store import get_manifest_by_config_key
+    manifest = get_manifest_by_config_key(name)
+    declared = int(manifest.server.tool_timeout_sec or 0) if manifest is not None else 0
+    return declared or _LEAST_ENGINE_WAIT_S
+
+
+#: How long Claude Code waits on a tool call before it answers the call itself
+#: with a plain text and no failure flag, and goes on (its auto-background).
+_CLAUDE_AUTO_BACKGROUND_S = 120
+#: The variable Claude Code reads for that wait, in milliseconds.
+CLAUDE_AUTO_BACKGROUND_ENV = "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"
+
+
+def claude_terminal_wait_env(servers: dict) -> dict[str, str]:
+    """The wait a Claude Code terminal gives a tool call before it answers
+    the call itself, for a terminal whose tool config's ``servers`` (read
+    once per start, ``cli.layer.terminal_tool_servers``) name a priced tool
+    or a Docker tool whose calls may go on as a job (``server.jobs``):
+    the longest wait of its priced tools (``tool_wait_s``), never under the
+    CLI's own, plus a minute, so a paid call ends with its tool's own answer,
+    which the count reads. Empty when they name none: the CLI keeps its
+    own."""
+    from services.mcp import mcp_manifest_store
+    # A Docker tool whose call may go on as a job counts too: its door hands
+    # the call on before the terminal would answer it itself.
+    priced = {m.server_name or m.name for m in mcp_manifest_store.get_all_manifests().values()
+              if (m.costs is not None and m.costs.rules) or m.server.jobs}
+    waits = [tool_wait_s(key) for key in servers if key in priced]
+    if not waits:
+        return {}
+    return {CLAUDE_AUTO_BACKGROUND_ENV: str((max(*waits, _CLAUDE_AUTO_BACKGROUND_S) + 60) * 1000)}
 
 
 def claude_entry(name: str, entry: dict) -> dict:

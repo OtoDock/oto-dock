@@ -603,6 +603,91 @@ async def test_an_accept_failure_heals_the_exit_on_its_port(roots, caplog):
     assert seen == ["an accept failure"]
 
 
+@pytest.mark.asyncio
+async def test_a_start_finds_a_listener_that_stopped_answering_and_brings_it_back(roots):
+    """A start that names the exit asks the listener to take a connection
+    before anything runs: one that does not is bound again on its port, and
+    the platform hears of the new state at once."""
+    told: list[str] = []
+
+    async def on_ready():
+        told.append("heartbeat")
+    port = await cx.start_listener(gw.GatewayTable(), compute=False, on_ready=on_ready)
+    assert await cx.answering() and told == []
+    await cx._state.relay._close_server()          # nothing takes a connection on the port now
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", port)
+    await cx.refuse_if_silent({"exit": _block(exit_relay.new_placeholder())})
+    assert cx.state()["exit_ok"] is True and cx._state.relay.port == port and told == ["heartbeat"]
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_start_is_refused_while_the_exit_cannot_be_brought_back(roots, monkeypatch):
+    port = await cx.start_listener(gw.GatewayTable(), compute=False)
+    await cx._state.relay._close_server()
+
+    async def no_rebind():
+        return False
+    monkeypatch.setattr(cx._state.relay, "rebind", no_rebind)
+    with pytest.raises(cx.ExitSilent) as refused:
+        await cx.refuse_if_silent({"exit": _block(exit_relay.new_placeholder())})
+    assert refused.value.reason == "exit_silent"
+    assert cx.state() == {"exit_port": port, "exit_ok": False, "exit_why": "bind", "exit_upstream": False}
+    # A start that names no exit goes on; with no listener at all, too.
+    await cx.refuse_if_silent({})
+    monkeypatch.setattr(cx._state, "relay", None)
+    await cx.refuse_if_silent({})
+    with pytest.raises(cx.ExitSilent):
+        await cx.refuse_if_silent({"exit": _block(exit_relay.new_placeholder())})
+
+
+@pytest.mark.asyncio
+async def test_a_start_waits_for_the_heal_already_running_and_none_starts_twice(roots, monkeypatch):
+    """The loop's handler started a heal: a start that finds the listener
+    gone waits for that one heal, and no second heal runs."""
+    port = await cx.start_listener(gw.GatewayTable(), compute=False)
+    healed: list[str] = []
+    heal = cx._heal
+
+    async def counted():
+        healed.append("heal")
+        await asyncio.sleep(0.2)
+        await heal()
+    monkeypatch.setattr(cx, "_heal", counted)
+    await cx._state.relay._close_server()
+    cx.heal_soon("an accept failure")
+    await cx.refuse_if_silent({"exit": _block(exit_relay.new_placeholder())})
+    assert healed == ["heal"] and cx.state()["exit_ok"] is True and cx._state.relay.port == port
+
+
+@pytest.mark.asyncio
+async def test_a_heal_that_binds_but_takes_no_connection_refuses_the_start(roots, monkeypatch):
+    """The heal says the port is bound again, yet the listener still takes
+    no connection: the start asks again after the heal and is refused."""
+    await cx.start_listener(gw.GatewayTable(), compute=False)
+    await cx._state.relay._close_server()
+
+    async def bound_but_deaf():
+        return True
+    monkeypatch.setattr(cx._state.relay, "rebind", bound_but_deaf)
+    with pytest.raises(cx.ExitSilent):
+        await cx.refuse_if_silent({"exit": _block(exit_relay.new_placeholder())})
+    assert cx.state()["exit_ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_names_no_exit_brings_a_listener_known_down_back(roots):
+    port = await cx.start_listener(gw.GatewayTable(), compute=False)
+    await cx._state.relay._close_server()
+    cx._state.ok = False
+    await cx.refuse_if_silent({})
+    assert cx.state()["exit_ok"] is True and cx._state.relay.port == port
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.close()
+
+
 # --- the three OS rows ----------------------------------------------------------------
 
 

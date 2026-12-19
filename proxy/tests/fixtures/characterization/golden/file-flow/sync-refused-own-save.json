@@ -3,12 +3,12 @@
  "notifications": [
   {
    "agent_slug": "flow-agent",
-   "body": "Your version of “refused-own-save.txt” was replaced by a newer version. It is in the Recover bin.",
+   "body": "The version of “refused-own-save.txt” in OtoDock differed from the one on a computer, so it is kept in the Recover bin.",
    "scope": "user",
    "severity": "info",
    "source": "file_conflict",
    "target": "user-admin",
-   "title": "Recover your file"
+   "title": "Recover a file"
   }
  ],
  "platform": {

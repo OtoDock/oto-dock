@@ -383,7 +383,7 @@ def _homes_thread(monkeypatch) -> list[str]:
     from core.sandbox import session_config_dir
     names: list[str] = []
 
-    def recording(session_id):
+    def recording(session_id, _record=None):
         names.append(threading.current_thread().name)
         return False
 
@@ -547,7 +547,7 @@ def test_an_away_machines_session_leaves_the_file_before_its_person_is_told(inde
         monkeypatch.setattr(sc, "get_connection_manager", lambda: cm)
         live = closer.Live(sid, "demo", closer.POOL, "", "", "")
 
-        async def to_close(session_ids, agent_name):
+        async def to_close(session_ids, agent_name, *, held=None):
             return {sid: (live, {"id": "chat-away"})}
 
         async def close_sessions(victims, why, *, reason, revoked, after):

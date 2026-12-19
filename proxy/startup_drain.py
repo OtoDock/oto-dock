@@ -29,11 +29,6 @@ PLATFORM_STOPPING_FRAME = "platform_stopping"
 # this long and no more, and the merge at its return settles what it missed.
 PUSH_WAIT_S = 5.0
 
-#: The line a terminal's pane shows when the platform is about to stop.
-TERMINAL_LINE = ("\r\n\x1b[33mOtoDock is updating. This terminal closes when the update "
-                 "starts. Open the chat again in a moment.\x1b[0m\r\n")
-
-
 def _pumps(*, task: bool, parked: bool) -> int:
     from core.events.stream_pump import _active_pumps
     from core.session.session_state import has_pending_prompt
@@ -47,9 +42,8 @@ def _pumps(*, task: bool, parked: bool) -> int:
 def _waits_for_its_machine(session_id: str) -> bool:
     """A turn held for a machine that is away is not work a stop waits
     for: the machine's return continues it, the stop cuts nothing of it."""
-    from core.session.session_manager import _get_remote_layer
-    remote = _get_remote_layer()
-    return bool(remote is not None and remote.is_session_grace_held(session_id))
+    from core.session.session_manager import reconnecting
+    return reconnecting(session_id)
 
 
 def _turns() -> int:
@@ -74,7 +68,7 @@ def _terminal_turns(*, parked: bool) -> int:
     return sum(1 for s in interactive_session._sessions.values()
                if s.alive and s.turn_open
                and (s.question_parked or has_pending_prompt(s.session_id)) == parked
-               and not (getattr(s, "is_remote", False) and remote_pty.is_machine_away(s.target)))
+               and not remote_pty.is_machine_away(s.target))
 
 
 def _terminals() -> int:
@@ -117,10 +111,11 @@ def _background() -> int:
     from core.events.stream_pump import _active_pumps
     from core.session import background_leash
     from core.session.session_state import _subagent_registries
+    from services.tool_jobs import jobs as tool_jobs
     busy = {p.session_id for p in _active_pumps.values() if not p.is_done}
     return sum(background_leash.background_pending_count(sid)
                for sid in set(_bg_command_registries) | set(_subagent_registries)
-               if sid not in busy)
+               if sid not in busy) + tool_jobs.running_count()
 
 
 def _queued() -> int:
@@ -255,15 +250,7 @@ async def _settle_pushes() -> None:
 
 
 async def _on_held() -> None:
-    from core.session import interactive_session
     await _tell_machines(drain.away_s())
-    for session in list(interactive_session._sessions.values()):
-        if session.alive and not session.is_remote:
-            try:
-                session._fanout_output(TERMINAL_LINE.encode())
-            except Exception:  # noqa: BLE001  # one terminal's dead viewer must not stop the others
-                logger.debug("terminal %s not told of the stop", session.session_id[:8],
-                             exc_info=True)
 
 
 async def _on_resume() -> None:
@@ -295,6 +282,8 @@ async def _send_what_was_held() -> None:
     await run_recovery.start_pending_runs()
     await scheduler.fire_held()
     await scheduler.redeliver_pending_wakes()
+    from services.apps import app_handlers
+    await app_handlers.drain_due()
 
 
 def register() -> None:

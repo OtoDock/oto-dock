@@ -303,7 +303,7 @@ async def oauth_exchange(
 
     match, sub, conflict = await asyncio.to_thread(_match_or_create)
     if conflict:
-        raise HTTPException(409, f"That account ({conflict}) is already connected.")
+        raise HTTPException(409, f"The account {conflict} is already connected.")
     created = match is None
     previous_status = match.get("status") if match else None
     if match:
@@ -378,8 +378,8 @@ def _resolve_identity(
         )
         raise HTTPException(
             400,
-            "Could not reach Claude to confirm which account this is. Try again "
-            "in a moment; if it keeps failing, the install cannot reach "
+            "Claude did not answer, so this account could not be confirmed. Try "
+            "again in a moment. If it keeps failing, this install cannot reach "
             "api.anthropic.com.",
         )
     logger.warning(

@@ -1,0 +1,158 @@
+{
+ "agents of": {
+  "user-nobody": [],
+  "user-viewer": [
+   "agent-char",
+   "agent-else"
+  ],
+  "user-viewer2": [
+   "agent-char"
+  ]
+ },
+ "drops": [
+  {
+   "agents": [
+    "agent-else"
+   ],
+   "dropped": 1,
+   "person": "user-viewer",
+   "stored": {
+    "c-local": "[{\"prompt\": \"l1\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"l2\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"l3\", \"person\": \"\", \"role\": \"\", \"by\": \"user-viewer\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-machine": "",
+    "c-none": "",
+    "c-notes": "[{\"prompt\": \"n1\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"kind\": \"note\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-theirs": "[{\"prompt\": \"t1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"user-viewer2\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-unpinned": "[{\"prompt\": \"u1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+   }
+  },
+  {
+   "agents": null,
+   "dropped": 3,
+   "person": "user-viewer",
+   "stored": {
+    "c-local": "[{\"prompt\": \"l2\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-machine": "",
+    "c-none": "",
+    "c-notes": "",
+    "c-theirs": "[{\"prompt\": \"t1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"user-viewer2\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-unpinned": "[{\"prompt\": \"u1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+   }
+  },
+  {
+   "agents": null,
+   "dropped": 0,
+   "person": "user-viewer",
+   "stored": {
+    "c-local": "[{\"prompt\": \"l2\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-machine": "",
+    "c-none": "",
+    "c-notes": "",
+    "c-theirs": "[{\"prompt\": \"t1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"user-viewer2\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-unpinned": "[{\"prompt\": \"u1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+   }
+  },
+  {
+   "agents": [],
+   "dropped": 0,
+   "person": "user-viewer2",
+   "stored": {
+    "c-local": "[{\"prompt\": \"l2\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-machine": "",
+    "c-none": "",
+    "c-notes": "",
+    "c-theirs": "[{\"prompt\": \"t1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"user-viewer2\", \"since\": \"2026-01-02T00:00:00+00:00\"}]",
+    "c-unpinned": "[{\"prompt\": \"u1\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+   }
+  },
+  {
+   "agents": [
+    "agent-char"
+   ],
+   "dropped": 3,
+   "person": "user-viewer2",
+   "stored": {
+    "c-local": "",
+    "c-machine": "",
+    "c-none": "",
+    "c-notes": "",
+    "c-theirs": "",
+    "c-unpinned": ""
+   }
+  }
+ ],
+ "listed": {
+  "a machine with none": [],
+  "every machine": [
+   {
+    "agent": "agent-char",
+    "execution_target": "local",
+    "id": "c-local",
+    "session_id": "sid-local",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-else",
+    "execution_target": "machine-1",
+    "id": "c-machine",
+    "session_id": "sid-machine",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "execution_target": "machine-2",
+    "id": "c-theirs",
+    "session_id": "sid-theirs",
+    "user_sub": "user-viewer2"
+   },
+   {
+    "agent": "agent-char",
+    "execution_target": "",
+    "id": "c-unpinned",
+    "session_id": "sid-unpinned",
+    "user_sub": "agent::agent-char"
+   }
+  ],
+  "machine-1": [
+   {
+    "agent": "agent-else",
+    "execution_target": "machine-1",
+    "id": "c-machine",
+    "session_id": "sid-machine",
+    "user_sub": "user-viewer"
+   }
+  ],
+  "machine-1 with an unpinned session": [
+   {
+    "agent": "agent-else",
+    "execution_target": "machine-1",
+    "id": "c-machine",
+    "session_id": "sid-machine",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "execution_target": "",
+    "id": "c-unpinned",
+    "session_id": "sid-unpinned",
+    "user_sub": "agent::agent-char"
+   }
+  ],
+  "machine-2 by a session elsewhere": [
+   {
+    "agent": "agent-char",
+    "execution_target": "local",
+    "id": "c-local",
+    "session_id": "sid-local",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "execution_target": "machine-2",
+    "id": "c-theirs",
+    "session_id": "sid-theirs",
+    "user_sub": "user-viewer2"
+   }
+  ]
+ },
+ "listed after": []
+}

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Boot the three release images and prove each one answers, before any
+# Boot the four release images and prove each one answers, before any
 # version tag points at them (.github/workflows/release-images.yml runs it on
 # the digest-addressed images of each architecture; a maintainer runs it on a
 # local build the same way).
 #
-#   scripts/image-boot-check.sh PROXY_IMAGE FILE_TOOLS_IMAGE PHONE_IMAGE
+#   scripts/image-boot-check.sh PROXY_IMAGE FILE_TOOLS_IMAGE PHONE_IMAGE RENDER_IMAGE
 #
 # In order, on one throwaway network: a Postgres at VERSIONS.md's
 # POSTGRES_IMAGE; the proxy as the compose file runs it, with no security
@@ -19,7 +19,10 @@
 # and whose own start check (compute_start.py --check) must answer ok;
 # the phone service pointed at that proxy, until its own /health
 # answers (it serves only once the proxy pushed its configuration); the file
-# tools, until /health answers with the headless browser present. Each image's
+# tools, until /health answers; the render browser, which must refuse to start without its firewall's capability, and
+# started as the compose file starts it must answer /health with its browser
+# and its wall, run as its own user with no capability left, and reach nothing
+# but the proxy. Each image's
 # org.opencontainers.image.version label must equal VERSIONS.md's
 # OTODOCK_VERSION (an rc image carries the release's version).
 #
@@ -34,8 +37,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[ $# -eq 3 ] || { echo "usage: $0 PROXY_IMAGE FILE_TOOLS_IMAGE PHONE_IMAGE" >&2; exit 2; }
-PROXY_IMAGE="$1" FILE_TOOLS_IMAGE="$2" PHONE_IMAGE="$3"
+[ $# -eq 4 ] || { echo "usage: $0 PROXY_IMAGE FILE_TOOLS_IMAGE PHONE_IMAGE RENDER_IMAGE" >&2; exit 2; }
+PROXY_IMAGE="$1" FILE_TOOLS_IMAGE="$2" PHONE_IMAGE="$3" RENDER_IMAGE="$4"
 PROXY_WAIT_S="${OTODOCK_BOOT_WAIT_S:-900}"
 SERVICE_WAIT_S="${OTODOCK_BOOT_SERVICE_WAIT_S:-180}"
 POSTGRES_IMAGE="$(bash "$ROOT/scripts/versions.sh" POSTGRES_IMAGE)"
@@ -59,6 +62,7 @@ PROXY="otodock-boot-proxy-$SUFFIX"
 COMPUTE="otodock-boot-compute-$SUFFIX"
 PHONE="otodock-boot-phone-$SUFFIX"
 FILE_TOOLS="otodock-boot-file-tools-$SUFFIX"
+RENDER="otodock-boot-render-$SUFFIX"
 PG_PASSWORD="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 API_KEY="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
 STARTED=()
@@ -138,7 +142,7 @@ check_label() { # check_label <image>
     [ "$got" = "$VERSION" ] || fail "$1 is labelled version '$got', VERSIONS.md says $VERSION"
 }
 
-for image in "$PROXY_IMAGE" "$FILE_TOOLS_IMAGE" "$PHONE_IMAGE"; do check_label "$image"; done
+for image in "$PROXY_IMAGE" "$FILE_TOOLS_IMAGE" "$PHONE_IMAGE" "$RENDER_IMAGE"; do check_label "$image"; done
 say "the three images carry version $VERSION"
 
 # The agent sandbox needs unprivileged user namespaces. A kernel that
@@ -261,6 +265,45 @@ wait_for "$SERVICE_WAIT_S" "the phone service" "$PHONE" http://127.0.0.1:9093/he
 
 STARTED+=("$FILE_TOOLS")
 docker run -d --name "$FILE_TOOLS" --network "$NET" "$FILE_TOOLS_IMAGE" >/dev/null
-wait_for "$SERVICE_WAIT_S" "the file tools" "$FILE_TOOLS" http://127.0.0.1:8932/health status=ok render=true
+wait_for "$SERVICE_WAIT_S" "the file tools" "$FILE_TOOLS" http://127.0.0.1:8932/health status=ok
 
-say "all three images boot and answer"
+# The render browser as the compose file's render-browser service runs it,
+# the proxy's name in its hosts file (its firewall drops every resolver, as
+# the compose file's extra_hosts gives it the proxy's fixed address).
+# Without NET_ADMIN its firewall cannot be written, and the entrypoint must
+# end with 1 before anything serves; a timeout (124) would mean it served.
+PROXY_IP="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$PROXY")"
+[ -n "$PROXY_IP" ] || fail "the proxy has no address on $NET"
+RENDER_OPTS=(--read-only --tmpfs "/tmp:size=256m,mode=1777" --cap-drop ALL
+    --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SETPCAP --cap-add SETUID --cap-add SETGID
+    --security-opt no-new-privileges:true --pids-limit 256 --add-host "$PROXY:$PROXY_IP"
+    -e "PROXY_URL=http://$PROXY:8400")
+rc=0
+timeout 60 docker run --rm --network "$NET" --read-only --tmpfs "/tmp:size=256m,mode=1777" --cap-drop ALL \
+    --cap-add SETPCAP --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges:true \
+    -e "PROXY_URL=http://$PROXY:8400" "$RENDER_IMAGE" >/dev/null 2>&1 || rc=$?
+[ "$rc" = 1 ] || fail "the render browser without NET_ADMIN ended with $rc, not 1: its firewall must fail its start"
+say "the render browser refuses to start when its firewall cannot be written"
+STARTED+=("$RENDER")
+docker run -d --name "$RENDER" --network "$NET" "${RENDER_OPTS[@]}" "$RENDER_IMAGE" >/dev/null
+wait_for "$SERVICE_WAIT_S" "the render browser" "$RENDER" http://127.0.0.1:8941/health status=ok render=true wall=true
+# Its server (pid 1 after the entrypoint's execs) runs as render (1000), with
+# no capability, none of the firewall's in its bounding set, and no new
+# privileges; it sees no agent's files, its root is read only, and nothing
+# but the proxy answers from inside.
+docker exec "$RENDER" python3 -c '
+import sys
+s = dict(line.split(":\t", 1) for line in open("/proc/1/status").read().splitlines() if ":\t" in line)
+bounding = int(s["CapBnd"], 16)
+ok = (s["Uid"].split()[0] == "1000" and int(s["CapEff"], 16) == 0 and s["NoNewPrivs"].strip() == "1"
+      and not bounding & (1 << 12) and not bounding & (1 << 13))
+sys.exit(0 if ok else 1)
+' || fail "the render browser's server does not run as render with no capability"
+docker exec "$RENDER" sh -c '[ ! -e /agents ] && ! touch /app/.written 2>/dev/null' \
+    || fail "the render browser sees /agents or can write its own root"
+if docker exec "$RENDER" python3 -c 'import socket; socket.create_connection(("1.1.1.1", 443), 5)' >/dev/null 2>&1; then
+    fail "the render browser reaches 1.1.1.1:443: its firewall lets out more than the proxy"
+fi
+say "the render browser runs as its own user behind its firewall"
+
+say "all four images boot and answer"

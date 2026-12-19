@@ -15,7 +15,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 import convert_route
-import render
+import internal_auth
 import render_engine
 
 
@@ -34,7 +34,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     state = {"live": {"good"}, "calls": [], "verified": [], "fail": None}
 
-    async def _verify(bearer, path="/v1/internal/render/verify"):
+    async def _verify(bearer, path):
         state["verified"].append((bearer, path))
         return bearer in state["live"]
 
@@ -48,7 +48,7 @@ def rig(monkeypatch, tmp_path):
         _write(out, b"%PDF converted " + body)
         return out
 
-    monkeypatch.setattr(render, "_verify", _verify)
+    monkeypatch.setattr(internal_auth, "verify", _verify)
     monkeypatch.setattr(render_engine, "convert", _convert)
     app = Starlette(routes=[Route("/convert", convert_route.handle_convert, methods=["POST"])])
     state["client"] = TestClient(app)
@@ -124,7 +124,14 @@ def test_an_engine_failure_is_a_reason_and_leaves_nothing(rig):
     assert _leftovers(rig) == []
 
 
-def test_the_server_mounts_the_route():
+def test_the_server_mounts_the_route_and_no_browser():
+    """The conversion is mounted; the app checks' browser is the render
+    browser's now (``render-browser/``): no ``/render`` here, and the health
+    names no browser."""
+    import asyncio
+
     import server
     paths = {getattr(r, "path", "") for r in server.starlette_app.routes}
-    assert "/convert" in paths
+    assert "/convert" in paths and "/render" not in paths
+    body = asyncio.run(server.handle_health(None)).body
+    assert b'"render"' not in body and b'"render_engine"' in body

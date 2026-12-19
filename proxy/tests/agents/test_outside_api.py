@@ -11,7 +11,13 @@ from fastapi.testclient import TestClient
 
 import config
 from services.mcp import mcp_manifest_store, mcp_permissions
-from services.mcp.mcp_manifest_types import CredentialConfig, McpManifest, ServerConfig
+from services.mcp.mcp_manifest_types import (
+    CredentialConfig,
+    McpManifest,
+    PermissionRule,
+    PermissionsBlock,
+    ServerConfig,
+)
 from storage import database as task_store
 from storage.agents import agent_store, outside_store
 
@@ -221,6 +227,20 @@ def test_the_wrapup_switch_is_on_until_turned_off(client):
     assert _put(client, {"wrapup_enabled": True}).json()["wrapup_enabled"] is True
 
 
+def test_a_retired_wrapup_model_is_stored_as_it_runs_today(client):
+    # A model the start replaced, named after it (an agent's card from its
+    # memory): stored as its successor; an unknown id is still refused.
+    agent_store.update_agent(AGENT, execution_path="codex-cli")
+    r = _put(client, {"wrapup_model": "gpt-6.2-astra"})
+    assert r.status_code == 200, r.text
+    assert outside_store.get_wrapup(AGENT)["wrapup_model"] == "gpt-6.3-astra"
+    r = _put(client, {"wrapup_model": "gpt-6.9-astra"})
+    assert r.status_code == 400 and "gpt-6.9-astra" in r.json()["detail"]
+    assert outside_store.get_wrapup(AGENT)["wrapup_model"] == "gpt-6.3-astra"
+    assert _put(client, {"wrapup_model": ""}).status_code == 200
+    assert outside_store.get_wrapup(AGENT)["wrapup_model"] == ""
+
+
 def test_only_a_tool_the_request_names_starts_its_listing(client, monkeypatch):
     """crm's functions are known; file-tools's are not: the pick on the
     latter schedules the listing, the former needs none, and a change of
@@ -249,9 +269,11 @@ def test_a_pick_no_session_reads_never_swallows_a_new_one_under_it(client):
         "faq", "shared/lib-b/docs"]
 
 
-def _folder_app(slug, *, username="", kind="folder", methods=None, files=None, agent=AGENT):
+def _folder_app(slug, *, username="", kind="folder", methods=None, files=None, agent=AGENT, listed=True):
     import json
     blocks = {}
+    if listed and kind == "folder":
+        blocks["external"] = json.dumps({"reach": {}})
     if methods is not None:
         blocks["exports"] = json.dumps({"methods": {
             m: ({"description": m, "min_role": f} if f else {"description": m}) for m, f in methods.items()}})
@@ -259,6 +281,17 @@ def _folder_app(slug, *, username="", kind="folder", methods=None, files=None, a
         blocks["files"] = json.dumps(files)
     row = task_store.upsert_app(agent, username, None, slug, title=slug.title(),
                                 rel_path=f"workspace/apps/{slug}", kind=kind, blocks=blocks or None)
+    if kind == "folder":
+        # The live release carries the same manifest: what outside people
+        # reach is read from the release that serves.
+        from services.apps import releases
+        src = config.AGENTS_DIR / agent / row["rel_path"]
+        manifest = {k: json.loads(v) for k, v in blocks.items()}
+        for rel, text in {"app.json": json.dumps(manifest), "client/index.html": "<p>x</p>"}.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        rel, sha, _n = releases.cut_folder_release(row, src)
+        row = task_store.set_app_release(row["id"], rel, sha)
     assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), ADMIN)
     return task_store.get_app(row["id"])
 
@@ -274,10 +307,11 @@ def test_apps_are_added_one_change_at_a_time_and_only_from_the_agents_own(client
     _folder_app("mine", username="manager", methods={"book": "external"})
     page_app = _folder_app("page", kind="file")
     foreign = _folder_app("foreign", agent="other", methods={"book": "external"})
-    reads = _folder_app("reads", methods={"book": "external"}, files={"read": ["workspace/reports"]})
+    reads = _folder_app("reads", methods={"book": "external"}, files={"read": ["workspace/reports"]}, listed=False)
     page = client.get(f"/v1/agents/{AGENT}/outside", headers=MANAGER_H()).json()
     assert page["apps"] == []
-    assert [a["slug"] for a in page["app_choices"]] == ["booking", "later", "reads"]
+    # An app that does not say what outside people reach is not offered.
+    assert [a["slug"] for a in page["app_choices"]] == ["booking", "later"]
     assert page["app_choices"][0]["methods"] == ["book"]
     r = client.put(f"/v1/agents/{AGENT}/outside", json={"add_apps": [booking["id"], later["id"]]},
                    headers=MANAGER_H())
@@ -286,7 +320,7 @@ def test_apps_are_added_one_change_at_a_time_and_only_from_the_agents_own(client
     assert apps["booking"]["problem"] == "" and apps["booking"]["changed"] is False
     assert apps["later"]["problem"] == "This app opens nothing to external identities yet."
     for app, words in ((foreign, "not an app of this agent"), (page_app, "no server"),
-                       (reads, "may not see: workspace/reports")):
+                       (reads, "does not say what external identities may use yet")):
         r = client.put(f"/v1/agents/{AGENT}/outside", json={"add_apps": [app["id"]]}, headers=MANAGER_H())
         assert r.status_code == 400 and words in r.json()["detail"], r.text
     # A change of something else keeps the apps.
@@ -303,3 +337,30 @@ def test_apps_are_added_one_change_at_a_time_and_only_from_the_agents_own(client
     assert r.status_code == 200, r.text
     assert outside_store.get_tool_picks(AGENT)["crm"]["access"] == "read_only"
     assert set(outside_store.get_app_picks(AGENT)) == {booking["id"], later["id"]}
+
+
+def test_the_pick_that_first_opens_an_app_reading_a_workspace_folder_tells_the_managers(client, monkeypatch):
+    told: list[dict] = []
+    monkeypatch.setattr("services.notifications.notification_manager.fire_from_thread",
+                        lambda **kw: told.append(kw))
+    studio = _folder_app("studio", methods={"book": "external"}, files={"read": ["workspace/films"]})
+    plain = _folder_app("plain", methods={"book": "external"})
+    r = client.put(f"/v1/agents/{AGENT}/outside", json={"add_apps": [studio["id"], plain["id"]]},
+                   headers=MANAGER_H())
+    assert r.status_code == 200, r.text
+    assert [(t["title"], t["audience"]) for t in told] == [
+        ("Studio is now open to people outside OtoDock", "manager")]
+    assert told[0]["body"] == "It can show them files from workspace/films. A manager approves each release."
+    # Picked already: a second add opens nothing new.
+    client.put(f"/v1/agents/{AGENT}/outside", json={"add_apps": [studio["id"]]}, headers=MANAGER_H())
+    assert len(told) == 1
+
+
+def test_the_page_marks_no_function_its_manifest_rule_holds(client):
+    """A function labelled as one that only reads, under a rule above
+    ``open``: Read only does not give it, and the page does not mark it."""
+    mcp_manifest_store._manifests["crm"].permissions = PermissionsBlock(
+        default_tier="standard", rules=[PermissionRule(tool="find_contact", tier="sensitive")])
+    tools = client.get(f"/v1/agents/{AGENT}/outside", headers=MANAGER_H()).json()["tools"]
+    marks = {f["name"]: f["reads_only"] for f in tools[0]["known_functions"]}
+    assert marks["find_contact"] is False

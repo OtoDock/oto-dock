@@ -28,6 +28,9 @@ operation's keys and examples.
   header (`header0.first` and `header0.even` name its other kinds);
 - `#1A2B3C4D` is a paragraph's id, which follows it wherever it moves.
 
+A save in the preview keeps no paragraph id. After the person saves there,
+read the document again and use the addresses that read shows.
+
 A long document reads in windows: `start_at` and `end_at` take an address,
 and `outline_only: true` gives the overview (pages, counts, the outline with
 addresses, headers and footers).

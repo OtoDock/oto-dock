@@ -29,13 +29,18 @@ site reads the fact it means (the process's place, the sandbox, the path
 translation, a synced copy, the memory gates, the device tools), never
 ``is_remote`` for another of them. ``storage.remote_store.placement_of`` builds it once
 per session build from the machine row; ``SecurityContext.placement``
-carries it (persisted through ``core.session.session_state``'s codec under
+carries it (persisted through ``core.session.state.security_codec`` under
 the index's own ``target_*`` keys); ``PathPolicyContext.placement`` copies
 it for the resolver. An offline sentinel resolves to the local placement
 on purpose: every consumer of a sentinel refuses before a session starts
 (``session_manager.get_layer`` raises; the warmup, the headless heal and
 the task runner return the tailored offline error before the registration),
 so the placement built for it is never registered, prompted or gated.
+``KIND_LOCAL`` is the platform's place before a compute machine takes it: the
+view a tool list, a preview and a manifest read take. No session is
+registered with it: the builders refuse a start with no compute machine first
+(``tests/core/test_builder_characterization.py``), and a terminal registers
+on a machine alone (``interactive_session._register_session``).
 
 Generic code asks the questions here or compares the constants; an
 identity comparison on a member is legal in this module only
@@ -311,6 +316,8 @@ class KindFacts:
 
 #: A compute machine is a machine the platform owns: its process is on the
 #: machine, as a satellite's, and everything else is the platform sandbox's.
+#: ``KIND_LOCAL``'s row is a view's facts (sandboxed, no device tools): no
+#: session runs with it.
 _FACTS: dict[str, KindFacts] = {
     KIND_LOCAL: KindFacts(on_machine=False, files_synced=False, sandboxed=True,
                           translates_paths=False, memory_admitted=True, device_tools=False),
@@ -448,13 +455,6 @@ class PlacementCapabilities:
             return host_os.DARWIN
         return host_os.LINUX
 
-    @property
-    def otodock_dir(self) -> str:
-        """The machine's per-user OtoDock root: the one a 0.5.130 satellite
-        reports, else the derivation (``_derived_otodock_dir``) an older
-        report leaves to the proxy."""
-        return self.reported_otodock_dir or self._derived_otodock_dir()
-
     def _derived_otodock_dir(self) -> str:
         """The root derived the way the satellite defines it (its home joined
         with the family's dirname: ``.oto-dock``, ``OtoDock`` on Windows);
@@ -572,22 +572,16 @@ def _exit_state(machine: dict) -> tuple[int, bool]:
     return port, bool(port and caps.get("exit_ok") is True)
 
 
-#: The engine folders a satellite that reports ``session_homes`` alone makes
-#: homes in (0.5.191 and older): Claude Code's.
-_HOMES_BEFORE_DIRS = frozenset({".claude"})
-
-
 def home_dirs(caps) -> frozenset[str]:
     """The engine folders a satellite's report says it makes session homes
-    in: its ``session_home_dirs``, else Claude Code's for a report of
-    ``session_homes`` alone, else none. A live connection's report and a
+    in (``session_home_dirs``), else none. A live connection's report and a
     machine row's are read the same way."""
     if not isinstance(caps, dict):
         return frozenset()
     dirs = caps.get("session_home_dirs")
     if isinstance(dirs, list):
         return frozenset(d for d in dirs if isinstance(d, str) and d)
-    return _HOMES_BEFORE_DIRS if caps.get("session_homes") is True else frozenset()
+    return frozenset()
 
 
 def _reported_home_dirs(machine: dict) -> frozenset[str]:

@@ -15,14 +15,13 @@ import * as THREE from 'three'
 import type { MapCluster } from './layout'
 import { STAGE_CAM_MAX } from './mapConstants'
 
-/** Resolution-aware framing factor (operator ask, 2026-08-25): every fit
- * frames by FOV fraction, which draws the scene at the same RELATIVE size
- * on any screen — a 32" desktop showed the same departments physically
- * huge while the 2D UI around them stayed CSS-px sized. Pull the camera
- * back by the viewport's size relative to a ~13" laptop reference (sqrt
- * of the area ratio keeps it gentle), clamped so phones and small laptops
- * are untouched and big screens zoom out to show MORE map instead of
- * bigger cards. */
+/** Resolution-aware framing factor: every fit frames by FOV fraction,
+ * which draws the scene at the same RELATIVE size on any screen — a 32"
+ * desktop would show the same departments physically huge while the 2D UI
+ * around them stayed CSS-px sized. Pull the camera back by the viewport's
+ * size relative to a ~13" laptop reference (sqrt of the area ratio keeps
+ * it gentle), clamped so phones and small laptops are untouched and big
+ * screens zoom out to show MORE map instead of bigger cards. */
 export const VIEW_REF_W = 1366
 export const VIEW_REF_H = 800
 export const VIEW_SCALE_MAX = 1.45

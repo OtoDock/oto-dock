@@ -1,4 +1,4 @@
-import { TIER_COUNT, tierDots, tierTitle } from '../../lib/tiers'
+import { TIER_COUNT, tierDots, tierTitle } from '../../lib/models/tiers'
 
 /**
  * The capability mark next to a model name: four dots, filled from the left,

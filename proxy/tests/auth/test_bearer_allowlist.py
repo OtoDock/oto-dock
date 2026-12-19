@@ -263,3 +263,249 @@ class TestNoPredefinedList:
         assert g1 > g0
         bearer_allowlist.delete_allowed(row)
         assert bearer_allowlist.generation() > g1
+
+
+# ---------------------------------------------------------------------------
+# A row names one address, or addresses inside one domain
+# ---------------------------------------------------------------------------
+
+# No wild letter: one address, kept whatever its letters.
+_ONE_ADDRESS = ["mcp.example.com", "MCP.Example.COM", "localhost", "printer", "10.0.0.5", "fe80::1", "::1"]
+# A wild letter, and what follows the last one ends in a domain of two
+# labels or a name of the local network.
+_INSIDE_ONE_DOMAIN = [
+    "*.example.com", "*.EXAMPLE.com", "api-*.example.com", "mcp?.example.com", "mcp[0-9].example.com",
+    "*-my.sharepoint.com", "a.*.example.com", "*.example.com.", "*.fal.run", "*.co.uk",
+    "*.0xcafe.example.com", "*.example.0xbeefs",
+    "*.lan", "*.local", "*.internal", "*.home.arpa", "*.home", "*.corp", "*.intranet", "*.localdomain", "*.test",
+]
+_BROADER = [
+    "*", "*.", "?", "*.com", "*com", "*example.com", "*.arpa", "*.localhost", "10.*", "192.168.1.*", "[::1]",
+    "*.example.*", "mcp.example.co?", "*.example[.]com", "*[.a]com.net", "*.lan*", "*..com",
+    # A star before the numbers of an address, or a colon after the star.
+    "*.0.0.1", "*.1.1", "*:10.0.0.1", "*.example.com:8443",
+    # A last label the URL standard reads as a number in another spelling.
+    "*.0.0.0x1", "*.example.0x10", "*.EXAMPLE.0X7F", "*.a.0x", "*.0.0.0x1.",
+]
+_HOSTS = [
+    "mcp.example.com", "api-1.example.com", "mcp1.example.com", "a.b.example.com", "x.example.com.",
+    "x-my.sharepoint.com", "queue.fal.run", "a.co.uk", "nas.lan", "printer.local", "svc.internal",
+    "box.home.arpa", "box.home", "srv.corp", "wiki.intranet", "pc.localdomain", "app.test", "evil.com",
+    "example.com", "evilexample.com", "x.example.net", "examplexcom", "x.example.org", "evilacom.net",
+    "10.0.0.5", "192.168.1.7", "10.evil.com", "::1", "fe80::1", "localhost", "printer", "nas.lan.evil.com",
+    "127.0.0.1", "192.168.1.1", "8.1.1.1", "::ffff:10.0.0.1", "1.0.0.0x1", "x.example.0x10", "x.a.0x",
+]
+
+
+class TestPatternBreadth:
+    """``pattern_refusal`` owns a row's breadth: every row it keeps answers
+    as ``fnmatch`` did, and a row it refuses applies to nothing."""
+
+    @pytest.mark.parametrize("pattern", _ONE_ADDRESS + _INSIDE_ONE_DOMAIN)
+    def test_a_kept_row_answers_as_fnmatch_did(self, pattern):
+        import fnmatch
+        assert bearer_allowlist.pattern_refusal(pattern) == ""
+        for host in _HOSTS:
+            assert bearer_allowlist._matches([pattern], host) == fnmatch.fnmatchcase(host.lower(), pattern.lower())
+
+    @pytest.mark.parametrize("pattern", _BROADER)
+    def test_a_row_broader_than_one_domain_is_refused_and_applies_to_nothing(self, pattern):
+        assert bearer_allowlist.pattern_refusal(pattern) == bearer_allowlist.PATTERN_REFUSED
+        assert not any(bearer_allowlist._matches([pattern], host) for host in _HOSTS)
+
+    def test_the_credential_exits_own_question_with_a_declared_pattern_stays_true(self):
+        p = _fresh_provider()
+        bearer_allowlist.add_allowed(p, "*.fal.run")
+        assert bearer_allowlist.is_host_allowed(p, "*.fal.run")
+        assert bearer_allowlist.is_host_allowed(p, "queue.fal.run")
+
+
+@pytest.fixture
+def admin_client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.mcp import bearer_allowlist as allowlist_api
+    from auth.providers import UserContext, get_current_user
+    admin = UserContext(sub="admin-sub", email="a@x", name="A", role="admin", agents=[], agent_roles={})
+
+    async def _stub():
+        return admin
+    app = FastAPI()
+    app.include_router(allowlist_api.router)
+    app.dependency_overrides[get_current_user] = _stub
+    return TestClient(app)
+
+
+# (pattern, the admin's add, a manifest's host, an exit host): the breadth
+# is one rule; a manifest and an exit keep their own narrower shapes.
+_THREE_DOORS = [
+    ("mcp.example.com", True, True, True),
+    ("*.example.com", True, True, True),
+    ("*.co.uk", True, True, True),
+    ("*.lan", True, True, True),
+    ("*.home.arpa", True, True, True),
+    ("*.test", True, True, True),
+    ("api-*.example.com", True, False, False),
+    ("*", False, False, False),
+    ("*.", False, False, False),
+    ("*.com", False, False, False),
+    ("*example.com", False, False, False),
+    ("10.*", False, False, False),
+    ("*.0.0.1", False, False, False),
+    ("*.1.1", False, False, False),
+    ("*:10.0.0.1", False, False, False),
+    ("*.example.com:8443", False, False, False),
+    ("*.example.0x10", False, False, False),
+]
+
+
+@pytest.mark.parametrize(("pattern", "admin_ok", "manifest_ok", "exit_ok"), _THREE_DOORS)
+def test_the_admins_add_a_manifests_host_and_an_exit_host_share_one_breadth(
+        admin_client, pattern, admin_ok, manifest_ok, exit_ok):
+    from services.community import manifest_hosts
+    from services.mcp import mcp_manifest_blocks
+    p = _fresh_provider()
+    resp = admin_client.post("/v1/admin/oauth-bearer-allowlist", json={"provider_id": p, "host_pattern": pattern})
+    if admin_ok:
+        assert resp.status_code == 200
+        assert [r["host_pattern"] for r in bearer_allowlist.list_allowed() if r["provider_id"] == p] == [pattern]
+    else:
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Enter one address, or a star and a dot before a domain, like *.example.com."
+        assert [r for r in bearer_allowlist.list_allowed() if r["provider_id"] == p] == []
+    assert manifest_hosts._never(pattern) is (not manifest_ok)
+    try:
+        mcp_manifest_blocks._check_exit_host(pattern, "exit[0].hosts[0]")
+        exit_taken = True
+    except ValueError:
+        exit_taken = False
+    assert exit_taken is exit_ok
+
+
+# ---------------------------------------------------------------------------
+# The one step: the rows broader than one domain go at the first start
+# ---------------------------------------------------------------------------
+
+def _all_pairs() -> set[tuple[str, str, str]]:
+    return {(r["provider_id"], r["host_pattern"], r["source"]) for r in bearer_allowlist.list_allowed()}
+
+
+def _ledger() -> set[tuple[str, str, str]]:
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT mcp_name, provider_id, host_pattern FROM oauth_bearer_allowlist_mcp_approved").fetchall()
+    return {(r["mcp_name"], r["provider_id"], r["host_pattern"]) for r in rows}
+
+
+def _start() -> None:
+    from storage.identity import schema as identity_schema
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        identity_schema.migrate_identity(conn)
+        conn.commit()
+
+
+def test_the_start_removes_each_broad_row_and_keeps_the_rest_then_finds_nothing():
+    for host in ("*", "*.com", "10.*", "[::1]", "*.0.0.1", "*:10.0.0.1", "*.lan", "api-*.acme.example",
+                 "mcp.slack.com", "localhost"):
+        bearer_allowlist.add_allowed("slack", host)
+    bearer_allowlist.add_allowed("linear", "*")
+    # An exit's hosts under a tool's name: live, and a turned-off tool's ledger.
+    bearer_allowlist.set_mcp_hosts("exit-tool", approved={
+        ("exit-tool", "api.vendor.example"): "catalog", ("exit-tool", "*.vendor.example"): "confirmed",
+        ("exit-tool", "*.org"): "confirmed"},
+        live={("exit-tool", "api.vendor.example"), ("exit-tool", "*.vendor.example"), ("exit-tool", "*.org")},
+        by="a")
+    bearer_allowlist.set_mcp_hosts("off-tool", approved={
+        ("off-tool", "*.off.example"): "confirmed", ("off-tool", "*"): "confirmed",
+        ("off-tool", "*.1.1"): "confirmed"}, live=set(), by="a")
+    _start()
+    kept = {("slack", "*.lan", "admin"), ("slack", "api-*.acme.example", "admin"),
+            ("slack", "mcp.slack.com", "admin"), ("slack", "localhost", "admin"),
+            ("exit-tool", "api.vendor.example", "exit-tool"), ("exit-tool", "*.vendor.example", "exit-tool")}
+    assert _all_pairs() == kept
+    assert _ledger() == {("exit-tool", "exit-tool", "api.vendor.example"),
+                         ("exit-tool", "exit-tool", "*.vendor.example"),
+                         ("off-tool", "off-tool", "*.off.example")}
+    before = bearer_allowlist.list_allowed()
+    _start()
+    assert bearer_allowlist.list_allowed() == before
+    assert len(_ledger()) == 3
+
+
+def test_the_start_removes_a_row_that_ends_in_a_number_of_another_spelling(caplog):
+    """A row an earlier version stored, whose last label the URL standard
+    reads as a number written in hexadecimal, goes at the first start, and
+    the log line names it. A last label that is a word stays."""
+    for host in ("*.0.0.0x1", "*.example.0x10", "*.0xcafe.example.com"):
+        bearer_allowlist.add_allowed("slack", host)
+    with caplog.at_level("INFO", logger="storage.identity.schema"):
+        _start()
+    assert _all_pairs() == {("slack", "*.0xcafe.example.com", "admin")}
+    lines = [r.getMessage() for r in caplog.records if "reaching past one domain removed" in r.getMessage()]
+    assert lines == ["Sign-in allowlist: 2 pattern(s) reaching past one domain removed: *.0.0.0x1, *.example.0x10"]
+
+
+class _RemovalFailsInTheDatabase:
+    """The caller's connection, with the step's removal from the list
+    failing in the database (a missing table), so the transaction is
+    aborted unless the step rolls back to its savepoint."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args, **kwargs):
+        if sql.startswith("DELETE FROM oauth_bearer_allowlist WHERE host_pattern"):
+            sql = sql.replace("oauth_bearer_allowlist ", "oauth_bearer_allowlist_absent ", 1)
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize("failure", ["the predicate raises", "the removal fails in the database"])
+def test_a_failed_removal_leaves_the_start_whole_and_the_next_start_removes(monkeypatch, failure):
+    """The step fails: what the start wrote before it is committed with the
+    rest, the broad row stays (it applies to nothing), and the next start
+    removes it."""
+    from storage.identity import schema as identity_schema
+    from storage.pg import get_conn
+    bearer_allowlist.add_allowed("slack", "*")
+    mark = f"step-probe-{uuid.uuid4().hex[:8]}"
+    if failure == "the predicate raises":
+        def refusal(pattern):
+            raise RuntimeError("the predicate failed")
+        monkeypatch.setattr(bearer_allowlist, "pattern_refusal", refusal)
+    with get_conn() as conn:
+        conn.execute("INSERT INTO platform_settings (key, value) VALUES (%s, '1')", (mark,))
+        identity_schema.migrate_identity(conn if failure == "the predicate raises" else _RemovalFailsInTheDatabase(conn))
+        conn.execute("SELECT 1")
+        conn.commit()
+    monkeypatch.undo()
+    with get_conn() as conn:
+        written = conn.execute("SELECT 1 FROM platform_settings WHERE key = %s", (mark,)).fetchone()
+        conn.execute("DELETE FROM platform_settings WHERE key = %s", (mark,))
+        conn.commit()
+    assert written
+    assert ("slack", "*", "admin") in _all_pairs()
+    _start()
+    assert ("slack", "*", "admin") not in _all_pairs()
+
+
+def test_may_send_applies_no_refused_pattern():
+    """A broad pattern an older version stored, on the list or in a tool's
+    approved ledger, lets no stored sign-in out; a row inside one domain
+    does."""
+    p = _fresh_provider()
+    for pattern in ("*", "*.com", "*.0.0.1"):
+        bearer_allowlist.add_allowed(p, pattern, "test")
+    bearer_allowlist.set_mcp_hosts(f"{p}-mcp", approved={(p, "*.example"): "confirmed"}, live=set(), by="a")
+    try:
+        for resource in ("https://mcp.example.com/mcp", "https://10.0.0.1/mcp", "https://box.example/mcp"):
+            assert not bearer_allowlist.may_send(p, resource), resource
+        bearer_allowlist.add_allowed(p, "*.example.com", "test")
+        assert bearer_allowlist.may_send(p, "https://mcp.example.com/mcp")
+    finally:
+        bearer_allowlist.forget_mcp(f"{p}-mcp")

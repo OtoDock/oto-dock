@@ -10,6 +10,16 @@ export const TEXT_EXTENSIONS = new Set([
   '.xml', '.html', '.css', '.csv',
 ])
 
+/**
+ * The text types a `<file>.example` copy is read as: the platform's own list
+ * (`proxy/api/agents/file_io.py`, `TEXT_EXTENSIONS`), which a proxy test holds
+ * this one equal to, so the Dock never opens a copy the files route refuses.
+ */
+export const EXAMPLE_COPY_TYPES = new Set([
+  '.md', '.json', '.txt', '.py', '.yaml', '.yml', '.sh',
+  '.conf', '.cfg', '.ini', '.toml', '.env', '.log',
+])
+
 export const IMAGE_EXTENSIONS = new Set([
   '.jpg', '.jpeg', '.png', '.gif', '.svg', '.webp', '.bmp', '.tiff', '.tif',
 ])
@@ -22,11 +32,14 @@ export const AUDIO_EXTENSIONS = new Set([
   '.mp3', '.m4a', '.aac', '.wav', '.ogg', '.oga', '.opus', '.flac',
 ])
 
-/** Files that open in Collabora via the WOPI flow. */
+/** Office files: they open in Collabora via the WOPI flow. */
 export const DOCUMENT_EXTENSIONS = new Set([
-  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
+  '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
   '.odt', '.ods', '.odp', '.rtf',
 ])
+
+/** Files the platform's own viewer shows with the pictures. */
+export const PDF_EXTENSIONS = new Set(['.pdf'])
 
 export const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.gz'])
 
@@ -36,19 +49,34 @@ export const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.gz'])
 // types to attachment + nosniff). Only the size caps differ: audio/video
 // (AUDIO_EXTENSIONS/VIDEO_EXTENSIONS) get the larger media cap.
 
-export type FileKind = 'text' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'other'
+export type FileKind = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'document' | 'archive' | 'other'
 
 export function getFileExtension(name: string): string {
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.slice(dot).toLowerCase() : ''
 }
 
-export function getFileKind(name: string): FileKind {
+/**
+ * The extension a file is judged by: its own, or for a copy of a text file
+ * named `<file>.example` the one before it, so `config.env.example` is an
+ * `.env` file. The platform's file route and file pins read such a copy the
+ * same way (`proxy/api/agents/file_io.py`, `text_type`).
+ */
+export function getKindExtension(name: string): string {
   const ext = getFileExtension(name)
+  if (ext !== '.example') return ext
+  const stem = name.slice(name.lastIndexOf('/') + 1, -ext.length)
+  const copied = stem.lastIndexOf('.') > 0 ? getFileExtension(stem) : ''
+  return EXAMPLE_COPY_TYPES.has(copied) ? copied : ext
+}
+
+export function getFileKind(name: string): FileKind {
+  const ext = getKindExtension(name)
   if (TEXT_EXTENSIONS.has(ext)) return 'text'
   if (IMAGE_EXTENSIONS.has(ext)) return 'image'
   if (VIDEO_EXTENSIONS.has(ext)) return 'video'
   if (AUDIO_EXTENSIONS.has(ext)) return 'audio'
+  if (PDF_EXTENSIONS.has(ext)) return 'pdf'
   if (DOCUMENT_EXTENSIONS.has(ext)) return 'document'
   if (ARCHIVE_EXTENSIONS.has(ext)) return 'archive'
   return 'other'
@@ -176,7 +204,7 @@ const ICON_STYLES: Record<string, FileIconStyle> = {
 const DEFAULT_STYLE: FileIconStyle = { icon: 'F', color: QUIET }
 
 export function getFileIconStyle(name: string): FileIconStyle {
-  return ICON_STYLES[getFileExtension(name)] ?? DEFAULT_STYLE
+  return ICON_STYLES[getKindExtension(name)] ?? DEFAULT_STYLE
 }
 
 export function formatFileSize(bytes: number): string {

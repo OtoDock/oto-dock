@@ -16,6 +16,7 @@ export const DICTATION_IDLE =
 export const DICTATION_NOT_ALLOWED = 'Dictation was not allowed. Allow the microphone for this website and try again.'
 export const DICTATION_SERVICE_OFF = 'This device could not start dictation. Pick a language, or check its speech settings.'
 export const DICTATION_NO_MIC = 'No microphone was found. Connect one and try again.'
+export const DICTATION_IN_CALL = 'A voice conversation is using the microphone. End it to dictate.'
 export const DICTATION_NO_LANGUAGE = 'This device cannot dictate in that language. Pick another one.'
 export const DICTATION_DEVICE_FALLBACK = 'This device cannot listen right now. OtoDock is listening instead.'
 export const DICTATION_DOWNLOADING = 'This language is downloading. Dictation listens online meanwhile.'

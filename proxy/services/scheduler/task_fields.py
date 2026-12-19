@@ -2,17 +2,32 @@
 mode and timeout), judged for the agent that takes it: one rule for the
 task routes, the installer and the blueprint seed.
 
+A task's timeout has one bound for every door: the task routes, the public
+API, a delegate's spawn, a template (whose schema,
+``mcps/agent-template.schema.json``, states the same numbers), a blueprint's
+seed, and the runner, which bounds a row stored before at the day.
+
 ``session_manager`` is imported inside the function: this package loads in
 the standalone scheduler, which never builds a session.
 """
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import AfterValidator, Field
+from pydantic_core import PydanticCustomError
+
 from core.permission_modes import AUTO_REVIEW_MODE
 
-MIN_TIMEOUT_S = 60
-MAX_TIMEOUT_S = 7200
+MIN_TIMEOUT_S = 30
+#: A day: a run's session credential lives a day (``auth/session_token``), so
+#: a longer run would lose its tools.
+MAX_TIMEOUT_S = 24 * 3600
 DEFAULT_TIMEOUT_S = 600
+#: A timeout outside the bound, as a caller reads it.
+TIMEOUT_REFUSED = (f"A task's timeout_seconds is from {MIN_TIMEOUT_S} to {MAX_TIMEOUT_S}, "
+                   "since a run lasts at most a day.")
 
 
 def mode_problem(agent: str, layer: str | None, mode: str | None) -> str:
@@ -28,9 +43,20 @@ def mode_problem(agent: str, layer: str | None, mode: str | None) -> str:
     path = layer or resolve_execution_path(agent)
     caps = get_layer_capabilities(path)
     if caps is None or AUTO_REVIEW_MODE not in caps.permission_modes:
-        return (f"Auto needs an engine with its own review; {path} has none. "
+        return (f"Auto needs an engine with its own review, and {path} has none. "
                 "Use Don't Ask for this task, or pin an engine that offers Auto.")
     return ""
+
+
+def _bounded(value: int) -> int:
+    if not MIN_TIMEOUT_S <= value <= MAX_TIMEOUT_S:
+        raise PydanticCustomError("timeout_bounds", TIMEOUT_REFUSED)
+    return value
+
+
+#: A request's ``timeout_seconds``: the bound, refused in one sentence.
+Timeout = Annotated[int, AfterValidator(_bounded),
+                    Field(json_schema_extra={"minimum": MIN_TIMEOUT_S, "maximum": MAX_TIMEOUT_S})]
 
 
 def clean_timeout(raw: object) -> int | None:

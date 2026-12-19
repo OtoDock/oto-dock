@@ -1,0 +1,68 @@
+{
+ "config_word": [
+  400,
+  "_network_access must be \"true\" or \"false\"."
+ ],
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "exit_noted_open": true,
+ "exit_on": {
+  "body": {
+   "name": "char-exit",
+   "network_access": true,
+   "restarted": true,
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "exit_stored": {
+  "_network_access": "true"
+ },
+ "exit_while_updating": [
+  409,
+  "An update of this MCP is running: wait for it to finish."
+ ],
+ "hosted_otodock": [
+  400,
+  "Internal-network access is unavailable on hosted OtoDock."
+ ],
+ "no_targets": [
+  400,
+  "The tool char-core reaches no address on your network, so this setting does not apply to it."
+ ],
+ "stored": {
+  "CHAR_HOST": "192.0.2.5",
+  "CHAR_LIMIT": "9",
+  "CHAR_MODE": "slow",
+  "_network_access": "true"
+ },
+ "targets_off": {
+  "body": {
+   "name": "char-tools",
+   "network_access": false,
+   "restarted": false,
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "targets_on_by_config": {
+  "body": {
+   "name": "char-tools",
+   "status": "saved"
+  },
+  "status": 200
+ },
+ "told": [
+  [
+   "start_container",
+   "char-exit",
+   "force_recreate=True"
+  ]
+ ],
+ "unknown": [
+  404,
+  "MCP 'char-nobody' not found"
+ ]
+}

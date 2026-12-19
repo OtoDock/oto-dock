@@ -38,7 +38,6 @@ Environment variables (set in per-agent mcp-config.json via manifest
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import re
@@ -48,6 +47,8 @@ import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
+
+from _refusal import refused
 
 AGENT = os.environ.get("MEMORY_MCP_AGENT", "")
 PROXY_URL = os.environ.get("PROXY_URL", "http://localhost:8400").rstrip("/")
@@ -102,8 +103,19 @@ def _headers() -> dict[str, str]:
     return h
 
 
+# How long a memory operation is waited for. A save whose answer did not come
+# in time may have been written: the route's work runs on in its thread.
+OP_SECONDS = 30.0
+SLOW_SAVE = (f"The save took longer than {OP_SECONDS:.0f} seconds, so it may have been written. "
+             "Read the topic before you save it again.")
+# A delete or a rename: a change, not a save.
+SLOW_CHANGE = (f"The change took longer than {OP_SECONDS:.0f} seconds, so it may have been made. "
+               "Read the topic before you change it again.")
+_CHANGES = ("delete", "rename")
+
+
 async def _post_op(body: dict[str, Any]) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=OP_SECONDS) as client:
         resp = await client.post(
             f"{PROXY_URL}/v1/internal/memory/op",
             json=body, headers=_headers(),
@@ -426,6 +438,7 @@ def format_result(data: dict[str, Any]) -> str:
 
 @server.call_tool(validate_input=False)
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
+    body: dict[str, Any] = {}
     try:
         # validate_input=False also drops the SDK's dict guarantee — a blind
         # caller can pass a JSON string (or junk); coerce rather than crash.
@@ -452,16 +465,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
     except ToolArgError as e:
         return [TextContent(type="text", text=str(e))]
     except httpx.HTTPStatusError as e:
-        # Unwrap FastAPI's {"detail": ...} so the model reads the actual
-        # message, not a JSON blob.
-        detail = None
-        with contextlib.suppress(Exception):
-            detail = e.response.json().get("detail")
-        text = detail if isinstance(detail, str) else e.response.text
-        return [TextContent(
-            type="text",
-            text=f"API error {e.response.status_code}: {text}",
-        )]
+        what = "The memory could not be read." if body.get("command") == "view" else "The memory was not changed."
+        return [TextContent(type="text", text=refused(what, e.response))]
+    except (httpx.ReadTimeout, httpx.WriteTimeout) as e:
+        # The request went out: a save may have landed. A read is only slow.
+        command = body.get("command")
+        text = (SLOW_CHANGE if command in _CHANGES else SLOW_SAVE) if command not in ("", None, "view") \
+            else f"Error: {e}"
+        return [TextContent(type="text", text=text)]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 

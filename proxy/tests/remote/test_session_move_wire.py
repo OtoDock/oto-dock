@@ -16,6 +16,7 @@ from core.remote.satellite_connection import (
     SatelliteConnectionManager,
 )
 from services.infra import safe_fs
+from services.notifications import chat_broadcasts, connections, file_updates
 from services.path_policy_v2 import PathRef
 
 pytestmark = pytest.mark.asyncio
@@ -127,6 +128,9 @@ async def test_the_moved_frame_reaches_the_audience_the_mover_and_a_focused_tab(
             self.items.append(f)
 
     class _C:
+        # The audience decides here, not the person's place: every agent.
+        agents, every_agent = frozenset(), True
+
         def __init__(self, focus=None):
             self.queue = _Q()
             self.focus = focus
@@ -135,10 +139,14 @@ async def test_the_moved_frame_reaches_the_audience_the_mover_and_a_focused_tab(
     # A tab may SAY it shows the chat: only a person who may read it (the
     # caller's check, ``readers``) gets the frame that way.
     snoop = _C({"surface": "chat", "chat_id": "c1"})
-    monkeypatch.setattr(nm, "_user_connections",
-                        {"u-owner": [owner], "u-actor": [actor], "u-admin": [admin],
-                         "u-other": [other], "u-snoop": [snoop]})
-    monkeypatch.setattr(nm, "chat_status_targets", lambda o, a: [o])
+    _user_connections = {"u-owner": [owner], "u-actor": [actor], "u-admin": [admin],
+                         "u-other": [other], "u-snoop": [snoop]}
+    monkeypatch.setattr(connections, "_user_connections", _user_connections)
+    monkeypatch.setattr(chat_broadcasts, "_user_connections", _user_connections)
+    monkeypatch.setattr(file_updates, "_user_connections", _user_connections)
+    _chat_status_targets = lambda o, a: [o]
+    monkeypatch.setattr(nm, "chat_status_targets", _chat_status_targets)
+    monkeypatch.setattr(chat_broadcasts, "chat_status_targets", _chat_status_targets)
     assert nm.chat_focused_subs("c1") == {"u-admin", "u-snoop"}
     nm.broadcast_chat_moved("u-owner", "ag", "u-actor", {"chat_id": "c1", "ok": True},
                             readers={"u-admin"})

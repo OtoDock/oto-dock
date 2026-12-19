@@ -2,9 +2,11 @@ import { useState, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useMeetings, Meeting } from '../../api/meetings'
 import { useAgents } from '../../api/agents'
+import { useAuth } from '../../contexts/AuthContext'
+import { canEditAgent, isAdmin } from '../../lib/permissions'
 import StatusBadge from '../../components/StatusBadge'
 import { formatRelativeTime } from '../../lib/format'
-import MarkdownContent from '../../components/chat/MarkdownContent'
+import MarkdownContent from '../../components/chat/markdown/MarkdownContent'
 import { ScopeFilterSelect, type ScopeFilterValue } from '../../components/ScopeFilterSelect'
 import { isTaskChatId, runIdOfChat } from '../../lib/session/kind'
 import { MEETING_STATUS } from '../../lib/status/meeting'
@@ -17,6 +19,7 @@ const STATUSES = ['', ...Object.values(MEETING_STATUS)]
 
 export default function AgentMeetings() {
   const { name } = useParams<{ name: string }>()
+  const { user } = useAuth()
   const navigate = useNavigate()
   const [status, setStatus] = useState('')
   const [scopeFilter, setScopeFilter] = useState<ScopeFilterValue>('all')
@@ -75,6 +78,18 @@ export default function AgentMeetings() {
         <ScopeFilterSelect value={scopeFilter} onChange={setScopeFilter} />
         <span className="text-xs text-secondary ml-auto">{total} total</span>
       </div>
+      {/* Below the editor tier the server lists only the person's own. */}
+      {name && !canEditAgent(user, name) && (
+        <p className="text-xs text-secondary" data-testid="own-meetings-only">
+          Meetings the agent holds on its own show for editors and managers.
+        </p>
+      )}
+      {/* At the tier here, the server still asks it on every agent in the meeting. */}
+      {name && canEditAgent(user, name) && !isAdmin(user) && (
+        <p className="text-xs text-secondary" data-testid="agents-own-meetings">
+          Meetings the agents hold on their own show with the editor role or above on each agent in them.
+        </p>
+      )}
 
       {/* Meeting cards */}
       <div className="space-y-3">

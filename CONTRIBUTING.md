@@ -106,7 +106,7 @@ cd phone && ../proxy/venv/bin/python -m pytest
 and newer, on the machines it is paired with.
 
 ```bash
-python3 -m venv satellite/venv && satellite/venv/bin/pip install -r satellite/requirements.txt -r proxy/requirements-test.txt   # once
+python3 -m venv satellite/venv && satellite/venv/bin/pip install -r satellite/requirements.txt && satellite/venv/bin/pip install -r proxy/requirements-test.txt   # once
 cd satellite && venv/bin/python -m pytest
 ```
 

@@ -46,6 +46,27 @@ def _task(scope: str, created_by: str, agent: str = AGENT, **kw):
 
 
 class TestChatBuilder:
+    def test_a_chats_build_takes_its_read_time_before_the_identity_and_the_limits(self, rig, monkeypatch):
+        """A team account's change after the build's read time refuses the
+        chat's start (``session_state.built_before_change``): the time comes
+        before every read of whose accounts the session uses and of its limits."""
+        import time
+
+        from services.mcp import account_context, tool_limits
+        reads: dict[str, float] = {}
+
+        def reading(name, real):
+            def _read(*a, **k):
+                reads.setdefault(name, time.monotonic())
+                return real(*a, **k)
+            return _read
+        monkeypatch.setattr(account_context, "credential_identity",
+                            reading("identity", account_context.credential_identity))
+        monkeypatch.setattr(tool_limits, "load", reading("limits", tool_limits.load))
+        run(_chat(AGENT, "user-viewer", "editor")())
+        assert rig.read_at is not None and set(reads) == {"identity", "limits"}
+        assert rig.read_at <= min(reads.values())
+
     def test_admin(self, rig):
         check_golden("builder-chat-admin", outcome(rig, _chat(AGENT, "user-admin", "admin")))
 
@@ -241,7 +262,7 @@ class TestEachBuilderNamesTheHome:
     @pytest.fixture
     def homes(self, rig, monkeypatch):
         from tests._compute import COMPUTE
-        serve(monkeypatch, {**COMPUTE, "capabilities": {"session_homes": True}})
+        serve(monkeypatch, {**COMPUTE, "capabilities": {"session_homes": True, "session_home_dirs": [".claude", ".codex"]}})
         return rig
 
     def _built(self, rig, build):

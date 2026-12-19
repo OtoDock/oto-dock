@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from api._guards import require_creator_or_admin
 from auth.providers import UserContext, get_current_user, require_human, require_user
 from services.community import (
+    catalog_trust,
     community_agents_catalog,
     community_catalog,
     community_department_sets as sets,
@@ -33,6 +34,9 @@ _CREATOR_DETAIL = "Admin or creator only"
 async def _registry(route: str) -> dict:
     try:
         return await community_agents_catalog.fetch_registry()
+    except (catalog_trust.CatalogRefused, catalog_trust.CatalogStale) as refusal:
+        logger.warning("%s: the community agents catalog was not used: %s", route, refusal)
+        raise HTTPException(503, refusal.sentence) from refusal
     except Exception as exc:
         logger.warning("%s: the community agents catalog is unreachable: %s", route, exc)
         raise HTTPException(
@@ -116,7 +120,7 @@ async def preview_department_set(
         tpl = sets.template_entry(registry, row["template"]) or {}
         apps, checks = sets.consent_preview(tpl)
         mcps = await community_agents_catalog.mcp_plan(tpl, row["slug"], u.is_admin)
-        members.append({**row, "apps": apps, "checks": checks, "required_mcps": mcps,
+        members.append({**row, "apps": sets.mark_follows(apps, dset), "checks": checks, "required_mcps": mcps,
                         "blocked_mcps": [m["name"] for m in mcps if m.get("blocked")]})
     running = await asyncio.to_thread(installer.running_job, dset.slug)
     return {

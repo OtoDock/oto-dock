@@ -24,16 +24,21 @@ What it does with a request:
 
 The door's use counts are the tool's use (``state``): the idle sweep
 (``idle.py``) never stops a tool while one is open.
+
+A tool whose manifest names ``server.jobs`` has its calls held apart from
+the engine's stream (``door_jobs``): its files are saved by the platform, and
+a long call goes on as a tool job.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode
 
@@ -71,6 +76,9 @@ _ENGINE_INITS_MAX = 4096
 #: Records held in memory, one per tool, scope and fingerprint: a record read
 #: with a sign-in is one person's and can be megabytes (m365's is about 1 MB).
 _RECORDS_MAX = 256
+#: A server's marks (``forget_records``): every forget takes a new one, so two
+#: forgets that meet never leave one mark.
+_MARKS = itertools.count(1)
 _LOST_KEEP_S = 24 * 3600
 
 SENTENCE_STARTING = "The {tool} tool is still starting. Try again in a minute."
@@ -80,6 +88,16 @@ SENTENCE_OFF = "The {tool} tool is turned off."
 SENTENCE_SILENT = "The {tool} tool did not answer. Check what it did before trying again."
 SENTENCE_LOST = ("The {tool} tool was restarted, so the pages it had open are closed. "
                  "Open them again if you need them.")
+SENTENCE_MEMORY = "There is not enough free memory to start the {tool} tool right now. Try again in a few minutes."
+#: How long a wake the server's memory had no room for is what a call
+#: that waits for the tool's record reads.
+_NO_ROOM_NOTE_S = 60.0
+#: A platform service's (``platform_service``): the reason a render reads.
+SERVICE_FAILED = "the {service} could not start"
+SERVICE_STARTING = "the {service} is still starting"
+SERVICE_MEMORY = "there is not enough free memory to start the {service} right now"
+#: How long a start waits for the service's last run to exit on its own.
+SERVICE_EXIT_WAIT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -121,8 +139,13 @@ class _Door:
     lost: dict[str, dict[str, float]] = field(default_factory=dict)
     wakes: dict[str, asyncio.Task] = field(default_factory=dict)
     captures: dict[tuple, asyncio.Task] = field(default_factory=dict)
-    records: dict[tuple, dict] = field(default_factory=dict)
+    # Each record with its server's mark when it was read.
+    records: dict[tuple, tuple[int, dict]] = field(default_factory=dict)
     fps: dict[tuple[str, str], tuple[float, str]] = field(default_factory=dict)
+    # Each server's mark, moved by every forget of it (``forget_records``) in
+    # the forget's own thread: a record held under another mark answers
+    # nothing, and a read that began under another mark keeps nothing it read.
+    forgets: dict[str, int] = field(default_factory=dict)
 
 
 _door = _Door()
@@ -185,10 +208,12 @@ async def step(session_id: str, mcp: str, cred, method: str, rest: str, query: b
     """One request of ``session_id`` to the Docker tool ``cred`` names, the
     gateway's ``mcp`` key; ``credential`` the headers its sign-in adds, none
     for a tool with no sign-in."""
+    from services.containers import tool_network
     from services.mcp import mcp_registry
     manifest = mcp_registry.get_manifest(cred.manifest)
     if manifest is None:
         return _json_answer(_error(None, "This tool is not installed any more."))
+    await tool_network.joined()   # at the boot, the tools' networks joined before a dial
     access = _access_of(session_id, mcp, credential)
     if access is None:
         return _json_answer(_error(None, "This tool's session is not running."))
@@ -257,11 +282,17 @@ async def _from_record(session_id: str, cred, manifest, msg: dict, access: _Acce
     except _SignInRefused:
         return _json_answer(_error(msg.get("id"), _refused(access, manifest)))
     if listing is None:
-        # No record yet: a start that failed says why, a read still under way
-        # (a slow start) says the tool is starting.
+        # No record yet: a start that failed says why, a wake the server's
+        # memory had no room for says so, a read still under way (a slow
+        # start) says the tool is starting.
         st = state.of(manifest.name)
-        sentence = _sentence(_failed_sentence(st) if st.failed else SENTENCE_STARTING, manifest)
-        return _json_answer(_error(msg.get("id"), sentence))
+        if st.failed:
+            said = _failed_sentence(st)
+        elif st.no_room_at and time.monotonic() - st.no_room_at < _NO_ROOM_NOTE_S:
+            said = SENTENCE_MEMORY
+        else:
+            said = SENTENCE_STARTING
+        return _json_answer(_error(msg.get("id"), _sentence(said, manifest)))
     answer = saved_answer(listing, msg, _label(manifest))
     if answer is None:
         return _json_answer(_error(msg.get("id"), "Method not found", -32601))
@@ -313,16 +344,17 @@ async def _record(cred, manifest, access: _Access) -> dict | None:
     kept in memory, else the saved one, else read once from the container
     with this access's credential."""
     key = _key(cred, manifest)
+    forgets = _door.forgets.get(key, 0)
     fp = await _fingerprint(manifest, access)
-    memo = (manifest.name, access.scope, fp)
+    memo = (key, access.scope, fp)
     hit = _door.records.get(memo)
-    if hit is not None:
-        return hit
+    if hit is not None and hit[0] == _door.forgets.get(key, 0):
+        return hit[1]
     listing = await asyncio.to_thread(_saved_record, access, key, fp)
     if listing is None:
         task = _door.captures.get(memo)
         if task is None or task.done():
-            task = spawn(_capture(cred, manifest, key, fp, access), name=f"record:{manifest.name}",
+            task = spawn(_capture(cred, manifest, key, fp, access, forgets), name=f"record:{manifest.name}",
                          owner="containers")
             _door.captures[memo] = task
             task.add_done_callback(lambda done: _forget_capture(memo, done))
@@ -333,11 +365,11 @@ async def _record(cred, manifest, access: _Access) -> dict | None:
         if isinstance(got, _SignInRefused):
             raise got
         listing = got
-    if listing is not None:
+    if listing is not None and _door.forgets.get(key, 0) == forgets:
         # One record per tool and scope: an older fingerprint's goes.
         for other in [m for m in _door.records if m[:2] == memo[:2] and m != memo]:
             _door.records.pop(other, None)
-        _door.records[memo] = listing
+        _door.records[memo] = (forgets, listing)
         while len(_door.records) > _RECORDS_MAX:
             _door.records.pop(next(iter(_door.records)))
     return listing
@@ -348,23 +380,59 @@ def _forget_capture(memo: tuple, task: asyncio.Task) -> None:
         _door.captures.pop(memo, None)
 
 
+def forget_records(*, server: str | None = None, person: str | None = None, agent: str | None = None) -> None:
+    """Forget what the door holds of the records ``tool_listing.forget``
+    drops from the store, by the store's own filter: a server's in every
+    scope (its update or reinstall), else a person's own, on one agent when
+    ``agent`` names it. From any thread. A server's mark moves here, before
+    the forget returns, so none of its held records answers after it. The
+    records themselves live on the platform's loop, which iterates them:
+    their drop is handed to it, and may run after the forget's caller goes
+    on (a worker's result can reach its caller first); inline when no loop
+    runs to take it."""
+    from core import background
+    if server is not None:
+        _door.forgets[server] = next(_MARKS)
+    loop = background.bound_loop()
+    if loop is not None and loop.is_running():
+        async def drop() -> None:
+            _drop_records(server, person, agent)
+        if background.spawn_from_thread(drop, name="forget-records", owner="containers"):
+            return
+    _drop_records(server, person, agent)
+
+
+def _drop_records(server: str | None, person: str | None, agent: str | None) -> None:
+    def forgotten(memo: tuple) -> bool:
+        if server is not None:
+            return memo[0] == server
+        scope = memo[1]
+        return bool(person) and scope is not None and scope[1] == person and agent in (None, scope[0])
+    for held in (_door.records, _door.captures):
+        for memo in [m for m in held if forgotten(m)]:
+            held.pop(memo, None)
+
+
 def _key(cred, manifest) -> str:
     return str(getattr(manifest, "server_name", "") or manifest.name)
 
 
-async def _capture(cred, manifest, key: str, fp: str, access: _Access) -> dict | _SignInRefused | None:
+async def _capture(cred, manifest, key: str, fp: str, access: _Access,
+                   forgets: int = 0) -> dict | _SignInRefused | None:
     """The door's own handshake with the container, with the access's
     credential, its lists kept as the record of that access and its labels
     recorded (the platform's own read). A refused sign-in is returned, not
-    raised: every waiter reads it."""
+    raised: every waiter reads it. ``forgets``: the server's mark when the
+    read began."""
     with hold(manifest):
         try:
-            return await _read_record(cred, manifest, key, fp, access)
+            return await _read_record(cred, manifest, key, fp, access, forgets)
         except _SignInRefused as refused:
             return refused
 
 
-async def _read_record(cred, manifest, key: str, fp: str, access: _Access) -> dict | None:
+async def _read_record(cred, manifest, key: str, fp: str, access: _Access,
+                       forgets: int = 0) -> dict | None:
     from services.mcp import mcp_permissions, tool_listing
     deadline = time.monotonic() + CAPTURE_BUDGET_S
     sentence = await _awake(manifest, deadline)
@@ -424,6 +492,10 @@ async def _read_record(cred, manifest, key: str, fp: str, access: _Access) -> di
     await asyncio.to_thread(mcp_permissions.record_tool_hints, key,
                             [(str(t.get("name") or ""), t.get("annotations")) for t in tools if t.get("name")])
     listing = {"initialize": result, "lists": lists}
+    if _door.forgets.get(key, 0) != forgets:
+        # Forgotten while it read (an update or a reinstall): it may be the
+        # old server's, so the store keeps none of it.
+        return tool_listing._clean(listing)
     if await asyncio.to_thread(_keep_record, access, manifest, key, fp, listing):
         logger.info("Docker MCP %s: its record kept (%d tools%s)", manifest.name, len(tools),
                     "" if access.scope is None else ", one account's")
@@ -436,12 +508,27 @@ async def _read_record(cred, manifest, key: str, fp: str, access: _Access) -> di
 # --- the wake ---------------------------------------------------------------
 
 
-def _start_wake(manifest) -> asyncio.Task:
+def _start_wake(manifest, *, asked: bool = False) -> asyncio.Task:
+    """The tool's wake, joined when one runs. ``asked``: a call waits for
+    it, so a new wake first asks the server's free memory (``_room_for``);
+    one nobody waits for (an early wake, Keep running) is only counted."""
     task = _door.wakes.get(manifest.name)
     if task is None or task.done():
-        task = spawn(_run_wake(manifest), name=f"wake:{manifest.name}", owner="containers")
+        task = spawn(_run_wake(manifest, asked), name=f"wake:{manifest.name}", owner="containers")
         _door.wakes[manifest.name] = task
     return task
+
+
+async def _room_for(name: str, est_mb: int, *, asked: bool) -> bool:
+    """The one place a start of a container on the platform's host is
+    counted: asked, by the host's free memory (``concurrency.admit_wake``,
+    which debits it); else only debited. Every caller that waits for the
+    start joins the one task that asked."""
+    from core import concurrency
+    if not asked:
+        concurrency.note_tool_start(est_mb)
+        return True
+    return bool(await concurrency.admit_wake(name, est_mb))
 
 
 def wake_in_background(manifest) -> None:
@@ -449,9 +536,11 @@ def wake_in_background(manifest) -> None:
     _start_wake(manifest)
 
 
-async def _run_wake(manifest) -> str:
+async def _run_wake(manifest, asked: bool = False) -> str:
     """Start the tool's container and wait for its port. "" when it
-    answers, else the sentence a call reads (the admin reads the cause)."""
+    answers, else the sentence a call reads (the admin reads the cause). A
+    wake the server's memory has no room for marks no failure: the next
+    call asks again."""
     from services.containers import lifecycle
     from storage.mcp import mcp_store
     st = state.of(manifest.name)
@@ -460,6 +549,10 @@ async def _run_wake(manifest) -> str:
         enabled = bool((await asyncio.to_thread(mcp_store.get_mcp_state, manifest.name) or {}).get("enabled"))
         if not enabled:
             return SENTENCE_OFF
+        est = await asyncio.to_thread(lifecycle.tool_estimate_mb, manifest)
+        if not await _room_for(manifest.name, est, asked=asked):
+            st.no_room_at = time.monotonic()
+            return SENTENCE_MEMORY
         t0 = time.monotonic()
         ok = await asyncio.to_thread(lifecycle.wake_container, manifest)
         if not ok:
@@ -529,7 +622,7 @@ async def _awake(manifest, deadline: float) -> str:
     st = state.of(manifest.name)
     if not st.asleep or not lifecycle.managed(manifest):
         return ""
-    task = _start_wake(manifest)
+    task = _start_wake(manifest, asked=True)
     try:
         sentence = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, deadline - time.monotonic()))
     except asyncio.TimeoutError:
@@ -537,17 +630,80 @@ async def _awake(manifest, deadline: float) -> str:
     return sentence
 
 
-async def ready(manifest, *, budget_s: float = WAKE_BUDGET_S) -> str:
+async def ready(subject, *, budget_s: float = WAKE_BUDGET_S) -> str:
     """For the platform's own dials of a tool (a render, a download, a
-    builder): "" once it runs, else the sentence, filled."""
-    sentence = await _awake(manifest, time.monotonic() + budget_s)
-    return _sentence(sentence, manifest) if sentence else ""
+    builder) or of a platform service: "" once it runs, else the sentence,
+    filled. A platform service is started when its health does not answer,
+    never by the asleep mark alone; its caller holds it (``hold``) and its
+    one job's slot, so no other job's run is stopped under it."""
+    from services.containers import platform_service, tool_network
+    if isinstance(subject, platform_service.PlatformService):
+        return await _service_ready(subject, time.monotonic() + budget_s)
+    await tool_network.joined()   # at the boot, the tools' networks joined before a dial
+    sentence = await _awake(subject, time.monotonic() + budget_s)
+    return _sentence(sentence, subject) if sentence else ""
+
+
+async def service_answers(svc) -> bool:
+    """The service's health answers ready, its wall up: a run that took
+    its job answers 503 and is no answer."""
+    import httpx
+
+    from services.containers import platform_service
+    from services.infra import pinned_http
+    try:
+        async with httpx.AsyncClient(**pinned_http.tool_transport(timeout=3.0)) as client:
+            r = await client.get(platform_service.base_url(svc) + svc.health)
+        body = r.json() if r.status_code == 200 else {}
+    except (httpx.HTTPError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("status") == "ok" and body.get("wall") is True
+
+
+async def _service_ready(svc, deadline: float) -> str:
+    if await service_answers(svc):
+        return ""
+    task = _door.wakes.get(svc.name)
+    if task is None or task.done():
+        task = spawn(_run_service_wake(svc, deadline), name=f"wake:{svc.name}", owner="containers")
+        _door.wakes[svc.name] = task
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        return SERVICE_STARTING.format(service=svc.label)
+
+
+async def _run_service_wake(svc, deadline: float) -> str:
+    """Start the service's container (its last run exited first) and read
+    its health until ``deadline``: "" once it answers, else the reason."""
+    from services.containers import lifecycle, platform_service
+    st = state.of(svc.name)
+    st.waking = True
+    try:
+        if not await _room_for(svc.name, platform_service.estimate_mb(svc), asked=True):
+            return SERVICE_MEMORY.format(service=svc.label)
+        t0 = time.monotonic()
+        if not await asyncio.to_thread(lifecycle.wake_service, svc, max(1.0, deadline - t0)):
+            logger.warning("Platform service %s: its start failed: %s", svc.name, st.last_error[:300])
+            return SERVICE_FAILED.format(service=svc.label)
+        while time.monotonic() < deadline:
+            if await service_answers(svc):
+                state.started(svc.name)
+                logger.info("Platform service %s: started in %.1f s", svc.name, time.monotonic() - t0)
+                return ""
+            await asyncio.sleep(_PROBE_EVERY_S)
+        state.failed_start(svc.name, "It did not answer its health after its start.")
+        logger.warning("Platform service %s: no answer within its start's budget", svc.name)
+        return SERVICE_FAILED.format(service=svc.label)
+    finally:
+        st.waking = False
 
 
 @contextlib.contextmanager
-def hold(manifest):
-    """Use of the tool for the life of the block (a platform dial)."""
-    st = state.of(manifest.name)
+def hold(subject):
+    """Use of the tool or the platform service for the life of the block
+    (a platform dial)."""
+    st = state.of(subject.name)
     st.in_flight += 1
     try:
         yield
@@ -766,15 +922,6 @@ def end_orphans() -> list[str]:
     return gone
 
 
-def schedule_end(session_id: str) -> None:
-    """``end_session`` from any caller, on the running loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    loop.call_soon(end_session, session_id)
-
-
 async def _delete(session_id: str, name: str, mcp_sid: str) -> None:
     from services.mcp import mcp_registry
     manifest = mcp_registry.get_manifest(name)
@@ -803,16 +950,19 @@ async def _forward(session_id: str, cred, manifest, access: _Access, rpc: str, r
     counts for nothing)."""
     st = state.of(manifest.name)
     st.in_flight += 1
+    inner = _forwarded(session_id, cred, manifest, access, rpc, rid, query, inbound_headers, body)
     try:
-        async for chunk in _forwarded(session_id, cred, manifest, access, rpc, rid, query, inbound_headers, body):
+        async for chunk in inner:
             yield chunk
     finally:
+        # Closed with this stream, so a held call hears its engine leave now.
+        await inner.aclose()
         st.in_flight -= 1
         st.last_use = time.monotonic()
 
 
 async def _forwarded(session_id: str, cred, manifest, access: _Access, rpc: str, rid, query: bytes,
-                     inbound_headers, body: bytes) -> AsyncIterator[bytes]:
+                     inbound_headers, body: bytes) -> AsyncGenerator[bytes, None]:
     import httpx
     st = state.of(manifest.name)
     deadline = time.monotonic() + WAKE_BUDGET_S
@@ -825,7 +975,7 @@ async def _forwarded(session_id: str, cred, manifest, access: _Access, rpc: str,
     retried = False
     while True:
         if st.asleep:
-            wake = _start_wake(manifest)
+            wake = _start_wake(manifest, asked=True)
             while not wake.done():
                 done, _ = await asyncio.wait({wake}, timeout=KEEPALIVE_S)
                 if done:
@@ -891,14 +1041,28 @@ async def _forwarded(session_id: str, cred, manifest, access: _Access, rpc: str,
                     upstream.status_code)
         yield _event(_refusal_for(rpc, rid, _refused(access, manifest)))
         return
+    from services.containers import door_jobs
+    if door_jobs.opted_in(manifest) and not binding.mcp_sid:
+        # A tool that opts in: the call is held apart from this stream
+        # (``door_jobs``), which owns and closes the request from here.
+        held = door_jobs.relay(session_id, cred, manifest, access, rpc, rid, upstream, body, inbound_headers)
+        try:
+            async for chunk in held:
+                yield chunk
+        finally:
+            await held.aclose()
+        return
     lost = session_id in _door.lost.get(manifest.name, {})
+    answer = _answer_stream(upstream, rpc, rid, manifest, lost)
     try:
-        async for chunk in _answer_stream(upstream, rpc, rid, manifest, lost):
+        async for chunk in answer:
             yield chunk
         if lost and rpc == "tools/call":
             _door.lost[manifest.name].pop(session_id, None)
             logger.info("Docker MCP %s: session %s told its pages closed", manifest.name, session_id[:8])
     finally:
+        # Its reader first, then the request it reads.
+        await answer.aclose()
         await upstream.aclose()
 
 
@@ -921,38 +1085,18 @@ def _answers(obj, rid) -> bool:
                for one in (obj if isinstance(obj, list) else [obj]))
 
 
-async def _answer_stream(upstream, rpc: str, rid, manifest, lost: bool) -> AsyncIterator[bytes]:
-    """The server's answer as whole events, a keepalive when it is quiet; a
-    JSON answer as one event when it is a JSON-RPC message. A request that
-    got no answer for its id (a stream cut midway, a body that is no JSON-RPC
-    message, an empty one) reads the "did not answer" sentence: the engine
-    never waits for its own limit."""
-    queue: asyncio.Queue = asyncio.Queue()
-
-    async def pump() -> None:
-        try:
-            async for chunk in upstream.aiter_raw():
-                await queue.put(chunk)
-        except Exception as e:  # noqa: BLE001  # an ended stream is the answer's end
-            logger.info("Docker MCP %s: its answer ended early: %s", manifest.name, type(e).__name__)
-        finally:
-            await queue.put(None)
-
-    reader = spawn(pump(), name=f"answer:{manifest.name}", owner="containers")
-    ctype = upstream.headers.get("content-type", "")
-    sse = _SSE in ctype
+async def read_events(upstream, manifest) -> AsyncIterator[tuple[bytes, object]]:
+    """A tool's answer as whole events: each event's bytes (with no blank
+    line after it) and its JSON-RPC message (None for a comment or a part
+    that is no JSON). A JSON body is one event, as an event stream would
+    carry it; a body that is no JSON-RPC message is none. An ended stream
+    is the answer's end. The one reader of a tool's answer: the engine's
+    stream here and a held call (``door_jobs``) both take it."""
+    sse = _SSE in upstream.headers.get("content-type", "")
     pending = b""
     whole = b""
-    answered = False
     try:
-        while True:
-            try:
-                chunk = await asyncio.wait_for(queue.get(), timeout=KEEPALIVE_S)
-            except asyncio.TimeoutError:
-                yield _KEEPALIVE
-                continue
-            if chunk is None:
-                break
+        async for chunk in upstream.aiter_raw():
             if not sse:
                 whole += chunk
                 continue
@@ -960,22 +1104,48 @@ async def _answer_stream(upstream, rpc: str, rid, manifest, lost: bool) -> Async
             *done, pending = pending.split(b"\n\n")
             for event in done:
                 if event.strip():
-                    answered = answered or _answers(_event_json(event), rid)
-                    yield _with_note(event, rid, manifest, lost) + b"\n\n"
-        if sse:
-            if pending.strip():
-                answered = answered or _answers(_event_json(pending), rid)
-                yield _with_note(pending, rid, manifest, lost) + b"\n\n"
-        else:
+                    yield event, _event_json(event)
+    except Exception as e:  # noqa: BLE001  # an ended stream is the answer's end
+        logger.info("Docker MCP %s: its answer ended early: %s", manifest.name, type(e).__name__)
+    if sse and pending.strip():
+        yield pending, _event_json(pending)
+    if not sse and whole:
+        try:
+            obj = json.loads(whole)
+        except ValueError:
+            return
+        if isinstance(obj, list) or (isinstance(obj, dict) and "jsonrpc" in obj):
+            yield _event(obj).rstrip(b"\n"), obj
+
+
+async def _answer_stream(upstream, rpc: str, rid, manifest, lost: bool) -> AsyncGenerator[bytes, None]:
+    """The server's answer as whole events (``read_events``), a keepalive
+    when it is quiet. A request that got no answer for its id (a stream cut
+    midway, a body that is no JSON-RPC message, an empty one) reads the
+    "did not answer" sentence: the engine never waits for its own limit."""
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def pump() -> None:
+        try:
+            async for event in read_events(upstream, manifest):
+                await queue.put(event)
+        finally:
+            await queue.put(None)
+
+    reader = spawn(pump(), name=f"answer:{manifest.name}", owner="containers")
+    answered = False
+    try:
+        while True:
             try:
-                obj = json.loads(whole) if whole else None
-            except ValueError:
-                obj = None
-            if isinstance(obj, list) or (isinstance(obj, dict) and "jsonrpc" in obj):
-                if lost and isinstance(obj, dict):
-                    obj = _noted(obj, rid, manifest)
-                answered = _answers(obj, rid)
-                yield _event(obj)
+                item = await asyncio.wait_for(queue.get(), timeout=KEEPALIVE_S)
+            except asyncio.TimeoutError:
+                yield _KEEPALIVE
+                continue
+            if item is None:
+                break
+            raw, obj = item
+            answered = answered or _answers(obj, rid)
+            yield _with_note(raw, rid, manifest, lost) + b"\n\n"
         if rid is not None and not answered:
             logger.warning("Docker MCP %s: no answer to its %s (status %s)", manifest.name, rpc or "request",
                            upstream.status_code)
@@ -1044,3 +1214,5 @@ def reset_for_tests() -> None:
     global _door
     _door = _Door()
     state.reset_for_tests()
+    from services.containers import door_jobs
+    door_jobs.reset_for_tests()

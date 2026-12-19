@@ -227,7 +227,7 @@ def test_owner_sets_mode_and_token_on_own_machine(monkeypatch):
 def test_owner_routes_reject_admin_paired_and_foreign_machines(monkeypatch):
     client, writes = _make_app(monkeypatch, role="creator", sub="user-sub-owner", machine=_machine())
     r = client.put(f"{MINE}/browser-mode", json={"mode": "own"})
-    assert r.status_code == 403 and "admin-paired" in r.json()["detail"]
+    assert r.status_code == 403 and "An admin paired this machine" in r.json()["detail"]
     client, writes2 = _make_app(monkeypatch, role="creator", sub="user-sub-other",
                                 machine=_machine(pairing_scope="user", registered_by="user-sub-owner"))
     assert client.put(f"{MINE}/browser-token", json={"token": "G" * 43}).status_code == 403

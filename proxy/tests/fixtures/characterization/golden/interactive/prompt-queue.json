@@ -15,7 +15,7 @@
     "sid-queue",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -46,10 +46,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -63,10 +59,6 @@
    [
     "_fire_title_timer",
     30.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ]
  },
@@ -102,11 +94,6 @@
     ],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -146,11 +133,6 @@
     ],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -190,11 +172,6 @@
     ],
     "ready": true,
     "submitted_once": false,
-    "timers": [
-     "<lambda>",
-     "_fire_inject_backstop",
-     "_fire_title_timer"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -255,13 +232,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_submit",
-     "_fire_submit",
-     "_fire_title_timer",
-     "_run_midturn_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -275,10 +245,6 @@
    [
     "_fire_submit",
     12.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ]
  },
@@ -307,13 +273,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -321,11 +280,11 @@
   "step": "its Enter",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ]
   ]
@@ -352,13 +311,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -413,13 +365,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -439,15 +384,11 @@
     12.0
    ],
    [
-    "_run_midturn_tail",
-    1.0
-   ],
-   [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ]
   ],

@@ -1,11 +1,11 @@
 """A replay never writes a row the chat already holds.
 
 After a platform restart a machine replays the turn it kept
-(``services/scheduler/run_recovery.py``). The machine keeps a bounded number
+(``services/scheduler/run_readopt.py``). The machine keeps a bounded number
 of the turn's events, so a long turn's replay is truncated: it starts in the
-middle of the turn. The rows the turn saved before the cut (its checkpoints)
-then stay, since the replay cannot write the turn's start again, and the
-replay's own rows follow them.
+middle of the turn. The rows the turn saved before the cut (its checkpoints,
+a steer's save) stay, truncated or not: a truncated replay cannot write the
+turn's start again, and a whole one finds them where it begins.
 
 The two overlap whenever the kept events reach back before the last
 checkpoint. Written as they come, the overlap landed twice, in the chat and

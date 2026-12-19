@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -79,11 +80,6 @@ class CredentialFileTarget:
 _targets: dict[str, CredentialFileTarget] = {}  # session_id → target
 _targets_lock = threading.Lock()
 
-# Event loop for scheduling satellite pushes from pool worker threads —
-# captured by start_worker() at startup. None (tests / pre-startup) skips
-# remote pushes with a log line.
-_loop: asyncio.AbstractEventLoop | None = None
-
 # One lock per credential folder: a rotation of an account and a move that
 # re-homes the folder's sessions to another account check the binding, write
 # the file and swap the binding as one step, so the second of two never writes
@@ -103,14 +99,20 @@ _missed: dict[str, set[str]] = {}
 
 def on_loop(callback: Callable[[], None]) -> bool:
     """Run ``callback`` on the platform's event loop: at once when the caller
-    is on it, else handed to the loop the worker captured (from a pool
-    thread). False when there is no loop (tests, scripts)."""
+    is on it, else handed to the loop the boot bound (from a pool thread,
+    ``background.bound_loop``). False when there is no loop (tests,
+    scripts) or it closed."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        if _loop is None or _loop.is_closed():
+        from core import background
+        loop = background.bound_loop()
+        if loop is None:
             return False
-        _loop.call_soon_threadsafe(callback)
+        try:
+            loop.call_soon_threadsafe(callback)
+        except RuntimeError:
+            return False
         return True
     callback()
     return True
@@ -138,25 +140,25 @@ def _folder_lock(host_dir: str):
         lock.release()
 
 
-def _newer_account_in(folder: tuple[str, str, str], session_ids: list[str], layer: str,
-                      expected_sub_id: str | None) -> bool:
+def _newer_account_in(session_ids: list[str], layer: str, expected_sub_id: str | None) -> bool:
     """Whether another session of the folder was bound to an account other
     than ``expected_sub_id`` later than every session being written
     (``bound_since``), for an engine that does not take a sign-in in place:
-    after a refusal one chat restarted on a new account while its neighbour
-    still waits on the refused one. The folder carries the newer account, and
-    a rotation of the old one must not write over it (the newcomer would be
-    "signed in to another account" at its next refresh). The newcomer's own
-    rotations are written."""
+    after a refusal one chat restarted on a new account (a key included,
+    whose file nothing renews) while its neighbour still waits on the refused
+    one. The folder carries the newer account, and a rotation of the old one
+    must not write over it (the newcomer would be "signed in to another
+    account" at its next refresh). The newcomer's own rotations are written.
+    A folder's neighbours are the sessions bound to it
+    (``pool_bindings.bound_with``), whatever they are signed in with."""
     if expected_sub_id is None:
         return False
     from core.session.session_manager import get_layer_capabilities
     caps = get_layer_capabilities(layer)
     if caps is None or caps.auth.sign_in_in_place:
         return False
-    with _targets_lock:
-        neighbours = [sid for sid, t in _targets.items() if _folder(t) == folder and sid not in session_ids]
-    from services.engines import subscription_pool as _pool
+    from services.engines import pool_bindings, subscription_pool as _pool
+    neighbours = pool_bindings.bound_with(session_ids)
     writing = max((_pool.bound_since(sid) for sid in session_ids), default=0.0)
     return any(_pool.get_session_subscription(sid) not in (None, expected_sub_id)
                and _pool.bound_since(sid) > writing for sid in neighbours)
@@ -180,11 +182,20 @@ def credential_file_spec(layer: str) -> CredentialFileSpec:
     return spec
 
 
+def renews(sub_id: str) -> bool:
+    """Whether ``sub_id``'s sign-in is one the platform renews (a login with
+    an access token): what makes a session's file a renewal target, at its
+    start and at its adoption after a restart alike. A key and the relay's
+    credits ride no renewal, whatever file they ride."""
+    from storage.billing import subscription_store
+    oauth = (subscription_store.get_credential_data(sub_id) or {}).get("oauth_token") or {}
+    return isinstance(oauth, dict) and bool(oauth.get("accessToken"))
+
+
 def register_session_target(session_id: str, target: CredentialFileTarget) -> None:
-    """Track where ``session_id``'s credential file lives (called by the layer
-    at spawn, only when it actually wrote one: a session whose key rides
-    its environment never registers, a Codex session on a key does and is
-    never written to, since a key does not rotate)."""
+    """Track where ``session_id``'s credential file lives: a sign-in the
+    platform renews (:func:`renews`), registered at the session's start and
+    again at its adoption after a restart."""
     with _targets_lock:
         _targets[session_id] = target
 
@@ -209,10 +220,19 @@ def unregister_session_target(session_id: str) -> None:
         if push is not None and not push.locked():
             _push_locks.pop(folder, None)
         return
+    _prune_dir_lock(target.host_dir)
+
+
+def _prune_dir_lock(host_dir: str) -> None:
+    """Forget a folder's lock no session's file names any more (a lock held
+    right now stays)."""
+    with _targets_lock:
+        if any(not t.machine_id and t.host_dir == host_dir for t in _targets.values()):
+            return
     with _dir_locks_guard:
-        lock = _dir_locks.get(target.host_dir)
+        lock = _dir_locks.get(host_dir)
         if lock is not None and not lock.locked():
-            _dir_locks.pop(target.host_dir, None)
+            _dir_locks.pop(host_dir, None)
 
 
 def session_target(session_id: str) -> CredentialFileTarget | None:
@@ -311,6 +331,80 @@ def write_credential_file(config_dir: Path, filename: str, payload: dict) -> Non
     write_no_follow(config_dir / filename, json.dumps(payload).encode(), mode=0o600)
 
 
+def write_start_sign_in(folder: Path, filename: str, payload: dict | None, *,
+                        session_id: str, sub_id: str = "") -> None:
+    """A start's sign-in file in the folder its session runs from, as the
+    start carries it, for every engine: written (:func:`write_credential_file`),
+    or removed when it carries none, so no earlier session's sign-in is read
+    there. A session's home is its own. Any other folder another session may
+    read (one caller's two calls at once): there the write and the removal
+    run under the folder's lock, the fan-out's, and a removal keeps a file
+    another session or a start in flight reads (``pool_bindings.folder_bound``,
+    the claim of ``sub_id``, the start's own account, aside)."""
+    from core.sandbox import session_home
+    from core.sandbox.session_config_dir import drop_sign_in
+    if session_home.is_home(folder):
+        if payload is not None:
+            write_credential_file(folder, filename, payload)
+        else:
+            drop_sign_in(folder, filename)
+        return
+    from services.engines import pool_bindings
+    host_dir = str(folder)
+    try:
+        with _folder_lock(host_dir):
+            if payload is not None:
+                write_credential_file(folder, filename, payload)
+            elif not pool_bindings.folder_bound(host_dir, besides=(session_id,), own_sub=sub_id or None):
+                drop_sign_in(folder, filename)
+    finally:
+        _prune_dir_lock(host_dir)
+
+
+def clear_store(store: Path, leftovers: tuple[tuple[str, str | None], ...]) -> bool:
+    """A scope's engine folder a home start finds: each of the engine's
+    ``store_leftovers`` that holds another content gets its neutral one, in
+    place (``session_config_dir.neutralize``: every live sandbox over the
+    store holds a mask on that name, which an unlink would detach), while no
+    session reads the store itself (``pool_bindings.folder_bound``, a start
+    in flight included), under the folder's lock. True when it was cleared."""
+    from core.sandbox.session_config_dir import neutralize
+    from services.engines import pool_bindings
+    host_dir = str(store)
+    try:
+        with _folder_lock(host_dir):
+            if pool_bindings.folder_bound(host_dir):
+                return False
+            neutralize(store, leftovers)
+            return True
+    finally:
+        _prune_dir_lock(host_dir)
+
+
+def drop_unread(folder: Path, names: tuple[str, ...], *, leaving: str = "", older_than: float = 0.0) -> bool:
+    """Remove ``names`` from ``folder``, a folder that is not a session's
+    home, when no session reads it: under the folder's lock, ``leaving`` (a
+    session at its close) first records that it no longer reads the folder,
+    then ``pool_bindings.folder_bound`` answers for every other session and
+    every start in flight, so of two closes of one folder the second removes.
+    A file changed in the last ``older_than`` seconds stays, and so does an
+    empty file (``session_config_dir.drop_sign_in``). True when the folder
+    was unread."""
+    from core.sandbox.session_config_dir import drop_sign_in
+    from services.engines import pool_bindings
+    host_dir = str(folder)
+    try:
+        with _folder_lock(host_dir):
+            if leaving:
+                pool_bindings.leave_folder(leaving)
+            if pool_bindings.folder_bound(host_dir):
+                return False
+            drop_sign_in(folder, *names, older_than=older_than)
+            return True
+    finally:
+        _prune_dir_lock(host_dir)
+
+
 # ---------------------------------------------------------------------------
 # Fan-out
 # ---------------------------------------------------------------------------
@@ -331,8 +425,8 @@ def fan_out(
     warning — impossible by construction (a session bound to a Claude row is
     a Claude session), and a silent wrong-format write is the worse failure.
     Deduped per credential DIRECTORY (scope dirs are shared across a scope's
-    sessions). Local writes are synchronous; satellite writes are scheduled
-    on the captured loop and ack-gated. ``on_written(session_id)`` fires per
+    sessions). Local writes are synchronous; satellite writes are handed to
+    the loop the boot bound and ack-gated. ``on_written(session_id)`` fires per
     session once its file landed. Sync — safe from pool threads.
 
     ``expected_sub_id`` guards against cross-account clobber: a session whose
@@ -372,7 +466,7 @@ def fan_out(
             if session_home.is_home(host_dir) and not os.path.isdir(host_dir):
                 logger.info("fan-out: the session's home %s is gone: not written", host_dir)
                 continue
-            if _newer_account_in(("", "", host_dir), sids, layer, expected_sub_id):
+            if _newer_account_in(sids, layer, expected_sub_id):
                 logger.info("fan-out: %s carries a newer account, its sessions on %s are closing: not written",
                             host_dir, (expected_sub_id or "")[:8])
                 continue
@@ -388,20 +482,22 @@ def fan_out(
 
     if not remote:
         return
-    if _loop is None or _loop.is_closed():
+    from core import background
+    skipped = len(remote)
+    if background.bound_loop() is not None:
+        for (machine_id, agent_name, dir_relative), (_t, sids) in remote.items():
+            # The push carries the FULL file payload (the satellite writes it
+            # verbatim — the same content the start_session payload carried).
+            if background.spawn_from_thread(
+                    functools.partial(_push_remote, machine_id, agent_name, dir_relative, spec.wire_kind,
+                                      payload, sids, on_written, expected_sub_id, layer=layer),
+                    name=f"push-{machine_id[:8]}", owner="token-fanout", at_stop=background.FINISH):
+                skipped -= 1
+    if skipped:
         logger.warning(
             "fan-out: no event loop captured — %d remote credential dir(s) "
             "skipped (sessions repair via 401-recovery on their next turn)",
-            len(remote),
-        )
-        return
-    for (machine_id, agent_name, dir_relative), (_t, sids) in remote.items():
-        # The push carries the FULL file payload (the satellite writes it
-        # verbatim — the same content the start_session payload carried).
-        asyncio.run_coroutine_threadsafe(
-            _push_remote(machine_id, agent_name, dir_relative, spec.wire_kind,
-                         payload, sids, on_written, expected_sub_id, layer=layer),
-            _loop,
+            skipped,
         )
 
 
@@ -449,7 +545,7 @@ async def _push_remote_locked(
     session_ids = _still_bound(session_ids, expected_sub_id)
     if not session_ids:
         return
-    if _newer_account_in((machine_id, agent_name, dir_relative), session_ids, layer, expected_sub_id):
+    if _newer_account_in(session_ids, layer, expected_sub_id):
         logger.info("fan-out: %s on %s carries a newer account: not pushed", dir_relative, machine_id[:8])
         return
     from core.remote.satellite_connection import get_connection_manager
@@ -564,7 +660,10 @@ async def _tick() -> None:
             logger.exception("unbound freshness tick failed for sub %s", sub_id[:8])
 
 
-async def _worker_loop() -> None:
+async def freshness_loop() -> None:
+    """The boot's job ``token-freshness``: every bound account's runway kept
+    above the turn's threshold, a tick at a time."""
+    logger.info("token-freshness worker started (interval=%ss)", _FRESHNESS_INTERVAL_S)
     while True:
         await asyncio.sleep(_FRESHNESS_INTERVAL_S)
         try:
@@ -573,28 +672,3 @@ async def _worker_loop() -> None:
             raise
         except Exception:
             logger.exception("token-freshness tick crashed")
-
-
-_worker_task: asyncio.Task | None = None
-
-
-def start_worker() -> None:
-    """Start the freshness loop + capture the loop for remote pushes (idempotent)."""
-    global _worker_task, _loop
-    _loop = asyncio.get_event_loop()
-    if _worker_task is not None and not _worker_task.done():
-        return
-    _worker_task = _loop.create_task(_worker_loop(), name="token-freshness-worker")
-    logger.info(
-        "token-freshness worker started (interval=%ss)", _FRESHNESS_INTERVAL_S,
-    )
-
-
-async def stop_worker() -> None:
-    global _worker_task
-    if _worker_task is None:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await _worker_task
-    _worker_task = None

@@ -1,5 +1,4 @@
 {
- "bg_tasks_left": 0,
  "logged": [
   [
    "error",
@@ -8,6 +7,10 @@
   [
    "error",
    "Ending the Docker compose runs failed: failed"
+  ],
+  [
+   "error",
+   "Stopping the command check's readers failed: failed"
   ],
   [
    "error",
@@ -35,10 +38,9 @@
   ]
  ],
  "order": [
-  "abort s-open",
   "list_orphaned_runs",
   "end_running_compose",
-  "a background loop was cancelled",
+  "check_pool.stop",
   {
    "call": "cancel_all",
    "kwargs": {

@@ -1,7 +1,7 @@
 """Image editing and analysis handlers for the file-tools MCP.
 
 Lightroom-style editing with research-backed algorithms:
-- Frequency-separation highlights/shadows (darktable shadhi)
+- Local tone curves for highlights and shadows, on luminance against a blurred base
 - Dark channel prior dehaze (He et al. 2011)
 - Chroma-only denoise (YCbCr)
 - Sigmoid split toning (darktable colorbalancergb)
@@ -27,6 +27,7 @@ from formats.pdf import image_tone
 from formats.pdf.pages import whole
 from results import Code, NoOp, OpCtx, OpError
 from shared import (
+    DEEP_GREY_MODES,
     HOOK_TIMEOUT,
     PROXY_URL,
     _current_session,
@@ -34,6 +35,12 @@ from shared import (
     _push_image_preview,
     _resolve_path,
     _to_agents_relative,
+    deep_grey_peak,
+    deep_grey_to_16,
+    deep_grey_to_l,
+    has_transparency,
+    native_grey,
+    preview_rgb,
     safe_kind,
     safe_open_read,
     safe_open_write,
@@ -136,16 +143,110 @@ _TONAL_OPS = {
 }
 
 
-def _tone_stats(img) -> dict:
-    """Compact luminance stats on a downsampled copy — cheap enough to run
-    before AND after every edit."""
+# The operations that move pixels and never their values: they take a picture
+# in any mode. Every other operation gets the picture in its working mode.
+_GEOMETRY_OPS = {"resize", "crop", "rotate", "flip", "convert_format", "compress"}
+
+
+def working(img) -> Any:
+    """The picture as every operation but the geometric ones takes it: RGB,
+    or RGBA when it has transparency (grey with alpha, a palette with a
+    transparent colour). Deep grey is scaled to 8 bit, CMYK becomes RGB."""
+    if img.mode in ("RGB", "RGBA"):
+        return img
+    if img.mode in DEEP_GREY_MODES:
+        return deep_grey_to_l(img).convert("RGB")
+    return img.convert("RGBA" if has_transparency(img) else "RGB")
+
+
+def _is_grey(img) -> bool:
     import numpy as np
 
-    small = img.convert("RGB").copy()
+    arr = np.asarray(img)
+    return bool((arr[:, :, 0] == arr[:, :, 1]).all() and (arr[:, :, 1] == arr[:, :, 2]).all())
+
+
+# The modes each format the edit writes takes; a picture in another mode is
+# converted for the save, its transparency flattened on white where the format
+# keeps none. GIF keeps one transparent colour: Pillow writes an RGBA
+# picture's transparent part as that colour. TIFF takes every mode the tool
+# reads.
+_SAVE_MODES = {
+    "JPEG": {"L", "RGB", "CMYK"},
+    "BMP": {"1", "L", "P", "RGB"},
+    "WEBP": {"RGB", "RGBA"},
+    "GIF": {"L", "P", "RGBA"},
+    "PNG": {"1", "L", "LA", "I;16", "P", "RGB", "RGBA"},
+}
+FLATTENED = "Its transparency was filled with white. This format keeps none, so save it as .png to keep it."
+EIGHT_BIT = "It was a grey picture of more than 8 bits a channel and is saved with 8 bits."
+# A deep grey picture is read by its brightest value (``deep_grey_peak``), so
+# a dark one that truly fills 16 bits comes out brighter: the note says which
+# range was read, and a person can tell.
+_RANGES = {1.0: "0 to 1", 255.0: "0 to 255 (8 bits)", 1023.0: "0 to 1023 (10 bits)",
+           4095.0: "0 to 4095 (12 bits)", 65535.0: "0 to 65535 (16 bits)", 4294967295.0: "32 bits"}
+RANGE_READ = ("Its grey was read as {range}, the smallest range that holds its brightest value. "
+              "A dark picture that fills a wider range comes out brighter.")
+
+
+def saved_as(img, source_mode: str, fmt: str, read_peak: float | None = None) -> tuple[Any, list[str]]:
+    """The picture in a mode ``fmt`` keeps, and the notes the answer adds: a
+    grey source still grey after the edit is saved grey (L or LA); a format
+    with no transparency gets the picture on white. ``read_peak`` is the
+    range ``working`` read a deep grey source in, when it converted it at
+    the start."""
+    from PIL import Image
+
+    notes: list[str] = []
+    peak = read_peak
+    grey_source = source_mode in ("1", "L", "LA", *DEEP_GREY_MODES)
+    if img.mode in ("RGB", "RGBA") and grey_source and _is_grey(img):
+        img = img.convert("LA" if img.mode == "RGBA" else "L")
+    allowed = _SAVE_MODES.get(fmt)
+    # GIF and TIFF keep a palette's or grey picture's transparency only as RGBA.
+    if fmt in ("GIF", "TIFF") and img.mode in ("P", "PA", "LA", "La") and has_transparency(img):
+        img = img.convert("RGBA")
+    if allowed is not None:
+        if img.mode in DEEP_GREY_MODES and img.mode not in allowed:
+            # Rescaled by the range of the picture as it now is: a crop or a
+            # resize can leave a narrower one than the source's.
+            read = deep_grey_peak(img)
+            converted = deep_grey_to_16(img) if "I;16" in allowed else deep_grey_to_l(img)
+            if converted is not img and not (converted.mode == "I;16" and read == 65535.0):
+                peak = read
+            img = converted
+        # A palette in a format that keeps none of its transparency too.
+        if has_transparency(img) and "RGBA" not in allowed:
+            rgba = img.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            img = flat
+            notes.append(FLATTENED)
+        if img.mode not in allowed:
+            img = img.convert("RGBA" if "RGBA" in allowed and has_transparency(img) else
+                              "L" if img.mode in ("L", "LA") and "L" in allowed else "RGB")
+    if source_mode in DEEP_GREY_MODES:
+        if img.mode not in DEEP_GREY_MODES:
+            notes.append(EIGHT_BIT)
+        if peak is not None:
+            notes.append(RANGE_READ.format(range=_RANGES.get(peak, f"0 to {peak:g}")))
+    return img, notes
+
+
+def _tone_stats(img) -> dict:
+    """Compact luminance stats on a downsampled copy — cheap enough to run
+    before AND after every edit. A transparent pixel is no tone: only the
+    pixels that show count."""
+    import numpy as np
+
+    small = working(img).copy()
     small.thumbnail((256, 256))
     arr = np.asarray(small, dtype=np.float32)
     lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
     flat = lum.ravel()
+    if small.mode == "RGBA":
+        shown = arr[..., 3].ravel() > 0
+        flat = flat[shown] if shown.any() else flat
     return {
         "mean": float(flat.mean()),
         "median": float(np.median(flat)),
@@ -211,55 +312,69 @@ def _op_flip(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
 def _op_brightness(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageEnhance
 
-    job.img = ImageEnhance.Brightness(job.img).enhance(
-        float(op.get("factor", 1.0))
-    )
+    job.img = _on_colour(job.img, lambda rgb: ImageEnhance.Brightness(rgb).enhance(float(op.get("factor", 1.0))))
 
 
 def _op_contrast(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageEnhance
 
-    job.img = ImageEnhance.Contrast(job.img).enhance(
-        float(op.get("factor", 1.0))
-    )
+    job.img = _on_colour(job.img, lambda rgb: ImageEnhance.Contrast(rgb).enhance(float(op.get("factor", 1.0))))
 
 
 def _op_saturation(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageEnhance
 
-    job.img = ImageEnhance.Color(job.img).enhance(
-        float(op.get("factor", 1.0))
-    )
+    job.img = _on_colour(job.img, lambda rgb: ImageEnhance.Color(rgb).enhance(float(op.get("factor", 1.0))))
 
 
 def _op_sharpness(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageEnhance
 
-    job.img = ImageEnhance.Sharpness(job.img).enhance(
-        float(op.get("factor", 1.0))
-    )
+    job.img = _on_colour(job.img, lambda rgb: ImageEnhance.Sharpness(rgb).enhance(float(op.get("factor", 1.0))))
+
+
+def _on_colour(img, fn, *, spread: bool = False) -> Any:
+    """``img`` with ``fn`` run on its colour alone and its alpha put back as
+    it was: an alpha is never a tone. With ``spread`` (a filter that mixes
+    neighbours) the colour is weighted by its alpha first, so a hidden
+    pixel's colour never bleeds into the edge of what shows."""
+    import numpy as np
+    from PIL import Image
+
+    if img.mode != "RGBA":
+        return fn(img.convert("RGB"))
+    if not spread:
+        out = fn(img.convert("RGB")).convert("RGBA")
+        out.putalpha(img.getchannel("A"))
+        return out
+    rgba = np.asarray(img, dtype=np.float32)
+    alpha = rgba[:, :, 3:] / 255.0
+    weighted = Image.fromarray(np.clip(np.rint(rgba[:, :, :3] * alpha), 0, 255).astype(np.uint8), "RGB")
+    weight = Image.fromarray(np.clip(np.rint(alpha[:, :, 0] * 255), 0, 255).astype(np.uint8), "L")
+    colour = np.asarray(fn(weighted), dtype=np.float32)
+    spread_alpha = np.asarray(fn(weight.convert("RGB")).convert("L"), dtype=np.float32)[:, :, None] / 255.0
+    shown = np.where(spread_alpha > 1e-3, colour / np.maximum(spread_alpha, 1e-3), rgba[:, :, :3])
+    out = Image.fromarray(np.clip(np.rint(shown), 0, 255).astype(np.uint8), "RGB").convert("RGBA")
+    out.putalpha(img.getchannel("A"))
+    return out
 
 
 def _op_grayscale(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageOps
 
-    job.img = ImageOps.grayscale(job.img)
-    job.img = job.img.convert("RGB")
+    job.img = _on_colour(job.img, lambda rgb: ImageOps.grayscale(rgb).convert("RGB"))
 
 
 def _op_sepia(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import Image, ImageOps
 
-    gray = ImageOps.grayscale(job.img)
-    sepia = Image.merge(
-        "RGB",
-        (
-            gray.point(lambda x: min(255, int(x * 1.2))),
-            gray.point(lambda x: min(255, int(x * 1.0))),
-            gray.point(lambda x: min(255, int(x * 0.8))),
-        ),
-    )
-    job.img = sepia
+    def sepia(rgb):
+        gray = ImageOps.grayscale(rgb)
+        return Image.merge("RGB", (gray.point(lambda x: min(255, int(x * 1.2))),
+                                   gray.point(lambda x: min(255, int(x * 1.0))),
+                                   gray.point(lambda x: min(255, int(x * 0.8)))))
+
+    job.img = _on_colour(job.img, sepia)
 
 
 def _op_invert(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
@@ -278,33 +393,35 @@ def _op_blur(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageFilter
 
     radius = float(op.get("radius", 2))
-    job.img = job.img.filter(ImageFilter.GaussianBlur(radius=radius))
+    job.img = _on_colour(job.img, lambda rgb: rgb.filter(ImageFilter.GaussianBlur(radius=radius)), spread=True)
 
 
 def _op_sharpen(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageFilter
 
-    job.img = job.img.filter(ImageFilter.SHARPEN)
+    job.img = _on_colour(job.img, lambda rgb: rgb.filter(ImageFilter.SHARPEN))
 
 
 def _op_edge_enhance(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageFilter
 
-    job.img = job.img.filter(ImageFilter.EDGE_ENHANCE_MORE)
+    job.img = _on_colour(job.img, lambda rgb: rgb.filter(ImageFilter.EDGE_ENHANCE_MORE))
 
 
 def _op_emboss(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageFilter
 
-    job.img = job.img.filter(ImageFilter.EMBOSS)
+    job.img = _on_colour(job.img, lambda rgb: rgb.filter(ImageFilter.EMBOSS))
 
 
 def _op_auto_enhance(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageEnhance, ImageOps
 
-    job.img = ImageOps.autocontrast(job.img)
-    job.img = ImageEnhance.Color(job.img).enhance(1.1)
-    job.img = ImageEnhance.Sharpness(job.img).enhance(1.1)
+    def enhance(rgb):
+        rgb = ImageEnhance.Color(ImageOps.autocontrast(rgb)).enhance(1.1)
+        return ImageEnhance.Sharpness(rgb).enhance(1.1)
+
+    job.img = _on_colour(job.img, enhance)
 
 
 def _op_color_temperature(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
@@ -384,6 +501,10 @@ def _op_paste_image(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     with fh:
         overlay = Image.open(fh)
         overlay.load()
+    # A deep grey picture pastes by its own range, as the picture it lands on
+    # was read.
+    if overlay.mode in DEEP_GREY_MODES:
+        overlay = working(native_grey(overlay))
     x = int(op.get("x", 0))
     y = int(op.get("y", 0))
     if op.get("width"):
@@ -392,12 +513,19 @@ def _op_paste_image(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
         oh = int(overlay.height * ratio)
         overlay = overlay.resize((ow, oh), Image.LANCZOS)
     opacity = float(op.get("opacity", 1.0))
-    if opacity < 1.0:
+    if opacity < 1.0 or (overlay.mode != "RGBA" and has_transparency(overlay)):
         overlay = overlay.convert("RGBA")
+    if opacity < 1.0:
         alpha = overlay.split()[3]
         alpha = alpha.point(lambda a, opacity=opacity: int(a * opacity))
         overlay.putalpha(alpha)
-    if overlay.mode == "RGBA":
+    if overlay.mode == "RGBA" and job.img.mode == "RGBA":
+        # A paste masked by the picture mixes the alpha band too, so a solid
+        # pixel under a half see-through one would end half see-through.
+        layer = Image.new("RGBA", job.img.size, (0, 0, 0, 0))
+        layer.paste(overlay, (x, y))
+        job.img = Image.alpha_composite(job.img, layer)
+    elif overlay.mode == "RGBA":
         job.img.paste(overlay, (x, y), overlay)
     else:
         job.img.paste(overlay, (x, y))
@@ -426,55 +554,68 @@ def _op_add_watermark(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     draw.text(
         (x, y), txt, fill=(128, 128, 128, alpha_val), font=font
     )
-    if job.img.mode != "RGBA":
-        job.img = job.img.convert("RGBA")
-    job.img = Image.alpha_composite(job.img, watermark)
-    job.img = job.img.convert("RGB")
+    had_alpha = job.img.mode == "RGBA"
+    job.img = Image.alpha_composite(job.img.convert("RGBA"), watermark)
+    if not had_alpha:
+        job.img = job.img.convert("RGB")
+
+
+def _region(op: dict, img) -> tuple[int, int, int, int] | None:
+    """The rectangle an operation names, ``(left, top, right, bottom)`` clamped
+    to the picture: ``x, y, width, height`` or ``left, top, right, bottom``
+    (pixels from the top left), None when it names none. A rectangle that
+    mixes the two sets, or leaves no pixel of the picture, is refused."""
+    x, y, width, height = op.get("x"), op.get("y"), op.get("width"), op.get("height")
+    edges = op.get("left"), op.get("top"), op.get("right"), op.get("bottom")
+    if all(v is None for v in (x, y, width, height, *edges)):
+        return None
+    if any(v is not None for v in (x, y, width, height)) and any(v is not None for v in edges):
+        raise OpError(Code.BAD_VALUE, "the rectangle mixes x, y, width and height with left, top, right and bottom",
+                      location="x", hint="Give one set: x, y, width and height, or left, top, right and bottom.")
+    if any(v is not None for v in (x, y, width, height)):
+        left, top = int(x or 0), int(y or 0)
+        right = left + int(100 if width is None else width)
+        bottom = top + int(100 if height is None else height)
+    else:
+        left, top = int(edges[0] or 0), int(edges[1] or 0)
+        right = int(left + 100 if edges[2] is None else edges[2])
+        bottom = int(top + 100 if edges[3] is None else edges[3])
+    box = (max(0, left), max(0, top), min(img.width, right), min(img.height, bottom))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        raise OpError(Code.BAD_VALUE, f"the rectangle {left},{top} to {right},{bottom} leaves no pixel of the "
+                      f"{img.width}x{img.height} picture", location="x",
+                      hint="Give a rectangle inside the picture, counted in pixels from its top left.")
+    return box
 
 
 def _op_remove_background(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import Image
 
-    job.img = (job.segment or _segment)(job.img)
-    # rembg returns RGBA with transparent background
-    if job.img.mode != "RGBA":
-        job.img = job.img.convert("RGBA")
-    # If user wants a specific background color instead of transparent
+    box = _region(op, job.img)
+    if box is None:
+        job.img = (job.segment or _segment)(job.img).convert("RGBA")
+    else:
+        # The subject is cut inside the rectangle and put back where it was
+        # on a transparent picture of the photo's size: the rest goes too.
+        cut = (job.segment or _segment)(job.img.crop(box)).convert("RGBA")
+        whole_picture = Image.new("RGBA", job.img.size, (0, 0, 0, 0))
+        whole_picture.paste(cut, box[:2])
+        job.img = whole_picture
     bg_color = op.get("background_color")
     if bg_color:
         bg = Image.new("RGB", job.img.size, _rgb(bg_color))
-        bg.paste(job.img, mask=job.img.split()[3])
+        bg.paste(job.img, mask=job.img.getchannel("A"))
         job.img = bg
 
 
 def _op_blur_region(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
     from PIL import ImageFilter
 
-    # Blur a rectangular region (privacy: faces, plates, addresses)
-    # Accept both (left,top,right,bottom) and (x,y,width,height) formats
-    if op.get("x") is not None or op.get("width") is not None:
-        x = int(op.get("x", 0))
-        y = int(op.get("y", 0))
-        w = int(op.get("width", 100))
-        h = int(op.get("height", 100))
-        left, top_coord, right, bottom = x, y, x + w, y + h
-    else:
-        left = int(op.get("left", 0))
-        top_coord = int(op.get("top", 0))
-        right = int(op.get("right", left + 100))
-        bottom = int(op.get("bottom", top_coord + 100))
-    # Clamp to image bounds
-    left = max(0, min(left, job.img.width))
-    top_coord = max(0, min(top_coord, job.img.height))
-    right = max(left + 1, min(right, job.img.width))
-    bottom = max(top_coord + 1, min(bottom, job.img.height))
+    box = _region(op, job.img) or (0, 0, min(100, job.img.width), min(100, job.img.height))
     radius = float(op.get("radius", 15))
-    # Crop region, blur, paste back
-    region = job.img.crop((left, top_coord, right, bottom))
-    region = region.filter(
-        ImageFilter.GaussianBlur(radius=radius)
-    )
-    job.img.paste(region, (left, top_coord))
+    region = _on_colour(job.img.crop(box), lambda rgb: rgb.filter(ImageFilter.GaussianBlur(radius=radius)),
+                        spread=True)
+    job.img.paste(region, box[:2])
 
 
 def _op_compress(job: _ImageEdit, ctx: OpCtx, op: dict) -> None:
@@ -616,9 +757,13 @@ CATALOG = Catalog("edit_image", [
     OpSpec("add_watermark", _op_add_watermark, (_k("text", ("str",), "WATERMARK"), _k("opacity", ("float",), 0.3, "0-1")),
            "EFFECTS", examples=({"op": "add_watermark", "text": "ΔΕΙΓΜΑ"},)),
     OpSpec("remove_background", _op_remove_background, (
-        _k("background_color", _COLOR_KEY, help="a colour behind the subject; transparent PNG when left out"),),
-        "EFFECTS", note="AI segmentation; the result has a transparent background unless background_color is given.",
-        examples=({"op": "remove_background", "background_color": "white"},)),
+        _k("background_color", _COLOR_KEY, help="a colour behind the subject; transparent PNG when left out"),
+        *(_k(n, _PX, help="px") for n in ("x", "y", "width", "height", "left", "top", "right", "bottom"))),
+        "EFFECTS", note="AI segmentation; the result has a transparent background unless background_color is given. "
+                        "With a rectangle (x, y, width, height or left, top, right, bottom) the subject is cut "
+                        "inside it and the picture keeps its size, the rest transparent.",
+        examples=({"op": "remove_background", "background_color": "white"},
+                  {"op": "remove_background", "x": 4, "y": 2, "width": 20, "height": 16})),
     OpSpec("blur_region", _op_blur_region, (
         *(_k(n, _PX, help="px") for n in ("x", "y", "width", "height", "left", "top", "right", "bottom")),
         _k("radius", ("float",), 15, "blur strength", aliases=("intensity", "strength"))),
@@ -664,7 +809,7 @@ def _open_image(path: str) -> Any:
         img.load()
     # EXIF orientation applied, so the pixels match what a viewer shows and
     # a manual rotation does not fight the tag.
-    img = ImageOps.exif_transpose(img) or img
+    img = native_grey(ImageOps.exif_transpose(img) or img)
     if img.mode in ("RGBA", "P"):
         has_alpha = img.mode == "RGBA" or (img.mode == "P" and "transparency" in img.info)
         if not has_alpha:
@@ -704,11 +849,13 @@ def _edit_image_core(path: str, out: str, ops: list, *, best_effort: bool, new_f
     from results import render_outcome
 
     img = _open_image(path)
+    source_mode = img.mode
+    read_peak = None
     has_tonal_op = any(op.get("op") in _TONAL_OPS for _, op in ops)
-    # The tonal operations rebuild the image from 8-bit data in its own mode,
-    # which a 1-bit image cannot take.
-    if has_tonal_op and img.mode == "1":
-        img = img.convert("L")
+    if any(op.get("op") not in _GEOMETRY_OPS for _, op in ops):
+        if img.mode in DEEP_GREY_MODES:
+            read_peak = deep_grey_peak(img)
+        img = working(img)
     before_stats = _tone_stats(img) if has_tonal_op else None
     job = _ImageEdit(img, out, targets=targets)
     outcome = run_batch(ops, CATALOG, job, best_effort=best_effort, create_new=new_file, rejected=rejected,
@@ -722,8 +869,7 @@ def _edit_image_core(path: str, out: str, ops: list, *, best_effort: bool, new_f
         return _EditedImage(f"Nothing saved: {_to_agents_relative(out)} was not written. The output format "
                             f"'{Path(out).suffix}' is not one edit_image writes: use png, jpg, webp, tiff or bmp.",
                             False)
-    if save_format == "JPEG" and img.mode == "RGBA":
-        img = img.convert("RGB")
+    img, save_notes = saved_as(img, source_mode, save_format, read_peak)
     # Beneath the mount, no link followed: a link at the output name is
     # replaced, a link on the way refuses the write.
     with safe_open_write(out) as fh:
@@ -731,12 +877,11 @@ def _edit_image_core(path: str, out: str, ops: list, *, best_effort: bool, new_f
     buf = io.BytesIO()
     preview_img = img.copy()
     preview_img.thumbnail((1568, 1568), Image.LANCZOS)
-    if preview_img.mode == "RGBA":
-        preview_img = preview_img.convert("RGB")
-    preview_img.save(buf, format="JPEG", quality=85)
+    preview_rgb(preview_img).save(buf, format="JPEG", quality=85)
     text = render_outcome(outcome, kind="Image", path=out, saved=True, existed=existed)
     first, _, rest = text.partition("\n")
-    text = f"{first}\nSize: {img.width}x{img.height} px" + (f"\n{rest}" if rest else "")
+    text = (f"{first}\nSize: {img.width}x{img.height} px" + "".join(f"\n{note}" for note in save_notes)
+            + (f"\n{rest}" if rest else ""))
     if before_stats is not None:
         text += "\n" + _tone_check_line(before_stats, _tone_stats(img))
     return _EditedImage(text, True, out, img.width, img.height, buf.getvalue())
@@ -842,9 +987,16 @@ def _analyze_image_core(path: str) -> str:
         raw_img = Image.open(fh)
         raw_img.load()
         file_size = os.fstat(fh.fileno()).st_size
-    img = raw_img.convert("RGB")
+    shown = working(native_grey(raw_img))
+    img = shown.convert("RGB")
     arr = np.array(img, dtype=np.float32)
-    stat = ImageStat.Stat(img)
+    # A transparent pixel is no tone: as the Tone check, only what shows counts.
+    mask = None
+    if shown.mode == "RGBA":
+        alpha = np.asarray(shown.getchannel("A")) > 0
+        if alpha.any() and not alpha.all():
+            mask = alpha
+    stat = ImageStat.Stat(img, None if mask is None else Image.fromarray(mask.astype(np.uint8) * 255, "L"))
 
     # --- File info ---
     if file_size > 1_000_000:
@@ -918,7 +1070,7 @@ def _analyze_image_core(path: str) -> str:
 
     # --- Luminance analysis ---
     lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    lum_flat = lum.flatten()
+    lum_flat = lum.flatten() if mask is None else lum[mask]
     p = np.percentile(lum_flat, [1, 5, 25, 50, 75, 95, 99])
 
     shadows_pct = (lum_flat < 64).sum() / lum_flat.size * 100

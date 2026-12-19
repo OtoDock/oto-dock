@@ -191,6 +191,35 @@ class TestParserAccepts:
         })
         assert decls[0].relative_anchor == "/users"
 
+    def test_web_address_is_off_unless_declared(self):
+        decls = _parse_or_raise({
+            "show": {"source": {"mode": "read", "web_address": True}, "poster": {"web_address": False},
+                     "path": {"mode": "read"}},
+        })
+        assert {d.json_path: d.web_address for d in decls} == {"source": True, "poster": False, "path": False}
+
+    @pytest.mark.parametrize("mark", ["true", 1, 0, None, "", []])
+    def test_web_address_takes_true_or_false_alone(self, mark):
+        with pytest.raises(ValueError, match="web_address must be true or false"):
+            _parse_or_raise({"show": {"source": {"web_address": mark}}})
+
+    def test_web_address_needs_mode_read(self):
+        with pytest.raises(ValueError, match="web_address needs mode read, got 'write'"):
+            _parse_or_raise({"save": {"path": {"mode": "write", "web_address": True}}})
+        assert _parse_or_raise({"save": {"path": {"mode": "write", "web_address": False}}})[0].mode == "write"
+
+    @pytest.mark.parametrize("anchor", ["workspace", "/workspace", "/users", "workspace:generated-assets",
+                                        "workspace:images", "workspace:a.b_c-1"])
+    def test_relative_anchor_is_a_sandbox_folder_or_the_workspace(self, anchor):
+        assert _parse_or_raise({"t": {"p": {"relative_anchor": anchor}}})[0].relative_anchor == anchor
+
+    @pytest.mark.parametrize("anchor", ["Workspace", "workspace/ui", "user_root", "ui", ["/workspace"], 5,
+                                        "workspace:", "workspace:..", "workspace:.", "workspace:a/b",
+                                        "workspace:a\\b", "workspace:" + "a" * 65, "Workspace:images"])
+    def test_relative_anchor_takes_nothing_else(self, anchor):
+        with pytest.raises(ValueError, match="relative_anchor must start with '/', be workspace"):
+            _parse_or_raise({"t": {"p": {"relative_anchor": anchor}}})
+
     def test_nested_jsonpath_preserved(self):
         decls = _parse_or_raise({
             "tool": {

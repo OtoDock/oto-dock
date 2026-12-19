@@ -6,6 +6,7 @@ import type { SiteKind } from '../lib/placement'
 import { appKind, type AppKindName } from '../lib/kinds/app'
 import type { DeployState } from '../lib/status/appDeploy'
 import type { AppServerState } from '../lib/status/appServer'
+import { RUN_STATUS } from '../lib/status/run'
 import { isRecord } from '../lib/json/guards'
 import { pacedWaitMs, sendPaced } from '../lib/sendPaced'
 import { withMessage, apiJson, apiOk, apiResponse, raiseApiError } from '../lib/http/apiJson'
@@ -44,15 +45,23 @@ export interface AppAction {
   args_schema?: AppArgsSchema
   /** mcp_tool only: whether the target MCP is currently assigned+enabled. */
   mcp_available?: boolean
+  /** setup.status only: the tools the page sees the standing of without
+   *  needing them. Nothing switches them on or asks for them. */
+  mcps?: string[]
+  /** The name a person reads for each of `mcps`. Absent on an older proxy. */
+  mcp_labels?: Record<string, string>
   /** data_feed only: the read-only platform feed the page may subscribe to
       (otodock.feed) — answered by the host page, viewer-scoped. */
   feed?: string
   /** The role a viewer needs for this action; absent = every viewer. */
   min_role?: ActionFloor
-  /** fire_task only: the checks (by name) the press attaches to the run (CHECKS.md). */
+  /** fire_task only: the checks (by name) the press attaches to the run. */
   checks?: string[]
   /** send_prompt only: the button always starts a new chat with the agent. */
   new_chat?: boolean
+  /** send_prompt only: the argument that carries an item's key; the press
+   *  goes to the chat that item is linked to. */
+  chat_of?: string
 }
 
 /** A prompt button's press, as the frame hands it to the page that delivers it. */
@@ -61,9 +70,10 @@ export interface AppPromptAction {
   label: string
   prompt: string
   new_chat?: boolean
+  chat_of?: string
 }
 
-/** The manifest's other blocks (APPS.md "Handlers", "Bindings") as the
+/** The manifest's other blocks as the
  * approval card renders them; each is absent or empty until declared. */
 export interface AppHandlers {
   on_schedule?: Record<string, { cron: string }>
@@ -78,21 +88,22 @@ export interface AppExports {
 }
 export interface AppBinding { name: string; agent: string; app: string }
 export interface AppRequires { mcps?: string[]; providers?: string[] }
-/** APPS.md "Steps": the handlers that run a script where the agent's
+/** Steps: the handlers that run a script where the agent's
  * sessions run; `sha256` is the content the approval signs. */
 export interface AppStep { run: string; timeout?: number; sha256?: string }
 export type AppSteps = Record<string, AppStep>
 /** Where the steps would run, in the card's words. */
 export interface AppStepTarget { kind: SiteKind; name?: string }
 export interface AppRequiresStatus {
-  mcps: { name: string; assigned: boolean }[]
+  /** `label`: the name a person reads for the tool; absent on an older proxy. */
+  mcps: { name: string; label?: string; assigned: boolean }[]
   /** `account` and `identity` (whose account the buttons run with: the
    * agent's for a shared app, the owner's for a personal one) since 1.7;
    * absent on an older proxy. */
   providers: { provider: string; mcp: string; connected: boolean; account?: string; identity?: 'you' | 'the owner' | 'the agent' | '' }[]
 }
 
-/** APPS.md "Secrets" (since 1.7): a declared secret is a NAME a person sets
+/** Secrets (since 1.7): a declared secret is a NAME a person sets
  * a value for after the deploy — never the agent, never a value in the
  * manifest. `sends_to` says the platform adds it to the app's calls to
  * that egress host (the server never sees it); `env` says the server reads
@@ -107,11 +118,21 @@ export interface AppSecret {
   env?: boolean
   set?: boolean
   declared?: boolean
+  /** Declared by the live release alone: the row holds another release's manifest. */
+  live_only?: boolean
   set_by?: string
   updated_at?: string
 }
 
-/** APPS.md "Inbound hooks" (since 1.7): a public route a vendor's signed
+/** What the live release's own app.json lacks: it cannot be read
+ * (`live_damaged`), or today's rules leave entries of it out (`live_dropped`).
+ * Absent on an older proxy. */
+export interface LiveCopyState {
+  live_damaged?: boolean
+  live_dropped?: string[]
+}
+
+/** Inbound hooks (since 1.7): a public route a vendor's signed
  * events wake a handler through — the scheme, the declared secret it is
  * verified with and the handler; `header` / `prefix` for `hmac_sha256`,
  * `id_header` for `hmac_sha256` and `bearer`. */
@@ -128,6 +149,8 @@ export interface PinnedApp {
   id: string
   slug: string
   title: string
+  /** What the app is for, one line from its app.json ('' until its next deploy). */
+  description?: string
   scope: 'shared' | 'personal'
   /** Where the pin lives: the standing apps strip, or a chat/project Dock. */
   pin_scope?: 'standing' | 'chat' | 'project'
@@ -144,16 +167,20 @@ export interface PinnedApp {
   approval_stale: boolean
   can_approve: boolean
   can_manage: boolean
+  /** Whether this viewer sets, changes and removes the app's keys: an admin,
+   * a personal app's owner, a manager of a shared one's agent. An editor
+   * reads their state only. Absent on an older proxy (`can_manage` then). */
+  can_set_secrets?: boolean
   /** This viewer parked the shared app off their own strip (per-user hide —
    * the row still returns so the hidden affordance can restore it). */
   hidden_for_me: boolean
-  /** Another user's personal app this viewer holds a share on (SHARING.md):
+  /** Another user's personal app this viewer holds a share on:
    * never managed, hidden through the share. */
   granted?: boolean
   /** The viewer's own share on this row (`GET /v1/apps/{id}` only, for the
    * page's hide), when a person share admits them. */
   share_id?: string
-  /** An app of another agent placed here by a share (SHARING.md): the kind
+  /** An app of another agent placed here by a share: the kind
    * of share, where it comes from, the agent it sits in for this viewer,
    * the role the share gives them, and whether they may remove it from
    * this agent. A placed row is never managed here. */
@@ -167,6 +194,9 @@ export interface PinnedApp {
     shared_by: string
     shared_by_name: string
     can_remove: boolean
+    /** The viewer's own share of the app beside a team's row: theirs to
+     *  remove, the app staying through the team's placement. */
+    own_share_id?: string | null
   }
   /** The role this viewer's action floors are judged against. */
   viewer_role?: EffectiveRole
@@ -175,7 +205,7 @@ export interface PinnedApp {
   /** A previous release exists to roll back to. */
   has_previous_release?: boolean
   /** A single html file, or a folder with a client and maybe a server
-   * (APPS.md; the facts per kind in lib/kinds/app.ts). */
+   * (the facts per kind in lib/kinds/app.ts). */
   kind?: AppKindName
   /** The tree hash the client document is addressed by (folder apps). */
   release_sha?: string
@@ -203,25 +233,32 @@ export interface PinnedApp {
    * member of its department installed from the template the binding
    * names), beside the declaration, never inside it. */
   bindings_follow?: string[]
+  /** Each binding's name with the agent it reaches there (a catalog
+   * app's install preview), beside the declaration, never inside it. */
+  bindings_reach?: Record<string, string>
   requires?: AppRequires
   requires_status?: AppRequiresStatus
   /** The server's "nothing to approve": no actions and no block. Absent on
    * an older proxy, where the actions alone decide. */
   manifest_empty?: boolean
-  /** APPS.md "Steps" (since 1.7): the scripts, where they run, whether a
+  /** Steps (since 1.7): the scripts, where they run, whether a
    * live external link reaches the app, and whether only a manager may
    * approve (a shared app whose scripts receive the agent's accounts). */
   steps?: AppSteps
   step_target?: AppStepTarget
   has_live_link?: boolean
   steps_need_manager?: boolean
-  /** APPS.md "Secrets" (since 1.7): the declared names with whether each
+  /** An approved shared app whose scripts get the agent's accounts only once
+   *  a manager approves it: the approval was not a manager's. Absent on an
+   *  older proxy. */
+  steps_wait?: boolean
+  /** Secrets (since 1.7): the declared names with whether each
    * is set — the card's Secrets group. Absent on an older proxy. */
   secrets?: AppSecret[]
-  /** APPS.md "Inbound hooks" (since 1.7): the public routes a vendor may
+  /** Inbound hooks (since 1.7): the public routes a vendor may
    * call, by hook name. Absent on an older proxy. */
   inbound?: Record<string, AppInboundHook>
-  /** APPS.md "External links" (since 1.7): what a link may do — the hosts
+  /** External links (since 1.7): what a link may do — the hosts
    * the host page may open in a new tab, the app's API paths whose calls
    * from a link need a bot check, and the session cookie's lifetime. Every
    * key present with its default; absent on an older proxy. */
@@ -233,30 +270,83 @@ export interface PinnedApp {
   follows?: AppFollows
 }
 
+export interface PendingPrompt {
+  name: string
+  old: string
+  new: string
+  kept?: string
+}
+
 export interface AppFollows {
+  /** A copy of a community catalog app: `agent` is '', `agent_name` the
+   *  catalog's, `release` 0, and `version` the catalog's version it stands
+   *  at ('' once changed here); the offer names a version, never a release. */
+  catalog?: boolean
   agent: string
   agent_name: string
   slug: string
   release: number
+  version?: string
   exists: boolean
   /** This app's release an update from the source cut and holds for approval (0 when none). */
   held_release?: number
+  /** Who approved the source's buttons, and when (ISO; '' for an approval
+   *  from before 2.1). Present only while that approval stands. */
+  approved_by_name?: string
+  approved_at?: string
+  /** The prompts the waiting release writes when it goes live: each task's
+   *  name, its prompt now and the one it gets, and `kept`, the sentence, when
+   *  it keeps its own (a person changed it since the press, or this viewer
+   *  may not change that task). */
+  pending_prompts?: PendingPrompt[]
   can_take: boolean
-  /** The release offered; in `asked`, `path` is where it is unpacked. */
-  update: { release: number; mode: 'update' | 'merge' | 'asked'; path?: string } | null
+  /** The release offered (a catalog copy's: 0, with its `version`); in
+   *  `asked`, `path` is where it is unpacked, `base_path` where the release
+   *  this copy stands at is, when it was kept, and `ask` the request for the
+   *  agent, as the platform writes it. */
+  update: { release: number; version?: string; mode: 'update' | 'merge' | 'asked'; path?: string; base_release?: number; base_path?: string; ask?: string } | null
+}
+
+/** What outside people reach: the routes of the app's server a link's
+ * visitor may call and the keys of its state document a link's page reads. */
+export interface AppReach {
+  routes: string[]
+  state: string[]
+  /** A link's visitors may be shown the media the app holds. */
+  media?: boolean
 }
 
 export interface AppExternal {
+  /** The manifest's list (the waiting one while a release waits); null when it has none. */
+  reach?: AppReach | null
   links: string[]
   challenge: string[]
   session_days: number
+  /** Every release waits for a manager of the agent: the app reads a workspace folder and is open to outside people. */
+  manager_approves?: boolean
+  /** The server's word on a new link: the release that serves opens something to outside people. */
+  outside_open?: boolean
+  /** Why it opens nothing, "" while it opens something. */
+  outside_shut?: AppOutsideShut
+  /** The folders the app's own media were copied from; absent when it holds none. */
+  media_from?: string[]
+  /** The record of its media cannot be read. */
+  media_damaged?: boolean
+  /** How many copies its media hold, and their bytes (0 when the record cannot be read). */
+  media_count?: number
+  media_size?: number
+  /** The viewer may remove all of its media (a manager, an admin, a personal app's owner). */
+  may_clear_media?: boolean
 }
+
+/** Why an app's release that serves opens nothing to outside people. */
+export type AppOutsideShut = '' | 'nolist' | 'closed' | 'rolled_back' | 'record'
 
 /** The ten-minute viewer claim a folder app's page sends with its own API
  * calls; minted for a person at the keyboard, posted into the frame. */
 /** The viewer claim a folder app's page sends with its own calls. `preview`
  * (an approver looking at the working copy) names the preview copy's own
- * server, so the copy's page talks to the copy's data (APPS.md). */
+ * server, so the copy's page talks to the copy's data. */
 export async function mintViewerToken(appId: string, opts: { preview?: boolean } = {}): Promise<{ token: string; exp: number; ttl: number }> {
   return apiJson<{ token: string; exp: number; ttl: number }>(`/v1/apps/${appId}/viewer-token${opts.preview ? '?preview=1' : ''}`, { method: 'POST' }, 'Could not sign you in to the app')
 }
@@ -267,8 +357,18 @@ export async function fetchAppLogs(appId: string, tail = 200): Promise<{ log: st
 }
 
 /** A folder app's deploy state: the live and pending releases and what the
- * pending one changes (APPS.md "Deploy pipeline"). */
-export interface DeployStatus {
+ * pending one changes. */
+/** Why a waiting release takes an app's secrets to a program no person
+ *  approved with them (the proxy's `releases.SECRETS_*`). */
+export const SECRETS_REASON = {
+  SERVER: 'server',
+  GIVEN: 'given',
+  PROGRAM: 'program',
+  DECLARED: 'declared',
+} as const
+export type SecretsReason = (typeof SECRETS_REASON)[keyof typeof SECRETS_REASON]
+
+export interface DeployStatus extends LiveCopyState {
   deploy_state: DeployState
   release: number
   pending_release: number
@@ -279,7 +379,7 @@ export interface DeployStatus {
   error: string
   retry_after: number
   changes?: { added: string[]; removed: string[]; changed: string[] }
-  /** APPS.md "Secrets": each declared name with whether it is set, and why
+  /** Secrets: each declared name with whether it is set, and why
    * the release waits when a required one is not ("X is not set"); empty
    * when nothing waits. Absent on an older proxy. */
   secrets?: AppSecret[]
@@ -291,9 +391,23 @@ export interface DeployStatus {
   /** The pending release has a server and the live one has none, so it
    * waits for a person whatever else changed. Absent on an older proxy. */
   adds_server?: boolean
+  /** The files of the app's own program the pending release changes, for an
+   * app that holds secrets: it waits for a person whatever the switch says.
+   * Absent when none changed, and on an older proxy. */
+  server_changed?: string[]
+  /** The pending release brings the app's secrets to a changed program or a
+   * new server: a manager of the agent approves it, the owner a personal
+   * app's. Absent otherwise, and on an older proxy. */
+  brings_secrets?: boolean
+  /** Why it does (`SECRETS_REASON`): it brings a server, gives secrets to an
+   * app whose live release holds none, changes the program, or changes how
+   * the secrets reach it. Absent with `brings_secrets`, and on an older proxy. */
+  secrets_reason?: SecretsReason
   /** The waiting copy's tree hash: the card's click sends it back, so a copy
    * that took the same number since is refused. Absent on an older proxy. */
   pending_sha?: string
+  /** The copy that sent this waiting release back to its source. */
+  sent_back?: { agent: string; agent_name: string }
 }
 
 export const useDeployStatus = (appId: string | undefined, enabled = true) =>
@@ -338,16 +452,17 @@ export const useApproveDeploy = (agent: string) => useDeployDecision(agent, 'app
 export const useRejectDeploy = (agent: string) => useDeployDecision(agent, 'reject')
 
 /** The app's declared secrets with whether each is set, who set it and when
- * (APPS.md "Secrets") — the settings panel's list. Names only: no route ever
+ * — the settings panel's list. Names only: no route ever
  * returns a value. */
 export const useAppSecrets = (appId: string | undefined, enabled = true) =>
   useQuery({
     queryKey: ['app-secrets', appId],
-    queryFn: async (): Promise<{ secrets: AppSecret[]; waiting: string }> => {
-      const body = await apiJson<{ secrets?: AppSecret[]; waiting?: string } | null>(
+    queryFn: async (): Promise<{ secrets: AppSecret[]; waiting: string } & LiveCopyState> => {
+      const body = await apiJson<({ secrets?: AppSecret[]; waiting?: string } & LiveCopyState) | null>(
         `/v1/apps/${appId}/secrets`, {}, 'secrets unavailable',
       )
-      return { secrets: body?.secrets ?? [], waiting: body?.waiting ?? '' }
+      return { secrets: body?.secrets ?? [], waiting: body?.waiting ?? '',
+        live_damaged: body?.live_damaged, live_dropped: body?.live_dropped }
     },
     enabled: !!appId && enabled,
   })
@@ -402,6 +517,21 @@ export const usePurgeApp = (agent: string) => {
   })
 }
 
+/** "Remove all media": every copy in the app's own media, its record and
+ * its addresses. A manager's, an admin's or a personal app's owner's. */
+export const useClearAppMedia = (agent: string) => {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async (appId: string) => {
+      await apiOk(`/v1/apps/${appId}/media/clear`, { method: 'POST' }, 'the media were not removed')
+    },
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ['apps', agent] })
+      qc.invalidateQueries({ queryKey: ['app'] })
+    },
+  })
+}
+
 /** A Dock FILE pin — a reference only: the Dock reads the content through
  * the files API, where the viewer's own role decides what renders. */
 export interface PinnedFileRef {
@@ -433,20 +563,22 @@ export const useChatPins = (chatId: string | undefined) =>
 
 /** One app row for the full-screen page — the list shape plus its agent and
  * (chat-scoped pins) its chat. Denied is the same 404 as missing. */
+export async function fetchApp(appId: string): Promise<(PinnedApp & { agent: string; chat_id: string }) | null> {
+  const res = await apiResponse(`/v1/apps/${appId}`, {}, 'Could not load the app')
+  if (res.status === 404) return null
+  if (!res.ok) await raiseApiError(res, 'Could not load the app')
+  return res.json()
+}
+
 export const useApp = (appId: string | undefined, { enabled = true }: { enabled?: boolean } = {}) =>
   useQuery({
     queryKey: ['app', appId],
-    queryFn: async (): Promise<(PinnedApp & { agent: string; chat_id: string }) | null> => {
-      const res = await apiResponse(`/v1/apps/${appId}`, {}, 'Could not load the app')
-      if (res.status === 404) return null
-      if (!res.ok) await raiseApiError(res, 'Could not load the app')
-      return res.json()
-    },
+    queryFn: () => fetchApp(appId as string),
     enabled: !!appId && enabled,
     staleTime: 30_000,
   })
 
-/** The app's state document (APPS.md "Live apps"), written by the
+/** The app's state document, written by the
  * agent and read by the page. */
 export interface AppState {
   doc: Record<string, unknown>
@@ -546,8 +678,8 @@ export const useUnhideAppForMe = (agent: string) => {
   })
 }
 
-/** A platform-catalog feed snapshot for one app's viewer (APPS.md
- * "Platform catalog"): the rows and the sequence number deltas continue from. */
+/** A platform-catalog feed snapshot for one app's viewer:
+ * the rows and the sequence number deltas continue from. */
 export interface CatalogSnapshot {
   rows: Record<string, unknown>[]
   seq: number
@@ -621,10 +753,20 @@ export interface FollowResult {
   status: string
   mode?: string
   release: number
+  /** A catalog copy's move: the catalog's version it carries. */
+  version?: string
   source_release?: number
   path?: string
+  /** A staged merge's base: the source's release this copy stands at. */
+  base_release?: number
+  base_path?: string
   text: string
+  /** A staged merge's request for the agent, as the platform writes it. */
+  ask?: string
 }
+
+/** What the follow card's buttons ask of `follow/take`. */
+export type FollowMove = 'update' | 'merge' | 'replace'
 
 const invalidateApps = (qc: ReturnType<typeof useQueryClient>, agent: string) => {
   qc.invalidateQueries({ queryKey: ['apps', agent] })
@@ -633,11 +775,13 @@ const invalidateApps = (qc: ReturnType<typeof useQueryClient>, agent: string) =>
 }
 
 /** The source's newer release onto this app (`update`), or unpacked beside
- * it for the agent to merge (`merge`); a person at the keyboard. */
+ * it for the agent to merge (`merge`); a catalog copy changed here may take
+ * the catalog's version over its changes (`replace`, held for approval). A
+ * person at the keyboard. */
 export const useTakeRelease = (agent: string) => {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: async ({ appId, mode }: { appId: string; mode: 'update' | 'merge' }): Promise<FollowResult> =>
+    mutationFn: async ({ appId, mode }: { appId: string; mode: FollowMove }): Promise<FollowResult> =>
       apiJson<FollowResult>(`/v1/apps/${appId}/follow/take`, { method: 'POST', json: { mode } }, 'The update failed'),
     onSettled: () => invalidateApps(qc, agent),
   })
@@ -680,12 +824,40 @@ export interface AppActionResult {
   status: string
   reason?: string
   result?: string
+  /** An mcp_tool button's structured answer, when its tool gave one. */
+  structured?: Record<string, unknown>
   run_id?: string
   /** A refusal's HTTP status. */
   code?: number
   /** A call the platform paced and a host may send again: how long until
    *  it would pass (a task pressed twice inside its own gap names none). */
   retry_after_ms?: number
+  /** A press past its wait (``status: 'running'``): the job this host reads
+   *  until its end, then hands the page the press's own answer. */
+  job?: string
+}
+
+/** How often a press's job is read: every 2 s for its first minute, then
+ *  every 10 s, for two hours at most (a tool's longest limit and more). */
+const JOB_READ_FIRST_MS = 2_000
+const JOB_READ_LATER_MS = 10_000
+const JOB_READ_FOR_MS = 2 * 60 * 60 * 1000
+
+/** A press's job read until it ends: the press's own answer, as a press
+ *  that answered in its wait gives it. */
+export async function followPressJob(appId: string, jobId: string,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<AppActionResult> {
+  const started = Date.now()
+  while (Date.now() - started < JOB_READ_FOR_MS) {
+    await wait(Date.now() - started < 60_000 ? JOB_READ_FIRST_MS : JOB_READ_LATER_MS)
+    const res = await apiFetch(`/v1/apps/${appId}/jobs/${encodeURIComponent(jobId)}`).catch(() => null)
+    if (!res) continue
+    if (res.status === 404) return { status: 'error', reason: "The tool's answer is no longer there. Check whether it was made." }
+    if (!res.ok) continue
+    const out = await res.json().catch(() => null)
+    if (isRecord(out) && typeof out.status === 'string' && out.status !== RUN_STATUS.RUNNING) return out as unknown as AppActionResult
+  }
+  return { status: 'error', reason: 'The tool did not answer within two hours.' }
 }
 
 /** A streamed batch line: one call's result, keyed by its id. */
@@ -725,12 +897,20 @@ export async function fireAppActions(
     if (!line.trim()) return
     let row: unknown
     try { row = JSON.parse(line) } catch { return }
-    if (isActionLine(row)) settle(row.call_id, row)
+    if (!isActionLine(row)) return
+    if (row.status === RUN_STATUS.RUNNING && typeof row.job === 'string' && pending.delete(row.call_id)) {
+      // A press past its wait: its job is read until it ends.
+      const callId = row.call_id
+      void followPressJob(appId, row.job).then((r) => onResult(callId, r))
+      return
+    }
+    settle(row.call_id, row)
   }
   try {
     const res = await apiFetch(`/v1/apps/${appId}/actions/batch`, {
       method: 'POST',
-      body: JSON.stringify({ calls }),
+      // A press whose call outlasts its wait becomes a job this host follows.
+      body: JSON.stringify({ calls: calls.map((c) => ({ ...c, follow: true })) }),
     })
     if (res.status === 429) {
       // One batch a second for a person on an app, whatever its buttons: the
@@ -775,4 +955,20 @@ export async function fireAppActions(
  * the server answers 204 when there is nothing to build). */
 export function warmApp(appId: string): void {
   void apiFetch(`/v1/apps/${appId}/warm`, { method: 'POST' }).catch(() => { /* best effort */ })
+}
+
+/** The viewer's own share of a placed app, theirs to remove: the row's
+ *  share when it is their own placement, else their share beside a team's. */
+export function ownShareId(app: PinnedApp): string {
+  const p = app.placement
+  if (!p) return ''
+  return p.kind === 'person' ? p.share_id : (p.own_share_id || '')
+}
+
+/** Why a placed app stays after the viewer ends their own share beside a
+ *  team's: the team that keeps it, the agent or its department. */
+export function staysThrough(app: PinnedApp): string {
+  return app.placement?.kind === 'department'
+    ? 'The app stays here because it is shared with this agent’s department.'
+    : 'The app stays here because it is shared with this agent.'
 }

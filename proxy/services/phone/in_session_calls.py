@@ -133,7 +133,7 @@ async def eligible_chat(*, sid: str, agent: str, user_sub: str, route: dict | No
     bridge on the chat (the socket layer owns those; this module never
     imports it)."""
     from core.session import session_kind
-    from core.session.visibility import is_shared_chat_owner
+    from core.session.visibility import is_shared_chat_owner, runs_as_chat
     from services.phone import phone_config, phone_identity
     from storage import database as task_store
     from storage.pg import run_db
@@ -149,7 +149,7 @@ async def eligible_chat(*, sid: str, agent: str, user_sub: str, route: dict | No
     chat = await run_db(task_store.get_chat_by_session, sid)
     if not chat:
         return "", "the session has no chat"
-    if session_kind.of_chat(chat) is not session_kind.DASHBOARD:
+    if not runs_as_chat(chat):
         return "", f"a {session_kind.of_chat(chat).name} chat"
     if is_shared_chat_owner(chat.get("user_sub")) or (chat.get("user_sub") or "") != user_sub:
         return "", "not the caller's own chat"

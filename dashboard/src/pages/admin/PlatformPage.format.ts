@@ -38,4 +38,6 @@ export const MCP_STATUS_LABEL: Record<string, string> = {
   failed: 'failed',
   held: 'held by a .hold file',
   needs_approval: 'new source, needs approval',
+  waits_for_admin: 'waits for an admin',
+  waits: 'waits for a manager',
 }

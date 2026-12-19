@@ -349,8 +349,8 @@ class STTProvider(ABC):
         finalize phrases DURING continuous speech (endpointing on a natural
         comma pause), which CLEARS ``latest_interim`` — a real speaker with an
         early-finalized phrase otherwise looks exactly like phantom VAD
-        (live-hit 2026-08-24: the confirm backstop resumed the reply over a
-        mid-sentence caller). Default: nothing pending.
+        (the confirm backstop resumed the reply over a mid-sentence
+        caller). Default: nothing pending.
         """
         return False
 
@@ -377,14 +377,14 @@ class STTProvider(ABC):
         provider delivered; 0.0 before the first. The pipeline's STT guard
         compares it against accumulated caller-speech time to catch the
         third liveness failure mode — an alive-but-MUTE session (socket
-        open, sends flowing, zero results while the caller speaks; live-hit
-        2026-08-14) — and force a reconnect. Streaming providers stamp
-        ``self._last_result_at`` in their result handlers; the default keeps
-        non-streaming providers exempt (0.0 with no speech accumulation ever
-        reaching the guard's threshold requires the pipeline's counter,
-        which only the call pipeline runs). ``LanguageStreams`` reads it too:
-        a candidate stream has answered its replay once a result lands after
-        it, so a stream that never stamps it never wins a switch.
+        open, sends flowing, zero results while the caller speaks) — and
+        force a reconnect. Streaming providers stamp ``self._last_result_at``
+        in their result handlers; the default keeps non-streaming providers
+        exempt (0.0 with no speech accumulation ever reaching the guard's
+        threshold requires the pipeline's counter, which only the call
+        pipeline runs). ``LanguageStreams`` reads it too: a candidate stream
+        has answered its replay once a result lands after it, so a stream
+        that never stamps it never wins a switch.
         """
         return getattr(self, "_last_result_at", 0.0)
 

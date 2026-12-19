@@ -60,18 +60,16 @@ def test_the_key_is_the_homes_when_there_is_one():
 
 def test_the_machines_report_reaches_its_placement():
     """The engine folders a satellite makes homes in: its ``session_home_dirs``,
-    else Claude Code's alone for a report of ``session_homes`` (0.5.191 and
-    older), else none."""
+    else none (every program at the floor reports the list)."""
     def homes(kind, caps):
         return placement.from_machine(kind, {"id": "m-1", "name": "laptop", "capabilities": caps}).session_homes
-    claude = frozenset({".claude"})
-    assert homes(placement.KIND_USER_REMOTE, '{"os": "linux", "session_homes": true}') == claude
+    assert homes(placement.KIND_USER_REMOTE, '{"os": "linux", "session_homes": true}') == frozenset()
     assert homes(placement.KIND_USER_REMOTE,
                  '{"session_homes": true, "session_home_dirs": [".claude", ".codex"]}') == BOTH
     assert homes(placement.KIND_USER_REMOTE, '{"os": "linux"}') == frozenset()
     assert homes(placement.KIND_USER_REMOTE, '{"session_homes": "yes"}') == frozenset()
     assert homes(placement.KIND_USER_REMOTE, '{"session_home_dirs": ".codex"}') == frozenset()
-    assert homes(placement.KIND_COMPUTE, '{"compute": true, "session_homes": true}') == claude
+    assert homes(placement.KIND_COMPUTE, '{"compute": true, "session_homes": true}') == frozenset()
     assert homes(placement.KIND_COMPUTE, '{"session_home_dirs": [".claude", ".codex"]}') == BOTH
     assert homes(placement.KIND_COMPUTE, "{") == frozenset()
 
@@ -82,3 +80,51 @@ def test_a_machine_makes_homes_only_in_the_engine_folders_it_reports():
     claude_only, codex_only = _ctx(homes={".claude"}), _ctx(homes={".codex"})
     assert session_home_for(STORE, SID, execution_path="claude-code-cli", ctx=claude_only) == f"{STORE}/own/{SID}"
     assert session_home_for(STORE, SID, execution_path="claude-code-cli", ctx=codex_only) == ""
+
+
+def test_every_program_the_platform_admits_makes_both_homes():
+    """The platform asks a home of a machine by its report, never by its
+    version: the lowest program it admits is past 0.5.191, the last that
+    reported Claude Code's homes alone, and the program reports both engine
+    folders. So no admitted computer runs a Codex session from its store."""
+    from satellite.sessions import session_homes
+    from ws import satellite as ws_satellite
+
+    def version(text):
+        return tuple(int(part) for part in text.split("."))
+    assert version(ws_satellite.MIN_SATELLITE_VERSION) > (0, 5, 191)
+    assert set(session_homes.ENGINE_DIRS) == BOTH
+
+
+# Every builder that starts a Claude Code or Codex session, by its module.
+_BUILDERS = ("core/config/config_builder.py", "core/config/task_config_builder.py",
+             "services/meetings/meeting_context.py", "services/scheduler/wake_session.py")
+
+
+def test_every_builder_hands_its_session_the_home_the_choice_made():
+    """The chat, a task, a meeting participant and the one-shot wake each ask
+    the choice for their session's home, and the config each returns carries
+    that home: on a machine that makes homes no Claude Code or Codex session
+    runs from its scope's folder beside sessions in homes. The store's masks
+    rest on it, and so does the folder a session with no home keeps
+    (``SandboxConfig.runs_from_store``). A new builder joins the list."""
+    import ast
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    callers = subprocess.run(["git", "grep", "-l", "session_home_for(", "--", "core", "services", "api", "ws"],
+                             cwd=root, capture_output=True, text=True, check=True).stdout.split()
+    assert sorted(c for c in callers if not c.endswith("session_config_dir.py")) == sorted(_BUILDERS)
+    for rel in _BUILDERS:
+        tree = ast.parse((root / rel).read_text())
+        asks = [(f, n) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for n in f.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                and getattr(n.value.func, "id", "") == "session_home_for"]
+        assert len(asks) == 1, rel
+        func, ask = asks[0]
+        name = ask.targets[0].id
+        built = [c for c in ast.walk(func) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "AgentConfig"]
+        assert built, rel
+        for call in built:
+            home = [k.value for k in call.keywords if k.arg == "session_home"]
+            assert home and isinstance(home[0], ast.Name) and home[0].id == name, rel

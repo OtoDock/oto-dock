@@ -54,6 +54,7 @@ try:  # package import (the normal case: python -m satellite.otodock_cli)
         T_OPENED,
         T_OUTPUT,
         T_RESIZE,
+        T_WAITING,
         encode,
         encode_json,
         read_frame,
@@ -78,6 +79,7 @@ except ImportError:  # pragma: no cover - standalone fallback
         T_OPENED,
         T_OUTPUT,
         T_RESIZE,
+        T_WAITING,
         encode,
         encode_json,
         read_frame,
@@ -277,12 +279,21 @@ async def _run(args: argparse.Namespace) -> int:
     label = f"'{args.agent}'" if args.agent else cli
     print(f"otodock: starting {label}… (first run may install tools)", file=sys.stderr)
 
-    # Await OPENED / ERROR before touching the terminal.
-    frame = await read_frame(reader)
-    if frame is None:
-        print("otodock: connection closed before the session opened", file=sys.stderr)
-        return 2
-    ftype, payload = frame
+    # Await OPENED / ERROR before touching the terminal. A chat whose reply
+    # still runs in the dashboard opens once it is done: the wait is said once,
+    # and Ctrl-C ends it with nothing opened.
+    while True:
+        frame = await read_frame(reader)
+        if frame is None:
+            print("otodock: connection closed before the session opened", file=sys.stderr)
+            return 2
+        ftype, payload = frame
+        if ftype != T_WAITING:
+            break
+        reason = (json.loads(payload or b"{}") or {}).get("reason", "")
+        if reason:
+            print(f"otodock: {reason}", file=sys.stderr)
+        print("otodock: waiting for the reply to finish. Press Ctrl-C to stop waiting.", file=sys.stderr)
     if ftype == T_ERROR:
         reason = (json.loads(payload or b"{}") or {}).get("reason", "unknown error")
         print(f"otodock: {reason}", file=sys.stderr)

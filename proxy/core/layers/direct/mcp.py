@@ -11,6 +11,7 @@ Architecture:
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -18,7 +19,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, cast
 
-from mcp import ClientSession
+from mcp import ClientSession, types as mcp_types
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
@@ -38,15 +39,61 @@ ENGINE_ID = "direct-llm"
 # Timeout for individual tool calls (seconds). The default bounds an
 # app-action click (a click must never wait longer); every Direct session,
 # a call's too, uses the chat figure (Codex's 300 s) so a document render or
-# a browser flow behind a sidecar MCP can finish.
+# a browser flow behind a sidecar MCP can finish, and all but a phone call's
+# wait longer for a tool that declares it (``_limit_of``).
 TOOL_CALL_TIMEOUT = 60
 TOOL_CALL_TIMEOUT_CHAT = 300
 
+# What the MCP SDK waits for the next byte of an HTTP server's answer. A
+# server whose calls may take longer gets its cap and a margin: past this
+# bound the SDK drops the stream, and the call hangs although it was answered.
+_HTTP_READ_S = 300
+_HTTP_READ_MARGIN_S = 30
 
-class TimedOut(str):
-    """A call's text when the client stopped waiting at its cap: a model
-    reads it as the text it is, and ``execute_tools`` marks the call
-    ``timed_out`` for a caller that answers someone (an app's button)."""
+
+# False for a call whose caller keeps today's silent cap (an app's press
+# nobody follows): its tool is not told when the wait ends.
+_tell_at_cap: contextvars.ContextVar[bool] = contextvars.ContextVar("tell_at_cap", default=True)
+
+
+class TellingSession(ClientSession):
+    """The SDK's client session, which tells a tool when a call it was
+    waiting for is cancelled: the platform's cap (``call_tool_blocks``) or a
+    reply's Stop. The SDK sends nothing then, so the tool would work on (and
+    a vendor bill) for nobody. Only a tool call: a ``list_tools`` that may
+    follow an answer is left alone."""
+
+    async def send_request(self, request, result_type, *args, **kwargs):
+        # The SDK numbers a request before its first await: read here, it is
+        # this request's.
+        request_id = self._request_id
+        try:
+            return await super().send_request(request, result_type, *args, **kwargs)
+        except asyncio.CancelledError:
+            if _tell_at_cap.get() and isinstance(getattr(request, "root", None), mcp_types.CallToolRequest):
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self._tell_cancelled(request_id))
+            raise
+
+    async def _tell_cancelled(self, request_id: int) -> None:
+        note = mcp_types.ClientNotification(mcp_types.CancelledNotification(
+            params=mcp_types.CancelledNotificationParams(requestId=request_id,
+                                                         reason="The caller stopped waiting.")))
+        await asyncio.wait_for(self.send_notification(note), 5)
+
+
+class Failed(str):
+    """The text of a call that failed: the tool's own error result, a
+    JSON-RPC error, a transport that broke, a tool that is not there, a
+    builtin (``builtins.execute``) that could not do it. A
+    model reads it as the text it is, and ``execute_tools`` marks the call
+    ``is_error``: a call failed by this mark, never by a word of its text."""
+
+
+class TimedOut(Failed):
+    """A call's text when the client stopped waiting at its cap
+    (``execute_tools`` marks the call ``timed_out`` too, for a caller that
+    answers someone: an app's button)."""
 
 # How long one MCP server may take to connect and list its tools before the
 # session starts without it: the servers start together, so this bounds the
@@ -130,6 +177,8 @@ def stop_mcp_thread(join_timeout: float = 2.0) -> None:
 
 
 # The MCP content block kinds that carry bytes (the MCP schema's words).
+# The block a result's ``structuredContent`` rides in; never a file.
+STRUCTURED_BLOCK = "structured"
 _MCP_FILE_BLOCKS = ("image", "resource")
 
 
@@ -204,10 +253,10 @@ class MCPServerConnection:
         # subprocess) — the tools stay listed (discovered at init) but every
         # call would fail. ``AgentMCPManager.has_tool`` reports a dead
         # server's tools as missing so the headless executor's self-heal
-        # rebuilds instead of erroring forever (found live: uptime-kuma died
-        # on startup auth while a firewall rule was missing, and the warm
-        # pooled manager kept returning empty errors long after the rule was
-        # fixed — the 60s dashboard auto-refresh never let it idle out).
+        # rebuilds instead of erroring forever (an MCP that died on its
+        # startup auth stays dead in a warm pooled manager long after the
+        # cause is fixed: a 60s dashboard auto-refresh never lets the
+        # manager idle out).
         self.dead = False
         self._cm_stack: list = []  # context manager stack for cleanup
         # Single owner task that holds the (anyio-based) context managers open
@@ -551,7 +600,7 @@ class MCPServerConnection:
                 self.main_loop.call_soon_threadsafe(machine_tools.ask, self.machine_id)
             raise
         self._cm_stack.append(cm)
-        session_cm = ClientSession(*streams)
+        session_cm = TellingSession(*streams)
         self.session = await session_cm.__aenter__()
         self._cm_stack.append(session_cm)
 
@@ -591,13 +640,11 @@ class MCPServerConnection:
         from core.credentials import mcp_gateway
         url = mcp_gateway.internal_entry_url(url)
 
-        # Forward the entry's Authorization header to the remote MCP. CLI/Codex
-        # already do this via their config files; the direct layer historically
-        # dropped it (no `headers=`), which 401s vendor-bearer MCPs and — once
-        # the master key is gone — breaks file-tools' proxy callbacks. For Docker
-        # MCPs declaring server.proxy_callbacks, swap the session-JWT sentinel for
-        # a real session JWT here (session_id is known); vendor bearers pass
-        # through untouched.
+        # Forward the entry's Authorization header to the remote MCP, as CLI and
+        # Codex do through their config files. A gateway entry's session-JWT
+        # sentinel becomes the session's own token here (session_id is known);
+        # a Docker tool's door makes its callback token from it. Vendor bearers
+        # pass through untouched.
         headers: dict | None
         headers = dict(self.config.get("headers") or {})
         from auth.session_token import swap_session_jwt_bearer
@@ -612,19 +659,26 @@ class MCPServerConnection:
         factory = self._client_factory(url)
 
         if server_type in _REMOTE_STREAMABLE:
-            cm = streamablehttp_client(url, headers=headers, **factory)
+            cm = streamablehttp_client(url, headers=headers, sse_read_timeout=self._http_read_s(), **factory)
             streams = await cm.__aenter__()
             self._cm_stack.append(cm)
             # streamablehttp_client returns (read, write, get_session_id) — 3-tuple
-            session_cm = ClientSession(streams[0], streams[1])
+            session_cm = TellingSession(streams[0], streams[1])
         else:
-            sse_cm = sse_client(url, headers=headers, **factory)
+            sse_cm = sse_client(url, headers=headers, sse_read_timeout=self._http_read_s(), **factory)
             sse_streams = await sse_cm.__aenter__()
             self._cm_stack.append(sse_cm)
-            session_cm = ClientSession(*sse_streams)
+            session_cm = TellingSession(*sse_streams)
 
         self.session = await session_cm.__aenter__()
         self._cm_stack.append(session_cm)
+
+    def _http_read_s(self) -> float:
+        """How long the HTTP client waits for the next byte of an answer: the
+        SDK's own, or past this server's cap where its calls may take longer."""
+        if self.tool_timeout <= _HTTP_READ_S:
+            return _HTTP_READ_S
+        return self.tool_timeout + _HTTP_READ_MARGIN_S
 
     def _client_factory(self, url: str) -> dict:
         """The credential gateway's entry on this proxy's listener keeps the
@@ -652,22 +706,30 @@ class MCPServerConnection:
         server that forgot the session is marked dead (``session_gone``)."""
         return (await self.call_tool_blocks(tool_name, arguments))[0]
 
-    async def call_tool_blocks(self, tool_name: str, arguments: dict) -> tuple[str, list[dict]]:
+    async def call_tool_blocks(self, tool_name: str, arguments: dict,
+                               call_cap: int | None = None, *,
+                               tell_at_cap: bool = True) -> tuple[str, list[dict]]:
         """``call_tool`` with the result's image blocks and embedded
         resources beside the text (MCP JSON shape), for the platform to keep
-        when the MCP opts the tool in (``services/mcp/result_files.py``)."""
+        when the MCP opts the tool in (``services/mcp/result_files.py``), and
+        a ``structured`` block with the result's ``structuredContent``.
+        ``call_cap``: the turn's own bound, where it is the shorter one.
+        ``tell_at_cap`` False: the tool is not told when the wait ends (a
+        press nobody follows keeps today's silent cap)."""
+        limit = self.tool_timeout if call_cap is None else min(self.tool_timeout, call_cap)
         if self.pending:
             refused = await self.ensure_started()
             if refused:
-                return refused, []
+                return Failed(refused), []
         if not self.session:
             self.dead = True
-            return f"Error: MCP server '{self.name}' is not connected", []
+            return Failed(f"Error: MCP server '{self.name}' is not connected"), []
 
+        _tell_at_cap.set(tell_at_cap)
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(tool_name, arguments),
-                timeout=self.tool_timeout,
+                timeout=limit,
             )
             # Concatenate all text content from the result
             parts = []
@@ -680,27 +742,33 @@ class MCPServerConnection:
                     parts.append(f"[binary data: {cast('ImageContent | AudioContent', content).mimeType}]")
                 if getattr(content, "type", "") in _MCP_FILE_BLOCKS:
                     blocks.append(content.model_dump(mode="json", by_alias=True, exclude_none=True))
-            return ("\n".join(parts) if parts else "(empty result)"), blocks
+            text = "\n".join(parts) if parts else "(empty result)"
+            structured = getattr(result, "structuredContent", None)
+            if isinstance(structured, dict):
+                blocks.append({"type": STRUCTURED_BLOCK, "data": structured})
+            return (Failed(text) if result.isError else text), blocks
         except asyncio.TimeoutError:
             # A slow tool is NOT a dead server — timeouts never mark dead.
-            return TimedOut(f"Error: Tool '{tool_name}' timed out after {self.tool_timeout}s"), []
+            return TimedOut(
+                f"Error: the tool '{tool_name}' did not finish within {limit} seconds, "
+                "so the platform stopped waiting. It may still be working."), []
         except McpError as e:
             # A JSON-RPC error answered by a LIVE server: some servers (the
             # github sidecar) report a tool's own failure this way instead of
-            # as result.isError — a 404 for a repo with no releases marked
-            # the whole server dead every ten minutes on the internal
-            # install and cost a rebuild per wake. The server answered; only
-            # the call failed. One McpError is the transport's own, not a
-            # tool's: "Session terminated" is the HTTP client's word for a
-            # server that no longer knows the session (the sidecar evicts an
-            # idle one), after which every call fails until a rebuild.
+            # as result.isError — a 404 for a repo with no releases would
+            # mark the whole server dead and cost a rebuild per wake. The
+            # server answered; only the call failed. One McpError is the
+            # transport's own, not a tool's: "Session terminated" is the HTTP
+            # client's word for a server that no longer knows the session
+            # (the sidecar evicts an idle one), after which every call fails
+            # until a rebuild.
             if session_gone(e):
                 self.dead = True
                 logger.warning(
                     "MCP server '%s' marked dead: the server forgot the session (%s)",
                     self.name, e
                 )
-            return f"Error calling tool '{tool_name}': {e}", []
+            return Failed(f"Error calling tool '{tool_name}': {e}"), []
         except Exception as e:  # noqa: BLE001  # the mcp client transport raises anything once a server dies
             # Tool-level failures come back as result.isError above; an
             # EXCEPTION here is transport/protocol trouble (closed stream,
@@ -711,7 +779,7 @@ class MCPServerConnection:
             logger.warning(
                 "MCP server '%s' marked dead after call failure: %r", self.name, e
             )
-            return f"Error calling tool '{tool_name}': {e}", []
+            return Failed(f"Error calling tool '{tool_name}': {e}"), []
 
     async def close(self) -> None:
         """Signal the owner task to tear down its contexts, and wait for it.
@@ -746,7 +814,8 @@ class AgentMCPManager:
                  included_mcps: set[str] | None = None,
                  machine_id: str = "",
                  lazy: bool = False,
-                 programs: tuple = ()):
+                 programs: tuple = (),
+                 declared_limits: bool = False):
         self.agent_name = agent_name
         self.phone_mode = phone_mode
         # The programs of the platform's own this session carries, by name
@@ -777,8 +846,10 @@ class AgentMCPManager:
         # host (``placement.compute_of`` of the session's placement).
         self.machine_id = machine_id
         self._main_loop: asyncio.AbstractEventLoop | None = None
-        # Per-call cap handed to every connection (see TOOL_CALL_TIMEOUT).
+        # Per-call cap handed to every connection (see TOOL_CALL_TIMEOUT), and
+        # whether a tool that declares a longer one gets it (``_limit_of``).
         self.tool_timeout = tool_timeout
+        self.declared_limits = declared_limits
         self.sandbox_builder = sandbox_builder  # SandboxBuilder or None
         # (config_path, secret_bundles) built by the CALLER, as the CLI
         # engines take theirs: the session's builder (its person, the chat's
@@ -867,7 +938,7 @@ class AgentMCPManager:
                                        session_id=self.session_id,
                                        sandbox_builder=self.sandbox_builder,
                                        agent_name=self.agent_name,
-                                       tool_timeout=self.tool_timeout,
+                                       tool_timeout=self._limit_of(name, srv_config),
                                        start_timeout=PHONE_HTTP_START_S if self.phone_mode else None,
                                        machine_id=self.machine_id,
                                        main_loop=self._main_loop)
@@ -952,6 +1023,24 @@ class AgentMCPManager:
         conn.wait_for_first_call(saved, scope, fp)
         return True
 
+    def _limit_of(self, name: str, server_config: dict) -> int:
+        """The seconds one call of this server may take: the limit its
+        manifest declares (``server.tool_timeout_sec``), where this manager
+        follows declared limits, and never less than the manager's own cap.
+        The same bound the other engines' config carries (``call_limit_s``),
+        asked with the server's URL alone: a Docker tool's wake runs inside
+        its call, a stdio program's start runs before it (``ensure_started``)."""
+        if not self.declared_limits:
+            return self.tool_timeout
+        from services.mcp.mcp_manifest_store import get_manifest_by_config_key
+        from services.mcp.mcp_session_config import call_limit_s
+        manifest = get_manifest_by_config_key(name)
+        declared = manifest.server.tool_timeout_sec if manifest is not None else 0
+        if not declared:
+            return self.tool_timeout
+        return max(self.tool_timeout, call_limit_s(
+            name, {"url": server_config.get("url") or "", "tool_timeout_sec": declared}, self.tool_timeout))
+
     async def _start_server(self, conn: MCPServerConnection) -> None:
         """Start a single MCP server with error isolation."""
         try:
@@ -968,6 +1057,12 @@ class AgentMCPManager:
         from core.remote import tool_relay
         return (any(c.link_lost for c in [*list(self.servers.values()), *list(self.programs.values())])
                 or tool_relay.session_lost(self.machine_id, self.session_id))
+
+    def call_limit_of(self, namespaced_name: str) -> int:
+        """The seconds one call of this tool may take on this manager: its
+        server's own limit (``_limit_of``), else the manager's."""
+        conn = self._tool_index.get(namespaced_name)
+        return int(conn.tool_timeout) if conn is not None else self.tool_timeout
 
     def has_tool(self, namespaced_name: str) -> bool:
         """Whether a namespaced tool was discovered on a started server that
@@ -996,14 +1091,16 @@ class AgentMCPManager:
         """Execute a single tool call by its namespaced name."""
         return (await self.execute_tool_blocks(namespaced_name, arguments))[0]
 
-    async def execute_tool_blocks(self, namespaced_name: str, arguments: dict) -> tuple[str, list[dict]]:
+    async def execute_tool_blocks(self, namespaced_name: str, arguments: dict,
+                                  call_cap: int | None = None, *,
+                                  tell_at_cap: bool = True) -> tuple[str, list[dict]]:
         """``execute_tool`` with the result's image blocks and embedded
         resources (``MCPServerConnection.call_tool_blocks``)."""
         self.last_activity = time.monotonic()
 
         conn = self._tool_index.get(namespaced_name)
         if not conn:
-            return f"Error: Unknown tool '{namespaced_name}'", []
+            return Failed(f"Error: Unknown tool '{namespaced_name}'"), []
 
         # Find the original tool name (strip mcp__servername__ prefix)
         original_name = None
@@ -1013,53 +1110,105 @@ class AgentMCPManager:
                 break
 
         if not original_name:
-            return f"Error: Tool '{namespaced_name}' not found in server '{conn.name}'", []
+            return Failed(f"Error: Tool '{namespaced_name}' not found in server '{conn.name}'"), []
 
-        return await conn.call_tool_blocks(original_name, arguments)
+        return await conn.call_tool_blocks(original_name, arguments, call_cap, tell_at_cap=tell_at_cap)
 
-    async def execute_tools(self, tool_calls: list[dict]) -> list[dict]:
+    async def execute_tools(self, tool_calls: list[dict], call_cap: int | None = None, *,
+                            tell_at_cap: bool = True, keep_on_stop: bool = False) -> list[dict]:
         """Execute multiple tool calls in parallel (dispatched to MCP I/O thread).
 
         Args:
             tool_calls: list of {"id": str, "name": str, "input": dict}
+            call_cap: the seconds one call of this turn may take, where its
+                server's own limit is longer (a spoken turn)
 
         Returns:
-            list of {"tool_use_id": str, "content": str}, with
-            ``"file_blocks"`` (the result's image blocks and embedded
-            resources, MCP JSON) when it carried any and ``"timed_out"``
-            when the client stopped waiting at its cap
+            list of {"tool_use_id": str, "content": str, "is_error": bool},
+            in the calls' order, with ``"file_blocks"`` (the result's image
+            blocks and embedded resources, MCP JSON) when it carried any,
+            ``"structured"`` (its ``structuredContent``) when it carried one,
+            and ``"timed_out"`` when the client stopped waiting at its cap
+
+        ``keep_on_stop``: a cancel of the batch (a reply's Stop) cuts the
+        calls still running and raises ``Stopped`` with the answers that came
+        back. Without it a cancel goes through as one.
         """
         self.last_activity = time.monotonic()
-        return await _run_on_mcp_loop(self._execute_tools_impl(tool_calls))
+        if not keep_on_stop:
+            return await _run_on_mcp_loop(self._execute_tools_impl(tool_calls, call_cap, tell_at_cap))
+        loop = _start_mcp_thread()
+        held: dict = {}
 
-    async def _execute_tools_impl(self, tool_calls: list[dict]) -> list[dict]:
+        async def batch() -> list[dict]:
+            held["task"] = asyncio.current_task()
+            return await self._execute_tools_impl(tool_calls, call_cap, tell_at_cap, keep_on_stop=True)
+        waiting = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(batch(), loop))
+        try:
+            return await asyncio.shield(waiting)
+        except asyncio.CancelledError:
+            # A Stop: the calls still running are cut, and the answers that
+            # came back are kept (``Stopped``), so a paid one is counted.
+            task = held.get("task")
+            if task is not None:
+                loop.call_soon_threadsafe(task.cancel)
+            else:
+                waiting.cancel()
+            done, _ = await asyncio.wait({waiting}, timeout=STOP_GATHER_S)
+            if waiting in done and not waiting.cancelled():
+                kept = waiting.exception()
+                if isinstance(kept, Stopped):
+                    raise kept from None
+                if kept is None:
+                    raise Stopped([{**r, "index": i} for i, r in enumerate(waiting.result())]) from None
+            waiting.add_done_callback(lambda f: f.cancelled() or f.exception())
+            raise
+
+    async def _execute_tools_impl(self, tool_calls: list[dict], call_cap: int | None = None,
+                                  tell_at_cap: bool = True, *, keep_on_stop: bool = False) -> list[dict]:
         """Internal: runs on the dedicated MCP I/O event loop."""
         async def _run_one(call: dict) -> dict:
-            result, blocks = await self.execute_tool_blocks(call["name"], call["input"])
+            result, blocks = await self.execute_tool_blocks(call["name"], call["input"], call_cap,
+                                                            tell_at_cap=tell_at_cap)
             out = {
                 "tool_use_id": call["id"],
                 "content": result,
+                "is_error": isinstance(result, Failed),
             }
             if isinstance(result, TimedOut):
                 out["timed_out"] = True
-            if blocks:
-                out["file_blocks"] = blocks
+            structured = [b["data"] for b in blocks if b.get("type") == STRUCTURED_BLOCK]
+            if structured:
+                out["structured"] = structured[0]
+            files = [b for b in blocks if b.get("type") != STRUCTURED_BLOCK]
+            if files:
+                out["file_blocks"] = files
             return out
 
-        results = await asyncio.gather(
-            *[_run_one(tc) for tc in tool_calls],
-            return_exceptions=True,
-        )
+        runs = [asyncio.ensure_future(_run_one(tc)) for tc in tool_calls]
+        try:
+            results = await asyncio.gather(*runs, return_exceptions=True)
+        except asyncio.CancelledError:
+            for run in runs:
+                run.cancel()
+            await asyncio.gather(*runs, return_exceptions=True)
+            if not keep_on_stop:
+                raise
+            raise Stopped([{**run.result(), "index": i} for i, run in enumerate(runs)
+                           if not run.cancelled() and run.exception() is None]) from None
 
         final = []
         for i, result in enumerate(results):
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
+                # A call cancelled on its own is an exception of the batch
+                # that is no ``Exception``.
                 final.append({
                     "tool_use_id": tool_calls[i]["id"],
                     "content": f"Error: {result}",
+                    "is_error": True,
                 })
             else:
-                final.append(cast("dict", result))
+                final.append(result)
         return final
 
     async def close(self) -> None:
@@ -1075,6 +1224,20 @@ class AgentMCPManager:
         self.programs.clear()
         self._tool_index.clear()
         logger.info("Closed MCP manager for agent '%s'", self.agent_name)
+
+
+class Stopped(Exception):
+    """A batch of tool calls a Stop cut. ``answers`` are the calls that had
+    answered, each with ``index``, its place in the batch. No cancel of its
+    own: a task that raises one is only cancelled, and its answers lost."""
+
+    def __init__(self, answers: list[dict]) -> None:
+        super().__init__("the batch was stopped")
+        self.answers = answers
+
+
+# How long a stopped batch waits for its calls still running to end.
+STOP_GATHER_S = 5.0
 
 
 class MCPPool:
@@ -1100,7 +1263,8 @@ class MCPPool:
         """Get an existing manager or create and start a new one.
 
         ``tool_timeout`` is the per-call cap (the chat's for every Direct
-        session, the default for the app buttons). ``prebuilt_config`` is the
+        session, the default for the app buttons); all but a phone session's
+        tools that declare a longer one get it. ``prebuilt_config`` is the
         session's builder's config and bundles, ``excluded_mcps`` the server
         keys it does not start. ``machine_id`` is the compute machine its
         stdio servers run on. ``programs`` are the programs of the
@@ -1128,6 +1292,7 @@ class MCPPool:
                     machine_id=machine_id,
                     lazy=True,
                     programs=programs,
+                    declared_limits=not phone_mode,
                 )
                 mgr.started = asyncio.get_running_loop().create_future()
                 self._managers[session_id] = mgr

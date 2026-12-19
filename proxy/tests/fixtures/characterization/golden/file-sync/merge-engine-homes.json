@@ -1,0 +1,228 @@
+{
+ "alice's own machine": {
+  "case": {
+   "base": {
+    "workspace/.claude/history.jsonl": [
+     "sha256:s-hist",
+     1.0
+    ],
+    "workspace/repo/.claude/projects/h/s.jsonl": [
+     "sha256:old",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "manager",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/.claude/commands/c.md",
+     "sha256:p-cmd",
+     1.0
+    ],
+    [
+     "users/alice/.codex/skills/k/SKILL.md",
+     "sha256:p-skill",
+     1.0
+    ],
+    [
+     "workspace/repo/.claude/settings.json",
+     "sha256:p-repo",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:s-cmd",
+     "mtime": 1.0,
+     "path": "workspace/.claude/commands/c.md"
+    },
+    {
+     "hash": "sha256:s-agent",
+     "mtime": 1.0,
+     "path": "workspace/.claude/agents/new.md"
+    },
+    {
+     "hash": "sha256:p-skill",
+     "mtime": 1.0,
+     "path": "users/alice/.codex/skills/k/SKILL.md"
+    },
+    {
+     "hash": "sha256:s-proj",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/projects/h/s.jsonl"
+    },
+    {
+     "hash": "sha256:s-task",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/tasks/s/1.json"
+    },
+    {
+     "hash": "sha256:s-rsess",
+     "mtime": 1.0,
+     "path": "workspace/repo/.codex/sessions/t.jsonl"
+    },
+    {
+     "hash": "sha256:s-local",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/local.json"
+    }
+   ],
+   "tombstones": {
+    "workspace/.codex/state": 3.0,
+    "workspace/repo/.codex/sessions/t.jsonl": 3.0
+   }
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:p-cmd",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/commands/c.md"
+    },
+    {
+     "base_hash": "sha256:p-repo",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/repo/.claude/settings.json"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "workspace/repo/.claude/local.json"
+   ]
+  }
+ },
+ "an admin-shared machine": {
+  "case": {
+   "base": {
+    "workspace/.claude/history.jsonl": [
+     "sha256:s-hist",
+     1.0
+    ],
+    "workspace/repo/.claude/projects/h/s.jsonl": [
+     "sha256:old",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "session_username": "alice",
+    "target_role": "manager",
+    "target_username": null
+   },
+   "local": [
+    [
+     "workspace/.claude/commands/c.md",
+     "sha256:p-cmd",
+     1.0
+    ],
+    [
+     "users/alice/.codex/skills/k/SKILL.md",
+     "sha256:p-skill",
+     1.0
+    ],
+    [
+     "workspace/repo/.claude/settings.json",
+     "sha256:p-repo",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:s-cmd",
+     "mtime": 1.0,
+     "path": "workspace/.claude/commands/c.md"
+    },
+    {
+     "hash": "sha256:s-agent",
+     "mtime": 1.0,
+     "path": "workspace/.claude/agents/new.md"
+    },
+    {
+     "hash": "sha256:p-skill",
+     "mtime": 1.0,
+     "path": "users/alice/.codex/skills/k/SKILL.md"
+    },
+    {
+     "hash": "sha256:s-proj",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/projects/h/s.jsonl"
+    },
+    {
+     "hash": "sha256:s-task",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/tasks/s/1.json"
+    },
+    {
+     "hash": "sha256:s-rsess",
+     "mtime": 1.0,
+     "path": "workspace/repo/.codex/sessions/t.jsonl"
+    },
+    {
+     "hash": "sha256:s-local",
+     "mtime": 1.0,
+     "path": "workspace/repo/.claude/local.json"
+    }
+   ],
+   "tombstones": {
+    "workspace/.codex/state": 3.0,
+    "workspace/repo/.codex/sessions/t.jsonl": 3.0
+   }
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:p-cmd",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/.claude/commands/c.md"
+    },
+    {
+     "base_hash": "sha256:p-repo",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": false,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/repo/.claude/settings.json"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "workspace/.claude/agents/new.md",
+    "workspace/repo/.claude/local.json"
+   ]
+  }
+ }
+}

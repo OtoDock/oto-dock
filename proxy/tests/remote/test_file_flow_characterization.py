@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -30,7 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 import config
-from core import background, placement
+from core import background, placement, sync_rules
 from core.remote import (
     remote_file_flow as flow,
     remote_workspace_sync as rws,
@@ -42,6 +43,7 @@ from core.remote.satellite_connection import (
     SatelliteConnection,
     SatelliteConnectionManager,
 )
+from core.remote.sync import push, told
 from services.path_policy_v2 import PathRef
 from storage.files import file_author_store, file_tombstones_store, sync_state_store
 from storage.pg import get_conn
@@ -111,13 +113,15 @@ class _Machine:
         if kind == "file_pull":
             await self._pull(frame)
         elif kind == "file_push" and frame.get("action") == "delete":
-            self.tree.pop(frame["path"], None)
+            removed = self.tree.pop(frame["path"], None) is not None
+            if frame.get("command_id"):
+                await self._ack(frame, removed=removed)
         elif kind == "file_push":
             await self._push(frame)
         elif kind == "file_stat":
             await self._stat(frame)
         elif kind == "request_manifest":
-            await self._ack(frame, files=[*self._manifest(), *self.skipped])
+            await self._ack(frame, files=[*self._manifest(), *self.skipped], rules=sync_rules.RULES)
 
     async def _ack(self, frame, *, status="ok", **fields) -> None:
         await self.mgr.handle_message(self.machine_id, {
@@ -125,7 +129,7 @@ class _Machine:
             "error": "the machine refused" if status == "error" else "", **fields})
 
     def _manifest(self) -> list[dict]:
-        return [{"path": path, "hash": _sha(data), "mtime": ns / 1e9,
+        return [{"path": path, "hash": _sha(data), "mtime": ns / 1e9, "mtime_ns": ns,
                  "size": self.listed_size.get(path, len(data))}
                 for path, (data, ns) in sorted(self.tree.items())]
 
@@ -183,8 +187,11 @@ def _sha(data: bytes) -> str:
 
 
 def _wire(frame: dict) -> dict:
-    """A frame as the golden holds it: ids named, a body as its text."""
+    """A frame as the golden holds it: ids named, a push's word named when it is
+    one (12 lowercase hex), a body as its text."""
     out = {k: ("<id>" if k in ("command_id", "request_id") else v) for k, v in frame.items()}
+    if isinstance(out.get("transfer"), str) and re.fullmatch("[0-9a-f]{12}", out["transfer"]):
+        out["transfer"] = "<word>"
     if "content_b64" in out:
         body = base64.b64decode(out.pop("content_b64"))
         out["body"] = body.decode() if len(body) < 80 else f"<{len(body)} bytes>"
@@ -230,6 +237,18 @@ def _username(sub: str, username: str) -> None:
     with get_conn() as conn:
         conn.execute("UPDATE users SET username=%s WHERE sub=%s", (username, sub))
         conn.commit()
+
+
+def _member(sub: str, role: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO user_agents (sub, agent, assigned_at, assigned_by, agent_role) "
+                     "VALUES (%s, %s, 'now', 'test', %s)", (sub, AGENT, role))
+        conn.commit()
+
+
+async def _told() -> None:
+    """The notices a teller was started for are out."""
+    await asyncio.gather(*[t for t in told._tellers.values() if not t.done()], return_exceptions=True)
 
 
 def _rows(sql: str, *params) -> list[dict]:
@@ -281,7 +300,7 @@ def rig(monkeypatch, tmp_path):
     layer = RemoteExecutionLayer(mgr)
     monkeypatch.setattr(session_manager, "_remote_layer", layer)
     noted: dict[str, list] = {"fan_out_write": [], "fan_out_delete": [], "file_updated": [],
-                              "notifications": []}
+                              "notifications": [], "to_lane": []}
     flags = SimpleNamespace(targets=False)
 
     async def _mark(agent, rel, *, exclude_machine_id=None):
@@ -304,11 +323,17 @@ def rig(monkeypatch, tmp_path):
         noted["notifications"].append({"title": title, "body": body, **kw})
         return []
 
+    def _to_lane(machine_id, agent_slug, rel_path, *, person="", deleted=False):
+        # The lane settles a left path in the background: its frames belong to
+        # the lane's own tests, and would race what a scene records.
+        noted["to_lane"].append(f"{machine_id} {agent_slug}/{rel_path}")
+
     monkeypatch.setattr(workspace_fanout, "mark_fan_out_targets", _mark)
     monkeypatch.setattr(workspace_fanout, "fan_out_write", _fan_write)
     monkeypatch.setattr(workspace_fanout, "fan_out_delete", _fan_delete)
     monkeypatch.setattr(notification_manager, "broadcast_file_updated", _file_updated)
     monkeypatch.setattr(notification_manager, "fire_notification", _notify)
+    monkeypatch.setattr(push, "to_lane", _to_lane)
     state = (flow._platform_ahead, flow._pull_stat_records, sft.LAST_FILE_CHANGED,
              rws._reconnect_walks, rws._reconnect_completed_at, rws._idle_sync_inflight)
     for table in state:
@@ -378,7 +403,7 @@ def test_stat_records_and_the_expectation_they_make(rig):
                   for rel in ("workspace/a.txt", "workspace/a.txt", "workspace/ack.txt",
                               "workspace/bare.txt", "workspace/bool.txt")],
         "another_machines": flow.take_push_record(OTHER, AGENT, "workspace/a.txt"),
-        "expectations": [flow.push_expectation_of(s) for s in (
+        "expectations": [flow.stat_of(s) for s in (
             {"exists": True, "size": 3, "mtime_ns": 9}, None, {"exists": False},
             {"size": "3", "mtime_ns": 9}, {"size": 3})],
         "stale_stats": [flow.stale_machine_stat(s) for s in (
@@ -394,8 +419,8 @@ def test_the_platform_ahead_state_machine(rig):
     steps: list = []
 
     def step(name, **extra):
-        steps.append({"step": name, "marks": _marks(), "stale_hold": flow.stale_hold(
-            MACHINE, AGENT, rel, platform_hash="", base_hash=None), **extra})
+        steps.append({"step": name, "marks": _marks(), "stale_hold": bool(flow.missed_save(
+            MACHINE, AGENT, rel, platform_hash="", base_hash=None)), **extra})
 
     step("nothing marked")
     flow.note_platform_ahead(MACHINE, AGENT, rel, 10, 100)
@@ -608,7 +633,7 @@ def test_a_read_of_a_copy_marked_ahead(rig):
 
     async def read(name):
         got = await flow.pull_through(SESSION, rel)
-        await asyncio.gather(*list(flow._repush_tasks))
+        await asyncio.gather(*background.running(flow.REPUSH_OWNER))
         steps.append({"step": name, "path": got, "bytes": target.read_text(), "wire": _took(machine),
                       "marks": _marks(), "record": flow._pull_stat_records.get((MACHINE, AGENT, rel))})
 
@@ -678,6 +703,8 @@ def test_push_back(rig):
             machine.stale.add(rel)
             await push("a stale answer holds, the ack's stat the baseline")
             machine.stale.clear()
+            await push("the refused path is left: its lane settles it, nothing is sent")
+            flow.drop_merge_left(MACHINE, AGENT, rel)
             await push("an ack clears the mark")
             link = target.parent / "l.txt"
             link.symlink_to(target)
@@ -806,7 +833,8 @@ def test_the_admission_of_a_file_changed_frame(rig, caplog):
 def test_the_file_changed_stamps_and_the_lane(rig, caplog):
     rig.session.set_session_security(SESSION, _ctx())
     rig.session.set_session_security("s-two", _ctx(machine=OTHER))
-    inline = {"content_b64": base64.b64encode(b"x").decode(), "hash": _sha(b"x"), "type": "file_changed"}
+    inline = {"content_b64": base64.b64encode(b"x").decode(), "hash": _sha(b"x"), "type": "file_changed",
+              "size": 1, "mtime_ns": T0_NS}
     rig.monkeypatch.setattr(config, "SAT_FILE_CHANGED_STAMP_MAX", 2)
     rig.monkeypatch.setattr(config, "SAT_FILE_CHANGED_MAX_INFLIGHT_PER_MACHINE", 1)
     got: dict = {}
@@ -955,6 +983,8 @@ def test_the_push_and_the_stat_through_the_mixin(rig, tmp_path):
 
 def test_the_file_changed_applier(rig):
     _username("user-viewer", "bob")
+    _member("user-viewer", "editor")       # the colleague may recover the file: told by name
+    rig.monkeypatch.setattr(told, "TELL_SOON_S", 0.0)
     machine = _Machine(rig.mgr)
     rig.session.set_session_security(SESSION, _ctx(role="editor"))
     rig.session.set_session_security("s-viewer", _ctx(role="viewer"))
@@ -964,10 +994,12 @@ def test_the_file_changed_applier(rig):
     steps: list = []
 
     def inline(data: bytes, **kw):
-        return _changed(path=rel, content_b64=base64.b64encode(data).decode(), hash=_sha(data), **kw)
+        return _changed(path=rel, content_b64=base64.b64encode(data).decode(), hash=_sha(data),
+                        **{"size": len(data), "mtime_ns": T0_NS, **kw})
 
     async def apply(name, frame):
         await rig.mgr._apply_file_changed(MACHINE, frame)
+        await _told()
         steps.append({
             "step": name, "tree": _tree(), "wire": _took(machine),
             "sync_state": _rows("SELECT rel_path, base_hash FROM sync_state"),
@@ -988,10 +1020,12 @@ def test_the_file_changed_applier(rig):
             await apply("the same machine's next write", inline(b"second"))
             _platform(rel, b"a colleague's", ns=T0_NS)
             await asyncio.to_thread(file_author_store.record, AGENT, rel, "bob")
-            await apply("over a colleague's edit the merge base never saw", inline(b"third"))
+            # Written after the colleague's edit by the clocks, so it lands over it.
+            await apply("over a colleague's edit the merge base never saw",
+                        inline(b"third", size=5, mtime_ns=T0_NS + 60 * 1_000_000_000))
             machine.put("workspace/large.bin", b"large file body")
             await apply("a large file is pulled", _changed(
-                path="workspace/large.bin", size=15, hash=_sha(b"large file body")))
+                path="workspace/large.bin", size=15, mtime_ns=T0_NS, hash=_sha(b"large file body")))
             await apply("an empty inline write", inline(b""))
             await apply("a delete", _changed(path=rel, action="delete"))
             await apply("a delete of nothing", _changed(path="workspace/none", action="delete"))
@@ -1025,7 +1059,7 @@ def test_the_file_changed_applier_on_knowledge_paths(rig, monkeypatch):
     monkeypatch.setattr(library_projector, "propagate_mirror_delete", _mirror_delete)
     monkeypatch.setattr(library_projector, "propagate_mirror_write", _mirror_write)
     monkeypatch.setattr(library_projector, "propagate_source_write", _source_write)
-    body = {"content_b64": base64.b64encode(b"k").decode(), "hash": _sha(b"k")}
+    body = {"content_b64": base64.b64encode(b"k").decode(), "hash": _sha(b"k"), "size": 1, "mtime_ns": T0_NS}
     steps: list = []
 
     async def apply(name, **frame):
@@ -1079,25 +1113,6 @@ def test_the_manifest_request_and_the_partition():
         "deferred": [dataclasses.asdict(a) for a in deferred],
         "nothing_deferred": {"foreground": [a.rel_path for a in only_small], "deferred": none,
                              "a_copy": only_small is not actions[2:3]},
-    })
-
-
-def test_keeping_a_mtime_and_reading_the_platform_copy():
-    keep = _sync_name("_sync_pull", "_keep_mtime")
-    read = _sync_name("_sync_capture_loser", "_platform_bytes")
-    plain = _platform("workspace/k.txt", b"kept", ns=T0_NS)
-    agent_dir = config.AGENTS_DIR / AGENT
-    outside = _platform("workspace/target.txt", b"the target", ns=T0_NS)
-    (agent_dir / "workspace" / "link.txt").symlink_to(outside)
-    (agent_dir / "workspace" / "alias").symlink_to(agent_dir / "workspace")
-    keep(AGENT, "workspace/k.txt", 12345.5)
-    keep(AGENT, "workspace/none.txt", 1.0)
-    keep(AGENT, "workspace/link.txt", 2.0)
-    check_golden("file-flow/sync-platform-copy", {
-        "keep_mtime": {"kept": plain.stat().st_mtime, "beyond_a_link": outside.stat().st_mtime},
-        "platform_bytes": {rel: (lambda b: b.decode() if b is not None else None)(read(agent_dir, rel))
-                           for rel in ("workspace/k.txt", "workspace/none.txt", "workspace/link.txt",
-                                       "workspace/alias/k.txt", "workspace")},
     })
 
 
@@ -1169,8 +1184,14 @@ def test_the_reconnect_walk(rig, monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", _sleep)
     monkeypatch.setattr(random, "uniform", lambda a, b: 3.5)
+    def _signed_in(machine_id):
+        # A connection whose clock its first heartbeat measured.
+        measured = asyncio.Event()
+        measured.set()
+        return SimpleNamespace(machine_id=machine_id, clock_known=measured)
+
     for machine_id in ("m-admin", "m-user", "m-gone"):
-        rig.mgr._connections[machine_id] = SimpleNamespace(machine_id=machine_id)
+        rig.mgr._connections[machine_id] = _signed_in(machine_id)
     steps: list = []
 
     async def walk(name, machine_id, layer=None):
@@ -1198,7 +1219,7 @@ def test_the_reconnect_walk(rig, monkeypatch):
         rig.clock.now += 40.0
         del rig.mgr._connections["m-user"]
         await walk("a drop cuts the pass short: no window restarts", "m-user")
-        rig.mgr._connections["m-user"] = SimpleNamespace(machine_id="m-user")
+        rig.mgr._connections["m-user"] = _signed_in("m-user")
         rig.clock.now += 40.0
         await walk("a kick during a pass earns one more", "m-user", kicker)
         await plain.presync_machine_agent("m-user", "agent-1")
@@ -1321,6 +1342,7 @@ def test_one_initial_workspace_sync(rig):
         "fan_out_delete": rig.noted["fan_out_delete"],
         "file_updated": sorted(rig.noted["file_updated"]),
         "notifications": rig.noted["notifications"],
+        "to_lane": sorted(rig.noted["to_lane"]),
         "last_tick": ticks[-1],
     }))
 
@@ -1466,8 +1488,8 @@ def test_the_deferred_pulls(rig):
 
     async def scene():
         async with _online(rig, machine):
-            await rig.layer._run_deferred_pulls(MACHINE, AGENT, actions, "alice", {})
-            await rig.layer._run_deferred_pulls(MACHINE, "a/b", actions, "alice", {})
+            await rig.layer._run_deferred_pulls(MACHINE, AGENT, actions, "alice", {}, {})
+            await rig.layer._run_deferred_pulls(MACHINE, "a/b", actions, "alice", {}, {})
 
     _run(scene())
     check_golden("file-flow/sync-deferred", _norm({

@@ -31,25 +31,25 @@ const RETURN_KEYS = [
   'setMeetingParticipants', 'setMeetingRound', 'setMeetingSpeaker', 'setMessages', 'setMode', 'setModel',
   'setPermissionPending', 'setSessionId', 'setSessionPlans', 'setThinkingActive', 'setToolCost', 'setTotalCost',
   'setTurnStartTime', 'setWorkflows', 'thinkingActive', 'thinkingBufRef', 'toolCost', 'totalCost', 'turnStartTime',
-  'workflows', 'ws',
+  'windowEpoch', 'workflows', 'ws',
 ]
 
 const CALLBACK_KEYS = [
   'isViewedChatPtyLive', 'newChatTarget', 'onAborted', 'onActionCard', 'onAudio', 'onBgAgentDone', 'onBgAgentsComplete',
   'onBgCommandDone',
-  'onBgCommandSpawn', 'onBgCommandsComplete', 'onChatHistory', 'onChatHistoryDelta', 'onChatMoved', 'onChatRows',
+  'onBgCommandSpawn', 'onBgCommandsComplete', 'onCardRefused', 'onChatHistory', 'onChatHistoryDelta', 'onChatMoved', 'onChatRows',
   'onChatViewOnly', 'onContextCompact', 'onDelegateResult', 'onDelegateSpawn', 'onDocumentPreview', 'onDone',
   'onEngineSwitched', 'onError', 'onExecutionModeChanged', 'onFgAgentsComplete', 'onFile', 'onGoalUpdate',
   'onImageGenFailed', 'onImageGenerating', 'onImages', 'onLimitReached', 'onLimitWarning', 'onListCard', 'onLiveState',
   'onLiveness', 'onLocationRequest', 'onMcpCost', 'onMediaFailed', 'onMediaProcessing', 'onMetadata',
   'onModeChanged', 'onModelChanged', 'onNotification', 'onNotificationCount', 'onNotificationSilent',
-  'onPermissionPrompt', 'onPermissionResolved', 'onPlanMode', 'onPlanReview', 'onPlanStatus', 'onPreWarmupReady', 'onPreWarmupRefused',
+  'onPermissionPrompt', 'onPermissionResolved', 'onPlanMode', 'onPlanRefused', 'onPlanReview', 'onPlanStatus', 'onPreWarmupReady', 'onPreWarmupRefused',
   'onPromptRetired',
   'onQuestion', 'onQueueEditReturn', 'onQueueRemoved', 'onQueueSent', 'onQueued', 'onScheduleWake', 'onServerTurnStart', 'onSettingsCard',
   'onSteered',
   'onSwitchEngineDenied', 'onSystem', 'onTaskSpawn', 'onText', 'onThinking', 'onTitleUpdated', 'onTodoUpdate',
   'onToolEnd', 'onToolInfo', 'onToolResult', 'onToolStart', 'onTurnComplete', 'onUrl', 'onVideo', 'onWarmupFailed',
-  'onWarmupReady', 'onWarmupStarted', 'onWorkflowEnd', 'onWorkflowProgress', 'onWorkflowStart', 'viewedChatId',
+  'onWarmupLost', 'onWarmupReady', 'onWarmupStarted', 'onWorkflowEnd', 'onWorkflowProgress', 'onWorkflowStart', 'viewedChatId',
 ]
 
 describe('useChatStream after the split', () => {

@@ -2,7 +2,8 @@
 bare-metal unit's ``ExecStart``.
 
 It imports no module of the proxy (the proxy's configuration writes its own
-secrets into a file it finds, and on bare metal that file is out of reach):
+secrets into a file it finds, and on bare metal that file is out of reach),
+and on another server only the satellite's ``compute_link``. Beside the platform:
 1. waits for the credential the proxy writes at its boot
    (``OTODOCK_COMPUTE_LINK_DIR/credential``, ``services/remote/compute_bootstrap``),
    with no limit: a first boot builds the database first;
@@ -26,13 +27,23 @@ folder the unit binds there), and the satellite builds each tool the platform
 sends it in its sandbox.
 
 On another server (``OTODOCK_COMPUTE_FILES=own``) the machine keeps its own
-copy of the folders: the credential is the one its host service wrote when the
-server was paired (``scripts/remote-compute-install.sh``), no marker is checked
-(the copy is not the platform's folder), its agents and tools folders are made
-here, and the configuration says ``files = own``. The platform syncs the copy
-and installs the tools a session needs into its tools folder, as on a paired
-machine. ``--check <satellite version>`` is the install's one look before it
+copy of the folders: no marker is checked (the copy is not the platform's
+folder), its agents and tools folders are made here, and the configuration says
+``files = own``. The platform syncs the copy and installs the tools a session
+needs into its tools folder, as on a paired machine. Its sign-in comes on this
+process's input alone, from the root-only file its host service passes there
+(``scripts/otodock-remote-compute.sh``); no file is read for it. In this order:
+the process takes itself out of reach of the server's other processes of its
+user id (``compute_link.not_dumpable``), reads its input to the end and closes
+it, writes ``satellite.conf`` with no secret, runs the preflight child, and
+hands the satellite the secret on a pipe whose write end it closed
+(``--secret-fd``). A start with no sign-in on its input says ``NO_SIGN_IN`` and
+stops. ``--check <satellite version>`` is the install's one look before it
 pairs: the satellite's version and the sandbox's preflight, ``ok`` or why not.
+
+Beside the platform the start says once when the platform's code can be
+written by this machine's own processes (a compose file older than this
+release's, which runs the service on a root it can write), and goes on.
 
 A refusal writes ``refused: <reason>`` into the status file the healthcheck
 reads and waits for the stop signal: the container reads unhealthy with the
@@ -73,11 +84,23 @@ _POLL_S = 2.0
 _REREAD_S = 5.0
 #: How long a refused sign-in waits before it tries the platform once more.
 _RETRY_REFUSED_S = 3600.0
+#: A machine on another server's start with no sign-in on its input, said in its log
+#: (its host service says the same when its sign-in file is missing).
+NO_SIGN_IN = ("No sign-in reached this compute machine. Press Pair again on its card in OtoDock "
+              "and run the new command on this server.")
+#: The exit code of that stop: no doorbell, so its host service treats it as any failed start.
+NO_SIGN_IN_EXIT = 1
+#: Beside the platform, a start whose code can be written by this machine.
+CODE_WRITABLE = "The platform's code can be written by this machine. Use this release's compose file."
+#: The input a machine on another server reads its sign-in from, and the most it may hold.
+_INPUT_FD = 0
+_INPUT_MAX = 64 * 1024
 _PREFLIGHT = ("import sys\n"
               "from satellite._vendored import sandbox_render\n"
               "from satellite.config import load_config\n"
               "from satellite.sessions import sandbox_host\n"
-              "reason = sandbox_host.preflight(load_config(__import__('pathlib').Path(sys.argv[1])))\n"
+              "reason = sandbox_host.preflight(load_config(__import__('pathlib').Path(sys.argv[1]),"
+              " machine_secret=''))\n"
               "print(reason or sandbox_render.pasta_floor_note(sys.argv[2]))\n"
               "sys.exit(1 if reason else 0)\n")
 
@@ -121,10 +144,9 @@ def _pasta_floor() -> str:
     return m.group(1) if m else ""
 
 
-def wait_for_credential(folder: Path, *, own_copy: bool = False) -> dict:
-    """The sign-in file once it holds a sign-in: beside the platform the
-    proxy writes it at its boot; on another server (``own_copy``) its host
-    service wrote it at the pairing."""
+def wait_for_credential(folder: Path) -> dict:
+    """The sign-in file once it holds a sign-in: the proxy writes it at its
+    boot."""
     path = folder / "credential"
     said = False
     while True:
@@ -135,12 +157,8 @@ def wait_for_credential(folder: Path, *, own_copy: bool = False) -> dict:
         except (OSError, ValueError):
             pass
         if not said:
-            if own_copy:
-                say(f"waiting for the sign-in file {path}. Pair the machine again from its card.")
-                _status("waiting for the sign-in file")
-            else:
-                say(f"waiting for the platform to write {path}")
-                _status("waiting for the platform")
+            say(f"waiting for the platform to write {path}")
+            _status("waiting for the platform")
             said = True
         time.sleep(_POLL_S)
 
@@ -168,31 +186,68 @@ def sign_in_mark(credential: dict) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def wait_for_new_sign_in(link: Path, credential: dict) -> dict:
-    """On another server, a credential the platform refused waits until the
-    machine is paired again (the old one would only be refused again), and
-    tries one sign-in every hour, so a removal while it waits still reaches
-    it; the mark of another sign-in holds nothing."""
+def wait_for_new_sign_in(credential: dict) -> dict:
+    """On another server, a sign-in the platform refused is not tried again
+    at once (it would only be refused again): the start says so and waits for
+    the machine to be paired again, which starts it with a new sign-in on its
+    input, and tries once more after an hour, so a removal while it waits
+    still reaches it. The mark of another sign-in holds nothing."""
     try:
         refused = REFUSED.read_text(encoding="utf-8").strip()
     except OSError:
         return credential
-    said = False
-    waited = 0.0
-    while sign_in_mark(credential) == refused:
-        # Every pass: a wait for the file in between (written again) wrote its own.
-        _status("refused: the platform refused this sign-in. Pair it again from its card.")
-        if not said:
-            say("refused: the platform refused this sign-in. Pair it again from its card.")
-            said = True
-        if waited >= _RETRY_REFUSED_S:
-            say("trying the sign-in once more")
-            return credential
-        time.sleep(_REREAD_S)
-        waited += _REREAD_S
-        credential = wait_for_credential(link, own_copy=True)
-    REFUSED.unlink(missing_ok=True)
+    if sign_in_mark(credential) != refused:
+        REFUSED.unlink(missing_ok=True)
+        return credential
+    _status("refused: the platform refused this sign-in. Pair it again from its card.")
+    say("refused: the platform refused this sign-in. Pair it again from its card.")
+    time.sleep(_RETRY_REFUSED_S)
+    say("trying the sign-in once more")
     return credential
+
+
+def _compute_link():
+    """The satellite's ``compute_link`` (the one ``not_dumpable``), from this
+    code's own root, without the satellite's other modules."""
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.append(root)
+    from satellite.transport import compute_link
+    return compute_link
+
+
+def read_input_sign_in() -> dict | None:
+    """A machine on another server's sign-in, from its input alone. This
+    process is the container's first, so no other one runs yet: it takes
+    itself out of reach of ``/proc`` first, then reads its input to the end
+    and closes it (``/dev/null`` takes its place). None when the input holds
+    no sign-in. It opens no file for one."""
+    _compute_link().not_dumpable()
+    data = b""
+    try:
+        while len(data) <= _INPUT_MAX:
+            chunk = os.read(_INPUT_FD, 4096)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        data = b""
+    finally:
+        null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null, _INPUT_FD)
+        os.close(null)
+    try:
+        credential = json.loads(data.decode("utf-8")) if len(data) <= _INPUT_MAX else None
+    except ValueError:
+        credential = None
+    if isinstance(credential, dict) and credential.get("machine_id") and credential.get("machine_secret"):
+        return credential
+    return None
+
+
+def code_can_be_written() -> bool:
+    """Whether this machine's own processes can change the platform's code."""
+    return os.access(ROOT / "satellite" / "__main__.py", os.W_OK)
 
 
 def marker_problem(agents: Path, marker: str) -> str:
@@ -237,10 +292,11 @@ def satellite_url(base: str) -> str:
 
 def write_conf(credential: dict, *, agents: Path, mcps: Path, platform_url: str,
                own_copy: bool = False, own_tools: bool = False) -> None:
+    # On another server the secret is the satellite's alone, on its pipe.
     lines = [
         "[satellite]",
         f"machine_id = {credential['machine_id']}",
-        f"machine_secret = {credential['machine_secret']}",
+        *([] if own_copy else [f"machine_secret = {credential['machine_secret']}"]),
         f"platform_url = {satellite_url(platform_url)}",
         f"agents_dir = {agents}",
         f"mcps_dir = {mcps}",
@@ -272,7 +328,7 @@ _CHECK = ("import sys\n"
           "if SATELLITE_VERSION != sys.argv[2]:\n"
           "    print(f'this image runs satellite {SATELLITE_VERSION}, the platform runs {sys.argv[2]}')\n"
           "    sys.exit(1)\n"
-          "reason = sandbox_host.preflight(load_config(__import__('pathlib').Path(sys.argv[1])))\n"
+          "reason = sandbox_host.preflight(load_config(__import__('pathlib').Path(sys.argv[1]), machine_secret=''))\n"
           "print(reason or 'ok')\n"
           "sys.exit(1 if reason else 0)\n")
 
@@ -300,15 +356,21 @@ def main() -> None:
         sys.exit(check(sys.argv[2]))
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    own_copy = _env("OTODOCK_COMPUTE_FILES").lower() == "own"
+    # Its first step on another server: nothing may read this process before
+    # it is out of reach, and the input is read before any other process exists.
+    sign_in = read_input_sign_in() if own_copy else None
     link = _env("OTODOCK_COMPUTE_LINK_DIR")
     platform_url = _env("OTODOCK_COMPUTE_PLATFORM_URL")
-    if not link or not platform_url:
+    if not platform_url or not (link or own_copy):
         refuse("OTODOCK_COMPUTE_LINK_DIR and OTODOCK_COMPUTE_PLATFORM_URL must be set")
     agents = Path(_env("OTODOCK_COMPUTE_AGENTS_DIR", str(ROOT / "agents")))
     mcps = Path(_env("OTODOCK_COMPUTE_MCPS_DIR", str(ROOT / "mcps")))
-    own_copy = _env("OTODOCK_COMPUTE_FILES").lower() == "own"
     if own_copy:
-        credential = wait_for_new_sign_in(Path(link), wait_for_credential(Path(link), own_copy=True))
+        if sign_in is None:
+            say(NO_SIGN_IN)
+            sys.exit(NO_SIGN_IN_EXIT)
+        credential = wait_for_new_sign_in(sign_in)
         agents.mkdir(parents=True, exist_ok=True)
         mcps.mkdir(parents=True, exist_ok=True)
     else:
@@ -316,6 +378,8 @@ def main() -> None:
         problem = community_problem(mcps)
         if problem:
             refuse(problem)
+        if code_can_be_written():
+            say(CODE_WRITABLE)
     write_conf(credential, agents=agents, mcps=mcps, platform_url=platform_url, own_copy=own_copy,
                own_tools=not own_copy)
     satellite = ROOT / "satellite" / "venv" / "bin" / "python"
@@ -328,13 +392,21 @@ def main() -> None:
     if checked.stdout.strip():
         # An older pasta than this release names: said, never refused.
         say(checked.stdout.strip())
+    argv = [str(satellite), "-m", "satellite", "--config", str(CONF)]
+    if own_copy:
+        # Made after the preflight child ended: only the satellite holds it.
+        read_end, write_end = os.pipe()
+        os.write(write_end, str(credential["machine_secret"]).encode("utf-8"))
+        os.close(write_end)
+        os.set_inheritable(read_end, True)
+        argv += ["--secret-fd", str(read_end)]
     _status("running")
     say("signing in")
     os.chdir(ROOT)
     # The program is the image's own interpreter and its arguments are fixed. The
     # environment is this service's own, set by the compose file, plus the code's
     # root. Nothing a session or a person wrote reaches the call (reviewed 2026-11-19).
-    os.execve(str(satellite), [str(satellite), "-m", "satellite", "--config", str(CONF)], env)  # nosemgrep: python.lang.security.audit.dangerous-os-exec-tainted-env-args.dangerous-os-exec-tainted-env-args
+    os.execve(str(satellite), argv, env)  # nosemgrep: python.lang.security.audit.dangerous-os-exec-tainted-env-args.dangerous-os-exec-tainted-env-args
 
 
 if __name__ == "__main__":

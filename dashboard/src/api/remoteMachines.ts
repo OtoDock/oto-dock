@@ -80,10 +80,9 @@ export interface RemoteMachine {
     arch?: string
     installed_clis?: string[]
     installed_mcps?: string[]
-    // The engine ids (execution_path values) this satellite can run
-    // (0.5.124+). Absent on an older satellite — the proxy then assumes the
-    // two CLI engines; the card shows no engine chips rather than repeat
-    // that assumption.
+    // The engine ids (execution_path values) this satellite can run. Absent
+    // on a machine that has not reported yet: the card shows no engine
+    // chips.
     engines?: string[]
     // The OS account the satellite runs as + its home dir. Meaningful now
     // that the satellite is a per-user service (identity = the real user,
@@ -663,9 +662,13 @@ export const useTriggerUpdateNow = (mine: boolean = false) => {
   const qc = useQueryClient()
   const base = mine ? '/v1/users/me/remote-machines' : '/v1/admin/remote-machines'
   return useMutation({
-    mutationFn: async (machine_id: string) => {
-      return apiJson(`${base}/${machine_id}/update-now`, {
+    // `anyway`: push to a machine that runs work, where a press otherwise
+    // waits for the work to end (the answer's `waiting`).
+    mutationFn: async (args: { machine_id: string; anyway?: boolean }) => {
+      return apiJson(`${base}/${args.machine_id}/update-now`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anyway: !!args.anyway }),
       }, 'Failed to trigger update')
     },
     // A refusal (already updating, already current) refreshes the card too.
@@ -706,10 +709,6 @@ export interface RunTarget {
   /** The guard lets this place run the chat (a pick may still wait for
    *  the machine to come online): false when `why_not` is the guard's. */
   allowed: boolean
-  /** A move with this place carries the chat's session files: false for a
-   *  machine whose satellite is too old to move them, so the move continues
-   *  from a summary. An older proxy sends none: read as true. */
-  moves_files?: boolean
 }
 
 /** A chat's place and the places it may move to (GET /v1/chats/{id}/targets). */
@@ -801,15 +800,10 @@ export function leavesOffline(data: ChatTargets): boolean {
   return !(here ? here.reachable : isReachableMachine(data.current.state))
 }
 
-/** The memory a move from the chat's current place to `target` carries: a
- *  summary when that place is a machine that is offline or when either place
- *  cannot move the session files (an older satellite), else the files. */
-export function moveMemoryOf(data: ChatTargets, target: string): MoveMemory {
-  if (leavesOffline(data)) return MOVE_MEMORY.SUMMARY
-  const here = data.targets.find((t) => t.is_current)
-  const there = data.targets.find((t) => t.target === target)
-  return here?.moves_files === false || there?.moves_files === false
-    ? MOVE_MEMORY.SUMMARY : MOVE_MEMORY.FILES
+/** The memory a move from the chat's current place carries: a summary when
+ *  that place is a machine that is offline, else the files. */
+export function moveMemoryOf(data: ChatTargets): MoveMemory {
+  return leavesOffline(data) ? MOVE_MEMORY.SUMMARY : MOVE_MEMORY.FILES
 }
 
 /** A move of a shared chat to a person's own computer: the agent's

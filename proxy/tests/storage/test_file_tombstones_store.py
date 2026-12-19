@@ -4,6 +4,8 @@ Run individually (the conftest DB pool exhausts if test files run together):
     proxy/venv/bin/python -m pytest tests/storage/test_file_tombstones_store.py
 """
 
+from datetime import timedelta
+
 from storage.files import file_tombstones_store as ts
 
 A = "agent-x"
@@ -14,6 +16,64 @@ def test_record_get_and_load():
     row = ts.get(A, "workspace/a.txt")
     assert row is not None and row["deleted_at_mtime"] == 100.0
     assert ts.load_for_agent(A) == {"workspace/a.txt": 100.0}
+
+
+def test_a_kept_record_starts_its_time_again_and_says_the_first_time(monkeypatch):
+    """The delete stays as old as it was. A new delete of the path starts over."""
+    real, at = ts._now, [timedelta(0)]
+    monkeypatch.setattr(ts, "_now", lambda: real() + at[0])
+    ts.record(A, "workspace/kept.txt", 100.0, origin="dashboard")
+    first = ts.get(A, "workspace/kept.txt")
+    at[0] = timedelta(days=29)
+    assert ts.keep(A, "workspace/kept.txt") is True
+    assert ts.keep(A, "workspace/kept.txt") is False
+    at[0] = timedelta(days=58)
+    row = ts.get(A, "workspace/kept.txt")
+    assert row["expires_at"] > first["expires_at"]
+    assert {**row, "expires_at": ""} == {**first, "expires_at": ""}
+    ts.record(A, "workspace/kept.txt", 200.0, origin="dashboard")
+    at[0] = timedelta(days=59)
+    assert ts.keep(A, "workspace/kept.txt") is True
+
+
+def test_a_record_put_back_is_the_one_that_stood_before():
+    ts.record(A, "workspace/back.txt", 100.0, origin=ts.HOLD_ORIGIN, ttl_days=5)
+    before = ts.get(A, "workspace/back.txt")
+    ts.record(A, "workspace/back.txt", 200.0, origin="live-delete")
+    ts.put_back(A, "workspace/back.txt", before)
+    assert ts.get(A, "workspace/back.txt") == before
+    ts.record(A, "workspace/fresh.txt", 200.0, origin="live-delete")
+    ts.put_back(A, "workspace/fresh.txt", None)
+    assert ts.get(A, "workspace/fresh.txt") is None
+
+
+def test_a_record_dropped_meanwhile_is_not_put_back():
+    """A save of the path retired it."""
+    ts.record(A, "workspace/saved.txt", 100.0, origin="dashboard")
+    before = ts.get(A, "workspace/saved.txt")
+    ts.record(A, "workspace/saved.txt", 200.0, origin="live-delete")
+    ts.drop(A, "workspace/saved.txt")
+    ts.put_back(A, "workspace/saved.txt", before)
+    assert ts.get(A, "workspace/saved.txt") is None
+
+
+def test_a_record_is_dropped_as_the_row_that_was_read():
+    ts.record(A, "workspace/row.txt", 100.0, origin="dashboard")
+    ts.record(A, "workspace/row.txt", 200.0, origin="dashboard")
+    ts.drop_row(A, "workspace/row.txt", 100.0)
+    assert ts.get(A, "workspace/row.txt")["deleted_at_mtime"] == 200.0
+    ts.drop_row(A, "workspace/row.txt", 200.0)
+    assert ts.get(A, "workspace/row.txt") is None
+
+
+def test_a_record_that_ended_is_not_kept(monkeypatch):
+    ts.record(A, "workspace/ended.txt", 100.0, ttl_days=-1)
+    ts.record(A, "workspace/other.txt", 100.0)
+    ends = ts.get(A, "workspace/other.txt")["expires_at"]
+    assert ts.keep(A, "workspace/ended.txt") is False and ts.keep(A, "workspace/none.txt") is False
+    assert ts.keep("another-agent", "workspace/other.txt") is False
+    assert ts.get(A, "workspace/ended.txt") is None
+    assert ts.get(A, "workspace/other.txt")["expires_at"] == ends
 
 
 def test_record_upserts_refresh():

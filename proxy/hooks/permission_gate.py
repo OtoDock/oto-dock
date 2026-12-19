@@ -19,6 +19,7 @@ Environment variables (set by core/sandbox/env_builder.py in the CLI's subproces
 import http.client
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -49,6 +50,13 @@ _SOCKET_TIMEOUT_S = 150
 _where = ""
 _last_failure = ""
 _held_s = 0.0
+# A 503 whose word is this is the platform saying it cannot check this call
+# right now (``auth/check_call.UNAVAILABLE_ERROR``, held equal by a test):
+# the call is held as any 503, and a hold that ends on it refuses with the
+# platform's own reason, not as an unreachable platform.
+_CHECK_UNAVAILABLE = "check-unavailable"
+_REASON_MAX = 300
+_last_reason = ""
 
 
 def _body_of(e):
@@ -67,6 +75,15 @@ def _hold_named(body):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return 0.0
     return min(float(value), _HOLD_MAX_S)
+
+
+def _reason_of(exc, body):
+    """The platform's own reason for a call it cannot check right now, ""
+    for any other failure."""
+    reason = body.get("reason")
+    if exc.code == 503 and body.get("error") == _CHECK_UNAVAILABLE and isinstance(reason, str):
+        return reason[:_REASON_MAX]
+    return ""
 
 
 def _failure_of(exc, body=None):
@@ -99,11 +116,12 @@ def _request_decision(req):
     """POST to the proxy. The decision dict; a deny for a definitive refusal;
     None when the platform stayed unreachable for the whole hold, counted
     from the first failure (a prompt may wait days before its stream drops)."""
-    global _last_failure, _held_s
+    global _last_failure, _last_reason, _held_s
     started = deadline = None
     unreachable = auth = 0
     while True:
         named = 0.0
+        _last_reason = ""
         try:
             with urllib.request.urlopen(req, timeout=_SOCKET_TIMEOUT_S) as resp:
                 text = resp.read().decode("utf-8", "replace").strip()
@@ -122,6 +140,7 @@ def _request_decision(req):
             body = _body_of(e)
             named = _hold_named(body)
             _last_failure = _failure_of(e, body)
+            _last_reason = _reason_of(e, body)
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             # Unreachable, or a streamed answer cut before its JSON.
             _last_failure = _failure_of(e)
@@ -157,6 +176,87 @@ def _path_note(tool_input, updated_input):
                 "the resolved path above) directly."
             )
     return ""
+
+
+# Under Codex a shell line the platform lets through runs in one bash, the
+# shell the platform's check reads: Codex runs each call in a shell its model
+# names (zsh, dash, sh, pwsh). The spawn names the bash (``OTO_BASH``,
+# ``codex_start_settings.root_bash``); with none the line runs as written.
+# Linux takes one argument of at most 128 KiB, its closing NUL counted. On
+# Codex's default road (its shell snapshot) the wrapper stands inside a script
+# of Codex's own, each of its quotes written again as five bytes, and that
+# script is the argument: a line past this is refused with the platform's
+# reason, never left to fail inside Codex.
+_ARG_MAX_BYTES = 128 * 1024 - 1
+# The bashes a spawn may name (``codex_start_settings.BASH_PATHS``, held
+# equal by a test): any other ``OTO_BASH`` leaves the line as written.
+_BASH_PATHS = ("/bin/bash", "/usr/bin/bash")
+_CODEX_SCRIPT_BYTES = 8 * 1024
+_NOT_WRAPPED = ("OtoDock runs each shell command in bash, and this one cannot be handed to bash: it is "
+                "too long, or holds a character a command line cannot carry. Split it into shorter "
+                "commands, or put it in a script file.")
+# A patch Codex applies itself before any shell runs, in the one shape every
+# shell reads alike when Codex does not take it (a bare delimiter is not:
+# zsh expands what bash leaves): left as written.
+_PATCH_HEAD = re.compile(
+    r"(?:cd [A-Za-z0-9_./][A-Za-z0-9_./-]* && )?(?:apply_patch|applypatch) <<'([A-Za-z0-9_]+)'")
+
+
+def _bash_wrapped(bash, line):
+    """``line`` as three quoted words that start ``bash`` on it: the twin of
+    ``codex_start_settings.bash_wrapped``, which says why each quoting holds,
+    held equal by a test."""
+    out = []
+    for i, ch in enumerate(line):
+        if ch == "'":
+            out.append("'\"'\"'")
+        elif ch == "\n" and i and line[i - 1] == "\\":
+            out.append("'\"\n\"'")
+        else:
+            out.append(ch)
+    return f"'{bash}' '-c' '{''.join(out)}'"
+
+
+def _requoted_size(wrapped):
+    """The bytes the wrapper takes in Codex's snapshot script, where each of
+    its quotes is written ``'"'"'``."""
+    return len(wrapped.encode("utf-8")) + 4 * wrapped.count("'")
+
+
+def _a_patch(line):
+    """``line`` is one ``apply_patch`` (behind one plain ``cd``) on a
+    here-document under a single-quoted plain delimiter, with nothing after."""
+    head, nl, rest = line.partition("\n")
+    m = _PATCH_HEAD.fullmatch(head)
+    if not m or not nl:
+        return False
+    body = rest[:-1] if rest.endswith("\n") else rest
+    lines = body.split("\n")
+    return lines[-1] == m.group(1) and m.group(1) not in lines[:-1]
+
+
+def _codex_answer(tool_name, tool_input):
+    """Under Codex, the answer to a call the platform did not deny: an allow
+    that hands a shell line to ``OTO_BASH`` (Codex keeps only the rewrite of
+    an allow, and its own approvals, sandbox and reviewer judge the call
+    after it), a deny for a line that cannot be handed over, None for no
+    answer: another tool, a patch, no such bash."""
+    bash = os.environ.get("OTO_BASH", "")
+    line = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if (tool_name != "Bash" or not isinstance(line, str) or bash not in _BASH_PATHS
+            or not os.access(bash, os.X_OK) or _a_patch(line)):
+        return None
+    wrapped = _bash_wrapped(bash, line)
+    try:
+        fits = "\x00" not in line and _requoted_size(wrapped) <= _ARG_MAX_BYTES - _CODEX_SCRIPT_BYTES
+    except UnicodeEncodeError:
+        fits = False
+    out = {"hookEventName": "PreToolUse"}
+    if fits:
+        out.update(permissionDecision="allow", updatedInput={"command": wrapped})
+    else:
+        out.update(permissionDecision="deny", permissionDecisionReason=_NOT_WRAPPED)
+    return {"hookSpecificOutput": out}
 
 
 def _log_failure():
@@ -195,7 +295,7 @@ def main():
     tool_name = inp.get("tool_name", "")
     tool_input = inp.get("tool_input", {})
 
-    payload = json.dumps({
+    body = {
         "session_id": session_id,
         "tool_name": tool_name,
         "tool_input": tool_input,
@@ -208,7 +308,17 @@ def main():
         # The call's id: a call allowed in Plan is recorded under it for the
         # CLI's own ask that follows (Claude Code 2.1.299+).
         "tool_use_id": inp.get("tool_use_id", ""),
-    }).encode()
+    }
+    # Codex's own call for a patch: the folder Codex applies it in, where the
+    # patch's relative file names are judged, and the call of the shell line
+    # that handed the patch over ("" for none), whose Allow alone answers it.
+    # A folder that is no text is sent as "", which the platform refuses.
+    if tool_name == "apply_patch":
+        cwd = inp.get("cwd")
+        parent = inp.get("parent_tool_use_id")
+        body["cwd"] = cwd if isinstance(cwd, str) else ""
+        body["parent_tool_use_id"] = parent if isinstance(parent, str) else ""
+    payload = json.dumps(body).encode()
 
     req = urllib.request.Request(
         f"{proxy_url}/v1/hooks/permission",
@@ -222,40 +332,44 @@ def main():
     result = _request_decision(req)
     if result is None:
         decision = "deny"
-        reason = (f"OtoDock platform unreachable ({_last_failure or 'no answer'} for "
-                  f"{_held_s:.0f} s). Tool call denied (fail closed).")
+        reason = _last_reason or (f"OtoDock platform unreachable ({_last_failure or 'no answer'} for "
+                                  f"{_held_s:.0f} s). Tool call denied (fail closed).")
         updated_input = None
     else:
         decision = result.get("decision", "allow")
         reason = result.get("reason", "")
         updated_input = result.get("updated_input")
 
+    # Under Codex (OTO_HOOK_DENY_ONLY=1, set on every Codex spawn) a deny is
+    # printed below; any other decision (allow, ask, defer) is Codex's own to
+    # judge: its sandbox, its -a on-request prompt, its reviewer. The one
+    # answer printed then is a shell line's rewrite (``_codex_answer``): Codex
+    # takes an "allow" only with a rewrite and keeps nothing else of it, while
+    # Claude Code reads an "allow" as an override of its own check, so this
+    # branch is Codex's alone. A platform card the decision waited on was
+    # answered before this point. A path rewrite is Claude Code's: Codex
+    # takes none.
+    if decision != "deny" and os.environ.get("OTO_HOOK_DENY_ONLY"):
+        answer = _codex_answer(tool_name, tool_input)
+        if answer:
+            print(json.dumps(answer))
+        return
+
     # "defer" = the platform has NO OPINION (a terminal's residual tier,
     # Auto's review set): emit no decision, so the engine's own permission
     # engine governs the call (the live Shift+Tab mode the human chose, the
-    # CLI's classifier in its auto mode, Codex's reviewer). Distinct from
-    # "allow", which is a hard override that skips the engine's own check.
-    # A satellite path rewrite still rides it as a bare updatedInput (Claude
-    # Code applies it and judges the corrected call; Codex takes none).
-    # Denies, asks and allows still emit below.
+    # CLI's classifier in its auto mode). Distinct from "allow", which is a
+    # hard override that skips the engine's own check. A satellite path
+    # rewrite still rides it as a bare updatedInput (Claude Code applies it
+    # and judges the corrected call). Denies, asks and allows emit below.
     if decision == "defer":
-        if isinstance(updated_input, dict) and not os.environ.get("OTO_HOOK_DENY_ONLY"):
+        if isinstance(updated_input, dict):
             output = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                              "updatedInput": updated_input}}
             note = _path_note(tool_input, updated_input)
             if note:
                 output["hookSpecificOutput"]["additionalContext"] = note
             print(json.dumps(output))
-        return
-
-    # Codex's PreToolUse hook supports a DENY decision but REJECTS
-    # permissionDecision:"allow" ("unsupported permissionDecision:allow"). Under
-    # Codex (OTO_HOOK_DENY_ONLY=1, set on every Codex spawn) emit JSON only to
-    # DENY; any non-deny (allow/ask) becomes "no opinion" (exit 0) → the CLI
-    # proceeds and Codex's own sandbox / -a on-request handles any prompt. A
-    # platform card the decision waited on was answered before this point.
-    # Claude supports "allow"/"ask" and needs them, so this gate is Codex-only.
-    if decision != "deny" and os.environ.get("OTO_HOOK_DENY_ONLY"):
         return
 
     # Output in Claude Code's expected hookSpecificOutput format

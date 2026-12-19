@@ -266,7 +266,7 @@ class TestPermissionMatrix:
         _serve(({"detail": "'laptop' did not list the package folder, retry in a moment"}, 503),
                (verdict,))
         text = _validate()
-        assert text.startswith("❌ Error: HTTP 503: 'laptop' did not list") and len(calls) == 1
+        assert text.startswith("❌ Error: The package was not validated. 'laptop' did not list") and len(calls) == 1
         _serve(httpx.ConnectError("refused"), (verdict,))
         assert _validate().startswith("✅ Package `weather-tools` is valid") and len(calls) == 2
 

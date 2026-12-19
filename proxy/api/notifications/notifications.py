@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import AfterValidator, BaseModel
 
 import config
-from auth import roles
+from auth import automations, roles
 from auth.providers import (
     UserContext,
     get_current_user,
@@ -37,10 +37,10 @@ router = APIRouter(dependencies=[Depends(require_user)])
 # --- Request models ---
 
 # A notification is a headline + nudge, not a report — agents kept writing
-# essay-length bodies that fill the whole panel on phones (operator call,
-# 2026-08-18: half the old de-facto size is the ceiling). The MCP schema
-# advertises the same caps so the model self-corrects at the tool layer;
-# these clamps are the defensive server-side floor for every other caller.
+# essay-length bodies that fill the whole panel on phones (half the old
+# de-facto size is the ceiling). The MCP schema advertises the same caps
+# so the model self-corrects at the tool layer; these clamps are the
+# defensive server-side floor for every other caller.
 NOTIFICATION_TITLE_MAX = 100
 NOTIFICATION_BODY_MAX = 480
 # A browser's Web Push subscription, or an app's push token.
@@ -129,8 +129,8 @@ def _enforce_scope(user: UserContext, scope: str, agent: str | None = None) -> N
         if scope not in _avail:
             raise HTTPException(
                 status_code=400,
-                detail=f"This agent does not support {scope!r}-scoped "
-                       f"notifications (mode offers: {', '.join(_avail)})",
+                detail=f"This agent does not take {scope!r} notifications. "
+                       f"Its scopes are {', '.join(_avail)}.",
             )
     if scope == _vis.SCOPE_USER:
         return  # any authenticated user
@@ -142,9 +142,9 @@ def _enforce_scope(user: UserContext, scope: str, agent: str | None = None) -> N
         if user.is_session and agent != user.agent:
             raise HTTPException(
                 status_code=403,
-                detail="Agent sessions can create agent-scope notifications "
-                       "only for their own agent (to reach another agent's "
-                       "users, delegate to it).",
+                detail="An agent's session sends agent notifications only for its own "
+                       "agent. To reach another agent's users, delegate "
+                       "to it.",
             )
         # A no-user / service session legitimately creates agent-scope work for
         # its own agent; a real user (cookie or USER_SESSION) is gated by role.
@@ -153,18 +153,18 @@ def _enforce_scope(user: UserContext, scope: str, agent: str | None = None) -> N
         if agent and not user.can_edit_agent(agent):
             raise HTTPException(
                 status_code=403,
-                detail="Agent-scoped notifications require editor, manager, or admin role for this agent",
+                detail="Agent-scoped notifications require editor, manager, or admin role for this agent.",
             )
         elif not agent and not user.can_manage_tasks():
             raise HTTPException(
                 status_code=403,
-                detail="Agent-scoped notifications require manager or admin role",
+                detail="Agent-scoped notifications require manager or admin role.",
             )
     elif scope == "global":
         if not user.is_admin and not user.is_service:
             raise HTTPException(
                 status_code=403,
-                detail="Global notifications require admin role",
+                detail="Global notifications require admin role.",
             )
     else:
         raise HTTPException(status_code=400, detail=f"Invalid scope: {scope}")
@@ -182,10 +182,11 @@ async def create_notification(
     u = require_auth(user)
     req.title = _clamp_text(req.title, NOTIFICATION_TITLE_MAX)
     req.body = _clamp_text(req.body, NOTIFICATION_BODY_MAX)
-    # Agent-scope recipient lives in ``target`` — thread it into the gate so
-    # the per-agent editor tier + the agent-session own-agent pin actually
-    # apply (calling without it left both dead on this path).
-    _enforce_scope(u, req.scope, req.target if req.scope == _vis.SCOPE_AGENT else None)
+    # The agent an agent-scope row tells, whichever field names it: the gate
+    # judges that agent (the editor tier, a session's own agent, the mode)
+    # and the row is stored with it as its ``target``.
+    told = (req.target or req.agent_slug or None) if req.scope == _vis.SCOPE_AGENT else None
+    _enforce_scope(u, req.scope, told)
 
     acting = u.acting_sub
 
@@ -193,7 +194,7 @@ async def create_notification(
     # (phone/agent service) has no identity and cannot create user-scoped
     # notifications. An agent acting as a real user can only notify THAT user
     # (client-supplied target ignored). The master key must name a user.
-    target = req.target
+    target = told or req.target
     if req.scope == _vis.SCOPE_USER:
         if u.is_no_user_session:
             raise HTTPException(
@@ -214,7 +215,7 @@ async def create_notification(
         elif not target:
             raise HTTPException(
                 status_code=400,
-                detail="User-scoped notifications via the master key must specify target",
+                detail="User-scoped notifications via the master key must specify target.",
             )
 
     # Resolve username to sub if target looks like a username (not a long hash)
@@ -229,7 +230,7 @@ async def create_notification(
         if not req.schedule and req.interval_seconds is None:
             raise HTTPException(
                 status_code=400,
-                detail="Recurring notifications require schedule or interval_seconds",
+                detail="A recurring notification needs a schedule or an interval.",
             )
         if req.schedule and req.interval_seconds is not None:
             raise HTTPException(
@@ -329,6 +330,11 @@ def _definitions_view(u: UserContext, scope: str | None, source: str | None,
         source=source,
         enabled_only=False,
     )
+    # An agent-scope row's agent as the rule reads it (a template's row has no
+    # target): the filters and the pages read it off ``target``.
+    for n in notifications:
+        if n["scope"] == _vis.SCOPE_AGENT:
+            n["target"] = automations.row_of(automations.NOTIFICATION, n).agent or None
     # USER-VIEW vs ADMIN-AUDIT (consistent with /v1/tasks, /v1/triggers,
     # /v1/tasks/runs). Agent-scoped + global notifications are shared; a
     # user's user-scoped notifications are private to them. The admin AUDIT
@@ -344,8 +350,8 @@ def _definitions_view(u: UserContext, scope: str | None, source: str | None,
     audit_view = audit and u.is_admin
     if not u.is_service and not audit_view:
         # Delegation edges add the targets' agent-scope rows to a
-        # no-user caller's view (read-only: the authority helper keeps
-        # mutations/fire pinned to the caller's own agent).
+        # no-user caller's view (read-only: the rule keeps every act on
+        # the caller's own agent).
         edge_reach = nouser_read_targets(u)
         filtered = []
         for n in notifications:
@@ -376,10 +382,6 @@ def _definitions_view(u: UserContext, scope: str | None, source: str | None,
     ]
 
     # Add metadata: permissions + human-readable target names.
-    # 3-tier model:
-    #   - User-scope notif: own creator can mutate.
-    #   - Agent-scope notif: owner (manager/admin) can mutate any;
-    #     editor can mutate only their own (created_by == self).
     target_names = notification_store.resolve_subs_to_display_names([
         n.get("target") or "" for n in notifications
         if n.get("target") and n["scope"] == _vis.SCOPE_USER
@@ -389,30 +391,13 @@ def _definitions_view(u: UserContext, scope: str | None, source: str | None,
         [n.get("transferred_from") or "" for n in notifications])
     for n in notifications:
         n["transferred_from_name"] = moved_from.get(n.get("transferred_from") or "", "")
-        is_own_target = n.get("target") == u.sub  # user-scope ownership
-        is_own_creator = n.get("created_by") == u.sub
-        is_static = n.get("source") == "static"
-        # Per-agent: resolve can_manage / can_edit based on the
-        # notification's agent (only relevant for agent-scope).
-        n_agent = n.get("target") if n["scope"] == _vis.SCOPE_AGENT else None
-        can_manage = u.is_admin or (n_agent and u.can_manage_agent(n_agent))
-        can_edit = u.is_admin or (n_agent and u.can_edit_agent(n_agent))
-        can_mutate_agent_scope = can_manage or (can_edit and is_own_creator)
-        can_mutate = (
-            is_own_target  # user-scope: own
-            or (n["scope"] == _vis.SCOPE_AGENT and can_mutate_agent_scope)
-            # No-user session: its own agent's agent-scope rows (mirrors
-            # _check_notification_authority).
-            or (u.is_no_user_session and n["scope"] == _vis.SCOPE_AGENT
-                and n_agent == u.agent)
-        )
-        n["can_delete"] = not is_static and can_mutate and not u.is_service
-        n["can_fire"] = can_mutate or u.is_service
-        # Pause/resume share the same authority as delete (only dynamic
-        # notifications); the available action depends on enabled state.
+        # What the caller may do with the row: the rule the routes ask.
+        row = automations.row_of(automations.NOTIFICATION, n)
         is_enabled = bool(n.get("enabled", True))
+        n["can_fire"] = _may_act(row, u, automations.USE)
+        n["can_delete"] = _may_act(row, u, automations.STOP)
         n["can_pause"] = n["can_delete"] and is_enabled
-        n["can_resume"] = n["can_delete"] and not is_enabled
+        n["can_resume"] = not is_enabled and _may_act(row, u, automations.RESUME)
         # Resolve target sub to username for display
         if n.get("target") and n["scope"] == _vis.SCOPE_USER:
             n["target_name"] = target_names.get(n["target"]) or n["target"][:12]
@@ -445,36 +430,22 @@ async def fire_notification_now(
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
 
-    _check_notification_authority(notif, u)
+    _check_notification_act(notif, u, automations.USE)
 
     deliveries = await notification_manager.fire_stored_notification(notif)
     return {"status": "fired", "targets": len(deliveries)}
 
 
-def _check_notification_authority(notif: dict, user: UserContext) -> None:
-    """Permission gate shared by fire/pause/resume/edit/delete (3-tier model):
-    creator, admin, agent manager (any), agent editor (only own), or the
-    MASTER KEY — keyed on ``is_service``, never ``is_api_key`` (that blanket
-    let any agent session mutate any user's notification). A user-backed
-    session JWT resolves like a cookie caller; a no-user session may touch
-    only its OWN agent's agent-scope notifications.
-    """
-    if user.is_service:
-        return
-    n_agent = notif.get("target") if notif["scope"] == _vis.SCOPE_AGENT else None
-    if user.is_no_user_session:
-        if notif["scope"] == _vis.SCOPE_AGENT and n_agent == user.agent:
-            return
-        raise HTTPException(
-            status_code=403,
-            detail="This session may only manage its own agent's agent-scope "
-                   "notifications (to change another agent's, delegate to it).",
-        )
-    is_own = notif.get("created_by") == user.sub
-    can_manage = user.is_admin or (n_agent and user.can_manage_agent(n_agent))
-    can_edit_own = n_agent and user.can_edit_agent(n_agent) and is_own
-    if not (is_own or can_manage or can_edit_own):
-        raise HTTPException(status_code=403, detail="Not authorized for this notification")
+def _may_act(row: automations.Row, user: UserContext, act: str) -> bool:
+    return automations.may(user, automations.NOTIFICATION, row, act)
+
+
+def _check_notification_act(notif: dict, user: UserContext, act: str) -> None:
+    """403 unless ``user`` may do ``act`` to the notification, by the one
+    rule (``auth/automations``), which the listing's flags ask too."""
+    row = automations.row_of(automations.NOTIFICATION, notif)
+    if said := automations.refusal(user, automations.NOTIFICATION, row, act):
+        raise HTTPException(status_code=403, detail=said)
 
 
 @router.post("/v1/notifications/{notification_id}/pause")
@@ -493,7 +464,7 @@ async def pause_notification(
     )
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
-    _check_notification_authority(notif, u)
+    _check_notification_act(notif, u, automations.STOP)
     await notification_manager.pause_notification(notification_id)
     return {"status": "paused", "notification_id": notification_id}
 
@@ -515,7 +486,7 @@ async def resume_notification(
     )
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
-    _check_notification_authority(notif, u)
+    _check_notification_act(notif, u, automations.RESUME)
     await notification_manager.resume_notification(notification_id)
     return {"status": "resumed", "notification_id": notification_id}
 
@@ -539,13 +510,13 @@ async def _edit_notification_impl(
     )
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
-    _check_notification_authority(notif, user)
+    _check_notification_act(notif, user, automations.USE)
 
     fields = req.model_dump(exclude_unset=True)
     if not fields:
         raise HTTPException(
             status_code=400,
-            detail="At least one editable field must be provided",
+            detail="At least one editable field must be provided.",
         )
     if fields.get("title"):
         fields["title"] = _clamp_text(fields["title"], NOTIFICATION_TITLE_MAX)
@@ -557,7 +528,7 @@ async def _edit_notification_impl(
     if non_null_timing > 1:
         raise HTTPException(
             status_code=400,
-            detail="schedule, run_at, and interval_seconds are mutually exclusive — set only one",
+            detail="Set only one of these: a schedule, a time to run, or an interval.",
         )
 
     ok, err = await notification_manager.update_notification(
@@ -606,7 +577,7 @@ async def delete_notification(
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
 
-    _check_notification_authority(notif, u)
+    _check_notification_act(notif, u, automations.STOP)
 
     deleted = await notification_manager.delete_notification(notification_id)
     if not deleted:
@@ -676,8 +647,11 @@ async def push_subscribe(
         user_sub=u.sub,
         platform=req.platform,
         subscription_data=req.subscription_data,
+        sign_in_id=u.sign_in_id,
     )
-    return {"status": "subscribed", "subscription": sub}
+    # A sign-in's id is never shown: a legacy one holds the person's sub.
+    shown = {k: v for k, v in sub.items() if k != "sign_in_id"} if sub else sub
+    return {"status": "subscribed", "subscription": shown}
 
 
 @router.get("/v1/app/identity")

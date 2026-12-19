@@ -1,0 +1,226 @@
+[
+ {
+  "at_capacity": {
+   "cap-cmp-1": false,
+   "cap-mem-1": false,
+   "cap-none-1": false,
+   "cap-rec-1": true,
+   "sat-away-1": false
+  },
+  "stats": [
+   {
+    "active_sessions": 2,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-rec-1",
+    "max_sessions": 2,
+    "mem_pct": 0.0,
+    "memory_watched": false,
+    "name": "Studio",
+    "online": true
+   },
+   {
+    "active_sessions": 5,
+    "cpu_pct": 0.0,
+    "low_memory": true,
+    "machine_id": "cap-mem-1",
+    "max_sessions": null,
+    "mem_free_mb": 600,
+    "mem_pct": 0.0,
+    "mem_total_mb": 16384,
+    "memory_watched": true,
+    "name": "cap-mem-",
+    "online": true
+   },
+   {
+    "active_sessions": null,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-none-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_unwatched": true,
+    "memory_watched": false,
+    "name": "cap-none",
+    "online": true
+   },
+   {
+    "active_sessions": 0,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-cmp-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_watched": false,
+    "name": "cap-cmp-",
+    "online": true
+   }
+  ],
+  "step": "signed in"
+ },
+ {
+  "at_capacity": {
+   "cap-cmp-1": false,
+   "cap-mem-1": false,
+   "cap-none-1": false,
+   "cap-rec-1": false,
+   "sat-away-1": false
+  },
+  "stats": [
+   {
+    "active_sessions": 1,
+    "cpu_pct": 55.5,
+    "machine_id": "cap-rec-1",
+    "max_sessions": 2,
+    "mem_pct": 61.0,
+    "memory_watched": false,
+    "name": "Studio",
+    "online": true
+   },
+   {
+    "active_sessions": 5,
+    "cpu_pct": 0.0,
+    "low_memory": true,
+    "machine_id": "cap-mem-1",
+    "max_sessions": null,
+    "mem_free_mb": 600,
+    "mem_pct": 0.0,
+    "mem_total_mb": 16384,
+    "memory_watched": true,
+    "name": "cap-mem-",
+    "online": true
+   },
+   {
+    "active_sessions": 3,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-none-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_unwatched": true,
+    "memory_watched": false,
+    "name": "cap-none",
+    "online": true
+   },
+   {
+    "active_sessions": 0,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-cmp-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_watched": false,
+    "name": "cap-cmp-",
+    "online": true
+   }
+  ],
+  "step": "heartbeats"
+ },
+ {
+  "at_capacity": {
+   "cap-cmp-1": false,
+   "cap-mem-1": true,
+   "cap-none-1": false,
+   "cap-rec-1": true,
+   "sat-away-1": false
+  },
+  "stats": [
+   {
+    "active_sessions": 1,
+    "cpu_pct": 55.5,
+    "machine_id": "cap-rec-1",
+    "max_sessions": 1,
+    "mem_pct": 61.0,
+    "memory_watched": false,
+    "name": "Studio",
+    "online": true
+   },
+   {
+    "active_sessions": 5,
+    "cpu_pct": 0.0,
+    "low_memory": true,
+    "machine_id": "cap-mem-1",
+    "max_sessions": 3,
+    "mem_free_mb": 600,
+    "mem_pct": 0.0,
+    "mem_total_mb": 16384,
+    "memory_watched": true,
+    "name": "cap-mem-",
+    "online": true
+   },
+   {
+    "active_sessions": 3,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-none-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_unwatched": true,
+    "memory_watched": false,
+    "name": "cap-none",
+    "online": true
+   },
+   {
+    "active_sessions": 0,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-cmp-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_watched": false,
+    "name": "cap-cmp-",
+    "online": true
+   }
+  ],
+  "step": "the admin's ceilings"
+ },
+ {
+  "at_capacity": {
+   "cap-cmp-1": false,
+   "cap-mem-1": true,
+   "cap-none-1": false,
+   "cap-rec-1": false,
+   "sat-away-1": false
+  },
+  "stats": [
+   {
+    "active_sessions": 0,
+    "cpu_pct": 55.5,
+    "machine_id": "cap-rec-1",
+    "max_sessions": 2,
+    "mem_pct": 61.0,
+    "memory_watched": false,
+    "name": "Studio",
+    "online": true
+   },
+   {
+    "active_sessions": 5,
+    "cpu_pct": 0.0,
+    "low_memory": true,
+    "machine_id": "cap-mem-1",
+    "max_sessions": 3,
+    "mem_free_mb": 600,
+    "mem_pct": 0.0,
+    "mem_total_mb": 16384,
+    "memory_watched": true,
+    "name": "cap-mem-",
+    "online": true
+   },
+   {
+    "active_sessions": 3,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-none-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_unwatched": true,
+    "memory_watched": false,
+    "name": "cap-none",
+    "online": true
+   },
+   {
+    "active_sessions": 0,
+    "cpu_pct": 0.0,
+    "machine_id": "cap-cmp-1",
+    "max_sessions": null,
+    "mem_pct": 0.0,
+    "memory_watched": false,
+    "name": "cap-cmp-",
+    "online": true
+   }
+  ],
+  "step": "the ceiling taken off, two closes debited"
+ }
+]

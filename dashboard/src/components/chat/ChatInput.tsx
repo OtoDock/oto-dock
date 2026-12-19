@@ -35,9 +35,9 @@ import {
   canPickFolder, collectDropped, collectPicked, insideFolder, splitDropForAttach,
   FOLDER_PICKER_ATTRS, type CollectedItems,
 } from '../../lib/droppedItems'
-import { FILE_ICON_PATH, FOLDER_ICON_PATH } from './attachmentIcons'
+import { FILE_ICON_PATH, FOLDER_ICON_PATH } from './media/attachmentIcons'
 import { composerTakesDrag, fetchDroppedFile, readFileDrag, REFUSED_SHAPE } from '../../lib/chat/fileDrag'
-import { enterAction, insertNewline, isComposingKey, pasteAttachesFiles } from '../../lib/composerKeys'
+import { enterAction, insertNewline, isComposingKey, pasteAttachesFiles } from '../../lib/chat/composerKeys'
 import { useFlag } from '../../hooks/useFlag'
 import { useTransferStore } from '../../store/transferStore'
 import { saveDocumentPane, useDocumentPushStore } from '../../store/documentPaneStore'
@@ -46,10 +46,10 @@ import { COMPOSER_COLUMN, COMPOSER_INSET, POPOVER } from '../ui/classes'
 import { GLASS } from '../ui/glass'
 import { SEND_SAVE_TIMEOUT_MS } from './media/DocumentFrame'
 import ImageLightbox from './media/ImageLightbox'
-import { fmtSize, pct } from '../common/transferFormat'
+import { fmtLimit, fmtSize, pct } from '../common/transferFormat'
 
 // Any file type is accepted (no extension allowlist — see lib/fileTypes);
-// the universal cap mirrors proxy config OTODOCK_MAX_FILE_MB (default 1GB) —
+// the universal cap mirrors proxy config OTODOCK_MAX_FILE_MB (default 2 GB) —
 // one number for every file type, sync + upload: the per-install value rides
 // user.feature_flags (upload_max_bytes), its default is in hooks/useFlag.
 
@@ -64,14 +64,14 @@ function formatFileSize(bytes: number): string {
 
 /** What a file over the upload cap says, on its chip. */
 function uploadCapSentence(cap: number): string {
-  return `Over the ${formatFileSize(cap)} upload limit`
+  return `Over the ${fmtLimit(cap, formatFileSize)} upload limit`
 }
 
 // Inline images ride the dashboard WS as base64 data-URLs in ONE frame with
 // the message text — and uvicorn's default WS frame cap is 16MB, so big
 // originals must shrink client-side or a single large photo kills the whole
 // dashboard socket. Mirror the server's own vision bound (1568px / JPEG q85 —
-// proxy/ws/dashboard.py downscales to exactly this before the model sees it),
+// proxy/ws/dashboard_photos.py downscales to exactly this before the model sees it),
 // so nothing of model-visible value is lost: a 25MB phone photo becomes a few
 // hundred KB. Small originals pass through byte-identical (keeps PNG alpha).
 const IMAGE_PASSTHROUGH_MAX = 2 * 1024 * 1024
@@ -312,8 +312,8 @@ export default function ChatInput({
   // tab clearing the draft) can make `pendingImages` transiently empty, and
   // a live-array render condition would yank the viewer mid-look — the
   // 2026-08-13 "picture closes itself after ~10s" report. Same
-  // defer-while-viewed philosophy as the doc-preview chip (76cdb5ca): what
-  // the user is actively viewing only closes by their own hand (Esc/✕/back).
+  // defer-while-viewed philosophy as the doc-preview chip: what the user is
+  // actively viewing only closes by their own hand (Esc/✕/back).
   const [lightbox, setLightbox] =
     useState<{ images: PendingImage[]; idx: number } | null>(null)
   // Phase-2 join: uploaded chips show the remote-machine sync driven by the
@@ -377,7 +377,7 @@ export default function ChatInput({
   const height = useComposerHeight(textareaRef, rootRef, { animate: animateHeight, holdOpen: lightbox !== null, touchPrimary })
 
   // The chat's document pane holds unsaved edits: the agent reads the
-  // stored file, so a send saves them first (FEATURES.md "Document pane").
+  // stored file, so a send saves them first.
   const docDirty = useDocumentPushStore((s) => (draftKey ? s.dirty[draftKey] ?? null : null))
   const docDirtyName = useDocumentPushStore((s) => (draftKey ? s.dirtyNames[draftKey] ?? '' : ''))
   const [docSaving, setDocSaving] = useState(false)
@@ -768,15 +768,17 @@ export default function ChatInput({
                 </div>
               ))}
               {pendingFiles.map(f => {
-                const transfer = f.transferId ? transfersById[f.transferId] : undefined
+                // A folder's files are a transfer each: the chip syncs while
+                // any of them does, its share the sum over all of them.
+                const transfers = (f.transferIds ?? []).map((id) => transfersById[id]).filter((t) => !!t)
                 const syncing = Boolean(
-                  f.uploadedPath && f.remotePush && transfer && transfer.doneAt === null,
+                  f.uploadedPath && f.remotePush && transfers.some((t) => t.doneAt === null),
                 )
                 const uploadingNow = Boolean(f.uploading && !f.queued)
                 const uploadPct = pct(f.uploadSent ?? 0, f.uploadTotal ?? f.size)
                 let syncPct = 0
-                if (syncing && transfer) {
-                  const rows = Object.values(transfer.machines)
+                if (syncing) {
+                  const rows = transfers.flatMap((t) => Object.values(t.machines))
                   const total = rows.reduce((a, r) => a + r.bytesTotal, 0)
                   const sent = rows.reduce(
                     (a, r) => a + (r.state === 'done' ? r.bytesTotal : r.bytesSent), 0,

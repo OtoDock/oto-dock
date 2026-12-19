@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { PinnedApp } from '../../api/apps'
+import type { AppOutsideShut, PinnedApp } from '../../api/apps'
 import {
   ConfirmRequired,
   GRANTEE_KIND,
@@ -29,7 +29,7 @@ import { DIALOG_PANEL } from '../ui/classes'
 import { copyOrSay } from '../../lib/copyText'
 
 /**
- * The share popover (SHARING.md): who an app is shared with and how to add
+ * The share popover: who an app is shared with and how to add
  * someone. One component for the app menu and the full-screen page; the
  * chat-history row reuses it with a chat target. "People" shares with a
  * person (who accepts the app into one of their agents), an agent (its
@@ -51,14 +51,24 @@ export interface ShareTarget {
   /** The target's own agent (left out of the agents a share may name). */
   agent?: string
   actions?: PinnedApp['actions']
-  /** The app runs scripts on its own (APPS.md "Steps"): the link form says
+  /** The app runs scripts on its own: the link form says
    * that a visitor's input is data to them, never instructions. */
   has_steps?: boolean
+  /** The server says a new link may not open the app: the release that
+   * serves opens nothing (its links show nothing), and the link form says so. */
+  no_list?: boolean
+  /** The server's reason for it (`external.outside_shut`). */
+  shut?: AppOutsideShut
+  /** Every release waits for a manager: the app can show files from the workspace or knowledge to outside people. */
+  manager_approves?: boolean
 }
 
 interface Props {
   /** An app row (the menu and the full-screen page pass the row itself). */
-  app?: Pick<PinnedApp, 'id' | 'title' | 'slug' | 'scope' | 'pin_scope'> & { agent?: string; actions?: PinnedApp['actions']; steps?: PinnedApp['steps'] }
+  app?: Pick<PinnedApp, 'id' | 'title' | 'slug' | 'scope' | 'pin_scope'> & {
+    agent?: string; actions?: PinnedApp['actions']; steps?: PinnedApp['steps']
+    kind?: PinnedApp['kind']; external?: PinnedApp['external']
+  }
   /** Or any target; wins over `app` when both are given. */
   target?: ShareTarget
   onClose: () => void
@@ -66,6 +76,10 @@ interface Props {
   initialTab?: Tab
   /** Why that round trip failed, to show in place of the link form's notice. */
   confirmError?: string
+  /** The app's own page asked for a link (AppFrame's `handLinkToApp`): the
+   *  first link made in this dialog is handed to it, once, and the form
+   *  says so before the click. */
+  handOver?: (link: string) => void
 }
 
 type Tab = 'people' | 'link'
@@ -126,6 +140,14 @@ function shareState(s: Share): string {
   return [accepted, expiryLabel(s.expires_at)].filter(Boolean).join(' · ')
 }
 
+/** The link form's note when the server says the app opens nothing, by its reason. */
+const SHUT_NOTE: Record<Exclude<AppOutsideShut, ''>, string> = {
+  nolist: 'This app does not say what visitors may reach. Its links show nothing, and a new link cannot be made. Ask the agent to add the list.',
+  rolled_back: 'This app was rolled back, so its links show nothing until a person approves it again.',
+  closed: 'This app has no release that can be read, so its links show nothing.',
+  record: 'This app’s last roll back cannot be read, so its links show nothing until its next release goes live.',
+}
+
 /** The notice after a share landed, by what it did. */
 function madeNotice(share: Share, typed: string): string {
   if (share.to_department) return `Shared with the ${share.to_department.name || 'department'} department.`
@@ -135,14 +157,19 @@ function madeNotice(share: Share, typed: string): string {
   return `Shared with ${who}.`
 }
 
-export default function SharePopover({ app: appProp, target: targetProp, onClose, initialTab, confirmError }: Props) {
+export default function SharePopover({ app: appProp, target: targetProp, onClose, initialTab, confirmError, handOver }: Props) {
   const target: ShareTarget = targetProp ?? {
     kind: 'app', id: appProp!.id, title: appProp!.title, slug: appProp!.slug,
     scope: appProp!.scope, agent: appProp!.agent, actions: appProp!.actions,
     has_steps: Object.keys(appProp!.steps ?? {}).length > 0,
+    no_list: appProp!.external?.outside_open === false,
+    shut: appProp!.external?.outside_shut,
+    manager_approves: appProp!.external?.manager_approves === true,
   }
   const isChat = target.kind === SHARE_TARGET.CHAT
   const hasSteps = !!target.has_steps
+  const noList = !!target.no_list
+  const managerApproves = !!target.manager_approves
   // The popover reads `app` below as the target's row-like view.
   const app = { id: target.id, title: target.title, slug: target.slug || '', scope: target.scope, actions: target.actions }
   const { data: shares, isLoading, error: loadError } = useShares(target.kind, target.id)
@@ -161,7 +188,7 @@ export default function SharePopover({ app: appProp, target: targetProp, onClose
   const user = useAuth()?.user ?? null
   // The account the identity-provider round trip files its entries under.
   const sub = user?.sub ?? ''
-  // Back from the identity provider (SHARING.md "The confirm"): the choices
+  // Back from the identity provider: the choices
   // come back as they were, the link tab opens, and the token arms the
   // button. They are the form's first state; the entries are taken once
   // the popover is up. Nothing fires without a click.
@@ -203,6 +230,8 @@ export default function SharePopover({ app: appProp, target: targetProp, onClose
   const linkExpiry = pickExpiry(linkExpiryChoices, linkExpiryPick, 'link')
   const [linkButtons, setLinkButtons] = useState(restored?.pending.fields.buttons ?? false)
   const [made, setMade] = useState<CreateShareResult | null>(null)
+  // One link reaches the app that asked, the first one made here.
+  const [handed, setHanded] = useState(false)
   // The confirm the server asked for, and what to run once given.
   const [confirmAsk, setConfirmAsk] = useState<{
     method: 'password' | 'passkey' | 'oidc' | 'none'
@@ -361,6 +390,10 @@ export default function SharePopover({ app: appProp, target: targetProp, onClose
         ...(isChat ? { include_tools: includeTools } : {}), ...extra,
       })
       setMade(body)
+      if (handOver && !handed && body.link) {
+        setHanded(true)
+        handOver(body.link)
+      }
     }, () => ({
       app_id: app.id, target_kind: target.kind, op: 'create', tab: 'link',
       fields: { public: publicLink, expiry: linkExpiry, buttons: !isChat && linkButtons, include_tools: includeTools },
@@ -614,6 +647,21 @@ export default function SharePopover({ app: appProp, target: targetProp, onClose
                     I understand anyone holding this URL can open the app without a password.
                   </label>
                 )}
+                {noList && (
+                  <p className="text-2xs text-status-warning-fg" data-testid="share-no-list-note">
+                    {SHUT_NOTE[target.shut || 'nolist']}
+                  </p>
+                )}
+                {managerApproves && (
+                  <p className="text-2xs text-status-warning-fg" data-testid="share-manager-note">
+                    This app can show files from your workspace or knowledge to people outside OtoDock. A manager approves each release.
+                  </p>
+                )}
+                {handOver && !handed && (
+                  <p className="text-2xs text-status-warning-fg" data-testid="share-asked-note">
+                    {app.title} gets this link and can send it to people. Without a password, anyone who has the link can open the app.
+                  </p>
+                )}
                 {hasSteps && (
                   <p className="text-2xs text-status-warning-fg" data-testid="share-steps-note">
                     This app runs scripts on its own. Whatever a visitor of the link sends is data to those scripts, never instructions.
@@ -640,7 +688,7 @@ export default function SharePopover({ app: appProp, target: targetProp, onClose
                     variant="primary"
                     size="xs"
                     type="submit"
-                    disabled={create.isPending || !settingsKnown || (publicLink && !publicUnderstood)}
+                    disabled={create.isPending || !settingsKnown || noList || (publicLink && !publicUnderstood)}
                   >
                     Make link
                   </Button>

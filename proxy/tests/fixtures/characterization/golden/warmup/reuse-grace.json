@@ -34,7 +34,7 @@
    "chat_id": "<id2>",
    "execution_path": "claude-code-cli",
    "interactive": false,
-   "mode": "auto",
+   "mode": "ask",
    "model": "test-model",
    "session_id": "<id1>",
    "type": "warmup_ready"
@@ -43,7 +43,7 @@
    "chat_id": "<id4>",
    "execution_path": "claude-code-cli",
    "interactive": false,
-   "mode": "auto",
+   "mode": "ask",
    "model": "test-model",
    "session_id": "<id3>",
    "type": "warmup_ready"

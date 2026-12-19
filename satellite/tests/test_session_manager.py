@@ -713,15 +713,49 @@ class TestModeCTurnRetention:
         assert seen == [{"start_context": "<start-context>X</start-context>"}, {}]
 
     @pytest.mark.asyncio
+    async def test_the_recordings_reach_a_codex_session_alone(self, sat_config, tmp_path):
+        """``sounds`` on a send go to a Codex session's turn. A send without
+        them passes no such argument, as before, and a Claude session's turn
+        (which takes none) never receives them."""
+        from satellite.sessions.codex_session import CodexSession
+        seen: list = []
+        codex = CodexSession("cx", tmp_path / "agents" / "a1", {"cwd_relative": "users/alice"}, sat_config)
+
+        async def codex_turn(message, *, inject_time=False, forward, **kw):
+            seen.append(("codex", kw))
+            await forward({"method": "turn/completed", "params": {}})
+
+        codex.run_turn = codex_turn
+        codex.detect_file_changes = lambda: []
+
+        class _Claude(_FakeCLISession):
+            async def run_turn(self, message, *, inject_time=False, forward, **kw):
+                seen.append(("claude", kw))
+                await super().run_turn(message, inject_time=inject_time, forward=forward)
+
+        sm = SessionManager(sat_config)
+        sm.sessions["cx"] = codex
+        sm.sessions["cl"] = _Claude([{"type": "result", "subtype": "success"}])
+        note = "/users/alice/workspace/uploads/files/note.m4a"
+        for sid in ("cx", "cl"):
+            for n, extra in enumerate(({"sounds": [note, 3, ""]}, {}, {"sounds": "x"}, {"sounds": []})):
+                await sm.send_message({"session_id": sid, "command_id": f"{sid}-{n}", "message": "hi",
+                                       **extra}, _CapturingWS())
+        assert seen == [("codex", {"sounds": [note]}), ("codex", {}), ("codex", {}), ("codex", {}),
+                        ("claude", {}), ("claude", {}), ("claude", {}), ("claude", {})]
+
+    @pytest.mark.asyncio
     async def test_turn_ended_precedes_file_scan_frames(self, sat_config):
         # turn_ended must be sent BEFORE the end-of-turn file scan: on a big
         # workspace the scan outlives the proxy's post-stop drain budget, and
         # a marker sent after it lands as a stale leftover — the turn
         # accounting then goes permanently one turn behind (every response
-        # persists one prompt late; live repro 2026-07-21).
+        # persists one prompt late).
         class _ScanningSession(_FakeCLISession):
             def detect_file_changes(self):
-                return [{"path": "notes.md", "content_b64": "eA=="}]
+                from satellite.transport import file_sync
+                return [file_sync.Change({}, "notes.md", {"path": "notes.md", "content_b64": "eA=="},
+                                         None, "sha256:x")]
 
         sm = SessionManager(sat_config)
         sm.sessions["s1"] = _ScanningSession([
@@ -1177,14 +1211,14 @@ class TestCheckSessionResumable:
         the platform reads the error ack as undecided and asks again."""
         import errno
 
-        from satellite.sessions import session_manager as smod
+        from satellite.sessions import session_resume
         sm = SessionManager(sat_config)
         sat_config.agents_dir.mkdir(parents=True)
 
         def _enomem(*a):
             raise OSError(errno.ENOMEM, "Cannot allocate memory")
 
-        monkeypatch.setattr(smod, "_probe_session_file", _enomem)
+        monkeypatch.setattr(session_resume, "_probe_session_file", _enomem)
         await sm.check_session_resumable({
             "command_id": "cmd-8",
             "session_id": "sess-E",
@@ -1689,7 +1723,7 @@ class TestSyncMcpsCategoryGate:
         installed = SimpleNamespace(ok=True, log="", version_hash="h1")
         with patch("satellite._vendored.mcp_installer.install_mcp",
                    AsyncMock(return_value=installed)), \
-             patch("satellite.sessions.session_manager._warm_one_mcp",
+             patch("satellite.sessions.mcp_sync._warm_one_mcp",
                    AsyncMock(side_effect=lambda root, name, sem: (name, "ok"))):
             await sm.sync_mcps(
                 {"command_id": "c1", "mcps_to_install": specs, "mcps_to_remove": []},
@@ -1753,8 +1787,8 @@ class TestSyncMcpsCategoryGate:
 
         inst = AsyncMock(side_effect=fake_install)
         with patch("satellite._vendored.mcp_installer.install_mcp", inst), \
-             patch("satellite.sessions.session_manager.mcp_python_spec", return_value="/opt/py/bin/python3.13"), \
-             patch("satellite.sessions.session_manager._warm_one_mcp",
+             patch("satellite.sessions.mcp_sync.mcp_python_spec", return_value="/opt/py/bin/python3.13"), \
+             patch("satellite.sessions.mcp_sync._warm_one_mcp",
                    AsyncMock(side_effect=lambda root, name, sem: (name, "ok"))):
             await sm.sync_mcps({"command_id": "c1", "mcps_to_install": [
                 self._spec("pinned-mcp", "core"), self._spec("fallback-mcp", "core")],
@@ -1965,8 +1999,8 @@ class TestManifestPaging:
 
     @pytest.mark.asyncio
     async def test_a_request_with_page_size_answers_pages_in_order(self, sat_config, monkeypatch):
-        from satellite.sessions import session_manager as smod
-        monkeypatch.setattr(smod, "_MANIFEST_PAGE_MIN", 1)
+        from satellite.sessions import file_channel
+        monkeypatch.setattr(file_channel, "_MANIFEST_PAGE_MIN", 1)
         self._tree(sat_config, 5)
         sm = SessionManager(sat_config)
         ws = _CapturingWS()
@@ -1991,7 +2025,8 @@ class TestManifestPaging:
         def _spy(entries, page_size):
             threads.append(threading.current_thread() is threading.main_thread())
             return real(entries, page_size)
-        monkeypatch.setattr(smod, "_manifest_pages", _spy)
+        from satellite.sessions import file_channel
+        monkeypatch.setattr(file_channel, "_manifest_pages", _spy)
         self._tree(sat_config, 3)
         ws = _CapturingWS()
         await SessionManager(sat_config).request_manifest(
@@ -2063,7 +2098,7 @@ class TestSourceBuildOnTheSpec:
         installed = SimpleNamespace(ok=True, log="", version_hash="h1")
         with patch("satellite._vendored.mcp_installer.install_mcp",
                    AsyncMock(return_value=installed)) as inst, \
-             patch("satellite.sessions.session_manager._warm_one_mcp",
+             patch("satellite.sessions.mcp_sync._warm_one_mcp",
                    AsyncMock(side_effect=lambda root, name, sem: (name, "ok"))):
             await sm.sync_mcps(
                 {"command_id": "c1", "mcps_to_install": [spec], "mcps_to_remove": []}, ws)
@@ -2460,7 +2495,9 @@ class TestACloseInFlightHoldsTheNextStart:
 
         from satellite.sessions import session_manager as sm_mod
         engine = SimpleNamespace(pty_cls=lambda: self._Session, headless_cls=lambda: self._Session)
+        from satellite.sessions import terminals
         monkeypatch.setattr(sm_mod, "engine_for", lambda path: engine)
+        monkeypatch.setattr(terminals, "engine_for", lambda path: engine)
 
     @pytest.mark.asyncio
     async def test_a_terminal_opened_behind_its_close(self, sat_config, monkeypatch):

@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 
+from core import background, drain
 from core.events import chat_writer, input_queue
 from core.events.common_events import TurnInput
 from storage import database as task_store
@@ -28,8 +29,7 @@ def _chat(temp_db, agent: str = "agent-a", sub: str = "user-admin") -> str:
 @pytest.fixture(autouse=True)
 def _fresh_registry(monkeypatch):
     input_queue._registry.clear()
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     yield
     input_queue._registry.clear()
 
@@ -184,6 +184,36 @@ async def test_the_claim_keeps_two_starters_apart(temp_db, monkeypatch):
     assert input_queue.busy(cid) is True
     q.release(second)
     assert input_queue.busy(cid) is False
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_message_is_still_to_go_out_only_where_a_delivery_would_send_it(
+        temp_db, monkeypatch):
+    """What the lane gate waits on (``busy``) asks what ``deliver`` asks: a
+    message its author can be run as is still to go out, but not while new
+    work is held for a stop, nor in a chat being deleted, and not one no
+    connection can deliver. A starter's claim is a turn on its way."""
+    import math
+    from types import SimpleNamespace
+    cid = _chat(temp_db)
+    q = input_queue.get(cid)
+    qi = input_queue.QueuedInput(queue_id="q-wait", chat_id=cid, author_sub="user-admin",
+                                 item=TurnInput("and then this"))
+    q.items.append(qi)
+    assert input_queue.busy(cid) is False
+    qi.conn = SimpleNamespace(_closed_by_revalidation=False)
+    assert input_queue.busy(cid) is True
+    monkeypatch.setattr(drain, "_stopping", True)
+    assert input_queue.busy(cid) is False
+    monkeypatch.setattr(drain, "_stopping", False)
+    monkeypatch.setitem(input_queue._deleting, cid, math.inf)
+    assert input_queue.busy(cid) is False
+    monkeypatch.delitem(input_queue._deleting, cid)
+    q.items.clear()
+    claim = q.try_claim()
+    monkeypatch.setattr(drain, "_stopping", True)
+    assert claim is not None and input_queue.busy(cid) is True
+    q.release(claim, rearm=False)
 
 
 @pytest.mark.asyncio
@@ -401,9 +431,9 @@ async def test_a_returned_copy_carries_the_text_the_others_do_not(temp_db, pushe
     q.owner_sub, q.agent = "agent::agent-a", "agent-a"
     import unittest.mock as um
 
-    from services.notifications import notification_manager
-    with um.patch.object(notification_manager, "_audience_of",
-                         return_value=([("user-admin", "admin"), ("user-b", "editor")], True)):
+    from services.notifications import audience
+    with um.patch.object(audience, "_audience_of",
+                         return_value=(("user-admin", "admin"), ("user-b", "editor"))):
         await q.add("q1", "user-b", TurnInput("b's"))
         await input_queue.return_all(cid, "cancel")
     frames = {sub: f for sub, f in pushed["frames"]}
@@ -471,7 +501,7 @@ async def test_a_failed_end_returns_up_to_its_sequence_and_delivers_the_rest(tem
         return True
     monkeypatch.setattr(input_queue, "deliver", deliver)
     input_queue.on_pump_end(cid, return_upto=upto, viewers=False)
-    await asyncio.gather(*list(input_queue._tasks))
+    await asyncio.gather(*background.running(input_queue.OWNER))
     assert delivered == ["q2"]
     cleared = [f for _s, f in pushed["frames"] if f["type"] == wire.QUEUE_CLEARED]
     assert [f["queue_ids"] for f in cleared] == [["q1"]]
@@ -482,10 +512,9 @@ async def test_at_shutdown_the_queue_neither_returns_nor_delivers(temp_db, pushe
     cid = _chat(temp_db)
     q = await input_queue.loaded(cid)
     await q.add("q1", "user-admin", TurnInput("across the restart"))
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", True)
+    monkeypatch.setattr(drain, "_stopping", True)
     input_queue.on_pump_end(cid, return_upto=q.seq, viewers=False)
-    assert not input_queue._tasks and [qi.queue_id for qi in q.items] == ["q1"]
+    assert not background.running(input_queue.OWNER) and [qi.queue_id for qi in q.items] == ["q1"]
 
 
 @pytest.mark.asyncio

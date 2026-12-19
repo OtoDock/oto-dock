@@ -15,7 +15,7 @@ fans out to the new socket.
 Module-level state:
   _inflight: dict[chat_id, InflightWarmup]   guarded by _lock
 
-Sweeper task in startup.py removes entries with completed.is_set() or older than
+The boot's job ``registry-sweep`` (``startup_jobs``) removes entries with completed.is_set() or older than
 600s. Belt-and-suspenders for any path that forgets to unregister.
 """
 
@@ -27,6 +27,8 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+
+from core import background
 
 logger = logging.getLogger("warmup-registry")
 
@@ -48,6 +50,9 @@ class InflightWarmup:
     chat_id: str
     user_sub: str
     agent: str
+    # The person whose message this warm-up carries ("" for a warm-up with
+    # none): a turn being brought up for them (``turn_holder.live``).
+    prompt_for: str = ""
     started_at: float = field(default_factory=time.monotonic)
     last_emit_ts: float = field(default_factory=time.monotonic)
     listeners: set = field(default_factory=set)
@@ -151,7 +156,7 @@ def _chain_send(send_fn, event: dict, chat_id: str) -> None:
             if _chains.get(key) is task:
                 _chains.pop(key, None)
 
-    task = asyncio.get_running_loop().create_task(_run())
+    task = background.spawn(_run(), name=f"send-{chat_id[:8]}", owner="warmup-listeners", at_stop=background.FINISH)
     _chains[key] = task
 
 
@@ -192,8 +197,8 @@ def inflight_chat_ids() -> list[str]:
 async def sweep_stale() -> int:
     """Remove entries that are completed or older than _SWEEP_AGE_SECONDS.
 
-    Returns count removed (for logging). Called periodically from a
-    background task in proxy/startup.py.
+    Returns count removed (for logging). Called periodically by the boot's
+    job ``registry-sweep`` (``startup_jobs``).
     """
     now = time.monotonic()
     removed = 0

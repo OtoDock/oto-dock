@@ -1,4 +1,4 @@
-"""Deploying folder apps (APPS.md "Deploy pipeline").
+"""Deploying folder apps.
 
 Load-bearing: app.json is validated as a whole (the handlers, exports,
 bindings and requires blocks by their shapes, egress public only, file
@@ -28,7 +28,13 @@ from app import app
 from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
 from core.session import session_state
-from services.apps import app_deploy, app_sandbox, app_supervisor, releases
+from services.apps import (
+    app_deploy,
+    app_sandbox,
+    app_supervisor,
+    outside_reach,
+    releases,
+)
 from storage import database as task_store
 
 client = TestClient(app)
@@ -75,8 +81,8 @@ def _clean():
     app_supervisor._locks.clear()
 
 
-@pytest.fixture
-def agent_tree(tmp_path, monkeypatch):
+def _agent_tree(tmp_path, monkeypatch):
+    """The deploy tests' agent folder, its two people and their sessions."""
     agents_root = tmp_path / "agents"
     (agents_root / AGENT / "users" / "alice" / "workspace").mkdir(parents=True)
     (agents_root / AGENT / "users" / "bob" / "workspace").mkdir(parents=True)
@@ -101,6 +107,11 @@ def agent_tree(tmp_path, monkeypatch):
     yield agents_root / AGENT
     for sid in (SID, SID_SHARED, SID_VIEWER):
         session_state._session_security.pop(sid, None)
+
+
+@pytest.fixture
+def agent_tree(tmp_path, monkeypatch):
+    yield from _agent_tree(tmp_path, monkeypatch)
 
 
 def _hook(op: str, payload: dict, sid: str = SID):
@@ -246,7 +257,7 @@ def test_the_manifest_blocks_are_validated_signed_and_carried(agent_tree):
     assert listed["manifest_empty"] is False and listed["handlers"] == BLOCKS["handlers"]
     assert listed["exports"] == BLOCKS["exports"] and listed["bindings"] == BLOCKS["bindings"]
     assert listed["requires"] == BLOCKS["requires"]
-    assert listed["requires_status"]["mcps"] == [{"name": "github-mcp", "assigned": False}]
+    assert listed["requires_status"]["mcps"] == [{"name": "github-mcp", "label": "github-mcp", "assigned": False}]
     assert listed["requires_status"]["providers"] == [
         {"provider": "github", "mcp": "", "connected": False, "account": "", "identity": ""}]
     assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
@@ -302,9 +313,9 @@ def test_the_shipped_templates_pass_the_validator_and_serve_what_they_declare():
     assert "min_role" not in methods["summary"] and methods["move"]["min_role"] == "editor"
     server = (root / "kanban" / "server" / "index.ts").read_text()
     assert '"/api/summary"' in server and '"/api/move"' in server
-    # The booking template is the worked example of APPS.md "Secrets",
-    # "Inbound hooks" and "External links": every block of the lane, a key
-    # that never enters the sandbox, and every release a person's click.
+    # The booking template is the worked example of secrets, inbound hooks
+    # and external links: each of those blocks, a key that never enters
+    # the sandbox, and every release a person's click.
     booking = json.loads((root / "booking" / "app.json").read_text())
     assert booking["deploy_requires_approval"] is True
     assert {s["name"] for s in booking["secrets"]} == {"STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"}
@@ -312,8 +323,13 @@ def test_the_shipped_templates_pass_the_validator_and_serve_what_they_declare():
     assert not any(s.get("env") for s in booking["secrets"])
     assert booking["inbound"]["stripe"] == {"verify": "stripe", "secret": "STRIPE_WEBHOOK_SECRET",
                                              "handler": "payment"}
-    assert booking["external"] == {"links": ["checkout.stripe.com"], "challenge": ["/register"],
-                                   "session_days": 30}
+    # What a visitor reaches is listed: the owner's /owner/* and the
+    # callers' /api/* are not, so a link never reaches them.
+    routes = ["/me", "/slots", "/register", "/login", "/logout", "/bookings", "/checkout", "/live"]
+    assert booking["external"] == {"reach": {"routes": routes}, "links": ["checkout.stripe.com"],
+                                   "challenge": ["/register"], "session_days": 30}
+    assert app_deploy.validate_external(booking["external"])["reach"] == {"routes": routes}
+    assert not any(r.startswith(("/owner", "/api")) for r in routes)
     assert [a["method"] for a in booking["actions"]] == ["notifications.create"]
     # Its caller half (2.0): the methods a caller's session reaches, each open
     # to external identities, served at /api/<method>.
@@ -420,6 +436,33 @@ def test_the_row_says_whether_the_release_that_waits_has_a_server(agent_tree):
     _folder(agent_tree, "plain", manifest=manifest)
     plain = _hook("deploy", {"slug": "plain"}).json()
     assert client.get(f"/v1/apps/{plain['app_id']}").json()["pending_has_server"] is False
+
+
+def test_a_release_that_names_a_tool_to_grade_waits_for_approval(agent_tree):
+    """A ``setup.status`` action's ``mcps`` sit inside the signed actions: a
+    release that adds a name, or drops one, waits for approval as any
+    changed action does, while a need added to ``requires`` alone does not."""
+    state = {"id": "s", "label": "State", "type": "platform", "method": "setup.status"}
+    _folder(agent_tree, "home", manifest={"title": "Home", "actions": [state]})
+    body = _hook("deploy", {"slug": "home"}).json()
+    assert body["status"] == "pending approval", body
+    assert client.post(f"/v1/apps/{body['app_id']}/deploy/approve").status_code == 200
+    app_json = agent_tree / "users/alice/workspace/apps/home/app.json"
+    app_json.write_text(json.dumps({"title": "Home", "actions": [state], "requires": {"mcps": ["schedules-mcp"]}}))
+    body = _hook("deploy", {"slug": "home"}).json()
+    assert body["status"] == "ok", body
+    assert task_store.app_actions_approved(task_store.get_app(body["app_id"]))
+    for names in (["schedules-mcp"], ["schedules-mcp", "google-workspace"], ["google-workspace"]):
+        app_json.write_text(json.dumps({"title": "Home", "actions": [{**state, "mcps": names}]}))
+        body = _hook("deploy", {"slug": "home"}).json()
+        assert body["status"] == "pending approval" and body["manifest_changed"] is True, (names, body)
+        row = task_store.get_app(body["app_id"])
+        assert not task_store.app_actions_approved(row)
+        assert json.loads(row["actions"])[0]["mcps"] == names
+        assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
+    # A name an install never heard of deploys: it grades as not installed.
+    app_json.write_text(json.dumps({"title": "Home", "actions": [{**state, "mcps": ["nowhere-mcp"]}]}))
+    assert _hook("deploy", {"slug": "home"}).json()["status"] == "pending approval"
 
 
 def test_a_new_manifest_waits_for_approval_which_also_approves_it(agent_tree):
@@ -529,14 +572,14 @@ def test_a_folder_app_counts_against_the_app_cap(agent_tree, monkeypatch):
     # A folder row is a tab on the same strip as a single-file pin, so a new
     # one meets the same cap; a redeploy of one that exists never does.
     monkeypatch.setattr(task_store, "MAX_APPS_PER_SCOPE", 2)
-    monkeypatch.setattr("storage.db_apps.MAX_APPS_PER_SCOPE", 2)
+    monkeypatch.setattr("storage.apps.db_apps.MAX_APPS_PER_SCOPE", 2)
     for slug in ("one", "two", "three"):
         _folder(agent_tree, slug)
     assert _hook("deploy", {"slug": "one"}).json()["status"] == "ok"
     assert _hook("deploy", {"slug": "two"}).json()["status"] == "ok"
     r = _hook("deploy", {"slug": "three"})
-    assert "app limit reached" in r.text and task_store.get_app_by_slug(AGENT, "alice", "three") is None, r.text
-    assert "app limit reached" in _hook("pin", {"slug": "three"}).text
+    assert "the limit of 2 apps is reached" in r.text and task_store.get_app_by_slug(AGENT, "alice", "three") is None, r.text
+    assert "the limit of 2 apps is reached" in _hook("pin", {"slug": "three"}).text
     assert _hook("deploy", {"slug": "one"}).json()["status"] == "ok"
     assert task_store.count_apps(AGENT, "alice") == 2
 
@@ -648,6 +691,49 @@ def test_rollback_restores_the_database_copy_and_keeps_a_snapshot(agent_tree):
     assert client.post(f"/v1/apps/{row['id']}/rollback").status_code == 409
 
 
+def test_the_check_refuses_a_release_with_no_list_while_a_link_lives(agent_tree):
+    """check_app refuses what the deploy refuses: an app with a shared link
+    says what visitors reach in every release."""
+    from api.sharing import external
+    from storage.sharing import share_store
+    _folder(agent_tree)
+    row = task_store.get_app(_hook("deploy", {"slug": "board"}).json()["app_id"])
+    assert _hook("check", {"slug": "board"}).json()["status"] == "ok"
+    share_store.create_external_share(target_kind="app", target_id=row["id"], created_by="alice-sub",
+                                      token_hash=external.token_hash("check-link-token"), public=True)
+    body = _hook("check", {"slug": "board"}).json()
+    assert body["status"] == "invalid" and "must say what visitors reach" in body["reason"]
+    (agent_tree / row["rel_path"] / "app.json").write_text(json.dumps({"title": "Board", "external": {"reach": {}}}))
+    assert _hook("check", {"slug": "board"}).json()["status"] == "ok"
+
+
+def test_the_install_s_own_name_is_never_an_egress_host(monkeypatch):
+    """An app reaches the platform through its own routes: the install's own
+    public name is refused as an egress host at the check and the deploy, by
+    the one reader the egress route asks too."""
+    from api.apps import app_egress
+    from services.apps import app_json
+    monkeypatch.setattr(config, "get_platform_public_url", lambda: "agents.example.com")
+    with pytest.raises(app_deploy.DeployError, match="is this install itself"):
+        app_json.validate_egress(["api.vendor.example", "Agents.Example.com."])
+    assert app_json.validate_egress(["api.vendor.example"]) == ["api.vendor.example"]
+    assert app_egress._own_host() == "agents.example.com"
+    monkeypatch.setattr(config, "get_platform_public_url", lambda: "")
+    assert app_json.validate_egress(["agents.example.com"]) == ["agents.example.com"]
+
+
+def test_the_check_reads_the_steps_as_a_deploy_does(agent_tree):
+    """The check validates app.json with its folder, as a deploy does: a
+    step whose script is not in the folder is refused at the check."""
+    manifest = {"title": "Board", "handlers": {"on_schedule": {"digest": {"cron": "0 7 * * 1-5"}}},
+                "steps": {"digest": {"run": "steps/digest.sh"}}}
+    root = _folder(agent_tree, "board", manifest=manifest)
+    body = _hook("check", {"slug": "board"}).json()
+    assert body["status"] == "invalid" and "steps/digest.sh is not a file in the app folder" in body["reason"], body
+    _write(root, {"steps/digest.sh": "#!/bin/sh\necho ok\n"})
+    assert _hook("check", {"slug": "board"}).json()["status"] != "invalid"
+
+
 def test_check_and_preview_never_touch_the_live_release(agent_tree):
     _folder(agent_tree)
     row = task_store.get_app(_hook("deploy", {"slug": "board"}).json()["app_id"])
@@ -706,7 +792,7 @@ def test_pull_folder_brings_the_satellite_tree_within_the_caps(agent_tree, monke
     async def fake_list(sid, prefix, *, report_skipped=False):
         return _entries(listing)
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         pulled.append(rel)
         p = agent_tree / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -749,7 +835,7 @@ def test_pull_folder_refuses_a_missing_or_empty_folder_and_keeps_the_copy(
     async def fake_list(sid, prefix, *, report_skipped=False):
         return _entries(listing)
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         raise AssertionError("nothing is pulled from an empty folder")
 
     class Info:
@@ -772,7 +858,7 @@ def test_pull_folder_never_drops_data_dotfiles_or_node_modules(agent_tree, monke
     async def fake_list(sid, prefix, *, report_skipped=False):
         return _entries(listing)
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         p = agent_tree / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("{}")
@@ -803,7 +889,7 @@ def test_pull_folder_refuses_a_folder_the_session_may_not_write_back(agent_tree,
     async def fake_list(sid, prefix, *, report_skipped=False):
         return _entries(["workspace/apps/board/app.json", "workspace/apps/board/client/index.html"])
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         raise AssertionError("nothing is pulled into a folder the session may not write")
 
     async def held(session_id, agent, rel_path):
@@ -831,7 +917,7 @@ def test_pull_folder_removes_only_what_the_session_may_write_back(agent_tree, mo
     async def fake_list(sid, prefix, *, report_skipped=False):
         return _entries(["users/alice/workspace/apps/board/app.json"])
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         return agent_tree / rel
 
     async def gate(session_id, agent, rel_path):
@@ -864,7 +950,7 @@ def test_pull_folder_keeps_what_the_machine_could_not_read(agent_tree, monkeypat
         assert report_skipped is True
         return listing
 
-    async def fake_pull(sid, rel):
+    async def fake_pull(sid, rel, clash=None):
         p = agent_tree / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("{}")
@@ -1038,15 +1124,18 @@ def test_a_deploy_never_turns_the_approval_switch_off(agent_tree, monkeypatch):
         m.setattr(app_supervisor, "start", _broken)
         assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code != 200
     assert task_store.get_app(app_id)["deploy_requires_approval"] is True
-    # A pending copy whose app.json can no longer be read lowers nothing.
+    # A pending copy whose app.json can no longer be read is not the card's:
+    # nothing is approved and the switch stays on.
     (root / "server" / "index.ts").unlink()
     (root / "server").rmdir()
     body = _hook("deploy", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED).json()
     assert body["status"] == "pending approval" and body["lowers_approval"] is True, body
     row = task_store.get_app(app_id)
     (releases.app_release_dir(row) / str(body["release"]) / "app.json").unlink()
-    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+    r = client.post(f"/v1/apps/{app_id}/deploy/approve")
+    assert r.status_code == 409 and r.json()["detail"] == outside_reach.COPY_NOT_CARD
     assert task_store.get_app(app_id)["deploy_requires_approval"] is True
+    assert client.post(f"/v1/apps/{app_id}/deploy/reject").status_code == 200
     # A person's approval of the lowering release lowers the switch; the
     # next code-only deploy goes live.
     (root / "client" / "index.html").write_text("<p>v2b</p>")
@@ -1069,6 +1158,53 @@ def test_a_deploy_never_turns_the_approval_switch_off(agent_tree, monkeypatch):
     assert body["status"] == "pending approval" and not body.get("lowers_approval"), body
     assert client.post(f"/v1/apps/{other}/deploy/approve").status_code == 200
     assert task_store.get_app(other)["deploy_requires_approval"] is True
+
+
+def test_the_company_default_starts_a_new_app_waiting_and_a_manager_lowers_its_switch(agent_tree):
+    """With the admin's company default on, a new app's row starts with the
+    switch on and its first release waits; an app made before keeps its
+    switch off. A release that turns the switch off waits, an editor's
+    approval of it is refused with the sentence, a manager's lowers it."""
+    from api.apps.apps import shape_app_rows
+    from services.apps import release_hold
+    editor = _user("ed-sub", {AGENT: "editor"})
+    task_store.upsert_user("ed-sub", "ed-sub@test.com", "Ed", "member")
+    task_store.add_user_agent("ed-sub", AGENT, "editor", "test")
+    before = _folder(agent_tree, "before", username="", manifest={"title": "Before"})
+    assert _hook("deploy", {"slug": "before", "visibility": "agent"}, sid=SID_SHARED).json()["status"] == "ok"
+    task_store.set_platform_setting(release_hold.EVERY_RELEASE_WAITS, "1")
+    try:
+        (before / "client" / "index.html").write_text("<p>v2</p>")
+        body = _hook("deploy", {"slug": "before", "visibility": "agent"}, sid=SID_SHARED).json()
+        assert body["status"] == "ok" and not task_store.get_app(body["app_id"])["deploy_requires_approval"]
+        root = _folder(agent_tree, "board", username="", manifest={"title": "Board"})
+        body = _hook("deploy", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED).json()
+        assert body["status"] == "pending approval" and not body.get("lowers_approval"), body
+        app_id = body["app_id"]
+        assert task_store.get_app(app_id)["deploy_requires_approval"] is True
+        _as(editor)
+        assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+        assert task_store.get_app(app_id)["deploy_requires_approval"] is True
+        (root / "app.json").write_text(json.dumps({"title": "Board", "deploy_requires_approval": False}))
+        body = _hook("deploy", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED).json()
+        assert body["status"] == "pending approval" and body["lowers_approval"] is True, body
+        row = task_store.get_app(app_id)
+        assert shape_app_rows([row], editor)[0]["can_approve"] is False
+        assert shape_app_rows([row], ALICE)[0]["can_approve"] is True
+        r = client.post(f"/v1/apps/{app_id}/deploy/approve")
+        assert r.status_code == 409 and r.json()["detail"] == outside_reach.LOWERS_MANAGER
+        assert task_store.get_app(app_id)["deploy_requires_approval"] is True
+        _as(ALICE)
+        assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+        assert task_store.get_app(app_id)["deploy_requires_approval"] is False
+        # Every other release stays the editor's to approve.
+        (root / "app.json").write_text(json.dumps({"title": "Board", "deploy_requires_approval": True}))
+        assert _hook("deploy", {"slug": "board", "visibility": "agent"},
+                     sid=SID_SHARED).json()["status"] == "pending approval"
+        _as(editor)
+        assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+    finally:
+        task_store.set_platform_setting(release_hold.EVERY_RELEASE_WAITS, "0")
 
 
 def test_a_linked_manifest_or_entry_page_is_never_read(agent_tree, tmp_path):
@@ -1270,649 +1406,3 @@ def test_the_restore_validates_off_the_loop(agent_tree, monkeypatch):
     monkeypatch.setattr(app_deploy, "validate_app_json", recording)
     asyncio.run(app_deploy._restore_live_manifest(row))
     assert threads == [False]
-
-
-# ── the folders an app needs made (files.create) ────────────────────────────
-
-FOLDER_APP = {"title": "Timeline", "files": {"read": ["workspace/videos/"],
-                                             "create": ["workspace/videos/projects/"]}}
-
-
-def test_files_create_is_validated_and_an_old_manifest_signs_as_before(agent_tree, monkeypatch):
-    v = app_deploy.validate_app_json
-    # Without create, the stored text of every shape is what it always was.
-    assert v({"title": "T", "files": {"read": ["workspace/x/"]}}, AGENT, True).files_json \
-        == '{"read":["workspace/x"],"write":[]}'
-    assert v({"title": "T", "files": {"read": ["workspace/x"], "write": ["workspace/y"]}}, AGENT,
-             True).files_json == '{"read":["workspace/x"],"write":["workspace/y"]}'
-    assert v({"title": "T", "files": {"read": ["workspace/x"]}}, AGENT, False).files_json \
-        == '{"read":["users/{owner}/workspace/x"],"write":[]}'
-    assert v({"title": "T", "files": {"read": ["workspace/x"], "create": []}}, AGENT, True).files_json \
-        == '{"read":["workspace/x"],"write":[]}'
-    # Accepted: equal to or under a read or write prefix, stored like them.
-    m = v({"title": "T", "files": {"read": ["workspace/videos"], "create": ["/workspace/videos/projects/"]}},
-          AGENT, True)
-    assert m.files_json == '{"create":["workspace/videos/projects"],"read":["workspace/videos"],"write":[]}'
-    m = v({"title": "T", "files": {"write": ["workspace/out"], "create": ["workspace/out"]}}, AGENT, False)
-    assert json.loads(m.files_json)["create"] == ["users/{owner}/workspace/out"]
-    from services import path_roles
-    monkeypatch.setattr(path_roles, "is_protected_credentials_path", lambda p: "vault" in str(p))
-    for files, words in [
-        ({"read": ["workspace/a"], "create": ["workspace/a/../b"]}, "no empty part"),
-        ({"read": ["knowledge/a"], "create": ["knowledge/a/b"]}, "inside workspace/"),
-        ({"read": ["workspace"], "create": ["workspace"]}, "inside workspace/"),
-        ({"read": ["workspace/a"], "create": ["workspace/b"]}, "reads no folder there"),
-        ({"read": ["workspace"], "create": ["workspace/x/data/y"]}, "never creates"),
-        ({"read": ["workspace"], "create": ["workspace/Apps/x"]}, "never creates"),
-        ({"read": ["workspace"], "create": ["workspace/.cache"]}, "starts with a dot"),
-        ({"read": ["workspace"], "create": ["workspace/a//b"]}, "no empty part"),
-        ({"read": ["workspace"], "create": ["workspace/a\\b"]}, "forward slashes"),
-        ({"read": ["workspace"], "create": [f"workspace/{n}" for n in range(5)]}, "at most 4"),
-        ({"read": ["workspace"], "create": [7]}, "as text"),
-        ({"read": ["workspace"], "create": "workspace/a"}, "must be a list"),
-        ({"read": ["workspace"], "create": ["workspace/vault"]}, "holds credentials"),
-        ({"read": ["workspace"], "make": ["workspace/a"]}, "read, write and create"),
-    ]:
-        with pytest.raises(app_deploy.DeployError, match=words):
-            v({"title": "T", "files": files}, AGENT, True)
-
-
-def _status(app_id: str) -> dict:
-    return client.get(f"/v1/apps/{app_id}/deploy/status").json()
-
-
-def test_an_approved_release_makes_its_folders_and_a_waiting_one_does_not(agent_tree, tmp_path):
-    _folder(agent_tree, manifest=FOLDER_APP)
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["status"] == "pending approval" and "folders" not in body
-    row = task_store.get_app(body["app_id"])
-    path = "users/alice/workspace/videos/projects"
-    target = agent_tree / path
-    assert not target.exists()
-    assert _status(row["id"])["folders"] == [{"path": path, "state": "missing"}]
-    # Nothing a person has not approved makes a folder: a check, a preview.
-    assert _hook("check", {"slug": "board"}).json()["status"] == "ok"
-    assert _hook("preview", {"slug": "board"}).json()["status"] == "ok"
-    assert not target.exists()
-    r = client.post(f"/v1/apps/{row['id']}/deploy/approve")
-    assert r.status_code == 200 and r.json()["folders"] == {"created": [path], "kept": [], "skipped": []}
-    assert target.is_dir() and _status(row["id"])["folders"] == [{"path": path, "state": "present"}]
-    # A file a person keeps there survives the next release.
-    (target / "launch.vproj.json").write_text("{}")
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["status"] == "ok" and body["folders"] == {"created": [], "kept": [path], "skipped": []}
-    assert (target / "launch.vproj.json").read_text() == "{}"
-    # A folder someone removed comes back at the next approved release.
-    shutil.rmtree(target)
-    assert _hook("deploy", {"slug": "board"}).json()["folders"]["created"] == [path]
-    # A file in the way is reported and the release still goes live.
-    shutil.rmtree(target)
-    target.write_text("not a folder")
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["status"] == "ok" and body["folders"]["skipped"] == [
-        {"path": path, "reason": "a file is in the way"}]
-    assert _status(row["id"])["folders"] == [{"path": path, "state": "blocked"}]
-    # A link on the way is never followed.
-    target.unlink()
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    shutil.rmtree(agent_tree / "users/alice/workspace/videos")
-    (agent_tree / "users/alice/workspace/videos").symlink_to(elsewhere)
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["status"] == "ok" and body["folders"]["skipped"][0]["reason"].startswith("a link")
-    assert list(elsewhere.iterdir()) == []
-    assert _status(row["id"])["folders"] == [{"path": path, "state": "blocked"}]
-    # A link at the folder's own name is blocked too, never followed.
-    (agent_tree / "users/alice/workspace/videos").unlink()
-    (agent_tree / "users/alice/workspace/videos").mkdir()
-    target.symlink_to(elsewhere)
-    assert _status(row["id"])["folders"] == [{"path": path, "state": "blocked"}]
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["folders"]["skipped"] == [{"path": path, "reason": "a link is in the way, and a link is never followed"}]
-
-
-def test_a_rollback_makes_the_folders_once_their_manifest_is_approved(agent_tree):
-    _folder(agent_tree, manifest=FOLDER_APP)
-    row = task_store.get_app(_hook("deploy", {"slug": "board"}).json()["app_id"])
-    assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
-    path = "users/alice/workspace/videos/projects"
-    target = agent_tree / path
-    # Release 2 keeps the manifest: a rollback to release 1 is approved as it
-    # stands and makes the folder again.
-    (agent_tree / row["rel_path"] / "client" / "index.html").write_text("<p>v2</p>")
-    assert _hook("deploy", {"slug": "board"}).json()["release"] == 2
-    shutil.rmtree(target)
-    r = client.post(f"/v1/apps/{row['id']}/rollback")
-    assert r.status_code == 200 and r.json()["release"] == 1 and r.json()["folders"]["created"] == [path]
-    # Release 3 drops the folder (a new manifest, approved); a rollback to the
-    # manifest that declares it waits for the plain card, which makes it.
-    (agent_tree / row["rel_path"] / "app.json").write_text(json.dumps(
-        {"title": "Timeline", "files": {"read": ["workspace/videos/"]}}))
-    body = _hook("deploy", {"slug": "board"}).json()
-    assert body["status"] == "pending approval"
-    assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
-    shutil.rmtree(target)
-    r = client.post(f"/v1/apps/{row['id']}/rollback")
-    assert r.status_code == 200 and r.json()["folders"] == {"created": [], "kept": [], "skipped": []}
-    assert not target.exists()
-    row = task_store.get_app(row["id"])
-    assert not task_store.app_actions_approved(row)
-    r = client.post(f"/v1/apps/{row['id']}/approve", json={"sig": task_store.manifest_sig(row)})
-    assert r.status_code == 200 and r.json()["folders"]["created"] == [path]
-    assert target.is_dir()
-
-
-
-def test_a_long_description_never_voids_a_release(agent_tree):
-    # Releases cut before the description had its warning carry long ones; a
-    # rollback, a reject and a member's seed validate them again.
-    long = {"title": "Board", "description": "word " * 50, "actions": [
-        {"id": "me", "label": "Who am I", "type": "platform", "method": "viewer.me"}]}
-    _folder(agent_tree, manifest=long)
-    row = task_store.get_app(_hook("deploy", {"slug": "board"}).json()["app_id"])
-    assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
-    app_json = agent_tree / row["rel_path"] / "app.json"
-    # A reject over the live release keeps its approval.
-    app_json.write_text(json.dumps({**long, "actions": long["actions"] + [
-        {"id": "you", "label": "Who else", "type": "platform", "method": "viewer.me"}]}))
-    assert _hook("deploy", {"slug": "board"}).json()["status"] == "pending approval"
-    assert client.post(f"/v1/apps/{row['id']}/deploy/reject").status_code == 200
-    row = task_store.get_app(row["id"])
-    assert task_store.app_actions_approved(row) and [a["id"] for a in json.loads(row["actions"])] == ["me"]
-    # A release with another manifest, approved; the rollback puts the first
-    # release's own manifest back on the row (a refused description would
-    # leave the newer one there while the older code serves).
-    app_json.write_text(json.dumps({**long, "actions": [
-        {"id": "two", "label": "Who is it", "type": "platform", "method": "viewer.me"}]}))
-    assert _hook("deploy", {"slug": "board"}).json()["status"] == "pending approval"
-    assert client.post(f"/v1/apps/{row['id']}/deploy/approve").status_code == 200
-    assert [a["id"] for a in json.loads(task_store.get_app(row["id"])["actions"])] == ["two"]
-    r = client.post(f"/v1/apps/{row['id']}/rollback")
-    assert r.status_code == 200 and r.json()["release"] == 1
-    assert [a["id"] for a in json.loads(task_store.get_app(row["id"])["actions"])] == ["me"]
-
-
-def test_a_template_consent_approves_like_a_click_for_an_app_open_to_external_identities(agent_tree, monkeypatch):
-    """A seed or a template update approves on the installer's consent
-    (``approve_as``): for an app an agent opened to external identities it
-    never approves a folder they may not read, and a change in the methods
-    it opens to them tells the managers, as a person's approval does."""
-    from storage.agents import agent_store, outside_store
-    agent_store.create_agent(AGENT, "Deploy Agent", created_by="alice-sub")
-    told: list[dict] = []
-    monkeypatch.setattr("services.notifications.notification_manager.fire_from_thread",
-                        lambda **kw: told.append(kw))
-    book = {"book": {"description": "Book", "min_role": "external"}}
-    src = _folder(agent_tree, "booking", username="", manifest={"title": "Booking", "exports": {"methods": book}})
-    first = asyncio.run(app_deploy.deploy_folder(AGENT, "", None, "booking", src, "workspace/apps/booking",
-                                                 cold=True, approve_as="alice-sub"))
-    app_id = first["app_id"]
-    assert task_store.app_actions_approved(task_store.get_app(app_id))
-    outside_store.update(AGENT, add_apps=[{"app_id": app_id, "methods": ["book"]}])
-    # A template update that opens one more method: approved, the managers told.
-    (src / "app.json").write_text(json.dumps({"title": "Booking", "exports": {"methods": {
-        **book, "cancel": {"description": "Cancel", "min_role": "external"}}}}))
-    asyncio.run(app_deploy.deploy_folder(AGENT, "", None, "booking", src, "workspace/apps/booking",
-                                         cold=True, approve_as="alice-sub"))
-    assert task_store.app_actions_approved(task_store.get_app(app_id))
-    assert len(told) == 1 and "can use: cancel" in told[0]["body"]
-    assert outside_store.get_app_picks(AGENT)[app_id]["changed_at"]
-    # One that reads a workspace folder waits, with the folder rule's reason.
-    (src / "app.json").write_text(json.dumps({"title": "Booking", "exports": {"methods": book},
-                                              "files": {"read": ["workspace/reports"]}}))
-    out = asyncio.run(app_deploy.deploy_folder(AGENT, "", None, "booking", src, "workspace/apps/booking",
-                                               cold=True, approve_as="alice-sub"))
-    assert "cannot read workspace/reports" in out["consent_refused"], out
-    assert not task_store.app_actions_approved(task_store.get_app(app_id))
-
-
-def test_a_new_release_of_an_agent_whose_folder_is_a_link_is_refused_with_a_sentence(agent_tree, tmp_path):
-    # The install's operator made the agent's folder a link: the live release
-    # keeps serving with its approved manifest, and a new one is refused.
-    manifest = {"title": "Board", "actions": [
-        {"id": "me", "label": "Who am I", "type": "platform", "method": "viewer.me"}]}
-    _folder(agent_tree, manifest=manifest)
-    body = _hook("deploy", {"slug": "board"}).json()
-    _as(ALICE)
-    assert client.post(f"/v1/apps/{body['app_id']}/deploy/approve").status_code == 200
-    real = tmp_path / "disk2" / AGENT
-    real.parent.mkdir()
-    agent_tree.rename(real)
-    agent_tree.symlink_to(real)
-    try:
-        manifest["actions"].append({"id": "me2", "label": "Me again", "type": "platform", "method": "viewer.me"})
-        _folder(agent_tree, manifest=manifest, html="<p>v2</p>")
-        r = _hook("deploy", {"slug": "board"})
-        assert r.json()["detail"] == app_deploy.LINKED_AGENT_FOLDER, r.text
-        row = task_store.get_app(body["app_id"])
-        assert task_store.app_actions_approved(row) and releases.current_number(row) == 1
-        assert "<p>v1</p>" in _served(row["id"])
-    finally:
-        agent_tree.unlink()
-
-
-# ── a server that arrives (releases.adds_server) ────────────────────────────
-
-MEDIA_APP = {"title": "Board", "files": {"read": ["workspace/media"]},
-             "actions": [{"id": "m", "label": "Show", "type": "platform", "method": "files.media"}]}
-SHARED_REL = "workspace/apps/{slug}"
-
-
-def _shared(agent_tree: Path, manifest: dict | None = None, *, server: str | None = None,
-            slug: str = "board") -> Path:
-    return _folder(agent_tree, slug, username="", manifest=manifest, server=server)
-
-
-def _deploy_shared(slug: str = "board") -> dict:
-    return _hook("deploy", {"slug": slug, "visibility": "agent"}, sid=SID_SHARED).json()
-
-
-async def _deploy_direct(root: Path, slug: str = "board") -> dict:
-    return await app_deploy.deploy_folder(AGENT, "", None, slug, root, SHARED_REL.format(slug=slug))
-
-
-async def _first_with_server(root: Path, slug: str = "board") -> dict:
-    """A new app's first release with a server: it waits for a person, who
-    approves it here."""
-    first = await _deploy_direct(root, slug)
-    assert first["status"] == "pending approval" and first["adds_server"] is True, first
-    return await app_deploy.approve_pending(task_store.get_app(first["app_id"]), "alice-sub")
-
-
-def test_a_release_that_adds_a_server_waits_for_a_person(agent_tree, placed, healthy, monkeypatch, caplog):
-    """A client-only app approved and live; release 2 brings a server with
-    the manifest unchanged and the switch off: it waits on the card and
-    says why, a viewer cannot take it live, the person who may approve does
-    through the one route, and the server's next code change flows."""
-    told: list[str] = []
-
-    async def fire(title, body, **kw):
-        told.append(body)
-    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", fire)
-    root = _shared(agent_tree, MEDIA_APP)
-    first = _deploy_shared()
-    assert first["status"] == "pending approval", first           # a new manifest waits
-    app_id = first["app_id"]
-    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
-    _write(root, {"server/index.ts": SERVER_OK})
-    body = _deploy_shared()
-    assert body["status"] == "pending approval" and body["adds_server"] is True, body
-    assert body["manifest_changed"] is False and body["live_release"] == 1, body
-    assert "runs its own program on your OtoDock" in told[-1], told
-    status = client.get(f"/v1/apps/{app_id}/deploy/status").json()
-    assert status["adds_server"] is True and status["release"] == 1 and status["manifest_approved"]
-    assert client.get(f"/v1/apps/{app_id}").json()["pending_has_server"] is True
-    assert not placed.of("app_server_start")
-    _as(BOB)
-    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 403
-    _as(ALICE)
-
-    async def run() -> None:
-        with caplog.at_level("INFO", logger="otodock.apps"):
-            out = await app_deploy.approve_pending(task_store.get_app(app_id), "alice-sub")
-        assert out["release"] == body["release"], out
-        assert f"release {body['release']} brings a server, approved by alice-sub" in caplog.text
-        assert app_supervisor.get(app_id).state == "up" and len(placed.of("app_server_start")) == 1
-        # The server is approved now: a change to its code goes live as before.
-        (root / "server" / "index.ts").write_text(SERVER_OK.replace('"1"', '"2"'))
-        again = await _deploy_direct(root)
-        assert again["status"] == "ok" and "adds_server" not in again, again
-        await app_supervisor.stop_all()
-
-    asyncio.run(run())
-
-
-def test_an_app_with_nothing_to_approve_that_gains_a_server_waits_too(agent_tree):
-    """A manifest with nothing in it is approved by definition, so the app
-    never showed a card: the release that brings its server waits all the
-    same, and a reject keeps the live release as it was."""
-    root = _shared(agent_tree)
-    first = _deploy_shared()
-    assert first["status"] == "ok", first
-    _write(root, {"server/index.ts": SERVER_OK})
-    body = _deploy_shared()
-    assert body["status"] == "pending approval" and body["adds_server"] is True, body
-    assert client.post(f"/v1/apps/{first['app_id']}/deploy/reject").status_code == 200
-    row = task_store.get_app(first["app_id"])
-    assert releases.current_number(row) == 1 and row["deploy_state"] == "idle" and not row["pending_release"]
-    assert task_store.app_actions_approved(row) and app_supervisor.get(row["id"]) is None
-
-
-def test_only_a_server_that_arrives_makes_a_release_wait(agent_tree, placed, healthy):
-    """Once a person approved the app's server, a renamed entry, a removed
-    server and a client-only release that replaces a waiting one go live as
-    before; a wait for another reason names no server."""
-    root = _shared(agent_tree, server=SERVER_OK)
-
-    async def run() -> dict:
-        first = await _first_with_server(root)
-        assert first["status"] == "ok" and "adds_server" not in first, first
-        (root / "server" / "index.ts").rename(root / "server" / "index.js")
-        assert (await _deploy_direct(root))["status"] == "ok"
-        shutil.rmtree(root / "server")
-        assert (await _deploy_direct(root))["status"] == "ok"
-        _write(root, {"server/index.ts": SERVER_OK})
-        waiting = await _deploy_direct(root)
-        assert waiting["status"] == "pending approval" and waiting["adds_server"] is True, waiting
-        shutil.rmtree(root / "server")
-        (root / "client" / "index.html").write_text("<p>v9</p>")
-        out = await _deploy_direct(root)
-        assert out["status"] == "ok" and out["superseded"] == waiting["release"], out
-        await app_supervisor.stop_all()
-        return first
-
-    app_id = asyncio.run(run())["app_id"]
-    app_supervisor._instances.clear()
-    app_supervisor._locks.clear()
-    task_store.set_deploy_state(app_id, requires_approval=True)
-    (root / "client" / "index.html").write_text("<p>v10</p>")
-    switch = _deploy_shared()
-    assert switch["status"] == "pending approval" and "adds_server" not in switch, switch
-    assert "adds_server" not in client.get(f"/v1/apps/{app_id}/deploy/status").json()
-    task_store.set_deploy_state(app_id, requires_approval=False)
-    (root / "app.json").write_text(json.dumps({"title": "Board", "egress": ["api.example.com"]}))
-    changed = _deploy_shared()
-    assert changed["status"] == "pending approval" and changed["manifest_changed"], changed
-    assert "adds_server" not in changed
-    assert "adds_server" not in client.get(f"/v1/apps/{app_id}/deploy/status").json()
-
-
-def test_a_live_copy_that_cannot_be_read_counts_as_no_server(agent_tree, placed, healthy):
-    """What cannot be read is judged closed: a live copy that is gone (the
-    next copy is byte for byte the gone one, under its number) or damaged
-    makes a release with a server wait."""
-    gone = _shared(agent_tree, server=SERVER_OK, slug="gone")
-    damaged = _shared(agent_tree, server=SERVER_OK, slug="damaged")
-
-    async def run() -> tuple[dict, dict]:
-        a = await _first_with_server(gone, "gone")
-        b = await _first_with_server(damaged, "damaged")
-        assert a["status"] == b["status"] == "ok", (a, b)
-        await app_supervisor.stop_all()
-        return a, b
-
-    a, b = asyncio.run(run())
-    app_supervisor._instances.clear()
-    app_supervisor._locks.clear()
-    row = task_store.get_app(a["app_id"])
-    shutil.rmtree(releases.app_release_dir(row) / "1")
-    out = _deploy_shared("gone")
-    assert out["status"] == "pending approval" and out["adds_server"] is True, out
-    row = task_store.get_app(b["app_id"])
-    (releases.app_release_dir(row) / "1" / releases.MANIFEST_NAME).write_text("{}")
-    (damaged / "client" / "index.html").write_text("<p>v2</p>")
-    out = _deploy_shared("damaged")
-    assert out["status"] == "pending approval" and out["adds_server"] is True, out
-
-
-def test_the_server_is_judged_against_the_release_live_under_the_lock(agent_tree, placed, healthy):
-    """A deploy that read the row while a server was live, and waited for
-    the lock while a rollback took that server away, judges the release
-    live when it holds the lock: its server arrives, so it waits."""
-    root = _shared(agent_tree)
-
-    async def run() -> None:
-        one = await _deploy_direct(root)
-        app_id = one["app_id"]
-        _write(root, {"server/index.ts": SERVER_OK})
-        two = await _deploy_direct(root)
-        assert two["status"] == "pending approval", two
-        await app_deploy.approve_pending(task_store.get_app(app_id), "alice-sub")
-        (root / "server" / "index.ts").write_text(SERVER_OK.replace('"1"', '"2"'))
-        lock = app_deploy._deploy_lock(app_id)
-        await lock.acquire()
-        deploy = asyncio.create_task(_deploy_direct(root))
-        for _ in range(500):
-            if lock._waiters:
-                break
-            await asyncio.sleep(0.01)
-        back = await app_deploy.rollback_folder(task_store.get_app(app_id), by_person=True)
-        assert back["release"] == 1, back
-        lock.release()
-        out = await deploy
-        assert out["status"] == "pending approval" and out["adds_server"] is True, out
-        await app_supervisor.stop_all()
-
-    asyncio.run(run())
-
-
-def test_the_rollback_reads_the_row_again_under_the_lock(agent_tree):
-    """The route hands the rollback a row read before the lock: a release
-    that started waiting since is seen, and the rollback is refused."""
-    root = _shared(agent_tree)
-    assert _deploy_shared()["status"] == "ok"
-    (root / "client" / "index.html").write_text("<p>v2</p>")
-    two = _deploy_shared()
-    assert two["status"] == "ok", two
-    stale = task_store.get_app(two["app_id"])
-    (root / "app.json").write_text(json.dumps({"title": "Board", "egress": ["api.example.com"]}))
-    assert _deploy_shared()["status"] == "pending approval"
-    with pytest.raises(app_deploy.DeployError, match="waiting for approval"):
-        asyncio.run(app_deploy.rollback_folder(stale, by_person=True))
-    assert releases.current_number(task_store.get_app(two["app_id"])) == 2
-
-
-def test_the_pending_notification_names_the_secret_and_the_switch_before_the_server(agent_tree, monkeypatch):
-    told: list[str] = []
-
-    async def fire(title, body, **kw):
-        told.append(body)
-    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", fire)
-    _shared(agent_tree)
-    row = task_store.get_app(_deploy_shared()["app_id"])
-    asyncio.run(app_deploy._notify_pending(row, 2, adds_server=True))
-    assert told[-1].startswith("This release of the app runs its own program on your OtoDock."), told
-    asyncio.run(app_deploy._notify_pending(row, 2, lowers=True, adds_server=True))
-    assert told[-1].startswith("This release turns off approval for every deploy"), told
-    asyncio.run(app_deploy._notify_pending(row, 2, "API_KEY is not set", lowers=True, adds_server=True))
-    assert told[-1].startswith("API_KEY is not set: set it"), told
-
-
-def test_the_agents_rollback_never_brings_back_a_server_the_live_release_has_not(agent_tree, placed, healthy):
-    """The agent's rollback_app from a release without a server back to one
-    with a server is refused with a sentence; the person's Roll back from
-    the menu does it."""
-    root = _shared(agent_tree, server=SERVER_OK)
-
-    async def run() -> str:
-        one = await _first_with_server(root)
-        assert one["status"] == "ok", one
-        shutil.rmtree(root / "server")
-        assert (await _deploy_direct(root))["status"] == "ok"
-        await app_supervisor.stop_all()
-        return one["app_id"]
-
-    app_id = asyncio.run(run())
-    app_supervisor._instances.clear()
-    app_supervisor._locks.clear()
-    row = client.get(f"/v1/apps/{app_id}").json()
-    assert row["has_server"] is False and "rollback_adds_server" not in row, row
-    r = _hook("rollback", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED)
-    assert r.status_code == 409, r.text
-    assert "A person rolls it back from the app's menu." in r.json()["detail"]
-    assert releases.current_number(task_store.get_app(app_id)) == 2
-    r = client.post(f"/v1/apps/{app_id}/rollback")
-    assert r.status_code == 200 and r.json()["release"] == 1, r.text
-
-
-def test_code_that_adds_a_server_runs_before_approval_on_empty_data_and_reaches_no_site(
-        agent_tree, placed, healthy, monkeypatch):
-    """The deploy's render of a release that adds a server, and the preview
-    of such a working tree at every start, run as code a person has not
-    approved: on empty data, and with none of the approved sites. Once a
-    person approved the release that brings it, the preview reaches them."""
-    from services.apps import app_render
-    seen: list[tuple[bool, bool]] = []
-
-    async def recording(row, tree_dir, *, approved, seed):
-        seen.append((approved, seed))
-        return app_render.RenderReport()
-
-    monkeypatch.setattr(app_render, "render_tree", recording)
-    monkeypatch.setattr(app_supervisor, "_allow_hosts", lambda row: ["203.0.113.7"])
-    root = _shared(agent_tree, {"title": "Board", "egress": ["api.example.com"]})
-    first = _deploy_shared()
-    app_id = first["app_id"]
-    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
-    row = task_store.get_app(app_id)
-    data = releases.app_data_dir(row)
-    data.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(data / "app.db")
-    con.execute("CREATE TABLE t (x)")
-    con.commit()
-    con.close()
-    (root / "client" / "index.html").write_text("<p>v2</p>")
-    assert _deploy_shared()["status"] == "ok"
-    assert seen[-1] == (True, True), seen                     # code that goes live unasked
-    _write(root, {"server/index.ts": SERVER_OK})
-    assert _deploy_shared()["status"] == "pending approval"
-    assert seen[-1] == (False, False), seen
-
-    def last_start() -> str:
-        return json.dumps(placed.of("app_server_start")[-1])
-
-    async def run() -> None:
-        await app_deploy.cut_preview(task_store.get_app(app_id), root)
-        assert not (releases.preview_dir(row) / "data" / "app.db").exists()
-        await app_supervisor.start(task_store.get_app(app_id), app_supervisor.PREVIEW)
-        assert "203.0.113.7" not in last_start()
-        await app_supervisor.stop(app_id, app_supervisor.PREVIEW)
-        await app_supervisor.ensure_up(task_store.get_app(app_id), app_supervisor.PREVIEW)
-        assert "203.0.113.7" not in last_start()
-        await app_deploy.approve_pending(task_store.get_app(app_id), "alice-sub")
-        assert "203.0.113.7" in last_start()                   # the live server, approved
-        await app_deploy.cut_preview(task_store.get_app(app_id), root)
-        await app_supervisor.start(task_store.get_app(app_id), app_supervisor.PREVIEW)
-        assert "203.0.113.7" in last_start()
-        await app_supervisor.stop_all()
-
-    asyncio.run(run())
-
-
-def test_a_new_app_with_its_switch_on_and_a_server_names_the_server_too(agent_tree, monkeypatch):
-    """A first release is judged for its server like any other: a new app
-    with the approval switch on and a server waits for both, and the answer,
-    the notification and the status say it brings a server."""
-    told: list[str] = []
-
-    async def fire(title, body, **kw):
-        told.append(body)
-    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", fire)
-    _shared(agent_tree, {"title": "Board", "deploy_requires_approval": True}, server=SERVER_OK)
-    body = _deploy_shared()
-    assert body["status"] == "pending approval" and body["adds_server"] is True, body
-    assert told and told[0].startswith("This release of the app runs its own program on your OtoDock."), told
-    assert client.get(f"/v1/apps/{body['app_id']}/deploy/status").json()["adds_server"] is True
-
-
-def test_a_new_app_whose_first_release_brings_a_server_waits_with_nothing_else_to_approve(
-        agent_tree, placed, healthy, monkeypatch):
-    """No app server goes live before a person said yes: a new app with an
-    empty manifest and a server waits on its card, says why, starts nothing,
-    and goes live with its server at the approval. A new app with no server
-    goes live as before."""
-    told: list[str] = []
-
-    async def fire(title, body, **kw):
-        told.append(body)
-    monkeypatch.setattr("services.notifications.notification_manager.fire_notification", fire)
-    _shared(agent_tree, server=SERVER_OK)
-    body = _deploy_shared()
-    assert body["status"] == "pending approval" and body["adds_server"] is True, body
-    assert body["manifest_changed"] is False and body["live_release"] == 0, body
-    assert told == ["This release of the app runs its own program on your OtoDock. Open the app to approve "
-                    "or reject it."], told
-    app_id = body["app_id"]
-    status = client.get(f"/v1/apps/{app_id}/deploy/status").json()
-    assert status["adds_server"] is True and status["manifest_approved"] and status["release"] == 0, status
-    assert not placed.of("app_server_start")
-
-    async def run() -> None:
-        out = await app_deploy.approve_pending(task_store.get_app(app_id), "alice-sub")
-        assert out["status"] == "ok" and out["release"] == 1, out
-        assert app_supervisor.get(app_id).state == "up" and len(placed.of("app_server_start")) == 1
-        await app_supervisor.stop_all()
-
-    asyncio.run(run())
-    plain = _shared(agent_tree, slug="plain")
-    assert plain.is_dir()
-    assert _deploy_shared("plain")["status"] == "ok"
-
-
-def test_an_unpinned_app_deployed_again_with_its_server_waits_again(agent_tree, placed, healthy):
-    """The agent's hard unpin removes the row and its approval: the next
-    deploy is a new app's first release, so its server waits once more."""
-    root = _shared(agent_tree, server=SERVER_OK)
-
-    async def run() -> None:
-        await _first_with_server(root)
-        await app_supervisor.stop_all()
-
-    asyncio.run(run())
-    app_supervisor._instances.clear()
-    app_supervisor._locks.clear()
-    assert _hook("unpin", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED).json()["status"] == "ok"
-    again = _deploy_shared()
-    assert again["status"] == "pending approval" and again["adds_server"] is True, again
-
-
-def test_the_agents_rollback_between_two_releases_with_a_server_goes_on(agent_tree, placed, healthy):
-    """The refusal reads the live release too: from a release with a server
-    back to an older one with a server, the agent's rollback_app works as in
-    1.9.1."""
-    root = _shared(agent_tree, server=SERVER_OK)
-
-    async def run() -> str:
-        one = await _first_with_server(root)
-        assert one["status"] == "ok", one
-        (root / "server" / "index.ts").write_text(SERVER_OK.replace('"1"', '"2"'))
-        assert (await _deploy_direct(root))["status"] == "ok"
-        await app_supervisor.stop_all()
-        return one["app_id"]
-
-    app_id = asyncio.run(run())
-    app_supervisor._instances.clear()
-    app_supervisor._locks.clear()
-    r = _hook("rollback", {"slug": "board", "visibility": "agent"}, sid=SID_SHARED)
-    assert r.status_code == 200 and r.json()["release"] == 1, r.text
-    assert releases.current_number(task_store.get_app(app_id)) == 1
-
-
-def test_a_deploy_that_read_no_row_judges_the_release_a_deploy_before_it_took_live(agent_tree, monkeypatch):
-    """Two first deploys of one new slug: the one that read no row before the
-    lock finds, under the lock, a client-only release the other took live.
-    Its server arrives, so it waits."""
-    root = _shared(agent_tree)
-    first = _deploy_shared()
-    assert first["status"] == "ok", first
-    _write(root, {"server/index.ts": SERVER_OK})
-    real = task_store.get_app_by_slug
-    monkeypatch.setattr(task_store, "get_app_by_slug",
-                        lambda agent, username, slug: None if slug == "board" else real(agent, username, slug))
-    body = _deploy_shared()
-    assert body["status"] == "pending approval" and body["adds_server"] is True, body
-    assert releases.current_number(task_store.get_app(first["app_id"])) == 1
-
-
-def test_the_approval_names_the_copy_the_card_showed_by_its_tree(agent_tree):
-    """A number is handed out again after a reject: the card's click names
-    the waiting copy's tree too, so it never takes another copy live. A
-    click without it works as before."""
-    root = _shared(agent_tree, MEDIA_APP)
-    first = _deploy_shared()
-    app_id = first["app_id"]
-    shown = client.get(f"/v1/apps/{app_id}/deploy/status").json()["pending_sha"]
-    assert shown
-    assert client.post(f"/v1/apps/{app_id}/deploy/reject").status_code == 200
-    (root / "client" / "index.html").write_text("<p>another copy</p>")
-    second = _deploy_shared()
-    assert second["release"] == first["release"], second
-    sig = task_store.manifest_sig(task_store.get_app(app_id))
-    r = client.post(f"/v1/apps/{app_id}/deploy/approve", json={"release": second["release"], "sig": sig,
-                                                                "sha": shown})
-    assert r.status_code == 409 and "review it again" in r.json()["detail"], r.text
-    now = client.get(f"/v1/apps/{app_id}/deploy/status").json()["pending_sha"]
-    assert now and now != shown
-    r = client.post(f"/v1/apps/{app_id}/deploy/approve", json={"release": second["release"], "sig": sig,
-                                                                "sha": now})
-    assert r.status_code == 200, r.text

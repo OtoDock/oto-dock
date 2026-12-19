@@ -38,8 +38,8 @@ async def mcp_icon(
     if user.is_api_key:
         raise HTTPException(403, "Dashboard sessions only")
     # Every surface that shows an MCP row asks for a creator, an admin or an
-    # agent's manager (api/mcp/mcps.py); anyone else would only learn which
-    # MCPs are installed from the answer.
+    # agent's manager (api/mcp/mcp_controls.py, agent_mcps.py); anyone else
+    # would only learn which MCPs are installed from the answer.
     if not roles.is_creator_or_above(user.role) and roles.MANAGER not in user.agent_roles.values():
         raise HTTPException(403, "MCP managers only")
     if not community_icons.valid_name(name):
@@ -73,6 +73,52 @@ async def template_app_picture(
     if not roles.is_creator_or_above(user.role):
         raise HTTPException(403, "Admin or creator only")
     body = await community_agents_catalog.fetch_picture(slug, app)
+    if body is None:
+        raise HTTPException(404, "No picture", headers=_MISS_HEADERS)
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={**_CACHE_HEADERS, "ETag": etag})
+    return Response(content=body, media_type="image/png", headers={**_CACHE_HEADERS, "ETag": etag})
+
+
+@router.get("/v1/community/apps/{entry}/icon.png")
+async def community_app_icon(
+    entry: str,
+    request: Request,
+    user: UserContext | None = Depends(get_current_user),
+) -> Response:
+    """An app entry's icon, for the store's audience (the picture's)."""
+    from services.community import community_agents_catalog
+    user = require_auth(user)
+    if user.is_api_key:
+        raise HTTPException(403, "Dashboard sessions only")
+    if not roles.is_creator_or_above(user.role) and roles.MANAGER not in user.agent_roles.values():
+        raise HTTPException(403, "Only a person who manages an agent sees the community's apps.")
+    key = community_agents_catalog.entry_icon_path(entry)
+    body = await community_agents_catalog.fetch_png(key) if key else None
+    if body is None:
+        raise HTTPException(404, "No icon", headers=_MISS_HEADERS)
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={**_CACHE_HEADERS, "ETag": etag})
+    return Response(content=body, media_type="image/png", headers={**_CACHE_HEADERS, "ETag": etag})
+
+
+@router.get("/v1/community/apps/{entry}/picture.png")
+async def community_app_picture(
+    entry: str,
+    request: Request,
+    user: UserContext | None = Depends(get_current_user),
+) -> Response:
+    """An app entry's picture, for the store's audience: a creator, an
+    admin, or a person who manages an agent (the Apps view's readers)."""
+    from services.community import community_agents_catalog
+    user = require_auth(user)
+    if user.is_api_key:
+        raise HTTPException(403, "Dashboard sessions only")
+    if not roles.is_creator_or_above(user.role) and roles.MANAGER not in user.agent_roles.values():
+        raise HTTPException(403, "Only a person who manages an agent sees the community's apps.")
+    body = await community_agents_catalog.fetch_picture("", entry)
     if body is None:
         raise HTTPException(404, "No picture", headers=_MISS_HEADERS)
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'

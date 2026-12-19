@@ -521,7 +521,8 @@ def test_the_card_keeps_its_load_bearing_rules(vocab):
     for text in (card, guide):
         assert re.search(r"`check_document`[^.]*even when every write's checks were clean", text)
         assert re.search(r"by its file name alone[^.]*not even in backticks", text)
-        # The operator's 08:26 rules: resend only the fix, build a large file in parts.
+        # The skill's rules for a large file: resend only the fix, build a large file
+        # in parts.
         assert re.search(r"`fix`[^.]*corrections", text)
         assert re.search(r"[Bb]uild a large file in parts", text)
 

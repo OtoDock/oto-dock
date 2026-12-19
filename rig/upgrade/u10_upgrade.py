@@ -2,7 +2,6 @@
 ``upgrade.sh`` to the candidate, then turns on the old chats. A release condition."""
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import shutil
@@ -14,7 +13,7 @@ from pathlib import Path
 from lib.chat import assistant_text, script
 from lib.key import Key
 from lib.person import Http
-from lib.scenario import CheckFailed, Inconclusive, check, scenario
+from lib.scenario import CheckFailed, check, scenario
 from run import ENGINES
 from scenarios import (
     s10_install,
@@ -33,7 +32,7 @@ HEALTH_WAIT_S = 900
 ACCOUNT_TOOL, ACCOUNT_LABEL = "rig-mail", "rig-work"
 # What upgrade.sh says from a release that cannot wait, what it says when it
 # waits, and the line of the swap.
-CANNOT_WAIT, WAITS, SWAP = "cannot wait for open work", "waiting for open work", "docker compose up -d --remove-orphans)"
+WAITS, SWAP = "waiting for open work", "docker compose up -d --remove-orphans)"
 
 
 def _sql(ctx, query: str) -> str:
@@ -153,42 +152,27 @@ def old_working_files(ctx):
         check(done.returncode == 0, f"{path} was not made: {done.stderr[-200:]}")
 
 
-# Two chats stored with the mode words of a release before 1.9, and the word each is
-# now: the 2.0 migration rewrites them (the column's default is Ask).
-OLD_MODES = {"rig-mode-default": ("default", "ask"), "rig-mode-accept-edits": ("acceptEdits", "autoReview")}
-
-
-@scenario("old-retired-rows", layer="upgrade", needs=("old-people",), needs_rig=True)
-def old_retired_rows(ctx):
-    """Two chats stored with the mode words from before 1.9, and the person's preferred
-    engine's column, as the previous release keeps them."""
-    sub = _sql(ctx, f"SELECT sub FROM users WHERE email = '{ctx.email('owner')}'")
-    check(sub, "the owner's row was not read")
-    for chat_id, (word, _now) in OLD_MODES.items():
-        _sql(ctx, "INSERT INTO chats (id, user_sub, agent, title, permission_mode, created_at, updated_at) "
-                  f"VALUES ('{chat_id}', '{sub}', '{ctx.agent}', 'Rig mode {word}', '{word}', now()::text, now()::text) "
-                  f"ON CONFLICT (id) DO UPDATE SET permission_mode = '{word}'")
-    column = _sql(ctx, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'users' "
-                       "AND column_name = 'preferred_execution_path'")
-    check(column == "1", f"the previous release has no preferred engine's column: {column}")
-    return "two chats in 'default' and 'acceptEdits', the preferred engine's column present"
+# The days a key is asked to last on the previous release. A release that mints keys
+# with no expiry ignores the field; the expiry the release answers is what is kept.
+KEY_DAYS = 30
 
 
 @scenario("old-trigger-key", layer="upgrade", needs=("old-people",), needs_rig=True)
 def old_trigger_key(ctx):
-    """A trigger and a triggers key minted as the previous release mints one: no expiry."""
+    """A trigger and a triggers key minted as the previous release mints one, with the
+    expiry that release gives it (none where it gives none)."""
     owner = ctx.owner
     slug = f"rig-old-trigger-{int(time.time())}"
     made = owner.ok("POST", "/v1/triggers", {"name": "Rig old trigger", "agent": ctx.agent, "scope": "user", "slug": slug,
                                              "notify": {"enabled": True, "severity": "info", "title": f"Fired {slug}",
                                                         "body": "From the old key."}})
-    key = owner.ok("POST", "/v1/user-api-keys", {"name": slug, "permissions": ["triggers"]})
+    key = owner.ok("POST", "/v1/user-api-keys", {"name": slug, "permissions": ["triggers"], "expires_in_days": KEY_DAYS})
     check(key.get("key") and key.get("id") is not None, f"the previous release's key: {sorted(key)}")
     ctx.state["old_trigger"] = {"path": made.get("webhook_path") or f"/v1/webhooks/user/{owner.username}/{slug}",
-                                "key": key["key"], "id": key["id"]}
+                                "key": key["key"], "id": key["id"], "expires_at": key.get("expires_at")}
     status, _ = Key(ctx.base, key["key"]).call("POST", ctx.state["old_trigger"]["path"], {"source": "the old release"})
     check(status < 300, f"the key's fire on the previous release answered {status}")
-    return f"trigger {slug}, key {key.get('prefix', '')}"
+    return f"trigger {slug}, key {key.get('prefix', '')}, expires {key.get('expires_at') or 'never'}"
 
 
 @scenario("upgrade-script", layer="upgrade", needs=("old-chats",), needs_rig=True)
@@ -198,11 +182,10 @@ def upgrade_script(ctx):
     ctx.state["rows_before"] = _rows_before(ctx)
     candidate = Path(ctx.candidate_dir)
     shutil.copy(candidate / "scripts" / "upgrade.sh", ctx.install_dir / "upgrade.sh")
-    _the_proxys_own_mount_stops_the_update(ctx, candidate)
     code, said = _update(ctx, candidate, "upgrade-script.log")
     check(code == 0, f"upgrade.sh exited {code}: {said[-500:]}")
-    check(CANNOT_WAIT in said and SWAP in said and said.index(CANNOT_WAIT) < said.index(SWAP),
-          f"the previous release's sentence comes before the swap: {said[-500:]}")
+    check(WAITS in said and SWAP in said and said.index(WAITS) < said.index(SWAP),
+          f"the wait for open work comes before the swap: {said[-500:]}")
     http = Http(ctx.base)
 
     def healthy():
@@ -237,57 +220,6 @@ def _update(ctx, candidate: Path, log_name: str) -> tuple[int, str]:
     return done.returncode, log.read_text()
 
 
-# What upgrade.sh says of an override that mounts something for the proxy alone: the mount,
-# that nothing was touched, the exact second run, and what the fix does to the folder under
-# a release with no compute service. Matched on the log with its line breaks folded.
-PROXY_ALONE = "mounts /opt/rig-bin for otodock-proxy only"
-UNTOUCHED = "stopped before changing anything: the running stack was not touched"
-AGAIN = "then run the update again right away: OTODOCK_COMPOSE_PROJECT={} bash upgrade.sh --to {} --compose-dir {}"
-REFUSES_UNTIL = "Until then docker compose in this folder refuses the override"
-# What a run that got past its checks says before each thing it does.
-DUMP, PULL = "backing up the database", "pulling the"
-# The rig's override: the wrapper's folder for the proxy, and the same for the compute service
-# (fresh.sh appends it where the install's compose file has that service).
-PROXY_PART = Path(__file__).resolve().parent.parent / "install" / "scripted-engine" / "compose-override.yml"
-COMPUTE_PART = PROXY_PART.with_name("compose-override.compute.yml")
-
-
-def _the_proxys_own_mount_stops_the_update(ctx, candidate: Path) -> None:
-    """The previous release's override mounts the rig's Claude Code wrapper, which
-    CLAUDE_BIN names, into the proxy alone. Chats run in the compute service, so
-    the update stops before the dump and the pull, names the mount and the exact
-    second run, and leaves the install as it was. Then what its words ask of a
-    person: the same mount for the compute service (fresh.sh's part). Until the
-    update ran, docker compose refuses that folder when the previous release has
-    no compute service, as the refusal said."""
-    env, override = ctx.install_dir / ".env", ctx.install_dir / "docker-compose.override.yml"
-    # A previous release that has the compute service already mounts the wrapper for it: the
-    # proxy's part alone is written first, so every candidate is asked for the refusal.
-    override.write_text(PROXY_PART.read_text())
-    project = json.loads(ctx.compose("config", "--format", "json", timeout=60).stdout or "{}").get("name", "")
-    check(bool(project), "docker compose names no project for the install's folder")
-
-    def folder():
-        return env.read_text(), override.read_text(), sorted(p.name for p in ctx.install_dir.iterdir())
-    before = folder()
-    code, said = _update(ctx, candidate, "upgrade-refused.log")
-    words = " ".join(said.split())
-    check(code != 0 and PROXY_ALONE in words, f"the update did not stop on the wrapper's mount ({code}): {said[-500:]}")
-    check(UNTOUCHED in words and not any(late in words for late in (DUMP, PULL, SWAP)),
-          f"the refusal came after the dump, the pull or the swap: {said[-500:]}")
-    check(folder() == before, f"the refused update left the install's folder changed: {said[-500:]}")
-    check(AGAIN.format(project, ctx.upgrade_target, candidate) in words,
-          f"the refusal did not name the second run: {said[-500:]}")
-    status, body = Http(ctx.base).call("GET", "/health", timeout=10)
-    check(status == 200 and body.get("build") == ctx.state["old_build"],
-          f"the refused update touched the running server: {body}")
-    override.write_text(override.read_text() + COMPUTE_PART.read_text())
-    listed = ctx.compose("ps", timeout=60)
-    check((listed.returncode != 0) == (REFUSES_UNTIL in words),
-          f"docker compose in the fixed folder answered {listed.returncode}, against the refusal's own words: "
-          f"{listed.stderr[-300:]}")
-
-
 def http_wait(ctx, probe, *, timeout: float = 300.0):
     from lib.person import Person
     return Person(ctx.base, "", "").wait_until("the upgraded install to answer", probe, timeout=timeout, every=5)
@@ -295,16 +227,16 @@ def http_wait(ctx, probe, *, timeout: float = 300.0):
 
 @scenario("after-tools-first-chat", layer="upgrade", needs=("upgrade-script",), needs_rig=True)
 def after_tools_first_chat(ctx, broken: bool = False):
-    """The first chat after the update starts its tools' programs with the chat, as the
-    previous release did, and saves their answers (a program started only for them stops
-    once they are kept); the next chat starts none until a call. The first chat of this
-    layer, so nothing was saved before it. Broken: the first chat is expected to save none."""
+    """The first chat after the update answers its tools from no answer the previous
+    release saved: a tool's saved answers are kept under its version, and a tool that
+    ships with the platform takes the platform's version too. So the first chat starts
+    the tool's program and keeps a new answer (one the previous release did not have),
+    and the next chat starts none until a call. Broken: no new answer is expected."""
     from lib.tools import programs_of, stand_ins_of
     from scenarios import s73_tools_on_demand as tools
     engine, model = ENGINES["claude"]
     before = _kept_answers(ctx, tools.TOOL)
-    check(before == 0, f"answers of {tools.TOOL} were kept before the first chat after the update: {before}")
-    seen, kept = {}, 0
+    seen, new = {}, set()
     for which in ("first", "second"):
         tools._quiet(ctx, "")
         chat = ctx.owner.chat(ctx.agent, engine=engine, model=model, text="Say hello. " + script({"text": "Hello."}))
@@ -315,24 +247,27 @@ def after_tools_first_chat(ctx, broken: bool = False):
             chat.close()
         if which == "first":
             deadline = time.monotonic() + KEPT_WAIT_S
-            while not (kept := _kept_answers(ctx, tools.TOOL)) and time.monotonic() < deadline:
+            while not (new := _kept_answers(ctx, tools.TOOL) - before) and time.monotonic() < deadline:
                 time.sleep(2)
     second = programs_of(seen["second"], tools.TOOL)
-    check(bool(kept) is not broken, f"the first chat after the update kept {kept} answer(s) of {tools.TOOL}")
+    check(bool(new) is not broken, f"the first chat after the update kept {len(new)} new answer(s) of {tools.TOOL} "
+                                   f"beside the previous release's {len(before)}")
     check(not second, f"the second chat started {tools.TOOL} before any call: {second[:2]}")
     check(stand_ins_of(seen["second"]), f"the second chat holds no stand-in of {tools.TOOL}")
-    return f"the first chat started {tools.TOOL} and kept its answers, the second started none"
+    return (f"the first chat started {tools.TOOL} and kept a new answer beside the previous release's "
+            f"{len(before)}, the second started none")
 
 
 # How long a first chat's tool takes to have its answers kept after the turn.
 KEPT_WAIT_S = 30.0
 
 
-def _kept_answers(ctx, tool: str) -> int:
-    """The answers of ``tool`` kept for the owner on the agent (``mcp_tool_listings``)."""
-    found = ctx.sql(f"SELECT count(*) FROM mcp_tool_listings WHERE agent_name = '{ctx.agent}' "
+def _kept_answers(ctx, tool: str) -> set[str]:
+    """The keys (fingerprints) of the answers of ``tool`` kept for the owner on the
+    agent (``mcp_tool_listings``): one per version and environment of the tool."""
+    found = ctx.sql(f"SELECT fingerprint FROM mcp_tool_listings WHERE agent_name = '{ctx.agent}' "
                     f"AND person = '{ctx.owner.username}' AND server_name = '{tool}'")
-    return int(found or 0)
+    return {line.strip() for line in (found or "").splitlines() if line.strip()}
 
 
 @scenario("after-start-builds-nothing", layer="upgrade", needs=("upgrade-script",), needs_rig=True)
@@ -483,29 +418,45 @@ def after_machine_exit_packages(ctx, broken: bool = False):
 
 @scenario("after-collabora", layer="upgrade", needs=("upgrade-script", "old-collabora"), needs_rig=True)
 def after_collabora(ctx, broken: bool = False):
-    """The update recreated Collabora from the candidate's definition on this host's
-    Docker, and it runs (Docker 28.1 refused that recreate before its mounts said
-    nocopy). Inconclusive when the two releases define it alike: nothing was to be
-    recreated. Broken: the previous release's definition is expected."""
+    """Collabora runs on the candidate's definition after the update. The update stops
+    it before the swap, whose open documents save to the server still running: where
+    the two releases define it alike, the same container runs again; where they differ,
+    it was recreated from the candidate's definition on this host's Docker. Broken: the
+    other of the two is expected (a recreate where they agree, the old container where
+    they differ)."""
     container, running = _definition(ctx, "collabora")
     wanted = ctx.compose("config", "--hash", "collabora", timeout=60).stdout.split()
     check(len(wanted) == 2, f"the candidate's definition of collabora was not read: {wanted}")
     before_container, before_definition = ctx.state["collabora_before"]
-    if before_definition == wanted[1] and not broken:
-        raise Inconclusive("the previous release defines Collabora as the candidate does: no recreate to see")
-    expected = before_definition if broken else wanted[1]
-    check(running == expected, f"collabora runs the definition {running[:12]}, not {expected[:12]}")
-    check(container != before_container, "collabora's container is the previous release's")
+    check(running == wanted[1], f"collabora runs the definition {running[:12]}, not the candidate's {wanted[1][:12]}")
+    changed = before_definition != wanted[1]
+    recreated = container != before_container
+    check(recreated is (changed is not broken),
+          f"collabora's container is {'a new one' if recreated else 'the previous release'}'s "
+          f"while its definition {'changed' if changed else 'did not change'}")
     state = ctx.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", container).stdout.split()
     check(state[:1] == ["running"], f"collabora is {state}")
     engine = ctx.docker("version", "-f", "{{.Server.Version}}").stdout.strip()
-    return f"Docker {engine}: collabora recreated from the candidate's definition, running, {state[1:]} restarts"
+    how = "recreated from the candidate's definition" if changed else "the same container, running again"
+    return f"Docker {engine}: collabora {how}, {state[1:]} restarts"
 
 
-# Two tags of the candidate's own images, on this host only: from 2.0 on an update
-# waits, and a lane's build is tagged under 2.0. The second is relabelled, so its image
-# differs and the swap is real.
-ROLL_FROM, ROLL_TO = "2.0.0-rc91", "2.0.0-rc92"
+def roll_tags(version: str) -> tuple[str, str]:
+    """Two tags for the candidate's own images, on this host only, to update between:
+    from 2.0 on an update waits. They sort above ``version``, the candidate's own: its
+    database says that version, and upgrade.sh refuses a tag under it as a downgrade
+    (a release's own rc tags sort under the release). The second is relabelled, so its
+    image differs and the swap is real."""
+    major, minor, patch = (int(n) for n in version.split("-")[0].split(".")[:3])
+    after = f"{major}.{minor}.{patch + 1}"
+    return f"{after}-rc91", f"{after}-rc92"
+
+
+def _roll_tags(ctx) -> tuple[str, str]:
+    done = subprocess.run(["bash", str(Path(ctx.candidate_dir) / "scripts" / "versions.sh"), "OTODOCK_VERSION"],
+                          capture_output=True, text=True, timeout=30, check=False)
+    check(done.returncode == 0 and done.stdout.strip(), f"the candidate's version was not read: {done.stderr[-200:]}")
+    return roll_tags(done.stdout.strip())
 
 
 def _tag_the_build(ctx, new_tag: str, *, relabel: bool) -> None:
@@ -522,12 +473,14 @@ def _tag_the_build(ctx, new_tag: str, *, relabel: bool) -> None:
         check(done.returncode == 0, f"{target} was not made: {done.stderr[-300:]}")
 
 
-def _on_the_first_tag(ctx) -> None:
-    """The install on ``ROLL_FROM``: what an update from a 2.0 build starts from."""
-    _tag_the_build(ctx, ROLL_FROM, relabel=False)
-    _tag_the_build(ctx, ROLL_TO, relabel=True)
+def _on_the_first_tag(ctx) -> str:
+    """The install on the first of the two tags, what an update from a 2.0 build starts
+    from; the second, to update to."""
+    roll_from, roll_to = _roll_tags(ctx)
+    _tag_the_build(ctx, roll_from, relabel=False)
+    _tag_the_build(ctx, roll_to, relabel=True)
     env = ctx.install_dir / ".env"
-    lines = [f"OTODOCK_VERSION={ROLL_FROM}" if ln.startswith("OTODOCK_VERSION=") else ln
+    lines = [f"OTODOCK_VERSION={roll_from}" if ln.startswith("OTODOCK_VERSION=") else ln
              for ln in env.read_text().splitlines()]
     env.write_text("\n".join(lines) + "\n")
     done = ctx.compose("up", "-d", "--remove-orphans", timeout=HEALTH_WAIT_S)
@@ -538,6 +491,7 @@ def _on_the_first_tag(ctx) -> None:
     # at the first health answer: a chat sent before is refused as an update.
     s70_compute._signed_in(ctx)
     ctx.people.clear()
+    return roll_to
 
 
 def _proxy_image(ctx) -> str:
@@ -578,35 +532,21 @@ def after_working_files_wait(ctx, broken: bool = False):
     return f"the window waits until {until}; nothing removed"
 
 
-@scenario("after-retired-rows", layer="upgrade", needs=("upgrade-script", "old-retired-rows"), needs_rig=True)
-def after_retired_rows(ctx, broken: bool = False):
-    """The update rewrote the stored mode words from before 1.9 (``default`` is Ask,
-    ``acceptEdits`` is Auto) and dropped the preferred engine's column. Broken: the old
-    words are expected."""
-    for chat_id, (word, now) in OLD_MODES.items():
-        stored = _sql(ctx, f"SELECT permission_mode FROM chats WHERE id = '{chat_id}'")
-        expected = word if broken else now
-        check(stored == expected, f"the chat stored with {word!r} reads {stored!r}, not {expected!r}")
-    column = _sql(ctx, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'users' "
-                       "AND column_name = 'preferred_execution_path'")
-    check(column == "0", f"the preferred engine's column is still there: {column}")
-    for chat_id in OLD_MODES:
-        _sql(ctx, f"DELETE FROM chats WHERE id = '{chat_id}'")
-    return "the words rewritten, the column dropped"
-
-
 @scenario("after-trigger-key", layer="upgrade", needs=("upgrade-script", "old-trigger-key"), needs_rig=True)
 def after_trigger_key(ctx, broken: bool = False):
-    """A triggers key minted on the previous release still fires its trigger, and has no
-    expiry. Broken: the key is expected to carry one."""
+    """A triggers key minted on the previous release still fires its trigger, and keeps
+    the expiry that release gave it, none where it gave none. Broken: the expiry is
+    expected to have changed."""
     old = ctx.state["old_trigger"]
     status, body = Key(ctx.base, old["key"]).call("POST", old["path"], {"source": "the old key, after the update"})
     check(status < 300, f"the previous release's key fired its trigger with {status}: {str(body)[:200]}")
     rows = ctx.owner.ok("GET", "/v1/user-api-keys").get("keys") or []
     row = next((r for r in rows if r.get("id") == old["id"]), None)
     check(row is not None, "the previous release's key is not in the owner's list")
-    check(bool(row.get("expires_at")) is broken, f"the previous release's key expires at {row.get('expires_at')!r}")
-    return "the old key fires its trigger and never expires"
+    kept = row.get("expires_at") == old.get("expires_at")
+    check(kept is not broken, f"the previous release's key expired at {old.get('expires_at')!r} and now at "
+                              f"{row.get('expires_at')!r}")
+    return f"the old key fires its trigger and still expires {old.get('expires_at') or 'never'}"
 
 
 @scenario("after-no-host-waits", layer="upgrade", needs=("upgrade-script",), needs_rig=True)
@@ -657,7 +597,7 @@ def after_rolling_order(ctx):
     a card is asked again, a message sent during the wait goes out, and the new server
     holds nothing. The last of this layer: it replaces the install under the others."""
     ctx.require_rig()
-    _on_the_first_tag(ctx)
+    roll_to = _on_the_first_tag(ctx)
     before = _proxy_image(ctx)
     work = s55_continuity.open_work(ctx)
     candidate = Path(ctx.candidate_dir)
@@ -668,7 +608,7 @@ def after_rolling_order(ctx):
     def update(mode: str = "w"):
         with log.open(mode) as out:
             ran.append(subprocess.run(
-                ["bash", "upgrade.sh", "--to", ROLL_TO, "--compose-dir", str(candidate)],
+                ["bash", "upgrade.sh", "--to", roll_to, "--compose-dir", str(candidate)],
                 cwd=ctx.install_dir, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 timeout=1500, check=False, env={**os.environ, "OTODOCK_UPGRADE_WAIT_S": str(HEALTH_WAIT_S)}))
 
@@ -684,7 +624,6 @@ def after_rolling_order(ctx):
         work.waiting.close()
     said = log.read_text()
     check(ran and ran[0].returncode == 0, f"upgrade.sh failed: {said[-500:]}")
-    check(CANNOT_WAIT not in said, f"a 2.0 build was told it cannot wait: {said[-500:]}")
     check(WAITS in said and SWAP in said and said.index(WAITS) < said.index(SWAP),
           f"the wait comes before the swap: {said[-500:]}")
     check(_proxy_image(ctx) != before, "the swap replaced nothing: this run proved no swap")

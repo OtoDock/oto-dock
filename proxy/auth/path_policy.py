@@ -10,16 +10,22 @@ Two-pass gate:
 """
 
 import contextlib
+import ntpath
 import posixpath
 import re
-from dataclasses import dataclass, field, replace as _dc_replace
+from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path
 
 import config
-from auth import roles
-from core import layout
+from auth import check_call, roles
+from auth.patch_files import patch_files, unknown_header
+from auth.security_context import (
+    PRESS_MEMBER as PRESS_MEMBER,
+    PRESS_NONE as PRESS_NONE,
+    SecurityContext as SecurityContext,
+)
+from core import host_os, layout
 from core.events import tool_roles
-from core.placement import PlacementCapabilities
 
 # str-typed readers: a duck-typed / mocked context must never look external
 # (a truthy stand-in attribute would otherwise become a host path).
@@ -29,198 +35,12 @@ from core.session.external_identity import (
     is_external_ctx,
 )
 
+#: The name the permission hook imports the patch reader by.
+_patch_files = patch_files
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
-
-
-# ``SecurityContext.press_reach``: an app button's press at a member's own
-# role in the agent scope, or with no folder of the agent at all.
-PRESS_MEMBER = "member"
-PRESS_NONE = "none"
-
-
-@dataclass(frozen=True)
-class SecurityContext:
-    """Immutable security context for a session."""
-
-    role: str  # the effective per-agent role (auth/roles.EFFECTIVE_ROLES)
-    username: str  # filesystem-safe slug, or "" for tasks/phone without user
-    agent: str  # current agent name
-    is_admin_agent: bool  # True if agent is in HIGH_CLEARANCE_AGENTS
-    display_name: str = ""  # user's full display name
-    email: str = ""  # user's email
-    # Where the session runs — the resolved placement (``core.placement``):
-    # the kind (the local sandbox, the agent's admin-paired default machine,
-    # the person's own paired machine) and the machine's facts the path
-    # policy, the prompt's ``# Execution Environment`` section, the bash
-    # tier gating and the device-tool gate ask. Built once per session by
-    # ``remote_store.placement_of``; persisted under the security index's
-    # own ``target_*`` keys by ``session_state``'s codec; ``allow_full_fs``
-    # and ``device_grants`` are live-refreshed on a machine toggle. The
-    # local placement for local sessions (every fact empty).
-    placement: PlacementCapabilities = field(default_factory=PlacementCapabilities)
-    # otodock-CLI: extra absolute satellite-host roots this ONE session may
-    # read/write, beyond the home/sandbox/full-FS matrix — the session's own
-    # arbitrary cwd subtree (the folder the user ran `otodock` in). Per-session
-    # (never a module global → no cross-session leak), realpath-normalized at
-    # build time. Empty for every normal session.
-    session_allowed_roots: tuple = ()
-    # otodock-CLI: the session's actual working directory on the satellite
-    # (the folder the user ran `otodock` in; realpath-normalized by the
-    # client, persisted on the chat row). When set, the path policy anchors
-    # RELATIVE tool-arg paths here instead of the sandbox /workspace
-    # convention — resolve-then-check, so the collapsed absolute target
-    # still passes the same roots/home/RBAC admission. Empty for every
-    # normal session (dashboard-spawned sessions keep the workspace anchor).
-    work_cwd: str = ""
-    # This session's CLI session id (== chats.session_id, the value spawned
-    # via --session-id/--resume). Stamped centrally by
-    # ``session_state.set_session_security`` when the registration key is a
-    # UUID — empty disables the runtime-tree carve (the placement's
-    # ``claude_runtime_root`` is the other half). Used ONLY to scope that
-    # carve to the session's own subtree.
-    cli_session_id: str = ""
-    # --- Visibility-modes decouple (see core/session/visibility.py) ---
-    # ``session_scope`` is the MOUNT scope ("user"|"agent") — distinct from
-    # ``username`` (which stays the REAL human, for attribution + the identity
-    # prompt line). A Shared-only human chat has ``username`` set but
-    # ``session_scope == "agent"``. Prompt sections key folder/scope rendering
-    # on ``session_scope`` and human-presence on ``username``.
-    session_scope: str = "user"
-    # Owner-tier human → mounts /config + curates knowledge. False for service
-    # sessions (the admin-only-task /config regression guard). ``None`` = not
-    # resolved → derive historically (owner role + a real human), so a builder
-    # that hasn't been wired to the resolver yet never regresses.
-    config_visible: bool | None = None
-    # The agent's mode scopes — drives Personal-only's dropped shared dirs and
-    # the scope-aware prompt variants.
-    available_scopes: tuple = ("user", "agent")
-    # Attached knowledge libraries: ``((source_slug, subdir, writable), …)``
-    # — the session's snapshot of knowledge_library_attachments, baked at
-    # build time like the mounts themselves (``subdir == ''`` = whole-folder
-    # share; the mirror path is ``knowledge/shared/<slug>/<subdir>/``).
-    # Drives the mirror-subtree write gate (clean denials where the kernel
-    # would give a bare EROFS) and the prompt's shared-knowledge rows.
-    knowledge_libraries: tuple = ()
-    # Manager-provenance knowledge writes for AGENT-SCOPE task fires: True
-    # only when ``resolve_task_identity`` computed it from the dynamic
-    # task's creator (platform admin / per-agent manager) under the
-    # scheduler's explicit opt-in (scheduled / one-time / trigger fires).
-    # Chats, meetings, phone, headless apps and delegate workers stay False
-    # by construction. Grants ``/knowledge`` RW (mount + hook + satellite
-    # write-back); ``/config`` is deliberately untouched (human-manager-only).
-    knowledge_rw: bool = False
-    # The judge profile (CHECKS.md): a check's judge session — every mount
-    # row flipped read-only (the CLI state dirs excepted), the ``judge``
-    # gate mode, the write tools off the CLI. Set by the task config builder
-    # for a ``task_type='check'`` run only; False for every other session.
-    read_only: bool = False
-    # --- External routes (core/session/external_identity.py) ---
-    # ``principal`` says what kind of session this is: "user" (a human, or
-    # any session that is not external — the default), "agent" (reserved for
-    # platform-internal service sessions), "external" (a phone caller who is
-    # not a platform user). An external session has its own caller tree at
-    # ``external_home`` (host path; "" when the mode has no personal scope or
-    # the target is remote), mounted at /caller; no shared memory; none of
-    # the platform-management MCPs; no shell; and a proxy API confined to
-    # the endpoints its tools use (auth/external_endpoints.py). The JWT
-    # minted into its processes carries ``external_claim`` — derived from
-    # this context at mint time, which is why the layers register the
-    # context BEFORE the spawn.
-    principal: str = "user"
-    external_channel: str = ""
-    external_id: str = ""            # normalised caller id ("" when withheld)
-    external_home: str = ""
-    external_ephemeral: bool = False
-    external_verified: bool = False  # the daemon's PIN gate passed
-    external_claim: str = ""
-    # What a manager picked for outside people, resolved when the session
-    # was built (services/mcp/outside_picks.py): whether the engine's write
-    # tools may write the person's own files, whether the web tools are on,
-    # the knowledge folders bound read-only, and per attached server key the
-    # functions the session may call (None: every function). The hook, the
-    # gateway, the route list and the sandbox read these; an external
-    # context with none of them set gets nothing.
-    outside_files_write: bool = False
-    outside_web: bool = False
-    outside_knowledge: tuple = ()
-    outside_grants: tuple = ()
-    # The apps opened to outside people when the session started (app row
-    # ids): the app's door asks it, then the picks as they stand now.
-    outside_apps: tuple = ()
-    # The agent's tool limits for this session's kind, resolved when it was
-    # built (services/mcp/tool_limits.py): per limited server key the
-    # functions the session may call. A server with no pair keeps every
-    # function. The hook, the gateway, an app button's run and the engines'
-    # tool lists read it; a chat's or a run's default is no limit.
-    tool_limits: tuple = ()
-    # A session with no person to ask and a narrower engine: ``no_shell``
-    # (no shell, nor the sub-agents, workflows, escalations and cross-session
-    # tools that could carry one) and ``no_web``. The wrap-up after a
-    # conversation sets both, the agent's own phone line ``no_shell``.
-    no_shell: bool = False
-    no_web: bool = False
-    # The wrap-up after a conversation (services/phone/wrapup.py): the
-    # conversation's chat id ("" for every other session), the person's tree
-    # it writes into ("" for none: it writes nothing) and their identity row
-    # (the ``subj`` claim of its token, which maps the memory API to that
-    # person's memory alone).
-    wrapup: str = ""
-    wrapup_home: str = ""
-    subject_id: str = ""
-    # The agent's own phone line (``mcp_session_filter.agent_line_rule``):
-    # anyone who dials acts as the agent, from a scratch engine home, with
-    # the agent's memory and every other session's engine state shut.
-    open_line: bool = False
-    # The agent's own accounts the session's tools were built on, as
-    # ``(tool, lender's sub, account label)`` triples: set when the session
-    # registers (``session_state.set_session_security``), read when an
-    # account leaves the agent's set, to close the sessions built on it.
-    agent_accounts: tuple = ()
-    # An app button's press that runs below the button's identity
-    # (``services/apps/headless_exec.press_reach``): ``PRESS_MEMBER`` is the
-    # agent scope at the presser's own role, ``PRESS_NONE`` reaches no
-    # folder of the agent. Either reaches only the routes a tool needs for
-    # its files (``external_endpoints.is_press_endpoint_allowed``). "" for
-    # every other session.
-    press_reach: str = ""
-    # Any app button's session, at every reach (``headless_exec``): it never
-    # reads an engine's state (``_agent_state_denial``), not even at the
-    # app's own manager identity, since a file a member wrote can name it.
-    app_press: bool = False
-    # The SSH hosts the agent's ssh-hosts instances name, as ``(host, user)``
-    # pairs (``path_shell_hosts.attached_host``): the opening the command gate
-    # gives a manager or editor on the local sandbox. Filled by the permission
-    # hook for one call from the live instances, never stored with meaning (a
-    # stored context holds ``()``; compare=False keeps a reloaded one equal).
-    # ``None``: the hook could not read them, and the call is refused so.
-    ssh_hosts: tuple | None = field(default=(), compare=False)
-
-    @property
-    def is_external(self) -> bool:
-        return self.principal == "external"
-
-    @property
-    def mount_username(self) -> str:
-        """The username for the bwrap mount / path resolution — "" for any
-        agent-scope mount (service sessions AND Shared-only human chats)."""
-        return self.username if self.session_scope == "user" else ""
-
-    @property
-    def mount_shared(self) -> bool:
-        """Does this session's mode include the shared /workspace + /knowledge?
-        (False only for Personal-only.)"""
-        return "agent" in self.available_scopes
-
-    @property
-    def effective_config_visible(self) -> bool:
-        """Concrete /config visibility for prompt + folder rendering. Honors an
-        explicitly-resolved value; otherwise derives from the REAL human +
-        owner-tier role (correct for every mode, incl. Shared-only)."""
-        if self.config_visible is not None:
-            return self.config_visible
-        return bool(self.username) and roles.can_manage(self.role)
 
 
 @dataclass(frozen=True)
@@ -266,7 +86,7 @@ TIER_ASK = "ask"
 # Codex session has no shell tool at all (``[features] shell_tool = false``)
 # and runs this gate as its PreToolUse hook — its file writes arrive as
 # ``apply_patch`` (``_check_apply_patch``). A check's judge session
-# (CHECKS.md "The judge profile") never writes: the engine's write tools are
+# never writes: the engine's write tools are
 # denied the same three ways (the ``judge`` gate mode by role, the argv, the
 # settings deny list); the shell stays for its read tier, which the gate
 # polices per command.
@@ -295,11 +115,19 @@ _PLANS_DIR = (_HOME / ".claude" / "plans").resolve()
 
 
 def _path_under(resolved: Path, parent: Path) -> bool:
-    """Check if resolved is equal to or inside parent."""
-    try:
-        return resolved == parent or resolved.is_relative_to(parent)
-    except (TypeError, ValueError):
-        return False
+    """Check if resolved is equal to or inside parent: the same anchor, and
+    parent's parts leading resolved's. It reads each part once, so it costs a
+    straight line of the path's length, however many folders a session's
+    path names. Exact letter case, and both are paths of this machine's
+    kind: no caller hands a Windows path or a text."""
+    depth = len(parent.parts)
+    return resolved.anchor == parent.anchor and resolved.parts[:depth] == parent.parts
+
+
+def _parts_under(resolved: Path, parent: Path) -> tuple[str, ...] | None:
+    """The parts of resolved below parent, or None when it is not under it:
+    ``relative_to`` builds every parent of a session's path."""
+    return resolved.parts[len(parent.parts):] if _path_under(resolved, parent) else None
 
 
 def _resolve_path(raw: str) -> Path:
@@ -439,50 +267,54 @@ def _check_path_arg(
     return first or PathDecision(False, "path could not be resolved")
 
 
-#: Codex apply_patch file headers (``codex-rs/apply-patch``): every file the
-#: patch touches is announced on one of these lines. The path runs to the end
-#: of the line and is stripped by the caller: a lazy ``.+?`` before ``\s*$``
-#: backtracks quadratically on a long run of spaces (CodeQL py/polynomial-redos).
-_PATCH_FILE_RE = re.compile(
-    r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.M,
-)
+#: Why a patch is refused whose call names a folder that cannot be read: the
+#: folder is asked first, so no name in the patch changes the answer.
+_NO_FOLDER = "apply_patch denied: the folder this patch is applied in could not be read."
+_DRIVE_NAME = re.compile(r"[A-Za-z]:")
 
 
-def _patch_files(tool_input: dict | str) -> list[tuple[str, str, tuple[bool, ...]]]:
-    """``(kind, path, checks)`` for every file a Codex ``apply_patch`` names.
-
-    ``Update File`` reads the original before writing it back (a zero-chunk
-    update with ``Move to`` copies the file verbatim), so it needs the read
-    AND the write check; ``Add File`` / ``Delete File`` / ``Move to`` are
-    writes. A patch that names no file is left to Codex to reject.
-    """
-    text: object = tool_input
-    if isinstance(tool_input, dict):
-        text = (
-            tool_input.get("command") or tool_input.get("patch")
-            or tool_input.get("input") or tool_input.get("patch_text") or ""
-        )
-    if not isinstance(text, str) or not text:
-        return []
-    files: list[tuple[str, str, tuple[bool, ...]]] = []
-    for kind, raw in _PATCH_FILE_RE.findall(text):
-        raw = raw.strip()
-        if raw:
-            files.append((kind, raw, (False, True) if kind == "Update File" else (True,)))
-    return files
+def _folder_unreadable(cwd: str | None) -> bool:
+    """The call names a folder, and it is no path a file can be under."""
+    return cwd is not None and (not isinstance(cwd, str) or not cwd or "\x00" in cwd)
 
 
-def _check_apply_patch(tool_input: dict | str, ctx: SecurityContext) -> PathDecision:
+def _in_folder(raw: str, cwd: str | None, windows: bool) -> str:
+    """``raw`` as Codex opens it from ``cwd``, the folder its call names: a
+    relative name below that folder, a ``~`` name too (Codex does not expand
+    it: the file lands in a folder named ``~`` there). An absolute name, and
+    every name of a call that names no folder, as it is."""
+    if cwd is None or not raw or raw.startswith("/"):
+        return raw
+    if not windows:
+        return posixpath.join(cwd, raw)
+    if raw.startswith("\\") or _DRIVE_NAME.match(raw):
+        return raw
+    return ntpath.join(cwd, raw)
+
+
+def _check_apply_patch(tool_input: dict | str, ctx: SecurityContext, cwd: str | None = None) -> PathDecision:
     """Role-check every path a Codex ``apply_patch`` call names on a LOCAL
-    sandbox. Relative paths resolve the way the file tools' do (cwd-anchored
-    candidates — ``_check_path_arg``)."""
+    sandbox. A relative path is judged in ``cwd``, the folder Codex's call
+    names, when it names one; else it resolves the way the file tools' do
+    (cwd-anchored candidates — ``_check_path_arg``)."""
+    from services import path_policy_v2 as _v2
+    if _folder_unreadable(cwd):
+        return PathDecision(False, _NO_FOLDER)
     for kind, raw, checks in _patch_files(tool_input):
+        name = _in_folder(raw, cwd, windows=False)
+        why = _v2.native_text_refusal(raw, ctx.placement) or _v2.native_text_refusal(name, ctx.placement)
+        if why:
+            return PathDecision(False, f"apply_patch denied for {kind} {name}: {why}")
         for writing in checks:
-            decision = _check_path_arg(raw, ctx, writing=writing)
+            decision = _check_path_arg(name, ctx, writing=writing)
             if not decision.allowed:
-                return PathDecision(False, f"apply_patch denied for {kind} {raw}: {decision.reason}")
+                return PathDecision(False, f"apply_patch denied for {kind} {name}: {decision.reason}")
     return _ALLOW
 
+
+#: What a refused patch on a machine is written with.
+_PATCH_HEADERS = ("Name each file with '*** Add File: ', '*** Update File: ' or '*** Delete File: ', and a new "
+                  "name with '*** Move to: '.")
 
 _REMOTE_BANDS = (
     "inside the agent tree write under workspace/ or your own folder; outside "
@@ -502,42 +334,58 @@ def _is_virtual_form(raw_path: str, policy_ctx) -> bool:
     )
 
 
-def _check_apply_patch_remote(tool_input: dict | str, ctx: SecurityContext) -> PathDecision:
+def _check_apply_patch_remote(tool_input: dict | str, ctx: SecurityContext,
+                              cwd: str | None = None) -> PathDecision:
     """Role-check a Codex ``apply_patch`` on a satellite the way Write/Edit
     are checked there: every patched path goes through the remote resolver,
     so a satellite-host path inside the synced tree translates back and takes
     the per-role RBAC, and one outside it takes the home band and
     ``allow_full_fs``. The patch text cannot be rewritten (the paths are
-    inside it, and Codex's deny-only hook never receives an updated input),
+    inside it, and the gate rewrites no patch for Codex),
     so a sandbox-virtual or ``~`` path is denied with the satellite-host
-    form named. Relative paths anchor at the session's own root; ``..``
-    takes the resolver's deterministic deny. An admin on an admin agent
+    form named. A relative path is judged in ``cwd``, the folder Codex's
+    call names, when it names one, as the absolute path it makes there;
+    else it anchors at the session's own root, where ``..`` takes the
+    resolver's deterministic deny. A folder that cannot be read refuses the
+    patch. An admin on an admin agent
     keeps the fast path's reach (no home band) but not the protected set.
+    A patch in which the reader finds no file, or a header it does not know,
+    is refused for every role: nothing else stands between it and the disk.
     """
     files = _patch_files(tool_input)
+    unknown = unknown_header(tool_input)
+    if unknown:
+        return PathDecision(False, f"apply_patch denied: {unknown[:80]!r} is no file header the platform knows. "
+                                   f"{_PATCH_HEADERS}")
     if not files:
-        return _ALLOW
+        return PathDecision(False, f"apply_patch denied: this patch names no file. {_PATCH_HEADERS}")
+    if _folder_unreadable(cwd):
+        return PathDecision(False, _NO_FOLDER)
     from services import path_policy_v2 as _v2
     policy_ctx = _v2.context_from_security(ctx)
     if ctx.is_admin_agent and roles.is_admin(ctx.role):
         policy_ctx = _dc_replace(
             policy_ctx, placement=_dc_replace(policy_ctx.placement, allow_full_fs=True))
+    windows = ctx.placement.os_family == host_os.WINDOWS
     for kind, raw, checks in files:
+        name = _in_folder(raw, cwd, windows)
         for writing in checks:
-            res = _v2.resolve_path_for_session(policy_ctx, raw, writing=writing)
-            if not res.allowed:
-                return PathDecision(False, f"apply_patch denied for {kind} {raw}: {res.error}")
-            if _is_virtual_form(raw, policy_ctx):
+            res = _v2.resolve_path_for_session(policy_ctx, name, writing=writing)
+            why = (_v2.native_text_refusal(raw, ctx.placement) or _v2.native_text_refusal(name, ctx.placement)
+                   or _v2.refusal_of(res, ctx.placement))
+            if why:
+                return PathDecision(False, f"apply_patch denied for {kind} {name}: {why}")
+            if _is_virtual_form(name, policy_ctx):
                 return PathDecision(
                     False,
-                    f"apply_patch denied for {kind} {raw}: Codex edits the "
+                    f"apply_patch denied for {kind} {name}: Codex edits the "
                     f"machine's own filesystem; state the path as {res.access_path}",
                 )
             decision = enforce_agent_tree_rbac(res, ctx, writing=writing)
             if not decision.allowed:
                 return PathDecision(
                     False,
-                    f"apply_patch denied for {kind} {raw}: {decision.reason} "
+                    f"apply_patch denied for {kind} {name}: {decision.reason} "
                     f"({_REMOTE_BANDS})",
                 )
     return _ALLOW
@@ -618,13 +466,22 @@ def _agent_state_denial(resolved: Path, ctx: SecurityContext, writing: bool) -> 
         return None
     if not getattr(ctx, "app_press", False) and (ctx.username or roles.can_edit(ctx.role)):
         return None
-    try:
-        rel = resolved.relative_to((_AGENTS_DIR / ctx.agent).resolve())
-    except ValueError:
-        return None
-    if not path_roles.in_session_state_dir(rel):
+    parts = _parts_under(resolved, (_AGENTS_DIR / ctx.agent).resolve())
+    if parts is None or not path_roles.in_session_state_dir("/".join(parts)):
         return None
     return PathDecision(False, f"{_DENIED[writing]}: the agent's engine state is not open to this session")
+
+
+def _checks_write_denial(resolved: Path, ctx: SecurityContext) -> PathDecision | None:
+    """A write into the agent's own checks folder (``path_roles.
+    is_agent_checks_path``), for every role, an admin on an admin agent
+    included: a check changes only through a person. The sandbox binds the
+    folder read-only too; on a paired computer this rule and the sync's
+    (``can_write_back``) stand without it."""
+    from services import path_roles
+    if not path_roles.is_agent_checks_path(resolved, (_AGENTS_DIR / ctx.agent).resolve()):
+        return None
+    return PathDecision(False, f"Write denied: {path_roles.AGENT_CHECKS_REFUSED}")
 
 
 def _check_read_path(resolved: Path, ctx: SecurityContext) -> PathDecision:
@@ -878,17 +735,13 @@ def _own_engine_denial(resolved: Path, ctx: SecurityContext) -> PathDecision | N
     after a conversation, the agent's own phone line) never reaches, to read or
     to write, through its own tools or a Docker tool's path: the engine state
     every agent-scope session keeps (``workspace/.claude``, ``workspace/.codex``:
-    earlier calls', tasks' and workers' transcripts). The line never reaches the
-    agent's shared memory either. The mounts hide both; this is their twin.
-    ``None`` = nothing to deny here."""
-    line = ctx.open_line
-    if not (line or ctx.wrapup):
+    earlier calls', tasks' and workers' transcripts). The mounts hide it; this
+    is their twin. ``None`` = nothing to deny here."""
+    if not (ctx.open_line or ctx.wrapup):
         return None
     agent_dir = (_AGENTS_DIR / ctx.agent).resolve()
     if any(_path_under(resolved, agent_dir / layout.WORKSPACE / d) for d in _ENGINE_STATE_DIRS):
         return PathDecision(False, "Access denied: the engine's state of the agent's other sessions")
-    if line and _path_under(resolved, agent_dir / layout.KNOWLEDGE / "memory"):
-        return PathDecision(False, "Access denied: the agent's memory is not open on its phone line")
     return None
 
 
@@ -938,12 +791,9 @@ def _mirror_verdict(resolved: Path, ctx: SecurityContext, agent_dir: Path) -> bo
     but outside every attached subtree is denied.
     ``None`` = not a mirror-namespace path."""
     shared_root = (agent_dir / layout.KNOWLEDGE / "shared").resolve()
-    if not _path_under(resolved, shared_root):
+    rel_parts = _parts_under(resolved, shared_root)
+    if rel_parts is None:
         return None
-    try:
-        rel_parts = resolved.relative_to(shared_root).parts
-    except ValueError:
-        return False
     if not rel_parts:
         return False
     src, sub_parts = rel_parts[0], list(rel_parts[1:])
@@ -1045,8 +895,8 @@ def _check_write_path(resolved: Path, ctx: SecurityContext) -> PathDecision:
     if resolved.name == ".env":
         return PathDecision(False, "Write denied: .env files are protected")
 
-    denied = (_own_engine_denial(resolved, ctx) or _press_denial(resolved, ctx, True)
-              or _agent_state_denial(resolved, ctx, True))
+    denied = (_checks_write_denial(resolved, ctx) or _own_engine_denial(resolved, ctx)
+              or _press_denial(resolved, ctx, True) or _agent_state_denial(resolved, ctx, True))
     if denied is not None:
         return denied
 
@@ -1081,7 +931,7 @@ def _check_write_path(resolved: Path, ctx: SecurityContext) -> PathDecision:
     # hook-bypassing writers (Codex native tools, Bash, MCP processes).
     if ctx.mount_username:
         own_dir = layout.user_dir(_AGENTS_DIR / ctx.agent, ctx.mount_username).resolve()
-        if _path_under(resolved, own_dir) and resolved != own_dir:
+        if _path_under(resolved, own_dir):
             for sub in _USER_DIR_WRITABLE_SUBDIRS:
                 if _path_under(resolved, own_dir / sub):
                     return _ALLOW
@@ -1149,14 +999,11 @@ def _check_remote_bash_path(
       * satellite-host absolute (``C:/Users/...``, ``/home/...``, ``/etc/...``)
         → admit per ``remote_machines.allow_full_fs`` (home-only vs full-FS).
 
-    Without this, remote Bash used the proxy-local agent-tree check, which
-    ignores the satellite's home dir + allow_full_fs entirely — so ``cat
-    ~/Desktop/x`` was denied even though ``Read ~/Desktop/x`` was allowed.
     Local sessions never call this (their bwrap mount is the real boundary).
     """
     from services import path_policy_v2 as _v2
     policy_ctx = _v2.context_from_security(ctx)
-    res = _v2.resolve_path_for_session(policy_ctx, raw_path, writing=writing)
+    res = _v2.resolve_path_for_session(policy_ctx, raw_path, writing=writing, shell_word=True)
     if not res.allowed:
         return PathDecision(False, res.error or "path denied by machine policy")
     # Inside the synced agent tree → per-role + cross-user RBAC; a satellite-host
@@ -1173,7 +1020,7 @@ def _check_remote_protected_path(
     nothing else: the role matrix and the home band stay skipped there."""
     from services import path_policy_v2 as _v2
     res = _v2.resolve_path_for_session(
-        _v2.context_from_security(ctx), raw_path, writing=writing,
+        _v2.context_from_security(ctx), raw_path, writing=writing, shell_word=True,
     )
     if not res.allowed and res.protected:
         return PathDecision(False, res.error)
@@ -1228,7 +1075,8 @@ def _protected_tool_path_denial(
 ) -> PathDecision | None:
     """The universal denies of a file tool's path, for the caller that skips
     the role matrix: OAuth credentials, the agent's own CLI config (read and
-    write) and, on a write, the platform's hook scripts and settings. A local
+    write) and, on a write, the platform's hook scripts and settings and the
+    agent's checks folder (``_checks_write_denial``). A local
     path is checked on its resolved candidates; a satellite path through the
     remote resolver, whose ``protected`` flag marks exactly these denials."""
     if tool_roles.payload_of(tool_name) not in (tool_roles.FILE_PATH, tool_roles.SEARCH_PATH):
@@ -1243,9 +1091,8 @@ def _protected_tool_path_denial(
         res = _v2.resolve_path_for_session(
             _v2.context_from_security(ctx), raw_path, writing=writing,
         )
-        if not res.allowed and res.protected:
-            return PathDecision(False, f"{verb} denied: {res.error}")
-        return None
+        why = _v2.refusal_of(res, ctx.placement) if res.allowed or res.protected else ""
+        return PathDecision(False, f"{verb} denied: {why}") if why else None
     from services import path_roles
     for cand in _resolve_candidates(raw_path, ctx):
         if path_roles.is_protected_credentials_path(cand):
@@ -1256,6 +1103,9 @@ def _protected_tool_path_denial(
             )
         if path_roles.is_protected_agent_config_path(cand, writing=writing):
             return PathDecision(False, f"{verb} denied: agent CLI config files are protected.")
+        denied = _checks_write_denial(cand, ctx) if writing else None
+        if denied is not None:
+            return denied
     return None
 
 
@@ -1265,16 +1115,53 @@ NO_PATH_WRITE_REASON = "Write denied: this change names no file, so it cannot be
 NOT_AN_OBJECT_REASON = "Denied: this call's input is not a set of named values, so it cannot be checked."
 
 
+_GLOB_WILD = re.compile(r"[*?\[{]")
+_DRIVE = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def _glob_place(pattern: str, tool_input: dict) -> str:
+    """The place a glob's pattern names beyond its search path, or "": the
+    folders before its first wild letter, for a pattern from a root (``/``,
+    ``~``, a drive, a leading backslash, a network share) or one with a
+    ``..`` part, the latter folded against the search's path when the call
+    names one."""
+    if not pattern:
+        return ""
+    head = _GLOB_WILD.split(pattern, 1)[0]
+    # Windows reads a leading backslash as the drive's root and two as a
+    # network share's name, as it reads a drive letter: rooted, either slash.
+    windows = _DRIVE.match(head) is not None or head.startswith("\\")
+    rooted = windows or head.startswith(("/", "~"))
+    seps = "/\\" if windows else "/"
+    if not rooted and ".." not in re.split("[" + re.escape(seps) + "]", head):
+        return ""
+    cut = max(head.rfind(c) for c in seps)
+    fixed = head[:cut] if cut > 0 else head[:1] if cut == 0 else head
+    if _DRIVE.match(head) and len(fixed) == 2:
+        fixed = head[:3]
+    base = tool_input.get("path")
+    if rooted or not isinstance(base, str) or not base:
+        return fixed
+    if _DRIVE.match(base):
+        return ntpath.normpath(ntpath.join(base, fixed))
+    return posixpath.normpath(posixpath.join(base, fixed))
+
+
 def check_tool_access(
     tool_name: str,
     tool_input: dict,
     ctx: SecurityContext,
+    *,
+    cwd: str | None = None,
 ) -> tuple["PathDecision", str | None]:
     """Check whether a tool call is allowed given the security context.
 
     Returns (PathDecision, new_plan_filename_or_None).
     The second element is non-None when a Write creates a new plan file
     that should be added to the session's allowed plan set.
+
+    ``cwd``: the folder an engine's call for a patch names, which the
+    patch's relative file names are judged in (None: the call names none).
 
     MCP tools (mcp__*), internal tools, and tools without file paths
     are always allowed (they're gated by per-agent mcp-config.json
@@ -1314,6 +1201,9 @@ def check_tool_access(
     # path args (the only cross-user gate on a satellite).
     if role == tool_roles.SHELL:
         command = tool_roles.payload_value(tool_name, tool_input)
+        # No system runs a longer line: such a command is refused unread.
+        if check_call.over_door(command):
+            return PathDecision(False, check_call.sentence(check_call.SIZE, tool_name)), None
         if tool_roles.dialect_of(tool_name) == tool_roles.POWERSHELL:
             return _check_powershell(command, ctx), None
         return _check_bash(command, ctx), None
@@ -1329,8 +1219,8 @@ def check_tool_access(
     # Write/Edit resolve there (home band, allow_full_fs, in-tree RBAC).
     if payload == tool_roles.PATCH:
         if ctx.placement.needs_path_translation:
-            return _check_apply_patch_remote(tool_input, ctx), None
-        return _check_apply_patch(tool_input, ctx), None
+            return _check_apply_patch_remote(tool_input, ctx, cwd), None
+        return _check_apply_patch(tool_input, ctx, cwd), None
 
     # The Codex approval bridge gates a multi-file change as one file-path
     # write whose ``_codex_paths`` lists every file (``file_path`` is the
@@ -1354,6 +1244,22 @@ def check_tool_access(
     if tool_roles.writes(tool_name) and payload == tool_roles.FILE_PATH \
             and not tool_roles.payload_value(tool_name, tool_input):
         return PathDecision(False, NO_PATH_WRITE_REASON), None
+
+    # A glob's pattern can name a place beyond its search path: that place is
+    # judged as the search's own place would be, in every placement.
+    place = _glob_place(tool_roles.glob_pattern(tool_name, tool_input), tool_input)
+    if place:
+        decision, _ = check_tool_access(tool_name, {"path": place}, ctx)
+        if not decision.allowed:
+            return decision, None
+
+    # An engine's file tool opens a path by its own reading of the text: every
+    # check below, the admin fast path's too, judges the text it opens.
+    if payload in (tool_roles.FILE_PATH, tool_roles.SEARCH_PATH):
+        from services import path_policy_v2 as _v2
+        why = _v2.native_text_refusal(tool_roles.payload_value(tool_name, tool_input), ctx.placement)
+        if why:
+            return PathDecision(False, why), None
 
     # Admin on admin agent: skip the role matrix — never the universal
     # protected set, which the read and write checks below enforce for
@@ -1383,15 +1289,14 @@ def check_tool_access(
         raw_path = tool_input.get(_path_key, "") if _path_key else ""
         if not raw_path:
             return _ALLOW, None
-        # Late import to avoid circular dependency on services/.
-        from services import path_policy_v2 as _v2
         policy_ctx = _v2.context_from_security(ctx)
         is_write = tool_roles.writes(tool_name)
         resolution = _v2.resolve_path_for_session(
             policy_ctx, raw_path, writing=is_write,
         )
-        if not resolution.allowed:
-            return PathDecision(allowed=False, reason=resolution.error), None
+        why = _v2.refusal_of(resolution, ctx.placement)
+        if why:
+            return PathDecision(False, why), None
         # Native CLI tools (Read/Write/Edit/Glob/Grep) execute on the
         # satellite and pass the LLM's path verbatim to the OS — a
         # sandbox-virtual form (`/workspace/...`, `/users/{u}/...`) misses
@@ -1400,9 +1305,7 @@ def check_tool_access(
         # tools don't expand. The resolver already computed the
         # satellite-host equivalent, so hand it back as a rewritten tool
         # input: the permission hook returns it as PreToolUse
-        # ``updatedInput`` and the call runs against the real path. This
-        # replaces the old Windows-only "use `C:/x` instead" deny-nudge —
-        # translating is strictly better than denying, on every OS.
+        # ``updatedInput`` and the call runs against the real path.
         _updated_input = None
         if resolution.access_path and _path_key and _is_virtual_form(raw_path, policy_ctx):
             _updated_input = {**tool_input, _path_key: resolution.access_path}

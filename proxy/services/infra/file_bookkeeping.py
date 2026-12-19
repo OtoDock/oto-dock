@@ -21,7 +21,7 @@ tools, recover-bin restore, knowledge-library rename projection):
   from that machine.
 
 Every filesystem step opens beneath ``AGENTS_DIR`` through ``safe_fs`` with
-the agent's name as the first component (SAFE-FS.md): a walk never follows a
+the agent's name as the first component: a walk never follows a
 link, a capture reads the file it lists, a delete removes the name it checked.
 The ``*_sync`` twins carry the store half for a caller already in a worker
 thread (the files routes run their whole filesystem step in one thread).
@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING
 import config
 from core import layout
 from core.background import spawn
+from core.remote.sync import winner
 from core.session import session_events
 from services.infra import safe_fs
 from storage.pg import run_db
@@ -114,12 +115,12 @@ async def _has_candidates(agent_slug: str, rel_path: str) -> bool:
 
 async def record_platform_write(agent_slug: str, rel_path: str, writer: str | None) -> None:
     """Versioned-sync bookkeeping for a platform-side write: retire any tombstone
-    (the path is live again) and record the author (username slug) for cross-user
-    conflict attribution. Best-effort; runs regardless of remote targets."""
+    (the path is live again) and record the author (username slug), or that no
+    person wrote it, for the clash it may lose. Best-effort; runs regardless of
+    remote targets."""
     from storage.files import file_author_store, file_tombstones_store
     await asyncio.to_thread(file_tombstones_store.drop, agent_slug, rel_path)
-    if writer:
-        await asyncio.to_thread(file_author_store.record, agent_slug, rel_path, writer)
+    await asyncio.to_thread(file_author_store.record, agent_slug, rel_path, writer or "")
     schedule_library_projection(agent_slug, rel_path, deleted=False)
 
 
@@ -215,15 +216,21 @@ async def push_file_write(
     if not await _has_candidates(agent_slug, rel_path):
         return
     from services.remote import workspace_fanout
-    await workspace_fanout.fan_out_write(agent_slug, rel_path, host_path, include_idle=True)
+    from storage import database
+    # Whose save it is: told when it cannot reach a machine.
+    person = (await run_db(database.get_user_sub_by_username, writer) or "") if writer else ""
+    await workspace_fanout.fan_out_write(agent_slug, rel_path, host_path, include_idle=True,
+                                         person=person)
 
 
-async def push_file_delete(agent_slug: str, rel_path: str) -> None:
+async def push_file_delete(agent_slug: str, rel_path: str, *, kept: str = "") -> None:
     """Push a delete (file or dir) to active remote sessions of this agent, via
     the isolation-aware fan-out (reaches only allowed machines). The delete
-    tombstone is written separately at the delete source (per file)."""
+    tombstone is written separately at the delete source (per file). ``kept``:
+    the hash of the copy this delete put into the Recover bin, which a
+    machine's copy may be and still be removed."""
     from services.remote import workspace_fanout
-    await workspace_fanout.fan_out_delete(agent_slug, rel_path, include_idle=True)
+    await workspace_fanout.fan_out_delete(agent_slug, rel_path, include_idle=True, kept=kept)
 
 
 async def push_tree_write(
@@ -264,7 +271,7 @@ def _facts_of(st: os.stat_result) -> FileFacts:
 
 
 def _delete_file_sync(agent_slug: str, agent_dir: Path, rel: str,
-                      expect: FileFacts | None = None) -> bool:
+                      expect: FileFacts | None = None, kept_out: dict | None = None) -> bool:
     """Capture (under the cap), unlink and tombstone ONE regular file at
     ``rel`` beneath the agents root; a link or a special file at the name is
     ``FileNotFoundError`` (never captured, never removed). The name's folder
@@ -279,8 +286,11 @@ def _delete_file_sync(agent_slug: str, agent_dir: Path, rel: str,
     close and an open of the held folder lie between them. A file over the cap is not captured, so only the last look
     runs for it. A file that changes between its capture and the last look
     is not removed, and its captured copy stays in the Recover bin.
+    ``kept_out`` (when given) takes ``hash``, the copy the bin kept of the
+    file removed (``recover_bin_store.kept_hash``).
 
-    Returns True when the capture was skipped for size."""
+    Returns True when the bin kept no copy of a file that had bytes: past its
+    size, or with no room for it (an empty file needs none)."""
     from storage.files import recover_bin_store
     root, name = _root_of(agent_dir)
     top = f"{name}/{rel}"
@@ -297,19 +307,20 @@ def _delete_file_sync(agent_slug: str, agent_dir: Path, rel: str,
         cap = config.RECOVER_BIN_MAX_BYTES
         bin_skipped = st.st_size > cap
         if not bin_skipped:
-            content = b""
+            fd, opened = safe_fs.open_regular_for_read(folder, leaf)
             try:
-                fd, opened = safe_fs.open_regular_for_read(folder, leaf, max_size=cap)
-            except safe_fs.FileTooLarge:
-                bin_skipped = True
-            else:
-                with os.fdopen(fd, "rb") as fh:
-                    judged(opened)
-                    content = fh.read(cap + 1)
-                if len(content) > cap:
-                    bin_skipped, content = True, b""
-            if content:
-                recover_bin_store.capture(agent_slug, rel, content, "deleted")
+                judged(opened)
+                bin_skipped = opened.st_size > cap
+                if opened.st_size and not bin_skipped:
+                    found: dict = {}
+                    entry = recover_bin_store.capture(agent_slug, rel, fd, "deleted", size=opened.st_size,
+                                                      found=found)
+                    kept = recover_bin_store.kept_hash(entry, found)
+                    bin_skipped = not kept
+                    if kept_out is not None:
+                        kept_out["hash"] = kept
+            finally:
+                os.close(fd)
         if expect is not None:
             judged(safe_fs.lstat_beneath(folder, leaf))
         safe_fs.unlink_beneath(folder, leaf)
@@ -355,9 +366,14 @@ def retire_aged_file_sync(agent_slug: str, agent_dir: Path, rel: str, *,
         room = recover_bin_store.room_left(agent_slug)
         if room is not None and st.st_size > room:
             return AGED_NO_ROOM, st.st_size
-        content = safe_fs.read_bytes_beneath(root, top, max_size=cap)
-        entry = recover_bin_store.capture(agent_slug, rel, content, "deleted", evict=False)
-        if entry is None and not recover_bin_store.already_binned(agent_slug, rel, content):
+        fd, opened = safe_fs.open_regular_for_read(root, top)
+        found: dict = {}
+        try:
+            entry = recover_bin_store.capture(agent_slug, rel, fd, "deleted", evict=False,
+                                              size=opened.st_size, found=found)
+        finally:
+            os.close(fd)
+        if entry is None and not found.get("entry_id"):
             return AGED_KEPT, st.st_size
     safe_fs.unlink_beneath(root, top)
     tombstone_path_sync(agent_slug, rel, origin=file_tombstones_store.RETENTION_ORIGIN)
@@ -374,14 +390,15 @@ async def delete_platform_file(agent_slug: str, agent_dir: Path, target: Path, *
     name checked beneath the root. ``expect`` is what a session's sandbox saw
     of the file (the Direct LLM Delete): a file that is not that one raises
     ``FileNotFoundError`` and stays (``_delete_file_sync``). Returns True when
-    the capture was skipped so the caller can say "cannot be undone"."""
+    the bin kept no copy of it, so the caller can say "cannot be undone"."""
     rel = _rel_of(agent_dir, target)
     if rel is None:
         raise FileNotFoundError(str(target))
-    bin_skipped = await asyncio.to_thread(_delete_file_sync, agent_slug, agent_dir, rel, expect)
+    kept: dict = {}
+    bin_skipped = await asyncio.to_thread(_delete_file_sync, agent_slug, agent_dir, rel, expect, kept)
     logger.info("Deleted file: %s/%s", agent_slug, rel)
     schedule_library_projection(agent_slug, rel, deleted=True)
-    await push_file_delete(agent_slug, rel)
+    await push_file_delete(agent_slug, rel, kept=kept.get("hash", ""))
     return bin_skipped
 
 
@@ -397,11 +414,6 @@ async def delete_platform_file(agent_slug: str, agent_dir: Path, target: Path, *
 # The projector owns mirrors, and absence heals there. The merge refuses to
 # read a delete out of absence in ``config/`` either.
 _SCAN_LEFT_OUT = ("knowledge/shared/", f"{layout.CONFIG}/")
-# A scope that loses this many tracked paths at once, at least half of them,
-# looks like a lost folder rather than a turn's work.
-_SCAN_MASS_PATHS = 50
-# A scope with this many tracked paths and none left is a lost folder too.
-_SCAN_EMPTY_PATHS = 5
 # The rest between two scans of one agent: each stats every path a machine holds.
 _SCAN_REST_S = 30
 # When this process started looking. A row converged after it says the file was
@@ -514,20 +526,17 @@ def _only_case_differs(agent_dir: Path, rel: str,
     return False
 
 
-def _scope_of(rel: str) -> str:
-    parts = rel.split("/")
-    return "/".join(parts[:2]) if parts[0] == layout.USERS and len(parts) > 1 else parts[0]
-
-
 def _scan_agent_sync(agent_slug: str, contexts: list[SecurityContext]) -> list[str]:
     """Tombstone what the ended sessions removed; the paths written. A path
     is decided once per absence: it joins the standing set, and leaves it
     only when seen present again or when a machine converged on it since, so
     an expired tombstone is never re-armed. A live tombstone older than the
-    newest base row is from before the file came back (a machine's live write,
-    an upload or a file tool's write leaves it standing): the delete is
-    recorded anew."""
-    from storage.files import file_tombstones_store
+    newest base row is from before the file came back. A landing ends the record
+    it read at its start and a platform write retires it, so such a record stands
+    beside a file that came back only where the two raced. The delete is recorded
+    anew, unless every newer row names a copy from before the delete (a push
+    that landed after it)."""
+    from storage.files import file_tombstones_store, sync_state_store
     state = _scan_state(agent_slug)
     agent_dir = config.AGENTS_DIR / agent_slug
     tracked = _tracked_paths(agent_slug)
@@ -547,7 +556,7 @@ def _scan_agent_sync(agent_slug: str, contexts: list[SecurityContext]) -> list[s
         if _only_case_differs(agent_dir, rel, listed):
             state.standing[rel] = tracked[rel]
         elif _may_write(agent_dir, rel, contexts):
-            candidates.setdefault(_scope_of(rel), []).append(rel)
+            candidates.setdefault(winner.scope_of(rel), []).append(rel)
     written: list[str] = []
     for scope, paths in candidates.items():
         try:
@@ -556,10 +565,9 @@ def _scan_agent_sync(agent_slug: str, contexts: list[SecurityContext]) -> list[s
             # The whole scope is gone, a lost mount more often than a delete.
             state.standing.update({p: tracked[p] for p in paths})
             continue
-        in_scope = [t for t in tracked if _scope_of(t) == scope]
+        in_scope = [t for t in tracked if winner.scope_of(t) == scope]
         left = sum(1 for t in in_scope if t in present)
-        if (left == 0 and len(in_scope) >= _SCAN_EMPTY_PATHS) \
-                or (len(paths) >= _SCAN_MASS_PATHS and len(paths) * 2 >= len(in_scope)):
+        if winner.looks_like_a_lost_folder(len(paths), len(in_scope), left):
             state.standing.update({p: tracked[p] for p in paths})
             logger.warning("session delete scan: %s/%s lost %d of its %d tracked files at once, "
                            "which looks like a lost folder: no delete recorded",
@@ -571,7 +579,9 @@ def _scan_agent_sync(agent_slug: str, contexts: list[SecurityContext]) -> list[s
             # Both stamps are the proxy's own clock. A record as new as the
             # newest base stands; an older one is from before the file came back.
             if row is not None and (row["origin"] == file_tombstones_store.HOLD_ORIGIN
-                                    or row["deleted_at"] >= tracked[rel]):
+                                    or row["deleted_at"] >= tracked[rel]
+                                    or not sync_state_store.came_back_after(
+                                        agent_slug, rel, row["deleted_at"], row["deleted_at_mtime"])):
                 continue
             tombstone_path_sync(agent_slug, rel, origin=file_tombstones_store.SESSION_DELETE_ORIGIN)
             written.append(rel)

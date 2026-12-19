@@ -5,6 +5,9 @@
 // tool routing) — the live Xvfb/Chrome/ffmpeg paths are exercised by the
 // standalone smoke drive, not here.
 const assert = require("assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const {
   displayCandidates, minimumJerk, viewportOffsetFromMetrics, zoomPlan,
   sanitizeTakeName, buildRecordArgs, buildAudioArgs, buildMuxArgs, fakeMicArgs,
@@ -272,7 +275,7 @@ assert.strictEqual(sanitizeTakeName(".."), "take");
 {
   const withEnv = (vars, fn) => {
     const saved = {};
-    for (const k of ["PLAYWRIGHT_MCP_ALLOWED_ORIGINS", "PLAYWRIGHT_MCP_BLOCKED_ORIGINS"]) {
+    for (const k of ["PLAYWRIGHT_MCP_ALLOWED_ORIGINS", "PLAYWRIGHT_MCP_BLOCKED_ORIGINS", "OTODOCK_OWN_ORIGINS"]) {
       saved[k] = process.env[k];
       delete process.env[k];
     }
@@ -315,6 +318,136 @@ assert.strictEqual(sanitizeTakeName(".."), "take");
     refused("http://localhost:8400/", /blocked origins list/);
     ok("https://example.com/");
   });
+  // As shipped the studio opens OtoDock's own address under the agent's
+  // other limits. With its switch on, the one answer refuses the address
+  // whatever the allow-list names, and opens the same host on another port.
+  const { OWN_ADDRESS } = require("../studio.js");
+  withEnv({ OTODOCK_OWN_ORIGINS: "https://otodock.example.com;http://192.0.2.10:8400",
+            PLAYWRIGHT_MCP_ALLOWED_ORIGINS: "https://otodock.example.com;https://example.com;http://192.0.2.10:8401" }, () => {
+    ok("https://otodock.example.com/agents");
+    refused("http://192.0.2.10:8400/", /outside this agent's allowed origins/);
+    OWN_ADDRESS.refused = true;
+    try {
+      refused("https://otodock.example.com/agents", /this OtoDock's own address/);
+      refused("http://192.0.2.10:8400/", /this OtoDock's own address/);
+      ok("https://example.com/");
+      ok("http://192.0.2.10:8401/");
+    } finally {
+      OWN_ADDRESS.refused = false;
+    }
+  });
+}
+
+// --- the studio's later addresses -------------------------------------------------
+// Its start address is judged before anything starts, its context carries the
+// guard, and a main frame a page leads to an address it may not open goes
+// blank (a page's frames and non-web addresses are left to the guard).
+(async () => {
+  const { guardStudioContext, watchStudioPage, Studio, OWN_ADDRESS, assertStudioUrlAllowed } = require("../studio.js");
+  const { guardScript } = require("../own_origins.js");
+  const saved = process.env.OTODOCK_OWN_ORIGINS;
+  process.env.OTODOCK_OWN_ORIGINS = "https://otodock.example.com";
+  const own = { url: () => "https://otodock.example.com/by-redirect" };
+  const watched = () => {
+    const gone = [];
+    const page = { mainFrame: () => own, on: (e, f) => { page.handler = f; },
+                   goto: async (u) => { gone.push(u); } };
+    watchStudioPage(page);
+    return { page, gone };
+  };
+  try {
+    // As shipped the switch allows, in both places together: the address is
+    // judged like any other, no page is guarded, and a page led there stays.
+    assert.strictEqual(OWN_ADDRESS.refused, false);
+    assertStudioUrlAllowed("https://otodock.example.com/agents");
+    const lifted = [];
+    await guardStudioContext({ addInitScript: async (s) => lifted.push(s), on: () => {} });
+    assert.deepStrictEqual(lifted, []);
+    const shipped = watched();
+    shipped.page.handler(own);
+    assert.deepStrictEqual(shipped.gone, []);
+    // Turned to refuse, both places refuse together.
+    OWN_ADDRESS.refused = true;
+    try {
+      if (process.platform === "linux") {
+        await assert.rejects(new Studio().start({ url: "https://otodock.example.com/agents" }),
+                             /this OtoDock's own address/);
+      }
+      const scripts = [], listeners = {};
+      await guardStudioContext({ addInitScript: async (s) => scripts.push(s), on: (e, f) => { listeners[e] = f; } });
+      assert.deepStrictEqual(scripts, [guardScript(["https://otodock.example.com"])]);
+      assert.strictEqual(typeof listeners.page, "function");
+      const { page, gone } = watched();
+      page.handler(own);
+      page.handler({ url: () => "https://otodock.example.com/in-a-frame" });
+      const other = { url: () => "https://example.com/" };
+      page.mainFrame = () => other;
+      page.handler(other);
+      page.handler({ url: () => "about:blank" });
+      assert.deepStrictEqual(gone, ["about:blank"]);
+    } finally {
+      OWN_ADDRESS.refused = false;
+    }
+  } finally {
+    if (saved === undefined) delete process.env.OTODOCK_OWN_ORIGINS; else process.env.OTODOCK_OWN_ORIGINS = saved;
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+
+// --- the environment upstream starts with ------------------------------------------
+// OtoDock's own addresses join the refused list, the admin's own entries
+// stay, and the guard script that empties a document of them is upstream's
+// init script, with the admin's own script after it. No own address: the
+// environment is the process's.
+{
+  const { innerEnv, guardScript } = require("../own_origins.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "own-origins-"));
+  const admin = path.join(tmp, "admin.js");
+  fs.writeFileSync(admin, "window.adminScript = 1;\n");
+  const env = innerEnv({ OTODOCK_OWN_ORIGINS: "https://otodock.example.com;http://192.0.2.10:8400",
+                         PLAYWRIGHT_MCP_BLOCKED_ORIGINS: "https://internal.example.com",
+                         PLAYWRIGHT_MCP_INIT_SCRIPT: admin, OTHER: "kept" });
+  assert.strictEqual(env.PLAYWRIGHT_MCP_BLOCKED_ORIGINS,
+                     "https://internal.example.com;https://otodock.example.com;http://192.0.2.10:8400");
+  assert.strictEqual(env.OTHER, "kept");
+  const guard = fs.readFileSync(env.PLAYWRIGHT_MCP_INIT_SCRIPT, "utf8");
+  assert.ok(guard.startsWith(guardScript(["https://otodock.example.com", "http://192.0.2.10:8400"])));
+  assert.ok(guard.endsWith("window.adminScript = 1;\n"));
+  const none = innerEnv({ PLAYWRIGHT_MCP_BLOCKED_ORIGINS: "https://internal.example.com" });
+  assert.deepStrictEqual(none, { PLAYWRIGHT_MCP_BLOCKED_ORIGINS: "https://internal.example.com" });
+  // The everyday tools refuse the address whatever the studio's switch says:
+  // the same environment either way, and their code never names it.
+  const { OWN_ADDRESS } = require("../studio.js");
+  for (const refusedByStudio of [false, true]) {
+    OWN_ADDRESS.refused = refusedByStudio;
+    try {
+      const again = innerEnv({ OTODOCK_OWN_ORIGINS: "https://otodock.example.com;http://192.0.2.10:8400",
+                               PLAYWRIGHT_MCP_BLOCKED_ORIGINS: "https://internal.example.com",
+                               PLAYWRIGHT_MCP_INIT_SCRIPT: admin, OTHER: "kept" });
+      assert.deepStrictEqual(again, env, refusedByStudio);
+    } finally {
+      OWN_ADDRESS.refused = false;
+    }
+  }
+  for (const file of ["../own_origins.js", "../index.js"]) {
+    assert.ok(!/OWN_ADDRESS/.test(fs.readFileSync(path.join(__dirname, file), "utf8")), file);
+  }
+  // The guard empties a document of an own address and leaves any other.
+  for (const [origin, emptied] of [["https://otodock.example.com", true], ["https://example.com", false]]) {
+    let stopped = false, replaced = null;
+    const window = { stop: () => { stopped = true; } };
+    const location = { origin, replace: (u) => { replaced = u; } };
+    new Function("window", "location", guardScript(["https://otodock.example.com"]))(window, location);
+    assert.strictEqual(stopped, emptied, origin);
+    assert.strictEqual(replaced, emptied ? "about:blank" : null, origin);
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+  // The guard's folder goes when the process that wrote it ends.
+  const written = require("child_process").execFileSync(process.execPath, ["-e",
+    `const { innerEnv } = require(${JSON.stringify(require.resolve("../own_origins.js"))});
+     process.stdout.write(innerEnv({ OTODOCK_OWN_ORIGINS: "https://otodock.example.com" }).PLAYWRIGHT_MCP_INIT_SCRIPT);`],
+    { encoding: "utf8" });
+  assert.ok(written.endsWith("guard.js"), written);
+  assert.ok(!fs.existsSync(path.dirname(written)), written);
 }
 
 // --- non-Linux gating ---------------------------------------------------------------

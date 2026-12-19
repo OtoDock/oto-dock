@@ -144,8 +144,8 @@ async def test_lost_editor_moves_the_persons_agent_scope_rows_to_the_actor(world
     assert note["scope"] == "user" and note["target"] == w.admin
     assert note["source"] == transfer.NOTIFICATION_SOURCE
     assert note["title"] == "Automations transferred to you"
-    assert "Pat (moved below the editor tier)" in note["body"]
-    assert f"{A}: 2 task(s): Task sched-{A}, Task trig-{A}; 1 chat continuation(s) ended; " \
+    assert "Pat left automations" in note["body"] and "The reason: moved below the editor tier." in note["body"]
+    assert f"{A}: 2 task(s): Task sched-{A}, Task trig-{A}; 1 wake-up(s) in chats ended; " \
            f"1 trigger(s): Trigger hook-{A}; 1 scheduled notification(s); " \
            "1 trigger notification(s) now addressed to you" in note["body"]
     assert "without knowledge writes" in note["body"] and B not in note["body"]
@@ -219,7 +219,7 @@ async def test_a_deletion_moves_every_agent_and_falls_back_to_the_owner(world):
         assert _rows("dynamic_tasks", "task_type='continuation' AND agent=%s", agent) == []
         assert _rows("triggers", "slug=%s", f"admins-{agent}")[0]["notify_target"] == w.owner
     [note] = w.fired
-    assert note["target"] == w.owner and "(account deleted)" in note["body"]
+    assert note["target"] == w.owner and "The reason: account deleted." in note["body"]
     assert A in note["body"] and B in note["body"]
 
 
@@ -299,7 +299,7 @@ async def test_the_boot_reconcile_moves_orphaned_rows_to_the_owner_and_skips_unk
     [note] = w.fired
     assert note["target"] == w.owner and "pat-a" in note["body"] and "rae-b" in note["body"]
     assert "gone-a" in note["body"] and "00u1abcdEFGHijkl2345" in note["body"]
-    assert "api-key" not in note["body"] and "(tr-b" not in note["body"]
+    assert "api-key" not in note["body"] and "does not know: tr-b" not in note["body"]
     assert "They minted" not in note["body"]
     # A second boot finds nothing to do.
     assert await transfer.reconcile_at_boot() == {}
@@ -404,7 +404,8 @@ async def test_a_deletion_archives_the_folders_outside_the_agent_trees(world):
     (root / A / "users" / "someone-else").mkdir()
     assert db.delete_user(w.pat)
     await transfer.on_offboard(_event(w, offboarding.DELETED))
-    for task in list(transfer._background):
+    from core import background
+    for task in background.running("offboarding-later") + background.running("offboarding"):
         await task
     archive = root / transfer.ARCHIVE_DIRNAME
     assert stat.S_IMODE(archive.stat().st_mode) == 0o700
@@ -590,19 +591,19 @@ def test_an_adopting_prompt_edit_clears_the_transfer(world, as_user):
 
 
 @pytest.mark.asyncio
-async def test_register_subscribes_after_the_closer_and_the_lifespan_calls_it(world, monkeypatch):
+async def test_register_subscribes_after_the_closer_and_the_lifespan_calls_it(world):
     import ast
 
+    from core import background
     from tests._paths import PROXY_DIR
-    monkeypatch.setattr(transfer, "BOOT_RECONCILE_AFTER_S", 3600)
     transfer.register()
     try:
         priority, fn = offboarding._subscribers[transfer.SUBSCRIBER]
         assert priority == 20 and fn is transfer.on_offboard
     finally:
         offboarding.unsubscribe(transfer.SUBSCRIBER)
-        for task in list(transfer._background):
-            task.cancel()
+    # Its pass after the boot is the boot's job: the register starts nothing.
+    assert background.running("offboarding") == []
     tree = ast.parse((PROXY_DIR / "startup.py").read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Attribute) and n.func.attr == "register"
@@ -659,6 +660,40 @@ async def test_an_unknown_creator_alone_is_named_once_and_moves_nothing(world):
     assert await transfer.reconcile_at_boot() == {}
     await _settle()
     assert len(w.fired) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_boot_removes_a_deleted_persons_own_rows_and_moves_their_agents_rows(
+        world, monkeypatch):
+    """A request that authorised before a deletion committed the person's
+    rows after it: their own task, a trigger with no task and a notification
+    aimed at them go at the boot, with the task's clock job. Their agent-scope
+    task moves to the owner and keeps its job, and a live person's own rows
+    stay."""
+    from services.scheduler import runner
+    dropped: list[str] = []
+    monkeypatch.setattr(runner, "_drop_job", dropped.append)
+    w = world
+    rae = db.create_local_user("rae@t.com", "Rae R", "Rae", "member", "x")
+    db.set_user_agents(rae, [A], w.admin, agent_roles={A: "editor"})
+    assert db.delete_user(rae)
+    _task("rae-own", A, rae, scope="user")
+    _trigger("rae-hook", B, rae, scope="user")
+    _notification(A, w.admin, scope="user", target=rae)
+    _task("rae-agent", A, rae)
+    _task("pat-own", A, w.pat, scope="user")
+    moved = await transfer.reconcile_at_boot()
+    await _settle()
+    assert [t["id"] for t in moved[A]["tasks"]] == ["rae-agent"]
+    left = {t["id"]: t for t in _rows("dynamic_tasks", "TRUE")}
+    assert set(left) == {"rae-agent", "pat-own"} and left["rae-agent"]["created_by"] == w.owner
+    assert _rows("triggers", "created_by=%s", rae) == []
+    assert _rows("notifications", "target=%s", rae) == []
+    assert dropped == ["rae-own"]
+    # A second boot finds nothing to do.
+    dropped.clear()
+    assert await transfer.reconcile_at_boot() == {}
+    assert dropped == []
 
 
 @pytest.mark.asyncio

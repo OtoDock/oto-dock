@@ -22,6 +22,13 @@ from core.config import deployment
 from services.mcp import compose_rewrite as cr, mcp_egress, mcp_session_filter
 from services.mcp.mcp_registry import McpManifest, ServerConfig
 
+
+def _both_names(token: str) -> TestClient:
+    """An admin signed in on both kinds of install: the test turns the hosted
+    flag on mid-way, and a hosted install reads only its own cookie name."""
+    return TestClient(app, cookies={"session": token, "__Host-session": token})
+
+
 BROWSER_COMPOSE = {"services": {"camoufox": {
     "build": {"context": "."}, "environment": ["OTO_MCP_SUPPRESS_SERVER_REQUESTS=1"],
     "cap_add": ["SYS_ADMIN"], "security_opt": ["seccomp:unconfined"],
@@ -148,8 +155,7 @@ def test_the_route_opens_the_exit_and_recreates_a_running_browser(tmp_path, monk
     recreated: list = []
     monkeypatch.setattr(mcps.docker_manager, "start_container",
                         lambda man, force_recreate=False: recreated.append(force_recreate) or True)
-    admin = TestClient(app, cookies={"session": create_session_jwt(
-        "user-admin", "admin@test.com", "Admin User", "admin")})
+    admin = _both_names(create_session_jwt("user-admin", "admin@test.com", "Admin User", "admin"))
     r = admin.put("/v1/admin/mcps/camoufox/network-access", json={"enabled": True})
     assert r.status_code == 200 and r.json()["restarted"] is True
     assert recreated == [True]
@@ -217,7 +223,7 @@ def test_a_second_change_of_the_browser_meets_the_409_while_the_first_runs(tmp_p
     switch reads the other."""
     from fastapi import HTTPException
 
-    from api.mcp import mcps
+    from api.mcp import mcp_controls, mcps
     from core.credentials import catalog_install_registry
     m = _browser(tmp_path)
     monkeypatch.setattr(catalog_install_registry, "_name_locks", {})
@@ -230,7 +236,7 @@ def test_a_second_change_of_the_browser_meets_the_409_while_the_first_runs(tmp_p
         async def slow(man):
             await gate.wait()
             return True
-        monkeypatch.setattr(mcps, "_recreate_if_running", slow)
+        monkeypatch.setattr(mcp_controls, "_recreate_if_running", slow)
         first = asyncio.create_task(mcps._apply_network_access(m, True))
         await asyncio.sleep(0.05)
         with pytest.raises(HTTPException) as refused:
@@ -246,7 +252,7 @@ def test_the_config_route_writes_the_approval_through_the_switch(tmp_path, monke
     """``PUT …/config`` with ``_network_access`` takes the switch's path: the
     exit set follows, the browser is recreated, the hosted refusal holds,
     and the other keys are stored as before."""
-    from api.mcp import mcps
+    from api.mcp import mcp_controls, mcps
     m = _browser(tmp_path)
     prom = McpManifest.__new__(McpManifest)
     prom.name, prom.network_targets, prom.network_exit = "plain", [], False
@@ -261,9 +267,8 @@ def test_the_config_route_writes_the_approval_through_the_switch(tmp_path, monke
     async def recreate(man):
         recreated.append(man.name)
         return True
-    monkeypatch.setattr(mcps, "_recreate_if_running", recreate)
-    admin = TestClient(app, cookies={"session": create_session_jwt(
-        "user-admin", "admin@test.com", "Admin User", "admin")})
+    monkeypatch.setattr(mcp_controls, "_recreate_if_running", recreate)
+    admin = _both_names(create_session_jwt("user-admin", "admin@test.com", "Admin User", "admin"))
     url = "/v1/admin/mcps/camoufox/config"
     r = admin.put(url, json={"values": {"_network_access": "true", "OTHER": "x"}})
     assert r.status_code == 200

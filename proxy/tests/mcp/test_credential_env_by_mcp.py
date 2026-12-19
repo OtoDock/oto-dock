@@ -15,6 +15,7 @@ if _proxy_root not in sys.path:
     sys.path.insert(0, _proxy_root)
 
 from services.oauth import credential_resolver
+from tests._git_env import git_keys, with_session_git
 
 
 class _FakeManifest:
@@ -41,13 +42,13 @@ def test_env_by_mcp_attributes_each_mcps_creds(monkeypatch):
     result = credential_resolver.resolve_credentials("agent", None)
 
     assert result.env_by_mcp == per_mcp                              # per-MCP attribution
-    assert result.env_vars == {"ALPHA_KEY": "a", "BETA_KEY": "b"}    # flat union unchanged
+    assert result.env_vars == with_session_git({"ALPHA_KEY": "a", "BETA_KEY": "b"})
     # every brokerable secret is attributed to exactly one MCP
     union = {k: v for d in result.env_by_mcp.values() for k, v in d.items()}
-    assert union == result.env_vars
+    assert union == {k: v for k, v in result.env_vars.items() if not k.startswith("GIT_CONFIG_")}
     # secret classification: infra creds are PURE secrets; no bash env_injection.
     assert result.secret_keys == {"ALPHA_KEY", "BETA_KEY"}
-    assert result.bash_env_keys == set()
+    assert result.bash_env_keys == git_keys({})               # every session's git settings
 
 
 def test_env_by_mcp_skips_credless_and_excluded(monkeypatch):
@@ -88,11 +89,13 @@ def test_oauth_git_entries_are_bash_not_secret(monkeypatch):
     )
     monkeypatch.setattr(
         credential_resolver, "_resolve_oauth_mcp",
-        lambda *a, **k: {"GIT_CONFIG_COUNT": "2"},
+        lambda *a, **k: dict(git),
     )
+    git = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper",
+           "GIT_CONFIG_VALUE_0": "otodock"}
 
     result = credential_resolver.resolve_credentials("agent", "user-1")
 
-    assert result.env_by_mcp == {"gh": {"GIT_CONFIG_COUNT": "2"}}
-    assert result.bash_env_keys == {"GIT_CONFIG_COUNT"}   # the git entries
+    assert result.env_by_mcp == {"gh": git}
+    assert result.bash_env_keys == git_keys(git)          # the git entries
     assert result.secret_keys == set()                    # OAuth contributes NO pure secrets

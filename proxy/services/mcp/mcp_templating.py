@@ -45,6 +45,18 @@ def _dashboard_host() -> str:
     return f"{host}:{port}" if host and port else host
 
 
+def own_origins() -> list[str]:
+    """The addresses this install knows as its own, each as a browser writes
+    an origin (``core.origins.origin_of``): the dashboard's public URL. None
+    without one, and none for a loopback address, the default of an install
+    that never set its address: it names whichever computer the browser runs
+    on, never this install from a paired computer."""
+    from core import origins
+    url = config.DASHBOARD_PUBLIC_URL or ""
+    origin = origins.origin_of(url)
+    return [origin] if origin and not origins.is_loopback(url) else []
+
+
 def _resolve_template(
     value: str,
     manifest: McpManifest,
@@ -92,10 +104,9 @@ def _resolve_template(
 
     Security: NO MCP ever receives the master ``PROXY_API_KEY``. Stdio MCPs get
     a session-scoped JWT auto-injected as ``PROXY_API_KEY`` by ``env_builder``;
-    Docker/HTTP MCPs that call back to the proxy declare ``server.proxy_callbacks``
-    and receive a per-session JWT as the ``Authorization`` bearer on their
-    session config (see ``build_session_mcp_config`` +
-    ``auth/session_token.SESSION_JWT_PLACEHOLDER``). Neither ``${proxy_api_key}``
+    a Docker tool the platform runs that calls the proxy back declares
+    ``server.proxy_callbacks``, and its door adds a callback token to each
+    call it forwards (``services/containers/door.py``). Neither ``${proxy_api_key}``
     nor ``${platform.api_key}`` is a valid template variable — both are rejected
     so a manifest can never pull the master key into a config file or container.
     """
@@ -122,7 +133,7 @@ def _resolve_template(
         # proxy_url_for_docker = how a Docker MCP calls BACK to the proxy:
         # ``host.docker.internal`` on bare-metal (host-gateway) vs the proxy's
         # service-DNS name in Docker-Compose (sibling container).
-        "${platform.proxy_url_for_docker}": f"http://{deployment.proxy_callback_host()}:{config.PORT}",
+        "${platform.proxy_url_for_docker}": deployment.proxy_url_for_docker(),
         "${platform.wopi_base_url}":      config.WOPI_BASE_URL,
         # No platform compose reads it since 1.9.0 (the relay's Host header
         # gives Collabora its address); kept for a catalog manifest that
@@ -151,8 +162,8 @@ def _resolve_template(
     # Security: the master key is never templatable. Both ${proxy_api_key} and
     # the retired ${platform.api_key} are rejected (no replacement → left literal
     # so the misuse is loud, not silently authenticated). Stdio MCPs get a
-    # session JWT auto-injected as PROXY_API_KEY; Docker MCPs use
-    # server.proxy_callbacks (per-session JWT header).
+    # session JWT auto-injected as PROXY_API_KEY; a Docker tool that calls
+    # back declares server.proxy_callbacks (its door adds a callback token).
     if "${proxy_api_key}" in value or "${platform.api_key}" in value:
         logger.warning(
             "MCP '%s' references the master key via a template "

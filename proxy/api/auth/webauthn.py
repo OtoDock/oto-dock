@@ -46,12 +46,16 @@ from auth.lan_check import auth_bucket_key, check_local_auth_allowed
 from auth.providers import UserContext, get_current_user, mask_email, require_auth
 from auth.rate_limiter import hit as rate_limit_hit
 from auth.totp import (
+    PASSWORD_CHANGED_DURING_SIGN_IN,
+    STEP_EXPIRED,
     StepTokenBusy,
     release_2fa_session_token,
     reserve_2fa_session_token,
     spend_2fa_session_token,
+    start_again,
     validate_2fa_session_token,
 )
+from core.origins import origin_of
 from storage import database as task_store
 from storage.identity import webauthn_store
 
@@ -130,18 +134,14 @@ def _rp_id() -> str:
 
 
 def _expected_origin() -> str:
-    p = urlparse(config.DASHBOARD_PUBLIC_URL.strip())
-    origin = f"{p.scheme}://{p.hostname}"
-    if p.port:
-        origin += f":{p.port}"
-    return origin
+    return origin_of(config.DASHBOARD_PUBLIC_URL)
 
 
 def _require_enabled() -> None:
     if not passkeys_enabled():
         raise HTTPException(
             status_code=400,
-            detail="Passkeys require an HTTPS public dashboard URL (DASHBOARD_PUBLIC_URL)",
+            detail="Passkeys need the dashboard's public address to start with https. Set DASHBOARD_PUBLIC_URL.",
         )
 
 
@@ -240,7 +240,7 @@ class PasskeyConfirmVerifyRequest(BaseModel):
 @router.post("/auth/passkey/confirm/options")
 async def passkey_confirm_options(request: Request,
                                   user: UserContext | None = Depends(get_current_user)):
-    """Start a confirm ceremony for the signed-in user (SHARING.md): the
+    """Start a confirm ceremony for the signed-in user: the
     passkey stands in for the password on accounts that have none. The
     challenge is bound to the caller, so only their own passkeys answer."""
     from auth.providers import require_human
@@ -278,7 +278,7 @@ async def passkey_confirm_verify(req: PasskeyConfirmVerifyRequest, request: Requ
     _require_enabled()
     popped = _pop_challenge(req.state)
     if not popped or popped[1] != u.sub:
-        raise HTTPException(401, "Confirmation challenge expired — try again")
+        raise HTTPException(401, "The confirmation expired. Please try again.")
     credential_id = req.credential.get("id") or ""
     cred = await asyncio.to_thread(webauthn_store.get_credential, credential_id)
     if not cred or cred["user_sub"] != u.sub:
@@ -364,7 +364,7 @@ async def passkey_register_verify(
 
     popped = _pop_challenge(req.state)
     if not popped or popped[1] != u.sub:
-        raise HTTPException(400, "Registration challenge expired — try again")
+        raise HTTPException(400, "The passkey setup expired. Please try again.")
 
     try:
         verification = verify_registration_response(
@@ -466,7 +466,7 @@ async def passkey_login_options(request: Request,
     if req and req.totp_session_token:
         step_sub = validate_2fa_session_token(req.totp_session_token) or ""
         if not step_sub:
-            raise HTTPException(401, "2FA session expired. Please log in again.")
+            return start_again(STEP_EXPIRED)
     mode = await asyncio.to_thread(passkey_login_mode)
     if mode == "second_factor" and not step_sub:
         raise HTTPException(400, "Passkey sign-in requires your password first")
@@ -514,7 +514,7 @@ async def passkey_login_verify(req: PasskeyLoginVerifyRequest, request: Request)
         except StepTokenBusy as exc:
             raise HTTPException(409, "This sign-in is already being completed") from exc
         if step is None:
-            raise HTTPException(401, "2FA session expired. Please log in again.")
+            return start_again(STEP_EXPIRED)
     step_sub = step.sub if step is not None else ""
     spent = False
     try:
@@ -524,7 +524,7 @@ async def passkey_login_verify(req: PasskeyLoginVerifyRequest, request: Request)
 
         popped = _pop_challenge(req.state)
         if not popped:
-            raise HTTPException(401, "Sign-in challenge expired — try again")
+            raise HTTPException(401, "The sign-in expired. Please try again.")
 
         credential_id = req.credential.get("id") or ""
         cred = await asyncio.to_thread(webauthn_store.get_credential, credential_id)
@@ -540,6 +540,8 @@ async def passkey_login_verify(req: PasskeyLoginVerifyRequest, request: Request)
         user_row = await asyncio.to_thread(task_store.get_user, cred["user_sub"])
         if not user_row:
             raise HTTPException(401, "Unknown passkey")
+        if step is not None and step.password_changed_since(user_row):
+            return start_again(PASSWORD_CHANGED_DURING_SIGN_IN)
 
         try:
             verification = verify_authentication_response(
@@ -615,7 +617,7 @@ async def passkey_native_exchange(req: PasskeyNativeExchangeRequest, request: Re
 
     popped = _pop_native_token(req.token)
     if not popped:
-        raise HTTPException(401, "Sign-in expired — try again")
+        raise HTTPException(401, "The sign-in expired. Please try again.")
     sub, handoff = popped
     ring = _handoff_ring(request)
     if not handoff or not any(hmac.compare_digest(n, handoff) for n in ring):
@@ -623,7 +625,7 @@ async def passkey_native_exchange(req: PasskeyNativeExchangeRequest, request: Re
 
     user_row = await asyncio.to_thread(task_store.get_user, sub)
     if not user_row:
-        raise HTTPException(401, "Sign-in expired — try again")
+        raise HTTPException(401, "The sign-in expired. Please try again.")
     if not check_local_auth_allowed(request, user_row):
         raise HTTPException(403, "This account can only be accessed from the local network")
 

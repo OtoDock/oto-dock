@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from services.billing import pool_caps
+from tests import _engines
 from tests.fixtures.ws_dashboard_harness import TEST_MODEL
 
 
@@ -61,6 +62,12 @@ def conn(monkeypatch):
         async def close_session(self, sid):
             calls["closed"].append(sid)
 
+        def owns_session(self, sid):
+            return sid == "sess-1"
+
+        def record_of(self, sid):
+            return self if sid == "sess-1" else None
+
     class _Conn(mod.ChatSendMixin):
         user_sub = "user-admin"
         user_role = "admin"
@@ -80,8 +87,11 @@ def conn(monkeypatch):
         async def _send_error(self, text):
             sent.append({"type": "error", "message": text})
 
-        async def _deny_task_continue(self, chat_id):
-            return False
+        async def _deny_task_continue(self, cid, chat=None, *, quiet=False):
+            return ""
+
+        from ws.dashboard_chat_support import ChatSupportMixin
+        _not_theirs_to_start = ChatSupportMixin._not_theirs_to_start
 
         async def _handle_warmup(self, msg, background=False):
             calls["warmups"] += 1
@@ -97,6 +107,7 @@ def conn(monkeypatch):
     async def _run_db(fn, *a, **k):
         return fn(*a, **k)
 
+    _engines.hold(monkeypatch, "codex-cli", _Conn.layer)
     monkeypatch.setattr(mod, "run_db", _run_db)
     monkeypatch.setattr(mod.task_store, "get_chat", lambda cid: chat_row)
     monkeypatch.setattr(mod.notification_manager, "set_chat_turn_origin",

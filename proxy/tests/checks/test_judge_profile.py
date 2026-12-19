@@ -1,4 +1,4 @@
-"""The judge profile (CHECKS.md): the identity's mount table flipped
+"""The judge profile: the identity's mount table flipped
 read-only (never /config, the CLI state dirs kept), the gate's ``judge`` mode
 on the CLI hook and the direct layer, Codex read-only without plan, the
 task config builder's judge branch, the remote payload, and the judge kind
@@ -62,7 +62,13 @@ def test_a_judge_sees_what_the_session_sees_and_writes_nothing(tree, role, usern
     judge = _rw(_cfg(tree, role, username, config_visible=False, mount_shared=mount_shared,
                      read_only=True))
     # The same rows, nothing more; every row read-only except the CLI state.
-    assert set(judge) == set(session)
+    # The session's own engine folders also carry the masks that keep it from
+    # leaving a file there another session's engine reads; the judge's
+    # read-only view needs none.
+    def apart_from_state(rows):
+        return {d for d in rows if not any(p in (".claude", ".codex") for p in d.split("/"))}
+    assert set(judge) <= set(session)
+    assert apart_from_state(judge) == apart_from_state(session)
     for dest, rw in judge.items():
         last = dest.rstrip("/").rsplit("/", 1)[-1]
         if last in (".claude", ".codex", ".credentials"):
@@ -156,6 +162,13 @@ async def test_the_judge_mode_reads_and_never_writes(judge_session):
     assert (await _decide(sid, "Bash", {"command": "rm /workspace/a.py"}))["decision"] == "deny"
     assert (await _decide(sid, "Bash", {"command": "echo hi > /workspace/b.txt"}))["decision"] == "deny"
     assert (await _decide(sid, "Bash", {"command": "npm run build"}))["decision"] == "deny"
+    # A reading git command shows what the repository holds: without its
+    # flags the judge is told which.
+    from auth.git_reads import FLAGS_SENTENCE
+    out = await _decide(sid, "Bash", {"command": "git diff HEAD~1"})
+    assert out["decision"] == "deny" and out["reason"] == FLAGS_SENTENCE, out
+    out = await _decide(sid, "Bash", {"command": "git diff --no-textconv --no-ext-diff HEAD~1"})
+    assert out["decision"] == "allow", out
     # An MCP tool the check listed (the session has no other) runs.
     assert (await _decide(sid, "mcp__demo__do_thing"))["decision"] == "allow"
 
@@ -471,8 +484,8 @@ def _fake_scheduler(monkeypatch, answers: list[str]):
         text = answers.pop(0) if answers else ""
         if text:
             task_store.add_chat_message(chat_id, "assistant", text)
-        task_store.update_run(run_id, status="completed", cost_usd=1.25,
-                              completed_at="2026-09-17T10:00:05+00:00")
+        task_store.end_run(run_id, "completed", cost_usd=1.25,
+                           completed_at="2026-09-17T10:00:05+00:00")
         task._run_id = run_id
         return run_id
     monkeypatch.setattr(scheduler, "trigger_task_now", fake_trigger)
@@ -505,6 +518,21 @@ def test_the_judge_kind_runs_a_read_only_task_of_the_same_identity(judged, monke
     from storage import database as task_store
     run = task_store.get_run(seen[0]._run_id)
     assert run["task_type"] == "check" and run["trigger_source"] == "check:coding"
+
+
+def test_a_judges_run_names_the_chat_it_judged(judged, monkeypatch):
+    """The judge's run is a step of the judged chat's job: its row names that
+    chat, and the run listing gives the chat's title beside it."""
+    from api.tasks.task_views import _label_run_targets
+    from services.checks.kinds import judge_kind
+    from storage import database as task_store
+    seen = _fake_scheduler(monkeypatch, ["```json\n{\"pass\": true, \"summary\": \"fine\"}\n```"])
+    v = asyncio.run(judge_kind.run(_check(), judged, _changed(judged), round_no=1))
+    assert v.status == "pass"
+    run = task_store.get_run(seen[0]._run_id)
+    assert run["judged_chat_id"] == "chat-judged"
+    (labelled,) = _label_run_targets([run])
+    assert labelled["judged_chat_title"] == "Fix the parser"
 
 
 def test_the_inputs_are_what_the_judged_session_may_read(judged, tmp_path):
@@ -582,7 +610,7 @@ def _closes(monkeypatch) -> list:
     from core.session import chat_rebuild
     closes: list = []
 
-    async def close(chat, *, reason, require_idle, lock, fallback_layer=None):
+    async def close(chat, *, reason, require_idle, lock):
         closes.append((chat.get("id"), chat.get("session_id"), reason, require_idle, lock))
         return True
     monkeypatch.setattr(chat_rebuild, "close_chat_session", close)
@@ -669,6 +697,21 @@ def test_a_judge_run_that_did_not_complete_is_closed_by_its_run(judged, monkeypa
     monkeypatch.setattr(judge_kind, "_one_run", one_run)
     v = _judge(_check(), judged)
     assert v.status == "error" and closes == []
+
+
+def test_a_judge_run_a_person_stopped_is_an_error_that_names_its_end(judged, monkeypatch):
+    # A Stop of the judge's own run: the run ends cancelled, the judged
+    # session's person sent nothing new, and what the judge wrote before the
+    # Stop is no verdict, even when it reads as one.
+    from services.checks.kinds import judge_kind
+
+    async def one_run(task, *, timeout, cancelled, trigger_source):
+        return {"id": "run-x", "status": "cancelled", "chat_id": "task-run-x", "session_id": "sess-x",
+                "error_message": "Interrupted by user"}
+    monkeypatch.setattr(judge_kind, "_one_run", one_run)
+    monkeypatch.setattr(judge_kind, "_last_assistant", lambda chat_id: _PASS)
+    v = _judge(_check(), judged)
+    assert (v.status, v.reason) == ("error", "the judge run ended cancelled: Interrupted by user")
 
 
 def test_a_slow_close_never_holds_the_verdict(judged, monkeypatch):
@@ -766,8 +809,8 @@ def test_a_cut_evaluation_stops_the_judge_run(judged, monkeypatch):
 
 @pytest.mark.parametrize("command,reads", [
     ("git status", True),
-    ("git -C /workspace/repo log --oneline -5", True),
-    ("git --no-pager diff HEAD~1", True),
+    ("git -C /workspace/repo log --no-textconv --oneline -5", True),
+    ("git --no-pager diff --no-textconv --no-ext-diff HEAD~1", True),
     ("git branch -a", True),
     ("git remote -v", True),
     ("git stash list", True),
@@ -808,17 +851,84 @@ def test_a_cut_evaluation_stops_the_judge_run(judged, monkeypatch):
     ("git diff --no-ind a b", False),
     ("git log --outp=x", False),
     # A bare -- ends the options; what follows is still read (the safe side).
-    ("git log -- a.py", True),
-    ("git diff HEAD -- a.py", True),
+    ("git log --no-textconv -- a.py", True),
+    ("git diff --no-textconv --no-ext-diff HEAD -- a.py", True),
     ("git log -- --output=x", False),
-    ("git log --no-ext-diff -p", True),
     ("git log --no-textconv -p", True),
-    ("git log -5", True),
-    ("git diff --exit-code", True),
+    ("git diff --no-textconv --no-ext-diff --exit-code", True),
+    # What the repository holds, never what a program it names prints: the
+    # four turn without their flags (the flags sentence), whatever their
+    # other options, and a flag after -- is a path.
+    ("git -C /workspace/repo log --oneline -5", False),
+    ("git --no-pager diff HEAD~1", False),
+    ("git log -- a.py", False),
+    ("git diff HEAD -- a.py", False),
+    ("git log --no-ext-diff -p", False),
+    ("git log -5", False),
+    ("git diff --exit-code", False),
+    ("git log --oneline -S x", False),
+    ("git diff --no-textconv HEAD~1", False),
+    ("git log -- --no-textconv", False),
+    ("git log --no-textconv --oneline", True),
+    ("git show --no-textconv --stat HEAD", True),
+    ("git show --no-textconv HEAD:path", True),
+    ("git diff --no-textconv --no-ext-diff HEAD~1", True),
+    ("git blame --no-textconv f", True),
+    ("git grep x", True),
+    ("git ls-files", True),
+    # A signature check runs the repository's signing program.
+    ("git log --no-textconv --show-signature", False),
+    ("git log --no-textconv --format=%G?", False),
+    ("git log --no-textconv --pretty=format:%GS", False),
+    ("git show --no-textconv --show-signature HEAD", False),
+    # A format the repository's settings may name, and a submodule's own diff.
+    ("git log --no-textconv --format=sigfmt", False),
+    ("git log --no-textconv --pretty=me", False),
+    ("git show --no-textconv --form=x HEAD", False),
+    ("git log --no-textconv --format=oneline", True),
+    ("git log --no-textconv --pretty=Fuller", True),
+    ("git log --no-textconv --format=%h %s", True),
+    ("git log --no-textconv --format=tformat:%h", True),
+    ("git diff --no-textconv --no-ext-diff --submodule=diff", False),
+    ("git diff --no-textconv --no-ext-diff --submod=diff", False),
+    ("git log -p --no-textconv --submodule=diff", False),
+    ("git diff --no-textconv --no-ext-diff --submodule=short", True),
+    ("git diff --no-textconv --no-ext-diff --submodule=log", True),
+    # An empty format prints a commit's other parts with no header.
+    ("git show --no-textconv --format= --name-only HEAD", True),
+    ("git log --no-textconv --pretty= --stat", True),
 ])
 def test_a_judge_reads_git_only_in_its_reading_forms(command, reads):
-    from auth.git_reads import read_only_git
-    assert read_only_git(command) is reads
+    from auth.git_reads import git_read_refusal
+    assert (git_read_refusal(command) == "") is reads
+
+
+@pytest.mark.parametrize("command", [
+    "git diff HEAD~1", "git diff --no-textconv HEAD~1", "git diff --no-ext-diff HEAD~1",
+    "git log -p", "git log --oneline", "git show HEAD", "git show HEAD:a.py", "git blame f",
+])
+def test_a_reading_git_without_its_flags_is_told_which(command):
+    from auth.git_reads import FLAGS_SENTENCE, git_read_refusal
+    assert git_read_refusal(command) == FLAGS_SENTENCE
+
+
+@pytest.mark.parametrize("command", [
+    "git log --no-textconv --format=sigfmt", "git log --no-textconv --pretty=me",
+    "git diff --no-textconv --no-ext-diff --submodule=diff", "git log -p --no-textconv --submodule=diff",
+])
+def test_a_format_or_a_submodule_diff_the_judge_refuses_is_told_what_runs(command):
+    from auth.git_reads import FORMAT_SENTENCE, git_read_refusal
+    assert git_read_refusal(command) == FORMAT_SENTENCE
+
+
+def test_the_judges_prompt_names_the_flags():
+    from types import SimpleNamespace
+
+    from auth.git_reads import FLAGS_SENTENCE
+    from services.checks.kinds import judge_kind
+    check = SimpleNamespace(name="review", doc={"judge": {"rubric": "Read the diff."}})
+    prompt = judge_kind.build_prompt(check, None, {"round": 1}, [])
+    assert FLAGS_SENTENCE in prompt
 
 
 def test_an_input_is_read_as_it_was_authorized(judged, tmp_path, monkeypatch):
@@ -847,3 +957,22 @@ def test_an_input_is_read_as_it_was_authorized(judged, tmp_path, monkeypatch):
     editor = SecurityContext(role="editor", username="alice", agent=AGENT, is_admin_agent=False)
     got = dict(judge_kind._read_inputs(AGENT, editor, ["users/alice/workspace/notes.md"]))
     assert "CONFIG-SECRET" not in got["users/alice/workspace/notes.md"]
+
+
+def test_a_judge_of_work_a_session_built_below_its_persons_role_set_up_runs_at_that_role(
+        judged, monkeypatch):
+    """The judge's run and its one re-prompt keep the role the judged session
+    was built at on purpose, and the build runs them at it."""
+    import dataclasses
+
+    from core.config.task_config_builder import resolve_task_identity
+    from services.checks.kinds import judge_kind
+    capped = dataclasses.replace(judged, security=dataclasses.replace(judged.security, role_cap="editor"))
+    seen = _fake_scheduler(monkeypatch, ["no json here", _PASS])
+    v = asyncio.run(judge_kind.run(_check(), capped, _changed(capped), round_no=1))
+    assert v.status == "pass" and [t.role_cap for t in seen] == ["editor", "editor"]
+    assert resolve_task_identity(AGENT, seen[0].scope, seen[0].created_by,
+                                 cap=seen[0].role_cap).role == "editor"
+    honest = _fake_scheduler(monkeypatch, [_PASS])
+    asyncio.run(judge_kind.run(_check(), judged, _changed(judged), round_no=1))
+    assert honest[0].role_cap == ""

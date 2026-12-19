@@ -1,9 +1,9 @@
 import { useState, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useTasks, useRunTaskNow, useDeleteTask, usePauseTask, useResumeTask } from '../api/tasks'
+import { useTasks, useRunTaskNow, useDeleteTask, usePauseTask, useResumeTask, type Task } from '../api/tasks'
 import { useAgents } from '../api/agents'
 import { useAdminUsers } from '../api/runs'
-import { formatNextRun, describeSchedule, browserTimeZone, rawCron } from '../lib/format'
+import { formatNextRun, describeSchedule, browserTimeZone, rawCron, taskOwnerLabel } from '../lib/format'
 import { TaskModelChip } from '../components/common/TaskModelChip'
 import TransferredFrom from '../components/TransferredFrom'
 import { errorText } from '../lib/http/apiJson'
@@ -32,6 +32,9 @@ export default function Schedules() {
   const navigate = useNavigate()
   const [feedback, setFeedback] = useState<string | null>(null)
   const agentNames = useMemo(() => (agents ?? []).map(a => a.name).sort(), [agents])
+  // Whose each task is: the person's name from the users this page lists.
+  const userNames = useMemo(() => new Map((users ?? []).map(u => [u.sub, u.name || u.email])), [users])
+  const whose = (t: Task) => taskOwnerLabel(t.scope, t.created_by ? userNames.get(t.created_by) : null)
   const filteredTasks = useMemo(() => {
     if (!tasks || !userFilter) return tasks ?? []
     return tasks.filter(t => t.created_by === userFilter)
@@ -118,39 +121,42 @@ export default function Schedules() {
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-xs text-secondary uppercase tracking-wide border-b border-subtle">
-                <th className="px-4 py-3">Name</th>
-                <th className="px-4 py-3">Agent</th>
-                <th className="px-4 py-3">Schedule</th>
-                <th className="px-4 py-3">Next Run</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Actions</th>
+                <th className="px-3 py-3">Name</th>
+                <th className="px-3 py-3">Agent</th>
+                <th className="px-3 py-3">Schedule</th>
+                <th className="px-3 py-3">Next Run</th>
+                <th className="px-3 py-3">Scope</th>
+                <th className="px-3 py-3">Status</th>
+                <th className="px-3 py-3">Actions</th>
               </tr>
             </thead>
             <tbody>
               {filteredTasks.map((task) => (
                 <tr key={task.id} className="border-b border-subtle hover:bg-surface-hover">
-                  <td className="px-4 py-3">
+                  <td className="px-3 py-3">
                     <div className="font-medium text-primary">{task.name}</div>
                     <TransferredFrom row={task} className="block" />
-                    <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap xl:flex-nowrap">
                       <span className="text-xs text-tertiary font-mono">{task.id}</span>
                       <TaskModelChip task={task} />
                     </div>
                   </td>
-                  <td className="px-4 py-3 text-secondary">{task.agent}</td>
-                  <td className="px-4 py-3 text-xs text-secondary">
+                  <td className="px-3 py-3 text-secondary">{task.agent}</td>
+                  <td className="px-3 py-3 text-xs text-secondary">
                     <div className={rawCron(task) ? 'font-mono' : undefined}>{describeSchedule(task, browserTz)}</div>
                     {task.schedule && !rawCron(task) && (
                       <div className="font-mono text-tertiary mt-0.5">{task.schedule}</div>
                     )}
                     {task.interval_seconds != null && <div className="font-mono text-tertiary mt-0.5">interval {task.interval_seconds}s</div>}
                   </td>
-                  <td className="px-4 py-3 text-secondary text-xs">{formatNextRun(task.next_run_time)}</td>
-                  <td className="px-4 py-3">
+                  <td className="px-3 py-3 text-secondary text-xs">{formatNextRun(task.next_run_time)}</td>
+                  <td className="px-3 py-3 text-xs text-secondary">{whose(task)}</td>
+                  <td className="px-3 py-3">
                     <TaskStateBadge task={task} />
                   </td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-1.5 flex-wrap">
+                  <td className="px-3 py-3">
+                    {/* The buttons keep one line from a laptop's width up. */}
+                    <div className="flex items-center gap-1.5 flex-wrap lg:flex-nowrap">
                       {task.can_run && (
                         <Button
                           variant="secondary"
@@ -222,6 +228,7 @@ export default function Schedules() {
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
               <span className="min-w-0 break-words"><span className="text-tertiary">Schedule:</span> <span className={rawCron(task) ? 'font-mono' : undefined}>{describeSchedule(task, browserTz)}</span></span>
               <span className="min-w-0 break-words"><span className="text-tertiary">Next:</span> {formatNextRun(task.next_run_time)}</span>
+              <span className="min-w-0 break-words"><span className="text-tertiary">Scope:</span> {whose(task)}</span>
             </div>
             {(task.can_run || task.can_pause || task.can_resume || task.can_delete) && (
               <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-subtle">

@@ -72,10 +72,16 @@ def test_a_token_for_one_agent_is_refused_on_anothers_route(method, path, body):
     """The session token's route list binds every per-agent row to the
     token's own agent first (``auth/external_endpoints.SESSION_ROUTES``);
     the route's own ``session_bound_to`` stands behind it."""
-    from auth.external_endpoints import SESSION_ROUTE_DETAIL
+    from auth.external_endpoints import (
+        PERSON_ROUTES_DETAIL,
+        SESSION_ROUTE_DETAIL,
+        is_person_route,
+    )
     r = client.request(method, path.format(a=B), json=body, headers=_token(A))
     assert r.status_code == 403
-    assert r.json()["detail"] == SESSION_ROUTE_DETAIL
+    # A door is no session's route on any agent: it answers its own sentence.
+    expected = PERSON_ROUTES_DETAIL if is_person_route(method, path.format(a=B)) else SESSION_ROUTE_DETAIL
+    assert r.json()["detail"] == expected
 
 
 @pytest.mark.parametrize("method, path, body", [

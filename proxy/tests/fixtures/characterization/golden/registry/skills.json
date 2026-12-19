@@ -658,10 +658,6 @@
   "meeting": {
    "catalog": [
     [
-     "char-core-guide",
-     "About char-core-guide."
-    ],
-    [
      "char-external-off",
      "About char-external-off."
     ],
@@ -686,20 +682,12 @@
      "About char-no-shared-chat-guide."
     ],
     [
-     "char-no-task-guide",
-     "About char-no-task-guide."
-    ],
-    [
      "char-no-terminal-guide",
      "About char-no-terminal-guide."
     ],
     [
      "char-owner",
      "About char-owner."
-    ],
-    [
-     "char-row-adds",
-     "About char-row-adds."
     ],
     [
      "char-row-clears",
@@ -724,10 +712,6 @@
      "always"
     ],
     [
-     "char-core-guide",
-     "on_demand"
-    ],
-    [
      "char-http-guide",
      "on_demand"
     ],
@@ -741,10 +725,6 @@
     ],
     [
      "char-no-shared-chat-guide",
-     "on_demand"
-    ],
-    [
-     "char-no-task-guide",
      "on_demand"
     ],
     [
@@ -769,10 +749,6 @@
     ],
     [
      "char-row-clears",
-     "on_demand"
-    ],
-    [
-     "char-row-adds",
      "on_demand"
     ],
     [

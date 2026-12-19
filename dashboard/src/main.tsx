@@ -1,16 +1,18 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
-import { queryClient } from './lib/queryClient'
+import { queryClient } from './lib/http/queryClient'
 import { AuthProvider } from './contexts/AuthProvider'
 import { ThemeProvider } from './contexts/ThemeContext'
 import ErrorBoundary from './components/ErrorBoundary'
 import App from './App'
 import { fitViewportToDevice } from './lib/device/viewport'
 import { watchFirstScreen } from './lib/device/boot'
+import { copyMessages } from './lib/chat/cleanCopy'
 import './index.css'
 
 fitViewportToDevice()
+document.addEventListener('copy', copyMessages)
 
 // The boot screen (and the app's system splash) leave at the first commit
 // that is a real screen; a placeholder marks itself with data-boot-wait.

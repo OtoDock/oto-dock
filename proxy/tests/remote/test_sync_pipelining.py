@@ -10,6 +10,7 @@ global path lock inside _apply and failures still log-and-continue.
 import asyncio
 import os
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,10 @@ from tests._paths import PROXY_DIR as _PROXY_DIR
 if str(_PROXY_DIR) not in sys.path:
     sys.path.insert(0, str(_PROXY_DIR))
 
+from core import file_hash
+from core.remote import file_sync
 from core.remote.remote_execution import RemoteExecutionLayer
+from tests._bin import bytes_of
 
 
 def _push_action(rp: str):
@@ -96,9 +100,18 @@ async def _run_sync(tmp_path, monkeypatch, actions, cm, progress_cb=None,
 
     layer = RemoteExecutionLayer(cm)
     await layer._initial_workspace_sync(
-        "machine-1", "test-agent", target_username=None, target_role="admin",
-        progress_cb=progress_cb, **sync_kw,
+        "machine-1", "test-agent", target_username=sync_kw.pop("target_username", None),
+        target_role="admin", progress_cb=progress_cb, **sync_kw,
     )
+
+
+def _machine_lists_newer(cm, *paths):
+    """The machine lists ``paths`` changed later than the platform's copies."""
+    later = time.time_ns() + 600 * 10 ** 9
+    cm.send_command = AsyncMock(return_value={"files": [
+        {"path": p, "hash": "sha256:machine", "size": 9, "mtime": later / 1e9, "mtime_ns": later}
+        for p in paths]})
+    cm.get_clock_offset = lambda machine_id: 0.0
 
 
 @pytest.mark.asyncio
@@ -346,7 +359,7 @@ async def test_a_background_merge_holds_one_worker_and_a_person_gets_the_other(
 def _action(op: str, rp: str, **kw):
     fields = dict(op=op, rel_path=rp, capture_side="", capture_reason="",
                   notify_user="", base_hash="", drop_tombstone=False, clear_base=False,
-                  keep_mtime=None)
+                  keep_mtime=None, capture_told=True, capture_free_only=False, capture_based=None)
     fields.update(kw)
     return SimpleNamespace(**fields)
 
@@ -369,7 +382,8 @@ def _record_delete_bookkeeping(monkeypatch):
     monkeypatch.setattr(file_author_store, "clear",
                         lambda agent, rp: seen["clear_author"].append(rp))
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda agent, rp, data, reason: seen["capture"].append((rp, data)))
+                        lambda agent, rp, data, reason, **kw: seen["capture"].append((rp, bytes_of(data)))
+                        or {"entry_id": "e", "original_name": rp})
 
     async def _fan_out_delete(agent, rp, **kw):
         seen["fan_out"].append(rp)
@@ -391,7 +405,7 @@ async def test_an_initial_sync_pull_is_handed_the_named_path(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_a_platform_delete_removes_a_link_at_the_name_never_its_target(tmp_path, monkeypatch):
+async def test_a_platform_delete_takes_a_regular_file_alone(tmp_path, monkeypatch):
     ws = tmp_path / "test-agent" / "workspace"
     ws.mkdir(parents=True)
     (ws / "target.txt").write_bytes(b"kept")
@@ -405,11 +419,10 @@ async def test_a_platform_delete_removes_a_link_at_the_name_never_its_target(tmp
                 capture_side="platform", capture_reason="deleted"),
     ]
     await _run_sync(tmp_path, monkeypatch, actions, cm)
-    assert not os.path.lexists(ws / "doc.txt")  # noqa: ASYNC240  # a test's own temporary files
+    assert (ws / "doc.txt").is_symlink()
     assert (ws / "target.txt").is_file() and not (ws / "target.txt").is_symlink()
     assert not (ws / "plain.txt").exists()
-    assert sorted(seen["tombstone"]) == ["workspace/doc.txt", "workspace/plain.txt"]
-    assert sorted(seen["fan_out"]) == ["workspace/doc.txt", "workspace/plain.txt"]
+    assert seen["tombstone"] == seen["fan_out"] == ["workspace/plain.txt"]
     # The capture reads the platform copy itself: a link's target is not it.
     assert seen["capture"] == [("workspace/plain.txt", b"content-workspace/plain.txt")]
 
@@ -428,10 +441,10 @@ async def test_a_platform_delete_through_a_link_above_removes_nothing(tmp_path, 
     await _run_sync(tmp_path, monkeypatch, actions[1:], cm)
     assert (ws / "real" / "doc.txt").is_file() and (ws / "alias").is_symlink()
     assert (ws / "dir.txt").is_dir()
-    # A refused delete claims nothing: no tombstone, base and author kept,
-    # no fan-out.
-    assert seen == {"tombstone": [], "clear_base": [], "clear_author": [], "fan_out": [],
-                    "capture": []}
+    # A refused delete claims nothing: no tombstone, the author kept, no
+    # fan-out. The machine no longer has the file, so the base goes.
+    assert seen == {"tombstone": [], "clear_base": [a.rel_path for a in actions], "clear_author": [],
+                    "fan_out": [], "capture": []}
 
 
 @pytest.mark.asyncio
@@ -464,11 +477,9 @@ async def test_a_failed_pinned_push_drops_the_cached_manifest_hash(tmp_path, mon
     rewrite that keeps its mtime leaves a stale hash, and a push pinned to
     it fails. The failure drops that path's entry, so the next merge hashes
     the file again and the push heals."""
-    from collections import OrderedDict
-
     from core.remote import file_sync
     from storage.files import sync_state_store
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     monkeypatch.setattr(sync_state_store, "record_one", lambda *a: None)
     manifest = file_sync.compute_manifest
     cm, _ = _make_cm({})
@@ -479,7 +490,7 @@ async def test_a_failed_pinned_push_drops_the_cached_manifest_hash(tmp_path, mon
     actions = [_action("push", "workspace/kept.txt", base_hash="sha256:" + "1" * 64),
                _action("push", "workspace/stale.txt", base_hash="sha256:" + "2" * 64)]
     await _run_sync(tmp_path, monkeypatch, actions, cm, manifest_fn=manifest)
-    cached = {k.rsplit("/", 1)[-1] for k in file_sync._HASH_CACHE}
+    cached = {k.rsplit("/", 1)[-1] for k in file_sync.HASHES.entries}
     assert cached == {"kept.txt"}
 
 
@@ -563,13 +574,15 @@ async def test_the_merge_asks_for_skips_and_hands_them_to_the_plan(tmp_path, mon
     await _run_sync(tmp_path, monkeypatch, [], cm, diff_fn=_diff,
                     holds_fn=lambda *a: {"workspace/x.txt": 2.0})
     assert seen["msg"]["report_skipped"] is True and seen["msg"]["page_size"] > 0
-    assert seen["remote"] == reply["files"]
+    assert seen["remote"] == [{"path": "workspace/locked.pst", "skipped": "unreadable", "dir": False}]
     assert seen["kw"]["restore_holds"] is True
     assert seen["kw"]["holds"] == {"workspace/x.txt": 2.0}
 
 
 @pytest.mark.asyncio
-async def test_a_restore_pull_lands_with_the_machines_time(tmp_path, monkeypatch):
+async def test_a_restore_pull_is_asked_for_the_machines_time(tmp_path, monkeypatch):
+    """The pull gives the file its time before it is at the name: a restore asks it
+    for the machine's, a plain pull for none."""
     from core.remote.file_sync import FileAction
     cm, _ = _make_cm({})
     cm.pull_file_to_path = AsyncMock(return_value=True)
@@ -578,31 +591,29 @@ async def test_a_restore_pull_lands_with_the_machines_time(tmp_path, monkeypatch
     from storage.files import file_tombstones_store
     monkeypatch.setattr(file_tombstones_store, "drop", lambda *a: None)
     await _run_sync(tmp_path, monkeypatch, [restore, plain], cm)
-    agent_dir = tmp_path / "test-agent" / "workspace"
-    assert os.stat(agent_dir / "notes.md").st_mtime == 1000.0
-    assert os.stat(agent_dir / "other.md").st_mtime > 1000.0
+    asked = {call.args[1].value: call.kwargs.get("mtime") for call in cm.pull_file_to_path.await_args_list}
+    assert asked == {"workspace/notes.md": 1000.0, "workspace/other.md": None}
 
 
 @pytest.mark.asyncio
 async def test_a_merge_push_expects_the_manifests_copy_and_a_stale_answer_keeps_the_hash(
     tmp_path, monkeypatch, caplog,
 ):
-    """The frame's expectation is the machine's own stat from the manifest
-    (its float mtime back in ns), "live" for a file it did not list. A push
+    """The frame's expectation is the machine's own copy from the manifest, its
+    hash and its stat as the manifest names it, and nothing known there for a
+    file it did not list. A push
     the machine refused as stale is counted apart, keeps the cached hash and
     marks the platform copy ahead there with the machine's stat as the
     baseline."""
-    from collections import OrderedDict
-
     from core.remote import file_sync, remote_file_flow
     from storage.files import sync_state_store
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     monkeypatch.setattr(sync_state_store, "record_one", lambda *a: None)
     remote_file_flow._platform_ahead.clear()
     cm, _ = _make_cm({})
     cm.send_command = AsyncMock(return_value={"files": [
         {"path": "workspace/busy.txt", "hash": "sha256:" + "9" * 64, "size": 7,
-         "mtime": 1700000000.123456},
+         "mtime": 1700000000.123456, "mtime_ns": 1_700_000_000_123_456_789},
     ]})
     expects: dict[str, object] = {}
 
@@ -618,10 +629,11 @@ async def test_a_merge_push_expects_the_manifests_copy_and_a_stale_answer_keeps_
     try:
         with caplog.at_level("INFO", logger="remote-layer"):
             await _run_sync(tmp_path, monkeypatch, actions, cm, manifest_fn=file_sync.compute_manifest)
-        assert expects["workspace/new.txt"] == "live"
+        assert expects["workspace/new.txt"] == {"hashes": []}
         busy = expects["workspace/busy.txt"]
-        assert busy["size"] == 7 and abs(busy["mtime_ns"] - 1_700_000_000_123_456_000) < 1_000
-        assert {k.rsplit("/", 1)[-1] for k in file_sync._HASH_CACHE} == {"busy.txt", "new.txt"}
+        assert (busy["size"], busy["mtime_ns"]) == (7, 1_700_000_000_123_456_789)
+        assert busy["hashes"] == ["sha256:" + "9" * 64]
+        assert {k.rsplit("/", 1)[-1] for k in file_sync.HASHES.entries} == {"busy.txt", "new.txt"}
         assert "stale=1" in caplog.text and "Push of workspace/busy.txt held" in caplog.text
         mark = remote_file_flow._platform_ahead[("machine-1", "test-agent", "workspace/busy.txt")]
         st = (tmp_path / "test-agent" / "workspace" / "busy.txt").stat()
@@ -654,8 +666,7 @@ def _stale_push_cm():
 async def test_a_capture_before_a_push_the_machine_refuses_is_undone(tmp_path, monkeypatch):
     """The merge copies the losing machine copy to the recover bin before a
     push; the machine then refuses the push as stale, so nothing was
-    replaced: the entry goes and its owner is not told their version was
-    replaced."""
+    replaced: the entry goes, and with it the notice it would have owed."""
     from core.remote import remote_file_flow
     from storage.files import recover_bin_store, sync_state_store
     remote_file_flow._platform_ahead.clear()
@@ -663,40 +674,36 @@ async def test_a_capture_before_a_push_the_machine_refuses_is_undone(tmp_path, m
     captured, deleted = [], []
     monkeypatch.setattr(
         recover_bin_store, "capture",
-        lambda agent, rp, data, reason: captured.append((rp, reason))
+        lambda agent, rp, data, reason, **kw: captured.append((rp, reason, (kw.get("notice") or {}).get("person")))
         or {"entry_id": "e-1", "original_name": "busy.txt"})
     monkeypatch.setattr(recover_bin_store, "delete", deleted.append)
-    notify = AsyncMock()
-    monkeypatch.setattr(RemoteExecutionLayer, "_notify_conflict_losers", notify)
     cm = _stale_push_cm()
+    _machine_lists_newer(cm, "workspace/busy.txt")
     actions = [_action("push", "workspace/busy.txt", base_hash="sha256:" + "1" * 64,
                        capture_side="satellite", capture_reason="conflict", notify_user="bob")]
     try:
         await _run_sync(tmp_path, monkeypatch, actions, cm)
     finally:
         remote_file_flow._platform_ahead.clear()
-    assert captured == [("workspace/busy.txt", "conflict")]
+    assert captured == [("workspace/busy.txt", "conflict", "bob")]
     assert deleted == ["e-1"]
-    notify.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_a_merge_pull_that_settles_a_refused_save_keeps_the_save(tmp_path, monkeypatch):
     """The platform copy is a save the machine refused as stale; this merge
     takes the machine's copy for the path. The save goes to the recover bin
-    as a conflict and its author is told, whatever the merge's own capture
-    rule said for the path; the pull clears the mark."""
+    as a conflict and its author is told, as every loser is; the pull clears
+    the mark."""
     from core.remote import remote_file_flow
     from storage.files import file_author_store, recover_bin_store
     remote_file_flow._platform_ahead.clear()
-    captured = []
+    captured, notices = [], []
     monkeypatch.setattr(
         recover_bin_store, "capture",
-        lambda agent, rp, data, reason: captured.append((rp, data, reason))
-        or {"entry_id": "e-2", "original_name": "notes.md"})
+        lambda agent, rp, data, reason, **kw: captured.append((rp, bytes_of(data), reason))
+        or notices.append(kw.get("notice")) or {"entry_id": "e-2", "original_name": "notes.md"})
     monkeypatch.setattr(file_author_store, "get", lambda agent, rp: "alice")
-    notify = AsyncMock()
-    monkeypatch.setattr(RemoteExecutionLayer, "_notify_conflict_losers", notify)
     cm = _stale_push_cm()
     saved = tmp_path / "test-agent" / "workspace" / "notes.md"
     saved.parent.mkdir(parents=True)
@@ -706,15 +713,17 @@ async def test_a_merge_pull_that_settles_a_refused_save_keeps_the_save(tmp_path,
                                          st.st_size, st.st_mtime_ns,
                                          machine={"exists": True, "size": 9, "mtime_ns": 1},
                                          stale=True)
-    # A same-user divergence: the merge's own rule captures nothing.
+    # A same-user divergence beside it: the merge's own rule keeps its loser too.
     actions = [_action("pull", "workspace/notes.md"), _action("pull", "workspace/plain.md")]
+    _machine_lists_newer(cm, "workspace/notes.md", "workspace/plain.md")
     try:
-        await _run_sync(tmp_path, monkeypatch, actions, cm)
-        assert captured == [("workspace/notes.md", b"the person's save", "conflict")]
+        await _run_sync(tmp_path, monkeypatch, actions, cm, diff_fn=file_sync.diff_manifests,
+                        target_username="alice")
+        assert sorted(captured) == [("workspace/notes.md", b"the person's save", "conflict"),
+                                    ("workspace/plain.md", b"content-workspace/plain.md", "conflict")]
         assert saved.read_bytes() == b"the machine's bytes"
-        notify.assert_awaited_once()
-        assert notify.await_args.args[1] == [("alice", "notes.md")]
-        assert not remote_file_flow.stale_hold("machine-1", "test-agent", "workspace/notes.md",
+        assert [n["person"] for n in notices] == ["alice", "alice"]
+        assert not remote_file_flow.missed_save("machine-1", "test-agent", "workspace/notes.md",
                                                platform_hash="sha256:save", base_hash=None)
     finally:
         remote_file_flow._platform_ahead.clear()
@@ -728,13 +737,12 @@ def _refused_save_rig(tmp_path, monkeypatch):
     from storage.files import file_author_store, recover_bin_store
     remote_file_flow._platform_ahead.clear()
     captured: list = []
+    notices: list = []
     monkeypatch.setattr(
         recover_bin_store, "capture",
-        lambda agent, rp, data, reason: captured.append((rp, data, reason))
-        or {"entry_id": "e-3", "original_name": "notes.md"})
+        lambda agent, rp, data, reason, **kw: captured.append((rp, bytes_of(data), reason))
+        or notices.append(kw.get("notice")) or {"entry_id": "e-3", "original_name": "notes.md"})
     monkeypatch.setattr(file_author_store, "get", lambda agent, rp: "alice")
-    notify = AsyncMock()
-    monkeypatch.setattr(RemoteExecutionLayer, "_notify_conflict_losers", notify)
     saved = tmp_path / "test-agent" / "workspace" / "notes.md"
     saved.parent.mkdir(parents=True)
     saved.write_bytes(b"the platform copy")
@@ -743,7 +751,7 @@ def _refused_save_rig(tmp_path, monkeypatch):
                                          st.st_size, st.st_mtime_ns,
                                          machine={"exists": True, "size": 9, "mtime_ns": 1},
                                          stale=True)
-    return captured, notify, saved
+    return captured, notices, saved
 
 
 @pytest.mark.asyncio
@@ -754,13 +762,15 @@ async def test_a_change_after_the_copy_both_sides_held_is_no_conflict(tmp_path, 
     machine's base, so the two saves followed each other. The pull lands,
     nothing goes to the recover bin and nobody is told."""
     from core.remote import remote_file_flow
-    captured, notify, saved = _refused_save_rig(tmp_path, monkeypatch)
+    captured, notices, saved = _refused_save_rig(tmp_path, monkeypatch)
+    cm = _stale_push_cm()
+    _machine_lists_newer(cm, "workspace/notes.md")
     try:
-        await _run_sync(tmp_path, monkeypatch, [_action("pull", "workspace/notes.md")],
-                        _stale_push_cm(),
+        await _run_sync(tmp_path, monkeypatch, [_action("pull", "workspace/notes.md")], cm,
+                        diff_fn=file_sync.diff_manifests, target_username="alice",
                         base_fn=lambda *a: {"workspace/notes.md": ("sha256:listed", 0.0)})
         assert captured == []
-        notify.assert_not_awaited()
+        assert not notices
         assert saved.read_bytes() == b"the machine's bytes"
     finally:
         remote_file_flow._platform_ahead.clear()
@@ -773,14 +783,15 @@ async def test_two_changes_since_the_last_common_copy_keep_the_save_and_tell_its
     changed since the copy they last held in common. The save goes to the
     recover bin and its author is told, as before."""
     from core.remote import remote_file_flow
-    captured, notify, saved = _refused_save_rig(tmp_path, monkeypatch)
+    captured, notices, saved = _refused_save_rig(tmp_path, monkeypatch)
+    cm = _stale_push_cm()
+    _machine_lists_newer(cm, "workspace/notes.md")
     try:
-        await _run_sync(tmp_path, monkeypatch, [_action("pull", "workspace/notes.md")],
-                        _stale_push_cm(),
+        await _run_sync(tmp_path, monkeypatch, [_action("pull", "workspace/notes.md")], cm,
+                        diff_fn=file_sync.diff_manifests, target_username="alice",
                         base_fn=lambda *a: {"workspace/notes.md": ("sha256:older", 0.0)})
         assert captured == [("workspace/notes.md", b"the platform copy", "conflict")]
-        notify.assert_awaited_once()
-        assert notify.await_args.args[1] == [("alice", "notes.md")]
+        assert [n["person"] for n in notices] == ["alice"]
         assert saved.read_bytes() == b"the machine's bytes"
     finally:
         remote_file_flow._platform_ahead.clear()

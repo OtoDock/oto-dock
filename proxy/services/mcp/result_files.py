@@ -2,8 +2,8 @@
 the chat.
 
 A manifest names the tools whose results matter to the person
-(``result_files: {"tools": [...], "subdir": "maps"}``, MCP-FRAMEWORK.md
-"Result files"). For such a tool each picture (an MCP ``image`` block) and
+(``result_files: {"tools": [...], "subdir": "maps"}``).
+For such a tool each picture (an MCP ``image`` block) and
 each embedded resource blob of the result is saved under ``subdir`` of the
 session's workspace and shown in the chat the way ``display_images`` and
 ``send_file`` show theirs, with the result's text as the caption; the agent
@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import io
 import logging
 import mimetypes
@@ -39,6 +40,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import unquote, urlsplit
 
+from core import background, plain_words
 from ws import wire_events as wire
 
 logger = logging.getLogger("otodock.result-files")
@@ -119,9 +121,9 @@ _SIZE_TAIL_RE = re.compile(r"\s*\(\d{1,3}(?:,?\d{3})* bytes(?:, (\d+ ?[x×] ?\d+
 _SIZE_TAIL_SPAN = 80
 _NAME_TRIES = 20
 
-# Push tasks still running past ``PUSH_WAIT_S`` (held so they are not
-# collected mid-flight).
-_PUSHES: set[asyncio.Task] = set()
+#: The owner of the pushes and the file hooks of saved results; one still
+#: running past ``PUSH_WAIT_S`` goes on as the starter's (``core.background``).
+PUSH_OWNER = "result-files"
 
 
 @dataclass(frozen=True)
@@ -513,10 +515,8 @@ async def _push(session_id: str, ctx, outcomes: list[_Outcome], *, wait: bool) -
     for rel in rels:
         if not rel.startswith(prefix):
             continue
-        task = asyncio.create_task(remote_file_flow.push_back(session_id, rel[len(prefix):]))
-        _PUSHES.add(task)
-        task.add_done_callback(_PUSHES.discard)
-        tasks.append(task)
+        tasks.append(background.spawn(remote_file_flow.push_back(session_id, rel[len(prefix):]),
+                                      name="push-back", owner=PUSH_OWNER, at_stop=background.FINISH))
     if tasks and wait:
         await asyncio.wait(tasks, timeout=PUSH_WAIT_S)
 
@@ -634,3 +634,294 @@ def _kept(outcomes: list[_Outcome]) -> Kept:
     if len(line) > LINE_MAX:
         line = line[:LINE_MAX - 1] + "…"
     return Kept(line=line, vision=vision, saved=saved)
+
+
+# ---------------------------------------------------------------------------
+# A Docker tool's declared files (``server.jobs``, ``services/containers/door_jobs``)
+# ---------------------------------------------------------------------------
+
+#: The files one answer may declare.
+DECLARED_MAX = 8
+_DECLARED_PATH_MAX = 1024
+
+NOT_SAVED_GONE = "The file {name} was not saved, because {person} no longer has this agent."
+NOT_SAVED_PLACE = "The file {name} was not saved, because {person} may not save files in that place now."
+NOT_SAVED_SHARED = "The file {name} was not saved, because {person} may not save files from this shared chat."
+NOT_SAVED_REMOVED = "The file {name} was not saved, because its job was removed."
+NOT_SAVED_LEFT = "The file {name} was not saved, because the tool did not leave it where it said."
+NOT_SAVED_KEPT = ("The file {name} was not saved, because OtoDock could not save it. "
+                  "Its hidden copy stays in that folder for at least an hour.")
+
+#: The wait before a save that failed by OtoDock's own fault is tried again.
+SAVE_RETRY_S = 2.0
+
+# What follows a saved file (the ``file-written`` hook's road,
+# ``api/hooks/lifecycle.after_written``), handed in by that module when it
+# loads: a service never imports the API layer.
+_after_written = None
+
+
+def on_written(fn) -> None:
+    """Take the road a saved file follows (``api/hooks/lifecycle``)."""
+    global _after_written
+    _after_written = fn
+
+
+@dataclass(frozen=True)
+class _Declared:
+    """One declared file: its name and its hidden temp beside it, both
+    relative to the agents tree and in the call's agent."""
+
+    path: str
+    staged: str
+
+    @property
+    def name(self) -> str:
+        return self.path.rsplit("/", 1)[-1]
+
+
+def _parts_ok(rel: object) -> bool:
+    from auth.request_path import has_traversal
+    if (not isinstance(rel, str) or not rel or len(rel) > _DECLARED_PATH_MAX or "\\" in rel or "\x00" in rel
+            or has_traversal(rel) or not _is_text(rel)):
+        return False
+    parts = rel.split("/")
+    return len(parts) >= 2 and all(p not in ("", ".") for p in parts)
+
+
+def _is_text(value: str) -> bool:
+    """A lone surrogate (a name that is no text, sent as a JSON escape) has
+    no UTF-8 form: no file is saved under it and no row stores it."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _shown(entry: object) -> str:
+    """A declared file's name as a sentence of OtoDock's quotes it."""
+    path = entry.get("path") if isinstance(entry, dict) else None
+    name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+    return plain_words.one_line(name, 120) or "a file"
+
+
+def _shaped(entries: list, agent: str) -> tuple[list[_Declared], list[str]]:
+    """The entries that keep the shape rule (both paths in the call's agent,
+    the temp beside its file under the platform's own temp name for it), and
+    the names of those that do not. Read before any identity: a name that
+    breaks it is never removed."""
+    from services.infra import safe_fs
+    good: list[_Declared] = []
+    broken: list[str] = []
+    for i, entry in enumerate(entries):
+        path = entry.get("path") if isinstance(entry, dict) else None
+        staged = entry.get("staged") if isinstance(entry, dict) else None
+        if i >= DECLARED_MAX or not _parts_ok(path) or not _parts_ok(staged):
+            broken.append(_shown(entry))
+            continue
+        assert isinstance(path, str) and isinstance(staged, str)
+        folder, _, file_name = path.rpartition("/")
+        staged_folder, _, staged_name = staged.rpartition("/")
+        if (not agent or path.split("/", 1)[0] != agent or folder != staged_folder
+                or not safe_fs.is_partial_of(staged_name, file_name)):
+            broken.append(_shown(entry))
+            continue
+        good.append(_Declared(path, staged))
+    return good, broken
+
+
+def _remove_staged(files: list[_Declared]) -> None:
+    """The hidden temps of files that are not saved go (a temp that kept the
+    shape rule only)."""
+    import config
+    from services.infra import safe_fs
+    for f in files:
+        try:
+            safe_fs.unlink_beneath(config.AGENTS_DIR, f.staged, missing_ok=True)
+        except OSError as e:
+            logger.info("result files: the hidden file %s could not be removed: %s", f.staged, type(e).__name__)
+
+
+def _rename_all(files: list[_Declared], ctx, who: str, done: list[str]) -> list[str]:
+    """Give each declared file its name, judged for ``ctx`` now (a worker
+    thread): the temp a regular file with one link, the name missing or a
+    regular file, the path rule for writing (``check_host_path_access``),
+    one rename with no link followed, the name read again after it. A file
+    not saved loses its temp. Each saved name (agents-relative) joins
+    ``done`` the moment it is saved, so a try that fails later keeps it;
+    one sentence for each file not saved."""
+    import stat
+
+    import config
+    from auth.path_policy import check_host_path_access
+    from services.infra import safe_fs
+    root = config.AGENTS_DIR
+    sentences: list[str] = []
+    for f in files:
+        staged = safe_fs.kind_beneath(root, f.staged)
+        if not staged.is_file or staged.st is None or staged.st.st_nlink != 1:
+            sentences.append(NOT_SAVED_LEFT.format(name=f.name))
+            _remove_staged([f])
+            continue
+        agent, _, rel = f.path.partition("/")
+        try:
+            target = (config.get_agent_dir(agent) / rel).resolve()
+        except ValueError:
+            target = None
+        dest = safe_fs.kind_beneath(root, f.path)
+        if (target is None or dest.kind not in ("missing", "file")
+                or not check_host_path_access(target, ctx, writing=True).allowed):
+            sentences.append(NOT_SAVED_PLACE.format(name=f.name, person=who))
+            _remove_staged([f])
+            continue
+        try:
+            safe_fs.rename_beneath(root, f.staged, f.path, replace=True)
+        except OSError as e:
+            logger.info("result files: %s could not take its name: %s", f.path, type(e).__name__)
+            sentences.append(NOT_SAVED_LEFT.format(name=f.name))
+            _remove_staged([f])
+            continue
+        after = safe_fs.kind_beneath(root, f.path)
+        if not after.is_file or after.st is None or after.st.st_nlink != 1 or not stat.S_ISREG(after.st.st_mode):
+            # The temp changed between its check and its rename.
+            with contextlib.suppress(OSError):
+                safe_fs.unlink_beneath(root, f.path, missing_ok=True)
+            sentences.append(NOT_SAVED_LEFT.format(name=f.name))
+            continue
+        done.append(f.path)
+    return sentences
+
+
+def _refusal(why: str) -> str:
+    """The sentence for each reason nobody may save
+    (``tool_jobs.jobs.wake_context``)."""
+    from services.tool_jobs import jobs
+    return {jobs.SAVE_NO_AGENT: NOT_SAVED_GONE, jobs.SAVE_SHARED: NOT_SAVED_SHARED,
+            jobs.SAVE_REMOVED: NOT_SAVED_REMOVED}.get(why, NOT_SAVED_PLACE)
+
+
+async def _written(agent: str, saved: list[str], session_id: str) -> None:
+    """Each saved name takes the ``file-written`` hook's road (``on_written``)."""
+    if not saved or _after_written is None:
+        return
+    prefix = f"{agent}/"
+    tasks = []
+    for rel in saved:
+        tasks.append(background.spawn(_after_written(agent, rel[len(prefix):], session_id=session_id),
+                                      name="written", owner=PUSH_OWNER, at_stop=background.FINISH))
+    await asyncio.wait(tasks, timeout=PUSH_WAIT_S)
+    logger.info("result files: %d declared file(s) saved for agent %s", len(saved), agent)
+
+
+async def _land(entries: list, ctx, *, agent: str, session_id: str, who: str, why: str = "",
+                done: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """The one save of a Docker tool's declared files, for the identity
+    ``ctx`` (None: nobody may save, ``why`` says which refusal it is). A
+    name in ``done`` was saved by an earlier try of the same save."""
+    if not entries:
+        return [], []
+    done = [] if done is None else done
+    files, broken = _shaped(entries, agent)
+    files = [f for f in files if f.path not in done]
+    sentences = [NOT_SAVED_LEFT.format(name=n) for n in broken]
+    if ctx is None or getattr(ctx, "read_only", False) or getattr(ctx, "agent", "") != agent:
+        await asyncio.to_thread(_remove_staged, files)
+        sentence = _refusal(why)
+        sentences += [sentence.format(name=f.name, person=who) for f in files]
+    else:
+        sentences += await asyncio.to_thread(_rename_all, files, ctx, who, done)
+    await _written(agent, done, session_id)
+    return list(done), sentences
+
+
+async def land_for_session(entries: list, *, session_id: str,
+                           done: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """A Docker tool's declared files when its call answers inside its call:
+    saved as the session that made it, by its own path rule."""
+    from core.session.session_state import get_session_security
+    if not entries:
+        return [], []
+    ctx = get_session_security(session_id)
+    if ctx is None:
+        # The session ended inside its call: no identity to save as and no
+        # agent to read the shape by, so nothing is saved and nothing removed.
+        named = set(done or ())
+        names = [_shown(e) for e in entries[:DECLARED_MAX] if not isinstance(e, dict) or e.get("path") not in named]
+        return list(done or ()), [NOT_SAVED_PLACE.format(name=n, person="this chat") for n in names]
+    who = getattr(ctx, "display_name", "") or getattr(ctx, "username", "") or "this chat"
+    return await _land(entries, ctx, agent=getattr(ctx, "agent", ""), session_id=session_id, who=who,
+                       done=done)
+
+
+async def land_for_job(entries: list, *, row: dict,
+                       done: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """A Docker tool's declared files when its job answers after its hand-on:
+    saved as the job's wake will run, read now (``tool_jobs.jobs.wake_context``)."""
+    from services.tool_jobs import jobs
+    from storage import database as task_store
+    from storage.pg import run_db
+    if not entries:
+        return [], []
+    chat = await run_db(task_store.get_chat, row["chat_id"]) if row.get("chat_id") else None
+    ctx, why = await jobs.wake_context(row, chat)
+    who = row.get("person_name") or row.get("set_up_by_name") or "this chat"
+    return await _land(entries, ctx, agent=row["agent"], session_id=row.get("session_id") or "",
+                       who=who, why=why, done=done)
+
+
+async def land_declared(entries: list, *, session_id: str,
+                        row: dict | None = None) -> tuple[list[str], list[str]]:
+    """A Docker tool's declared files saved: as the job's wake for ``row``
+    (``land_for_job``), else as the session (``land_for_session``). A save
+    that fails by OtoDock's own fault is tried once more, and a file named in
+    the first try counts as saved. When the second try fails too, nothing is
+    removed: each hidden file stays where the tool wrote it, and the daily
+    retention removes it once it is an hour old
+    (``retention.PARTIAL_ORPHAN_AGE_S``); its sentence says so. The removals
+    are for a refusal alone."""
+    if not entries:
+        return [], []
+    done: list[str] = []
+    for attempt in (1, 2):
+        try:
+            if row is not None:
+                return await land_for_job(entries, row=row, done=done)
+            return await land_for_session(entries, session_id=session_id, done=done)
+        except Exception:
+            logger.exception("result files: the save of %d declared file(s) failed (try %d)",
+                             len(entries), attempt)
+            if attempt == 1:
+                await asyncio.sleep(SAVE_RETRY_S)
+    if row is not None:
+        agent, sid = row["agent"], row.get("session_id") or ""
+    else:
+        from core.session.session_state import get_session_security
+        agent, sid = getattr(get_session_security(session_id), "agent", "") or "", session_id
+    with contextlib.suppress(Exception):
+        await _written(agent, done, sid)
+    return list(done), kept_declared(entries, agent=agent, done=done)
+
+
+def kept_declared(entries: list, *, agent: str, done: list[str] | tuple = ()) -> list[str]:
+    """One sentence for each declared file a failed save left as the tool
+    wrote it (a name in ``done`` was saved). A declaration that broke the
+    shape rule says so; with no agent to read the shape by, each is kept."""
+    if agent:
+        files, broken = _shaped(entries, agent)
+        return ([NOT_SAVED_LEFT.format(name=n) for n in broken]
+                + [NOT_SAVED_KEPT.format(name=f.name) for f in files if f.path not in done])
+    return [NOT_SAVED_KEPT.format(name=_shown(e))
+            for e in entries[:DECLARED_MAX] if isinstance(e, dict) and e.get("path") not in done]
+
+
+async def drop_declared(entries: list, *, agent: str, why: str = "") -> list[str]:
+    """Declared files that are not saved: work a person stopped, a job that
+    was removed. Their temps go (those that keep the shape rule), and with
+    ``why`` one sentence each says so."""
+    files, broken = _shaped(entries, agent)
+    await asyncio.to_thread(_remove_staged, files)
+    if not why:
+        return []
+    return ([NOT_SAVED_LEFT.format(name=n) for n in broken]
+            + [_refusal(why).format(name=f.name, person="") for f in files])

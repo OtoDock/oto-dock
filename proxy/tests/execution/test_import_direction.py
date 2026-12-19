@@ -67,7 +67,7 @@ def test_the_remote_package_does_not_import_the_layers():
     # The remote placement names no engine: everything engine-specific is
     # the engine's RemoteEngineAdapter (core/layers/<x>/remote.py), reached
     # through the registry function-locally. Importing the remote layer must
-    # therefore drag in no layer package (phase 4).
+    # therefore drag in no layer package.
     loaded = _modules_after("core.remote.remote_execution")
     layers = {m for m in loaded if m.startswith("core.layers.")}
     assert not layers, layers

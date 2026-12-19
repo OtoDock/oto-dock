@@ -25,8 +25,10 @@ from typing import Any
 from fastapi import HTTPException
 
 from auth import roles
+from core.plain_words import one_line as plain_line
 from services.cards import status as st
 from services.community import (
+    catalog_trust,
     community_agent_installer,
     community_agents_catalog,
     community_department_sets as sets,
@@ -35,6 +37,7 @@ from services.community import (
 from services.departments import assignment, edge_compiler
 from storage.agents import agent_store, db_departments, db_set_installs
 from storage.pg import run_db
+from storage.sharing import share_store
 
 SLUG = {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"}
 IDENT = {"type": "string", "minLength": 1, "maxLength": 80}
@@ -70,6 +73,21 @@ class Action:
     # asker's alone to press, since anyone else would act on their own
     # same-named things under words written for the asker.
     personal: Callable[[dict[str, Any]], str] = lambda _p: ""
+    # The card's words must say all its press changes: a draw whose title or
+    # text would pass the card's caps is refused, never cut.
+    whole_words: bool = False
+    # The parameters' own size rule, in place of the card's JSON cap: the
+    # refusal sentence, or "" when they fit.
+    params_fit: Callable[[dict[str, Any]], str] | None = None
+    # The stored text a signed-in person who may press reads before the
+    # press (a check's document and script), never a session's token.
+    detail: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    # At most this many open cards of this action in a chat's session (0: the
+    # chat's own cap alone).
+    open_cap: int = 0
+    # What the press will apply, read into the parameters at the draw (a
+    # check's kept script), so the card shows it and the press writes it.
+    settle: Callable[[dict[str, Any], Any], Awaitable[dict[str, Any]]] | None = None
 
 
 def validate_params(action: Action, params: Any) -> list[str]:
@@ -85,8 +103,10 @@ def validate_params(action: Action, params: Any) -> list[str]:
 
 
 def display(slug: str) -> str:
+    """An agent's name on a card, as the dashboard shows it, through
+    ``one_line``: a manager's session may set it to any words."""
     row = agent_store.get_agent(slug)
-    return str((row or {}).get("display_name") or slug)
+    return one_line((row or {}).get("display_name") or slug)
 
 
 def sentence(text: str) -> str:
@@ -100,10 +120,33 @@ def sentence(text: str) -> str:
     return text if text.endswith((".", "!", "?")) else text + "."
 
 
+# Quote marks other than the apostrophe, and the marks that read as one, with
+# which a value could seem to close the platform's quotes.
+_QUOTE_MARKS = str.maketrans(dict.fromkeys(
+    '"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\u301d\u301e\uff02\u2033'
+    '\u2036\u02ba\u02dd\u275d\u275e\u301f\u3003\u05f4', "'"))
+
+
+def one_line(text: Any) -> str:
+    """A value a card shows that the platform did not write: the one line
+    of ``core.plain_words.one_line`` (no line break, no mark that turns the
+    direction of text or hides), and its quote marks made apostrophes, so it
+    cannot end the platform's quotes or lines, or move the words around it."""
+    return plain_line(text).translate(_QUOTE_MARKS)
+
+
 def quoted(text: str) -> str:
     """Free text from a card's parameters (a department's or an app's
-    name, a file name), quoted in the server's words."""
-    return f'"{text}"'
+    name, a file name, the agent's own words), in the server's quotes
+    (``one_line``)."""
+    return f'"{one_line(text)}"'
+
+
+def joined(words: list[str]) -> str:
+    """``a``, ``a and b``, ``a, b and c``."""
+    if len(words) <= 1:
+        return "".join(words)
+    return ", ".join(words[:-1]) + " and " + words[-1]
 
 
 _ERROR_PREFIX = re.compile(r"^\s*Error:\s*")
@@ -116,6 +159,8 @@ def plain(text: str) -> str:
 
 
 def _refusal_text(exc: Exception) -> str:
+    if isinstance(exc, (catalog_trust.CatalogRefused, catalog_trust.CatalogStale)):
+        return exc.sentence
     if isinstance(exc, HTTPException):
         detail = exc.detail
         if isinstance(detail, dict):
@@ -151,8 +196,8 @@ def _dept_words(params: dict[str, Any]) -> str:
 
 async def _install_words(params: dict[str, Any], u) -> dict[str, str]:
     entry = sets.template_entry(await _registry(), params["template_slug"]) or {}
-    name = str(entry.get("display_name") or params["template_slug"])
-    slug = str(params.get("target_slug") or params["template_slug"])
+    name = one_line(entry.get("display_name") or params["template_slug"])
+    slug = one_line(params.get("target_slug") or params["template_slug"])
     text = f"Installs the {name} template as the agent {slug}."
     if params.get("display_name"):
         text += f" Its name will be {quoted(params['display_name'])}."
@@ -187,7 +232,7 @@ async def _install_check(params: dict[str, Any], u) -> str | None:
         return INSTALLERS_ONLY
     entry = sets.template_entry(await _registry(), params["template_slug"])
     if entry is None:
-        return f"The catalog has no template named {params['template_slug']}."
+        return f"The catalog has no template named {quoted(params['template_slug'])}."
     if params.get("department_id"):
         return await run_db(_placement_refusal, params, u)
     return None
@@ -243,7 +288,10 @@ async def _install_run(params: dict[str, Any], options: dict[str, bool], u) -> O
     if options.get("delegation_edge") and agent and (u.is_admin or u.can_manage_agent(agent)):
         await asyncio.to_thread(agent_store.add_manual_delegation_target, agent, slug)
         await asyncio.to_thread(edge_compiler.recompile)
-        lines.append(f"{await run_db(display, agent)} can hand work to it.")
+        # By what is stored: the department may have connected them, and an
+        # agent that is gone meanwhile is connected to nothing.
+        connected = slug in await asyncio.to_thread(agent_store.get_delegation_targets, agent)
+        lines.append(f"{await run_db(display, agent)} {'can hand work' if connected else 'was not connected'} to it.")
     return Outcome(st.OUTCOME_DONE, " ".join(lines), extra={"agent_slug": slug})
 
 
@@ -266,7 +314,7 @@ async def _set_of(params: dict[str, Any]) -> tuple[dict, sets.DepartmentSet | No
     registry = await _registry()
     entry = sets.find_set(registry, params["set_slug"])
     if entry is None:
-        return registry, None, [f"The catalog has no department set named {params['set_slug']}."]
+        return registry, None, [f"The catalog has no department set named {quoted(params['set_slug'])}."]
     dset, problems = sets.read_entry(entry)
     return registry, dset, problems
 
@@ -282,9 +330,9 @@ async def _set_words(params: dict[str, Any], u) -> dict[str, str]:
     registry, dset, _problems = await _set_of(params)
     name = str(params.get("department_name") or (dset.name if dset else params["set_slug"]))
     if dset is None:
-        return {"title": f"Install the {params['set_slug']} department", "text": "", "label": "Install"}
+        return {"title": f"Install the {quoted(params['set_slug'])} department", "text": "", "label": "Install"}
     members = ", ".join(
-        f"{(sets.template_entry(registry, m.template) or {}).get('display_name') or m.template} ({m.level})"
+        f"{one_line((sets.template_entry(registry, m.template) or {}).get('display_name') or m.template)} ({m.level})"
         for m in dset.members)
     text = (f"Creates the department {quoted(name)} with {len(dset.members)} agents: {members}. "
             f"Delegation runs {db_departments_mode_words(dset.mode)}.")
@@ -298,7 +346,7 @@ async def _set_words(params: dict[str, Any], u) -> dict[str, str]:
     if dset.schedules:
         text += " The schedules stay paused."
     text += " The apps wait for approval on their cards and the checks are offered."
-    return {"title": f"Install the {dset.name} department", "text": text, "label": "Install"}
+    return {"title": f"Install the {one_line(dset.name)} department", "text": text, "label": "Install"}
 
 
 def db_departments_mode_words(mode: str) -> str:
@@ -363,21 +411,58 @@ def _move_facts(params: dict[str, Any]) -> tuple[dict, str, str]:
     """The department's row, the level's name and the agent's name."""
     dept = db_departments.get_department(params["department_id"]) or {}
     level = next((lv["name"] for lv in dept.get("levels") or [] if lv["id"] == params["level_id"]), "")
-    return dept, level, display(params["agent"])
+    return dept, one_line(level), display(params["agent"])
+
+
+# How many of a department's apps a move names before "and N more".
+NAMED_APPS = 3
+
+
+def apps_line(agent: str, apps: list[dict]) -> str:
+    """The one short line that names the department's apps
+    (``share_store.department_apps``) ``agent`` gets, its own left out. ''
+    when there are none. The dashboard's question before a move says the
+    same (``dashboard/src/lib/departmentMove.ts``)."""
+    names = [quoted(a["name"]) for a in apps if a["agent"] != agent]
+    if not names:
+        return ""
+    more = len(names) - NAMED_APPS
+    said = f"{', '.join(names[:NAMED_APPS])} and {more} more" if more > 0 else joined(names)
+    return f"It gets the department's {'app' if len(names) == 1 else 'apps'} {said}."
+
+
+def _move_apps(params: dict[str, Any], u) -> str:
+    """``apps_line`` of this move, '' for a person who may not make it (they
+    read no department's apps here) and inside the agent's own department."""
+    dept_id = params["department_id"]
+    if not dept_id or _move_refusal(params, u) or (
+            agent_store.get_agent(params["agent"]) or {}).get("department_id") == dept_id:
+        return ""
+    return apps_line(params["agent"], share_store.department_apps([dept_id]).get(dept_id, []))
+
+
+def _leaving_facts(params: dict[str, Any]) -> tuple[str, str]:
+    """The agent's name and the department it leaves ("" for none)."""
+    dept_id = (agent_store.get_agent(params["agent"]) or {}).get("department_id") or ""
+    dept = db_departments.get_department(dept_id) if dept_id else None
+    return display(params["agent"]), str((dept or {}).get("name") or "")
 
 
 async def _move_words(params: dict[str, Any], u) -> dict[str, str]:
+    if not params["department_id"]:
+        name, dept_name = await run_db(_leaving_facts, params)
+        return {"title": f"Take {name} out of {quoted(dept_name) if dept_name else 'its department'}",
+                "text": "Delegation no longer follows the department's wiring.", "label": "Take out"}
     dept, level, name = await run_db(_move_facts, params)
     dept_name = quoted(dept["name"]) if dept.get("name") else ""
+    apps = await run_db(_move_apps, params, u)
     return {"title": f"Move {name} to {dept_name or 'a department'}",
             "text": f"Places {name} at the {level or 'chosen'} level of {dept_name or 'the department'}. "
-                    "Delegation follows the department's wiring.",
+                    "Delegation follows the department's wiring." + (f" {apps}" if apps else ""),
             "label": "Move"}
 
 
 def _move_refusal(params: dict[str, Any], u) -> str | None:
-    if not agent_store.get_agent(params["agent"]):
-        return f"There is no agent named {params['agent']}."
     try:
         assignment.validate(params["agent"], params["department_id"], params["level_id"], u)
     except assignment.AssignmentRefused as exc:
@@ -385,8 +470,17 @@ def _move_refusal(params: dict[str, Any], u) -> str | None:
     return None
 
 
+def _move_refusal_or_nothing(params: dict[str, Any], u) -> str | None:
+    refusal = _move_refusal(params, u)
+    if refusal or params["department_id"]:
+        return refusal
+    if not (agent_store.get_agent(params["agent"]) or {}).get("department_id"):
+        return f"{display(params['agent'])} is in no department."
+    return None
+
+
 async def _move_check(params: dict[str, Any], u) -> str | None:
-    return await run_db(_move_refusal, params, u)
+    return await run_db(_move_refusal_or_nothing, params, u)
 
 
 async def _move_run(params: dict[str, Any], options: dict[str, bool], u) -> Outcome:
@@ -394,6 +488,8 @@ async def _move_run(params: dict[str, Any], options: dict[str, bool], u) -> Outc
         await assignment.assign(params["agent"], params["department_id"], params["level_id"], u)
     except assignment.AssignmentRefused as exc:
         return Outcome(st.OUTCOME_FAILED, exc.detail.rstrip(".") + ".")
+    if not params["department_id"]:
+        return Outcome(st.OUTCOME_DONE, f"{await run_db(display, params['agent'])} is in no department now.")
     dept, level, name = await run_db(_move_facts, params)
     return Outcome(st.OUTCOME_DONE, f"{name} is now in {quoted(dept.get('name') or '')} as {level}.")
 
@@ -401,9 +497,9 @@ async def _move_run(params: dict[str, Any], options: dict[str, bool], u) -> Outc
 MOVE_AGENT = Action(
     name="move_agent",
     schema={"type": "object", "required": ["agent", "department_id", "level_id"], "additionalProperties": False,
-            "properties": {"agent": SLUG, "department_id": {"type": "string", "minLength": 1, "maxLength": 40},
-                           "level_id": {"type": "string", "minLength": 1, "maxLength": 40}}},
-    words=_move_words, check=_move_check, run=_move_run,
+            "properties": {"agent": SLUG, "department_id": {"type": "string", "maxLength": 40},
+                           "level_id": {"type": "string", "maxLength": 40}}},
+    words=_move_words, check=_move_check, run=_move_run, whole_words=True,
 )
 
 

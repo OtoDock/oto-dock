@@ -3,8 +3,7 @@ deliveries, push subscriptions, webhook subscriptions, triggers and the
 API keys that fire them.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 from storage.schema_base import _drop_invalid_indexes, _index_exists
@@ -40,7 +39,9 @@ def init_tasks(conn) -> None:
             -- (core/config/spender.py): '' the subscriptions shared with
             -- agents, NULL a row written before the column. Existing DBs:
             -- migrate_automation.
-            spender_sub TEXT
+            spender_sub TEXT,
+            -- The role the run keeps, copied from its task (_role_cap below).
+            role_cap TEXT NOT NULL DEFAULT ''
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status)")
@@ -69,8 +70,8 @@ def init_tasks(conn) -> None:
     )
     conn.execute("DROP INDEX IF EXISTS idx_runs_agent")
 
-    # The files a delegated worker attached to its result (PROJECTS.md
-    # "Result files"): one row per file landed in the delegator's tree, named
+    # The files a delegated worker attached to its result:
+    # one row per file landed in the delegator's tree, named
     # where it already was (the same tree) or skipped with its reason. A new
     # table, so CREATE IF NOT EXISTS converges an existing install at boot;
     # the foreign key cleans the rows with their run.
@@ -147,8 +148,8 @@ def init_tasks(conn) -> None:
             -- word), 'autoReview' = Auto, the engine's own review. Existing
             -- DBs: run_migrations.
             permission_mode TEXT DEFAULT '',
-            -- An app handler on a schedule (task_type='app', APPS.md
-            -- "Handlers"): the app row and the handler name; the prompt
+            -- An app handler on a schedule (task_type='app'):
+            -- the app row and the handler name; the prompt
             -- stays empty and the runner never opens a session for it.
             -- Existing DBs: run_migrations (with the partial unique index).
             app_id TEXT,
@@ -171,7 +172,11 @@ def init_tasks(conn) -> None:
             -- (core/config/spender.py): '' the subscriptions shared with
             -- agents, NULL a row written before the column. No request
             -- body sets it. Existing DBs: migrate_automation.
-            spender_sub TEXT
+            spender_sub TEXT,
+            -- The role a session built below its person's role created the
+            -- task at, which its runs keep (auth/providers.work_cap); '' the
+            -- role it runs at for its creator. Existing DBs: _role_cap.
+            role_cap TEXT NOT NULL DEFAULT ''
         )
     """)
     # Template-idempotency partial indexes — one row per
@@ -273,7 +278,10 @@ def init_push(conn) -> None:
             platform TEXT NOT NULL,
             subscription_data TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            -- The sign-in that registered it ('' = none known): a sign-out
+            -- of that device ends its feed.
+            sign_in_id TEXT NOT NULL DEFAULT ''
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_sub)")
@@ -379,7 +387,7 @@ def init_triggers(conn) -> None:
             updated_at TEXT NOT NULL,
             community_template TEXT,
             community_template_item_slug TEXT,
-            -- The app action (APPS.md "Handlers"): a fire wakes this app's
+            -- The app action: a fire wakes this app's
             -- handler instead of a task; never set together with task_id
             -- (service-layer rule, no CHECK). Existing DBs: run_migrations.
             app_id TEXT,
@@ -528,3 +536,45 @@ def migrate_automation(conn) -> None:
     conn.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS expires_at TEXT")
     conn.execute("ALTER TABLE user_api_keys "
                  "ADD COLUMN IF NOT EXISTS run_without_asking BOOLEAN NOT NULL DEFAULT FALSE")
+    # The sign-in a push registration came from (2.1): '' on every row
+    # written before, a registration no single sign-out ends; the device
+    # registers again at its next launch and takes its sign-in.
+    conn.execute("ALTER TABLE push_subscriptions "
+                 "ADD COLUMN IF NOT EXISTS sign_in_id TEXT NOT NULL DEFAULT ''")
+    _role_cap(conn)
+    _report_columns(conn)
+    _attended_by_turn(conn)
+    _judged_chat(conn)
+
+
+def _role_cap(conn) -> None:
+    """The role a task and its runs keep: '' on every row written before
+    the column, which runs at its creator's role as it always did."""
+    for table in ("dynamic_tasks", "task_runs"):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS role_cap TEXT NOT NULL DEFAULT ''")
+
+
+def _report_columns(conn) -> None:
+    """A run's report to its delegator, kept in the store (``run_end``):
+    ``report_state`` ('' none, ``owed``, ``sent``) and ``report_ending``, the
+    report's shape as JSON. '' on every row written before: such a run's
+    report is never sent again."""
+    conn.execute("ALTER TABLE task_runs ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE task_runs ADD COLUMN IF NOT EXISTS report_ending TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_report_owed ON task_runs (chat_id) "
+                 "WHERE report_state = 'owed'")
+
+
+def _attended_by_turn(conn) -> None:
+    """Whether a person's own turn delegated a chat lane
+    (``api/tasks/delegation``): FALSE on every row written before the
+    column, which builds as an unattended lane, as one reloaded after a
+    restart did."""
+    conn.execute("ALTER TABLE dynamic_tasks "
+                 "ADD COLUMN IF NOT EXISTS attended_by_turn BOOLEAN NOT NULL DEFAULT FALSE")
+
+
+def _judged_chat(conn) -> None:
+    """The chat a check's run judged (``services/checks/kinds/judge_kind``):
+    '' on every row written before, and on every run that is no check's."""
+    conn.execute("ALTER TABLE task_runs ADD COLUMN IF NOT EXISTS judged_chat_id TEXT NOT NULL DEFAULT ''")

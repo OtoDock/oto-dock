@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
-import type { PinnedApp } from '../../api/apps'
+import { ownShareId, staysThrough, type PinnedApp } from '../../api/apps'
 import { GRANTEE_KIND } from '../../api/shares'
 import { appKind } from '../../lib/kinds/app'
 import { unpinWords } from './appRow'
+import { useRemoveAllMedia } from './appMediaAsk'
 import { anchorBoxOf, usePopoverPlacement, type AnchorBox } from '../ui/popoverPosition'
 import { usePortalRoot } from '../ui/portalRoot'
-import { MENU_ITEM, POPOVER } from '../ui/classes'
+import { MENU_ITEM, MENU_ITEM_DANGER, POPOVER } from '../ui/classes'
 import { pushEscHandler } from '../../lib/escStack'
-
-// A destructive row: its own string, never MENU_ITEM plus a red text class.
-const DANGER_ITEM =
-  'flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-status-danger-fg ' +
-  'transition-colors duration-fast hover:bg-status-danger-bg'
 
 /**
  * The app's three-dot menu — one component for the active chip, the solo
@@ -39,9 +35,9 @@ interface Props {
   onShare?: () => void
   /** Points the app back at its previous release; shown only when one exists. */
   onRollback?: () => void
-  /** Folder apps (APPS.md): the server log, for whoever may manage the row. */
+  /** Folder apps: the server log, for whoever may manage the row. */
   onLogs?: () => void
-  /** Folder apps (APPS.md "Secrets"): the settings panel — the secrets the
+  /** Folder apps: the settings panel — the secrets the
       app needs, set by a person — for whoever may manage the row. */
   onSettings?: () => void
   /** Folder apps: switch between the live release and the working copy the
@@ -50,7 +46,7 @@ interface Props {
   previewing?: boolean
   /** Folder apps: delete the app with its data (the host asks for the slug). */
   onDelete?: () => void
-  /** A placed row (SHARING.md): where it comes from (the host shows a
+  /** A placed row: where it comes from (the host shows a
       notice), and "Remove from this agent" for whoever may (an editor or
       manager of the receiving agent for an agent share, an admin for a
       department share). */
@@ -127,13 +123,16 @@ export default function AppMenu({
     }
   }, [open])
 
-  // A person's own placement is removed (its share revoked) rather than parked.
-  const removesForMe = app.placement?.kind === GRANTEE_KIND.PERSON && !!onRemoveForMe
+  // A person's own share is removed (revoked) rather than parked: the row
+  // itself when it is their own placement, else beside a team's row.
+  const ownRow = app.placement?.kind === GRANTEE_KIND.PERSON
+  const removesForMe = !!ownShareId(app) && !!onRemoveForMe
   // Shared rows, rows shared WITH this viewer and rows placed here by a
   // share can be parked off their own list; a personal row of one's own has
   // the real unpin instead.
-  const canHide = !removesForMe && (app.scope === 'shared' || !!app.granted || !!app.placement) && app.pin_scope !== 'chat' && app.pin_scope !== 'project' && !!onHideForMe
+  const canHide = !(ownRow && removesForMe) && (app.scope === 'shared' || !!app.granted || !!app.placement) && app.pin_scope !== 'chat' && app.pin_scope !== 'project' && !!onHideForMe
   const canUnpin = app.can_manage && !!onUnpin
+  const removeAllMedia = useRemoveAllMedia(app)
 
   return (
     <div className="relative">
@@ -221,24 +220,31 @@ export default function AppMenu({
             </button>
           )}
           {onRemoveFromAgent && app.placement?.can_remove && (
-            <button role="menuitem" className={DANGER_ITEM} onClick={pick(() => { onRemoveFromAgent() })}
+            <button role="menuitem" className={MENU_ITEM_DANGER} onClick={pick(() => { onRemoveFromAgent() })}
               title="Everyone here loses it. The app stays with its own agent.">
               Remove from this agent
             </button>
           )}
           {removesForMe && (
-            <button role="menuitem" className={DANGER_ITEM} onClick={pick(() => { onRemoveForMe?.() })}
-              title="Removes the share. The person who shared it can share it again.">
+            <button role="menuitem" className={MENU_ITEM_DANGER} onClick={pick(() => { onRemoveForMe?.() })}
+              title={ownRow ? 'Removes the share. The person who shared it can share it again.'
+                : `Ends your own share. ${staysThrough(app)}`}>
               Remove for me
             </button>
           )}
           {canUnpin && (
-            <button role="menuitem" className={DANGER_ITEM} onClick={pick(() => { onUnpin?.() })}>
+            <button role="menuitem" className={MENU_ITEM_DANGER} onClick={pick(() => { onUnpin?.() })}>
               {unpinWords(app).action}
             </button>
           )}
+          {removeAllMedia.shown && (
+            <button role="menuitem" className={MENU_ITEM_DANGER} onClick={pick(() => { void removeAllMedia.ask() })}
+              data-testid="menu-remove-media" title="Removes every file the app copied into its own media">
+              Remove all media
+            </button>
+          )}
           {onDelete && kind.deletable && app.can_manage && (
-            <button role="menuitem" className={DANGER_ITEM} onClick={pick(() => { onDelete() })} title="Removes the app, its releases and its database">
+            <button role="menuitem" className={MENU_ITEM_DANGER} onClick={pick(() => { onDelete() })} title="Removes the app, its releases and its database">
               Delete app and its data
             </button>
           )}

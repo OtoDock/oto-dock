@@ -1,13 +1,12 @@
 """Cross-agent file-transfer rows (delegation-mcp ``send_files``).
 
 One row per transfer call — the audit record and the per-creator quota
-counter. Deliberately NOT a notify source: the v1 session-start notice
-(fetch-and-stamp on ``seen_at``) was removed 2026-08-14 after its first
-live test — warmup/parallel config builds race to consume a once-only
-stamp, while the prompt's workspace listing already shows
-``workspace/inbox/<sender>/…`` on every session. ``seen_at`` stays in
-the schema unused (reserved — a future "since last run" digest for
-no-user briefing sessions can rebuild on it).
+counter. Deliberately NOT a notify source: a session-start notice
+(fetch-and-stamp on ``seen_at``) does not work: warmup/parallel config
+builds race to consume a once-only stamp, while the prompt's workspace
+listing already shows ``workspace/inbox/<sender>/…`` on every session.
+``seen_at`` stays in the schema unused (reserved — a future "since last
+run" digest for no-user briefing sessions can rebuild on it).
 
 All functions are synchronous (called via asyncio.to_thread from async
 code).

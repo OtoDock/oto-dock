@@ -1,8 +1,9 @@
 import { Fragment, useState, useEffect, useSyncExternalStore } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import QRCode from 'qrcode'
 import { isWakeDiagOn, setWakeDiag, subscribeWakeDiag } from '../audio/wakeDiag'
 import { useAuth } from '../contexts/AuthContext'
-import { fetchCurrentUser } from '../api/auth'
+import { fetchCurrentUser, MY_SIGN_INS_KEY } from '../api/auth'
 import { deletePasskey, listPasskeys, passkeySupported, registerPasskey, renamePasskey, type PasskeyInfo } from '../api/webauthn'
 
 import { useActivityDisplay, setActivityDisplay, type ActivityDisplayMode } from '../hooks/useActivityDisplay'
@@ -21,6 +22,7 @@ import { BUTTON_BASE, BUTTON_SIZE, CARD, CARD_BORDERED, SEGMENT } from '../compo
 import InfoTip from '../components/ui/InfoTip'
 import { CheckboxRow, SaveState } from '../components/ui/SettingsControls'
 import { useSaveState } from '../hooks/useSaveState'
+import { MySignInsCard, SignOutOthersBox } from './UserSettings.signIns'
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -108,7 +110,7 @@ export function ProfileSection() {
                     placeholder="Confirm password to change email"
                     className="flex-1" />
                   <Button variant="primary" size="xs" onClick={saveEmail} disabled={saving === 'email'}>
-                    {saving === 'email' ? 'Saving...' : 'Update Email'}
+                    {saving === 'email' ? 'Saving…' : 'Update Email'}
                   </Button>
                 </div>
               )}
@@ -134,9 +136,26 @@ export function ProfileSection() {
 
 export function SecuritySection() {
   const { user } = useAuth()
+  const isLocal = !!user?.auth_provider?.startsWith('local')
+  return (
+    <div className="mb-8">
+      <h2 className="font-display text-lg font-semibold text-primary mb-3">Security</h2>
+      <MySignInsCard />
+      {/* The password and second-factor cards are a password account's:
+          single sign-on providers manage their own. */}
+      {isLocal && <ChangePasswordCard />}
+      {isLocal && <TwoFactorSection />}
+    </div>
+  )
+}
+
+function ChangePasswordCard() {
+  const { user } = useAuth()
+  const qc = useQueryClient()
   const [currentPw, setCurrentPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
+  const [signOutOthers, setSignOutOthers] = useState(false)
   const [pwError, setPwError] = useState('')
   const [pwSuccess, setPwSuccess] = useState(false)
   const [pwLoading, setPwLoading] = useState(false)
@@ -149,17 +168,17 @@ export function SecuritySection() {
     try {
       await apiOk('/v1/users/me/password', {
         method: 'PUT',
-        body: JSON.stringify({ current_password: currentPw, new_password: newPw }),
+        body: JSON.stringify({ current_password: currentPw, new_password: newPw,
+                               sign_out_others: signOutOthers }),
       }, 'Failed')
-      setPwSuccess(true); setCurrentPw(''); setNewPw(''); setConfirmPw('')
+      setPwSuccess(true); setCurrentPw(''); setNewPw(''); setConfirmPw(''); setSignOutOthers(false)
+      if (signOutOthers) qc.invalidateQueries({ queryKey: MY_SIGN_INS_KEY })
     } catch (err) { setPwError(errorText(err)) }
     finally { setPwLoading(false) }
   }
 
   return (
-    <div className="mb-8">
-      <h2 className="font-display text-lg font-semibold text-primary mb-3">Security</h2>
-
+    <>
       {/* Change Password */}
       <div className={`${CARD} p-4 mb-4`}>
         <h3 className="text-sm font-semibold text-primary mb-3">Change Password</h3>
@@ -177,15 +196,14 @@ export function SecuritySection() {
             placeholder="New password" required autoComplete="new-password" />
           <Input type="password" value={confirmPw} onChange={e => setConfirmPw(e.target.value)}
             placeholder="Confirm new password" required autoComplete="new-password" />
+          <SignOutOthersBox checked={signOutOthers} onChange={setSignOutOthers}
+            label="Also sign out of your other devices" />
           <Button variant="primary" size="md" type="submit" disabled={pwLoading}>
             {pwLoading ? 'Changing...' : 'Change Password'}
           </Button>
         </form>
       </div>
-
-      {/* Two-Factor Authentication — passkeys + authenticator app, unified */}
-      <TwoFactorSection />
-    </div>
+    </>
   )
 }
 
@@ -440,8 +458,7 @@ export function TwoFactorSection() {
           <div className="p-3 bg-surface-raised shadow-elevation-2 rounded-card space-y-3">
             {boxError}
             <p className="text-sm text-primary">Scan this QR code with your authenticator app:</p>
-            {/* eslint-disable-next-line otodock/no-raw-palette -- a QR code keeps its light quiet zone in both themes */}
-            <div className="bg-white p-4 rounded-card inline-block">
+            <div className="bg-surface-white p-4 rounded-card inline-block">
               {qrDataUrl ? <img src={qrDataUrl} alt="TOTP QR Code" className="w-48 h-48" /> : <div className="w-48 h-48" />}
             </div>
             <div>
@@ -715,9 +732,9 @@ function WakeWordSection() {
 // what the listener hears in memory (audio/wakeDiag.ts) so a missed phrase
 // can be saved to a local file and replayed offline. Lives here because the
 // phone app has no address bar for the `?wakeDiag=1` shortcut — folded
-// under a closed "Troubleshooting" disclosure (operator 2026-09-11): a rare
-// control must not read as something every user should consider. It stays
-// open while a recording is on so Stop is always reachable.
+// under a closed "Troubleshooting" disclosure: a rare control must not read
+// as something every user should consider. It stays open while a recording
+// is on so Stop is always reachable.
 function WakeDiagControl() {
   const on = useSyncExternalStore(subscribeWakeDiag, isWakeDiagOn, () => false)
   const [open, setOpen] = useState(false)

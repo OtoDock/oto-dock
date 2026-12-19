@@ -280,8 +280,8 @@ class TestDetectionScopedToCommunity:
     npm/pypi + docker converges go through the COMMUNITY catalog, so custom/
     local MCPs (which ship with the platform and update via platform releases)
     must never be offered — the browser-control wrapper tracked its wrapped
-    @playwright/mcp upstream and showed a dashboard update that 404'd on click
-    (observed 2026-07-09 on the internal install)."""
+    @playwright/mcp upstream and showed a dashboard update that 404'd on
+    click."""
 
     def _manifests(self, tmp_path):
         from types import SimpleNamespace as NS
@@ -397,7 +397,7 @@ class TestOneBrokenVenvStopsNothing:
         from services.mcp import mcp_autoupdate
         manifests = self._patch(tmp_path, monkeypatch)
         monkeypatch.setattr(mcp_updater, "community_targets",
-                            lambda: [SimpleNamespace(name=n, category=m.category, server=m.server)
+                            lambda **_kw: [SimpleNamespace(name=n, category=m.category, server=m.server)
                                      for n, m in manifests.items()])
         updated: list[str] = []
 

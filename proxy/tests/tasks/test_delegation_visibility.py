@@ -16,6 +16,7 @@ from services.delegation import lane_status
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.mcp import mcp_store
+from tests.tasks._run_rows import set_status
 
 AGENT = "pa"
 PARENT_SESSION = "22222222-2222-2222-2222-222222222222"
@@ -162,6 +163,7 @@ class TestLaneStatus:
 
 class TestListSessions:
     def test_own_and_worker_chats_merged(self, client):
+        _also_on_other(client)
         own = str(uuid.uuid4())
         task_store.create_chat(own, "user-alice", AGENT)
         # Worker on ANOTHER agent — visible via lineage, not ownership.
@@ -190,7 +192,20 @@ class TestListSessions:
         assert client.get("/v1/delegation/sessions").status_code == 403
 
 
+def _also_on_other(client) -> None:
+    """The caller holds the agent its worker runs on, as the spawn asks
+    (``spawn_authz``): a person reads a chat only on an agent they hold."""
+    caller = _session_user()
+    caller.agents.append("other")
+    caller.agent_roles["other"] = "editor"
+    client.app_ref.state.user = caller
+
+
 class TestPeekSession:
+    @pytest.fixture(autouse=True)
+    def _on_other(self, client):
+        _also_on_other(client)
+
     def _worker(self, client, agent="other") -> str:
         worker = str(uuid.uuid4())
         task_store.create_chat(worker, "user-alice", agent,
@@ -449,7 +464,7 @@ def test_a_call_and_its_wrapup_are_never_peeked(client):
     task_store.create_chat("task-run-wrap", f"task::{AGENT}", AGENT, source_type="task")
     task_store.create_run("run-wrap", "wrapup-c-call", AGENT, "manual", None, "transcript",
                           task_kinds.RUN_WRAPUP, "agent", None)
-    task_store.update_run("run-wrap", status="completed", chat_id="task-run-wrap")
+    set_status("run-wrap", status="completed", chat_id="task-run-wrap")
     task_store.add_chat_message("task-run-wrap", "assistant", "Done as the caller asked.")
     editor = _session_user()
     admin = UserContext(sub="user-alice", email="", name="Alice", role="admin", is_api_key=True,

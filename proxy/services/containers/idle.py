@@ -216,7 +216,37 @@ async def sweep_once(now: float | None = None) -> list[str]:
             slept.append(name)
         else:
             st.asleep = False
+    slept += await _sweep_services(minutes, now)
     return slept
+
+
+async def _sweep_services(minutes: int, now: float | None) -> list[str]:
+    """A platform service's container that runs with no job (the stack's
+    ``up -d`` started it, or a run did not exit) is stopped after the idle
+    minutes, never while it is held or starting. Its real state is read
+    each pass, so a start by hand is seen."""
+    from services.containers import platform_service
+    stopped: list[str] = []
+    for svc in platform_service.SERVICES:
+        st = state.of(svc.name)
+        clock = time.monotonic() if now is None else now
+        if st.waking or state.in_use(svc.name) or clock - st.last_use < minutes * 60:
+            continue
+        st.asleep = True
+        if await asyncio.to_thread(_stop_service_if_free, svc):
+            stopped.append(svc.name)
+    return stopped
+
+
+def _stop_service_if_free(svc) -> bool:
+    """Stop it unless a start or a stop holds its lock."""
+    st = state.of(svc.name)
+    if not st.lock.acquire(blocking=False):
+        return False
+    try:
+        return lifecycle.sleep_service(svc)
+    finally:
+        st.lock.release()
 
 
 def reset_for_tests() -> None:

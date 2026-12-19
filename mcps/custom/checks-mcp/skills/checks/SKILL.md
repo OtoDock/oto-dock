@@ -14,7 +14,7 @@ to 3, default 3). The judge never writes; the worker fixes.
 When findings arrive in your session they look like this:
 
 ```
-[OtoDock check] "coding" did not pass (fix round 1 of 2, the judge on drill-sat).
+[OtoDock check] "coding" did not pass (fix round 1 of 2, the judge on forge-box).
 Summary: …
 Findings:
 1. [error] src/parser.ts:41 — …
@@ -101,9 +101,12 @@ The **verdict** is the same for every kind:
 - The **agent's checks** live in its config (`config/checks/<name>/check.json`
   and the script beside it) — managers and admins create, edit and remove
   them (`set_check`, `delete_check`, or the agent's Checks page). The two
-  tools ask the person on every call, even in Don't Ask, and neither they
-  nor the routes behind them work from a task's or a delegation's run. A
-  change re-arms every attachment at the next turn end.
+  tools put a card in the chat, and nothing changes until a manager presses
+  it; neither draws a card in a task's or a delegation's run. The card shows
+  a short summary, and "Show what it saves" opens the whole check and its
+  script. A save with no script text keeps the script the folder holds, and
+  the card shows that script. A change re-arms every attachment at the next
+  turn end.
 - A mandatory check whose `check.json` breaks or whose folder is deleted is
   not switched off: every turn it applies to records an `error` verdict
   until a manager fixes it or removes it (`delete_check`, or the Checks
@@ -117,6 +120,13 @@ The **verdict** is the same for every kind:
   (`run_check`), and names checks on `create_scheduled_task`,
   `create_one_time_task`, `edit_task` and `delegate` (`checks: [...]`).
 - **Nobody detaches a mandatory check inside a session**, managers included.
+- **A session that runs below its person's role** (a call on a phone line tied
+  to an admin, and the work it set up) sets up, changes, attaches, runs and
+  detaches no check: `set_check`, `delete_check`, `create_private_check`,
+  `delete_private_check`, `attach_check`, `detach_check` and `run_check`
+  answer "Checks cannot be set up, run or detached from this session. Use
+  the dashboard." `list_checks` still works, and so does naming checks on a
+  task or a `delegate`.
 - A check session (a judge) is never judged.
 
 ## Writing a rubric that helps

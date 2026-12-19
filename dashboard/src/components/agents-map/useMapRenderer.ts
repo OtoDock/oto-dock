@@ -26,10 +26,10 @@ import {
 import {
   applyWoodTexture, ensureMapStyles, makeBackgroundTexture, makeGlowTexture,
 } from './textures'
-// The NIGHT world (operator round 10 — all generated in-house): a
-// ground-level starry-night panorama as the distant scenery (mirror-wrapped
-// equirect — mathematically seamless), walnut for the square bases, moonlit
-// grass for the real 3D ground the bases sit in.
+// The NIGHT world (all generated in-house): a ground-level starry-night
+// panorama as the distant scenery (mirror-wrapped equirect — mathematically
+// seamless), walnut for the square bases, moonlit grass for the real 3D
+// ground the bases sit in.
 import skyUrl from '../../assets/agents-map/sky-night.jpg'
 // 256×128 preview, ~2.5KB → inlined as a data URI by vite: the night is
 // on screen the moment the chunk runs, while the 4K pano streams behind.
@@ -82,9 +82,9 @@ export function useMapRenderer({
       return
     }
     const scene = new THREE.Scene()
-    // Deliberately NO scene.fog (the round-9 fog band washed the panorama
-    // out): the near-to-far blend is the terrain's radial alpha fade plus
-    // the color-matched night ground.
+    // Deliberately NO scene.fog (a fog band washes the panorama out): the
+    // near-to-far blend is the terrain's radial alpha fade plus the
+    // color-matched night ground.
     // Near 0.5 (nothing ever gets closer than ~15) buys back the depth
     // precision the 1500 far plane spends — the meadow now runs 1200
     // units so its corners must clear the frustum.
@@ -120,7 +120,7 @@ export function useMapRenderer({
     controls.dampingFactor = 0.08
     controls.screenSpacePanning = false // pan along the floor plane
     controls.minDistance = 20
-    // Round 11: 230 let the whole company shrink to a speck against the
+    // 230 lets the whole company shrink to a speck against the
     // panorama's huge trees — the world must always fill the frame.
     // viewScale: big screens may dolly out proportionally farther so the
     // whole-map pose (also viewScale-scaled) stays reachable by hand.
@@ -129,14 +129,14 @@ export function useMapRenderer({
     // The map OPENS on the anchor's stage (the agent the person came from,
     // else the favorite), but that pose needs the agents+departments
     // queries — until they land the camera would show a zoomed-out nowhere
-    // and then jump (round 12 complaint). Parking it at the ANCHOR's
-    // remembered stage pose makes the wait look like the destination; the
-    // real snap lands ≈ where we already are. The writer only persists the
-    // anchor's own stage (see the stage-pose effect), and the `f` stamp
-    // guards an anchor change between opens — a mismatch just means the
-    // default pose, corrected by the first snap.
+    // and then jump. Parking it at the ANCHOR's remembered stage pose
+    // makes the wait look like the destination; the real snap lands ≈
+    // where we already are. The writer only persists the anchor's own
+    // stage (see the stage-pose effect), and the `f` stamp guards an
+    // anchor change between opens — a mismatch just means the default
+    // pose, corrected by the first snap.
     // (v2: v1 entries had no identity and parked the LAST VISITED
-    // department — the "opens rotated to Engineering" live-hit.)
+    // department.)
     try {
       const raw = localStorage.getItem('odk-map-pose-v2')
       if (raw) {
@@ -151,7 +151,7 @@ export function useMapRenderer({
       }
     } catch { /* corrupted pref — the default pose is fine */ }
     // Never dip under the meadow: the polar clamp stops at horizon-ish
-    // (round 9's 0.52π let the camera dive below the ground plane).
+    // (0.52π lets the camera dive below the ground plane).
     controls.maxPolarAngle = Math.PI * 0.46
     controls.minPolarAngle = Math.PI * 0.14
 
@@ -170,9 +170,9 @@ export function useMapRenderer({
     // until the starry pano arrives, then it takes over as BOTH the sky and
     // the environment map (moonlight bounce on the wood and brass).
     if (tex.bg) scene.background = tex.bg
-    // Progressive sky (round 12, operator idea): the inlined preview
-    // lights the world instantly (blurred — at 256px chunkiness would
-    // show), the full 4K pano swaps in sharp when it lands.
+    // Progressive sky: the inlined preview lights the world instantly
+    // (blurred — at 256px chunkiness would show), the full 4K pano
+    // swaps in sharp when it lands.
     new THREE.TextureLoader().load(skyLowUrl, (sky) => {
       if (bag.disposed || tex.sky) {
         sky.dispose()
@@ -198,8 +198,8 @@ export function useMapRenderer({
       tex.sky = sky
       scene.background = sky
       scene.backgroundIntensity = 1
-      // SHARP on purpose (round 11): the round-10 soft focus read as
-      // "outside the world" — a game horizon is crisp.
+      // SHARP on purpose: a soft focus reads as "outside the world" — a
+      // game horizon is crisp.
       scene.backgroundBlurriness = 0
       scene.environment = sky
       scene.environmentIntensity = 0.9
@@ -237,10 +237,10 @@ export function useMapRenderer({
       setAssetsTick((t) => t + 1)
     })
 
-    // The photo is BRIGHT for a night shot (full moon) and the operator
-    // wants the ground as alive as the pano — a moonlit hemisphere (cool
-    // sky over green ground bounce) plus a near-neutral key. Round 10's
-    // low ambient rendered our meadow black against the lit photo.
+    // The photo is BRIGHT for a night shot (full moon) and the ground
+    // must look as alive as the pano — a moonlit hemisphere (cool sky
+    // over green ground bounce) plus a near-neutral key. A low ambient
+    // renders our meadow black against the lit photo.
     scene.add(new THREE.HemisphereLight(0x9db8d9, 0x36503a, 1.0))
     const keyLight = new THREE.DirectionalLight(0xdde6f2, 0.9)
     keyLight.position.set(-60, 90, -40)
@@ -313,9 +313,9 @@ export function useMapRenderer({
     bagRef.current = bag
 
     // The user grabbing the map cancels any programmatic camera tween
-    // instantly — the tween must never fight the hand (round-3 bug) —
-    // and permanently disarms the favorite auto-centering. Only fires at
-    // overview: on stage the controls are disabled.
+    // instantly — the tween must never fight the hand — and permanently
+    // disarms the favorite auto-centering. Only fires at overview: on
+    // stage the controls are disabled.
     controls.addEventListener('start', () => {
       bag.camTarget = null
       bag.lookTarget = null
@@ -482,11 +482,11 @@ export function useMapRenderer({
         }
       } else if (bag.mapId !== null && bag.mapCamPos && bag.mapCamGoal
         && bag.mapLook && bag.mapLookGoal) {
-        // WHOLE-MAP PAGED (round 16): the overview runs on the stage's
-        // exact machinery — the composed pose lerps to its goal (pager
-        // taps and swipes swing the ring), rubber-band parallax rides on
-        // top, and the gentle zoom scales the offset from the look
-        // target. Diving past the in-clamp enters the front department.
+        // WHOLE-MAP PAGED: the overview runs on the stage's exact
+        // machinery — the composed pose lerps to its goal (pager taps
+        // and swipes swing the ring), rubber-band parallax rides on top,
+        // and the gentle zoom scales the offset from the look target.
+        // Diving past the in-clamp enters the front department.
         bag.mapCamPos.lerp(bag.mapCamGoal, reducedMotion ? 1 : 0.07)
         bag.mapLook.lerp(bag.mapLookGoal, reducedMotion ? 1 : 0.09)
         if (!bag.par.dragging) {
@@ -543,13 +543,13 @@ export function useMapRenderer({
             )
             if (id !== null) enterStageRef.current(id)
           } else if (camera.position.y < 30) {
-            // Round 13: the whole-map framing parks the controls target at
-            // the (empty) ring center, so the target test above never
-            // fires on a dolly-in — a LOW camera over a department's
-            // territory is the real "I zoomed into it" signal. The exit
-            // pose is low too (0.1405 × distance ≈ 16–28) but sits ≥ 112
-            // from the center, far outside any cluster's territory, so
-            // landing never re-enters (hysteresis by distance, not height).
+            // The whole-map framing parks the controls target at the
+            // (empty) ring center, so the target test above never fires on
+            // a dolly-in — a LOW camera over a department's territory is
+            // the real "I zoomed into it" signal. The exit pose is low too
+            // (0.1405 × distance ≈ 16–28) but sits ≥ 112 from the center,
+            // far outside any cluster's territory, so landing never
+            // re-enters (hysteresis by distance, not height).
             const id = findClusterRef.current(
               camera.position.x, camera.position.z,
             )

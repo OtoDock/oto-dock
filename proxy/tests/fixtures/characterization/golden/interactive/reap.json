@@ -132,7 +132,7 @@
     "reap-past-the-platform-timeout",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -166,7 +166,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [],
     "title_armed": false,
     "turn_open": false
    }

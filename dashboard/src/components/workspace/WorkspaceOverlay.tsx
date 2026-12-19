@@ -49,6 +49,8 @@ import { debugWarn } from '../../lib/debug/log'
 import { useDialogs, type Dialogs } from '../ui/dialogs'
 import { Input } from '../ui/Field'
 import { toastError } from '../../lib/http/apiJson'
+import { emitAppToast } from '../../lib/appToasts'
+import { filesWithNoCopy, noCopyWarning } from './deleteWords'
 
 /** Per-scope plain-text description rendered above the file area as a
  * dismissable-feeling info banner. Kept short so it fits in one line on
@@ -64,7 +66,7 @@ const SCOPE_INFO: Record<ScopeKey, string> = {
   'agent-knowledge':
     'The agent’s reference library: docs, templates and other material a manager keeps. The agent reads these files only when it needs them. Every chat and task sees the same files.',
   'agent-config':
-    'The agent’s settings folder. The persona in agent.md and every .md file in context/ load into every chat and task.',
+    'The agent’s settings folder. Your own instructions in agent.md and every .md file in context/ load into every chat and task. A community agent reads the community’s text first.',
 }
 
 type WSState = ReturnType<typeof useWorkspaceState>['state']
@@ -639,6 +641,11 @@ export default function WorkspaceOverlay({
       const title = failed === total ? (total === 1 ? 'The item was not deleted' : 'The items were not deleted')
         : `${failed} of ${total} items ${failed === 1 ? 'was' : 'were'} not deleted`
       toastError(title)(rejected[0].reason)
+    }
+    const noCopy = settled.reduce((n, r) => n + (r.status === 'fulfilled' ? filesWithNoCopy(r.value) : 0), 0)
+    if (noCopy > 0) {
+      const single = pendingDelete.nodes.length === 1 && pendingDelete.nodes[0].type !== 'dir'
+      emitAppToast({ title: noCopyWarning(noCopy, single), body: '', severity: 'warning' })
     }
     // Once for the whole batch: the listing, open file contents, the bin.
     invalidateAfterDelete(qc, agent)

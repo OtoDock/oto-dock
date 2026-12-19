@@ -1,0 +1,502 @@
+{
+ "a manager, marketing writable": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "manager",
+    "target_username": "alice",
+    "writable_libraries": [
+     [
+      "lib-src",
+      "marketing"
+     ]
+    ]
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:f2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/facts.md"
+    },
+    {
+     "base_hash": "sha256:p2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/shared/lib-src/marketing/plan.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a manager, no library writable": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "manager",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:f2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/facts.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a service session": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "manager",
+    "target_username": "",
+    "writable_libraries": [
+     [
+      "lib-src",
+      "marketing"
+     ]
+    ]
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "a service session with manager provenance": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "knowledge_rw": true,
+    "target_role": "manager",
+    "target_username": "",
+    "writable_libraries": [
+     [
+      "lib-src",
+      "marketing"
+     ]
+    ]
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:f2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/facts.md"
+    },
+    {
+     "base_hash": "sha256:p2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/shared/lib-src/marketing/plan.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "an admin-shared machine, the session's manager": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "session_username": "alice",
+    "target_role": "manager",
+    "target_username": null,
+    "writable_libraries": [
+     [
+      "lib-src",
+      "marketing"
+     ]
+    ]
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:f2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/facts.md"
+    },
+    {
+     "base_hash": "sha256:p2",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "knowledge/shared/lib-src/marketing/plan.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "an editor, marketing writable": {
+  "case": {
+   "base": {
+    "knowledge/facts.md": [
+     "sha256:f1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing-extra/plan.md": [
+     "sha256:e1",
+     1.0
+    ],
+    "knowledge/shared/lib-src/marketing/plan.md": [
+     "sha256:p1",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice",
+    "writable_libraries": [
+     [
+      "lib-src",
+      "marketing"
+     ]
+    ]
+   },
+   "local": [
+    [
+     "knowledge/facts.md",
+     "sha256:f1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing/plan.md",
+     "sha256:p1",
+     1.0
+    ],
+    [
+     "knowledge/shared/lib-src/marketing-extra/plan.md",
+     "sha256:e1",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:f2",
+     "mtime": 1.0,
+     "path": "knowledge/facts.md"
+    },
+    {
+     "hash": "sha256:p2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing/plan.md"
+    },
+    {
+     "hash": "sha256:e2",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/marketing-extra/plan.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ }
+}

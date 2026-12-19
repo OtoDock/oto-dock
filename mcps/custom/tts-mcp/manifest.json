@@ -2,7 +2,7 @@
   "name": "tts-mcp",
   "label": "Text-to-Speech",
   "description": "Voice-over generation from text via the platform's TTS providers: browse voices, mix and match per language and style, save WAV files to the workspace.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "custom",
   "server": {
     "runtime": "python",
@@ -33,7 +33,7 @@
 
   "tool_arg_paths": {
     "generate_speech": {
-      "save_path": { "mode": "write" }
+      "save_path": { "mode": "write", "relative_anchor": "workspace:generated-assets" }
     }
   },
   "skills": [

@@ -35,7 +35,7 @@ class TestValidCosts:
         assert block.rules[0].multiply_by == ""
 
     def test_image_gen_full_block(self):
-        """Round-trip the actual image-gen rule set."""
+        """Round-trip a rule set shaped like a picture tool's (made-up prices)."""
         block = _parse_costs_block({
             "currency": "USD",
             "provider": "image-gen",
@@ -132,6 +132,28 @@ class TestInvalidCosts:
             _parse_costs_block({"currency": "USD", "provider": "x",
                                 "rules": [{"tool": "f", "amount": 1, "multiply_by": 5}]}, "x")
 
+    @pytest.mark.parametrize("most", [0, -1, 2.5, "4", True, None, [4], 10 ** 400, float("inf")])
+    def test_multiply_max_is_a_whole_number_of_one_or_more(self, most):
+        with pytest.raises(ValueError, match=r"rules\[0\].multiply_max"):
+            _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
+                {"tool": "f", "amount": 1, "multiply_by": "n", "multiply_max": most}]}, "x")
+
+    def test_multiply_max_needs_what_it_bounds(self):
+        with pytest.raises(ValueError, match=r"rules\[0\].multiply_max"):
+            _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
+                {"tool": "f", "amount": 1, "multiply_max": 4}]}, "x")
+
+    def test_multiply_max_stands_beside_multiply_by_or_extra(self):
+        block = _parse_costs_block({"currency": "USD", "provider": "p", "rules": [
+            {"tool": "f", "amount": 0, "extra": {"n": 0.5}, "multiply_max": 300}]}, "x")
+        assert block.rules[0].multiply_max == 300
+
+    def test_multiply_max_is_kept_and_absent_is_none_named(self):
+        block = _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
+            {"tool": "f", "amount": 1, "multiply_by": "n", "multiply_max": 4},
+            {"tool": "g", "amount": 1, "multiply_by": "n"}]}, "x")
+        assert [r.multiply_max for r in block.rules] == [4, 0]
+
     def test_duplicate_rules(self):
         with pytest.raises(ValueError, match="duplicates"):
             _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
@@ -171,10 +193,16 @@ class TestListMatchValues:
             _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
                 {"tool": "f", "match": {"k": [["a"]]}, "amount": 1}]}, "x")
 
-    def test_dict_match_value_rejected(self):
-        with pytest.raises(ValueError, match="scalar or a list"):
+    @pytest.mark.parametrize("value", [{}, {"a": 1}, {"present": False}, {"present": 1}, {"present": True, "a": 1}])
+    def test_dict_match_value_rejected(self, value):
+        with pytest.raises(ValueError, match="a scalar, a list of scalars or"):
             _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
-                {"tool": "f", "match": {"k": {"a": 1}}, "amount": 1}]}, "x")
+                {"tool": "f", "match": {"k": value}, "amount": 1}]}, "x")
+
+    def test_the_present_form_parses(self):
+        block = _parse_costs_block({"currency": "USD", "provider": "x", "rules": [
+            {"tool": "f", "match": {"k": {"present": True}}, "amount": 1}]}, "x")
+        assert block.rules[0].match == {"k": {"present": True}}
 
 
 class TestResultHas:

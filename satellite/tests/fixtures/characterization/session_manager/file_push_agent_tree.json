@@ -1,0 +1,173 @@
+[
+ [
+  "a write",
+  {
+   "file_after": "pushed",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f1",
+      "error": "",
+      "mtime_ns": "<MTIME_NS of the written file>",
+      "size": 6,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a write with no command id",
+  {
+   "file_after": "quiet",
+   "frames": []
+  }
+ ],
+ [
+  "a refused engine-home path",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f2",
+      "error": "engine home path is host-local",
+      "reason": "engine_home",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "the same engine-home path again",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f3",
+      "error": "engine home path is host-local",
+      "reason": "engine_home",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a skill under the engine home",
+  {
+   "file_after": "skill",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f4",
+      "error": "",
+      "mtime_ns": "<MTIME_NS of the written file>",
+      "size": 5,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a '..' path",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f5",
+      "error": "path not authorized: unsafe rel_path: '../escape.txt'",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a delete under an unsafe slug",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f6",
+      "error": "path not authorized: unsafe agent_slug: '../a1'",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a delete",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f7",
+      "error": "",
+      "removed": true,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a delete under the engine home",
+  {
+   "file_after": "{}\n",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f7b",
+      "error": "engine home path is host-local",
+      "reason": "engine_home",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "an unknown path kind",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "f8",
+      "error": "path not authorized: unknown path_kind: 'elsewhere'",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ]
+]

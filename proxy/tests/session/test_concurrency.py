@@ -113,9 +113,8 @@ async def test_gate2_veto_denies_without_eviction(env, monkeypatch):
 @pytest.mark.asyncio
 async def test_gate2_veto_last_resort_admits_only_session(env):
     # ZERO tracked sessions + veto: the platform must never hard-lock itself
-    # out — the one session is admitted over both gates (operator policy
-    # 2026-07-06: swap can carry the final session; a slow session beats a
-    # locked-out user).
+    # out — the one session is admitted over both gates (swap can carry the
+    # final session; a slow session beats a locked-out user).
     env["mb"] = 500
     adm = await C.acquire("only", "chat")
     assert adm
@@ -967,3 +966,80 @@ async def test_a_grow_is_debited_while_it_materializes(tmp_path):
     before = concurrency_scan._growin_debit_mb()
     assert await C.grow("s", judged=True)
     assert concurrency_scan._growin_debit_mb() - before >= 60
+
+
+@pytest.mark.asyncio
+async def test_a_paired_wait_gives_up_at_its_bound(monkeypatch):
+    """A task in a paired computer's line gives up its place at the bound."""
+    from core import concurrency_paired
+    monkeypatch.setattr(concurrency_paired, "live", lambda _sid, _m: False)
+    monkeypatch.setattr(concurrency_paired, "room", lambda _m, _est: False)
+    monkeypatch.setattr(concurrency_paired, "_LINE_SLICE_S", 0.01)
+    adm = await C._admit_on_paired("t-paired", "laptop-1", None, blocking=True, speculative=False,
+                                   mcp_config_path="", wait_s=0.05)
+    assert not adm and adm.reason == C.BUSY_WAITED
+    assert "laptop-1" not in concurrency_paired._lines
+
+
+
+@pytest.mark.asyncio
+async def test_a_paired_line_that_moves_is_served(monkeypatch):
+    """Four tasks on a computer that fits one at a time, each holding it two
+    thirds of the bound: the line lasts longer than the bound, but a task
+    ahead starts within it each time, so every task starts."""
+    from core import concurrency_paired
+    busy = {"n": 0}
+    monkeypatch.setattr(concurrency_paired, "room", lambda _m, _est: busy["n"] == 0)
+    monkeypatch.setattr(concurrency_paired, "note_admitted", lambda *_a: busy.__setitem__("n", 1))
+    monkeypatch.setattr(concurrency_paired, "_LINE_SLICE_S", 0.01)
+    cond = asyncio.Condition()
+
+    async def task(n):
+        ok = await concurrency_paired.wait_in_line(f"p{n}", "laptop-2", 100, cond, wait_s=0.6)
+        if ok:
+            await asyncio.sleep(0.4)
+            busy["n"] = 0
+        return ok
+    started = asyncio.get_running_loop().time()
+    assert await asyncio.gather(*(task(n) for n in range(4))) == [True] * 4
+    assert asyncio.get_running_loop().time() - started > 0.6 * 2
+
+# --- a call's wake of a Docker tool: the host's own free memory --------------
+
+@pytest.mark.asyncio
+async def test_a_wake_reads_the_hosts_free_memory_and_is_counted(env, monkeypatch):
+    """A wake needs its estimate above the floor in the host's own free
+    memory (never the proxy's capped room, no swap credit), less what was
+    admitted a moment ago; admitted, it is debited so the next admission
+    reads it, with nothing to release."""
+    from core.sandbox import host_resources
+    host = {"mb": 1900}
+    monkeypatch.setattr(host_resources, "_proc_meminfo_available_bytes", lambda: host["mb"] * 1024 * 1024)
+    env["mb"] = 50   # the proxy's own room: never read for a wake
+    assert await C.admit_wake("tool", 850)
+    assert C._growin_debit_mb("") > 800 and C._sessions == {}
+    # 1900 - about 850 already debited - 850 leaves less than the 300 floor.
+    refused = await C.admit_wake("tool-2", 850)
+    assert (refused.ok, refused.reason) == (False, "tool_memory")
+    assert len(concurrency_scan._grow_debits) == 1, "a refused wake debits nothing"
+    host["mb"] = 1149   # 1149 - 850 = 299: under the floor by one
+    concurrency_scan._grow_debits.clear()
+    assert not await C.admit_wake("tool", 850)
+    host["mb"] = 1150
+    assert await C.admit_wake("tool", 850)
+
+
+@pytest.mark.asyncio
+async def test_a_wake_with_no_reading_is_admitted_and_counted(env, monkeypatch):
+    from core.sandbox import host_resources
+    monkeypatch.setattr(host_resources, "_proc_meminfo_available_bytes", lambda: None)
+    assert await C.admit_wake("tool", 850)
+    assert len(concurrency_scan._grow_debits) == 1
+
+
+def test_a_start_nobody_asks_is_counted_from_any_thread(env):
+    import threading
+    worker = threading.Thread(target=C.note_tool_start, args=(400,))
+    worker.start()
+    worker.join()
+    assert [mb for _at, mb, host in concurrency_scan._grow_debits] == [400]

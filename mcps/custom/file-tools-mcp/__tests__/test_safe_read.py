@@ -676,9 +676,10 @@ def test_a_picture_for_a_workbook_is_never_read_from_a_stand_in(swap):
 
 def test_a_picture_for_a_workbook_is_capped_while_it_is_read(swap, monkeypatch):
     import excel
+    from formats.xlsx import drawings
 
     (swap.work / "logo.png").write_bytes(_png_bytes((8, 8)))
-    monkeypatch.setattr(excel, "_IMAGE_MAX_BYTES", 16)
+    monkeypatch.setattr(drawings, "_IMAGE_MAX_BYTES", 16)
     out = _run(excel.handle_write_xlsx({"path": "book.xlsx", "operations": [
         {"op": "add_image", "image_path": "logo.png"}]}))
     assert "over the" in out and not (swap.out / "book.xlsx").exists()

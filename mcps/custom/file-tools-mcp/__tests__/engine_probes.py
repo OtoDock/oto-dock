@@ -189,3 +189,51 @@ def field_document(path: Path, base: str) -> Path:
     path.write_bytes(_patch(buffer.getvalue(), {"word/settings.xml": lambda t: t.replace(
         "<w:compat", '<w:updateFields w:val="true"/><w:compat', 1)}, {}))
     return path
+
+
+def dde_book(path: Path, base: str) -> Path:
+    """A workbook with DDE links whose topic is a document on the listener:
+    a link formula, a DDE() call and an external link part, as Excel and
+    LibreOffice write them."""
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.active["A1"] = f"=soffice|'{base}/dde-formula.ods'!'Sheet1.A1'"
+    book.active["A2"] = f'=DDE("soffice","{base}/dde-function.ods","Sheet1.A1")'
+    buffer = io.BytesIO()
+    book.save(buffer)
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    link = (f'<externalLink xmlns="{main}"><ddeLink ddeService="soffice" ddeTopic="{base}/dde-link.ods">'
+            '<ddeItems><ddeItem name="Sheet1.A1" advise="1"/></ddeItems></ddeLink></externalLink>')
+    data = _patch(buffer.getvalue(), {
+        "[Content_Types].xml": lambda t: t.replace("</Types>", '<Override PartName="/xl/externalLinks/'
+                                                   'externalLink1.xml" ContentType="application/vnd.openxmlformats-'
+                                                   'officedocument.spreadsheetml.externalLink+xml"/></Types>'),
+        "xl/workbook.xml": lambda t: t.replace("</sheets>", f'</sheets><externalReferences><externalReference '
+                                               f'xmlns:r="{R}" r:id="rIdDde"/></externalReferences>', 1),
+        "xl/_rels/workbook.xml.rels": lambda t: t.replace(
+            "</Relationships>", f'<Relationship Id="rIdDde" Type="{REL}externalLink" '
+                                'Target="externalLinks/externalLink1.xml"/></Relationships>'),
+    }, {"xl/externalLinks/externalLink1.xml": link})
+    path.write_bytes(data)
+    return path
+
+
+def dde_document(path: Path, base: str) -> Path:
+    """A document with DDE and DDEAUTO fields whose topic is a document on
+    the listener, its settings asking for every field to update on open."""
+    import docx
+
+    document = docx.Document()
+    document.add_paragraph("before the links")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    fields = "".join(f'<w:p><w:fldSimple w:instr=\' {kind} soffice "{base}/{name}.odt" "Sheet1.A1" \'>'
+                     "<w:r><w:t>linked</w:t></w:r></w:fldSimple></w:p>"
+                     for kind, name in (("DDE", "dde-field"), ("DDEAUTO", "ddeauto-field")))
+    path.write_bytes(_patch(buffer.getvalue(), {
+        "word/document.xml": lambda t: t.replace("<w:sectPr", fields + "<w:sectPr", 1) if f'xmlns:w="{w}"' in t else t,
+        "word/settings.xml": lambda t: t.replace("<w:compat", '<w:updateFields w:val="true"/><w:compat', 1),
+    }, {}))
+    return path

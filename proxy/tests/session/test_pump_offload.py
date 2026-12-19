@@ -26,6 +26,7 @@ from core.events.common_events import (
 )
 from core.events.stream_pump import ChatStreamPump
 from storage import database as task_store
+from tests._chat_store import set_get_conn
 
 
 def _scripted_pump(chat_id: str, events: list[CommonEvent], **kw) -> ChatStreamPump:
@@ -335,7 +336,6 @@ def test_a_connection_failure_fails_the_batch_once(temp_db, monkeypatch, error):
     import psycopg
     import psycopg_pool
 
-    from storage.chat import db_chats
     temp_db.create_chat("po-conn", "user-admin", "a1")
     fallbacks = _batch_fallbacks(monkeypatch)
     exc = (psycopg.OperationalError("server closed the connection unexpectedly")
@@ -344,7 +344,7 @@ def test_a_connection_failure_fails_the_batch_once(temp_db, monkeypatch, error):
     def broken(*a, **kw):
         raise exc
 
-    monkeypatch.setattr(db_chats, "get_conn", broken)
+    set_get_conn(monkeypatch, broken)
     with pytest.raises(type(exc)):
         task_store.add_chat_messages_batch("po-conn", [("assistant", "a", "", ""),
                                                        ("assistant", "b", "", "")])
@@ -378,7 +378,7 @@ def test_a_commit_with_an_unknown_outcome_is_not_written_again(temp_db, monkeypa
 
             yield _Conn()
 
-    monkeypatch.setattr(db_chats, "get_conn", failing_commit)
+    set_get_conn(monkeypatch, failing_commit)
     with pytest.raises(psycopg.OperationalError):
         task_store.add_chat_messages_batch("po-commit", [("assistant", "once", "", "")])
     assert fallbacks == []
@@ -411,10 +411,10 @@ def test_a_search_rebuild_that_cannot_connect_keeps_the_batch(temp_db, monkeypat
             raise psycopg_pool.PoolTimeout("couldn't get a connection")
         return real(*a, **kw)
 
-    monkeypatch.setattr(db_chats, "get_conn", first_only)
+    set_get_conn(monkeypatch, first_only)
     monkeypatch.setattr(db_chats, "_rebuild_warned_at", 0.0)
     last = task_store.add_chat_messages_batch("po-search", [("assistant", "landed", "", "")])
-    monkeypatch.setattr(db_chats, "get_conn", real)
+    set_get_conn(monkeypatch, real)
     rows = task_store.get_chat_messages("po-search")
     assert [r["content"] for r in rows] == ["landed"]
     assert last == rows[-1]["id"]
@@ -449,10 +449,10 @@ def test_a_pool_timeout_before_the_commit_is_tried_once_more(temp_db, monkeypatc
             raise psycopg_pool.PoolTimeout("couldn't get a connection")
         return real(*a, **kw)
 
-    monkeypatch.setattr(db_chats, "get_conn", busy_once)
+    set_get_conn(monkeypatch, busy_once)
     last = task_store.add_chat_messages_batch("po-retry", [("assistant", "a", "", ""),
                                                            ("assistant", "b", "", "")])
-    monkeypatch.setattr(db_chats, "get_conn", real)
+    set_get_conn(monkeypatch, real)
     rows = task_store.get_chat_messages("po-retry")
     assert [r["content"] for r in rows] == ["a", "b"] and last == rows[-1]["id"]
     assert fallbacks == []
@@ -463,7 +463,6 @@ def test_a_cancel_before_the_commit_is_not_sent_again(temp_db, monkeypatch):
     busy pool: the batch raises at once instead of holding the lane twice."""
     import psycopg
 
-    from storage.chat import db_chats
     temp_db.create_chat("po-cancel", "user-admin", "a1")
     calls = {"n": 0}
 
@@ -471,7 +470,7 @@ def test_a_cancel_before_the_commit_is_not_sent_again(temp_db, monkeypatch):
         calls["n"] += 1
         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
-    monkeypatch.setattr(db_chats, "get_conn", cancelled)
+    set_get_conn(monkeypatch, cancelled)
     with pytest.raises(psycopg.errors.QueryCanceled):
         task_store.add_chat_messages_batch("po-cancel", [("assistant", "a", "", "")])
     assert calls["n"] == 1
@@ -548,3 +547,87 @@ def test_a_stored_binding_read_at_the_turn_start_outlives_the_close(
                between=lambda: subscription_store.delete_session_binding("sess-usage-s"))
     row = usage_rows[0]
     assert (row["source_key"], row["user_sub"], row["scope"]) == ("sub-s", "local:alice", "user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_only", [True, False], ids=["shared-only", "shared-chat"])
+async def test_a_shared_chats_turn_start_says_whose_turn_runs(temp_db, monkeypatch, shared_only):
+    """Every page of a shared chat learns at the turn's start whose turn runs
+    there (its line); a person's own chat and a pump already done send none."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    from core.session.visibility import shared_chat_owner
+    from services.notifications import notification_manager
+    from storage.agents import agent_store
+    from storage.pg import get_conn
+    slug = f"po-shared-{shared_only}"
+    agent_store.create_agent(slug, "Pump Shared", default_scope="agent" if shared_only else "user",
+                             collaborative=not shared_only)
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username='admin' WHERE sub='user-admin'")
+        conn.commit()
+    sent: list[tuple] = []
+    monkeypatch.setattr(notification_manager, "broadcast_chat_status",
+                        lambda owner, cid, status, agent="", turn_for=None:
+                        sent.append((cid, status, turn_for)))
+    session_state.set_session_security("s-po-turn", SecurityContext(
+        role="manager", username="admin", agent=slug, is_admin_agent=False))
+    cases = [(f"po-shared-{shared_only}-chat", shared_chat_owner(slug), True),
+             (f"po-own-{shared_only}-chat", "user-admin", not shared_only)]
+    for cid, owner, _ in cases:
+        temp_db.create_chat(cid, owner, slug)
+    try:
+        for cid, _owner, _ in cases:
+            pump = _idle_pump(cid)
+            pump.session_id = "s-po-turn"
+            pump._submit_turn_start()
+            assert await chat_writer.drain(cid, timeout=5)
+            pump.producer.cancel()
+        line = {"sub": "user-admin", "name": "Admin User", "by": "", "meeting": False,
+                "line": "Admin User is working in this chat. Please wait until the agent has finished."}
+        shared_cid = cases[0][0]
+        assert (shared_cid, "streaming", line) in sent
+        own_cid = cases[1][0]
+        if shared_only:
+            # Every chat of a Shared-only agent is shared.
+            assert (own_cid, "streaming", line) in sent
+        else:
+            assert not any(c == own_cid and t for c, _s, t in sent)
+        sent.clear()
+        done = _idle_pump(shared_cid)
+        done.session_id = "s-po-turn"
+        done._submit_turn_start()
+        monkeypatch.setattr(ChatStreamPump, "is_done", property(lambda p: p is done))
+        assert await chat_writer.drain(shared_cid, timeout=5)
+        done.producer.cancel()
+        assert not any(t for _c, _s, t in sent)
+    finally:
+        session_state._session_security.pop("s-po-turn", None)
+
+
+@pytest.mark.asyncio
+async def test_a_meetings_turn_start_says_its_convener_runs_a_meeting(temp_db, monkeypatch):
+    """A meeting's pump on a shared chat announces its convener's line, as a
+    meeting."""
+    from core.session import session_kind
+    from core.session.visibility import shared_chat_owner
+    from services.notifications import notification_manager
+    from storage.agents import agent_store
+    slug = "po-meeting"
+    agent_store.create_agent(slug, "Pump Meeting", default_scope="agent", collaborative=True)
+    sent: list[tuple] = []
+    monkeypatch.setattr(notification_manager, "broadcast_chat_status",
+                        lambda owner, cid, status, agent="", turn_for=None, turn_over=False:
+                        sent.append((cid, status, turn_for)))
+    cid = "po-meeting-chat"
+    temp_db.create_chat(cid, shared_chat_owner(slug), slug)
+    pump = _idle_pump(cid)
+    pump.session_id = "meeting-mtg-po"
+    pump.source_type = session_kind.MEETING.source_type
+    pump.convener = "user-admin"
+    pump._submit_turn_start()
+    assert await chat_writer.drain(cid, timeout=5)
+    pump.producer.cancel()
+    assert (cid, "streaming", {"sub": "user-admin", "name": "Admin User", "by": "", "meeting": True,
+                               "line": "Admin User is running a meeting in this chat. "
+                                       "Please wait until the meeting has ended."}) in sent

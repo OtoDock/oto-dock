@@ -1,6 +1,6 @@
 """The route lists a session's tokens are judged by (``middleware._session_refusal``):
 every session token's list (``SESSION_ROUTES``: the routes the platform's
-tools and hooks call, and no other), the Docker tools' callback token's five
+tools and hooks call, and no other), the Docker tools' callback token's six
 routes, and the two narrower lists of an EXTERNAL session (a phone caller who
 is not a platform user) and of the wrap-up after a conversation.
 
@@ -97,7 +97,9 @@ EXTERNAL_BLOCKED_DETAIL = "This endpoint is not available to external sessions"
 WRAPUP_BLOCKED_DETAIL = "This endpoint is not available after a conversation"
 SESSION_DEAD_DETAIL = "Session is no longer active"
 SESSION_ROUTE_DETAIL = "A session's token does not reach this route"
-CALLBACK_OUTSIDE_DETAIL = "A tool's callback token works only on the file callbacks"
+CALLBACK_OUTSIDE_DETAIL = "A tool's callback token works only on the tool callbacks"
+PERSON_ROUTES_DETAIL = ("This change needs a person. The agent puts a card in the chat for it, or a person makes "
+                        "it in the dashboard.")
 
 # --- every session token's list ----------------------------------------------
 #
@@ -134,7 +136,7 @@ _SESSION_ROWS: list[tuple[str, frozenset[str]]] = [
      r"image-gen-failed|media|url|ui)", _POST),
     # display-mcp's apps and files hooks.
     (r"/v1/hooks/apps/(pin|unpin|list|rollback|describe|export|import|push|state|open|deploy|"
-     r"check|screenshot|status|preview|logs|restart|purge)", _POST),
+     r"check|screenshot|status|preview|logs|restart|purge|item-chat)", _POST),
     (r"/v1/hooks/files/(pin|unpin)", _POST),
     # The credential gateway (api/mcp/gateway.py).
     (r"/v1/mcp-gateway/[^/]+/.*", frozenset({"GET", "POST", "DELETE"})),
@@ -168,13 +170,14 @@ _SESSION_ROWS: list[tuple[str, frozenset[str]]] = [
     (r"/v1/delegation/sessions", _GET),
     (rf"/v1/delegation/sessions/{_ID}/peek", _GET),
     (r"/v1/delegation/notebook", frozenset({"GET", "POST"})),
+    (rf"/v1/delegation/notebook/{_ID}", frozenset({"DELETE"})),
     (r"/v1/chats/agent-move", _POST),
     # memory-mcp and the wrap-up; agent-config-mcp's memory settings.
     (r"/v1/internal/memory/op", _POST),
     (rf"/v1/internal/memory/agent-settings/{_A}", frozenset({"GET", "PATCH"})),
     # checks-mcp.
     (rf"/v1/agents/{_A}/checks", _GET),
-    (rf"/v1/agents/{_A}/(checks|user-checks)/{_ID}", frozenset({"PUT", "DELETE"})),
+    (rf"/v1/agents/{_A}/user-checks/{_ID}", frozenset({"PUT", "DELETE"})),
     (r"/v1/checks/attached", _GET),
     (r"/v1/checks/(attach|detach|run)", _POST),
     # agent-config-mcp.
@@ -182,15 +185,19 @@ _SESSION_ROWS: list[tuple[str, frozenset[str]]] = [
     (rf"/v1/agents/{_A}", frozenset({"PATCH"})),
     (rf"/v1/agents/{_A}/files", _GET),
     (rf"/v1/agents/{_A}/files/config/agent\.md", frozenset({"PUT"})),
-    (rf"/v1/agents/{_A}/outside", frozenset({"GET", "PUT"})),
-    (rf"/v1/agents/{_A}/tool-limits", frozenset({"GET", "PUT"})),
+    (rf"/v1/agents/{_A}/outside", _GET),
+    (rf"/v1/agents/{_A}/tool-limits", _GET),
     (rf"/v1/agents/{_A}/complete-setup", _POST),
-    (rf"/v1/agents/{_A}/knowledge-attachments", frozenset({"GET", "PUT"})),
-    (rf"/v1/agents/{_A}/knowledge-attachments/{_ID}", frozenset({"DELETE"})),
-    (rf"/v1/agents/{_A}/knowledge-library", frozenset({"PUT"})),
+    (rf"/v1/agents/{_A}/knowledge-attachments", _GET),
     (r"/v1/knowledge-libraries", _GET),
     (r"/v1/departments", _GET),
     (rf"/v1/agents/{_A}/reload-session", _POST),
+    # A tool's own job (services/tool_jobs): its open with the session's pass,
+    # its beat, hand-on and end with the job's key besides.
+    (rf"/v1/agents/{_A}/tool-jobs", _POST),
+    (rf"/v1/agents/{_A}/tool-jobs/{_ID}/(beat|hand-on|finish|collected)", _POST),
+    # The record of a job's work its tool named for a later call (a draft's id).
+    (rf"/v1/agents/{_A}/tool-jobs/kept/[A-Za-z0-9._:-]{{1,120}}", _GET),
     # agent-creator-mcp.
     (r"/v1/community/(agents|departments)", _GET),
     (r"/v1/cards", _POST),
@@ -227,7 +234,7 @@ _SESSION_ROWS: list[tuple[str, frozenset[str]]] = [
     (rf"/v1/phone/calls/{_ID}", _GET),
     (rf"/v1/phone/calls/{_ID}/wait", _GET),
     (rf"/v1/phone/calls/{_ID}/answer", _POST),
-    # Agents calling apps (APPS.md "Agents call apps": the agent's shell and
+    # Agents calling apps (the agent's shell and
     # outside-apps-mcp with the session's token).
     (rf"/v1/apps/{_UUID}/api(/.*)?", frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})),
     (rf"/v1/apps/{_UUID}/platform/(?!ws$)[A-Za-z0-9_.-]+", _POST),
@@ -237,6 +244,35 @@ _SESSION_ROWS: list[tuple[str, frozenset[str]]] = [
 SESSION_ROUTES: list[tuple[re.Pattern, frozenset[str]]] = [
     (re.compile(pattern), methods) for pattern, methods in _SESSION_ROWS
 ]
+
+# --- the routes a person's press or the dashboard takes ------------------------
+#
+# The changes an agent makes to its own setup only through a person: its
+# outside people, its tool limits, its shared library, its libraries'
+# attachments and its checks. None is on a session's list above, so a
+# session's pass never makes them, from its tool or its shell; the agent's
+# tool puts a card in the chat (``api/cards``) and the press runs the route
+# with the presser's own sign-in. This list decides nothing: it only gives
+# the off-list refusal its sentence (``PERSON_ROUTES_DETAIL``).
+_PERSON_ROWS: list[tuple[str, frozenset[str]]] = [
+    (rf"/v1/agents/{_A}/outside", frozenset({"PUT"})),
+    (rf"/v1/agents/{_A}/tool-limits", frozenset({"PUT"})),
+    (rf"/v1/agents/{_A}/knowledge-library", frozenset({"PUT"})),
+    (rf"/v1/agents/{_A}/knowledge-attachments", frozenset({"PUT"})),
+    (rf"/v1/agents/{_A}/knowledge-attachments/{_ID}", frozenset({"DELETE"})),
+    (rf"/v1/agents/{_A}/checks/{_ID}", frozenset({"PUT", "DELETE"})),
+]
+PERSON_ROUTES: list[tuple[re.Pattern, frozenset[str]]] = [
+    (re.compile(pattern), methods) for pattern, methods in _PERSON_ROWS
+]
+
+
+def is_person_route(method: str, path: str) -> bool:
+    """True for a route only a person's press or the dashboard takes."""
+    base = path.split("?", 1)[0]
+    verb = method.upper()
+    return any(verb in methods and pattern.fullmatch(base) for pattern, methods in PERSON_ROUTES)
+
 # --- the tools behind the routes ----------------------------------------------
 #
 # Which first-party tool calls each route of the list, for the session's tool
@@ -263,10 +299,44 @@ def _by(server: str, *functions: str) -> _Tools:
 
 
 _IMAGE_GEN = _by("image-gen-mcp", "generate_image", "edit_image_ai")
+# The tools that propose a change of the agent's own setup: each draws a card.
+SELF_CONFIG_TOOLS = _by("agent-config-mcp", "share_knowledge_folder", "attach_knowledge_library",
+                        "detach_knowledge_library", "set_department", "set_outside_people",
+                        "set_tool_limits") + _by("checks-mcp", "set_check", "delete_check")
 _ENGINE_READERS = _by("agent-config-mcp", "list_available_models", "update_default_model",
                       "update_execution_layers", "update_default_layer", "update_default_execution_mode")
 _PUT, _PATCH, _DELETE = frozenset({"PUT"}), frozenset({"PATCH"}), frozenset({"DELETE"})
+# A route several settings share: which first-party tools send each field of
+# its body. A session's pass sends only these fields there, and under a tool
+# limit only the fields an allowed tool sends (``session_route_refusal`` with
+# the request's ``words``, asked by the route's handler once it read its
+# body). The route's row of ``ROUTE_TOOLS`` is built from its map, so the
+# map is the one list of the route's tools. A test reads the tools' own
+# sources for the map.
+_AGENT_SETTINGS_FIELDS: dict[str, _Tools] = {
+    "display_name": _by("agent-config-mcp", "update_display_name"),
+    "description": _by("agent-config-mcp", "update_description"),
+    "color": _by("agent-config-mcp", "update_color"),
+    "default_scope": _by("agent-config-mcp", "update_default_scope", "set_visibility_mode"),
+    "collaborative": _by("agent-config-mcp", "set_visibility_mode"),
+    "default_model": _by("agent-config-mcp", "update_default_model"),
+    "execution_paths": _by("agent-config-mcp", "update_execution_layers", "update_default_layer"),
+    "local_only_engines": _by("agent-config-mcp", "update_execution_layers"),
+    "default_execution_mode": _by("agent-config-mcp", "update_default_execution_mode"),
+}
+_FIELD_ROWS: list[tuple[str, frozenset[str], dict[str, _Tools]]] = [
+    (rf"/v1/agents/{_A}", _PATCH, _AGENT_SETTINGS_FIELDS),
+]
+
+
+def _tools_of(fields: dict[str, _Tools]) -> _Tools:
+    """The tools a field map names, each once, in the map's order."""
+    return tuple(dict.fromkeys(tool for tools in fields.values() for tool in tools))
+
+
 _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
+    # The record of a job's work a later call names (a draft's id, read by its finish).
+    (rf"/v1/agents/{_A}/tool-jobs/kept/[A-Za-z0-9._:-]{{1,120}}", _GET, _by("video-gen-mcp", "finish_video")),
     # The stdio tools' callbacks.
     (r"/v1/hooks/file", _POST, _by("display", "send_file") + _IMAGE_GEN),
     (r"/v1/hooks/images", _POST, _by("display", "display_images") + _IMAGE_GEN),
@@ -282,7 +352,8 @@ _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
         ("describe", "describe_app"), ("export", "export_app"), ("import", "import_app"),
         ("push", "app_push"), ("state", "app_state"), ("open", "open_app"), ("deploy", "deploy_app"),
         ("check", "check_app"), ("screenshot", "screenshot_app"), ("status", "deploy_status"),
-        ("preview", "preview_app"), ("logs", "app_logs"), ("restart", "restart_app"), ("purge", "purge_app"))),
+        ("preview", "preview_app"), ("logs", "app_logs"), ("restart", "restart_app"), ("purge", "purge_app"),
+        ("item-chat", "link_item"))),
     (r"/v1/hooks/files/pin", _POST, _by("display", "pin_file")),
     (r"/v1/hooks/files/unpin", _POST, _by("display", "unpin_file")),
     # display's live tools' REST twins (app_proxy.push_rest, state_rest), which the shell calls.
@@ -337,6 +408,7 @@ _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
     (rf"/v1/delegation/sessions/{_ID}/peek", _GET, _by("delegation-mcp", "peek_session")),
     (r"/v1/delegation/notebook", _GET, _by("delegation-mcp", "notebook_read")),
     (r"/v1/delegation/notebook", _POST, _by("delegation-mcp", "notebook_post")),
+    (rf"/v1/delegation/notebook/{_ID}", _DELETE, _by("delegation-mcp", "notebook_remove")),
     (r"/v1/chats/agent-move", _POST, _by("delegation-mcp", "move_chat")),
     # memory-mcp; agent-config-mcp's memory settings.
     (r"/v1/internal/memory/op", _POST, _by("memory-mcp", "memory")),
@@ -345,8 +417,6 @@ _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
      _by("agent-config-mcp", "update_user_memory_enabled", "update_agent_memory_enabled")),
     # checks-mcp.
     (rf"/v1/agents/{_A}/checks", _GET, _by("checks-mcp", "list_checks")),
-    (rf"/v1/agents/{_A}/checks/{_ID}", _PUT, _by("checks-mcp", "set_check")),
-    (rf"/v1/agents/{_A}/checks/{_ID}", _DELETE, _by("checks-mcp", "delete_check")),
     (rf"/v1/agents/{_A}/user-checks/{_ID}", _PUT, _by("checks-mcp", "create_private_check")),
     (rf"/v1/agents/{_A}/user-checks/{_ID}", _DELETE, _by("checks-mcp", "delete_private_check")),
     (r"/v1/checks/attached", _GET, _by("checks-mcp", "list_checks")),
@@ -355,30 +425,23 @@ _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
     (r"/v1/checks/run", _POST, _by("checks-mcp", "run_check")),
     # agent-config-mcp.
     (rf"/v1/agents/{_A}/info", _GET, _by("agent-config-mcp", "get_agent_config") + _ENGINE_READERS),
-    (rf"/v1/agents/{_A}", _PATCH, _by(
-        "agent-config-mcp", "update_display_name", "update_description", "update_color", "update_default_scope",
-        "set_visibility_mode", "update_default_model", "update_execution_layers", "update_default_layer",
-        "update_default_execution_mode", "set_department")),
+    # The routes several settings share: a row's tools are its field map's.
+    *((pattern, methods, _tools_of(fields)) for pattern, methods, fields in _FIELD_ROWS),
     (rf"/v1/agents/{_A}/files", _GET, _by("agent-config-mcp", "list_context_files")),
     (rf"/v1/agents/{_A}/files/config/agent\.md", _PUT, _by("agent-config-mcp", "update_persona")),
     (rf"/v1/agents/{_A}/outside", _GET, _by("agent-config-mcp", "get_outside_people", "set_outside_people")),
-    (rf"/v1/agents/{_A}/outside", _PUT, _by("agent-config-mcp", "set_outside_people")),
     (rf"/v1/agents/{_A}/tool-limits", _GET, _by("agent-config-mcp", "get_tool_limits")),
-    (rf"/v1/agents/{_A}/tool-limits", _PUT, _by("agent-config-mcp", "set_tool_limits")),
     (rf"/v1/agents/{_A}/complete-setup", _POST, _by("agent-config-mcp", "complete_setup")),
     (rf"/v1/agents/{_A}/knowledge-attachments", _GET, _by("agent-config-mcp", "list_knowledge_libraries")),
-    (rf"/v1/agents/{_A}/knowledge-attachments", _PUT, _by("agent-config-mcp", "attach_knowledge_library")),
-    (rf"/v1/agents/{_A}/knowledge-attachments/{_ID}", _DELETE, _by("agent-config-mcp", "detach_knowledge_library")),
-    (rf"/v1/agents/{_A}/knowledge-library", _PUT, _by("agent-config-mcp", "share_knowledge_folder")),
     (r"/v1/knowledge-libraries", _GET, _by("agent-config-mcp", "list_knowledge_libraries")),
     (r"/v1/departments", _GET, _by("agent-config-mcp", "set_department") + _by("agent-creator-mcp", "list_departments")),
     (rf"/v1/agents/{_A}/reload-session", _POST, _by("agent-config-mcp", "reload_session", "switch_account")),
     # agent-creator-mcp; settings-mcp shares the cards.
-    (r"/v1/community/(agents|departments)", _GET, _by("agent-creator-mcp", "search_community_agents")),
+    (r"/v1/community/(agents|departments)", _GET, _by("agent-creator-mcp", "search_community_agents", "list_building_blocks")),
     (r"/v1/cards", _POST, _by("agent-creator-mcp", "propose_install", "propose_department_install", "propose_move")
-     + _by("settings-mcp", "show_card")),
+     + _by("settings-mcp", "show_card") + SELF_CONFIG_TOOLS),
     (rf"/v1/cards/{_ID}", _GET, _by("agent-creator-mcp", "check_card") + _by("settings-mcp", "check_card")),
-    (r"/v1/agents/local-template/building-blocks", _GET, _by("agent-creator-mcp", "list_building_blocks")),
+    (r"/v1/agents/local-template/building-blocks", _GET, _by("agent-creator-mcp", "list_building_blocks", "search_community_agents")),
     (r"/v1/agents/local-template/validate", _POST, _by("agent-creator-mcp", "validate_agent_template")),
     (r"/v1/agents/install-from-local-template", _POST, _by("agent-creator-mcp", "create_agent")),
     # mcps-mcp.
@@ -425,10 +488,14 @@ _ROUTE_TOOL_ROWS: list[tuple[str, frozenset[str], _Tools]] = [
 ROUTE_TOOLS: list[tuple[re.Pattern, frozenset[str], _Tools]] = [
     (re.compile(pattern), methods, tools) for pattern, methods, tools in _ROUTE_TOOL_ROWS
 ]
+ROUTE_FIELDS: list[tuple[re.Pattern, frozenset[str], dict[str, _Tools]]] = [
+    (re.compile(pattern), methods, fields) for pattern, methods, fields in _FIELD_ROWS
+]
 # The Docker tools' callbacks (``server.proxy_callbacks``: file-tools,
-# video-tools), the five POST routes a callback token reaches, on either
-# listener (the container arrives on the public one).
-CALLBACK_ROUTES = re.compile(r"/v1/hooks/(resolve-path|file|file-written|document-preview|images)")
+# video-tools), the six POST routes a callback token reaches, on either
+# listener (the container arrives on the public one): the five file callbacks
+# and the listen hook a tool asks before it hands the model sound.
+CALLBACK_ROUTES = re.compile(r"/v1/hooks/(resolve-path|file|file-written|document-preview|images|listen)")
 
 
 def _bearer_jwt(request) -> str:
@@ -485,6 +552,11 @@ def is_session_endpoint_allowed(method: str, path: str, agent: str) -> bool:
     return False
 
 
+#: A field of a shared route that no tool of the platform sends. A person
+#: makes the change: some of these fields are an admin's, not a manager's.
+FIELD_REFUSED = "A session cannot change this setting. A person changes it in the agent's settings."
+
+
 def route_tools(method: str, path: str) -> tuple[tuple[str, str], ...]:
     """The first-party tools that call ``method path`` (``ROUTE_TOOLS``,
     the first row that takes it), ``()`` for a route no row names."""
@@ -496,22 +568,41 @@ def route_tools(method: str, path: str) -> tuple[tuple[str, str], ...]:
     return ()
 
 
-def session_route_refusal(method: str, path: str, ctx) -> str:
+def session_route_refusal(method: str, path: str, ctx, words=None) -> str:
     """The sentence the session's tool limits refuse ``method path`` with,
     "" when it may go on: the route's tools against the registered
     context's pairs (``SecurityContext.tool_limits``), judged as the hook
     judges the tool call (``tool_limits.route_refusal``). A route no row
-    names, and a session with no context, are open."""
+    names, and a session with no context, are open.
+
+    ``words``: the fields the request sends on a route several settings
+    share (``ROUTE_FIELDS``), passed by its handler once it read its body.
+    Each must be a field a first-party tool sends there (else
+    ``FIELD_REFUSED``, limit or not), and under a limit one an allowed tool
+    sends."""
+    from services.mcp import tool_limits
+    if words is not None:
+        base = path.split("?", 1)[0]
+        verb = method.upper()
+        fields = next((f for pattern, methods, f in ROUTE_FIELDS
+                       if verb in methods and pattern.fullmatch(base)), None)
+        if fields is not None:
+            for word in words:
+                if word not in fields:
+                    return FIELD_REFUSED
+                refusal = tool_limits.route_refusal(getattr(ctx, "tool_limits", ()), fields[word]) if ctx else ""
+                if refusal:
+                    return refusal
+            return ""
     tools = route_tools(method, path)
     if not tools or ctx is None:
         return ""
-    from services.mcp import tool_limits
     return tool_limits.route_refusal(getattr(ctx, "tool_limits", ()), tools)
 
 
 def is_callback_endpoint_allowed(method: str, path: str) -> bool:
     """True if a Docker tool's callback token may call ``method path``: a
-    POST to one of the five file callbacks."""
+    POST to one of the six tool callbacks."""
     base = path.split("?", 1)[0]
     return method.upper() == "POST" and CALLBACK_ROUTES.fullmatch(base) is not None
 

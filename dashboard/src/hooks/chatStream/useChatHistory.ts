@@ -3,11 +3,13 @@
 // load would erase carried over), a delta merged into the rows the view
 // holds, a history held for the live_state that follows it so a generating
 // chat paints once, and the live_state rebuild of a turn joined mid-way.
-import { useCallback, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { useChatStore } from '@/store/chatStore'
-import { continuesAbove, dbMessagesToDisplay, finishedBubble, latestCostBilled, toolFeesOf, withPlanRows } from '../../lib/messageBlocks'
+import { continuesAbove, dbMessagesToDisplay, finishedBubble, latestCostBilled, nudgeNote, toolFeesOf, withPlanRows } from '../../lib/messageBlocks'
+import { carryRenderKeys } from '../../lib/chat/storedBubbles'
 import { markRunningBackground, runningBackgroundOf } from '../../lib/chat/runningBackground'
 import { isForShownChat } from '../../lib/chat/shownChat'
+import { CHAT_PHASE } from '../../lib/status/chat'
 import { HOOK_ITEM, SYSTEM_SUBTYPE, type ChatCostWire, type DbMessageRow, type LiveStateFrame, type MeetingRestore } from '../../api/wireEvents'
 import type { WsCallbacks } from '../useDashboardWs.types'
 import type { DisplayMessage } from '../../components/chat/types'
@@ -22,7 +24,9 @@ import type { StreamCore } from './core'
  * would erase the prompt until the next reload. Empty `stream-<ts>`
  * assistant placeholders are never carried (streaming re-mints its bubble).
  */
-function withCarriedUserBubbles(prev: DisplayMessage[], displayMsgs: DisplayMessage[]): DisplayMessage[] {
+function withCarriedUserBubbles(prev: DisplayMessage[], rebuilt: DisplayMessage[]): DisplayMessage[] {
+  // A bubble on screen that the rows rebuilt keeps its key (carryRenderKeys).
+  const displayMsgs = carryRenderKeys(prev, rebuilt)
   const carried: DisplayMessage[] = []
   for (let i = prev.length - 1; i >= 0; i--) {
     const m = prev[i]
@@ -87,23 +91,26 @@ export function useChatHistory(core: StreamCore, deps: {
   // Every DB history seed (the interactive rich-view toggle, the persisted-
   // rows nudge) re-derives the flag from the newest row when the server gave
   // no word for the chat (an older server), like onChatHistory.
-  const seedDbHistory = useCallback((rows: DbMessageRow[], hasMore: boolean) => {
-    seedDbRows(rows, hasMore)
+  const seedDbHistory = useCallback((rows: DbMessageRow[], hasMore: boolean, merge = false) => {
+    seedDbRows(rows, hasMore, merge)
     if (costWordRef.current) return
-    const billedNewest = latestCostBilled(rows)
+    const held = rawRowsRef.current
+    const billedNewest = latestCostBilled(held)
     setCostBilled(billedNewest)
     // No chat total rides a seed: a metered chat keeps the money it showed,
     // a subscription chat shows the fees its rows carry.
-    const fees = toolFeesOf(rows)
+    const fees = toolFeesOf(held)
     setToolCost(fees)
     setBilledCost((prev) => (billedNewest ? prev : fees))
-  }, [seedDbRows, setBilledCost, setCostBilled, setToolCost])
+  }, [seedDbRows, rawRowsRef, setBilledCost, setCostBilled, setToolCost])
 
   // A history frame whose live attach follows (`live_pending`): its rebuilt
   // rows wait here for the turn's live_state, so opening a generating chat
   // paints once (the rows and the live answer together, the timer already
   // running). Painted as they are by the next history frame, done, error,
-  // abort or the timer; dropped on a chat switch.
+  // abort, the chat's ready or the timer, and at once when the chat is ready
+  // already (its turn ended before the history came); dropped on a chat
+  // switch.
   const heldHistoryRef = useRef<{ chatId: string; msgs: DisplayMessage[];
                                   timer: ReturnType<typeof setTimeout> } | null>(null)
 
@@ -139,7 +146,14 @@ export function useChatHistory(core: StreamCore, deps: {
     }, HELD_HISTORY_MS)
     heldHistoryRef.current = { chatId: cid, msgs, timer }
     historyHeldRef.current = true
+    if (useChatStore.getState().byChat[cid]?.status === CHAT_PHASE.READY) paintHeldHistory()
   }
+  const paintHeldRef = useRef(paintHeldHistory)
+  useLayoutEffect(() => { paintHeldRef.current = paintHeldHistory })
+  useEffect(() => useChatStore.subscribe((st) => {
+    const held = heldHistoryRef.current
+    if (held && st.byChat[held.chatId]?.status === CHAT_PHASE.READY) paintHeldRef.current()
+  }), [])
 
   const callbacks: Pick<WsCallbacks, 'onChatHistory' | 'onChatHistoryDelta' | 'onLiveState'> = {
     onChatHistory: (data) => {
@@ -285,7 +299,11 @@ export function useChatHistory(core: StreamCore, deps: {
       if (data.live_pending) {
         holdHistory(data.chat_id, displayMsgs)
       } else {
+        // No turn runs: the timer and the chat's state as a history frame
+        // without a live attach leaves them.
         setMessages((prev) => withCarriedUserBubbles(prev, displayMsgs))
+        setTurnStartTime(null)
+        useChatStore.getState().setReady(data.chat_id)
       }
       if (data.total_cost) setTotalCost(data.total_cost)
       const cost = costOf(data.restore?.cost, rows)
@@ -380,9 +398,16 @@ export function useChatHistory(core: StreamCore, deps: {
             // with no metadata, which the rows merge the same way).
             const above = updated[updated.length - 1]
             const [first, ...rest] = newMsgs
-            const joined = first && above && !finishedBubble(above) && continuesAbove(above, first)
-              ? [{ ...first, continuation: true }, ...rest]
-              : newMsgs
+            const goesOn = !!first && !!above && !finishedBubble(above) && continuesAbove(above, first)
+            // A review whose nudge line alone is saved: the rows draw the
+            // review as one bubble that starts with that line, so the live
+            // part fills it, as a reload would draw it.
+            if (goesOn && above.blocks.length > 0 && above.blocks.every((b) => nudgeNote(b) !== null)) {
+              const merged = { ...above, blocks: [...above.blocks, ...first.blocks] }
+              if (rest.length === 0) currentMsgRef.current = merged
+              return [...updated.slice(0, -1), merged, ...rest]
+            }
+            const joined = goesOn ? [{ ...first, continuation: true }, ...rest] : newMsgs
             return [...updated, ...joined]
           })
         }

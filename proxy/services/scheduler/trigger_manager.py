@@ -25,11 +25,13 @@ from auth import roles
 from core.session import visibility as _vis
 from services.infra import external_data
 from services.scheduler import task_kinds
-from storage import database as task_store, db_apps
+from storage import database as task_store
+from storage.apps import db_apps
 from storage.automation import notification_severity, notification_store, trigger_store
 
 if TYPE_CHECKING:
     from auth.webhook_providers.base import NormalizedEvent
+    from services.scheduler.shared import TaskDefinition
 
 logger = logging.getLogger("otodock.triggers")
 
@@ -174,7 +176,7 @@ def _check_notify_reach(
         return
     if target_scope == "global":
         raise TriggerValidationError(
-            "notifying every user (notify_target_scope 'global') needs a platform admin"
+            "notifying every user, with notify_target_scope 'global', needs a platform admin"
         )
     if target_scope == _vis.SCOPE_AGENT and target and target != agent:
         raise TriggerValidationError(
@@ -211,8 +213,8 @@ def _validate_task_linkage(
         raise TriggerValidationError(f"task_id {task_id!r} not found")
     if task.get("scope") != trigger_scope:
         raise TriggerValidationError(
-            f"task scope {task.get('scope')!r} does not match trigger scope "
-            f"{trigger_scope!r} (cross-scope linkage forbidden)"
+            f"the task's scope {task.get('scope')!r} is not the trigger's scope "
+            f"{trigger_scope!r}. A trigger and its task share one scope"
         )
     if task.get("agent") != trigger_agent:
         raise TriggerValidationError(
@@ -221,12 +223,12 @@ def _validate_task_linkage(
         )
     if task.get("created_by") != trigger_owner:
         raise TriggerValidationError(
-            "task creator does not match trigger creator (cross-user "
-            "linkage forbidden)"
+            "the task's creator is not the trigger's creator. A trigger "
+            "and its task have one creator"
         )
     if task.get("task_type") != task_kinds.TRIGGER:
         raise TriggerValidationError(
-            f"task task_type must be 'trigger' (got {task.get('task_type')!r}). "
+            f"the task's task_type must be 'trigger', and it is {task.get('task_type')!r}. "
             "Create a trigger-only task with task_type='trigger'."
         )
 
@@ -245,7 +247,7 @@ def _validate_app_linkage(
     debounce_seconds: int,
     require_approval: bool = True,
 ) -> None:
-    """The ``app`` action (APPS.md "Handlers"): the app is a folder app of
+    """The ``app`` action: the app is a folder app of
     the trigger's agent; a shared app takes an agent-scoped trigger, a
     personal app a user-scoped trigger of its owner (the creator of an
     agent-scoped trigger already held editor+, the authority approving the
@@ -277,8 +279,8 @@ def _validate_app_linkage(
     names = _mf.parse_handlers(row).get("on_trigger") or []
     if not handler or handler not in names:
         raise TriggerValidationError(
-            f"handler {handler!r} is not an on_trigger handler of the app "
-            f"(declared: {', '.join(names) or 'none'})")
+            f"handler {handler!r} is not one of the app's on_trigger handlers: "
+            f"{', '.join(names) or 'none'}")
     if int(debounce_seconds or 0):
         raise TriggerValidationError("debounce_seconds must be 0 for an app trigger")
     if require_approval and not task_store.app_actions_approved(row):
@@ -336,9 +338,10 @@ def _validate_subscription_linkage(
     if trigger_scope == "user":
         if sub_scope != "user":
             raise TriggerValidationError(
-                f"this subscription belongs to agent {sub.get('agent')!r}; a "
-                f"user trigger needs a personal subscription: Connected "
-                f"Accounts → Subscribe to events → Subscribe as: Me"
+                f"this subscription belongs to the agent {sub.get('agent')!r}. A "
+                "personal trigger needs a personal subscription. Add one in User "
+                "Settings, Integrations, Connected Accounts: expand the account and "
+                "click Subscribe to events"
             )
         if sub.get("owner") != trigger_owner:
             raise TriggerValidationError(
@@ -347,9 +350,9 @@ def _validate_subscription_linkage(
     elif trigger_scope == "agent":
         if sub_scope != "service":
             raise TriggerValidationError(
-                f"this subscription is personal; an agent trigger needs a "
-                f"subscription created for the agent: Agent Settings → MCPs "
-                f"→ {mcp} → one of its accounts → Subscribe to events"
+                "this subscription is personal. An agent trigger needs a "
+                "subscription made for the agent. Make one in the agent's settings, "
+                f"MCPs, {mcp}: open one of its accounts and choose Subscribe to events"
             )
         if sub.get("agent") != trigger_agent:
             raise TriggerValidationError(
@@ -403,11 +406,10 @@ def _validate_event_filter(
     bad = [e for e in wanted if e not in selected]
     if bad:
         raise TriggerValidationError(
-            f"event_filter.event_type {bad!r} is not one of the events this "
-            f"subscription receives, so the trigger would never fire. Valid "
-            f"event_type values: {sorted(selected)}. (event_type is the event "
-            f"category, e.g. 'Comment'; for the action use subject.type, "
-            f"e.g. 'create'.)"
+            f"event_filter.event_type {bad!r} is not an event this subscription "
+            "receives, so the trigger would never fire. The event_type values it "
+            f"takes: {sorted(selected)}. An event_type is the event's kind, such as "
+            "'Comment'. For the action, use subject.type, such as 'create'."
         )
 
 
@@ -422,7 +424,7 @@ def _audience_word(value: str | None) -> str:
     word = (value or roles.EDITOR).strip()
     if word not in roles.AGENT_ROLES:
         raise TriggerValidationError(
-            f"notify_audience must be one of: {', '.join(roles.AGENT_ROLES)}")
+            f"Who is told must be one of: {', '.join(roles.AGENT_ROLES)}.")
     return word
 
 
@@ -475,7 +477,7 @@ def register_trigger(
         slug = _slugify(name)
         if not slug:
             raise TriggerValidationError(
-                "slug could not be derived from name; supply slug explicitly"
+                "no slug could be made from the name. Give a slug"
             )
     slug = _validate_slug(slug)
 
@@ -518,7 +520,7 @@ def register_trigger(
 
     if event_filter is not None and not isinstance(event_filter, dict):
         raise TriggerValidationError(
-            "event_filter must be an object (equality dict) when supplied"
+            "event_filter must be an object of values to match, when given"
         )
 
     _validate_event_filter(
@@ -862,12 +864,12 @@ def _first_vendor_task_fire(task_id: str, event_id: str) -> bool:
 async def _fire_app_handler(
     trigger_row: dict, body: dict, vendor_event: "NormalizedEvent | None", event_id: str,
 ) -> dict:
-    """The ``app`` action (APPS.md "Handlers"): a durable delivery for the
+    """The ``app`` action: a durable delivery for the
     app's handler carrying the same payload a task would see, plus the
     trigger; ``event_id`` (the caller's ``X-OtoDock-Event-Id``) makes a
     replay a no-op that names the first delivery."""
     from services.apps import app_handlers
-    from storage import db_app_deliveries as deliveries
+    from storage.apps import db_app_deliveries as deliveries
     row = await asyncio.to_thread(task_store.get_app, trigger_row["app_id"])
     if not row:
         raise RuntimeError("the app is gone")
@@ -906,6 +908,8 @@ async def fire_trigger(
         ``notification_manager.fire_notification()``
       - Updates ``fired_count``, ``last_fired_at``, ``last_error`` on the row
       - Errors in one branch don't block the other (partial response)
+      - A vendor's event whose account is gone runs no task: the row's
+        ``last_error`` says why (``EventAccountGone``)
 
     ``vendor_event`` is populated by ``webhook_dispatcher`` for
     vendor-source fires. The normalized event lands in the trigger_payload
@@ -948,14 +952,18 @@ async def fire_trigger(
             if task_run_id:
                 actions.append("task")
         except Exception as e:
-            errors.append(f"task: {e}")
-            logger.exception("Trigger %s task fire failed", trigger_id[:8])
+            if isinstance(e, EventAccountGone):
+                errors.append(str(e))
+                logger.info("Trigger %s: %s", trigger_id[:8], e)
+            else:
+                errors.append(f"task: {e}")
+                logger.exception("Trigger %s task fire failed", trigger_id[:8])
             # A fire that failed did not run the event: another
             # subscription's delivery of it may still run it.
             if vendor_event is not None and event_id:
                 _vendor_task_fires.pop(f"{trigger_row['task_id']}|{event_id}", None)
 
-    # 2b. App handler (APPS.md "Handlers"): the delivery row is the fire;
+    # 2b. App handler: the delivery row is the fire;
     # its verdict lands on the row later (``trigger_store.set_last_error``).
     delivery_id: str | None = None
     if trigger_row.get("app_id"):
@@ -1043,11 +1051,42 @@ def _build_trigger_payload(
         payload["actor"] = dict(vendor_event.actor or {})
         payload["subject"] = dict(vendor_event.subject or {})
         payload["target"] = dict(vendor_event.target or {})
-        # provider_id comes from the subscription row, looked up via trigger_row.
-        # The dispatcher knows it but we already have it on the trigger row
-        # indirectly — webhook_dispatcher passes trigger_source like
-        # "webhook:github/<sub_id>/pull_request", which the agent sees.
+        # A vendor's event alone has its provider_id filled, by the task's
+        # fire (``_judge_event``): what every build of the run reads.
     return payload
+
+
+#: What a trigger records when the account its event came from is gone.
+EVENT_TASK_NOT_RUN = "The task did not run. The account this event came from is no longer connected."
+
+
+class EventAccountGone(RuntimeError):
+    """The account a vendor's event came from is gone: its task does not run."""
+
+    def __init__(self) -> None:
+        super().__init__(EVENT_TASK_NOT_RUN)
+
+
+def _judge_event(task_def: "TaskDefinition", payload: dict, trigger_source: str) -> None:
+    """A vendor's event (its source names the subscription it came through):
+    the payload takes the subscription's provider, as the dispatcher read
+    it from its row, so every build of the run reads the subscription a wake
+    reads (``account_context.run_subscription``); then the one judge, for
+    the identity the run's tools resolve in. Raises ``EventAccountGone``
+    when the account the event came from is gone. Synchronous store reads."""
+    from core.config.task_config_builder import resolve_task_identity
+    from services.mcp import account_context
+    on = account_context.run_subscription(source=trigger_source, trigger_type=task_kinds.TRIGGER_TRIGGER)
+    if on is not None:
+        payload["provider_id"] = on[0]
+    stands = account_context.run_subscription(payload=payload)
+    if stands is None:
+        return
+    run = resolve_task_identity(task_def.agent, task_def.scope, task_def.created_by, cap=task_def.role_cap or "")
+    identity = account_context.credential_identity(
+        task_def.agent, run.creds_user_sub, mount_scope=run.scope, role=run.role)
+    if account_context.subscription_pin(*stands, identity, agent=task_def.agent).state == account_context.GONE:
+        raise EventAccountGone()
 
 
 async def _fire_linked_task(
@@ -1070,12 +1109,14 @@ async def _fire_linked_task(
     # for vendor fires, or {{phone}}/raw-body keys for phone/generic fires.
     context = _build_substitution_context(body, vendor_event)
     final_prompt = _substitute_placeholders(task_def.prompt, context, fence=True) or task_def.prompt
+    payload = _build_trigger_payload(trigger_row, body, vendor_event)
+    await asyncio.to_thread(_judge_event, task_def, payload, trigger_source or "")
     return await scheduler.trigger_task_now(
         task_def,
         trigger_type=task_kinds.TRIGGER_TRIGGER,
         trigger_source=trigger_source or f"trigger:{trigger_row['slug']}",
         prompt_override=final_prompt,
-        trigger_payload=_build_trigger_payload(trigger_row, body, vendor_event),
+        trigger_payload=payload,
     )
 
 

@@ -15,6 +15,7 @@ from storage import database as task_store
 from storage.agents import agent_store
 from storage.chat import chat_pins
 from storage.pg import get_conn
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -201,8 +202,8 @@ def test_task_rows_carry_no_pin(_as):
     cid = _chat(me.sub, chat_id=f"task-run-{uuid.uuid4().hex[:8]}")
     task_store.create_run(cid[len("task-"):], "t-1", AGENT, "schedule", None, "p",
                           scope="user", created_by=me.sub)
-    task_store.update_run(cid[len("task-"):], status="completed", chat_id=cid,
-                          started_at="2026-07-12T00:00:00+00:00")
+    set_status(cid[len("task-"):], status="completed", chat_id=cid,
+               started_at="2026-07-12T00:00:00+00:00")
     _as(me)
     rows = client.get("/v1/chats", params={"agent": AGENT, "kind": "tasks"}).json()["chats"]
     assert [(r["id"], r["pinned"], r["can_pin"]) for r in rows] == [(cid, False, False)]

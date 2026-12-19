@@ -11,6 +11,15 @@ from dataclasses import dataclass
 from core.engine_records import AgentConfig, ResumeVerdict, SpawnPlan
 from core.events.common_events import CommonEvent
 
+#: Why a session may not hand its model sound now (``RemoteEngineAdapter.
+#: sound_refusal``, ``ExecutionLayer.sound_refusal``; "" when it may): its
+#: engine takes none, its current model takes none, a local model server
+#: serves it, or its account is not one sound goes on.
+SOUND_ENGINE = "engine"
+SOUND_MODEL = "model"
+SOUND_ENDPOINT = "endpoint"
+SOUND_ACCOUNT = "account"
+
 
 @dataclass
 class RemoteStartPlan:
@@ -43,7 +52,12 @@ class RemoteStartContext:
     satellite version gates and names it already uses). ``spawn`` is set
     for a session on a compute machine: the engine's layer prepared the
     files in the shared folder and planned the spawn, so the adapter
-    ships the plan and the words the machine reads, nothing to write."""
+    ships the plan and the words the machine reads, nothing to write.
+    ``retention_days`` is the window of an engine's own clean-up of its
+    records on a paired computer (``retention.engine_record_days``, read
+    off the loop; 0 where none was read). ``session_denied`` is what the
+    session itself may not have, for an engine that names its denials
+    (``session_denied_tools``), read off the loop for a paired computer."""
     session_id: str
     machine_id: str
     sat_port: int
@@ -56,6 +70,8 @@ class RemoteStartContext:
     gateway: dict
     cm: object
     spawn: SpawnPlan | None = None
+    retention_days: int = 0
+    session_denied: tuple[str, ...] = ()
 
 
 class RemoteEngineAdapter(ABC):
@@ -93,6 +109,18 @@ class RemoteEngineAdapter(ABC):
     #: consumer per turn); False when the turn stream reads the queue itself
     #: and the shared layer drains stale frames before each turn.
     owns_event_queue: bool = False
+
+    #: True when the engine applies a mode sent while a reply runs (Claude
+    #: Code reads its control frames as it works); False when it applies one
+    #: only at its next reply (Codex's ``turn/start``): then the mode waits for
+    #: that reply's start (``RemoteExecutionLayer.sync_engine_mode``), and the
+    #: session record keeps the mode the running reply runs.
+    takes_mode_during_reply: bool = False
+
+    #: True when the engine picks a model of its own for a start that names
+    #: none (Codex takes its catalog's default, at another price): such a
+    #: start is refused before it reaches the machine.
+    names_its_model: bool = False
 
     # --- spawn ---------------------------------------------------------------
 
@@ -157,6 +185,28 @@ class RemoteEngineAdapter(ABC):
         """Fresh per-turn state before the ``send_message`` frame goes out
         (a per-turn translator and settle controller, the registry prunes, a
         fresh main-turn consumer when the adapter owns the queue)."""
+
+    async def turn_files(self, info, message: str, files: list[dict], *,
+                         late: bool) -> tuple[str, dict]:
+        """The message's own attached files (``TurnInput.files``) on the
+        engine's last word before the ``send_message`` frame: the text and
+        the frame's further fields. ``late``: the files may not be on the
+        machine yet (``upload_inflight``). Default: the path lines in the
+        text are all the engine gets."""
+        return message, {}
+
+    def hears_recording(self, info, files: list[dict]) -> bool:
+        """``ExecutionLayer.hears_recording`` for this engine's session.
+        Default: the engine takes no file as sound."""
+        return False
+
+    async def sound_refusal(self, info) -> str:
+        """Whether this session may hand its model sound now: "" when it
+        may, else why (``SOUND_MODEL``, ``SOUND_ENDPOINT``,
+        ``SOUND_ACCOUNT``). The one answer the send of a person's recording
+        (``turn_files``) and the listen hook ask. Default: the engine takes
+        no sound (``SOUND_ENGINE``)."""
+        return SOUND_ENGINE
 
     @abstractmethod
     def stream_turn(self, info, cm) -> AsyncIterator[CommonEvent]:

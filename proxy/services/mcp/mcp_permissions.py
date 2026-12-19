@@ -20,9 +20,16 @@ non-destructive AND closed-world, both sent → ``standard``; anything else →
 way. A tool that sent no hints, or whose
 list the platform never read, takes the manifest's ``default_tier``. The
 hints are the server's own word; the platform keeps what it read from the
-tool lists it fetches (a Direct LLM session's, a local Codex session's, the
-listing job's) in the ``mcp_tool_labels`` table, where the Outside people
-picks read them too (``record_tool_hints``).
+tool lists it fetches (a Direct LLM session's, the listing job's, a Docker
+tool's door) in the ``mcp_tool_labels`` table, where the Outside people
+picks read them too (``record_tool_hints``). A stored label counts until a
+read replaces it. A label never makes a function looser than its manifest's
+rule: the rule decides the tier, and Read only grants no function a rule
+rates above a function that only reads (``rule_tier``). For a tool that
+ships with the platform, a function that no rule names never asks less with
+no label than its own label says, and a function an earlier release
+labelled read-only gets a rule above ``open`` on the day it changes; until a
+read replaces it, a stored label can be older than the code.
 
 Consulted from the ``mcp__`` branch of ``decide_tool_permission`` (all CLI
 layers + the Codex approval bridge) and from the Direct-LLM inline gate. The
@@ -54,7 +61,12 @@ from core.permission_modes import (
     UNATTENDED_MODE,
 )
 from services.mcp.mcp_manifest_parse import ships_with_platform
-from services.mcp.mcp_manifest_types import PERMISSION_TIERS, McpManifest
+from services.mcp.mcp_manifest_types import (
+    PERMISSION_TIERS,
+    McpManifest,
+    PermissionRule,
+    PermissionsBlock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +103,25 @@ def manifest_for_server(server_name: str) -> McpManifest | None:
     return None
 
 
+def _rule_for(block: PermissionsBlock, tool_name: str) -> PermissionRule | None:
+    """The first rule of a ``permissions`` block that names the tool, by
+    exact name or glob; None when none does."""
+    for rule in block.rules:
+        if rule.tool == tool_name or (_is_glob(rule.tool) and fnmatchcase(tool_name, rule.tool)):
+            return rule
+    return None
+
+
+def rule_tier(server_name: str, tool_name: str) -> str | None:
+    """The tier a manifest rule names for ``mcp__<server_name>__<tool_name>``,
+    as written (before the exact-name rail), None when no rule names it."""
+    manifest = manifest_for_server(server_name)
+    if manifest is None or manifest.permissions is None:
+        return None
+    rule = _rule_for(manifest.permissions, tool_name)
+    return rule.tier if rule is not None else None
+
+
 def resolve_tool_tier(server_name: str, tool_name: str) -> str:
     """Resolve the permission tier for ``mcp__<server_name>__<tool_name>``.
 
@@ -108,22 +139,20 @@ def resolve_tool_tier(server_name: str, tool_name: str) -> str:
         return hint_tier(tool_hints(server_name, tool_name)) or DEFAULT_TIER
 
     bundled = manifest is not None and _is_bundled(manifest)
-    for rule in block.rules:
-        if rule.tool == tool_name or (
-            _is_glob(rule.tool) and fnmatchcase(tool_name, rule.tool)
+    rule = _rule_for(block, tool_name)
+    if rule is not None:
+        if (
+            rule.tier == "open"
+            and not bundled
+            and rule.tool != tool_name  # matched via glob, not exact name
         ):
-            if (
-                rule.tier == "open"
-                and not bundled
-                and rule.tool != tool_name  # matched via glob, not exact name
-            ):
-                logger.info(
-                    "MCP permissions: %s/%s — community glob rule %r grants "
-                    "'open'; clamped to 'standard' (exact-name rail)",
-                    server_name, tool_name, rule.tool,
-                )
-                return "standard"
-            return rule.tier
+            logger.info(
+                "MCP permissions: %s/%s — community glob rule %r grants "
+                "'open'; clamped to 'standard' (exact-name rail)",
+                server_name, tool_name, rule.tool,
+            )
+            return "standard"
+        return rule.tier
     hinted = hint_tier(tool_hints(server_name, tool_name))
     if hinted:
         return hinted
@@ -147,6 +176,11 @@ _STRICTNESS = {"open": 0, "standard": 1, "sensitive": 2, "critical": 3}
 # into the table when the table is empty, then left alone.
 _HINTS_FILE = "mcp-tool-hints.json"
 _hints: dict[str, dict[str, dict]] = {}
+#: The stamp (``tool_listing.stamp_of``) each tool that ships with the
+#: platform had at the last read whose labels were written, by manifest
+#: name, kept in the setting ``tool_listing.BUNDLED_VERSIONS_KEY``: the first
+#: start of a new version lists again each tool whose stamp moved.
+_stamps: dict[str, str] = {}
 _hints_loaded = False
 _hints_lock = threading.Lock()
 
@@ -163,6 +197,7 @@ def reset_cache() -> None:
     global _hints_loaded
     with _hints_lock:
         _hints.clear()
+        _stamps.clear()
         _hints_loaded = False
 
 
@@ -220,6 +255,8 @@ def _load_hints_locked() -> None:
     global _hints_loaded
     if _hints_loaded:
         return
+    from services.mcp.tool_listing import BUNDLED_VERSIONS_KEY
+    from storage import database as task_store
     from storage.mcp import mcp_store
     try:
         stored = mcp_store.get_all_tool_labels()
@@ -227,21 +264,58 @@ def _load_hints_locked() -> None:
             for server, tools in _legacy_file_labels().items():
                 mcp_store.replace_tool_labels(server, tools)
                 stored[server] = tools
+        try:
+            stamps = json.loads(task_store.get_platform_setting(BUNDLED_VERSIONS_KEY) or "{}")
+        except ValueError:
+            stamps = {}
     except Exception:  # noqa: BLE001  # the store is unreachable: the tiers fall back to the manifests' word
         logger.warning("MCP permissions: the tool labels could not be read; starting empty", exc_info=True)
-        stored = {}
+        stored, stamps = {}, {}
     _hints.clear()
     _hints.update(stored)
+    _stamps.clear()
+    if isinstance(stamps, dict):
+        _stamps.update({k: v for k, v in stamps.items() if isinstance(k, str) and isinstance(v, str)})
     _hints_loaded = True
 
 
-def _save_hints_locked(server_name: str) -> None:
+def _save_hints_locked(server_name: str) -> bool:
     from storage.mcp import mcp_store
     try:
         mcp_store.replace_tool_labels(server_name, _hints.get(server_name, {}))
     except Exception:  # noqa: BLE001  # the store is unreachable: the labels stay in memory for this process
         logger.warning("MCP permissions: the tool labels of %s could not be written", server_name,
                        exc_info=True)
+        return False
+    return True
+
+
+def _save_stamps_locked() -> None:
+    from services.mcp.tool_listing import BUNDLED_VERSIONS_KEY
+    from storage import database as task_store
+    try:
+        task_store.set_platform_setting(BUNDLED_VERSIONS_KEY, json.dumps(_stamps, sort_keys=True))
+    except Exception:  # noqa: BLE001  # the next start lists the tool again
+        logger.warning("MCP permissions: the stamps of the tool labels could not be written", exc_info=True)
+
+
+def _shipped_stamp(server_name: str) -> tuple[str, str] | None:
+    """``(manifest name, stamp now)`` for a tool that ships with the
+    platform (``tool_listing.stamp_of``), None for any other tool."""
+    from services.mcp import mcp_registry
+    from services.mcp.tool_listing import stamp_of
+    manifest = mcp_registry.get_manifest_by_config_key(server_name)
+    if manifest is None or not _is_bundled(manifest):
+        return None
+    return manifest.name, stamp_of(manifest)
+
+
+def label_stamp(mcp_name: str) -> str:
+    """The stamp a tool that ships with the platform had at its last read
+    whose labels were written, "" when none was."""
+    with _hints_lock:
+        _load_hints_locked()
+        return _stamps.get(mcp_name, "")
 
 
 def tool_hints(server_name: str, tool_name: str) -> dict | None:
@@ -260,26 +334,32 @@ def known_tools(server_name: str) -> list[str]:
 
 def record_tool_hints(server_name: str, tools: Iterable[tuple[str, dict | None]]) -> None:
     """Keep the annotations a server's tool list carried (a Direct LLM
-    session's ``list_tools``, a Codex session's server status), written
-    through to the data dir when they change. A list adds to and updates
+    session's ``list_tools``, the listing job's, a Docker tool's door),
+    written through to the table when they change. A list adds to and updates
     what is known and never shrinks it: a server lists by the session's
     role (agent-config-mcp hands a viewer three tools, a run two), so a
     shorter list is that session's view, not the maker's word, and a Read
     only pick or limit built on the labels must not lose its functions to
     it (an empty list is a start that failed). A function the maker removed
     stays known, harmless: nothing can call it. A tier a new hint loosens is
-    logged: a server can change its own word between versions."""
+    logged: a server can change its own word between versions.
+
+    For a tool that ships with the platform, the read's stamp
+    (``tool_listing.stamp_of``) is kept once its labels are written, never
+    before (``label_stamp``)."""
     if not server_name:
         return
     listed = {name: {k: hints[k] for k in HINT_KEYS if isinstance(hints.get(k), bool)}
               for name, hints in ((n, h or {}) for n, h in tools) if name}
     if not listed:
         return
+    shipped = _shipped_stamp(server_name)
     with _hints_lock:
         _load_hints_locked()
         old = _hints.get(server_name, {})
         fresh = {**old, **listed}
-        if old == fresh:
+        stamp_moved = shipped is not None and _stamps.get(shipped[0]) != shipped[1]
+        if old == fresh and not stamp_moved:
             return
         for name, hints in fresh.items():
             before, after = hint_tier(old.get(name)), hint_tier(hints)
@@ -287,7 +367,11 @@ def record_tool_hints(server_name: str, tools: Iterable[tuple[str, dict | None]]
                 logger.info("MCP permissions: %s/%s now labels itself %s (was %s)",
                             server_name, name, after, before)
         _hints[server_name] = fresh
-        _save_hints_locked(server_name)
+        if _save_hints_locked(server_name) and shipped is not None and stamp_moved:
+            _stamps[shipped[0]] = shipped[1]
+            _save_stamps_locked()
+    if old == fresh:
+        return
     # The Outside people picks compare what Read only gave before and after.
     from services.mcp import outside_picks
     outside_picks.labels_changed(server_name, old, fresh)

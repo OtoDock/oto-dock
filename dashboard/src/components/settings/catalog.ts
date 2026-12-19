@@ -120,9 +120,20 @@ const GENERAL: readonly CatalogEntry[] = [
     help: 'Your platform role. An administrator changes it under Admin, Users.',
   }),
   user('general', {
+    id: 'user.general.sign-in', group: 'Security', label: 'Where you are signed in', names: ['Sign out'],
+    kind: KIND.ITEM, item: 'a sign-in',
+    help: 'Lists the browsers and apps signed in to your account. Sign out ends one of them.',
+  }),
+  user('general', {
+    id: 'user.general.sign-out-everywhere-else', group: 'Security', label: 'Sign out everywhere else',
+    kind: KIND.ACTION,
+    help: 'Signs out every other browser and app. Your API keys, your computers and your running chats keep working.',
+  }),
+  user('general', {
     id: 'user.general.change-password', group: 'Security', label: 'Change Password',
-    names: ['Current password', 'New password', 'Confirm new password'], kind: KIND.ACTION,
-    help: 'Sets a new password after you confirm the current one.',
+    names: ['Current password', 'New password', 'Confirm new password', 'Also sign out of your other devices'],
+    kind: KIND.ACTION,
+    help: 'Sets a new password after you confirm the current one. Your other devices stay signed in unless you tick the box.',
     note: 'A local account only.',
   }),
   user('general', {
@@ -198,7 +209,13 @@ const INTEGRATIONS: readonly CatalogEntry[] = [
     names: ['Set as default', 'This is the default account', 'Edit', 'Close', 'Connect', 'Reconnect', 'Disconnect', 'Remove', 'Save', 'Add account', 'Save token', 'Grant for whole tenant', 'Get device code'],
     kind: KIND.ITEM, item: 'a connected account of a service',
     help: 'One account of a service: its label, the services it reaches, the default star, and Reconnect, Disconnect or Remove. An agent you gave no account of the service uses the default.',
-    note: 'A personal access token takes an optional account label. An account whose sign-in can no longer be renewed shows Reconnect needed with the reason.',
+    note: 'A personal access token takes an optional account label. An account whose sign-in can no longer be refreshed shows Reconnect needed with the reason.',
+  }),
+  user('integrations', {
+    id: 'user.integrations.own-settings', group: 'Connected Accounts', label: 'Additional settings',
+    kind: KIND.ITEM, item: 'your own value for a setting of an account',
+    help: "Some tools let you use your own value for a setting of an account, such as your own server's address. Leave a field empty to use the default.",
+    note: 'In the form that adds or edits the account. Chats and tasks use a saved value from their next start.',
   }),
   user('integrations', {
     id: 'user.integrations.agent-binding', group: 'Use this account for specific agents', label: 'Use this account for specific agents',
@@ -247,6 +264,11 @@ const REMOTE_MACHINES: readonly CatalogEntry[] = [
     help: 'Unpairs the machine. A machine an administrator paired for the platform is removed under Admin, Remote Machines.',
   }),
   user('remote-machines', {
+    id: 'user.remote-machines.updates', group: 'Updates', label: 'Update now', names: ['Auto-update', 'Update now anyway'],
+    kind: KIND.ITEM, item: 'a machine you paired',
+    help: 'The version of OtoDock on your computer, its automatic updates and Update now. Update now waits until nothing runs there.',
+  }),
+  user('remote-machines', {
     id: 'user.remote-machines.allow-full-fs', group: 'Filesystem access', label: 'Allow full FS',
     kind: KIND.ITEM, item: 'a machine you paired',
     help: 'On, agents can read and write any path your OS user can reach. Off, they stay in their agent folders and your home folder. The home folder limit is a guardrail, not full isolation.',
@@ -284,7 +306,7 @@ const AI_ENGINES: readonly CatalogEntry[] = [
   user('ai-engines', {
     id: 'user.ai-engines.subscription', group: 'AI Engines', label: 'Subscription', names: ['Reconnect', 'Remove'],
     kind: KIND.ITEM, item: 'a connected account or API key',
-    help: 'One connected account, with its status and usage windows. Reconnect revives an expired login or renews one that ends soon. Remove takes it off.',
+    help: 'One connected account, with its status and usage windows. Reconnect refreshes a login that expired or ends soon. Remove takes it off.',
   }),
   user('ai-engines', {
     id: 'user.ai-engines.personal-use', group: 'AI Engines', label: 'Personal use',
@@ -387,8 +409,8 @@ const ADMIN: readonly CatalogEntry[] = [
     help: 'The running version, whether a newer release is out, and the license and billing. A license key is pasted and saved here.',
   }),
   admin({
-    id: 'admin.platform.audio', tab: 'Audio', group: 'Audio', label: 'Chat audio policy', names: ['Add provider'], kind: KIND.ITEM, item: 'a speech provider',
-    help: 'The chat audio policy: Native only, Native preferred, Platform only or User\'s choice. Also the speech providers with their keys, voices and defaults.',
+    id: 'admin.platform.audio', tab: 'Audio', group: 'Audio', label: 'Chat audio policy', names: ['Add provider', 'Dictation limit'], kind: KIND.ITEM, item: 'a speech provider',
+    help: 'The chat audio policy: Native only, Native preferred, Platform only or User\'s choice. The dictation limit, from 1 to 60 minutes. Also the speech providers with their keys, voices and defaults.',
   }),
   admin({
     id: 'admin.platform.phone', tab: 'Phone', group: 'Phone', label: 'Phone servers and routes', names: ['Add server', 'Add route'], kind: KIND.ITEM, item: 'a phone server or route',
@@ -455,17 +477,32 @@ const ADMIN: readonly CatalogEntry[] = [
     value: platformToggle('offboarded_retention_enabled', 'On, a removed person\'s archived folders are deleted after the set number of days. Off keeps every archive for ever.', true, true),
   }),
   admin({
-    id: 'admin.platform.mcp-auto-updates', tab: 'System Settings', group: 'Automatic MCP Updates', label: 'Automatic MCP Updates', names: ['Enabled'], kind: KIND.TOGGLE,
-    help: 'Once a week, in a quiet window, OtoDock applies available updates to community MCPs. Only failures notify admins.',
+    id: 'admin.platform.mcp-auto-updates', tab: 'System Settings', group: 'Automatic updates', label: 'MCPs', kind: KIND.TOGGLE,
+    help: 'Community MCPs update by themselves once a week.',
     value: platformToggle('mcp_auto_update_enabled', 'On, community MCPs update once a week on their own. Off, every update waits for an admin.', true),
+  }),
+  admin({
+    id: 'admin.platform.community-apps-auto-updates', tab: 'System Settings', group: 'Automatic updates', label: 'Apps', kind: KIND.TOGGLE,
+    help: 'Community apps update by themselves once a week. A version that changes what an app can do waits for a manager.',
+    value: platformToggle('community_apps_auto_update_enabled', 'On, community apps update once a week on their own. A version that changes what an app can do waits for a manager. Off, every update waits for a manager.', true),
+  }),
+  admin({
+    id: 'admin.platform.community-skills-auto-updates', tab: 'System Settings', group: 'Automatic updates', label: 'Skills', kind: KIND.TOGGLE,
+    help: 'Community skills update by themselves once a week. A version that changes more than their text waits for an admin.',
+    value: platformToggle('community_skills_auto_update_enabled', 'On, community skills update once a week on their own. A version that changes more than their text waits for an admin. Off, every update waits for an admin.', true),
+  }),
+  admin({
+    id: 'admin.platform.community-agents-auto-updates', tab: 'System Settings', group: 'Automatic updates', label: 'Agents', kind: KIND.TOGGLE,
+    help: "Community agents update by themselves once a week.",
+    value: platformToggle('community_agents_auto_update_enabled', "On, a community agent updates itself once a week. Off, every update waits for a manager.", true),
   }),
   admin({
     id: 'admin.users.add-user', section: 'users', group: 'Users', label: 'Add User', names: ['Invite link', 'Temporary password'], kind: KIND.ACTION,
     help: 'Adds a person with an invite link or a temporary password.',
   }),
   admin({
-    id: 'admin.users.user', section: 'users', group: 'Users', label: 'User', names: ['Platform role', 'Agent access', 'Platform API', 'Reset password', 'Delete'], kind: KIND.ITEM, item: 'a person',
-    help: 'A person\'s platform role and their role on each agent. Also whether they may use the platform\'s API credentials, a password reset and deletion.',
+    id: 'admin.users.user', section: 'users', group: 'Users', label: 'User', names: ['Platform role', 'Agent access', 'Platform API', 'Where the user is signed in', 'Reset password', 'Delete'], kind: KIND.ITEM, item: 'a person',
+    help: 'A person\'s platform role and their role on each agent. Also whether they may use the platform\'s API credentials, where the user is signed in, a password reset and deletion.',
   }),
   admin({
     id: 'admin.usage.limits', section: 'usage', group: 'Usage and Limits', label: 'Usage and Limits', names: ['Agent Budgets'], kind: KIND.NUMBER,
@@ -484,6 +521,10 @@ const ADMIN: readonly CatalogEntry[] = [
     id: 'admin.mcp-servers.browser-local-network', section: 'mcp-servers', group: 'Local network', label: 'Let the browser open pages on your local network', kind: KIND.TOGGLE,
     help: 'Turned on, the browser reaches what this server reaches. Changing it restarts the browser.',
     note: 'Not on a hosted install. Callers and outside people lose the browser while it is on.',
+  }),
+  admin({
+    id: 'admin.community-apps.agent', section: 'community-apps', group: 'Community Apps', label: 'Agent', names: ['Add an app', 'Update', 'Remove'], kind: KIND.ITEM, item: 'an agent and its community apps',
+    help: 'Every agent with the apps it has from the community catalog. Update takes a newer version, and Remove ends its updates.',
   }),
   admin({
     id: 'admin.skills.package', section: 'skills', group: 'Skills', label: 'Skill package', names: ['Check Updates', 'Update', 'Delete', 'Browse Community Skills'], kind: KIND.ITEM, item: 'an installed skill package',

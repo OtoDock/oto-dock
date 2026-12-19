@@ -27,22 +27,22 @@ logger = logging.getLogger("otodock.interactive")
 # which would CANCEL the cold first-prompt Enter retry (the Windows-remote
 # first-prompt-never-submits bug: ConPTY emits an outer DA query whose mirror
 # reply rode `pty_input` mid-cold-submit). Vocabulary + rationale live in
-# ``core.terminal_queries`` (shared with the output-side strips; imported at
-# the top as ``_strip_terminal_replies`` / ``_strip_terminal_queries``).
+# ``core.terminal_queries`` (shared with the machine's output-side strip,
+# ``remote_pty._feed_output``; imported at the top as ``_strip_terminal_replies``).
 
 # Mouse-tracking reports the xterm forwards when the TUI has mouse mode on: SGR
 # (`\x1b[<b;x;yM` / `…m`) + legacy X10 (`\x1b[M` + 3 bytes). These ARE
 # user-generated, but they're pointer movement/clicks, not message input — they
 # must still reach the PTY (the TUI may use them) yet must NOT pre-empt the
-# pending cold first-prompt submit. A stray mouse-MOVE over the terminal during
-# warmup otherwise cancelled the cold-submit retry before the Enter landed
-# (observed live: `\x1b[<35;70;68M`).
+# pending cold first-prompt submit: a stray mouse-MOVE over the terminal during
+# warmup (`\x1b[<35;70;68M`) would cancel the cold-submit retry before the
+# Enter landed.
 
 # Minimum recovered-text length for an undelivered-input breadcrumb. A cold
 # flush that dies unconfirmed is persisted into the chat so the user can copy
-# their prompt back (2026-08-18 field loss: a 1143-byte prompt typed into
-# Claude's resume-from-summary picker vanished with no DB trace). Short
-# residues (arrow keys, a stray Enter, tiny edits) are noise, not prompts.
+# their prompt back: a prompt a dialog swallowed (Claude's resume-from-summary
+# picker) leaves no other DB trace. Short residues (arrow keys, a stray Enter,
+# tiny edits) are noise, not prompts.
 _BREADCRUMB_MIN_CHARS = 40
 
 
@@ -119,11 +119,13 @@ _SUBMIT_MAX_S = getattr(config, "INTERACTIVE_SUBMIT_MAX_S", 12.0)
 # Windows-remote Claude ONLY: one extra Enter this long after the first (the TUI is
 # idle by then). 2 Enters total. Codex / Linux-remote / local: single Enter.
 _SUBMIT_WIN_BACKSTOP_S = getattr(config, "INTERACTIVE_SUBMIT_WIN_BACKSTOP_S", 7.0)
+# An Enter held while the terminal asks about a call: how often the ask is
+# looked at again (it ends with the call's result, at no event of this side).
+_HELD_ENTER_RECHECK_S = 0.5
 # Cold-flush CONFIRMATION: the readiness settle is a heuristic — on a cold
 # boot the welcome frame renders, output goes quiet ≥READY_SETTLE_S while the
 # MCPs are still warming, and the flush lands in a TUI whose composer isn't
-# live yet: body + Enter swallowed, first prompt lost (live repro 2026-07-21,
-# first message to a brand-new interactive chat). After the cold-submit Enter
+# live yet: body + Enter swallowed, first prompt lost. After the cold-submit Enter
 # fires, if the transcript hasn't confirmed the turn (_turn_open via the
 # journaled user line) within _COLD_RETRY_S, the flushed bytes are re-emitted,
 # up to _COLD_RETRY_MAX times. The window sits past the +4s submit tail so a
@@ -141,18 +143,6 @@ READY_MIN_S = getattr(config, "INTERACTIVE_READY_MIN_S", 2.5)
 # chat's title) only caught up on the 60s reaper sweep — the title appeared up to
 # a minute late. This makes both land within a few seconds of the turn.
 _POST_OUTPUT_TAIL_S = getattr(config, "INTERACTIVE_POST_OUTPUT_TAIL_S", 3.0)
-# Short fuse for the resume-check tail: output arriving while the turn is
-# CLOSED (promptless self-resume / in-TUI question answer) triggers a
-# transcript read this soon, so the reopened turn shows live instead of
-# waiting out the starved post-output debounce.
-_RESUME_TAIL_S = getattr(config, "INTERACTIVE_RESUME_TAIL_S", 1.5)
-# Mid-turn tail cadence (LOCAL only): while a turn is open the TUI spinner
-# redraws continuously, so the post-output debounce never fires and a local
-# turn's rows historically landed only at turn end (+3s). Remote sessions
-# already persist rows mid-turn (the satellite polls its transcript every
-# 0.8s); this periodic tail gives local sessions the same incremental
-# persistence — live rich view and voice mode read rows as they land.
-_MIDTURN_TAIL_S = getattr(config, "INTERACTIVE_MIDTURN_TAIL_S", 1.0)
 
 # LLM chat-title latency cap: if the FIRST turn is still running this long
 # after it opened and no tail batch has crossed the char/tool thresholds
@@ -187,10 +177,13 @@ _INJECT_BACKSTOP_S = getattr(config, "INTERACTIVE_INJECT_BACKSTOP_S", 5.0)
 # refreshing the timestamp on every keystroke; three quiet minutes means the
 # "draft" is scroll residue and injection may proceed.
 _COMPOSER_DIRTY_TTL_S = getattr(config, "INTERACTIVE_COMPOSER_DIRTY_TTL_S", 180.0)
-# The keys a TUI dialog takes (a picker's arrows, Home, End and pages, Tab
-# and Shift+Tab, space, digits, Esc, Ctrl+C): typed while one shows they
-# answer it and leave the TUI's input box as it was.
-_DIALOG_KEYS_RE = re.compile(rb"(?:\x1b\[[ABCDHFZ]|\x1bO[ABCDHF]|\x1b\[[56]~|[\x1b\t\x03 0-9])+")
+# A picker's moves: its arrows, Home, End and pages.
+_PICKER_MOVES = rb"\x1b\[[ABCDHF]|\x1bO[ABCDHF]|\x1b\[[56]~"
+_PICKER_MOVES_RE = re.compile(rb"(?:" + _PICKER_MOVES + rb")+")
+# The keys a TUI dialog takes (a picker's moves, Tab and Shift+Tab, space,
+# digits, Esc, Ctrl+C): typed while one shows they answer it and leave the
+# TUI's input box as it was.
+_DIALOG_KEYS_RE = re.compile(rb"(?:" + _PICKER_MOVES + rb"|\x1b\[Z|[\x1b\t\x03 0-9])+")
 # otodock-attached injection: how long to await the satellite's
 # pty_inject_result before treating it as lost and re-sending the SAME
 # inject_id (the satellite dedupes recent ids and re-ACKs, so a lost result

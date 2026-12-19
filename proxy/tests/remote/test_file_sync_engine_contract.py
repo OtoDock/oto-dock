@@ -1,15 +1,14 @@
-"""The file-sync constant blocks against the engine descriptors — and against
-each other across the two trees (engine-contract lane, phase 4).
+"""The file-sync constant blocks against the engine descriptors.
 
-Both ``core/remote/file_sync.py`` and ``satellite/transport/file_sync.py``
-hand-keep the engine dirs the sync whitelists, the host-local files that
-never sync and the runtime dirs that are pruned. They are deliberately NOT
-derived from the descriptors at runtime: the table decides delete
-attribution, and a proxy walk that includes a dir an un-updated satellite
-prunes converges once, records the base, and then deletes the platform copy
-on the satellite's next manifest. So the constants stay the walk for every
-satellite, and THIS test pins them to the descriptors and to each other — a
-fourth engine fails here, in both trees, until it extends the blocks.
+``core/sync_rules.py`` hand-keeps the engine dirs the sync whitelists, the
+host-local files that never sync and the runtime dirs that are pruned, and the
+paired computer's program runs a byte copy of it (``satellite/_vendored/``, the
+drift test). They are deliberately NOT derived from the descriptors at runtime:
+the table decides delete attribution, and a proxy walk that includes a dir an
+un-updated satellite prunes converges once, records the base, and then deletes
+the platform copy on the satellite's next manifest. So the constants stay the
+walk for every satellite, and THIS test pins them to the descriptors: a fourth
+engine fails here until it extends the blocks.
 """
 
 import ast
@@ -25,27 +24,17 @@ if str(_REPO_ROOT) not in sys.path:
 _SATELLITE_FILE_SYNC = _REPO_ROOT / "satellite" / "transport" / "file_sync.py"
 
 
-def _unwrap_frozensets(node: ast.AST) -> ast.AST:
-    """``frozenset({...})`` displays become the set display they wrap, at the
-    top or as a dict's values, so ``ast.literal_eval`` reads them."""
-    if isinstance(node, ast.Call):
-        return node.args[0]
-    if isinstance(node, ast.Dict):
-        return ast.Dict(keys=node.keys, values=[_unwrap_frozensets(v) for v in node.values])
-    return node
-
-
-def _satellite_constant(name: str):
-    """A module-level constant of the satellite's file_sync, read by AST: a
-    set / tuple / dict display, or ``frozenset({...})`` (a dict's values
-    too, read as sets)."""
+def _satellite_assigns() -> set[str]:
+    """The names the satellite's file_sync binds at its top level."""
     tree = ast.parse(_SATELLITE_FILE_SYNC.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == name for t in node.targets
-        ):
-            return ast.literal_eval(ast.fix_missing_locations(_unwrap_frozensets(node.value)))
-    raise AssertionError(f"satellite file_sync has no {name}")
+    names = set()
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, ast.AnnAssign) else [])
+        names |= {t.id for t in targets if isinstance(t, ast.Name)}
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    return names
 
 
 def _engine_dirs() -> set[str]:
@@ -85,16 +74,16 @@ def test_each_engines_credential_file_is_host_local_under_its_dir():
             proxy_fs._is_codex_runtime_state(f"users/u/{spec.dirname}/{spec.filename}"), path
 
 
-def test_the_two_trees_walk_with_identical_blocks():
+def test_the_satellite_keeps_no_copy_of_the_blocks():
     # The satellite manifest and the proxy manifest must agree or the diff
-    # misattributes whole trees as deletes.
-    assert _satellite_constant("INCLUDE_DOTTED_DIRS") == set(proxy_fs.INCLUDE_DOTTED_DIRS)
-    assert _satellite_constant("_CLI_RUNTIME_CHILD_DIRS") == set(proxy_fs._CLI_RUNTIME_CHILD_DIRS)
-    assert _satellite_constant("_ENGINE_HOME_SYNCED_CHILDREN") == {
-        d: set(children) for d, children in proxy_fs._ENGINE_HOME_SYNCED_CHILDREN.items()}
-    assert _satellite_constant("_CLAUDE_HOST_LOCAL_FILES") == set(proxy_fs._CLAUDE_HOST_LOCAL_FILES)
-    assert _satellite_constant("_CODEX_HOST_LOCAL_FILES") == set(proxy_fs._CODEX_HOST_LOCAL_FILES)
-    assert tuple(_satellite_constant("_CODEX_RUNTIME_GLOBS")) == tuple(proxy_fs._CODEX_RUNTIME_GLOBS)
+    # misattributes whole trees as deletes: the satellite lists by the
+    # vendored rules alone, never by a copy of its own.
+    kept = _satellite_assigns() & {
+        "INCLUDE_DOTTED_DIRS", "SKIP_DIRS", "_CLI_RUNTIME_CHILD_DIRS", "_ENGINE_HOME_SYNCED_CHILDREN",
+        "_CLAUDE_HOST_LOCAL_FILES", "_CLAUDE_HOST_LOCAL_RE", "_CODEX_HOST_LOCAL_FILES",
+        "_CODEX_RUNTIME_GLOBS", "_CACHEDIR_SIG", "_RULE_PROTECTED_DIR_NAMES", "validate_ignore_rules",
+        "_IgnoreMatcher", "_engine_home_children", "is_unsynced_engine_home_path"}
+    assert not kept
     # The per-session model catalog joined the Codex set with satellite 0.5.117.
     assert "models.json" in proxy_fs._CODEX_HOST_LOCAL_FILES
     assert proxy_fs._is_codex_runtime_state("workspace/.codex/models.json")
@@ -116,7 +105,6 @@ def test_the_per_session_mcp_config_copies_are_host_local_in_both_trees():
         assert not proxy_fs._is_claude_runtime_state(f"users/u/.claude/{name}"), name
     assert not proxy_fs._is_claude_runtime_state(
         "users/u/.claude/projects/h/mcp-config-1a2b3c4d-5e6.json")
-    assert _satellite_constant("_CLAUDE_HOST_LOCAL_RE") == proxy_fs._CLAUDE_HOST_LOCAL_RE.pattern
 
 
 
@@ -144,7 +132,6 @@ def test_a_hook_file_writes_temp_never_syncs_on_either_side():
                       if isinstance(n, ast.Assign)
                       and any(isinstance(t, ast.Name) and t.id == "WRITE_TEMP_MARKER" for t in n.targets))
     assert sat_marker == scd.WRITE_TEMP_MARKER
-    assert "config.WRITE_TEMP_MARKER in file_name" in _SATELLITE_FILE_SYNC.read_text(encoding="utf-8")
     temp = f".settings.json{scd.WRITE_TEMP_MARKER}0a1b2c"
     for d in (*proxy_fs.INCLUDE_DOTTED_DIRS, "bin"):
         assert proxy_fs._is_cli_runtime_cruft_file(d, temp), d

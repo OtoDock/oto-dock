@@ -1,5 +1,4 @@
-"""Checks MCP — named checks that judge an agent's work (proxy
-docs/features/CHECKS.md).
+"""Checks MCP — named checks that judge an agent's work.
 
 Every tool is a proxy route; the session JWT (``PROXY_API_KEY``) is the
 authority — the routes resolve the calling session's chat from it and gate
@@ -11,7 +10,9 @@ succeed:
   task's or a delegation's run), ``run_check``; on modes with personal sessions ``create_private_check``
   and ``delete_private_check`` (the caller's own tree);
 - managers and admins, with a human present: ``set_check`` and
-  ``delete_check`` (the agent's checks in its config).
+  ``delete_check`` propose a change of the agent's checks as a card in the
+  chat, which a person presses (the routes that write the config take no
+  session token).
 """
 
 import asyncio
@@ -25,6 +26,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT = os.environ.get("CHECKS_MCP_AGENT", "") or os.environ.get("OTO_AGENT_NAME", "")
@@ -66,15 +68,13 @@ def _headers() -> dict[str, str]:
             "Content-Type": "application/json"}
 
 
-async def _request(method: str, path: str, **kwargs) -> Any:
+async def _request(method: str, path: str, *, what: str, starts_work: bool = False, **kwargs) -> Any:
+    """The route's answer. A refusal raises ``what`` was not done, then the
+    platform's reason, as the tool's text."""
     async with httpx.AsyncClient(timeout=1900.0) as client:
         resp = await client.request(method, f"{PROXY_URL}{path}", headers=_headers(), **kwargs)
         if resp.status_code >= 400:
-            try:
-                detail = resp.json().get("detail")
-            except (ValueError, AttributeError):
-                detail = resp.text[:300]
-            raise RuntimeError(str(detail or f"HTTP {resp.status_code}"))
+            raise RuntimeError(refused(what, resp, starts_work=starts_work))
         return resp.json() if resp.content else {}
 
 
@@ -98,10 +98,10 @@ def _describe(c: dict) -> str:
 
 
 async def _tool_list_checks() -> str:
-    data = await _request("GET", f"/v1/agents/{AGENT}/checks")
+    data = await _request("GET", f"/v1/agents/{AGENT}/checks", what="The checks could not be listed.")
     attached: dict = {}
     with contextlib.suppress(RuntimeError):
-        attached = await _request("GET", "/v1/checks/attached")
+        attached = await _request("GET", "/v1/checks/attached", what="The attached checks could not be read.")
     lines = [f"Checks on {AGENT}:"]
     items = data.get("checks") or []
     if not items:
@@ -115,17 +115,18 @@ async def _tool_list_checks() -> str:
 
 
 async def _tool_attach_check(name: str) -> str:
-    out = await _request("POST", "/v1/checks/attach", json={"ref": name})
+    out = await _request("POST", "/v1/checks/attach", what="The check was not attached.", json={"ref": name})
     return f"Attached {out['ref']} to this chat. Attached now: {', '.join(out['attached'])}."
 
 
 async def _tool_detach_check(name: str) -> str:
-    out = await _request("POST", "/v1/checks/detach", json={"ref": name})
+    out = await _request("POST", "/v1/checks/detach", what="The check was not detached.", json={"ref": name})
     return f"Detached {out['ref']}. Attached now: {', '.join(out['attached']) or 'none'}."
 
 
 async def _tool_run_check(name: str) -> str:
-    out = await _request("POST", "/v1/checks/run", json={"ref": name})
+    out = await _request("POST", "/v1/checks/run", what="The check did not run.", starts_work=True,
+                         json={"ref": name})
     head = f"{out['check']}: {out['status']}" + (f" (score {out['score']})" if out.get("score") is not None else "")
     body = out.get("text") or out.get("summary") or ""
     return f"{head}\n{body}".strip()
@@ -142,27 +143,47 @@ def _doc_from(args: dict) -> dict:
     return doc
 
 
+# The agent's own checks change only by a person's press on a card in the
+# chat: the routes that write them take no session token.
+SESSION_ID = os.environ.get("OTO_SESSION_ID", "")
+CARD_DRAWN = "A card is in the chat in the dashboard. Nothing changes until someone presses it."
+# The draw's refusal with nobody at the keyboard, and what the agent tells
+# the person then: the agent-config tools' words (``agent_config_cards``).
+NO_PERSON = "A card shows only in a chat with a person in it."
+NOBODY_THERE = "Ask a manager to change this in the agent's settings."
+
+
+async def _draw(action: str, params: dict, what: str) -> str:
+    try:
+        await _request("POST", "/v1/cards", what=what,
+                       json={"session_id": SESSION_ID,
+                             "buttons": [{"id": "do", "kind": "do", "action": action, "params": params}]})
+    except RuntimeError as exc:
+        if NO_PERSON in str(exc):
+            raise RuntimeError(f"{NO_PERSON} {NOBODY_THERE}") from None
+        raise
+    return CARD_DRAWN
+
+
 async def _tool_set_check(name: str, doc: Any, script: str | None = None) -> str:
-    out = await _request("PUT", f"/v1/agents/{AGENT}/checks/{name}",
-                         json={"doc": _doc_from({"name": name, "doc": doc}), "script": script})
-    return f"Saved the agent's check {out['ref']} ({', '.join(out['sections'])}; " \
-           f"{'mandatory' if out.get('mandatory') else 'offered'}). New sessions see it at their next turn end."
+    body = _doc_from({"name": name, "doc": doc})
+    body.pop("name", None)
+    return await _draw("save_check", {"name": name, "doc": body, "script": script}, "No card was drawn.")
 
 
 async def _tool_delete_check(name: str) -> str:
-    await _request("DELETE", f"/v1/agents/{AGENT}/checks/{name}")
-    return f"Removed the agent's check {name}."
+    return await _draw("remove_check", {"name": name}, "No card was drawn.")
 
 
 async def _tool_create_private_check(name: str, doc: Any, script: str | None = None) -> str:
-    out = await _request("PUT", f"/v1/agents/{AGENT}/user-checks/{name}",
+    out = await _request("PUT", f"/v1/agents/{AGENT}/user-checks/{name}", what="Your check was not saved.",
                          json={"doc": _doc_from({"name": name, "doc": doc}), "script": script})
     return f"Saved your private check {out['ref']} ({', '.join(out['sections'])}). " \
            f"Attach it with attach_check('{out['ref']}')."
 
 
 async def _tool_delete_private_check(name: str) -> str:
-    await _request("DELETE", f"/v1/agents/{AGENT}/user-checks/{name}")
+    await _request("DELETE", f"/v1/agents/{AGENT}/user-checks/{name}", what="Your check was not removed.")
     return f"Removed your private check {name}."
 
 
@@ -231,9 +252,10 @@ _TOOL_SCHEMAS: dict[str, dict] = {
     },
     "set_check": {
         "description": (
-            "Managers: create or update one of the AGENT's checks (its config, every mode). "
-            "mandatory=true makes it run on every session per `applies`; otherwise it is offered "
-            "for people to attach. Give the document and, for the script kind, the script text."
+            "Proposes saving one of the AGENT's checks (its config, every mode) as a card in the "
+            "chat: nothing changes until a manager presses it. mandatory=true makes it run "
+            "on every session per `applies`; otherwise it is offered for people to attach. Give "
+            "the document and, for the script kind, the script text."
         ),
         "inputSchema": {"type": "object", "properties": {
             "name": {"type": "string", "description": "lowercase letters, digits, - and _"},
@@ -243,7 +265,8 @@ _TOOL_SCHEMAS: dict[str, dict] = {
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     },
     "delete_check": {
-        "description": "Managers: remove one of the agent's checks (a mandatory one included).",
+        "description": ("Proposes removing one of the agent's checks (a mandatory one included) as "
+                        "a card in the chat: nothing changes until a manager presses it."),
         "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}},
                         "required": ["name"], "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},

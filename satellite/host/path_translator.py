@@ -15,8 +15,10 @@ dirs it translates (``/.claude``, ``/.codex``) are the engines' declared
 config dirs (``engines.ENGINES``). This module applies that rule to the
 three shapes the proxy sends: an env dict (``translate_env``), prompt text
 (``translate_paths_in_text``) and a Codex ``config.toml``
-(``translate_codex_mcp_env_paths``), and folds a satellite-host path back
-to its virtual form for the tunnel (``translate_satellite_to_virtual_in_text``).
+(``translate_codex_mcp_env_paths``), and to one path (``translate_path``,
+with ``file_inside`` for a file a session may hand its engine), and folds a
+satellite-host path back to its virtual form for the tunnel
+(``translate_satellite_to_virtual_in_text``).
 
 Also handles the literal ``{session_id}`` token left in screenshots-style
 roles so per-session subdirs end up correctly scoped.
@@ -30,6 +32,7 @@ from pathlib import Path
 
 from .._vendored import layout
 from ..engines import ENGINES
+from .auth_paths import is_path_under_root
 
 # Mirror of `proxy/services/path_roles.SESSION_ID_TOKEN`.
 _SESSION_ID_TOKEN = "{session_id}"
@@ -222,6 +225,30 @@ def translate_paths_in_text(
         return _translate(match.group(1), agent_dir, username)
 
     return _SANDBOX_PATH_RE.sub(_sub, text)
+
+
+def translate_path(value: str, *, agent_dir: Path, username: str) -> str:
+    """One sandbox-virtual path as this machine's (the single-path twin of
+    ``translate_paths_in_text``); anything that is not one passes through
+    unchanged."""
+    return _translate(value, agent_dir, username)
+
+
+def file_inside(path: str, folder: Path) -> Path | None:
+    """The regular file an absolute ``path`` names, its links resolved, when
+    it lies inside ``folder`` by ``auth_paths.is_path_under_root`` (the one
+    rule, case-folded where the system folds names); None for anything else:
+    a relative path, a path that leaves the folder by ``..`` or by a link, a
+    missing file, a folder or a device."""
+    try:
+        if not os.path.isabs(path):
+            return None
+        real = Path(path).resolve()
+        if not is_path_under_root(real, folder) or not real.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return real
 
 
 def translate_codex_mcp_env_paths(

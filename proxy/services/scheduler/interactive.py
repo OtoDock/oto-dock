@@ -10,6 +10,7 @@ this package without the platform.
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any, NamedTuple
 
 import config
 
@@ -20,6 +21,21 @@ logger = logging.getLogger("otodock.scheduler")
 # if the turn-end signal never lands (CLI hung / crashed), the run is failed with
 # a clear timeout rather than awaiting forever. Reuses the CLI turn ceiling (2h).
 INTERACTIVE_TASK_MAX_S = float(getattr(config, "INTERACTIVE_TASK_MAX_S", config.CLAUDE_TIMEOUT))
+
+
+#: How often a run reads whether its terminal still lives while it waits for
+#: its turn's end.
+TURN_POLL_S = 5.0
+
+#: The runs that drive their own terminal now, by its session id: a machine
+#: that comes back without the terminal names the run on the chat's record
+#: (``machine_sessions.terminals_lost``).
+_driving: dict[str, str] = {}
+
+
+def driving_run(session_id: str) -> str:
+    """The run that drives the terminal ``session_id`` now, ``""`` for none."""
+    return _driving.get(session_id, "")
 
 
 class _InteractiveSessionDied(RuntimeError):
@@ -35,7 +51,7 @@ class _InteractiveSessionDied(RuntimeError):
 
 
 async def _run_interactive_task(
-    session_id: str, chat_id: str, prompt: str, first_prompt_in_argv: bool,
+    session_id: str, chat_id: str, prompt: str, first_prompt_in_argv: bool, *, run_id: str = "",
 ) -> None:
     """Drive a FRESH interactive task to completion.
 
@@ -46,8 +62,11 @@ async def _run_interactive_task(
     turn ends with the bg ``SubagentRegistry`` empty + min-turn-time elapsed. We
     register that callback, inject the cold first prompt, and await it under a
     hard max-time backstop. The tailer has already persisted the turns to
-    ``chat_messages`` by the time it fires, so the caller's ``lanes._collect_task_output``
-    + ``update_run`` + delivery work unchanged."""
+    ``chat_messages`` by the time it fires, so the caller's ``lanes._collect_task_output``,
+    the run's end and its delivery work unchanged. A terminal its machine
+    came back without (``machine_sessions.lost_by_its_machine``) leaves the
+    run ``run_id`` live for the continue pass, which the record of the
+    chat names it to (``LeftForReopen``)."""
     from core.session import interactive_session
     from core.session.transcript_tool_events import drop_sent_prompt, note_sent_prompt
 
@@ -77,20 +96,37 @@ async def _run_interactive_task(
     # idle reap) instead of hanging until the max-time backstop. Poll liveness
     # between short waits on the completion event. (Without this, a Codex exit-1
     # on a bad config left the run stuck "running" for the full timeout.)
+    if run_id:
+        _driving[session_id] = run_id
+    try:
+        await _wait_turn_end(isess, done, run_id, TURN_POLL_S)
+    finally:
+        if _driving.get(session_id) == run_id:
+            _driving.pop(session_id, None)
+
+
+async def _wait_turn_end(isess, done: asyncio.Event, run_id: str, step: float) -> None:
+    """``_run_interactive_task``'s wait for its turn's end."""
+    from services.remote import machine_sessions
     waited = 0.0
-    _STEP = 5.0
     while True:
         try:
-            await asyncio.wait_for(done.wait(), timeout=_STEP)
+            await asyncio.wait_for(done.wait(), timeout=step)
             return  # turn completed (on_turn_complete fired)
         except asyncio.TimeoutError as exc:
             if not isess.alive:
+                # The report that ends a terminal its machine lost marks it in
+                # the step after: one turn of the loop reads that mark.
+                await asyncio.sleep(0)
+                if run_id and machine_sessions.lost_by_its_machine(isess):
+                    from services.scheduler.task_run import LeftForReopen
+                    raise LeftForReopen(run_id) from exc
                 raise _InteractiveSessionDied(
                     "Interactive task session ended before completing "
                     "(the CLI exited or was reaped)",
                     had_viewer=isess.had_viewer,
                 ) from exc
-            waited += _STEP
+            waited += step
             if waited >= INTERACTIVE_TASK_MAX_S:
                 raise RuntimeError(
                     f"Interactive task did not complete within "
@@ -137,14 +173,60 @@ async def hold_terminal(chat_id: str) -> TerminalHold:
     return TerminalHold(chat_id, lock)
 
 
-def borrow_terminal(chat_id: str):
-    """The live interactive session on ``chat_id`` a continue round drives
-    instead of spawning — the person's terminal is the lane — or None."""
+class LaneTerminal(NamedTuple):
+    """A chat's live terminal as a delegated round meets it: the terminal
+    (None when the chat has none) and why the round may not drive it ("" when
+    it may, or when no round asked)."""
+    terminal: Any
+    refusal: str
+
+
+async def lane_terminal(chat_id: str, task=None) -> LaneTerminal:
+    """The one answer to what terminal the chat has for a round: a live one is
+    there whoever holds it, so no reader takes a terminal the round may not
+    drive for none. With ``task``, the round drives it only when it is who the
+    round is (``spender.names_the_round``: a typist's in a chat the agent
+    works in as itself is theirs alone) and the person and role rules let it
+    (``terminal_refusal``)."""
+    from core.config import spender
     from core.session import interactive_session
+    from storage.pg import run_db
     live = interactive_session.find_live_for_chat(chat_id)
     if live is None or not live.alive:
-        return None
-    return live
+        return LaneTerminal(None, "")
+    if task is None:
+        return LaneTerminal(live, "")
+    if not await run_db(spender.names_the_round, chat_id, live.session_id):
+        return LaneTerminal(live, TERMINAL_HOLDS_LANE)
+    return LaneTerminal(live, terminal_refusal(live, task))
+
+
+#: Why a follow-up's round does not drive the chat's live terminal.
+TERMINAL_OF_ANOTHER = ("This chat's live terminal belongs to another person; "
+                       "a delegated follow-up cannot drive it.")
+TERMINAL_ABOVE_ROLE = ("This chat's live terminal runs at a higher role than this follow-up "
+                       "may use. Send the follow-up again once the terminal is closed.")
+#: A round whose lane a person's terminal holds: there before the round, or
+#: opened while it started (``SessionHeld``). It names no place: the
+#: delegating chat's people may not know of that person's computer.
+TERMINAL_HOLDS_LANE = ("A person has this chat open in a terminal, so the agent could not continue it. "
+                       "Send the follow-up again once that terminal is closed.")
+
+
+def terminal_refusal(isess, task) -> str:
+    """Why a round does not drive the chat's live terminal ``isess``, "" when
+    it may or there is none. The terminal runs as whoever warmed it, with
+    their token, role and subscription: a round for someone else never
+    drives it, and neither does a round whose stored role is below the role
+    the terminal was built with (``chat_rebuild.within_cap``)."""
+    if isess is None:
+        return ""
+    if not isess.may_drive(task.created_by):
+        return TERMINAL_OF_ANOTHER
+    from core.session import chat_rebuild, session_state
+    if not chat_rebuild.within_cap(task.role_cap, session_state.built_role(isess.session_id)):
+        return TERMINAL_ABOVE_ROLE
+    return ""
 
 
 def terminal_ending(isess):
@@ -159,6 +241,7 @@ def terminal_ending(isess):
 
 async def _run_borrowed_terminal_turn(
     isess, prompt: str, *, persist_row: Callable[[], Awaitable[int]] | None = None,
+    cap: str = "",
 ) -> int:
     """Drive a delegated follow-up through a LIVE interactive terminal the
     round did not spawn: queue the prompt for injection (steered into an
@@ -170,8 +253,10 @@ async def _run_borrowed_terminal_turn(
     unchanged; the prompt's own row (``persist_row``, the run's job) is
     written from the same hook, after what the terminal produced before it
     read the prompt, and the tailer skips the journaled copy (the queued
-    item is noted). Returns the row's id, 0 when none was written. A cancel
-    drops the prompt if it is still queued and leaves the terminal alone."""
+    item is noted). The item keeps the round's stored role (``cap``), so a
+    hand-back never joins a turn that may run above it. Returns the row's
+    id, 0 when none was written. A cancel drops the prompt if it is still
+    queued and leaves the terminal alone."""
     if isess.limit_ending() is not None:
         # The terminal is at its usage limit: the follow-up is not typed, and
         # the round ends with the limit (the run reads it before it asks).
@@ -191,7 +276,7 @@ async def _run_borrowed_terminal_turn(
 
     item = isess.queue_prompt(
         prompt, "delegate_continue", steer=True, chat_id=isess.chat_id, note=True,
-        on_injected=_on_injected,
+        on_injected=_on_injected, cap=cap,
     )
     if item is None:
         raise _InteractiveSessionDied(

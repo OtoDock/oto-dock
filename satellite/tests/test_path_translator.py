@@ -366,6 +366,74 @@ def test_text_path_followed_by_punctuation(agent_dir):
 
 
 # ---------------------------------------------------------------------------
+# translate_path / file_inside (one path, e.g. a recording a turn hands Codex)
+# ---------------------------------------------------------------------------
+
+
+def test_one_path_translated_as_the_text_would(agent_dir):
+    """A paired computer's single path: the same rule as the text's."""
+    virtual = "/users/alice/workspace/uploads/files/note.m4a"
+    out = path_translator.translate_path(virtual, agent_dir=agent_dir, username="alice")
+    assert out == f"{agent_dir}/users/alice/workspace/uploads/files/note.m4a"
+    assert out == path_translator.translate_paths_in_text(virtual, agent_dir=agent_dir, username="alice")
+    assert path_translator.translate_path(
+        "/workspace/uploads/files/n.mp3", agent_dir=agent_dir, username="") == (
+        f"{agent_dir}/workspace/uploads/files/n.mp3")
+    assert path_translator.translate_path("/etc/passwd", agent_dir=agent_dir, username="alice") == "/etc/passwd"
+
+
+def test_a_file_inside_the_folder_is_named_resolved(agent_dir):
+    folder = agent_dir / "users" / "alice"
+    (folder / "workspace" / "uploads" / "files").mkdir(parents=True)
+    note = folder / "workspace" / "uploads" / "files" / "note.m4a"
+    note.write_bytes(b"\0" * 16)
+    assert path_translator.file_inside(str(note), folder) == note.resolve()
+    via_dots = f"{folder}/workspace/uploads/../uploads/files/note.m4a"
+    assert path_translator.file_inside(via_dots, folder) == note.resolve()
+
+
+def test_a_path_outside_the_folder_is_refused(agent_dir, tmp_path):
+    """Out by ``..``, by a link inside the folder that points out, or a
+    sibling folder whose name begins the same: no file."""
+    folder = agent_dir / "users" / "alice"
+    (folder / "workspace").mkdir(parents=True)
+    outside = tmp_path / "secret.wav"
+    outside.write_bytes(b"\0" * 16)
+    other = agent_dir / "users" / "alice2"
+    other.mkdir(parents=True)
+    (other / "n.wav").write_bytes(b"\0" * 16)
+    (folder / "workspace" / "link.wav").symlink_to(outside)
+    assert path_translator.file_inside(f"{folder}/../../../../secret.wav", folder) is None
+    assert path_translator.file_inside(str(folder / "workspace" / "link.wav"), folder) is None
+    assert path_translator.file_inside(str(outside), folder) is None
+    assert path_translator.file_inside(str(other / "n.wav"), folder) is None
+
+
+def test_a_missing_file_a_folder_or_a_relative_path_is_refused(agent_dir, monkeypatch):
+    folder = agent_dir / "users" / "alice"
+    (folder / "workspace").mkdir(parents=True)
+    (folder / "workspace" / "n.wav").write_bytes(b"\0")
+    assert path_translator.file_inside(str(folder / "workspace" / "gone.wav"), folder) is None
+    assert path_translator.file_inside(str(folder / "workspace"), folder) is None
+    assert path_translator.file_inside(f"{folder}/workspace/n\0.wav", folder) is None
+    monkeypatch.chdir(folder)
+    assert path_translator.file_inside("workspace/n.wav", folder) is None
+
+
+def test_the_folder_is_compared_as_the_system_compares_names(agent_dir, monkeypatch):
+    """The containment is ``auth_paths.is_path_under_root``'s: where the
+    system folds case (Windows' ``normcase``, stood in for here), a folder
+    named in another case holds the file."""
+    from satellite.host import auth_paths
+    folder = agent_dir / "users" / "alice"
+    (folder / "workspace").mkdir(parents=True)
+    note = folder / "workspace" / "n.wav"
+    note.write_bytes(b"\0")
+    monkeypatch.setattr(auth_paths.os.path, "normcase", str.lower)
+    assert path_translator.file_inside(str(note), agent_dir / "USERS" / "Alice") == note.resolve()
+
+
+# ---------------------------------------------------------------------------
 # translate_satellite_to_virtual_in_text (REVERSE: in-tree satellite-host
 # absolute → sandbox-virtual). Used by the HTTP tunnel on outgoing Docker-MCP
 # request bodies so a proxy-hosted MCP (file-tools, camoufox) receives the

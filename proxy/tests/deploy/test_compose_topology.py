@@ -59,6 +59,7 @@ def test_new_networks_are_internal_with_pinned_subnets(base):
         ("socketproxy", "OTODOCK_SOCKETPROXY_SUBNET"),
         ("otodock-data", "OTODOCK_DATA_SUBNET"),
         ("otodock-internal", "OTODOCK_INTERNAL_SUBNET"),
+        ("otodock-render", "OTODOCK_RENDER_SUBNET"),
     ):
         assert name in nets, f"{name} network missing"
         assert nets[name].get("internal") is True, f"{name} must be internal"
@@ -93,7 +94,7 @@ def test_file_tools_and_collabora_internal(base):
 
 def test_proxy_bridges_all_planes(base):
     assert _nets(_svc(base, "otodock-proxy")) == {
-        "otodock", "socketproxy", "otodock-data", "otodock-internal", "otodock-compute",
+        "otodock", "socketproxy", "otodock-data", "otodock-internal", "otodock-compute", "otodock-render",
     }
 
 
@@ -315,6 +316,33 @@ def test_recover_bin_is_a_named_volume_on_the_proxy_alone(base, phone):
             if name in ("otodock-proxy", "otodock-agents-init"):
                 continue
             assert not any("otodock-recover-bin" in str(v) for v in svc.get("volumes") or []), name
+
+
+_PREVIEWS = "/opt/otodock/preview-snapshots"
+
+
+def test_the_preview_history_lives_in_a_volume(base, phone):
+    # The earlier versions of documents: in the container's own layer a
+    # recreate loses them, and the backup takes them from this volume.
+    assert base["volumes"]["otodock-previews"] == {"name": "otodock-previews"}
+    assert f"otodock-previews:{_PREVIEWS}" in _svc(base, "otodock-proxy")["volumes"]
+    assert _svc(base, "otodock-proxy")["environment"]["PLATFORM_DATA_DIR"] == "/opt/otodock"
+    init = _svc(base, "otodock-agents-init")
+    assert f"otodock-previews:{_PREVIEWS}" in init["volumes"]
+    command = " ".join(init["command"])
+    assert re.search(rf"find [^;]*{_PREVIEWS} [^;]*-execdir chown -h 1000:1000", command)
+    assert re.search(rf"chmod 0700 [^;]*{_PREVIEWS}", command)
+    for compose in (base, phone):
+        for name, svc in compose["services"].items():
+            if name in ("otodock-proxy", "otodock-agents-init"):
+                continue
+            assert not any("otodock-previews" in str(v) for v in svc.get("volumes") or []), name
+
+
+def test_the_database_has_time_to_stop_cleanly(base):
+    t1 = _load("docker-compose.t1.yml")
+    for svc in (_svc(base, "otodock-postgres"), _svc(t1, "postgres")):
+        assert svc["stop_grace_period"] == "60s"
 
 
 def test_every_platform_volume_but_the_agents_tree_is_refused_to_mcps(base):
@@ -667,8 +695,8 @@ def test_the_image_carries_the_tools_environments_and_no_start_builds_them(base)
 
 def test_the_compute_service_shares_the_proxys_folders_declared_once(base):
     """S-B5: the shared folders come from one declaration each, so the base
-    file never splits them (an override file is compared by upgrade.sh). The
-    community tools are not shared, so they have no declaration to share."""
+    file never splits them. The community tools are not shared, so they have
+    no declaration to share."""
     proxy, compute = _mounts(_svc(base, "otodock-proxy")), _mounts(_svc(base, "otodock-compute"))
     for target in ("/opt/otodock/agents", "/opt/otodock/mcps/skills"):
         assert proxy[target][0] == compute[target][0], target
@@ -767,6 +795,41 @@ def test_the_compute_service_links_on_its_own_plane_from_its_pinned_address(base
     assert network_selfcheck._PLANE_MEMBERS["otodock-compute"] == members
 
 
+def test_the_render_browser_runs_alone_with_the_proxy_behind_its_firewall(base):
+    """The render browser (``render-browser/``) shares its one internal
+    network with the proxy alone, names the proxy's pinned address there in
+    its hosts file (its firewall drops every resolver), keeps the capability
+    set its entrypoint needs and no more, publishes nothing, has no fixed
+    name (the proxy finds it by its labels) and is never restarted by Docker
+    (the proxy starts it for each job)."""
+    from services.infra import network_selfcheck, pinned_http
+    render = _svc(base, "render-browser")
+    proxy_address = _svc(base, "otodock-proxy")["networks"]["otodock-render"]["ipv4_address"]
+    assert proxy_address == "${OTODOCK_RENDER_PROXY_ADDRESS:-10.206.0.2}"
+    assert render["extra_hosts"] == [f"otodock-proxy:{proxy_address}"]
+    assert render["environment"]["PROXY_URL"] == "http://otodock-proxy:8400"
+    members = {name for name, svc in base["services"].items() if "otodock-render" in _nets(svc)}
+    assert members == {"otodock-proxy", "render-browser"} == network_selfcheck._PLANE_MEMBERS["otodock-render"]
+    assert _nets(render) == {"otodock-render"}
+    assert render["cap_drop"] == ["ALL"] and render["cap_add"] == ["NET_ADMIN", "NET_RAW", "SETPCAP", "SETUID", "SETGID"]
+    assert render["read_only"] is True and render["tmpfs"] == ["/tmp:size=256m,mode=1777"]
+    assert render["security_opt"] == ["no-new-privileges:true"] and render["restart"] == "no"
+    assert "container_name" not in render and "ports" not in render and "user" not in render
+    assert "volumes" not in render
+    # Tagged as the proxy image is: a release moves both defaults together.
+    assert render["image"] == _svc(base, "otodock-proxy")["image"].replace("/otodock-proxy:", "/otodock-render:")
+    assert render["image"].startswith("ghcr.io/otodock/otodock-render:${OTODOCK_VERSION:-")
+    # The hosted transport admits the same default subnet the file pins.
+    subnet = base["networks"]["otodock-render"]["ipam"]["config"][0]["subnet"]
+    assert subnet == "${OTODOCK_RENDER_SUBNET:-10.206.0.0/24}"
+    assert str(pinned_http.subnet_setting("OTODOCK_RENDER_SUBNET", "10.206.0.0/24")) == "10.206.0.0/24"
+    # The T1 folder's own compose file has the same capability set and bounds.
+    folder = _load("render-browser/docker-compose.yml")["services"]["render-browser"]
+    for key in ("cap_drop", "cap_add", "read_only", "tmpfs", "security_opt", "pids_limit", "mem_limit",
+                "memswap_limit", "oom_score_adj", "restart"):
+        assert folder[key] == render[key], key
+
+
 #: What a container needs to start the platform's sandbox, and no more.
 _SANDBOX_RELAXATIONS = ["seccomp=unconfined", "apparmor=${OTODOCK_APPARMOR_PROFILE:-unconfined}",
                         "systempaths=unconfined"]
@@ -821,6 +884,20 @@ def test_the_compute_service_alone_runs_the_sandbox(base):
     assert compute["command"][-1] == "/opt/otodock/proxy/compute_start.py"
     assert "otodock-proxy" not in compute.get("depends_on", {})
     assert compute["stop_grace_period"] == "120s"
+
+
+def test_the_compute_root_is_read_only(base):
+    """Its own processes cannot change the platform's code or the bundled
+    tools later sessions run: the root is read-only, and it writes only its
+    volumes and its two temporary folders, in memory. A session's programs
+    run from them, so neither is mounted noexec, as Docker mounts a tmpfs by
+    default."""
+    compute = _svc(base, "otodock-compute")
+    assert compute["read_only"] is True
+    assert compute["tmpfs"] == ["/tmp:exec,mode=1777,size=512m", "/var/tmp:exec,mode=1777,size=64m"]
+    writable = {target for target, (_source, ro) in _mounts(compute).items() if not ro}
+    assert writable == {"/opt/otodock/agents", "/opt/otodock/mcps/community", "/opt/otodock/compute"}
+    assert compute["environment"]["HOME"] in writable
 
 
 def test_the_build_overlay_never_pulls_the_compute_service():

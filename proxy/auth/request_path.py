@@ -1,4 +1,4 @@
-"""The request-path traversal guard (core-seams phase 3).
+"""The request-path traversal guard.
 
 Every allowlist that judges an HTTP path — the master key's endpoints, the
 external principal's, the render principal's, the app proxy's forwarded

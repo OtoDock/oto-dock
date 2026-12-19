@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from services.community import community_department_sets as sets
+from services.community import community_department_sets as sets, template_sig
 from storage.agents import db_departments
 from tests._paths import REPO_ROOT
 
@@ -148,7 +148,8 @@ def test_a_set_folder_needs_its_readme_and_the_folder_name(tmp_path):
 REGISTRY = {
     "registry_version": "1",
     "agents": [{"slug": "yacht-manager", "version": "0.2.2", "apps": [
-        {"slug": "owner-report", "title": "Owner report", "visibility": "agent", "sig": "sig-a",
+        {"slug": "owner-report", "title": "Owner report", "visibility": "agent", "tree_sha": "t",
+         "sig": template_sig.template_app_sig({"title": "Owner report"}, None, "t"),
          "owner_approval": False, "app_json": {"title": "Owner report"}, "blueprint_json": None,
          "description": "The reports.", "picture_url": ""}],
         "checks": [{"name": "records", "description": "Records", "sections": ["judge"], "applies": ["chats"],
@@ -174,12 +175,34 @@ def test_the_registry_helpers_read_the_departments_key():
 def test_the_consent_preview_has_the_dialogs_shape():
     apps, checks = sets.consent_preview(sets.template_entry(REGISTRY, "yacht-manager"))
     (app,) = apps
-    assert app["slug"] == "owner-report" and app["sig"] == "sig-a" and app["description"] == "The reports."
-    assert app["row"]["kind"] == "folder"
+    assert app["slug"] == "owner-report" and app["sig"] == REGISTRY["agents"][0]["apps"][0]["sig"] and app["description"] == "The reports."
+    assert app["row"]["kind"] == "folder" and app["guide"] == ""
+    guided = {**REGISTRY["agents"][0], "apps": [{**REGISTRY["agents"][0]["apps"][0], "guide": " Read the reports. "}]}
+    assert sets.consent_preview(guided)[0][0]["guide"] == "Read the reports."
     (check,) = checks
     assert check["name"] == "records" and check["mandatory"] is True
-    assert sets.consent_of(sets.template_entry(REGISTRY, "yacht-manager")) == ({"owner-report": "sig-a"}, {"records": "sig-c"})
+    assert sets.consent_of(sets.template_entry(REGISTRY, "yacht-manager")) == ({"owner-report": REGISTRY["agents"][0]["apps"][0]["sig"]}, {"records": "sig-c"})
     assert sets.consent_preview({"slug": "bare"}) == ([], [])
+
+
+def test_the_consent_preview_names_the_tools_a_setup_page_grades(monkeypatch):
+    """The template install, department and update dialogs read the
+    tools a setup action grades by the names a person reads, from the
+    one row shape they share (``preview_shape``)."""
+    from types import SimpleNamespace
+
+    from services.mcp import mcp_registry
+    doc = {"title": "Home", "actions": [{"id": "s", "label": "State", "type": "platform",
+                                         "method": "setup.status", "mcps": ["schedules-mcp", "nowhere-mcp"]}]}
+    entry = {"slug": "pa", "version": "3.3.0", "apps": [
+        {"slug": "home", "title": "Home", "visibility": "user", "tree_sha": "t",
+         "sig": template_sig.template_app_sig(doc, None, "t"), "owner_approval": False, "app_json": doc,
+         "blueprint_json": None, "description": "", "picture_url": ""}]}
+    monkeypatch.setattr(mcp_registry, "get_manifest",
+                        lambda n: SimpleNamespace(label="Schedules") if n == "schedules-mcp" else None)
+    monkeypatch.setattr(mcp_registry, "get_manifest_by_config_key", lambda key: None)
+    (app,), _ = sets.consent_preview(entry)
+    assert app["row"]["actions"][0]["mcp_labels"] == {"schedules-mcp": "Schedules", "nowhere-mcp": "nowhere-mcp"}
 
 
 def test_the_1_9_0_reader_never_sees_a_set():

@@ -20,7 +20,7 @@ OUTCOME_FAILED = "failed"
 OUTCOME_STATES = (OUTCOME_DONE, OUTCOME_RUNNING, OUTCOME_FAILED)
 
 # A card lives as long as a parked prompt would (the prompt wait of
-# core/session/session_state, three days).
+# core/session/state/hook_state, three days).
 CARD_TTL_S = 3 * 24 * 3600
 
 # A session with nobody at the keyboard (a scheduled run, a trigger, a
@@ -52,5 +52,7 @@ CARD_ANSWER_STAYS = "A card's answer is not taken back."
 TITLE_TOO_LONG = "The title is too long."
 ONE_DO_BUTTON = "One card does one thing. Draw a second card for the other."
 TEXT_TOO_LONG = "The text is too long."
+# A card whose words must say all its press changes, and do not fit.
+TOO_LARGE = "This change is too large for one card. Ask for it in smaller parts."
 # The caption under a person's message a card sent (mirrored).
 FROM_CARD = "From a card"

@@ -17,20 +17,22 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import config
+from api.auth import hosted_sign_in
 from api.auth._common import build_feature_flags, user_payload
 from api.auth._router import router
-from auth import rate_limiter, session_revocation, token_holder, tokens
+from auth import rate_limiter, session_revocation, tokens
 from auth.lan_check import (
     auth_bucket_key,
     check_local_auth_allowed,
     client_address,
     get_client_ip,
 )
-from auth.license import check_seat_limit
+from auth.license import check_seat_limit, seat_limit_refusal
 from auth.password import (
     HashBusy,
     check_password_strength_async,
     hash_password_async,
+    issued_before_password_change,
     verify_password_async,
 )
 from auth.providers import (
@@ -38,19 +40,22 @@ from auth.providers import (
     StateStoreFull,
     UserContext,
     apply_session_cookie,
+    clear_session_cookie,
     create_session_jwt,
     discard_oauth_state,
     get_current_user,
     mask_email,
     peek_oauth_state,
     require_auth,
-    require_human,
+    session_cookie_name,
     validate_oauth_state,
 )
 from auth.providers.local_provider import LocalAuthProvider
 from auth.providers.oidc_provider import OIDCAuthProvider, ensure_oidc_discovery
 from auth.rate_limiter import hit as rate_limit_hit, record_successful_login
 from auth.totp import (
+    PASSWORD_CHANGED_DURING_SIGN_IN,
+    STEP_EXPIRED,
     StepTokenBusy,
     create_2fa_session_token,
     decrypt_recovery_codes,
@@ -64,11 +69,12 @@ from auth.totp import (
     release_2fa_session_token,
     reserve_2fa_session_token,
     spend_2fa_session_token,
+    start_again,
     totp_step,
     verify_recovery_code,
 )
 from core.background import spawn
-from services.agents import offboarding_sessions
+from core.origins import origin_of
 from storage import database as task_store
 from storage.pg import run_db
 
@@ -124,6 +130,9 @@ class TwoFactorRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
+    # "Also sign out of your other devices": absent (a dashboard from before)
+    # is no.
+    sign_out_others: bool = False
 
 
 class ChangeEmailRequest(BaseModel):
@@ -153,6 +162,9 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str
+    # "Also sign out everywhere": nobody is signed in on the reset page, so a
+    # yes ends every sign-in. Absent is no.
+    sign_out_others: bool = False
 
 
 class AcceptInviteRequest(BaseModel):
@@ -179,6 +191,8 @@ async def _login_response(user_row: dict, auth_provider: str) -> JSONResponse:
     """The answer to a full login: the user payload, the session cookie and
     (password and passkey logins) the trusted-device cookie; every store read
     on the DB executor."""
+    hosted_sign_in.refuse_at_sign_in(user_row, auth_provider)
+
     def _job():
         # Every completed sign-in answers here (the password form, the
         # second factor, a passkey, the app's exchange, single sign-on). The
@@ -253,7 +267,8 @@ async def auth_config():
 
 
 def _auth_config_payload() -> dict:
-    setup_required = task_store.count_users() == 0
+    # A hosted install has no setup page: its owner signs in first.
+    setup_required = not config.OTODOCK_CLOUD and task_store.count_users() == 0
     settings = task_store.get_all_platform_settings()
     smtp_configured = bool(settings.get("smtp_host", ""))
     # Cloudflare Turnstile: serve the (public) site key ONLY when verification is
@@ -302,22 +317,9 @@ def _auth_config_payload() -> dict:
     }
 
 
-def _origin_of(url: str) -> str:
-    u = urlparse((url or "").strip())
-    if u.scheme not in ("http", "https") or not u.hostname:
-        return ""
-    try:
-        port = u.port
-    except ValueError:
-        return ""
-    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
-    default = 443 if u.scheme == "https" else 80
-    return f"{u.scheme}://{host}" + (f":{port}" if port and port != default else "")
-
-
 def _collabora_origin() -> str:
-    collabora = _origin_of(config.COLLABORA_URL)
-    return "" if collabora == _origin_of(config.DASHBOARD_PUBLIC_URL) else collabora
+    collabora = origin_of(config.COLLABORA_URL)
+    return "" if collabora == origin_of(config.DASHBOARD_PUBLIC_URL) else collabora
 
 
 def _sso_client(request: Request) -> tuple[str, bool]:
@@ -487,14 +489,14 @@ def _safe_return_to(raw: str) -> str:
     value = (raw or "").strip()
     low = value.lower()
     if not _RETURN_TO_RE.match(value) or "://" in low or "%2f%2f" in low or "%5c" in low:
-        raise HTTPException(status_code=400, detail="return_to must be a path on this site")
+        raise HTTPException(status_code=400, detail="The page to return to must be on this site.")
     return value
 
 
 @router.get("/auth/confirm/oidc-url")
 async def auth_confirm_oidc_url(request: Request, return_to: str = "", mobile: bool = False,
                                 user: UserContext | None = Depends(get_current_user)):
-    """The identity-provider confirm (SHARING.md "The confirm"): the same
+    """The identity-provider confirm: the same
     login URL a sign-in uses, with a confirm-purpose state, so the provider
     answers whether this browser is signed in there as the same account and
     the callback hands back a confirm, never a session. A new login is asked
@@ -534,8 +536,8 @@ def _require_fresh_login(claims: dict, state_meta: dict, email: str) -> None:
     ``auth_time`` must be at or after the instant the confirm was started,
     with a minute of slack for clocks; the state's own TTL bounds the
     window. A provider that skips the login for a signed-in person answers
-    with the old login time (Authentik's defaults, the VM pass 2026-09-18):
-    the refusal says how old it was and what makes the next one fresh."""
+    with the old login time (Authentik's defaults): the refusal says how
+    old it was and what makes the next one fresh."""
     auth_time = claims.get("auth_time")
     started = float(state_meta.get("created_at") or 0)
     if auth_time is None:
@@ -650,6 +652,10 @@ async def auth_login_local(req: LocalLoginRequest, request: Request):
             # The tarpit refused it before any password was checked.
             rate_limiter.release_login_attempt(bucket_key)
             raise HTTPException(status_code=429, detail=result.error)
+        if result.error_code == "email_shared":
+            # The password fit two accounts: it guessed nothing.
+            rate_limiter.release_login_attempt(bucket_key)
+            raise HTTPException(status_code=409, detail=result.error)
         raise HTTPException(status_code=401, detail=result.error)
     # The password was right: whatever follows, this attempt guessed nothing.
     rate_limiter.release_login_attempt(bucket_key)
@@ -685,7 +691,7 @@ async def auth_login_local(req: LocalLoginRequest, request: Request):
                 "second_factors": factors}
     if pk_count and (pk_mode == "second_factor" or require_2fa_on):
         return {"requires_2fa": True,
-                "totp_session_token": create_2fa_session_token(result.sub),
+                "totp_session_token": create_2fa_session_token(result.sub, result.password_changed_at),
                 "second_factors": factors}
 
     # Full success
@@ -718,13 +724,15 @@ async def auth_login_2fa(req: TwoFactorRequest, request: Request):
     except StepTokenBusy as exc:
         raise HTTPException(status_code=409, detail="This sign-in is already being completed") from exc
     if step is None:
-        raise HTTPException(status_code=401, detail="2FA session expired. Please log in again.")
+        return start_again(STEP_EXPIRED)
     sub = step.sub
     spent = False
     try:
         user = await run_db(task_store.get_user, sub)
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
+        if step.password_changed_since(user):
+            return start_again(PASSWORD_CHANGED_DURING_SIGN_IN)
 
         # Re-check the LAN restriction at step 2: step 1 verified it, but the step
         # token is portable for its 5-minute TTL — a local_only login must not be
@@ -791,6 +799,9 @@ async def auth_callback_page():
     return FileResponse(str(config.DASHBOARD_DIST / "index.html"))
 
 
+SSO_EMAIL_TAKEN = "Another account here already uses this email. Ask an admin for help."
+
+
 @router.post("/auth/callback")
 async def auth_callback(req: OAuthCallbackRequest, request: Request):
     """Exchange OIDC code for session. Sets HttpOnly cookie."""
@@ -822,42 +833,52 @@ async def auth_callback(req: OAuthCallbackRequest, request: Request):
         raise HTTPException(status_code=_oidc_refusal_status(result.error_code),
                             detail=result.error)
 
-    # An email the provider does not vouch for (Authentik's default mapping
-    # sends email_verified false) is kept, unless another account here
-    # already uses it: that sign-in is refused, so no one takes over an
-    # address by claiming it at the provider.
-    if (result.email and not result.email_verified
-            and await run_db(task_store.email_taken_by_other, result.email, result.sub)):
-        logger.warning("OIDC login refused for %s: the email is "
-                       "not verified by the provider and another account here uses it",
-                       mask_email(result.email))
-        raise HTTPException(status_code=403, detail=(
-            "Your identity provider does not confirm this email address, and another "
-            "account here already uses it. Ask your administrator to verify the email "
-            "at the identity provider, or to change the other account's email."))
-
-    # Seat-limit check for new OIDC users (deployment-aware; two-stage grace).
+    # One account per email, and nothing is merged. A new account whose
+    # email another account here uses is refused, whether the provider
+    # vouches for the email or not. An account that exists keeps signing in:
+    # when its provider now sends an email another account uses, it keeps
+    # the one it had and the admins are told.
     existing = await run_db(task_store.get_user, result.sub)
+    role, made_owner, hosted = result.role, False, config.OTODOCK_CLOUD
+    if hosted:
+        admitted = await hosted_sign_in.admit(result, existing)
+        role, existing, made_owner = admitted.role, admitted.existing, admitted.made_owner
+    email = result.email
+    if result.email and await run_db(task_store.email_taken_by_other, result.email, result.sub):
+        if not existing:
+            logger.warning("OIDC login refused for %s: another account here uses the email "
+                           "(the provider %s the email)", mask_email(result.email),
+                           "confirms" if result.email_verified else "does not confirm")
+            raise HTTPException(status_code=403, detail=SSO_EMAIL_TAKEN)
+        had = existing.get("email") or ""
+        if had.lower() != result.email.lower():
+            email = had
+            from api.auth.admin_users import email_kept_back
+            await email_kept_back(result.sub, result.email)
+
+    # The seat limit for new OIDC users (deployment-aware).
     if not existing:
         allowed, current, max_users = await asyncio.to_thread(check_seat_limit)
         if not allowed:
-            raise HTTPException(
-                status_code=402,
-                detail=f"User limit reached ({current}/{max_users}). The license in Setup, OtoDock sets the limit.",
-            )
+            raise HTTPException(status_code=402, detail=seat_limit_refusal(current, max_users))
 
     # Upsert user in DB. The identity provider may have changed the platform
     # role (its groups): a change gets the rule an admin's change does
     # (``apply_platform_role_change``), with no person as its actor.
-    rows_before = await run_db(task_store.get_user_agent_roles, result.sub) if existing else {}
-    prev_role = await run_db(
-        task_store.upsert_user, result.sub, result.email, result.name,
-        result.role, display_name=result.display_name,
-    )
-    if prev_role is not None and prev_role != result.role:
+    # A hosted install's sign-in writes a role only where it makes the
+    # account: the row's role is its admins' (``hosted_sign_in``).
+    rows_before = await run_db(task_store.get_user_agent_roles, result.sub) if existing and not hosted else {}
+    try:
+        prev_role = await run_db(
+            task_store.upsert_user, result.sub, email, result.name,
+            role, display_name=result.display_name, keep_role=hosted,
+        )
+    except task_store.EmailInUse as exc:
+        raise HTTPException(status_code=403, detail=SSO_EMAIL_TAKEN) from exc
+    if not hosted and prev_role is not None and prev_role != role:
         from api.auth.admin_users import apply_platform_role_change
         try:
-            await apply_platform_role_change(result.sub, existing, result.role, rows_before, "")
+            await apply_platform_role_change(result.sub, existing, role, rows_before, "")
         except Exception:
             logger.exception("OIDC login: the role change of %s was not applied in full",
                              mask_email(result.email))
@@ -866,6 +887,10 @@ async def auth_callback(req: OAuthCallbackRequest, request: Request):
         task_store.update_user_auth_fields, result.sub,
         auth_provider=result.auth_provider,
     )
+
+    if made_owner:
+        from api.auth import setup
+        await setup.finish_first_owner(result.sub)
 
     # First-time OIDC login auto-attaches the user to every
     # default-for-new-users agent. Subsequent logins short-circuit on the
@@ -887,82 +912,39 @@ async def auth_callback(req: OAuthCallbackRequest, request: Request):
     # it would break a second login tab still in flight in the same browser. The
     # bound states are single-use (validate_oauth_state consumed this one) and
     # the cookie self-expires via its TTL.
-    logger.info("OIDC login: %s role=%s provider=%s", mask_email(result.email), result.role, result.auth_provider)
+    logger.info("OIDC login: %s role=%s provider=%s", mask_email(result.email), role, result.auth_provider)
     return response
 
 
 @router.post("/auth/logout")
 async def auth_logout(request: Request):
-    """Sign this device out: revoke the presented cookie's sign-in (its
-    lineage of re-mints included), clear the cookie and return the
-    provider's logout URL (OIDC). The person's other devices stay signed
-    in; an admin's "sign out everywhere" ends those."""
+    """Sign this device out: end the presented cookie's sign-in (its
+    lineage of re-mints included, its push registrations with it), clear
+    the cookie and return the provider's logout URL (OIDC). The person's
+    other devices stay signed in."""
     logout_url = ""
-    session_cookie = request.cookies.get("session")
+    session_cookie = request.cookies.get(session_cookie_name())
     if session_cookie:
+        from api.auth import sign_ins
         from auth.providers import validate_session_jwt
         payload = validate_session_jwt(session_cookie)
         if payload:
-            hours = await run_db(config.get_jwt_expiry_hours)
-            cookie_id = session_revocation.revoke(payload, lifetime_s=hours * 3600)
-            await run_db(session_revocation.persist, cookie_id, payload.get("sub") or "")
+            try:
+                await sign_ins.end_sign_in(payload.get("sub") or "",
+                                           session_revocation.session_cookie_id(payload),
+                                           exp=payload.get("exp"))
+            except Exception:
+                # The sign-in is refused in memory and the cookie is cleared
+                # below: a logout always answers.
+                logger.exception("A sign-out was not saved; it is forgotten at the next restart")
             auth_prov = payload.get("auth_provider", "")
             if auth_prov.startswith("oidc:") and config.OIDC_LOGOUT_URL:
                 logout_url = _oidc_provider.get_logout_url(
                     post_redirect=config.DASHBOARD_PUBLIC_URL
                 ) or ""
     response = JSONResponse(content={"status": "logged_out", "logout_url": logout_url})
-    response.delete_cookie(key="session", path="/")
+    clear_session_cookie(response)
     return response
-
-
-async def end_every_sign_in(sub: str, username: str, reason: str) -> int:
-    """Move the person's token epoch and act on it at once: every cookie and
-    agent session token minted before it is refused (the holder cache
-    forgets the person, so no cached pass outlives the move), their push
-    registrations go (the devices the ended sign-ins registered; each
-    registers again at its next launch), their warm chats close (the next
-    message starts them again with fresh tokens) and their open dashboard
-    sockets are re-checked now. A cookie minted after the move, in the same
-    second or later, passes. Returns how many chat sessions closed."""
-    from storage.automation import notification_store
-
-    def _epoch_job() -> None:
-        task_store.bump_token_epoch(sub)
-        notification_store.delete_push_subscriptions_of(sub)
-
-    await asyncio.to_thread(_epoch_job)
-    token_holder.forget(sub)
-    closed = await offboarding_sessions.close_person_sessions(sub, username, reason)
-    from ws import dashboard as dashboard_ws
-    dashboard_ws.revalidate_user(sub)
-    return closed
-
-
-@router.post("/v1/admin/users/{sub}/sign-out-everywhere")
-async def admin_sign_out_everywhere(
-    sub: str,
-    user: UserContext | None = Depends(get_current_user),
-):
-    """End every sign-in and every agent session token of a person: their
-    token epoch moves, so the cookies and tokens minted before it are
-    refused everywhere, their warm chats close (the next message starts
-    them again with fresh tokens) and their open dashboard sockets close
-    at once. A person's decision on the Users page, never a bearer's; an
-    admin may sign themselves out everywhere too."""
-    u = require_human(user)
-    if not u.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
-    target = await asyncio.to_thread(task_store.get_user, sub)
-    if not target:
-        raise HTTPException(status_code=404, detail="User not found")
-    if target.get("is_owner") and not u.is_owner:
-        raise HTTPException(status_code=403, detail="Cannot sign out the owner")
-    closed = await end_every_sign_in(sub, target.get("username") or "", "signed_out")
-    logger.info("Admin %s signed %s out everywhere "
-                "(%s chat session(s) closed)",
-                mask_email(u.email), mask_email(target['email']), closed)
-    return {"status": "ok", "sessions_closed": closed}
 
 
 @router.get("/auth/me")
@@ -1082,10 +1064,15 @@ async def change_my_password(
     req: ChangePasswordRequest,
     user: UserContext | None = Depends(get_current_user),
 ):
-    """Change own password. Requires current password."""
+    """Change own password. Requires current password. Ends nothing by
+    itself; with ``sign_out_others`` the other browsers and apps are signed
+    out and this one stays."""
     u = require_auth(user)
     if u.is_api_key:
         raise HTTPException(403, "Dashboard only")
+    if req.sign_out_others:
+        from api.auth.sign_ins import _signed_in
+        _signed_in(u)
 
     _confirm_ok, _retry = rate_limit_hit("confirm", u.sub)
     if not _confirm_ok:
@@ -1100,26 +1087,28 @@ async def change_my_password(
         raise HTTPException(401, "Current password is incorrect")
 
     pw_hash = await _new_password_hash(req.new_password)
+    if req.sign_out_others:
+        await _sign_out_others_or_503(u.sub, u.sign_in_id)
     await asyncio.to_thread(task_store.set_user_password, u.sub, pw_hash)
-    # The write moved the token epoch: no cached pass may outlive it.
-    token_holder.forget(u.sub)
     logger.info("User %s changed their password", mask_email(u.email))
-    # Their warm chats hold session tokens the change just invalidated:
-    # close them so the next message re-warms with fresh ones.
-    await offboarding_sessions.close_person_sessions(
-        u.sub, db_user.get("username") or "", "password_changed")
-    # The caller's CURRENT cookie now predates password_changed_at and would be
-    # rejected on their next request (that rejection is the whole point — it
-    # evicts any OTHER live session on the old credential). Re-issue a fresh
-    # cookie on THIS response so the person who just changed it stays signed in.
     response = JSONResponse(content={"status": "ok"})
-    hours = await run_db(config.get_jwt_expiry_hours)
-    _issue_session_cookie(response, u.sub, u.email, u.name, u.role,
-                          auth_provider=u.auth_provider or "local", expiry_hours=hours)
     # The change voided this browser's trusted-device token with the rest:
     # the person who made it keeps theirs.
     _issue_device_cookie(response, u.sub)
     return response
+
+
+async def _sign_out_others_or_503(sub: str, keep: str) -> None:
+    """A password form's yes: every other sign-in of the person ends
+    (``keep`` "" ends every one). It runs before the password is set, so a
+    write that failed leaves the password as it was and the form's retry
+    finishes both (an emailed link is used up only by the password set)."""
+    from api.auth import sign_ins
+    try:
+        await sign_ins.end_other_sign_ins(sub, keep)
+    except Exception as exc:
+        logger.exception("Signing the other devices out was not saved")
+        raise HTTPException(status_code=503, detail=sign_ins.NOT_SAVED_PASSWORD) from exc
 
 
 @router.put("/v1/users/me/email")
@@ -1286,9 +1275,12 @@ async def forgot_password(req: ForgotPasswordRequest, request: Request):
     if not await asyncio.to_thread(is_smtp_configured) or not config.DASHBOARD_PUBLIC_URL:
         return {"status": "ok", "message": "If your email is registered and SMTP is configured, you'll receive a reset link."}
 
-    user = await asyncio.to_thread(task_store.get_user_by_email, email)
+    # A link only when exactly one password account has the email: of two,
+    # the person's password decides at the sign-in, and a link would not.
+    users = await run_db(task_store.users_with_email, email, password_accounts=True)
+    user = users[0] if len(users) == 1 else None
 
-    if user and user.get("auth_provider", "").startswith("local") and user.get("password_hash"):
+    if user:
         # Generate reset token (JWT, 1hr expiry)
         token = tokens.mint(tokens.PASSWORD_RESET,
                             {"sub": user["sub"], "purpose": "password_reset"}, ttl_s=3600)
@@ -1335,23 +1327,15 @@ async def reset_password(req: ResetPasswordRequest, request: Request):
     if not user:
         raise HTTPException(400, "Invalid reset link.")
 
-    # Check single-use: if password was changed after token was issued
-    changed_at = user.get("password_changed_at", "")
-    if changed_at:
-        try:
-            from datetime import datetime
-            changed_ts = datetime.fromisoformat(changed_at).timestamp()
-            if changed_ts > payload.get("iat", 0):
-                raise HTTPException(400, "This reset link has already been used.")
-        except (ValueError, TypeError):
-            pass
+    # Single use: a password change after the link was issued spends it.
+    if issued_before_password_change(payload.get("iat", 0), user):
+        raise HTTPException(400, "This reset link has already been used.")
 
     pw_hash = await _new_password_hash(req.new_password)
+    if req.sign_out_others:
+        await _sign_out_others_or_503(sub, "")
     await asyncio.to_thread(task_store.set_user_password, sub, pw_hash)
-    token_holder.forget(sub)
     logger.info("Password reset completed for %s", mask_email(user['email']))
-    await offboarding_sessions.close_person_sessions(
-        sub, user.get("username") or "", "password_changed")
     return {"status": "ok"}
 
 
@@ -1389,6 +1373,5 @@ async def accept_invite(req: AcceptInviteRequest, request: Request):
 
     pw_hash = await _new_password_hash(req.new_password)
     await asyncio.to_thread(task_store.set_user_password, user["sub"], pw_hash)
-    token_holder.forget(user["sub"])
     logger.info("Invite accepted for %s", mask_email(user['email']))
     return {"status": "ok", "email": user["email"]}

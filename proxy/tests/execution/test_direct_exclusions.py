@@ -15,11 +15,18 @@ import pytest
 from core.execution_layer import AgentConfig
 from core.layers.direct import layer as direct_layer, mcp as mcpmod
 from services.mcp import mcp_manifest_store
-from tests._compute import COMPUTE, serve
+from tests._compute import COMPUTE, placed, serve
 from tests._engines import stub_builder as _builder
 from tests.fixtures.loop_builder_rig import AGENT, SHARED, install, run
 
 EXCLUDED = {"agent-config-mcp": "Excluded in task mode", "settings-mcp": "Excluded in shared_chat mode"}
+
+
+def _on_compute():
+    """A Direct session's context: its tools run on the compute machine, as
+    every session's do (a start with none is a caller's error)."""
+    from auth.path_policy import SecurityContext
+    return SecurityContext(role="editor", username="alice", agent="ag", is_admin_agent=False, placement=placed())
 
 
 @pytest.fixture
@@ -114,12 +121,13 @@ async def test_the_layer_hands_the_keys_to_the_session_factory(monkeypatch, tmp_
     monkeypatch.setattr(direct_layer, "_record_session_use", lambda *a, **k: None)
     layer = direct_layer.DirectLLMExecutionLayer()
     cfg = AgentConfig(agent_name="ag", client_type="task", sandbox_host_claude_dir=str(tmp_path),
-                      excluded_mcps=frozenset({"agent-config-mcp"}))
+                      excluded_mcps=frozenset({"agent-config-mcp"}), security_context=_on_compute())
     await layer._start_session_impl("s-excl", cfg)
     call_control = direct_layer.excluded_server_keys(["call-control-mcp"])
     assert seen["excluded_mcps"] == {"agent-config-mcp", *call_control}
     seen.clear()
-    await layer._start_session_impl("s-none", AgentConfig(agent_name="ag", sandbox_host_claude_dir=str(tmp_path)))
+    await layer._start_session_impl("s-none", AgentConfig(agent_name="ag", sandbox_host_claude_dir=str(tmp_path),
+                                                          security_context=_on_compute()))
     # The call tools are this engine's own builtins, whatever the builder forced.
     assert seen["excluded_mcps"] == call_control
 
@@ -152,14 +160,17 @@ async def test_the_layer_hands_the_builders_config_to_its_tool_manager(monkeypat
     built = tmp_path / "mcp-config.json"
     await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-built", AgentConfig(
         agent_name="ag", sandbox_host_claude_dir=str(tmp_path), mcp_config_path=str(built),
-        mcp_secret_bundles={"crm": "the person's key"}))
+        mcp_secret_bundles={"crm": "the person's key"}, security_context=_on_compute()))
     path, bundles = seen["prebuilt_config"]
     assert path == Path(built) and isinstance(path, Path)
     assert bundles == {"crm": "the person's key"}
     assert sandbox_kw["mcp_config_path"] == str(built) and "mcp_dir_binds" not in sandbox_kw
+    # Direct LLM runs no engine from its scope's folder: its sandbox keeps
+    # that folder's masks, as a script's does.
+    assert not sandbox_kw.get("runs_from_store")
     seen.clear()
     await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-empty", AgentConfig(
-        agent_name="ag", sandbox_host_claude_dir=str(tmp_path)))
+        agent_name="ag", sandbox_host_claude_dir=str(tmp_path), security_context=_on_compute()))
     assert seen["prebuilt_config"][0] is None
 
 
@@ -283,6 +294,78 @@ async def test_the_providers_web_tools_follow_the_web_pick(monkeypatch):
         finally:
             sess._direct_sessions.pop(sid, None)
     assert providers_base is not None
+
+
+@pytest.mark.asyncio
+async def test_a_chats_direct_session_built_before_a_list_change_is_never_kept(monkeypatch):
+    """A chat's Direct LLM session whose build read an account row before
+    that row's GitHub reach changed is refused at its insert, its tools'
+    servers closed; a session of another kind is kept as before."""
+    import time
+
+    from core.layers.direct import session as sess
+    from core.session import session_state
+
+    class _Mgr:
+        servers: dict = {}
+
+        def get_tools(self):
+            return []
+
+    async def fake_get_or_create(session_id, agent_name, **kw):
+        return _Mgr()
+    closed: list[str] = []
+
+    async def fake_close(session_id):
+        closed.append(session_id)
+    monkeypatch.setattr(sess.mcp_pool, "get_or_create", fake_get_or_create)
+    monkeypatch.setattr(sess.mcp_pool, "close_session", fake_close)
+    row = ("ag", "github-mcp", "sub-ann", "work", True)
+    for sid in ("s-stale-chat", "s-stale-task"):
+        session_state.note_built_agent_accounts(sid, "ag", (), read_at=time.monotonic(), reads=(row,))
+    session_state.note_reach_changed(*row[:4], personal=True)
+    try:
+        with pytest.raises(session_state.StaleBuild):
+            await sess.create_direct_session("s-stale-chat", "ag", system_prompt="P", model="m", client_type="dashboard")
+        assert "s-stale-chat" not in sess._direct_sessions and closed == ["s-stale-chat"]
+        await sess.create_direct_session("s-stale-task", "ag", system_prompt="P", model="m")
+        assert "s-stale-task" in sess._direct_sessions
+    finally:
+        for sid in ("s-stale-chat", "s-stale-task"):
+            sess._direct_sessions.pop(sid, None)
+            session_state.cleanup_session_permission_state(sid)
+        session_state._reach_changes.pop(row, None)
+
+
+@pytest.mark.asyncio
+async def test_a_chats_direct_start_on_a_list_that_changed_is_refused_before_it_registers(monkeypatch):
+    """A chat's Direct LLM start whose build read an account row before that
+    row's GitHub reach changed is refused before it registers or starts a
+    tool; the start of a task goes on to its insert."""
+    import time
+
+    from core.session import session_kind, session_state
+    layer = direct_layer.DirectLLMExecutionLayer()
+    started: list[str] = []
+
+    async def _impl(session_id, _config):
+        started.append(session_id)
+    monkeypatch.setattr(layer, "_start_session_impl", _impl)
+    row = ("ag", "github-mcp", "sub-ann", "work", True)
+    chat, task = "s-stale-start", "s-stale-task-start"
+    for sid in (chat, task):
+        session_state.note_built_agent_accounts(sid, "ag", (), read_at=time.monotonic(), reads=(row,))
+    session_state.note_reach_changed(*row[:4], personal=True)
+    try:
+        with pytest.raises(session_state.StaleBuild):
+            await layer.start_session(chat, AgentConfig(agent_name="ag", client_type=session_kind.DASHBOARD.name))
+        assert started == [] and session_state.get_session_security(chat) is None
+        await layer.start_session(task, AgentConfig(agent_name="ag", client_type=session_kind.TASK.name))
+        assert started == [task]
+    finally:
+        for sid in (chat, task):
+            session_state.cleanup_session_permission_state(sid)
+        session_state._reach_changes.pop(row, None)
 
 
 @pytest.mark.asyncio

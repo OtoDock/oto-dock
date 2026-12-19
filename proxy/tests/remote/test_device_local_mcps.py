@@ -278,7 +278,9 @@ def _hook_env(monkeypatch, *, grants):
     monkeypatch.setattr(routing, "get_meeting_session_info", lambda sid: None)
     monkeypatch.setattr(permission, "record_hook_activity", lambda sid: None)
     monkeypatch.setattr(permission, "get_session_security", lambda sid: ctx)
-    monkeypatch.setattr(permission, "check_tool_access",
+    # The check is asked through its door, which reads it from its own module.
+    from auth import path_policy
+    monkeypatch.setattr(path_policy, "check_tool_access",
                         lambda *a, **k: (PathDecision(allowed=True), None))
     monkeypatch.setattr(path_policy_v2, "check_target_still_valid", lambda c: None)
     return permission, ctx
@@ -503,7 +505,7 @@ async def test_in_a_keys_turn_a_device_tool_follows_the_chats_mode(device_sessio
     runs out) and in Auto the tier rule decides."""
     from core.session import key_rows
     sid = device_session(mode, "chat-key")
-    key_rows.hold("chat-key", "req-1")
+    key_rows.hold("chat-key", "req-1", "sub-key")
     assert await _decide(sid) != "allow"
     key_rows.release("chat-key", "req-1")
     assert await _decide(sid) == "allow"
@@ -523,7 +525,7 @@ async def test_after_a_keys_turn_its_background_work_still_gets_no_grant(device_
 async def test_a_call_whose_chat_cannot_be_read_counts_as_a_keys_while_one_runs(device_session):
     from core.session import key_rows
     sid = device_session("ask", "")
-    key_rows.hold("chat-elsewhere", "req-2")
+    key_rows.hold("chat-elsewhere", "req-2", "sub-key")
     assert await _decide(sid) != "allow"
     key_rows.release("chat-elsewhere", "req-2")
     assert await _decide(sid) == "allow"

@@ -95,7 +95,6 @@ def test_no_key_decides_where_sessions_run(monkeypatch):
     own sandbox is gone with that sandbox: nothing reads it, and its word
     in an install's config changes no answer."""
     import config as app_config
-    monkeypatch.setattr(app_config, "OTODOCK_COMPUTE_SESSIONS", "local", raising=False)
     _on(monkeypatch)
     assert remote_status.serving_compute_machine("claude-code-cli")["id"] == "c-1"
     assert not hasattr(remote_status, "compute_sessions_on")

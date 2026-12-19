@@ -13,26 +13,25 @@ export function buildEdges({
   bag, dynamic, staged, positions, edges, nodeBySlug,
 }: SceneBuildParams) {
   // --- delegation edges (DIRECTIONAL — each agent owns its outgoing
-  // targets). Dark-glass ribbon, round-19 cut (see EDGE_BODY above for
-  // why round 17's additive silver failed on the bright meadow): every
-  // edge is a slim near-black navy ribbon — the agent cards' own
-  // material language, legible over walnut AND bright grass — carrying
-  // one faint light-catch hugging its TOP edge (the glass sheen, and
-  // the visibility over the darkest night areas), glassy dart chevrons
+  // targets). Dark-glass ribbon (see EDGE_BODY above for why an
+  // additive silver fails on the bright meadow): every edge is a slim
+  // near-black navy ribbon — the agent cards' own material language,
+  // legible over walnut AND bright grass — carrying one faint
+  // light-catch hugging its TOP edge (the glass sheen, and the
+  // visibility over the darkest night areas), glassy dart chevrons
   // along the length for direction (alternating on a mutual pair), a
   // small gap before each card, and ONE slow glint traveling the lit
-  // edge. WHOLE MAP only since round 22 (the department view's
-  // partners sit behind its composed camera — see the edge block),
-  // drawn PER-AGENT since round 18 (the aggregated dept bridges threw
-  // away exactly the who-talks-to-whom the edges exist to show).
-  // Solid curves only (dashes read as broken since round 7); WebGL
+  // edge. WHOLE MAP only (the department view's partners sit behind its
+  // composed camera — see the edge block), drawn PER-AGENT (aggregated
+  // dept bridges throw away exactly the who-talks-to-whom the edges
+  // exist to show). Solid curves only (dashes read as broken); WebGL
   // renders under the CSS3D card layer, so never crossing a card is
   // still the whole trick.
-  // Both manual AND department-compiled edges draw (round 21 — the
-  // operator's marketing head "talks to" its members through dept
-  // compilation, and a map that hid those links looked like missing
-  // data). Dept edges only ever join same-department agents, so they
-  // all land in the subtle intra tier. Mutuality counts either source.
+  // Both manual AND department-compiled edges draw (a department head
+  // "talks to" its members through dept compilation, and a map that
+  // hides those links looks like missing data). Dept edges only ever
+  // join same-department agents, so they all land in the subtle intra
+  // tier. Mutuality counts either source.
   const drawnSources = new Set(['manual', 'department'])
   const linkDir = new Set<string>()
   for (const e of edges) {
@@ -54,12 +53,12 @@ export function buildEdges({
     geom.setPositions(flat)
     const mat = new LineMaterial({
       color, linewidth: width,
-      // WORLD-unit thickness (round 22): pixel widths made a phone
-      // show the same line ~4x fatter relative to its small viewport
-      // than a desktop — the operator's "white ropes". A world width
-      // is a physical property of the glass rod instead: identical on
-      // every screen, hair-thin in the distance, thicker as you zoom
-      // in — which is also most of what "looks real" means here.
+      // WORLD-unit thickness: pixel widths make a phone show the same
+      // line ~4x fatter relative to its small viewport than a desktop.
+      // A world width is a physical property of the glass rod instead:
+      // identical on every screen, hair-thin in the distance, thicker
+      // as you zoom in — which is also most of what "looks real" means
+      // here.
       worldUnits: true,
       transparent: true, opacity,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
@@ -98,12 +97,12 @@ export function buildEdges({
     dir: 'ab' | 'ba' | 'both', opacity: number, scale: number,
   ) => {
     const len = curve.getLength()
-    // Sparse darts (round 22) — a dense train read as a beaded rope
-    // at phone scale, and the dots were half the "still too white".
+    // Sparse darts — a dense train reads as a beaded rope at phone
+    // scale, and too white.
     const count = Math.max(2, Math.min(4, Math.round(len / 16)))
-    // Dark glass darts with a faint lit core — the operator's phone
-    // showed round 18's bright cones as pure white blobs, so the lit
-    // cone now stays well under the dark body's presence.
+    // Dark glass darts with a faint lit core — a phone shows bright
+    // cones as pure white blobs, so the lit cone stays well under the
+    // dark body's presence.
     const bodyGeom = new THREE.ConeGeometry(0.2 * scale, 0.8 * scale, 10)
     const bodyMat = new THREE.MeshBasicMaterial({
       color: EDGE_BODY, transparent: true,
@@ -203,13 +202,12 @@ export function buildEdges({
   }
 
   if (staged === null) {
-    // Edges draw on the WHOLE MAP ONLY (round 22, operator call). In
-    // the department view every cross-department partner sits BEHIND
-    // the composed stage camera — the ring is at the viewer's back —
-    // so an edge there can never show who talks to whom; hiding them
-    // beats drawing unreadable stubs. The whole map is the delegation
-    // picture, and draws PER-AGENT edges (round 18 — the aggregated
-    // dept bridges lost exactly that).
+    // Edges draw on the WHOLE MAP ONLY. In the department view every
+    // cross-department partner sits BEHIND the composed stage camera —
+    // the ring is at the viewer's back — so an edge there can never
+    // show who talks to whom; hiding them beats drawing unreadable
+    // stubs. The whole map is the delegation picture, and draws
+    // PER-AGENT edges (aggregated dept bridges lose exactly that).
     const drawnPairs = new Set<string>()
     for (const e of edges) {
       if (!drawnSources.has(e.source)) continue
@@ -227,11 +225,11 @@ export function buildEdges({
       // edges HOP just above the boards, longer ones arc low over
       // their own wood, both trimmed short of the pills. DIFFERENT
       // platforms: flightCurve arches between HOVER PORTS ~pill-top
-      // height (round 22) — a deck-level landing spent its last
-      // couple of units below the far-lip/grass-top sightline of a
-      // low camera and visibly vanished into the wood; the port keeps
-      // the whole drop above that horizon and the pill bridges the
-      // final bit to its agent.
+      // height — a deck-level landing spends its last couple of units
+      // below the far-lip/grass-top sightline of a low camera and
+      // visibly vanishes into the wood; the port keeps the whole drop
+      // above that horizon and the pill bridges the final bit to its
+      // agent.
       const a = pa.clone()
       const b = pb.clone()
       if (intra) {

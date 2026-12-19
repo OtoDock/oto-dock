@@ -119,7 +119,7 @@ async def test_a_revoked_session_is_closed_4001_inside_a_streaming_turn(temp_db)
         assert result["detached"] is True
         assert ws.closed is not None and ws.closed[0] == 4001
         assert not pump._ws_queues
-        assert ws.sent[-1] == {"type": "error", "message": "Session expired: please sign in again"}
+        assert ws.sent[-1] == {"type": "error", "message": "Session expired: please sign in again."}
         # A message this connection queued before the check is dropped, so
         # no delivery starts a turn for the closed socket.
         for _ in range(50):

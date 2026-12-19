@@ -237,7 +237,7 @@ class TestValidation:
                                 "payload": {"x": "a" * 9000}})
                 await ws.expect({"type": "artifact_ack", "token": token,
                                  "status": "denied",
-                                 "reason": "payload too large"})
+                                 "reason": "The data sent is too large."})
 
                 # Nothing ran, nothing persisted.
                 assert layer.messages == []

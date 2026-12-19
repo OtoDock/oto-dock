@@ -13,8 +13,9 @@ Two windows, both off unless set:
   Off and absent from the card unless an operator set it.
 
 A chat goes only when it and its group (parent, children, project) are past
-the window and nothing still needs any of them. Phone chats are the caller-data
-pass's; a meeting's parent chat stays. A run goes only once its chat has, as
+the window and nothing still needs any of them. The Conversations tab's chats
+are the caller-data pass's; a chat a call wrote for a person is that person's
+chat and goes as their other chats do; a meeting's parent chat stays. A run goes only once its chat has, as
 who may open a chat is read from its run. A reply report outlives its chat
 unless the chat-rows window took it: reports are the admins' own record about
 an agent, and an agent's window must not erase them.
@@ -208,7 +209,7 @@ async def _sweep_agent(agent: str, agent_days: int, rows_days: int, now: datetim
         return
     cutoff = _iso_before(now, min(windows))
     rows_cutoff = _iso_before(now, rows_days) if rows_days else ""
-    sources = session_kind.source_types(session_kind.DASHBOARD, session_kind.TASK)
+    sources = session_kind.source_types(session_kind.DASHBOARD, session_kind.TASK, session_kind.PHONE)
     chats = await run_db(history_store.candidate_chats, agent, cutoff, sources, MAX_PER_SWEEP)
     gone_chats: list[str] = []
     for chat in chats:

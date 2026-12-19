@@ -28,6 +28,11 @@ export interface PlatformSettings {
   offboarded_retention_days: string
   // Automatic MCP updates (weekly; community MCPs)
   mcp_auto_update_enabled: boolean
+  // The weekly update of the apps added from the community (default ON):
+  // a version goes in by itself only when it changes the app's page alone.
+  community_apps_auto_update_enabled: boolean
+  community_skills_auto_update_enabled: boolean
+  community_agents_auto_update_enabled: boolean
   // Read each OAuth account's session and weekly usage from the vendor
   // (default ON): the pool routes on it, the AI Engines cards show it.
   subscription_windows_enabled: boolean
@@ -73,7 +78,7 @@ export interface PlatformSettings {
   require_2fa: boolean
   // Passkey sign-in: 'passwordless' (primary button) | 'second_factor' (after password only)
   passkey_login_mode: string
-  // Sharing (SHARING.md): external links, public links, the longest expiry
+  // Sharing: external links, public links, the longest expiry
   // any share or link may take, in days ('' = no cap), the user directory
   // for members.
   sharing_external_enabled: boolean
@@ -82,9 +87,11 @@ export interface PlatformSettings {
   /** The Notebook's share of every prompt in bytes (0 loads no entries). */
   notebook_inline_bytes?: string
   user_directory_visible_to_members: boolean
-  // Shares to an agent and to a department (SHARING.md); off refuses new ones.
+  // Shares to an agent and to a department; off refuses new ones.
   sharing_to_agents_enabled: boolean
   sharing_to_departments_enabled: boolean
+  /** Every new folder app needs a person's approval at every release (off by default). */
+  apps_every_release_waits?: boolean
 }
 
 export interface ConcurrencyBucket {

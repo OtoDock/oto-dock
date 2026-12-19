@@ -69,7 +69,7 @@ class _DuplexCfg:
         # A complete-verdict dispatches after this grace instead of instantly
         # (phone runs 0.0 for snappiness): a mid-sentence pause that outlived
         # the VAD endpointing re-opens the turn when speech resumes, instead
-        # of shipping a fragment ("Hey. Do you listen to" — live test).
+        # of shipping a fragment ("Hey. Do you listen to").
         self.turn_classifier_grace_s = 0.4
 
     def __getattr__(self, name):
@@ -88,7 +88,7 @@ class DuplexSession(CallPipeline):
     _heard_follows_switch = False
     # The browser cancels the agent's own voice before the microphone's
     # audio leaves it, and soft speech under the VAD's bar is this surface's
-    # live-hit case: an orphan final needs no loud line here.
+    # common case: an orphan final needs no loud line here.
     _orphan_needs_loud_line = False
 
     # Deliberately does NOT call CallPipeline.__init__: that constructor is
@@ -180,11 +180,10 @@ class DuplexSession(CallPipeline):
         # Click-to-edit (R3.8): focus holds, Enter/Send dispatches typed.
         conn.on_hold = self._on_hold
         conn.on_typed_utterance = self._on_typed_utterance
-        # Muted-window STT survival (2026-08-12 dead-mic incident; timeline
-        # continuity added 2026-08-14): a 17s hold starved Deepgram of audio
-        # → it closed 1011 and NEVER came back. Each dropped frame now feeds
-        # SILENCE at the mic cadence (keeps the streaming model's audio
-        # timeline warm — a keepalive alone leaves it stale after long
+        # Muted-window STT survival: a 17s hold starves Deepgram of audio →
+        # it closes 1011 and never comes back by itself. Each dropped frame
+        # now feeds SILENCE at the mic cadence (keeps the streaming model's
+        # audio timeline warm — a keepalive alone leaves it stale after long
         # mutes) plus the throttled protocol keepalive; the unmute edge
         # health-checks and reconnects a provider that died anyway, at the
         # ACTIVE sample rate.
@@ -224,9 +223,8 @@ class DuplexSession(CallPipeline):
         STT provider's socket AND audio timeline alive through the gap.
         ``feed_during_tts`` sends silence at the real mic cadence (a
         protocol keepalive alone leaves the streaming model stale after a
-        long mute — the Call C failure class, audit F16); the throttled
-        ``feed_during_opening`` keepalive stays as the belt for providers
-        whose silence feed is a no-op."""
+        long mute); the throttled ``feed_during_opening`` keepalive stays
+        as the belt for providers whose silence feed is a no-op."""
         with contextlib.suppress(Exception):
             await self.stt.feed_during_tts(b"\x00" * frame_len)
             self.state._stt_last_fed = time.monotonic()
@@ -237,10 +235,10 @@ class DuplexSession(CallPipeline):
         if its socket died during the muted window (the keepalive makes
         that rare; this is the backstop that ends the dead-mic failure
         mode for good). ``ensure_alive`` reconnects with the ACTIVE sample
-        rate (audit F5: the old recover path reconnected at the 8 kHz
-        default and decoded the 16 kHz mic as garbage); clearing stale
-        queue state on a healthy connection is correct here (speech while
-        muted is discarded by design)."""
+        rate (the old recover path reconnected at the 8 kHz default and
+        decoded the 16 kHz mic as garbage); clearing stale queue state on
+        a healthy connection is correct here (speech while muted is
+        discarded by design)."""
         try:
             ok = await self.stt.ensure_alive(self._locked_language, clear_queue=True)
             if not ok:
@@ -256,24 +254,24 @@ class DuplexSession(CallPipeline):
 
     def _turn_busy(self) -> bool:
         # The duplex TYPED-turn lane must count as busy everywhere the VAD
-        # lane checks (audit F4, 2026-08-24) — with it invisible, a timer
-        # dispatch during a typed turn's reply created a SECOND
-        # _process_utterance loop sharing _tts_task/_queued_speech.
+        # lane checks — with it invisible, a timer dispatch during a typed
+        # turn's reply created a SECOND _process_utterance loop sharing
+        # _tts_task/_queued_speech.
         return (super()._turn_busy()
                 or bool(self._typed_turn and not self._typed_turn.done()))
 
     async def _on_release(self, text: str) -> None:
         """Mic unmuted while the composer held the conversation: resume live
-        listening and hand the held draft BACK to the engine (operator
-        design 2026-08-24: unmute-after-hold means "send it when I finish
-        talking"). Heal FIRST — same backstop ``_on_unmute`` runs; its
-        clear_queue discards muted-window artifacts, never the seed — THEN
-        seed. With a turn in flight the draft queues with CONTINUATION
-        semantics (no interrupt — audit F3: an unmute must not behave like
-        a barge-in commit); idle, it seeds the pending turn and arms the
-        classifier timer, so new speech appends and the normal endpointing
-        dispatches the whole thing (or the timer sends it alone after the
-        grace if the user stays silent)."""
+        listening and hand the held draft BACK to the engine
+        (unmute-after-hold means "send it when I finish talking"). Heal
+        FIRST — same backstop ``_on_unmute`` runs; its clear_queue
+        discards muted-window artifacts, never the seed — THEN seed. With
+        a turn in flight the draft queues with CONTINUATION semantics (no
+        interrupt: an unmute must not behave like a barge-in commit);
+        idle, it seeds the pending turn and arms the classifier timer, so
+        new speech appends and the normal endpointing dispatches the whole
+        thing (or the timer sends it alone after the grace if the user
+        stays silent)."""
         await self._on_unmute()
         text = (text or "").strip()
         if not text:
@@ -296,9 +294,9 @@ class DuplexSession(CallPipeline):
         # Echo the seed back through the ACCUMULATE caption channel so the
         # composer keeps showing the held words while the user talks on —
         # without it the draft vanished at unmute and only reappeared united
-        # at dispatch (operator live-test 2026-08-25). Direct send_event on
-        # purpose: _on_stt_partial_final's orphan sweep must NOT run for a
-        # seed that is already in _turn_segments (it would double-queue it).
+        # at dispatch. Direct send_event on purpose: _on_stt_partial_final's
+        # orphan sweep must NOT run for a seed that is already in
+        # _turn_segments (it would double-queue it).
         self.conn.send_event({"type": "interim_final", "text": text})
         logger.info(
             "[%s] Release: draft seeded as the pending "
@@ -331,13 +329,13 @@ class DuplexSession(CallPipeline):
         Queued like overlapping speech when a turn is already in flight —
         and that queue-append fires the interrupt-style abort, so a send
         DURING the agent's work stops it and dispatches promptly (the
-        operator's stop-and-send contract). The Send tap can arrive with
-        NO prior hold (tapping the arrow doesn't focus the textarea), so
-        this path must take the same ownership hold does: drop the pending
-        VAD accumulation and the provider queue — the typed text IS that
+        stop-and-send contract). The Send tap can arrive with NO prior
+        hold (tapping the arrow doesn't focus the textarea), so this path
+        must take the same ownership hold does: drop the pending VAD
+        accumulation and the provider queue — the typed text IS that
         utterance (it fed the composer via the caption), and any copy left
-        daemon-side re-dispatches the same words a second time (live-hit
-        2026-08-11 09:18: manual send + the queued copy both answered)."""
+        daemon-side re-dispatches the same words a second time (manual
+        send + the queued copy both answered)."""
         text = (text or "").strip()
         if not text:
             return
@@ -493,11 +491,11 @@ class DuplexSession(CallPipeline):
     def _on_turn_dispatch(self, text: str) -> None:
         """Fires per REAL dispatched turn — including continuation/queued
         re-dispatches inside the pipeline loop, which the old frames-around-
-        super() shape missed entirely (live-hit 2026-08-12 04:07: a barge-in
-        utterance re-dispatched from the queue left its caption stuck in the
-        composer through the whole think phase and the halo frozen on the
-        stale phase). ``final`` consumes the composer caption; ``thinking``
-        drives the halo until the first reply audio."""
+        super() shape missed entirely (a barge-in utterance re-dispatched
+        from the queue left its caption stuck in the composer through the
+        whole think phase and the halo frozen on the stale phase). ``final``
+        consumes the composer caption; ``thinking`` drives the halo until
+        the first reply audio."""
         if not self.conn.is_closed:
             self.conn.send_event({"type": "final", "text": text})
             self.conn.send_event({"type": "state", "state": "thinking"})

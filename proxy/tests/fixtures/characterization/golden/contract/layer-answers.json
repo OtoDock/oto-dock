@@ -56,11 +56,5 @@
   "usage_request": null,
   "usage_scope_key": "",
   "wait_session_reconnect": false
- },
- "uncovered": [
-  "parse_usage_report",
-  "prepare_spawn",
-  "send_message",
-  "wait_for_bg_subagents"
- ]
+ }
 }

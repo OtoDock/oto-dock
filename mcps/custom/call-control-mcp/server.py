@@ -16,6 +16,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("call-control-mcp")
 
@@ -101,6 +103,12 @@ _ACTIONS = {
     "transfer_call": "transfer",
     "ask_initiating_agent": "ask",
 }
+# What was not done when the platform refuses an action; its reason follows.
+_NOT_DONE = {
+    "end": "The call was not ended.",
+    "transfer": "The call was not transferred.",
+    "ask": "The question was not sent.",
+}
 
 
 @server.call_tool()
@@ -129,14 +137,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             resp = await client.post(_ENDPOINT, json=body, headers=_AUTH_HEADERS)
     except httpx.HTTPError as e:
         return [TextContent(type="text", text=f"Error reaching the platform: {e}")]
+    if resp.status_code != 200:
+        return [TextContent(type="text", text=refused(_NOT_DONE[action], resp))]
     try:
         payload = resp.json()
     except ValueError:
         payload = {}
-    if resp.status_code == 200:
-        return [TextContent(type="text", text=str(payload.get("message") or "Done."))]
-    detail = payload.get("detail") if isinstance(payload, dict) else None
-    return [TextContent(type="text", text=f"Not done: {detail or resp.text[:300]}")]
+    return [TextContent(type="text", text=str(payload.get("message") or "Done."))]
 
 
 async def main():

@@ -5,8 +5,8 @@ kept until the cookie's expiry, surviving a restart): the same cookie replayed
 is refused everywhere the cookie is read, and the sliding refresh never
 re-mints it, while another browser's cookie of the same person stays valid.
 The per-person epoch (``users.token_epoch_at``) refuses every cookie and
-bearer session token minted before it: stamped by a password set and moved
-by an admin's "sign out everywhere".
+bearer session token minted before it: moved by an admin's "sign out
+everywhere" and a lowered platform role, never by a password set.
 
 Run: cd proxy && venv/bin/pytest tests/auth/test_session_revocation.py -v
 """
@@ -173,11 +173,11 @@ class TestEpoch:
         task_store.bump_token_epoch("user-admin")
         assert _me(_cookie()).status_code == 200
 
-    def test_a_password_set_stamps_the_epoch_with_the_timeline(self):
+    def test_a_password_set_moves_no_epoch(self):
         from auth.password import hash_password
         task_store.set_user_password("user-admin", hash_password("Correct-horse-9"))
         row = task_store.get_user("user-admin")
-        assert row["token_epoch_at"] and row["token_epoch_at"] == row["password_changed_at"]
+        assert row["password_changed_at"] and not row["token_epoch_at"]
 
     def test_the_migration_adds_the_column_to_an_older_table(self):
         from storage import schema as pg_schema

@@ -21,10 +21,9 @@ card from what it stored and a person's click is the act.
 Every call carries the session token the platform minted for this process
 (``PROXY_API_KEY``); the platform resolves the person from it. The token
 never appears in a tool's answer or a log line. A refusal reaches the agent
-only as the routes' own sentence: a settings route's 403, 404 or 409, or a
-cards route's 400, 403, 404 or 409, whose detail is a full sentence; any
-other answer is "no answer", so no other text of the platform's is repeated
-here.
+only as a sentence: the route's own (its detail), else a fixed sentence for
+its status (``_refusal.py``, the first-party tools' shared copy); any other
+answer is "no answer", so no other text of the platform's is repeated here.
 """
 
 from __future__ import annotations
@@ -41,6 +40,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import reason_of
 from _tool_args import ToolArgs
 
 logger = logging.getLogger("settings-mcp")
@@ -81,10 +81,6 @@ OLDER_SATELLITE_CARDS = (f"{OLDER_SATELLITE} Say what you wanted to show and ask
                          "in the dashboard, or to open a chat that runs on the platform.")
 #: The satellite tunnel's own refusal of a path it does not know.
 _NOT_ALLOWLISTED = "path-not-allowlisted"
-#: The statuses the settings routes refuse with: a sentence for the person.
-_REFUSALS = (403, 404, 409)
-#: The cards routes refuse a malformed draw too (a 400 with a sentence).
-_CARD_REFUSALS = (400, 403, 404, 409)
 #: A button's kinds as the cards route spells them.
 KIND_SAY = "say"
 KIND_DO = "do"
@@ -121,31 +117,23 @@ def _headers() -> dict[str, str]:
     return headers
 
 
-def _refusal(resp: httpx.Response, statuses: tuple[int, ...] = _REFUSALS) -> _Refused | None:
-    """The settings routes' own refusal (a sentence for the person, ending
-    with a full stop), or the older satellite's tunnel refusal; None for
-    any other answer, whose text is never repeated."""
-    if resp.status_code not in statuses:
-        return None
+def _refusal(resp: httpx.Response) -> _Refused:
+    """The older satellite's tunnel refusal, else the route's own sentence
+    for the person (its detail), else a fixed sentence for the status; the
+    rest of the answer is never repeated."""
     try:
         body = resp.json()
     except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    if body.get("error") == _NOT_ALLOWLISTED:
+        body = None
+    if isinstance(body, dict) and body.get("error") == _NOT_ALLOWLISTED:
         return _Refused(OLDER_SATELLITE, resp.status_code, older_satellite=True)
-    detail = body.get("detail")
-    if isinstance(detail, str) and detail.endswith("."):
-        return _Refused(detail, resp.status_code)
-    return None
+    return _Refused(reason_of(resp.status_code, body), resp.status_code)
 
 
-async def _request(method: str, path: str, body: dict | None = None, *,
-                   statuses: tuple[int, ...] = _REFUSALS, no_answer: str = NO_ANSWER) -> Any:
-    """One call to the platform. A refusal with a sentence raises ``_Refused``
-    with that sentence; anything else that is not an answer raises
-    ``_NoAnswer``. The error texts carry no part of the request's headers."""
+async def _request(method: str, path: str, body: dict | None = None, *, no_answer: str = NO_ANSWER) -> Any:
+    """One call to the platform. A refusal raises ``_Refused`` with its
+    sentence; anything else that is not an answer raises ``_NoAnswer``. The
+    error texts carry no part of the request's headers."""
     try:
         async with httpx.AsyncClient(timeout=10.0, transport=TRANSPORT) as client:
             resp = await client.request(method, f"{PROXY_URL}{path}", json=body, headers=_headers())
@@ -154,10 +142,7 @@ async def _request(method: str, path: str, body: dict | None = None, *,
         raise _NoAnswer(no_answer) from None
     if resp.status_code >= 400:
         logger.info("settings-mcp: %s %s answered %s", method, path, resp.status_code)
-        refused = _refusal(resp, statuses)
-        if refused is not None:
-            raise refused
-        raise _NoAnswer(no_answer)
+        raise _refusal(resp)
     try:
         return resp.json()
     except ValueError:
@@ -314,7 +299,7 @@ async def show_card(title: str, text: str, buttons: Any, note: str) -> str:
     body = {"session_id": SESSION_ID, "title": title.strip(), "text": text.strip(),
             "buttons": _buttons(buttons), "note": note.strip()[:1000]}
     try:
-        data = await _request("POST", CARDS_PATH, body, statuses=_CARD_REFUSALS, no_answer=CARDS_NO_ANSWER)
+        data = await _request("POST", CARDS_PATH, body, no_answer=CARDS_NO_ANSWER)
     except _Refused as exc:
         if exc.older_satellite:
             return OLDER_SATELLITE_CARDS
@@ -327,7 +312,7 @@ async def show_list(kind: str, filters: Any) -> str:
     body = {"session_id": SESSION_ID, "kind": kind.strip(),
             "filters": filters if isinstance(filters, dict) else {}}
     try:
-        await _request("POST", LISTS_PATH, body, statuses=_CARD_REFUSALS, no_answer=CARDS_NO_ANSWER)
+        await _request("POST", LISTS_PATH, body, no_answer=CARDS_NO_ANSWER)
     except _Refused as exc:
         if exc.older_satellite:
             return OLDER_SATELLITE_CARDS
@@ -339,7 +324,6 @@ async def check_card(card_id: str) -> str:
     try:
         # The id is the agent's text: quoted, it names one card and no other route.
         s = await _request("GET", f"{CARDS_PATH}/{urllib.parse.quote(card_id.strip(), safe='')}",
-                           statuses=_CARD_REFUSALS,
                            no_answer=CARDS_NO_ANSWER)
     except _Refused as exc:
         if exc.older_satellite:

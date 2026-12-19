@@ -7,34 +7,19 @@ for syncing agent directories between the platform and satellite.
 import base64
 import contextlib
 import errno
-import fnmatch
-import functools
 import hashlib
 import logging
 import os
-import re
 import threading
-import time
 from collections import OrderedDict
-from collections.abc import Callable
 from pathlib import Path
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import S_ISDIR, S_ISREG
 
 from .. import config
-from .._vendored import layout, session_text
+from .._vendored import file_hash, layout, session_text, sync_rules
+from . import sync_mounts
 
 logger = logging.getLogger("satellite")
-
-# Directory names skipped during sync. Aligned with proxy/core/remote/file_sync.py
-# (both sides must agree or the diff churns). Real Python venvs are skipped
-# precisely via _is_venv_dir (pyvenv.cfg), NOT a blanket venv/bin/Scripts
-# skip — so an agent workspace dir merely named `venv`/`bin` still syncs while
-# an actual venv doesn't. Unreadable files (e.g. a Windows-locked .exe in a
-# stray Scripts dir) are tolerated by the OSError catch in the walk below.
-SKIP_DIRS = {
-    ".git", "node_modules", "__pycache__",
-    ".venv", ".cache", ".mypy_cache", ".pytest_cache",
-}
 
 # LEGACY per-file cap — the fallback when the proxy never sent a cap in the
 # auth_result policy handshake (pre-1.4.0 proxies). A NEW satellite against an
@@ -63,537 +48,134 @@ def max_file_size() -> int:
 CHUNK_THRESHOLD = 1_048_576
 CHUNK_SIZE = 524_288  # 512KB
 
-# Codex app-server keeps per-machine SQLite *runtime state* directly in
-# CODEX_HOME — versioned DB families (``state_N``, ``logs_N``, ``goals_N``,
-# ``memories_N``, …) plus ``-wal``/``-shm`` sidecars. Each host owns its own,
-# which every session of the host's store shares (``CODEX_SQLITE_HOME``). New DB
-# families appear with codex releases, so match EVERY SQLite file directly
-# under ``.codex/`` — nothing legitimate to sync is ever SQLite there. These
-# NEVER sync, in either direction — excluded from both the per-turn snapshot
-# AND the request-manifest. Mirrors proxy/core/remote/file_sync.py.
-_CODEX_RUNTIME_GLOBS = ("*.sqlite*",)
 
-# Per-session REGENERATED Codex config — this satellite writes its own copies
-# at session start from the ``start_session`` payload (rewritten paths,
-# sentinel bearer tokens, broker fetch tokens, ``auth_json``). The platform's
-# local-session copies carry REAL secrets and platform paths, so they must
-# never be synced here, and ours must never flow back. Mirrors
-# proxy/core/remote/file_sync.py — the two sets MUST stay identical.
-# ``models.json`` is the per-session model catalog of a local-model session
-# (config.toml points at it with a host-absolute path; each host writes its own).
-_CODEX_HOST_LOCAL_FILES = frozenset({
-    "config.toml", "AGENTS.md", "hooks.json", "auth.json", "models.json",
-})
-
-
+# What a sync lists is ``sync_rules`` (the platform's ``core/sync_rules.py``,
+# vendored), so the two walks of one tree list the same files.
 def _is_codex_runtime_state(rel_path: str) -> bool:
-    """True for host-local ``.codex`` files that must never sync in either
-    direction: the app-server's per-machine SQLite runtime plus the
-    per-session regenerated config files (``_CODEX_HOST_LOCAL_FILES``)."""
-    parts = rel_path.replace("\\", "/").split("/")
-    if len(parts) < 2 or parts[-2] != ".codex":
-        return False
-    # A session's own Codex files and a thread's record: host-local like
-    # the set above (the vendored names, as the platform's twin reads them).
-    if parts[-1] in _CODEX_HOST_LOCAL_FILES or session_text.is_session_file(parts[-1]):
-        return True
-    return any(fnmatch.fnmatch(parts[-1], g) for g in _CODEX_RUNTIME_GLOBS)
+    """``sync_rules.is_codex_runtime_state`` with this tree's ``session_text``."""
+    return sync_rules.is_codex_runtime_state(rel_path, session_text.is_session_file)
 
 
-# Per-session REGENERATED Claude Code config — this satellite writes its own
-# settings.json + hook scripts at session start (``CLISession.start`` /
-# ``_write_cli_hooks``), and the platform's local-session copies carry
-# sandbox-internal hook paths invalid here. Host-local, never synced either
-# direction. Mirrors proxy/core/remote/file_sync.py — the two sets MUST stay identical.
-# (``projects/`` — the session ``.jsonl`` — is satellite-authoritative and STAYS
-# synced.)
-_CLAUDE_HOST_LOCAL_FILES = frozenset({
-    "settings.json", "permission_gate.py", "tool_result_forwarder.py",
-    "subagent_tracker.py", "stop_tracker.py", "stdio_path_interceptor.py",
-    "usage_report.py", "mcp-config.json", "system-prompt.md",
-    # Claude CLI OAuth credential file — written here from the start_session
-    # ``credentials_json`` payload and rewritten by ``credentials_update``
-    # pushes on rotation; never synced (would race the dedicated push).
-    ".credentials.json",
-    "auth.json",
-})
-
-# The per-session MCP config copies (0.5.133): this satellite's
-# ``mcp-config-<session_id[:12]>.json``, the proxy's
-# ``<agent>-<sha256(user_sub)[:12]>-<session_id[:12]>.json`` and the shared
-# names earlier releases wrote. Each carries its own session's tokens and is
-# rewritten at every start: host-local, never synced either direction.
-# Mirrors proxy/core/remote/file_sync.py — the pattern MUST stay identical.
-_CLAUDE_HOST_LOCAL_RE = re.compile(
-    r"^(?:mcp-config(?:-[^/]{1,12})?|[A-Za-z0-9._-]+-[0-9a-f]{12}(?:-[^/]{1,12})?)\.json$"
-)
-
-
-def _is_claude_runtime_state(rel_path: str) -> bool:
-    """True for host-local ``.claude`` config files that must never sync in
-    either direction (``_CLAUDE_HOST_LOCAL_FILES``, ``_CLAUDE_HOST_LOCAL_RE``).
-    Matches only DIRECT children of ``.claude/`` — so
-    ``.claude/projects/<hash>/<sid>.jsonl`` is unaffected."""
-    parts = rel_path.replace("\\", "/").split("/")
-    if len(parts) < 2 or parts[-2] != ".claude":
-        return False
-    return parts[-1] in _CLAUDE_HOST_LOCAL_FILES or bool(_CLAUDE_HOST_LOCAL_RE.match(parts[-1]))
-
-
-def _is_venv_dir(path: Path) -> bool:
-    """True if ``path`` is a real Python venv root (contains pyvenv.cfg).
-    Lets the manifest skip actual venvs precisely while still syncing a
-    workspace dir merely named ``venv``/``bin``/``Scripts``."""
-    try:
-        return (path / "pyvenv.cfg").is_file()
-    except (OSError, PermissionError):
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Sync-ignore rules: marker-confirmed generated-dir exclusion (1.5).
-#
-# The proxy ships a declarative rule table in the auth_result policy
-# handshake (``policy.sync_ignore_rules``; proxies >= 1.5, satellites >=
-# 0.5.110). A dir is excluded from every sync surface iff a rule MATCHES
-# and no VETO applies:
-#   * in-dir marker — the dir's own listing contains a marker entry
-#     (``CACHEDIR.TAG`` only with the spec signature; ``CMakeCache.txt``;
-#     ``project.assets.json``; dir marker ``meson-info``);
-#   * named rule — dir name equals ``rule.dir`` exactly AND a sibling
-#     manifest (e.g. ``Cargo.toml`` next to ``target/``) appears in the
-#     PARENT's listing;
-#   * veto — the dir's OWN top-level listing contains a source manifest
-#     (``CMakeLists.txt``, ``package.json``, …) → NEVER excluded. Catches
-#     in-tree builds (``cmake .`` drops CMakeCache.txt into the source
-#     root). Veto evidence must be files that THEMSELVES SYNC — never
-#     ``.git`` (SKIP_DIRS): the platform's copy lacks it, and both walks
-#     MUST reach identical decisions or the diff churns.
-#
-# ALL evidence is evaluated from walk LISTINGS by exact string compare /
-# ``fnmatchcase`` — never filesystem probes or case-folding ``fnmatch``:
-# NTFS is case-insensitive, so a probe here would match ``cachedir.tag``
-# while the Linux proxy's walk misses it → asymmetric manifests → mass
-# delete-misattribution.
-#
-# Rules never fire on the walk root, its depth-1 children, or any dir
-# named workspace/config/users (a stray CACHEDIR.TAG written into
-# ``workspace/`` must not desync the whole agent).
-#
-# MUST stay semantically identical to proxy/core/remote/file_sync.py.
-# Table evolution contract: ``version`` stays 1 permanently for proxy-only
-# ADDITIVE data edits; any format/semantic change requires a new version
-# AND a new SATELLITE_VERSION capability gate proxy-side (this satellite
-# rejects ``version != 1`` → legacy full-sync, and the proxy must then
-# also compute that machine's manifest legacy-style or the diff churns).
-# ---------------------------------------------------------------------------
-
-_CACHEDIR_SIG = b"Signature: 8a477f597d28d172789f06886806bc55"
-_RULE_PROTECTED_DIR_NAMES = frozenset({layout.WORKSPACE, layout.CONFIG, layout.USERS})
-# Validation caps — a compromised/buggy proxy must not be able to ship a
-# table that turns every per-turn walk into an O(#rules) CPU sink.
-_RULES_MAX_LIST = 64
-_RULES_MAX_MARKERS = 16
-_RULES_MAX_STR = 128
-_RULES_MAX_SERIALIZED = 32 * 1024
-
-
-def validate_ignore_rules(raw) -> dict | None:
-    """Shape-validate a handshake rule table → normalized copy, or None
-    (caller unsets the key → legacy behavior). Never raises. Refuses:
-    unknown version, oversized tables (caps above), path separators in any
-    name, and named rules WITHOUT sibling evidence (a bare-name rule is
-    exactly the false-positive class this design exists to avoid)."""
-    try:
-        if not isinstance(raw, dict) or raw.get("version") != 1:
-            return None
-        import json as _json
-        if len(_json.dumps(raw)) > _RULES_MAX_SERIALIZED:
-            return None
-
-        def _name_ok(s) -> bool:
-            return (isinstance(s, str) and 0 < len(s) <= _RULES_MAX_STR
-                    and "/" not in s and "\\" not in s and s not in (".", ".."))
-
-        def _strs(v) -> list[str]:
-            if v is None:
-                return []
-            if not isinstance(v, list) or len(v) > _RULES_MAX_LIST:
-                raise ValueError
-            for s in v:
-                if not _name_ok(s):
-                    raise ValueError
-            return list(v)
-
-        markers_raw = raw.get("in_dir_markers") or []
-        if not isinstance(markers_raw, list) or len(markers_raw) > _RULES_MAX_MARKERS:
-            return None
-        markers: list[dict] = []
-        for m in markers_raw:
-            if not isinstance(m, dict):
-                return None
-            kind = "file" if "file" in m else ("dir" if "dir" in m else None)
-            if kind is None or not _name_ok(m.get(kind)):
-                return None
-            entry = {kind: m[kind]}
-            if m.get("signed"):
-                entry["signed"] = True
-            markers.append(entry)
-
-        named_raw = raw.get("named") or []
-        if not isinstance(named_raw, list) or len(named_raw) > _RULES_MAX_LIST:
-            return None
-        named: list[dict] = []
-        for n in named_raw:
-            if not isinstance(n, dict) or not _name_ok(n.get("dir")):
-                return None
-            siblings = _strs(n.get("siblings"))
-            sibling_globs = _strs(n.get("sibling_globs"))
-            if not siblings and not sibling_globs:
-                return None
-            named.append({"dir": n["dir"], "siblings": siblings,
-                          "sibling_globs": sibling_globs})
-
-        return {
-            "version": 1,
-            "in_dir_markers": markers,
-            "named": named,
-            "veto_files": _strs(raw.get("veto_files")),
-            "veto_globs": _strs(raw.get("veto_globs")),
-        }
-    except (ValueError, TypeError):
-        return None
-
-
-class _IgnoreMatcher:
-    """Compiled rule table (see the block comment above). Immutable after
-    construction — safe to share across walk threads."""
-
-    __slots__ = ("file_markers", "signed_markers", "dir_markers", "named",
-                 "veto_files", "veto_globs")
-
-    def __init__(self, rules: dict):
-        self.file_markers: frozenset[str]
-        self.signed_markers: frozenset[str]
-        file_m, signed_m, dir_m = set(), set(), set()
-        for m in rules.get("in_dir_markers") or []:
-            if "file" in m:
-                (signed_m if m.get("signed") else file_m).add(m["file"])
-            else:
-                dir_m.add(m["dir"])
-        self.file_markers = frozenset(file_m)
-        self.signed_markers = frozenset(signed_m)
-        self.dir_markers = frozenset(dir_m)
-        named: dict[str, list] = {}
-        for n in rules.get("named") or []:
-            named.setdefault(n["dir"], []).append(
-                (frozenset(n.get("siblings") or ()),
-                 tuple(n.get("sibling_globs") or ())))
-        self.named = named
-        self.veto_files = frozenset(rules.get("veto_files") or ())
-        self.veto_globs = tuple(rules.get("veto_globs") or ())
-
-    def named_match(self, dir_name: str, parent_files: list[str]) -> bool:
-        """True if ``dir_name`` matches a named rule with sibling evidence
-        present in the parent's file listing (exact / fnmatchcase)."""
-        rule_list = self.named.get(dir_name)
-        if not rule_list:
-            return False
-        for siblings, globs in rule_list:
-            for f in parent_files:
-                if f in siblings or any(
-                        fnmatch.fnmatchcase(f, g) for g in globs):
-                    return True
-        return False
-
-    def has_in_dir_marker(self, files: list[str], dirs: list[str],
-                          read_tag: Callable[[str], bytes]) -> bool:
-        """True if the dir's own listing carries an in-dir marker. Signed
-        markers (CACHEDIR.TAG) additionally require the spec signature:
-        ``read_tag(name)`` gives a marker's first bytes, ``b""`` when it
-        cannot be read (fail toward syncing)."""
-        for f in files:
-            if f in self.file_markers:
-                return True
-            if f in self.signed_markers and read_tag(f) == _CACHEDIR_SIG:
-                return True
-        return any(d in self.dir_markers for d in dirs)
-
-    def is_vetoed(self, files: list[str]) -> bool:
-        """True if the dir's own top-level listing contains source-manifest
-        evidence — the dir is then NEVER excluded."""
-        for f in files:
-            if f in self.veto_files or any(
-                    fnmatch.fnmatchcase(f, g) for g in self.veto_globs):
-                return True
-        return False
-
-
-# Compiled-matcher cache: keyed by the canonical JSON of the policy table,
-# swapped atomically — walks run in ``asyncio.to_thread`` workers while
-# ``policy_update`` lands on the WS loop. Single entry (one proxy → one
-# active table).
-_matcher_lock = threading.Lock()
-_matcher_cache: tuple[str, _IgnoreMatcher] | None = None
 # Bounded once-per-dir logging of rule skips so marker-based data-hiding
 # stays auditable without per-turn log spam.
 _logged_rule_skips: set[str] = set()
 _LOGGED_RULE_SKIPS_MAX = 500
 
 
-def _effective_ignore_matcher() -> "_IgnoreMatcher | None":
+def _effective_ignore_matcher() -> "sync_rules._IgnoreMatcher | None":
     """Compiled matcher for the policy's current rule table, or None →
     legacy behavior (no rule exclusions). The table was already
     shape-validated at ``set_policy`` time."""
-    global _matcher_cache
     from ..host.satellite_policy import get_policy
-    rules = get_policy().get("sync_ignore_rules")
-    if not rules:
-        return None
-    import json as _json
-    try:
-        key = _json.dumps(rules, sort_keys=True)
-    except (TypeError, ValueError):
-        return None
-    with _matcher_lock:
-        cached = _matcher_cache
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    try:
-        matcher = _IgnoreMatcher(rules)
-    except (KeyError, TypeError):
-        return None
-    with _matcher_lock:
-        _matcher_cache = (key, matcher)
-    return matcher
+    return sync_rules.compiled_ignore_matcher(get_policy().get("sync_ignore_rules"))
 
 
-def _walk_sync_tree(agent_dir: Path, root, skipped_dirs: list[tuple[str, str]] | None = None):
-    """The ONE dir-walk for every sync surface (snapshot / fingerprint /
-    request-manifest): yields ``(root_path, files)`` for each INCLUDED dir
-    after all dir-level exclusions — SKIP_DIRS, real venvs, hidden dirs,
-    CLI runtime children, and the sync-ignore rules. Per-FILE filters
-    (symlinks, runtime state, cruft, ``.partial``, size cap) stay with the
-    callers. Consumers MUST NOT hand-roll walks: the shared walker is what
-    keeps the three satellite surfaces (and the proxy mirror) agreeing.
+class _ProgramSide(sync_rules.WalkSide):
+    """This machine's side of the one walk (``sync_rules.walk_files``), over
+    ``root``, the walk's hold on the agent folder (``host/safe_fs``). On POSIX
+    every folder it visits is checked where it stands beneath that hold: one
+    swapped for a link since its listing is a skipped ``link`` folder and
+    nothing below it is listed or read. On Windows ``os.walk`` follows a
+    junction, so each child folder is checked for a name surrogate. A folder
+    the walk cannot list, and a link or junction it does not follow, hold
+    files whose state is unknown, not absent: ``skipped_dirs`` collects them
+    as ``(rel, "unreadable_dir" | "link")``, ``""`` for the agent folder."""
 
-    Rule mechanics (two-step, zero extra IO beyond the CACHEDIR.TAG
-    signature read): named matches are flagged as CANDIDATES at the
-    parent's visit (sibling evidence = parent's ``files``); the exclusion
-    decision happens at the dir's OWN visit, where its listing provides
-    marker + veto evidence. Excluded → ``dirs[:] = []`` and nothing
-    yielded, so the subtree below its top level is never even scanned.
+    def __init__(self, agent_dir: Path, root, skipped_dirs: list[tuple[str, str]] | None = None,
+                 mounts: sync_mounts.Walk | None = None) -> None:
+        self.top, self.root, self.skipped_dirs = agent_dir, root, skipped_dirs
+        self.folds = config.HOST.case_insensitive
+        self._posix = config.HOST.posix
+        self.mounts = mounts
 
-    A folder the walk cannot list, and on Windows a junction (``os.walk``
-    follows one: ``islink`` is False for it), hold files whose state is
-    unknown, not absent: ``skipped_dirs`` collects them as ``(rel,
-    "unreadable_dir" | "link")``, ``""`` for the agent folder itself.
+    def refused(self, rel_dir: str, dirs: list[str], files: list[str]) -> str | None:
+        if not self._posix:
+            return None
+        if rel_dir == ".":
+            if self.mounts is not None:
+                self.mounts.folder(rel_dir, None, dirs, files)
+            return None
+        why, st = _folder_refused(self.root, rel_dir)
+        if why is None and self.mounts is not None and not self.mounts.folder(rel_dir, st, dirs, files):
+            # A folder of the unmounted set: nothing below it syncs.
+            return sync_mounts.UNMOUNTED
+        return why
 
-    ``root`` is the walk's hold on the agent folder (``host/safe_fs``). The
-    walk lists by name, so on POSIX every folder it visits is checked where
-    it stands beneath that hold: one swapped for a link since its listing is
-    a skipped ``link`` folder and nothing below it is listed or read."""
-    matcher = _effective_ignore_matcher()
-    candidates: set[str] = set()
-    link_like = None
-    # A POSIX ``os.walk`` never descends a symlinked folder; Windows' follows
-    # a junction (``islink`` is False for one), so there each child folder
-    # is checked for a name surrogate.
-    if not config.HOST.posix:
-        from ..host.safe_fs import is_link_like as link_like
+    def head(self, rel: str, size: int) -> bytes:
+        return _tag_head(self.root, rel, self.top / rel, size)
 
-    def _unlistable(err: OSError) -> None:
-        # A folder removed under the walk is gone, not unknown.
-        if (skipped_dirs is None or not err.filename
-                or isinstance(err, (FileNotFoundError, NotADirectoryError))):
-            return
-        try:
-            rel_dir = Path(err.filename).relative_to(agent_dir).as_posix()
-        except ValueError:
-            return
-        skipped_dirs.append(("" if rel_dir == "." else rel_dir, "unreadable_dir"))
+    def link_like(self, path: Path) -> bool:
+        if self._posix:
+            return False
+        from ..host.safe_fs import is_link_like
+        if not is_link_like(path):
+            return False
+        rel = path.relative_to(self.top).as_posix()
+        if rel not in _logged_rule_skips and len(_logged_rule_skips) < _LOGGED_RULE_SKIPS_MAX:
+            _logged_rule_skips.add(rel)
+            logger.info("sync: not following the junction %s (its files stay where the platform has them)", rel)
+        return True
 
-    for walked, dirs, files in os.walk(agent_dir, onerror=_unlistable):
-        root_path = Path(walked)
-        rel = root_path.relative_to(agent_dir)
-        rel_posix = rel.as_posix()
-        if config.HOST.posix and rel_posix != ".":
-            why = _folder_refused(root, rel_posix)
-            if why is not None:
-                dirs[:] = []
-                if why and skipped_dirs is not None:
-                    skipped_dirs.append((rel_posix, why))
-                continue
-        if matcher is not None:
-            was_candidate = rel_posix in candidates
-            candidates.discard(rel_posix)
-            if (len(rel.parts) >= 2
-                    and root_path.name not in _RULE_PROTECTED_DIR_NAMES
-                    and (was_candidate
-                         or matcher.has_in_dir_marker(
-                             files, dirs,
-                             lambda name, _d=root_path, _r=rel_posix: _tag_head(root, f"{_r}/{name}", _d / name)))
-                    and not matcher.is_vetoed(files)):
-                if (rel_posix not in _logged_rule_skips
-                        and len(_logged_rule_skips) < _LOGGED_RULE_SKIPS_MAX):
-                    _logged_rule_skips.add(rel_posix)
-                    logger.info(
-                        "sync-ignore: excluding generated dir %s", rel_posix)
-                dirs[:] = []
-                continue
-        dirs[:] = [
-            d for d in dirs
-            if d not in SKIP_DIRS and not _is_venv_dir(root_path / d)
-            and (not d.startswith(".") or d in INCLUDE_DOTTED_DIRS)
-            and not _is_cli_runtime_child(root_path.name, d)
-        ]
-        synced_children = _engine_home_children(rel_posix)
-        if synced_children is not None:
-            # Only the person's own folders sync under an engine home (the
-            # allowlist above).
-            dirs[:] = [d for d in dirs if d in synced_children]
-            files[:] = []
-        if link_like is not None:
-            links = [d for d in dirs if link_like(root_path / d)]
-            if links:
-                dirs[:] = [d for d in dirs if d not in links]
-                for d in links:
-                    rel_link = (rel / d).as_posix()
-                    if skipped_dirs is not None:
-                        skipped_dirs.append((rel_link, "link"))
-                    if (rel_link not in _logged_rule_skips
-                            and len(_logged_rule_skips) < _LOGGED_RULE_SKIPS_MAX):
-                        _logged_rule_skips.add(rel_link)
-                        logger.info(
-                            "sync: not following the junction %s (its files stay "
-                            "where the platform has them)", rel_link)
-        if matcher is not None:
-            for d in dirs:
-                if matcher.named_match(d, files):
-                    candidates.add((rel / d).as_posix())
-        yield root_path, files
+    def skipped(self, rel_dir: str, why: str) -> None:
+        if self.skipped_dirs is not None:
+            self.skipped_dirs.append((rel_dir, why))
+
+    def excluded(self, rel_dir: str) -> None:
+        if rel_dir not in _logged_rule_skips and len(_logged_rule_skips) < _LOGGED_RULE_SKIPS_MAX:
+            _logged_rule_skips.add(rel_dir)
+            logger.info("sync-ignore: excluding generated dir %s", rel_dir)
+
+    def is_session_file(self, name: str) -> bool:
+        return session_text.is_session_file(name)
 
 
-def _folder_refused(root, rel: str) -> str | None:
-    """None when the folder the walk visits at ``rel`` is a folder reached
-    beneath ``root`` with no link; ``"link"`` when a link stands on its way
-    or at it (its files are unknown, not gone); ``""`` when it vanished."""
+def _mounts_of(agent_dir: Path) -> sync_mounts.Walk | None:
+    """A walk's look at the agent's unmounted set (POSIX alone): its
+    ``away`` says the whole tree is unmounted, and nothing of it is walked."""
+    return sync_mounts.Walk(agent_dir) if config.HOST.posix else None
+
+
+def walked_folders(agent_dir: Path, root):
+    """``(path, rel_dir, files)`` of each folder the one walk lists beneath
+    ``root``, its file names as listed (``sync_rules.walk_folders``)."""
+    mounts = _mounts_of(agent_dir)
+    if mounts is not None and mounts.away:
+        return
+    yield from sync_rules.walk_folders(agent_dir, _effective_ignore_matcher(),
+                                       _ProgramSide(agent_dir, root, mounts=mounts))
+    if mounts is not None:
+        mounts.end()
+
+
+def _folder_refused(root, rel: str) -> tuple[str | None, os.stat_result | None]:
+    """None and its status when the folder the walk visits at ``rel`` is a
+    folder reached beneath ``root`` with no link; ``"link"`` when a link
+    stands on its way or at it (its files are unknown, not gone); ``""``
+    when it vanished."""
     from ..host import safe_fs
     try:
-        return None if S_ISDIR(safe_fs.lstat_beneath(root, rel).st_mode) else "link"
+        st = safe_fs.lstat_beneath(root, rel)
     except FileNotFoundError:
-        return ""
+        return "", None
     except OSError:
-        return "link"
+        return "link", None
+    return (None, st) if S_ISDIR(st.st_mode) else ("link", None)
 
 
-def _tag_head(root, rel: str, path: Path) -> bytes:
-    """A marker file's first bytes, read as a listed file is (``_open_listed``),
-    ``b""`` when it cannot be read."""
+def _tag_head(root, rel: str, path: Path, size: int) -> bytes:
+    """A marker file's first ``size`` bytes, read as a listed file is
+    (``_open_listed``) with no cap but its own length, ``b""`` when it cannot
+    be read."""
     try:
-        fd, _st = _open_listed(root, rel, path, max_file_size())
+        fd, _st = _open_listed(root, rel, path, None)
     except OSError:
         return b""
     try:
-        return os.read(fd, len(_CACHEDIR_SIG))
+        return os.read(fd, size)
     except OSError:
         return b""
     finally:
         os.close(fd)
-
-
-# Hidden dirs that ARE included despite starting with ``.`` — mirror of
-# ``proxy/core/remote/file_sync.py::INCLUDE_DOTTED_DIRS``. Every OTHER hidden dir is
-# pruned (so ``.codex/.tmp``, ``.codex/skills/.system``, a workspace ``.github``,
-# etc. don't sync) — keeping the satellite manifest identical to the proxy's so
-# the diff never churns on an asymmetric hidden dir. ``.credentials`` is
-# deliberately absent: OAuth token files are per-session transients delivered
-# over the session-file broker (see sessions/session_files.py), never synced.
-INCLUDE_DOTTED_DIRS = {".claude", ".codex"}
-
-# Runtime-cruft dirs that are immediate children of ``.claude``/``.codex`` — host-
-# local session transcripts (``projects``/``sessions``), temp, caches, shell
-# snapshots, backups — pruned from the manifest/snapshot so they never sync.
-# MUST stay identical to ``proxy/core/remote/file_sync.py::_CLI_RUNTIME_CHILD_DIRS`` or
-# the two manifests disagree and the diff churns. Under an engine home only a
-# person's own folders sync (``_ENGINE_HOME_SYNCED_CHILDREN``).
-_CLI_RUNTIME_CHILD_DIRS = frozenset({
-    "projects", "sessions",
-    # Claude Code task store — per-machine runtime state keyed by the
-    # session id ``--resume`` keeps; syncing it let the platform-authoritative
-    # scrub wipe the task list on every re-warm.
-    "tasks",
-    ".tmp", "tmp", "cache",
-    "shell-snapshots", "shell_snapshots",
-    "backups", "debug", "telemetry", "session-env", "plans",
-    # Claude Code plugins dir (marketplaces clones = refetchable cache;
-    # installs are per-machine) — pushing the tree flooded a satellite off
-    # the socket mid-sync (2026-08-06 incident).
-    "plugins",
-    # Per-session ssh keys — broker-delivered + purged at close; never synced.
-    "ssh",
-})
-
-
-def _is_cli_runtime_child(parent_name: str, child_name: str) -> bool:
-    """True for a runtime-cruft dir that is an immediate child of an engine
-    config dir (``INCLUDE_DOTTED_DIRS``)."""
-    return parent_name in INCLUDE_DOTTED_DIRS and child_name in _CLI_RUNTIME_CHILD_DIRS
-
-
-# Under an ENGINE HOME (the ``.claude``/``.codex`` directly under a scope
-# root: ``workspace/.claude``, ``users/<u>/.codex``) only the folders a
-# person authors sync (the skills, the CLI's user-level commands, agents,
-# output styles and prompts); every other child there is the CLI's own
-# (runtime dirs, the ``bin`` wrappers, ``history.jsonl``, the model catalog
-# cache), this machine's and never listed. A ``.claude``/``.codex`` nested
-# deeper keeps the general rules. MUST stay identical to
-# ``proxy/core/remote/file_sync.py``.
-_ENGINE_HOME_SYNCED_CHILDREN = {
-    ".claude": frozenset({"skills", "commands", "agents", "output-styles"}),
-    ".codex": frozenset({"prompts", "skills"}),
-}
-
-
-def _engine_home_children(rel_dir: str) -> frozenset[str] | None:
-    """The synced children of ``rel_dir`` when it is an engine home
-    (``workspace/.claude``, ``workspace/.codex``, ``users/<u>/.claude``,
-    ``users/<u>/.codex``, agent-relative with forward slashes), else None."""
-    parts = rel_dir.split("/")
-    if len(parts) == 2 and parts[0] == layout.WORKSPACE:
-        return _ENGINE_HOME_SYNCED_CHILDREN.get(parts[1])
-    if len(parts) == 3 and parts[0] == layout.USERS:
-        return _ENGINE_HOME_SYNCED_CHILDREN.get(parts[2])
-    return None
-
-
-def _is_engine_home(rel_dir: str) -> bool:
-    return _engine_home_children(rel_dir) is not None
-
-
-def is_unsynced_engine_home_path(rel_path: str) -> bool:
-    """True for a path under an engine home the allowlist leaves to this
-    machine: a direct file there, or anything under a child other than its
-    ``_ENGINE_HOME_SYNCED_CHILDREN`` (the child itself included). A platform
-    before 1.9.0 still pushes such files; the handler refuses them."""
-    parts = rel_path.replace("\\", "/").split("/")
-    for i in (2, 3):
-        if len(parts) > i:
-            allowed = _engine_home_children("/".join(parts[:i]))
-            if allowed is not None:
-                return parts[i] not in allowed
-    return False
-
-
-def _is_cli_runtime_cruft_file(parent_name: str, file_name: str) -> bool:
-    """True for CLI backup/corrupted state files directly under an engine
-    config dir, and for a hook-file write's temp there or in its ``bin/``
-    (``config.WRITE_TEMP_MARKER``) — host-local, never synced."""
-    if file_name.startswith(".") and config.WRITE_TEMP_MARKER in file_name:
-        return parent_name in INCLUDE_DOTTED_DIRS or parent_name == "bin"
-    if parent_name not in INCLUDE_DOTTED_DIRS:
-        return False
-    return ".backup." in file_name or ".corrupted." in file_name
 
 
 class NotARegularFile(OSError):
@@ -601,12 +183,12 @@ class NotARegularFile(OSError):
     socket, a device): never hashed, never synced."""
 
 
-def _open_listed(root, rel: str, path: Path, cap: int) -> tuple[int, os.stat_result]:
+def _open_listed(root, rel: str, path: Path, cap: int | None) -> tuple[int, os.stat_result]:
     """A file the walk listed, opened for reading: a regular file no larger
-    than ``cap``, never waited on. On POSIX beneath the walk's hold on the
+    than ``cap`` (None: any size), never waited on. On POSIX beneath the walk's hold on the
     agent folder with no link followed on the way (``host/safe_fs``), so a
     sandboxed session that swaps a part after the listing gains nothing.
-    On Windows by its name, as ``_hash_file`` opens one: the twin's checked
+    On Windows by its name, as ``file_hash.hash_path`` opens one: the twin's checked
     chain there narrows nothing a process of the same account cannot do,
     and would cost a stat per part. ``OSError`` otherwise; the caller owns
     the descriptor."""
@@ -618,7 +200,7 @@ def _open_listed(root, rel: str, path: Path, cap: int) -> tuple[int, os.stat_res
         st = os.fstat(fd)
         if not S_ISREG(st.st_mode):
             raise NotARegularFile(errno.EINVAL, "not a regular file", str(path))
-        if st.st_size > cap:
+        if cap is not None and st.st_size > cap:
             raise safe_fs.FileTooLarge(errno.EFBIG, "file is over the size cap", str(path))
         return fd, st
     except BaseException:
@@ -626,130 +208,81 @@ def _open_listed(root, rel: str, path: Path, cap: int) -> tuple[int, os.stat_res
         raise
 
 
-def _hash_fd(fd: int) -> str:
-    h = hashlib.sha256()
-    with os.fdopen(fd, "rb", closefd=False) as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return "sha256:" + h.hexdigest()
-
-
-def _hash_file(path: Path) -> str:
-    """Stream-hash a file → ``sha256:<hex>`` without loading it fully in memory.
-
-    Used to verify a chunk-assembled ``.partial`` against the platform's
-    full-file hash before the atomic commit — parity with the proxy pull path's
-    incremental hashing (``_commit_pull``).
-
-    Only a regular file is read: the open never blocks (``O_NONBLOCK``) and the
-    descriptor's type is checked before the first read, so a named pipe in a
-    workspace raises ``NotARegularFile`` (an OSError every caller skips)
-    instead of stalling the open until a writer appears.
-
-    Windows has neither ``O_NONBLOCK`` nor a FIFO in a folder, and its
-    ``os.set_blocking`` (Python 3.12+) accepts only a pipe: on a regular file
-    it raises, which skipped every file. The switch back to blocking follows
-    the flag that needed it."""
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, os.O_RDONLY | nonblock | getattr(os, "O_BINARY", 0))
-    try:
-        if not S_ISREG(os.fstat(fd).st_mode):
-            raise NotARegularFile(errno.EINVAL, "not a regular file", str(path))
-        if nonblock:
-            os.set_blocking(fd, True)
-        f = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-    h = hashlib.sha256()
-    with f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return "sha256:" + h.hexdigest()
-
-
-# (path → (size, mtime_ns, inode, hash)) LRU so the per-turn snapshot and the
-# request-manifest never re-hash unchanged files — at the 1GB cap a single
-# re-hash is seconds of CPU+IO, and snapshots run every turn. Thread-safe
-# (snapshot/manifest calls can run off-thread). Mirrors the proxy-side cache
-# in proxy/core/remote/file_sync.py.
-_HASH_CACHE: OrderedDict[str, tuple[int, int, int, bytes]] = OrderedDict()
-_HASH_CACHE_MAX = 200_000
-_hash_cache_lock = threading.Lock()
-_hash_cache_evicted_logged = False
-
-
-def _digest_of(file_hash: str) -> bytes | None:
-    """The raw digest of a ``sha256:<hex>`` text; None for anything else."""
-    if not isinstance(file_hash, str) or not file_hash.startswith("sha256:"):
-        return None
-    try:
-        digest = bytes.fromhex(file_hash[7:])
-    except ValueError:
-        return None
-    return digest if len(digest) == 32 else None
-
-
-def _hash_cache_put(key: str, st: os.stat_result, digest: bytes) -> None:
-    """Under the lock: store one entry (the raw 32-byte digest), keep the LRU
-    under its ceiling, and say so once per process when it evicts."""
-    global _hash_cache_evicted_logged
-    _HASH_CACHE[key] = (st.st_size, st.st_mtime_ns, st.st_ino, digest)
-    _HASH_CACHE.move_to_end(key)
-    evicted = 0
-    while len(_HASH_CACHE) > _HASH_CACHE_MAX:
-        _HASH_CACHE.popitem(last=False)
-        evicted += 1
-    if evicted and not _hash_cache_evicted_logged:
-        _hash_cache_evicted_logged = True
-        logger.info(
-            "sync hash cache is full (%d entries): older files are re-hashed on "
-            "the next snapshot", _HASH_CACHE_MAX,
-        )
-# Git's "racily clean" rule: filesystem mtime granularity is the kernel tick
-# (can be milliseconds), so two same-size writes inside one tick are
-# indistinguishable by (size, mtime_ns). Never TRUST a cache hit for a file
-# modified within this window — re-hash it; entries older than the window are
-# provably keyed by a settled mtime.
-_HASH_CACHE_RACY_WINDOW_S = 2.0
-
-
-def _same_state(a: os.stat_result, b: os.stat_result) -> bool:
-    return (a.st_size, a.st_mtime_ns, a.st_ino) == (b.st_size, b.st_mtime_ns, b.st_ino)
-
-
-def _same_bytes(a: os.stat_result, b: os.stat_result) -> bool:
-    return (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns)
+# The hashes of this machine's agent trees (the platform's own cache,
+# ``core/file_hash.py``, vendored): the per-turn snapshot and the manifest
+# never read an unchanged file again, and a push's gate takes an entry only
+# by its rule (``hash_for_gate``).
+HASHES = file_hash.HashCache()
 
 
 def _hash_listed(root, rel: str, path: Path, st: os.stat_result, cap: int) -> str:
-    """The hash of a file the walk listed, ``st`` its listing's ``lstat``: a
-    hit on its (size, mtime_ns, inode) outside the racy window reads
-    nothing (an unchanged file is never opened, the per-turn cost); a miss
-    opens it as ``_open_listed`` does and hashes that descriptor, cached by
-    ``path``'s text only when the file did not change under the read nor
-    since its listing. The cache holds the listing's status, so a hit
-    compares an ``lstat`` with an ``lstat``: on Windows the open file's
-    inode may come from another call and differ."""
-    key = str(path)
-    if (time.time() - st.st_mtime) >= _HASH_CACHE_RACY_WINDOW_S:
-        with _hash_cache_lock:
-            hit = _HASH_CACHE.get(key)
-            if hit is not None and hit[:3] == (st.st_size, st.st_mtime_ns, st.st_ino):
-                _HASH_CACHE.move_to_end(key)
-                return "sha256:" + hit[3].hex()
-    fd, before = _open_listed(root, rel, path, cap)
+    """The hash of a file the walk listed, ``st`` its listing's ``lstat``
+    (``HashCache.listed``): a miss opens it as ``_open_listed`` does."""
+    return HASHES.listed(path, st, lambda: _open_listed(root, rel, path, cap))[0]
+
+
+#: The Unix epoch in a FILETIME's 100 ns units, which count from 1601.
+_FILETIME_UNIX_EPOCH = 116_444_736_000_000_000
+
+
+def _w_change_ns(path: str) -> int | None:
+    """The change time Windows keeps for ``path`` itself (``FILE_BASIC_INFO``'s
+    ``ChangeTime``, which a write and a rename move and a set time does not),
+    in nanoseconds since 1970 as the status's times are; None when it cannot
+    be read. ``st_ctime`` there is the creation time."""
+    filetime = _w_change_filetime(path)
+    return None if filetime is None else (filetime - _FILETIME_UNIX_EPOCH) * 100
+
+
+def _w_change_filetime(path: str) -> int | None:
+    """``FILE_BASIC_INFO``'s ``ChangeTime`` of ``path``, a FILETIME (100 ns
+    units since 1601); None when it cannot be read."""
     try:
-        file_hash = _hash_fd(fd)
-        after = os.fstat(fd)
-    finally:
-        os.close(fd)
-    if _same_state(before, after) and _same_bytes(before, st):
-        digest = _digest_of(file_hash)
-        if digest is not None:
-            with _hash_cache_lock:
-                _hash_cache_put(key, st, digest)
-    return file_hash
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _BasicInfo(ctypes.Structure):
+            _fields_ = [("CreationTime", ctypes.c_longlong), ("LastAccessTime", ctypes.c_longlong),
+                        ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong),
+                        ("FileAttributes", wt.DWORD)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                                    wt.DWORD, wt.HANDLE]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.GetFileInformationByHandleEx.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+        k32.GetFileInformationByHandleEx.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        # FILE_READ_ATTRIBUTES, every share mode, OPEN_EXISTING, the name itself
+        # (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).
+        handle = k32.CreateFileW(path, 0x80, 0x7, None, 3, 0x00200000 | 0x02000000, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            info = _BasicInfo()
+            if not k32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+                return None
+            return int(info.ChangeTime)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001  # a ctypes call into kernel32 raises by the platform's own rules
+        return None
+
+
+def _change_ns(path: Path, st: os.stat_result) -> int | None:
+    """The change time the push gate keys a copy by: the status's own on
+    POSIX, Windows' ``ChangeTime`` there; None when it cannot be read."""
+    if config.HOST.posix:
+        return st.st_ctime_ns
+    return _w_change_ns(str(path))
+
+
+def hash_for_gate(root, rel: str, path: Path, st: os.stat_result, cap: int) -> str:
+    """The hash of the copy a push would replace or a delete remove, ``st``
+    the push's own look at it (``HashCache.judged``, by the change time
+    ``_change_ns`` reads); a miss reads the file beneath ``root`` as a listed
+    file is (``_open_listed``)."""
+    return HASHES.judged(path, st, _change_ns(path, st), lambda: _open_listed(root, rel, path, cap))
 
 
 class _SkipTally:
@@ -781,12 +314,13 @@ class _SkipTally:
 # and agent folder (a file locked for hours logs once, not every turn).
 _last_skip_summary: "OrderedDict[tuple[str, str], tuple[int, str]]" = OrderedDict()
 _SKIP_SUMMARY_KEYS_MAX = 64
+_skip_summary_lock = threading.Lock()
 
 
 def _report_skips(kind: str, agent_dir: Path, tally: _SkipTally) -> None:
     key = (kind, str(agent_dir))
     summary = (tally.skipped, tally.first[0] if tally.first else "")
-    with _hash_cache_lock:
+    with _skip_summary_lock:
         last = _last_skip_summary.get(key)
         if last == summary or (last is None and not tally.skipped):
             return
@@ -805,20 +339,12 @@ def _report_skips(kind: str, agent_dir: Path, tally: _SkipTally) -> None:
     )
 
 
-def prime_hash_cache(path: Path, file_hash: str) -> None:
-    """Record a KNOWN-good hash for a file just written (e.g. a committed
-    platform push whose sha256 was verified) so the next snapshot never
-    re-hashes it. Best-effort: a failed stat or a hash that is not a sha256
-    text simply skips the prime (never raises: it runs after a commit)."""
-    digest = _digest_of(file_hash)
-    if digest is None:
-        return
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return
-    with _hash_cache_lock:
-        _hash_cache_put(str(path), st, digest)
+def prime_hash_cache(path: Path, file_hash: str, wrote: os.stat_result | None = None) -> None:
+    """Record a KNOWN-good hash for a file just written (a committed push
+    whose sha256 was verified) so the next snapshot never re-hashes it
+    (``HashCache.prime``): ``wrote`` the written file's own status before it
+    got its name. The push gate does not trust the entry."""
+    HASHES.prime(path, file_hash, wrote)
 
 
 @contextlib.contextmanager
@@ -836,51 +362,19 @@ def _held(agent_dir: Path):
         yield root
 
 
-def _listed_files(agent_dir: Path, root, skipped_dirs: list[tuple[str, str]] | None = None):
-    """``(path, rel, st)`` of every file the sync surfaces consider, after the
-    shared walk's folder rules and the per-file rules every surface applies
-    alike (snapshot, fingerprint, manifest): the one place they live. ``st``
-    is the listing's own ``lstat`` (None when it failed: the caller's read
-    fails it as unreadable); anything but a regular file is left to the
-    caller as ``NotARegularFile``, never counted."""
-    # Dir-level pruning (skip-dirs, venvs, hidden, CLI runtime, sync-ignore
-    # rules) lives in the shared walker — see _walk_sync_tree.
-    for root_path, files in _walk_sync_tree(agent_dir, root, skipped_dirs):
-        for fname in files:
-            f = root_path / fname
-            # Skip symlinks — they can't round-trip via base64 content and would
-            # silently become regular files on the platform. Must match the
-            # proxy's compute_manifest (proxy/core/remote/file_sync.py), which skips them
-            # too; otherwise a symlink is satellite-only and the merge materializes
-            # its target as a regular file on the platform. A folder that can be
-            # listed but not entered fails the check: the file goes on to the
-            # caller, whose read fails it as unreadable (never a walk abort).
-            try:
-                st: os.stat_result | None = os.lstat(f)
-            except OSError:
-                st = None
-            if st is not None and S_ISLNK(st.st_mode):
-                continue
-            # Use as_posix() so dict keys are forward-slash on both platforms
-            # (proxy-side manifests use forward slashes too). Without this,
-            # Windows backslash keys cause every file to look "new" relative
-            # to the proxy snapshot.
-            rel = f.relative_to(agent_dir).as_posix()
-            # Codex per-machine SQLite runtime never syncs (see helper above) —
-            # exclude so the per-turn detect_changes doesn't echo it to the platform.
-            if _is_codex_runtime_state(rel):
-                continue
-            if _is_claude_runtime_state(rel):
-                continue
-            # CLI backup/corrupted state files (.claude.json.backup.* etc.) — cruft.
-            if _is_cli_runtime_cruft_file(root_path.name, fname):
-                continue
-            # Transient staging files from an in-flight / aborted chunked push or
-            # pull — never synced (else adopted as a satellite-only file and
-            # propagated). Excluded symmetrically in proxy/core/remote/file_sync.py.
-            if fname.endswith(".partial"):
-                continue
-            yield f, rel, st
+def _listed_files(agent_dir: Path, root, skipped_dirs: list[tuple[str, str]] | None = None,
+                  mounts: sync_mounts.Walk | None = None):
+    """``(path, rel, st)`` of every file the sync surfaces consider (snapshot,
+    fingerprint, manifest): the one walk of both sides
+    (``sync_rules.walk_files``) with this machine's side. ``st`` is the
+    listing's own ``lstat`` (None when it failed: the caller's read fails it
+    as unreadable); anything but a regular file is left to the caller as
+    ``NotARegularFile``, never counted. A folder of the unmounted set
+    (``mounts``) is a skipped ``unmounted`` folder."""
+    yield from sync_rules.walk_files(agent_dir, _effective_ignore_matcher(),
+                                     _ProgramSide(agent_dir, root, skipped_dirs, mounts))
+    if mounts is not None:
+        mounts.end()
 
 
 def _listed_regular(f: Path, st: os.stat_result | None) -> os.stat_result:
@@ -903,7 +397,8 @@ def snapshot_agent_dir(agent_dir: Path) -> dict[str, str]:
     Returns {relative_path: "sha256:<hex>"}.
     """
     result: dict[str, str] = {}
-    if not agent_dir.is_dir():
+    mounts = _mounts_of(agent_dir)
+    if (mounts is not None and mounts.away) or not agent_dir.is_dir():
         return result
 
     tally = _SkipTally()
@@ -912,7 +407,7 @@ def snapshot_agent_dir(agent_dir: Path) -> dict[str, str]:
     with _held(agent_dir) as root:
         if root is None:
             return result
-        for f, rel, listed in _listed_files(agent_dir, root, skipped_dirs):
+        for f, rel, listed in _listed_files(agent_dir, root, skipped_dirs, mounts):
             try:
                 st = _listed_regular(f, listed)
                 if st.st_size > cap:
@@ -950,14 +445,15 @@ def compute_fingerprint(agent_dir: Path) -> str:
     the backstop's trigger quality, never correctness: the merge re-validates
     with real hashes).
     """
-    if not agent_dir.is_dir():
+    mounts = _mounts_of(agent_dir)
+    if (mounts is not None and mounts.away) or not agent_dir.is_dir():
         return ""
     entries: list[tuple[str, int, int]] = []
     cap = max_file_size()
     with _held(agent_dir) as root:
         if root is None:
             return ""
-        for f, rel, listed in _listed_files(agent_dir, root):
+        for f, rel, listed in _listed_files(agent_dir, root, mounts=mounts):
             try:
                 st = _listed_regular(f, listed)
             except OSError:
@@ -974,84 +470,112 @@ def compute_fingerprint(agent_dir: Path) -> str:
 
 
 # A session's baseline (its ``_file_snapshot``) is read and moved by a scan in
-# a thread and by pushes applied on the event loop. Each check-and-move of an
-# entry holds this lock, and no disk step ever does: the loop never waits on
-# a scan's disk.
+# a thread and by the writer's claims on the event loop (``pushed_files``:
+# ``push_begin`` and ``push_end``). Each check-and-move of an entry holds this
+# lock, and no disk step ever does: the loop never waits on a scan's disk.
 _baseline_lock = threading.Lock()
 # A push's mark on the entry of the path it is changing; never a hash.
 _PUSHING = "pushing"
 
 
-@contextlib.contextmanager
-def _push_step(targets: list[dict[str, str]], rel_path: str, after: str | None):
-    """The one step of a push that changes the path on disk, with each
-    session's entry for it marked meanwhile: a scan leaves the path to the
-    push (``detect_changes``). The entry then holds ``after`` (None: gone),
-    or what it held before when the step failed."""
+class PushClaim:
+    """What ``push_begin`` marked: each session's entry for one path, and
+    what it held before."""
+
+    __slots__ = ("targets", "rel_path", "before")
+
+    def __init__(self, targets: list[dict[str, str]], rel_path: str, before: list[str | None]) -> None:
+        self.targets = targets
+        self.rel_path = rel_path
+        self.before = before
+
+
+def push_begin(targets: list[dict[str, str]], rel_path: str) -> PushClaim:
+    """Mark each session's entry for ``rel_path`` while a push changes the
+    path on disk: a scan leaves the path to the push (``detect_changes``)."""
     with _baseline_lock:
         before = [snap.get(rel_path) for snap in targets]
         for snap in targets:
             snap[rel_path] = _PUSHING
-    done = False
-    try:
-        yield
-        done = True
-    finally:
-        with _baseline_lock:
-            for snap, old in zip(targets, before, strict=True):
-                value = after if done else old
-                if value is None:
-                    snap.pop(rel_path, None)
-                else:
-                    snap[rel_path] = value
+    return PushClaim(targets, rel_path, before)
 
 
-def detect_changes(
-    agent_dir: Path, snapshot: dict[str, str],
-) -> list[dict]:
-    """Compare current state against snapshot, return list of changes,
-    AND refresh the snapshot in place so the next call only sees
-    *new* changes since this point.
-
-    Each change is a dict with:
-      - path: relative path within agent_dir
-      - action: "write" | "delete" | "mkdir"
-      - content_b64: base64-encoded content (for writes, files <= CHUNK_THRESHOLD)
-      - hash: current sha256 hash (for writes)
-
-    **Snapshot refresh is load-bearing.** Without it, the snapshot stays
-    pinned at session-start state forever and every end-of-turn scan
-    re-reports every file modified at any point during the session —
-    turn 1's writes flood again at end of turn 2, plus turn 2's, plus
-    turn 3's, etc. A long Codex/CLI session would accumulate enough
-    "stale" file_changed events to overflow the satellite's send queue
-    (10K cap) and force the platform to apply the same writes over and
-    over. We mutate the caller's snapshot dict in place — by Python
-    convention the session's ``_file_snapshot`` is a live reference, so
-    the next ``detect_file_changes()`` call automatically sees the new
-    baseline.
-    """
-    # The scan runs in a thread beside pushes applied on the event loop, and
-    # beside another scan of the session. It iterates a copy, and moves an
-    # entry of the session's own dict only by a claim: the entry must still be
-    # the one the scan started from, with no push writing the path
-    # (``_push_step``). A path a push or another scan spoke for meanwhile is
-    # left to them, and the next scan judges it again. A change goes out only
-    # with the claim that moved its entry, so it is reported once.
-    seen = dict(snapshot)
-    current = snapshot_agent_dir(agent_dir)
-    changes: list[dict] = []
-
-    def _claim(rel_path: str, found: str | None) -> bool:
-        old_hash = seen.get(rel_path)
-        with _baseline_lock:
-            if old_hash == _PUSHING or snapshot.get(rel_path) != old_hash:
-                return False
-            if found is None:
-                snapshot.pop(rel_path, None)
+def push_end(claim: PushClaim, *, done: bool, after: str | None = None,
+             moved_from: str | None = None) -> None:
+    """End a claim: each entry holds ``after`` (None: gone) when the push
+    changed the path, else what it held before. ``moved_from``: the name the
+    file stood under before the push renamed it to the claim's: its entry
+    moves to the claim's name, on a refusal too (the file is there now)."""
+    with _baseline_lock:
+        for snap, old in zip(claim.targets, claim.before, strict=True):
+            if moved_from is not None and moved_from != claim.rel_path:
+                moved = snap.pop(moved_from, None)
+                if old is None:
+                    old = moved
+            value = after if done else old
+            if value is None:
+                snap.pop(claim.rel_path, None)
             else:
-                snapshot[rel_path] = found
+                snap[claim.rel_path] = value
+
+
+class Change:
+    """One change a scan found in a session's baseline (``scan_changes``),
+    claimed only as it is queued (``claim``): ``frame`` the ``file_changed``
+    fields it reports (None: the path leaves the baseline and nothing is
+    said of it), ``was`` the entry the scan started from, ``found`` what the
+    entry holds once claimed (a hash, None: no entry)."""
+
+    __slots__ = ("baseline", "path", "frame", "was", "found", "claimed")
+
+    def __init__(self, baseline: dict[str, str], path: str, frame: dict | None,
+                 was: str | None, found: str | None) -> None:
+        self.baseline = baseline
+        self.path = path
+        self.frame = frame
+        self.was = was
+        self.found = found
+        self.claimed = False
+
+    def claim(self) -> bool:
+        """Move the baseline's entry to ``found`` when it is still the one the
+        scan started from and no push is changing the path (``push_begin``):
+        on the loop, right before the frame is queued. False when a push or
+        another scan spoke for the path meanwhile: nothing is said, and the
+        next scan judges it again. A change claimed stays claimed."""
+        with _baseline_lock:
+            if self.claimed:
+                return True
+            if self.was == _PUSHING or self.baseline.get(self.path) != self.was:
+                return False
+            if self.found is None:
+                self.baseline.pop(self.path, None)
+            else:
+                self.baseline[self.path] = self.found
+            self.claimed = True
         return True
+
+    def __repr__(self) -> str:
+        return f"Change({self.path!r}, {self.frame and self.frame.get('action')!r})"
+
+
+def scan_changes(agent_dir: Path, snapshot: dict[str, str]) -> list[Change]:
+    """What changed in ``agent_dir`` since the session's baseline
+    ``snapshot``, in a thread: each change is claimed later, on the loop, as
+    it is queued (``report_changes``), so a scan cut anywhere moved nothing it
+    did not send, and a push that began after the scan read its path leaves
+    the path to the push. The scan reads a copy of the baseline and moves
+    none of it.
+
+    A write names ``path``, ``action``, ``hash``, ``size`` and ``mtime_ns``
+    (the stat of the copy read, which the platform records as the machine's)
+    and ``content_b64`` for a file small enough to go inline (else the
+    platform pulls it); a delete names ``path`` and ``action``. A rename by case comes as the old
+    name's delete, before every write."""
+    with _baseline_lock:
+        seen = dict(snapshot)
+    current = snapshot_agent_dir(agent_dir)
+    changes: list[Change] = []
 
     # New or modified files, read as the snapshot reads them (``_open_listed``:
     # beneath the agent folder with no link on the way, never waiting), and
@@ -1064,17 +588,24 @@ def detect_changes(
         for rel_path, cur_hash in current.items():
             if seen.get(rel_path) == cur_hash or root is None:
                 continue
+            # A folder listed lost that no list has named yet: its files are
+            # compared with no base at the merge that reads that list, and its
+            # baseline entries stay until then.
+            if sync_mounts.lost_under(agent_dir, rel_path, unnamed=True):
+                continue
             try:
-                content, size = _read_inline(root, rel_path, agent_dir / rel_path)
+                content, st = _read_inline(root, rel_path, agent_dir / rel_path)
             except OSError:
                 continue
-            change: dict = {"path": rel_path, "action": "write", "hash": cur_hash, "size": size}
+            frame: dict = {"path": rel_path, "action": "write", "hash": cur_hash,
+                           "size": st.st_size, "mtime_ns": st.st_mtime_ns}
             if content is not None:
                 cur_hash = "sha256:" + hashlib.sha256(content).hexdigest()
-                change = {"path": rel_path, "action": "write",
-                          "content_b64": base64.b64encode(content).decode(), "hash": cur_hash}
-            if cur_hash != seen.get(rel_path) and _claim(rel_path, cur_hash):
-                changes.append(change)
+                frame = {"path": rel_path, "action": "write",
+                         "content_b64": base64.b64encode(content).decode(), "hash": cur_hash,
+                         "size": len(content), "mtime_ns": st.st_mtime_ns}
+            if cur_hash != seen.get(rel_path):
+                changes.append(Change(snapshot, rel_path, frame, seen.get(rel_path), cur_hash))
 
     # Deleted files. A path can vanish from ``current`` for THREE reasons:
     # actually deleted; newly EXCLUDED (a sync-ignore rule table arriving
@@ -1092,33 +623,105 @@ def detect_changes(
     # no delete of its files: as at a merge, a missing tree is never read so.
     if not agent_dir.is_dir():
         return changes
-    for rel_path in seen:
+    # Before a delete is reported the unmounted set is asked of the disk
+    # again, once: a disk that left during the scan reports nothing, and
+    # the entries below it stay. A mount point the person removed holds
+    # copies lost on this computer: they leave the baseline in silence.
+    away: set[str] | None = None
+    # A rename by case on a disk that folds names: the old name still finds
+    # the file, which the walk listed under its new spelling alone. The old
+    # name is gone, and its delete goes before the new name's write, so the
+    # platform never holds the two names as two files. Only when the old
+    # name finds the very file listed (its device and inode): on a disk that
+    # tells case apart a twin the scan does not list is another file there.
+    listed: dict[str, list[str]] = {}
+    for rel in current:
+        listed.setdefault(layout.fold(rel), []).append(rel)
+    renamed: list[Change] = []
+    for rel_path, was in seen.items():
         if rel_path in current:
+            continue
+        if away is None:
+            away = sync_mounts.tree_of(agent_dir).second_look() if config.HOST.posix else set()
+        if sync_mounts.within(rel_path, away):
+            continue
+        if sync_mounts.lost_under(agent_dir, rel_path):
+            changes.append(Change(snapshot, rel_path, None, was, None))
             continue
         try:
             st = os.stat(agent_dir / rel_path)
         except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) and _claim(rel_path, None):
-                changes.append({"path": rel_path, "action": "delete"})
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                changes.append(Change(snapshot, rel_path, {"path": rel_path, "action": "delete"}, was, None))
             continue
-        if _claim(rel_path, None) and not S_ISREG(st.st_mode):
-            changes.append({"path": rel_path, "action": "delete"})
+        if S_ISREG(st.st_mode) and _same_file_listed(agent_dir, st, listed.get(layout.fold(rel_path), ())):
+            renamed.append(Change(snapshot, rel_path, {"path": rel_path, "action": "delete"}, was, None))
+            continue
+        gone = None if S_ISREG(st.st_mode) else {"path": rel_path, "action": "delete"}
+        changes.append(Change(snapshot, rel_path, gone, was, None))
+    return renamed + changes
 
-    return changes
+
+def _same_file_listed(agent_dir: Path, st: os.stat_result, names) -> bool:
+    """Whether one of ``names`` (listed paths) is the file ``st`` is the
+    status of, by its device and inode."""
+    for rel in names:
+        try:
+            other = os.stat(agent_dir / rel)
+        except OSError:
+            continue
+        if (other.st_dev, other.st_ino) == (st.st_dev, st.st_ino):
+            return True
+    return False
 
 
-def _read_inline(root, rel: str, path: Path) -> tuple[bytes | None, int]:
-    """A changed file's bytes when it fits an inline write, else ``(None,
-    size)``; opened as ``_open_listed`` opens a listed file."""
+async def report_changes(link, changes: list[Change], *, session_id: str, agent_slug: str) -> list[dict]:
+    """Queue each change a scan found as a ``file_changed`` frame on
+    ``link``, claimed right before it is queued (``Change.claim``) with no
+    await between: a scan cut anywhere moved nothing it did not send, and a
+    report queued is behind every ack a push queued before its claim. The
+    frames queued."""
+    sent: list[dict] = []
+    for change in changes:
+        if not change.claim() or change.frame is None:
+            continue
+        frame = {"type": "file_changed", "session_id": session_id, "agent_slug": agent_slug, **change.frame}
+        await link.enqueue_send(frame)
+        sent.append(frame)
+    return sent
+
+
+def detect_changes(agent_dir: Path, snapshot: dict[str, str]) -> list[dict]:
+    """A scan and its claims in one call (``scan_changes``, each change
+    claimed at once): the changes since ``snapshot``, which moves in place so
+    the next call sees only what changed after this one. For a caller with
+    no loop beside it; a session scans in a thread and claims on the loop as
+    it sends (``report_changes``).
+
+    **Snapshot refresh is load-bearing.** Without it, the snapshot stays
+    pinned at session-start state forever and every end-of-turn scan
+    re-reports every file modified at any point during the session —
+    turn 1's writes flood again at end of turn 2, plus turn 2's, plus
+    turn 3's, etc. A long Codex/CLI session would accumulate enough
+    "stale" file_changed events to overflow the satellite's send queue
+    (10K cap) and force the platform to apply the same writes over and
+    over. The caller's snapshot dict is moved in place — by Python
+    convention the session's ``_file_snapshot`` is a live reference."""
+    return [c.frame for c in scan_changes(agent_dir, snapshot) if c.claim() and c.frame is not None]
+
+
+def _read_inline(root, rel: str, path: Path) -> tuple[bytes | None, os.stat_result]:
+    """A changed file's bytes when it fits an inline write (else None) and
+    the status of the copy read; opened as ``_open_listed`` opens a listed
+    file."""
     fd, st = _open_listed(root, rel, path, max_file_size())
     try:
         if st.st_size > CHUNK_THRESHOLD:
-            return None, st.st_size
+            return None, st
         with os.fdopen(fd, "rb", closefd=False) as fh:
             content = fh.read(CHUNK_THRESHOLD + 1)
-        if len(content) > CHUNK_THRESHOLD:
-            return None, os.fstat(fd).st_size
-        return content, len(content)
+        after = os.fstat(fd)
+        return (None if len(content) > CHUNK_THRESHOLD else content), after
     finally:
         os.close(fd)
 
@@ -1169,251 +772,13 @@ def _prune_empty_parents_beneath(root, rel: str) -> None:
         parts.pop()
 
 
-# A push never replaces a file this machine changed since the platform last
-# saw it. The frame's ``expect`` is the stat the platform knows of the copy
-# here (``{size, mtime_ns}``) or ``"live"`` when it knows none; a file
-# written within this window, by this machine's clock, is being written.
-LIVE_WRITE_WINDOW_S = 5.0
-# The manifest carries the mtime as a float of seconds: the platform's ns
-# value is off by that rounding.
-_EXPECT_MTIME_SLACK_NS = 1_000
-
-
-class StalePush(Exception):
-    """The copy here is not the one the platform knows (``changed``) or is
-    being written (``live``): the push leaves it alone. Carries the copy's
-    stat for the ack."""
-
-    def __init__(self, reason: str, size: int, mtime_ns: int, rel_path: str) -> None:
-        super().__init__(f"{rel_path} {reason} on this machine; not replaced")
-        self.reason = reason
-        self.size = size
-        self.mtime_ns = mtime_ns
-
-
-def _refuse_if_stale(root, rel: str, expect, rel_path: str) -> None:
-    """Raise ``StalePush`` when the regular file at ``rel`` is not what
-    ``expect`` says: a stat that differs, or (``"live"``, or any expectation
-    without a stat) one written within ``LIVE_WRITE_WINDOW_S``. A missing
-    name, a link or a directory there is never stale: the write replaces it
-    as before. ``None`` is no expectation (a platform before 1.9.0)."""
-    if expect is None:
-        return
-    from ..host import safe_fs
-
-    try:
-        st = safe_fs.lstat_beneath(root, rel)
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    if not S_ISREG(st.st_mode):
-        return
-    if isinstance(expect, dict):
-        size, mtime_ns = expect.get("size"), expect.get("mtime_ns")
-        if isinstance(size, int) and isinstance(mtime_ns, int):
-            if st.st_size == size and abs(st.st_mtime_ns - mtime_ns) <= _EXPECT_MTIME_SLACK_NS:
-                return
-            raise StalePush("changed", st.st_size, st.st_mtime_ns, rel_path)
-    age = time.time() - st.st_mtime
-    if 0 <= age < LIVE_WRITE_WINDOW_S:
-        raise StalePush("live", st.st_size, st.st_mtime_ns, rel_path)
-
-
-def _committed_stat(root, rel: str) -> dict[str, int] | None:
-    """The committed file's ``{size, mtime_ns}`` for the ack: the stat the
-    platform expects at its next push of the path."""
-    from ..host import safe_fs
-
-    try:
-        st = safe_fs.lstat_beneath(root, rel)
-    except OSError:
-        return None
-    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
-
-
-def apply_file_push(
-    agent_dir: Path,
-    msg: dict,
-    snapshot: dict[str, str] | None = None,
-    snapshots: list[dict[str, str]] | None = None,
-) -> dict[str, int] | None:
-    """Write a file pushed from the platform. Returns the committed file's
-    ``{size, mtime_ns}`` for a completed write (the ack carries it), None for
-    a delete, a mkdir or a chunk before the last.
-
-    A write frame's ``expect`` is what the platform knows of this machine's
-    copy: a file it does not match, or one still being written, is left alone
-    and ``StalePush`` carries its stat (``_refuse_if_stale``).
-
-    Validates that the path stays within agent_dir (no traversal). Writes
-    are atomic: `write` uses a .partial staging file + fsync + rename so
-    a concurrent reader never sees a half-written file. `write_chunk`
-    appends to .partial and atomically renames on the final chunk (detected
-    via a non-empty `hash` field, which the platform sends only on the last
-    chunk — matches `prepare_outgoing_files` convention).
-
-    If ``snapshot`` is given (the satellite session's ``_file_snapshot`` dict),
-    its entry for the path follows the write (``_push_step``) so no
-    ``detect_changes`` emits a phantom ``file_changed`` event with the same
-    hash. Without this, every push_back (file-tools edit on platform → push
-    to satellite) round-trips back as a no-op file_changed at end-of-turn.
-    """
-    import os
-
-    from ..host import safe_fs
-
-    rel_path = msg.get("path", "")
-    action = msg.get("action", "write")
-
-    if not rel_path:
-        return
-
-    # Every step opens beneath the agent's folder, reached strictly from the
-    # agents root, with no component followed: a path swapped for a link after
-    # any check is refused (an OSError the caller acks as an error, the
-    # platform's sync state left un-advanced).
-    try:
-        parts = safe_fs._components(rel_path)
-    except safe_fs.UnsafePathError:
-        logger.warning("Rejected file push outside agent dir: %s", rel_path)
-        return
-    rel = "/".join(parts)
-    partial_rel = rel + ".partial"
-    targets = ([snapshot] if snapshot is not None else []) + list(snapshots or [])
-    new_hash: str | None = None
-    committed: dict[str, int] | None = None
-
-    with safe_fs.open_root(Path(agent_dir).parent, Path(agent_dir).name) as root:
-        if action == "delete":
-            with _push_step(targets, rel_path, None):
-                safe_fs.unlink_beneath(root, rel, missing_ok=True)
-            _prune_empty_parents_beneath(root, rel)
-            logger.debug("Deleted: %s", rel_path)
-        elif action == "mkdir":
-            safe_fs.mkdirs_beneath(root, rel)
-            logger.debug("Created dir: %s", rel_path)
-        elif action == "write":
-            # Key-present gate, NOT truthiness: "" is a real ZERO-BYTE write
-            # (every platform write sender includes the key). A truthy gate
-            # would skip empty files while the handler still acks ok,
-            # poisoning the platform's converged base.
-            if "content_b64" in msg:
-                data = base64.b64decode(msg.get("content_b64") or "")
-                cap = max_file_size()
-                if len(data) > cap:
-                    raise ValueError(
-                        f"pushed file exceeds MAX_FILE_SIZE "
-                        f"({len(data)} > {cap}): {rel_path}"
-                    )
-                # Integrity check: the platform sends the full-file sha256 on the
-                # inline write. Reject a corrupt payload rather than commit it.
-                expected_hash = msg.get("hash") or ""
-                if expected_hash:
-                    actual = "sha256:" + hashlib.sha256(data).hexdigest()
-                    if actual != expected_hash:
-                        raise ValueError(
-                            f"hash mismatch on write: got {actual} "
-                            f"expected {expected_hash}: {rel_path}"
-                        )
-                _refuse_if_stale(root, rel, msg.get("expect"), rel_path)
-                # Snapshot refresh must not depend on the sender attaching a hash:
-                # a stale snapshot echoes the push back as a phantom file_changed
-                # (PTY sessions scan too now). Compute it from the payload if absent.
-                new_hash = expected_hash or (
-                    "sha256:" + hashlib.sha256(data).hexdigest()
-                )
-                # The temp is created O_EXCL beside the name and renamed onto
-                # it within the parent; the Windows AV retry sits in the commit.
-                with _push_step(targets, rel_path, new_hash):
-                    safe_fs.atomic_write_beneath(root, rel, data, mkdirs=True)
-                committed = _committed_stat(root, rel)
-                logger.debug("Wrote: %s (%s bytes)", rel_path, len(data))
-        elif action == "write_chunk":
-            content_b64 = msg.get("content_b64", "")
-            chunk_index = int(msg.get("chunk_index", 0) or 0)
-            if content_b64:
-                # The FIRST chunk truncates; later chunks append to the partial
-                # the first one staged and never create one: the platform
-                # pipelines chunks, so after a refused first chunk the ones
-                # already on the wire would otherwise leave a tail of the file
-                # beside the person's. A stale .partial from an aborted prior
-                # transfer must never be appended to either: it would prepend
-                # garbage and silently corrupt the file. A link planted at the
-                # staging name goes first (its target stays).
-                if chunk_index == 0:
-                    # Refused before any byte is staged: a doomed transfer
-                    # stops at its first frame, and an older partial goes.
-                    try:
-                        _refuse_if_stale(root, rel, msg.get("expect"), rel_path)
-                    except StalePush:
-                        safe_fs.unlink_beneath(root, partial_rel, missing_ok=True)
-                        raise
-                    opener = functools.partial(safe_fs.open_append_beneath, root, partial_rel,
-                                               truncate=True)
-                else:
-                    opener = functools.partial(safe_fs.open_append_beneath, root, partial_rel,
-                                               mkdirs=False, create=False)
-                try:
-                    fd = opener()
-                except safe_fs.SymlinkRefused:
-                    safe_fs.unlink_beneath(root, partial_rel, missing_ok=True)
-                    if chunk_index != 0:
-                        raise ValueError(f"no transfer in progress: {rel_path}") from None
-                    fd = opener()
-                except FileNotFoundError:
-                    raise ValueError(f"no transfer in progress: {rel_path}") from None
-                with os.fdopen(fd, "ab") as f:
-                    f.write(base64.b64decode(content_b64))
-                    f.flush()
-                    os.fsync(f.fileno())
-                    size_now = os.fstat(f.fileno()).st_size
-                if size_now > max_file_size():
-                    safe_fs.unlink_beneath(root, partial_rel, missing_ok=True)
-                    raise ValueError(
-                        f"pushed file exceeds MAX_FILE_SIZE: {rel_path}"
-                    )
-            # Non-empty hash → final chunk → verify the accumulated bytes against the
-            # full-file sha256 BEFORE committing (parity with the pull path's
-            # _commit_pull). A dropped/duplicated/reordered chunk is caught here and
-            # never atomically published as a corrupt file.
-            expected_hash = msg.get("hash") or ""
-            if expected_hash:
-                try:
-                    pfd, _st = safe_fs.open_regular_for_read(root, partial_rel)
-                except FileNotFoundError:
-                    pfd = None
-                if pfd is not None:
-                    h = hashlib.sha256()
-                    with os.fdopen(pfd, "rb") as fh:
-                        for block in iter(lambda: fh.read(1024 * 1024), b""):
-                            h.update(block)
-                    actual = "sha256:" + h.hexdigest()
-                    if actual != expected_hash:
-                        safe_fs.unlink_beneath(root, partial_rel, missing_ok=True)
-                        raise ValueError(
-                            f"chunked hash mismatch: got {actual} "
-                            f"expected {expected_hash}: {rel_path}"
-                        )
-                    # The file may have changed while the chunks arrived.
-                    try:
-                        _refuse_if_stale(root, rel, msg.get("expect"), rel_path)
-                    except StalePush:
-                        safe_fs.unlink_beneath(root, partial_rel, missing_ok=True)
-                        raise
-                    with _push_step(targets, rel_path, expected_hash):
-                        safe_fs.commit_partial(root, partial_rel, rel)
-                    committed = _committed_stat(root, rel)
-                    new_hash = expected_hash
-    if new_hash:
-        # The committed bytes' sha256 was just verified — prime the hash cache
-        # so the next snapshot pass never re-hashes a big pushed file.
-        prime_hash_cache(Path(agent_dir) / rel, new_hash)
-    return committed
-
-
-def compute_manifest(agent_dir: Path, *, report_skipped: bool = False) -> list[dict]:
+def compute_manifest(agent_dir: Path, *, report_skipped: bool = False, listing: str | None = None,
+                     lost_read: tuple[str, list[str]] | None = None) -> list[dict]:
     """Compute full file manifest for manifest request.
 
-    Returns [{path, hash, size, mtime}].
+    Returns [{path, hash, size, mtime, mtime_ns}]: ``mtime`` the seconds an
+    older platform reads, ``mtime_ns`` the same time as a whole number, as a
+    push's stat names it.
 
     ``report_skipped`` (asked by a 0.5.145+ proxy) also lists what is there
     but could not be hashed, so the merge never reads it as deleted: a file
@@ -1421,7 +786,21 @@ def compute_manifest(agent_dir: Path, *, report_skipped: bool = False) -> list[d
     ``hash``; size and mtime 0 when even the stat failed), a folder the walk
     could not list or a junction it did not follow as ``{path, skipped:
     "unreadable_dir" | "link", dir: True}`` (``""`` for the agent folder).
+    A folder whose disk is not mounted is ``{path, skipped: "unmounted",
+    dir: True}`` with none of its files (``""`` the whole tree), asked of
+    the disk again once the walk ends, and a mount point the person removed
+    ``{path, skipped: "lost", dir: True}`` until it is named and a file is
+    under it again (``sync_mounts``). ``listing``: the id of the request,
+    whose platform says which lists it acted on (``lost_read``: the id of
+    one, and the lost folders it named). That word names them before the
+    walk. None (an older platform): a list names its lost folders at its
+    making.
     """
+    if lost_read is not None and config.HOST.posix:
+        sync_mounts.named_by_platform(agent_dir, *lost_read)
+    mounts = _mounts_of(agent_dir)
+    if mounts is not None and mounts.away:
+        return [{"path": "", "skipped": sync_mounts.UNMOUNTED, "dir": True}] if report_skipped else []
     if not agent_dir.is_dir():
         return []
 
@@ -1435,15 +814,15 @@ def compute_manifest(agent_dir: Path, *, report_skipped: bool = False) -> list[d
     with _held(agent_dir) as root:
         if root is None:
             return []
-        for f, rel, listed in _listed_files(agent_dir, root, skipped_dirs):
+        for f, rel, listed in _listed_files(agent_dir, root, skipped_dirs, mounts):
             stat = None
             try:
                 stat = _listed_regular(f, listed)
                 if stat.st_size > cap:
                     tally.note(f, _over_cap(cap))
                     if report_skipped:
-                        entries.append({"path": rel, "skipped": "too_large",
-                                        "size": stat.st_size, "mtime": stat.st_mtime})
+                        entries.append({"path": rel, "skipped": "too_large", "size": stat.st_size,
+                                        "mtime": stat.st_mtime, "mtime_ns": stat.st_mtime_ns})
                     continue
                 # Streamed + cached (see _hash_listed) — memory-bounded
                 # and no re-hash of unchanged files.
@@ -1452,17 +831,34 @@ def compute_manifest(agent_dir: Path, *, report_skipped: bool = False) -> list[d
                     "hash": _hash_listed(root, rel, f, stat, cap),
                     "size": stat.st_size,
                     "mtime": stat.st_mtime,
+                    "mtime_ns": stat.st_mtime_ns,
                 })
                 tally.hashed += 1
             except OSError as exc:
                 if tally.note(f, exc) and report_skipped:
                     entries.append({"path": rel, "skipped": "unreadable",
                                     "size": stat.st_size if stat else 0,
-                                    "mtime": stat.st_mtime if stat else 0})
+                                    "mtime": stat.st_mtime if stat else 0,
+                                    "mtime_ns": stat.st_mtime_ns if stat else 0})
     for rel_dir, why in skipped_dirs:
         if why == "unreadable_dir":
             tally.note(agent_dir / rel_dir, "the folder could not be listed")
         if report_skipped:
             entries.append({"path": rel_dir, "skipped": why, "dir": True})
     _report_skips("manifest", agent_dir, tally)
+    if mounts is None:
+        return entries
+    # Before the list is sent the unmounted set is asked of the disk again,
+    # as a scan asks before it reports a delete: a disk that left while the
+    # walk hashed drops nothing of its folder from the list as if gone.
+    away = mounts.tree.second_look()
+    if "" in away:
+        return [{"path": "", "skipped": sync_mounts.UNMOUNTED, "dir": True}] if report_skipped else []
+    if away:
+        entries = [e for e in entries if not sync_mounts.within(e["path"], away)]
+        if report_skipped:
+            entries += [{"path": rel, "skipped": sync_mounts.UNMOUNTED, "dir": True} for rel in sorted(away)
+                        if not sync_mounts.within(rel, away - {rel})]
+    if report_skipped:
+        entries += [{"path": rel, "skipped": sync_mounts.LOST, "dir": True} for rel in mounts.lost(listing)]
     return entries

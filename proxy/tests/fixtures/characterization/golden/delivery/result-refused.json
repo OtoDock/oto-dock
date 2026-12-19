@@ -6,6 +6,7 @@
    "event_data": {
     "agent": "char-peer",
     "output_text": "for nobody",
+    "run_id": "run-t-left-1",
     "status": "completed",
     "task_id": "t-left",
     "task_name": "the-worker"
@@ -18,6 +19,7 @@
    "event_data": {
     "agent": "char-peer",
     "output_text": "by session",
+    "run_id": "run-t-left2-1",
     "status": "completed",
     "task_id": "t-left2",
     "task_name": "w"
@@ -35,6 +37,7 @@
      "agent": "char-peer",
      "chat_id": "c-left",
      "output_text": "for nobody",
+     "run_id": "run-t-left-1",
      "status": "completed",
      "task_id": "t-left",
      "task_name": "the-worker",
@@ -45,7 +48,9 @@
     "c-left",
     {
      "agent": "char-peer",
+     "chat_id": "c-left",
      "output_text": "by session",
+     "run_id": "run-t-left2-1",
      "status": "completed",
      "task_id": "t-left2",
      "task_name": "w",

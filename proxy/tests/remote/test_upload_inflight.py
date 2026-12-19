@@ -15,6 +15,7 @@ import asyncio
 import pytest
 
 from core.remote import upload_inflight
+from tests._session_state import set_state
 
 
 @pytest.fixture(autouse=True)
@@ -237,7 +238,7 @@ async def _goes_on(monkeypatch, *, connected=("m-1",), machine=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("machine", "place"), [({"name": "Dimitris laptop"}, "Dimitris laptop"),
+@pytest.mark.parametrize(("machine", "place"), [({"name": "Theodora laptop"}, "Theodora laptop"),
                                                 (None, "its machine")],
                          ids=["named", "no name known"])
 async def test_a_turn_that_goes_on_without_its_files_tells_the_agent_and_the_chat(temp_db, monkeypatch, machine, place):
@@ -245,14 +246,13 @@ async def test_a_turn_that_goes_on_without_its_files_tells_the_agent_and_the_cha
     the head of what the agent reads. The line names the machine where it can."""
     import json
 
-    from core.session import session_state
     from storage import database as task_store
     from ws import wire_events as wire
     chat_id = "chat-late"
     task_store.create_chat(chat_id, "user-admin", "test-agent", "default")
     task_store.update_chat(chat_id, session_id="s-late")
     frames: list = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
     await _goes_on(monkeypatch, machine=machine)
     text = await upload_inflight.turn_goes_on_without_files("s-late", "m-1", "test-agent", "the message")
     assert text == f"{upload_inflight.FILES_LATE_PROMPT}\n\nthe message"
@@ -262,6 +262,29 @@ async def test_a_turn_that_goes_on_without_its_files_tells_the_agent_and_the_cha
     assert block["message"] == (f"The agent started before all the files reached {place}. "
                                 "They are still on their way, so it may not see them yet.")
     assert frames == [(chat_id, {**block, "chat_id": chat_id})]
+
+
+@pytest.mark.asyncio
+async def test_the_same_writer_tells_the_chat_a_recording_went_as_a_file(temp_db, monkeypatch):
+    """The one writer of a message's file notices takes the sound notice too:
+    its sentence as given (no machine named), a row and the same block live."""
+    import json
+
+    from core.layers.codex.remote import SOUND_TOO_LONG
+    from storage import database as task_store, remote_store
+    from ws import wire_events as wire
+    task_store.create_chat("chat-sound", "user-admin", "test-agent", "default")
+    task_store.update_chat("chat-sound", session_id="s-sound")
+    frames: list = []
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
+    monkeypatch.setattr(remote_store, "get_remote_machine",
+                        lambda mid: (_ for _ in ()).throw(AssertionError("no machine is read")))
+    await upload_inflight.tell_chat("s-sound", wire.SUBTYPE_SOUND_AS_FILE, SOUND_TOO_LONG)
+    block = json.loads(task_store.get_chat_messages("chat-sound")[-1]["event_data"])
+    assert block == {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_SOUND_AS_FILE,
+                     "message": SOUND_TOO_LONG}
+    assert frames == [("chat-sound", {**block, "chat_id": "chat-sound"})]
+    assert wire.SUBTYPE_SOUND_AS_FILE in wire.SYSTEM_SUBTYPES
 
 
 def test_the_agents_line_holds_for_a_missing_file_and_an_older_copy():

@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import wave
+from pathlib import Path
 
 import httpx
 import pytest
@@ -92,7 +93,7 @@ class TestManifest:
 
     def test_workspace_path_role_and_write_gating(self, manifest):
         assert manifest["path_env"] == {"AUDIO_SAVE_DIR": {"role": "workspace"}}
-        assert manifest["tool_arg_paths"]["generate_speech"]["save_path"] == {"mode": "write"}
+        assert manifest["tool_arg_paths"]["generate_speech"]["save_path"] == {"mode": "write", "relative_anchor": "workspace:generated-assets"}
 
     def test_skill_declared(self, manifest):
         skills = manifest["skills"]
@@ -154,6 +155,18 @@ class TestSavePath:
     def test_absolute_inside_workspace_kept(self, mod, tmp_path):
         target = tmp_path / "sub" / "final.wav"
         assert mod._get_save_path(str(target)) == str(target)
+
+    def test_a_folder_gets_a_wav_of_its_own_each_time(self, mod, tmp_path):
+        """A path ending in / or naming a folder: a made-up .wav inside it,
+        a new one each call, never a hidden ``.wav`` the next call overwrites."""
+        (tmp_path / "takes").mkdir()
+        firsts = [mod._get_save_path("voiceovers/"), mod._get_save_path("voiceovers/"),
+                  mod._get_save_path(str(tmp_path / "takes"))]
+        for path, folder in zip(firsts, ("voiceovers", "voiceovers", "takes"), strict=True):
+            assert Path(path).parent == tmp_path / folder
+            assert Path(path).name.startswith("voiceover_") and path.endswith(".wav")
+        assert len(set(firsts)) == 3
+        assert mod._get_save_path("clips/intro") == str(tmp_path / "clips" / "intro.wav")
 
     def test_missing_save_dir_fails_loudly(self, monkeypatch):
         mod = _import_server_with_env(monkeypatch, PROXY_URL="http://p", PROXY_API_KEY="t")

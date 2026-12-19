@@ -74,8 +74,8 @@ async def test_on_error_surfaces_via_pop_fatal_error():
 async def test_stale_generation_error_is_ignored():
     """A replaced socket's dying gasp (net0001 after a mid-call reconnect)
     must not surface as a pipeline "STT fatal" for the LIVE connection —
-    the error callback is generation-guarded like _on_close (live-hit
-    2026-08-24: the gen-1 corpse warned STT-fatal while gen-2 was healthy)."""
+    the error callback is generation-guarded like _on_close (the gen-1 corpse
+    warned STT-fatal while gen-2 was healthy)."""
     stt = DeepgramSTT(api_key="k")
     stt._connection_gen = 2
     await stt._on_error(None, "timeout net0001", _gen=1)
@@ -426,7 +426,7 @@ async def test_start_and_clear_queue_reset_dictation_timeline():
 def test_ensure_alive_reconnects_with_active_params():
     """A mid-call reconnect must restart with the ACTIVE negotiated params —
     the old recover path dropped the sample rate back to the 8 kHz
-    constructor default, decoding a 16 kHz duplex mic as garbage (audit F5)."""
+    constructor default, decoding a 16 kHz duplex mic as garbage."""
 
     stt = DeepgramSTT(api_key="k")
     stt._active_rate = 16000
@@ -449,8 +449,8 @@ def test_ensure_alive_reconnects_with_active_params():
 
 
 def test_ensure_alive_queue_semantics():
-    """Healthy probe: clear_queue=False keeps queued finals (audit F6 — after
-    a barge-in they are the interrupting utterance); True discards them."""
+    """Healthy probe: clear_queue=False keeps queued finals (after a barge-in
+    they are the interrupting utterance); True discards them."""
 
     async def run():
         stt = DeepgramSTT(api_key="k")

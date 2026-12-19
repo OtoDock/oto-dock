@@ -73,12 +73,13 @@ def test_the_memory_tool_with_a_person_alone_and_the_record_tool_always():
 
 
 def test_the_agent_line_opens_only_what_the_route_ticks():
-    line = rule.agent_line_rule(["schedules-mcp", "memory-mcp", "phone-mcp", "computer-control"])
+    line = rule.agent_line_rule(["schedules-mcp", "memory-mcp", "phone-mcp", "computer-control",
+                                 rule.CONVERSATIONS_MCP])
     assert rule.session_exclusion_reason(_manifest("schedules-mcp"), contexts={"phone"}, external=False,
                                          kind_rule=line) is None
-    # The agent's memory never, ticked or not: anyone who dials acts as the agent.
+    # The agent's memory always, ticked or not: the line acts as the agent.
     assert rule.session_exclusion_reason(_manifest("memory-mcp", ["external"]), contexts={"phone"},
-                                         external=False, kind_rule=line)
+                                         external=False, kind_rule=line) is None
     for never in ("phone-mcp", "computer-control", "browser-control", "delegation-mcp",
                   rule.CONVERSATIONS_MCP):
         assert rule.session_exclusion_reason(_manifest(never), contexts={"phone"}, external=False,
@@ -258,10 +259,12 @@ def test_a_restore_or_a_long_downtime_starts_no_wrapup(temp_db, monkeypatch):
 @pytest.mark.parametrize("status, outcome", [
     ("completed", "Half a sentence."),
     ("failed", "The wrap-up did not finish."),
+    ("cancelled", "The wrap-up did not finish."),
 ])
 def test_only_a_finished_run_quotes_its_last_words(temp_db, monkeypatch, status, outcome):
     """With no outcome recorded, a run that ended quotes its last answer; a
-    run cut off has nothing to quote (a model's refusal stops mid-sentence)."""
+    run cut off or stopped has nothing to quote (a model's refusal stops
+    mid-sentence, and so does a person's Stop)."""
     from services.scheduler import run_wait
 
     async def _start(record, rows, home):
@@ -568,7 +571,7 @@ def test_codex_gives_a_wrapup_no_shell_no_web_and_no_apps():
     walls = CodexCLIExecutionLayer._tool_walls(_wrap_ctx())
     assert walls == {"no_shell": True, "web_off": True, "tool_grants": (), "apps_off": True}
     plain = CodexCLIExecutionLayer._tool_walls(_wrap_ctx(wrapup="", no_shell=False, no_web=False))
-    assert plain == {"no_shell": False, "web_off": False, "tool_grants": (), "apps_off": False}
+    assert plain == {"no_shell": False, "web_off": False, "tool_grants": (), "apps_off": True}
 
 
 def test_direct_gives_a_wrapup_none_of_the_providers_web_tools():

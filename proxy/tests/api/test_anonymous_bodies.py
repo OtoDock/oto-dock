@@ -32,7 +32,7 @@ GUARDED = (
     "api.auth.user_api_keys", "api.billing.billing", "api.billing.usage",
     "api.checks.checks", "api.departments.departments", "api.duplex.duplex",
     "api.events.subscriptions", "api.mcp.bearer_allowlist", "api.mcp.community", "api.mcp.credentials",
-    "api.mcp.icons", "api.mcp.local_templates", "api.mcp.mcps",
+    "api.mcp.icons", "api.mcp.local_templates", "api.mcp.mcps", "api.mcp.mcp_controls", "api.mcp.agent_mcps",
     "api.media.uploads", "api.meetings.meetings",
     "api.notifications.notifications", "api.phone.phone", "api.settings.settings", "api.sharing.shares",
     "api.tasks.continuations", "api.tasks.delegation", "api.tasks.tasks",
@@ -138,6 +138,8 @@ def _request_for(r) -> tuple[str, dict]:
 # else "METHOD path" per open method (the sweep checks that a path key names a
 # one-handler path, so a guarded handler added beside an open one is swept).
 _SIGN_IN = "the sign-in surface: no account exists yet"
+_CLOUD_LICENCE_READ = ("the cloud's licence read: the controller's own key on a hosted install, "
+                       "and elsewhere the answer of a route the install does not have")
 _LINK = "an external link: its own unguessable token and, when set, its password"
 _APP = "an app route: the app's launch, viewer or inbound credential, judged once the app is found"
 OPEN_ROUTES = {
@@ -167,6 +169,7 @@ OPEN_ROUTES = {
     "/v1/twilio/status/{server_id}": "Twilio's signed status webhook",
     "/v1/twilio/transfer/{server_id}": "Twilio's signed action callback of a transfer's Dial",
     "/v1/satellite/{machine_id}/self-uninstall": "a machine removing itself proves its own token in the body",
+    "GET /v1/admin/license": _CLOUD_LICENCE_READ,
     "/dashboard/{path:path}": "the dashboard's pages", "/{path:path}": "the dashboard's pages",
 }
 _WRITES = ("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -183,7 +186,7 @@ OPEN_ROUTES.update({p: _LINK for p in (
     "POST /s/{token}/session", "DELETE /s/{token}/session",
     *(f"{m} /s/{{token}}/api/{{path:path}}" for m in _WRITES), "/s/{token}/client/{sha}/",
     "/s/{token}/client/{sha}/{path:path}", "/s/{token}/snapshot", "/s/{token}/ui/{media_token}",
-    "/s/{token}/media/{media_token}", "/s/{token}/state", "/s/{token}/actions/batch",
+    "/s/{token}/media/{media_token}", "/s/{token}/app-media", "/s/{token}/state", "/s/{token}/actions/batch",
     "/s/{token}/actions/{action_id}", "/s/{token}/{rest:path}",
 )})
 
@@ -308,7 +311,8 @@ def test_a_member_is_refused_on_every_admin_route(temp_db, client, no_outbound):
     member = TestClient(app, raise_server_exceptions=False, cookies={
         "session": create_session_jwt("user-viewer", "viewer@test.com", "Viewer User", "member")})
     wrong, seen = [], 0
-    for r, method, url, kw in _calls(app, lambda m, p: p.startswith("/v1/admin")):
+    for r, method, url, kw in _calls(app, lambda m, p: p.startswith("/v1/admin")
+                                     and f"{m} {p}" != "GET /v1/admin/license"):
         resp = member.request(method, url, **kw)
         seen += 1
         # The admin guard's own refusal, not a later guard's 403 (a route

@@ -11,6 +11,7 @@ sessions and machines.
 
 import asyncio
 import dataclasses
+import hashlib
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from core import placement
+from core import background, placement
+from tests._bin import bytes_of
 
 
 class _FakeInfo:
@@ -41,15 +43,20 @@ def _write_back_open(request, monkeypatch):
 
 @pytest.fixture
 def reset_flow():
-    """Drop any leaked per-session + global-lock state between tests."""
-    from core.remote import remote_file_flow
+    """Drop any leaked per-session + global-lock state between tests. A refused
+    push puts its name on the machine's lane, whose worker outlives the test."""
+    from core.remote import machine_push_lane, remote_file_flow
     remote_file_flow._sessions.clear()
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     remote_file_flow._pull_stat_records.clear()
     remote_file_flow._platform_ahead.clear()
+    machine_push_lane.reset()
     yield
+    machine_push_lane.reset()
     remote_file_flow._sessions.clear()
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     remote_file_flow._pull_stat_records.clear()
     remote_file_flow._platform_ahead.clear()
 
@@ -79,7 +86,7 @@ async def test_pull_through_writes_to_workspace(temp_db, reset_flow, tmp_path, m
     mock_cm = MagicMock()
 
     async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug="",
-                                timeout=180.0, hash_out=None):
+                                timeout=180.0, hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         p = Path(dest_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"hello-" + ref.value.encode())  # noqa: ASYNC240  # a test's own temporary files
@@ -115,7 +122,7 @@ async def test_pull_through_returns_none_when_satellite_fails(
     mock_cm = MagicMock()
 
     async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug="",
-                                timeout=180.0, hash_out=None):
+                                timeout=180.0, hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         return False
 
     mock_cm.pull_file_to_path.side_effect = fake_pull_to_path
@@ -396,7 +403,7 @@ async def test_write_barrier_blocks_reads_during_push(
         return True
 
     async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug="",
-                                timeout=180.0, hash_out=None):
+                                timeout=180.0, hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         p = Path(dest_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"fetched")  # noqa: ASYNC240  # a test's own temporary files
@@ -622,7 +629,7 @@ async def test_pull_through_via_fallback_after_restart(
     mock_cm = MagicMock()
 
     async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug="",
-                                timeout=180.0, hash_out=None):
+                                timeout=180.0, hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         assert machine_id == "m-7"
         assert agent_slug == "agent-1"
         p = Path(dest_path)
@@ -662,7 +669,7 @@ def _mock_cm(*, stat=None, pulled=b"content-v1"):
     cm.stat_file = AsyncMock(return_value=stat)
 
     async def fake_pull(machine_id, ref, dest_path, *, agent_slug="",
-                        timeout=180.0, hash_out=None):
+                        timeout=180.0, hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         p = Path(dest_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(pulled)  # noqa: ASYNC240  # a test's own temporary files
@@ -878,9 +885,9 @@ def test_every_caller_enters_the_lock_it_was_handed_at_once():
         "core/remote/remote_file_flow.py", "core/remote/remote_file_cache.py",
         "core/remote/remote_workspace_sync.py", "core/remote/remote_workspace_apply.py",
         "services/remote/workspace_fanout.py", "core/remote/satellite_file_transfer.py",
-        "core/remote/satellite_file_verbs.py",
+        "core/remote/satellite_file_verbs.py", "core/remote/sync/landing.py",
     ]
-    pattern = re.compile(r"^\s*(\w+) = await (?:remote_file_flow\.)?_acquire_global_path_lock\(")
+    pattern = re.compile(r"^\s*(\w+) = await (?:remote_file_(?:flow|cache)\.)?_acquire_global_path_lock\(")
     seen = 0
     for rel in files:
         lines = (PROXY_DIR / rel).read_text().splitlines()
@@ -898,7 +905,7 @@ def test_every_caller_enters_the_lock_it_was_handed_at_once():
                     break
                 assert "await" not in follow, f"{rel}:{idx + 1}: an await before entering {name}"
             assert entered, f"{rel}:{idx + 1}: {name} is not entered within five lines"
-    assert seen >= 6
+    assert seen == 4
 
 
 @pytest.mark.asyncio
@@ -967,7 +974,7 @@ def _ahead_rig(monkeypatch, tmp_path, *, push_ok, stat=_STAT_V1, machine="m-1"):
 async def _repushes():
     """The re-pushes reads started, run to their end."""
     from core.remote import remote_file_flow
-    await asyncio.gather(*list(remote_file_flow._repush_tasks))
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER))
 
 
 def _as(machine):
@@ -1066,12 +1073,12 @@ async def test_a_save_the_machine_refused_as_stale_is_kept_when_its_copy_wins(
     remote_file_flow.note_platform_ahead("m-1", "agent-1", "workspace/r.docx",
                                          st.st_size, st.st_mtime_ns,
                                          machine=dict(_STAT_V1), stale=True)
-    assert remote_file_flow.stale_hold("m-1", "agent-1", "workspace/r.docx",
+    assert remote_file_flow.missed_save("m-1", "agent-1", "workspace/r.docx",
                                        platform_hash="", base_hash=None)
     captured: list = []
     monkeypatch.setattr(
         recover_bin_store, "capture",
-        lambda agent, rp, data, reason: captured.append((agent, rp, data, reason)) or {"entry_id": "e1"})
+        lambda agent, rp, data, reason, **kw: captured.append((agent, rp, bytes_of(data), reason)) or {"entry_id": "e1"})
     cm.stat_file = AsyncMock(return_value=dict(_STAT_V2))   # the machine's copy moved on
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
@@ -1079,7 +1086,7 @@ async def test_a_save_the_machine_refused_as_stale_is_kept_when_its_copy_wins(
         await remote_file_flow.pull_through("s1", "workspace/r.docx")
     assert captured == [("agent-1", "workspace/r.docx", b"the agent's new bytes", "conflict")]
     assert target.read_bytes() == b"the machine's old bytes"
-    assert not remote_file_flow.stale_hold("m-1", "agent-1", "workspace/r.docx",
+    assert not remote_file_flow.missed_save("m-1", "agent-1", "workspace/r.docx",
                                            platform_hash="", base_hash=None)
     assert ("m-1", "agent-1", "workspace/r.docx") not in remote_file_flow._platform_ahead
 
@@ -1114,10 +1121,11 @@ async def test_a_change_after_the_copy_both_sides_held_is_taken_without_a_captur
     assert ("m-1", "agent-1", "workspace/r.docx") not in remote_file_flow._platform_ahead
 
 
-async def _machine_writes(monkeypatch, data: bytes, machine: str = "m-1") -> list[dict]:
+async def _machine_writes(monkeypatch, data: bytes, machine: str = "m-1", *, later: bool = False) -> list[dict]:
     """The machine's own write of ``workspace/r.docx`` reported at its
     turn's end by bob's session there (the live applier), with alice the
-    writer on record: the notices it sent."""
+    writer on record: the notices it sent. ``later``: the report names a time
+    a minute after the platform's copy, by the clocks."""
     import base64
     import hashlib
 
@@ -1144,10 +1152,15 @@ async def _machine_writes(monkeypatch, data: bytes, machine: str = "m-1") -> lis
         return []
 
     monkeypatch.setattr(nm, "fire_notification", _fire)
-    await SatelliteConnectionManager()._apply_file_changed(machine, {
-        "agent_slug": "agent-1", "path": "workspace/r.docx", "action": "write",
-        "session_id": "sess-bob", "content_b64": base64.b64encode(data).decode(),
-        "hash": "sha256:" + hashlib.sha256(data).hexdigest()})
+    import time
+    # Every write report names its stat, as the program does.
+    msg = {"agent_slug": "agent-1", "path": "workspace/r.docx", "action": "write",
+           "session_id": "sess-bob", "content_b64": base64.b64encode(data).decode(),
+           "hash": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data), "mtime_ns": time.time_ns()}
+    if later:
+        monkeypatch.setattr(SatelliteConnectionManager, "get_clock_offset", lambda self, machine_id: 0.0)
+        msg.update(mtime_ns=time.time_ns() + 60 * 1_000_000_000)
+    await SatelliteConnectionManager()._apply_file_changed(machine, msg)
     return notices
 
 
@@ -1193,37 +1206,35 @@ async def test_a_machine_change_after_an_acked_tool_write_is_no_conflict(
 
 @pytest.mark.parametrize("over_cap", [False, True])
 @pytest.mark.asyncio
-async def test_a_tool_write_the_bin_cannot_keep_records_no_base(
+async def test_a_tool_write_records_its_base_whatever_the_bin_can_keep(
     temp_db, reset_flow, tmp_path, monkeypatch, over_cap,
 ):
-    """A base row lets the machine's later delete reach the platform, which
-    keeps a copy only when the bin can take the file. A file the bin cannot
-    keep gets no base, so its delete behaves as before: the file is pushed
-    back. One the bin can keep, to the byte, gets its base."""
+    """The base proves what both sides hold. A machine's later absence of a file
+    the bin cannot keep removes nothing all the same."""
     import config
     from core.remote import remote_file_flow
-    from storage.files import sync_state_store
     cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=True)
-    size = len(target.read_bytes())
-    monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", size - 1 if over_cap else size)
+    data = target.read_bytes()
+    monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", len(data) - 1 if over_cap else len(data))
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ):
         assert await remote_file_flow.push_back("s1", "workspace/r.docx") is True
-    base = sync_state_store.get_one("m-1", "agent-1", "workspace/r.docx")
-    assert (base is None) is over_cap
+    _assert_base_is_the_checked_hash(cm, data)
 
 
 @pytest.mark.asyncio
-async def test_a_read_that_takes_a_copy_the_bin_cannot_keep_records_no_base(
+async def test_a_read_that_takes_a_copy_the_bin_cannot_keep_records_its_base(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
     import config
     from storage.files import sync_state_store
-    monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", len(b"the machine's copy") - 1)
+    data = b"the machine's copy"
+    monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", len(data) - 1)
     target = await _read_pulls(monkeypatch, tmp_path, pull_ok=True)
-    assert target.read_bytes() == b"the machine's copy"
-    assert sync_state_store.get_one("m-1", "agent-1", "workspace/r.docx") is None
+    assert target.read_bytes() == data
+    base = sync_state_store.get_one("m-1", "agent-1", "workspace/r.docx")
+    assert base is not None and base[0] == "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 @pytest.mark.asyncio
@@ -1233,14 +1244,15 @@ async def test_a_tool_write_that_cannot_be_hashed_is_pushed_and_records_no_base(
     """Reading the platform copy for its hash failed: the push goes as it
     did before, with nothing for the machine to check, so no base is
     recorded whatever it answers."""
-    from core.remote import file_sync, remote_file_flow
+    from core import file_hash
+    from core.remote import remote_file_flow
     from storage.files import sync_state_store
     cm, _target = _ahead_rig(monkeypatch, tmp_path, push_ok=True)
 
     def _unreadable(fd):
         raise OSError(5, "Input/output error")
 
-    monkeypatch.setattr(file_sync, "_hash_fd", _unreadable)
+    monkeypatch.setattr(file_hash, "hash_fd", _unreadable)
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ):
@@ -1250,13 +1262,14 @@ async def test_a_tool_write_that_cannot_be_hashed_is_pushed_and_records_no_base(
 
 
 @pytest.mark.asyncio
-async def test_a_machine_change_after_a_refused_tool_write_keeps_the_write(
+async def test_a_machine_change_after_a_refused_tool_write_waits_for_the_compare(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
-    """The machine refused the tool's write (it was changing the file): it
-    never held those bytes, so its change replaces a copy it never saw. The
-    write goes to the bin and its writer on record is told."""
-    from core.remote import remote_file_flow
+    """The machine refused the tool's write (it was changing the file), so the
+    path is left for a compare of the two copies: the machine's change of it
+    lands nothing here, the write stays, nothing is kept yet, and the lane's
+    compare decides by the clocks."""
+    from core.remote import remote_file_cache, remote_file_flow
     cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=False)
 
     async def _refused(*a, **kw):
@@ -1269,9 +1282,9 @@ async def test_a_machine_change_after_a_refused_tool_write_keeps_the_write(
     ):
         assert await remote_file_flow.push_back("s1", "workspace/r.docx") is False
     notices = await _machine_writes(monkeypatch, b"the machine's own change")
-    assert target.read_bytes() == b"the machine's own change"
-    assert _conflicts() == [b"the agent's new bytes"]
-    assert [n["target"] for n in notices] == ["sub-alice"]
+    assert target.read_bytes() == b"the agent's new bytes"
+    assert _conflicts() == [] and notices == []
+    assert remote_file_cache.left_entry("m-1", "agent-1", "workspace/r.docx") is not None
 
 
 async def _push_back_then_re_push(cm, *, re_push_ok: bool) -> None:
@@ -1309,22 +1322,27 @@ async def test_a_machine_change_after_a_failed_re_push_keeps_the_write(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
     """The read's push failed too: the machine never held the write, so its
-    change replaces a copy it never saw and the write is kept."""
+    later change replaces a copy it never saw and the write is kept."""
     cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=False)
     await _push_back_then_re_push(cm, re_push_ok=False)
-    await _machine_writes(monkeypatch, b"the machine's own change")
+    await _machine_writes(monkeypatch, b"the machine's own change", later=True)
     assert _conflicts() == [b"the agent's new bytes"]
 
 
-async def _read_pulls(monkeypatch, tmp_path, *, pull_ok: bool) -> Path:
+async def _read_pulls(monkeypatch, tmp_path, *, pull_ok: bool, based: bool = True) -> Path:
     """A read on the machine that takes its copy of ``workspace/r.docx`` to
-    the platform (the platform held an older copy and no base row)."""
+    the platform (the platform held the older copy both last held, or with
+    ``based`` false an older copy and no base row)."""
     import config
     from core.remote import remote_file_flow
+    from storage.files import sync_state_store
     monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
     target = tmp_path / "agent-1" / "workspace" / "r.docx"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"the platform's older copy")
+    if based:
+        sync_state_store.record_one("m-1", "agent-1", "workspace/r.docx",
+                                    "sha256:" + hashlib.sha256(b"the platform's older copy").hexdigest(), 0.0)
     cm = _mock_cm(stat=_STAT_V1, pulled=b"the machine's copy")
     if not pull_ok:
         cm.pull_file_to_path = AsyncMock(return_value=False)
@@ -1351,15 +1369,19 @@ async def test_a_machine_change_after_a_read_took_its_copy_is_no_conflict(
 
 
 @pytest.mark.asyncio
-async def test_a_machine_change_after_a_failed_read_keeps_the_platform_copy(
+async def test_a_machine_change_after_a_failed_read_waits_for_the_compare(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
     """The read's pull failed: nothing proves the machine held the platform's
-    copy, so its change keeps that copy."""
-    target = await _read_pulls(monkeypatch, tmp_path, pull_ok=False)
+    copy, and the path is left for a compare. The machine's change lands
+    nothing here, the platform's copy stays and nothing is kept yet: the lane's
+    compare decides by the clocks."""
+    from core.remote import remote_file_cache
+    target = await _read_pulls(monkeypatch, tmp_path, pull_ok=False, based=False)
     assert target.read_bytes() == b"the platform's older copy"
     await _machine_writes(monkeypatch, b"the machine's own change")
-    assert _conflicts() == [b"the platform's older copy"]
+    assert target.read_bytes() == b"the platform's older copy" and _conflicts() == []
+    assert remote_file_cache.left_entry("m-1", "agent-1", "workspace/r.docx") is not None
 
 
 @pytest.mark.asyncio
@@ -1381,7 +1403,7 @@ async def test_a_refused_save_newer_than_the_machines_base_is_kept_by_a_read(
     captured: list = []
     monkeypatch.setattr(
         recover_bin_store, "capture",
-        lambda agent, rp, data, reason: captured.append((rp, data, reason)) or {"entry_id": "e2"})
+        lambda agent, rp, data, reason, **kw: captured.append((rp, bytes_of(data), reason)) or {"entry_id": "e2"})
     cm.stat_file = AsyncMock(return_value=dict(_STAT_V2))   # the machine's copy moved on
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
@@ -1392,27 +1414,59 @@ async def test_a_refused_save_newer_than_the_machines_base_is_kept_by_a_read(
 
 
 @pytest.mark.asyncio
-async def test_a_copy_a_failed_push_left_behind_is_taken_without_a_capture(
+async def test_a_copy_a_failed_push_left_behind_is_taken_and_the_save_kept(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
-    """A push that did not reach the machine (no refusal) leaves the mark
-    without the stale flag: the later machine copy is taken as before."""
+    """A push that did not reach the machine marks the save as one that failed:
+    the later machine copy is taken, the save first in the bin, and nobody is told
+    by a read."""
+    from core.remote import remote_file_flow
+    from core.remote.sync import winner
+    from storage.files import recover_bin_store
+    cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=False)
+    st = target.stat()
+    remote_file_flow.note_platform_ahead("m-1", "agent-1", "workspace/r.docx",
+                                         st.st_size, st.st_mtime_ns, machine=dict(_STAT_V1), failed=True)
+    assert remote_file_flow.missed_save("m-1", "agent-1", "workspace/r.docx",
+                                        platform_hash="", base_hash=None) == winner.FAILED
+    captured: list = []
+    monkeypatch.setattr(
+        recover_bin_store, "capture",
+        lambda agent, rp, data, reason, **kw: captured.append((rp, bytes_of(data), reason)) or {"entry_id": "e3"})
+    cm.stat_file = AsyncMock(return_value=dict(_STAT_V2))
+    with _as("m-1"), patch(
+        "core.remote.satellite_connection.get_connection_manager", return_value=cm,
+    ):
+        await remote_file_flow.pull_through("s1", "workspace/r.docx")
+    assert captured == [("workspace/r.docx", b"the agent's new bytes", "conflict")]
+    assert target.read_bytes() == b"the machine's old bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_mark_of_a_push_on_its_way_keeps_a_copy_the_machine_never_held(
+        temp_db, reset_flow, tmp_path, monkeypatch):
+    """A push on its way marks the copy too, and nothing failed: the platform copy
+    the machine never held is kept all the same before the machine's later copy
+    is taken. Here the bin does not take it, so the read serves it and takes
+    nothing: neither version replaces the other."""
     from core.remote import remote_file_flow
     from storage.files import recover_bin_store
     cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=False)
     st = target.stat()
     remote_file_flow.note_platform_ahead("m-1", "agent-1", "workspace/r.docx",
                                          st.st_size, st.st_mtime_ns, machine=dict(_STAT_V1))
-    assert not remote_file_flow.stale_hold("m-1", "agent-1", "workspace/r.docx",
-                                           platform_hash="", base_hash=None)
+    assert not remote_file_flow.missed_save("m-1", "agent-1", "workspace/r.docx",
+                                            platform_hash="", base_hash=None)
+    captured: list = []
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda *a, **kw: pytest.fail("nothing is captured"))
+                        lambda agent, rp, data, reason, **kw: captured.append((rp, reason)) or None)
     cm.stat_file = AsyncMock(return_value=dict(_STAT_V2))
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ):
         await remote_file_flow.pull_through("s1", "workspace/r.docx")
-    assert target.read_bytes() == b"the machine's old bytes"
+    assert captured == [("workspace/r.docx", "conflict")]
+    assert target.read_bytes() == b"the agent's new bytes"
 
 
 @pytest.mark.asyncio
@@ -1565,16 +1619,20 @@ async def test_the_marker_is_read_only_on_its_own_machine(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [_STAT_V2, {**_STAT_V1, "mtime_ns": _STAT_V1["mtime_ns"] + 1}],
+                         ids=["another size", "the same size, a nanosecond later"])
 async def test_a_machine_changed_after_the_failed_push_wins(
-    temp_db, reset_flow, tmp_path, monkeypatch, caplog,
+    temp_db, reset_flow, tmp_path, monkeypatch, caplog, edit,
 ):
+    """The machine's copy is the one the mark holds only at its very size and
+    time: a rewrite there of the same size a nanosecond later is a change."""
     from core.remote import remote_file_flow
     cm, target = _ahead_rig(monkeypatch, tmp_path, push_ok=False)
     with _as("m-1"), patch(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ):
         await remote_file_flow.push_back("s1", "workspace/r.docx")
-        cm.stat_file = AsyncMock(return_value=_STAT_V2)  # a native edit there
+        cm.stat_file = AsyncMock(return_value=edit)  # a native edit there
         with caplog.at_level("WARNING", logger="otodock.remote-file-flow"):
             await remote_file_flow.pull_through("s1", "workspace/r.docx")
     assert cm.pull_file_to_path.call_count == 1
@@ -1750,10 +1808,9 @@ def test_every_fan_out_lock_holder_enters_it_at_once():
     from tests._paths import PROXY_DIR
     files = [
         "core/remote/remote_file_flow.py", "core/remote/remote_file_cache.py",
-        "services/remote/workspace_fanout.py", "core/remote/satellite_file_transfer.py",
-        "core/remote/satellite_file_verbs.py",
+        "services/remote/workspace_fanout.py", "core/remote/sync/landing.py",
     ]
-    pattern = re.compile(r"^\s*(\w+) = await (?:remote_file_flow\.)?acquire_fanout_lock\(")
+    pattern = re.compile(r"^\s*(\w+) = await (?:remote_file_(?:flow|cache)\.)?acquire_fanout_lock\(")
     seen = 0
     for rel in files:
         lines = (PROXY_DIR / rel).read_text().splitlines()
@@ -1805,9 +1862,14 @@ class TestWriteBackGate:
                                      flow=remote_file_flow)
 
     def _platform_file(self, rig, rel: str) -> Path:
+        """The platform's copy is the one both last held: a read that may pull
+        takes the machine's change."""
+        from storage.files import sync_state_store
         target = rig.agent_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"platform bytes")
+        sync_state_store.record_one("m-1", "agent-1", rel,
+                                    "sha256:" + hashlib.sha256(b"platform bytes").hexdigest(), 0.0)
         return target
 
     def _assert_held(self, rig, target: Path, held: list[str], rel: str) -> None:
@@ -1956,7 +2018,6 @@ async def test_a_reads_re_push_sends_the_platform_copy_it_opened_never_a_link(
 
     import config
     from core.remote import remote_file_flow
-    from services.path_policy_v2 import PathRef
 
     monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
     ws = tmp_path / "agent-1" / "users" / "alice" / "workspace"
@@ -1969,6 +2030,9 @@ async def test_a_reads_re_push_sends_the_platform_copy_it_opened_never_a_link(
     pushed = []
 
     class _CM:
+        def get_connection(self, machine_id):
+            return None
+
         async def push_file(self, machine_id, ref, content, *, agent_slug="", **kw):
             from pathlib import Path as _P
             pushed.append(_P(content).read_bytes())  # noqa: ASYNC240  # a test's own temporary files
@@ -1978,8 +2042,7 @@ async def test_a_reads_re_push_sends_the_platform_copy_it_opened_never_a_link(
         st = host.lstat()
         key = ("m1", "agent-1", rel)
         remote_file_flow.note_platform_ahead("m1", "agent-1", rel, st.st_size, st.st_mtime_ns)
-        await remote_file_flow._repush(_CM(), "m1", "agent-1", rel,
-                                       PathRef("agent_tree", rel), host, key)
+        await remote_file_flow._repush(_CM(), "m1", "agent-1", rel, host, key)
         return key
 
     host.write_bytes(b"alice's")
@@ -1992,15 +2055,11 @@ async def test_a_reads_re_push_sends_the_platform_copy_it_opened_never_a_link(
 
 
 @pytest.mark.asyncio
-async def test_a_reads_re_push_records_its_base_by_the_size_it_pushed(
+async def test_a_reads_re_push_records_its_base_at_any_size(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
-    """The re-push a read starts hands ``record_held`` the size of the copy
-    it pushed: a file past the recover bin's cap gets no merge base through
-    that second push, and a smaller one gets its base."""
     import config
     from core.remote import remote_file_flow
-    from services.path_policy_v2 import PathRef
 
     monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
     monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 8)
@@ -2009,6 +2068,9 @@ async def test_a_reads_re_push_records_its_base_by_the_size_it_pushed(
     host.parent.mkdir(parents=True)
 
     class _CM:
+        def get_connection(self, machine_id):
+            return None
+
         async def push_file(self, machine_id, ref, content, *, agent_slug="", **kw):
             return True
 
@@ -2018,14 +2080,13 @@ async def test_a_reads_re_push_records_its_base_by_the_size_it_pushed(
         key = ("m1", "agent-1", rel)
         remote_file_flow.note_platform_ahead("m1", "agent-1", rel, st.st_size, st.st_mtime_ns)
         with patch("storage.files.sync_state_store.record_one") as record_one:
-            await remote_file_flow._repush(_CM(), "m1", "agent-1", rel,
-                                           PathRef("agent_tree", rel), host, key)
+            await remote_file_flow._repush(_CM(), "m1", "agent-1", rel, host, key)
         assert key not in remote_file_flow._platform_ahead
         return record_one.call_args_list
 
-    assert await re_push(b"past the cap") == []
-    (base,) = await re_push(b"small")
-    assert base.args[:3] == ("m1", "agent-1", rel)
+    for data in (b"past the bin's size", b"small"):
+        (base,) = await re_push(data)
+        assert base.args[:4] == ("m1", "agent-1", rel, "sha256:" + hashlib.sha256(data).hexdigest())
 
 
 @pytest.mark.asyncio
@@ -2050,7 +2111,7 @@ async def test_a_push_back_expects_the_recorded_copy_and_a_stale_answer_marks_it
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ), caplog.at_level("INFO", logger="otodock"):
         assert await remote_file_flow.push_back("s1", "workspace/r.docx") is False
-    assert seen == {"expect": {"size": 10, "mtime_ns": 111}, "record_during": False}
+    assert seen == {"expect": {"hashes": [], "size": 10, "mtime_ns": 111}, "record_during": False}
     st = target.stat()
     marker = remote_file_flow._platform_ahead[("m-1", "agent-1", "workspace/r.docx")]
     assert (marker["size"], marker["mtime_ns"], marker["machine"]) == (st.st_size, st.st_mtime_ns, _STAT_V2)
@@ -2060,7 +2121,7 @@ async def test_a_push_back_expects_the_recorded_copy_and_a_stale_answer_marks_it
 
 
 @pytest.mark.asyncio
-async def test_a_push_back_with_no_record_expects_a_live_file(
+async def test_a_push_back_with_no_record_expects_by_content_alone(
     temp_db, reset_flow, tmp_path, monkeypatch,
 ):
     from core.remote import remote_file_flow
@@ -2076,14 +2137,14 @@ async def test_a_push_back_with_no_record_expects_a_live_file(
         "core.remote.satellite_connection.get_connection_manager", return_value=cm,
     ):
         assert await remote_file_flow.push_back("s1", "workspace/r.docx") is True
-    assert seen == {"expect": "live"}
+    assert seen == {"expect": {"hashes": []}}
 
 
 def test_the_expectation_and_the_baseline_of_a_stat_record():
     from core.remote import remote_file_flow
-    assert remote_file_flow.push_expectation_of(_STAT_V1) == {"size": 10, "mtime_ns": 111}
-    assert remote_file_flow.push_expectation_of(None) == "live"
-    assert remote_file_flow.push_expectation_of({"exists": False}) == "live"
+    assert remote_file_flow.stat_of(_STAT_V1) == {"size": 10, "mtime_ns": 111}
+    assert remote_file_flow.stat_of(None) is None
+    assert remote_file_flow.stat_of({"exists": False}) is None
     assert remote_file_flow.stale_machine_stat({"reason": "live", "size": 3, "mtime_ns": 9}) == {
         "exists": True, "size": 3, "mtime_ns": 9}
     assert remote_file_flow.stale_machine_stat({"reason": "live", "size": None, "mtime_ns": None}) is None
@@ -2114,7 +2175,7 @@ async def test_pull_through_answers_the_name_it_checked_never_a_link(
     cm = _mock_cm(stat=_STAT_V1)
 
     async def strict_pull(machine_id, ref, dest_path, *, agent_slug="", timeout=180.0,
-                          hash_out=None):
+                          hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         try:
             safe_fs.atomic_write_beneath(
                 tmp_path, safe_fs.rel_under(dest_path, tmp_path), b"pulled", mkdirs=True)
@@ -2175,7 +2236,7 @@ async def test_every_answer_of_a_read_is_the_name_it_checked(
     cm = _mock_cm(stat=_STAT_V1)
 
     async def strict_pull(machine_id, ref, dest_path, *, agent_slug="", timeout=180.0,
-                          hash_out=None):
+                          hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         try:
             safe_fs.atomic_write_beneath(
                 tmp_path, safe_fs.rel_under(dest_path, tmp_path), b"pulled", mkdirs=True)
@@ -2209,7 +2270,7 @@ async def test_a_read_owed_a_copy_the_platform_lacks_still_pulls(temp_db, reset_
     cm = _mock_cm(stat=_STAT_V1)
 
     async def strict_pull(machine_id, ref, dest_path, *, agent_slug="", timeout=180.0,
-                          hash_out=None):
+                          hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         safe_fs.atomic_write_beneath(tmp_path, safe_fs.rel_under(dest_path, tmp_path), b"machine", mkdirs=True)
         _held(hash_out, b"machine")
         return True
@@ -2223,3 +2284,30 @@ async def test_a_read_owed_a_copy_the_platform_lacks_still_pulls(temp_db, reset_
     assert host == tmp_path / "agent-1" / "workspace" / "owed.txt"
     assert host.read_bytes() == b"machine"
     assert cm.pull_file_to_path.call_count == 1
+
+
+def test_no_machine_runs_a_program_without_the_one_writer():
+    """The floor is at or above the first program whose writer judges a copy by
+    its content. `remote_file_cache.forget_left` and a folder's deletes
+    (`api/agents/files._push_deletes`) answer as that writer expects: an older
+    program would lose a file by them."""
+    from ws import satellite
+
+    def number(version: str) -> list[int]:
+        return [int(part) for part in version.split(".")]
+    writer = "0.5.200"
+    assert number(satellite.MIN_SATELLITE_VERSION) >= number(writer)
+    assert number(satellite.SATELLITE_VERSION_LATEST) >= number(satellite.MIN_SATELLITE_VERSION)
+
+
+def test_no_machine_runs_a_program_without_the_platforms_word_on_a_lost_folder():
+    """The floor is at or above the first program that names a lost folder by
+    the platform's word on its list. A request carries `lost_read` and a reply
+    `lost_waiting`, and the platform keeps no branch for a program that reads
+    neither: such a program is refused at its sign-in and updated."""
+    from ws import satellite
+
+    word = "0.5.201"
+    assert not satellite._version_at_least("0.5.200", satellite.MIN_SATELLITE_VERSION)
+    assert satellite._version_at_least(satellite.MIN_SATELLITE_VERSION, word)
+    assert satellite._version_at_least(satellite.SATELLITE_VERSION_LATEST, satellite.MIN_SATELLITE_VERSION)

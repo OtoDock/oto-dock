@@ -48,6 +48,28 @@ class TestCanWriteBackMatrix:
     def test_config_context(self, role, expected):
         assert can_write_back("config/context/doc.md", role, "alice") is expected
 
+    # --- config/checks/ : never, any role (a check changes only through a person);
+    # nor a change at the config folder's own name, which replaces the folder
+    # that holds the checks ---
+    @pytest.mark.parametrize("path", [
+        "config/checks/lint/check.json", "config/checks/lint/run.py", "config/checks",
+        "config/Checks/lint/check.json", "config/CHECKS", "config", "Config",
+    ])
+    @pytest.mark.parametrize("role", ["viewer", "contributor", "editor", "manager", "admin"])
+    def test_config_checks_never(self, path, role):
+        assert can_write_back(path, role, "alice") is False
+        assert can_write_back(path, role, "alice", mount_username="") is False
+
+    # --- every other config/ path answers as before ---
+    @pytest.mark.parametrize("path", [
+        "config/checksum.md", "config/my-checks/a.json", "config/context/checks/a.md", "config/agent.md",
+    ])
+    @pytest.mark.parametrize("role,expected", [
+        ("viewer", False), ("contributor", False), ("editor", False), ("manager", True), ("admin", True),
+    ])
+    def test_other_config_paths_answer_as_before(self, path, role, expected):
+        assert can_write_back(path, role, "alice") is expected
+
     # --- workspace/ : editor tier and up ---
     @pytest.mark.parametrize("role,expected", [
         ("viewer", False), ("contributor", True), ("editor", True), ("manager", True), ("admin", True),
@@ -176,6 +198,7 @@ class TestApplierGuard:
             "action": action,
             "session_id": "sess-1",
             "content_b64": base64.b64encode(b"x").decode() if action == "write" else "",
+            "size": 1, "mtime_ns": 1,
         }
         sec = SimpleNamespace(placement=placement.PlacementCapabilities(kind=placement.KIND_USER_REMOTE, machine_id="machine-1"), role=role, username=username,
                               agent="my-agent")
@@ -244,10 +267,10 @@ class TestApplierGuard:
 
 class TestDenialLogLevel:
     """Engine-machinery denials are routine (engines rewrite their own
-    runtime state every turn — codex's models_cache.json tripped a WARNING
-    per turn, observed live 2026-07-09) and log at DEBUG; every other
-    denial — role/scope violations, missing SecurityContext — stays WARNING
-    because it's the actual signal this log exists for."""
+    runtime state every turn — codex's models_cache.json would trip a
+    WARNING per turn) and log at DEBUG; every other denial — role/scope
+    violations, missing SecurityContext — stays WARNING because it's the
+    actual signal this log exists for."""
 
     async def _run_capturing(self, caplog, path, sec):
         import logging
@@ -291,8 +314,8 @@ class TestDenialLogLevel:
         # write landing after the session's close (a mode-switch close
         # unregisters the context a few ms before Claude stamps
         # `.claude/.last-cleanup`): denied the same way, said at INFO so the
-        # close race stays visible without a WARNING (786f37d0). A missing
-        # context on a NORMAL path stays the WARNING the log exists for.
+        # close race stays visible without a WARNING. A missing context on a
+        # NORMAL path stays the WARNING the log exists for.
         records = await self._run_capturing(
             caplog, "users/alice/.codex/models_cache.json", None)
         assert records and all(lvl == "INFO" for lvl, _ in records)

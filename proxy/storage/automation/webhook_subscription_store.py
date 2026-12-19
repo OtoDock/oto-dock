@@ -26,9 +26,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# The status vocabulary (``webhook_subscriptions.status``, named once —
-# core-seams phase 8; the dashboard mirror is ``lib/status/webhookSubscription.ts``)
-# and the allowed transitions, enforced by ``update_subscription_status``.
+# The status vocabulary (``webhook_subscriptions.status``, named once; the dashboard
+# mirror is ``lib/status/webhookSubscription.ts``) and the allowed transitions,
+# enforced by ``update_subscription_status``.
 CREATING = "creating"          # vendor API call in flight
 ACTIVE = "active"              # vendor confirmed registration; receiving events
 FAILED = "failed"              # vendor create call failed; user must delete + recreate

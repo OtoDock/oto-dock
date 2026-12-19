@@ -31,6 +31,7 @@ import { setSpeaking } from '../audio/speechActivity'
 import { createPcmPlayer, type PcmPlayer } from '../audio/webaudioPlayer'
 import { createPcmRing, zeroedFrame, type PcmRing } from '../audio/pcmRing'
 import { downsampleToPCM16 } from '../audio/backends/platformStt'
+import { detailSentence } from '../lib/http/serverSentence'
 
 const MIC_RATE = 16000
 const PLAY_RATE = 24000
@@ -61,10 +62,10 @@ export interface DuplexVoiceController {
   /** User-facing mic mute toggle (the in-conversation mic button). While
    *  muted the browser streams ZEROED frames (cadence keeps the engine's
    *  STT keepalive fed; no voice content leaves the device) and the engine
-   *  gates its side too. USER-OWNED (operator decision 2026-08-14): only
-   *  the mic tap flips it — release/sendTyped re-assert the user's intent
-   *  instead of force-unmuting, so a manual mute survives every hold /
-   *  typed-send cycle. Reset only when a new session starts. */
+   *  gates its side too. USER-OWNED: only the mic tap flips it —
+   *  release/sendTyped re-assert the user's intent instead of
+   *  force-unmuting, so a manual mute survives every hold / typed-send
+   *  cycle. Reset only when a new session starts. */
   muted: boolean
   toggleMute: () => void
   /** Click-to-edit: focus in the composer — mute the mic and make the
@@ -230,11 +231,11 @@ export function useDuplexVoice(chatId: string | null | undefined): DuplexVoiceCo
     if (ws && ws.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify({ type: 'hold' })) } catch { /* ignore */ }
     }
-    // STICKY MUTE (operator revision 2026-08-24 of the 2026-08-14 rule):
-    // composer focus IS a mute — the icon shows it and it survives the
-    // send; ONLY the mic tap unmutes (which releases the hold and hands
-    // any draft back to the engine). This ends the dead-mic desync where
-    // a non-empty draft left the engine gated behind a live-looking icon.
+    // STICKY MUTE: composer focus IS a mute — the icon shows it and it
+    // survives the send; ONLY the mic tap unmutes (which releases the
+    // hold and hands any draft back to the engine). This ends the
+    // dead-mic desync where a non-empty draft left the engine gated
+    // behind a live-looking icon.
     mutedRef.current = true
     setMuted(true)
     // The caption's text lives on in the composer as a normal draft; the
@@ -320,7 +321,7 @@ export function useDuplexVoice(chatId: string | null | undefined): DuplexVoiceCo
         })
         if (!res.ok) {
           const detail = (await res.json().catch(() => null))?.detail
-          throw new Error(detail || `duplex session refused (${res.status})`)
+          throw new Error(detailSentence(detail) || `duplex session refused (${res.status})`)
         }
         const { ws_token } = await res.json()
         if (!startingRef.current) return
@@ -401,10 +402,10 @@ export function useDuplexVoice(chatId: string | null | undefined): DuplexVoiceCo
               if (s === 'listening' || s === 'thinking' || s === 'speaking') setPhase(s)
               // Any state edge consumes the caption: 'thinking' = the turn
               // dispatched (it read as "my text is still in the input"
-              // otherwise — live-test), 'speaking' covers re-dispatched
-              // queued speech (no fresh final/thinking frames — the reply
-              // audio IS the dispatch signal), 'listening' = clean slate at
-              // mic-live. In-progress speech rebuilds from the next frames.
+              // otherwise), 'speaking' covers re-dispatched queued speech
+              // (no fresh final/thinking frames — the reply audio IS the
+              // dispatch signal), 'listening' = clean slate at mic-live.
+              // In-progress speech rebuilds from the next frames.
               accumRef.current = ''
               setCaption('')
               break
@@ -448,9 +449,9 @@ export function useDuplexVoice(chatId: string | null | undefined): DuplexVoiceCo
               // scheduled lead is retained; a 'resume' continues exactly
               // where it froze, a commit arrives as 'flush' instead).
               // The halo flips to 'listening' the moment the daemon hears
-              // the user — even for episodes that later resume (operator
-              // live-test 2026-08-24: the yellow "speaking" halo over an
-              // active barge-in read as "it can't hear me").
+              // the user — even for episodes that later resume (a yellow
+              // "speaking" halo over an active barge-in reads as "it
+              // can't hear me").
               try { playerRef.current?.pause() } catch { /* ignore */ }
               setPhase('listening')
               break
@@ -512,8 +513,8 @@ export function useDuplexVoice(chatId: string | null | undefined): DuplexVoiceCo
           // Muted: keep the frame CADENCE but zero the payload — no voice
           // content leaves the device, while the engine's STT keepalive
           // stays fed (Deepgram idle-kills its socket after ~12s without
-          // audio or keepalives — the 2026-08-12 dead-mic incident). The
-          // transform applies at PUSH time too, so a mute/unmute inside the
+          // audio or keepalives — the mic is then dead). The transform
+          // applies at PUSH time too, so a mute/unmute inside the
           // connecting window zeroes exactly the muted stretch of the ring.
           const frame = mutedRef.current ? zeroedFrame(pcm) : pcm
           const target = sendTargetRef.current

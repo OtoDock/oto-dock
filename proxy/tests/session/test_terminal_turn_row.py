@@ -2,11 +2,9 @@
 (``interactive_turn._note_turn_row``): written when the turn opens, deleted
 when it closes, kept by a close for the platform's stop."""
 
-import asyncio
 
 import pytest
 
-from core import drain
 from core.events import chat_writer
 from core.session import session_state
 from core.session.interactive_session import InteractiveSession
@@ -58,44 +56,15 @@ async def test_a_tasks_terminal_writes_no_row(temp_db, monkeypatch):
     assert open_turns.list_open() == []
 
 
-async def test_the_transition_writes_the_row_and_the_platforms_stop_keeps_it(temp_db):
-    """``_set_turn_open`` is the one place a turn opens and closes. A close
-    for the platform's stop does not go through it, so the row stays for the
-    boot."""
+async def test_the_transition_writes_the_row(temp_db):
+    """``_set_turn_open`` is the one place a turn opens and closes, and it
+    writes the row. The platform's stop closes no terminal (each runs on its
+    machine), so the row stays for the boot."""
     import inspect
 
-    from core.session import interactive_session, interactive_turn
+    from core.session import interactive_turn
     setter = inspect.getsource(interactive_turn.InteractiveTurnMixin._set_turn_open)
     assert "self._note_turn_row(is_open)" in setter
-    close = inspect.getsource(interactive_session.InteractiveSession.close)
-    kept = close.index("if deleted or reason == PLATFORM_STOPPING:")
-    assert close.index("self._set_turn_open(False)") > kept
-    assert interactive_session.PLATFORM_STOPPING == drain.PLATFORM_STOPPING == "platform-stopping"
-
-
-async def test_close_all_for_the_stop_closes_local_terminals_side_by_side(monkeypatch):
-    from types import SimpleNamespace
-
-    from core.session import interactive_registry
-    order: list[str] = []
-    gate = asyncio.Event()
-
-    def _session(sid: str, *, remote: bool, slow: bool = False):
-        async def close(reason: str) -> None:
-            order.append(f"{sid} starts {reason}")
-            if slow:
-                await gate.wait()
-            order.append(f"{sid} done")
-        return SimpleNamespace(session_id=sid, is_remote=remote, close=close)
-
-    monkeypatch.setattr(interactive_registry, "_sessions", {
-        "a": _session("a", remote=False, slow=True), "b": _session("b", remote=False),
-        "m": _session("m", remote=True)})
-    await interactive_registry.close_all(drain.PLATFORM_STOPPING, local_only=True, timeout=0.2)
-    # Both local closes started before either was waited for, the slow one
-    # did not hold the stop past its bound, and the machine's was not closed.
-    assert order == ["a starts platform-stopping", "b starts platform-stopping", "b done"]
-    gate.set()
 
 
 async def test_a_terminal_a_wake_warmed_keeps_its_turns_on_the_row(temp_db):

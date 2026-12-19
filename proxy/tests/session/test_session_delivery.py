@@ -102,6 +102,21 @@ class TestRungSelection:
         finally:
             _cleanup()
 
+    def test_a_capped_prompt_queued_on_a_terminal_keeps_its_cap(self, temp_db):
+        """Its hand-back, if the terminal closes untyped, joins no running
+        turn (``interactive_session._redeliver_pending``)."""
+        try:
+            task_store.create_chat("chat-cap", "user-1", "pa")
+            fake = _FakeISession("sid-cap", "chat-cap")
+            _install(fake)
+            outcome = asyncio.run(deliver_prompt(
+                "chat-cap", "a wake", source="wake", session_id="sid-cap", agent="pa",
+                role="editor", cap="editor"))
+            assert outcome.path == "pty"
+            assert isess._item_cap(fake.queued[0]) == "editor"
+        finally:
+            _cleanup()
+
     def test_ws_rung_does_not_persist(self, temp_db):
         try:
             task_store.create_chat("chat-w1", "user-1", "pa")
@@ -628,3 +643,56 @@ def test_register_notify_queue_replaces_superseded_sid(temp_db):
     finally:
         for k in ("sid-old", "sid-bg", "sid-new", "sid-foreign"):
             _dashboard_notify_queues.pop(k, None)
+
+
+class TestTheMarkOfATurnBeingBroughtUp:
+    @pytest.mark.parametrize("oneshot", [False, True], ids=["ride", "one-shot"])
+    def test_a_kept_wake_leaves_the_mark_of_another_deliverys_turn(self, temp_db, oneshot):
+        """A wake that is kept starts nothing: the turn another delivery brings
+        up keeps its person while it passes by."""
+        task_store.create_chat("chat-mark", "user-1", "pa")
+
+        async def _go():
+            with delivery.delivering("chat-mark", "ana", ""):
+                if oneshot:
+                    delivery._oneshot_inflight["chat-mark"] = asyncio.Event()
+                out = await deliver_prompt(
+                    "chat-mark", "a kept wake", source="wake", agent="pa", user_sub="ben", role="editor",
+                    allow_pty=False, allow_ws=False, allow_live_turn=False)
+                assert out.path == "none"
+                assert delivery.delivering_for("chat-mark") == ("ana", "")
+        try:
+            asyncio.run(_go())
+        finally:
+            delivery._oneshot_inflight.pop("chat-mark", None)
+            delivery._delivering.pop("chat-mark", None)
+            _cleanup()
+
+    def test_a_second_record_never_replaces_the_first(self):
+        with delivery.delivering("chat-nest", "ana", ""):
+            with delivery.delivering("chat-nest", "ben", "carl"):
+                assert delivery.delivering_for("chat-nest") == ("ana", "")
+            assert delivery.delivering_for("chat-nest") == ("ana", "")
+        assert delivery.delivering_for("chat-nest") is None
+
+
+class TestARungTried:
+    """``DeliveryOutcome.tried``: a persistent or one-shot rung was asked.
+    The bounded retry of a stored wake counts a try only then."""
+
+    @pytest.mark.parametrize("rungs", ["both", "none", "a live pump"])
+    def test_tried_says_whether_a_rung_was_asked(self, temp_db, monkeypatch, rungs):
+        from core.events import stream_pump
+        task_store.create_chat("chat-try", "user-1", "pa")
+
+        async def _undelivered(*a, **k):
+            return None
+        if rungs == "a live pump":
+            monkeypatch.setitem(stream_pump._active_pumps, "chat-try",
+                                SimpleNamespace(is_done=False, session_id="sid-try", source_type="task"))
+        fns = {"persistent_fn": _undelivered, "oneshot_fn": _undelivered} if rungs != "none" else {}
+        outcome = asyncio.run(deliver_prompt(
+            "chat-try", "a wake", source="delegate_result_replay", session_id="sid-try",
+            agent="pa", role="manager", allow_live_turn=False, **fns))
+        assert outcome.path == "none"
+        assert outcome.tried is (rungs == "both")

@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from './auth'
 import { apiJson } from '../lib/http/apiJson'
 import type { WebhookSubscriptionStatus } from '../lib/status/webhookSubscription'
+import { detailSentence } from '../lib/http/serverSentence'
 
 export interface WebhookSubscription {
   id: string
@@ -95,12 +96,7 @@ async function throwSubscriptionError(res: Response): Promise<never> {
   } catch {
     // Not JSON — keep the raw text.
   }
-  const message =
-    typeof detail === 'string'
-      ? detail
-      : typeof detail.message === 'string'
-        ? detail.message
-        : JSON.stringify(detail)
+  const message = detailSentence(detail) || (typeof detail === 'string' ? detail : JSON.stringify(detail))
   throw new SubscriptionRequestError(res.status, detail, message)
 }
 

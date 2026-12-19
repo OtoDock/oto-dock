@@ -50,24 +50,29 @@ from storage.chat.schema import (
 )
 from storage.checks.schema import init_checks
 from storage.files.schema import (
+    init_document_bases,
     init_file_sync,
     init_file_transfers,
     init_pinned_files,
     init_recover_bin,
+    init_recover_bin_based,
+    init_recover_bin_notice,
 )
-from storage.identity.schema import init_identity, migrate_identity
+from storage.identity.schema import catch_up_epochs, init_identity, migrate_identity
 from storage.knowledge.schema import init_knowledge_libraries
 from storage.mcp.schema import (
     init_community_requests,
     init_mcp,
     init_mcp_autoupdate,
     init_mcp_tool_listings,
+    init_tool_jobs,
     migrate_mcp,
 )
 from storage.move_schema import init_chat_moves, init_engine_switch_leftovers
 from storage.notebook.schema import init_notebook
 from storage.phone.schema import init_audio_telephony, init_phone_call_log
 from storage.schema_base import (  # noqa: F401
+    _check_constraint_def,
     _check_constraint_words,
     _column_exists,
     _index_exists,
@@ -278,6 +283,7 @@ def init_schema(conn) -> None:
     init_notifications(conn)
     init_mcp_autoupdate(conn)
     init_mcp_tool_listings(conn)
+    init_tool_jobs(conn)
     init_push(conn)
     init_webhooks(conn)
     init_triggers(conn)
@@ -292,6 +298,9 @@ def init_schema(conn) -> None:
     init_pinned_files(conn)
     init_file_sync(conn)
     init_file_transfers(conn)
+    init_recover_bin_notice(conn)
+    init_recover_bin_based(conn)
+    init_document_bases(conn)
     init_knowledge_libraries(conn)
     init_checks(conn)
     init_reply_reports(conn)
@@ -307,14 +316,14 @@ def init_schema(conn) -> None:
 # the admin settings route and overlaid by OTODOCK_FORCED_SETTINGS, and a fact
 # that gates the boot must be neither; restore.sh recreates the public schema
 # before it feeds a dump, so a dump that does not carry the table leaves none
-# behind (features/BACKUP-RESTORE.md).
+# behind.
 
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(rc(\d+)|dev))?$")
 
 
 def parse_version(text: str | None) -> tuple[int, int, int, tuple[int, int]] | None:
-    """The one version rule, shared with the release check and the scripts
-    (BACKUP-RESTORE.md "One version rule"): ``X.Y.Z`` is a release,
+    """The one version rule, shared with the release check and the scripts:
+    ``X.Y.Z`` is a release,
     ``X.Y.Z-rcN`` is older than it, ``X.Y.Z-dev`` older than every rc, a
     leading ``v`` is dropped. Anything else is unknown (None): no refusal, no
     notice, no row write."""
@@ -478,6 +487,33 @@ def _windows_or_unknown(capabilities) -> bool:
     return row is not None and row.name == host_os.WINDOWS
 
 
+def _drop_deleted_agents_merge_bases(conn) -> None:
+    """One-shot: the library merge bases an agent's deletion leaves on an
+    install from before it took them (``agent_store.delete_agent``): rows
+    whose consumer or source no agent row holds (a source whose teardown
+    failed is caught too). Flag-guarded and inside a SAVEPOINT: a failure
+    retries at the next start."""
+    flag = "deleted_agents_merge_bases"
+    if conn.execute("SELECT 1 FROM platform_settings WHERE key = %s", (flag,)).fetchone():
+        return
+    conn.execute("SAVEPOINT deleted_agents_merge_bases")
+    try:
+        bases = conn.execute(
+            "DELETE FROM library_mirror_state m "
+            "WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.slug = m.consumer_agent) "
+            "OR NOT EXISTS (SELECT 1 FROM agents a WHERE a.slug = m.source_agent)").rowcount
+        conn.execute(
+            "INSERT INTO platform_settings (key, value) VALUES (%s, 'done') "
+            "ON CONFLICT (key) DO NOTHING", (flag,),
+        )
+        conn.execute("RELEASE SAVEPOINT deleted_agents_merge_bases")
+        if bases:
+            logger.info("deleted agents: %d library merge bases removed", bases)
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT deleted_agents_merge_bases")
+        logger.exception("the deleted agents' merge bases step failed: it retries at the next start")
+
+
 def _hold_windows_hash_deletes(conn) -> None:
     """One-shot (1.8.0): turn the Windows hash bug's idle-merge deletes into
     holds (``file_tombstones_store.HOLD_ORIGIN``). Deleting those tombstones
@@ -596,7 +632,7 @@ def _widen_identity_mode_check(conn) -> None:
 
 
 def run_migrations(conn, *, engines=()) -> None:
-    """Post-launch schema migration hook.
+    """The schema migration hook.
 
     ``init_schema()`` is the single source of truth for the schema and all
     indexes. Additive migrations for pre-existing installs land here (the
@@ -619,6 +655,9 @@ def run_migrations(conn, *, engines=()) -> None:
     """
     migrate_apps(conn)
     migrate_chat(conn)
+    # 2.1: every gate and build of a chat lane reads its first round by the
+    # delegation's target chat (``db_tasks.first_delegate_rounds``).
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dyn_tasks_target_chat ON dynamic_tasks (target_chat_id)")
     # 2026-09-12: a notification row may carry its own dashboard path (a
     # shared app or chat); empty on every pre-existing row = the old deep link.
     conn.execute(
@@ -916,24 +955,24 @@ def run_migrations(conn, *, engines=()) -> None:
             logger.exception("cron dow migration failed — will retry next startup")
 
     _hold_windows_hash_deletes(conn)
+    _drop_deleted_agents_merge_bases(conn)
 
     # Tasks seeded from an agent template or an app bundle were pinned to the
     # literal 'UTC' until 2026-09-19; the seeders now leave an agent-scope
     # row NULL so it follows the platform timezone. There is deliberately NO
     # migration for the rows already written: no published template or
     # bundle ever carried a task item (the public catalog ships
-    # notifications only), so such rows exist only on installs that authored
-    # their own templates — the internal install's three were converted by
-    # hand (operator decision 2026-09-19, the knowledge-libraries precedent
-    # below).
+    # notifications only), so such rows exist only on an install that
+    # authored its own templates before that shape was released (the
+    # knowledge-libraries precedent below).
 
     # Per-folder knowledge libraries (2026-08-24) ship with composite
     # (source_agent, subdir[, consumer_agent]) keys from birth: the
     # single-key v1 shape never reached ANY released install (public
     # latest at the time was 1.4.0, which predates libraries entirely),
-    # so there is deliberately NO migration — the dev installs that
-    # carried v1 rows were reset by hand (operator decision 2026-08-24:
-    # drop the two tables before upgrading, recreate shares in the UI).
+    # so there is deliberately NO migration (an install that carries v1
+    # rows drops the two tables before upgrading and recreates the
+    # shares in the UI).
 
     # The offboarding transfer record (services/agents/offboarding_transfer.py):
     # empty on every pre-existing row, which is exactly a row that never
@@ -960,6 +999,8 @@ def run_migrations(conn, *, engines=()) -> None:
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0"
     )
     migrate_sharing(conn)
+    # Last: it reads the users columns the steps above add, and it runs once.
+    catch_up_epochs(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -1014,12 +1055,18 @@ def check_schema_drift(conn) -> list[tuple[str, str]]:
         # The role CHECKs run_migrations rewrites: the probe's words are the
         # code's, the live words the install's.
         checks = [(table, name) for table, name, _c, _w in _ROLE_CHECKS]
-        checks += [("shares", name) for name, _d, _w in _SHARE_CHECKS]
         for table, name in checks:
             expected = _check_constraint_words(conn, table, name)
             live = _check_constraint_words(conn, table, name, live_schema)
             if expected is not None and live != expected:
                 stale.append((table, f"CHECK {name}"))
+        # The shares CHECKs are judged by their whole form, as their rewrite
+        # judges them (``sharing.schema._rewrite_share_checks``).
+        for name, _d, _w in _SHARE_CHECKS:
+            expected_def = _check_constraint_def(conn, "shares", name)
+            live_def = _check_constraint_def(conn, "shares", name, live_schema)
+            if expected_def is not None and live_def != expected_def:
+                stale.append(("shares", f"CHECK {name}"))
     except Exception as e:  # noqa: BLE001  # the boot's drift probe must never take the boot down with it
         logger.debug("schema drift probe skipped: %s", e)
     finally:

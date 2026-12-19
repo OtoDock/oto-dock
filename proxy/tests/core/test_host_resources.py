@@ -68,7 +68,7 @@ def test_live_available_capped_takes_host_min(monkeypatch):
     # A leaky SIBLING container eats host RAM without touching this cgroup:
     # cgroup headroom says 1800 MiB, the host has only 400 left. Gate 2 must
     # see 400 — a cgroup-only read admits straight into the host OOM killer
-    # (the 2026-07-06 camoufox incident, with the proxy capped).
+    # (a capped proxy included).
     monkeypatch.setattr(H, "_limited_groups", lambda: [(4000 * _MIB, "v2", "/sys/fs/cgroup")])
     monkeypatch.setattr(H, "_read_int", lambda path: 2500 * _MIB)
     monkeypatch.setattr(H, "_read_memory_stat", lambda path: {"inactive_file": 300 * _MIB})
@@ -123,7 +123,7 @@ def _plant(tmp_path, monkeypatch, path: str, files: dict[str, dict[str, str]], h
 
 def test_a_units_own_cap_is_read_not_the_roots(tmp_path, monkeypatch):
     # A bare-metal compute unit with MemoryMax=4G: its own group holds the cap,
-    # the root holds none (the roadmap's "a unit's cap is not what it reports").
+    # the root holds none (a unit's cap is not what its group reports).
     _plant(tmp_path, monkeypatch, "/system.slice/otodock-compute.service", {
         "": {}, "system.slice": {"memory.max": "max", "memory.high": "max"},
         "system.slice/otodock-compute.service": {"memory.max": str(4096 * _MIB), "memory.high": "max",

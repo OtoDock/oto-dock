@@ -65,10 +65,12 @@ _QUIET = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 _LINK_ERRNOS = (errno.ELOOP, errno.ENOTDIR, errno.EMLINK)
 #: How many skills a listing reads at most.
 _SKILLS_LISTED = 10_000
-#: How many bytes of a name its temp file keeps, and how many random bytes
+#: How many bytes of a name its temp file keeps (and the rest of the letter
+#: the last of them is in, at most three more), and how many random bytes
 #: follow: the shape of the platform's own temp files (``safe_fs``), which
 #: the sync passes over and retention removes.
 _TEMP_NAME_BYTES = 200
+_TEMP_LETTER_BYTES = 3
 _TEMP_TAG_BYTES = 6
 
 
@@ -522,9 +524,12 @@ def _facts_of(status):
 
 
 def _temp_name(name):
-    """The name of the temp file beside ``name``."""
-    base = os.fsdecode(os.fsencode(name)[:_TEMP_NAME_BYTES])
-    return "." + base + "." + os.urandom(_TEMP_TAG_BYTES).hex() + ".partial"
+    """The name of the temp file beside ``name``: never cut inside a letter."""
+    raw = os.fsencode(name)
+    end = _TEMP_NAME_BYTES
+    while end < min(len(raw), _TEMP_NAME_BYTES + _TEMP_LETTER_BYTES) and raw[end] & 0xC0 == 0x80:
+        end += 1
+    return "." + os.fsdecode(raw[:end]) + "." + os.urandom(_TEMP_TAG_BYTES).hex() + ".partial"
 
 
 def _open_existing(name, folder, access=os.O_WRONLY):

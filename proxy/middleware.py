@@ -1,8 +1,8 @@
 """HTTP middleware: one pure-ASGI layer, registered by ``register_middlewares(app)``.
 
 Every HTTP request passes one ``PlatformHttpMiddleware``, which judges in
-this order, outermost first: the sliding session refresh and the security
-headers on the way out, the 500 guard with timing, the render,
+this order, outermost first: the sliding session refresh, the cache rule and
+the security headers on the way out, the 500 guard with timing, the render,
 external-session and service-key confinements, the origin check, the API
 key's gate (``auth/api_keys.py``), then the request body cap
 and the body deadline of a request without a valid credential. It is one
@@ -13,6 +13,7 @@ stays outermost. WebSocket and lifespan scopes pass straight through.
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -23,16 +24,10 @@ from starlette.requests import Request, cookie_parser
 from starlette.responses import JSONResponse, Response
 
 import config
+from auth.request_path import has_traversal
 
 logger = logging.getLogger("otodock")
 
-
-# Static-asset extensions whose responses must stay cacheable — never attach a
-# Set-Cookie to them in the sliding-session refresh below.
-_STATIC_EXTS = {
-    "js", "css", "map", "png", "jpg", "jpeg", "svg", "gif", "ico",
-    "woff", "woff2", "ttf", "webp", "json", "txt",
-}
 
 # Paths whose unhandled exceptions are logged with their timing and answered
 # with a JSON 500 (the dashboard and task APIs).
@@ -49,11 +44,17 @@ _MB = 1024 * 1024
 # per-route caps below, else the default), then narrowed to
 # ``MAX_UNAUTH_BODY_BYTES`` for a request that carries no platform credential.
 # It counts the streamed bytes, so a chunked body with no Content-Length is
-# capped like any other. A tier set to 0 is off; nothing exceeds the
-# backstop ``MAX_REQUEST_BODY_BYTES``.
+# capped like any other. A tier set to 0 falls back to what one request may
+# carry (``_one_request_cap``), never to the file limit: those bodies are read
+# whole. Nothing exceeds the backstop ``MAX_REQUEST_BODY_BYTES``.
 
 def _backstop() -> int:
     return config.MAX_REQUEST_BODY_BYTES
+
+
+def _one_request_cap() -> int:
+    # A body read whole (``config.UPLOAD_ONE_REQUEST_MAX_BYTES``) plus its framing.
+    return config.UPLOAD_ONE_REQUEST_MAX_BYTES + 64 * _KB
 
 
 def _mcp_gateway_cap() -> int:
@@ -76,33 +77,36 @@ def _tool_report_cap() -> int:
 def _file_save_cap() -> int:
     # The editor saves, as JSON, a file it opened inline, so the body is
     # bounded by INLINE_TEXT_MAX_BYTES; escaping a control character takes
-    # six bytes. 0 = no inline limit, so no bound here either.
+    # six bytes. 0 = no inline limit: the body is still read whole.
     inline = config.INLINE_TEXT_MAX_BYTES
-    return 6 * inline + 64 * _KB if inline > 0 else _backstop()
+    return 6 * inline + 64 * _KB if inline > 0 else _one_request_cap()
 
 
 # The routes that take large bodies, each with its own bound (the route's own
 # limit plus framing): only these reach past the default, since a credentialed
 # caller may send up to the cap into memory or a JSON parse on the loop. The
 # app import, release and seed hooks take a path, not the bytes.
+# The one-request upload: its over-size answer is the route's own sentence.
+_ONE_REQUEST_UPLOAD = re.compile(r"^/v1/upload$")
 _ROUTE_CAPS = (
     # multipart, spooled to disk by the parser; the dashboard sends up to
     # 32 MB in one request
-    ("POST", re.compile(r"^/v1/upload$"), _backstop),
+    ("POST", _ONE_REQUEST_UPLOAD, _one_request_cap),
     ("PUT", re.compile(r"^/v1/upload/chunked/[A-Za-z0-9_-]+/[0-9]+$"),
      lambda: config.UPLOAD_CHUNK_BYTES + 64 * _KB),
     # the zip installs' own 100 MB cap (``api/mcp/mcps.py``); the multipart
     # is parsed before the admin check
     ("POST", re.compile(r"^/v1/admin/(mcps|skills)/install$"), lambda: 101 * _MB),
-    # multipart spooled to disk; its cap is an admin setting
-    ("POST", re.compile(r"^/v1/audio/transcribe$"), _backstop),
+    # multipart spooled to disk; its own cap is an admin setting
+    ("POST", re.compile(r"^/v1/audio/transcribe$"), _one_request_cap),
     # base64 images in JSON, parsed on the loop
     ("POST", re.compile(r"^/v1/hooks/images$"), lambda: 64 * _MB),
     # a kept tool result's pictures and blobs (the hook script sends at most
     # 40 MB of base64; ``services/mcp/result_files.py``)
     ("POST", re.compile(r"^/v1/hooks/tool-result$"), lambda: 64 * _MB),
-    # WOPI PutFile / PutRelativeFile: the token is checked before the read
-    ("POST", re.compile(r"^/wopi/files/[^/]+(/contents)?$"), _backstop),
+    # WOPI PutFile / PutRelativeFile, read into memory: the token is checked
+    # before the read
+    ("POST", re.compile(r"^/wopi/files/[^/]+(/contents)?$"), _one_request_cap),
     # Collabora's insert-file upload, held in memory and forwarded
     ("POST", re.compile(r"^/collabora/.+"), lambda: 100 * _MB),
     ("PUT", re.compile(r"^/v1/agents/[^/]+/files/.+$"), _file_save_cap),
@@ -133,7 +137,7 @@ _ACTION_CAP = 1 * _MB
 
 
 def _tier(value: int) -> int:
-    return min(value, _backstop()) if value > 0 else _backstop()
+    return min(value if value > 0 else _one_request_cap(), _backstop())
 
 
 def body_cap(method: str, path: str) -> tuple[int, bool]:
@@ -185,7 +189,8 @@ def credential_state(request: Request, cookies: dict, path: str) -> str:
             from core.credentials.mcp_broker import live_token
             if not isinstance(live_token(bearer.strip()), int):
                 return "valid"
-    session = cookies.get("session")
+    from auth.providers import session_cookie_name
+    session = cookies.get(session_cookie_name())
     if session:
         presented = True
         from auth.providers import validate_session_jwt
@@ -196,11 +201,12 @@ def credential_state(request: Request, cookies: dict, path: str) -> str:
         token = request_wopi_token(request, request.query_params.get("access_token", ""))
         if token:
             presented = True
-            from api.media.wopi import validate_wopi_token
+            from api.media.wopi import exit_save_reaches_route, validate_wopi_token
             from api.media.wopi_proof import _PROOF_HEADERS
             signed = not path.startswith("/wopi/") or config.WOPI_ACCEPT_UNSIGNED is True or all(
                 request.headers.get(h) for h in _PROOF_HEADERS)
-            if signed and validate_wopi_token(token) is not None:
+            if signed and (validate_wopi_token(token) is not None
+                           or exit_save_reaches_route(request, path, token)):
                 return "valid"
     return "invalid" if presented else "none"
 
@@ -266,7 +272,7 @@ def _log_session_refusal(request: Request, sid: str, reason: str) -> None:
 # token is therefore accepted on the internal listener only, and there on
 # the routes the platform's tools and hooks call (``SESSION_ROUTES``) and no
 # other (decision 4). A Docker tool calls back with a token of its own kind
-# (``TOOL_CALLBACK``), good for the five file callbacks on either listener.
+# (``TOOL_CALLBACK``), good for the six tool callbacks on either listener.
 # The pattern below is matched whole (``fullmatch``): the router's own
 # pattern ends in ``$``, which also matches before a final newline, so a
 # path ending in ``%0A`` reaches the same handler and must be judged as that
@@ -323,11 +329,12 @@ def _session_refusal(request: Request) -> Response | None:
     (``is_press_endpoint_allowed``). On a first-party tool's route the session's tool limits hold
     as on the tool call (``ROUTE_TOOLS``, ``session_route_refusal``): 403
     with the limit's sentence. A Docker tool's callback token is judged for
-    liveness the same way and reaches a POST to the five file callbacks on
+    liveness the same way and reaches a POST to the six tool callbacks on
     either listener."""
     from auth.external_endpoints import (
         CALLBACK_OUTSIDE_DETAIL,
         EXTERNAL_BLOCKED_DETAIL,
+        PERSON_ROUTES_DETAIL,
         PRESS_BLOCKED_DETAIL,
         SESSION_DEAD_DETAIL,
         SESSION_ROUTE_DETAIL,
@@ -335,6 +342,7 @@ def _session_refusal(request: Request) -> Response | None:
         callback_token_claims,
         is_callback_endpoint_allowed,
         is_external_endpoint_allowed,
+        is_person_route,
         is_press_endpoint_allowed,
         is_session_endpoint_allowed,
         is_wrapup_endpoint_allowed,
@@ -396,7 +404,9 @@ def _session_refusal(request: Request) -> Response | None:
     if not is_session_endpoint_allowed(request.method, routed_path(request),
                                        agent if isinstance(agent, str) else ""):
         _log_session_refusal(request, sid, f"{_OFF_LIST}:{request.method} {routed_path(request)}")
-        return JSONResponse({"detail": SESSION_ROUTE_DETAIL}, status_code=403)
+        detail = (PERSON_ROUTES_DETAIL if is_person_route(request.method, routed_path(request))
+                  else SESSION_ROUTE_DETAIL)
+        return JSONResponse({"detail": detail}, status_code=403)
     sentence = session_route_refusal(request.method, routed_path(request),
                                      get_session_security(sid) if sid else None)
     if sentence:
@@ -414,7 +424,8 @@ def _render_refusal(request: Request) -> Response | None:
     redirect, which would end the render."""
     from auth import render_principal as rp
     token = request.cookies.get(rp.COOKIE_NAME)
-    if not token or request.cookies.get("session") or request.headers.get("authorization"):
+    from auth.providers import session_cookie_name
+    if not token or request.cookies.get(session_cookie_name()) or request.headers.get("authorization"):
         return None
     path = routed_path(request)
     if not path.startswith(rp._JUDGED_PREFIXES):
@@ -476,6 +487,105 @@ def _security_headers(headers: MutableHeaders, path: str) -> None:
         headers.setdefault("Content-Security-Policy-Report-Only", SHELL_SCRIPT_POLICY)
 
 
+# --- the cache rule ------------------------------------------------------------
+#
+# Every answer says who may keep it, and this layer is the one that says it.
+# An answer that is not one of the platform's own files leaves with a bare
+# ``private``: no cache that serves more than one person (a CDN, a company's
+# reverse proxy) may keep it. A handler may be stricter, or name a life in
+# the reader's own browser (``max-age``). No route is named here: a new one
+# is covered as it is.
+
+# The platform's own published files, by the address each folder is served
+# at (``app.py``: the two mounts and the pages route's kit branch). Nothing
+# else of the route table answers below them, and only a file answered there
+# is one: a miss is an error like any other.
+_OWN_FILES = ("/assets/", "/kws-assets/", "/ui-kit/")
+_FILE_STATUSES = frozenset({200, 206, 304})
+
+# What goes out where the handler names no life. With a validator the
+# reader's own browser may hold the bytes and asks before each use; without
+# one a kept copy could never be asked about.
+_ASK_FIRST = "private, no-cache"
+_KEEP_NOTHING = "private, no-store"
+_VALIDATORS = frozenset({"etag", "last-modified"})
+
+# The words a handler's own rule may keep beside ``private``. Any other one
+# (a shared cache's life, a quoted form, a word unknown here) is left out.
+_KNOWN_WORD = re.compile(r"no-store|no-cache|must-revalidate|immutable|no-transform|max-age=[0-9]+")
+_LIFE = "max-age="
+# About the body on its way, never about who may keep it, so it stays beside
+# the default too (an event stream says it).
+_AS_SENT = "no-transform"
+
+# Fields a shared cache reads ahead of ``Cache-Control`` or in its place
+# (with every ``*-Cache-Control``, the form addressed to one kind of cache).
+# Only an answer relayed from a server of somebody else carries one.
+_OTHER_CACHE_FIELDS = frozenset({"expires", "surrogate-control", "edge-control", "x-accel-expires"})
+
+
+def _is_own_file(path: str, status: int) -> bool:
+    return (status in _FILE_STATUSES and path.startswith(_OWN_FILES)
+            and not has_traversal(path))
+
+
+def _cache_rule(words: list[str], status: int, validated: bool, sets_cookie: bool) -> str:
+    """The ``Cache-Control`` of an answer whose handler said ``words`` (every
+    line of it, split on commas, lower-cased). ``private`` always leads, so
+    a fragment of a quoted form that reads like a word can only shape what
+    the reader's own browser does. An error is kept by nobody unless its
+    handler gave the reader a life by name (``private``). An answer that
+    sets a cookie is kept by nobody, whoever set it and whatever it said."""
+    kept = list(dict.fromkeys(w for w in words if _KNOWN_WORD.fullmatch(w)))
+    life = (not sets_cookie and any(w.startswith(_LIFE) for w in kept)
+            and (status < 400 or "private" in words))
+    if life or "no-store" in kept:
+        return ", ".join(["private", *kept])
+    held = not sets_cookie and (status == 304 or (validated and status < 400))
+    rule = _ASK_FIRST if held else _KEEP_NOTHING
+    return f"{rule}, {_AS_SENT}" if _AS_SENT in kept else rule
+
+
+def _cache_stamped(raw, path: str, status: int) -> tuple[list[tuple[bytes, bytes]], str]:
+    """The headers of an answer with the rule on them (one line, whatever the
+    handler sent) and without the fields that would speak over it, and the
+    rule. ``""`` for one of the platform's own files, whose handler's word
+    stands."""
+    headers = list(raw)
+    if _is_own_file(path, status):
+        return headers, ""
+    words: list[str] = []
+    rest: list[tuple[bytes, bytes]] = []
+    validated = sets_cookie = False
+    for name, value in headers:
+        key = name.decode("latin-1").lower()
+        if key == "cache-control":
+            words += [w.strip().lower() for w in value.decode("latin-1").split(",")]
+        elif key not in _OTHER_CACHE_FIELDS and not key.endswith("-cache-control"):
+            validated = validated or key in _VALIDATORS
+            sets_cookie = sets_cookie or key == "set-cookie"
+            rest.append((name, value))
+    rule = _cache_rule(words, status, validated, sets_cookie)
+    return [*rest, (b"cache-control", rule.encode("latin-1"))], rule
+
+
+def stamped(response: Response, path: str) -> Response:
+    """An answer made outside this middleware, with what every answer that
+    passes it carries: the cache rule and the security headers."""
+    response.raw_headers, _ = _cache_stamped(response.raw_headers, path, response.status_code)
+    _security_headers(response.headers, path)
+    return response
+
+
+async def _server_error(request: Request, _exc: Exception) -> Response:
+    """The 500 of an exception nothing answered. Starlette's outermost layer
+    sends it, outside this middleware, so it is stamped here; that layer
+    raises on and the server logs the traceback. No side effect: it is also
+    built when an answer had started, and then not sent."""
+    return stamped(JSONResponse({"detail": "Internal Server Error"}, status_code=500),
+                   request.scope.get("path") or "")
+
+
 # --- the origin check on cookie writes ---------------------------------------
 
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -527,7 +637,8 @@ def _origin_refusal(request: Request) -> Response | None:
     (a non-browser client) passes; bearer callers never meet this. Only a
     ``Bearer`` credential counts: a browser sends an edge's cached Basic or
     Negotiate header by itself, and the cookie still authenticates."""
-    if request.method not in _UNSAFE_METHODS or not request.cookies.get("session"):
+    from auth.providers import session_cookie_name
+    if request.method not in _UNSAFE_METHODS or not request.cookies.get(session_cookie_name()):
         return None
     if request.headers.get("authorization", "")[:7].lower() == "bearer ":
         return None
@@ -573,27 +684,29 @@ async def _refresh_session_cookie(scope, headers: MutableHeaders, cookie: str) -
     expires: the configured duration is a max-INACTIVITY window rather than
     a hard cap from login.
 
-    Skipped for cacheable static assets, share pages (``/s/``: a link opened
-    in a signed-in browser stays a link), a response whose handler set or
-    deleted ``session`` itself (login, 2FA, SSO, and logout's delete: a
-    logged-out session is never resurrected), an invalid or expired cookie,
-    one still in the first half of its life, a deleted user's, and one that
-    predates the user's last password change (this also runs on 401s, so it
-    must never launder a dead cookie into a fresh one). Re-mint preserves
-    identity from the decoded token; authz is unaffected because
-    ``get_current_user`` resolves role and identity from the DB live.
+    It rides only on an answer nobody may keep (``_Exchange.forward``: the
+    cache rule says ``no-store``), and never on a 304, which speaks of a copy
+    its reader holds. Skipped for share pages (``/s/``: a link opened in a
+    signed-in browser stays a link), a response whose handler set or deleted
+    ``session`` itself (login, 2FA, SSO, and logout's delete: a logged-out
+    session is never resurrected), an invalid or expired cookie, one still in
+    the first half of its life, a deleted user's, and one whose sign-in or
+    person's timeline ended it (this also runs on 401s, so it must never
+    launder a dead cookie into a fresh one). Re-mint preserves identity from
+    the decoded token; authz is unaffected because ``get_current_user``
+    resolves role and identity from the DB live.
     """
-    path = scope.get("path") or ""
-    if path.startswith(("/assets/", "/s/")) or path.rsplit(".", 1)[-1].lower() in _STATIC_EXTS:
-        return
-    if any(v.startswith("session=") for v in headers.getlist("set-cookie")):
+    if (scope.get("path") or "").startswith("/s/"):
         return
     from auth.providers import (
         apply_session_cookie,
         create_session_jwt,
         session_cookie_current,
+        session_cookie_name,
         validate_session_jwt,
     )
+    if any(v.startswith(session_cookie_name() + "=") for v in headers.getlist("set-cookie")):
+        return
     from auth.session_revocation import session_cookie_id
     payload = validate_session_jwt(cookie)
     if not payload:
@@ -604,8 +717,9 @@ async def _refresh_session_cookie(scope, headers: MutableHeaders, cookie: str) -
         return
     # The route resolved this exact cookie: it passed the credential
     # timeline there, no second read. The re-mint carries the instant of that
-    # check as its ``iat``, so a token epoch moved while the request ran (a
-    # "sign out everywhere", a password change) refuses the new cookie too.
+    # check as its ``iat``, so a token epoch or a sign-in floor moved while
+    # the request ran (a "sign out everywhere", "everywhere else") refuses the
+    # new cookie too.
     state = scope.get("state") or {}
     checked_at = state.get("otodock_session_cookie_checked_at")
     if state.get("otodock_session_cookie") != cookie or not isinstance(checked_at, int):
@@ -640,6 +754,17 @@ _TOO_LARGE = b'{"detail":"Request body too large"}'
 _BODY_TIMEOUT = b'{"detail":"Request body timeout"}'
 _UNAUTHENTICATED = b'{"detail":"Authentication required"}'
 _SERVER_ERROR = b'{"detail":"Internal Server Error"}'
+#: No page, file or route of the platform has a longer address, its query
+#: counted: a longer one is refused before routing, so no route reads it. The
+#: longest are the office editor's download and the WOPI routes, whose address
+#: holds the file's id and its token, each carrying the file's path: about
+#: 22,000 characters for the deepest file a system holds, in folders named in
+#: Greek (the rows in test_ui_kit_serving). The editor itself opens no such
+#: file: its WebSocket carries the path as well, this door never reads a
+#: WebSocket, and the WebSocket library refuses an opening line past 8,192
+#: bytes, about 1,400 bytes of a path in Greek letters.
+_PATH_MAX_CHARS = 32 * 1024
+_PATH_TOO_LONG = b'{"detail":"This address is too long."}'
 
 # The body deadline of a request with no valid credential: the longest wait
 # for one body chunk, and for the whole body from the first read. uvicorn
@@ -682,11 +807,13 @@ class _Exchange:
         if message["type"] == "http.response.start":
             self.started = True
             self.status = message["status"]
+            path = self.scope.get("path") or ""
+            message["headers"], rule = _cache_stamped(message.get("headers") or (), path, self.status)
             headers = MutableHeaders(scope=message)
-            _security_headers(headers, self.scope.get("path") or "")
+            _security_headers(headers, path)
             if self.body_open and "connection" not in headers:
                 headers["connection"] = "close"
-            if self.cookie and not own:
+            if self.cookie and not own and "no-store" in rule and self.status != 304:
                 try:
                     await _refresh_session_cookie(self.scope, headers, self.cookie)
                 except Exception:  # noqa: BLE001  # the route's answer goes out whatever the cookie refresh met
@@ -725,9 +852,10 @@ class _BodyCap:
     lift to (``ceiling``), and the streamed bytes against what this one
     lifted to by the time they arrive."""
 
-    __slots__ = ("cap", "full", "check", "credential", "received", "lift", "ceiling")
+    __slots__ = ("cap", "full", "check", "credential", "received", "lift", "ceiling", "too_large")
 
-    def __init__(self, cap: int, full: int, check, *, lift=None, ceiling: int = 0):
+    def __init__(self, cap: int, full: int, check, *, lift=None, ceiling: int = 0,
+                 too_large: bytes = _TOO_LARGE):
         self.cap = cap
         self.full = full
         self.check = check
@@ -735,6 +863,7 @@ class _BodyCap:
         self.received = 0
         self.lift = lift
         self.ceiling = ceiling
+        self.too_large = too_large
 
     def proven(self) -> bool:
         """Whether the request carries a valid credential; a proven one
@@ -766,7 +895,9 @@ class _BodyCap:
         # an upload) is a sign-in problem, not a size problem.
         if self.credential == "invalid":
             return 401, _UNAUTHENTICATED
-        return 413, _TOO_LARGE
+        # The route's own sentence when its full cap refused; a body over the
+        # unauthenticated tier is refused for size alone.
+        return 413, self.too_large if self.cap >= self.full else _TOO_LARGE
 
 
 class _BodyDeadline:
@@ -802,8 +933,15 @@ class PlatformHttpMiddleware:
         headers = Headers(scope=scope)
         raw_cookie = headers.get("cookie")
         cookies = cookie_parser(raw_cookie) if raw_cookie else {}
-        x = _Exchange(scope, send, cookies.get("session", ""))
+        from auth.providers import session_cookie_name
+        x = _Exchange(scope, send, cookies.get(session_cookie_name(), ""))
         path = scope.get("path") or ""
+        # The address is the path and its query: a route that takes query
+        # values reads all of it, and the HTTP server bounds neither. The
+        # query is counted as it came, never decoded here.
+        if len(path) + len(scope.get("query_string") or b"") > _PATH_MAX_CHARS:
+            await x.answer(414, _PATH_TOO_LONG, close=True)
+            return
         logged = path.startswith(_LOGGED_PREFIXES)
         started_at = time.monotonic() if logged else 0.0
         try:
@@ -851,10 +989,14 @@ class PlatformHttpMiddleware:
             from api.events import webhook_body
             ceiling = min(_backstop(), max(full, webhook_body.ceiling()))
             lift = lambda: min(ceiling, scope.get(webhook_body.SCOPE_KEY) or 0)
+        too_large = _TOO_LARGE
+        if scope.get("method") == "POST" and _ONE_REQUEST_UPLOAD.match(routed):
+            from api.media.uploads import one_request_too_large
+            too_large = json.dumps({"detail": one_request_too_large()}).encode()
         cap = _BodyCap(
             min(unauth, full) if narrowable and unauth > 0 else full, full,
             lambda: credential_state(request, cookies, routed),
-            lift=lift, ceiling=ceiling,
+            lift=lift, ceiling=ceiling, too_large=too_large,
         )
 
         declared = headers.get("content-length")
@@ -910,6 +1052,7 @@ class PlatformHttpMiddleware:
 
 
 def register_middlewares(app):
-    """Attach the platform middleware. ``app.install_db_unavailable_guards``
-    runs after this and stays outermost."""
+    """Attach the platform middleware and the stamped 500.
+    ``app.install_db_unavailable_guards`` runs after this and stays outermost."""
     app.add_middleware(PlatformHttpMiddleware)
+    app.add_exception_handler(Exception, _server_error)

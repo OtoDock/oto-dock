@@ -370,6 +370,7 @@ async def _after(notice: Notice, done: list[tuple[_Match, list[str]]]) -> None:
     from core.remote import mcp_gateway_push
     from services.mcp import mcp_registry
     from services.notifications import notification_manager
+    from services.oauth import github_scoped
     from services.remote import chat_reload
     from services.webhooks import subscription_manager
     from storage.identity import credential_store
@@ -383,6 +384,7 @@ async def _after(notice: Notice, done: list[tuple[_Match, list[str]]]) -> None:
                         await chat_reload.remove_service_account(
                             mcp_name, str(b.get("agent_name") or ""), owner_sub=match.user_sub,
                             account_label=match.label)
+                await github_scoped.mark_unused(mcp_name, match.user_sub, match.label)
             except Exception:
                 logger.exception("relay notice: the cleanup of %s's subscriptions failed", mcp_name)
         labels = [getattr(mcp_registry.get_manifest(n), "label", n) for n in mcp_names]

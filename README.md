@@ -18,7 +18,7 @@ chats, on schedules, on the phone and on your own machines.
 
 <p align="center">
   <a href="LICENSE"><img alt="License: FSL-1.1-ALv2" src="https://img.shields.io/badge/license-FSL--1.1--ALv2-146bb5"></a>
-  <img alt="Version" src="https://img.shields.io/badge/version-2.0.0-146bb5">
+  <img alt="Version" src="https://img.shields.io/badge/version-2.1.0-146bb5">
   <a href="https://github.com/OtoDock/oto-dock/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/OtoDock/oto-dock/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://docs.otodock.io"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.otodock.io-0d9488"></a>
   <a href="https://otodock.io"><img alt="Website" src="https://img.shields.io/badge/website-otodock.io-673a97"></a>
@@ -305,7 +305,8 @@ the [advisories](https://github.com/OtoDock/oto-dock/security/advisories)).
 - **Memory that persists.** Agents keep transparent, editable memory files,
   per user and per agent.
 - **Documents and files.** Agents create and edit Word, Excel, PowerPoint
-  and PDF files, and every file opens in a live editor inside the chat.
+  and PDF files. A Word, Excel or PowerPoint file opens in a live editor
+  inside the chat, and a PDF in the platform's viewer.
 - **Images.** Agents generate and edit images in the chat, and a
   professional-grade pipeline handles photo editing.
 - **Video and audio.** Agents generate footage and transitions, cut
@@ -407,8 +408,8 @@ years** after its release.
 Self-hosting is free for up to 5 users. Growing teams [license by
 seats](https://otodock.io/pricing). Same software, signed key, no feature
 gates on your data or your agents. If a key lapses, everyone and everything
-already there keeps working. The install stops adding users, and 30 days past
-the key's end date, agents too.
+already there keeps working. The install stops adding users. It never limits
+your agents.
 
 <sub>Apple and the Apple logo are trademarks of Apple Inc., registered in the
 U.S. and other countries. App Store is a service mark of Apple Inc.,

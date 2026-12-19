@@ -7,6 +7,7 @@ caller decides.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,15 @@ from storage.automation import run_status
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+logger = logging.getLogger("otodock.scheduler")
+
 RUN_POLL_S = 2.0
+
+# Why the platform cancelled a run it waited on, as the run's row and a
+# page read it; what the wait was for stays in the log line.
+RAN_OUT_OF_TIME = "It ran out of time, and the platform ended it."
+STOPPED_OR_NEW_MESSAGE = "Its person stopped or sent a new message, and the platform ended it."
+NOT_NEEDED = "Its answer was no longer needed, and the platform ended it."
 
 # The wait's own two outcomes beside the run's terminal statuses: the
 # wall clock lapsed, or the caller cancelled. Neither is a run status (the
@@ -54,7 +63,7 @@ async def wait_run(run_id: str, *, timeout: float, cancelled: Callable[[], bool]
     """The run's terminal status, with the row re-read in case it ended
     before the future existed; ``cancelled()`` polled every two seconds —
     the run is cancelled and ``WAIT_CANCELLED`` returned when it says so.
-    ``what`` names the run in the cancel's reason ("the check's judge")."""
+    ``what`` names the run in the cancel's log line ("the check's judge")."""
     from services.scheduler import scheduler
     from storage import database as task_store
     install_hook()
@@ -69,18 +78,22 @@ async def wait_run(run_id: str, *, timeout: float, cancelled: Callable[[], bool]
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                scheduler.platform_cancel_run(run_id, f"{what} timed out")
+                logger.info("Run %s: %s timed out", run_id, what)
+                scheduler.platform_cancel_run(run_id, RAN_OUT_OF_TIME)
                 return WAIT_TIMED_OUT
             try:
                 return await asyncio.wait_for(asyncio.shield(fut), timeout=min(RUN_POLL_S, left))
             except asyncio.TimeoutError:
                 if cancelled():
-                    scheduler.platform_cancel_run(run_id, "the person sent a new message")
+                    logger.info("Run %s: %s was cancelled: the person stopped or sent a new message",
+                                run_id, what)
+                    scheduler.platform_cancel_run(run_id, STOPPED_OR_NEW_MESSAGE)
                     return WAIT_CANCELLED
     except asyncio.CancelledError:
         # The waiter was cut (a judge's budget, a turn): the run stops with
         # it instead of spending on for an answer nobody reads.
-        scheduler.platform_cancel_run(run_id, f"{what} was stopped")
+        logger.info("Run %s: %s was stopped", run_id, what)
+        scheduler.platform_cancel_run(run_id, NOT_NEEDED)
         raise
     finally:
         _run_futures.pop(run_id, None)

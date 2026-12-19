@@ -176,6 +176,24 @@ def test_required_and_one_of():
     assert _resolve({"op": "write_cells", "data": [[1]]})[1]["data"] == [[1]]
 
 
+def test_an_exclusive_group_refuses_two_of_its_keys_before_the_handler():
+    ran = []
+    spec = OpSpec("link", lambda job, ctx, op: ran.append(op), (
+        KeySpec("url", ("str",), help="out of the document"), KeySpec("mark", ("str",), help="a place in it"),
+        KeySpec("a"), KeySpec("b"), KeySpec("c")),
+        "G", exclusive=(("url", "mark"), ("a", "b", "c")))
+    catalog = Catalog("t", [spec])
+    with pytest.raises(OpError) as caught:
+        catalog.resolve({"op": "link", "url": "u", "mark": "m"})
+    assert caught.value.code is Code.ONE_OF and caught.value.message == "give url or mark, not both"
+    assert caught.value.hint == "url: out of the document. mark: a place in it."
+    with pytest.raises(OpError, match="give a, b or c, not several"):
+        catalog.resolve({"op": "link", "a": "1", "b": "2", "c": "3"})
+    assert catalog.resolve({"op": "link", "url": "u", "a": "1", "mark": None})[1] == {"op": "link", "url": "u", "a": "1"}
+    assert "at most one of url | mark; a | b | c" in catalog.keys_line(spec)
+    assert ran == []
+
+
 def test_the_callers_dict_is_never_mutated():
     raw = {"op": "add_table", "headers": ["a"], "header": {"size": "12"}, "colour": "red"}
     before = {"op": "add_table", "headers": ["a"], "header": {"size": "12"}, "colour": "red"}
@@ -283,6 +301,7 @@ def test_the_worker_refuses_a_path_the_parent_did_not_resolve():
     ([OpSpec("a", _h, (KeySpec("x"), KeySpec("x")), "G")], "twice"),
     ([OpSpec("a", _h, (KeySpec("x"), KeySpec("y", aliases=("x",))), "G")], "collides"),
     ([OpSpec("a", _h, (KeySpec("x"),), "G", one_of=(("x", "z"),))], "undeclared"),
+    ([OpSpec("a", _h, (KeySpec("x"),), "G", exclusive=(("x", "z"),))], "exclusive names undeclared"),
     ([OpSpec("a", _h, (KeySpec("x", required=True),), "G", examples=({"op": "a"},))], "does not resolve"),
 ])
 def test_a_faulty_catalogue_is_refused(ops, message):

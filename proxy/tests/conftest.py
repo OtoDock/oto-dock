@@ -222,9 +222,9 @@ import config as _config
 _config.AGENTS_DIR = _test_agents_root
 # The sessions dir (index.json, prompt files, per-user MCP configs) lives
 # BESIDE the agents root, never inside it: the suite must never rewrite the
-# live install's sessions/index.json (the T1 dev install runs from this
-# checkout), and the per-test wipe of the agents root must not take the
-# sessions dir with it. The name keeps the agents-root prefix, so the
+# live install's sessions/index.json (a bare-metal install may run from
+# this checkout), and the per-test wipe of the agents root must not take
+# the sessions dir with it. The name keeps the agents-root prefix, so the
 # age-gated startup sweep above reaps it too.
 _config.SESSIONS_DIR = Path(tempfile.gettempdir()) / f"{_agents_dir_name}-sessions"
 _config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -246,6 +246,59 @@ import auth.path_policy as _path_policy
 
 assert _path_policy._AGENTS_DIR == _test_agents_root.resolve()
 
+
+@pytest.fixture(scope="session", autouse=True)
+def check_reader_in_thread():
+    """The command check's reader for the suite. Production hands each call
+    to a worker process (``core/check_pool.py``) and never reads on the event
+    loop. The suite reads in the test's own thread, through the same frame
+    (``tests/_check_reader.py``): this fixture is the only way to that
+    reader. A row that needs real workers installs its own."""
+    from core import check_pool
+    from tests._check_reader import read_in_thread
+    previous = check_pool.install_reader(read_in_thread)
+    yield
+    check_pool.install_reader(previous)
+
+
+@pytest.fixture(scope="module")
+def real_check_pool(tmp_path_factory):
+    """The command check behind real reader processes, started once a
+    module: ``core.check_pool.read`` is answered by the server's own pool
+    while a row of the module uses the fixture. The readers judge paths in
+    the suite's folders. A row asks ``check_pool.read`` as production does,
+    or the fixture's own ``read``; ``limit(seconds)`` sets the readings'
+    limit for a block, ``pids()`` names the ready readers."""
+    from core import check_pool
+    from tests._check_reader import RealPool
+    pool = RealPool(tmp_path_factory.mktemp("check-pool"))
+    previous = check_pool.install_reader(pool.read)
+    yield pool
+    check_pool.install_reader(previous)
+    pool.close()
+
+
+class _MonkeyPatch(pytest.MonkeyPatch):
+    """pytest's monkeypatch, which knows that the agents tree has two names:
+    ``config.AGENTS_DIR`` and the path policy's ``_AGENTS_DIR``, read once at
+    import. A test that points the first at its own folder points the second
+    there too, so its paths are judged by the role matrix as in production, never
+    by the sandbox's /tmp rule. The undo puts both back, and ``context()`` gives
+    this class."""
+
+    def setattr(self, *args, **kwargs):
+        before = _config.AGENTS_DIR
+        super().setattr(*args, **kwargs)
+        if _config.AGENTS_DIR is not before:
+            super().setattr(_path_policy, "_AGENTS_DIR", Path(_config.AGENTS_DIR).resolve())
+
+
+@pytest.fixture
+def monkeypatch():
+    patched = _MonkeyPatch()
+    yield patched
+    patched.undo()
+
 # The stores' post-commit steps (an agent's repo and quota, a person's
 # folders and memory scope), installed as the app's start installs them.
 from services.agents import agent_provisioning
@@ -258,6 +311,11 @@ def pytest_addoption(parser):
         "--shard", default="", metavar="I/N",
         help="run part I of N of the suite: the test files whose path hashes to it "
              "(whole files, every file in exactly one part)",
+    )
+    parser.addoption(
+        "--slow-loop-ms", type=float, default=0.0, metavar="MS",
+        help="delay every asyncio loop iteration by MS milliseconds, as a starved worker "
+             "runs: a new async test's race with its loop shows here first",
     )
 
 
@@ -276,6 +334,8 @@ def _shard_of(path: str, parts: int) -> int:
 
 
 def pytest_configure(config):
+    from tests._timing import slow_loop
+    slow_loop(config.getoption("--slow-loop-ms"))
     shard = config.getoption("--shard")
     if shard:
         _parse_shard(shard)
@@ -287,6 +347,8 @@ def pytest_report_header(config):
     lines = []
     if config.getoption("--shard"):
         lines.append(f"shard: {config.getoption('--shard')} of the test files, by path")
+    if config.getoption("--slow-loop-ms"):
+        lines.append(f"slow loop: every asyncio loop iteration waits {config.getoption('--slow-loop-ms')} ms")
     if os.environ.get("OTODOCK_TEST_SHUFFLE"):
         lines.append(f"order: shuffled, OTODOCK_TEST_SHUFFLE={os.environ['OTODOCK_TEST_SHUFFLE']}")
     return lines
@@ -598,6 +660,19 @@ def _no_remembered_resume_targets():
     remote_resume._resume_targets.clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_boot_read_earlier():
+    """A boot's marks and the runs of a boot that did not catch up are read
+    once per process (``platform_marks``): what a test read or noted is
+    forgotten after it, so no report of a later test's run of the same id
+    is sent as one of that boot's."""
+    yield
+    marks = sys.modules.get("services.infra.platform_marks")
+    if marks is not None:
+        marks._boot = marks.Boot()
+        marks._not_taken_up = frozenset()
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _no_exit_failsafe():
     """A test whose app shutdown ran (a lifespan client) arms the proxy's
@@ -610,6 +685,30 @@ def _no_exit_failsafe():
 
 
 @pytest.fixture(autouse=True)
+def _tool_networks_answered():
+    """Which container is the platform's own is read from Docker once per
+    process (``tool_network``): every test starts from the answer a box with
+    no Docker stack gives, the tools' one shared network, so none asks
+    Docker. A test of the tools' own networks gives its own answer."""
+    from services.containers import tool_network
+    tool_network.reset_for_tests()
+    yield
+    tool_network.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _tools_left_out_forgotten():
+    """The tools a scan left out live in the process's memory
+    (``tool_envs``): a catalog of one test that holds a manifest the scan
+    cannot read is forgotten after it, never named or refused in the next."""
+    import sys
+    yield
+    tool_envs = sys.modules.get("services.mcp.tool_envs")
+    if tool_envs is not None:
+        tool_envs.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _no_egress_proxy(monkeypatch):
     """The runner's own proxy variables never reach a test: a client that
     reads the environment would send a test's loopback calls through the
@@ -617,6 +716,52 @@ def _no_egress_proxy(monkeypatch):
     for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
+
+
+# The names no test may look up: GitHub's and OtoDock's own hosted services.
+_OUTSIDE_NAMES = ("github.com", "githubusercontent.com", "otodock.io")
+
+
+@pytest.fixture(autouse=True)
+def _no_github_or_hosted_relay(monkeypatch):
+    """No test reaches GitHub or OtoDock's hosted relay, whatever client it
+    takes: a lookup of either's name is refused and fails the test. A test
+    answers for them with a stand-in (``github_app._client``, the relay's
+    transport). Yields the names asked, for the test of this guard."""
+    import socket
+    asked: list[str] = []
+    real = socket.getaddrinfo
+
+    def lookup(host, *args, **kwargs):
+        name = (host.decode() if isinstance(host, bytes) else str(host or "")).lower().rstrip(".")
+        if any(name == n or name.endswith(f".{n}") for n in _OUTSIDE_NAMES):
+            asked.append(name)
+            raise socket.gaierror(socket.EAI_NONAME, f"a test may not reach {name}")
+        return real(host, *args, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    yield asked
+    assert not asked, f"a test asked for {sorted(set(asked))}"
+
+
+@pytest.fixture(autouse=True)
+def _catalogs_reach_no_network(monkeypatch):
+    """The community catalogs' one client (``community_catalog.http_client``:
+    every fetch of a registry, a manifest, a README, a picture or the agents'
+    archive) answers as an install with no network, so a cold cache meets
+    this stand-in and never GitHub. A test that serves a catalog sets its own
+    client. Yields the real one, for the test of the client itself."""
+    import httpx
+
+    from services.community import community_catalog
+    real = community_catalog.http_client
+
+    def no_network(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("the suite reaches no catalog", request=request)
+
+    def offline(**kwargs) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(no_network), **kwargs)
+    monkeypatch.setattr(community_catalog, "http_client", offline)
+    yield real
 
 
 @pytest.fixture(autouse=True)
@@ -642,19 +787,37 @@ def _compose_runs_allowed():
 
 
 @pytest.fixture(autouse=True)
+def _sign_ins_forgotten():
+    """The ended sign-ins and the floors live in the process's memory: what
+    one test ended is forgotten after it, never refused in the next."""
+    import sys
+
+    def _forget() -> None:
+        revocation = sys.modules.get("auth.session_revocation")
+        if revocation is not None:
+            revocation.reset_for_tests()
+        limiter = sys.modules.get("auth.rate_limiter")
+        if limiter is not None:
+            limiter.reset_shadow_for_tests()
+
+    _forget()
+    yield
+    _forget()
+
+
+@pytest.fixture(autouse=True)
 def _platform_running():
     """A test whose app shutdown ran marks the platform ending for the
     process (pumps then keep a cut turn's open-turn record, and new work is
-    held): each test starts with it running and no drain on."""
+    held): each test starts with it running, no drain on and no reading of
+    the disk, so no new work is refused for it."""
     import sys
 
     def _running() -> None:
-        pump_module = sys.modules.get("core.events.stream_pump")
-        if pump_module is not None:
-            pump_module._platform_ending = False
-        drain_module = sys.modules.get("core.drain")
-        if drain_module is not None:
-            drain_module.reset_for_tests()
+        for name in ("core.drain", "storage.files.disk_floor", "services.infra.disk_watch"):
+            module = sys.modules.get(name)
+            if module is not None:
+                module.reset_for_tests()
 
     _running()
     yield
@@ -674,6 +837,24 @@ def _catalog_loop_unbound():
     catalog = sys.modules.get("services.apps.catalog")
     if catalog is not None:
         catalog._loop = None
+
+
+@pytest.fixture(autouse=True)
+def _background_loops_clean():
+    """A task an earlier test left on a loop now closed never reads as live,
+    and no test's loop stays bound as the platform's (a lifespan client
+    binds its own, closed when the client exits)."""
+    import sys
+
+    def _clean() -> None:
+        background = sys.modules.get("core.background")
+        if background is not None:
+            background.forget_closed_loops()
+            background.unbind_loop()
+
+    _clean()
+    yield
+    _clean()
 
 
 def _shared_engine_objects() -> list[tuple[str, object]]:
@@ -839,15 +1020,45 @@ def _no_mcp_installs_at_boot(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_readers_at_boot(monkeypatch):
+    """A test whose app startup ran (a lifespan client) would start the
+    command check's reader processes: their folders are not the suite's, so
+    none is taken in, the start waits its thirty seconds, and the stop
+    leaves the door with no reader for every later test of the process.
+    Each test starts with a boot that leaves the suite's reader standing
+    (``check_reader_in_thread``). The rows of the pool's own start and stop
+    override this fixture and bring their own readers."""
+    from core import check_pool
+
+    async def _the_suites_reader_stands(**_settings) -> bool:
+        return True
+
+    async def _nothing_to_stop() -> None:
+        return None
+
+    monkeypatch.setattr(check_pool, "start", _the_suites_reader_stands)
+    monkeypatch.setattr(check_pool, "stop", _nothing_to_stop)
+
+
+@pytest.fixture(autouse=True)
 def _no_renderer_of_the_box(monkeypatch):
-    """A folder app's deploy has file-tools render its page when one answers,
-    found through the manifests (the checkout's own, once a test scanned
-    them) and remembered for a while. On a box that runs an install, that is
-    the install's sidecar: a deploy test would call it, and fail on what it
-    said. Each test starts with no renderer known and none to find; a test
-    of the rendered check brings its own."""
+    """A folder app's deploy has the render browser draw its page, its
+    container found by Docker's labels and started for the job. On a box
+    that runs an install, that is the install's own container: a deploy test
+    would start it and fail on what it said. Each test starts with no
+    renderer known and none to find or start; a test of the rendered check
+    brings its own."""
     from services.apps import app_render
-    monkeypatch.setattr(app_render, "renderer_base_url", lambda: "")
+    from services.containers import door, platform_service
+
+    async def no_answer(svc) -> bool:
+        return False
+
+    monkeypatch.setattr(door, "service_answers", no_answer)
+    monkeypatch.setattr(platform_service, "container_of", lambda svc: ("", "no render browser in the tests"))
+    # A start's bring-up builds the image and makes the container on a bare
+    # metal box: never from a test.
+    monkeypatch.setattr(platform_service, "prepare_on_bare_metal", lambda: None)
     app_render._probe.update({"at": 0.0, "ok": False, "reason": "", "base": ""})
     yield
 
@@ -860,11 +1071,15 @@ def _no_machine_signed_in_earlier():
     if cache is not None:
         cache._merged_agents.clear()
         cache._merge_left.clear()
+        cache._unlanded.clear()
+    bin_store = sys.modules.get("storage.files.recover_bin_store")
+    if bin_store is not None:
+        bin_store._promised.clear()
     yield
 
 
 @pytest.fixture(autouse=True)
-def temp_db():
+def temp_db(request):
     """Provide a clean database for each test.
 
     - The schema: applied when this process has not applied it to this
@@ -896,6 +1111,8 @@ def temp_db():
         from storage.agents import agent_store as _agent_store
         with _agent_store._cache_lock:
             _agent_store._invalidate_cache()
+        with _agent_store._paused_lock:
+            _agent_store.store_paused(())
     except Exception:  # noqa: BLE001  # the fixture's resets: one module's must not skip the others
         pass
 
@@ -983,14 +1200,19 @@ def temp_db():
 
     # The session liveness tables are per process: a test's marks, floors
     # and headless entries must not make the next test's made-up session id
-    # live. The ids ``live_session_token`` minted for stay live (a token
-    # built at module import is used by every test of its file).
+    # live. The ids ``live_session_token`` minted for stay live in the file
+    # that minted them (a token built at module import is used by every test
+    # of its file), and in no other: a mark owns its id, and another file's
+    # test may use the same one.
     try:
         from core.session import session_state as _liveness
         _liveness.reset_liveness_for_tests()
         # A prompt's wait a test's loop ended with is no live wait of the next.
         _liveness._prompt_watch.clear()
-        for _sid in _LIVE_TEST_SIDS:
+        # Nor is a card or a question a test left queued for its session id:
+        # the next test's session of that id would drain it into its chat.
+        _liveness._permission_emitters.clear()
+        for _sid in _LIVE_TEST_SIDS.get(getattr(request.module, "__name__", ""), ()):
             _liveness.mark_starting(_sid, _LIVE_TEST_TTL_S)
     except Exception:  # noqa: BLE001  # the fixture's resets: one module's must not skip the others
         pass
@@ -1000,21 +1222,27 @@ def temp_db():
     # No teardown needed — next test truncates
 
 
-# The session ids ``live_session_token`` marked live, re-marked by ``temp_db``
-# before every test.
-_LIVE_TEST_SIDS: set[str] = set()
+# Test module -> the session ids ``live_session_token`` marked live for it,
+# re-marked by ``temp_db`` before every test of the module.
+_LIVE_TEST_SIDS: dict[str, set[str]] = {}
 _LIVE_TEST_TTL_S = 3600.0
 
 
 def live_session_token(session_id: str, agent_name: str, user_sub: str = "", **kw) -> str:
-    """A session token whose session counts as LIVE for the rest of the
-    process (marked starting; ``temp_db`` re-marks it before every test), so
-    a test that exercises a route through the session refusal gets past it
-    with a made-up session id. A test whose point is the refusal mints with
-    ``create_session_token`` directly."""
+    """A session token whose session counts as LIVE for the calling test and
+    the rest of its file (marked starting; ``temp_db`` re-marks it before every
+    test of the file), so a test that exercises a route through the session
+    refusal gets past it with a made-up session id. A test whose point is the
+    refusal mints with ``create_session_token`` directly. The id is filed
+    under the module of the function that calls this (a helper imported from
+    another file files it there). The mark counts as a start in flight
+    (``session_closing.free``), so in that file a close of the id leaves its
+    seat, slot and context unless the test clears the mark
+    (``session_state.clear_starting``)."""
     from auth.session_token import create_session_token
     from core.session import session_state
-    _LIVE_TEST_SIDS.add(session_id)
+    minted_in = sys._getframe(1).f_globals.get("__name__", "")
+    _LIVE_TEST_SIDS.setdefault(minted_in, set()).add(session_id)
     session_state.mark_starting(session_id, _LIVE_TEST_TTL_S)
     return create_session_token(session_id, agent_name, user_sub, **kw)
 
@@ -1105,3 +1333,23 @@ def _seed_users(conn=None):
     with get_conn() as own:
         own.cursor().executemany(insert, users)
         own.commit()
+
+
+@pytest.fixture
+def email_pairs(temp_db):
+    """Two accounts may share an email in this test, as on a database an
+    older release made them: the one-account-per-email index is dropped,
+    and made again at the end once every account has an email of its own."""
+    from storage.identity import schema as identity_schema
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("DROP INDEX IF EXISTS uq_users_email")
+        conn.commit()
+    yield
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET email = sub || '@pair.invalid' WHERE LOWER(email) IN ("
+            "  SELECT LOWER(email) FROM users WHERE email <> ''"
+            "  GROUP BY LOWER(email) HAVING COUNT(*) > 1)")
+        identity_schema._email_index(conn)
+        conn.commit()

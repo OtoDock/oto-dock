@@ -1,12 +1,13 @@
 import { useParams } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
-import { allowedOnSharedOnly, canManageAgent, isAdmin, roleBadge } from '../../lib/permissions'
+import { allowedOnSharedOnly, canManageAgent, isAdmin } from '../../lib/permissions'
 import { useAgentInfo, useAgentUsers } from '../../api/agents'
 import { useRuns } from '../../api/runs'
 import { MODE_LABEL, MODE_SUMMARY, isSharedOnly, modeOfAgent } from '../../lib/visibility'
 import GroupedRunsTable from '../../components/GroupedRunsTable'
 import AgentNotebookCard from '../../components/notebook/AgentNotebookCard'
 import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
+import { Badge, RoleChip } from '../../components/ui/SettingsControls'
 
 export default function AgentOverview() {
   const { name } = useParams<{ name: string }>()
@@ -103,14 +104,12 @@ function AgentUsersCard({ name, sharedOnly }: { name: string; sharedOnly: boolea
               {/* An older install may hold a lower row on a Shared-only
                   agent: it opens no chat there, and an admin raises or removes it. */}
               {sharedOnly && !allowedOnSharedOnly(u.role) && !isAdmin(u.platform_role) && (
-                <span className="text-3xs text-status-warning-fg shrink-0"
-                      title="Shared only takes the editor role or above: this assignment opens no chat. An admin raises it or removes it in Admin, Users.">
+                <Badge variant="warning" className="shrink-0"
+                  info="Shared only takes the editor role or above: this assignment opens no chat. An admin raises it or removes it in Admin, Users.">
                   No chat access
-                </span>
+                </Badge>
               )}
-              <span className={`${BADGE_BASE} ${roleBadge(u.role)}`}>
-                {u.role}
-              </span>
+              <RoleChip>{u.role}</RoleChip>
             </li>
           ))}
         </ul>

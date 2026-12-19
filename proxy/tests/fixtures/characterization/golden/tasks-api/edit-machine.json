@@ -1,0 +1,165 @@
+{
+ "admin-machine-for-a-manager": {
+  "answer": {
+   "detail": "rack-1 is not a machine this work can run on. The choices are: OtoDock platform, manager-laptop, or default."
+  },
+  "body": {
+   "machine": "rack-1"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "agent-scope-task-personal-machine": {
+  "answer": {
+   "detail": "manager-laptop is not a machine this work can run on. The choices are: OtoDock platform, or default."
+  },
+  "body": {
+   "machine": "manager-laptop"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "chat-task-a-machine": {
+  "answer": {
+   "detail": "This task runs in its chat, which keeps its own machine."
+  },
+  "body": {
+   "machine": "manager-laptop"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "chat-task-default": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": "default"
+  },
+  "changed": {},
+  "status": 200
+ },
+ "default-word": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": "default"
+  },
+  "changed": {
+   "target_machine": [
+    "m-mgr",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "empty": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": ""
+  },
+  "changed": {
+   "target_machine": [
+    "m-mgr",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "local": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": "local"
+  },
+  "changed": {
+   "target_machine": [
+    "m-mgr",
+    "local"
+   ]
+  },
+  "status": 200
+ },
+ "null": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": null
+  },
+  "changed": {
+   "target_machine": [
+    "m-mgr",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "omitted-keeps-it": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "name": "Same machine"
+  },
+  "changed": {
+   "name": [
+    "Task t-edit-00",
+    "Same machine"
+   ]
+  },
+  "status": 200
+ },
+ "own-machine-by-id": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": "m-mgr"
+  },
+  "changed": {
+   "target_machine": [
+    "",
+    "m-mgr"
+   ]
+  },
+  "status": 200
+ },
+ "own-machine-by-name": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "machine": "manager-laptop"
+  },
+  "changed": {
+   "target_machine": [
+    "",
+    "m-mgr"
+   ]
+  },
+  "status": 200
+ },
+ "someone-elses": {
+  "answer": {
+   "detail": "editor-laptop is not a machine this work can run on. The choices are: OtoDock platform, manager-laptop, or default."
+  },
+  "body": {
+   "machine": "editor-laptop"
+  },
+  "changed": {},
+  "status": 400
+ }
+}

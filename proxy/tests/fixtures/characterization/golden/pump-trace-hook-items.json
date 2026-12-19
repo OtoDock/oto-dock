@@ -284,6 +284,7 @@
      "body": "Allow Bash?",
      "chat_id": "chat-pc-hooks",
      "mid_turn": true,
+     "still_due": true,
      "title": "a1 needs your input"
     }
    ],
@@ -295,6 +296,7 @@
      "body": "Delete the keypair file?",
      "chat_id": "chat-pc-hooks",
      "mid_turn": true,
+     "still_due": true,
      "title": "a1 needs your input"
     }
    ]
@@ -673,6 +675,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "total 5064\ndrwxrwxr-x 9 person person    4096 Oct 16 22:09 .\ndrwxrwxr-x 8 person person    4096 Jul 26 04:07 ..\n-rw-r--r-- 1 person person      28 Oct 16 22:09 c9p1-note.txt\n",
       "summary": "3 lines",
       "tool_name": "Read",

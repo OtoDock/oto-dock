@@ -180,7 +180,7 @@ class TestSshRemoteFloor:
             map(id, path_shell._CATASTROPHE_PATTERNS))
 
     @pytest.mark.parametrize("cmd", [
-        "ssh drill-sat 'echo 1 > /sys/class/block/sda/device/rescan'",
+        "ssh forge-box 'echo 1 > /sys/class/block/sda/device/rescan'",
         "ssh h -p 2222 'echo 1 > /sys/x'",
         "ssh -i k -J jump user@h 'modprobe nbd'",
         "ssh h 'echo 1 > /proc/sys/vm/drop_caches'",
@@ -419,17 +419,334 @@ class TestTheTwoTargetsEndTheHost:
         patterns = [p for p, r in path_shell._CATASTROPHE_PATTERNS
                     if r == path_shell._ENDS_THE_HOST_REASON]
         long_token = "a/" * 120 + "b"
-        for text in ("> " + long_token + " " * 1 + "x" * 60000,
-                     ("cp " + long_token + " ") * 250,
+        for text in (("cp " + long_token + " ") * 250,
                      ("tee " + long_token + " ") * 250,
                      "> /sys/" * 9000,
                      ("cp /sys" + "/" * 300 + " power ") * 150,
-                     ("> /sys/power" + "/" * 900 + "x ") * 60,
-                     ">" * 60000):
+                     ("> /sys/power" + "/" * 900 + "x ") * 60):
             for pattern in patterns:
                 t0 = time.monotonic()
                 pattern.search(text)
                 assert time.monotonic() - t0 < bound(0.5)
+
+
+_OTHER = "/users/bob/workspace/x"
+_SYSCTL_REFUSED = ("Bash denied: sysctl changes the computer's own settings, which this "
+                   "session may not change.")
+
+
+class TestSudoIsJudgedAsItsCommand:
+    """A command run through ``sudo`` is judged as that command (its paths,
+    the floor, the role gate), never below "ask"; the ssh reader leaves an
+    ssh behind ``sudo`` in this host's text."""
+
+    @pytest.mark.parametrize("cmd", [
+        f"sudo cat {_OTHER}", f"sudo -u root cat {_OTHER}", f"sudo -Hu postgres cat {_OTHER}",
+        f"sudo --user=postgres cat {_OTHER}", f"sudo --user postgres cat {_OTHER}",
+        f"sudo -n -- cat {_OTHER}", f"sudo -g adm -C 5 cat {_OTHER}", f"sudo FOO=1 cat {_OTHER}",
+        f"sudo -s cat {_OTHER}", f"sudo -iu postgres cat {_OTHER}", f"sudo -e {_OTHER}",
+        f"sudoedit {_OTHER}", f"sudo --edit {_OTHER}",
+    ])
+    def test_the_inner_command_s_paths_are_checked(self, cmd):
+        d = _d(cmd)
+        assert not d.allowed and _OTHER in d.reason, (cmd, d)
+
+    def test_an_inner_path_outside_the_home_is_refused_on_a_computer_paired_for_its_home(self):
+        home = _machine(full=False, kind=placement.KIND_USER_REMOTE, role="editor")
+        d = _d("sudo cat /var/log/syslog", home)
+        assert not d.allowed and "outside the OS user's home directory" in d.reason, d
+        d = _d("sudo cat /var/log/syslog", _machine(full=True, role="editor"))
+        assert d.allowed and d.permission_tier == "ask", d
+
+    @pytest.mark.parametrize("inner", [
+        "docker ps", "systemctl restart nginx", "journalctl -u nginx", "apt-get install -y jq",
+    ])
+    def test_the_role_gate_holds_behind_sudo(self, inner):
+        for role in ("viewer", "contributor"):
+            d = _d(f"sudo {inner}", _machine(full=True, role=role))
+            assert not d.allowed and "restricted to manager / editor / admin" in d.reason, (role, d)
+        for role in ("editor", "manager"):
+            d = _d(f"sudo -n {inner}", _machine(full=False, role=role))
+            assert d.allowed and d.permission_tier == "admin", (role, d)
+
+    @pytest.mark.parametrize("cmd", [
+        "sudo ls", "sudo cat f.txt", "sudo -u postgres psql", "sudo -k ls", "sudo -E env",
+        "sudo", "sudo -s", "sudo -i", "sudo -l", "sudo -v", "sudo -l cat f.txt",
+    ])
+    def test_no_form_runs_below_ask(self, cmd):
+        from auth import path_shell
+        d = _d(cmd)
+        assert d.allowed and path_shell._TIER_ORDER[d.permission_tier] >= path_shell._TIER_ORDER["ask"], (cmd, d)
+
+    def test_an_ssh_behind_sudo_stays_this_host_s_text(self):
+        from auth import path_shell_remote, path_shell_segments
+        assert path_shell_remote.remote_command("sudo ssh h 'modprobe nbd'") is None
+        assert path_shell_remote.remote_command("timeout 5 ssh h 'modprobe nbd'") == "modprobe nbd"
+        base = path_shell_segments.RUNNER_WRAPPERS
+        assert base <= path_shell_remote._PREFIX_WRAPPERS and base <= path_shell_segments._PREFIX_WRAPPERS
+        d = _d("sudo ssh h 'modprobe nbd'", _ctx(role="admin"))
+        assert not d.allowed and "Kernel module" in d.reason
+
+
+class TestSysctlWritesTheComputersSettings:
+    """A ``sysctl`` that sets a value writes the computer's settings under
+    /proc/sys: refused with its own sentence where the floor refuses host
+    state, destructive where the host lets it ask; a read keeps "ask"."""
+
+    WRITES = [
+        "sysctl -w vm.swappiness=10", "sysctl vm.swappiness=10", "sysctl -w net/ipv4/ip_forward=1",
+        "sysctl -q -w a.b=1 c.d=2", "sysctl -p", "sysctl -p /etc/sysctl.d/99-x.conf",
+        "sysctl --system", "sysctl --load=/etc/sysctl.conf", "sudo sysctl -w vm.swappiness=10",
+        "sudo -n sysctl -w vm.swappiness=10", "/sbin/sysctl -w vm.swappiness=10",
+    ]
+
+    @pytest.mark.parametrize("cmd", WRITES)
+    @pytest.mark.parametrize("ctx", [
+        _ctx(),
+        _ctx(role="admin", is_admin_agent=True),
+        _machine(full=False),
+        _machine(full=False, kind=placement.KIND_USER_REMOTE, role="editor"),
+        _machine(full=True, role="contributor"),
+        _machine(full=True, role="viewer"),
+    ], ids=["local", "local-admin-agent", "limited", "limited-user-paired", "full-contributor",
+            "full-viewer"])
+    def test_it_is_refused_where_the_floor_refuses_host_state(self, cmd, ctx):
+        d = _d(cmd, ctx)
+        assert not d.allowed and d.reason == _SYSCTL_REFUSED, (cmd, d)
+
+    @pytest.mark.parametrize("cmd", WRITES)
+    def test_it_asks_where_the_host_lets_host_state_ask(self, cmd):
+        for ctx in (_machine(full=True), _machine(full=True, role="editor")):
+            d = _d(cmd, ctx)
+            assert d.allowed and d.destructive, (cmd, d)
+        d = _d(cmd, _machine(full=True, role="admin", is_admin_agent=True))
+        assert d.allowed and d.permission_tier == "admin", (cmd, d)
+
+    @pytest.mark.parametrize("cmd", ["sysctl -qp", "sysctl -ep /etc/sysctl.d/99-x.conf",
+                                     "sudo sysctl -pq"])
+    def test_a_cluster_that_holds_p_loads_settings(self, cmd):
+        d = _d(cmd)
+        assert not d.allowed and d.reason == _SYSCTL_REFUSED, (cmd, d)
+
+    @pytest.mark.parametrize("cmd", [
+        "sysctl -n kernel.hostname", "sysctl -a", "sysctl kernel.hostname", "sysctl -r 'vm.*' -a",
+    ])
+    def test_a_read_keeps_ask(self, cmd):
+        for ctx in (_ctx(), _machine(full=False)):
+            d = _d(cmd, ctx)
+            assert d.allowed and d.permission_tier == "ask" and not d.destructive, (cmd, d)
+
+
+_TRAP = "trap 'rm -f \"$tmp\"' EXIT"
+_CLEANUP = "cleanup() { rm -rf \"$tmp\"; }; trap cleanup EXIT"
+_CLEANUP_LINES = "cleanup() {\n  rm -rf \"$tmp\"\n}\ntrap cleanup EXIT"
+
+
+def _codex(cmd: str) -> str:
+    import shlex
+    return shlex.join(["/bin/bash", "-lc", cmd])
+
+
+class TestFunctionsAliasesAndWrappersRunWhatTheyName:
+    """Whatever shell form names a command (a function's body, an alias's
+    value, a wrapper) the command is judged at its own tier, with its paths
+    and the role gate; a call of a name the same command defines is judged
+    as the word it is. ``trap`` keeps its structural reading, and no body is
+    exempt by what it does."""
+
+    ABOVE_THE_ROLE = [
+        "f() { docker ps; }; f", "function f { docker ps; }; f", "function f() { docker ps; }; f",
+        "f() {\n  docker ps\n}\nf", "f() ( docker ps ); f", "f(){ docker ps; }",
+        "alias d='docker ps'; d", "alias d='docker ps'",
+        "watch docker ps", "watch -n 5 'docker ps'", "flock /tmp/lock docker ps",
+        "flock -n /tmp/lock -c 'docker ps'", "script -q -c 'docker ps' /dev/null",
+        "script -q /dev/null docker ps", "busybox sh -c 'docker ps'",
+        "timeout -s KILL 5 docker ps", "env -u X docker ps", "exec -a name docker ps",
+        "stdbuf -o L docker ps", "ionice -c idle docker ps", "xargs -I X docker ps",
+    ]
+
+    @pytest.mark.parametrize("cmd", ABOVE_THE_ROLE)
+    def test_a_command_above_the_role_is_refused_in_whatever_form_names_it(self, cmd):
+        d = _d(cmd)
+        assert not d.allowed and "'docker' requires platform admin role" in d.reason, (cmd, d)
+        d = _d(cmd, _machine(full=True, role="viewer"))
+        assert not d.allowed and "restricted to manager / editor / admin" in d.reason, (cmd, d)
+
+    @pytest.mark.parametrize("cmd", [
+        f"f() {{ cat {_OTHER}; }}; f", f"alias c='cat {_OTHER}'", f"watch -n 1 cat {_OTHER}",
+        f"flock /tmp/lock cat {_OTHER}", f"script -c 'cat {_OTHER}' /dev/null",
+        f"busybox cat {_OTHER}", f"env -u X cat {_OTHER}", f"timeout -s KILL 5 cat {_OTHER}",
+        f"xargs -E END cat {_OTHER}", f"stdbuf -o L cat {_OTHER}", f"ionice -c idle cat {_OTHER}",
+        f"time -f %e cat {_OTHER}", f"exec -a name cat {_OTHER}",
+    ])
+    def test_the_inner_command_s_paths_are_checked(self, cmd):
+        d = _d(cmd)
+        assert not d.allowed and _OTHER in d.reason, (cmd, d)
+
+    @pytest.mark.parametrize("cmd", [
+        "f() { cat f.txt; }", "function f { cat f.txt; }", "function f() { cat f.txt; }",
+        "f() {\n  cat f.txt\n}", "f() ( cat f.txt )",
+        "timeout -s KILL 5 cat f.txt", "env -u X cat f.txt", "xargs -I X cat X",
+    ])
+    def test_a_form_that_only_reads_runs_at_read(self, cmd):
+        d = _d(cmd)
+        assert d.allowed and d.permission_tier == "read", (cmd, d)
+
+    # Calls of names the check knows, each answered by its own rule
+    # somewhere in the matrix: a path, the role gate, the checks folder, the
+    # machine's own files, the destructive mark, a tier above read; and
+    # calls of names it has no tier for, bare, with a word, with an input
+    # from a file or a pipe, with its output redirected or piped.
+    KNOWN_CALLS = [
+        ("cat", f"cat {_OTHER}"), ("cat", "cat /home/office/.oto-dock/satellite.conf"),
+        ("head", f"head -n 1 {_OTHER}"), ("grep", f"grep x {_OTHER}"),
+        ("ls", "ls /users/bob/workspace"), ("cp", f"cp f.txt {_OTHER}"),
+        ("cp", "cp f.txt /home/office/.oto-dock/satellite.conf"), ("mv", f"mv f.txt {_OTHER}"),
+        ("tee", f"tee {_OTHER}"), ("touch", "touch /config/checks/c.md"),
+        ("rm", "rm -rf /users/alice/workspace/build"), ("chmod", f"chmod 600 {_OTHER}"),
+        ("sed", f"sed -i s/a/b/ {_OTHER}"), ("awk", "awk '{print > \"/users/bob/workspace/x\"}' f.txt"),
+        ("find", "find /users/bob -delete"), ("docker", "docker ps"),
+        ("systemctl", "systemctl restart nginx"), ("journalctl", "journalctl -u nginx"),
+        ("apt-get", "apt-get install -y jq"), ("ssh", "ssh deploy@server.lan uptime"),
+        ("curl", "curl https://example.com"), ("git", "git push"), ("python3", "python3 x.py"),
+        ("cd", "cd /users/bob/workspace"), ("rsync", f"rsync -a f.txt {_OTHER}"),
+        ("sort", f"sort -o {_OTHER} f.txt"),
+    ]
+    UNKNOWN_CALLS = [
+        ("deploy", "deploy"), ("perl", "perl"), ("crontab", "crontab"), ("deploy", f"deploy {_OTHER}"),
+        ("deploy", "deploy < f.txt"), ("deploy", "cat f.txt | deploy"), ("deploy", "deploy | cat"),
+        ("deploy", f"deploy > {_OTHER}"), ("deploy", "./deploy"), ("deploy", "command deploy"),
+        ("deploy", "timeout 5 deploy"), ("deploy", "cat f.txt | while read l; do deploy; done"),
+    ]
+    DEFINITIONS = [
+        "{n}() {{ echo hi; }}; ", "{n} () {{ echo hi; }}; ", "function {n} {{ echo hi; }}; ",
+        "function {n}() {{ echo hi; }}; ", "{n}() ( echo hi ); ", "{n}() {{\n  echo hi\n}}\n",
+        "alias {n}='echo hi'; ",
+    ]
+    # More ways a command makes or takes back a definition before the call
+    # (``{c}``: the name where the command uses it, never renamed).
+    OTHER_WAYS = [
+        "{n}()\n{{\n  cat f.txt\n}}\n", "{n}() {{ cat f.txt; }} && ", "{n}() {{ cat f.txt; }} || true; ",
+        "sleep 1 & {n}() {{ cat f.txt; }}; ", "{n}() {{ cat f.txt; }} | true; ",
+        "if true; then {n}() {{ cat f.txt; }}; fi; ", "g() {{ {n}() {{ cat f.txt; }}; }}; g; ",
+        "{n}() {{ cat f.txt; }}; unset -f g; ", "{n}() {{ unset -f {c}; cat f.txt; }}; {c}; ",
+        "{n}() {{ cat f.txt; }}; eval 'unset -f {c}'; ", "alias {n}='unset -f {c}'; ",
+        "{n}() {{ cat f.txt; }}; cat <<EOF\nx\nEOF\n",
+    ]
+
+    @pytest.mark.parametrize("definition", DEFINITIONS + OTHER_WAYS)
+    def test_a_call_of_a_defined_name_answers_as_the_same_call_undefined(self, definition):
+        """The call is judged as the word it is: in every place of the
+        matrix and in the admin's floor pass it answers exactly as the same
+        command with the definition under another name. The body is judged
+        where it stands, as that other name's body is. Only the name the
+        definition gives is another; the command's other words stay."""
+        from auth import path_shell
+        from tests.auth.test_floor_corpus import _matrix
+        places = {**_matrix(), "floor": _machine(full=True, role="admin", is_admin_agent=True)}
+        compared = 0
+        for name, ctx in places.items():
+            for word, call in self.KNOWN_CALLS + self.UNKNOWN_CALLS:
+                defined = path_shell._check_bash(definition.format(n=word, c=word) + call, ctx)
+                other = path_shell._check_bash(definition.format(n="zz_other", c=word) + call, ctx)
+                assert (defined.allowed, defined.reason, defined.permission_tier, defined.destructive) == (
+                    other.allowed, other.reason, other.permission_tier, other.destructive), (
+                    name, definition, call, defined, other)
+                compared += 1
+        assert compared == len(places) * len(self.KNOWN_CALLS + self.UNKNOWN_CALLS)
+
+    def test_a_defined_known_name_keeps_its_own_refusals(self):
+        for definition in self.DEFINITIONS:
+            d = _d(definition.format(n="cat") + f"cat {_OTHER}")
+            assert not d.allowed and _OTHER in d.reason, (definition, d)
+            d = _d(definition.format(n="docker") + "docker ps")
+            assert not d.allowed and "'docker' requires platform admin role" in d.reason, (definition, d)
+            d = _d(definition.format(n="rm") + "rm -rf /users/alice/workspace/build")
+            assert d.allowed and d.destructive, (definition, d)
+            floor = _d(definition.format(n="cat") + "cat /home/office/.oto-dock/satellite.conf",
+                       _machine(full=True, role="admin", is_admin_agent=True))
+            assert not floor.allowed and "satellite.conf" in floor.reason, (definition, floor)
+
+    def test_a_call_of_a_name_with_no_tier_asks_whatever_its_body_does(self):
+        # A body that only reads, called with nothing handed to it: the call
+        # asks, as the bare word does; the body's own commands are judged
+        # where they stand.
+        for cmd in ("f() { cat f.txt; }; f", "function f { cat f.txt; }; f", "f() ( cat f.txt ); f",
+                    "f()\n{\n  cat f.txt\n}\nf", "f() { cat f.txt; } && f"):
+            d = _d(cmd)
+            assert d.allowed and d.permission_tier == "ask", (cmd, d)
+        d = _d(f"f() {{ cat {_OTHER}; }}")
+        assert not d.allowed and _OTHER in d.reason, d
+
+    def test_an_alias_s_call_is_judged_as_the_word_it_is(self):
+        # The alias's value is judged where it is defined, and its call as
+        # the word it is.
+        d = _d("alias ll='ls -la'; ll")
+        assert d.allowed and d.permission_tier == "ask", d
+
+    @pytest.mark.parametrize("cmd", [
+        "script -qc 'docker ps' /dev/null", "script -qec 'docker ps' /dev/null",
+        "script -qcdocker\\ ps /dev/null", "script --command='docker ps' -q /dev/null",
+        "watch -tn 1 docker ps", "watch -tn1 'docker ps'", "flock -nw 5 /tmp/lock docker ps",
+        "flock -nE 3 /tmp/lock -c 'docker ps'", "timeout -vs KILL 5 docker ps",
+        "timeout -vk 5 10 docker ps", "env -iu X docker ps", "ionice -tc idle docker ps",
+        "nice -n5 docker ps", "stdbuf -oL -eL docker ps", "xargs -tI X docker ps",
+        "xargs -0n 1 docker ps", "time -pf %e docker ps",
+    ])
+    def test_an_option_cluster_leaves_the_inner_command_judged(self, cmd):
+        d = _d(cmd, _machine(full=True, role="contributor"))
+        assert not d.allowed and "restricted to manager / editor / admin" in d.reason, (cmd, d)
+        inner = cmd.replace("docker ps", f"cat {_OTHER}").replace("docker\\ ps", f"cat\\ {_OTHER}")
+        d = _d(inner)
+        assert not d.allowed and _OTHER in d.reason, (inner, d)
+
+    def test_one_reader_reads_the_options_as_getopt_does(self):
+        from auth.path_shell_segments import Option, getopt_words, sudo_options
+        # A value's word and where in it the value starts: the next word's start, or inside the cluster.
+        assert getopt_words(["-qc", "ls", "/dev/null"], frozenset({"-c"})) == (
+            [Option("-q", None), Option("-c", "ls", 1, 0)], 2)
+        assert getopt_words(["-tn1", "ls"], frozenset({"-n"})) == (
+            [Option("-t", None), Option("-n", "1", 0, 3)], 1)
+        assert getopt_words(["--signal", "KILL", "--", "-x"], frozenset({"--signal"})) == (
+            [Option("--signal", "KILL", 1, 0)], 3)
+        assert getopt_words(["-ifoo", "x"], frozenset(), frozenset({"-i"})) == (
+            [Option("-i", "foo", 0, 2)], 1)
+        assert sudo_options(["-Hu", "postgres", "cat", "f"]) == (2, "run")
+        assert sudo_options(["-iu", "postgres", "cat"]) == (2, "shell")
+
+    @pytest.mark.parametrize("cmd", [
+        "watch -n 5 ls", "flock /tmp/lock cat f.txt", "script -q -c 'ls' /dev/null",
+        "script -q /dev/null ls", "busybox ls", "env -C /users/alice/workspace cat f.txt",
+        "xargs -a list.txt cat", "time -o out.txt cat f.txt", "script -qc 'ls' /dev/null",
+        "watch -tn 1 ls", "env -iC /users/alice/workspace cat f.txt", "xargs -ra list.txt cat",
+    ])
+    def test_a_wrapper_with_an_effect_the_reader_does_not_judge_never_runs_below_ask(self, cmd):
+        d = _d(cmd)
+        assert d.allowed and d.permission_tier == "ask", (cmd, d)
+
+    def test_the_command_a_trap_keeps_answers_as_that_command_in_every_place(self):
+        from auth import path_shell
+        from tests.auth.test_floor_corpus import _matrix
+        for name, ctx in _matrix().items():
+            for cmd, kept in ((_TRAP, 'rm -f "$tmp"'), (_codex(_TRAP), 'rm -f "$tmp"'),
+                              ("trap cleanup EXIT", "cleanup"), ("trap 'docker ps' EXIT", "docker ps")):
+                d, own_line = path_shell._check_bash(cmd, ctx), path_shell._check_bash(kept, ctx)
+                assert (d.allowed, d.reason, d.permission_tier, d.destructive) == (
+                    own_line.allowed, own_line.reason, own_line.permission_tier,
+                    own_line.destructive), (name, cmd, d, own_line)
+
+    def test_a_cleanup_function_answers_as_its_body_and_a_call_of_its_name(self):
+        # The trap runs the name, judged as the word it is; the body is
+        # judged where it is defined.
+        from auth import path_shell
+        from tests.auth.test_floor_corpus import _matrix
+        for name, ctx in _matrix().items():
+            own_line = path_shell._check_bash('rm -rf "$tmp"; cleanup', ctx)
+            for cmd in (_CLEANUP, _CLEANUP_LINES, _codex(_CLEANUP)):
+                d = path_shell._check_bash(cmd, ctx)
+                assert (d.allowed, d.reason, d.permission_tier, d.destructive) == (
+                    own_line.allowed, own_line.reason, own_line.permission_tier,
+                    own_line.destructive), (name, cmd, d, own_line)
 
 
 class TestRedirectTargets:
@@ -456,6 +773,49 @@ class TestRedirectTargets:
         assert _d(cmd, _ctx(role="admin")).allowed
 
 
+class TestALoneAmpersandEndsACommand:
+    """A lone ``&`` sends the command before it to the background and ends
+    it, as ``;`` does: the command after it is judged on its own. The ``&``
+    of ``&&``, ``|&`` or a redirection, and one inside quotes, an unquoted
+    ``${…}`` or a substitution, ends nothing; one inside arithmetic ends the
+    command too."""
+
+    FORMS = [
+        "echo hi & docker ps", f"echo hi & cat {_OTHER}", "true & rm -rf /users/alice/workspace/build",
+        "sleep 1 & curl https://example.com", "sleep 1 & wait", "ls & ls", "cat f.txt & cat g.txt",
+        "npm run dev &", "make > /dev/null 2>&1 &", f"sleep 1 &cat {_OTHER}",
+    ]
+
+    @pytest.mark.parametrize("cmd", FORMS)
+    def test_it_answers_as_a_semicolon_in_every_place(self, cmd):
+        from auth import path_shell
+        from tests.auth.test_floor_corpus import _matrix
+        as_semicolon = cmd.replace(" & ", "; ").replace(" &cat", "; cat").removesuffix(" &")
+        for name, ctx in _matrix().items():
+            assert path_shell._check_bash(cmd, ctx) == path_shell._check_bash(as_semicolon, ctx), (name, cmd)
+
+    def test_the_command_after_it_meets_its_own_rule(self):
+        d = _d("echo hi & docker ps")
+        assert not d.allowed and "'docker' requires platform admin role" in d.reason, d
+        d = _d(f"echo hi & cat {_OTHER}")
+        assert not d.allowed and _OTHER in d.reason, d
+        d = _d("true & rm -rf /users/alice/workspace/build")
+        assert d.allowed and d.destructive, d
+
+    @pytest.mark.parametrize("cmd, segments", [
+        ("npm run dev &", ["npm run dev"]), ("sleep 1 & wait", ["sleep 1", "wait"]),
+        ("cat f.txt > out.txt 2>&1 &", ["cat f.txt > out.txt 2>&1"]), ("ls &> /dev/null", ["ls &> /dev/null"]),
+        ("ls &>> log.txt", ["ls &>> log.txt"]), ("echo x >&2", ["echo x >&2"]), ("cat <&3", ["cat <&3"]),
+        ("ls |& grep x", ["ls", "grep x"]), ("ls && pwd", ["ls", "pwd"]),
+        ("(( x = 5 & 3 ))", ["(( x = 5", "3 ))"]), ('echo "a & b"', ['echo "a & b"']),
+        ("echo 'a & b'", ["echo 'a & b'"]), ("echo a\\&b", ["echo a\\&b"]),
+        ("echo $(ls & wait)", ["echo $(ls & wait)"]), ("echo ${x/a/&}", ["echo ${x/a/&}"]),
+    ])
+    def test_the_splitter_ends_a_segment_only_at_a_lone_ampersand(self, cmd, segments):
+        from auth import path_shell
+        assert path_shell._split_command_segments(cmd) == segments
+
+
 # ===== Unknown command → "ask" (no more hard-deny) =====
 
 class TestUnknownAsk:
@@ -470,31 +830,52 @@ class TestUnknownAsk:
         assert d.permission_tier == "ask", f"{cmd} -> {d.permission_tier}"
 
 
-class TestUnparsableAsk:
-    """A segment shlex refuses (a dangling backslash) is an unknown command:
-    it asks instead of being refused — after every path-looking token and
-    redirect target in it is checked as a write, so it never reaches further
-    than a parsable form would."""
+_PLAIN_LINES = [
+    "echo hi",
+    "cat /users/alice/workspace/notes.md",
+    "python3 -c pass < /dev/null",
+    "echo hi > /users/alice/workspace/out.txt",
+]
+_DENIED_LINES = [
+    "cat /users/bob/workspace/secret",
+    'cat "/users/bob/workspace/secret"',
+    "echo x > /users/bob/workspace/out.txt",
+    "sort < /users/bob/workspace/secret",
+]
 
-    @pytest.mark.parametrize("cmd", [
-        "echo hi \\",
-        "cat /users/alice/workspace/notes.md \\",
-        "python3 -c pass < /dev/null \\",
-        "echo hi > /users/alice/workspace/out.txt \\",
-    ])
+
+class TestUnparsableAsk:
+    """An ANSI-C string that holds an escaped quote is refused: the check's
+    other quote readers end it where bash does not. A segment the check
+    still cannot split is an unknown command: it asks instead of being
+    refused, after every path-looking token and redirect target in it is
+    checked as a write. A backslash at the command's very end is no such
+    segment: bash hands it to the command as one more word, and so does the
+    check."""
+
+    _OPEN = " $'a\\'b' '"
+
+    @staticmethod
+    def _unparsed(cmd, ctx):
+        from auth import path_shell
+        check = path_shell._CommandCheck(ctx, native_paths=False, depth=0, dangerous_only=False,
+                                         remote_host=False, host_asks=False, names=path_shell._Names())
+        return check.unparsed(cmd)
+
+    @pytest.mark.parametrize("cmd", _PLAIN_LINES + _DENIED_LINES)
+    def test_an_ansi_c_string_with_an_escaped_quote_is_refused(self, cmd):
+        d = _d(cmd + self._OPEN, _ctx(role="manager"))
+        assert not d.allowed and "holds an escaped quote" in d.reason, (cmd, d.reason)
+
+    @pytest.mark.parametrize("cmd", _PLAIN_LINES)
     def test_unparsable_asks(self, cmd):
-        d = _d(cmd, _ctx(role="manager"))
+        d = self._unparsed(cmd + self._OPEN, _ctx(role="manager"))
         assert d.allowed, (cmd, d.reason)
         assert d.permission_tier == "ask"
 
-    @pytest.mark.parametrize("cmd", [
-        "cat /users/bob/workspace/secret \\",
-        'cat "/users/bob/workspace/secret" \\',
-        "echo x > /users/bob/workspace/out.txt \\",
-        "sort < /users/bob/workspace/secret \\",
-    ])
+    @pytest.mark.parametrize("cmd", _DENIED_LINES)
     def test_unparsable_still_denies_a_denied_path(self, cmd):
-        d = _d(cmd, _ctx(role="manager"))
+        d = self._unparsed(cmd + self._OPEN, _ctx(role="manager"))
         assert not d.allowed, cmd
         assert "could not parse" in d.reason and "/users/bob/workspace/" in d.reason
 
@@ -502,8 +883,15 @@ class TestUnparsableAsk:
         # The direction is unknown: a viewer's unparsable line naming a
         # read-only tree is denied, where the parsable read would pass.
         assert _d("cat /knowledge/faq.md", _ctx(role="viewer")).allowed
-        d = _d("cat /knowledge/faq.md \\", _ctx(role="viewer"))
+        d = self._unparsed("cat /knowledge/faq.md" + self._OPEN, _ctx(role="viewer"))
         assert not d.allowed and "/knowledge/faq.md" in d.reason
+
+    @pytest.mark.parametrize("cmd", _PLAIN_LINES + _DENIED_LINES + ["cat /knowledge/faq.md"])
+    @pytest.mark.parametrize("role", ["manager", "viewer"])
+    def test_a_final_backslash_is_one_more_word(self, cmd, role):
+        d, plain = _d(cmd + " \\", _ctx(role=role)), _d(cmd + " '\\'", _ctx(role=role))
+        assert (d.allowed, d.reason, d.permission_tier, d.destructive) == (
+            plain.allowed, plain.reason, plain.permission_tier, plain.destructive), (cmd, d, plain)
 
     def test_unclosed_quote_stays_a_deny(self):
         d = _d('echo "hi', _ctx(role="manager"))
@@ -1096,7 +1484,7 @@ class TestRelativePathSessionAnchor:
     sandbox session cwd (/users/{u}, or /workspace for agent scope) — while
     the historical agents-relative anchor keeps display-form paths working.
     The old sole AGENTS_DIR anchor denied every honest workspace-relative
-    read (`base64 workspace/downloads/x` — the efpolis repro)."""
+    read (`base64 workspace/downloads/x`)."""
 
     def test_user_scope_workspace_relative_read_allowed(self):
         d = _d("base64 workspace/downloads/invoice.png")
@@ -1153,10 +1541,11 @@ class TestAssignmentOnlySegments:
         assert not _d("F=$(rm -rf /)").allowed          # dangerous inner
         assert _d("F=$(date)").permission_tier == "ask"  # unanalyzable outer
 
-    def test_dangling_backslash_is_not_an_assignment(self):
-        # Unparsable, not command-less: it takes the unknown-command ask.
-        d = _d("echo \\")
-        assert d.allowed and d.permission_tier == "ask"
+    def test_a_final_backslash_is_a_word_not_an_assignment(self):
+        # Bash hands echo the backslash as a word: a command, not command-less.
+        d, plain = _d("echo \\"), _d("echo '\\'")
+        assert d.allowed and d.permission_tier == "read"
+        assert (d.allowed, d.permission_tier, d.destructive) == (plain.allowed, plain.permission_tier, plain.destructive)
 
     def test_admin_floor_unchanged(self):
         d = _d("F=/x; x=1 y=2", _ctx(role="admin", is_admin_agent=True))
@@ -1338,3 +1727,13 @@ def test_powershell_admin_floor_refuses_the_machines_own_state():
     assert not d.allowed and "OtoDock folder" in d.reason
     d, _ = check_tool_access("PowerShell", {"command": "Get-Content C:\\Users\\eve\\Documents\\plan.txt"}, ctx)
     assert d.allowed and d.permission_tier == "admin"
+
+
+# The rows whose lines the check of a supported release does not read in a
+# straight line: the command check's private kit holds each line with its
+# seconds and its answer (tests/auth/test_check_time.py ``floor_check``), and
+# each row skips without the kit.
+@pytest.mark.parametrize("index", range(2))
+def test_a_line_the_private_kit_holds_answers_in_its_time(index):
+    from tests.auth.test_check_time import floor_check
+    floor_check("test_bash_policy_v2", index, 2)

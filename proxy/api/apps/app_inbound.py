@@ -1,4 +1,4 @@
-"""The inbound route (APPS.md "Inbound hooks"): ``POST /v1/apps/{id}/
+"""The inbound route: ``POST /v1/apps/{id}/
 inbound/{name}`` — no authentication of its own, the one unauthenticated
 write path into the platform besides the generic webhook, and a
 verified-then-enqueue path with no other side effect. In this order: the
@@ -11,7 +11,8 @@ all), the per-app bucket, the hook in the row's signed block, the manifest
 approved and the secret set (else one 404 for all three: nothing about the
 app's state leaks), the
 raw body under 48 KB (413), the failed-signature bucket of the hook (429;
-per client for a distinct client), the scheme over the raw bytes (401 on a bad
+per client for a distinct client; a bearer hook behind an address every
+client shares is not counted when its secret has 32 characters or more), the scheme over the raw bytes (401 on a bad
 signature — an operator debugging a pasted secret needs it), the wrapped
 payload sized (413), then ``enqueue`` for the named handler with basis
 ``inbound`` and the vendor's event id — a replay answers ``duplicate``,
@@ -27,12 +28,10 @@ from fastapi.responses import JSONResponse
 
 from auth import rate_limiter
 from auth.lan_check import client_address
-from services.apps import app_handlers, app_inbound, manifest as _mf
-from storage import (
-    database as task_store,
-    db_app_deliveries as deliveries,
-    db_app_secrets,
-)
+from services.apps import app_handlers, app_inbound
+from services.apps.app_json import live_declaration
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries, db_app_secrets
 from storage.pg import run_db
 
 logger = logging.getLogger("otodock.apps")
@@ -66,7 +65,7 @@ async def inbound(app_id: str, name: str, request: Request):
         raise _not_found()
     row = await run_db(task_store.get_app, app_id)
     if not row or row.get("hidden") or not task_store.app_kind_of(row).may_serve \
-            or await run_db(task_store.personal_row_dormant, row):
+            or await run_db(task_store.app_row_dormant, row):
         raise _not_found()
     addr = client_address(request)
     if not addr.shared:
@@ -76,7 +75,10 @@ async def inbound(app_id: str, name: str, request: Request):
     ok, retry_after = rate_limiter.hit("app_inbound_app", row["id"])
     if not ok:
         raise _too_many(retry_after)
-    spec = _mf.parse_inbound(row).get(name)
+    # The hooks the live release's own copy declares, never the row's: a
+    # waiting release's manifest may sit on it.
+    live = await asyncio.to_thread(live_declaration, row)
+    spec = live.inbound.get(name) if live is not None else None
     if not spec or not task_store.app_actions_approved(row):
         raise _not_found()
     secret = (await asyncio.to_thread(db_app_secrets.values, row["id"], [spec["secret"]])).get(spec["secret"])
@@ -87,14 +89,22 @@ async def inbound(app_id: str, name: str, request: Request):
     # sender on its own address locks only itself and one hook's stale
     # secret never locks another hook. No await from the check to the
     # record: a burst of wrong signatures cannot all pass the check first.
+    # A bearer hook behind an address every client shares is not paused when
+    # its secret is long (``app_secrets.BEARER_SECRET_MIN``): one sender's
+    # wrong tokens would pause it for every sender, and guessing such a
+    # secret is out of reach. A shorter one, set before that floor, keeps
+    # the count.
+    from services.apps.app_secrets import BEARER_SECRET_MIN
     fail_key = f"{row['id']}:{name}" if addr.shared else f"{row['id']}:{name}:ip:{addr.bucket_key}"
-    ok, retry_after = rate_limiter.check_rate_limit("app_inbound_fail", fail_key)
-    if not ok:
-        logger.info("App %s: inbound %s refused (too many failed signatures)", row.get("slug"), name)
-        raise _too_many(retry_after)
+    counted = spec.get("verify") != "bearer" or not addr.shared or len(secret) < BEARER_SECRET_MIN
+    if counted:
+        ok, retry_after = rate_limiter.check_rate_limit("app_inbound_fail", fail_key)
+        if not ok:
+            logger.info("App %s: inbound %s refused (too many failed signatures)", row.get("slug"), name)
+            raise _too_many(retry_after)
     verdict = app_inbound.verify(spec, raw, request.headers, secret)
     if not verdict.ok:
-        if verdict.reason == "signature_mismatch":
+        if counted and verdict.reason == "signature_mismatch":
             rate_limiter.record_attempt("app_inbound_fail", fail_key)
         logger.info("App %s: inbound %s refused (%s)", row.get("slug"), name, verdict.reason)
         raise HTTPException(status_code=401,

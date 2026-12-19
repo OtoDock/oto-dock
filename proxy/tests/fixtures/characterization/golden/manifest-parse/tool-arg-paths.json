@@ -3,7 +3,7 @@
   "parsed": []
  },
  "bad anchor": {
-  "refused": "char-mcp: invalid tool_arg_paths — tool_arg_paths['fetch']['a']: relative_anchor must start with '/', got 'rel'"
+  "refused": "char-mcp: invalid tool_arg_paths — tool_arg_paths['fetch']['a']: relative_anchor must start with '/', be workspace, or be workspace: and one folder name, got 'rel'"
  },
  "bad mode": {
   "refused": "char-mcp: invalid tool_arg_paths — tool_arg_paths['fetch']['a']: mode must be one of ['read', 'write'], got 'exec'"

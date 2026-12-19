@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from services.community.community_installer import _extract_mcp_subfolder
+from services.community.mcp_catalog_fetch import _extract_mcp_subfolder
 
 
 def _make_tarball(folders: dict[str, dict]) -> bytes:
@@ -84,7 +84,7 @@ def test_a_template_tarball_takes_regular_files_only():
     # KeyError; the template's files come out.
     import shutil
 
-    from services.community.community_agents_catalog import _extract_template_subfolder
+    from services.community.community_agents_catalog import _extract_folders
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         def add(name, data=b"", **kw):
@@ -98,12 +98,22 @@ def test_a_template_tarball_takes_regular_files_only():
         add("root-abc/tpl/context/out.md", type=tarfile.SYMTYPE, linkname="/etc/hostname")
         add("root-abc/tpl/context/in.md", type=tarfile.SYMTYPE, linkname="a.md")
         add("root-abc/tpl/context/hard.md", type=tarfile.LNKTYPE, linkname="etc/passwd")
-    d = _extract_template_subfolder(buf.getvalue(), "tpl")
+        add("root-abc/apps/board/app/app.json", b"{}")
+        add("root-abc/apps/other/app/app.json", b"{}")
+    root = _extract_folders(buf.getvalue(), ["tpl", "apps/board"])
     try:
+        d = root / "tpl"
         assert sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()) == ["agent.json", "context/a.md"]
         assert not any(p.is_symlink() for p in d.rglob("*"))
+        # An entry's folder comes out beside it, and nothing it was not asked for.
+        assert (root / "apps" / "board" / "app" / "app.json").is_file()
+        assert not (root / "apps" / "other").exists()
     finally:
-        shutil.rmtree(d.parent, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+    with pytest.raises(FileNotFoundError, match="apps/gone"):
+        _extract_folders(buf.getvalue(), ["tpl", "apps/gone"])
+    with pytest.raises(ValueError):
+        _extract_folders(buf.getvalue(), ["../tpl"])
 
 
 # The catalog's caps (``community_catalog``): an archive past any of them is
@@ -158,10 +168,10 @@ def _template(tb: bytes, tmp_path: Path) -> object:
     import shutil
     import tempfile
 
-    from services.community.community_agents_catalog import _extract_template_subfolder
+    from services.community.community_agents_catalog import _extract_folders
     saved, tempfile.tempdir = tempfile.tempdir, str(tmp_path)
     try:
-        d = _extract_template_subfolder(tb, "camoufox")
+        d = _extract_folders(tb, ["camoufox"]) / "camoufox"
     finally:
         tempfile.tempdir = saved
     shutil.rmtree(d.parent, ignore_errors=True)

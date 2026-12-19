@@ -79,7 +79,6 @@ async def hosts(monkeypatch):
     monkeypatch.setattr(config, "BUDGET_FRACTION", 0.9)
     monkeypatch.setattr(config, "OTODOCK_MAX_LOCAL_SESSIONS", 0)
     monkeypatch.setattr(config, "MAX_SESSIONS_PER_USER", 0)
-    monkeypatch.setattr(config, "OTODOCK_COMPUTE_SESSIONS", "compute", raising=False)
     tables = (C._sessions, C._session_est, C._session_added_at, C._session_owner, C._session_box,
               C._session_host, C._session_grown, C._evicted_credit, concurrency_scan._grow_debits)
     for table in tables:
@@ -455,10 +454,10 @@ def test_the_balancers_reading_writes_nothing(hosts, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_tool_started_on_another_host_grows_that_host_alone(hosts):
-    """A tool's program started late on a machine on another host (lane
-    TOOLS-ON-DEMAND's ``grow``) grows its session there: the platform's sum
-    stays, the debit is that host's, its own budget judges it, and the
-    release and a failed start's give-back bring everything back."""
+    """A tool's program started late on a machine on another host
+    (``grow``) grows its session there: the platform's sum stays, the debit
+    is that host's, its own budget judges it, and the release and a failed
+    start's give-back bring everything back."""
     from core import concurrency_scan
     concurrency_scan._grow_debits.clear()
     concurrency_scan._session_grown.clear()

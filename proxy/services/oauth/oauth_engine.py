@@ -571,16 +571,35 @@ async def _register_hosted_app_events(state: OAuthState) -> None:
         await asyncio.wait({task}, timeout=_HOSTED_REGISTER_WAIT_S)
 
 
+async def registered_connect_refusal(provider_id: str, manifest) -> str:
+    """Why a connect through the client this install registered may not go
+    on, or "": the MCP host must be on the bearer allowlist for the
+    provider. The start asks it before anything leaves the install, and the
+    exchange asks it again before the code goes out, since an admin may
+    have removed the row in between."""
+    from urllib.parse import urlsplit
+
+    from storage.identity import bearer_allowlist
+    from storage.pg import run_db
+
+    host = (urlsplit(manifest.server.url_template or "").hostname or "").lower()
+    if await run_db(bearer_allowlist.is_host_allowed, provider_id, host):
+        return ""
+    return bearer_allowlist.host_not_approved(host, provider_id)
+
+
 async def _exchange_registered_client(
     state: OAuthState, *, code: str, iss: str, provider, manifest,
 ) -> ExchangeResult:
     """The exchange of a connect through the client this install registered
     at the MCP server's own authorization server (``state.mcp_authorization``).
 
-    The registration row is re-read and must be live and carry the client id
-    and issuer the state names (a code for another registration is
-    refused); an ``iss`` on the callback must name the state's issuer and
-    must be present when the issuer advertises it (RFC 9207). The identity
+    The MCP host must still be on the allowlist (``registered_connect_refusal``,
+    a card-safe ``AuthorizationError`` otherwise). The registration row is
+    re-read and must be live and carry the client id and issuer the state
+    names (a code for another registration is refused); an ``iss`` on the
+    callback must name the state's issuer and must be present when the
+    issuer advertises it (RFC 9207). The identity
     comes from a userinfo probe only when the manifest's ``userinfo_url``
     sits on the resource host; else from the token response's declared
     fields, the typed label, or the provider id. The persist runs under the
@@ -593,6 +612,9 @@ async def _exchange_registered_client(
     from storage.identity import oauth_client_registrations as regs
     from storage.pg import run_db
 
+    refusal = await registered_connect_refusal(state.provider_id, manifest)
+    if refusal:
+        raise mcp_authorization.AuthorizationError(refusal)
     auth = state.mcp_authorization or {}
     issuer = str(auth.get("issuer") or "")
     if iss and iss.rstrip("/") != issuer.rstrip("/"):
@@ -658,15 +680,14 @@ async def _exchange_registered_client(
         await _revoke_grant()
         raise
 
-    token_set.raw = {
-        **token_set.raw,
+    token_set.raw = oauth_account_store.with_connect_keys(token_set.raw, {
         "flow": oauth_account_store.MCP_AUTHORIZATION_FLOW,
         "registration_id": row["id"],
         "issuer": issuer,
         "resource": str(auth.get("resource") or ""),
         "revocation_endpoint": str(auth.get("revocation_endpoint") or ""),
         "token_endpoint_auth_method": method,
-    }
+    })
     try:
         async with oauth_account_store.signin_label(
             user_sub=state.user_sub, provider_id=state.provider_id, mcp_name=state.mcp_name,

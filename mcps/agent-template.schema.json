@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.0.0/mcps/agent-template.schema.json",
+  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.1.0/mcps/agent-template.schema.json",
   "title": "OtoDock agent template",
   "description": "The catalog rules for an OtoDock agent template (OtoDock is a fair source project): the template's folder validated as one document. The document is an object keyed by paths inside the folder (POSIX separators): each file x-otodock-documents names holds its parsed JSON, and every other file at the folder's top level holds true. Deeper files (the apps' trees, context/, the dashboards' pages) are not part of it. The platform's template loader (services/community/community_agent_template_store.py, through storage/catalog_schema.py) refuses a template that breaks these rules and adds the ones a schema cannot state: the template's mode against its apps and dashboards, duplicate slugs, the files a dashboard names, each app folder's files and its client/index.html, at most four apps and eight checks, the checks' own validator. Unknown files and keys are allowed: a catalog is additive. A field the platform reads with a default, or reads not at all, takes null and is read as absent.",
   "$comment": "Custom annotation keywords, ignored by validators. x-otodock-documents (here): the folder paths read as JSON documents; a * stands for one path segment, the whole path must match, and a dot-name never matches. x-otodock-first-release (here): the platform release that first ships this schema. x-otodock-since: the platform release that first reads the field; x-otodock-floors: a list of {pattern, since}, a value matching the pattern needs that release. Both are read on properties and items, never under patternProperties. x-otodock-hint: the words a finding uses for the rule, {value} standing for the value found.",
@@ -8,6 +8,7 @@
     "agent.json",
     "mcps.json",
     "skills.json",
+    "apps.json",
     "tasks.json",
     "triggers.json",
     "notifications.json",
@@ -40,6 +41,7 @@
     "README.md": {"description": "What the agent is for: the catalog's detail dialog."},
     "mcps.json": {"$ref": "#/$defs/mcpsJson"},
     "skills.json": {"$ref": "#/$defs/skillsJson"},
+    "apps.json": {"$ref": "#/$defs/appsJson", "x-otodock-since": "2.1.0"},
     "tasks.json": {"$ref": "#/$defs/tasksJson"},
     "triggers.json": {"$ref": "#/$defs/triggersJson"},
     "notifications.json": {"$ref": "#/$defs/notificationsJson"},
@@ -319,11 +321,56 @@
             "additionalProperties": true,
             "properties": {
               "name": {"$ref": "#/$defs/nonEmptyString", "description": "The package's name."},
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+                "x-otodock-since": "2.1.0",
+                "x-otodock-hint": "invalid version {value} (MAJOR.MINOR.PATCH)",
+                "description": "The lowest version of the package the agent needs."
+              },
               "skills": {
                 "type": ["array", "null"],
                 "items": {"type": "string"},
                 "description": "The package's skills to enable; absent enables them all."
               }
+            }
+          }
+        }
+      }
+    },
+    "appsJson": {
+      "type": "object",
+      "description": "The catalog's app entries this template names, each pinned by its version, signature and kind. A named app comes from its entry (apps/<name>/ of the catalog) and the template carries no copy of it. Carried and named apps count together: at most four, one slug namespace.",
+      "additionalProperties": true,
+      "properties": {
+        "required": {
+          "type": ["array", "null"],
+          "maxItems": 4,
+          "x-otodock-hint": "a template names at most four apps",
+          "items": {
+            "type": "object",
+            "required": ["name", "version", "sig", "kind"],
+            "additionalProperties": true,
+            "properties": {
+              "name": {"$ref": "#/$defs/slug", "description": "The entry's name: its folder under the catalog's apps/."},
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([.+-][0-9A-Za-z.+-]{1,40})?$",
+                "x-otodock-hint": "invalid release {value} (MAJOR.MINOR.PATCH)",
+                "description": "The entry's release the template was published with."
+              },
+              "sig": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "x-otodock-hint": "a signature is 64 lowercase hex characters",
+                "description": "The entry's signature at that release: the install refuses a folder that does not give it."
+              },
+              "kind": {
+                "enum": ["agent", "user"],
+                "x-otodock-hint": "the kind is agent (one copy for the team) or user (one copy for each member)",
+                "description": "The entry's kind, bound as the signature is."
+              },
+              "slug": {"$ref": "#/$defs/slug", "description": "The app's name on the agent; the entry's name when absent."}
             }
           }
         }
@@ -395,10 +442,10 @@
         },
         "timeout_seconds": {
           "type": ["integer", "null"],
-          "minimum": 60,
-          "maximum": 7200,
+          "minimum": 30,
+          "maximum": 86400,
           "x-otodock-since": "2.0.0",
-          "x-otodock-hint": "must be a whole number of seconds, from 60 to 7200",
+          "x-otodock-hint": "must be a whole number of seconds, from 30 to 86400",
           "description": "How long a run waits for work it left running in the background. Absent means 600 seconds, and less than 600 changes nothing."
         }
       }
@@ -601,10 +648,10 @@
               },
               "timeout_seconds": {
                 "type": ["integer", "null"],
-                "minimum": 60,
-                "maximum": 7200,
+                "minimum": 30,
+                "maximum": 86400,
                 "x-otodock-since": "2.0.0",
-                "x-otodock-hint": "must be a whole number of seconds, from 60 to 7200",
+                "x-otodock-hint": "must be a whole number of seconds, from 30 to 86400",
                 "description": "How long a run waits for work it left running in the background. Absent means 600 seconds, and less than 600 changes nothing."
               }
             }
@@ -663,6 +710,66 @@
       "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$",
       "not": {"type": "string", "pattern": "\\n"},
       "x-otodock-hint": "invalid slug {value} (3 to 40 lowercase letters, digits and dashes, starting with a letter and ending with a letter or a digit)"
+    },
+    "appEntry": {
+      "type": "object",
+      "description": "An app of the community catalog on its own: the folder apps/<entry>/ as one document. Each file x-otodock-documents names holds its parsed JSON, and every other file at the folder's top level holds true. The app itself is app/, which the signature covers.",
+      "x-otodock-documents": ["entry.json", "app/app.json", "app/blueprint.json"],
+      "required": ["entry.json", "README.md", "app/app.json"],
+      "additionalProperties": true,
+      "properties": {
+        "entry.json": {"$ref": "#/$defs/appEntryJson"},
+        "README.md": {"description": "What the app is for: the catalog's detail dialog."},
+        "picture.png": {"description": "The store card's picture, a PNG of at most 512 KB."},
+        "app/app.json": {"$ref": "#/$defs/appJson"},
+        "app/blueprint.json": {"$ref": "#/$defs/blueprintJson"}
+      },
+      "if": {
+        "required": ["entry.json"],
+        "properties": {"entry.json": {"required": ["kind"], "properties": {"kind": {"const": "user"}}}}
+      },
+      "then": {"properties": {"app/app.json": {"$ref": "#/$defs/userAppJson"}}}
+    },
+    "appEntryJson": {
+      "type": "object",
+      "description": "The catalog's words for an app entry (apps/<entry>/entry.json), outside the signature.",
+      "required": ["slug", "version", "kind"],
+      "additionalProperties": true,
+      "properties": {
+        "slug": {"$ref": "#/$defs/slug", "description": "The entry's identity, the folder's name, and the app's slug on an agent."},
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([.+-][0-9A-Za-z.+-]{1,40})?$",
+          "x-otodock-hint": "invalid release {value} (MAJOR.MINOR.PATCH)",
+          "description": "The entry's release, MAJOR.MINOR.PATCH: an agent's record of the app compares it with the one it holds."
+        },
+        "kind": {
+          "enum": ["agent", "user"],
+          "x-otodock-hint": "the kind is agent (one copy for the team) or user (one copy for each member)",
+          "description": "agent: one copy for the team, which runs as the agent. user: one copy for each member, which runs as its owner. A consent names it beside the signature, and a published entry never changes it."
+        },
+        "summary": {"$ref": "#/$defs/agentJson/properties/summary"},
+        "description": {
+          "type": ["string", "null"],
+          "maxLength": 400,
+          "x-otodock-hint": "the description is three or four short lines, at most 400 characters",
+          "x-otodock-since": "2.1.0",
+          "description": "Three or four short lines of what the app does, for its card and the install dialog. The entry's folder may hold icon.png (256 px) beside picture.png, outside the signed tree."
+        },
+        "highlights": {"$ref": "#/$defs/agentJson/properties/highlights"},
+        "category": {"$ref": "#/$defs/agentJson/properties/category"},
+        "tags": {"$ref": "#/$defs/agentJson/properties/tags"},
+        "author": {"type": ["string", "null"]},
+        "author_url": {"type": ["string", "null"]},
+        "license": {"$ref": "#/$defs/agentJson/properties/license"},
+        "platform_min_version": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+",
+          "x-otodock-hint": "invalid release {value} (MAJOR.MINOR.PATCH)",
+          "description": "The oldest platform release that installs the app; absent, every release that reads app entries."
+        },
+        "deprecated": {"type": ["boolean", "null"], "description": "A frozen entry kept for agents that hold it."}
+      }
     }
   }
 }

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from './auth'
 import { apiJson, withMessage, apiOk } from '../lib/http/apiJson'
 import { eventCatalogKey } from './subscriptions'
+import { detailSentence } from '../lib/http/serverSentence'
 
 /**
  * Generic OAuth provider hooks — work for any provider declared in an
@@ -149,7 +150,7 @@ export const usePollDeviceCode = () => {
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || 'Device-code poll failed')
+        throw new Error(detailSentence(err.detail) || 'Device-code poll failed')
       }
       return res.json()
     },

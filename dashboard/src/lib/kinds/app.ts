@@ -1,9 +1,9 @@
 /**
- * The app kind — mirrored from the proxy's authority `proxy/storage/db_apps.py`
+ * The app kind — mirrored from the proxy's authority `proxy/storage/apps/db_apps.py`
  * (`tests/core/test_kinds.py` binds this file to it; edit both).
  *
  * `pinned_apps.kind` is `file` (one html document, the column's default) or
- * `folder` (a tree with releases, a database and maybe a server — APPS.md).
+ * `folder` (a tree with releases, a database and maybe a server).
  * Every site that used to ask `kind === 'folder'` asks the capability it means.
  */
 

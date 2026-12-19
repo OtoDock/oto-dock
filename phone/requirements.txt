@@ -15,7 +15,7 @@ dataclasses-json==0.6.7
 deepgram-sdk==3.11.0
 deprecation==2.1.0
 distro==1.9.0
-filelock==4.2.4
+filelock==4.3.3
 flatbuffers==25.12.19
 frozenlist==1.8.0
 fsspec==2026.6.0

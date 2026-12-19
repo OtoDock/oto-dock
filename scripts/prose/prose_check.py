@@ -44,15 +44,15 @@ CONFIG_NAME = ".prose.json"
 BASELINE_NAME = ".prose-baseline.json"
 RULES_PAGE = "WRITING.md"
 MARKDOWN = (".md", ".mdx", ".markdown")
-READ_KINDS = ("markdown", "hash-comments", "json-fields")
+READ_KINDS = ("markdown", "hash-comments", "json-fields", "python-sentences")
 LEVELS = ("fail", "warn")
 # The base rules a group may skip, with a reason.
 BASE_RULES = ("dash", "semicolon", "long-sentence", "symbol", "version", "long-paragraph")
-EXTRAS = ("present-tense", "plain-words", "model-names", "screen-parts", "budget", "table-rows",
-          "front-matter", "placeholder")
+EXTRAS = ("present-tense", "plain-words", "model-names", "screen-parts", "screen-words", "brackets", "code-name",
+          "short-sentence", "budget", "table-rows", "front-matter", "placeholder")
 # The rules that read text: an allowed phrase or a block between markers
 # lifts one of them.
-TEXT_RULES = BASE_RULES + EXTRAS[:4]
+TEXT_RULES = BASE_RULES + EXTRAS[:7]
 # What a baseline may hold: the text rules that fail. A budget, a row cap, a
 # front matter flag, a stale exception or claim fails at once, never held.
 HELD_RULES = tuple(rule for rule in TEXT_RULES if rule != "long-paragraph")
@@ -111,6 +111,8 @@ class Rules:
         self.arrows = re.compile(data["symbols"]["arrows"])
         self.plain = _words_re(words["plain"])
         self.parts = _words_re(data["screen_parts"])
+        self.inside = _words_re(words["plain"] + words["inside"])
+        self.brackets, self.code_name = (re.compile(data["screen"][key]) for key in ("brackets", "code_name"))
         self.models = re.compile(r"(?<![\w-])(?:" + "|".join(names) + r")(?![\w-])")
         self.phrases = list(data["present_tense"]["phrases"])
         self.used_to_after = frozenset(w.lower() for w in data["present_tense"]["used_to_after"])
@@ -625,6 +627,7 @@ class Group:
     placeholder: str = ""
     phrases: list[str] = field(default_factory=list)
     release_floor: bool = False
+    readers: str = ""
 
 
 def check_page(rel: str, page: Page, group: Group, rules: Rules, allowed: list[dict] | None = None,
@@ -635,8 +638,11 @@ def check_page(rel: str, page: Page, group: Group, rules: Rules, allowed: list[d
     extras = group.extras
     phrases = re.compile(r"\b(?:" + "|".join(rules.phrases + group.phrases) + r")\b", re.IGNORECASE)
     checks = [(pattern, rule) for pattern, rule in ((phrases, "present-tense"), (rules.plain, "plain-words"),
-                                                    (rules.parts, "screen-parts"), (rules.models, "model-names"))
+                                                    (rules.parts, "screen-parts"), (rules.models, "model-names"),
+                                                    (rules.inside, "screen-words"), (rules.brackets, "brackets"),
+                                                    (rules.code_name, "code-name"))
               if rule in extras]
+    cap = int(rules.data["sentence"]["screen"]) if "short-sentence" in extras else rules.cap
 
     def add(text: Text, start: int, end: int, rule: str, detail: str, first: int, warn: bool = False) -> None:
         span = text.span(start, end)
@@ -655,7 +661,7 @@ def check_page(rel: str, page: Page, group: Group, rules: Rules, allowed: list[d
         for a, b in sentences:
             count = len(s[a:b].split())
             if count > rules.warn:
-                add(text, a, b, "long-sentence", f"{count} words: {s[a:b].strip()}", first, warn=count <= rules.cap)
+                add(text, a, b, "long-sentence", f"{count} words: {s[a:b].strip()}", first, warn=count <= cap)
         words = len(s.split())
         limits = rules.data["paragraph"]
         if block.kind != "heading" and (words > limits["words"] or len(sentences) > limits["sentences"]):
@@ -903,6 +909,7 @@ GROUP_TYPES = {
     "placeholder": ("", lambda v: isinstance(v, str), "a string"),
     "phrases": ([], _texts, "a list of patterns"),
     "release_floor": (False, lambda v: isinstance(v, bool), "true or false"),
+    "readers": ("", lambda v: isinstance(v, str), "a file"),
 }
 
 
@@ -930,6 +937,8 @@ def _group(raw, path: Path, rules: Rules, names: set) -> Group:
         _need(key not in raw or extra in extras, path, f"{where}: {key} needs the extra {extra!r}")
     _need(bool(values["fields"]) == (values["read"] == "json-fields"), path,
           f"{where}: fields: for json-fields alone, and needed there")
+    _need(bool(values["readers"]) == (values["read"] == "python-sentences"), path,
+          f"{where}: readers: for python-sentences alone, and needed there")
     _need(values["level"] == "fail" or values["reason"], path, f"{where}: a warn level needs a reason")
     values.pop("reason")
     for phrase in values["phrases"]:
@@ -1007,6 +1016,7 @@ class Tree:
     configs: list[Config]
     claims: dict[str, Claim]
     unused: list[tuple[Config, Group, str]]   # group patterns that match no file
+    sent: dict[str, dict] = field(default_factory=dict)   # a group of Python -> its files' sentences
 
 
 def load_tree(root: Path, rules: Rules, tree: bool = False, nested: bool = True) -> Tree:
@@ -1109,6 +1119,21 @@ def _between(path: str, rel: str, source: str, config: Config, report: Report) -
     return spans
 
 
+def _sentences_page(tree: Tree, config: Config, group: Group, rel: str, report: Report) -> Page:
+    """What a Python file sends to a person, each sentence on its own line of
+    the file. The whole server is read once a run."""
+    if group.name not in tree.sent:
+        try:
+            import python_sentences  # only here: a catalog runs the engine without it
+        except ImportError as exc:
+            raise ConfigError(f"group {group.name!r}: python_sentences.py is not beside the engine") from exc
+        lists = _strict_json(config.path.parent / group.readers)
+        tree.sent[group.name], wrong = python_sentences.for_people(config.path.parent, lists)
+        report.failures += [Finding(config.full(name), 0, "readers", said) for name, said in wrong]
+    source, texts = tree.sent[group.name].get(rel, ("", []))
+    return Page(source, blocks=[Block("para", Text.at(text, at)) for at, text in texts])
+
+
 def check_tree(tree: Tree, rules: Rules, only: list[str] | None = None, strict: bool = False) -> Report:
     report = Report()
     full_run = only is None
@@ -1141,7 +1166,7 @@ def check_tree(tree: Tree, rules: Rules, only: list[str] | None = None, strict: 
         except OSError as exc:
             raise ConfigError(f"{path}: cannot be read ({exc.strerror})") from exc
         try:
-            page = read_page(source, rel, group, rules)
+            page = _sentences_page(tree, config, group, rel, report) if group.readers else read_page(source, rel, group, rules)
         except ValueError as exc:
             raise ConfigError(f"{path}: {exc}") from exc
         pages[path] = page

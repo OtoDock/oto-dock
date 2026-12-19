@@ -71,6 +71,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 # ---------------------------------------------------------------------------
@@ -151,7 +152,18 @@ _client = httpx.AsyncClient(timeout=10.0)
 
 
 class _ApiError(RuntimeError):
-    """Wrapped HTTP error from the proxy. Message is shown to the LLM verbatim."""
+    """Wrapped HTTP error from the proxy. Message is shown to the LLM verbatim.
+    A refusal keeps the platform's answer (``response``) for ``_failed``."""
+
+    def __init__(self, message: str, response: httpx.Response | None = None) -> None:
+        super().__init__(message)
+        self.response = response
+
+
+def _failed(what: str, exc: _ApiError) -> str:
+    """The agent's line for a failed call: a refusal reads as ``what`` was not
+    done, then the platform's sentence for why; a network error keeps its words."""
+    return f"❌ Error: {exc if exc.response is None else refused(what, exc.response)}"
 
 
 def _headers() -> dict[str, str]:
@@ -199,11 +211,7 @@ async def _request(
             continue
 
         if r.status_code >= 400:
-            try:
-                detail = r.json().get("detail", r.text)
-            except (ValueError, AttributeError):
-                detail = r.text
-            raise _ApiError(f"HTTP {r.status_code}: {detail}")
+            raise _ApiError(refused("The platform did not do it.", r), response=r)
 
         if not r.content:
             return None
@@ -840,7 +848,7 @@ async def _try_enable_directly(mcp_name: str) -> tuple[str, str | None]:
     try:
         data = await _get(f"/v1/agents/{AGENT_NAME}/mcps")
     except _ApiError as exc:
-        return ("fail", f"❌ Error: {exc}")
+        return ("fail", _failed("The MCP was not enabled or requested.", exc))
 
     visible = (data or {}).get("mcps", [])
     entry = next((m for m in visible if m.get("name") == mcp_name), None)
@@ -860,7 +868,7 @@ async def _try_enable_directly(mcp_name: str) -> tuple[str, str | None]:
     try:
         await _put(f"/v1/agents/{AGENT_NAME}/mcps", {"mcps": enabled})
     except _ApiError as exc:
-        return ("fail", f"❌ Error: {exc}")
+        return ("fail", _failed("The MCP was not enabled.", exc))
     _cache_invalidate()
     return (
         "enabled",
@@ -907,7 +915,7 @@ async def _create_request(mcp_name: str, reason: str) -> str:
             {"mcp_name": mcp_name, "reason": reason},
         )
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The MCP was not requested.", exc)
     _cache_invalidate()
     rid = (result or {}).get("id")
     req_status = (result or {}).get("status") or "pending"
@@ -943,7 +951,7 @@ async def _handle_disable_mcp(args: dict) -> str:
     try:
         data = await _get(f"/v1/agents/{AGENT_NAME}/mcps")
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The MCP was not disabled.", exc)
     visible = (data or {}).get("mcps", [])
     entry = next((m for m in visible if m.get("name") == mcp_name), None)
     if entry is None:
@@ -960,7 +968,7 @@ async def _handle_disable_mcp(args: dict) -> str:
     try:
         await _put(f"/v1/agents/{AGENT_NAME}/mcps", {"mcps": remaining})
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The MCP was not disabled.", exc)
     _cache_invalidate()
     return f"✅ `{mcp_name}` disabled for **{AGENT_NAME}**."
 
@@ -974,7 +982,7 @@ async def _handle_get_request_status(args: dict) -> str:
     try:
         data = await _get(f"/v1/agents/{AGENT_NAME}/mcp-requests")
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The request's status was not read.", exc)
     rows = (data or {}).get("requests", [])
     row = next((r for r in rows if int(r.get("id", 0)) == rid), None)
     if row is None:
@@ -1000,7 +1008,7 @@ async def _handle_cancel_request(args: dict) -> str:
     try:
         await _post(f"/v1/agents/{AGENT_NAME}/mcp-requests/{rid}/cancel")
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The request was not cancelled.", exc)
     _cache_invalidate()
     return f"✅ Request #{rid} cancelled."
 
@@ -1017,7 +1025,7 @@ async def _handle_validate_package(args: dict) -> str:
             "/v1/mcps/local-package/validate", {"path": path}, timeout=120.0, retry="connect",
         )
     except _ApiError as exc:
-        return f"❌ Error: {exc}"
+        return _failed("The package was not validated.", exc)
     if not isinstance(result, dict):
         return "❌ Error: unexpected response from validate"
     errors = [str(e) for e in (result.get("errors") or [])]
@@ -1048,6 +1056,16 @@ async def _handle_validate_package(args: dict) -> str:
     )
     return "\n".join(lines)
 
+
+# What was not done, per tool, when a refusal reaches ``call_tool`` (the
+# handlers that catch their own name it themselves).
+_NOT_DONE = {
+    "list_enabled_mcps": "The enabled MCPs were not listed.",
+    "list_available_mcps": "The available MCPs were not listed.",
+    "list_community_mcps": "The community MCPs were not listed.",
+    "list_community_skills": "The community skills were not listed.",
+    "request_skill_install": "The skill package was not enabled or requested.",
+}
 
 _DISPATCH = {
     "list_enabled_mcps": _handle_list_enabled_mcps,
@@ -1080,7 +1098,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         text = await handler(arguments or {})
     except _ApiError as exc:
-        text = f"❌ Error: {exc}"
+        text = _failed(_NOT_DONE.get(name, "The platform did not do it."), exc)
     except Exception as exc:  # noqa: BLE001  # last-resort guard
         text = f"❌ Unexpected error: {type(exc).__name__}: {exc}"
     return [TextContent(type="text", text=text)]

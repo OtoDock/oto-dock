@@ -176,6 +176,48 @@ def test_every_tools_row_names_a_tool_of_a_first_party_server():
             assert f'"{function}"' in text, (pattern.pattern, name, function)
 
 
+def _calls_with_method(source: Path) -> list[tuple[str, str]]:
+    """The ``(method, path)`` of each call in ``source`` that names a method
+    as a constant and a ``/v1/`` path after it (``_request("PUT", f"...")``)."""
+    tree = ast.parse(source.read_text())
+    consts: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            consts[node.targets[0].id] = node.value
+    out = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or len(node.args) < 2:
+            continue
+        method = node.args[0]
+        if not (isinstance(method, ast.Constant) and method.value in _METHODS):
+            continue
+        target = node.args[1]
+        if isinstance(target, ast.Name) and target.id in consts:
+            target = consts[target.id]
+        text = _text_of(target)
+        if text and text.startswith("/v1/"):
+            out.append((method.value, text))
+    return out
+
+
+@pytest.mark.parametrize("source", _MCP_SOURCES, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_no_tool_calls_a_route_only_a_person_takes(source):
+    """The changes an agent makes to its own setup are a person's press on a
+    card (``PERSON_ROUTES``): no first-party tool calls their routes."""
+    from auth.external_endpoints import is_person_route
+    called = [(m, p) for m, p in _calls_with_method(source)
+              if any(is_person_route(m, c) for c in _candidates(p))]
+    assert called == [], called
+
+
+def test_no_person_route_is_on_the_session_list():
+    from auth.external_endpoints import PERSON_ROUTES
+    for pattern, methods in PERSON_ROUTES:
+        concrete = re.sub(r"\(\?P<agent>[^)]*\)", "x", pattern.pattern).replace("[A-Za-z0-9_.:-]+", "c1")
+        for method in methods:
+            assert not is_session_endpoint_allowed(method, concrete, "x"), (method, concrete)
+
+
 def test_the_sweep_sees_the_callers():
     """The sweep reads real calls: the hooks' routes and the tools' are found."""
     hooks = {p for src in _SOURCES if src.parent.name == "hooks" for p in _paths_named(src)}

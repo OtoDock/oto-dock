@@ -254,7 +254,7 @@ class TestProjector:
         assert set(rows) == {"index.md", "docs/brand.md"}
         src = config.get_agent_dir(SRC) / "knowledge" / "index.md"
         assert rows["index.md"]["base_size"] == src.stat().st_size
-        assert rows["index.md"]["base_hash"] == library_projector._hash_file(src)
+        assert rows["index.md"]["base_hash"] == library_projector._bare_hash(src)
         # A second sweep is a no-op on the store (steady state writes nothing).
         _run(library_projector.reconcile_source(SRC))
         assert st.get_map(CON_B, SRC) == rows
@@ -409,13 +409,13 @@ class TestProjector:
         from services.knowledge import library_projector
         _run(library_projector.reconcile_source(SRC))
         calls: list[str] = []
-        real = library_projector._hash_file
+        real = library_projector._bare_hash
 
         def _counting(path):
             calls.append(str(path))
             return real(path)
 
-        monkeypatch.setattr(library_projector, "_hash_file", _counting)
+        monkeypatch.setattr(library_projector, "_bare_hash", _counting)
         _run(library_projector.reconcile_source(SRC))
         assert calls == []  # equal size + mtime + fresh base → no reads at all
 
@@ -1272,10 +1272,14 @@ class TestApiAuthz:
         r = self._attach(_cookie_admin())
         assert r["status"] == "attached"
 
-    def test_session_admin_carveout_allowed(self, temp_db):
+    def test_a_session_admin_changes_no_library(self, temp_db):
+        """A change of a library is a person's own act: an agent's session
+        proposes it through a card (``api/cards``), never the route."""
         _mk_agents()
         _seed_source()
-        assert self._promote(_session_admin())["status"] == "shared"
+        with pytest.raises(HTTPException) as e:
+            self._promote(_session_admin())
+        assert e.value.status_code == 403
 
     def test_no_user_session_rejected(self, temp_db):
         _mk_agents()
@@ -1327,15 +1331,6 @@ class TestApiAuthz:
 
 
 class TestDepartmentGateCarveout:
-    def test_session_admin_may_assign_department(self, temp_db, monkeypatch):
-        """The widened field gate: a real-user-backed session principal with
-        platform role admin passes; no-user sessions still 403."""
-        u = _session_admin()
-        assert u.acting_sub == ADMIN_SUB
-        assert not (u.acting_sub is None or u.role not in ("admin", "creator"))
-        n = _session_nouser()
-        assert n.acting_sub is None
-
     def test_require_creator_interactive_matrix(self, temp_db):
         from auth.providers import require_creator_interactive
         assert require_creator_interactive(_cookie_admin()) is not None
@@ -1453,8 +1448,7 @@ class TestLibraryDisplayName:
 
 
 # NOTE: the composite-key tables ship migration-free — the single-key v1
-# shape never reached a released install (operator decision 2026-08-24:
-# the two dev installs were reset by hand). Fresh init IS the only shape.
+# shape never reached a released install. Fresh init IS the only shape.
 
 
 # ───────────────────────────────────────────────────────────────────────────

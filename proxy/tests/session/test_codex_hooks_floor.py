@@ -1,4 +1,4 @@
-"""The Codex hook floor (docs/execution-layers/CODEX.md, "Hook floor"), the
+"""The Codex hook floor, the
 platform's half: which session kinds nobody answers, the hook environment
 a daemon and a terminal start with, and the PostToolUse forwarder and the
 sub-agent tracker staying quiet under it. The

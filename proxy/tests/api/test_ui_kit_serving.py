@@ -75,7 +75,7 @@ def test_loose_dist_files_revalidate_on_every_load(client, dist):
     (dist / "wake-word-worker.js").write_text("self.onmessage = () => {}")
     r = client.get("/wake-word-worker.js")
     assert r.status_code == 200
-    assert r.headers["cache-control"] == "no-cache"
+    assert r.headers["cache-control"] == "private, no-cache"
     assert "etag" in r.headers
 
 
@@ -84,10 +84,10 @@ def test_the_boot_script_answers_a_revalidation_with_304(client, dist):
     ETag it holds and gets a 304, not the script again."""
     (dist / "boot.js").write_text("document.documentElement.dataset.boot = '1'\n")
     first = client.get("/boot.js")
-    assert first.status_code == 200 and first.headers["cache-control"] == "no-cache"
+    assert first.status_code == 200 and first.headers["cache-control"] == "private, no-cache"
     again = client.get("/boot.js", headers={"if-none-match": first.headers["etag"]})
     assert again.status_code == 304
-    assert again.headers["cache-control"] == "no-cache"
+    assert again.headers["cache-control"] == "private, no-cache"
     (dist / "boot.js").write_text("document.documentElement.dataset.boot = 'two'\n")
     changed = client.get("/boot.js", headers={"if-none-match": first.headers["etag"]})
     assert changed.status_code == 200 and "two" in changed.text
@@ -109,7 +109,7 @@ def test_ui_kit_compressed_sibling_served_with_cors(client):
     assert r.headers["vary"].lower() == "accept-encoding"
     # Kit names are stable across releases: revalidated on every load through
     # the ETag, never immutable and never left to heuristic freshness (the
-    # share host's runtime is a kit file — APPS.md "External links", 2026-09-18).
+    # share host's runtime is a kit file).
     assert r.headers["cache-control"] == "no-cache"
 
 
@@ -144,3 +144,151 @@ def test_spa_fallback_unaffected(client):
     assert r.status_code == 200
     assert "spa" in r.text
     assert "no-store" in r.headers["cache-control"]
+
+
+
+def test_an_address_past_the_doors_length_is_refused_before_routing(client):
+    from middleware import _PATH_MAX_CHARS
+    r = client.get("/" + "a" * _PATH_MAX_CHARS)
+    assert r.status_code == 414 and r.json() == {"detail": "This address is too long."}
+    assert client.get("/" + "a" * (_PATH_MAX_CHARS - 1)).status_code == 200
+
+
+def _status_of(path: str, query: bytes = b"") -> int:
+    """One GET through the app as the server hands it over: the decoded path,
+    its escaped bytes as the raw path (httpx sends no address this long), and
+    the query as it came."""
+    import asyncio
+    import urllib.parse
+
+    from app import app
+    sent: list = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+             "path": path, "raw_path": urllib.parse.quote(path).encode(), "query_string": query, "root_path": "",
+             "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+    asyncio.run(app(scope, receive, send))
+    return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+
+def test_the_door_counts_the_characters_of_the_address(dist):
+    from middleware import _PATH_MAX_CHARS
+    letters = "/" + "α" * (_PATH_MAX_CHARS - 1)
+    assert len(letters) == _PATH_MAX_CHARS < len(letters.encode())
+    assert _status_of(letters) == 200
+    assert _status_of(letters + "α") == 414
+
+
+def _deepest_document() -> tuple[str, str, int]:
+    """The deepest file a system holds, folders named in Greek: its WOPI id,
+    and the token and the time an editor of it carries."""
+    from api.media.wopi_access import create_wopi_token
+    from api.media.wopi_bases import encode_wopi_id
+    agents_dir, name, folder = "/opt/otodock/agents", "Έγγραφο συνάντησης.docx", "Α" * 127
+    rel = "personal-assistant/users/alice/workspace/"
+    while len(f"{agents_dir}/{rel}{folder}/{name}".encode()) <= 4095:
+        rel += folder + "/"
+    rel += name
+    token, exp_ms = create_wopi_token(rel, "u-" + "1" * 34, "Δημήτρης Παπαδόπουλος", "edit", "personal-assistant",
+                                      display_name=name, chat_id="c" * 36, generation=10 ** 19,
+                                      sign_in=("s" * 36, 1_800_000_000))
+    return encode_wopi_id(rel, generation=10 ** 19), token, exp_ms
+
+
+def _longest_office_address() -> str:
+    """The office editor's download of the deepest document, as its client
+    asks it: the WOPI source, with the file's id and its token, in the path."""
+    import urllib.parse
+    file_id, token, exp_ms = _deepest_document()
+    src = f"https://otodock.example.com/wopi/files/{file_id}?access_token={token}&access_token_ttl={exp_ms}"
+    return "/collabora/cool/" + urllib.parse.quote(src, safe="") + "/download/" + "d" * 40
+
+
+def test_the_office_editors_longest_address_passes_the_door(client):
+    import urllib.parse
+
+    from middleware import _PATH_MAX_CHARS
+    address = _longest_office_address()
+    assert 8 * 1024 < len(address) < _PATH_MAX_CHARS
+    assert client.get(address).status_code != 414
+    # The editor asks the WOPI routes with the token in the query.
+    file_id, token, exp_ms = _deepest_document()
+    for path in (f"/wopi/files/{file_id}", f"/wopi/files/{file_id}/contents"):
+        query = f"access_token={urllib.parse.quote(token, safe='')}&access_token_ttl={exp_ms}".encode()
+        assert 16 * 1024 < len(path) + len(query) < _PATH_MAX_CHARS
+        assert _status_of(path, query) != 414
+
+
+def test_the_door_counts_the_query_with_the_path(dist):
+    from middleware import _PATH_MAX_CHARS
+    at_the_bound = b"q=" + b"a" * (_PATH_MAX_CHARS - 3)
+    assert len("/") + len(at_the_bound) == _PATH_MAX_CHARS
+    assert _status_of("/", at_the_bound) == 200
+    assert _status_of("/", at_the_bound + b"a") == 414
+
+
+def test_a_page_path_of_the_holds_length_is_looked_up(dist):
+    import app as app_module
+    folder = dist / "ui-kit"
+    while len(str(folder.relative_to(dist))) < app_module._PAGE_PATH_MAX_CHARS - 260:
+        folder = folder / ("d" * 200)
+    folder.mkdir(parents=True)
+    rel = str(folder.relative_to(dist)) + "/"
+    rel += "f" * (app_module._PAGE_PATH_MAX_CHARS - len(rel) - 4) + ".css"
+    assert len(rel) == app_module._PAGE_PATH_MAX_CHARS
+    (dist / rel).write_text(":root {}")
+    assert app_module._safe_dashboard_file(rel) == (dist / rel).resolve()
+
+
+def test_a_page_path_no_file_of_the_build_has_is_never_resolved(dist, monkeypatch):
+    import pathlib
+
+    import app as app_module
+    resolved: list = []
+    real = pathlib.Path.resolve
+
+    def resolve(self, *a, **k):
+        resolved.append(str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", resolve)
+    for path in ("a" * (app_module._PAGE_PATH_MAX_CHARS + 1), "ui-kit/\x00otodock-tokens.css"):
+        resolved.clear()
+        assert app_module._safe_dashboard_file(path) is None
+        assert resolved == []
+    assert app_module._safe_dashboard_file("ui-kit/otodock-tokens.css") == (dist / "ui-kit" / "otodock-tokens.css").resolve()
+
+
+def test_a_page_name_no_system_opens_answers_the_page(client):
+    for path in ("/" + "a" * 300, "/ui-kit/" + "b" * 300 + ".css"):
+        r = client.get(path)
+        assert r.status_code in (200, 404), (path[:20], r.status_code)
+
+
+@pytest.mark.asyncio
+async def test_the_page_routes_resolve_off_the_loops_thread(dist, monkeypatch):
+    import threading
+
+    import app as app_module
+    loop_thread, ran_on = threading.get_ident(), []
+    real = app_module._safe_dashboard_file
+
+    def spy(path):
+        ran_on.append(threading.get_ident())
+        return real(path)
+
+    import config
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "")
+    monkeypatch.setattr(app_module, "_safe_dashboard_file", spy)
+    from types import SimpleNamespace
+
+    from starlette.datastructures import Headers
+    await app_module.spa_catchall("ui-kit/otodock-tokens.css", SimpleNamespace(headers=Headers()))
+    await app_module.dashboard_legacy_redirect("ui-kit/otodock-tokens.css")
+    assert len(ran_on) == 2 and loop_thread not in ran_on

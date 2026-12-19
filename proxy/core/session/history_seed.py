@@ -15,7 +15,8 @@ those turns); the
 cross-engine switch — WS ``switch_engine`` — with
 ``'engine_switch:<old_layer>'``). The next turn — any turn: user send,
 TaskRunView send, server nudge — consumes the flag at the
-``_start_new_stream`` chokepoint and
+``_start_new_stream`` chokepoint, and a task round that starts a session
+resuming nothing at its first prompt (``TaskRun._claim_seed``), and
 prepends a compact digest of the prior conversation, rebuilt from
 ``chat_messages``, to the outgoing prompt, so the fresh session continues
 with real context.
@@ -42,6 +43,9 @@ logger = logging.getLogger("otodock")
 
 # Total digest budget (~12k tokens). Retention may pass its own max_chars.
 SEED_MAX_CHARS = 48_000
+# A terminal's digest, pasted into its input box ahead of the first prompt:
+# kept light so it renders fast.
+TERMINAL_SEED_MAX_CHARS = 16_000
 # One user/assistant message inside the digest.
 SEED_PER_MESSAGE_CHARS = 2_500
 # One [tool: ...] marker line.
@@ -90,9 +94,9 @@ def engine_switch_notice(old_path: str) -> str:
     sessions never consume seeds, so the branch below would never run)."""
     old_label = _engine_label(old_path)
     return (
-        f"Continued on a different AI engine — chat history was restored "
-        f"from the database (previous engine: {old_label}). The old "
-        "session file and its working state stay behind."
+        f"This chat now continues on another AI engine. It ran on {old_label} before. "
+        "Its history was restored. The old engine's session and its working "
+        "files stay behind."
     )
 
 
@@ -272,9 +276,16 @@ def consume_pending_seed_digest(
     caller can deliver it into a PTY composer as a bracketed paste rather
     than prepending it to a prompt string. ``('', '')`` when nothing is pending.
     """
+    digest, notice, _card = _claim(chat_id, max_chars)
+    return digest, notice
+
+
+def _claim(chat_id: str, max_chars: int) -> tuple[str, str, int]:
+    """The claim behind ``consume_pending_seed_digest``: ``(digest, notice,
+    card)``, ``card`` the id of the one-time card it wrote (0 for none)."""
     reason = task_store.claim_pending_history_seed(chat_id)
     if not reason:
-        return "", ""
+        return "", "", 0
 
     kind, _, detail = reason.partition(":")
     if kind == "returned":
@@ -285,10 +296,9 @@ def consume_pending_seed_digest(
         machine_name = moved_notice[1]
     if kind == "machine_removed":
         notice = (
-            f"Original machine '{machine_name}' was removed — this chat "
-            "continued with a fresh session on the agent's current target. "
-            "The conversation was restored from history; files from the "
-            "removed machine aren't available."
+            f"The machine {machine_name} was removed, so this chat started a "
+            "fresh session where the agent runs now. Its history was restored, "
+            "but the files on the removed machine are not available."
         )
     elif kind == "moved" and moved_notice:
         # A move whose files could not travel (``services/remote/chat_move``):
@@ -297,18 +307,17 @@ def consume_pending_seed_digest(
     elif kind == "moved":
         # A move recorded before 1.9.0 (``moved:<from label>``).
         notice = (
-            f"This chat moved from {machine_name or 'its previous target'} — "
-            "the session was restarted here from chat history. Files from "
-            "the previous session stay where they were."
+            f"This chat moved from {machine_name or 'its previous place'}, and its "
+            "session started again here from its history. Files from the "
+            "previous session stay where they were."
         )
     elif kind == "resume_failed":
         # The warmup's resume gate refused (missing session file, RPC
         # timeout, satellite mid-reconnect) and a fresh session took over.
         notice = (
-            "The previous session could not be resumed — this chat "
-            "continued with a fresh session. The conversation was restored "
-            "from history; the previous session's working files may no "
-            "longer be available."
+            "The previous session could not be resumed, so this chat started "
+            "a fresh one. Its history was restored, but the previous "
+            "session's working files may be gone."
         )
     elif kind == "engine_switch":
         # The user's explicit cross-engine switch (switch_engine WS op);
@@ -317,15 +326,15 @@ def consume_pending_seed_digest(
     else:
         # 'retention' and any unknown reason payloads.
         notice = (
-            "This chat's previous session files were cleaned up — it "
-            "continued with a fresh session. The conversation was restored "
-            "from history; the previous session's working files may no "
-            "longer be available."
+            "This chat's previous session files were cleaned up, so it "
+            "started a fresh session. Its history was restored, but the "
+            "previous session's working files may be gone."
         )
 
     digest = build_history_seed(chat_id, max_chars)
+    card = 0
     try:
-        task_store.add_chat_message(
+        card = task_store.add_chat_message(
             chat_id, "event", "",
             event_type=wire.SYSTEM,
             event_data=json.dumps({
@@ -344,12 +353,12 @@ def consume_pending_seed_digest(
         "history_seed: claimed digest (%s chars) for "
         "chat=%s reason=%s", len(digest), chat_id, kind
     )
-    return digest, notice
+    return digest, notice, card
 
 
-def _returned_digest(chat_id: str, move_id: str, max_chars: int) -> tuple[str, str]:
+def _returned_digest(chat_id: str, move_id: str, max_chars: int) -> tuple[str, str, int]:
     """The claimed ``returned:<move id>`` seed: a digest of the turns the
-    chat ran on the removed machine, with its one-time card; ``('', '')``
+    chat ran on the removed machine, with its one-time card; ``('', '', 0)``
     when there are none (the session it resumes is current)."""
     from services.remote.chat_move import returned_notice
     from storage import remote_store
@@ -362,13 +371,14 @@ def _returned_digest(chat_id: str, move_id: str, max_chars: int) -> tuple[str, s
     digest = build_history_seed(chat_id, max_chars, since=since,
                                 preamble=_RETURNED_PREAMBLE) if since else ""
     if not digest:
-        return "", ""
+        return "", "", 0
     from_label = row.get("from_label") or "its previous place"
     to_label = row.get("to_label") or "the removed machine"
     notice = returned_notice(from_label, to_label, source=row.get("source") if row else None,
                              target=row.get("target") if row else None)
+    card = 0
     try:
-        task_store.add_chat_message(
+        card = task_store.add_chat_message(
             chat_id, "event", "",
             event_type=wire.SYSTEM,
             event_data=json.dumps({
@@ -384,7 +394,7 @@ def _returned_digest(chat_id: str, move_id: str, max_chars: int) -> tuple[str, s
                          chat_id)
     logger.info("history_seed: claimed the returned turns (%s chars) for chat=%s",
                 len(digest), chat_id)
-    return digest, notice
+    return digest, notice, card
 
 
 def mark_resume_refused(chat_id: str) -> None:
@@ -414,3 +424,21 @@ def consume_pending_seed(chat_id: str, cli_text: str) -> tuple[str, str]:
         return cli_text, ""
     new_text = f"{digest}\n\n{cli_text}" if digest else cli_text
     return new_text, notice
+
+
+def consume_pending_seed_card(chat_id: str, cli_text: str) -> tuple[str, int]:
+    """``consume_pending_seed`` for a caller whose turn may not run after
+    all: the prompt, and the id of the one-time card the claim wrote (0 for
+    none), which ``take_back_card`` removes once the caller puts the seed
+    back. Synchronous: on the chat's writer lane or the DB executor."""
+    digest, notice, card = _claim(chat_id, SEED_MAX_CHARS)
+    if not notice:
+        return cli_text, 0
+    return (f"{digest}\n\n{cli_text}" if digest else cli_text), card
+
+
+def take_back_card(chat_id: str, card: int) -> None:
+    """The card a claim wrote for a turn that did not run: the turn that
+    claims the seed again writes the one card. Synchronous."""
+    if card:
+        task_store.delete_chat_message_ranges(chat_id, [(card - 1, card)])

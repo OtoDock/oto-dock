@@ -20,8 +20,10 @@ from fastapi.testclient import TestClient
 
 from app import app
 from auth.providers import UserContext, get_current_user
+from core import drain
 from storage import database as task_store
 from storage.agents import agent_store
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -62,8 +64,8 @@ def _mk_task_chat(*, scope="agent", created_by=None, status="completed",
     task_store.create_run(run_id, task_id or f"t-{uuid.uuid4().hex[:8]}",
                           AGENT, "schedule", None, prompt,
                           scope=scope, created_by=created_by)
-    task_store.update_run(run_id, status=status, chat_id=cid,
-                          started_at="2026-07-12T00:00:00+00:00")
+    set_status(run_id, status=status, chat_id=cid,
+               started_at="2026-07-12T00:00:00+00:00")
     task_store.add_chat_message(cid, "user", prompt)
     return cid, run_id
 
@@ -110,6 +112,51 @@ def test_user_scope_creator_only_even_for_manager(temp_db, _as):
     assert client.patch(f"/v1/chats/{cid}", json={"title": "x"}).status_code == 403
     _as(EDITOR)
     assert client.patch(f"/v1/chats/{cid}", json={"title": "x"}).status_code == 200
+
+
+def test_an_admin_deletes_a_persons_run_chat_and_never_renames_it(temp_db, _as):
+    """The rule of the task itself (``auth/automations``): stopping is an
+    admin's at the dashboard, changing is its person's alone; the flags the
+    same."""
+    cid, _ = _mk_task_chat(scope="user", created_by="user-ed")
+    _as(ADMIN)
+    assert client.patch(f"/v1/chats/{cid}", json={"title": "x"}).status_code == 403
+    from api.agents.chats import can_mutate_chat
+    from auth import automations
+    chat = task_store.get_chat(cid)
+    assert can_mutate_chat(ADMIN, chat) and not can_mutate_chat(ADMIN, chat, act=automations.USE)
+    assert client.delete(f"/v1/chats/{cid}").status_code == 200
+
+
+def test_a_session_with_no_person_changes_no_runs_chat(temp_db):
+    from api.agents.chats import can_mutate_chat
+    from auth import automations
+    cid, _ = _mk_task_chat(scope="agent", created_by="user-ed")
+    chat = task_store.get_chat(cid)
+    nobody = UserContext(sub="session:s-1", email="", name="", role="agent", is_api_key=True,
+                         session_id="s-1", agent=chat["agent"])
+    assert not any(can_mutate_chat(nobody, chat, act=a) for a in (automations.USE, automations.STOP))
+
+
+def test_a_lane_is_judged_by_its_first_round_at_every_door(temp_db):
+    """The agent's own first round, a person's later one at their scope: the
+    rename, the delete and the list's flags read the first, as the drive rule
+    and the build do."""
+    from api.agents.chats import _stamp_mutation_flags, can_mutate_chat
+    from auth import automations
+    cid = str(uuid.uuid4())
+    task_store.create_chat(cid, f"task::{AGENT}", AGENT, origin="delegated")
+    for run_id, scope, by, at in (("r-first", "agent", AGENT, "2026-07-12T00:00:00+00:00"),
+                                  ("r-newer", "user", "user-ed", "2026-07-13T00:00:00+00:00")):
+        task_store.create_run(run_id, f"t-{run_id}", AGENT, "delegate", None, "go", task_type="delegate",
+                              scope=scope, created_by=by)
+        task_store.update_run(run_id, chat_id=cid, started_at=at)
+    chat = task_store.get_chat(cid)
+    assert not any(can_mutate_chat(EDITOR, chat, act=a) for a in (automations.USE, automations.STOP))
+    row = dict(chat)
+    _stamp_mutation_flags(EDITOR, [row])
+    assert not row["can_delete"] and not row["can_rename"]
+    assert can_mutate_chat(MANAGER, chat)
 
 
 def test_uuid_delegate_worker_follows_matrix(temp_db, _as):
@@ -177,7 +224,7 @@ def test_delete_blocked_while_run_live(temp_db, _as):
     cid, run_id = _mk_task_chat(created_by="user-ed", status="running")
     _as(MANAGER)
     assert client.delete(f"/v1/chats/{cid}").status_code == 409
-    task_store.update_run(run_id, status="completed")
+    set_status(run_id, status="completed")
     assert client.delete(f"/v1/chats/{cid}").status_code == 200
     # History-only: the run row survives for the admin audit pages.
     assert task_store.get_run(run_id) is not None
@@ -192,7 +239,7 @@ def test_delete_sees_pending_run_behind_completed_latest(temp_db, _as):
     pending = f"run-{uuid.uuid4().hex[:12]}"
     task_store.create_run(pending, "t-next", AGENT, "delegate", None, "next round",
                           scope="agent", created_by="user-ed")
-    task_store.update_run(pending, status="pending", chat_id=cid)
+    set_status(pending, status="pending", chat_id=cid)
     _as(MANAGER)
     assert client.delete(f"/v1/chats/{cid}").status_code == 409
 
@@ -211,7 +258,7 @@ def test_title_sanitization(temp_db, _as, monkeypatch):
     _as(EDITOR)
     # Bidi override + zero-width stripped; inner newline collapses to a space.
     r = client.patch(f"/v1/chats/{cid}",
-                     json={"title": "safe‮title​ one\ntwo"})
+                     json={"title": "safe\u202etitle\u200b one\ntwo"})
     assert r.status_code == 200
     assert r.json()["title"] == "safetitle one two"
     assert task_store.get_chat(cid)["title"] == "safetitle one two"
@@ -219,7 +266,7 @@ def test_title_sanitization(temp_db, _as, monkeypatch):
     assert calls[0][0][2] == "safetitle one two"
     # Invisible-only → 400 (never an empty title row).
     assert client.patch(f"/v1/chats/{cid}",
-                        json={"title": "​‮  "}).status_code == 400
+                        json={"title": "\u200b\u202e  "}).status_code == 400
     # 160-codepoint clip.
     r = client.patch(f"/v1/chats/{cid}", json={"title": "x" * 500})
     assert len(r.json()["title"]) == 160
@@ -331,8 +378,8 @@ def test_definition_rename_broadcasts_live_run_chats(temp_db, _as, monkeypatch):
     task_store.create_chat(live_cid, f"task::{AGENT}", AGENT)
     task_store.create_run(live, task_id, AGENT, "schedule", None, "p",
                           scope="agent", created_by="user-ed")
-    task_store.update_run(live, status="running", chat_id=live_cid,
-                          started_at="2026-07-12T01:00:00+00:00")
+    set_status(live, status="running", chat_id=live_cid,
+               started_at="2026-07-12T01:00:00+00:00")
     # A second live run whose chat has its own title (generated or renamed):
     # its rows lead with that title, so the task's new name is not sent to it.
     titled = f"run-{uuid.uuid4().hex[:12]}"
@@ -341,8 +388,8 @@ def test_definition_rename_broadcasts_live_run_chats(temp_db, _as, monkeypatch):
     task_store.update_chat(titled_cid, title="📦 Backup sweep", title_generated=True)
     task_store.create_run(titled, task_id, AGENT, "schedule", None, "p",
                           scope="agent", created_by="user-ed")
-    task_store.update_run(titled, status="running", chat_id=titled_cid,
-                          started_at="2026-07-12T01:00:00+00:00")
+    set_status(titled, status="running", chat_id=titled_cid,
+               started_at="2026-07-12T01:00:00+00:00")
     _as(EDITOR)
     r = client.patch(f"/v1/tasks/{task_id}", json={"name": "Renamed nightly"})
     assert r.status_code == 200, r.text
@@ -428,7 +475,7 @@ def test_rename_refusals_come_from_the_job(temp_db, monkeypatch):
     async def scenario():
         codes = []
         for who, target, title in ((EDITOR, "nope", "x"), (EDITOR2, cid, "x"),
-                                   (EDITOR, cid, "​")):
+                                   (EDITOR, cid, "\u200b")):
             with pytest.raises(HTTPException) as exc:
                 await api.update_chat(target, req=api.UpdateChatRequest(title=title), user=who)
             codes.append(exc.value.status_code)
@@ -561,12 +608,13 @@ def _rebinding_delete(monkeypatch, cid, late_sid):
 
     layer = FakeLayer()
     monkeypatch.setattr(session_manager, "find_layer_for_session", lambda s: layer)
-    real = chat_removal.close_chat_terminal
+    real, rebound = chat_removal._close_live, []
 
-    async def rebind_then_close(chat_id):
-        task_store.update_chat(chat_id, session_id=late_sid)
-        await real(chat_id)
-    monkeypatch.setattr(chat_removal, "close_chat_terminal", rebind_then_close)
+    async def rebind_then_close(chat):
+        if not rebound:
+            rebound.append(task_store.update_chat(chat["id"], session_id=late_sid))
+        await real(chat)
+    monkeypatch.setattr(chat_removal, "_close_live", rebind_then_close)
     return closed
 
 
@@ -709,7 +757,7 @@ def test_delete_waits_for_a_first_turn_still_enqueued(temp_db):
     from core.events import input_queue
     cid = str(uuid.uuid4())
     task_store.create_chat(cid, "user-ed", AGENT)
-    input_queue.hold_first_turn(cid)
+    input_queue.hold_first_turn(cid, "")
     try:
         with pytest.raises(HTTPException) as exc:
             asyncio.run(api.delete_chat(cid, user=EDITOR))
@@ -793,13 +841,12 @@ def test_a_failed_delete_lifts_the_mark_and_reloads_the_queue(temp_db, monkeypat
     from core.events import input_queue
     from core.events.common_events import TurnInput
     from services.agents import chat_removal
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     monkeypatch.setattr(input_queue, "VIEWER_GRACE_S", 0.0)
 
     async def _boom(chat):
         raise RuntimeError("the session's layer is gone")
-    monkeypatch.setattr(chat_removal, "close_chat_session", _boom)
+    monkeypatch.setattr(chat_removal, "_close_live", _boom)
     cid = str(uuid.uuid4())
     task_store.create_chat(cid, "user-ed", AGENT)
 
@@ -850,3 +897,55 @@ def test_a_new_shared_only_chat_carries_no_pick_below_the_editor_tier(temp_db, _
     _as(editor)
     r = client.post("/v1/chats", json={"agent": "so-new", "permission_mode": "autoReview"})
     assert task_store.get_chat(r.json()["chat"]["id"])["permission_mode"] == "autoReview"
+
+
+@pytest.mark.parametrize("shared_only", [True, False], ids=["shared-only", "shared-chat"])
+def test_a_shared_chat_is_deleted_during_a_turn_by_its_person_or_a_manager(temp_db, monkeypatch,
+                                                                         shared_only):
+    """Deleting a shared chat ends its running turn: another person is
+    refused with whose turn it is, the turn's person and a manager pass."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from api.agents import chats as api
+    from auth.path_policy import SecurityContext
+    from core.events.stream_pump import _active_pumps
+    from core.session import session_state
+    from core.session.visibility import shared_chat_owner
+    from services.agents import chat_removal
+    slug = f"agent-mut-shared-{shared_only}"
+    agent_store.create_agent(slug, "Shared Mut", default_scope="agent" if shared_only else "user",
+                             collaborative=not shared_only)
+    task_store.upsert_user("user-ed", "user-ed@test.com", "Edith", "member")
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username='edith' WHERE sub='user-ed'")
+        conn.commit()
+    cid = str(uuid.uuid4())
+    task_store.create_chat(cid, shared_chat_owner(slug), slug)
+    task_store.update_chat(cid, session_id="s-del")
+    session_state.set_session_mode("s-del", "default")
+    session_state.set_session_security("s-del", SecurityContext(
+        role="editor", username="edith", agent=slug, is_admin_agent=False))
+    _active_pumps[cid] = SimpleNamespace(is_done=False, session_id="s-del", chat_id=cid,
+                                         source_type="chat", convener=None)
+    removed: list[str] = []
+
+    async def _remove(chat):
+        removed.append(chat["id"])
+    monkeypatch.setattr(chat_removal, "remove_chat", _remove)
+    other = _user("user-ed2", agent_role="editor", agents=(slug,))
+    manager = _user("user-mgr", agent_role="manager", agents=(slug,))
+    try:
+        with pytest.raises(HTTPException) as refused:
+            asyncio.run(api.delete_chat(cid, user=other))
+        assert refused.value.status_code == 409
+        assert refused.value.detail == ("Edith is working in this chat. "
+                                        "You can delete the chat when the agent has finished.")
+        assert removed == []
+        assert asyncio.run(api.delete_chat(cid, user=manager)) == {"status": "ok"}
+        assert removed == [cid]
+    finally:
+        _active_pumps.pop(cid, None)

@@ -1,4 +1,4 @@
-"""Who receives an app's live frames (APPS.md "Live apps"), and who uses it
+"""Who receives an app's live frames, and who uses it
 for the ``app.audience`` platform method (``describe_audience``, uncached).
 
 One database job per fan-out: the users who may see the row, minus those
@@ -14,9 +14,12 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from auth import roles
-from storage import database as task_store, db_apps
+from services.apps import manifest as _mf, outside_reach, releases
+from storage import database as task_store
+from storage.apps import db_apps
 from storage.automation import notification_store
 from storage.identity import db_users
+from storage.pg import run_db
 from ws import wire_events as wire
 
 if TYPE_CHECKING:
@@ -50,8 +53,8 @@ AUDIENCE_LIST_MAX = 500
 
 
 def describe_audience(row: dict, *, names: bool = True) -> dict:
-    """Who uses the app, for the ``app.audience`` platform method (APPS.md
-    "Platform catalog"): the home agent's members at their row (a personal
+    """Who uses the app, for the ``app.audience`` platform method:
+    the home agent's members at their row (a personal
     app's owner alone, as its manager), every agent a share placed it in
     with its members at the capped role, and the live person shares at
     their cap, each with the way they got in (``via``). Read now, never
@@ -125,7 +128,7 @@ def _compute(row: dict) -> list[str]:
     else:
         agent_rows = {r["sub"]: r["agent_role"] for r in db_users.get_agent_users(agent)}
         candidates = (set(agent_rows) | admins) - task_store.hidden_for_users(row.get("id") or "")
-    # People a share admits (SHARING.md): the person grantees who have not
+    # People a share admits: the person grantees who have not
     # hidden the app, and the members of every agent an agent or department
     # share places it in, minus their hide there; a grantee of a Dock pin
     # still has to pass its chat below.
@@ -162,7 +165,7 @@ def _compute(row: dict) -> list[str]:
 def app_access(row: dict, user: UserContext) -> bool:
     """May ``user`` see/serve this app? Personal rows → owner only; shared
     rows → anyone assigned to the agent; a live internal share grants
-    either (SHARING.md); admin always. A chat- or project-scoped pin is
+    either; admin always. A chat- or project-scoped pin is
     additionally reachable only from its scope (``_scope_access``), grant or
     not. Reads the DB for scoped rows and for non-member callers — call it
     off the loop (``_visible_row``)."""
@@ -171,15 +174,20 @@ def app_access(row: dict, user: UserContext) -> bool:
     # bearer resolves to its user, who may belong to other agents too.
     if user.is_session and (row.get("agent") or "") != (user.agent or ""):
         return False
+    # An app paused with its agent waits for everyone, an admin too: the
+    # page's answer says why.
+    if db_apps.app_agent_paused(row):
+        return False
     if user.is_admin:
         return True
-    # A personal app whose owner lost the agent is dormant (APPS.md
-    # "Lifecycle"): to the owner, a grantee and the render alike it is gone.
-    if db_apps.personal_row_dormant(row):
+    # A personal app whose owner lost the agent is dormant:
+    # to the owner, a grantee and the render alike it is gone.
+    if db_apps.app_row_dormant(row):
         return False
     # The platform's own headless render sees the one app it was minted for
-    # (auth/render_principal.py), whatever the row's scope.
-    if user.render_app and user.render_app == row.get("id"):
+    # (auth/render_principal.py), whatever the row's scope; drawn as a
+    # person, it sees what that person sees.
+    if user.render_app and user.render_app == row.get("id") and not user.render_person:
         return True
     if row.get("username"):
         direct = (row.get("owner_sub") or "") == user.sub
@@ -192,7 +200,7 @@ def app_access(row: dict, user: UserContext) -> bool:
 
 def _granted(row: dict, user: UserContext) -> bool:
     """A live share admits the viewer: their own person share, or an agent
-    or department placement on an agent they hold (SHARING.md)."""
+    or department placement on an agent they hold."""
     from storage.sharing import share_store
     app_id = row.get("id") or ""
     if share_store.internal_grant("app", app_id, user.sub) is not None:
@@ -232,3 +240,75 @@ async def announce_deploy(row: dict, release: int, *, file_updated: bool = True)
              "actions_sig": task_store.manifest_sig(row)}
     subs = await asyncio.to_thread(app_audience, row)
     return sum(notification_manager.push_live(sub, frame) for sub in subs)
+
+
+def notice_floor(row: dict, waiting: str = "", *, manager: bool = False, lowers: bool = False,
+                 keys: bool = False) -> str:
+    """The role a shared app's waiting release is told to: the managers for a
+    key with no value (``waiting``: they set it), else the role
+    ``outside_reach.approver_role`` names for the release's reasons and its
+    steps. Synchronous."""
+    return roles.MANAGER if waiting else outside_reach.approver_role(
+        needs=manager, lowers=lowers, keys=keys, steps=_mf.steps_need_manager(row))
+
+
+async def _notify_pending(row: dict, n: int, waiting: str = "", *, lowers: bool = False,
+                          adds_server: bool = False, manager: bool = False, again: bool = False,
+                          keys_reason: str = "", told: str = "", folder_changed: bool = False) -> None:
+    """Tell who may approve release ``n`` of ``row`` that it waits: its owner,
+    or the agent's people at the role ``outside_reach.approver_role`` names
+    (its managers for a release that waits for one, ``manager``, turns the
+    app's approval off, ``lowers``, or takes the app's secrets to a program
+    no person approved with them, ``keys_reason``), and every admin when
+    nobody on the agent holds that role. A release that waits for a key with
+    no value (``waiting``) tells those who may set it: the managers. ``told``:
+    the people at that role or above heard of this waiting release already,
+    so only those below it are told. ``again``: a roll back brought it back
+    and its manifest waits again, so the card has nothing to reject.
+    ``folder_changed``: the release is not the tree an import wrote."""
+    from services.notifications.notification_manager import fire_notification
+    from storage.identity import db_users
+    if row.get("username"):
+        targets = [row.get("owner_sub") or ""]
+    else:
+        floor = notice_floor(row, waiting, manager=manager, lowers=lowers, keys=bool(keys_reason))
+        targets = [u["sub"] for u in await run_db(db_users.get_agent_users, row["agent"])
+                   if roles.meets_floor(u.get("agent_role"), floor)
+                   and not (told and roles.meets_floor(u.get("agent_role"), told))]
+        if told and not targets:
+            return
+    title = f"Release {n} of {row.get('title') or row.get('slug')} is waiting for approval"
+    body = "Open the app to see what changed and approve or reject the release."
+    if folder_changed:
+        body = ("The app's files changed while this copy was made. "
+                "Open the app to see what changed and approve or reject it.")
+    if adds_server:
+        body = "This release of the app runs its own program on your OtoDock. Open the app to approve or reject it."
+    if keys_reason == releases.SECRETS_PROGRAM:
+        body = ("This release changes the app's own program, and the app holds secrets. "
+                "Open the app to see which files changed and approve or reject it.")
+    elif keys_reason == releases.SECRETS_GIVEN:
+        body = ("This release gives secrets to an app whose live release holds none. "
+                "Open the app to see its program and approve or reject it.")
+    elif keys_reason == releases.SECRETS_DECLARED:
+        body = ("This release changes how the app's secrets reach its own program. "
+                "Open the app to see what changed and approve or reject it.")
+    if again:
+        body = "A roll back brought this release back. Open the app to approve what it may do again."
+    if manager:
+        waits = await run_db(outside_reach.manager_waits, row)
+        body = f"{waits} Open the app to {'approve it' if again else 'approve or reject it'}."
+    if lowers:
+        body = ("This release turns off approval for every deploy: approving it lets later "
+                "deploys of the app go live without asking.")
+    if waiting:
+        body = f"{waiting}: set it in the app's settings, then approve the release."
+    if not row.get("username") and not any(targets):
+        # Nobody on the agent holds the role: an admin approves it.
+        await fire_notification(title, body, severity="info", scope="admin", source="app",
+                                source_id=row["id"], agent_slug=row["agent"], href=f"/apps/{row['id']}")
+        return
+    for sub in [t for t in targets if t]:
+        await fire_notification(title, body, severity="info", scope="user", target=sub,
+                                source="app", source_id=row["id"], agent_slug=row["agent"],
+                                href=f"/apps/{row['id']}")

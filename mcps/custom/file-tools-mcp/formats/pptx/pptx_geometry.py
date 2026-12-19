@@ -162,6 +162,16 @@ class Frame:
 
 
 @dataclass
+class TableRow:
+    """A table row as it draws: its stored height, and each cell's text width
+    (the cell's columns less its side margins), paragraphs and top plus
+    bottom margins, all in EMU. A merged-away cell and a cell spanning rows
+    are left out."""
+    height_emu: int
+    cells: list[tuple[int, list[Paragraph], int]]
+
+
+@dataclass
 class ChartInfo:
     type: str
     title: str
@@ -195,6 +205,7 @@ class Shape:
     frame: Frame | None
     paragraphs: list[Paragraph]
     table: list[list[str]] | None = None
+    table_rows: list[TableRow] | None = None
     chart: ChartInfo | None = None
     gradient: Gradient | None = None    # a gradient fill's stops and direction
     fill_alpha: float = 1.0             # the fill's opacity (an alpha on its colour), 0-1
@@ -839,20 +850,38 @@ def _fill_alpha(el: Any) -> float:
     return max(alphas, default=1.0)
 
 
-def _table(el: Any) -> list[list[str]]:
+def _table(el: Any, sources: _TextSources, ctx: _Context) -> tuple[list[list[str]], list[TableRow]]:
+    """A table's text, row by row and cell by cell, and its rows as they draw
+    (``TableRow``), from one walk of its rows."""
     tbl = el.find(f"{_qn('a:graphic')}/{_qn('a:graphicData')}/{_qn('a:tbl')}")
-    rows = []
     if tbl is None:
-        return rows
+        return [], []
+    grid = tbl.find(_qn("a:tblGrid"))
+    columns = [] if grid is None else [_int(c.get("w")) for c in grid.iterchildren(_qn("a:gridCol"))]
+    left, top, right, bottom = DEFAULT_INSETS
+    texts: list[list[str]] = []
+    rows: list[TableRow] = []
     for tr in tbl.iterchildren(_qn("a:tr")):
+        row_text: list[str] = []
         cells = []
-        for tc in tr.iterchildren(_qn("a:tc")):
+        for column, tc in enumerate(tr.iterchildren(_qn("a:tc"))):
             body = tc.find(_qn("a:txBody"))
-            paras = [] if body is None else ["".join(t.text or "" for t in p.iter(_qn("a:t")))
-                                             for p in body.iterchildren(_qn("a:p"))]
-            cells.append("\n".join(paras).strip("\n"))
-        rows.append(cells)
-    return rows
+            ps = [] if body is None else list(body.iterchildren(_qn("a:p")))
+            row_text.append("\n".join("".join(t.text or "" for t in p.iter(_qn("a:t"))) for p in ps).strip("\n"))
+            if tc.get("hMerge") in _TRUE or tc.get("vMerge") in _TRUE or _int(tc.get("rowSpan"), 1) > 1:
+                continue
+            width = sum(columns[column:column + max(1, _int(tc.get("gridSpan"), 1))])
+            tc_pr = tc.find(_qn("a:tcPr"))
+
+            def margin(name: str, default: int, tc_pr: Any = tc_pr) -> int:
+                return default if tc_pr is None else _int(tc_pr.get(name), default)
+
+            cells.append((width - margin("marL", left) - margin("marR", right),
+                          [_paragraph(p, sources, ctx.colors, ctx.theme) for p in ps],
+                          margin("marT", top) + margin("marB", bottom)))
+        texts.append(row_text)
+        rows.append(TableRow(_int(tr.get("h")), cells))
+    return texts, rows
 
 
 def _chart(el: Any, slide: Any) -> ChartInfo | None:
@@ -922,12 +951,14 @@ def _shape(el: Any, ctx: _Context, transform: _Transform, index: int | None, gro
         paragraphs = [_paragraph(p, sources, ctx.colors, ctx.theme) for p in body.iterchildren(_qn("a:p"))]
     fill, gradient = (_shape_fill(el, [el, layout_el, master_el] if ph is not None else [el], ctx.colors, ctx.theme)
                    if kind not in (KIND_GROUP, KIND_CONNECTOR, KIND_CHART, KIND_TABLE, KIND_GRAPHIC) else (None, None))
+    table = _table(el, sources, ctx) if kind == KIND_TABLE else None
     shape = Shape(
         slide_index=ctx.slide_index, shape_id=shape_id,
         name=c_nv_pr.get("name", "") if c_nv_pr is not None else "",
         index=index, z=z, kind=kind, placeholder=placeholder, preset=preset, box=box, box_source=source,
         group_id=group_id, fill=fill, frame=frame, paragraphs=paragraphs,
-        table=_table(el) if kind == KIND_TABLE else None,
+        table=table[0] if table else None,
+        table_rows=table[1] if table else None,
         chart=_chart(el, ctx.slide) if kind == KIND_CHART else None,
         gradient=gradient,
         fill_alpha=_fill_alpha(el),

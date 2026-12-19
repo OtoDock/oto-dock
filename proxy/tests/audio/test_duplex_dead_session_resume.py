@@ -1,4 +1,4 @@
-"""Voice-path auto-resume on a dead CLI process (incident 2026-08-12).
+"""Voice-path auto-resume on a dead CLI process.
 
 Two layers under test:
 
@@ -18,7 +18,7 @@ import pytest
 import ws.duplex as ws_duplex
 import ws.duplex_attach as duplex_attach
 import ws.headless_resume as headless_resume
-from core.execution_layer import ResumeVerdict
+from core.execution_layer import RECONNECT_WAIT_S, ResumeVerdict
 
 
 class FakeWebSocket:
@@ -206,7 +206,12 @@ async def test_replaced_session_is_adopted_not_resurrected(temp_db, monkeypatch)
             return session_id == "sid-dead"  # only the stale one is dead
 
     bridge = _bridge()
-    st = _attach_state(_PerSidLayer())
+    layer = _PerSidLayer()
+    st = _attach_state(layer)
+
+    async def _the_chats(_bridge, _chat):
+        return layer
+    monkeypatch.setattr(duplex_attach, "_chat_layer", _the_chats)
 
     async def _never(chat_id, dead_sid, layer, *, user_sub):
         raise AssertionError("heal must adopt the replacement, not respawn")
@@ -221,13 +226,14 @@ async def test_replaced_session_is_adopted_not_resurrected(temp_db, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_grace_held_session_is_not_healed(monkeypatch):
+async def test_grace_held_session_is_not_healed(temp_db, monkeypatch):
     """A satellite inside reconnect grace reads process-dead but is
     'reconnecting' — the heal must not respawn (it would abandon the
     machine-side session over a 10s WS blip). The grace is the holder's
     answer (``live_session``). A machine that does not come back within
     the wait gets no turn either: the speaker hears that it is away."""
     from core.session import session_manager
+    _make_chat(temp_db)
     bridge = _bridge()
     layer = _ProbeLayer(process_dead=True)
     st = _attach_state(layer)
@@ -356,7 +362,7 @@ async def test_a_voice_turn_on_a_session_its_away_compute_machine_holds_hears_th
     with caplog.at_level(logging.INFO):
         await duplex_attach.run_utterance(bridge, {"turn": 6, "text": "are you there"})
 
-    assert holder.waits == ([{}] if recent else [{"timeout": 0.0}])
+    assert holder.waits == [{"timeout": RECONNECT_WAIT_S if recent else 0.0}]
     assert dispatched == {} and st.session_id == "sid-live" and st.active_turn is None
     assert bridge.engine_ws.sent == [{
         "type": "error", "turn": 6,
@@ -464,6 +470,45 @@ async def test_a_reading_taken_while_the_machine_was_away_is_its_holders(temp_db
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["away", "dead"])
+async def test_a_voice_turn_whose_chat_starts_fresh_on_a_paired_computer_asks_no_compute_machine(
+        temp_db, monkeypatch, held):
+    """The chat's row holds no session, so its next start is fresh, while
+    the voice conversation still holds its old one. The agent's place is a
+    connected paired computer and no compute machine serves. Neither look of
+    the turn answers with the compute sentence: a session a machine holds
+    away hears that the machine is not connected, and a dead one is started
+    again."""
+    from core import placement
+    from services.remote import remote_status
+    from tests._compute import serve_none
+    temp_db.create_chat("chat-1", "user-admin", "agent-a", "auto", execution_path="claude-code-cli")
+    monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **kw: ("m-office", None))
+    bridge = _bridge()
+    healed: list = []
+    if held == "away":
+        _attach_state(_held_by_a_machine_that_is_away(monkeypatch, recent=False), sid="sid-live")
+    else:
+        serve_none(monkeypatch)
+        _attach_state(_ProbeLayer(process_dead=True))
+
+        async def _heal(chat_id, dead_sid, layer, *, user_sub):
+            healed.append(dead_sid)
+            return headless_resume.HeadlessSpawn(session_id="sid-new", layer=_ProbeLayer(), resumed=False)
+        monkeypatch.setattr(headless_resume, "resume_dead_session_headless", _heal)
+    dispatched = _capture_dispatch(monkeypatch)
+
+    await duplex_attach.run_utterance(bridge, {"turn": 7, "text": "are you there"})
+
+    said = [f["data"]["message"] for f in bridge.engine_ws.sent if f.get("type") == "error"]
+    assert placement.NO_COMPUTE_SENTENCE not in said
+    if held == "away":
+        assert said == ["The machine running this chat is not connected. Try again in a few minutes."]
+    else:
+        assert healed == ["sid-dead"] and dispatched["sid"] == "sid-new"
+
+
+@pytest.mark.asyncio
 async def test_a_voice_turn_rides_a_chat_pinned_to_a_paired_computer(temp_db, monkeypatch):
     """The chat's pin decides, not the agent's target (the platform here):
     the paired computer's session is the turn's, nothing is rebuilt."""
@@ -491,7 +536,8 @@ async def test_a_voice_turn_rides_a_chat_pinned_to_a_paired_computer(temp_db, mo
 
 
 @pytest.mark.asyncio
-async def test_live_session_skips_heal(monkeypatch):
+async def test_live_session_skips_heal(temp_db, monkeypatch):
+    _make_chat(temp_db)
     bridge = _bridge()
     st = _attach_state(_ProbeLayer())
 
@@ -507,7 +553,9 @@ async def test_live_session_skips_heal(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_probe_failure_fails_toward_alive(monkeypatch):
+async def test_probe_failure_fails_toward_alive(temp_db, monkeypatch):
+    _make_chat(temp_db)
+
     class _BrokenProbeLayer(_ProbeLayer):
         async def is_session_process_dead(self, session_id):
             raise RuntimeError("probe RPC failed")
@@ -593,6 +641,101 @@ def _patch_seam(monkeypatch, spawn_layer, *, interactive=False):
 def _make_chat(task_store, chat_id="chat-1", sid="sid-dead", **kw):
     task_store.create_chat(chat_id, "user-admin", "agent-a", "auto", **kw)
     task_store.update_chat(chat_id, session_id=sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["started", "refused"])
+async def test_the_heal_reads_as_a_person_opening_the_chat(temp_db, monkeypatch, ends):
+    """While the heal waits for a one-shot wake of the chat, a background
+    wake still waiting for its slot gives way to it, as it does to a person
+    opening the chat; the mark goes once the heal is over, however it ends."""
+    from core.session import dead_session, warmup_registry
+    from services.scheduler import wake_session
+    _make_chat(temp_db)
+    _patch_seam(monkeypatch, _SpawnLayer(), interactive=ends == "refused")
+    seen: list[bool] = []
+    real = dead_session.settle_dead
+
+    async def _settle(*a, **kw):
+        seen.append(wake_session._wake_superseded("sid-wake", "chat-1"))
+        return await real(*a, **kw)
+    monkeypatch.setattr(dead_session, "settle_dead", _settle)
+    if ends == "started":
+        await headless_resume.resume_dead_session_headless(
+            "chat-1", "sid-dead", _SeamLayer(resumable=True), user_sub="user-admin")
+    else:
+        with pytest.raises(headless_resume.ResumeUnavailable):
+            await headless_resume.resume_dead_session_headless(
+                "chat-1", "sid-dead", _SeamLayer(resumable=True), user_sub="user-admin")
+    assert seen == [True]
+    assert warmup_registry.get("chat-1") is None
+    assert not wake_session._wake_superseded("sid-wake", "chat-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["started", "refused"])
+@pytest.mark.parametrize("queued", [True, False], ids=["a-message-waits", "nothing-waits"])
+async def test_what_a_person_sent_during_the_heal_goes_out_after_it(temp_db, monkeypatch, ends, queued):
+    """A message sent while the heal got the chat ready waits in its queue
+    behind it (the chat reads as getting ready), and the queue is armed once
+    the heal is over, however it ends."""
+    from core.events import input_queue
+    from core.events.common_events import TurnInput
+    from core.session import dead_session
+    input_queue._registry.clear()
+    _make_chat(temp_db)
+    _patch_seam(monkeypatch, _SpawnLayer(), interactive=ends == "refused")
+    armed: list[str] = []
+    monkeypatch.setattr(input_queue, "arm", lambda chat_id, **kw: armed.append(chat_id))
+    real = dead_session.settle_dead
+
+    async def _settle(*a, **kw):
+        assert input_queue.getting_ready("chat-1")
+        if queued:
+            input_queue.get("chat-1").items.append(input_queue.QueuedInput(
+                queue_id="q-heal", chat_id="chat-1", author_sub="user-admin",
+                item=TurnInput("and then this")))
+        return await real(*a, **kw)
+    monkeypatch.setattr(dead_session, "settle_dead", _settle)
+    try:
+        if ends == "started":
+            await headless_resume.resume_dead_session_headless(
+                "chat-1", "sid-dead", _SeamLayer(resumable=True), user_sub="user-admin")
+        else:
+            with pytest.raises(headless_resume.ResumeUnavailable):
+                await headless_resume.resume_dead_session_headless(
+                    "chat-1", "sid-dead", _SeamLayer(resumable=True), user_sub="user-admin")
+        assert armed == (["chat-1"] if queued else [])
+    finally:
+        input_queue._registry.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_opens_the_chat_during_the_heal_waits_for_nothing(temp_db, monkeypatch):
+    """A page that opens the chat while the heal runs joins its entry as a
+    warm-up's listener (``dashboard_chat_resume._resume_inflight``: the
+    history, no warm-up event to replay). The heal sends that page nothing
+    and leaves no entry, so the page shows the history with no "Getting
+    ready" and its next open of the chat, the one the healed turn's
+    streaming status makes it send, attaches to that turn as on any chat."""
+    from core.session import dead_session, warmup_registry
+    _make_chat(temp_db)
+    _patch_seam(monkeypatch, _SpawnLayer())
+    frames: list[dict] = []
+
+    async def _page(frame):
+        frames.append(frame)
+    real = dead_session.settle_dead
+
+    async def _settle(*a, **kw):
+        entry = await warmup_registry.attach_listener("chat-1", _page)
+        assert entry is not None and entry.event_history == []
+        return await real(*a, **kw)
+    monkeypatch.setattr(dead_session, "settle_dead", _settle)
+    await headless_resume.resume_dead_session_headless(
+        "chat-1", "sid-dead", _SeamLayer(resumable=True), user_sub="user-admin")
+    await warmup_registry.drain_listeners()
+    assert frames == [] and warmup_registry.get("chat-1") is None
 
 
 @pytest.mark.asyncio
@@ -726,48 +869,24 @@ async def test_seam_waits_for_an_inflight_wake_before_resuming(temp_db, monkeypa
 # --- the chat's claim: voice takes turns with the other starters ------------
 
 @pytest.mark.asyncio
-async def test_an_utterance_waits_for_another_starter_then_starts(temp_db, monkeypatch):
+async def test_an_utterance_waits_for_the_turn_another_starter_brings(temp_db, monkeypatch):
     """A queued message's delivery holds the chat while it brings its turn
-    up: the utterance waits for it, never a second turn beside it."""
-    import asyncio
-
+    up: the utterance waits in the chat's queue for that turn, as a typed
+    message would, never a second turn beside it, and the socket is not
+    held for it."""
     from core.events import input_queue
     input_queue._registry.clear()
+    monkeypatch.setattr(input_queue, "arm", lambda cid, **kw: None)
     _make_chat(temp_db)
     bridge = _bridge()
     _attach_state(_ProbeLayer())
     dispatched = _capture_dispatch(monkeypatch)
     q = input_queue.get("chat-1")
     held = q.try_claim()
-
-    async def _release_soon():
-        await asyncio.sleep(0.3)
-        q.release(held)
-    releaser = asyncio.create_task(_release_soon())
     await duplex_attach.run_utterance(bridge, {"turn": 1, "text": "hello"})
-    await releaser
-    assert dispatched["text"] == "hello"
-    # The utterance's own claim is released once its turn started.
-    assert not q.claimed
-    input_queue._registry.clear()
-
-
-@pytest.mark.asyncio
-async def test_an_utterance_the_chat_stays_busy_for_says_so(temp_db, monkeypatch):
-    from core.events import input_queue
-    input_queue._registry.clear()
-    monkeypatch.setattr(duplex_attach, "_CLAIM_WAIT_S", 0.2)
-    _make_chat(temp_db)
-    bridge = _bridge()
-    _attach_state(_ProbeLayer())
-    dispatched = _capture_dispatch(monkeypatch)
-    q = input_queue.get("chat-1")
-    held = q.try_claim()
-    await duplex_attach.run_utterance(bridge, {"turn": 2, "text": "hello"})
     assert dispatched == {}
-    assert bridge.engine_ws.sent[-1] == {"type": "error", "turn": 2,
-                                         "data": {"message": duplex_attach._BUSY_LINE}}
-    assert q.claimed
+    assert [(qi.author_sub, qi.item.text, qi.item.spoken) for qi in q.items] == [("user-admin", "hello", True)]
+    assert bridge.engine_ws.sent == [] and q.holds(held)
     q.release(held)
     input_queue._registry.clear()
 
@@ -789,3 +908,20 @@ async def test_seam_resumes_in_a_mode_the_chats_engine_offers(temp_db, monkeypat
     from core.events import chat_writer
     await chat_writer.drain("chat-1", timeout=5)
     assert temp_db.get_chat("chat-1")["permission_mode"] == runs
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_turn_holds_the_chat_for_its_speaker(temp_db, monkeypatch):
+    """From its claim to its turn, the chat is the speaker's."""
+    from core.events import input_queue
+    _make_chat(temp_db)
+    bridge = _bridge()
+    st = _attach_state(_ProbeLayer())
+    st.context_injected = True
+    seen: list = []
+
+    async def _fake_new_turn(bridge, st, turn, text, barge_in_chars):
+        seen.append(input_queue.claimed_for("chat-1"))
+    monkeypatch.setattr(duplex_attach, "_run_new_turn", _fake_new_turn)
+    await duplex_attach.run_utterance(bridge, {"turn": 9, "text": "hello"})
+    assert seen == [("user-admin", "")]

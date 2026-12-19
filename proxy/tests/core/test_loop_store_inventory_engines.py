@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from core import placement
 from core.events.common_events import DONE, METADATA, TEXT, CommonEvent
 from core.layers.providers.base import (
     ProviderAdapter,
@@ -23,6 +24,7 @@ from core.layers.providers.base import (
     ProviderUsage,
 )
 from core.layers.providers.registry import register_adapter
+from services.meetings import meeting_failure, meeting_notes, meeting_turns
 from tests._engines import stub_builder as _builder
 from tests.core.test_loop_store_inventory import _check, _record
 
@@ -35,6 +37,11 @@ _CODEX_MODEL = "gpt-inv-1"
 # (input, output, cache write, cache read) per 1M tokens.
 _DIRECT_RATES = dict(pricing_input=4.0, pricing_output=8.0, pricing_cache_write=0.0, pricing_cache_read=0.0)
 _CODEX_RATES = dict(pricing_input=2.0, pricing_output=6.0, pricing_cache_write=0.0, pricing_cache_read=0.0)
+
+
+#: The compute machine every session runs on (a start with none is a caller's error).
+COMPUTE = placement.PlacementCapabilities(kind=placement.KIND_COMPUTE, machine_id="c-1", label="Compute one",
+                                          satellite_version="0.5.173")
 
 
 def _set_username(sub: str, username: str) -> None:
@@ -337,6 +344,7 @@ def test_direct_session_start(temp_db, monkeypatch, loop_db_guard):
 
 @pytest.mark.asyncio
 async def test_the_direct_layer_hands_its_model_to_the_session(monkeypatch, tmp_path):
+    from auth.path_policy import SecurityContext
     from core.execution_layer import AgentConfig
     from core.layers.direct import layer as direct_layer
     from core.sandbox import sandbox as sb
@@ -353,7 +361,9 @@ async def test_the_direct_layer_hands_its_model_to_the_session(monkeypatch, tmp_
     monkeypatch.setattr(sb, "SandboxBuilder", _builder)
     monkeypatch.setattr(direct_layer, "_record_session_use", lambda *a, **k: None)
     await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-model", AgentConfig(
-        agent_name="ag", model=_DIRECT_MODEL, sandbox_host_claude_dir=str(tmp_path)))
+        agent_name="ag", model=_DIRECT_MODEL, sandbox_host_claude_dir=str(tmp_path),
+        security_context=SecurityContext(role="editor", username="alice", agent="ag", is_admin_agent=False,
+                                         placement=COMPUTE)))
     assert seen["model"] == _DIRECT_MODEL
 
 
@@ -449,7 +459,7 @@ def test_cli_terminal_environment(ssh_hosts_installed, tmp_path, loop_db_guard, 
         client_type="interactive_cli", permission_mode="default", interactive=True,
         sandbox_host_claude_dir=str(claude_dir),
         security_context=SecurityContext(role="manager", username=USERNAME, agent=AGENT,
-                                         is_admin_agent=False, session_scope="user"))
+                                         is_admin_agent=False, session_scope="user", placement=COMPUTE))
     recorded, plan = _spawn_plan(loop_db_guard, CLIExecutionLayer(), "sess-env-cli", cfg)
     _check("cli terminal environment", recorded)
     assert _token_owner(plan.env) == ADMIN
@@ -473,7 +483,7 @@ def test_codex_daemon_environment(env_person, tmp_path, loop_db_guard):
         sandbox_host_claude_dir=str(codex_dir),
         credential_env={"PROXY_API_KEY": create_session_token(sid, AGENT, ADMIN)},
         security_context=SecurityContext(role="manager", username=USERNAME, agent=AGENT,
-                                         is_admin_agent=False, session_scope="user"))
+                                         is_admin_agent=False, session_scope="user", placement=COMPUTE))
     recorded, plan = _spawn_plan(loop_db_guard, CodexCLIExecutionLayer(), sid, cfg)
     _check("codex daemon environment", recorded)
     assert _token_owner(plan.env) == ADMIN
@@ -490,7 +500,7 @@ def test_codex_terminal_environment(ssh_hosts_installed, tmp_path, loop_db_guard
         client_type="interactive_cli", permission_mode="default", interactive=True,
         sandbox_host_claude_dir=str(codex_dir),
         security_context=SecurityContext(role="manager", username=USERNAME, agent=AGENT,
-                                         is_admin_agent=False, session_scope="user"))
+                                         is_admin_agent=False, session_scope="user", placement=COMPUTE))
     recorded, plan = _spawn_plan(loop_db_guard, CodexCLIExecutionLayer(), "sess-env-codex", cfg)
     _check("codex terminal environment", recorded)
     assert _token_owner(plan.env) == ADMIN
@@ -521,7 +531,7 @@ def test_direct_layer_start(env_person, monkeypatch, tmp_path, loop_db_guard):
         permission_mode="default", sandbox_host_claude_dir=str(claude_dir),
         extra_env={"_API_KEY": "k", "_PROVIDER": _DIRECT_PROVIDER},
         security_context=SecurityContext(role="manager", username=USERNAME, agent=AGENT,
-                                         is_admin_agent=False, session_scope="user"))
+                                         is_admin_agent=False, session_scope="user", placement=COMPUTE))
     try:
         recorded = _record(loop_db_guard, lambda: direct_layer.DirectLLMExecutionLayer().start_session("sess-env-direct", cfg))
         assert direct._direct_sessions["sess-env-direct"].model == _DIRECT_MODEL
@@ -562,13 +572,16 @@ def test_meeting_turn_prompts(temp_db, monkeypatch, loop_db_guard):
         jobs.append(getattr(fn, "__name__", repr(fn)))
         return await real_run_db(fn, *a, **kw)
     monkeypatch.setattr(MO, "run_db", counting_run_db)
+    monkeypatch.setattr(meeting_failure, "run_db", counting_run_db)
+    monkeypatch.setattr(meeting_notes, "run_db", counting_run_db)
+    monkeypatch.setattr(meeting_turns, "run_db", counting_run_db)
     prompts: dict = {}
     real_build = MO.build_turn_prompt
 
     def noting_build(meeting, slug, *a, **kw):
         prompts[slug] = real_build(meeting, slug, *a, **kw)
         return prompts[slug]
-    monkeypatch.setattr(MO, "build_turn_prompt", noting_build)
+    monkeypatch.setattr(meeting_turns, "build_turn_prompt", noting_build)
     queue_of: dict = {}
 
     async def live():
@@ -681,43 +694,42 @@ def _app_item(tmp_path: Path, slug: str, visibility: str) -> SimpleNamespace:
 
 def test_seed_shared_approver(app_rig, loop_db_guard):
     item = _app_item(app_rig.tmp_path, "board", "agent")
-    template = SimpleNamespace(slug="ops", version="1.0.0", apps=[item])
-    data = {"consent": {"apps": {"board": {"sig": "sig-1", "by": ADMIN}}}}
-    out: dict = {}
-
-    async def seed():
-        out.update(await app_rig.seeder.seed_shared(AGENT, template, data))
-
-    _check("seed shared approver", _record(loop_db_guard, seed))
-    assert out["seeded"] == ["board"] and app_rig.approvals == [ADMIN]
-
-
-def _stored_user_copy(app_rig, monkeypatch) -> dict:
-    """The record of a per-user app and its stored seed."""
-    seeder = app_rig.seeder
-    item = _app_item(app_rig.tmp_path, "home", "user")
-    template = SimpleNamespace(slug="ops", version="1.0.0", apps=[item])
-    monkeypatch.setattr(seeder, "load_template_from_dict", lambda data: template)
-    source = seeder.seed_source_dir(AGENT, "home")
-    source.mkdir(parents=True)
-    return {"slug": "ops", "version": "1.0.0", "consent": {"apps": {"home": {"sig": "sig-1", "by": ADMIN}}}}
-
-
-def test_seed_user_copy_approver(app_rig, monkeypatch, loop_db_guard):
-    data = _stored_user_copy(app_rig, monkeypatch)
+    record = {"slug": "board", "template": "ops", "version": "1.0.0", "kind": "agent",
+              "consent": {"sig": "sig-1", "by": ADMIN}}
     out: list = []
 
     async def seed():
-        out.append(await app_rig.seeder.seed_user_copy(AGENT, ADMIN, "home", data=data))
+        out.append(await app_rig.seeder.seed_shared_copy(AGENT, item, record))
+
+    _check("seed shared approver", _record(loop_db_guard, seed))
+    assert out[0][0] == "seeded" and app_rig.approvals == [ADMIN]
+
+
+def _stored_user_copy(app_rig, monkeypatch) -> dict:
+    """The record of a per-user app and its stored seed; a read of the
+    record answers it."""
+    seeder = app_rig.seeder
+    source = seeder.seed_source_dir(AGENT, "home", "user")
+    source.mkdir(parents=True)
+    record = {"slug": "home", "template": "ops", "entry": "", "version": "1.0.0", "kind": "user",
+              "item": {"slug": "home", "sig": "sig-1", "tree_sha": ""}, "consent": {"sig": "sig-1", "by": ADMIN}}
+    monkeypatch.setattr(seeder.db_catalog_apps, "get", lambda agent, slug: record)
+    return record
+
+
+def test_seed_user_copy_approver(app_rig, monkeypatch, loop_db_guard):
+    _stored_user_copy(app_rig, monkeypatch)
+    out: list = []
+
+    async def seed():
+        out.append(await app_rig.seeder.seed_user_copy(AGENT, ADMIN, "home"))
 
     _check("seed user copy approver", _record(loop_db_guard, seed))
     assert out[0][0] == "seeded" and app_rig.approvals == [ADMIN]
 
 
 def test_restore_approver(app_rig, monkeypatch, loop_db_guard):
-    from storage.agents import agent_store
-    data = _stored_user_copy(app_rig, monkeypatch)
-    agent_store.set_community_template_data(AGENT, data)
+    _stored_user_copy(app_rig, monkeypatch)
     row = {"agent": AGENT, "slug": "home", "username": USERNAME, "owner_sub": ADMIN, "template_ref": "ops:home"}
     _check("restore approver", _record(loop_db_guard, functools.partial(app_rig.seeder.restore, row)))
     assert app_rig.approvals == [ADMIN]
@@ -726,15 +738,13 @@ def test_restore_approver(app_rig, monkeypatch, loop_db_guard):
 def test_an_update_and_take_judge_the_approver_off_the_loop(tmp_path, temp_db, monkeypatch):
     """Narrower than a flow: an update's and a take's other reads are not this
     row's, so the approver alone refuses the loop."""
-    from services.community import (
-        community_agent_updater as upd,
-        template_app_seeder as seeder,
-    )
+    from auth.providers import UserContext
+    from services.apps import app_follow
+    from services.community import template_app_seeder as seeder
     from storage import database as db
     from tests.mcp.test_community_agent_updater import (
         ADMIN_SUB,
         AGENT as UP_AGENT,
-        _agent_dir,
         _apply,
         _install_v1,
         _v2,
@@ -744,14 +754,19 @@ def test_an_update_and_take_judge_the_approver_off_the_loop(tmp_path, temp_db, m
     monkeypatch.setattr(seeder, "admits", _off_loop(seeder.admits, seen))
     _apply(_v2(tmp_path))
     assert seen, "the update never judged an app"
-    # A copy edited after the update: the update keeps it, the take swaps it.
+    # A copy the next update left behind (its owner had hidden it) takes the
+    # new version from its own card.
     admin = db.get_username_by_sub(ADMIN_SUB)
-    (_agent_dir() / "users" / admin / "workspace" / "apps" / "home" / "client" / "index.html").write_text("<p>mine</p>")
+    row = db.get_app_by_slug(UP_AGENT, admin, "home")
+    db.set_app_hidden(row["id"], True)
     report = _apply(_v2(tmp_path, sub="v3", home_html="<p>v3</p>"))
-    assert any(k["new_path"].endswith("user-apps/home") for k in report["kept"]), report
+    assert any(k["reason"] == "hidden by its owner" for k in report["kept"]), report
+    db.set_app_hidden(row["id"], False)
     seen.clear()
+    u = UserContext(sub=ADMIN_SUB, email="admin@test.com", name="admin", role="admin", agents=[UP_AGENT],
+                    agent_roles={UP_AGENT: "manager"})
     with patch("services.notifications.notification_manager.fire_notification", new=AsyncMock()):
-        asyncio.run(upd.take(UP_AGENT, "config/community/2.0.0/user-apps/home", ADMIN_SUB, "admin"))
+        asyncio.run(app_follow.take(db.get_app(row["id"]), u))
     assert seen, "the take never judged the app"
 
 
@@ -760,7 +775,7 @@ def test_an_update_and_take_judge_the_approver_off_the_loop(tmp_path, temp_db, m
 
 def _terminal(chat_row) -> object:
     from core.session.interactive_session import InteractiveSession
-    return InteractiveSession(session_id="term-inv", chat_id="chat-term", agent_name=AGENT, user_sub=ADMIN,
+    return InteractiveSession(target="m-stand-in", session_id="term-inv", chat_id="chat-term", agent_name=AGENT, user_sub=ADMIN,
                               chat_row=chat_row)
 
 

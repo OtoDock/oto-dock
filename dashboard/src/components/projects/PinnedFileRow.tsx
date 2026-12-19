@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '../../api/auth'
-import MarkdownContent from '../chat/MarkdownContent'
+import MarkdownContent from '../chat/markdown/MarkdownContent'
 import { onFileUpdate } from '../../lib/fileUpdates'
 import type { PinnedFileRef } from '../../api/apps'
 import { CARD } from '../ui/classes'
+import { getKindExtension } from '../../lib/fileTypes'
 
 // A Dock file pin — the board-file interaction lifted to any pinned file:
 // collapsed <details> row, expand → rich markdown (.md) or plain code text,
@@ -50,7 +51,8 @@ export default function PinnedFileRow({ pin }: { pin: PinnedFileRef }) {
     }
   }), [pin.agent, pin.rel_path, queryClient])
 
-  const isMd = pin.rel_path.toLowerCase().endsWith('.md')
+  // A copy named `<file>.example` reads as the file it copies.
+  const isMd = getKindExtension(pin.rel_path) === '.md'
   const truncated = (data?.length ?? 0) > RENDER_CAP
   const body = truncated ? (data as string).slice(0, RENDER_CAP) : (data ?? '')
 

@@ -20,21 +20,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("codex-layer")
 
+#: The engine's rollouts: in a folder per day, or any other, the thread's id last.
+SESSION_FILES = layout.SessionFiles("sessions", None, "rollout-", 36, False)
+
 
 class _CodexResume(_CodexSpawn):
     """The chat's resume and rollout files."""
 
     def chat_session_files(self, home: Path, session_id: str, resume_handle: str) -> list[Path]:
-        """The rollout of one chat: ``<home>/.codex/sessions/**/*<thread id>.jsonl``
-        (the thread id is the chat's resume handle; the caller keeps the
+        """The rollout of one chat: ``<home>/.codex/sessions/**/rollout-*<thread
+        id>.jsonl`` (the thread id is the chat's resume handle; the caller keeps the
         id-shape and liveness guards)."""
         if not resume_handle:
             return []
-        return list((home / ".codex" / "sessions").rglob(f"*{resume_handle}.jsonl"))
+        return list((home / ".codex" / SESSION_FILES.area).rglob(SESSION_FILES.pattern(resume_handle)))
 
     def iter_session_files(self, home: Path):
-        for f in (home / ".codex" / "sessions").rglob("rollout-*.jsonl"):
-            yield f, f.stem[-36:]
+        for f in (home / ".codex" / SESSION_FILES.area).rglob(SESSION_FILES.pattern()):
+            yield f, SESSION_FILES.ref_of(f.name)
 
     def resumes_interactive(self, config: AgentConfig) -> bool:
         """Codex resumes by THREAD id (``config.resume_handle``, read through
@@ -83,19 +86,15 @@ class _CodexResume(_CodexSpawn):
             return ResumeVerdict.FRESH
 
         from core.session import codex_rollout_tailer as rollouts
-        from core.session.session_state import get_session_codex_dir
-        rec = get_session_codex_dir(session_id)
-        codex_dir = (rec or {}).get("home", "")
-        if not codex_dir and agent_name:
-            agent_dir = app_config.get_agent_dir(agent_name)
-            if external_home:
-                codex_dir = str(Path(external_home) / ".codex")
-            elif username:
-                codex_dir = str(layout.user_dir(agent_dir, username) / ".codex")
-            else:
-                codex_dir = str(agent_dir / layout.WORKSPACE / ".codex")
-        if not codex_dir:
+        if not agent_name:
             return ResumeVerdict.FRESH
+        agent_dir = app_config.get_agent_dir(agent_name)
+        if external_home:
+            codex_dir = str(Path(external_home) / ".codex")
+        elif username:
+            codex_dir = str(layout.user_dir(agent_dir, username) / ".codex")
+        else:
+            codex_dir = str(agent_dir / layout.WORKSPACE / ".codex")
         # A fresh start replaces the chat's context, so only a definite
         # answer takes it: a search that could not decide is UNKNOWN.
         state, _path = await file_commit.run_in("session-probes", rollouts.find_rollout, codex_dir, thread_id,

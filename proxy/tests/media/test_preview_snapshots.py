@@ -25,8 +25,8 @@ def _wopi_persons_hold(monkeypatch):
     with its document now: these tests mint tokens for subs with no row, so
     the person holds and the token's own word stands."""
     from api.media import wopi
-    monkeypatch.setattr(wopi, "_person_holds_now", lambda sub, iat: True)
-    monkeypatch.setattr(wopi, "_standing_now", lambda sub, agent, path, chat: "edit")
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", lambda sub, iat: True)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", lambda sub, agent, path, chat: "edit")
     wopi._holders.answers.clear()
     wopi._documents.answers.clear()
     yield
@@ -112,7 +112,7 @@ def test_malformed_ids_never_resolve(temp_db, tmp_path, snap_root):
 
 def test_oversized_source_skips_snapshot(temp_db, tmp_path, snap_root, monkeypatch):
     # Pinning copies the whole document — past the cap the preview degrades
-    # to no pinned version instead of a giant disk copy (536MB incident).
+    # to no pinned version instead of a giant disk copy.
     from services.media import preview_snapshots as ps
     monkeypatch.setattr(ps, "_MAX_SNAPSHOT_BYTES", 64)
     big = _seed_source(tmp_path, b"x" * 65)
@@ -344,7 +344,7 @@ def test_lock_ops_require_edit(temp_db, tmp_path, monkeypatch):
     # editor's saves); GET_LOCK stays readable.
     from api.media import wopi
     _wopi_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_wopi_locks", {})  # isolate module lock state
+    monkeypatch.setattr("api.media.wopi_access._wopi_locks", {})  # isolate module lock state
     rel = "test-agent/workspace/x.docx"
     f = tmp_path / "agents" / rel
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -378,7 +378,7 @@ def test_lock_ops_refuse_an_undecodable_or_foreign_file_id(temp_db, tmp_path, mo
     # once decoded, or that names another path than the token, is 403.
     from api.media import wopi
     _wopi_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(wopi, "_wopi_locks", {})
+    monkeypatch.setattr("api.media.wopi_access._wopi_locks", {})
     rel = "test-agent/workspace/x.docx"
     token, _ = wopi.create_wopi_token(rel, "u", "U", "edit", "test-agent")
     client = _wopi_client()
@@ -399,14 +399,14 @@ def test_lock_ops_refuse_an_undecodable_or_foreign_file_id(temp_db, tmp_path, mo
 
 
 def _mint_app(monkeypatch, tmp_path, *, sub="user-a", is_admin=False,
-              agents=("test-agent",)):
+              agents=("test-agent",), agent_role="manager"):
     _wopi_config(monkeypatch, tmp_path)
     from api.media import wopi
     from auth.providers import UserContext, get_current_user
     user = UserContext(
         sub=sub, email=f"{sub}@t.com", name=sub.title(),
         role="admin" if is_admin else "creator",
-        agents=list(agents), agent_roles={a: "manager" for a in agents},
+        agents=list(agents), agent_roles={a: agent_role for a in agents},
     )
 
     async def _stub():
@@ -552,11 +552,14 @@ def test_preview_remint_recomputes_requester_permission(temp_db, tmp_path, monke
     )
     assert body["permissions"] == "edit"
     assert _claims(body)["permissions"] == "edit"
-    # Same chat owner with NO per-agent role → viewer → view-only token.
-    viewer = _mint_app(monkeypatch, tmp_path, agents=())
+    # The same chat's owner as a viewer of the agent → a view-only token.
+    viewer = _mint_app(monkeypatch, tmp_path, agent_role="viewer")
     body = _remint(viewer, "chat-1", fid).json()
     assert body["permissions"] == "view"
     assert _claims(body)["permissions"] == "view"
+    # With no place on the agent the owner opens nothing of the chat.
+    gone = _mint_app(monkeypatch, tmp_path, agents=())
+    assert _remint(gone, "chat-1", fid).status_code == 403
 
 
 def test_preview_remint_requires_chat_access(temp_db, tmp_path, monkeypatch):

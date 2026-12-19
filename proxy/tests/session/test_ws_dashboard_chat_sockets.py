@@ -13,6 +13,7 @@ import pytest
 from fastapi import WebSocketDisconnect
 
 import ws.dashboard  # noqa: F401  (resolves the dashboard↔dashboard_chat cycle)
+from core import drain
 from core.events import input_queue, stream_pump
 from core.events.common_events import DONE, TEXT, CommonEvent, TurnInput
 from storage import database as task_store
@@ -28,7 +29,8 @@ from tests.fixtures.ws_dashboard_harness import (
     stub_dashboard_seams,
     warm_new_chat,
 )
-from ws import wire_events as wire
+from tests.tasks._run_rows import set_status
+from ws import dashboard_bind, wire_events as wire
 from ws.dashboard import _connections_by_user
 
 
@@ -47,8 +49,7 @@ def _clear_module_state():
 @pytest.fixture(autouse=True)
 def _fresh_queue(monkeypatch):
     _clear_module_state()
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     monkeypatch.setattr(input_queue, "VIEWER_GRACE_S", 0.2)
     yield
     _clear_module_state()
@@ -169,6 +170,36 @@ def test_a_machine_that_came_or_went_reaches_the_socket_during_its_turn(temp_db,
             await ws.expect({"type": wire.TARGET_MISMATCH, "chat_id": chat_id})
             gate.set()
             await _until(ws, "done")
+    run_ws_scenario(scenario)
+
+
+def test_a_files_notice_reaches_the_socket_during_its_turn(temp_db, monkeypatch):
+    """The notice about the files of the message the turn sends (a recording
+    sent as a file, files still on their way) is drawn at the top of its
+    reply: its chat frame goes out before ``done``. Another chat frame of the
+    viewed chat waits for the turn's end."""
+    layer, gate, slug = _setup(monkeypatch)
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            chat_id, _sid = await _start(ws, layer, slug)
+            conn = _conn()
+            badge = {"type": "bg_command_done", "tool_use_id": "t9", "status": "completed"}
+            conn.notify_queue.put_nowait({"type": wire.NOTIFY_CHAT_UI_FRAME, "chat_id": chat_id,
+                                          "frame": badge})
+            for subtype in (wire.SUBTYPE_SOUND_AS_FILE, wire.SUBTYPE_FILES_LATE):
+                conn.notify_queue.put_nowait({
+                    "type": wire.NOTIFY_CHAT_UI_FRAME, "chat_id": chat_id,
+                    "frame": {"type": wire.SYSTEM, "subtype": subtype, "message": subtype}})
+            await ws.expect({"type": wire.SYSTEM, "subtype": wire.SUBTYPE_SOUND_AS_FILE,
+                             "message": wire.SUBTYPE_SOUND_AS_FILE, "chat_id": chat_id})
+            await ws.expect({"type": wire.SYSTEM, "subtype": wire.SUBTYPE_FILES_LATE,
+                             "message": wire.SUBTYPE_FILES_LATE, "chat_id": chat_id})
+            gate.set()
+            frames = await _collect_until(ws, "done")
+            assert {**badge, "chat_id": chat_id} not in frames
+            assert await _until(ws, "bg_command_done") == {**badge, "chat_id": chat_id}
     run_ws_scenario(scenario)
 
 
@@ -722,7 +753,7 @@ def test_a_delete_during_the_hold_is_refused(temp_db, monkeypatch):
         async with dashboard_connection(session_cookie()) as ws:
             await drain_startup(ws)
             chat_id, _sid = await warm_new_chat(ws, layer, slug)
-            input_queue.hold_first_turn(chat_id)
+            input_queue.hold_first_turn(chat_id, "")
             try:
                 with pytest.raises(HTTPException) as exc:
                     await api.delete_chat(chat_id, user=_admin_ctx(slug))
@@ -737,8 +768,7 @@ def test_a_delete_during_the_hold_is_refused(temp_db, monkeypatch):
 async def test_a_deleting_chat_starts_nothing(temp_db, monkeypatch):
     """The tombstone: no claim, no delivery, no armed delivery, the entries
     dropped while the queue stays loaded."""
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     cid = "c-deleting"
     task_store.create_chat(cid, "user-admin", "agent-x")
     q = await input_queue.loaded(cid)
@@ -864,7 +894,7 @@ def test_a_cold_send_during_the_hold_joins_and_the_drain_starts_nothing(temp_db,
             await drain_startup(ws1)
             await drain_startup(ws2)
             chat_id, sid = await warm_new_chat(ws1, layer, slug)
-            input_queue.hold_first_turn(chat_id)
+            input_queue.hold_first_turn(chat_id, "")
             try:
                 ws2.client_send({"type": "warmup", "agent": slug, "chat_id": chat_id,
                                  "text": "second", "queue_id": "q-2"})
@@ -1057,7 +1087,7 @@ def test_a_held_chats_headless_kick_runs_its_first_turn(temp_db, monkeypatch):
         async with dashboard_connection(session_cookie()) as ws:
             await drain_startup(ws)
             chat_id, sid = await warm_new_chat(ws, layer, slug)
-            input_queue.hold_first_turn(chat_id)
+            input_queue.hold_first_turn(chat_id, "")
             conn = _conn()
             await conn._run_kick_headless(chat_id, sid, "first", [], [], force_headless=True)
             await _wait_for(lambda: len(layer.messages) == 1, timeout=8)
@@ -1642,8 +1672,8 @@ def test_a_resume_that_ends_early_holds_no_session_of_the_chat_it_left(temp_db, 
 
 
 def test_a_socket_put_on_a_chat_lets_go_of_the_terminal_it_viewed(temp_db, monkeypatch):
-    """``_onto_chat`` leaves the chat the socket was on whole: its terminal
-    viewer is detached with its session."""
+    """``dashboard_bind.onto_chat`` leaves the chat the socket was on whole:
+    its terminal viewer is detached with its session."""
     from ws.dashboard import DashboardConnection
     layer = FakeExecutionLayer()
     stub_dashboard_seams(monkeypatch, layer)
@@ -1653,7 +1683,9 @@ def test_a_socket_put_on_a_chat_lets_go_of_the_terminal_it_viewed(temp_db, monke
     conn.chat_id, conn.agent_name, conn.layer = "chat-term", "agent-x", layer
     conn.session_id = "sid-term"
     conn._pty_viewer_sid, conn._pty_listener, conn._pty_outbox = "sid-term", None, None
-    asyncio.run(conn._onto_chat(task_store.get_chat(own)))
+    conn.deferred_model = conn.deferred_mode = conn.deferred_for = ""
+    conn.pending_control_requests = []
+    asyncio.run(dashboard_bind.onto_chat(conn, task_store.get_chat(own)))
     assert conn._pty_viewer_sid is None
     assert (conn.chat_id, conn.session_id) == (own, None)
 
@@ -1676,57 +1708,24 @@ def test_a_session_reads_as_none_once_the_socket_is_on_another_chat():
     assert conn.session_id is None
 
 
-def _session_reset(stmt) -> bool:
-    """Whether a statement, or an ``if`` it is, sets ``self.session_id`` to None."""
-    import ast
-    for node in ast.walk(stmt):
-        if not isinstance(node, ast.Assign):
-            continue
-        for target in node.targets:
-            pairs = (zip(target.elts, node.value.elts, strict=True)
-                     if isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple)
-                     else [(target, node.value)])
-            for left, right in pairs:
-                if (ast.unparse(left) == "self.session_id"
-                        and isinstance(right, ast.Constant) and right.value is None):
-                    return True
-    return False
-
-
-def _chat_bindings() -> list[tuple[str, int, bool]]:
-    """Every assignment to ``self.chat_id`` in the socket's modules: the
-    file, the line, and whether a session reset sits beside it (the
-    statement itself, the one before or the one after)."""
+def test_a_sockets_chat_is_written_in_one_place():
+    """``bind`` and ``off_chat`` write it, beside the session and everything
+    else that belongs to the chat left, so a next place fails here."""
     import ast
     from pathlib import Path
-    found = []
-    for path in sorted((Path(__file__).resolve().parents[2] / "ws").glob("dashboard*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            for field in ("body", "orelse", "finalbody"):
-                block = getattr(node, field, None)
-                if not isinstance(block, list):
-                    continue
-                for i, stmt in enumerate(block):
-                    if not isinstance(stmt, ast.Assign):
-                        continue
-                    names = [ast.unparse(e) for t in stmt.targets
-                             for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
-                    if "self.chat_id" in names:
-                        beside = block[max(0, i - 1):i + 2]
-                        found.append((path.name, stmt.lineno, any(map(_session_reset, beside))))
-    return found
-
-
-def test_every_chat_binding_of_the_socket_sits_beside_a_session_reset():
-    """A socket put on a chat holds no session of the chat it was on: every
-    place that binds ``self.chat_id`` resets ``self.session_id`` beside it,
-    so a next place fails here."""
-    bindings = _chat_bindings()
-    assert {name for name, _, _ in bindings} == {
-        "dashboard_chat_resume.py", "dashboard_chat_send.py", "dashboard_chat_stream.py",
-        "dashboard_chat_support.py", "dashboard_warmup.py"}
-    assert len(bindings) >= 7
-    assert [(name, line) for name, line, beside in bindings if not beside] == []
+    found = set()
+    for path in (Path(__file__).resolve().parents[2] / "ws").glob("dashboard*.py"):
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(fn):
+                targets = node.targets if isinstance(node, ast.Assign) else (
+                    [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+                names = [ast.unparse(e) for t in targets
+                         for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
+                if {"self.chat_id", "conn.chat_id", "host.chat_id"} & set(names):
+                    found.add((path.name, fn.name))
+    assert found == {("dashboard.py", "run"), ("dashboard_bind.py", "bind"), ("dashboard_bind.py", "off_chat")}
 
 
 def test_an_editor_never_drives_a_managers_chat_worker_that_writes_knowledge(temp_db, monkeypatch):
@@ -1755,7 +1754,7 @@ def test_an_editor_never_drives_a_managers_chat_worker_that_writes_knowledge(tem
     run_id = f"run-{uuid.uuid4().hex[:12]}"
     task_store.create_run(run_id, "dyn-x", slug, "delegate", None, "go", "delegate", "agent",
                           "user-admin")
-    task_store.update_run(run_id, status="completed", chat_id=worker, session_id="sid-worker")
+    set_status(run_id, status="completed", chat_id=worker, session_id="sid-worker")
     task_store.update_chat(worker, session_id="sid-worker")
     layer.alive.add("sid-worker")
 
@@ -1775,3 +1774,63 @@ def test_an_editor_never_drives_a_managers_chat_worker_that_writes_knowledge(tem
     assert layer.mode_changes == []
     assert asyncio.run(frames("user-manager", worker))[-1] == {"refusal": ""}
     assert asyncio.run(frames("user-viewer", pool))[-1] == {"refusal": ""}
+
+
+def test_a_sessions_close_drops_its_notification_sink(temp_db):
+    """A page's registration as its session's notification sink goes with
+    what the session gathered at its close; another session's stays."""
+    from core.session import session_state
+    from ws.dashboard import _dashboard_notify_queues
+    sink: asyncio.Queue = asyncio.Queue()
+    _dashboard_notify_queues["sid-closed"] = sink
+    _dashboard_notify_queues["sid-other"] = sink
+    try:
+        session_state.forget_gathered("sid-closed")
+        assert "sid-closed" not in _dashboard_notify_queues
+        assert _dashboard_notify_queues["sid-other"] is sink
+    finally:
+        _dashboard_notify_queues.pop("sid-closed", None)
+        _dashboard_notify_queues.pop("sid-other", None)
+
+
+@pytest.mark.asyncio
+async def test_a_page_whose_turn_heals_its_chat_is_the_sessions_sink_again():
+    """The page's own turn on a chat whose session died starts it again
+    (here under a new id): the page registers under the id it adopted, in
+    place of the dead one's."""
+    from ws.dashboard_chat_stream import ChatStreamMixin
+    registered: list[tuple[str, str]] = []
+
+    class _Page:
+        session_id = "sid-dead"
+
+        async def _resume_dead_session_for_chat(self, sid, cid, layer, *, adopt):
+            assert adopt is True
+            self.session_id = "sid-new"
+
+        def _register_notify_queue(self, *, replaces=""):
+            registered.append((self.session_id, replaces))
+
+    layer = object()
+    out = await ChatStreamMixin._warm_dead_target(_Page(), "sid-dead", "chat-1", layer, True)
+    assert out == ("sid-new", layer)
+    assert registered == [("sid-new", "sid-dead")]
+
+
+def test_a_closed_page_keeps_what_it_queued(temp_db, monkeypatch):
+    """A page closed while what it queued for a reply's end still waits: the
+    socket's end owes it to its session, which takes it at its next send."""
+    from core.events.input_queue import _connections_by_user
+    from ws import dashboard_bind
+    layer = FakeExecutionLayer()
+    stub_dashboard_seams(monkeypatch, layer)
+    make_test_agent()
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws:
+            await drain_startup(ws)
+            (conn,) = [c for conns in _connections_by_user.values() for c in conns]
+            conn.pending_control_requests.append(dashboard_bind.ControlRequest(
+                "c-closed", "s-closed", "set_model", {"model": "model-picked"}))
+    run_ws_scenario(scenario)
+    assert dashboard_bind.take_owed_engine_model("s-closed") == "model-picked"

@@ -29,6 +29,8 @@ import logging
 import threading
 import time
 
+from telephony.transfer import loggable_number
+
 logger = logging.getLogger("call_registry")
 
 # How long a registration stays in the cache if nothing claims it. Tight
@@ -82,8 +84,8 @@ class CallRegistry:
                     self._by_uuid.pop(oldest, None)
             self._by_uuid[key] = entry
         logger.info(
-            "Registered call uuid=%s phone=%r did=%r source=%r",
-            key, phone, did, source
+            "Registered call uuid=%s caller %s on line %s source=%r",
+            key, loggable_number(phone), loggable_number(did), source
         )
 
     def pop_for_uuid(self, audiosocket_uuid: str) -> dict:

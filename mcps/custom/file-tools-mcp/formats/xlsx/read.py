@@ -255,8 +255,10 @@ def _stream_values_window(
     import shared
 
     out: dict[tuple[int, int], object] = {}
+    # keep_links=False: no reader needs a link's own part, and openpyxl
+    # cannot open the one Excel writes for a DDE link (it has no relationships).
     with shared.reading(source) as fh:
-        wb = load_workbook(fh, read_only=True, data_only=True)
+        wb = load_workbook(fh, read_only=True, data_only=True, keep_links=False)
         try:
             if sheet_name not in wb.sheetnames:
                 return out
@@ -318,8 +320,9 @@ def _read_xlsx(fh, path: str, sheet: str | None, max_rows: int, start_cell: str 
     # the full DOM. Cached values do NOT — they stream from a read_only pass
     # over just the rendered window (a second full-DOM load doubled peak
     # memory).
+    # Without the links' own parts, as above.
     fh.seek(0)
-    wb_form = load_workbook(fh, read_only=False, data_only=False)
+    wb_form = load_workbook(fh, read_only=False, data_only=False, keep_links=False)
 
     sheets = wb_form.sheetnames
     result = [f"**XLSX**: {inventory.clean(Path(path).name)} — Sheets: "

@@ -1,4 +1,4 @@
-"""The check document (CHECKS.md "The check document"): its schema, its
+"""The check document: its schema, its
 validation, where it lives and how it is read.
 
 An agent's checks live in ``config/checks/<name>/check.json`` (a script
@@ -61,7 +61,7 @@ JUDGE_TIMEOUT_MIN = 30
 JUDGE_TIMEOUT_MAX = 1800
 MAX_CHECKS_PER_TREE = 64
 
-# The verdict every kind answers with (CHECKS.md "Verdicts").
+# The verdict every kind answers with.
 VERDICT_SCHEMA: dict = {
     "type": "object",
     "properties": {
@@ -163,7 +163,7 @@ def _str_list(doc: dict, key: str, *, allowed: tuple[str, ...] | None, max_items
     if allowed is not None:
         bad = [x for x in out if x not in allowed]
         if bad:
-            raise CheckError(f"{key}: unknown {bad[0]!r} (one of {', '.join(allowed)})")
+            raise CheckError(f"{key}: unknown {bad[0]!r}. It must be one of {', '.join(allowed)}")
     return out
 
 
@@ -222,8 +222,8 @@ def validate_condition(cond) -> dict:
             if e in EVENTS or (e.startswith("tool:") and len(e) > 5 and " " not in e):
                 clean.append(e)
             else:
-                raise CheckError(f"condition.events: unknown {e!r} (one of {', '.join(EVENTS)}, "
-                                 "or tool:<mcp tool name>)")
+                raise CheckError(f"condition.events: unknown {e!r}. It must be one of {', '.join(EVENTS)}, "
+                                 "or tool:<mcp tool name>")
         if clean:
             out["events"] = list(dict.fromkeys(clean))
     places = _str_list(cond, "places", allowed=PLACES, max_items=len(PLACES))
@@ -235,7 +235,7 @@ def validate_condition(cond) -> dict:
             try:
                 patterns.check_glob(g)
             except patterns.PatternError as e:
-                raise CheckError(f"condition.globs: {g[:80]!r} is not a glob a check takes ({e})") from e
+                raise CheckError(f"condition.globs: {g[:80]!r} is not a glob a check takes: {e}") from e
         out["globs"] = globs
     commands = _str_list(cond, "commands", allowed=None, max_items=MAX_COMMANDS)
     if commands:
@@ -243,8 +243,8 @@ def validate_condition(cond) -> dict:
             try:
                 patterns.check(c)
             except patterns.PatternError as e:
-                raise CheckError(f"condition.commands: {c[:80]!r} is not a valid pattern ({e}); "
-                                 "a check's patterns are RE2 — no backreferences, no lookaround") from e
+                raise CheckError(f"condition.commands: {c[:80]!r} is not a valid pattern: {e}. "
+                                 "A check's patterns are RE2, with no backreferences and no lookaround") from e
         out["commands"] = commands
     return out
 
@@ -286,16 +286,18 @@ def validate_check_doc(doc, *, owner: str = "") -> dict:
             raise CheckError(f"schema: {str(e).splitlines()[0][:200]}") from e
         try:
             patterns.check_schema(schema)
+        except patterns.OutsideReference as e:
+            raise CheckError(f"schema: {e}") from e
         except patterns.PatternError as e:
-            raise CheckError(f"schema: {e}; a check's patterns are RE2 — no backreferences, "
-                             "no lookaround") from e
+            raise CheckError(f"schema: {e}. A check's patterns are RE2, with no backreferences "
+                             "and no lookaround") from e
         out["schema"] = schema
     script = doc.get("script")
     if script is not None:
         if not isinstance(script, dict):
             raise CheckError("script must be an object with run and timeout")
         run = _str(script, "run", max_len=80, required=True)
-        if not SCRIPT_NAME_RE.match(run) or run == DOC_FILE:
+        if not plain_script_name(run):
             raise CheckError("script.run: a plain file name in the check's folder")
         out["script"] = {"run": run,
                          "timeout": _int(script, "timeout", lo=1, hi=SCRIPT_TIMEOUT_MAX,
@@ -303,11 +305,11 @@ def validate_check_doc(doc, *, owner: str = "") -> dict:
     handler = doc.get("handler")
     if handler is not None:
         if not isinstance(handler, dict):
-            raise CheckError("handler must be an object with app and handler")
+            raise CheckError("handler needs its app and its handler")
         app = _str(handler, "app", max_len=64, required=True)
         hname = _str(handler, "handler", max_len=64, required=True)
         if not re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", app) or not re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", hname):
-            raise CheckError("handler: the app slug and the handler name are lowercase words")
+            raise CheckError("handler: the app and the handler are named in lowercase words")
         out["handler"] = {"app": app, "handler": hname}
     judge = doc.get("judge")
     if judge is not None:
@@ -433,7 +435,7 @@ def _read_folder(agent: str, owner: str, folder: Path) -> CheckDoc | None:
         parsed = json.loads(raw.decode("utf-8"))
         doc = validate_check_doc(parsed, owner=owner)
         if doc["name"] != folder.name:
-            problems.append(f"the document's name {doc['name']!r} is not the folder's ({folder.name})")
+            problems.append(f"the document's name {doc['name']!r} is not the folder's, {folder.name}")
     except (ValueError, CheckError) as e:
         problems.append(str(e).splitlines()[0][:300] if str(e) else "not valid JSON")
         doc = {"name": folder.name}
@@ -652,7 +654,7 @@ def write_check(agent: str, owner: str, doc, script: str | None, *, updated_by: 
             raise CheckError("a script text needs a script section naming its file")
     try:
         if run and script is None and not _plain_file(base, f"{rel}/{run}"):
-            raise CheckError(f"the script {run} is not in the check's folder — send its text")
+            raise CheckError(f"the script {run} is not in the check's folder. Send its text")
         # A link at either name is replaced, never written through; a link
         # on the way to the folder refuses the write.
         safe_fs.atomic_write_beneath(base, f"{rel}/{DOC_FILE}",
@@ -680,6 +682,29 @@ def write_check(agent: str, owner: str, doc, script: str | None, *, updated_by: 
 
 def _plain_file(base: Path, rel: str) -> bool:
     return safe_fs.kind_beneath(base, rel).is_file
+
+
+def plain_script_name(run: str) -> bool:
+    """``run`` may name a check's script: a plain file name in its folder,
+    never the check's own document."""
+    return bool(SCRIPT_NAME_RE.match(run)) and run != DOC_FILE
+
+
+def kept_script(agent: str, owner: str, name: str, run: str) -> str | None:
+    """The script a save with no script text keeps (``write_check``): the
+    file ``run`` names in the check's folder, read with no link followed and
+    under the 256 KB cap, or None when ``run`` may name no script
+    (``plain_script_name``) or there is no such plain file."""
+    if not plain_script_name(run):
+        return None
+    folder = check_folder(agent, owner, name)
+    try:
+        base, rel = _beneath(agent, folder)
+        if not _plain_file(base, f"{rel}/{run}"):
+            return None
+        return _read_script_bytes(agent, folder, run).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def delete_check(agent: str, owner: str, name: str) -> bool:

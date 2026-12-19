@@ -179,28 +179,36 @@ def subnet_setting(key: str, default: str) -> ipaddress.IPv4Network | ipaddress.
 
 
 def on_tool_network(address: str, *, internal: bool) -> bool:
-    """The address is on the install's own Docker network for its tools
-    (``OTODOCK_NETWORK_SUBNET``) or, with ``internal``, on the document plane
-    the platform's file tools sit on (``OTODOCK_INTERNAL_SUBNET``); an
-    IPv4-mapped form judged as its IPv4."""
+    """The address is on a Docker tool's network: the range each tool's own
+    network is taken from (``OTODOCK_MCP_ADDRESS_POOL``), and the install's
+    shared network (``OTODOCK_NETWORK_SUBNET``) only while the tools may
+    still answer there (``tool_network.shares_network``); with ``internal``
+    also the document plane the platform's file tools sit on
+    (``OTODOCK_INTERNAL_SUBNET``) or the render browser's network
+    (``OTODOCK_RENDER_SUBNET``). An IPv4-mapped form judged as its IPv4."""
+    from services.containers import tool_network
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
     ip = getattr(ip, "ipv4_mapped", None) or ip
-    nets = [subnet_setting("OTODOCK_NETWORK_SUBNET", "10.200.0.0/24")]
+    nets = [subnet_setting("OTODOCK_MCP_ADDRESS_POOL", "10.201.0.0/16")]
+    if tool_network.shares_network():
+        nets.append(subnet_setting("OTODOCK_NETWORK_SUBNET", "10.200.0.0/24"))
     if internal:
         nets.append(subnet_setting("OTODOCK_INTERNAL_SUBNET", "10.204.0.0/24"))
+        nets.append(subnet_setting("OTODOCK_RENDER_SUBNET", "10.206.0.0/24"))
     return any(ip in net for net in nets)
 
 
 def docker_tool(address: str) -> bool:
     """A Docker tool's own container: nothing refused on a self-hosted
-    install; on a hosted one, every address outside the tools' network and
+    install; on a hosted one, every address outside the tools' networks and
     the document plane. One rule for every tool, since the tunnel's and the
     gateway's pools are shared: the document plane holds only platform
     services, whose names no tool may claim
-    (``compose_rewrite._RESERVED_PLATFORM_NAMES``)."""
+    (``compose_rewrite._RESERVED_PLATFORM_NAMES``), and a name the proxy dials
+    resolves to one tool alone (``compose_rewrite._reject_name_clash``)."""
     if not config.OTODOCK_CLOUD:
         return False
     return not on_tool_network(address, internal=True)
@@ -285,14 +293,14 @@ def checked_addresses(host: str, port: int, policy: Policy) -> list[str]:
                 continue
             logger.warning("outbound: the host %r resolves to %s, an address this call may not reach",
                            host, addr)
-            raise Refused(f"the host {host!r} resolves to an address this call may not reach ({addr})")
+            raise Refused(f"the host {host!r} points to an address this call may not reach, {addr}")
         if addr not in out:
             out.append(addr)
     if not out and refused:
         logger.warning("outbound: the host %r resolves only to addresses this call may not "
                        "reach (%s)", host, refused)
-        raise Refused(f"the host {host!r} resolves only to addresses this call may not "
-                      f"reach ({refused})")
+        raise Refused(f"the host {host!r} points only to addresses this call may not "
+                      f"reach: {refused}")
     if not out:
         raise socket.gaierror(f"the host {host!r} does not resolve")
     return out

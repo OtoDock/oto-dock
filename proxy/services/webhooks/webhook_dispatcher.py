@@ -64,6 +64,10 @@ _PREAUTH_RETRY_AFTER_S = 5
 # A body up to this size may be a vendor handshake and is parsed before the
 # signature check; anything larger is verified first.
 _HANDSHAKE_MAX_BYTES = 16 * 1024
+# The handshakes a vendor signs as it signs its events (Zoom's
+# ``endpoint.url_validation``): answered only once the signature passed, since
+# the answer is an HMAC with the subscription's secret over the sender's text.
+_SIGNED_HANDSHAKES = frozenset({"zoom_endpoint_validation"})
 # A refused signature is counted in memory; the row's last_error is written
 # at most this often per subscription, with the count since the last note.
 _SIGNATURE_NOTE_INTERVAL_S = 60.0
@@ -280,11 +284,13 @@ async def dispatch_webhook(
     # 3. URL-verification handshake: runs BEFORE signature verification,
     # but only for a body small enough to be one (a GET carries its token in
     # the query string and has no body worth parsing). A larger body is
-    # verified first and parsed afterwards.
+    # verified first and parsed afterwards, and a handshake the vendor signs
+    # (``_SIGNED_HANDSHAKES``) is answered once its signature passed.
     parsed_body: Any = None
+    uv_block = webhooks_block.get("url_verification") or {"kind": "none"}
+    signed_handshake = uv_block.get("kind") in _SIGNED_HANDSHAKES
     if http_method == "GET" or len(raw_body) <= _HANDSHAKE_MAX_BYTES:
         parsed_body = {} if http_method == "GET" else _safe_parse_json(raw_body)
-        uv_block = webhooks_block.get("url_verification") or {"kind": "none"}
         if uv_block.get("kind") == "verification_token_capture":
             # Notion-class: the vendor's one-time UNSIGNED token POST carries
             # the permanent signing secret in-band, so it is dispatcher-owned (it
@@ -296,21 +302,11 @@ async def dispatch_webhook(
             )
             if capture is not None:
                 return capture
-        else:
-            try:
-                handshake = await provider.handle_url_verification(
-                    request_body=parsed_body if isinstance(parsed_body, dict) else {},
-                    query_params=query_params or {},
-                    manifest_uv_block=uv_block,
-                    signing_secret=signing_secret,
-                )
-            except Exception as e:
-                logger.exception("url verification handler raised for provider=%s sub=%s: %s",
-                                 provider_id, subscription_id, e)
-                handshake = None
+        elif not (signed_handshake and http_method != "GET"):
+            handshake = await _handshake(provider, parsed_body, query_params, uv_block,
+                                         signing_secret, provider_id, subscription_id)
             if handshake is not None:
-                status, body, resp_headers = handshake
-                return (status, body, resp_headers)
+                return handshake
 
     # 4. Signature verification (skip for MS Graph GET validation handshake
     # which arrives before any signed payload — already handled above).
@@ -327,6 +323,11 @@ async def dispatch_webhook(
         await _note_signature_failure(row, verify.reason)
         return (401, {"error": "signature verification failed", "reason": verify.reason},
                 {"content-type": "application/json"})
+    if signed_handshake and parsed_body is not None:
+        handshake = await _handshake(provider, parsed_body, query_params, uv_block,
+                                     signing_secret, provider_id, subscription_id)
+        if handshake is not None:
+            return handshake
     if parsed_body is None:
         parsed_body = await _parse_body(raw_body)
 
@@ -341,6 +342,28 @@ async def dispatch_webhook(
         headers_lc=headers_lc,
     )
     return (200, response, {"content-type": "application/json"})
+
+
+async def _handshake(provider: Any, parsed_body: Any, query_params: dict[str, str] | None,
+                     uv_block: dict, signing_secret: str, provider_id: str,
+                     subscription_id: str) -> tuple[int, Any, dict[str, str]] | None:
+    """The provider's answer to a vendor's URL-verification handshake, None
+    for a request that is none (or a handler that raised)."""
+    try:
+        handshake = await provider.handle_url_verification(
+            request_body=parsed_body if isinstance(parsed_body, dict) else {},
+            query_params=query_params or {},
+            manifest_uv_block=uv_block,
+            signing_secret=signing_secret,
+        )
+    except Exception as e:
+        logger.exception("url verification handler raised for provider=%s sub=%s: %s",
+                         provider_id, subscription_id, e)
+        return None
+    if handshake is None:
+        return None
+    status, body, resp_headers = handshake
+    return (status, body, resp_headers)
 
 
 # ---------------------------------------------------------------------------
@@ -452,11 +475,17 @@ async def dispatch_app_webhook(
     delivery_id = provider.extract_event_id(body=body, headers=headers_lc, manifest_block=context.webhooks_block)
     if delivery_id and await _is_duplicate(_APP_DEDUP_PREFIX + provider_id, delivery_id):
         return (200, {"status": "duplicate", "fired": 0}, _JSON_CT)
-    return await _dispatch_installation_event(
-        provider_id=provider_id, provider=provider, manifest=context.manifest,
-        webhooks_block=context.webhooks_block, body=body, headers_lc=headers_lc,
-        confirm=True, delivery_mode="vendor",
-    )
+    try:
+        return await _dispatch_installation_event(
+            provider_id=provider_id, provider=provider, manifest=context.manifest,
+            webhooks_block=context.webhooks_block, body=body, headers_lc=headers_lc,
+            confirm=True, delivery_mode="vendor",
+        )
+    except Exception:
+        # The same delivery sent again is processed, as on the relay's path.
+        if delivery_id:
+            await _forget_delivery(_APP_DEDUP_PREFIX + provider_id, delivery_id)
+        raise
 
 
 async def _dispatch_installation_event(
@@ -581,8 +610,32 @@ def _installation_rows_standing(rows: list[dict], installation_id: str) -> list[
                 mcp_name, agent or "", label, installation_id):
             out.append("not covered by the agent's account")
             continue
-        out.append(oauth_app_kinds.installation_standing(meta, installation_id))
+        out.append(oauth_app_kinds.installation_standing(meta, installation_id)
+                   or _account_serves(scope, str(row.get("owner") or ""), agent, mcp_name, label))
     return out
+
+
+# Why an installation subscription skipped an event whose account can no
+# longer serve a session (its token ended for good).
+ACCOUNT_CANNOT_SERVE = "the account can no longer serve"
+
+
+def _account_serves(scope: str, owner: str, agent: str | None, mcp_name: str, label: str) -> str:
+    """``""`` when the account a subscription acts as can still serve a
+    session, else why not: a person's account and an agent's account bound
+    as itself need a token that serves; an installation row is the
+    installation's token, which the owner's standing above holds."""
+    from services.oauth import github_apps
+    from services.webhooks import subscription_manager
+    owner_sub = owner
+    if scope == "service":
+        ref = subscription_manager.service_account(mcp_name, agent or "", label)
+        if ref is None:
+            return "not covered by the agent's account"
+        if ref.installation_id:
+            return ""
+        owner_sub = ref.owner_sub
+    return "" if github_apps.account_user_token(owner_sub, mcp_name, label) else ACCOUNT_CANNOT_SERVE
 
 
 # What the receiver tells the relay it did with a forward
@@ -803,6 +856,27 @@ def _manifest_for_webhook_provider(provider_id: str):
     return None, {}
 
 
+def event_source(provider_id: str, subscription_id: str, event_type: str) -> str:
+    """The run source a vendor's event writes: the subscription it came
+    through, which ``subscription_of_source`` reads back."""
+    return f"webhook:{provider_id}/{subscription_id}/{event_type}"
+
+
+def subscription_of_source(source: str, trigger_type: str) -> tuple[str, str] | None:
+    """``(provider_id, subscription_id)`` of a source ``event_source`` wrote
+    on a run a trigger's fire started (``trigger_type``, the run row's own
+    record of what started it); None for every other source (a key's call,
+    a test fire, a schedule) and for a run anything else started, whatever
+    its source reads."""
+    from services.scheduler import task_kinds
+    if trigger_type != task_kinds.TRIGGER_TRIGGER:
+        return None
+    kind, _, rest = (source or "").partition(":")
+    provider, _, rest = rest.partition("/")
+    subscription, slash, _event = rest.partition("/")
+    return (provider, subscription) if kind == "webhook" and provider and subscription and slash else None
+
+
 async def _process_subscription_events(
     *,
     row: dict,
@@ -868,6 +942,8 @@ async def _process_subscription_events(
     # first event that passes the gate and the dedup (a batch of nothing but
     # repeats costs no query).
     trigger_rows: list[dict] | None = None
+    # The GitHub reach each trigger's run would carry, read once a delivery.
+    reaches: dict[str, Any] = {}
     for event in events:
         # Canonicalize the event type to its catalog key (slack: raw
         # "message" + channel_type=channel → "message.channels") so BOTH the
@@ -906,55 +982,75 @@ async def _process_subscription_events(
                 })
                 continue
 
-        if trigger_rows is None:
-            trigger_rows = await run_db(
-                trigger_store.list_triggers,
-                enabled_only=True, subscription_id=subscription_id,
+        # The event is recorded: work that fails from here forgets it, so the
+        # sender's next try is processed, not answered as a repeat.
+        try:
+            if trigger_rows is None:
+                trigger_rows = await run_db(
+                    trigger_store.list_triggers,
+                    enabled_only=True, subscription_id=subscription_id,
+                )
+            matching_triggers = _matching_triggers(trigger_rows, event)
+            held = await _held_to_reach(row, matching_triggers, event, reaches)
+            if matching_triggers and not held:
+                ignored_count += 1
+                logger.info(
+                    "webhook list: sub=%s ignored event_type=%r of %r (outside the repository list)",
+                    subscription_id, event.event_type, (event.target or {}).get("id") or "",
+                )
+                per_event_results.append({
+                    "event_type": event.event_type,
+                    "status": "ignored",
+                    "reason": "outside the list",
+                    "fired": 0,
+                })
+                continue
+            matching_triggers = held
+            if not matching_triggers:
+                no_trigger_count += 1
+                per_event_results.append({
+                    "event_type": event.event_type,
+                    "status": "no_triggers",
+                    "fired": 0,
+                })
+                continue
+
+            # Enrichment — manifest-driven ID→name lookups, run ONLY
+            # for events that will actually fire (no vendor calls for ignored /
+            # untriggered events). Fail-open: raw IDs still fire fine.
+            from services.webhooks import event_enrichment
+            await event_enrichment.enrich_event(
+                event, row=row, webhooks_block=webhooks_block,
             )
-        matching_triggers = _matching_triggers(trigger_rows, event)
-        if not matching_triggers:
-            no_trigger_count += 1
+
+            fired, errors = await _fan_out_fire(
+                triggers=matching_triggers,
+                body=body_dict,
+                event=event,
+                trigger_source=event_source(provider_id, subscription_id, event.event_type),
+                # One key per vendor event across every subscription that sees it
+                # (a repository hook and its organization's, two accounts, relay
+                # fan-in): the action it wakes runs once.
+                event_id=vendor_event_key(provider_id, event.global_event_id),
+            )
+            total_fired += fired
+            all_errors.extend(errors)
+            # What neither fired nor failed was a duplicate: another
+            # subscription's delivery of the same event woke the action first.
+            dupes = len(matching_triggers) - fired - len(errors)
+            all_dupes = dupes > 0 and not fired and not errors
+            duplicate_count += int(all_dupes)
             per_event_results.append({
                 "event_type": event.event_type,
-                "status": "no_triggers",
-                "fired": 0,
+                "status": "duplicate" if all_dupes else "ok",
+                "fired": fired,
+                **({"duplicates": dupes} if dupes > 0 else {}),
+                **({"errors": errors} if errors else {}),
             })
-            continue
-
-        # Enrichment — manifest-driven ID→name lookups, run ONLY
-        # for events that will actually fire (no vendor calls for ignored /
-        # untriggered events). Fail-open: raw IDs still fire fine.
-        from services.webhooks import event_enrichment
-        await event_enrichment.enrich_event(
-            event, row=row, webhooks_block=webhooks_block,
-        )
-
-        fired, errors = await _fan_out_fire(
-            triggers=matching_triggers,
-            body=body_dict,
-            event=event,
-            trigger_source=(
-                f"webhook:{provider_id}/{subscription_id}/{event.event_type}"
-            ),
-            # One key per vendor event across every subscription that sees it
-            # (a repository hook and its organization's, two accounts, relay
-            # fan-in): the action it wakes runs once.
-            event_id=vendor_event_key(provider_id, event.global_event_id),
-        )
-        total_fired += fired
-        all_errors.extend(errors)
-        # What neither fired nor failed was a duplicate: another
-        # subscription's delivery of the same event woke the action first.
-        dupes = len(matching_triggers) - fired - len(errors)
-        all_dupes = dupes > 0 and not fired and not errors
-        duplicate_count += int(all_dupes)
-        per_event_results.append({
-            "event_type": event.event_type,
-            "status": "duplicate" if all_dupes else "ok",
-            "fired": fired,
-            **({"duplicates": dupes} if dupes > 0 else {}),
-            **({"errors": errors} if errors else {}),
-        })
+        except Exception:
+            if event.vendor_event_id:
+                await _forget_delivery(subscription_id, event.vendor_event_id)
+            raise
 
     # 7. Record receive housekeeping (best-effort, once per inbound request).
     try:
@@ -1024,6 +1120,43 @@ def _safe_parse_json(raw: bytes) -> Any:
         return json.loads(raw.decode("utf-8", errors="replace"))
     except (ValueError, json.JSONDecodeError):
         return {}
+
+
+def _sample_context(subscription_id: str) -> tuple[dict | None, dict]:
+    """A subscription's row and its manifest's webhook block, for a test
+    fire's sample. Synchronous."""
+    row = webhook_subscription_store.get_subscription(subscription_id)
+    if not row:
+        return None, {}
+    manifest = mcp_registry.get_manifest(row.get("mcp_name") or "")
+    return row, ((manifest.credentials.webhooks or {}) if manifest and manifest.credentials else {})
+
+
+async def sample_event(trigger_row: dict, body: dict) -> NormalizedEvent | None:
+    """A test fire's sample body as a vendor's delivery of it reaches a
+    trigger of a vendor subscription: through the provider's normalizer
+    and the catalog's keys. None for a trigger of no subscription, or one
+    whose subscription, provider or event the sample does not name."""
+    subscription_id = trigger_row.get("subscription_id") or ""
+    if not subscription_id:
+        return None
+    row, webhooks_block = await run_db(_sample_context, subscription_id)
+    if row is None:
+        return None
+    try:
+        provider = webhook_providers.get_provider(row.get("provider_id") or "")
+        events = provider.normalize_payload_batch(body=body, headers={}, manifest_block=webhooks_block)
+    except Exception:  # noqa: BLE001  # a sample the normalizer cannot read fires as it was sent
+        logger.info("test fire: the sample is no event of %s", row.get("provider_id"), exc_info=True)
+        return None
+    if not events:
+        return None
+    event = events[0]
+    keys = resolve_catalog_keys(body=body, headers={}, raw_event_type=event.event_type,
+                                event_catalog=webhooks_block.get("event_catalog") or [])
+    if keys:
+        event.event_type = keys[0]
+    return event
 
 
 def _load_receive_context(subscription_id: str) -> tuple[dict | None, Any, str]:
@@ -1203,6 +1336,22 @@ async def _forget_delivery(subscription_id: str, event_id: str) -> None:
         kept = [(k, ts) for k, ts in _DEDUP_RING if k != key]
         _DEDUP_RING.clear()
         _DEDUP_RING.extend(kept)
+
+
+async def _held_to_reach(row: dict, triggers: list[dict], event: NormalizedEvent,
+                         reaches: dict[str, Any]) -> list[dict]:
+    """The triggers an event may fire under the GitHub reaches of each one's
+    agent (``subscription_manager.trigger_reaches``, ``event_in_reach``),
+    read once an agent for a delivery."""
+    from services.webhooks import subscription_manager
+    out: list[dict] = []
+    for trigger in triggers:
+        key = str(trigger.get("agent") or "")
+        if key not in reaches:
+            reaches[key] = await run_db(subscription_manager.trigger_reaches, row, trigger)
+        if all(subscription_manager.event_in_reach(reach, event) for reach in reaches[key]):
+            out.append(trigger)
+    return out
 
 
 def _matching_triggers(rows: list[dict], event: NormalizedEvent) -> list[dict]:

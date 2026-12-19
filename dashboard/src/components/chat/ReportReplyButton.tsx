@@ -21,7 +21,7 @@ import {
 } from '../../api/replyReports'
 import type { DbMessageRow } from '../../api/wireEvents'
 import { errorText } from '../../lib/http/apiJson'
-import { findStoredReply, storedRowId } from '../../lib/messageBlocks'
+import { findStoredReply, storedRowId } from '../../lib/chat/storedBubbles'
 import Button from '../ui/Button'
 import Dialog from '../ui/Dialog'
 import type { DisplayMessage } from './types'

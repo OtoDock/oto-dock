@@ -1,7 +1,7 @@
 """The holder of an agent session token, answered once a minute.
 
 A session token names the person it was minted for (``user_sub``); that
-person may be gone, or their credentials changed, since the mint
+person may be gone, or signed out everywhere, since the mint
 (``auth.providers.session_token_holder_ok``). The session routes, the hook
 routes and the satellite tunnel judge every token on it, so the answer is
 cached here per (person, issue time): a pass stands for ``HOLDER_TTL_S``, a

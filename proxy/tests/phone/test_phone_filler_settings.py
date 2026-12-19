@@ -1,6 +1,8 @@
 """The phone settings seed: the thinking fillers (merged per-language lists +
-the latency gate) and the call prompts (the adapter's texts, and the boot walk
-that moves an unedited prompt of an earlier release to the current text).
+the latency gate), the call prompts (the adapter's texts, and the boot walk
+that moves an unedited prompt of an earlier release to the current text), and
+the walk that moves a plain setting an earlier release seeded to its current
+default once (the dictation limit).
 
 Fillers are one merged list per language, playback is latency-gated
 (delay + repeat damper), and enable/disable lives per route — there are no
@@ -125,3 +127,88 @@ def test_the_detectors_feed_is_no_setting_and_a_stored_row_is_left_alone(temp_db
     task_store.set_platform_setting(f"phone_{key}", "on")
     seed_phone_config()
     assert task_store.get_platform_setting(f"phone_{key}") == "on"
+
+
+DICTATION = "audio_chat_stt_max_seconds"
+
+
+def _walked() -> list[str]:
+    return json.loads(task_store.get_platform_setting(seed.FORMER_SETTING_DEFAULTS_WALKED) or "[]")
+
+
+@pytest.mark.parametrize("shipped", ["60", "300"])
+def test_a_dictation_limit_an_earlier_release_seeded_moves_to_fifteen_minutes_once(temp_db, shipped):
+    """An install that upgrades with the value its first start seeded gets
+    15 minutes. An admin who then picks that same value keeps it at every
+    later start."""
+    task_store.set_platform_setting(DICTATION, shipped)
+    seed_phone_config()
+    assert task_store.get_platform_setting(DICTATION) == str(seed.DICTATION_MAX_SECONDS) == "900"
+    assert f"{DICTATION}={shipped}" in _walked()
+    task_store.set_platform_setting(DICTATION, shipped)
+    seed_phone_config()
+    assert task_store.get_platform_setting(DICTATION) == shipped
+
+
+def test_a_dictation_limit_an_admin_chose_stays(temp_db):
+    for mine in ("120", "180", "1800"):
+        task_store.set_platform_setting(seed.FORMER_SETTING_DEFAULTS_WALKED, "[]")
+        task_store.set_platform_setting(DICTATION, mine)
+        assert seed.remap_former_setting_defaults(task_store.get_all_platform_settings()) == []
+        assert task_store.get_platform_setting(DICTATION) == mine
+
+
+def test_a_fresh_install_seeds_fifteen_minutes_and_marks_the_walk(temp_db):
+    """The marker is written at the first start, so an admin's later pick
+    of 5 minutes stays."""
+    seed_phone_config()
+    assert task_store.get_platform_setting(DICTATION) == "900"
+    assert sorted(_walked()) == [f"{DICTATION}=300", f"{DICTATION}=60"]
+    task_store.set_platform_setting(DICTATION, "300")
+    seed_phone_config()
+    assert task_store.get_platform_setting(DICTATION) == "300"
+
+
+def test_a_value_seeded_at_this_start_is_never_walked(temp_db, monkeypatch):
+    """The legacy environment variable seeds an absent key: the walk reads
+    the settings as they were before the seed, so that value stays."""
+    monkeypatch.setenv("CHAT_STT_MAX_SECONDS", "300")
+    seed_phone_config()
+    assert task_store.get_platform_setting(DICTATION) == "300"
+    assert f"{DICTATION}=300" in _walked()
+
+
+def test_a_backup_from_before_the_walk_is_walked_again(temp_db):
+    """A restore brings back the value and no marker: the walk runs on it as
+    on an upgrade. A marker that is no list counts as none."""
+    task_store.set_platform_setting(seed.FORMER_SETTING_DEFAULTS_WALKED, '"broken"')
+    task_store.set_platform_setting(DICTATION, "300")
+    assert seed.remap_former_setting_defaults(task_store.get_all_platform_settings()) == [DICTATION]
+    assert task_store.get_platform_setting(DICTATION) == "900"
+
+
+def test_a_forced_dictation_limit_is_not_walked(temp_db, monkeypatch):
+    """An operator-forced value is the operator's: the walk leaves it."""
+    import config
+    monkeypatch.setattr(config, "_FORCED_SETTINGS", {DICTATION: "300"})
+    assert seed.remap_former_setting_defaults({DICTATION: "300"}) == []
+
+
+def test_the_row_under_a_force_is_walked_once_the_force_is_gone(temp_db, monkeypatch):
+    """A force that is removed later never leaves a former default behind:
+    the walk marks no pair of a forced key, so the next boot walks the row."""
+    import config
+    task_store.set_platform_setting(DICTATION, "60")
+    monkeypatch.setattr(config, "_FORCED_SETTINGS", {DICTATION: "1200"})
+    assert seed.remap_former_setting_defaults(task_store.get_all_platform_settings()) == []
+    monkeypatch.setattr(config, "_FORCED_SETTINGS", {})
+    assert seed.remap_former_setting_defaults(task_store.get_all_platform_settings()) == [DICTATION]
+    assert task_store.get_platform_setting(DICTATION) == "900"
+
+
+def test_every_former_default_has_its_current_default():
+    """The walk writes ``_DEFAULT_SETTINGS[key]``: a key with no current
+    default would fail every boot."""
+    assert set(seed.FORMER_SETTING_DEFAULTS) <= set(seed._DEFAULT_SETTINGS)
+    for key, values in seed.FORMER_SETTING_DEFAULTS.items():
+        assert seed._DEFAULT_SETTINGS[key] not in values, key

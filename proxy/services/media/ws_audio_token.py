@@ -63,7 +63,8 @@ def create_ws_audio_token(
     }
 
 
-def create_duplex_token(sub: str, *, chat_id: str, max_seconds: int) -> dict:
+def create_duplex_token(sub: str, *, chat_id: str, max_seconds: int,
+                        sign_in: str = "", sign_in_iat: int = 0) -> dict:
     """Mint a token for one full-duplex conversation session (``/ws/duplex``).
 
     Same discipline as the audio tokens (HS256, one-time ``jti``, token in the
@@ -71,9 +72,11 @@ def create_duplex_token(sub: str, *, chat_id: str, max_seconds: int) -> dict:
     enforces per-user chat access against these claims; the daemon's master
     key never grants user access. ``max_seconds`` is the whole-session budget
     (the bridge enforces it with a timer, not per-modality caps).
+    ``sign_in``/``sign_in_iat``: the dashboard sign-in the token was minted
+    from, so the conversation ends when that sign-in does.
     """
     now = int(time.time())
-    payload = {
+    payload: dict = {
         "sub": sub,
         "purpose": PURPOSE_DUPLEX,
         "jti": uuid.uuid4().hex,
@@ -82,6 +85,9 @@ def create_duplex_token(sub: str, *, chat_id: str, max_seconds: int) -> dict:
         "iat": now,
         "exp": now + _TTL,
     }
+    if sign_in:
+        payload["sign_in"] = sign_in
+        payload["sign_in_iat"] = int(sign_in_iat)
     token = tokens.mint(tokens.DUPLEX, payload)
     return {
         "ws_token": token,

@@ -7,7 +7,7 @@ The worker keeps every connected account's token fresh in the background
 so the user-perceived first-call latency stays low.
 
 Lifecycle:
-  * Created from the ``startup.py`` lifespan AFTER
+  * The boot's job ``oauth-refresh`` (``startup_jobs``), started AFTER
     ``mcp_registry.scan_manifests()``.
   * Sleeps for ``_INTERVAL_SECONDS`` (default 60s).
   * Cancelled BEFORE ``_shutdown_sessions`` so it doesn't fight writeback
@@ -56,6 +56,11 @@ Failure mode:
     resolver leaves the MCP out, and never retried until the file changes (a
     reconnect rewrites it). Backoff state is in-memory only: a proxy restart
     costs at most one extra attempt per failing token.
+  * A token of a tool's own sign-in (a registered client) goes out only
+    while ``bearer_allowlist.may_send`` answers yes for the pair its connect
+    asked. Otherwise its refresh waits, as a hosted token waits for the
+    relay: no failure state, no mark, one log line a file a day, and it
+    goes on once an admin puts the address back.
 """
 
 from __future__ import annotations
@@ -102,10 +107,9 @@ _failure_state: dict[str, dict] = {}
 # Seam for tests (patch this, not the global clock).
 _monotonic = time.monotonic
 
-# Module-level handle to the running task so startup.py can cancel it cleanly.
-_worker_task: asyncio.Task | None = None
 # Refreshes in flight (shielded): a cancel of the loop never lands between a
-# vendor's rotation and its write; stop_worker waits for them.
+# vendor's rotation and its write; the stop waits for them
+# (``wait_for_refreshes``).
 _inflight: set[asyncio.Task] = set()
 
 
@@ -119,6 +123,11 @@ class _PendingWrite:
 
 
 _pending_writes: dict[str, _PendingWrite] = {}
+
+# path -> monotonic time of the file's last line saying its refresh waits
+# for its address: one line a file a day.
+_waiting_logged: dict[str, float] = {}
+_WAITING_LOG_EVERY_S = 86400
 
 
 @dataclass
@@ -142,35 +151,18 @@ class _WriteAborted(Exception):
     """The file vanished or moved between the re-read and the write."""
 
 
-def start_worker() -> asyncio.Task:
-    """Spawn the background refresh task. Idempotent."""
-    global _worker_task
-    if _worker_task and not _worker_task.done():
-        return _worker_task
-    _worker_task = asyncio.create_task(_refresh_loop(), name="oauth-refresh-worker")
-    logger.info("OAuth refresh worker started (interval=%ds, threshold=%ds)",
-                _INTERVAL_SECONDS, _REFRESH_THRESHOLD_SECONDS)
-    return _worker_task
-
-
-async def stop_worker() -> None:
-    """Cancel + await the worker, then wait (bounded) for refreshes in
-    flight. Idempotent; safe during shutdown."""
-    global _worker_task
-    if not _worker_task:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await _worker_task
-    _worker_task = None
+async def wait_for_refreshes() -> None:
+    """After the loop's stop: wait (bounded) for the refreshes in flight."""
     if _inflight:
         with contextlib.suppress(Exception):
             await asyncio.wait(list(_inflight), timeout=_SHUTDOWN_GRACE_SECONDS)
-    logger.info("OAuth refresh worker stopped")
 
 
-async def _refresh_loop() -> None:
-    """Main loop: scan every token file, refresh those near expiry."""
+async def refresh_loop() -> None:
+    """Main loop (the boot's job ``oauth-refresh``): scan every token file,
+    refresh those near expiry."""
+    logger.info("OAuth refresh worker started (interval=%ds, threshold=%ds)",
+                _INTERVAL_SECONDS, _REFRESH_THRESHOLD_SECONDS)
     while True:
         try:
             await asyncio.sleep(_INTERVAL_SECONDS)
@@ -240,6 +232,7 @@ async def _refresh_tick() -> None:
     for key in vanished:
         _failure_state.pop(key, None)
         _pending_writes.pop(key, None)
+    await _sweep_scoped(found)
 
     candidates = [
         c for c in found
@@ -484,21 +477,21 @@ async def refresh_if_due(token_file: Path) -> bool:
 
 
 def renewable(raw: dict) -> bool:
-    """Whether the worker has a way to renew this file: an installation
-    (re-minted), client credentials with the client they were issued to
-    (re-exchanged), or a refresh token with its client (a hosted file or a
-    registered client needs no local secret); never a personal access
-    token. ``_refresh_locked`` returns early on the same rule; the relay's
-    availability is judged there at run time."""
+    """Whether the worker has a way to renew this file: an installation or
+    a token GitHub narrowed (made again), client credentials with the
+    client they were issued to (re-exchanged), or a refresh token with its
+    client (a hosted file or a registered client needs no local secret);
+    never a personal access token. ``_refresh_locked`` returns early on the
+    same rule; the relay's availability is judged there at run time."""
+    from services.oauth import oauth_account_store
     extra = raw.get("extra") or {}
     if not isinstance(extra, dict):
         extra = {}
     flow = str(extra.get("flow") or "")
-    if flow == oauth_app_kinds.INSTALLATION_FLOW:
+    if flow in (oauth_app_kinds.INSTALLATION_FLOW, oauth_account_store.GITHUB_SCOPED_FLOW):
         return True
     if flow == "personal_access_token":
         return False
-    from services.oauth import oauth_account_store
     if flow != "client_credentials" and not raw.get("refresh_token"):
         return False
     if extra.get("via_relay") or flow == oauth_account_store.MCP_AUTHORIZATION_FLOW:
@@ -634,6 +627,7 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
     from services.billing import relay_client
     from services.mcp import mcp_registry
     from services.oauth import mcp_authorization, oauth_account_store
+    from storage.identity import bearer_allowlist
     from storage.pg import run_db
 
     token_file, provider_id = cand.path, cand.provider_id
@@ -685,6 +679,10 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
         # orphan otherwise; checked before the relay arm, since a hosted
         # installation file carries via_relay too.
         return await _remint_installation(cand, raw2, mtime2)
+    if flow_marker == oauth_account_store.GITHUB_SCOPED_FLOW:
+        # A token GitHub narrowed for an agent's list (_app/s-*.json): made
+        # again through the relay while a standing row uses it.
+        return await _remint_scoped(cand, raw2, mtime2)
     is_relay = bool(file_extra.get("via_relay"))
     if is_relay and not await run_db(relay_client.is_available):
         # Hosted token but the relay isn't reachable yet — can't refresh
@@ -697,6 +695,10 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
         return False
     is_s2s = flow_marker == "client_credentials"
     is_registered = flow_marker == oauth_account_store.MCP_AUTHORIZATION_FLOW
+    if is_registered and not await _may_send(token_file, provider_id, file_extra):
+        # The address its connect asked is off the allowlist: nothing goes
+        # out, nothing is marked, and it goes on once the address is back.
+        return False
     refresh_token = raw2.get("refresh_token") or ""
     client_id = raw2.get("client_id", "")
     client_secret = raw2.get("client_secret", "")
@@ -781,6 +783,10 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
                 "scope", "token_type",
             ):
                 extra[k] = v
+    if is_registered:
+        # The connect's own keys stay as the connect stored them: what
+        # ``may_send`` judges and where a revoke goes are never the vendor's.
+        extra = oauth_account_store.with_connect_keys(extra, file_extra)
     # For S2S, the re-exchange response doesn't carry `flow` or
     # `account_id` — guarantee they survive by re-asserting.
     if is_s2s:
@@ -803,7 +809,8 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
             "Refreshed token for %s not written: the file %s during the refresh",
             token_file.name, aborted,
         )
-        if is_registered and str(aborted) == "vanished" and new_ts.refresh_token:
+        if (is_registered and str(aborted) == "vanished" and new_ts.refresh_token
+                and await run_db(bearer_allowlist.may_send, provider_id, str(file_extra.get("resource") or ""))):
             await mcp_authorization.revoke(
                 str(extra.get("revocation_endpoint") or ""), issuer=str(extra.get("issuer") or ""),
                 token=new_ts.refresh_token, method=str(extra.get("token_endpoint_auth_method") or "none"),
@@ -825,6 +832,29 @@ async def _refresh_locked(cand: _Candidate, user_sub: str, state: _TickState, *,
     )
     _failure_state.pop(key, None)
     return True
+
+
+async def _may_send(token_file: Path, provider_id: str, extra: dict) -> bool:
+    """Whether a registered client's file may be refreshed now
+    (``bearer_allowlist.may_send`` on the file's own resource). A file that
+    waits says so in the log once a day; a file that may send again says it
+    at once when it next waits."""
+    from storage.identity import bearer_allowlist
+    from storage.pg import run_db
+
+    key = str(token_file)
+    if await run_db(bearer_allowlist.may_send, provider_id, str(extra.get("resource") or "")):
+        _waiting_logged.pop(key, None)
+        return True
+    now = _monotonic()
+    last = _waiting_logged.get(key)
+    if last is None or now - last >= _WAITING_LOG_EVERY_S:
+        for stale in [k for k, t in _waiting_logged.items() if now - t >= _WAITING_LOG_EVERY_S]:
+            _waiting_logged.pop(stale, None)
+        _waiting_logged[key] = now
+        logger.info("OAuth refresh of %s/%s waits: an admin has not allowed its address for this sign-in",
+                    provider_id, token_file.name)
+    return False
 
 
 async def _remint_installation(cand: _Candidate, raw: dict, mtime: float) -> bool:
@@ -865,6 +895,38 @@ async def _remint_installation(cand: _Candidate, raw: dict, mtime: float) -> boo
                  cand.provider_id, cand.path.stem)
     _failure_state.pop(key, None)
     return True
+
+
+async def _remint_scoped(cand: _Candidate, raw: dict, mtime: float) -> bool:
+    """The narrowed token's arm (``github_scoped.remint_file``, which writes
+    under the file's own lock): a renewal that may work later backs off,
+    and the file serves to its ``expires_at``."""
+    from services.oauth import github_scoped
+
+    try:
+        done = await asyncio.to_thread(
+            github_scoped.remint_file, cand.path, raw, provider_id=cand.provider_id,
+            min_remaining_s=_refresh_threshold_for(cand.provider_id),
+        )
+    except github_scoped.RenewalFailed as exc:
+        _record_refresh_failure(cand.path, exc, mtime)
+        logger.warning("A narrowed GitHub token was not renewed now: %s", exc)
+        return False
+    if done:
+        _failure_state.pop(str(cand.path), None)
+    return done
+
+
+async def _sweep_scoped(found: list[_Candidate]) -> None:
+    """Every tick: the narrowed GitHub token files no standing row uses are
+    marked dead, and a dead one's token is ended at GitHub through the
+    relay (``github_scoped.sweep``), off the loop."""
+    from services.oauth import github_scoped, oauth_account_store
+
+    files = [(c.path, c.provider_id) for c in found
+             if str((c.raw.get("extra") or {}).get("flow") or "") == oauth_account_store.GITHUB_SCOPED_FLOW]
+    if files:
+        await asyncio.to_thread(github_scoped.sweep, files)
 
 
 async def _refresh_registered(

@@ -1,5 +1,5 @@
-"""Every key ``config.py`` reads is documented, and the documented keys are
-read by something.
+"""Every key ``config.py`` and its ``config_*`` pieces read is documented,
+and the documented keys are read by something.
 
 The keys are found through the AST (every ``_cfg``, ``_cfg_bool``,
 ``_cfg_int`` and ``_cfg_float`` call with a constant first argument), so a
@@ -17,7 +17,7 @@ from pathlib import Path
 import config
 
 REPO = Path(__file__).resolve().parents[3]
-CONFIG_PY = REPO / "proxy" / "config.py"
+CONFIG_FILES = [REPO / "proxy" / "config.py", *sorted((REPO / "proxy").glob("config_*.py"))]
 EXAMPLE = REPO / "config.env.example"
 COMPOSE_FILES = [REPO / name for name in (
     "docker-compose.yml", "docker-compose.t1.yml", "docker-compose.phone.yml",
@@ -28,10 +28,13 @@ _COMPOSE_VAR = re.compile(r"\$\{([A-Z][A-Z0-9_]*)")
 _READERS = {"_cfg", "_cfg_bool", "_cfg_int", "_cfg_float"}
 
 
+def _trees() -> list[ast.Module]:
+    return [ast.parse(path.read_text(encoding="utf-8")) for path in CONFIG_FILES]
+
+
 def keys_read() -> set[str]:
-    tree = ast.parse(CONFIG_PY.read_text(encoding="utf-8"))
     out: set[str] = set()
-    for node in ast.walk(tree):
+    for node in (n for tree in _trees() for n in ast.walk(tree)):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id in _READERS and node.args):
             first = node.args[0]
@@ -48,8 +51,7 @@ def keys_read() -> set[str]:
 
 def bool_keys_read() -> set[str]:
     """The keys read through ``_cfg_bool`` (the yes/no rule)."""
-    tree = ast.parse(CONFIG_PY.read_text(encoding="utf-8"))
-    return {node.args[0].value for node in ast.walk(tree)
+    return {node.args[0].value for tree in _trees() for node in ast.walk(tree)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_cfg_bool"
             and node.args and isinstance(node.args[0], ast.Constant)}
 
@@ -72,7 +74,7 @@ def compose_variables() -> set[str]:
 def test_every_key_config_reads_is_documented_or_declared_internal():
     missing = sorted(keys_read() - documented_keys() - config.INTERNAL_CONFIG_KEYS)
     assert missing == [], (
-        f"keys config.py reads that config.env.example does not document: {missing}; "
+        f"keys config reads that config.env.example does not document: {missing}; "
         "add a line to the example, or the key with its reason to INTERNAL_CONFIG_KEYS"
     )
 
@@ -98,7 +100,7 @@ def test_the_foreign_list_covers_every_compose_variable():
 
 def test_upgrade_sh_judges_the_same_yes_no_keys_the_proxy_reads():
     """``scripts/upgrade.sh`` names a yes/no value the new release would refuse
-    before anything changes: its list is config.py's ``_cfg_bool`` keys."""
+    before anything changes: its list is config's ``_cfg_bool`` keys."""
     text = (REPO / "scripts" / "upgrade.sh").read_text(encoding="utf-8")
     m = re.search(r'^YESNO_KEYS="([^"]*)"', text, re.M)
     assert m, "upgrade.sh lost its YESNO_KEYS list"
@@ -108,7 +110,7 @@ def test_upgrade_sh_judges_the_same_yes_no_keys_the_proxy_reads():
 def test_a_stock_env_file_raises_no_warning():
     """Every key install.sh's .env template names (active or commented out),
     every key it appends later, the secrets the proxy persists itself and
-    T1's own config.env keys are all known."""
+    a bare-metal install's own config.env keys are all known."""
     # The heredoc's lines (active or commented out) and the lines it appends with echo.
     template = {m.group(1) for m in re.finditer(r'(?:^#?\s*|echo ")([A-Z][A-Z0-9_]*)=',
                                                 (REPO / "scripts" / "install.sh").read_text(), re.M)}

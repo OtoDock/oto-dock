@@ -146,15 +146,13 @@ def test_a_tunnel_still_reconnecting_is_retried(env):
     assert r.stdout.endswith("password=ghp_live\n") and len(_Broker.seen) == 3
 
 
-def test_an_old_satellites_403_names_the_update(env, broker):
-    """Only the old tunnel's exact body means the update; a 403 with any
-    other body, from anything else in the path, is reported as it is."""
-    _Broker.answers["github.com"] = (403, {"error": "path-not-allowlisted"})
-    r = _git(env, "get")
-    assert r.stdout == "quit=1\n" and "1.8.0 update" in r.stderr
-    _Broker.answers["github.com"] = (403, {})
-    r = _git(env, "get")
-    assert r.stdout == "quit=1\n" and "1.8.0 update" not in r.stderr and "HTTP 403" in r.stderr
+def test_a_403_is_reported_as_it_is(env, broker):
+    """A 403 from anything in the path, the tunnel's own refusal of a route
+    included, quits git with the refusal as it came."""
+    for body in ({"error": "path-not-allowlisted"}, {}):
+        _Broker.answers["github.com"] = (403, body)
+        r = _git(env, "get")
+        assert r.stdout == "quit=1\n" and "HTTP 403" in r.stderr
 
 
 def test_a_malformed_answer_quits_git_without_a_traceback(env):
@@ -302,13 +300,13 @@ def test_the_404_line_stays_out_when_gh_has_its_own_login(env, tmp_path, own):
 
 @pytest.mark.parametrize("answer,reason", [
     ((409, {"detail": "the vendor ended the account's grant"}), "ended the account's grant"),
-    ((403, {"error": "path-not-allowlisted"}), "1.8.0 update"),
+    ((403, {"error": "path-not-allowlisted"}), "HTTP 403"),
     ((403, {}), "HTTP 403"),
     ((500, {"detail": "boom"}), "boom"),
 ])
 def test_every_other_refusal_stops_the_command(env, tmp_path, answer, reason):
-    """An account the platform holds but refuses (a reconnect needed, a
-    satellite that needs its update, any other refusal) never falls through
+    """An account the platform holds but refuses (a reconnect needed, any
+    other refusal) never falls through
     to the machine's own identity (its owner's gh login on a paired
     machine): the reason is printed and the command does not run."""
     cfg = _rig_wrapper(tmp_path, env)

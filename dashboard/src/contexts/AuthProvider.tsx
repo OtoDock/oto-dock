@@ -6,7 +6,7 @@ import { type User, type AuthConfig, fetchCurrentUser, fetchAuthConfig, startLog
 import { bindChatDrafts, clearChatDrafts } from '../store/chatDrafts'
 import { useAgentPrefsStore, migrateAgentPrefsToUser } from '../store/agentPrefsStore'
 import { migrateAudioPrefsToUser } from '../store/audioPrefsStore'
-import { useDocumentPaneStore } from '../store/documentPaneStore'
+import { saveAllDocumentPanes, useDocumentPaneStore } from '../store/documentPaneStore'
 import { setWakeDiag } from '../audio/wakeDiag'
 import { clearShareConfirm } from '../lib/shareConfirm'
 import { clearReadMarks } from '../lib/chat/readMarks'
@@ -84,7 +84,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearShareConfirm()
     // A read mark held for the next socket is this person's.
     clearReadMarks()
-    doLogout()
+    // The open documents save first: the sign-out ends their editors' passes.
+    void saveAllDocumentPanes().finally(doLogout)
   }, [])
 
   return (

@@ -1,0 +1,53 @@
+{
+ "a local folder to npm": {
+  "detail": "The update was refused: the source of `char-tool` changed from `(no source)` to `npm:@acme/tool`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "git to another host": {
+  "detail": "The update was refused: the source of `char-tool` changed from `git+https://github.com/acme/tool.git@0123456789abcdef0123456789abcdef01234567` to `git+ssh://git@git.example:2222/acme/tool.git@v1`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "git, branch to commit": {
+  "accepted": null
+ },
+ "image to another repository": {
+  "detail": "The update was refused: the source of `char-tool` changed from `GHCR.io/Acme/Dock:1.2@sha256:abcd` to `localhost:5000/acme/dock:dev`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "image to npm": {
+  "detail": "The update was refused: the source of `char-tool` changed from `GHCR.io/Acme/Dock:1.2@sha256:abcd` to `npm:@acme/tool`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "image, a new tag": {
+  "accepted": null
+ },
+ "npm to a local folder": {
+  "detail": "The update was refused: the source of `char-tool` changed from `npm:@acme/tool` to `(no source)`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "npm to another package": {
+  "detail": "The update was refused: the source of `char-tool` changed from `npm:@acme/tool` to `npm:@acme/tool-two`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "npm to pypi": {
+  "detail": "The update was refused: the source of `char-tool` changed from `npm:@acme/tool` to `pypi:Acme_Tool.Server[cli]@2.0`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ },
+ "npm to pypi, another switch accepted": {
+  "detail": "The catalog source of `char-tool` changed again since the check. It is now `pypi:Acme_Tool.Server[cli]@2.0`. Run Check updates and look at the change again.",
+  "refused": 409
+ },
+ "npm to pypi, the switch accepted": {
+  "accepted": null
+ },
+ "npm, a new version": {
+  "accepted": null
+ },
+ "npm, a new version, a switch accepted": {
+  "accepted": null
+ },
+ "remote to another host": {
+  "detail": "The update was refused: the source of `char-tool` changed from `https://MCP.Acme.example/sse` to `https://mcp.elsewhere.example/sse`. Run Check updates and switch it in Admin, MCP Servers. The switch keeps its settings and credentials. Or uninstall it and install it again.",
+  "refused": 409
+ }
+}

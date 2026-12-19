@@ -37,6 +37,7 @@ from auth.providers import (
 )
 from services.departments import assignment, edge_compiler
 from storage.agents import agent_store, db_departments
+from storage.sharing import share_store
 
 logger = logging.getLogger("otodock.departments")
 
@@ -98,7 +99,7 @@ def _members_by_department() -> dict[str, list[dict]]:
     return members
 
 
-def _serialize(u: UserContext, dept: dict, members: list[dict]) -> dict:
+def _serialize(u: UserContext, dept: dict, members: list[dict], apps: list[dict]) -> dict:
     refusal = assignment.place_refusal(u, dept, [m["name"] for m in members])
     return {
         "id": dept["id"],
@@ -117,6 +118,9 @@ def _serialize(u: UserContext, dept: dict, members: list[dict]) -> dict:
         # these and never spells the rule.
         "can_place": not refusal,
         "place_refusal": refusal,
+        # The apps an agent gets by moving in, for who may move one in: the
+        # dashboard's question before the move names them.
+        "shared_apps": [] if refusal else [{"name": a["name"], "agent": a["agent"]} for a in apps],
     }
 
 
@@ -126,13 +130,14 @@ async def list_departments(user: UserContext | None = Depends(get_current_user))
     u = require_auth(user)
     depts = await asyncio.to_thread(db_departments.list_departments)
     members = await asyncio.to_thread(_members_by_department)
+    apps = await asyncio.to_thread(share_store.department_apps, [d["id"] for d in depts])
 
     out = []
     for dept in depts:
         dept_members = members.get(dept["id"], [])
         if not assignment.can_see_department(u, dept, (m["name"] for m in dept_members)):
             continue
-        out.append(_serialize(u, dept, dept_members))
+        out.append(_serialize(u, dept, dept_members, apps.get(dept["id"], [])))
     return {"departments": out}
 
 
@@ -160,7 +165,7 @@ async def create_department(
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     logger.info("department created: %s (%s) by %s", dept["id"], name, u.sub)
-    return _serialize(u, dept, [])
+    return _serialize(u, dept, [], [])
 
 
 @router.patch("/v1/departments/{department_id}")
@@ -181,7 +186,7 @@ async def update_department(
     if req.name is not None and len(req.name.strip()) > 100:
         raise HTTPException(400, NAME_TOO_LONG)
     if req.position_hint is not None and len(str(req.position_hint)) > 200:
-        raise HTTPException(400, "position_hint too long (max 200 chars)")
+        raise HTTPException(400, "The department's place on the map takes at most 200 characters.")
     try:
         updated = await asyncio.to_thread(
             db_departments.update_department,
@@ -199,7 +204,8 @@ async def update_department(
     members = (await asyncio.to_thread(_members_by_department)).get(
         department_id, []
     )
-    return _serialize(u, cast("dict", updated), members)
+    apps = await asyncio.to_thread(share_store.department_apps, [department_id])
+    return _serialize(u, cast("dict", updated), members, apps.get(department_id, []))
 
 
 @router.delete("/v1/departments/{department_id}")

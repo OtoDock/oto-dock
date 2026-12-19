@@ -115,17 +115,48 @@ def get_entry(entry_id: str) -> dict | None:
         ).fetchone()
 
 
-def soft_delete(entry_id: str, deleted_by: str) -> bool:
-    """Mark the entry deleted and blank its text; False when it was already
-    deleted or does not exist."""
+# ``soft_delete``'s answers.
+REMOVED = "removed"
+GONE = "gone"
+OVER = "over"
+
+# ``deleted_by`` of an entry an agent's session removed begins with this
+# word, then the session's id and the person's sub ("" for a run). A
+# manager's deletion in the dashboard keeps the person's sub alone.
+AGENT_REMOVAL = "agent-removal:"
+
+
+def soft_delete(entry_id: str, deleted_by: str, *, agent: str | None = None,
+                max_per_hour: int | None = None) -> str:
+    """Mark the entry deleted and blank its text: ``REMOVED``, or ``GONE``
+    when it was already deleted or does not exist. With ``agent`` the entry
+    must be that agent's, and the agent's posting lock is held; with
+    ``max_per_hour`` too, ``OVER`` once the agent's sessions removed that
+    many entries in the last hour."""
     with get_conn() as conn:
+        if agent is not None:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('notebook:' || %s))",
+                (agent,),
+            )
+        if agent is not None and max_per_hour is not None:
+            count = conn.execute(
+                "SELECT count(*) AS n FROM notebook_entries WHERE agent = %s "
+                "AND deleted_by LIKE %s "
+                "AND deleted_at > now() - interval '1 hour'",
+                (agent, AGENT_REMOVAL + "%"),
+            ).fetchone()
+            if count is not None and int(count["n"]) >= max_per_hour:
+                conn.rollback()
+                return OVER
+        owner = " AND agent = %s" if agent is not None else ""
         row = conn.execute(
             "UPDATE notebook_entries SET deleted_at = now(), deleted_by = %s, "
-            "text = '' WHERE id = %s AND deleted_at IS NULL RETURNING id",
-            (deleted_by, entry_id),
+            f"text = '' WHERE id = %s AND deleted_at IS NULL{owner} RETURNING id",
+            (deleted_by, entry_id, *((agent,) if agent is not None else ())),
         ).fetchone()
         conn.commit()
-        return row is not None
+        return REMOVED if row is not None else GONE
 
 
 def prune_per_agent(keep: int, *, dry_run: bool = False) -> int:

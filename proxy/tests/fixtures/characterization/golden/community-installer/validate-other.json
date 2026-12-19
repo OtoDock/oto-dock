@@ -1,0 +1,52 @@
+{
+ "a category of its own": [
+  "Invalid category 'vendor' — must be core, custom, or community"
+ ],
+ "a name that is a number": [
+  "Invalid name '12345': it reads as a network address. Use a name with letters that is not localhost."
+ ],
+ "a name that is localhost": [
+  "Invalid name 'localhost': it reads as a network address. Use a name with letters that is not localhost."
+ ],
+ "a name with a space": [
+  "Invalid name 'bad name!' — use alphanumeric, dash, underscore only"
+ ],
+ "an OAuth provider the installed MCP issues another way": [
+  "credentials.oauth: provider_id 'acme' is used by the installed MCP 'acme-admin-app', which uses an admin's OAuth app; one provider id issues its tokens one way"
+ ],
+ "an OAuth provider the installed MCP issues the same way": [],
+ "an environment naming the sessions folder": [
+  "server.args entry 2 must not name the platform's sessions folder",
+  "env.TOKENS must not name the platform's sessions folder"
+ ],
+ "bad replaces entries": [
+  "replaces entry 1 must be an object",
+  "replaces entry {'source': ' '} needs a non-empty string source",
+  "replaces entry {'source': 'npm:old', 'credentials': {'_k': 'V'}} credential key '_k' is not a plain identifier",
+  "replaces entry {'source': 'npm:old', 'credentials': ['x']} credentials must be an object of old key to new key"
+ ],
+ "bad skill entries": [
+  "skill entry 1 must be an object",
+  "skill entry {'file': 'a.md'} is missing a string id",
+  "skill abs: file '/etc/a.md' must be a relative path inside the MCP folder (is absolute)",
+  "skill up: file '../a.md' must be a relative path inside the MCP folder (is not a plain relative path)",
+  "skill tier: audience must be one of owner, editor, workspace",
+  "skill role: audience must be one of owner, editor, workspace"
+ ],
+ "replaces that is a word": [
+  "replaces must be a list"
+ ],
+ "sandbox mounts outside the folder": [
+  "sandbox.mounts host '/etc' must be the tool's own folder (${mcp_dir}) or a folder inside it",
+  "sandbox.mounts host '${mcp_dir}/../x' must be the tool's own folder (${mcp_dir}) or a folder inside it",
+  "sandbox.mounts host None must be the tool's own folder (${mcp_dir}) or a folder inside it"
+ ],
+ "sandbox mounts that are a word": [
+  "sandbox.mounts must be a list"
+ ],
+ "skills that are a word": [
+  "skills must be a list"
+ ],
+ "skills that are null": [],
+ "the installed MCP itself": []
+}

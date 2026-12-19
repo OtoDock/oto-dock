@@ -16,16 +16,13 @@ from typing import TYPE_CHECKING, cast
 
 from auth.roles import row_role
 from core import placement
-from core.execution_layer import AgentConfig
+from core.execution_layer import AgentConfig, LayerCapabilities
 from core.remote import tunnel_state
 from core.remote.remote_session_info import RemoteSessionInfo
 from core.session import session_closing, session_state as _state
 from core.session.session_state import (
-    REMOTE_START_MARK_TTL_S,
     _record_session_use,
-    cleanup_session_permission_state,
     clear_starting,
-    mark_starting,
     register_session_state,
     session_is_held,
 )
@@ -61,6 +58,27 @@ def _machine_sync_role(
     owner_sub = machine.get("registered_by", "") or ""
     # The owner's row alone — never their platform role (the docstring says why).
     return row_role(_db.get_user_agent_roles(owner_sub) if owner_sub else {}, agent_slug)
+
+
+def _refuse_a_cli_too_old(cm, machine_id: str, model: str, caps: LayerCapabilities) -> None:
+    """A model the engine's CLI on the machine is too old for: its reported
+    version (``cli_status``) is older than the model's floor
+    (``config.model_cli_floor``), and that CLI refuses the model at every
+    message. An unknown version refuses nothing: the pin reconcile may
+    install the CLI after the sign-in."""
+    import config as app_config
+    from storage.schema import parse_version
+    floor = parse_version(app_config.model_cli_floor(model))
+    if floor is None or not caps.runtime.binary:
+        return
+    have = parse_version(cm.reported_cli_version(machine_id, caps.runtime.binary))
+    if have is not None and have < floor:
+        label = (app_config.MODEL_REGISTRY.get(model) or {}).get("label") or model
+        raise RuntimeError(
+            f"This computer's {caps.display_name} is too old for {label}. "
+            "It updates when the computer signs in again. "
+            "Pick another model for this chat until then."
+        )
 
 
 if TYPE_CHECKING:
@@ -168,6 +186,19 @@ async def _tell_tools_installing(chat_id: str, place: str, installing: list[str]
     watch.when_settled(_settled)
 
 
+def provision_secrets(session_id: str, bundles: dict) -> None:
+    """The session's secrets in the broker, and on the start that puts them
+    there what they replaced (``session_state.put_back_registration``): the
+    secrets before the first start a failed one handed on to it
+    (``session_closing.hand_on``), else those before its own."""
+    from core.credentials import mcp_broker
+    before = mcp_broker.installed(session_id)
+    mcp_broker.provision(session_id, bundles)
+    start = session_closing.current_start(session_id)
+    if start is not None and start.replaced is not None:
+        start.replaced["secrets"] = session_closing.secrets_replaced(start, before, mcp_broker.installed(session_id))
+
+
 class RemoteSessionStartMixin(_Host):
     # --- ExecutionLayer interface: start ---
 
@@ -191,6 +222,9 @@ class RemoteSessionStartMixin(_Host):
         envs = mcp_gateway.env_names_of(session_id)
         accounts = mcp_gateway.accounts_of(session_id)
         if not creds and not cli and not token_creds and not exits and not envs:
+            # What an earlier session of the id had pushed is not this one's.
+            await asyncio.to_thread(mcp_gateway.remove_descriptor, session_id)
+            mcp_gateway_push.on_purge(session_id)
             return
         token = str((payload.get("env") or {}).get("PROXY_API_KEY") or "")
         claims = validate_session_token(token) or {}
@@ -236,52 +270,111 @@ class RemoteSessionStartMixin(_Host):
         + security context are registered BEFORE the payload is built, as the
         local layers register before the spawn: a hook fired during the ack
         window resolves, and the session's token floor exists. A failed start
-        drops the registration it made again; a start refused before it
-        registered, or a failed re-warm of a session the layer still holds,
-        leaves that session's state alone.
+        gives up what it registered, unless another start of the id is in
+        flight or a record owns it (``session_closing``); a start refused
+        before it registered, or a failed re-warm of a session the layer still
+        holds, leaves that session's state alone.
         """
-        await session_closing.wait_closed(session_id)
-        held = session_is_held(session_id)
-        if not held:
-            # A new life of the id (a dead record dropped with no close) is
-            # nobody's key turn.
-            from core.session import key_rows
-            key_rows.forget_session(session_id)
-        registered: list[bool] = []
-        mark_starting(session_id, REMOTE_START_MARK_TTL_S)
-        self._spawning.add(session_id)
-        # On its way to the machine: a waiting update is not pushed under it.
-        machine = machine_of_config(config)
-        machine = "" if placement.is_local(machine) else machine
-        if machine:
-            self._cm.links.start_begins(machine)
+        beside_a_close = await session_closing.wait_closed(session_id)
         try:
-            await self._start_session_impl(session_id, config, registered)
-        except BaseException as exc:
-            if registered and not held:
-                # The machine may run the process already: the removal is on
-                # disk before the failure is told, never awaited by a cancel.
-                if isinstance(exc, asyncio.CancelledError):
-                    cleanup_session_permission_state(session_id)
-                else:
-                    await _state.forget_session(session_id)
-            if not held and config.session_home and compute_placement_of(config) is not None:
-                # The platform made the session's home and wrote its sign-in
-                # there. Nothing is bound to it, so no close would find it.
-                from core import file_commit
-                from core.background import spawn
-                from core.sandbox.session_config_dir import drop_unstarted_home
-                drop = file_commit.run_in("session-homes", drop_unstarted_home, session_id, config.session_home)
-                if isinstance(exc, asyncio.CancelledError):
-                    spawn(drop, name="drop_unstarted_home", owner="remote_session_start")
-                else:
-                    await drop
-            raise
+            await self._start(session_id, config, beside_a_close)
         finally:
+            if not session_closing.start_in_flight(session_id):
+                self._spawning.discard(session_id)
+
+    async def _start(self, session_id: str, config: AgentConfig, beside_a_close: bool) -> None:
+        with session_closing.starting(session_id) as start:
+            held = session_is_held(session_id)
+            if not held:
+                # A new life of the id (a dead record dropped with no close) is
+                # nobody's key turn.
+                from core.session import key_rows
+                key_rows.forget_session(session_id)
+            if beside_a_close and session_closing.alone(session_id):
+                # The close that still runs leaves this to its successor, and
+                # the new process must not find it.
+                _state.forget_gathered(session_id)
+            prior = session_closing.life_of(session_id)
+            registered: list = []
+            self._spawning.add(session_id)
+            # On its way to the machine: a waiting update is not pushed under it.
+            machine = machine_of_config(config)
+            machine = "" if placement.is_local(machine) else machine
             if machine:
-                self._cm.links.start_ends(machine)
-            self._spawning.discard(session_id)
-            clear_starting(session_id)
+                self._cm.links.start_begins(machine)
+            try:
+                await self._start_session_impl(session_id, config, registered)
+            except BaseException as exc:
+                if registered:
+                    session_closing.registered(start, prior)
+                await self._give_up(session_id, config, start, held=held,
+                                    cancelled=isinstance(exc, asyncio.CancelledError))
+                raise
+            finally:
+                if machine:
+                    self._cm.links.start_ends(machine)
+                clear_starting(session_id)
+
+    def _undo_start(self, machine_id: str, session_id: str, ack: object, queue: object) -> None:
+        """A start that failed after its ``queue`` was made and before its
+        insert: the queue goes, and the process the machine answered for ends
+        by its own name, since no record holds it. A record of the id on that
+        machine gets its own queue back, which this start's replaced. A queue
+        a later start of the id made since is that start's and stays."""
+        later = self._sessions.get(session_id)
+        if self._cm.session_queue(machine_id, session_id) is not queue:
+            pass
+        elif later is None or later.machine_id != machine_id:
+            self._cm.remove_session_queue(machine_id, session_id)
+        elif (conn := self._cm.get_connection(machine_id)) is not None:
+            conn.session_queues[session_id] = later.event_queue
+            conn.session_execution_paths[session_id] = later.execution_path
+        incarnation = str(ack.get("incarnation") or "") if isinstance(ack, dict) else ""
+        if incarnation:
+            from core.background import spawn
+            spawn(self.close_unadopted(machine_id, session_id, incarnation),
+                  name="close_unstarted", owner="remote_session_start")
+
+    @staticmethod
+    def _release_left_binding(session_id: str, config: AgentConfig, credential_file_delivered: bool) -> None:
+        """A start that binds no account, or delivers no sign-in file, under
+        an id that had one: the account it left (its home first, which the
+        binding names) and the file's renewal target are no longer this
+        session's."""
+        from core import file_commit
+        from core.sandbox.session_config_dir import drop_left_home
+        from services.engines import pool_bindings, subscription_pool, token_fanout
+        if config.subscription_id:
+            if not credential_file_delivered:
+                token_fanout.unregister_session_target(session_id)
+            return
+        if not subscription_pool.session_bound(session_id):
+            return
+        home = pool_bindings.bound_folder(session_id)
+        if home and home != config.session_home:
+            file_commit.behind(drop_left_home, session_id, home, name="left_home_removal", key=session_id)
+        subscription_pool.release_subscription(session_id)
+
+    @staticmethod
+    async def _give_up(session_id: str, config: AgentConfig, start: session_closing.Start, *,
+                       held: bool, cancelled: bool) -> None:
+        """A start that failed: its registration goes when nobody else owns
+        it, its removal on disk before the failure is told (the machine may
+        run the process already), never awaited by a cancel. The home the
+        platform made for it, with the sign-in in it, goes too: nothing is bound
+        to it, so no close would find it."""
+        if _state.forget_failed_start(start, held=held) and not cancelled:
+            await _state.security_index_written()
+        if held or not config.session_home or compute_placement_of(config) is None:
+            return
+        from core import file_commit
+        from core.background import spawn
+        from core.sandbox.session_config_dir import drop_unstarted_home
+        drop = file_commit.run_in("session-homes", drop_unstarted_home, session_id, config.session_home, start)
+        if cancelled:
+            spawn(drop, name="drop_unstarted_home", owner="remote_session_start")
+        else:
+            await drop
 
     def _refuse_unready_machine(self, machine_id: str) -> None:
         """A start needs the machine connected and its local link answering:
@@ -304,7 +397,7 @@ class RemoteSessionStartMixin(_Host):
                 self._cm.satellite_name(machine_id) or f"The machine {placement.log_id(machine_id)}"))
 
     async def _start_session_impl(self, session_id: str, config: AgentConfig,
-                                  registered: list[bool]) -> None:
+                                  registered: list) -> None:
         compute = compute_placement_of(config)
         machine_id = machine_of_config(config)
         if placement.is_local(machine_id):
@@ -332,10 +425,9 @@ class RemoteSessionStartMixin(_Host):
         # most-idle idle sessions this proxy tracks on the machine (never a
         # turn in flight) — an evicted session resumes with full context via
         # --resume exactly like an idle-reaped one, so a new session beats a
-        # hard refusal (operator-requested parity with local eviction,
-        # 2026-08-12).
-        # A compute machine's sessions are admitted by the platform's memory
-        # gates (``core/concurrency``), never by a session count.
+        # hard refusal (parity with local eviction). A compute machine's
+        # sessions are admitted by the platform's memory gates
+        # (``core/concurrency``), never by a session count.
         if compute is None and self._cm.machine_at_capacity(machine_id):
             await self._evict_idle_on_machine(machine_id)
         if compute is None and self._cm.machine_at_capacity(machine_id):
@@ -361,18 +453,20 @@ class RemoteSessionStartMixin(_Host):
         if execution_path not in engines:
             raise RuntimeError(
                 f"{_rcaps.display_name} is not available on "
-                f"{self._cm.satellite_name(machine_id) or placement.log_id(machine_id)} — its satellite "
-                f"({self._cm.satellite_version(machine_id) or 'unknown version'}) runs "
-                f"{', '.join(sorted(engines)) or 'no engine'}. Update the satellite or "
+                f"{self._cm.satellite_name(machine_id) or placement.log_id(machine_id)}. Its satellite, "
+                f"{self._cm.satellite_version(machine_id) or 'unknown version'}, runs "
+                f"{', '.join(sorted(engines)) or 'no engine'}. Update the satellite, or "
                 "run this agent on the server."
             )
+        _refuse_a_cli_too_old(self._cm, machine_id, config.model or "", _rcaps)
         adapter = get_layer_by_path(execution_path).remote_adapter()
         if adapter is None:
             raise RuntimeError(f"{_rcaps.display_name} has no remote adapter")
 
+        _state.refuse_stale(session_id, config.client_type)
         register_session_state(session_id, config.permission_mode, config.security_context,
                                token_minted_at=config.token_minted_at)
-        registered.append(True)
+        registered.append(session_closing.life_of(session_id))
 
         # A compute machine reads the platform's folder itself: the engine's
         # own layer readies the session's files there (the resolve, the
@@ -396,8 +490,7 @@ class RemoteSessionStartMixin(_Host):
         # _build_start_payload's rewrite). The store is in-memory on the proxy —
         # never sent to the satellite as a file. Idempotent — a no-op for
         # sessions with no secret bundles.
-        from core.credentials import mcp_broker
-        mcp_broker.provision(session_id, config.mcp_secret_bundles or {})
+        provision_secrets(session_id, config.mcp_secret_bundles or {})
 
         # The MCPs the engine launches: what the machine's MCP sync
         # reconciles against (a paired computer) and the record's set. A
@@ -421,9 +514,6 @@ class RemoteSessionStartMixin(_Host):
         # (pty_open) with the SAME `payload` and streams bytes both ways. ALL the
         # interactive intelligence stays on the proxy (dumb-pipe satellite). The
         # payload build + MCP/workspace sync above are shared with the -p path.
-        # The satellite's ack (or the PTY open) may take the plan's start
-        # timeout: the starting mark covers it.
-        mark_starting(session_id, plan.start_timeout_s + 60)
 
         # The credential gateway: the session's descriptor records its
         # credentialed HTTP MCPs by reference (a re-adoption after a proxy
@@ -438,7 +528,7 @@ class RemoteSessionStartMixin(_Host):
                 session_id, config, execution_path, payload, machine_id,
                 first_prompt_via_argv=_rcaps.runtime.interactive_first_prompt_via_argv,
                 credential_file_delivered=plan.credential_file_delivered,
-                local_file=spawn is not None and not own_copy,
+                local_file=spawn is not None and not own_copy, life=registered[-1],
             )
             if config.chat_id:
                 await run_db(remote_store.set_chat_compute_machine, config.chat_id,
@@ -449,10 +539,12 @@ class RemoteSessionStartMixin(_Host):
         queue = self._cm.create_session_queue(
             machine_id, session_id, execution_path
         )
+        session_closing.queue_made(session_id)
 
         # Send start_session command to satellite. The satellite acks AFTER the
         # session started; the engine's plan says how long that may take (a
         # Codex session on a local model waits out its MCP warm gate first).
+        ack: object = None
         try:
             ack = await self._cm.send_command(machine_id, {
                 "type": "start_session",
@@ -461,51 +553,56 @@ class RemoteSessionStartMixin(_Host):
                 "execution_path": execution_path,
                 "config": payload,
             }, timeout=plan.start_timeout_s)
-        except Exception:
-            self._cm.remove_session_queue(machine_id, session_id)
+            if isinstance(ack, dict) and ack.get("resume_refused"):
+                # The engine refused the session the chat names (a Codex thread,
+                # satellite 0.5.156): a new conversation holds none of the start's
+                # data, and its first turn restores the history.
+                from core.session import start_context
+                start_context.reset(session_id)
+                if config.chat_id:
+                    from core.session.history_seed import mark_resume_refused
+                    await run_db(mark_resume_refused, config.chat_id)
+
+            # Register session info
+            info = RemoteSessionInfo(
+                session_id=session_id,
+                machine_id=machine_id,
+                agent_name=config.agent_name,
+                execution_path=execution_path,
+                event_queue=queue,
+                use_native_permissions=config.use_native_permissions,
+                allow_full_fs=bool(
+                    config.security_context is not None
+                    and cast("SecurityContext", config.security_context).placement.allow_full_fs
+                ),
+                model=config.model,
+                mode=config.permission_mode,
+                used_mcps=set(assigned_mcps),
+                fallback_reason=getattr(config, "fallback_reason", None),
+                resume_handle=config.resume_handle,
+                tunnel_port=tunnel_state.payload_port(payload),
+                files_synced=spawn is None or own_copy,
+                compute=spawn is not None,
+                prompt_file=spawn.prompt_file if spawn is not None else "",
+                incarnation=str(ack.get("incarnation") or "") if isinstance(ack, dict) else "",
+                life=registered[-1],
+            )
+            # The engine's own per-session state (a translator, a router that
+            # consumes the event queue — whatever the engine keeps across turns).
+            adapter.init_session(info, config, self._cm)
+
+            # No await between the look and the insert's start.
+            _state.refuse_stale(session_id, config.client_type)
+            await self._insert_session(info, token_minted_at=config.token_minted_at)
+        except BaseException:
+            self._undo_start(machine_id, session_id, ack, queue)
             raise
-        if isinstance(ack, dict) and ack.get("resume_refused"):
-            # The engine refused the session the chat names (a Codex thread,
-            # satellite 0.5.156): a new conversation holds none of the start's
-            # data, and its first turn restores the history.
-            from core.session import start_context
-            start_context.reset(session_id)
-            if config.chat_id:
-                from core.session.history_seed import mark_resume_refused
-                await run_db(mark_resume_refused, config.chat_id)
-
-        # Register session info
-        info = RemoteSessionInfo(
-            session_id=session_id,
-            machine_id=machine_id,
-            agent_name=config.agent_name,
-            execution_path=execution_path,
-            event_queue=queue,
-            use_native_permissions=config.use_native_permissions,
-            allow_full_fs=bool(
-                config.security_context is not None
-                and cast("SecurityContext", config.security_context).placement.allow_full_fs
-            ),
-            model=config.model,
-            mode=config.permission_mode,
-            used_mcps=set(assigned_mcps),
-            fallback_reason=getattr(config, "fallback_reason", None),
-            resume_handle=config.resume_handle,
-            tunnel_port=tunnel_state.payload_port(payload),
-            files_synced=spawn is None or own_copy,
-            compute=spawn is not None,
-            prompt_file=spawn.prompt_file if spawn is not None else "",
-            incarnation=str(ack.get("incarnation") or "") if isinstance(ack, dict) else "",
-        )
-        # The engine's own per-session state (a translator, a router that
-        # consumes the event queue — whatever the engine keeps across turns).
-        adapter.init_session(info, config, self._cm)
-
-        await self._insert_session(info)
 
         _record_session_use(session_id, client_type=config.client_type, agent=config.agent_name)
+        self._release_left_binding(session_id, config, plan.credential_file_delivered)
         bound = self._bind_subscription(
             session_id, config, execution_path, plan.credential_file_delivered,
+            renews=await self._sign_in_renews(config, plan.credential_file_delivered),
             local_file=spawn is not None and not own_copy,
         )
         if bound is not None:
@@ -648,8 +745,6 @@ class RemoteSessionStartMixin(_Host):
             })
 
         async def _on_progress(ev: dict) -> None:
-            # An install in progress keeps the session starting.
-            mark_starting(session_id, REMOTE_START_MARK_TTL_S)
             await _emit_install_started_once()
             # The satellite emits one aggregate phase="verifying" event (no
             # mcp) when it begins the post-install pre-warm boot check. Map
@@ -679,8 +774,7 @@ class RemoteSessionStartMixin(_Host):
             # _initial_workspace_sync; the started-once defer keeps an
             # already-synced tree bar-free (no 100% flash). ``done`` counts
             # the share of a push still moving, so a large file moves the
-            # row, and a sync that moves keeps the session starting.
-            mark_starting(session_id, REMOTE_START_MARK_TTL_S)
+            # row.
             await _emit_install_started_once()
             await install_registry.emit(machine_id, config.agent_name, {
                 "type": wire.INSTALL_PROGRESS,
@@ -694,7 +788,6 @@ class RemoteSessionStartMixin(_Host):
                 "files_total": total,
             })
 
-        mark_starting(session_id, REMOTE_START_MARK_TTL_S)
         try:
             try:
                 await self._initial_workspace_sync(
@@ -845,9 +938,18 @@ class RemoteSessionStartMixin(_Host):
                 payload["ssh_agent"] = halves
 
     @staticmethod
+    async def _sign_in_renews(config: AgentConfig, credential_file_delivered: bool) -> bool:
+        """Whether the sign-in file a start delivered is one the platform
+        renews, read off the loop (``token_fanout.renews``)."""
+        if not (credential_file_delivered and config.subscription_id):
+            return False
+        from services.engines import token_fanout
+        return await run_db(token_fanout.renews, config.subscription_id)
+
+    @staticmethod
     def _bind_subscription(
         session_id: str, config: AgentConfig, execution_path: str,
-        credential_file_delivered: bool, *, local_file: bool = False,
+        credential_file_delivered: bool, *, renews: bool, local_file: bool = False,
     ) -> "Future | None":
         """Bind the acquired subscription + register the session's satellite
         credential file for rotation fan-out. Mirrors the local layers' bind at
@@ -875,8 +977,8 @@ class RemoteSessionStartMixin(_Host):
         # on the satellite — the scope root the payload builder used + the
         # declared dirname, the same tree the satellite clamps the file to;
         # the builder said whether this session has one to rewrite.
-        if not credential_file_delivered:
-            return bound  # credentials in the session's environment — nothing to rewrite
+        if not (credential_file_delivered and renews):
+            return bound  # credentials in its environment, or a key's file: nothing renews them
         from core.session.session_manager import capabilities_for_path
         spec = capabilities_for_path(execution_path).auth.credential_file
         if spec is None:
@@ -992,6 +1094,7 @@ class RemoteSessionStartMixin(_Host):
         first_prompt_via_argv: bool,
         credential_file_delivered: bool,
         local_file: bool = False,
+        life: object | None = None,
     ) -> None:
         """Remote interactive spawn: register an InteractiveSession whose
         PTY runs on the satellite (``pty_open``), reusing the already-built
@@ -1034,12 +1137,15 @@ class RemoteSessionStartMixin(_Host):
             username=(getattr(ctx, "username", "") or ""),
             prompt_in_argv=prompt_in_argv,
             tui_theme=getattr(config, "interactive_theme", "") or "dark",
+            life=life, permission_mode=config.permission_mode, token_minted_at=config.token_minted_at,
+            client_type=config.client_type,
             payer=getattr(config, "subscription_user_sub", "") or "",
         )
         # Subscription binding + fan-out target (InteractiveSession.close()
         # releases the seat, mirroring the local interactive branches).
         bound = self._bind_subscription(
             session_id, config, execution_path, credential_file_delivered,
+            renews=await self._sign_in_renews(config, credential_file_delivered),
             local_file=local_file,
         )
         if bound is not None:

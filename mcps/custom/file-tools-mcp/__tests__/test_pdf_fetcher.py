@@ -155,6 +155,59 @@ def test_the_reference_pass_covers_src_css_url_and_import(rig):
     assert f'url("file://{tree}/a.png")' in text and "url(http://h/x)" in text
 
 
+def test_every_quoting_of_src_and_the_drawn_hrefs_are_rerouted_and_a_link_is_not(rig):
+    tree, _ = rig
+    (tree / "a.png").write_bytes(_png_bytes())
+    (tree / "s.css").write_text("body{}")
+    a, css = f"{tree}/a.png", f"{tree}/s.css"
+    html = (f"<img src='{a}'><img src={a}><img SRC = \"{a}\"><img data-src=\"{tree}/x.png\">"
+            f'<link rel="stylesheet" href=\'{css}\'>'
+            f'<svg><image href="{a}"/><image xlink:href="{a}"/></svg>'
+            f'<a href="{a}">the picture</a>')
+    resolved = asyncio.run(pdf_mod._resolve_references(html))
+    assert set(resolved) == {a, css}
+    text = pdf_mod._rewrite_references(html, resolved)
+    assert text.count(f'src="file://{a}"') == 2 and f'SRC="file://{a}"' in text
+    assert f'data-src="{tree}/x.png"' in text
+    assert f'<link rel="stylesheet" href="file://{css}">' in text
+    assert f'<image href="file://{a}"/>' in text and f'<image xlink:href="file://{a}"/>' in text
+    assert f'<a href="{a}">' in text
+
+
+def test_only_a_tags_own_src_is_rerouted_never_the_text_around_it(rig):
+    """Prose, a code sample and another attribute's value keep their words:
+    no container path reaches a reader."""
+    tree, _ = rig
+    (tree / "logo.png").write_bytes(_png_bytes())
+    logo = f"{tree}/logo.png"
+    text_parts = (f"<p>write src={logo} in the page</p>", f"<pre>src = {logo}</pre>",
+                  f"<code>&lt;img src='{logo}'&gt;</code>")
+    tag = f'<img alt="see src={logo}" src="{logo}">'
+    html = "".join(text_parts) + tag
+    resolved = asyncio.run(pdf_mod._resolve_references(html))
+    assert set(resolved) == {logo}
+    text = pdf_mod._rewrite_references(html, resolved)
+    for part in text_parts:
+        assert part in text
+    assert f'<img alt="see src={logo}" src="file://{logo}">' in text
+
+def test_a_single_quoted_picture_embeds_and_an_svg_picture_draws(rig):
+    from PIL import Image
+
+    tree, listener = rig
+    for name, colour in (("one", "red"), ("two", "blue"), ("three", "yellow")):
+        Image.new("RGB", (6, 6), colour).save(tree / f"{name}.png")
+    out = tree / "quoted.pdf"
+    asyncio.run(pdf_mod.handle_write_pdf({
+        "path": str(out), "content_type": "html",
+        "content": (f"<img src='{tree}/one.png'><img src={tree}/two.png>"
+                    f'<svg width="20" height="20"><image href="{tree}/three.png" width="20" height="20"/></svg>'
+                    f'<img src="http://127.0.0.1:{listener.port}/x">'),
+    }))
+    assert _image_count(out) == 3
+    assert listener.hits == []
+
+
 def test_the_fetcher_admits_only_the_allowed_files_and_data(tmp_path):
     ok = tmp_path / "ok.png"
     ok.write_bytes(_png_bytes())
@@ -182,7 +235,7 @@ def test_the_fetcher_decodes_a_file_url_once_and_reads_beneath_the_root(tmp_path
     fetcher = pdf_mod._allowed_files_fetcher([str(ok)])
     once = "file://" + pathname2url(str(ok))
     assert fetcher.fetch(once).read() == _png_bytes()
-    assert pdf_mod._rewrite_references('src="a b%c.png"', {"a b%c.png": str(ok)}) == f'src="{once}"'
+    assert pdf_mod._rewrite_references('<img src="a b%c.png">', {"a b%c.png": str(ok)}) == f'<img src="{once}">'
     twice = "file://" + pathname2url(pathname2url(str(ok)))
     with pytest.raises(URLFetchingError):
         fetcher.fetch(twice)

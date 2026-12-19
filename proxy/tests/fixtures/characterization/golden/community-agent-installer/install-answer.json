@@ -1,0 +1,103 @@
+{
+ "envelope": {
+  "agent_slug": "char-desk",
+  "batch_id": null,
+  "consent_ignored": [],
+  "copied_context": 2,
+  "created_requests": [],
+  "ignored_fields": [],
+  "ready_mcps": [],
+  "seeded_apps": {
+   "failed": [],
+   "pending": [],
+   "seeded": [],
+   "user": []
+  },
+  "seeded_checks": {
+   "consented": [
+    "lint"
+   ],
+   "failed": [
+    {
+     "name": "review",
+     "reason": "judge: Model 'gpt-6.2-sol' is not available on execution layer 'claude-code-cli'."
+    }
+   ],
+   "offered": [
+    "tidy"
+   ]
+  },
+  "seeded_dashboards": 3,
+  "seeded_notifications": 4,
+  "seeded_tasks": 6,
+  "seeded_triggers": 3,
+  "setup_md_copied": true,
+  "skill_packages": {
+   "failed": [],
+   "moved": [],
+   "ready": [],
+   "requested": [],
+   "waiting": []
+  },
+  "task_pins_dropped": [
+   "The task 'sweep' runs on Don't Ask. The engine it runs on has no reviewer.",
+   "The task 'kickoff' runs with no model choice, on its person's own engine or the agent's default engine. The model no-such-model is not turned on for Claude Code CLI."
+  ]
+ },
+ "record_core_mcps": [],
+ "record_task_pins": [
+  {
+   "layer": "claude-code-cli",
+   "override_model": "claude-opus-5-5",
+   "permission_mode": "autoReview",
+   "slug": "digest"
+  },
+  {
+   "layer": "direct-llm",
+   "override_model": null,
+   "permission_mode": "",
+   "slug": "sweep"
+  },
+  {
+   "layer": null,
+   "override_model": null,
+   "permission_mode": "",
+   "slug": "kickoff"
+  },
+  {
+   "layer": null,
+   "override_model": "claude-sonnet-5-5",
+   "permission_mode": "",
+   "slug": "my-brief"
+  },
+  {
+   "layer": null,
+   "override_model": null,
+   "permission_mode": "",
+   "slug": "mgr-review"
+  },
+  {
+   "layer": null,
+   "override_model": null,
+   "permission_mode": "autoReview",
+   "slug": "editors-weekly"
+  },
+  {
+   "layer": null,
+   "override_model": null,
+   "permission_mode": "",
+   "slug": "opt-in"
+  }
+ ],
+ "sent": [
+  {
+   "body": "Your new agent **char-desk** needs to be set up. Chat with it, and it walks you through its setup. Each person's own setup, when the template has one, starts by itself in their own chats.",
+   "scope": "user",
+   "severity": "info",
+   "source": "community_agent",
+   "source_id": "char-desk",
+   "target": "user-admin",
+   "title": "Setup required for Char Desk"
+  }
+ ]
+}

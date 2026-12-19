@@ -28,7 +28,8 @@ import json
 
 import pytest
 
-from core.events import input_queue, stream_pump
+from core import background
+from core.events import input_queue, pump_loop, pump_prompts, stream_pump
 from core.events.common_events import (
     ARTIFACT_TURN,
     BG_REVIEW_TURN,
@@ -112,7 +113,9 @@ def seams(monkeypatch):
                         lambda *a, **kw: s.status.append([list(a), kw]))
 
     async def _ephemeral(*a, **kw):
-        s.ephemeral.append([list(a), kw])
+        # A card's ``still_due`` is recorded by what it answers at the call.
+        s.ephemeral.append([list(a), {k: v() if callable(v) else v for k, v in kw.items()}])
+        return True
     monkeypatch.setattr(stream_pump.notification_manager, "fire_ephemeral", _ephemeral)
 
     async def _title(chat_id, *, assistant_excerpt=""):
@@ -137,6 +140,8 @@ def seams(monkeypatch):
         result_files,
     )
     monkeypatch.setattr(mcp_registry, "get_all_manifests", lambda: dict(s.manifests))
+    monkeypatch.setattr(mcp_registry, "get_manifest_by_config_key", lambda key: next(
+        (m for m in s.manifests.values() if (m.server_name or m.name) == key), None))
     monkeypatch.setattr(mcp_cost_engine, "find_costs_block_for_tool", s.costs.get)
     monkeypatch.setattr(mcp_cost_engine, "evaluate",
                         lambda mcp, tool, tool_input, block, tool_result=None: block)
@@ -342,8 +347,8 @@ async def _settle(pump: ChatStreamPump | None = None) -> None:
     reach is a recorder that returns at once)."""
     for _ in range(3):
         await asyncio.sleep(0)
-    if stream_pump._pings:
-        await asyncio.gather(*list(stream_pump._pings), return_exceptions=True)
+    if pings := background.running(pump_prompts.PING_OWNER):
+        await asyncio.gather(*pings, return_exceptions=True)
     for _ in range(3):
         await asyncio.sleep(0)
 
@@ -1057,6 +1062,12 @@ async def test_trace_permission_gate(temp_db, seams):
     await _trace("permission-gate", "chat-pc-gate", sid, steps, seams)
 
 
+def _answered(call_id: str, prompt: str, text: str, *, failed: bool) -> CommonEvent:
+    return CommonEvent(type="tool_answer", data={
+        "tool_id": call_id, "once": True, "name": "mcp__image-gen__generate", "is_error": failed,
+        "tool_input": {"prompt": prompt}, "answer": text})
+
+
 async def test_trace_result_files_and_costs(temp_db, seams):
     """A manifest that declares outputs and costs: the tool start recorded,
     the result's blobs kept, the outputs relocated, the fee charged (and
@@ -1076,11 +1087,13 @@ async def test_trace_result_files_and_costs(temp_db, seams):
         ("event", CommonEvent(type="tool_result", data={"name": "mcp__image-gen__generate", "tool_id": "toolu_ig_1",
                                                         "result_content": "Saved out/cat.png", "is_error": False,
                                                         "result_blocks": blocks, "result_session_id": "sid-owner"})),
+        ("event", _answered("toolu_ig_1", "a cat", "Saved out/cat.png", failed=False)),
         ("event", CommonEvent(type=TOOL_USE, data={"name": "mcp__image-gen__generate", "tool_id": "toolu_ig_2"})),
         ("event", CommonEvent(type=TOOL_INPUT, data={"name": "mcp__image-gen__generate", "summary": "a dog",
                                                      "tool_input": {"prompt": "a dog"}})),
         ("perm", _perm("tool_result_error", tool_name="mcp__image-gen__generate", tool_use_id="toolu_ig_2")),
         ("event", CommonEvent(type="tool_result", data={"name": "mcp__image-gen__generate", "tool_id": "toolu_ig_2"})),
+        ("event", _answered("toolu_ig_2", "a dog", "boom", failed=True)),
         ("event", CommonEvent(type="context_compact", data={"phase": "failed", "trigger": "auto"})),
         ("event", CommonEvent(type=DONE, data={})),
     ]
@@ -1114,7 +1127,9 @@ async def test_trace_clock(temp_db, seams, monkeypatch):
     def _monotonic() -> float:
         ticks["now"] += 0.01
         return ticks["now"]
-    monkeypatch.setattr(stream_pump, "time", SimpleNamespace(monotonic=_monotonic, time=_time.time))
+    clock = SimpleNamespace(monotonic=_monotonic, time=_time.time)
+    for module in (stream_pump, pump_loop, pump_prompts):
+        monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(stream_pump, "_DELTA_FLUSH_S", 0.04)
     monkeypatch.setattr(stream_pump, "_WORKFLOW_PROGRESS_MIN_INTERVAL", 0.3)
     sid = "sid-pc-clock"

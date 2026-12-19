@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from core import background
+from core import background, drain
 from core.events import stream_pump, turn_ending
 from core.events.common_events import DONE, ERROR, TEXT, CommonEvent
 from core.execution_layer import ResumeVerdict
@@ -31,6 +31,7 @@ from services.scheduler import (
     continue_pass,
     cut_turns,
     delivery,
+    run_readopt,
     run_recovery,
     scheduler,
     shared,
@@ -43,6 +44,7 @@ from tests.remote.test_run_recovery import (  # noqa: F401  # placed: a fixture
     _FakeLayer,
     placed,
 )
+from tests.tasks._run_rows import set_status, task_of_row
 from tests.tasks.test_run_stream_terminal import _drive, _instant_slot, _Layer, _settle
 
 MACHINE = "machine-1"
@@ -64,8 +66,7 @@ def _a_boot_that_catches_up(monkeypatch):
     cut_turns._parked.clear()
     cut_turns._held.clear()
     shared._left_for_reopen.clear()
-    shared._shutting_down = False
-    stream_pump._platform_ending = False
+    drain._stopping = False
 
 
 @pytest.fixture
@@ -113,9 +114,10 @@ class _Machine(_FakeLayer):
         self.hold = asyncio.Event()
         if not held:
             self.hold.set()
-        # "lost": the lost marker ends the replay lost. "done": the turn's
-        # end was ahead of it. "never": the replay never began (a machine
-        # that cut it before its begin: the satellite sends nothing more).
+        # "lost": the lost marker ends the replay lost. "error": an engine
+        # error was ahead of it. "done": the turn's end was ahead of it.
+        # "never": the replay never began (a machine that cut it before its
+        # begin: the satellite sends nothing more).
         self.ends = ends
 
     def session_ids_on(self, machine_id):
@@ -124,6 +126,9 @@ class _Machine(_FakeLayer):
 
     def owns_session(self, session_id):
         return session_id in self._sessions
+
+    def record_of(self, session_id):
+        return self._sessions.get(session_id)
 
     async def adopt_session(self, *, machine_id, session_id, agent_name, execution_path,
                             command_id, use_native_permissions=False, mode="", token_floor=0,
@@ -138,10 +143,11 @@ class _Machine(_FakeLayer):
         await self.hold.wait()
         frame = await info.event_queue.get()
         info.turn_active = False
-        if frame is None or self.ends != "lost":
+        if frame is None or self.ends not in ("lost", "error"):
             yield CommonEvent(type=DONE, data={})
             return
-        ending = turn_ending.TurnEnding(reason=turn_ending.LOST, detail=frame.get("message", ""))
+        ending = turn_ending.TurnEnding(reason=turn_ending.LOST if self.ends == "lost" else turn_ending.ERROR,
+                                        detail=frame.get("message", ""))
         yield CommonEvent(type=ERROR, data={"message": frame.get("message", ""),
                                             "ending": ending.as_dict()})
 
@@ -205,15 +211,16 @@ def _a_lane_in_its_turn(placed) -> tuple[str, str, str, str]:  # noqa: F811  # t
     chat_id, sid = f"task-{run_id}", str(uuid.uuid4())
     db_tasks.create_dynamic_task(task_id, "pa", "count", "count to four", "cli", "one_time",
                                  None, None, 0, 600, None, scope="agent",
-                                 notification_mode="none", on_complete_agent="boss")
+                                 notification_mode="none", on_complete_agent="boss",
+                                 on_complete_prompt="{{output}}")
     shared._dynamic_task_ids.add(task_id)
     task_store.create_run(run_id, task_id, "pa", "manual", None, "count to four",
                           "one-time", "agent", None)
     task_store.create_chat(chat_id, "user-1", "pa", "default", model="m",
                            execution_path="claude-code-cli")
     task_store.update_chat(chat_id, session_id=sid, execution_target=MACHINE)
-    task_store.update_run(run_id, status=run_status.RUNNING, chat_id=chat_id, session_id=sid,
-                          started_at=datetime.now(timezone.utc).isoformat())
+    set_status(run_id, status=run_status.RUNNING, chat_id=chat_id, session_id=sid,
+               started_at=datetime.now(timezone.utc).isoformat())
     task_store.add_chat_message(chat_id, "user", "count to four")
     open_turns.open_turn(chat_id, "tok-1", sid, kind="task", run_id=run_id)
     placed(sid, MACHINE)
@@ -310,6 +317,28 @@ class TestTheNight:
         assert not [r for r in task_store.get_chat_messages(chat_id)
                     if '"turn_ended"' in (r.get("event_data") or "")]
         assert cut_turns._held == {} and run_id not in run_recovery._driving
+
+    @pytest.mark.asyncio
+    async def test_an_engine_error_ahead_of_the_lost_marker_goes_back_too(
+            self, temp_db, monkeypatch, placed, results, kicked):  # noqa: F811
+        """The two frames in one instant: the pump ends on the engine's error,
+        not lost. The report's reader wrote nothing for the held turn, so the
+        holder hands its record back, and the pass reopens the run."""
+        machine, rounds = _Machine(ends="error"), _Rounds()
+        _the_platform(monkeypatch, machine, rounds)
+        run_id, _task_id, chat_id, sid = _a_lane_in_its_turn(placed)
+        cut_turns.record_at_boot(clean_stop=True, catches_up=True)
+        run_recovery.defer_orphaned_runs(catches_up=True, clean_stop=True)
+        await _signs_in(sid)
+        await asyncio.wait_for(machine.replaying.wait(), 10)
+        await machine_sessions.on_alive_report(_report())
+        await _replays_settle()
+        [record] = _unsettled(chat_id)
+        assert (record["state"], record["run_id"]) == (cut_records.PENDING, run_id)
+        assert kicked and results == []
+        assert await _pass() == 1
+        await asyncio.wait_for(shared._running_tasks[run_id], 10)
+        assert [r["status"] for r in results] == [run_status.COMPLETED]
 
     @pytest.mark.asyncio
     async def test_a_reader_that_reads_after_the_reopen_writes_no_second_record(
@@ -439,8 +468,10 @@ class TestAHeldTurnThatEndedItsOwnWay:
         assert cut_turns._held == {}
 
     @pytest.mark.asyncio
-    async def test_a_replay_its_machine_cut_before_its_begin_fails_with_one_report(
+    async def test_a_replay_its_machine_cut_before_its_begin_goes_back_to_the_pass(
             self, temp_db, monkeypatch, placed, results, kicked):  # noqa: F811
+        """As once the replay runs: no card, the record is the pass's again,
+        and the pass reopens the run, which reports once."""
         machine, rounds = _Machine(ends="never"), _Rounds()
         _the_platform(monkeypatch, machine, rounds)
         run_id, _task_id, chat_id, sid = _a_lane_in_its_turn(placed)
@@ -450,10 +481,17 @@ class TestAHeldTurnThatEndedItsOwnWay:
         await asyncio.wait_for(machine.replaying.wait(), 10)
         await machine_sessions.on_alive_report(_report())
         await _replays_settle()
-        assert _unsettled(chat_id) == [] and not kicked
-        row = task_store.get_run(run_id)
-        assert row["status"] == run_status.FAILED
-        assert [r["status"] for r in results] == [run_status.FAILED]
+        [record] = _unsettled(chat_id)
+        assert (record["state"], record["run_id"], record["cause"]) == (
+            cut_records.PENDING, run_id, cut_records.CAUSE_MACHINE)
+        assert kicked and results == []
+        assert task_store.get_run(run_id)["status"] == run_status.RUNNING
+        assert not [r for r in task_store.get_chat_messages(chat_id)
+                    if '"turn_ended"' in (r.get("event_data") or "")]
+        assert await _pass() == 1
+        await asyncio.wait_for(shared._running_tasks[run_id], 10)
+        assert task_store.get_run(run_id)["status"] == run_status.COMPLETED
+        assert [r["status"] for r in results] == [run_status.COMPLETED]
         assert cut_turns._held == {}
 
 
@@ -580,7 +618,7 @@ class TestThePassesContinueItsMachineCut:
 def stops(temp_db, monkeypatch, results):
     """A run's task row, read by the report (``_report``)."""
     monkeypatch.setattr(task_store, "get_dynamic_task", lambda tid: {"id": tid} if tid else None)
-    monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row["id"])
+    monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
     return results
 
 
@@ -767,7 +805,7 @@ class TestTheSweepFindsARunNobodyDrives:
             monkeypatch.setattr(interactive_session, "get",
                                 lambda s: SimpleNamespace(alive=True) if s == sid else None)
         elif case == "it is waiting to start":
-            task_store.update_run(run_id, status=run_status.PENDING)
+            set_status(run_id, status=run_status.PENDING)
         try:
             await ticks()
             assert await ticks(121) == 0
@@ -850,7 +888,7 @@ class TestASecondStop:
         run_id, sid = "run-2stop", "33333333-3333-4333-8333-333333333333"
         task = shared.TaskDefinition(id="t-2stop", name="count", agent="agent-x", prompt="count",
                                      scope="agent", notification_mode="none",
-                                     on_complete_agent="boss")
+                                     on_complete_agent="boss", on_complete_prompt="{{output}}")
         layer = _SlowClose()
         t, q = _drive(monkeypatch, layer, task, run_id, sid)
         await asyncio.wait_for(q.first_text.wait(), 10)
@@ -924,8 +962,8 @@ class TestAnAdoptionThatFailsAfterItsHandBack:
             await cut_turns.replay_settled(cut, began=True)
             pass_hold.append(cut_turns.hold(cut_records.get(record["id"])))
             raise RuntimeError("a fault after the hand-back")
-        monkeypatch.setattr(run_recovery, "_recover_session_turn", _turn)
-        await run_recovery._recover_session(MACHINE, sid, {}, run_id=run_id, chat_id=chat_id,
+        monkeypatch.setattr(run_readopt, "_recover_session_turn", _turn)
+        await run_readopt._recover_session(MACHINE, sid, {}, run_id=run_id, chat_id=chat_id,
                                             agent="pa", cut=cut)
         assert task_store.get_run(run_id)["status"] == run_status.RUNNING and results == []
         assert cut_records.get(record["id"])["state"] == cut_records.PENDING
@@ -940,16 +978,28 @@ class TestAnAdoptionThatFailsAfterItsHandBack:
 
 class TestAStopOfARunWaitingToStart:
     @pytest.mark.asyncio
-    async def test_a_pending_run_with_no_task_answers_not_running(self, stops, caplog):
-        """A fire held by a planned stop, or one the boot will start: the page
-        shows it waiting, and the resume or the boot starts it."""
-        run_id, _chat_id, _sid = _stranded()
-        task_store.update_run(run_id, status=run_status.PENDING)
-        with caplog.at_level("INFO", logger="otodock.recovery"):
-            assert await scheduler.cancel_run(run_id) is False
-        assert task_store.get_run(run_id)["status"] == run_status.PENDING and stops == []
-        assert any("waiting to start" in r.getMessage() and run_id in r.getMessage()
-                   for r in caplog.records)
+    async def test_a_pending_run_with_no_task_ends_stopped_and_tells_its_delegator(self, stops):
+        """A fire held by a planned stop, or a follow-up waiting after a
+        restart: the Stop ends it, its delegator hears it was stopped before
+        it started (naming the lane, collecting nothing), and its task's
+        reservation goes, so the task can fire again."""
+        run_id, chat_id, _sid = _stranded()
+        set_status(run_id, status=run_status.PENDING)
+        task_id = task_store.get_run(run_id)["task_id"]
+        shared._active_task_ids[task_id] = run_id
+        try:
+            assert await scheduler.cancel_run(run_id) is True
+        finally:
+            reserved = shared._active_task_ids.pop(task_id, None)
+        row = task_store.get_run(run_id)
+        assert (row["status"], row["error_message"]) == (run_status.CANCELLED, "Interrupted by user")
+        assert reserved is None
+        assert len(stops) == 1 and stops[0]["status"] == run_status.USER_INTERRUPTED
+        assert "was stopped before it started" in stops[0]["output"]
+        assert stops[0]["lane_chat_id"] == chat_id
+        # A second Stop finds nothing to stop.
+        assert await scheduler.cancel_run(run_id) is False
+        assert len(stops) == 1
 
 
 class TestACancelAfterAPlatformCancel:
@@ -963,12 +1013,12 @@ class TestACancelAfterAPlatformCancel:
         got = []
 
         async def _deliver(task, final_status, output, **kw):
-            got.append(final_status)
+            got.append((final_status, output))
         monkeypatch.setattr(delivery, "_deliver_task_result", _deliver)
         run_id, sid = f"run-p{uuid.uuid4().hex[:6]}", str(uuid.uuid4())
         task = shared.TaskDefinition(id=f"t-{run_id}", name="count", agent="agent-x",
                                      prompt="count", scope="agent", notification_mode="none",
-                                     on_complete_agent="boss")
+                                     on_complete_agent="boss", on_complete_prompt="{{output}}")
         layer = _SlowClose()
         t, q = _drive(monkeypatch, layer, task, run_id, sid)
         await asyncio.wait_for(q.first_text.wait(), 10)
@@ -986,7 +1036,8 @@ class TestACancelAfterAPlatformCancel:
             await asyncio.wait_for(t, 10)
         await _settle(f"task-{run_id}")
         assert temp_db.get_run(run_id)["status"] == run_status.FAILED
-        assert got == [run_status.CANCELLED]
+        # A platform cancel's result is the run's failure, in its reason's words.
+        assert got == [(run_status.FAILED, '⚠ Delegated task "count" failed: a reap')]
 
 
 class TestThePassReadsBeforeThePumpEnded:

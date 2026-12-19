@@ -124,8 +124,11 @@ _DIR_HANDLE = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | _O_CLOEXEC
 # A directory handle scandir can list.
 _DIR_LIST = os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC
 _COPY_CHUNK = 1024 * 1024
-# A temp name is ``.<name>.<12 hex>.partial`` and must fit NAME_MAX (255).
+# A temp name is ``.<name>.<12 hex>.partial`` and must fit NAME_MAX (255):
+# the name's first 200 bytes and the rest of the letter the last one is in
+# (a UTF-8 letter is four bytes at most).
 _TEMP_NAME_BYTES = 200
+_TEMP_LETTER_BYTES = 3
 _TEMP_TAG_BYTES = 6
 _HEX_DIGITS = frozenset(b"0123456789abcdef")
 
@@ -604,19 +607,31 @@ def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
     os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 
 
+def _temp_head(name: str) -> bytes:
+    """The bytes of ``name`` its temp name keeps: the first 200, and the
+    rest of the letter the 200th is part of, so the cut is never inside a
+    letter and the temp name of a name that is text is text too. A run of
+    bytes that are no text ends at the bound."""
+    raw = os.fsencode(name)
+    end = _TEMP_NAME_BYTES
+    while end < min(len(raw), _TEMP_NAME_BYTES + _TEMP_LETTER_BYTES) and raw[end] & 0xC0 == 0x80:
+        end += 1
+    return raw[:end]
+
+
 def _temp_name(name: str) -> str:
     # ``.partial``: the sync manifest skips it and retention reaps an orphan.
-    base = os.fsdecode(os.fsencode(name)[:_TEMP_NAME_BYTES])
+    base = os.fsdecode(_temp_head(name))
     return f".{base}.{secrets.token_hex(_TEMP_TAG_BYTES)}.partial"
 
 
 def is_partial_of(entry: str, name: str) -> bool:
     """Whether the directory entry ``entry`` is a temp ``atomic_writer``
-    made for ``name``: ``_temp_name``'s exact shape, compared as bytes, so a
-    name cut inside a multibyte character matches its listed temp. Two names
-    sharing their first 200 bytes share their temps too."""
+    made for ``name``: ``_temp_name``'s exact shape, compared as bytes
+    (``_temp_head``). Two names whose heads are the same share their temps
+    too."""
     raw = os.fsencode(entry)
-    head = b"." + os.fsencode(name)[:_TEMP_NAME_BYTES] + b"."
+    head = b"." + _temp_head(name) + b"."
     tail = b".partial"
     if len(raw) != len(head) + 2 * _TEMP_TAG_BYTES + len(tail):
         return False

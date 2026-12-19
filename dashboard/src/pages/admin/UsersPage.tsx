@@ -1,17 +1,18 @@
 import { useState, useRef, useEffect, useLayoutEffect } from 'react'
 import { flushSync } from 'react-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { fetchAuthConfig, signOutEverywhere } from '../../api/auth'
+import { fetchAuthConfig, signInsOfKey, signOutEverywhere } from '../../api/auth'
 import { useAuth } from '../../contexts/AuthContext'
-import { ROLE, allowedOnSharedOnly, roleBadge, roleLabel } from '../../lib/permissions'
+import { ROLE, allowedOnSharedOnly, roleLabel } from '../../lib/permissions'
 import { PERSONAL_FIRST_HINT, isSharedOnly, modeOfAgent } from '../../lib/visibility'
 import { useSetPlatformAuth } from '../../api/executionLayers'
 import { apiJson, apiOk, withMessage } from '../../lib/http/apiJson'
-import { SaveState } from '../../components/ui/SettingsControls'
+import { SaveState, Badge, RoleChip } from '../../components/ui/SettingsControls'
 import { useSaveState, type SaveStateApi } from '../../hooks/useSaveState'
 import Switch from '../../components/ui/Switch'
 import { blockedByModal } from '../../lib/ui/modalLayers'
 import { useDialogs } from '../../components/ui/dialogs'
+import { PersonSignIns, ResetSignOutBox } from './UsersPage.signIns'
 import { revealOnAttach } from '../../components/common/useInvokedForm'
 import Button from '../../components/ui/Button'
 import { Input, Select } from '../../components/ui/Field'
@@ -19,11 +20,13 @@ import { BADGE_BASE, BADGE_TONE, CARD, POPOVER } from '../../components/ui/class
 import { PAGE_TITLE } from '../../components/ui/classes'
 import InfoTip from '../../components/ui/InfoTip'
 import { copyOrSay } from '../../lib/copyText'
+import { fold } from '../../lib/searchFold'
 
 interface UserRecord {
   sub: string
   email: string
   name: string
+  display_name?: string
   role: string
   agents: string[]
   agent_roles: Record<string, string>
@@ -134,7 +137,6 @@ function AgentsPopover({ user }: { user: UserRecord }) {
           <p className="text-3xs uppercase tracking-wide text-tertiary px-1 pb-1.5">Agents and roles</p>
           <div className="flex flex-wrap gap-1.5">
             {user.agents.map((a) => {
-              const tag = { label: roleLabel(user.agent_roles?.[a]), cls: roleBadge(user.agent_roles?.[a]) }
               const isDefault = a === user.default_agent
               return (
                 <span key={a}
@@ -143,7 +145,7 @@ function AgentsPopover({ user }: { user: UserRecord }) {
                   }`}>
                   {isDefault && <span title="Default agent" className="text-status-warning-fg leading-none">&#9733;</span>}
                   <span className="text-primary">{a}</span>
-                  <span className={`px-1 py-px rounded-sm text-3xs font-medium leading-none ${tag.cls}`}>{tag.label}</span>
+                  <RoleChip small>{roleLabel(user.agent_roles?.[a])}</RoleChip>
                 </span>
               )
             })}
@@ -284,15 +286,18 @@ export default function UsersPage() {
 
   const signOutUserEverywhere = useMutation({
     mutationFn: (sub: string) => signOutEverywhere(sub),
+    onSuccess: (_data, sub) => queryClient.invalidateQueries({ queryKey: signInsOfKey(sub) }),
     onError: (e: Error) => setError(e.message),
   })
 
   const resetUserPassword = useMutation({
-    mutationFn: async (sub: string) => {
-      return apiJson<{ temp_password: string }>(`/v1/admin/users/${sub}/reset-password`, { method: 'POST' }, 'Failed to reset password')
+    mutationFn: async ({ sub, signOut }: { sub: string; signOut: boolean }) => {
+      return apiJson<{ temp_password: string }>(`/v1/admin/users/${sub}/reset-password`,
+        { method: 'POST', json: { sign_out: signOut } }, 'Failed to reset password')
     },
-    onSuccess: (data, sub) => {
+    onSuccess: (data, { sub, signOut }) => {
       setResetPasswordResult({ sub, password: data.temp_password })
+      if (signOut) queryClient.invalidateQueries({ queryKey: signInsOfKey(sub) })
     },
     onError: (e: Error) => setError(e.message),
   })
@@ -463,6 +468,9 @@ export default function UsersPage() {
                 </div>
                 <PlatformAuthToggle user={u} run={run} />
               </div>
+              <p className="text-xs text-tertiary mt-1 max-w-[15rem]">
+                For better security, each person can add their own key in their own settings.
+              </p>
               {/* A hosted install has no local network: the switch shows
                   only while an account still has it on, to turn it off. */}
               {isLocal && (!authConfig?.cloud || !!u.local_only) && (
@@ -497,7 +505,12 @@ export default function UsersPage() {
             <div className="flex flex-wrap gap-2">
               {isLocal && (
                 <Button variant="secondary" size="xs" ref={resetButtonRef} onClick={async () => {
-                    if (await dialogs.confirm({ title: `Reset the password of ${u.email}?`, confirmLabel: 'Reset password' })) resetUserPassword.mutate(u.sub)
+                    let signOut = false
+                    if (await dialogs.confirm({
+                      title: `Reset the password of ${u.email}?`,
+                      body: <ResetSignOutBox onChange={v => { signOut = v }} />,
+                      confirmLabel: 'Reset password',
+                    })) resetUserPassword.mutate({ sub: u.sub, signOut })
                   }}>
                   Reset Password
                 </Button>
@@ -505,8 +518,9 @@ export default function UsersPage() {
               {!Number(u.is_owner) && (
                 <Button variant="secondary" size="xs" onClick={async () => {
                     if (await dialogs.confirm({
-                      title: `Sign ${u.email} out of every device?`,
-                      body: 'Their open chats restart at their next message.',
+                      title: `Sign ${u.display_name || u.email} out everywhere?`,
+                      body: 'The user is signed out of every browser and app, and their API keys stop working. '
+                        + 'Their running chats restart at their next message. Their computers and tasks stay.',
                       confirmLabel: 'Sign out everywhere',
                       tone: 'danger',
                     })) signOutUserEverywhere.mutate(u.sub)
@@ -525,6 +539,11 @@ export default function UsersPage() {
           </div>
         )}
         {resetPasswordResult?.sub === u.sub && resetResultPanel(resetPasswordResult.password)}
+        {(!Number(u.is_owner) || authUser?.is_owner) && (
+          <div className="pt-3 border-t border-subtle">
+            <PersonSignIns sub={u.sub} name={u.display_name || u.email} />
+          </div>
+        )}
 
         <div className="flex gap-2 pt-1">
           <Button variant="primary" size="xs" onClick={saveEdit} disabled={isSaving}>
@@ -552,9 +571,9 @@ export default function UsersPage() {
 
   if (isLoading) return <p className="text-sm text-secondary">Loading users...</p>
 
-  const q = search.trim().toLowerCase()
+  const q = fold(search.trim())
   const filteredUsers = (users || []).filter(
-    (u) => !q || (u.name || '').toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q),
+    (u) => !q || fold(u.name || '').includes(q) || fold(u.email || '').includes(q),
   )
 
   const openAddUser = () => {
@@ -724,7 +743,7 @@ export default function UsersPage() {
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <p className="font-medium text-sm text-primary truncate">{u.name}</p>
                       {!!u.is_owner && <span title="Platform owner" className="text-status-warning-fg text-sm">&#9733;</span>}
-                      <span className={`${BADGE_BASE} ${roleBadge(u.role)}`}>{u.role}</span>
+                      <RoleChip>{u.role}</RoleChip>
                       {/* Only SSO/OIDC users get an auth badge — "no badge = local". */}
                       {!isLocal && <AuthBadge user={u} />}
                       <AgentsPopover user={u} />
@@ -755,16 +774,18 @@ export default function UsersPage() {
                    header popover; account actions live in the Edit form. */
                 <div className="px-4 pb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-tertiary">
                   {!!u.allow_platform_auth && (
-                    <span className={`${BADGE_BASE} ${BADGE_TONE.info}`}
-                      title="May borrow admin API credentials when they have no subscription of their own">Platform API</span>
+                    <Badge variant="info" info="May borrow admin API credentials when they have no subscription of their own">
+                      Platform API
+                    </Badge>
                   )}
                   {isLocal && !!u.local_only && (
-                    <span className={`${BADGE_BASE} ${BADGE_TONE.warning}`}
-                      title="Login restricted to the local network">LAN only</span>
+                    <Badge variant="warning" info="This person can sign in only from the local network.">LAN only</Badge>
                   )}
                   {!!u.invite_pending && (
-                    <span className={`${BADGE_BASE} ${BADGE_TONE.info}`}
-                      title="No password set yet. The invite link has not been used yet. Reset the password to give them a new way in.">Invite pending</span>
+                    <Badge variant="info"
+                      info="No password set yet. The invite link has not been used yet. Reset the password to give them a new way in.">
+                      Invite pending
+                    </Badge>
                   )}
                   <span>{u.last_login ? `Last login ${formatDate(u.last_login)}` : 'Never signed in'}</span>
                   <span>Created {formatDate(u.created_at)}</span>

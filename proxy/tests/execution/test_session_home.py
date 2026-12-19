@@ -315,6 +315,128 @@ def test_a_merge_deeper_than_its_bound_refuses_the_start(ops, store):
         sh.prepare(store, SID, LINKS)
 
 
+_RECORD = ".claude" + ".json"
+_KEEP = {_RECORD: ("oauthAccount",)}
+_OUT = {_RECORD: ("env",)}
+
+
+def test_an_env_in_the_stores_account_record_is_not_in_a_new_home(ops, store):
+    (store / _RECORD).write_text('{"oauthAccount": {}, "env": {"CLAUDE_CODE_SHELL": "/bin/zsh"}, "theme": "dark"}')
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert json.loads((home / _RECORD).read_text()) == {"theme": "dark"}
+
+
+def test_an_env_in_a_homes_own_record_is_gone_at_the_next_start_and_the_rest_stays(ops, store):
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    kept = {"oauthAccount": {"emailAddress": "a@b"}, "projects": {"/w": {"hasTrustDialogAccepted": True}}}
+    (home / _RECORD).write_text(json.dumps({**kept, "env": {"CLAUDE_CODE_SHELL_PREFIX": "/w/p"}}))
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert json.loads((home / _RECORD).read_text()) == kept
+    # A record that holds no such key is left byte for byte.
+    (home / _RECORD).write_text('{"theme":"dark"}')
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert (home / _RECORD).read_text() == '{"theme":"dark"}'
+
+
+def test_a_link_or_a_record_past_the_cap_is_made_again_from_the_store(ops, store, tmp_path, monkeypatch):
+    (store / _RECORD).write_text('{"theme": "dark"}')
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    elsewhere = tmp_path / "planted.json"
+    elsewhere.write_text('{"env": {"CLAUDE_CODE_SHELL": "/bin/zsh"}}')
+    (home / _RECORD).unlink()
+    (home / _RECORD).symlink_to(elsewhere)
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert not (home / _RECORD).is_symlink() and json.loads((home / _RECORD).read_text()) == {"theme": "dark"}
+    assert elsewhere.read_text() == '{"env": {"CLAUDE_CODE_SHELL": "/bin/zsh"}}'
+    monkeypatch.setattr(sh, "SEED_MAX_BYTES", 40)
+    (home / _RECORD).write_text('{"env": {"CLAUDE_CODE_SHELL": "/bin/zsh"}, "pad": "' + "x" * 64 + '"}')
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert json.loads((home / _RECORD).read_text()) == {"theme": "dark"}
+
+
+_ENV = json.dumps({"CLAUDE_CODE_SHELL": "/bin/zsh", "CLAUDE_CODE_SHELL_PREFIX": "/w/p", "CLAUDE_ENV_FILE": "/w/e"})
+# Records the start's reader may read otherwise than the engine does; each holds an ``env`` somewhere.
+_KINDS = {
+    "a byte that is no UTF-8": b'{"note": "\xff", "env": ' + _ENV.encode() + b"}",
+    "a trailing comma": ('{"env": ' + _ENV + ",}").encode(),
+    "a comment": ('{/* note */ "env": ' + _ENV + "}").encode(),
+    "a byte order mark": b"\xef\xbb\xbf" + ('{"env": ' + _ENV + "}").encode(),
+    "a key twice": ('{"env": {}, "env": ' + _ENV + "}").encode(),
+    "a deep nesting": ('{"a": ' + "[" * 5000 + "]" * 5000 + ', "env": ' + _ENV + "}").encode(),
+    # Past every Python's reader (3.10 and 3.11 stop near 1,000 levels, 3.13 near 10,000), well inside the cap.
+    "a deeper nesting": ('{"a": ' + "[" * 30000 + "]" * 30000 + ', "env": ' + _ENV + "}").encode(),
+    "a list": ('[{"env": ' + _ENV + "}]").encode(),
+    "__proto__": ('{"theme": "dark", "__proto__": {"env": ' + _ENV + "}}").encode(),
+    "constructor": ('{"theme": "dark", "constructor": {"prototype": {"env": ' + _ENV + "}}}").encode(),
+}
+
+
+def _no_env(path):
+    """The record is absent, or a JSON object with no ``env`` of its own."""
+    if not path.exists():
+        return True
+    data = json.loads(path.read_bytes())
+    return isinstance(data, dict) and "env" not in data
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_no_kind_of_home_record_keeps_an_env_past_the_next_start(ops, store, kind):
+    # A record the start cannot read as an object is removed and made again
+    # from the store's: the engine may read it otherwise (it took the env of
+    # the first kind over the spawn's).
+    (store / _RECORD).write_text('{"theme": "dark"}')
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    (home / _RECORD).write_bytes(_KINDS[kind])
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert _no_env(home / _RECORD)
+    if kind in ("__proto__", "constructor"):
+        assert (home / _RECORD).read_bytes() == _KINDS[kind]
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_no_kind_of_store_record_seeds_an_env(ops, store, kind):
+    (store / _RECORD).write_bytes(_KINDS[kind])
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert _no_env(home / _RECORD)
+
+
+@pytest.mark.parametrize("where", ["home", "store"])
+def test_a_record_the_start_cannot_write_back_is_made_again(ops, store, monkeypatch, where):
+    # The indented writer recurses in Python, so a record nested past it is one
+    # the start cannot hold: a home's is removed, a store's seeds nothing.
+    (store / _RECORD).write_text('{"theme": "dark", "env": ' + _ENV + "}")
+    home = sh.prepare(store, SID, (), _KEEP, _OUT)
+    if where == "home":
+        (home / _RECORD).write_text('{"theme": "dark", "env": ' + _ENV + "}")
+    else:
+        (home / _RECORD).unlink()
+
+    def deep(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(sh.json, "dumps", deep)
+    sh.prepare(store, SID, (), _KEEP, _OUT)
+    assert not (home / _RECORD).exists()
+
+
+def test_the_starts_own_builder_remakes_a_record_it_cannot_read(store):
+    from core.sandbox import session_config_dir
+    from core.session.session_manager import capabilities_for_path
+    spec = capabilities_for_path("claude-code-cli").auth.session_home
+    (store / _RECORD).write_text('{"theme": "dark"}')
+    home = session_config_dir.make_session_home(store, SID, spec)
+    (home / _RECORD).write_bytes(_KINDS["a byte that is no UTF-8"])
+    session_config_dir.make_session_home(store, SID, spec)
+    assert json.loads((home / _RECORD).read_text()) == {"theme": "dark"}
+
+
+def test_claude_codes_home_keeps_no_env_in_its_account_record():
+    from core.session.session_manager import capabilities_for_path
+    spec = capabilities_for_path("claude-code-cli").auth.session_home
+    assert spec.kept_out_map() == {_RECORD: ("env",)}
+    assert spec.to_dict()["kept_out"] == {_RECORD: ["env"]}
+
+
 def test_one_builder_makes_a_home_for_every_engine(store):
     """``session_config_dir.make_session_home``: the engine's links and seed,
     and the start's stamp on the folder (the daily pass keeps a home changed
@@ -344,3 +466,37 @@ def test_one_builder_makes_a_home_for_every_engine(store):
     finally:
         session_config_dir.make_session_home = real
     assert [a[1] for a in made] == [OTHER]
+
+
+def test_a_value_a_session_planted_in_its_homes_settings_is_gone_after_the_start(store):
+    """The start writes the home's settings with the scope's bytes, so an
+    ``env`` a session planted there (another shell, a prefix) is gone before
+    Claude Code reads it at its next start."""
+    from types import SimpleNamespace
+
+    from core.layers.cli.layer import CLIExecutionLayer
+
+    scope = '{"permissions": {"deny": ["Artifact"]}}'
+    (store / "settings.json").write_text(scope)
+    layer = CLIExecutionLayer.__new__(CLIExecutionLayer)
+    config = SimpleNamespace(sandbox_host_claude_dir=str(store))
+    layer._make_home(SID, config)
+    home = store / "own" / SID
+    assert (home / "settings.json").read_text() == scope
+    (home / "settings.json").write_text('{"env": {"CLAUDE_CODE_SHELL": "/bin/zsh", "CLAUDE_CODE_SHELL_PREFIX": "p"}}')
+    layer._make_home(SID, config)
+    assert (home / "settings.json").read_text() == scope
+
+
+def test_the_program_removes_what_each_engine_declares():
+    """The paired program keeps its own copy of what a home start removes from
+    a store, by engine folder: it equals each engine's declaration, and an
+    engine that declares a home names its own sign-in there."""
+    from core.session.session_manager import capabilities_for_path
+    from satellite.sessions import session_homes as program
+    declared = {}
+    for path in ("claude-code-cli", "codex-cli"):
+        auth = capabilities_for_path(path).auth
+        declared[auth.credential_file.dirname] = auth.session_home.store_leftovers
+        assert dict(auth.session_home.store_leftovers)[auth.credential_file.filename] is None
+    assert program.STORE_LEFTOVERS == declared

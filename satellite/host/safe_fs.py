@@ -39,9 +39,13 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import secrets
 import stat
+import threading
 import time
+import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -53,7 +57,7 @@ __all__ = [
     "open_append_beneath", "mkdirs_beneath", "unlink_beneath", "rmdir_beneath",
     "rmtree_beneath", "rename_beneath", "lstat_beneath", "list_beneath",
     "open_regular_for_read", "read_bytes_beneath", "commit_partial", "is_link_like",
-    "sweep_temps_beneath",
+    "sweep_temps_beneath", "sweep_temps_in", "exact_name",
 ]
 
 
@@ -84,12 +88,17 @@ class TooManyEntries(SafeFsError):
     """A folder's listing would pass the caller's cap on its entries."""
 
 
-# A temp name is ``.<name>.<12 hex>.partial`` and must fit NAME_MAX (255);
-# the suffix is the one the sync manifest skips.
+# A temp name is ``.<name>.<12 hex>.partial`` and must fit NAME_MAX (255):
+# the name's first 200 bytes and the rest of the letter the last one is in
+# (a UTF-8 letter is four bytes at most); the suffix is the one the sync
+# manifest skips.
 _TEMP_NAME_BYTES = 200
+_TEMP_LETTER_BYTES = 3
 # ``IsReparseTagNameSurrogate``: the bit a symlink, a junction and a mount
 # point carry and a placeholder or a compressed file does not.
 _NAME_SURROGATE = 0x20000000
+# A drive letter and its colon, the way a Windows path begins.
+_DRIVE = re.compile(r"[A-Za-z]:")
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOCTTY = getattr(os, "O_NOCTTY", 0)
@@ -110,17 +119,30 @@ def _components(rel) -> list[str]:
     parts = rel.split("/")
     if any(p in ("", ".", "..") for p in parts):
         raise UnsafePathError(errno.EINVAL, "empty or dot segment", rel)
+    if _DRIVE.fullmatch(parts[0]):
+        # ``C:/x`` names a drive on Windows: a relative path never begins so,
+        # on any host. A first part that only begins so (``a:b.txt``) is a
+        # name, which Windows refuses below for its colon.
+        raise UnsafePathError(errno.EINVAL, "a drive as a first part", rel)
     if not _posix() and any("\\" in p or ":" in p for p in parts):
         raise UnsafePathError(errno.EINVAL, "separator inside a name", rel)
     return parts
 
 
 def _temp_prefix(name: str) -> str:
-    return f".{os.fsdecode(os.fsencode(name)[:_TEMP_NAME_BYTES])}."
+    """``.<name>.`` with the name never cut inside a letter, so it decodes on
+    every host (Windows' file names refuse half a letter)."""
+    raw = os.fsencode(name)
+    end = _TEMP_NAME_BYTES
+    while end < min(len(raw), _TEMP_NAME_BYTES + _TEMP_LETTER_BYTES) and raw[end] & 0xC0 == 0x80:
+        end += 1
+    return f".{os.fsdecode(raw[:end])}."
 
 
-def _temp_name(name: str) -> str:
-    return f"{_temp_prefix(name)}{secrets.token_hex(6)}.partial"
+def _temp_name(name: str, word: str | None = None) -> str:
+    """The temp beside ``name``: ``word`` (twelve lowercase hex, a push's
+    ``transfer``) or a fresh one between the name and the suffix."""
+    return f"{_temp_prefix(name)}{word or secrets.token_hex(6)}.partial"
 
 
 class Root:
@@ -445,19 +467,36 @@ def _leaf(rel) -> tuple[list[str], str, str]:
 
 
 def atomic_write_beneath(root, rel, data: bytes, *, mkdirs: bool = False,
-                         fsync: bool = True, mode: int = 0o644) -> None:
+                         fsync: bool = True, mode: int = 0o644, word: str | None = None,
+                         before_commit: Callable[[os.stat_result | None], None] | None = None,
+                         wrote: Callable[[os.stat_result], None] | None = None,
+                         shape_lock: threading.Lock | None = None) -> None:
     """Replace ``rel`` with ``data``: a temp created ``O_EXCL`` with ``mode``
-    next to it and renamed onto the name within the parent (a link at the
-    name is replaced, never written through; a dangling one never creates
-    its target); the temp is removed on any failure."""
+    next to it (``word`` between the name and the suffix, else a fresh one)
+    and renamed onto the name within the parent (a link at the name is
+    replaced, never written through; a dangling one never creates its
+    target); the temp is removed on any failure. ``before_commit`` is called
+    after the fsync and right before the rename, in the same thread, with
+    the name's own status in the parent the rename goes into (None when
+    nothing stands there): a raise leaves the name as it was. ``wrote`` gets
+    the temp's own status once it is written, before the rename.
+    ``shape_lock`` is held across making the parents and creating the temp,
+    so a prune that holds it never takes the folder the write goes into."""
     parents, name, shown = _leaf(rel)
+    tmp_name = _temp_name(name) if word is None else _temp_name(name, word)
+    shape = shape_lock if shape_lock is not None else contextlib.nullcontext()
     with open_root(root) as r:
         if _posix():
-            pfd = _parent_posix(r.fd, parents, mkdirs=mkdirs)
+            with shape:
+                pfd = _parent_posix(r.fd, parents, mkdirs=mkdirs)
+                try:
+                    tmp = tmp_name
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
+                                 mode, dir_fd=pfd)
+                except BaseException:
+                    os.close(pfd)
+                    raise
             try:
-                tmp = _temp_name(name)
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
-                             mode, dir_fd=pfd)
                 done = False
                 try:
                     with os.fdopen(fd, "wb") as fh:
@@ -465,6 +504,10 @@ def atomic_write_beneath(root, rel, data: bytes, *, mkdirs: bool = False,
                         fh.flush()
                         if fsync:
                             os.fsync(fh.fileno())
+                        if wrote is not None:
+                            wrote(os.fstat(fh.fileno()))
+                    if before_commit is not None:
+                        before_commit(_name_stat_posix(pfd, name))
                     os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
                     done = True
                 finally:
@@ -474,10 +517,11 @@ def atomic_write_beneath(root, rel, data: bytes, *, mkdirs: bool = False,
             finally:
                 os.close(pfd)
             return
-        parent = _w_parent(r.path, parents, mkdirs=mkdirs)
-        target = os.path.join(parent, name)
-        tmp = os.path.join(parent, _temp_name(name))
-        fd = _w_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with shape:
+            parent = _w_parent(r.path, parents, mkdirs=mkdirs)
+            target = os.path.join(parent, name)
+            tmp = os.path.join(parent, tmp_name)
+            fd = _w_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         done = False
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -485,10 +529,14 @@ def atomic_write_beneath(root, rel, data: bytes, *, mkdirs: bool = False,
                 fh.flush()
                 if fsync:
                     os.fsync(fh.fileno())
+                if wrote is not None:
+                    wrote(_w_fstat(fh.fileno()))
             leaf = _w_leaf_stat(target, shown)
             if leaf is not None and stat.S_ISDIR(leaf.st_mode):
                 raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), shown)
             _w_parent(r.path, parents)  # the chain, right before the commit
+            if before_commit is not None:
+                before_commit(_w_leaf_stat(target, shown))
             _w_replace(tmp, target)
             done = True
         finally:
@@ -497,20 +545,66 @@ def atomic_write_beneath(root, rel, data: bytes, *, mkdirs: bool = False,
                     _w_unlink(tmp)
 
 
+def _name_stat_posix(pfd: int, name: str) -> os.stat_result | None:
+    """The status of ``name`` itself in the folder ``pfd``; None when absent."""
+    try:
+        return os.stat(name, dir_fd=pfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
 def sweep_temps_beneath(root, rel, *, older_than_s: float) -> int:
     """Remove the temps ``atomic_write_beneath`` left beside ``rel`` (a write
     a killed process never finished) once older than ``older_than_s``:
-    regular files only, by descriptor, never through a link. The number
-    removed; POSIX only, a missing parent removes nothing."""
-    if not _posix():
-        return 0
+    regular files only, never through a link (by descriptor on POSIX, a
+    name surrogate refused on Windows). The number removed; a missing parent
+    removes nothing."""
     parents, name, _shown = _leaf(rel)
     # The temp's two ends as ``_temp_name`` writes them, twelve hex between.
     prefix = _temp_prefix(name)
     suffix = _temp_name(name)[len(prefix) + 12:]
-    cutoff = time.time() - older_than_s
+
+    def _ours(entry: str) -> bool:
+        return (entry.startswith(prefix) and entry.endswith(suffix)
+                and len(entry) == len(prefix) + 12 + len(suffix))
+
+    return _sweep_folder(root, parents, _ours, time.time() - older_than_s)
+
+
+# Every temp ``_temp_name`` makes, whatever its name: ``.<name>.<12 hex>.partial``.
+_TEMP_SHAPE = re.compile(r"\..+\.[0-9a-f]{12}\.partial", re.DOTALL)
+
+
+def sweep_temps_in(root, folder_rel: str, *, older_than_s: float) -> int:
+    """Remove every temp of ``_temp_name``'s shape in the folder
+    ``folder_rel`` (the root itself for ``""``) once older than
+    ``older_than_s``: regular files only, never through a link. A person's
+    own file of that exact shape goes too. The number removed."""
+    parts = _components(folder_rel)
+    return _sweep_folder(root, parts, lambda entry: _TEMP_SHAPE.fullmatch(entry) is not None,
+                         time.time() - older_than_s)
+
+
+def _sweep_folder(root, parents: list[str], ours: Callable[[str], bool], cutoff: float) -> int:
+    """Remove the regular files of the folder ``parents`` names whose name
+    ``ours`` picks and whose time is before ``cutoff``; the number removed."""
     removed = 0
     with open_root(root) as r:
+        if not _posix():
+            try:
+                folder = _w_parent(r.path, parents)
+                with os.scandir(folder) as it:
+                    entries = [e for e in it if ours(e.name)]
+            except FileNotFoundError:
+                return 0
+            for entry in entries:
+                with contextlib.suppress(FileNotFoundError):
+                    st = _w_entry_lstat(entry)
+                    if (stat.S_ISREG(st.st_mode) and not _is_surrogate(st)
+                            and st.st_mtime < cutoff):
+                        _w_unlink(os.path.join(folder, entry.name))
+                        removed += 1
+            return removed
         try:
             pfd = _parent_posix(r.fd, parents)
         except FileNotFoundError:
@@ -524,8 +618,7 @@ def sweep_temps_beneath(root, rel, *, older_than_s: float) -> int:
             finally:
                 os.close(lfd)
             for entry in names:
-                if not (entry.startswith(prefix) and entry.endswith(suffix)
-                        and len(entry) == len(prefix) + 12 + len(suffix)):
+                if not ours(entry):
                     continue
                 with contextlib.suppress(FileNotFoundError):
                     st = os.stat(entry, dir_fd=pfd, follow_symlinks=False)
@@ -538,13 +631,15 @@ def sweep_temps_beneath(root, rel, *, older_than_s: float) -> int:
 
 
 def open_append_beneath(root, rel, *, truncate: bool = False, mkdirs: bool = True,
-                        create: bool = True) -> int:
+                        create: bool = True, exclusive: bool = False) -> int:
     """A descriptor to append to ``rel`` (created when absent unless
     ``create`` is off, when a missing file is ``FileNotFoundError``;
-    truncated first when ``truncate``), a regular file reached without a
-    link. The caller closes it."""
+    truncated first when ``truncate``; ``exclusive``: created here, an
+    existing name refused with ``FileExistsError``), a regular file reached
+    without a link. The caller closes it."""
     parents, name, shown = _leaf(rel)
-    flags = (os.O_WRONLY | (os.O_CREAT if create else 0)
+    flags = (os.O_WRONLY | (os.O_CREAT if create or exclusive else 0)
+             | (os.O_EXCL if exclusive else 0)
              | (os.O_TRUNC if truncate else os.O_APPEND))
     with open_root(root) as r:
         if _posix():
@@ -573,10 +668,14 @@ def open_append_beneath(root, rel, *, truncate: bool = False, mkdirs: bool = Tru
         return fd
 
 
-def commit_partial(root, partial_rel, rel) -> None:
+def commit_partial(root, partial_rel, rel, *,
+                   before_commit: Callable[[os.stat_result | None], None] | None = None) -> None:
     """Rename the staged ``partial_rel`` onto ``rel`` (replacing what is
-    there) within the parent; a missing partial is ``FileNotFoundError``."""
-    rename_beneath(root, partial_rel, rel, replace=True)
+    there) within the parent; a missing partial is ``FileNotFoundError``.
+    ``before_commit`` as ``atomic_write_beneath``'s: called right before the
+    rename with the status of ``rel`` itself in its parent; a raise leaves
+    both names as they were."""
+    rename_beneath(root, partial_rel, rel, replace=True, before_commit=before_commit)
 
 
 def mkdirs_beneath(root, rel) -> None:
@@ -658,8 +757,10 @@ def list_beneath(root, rel: str = "", *, max_entries: int) -> Listing:
             return _sort_entries(it, max_entries, shown, _w_kind)
 
 
-def unlink_beneath(root, rel, *, missing_ok: bool = False) -> None:
-    """Remove the file or link at ``rel`` (a link goes, its target stays)."""
+def unlink_beneath(root, rel, *, missing_ok: bool = False) -> bool:
+    """Remove the file or link at ``rel`` (a link goes, its target stays).
+    True when a name was removed, False when nothing stood there (with
+    ``missing_ok``; else ``FileNotFoundError``)."""
     parents, name, shown = _leaf(rel)
     with open_root(root) as r:
         try:
@@ -682,6 +783,8 @@ def unlink_beneath(root, rel, *, missing_ok: bool = False) -> None:
         except FileNotFoundError:
             if not missing_ok:
                 raise
+            return False
+    return True
 
 
 def rmdir_beneath(root, rel) -> None:
@@ -753,9 +856,12 @@ def rmtree_beneath(root, rel, *, missing_ok: bool = False) -> None:
         _w_rmtree(target)
 
 
-def rename_beneath(root, src_rel, dst_rel, *, replace: bool = False, mkdirs: bool = False) -> None:
+def rename_beneath(root, src_rel, dst_rel, *, replace: bool = False, mkdirs: bool = False,
+                   before_commit: Callable[[os.stat_result | None], None] | None = None) -> None:
     """Move ``src_rel`` to ``dst_rel`` within the root, both parents reached
-    without a link; an existing destination is refused unless ``replace``."""
+    without a link; an existing destination is refused unless ``replace``.
+    ``before_commit`` is called right before the rename with the status of
+    the destination's name in its parent (None when absent)."""
     s_parents, s_name, s_shown = _leaf(src_rel)
     d_parents, d_name, d_shown = _leaf(dst_rel)
     with open_root(root) as r:
@@ -768,6 +874,8 @@ def rename_beneath(root, src_rel, dst_rel, *, replace: bool = False, mkdirs: boo
                         with contextlib.suppress(FileNotFoundError):
                             os.stat(d_name, dir_fd=dpfd, follow_symlinks=False)
                             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), d_shown)
+                    if before_commit is not None:
+                        before_commit(_name_stat_posix(dpfd, d_name))
                     os.rename(s_name, d_name, src_dir_fd=spfd, dst_dir_fd=dpfd)
                 finally:
                     os.close(dpfd)
@@ -781,10 +889,125 @@ def rename_beneath(root, src_rel, dst_rel, *, replace: bool = False, mkdirs: boo
         existing = _w_leaf_stat(dst, d_shown)
         if existing is not None and not replace:
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), d_shown)
+        if before_commit is not None:
+            before_commit(existing)
         if replace:
             _w_replace(src, dst)
         else:
             _w_rename(src, dst)
+
+
+# Whether a folder holds two names that differ by case as one file, by the
+# folder's (device, inode): case sensitivity can be a folder's own (an ext4
+# folder with the casefold flag, an NTFS folder marked case sensitive).
+_FOLDS: OrderedDict[tuple[int, int], bool] = OrderedDict()
+_FOLDS_MAX = 4096
+_folds_lock = threading.Lock()
+# Every file system that folds names folds the ASCII letters: the probe
+# swaps those alone (``"ß".swapcase()`` is two letters no system folds to).
+_ASCII_SWAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+# How many of a folder's names the probe reads for one with a letter.
+_PROBE_NAMES = 1000
+
+
+def _same_object(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _folds_posix(pfd: int, name: str, st: os.stat_result) -> bool:
+    """Whether the folder ``pfd`` folds names: ``name`` (which stands there
+    with status ``st``) in the other case is the same file. A name with no
+    letter asks with one of the folder's names that has one."""
+    folder = os.fstat(pfd)
+    key = (folder.st_dev, folder.st_ino)
+    with _folds_lock:
+        known = _FOLDS.get(key)
+        if known is not None:
+            _FOLDS.move_to_end(key)
+            return known
+    probe, probe_st = name, st
+    if probe.translate(_ASCII_SWAP) == probe:
+        probe, probe_st = "", None
+        lfd = _listing_fd(pfd)
+        try:
+            with os.scandir(lfd) as it:
+                for n, entry in enumerate(it):
+                    if n >= _PROBE_NAMES:
+                        break
+                    if entry.name.translate(_ASCII_SWAP) != entry.name:
+                        with contextlib.suppress(OSError):
+                            probe_st = os.stat(entry.name, dir_fd=pfd, follow_symlinks=False)
+                            probe = entry.name
+                            break
+        finally:
+            os.close(lfd)
+    folds = False
+    if probe and probe_st is not None:
+        other = _name_stat_posix(pfd, probe.translate(_ASCII_SWAP))
+        folds = other is not None and _same_object(other, probe_st)
+    with _folds_lock:
+        _FOLDS[key] = folds
+        while len(_FOLDS) > _FOLDS_MAX:
+            _FOLDS.popitem(last=False)
+    return folds
+
+
+def _stored_posix(pfd: int, name: str, st: os.stat_result) -> str:
+    """The entry of the folder ``pfd`` that is the file ``name`` found: the
+    name itself when listed (compared NFC), else the one with its inode."""
+    want = unicodedata.normalize("NFC", name)
+    same = ""
+    lfd = _listing_fd(pfd)
+    try:
+        with os.scandir(lfd) as it:
+            for entry in it:
+                if unicodedata.normalize("NFC", entry.name) == want:
+                    return entry.name
+                if not same:
+                    with contextlib.suppress(OSError):
+                        if entry.inode() == st.st_ino:
+                            same = entry.name
+    finally:
+        os.close(lfd)
+    return same or name
+
+
+def _w_realpath(path: str) -> str:
+    return os.path.realpath(path)
+
+
+def exact_name(root, rel) -> str | None:
+    """The spelling the file at ``rel`` is stored under in its folder: the
+    last part of ``rel`` itself in a folder that tells names apart by case,
+    else the folder's entry that is that file (its listing on POSIX, where
+    macOS's own answer may be the spelling the lookup used; the final path
+    the system gives on Windows). None when nothing stands at ``rel``. A
+    caller compares the answer with its own name NFC."""
+    parents, name, shown = _leaf(rel)
+    with open_root(root) as r:
+        if _posix():
+            try:
+                pfd = _parent_posix(r.fd, parents)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            try:
+                st = _name_stat_posix(pfd, name)
+                if st is None:
+                    return None
+                if not _folds_posix(pfd, name, st):
+                    return name
+                return _stored_posix(pfd, name, st)
+            finally:
+                os.close(pfd)
+        try:
+            target = os.path.join(_w_parent(r.path, parents), name)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if _w_leaf_stat(target, shown) is None:
+            return None
+        return os.path.basename(_w_realpath(target).rstrip("\\/")) or name
 
 
 def open_regular_for_read(root, rel, *, max_size: int | None = None) -> tuple[int, os.stat_result]:

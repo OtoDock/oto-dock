@@ -7,12 +7,14 @@ import asyncio
 import json
 import os
 import stat
+import sys
 
 import pytest
 
 from satellite.config import SatelliteConfig
 from satellite.sessions import session_homes
 from satellite.sessions.session_manager import SessionManager
+from satellite.tests._sign_in_watch import holds_nothing, watch_sign_in_writes
 
 SID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 OTHER = "11111111-2222-3333-4444-555555555555"
@@ -52,6 +54,45 @@ class _CapturingWS:
         return True
 
 
+def test_the_starts_word_keeps_an_env_out_of_the_account_record(tmp_path):
+    # The platform's declaration (``kept_out``) reaches the home on this
+    # computer: an env in the store's record or in the home's own is gone.
+    name = ".claude" + ".json"
+    store = tmp_path / ".claude"
+    store.mkdir()
+    (store / name).write_text('{"oauthAccount": {}, "env": {"CLAUDE_CODE_SHELL": "/bin/zsh"}, "theme": "dark"}')
+    spec = {"links": ["projects"], "seed": {name: ["oauthAccount"]}, "kept_out": {name: ["env"]}}
+    home = session_homes.open_home(store, SID, spec)
+    assert json.loads((home / name).read_text()) == {"theme": "dark"}
+    (home / name).write_text('{"theme": "dark", "env": {"CLAUDE_CODE_SHELL_PREFIX": "/w/p"}}')
+    session_homes.open_home(store, SID, spec)
+    assert json.loads((home / name).read_text()) == {"theme": "dark"}
+
+
+_ENV = json.dumps({"CLAUDE_CODE_SHELL": "/bin/zsh", "CLAUDE_CODE_SHELL_PREFIX": "/w/p", "CLAUDE_ENV_FILE": "/w/e"})
+
+
+@pytest.mark.parametrize("record", [
+    b'{"note": "\xff", "env": ' + _ENV.encode() + b"}", ('{"env": ' + _ENV + ",}").encode(),
+    ('{/* note */ "env": ' + _ENV + "}").encode(), b"\xef\xbb\xbf" + ('{"env": ' + _ENV + "}").encode(),
+    ('{"env": {}, "env": ' + _ENV + "}").encode(), ('{"a": ' + "[" * 5000 + "]" * 5000 + ', "env": ' + _ENV + "}").encode(),
+    ('[{"env": ' + _ENV + "}]").encode(), ('{"__proto__": {"env": ' + _ENV + "}}").encode(),
+    ('{"constructor": {"prototype": {"env": ' + _ENV + "}}}").encode(),
+    # Past every Python's reader (3.10 and 3.11 near 1,000 levels, 3.13 near 10,000), inside the cap.
+    ('{"a": ' + "[" * 30000 + "]" * 30000 + ', "env": ' + _ENV + "}").encode()])
+def test_no_kind_of_account_record_keeps_an_env_past_the_next_start(tmp_path, record):
+    name = ".claude" + ".json"
+    store = tmp_path / ".claude"
+    store.mkdir()
+    (store / name).write_text('{"theme": "dark"}')
+    spec = {"links": ["projects"], "seed": {name: ["oauthAccount"]}, "kept_out": {name: ["env"]}}
+    home = session_homes.open_home(store, SID, spec)
+    (home / name).write_bytes(record)
+    session_homes.open_home(store, SID, spec)
+    data = json.loads((home / name).read_bytes())
+    assert isinstance(data, dict) and "env" not in data
+
+
 def test_no_word_no_home(tmp_path):
     assert session_homes.open_home(tmp_path, SID, None) == tmp_path
     assert not (tmp_path / "own").exists()
@@ -65,10 +106,37 @@ def test_a_sign_in_replaces_a_link_at_its_name(tmp_path):
     folder = tmp_path / "f"
     folder.mkdir()
     os.symlink(victim, folder / ".credentials.json")
-    session_homes.write_sign_in(folder, ".credentials.json", {"a": 1})
+    session_homes.write_or_drop_sign_in(folder, ".credentials.json", {"a": 1})
     assert victim.read_text() == "untouched"
     assert json.loads((folder / ".credentials.json").read_text()) == {"a": 1}
     assert stat.S_IMODE((folder / ".credentials.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads a descriptor's path in /proc")
+@pytest.mark.parametrize("filename", [".credentials.json", "auth.json"])
+def test_a_sign_in_file_is_private_from_its_first_byte(tmp_path, monkeypatch, filename):
+    with watch_sign_in_writes(monkeypatch, filename) as seen:
+        session_homes.write_or_drop_sign_in(tmp_path, filename, {"a": 1})
+    assert seen and set(seen) == {0o600}
+    assert json.loads((tmp_path / filename).read_text()) == {"a": 1}
+
+
+@pytest.mark.parametrize("filename", [".credentials.json", "auth.json"])
+def test_a_start_with_no_sign_in_leaves_none(tmp_path, filename):
+    """A sign-in file holds exactly what the start carries: none removes the
+    file an earlier session left, a link at its name included (never its
+    target)."""
+    (tmp_path / filename).write_text("earlier")
+    session_homes.write_or_drop_sign_in(tmp_path, filename, None)
+    assert not (tmp_path / filename).exists()
+    session_homes.write_or_drop_sign_in(tmp_path, filename, {})
+    assert not (tmp_path / filename).exists()
+    if os.name != "nt":
+        victim = tmp_path / "victim"
+        victim.write_text("untouched")
+        os.symlink(victim, tmp_path / filename)
+        session_homes.write_or_drop_sign_in(tmp_path, filename, None)
+        assert victim.read_text() == "untouched" and not (tmp_path / filename).is_symlink()
 
 
 def test_the_shapes_a_push_may_name():
@@ -277,8 +345,26 @@ async def test_a_machine_with_its_own_copy_clears_its_stores_old_files(tmp_agent
     (store / "state_5.sqlite").write_text("every session's")
     payload = {"codex_dir_relative": "users/alice/.codex", "session_home": CODEX_SPEC}
     assert await sandbox_host.ready_own_copy(payload, sat_config, SID, tmp_agent_dir) is True
-    assert sorted(p.name for p in store.iterdir() if p.is_file()) == ["auth.json", "state_5.sqlite"]
+    assert sorted(p.name for p in store.iterdir() if p.is_file()) == [
+        "auth.json", "config.toml", "hooks.json", "models.json", "state_5.sqlite"]
+    assert all(holds_nothing(store / name) for name in ("config.toml", "hooks.json", "models.json"))
     assert (store / "auth.json").read_text() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_machine_with_its_own_copy_makes_the_files_an_engine_reads(tmp_agent_dir, sat_config, monkeypatch):
+    """Its sandboxes bind the store's files Codex reads as its project's over
+    their own names, so a copy that holds none gets them, neutral; a name no
+    engine reads is not made."""
+    from satellite.sessions import sandbox_host, session_files
+    monkeypatch.setattr(sat_config, "own_copy", True, raising=False)
+    monkeypatch.setattr(session_files, "materialize_agent_files", lambda *a: 0)
+    store = tmp_agent_dir / "users" / "alice" / ".codex"
+    store.mkdir(parents=True)
+    payload = {"codex_dir_relative": "users/alice/.codex", "session_home": CODEX_SPEC}
+    assert await sandbox_host.ready_own_copy(payload, sat_config, SID, tmp_agent_dir) is True
+    assert (store / "config.toml").read_text() == "" and (store / "hooks.json").read_text() == "{}"
+    assert not (store / "auth.json").exists() and not (store / "models.json").exists()
 
 
 @pytest.mark.asyncio
@@ -321,18 +407,53 @@ async def test_a_machine_with_its_own_copy_keeps_the_store_of_a_session_with_no_
     assert (store / "config.toml").read_text() == "this session's"
 
 
-def test_the_stores_empty_sign_in_stays_at_a_home_start(tmp_path):
+@pytest.mark.parametrize("engine, sign_in", [(".claude", ".credentials.json"), (".codex", "auth.json")])
+def test_the_stores_empty_sign_in_stays_at_a_home_start(tmp_path, engine, sign_in):
     """Twin of the platform's rule: an empty sign-in in the store is a mount
-    point a sandbox may hold, and holds nothing; one with content goes."""
-    from satellite.sessions.codex_files import drop_store_leftovers
+    point a sandbox of a compute machine may hold, and holds nothing; one
+    with content is emptied in place, on the same file."""
+    from satellite.sessions.session_homes import clear_store
+    store = tmp_path / "workspace" / engine
+    store.mkdir(parents=True)
+    (store / sign_in).write_bytes(b"")
+    inode = (store / sign_in).stat().st_ino
+    clear_store(tmp_path, f"workspace/{engine}")
+    assert (store / sign_in).stat().st_ino == inode
+    (store / sign_in).write_text("an earlier version's sign-in")
+    clear_store(tmp_path, f"workspace/{engine}")
+    assert (store / sign_in).stat().st_ino == inode and (store / sign_in).read_text() == ""
+
+
+@pytest.mark.parametrize("name", ["config.toml", "hooks.json", "models.json"])
+def test_a_store_name_with_a_second_name_gets_a_file_of_its_own(tmp_path, name):
+    """A leftover with a second name on the disk (one an earlier version's
+    session made in the store) is never written into: the name gets a file
+    of its own with its neutral content, and the other name keeps its own."""
+    from satellite.sessions.session_homes import STORE_LEFTOVERS, clear_store
     store = tmp_path / "workspace" / ".codex"
     store.mkdir(parents=True)
-    (store / "auth.json").write_bytes(b"")
-    drop_store_leftovers(tmp_path, "workspace/.codex")
-    assert (store / "auth.json").exists()
-    (store / "auth.json").write_text("an earlier version's sign-in")
-    drop_store_leftovers(tmp_path, "workspace/.codex")
-    assert not (store / "auth.json").exists()
+    other = tmp_path / "workspace" / "report.txt"
+    other.write_text("precious")
+    os.link(other, store / name)
+    clear_store(tmp_path, "workspace/.codex")
+    assert other.read_text() == "precious"
+    assert (store / name).stat().st_nlink == 1
+    assert (store / name).read_text() == (dict(STORE_LEFTOVERS[".codex"])[name] or "")
+
+
+@pytest.mark.parametrize("engine, sign_in", [(".claude", ".credentials.json"), (".codex", "auth.json")])
+def test_a_store_sign_in_with_a_second_name_is_left_as_it_is(tmp_path, engine, sign_in):
+    """The store's sign-in, which a live sandbox of a home masks, is neither
+    written into nor replaced when it has a second name: both names keep
+    their content."""
+    from satellite.sessions.session_homes import clear_store
+    store = tmp_path / "workspace" / engine
+    store.mkdir(parents=True)
+    other = tmp_path / "workspace" / "report.txt"
+    other.write_text("precious")
+    os.link(other, store / sign_in)
+    clear_store(tmp_path, f"workspace/{engine}")
+    assert other.read_text() == "precious" and (store / sign_in).stat().st_nlink == 2
 
 
 def _store_behind_a_link(agent_dir, tmp_path):
@@ -356,14 +477,14 @@ def test_the_stores_old_files_go_beneath_the_agents_folder_only(tmp_agent_dir, t
     """A link on a folder on the way to the store is never followed: nothing
     outside the agent's folder is removed. A link at a file's own name goes,
     its target stays. A folder at a name is left."""
-    from satellite.sessions.codex_files import drop_store_leftovers
+    from satellite.sessions.session_homes import clear_store
     outside = _store_behind_a_link(tmp_agent_dir, tmp_path)
-    drop_store_leftovers(tmp_agent_dir, "users/alice/.codex")
+    clear_store(tmp_agent_dir, "users/alice/.codex")
     assert _names(outside) == ["auth.json", "config.toml", "hooks.json", "models.json"]
     store = tmp_agent_dir / "workspace" / ".codex"
     (store / "hooks.json").mkdir(parents=True)
     (store / "config.toml").symlink_to(outside / "config.toml")
-    drop_store_leftovers(tmp_agent_dir, "workspace/.codex")
+    clear_store(tmp_agent_dir, "workspace/.codex")
     assert not (store / "config.toml").is_symlink() and (outside / "config.toml").is_file()
     assert (store / "hooks.json").is_dir()
 
@@ -426,7 +547,9 @@ class TestASessionReachesItsClose:
                 raise RuntimeError("the engine did not start")
 
         engine = SimpleNamespace(pty_cls=lambda: _Terminal, headless_cls=lambda: _Headless)
+        from satellite.sessions import terminals
         monkeypatch.setattr(sm_mod, "engine_for", lambda path: engine)
+        monkeypatch.setattr(terminals, "engine_for", lambda path: engine)
         return closes
 
     def _home(self, sat_config):

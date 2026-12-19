@@ -133,7 +133,7 @@ def test_a_refusal_is_its_sentence(monkeypatch):
     _fake_proxy(mod, monkeypatch, 422, {"detail": [{"msg": "machine must be a string"}]})
     assert _call(mod, "move_chat", {"machine": "x"}) == "machine must be a string"
     _fake_proxy(mod, monkeypatch, 500, {"detail": "boom"})
-    assert _call(mod, "move_chat", {"machine": "x"}).startswith("API error 500")
+    assert _call(mod, "move_chat", {"machine": "x"}) == "The chat did not move. boom."
 
 
 def test_the_machines_own_refusal_says_why(monkeypatch):
@@ -219,7 +219,8 @@ def test_an_answer_without_a_sentence_names_its_status(monkeypatch, caplog):
 def test_every_tool_is_annotated_and_move_chat_stays_sensitive():
     """The tools' own annotations give their tiers; ``move_chat`` labels
     itself standard, and the manifest's rule keeps it sensitive (a rule beats
-    a hint)."""
+    a hint). ``notebook_remove`` says it destroys, which reads sensitive, and
+    the manifest's rule sets it standard."""
     from pathlib import Path
 
     from services.mcp.mcp_permissions import hint_tier
@@ -230,9 +231,11 @@ def test_every_tool_is_annotated_and_move_chat_stays_sensitive():
         "delegate": "standard", "send_files": "sensitive", "attach_result_files": "standard",
         "list_sessions": "open", "peek_session": "open", "move_chat": "standard",
         "adopt_project": "standard", "notebook_post": "standard", "notebook_read": "open",
+        "notebook_remove": "sensitive",
     }
     rules = json.loads(Path(_MCP_DIR, "manifest.json").read_text())["permissions"]["rules"]
     assert {"tool": "move_chat", "tier": "sensitive"} in rules
+    assert {"tool": "notebook_remove", "tier": "standard"} in rules
 
 
 # Every other tool reads the tunnel's own answer in the same sentences, with
@@ -331,4 +334,4 @@ def test_a_platform_answer_keeps_each_tools_own_words(monkeypatch):
     assert _call(mod, "attach_result_files", _TOOL_CALLS["attach_result_files"]) == (
         "Nothing attached: Not a delegated run.")
     _fake_proxy(mod, monkeypatch, 403, {"detail": "Not yours."})
-    assert _call(mod, "list_sessions", {}) == 'API error 403: {"detail":"Not yours."}'
+    assert _call(mod, "list_sessions", {}) == "The sessions could not be listed. Not yours."

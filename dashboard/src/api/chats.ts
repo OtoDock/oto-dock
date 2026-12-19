@@ -42,7 +42,7 @@ export interface Chat {
   // backend-side. Optional: absent on stale caches from an older proxy.
   can_rename?: boolean
   can_delete?: boolean
-  // Sharing as a snapshot (SHARING.md): the owner of a per-user chat,
+  // Sharing as a snapshot: the owner of a per-user chat,
   // editor and above on a shared-only agent's chat, never a task run.
   can_share?: boolean
   // A person's pinned chats: the row is a chat of this person's history

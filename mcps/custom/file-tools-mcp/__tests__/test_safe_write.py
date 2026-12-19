@@ -73,10 +73,10 @@ def test_safe_mkdirs_and_cleanup_partials(tmp_path, victim):
     assert not (tmp_path / ".report.pdf.0123456789ab.partial").exists()
     assert (tmp_path / ".other.pdf.0123456789ab.partial").exists()
     assert (tmp_path / ".report.pdf.bak.0123456789ab.partial").exists()
-    # A name over 200 bytes: the temp carries the name cut to 200 bytes,
-    # inside a multibyte character too.
-    for name in ("x" * 240, "文" * 80):
-        partial = b"." + name.encode()[:200] + b".0123456789ab.partial"
+    # A name over 200 bytes: the temp carries its first 200 bytes and the
+    # rest of the letter the 200th is part of (201 bytes of "文").
+    for name, head in (("x" * 240, "x" * 200), ("文" * 80, "文" * 67)):
+        partial = b"." + head.encode() + b".0123456789ab.partial"
         os.close(os.open(os.path.join(os.fsencode(tmp_path), partial), os.O_CREAT | os.O_WRONLY))
         shared.cleanup_partials(str(tmp_path / name))
         assert not os.path.lexists(os.path.join(os.fsencode(tmp_path), partial))

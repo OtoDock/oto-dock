@@ -1,0 +1,290 @@
+[
+ {
+  "after_stop": "",
+  "name": "offboarding-sessions-reconcile",
+  "phase": "registrations",
+  "runs": "services.agents.offboarding_sessions.reconcile_after_boot",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "offboarding-transfer-reconcile",
+  "phase": "registrations",
+  "runs": "services.agents.offboarding_transfer.reconcile_after_boot",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "personal-only-accounts",
+  "phase": "registrations",
+  "runs": "services.agents.offboarding_bindings.clear_personal_only_after_boot",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "history-move",
+  "phase": "registrations",
+  "runs": "startup_jobs._move_histories",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "delete-watch-prime",
+  "phase": "registrations",
+  "runs": "startup_jobs._prime_delete_watch",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "template-app-seeder",
+  "phase": "registrations",
+  "runs": "services.community.template_app_seeder.drain",
+  "stops_first": false,
+  "when": "_seeder_ready"
+ },
+ {
+  "after_stop": "",
+  "name": "app-handlers-boot",
+  "phase": "registrations",
+  "runs": "services.apps.app_handlers.boot",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "docker-bringup",
+  "phase": "mcps",
+  "runs": "startup_jobs._docker_mcp_bringup",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "audience-warmup",
+  "phase": "services",
+  "runs": "services.notifications.audience.warm_up",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "direct-reaper",
+  "phase": "services",
+  "runs": "core.layers.direct.session.reap_idle_direct_sessions",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "remote-reaper",
+  "phase": "services",
+  "runs": "core.remote.remote_reaper.reap_idle_remote_sessions",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "gateway-push",
+  "phase": "services",
+  "runs": "core.remote.mcp_gateway_push.run_push_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "task-session-reaper",
+  "phase": "services",
+  "runs": "core.session.session_state.reap_idle_task_sessions",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "interactive-reaper",
+  "phase": "services",
+  "runs": "core.session.interactive_registry.reaper_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "slot-reconciliation",
+  "phase": "services",
+  "runs": "core.concurrency._reconciliation_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "concurrency-maintenance",
+  "phase": "services",
+  "runs": "core.concurrency.maintenance_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "prewarm-reaper",
+  "phase": "services",
+  "runs": "core.session.prewarm_session_registry.reap_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "language-identifier",
+  "phase": "services",
+  "runs": "startup_jobs._prewarm_language_identifier",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "library-reconcile",
+  "phase": "services",
+  "runs": "services.knowledge.library_projector.reconcile_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "app-supervisor-sweep",
+  "phase": "services",
+  "runs": "services.apps.app_supervisor.sweep_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "satellite-heartbeat",
+  "phase": "services",
+  "runs": "core.remote.satellite_connection.SatelliteConnectionManager.heartbeat_monitor",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "boot-continue",
+  "phase": "services",
+  "runs": "startup_jobs._boot_continue",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "alive-beat",
+  "phase": "services",
+  "runs": "startup_jobs._alive_beat",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "health-sample",
+  "phase": "services",
+  "runs": "services.infra.health_parts.sample_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "drain-activity",
+  "phase": "services",
+  "runs": "startup_drain.activity_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "relay-events",
+  "phase": "services",
+  "runs": "startup_jobs._boot_relay_events",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "tunnel-sweeper",
+  "phase": "services",
+  "runs": "core.remote.satellite_http_tunnel.SatelliteHttpTunnelDispatcher.sweep_leaked_streams",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "registry-sweep",
+  "phase": "services",
+  "runs": "startup_sweeps._registry_sweep_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "staging-sweep",
+  "phase": "services",
+  "runs": "api.media.uploads.staging_sweep_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "phone-classifier-token",
+  "phase": "services",
+  "runs": "startup_jobs._phone_classifier_token_refresh_loop",
+  "stops_first": false,
+  "when": ""
+ },
+ {
+  "after_stop": "_wait_for_refreshes",
+  "name": "oauth-refresh",
+  "phase": "services",
+  "runs": "services.oauth.oauth_refresh_worker.refresh_loop",
+  "stops_first": true,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "subscription-renewer",
+  "phase": "services",
+  "runs": "services.webhooks.subscription_renewer.renew_loop",
+  "stops_first": true,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "license-check",
+  "phase": "services",
+  "runs": "services.billing.license_check_worker.check_loop",
+  "stops_first": true,
+  "when": "_license_check_reason"
+ },
+ {
+  "after_stop": "",
+  "name": "release-check",
+  "phase": "services",
+  "runs": "services.infra.release_check.check_loop",
+  "stops_first": true,
+  "when": "_release_check_reason"
+ },
+ {
+  "after_stop": "",
+  "name": "phone-health",
+  "phase": "services",
+  "runs": "services.phone.phone_health_worker.health_loop",
+  "stops_first": true,
+  "when": ""
+ },
+ {
+  "after_stop": "",
+  "name": "token-freshness",
+  "phase": "services",
+  "runs": "services.engines.token_fanout.freshness_loop",
+  "stops_first": true,
+  "when": ""
+ }
+]

@@ -125,28 +125,20 @@ def _inject_enabled_tools_toml(content: str, grants) -> str:
 def _inject_session_jwt_toml(
     toml_content: str, session_id: str, agent_name: str
 ) -> str:
-    """Swap each sentinel ``Authorization`` bearer for the token it stands
-    for in the ``http_headers`` sub-tables: the session sentinel of a
-    gateway entry for the session's own token, the callback sentinel of a
-    Docker tool with ``server.proxy_callbacks`` for the callback kind. This
-    is Codex's analog of the CLI ``_swap_session_jwt`` swap. The sentinel
-    strings are unique, so a direct value replace is safe; real vendor
-    bearers (``_inject_real_bearers_toml``) are untouched.
+    """Swap the gateway entries' sentinel ``Authorization`` bearer for the
+    session's own token in the ``http_headers`` sub-tables. This is Codex's
+    analog of the CLI ``_swap_session_jwt`` swap. The sentinel string is
+    unique, so a direct value replace is safe; real vendor bearers
+    (``_inject_real_bearers_toml``) are untouched.
     """
-    from auth.session_token import (
-        CALLBACK_JWT_SENTINEL_BEARER,
-        SESSION_JWT_SENTINEL_BEARER,
-        swap_session_jwt_bearer,
-    )
-    for sentinel in (SESSION_JWT_SENTINEL_BEARER, CALLBACK_JWT_SENTINEL_BEARER):
-        if sentinel not in toml_content:
-            continue
-        new_bearer = swap_session_jwt_bearer(sentinel, session_id, agent_name)
-        if not new_bearer:
-            continue
-        esc = new_bearer.replace("\\", "\\\\").replace('"', '\\"')
-        toml_content = toml_content.replace(f'"{sentinel}"', f'"{esc}"')
-    return toml_content
+    from auth.session_token import SESSION_JWT_SENTINEL_BEARER, swap_session_jwt_bearer
+    if SESSION_JWT_SENTINEL_BEARER not in toml_content:
+        return toml_content
+    new_bearer = swap_session_jwt_bearer(SESSION_JWT_SENTINEL_BEARER, session_id, agent_name)
+    if not new_bearer:
+        return toml_content
+    esc = new_bearer.replace("\\", "\\\\").replace('"', '\\"')
+    return toml_content.replace(f'"{SESSION_JWT_SENTINEL_BEARER}"', f'"{esc}"')
 
 def _inject_session_id_toml(toml_content: str, session_id: str) -> str:
     """Set ``?session_id=`` on every HTTP MCP ``url`` in the TOML (same purpose

@@ -308,10 +308,10 @@ async def test_reconnect_after_socket_death(fake_ws):
 
 
 async def test_zero_audio_socket_death_resynthesizes(fake_ws):
-    """The socket dies at flush with NO audio sent (live-hit 2026-08-10:
-    the whole reply played 0 bytes and the session went silently back to
-    listening). Nothing played, so the receive loop must reconnect once
-    and replay the utterance — the reply is spoken, not lost."""
+    """The socket dies at flush with NO audio sent (the whole reply
+    played 0 bytes and the session went silently back to listening).
+    Nothing played, so the receive loop must reconnect once and replay
+    the utterance — the reply is spoken, not lost."""
     fake_ws.close_on_flush = True
     tts = _provider()
     await tts.connect()
@@ -372,8 +372,8 @@ async def test_no_frames_after_flush_keeps_long_guard(fake_ws, monkeypatch):
 async def test_natural_end_without_is_final_closes_context(fake_ws):
     """The multi-context server keeps a flush-drained context REGISTERED
     (no isFinal ever comes) — five drained utterances used to hit the
-    5-context connection cap and every later reply played as silence
-    (live-hit 2026-08-24). A tail-guard end must fire close_context."""
+    5-context connection cap and every later reply played as silence. A
+    tail-guard end must fire close_context."""
     fake_ws.drop_is_final = True
     tts = _provider()
     await tts.connect()

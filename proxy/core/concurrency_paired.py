@@ -143,27 +143,37 @@ async def make_room(machine: str, est: int) -> None:
             logger.info("Closed %d idle session(s) on %s for a new start by memory", closed, machine[:8])
 
 
-async def wait_in_line(session_id: str, machine: str, est: int, cond: asyncio.Condition) -> None:
+async def wait_in_line(session_id: str, machine: str, est: int, cond: asyncio.Condition,
+                       wait_s: float | None = None) -> bool:
     """A task on a paired machine: wait, first come first served on that
-    machine alone, until a start of ``est`` fits there. Never in its creator's
-    line (a full laptop holds no task of that person elsewhere) and not counted
-    as a parked task (it frees nothing on the platform). Woken by each memory
-    report from that machine (``report_arrived``) and every few seconds.
-    A start that fits at its first look logs nothing; a wait logs once when
-    it begins and once when it ends."""
+    machine alone, until a start of ``est`` fits there, at most ``wait_s``
+    (None: without end). Never in its creator's line (a full laptop holds no
+    task of that person elsewhere) and not counted as a parked task (it frees
+    nothing on the platform). Woken by each memory report from that machine
+    (``report_arrived``) and every few seconds. True once admitted, False when
+    the bound passed with the line still: a task ahead that starts begins the
+    clock again. A start that fits at its first look logs nothing; a wait
+    logs once when it begins and once when it ends."""
     line = _lines.setdefault(machine, collections.deque())
     line.append(session_id)
     began: float | None = None
+    still = 0.0
+    ahead = len(line)
     admitted = False
     try:
         while True:
             if line[0] == session_id and room(machine, est) is not False:
                 note_admitted(session_id, machine, est)
                 admitted = True
-                return
+                return True
             if began is None:
-                began = time.monotonic()
+                began = still = time.monotonic()
                 logger.info("Task %s waits for memory on %s", session_id[:8], machine[:8])
+            elif line.index(session_id) < ahead:
+                still = time.monotonic()
+            elif wait_s is not None and time.monotonic() - still >= wait_s:
+                return False
+            ahead = line.index(session_id)
             async with cond:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(cond.wait(), _LINE_SLICE_S)

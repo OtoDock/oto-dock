@@ -23,6 +23,7 @@ reaches them through the adapter, never by engine id.
 """
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -226,6 +227,31 @@ def test_remote_bg_subagent_registered_supervised_and_resolved():
             assert tr.subagent_end_event(SUB) == []
         finally:
             await _adapter().close_state(info)
+            _subagent_registries.pop("s1", None)
+
+    asyncio.run(run())
+
+
+def test_the_sessions_close_resolves_its_background_agents():
+    """A cancelled supervisor resolves nothing, so the session's close is
+    the one that marks a still-running background agent done: no waiter is
+    left on an agent of a closed session."""
+    async def run():
+        tr = CodexEventTranslator(model="m", supervised_bg=True)
+        tr._main_thread_id = MAIN
+        tr.translate(CodexEvent("item/completed", {"threadId": MAIN, "item": {
+            "type": "collabAgentToolCall", "id": "c1", "prompt": "bg",
+            "receiverThreadIds": [SUB], "agentsStates": {SUB: {"status": "running"}}}}))
+        layer, info = _make_layer_info(tr)
+        reg = get_subagent_registry("s1")
+        reg.reset()
+        try:
+            _adapter()._handoff_bg_subagents(info)
+            assert info.engine_state.bg_supervisors.get(SUB) is not None and reg.has_pending
+            await _adapter().close_state(info)
+            assert SUB in reg.completed and not reg.has_pending
+            assert info.engine_state.bg_supervisors == {}
+        finally:
             _subagent_registries.pop("s1", None)
 
     asyncio.run(run())
@@ -624,6 +650,7 @@ from core.events.bg_command_state import (
     _bg_command_registries,
     get_bg_command_registry,
 )
+from core.session.state import pump_bridge
 
 
 def _bg_cmd_tr(sid="s1"):
@@ -688,7 +715,7 @@ def test_router_oob_completion_clears_the_terminal_s_badge(monkeypatch):
     # A terminal's exit between turns clears its own badge through the
     # chat's viewers (no pump is attached).
     from core.session import session_state
-    monkeypatch.setattr(session_state, "_push_pump_event_fn", lambda cid, ev: False)
+    monkeypatch.setattr(pump_bridge, "_push_pump_event_fn", lambda cid, ev: False)
     viewer: asyncio.Queue = asyncio.Queue()
     monkeypatch.setitem(session_state._dashboard_notify_queues, "s-viewer", viewer)
 
@@ -982,6 +1009,8 @@ def _adopting_layer(monkeypatch):
     cm._connections["m1"] = SatelliteConnection(machine_id="m1", ws=None,
                                                 satellite_version="0.5.138")
     layer = RemoteExecutionLayer(cm)
+    from core.remote import remote_resume
+    monkeypatch.setattr(remote_resume, "may_take_back", lambda sid: True)
     monkeypatch.setattr(RemoteExecutionLayer, "_restore_adopted_credentials",
                         staticmethod(lambda *a, **k: None))
 
@@ -1044,10 +1073,49 @@ def test_an_idle_codex_session_is_adopted_on_its_thread(monkeypatch):
         session_state._sessions.pop("s-ad1", None)
 
 
+@pytest.mark.parametrize("closing", [False, True])
+def test_an_idle_adoption_asks_after_a_close_and_inserts_with_nothing_between(monkeypatch, closing):
+    """Whether its id is taken is asked once a close of the id is over, and
+    nothing else runs between that answer and the record's insert."""
+    from core.remote import remote_resume
+    from core.session import session_closing, session_state
+
+    async def run():
+        layer, _ = _adopting_layer(monkeypatch)
+        seen: list[bool] = []
+
+        def _ask(sid):
+            asyncio.get_running_loop().call_soon(lambda: seen.append(sid in layer._sessions))
+            return True
+        monkeypatch.setattr(remote_resume, "may_take_back", _ask)
+        with session_closing.closing("s-ask") if closing else contextlib.nullcontext():
+            task = asyncio.create_task(layer.adopt_idle_session(
+                machine_id="m1", session_id="s-ask", agent_name="a",
+                execution_path="codex-cli", resume_handle=MAIN))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            if closing:
+                assert seen == [] and "s-ask" not in layer._sessions
+        try:
+            assert await task is True
+            await asyncio.sleep(0)
+            assert seen == [True]
+        finally:
+            async def _sent(*a, **k):
+                return {}
+            layer._cm.send_command = _sent
+            await layer.close_session("s-ask")
+
+    try:
+        asyncio.run(run())
+    finally:
+        session_state._sessions.pop("s-ask", None)
+
+
 def test_adoption_leaves_a_held_or_spawning_id_and_an_engine_that_cannot(monkeypatch):
     async def run():
         layer, _ = _adopting_layer(monkeypatch)
-        held = object()
+        held = SimpleNamespace(machine_id="m1")
         layer._sessions["s-held"] = held
         layer._spawning.add("s-spawn")
         for sid, path in (("s-held", "codex-cli"), ("s-spawn", "codex-cli"),
@@ -1101,3 +1169,36 @@ def test_a_spawn_over_an_adopted_record_ends_the_records_router(monkeypatch):
         assert old_router.done()
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# A sub-agent's paid call: counted as its parent's would be
+# ---------------------------------------------------------------------------
+
+def test_a_sub_agents_paid_call_is_counted_once(monkeypatch):
+    """The router hands a sub-agent's completed call to the count, under its
+    thread's id and with its key; the main thread's calls stay the
+    translator's, and a call of another kind is no paid call."""
+    from core.events import fees_between_turns
+    counted: list = []
+    monkeypatch.setattr(fees_between_turns, "count_answer", lambda sid, answer: counted.append((sid, answer)))
+
+    async def run():
+        layer, info = _make_layer_info()
+        info.engine_state.default_consumer = asyncio.Queue()
+        router = asyncio.create_task(_adapter()._route_notifications(info))
+        try:
+            call = dict(type="mcpToolCall", id="call-1", server="fal", tool="make",
+                        arguments={"prompt": "a cat"}, result={"content": [{"type": "text", "text": "made"}]})
+            info.event_queue.put_nowait(_ev("item/completed", SUB, **call))
+            info.event_queue.put_nowait(_ev("item/completed", MAIN, **call))
+            info.event_queue.put_nowait(_ev("item/completed", SUB, type="agentMessage", id="msg-1"))
+            await asyncio.sleep(0.05)
+        finally:
+            router.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await router
+
+    asyncio.run(run())
+    assert [(sid, a["tool_id"], a["call_key"], a["name"], a["tool_input"]) for sid, a in counted] == [
+        ("s1", f"{SUB}:call-1", f"s1:{SUB}:call-1", "mcp__fal__make", {"prompt": "a cat"})]

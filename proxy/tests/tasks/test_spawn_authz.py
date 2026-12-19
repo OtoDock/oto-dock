@@ -19,6 +19,7 @@ from services.delegation.spawn_authz import authorize_spawn
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.mcp import mcp_store
+from tests.tasks._run_rows import set_status
 
 # ───────────────────────────────────────────────────────────────────────────
 # Caller factories
@@ -272,7 +273,7 @@ class TestSpawnCap:
         mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "1"})
         _add_active_run("user-alice")
         runs = task_store.list_runs(created_by="user-alice")
-        task_store.update_run(runs[0]["id"], status="completed")
+        set_status(runs[0]["id"], status="completed")
         assert _spawn(_real_user(COLLAB_USER, "editor")).created_by == "user-alice"
 
     def test_other_creators_do_not_count(self, delegation_env):
@@ -298,7 +299,7 @@ class TestSpawnCap:
 
     def test_a_continue_is_not_counted_here(self, delegation_env):
         # The route counts a continue once it knows whether it starts work:
-        # a follow-up to a worker in the middle of a turn never counts.
+        # a follow-up to a working worker never counts.
         mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "1"})
         _add_active_run("user-alice")
         user = _real_user(COLLAB_USER, "editor")
@@ -320,12 +321,11 @@ class TestSpawnCap:
             check_spawn_cap("user-alice")
         assert exc.value.status_code == 403
         assert exc.value.detail.startswith("Delegation limit reached: 1 worker(s) already active (max 1).")
-        assert exc.value.detail.endswith("A follow-up to a worker in the middle of a turn does not count.")
+        assert exc.value.detail.endswith("A follow-up to a worker whose run is still going does not count.")
         with pytest.raises(HTTPException) as exc:
             check_spawn_cap("user-alice", follow_up=True)
         assert exc.value.detail.endswith(
-            "This follow-up counts: the worker is starting or ending a turn, or another "
-            "follow-up already waits for it. Send it again in a moment.")
+            "This follow-up counts: the worker finished its work as this follow-up arrived, so it starts new work.")
 
     def test_invalid_config_value_falls_back(self, delegation_env):
         mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "lots"})
@@ -416,6 +416,31 @@ class TestValidateSpawnOverrides:
         validate_spawn_overrides("w", None, "m-codex")   # no raise: codex-cli offers it
         with pytest.raises(HTTPException):
             validate_spawn_overrides("w", None, "m-direct")   # direct-llm is not allowed
+
+    def test_a_retired_id_is_judged_and_answered_as_it_runs_today(self, monkeypatch):
+        """An agent's memory may name a model the start replaced: the
+        validator judges and answers its successor (``config.live_model_id``),
+        which the doors store; an id an admin kept on the engine stays, and
+        an unknown id is still refused."""
+        from fastapi import HTTPException
+
+        from services.delegation.spawn_authz import validate_spawn_overrides
+        from storage.billing import subscription_store
+        self._agent(monkeypatch, path="codex-cli")
+        self._models(monkeypatch, [{"model_id": "gpt-6.3-astra", "enabled": True}])
+        monkeypatch.setattr(subscription_store, "custom_model_exists", lambda m, layers=(): False)
+        assert validate_spawn_overrides("w", "codex-cli", "gpt-6.2-astra") == "gpt-6.3-astra"
+        assert validate_spawn_overrides("w", None, "gpt-6.2-astra") == "gpt-6.3-astra"
+        assert validate_spawn_overrides("w", None, "gpt-6-astra") == "gpt-6.3-astra"
+        assert validate_spawn_overrides("w", "codex-cli", "gpt-6.3-astra") == "gpt-6.3-astra"
+        assert validate_spawn_overrides("w", "codex-cli", None) == ""
+        with pytest.raises(HTTPException) as refused:
+            validate_spawn_overrides("w", "codex-cli", "gpt-6.9-astra")
+        assert refused.value.status_code == 400
+        monkeypatch.setattr(subscription_store, "custom_model_exists",
+                            lambda m, layers=(): m == "gpt-6.2-astra" and "codex-cli" in layers)
+        self._models(monkeypatch, [{"model_id": "gpt-6.2-astra", "enabled": True}])
+        assert validate_spawn_overrides("w", "codex-cli", "gpt-6.2-astra") == "gpt-6.2-astra"
 
     def test_a_model_alone_is_judged_on_the_persons_engine_first(self, monkeypatch):
         from services.delegation.spawn_authz import validate_spawn_overrides

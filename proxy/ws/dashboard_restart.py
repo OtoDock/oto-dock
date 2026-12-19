@@ -75,7 +75,7 @@ def busy_note(isess) -> str:
         return note
     if isess.submit_settling:
         return WORKING
-    if isess.is_remote and get_connection_manager().is_pty_in_grace(isess.target):
+    if get_connection_manager().is_pty_in_grace(isess.target):
         return RECONNECTING
     if isess.otodock_attached:
         return LOCAL
@@ -153,7 +153,6 @@ async def _restart_in_mode(host: DashboardHost, cid: str, new_mode: str, theme: 
     """Close the chat's terminal under the chat's hold, write the pick, and
     start the terminal again in it."""
     from core.session import chat_rebuild
-    from ws.dashboard_chat_support import take_owed_engine_mode
     # ``busy_note`` read again with the close: text typed, a reconnect grace
     # or a local terminal that came during the hold's awaits refuse the pick
     # with its own sentence (the idle check re-reads only the turn's).
@@ -173,9 +172,6 @@ async def _restart_in_mode(host: DashboardHost, cid: str, new_mode: str, theme: 
             await chat_writer.submit(
                 cid, functools.partial(task_store.update_chat, cid, permission_mode=new_mode),
                 label="mode_change")
-            # The row holds the pick: nothing owed to the closed life may
-            # come back at a later start.
-            take_owed_engine_mode(hold.chat.get("session_id") or "")
             if host.deferred_for == cid:
                 host.deferred_mode = ""
                 if not host.deferred_model:

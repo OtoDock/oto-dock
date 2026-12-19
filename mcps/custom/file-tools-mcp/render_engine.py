@@ -279,6 +279,17 @@ def _client(connect: float):
                              follow_redirects=False)
 
 
+def engine_name() -> str:
+    """Which engine renders now, by the last probe (none is made here):
+    "collabora", "libreoffice" (no Collabora set, or its probe found it
+    down), or "unknown" before the first probe."""
+    if not _base_url():
+        return "libreoffice"
+    if not _probe.known:
+        return "unknown"
+    return "collabora" if _probe.up and time.monotonic() >= _probe.down_until else "libreoffice"
+
+
 def _fresh(now: float) -> bool:
     if now < _probe.down_until:
         return True

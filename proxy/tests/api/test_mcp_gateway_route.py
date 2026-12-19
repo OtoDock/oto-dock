@@ -118,7 +118,7 @@ def test_a_narrowed_credential_judges_each_call_through_the_route(monkeypatch):
         assert r.status_code == 200 and len(up.requests) == 1
         assert r.json()["id"] == 7 and "octo/secret is not one of them" in r.json()["error"]["message"]
         r = client.post("/v1/mcp-gateway/vendor/mcp", json=_tool("search_code", query="foo"), headers=_token(sid))
-        assert json.loads(up.requests[-1].content)["params"]["arguments"]["query"] == "foo repo:octo/hello"
+        assert json.loads(up.requests[-1].content)["params"]["arguments"]["query"] == "repo:octo/hello foo"
         batch = [_tool("get_me", rid=1), _tool("list_issues", rid=2, owner="x", repo="y"),
                  {"jsonrpc": "2.0", "method": "notifications/progress"}]
         r = client.post("/v1/mcp-gateway/vendor/mcp", json=batch, headers=_token(sid))
@@ -307,7 +307,9 @@ def test_a_removed_allowlist_row_a_redirect_and_a_vendor_401_answer_as_json_rpc(
     up = _Upstream()
     _wire(monkeypatch, up)
     r = client.post("/v1/mcp-gateway/vendor/mcp", json=_RPC, headers=_token(sid))
-    assert r.status_code == 200 and "Admin > Security" in r.json()["error"]["message"]
+    assert r.status_code == 200 and r.json()["error"]["message"] == (
+        f"The host mcp.example.com is not approved for {provider}. "
+        "An admin can add it in Setup, Security, OAuth Bearer Allowlist.")
     assert up.requests == []
     mcp_broker.purge_session(sid)
 
@@ -805,3 +807,177 @@ def test_a_docker_tools_answer_comes_from_its_door_through_the_route(monkeypatch
     finally:
         door.reset_for_tests()
         mcp_broker.purge_session(sid)
+
+
+# --- A refused key says so -----------------------------------------------------
+
+_INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+_SAID = "Ledger refused the saved key. The person who saved it can paste a new one in User Settings, Integrations."
+
+
+@pytest.fixture
+def chat_lines(monkeypatch, refusals):
+    """The chat a session belongs to and the lines written into it."""
+    from types import SimpleNamespace
+
+    from core.events import chat_writer
+    from core.session import session_state
+    from storage import database as task_store
+    chats: dict[str, str] = {}
+    written: list[tuple[str, dict]] = []
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(task_store, "get_chat_by_session", lambda sid: {"id": chats[sid]} if sid in chats else None)
+
+    async def submit(chat_id, job, *, label=""):
+        written.append((chat_id, json.loads(job.keywords["event_data"])))
+    monkeypatch.setattr(chat_writer, "submit", submit)
+    monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda cid, frame: sent.append((cid, frame)))
+    monkeypatch.setattr(refusals.module, "_CHAT_POLL_S", 0)
+    yield SimpleNamespace(chats=chats, written=written, sent=sent)
+
+
+def test_a_refused_static_key_answers_the_tools_sentence_and_tells_the_chat_once(monkeypatch, refusals,
+                                                                                chat_lines):
+    """The Ledger case: a header key the server refuses. The engine reads the
+    tool's sentence, the chat reads it once per session and tool, persisted
+    and sent to its tabs, and nothing names the key."""
+    sid = str(uuid.uuid4())
+    chat_lines.chats[sid] = "chat-1"
+    _provision(sid, header="X-Api-Key", prefix="", value="k-1", manifest="ledger-mcp", refused=_SAID)
+    _wire(monkeypatch, _Upstream(status=401))
+    r = _post(sid, _INIT)
+    assert r.status_code == 200 and r.json()["error"]["message"] == _SAID
+    _post(sid, _RPC)
+    refusals.run()
+    block = {"type": "system", "subtype": "tool_refused", "message": _SAID}
+    assert chat_lines.written == [("chat-1", block)]
+    assert chat_lines.sent == [("chat-1", {**block, "chat_id": "chat-1"})]
+    assert "k-1" not in json.dumps(chat_lines.written)
+    mcp_broker.purge_session(sid)
+
+
+def test_a_challenge_for_more_scope_and_a_credential_with_no_sentence_tell_nobody(monkeypatch, refusals,
+                                                                                  chat_lines):
+    """More scope is no refused key: the engine reads the general sentence,
+    never "connect it again", and the chat nothing. A credential built
+    before the upgrade (no sentence) answers today's words and writes no
+    line."""
+    sid = str(uuid.uuid4())
+    chat_lines.chats[sid] = "chat-2"
+    _provision(sid, header="X-Api-Key", prefix="", value="k-1", manifest="ledger-mcp", refused=_SAID)
+    _wire(monkeypatch, _Upstream(status=401, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'}))
+    r = _post(sid, _INIT)
+    assert r.json()["error"]["message"] == mcp_gateway._REFUSAL_VENDOR_401
+    refusals.run()
+    assert chat_lines.written == []
+    other = str(uuid.uuid4())
+    chat_lines.chats[other] = "chat-3"
+    _provision(other, header="X-Api-Key", prefix="", value="k-1", manifest="ledger-mcp")
+    _wire(monkeypatch, _Upstream(status=401))
+    r = _post(other, _INIT)
+    assert r.json()["error"]["message"] == mcp_gateway._REFUSAL_VENDOR_401
+    refusals.run()
+    assert chat_lines.written == []
+    mcp_broker.purge_session(sid)
+    mcp_broker.purge_session(other)
+
+
+_SAID_TOKEN = ("Ledger refused the connected account. The person who connected it can connect it again in "
+               "User Settings, Integrations.")
+
+
+def test_a_refused_token_is_told_once_no_renewal_won(monkeypatch, tmp_path, refusals, chat_lines):
+    """A token the worker can renew: its first refusal asks for one renewal
+    and tells nobody, since a renewed token needs no reconnect, and its
+    waiting line holds the tool and the sentence alone. The renewed
+    token refused too: no renewal won, and both chats are told. A token no
+    renewal can answer, or one the worker gave up on, is told at once."""
+    from services.oauth import oauth_refresh_worker
+    outcome = {"now": oauth_refresh_worker.RENEWED}
+
+    async def renew_now(path, *, still):
+        if outcome["now"] == oauth_refresh_worker.RENEWED:
+            _token_file(tmp_path, access_token="at-2", refresh_token="RT", client_secret="cs")
+        return outcome["now"]
+    monkeypatch.setattr(oauth_refresh_worker, "renew_now", renew_now)
+    _wire(monkeypatch, _Upstream(status=401))
+    f = _token_file(tmp_path, refresh_token="RT", client_secret="cs")
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    for sid in (a, b):
+        chat_lines.chats[sid] = f"chat-{sid[:4]}"
+        _provision_file(sid, f, refused=_SAID_TOKEN)
+    _post(a, _tool("search"))
+    refusals.run()
+    assert chat_lines.written == []
+    # The waiting line keeps the tool's name and its sentence, never the
+    # request: no header with the token, no body.
+    held = [line for e in refusals.module._entries.values() for line in e.lines.values()]
+    assert held == [(_MARKED_MCP, _SAID_TOKEN)]
+    assert "at-1" not in repr(refusals.module._entries)
+    _post(b, _tool("search"))
+    refusals.run()
+    assert sorted(c for c, _ in chat_lines.written) == sorted([chat_lines.chats[a], chat_lines.chats[b]])
+    assert {m["message"] for _, m in chat_lines.written} == {_SAID_TOKEN}
+    for kind, said in (({}, None), ({"refresh_token": "RT", "client_secret": "cs"}, oauth_refresh_worker.GAVE_UP)):
+        refusals.module.forget()
+        chat_lines.written.clear()
+        outcome["now"] = said
+        sid = str(uuid.uuid4())
+        chat_lines.chats[sid] = "chat-at-once"
+        _provision_file(sid, _token_file(tmp_path, access_token=f"at-{sid[:4]}", **kind), refused=_SAID_TOKEN)
+        _post(sid, _tool("search"))
+        refusals.run()
+        assert [c for c, _ in chat_lines.written] == ["chat-at-once"], kind
+        mcp_broker.purge_session(sid)
+    for sid in (a, b):
+        mcp_broker.purge_session(sid)
+
+
+def test_a_chat_that_names_its_session_late_still_gets_its_line_and_none_gets_none(monkeypatch, refusals,
+                                                                                    chat_lines):
+    """A pre-warmed session sends ``initialize`` before its chat row names
+    it: the line waits for the row. A session with no chat logs and writes
+    nothing, and may be told later if one appears."""
+    from storage import database as task_store
+    sid = str(uuid.uuid4())
+    looks = {"n": 0}
+
+    def late(s):
+        looks["n"] += 1
+        return {"id": "chat-late"} if looks["n"] >= 3 else None
+    monkeypatch.setattr(task_store, "get_chat_by_session", late)
+    _provision(sid, header="X-Api-Key", prefix="", value="k-1", manifest="ledger-mcp", refused=_SAID)
+    _wire(monkeypatch, _Upstream(status=401))
+    _post(sid, _INIT)
+    refusals.run()
+    assert [c for c, _ in chat_lines.written] == ["chat-late"]
+    lonely = str(uuid.uuid4())
+    monkeypatch.setattr(task_store, "get_chat_by_session", lambda s: None)
+    _provision(lonely, header="X-Api-Key", prefix="", value="k-1", manifest="ledger-mcp", refused=_SAID)
+    _post(lonely, _INIT)
+    refusals.run()
+    assert len(chat_lines.written) == 1
+    assert (lonely, "ledger-mcp") not in refusals.module._told
+    refusals.module.forget_session(sid)
+    assert (sid, "ledger-mcp") not in refusals.module._told
+    mcp_broker.purge_session(sid)
+    mcp_broker.purge_session(lonely)
+
+
+def test_a_served_initialize_is_the_listings_door_and_a_served_call_is_not(monkeypatch):
+    """A served call's body is not parsed again for the door: a byte check
+    comes first."""
+    from services.mcp import tool_listing
+    served: list[tuple[str, str]] = []
+    monkeypatch.setattr(tool_listing, "session_served", lambda sid, mcp: served.append((sid, mcp)))
+    parsed: list[bytes] = []
+    methods = mcp_gateway.request_methods
+    monkeypatch.setattr(mcp_gateway, "request_methods", lambda body: parsed.append(body) or methods(body))
+    sid = str(uuid.uuid4())
+    _provision(sid)
+    _wire(monkeypatch, _Upstream())
+    _post(sid, _INIT)
+    assert len(parsed) == 1
+    _post(sid, _RPC)
+    assert served == [(sid, "vendor")] and len(parsed) == 1
+    mcp_broker.purge_session(sid)

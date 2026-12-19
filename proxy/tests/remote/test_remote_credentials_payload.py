@@ -121,7 +121,7 @@ class TestBindSubscription:
         config = _config(subscription_id="sub-1",
                          security_context=SimpleNamespace(mount_username="alice"))
         RemoteExecutionLayer._bind_subscription(
-            "sess-1", config, "claude-code-cli", True,
+            "sess-1", config, "claude-code-cli", True, renews=True,
         )
         assert pool.get_session_subscription("sess-1") == "sub-1"
         target = token_fanout.session_target("sess-1")
@@ -134,7 +134,7 @@ class TestBindSubscription:
         from services.engines import subscription_pool as pool, token_fanout
         config = _config(subscription_id="sub-2")     # agent-scope mount → workspace
         RemoteExecutionLayer._bind_subscription(
-            "sess-2", config, "codex-cli", True,
+            "sess-2", config, "codex-cli", True, renews=True,
         )
         assert pool.get_session_subscription("sess-2") == "sub-2"
         target = token_fanout.session_target("sess-2")
@@ -144,7 +144,7 @@ class TestBindSubscription:
         from services.engines import subscription_pool as pool, token_fanout
         config = _config(subscription_id="sub-3")
         RemoteExecutionLayer._bind_subscription(       # no credential file delivered
-            "sess-3", config, "claude-code-cli", False,
+            "sess-3", config, "claude-code-cli", False, renews=False,
         )
         assert pool.get_session_subscription("sess-3") == "sub-3"
         assert token_fanout.session_target("sess-3") is None
@@ -153,7 +153,7 @@ class TestBindSubscription:
         from services.engines import subscription_pool as pool
         config = _config(subscription_id="")
         RemoteExecutionLayer._bind_subscription(
-            "sess-4", config, "claude-code-cli", True,
+            "sess-4", config, "claude-code-cli", True, renews=True,
         )
         assert pool.get_session_subscription("sess-4") is None
 
@@ -180,6 +180,7 @@ class TestSessionHome:
         with_home = await _payload(layer, _config(session_home=home), "claude-code-cli")
         assert with_home["session_home"]["links"][0] == "projects"
         assert with_home["session_home"]["seed"] == {".claude.json": ["oauthAccount"]}
+        assert with_home["session_home"]["kept_out"] == {".claude.json": ["env"]}
         without = await _payload(layer, _config(), "claude-code-cli")
         assert "session_home" not in without
 
@@ -191,7 +192,7 @@ class TestSessionHome:
         config = _config(subscription_id="sub-1", sandbox_host_claude_dir=store,
                          session_home=f"{store}/own/{self.SID}",
                          security_context=SimpleNamespace(mount_username="alice"))
-        RemoteExecutionLayer._bind_subscription(self.SID, config, "claude-code-cli", True)
+        RemoteExecutionLayer._bind_subscription(self.SID, config, "claude-code-cli", True, renews=True)
         assert pool._session_scope_keys[self.SID] == f"machine-1:{store}/own/{self.SID}"
         assert pool.bound_folder(self.SID) == f"{store}/own/{self.SID}"
         target = token_fanout.session_target(self.SID)
@@ -202,7 +203,7 @@ class TestSessionHome:
         store = "/agents/test-agent/workspace/.claude"
         config = _config(subscription_id="sub-1", sandbox_host_claude_dir=store,
                          session_home=f"{store}/own/{self.SID}")
-        RemoteExecutionLayer._bind_subscription(self.SID, config, "claude-code-cli", True,
+        RemoteExecutionLayer._bind_subscription(self.SID, config, "claude-code-cli", True, renews=True,
                                                 local_file=True)
         assert token_fanout.session_target(self.SID).host_dir == f"{store}/own/{self.SID}"
 
@@ -213,7 +214,7 @@ class TestSessionHome:
         store = "/agents/test-agent/users/alice/.claude"
         config = _config(subscription_id="sub-1", sandbox_host_claude_dir=store,
                          security_context=SimpleNamespace(mount_username="alice"))
-        RemoteExecutionLayer._bind_subscription("sess-1", config, "claude-code-cli", True)
+        RemoteExecutionLayer._bind_subscription("sess-1", config, "claude-code-cli", True, renews=True)
         assert pool._session_scope_keys["sess-1"] == f"machine-1:{store}"
         assert token_fanout.session_target("sess-1").dir_relative == "users/alice/.claude"
 

@@ -38,7 +38,9 @@ from storage.billing import subscription_store
 logger = logging.getLogger(__name__)
 
 CAP_FIELDS = ("week_pct", "day_pct", "week_usd", "day_usd")
-ON_REACHED = ("stop", "continue")
+STOP = "stop"
+CONTINUE = "continue"      # go on with a key, off the pool's accounts
+ON_REACHED = (STOP, CONTINUE)
 WARN_RATIO = 0.8
 
 _CACHE_TTL_S = 30.0
@@ -74,7 +76,7 @@ class CapStatus:
     configured: bool = False         # a cap row with at least one field set
     caps: dict = field(default_factory=lambda: {f: None for f in CAP_FIELDS})
     readings: dict = field(default_factory=lambda: {f: None for f in CAP_FIELDS})
-    on_reached: str = "stop"
+    on_reached: str = STOP
     accounts: int = 0                # OAuth accounts in the pool
     hits: list[str] = field(default_factory=list)
     warning: bool = False
@@ -210,7 +212,7 @@ def _evaluate(scope: str, target: str, layer: str, now: datetime) -> CapStatus:
         status.configured = True
         status.caps = {f: cap.get(f) for f in CAP_FIELDS}
         on_reached = cap.get("on_reached")
-        status.on_reached = on_reached if on_reached in ON_REACHED else "stop"
+        status.on_reached = on_reached if on_reached in ON_REACHED else STOP
     if layer not in _oauth_layers():
         return status
     accounts = _pool_accounts(scope, target, layer)

@@ -9,6 +9,7 @@
  */
 
 import { useState } from 'react'
+import { FRAMED_TILE, framedMark } from './catalog/markTile'
 
 interface Props {
   name: string
@@ -30,20 +31,13 @@ export default function McpIcon({ name, label, category, author, hasIcon, size =
   const [failedName, setFailedName] = useState<string | null>(null)
   const failed = failedName === name
 
-  const community = category === 'community'
-  // Third-party marks sit on a transparent canvas: a white tile keeps a black
-  // mark visible on the dark theme. Our own mark and the bundled family bring
-  // their own blue tile.
-  const framed = community && author !== 'OtoDock'
+  const framed = framedMark(category, author)
   const box = size === 'sm' ? 'w-7 h-7 text-xs' : 'w-8 h-8 text-sm'
 
   if (!failed && hasIcon) {
     return (
       <span
-        className={`${box} rounded-control shrink-0 overflow-hidden flex items-center justify-center ${
-          // eslint-disable-next-line otodock/no-raw-palette -- a vendor's mark keeps its white tile in both themes
-          framed ? 'bg-white ring-1 ring-border p-0.5' : ''
-        } ${className}`}
+        className={`${box} rounded-control shrink-0 overflow-hidden flex items-center justify-center ${framed ? FRAMED_TILE : ''} ${className}`}
       >
         {/* Eager on purpose: a lazy image below the fold never fires its error,
             so a row without an icon would sit on a blank tile until scrolled. */}

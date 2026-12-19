@@ -12,13 +12,13 @@ import asyncio
 import base64
 import hashlib
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from core import placement
-from core.remote import remote_workspace_apply
 from core.session import interactive_registry
 
 
@@ -46,11 +46,13 @@ def _no_save_fan_out_left():
     from services.remote import workspace_fanout as wf
     remote_file_flow._global_path_locks.clear()
     remote_file_flow._fanout_locks.clear()
+    remote_file_flow._pair_locks.clear()
     yield
     assert not wf._save_fan_out_tasks, "a test left a save's fan-out running"
     wf._queued_save_fan_outs.clear()
     remote_file_flow._global_path_locks.clear()
     remote_file_flow._fanout_locks.clear()
+    remote_file_flow._pair_locks.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +76,16 @@ def _cm() -> AsyncMock:
     cm.get_connection = MagicMock(return_value=object())
     cm.get_connected_machines = MagicMock(return_value=[])
     cm.stat_file = AsyncMock(return_value=None)
+    cm.satellite_os = MagicMock(return_value="linux")
     cm.push_file.return_value = True
+    cm.forget_command = MagicMock()
+
+    async def _command(machine_id, msg):
+        # A delete is acked at once, as a machine that removed its file.
+        answer = asyncio.get_running_loop().create_future()
+        answer.set_result({"type": "ack", "command_id": "c", "status": "ok"})
+        return "c", answer
+    cm.begin_command = AsyncMock(side_effect=_command)
     return cm
 
 
@@ -216,14 +227,11 @@ def _setup_interactive(monkeypatch, sessions):
 
 def test_fanout_includes_remote_interactive_sessions(temp_db, monkeypatch):
     # A machine running ONLY a TUI (PTY) session still receives live pushes —
-    # identity from the interactive registry, same isolation predicate. Local
-    # PTY sessions (target="local") run on the platform tree → excluded.
+    # identity from the interactive registry, same isolation predicate.
     _setup_layer(monkeypatch, {}, {})
     from types import SimpleNamespace as NS
     _setup_interactive(monkeypatch, {
         "i1": NS(agent_name="agent-1", alive=True, target="mI",
-                 username="alice", role="manager"),
-        "i2": NS(agent_name="agent-1", alive=True, target="local",
                  username="alice", role="manager"),
         "i3": NS(agent_name="agent-1", alive=False, target="mDead",
                  username="alice", role="manager"),
@@ -422,11 +430,12 @@ async def test_fan_out_delete_broadcasts(temp_db, monkeypatch):
     await workspace_fanout.fan_out_delete("agent-1", "workspace/x.md")
     assert await workspace_fanout.drain_fan_outs()
 
-    assert fake_cm.send_fire_and_forget.await_count == 1
-    msg = fake_cm.send_fire_and_forget.await_args.args[1]
+    assert fake_cm.begin_command.await_count == 1
+    msg = fake_cm.begin_command.await_args.args[1]
     assert msg == {
         "type": "file_push", "agent_slug": "agent-1",
-        "action": "delete", "path": "workspace/x.md",
+        "action": "delete", "path": "workspace/x.md", "path_kind": "agent_tree",
+        "expect": {"hashes": []},
     }
 
 
@@ -541,13 +550,17 @@ def _patch_apply_deps(monkeypatch, *, sec, loser_sub_for, notifs):
     monkeypatch.setattr(nm, "fire_notification", _fire)
 
 
-def _write_msg(agent, rel, content, session_id="sess-x"):
-    return {
+def _write_msg(agent, rel, content, session_id="sess-x", *, mtime_ns=None):
+    """A machine's report of a write (``mtime_ns``: the time it names, with its size)."""
+    msg = {
         "agent_slug": agent, "path": rel, "action": "write",
         "session_id": session_id,
         "content_b64": base64.b64encode(content).decode(),
-        "hash": _h(content),
+        "hash": _h(content), "size": len(content), "mtime_ns": 1,
     }
+    if mtime_ns is not None:
+        msg.update(size=len(content), mtime_ns=mtime_ns)
+    return msg
 
 
 def _delete_msg(agent, rel, session_id="sess-x"):
@@ -579,8 +592,17 @@ async def test_apply_captures_conflict_on_cross_user_clobber(temp_db, tmp_path, 
         loser_sub_for=lambda u: "user-alice" if u == "alice" else None,
         notifs=notifs,
     )
+    from core.remote.sync import told
+    # Alice may still open the agent and recover the file: she is told by name.
+    monkeypatch.setattr(told, "_members", lambda slug: {"user-alice": "editor"})
+    monkeypatch.setattr(told, "TELL_SOON_S", 0.0)
 
-    await cm._apply_file_changed("mBob", _write_msg(agent, rel, winner_bytes, "sess-bob"))
+    # Bob's write is the newer by the clocks.
+    monkeypatch.setattr(cm, "get_clock_offset", lambda machine_id: 0.0)
+    await cm._apply_file_changed("mBob", _write_msg(agent, rel, winner_bytes, "sess-bob",
+                                                    mtime_ns=time.time_ns() + 60 * 1_000_000_000))
+    # The copy's notice leaves from the teller its end started.
+    await asyncio.gather(*[t for t in told._tellers.values() if not t.done()], return_exceptions=True)
 
     # Winner bytes on disk; base + author advanced to bob.
     assert fpath.read_bytes() == winner_bytes
@@ -598,50 +620,6 @@ async def test_apply_captures_conflict_on_cross_user_clobber(temp_db, tmp_path, 
     assert notifs[0]["source"] == "file_conflict"
     assert "shared.md" in notifs[0]["body"]
     assert "/backup" not in notifs[0]["body"] and "http" not in notifs[0]["body"]
-
-
-@pytest.mark.asyncio
-async def test_pre_overwrite_capture_never_reads_through_a_link(tmp_path, monkeypatch):
-    """The bytes a conflict capture copies into the recover bin are read
-    beneath the agents root, never by the checked name: a link swapped in
-    after the check is refused, not followed."""
-    from pathlib import Path
-
-    from core.remote.satellite_connection import SatelliteConnectionManager
-
-    agents = tmp_path / "agents"
-    agent_dir = agents / "agent-1"
-    (agent_dir / "workspace").mkdir(parents=True)
-    victim = tmp_path / "victim.txt"
-    victim.write_bytes(b"secret")
-    (agent_dir / "workspace" / "shared.md").symlink_to(victim)
-    real_resolve = Path.resolve
-
-    def resolve_as_checked(self, *a, **kw):
-        # The check window: the name looked like a plain in-tree file.
-        if self.name == "shared.md":
-            return agent_dir / "workspace" / "shared.md"
-        return real_resolve(self, *a, **kw)
-    monkeypatch.setattr(Path, "resolve", resolve_as_checked)
-    cm = SatelliteConnectionManager()
-    assert await cm._capture_pre_overwrite(agent_dir, "workspace/shared.md") == (None, None)
-    (agent_dir / "workspace" / "plain.md").write_bytes(b"mine")
-    data, digest = await cm._capture_pre_overwrite(agent_dir, "workspace/plain.md")
-    assert data == b"mine" and digest == "sha256:" + hashlib.sha256(b"mine").hexdigest()
-
-
-def test_the_merge_loser_read_never_reads_through_a_link(tmp_path):
-
-    agents = tmp_path / "agents"
-    agent_dir = agents / "agent-1"
-    (agent_dir / "workspace").mkdir(parents=True)
-    victim = tmp_path / "victim.txt"
-    victim.write_bytes(b"secret")
-    (agent_dir / "workspace" / "shared.md").symlink_to(victim)
-    (agent_dir / "workspace" / "plain.md").write_bytes(b"mine")
-    assert remote_workspace_apply._platform_bytes(agent_dir, "workspace/shared.md") is None
-    assert remote_workspace_apply._platform_bytes(agent_dir, "workspace/plain.md") == b"mine"
-    assert remote_workspace_apply._platform_bytes(agent_dir, "workspace/../../victim.txt") is None
 
 
 @pytest.mark.asyncio
@@ -896,7 +874,9 @@ async def test_a_file_that_came_back_and_goes_again_is_a_new_deletion(temp_db, m
     assert file_tombstones_store.get(_AGENT, rel) == first
     assert fan_out.await_count == 1
 
-    await cm._apply_file_changed("mCarol", _write_msg(_AGENT, rel, b"v2", "sess-carol"))
+    # Written after the delete by the clocks: a file of its own.
+    monkeypatch.setattr(cm, "get_clock_offset", lambda machine_id: 0.0)
+    await cm._apply_file_changed("mCarol", _write_msg(_AGENT, rel, b"v2", "sess-carol", mtime_ns=time.time_ns()))
     assert path.read_bytes() == b"v2"
     sync_state_store.record_one("mBob", _AGENT, rel, _h(b"v2"), 2.0)  # the push to Bob
     await cm._apply_file_changed("mBob", _delete_frame(rel))
@@ -909,19 +889,43 @@ async def test_a_file_that_came_back_and_goes_again_is_a_new_deletion(temp_db, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("based", [True, False], ids=["the reporter had a base", "no base"])
+@pytest.mark.parametrize("origin", ["retention", "dashboard", "a hold"])
+async def test_a_delete_of_a_file_that_is_gone_leaves_its_record_as_it_is(temp_db, monkeypatch, origin, based):
+    """Its time, its origin and its age: a file made under the name on a third
+    machine meanwhile is not older than the record for it, and a hold never turns
+    into a delete. The reporter holds nothing of the path, and nothing is sent on:
+    the others were told when the record was made."""
+    from core.remote.satellite_connection import SatelliteConnectionManager
+    from core.remote.sync import landing
+    from storage.files import file_tombstones_store, sync_state_store
+
+    rel = "workspace/doc.md"
+    fan_out, _ = _repeat_rig(monkeypatch)
+    _agent_path("workspace").mkdir(parents=True)
+    file_tombstones_store.record(
+        _AGENT, rel, 1000.0, origin=file_tombstones_store.HOLD_ORIGIN if origin == "a hold" else origin)
+    before = file_tombstones_store.get(_AGENT, rel)
+    if based:
+        sync_state_store.record_one("mBob", _AGENT, rel, _h(b"twelve bytes"), 1.0)
+
+    await SatelliteConnectionManager()._apply_file_changed("mBob", _delete_frame(rel))
+
+    assert file_tombstones_store.get(_AGENT, rel) == before
+    fan_out.assert_not_awaited()
+    assert sync_state_store.get_one("mBob", _AGENT, rel) is None
+    assert landing.removed_there("mBob", _AGENT, rel) == 1000.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
-    "held, no base", "held, a base", "held above the capture size", "a link at the name",
-    "the reporter's base", "a hold", "no record", "an expired record",
+    "held, a base", "held above the capture size", "no record", "an expired record",
 ])
 async def test_a_delete_that_is_not_a_repeat_is_recorded_and_sent_on(temp_db, monkeypatch, case):
-    """A delete runs as it always has unless all three hold: nothing at the
-    path, a live record that is not a hold, and no base of the reporting
-    machine. A file held (a link at the name, a file too large to capture),
-    a machine that still has a base for the path (it held a copy the
-    platform knew), a hold, no record and an expired one are each a
-    deletion of their own: recorded with a new time, sent on, the name
-    gone."""
-    from core.remote import satellite_file_transfer as sft
+    """A delete of the copy the machine held runs unless nothing is at the path and
+    a live record stands. A file held (one too large to capture), no record and an
+    expired one are each a deletion of their own: recorded with a new time, sent
+    on, the name gone."""
     from core.remote.satellite_connection import SatelliteConnectionManager
     from storage.files import file_tombstones_store, sync_state_store
 
@@ -931,15 +935,10 @@ async def test_a_delete_that_is_not_a_repeat_is_recorded_and_sent_on(temp_db, mo
     origin, ttl_days = "retention", 30
     if case.startswith("held"):
         _platform_file(rel, b"twelve bytes")
-    if case == "held, a base" or case == "the reporter's base":
+    if case.startswith("held"):
         sync_state_store.record_one("mBob", _AGENT, rel, _h(b"twelve bytes"), 1.0)
     if case == "held above the capture size":
-        monkeypatch.setattr(sft, "CONFLICT_BACKUP_MAX_BYTES", 4)
-    if case == "a link at the name":
-        _platform_file("workspace/other.md")
-        _agent_path(rel).symlink_to("other.md")
-    if case == "a hold":
-        origin = file_tombstones_store.HOLD_ORIGIN
+        monkeypatch.setattr("config.RECOVER_BIN_MAX_BYTES", 4)
     if case == "an expired record":
         ttl_days = -1
     if case != "no record":
@@ -1007,11 +1006,12 @@ async def test_one_delete_reported_twice_is_recorded_and_sent_once(temp_db, monk
     the path lock orders them, the second finds the deletion recorded. The
     frame is the one 0.5.168 and today's satellite both send."""
     from core.remote.satellite_connection import SatelliteConnectionManager
-    from storage.files import file_tombstones_store
+    from storage.files import file_tombstones_store, sync_state_store
 
     rel = "workspace/doc.md"
     fan_out, refreshed = _repeat_rig(monkeypatch)
-    _platform_file(rel)
+    _platform_file(rel, b"v1")
+    sync_state_store.record_one("mBob", _AGENT, rel, _h(b"v1"), 1.0)
     cm = SatelliteConnectionManager()
 
     if second == "in one batch":
@@ -1044,15 +1044,21 @@ async def test_a_repeat_while_the_first_delete_is_on_its_way_sends_it_once(temp_
     monkeypatch.setattr(wf, "fanout_targets",
                         lambda a, r, *, exclude_machine_id=None, shared_only=None:
                         [m for m in ("mBob", "mCarol") if m != exclude_machine_id])
-    sent, gate = [], asyncio.Event()
+    sent, gate, answering = [], asyncio.Event(), []
 
-    async def _send(machine_id, msg):
+    async def _send(machine_id, msg, **_kw):
         sent.append((machine_id, msg["action"], msg["path"]))
-        await gate.wait()
+        answer = asyncio.get_running_loop().create_future()
+
+        async def _answer_once_let_go():
+            await gate.wait()
+            answer.set_result({"type": "ack", "command_id": "c", "status": "ok"})
+        answering.append(asyncio.ensure_future(_answer_once_let_go()))
+        return "c", answer
 
     fake = _cm()
     fake.shares_folders = MagicMock(return_value=False)
-    fake.send_fire_and_forget = AsyncMock(side_effect=_send)
+    fake.begin_command = AsyncMock(side_effect=_send)
     monkeypatch.setattr(sc, "get_connection_manager", lambda: fake)
     _platform_file(rel)
     cm = SatelliteConnectionManager()
@@ -1121,23 +1127,25 @@ async def test_only_the_reporting_machines_own_base_counts(temp_db, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_link_to_nothing_at_the_name_is_a_delete_of_its_own(temp_db, monkeypatch):
-    """A link whose target is gone is still a name on the platform: the
-    delete removes it, records anew and is sent on."""
+@pytest.mark.parametrize("target", ["other.md", "nowhere.md"])
+async def test_a_link_at_the_name_stands(temp_db, monkeypatch, target):
+    """It is not the file the machine removed, whatever it points at: nothing is
+    removed, recorded or sent on."""
     from core.remote.satellite_connection import SatelliteConnectionManager
     from storage.files import file_tombstones_store
 
     rel = "workspace/doc.md"
     fan_out, _ = _repeat_rig(monkeypatch)
     _agent_path("workspace").mkdir(parents=True)
-    _agent_path(rel).symlink_to("nowhere.md")
+    _platform_file("workspace/other.md")
+    _agent_path(rel).symlink_to(target)
     file_tombstones_store.record(_AGENT, rel, 1000.0, origin="live-delete")
 
     await SatelliteConnectionManager()._apply_file_changed("mBob", _delete_frame(rel))
 
-    assert not _agent_path(rel).is_symlink()
-    assert file_tombstones_store.get(_AGENT, rel)["deleted_at_mtime"] > 1000.0
-    fan_out.assert_awaited_once()
+    assert _agent_path(rel).is_symlink()
+    assert file_tombstones_store.get(_AGENT, rel)["deleted_at_mtime"] == 1000.0
+    fan_out.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1147,6 +1155,7 @@ async def test_a_repeat_of_a_knowledge_delete_projects_nothing(temp_db, monkeypa
     import core.session.session_state as ss
     from core.remote.satellite_connection import SatelliteConnectionManager
     from services.knowledge import library_projector
+    from storage.files import sync_state_store
 
     rel = "knowledge/notes.md"
     fan_out, _ = _repeat_rig(monkeypatch)
@@ -1156,7 +1165,8 @@ async def test_a_repeat_of_a_knowledge_delete_projects_nothing(temp_db, monkeypa
                         {"sess-bob": manager, "sess-bob-2": manager}.get)
     projected = AsyncMock()
     monkeypatch.setattr(library_projector, "propagate_source_write", projected)
-    _platform_file(rel)
+    _platform_file(rel, b"v1")
+    sync_state_store.record_one("mBob", _AGENT, rel, _h(b"v1"), 1.0)
     cm = SatelliteConnectionManager()
 
     await cm._apply_file_changed("mBob", _delete_frame(rel))
@@ -1180,7 +1190,7 @@ async def _large_write_frame(machine_id, session_id, rel, new_hash, monkeypatch)
     monkeypatch.setattr(SatelliteConnectionManager, "pull_file_to_path", pull)
     await SatelliteConnectionManager()._apply_file_changed(machine_id, {
         "type": "file_changed", "session_id": session_id, "agent_slug": _AGENT,
-        "path": rel, "action": "write", "size": _LARGE, "hash": new_hash})
+        "path": rel, "action": "write", "size": _LARGE, "mtime_ns": 1, "hash": new_hash})
     return pull
 
 
@@ -1250,8 +1260,9 @@ async def test_a_write_whose_pull_failed_captures_nothing_and_tells_nobody(temp_
 
 @pytest.mark.asyncio
 async def test_a_write_frame_with_no_body_and_no_size_lands_nothing(temp_db, monkeypatch, caplog):
-    """A write frame that carries neither the bytes nor a size names nothing
-    the platform can fetch: no base, no author, nothing sent on, one warning."""
+    """A write frame that carries neither the bytes nor a size past 0 names
+    nothing the platform can fetch: no base, no author, nothing sent on, one
+    warning."""
     from core.remote.satellite_connection import SatelliteConnectionManager
     from services.remote import workspace_fanout as wf
     from storage.files import file_author_store, sync_state_store
@@ -1266,7 +1277,7 @@ async def test_a_write_frame_with_no_body_and_no_size_lands_nothing(temp_db, mon
     with caplog.at_level(logging.WARNING):
         await SatelliteConnectionManager()._apply_file_changed("mBob", {
             "type": "file_changed", "session_id": "sess-bob", "agent_slug": _AGENT,
-            "path": rel, "action": "write", "hash": "sha256:" + "d" * 64})
+            "path": rel, "action": "write", "hash": "sha256:" + "d" * 64, "size": 0, "mtime_ns": 1})
 
     assert not _agent_path(rel).exists()
     assert sync_state_store.get_one("mBob", _AGENT, rel) is None
@@ -1871,11 +1882,17 @@ async def test_a_fan_out_target_changing_the_file_is_marked_ahead_with_its_own_s
     fake_cm.push_file.side_effect = push
     fake_cm.stat_file = AsyncMock(return_value={"exists": True, "size": 1, "mtime_ns": 6})
     from core.remote import satellite_connection as sc
+    from core.remote.sync import push as push_owner
     monkeypatch.setattr(sc, "get_connection_manager", lambda: fake_cm)
+    lanes: list = []
+    monkeypatch.setattr(push_owner, "to_lane", lambda *key, person="", **_kw: lanes.append(key))
     try:
         with caplog.at_level("INFO", logger="otodock"):
             await _fan("agent-1", "workspace/x.md", b"data")
-        assert seen == {"m1": {"size": 1, "mtime_ns": 5}, "m2": "live", "m3": "live"}
+        assert seen == {"m1": {"hashes": [], "size": 1, "mtime_ns": 5}, "m2": {"hashes": []},
+                        "m3": {"hashes": []}}
+        # m1 refused: the path is left there, and its lane settles it.
+        assert lanes == [("m1", "agent-1", "workspace/x.md")]
         assert ("m1", "agent-1", "workspace/x.md") not in remote_file_flow._pull_stat_records
         st = target.stat()
         marks = remote_file_flow._platform_ahead

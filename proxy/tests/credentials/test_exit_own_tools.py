@@ -430,7 +430,7 @@ async def test_image_gens_google_key_is_filled_in_its_header_on_the_way_out(mach
         assert await mod._generate_nano_banana("a cat", "1:1", "standard", 1) == [PICTURE]
         source = tmp_path / "in.png"
         source.write_bytes(PICTURE)
-        assert await mod._edit_nano_banana(str(source), "brighter") == PICTURE
+        assert await mod._edit_nano_banana([(str(source), "image/png")], "brighter") == [PICTURE]
     finally:
         exit_mod.forget(sid)
         await google.stop()
@@ -465,10 +465,10 @@ async def test_an_edit_whose_picture_passes_the_cap_goes_through_as_the_shipped_
             mod = _image_gen(monkeypatch, tmp_path, google=cred.placeholder)
             monkeypatch.setitem(mod._VENDOR_BASE, "google-ai", google.base)
             if cred is asks:
-                assert await mod._edit_nano_banana(str(source), "brighter") == PICTURE
+                assert await mod._edit_nano_banana([(str(source), "image/png")], "brighter") == [PICTURE]
             else:
                 with pytest.raises(httpx.HTTPStatusError) as refused:
-                    await mod._edit_nano_banana(str(source), "brighter")
+                    await mod._edit_nano_banana([(str(source), "image/png")], "brighter")
                 assert refused.value.response.status_code == 413
     finally:
         for sid in sids:
@@ -571,8 +571,8 @@ def _video_file(request: dict):
 def _video_gen(monkeypatch, google_key: str, base: str):
     monkeypatch.setenv("GOOGLE_AI_API_KEY", google_key)
     mod = load_mcp_server(VIDEO_GEN)
-    monkeypatch.setattr(mod, "GOOGLE_BASE", base)
-    monkeypatch.setattr(mod, "GOOGLE_KEY_HOSTS", (urlsplit(base).hostname,), raising=False)
+    monkeypatch.setattr(mod._vg_omni, "GOOGLE_BASE", base)
+    monkeypatch.setattr(mod._vg_omni, "GOOGLE_KEY_HOSTS", (urlsplit(base).hostname,))
     return mod
 
 
@@ -590,7 +590,8 @@ async def test_video_gens_download_carries_the_key_to_its_declared_host_alone(ma
         _through_the_exit(monkeypatch, machine.port, authority, secret, SESSION_LIST)
         mod = _video_gen(monkeypatch, placeholder, google.base)
         target = tmp_path / "out.mp4"
-        await mod._omni_generate("a wave", "16:9", 4, "720p", str(target))
+        await mod._vg_omni.generate(mod.GOOGLE_AI_API_KEY, "a wave", "16:9", 4, "720p", str(target),
+                                    mod._vg_net.Deadline(600), keep=0.0)
     finally:
         exit_mod.forget(sid)
         await files.stop()
@@ -617,7 +618,8 @@ async def test_a_tool_that_holds_its_value_never_sends_it_along_a_redirect(ca, a
         _direct(monkeypatch, authority)
         mod = _video_gen(monkeypatch, SECRET, google.base)
         target = tmp_path / "out.mp4"
-        await mod._omni_generate("a wave", "16:9", 4, "720p", str(target))
+        await mod._vg_omni.generate(mod.GOOGLE_AI_API_KEY, "a wave", "16:9", 4, "720p", str(target),
+                                    mod._vg_net.Deadline(600), keep=0.0)
     finally:
         await files.stop()
         await google.stop()
@@ -642,7 +644,8 @@ async def _download(monkeypatch, authority, tmp_path, google: _StandIn, files: _
     _direct(monkeypatch, authority)
     mod = _video_gen(monkeypatch, SECRET, google.base)
     target = tmp_path / "out.mp4"
-    await mod._download_to(f"{google.base}{start}", str(target), key_for=mod._google_key_for)
+    await mod._vg_net.download_to(f"{google.base}{start}", str(target), deadline=mod._vg_net.Deadline(60),
+                                  key_for=mod._vg_omni.key_for(mod.GOOGLE_AI_API_KEY))
     return target
 
 
@@ -716,14 +719,15 @@ async def test_a_redirect_that_names_no_address_is_refused_with_a_sentence(ca, a
 
 @pytest.mark.asyncio
 async def test_a_download_with_no_key_takes_no_redirect(ca, authority, stand_in_names, monkeypatch, tmp_path):
-    """The Runway and fal downloads: one request, as before."""
+    """The fal downloads: one request, as before."""
     google = _StandIn("gen.vendor.test", _hops({"/a": "/b", "/b": VIDEO}))
     await _serving(ca, google)
     try:
         _direct(monkeypatch, authority)
         mod = _video_gen(monkeypatch, SECRET, google.base)
         with pytest.raises(httpx.HTTPStatusError):
-            await mod._download_to(f"{google.base}/a", str(tmp_path / "out.mp4"))
+            await mod._vg_net.download_to(f"{google.base}/a", str(tmp_path / "out.mp4"),
+                                          deadline=mod._vg_net.Deadline(60))
     finally:
         await google.stop()
     assert [r["target"] for r in google.seen] == ["/a"] and "x-goog-api-key" not in google.seen[0]["headers"]
@@ -733,13 +737,26 @@ def test_the_key_goes_over_https_toward_a_declared_host_alone(monkeypatch):
     monkeypatch.setenv("GOOGLE_AI_API_KEY", SECRET)
     mod = load_mcp_server(VIDEO_GEN)
     declared = "https://generativelanguage.googleapis.com/v1beta/files/a:download?alt=media"
-    assert mod._google_key_for(declared) == {"x-goog-api-key": SECRET}
+    assert mod._vg_omni.key_for(mod.GOOGLE_AI_API_KEY)(declared) == {"x-goog-api-key": SECRET}
     for url in ("http://generativelanguage.googleapis.com/v1beta/files/a", "https://storage.googleapis.com/a",
                 "https://generativelanguage.googleapis.com.example.net/a", "https://example.net/generativelanguage.googleapis.com"):
-        assert mod._google_key_for(url) == {}, url
+        assert mod._vg_omni.key_for(mod.GOOGLE_AI_API_KEY)(url) == {}, url
+
+
+def test_video_gens_fal_hosts_are_its_entries_hosts():
+    """Every address the fal key is sent to is built on one of the two hosts
+    its exit entry names, and a job's questions on the queue's alone."""
+    mod = load_mcp_server(VIDEO_GEN)
+    fal = mod._vg_fal
+    assert list(fal.FAL_KEY_HOSTS) == _entry(VIDEO_GEN, "FAL_API_KEY")["hosts"]
+    addresses = [fal.FAL_REST_BASE, fal.SEEDANCE_TEXT_URL, fal.SEEDANCE_IMAGE_URL, fal.SEEDANCE_REFERENCE_URL,
+                 fal.SEEDANCE_FINISH_URL, fal.requests_base("r1")]
+    assert {urlsplit(a).netloc for a in addresses} == set(fal.FAL_KEY_HOSTS)
+    assert all(urlsplit(a).scheme == "https" for a in addresses)
+    assert fal.QUEUE_HOST in fal.FAL_KEY_HOSTS
 
 
 def test_video_gens_key_hosts_are_its_entries_hosts():
     mod = load_mcp_server(VIDEO_GEN)
-    assert list(mod.GOOGLE_KEY_HOSTS) == _entry(VIDEO_GEN, "GOOGLE_AI_API_KEY")["hosts"]
-    assert [urlsplit(mod.GOOGLE_BASE).hostname] == _entry(VIDEO_GEN, "GOOGLE_AI_API_KEY")["hosts"]
+    assert list(mod._vg_omni.GOOGLE_KEY_HOSTS) == _entry(VIDEO_GEN, "GOOGLE_AI_API_KEY")["hosts"]
+    assert [urlsplit(mod._vg_omni.GOOGLE_BASE).hostname] == _entry(VIDEO_GEN, "GOOGLE_AI_API_KEY")["hosts"]

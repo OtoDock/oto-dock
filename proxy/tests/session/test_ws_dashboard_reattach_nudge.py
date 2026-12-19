@@ -90,6 +90,7 @@ class TestMidTurnReattach:
                     "chat_id": chat_id, "mode": "autoReview",
                     "model": TEST_MODEL,
                     "execution_path": "claude-code-cli",
+                    "interactive": False,
                 })
                 await ws.expect({"type": "queue_snapshot",
                                  "chat_id": chat_id, "messages": []})
@@ -365,6 +366,7 @@ class TestMidTurnReattachKeepsSteeredMessage:
                     "chat_id": chat_id, "mode": "autoReview",
                     "model": TEST_MODEL,
                     "execution_path": "claude-code-cli",
+                    "interactive": False,
                 })
                 await ws.expect({"type": "queue_snapshot",
                                  "chat_id": chat_id, "messages": []})

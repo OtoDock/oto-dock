@@ -19,6 +19,7 @@ from auth.providers import UserContext, get_current_user
 from storage import database as task_store
 from storage.chat import db_chats
 from storage.pg import get_conn
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -111,8 +112,8 @@ def test_task_mode_lists_the_newest_runs_first(temp_db):
         task_store.create_chat(cid, f"task::{AGENT}", AGENT)
         task_store.create_run(run_id, f"t-{uuid.uuid4().hex[:8]}", AGENT, "schedule", None,
                               "nightly backups", scope="agent", created_by=None)
-        task_store.update_run(run_id, status="completed", chat_id=cid,
-                              started_at=f"2026-07-{day:02d}T00:00:00+00:00")
+        set_status(run_id, status="completed", chat_id=cid,
+                   started_at=f"2026-07-{day:02d}T00:00:00+00:00")
         task_store.add_chat_message(cid, "user", "nightly backups")
         with get_conn() as conn:
             conn.execute("UPDATE chats SET updated_at=%s WHERE id=%s",
@@ -141,3 +142,47 @@ def test_a_chat_past_the_indexed_size_keeps_its_newest_words(temp_db, monkeypatc
     big = _chat("headword " + "y" * 100 + " tailword")
     assert _search("tailword") == [big]
     assert _search("headword") == []
+
+
+def test_a_search_ignores_greek_accents_and_capitals(temp_db):
+    cid = _chat("Καλημέρα σε όλους, η αναφορά είναι έτοιμη")
+    for q in ("καλημερα", "ΚΑΛΗΜΕΡΑ", "Καλημέρα", "καλημ", "αναφορα ετοιμη", "ΑΝΑΦΟΡΆ"):
+        assert _search(q) == [cid], q
+    assert _search("καλησπερα") == []
+
+
+def test_a_search_ignores_french_accents(temp_db):
+    cid = _chat("Un café crème pour l'élève à l'école")
+    for q in ("cafe", "CAFÉ", "Café crème", "eleve ecole", "creme"):
+        assert _search(q) == [cid], q
+    # A query with an accent finds the text written without one.
+    plain = _chat("the cafe on the corner")
+    assert set(_search("café")) == {cid, plain}
+    # An accented word with a capital or an English ending is stemmed as the
+    # index stems it.
+    named = _chat("Hélène serves two cafés")
+    for q in ("Hélène", "helene", "cafés helene"):
+        assert named in _search(q), q
+
+
+def test_a_final_sigma_meets_any_sigma(temp_db):
+    lower = _chat("ένας σοφός άνθρωπος")
+    upper = _chat("ΕΝΑΣ ΣΟΦΟΣ ΑΝΘΡΩΠΟΣ")
+    for q in ("σοφος", "σοφός", "ΣΟΦΟΣ", "σοφοσ", "ανθρωπος σοφος"):
+        assert set(_search(q)) == {lower, upper}, q
+
+
+def test_a_title_only_match_ignores_accents(temp_db):
+    cid = str(uuid.uuid4())
+    task_store.create_chat(cid, OWNER, AGENT, title="Προϋπολογισμός Café 2027")
+    task_store.add_chat_message(cid, "user", "numbers for next year")
+    assert _search("προυπολογισμος") == [cid]
+    assert _search("cafe") == [cid]
+
+
+def test_a_hyphenated_word_and_a_word_with_digits_ignore_accents(temp_db):
+    hyphen = _chat("Un Café-crème au comptoir")
+    digits = _chat("Ο προϋπολογισμός Ελλάδα2026 είναι έτοιμος")
+    assert _search("creme") == [hyphen]
+    assert _search("cafe-creme") == [hyphen]
+    assert _search("ελλαδα2026") == [digits]

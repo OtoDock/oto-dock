@@ -36,6 +36,45 @@ async def test_a_quick_decision_is_plain_json():
 
 
 @pytest.mark.asyncio
+async def test_a_quick_refusal_for_want_of_a_reader_is_a_503_with_its_reason():
+    """The hook script holds a 503 and asks again, so the call runs when a
+    reader is back and no round of the model is spent."""
+    from auth import check_call
+
+    async def decide():
+        return permission.CheckUnavailable("Bash denied: " + check_call.UNAVAILABLE_SENTENCE)
+
+    resp = await permission._answer_with_keepalive(decide(), {"decision": "deny"})
+    assert resp.status_code == 503
+    assert json.loads(resp.body) == {"error": "check-unavailable",
+                                     "reason": "Bash denied: " + check_call.UNAVAILABLE_SENTENCE}
+    assert check_call.UNAVAILABLE_ERROR == "check-unavailable"
+
+
+@pytest.mark.asyncio
+async def test_the_same_refusal_once_the_stream_began_is_a_plain_deny(monkeypatch):
+    """A byte of the answer has gone out with its status: no 503 can follow."""
+    monkeypatch.setattr(permission, "_QUICK_S", 0.01)
+    monkeypatch.setattr(permission, "_KEEPALIVE_S", 0.02)
+
+    async def decide():
+        await asyncio.sleep(0.08)
+        return permission.CheckUnavailable("no reader")
+
+    resp = await permission._answer_with_keepalive(decide(), {"decision": "deny"})
+    assert resp.status_code == 200 and resp.media_type == "application/json"
+    chunks = await _collect(resp)
+    assert json.loads(b"".join(chunks)) == {"decision": "deny", "reason": "no reader"}
+
+
+def test_a_refusal_for_want_of_a_reader_is_a_plain_deny_to_every_other_caller():
+    refusal = permission.CheckUnavailable("no reader")
+    assert refusal == {"decision": "deny", "reason": "no reader"}
+    assert json.loads(json.dumps(refusal)) == {"decision": "deny", "reason": "no reader"}
+    assert refusal.get("decision") == "deny" and refusal["reason"] == "no reader"
+
+
+@pytest.mark.asyncio
 async def test_a_decision_that_waits_streams_keepalives_then_the_json(monkeypatch):
     monkeypatch.setattr(permission, "_QUICK_S", 0.01)
     monkeypatch.setattr(permission, "_KEEPALIVE_S", 0.02)

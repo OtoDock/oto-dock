@@ -112,8 +112,8 @@ def rig(temp_db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "COLLABORA_URL", "https://app.example/collabora", raising=False)
     monkeypatch.setattr(config, "WOPI_BASE_URL", "http://otodock-proxy:8400", raising=False)
     monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://app.example", raising=False)
-    monkeypatch.setattr(wopi, "_person_holds_now", lambda sub, iat: True)
-    monkeypatch.setattr(wopi, "_standing_now", lambda sub, agent, path, chat: "edit")
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", lambda sub, iat: True)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", lambda sub, agent, path, chat: "edit")
     wopi._holders.answers.clear()
     wopi._documents.answers.clear()
     target = tmp_path / "test-agent" / "workspace" / "x.docx"

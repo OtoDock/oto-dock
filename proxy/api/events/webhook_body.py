@@ -21,8 +21,9 @@ What is read at once is bounded twice: by count (``_READS_PER_CLIENT`` per
 distinct client, ``_READS_TOTAL`` in all) and by bytes in flight
 (``MAX_WEBHOOK_INFLIGHT_BYTES`` in all, half of it for reads at the first
 cap, ``MAX_WEBHOOK_INFLIGHT_BYTES_PER_CLIENT`` per distinct client). A read
-reserves its declared length, or its cap when none is declared, and never
-less than ``_MIN_RESERVE``; the reservation is given back on every exit.
+reserves ``_MIN_RESERVE`` at its start and grows its reservation as its bytes
+arrive, so a length a sender declares holds nothing it has not sent; a read
+that cannot grow ends as busy. The reservation is given back on every exit.
 A sender gets 10 s between chunks and a whole-body deadline of 30 s, or
 longer for a large read (``_MIN_RATE``), at most ``_BODY_MAX_S``.
 """
@@ -126,6 +127,23 @@ class _InFlight:
             c.reads += 1
             c.bytes += amount
 
+    def grow(self, key: str, shared: bool, extra: int, small: bool) -> None:
+        """A read already counted holds ``extra`` bytes more, within the
+        same bounds on bytes."""
+        total = config.MAX_WEBHOOK_INFLIGHT_BYTES
+        per_client = config.MAX_WEBHOOK_INFLIGHT_BYTES_PER_CLIENT
+        c = self.clients.get(key)
+        if ((total > 0 and self.bytes + extra > total)
+                or (small and total > 0 and self.small_bytes + extra > total // 2)
+                or (not shared and c is not None and per_client > 0
+                    and c.bytes + extra > per_client)):
+            raise Busy
+        self.bytes += extra
+        if small:
+            self.small_bytes += extra
+        if not shared and c is not None:
+            c.bytes += extra
+
     def release(self, key: str, shared: bool, amount: int, small: bool) -> None:
         self.reads -= 1
         self.bytes -= amount
@@ -172,12 +190,13 @@ async def read(request: Request, *, cap: int, source: str) -> bytes:
     # the same shared flag.
     addr = client_address(request)
     key = f"ip:{addr.bucket_key}"
-    amount = max(_MIN_RESERVE, min(declared if declared is not None else cap, cap))
+    amount = _MIN_RESERVE
+    expected = min(declared if declared is not None else cap, cap)
     small = cap <= unknown_cap()
     _in_flight.reserve(key, addr.shared, amount, small)
     try:
         loop = asyncio.get_running_loop()
-        whole = min(_BODY_MAX_S, max(_BODY_S, amount / _MIN_RATE))
+        whole = min(_BODY_MAX_S, max(_BODY_S, expected / _MIN_RATE))
         deadline = loop.time() + whole
         chunks: list[bytes] = []
         total = 0
@@ -195,6 +214,10 @@ async def read(request: Request, *, cap: int, source: str) -> bytes:
             if total > cap:
                 logger.warning("webhook body refused from %s: over %d bytes", source, cap)
                 raise TooLarge
+            if total > amount:
+                held = min(cap, -(-total // _MIN_RESERVE) * _MIN_RESERVE)
+                _in_flight.grow(key, addr.shared, held - amount, small)
+                amount = held
             chunks.append(chunk)
     finally:
         _in_flight.release(key, addr.shared, amount, small)

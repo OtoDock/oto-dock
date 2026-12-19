@@ -56,7 +56,7 @@ class _Script:
 
 
 def _judge(seen):
-    def judge(asked, landed):
+    async def judge(asked, landed):
         seen.append((asked, landed))
     return judge
 
@@ -129,7 +129,7 @@ def test_a_read_through_a_link_is_judged_where_it_lands_and_opened_there_strictl
 def test_a_landing_the_judge_refuses_is_never_opened():
     program = _Script({"ok": False, "code": "lands", "landed": "/workspace/sub/b.md"})
 
-    def refuse(asked, landed):
+    async def refuse(asked, landed):
         raise FileToolError("the policy says no")
 
     with pytest.raises(FileToolError, match="the policy says no"):
@@ -356,7 +356,7 @@ def test_a_landing_goes_through_pass_one_before_it_is_opened(session, monkeypatc
     from auth import path_policy
     judged: list = []
 
-    def check(tool, tool_input, ctx):
+    def check(tool, tool_input, ctx, cwd=None):
         judged.append((tool, tool_input))
         return PathDecision(False, "the policy refuses that place"), None
 
@@ -992,12 +992,15 @@ def test_the_programs_temp_file_is_one_the_platform_knows(tmp_path):
     one of those, name for name."""
     from core.layers.direct import file_program
     from services.infra import safe_fs
-    for name in ("a.md", "n" * 250, "α" * 150 + "b", ".hidden", "a.partial"):
+    from tests.core.test_safe_fs import TEMP_ROWS
+    names = ["a.md", "n" * 250, "α" * 150 + "b", ".hidden", "a.partial"]
+    for name in names + [name for name, _ in TEMP_ROWS.values()]:
         temp = file_program._temp_name(name)
         assert safe_fs.is_partial_of(temp, name), name
+        assert os.fsencode(temp)[1:-21] == safe_fs._temp_head(name), name
         assert len(os.fsencode(temp)) <= 255
-    assert (file_program._TEMP_NAME_BYTES, file_program._TEMP_TAG_BYTES) == (
-        safe_fs._TEMP_NAME_BYTES, safe_fs._TEMP_TAG_BYTES)
+    assert (file_program._TEMP_NAME_BYTES, file_program._TEMP_LETTER_BYTES, file_program._TEMP_TAG_BYTES) == (
+        safe_fs._TEMP_NAME_BYTES, safe_fs._TEMP_LETTER_BYTES, safe_fs._TEMP_TAG_BYTES)
 
 
 def _write_cases(root):

@@ -4,9 +4,9 @@
   sign-in for its version (below ``MIN_SATELLITE_VERSION`` with automatic
   updates off or paused, or on a plaintext link no update reaches). The
   record is in memory: it clears at the machine's next accepted sign-in and
-  at its removal, and a restart of the platform loses it until the machine's
-  next attempt, a few seconds later. ``api/remote/machine_update`` reads it
-  as the update state ``refused``.
+  at its removal. At the platform's start ``api/remote/machine_update``
+  seeds it from the machines' rows (``load_refused``), so a restart keeps
+  it, and reads it as the update state ``refused``.
 * ``finishing_update``: a machine still in its update. One was sent and it
   has not signed in on it yet (``MachineLinks.update_running``), or it signed
   in and its credential exit still installs its packages (``exit_why``
@@ -34,22 +34,25 @@ from core.remote.tunnel_state import EXIT_INSTALLING
 
 logger = logging.getLogger("otodock.remote")
 
-#: A refused machine: (the version it signed in with, plaintext link).
-_refused: dict[str, tuple[str, bool]] = {}
+#: A refused machine: (the version it signed in with, plaintext link, a
+#: person's own machine).
+_refused: dict[str, tuple[str, bool, bool]] = {}
 
-#: What a person reads about a machine its version keeps out: the machine
-#: an admin updates, and one on a plaintext link, which the installer does.
+#: What a person reads about a machine its version keeps out: an admin's
+#: machine, which an admin updates; a person's own, which its owner updates;
+#: and one on a plaintext link, which the installer does.
 NEEDS_ADMIN = "{label} needs an update. Ask an admin to update it, then try again."
+NEEDS_OWNER = "{label} needs an update. Update it in Settings, under Remote Machines, then try again."
 NEEDS_INSTALLER = "{label} needs an update. Run the OtoDock installer on it again, then try again."
 #: What a person reads about a machine still in its update, past the wait.
 FINISHING = "{label} is finishing its update. Try again in a minute."
 
 
 class MachineAway(placement.PlacementRefused):
-    """A start refused because its machine is away for a reason this module
-    knows: its version keeps it out, or it is still in its update past the
-    wait. The message is ``away_sentence``'s. Every door handles it as the
-    refusal it is."""
+    """A start refused because its machine is away: its version keeps it out,
+    it is still in its update past the wait, or it is not connected. The
+    message is ``away_sentence``'s. Every door handles it as the refusal it
+    is."""
 
 
 def label_at_start(label: str) -> str:
@@ -64,10 +67,11 @@ def label_inside(label: str) -> str:
     return label or "this computer"
 
 
-def note_refused(machine_id: str, version: str, *, plaintext: bool) -> None:
-    """The machine was refused at its sign-in for its version."""
+def note_refused(machine_id: str, version: str, *, plaintext: bool, own: bool = False) -> None:
+    """The machine was refused at its sign-in for its version. ``own``: a
+    person's own machine (``placement.machine_is_personal``)."""
     if machine_id:
-        _refused[machine_id] = (version, plaintext)
+        _refused[machine_id] = (version, plaintext, own)
 
 
 def clear_refused(machine_id: str) -> None:
@@ -77,7 +81,8 @@ def clear_refused(machine_id: str) -> None:
 
 def refused_version(machine_id: str) -> tuple[str, bool] | None:
     """``(version, plaintext)`` of a machine refused for its version, else None."""
-    return _refused.get(machine_id)
+    held = _refused.get(machine_id)
+    return held[:2] if held is not None else None
 
 
 def finishing_update(machine_id: str) -> bool:
@@ -106,7 +111,8 @@ def away_sentence(machine_id: str, label: str, default: str) -> str:
     own) for any other."""
     held = _refused.get(machine_id or "")
     if held is not None:
-        return (NEEDS_INSTALLER if held[1] else NEEDS_ADMIN).format(label=label_at_start(label))
+        sentence = NEEDS_INSTALLER if held[1] else NEEDS_OWNER if held[2] else NEEDS_ADMIN
+        return sentence.format(label=label_at_start(label))
     if finishing_update(machine_id):
         return FINISHING.format(label=label_at_start(label))
     return default

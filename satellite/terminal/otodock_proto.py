@@ -29,6 +29,7 @@ T_ERROR = 0x82    # JSON {reason}
 T_OUTPUT = 0x83   # raw bytes ← PTY stdout
 T_EXIT = 0x84     # JSON {code, reason}
 T_LISTED = 0x85   # JSON {chats: [{chat_id, title, updated_at, origin, work_cwd}]}
+T_WAITING = 0x86  # JSON {reason} — the chat's reply still runs: the open waits for its end
 
 _HEADER = struct.Struct(">I")
 MAX_FRAME = 8 * 1024 * 1024  # 8 MiB hard guard against a desync/garbage stream

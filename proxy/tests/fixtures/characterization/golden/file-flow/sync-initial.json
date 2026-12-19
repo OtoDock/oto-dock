@@ -61,6 +61,8 @@
  },
  "marks": {
   "sat-one-0|flow-agent|workspace/clash-stale.txt": {
+   "failed": false,
+   "failed_at": 0.0,
    "in_flight_until": 0.0,
    "machine": {
     "exists": true,
@@ -68,11 +70,15 @@
     "size": 15
    },
    "mtime_ns": 1700000010000000000,
+   "person": "",
    "retry_at": 0.0,
    "size": 14,
-   "stale": true
+   "stale": true,
+   "tries": 0
   },
   "sat-one-0|flow-agent|workspace/refused.txt": {
+   "failed": true,
+   "failed_at": 1000.0,
    "in_flight_until": 0.0,
    "machine": {
     "exists": true,
@@ -80,11 +86,15 @@
     "size": 4
    },
    "mtime_ns": 1700000000000000000,
+   "person": "",
    "retry_at": 0.0,
    "size": 13,
-   "stale": true
+   "stale": false,
+   "tries": 0
   },
   "sat-one-0|flow-agent|workspace/stale.txt": {
+   "failed": false,
+   "failed_at": 0.0,
    "in_flight_until": 0.0,
    "machine": {
     "exists": true,
@@ -92,20 +102,31 @@
     "size": 4
    },
    "mtime_ns": 1700000000000000000,
+   "person": "",
    "retry_at": 0.0,
    "size": 13,
-   "stale": true
+   "stale": true,
+   "tries": 0
   }
  },
  "notifications": [
   {
    "agent_slug": "flow-agent",
-   "body": "Your version of “clash.txt” was replaced by a newer version. It is in the Recover bin.",
+   "body": "The version of “tomb.txt” on a computer is kept in the Recover bin, because the file was deleted or moved.",
    "scope": "user",
    "severity": "info",
    "source": "file_conflict",
    "target": "user-admin",
-   "title": "Recover your file"
+   "title": "Recover a file"
+  },
+  {
+   "agent_slug": "flow-agent",
+   "body": "The version of “clash.txt” on a computer differed from the one in OtoDock, so it is kept in the Recover bin.",
+   "scope": "user",
+   "severity": "info",
+   "source": "file_conflict",
+   "target": "user-admin",
+   "title": "Recover a file"
   }
  ],
  "platform": {
@@ -211,6 +232,10 @@
    "rel_path": "workspace/stale.txt"
   }
  ],
+ "to_lane": [
+  "sat-one-0 flow-agent/workspace/clash-stale.txt",
+  "sat-one-0 flow-agent/workspace/stale.txt"
+ ],
  "tombstones": [
   {
    "origin": "satellite-idle-delete",
@@ -225,13 +250,23 @@
   {
    "action": "delete",
    "agent_slug": "flow-agent",
-   "path": "users/bob/workspace/leak.txt",
+   "command_id": "<id>",
+   "expect": {
+    "hashes": [
+     "sha256:61949567d14d87ba10162230d5b133b61474dddb62c70c1b472ba56b237147c2"
+    ],
+    "mtime_ns": 1700000000000000000,
+    "size": 23
+   },
+   "path": "workspace/tomb.txt",
+   "path_kind": "agent_tree",
    "type": "file_push"
   },
   {
    "action": "delete",
    "agent_slug": "flow-agent",
-   "path": "workspace/tomb.txt",
+   "path": "users/bob/workspace/leak.txt",
+   "path_kind": "agent_tree",
    "type": "file_push"
   },
   {
@@ -239,10 +274,13 @@
    "agent_slug": "flow-agent",
    "body": "back on the platform",
    "command_id": "<id>",
-   "expect": "live",
+   "expect": {
+    "hashes": []
+   },
    "hash": "sha256:8e5192ba8c1aff33c344b197bdcc47df1d8d42dcf1675c626975c7dc5c3516c3",
    "path": "workspace/plat-revived.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -250,10 +288,13 @@
    "agent_slug": "flow-agent",
    "body": "new on the platform",
    "command_id": "<id>",
-   "expect": "live",
+   "expect": {
+    "hashes": []
+   },
    "hash": "sha256:232979dc9c8acbcaf01d132d75db1dc6ef737ba7612f8fdac8aa722b2a77c22d",
    "path": "workspace/plat-new.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -262,12 +303,16 @@
    "body": "platform edit",
    "command_id": "<id>",
    "expect": {
+    "hashes": [
+     "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2"
+    ],
     "mtime_ns": 1700000000000000000,
     "size": 4
    },
    "hash": "sha256:455d6af05dde319844cf9a4b51a95d179fecd8f51563a9fa8e378a8952810053",
    "path": "workspace/plat-edit.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -276,12 +321,16 @@
    "body": "platform edit",
    "command_id": "<id>",
    "expect": {
+    "hashes": [
+     "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2"
+    ],
     "mtime_ns": 1700000000000000000,
     "size": 4
    },
    "hash": "sha256:455d6af05dde319844cf9a4b51a95d179fecd8f51563a9fa8e378a8952810053",
    "path": "workspace/refused.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -290,12 +339,16 @@
    "body": "platform edit",
    "command_id": "<id>",
    "expect": {
+    "hashes": [
+     "sha256:cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2"
+    ],
     "mtime_ns": 1700000000000000000,
     "size": 4
    },
    "hash": "sha256:455d6af05dde319844cf9a4b51a95d179fecd8f51563a9fa8e378a8952810053",
    "path": "workspace/stale.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -304,12 +357,16 @@
    "body": "platform later",
    "command_id": "<id>",
    "expect": {
+    "hashes": [
+     "sha256:5e5b84f2c1e63f621a4c778aacc75992ba5f16e3addeb129e8e6f187fcad58a1"
+    ],
     "mtime_ns": 1700000000000000000,
     "size": 15
    },
    "hash": "sha256:f67c573d8a1241fe09d8d772a61149953a7bd5e4042142b09c790344253b1aff",
    "path": "workspace/clash-stale.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
@@ -318,17 +375,25 @@
    "body": "platform later",
    "command_id": "<id>",
    "expect": {
+    "hashes": [
+     "sha256:5e5b84f2c1e63f621a4c778aacc75992ba5f16e3addeb129e8e6f187fcad58a1"
+    ],
     "mtime_ns": 1700000000000000000,
     "size": 15
    },
    "hash": "sha256:f67c573d8a1241fe09d8d772a61149953a7bd5e4042142b09c790344253b1aff",
    "path": "workspace/clash.txt",
    "path_kind": "agent_tree",
+   "transfer": "<word>",
    "type": "file_push"
   },
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "report_skipped": true,
    "type": "request_manifest"
@@ -336,7 +401,28 @@
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "path": "workspace/clash-stale.txt",
+   "path_kind": "agent_tree",
+   "type": "file_stat"
+  },
+  {
+   "agent_slug": "flow-agent",
+   "command_id": "<id>",
+   "path": "workspace/clash.txt",
+   "path_kind": "agent_tree",
+   "type": "file_stat"
+  },
+  {
+   "agent_slug": "flow-agent",
+   "command_id": "<id>",
    "path": "workspace/refused.txt",
+   "path_kind": "agent_tree",
+   "type": "file_stat"
+  },
+  {
+   "agent_slug": "flow-agent",
+   "command_id": "<id>",
+   "path": "workspace/tomb.txt",
    "path_kind": "agent_tree",
    "type": "file_stat"
   },

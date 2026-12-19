@@ -1,5 +1,5 @@
 import { TierMark } from './TierMark'
-import { tierText } from '../../lib/tiers'
+import { tierText } from '../../lib/models/tiers'
 
 /** The fields the chip needs: a task row, or a trigger row's linked-task
  * fields mapped onto the same names. */

@@ -1,8 +1,7 @@
 /**
- * The end-of-turn "empty bubble" recovery (core-seams phase 9): a bubble
- * whose only block is a ui artifact is content — no refetch from the DB at
- * `done`, so its iframe is not remounted; an empty bubble is refetched 400 ms
- * later, as before.
+ * The end-of-turn "empty bubble" recovery: a bubble whose only block is a ui
+ * artifact is content — no refetch from the DB at `done`, so its iframe is
+ * not remounted; an empty bubble is refetched 400 ms later, as before.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'

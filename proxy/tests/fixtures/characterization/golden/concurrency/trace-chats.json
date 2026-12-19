@@ -2,26 +2,14 @@
  {
   "parked": 0,
   "stats": {
+   "active": 0,
    "by_surface": {
     "chat": 0,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 0,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 5,
-    "fit_light": 25,
-    "reserved_mb": 0,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 0
   },
   "step": "empty"
  },
@@ -34,26 +22,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 1,
    "by_surface": {
     "chat": 1,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 1,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 4,
-    "fit_light": 20,
-    "reserved_mb": 1000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 1000
   },
   "step": "a chat"
  },
@@ -66,26 +42,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 1,
    "by_surface": {
     "chat": 1,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 1,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 4,
-    "fit_light": 20,
-    "reserved_mb": 1000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 1000
   },
   "step": "the same id again"
  },
@@ -98,26 +62,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 1,
    "by_surface": {
     "chat": 1,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 1,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 4,
-    "fit_light": 20,
-    "reserved_mb": 1000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 1000
   },
   "step": "a chat on a machine"
  },
@@ -130,26 +82,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 2,
    "by_surface": {
     "chat": 2,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 2,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 3,
-    "fit_light": 19,
-    "reserved_mb": 1200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 1200
   },
   "step": "an in-process engine's chat"
  },
@@ -162,26 +102,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 3,
    "by_surface": {
     "chat": 2,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 3,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 2,
-    "fit_light": 14,
-    "reserved_mb": 2200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 2200
   },
   "step": "a phone call"
  },
@@ -189,26 +117,14 @@
   "parked": 0,
   "result": true,
   "stats": {
+   "active": 3,
    "by_surface": {
     "chat": 2,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 3,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 2,
-    "fit_light": 14,
-    "reserved_mb": 2200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 2200
   },
   "step": "may a pre-warm start"
  },
@@ -221,26 +137,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 9,
-    "reserved_mb": 3200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3200
   },
   "step": "a pre-warm with room for two"
  },
@@ -248,26 +152,14 @@
   "parked": 0,
   "result": false,
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 9,
-    "reserved_mb": 3200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3200
   },
   "step": "may another start"
  },
@@ -280,26 +172,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 9,
-    "reserved_mb": 3200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3200
   },
   "step": "a pre-warm without"
  },
@@ -312,26 +192,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 9,
-    "reserved_mb": 3200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3200
   },
   "step": "the pre-warm's id again"
  },
@@ -344,26 +212,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 4,
-    "reserved_mb": 4200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 4200
   },
   "step": "a chat that fits"
  },
@@ -376,26 +232,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 4,
-    "reserved_mb": 4200,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 4200
   },
   "step": "one that does not"
  },
@@ -408,130 +252,70 @@
   },
   "parked": 0,
   "stats": {
+   "active": 6,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 6,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 3,
-    "reserved_mb": 4400,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 4400
   },
   "step": "a light one still fits"
  },
  {
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 8,
-    "reserved_mb": 3400,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3400
   },
   "step": "released"
  },
  {
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 8,
-    "reserved_mb": 3400,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3400
   },
   "step": "released again"
  },
  {
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 8,
-    "reserved_mb": 3400,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 3400
   },
   "step": "a release of what was never tracked"
  },
  {
   "parked": 0,
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 1,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 2,
-    "fit_light": 13,
-    "reserved_mb": 2400,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 2400
   },
   "step": "the chat slot's release"
  }

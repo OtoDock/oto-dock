@@ -280,9 +280,9 @@ class OutboundCallAPI:
         # the watchdog is only the fallback.
         twilio_server = self.cfg.twilio_server(
             getattr(route, "phone_server_id", None))
-        # One grep answers "which route/adapter did this call use" — the
-        # 2026-08-14 live test burned an hour proving a misconfigured MCP
-        # instance had picked the FreePBX route instead of the Twilio one.
+        # One grep answers "which route/adapter did this call use": a
+        # misconfigured MCP instance can pick the FreePBX route instead of
+        # the Twilio one.
         logger.info(
             "Call %s: route %s "
             "(server %s, "

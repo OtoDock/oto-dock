@@ -3,7 +3,8 @@
 Each worksheet fits its columns to the page width: portrait up to ten
 columns, landscape up to twenty, and past twenty landscape without fitting
 (the columns would be unreadably small), on A4 unless the sheet names its
-own paper. Only the page setup changes: the
+own paper; a chart sheet with no page of its own gets A4 landscape. Only the
+page setup changes: the
 copy keeps every other part, and every cell, byte for byte, so the values a
 recalculation stored, the charts and whatever openpyxl would drop still
 render. A re-save through openpyxl would print every formula blank.
@@ -59,12 +60,31 @@ def _child(parent, tag: str):
     return found if found is not None else insert_child(parent, etree.Element(tag))
 
 
+def _chartsheet_page(data: bytes) -> bytes:
+    """A chart sheet with A4 when it names no paper and landscape when it
+    names no orientation (Excel's own default for a chart sheet), so every
+    engine draws it on the same page: Collabora and LibreOffice each guess
+    otherwise, one landscape and Letter, the other portrait."""
+    try:
+        root = etree.fromstring(data, _PARSER)
+    except etree.XMLSyntaxError:
+        return data
+    if root.tag != f"{_MAIN}chartsheet":
+        return data
+    setup = _child(root, f"{_MAIN}pageSetup")
+    if not any(setup.get(name) for name in _PAPER_ATTRIBUTES):
+        setup.set("paperSize", A4)
+    if setup.get("orientation") in (None, "default"):
+        setup.set("orientation", "landscape")
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 def lay_out(data: bytes) -> bytes:
-    """A worksheet part with its page set to fit its columns; any other
-    part (a chart sheet) as it is."""
+    """A worksheet part with its page set to fit its columns; a chart sheet
+    with its page named (``_chartsheet_page``); any other part as it is."""
     span = _DATA_RE.search(data)
     if span is None:
-        return data
+        return _chartsheet_page(data)
     skeleton = data[:span.start()] + b"<sheetData/>" + data[span.end():]
     root = etree.fromstring(skeleton, _PARSER)
     if root.tag != f"{_MAIN}worksheet":

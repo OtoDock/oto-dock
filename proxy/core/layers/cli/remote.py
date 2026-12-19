@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import config as app_config
-from core.background import spawn
+from core.background import FINISH, spawn
 from core.events import turn_ending, turn_life
 from core.events.common_events import DONE, ERROR, CommonEvent
 from core.execution_layer import (
@@ -40,7 +40,11 @@ from core.execution_layer import (
     ResumeVerdict,
 )
 from core.layers.cli import usage as claude_usage
-from core.layers.cli.helpers import _STEER_INIT_GRACE_S, _THINKING_SIG_RE
+from core.layers.cli.helpers import (
+    _STEER_INIT_GRACE_S,
+    _THINKING_SIG_RE,
+    with_shell_note,
+)
 from core.layers.cli.layer import CLIExecutionLayer, cli_chunk_to_events
 from core.layers.cli.oauth import REMOTE_401_WAIT_MS
 from core.layers.cli.settle import (
@@ -51,7 +55,7 @@ from core.layers.cli.settle import (
     is_foreign_result,
     result_chunks,
 )
-from core.layers.cli.translator import ClaudeCLIEventTranslator
+from core.layers.cli.translator import ClaudeCLIEventTranslator, liveness_only
 from core.permission_modes import ASK_MODE, AUTO_REVIEW_MODE, cli_mode
 
 if TYPE_CHECKING:
@@ -112,6 +116,7 @@ class ClaudeRemoteState:
 class ClaudeRemoteAdapter(RemoteEngineAdapter):
     private_env_keys = frozenset({CLIExecutionLayer._CREDENTIALS_ENV})
     owns_event_queue = False
+    takes_mode_during_reply = True
 
     def __init__(self, layer) -> None:
         self.layer = layer
@@ -120,14 +125,18 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
 
     def start_payload(self, base: dict, ctx: RemoteStartContext) -> RemoteStartPlan:
         config, env, payload = ctx.config, ctx.env, base
-        # A terminal's first message waits for its stand-ins where they say
-        # when the engine has their lists (a compute machine always runs the
-        # platform's own version; a paired one says so).
-        reports = getattr(ctx.cm, "satellite_reports_listed", None)
-        if config.interactive and (ctx.spawn is not None or (
-                callable(reports) and reports(ctx.machine_id))):
-            from core.layers.cli.layer import expect_terminal_tools
-            expect_terminal_tools(ctx.session_id, config)
+        # A terminal's first message waits for its stand-ins, which say when
+        # the engine has their lists.
+        from core.layers.cli.layer import expect_terminal_tools, terminal_tool_servers
+        servers = terminal_tool_servers(config)
+        if config.interactive:
+            expect_terminal_tools(ctx.session_id, servers)
+        if servers:
+            # A terminal's paid call ends with its tool's own answer, which
+            # its fee reads (the environment of both roads: a compute
+            # machine's spawn and a paired computer's payload).
+            from services.mcp.mcp_session_config import claude_terminal_wait_env
+            env.update(claude_terminal_wait_env(servers))
         if ctx.spawn is not None:
             # A compute machine runs the plan's argv (the flags, the prompt
             # file, the MCP config and the login file are the platform
@@ -140,6 +149,11 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
                 payload[SESSION_HOME_PAYLOAD_KEY] = spec.to_dict()
             payload["resume"] = config.resume
             payload["session_id_for_resume"] = ctx.session_id if config.resume else ""
+            owns_copy = getattr(ctx.cm, "owns_copy", None)
+            if ctx.spawn.credential_file and callable(owns_copy) and owns_copy(ctx.machine_id):
+                # A machine with its own copy of the folders gets a rotated
+                # sign-in by a push over its link, as a paired computer does.
+                env["CLAUDE_CODE_OAUTH_401_WAIT_MS"] = str(REMOTE_401_WAIT_MS)
             return RemoteStartPlan(payload=payload,
                                    credential_file_delivered=ctx.spawn.credential_file)
         # CLI effort: xhigh→max for models that don't support xhigh — the
@@ -153,6 +167,9 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
         if effort == "xhigh" and not app_config.get_model_supports_xhigh(config.model):
             effort = "max"
         payload["effort"] = effort
+        # The note on its shell: this computer's program names its own bash,
+        # as a compute machine's plan does (``spawn.py``'s prompt file).
+        payload["system_prompt"] = with_shell_note(payload.get("system_prompt") or "")
         payload[CONFIG_DIR_PAYLOAD_KEY] = (
             f"{ctx.scope_root}/{self.layer.capabilities.runtime.config_dir_name}"
         )
@@ -176,8 +193,8 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
             # Rotation fan-out reaches a satellite after a WS round-trip; a
             # request racing that push 401s first. This arms Claude's
             # 401-recovery poll window so it re-reads the credential file
-            # until the push lands (local sessions write synchronously and
-            # don't need it).
+            # until the push lands (a session that reads the platform's own
+            # folder gets the rotation written there at once).
             env["CLAUDE_CODE_OAUTH_401_WAIT_MS"] = str(REMOTE_401_WAIT_MS)
         # Ship the built-in-tool deny list so the satellite's settings.json
         # carries the SAME permissions.deny the local sandbox applies (the
@@ -187,8 +204,23 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
         # settings.json, which the CLI reloads live, so a judge's write tools
         # or an external caller's shell would come off every live session of
         # that scope on the machine. The gate over the tunnel refuses them.
+        # The state files the path judge refuses to read depend on the
+        # computer's agent folder alone, so they ride the same list.
         from core.layers.cli.config_dir import DISALLOWED_BUILTIN_TOOLS
-        payload["disallowed_tools"] = list(DISALLOWED_BUILTIN_TOOLS)
+        from services import path_roles
+        agents_dir = getattr(getattr(getattr(config, "security_context", None), "placement", None),
+                             "agents_dir", "")
+        payload["disallowed_tools"] = [*DISALLOWED_BUILTIN_TOOLS, *(
+            path_roles.engine_read_denials(f"{agents_dir}/{config.agent_name}") if agents_dir else ())]
+        # The session's own denials ride the CLI's command line there, as the
+        # platform's own spawn puts them (``--disallowedTools``).
+        if ctx.session_denied:
+            payload["session_disallowed_tools"] = list(ctx.session_denied)
+        # The window of Claude Code's own clean-up, which the satellite
+        # writes as ``cleanupPeriodDays`` (0.5.208; an older one ignores
+        # the field and keeps the CLI's 30 days).
+        if ctx.retention_days > 0:
+            payload["retention_days"] = ctx.retention_days
         # The JSON MCP config, rewritten for the satellite host.
         if config.mcp_config_path:
             try:
@@ -241,6 +273,10 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
         names, as a start's are."""
         server_to_name = _server_to_manifest_name()
         info.used_mcps = {server_to_name.get(key, key) for key in info.used_mcps}
+        # The machine reports no mode: the engine's own is not known, so its
+        # next reply's start sends the session's (``sync_engine_mode``), and a
+        # replayed reply that ran in Plan keeps it.
+        info.mode = ""
         translator = ClaudeCLIEventTranslator(info.session_id)
         info.engine_state = ClaudeRemoteState(
             translator=translator,
@@ -377,8 +413,10 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
                 return
 
             # An event arrived — slide the post-skip valve (never disarm:
-            # noise must not remove the skip regime's only closer).
-            gate.note_event()
+            # noise must not remove the skip regime's only closer). A
+            # liveness line is no event of the turn.
+            if not liveness_only(raw):
+                gate.note_event()
 
             rtype = raw.get("type", "")
             # Stale-turn filter: the satellite tags each CLI turn event with
@@ -430,7 +468,8 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
             # bypass the stale filter above, and a dying prior process's
             # junk text must not flip the next zero-content result to
             # "real" and close the turn on it.
-            info.last_activity = info.last_event_at = time.monotonic()
+            if not liveness_only(raw):  # no event of the turn: no clock moves
+                info.last_activity = info.last_event_at = time.monotonic()
             # An init DURING settle = the CLI's self-wake review turn running
             # INLINE through this stream (its content joins the task output).
             # The settle holds until its result, where the producer and the
@@ -455,6 +494,7 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
                     held.append(chunk)
                     continue
                 for event in cli_chunk_to_events(chunk):
+                    info.follow_engine(event)
                     yield event
 
             # Result-event book-keeping — turn-end logic. A foreign result
@@ -479,7 +519,7 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
                             "Remote session %s: thinking-signature error after an "
                             "interrupt; ending the process for a resume", info.session_id[:8],
                         )
-                        spawn(self._repair_wedge(info), name="repair_wedge", owner="remote-layer")
+                        spawn(self._repair_wedge(info), name="repair_wedge", owner="remote-layer", at_stop=FINISH)
                     elif not raw.get("is_error"):
                         info.post_interrupt_watch = False
                 if settle.note_wake_result():
@@ -617,13 +657,9 @@ class ClaudeRemoteAdapter(RemoteEngineAdapter):
         the pipe. A steer that races the result is not lost: the frame
         becomes the CLI's next turn, which ``stream_turn`` reads through
         while an RPC is pending or a frame is written. A turn the engine
-        started by itself (``info.engine_turn``) takes a steer the same way on
-        a satellite that streams between turns, and its record reads a late
-        one through; an older satellite refuses it there, so the message
-        takes the stop-and-send path."""
+        started by itself (``info.engine_turn``) takes a steer the same way,
+        and its record reads a late one through."""
         engine = info.engine_turn
-        if engine is not None and not cm.satellite_streams_between_turns(info.machine_id):
-            return False
         state = engine if engine is not None else cast("ClaudeRemoteState | None", info.engine_state)
         if not text or state is None or state.result_seen:
             return False
@@ -780,6 +816,8 @@ async def _peek_after_result(info: RemoteSessionInfo, expected_command_id: str) 
             return None
         if not isinstance(raw, dict):
             return None
+        if liveness_only(raw):
+            continue
         info.last_activity = time.monotonic()
         if raw.get("type") == "_turn_ended":
             ended = raw.get("command_id", "")
@@ -789,18 +827,15 @@ async def _peek_after_result(info: RemoteSessionInfo, expected_command_id: str) 
         return raw
 
 
-_stop_turn_tasks: set[asyncio.Task] = set()
-
-
 def _stop_turn_in_background(cm, info: RemoteSessionInfo) -> None:
     """``send_stop_turn`` from a turn generator's close: a closing generator
     must not await, so the frame goes out on its own task."""
     try:
-        task = asyncio.get_running_loop().create_task(send_stop_turn(cm, info))
+        asyncio.get_running_loop()
     except RuntimeError:
         return
-    _stop_turn_tasks.add(task)
-    task.add_done_callback(_stop_turn_tasks.discard)
+    spawn(send_stop_turn(cm, info), name=f"stop-turn-{info.session_id[:8]}", owner="remote-layer",
+          at_stop=FINISH)
 
 
 async def send_stop_turn(cm, info: RemoteSessionInfo) -> None:
@@ -816,21 +851,18 @@ async def send_stop_turn(cm, info: RemoteSessionInfo) -> None:
     drain loop forwards every frame unfiltered (verified 0.5.110
     ``_bg_drain_loop``). ``drain_bg_s`` bounds it. Work that ended during
     the turn asks for it too: the CLI's review of that end can follow the
-    result at once (``background_frames.read_after_turn``). A satellite that
-    streams between turns (``satellite_streams_between_turns``) is asked to
-    forward everything until the next turn, so a turn the engine starts by
+    result at once. The satellite is asked to forward everything until the
+    next turn (``stream_between_turns``), so a turn the engine starts by
     itself is read whatever the registries know."""
     from core.session import background_leash
-    from core.session.background_frames import read_after_turn
-    stream = cm.satellite_streams_between_turns(info.machine_id)
     await cm.send_fire_and_forget(info.machine_id, {
         "type": STOP_TURN_FRAME,
         "session_id": info.session_id,
-        "drain_bg": stream or read_after_turn(info.session_id),
+        "drain_bg": True,
         # How long the satellite keeps forwarding: the background-work
         # ceiling, as long as the proxy waits for the work itself.
         "drain_bg_s": background_leash.background_work_ceiling(),
-        **({"stream_between_turns": True} if stream else {}),
+        "stream_between_turns": True,
     })
 
 
@@ -852,8 +884,7 @@ async def _arm_cancelled_context(session_id: str) -> None:
     try:
         chat = await run_db(task_store.get_chat_by_session, session_id)
         if chat:
-            await run_db(task_store.update_chat, chat["id"],
-                         last_turn_aborted=True, last_abort_graceful=False)
+            await run_db(task_store.mark_turn_aborted, chat["id"])
     except Exception:
         logger.exception("Remote session %s: the chat's abort flags were not written",
                          session_id[:8])

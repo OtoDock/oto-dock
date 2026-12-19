@@ -47,10 +47,10 @@
   "messages": [],
   "mode_changes": [],
   "model_changes": [],
-  "prepared_resume": [],
-  "reconnect_waits": [
+  "prepared_resume": [
    "<id3>"
   ],
+  "reconnect_waits": [],
   "started": [
    {
     "agent": "warm-fresh",
@@ -65,7 +65,7 @@
     "mode": "ask",
     "model": "test-model",
     "resume": false,
-    "resume_handle": null,
+    "resume_handle": "",
     "role": "admin",
     "session_id": "<id2>",
     "user_sub": "user-admin",
@@ -86,6 +86,8 @@
     }
    ]
   ],
-  "released": []
+  "released": [
+   "<id3>"
+  ]
  }
 }

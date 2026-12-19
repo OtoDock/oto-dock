@@ -1,0 +1,127 @@
+{
+ "admin_allow_full_fs": {
+  "body": {
+   "allow_full_fs": false,
+   "ok": true
+  },
+  "status": 200
+ },
+ "admin_bad_grant": [
+  422,
+  "Unknown device capabilities: ['camera']. Valid: ['app', 'browser', 'computer']"
+ ],
+ "admin_device_grants": {
+  "body": {
+   "device_grants": [
+    "app",
+    "computer"
+   ],
+   "ok": true
+  },
+  "status": 200
+ },
+ "admin_max_sessions": {
+  "body": {
+   "max_sessions": 2,
+   "ok": true
+  },
+  "status": 200
+ },
+ "admin_max_sessions_zero": [
+  422,
+  "The most sessions at once is 1 or more, or empty for no limit."
+ ],
+ "ceilings": [
+  [
+   "m-rack",
+   2
+  ]
+ ],
+ "frames": {
+  "m-mine": [
+   {
+    "policy": {
+     "allow_full_fs": true,
+     "device_grants": []
+    },
+    "type": "policy_update"
+   },
+   {
+    "policy": {
+     "allow_full_fs": true,
+     "device_grants": [
+      "browser"
+     ]
+    },
+    "type": "policy_update"
+   }
+  ],
+  "m-rack": [
+   {
+    "policy": {
+     "allow_full_fs": false,
+     "device_grants": [
+      "browser",
+      "computer"
+     ]
+    },
+    "type": "policy_update"
+   },
+   {
+    "policy": {
+     "allow_full_fs": false,
+     "device_grants": [
+      "app",
+      "computer"
+     ]
+    },
+    "type": "policy_update"
+   }
+  ]
+ },
+ "offline_machine": {
+  "body": {
+   "allow_full_fs": true,
+   "ok": true
+  },
+  "status": 200
+ },
+ "owner_allow_full_fs": {
+  "body": {
+   "allow_full_fs": true,
+   "ok": true
+  },
+  "status": 200
+ },
+ "owner_device_grants": {
+  "body": {
+   "device_grants": [
+    "browser"
+   ],
+   "ok": true
+  },
+  "status": 200
+ },
+ "told": [
+  [
+   "tools_ahead_assignment",
+   "m-rack"
+  ],
+  [
+   "tools_ahead_assignment",
+   "m-rack"
+  ],
+  [
+   "tools_ahead_assignment",
+   "m-mine"
+  ],
+  [
+   "tools_ahead_assignment",
+   "m-mine"
+  ],
+  [
+   "tools_ahead_assignment",
+   "m-laptop"
+  ]
+ ]
+}

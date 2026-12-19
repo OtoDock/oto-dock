@@ -9,6 +9,7 @@ import os
 
 import pytest
 
+from auth import check_call
 from auth.path_policy import SecurityContext
 from core.layers.direct import builtins as B, files as df
 from core.sandbox.sandbox import SandboxConfig
@@ -123,41 +124,73 @@ def test_destructive_tier_prompts_even_in_auto(mode, expected):
 # The gate
 # ---------------------------------------------------------------------------
 
-def test_gate_runs_path_policy_then_the_tier_table(tree):
+@pytest.mark.asyncio
+async def test_gate_runs_path_policy_then_the_tier_table(tree):
     s = _Session(_cfg(tree), "direct-gate")
     set_session_security(s.session_id, _ctx())
     # Pass-1: memory files are managed by the platform (path policy).
-    outcome, reason = B.gate(
+    outcome, reason = await B.gate(
         s, {"name": "Write", "input": {"file_path": "/knowledge/memory/x.md", "content": "y"}},
         "autoReview",
     )
     assert outcome == "deny" and "memory" in reason
     write = {"name": "Write", "input": {"file_path": "/workspace/x.md", "content": "y"}}
-    assert B.gate(s, write, "autoReview") == ("allow", "")
-    assert B.gate(s, write, "ask")[0] == "prompt"
-    assert B.gate(s, {"name": "Delete", "input": {"file_path": "/workspace/x.md"}}, "autoReview")[0] == "prompt"
-    assert B.gate(s, {"name": "Read", "input": {"file_path": "/workspace/x.md"}}, "plan") == ("allow", "")
-    outcome, reason = B.gate(s, write, "plan")
+    assert await B.gate(s, write, "autoReview") == ("allow", "")
+    assert (await B.gate(s, write, "ask"))[0] == "prompt"
+    assert (await B.gate(s, {"name": "Delete", "input": {"file_path": "/workspace/x.md"}}, "autoReview"))[0] == "prompt"
+    assert await B.gate(s, {"name": "Read", "input": {"file_path": "/workspace/x.md"}}, "plan") == ("allow", "")
+    outcome, reason = await B.gate(s, write, "plan")
     assert outcome == "deny" and "plan mode" in reason
-    assert B.gate(s, {"name": "Nope", "input": {}}, "ask")[0] == "deny"
+    assert (await B.gate(s, {"name": "Nope", "input": {}}, "ask"))[0] == "deny"
 
 
-def test_gate_without_security_context_fails_closed(tree):
+@pytest.mark.asyncio
+async def test_gate_without_security_context_fails_closed(tree):
     s = _Session(_cfg(tree), "direct-no-ctx")
-    outcome, reason = B.gate(
+    outcome, reason = await B.gate(
         s, {"name": "Read", "input": {"file_path": "/workspace/notes.md"}}, "ask",
     )
     assert outcome == "deny" and "no longer active" in reason
 
 
-def test_gate_viewer_cannot_write_shared_folders(tree):
+@pytest.mark.asyncio
+async def test_gate_viewer_cannot_write_shared_folders(tree):
     s = _Session(_cfg(tree, role="viewer"), "direct-viewer-gate")
     set_session_security(s.session_id, _ctx(role="viewer"))
-    outcome, reason = B.gate(
+    outcome, reason = await B.gate(
         s, {"name": "Write", "input": {"file_path": "/workspace/x.md", "content": "y"}},
         "dontAsk",
     )
     assert outcome == "deny" and reason
+
+
+def _failed_readings(monkeypatch, failure):
+    from auth.check_call import Answer
+    from core import check_pool
+
+    async def reader(session_id, call):
+        return Answer(failure=failure)
+
+    monkeypatch.setattr(check_pool, "_reader", reader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", sorted(check_call.FAILURES))
+async def test_gate_refuses_on_a_reading_that_failed(tree, monkeypatch, failure):
+    _failed_readings(monkeypatch, failure)
+    s = _Session(_cfg(tree), "direct-failed")
+    set_session_security(s.session_id, _ctx())
+    calls = {"Read": {"file_path": "/workspace/x.md"}, "Write": {"file_path": "/workspace/x.md", "content": "y"},
+             "Edit": {"file_path": "/workspace/x.md", "old_string": "a", "new_string": "b"},
+             "Delete": {"file_path": "/workspace/x.md"}, "Glob": {"pattern": "*.md", "path": "/workspace"}}
+    for name, args in calls.items():
+        for mode in ("ask", "dontAsk", "autoReview", "plan"):
+            assert await B.gate(s, {"name": name, "input": args}, mode) == (
+                "deny", check_call.sentence(failure, name)), (name, mode)
+    judge = B._landing_judge(s, "Read", "file_path")
+    with pytest.raises(df.FileToolError, match=check_call.sentence(failure, "Read").split(",")[0]):
+        await judge("/workspace/link.md", "/workspace/sub/b.md")
+
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +407,7 @@ async def test_a_session_outside_meetings_keeps_the_builtin_table(tree, monkeypa
     s = _Session(_cfg(tree), "direct-plain")
     set_session_security(s.session_id, _ctx())
     write = {"name": "Write", "input": {"file_path": "/workspace/x.md", "content": "y"}}
-    assert await B.gate_for_session(s, write, "ask") == B.gate(s, write, "ask")
+    assert await B.gate_for_session(s, write, "ask") == await B.gate(s, write, "ask")
     assert called == []
 
 
@@ -592,17 +625,19 @@ async def test_a_look_that_answers_falsely_removes_nothing(tree, monkeypatch, pl
 
 
 @pytest.mark.asyncio
-async def test_delete_says_when_the_file_was_too_large_for_the_recover_bin(tree, monkeypatch):
+async def test_delete_says_when_the_recover_bin_kept_no_copy(tree, monkeypatch):
+    """Past the bin's size or with no room in it: the agent reads that the delete
+    cannot be undone."""
     agents, _ = tree
     s = _Session(_cfg(tree), "direct-del-large")
 
     async def _delete(agent, agent_dir, target, *, expect=None):
         target.unlink()
-        return True                         # the capture was skipped for size
+        return True                         # the bin kept no copy
 
     monkeypatch.setattr("services.infra.file_bookkeeping.delete_platform_file", _delete)
     out = await B.execute(s, "Delete", {"file_path": "/workspace/notes.md"})
-    assert out == "Deleted /workspace/notes.md (too large for the Recover bin: this cannot be undone)"
+    assert out == "Deleted /workspace/notes.md (no copy in the Recover bin: this cannot be undone)"
 
 
 @pytest.mark.asyncio
@@ -721,7 +756,7 @@ async def test_a_delete_stopped_after_its_removal_began_is_whole(tree, monkeypat
     monkeypatch.setattr(file_bookkeeping, "schedule_library_projection",
                         lambda agent, rel, *, deleted: steps.append(("library", rel)))
 
-    async def push(agent, rel):
+    async def push(agent, rel, *, kept=""):
         steps.append(("push", rel))
 
     monkeypatch.setattr(file_bookkeeping, "push_file_delete", push)

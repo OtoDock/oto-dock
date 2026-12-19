@@ -1,5 +1,4 @@
-"""Releases and rollback of single-file apps (APPS.md "Releases and
-rollback").
+"""Releases and rollback of single-file apps.
 
 Load-bearing: a viewer is served the copy made at pin time and never the
 working file the agent edits; the pointer and the hash move together; a
@@ -221,7 +220,7 @@ def test_copies_leave_with_the_row(agent_tree, monkeypatch):
     # The hidden-row prune: with a bound of one parked row, hiding a second
     # one prunes the older and removes its copies (the store's own binding
     # drives the prune; the facade's drives the pin cap, left alone).
-    monkeypatch.setattr("storage.db_apps.MAX_APPS_PER_SCOPE", 1)
+    monkeypatch.setattr("storage.apps.db_apps.MAX_APPS_PER_SCOPE", 1)
     first = task_store.get_app(_pin({"slug": "a", "html": "<p>a</p>"}).json()["app_id"])
     second = task_store.get_app(_pin({"slug": "b", "html": "<p>b</p>"}).json()["app_id"])
     assert client.delete(f"/v1/apps/{first['id']}").status_code == 200
@@ -241,7 +240,7 @@ def test_deploy_frame_reaches_the_audience_with_the_manifest_signature(agent_tre
     assert pushed.call_args_list[0].args[0] == "alice-sub"
 
 
-# ───────────────────────── folder releases (APPS.md) ────────────────────────
+# ───────────────────────── folder releases ────────────────────────
 
 
 def _folder_row(slug: str = "board") -> dict:
@@ -330,6 +329,169 @@ def test_folder_releases_keep_three_skip_the_pending_copy_and_reconcile(agent_tr
     (releases.app_release_dir(row) / "4" / "manifest.json").unlink()
     assert releases.reconcile()["cleared"] == 1
     assert task_store.get_app(row["id"])["release_path"] == ""
+
+
+def _cut_live(row: dict, src) -> tuple[dict, int]:
+    """A release cut and taken live as ``go_live`` takes it: pointed, on the
+    record, pruned."""
+    rel, sha, n = releases.cut_folder_release(row, src)
+    before = releases.current_number(row)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    releases.mark_served(row, n, before)
+    releases.prune(row)
+    return row, n
+
+
+def test_a_roll_back_brings_back_only_a_release_that_served(agent_tree):
+    row = _folder_row("served")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    releases.seed_served(row)
+    row, one = _cut_live(row, src)
+    # A deploy that stopped after its cut, before it parked or went live.
+    (src / "client/index.html").write_text("<p>cut</p>")
+    _rel, _sha, cut = releases.cut_folder_release(row, src)
+    (src / "client/index.html").write_text("<p>3</p>")
+    rel, sha, three = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    releases.mark_served(row, three)
+    assert (one, cut, three) == (1, 2, 3)
+    assert releases.release_numbers(row) == [1, 3]
+    assert releases.previous_number(row) == 1
+    releases.prune(row)
+    assert not (releases.app_release_dir(row) / str(cut)).exists(), "prune removes a copy that never served"
+    assert releases.previous_number(row) == 1
+    # A copy that waits for approval is off the record too, and stays.
+    (src / "client/index.html").write_text("<p>4</p>")
+    _rel, _sha, waiting = releases.cut_folder_release(row, src)
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE pinned_apps SET pending_release=%s WHERE id=%s", (waiting, row["id"]))
+        conn.commit()
+    releases.prune(task_store.get_app(row["id"]))
+    assert (releases.app_release_dir(row) / str(waiting)).is_dir(), "prune keeps the waiting copy"
+
+
+def test_the_served_record_keeps_only_the_releases_still_on_disk(agent_tree):
+    """A pruned release's number leaves the record at the next go-live, so the
+    record never grows past what ``served`` reads."""
+    row = _folder_row("long-life")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>0</p>"})
+    releases.seed_served(row)
+    for i in range(1, 6):
+        (src / "client/index.html").write_text(f"<p>{i}</p>")
+        row, _n = _cut_live(row, src)
+    releases.prune(row)
+    on_disk = set(releases._all_numbers(row))
+    assert on_disk < {1, 2, 3, 4, 5}
+    (src / "client/index.html").write_text("<p>6</p>")
+    row, six = _cut_live(row, src)
+    assert releases.served(row) == on_disk | {six}
+
+
+def test_a_2_0_release_history_rolls_back_as_before_and_is_seeded_before_the_first_cut(agent_tree):
+    row = _folder_row("legacy")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    for i in (1, 2):
+        (src / "client/index.html").write_text(f"<p>{i}</p>")
+        rel, sha, _n = releases.cut_folder_release(row, src)
+        row = task_store.set_app_release(row["id"], rel, sha)
+    # A release of 2.0 that waits for approval is no release that served.
+    (src / "client/index.html").write_text("<p>3</p>")
+    _rel, _sha, waiting = releases.cut_folder_release(row, src)
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE pinned_apps SET pending_release=%s WHERE id=%s", (waiting, row["id"]))
+        conn.commit()
+    row = task_store.get_app(row["id"])
+    assert releases.served(row) is None
+    assert releases.release_numbers(row) == [1, 2] and releases.previous_number(row) == 1
+    releases.seed_served(row)
+    assert releases.served(row) == {1, 2}
+    # This deploy's cut is never taken in by the seed.
+    (src / "client/index.html").write_text("<p>cut</p>")
+    releases.cut_folder_release(row, src)
+    releases.seed_served(row)
+    assert releases.served(row) == {1, 2} and releases.release_numbers(row) == [1, 2]
+
+
+def test_the_live_release_counts_even_off_its_record(agent_tree):
+    row = _folder_row("stopped")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    releases.seed_served(row)
+    row, _one = _cut_live(row, src)
+    # Pointed at its new release, stopped before the record was written.
+    (src / "client/index.html").write_text("<p>2</p>")
+    rel, sha, two = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    assert two not in releases.served(row)
+    assert releases.release_numbers(row) == [1, 2] and releases.previous_number(row) == 1
+    releases.prune(row)
+    assert (releases.app_release_dir(row) / str(two)).is_dir(), "prune keeps the live copy off its record"
+
+
+def test_a_release_that_went_live_off_its_record_stays_at_the_next_go_live(agent_tree):
+    """A stop between the row's pointing and the record's write leaves a
+    live release off the record: the next go-live records it beside the new
+    one, so a roll back reaches it and ``prune`` keeps its copy."""
+    row = _folder_row("offrecord")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    releases.seed_served(row)
+    row, _one = _cut_live(row, src)
+    (src / "client/index.html").write_text("<p>2</p>")
+    row, _two = _cut_live(row, src)
+    (src / "client/index.html").write_text("<p>3</p>")
+    rel, sha, three = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)          # pointed, the record not written
+    (src / "client/index.html").write_text("<p>4</p>")
+    row, four = _cut_live(row, src)
+    assert {three, four} <= releases.served(row)
+    assert releases.previous_number(row) == three
+    assert (releases.app_release_dir(row) / str(three)).is_dir()
+
+
+def test_an_empty_roll_back_record_is_damage_and_an_empty_served_record_stays(agent_tree):
+    """The two records share one reader and keep each its own rule: an empty
+    ``rolled-back`` file is damage, and an empty ``served`` record (a new app,
+    seeded before its first cut) stays, so a copy a killed deploy left is not
+    counted and ``prune`` removes it."""
+    row = _folder_row("empties")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    releases.seed_served(row)
+    assert releases.served(row) == frozenset()
+    assert (releases.app_release_dir(row) / releases.SERVED_NAME).is_file()
+    _rel, _sha, cut = releases.cut_folder_release(row, src)       # a deploy killed after its cut
+    releases.prune(row)
+    assert not (releases.app_release_dir(row) / str(cut)).exists()
+    (releases.app_release_dir(row) / releases.ROLLED_BACK_NAME).write_text("")
+    with pytest.raises(releases.ReleaseDamaged):
+        releases.rolled_back(row)
+
+
+def test_a_damaged_record_answers_each_reader_and_a_release_still_goes_live(agent_tree):
+    row = _folder_row("damaged")
+    src = _tree(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>1</p>"})
+    releases.seed_served(row)
+    row, _one = _cut_live(row, src)
+    (src / "client/index.html").write_text("<p>2</p>")
+    row, two = _cut_live(row, src)
+    (releases.app_release_dir(row) / releases.SERVED_NAME).write_text("not numbers")
+    assert releases.release_numbers(row) == [two] and releases.previous_number(row) is None
+    releases.prune(row)
+    assert (releases.app_release_dir(row) / "1").is_dir(), "prune removes nothing it cannot judge"
+    # The record is written again with the release that served until now
+    # beside the new one, so the copy a person may roll back to stays.
+    (src / "client/index.html").write_text("<p>3</p>")
+    row, three = _cut_live(row, src)
+    assert releases.served(row) == {two, three}
+    assert releases.previous_number(row) == two and (releases.app_release_dir(row) / str(two)).is_dir()
+
+
+def test_a_file_app_keeps_its_roll_back_rule(agent_tree):
+    row = task_store.upsert_app(AGENT, "alice", "alice-sub", "page", title="Page",
+                                rel_path="users/alice/workspace/apps/page.html")
+    releases.seed_served(row)
+    releases.mark_served(row, 1)
+    assert not (releases.app_release_dir(row) / releases.SERVED_NAME).exists()
 
 
 def test_folder_release_refuses_symlinks_and_caps(agent_tree, monkeypatch):
@@ -580,3 +742,248 @@ def test_the_boot_reconcile_keeps_the_releases_of_an_agent_whose_folder_is_away(
         assert releases.reconcile()["cleared"] == 0
     assert task_store.get_app(app_id)["release_path"] == release
     assert any("App release not looked at, kept" in r.getMessage() for r in caplog.records)
+
+
+# ──────────── a release from a session built below its person's role ───────
+
+
+def _below_its_persons_role(below: bool = True) -> None:
+    session_state.set_session_security(SID, SecurityContext(
+        role="manager", role_cap="manager" if below else "", username="alice", agent=AGENT,
+        is_admin_agent=False))
+
+
+def test_a_page_pinned_below_its_persons_role_waits_for_a_person_as_a_deploy(agent_tree):
+    """Its page runs the app's approved actions for whoever opens it: the
+    release waits on the card and the session reads the deploy's words,
+    while viewers keep the live page. The approval takes it live. A pin at
+    the person's own role goes live at once and the page that waited gives
+    way to it."""
+    import sys
+
+    from services.apps import release_hold
+    from tests._paths import CUSTOM_MCPS
+    if str(CUSTOM_MCPS / "display-mcp") not in sys.path:
+        sys.path.insert(0, str(CUSTOM_MCPS / "display-mcp"))
+    import app_tools
+    app_id = _pin({"slug": "board", "html": "<p>one</p>"}).json()["app_id"]
+    _below_its_persons_role()
+    assert release_hold.waits_for_a_person(SID)
+    body = _pin({"slug": "board", "html": "<p>from the call</p>"}).json()
+    assert body["status"] == "pending approval" and body["below_role"] is True, body
+    row = task_store.get_app(app_id)
+    assert releases.current_number(row) == 1 and row["pending_release"] == body["release"] == 2
+    assert "<p>one</p>" in _served(app_id)
+    said = app_tools._deploy_reply("board", body, "pin_app again")[0].text
+    assert "WAITING FOR APPROVAL because this session runs below its person's role" in said
+    assert "Viewers keep release 1 meanwhile." in said
+    r = client.post(f"/v1/apps/{app_id}/deploy/approve")
+    assert r.status_code == 200, r.text
+    row = task_store.get_app(app_id)
+    assert releases.current_number(row) == 2 and not row["pending_release"]
+    assert "<p>from the call</p>" in _served(app_id)
+    assert _pin({"slug": "board", "html": "<p>again</p>"}).json()["status"] == "pending approval"
+    _below_its_persons_role(False)
+    body = _pin({"slug": "board", "html": "<p>own</p>"}).json()
+    row = task_store.get_app(app_id)
+    assert body["status"] == "ok" and releases.current_number(row) == body["release"]
+    assert not row["pending_release"] and row["deploy_state"] == "idle"
+    assert "<p>own</p>" in _served(app_id)
+
+
+def test_a_rollback_below_its_persons_role_is_a_persons_to_make(agent_tree):
+    """It would make another release live: the session is told to have its
+    person roll back from the app's menu, and nothing moves. At the
+    person's own role the rollback goes on as before."""
+    from services.apps import release_hold
+    app_id = _pin({"slug": "roll", "html": "<p>1</p>"}).json()["app_id"]
+    _pin({"slug": "roll", "html": "<p>2</p>"})
+    _below_its_persons_role()
+    r = _hook("rollback", {"slug": "roll"})
+    assert r.status_code == 409
+    assert r.json()["detail"] == release_hold.ROLLBACK_WAITS.format(slug="roll", app_id=app_id)
+    assert releases.current_number(task_store.get_app(app_id)) == 2
+    _below_its_persons_role(False)
+    assert _hook("rollback", {"slug": "roll"}).json()["release"] == 1
+
+
+def test_a_new_apps_first_page_pinned_below_its_persons_role_shows_the_waiting_card(agent_tree):
+    """A new app has no live page to keep: a viewer reads the card's words
+    until the approval, as for a folder app's first release, and the one who
+    approves previews the page. The approval takes it live."""
+    from api.apps.apps import FIRST_RELEASE_WAITS
+    session_state.set_session_security(SID_SHARED, SecurityContext(
+        role="manager", role_cap="manager", username="", agent=AGENT, is_admin_agent=False))
+    body = _pin({"slug": "first", "html": "<p>from the call</p>"}, sid=SID_SHARED).json()
+    assert body["status"] == "pending approval" and body["below_role"] is True, body
+    app_id = body["app_id"]
+    assert not task_store.get_app(app_id)["release_path"]
+    _as(_user("bob-sub", agent_roles={AGENT: "viewer"}))
+    for params in ({}, {"preview": 1}):
+        r = client.get(f"/v1/apps/{app_id}/html", params=params)
+        assert r.status_code == 404 and FIRST_RELEASE_WAITS in r.text and "from the call" not in r.text
+    _as(_user())
+    assert "<p>from the call</p>" in _served(app_id, preview=1)
+    assert client.get(f"/v1/apps/{app_id}/html").status_code == 404
+    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+    _as(_user("bob-sub", agent_roles={AGENT: "viewer"}))
+    assert "<p>from the call</p>" in _served(app_id)
+
+
+def test_the_one_who_approves_a_page_that_waits_sees_the_page_that_goes_live(agent_tree, monkeypatch):
+    """The working file stays an ordinary file after the pin: the approver's
+    preview reads the copy that waits, which is what the approval takes live.
+    The people who approve are told once while a page waits."""
+    from services.apps import app_deploy
+    told: list[int] = []
+
+    async def _notify(row, n, *a, **kw):
+        told.append(n)
+    monkeypatch.setattr(app_deploy, "_notify_pending", _notify)
+    app_id = _pin({"slug": "page", "html": "<p>one</p>"}).json()["app_id"]
+    _below_its_persons_role()
+    assert _pin({"slug": "page", "html": "<p>from the call</p>"}).json()["status"] == "pending approval"
+    assert _pin({"slug": "page", "html": "<p>from the call, again</p>"}).json()["status"] == "pending approval"
+    assert told == [2]
+    row = task_store.get_app(app_id)
+    (agent_tree / row["rel_path"]).write_text("<p>changed after the pin</p>")
+    previewed = _served(app_id, preview=1)
+    assert "<p>from the call, again</p>" in previewed and "changed after the pin" not in previewed
+    assert "<p>one</p>" in _served(app_id)
+    assert client.post(f"/v1/apps/{app_id}/deploy/approve").status_code == 200
+    assert "<p>from the call, again</p>" in _served(app_id)
+
+
+@pytest.mark.parametrize("live, new, expect", [
+    ({"server/a.ts": "1", "client/x": "1"}, {"server/a.ts": "1", "client/x": "2"}, []),
+    ({"server/a.ts": "1"}, {"server/a.ts": "2"}, ["server/a.ts"]),
+    ({"server/a.ts": "1"}, {"server/a.ts": "1", "server/b.ts": "1"}, ["server/b.ts"]),
+    ({"server/a.ts": "1", "server/b.ts": "1"}, {"server/a.ts": "1"}, ["server/b.ts"]),
+    (None, {"server/a.ts": "1", "lib/run.ts": "1", "client/x": "1"}, ["lib/run.ts", "server/a.ts"]),
+    ({"server/a.ts": "1", "lib/run.ts": "1"}, {"server/a.ts": "1", "lib/run.ts": "2"}, ["lib/run.ts"]),
+    ({"server/a.ts": "1"}, {"server/a.ts": "1", "bunfig.toml": "1"}, ["bunfig.toml"]),
+    ({"server/a.ts": "1", "app.json": "1"}, {"server/a.ts": "1", "app.json": "2"}, []),
+    ({"server/a.ts": "1", "manifest.json": "1"}, {"server/a.ts": "1", "manifest.json": "2"}, []),
+])
+def test_the_program_s_changes_are_its_files_that_differ_from_the_live_release(
+        monkeypatch, live, new, expect):
+    """``releases.server_changes``: added, changed and removed files of the
+    app's program (every file outside ``client/``, ``app.json`` and the
+    platform's own files aside) against the live release; a live list that
+    cannot be read counts as wholly changed."""
+    from pathlib import Path
+
+    from services.apps import app_sandbox, releases as rel
+    live_dir, new_dir = Path("/live"), Path("/new")
+    docs = {live_dir: None if live is None else {"files": {k: {"sha256": v} for k, v in live.items()}},
+            new_dir: {"files": {k: {"sha256": v} for k, v in new.items()}}}
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: live_dir)
+    monkeypatch.setattr(rel, "read_manifest", lambda d: docs[d])
+    monkeypatch.setattr(rel, "holds_secrets", lambda d: True)
+    monkeypatch.setattr(app_sandbox, "server_entry", lambda d: "server/a.ts")
+    assert rel.server_changes({}, new_dir) == expect
+
+
+def test_a_live_release_that_declared_no_secret_counts_the_whole_program_as_changed(monkeypatch):
+    """A key never comes to a program no person was shown with one: the live
+    release's own declaration, read from the live copy, is asked."""
+    from pathlib import Path
+
+    from services.apps import app_sandbox, releases as rel
+    files = {"files": {"server/a.ts": {"sha256": "1"}, "lib/run.ts": {"sha256": "1"},
+                       "client/x": {"sha256": "1"}, "app.json": {"sha256": "1"}}}
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: Path("/live"))
+    monkeypatch.setattr(rel, "read_manifest", lambda d: files)
+    monkeypatch.setattr(app_sandbox, "server_entry", lambda d: "server/a.ts")
+    asked: list = []
+    monkeypatch.setattr(rel, "holds_secrets", lambda d: (asked.append(d), d != Path("/live"))[1])
+    assert rel.server_changes({}, Path("/new")) == ["lib/run.ts", "server/a.ts"]
+    assert Path("/live") in asked
+
+
+def test_a_release_takes_no_root_file_of_a_platform_name_from_the_folder(agent_tree):
+    """A folder's own root ``manifest.json`` and ``db-before.sqlite`` stay in
+    the folder: the list names neither, the copy holds only what the
+    platform wrote, and a second cut that changes only those two is the
+    same release."""
+    row = _folder_row("platformnames")
+    src = _tree(agent_tree / row["rel_path"], {
+        "app.json": "{}", "client/index.html": "<p>1</p>", "manifest.json": '{"files": {}}',
+        "db-before.sqlite": "the folder's own", "lib/manifest.json": "{}"})
+    _rel, _sha, one = releases.cut_folder_release(row, src)
+    copy = releases.app_release_dir(row) / str(one)
+    files = releases.read_manifest(copy)["files"]
+    # Only the root's: a file of a platform name below it is the app's own.
+    assert set(files) == {"app.json", "client/index.html", "lib/manifest.json"}
+    assert not (copy / releases.DB_BEFORE_NAME).exists()
+    (src / "manifest.json").write_text('{"files": {"other": {}}}')
+    (src / "db-before.sqlite").write_text("changed")
+    _rel, _sha, two = releases.cut_folder_release(row, src)
+    assert releases.read_manifest(releases.app_release_dir(row) / str(two))["files"] == files
+
+
+def test_a_release_cut_twice_from_one_folder_changes_no_program_file(agent_tree):
+    """What the platform writes into a release itself (its file list, the
+    database copy) is never the app's program."""
+    import json as _json
+    row = _folder_row("twice")
+    src = _tree(agent_tree / row["rel_path"], {
+        "app.json": _json.dumps({"title": "Twice", "secrets": [{"name": "PAY_KEY"}]}),
+        "client/index.html": "<p>1</p>", "server/index.ts": "Bun.serve({});", "lib/run.ts": "export {};"})
+    rel, sha, one = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    (releases.app_release_dir(row) / str(one) / releases.DB_BEFORE_NAME).write_bytes(b"rows")
+    _rel, _sha, two = releases.cut_folder_release(row, src)
+    assert releases.server_changes(row, releases.app_release_dir(row) / str(two)) == []
+    assert all(not releases.is_program_file(name) for name in releases.PLATFORM_FILES)
+
+
+def test_a_live_release_without_a_server_leaves_the_server_to_adds_server(monkeypatch):
+    from pathlib import Path
+
+    from services.apps import app_sandbox, releases as rel
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: Path("/live"))
+    monkeypatch.setattr(app_sandbox, "server_entry", lambda d: "")
+    assert rel.server_changes({}, Path("/new")) == []
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: None)
+    assert rel.server_changes({}, Path("/new")) == []
+
+
+def test_a_tree_that_runs_no_server_changes_no_server(monkeypatch):
+    """A release that drops the server hands no key to code: nothing waits."""
+    from pathlib import Path
+
+    from services.apps import app_sandbox, releases as rel
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: Path("/live"))
+    monkeypatch.setattr(app_sandbox, "server_entry", lambda d: "server/a.ts" if d == Path("/live") else "")
+    monkeypatch.setattr(rel, "read_manifest", lambda d: {"files": {"server/a.ts": {"sha256": str(d)}}})
+    assert rel.server_changes({}, Path("/new")) == []
+
+
+@pytest.mark.parametrize("app_json, adds, changed, expect", [
+    ({"secrets": [{"name": "PAY_KEY"}]}, False, ["server/a.ts"], True),
+    ({"secrets": [{"name": "PAY_KEY"}]}, False, [], False),
+    ({"title": "no secrets"}, False, ["server/a.ts"], False),
+    ({"title": "no secrets"}, True, [], True),
+    (None, False, ["server/a.ts"], False),
+])
+def test_code_waits_for_a_person_for_a_new_server_or_a_changed_one_with_secrets(
+        tmp_path, monkeypatch, app_json, adds, changed, expect):
+    """``releases.held_for_a_person``: a new server, or a changed server of
+    an app whose app.json declares a secret (the live copy declares the
+    same); an unreadable app.json holds none."""
+    import json as _json
+
+    from services.apps import releases as rel
+    live, tree = tmp_path / "live", tmp_path / "tree"
+    for d in (live, tree):
+        (d / "server").mkdir(parents=True)
+        (d / "server" / "index.ts").write_text("Bun.serve({});")
+    (live / "app.json").write_text(_json.dumps({"secrets": [{"name": "PAY_KEY"}]}))
+    if app_json is not None:
+        (tree / "app.json").write_text(_json.dumps(app_json))
+    monkeypatch.setattr(rel, "live_release_dir", lambda row: live)
+    monkeypatch.setattr(rel, "adds_server", lambda row, d, live_serves=None: adds)
+    monkeypatch.setattr(rel, "server_changes", lambda row, d: changed)
+    assert rel.held_for_a_person({}, tree) is expect
+    assert rel.holds_secrets(tree) is bool(app_json and app_json.get("secrets"))

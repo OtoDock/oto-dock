@@ -1,15 +1,15 @@
 // Late-arriving texture application for the 3D map — extracted so it is
 // unit-testable without a WebGL context (same reason as layout.ts/gestures.ts).
 //
-// The failure class this guards (operator live-hit 2026-08-16, "the wooden
-// base sometimes never finalizes its texture"): the map loads its heavy
-// assets progressively, and the walnut slabs read `tex.wood` at BUILD time.
-// The sky swaps itself in from its own loader callback, and the grass rides
-// an `assetsTick` that re-runs the environment effect — but the slabs live in
-// the dynamic effect, which has no such dep. So a wood texture that lands
-// after the slabs are built has nothing to re-run, and every base keeps its
-// flat fallback tint until some unrelated rebuild (paging to another
-// department, an activity refetch) happens to read the texture again.
+// The failure this guards (a wooden base that never finalizes its texture): the
+// map loads its heavy assets progressively, and the walnut slabs read
+// `tex.wood` at BUILD time. The sky swaps itself in from its own loader
+// callback, and the grass rides an `assetsTick` that re-runs the environment
+// effect — but the slabs live in the dynamic effect, which has no such dep. So
+// a wood texture that lands after the slabs are built has nothing to re-run,
+// and every base keeps its flat fallback tint until some unrelated rebuild
+// (paging to another department, an activity refetch) happens to read the
+// texture again.
 //
 // Rather than rebuild the whole dynamic scene on a texture arrival — that
 // tears down every agent chip's CSS3D DOM mid-load, which is exactly the
@@ -84,8 +84,8 @@ export function makeGlowTexture(): THREE.CanvasTexture | null {
 }
 
 /** Pre-load background: deep blue-green night (matches the panorama's tones
- * while it fetches — NOT the round-7 indigo). Bloom needs an OPAQUE scene,
- * so this is a texture, not a transparent clear. */
+ * while it fetches). Bloom needs an OPAQUE scene, so this is a texture, not
+ * a transparent clear. */
 export function makeBackgroundTexture(): THREE.CanvasTexture | null {
   const c = document.createElement('canvas')
   c.width = c.height = 512
@@ -148,9 +148,8 @@ export function makeGrassBladeTexture(): THREE.CanvasTexture | null {
 }
 
 /** One-time stylesheet for card activity — the PresenceHalo grammar on the
- * map, round 7: NO colored box-shadows anywhere (the operator killed the
- * "colored shadow" look) — activity lives in the BORDER (breathing alpha)
- * and the small chip pulse; fresh cards fade in. */
+ * map: NO colored box-shadows anywhere — activity lives in the BORDER
+ * (breathing alpha) and the small chip pulse; fresh cards fade in. */
 export function ensureMapStyles() {
   const prev = document.getElementById('odk-map-styles')
   if (prev) prev.remove()

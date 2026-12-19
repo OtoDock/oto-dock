@@ -859,6 +859,21 @@ class TestProvenance:
         assert "personal-assistant" not in state
         assert state.get("local:personal-assistant") == ["personal-assistant"]
 
+    def test_an_app_reads_a_local_template_as_local(self, tmp_path, monkeypatch, temp_db):
+        """The template an app's ``setup.status`` names: a local template that
+        shares a catalog slug is ``local``, never the community's."""
+        app, agents_dir = _make_app(tmp_path, monkeypatch, sub=ADMIN_SUB, role="admin")
+        _write_template(_agent_root(agents_dir), slug="personal-assistant")
+        resp = TestClient(app).post(
+            "/v1/agents/install-from-local-template",
+            json={"path": "/users/alice/workspace/personal-assistant"},
+        )
+        assert resp.status_code == 200, resp.text
+        from services.community.community_persona import template_origin
+        from storage.agents import agent_store
+        assert template_origin(agent_store.get_agent("personal-assistant")) == \
+            {"slug": "personal-assistant", "source": "local"}
+
     def test_later_joiner_seeding_still_works(self, tmp_path, monkeypatch, temp_db):
         """``community_template_data`` drives per-user seeding for users who
         attach after the install — the ``local:`` marker must not break it."""

@@ -30,7 +30,7 @@ from core.remote.satellite_connection import (
 def _cm_with(caps: dict | None = None) -> tuple[SatelliteConnectionManager, SatelliteConnection]:
     cm = SatelliteConnectionManager()
     conn = SatelliteConnection(machine_id="m-1", ws=None, satellite_version="0.5.168")
-    conn.capabilities = dict(caps or {"local_tunnel_port": 41000})
+    conn.capabilities = dict(caps or {"local_tunnel_port": 41000, "tunnel_ok": True})
     tunnel_state.seed(conn, conn.capabilities)
     cm._connections["m-1"] = conn
     return cm, conn
@@ -60,12 +60,23 @@ def test_the_fields_are_read_bounded_and_typed():
 
 
 @pytest.mark.asyncio
-async def test_an_older_satellites_heartbeat_changes_nothing():
+async def test_a_heartbeat_with_no_link_fields_changes_nothing():
     cm, conn = _cm_with()
     caps = await _heartbeat(cm, load={}, active_sessions=0)
     assert conn.tunnel_ok is True and cm.tunnel_ok("m-1") is True
     assert cm.tunnel_port("m-1") == 41000
     assert caps == []
+
+
+@pytest.mark.parametrize("reported", [None, "yes"])
+def test_a_sign_in_that_reports_no_readable_link_state_reads_the_link_as_down(reported):
+    """Every program at the floor reports ``tunnel_ok`` at its sign-in: an
+    absent or unreadable one fails closed, and new sessions there wait for
+    a heartbeat that says the link answers."""
+    caps = {"local_tunnel_port": 41000, **({"tunnel_ok": reported} if reported is not None else {})}
+    cm, conn = _cm_with(caps)
+    assert conn.tunnel_ok is False and cm.tunnel_ok("m-1") is False
+    assert conn.tunnel_down_since is not None
 
 
 @pytest.mark.asyncio
@@ -183,8 +194,10 @@ async def test_a_connection_seeds_the_link_from_its_auth_capabilities():
             "last_tunnel_error": "could not listen again"})
         assert cm.tunnel_ok("m-1") is False
         assert cm.get_connection("m-1").tunnel_error == "could not listen again"
-        await cm.register("m-2", MagicMock(close=AsyncMock()), {"local_tunnel_port": 41001})
+        await cm.register("m-2", MagicMock(close=AsyncMock()), {"local_tunnel_port": 41001, "tunnel_ok": True})
         assert cm.tunnel_ok("m-2") is True
+        await cm.register("m-3", MagicMock(close=AsyncMock()), {"local_tunnel_port": 41002})
+        assert cm.tunnel_ok("m-3") is False
         assert await cm.drain_persists()
 
 

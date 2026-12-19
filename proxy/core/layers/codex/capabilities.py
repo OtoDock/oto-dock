@@ -24,7 +24,7 @@ _CODEX_CAPABILITIES = LayerCapabilities(
     supports_plan_mode=True,          # `plan` mode → read-only sandbox + codex's
                                       # `plan` collaboration mode (turn/start's
                                       # collaborationMode); a turn's `plan`
-                                      # item becomes the review card (CODEX.md)
+                                      # item becomes the review card
     supports_todos=True,
     supports_subagents=True,          # collabAgentToolCall → SUBAGENT_START/END (0.5)
     supports_context_compression=False,
@@ -92,6 +92,7 @@ _CODEX_CAPABILITIES = LayerCapabilities(
         event_queue_depth=4096,               # the router delivers between-turns terminal exits OOB — a drop is correctness-bearing
         interactive_submit_backstop=False,    # the Ratatui TUI takes the single Enter under ConPTY
         interactive_reports_model=True,       # a main turn_context on another model, same mode
+        question_keys="yan",                  # the approval question's yes, always and no
         installed_name="codex",               # installed_clis wire value — frozen
     ),
     behaviour=BehaviourProfile(
@@ -106,7 +107,7 @@ _CODEX_CAPABILITIES = LayerCapabilities(
         provider_pinned_per_session=True,     # model_provider is fixed in config.toml at spawn
         supports_steer=True,                  # turn/steer
         supports_compact=True,                # thread/compact/start
-        supports_interrupt_for_queued=False,  # an engine with steer never reaches the queue branch
+        supports_interrupt_for_queued=False,  # no stop-and-send: a queued message waits for the reply's end
         supports_background_commands=True,  # a background terminal (unified_exec)
         supports_step_descriptions=False,  # a command carries none
         # The vendor promises no lifetime. A thread idle up to 70 minutes read its
@@ -135,6 +136,13 @@ _CODEX_CAPABILITIES = LayerCapabilities(
         # so a repository cloned into the workspace is never on that path.
         repository_instruction_files=("AGENTS.md", "CLAUDE.md"),
         start_context_door="hook",
+        # Code mode calls a tool from the model's own script, and its audio()
+        # helper puts an audio block in the next request as sound; printed, the
+        # result goes as text. Measured offline on 0.177.4 (W1, I1, F4).
+        tool_sound_forward=(
+            "In your script hand it on with audio(r.content[0]) and read this text with "
+            "text(r.content[r.content.length - 1].text); never print r itself. "
+            "With frames, hand the picture on with image(r.content[1])."),
     ),
     model_policy=ModelPolicy(
         default_model="gpt-6.2-sol",          # tier 2; Astra (tier 1) is offered, never defaulted
@@ -161,6 +169,15 @@ _CODEX_CAPABILITIES = LayerCapabilities(
             links=("sessions", "skills", "prompts", "thread-writer-locks", "rules", "archived_sessions"),
             own_files=("auth.json", "config.toml", "hooks.json", "models.json"),
             seed=(("installation_id", ()),),
+            # Codex reads the ``.codex`` folder of its working folder as the
+            # project's when that folder is not CODEX_HOME: a store's
+            # settings and hooks would run every hook twice and add another
+            # session's tools. A sign-in or a model catalog there is an
+            # earlier session's copy that nothing reads. Codex reads the first
+            # two as its project's, so they hold a readable neutral content (an
+            # empty hooks file makes the pinned Codex warn at every start).
+            store_leftovers=(("config.toml", ""), ("hooks.json", "{}"), ("auth.json", None),
+                             ("models.json", None)),
         ),
     ),
     usage=UsageProfile(

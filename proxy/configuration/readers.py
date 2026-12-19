@@ -1,10 +1,10 @@
 """How a config value is written, and which keys config.env may hold.
 
-The yes/no and number rules every ``config.py`` key is parsed by, and the key
-registry the unknown-key warning at the end of ``config.py`` checks the file
-against. ``config`` re-exports the public names; the reads themselves
-(``_cfg`` and the file it reads) stay there, beside the code that writes the
-file.
+The yes/no and number rules every key of ``config.py`` and its ``config_*``
+pieces is parsed by, and the key registry the unknown-key warning at the end
+of ``config.py`` checks the file against. ``config`` re-exports the public
+names; the reads themselves (``_cfg`` and the file it reads) are in
+``config_env``, the code that writes the file in ``config``.
 """
 
 import os
@@ -79,7 +79,7 @@ def _parse_float(key: str, raw: str, default: float, minimum: float | None = Non
 # ---------------------------------------------------------------------------
 # The keys config.env may hold
 # ---------------------------------------------------------------------------
-# Keys config.py reads that config.env.example does not document, with the
+# Keys config.py and its pieces read that config.env.example does not document, with the
 # reason (tests/config/test_config_keys.py holds every other _cfg key to the
 # example): generated and persisted by the proxy itself, set by the compose
 # files for the container, a developer's knob, or set only on an install
@@ -104,7 +104,8 @@ INTERNAL_CONFIG_KEYS: frozenset[str] = frozenset({
     "OTODOCK_PROXY_IMAGE",        # set by the compose file: the image this proxy runs (empty in the build overlay)
     "OTODOCK_CREDENTIAL_EXIT",  # never released and no longer obeyed: read to say so once at boot
     "OTODOCK_CLOUD",            # marks an install OtoDock runs itself; a self-hosted install never sets it
-    "OTODOCK_LICENSE_KEY",      # the license seed of an install OtoDock runs itself; elsewhere the dashboard takes the key
+    "OTODOCK_LICENSE_KEY",      # the license seed of a managed self-hosted install; elsewhere the dashboard takes the key
+    "OTODOCK_LICENSE_PUSH_TOKEN",  # the key OtoDock's controller pushes a hosted install's licence with
     "OTODOCK_COMPUTE_SESSIONS",  # never released and no longer obeyed: read to say so once at boot
 })
 # Keys read after import, through a function, so _CFG_KEYS_READ misses them.
@@ -133,7 +134,8 @@ FOREIGN_CONFIG_KEYS: frozenset[str] = frozenset({
     "OTODOCK_ENV_FILE", "OTODOCK_FILETOOLS_COLLABORA_URL", "OTODOCK_FILETOOLS_MEM_LIMIT", "OTODOCK_INTERNAL_SUBNET",
     "OTODOCK_NETWORK_SUBNET", "OTODOCK_PROXY_MEM_LIMIT", "OTODOCK_PROXY_PIDS_LIMIT",
     "OTODOCK_COMPUTE_ADDRESS", "OTODOCK_COMPUTE_MEM_LIMIT", "OTODOCK_COMPUTE_PIDS_LIMIT",
-    "OTODOCK_COMPUTE_PROXY_ADDRESS", "OTODOCK_COMPUTE_SUBNET",
+    "OTODOCK_COMPUTE_PROXY_ADDRESS", "OTODOCK_COMPUTE_SUBNET", "OTODOCK_RENDER_SUBNET",
+    "OTODOCK_RENDER_PROXY_ADDRESS", "OTODOCK_RENDER_MEM_LIMIT",
     "OTODOCK_SOCKETPROXY_SUBNET", "OTODOCK_VERSION", "OTO_PHONE_BIND", "POSTGRES_DB",
     "POSTGRES_IMAGE", "POSTGRES_PASSWORD", "POSTGRES_USER", "PROXY_BIND_IP", "TZ", "WAIT",
     "PYTHON_IMAGE", "NODE_IMAGE",

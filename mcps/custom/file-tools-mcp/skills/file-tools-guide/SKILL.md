@@ -249,7 +249,7 @@ not in the tool's internals.
 `read_document` reports pages with no text layer as scanned. Read them with
 your own eyes: `screenshot_document` takes up to ten pages per call, and
 `dpi: 300` keeps handwriting and fine print readable. A batch can stop
-short on its picture budget; the result names the page to continue from.
+short on its picture budget or its time; the result names the page to continue from.
 OCR (`edit_pdf`'s `ocr`) only makes printed text searchable: always set
 `language` (`ell+eng` for Greek and English), and expect a long document to
 take minutes. Work on a copy when the original must stay as it is.

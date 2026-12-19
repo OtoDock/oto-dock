@@ -1,0 +1,171 @@
+{
+ "cases": [
+  {
+   "case": "acked",
+   "result": {
+    "alive": true,
+    "command_id": "cmd-ok",
+    "status": "ok",
+    "type": "ack"
+   },
+   "the_frame_after": {
+    "command_id": "cmd-ok",
+    "session_id": "s-1",
+    "type": "probe_ok"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-ok",
+     "session_id": "s-1",
+     "type": "probe_ok"
+    }
+   ]
+  },
+  {
+   "case": "acked, an id of its own",
+   "result": {
+    "alive": true,
+    "command_id": "<cmd1>",
+    "status": "ok",
+    "type": "ack"
+   },
+   "the_frame_after": {
+    "command_id": "<cmd1>",
+    "type": "probe_ok"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "<cmd1>",
+     "type": "probe_ok"
+    }
+   ]
+  },
+  {
+   "case": "nacked",
+   "error": [
+    "CommandRefused",
+    "Satellite command error: disk full"
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-err",
+    "type": "probe_err"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-err",
+     "type": "probe_err"
+    }
+   ]
+  },
+  {
+   "case": "nacked with no error",
+   "error": [
+    "CommandRefused",
+    "Satellite command error: unknown"
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-err-bare",
+    "type": "probe_err_bare"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-err-bare",
+     "type": "probe_err_bare"
+    }
+   ]
+  },
+  {
+   "case": "refused for the machine's memory",
+   "error": [
+    "RuntimeError",
+    "This computer has 300 MB free; the session waits."
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-mem",
+    "type": "probe_mem"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-mem",
+     "type": "probe_mem"
+    }
+   ]
+  },
+  {
+   "case": "refused for memory, no sentence",
+   "error": [
+    "RuntimeError",
+    "This computer is low on memory."
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-mem-bare",
+    "type": "probe_mem_bare"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-mem-bare",
+     "type": "probe_mem_bare"
+    }
+   ]
+  },
+  {
+   "case": "refused for a disk that is not connected",
+   "error": [
+    "CommandRefused",
+    "The agent's folder on this computer is on a disk that is not connected. Connect the disk and try again."
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-away",
+    "type": "probe_away"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-away",
+     "type": "probe_away"
+    }
+   ]
+  },
+  {
+   "case": "never answered",
+   "error": [
+    "CommandUnanswered",
+    "Satellite sat-char command timeout (0.05s)"
+   ],
+   "the_frame_after": {
+    "command_id": "cmd-silent",
+    "type": "probe_silent"
+   },
+   "the_machine_read": [
+    {
+     "command_id": "cmd-silent",
+     "type": "probe_silent"
+    }
+   ]
+  },
+  {
+   "case": "acked by another machine",
+   "error": [
+    "CommandUnanswered",
+    "Satellite sat-char command timeout (0.2s)"
+   ],
+   "the_machine_read": [
+    {
+     "command_id": "cmd-other",
+     "type": "probe_silent"
+    }
+   ]
+  },
+  {
+   "case": "a machine not connected",
+   "error": [
+    "RuntimeError",
+    "Satellite sat-away not connected"
+   ]
+  },
+  {
+   "case": "a late ack of a finished command",
+   "sent": []
+  }
+ ],
+ "persisted": []
+}

@@ -78,7 +78,7 @@ def load(agent_name: str, *, channel: Iterable[str] = ()) -> OutsidePicks:
     settings = outside_store.get_settings(agent_name)
     knowledge = _knowledge_of(agent_name, settings)
     apps = tuple(app_id for app_id in outside_store.get_app_picks(agent_name)
-                 if not app_problem(_app_row(app_id), agent_name, knowledge))
+                 if not app_problem(_app_row(app_id), agent_name))
     return OutsidePicks(
         tools={name: ToolPick(row["access"], tuple(row["functions"])) for name, row in rows.items()},
         files_write=settings["files_access"] == READ_WRITE,
@@ -87,6 +87,13 @@ def load(agent_name: str, *, channel: Iterable[str] = ()) -> OutsidePicks:
         apps=apps,
         channel=frozenset(channel) | ({APPS_MCP} if apps else frozenset()),
     )
+
+
+def knowledge_of(agent_name: str) -> tuple[str, ...]:
+    """The agent's knowledge picks as a session reads them (:func:`load`'s
+    ``knowledge``), without the rest. Synchronous."""
+    from storage.agents import outside_store
+    return tuple(_knowledge_of(agent_name, outside_store.get_settings(agent_name)))
 
 
 def _knowledge_of(agent_name: str, settings: dict) -> list[str]:
@@ -102,35 +109,6 @@ def _knowledge_of(agent_name: str, settings: dict) -> list[str]:
             continue
         knowledge.append(pick)
     return knowledge
-
-
-# A link's visitors meet the folder rule on every request: the knowledge
-# picks are kept a moment per agent, so a page's burst costs one read.
-_KNOWLEDGE_TTL_S = 2.0
-_knowledge_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
-
-
-def link_refusal(row: dict) -> str:
-    """The folder a link's visitors may not see that ``row`` reads, "" when
-    its link may serve: only an app with a server is judged (a file app's
-    link reaches no platform method), against its agent's knowledge picks
-    as they stand (a manager's removal bites within a moment). Synchronous."""
-    import time
-
-    from services.apps import app_folders
-    from storage import db_apps
-    from storage.agents import outside_store
-    if not db_apps.app_kind_of(row).may_serve:
-        return ""
-    agent = row.get("agent") or ""
-    now = time.monotonic()
-    cached = _knowledge_cache.get(agent)
-    if cached and now - cached[0] < _KNOWLEDGE_TTL_S:
-        knowledge = cached[1]
-    else:
-        knowledge = tuple(_knowledge_of(agent, outside_store.get_settings(agent)))
-        _knowledge_cache[agent] = (now, knowledge)
-    return app_folders.outside_folder_problem(row, knowledge)
 
 
 #: The platform MCP that lets an outside session use the picked apps
@@ -191,10 +169,28 @@ def app_methods(row: dict) -> list[str]:
 
 
 def app_refusal(row: dict | None, agent_name: str) -> str:
+    """Why ``row`` cannot be added for the outside people of ``agent_name``
+    now, "" when it can: :func:`_standing_refusal`, and a release that says
+    what outside people reach (an app with no list keeps the picks it has,
+    serving nothing, and gains none)."""
+    from services.apps import outside_reach
+    refused = _standing_refusal(row, agent_name)
+    if refused:
+        return refused
+    if not outside_reach.may_open(cast("dict", row), outside_reach.PICK):
+        return NO_LIST_FOR_A_PICK
+    return ""
+
+
+NO_LIST_FOR_A_PICK = ("This app does not say what external identities may use yet. Ask the agent to add the "
+                      "list to the app first.")
+
+
+def _standing_refusal(row: dict | None, agent_name: str) -> str:
     """Why ``row`` cannot be opened to the outside people of ``agent_name``
     at all, "" when it can: an app with a server that the whole agent
     shares, standing on its apps."""
-    from storage import db_apps
+    from storage.apps import db_apps
     if not row or (row.get("agent") or "") != agent_name:
         return "This app is not an app of this agent."
     if row.get("username"):
@@ -206,24 +202,25 @@ def app_refusal(row: dict | None, agent_name: str) -> str:
     return ""
 
 
-def app_problem(row: dict | None, agent_name: str, knowledge) -> str:
+def app_problem(row: dict | None, agent_name: str) -> str:
     """Why a picked app gives an outside session nothing right now, "" when
-    it serves: :func:`app_refusal`, then approval, a method open to outside
-    people and the folder rule (``app_folders.outside_folder_problem``
-    against ``knowledge``, the picks' knowledge folders)."""
-    from services.apps import app_folders
+    it serves: :func:`_standing_refusal`, then approval, a release that serves
+    outside people (``outside_reach.serving``) and a method open to them."""
+    from services.apps import outside_reach
     from storage import database as task_store
-    refused = app_refusal(row, agent_name)
+    refused = _standing_refusal(row, agent_name)
     if refused:
         return refused
     row = cast("dict", row)
     if not task_store.app_actions_approved(row):
         return "This app waits for approval."
+    shut = outside_reach.shut_by(row)
+    if shut == outside_reach.NOLIST:
+        return "This app does not say what external identities may use, so it serves them nothing."
+    if shut:
+        return "This app has no release that can serve external identities right now."
     if not app_methods(row):
         return "This app opens nothing to external identities yet."
-    folder = app_folders.outside_folder_problem(row, knowledge)
-    if folder:
-        return f"This app reads a folder external identities may not see: {folder}."
     return ""
 
 
@@ -301,13 +298,24 @@ def a_call_can_get(manifest) -> bool:
 
 
 def read_only_functions(server_name: str) -> list[str]:
-    """The functions of ``server_name`` whose last listed labels say they
-    only read, sorted; empty for an unlisted server."""
+    """The functions of ``server_name`` Read only grants, by their last
+    listed labels (``reads_read_only``), sorted; empty for an unlisted
+    server."""
     from services.mcp import mcp_permissions
     return sorted(
         name for name in mcp_permissions.known_tools(server_name)
-        if mcp_permissions.reads_only(mcp_permissions.tool_hints(server_name, name))
+        if reads_read_only(server_name, name, mcp_permissions.tool_hints(server_name, name))
     )
+
+
+def reads_read_only(server_name: str, name: str, hints: dict | None) -> bool:
+    """Whether Read only grants a function with these labels: they say it
+    only reads, and no manifest rule rates it above ``open``, the tier such
+    a function takes. The manifest names what changes something, so a label
+    never opens a function its rule holds."""
+    from services.mcp import mcp_permissions
+    return (mcp_permissions.reads_only(hints)
+            and mcp_permissions.rule_tier(server_name, name) in (None, "open"))
 
 
 def server_key(manifest) -> str:
@@ -412,9 +420,8 @@ def labels_changed(server_name: str, old: Mapping[str, dict], new: Mapping[str, 
     The manifest name is the pick's key and the server key the labels'; the
     two differ only for a manifest with a ``server_name``, resolved here."""
     try:
-        from services.mcp import mcp_permissions
         from storage.agents import outside_store
-        reads = lambda labels: sorted(n for n, h in labels.items() if mcp_permissions.reads_only(h))
+        reads = lambda labels: sorted(n for n, h in labels.items() if reads_read_only(server_name, n, h))
         before, after = reads(old), reads(new)
         for mcp_name in _manifest_names_of(server_name):
             moved: dict[str, list[tuple[str, list[str]]]] = {}
@@ -484,30 +491,21 @@ def _notify_managers(agent_name: str, mcp_name: str, columns: list[tuple[str, li
     )
 
 
-def approval_refusal(row: dict) -> str:
-    """Why a release of ``row`` may not be approved, "" when it may: the app
-    serves outside people (its agent opened it to them, or it has a live
-    shared link) and its manifest names a folder they may not read
-    (``app_folders.outside_folder_problem`` against the agent's knowledge
-    picks). Only an app with a server is judged: a file app's link reaches
-    no platform method. Synchronous."""
-    from services.apps import app_folders
-    from storage import db_apps
-    from storage.agents import outside_store
-    from storage.sharing import share_store
-    if not db_apps.app_kind_of(row).may_serve:
-        return ""
-    picked = bool(outside_store.agents_with_app(row.get("id") or ""))
-    if not picked and not share_store.live_app_links(row.get("id") or ""):
-        return ""
-    folder = app_folders.outside_folder_problem(row, load(row.get("agent") or "").knowledge)
-    if not folder:
-        return ""
-    if picked:
-        return (f"This app is open to external identities, so it cannot read {folder}. Move what they may read "
-                f"into a knowledge folder added in {CARD_PLACE}. Or take the app off there first.")
-    return (f"This app has a shared link, so it cannot read {folder}. Move what visitors may read "
-            f"into a knowledge folder added in {CARD_PLACE}. Or stop the link first.")
+def approval_refusal(row: dict, approver_sub: str, lowers: bool = False, keys: bool = False) -> str:
+    """Why ``approver_sub`` may not approve the manifest on ``row``, "" when
+    they may: it takes away the list of what outside people reach while a
+    link or a pick stands (``outside_reach.approval_problem``), or the app
+    reads a workspace folder, is open to outside people and the approver is
+    no manager, or the release turns the app's approval switch off
+    (``lowers``) or brings the app's secrets to a changed program (``keys``)
+    and the approver is no manager (``outside_reach.manager_refusal``; ""
+    for a template's consent, which never stands for a manager: the deploy
+    holds a release with keys for one unless its person still decides the
+    app).
+    Synchronous."""
+    from services.apps import outside_reach
+    return outside_reach.approval_problem(row) or outside_reach.manager_refusal(row, approver_sub, lowers=lowers,
+                                                                                keys=keys)
 
 
 OUTSIDE_APP_CHANGE_NOTICE = "An app changed what external identities can use"

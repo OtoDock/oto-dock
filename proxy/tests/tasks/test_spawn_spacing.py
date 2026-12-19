@@ -286,3 +286,26 @@ def test_an_edit_during_the_wait_is_what_runs(spaced, monkeypatch):
 
     assert asyncio.run(go()).startswith("run-")
     assert ran == [("the edited prompt", "the edited prompt")]
+
+
+def test_starts_that_wait_share_one_dispatcher(monkeypatch):
+    """The gate's dispatcher handle is kept: three fires that wait for their
+    slot are released by one dispatcher."""
+    from core import background
+    monkeypatch.setattr(config, "TASK_SPAWN_SPACING_SECONDS", 10)
+
+    async def creator(_task_id):
+        return "u-1"
+    monkeypatch.setattr(firing, "_creator_of", creator)
+
+    async def scene():
+        waits = [asyncio.ensure_future(firing._spawn_spacing_gate(t)) for t in ("t1", "t2", "t3")]
+        for _ in range(200):
+            if waits[0].done():
+                break
+            await asyncio.sleep(0.005)
+        live = background.running("spacing-gate")
+        await background.cancel_all(grace=0.1, timeout=0.5)
+        await asyncio.gather(*waits, return_exceptions=True)
+        return len(live)
+    assert asyncio.run(scene()) == 1

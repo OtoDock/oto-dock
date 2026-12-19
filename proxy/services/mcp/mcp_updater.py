@@ -63,6 +63,16 @@ def auto_update_enabled() -> bool:
     return task_store.get_platform_setting("mcp_auto_update_enabled") != "0"
 
 
+#: The weekly update of community skills: a setting of its own, on when
+#: unset; it reads no other switch.
+SKILLS_SWITCH = "community_skills_auto_update_enabled"
+
+
+def skills_auto_update_enabled() -> bool:
+    """Weekly automatic skill updates, default ON, independent of the MCP switch."""
+    return task_store.get_platform_setting(SKILLS_SWITCH) != "0"
+
+
 # ---------------------------------------------------------------------------
 # Local hold marker (out-of-band deploys)
 # ---------------------------------------------------------------------------
@@ -580,6 +590,7 @@ async def _pinned_axis(manifests: dict, catalog: dict, source_changes: dict,
     against the catalog's version and manifest. Fills ``results``; answers
     how many it checked."""
     from services.community import community_catalog, community_installer
+    from services.containers import state as tool_state
     from services.mcp import mcp_installer
 
     # Catalog-pinned MCPs — a container (its image tag) and a git+ source (its
@@ -648,6 +659,14 @@ async def _pinned_axis(manifests: dict, catalog: dict, source_changes: dict,
                 "MCP %s: installed %s is ahead of the catalog %s; left alone",
                 name, m.version, latest,
             )
+        if name not in results and _mt.is_container(m.server) and tool_state.of(name).failed == tool_state.NO_IMAGE:
+            # Its last start (an update's own among them) found no image: the
+            # Update fetches it again. The mark is in memory, so after a
+            # restart the tool's next start sets it again.
+            results[name] = {
+                "current": m.version, "latest": m.version,
+                "registry": kind, "package": name, "reason": "image",
+            }
         if name in results and is_held(m):
             results[name]["held"] = True
         if kind == "git" and name in results and entry is not None:
@@ -859,7 +878,7 @@ async def _update_node_python_mcp(name: str, manifest, *, settled_only: bool = F
 
     parsed = mcp_installer.parse_source(manifest.server.source)
     if not parsed or parsed.registry not in ("npm", "pypi"):
-        raise HTTPException(400, "MCP has no updatable source (npm/pypi)")
+        raise HTTPException(400, "This MCP has no source that can be updated, such as npm or PyPI.")
     registry, package = parsed.registry, parsed.package
     cur = manifest.version
 
@@ -918,7 +937,7 @@ async def _update_node_python_mcp(name: str, manifest, *, settled_only: bool = F
     return result
 
 
-async def update_one(name: str, *, settled_only: bool = False) -> dict:
+async def update_one(name: str, *, settled_only: bool = False, unattended: bool = False) -> dict:
     """Update a single MCP, holding the per-MCP install lock so it can't race a
     concurrent install/update of the same MCP.
 
@@ -950,7 +969,9 @@ async def update_one(name: str, *, settled_only: bool = False) -> dict:
             # Converge to the skills catalog (idempotent reinstall — the
             # generic runtime-none path below would 400 on "no source").
             from services.community import skills_installer
-            result = await skills_installer.install_skill_package_from_catalog(name)
+            # Unattended (the weekly job): a version that is more than its
+            # skills' text waits for an admin (skills_installer.WaitsForAdmin).
+            result = await skills_installer.install_skill_package_from_catalog(name, unattended=unattended)
         elif container:
             result = await _update_docker_mcp(name)
         elif _is_git(manifest):
@@ -960,7 +981,7 @@ async def update_one(name: str, *, settled_only: bool = False) -> dict:
                 if entry is None or not community_installer.git_ref_is_commit(entry.get("source")):
                     raise HTTPException(
                         409, f"'{name}' builds from a git source the catalog does not pin to a "
-                             "commit: automatic updates never build a tag or a branch",
+                             "commit. Automatic updates never build a tag or a branch.",
                     )
             # The catalog install refuses a ref that is not a commit, which
             # also covers a catalog that moved since the check above.
@@ -1122,21 +1143,28 @@ def start_update(name: str) -> dict:
     return {"status": "started", "name": name}
 
 
-async def run_update(name: str, *, settled_only: bool = False) -> dict:
+async def run_update(name: str, *, settled_only: bool = False, unattended: bool = False) -> dict:
     """Run the update of ``name`` as a job and await it (the weekly job).
     Raises ``UpdateAlreadyRunning`` while another one runs, and whatever
     ``update_one`` raises."""
     job = _register(name)
-    result = await _drive(job, settled_only=settled_only, raise_errors=True)
+    result = await _drive(job, settled_only=settled_only, raise_errors=True, unattended=unattended)
     return cast("dict", result)
 
 
-async def _drive(job: UpdateJob, *, settled_only: bool, raise_errors: bool) -> dict | None:
+async def _drive(job: UpdateJob, *, settled_only: bool, raise_errors: bool,
+                 unattended: bool = False) -> dict | None:
+    from services.community.skills_installer import WaitsForAdmin
     try:
-        result = await update_one(job.name, settled_only=settled_only)
+        result = await update_one(job.name, settled_only=settled_only, unattended=unattended)
     except asyncio.CancelledError:
         _finish(job, JOB_FAILED, "The update stopped with the server.")
         raise
+    except WaitsForAdmin as waits:
+        _finish(job, JOB_DONE, f"{waits.name} {waits.version} waits for an admin: {waits.reason}.")
+        if raise_errors:
+            raise
+        return None
     except HTTPException as e:
         _finish(job, JOB_FAILED, str(e.detail))
         if raise_errors:
@@ -1183,8 +1211,9 @@ def job_state() -> dict:
 # Auto-update targeting + in-use detection (weekly job helpers)
 # ---------------------------------------------------------------------------
 
-def community_targets() -> list:
-    """Installed community MCPs the weekly job may update.
+def community_targets(*, mcps: bool = True, skills: bool = True) -> list:
+    """Installed community MCPs (``mcps``) and skill packages (``skills``)
+    the weekly job may update, each kind by its own switch.
 
     Local/core + custom MCPs ship with the platform → out of scope.
     """
@@ -1193,9 +1222,10 @@ def community_targets() -> list:
         # Skill packages update from the skills catalog on every tier (pure
         # file converge — no docker/pool concerns).
         if m.category == "skill":
-            out.append(m)
+            if skills:
+                out.append(m)
             continue
-        if m.category != "community":
+        if m.category != "community" or not mcps:
             continue
         out.append(m)
     return out

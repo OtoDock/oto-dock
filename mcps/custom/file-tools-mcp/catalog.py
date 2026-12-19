@@ -116,7 +116,8 @@ class KeySpec:
 class OpSpec:
     """One operation: its handler ``(job, ctx, op) -> None``, its keys, the
     help group it belongs to, the groups of keys of which at least one must
-    be given (``one_of``), its other spellings, its help text, the examples
+    be given (``one_of``), the groups of keys of which at most one may be
+    given (``exclusive``), its other spellings, its help text, the examples
     the key-coverage contract runs (after ``setup``), whether it writes side
     files only, and whether its handler reads the operation whole (iterates
     it: safe, since a resolved operation holds declared keys only, and
@@ -127,6 +128,7 @@ class OpSpec:
     keys: tuple[KeySpec, ...]
     group: str
     one_of: tuple[tuple[str, ...], ...] = ()
+    exclusive: tuple[tuple[str, ...], ...] = ()
     aliases: tuple[str, ...] = ()
     note: str = ""
     detail: str = ""
@@ -242,10 +244,10 @@ class Catalog:
                 if alias in mapping and mapping[alias] != target:
                     raise ValueError(f"{self.tool}: '{spec.name}': the format alias '{alias}' collides with a key")
                 mapping.setdefault(alias, target)
-        declared = {m for group in spec.one_of for m in group}
-        missing = declared - set(specs)
-        if missing:
-            raise ValueError(f"{self.tool}: '{spec.name}': one_of names undeclared keys {sorted(missing)}")
+        for field_name, groups in (("one_of", spec.one_of), ("exclusive", spec.exclusive)):
+            missing = {m for group in groups for m in group} - set(specs)
+            if missing:
+                raise ValueError(f"{self.tool}: '{spec.name}': {field_name} names undeclared keys {sorted(missing)}")
         return mapping, specs
 
     def key_spec(self, op_name: str, key: str) -> KeySpec:
@@ -349,6 +351,7 @@ class Catalog:
                                         require_resolved_paths=require_resolved_paths)
             self._check_required(spec.keys, spec.one_of, keys, location="", naming_key=naming_key,
                                  op_name=name)
+            self._check_exclusive(spec, keys)
         except OpError as exc:
             exc.op = exc.op or name
             raise
@@ -404,6 +407,16 @@ class Catalog:
                           f"{', '.join(missing)}", hint=hint, op=op_name)
         if unmet:
             raise OpError(Code.ONE_OF, "give " + "; and ".join(unmet), op=op_name)
+
+    def _check_exclusive(self, spec: OpSpec, given: dict) -> None:
+        for group in spec.exclusive:
+            both = [m for m in group if m in given]
+            if len(both) > 1:
+                specs = self._key_specs[spec.name]
+                said = " or ".join(both) if len(both) == 2 else ", ".join(both[:-1]) + f" or {both[-1]}"
+                hint = " ".join(f"{m}: {specs[m].help}." for m in both if specs[m].help)
+                raise OpError(Code.ONE_OF, f"give {said}, not {'both' if len(both) == 2 else 'several'}",
+                              hint=hint, op=spec.name)
 
     # ---------------------------------------------------------------- types
 
@@ -702,6 +715,8 @@ class Catalog:
         line = ", ".join(parts) if parts else "(no keys)"
         if spec.one_of:
             line += " — one of " + "; ".join(" | ".join(group) for group in spec.one_of) + " required"
+        if spec.exclusive:
+            line += " — at most one of " + "; ".join(" | ".join(group) for group in spec.exclusive)
         return line
 
     def help(self, op_name: str | None = None) -> str:

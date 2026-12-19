@@ -553,6 +553,45 @@ def test_detect_available_updates_reports_a_docker_manifest_change(tmp_path, mon
     assert "camoufox" not in out["updates"]
 
 
+def test_a_docker_tool_whose_last_start_found_no_image_is_offered_the_update_again(tmp_path, monkeypatch):
+    """No image is looked up: only the mark of its last failed start. A
+    newer version's offer stays that offer, and a start that works ends it."""
+    from services.containers import state
+    from services.mcp import mcp_registry, mcp_updater
+
+    installed = {"name": "camoufox", "version": "0.0.74", "category": "community",
+                 "server": {"runtime": "docker", "image": "ghcr.io/otodock/camoufox:0.0.74",
+                            "source": "docker:camoufox"}}
+    (tmp_path / "manifest.json").write_text(json.dumps(installed), encoding="utf-8")
+    manifest = SimpleNamespace(
+        name="camoufox", category="community", version="0.0.74", mcp_dir=tmp_path,
+        server=SimpleNamespace(runtime="docker", source="docker:camoufox", version_constraint=""),
+    )
+    monkeypatch.setattr(mcp_registry, "get_all_manifests", lambda: {"camoufox": manifest})
+    catalog = {"mcps": [{"name": "camoufox", "version": "0.0.74", "runtime": "docker",
+                         "manifest_hash": community_catalog.normalized_manifest_hash(installed)}]}
+    monkeypatch.setattr(community_catalog, "fetch_registry", AsyncMock(return_value=catalog))
+    monkeypatch.setattr(community_catalog, "fetch_skills_registry", AsyncMock(return_value={"skills": []}))
+    state.reset_for_tests()
+    try:
+        state.failed_start("camoufox", "Error response from daemon: No such image: ghcr.io/otodock/camoufox:0.0.74")
+        out = asyncio.run(mcp_updater.detect_available_updates())
+        assert out["updates"]["camoufox"] == {
+            "current": "0.0.74", "latest": "0.0.74", "registry": "catalog",
+            "package": "camoufox", "reason": "image",
+        }
+        catalog["mcps"][0]["version"] = "0.0.75"
+        assert asyncio.run(mcp_updater.detect_available_updates())["updates"]["camoufox"]["reason"] == "package"
+        catalog["mcps"][0]["version"] = "0.0.74"
+        state.failed_start("camoufox", "Its server did not answer after its start.")
+        assert "camoufox" not in asyncio.run(mcp_updater.detect_available_updates())["updates"]
+        state.failed_start("camoufox", "No such image: x")
+        state.started("camoufox")
+        assert "camoufox" not in asyncio.run(mcp_updater.detect_available_updates())["updates"]
+    finally:
+        state.reset_for_tests()
+
+
 # ---------------------------------------------------------------------------
 # The bundled icon files
 # ---------------------------------------------------------------------------

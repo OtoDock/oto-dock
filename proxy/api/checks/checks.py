@@ -1,9 +1,11 @@
-"""Checks routes (CHECKS.md "Governance", API.md).
+"""Checks routes.
 
 - ``GET /v1/agents/{slug}/checks`` — the agent's checks (everyone attached
   to the agent), plus the caller's own; a manager also sees the problems.
 - ``PUT / DELETE /v1/agents/{slug}/checks/{name}`` — the agent's checks,
-  managers and admins only (the config tree).
+  managers and admins only (the config tree), a person's own act: a
+  session's token never reaches them (the agent's tool puts a card in the
+  chat, ``api/cards/actions_self_config.py``).
 - ``PUT / DELETE /v1/agents/{slug}/user-checks/{name}`` — the caller's own
   checks in the caller's tree (``users/<u>/checks``), never another's.
 - ``GET /v1/agents/{slug}/check-verdicts`` — the verdict list: a manager's
@@ -47,10 +49,21 @@ MAX_ATTACHED = 16
 _BOUND = [Depends(session_bound_to("agent"))]
 
 
-_MANAGER_DETAIL = "Manager or admin access required for this agent's checks"
+MANAGER_DETAIL = "Manager or admin access required for this agent's checks"
+#: The answer of every route that ``not_capped`` refuses.
+NOT_FROM_THIS_SESSION = "Checks cannot be set up, run or detached from this session. Use the dashboard."
 
 
-def _not_a_run(u: UserContext) -> None:
+def not_capped(u: UserContext) -> None:
+    """A session built below its person's role sets up no check, and runs
+    or detaches none: a check's script runs later in the person's other
+    sessions, above that role (``auth/providers.work_cap``), and a run by
+    hand of a handler check wakes an app's handler."""
+    if u.role_cap:
+        raise HTTPException(403, NOT_FROM_THIS_SESSION)
+
+
+def not_a_run(u: UserContext) -> None:
     """The agent's checks and their spend cap change with a person there —
     the dashboard, or a chat's session — never from a task's run, which
     the checks judge (the tools are hidden there; this is the route's own
@@ -63,8 +76,8 @@ def _not_a_run(u: UserContext) -> None:
            or bool((_sessions.get(u.session_id) or {}).get("is_task"))
            or session_kind.of_chat(task_store.get_chat_by_session(u.session_id)) is session_kind.TASK)
     if run:
-        raise HTTPException(403, "A task's run does not change the agent's checks; a manager does, "
-                                 "from a chat or the Checks page")
+        raise HTTPException(403, "A task's run cannot change the agent's checks. A manager changes "
+                                 "them from a chat or the Checks page.")
 
 
 def _username(u: UserContext, agent: str) -> str:
@@ -105,6 +118,13 @@ async def list_checks(agent: str, user: UserContext | None = Depends(get_current
     username = _username(u, agent)
     own = await asyncio.to_thread(documents.load_checks, agent, "")
     mine = await asyncio.to_thread(documents.load_checks, agent, username) if username else []
+    # A check whose new version from the catalog waits beside it, or a new
+    # check the agent does not have yet (the weekly update holds one that
+    # runs or reaches more): a manager takes it here.
+    waiting: dict[str, dict] = {}
+    if manages:
+        from services.community.community_checks import waiting_check_versions
+        waiting = await asyncio.to_thread(waiting_check_versions, agent)
     items = []
     for it in own:
         if it.problems and not manages:
@@ -113,8 +133,13 @@ async def list_checks(agent: str, user: UserContext | None = Depends(get_current
         if not manages:
             d.pop("doc", None)
             d.pop("problems", None)
+        elif it.name in waiting and not waiting[it.name]["new"]:
+            d["new_version_path"] = waiting[it.name]["new_path"]
+            d["new_version_words"] = waiting[it.name]["words"]
         items.append(d)
     items.extend(documents.describe(it) for it in mine)
+    new_checks = [{"name": name, "description": w["description"], "words": w["words"], "new_path": w["new_path"]}
+                  for name, w in waiting.items() if w["new"]]
     # A new core MCP reaches only agents created after the upgrade (the
     # startup note in startup.py): the page says when the checks tool is
     # off for this agent, so a manager turns it on under MCPs.
@@ -123,7 +148,8 @@ async def list_checks(agent: str, user: UserContext | None = Depends(get_current
         tool_enabled = any(m.name == "checks-mcp" for m in mcp_registry.get_agent_mcps(agent))
     except (ImportError, psycopg.Error):
         tool_enabled = True
-    return {"checks": items, "can_manage": manages, "username": username, "tool_enabled": tool_enabled}
+    return {"checks": items, "waiting_checks": new_checks, "can_manage": manages, "username": username,
+            "tool_enabled": tool_enabled}
 
 
 # ── the agent's checks (managers) ──────────────────────────────────────────
@@ -133,10 +159,11 @@ async def list_checks(agent: str, user: UserContext | None = Depends(get_current
 async def put_check(agent: str, name: str, body: CheckBody,
                     user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     require_agent_access(u, agent)
     _agent_exists(agent)
-    require_manager(u, agent, detail=_MANAGER_DETAIL)
-    await asyncio.to_thread(_not_a_run, u)
+    require_manager(u, agent, detail=MANAGER_DETAIL)
+    await asyncio.to_thread(not_a_run, u)
     doc = dict(body.doc or {})
     doc["name"] = name
     try:
@@ -152,10 +179,11 @@ async def put_check(agent: str, name: str, body: CheckBody,
 @router.delete("/v1/agents/{agent}/checks/{name}", dependencies=_BOUND)
 async def delete_check(agent: str, name: str, user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     require_agent_access(u, agent)
     _agent_exists(agent)
-    require_manager(u, agent, detail=_MANAGER_DETAIL)
-    await asyncio.to_thread(_not_a_run, u)
+    require_manager(u, agent, detail=MANAGER_DETAIL)
+    await asyncio.to_thread(not_a_run, u)
     try:
         existed = await asyncio.to_thread(documents.delete_check, agent, "", name)
     except documents.CheckError as e:
@@ -173,11 +201,12 @@ async def delete_check(agent: str, name: str, user: UserContext | None = Depends
 async def put_user_check(agent: str, name: str, body: CheckBody,
                          user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     require_agent_access(u, agent)
     _agent_exists(agent)
     username = _username(u, agent)
     if not username:
-        raise HTTPException(400, "This agent has no personal sessions — a private check has nowhere to live")
+        raise HTTPException(400, "This agent has no personal chats, so it cannot keep a private check.")
     doc = dict(body.doc or {})
     doc["name"] = name
     try:
@@ -194,6 +223,7 @@ async def put_user_check(agent: str, name: str, body: CheckBody,
 async def delete_user_check(agent: str, name: str,
                             user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     require_agent_access(u, agent)
     _agent_exists(agent)
     username = _username(u, agent)
@@ -240,13 +270,14 @@ async def get_settings(agent: str, user: UserContext | None = Depends(get_curren
 async def patch_settings(agent: str, body: SettingsBody,
                          user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     require_agent_access(u, agent)
     _agent_exists(agent)
-    require_manager(u, agent, detail=_MANAGER_DETAIL)
-    await asyncio.to_thread(_not_a_run, u)
+    require_manager(u, agent, detail=MANAGER_DETAIL)
+    await asyncio.to_thread(not_a_run, u)
     cap = body.daily_cap_usd
     if cap is not None and (cap < 0 or cap > 1_000_000):
-        raise HTTPException(400, "daily_cap_usd must be a non-negative number")
+        raise HTTPException(400, "The daily cap must be 0 or more.")
     row = await asyncio.to_thread(db_checks.set_settings, agent, daily_cap_usd=cap, updated_by=u.sub)
     return row
 
@@ -287,6 +318,7 @@ async def attached(user: UserContext | None = Depends(get_current_user)):
 @router.post("/v1/checks/attach")
 async def attach(body: AttachBody, user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     chat = await asyncio.to_thread(_session_chat, u)
     agent = chat.get("agent") or ""
     username = _username(u, agent)
@@ -307,6 +339,7 @@ async def run_now(body: AttachBody, user: UserContext | None = Depends(get_curre
     """The session tool's ``run_check``: the named check on this session's
     chat, now; the verdict comes back (and is recorded like any other)."""
     u = require_auth(user)
+    not_capped(u)
     if not u.session_id:
         raise HTTPException(400, "This needs a session caller.")
     from services.checks import evaluator
@@ -319,6 +352,7 @@ async def run_now(body: AttachBody, user: UserContext | None = Depends(get_curre
 @router.post("/v1/checks/detach")
 async def detach(body: AttachBody, user: UserContext | None = Depends(get_current_user)):
     u = require_auth(user)
+    not_capped(u)
     chat = await asyncio.to_thread(_session_chat, u)
     # A task's or a delegation's checks are the ones its maker named: the
     # worker being judged never drops them (a dropped check would let the

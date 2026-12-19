@@ -1,7 +1,7 @@
-"""The status vocabularies (core-seams phase 8): the three leaves, the
-stores' constants, the questions generic code asks, the validators, and
-the dashboard mirrors under ``lib/status/`` in lock-step (read by regex, the
-way ``tests/remote/test_placement.py`` reads ``placement.ts``).
+"""The status vocabularies: the three leaves, the stores' constants, the
+questions generic code asks, the validators, and the dashboard mirrors under
+``lib/status/`` in lock-step (read by regex, the way
+``tests/remote/test_placement.py`` reads ``placement.ts``).
 
 Every stored and wire spelling is frozen — the assertions here compare the
 strings, never rename them.
@@ -20,8 +20,9 @@ from services.apps import app_deploy, app_supervisor
 from services.delegation import lane_status
 from services.mcp import docker_manager
 from services.remote import remote_status
-from storage import db_app_deliveries, db_apps, remote_store
+from storage import remote_store
 from storage.agents import db_set_installs
+from storage.apps import db_app_deliveries, db_apps
 from storage.automation import (
     notification_severity,
     run_status,
@@ -250,9 +251,9 @@ def test_the_app_server_vocabulary():
 
 
 def test_the_app_server_shim_words():
-    """The runtime shim is JavaScript text served by ``api/apps/apps.py``;
+    """The runtime shim is JavaScript text served by ``api/apps/app_runtime.py``;
     its three state words are bound here to the supervisor's."""
-    src = (PROXY_DIR / "api" / "apps" / "apps.py").read_text(encoding="utf-8")
+    src = (PROXY_DIR / "api" / "apps" / "app_runtime.py").read_text(encoding="utf-8")
     default = re.search(r"X-OtoDock-Server'\)\s*\|\|\s*'(\w+)'", src)
     after = re.search(r"r\.status === 503 \? '(\w+)' : '(\w+)'", src)
     assert default and after, "the shim's server_status words moved"

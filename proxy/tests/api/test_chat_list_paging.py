@@ -9,6 +9,7 @@ from app import app
 from auth.providers import UserContext, get_current_user
 from storage import database as task_store
 from storage.pg import get_conn
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -56,8 +57,8 @@ def _task_chats(n: int) -> list[str]:
         task_store.create_chat(cid, SUB, AGENT)
         task_store.create_run(run_id, "t-p", AGENT, "schedule", None, "p",
                               scope="user", created_by=SUB)
-        task_store.update_run(run_id, status="completed", chat_id=cid,
-                              started_at="2026-07-12T00:00:00+00:00")
+        set_status(run_id, status="completed", chat_id=cid,
+                   started_at="2026-07-12T00:00:00+00:00")
         _stamp(cid, _at(i))
         ids.append(cid)
     return ids

@@ -12,11 +12,11 @@ export function buildAgentCards({
   streamingSet, defaultAgent, moveFromRef, linkFromRef, attemptLinkRef,
   openAgentRef, onDeptTapRef, setPopup,
 }: SceneBuildParams) {
-  // Agents: ONE glass language at both levels (operator round 7) — the
-  // same panel anatomy, compact one-liner at overview, two-line ChartHop
-  // card on stage; other clusters dim while a stage is up. No colored
-  // box-shadows anywhere: activity lives in the border breathe + the
-  // chip pulse (+ stage spark particles).
+  // Agents: ONE glass language at both levels — the same panel anatomy,
+  // compact one-liner at overview, two-line ChartHop card on stage;
+  // other clusters dim while a stage is up. No colored box-shadows
+  // anywhere: activity lives in the border breathe + the chip pulse (+
+  // stage spark particles).
   for (const node of layout.nodes) {
     const pos = positions.get(node.slug)!
     const onStage = staged === node.departmentId
@@ -184,8 +184,8 @@ export function buildAgentCards({
     holder.style.cursor = 'pointer'
     holder.style.opacity = dimOther ? '0.25' : isStaged ? '0.9' : '1'
     holder.style.transition = 'opacity 200ms ease'
-    // Smaller type + more altitude (operator round 7): long names fit a
-    // phone width and the name never crowds the cards.
+    // Smaller type + more altitude: long names fit a phone width and
+    // the name never crowds the cards.
     const title = document.createElement('div')
     title.textContent = cluster.name.toUpperCase().split('').join(' ')
     title.style.cssText =

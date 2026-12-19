@@ -1,4 +1,4 @@
-"""App steps on a paired machine (proxy APPS.md "Steps", satellite 0.5.122).
+"""App steps on a paired machine (satellite 0.5.122).
 
 The proxy sends one ``step_run`` frame per delivery: the script's text and
 its sha256, the folder to run in (relative to the synced agent folder), the
@@ -185,7 +185,7 @@ def _validate(msg: dict, agents_dir: Path) -> dict:
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$", name):
         raise StepRefused("the script's name is not plain")
     ws_rel = str(msg.get("workspace_relative") or "")
-    if not _REL_RE.match(ws_rel):
+    if not _REL_RE.fullmatch(ws_rel):
         raise StepRefused("the working folder is not a workspace")
     kn_rel = str(msg.get("knowledge_relative") or "")
     if kn_rel and kn_rel != layout.KNOWLEDGE:
@@ -197,7 +197,7 @@ def _validate(msg: dict, agents_dir: Path) -> dict:
     if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str)
                                         for k, v in env.items()):
         raise StepRefused("the environment is not a map of strings")
-    # 0.5.123 (proxy CHECKS.md): extra env names that point at the payload
+    # 0.5.123: extra env names that point at the payload
     # file, and a session's working folder outside the synced tree.
     payload_env = msg.get("payload_env") or []
     if (not isinstance(payload_env, list) or len(payload_env) > 4

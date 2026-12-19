@@ -85,7 +85,7 @@ class _FakeMCP:
     def __init__(self):
         self.calls: list = []
 
-    async def execute_tools(self, tool_calls):
+    async def execute_tools(self, tool_calls, call_cap=None, *, keep_on_stop=False):
         self.calls.extend(tool_calls)
         return [{"tool_use_id": tc["id"], "content": f"mcp:{tc['name']}"} for tc in tool_calls]
 
@@ -115,7 +115,7 @@ def openai_session(monkeypatch):
     session.tools = [_TOOL]              # the builtins are not under test here
     session.mcp_manager = _FakeMCP()
     set_session_mode(session.session_id, "dontAsk")
-    # MCP calls go through the one permission authority (HOOKS.md row 11),
+    # MCP calls go through the one permission authority,
     # which fails closed without the session's SecurityContext — a live
     # session always has one; give this fixture its own.
     from auth.path_policy import SecurityContext

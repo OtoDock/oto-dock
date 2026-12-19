@@ -358,6 +358,10 @@ def _list_agents_rows(u: UserContext, all: bool) -> list[dict]:
             "department_id": (agent_data.get("department_id", "") if agent_data else "") or "",
             "department_level_id": (agent_data.get("department_level_id", "") if agent_data else "") or "",
         })
+        if config.OTODOCK_CLOUD:
+            # A hosted install says which agents are paused on its plan.
+            from auth import license
+            agents[-1]["paused"] = license.agent_paused(name)
 
     return agents
 
@@ -408,6 +412,10 @@ async def get_agent_info(name: str, user: UserContext | None = Depends(get_curre
             name, agent_data, mcp_names, (agent_dir / layout.WORKSPACE).is_dir(),
             agent_store.is_admin_only(name), agent_store.get_delegation_targets(name),
         )
+        # Only a caller who may manage the agent reads its history window (an
+        # admin sets it).
+        if not u.can_manage_agent(name):
+            payload.pop("history_retention_days", None)
         if agent_data:
             payload.update(_for_me_fields(_resolutions_for(u, [agent_data]).get(name)))
         return payload, json_body(payload), agent_data
@@ -417,8 +425,8 @@ async def get_agent_info(name: str, user: UserContext | None = Depends(get_curre
     # and the one field it fills is re-encoded there (a kilobyte).
     payload, body, agent_data = await run_db(_read)
 
-    # A template install's catalog state for the Config tab's banner
-    # (COMMUNITY-AGENTS-REGISTRY.md "Updates"); the registry is cached, an
+    # A template install's catalog state for the Config tab's banner;
+    # the registry is cached, an
     # unreachable one leaves the field out rather than slowing the page.
     provenance = str((agent_data or {}).get("community_template") or "")
     if provenance and not provenance.startswith("local:"):
@@ -458,6 +466,7 @@ def _agent_info(name: str, agent_data: dict | None, mcp_names: list[str], has_wo
         "collaborative": bool(agent_data.get("collaborative", True)) if agent_data else True,
         "team_account": bool(agent_data.get("team_account")) if agent_data else False,
         "team_account_floor": (agent_data.get("team_account_floor") if agent_data else "") or "editor",
+        "history_retention_days": int(agent_data.get("history_retention_days") or 0) if agent_data else 0,
         "color": agent_data.get("color", "") if agent_data else "",
         "description": agent_data.get("description", "") if agent_data else "",
         "mcps": mcp_names,
@@ -632,21 +641,38 @@ async def complete_agent_setup(
     return await setup_state.complete_agent_setup(name, agent, summary=body.summary or "")
 
 
-@router.get("/v1/agents/{name}/delegation-targets")
-async def get_delegation_targets(name: str, user: UserContext | None = Depends(get_current_user)):
-    """List delegation targets for an agent + available agents to set as targets."""
-    u = require_auth(user)
-    require_agent_access(u, name)
-    if not u.can_manage_agent(name):
-        raise HTTPException(403, "Manager role required for this agent")
+def _may_connect(u: UserContext, target: str) -> bool:
+    """Whether ``u`` may connect an agent they manage to ``target`` by hand:
+    the editor tier there. A connection lets the source's own runs read what
+    the target does on its own behalf (``nouser_read_targets``), make
+    agent-scope tasks there and change the ones they made
+    (``automations.WIRED_TASKS``), start workers
+    there, and its apps call the target's, and it shares the two Notebooks:
+    the person who makes one must at least see that work themselves."""
+    return u.can_edit_agent(target)
 
-    # ``targets`` = the MANUAL set (what the checkbox UI owns). Department-
-    # compiled edges are reported separately so the UI can render them
-    # checked-but-locked ("via <department>") and keep them OUT of the PUT
-    # payload — the compiler owns those rows.
-    detailed = await asyncio.to_thread(
-        agent_store.get_delegation_targets_detailed, name
-    )
+
+def _connect_refusal(u: UserContext, source: str, target: str) -> str:
+    """What a person reads when they may not connect ``source`` to
+    ``target``. The target is named as they sent it unless they can open it,
+    so the sentence is the same for a name that does not exist.
+    Synchronous: the DB executor."""
+    def _name(slug: str) -> str:
+        row = agent_store.get_agent(slug) if u.can_access_agent(slug) else None
+        return (row or {}).get("display_name") or slug
+    there = _name(target)
+    return (f"To let {_name(source)} delegate to {there} you need the editor role or above on {there}. "
+            "Ask an admin for that role.")
+
+
+def _delegation_view(u: UserContext, name: str) -> dict:
+    """The delegation settings' reads, one ``run_db`` job. ``targets`` = the
+    MANUAL set (what the checkbox UI owns). Department-compiled edges are
+    reported separately so the UI can render them checked-but-locked ("via
+    <department>") and keep them OUT of the PUT payload: the compiler owns
+    those rows. ``available``: the agents the caller may connect, and the
+    connected ones they can open."""
+    detailed = agent_store.get_delegation_targets_detailed(name)
     targets = [d["target"] for d in detailed if d["source"] == "manual"]
     compiled_targets = [d["target"] for d in detailed if d["source"] == "department"]
     compiled = []
@@ -655,9 +681,7 @@ async def get_delegation_targets(name: str, user: UserContext | None = Depends(g
         agent_row = agent_store.get_agent(name) or {}
         dept = None
         if agent_row.get("department_id"):
-            dept = await asyncio.to_thread(
-                db_departments.get_department, agent_row["department_id"]
-            )
+            dept = db_departments.get_department(agent_row["department_id"])
         compiled = [
             {
                 "target": t,
@@ -667,14 +691,12 @@ async def get_delegation_targets(name: str, user: UserContext | None = Depends(g
             for t in compiled_targets
         ]
 
-    # Build available list based on user's role
-    all_slugs = sorted(agent_store.get_agent_slugs())
+    connected = {d["target"] for d in detailed}
     available = []
-    for slug in all_slugs:
+    for slug in sorted(agent_store.get_agent_slugs()):
         if slug == name:
             continue
-        # Managers can only add agents they have access to
-        if not u.is_admin and not u.can_access_agent(slug):
+        if not (_may_connect(u, slug) or (slug in connected and u.can_access_agent(slug))):
             continue
         agent_data = agent_store.get_agent(slug)
         available.append({
@@ -688,6 +710,16 @@ async def get_delegation_targets(name: str, user: UserContext | None = Depends(g
         "compiled": compiled,
         "available": available,
     }
+
+
+@router.get("/v1/agents/{name}/delegation-targets")
+async def get_delegation_targets(name: str, user: UserContext | None = Depends(get_current_user)):
+    """List delegation targets for an agent + available agents to set as targets."""
+    u = require_auth(user)
+    require_agent_access(u, name)
+    if not u.can_manage_agent(name):
+        raise HTTPException(403, "Manager role required for this agent")
+    return await run_db(_delegation_view, u, name)
 
 
 @router.get("/v1/agents/{name}/users")
@@ -720,12 +752,11 @@ async def set_delegation_targets(
 ):
     """Set delegation targets for an agent (replace all).
 
-    A wired edge also grants this agent's NO-USER sessions read visibility
-    into the target's agent-scope activity (merged observe semantics), so
-    the per-target reach check below doubles as the read-grant authority —
-    a manager never grants more than they can see themselves. Human-only
+    A connection that is there stays without a question. A new one needs the
+    editor tier on its target (``_may_connect``), judged with the write
+    (``agent_store.set_delegation_targets``). Human-only
     (``require_human``): an edge also lets the agent's apps call the
-    target agent's apps (APPS.md "Bindings"), so a prompt in a manager's
+    target agent's apps, so a prompt in a manager's
     session must not be able to wire one.
     """
     u = require_human(user)
@@ -733,17 +764,19 @@ async def set_delegation_targets(
     if not u.can_manage_agent(name):
         raise HTTPException(403, "Manager role required for this agent")
 
-    all_slugs = set(agent_store.get_agent_slugs())
-    for target in req.targets:
-        if target == name:
-            raise HTTPException(400, "Agent cannot be its own delegation target")
-        if target not in all_slugs:
-            raise HTTPException(400, f"Target agent '{target}' not found")
-        # Managers can only set targets they have access to
-        if not u.is_admin and not u.can_access_agent(target):
-            raise HTTPException(403, f"No access to agent '{target}'")
+    def _save() -> None:
+        all_slugs = set(agent_store.get_agent_slugs())
+        for target in req.targets:
+            if target == name:
+                raise HTTPException(400, "Agent cannot be its own delegation target")
+            if target not in all_slugs and u.is_admin:
+                raise HTTPException(400, f"Target agent '{target}' not found")
+        refused = agent_store.set_delegation_targets(
+            name, req.targets, may_add=lambda t: t in all_slugs and _may_connect(u, t))
+        if refused:
+            raise HTTPException(403, _connect_refusal(u, name, refused))
 
-    await asyncio.to_thread(agent_store.set_delegation_targets, name, req.targets)
+    await run_db(_save)
     # Un-checking a manual edge that a department also wants must let the
     # compiler immediately re-assert it as source='department'.
     from services.departments import edge_compiler
@@ -785,7 +818,8 @@ async def set_browser_origins(
         if not origin:
             continue
         if ";" in origin or len(origin) > 200:
-            raise HTTPException(400, f"Invalid origin {origin!r} (no ';' separator, max 200 chars)")
+            raise HTTPException(400, f"The site {origin!r} cannot be used. Give each site on its own, "
+                                    "with no semicolon and at most 200 characters.")
         if origin not in cleaned:
             cleaned.append(origin)
     await asyncio.to_thread(agent_store.set_browser_allowed_origins, name, cleaned)

@@ -30,6 +30,9 @@ export function migratePrefs(persisted: unknown, version: number): AgentPrefsSta
 
 interface AgentPrefsState {
   lastModel: Record<string, string>      // agent slug → model
+  // agent slug → the engine the remembered model was picked on. A model with
+  // no engine here opens on the first engine that offers it.
+  lastLayer: Record<string, string>
   lastMode: Record<string, string>       // agent slug → permission mode
   // agent slug → explicit interactive override ('interactive' | '-p'); empty/
   // absent = follow the agent default. Seeds the interactive toggle on a NEW
@@ -39,7 +42,7 @@ interface AgentPrefsState {
   // boot. Empty until first authenticated load.
   __user_sub: string
 
-  setLastModel: (agent: string, model: string) => void
+  setLastModel: (agent: string, model: string, layer: string) => void
   setLastMode: (agent: string, mode: string) => void
   setLastInteractive: (agent: string, mode: string) => void
   setUserSub: (userSub: string) => void
@@ -50,12 +53,13 @@ export const useAgentPrefsStore = create<AgentPrefsState>()(
   persist(
     (set) => ({
       lastModel: {},
+      lastLayer: {},
       lastMode: {},
       lastInteractive: {},
       __user_sub: '',
 
-      setLastModel: (agent, model) =>
-        set((s) => ({ lastModel: { ...s.lastModel, [agent]: model } })),
+      setLastModel: (agent, model, layer) =>
+        set((s) => ({ lastModel: { ...s.lastModel, [agent]: model }, lastLayer: { ...s.lastLayer, [agent]: layer } })),
 
       setLastMode: (agent, mode) =>
         set((s) => ({ lastMode: { ...s.lastMode, [agent]: mode } })),
@@ -70,7 +74,7 @@ export const useAgentPrefsStore = create<AgentPrefsState>()(
 
       setUserSub: (userSub) => set({ __user_sub: userSub }),
 
-      reset: () => set({ lastModel: {}, lastMode: {}, lastInteractive: {}, __user_sub: '' }),
+      reset: () => set({ lastModel: {}, lastLayer: {}, lastMode: {}, lastInteractive: {}, __user_sub: '' }),
     }),
     {
       name: 'oto-dock-agent-prefs',
@@ -99,13 +103,13 @@ export function migrateAgentPrefsToUser(userSub: string) {
 // ---------------------------------------------------------------------------
 // Server roaming of the interactive pick (ui-prefs `last_execution_mode`)
 // ---------------------------------------------------------------------------
-// The sticky map above is zustand-persist localStorage — PER DEVICE. That was
-// the 2026-08-06 incident: a phone with empty localStorage started a new chat
-// headless despite the user's interactive preference. The server ui-prefs bag
-// roams the map: hydrated over the local one ONCE per session load (below),
-// written through (debounced) by setLastInteractive. Hydration writes state
-// directly — never through setLastInteractive — so it can never loop into a
-// PUT of the value it just pulled.
+// The sticky map above is zustand-persist localStorage — PER DEVICE: alone, a
+// phone with empty localStorage would start a new chat headless despite the
+// user's interactive preference. The server ui-prefs bag roams the map:
+// hydrated over the local one ONCE per session load (below), written through
+// (debounced) by setLastInteractive. Hydration writes state directly — never
+// through setLastInteractive — so it can never loop into a PUT of the value
+// it just pulled.
 
 const UI_PREFS_PUT_DEBOUNCE_MS = 1000
 let uiPrefsPutTimer: ReturnType<typeof setTimeout> | null = null

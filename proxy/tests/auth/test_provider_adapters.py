@@ -547,10 +547,10 @@ def test_anthropic_server_tool_result_block_yields_tool_result(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Effort → request parameters. OpenAI keeps the no-tools condition (verified
-# live 2026-09-06: chat completions 400 on reasoning_effort + function tools);
-# Groq is verified to accept the pair; the local adapters always send
-# reasoning_effort plus their server's thinking switch.
+# Effort → request parameters. OpenAI keeps the no-tools condition (chat
+# completions answer 400 on reasoning_effort + function tools); Groq is
+# verified to accept the pair; the local adapters always send reasoning_effort
+# plus their server's thinking switch.
 # ---------------------------------------------------------------------------
 
 from core.layers.providers import openai_adapter as _oa_mod

@@ -3,8 +3,20 @@
   "GIT_CONFIG_COUNT",
   "GIT_CONFIG_KEY_0",
   "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_KEY_2",
+  "GIT_CONFIG_KEY_3",
+  "GIT_CONFIG_KEY_4",
+  "GIT_CONFIG_KEY_5",
+  "GIT_CONFIG_KEY_6",
+  "GIT_CONFIG_KEY_7",
   "GIT_CONFIG_VALUE_0",
-  "GIT_CONFIG_VALUE_1"
+  "GIT_CONFIG_VALUE_1",
+  "GIT_CONFIG_VALUE_2",
+  "GIT_CONFIG_VALUE_3",
+  "GIT_CONFIG_VALUE_4",
+  "GIT_CONFIG_VALUE_5",
+  "GIT_CONFIG_VALUE_6",
+  "GIT_CONFIG_VALUE_7"
  ],
  "bundles": {
   "char-tools": {}
@@ -55,11 +67,23 @@
   }
  },
  "flat_env": {
-  "GIT_CONFIG_COUNT": "2",
+  "GIT_CONFIG_COUNT": "8",
   "GIT_CONFIG_KEY_0": "credential.https://git.example.test.helper",
   "GIT_CONFIG_KEY_1": "credential.https://git.example.test.helper",
+  "GIT_CONFIG_KEY_2": "core.fsmonitor",
+  "GIT_CONFIG_KEY_3": "core.pager",
+  "GIT_CONFIG_KEY_4": "log.showSignature",
+  "GIT_CONFIG_KEY_5": "core.askPass",
+  "GIT_CONFIG_KEY_6": "format.pretty",
+  "GIT_CONFIG_KEY_7": "diff.submodule",
   "GIT_CONFIG_VALUE_0": "",
-  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git"
+  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git",
+  "GIT_CONFIG_VALUE_2": "false",
+  "GIT_CONFIG_VALUE_3": "cat",
+  "GIT_CONFIG_VALUE_4": "false",
+  "GIT_CONFIG_VALUE_5": "",
+  "GIT_CONFIG_VALUE_6": "medium",
+  "GIT_CONFIG_VALUE_7": "short"
  },
  "instance_files": {},
  "path": "<tmp>/sessions/user-mcp-configs/char-reg-4031a61059f9.json",

@@ -34,7 +34,7 @@ def _load_server(env: dict[str, str]):
         "OTO_AGENT_NAME", "OTO_ROLE", "OTO_SCOPE", "OTO_TASK_TYPE",
         "OTO_CAN_MANAGE_AGENT", "OTO_CAN_EDIT_AGENT",
         "OTO_CAN_WRITE_WORKSPACE", "OTO_CAN_CREATE_AGENTS",
-        "AGENT_CONFIG_MCP_PROXY_URL", "PROXY_URL", "PROXY_API_KEY",
+        "AGENT_CONFIG_MCP_PROXY_URL", "PROXY_URL", "PROXY_API_KEY", "OTO_PERSONA_PARTS",
     )}
     try:
         for k in saved:
@@ -48,6 +48,27 @@ def _load_server(env: dict[str, str]):
             else:
                 os.environ[k] = v
 
+
+
+def _card(mod, action: str, params: dict) -> dict:
+    """The draw a self-config tool sends (``agent_config_cards.card_body``)."""
+    return {"session_id": mod.cards.SESSION_ID, "note": "",
+            "buttons": [{"id": "do", "kind": "do", "action": action, "params": params}]}
+
+
+_DOOR_TOOLS = ("set_outside_people", "set_tool_limits", "share_knowledge_folder",
+               "attach_knowledge_library", "detach_knowledge_library", "set_department")
+
+
+def test_every_door_tool_says_first_that_it_proposes_a_card():
+    # An engine reads a tool's first words as what it does: a tool that only
+    # proposes says so before it names the change.
+    mod = _load_server({"OTO_AGENT_NAME": "pa", "OTO_ROLE": "manager", "OTO_SCOPE": "user",
+                        "OTO_CAN_MANAGE_AGENT": "true", "OTO_CAN_EDIT_AGENT": "true"})
+    for name in _DOOR_TOOLS:
+        assert mod._TOOL_SCHEMAS[name]["description"].startswith(
+            "Proposes the change below as a card in the chat: nothing changes until a person "
+            "who may make the change presses it. "), name
 
 class TestSessionReload:
     """The two tools of the chat's own session post the reload route of the
@@ -214,7 +235,7 @@ class TestPermissionMatrix:
         #        update_user_memory_enabled, update_agent_memory_enabled, complete_setup,
         #        share_knowledge_folder, attach_knowledge_library,
         #        detach_knowledge_library, set_department, set_outside_people
-        #        (platform-role, CRITICAL tier — proxy enforces the role server-side)
+        #        (platform-role: each draws a card a person presses)
         # update_persona is ADVERTISED here but refuses at call time on any
         # session without a user — see TestUpdatePersona.
         # and the two tools of the chat's own session (reload_session,
@@ -379,7 +400,7 @@ class TestUpdatePersona:
     def test_owner_tier_agent_scope_chat_allowed(self):
         # A Shared-only agent mounts agent-scope for HUMAN chats too: an
         # admin/manager driving one is a user present. Keying on scope
-        # refused every such chat (found live 2026-09-03).
+        # refuses every such chat.
         for role in ("admin", "manager"):
             mod = self._load(role=role, scope="agent")
             calls = self._spy(mod)
@@ -413,6 +434,57 @@ class TestUpdatePersona:
             mod._tool_update_persona("x" * (mod._PERSONA_MAX_BYTES + 1)))
         assert not calls
 
+    # The words of an agent whose persona has the community's part and its
+    # own (``OTO_PERSONA_PARTS``): every other agent reads today's.
+
+    TODAY_REFUSAL = ("❌ Refusing to write an empty persona — that is the state this "
+                     "tool exists to fix. Send the full persona text.")
+
+    def _listed(self, mod):
+        async def none():
+            return None
+        mod._valid_layers = mod._interactive_layers = mod._local_capable_layers = none
+        return asyncio.run(mod._engine_schemas())["update_persona"]
+
+    def test_an_agent_without_a_community_part_gets_todays_tool_words(self):
+        for env in ({}, {"OTO_PERSONA_PARTS": ""}, {"OTO_PERSONA_PARTS": "whole"}):
+            mod = _load_server({"OTO_AGENT_NAME": "demo", "OTO_ROLE": "manager", "OTO_SCOPE": "user",
+                                "OTO_CAN_MANAGE_AGENT": "true", **env})
+            assert self._listed(mod) == mod._TOOL_SCHEMAS["update_persona"]
+            calls = self._spy(mod)
+            assert asyncio.run(mod._tool_update_persona("  ")) == self.TODAY_REFUSAL and not calls
+            out = asyncio.run(mod._tool_update_persona("# Demo"))
+            assert out == ("✅ Persona written to `config/agent.md` (6 bytes). It loads first in every "
+                           "session — this one keeps the prompt it started with, so the new persona "
+                           "takes effect in the next new session.")
+
+    def test_an_agent_in_two_parts_may_empty_its_own_part(self):
+        mod = _load_server({"OTO_AGENT_NAME": "demo", "OTO_ROLE": "manager", "OTO_SCOPE": "user",
+                            "OTO_CAN_MANAGE_AGENT": "true", "OTO_PERSONA_PARTS": "two"})
+        listed = self._listed(mod)
+        assert "community's part" in listed["description"] and "never copy it here" in listed["description"]
+        assert "minLength" not in listed["inputSchema"]["properties"]["content"]
+        # The write replaces the whole own part: the words say where the
+        # current lines stand and that every line that should remain goes too.
+        words = " ".join(listed["description"].split())
+        assert "replaces all of them" in words and "This agent's own instructions" in words
+        assert "send every line that should remain together with the change" in words
+        assert "every line that should remain" in listed["inputSchema"]["properties"]["content"]["description"]
+        calls = self._spy(mod)
+        out = asyncio.run(mod._tool_update_persona("  \n"))
+        assert calls == [("PUT", "/v1/agents/demo/files/config/agent.md", {"content": ""})]
+        assert "removed" in out and "❌" not in out
+        out = asyncio.run(mod._tool_update_persona("Answer in Greek."))
+        assert calls[-1][2] == {"content": "Answer in Greek.\n"} and "read after the community's part" in out
+
+    def test_update_persona_writes_agent_md_and_never_the_community_part(self):
+        for parts in ("", "two"):
+            mod = _load_server({"OTO_AGENT_NAME": "demo", "OTO_ROLE": "manager", "OTO_SCOPE": "user",
+                                "OTO_CAN_MANAGE_AGENT": "true", "OTO_PERSONA_PARTS": parts})
+            calls = self._spy(mod)
+            asyncio.run(mod._tool_update_persona("# Demo"))
+            assert [(m, path) for m, path, _ in calls] == [("PUT", "/v1/agents/demo/files/config/agent.md")]
+
 
 class TestListContextFiles:
     """Regression: /v1/agents/{slug}/files returns ``tree`` as a LIST of
@@ -435,7 +507,7 @@ class TestListContextFiles:
         }
 
     def _tree(self, context_children):
-        # The real endpoint shape (files.py::_build_tree): top-level entries
+        # The real endpoint shape (file_tree.py::_build_tree): top-level entries
         # as a list of {name, type, path, size, modified, children} nodes.
         return {"tree": [
             self._node("config", "dir", "config", children=[
@@ -504,12 +576,12 @@ class TestListContextFiles:
 
 class TestEngineCatalog:
     """The engines come from the platform — ``GET /v1/execution-layers`` —
-    never a literal (engine-contract phase 5): the two layer enums and the
-    engine-naming descriptions are filled at tools/list, the validators refuse
-    an id the catalog lacks, the interactive gate reads
-    ``runtime.supports_interactive_pty``. The engines here are invented so a
-    server that remembered the real three would fail. An unreachable catalog
-    advertises no enum and lets the proxy's own validation answer."""
+    never a literal: the two layer enums and the engine-naming descriptions
+    are filled at tools/list, the validators refuse an id the catalog lacks,
+    the interactive gate reads ``runtime.supports_interactive_pty``. The
+    engines here are invented so a server that remembered the real three would
+    fail. An unreachable catalog advertises no enum and lets the proxy's own
+    validation answer."""
 
     CATALOG = {
         "acme-cli": {
@@ -550,6 +622,24 @@ class TestEngineCatalog:
     def _tools(mod):
         return {t.name: t for t in asyncio.run(mod.list_tools())}
 
+
+    def test_a_retired_default_model_is_written_as_its_successor(self):
+        mod, calls = self._load()
+        catalog = json.loads(json.dumps(self.CATALOG))
+        catalog["acme-cli"]["model_successors"] = {"acme-0": "acme-1"}
+
+        async def fake_request(method, path, **kwargs):
+            calls.append((method, path, kwargs.get("json")))
+            if path == "/v1/execution-layers":
+                return catalog
+            if path.endswith("/info"):
+                return {"execution_path": "acme-cli", "execution_paths": ["acme-cli"]}
+            return {}
+        mod._request = fake_request
+        out = asyncio.run(mod._tool_update_default_model("acme-0"))
+        assert "acme-1" in out
+        assert ("PATCH", "/v1/agents/demo", {"default_model": "acme-1"}) in calls
+        assert "not in the platform" in asyncio.run(mod._tool_update_default_model("acme-9"))
     def test_static_table_names_no_engine(self):
         mod, _ = self._load()
         blob = json.dumps(mod._TOOL_SCHEMAS)
@@ -720,17 +810,17 @@ class TestExternalIdentities:
         mod, calls = self._mod()
         out = asyncio.run(mod._TOOL_HANDLERS["set_outside_people"](
             {"wrapup": False, "tools": [{"mcp": "mail", "access": "custom", "functions": ["read", 3]}]}))
-        assert calls == [("PUT", "/v1/agents/pa/outside",
-                          {"wrapup_enabled": False,
-                           "tools": [{"mcp": "mail", "access": "custom", "functions": ["read", "3"]}]})]
-        assert out.startswith("✅")
+        # The change is a card in the chat: a person's press applies it.
+        assert calls == [("POST", "/v1/cards", _card(mod, "set_outside_people", {
+            "wrapup_enabled": False, "tools": [{"mcp": "mail", "access": "custom", "functions": ["read", "3"]}]}))]
+        assert out == "A card is in the chat in the dashboard. Nothing changes until someone presses it."
         calls.clear()
         asyncio.run(mod._TOOL_HANDLERS["set_outside_people"](
             {"remove_tools": ["crm"], "files": "read_only", "web": False, "add_folders": ["projects/beta"],
              "remove_folders": ["faq"], "notes_for_team": True, "wrapup_model": "m-small"}))
-        assert calls[0][2] == {"remove_tools": ["crm"], "files": "read_only", "web": False,
-                               "add_knowledge": ["projects/beta"], "remove_knowledge": ["faq"],
-                               "shared_notes": True, "wrapup_model": "m-small"}
+        assert calls[0][2]["buttons"][0]["params"] == {
+            "remove_tools": ["crm"], "files": "read_only", "web": False, "add_knowledge": ["projects/beta"],
+            "remove_knowledge": ["faq"], "shared_notes": True, "wrapup_model": "m-small"}
 
     def test_a_change_that_names_nothing_sends_nothing(self):
         mod, calls = self._mod()
@@ -757,11 +847,12 @@ class TestExternalIdentities:
     def test_apps_are_named_by_their_short_name_and_sent_by_id(self):
         mod, calls = self._mod()
         out = asyncio.run(mod._TOOL_HANDLERS["set_outside_people"]({"add_apps": ["board"], "remove_apps": ["booking"]}))
-        assert out.startswith("✅")
-        assert calls[-1] == ("PUT", "/v1/agents/pa/outside", {"add_apps": ["app-2"], "remove_apps": ["app-1"]})
+        assert out == mod.cards.CARD_DRAWN
+        assert calls[-1] == ("POST", "/v1/cards", _card(mod, "set_outside_people",
+                                                       {"add_apps": ["app-2"], "remove_apps": ["app-1"]}))
         calls.clear()
         out = asyncio.run(mod._TOOL_HANDLERS["set_outside_people"]({"add_apps": ["nope"]}))
-        assert out.startswith("❌") and "nope" in out and not any(c[0] == "PUT" for c in calls)
+        assert out.startswith("❌") and "nope" in out and not any(c[0] == "POST" for c in calls)
 
     def test_the_schema_names_the_cards_words(self):
         mod, _ = self._mod()
@@ -795,13 +886,13 @@ class TestToolLimitsTools:
         mod._request = _request
         return mod, calls
 
-    def test_the_tools_are_listed_for_a_manager_and_the_setter_is_critical(self):
+    def test_the_tools_are_listed_for_a_manager_and_the_setter_only_proposes(self):
         mod, _ = self._mod()
         assert {"get_tool_limits", "set_tool_limits"} <= mod.ENABLED_TOOLS
         import json
         manifest = json.loads((_MCP_DIR / "manifest.json").read_text())
         tiers = {r["tool"]: r["tier"] for r in manifest["permissions"]["rules"]}
-        assert tiers["set_tool_limits"] == "critical"
+        assert tiers["set_tool_limits"] == "open"
         viewer = _load_server({"OTO_AGENT_NAME": "pa", "OTO_ROLE": "viewer", "OTO_SCOPE": "user"})
         assert "set_tool_limits" not in viewer.ENABLED_TOOLS
 
@@ -821,11 +912,11 @@ class TestToolLimitsTools:
         out = asyncio.run(mod._TOOL_HANDLERS["set_tool_limits"](
             {"tools": [{"mcp": "mail", "runs": "read_only", "chats": ["read", "list"]}],
              "remove": [{"mcp": "crm", "column": "chats"}]}))
-        assert calls == [("PUT", "/v1/agents/pa/tool-limits", {
+        assert calls == [("POST", "/v1/cards", _card(mod, "set_tool_limits", {
             "tools": [{"mcp": "mail", "runs": {"access": "read_only", "functions": []},
                        "chats": {"access": "custom", "functions": ["read", "list"]}}],
-            "remove": [{"mcp": "crm", "governs": "chats"}]})]
-        assert out.startswith("✅ Saved.")
+            "remove": [{"mcp": "crm", "governs": "chats"}]}))]
+        assert out == "A card is in the chat in the dashboard. Nothing changes until someone presses it."
         for bad in ({}, {"tools": [{"mcp": "mail"}]}, {"tools": [{"mcp": "mail", "runs": "all"}]},
                     {"remove": [{"mcp": "mail", "column": "outside"}]}):
             calls.clear()

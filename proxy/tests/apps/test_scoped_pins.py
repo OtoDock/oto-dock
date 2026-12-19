@@ -151,7 +151,8 @@ def test_replace_carries_approval_iff_manifest_unchanged(agent_tree):
                   "actions": [action]}).json()
     row = task_store.get_app(first["app_id"])
     assert task_store.approve_app_actions(
-        row["id"], task_store.actions_sig(row["actions"]), "alice-sub")
+        row["id"], task_store.actions_sig(row["actions"]), "alice-sub", approved_role="manager")
+    approved_at = task_store.get_app(row["id"])["actions_approved_at"]
 
     # Same scope, NEW slug, SAME manifest → the row is re-pointed in place
     # (one pin per scope, the id survives the slug change), the approval
@@ -165,6 +166,10 @@ def test_replace_carries_approval_iff_manifest_unchanged(agent_tree):
     assert body["app_id"] == first["app_id"]
     new_row = task_store.get_app(body["app_id"])
     assert new_row["slug"] == "v2" and task_store.app_actions_approved(new_row)
+    # Who approved, with which role and when carry with it: a copy's card
+    # names them, and a team app's scripts are granted by the role.
+    assert new_row["approved_by"] == "alice-sub" and new_row["actions_approved_at"] == approved_at != ""
+    assert new_row["approved_role"] == "manager"
     assert task_store.get_app_by_slug(AGENT, "alice", "v1") is None
 
     # A CHANGED manifest resets the approval on replace; still the same row.
@@ -178,17 +183,26 @@ def test_replace_carries_approval_iff_manifest_unchanged(agent_tree):
 
 def test_another_owner_taking_the_scope_gets_a_new_row(agent_tree):
     # One pin per project, whoever pins last: but the row of the owner it
-    # replaces is theirs — its state document, hides and shares never pass
-    # to the next owner (the id is what every one of them hangs on).
+    # replaces is theirs — its approval, state document, hides and shares
+    # never pass to the next owner (the id is what every one of them hangs
+    # on), even when the manifest is the same.
+    action = {"id": "go", "label": "Go", "type": "send_prompt", "prompt": "hi"}
     _mk_chat(sid=SID, project_id="proj-t")
-    first = _pin({"slug": "board", "html": "<p>a</p>", "scope": "project"}).json()
+    first = _pin({"slug": "board", "html": "<p>a</p>", "scope": "project", "actions": [action]}).json()
     task_store.write_app_state(first["app_id"], {"secret": "alice-private"})
+    row = task_store.get_app(first["app_id"])
+    assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), "alice-sub",
+                                          approved_role="manager")
     _mk_chat(sid=SID_SHARED, owner=f"agent::{AGENT}", project_id="proj-t")
-    r = _pin({"slug": "board", "html": "<p>b</p>", "scope": "project", "visibility": "agent"},
-             sid=SID_SHARED)
+    r = _pin({"slug": "board", "html": "<p>b</p>", "scope": "project", "visibility": "agent",
+              "actions": [action]}, sid=SID_SHARED)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["app_id"] != first["app_id"] and "board" in body.get("replaced", "")
+    assert body["actions_approved"] is False
+    taken = task_store.get_app(body["app_id"])
+    assert (taken["actions_approved_sig"], taken["approved_by"], taken["approved_role"],
+            taken["actions_approved_at"]) == ("", "", "", "")
     assert task_store.get_app(first["app_id"]) is None
     assert task_store.get_app_state(body["app_id"]) == ({}, 0)
     assert task_store.get_scoped_app(project_id="proj-t")["id"] == body["app_id"]
@@ -205,7 +219,7 @@ def test_same_slug_repin_updates_in_place(agent_tree):
 
 def test_scoped_pins_exempt_from_standing_cap(agent_tree, monkeypatch):
     monkeypatch.setattr(task_store, "MAX_APPS_PER_SCOPE", 2)
-    monkeypatch.setattr("storage.db_apps.MAX_APPS_PER_SCOPE", 2)
+    monkeypatch.setattr("storage.apps.db_apps.MAX_APPS_PER_SCOPE", 2)
     _mk_chat(sid=SID)
     assert _pin({"slug": "a1", "html": "<p>1</p>"}).status_code == 200
     assert _pin({"slug": "a2", "html": "<p>2</p>"}).status_code == 200

@@ -31,13 +31,15 @@ logger = logging.getLogger("satellite.auth-paths")
 # no '..'. Reject anything else to keep ``agents_dir / slug`` from
 # escaping the agents root.
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", re.IGNORECASE)
+_DRIVE = re.compile(r"[A-Za-z]:")
+_PARTS = re.compile(r"[\\/]")
 
 
 def is_safe_slug(slug: str) -> bool:
     """A safe slug is non-empty, no path separators, no traversal segments."""
     if not slug:
         return False
-    if not _SLUG_RE.match(slug):
+    if not _SLUG_RE.fullmatch(slug):
         return False
     return True
 
@@ -65,20 +67,38 @@ def is_path_under_root(path: Path, root: Path) -> bool:
 
 
 def is_authorized_relative_path(rel_path: str) -> bool:
-    """Sanity check for a relative path string: not absolute, no traversal
-    segments, no NUL bytes. The CALLER still has to join with a root and
-    re-check via ``is_path_under_root`` after resolution.
+    """Sanity check for a relative path string: not absolute, no drive, no
+    traversal segments, no NUL bytes. A drive is refused on every system, as
+    ``safe_fs`` refuses it (``C:/x`` names a drive on Windows). The CALLER
+    still has to join with a root and re-check via ``is_path_under_root``
+    after resolution.
     """
     if not rel_path:
         return False
     if "\0" in rel_path:
         return False
     p = Path(rel_path)
-    if p.is_absolute():
+    if p.is_absolute() or p.drive or _DRIVE.fullmatch(_PARTS.split(rel_path, maxsplit=1)[0]):
         return False
     if any(part == ".." for part in p.parts):
         return False
     return True
+
+
+def check_start_folders(config: dict) -> None:
+    """Every folder a session's start names, each key of its config that ends
+    in ``_relative``, lies inside the agent's folder: text, relative, no
+    drive, no ``..``, no empty part, no NUL. An empty value names the agent's
+    folder itself, as ``safe_fs`` reads it: the platform sends one for an
+    engine's home it keeps outside that folder. Raises ``ValueError`` naming
+    the first key refused."""
+    for key, value in config.items():
+        if not (isinstance(key, str) and key.endswith("_relative")):
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"the start's folder {key} is not text")
+        if value and (not is_authorized_relative_path(value) or "" in _PARTS.split(value)):
+            raise ValueError(f"the start's folder {key} is outside the agent's folder: {value!r}")
 
 
 def agent_rel(rel_path: str, agent_slug: str) -> str:
@@ -125,7 +145,12 @@ def assert_agent_path_safe(
     return target
 
 
-def unpack_tarball(tar: tarfile.TarFile, dest: Path) -> None:
+#: The program's own package at most (it is 85 files and 2.4 MB unpacked).
+PROGRAM_MAX_MEMBERS = 4000
+PROGRAM_MAX_BYTES = 64 * 1024 * 1024
+
+
+def unpack_tarball(tar: tarfile.TarFile, dest: Path, *, program: bool = False) -> None:
     """Unpack ``tar`` into ``dest``: the platform's update and a tool's
     package. Every member's path must stay under ``dest`` once resolved
     (``is_path_under_root``), checked before anything is written. Python's
@@ -134,8 +159,19 @@ def unpack_tarball(tar: tarfile.TarFile, dest: Path) -> None:
     3.10 for Windows), this function keeps those promises itself, before
     anything is written: a regular file or a folder alone, a name with no
     drive, no root and no ``..`` read as Windows reads it, and modes as the
-    filter sets them. Raises ``ValueError`` naming the first member refused."""
-    members = tar.getmembers()
+    filter sets them. Raises ``ValueError`` naming the first member refused.
+
+    ``program=True`` is the program's own update: ``dest`` must be an empty
+    folder, and on every Python the members are regular files and folders
+    alone, at most ``PROGRAM_MAX_MEMBERS`` of them and ``PROGRAM_MAX_BYTES``
+    unpacked. They are read one at a time, so the archive is refused at the
+    first member past a bound, before the rest of it is read."""
+    if program:
+        if any(dest.iterdir()):
+            raise ValueError(f"the program unpacks only into an empty folder: {dest}")
+        members = _program_members(tar)
+    else:
+        members = tar.getmembers()
     for member in members:
         if not is_path_under_root(dest / member.name, dest):
             raise ValueError(f"tarball escaped: {member.name}")
@@ -153,6 +189,23 @@ def unpack_tarball(tar: tarfile.TarFile, dest: Path) -> None:
         else:
             member.mode = (member.mode & 0o755) | 0o700
     tar.extractall(dest)
+
+
+def _program_members(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
+    """The program package's members, each checked as it is read."""
+    members: list[tarfile.TarInfo] = []
+    size = 0
+    for member in tar:
+        if len(members) == PROGRAM_MAX_MEMBERS:
+            raise ValueError(f"the package has more than {PROGRAM_MAX_MEMBERS} members")
+        why = _refused_without_filter(member)
+        if why:
+            raise ValueError(f"tarball member {member.name!r} refused: {why}")
+        size += member.size if member.isreg() else 0
+        if size > PROGRAM_MAX_BYTES:
+            raise ValueError(f"the package unpacks to more than {PROGRAM_MAX_BYTES} bytes")
+        members.append(member)
+    return members
 
 
 def _refused_without_filter(member: tarfile.TarInfo) -> str:

@@ -378,6 +378,11 @@ _UV_PYTHON_OK = {
     # The one copy of the community tools into the compute service's volume
     # carries their interpreters across (a shell script imports no helper).
     "scripts/copy-tools-to-compute.sh",
+    # The backup leaves the tools' interpreters out of the tools archive, in the
+    # trees' block the two scripts share; test_backup_script holds the name to
+    # interpreter_dirs.
+    "scripts/backup.sh",
+    "scripts/restore.sh",
 }
 
 
@@ -389,9 +394,9 @@ def _docstrings(tree: ast.AST) -> set[int]:
 def test_the_interpreter_folders_are_spelled_by_one_helper():
     """``mcp_installer.uv_python_dir_for`` and ``interpreter_dirs`` say where
     a tool's interpreters live; a second spelling misses the community
-    folder (app buttons and the listing job did, the second plan audit).
-    Any string that holds the name counts, in the proxy, the satellite, the
-    scripts and the compose files."""
+    folder (app buttons and the listing job did). Any string that holds the
+    name counts, in the proxy, the satellite, the scripts and the compose
+    files."""
     repo = PROXY.parent
     found = []
     roots = [(PROXY, ("tests/", "venv/", "docs/")), (repo / "satellite", ("tests/", "venv/", "_vendored/"))]
@@ -427,9 +432,9 @@ _READS_NO_BUILD_OUTPUT = {
     "satellite/__main__.py:_check_post_update_state": "the satellite's own files",
     "satellite/config.py:ensure_windows_install_artifacts": "the satellite's own files",
     "satellite/host/tray.py:_load_base_image": "the satellite's own files",
-    "satellite/transport/lifecycle_update.py:_self_update_and_restart": "the satellite's own files",
+    "satellite/transport/lifecycle_update.py:_apply_steps": "the satellite's own files",
     "satellite/sessions/mcp_install_support.py:reconcile_mcp_runtimes": "a tool's manifest, in its root",
-    "satellite/sessions/session_manager.py:sync_mcps": "the incoming tarball",
+    "satellite/sessions/mcp_sync.py:sync_mcps": "the incoming tarball",
 }
 _BUILD_OUTPUT_NAMES = ("pyvenv.cfg", "METADATA", "node_modules", "site-packages", "dist-info")
 _BUILD_OUTPUT_PARTS = {"venv", "bin", "Scripts"}

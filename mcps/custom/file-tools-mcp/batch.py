@@ -33,6 +33,7 @@ from typing import Any
 import kept_batches
 from catalog import HELP_NAME_KEYS, OP_KEY, Catalog, KeySpec
 from results import (
+    NO_OPERATIONS,
     BatchOutcome,
     Code,
     Deferred,
@@ -161,8 +162,8 @@ class KeyRecorder(dict):
     """An operation that records which keys a handler reads. An overridden
     ``__iter__`` routes ``dict(op)``, ``{**op}``, ``f(**op)``, ``op | {}`` and
     ``update`` through ``keys()``, and ``json.dumps`` through ``items()``, so
-    whole-operation access is recorded too. ``==`` and ``type(op) is dict``
-    are not seen."""
+    whole-operation access is recorded too, and so are ``==`` and ``!=``.
+    ``type(op)`` is not seen: the contract's static pass refuses it."""
 
     def __init__(self, data: Mapping, log: KeyLog, prefix: str = "") -> None:
         super().__init__(data)
@@ -214,6 +215,16 @@ class KeyRecorder(dict):
     def copy(self):
         self._whole("copy")
         return dict(super().items())
+
+    def __eq__(self, other):
+        self._whole("__eq__")
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        self._whole("__ne__")
+        return super().__ne__(other)
+
+    __hash__ = None
 
 
 def wrap_recorder(values: Mapping, specs: Mapping[str, KeySpec], log: KeyLog, prefix: str = "") -> KeyRecorder:
@@ -503,6 +514,10 @@ class WriteCall:
         blank template."""
         return self.existed and not self.create_new
 
+    def nothing_saved(self, reason: str) -> WriteReport:
+        """The core's refusal: nothing written, and why."""
+        return _nothing_saved(self.path, self.existed, reason)
+
     def run(self, catalog: Catalog, job: Any, *, finalize: Callable[[Any, BatchOutcome], list[str]] | None = None,
             record_keys: bool = False) -> BatchOutcome:
         return run_batch(self.ops, catalog, job, best_effort=self.best_effort, create_new=self.create_new,
@@ -769,15 +784,18 @@ async def handle_write_call(args: dict, catalog: Catalog, core: Callable[[WriteC
 
     ``in_thread``: the one worker is a thread of this process (a core that
     starts an outside program a worker's memory cap would break), given the
-    call's end as ``call.extra["deadline"]`` to stop by itself. A thread
-    cannot be stopped, so a cancelled call returns at once while the write
-    runs to its end with the path's lock and the work folder: a resent call
-    waits for it instead of running beside it.
+    call's end as ``call.extra["deadline"]`` to stop by itself, and
+    ``call.extra["stop"]``, an event a cancelled call sets, to check between
+    its long steps. A thread cannot be stopped from outside, so a cancelled
+    call returns at once while the write runs to its end with the path's lock
+    and the work folder: a resent call waits for it instead of running
+    beside it.
 
     ``batch``: the call as ``read_call`` read it, given by a handler that
     picked its workers from it; without one the call is read here."""
     import asyncio
     import tempfile
+    import threading
 
     import checks
     import shared
@@ -827,6 +845,10 @@ async def handle_write_call(args: dict, catalog: Catalog, core: Callable[[WriteC
     path = await shared._resolve_path(args["path"], writing=True)
     ops, path_problems = await catalog.preresolve(ops, main_path=path)
     before = await asyncio.to_thread(_stat, path)
+    if prepared.total == 0 and before is not None and not create_new:
+        # Nothing to apply to a file that is there: no worker opens it. A new
+        # file still gets its blank document, and create_new its fresh one.
+        return _nothing_saved(path, True, NO_OPERATIONS).text
     if path_problems and not best_effort:
         refused = render_rejected([*problems, *path_problems], kind=kind, path=path, total=prepared.total,
                                   existed=before is not None)
@@ -840,8 +862,10 @@ async def handle_write_call(args: dict, catalog: Catalog, core: Callable[[WriteC
             if writing:
                 outputs.append(extra[name])
     watched = [path, *outputs]
+    stop = threading.Event()
     if in_thread:
         extra["deadline"] = started + PIPELINE_BUDGET_S
+        extra["stop"] = stop
     first_worker_by = started + PIPELINE_BUDGET_S - (0.0 if render is None else RENDER_BUDGET_S + FINISH_MIN_S)
 
     async def locked() -> str:
@@ -895,4 +919,9 @@ async def handle_write_call(args: dict, catalog: Catalog, core: Callable[[WriteC
     task = asyncio.ensure_future(locked())
     _THREAD_WRITES.add(task)
     task.add_done_callback(_thread_write_settled)
-    return _joined(await asyncio.shield(task), answer)
+    try:
+        return _joined(await asyncio.shield(task), answer)
+    except asyncio.CancelledError:
+        # Nobody waits for this answer: the core stops at its next check.
+        stop.set()
+        raise

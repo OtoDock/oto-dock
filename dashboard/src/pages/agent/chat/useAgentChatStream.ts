@@ -51,10 +51,20 @@ type Selection = ReturnType<typeof useModelEngineSelection>
 type FindBar = ReturnType<typeof useFindBar>
 
 /** Page values declared after the stream call that its callbacks read. */
+/** A mode pick's answer: the terminal's pick is settled, a Codex Implement
+ * waiting on the pick goes on or not, and a refusal says why. */
+export function modeAnswered(latest: Pick<AgentChatLatest, 'interactive' | 'codexPickAnswered'>, refusal?: string): void {
+  latest.interactive.modeAnswered()
+  latest.codexPickAnswered?.(refusal)
+  if (refusal) emitAppToast({ severity: 'info', title: 'The mode did not change', body: refusal })
+}
+
 export interface AgentChatLatest {
   interactive: ReturnType<typeof useInteractiveChat>
   draftKey: string
   refetchChats: ReturnType<typeof useChats>['refetch']
+  /** A Codex plan's "Implement" waits for its pick's answer (`useCodexImplement`). */
+  codexPickAnswered?: (refusal?: string) => void
 }
 
 export function useAgentChatStream({
@@ -133,13 +143,12 @@ export function useAgentChatStream({
   // phantom "generating" UI on the NEXT chat's resume. Cleared on chat switch.
   const serverKickPendingRef = useRef<false | { chatId: string | null }>(false)
   // Phone-mode chat entries (a wake hit or the mic-button duplex start from
-  // the home page) KEEP the pinned-apps overlay showing (operator
-  // 2026-08-15: spoken mode wants the dashboards visible; a manual close
-  // still sticks). The ref is consumed by useAppsAutoOpen AT ITS CLOSE SITE
-  // — the only ordering-proof spot: the duplex mint sets internal chat
-  // state in one commit and react-router lands the URL rewrite in a later
-  // startTransition commit, so any effect-side "re-open after close"
-  // one-shot loses the race (live-hit 2026-08-14, the failed first fix).
+  // the home page) KEEP the pinned-apps overlay showing (spoken mode wants
+  // the dashboards visible; a manual close still sticks). The ref is
+  // consumed by useAppsAutoOpen AT ITS CLOSE SITE — the only ordering-proof
+  // spot: the duplex mint sets internal chat state in one commit and
+  // react-router lands the URL rewrite in a later startTransition commit,
+  // so any effect-side "re-open after close" one-shot loses the race.
   const keepAppsOnChatEntryRef = useRef(false)
 
   // Shared chat-stream state machine — messages + status + meeting state, the
@@ -269,10 +278,7 @@ export function useAgentChatStream({
     },
     // A pick on a live terminal answered with the chat's mode: no restart
     // follows, and a refusal says why.
-    onModeAnswered: (refusal) => {
-      latestRef.current.interactive.modeAnswered()
-      if (refusal) emitAppToast({ severity: 'info', title: 'The mode did not change', body: refusal })
-    },
+    onModeAnswered: (refusal) => modeAnswered(latestRef.current, refusal),
     onWarmupFailedReset: (data) => {
       // Clear warmup state so input re-enables and the user can retry
       // (e.g. once the admin brings the satellite back online).
@@ -356,8 +362,9 @@ export function useAgentChatStream({
       // probe_liveness answer (fired when the model dropdown opens).
       setProcessAlive(data.process_alive)
     },
-    // New interactive-history rows persisted → refetch the newest page (same
-    // seed path as the rich-view toggle). Applied in EVERY view, not just the
+    // New interactive-history rows persisted → refetch the newest page and
+    // merge it into the rows the view holds (the older pages scrolled in
+    // stay). Applied in EVERY view, not just the
     // transcript: `messages` must stay current while the terminal is shown or
     // voice mode has nothing to speak (the list itself is hidden, seeding is
     // pure state). Trailing debounce coalesces the per-batch nudges a busy
@@ -373,7 +380,7 @@ export function useAgentChatStream({
         if (!isForShownChat(cid, chatIdRef.current, true)) return
         try {
           const { messages: rows, has_more } = await fetchChatPage(cid, 50)
-          if (isForShownChat(cid, chatIdRef.current, true)) seedDbHistory(rows, has_more)
+          if (isForShownChat(cid, chatIdRef.current, true)) seedDbHistory(rows, has_more, true)
         } catch { /* transient — the next nudge retries */ }
       }, 800)
     },
@@ -448,12 +455,12 @@ export function useAgentChatStream({
       // Turn end arrives while the reply's TTS tail is still PLAYING in a
       // live voice session (the engine paces audio in real time, so several
       // seconds of speech follow the done event). The refetch triggers a
-      // render burst that can starve the 250ms audio jitter buffer — the
-      // operator-reported ~1s mid-sentence gap right as the chat flips to
-      // finished. Nothing about the chat list is urgent while the agent is
-      // literally mid-sentence: run it when speech goes idle (immediately
-      // when nothing is speaking — the old fixed 2.5s only guessed the
-      // tail and only covered duplex).
+      // render burst that can starve the 250ms audio jitter buffer — a ~1s
+      // mid-sentence gap right as the chat flips to finished. Nothing about
+      // the chat list is urgent while the agent is literally mid-sentence:
+      // run it when speech goes idle (immediately when nothing is speaking
+      // — the old fixed 2.5s only guessed the tail and only covered
+      // duplex).
       speechIdle(() => latestRef.current.refetchChats())
     },
     onTurnComplete: (data) => {
@@ -527,7 +534,7 @@ export function useAgentChatStream({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // "Shared with you" (SHARING.md): the frame reaches the notifications
+  // "Shared with you": the frame reaches the notifications
   // hook through the socket's generic registry, the way any frame with no
   // option of its own does; the effect event sees the newest handler.
   const onShareInbox = useEffectEvent(chatNotif.onShareInbox)

@@ -123,6 +123,7 @@
    "last_signal": "user",
    "last_signal_at": 1792188560.275,
    "persisted": 1,
+   "prompted": true,
    "question_pending": false,
    "title_set": true,
    "tool_rows": 0,

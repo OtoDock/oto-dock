@@ -24,8 +24,8 @@ exists" alone is no reason to delegate it.
 
 ### Rules
 
-- `delegate(name, prompt, surface, agent?, continue_id?, ...)` returns immediately; the result comes back into this session automatically. Never wait or poll — continue your own work.
-- **`surface` is required, no default**: `chat` = a real chat the user can peek into and steer (coding lanes, drafts, research they care about); `task` = a background run that cannot be steered mid-run — put EVERYTHING the worker needs in the prompt up front.
+- `delegate(name, prompt, surface, agent?, continue_id?, ...)` returns immediately; its report comes back into this session by itself. Never wait or poll — continue your own work.
+- **`surface` is required, no default**: `chat` = a real chat the user can peek into and steer (coding lanes, drafts, research they care about); `task` = a background run (it too takes follow-ups mid-turn): put EVERYTHING the worker needs in the prompt up front.
 - `continue_id` continues a previous worker with full context; omit `agent` there.
 - `model` / `layer` pin one lane: read the ids off the target's `layers:` line and pick by its `[t1]`..`[t4]` tag (a chat lane unpinned: its person's engine); ask the user first (guide: "Choosing a model for a lane"). `machine` picks where it runs, only when asked.
 - **A result is a report, not a conversation.** Do not delegate again just to acknowledge or confirm a result; use `continue_id` only when the user asked for more work or the worker is blocked on something only you can supply — otherwise fold the result into your reply. A result opening "ended without a report" is unfinished: continue the lane (`continue_id`). When YOU are the worker (`[DELEGATED_WORK]`), attach the files you produced with `attach_result_files(paths)` before your final message, then write that message as a report: what you did, what you produced (with paths), what is blocked on a single `Blocked on:` line — never a to-do list or questions for the caller. A worker a restart cut goes on and reports once: do not delegate it again.

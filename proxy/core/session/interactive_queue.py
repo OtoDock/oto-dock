@@ -5,13 +5,14 @@ drain at a turn's end and the inject on a machine.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
-from core.background import spawn
+from core.background import FINISH, spawn
 from core.session.interactive_common import (
     _COMPOSER_DIRTY_TTL_S,
     _INJECT_BACKSTOP_S,
@@ -32,6 +33,9 @@ logger = logging.getLogger("otodock.interactive")
 #: prompt is never typed over text waiting in the terminal's input box: the
 #: composer's hold does not lapse for it, and a person's own send drops it.
 ACCOUNT_LIMIT_SOURCE = "account_limit"
+#: A line a person typed in the dashboard (``interactive_input``): steered into
+#: a live turn, never taken as the platform's own.
+DASHBOARD_SOURCE = "dashboard"
 #: Called with the chat id when a person sends their own message into a
 #: terminal (``services/remote/chat_reload`` registers: the next limit may
 #: continue again).
@@ -88,7 +92,7 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
         as activity — a starved queue must not immortalize an unviewed session
         against the idle reaper (reap → close → handback is the designed
         escape for a composer that never clears)."""
-        if not self.alive or self._closing or self._closed:
+        if not self.alive or self._closing or self._closed or self._giving_back:
             return None
         if not context.get("raw"):
             # The platform's text (a delegated result, a wake, a lane's round,
@@ -103,8 +107,52 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
             self.session_id[:8], source, len(self._prompt_queue),
         )
         spawn(self._try_drain_prompt_queue(),
-              name="try_drain_prompt_queue", owner="interactive_session")
+              name="try_drain_prompt_queue", owner="interactive_session", at_stop=FINISH)
         return item
+
+    async def give_back_at_stop(self) -> int:
+        """The platform stops and this terminal is not closed by it (left open
+        on its computer, or a close the stop's bound cut): what its queue
+        holds goes back to the store, never to another rung, and it takes
+        nothing more (``queue_prompt`` refuses, so a result stored again does
+        not come straight back here). A person's message held here gets its
+        "did not reach the agent" row; an item with an outcome hook hears
+        "none" (a lane's result stores itself again, a continuation's echo
+        takes its row back); a stored wake's replay is put back as it was.
+        The item its computer is typing is left out (it may have been typed),
+        and an item with none of these is its run's, whose recovery owns it.
+        Returns how many went back."""
+        from core.session.session_delivery import DeliveryOutcome
+        from services.scheduler.delivery import put_back_claimed
+        from storage.pg import run_db
+        self._giving_back = True
+        typing = (self._satellite_inject or {}).get("item")
+        pending = [item for item in self._prompt_queue if item is not typing]
+        self._prompt_queue.clear()
+        back = 0
+        for item in pending:
+            chat_id = item.get("chat_id") or self.chat_id or ""
+            try:
+                if item.get("source") == DASHBOARD_SOURCE and item.get("raw"):
+                    write = self._persist_undelivered_input(item["raw"], whole=True)
+                    if write is not None:
+                        await write
+                elif item.get("on_outcome") is not None:
+                    told = item["on_outcome"](DeliveryOutcome("none", chat_id=chat_id,
+                                                              session_id=self.session_id))
+                    if asyncio.iscoroutine(told):
+                        await told
+                elif isinstance(item.get("record"), dict):
+                    await run_db(functools.partial(put_back_claimed, chat_id, [item["record"]], noted=True))
+                else:
+                    continue
+                back += 1
+            except Exception:
+                logger.exception("interactive %s: the stop's give-back of [%s] failed",
+                                 self.session_id[:8], item.get("source", "?"))
+        if back:
+            logger.info("interactive %s: the stop gave back %d queued item(s)", self.session_id[:8], back)
+        return back
 
     def cancel_prompt(self, item: dict) -> bool:
         """Drop a queued prompt that has not been injected yet (a cancelled
@@ -139,7 +187,7 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 res = on_outcome(DeliveryOutcome("none", chat_id=item.get("chat_id") or "",
                                                  session_id=self.session_id))
                 if asyncio.iscoroutine(res):
-                    spawn(res, name="limit_continuation_dropped", owner="interactive_queue")
+                    spawn(res, name="limit_continuation_dropped", owner="interactive_queue", at_stop=FINISH)
         if dropped:
             logger.info("interactive %s: the person sent first, the continuation after a limit is dropped",
                         self.session_id[:8])
@@ -184,7 +232,8 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
             return
         self._loop.call_later(
             _INJECT_QUIET_S + 0.1,
-            lambda: self._loop.create_task(self._try_drain_prompt_queue()),
+            lambda: spawn(self._try_drain_prompt_queue(), name="drain_prompt_queue", owner="interactive_queue",
+                          at_stop=FINISH),
         )
 
     def _arm_inject_backstop(self) -> None:
@@ -198,7 +247,7 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
         self._inject_backstop_handle = None
         if self._prompt_queue and not self._closing and not self._closed:
             spawn(self._try_drain_prompt_queue(),
-                  name="try_drain_prompt_queue", owner="interactive_session")
+                  name="try_drain_prompt_queue", owner="interactive_session", at_stop=FINISH)
 
     def _prompt_gates_blocked(
         self, *, for_satellite: bool = False, steering: bool = False, hold_draft: bool = False,
@@ -229,6 +278,15 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 or self._submit_max_handle is not None
                 or self._submit_recheck_handle is not None):
             return "cold_submit_pending"
+        # A Stop kept for a machine that was away, the engine's own question
+        # about a call, a question card: what would be typed answers it.
+        dialog = self.dialog_gate()
+        if dialog:
+            return dialog
+        # The terminal's computer is away or has just come back: nothing of
+        # the platform's is typed into nothing (``waits_for_machine``).
+        if self.waits_for_machine:
+            return "machine_away"
         if self._held_at_limit():
             return "at_limit"
         if self._turn_open and not steer_live:
@@ -262,8 +320,22 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 return "permission_pending"
         except ImportError:
             pass
-        # Parked on an AskUserQuestion dialog (turn folded closed): the paste +
-        # CR would land in the question picker instead of the composer.
+        return None
+
+    def dialog_gate(self) -> str | None:
+        """What holds a line typed into the terminal, a person's message from
+        the chat's box too: a Stop kept for a machine that was away (nothing
+        of the platform's goes into the turn before it), the engine's own
+        question about a call the hook handed it (its Enter would answer the
+        question's highlighted option), a question card the turn is parked on
+        (the paste and its Enter would land in its picker). Ended by the
+        call's result (``post_tool``), the reply's close and the session's end;
+        the queue's own drain then types what waited."""
+        if self._escape_kept:
+            return "escape_kept"
+        from core.session.session_state import terminal_may_ask
+        if terminal_may_ask(self.session_id):
+            return "terminal_asks"
         if self._question_parked:
             return "question_parked"
         return None
@@ -297,9 +369,8 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
 
     def _log_held(self, reason: str) -> None:
         """Held-gate reason, logged at INFO on CHANGE only (the backstop
-        retries every few seconds — repeat reasons stay at debug). A delegate
-        result sitting queued on a live session was undiagnosable in the
-        field: the block reason never reached the logs."""
+        retries every few seconds — repeat reasons stay at debug), so the log
+        says why a prompt waits in a live session's queue."""
         if reason != self._last_held_reason:
             self._last_held_reason = reason
             logger.info(
@@ -349,37 +420,8 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
             if blocked:
                 self._log_held(blocked)
                 return
-            # Freshness: the local debounce tail can be up to 3s stale — force
-            # a tail so _turn_open reflects the transcript NOW (a quiet mid-turn
-            # lull, e.g. a native permission dialog waiting for input, must not
-            # read as idle). Remote sessions are fresh via the satellite's 0.8s
-            # forwarded-lines poll, and have no local file to read.
-            if not self.is_remote and self.chat_id:
-                tailer = self._tailer()
-                try:
-                    result = await asyncio.to_thread(
-                        tailer.resolve_and_tail, self.session_id, self.chat_id,
-                    )
-                except Exception:
-                    logger.exception(
-                        "interactive %s: pre-inject tail failed", self.session_id[:8]
-                    )
-                    return
-                # The whole fold: the cursor moved past this batch, so a turn
-                # end in it is reported here or never.
-                self._fold_tail_result(result)
-                if not self._prompt_queue:
-                    return
-                # Re-check everything after the await — state may have moved
-                # (the tail can flip _turn_open; output during the await resets
-                # the quiet clock; a cancel can change the head, and with it
-                # the steer eligibility).
-                hold_draft = self._prompt_queue[0].get("source") == ACCOUNT_LIMIT_SOURCE
-                steering = bool(self._prompt_queue[0].get("steer")) and not hold_draft
-                blocked = self._prompt_gates_blocked(steering=steering, hold_draft=hold_draft)
-                if blocked:
-                    self._log_held(f"{blocked} post-tail")
-                    return
+            # Turn state is fresh: the machine forwards its transcript's lines
+            # on its own short poll.
             if not self._prompt_queue:
                 return
             item = self._prompt_queue.popleft()
@@ -400,6 +442,8 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 # session whose earlier prompts were only typed keys too).
                 self._submitted_once = True
                 written = self.write_input(raw)
+                if written:
+                    self._line_went_in()
             else:
                 # settle=True: the trailing Enter waits for the paste echo to
                 # settle (large delegate results were landing in the composer
@@ -412,6 +456,10 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 # it) and the turn stays as it was.
                 self._prompt_queue.appendleft(item)
                 return
+            if not steered_live and item.get("source") != DASHBOARD_SOURCE:
+                # The platform's prompt opens a turn nobody typed; one steered
+                # into an open turn leaves that turn its typist's.
+                self.typed_by = ""
             # The injected prompt opens a turn NOW (no-op transition for a
             # mid-turn steer — the turn is already open) — the tailer confirms
             # within a poll, but the flag must flip synchronously so a second
@@ -435,7 +483,7 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
         forwarded-transcript signals as the proxy path, minus the composer).
         The head item stays queued until the satellite ACKs; a local-terminal
         detach leaves it queued for the proxy path / close-handback."""
-        if not self._prompt_queue or not self.is_remote:
+        if not self._prompt_queue:
             return
         blocked = self._prompt_gates_blocked(for_satellite=True)
         if blocked:
@@ -493,6 +541,10 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                     del self._prompt_queue[i]
                     queued = True
                     break
+            if item.get("source") != DASHBOARD_SOURCE:
+                # The platform's prompt opens a turn nobody typed, its
+                # open-turn row included.
+                self.typed_by = ""
             self._set_turn_open(True)  # the injected prompt opened a turn
             logger.info(
                 "interactive %s: satellite injected server prompt [%s]%s (%d left)",
@@ -511,5 +563,5 @@ class InteractiveQueueMixin(InteractiveTurnMixin):
                 # The local terminal detached while the frame was in flight —
                 # the proxy path owns the queue again.
                 spawn(self._try_drain_prompt_queue(),
-                      name="try_drain_prompt_queue", owner="interactive_session")
+                      name="try_drain_prompt_queue", owner="interactive_session", at_stop=FINISH)
         self._arm_inject_backstop()

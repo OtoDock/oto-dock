@@ -18,11 +18,12 @@ from auth import roles
 from auth.providers import UserContext, create_session_jwt
 from core.session import session_kind, session_state, visibility
 from services.cards import actions, cards, lists, status as st
-from services.community import department_set_installer as installer
+from services.community import department_set_installer as installer, template_sig
 from services.departments import assignment
 from storage import database as task_store
 from storage.agents import agent_store, db_departments
 from storage.cards import db_cards
+from storage.sharing import share_store
 from tests._paths import REPO_ROOT
 from tests.conftest import live_session_token
 from ws import wire_events as wire
@@ -34,7 +35,8 @@ AGENT = "pa"
 
 REGISTRY = {"agents": [
     {"slug": "yacht-crew", "display_name": "Yacht Crew", "version": "0.2.2", "platform_min_version": "1.0.0",
-     "apps": [{"slug": "crew-board", "title": "Crew board", "visibility": "agent", "sig": "s", "app_json": {"title": "Crew board"}}]},
+     "apps": [{"slug": "crew-board", "title": "Crew board", "visibility": "agent", "tree_sha": "t", "sig": template_sig.template_app_sig({"title": "Crew board"}, None, "t"),
+              "app_json": {"title": "Crew board"}}]},
 ], "departments": [{
     "slug": "yacht-office", "name": "Yacht office", "version": "0.1.0", "levels": ["Head", "Team"],
     "members": [{"template": "yacht-crew", "level": "Team"}]}]}
@@ -82,6 +84,61 @@ def _draw(token: str, sid: str, buttons: list[dict], note: str = ""):
     return _bearer(token).post("/v1/cards", json={"session_id": sid, "buttons": buttons, "note": note})
 
 
+def _department_app(agent: str, title: str, dept: dict) -> None:
+    row = task_store.upsert_app(agent, "", None, title.lower(), title=title, rel_path=f"workspace/apps/{title}.html")
+    share_store.create_internal_share(target_kind="app", target_id=row["id"], created_by=ADMIN,
+                                      grantee_kind=share_store.DEPARTMENT, grantee_department=dept["id"],
+                                      decision=share_store.ACCEPTED)
+
+
+def test_the_move_card_names_the_apps_that_come_with_it(temp_db):
+    for slug in ("alpha", "beta"):
+        agent_store.create_agent(slug, slug.title(), created_by=ADMIN)
+    dept = _dept()
+    for title in ("Rota", "Budget", "Leads", "Stock"):
+        _department_app("beta", title, dept)
+    _department_app("alpha", "Accounts", dept)       # the moved agent's own
+
+    def text(sid: str, sub: str = ADMIN) -> str:
+        r = _draw(_own_session(sid, sub, f"chat-{sid}"), sid, _move_buttons("alpha", dept))
+        assert r.status_code == 200, r.text
+        return db_cards.get_card(r.json()["card_id"])["text"]
+
+    plain = 'Places Alpha at the Team level of "Eng". Delegation follows the department\'s wiring.'
+    assert text("sid-apps") == f"{plain} It gets the department's apps \"Budget\", \"Leads\", \"Rota\" and 1 more."
+    # A move inside its own department brings nothing.
+    agent_store.update_agent("alpha", department_id=dept["id"], department_level_id=dept["levels"][0]["id"])
+    assert text("sid-apps-2") == plain
+
+
+@pytest.mark.parametrize(("names", "line"), [
+    ([], ""),
+    (["Budget"], 'It gets the department\'s app "Budget".'),
+    (["Budget", "Leads"], 'It gets the department\'s apps "Budget" and "Leads".'),
+    (["Budget", "Leads", "Rota"], 'It gets the department\'s apps "Budget", "Leads" and "Rota".'),
+    (["A", "B", "C", "D"], 'It gets the department\'s apps "A", "B", "C" and 1 more.'),
+    (["A", "B", "C", "D", "E"], 'It gets the department\'s apps "A", "B", "C" and 2 more.'),
+])
+def test_the_line_is_short_and_leaves_the_agents_own_apps_out(names, line):
+    apps = [{"name": n, "agent": "src"} for n in names]
+    assert actions.apps_line("mover", [*apps, {"name": "Z own", "agent": "mover"}]) == line
+    assert actions.apps_line("src", apps) == ""
+
+
+def test_the_move_card_names_no_app_to_a_person_who_may_not_make_the_move(temp_db):
+    for slug in ("alpha", "beta"):
+        agent_store.create_agent(slug, slug.title(), created_by=ADMIN)
+    dept = _dept()
+    _department_app("beta", "Budget", dept)
+    params = {"agent": "alpha", "department_id": dept["id"], "level_id": dept["levels"][0]["id"]}
+    for role in (roles.MEMBER, roles.CREATOR):
+        u = UserContext(sub="user-viewer", email="v@test.com", name="V", role=role, agents=["alpha"],
+                        agent_roles={"alpha": roles.MANAGER})
+        assert "Budget" not in asyncio.run(actions.MOVE_AGENT.words(params, u))["text"]
+    admin = UserContext(sub=ADMIN, email="a@test.com", name="A", role=roles.ADMIN, agents=[], agent_roles={})
+    assert "Budget" in asyncio.run(actions.MOVE_AGENT.words(params, admin))["text"]
+
+
 # --- the draw ---------------------------------------------------------------------------
 
 def test_the_draw_stores_the_card_renders_its_words_and_queues_the_block(temp_db):
@@ -114,7 +171,10 @@ def test_the_draw_takes_a_shared_space_chat_a_person_runs_and_refuses_an_unatten
     assert db_cards.get_card(r.json()["card_id"])["person_sub"] == ADMIN
     # Every unattended kind, whoever the chat belongs to: an agent-scope
     # task, the person's own scheduled task or task-surface worker (the
-    # chat is theirs, the kind has nobody at the keyboard), a phone call.
+    # chat is theirs, the kind has nobody at the keyboard), a phone call,
+    # and a person's own chat while a call holds it.
+    from services.phone import call_chats
+    call_chats.hold("chat-phone-mine", "sid-chat-phone-mine")
     unattended = [
         ("chat-task", visibility.task_chat_owner(AGENT), session_kind.TASK.source_type),
         ("chat-task-mine", ADMIN, session_kind.TASK.source_type),
@@ -128,6 +188,10 @@ def test_the_draw_takes_a_shared_space_chat_a_person_runs_and_refuses_an_unatten
         r = _draw(live_session_token(f"sid-{chat_id}", AGENT, user_sub=ADMIN), f"sid-{chat_id}", buttons)
         assert r.status_code == 403 and r.json()["detail"] == st.NO_PERSON, chat_id
         assert _drain(f"sid-{chat_id}") == []
+    # After the call the person's chat is theirs again: the draw takes it.
+    call_chats.release("chat-phone-mine", "sid-chat-phone-mine")
+    r = _draw(live_session_token("sid-chat-phone-mine", AGENT, user_sub=ADMIN), "sid-chat-phone-mine", buttons)
+    assert r.status_code == 200, r.text
 
 
 def test_the_draw_refuses_a_cookie_a_bearer_naming_nobody_another_session_and_a_meeting(temp_db):
@@ -240,6 +304,17 @@ def test_a_say_only_card_wears_the_agents_words_and_is_the_persons_to_press(temp
     assert len(queued) == 1
     r = _cookie(MEMBER, "viewer@test.com", roles.MEMBER).post(f"/v1/cards/{card['id']}/act", json={"button": "yes"})
     assert r.status_code == 403
+
+
+def test_the_agents_own_text_is_one_paragraph(temp_db):
+    # The dashboard keeps a text's line breaks for the server's words; the
+    # agent's own text reads as it always did.
+    token = _own_session("sid-say-para", ADMIN, "chat-say-para")
+    r = _bearer(token).post("/v1/cards", json={
+        "session_id": "sid-say-para", "title": "Keep going?", "text": "The draft is ready.\n\n  A second pass?\n",
+        "buttons": [{"id": "yes", "kind": st.BUTTON_SAY, "label": "Yes", "message": "Yes, go on."}]})
+    assert r.status_code == 200, r.text
+    assert db_cards.get_card(r.json()["card_id"])["text"] == "The draft is ready. A second pass?"
 
 
 def _queue_spy(monkeypatch) -> list:
@@ -614,10 +689,11 @@ def test_the_install_card_installs_through_the_catalog_and_ticks_the_edge(temp_d
         return {"agent_slug": kw["target_slug"]}
 
     monkeypatch.setattr(actions.community_agent_installer, "install_from_catalog", fake_install)
+    agent_store.create_agent(AGENT, "pa", created_by=ADMIN)
     task_store.set_user_agents(ADMIN, [AGENT], ADMIN, agent_roles={AGENT: "manager"})
     token = _own_session("sid-inst", ADMIN, "chat-inst")
     r = _draw(token, "sid-inst", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_agent",
-                                   "params": {"template_slug": "yacht-crew", "display_name": "Crew of Lady G"}}])
+                                   "params": {"template_slug": "yacht-crew", "display_name": "Crew of Aurora"}}])
     assert r.status_code == 200, r.text
     card = db_cards.get_card(r.json()["card_id"])
     assert card["title"] == "Install Yacht Crew"
@@ -628,12 +704,63 @@ def test_the_install_card_installs_through_the_catalog_and_ticks_the_edge(temp_d
     r = admin.post(f"/v1/cards/{card['id']}/act", json={"button": "go", "options": {"delegation_edge": True}})
     assert r.status_code == 200, r.text
     assert r.json()["outcome"]["status"] == st.OUTCOME_DONE and r.json()["outcome"]["agent_slug"] == "yacht-crew"
-    assert installed["installer_user_sub"] == ADMIN and installed["display_name"] == "Crew of Lady G"
+    assert installed["installer_user_sub"] == ADMIN and installed["display_name"] == "Crew of Aurora"
     assert installed.get("app_consent") is None and installed.get("check_consent") is None
     assert "yacht-crew" in agent_store.get_delegation_targets(AGENT)
     assert "pa can hand work to it." in r.json()["outcome"]["text"]
     # Every viewer of the chat reads the outcome: it names the manager.
     assert "is installed as yacht-crew, managed by Admin User." in r.json()["outcome"]["text"]
+
+
+def test_the_install_card_claims_no_connection_that_was_not_made(temp_db, monkeypatch):
+    """The chat's agent is deleted while the install runs: the outcome names
+    the install alone."""
+    async def fake_install(**kw):
+        agent_store.create_agent(kw["target_slug"], "Yacht Crew", created_by=kw["installer_user_sub"])
+        with get_conn() as conn:
+            conn.execute("DELETE FROM agents WHERE slug = %s", (AGENT,))
+            conn.commit()
+        return {"agent_slug": kw["target_slug"]}
+
+    monkeypatch.setattr(actions.community_agent_installer, "install_from_catalog", fake_install)
+    agent_store.create_agent(AGENT, "pa", created_by=ADMIN)
+    task_store.set_user_agents(ADMIN, [AGENT], ADMIN, agent_roles={AGENT: "manager"})
+    token = _own_session("sid-inst", ADMIN, "chat-inst")
+    r = _draw(token, "sid-inst", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_agent",
+                                   "params": {"template_slug": "yacht-crew", "display_name": "Crew of Aurora"}}])
+    card = db_cards.get_card(r.json()["card_id"])
+    r = _cookie(ADMIN, "admin@test.com", roles.ADMIN).post(
+        f"/v1/cards/{card['id']}/act", json={"button": "go", "options": {"delegation_edge": True}})
+    assert r.status_code == 200, r.text
+    text = r.json()["outcome"]["text"]
+    assert "is installed as yacht-crew" in text and "was not connected to it." in text
+    assert "can hand work" not in text and agent_store.get_delegation_targets(AGENT) == []
+
+
+def test_the_install_card_connects_the_chats_agent_for_its_manager_alone(temp_db, monkeypatch):
+    """The tick is drawn by the drawer's role and acts by the presser's now:
+    a creator who manages the chat's agent no more installs, and the chat's
+    agent is connected to nothing."""
+    async def fake_install(**kw):
+        agent_store.create_agent(kw["target_slug"], "Yacht Crew", created_by=kw["installer_user_sub"])
+        return {"agent_slug": kw["target_slug"]}
+
+    monkeypatch.setattr(actions.community_agent_installer, "install_from_catalog", fake_install)
+    agent_store.create_agent(AGENT, "pa", created_by=ADMIN)
+    task_store.update_user_role(CREATOR, roles.CREATOR)
+    task_store.set_user_agents(CREATOR, [AGENT], ADMIN, agent_roles={AGENT: "manager"})
+    token = _own_session("sid-inst-mgr", CREATOR, "chat-inst-mgr")
+    card = db_cards.get_card(_draw(token, "sid-inst-mgr", [
+        {"id": "go", "kind": st.BUTTON_DO, "action": "install_agent",
+         "params": {"template_slug": "yacht-crew"}}]).json()["card_id"])
+    assert [o["id"] for o in card["options"]] == ["delegation_edge"]
+    task_store.set_user_agents(CREATOR, [AGENT], ADMIN, agent_roles={AGENT: "editor"})
+    r = _cookie(CREATOR, "manager@test.com", roles.CREATOR).post(
+        f"/v1/cards/{card['id']}/act", json={"button": "go", "options": {"delegation_edge": True}})
+    assert r.status_code == 200 and r.json()["outcome"]["status"] == st.OUTCOME_DONE, r.text
+    assert "is installed as yacht-crew" in r.json()["outcome"]["text"]
+    assert "hand work" not in r.json()["outcome"]["text"]
+    assert agent_store.get_delegation_targets(AGENT) == []
 
 
 def test_the_install_cards_role_is_checked_again_at_the_click(temp_db, monkeypatch):
@@ -669,7 +796,7 @@ def test_the_install_card_refuses_a_member_and_an_unknown_template(temp_db):
     token = _own_session("sid-inst-a", ADMIN, "chat-inst-a")
     r = _draw(token, "sid-inst-a", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_agent",
                                      "params": {"template_slug": "nowhere"}}])
-    assert r.status_code == 409 and "no template named nowhere" in r.json()["detail"]
+    assert r.status_code == 409 and r.json()["detail"] == 'The catalog has no template named "nowhere".'
 
 
 def test_the_set_card_starts_the_job_and_the_state_follows_it(temp_db, monkeypatch):
@@ -683,30 +810,30 @@ def test_the_set_card_starts_the_job_and_the_state_follows_it(temp_db, monkeypat
     monkeypatch.setattr(actions.department_set_installer, "start", fake_start)
     token = _own_session("sid-set", ADMIN, "chat-set")
     r = _draw(token, "sid-set", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_department_set",
-                                  "params": {"set_slug": "yacht-office", "department_name": "Lady G"}}])
+                                  "params": {"set_slug": "yacht-office", "department_name": "Aurora"}}])
     assert r.status_code == 200, r.text
     card = db_cards.get_card(r.json()["card_id"])
     assert card["title"] == "Install the Yacht office department"
-    assert card["text"].startswith('Creates the department "Lady G" with 1 agents: Yacht Crew (Team).')
+    assert card["text"].startswith('Creates the department "Aurora" with 1 agents: Yacht Crew (Team).')
     assert "joins it" not in card["text"]
     # A standalone agent from a member template is named: the card takes it.
     agent_store.create_agent("yacht-crew-2", "Crew Two", created_by=ADMIN, community_template="yacht-crew",
                              community_template_version="0.2.2")
     second = _draw(token, "sid-set", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_department_set",
-                                       "params": {"set_slug": "yacht-office", "department_name": "Lady H"}}])
+                                       "params": {"set_slug": "yacht-office", "department_name": "Boreas"}}])
     assert "Crew Two (yacht-crew-2) joins it: installed from these templates before and in no department." \
         in db_cards.get_card(second.json()["card_id"])["text"]
     admin = _cookie(ADMIN, "admin@test.com", roles.ADMIN)
     r = admin.post(f"/v1/cards/{card['id']}/act", json={"button": "go"})
     assert r.status_code == 200 and r.json()["outcome"]["status"] == st.OUTCOME_RUNNING
-    assert started == {"name": "Lady G", "sub": ADMIN, "consent": False}
+    assert started == {"name": "Aurora", "sub": ADMIN, "consent": False}
     job_id = r.json()["outcome"]["job_id"]
     s = admin.get(f"/v1/cards/{card['id']}").json()
     assert s["outcome"]["status"] == st.OUTCOME_RUNNING and s["outcome"]["job_id"] == job_id
     from storage.agents import db_set_installs
-    db_set_installs.update(job_id, status=db_set_installs.DONE, lines=["The department Lady G holds Yacht Crew."])
+    db_set_installs.update(job_id, status=db_set_installs.DONE, lines=["The department Aurora holds Yacht Crew."])
     s = admin.get(f"/v1/cards/{card['id']}").json()
-    assert s["outcome"]["status"] == st.OUTCOME_DONE and s["outcome"]["text"] == "The department Lady G holds Yacht Crew."
+    assert s["outcome"]["status"] == st.OUTCOME_DONE and s["outcome"]["text"] == "The department Aurora holds Yacht Crew."
     assert db_cards.get_card(card["id"])["outcome"]["status"] == st.OUTCOME_DONE
 
 
@@ -714,7 +841,7 @@ def test_the_set_card_refuses_a_bad_name_and_a_missing_member(temp_db, monkeypat
     token = _own_session("sid-set-bad", ADMIN, "chat-set-bad")
     r = _draw(token, "sid-set-bad", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_department_set",
                                       "params": {"set_slug": "yacht-office", "department_name": "a/b"}}])
-    assert r.status_code == 409 and "may not contain" in r.json()["detail"]
+    assert r.status_code == 409 and "cannot hold" in r.json()["detail"]
     monkeypatch.setattr("services.community.community_agents_catalog.fetch_registry",
                         AsyncMock(return_value={"agents": [], "departments": REGISTRY["departments"]}))
     r = _draw(token, "sid-set-bad", [{"id": "go", "kind": st.BUTTON_DO, "action": "install_department_set",
@@ -723,7 +850,8 @@ def test_the_set_card_refuses_a_bad_name_and_a_missing_member(temp_db, monkeypat
 
 
 def test_the_catalog_validates_parameters_and_the_block_carries_no_params():
-    problems = actions.validate_params(actions.MOVE_AGENT, {"agent": "x y", "department_id": "", "level_id": "l"})
+    # Empty ids are the move out of a department; an id past its length is not.
+    problems = actions.validate_params(actions.MOVE_AGENT, {"agent": "x y", "department_id": "d" * 41, "level_id": "l"})
     assert any("agent" in p for p in problems) and any("department_id" in p for p in problems)
     assert actions.validate_params(actions.MOVE_AGENT, "nope") == ["the parameters must be an object"]
     assert actions.get("move_agent") is actions.MOVE_AGENT and actions.get("x") is None
@@ -1065,7 +1193,7 @@ def test_attach_library_takes_the_routes_rule_on_both_sides(temp_db, monkeypatch
     assert r.status_code == 409 and r.json()["detail"] == actions_team.ATTACH_NEEDS_CREATOR
     _person(CREATOR, "manager", {AGENT: roles.MANAGER, "target": roles.MANAGER, "source": roles.VIEWER})
     r = _draw(token, "sid-att", _do("attach_library", {"source_agent": "source", "target_agent": "target", "writable": True}))
-    assert r.status_code == 409 and r.json()["detail"].startswith("Writable attachment requires editor")
+    assert r.status_code == 409 and r.json()["detail"].startswith("Attach this library read-only.")
     agent_store.create_agent("plain", "Plain", created_by=ADMIN)
     _person(CREATOR, "manager", {AGENT: roles.MANAGER, "target": roles.MANAGER, "source": roles.VIEWER, "plain": roles.VIEWER})
     r = _draw(token, "sid-att", _do("attach_library", {"source_agent": "plain", "target_agent": "target"}))
@@ -1101,7 +1229,7 @@ def test_update_and_send_cards_take_the_follow_rule_on_both_sides_and_say_the_re
     import json
 
     from services.apps import app_follow, releases
-    from storage import db_apps
+    from storage.apps import db_apps
     agent_store.create_agent(AGENT, "PA", created_by=ADMIN)
     agent_store.create_agent("source", "Source", created_by=ADMIN)
     _person(MEMBER, "viewer", {AGENT: roles.VIEWER, "source": roles.EDITOR})
@@ -1194,7 +1322,7 @@ def test_the_follow_cards_check_both_sides_again_at_the_click(temp_db, monkeypat
     import json
 
     from services.apps import app_follow
-    from storage import db_apps
+    from storage.apps import db_apps
     agent_store.create_agent(AGENT, "PA", created_by=ADMIN)
     agent_store.create_agent("source", "Source", created_by=ADMIN)
     _person(MEMBER, "viewer", {AGENT: roles.EDITOR, "source": roles.EDITOR})
@@ -1535,3 +1663,34 @@ def test_the_install_card_asks_the_department_before_it_installs(temp_db, monkey
     mine = _dept("Mine", creator=CREATOR)
     assert actions._placement_refusal({**params, "department_id": mine["id"],
                                        "level_id": mine["levels"][0]["id"]}, creator) is None
+
+
+def test_a_say_press_during_another_persons_turn_is_refused(temp_db, monkeypatch):
+    """A Say button sends the presser's message: while another person's turn
+    runs on the shared chat it is refused with whose turn it is, and no click
+    is spent."""
+    from types import SimpleNamespace
+
+    from auth.path_policy import SecurityContext
+    from core.events.stream_pump import _active_pumps
+    from core.session import session_state
+    queued = _queue_spy(monkeypatch)
+    card_id, _dept_row = _shared_move()
+    _person(MEMBER, "viewer", {AGENT: roles.EDITOR})
+    session_state.set_session_mode("sid-turn", "default")
+    session_state.set_session_security("sid-turn", SecurityContext(
+        role="manager", username="admin", agent=AGENT, is_admin_agent=False))
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username='admin' WHERE sub=%s", (ADMIN,))
+        conn.commit()
+    _active_pumps["chat-shared-move"] = SimpleNamespace(
+        is_done=False, session_id="sid-turn", chat_id="chat-shared-move", source_type="chat", convener=None)
+    try:
+        member = _cookie(MEMBER, "viewer@test.com", roles.MEMBER)
+        r = member.post(f"/v1/cards/{card_id}/act", json={"button": "no"})
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "Admin User is working in this chat. Please wait until the agent has finished."
+        assert db_cards.clicks_of(card_id) == [] and queued == []
+    finally:
+        _active_pumps.pop("chat-shared-move", None)

@@ -43,6 +43,45 @@ def test_get_all_overlays_forced(temp_db, monkeypatch):
     assert alls["extra"] == "v"
 
 
+# --- a number that only rises ---------------------------------------------------
+# ``raise_setting_int`` keeps the higher number in one statement, and neither
+# it nor ``read_setting_ints`` reads the forced overlay.
+
+def test_a_raised_number_never_goes_down(temp_db):
+    assert db.raise_setting_int("rises", 9) == 9
+    assert db.raise_setting_int("rises", 10) == 10      # compared as numbers, not text
+    assert db.raise_setting_int("rises", 3) == 10
+    assert db.read_setting_ints(["rises", "absent"]) == {"rises": 10}
+
+
+def test_a_stored_value_that_is_no_number_is_replaced(temp_db):
+    db.set_platform_setting("rises", "not-a-number")
+    assert db.read_setting_ints(["rises"]) == {}
+    assert db.raise_setting_int("rises", 4) == 4
+    db.set_platform_setting("rises", "-7")
+    assert db.raise_setting_int("rises", 1) == 1
+
+
+def test_a_raised_number_is_past_the_forced_overlay(temp_db, monkeypatch):
+    monkeypatch.setattr(config, "forced_settings", lambda: {"rises": "1"})
+    assert db.raise_setting_int("rises", 5) == 5
+    assert db.read_setting_ints(["rises"]) == {"rises": 5}
+    assert db.raise_setting_int("rises", 2) == 5
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.0, "3", 10**18])
+def test_only_a_whole_number_is_raised(temp_db, value):
+    with pytest.raises(ValueError):
+        db.raise_setting_int("rises", value)
+
+
+def test_two_raises_at_once_keep_the_higher(temp_db):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda n: db.raise_setting_int("rises", n), range(1, 41)))
+    assert db.read_setting_ints(["rises"]) == {"rises": 40}
+
+
 def test_parse_is_failsafe():
     assert config._parse_forced_settings("") == {}
     assert config._parse_forced_settings("   ") == {}
@@ -102,7 +141,7 @@ def test_every_switch_of_the_admin_settings_follows_a_forced_bool(temp_db, monke
     of its own name (a switch added there needs its entry)."""
     fields = {k for k, v in _admin_settings().items() if isinstance(v, bool)}
     switches = fields & set(setting_switches.SWITCH_WORDS)
-    assert len(switches) >= 16
+    assert len(switches) >= 18
     for value in (True, False):
         _force(monkeypatch, json.dumps(dict.fromkeys(switches, value)))
         got = _admin_settings()
@@ -117,6 +156,7 @@ def test_every_switch_of_the_admin_settings_follows_a_forced_bool(temp_db, monke
 
 def test_the_other_readers_follow_a_forced_bool(temp_db, monkeypatch):
     from services import title_generator
+    from services.apps import release_hold
     from services.billing import relay_client
     from services.infra import api_key_manager, external_retention
     from services.media import audio_service, wake_keywords
@@ -127,6 +167,7 @@ def test_the_other_readers_follow_a_forced_bool(temp_db, monkeypatch):
             "title_generation_enabled": value, "audio_chat_enabled": value, "smtp_tls": value,
             "smtp_host": "mail.example.com", "audio_wake_word_enabled": value,
             "audio_chat_duplex_enabled": value, "audio_language_identify_enabled": value,
+            "apps_every_release_waits": value,
         }))
         monkeypatch.setattr(api_key_manager, "_keys_off_cache", (False, 0.0))
         assert relay_client.api_relay_enabled() is value
@@ -135,6 +176,7 @@ def test_the_other_readers_follow_a_forced_bool(temp_db, monkeypatch):
         assert title_generator.title_generation_status()["enabled"] is value
         assert audio_service.chat_audio_enabled() is value
         assert smtp.load_smtp_config().use_tls is value
+        assert release_hold.every_release_waits() is value
         with monkeypatch.context() as m:
             m.setattr("audio.providers.lid.ecapa.identifier_available", lambda: True)
             assert audio_service.language_identify_enabled() is value
@@ -246,4 +288,27 @@ def test_every_switch_writer_has_its_row_in_the_table():
         assert key in setting_switches.SWITCH_WORDS, f"{where}: {key} has no row in SWITCH_WORDS"
         assert set(setting_switches.SWITCH_WORDS[key]) == words, f"{where}: {key} writes {sorted(words)}"
         seen += 1
-    assert seen >= 19
+    assert seen >= 21
+
+
+def test_the_new_switches_start_on(temp_db):
+    """Skills and Agents read as on when unset, on every install, an
+    upgraded one included: nothing is seeded at the upgrade."""
+    got = _admin_settings()
+    assert got["community_skills_auto_update_enabled"] is True
+    assert got["community_agents_auto_update_enabled"] is True
+
+
+def test_each_kind_has_its_own_switch(temp_db):
+    """Turning automatic MCP updates off turns no other kind off, and each
+    new switch reads its own setting alone."""
+    from services.community import agents_weekly, catalog_auto_update
+    from services.mcp import mcp_updater
+    from storage import database as db
+    db.set_platform_setting("mcp_auto_update_enabled", "0")
+    assert not mcp_updater.auto_update_enabled()
+    assert mcp_updater.skills_auto_update_enabled() and agents_weekly.enabled() and catalog_auto_update.enabled()
+    db.set_platform_setting("community_skills_auto_update_enabled", "0")
+    assert not mcp_updater.skills_auto_update_enabled() and agents_weekly.enabled()
+    db.set_platform_setting("community_agents_auto_update_enabled", "0")
+    assert not agents_weekly.enabled() and catalog_auto_update.enabled()

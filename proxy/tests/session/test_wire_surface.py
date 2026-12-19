@@ -1,4 +1,4 @@
-"""The wire surface — the acceptance test of core-seams phase 6, in
+"""The wire surface — one vocabulary, one owner, in
 ``tests/execution/test_engine_id_surface.py``'s shape.
 
 A frame is named once, in ``ws/wire_events.py`` and its dashboard mirror
@@ -89,14 +89,14 @@ KNOWN_SENDER_LITERALS: dict[str, dict[str, int]] = {
     "proxy/api/tasks/tasks.py": {"error": 1},
     "proxy/api/tasks/run_stream.py": {"text": 1, "done": 1},
     "proxy/core/events/task_producer.py": {"text": 1, "tool_start": 1, "tool_end": 1, "task_spawn": 1},
-    "proxy/services/scheduler/runner.py": {"done": 1},
+    "proxy/services/scheduler/run_end.py": {"done": 1},
     # The TTS socket (``ws/audio.py``): its own protocol shares ``error``
     # (the STT socket's errors spell ``wire.ERROR``).
     "proxy/ws/audio.py": {"error": 3},
     # The satellite protocol's own ``error`` (the reconnect grace) and its
-    # own ``pong`` (``core/remote/satellite_connection.py``).
+    # own ``pong`` (``core/remote/connection/frames.py``).
     "proxy/core/remote/satellite_grace.py": {"error": 1},
-    "proxy/core/remote/satellite_connection.py": {"pong": 1},
+    "proxy/core/remote/connection/frames.py": {"pong": 1},
     # The vendor APIs' content blocks (``text`` / ``tool_result``).
     "proxy/core/layers/providers/anthropic_adapter.py": {"text": 3, "tool_result": 1},
     # A tool result's content block (``text``) the stand-in answers a call with.
@@ -107,8 +107,12 @@ KNOWN_SENDER_LITERALS: dict[str, dict[str, int]] = {
     # A tool result's content blocks (``text``) a Docker tool's door answers a
     # call with: a sentence of its own, or the note in front of the tool's.
     "proxy/services/containers/door.py": {"text": 2},
+    # A tool result's content blocks (``text``) a Docker tool's held call answers
+    # with: the hand-on's words, or a sentence on a file that was not saved.
+    "proxy/services/containers/door_jobs.py": {"text": 2},
     # The file tree's entry kind (``file`` / ``dir``), not the artifact frame.
-    "proxy/api/agents/files.py": {"file": 2},
+    "proxy/api/agents/files.py": {"file": 1},
+    "proxy/api/agents/file_tree.py": {"file": 1},
 }
 
 
@@ -214,8 +218,8 @@ def test_no_module_compares_an_inbound_name_outside_the_table():
 # Pass 4 — the dashboard
 # ---------------------------------------------------------------------------
 
-# The artifact kinds are the `artifact_kinds` axis's words (phase 9) and
-# the live-block kinds `agent` / `command` / `delegate` are other axes'
+# The artifact kinds are the `artifact_kinds` axis's words and the
+# live-block kinds `agent` / `command` / `delegate` are other axes'
 # (scope, task kinds, render kinds): neither is this pass's to count.
 ARTIFACT_KINDS = frozenset({
     wire.IMAGES, wire.IMAGE_GENERATING, wire.IMAGE_GEN_FAILED, wire.URL, wire.FILE,
@@ -272,10 +276,13 @@ KNOWN_TS_SITES: dict[str, dict[str, int]] = {
     "dashboard/src/components/chat/ToolActivity.tsx": {"done": 1},
     "dashboard/src/components/chat/ChatInput.tsx": {"done": 1},
     "dashboard/src/components/AgentUpdateModal.tsx": {"done": 1},
-    "dashboard/src/components/CommunityMcpsBrowser.tsx": {"done": 1},
-    "dashboard/src/components/CommunitySkillsBrowser.tsx": {"done": 1},
     "dashboard/src/pages/admin/ExecutionLayersTab.forms.tsx": {"done": 1},
-    # ``app_action`` as the app iframe's postMessage kind (APPS.md), and
+    # ``queued`` and ``steered`` as an app action's answer
+    # (``app_action_ack.status``: sent, queued, steered, denied or
+    # unavailable), never the queue's or the steer's own frame.
+    "dashboard/src/pages/agent/chat/useOverlayPanels.ts": {"queued": 1},
+    "dashboard/src/hooks/chatStream/useArtifactChannels.ts": {"steered": 1},
+    # ``app_action`` as the app iframe's postMessage kind, and
     # ``done`` as an app frame state.
     "dashboard/src/components/apps/AppFrame.tsx": {"done": 1, "app_action": 1},
     "dashboard/src/sharehost/host.ts": {"app_action": 1},

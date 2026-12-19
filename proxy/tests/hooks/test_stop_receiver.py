@@ -1,5 +1,5 @@
-"""``POST /v1/hooks/stop`` (api/hooks/lifecycle.py) on every placement
-(HOOKS.md "The receivers"): a terminal takes the turn-end verdict and the
+"""``POST /v1/hooks/stop`` (api/hooks/lifecycle.py) on every placement:
+a terminal takes the turn-end verdict and the
 hook reads no transcript (the posted path is the session's own text, and the
 session's own tails find and fold its transcript); a headless session is an
 observation — no verdict, no block — even with a handler registered; the

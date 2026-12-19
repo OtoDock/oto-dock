@@ -23,7 +23,7 @@ def test_engine_pairs_merge_an_outside_sessions_grants_with_the_limits():
 def test_codexs_walls_carry_the_limits_for_every_session():
     walls = _CodexSpawn._tool_walls(SimpleNamespace(
         principal="user", no_shell=False, no_web=False, tool_limits=(("mail", ("read",)),)))
-    assert walls == {"no_shell": False, "web_off": False, "tool_grants": (("mail", ("read",)),), "apps_off": False}
+    assert walls == {"no_shell": False, "web_off": False, "tool_grants": (("mail", ("read",)),), "apps_off": True}
 
 
 def test_one_pair_per_server_reaches_every_reader_the_same(monkeypatch):

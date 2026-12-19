@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from app import app
 from auth.providers import UserContext, get_current_user
 from storage import database as task_store
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -48,8 +49,8 @@ def _mk_task_chat(*, agent: str = AGENT, scope: str = "agent",
     task_store.create_chat(cid, owner, agent)
     task_store.create_run(run_id, task_id, agent, "schedule", None, prompt,
                           scope=scope, created_by=created_by)
-    task_store.update_run(run_id, status=status, chat_id=cid,
-                          started_at="2026-07-12T00:00:00+00:00")
+    set_status(run_id, status=status, chat_id=cid,
+               started_at="2026-07-12T00:00:00+00:00")
     task_store.add_chat_message(cid, "user", prompt)
     return cid
 
@@ -72,12 +73,12 @@ def test_chat_mode_excludes_all_task_chats(temp_db, _as):
 
 
 def test_the_mint_writes_the_kind_and_both_lists_agree(temp_db, _as, monkeypatch):
-    """core-seams phase 4: a row the scheduler mints carries source_type
-    'task' on BOTH branches of _create_task_chat_row; chat mode excludes a
-    task row by the resolved list as much as by the id, task mode lists it
-    by either half; a row minted BEFORE the write (the default 'chat' with a
-    task- id) sorts the same way; a chat-surface delegate worker (a uuid id,
-    the default column) stays a chat."""
+    """A row the scheduler mints carries source_type 'task' on BOTH branches
+    of _create_task_chat_row; chat mode excludes a task row by the resolved
+    list as much as by the id, task mode lists it by either half; a row
+    minted BEFORE the write (the default 'chat' with a task- id) sorts the
+    same way; a chat-surface delegate worker (a uuid id, the default column)
+    stays a chat."""
     from core.session import session_kind
     from services.scheduler import runner, shared
     monkeypatch.setattr("configuration.models.get_cli_model", lambda *a, **k: "m")
@@ -135,8 +136,8 @@ def test_task_mode_lists_with_latest_run_join(temp_db, _as):
     # A second, newer run on the SAME chat (multi-round continue) wins the join.
     run2 = f"run-{uuid.uuid4().hex[:12]}"
     task_store.create_run(run2, "t-nightly", AGENT, "manual", None, "round 2")
-    task_store.update_run(run2, status="running", chat_id=cid,
-                          started_at="2026-07-12T09:00:00+00:00")
+    set_status(run2, status="running", chat_id=cid,
+               started_at="2026-07-12T09:00:00+00:00")
     rows = client.get(f"/v1/chats?agent={AGENT}&kind=tasks").json()["chats"]
     assert [r["id"] for r in rows] == [cid]
     row = rows[0]
@@ -215,6 +216,15 @@ def test_search_task_mode_matches_and_gates(temp_db, _as):
     assert rows[0]["unread"] is False
 
 
+def test_a_task_search_ignores_accents(temp_db, _as):
+    cid = _mk_task_chat(scope="agent", prompt="Εβδομαδιαία αναφορά για το café")
+    _as(_user())
+    for q in ("εβδομαδιαια αναφορα", "CAFE"):
+        rows = client.get(f"/v1/chats/search?agent={AGENT}&q={q}&kind=tasks").json()["chats"]
+        assert [r["id"] for r in rows] == [cid], q
+        assert rows[0]["match_snippet"], q
+
+
 # ---------------------------------------------------------------------------
 # chat_status fan-out for the scheduler's task:: owner
 # ---------------------------------------------------------------------------
@@ -279,6 +289,9 @@ async def test_ephemeral_push_task_chat_deep_link(temp_db, monkeypatch):
     monkeypatch.setattr(nm, "has_active_connection", lambda u: False)
 
     task_store.create_chat("task-run-88", f"task::{AGENT}", AGENT)
+    # The person holds the agent: the ping asks for their place first.
+    task_store.upsert_user("user1", "user1@test.com", "User One", "member")
+    task_store.add_user_agent("user1", AGENT, "editor", "test")
     await nm.fire_ephemeral("user1", "Done", "", chat_id="task-run-88")
     assert captured["payload"]["click_url"] == f"/chat/{AGENT}/task-run-88?tasks=1"
 

@@ -102,7 +102,7 @@ fi
 # The key of what the images copy; tests, docs and rig/ are not in it.
 image_key() {
     (cd "$CANDIDATE" && {
-        find proxy dashboard satellite scripts audio mcps phone docker-compose.build.yml -type f \
+        find proxy dashboard satellite scripts audio mcps phone render-browser docker-compose.build.yml -type f \
             ! -path '*/tests/*' ! -path '*/docs/*' ! -name '*.md' -print0 2>/dev/null
         printf 'VERSIONS.md\0'
     } | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)

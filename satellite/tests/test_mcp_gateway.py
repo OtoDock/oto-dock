@@ -6,8 +6,10 @@ confined to the pushed endpoint, refusals in the JSON-RPC shape, no
 redirect followed, the vendor's challenge and cookies kept out.
 """
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 import time
 
 import aiohttp
@@ -297,3 +299,26 @@ async def test_an_exit_value_is_never_reached_through_the_gateway(rig):
             doc = await r.json()
             assert doc["id"] == 7 and "No credential has reached this machine" in doc["error"]["message"]
     assert vendor.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_mid_answer_logs_no_error(rig, monkeypatch, caplog):
+    """A tool call whose client left before the answer ended (a session that
+    ended, a cancelled turn) is a normal end: a debug line, never an ERROR
+    with a traceback in the person's log. The answer's write meets the reset
+    aiohttp raises once the client's transport is gone."""
+    ws, tunnel, port, vendor = rig
+    _push(tunnel.gateway.table, vendor)
+
+    async def write(self, data):
+        raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    monkeypatch.setattr(web.StreamResponse, "write", write)
+    caplog.set_level(logging.DEBUG)
+    async with aiohttp.ClientSession() as s:
+        with contextlib.suppress(aiohttp.ClientError):
+            async with s.post(f"http://127.0.0.1:{port}/v1/mcp-gateway/vendor/mcp", json=RPC,
+                              headers={"Authorization": f"Bearer {BEARER}"}) as r:
+                await r.read()
+    await asyncio.sleep(0.2)
+    assert [f"{r.name}: {r.getMessage()}" for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert vendor.requests, "the call reached the vendor before its client left"

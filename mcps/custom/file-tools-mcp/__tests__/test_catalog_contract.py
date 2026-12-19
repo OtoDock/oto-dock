@@ -106,6 +106,11 @@ def _loops_over_literals(job, ctx, op):
         job.lines.append(label + str(op.get(key, "")))
 
 
+def _asks_the_type(job, ctx, op):
+    if type(op) is dict:
+        job.lines.append(op["text"])
+
+
 def _hands_the_op_to_a_method(job, ctx, op):
     job.lines.append(op["text"])
     job.__dict__.update(op)
@@ -127,11 +132,16 @@ def _spec(name, handler, keys=_TEXT, **kw):
      "reads undeclared keys ['words']", "reads 'words'"),
     (_spec("failing", _fails), "failed: nothing to work on", None),
     (_spec("method", _hands_the_op_to_a_method), "reads the whole operation", "cannot follow"),
+    # A recorded run is not a dict: only the static pass sees this one.
+    (_spec("typed", _asks_the_type), None, "asks the operation's type"),
 ])
 def test_each_kind_of_drift_is_caught(spec, runtime, static, tmp_path):
     catalog = Catalog("t", [spec])
     found = contract.run_examples(catalog, toyfmt.contract_job, str(tmp_path))
-    assert any(runtime in p for p in found), found
+    if runtime is None:
+        assert found == []
+    else:
+        assert any(runtime in p for p in found), found
     found = contract.static_problems(catalog, folder=_HERE)
     if static is None:
         assert found == []

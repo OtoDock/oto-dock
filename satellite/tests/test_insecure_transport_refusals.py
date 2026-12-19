@@ -16,7 +16,7 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
-from satellite.transport import ws_client
+from satellite.transport import ws_client, ws_frames
 from satellite.transport.ws_client import SatelliteWSClient, assert_transport_secure
 
 INSECURE_URL = "ws://8.8.8.8:8400"
@@ -67,8 +67,9 @@ def actions(monkeypatch):
     async def _uninstall():
         seen["uninstall"].append(True)
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
     monkeypatch.setattr(ws_client, "_self_uninstall_and_exit", _uninstall)
+    monkeypatch.setattr(ws_frames, "_self_uninstall_and_exit", _uninstall)
     return seen
 
 
@@ -233,7 +234,7 @@ async def test_a_push_is_acknowledged_before_it_is_applied(monkeypatch):
     async def _update(msg):
         order.append(("applied", msg["target_version"]))
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
 
     class _AckWS(_LoopWS):
         async def send(self, raw: str) -> None:

@@ -47,6 +47,7 @@
    {
     "body": "Waiting for your answer",
     "chat_id": "chat-q-card",
+    "still_due": null,
     "title": "questions-agent needs your input",
     "user_sub": "user-admin"
    }

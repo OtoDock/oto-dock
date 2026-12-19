@@ -6,11 +6,13 @@ the whole folder) to installation-wide libraries and attach them
 the shared-libraries design (v1) and its per-folder revision.
 
 Wiring is platform-role territory (departments precedent): every mutation
-gates on ``require_creator_interactive`` — dashboard admins/creators AND
-real-user-backed session principals with those platform roles (the
-operator-decided carve-out for the sensitive-tier agent-config-mcp
-tools). Per-agent managers get the read endpoint for the config UI, and
-never the mutations.
+takes a signed-in admin or creator (``require_creator``). A session's
+token never reaches a mutation: the agent's tool puts a card in the chat
+(``api/cards``: ``share_library``, ``attach_library``, ``detach_library``)
+and the press runs these routes with the presser's own sign-in. The list
+of libraries is read by admins and creators, from the dashboard or from
+their session (``require_creator_interactive``). Per-agent managers get the
+read endpoint for the config UI, and never the mutations.
 
 This module owns PROMOTE-TIME VALIDATION — the one funnel every library
 mutation passes (dashboard + agent-config-mcp both call these routes):
@@ -32,6 +34,7 @@ from auth.providers import (
     UserContext,
     get_current_user,
     require_auth,
+    require_creator,
     require_creator_interactive,
     session_bound_to,
 )
@@ -119,16 +122,16 @@ def _rename_bulletin_for(agent: str, subdir: str, old_name: str,
     new_rel = db_knowledge_libraries.bulletin_rel(subdir, new_name)
     taken = HTTPException(
         status_code=409,
-        detail=f"Renaming would move the bulletin to '{new_rel}', which "
-               "already exists — move or delete that file first, then "
+        detail=f"The new name would move the bulletin to {new_rel}, and a "
+               "file is already there. Move or delete that file, then "
                "rename again.")
     if safe_fs.kind_beneath(root, new).kind != "missing":
         raise taken
     if _wopi_locked(agent, old_rel) or _wopi_locked(agent, new_rel):
         raise HTTPException(
             status_code=409,
-            detail="The library's bulletin is open in the document editor — "
-                   "close it and rename again.")
+            detail="The library's bulletin is open in the document editor. "
+                   "Close it, then rename again.")
     try:
         safe_fs.rename_beneath(root, old, new)
     except FileExistsError:
@@ -222,7 +225,7 @@ async def set_knowledge_library(
     Un-promoting detaches that library's consumers and tears their mirror
     subtrees down (sibling libraries of the same agent are untouched).
     """
-    u = require_creator_interactive(user)
+    u = require_creator(user)
     _require_library_authority(u, name)
     _require_agent_exists(name)
     from services.knowledge import library_projector
@@ -293,12 +296,12 @@ async def attach_knowledge_library(
     access to the source (observe-edge precedent: wiring another team's
     knowledge in requires being able to reach it).
     """
-    u = require_creator_interactive(user)
+    u = require_creator(user)
     _require_library_authority(u, name)
     source = (req.source_agent or "").strip()
     if not source or source == name:
         raise HTTPException(
-            status_code=400, detail="source_agent must be a different agent")
+            status_code=400, detail="The library must come from another agent.")
     subdir = normalize_subdir(req.subdir)
     _require_agent_exists(name)
     _require_agent_exists(source)
@@ -312,9 +315,8 @@ async def attach_knowledge_library(
     if req.writable and not u.is_admin and not u.can_edit_agent(source):
         raise HTTPException(
             status_code=403,
-            detail="Writable attachment requires editor, manager, or admin "
-                   "role on the SOURCE agent — its library adopts your "
-                   "edits. Attach read-only instead.")
+            detail="Attach this library read-only. Writing to it needs the "
+                   "editor role or above on the agent it comes from.")
     from services.knowledge import library_projector
 
     try:
@@ -338,8 +340,8 @@ async def attach_knowledge_library(
              else f"{layout.V_KNOWLEDGE}/shared/{source}")
     return {"status": "attached", "source_agent": source, "subdir": subdir,
             "writable": req.writable, "created": created,
-            "note": f"Mirror content materializes now at {mount}; sessions "
-                    "mount it at their next start."}
+            "note": f"The library's files appear at {mount} now. Chats "
+                    "see them from their next start."}
 
 
 @router.delete("/v1/agents/{name}/knowledge-attachments/{source}", dependencies=_BOUND)
@@ -349,7 +351,7 @@ async def detach_knowledge_library(
     user: UserContext = Depends(get_current_user),
 ):
     """Detach one library from this agent and remove its mirror subtree."""
-    u = require_creator_interactive(user)
+    u = require_creator(user)
     _require_library_authority(u, name)
     sub = normalize_subdir(subdir)
     removed = await asyncio.to_thread(

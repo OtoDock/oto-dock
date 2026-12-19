@@ -26,12 +26,14 @@ import pytest
 
 from core import placement
 from core.execution_layer import ResumeVerdict
+from services.notifications import audience
 from services.scheduler import delivery, lanes, scheduler
 from services.scheduler.scheduler import TaskDefinition
 from storage import database as task_store
 from tests._compute import COMPUTE, serve
 from tests._timing import bound
 from tests.fixtures.wake_defaults import WAKE
+from tests.tasks._run_rows import owed_deliver, owed_result, set_status
 
 
 @contextmanager
@@ -72,6 +74,15 @@ def ledger(monkeypatch):
     return C
 
 
+def _prompt_item(q: asyncio.Queue) -> dict:
+    """The ``task_result_prompt`` on a notify queue, past the card's frame
+    the send's transaction broadcast ahead of it."""
+    while True:
+        item = q.get_nowait()
+        if item.get("type") == "task_result_prompt":
+            return item
+
+
 def _delegate_events(chat_id):
     return [m for m in task_store.get_chat_messages(chat_id)
             if m.get("event_type") == "delegate_result"]
@@ -93,13 +104,13 @@ class TestDelegateOutputPreview:
         assert scheduler._delegate_output_preview("short result") == "short result"
 
     def test_over_cap_keeps_tail_with_marker(self):
-        text = "HEAD-NARRATION " + ("x" * scheduler._DELEGATE_PREVIEW_CAP) + " FINAL-SUMMARY"
+        text = "HEAD-NARRATION " + ("x" * lanes._DELEGATE_PREVIEW_CAP) + " FINAL-SUMMARY"
         preview = scheduler._delegate_output_preview(text)
         assert preview.startswith("… [output truncated")
         assert preview.endswith(" FINAL-SUMMARY")
         assert "HEAD-NARRATION" not in preview
         # bounded: cap + the marker line
-        assert len(preview) <= scheduler._DELEGATE_PREVIEW_CAP + 120
+        assert len(preview) <= lanes._DELEGATE_PREVIEW_CAP + 120
 
 
 class TestDelegateDelivery:
@@ -110,9 +121,10 @@ class TestDelegateDelivery:
         async def _fail(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
 
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-1", "pa", "echo prompt", _task(),
             chat_id="chat-x", output_text="THE RESULT",
         ))
@@ -139,12 +151,12 @@ class TestDelegateDelivery:
         _dashboard_notify_queues["sess-z"] = q
         try:
             with _alive_session("sess-z"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-z", "pa", "echo prompt", _task(),
                     chat_id="chat-z", output_text="THE RESULT",
                 ))
             assert not q.empty(), "expected a task_result_prompt on the notify queue"
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
             assert payload["type"] == "task_result_prompt"
             assert payload["session_id"] == "sess-z"   # routes to the right session
             assert payload["chat_id"] == "chat-z"        # routes to the right chat
@@ -162,12 +174,12 @@ class TestDelegateDelivery:
         _dashboard_notify_queues["sess-te"] = q
         try:
             with _alive_session("sess-te"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-te", "pa", "echo prompt", _task(),
                     chat_id="chat-te", output_text="half", status="failed",
                     ending=turn_ending.TurnEnding(turn_ending.DECLINED, detail="cyber"),
                 ))
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
             assert (payload["reason"], payload["resets_at"]) == ("declined", "")
         finally:
             _dashboard_notify_queues.pop("sess-te", None)
@@ -182,9 +194,10 @@ class TestDelegateDelivery:
         async def _none(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _ok)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _ok)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _none)
 
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-2", "pa", "echo prompt", _task(),
             chat_id="chat-y", output_text="THE RESULT",
         ))
@@ -202,12 +215,12 @@ class TestDelegateDelivery:
         _dashboard_notify_queues["sess-s"] = q
         try:
             with _alive_session("sess-s"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-s", "pa", "echo prompt", _task(),
                     chat_id="chat-s", output_text="PARTIAL",
                     status="user_interrupted",
                 ))
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
             assert payload["status"] == "user_interrupted"
         finally:
             _dashboard_notify_queues.pop("sess-s", None)
@@ -265,6 +278,7 @@ class TestPersistentRungAsksTheChatsEngine:
 
         monkeypatch.setattr(session_manager, "get_execution_layer", _get)
         monkeypatch.setattr(delivery, "_run_echo_turn_pumped", _pumped)
+        monkeypatch.setattr("services.scheduler.wake_session._run_echo_turn_pumped", _pumped)
         return asked, ran
 
     def test_a_persons_wake_finds_the_session_on_the_chats_engine(self, temp_db, monkeypatch):
@@ -321,11 +335,13 @@ class TestEchoOffTheLoop:
         async def _none(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _text)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _text)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _none)
-        asyncio.run(scheduler._do_deliver("sess-w1", "pa", "echo prompt", _task(),
+        asyncio.run(owed_deliver("sess-w1", "pa", "echo prompt", _task(),
                                           chat_id="chat-w1", output_text="R"))
         # The event row too: on the lane, ahead of the echo, off the loop.
-        assert labels == ["delegate_result", "delegate_echo"] and threads == [False, False]
+        # (the event row is the send's transaction, a job of the lane's own)
+        assert labels == ["delegate_result", "delegate_echo"] and threads == [False]
         assert len(_delegate_events("chat-w1")) == 1
         assert [m["content"] for m in _assistant_msgs("chat-w1")] == ["ECHO RESPONSE"]
 
@@ -416,6 +432,7 @@ class TestStandingGate:
                 during()
             return answer
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _rung)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _rung)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _rung)
         return calls
 
@@ -429,7 +446,7 @@ class TestStandingGate:
         q: asyncio.Queue = asyncio.Queue()
         _dashboard_notify_queues["sess-bystander-g1"] = q
         try:
-            asyncio.run(scheduler._do_deliver("sess-g1", "pa", "RESULT", _user_task("user-viewer"),
+            asyncio.run(owed_deliver("sess-g1", "pa", "RESULT", _user_task("user-viewer"),
                                               chat_id="chat-g1", output_text="OUT"))
         finally:
             _dashboard_notify_queues.pop("sess-bystander-g1", None)
@@ -445,7 +462,7 @@ class TestStandingGate:
         _grant("user-viewer", "pa", "contributor")
         task_store.create_chat("chat-g2", "user-viewer", "pa")
         calls = self._spy_rungs(monkeypatch, answer="")
-        asyncio.run(scheduler._do_deliver("sess-g2", "pa", "RESULT", _user_task("user-viewer"),
+        asyncio.run(owed_deliver("sess-g2", "pa", "RESULT", _user_task("user-viewer"),
                                           chat_id="chat-g2", output_text="OUT"))
         assert calls and calls[0]["user_sub"] == "user-viewer"
         assert calls[0]["role"] == "contributor"
@@ -458,31 +475,31 @@ class TestStandingGate:
         task = TaskDefinition(id="task-a1", name="sub", agent="worker", prompt="p",
                               scope="agent", created_by="user-viewer")
         calls = self._spy_rungs(monkeypatch, answer="")
-        asyncio.run(scheduler._do_deliver("sess-g3", "pa", "RESULT", task,
+        asyncio.run(owed_deliver("sess-g3", "pa", "RESULT", task,
                                           chat_id="chat-g3", output_text="OUT"))
         assert calls == []                                        # holds no agent yet
         _grant("user-viewer", "pa", "contributor")
-        asyncio.run(scheduler._do_deliver("sess-g3", "pa", "RESULT", task,
+        asyncio.run(owed_deliver("sess-g3", "pa", "RESULT", task,
                                           chat_id="chat-g3", output_text="OUT"))
         assert calls and calls[0]["user_sub"] == "user-viewer"
         assert calls[0]["role"] == "contributor"
 
     def test_agent_scope_result_into_a_task_chat_is_not_gated(self, temp_db, monkeypatch):
-        # The agent's own chats keep the agent identity.
-        from storage.agents import agent_store
-        agent_store.create_agent("pa", "PA", collaborative=True, default_scope="user")
+        # The agent's own chats keep the agent identity, at the role its
+        # maker has now.
+        _grant("user-viewer", "pa", "editor")
         task_store.create_chat("chat-g6", "task::pa", "pa")
         calls = self._spy_rungs(monkeypatch, answer="")
         task = TaskDefinition(id="task-a2", name="sub", agent="worker", prompt="p",
                               scope="agent", created_by="user-viewer")
-        asyncio.run(scheduler._do_deliver("sess-g6", "pa", "RESULT", task,
+        asyncio.run(owed_deliver("sess-g6", "pa", "RESULT", task,
                                           chat_id="chat-g6", output_text="OUT"))
-        assert calls and calls[0]["user_sub"] is None and calls[0]["role"] == "manager"
+        assert calls and calls[0]["user_sub"] is None and calls[0]["role"] == "editor"
 
     def test_admin_without_a_row_is_delivered(self, temp_db, monkeypatch):
         task_store.create_chat("chat-g4", "user-admin", "pa")
         calls = self._spy_rungs(monkeypatch, answer="")
-        asyncio.run(scheduler._do_deliver("sess-g4", "pa", "RESULT", _user_task("user-admin"),
+        asyncio.run(owed_deliver("sess-g4", "pa", "RESULT", _user_task("user-admin"),
                                           chat_id="chat-g4", output_text="OUT"))
         assert calls and calls[0]["user_sub"] == "user-admin"
         assert calls[0]["role"] == "admin"                        # the role the dashboard reads
@@ -492,7 +509,7 @@ class TestStandingGate:
         _grant("user-viewer", "pa", "contributor")
         task_store.create_chat("chat-g5", "user-viewer", "pa")
         calls = self._spy_rungs(monkeypatch, during=lambda: _revoke("user-viewer", "pa"))
-        asyncio.run(scheduler._do_deliver("sess-g5", "pa", "RESULT", _user_task("user-viewer"),
+        asyncio.run(owed_deliver("sess-g5", "pa", "RESULT", _user_task("user-viewer"),
                                           chat_id="chat-g5", output_text="OUT"))
         assert calls                                              # delivery was tried
         assert task_store.claim_pending_delegate_wake("chat-g5") == []
@@ -511,7 +528,7 @@ class TestLaneCollection:
         task_store.add_chat_message("lane-1", "user", "actually focus on X")
         task_store.add_chat_message("lane-1", "assistant", "part two")
 
-        out = scheduler._collect_lane_output_since("lane-1", cursor, own, "do the work")
+        out = scheduler._collect_lane_output_since("lane-1", cursor, own, "do the work").text
         assert "OLD ROUND" not in out
         assert "do the work" not in out
         assert out == "part one\n\n[User interjected]: actually focus on X\n\npart two"
@@ -524,7 +541,7 @@ class TestLaneCollection:
         task_store.add_chat_message("lane-2", "assistant", "answer")
         task_store.add_chat_message("lane-2", "user", "do the work")  # user echoing
 
-        out = scheduler._collect_lane_output_since("lane-2", 0, 0, "do the work")
+        out = scheduler._collect_lane_output_since("lane-2", 0, 0, "do the work").text
         assert out == "answer\n\n[User interjected]: do the work"
 
     def test_own_prompt_matched_through_the_terminals_paste_wrapper(self, temp_db):
@@ -540,7 +557,7 @@ class TestLaneCollection:
         task_store.add_chat_message("lane-3", "assistant", "borrowed")
 
         out = scheduler._collect_lane_output_since(
-            "lane-3", 0, 0, "[DELEGATED_WORK] do the work\nplease")
+            "lane-3", 0, 0, "[DELEGATED_WORK] do the work\nplease").text
         assert out == "borrowed"
 
 
@@ -570,9 +587,9 @@ class TestLaneCollection:
         task_store.add_chat_message("lane-6", "assistant", "answer")
 
         for chat in ("lane-4", "lane-5"):
-            assert scheduler._collect_lane_output_since(chat, 0, 0, "do the work") == "answer"
+            assert scheduler._collect_lane_output_since(chat, 0, 0, "do the work").text == "answer"
         assert scheduler._collect_lane_output_since(
-            "lane-6", 0, 0, "do the work\nplease") == "answer"
+            "lane-6", 0, 0, "do the work\nplease").text == "answer"
 
     def test_the_platforms_rows_are_not_a_persons(self, temp_db):
         # A delegated task's or steer's row carries the agent it came from:
@@ -588,7 +605,7 @@ class TestLaneCollection:
         task_store.add_chat_message("lane-7", "user", "and hurry",
                                     event_data=json.dumps({"images": [{"name": "p.png"}]}))
         task_store.add_chat_message("lane-7", "assistant", "part two")
-        out = scheduler._collect_lane_output_since("lane-7", cursor, own, "do the work")
+        out = scheduler._collect_lane_output_since("lane-7", cursor, own, "do the work").text
         assert out == "part one\n\n[User interjected]: and hurry\n\npart two"
         assert lanes.user_rows_after("lane-7", cursor) is True
 
@@ -605,7 +622,7 @@ class TestLaneCollection:
             event_data=json.dumps(lanes.prompt_row_meta("boss", "pa")))
         task_store.add_chat_message("lane-9", "assistant", "answer")
         task_store.add_chat_message("lane-9", "user", "do the work")     # a person echoing
-        assert scheduler._collect_lane_output_since("lane-9", 0, own, "do the work") == (
+        assert scheduler._collect_lane_output_since("lane-9", 0, own, "do the work").text == (
             "answer\n\n[User interjected]: do the work")
 
     def test_prompt_row_meta_names_the_agent_and_the_badge(self, temp_db):
@@ -655,14 +672,18 @@ class TestLaneQuiescence:
 
     def test_a_message_waiting_in_the_chats_queue_keeps_the_lane_busy(self, temp_db):
         """A turn that ended with a message still waiting in the chat's
-        queue: it goes out as the lane's next turn, so the lane waits."""
+        queue, whose author a delivery can run it as: it goes out as the
+        lane's next turn, so the lane waits."""
+        from types import SimpleNamespace
+
         from core.events import input_queue
         from core.events.common_events import TurnInput
 
         q = input_queue.get("lane-l")
         q.items.append(input_queue.QueuedInput(
             queue_id="q-1", chat_id="lane-l", author_sub="user-admin",
-            item=TurnInput("typed as the turn ended")))
+            item=TurnInput("typed as the turn ended"),
+            conn=SimpleNamespace(_closed_by_revalidation=False)))
 
         async def _run():
             async def _delivered():
@@ -718,7 +739,7 @@ class TestLaneFinalization:
         monkeypatch.setattr(delivery, "_do_deliver", _fake_do_deliver)
 
         async def _run():
-            await scheduler._deliver_task_result(task, status, output, **lane_kw)
+            await owed_result(task, status, output, **lane_kw)
             await asyncio.wait_for(done.wait(), timeout=5)
 
         asyncio.run(_run())
@@ -857,6 +878,7 @@ class TestOneshotSecurityContext:
     callback turn fail-closes with "Session is no longer active"."""
 
     def test_oneshot_config_carries_security_context(self, temp_db, monkeypatch):
+        import config
         from storage.agents import agent_store
         agent_store.create_agent("pa", "PA", collaborative=True,
                                  default_scope="user")
@@ -864,6 +886,9 @@ class TestOneshotSecurityContext:
         captured: dict = {}
 
         class _FakeLayer:
+            async def prepare_resume(self, _sid):
+                return None
+
             async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
                 return ResumeVerdict.RESUMABLE
 
@@ -889,6 +914,8 @@ class TestOneshotSecurityContext:
         from services.mcp import mcp_registry
         monkeypatch.setattr(mcp_registry, "build_session_mcp_config",
                             lambda *a, **k: (None, {}, [], {}, []))
+        # The model the agent's engine runs: the session never starts without one.
+        monkeypatch.setattr(config, "get_cli_model", lambda agent, layer=None: "claude-test-1")
         # The platform's place is served by a compute machine: the one-shot
         # is built on it.
         serve(monkeypatch)
@@ -1036,11 +1063,12 @@ class TestTaskStallWatchdog:
                 await scheduler._watch_task_pump(
                     layer, pump, "run-w3", "task-run-w3", "s" * 8)
             except scheduler._TaskTurnStalled as e:
-                assert "hard ceiling" in str(e)
+                assert str(e) == lanes.RUN_STALLED
             else:
                 raise AssertionError("expected _TaskTurnStalled")
             assert pump.aborted
-            assert pump.lost_ending().reason == "lost"
+            ending = pump.lost_ending()
+            assert ending.reason == "lost" and "hard ceiling" in ending.detail
             assert layer.prepared
 
         self._run(_go())
@@ -1085,11 +1113,12 @@ class TestTaskStallWatchdog:
                 await scheduler._watch_task_pump(
                     layer, pump, "run-w4", "task-run-w4", "s" * 8)
             except scheduler._TaskTurnStalled as e:
-                assert "process dead" in str(e)
+                assert str(e) == lanes.RUN_STALLED
             else:
                 raise AssertionError("expected _TaskTurnStalled")
             assert pump.aborted
-            assert pump.lost_ending().reason == "lost"
+            ending = pump.lost_ending()
+            assert ending.reason == "lost" and "process dead" in ending.detail
 
         self._run(_go())
 
@@ -1165,7 +1194,7 @@ class TestInterruptDeferral:
         )
 
         async def _run():
-            await scheduler._deliver_task_result(
+            await owed_result(
                 task, "user_interrupted", "", worker_chat_id="lane-i2",
             )
             await asyncio.wait_for(done.wait(), timeout=5)
@@ -1209,7 +1238,7 @@ class TestInterruptDeferral:
         )
 
         async def _run():
-            await scheduler._deliver_task_result(
+            await owed_result(
                 task, "completed", "the report", worker_chat_id="lane-h")
             seen["after_schedule"] = lanes.report_pending("lane-h", "")
             await asyncio.wait_for(done.wait(), timeout=5)
@@ -1271,10 +1300,10 @@ class _FakeEchoLayer:
 class TestPumpedEchoTurn:
     """The dead/idle-session echo turn runs through a headless ChatStreamPump.
 
-    Regression for the 2026-07-13 incident (chat 75eab195): the pre-pump
-    direct collection persisted the echo SILENTLY — no chat_status broadcast,
-    no live pump for a viewer to attach to, no last_response_at stamp — so a
-    delivered result produced zero signal on any connected client."""
+    Regression: the pre-pump direct collection persisted the echo SILENTLY —
+    no chat_status broadcast, no live pump for a viewer to attach to, no
+    last_response_at stamp — so a delivered result produced zero signal on
+    any connected client."""
 
     def test_echo_turn_persists_broadcasts_and_stamps(self, temp_db, monkeypatch):
         from core.events import stream_pump as sp
@@ -1358,9 +1387,10 @@ class TestPumpedEchoTurn:
             seen.update(k)
             return ""
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _capture)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _capture)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _capture)
 
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-k", "pa", "echo prompt", _task(),
             chat_id="chat-k", output_text="R",
         ))
@@ -1376,9 +1406,10 @@ class TestPumpedEchoTurn:
         async def _none(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _pumped)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _pumped)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _none)
 
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-e", "pa", "echo prompt", _task(),
             chat_id="chat-e", output_text="THE RESULT",
         ))
@@ -1574,7 +1605,7 @@ class TestWokenTurnContract:
         monkeypatch.setattr(lanes, "_watch_task_pump", _watch)
         asyncio.run(scheduler._run_echo_turn_pumped(
             _FakeEchoLayer(), "sess-wk-park", "chat-wk-park", "pa", "review"))
-        assert "a finished background job" in bodies[0]
+        assert "finished background work" in bodies[0]
 
 
 class TestTakesChatContract:
@@ -1643,7 +1674,7 @@ class TestTypedEnding:
                                         resets_at="2026-10-01T15:00:00+00:00")
 
         async def run():
-            await delivery._deliver_task_result(_task(), "failed", "half the report",
+            await owed_result(_task(), "failed", "half the report",
                                                 ending=ending)
             for _ in range(100):
                 if captured:
@@ -1658,7 +1689,7 @@ class TestTypedEnding:
         assert rest.startswith("Worker finished with status=failed. Output:\nhalf the report")
         assert captured["prompt"].endswith(f"[{ending.callback_note('')}]")
         assert "resets 2026-10-01 15:00 UTC" in captured["prompt"]
-        assert captured["ending"] is ending
+        assert captured["ending"] == ending
         assert delivery._ending_fields(ending) == {
             "reason": "limit", "resets_at": "2026-10-01T15:00:00+00:00"}
         assert delivery._ending_fields(None) == {}
@@ -1670,10 +1701,11 @@ class TestResultFiles:
     event, the notify payload; a store error names none and strands nothing."""
 
     def _rows(self, run_id: str) -> None:
-        from storage.automation import db_result_files, run_status as _rs
+        from storage.automation import db_result_files, db_tasks, run_status as _rs
         task_store.create_run(run_id, "task-1", "pa", "manual", "pa", "p",
                               task_type="delegate", scope="user", created_by="user-1")
-        task_store.update_run(run_id, status=_rs.COMPLETED)
+        db_tasks.end_run(run_id, _rs.COMPLETED, owes_report=True,
+                         completed_at="2026-11-26T10:00:00+00:00")
         db_result_files.record(run_id, "pa", [
             {"path": "report.md", "landed_path": "users/u/workspace/inbox/w/report.md",
              "ws_path": "inbox/w/report.md", "bytes": 12600, "status": "landed"},
@@ -1692,7 +1724,7 @@ class TestResultFiles:
             "on_complete_chat_id": None, "on_complete_prompt": "s={{status}} out={{output}}"})
 
         async def run():
-            await delivery._deliver_task_result(_task(), "completed", "done", run_id=run_id)
+            await owed_result(_task(), "completed", "done", run_id=run_id)
             for _ in range(200):
                 if captured:
                     return
@@ -1722,6 +1754,7 @@ class TestResultFiles:
         def boom(run_id):
             raise RuntimeError("db down")
         monkeypatch.setattr(result_files, "delivery_lists", boom)
+        self._rows("run-rf-d3")
         got = self._deliver(monkeypatch, "run-rf-d3")
         assert got["prompt"] == "s=completed out=done"
         assert got["files"] == []
@@ -1737,12 +1770,12 @@ class TestResultFiles:
         _dashboard_notify_queues["sess-rf"] = q
         try:
             with _alive_session("sess-rf"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-rf", "pa", "echo prompt", _task(),
                     chat_id="chat-rf", output_text="OUT", status="failed",
                     verdict=verdict, files=files, files_skipped=skipped,
                 ))
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
             assert payload["files"] == files and payload["files_skipped"] == skipped
             assert payload["verdict"] == verdict
         finally:
@@ -1755,12 +1788,13 @@ class TestResultFiles:
         async def _fail(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-rf2", "pa", "echo prompt", _task(), chat_id="chat-rf2", output_text="R"))
         data = json.loads(_delegate_events("chat-rf2")[0]["event_data"])
         assert "files" not in data and "files_skipped" not in data and "verdict" not in data
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-rf2", "pa", "echo prompt", _task(), chat_id="chat-rf2", output_text="R2",
             files_skipped=[{"path": "a", "reason": "symlink"}]))
         data = json.loads(_delegate_events("chat-rf2")[1]["event_data"])
@@ -1773,7 +1807,7 @@ class TestResultFiles:
         agent_store.create_agent("pa", "PA", collaborative=True, default_scope="user")
         task_store.create_chat("chat-rf3", "user-gone", "pa")
         files = [{"path": "users/g/workspace/inbox/w/r.md", "bytes": 2}]
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-rf3", "pa", "echo prompt", _task(), chat_id="chat-rf3", output_text="R",
             files=files, files_skipped=[]))
         data = json.loads(_delegate_events("chat-rf3")[0]["event_data"])
@@ -1805,7 +1839,7 @@ class TestWorkLeftRunning:
             "on_complete_chat_id": None, "on_complete_prompt": "Output:\n{{output}}"})
 
         async def run():
-            await delivery._deliver_task_result(_task(), "completed", "the reviewers run",
+            await owed_result(_task(), "completed", "the reviewers run",
                                                 background_pending=2)
             for _ in range(100):
                 if captured:
@@ -1830,8 +1864,7 @@ class TestWorkLeftRunning:
 
         monkeypatch.setattr(notification_manager, "fire_notification", fake_fire)
         members = (("ed", "editor"), ("view", "viewer"), ("mgr", "manager"), ("root", "admin"))
-        monkeypatch.setattr(notification_manager, "_audience_of",
-                            lambda agent, fan_out: (members, False))
+        monkeypatch.setattr(audience, "_audience_of", lambda agent, fan_out: members)
 
         user_task = _task()
         user_task.scope, user_task.created_by = "user", "creator-1"
@@ -1927,9 +1960,12 @@ class TestReportMissing:
         assert rule(te.LIMIT, "failed", "half", [], [{"path": "b", "reason": "too big"}]) is False
         # The report's own line, plain, bulleted or bold.
         for line in ("Blocked on: nothing", "- Blocked on: the key", "**Blocked on:** CI",
-                     "**Blocked on**: CI", "  blocked on : x"):
+                     "**Blocked on**: CI", "  blocked on : x", "## Blocked on: CI",
+                     "5. **Blocked on:** CI", "2) Blocked on: CI", "> Blocked on: CI"):
             assert rule(te.LIMIT, "failed", f"Did the work.\n\n{line}", [], []) is False
-        assert rule(te.LIMIT, "failed", "I am not blocked on anything yet", [], []) is True
+        for line in ("I am not blocked on anything yet", "I am Blocked on: CI", "Blocked on (you): CI",
+                     "`Blocked on:` is the line I end on", "#Blocked on: CI", "Blocked on CI"):
+            assert rule(te.LIMIT, "failed", line, [], []) is True
         # A steer during the turn is part of the cut turn: still flagged; a
         # person's own "Blocked on:" line is not the worker's report.
         assert rule(te.LIMIT, "failed", "half\n\n[User interjected]: go on\n\nmore", [], []) is True
@@ -1951,7 +1987,7 @@ class TestReportMissing:
             "on_complete_prompt": "[BACKGROUND_TASK_RESULT]\nstatus={{status}}\n{{output}}"})
 
         async def run():
-            await delivery._deliver_task_result(_task(), kw.pop("status", "failed"), output, **kw)
+            await owed_result(_task(), kw.pop("status", "failed"), output, **kw)
             for _ in range(100):
                 if captured:
                     return
@@ -2016,8 +2052,9 @@ class TestReportMissing:
         async def _fail(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-rm", "pa", "echo", _task(), chat_id="chat-rm", output_text="half",
             status="failed", report_missing=True, background_pending=2,
         ))
@@ -2029,11 +2066,11 @@ class TestReportMissing:
         _dashboard_notify_queues["sess-rm2"] = q
         try:
             with _alive_session("sess-rm2"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-rm2", "pa", "echo", _task(), chat_id="chat-rm2", output_text="half",
                     status="failed", report_missing=True, background_pending=2,
                 ))
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
         finally:
             _dashboard_notify_queues.pop("sess-rm2", None)
         assert payload["report_missing"] is True and payload["background_pending"] == 2
@@ -2058,8 +2095,9 @@ class TestWorkerChatOnTheResult:
         async def _fail(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-wc", "pa", "echo", _task(), chat_id="chat-wc", output_text="done",
             worker_chat_id="task-run-w1",
         ))
@@ -2072,11 +2110,11 @@ class TestWorkerChatOnTheResult:
         _dashboard_notify_queues["sess-wc2"] = q
         try:
             with _alive_session("sess-wc2"):
-                asyncio.run(scheduler._do_deliver(
+                asyncio.run(owed_deliver(
                     "sess-wc2", "pa", "echo", _task(), chat_id="chat-wc2", output_text="done",
                     worker_chat_id="task-run-w1",
                 ))
-            payload = q.get_nowait()
+            payload = _prompt_item(q)
         finally:
             _dashboard_notify_queues.pop("sess-wc2", None)
         assert payload["worker_chat_id"] == "task-run-w1"
@@ -2091,8 +2129,9 @@ class TestWorkerChatOnTheResult:
         async def _fail(*a, **k):
             return None
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _fail)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _fail)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _fail)
-        asyncio.run(scheduler._do_deliver(
+        asyncio.run(owed_deliver(
             "sess-wc3", "pa", "echo", _task(), chat_id="chat-wc3", output_text="done",
         ))
         assert "worker_chat_id" not in json.loads(_delegate_events("chat-wc3")[0]["event_data"])
@@ -2114,6 +2153,7 @@ class TestAWakeBuildsTheChat:
             calls.append(kw)
             return ""
         monkeypatch.setattr(delivery, "_deliver_via_persistent", _dead)
+        monkeypatch.setattr("services.scheduler.wake_session._deliver_via_persistent", _dead)
         monkeypatch.setattr(delivery, "_deliver_via_oneshot", _oneshot)
         return calls
 
@@ -2124,7 +2164,7 @@ class TestAWakeBuildsTheChat:
         _owner("user-1", "pa")
         task_store.create_chat("chat-b1", "user-1", "pa", permission_mode="ask")
         calls = self._spy_oneshot(monkeypatch)
-        asyncio.run(scheduler._do_deliver("sess-b1", "pa", "RESULT", _user_task("user-1"),
+        asyncio.run(owed_deliver("sess-b1", "pa", "RESULT", _user_task("user-1"),
                                           chat_id="chat-b1", output_text="OUT"))
         (kw,) = calls
         assert kw["user_sub"] == "user-1"
@@ -2134,7 +2174,7 @@ class TestAWakeBuildsTheChat:
         _owner("user-1", "pa")
         chat = task_store.create_chat("chat-b2", "user-1", "pa")
         calls = self._spy_oneshot(monkeypatch)
-        asyncio.run(delivery._redeliver_group(chat, ["a wake"], person="user-1", role="editor",
+        asyncio.run(delivery._redeliver_group(chat, [{"prompt": "a wake"}], person="user-1", role="editor",
                                               by="user-1"))
         (kw,) = calls
         assert self._words(kw) == ("chat", "chat-own", "dashboard")
@@ -2150,6 +2190,218 @@ class TestAWakeBuildsTheChat:
         source = "task" if chat_id.startswith("task-") else "chat"
         task_store.create_chat(chat_id, owner, "pa", origin=origin, source_type=source)
         calls = self._spy_oneshot(monkeypatch)
-        asyncio.run(scheduler._do_deliver("sess-" + chat_id, "pa", "RESULT", _user_task("user-1"),
+        asyncio.run(owed_deliver("sess-" + chat_id, "pa", "RESULT", _user_task("user-1"),
                                           chat_id=chat_id, output_text="OUT"))
         assert [self._words(kw) for kw in calls] == [("wake", "auto", "")]
+
+
+class TestAWakeOfNobodyOnASharedChat:
+    """On the agent's shared chat a wake that names nobody carries the person
+    who created it: it is stored as theirs and stays for their turn."""
+
+    @staticmethod
+    def _keep_none(monkeypatch, seen: list[dict]):
+        from core.session import chat_rebuild
+        from core.session.session_delivery import DeliveryOutcome
+
+        async def _rebuild(chat_id, text, **kw):
+            seen.append(kw)
+            out = DeliveryOutcome("none", chat_id=chat_id)
+            await kw["on_outcome"](out)
+            return out
+        monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _rebuild)
+
+    def test_an_agent_scope_workers_result_carries_its_delegator(self, temp_db, monkeypatch):
+        task_store.upsert_user("user-p", "p@x.test", "P", "member")
+        _grant("user-p", "pa", "editor")
+        task_store.create_chat("chat-pool", "agent::pa", "pa")
+        seen: list[dict] = []
+        self._keep_none(monkeypatch, seen)
+        task = _task().model_copy(update={"created_by": "user-p"})
+        asyncio.run(owed_deliver("sess-p", "pa", "the result", task,
+                                          chat_id="chat-pool", output_text="done"))
+        assert [kw["by"] for kw in seen] == ["user-p"]
+        assert [(r["person"], r["by"]) for r in
+                task_store.claim_pending_wake_records("chat-pool")] == [("", "user-p")]
+
+    def test_a_creators_wake_is_kept_for_them_not_dropped(self, temp_db, monkeypatch):
+        """An admin with no row on the agent created it: it runs at admin,
+        the role the dashboard reads for them, and undelivered it stays for
+        their turn."""
+        task_store.create_chat("chat-pool2", "agent::pa", "pa")
+        seen: list[dict] = []
+        self._keep_none(monkeypatch, seen)
+        chat = task_store.get_chat("chat-pool2")
+        asyncio.run(delivery._redeliver_group(chat, [{"prompt": "a continuation", "by": "user-admin"}], person="", role="",
+                                              by="user-admin"))
+        assert [(r["prompt"], r["by"]) for r in
+                task_store.claim_pending_wake_records("chat-pool2")] == [
+            ("a continuation", "user-admin")]
+
+
+class TestADeadWorkersResultArrives:
+    """A worker that died before its first words: its run ends through the
+    owner with the engine's error and its report is owed in the store. The
+    result arrives, opening "ended without a report", through both holes a
+    report used to fall into: a restart inside the lane's settle, and a
+    delivery that raises before its event row."""
+
+    PROMPT = "Worker {{status}}: {{output}}"
+
+    def _died(self, report=None) -> TaskDefinition:
+        from core.events import turn_ending
+        from services.scheduler import run_end, task_kinds
+        _owner()
+        task_store.create_chat("chat-dw", "user-1", "pa")
+        task_store.update_chat("chat-dw", session_id="sess-dw")
+        task_store.create_chat("task-run-dw", "user-1", "worker")
+        # The row as ``delegate()`` makes it, its callback anchored on the chat.
+        task_store.create_dynamic_task(
+            "dyn-dw", "worker", "the lane", "do it", "cli", task_kinds.DELEGATE, None, None, None,
+            600, "user-1", scope="user", notification_mode="none", use_persistent=True,
+            target_chat_id="task-run-dw")
+        task_store.update_dynamic_task_on_complete("dyn-dw", "pa", self.PROMPT, "sess-dw", "chat-dw")
+        task_store.create_run("run-dw", "dyn-dw", "worker", "delegate", None, "do it",
+                              task_type="delegate", scope="user", created_by="user-1")
+        set_status("run-dw", status="running", chat_id="task-run-dw", session_id="sess-worker",
+                   started_at="2026-11-26T09:59:00+00:00")
+        cursor = task_store.add_chat_message("task-run-dw", "user", "do it")
+        task = TaskDefinition(id="dyn-dw", name="the lane", agent="worker", prompt="do it",
+                              scope="user", created_by="user-1", task_type=task_kinds.DELEGATE,
+                              on_complete_agent="pa", on_complete_prompt=self.PROMPT)
+        ending = turn_ending.TurnEnding(reason=turn_ending.ERROR, detail="Not logged in")
+        asyncio.run(run_end.end(
+            "run-dw", run_end.failed(ending.summary(), completed_at="2026-11-26T10:00:00+00:00"),
+            task=task, report=report, shape=run_end.shape_of(
+                "failed", ending.line(), worker_chat_id="task-run-dw", output_cursor=cursor - 1,
+                prompt_row_id=cursor, ending=ending)))
+        assert task_store.get_run("run-dw")["report_state"] == "owed"
+        return task
+
+    @pytest.fixture
+    def woken(self, monkeypatch) -> list[str]:
+        from core.session import chat_rebuild
+        from core.session.session_delivery import DeliveryOutcome
+        from services.scheduler import lanes
+        texts: list[str] = []
+
+        async def _rebuild(chat_id, text, **kw):
+            texts.append(text)
+            return DeliveryOutcome("pump", chat_id=chat_id)
+
+        async def _quiet(*a, **k):
+            return None
+        monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _rebuild)
+        monkeypatch.setattr(lanes, "_await_lane_quiescence", _quiet)
+        return texts
+
+    @staticmethod
+    async def _settled():
+        from core import background
+        for _ in range(3):
+            await asyncio.gather(*background.running("run_end"), *background.running("delivery"))
+
+    def _arrived(self, woken: list[str]) -> None:
+        assert len(_delegate_events("chat-dw")) == 1
+        assert task_store.get_run("run-dw")["report_state"] == "sent"
+        (text,) = woken
+        assert text.startswith("[The worker ended without a report")
+
+    def test_a_restart_inside_the_settle_and_the_boot_sends_it(self, temp_db, monkeypatch, woken):
+        from datetime import datetime, timezone
+
+        from services.infra import platform_marks
+        from services.scheduler import run_end, run_recovery
+        monkeypatch.setattr(run_recovery, "_REPORT_SPACING_S", 0.0)
+        monkeypatch.setattr(platform_marks, "_boot", platform_marks.Boot(
+            stamped=True, down_since=datetime.now(timezone.utc)))
+        self._died()            # its sender went with the process
+
+        async def _boot():
+            run_end.hold_owed()
+            await run_end.send_owed()
+            await self._settled()
+        try:
+            asyncio.run(_boot())
+        finally:
+            run_end._boot_read.clear()
+        self._arrived(woken)
+
+    def test_a_delivery_that_raises_before_its_row_is_sent_by_the_tick(self, temp_db, monkeypatch,
+                                                                         woken):
+        from services.scheduler import run_end
+        real = delivery.resolve_delivery_person
+        down = [True]
+
+        async def _raises_once(*a, **k):
+            if down and down.pop():
+                raise RuntimeError("the store went away")
+            return await real(*a, **k)
+        monkeypatch.setattr(delivery, "resolve_delivery_person", _raises_once)
+
+        async def _send():
+            await run_end.send("run-dw")
+            await self._settled()
+        self._died(report=_send)
+        assert _delegate_events("chat-dw") == [] and woken == []
+
+        async def _tick():
+            await run_end.tick()
+            await self._settled()
+        try:
+            asyncio.run(_tick())
+        finally:
+            run_end._tick_sends.clear()
+        self._arrived(woken)
+
+
+class TestAFireTheLimitRefused:
+    """A delegated fire the usage limit refused never runs: its row reads
+    ``limit_exceeded``, its delegator reads that it was not run and why, on
+    one card, and nobody is paged."""
+
+    def test_its_delegator_reads_it_was_not_run_and_nobody_is_paged(self, temp_db, monkeypatch):
+        from core import background
+        from core.session import chat_rebuild
+        from core.session.session_delivery import DeliveryOutcome
+        from services.billing import usage_service
+        from services.notifications import notification_manager
+        from services.scheduler import runner, task_kinds
+        pages: list[str] = []
+        woken: list[str] = []
+
+        async def _page(**kw):
+            pages.append(kw.get("title", ""))
+
+        async def _rebuild(chat_id, text, **kw):
+            woken.append(text)
+            return DeliveryOutcome("pump", chat_id=chat_id)
+        monkeypatch.setattr(notification_manager, "fire_notification", _page)
+        monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _rebuild)
+        monkeypatch.setattr(usage_service, "check_agent_limit", lambda agent: {"allowed": False})
+        _owner()
+        task_store.create_chat("chat-lim", "user-1", "pa")
+        task_store.update_chat("chat-lim", session_id="sess-lim")
+        # The row as ``delegate()`` makes it, its callback anchored on the chat.
+        task_store.create_dynamic_task(
+            "dyn-lim", "worker", "the lane", "do it", "cli", task_kinds.DELEGATE, None, None, None,
+            600, "user-1", scope="agent", notification_mode="auto")
+        task_store.update_dynamic_task_on_complete("dyn-lim", "pa", "Worker {{status}}: {{output}}",
+                                                   "sess-lim", "chat-lim")
+        task = scheduler._row_to_task(task_store.get_dynamic_task("dyn-lim"))
+
+        async def _fire():
+            run_id = await runner._execute_task(task, trigger_type="delegate")
+            for _ in range(3):
+                await asyncio.gather(*background.running("run_end"), *background.running("delivery"))
+            return run_id
+        run_id = asyncio.run(_fire())
+
+        row = task_store.get_run(run_id)
+        assert (row["status"], row["error_message"]) == ("limit_exceeded", "Agent usage limit exceeded")
+        assert row["report_state"] == "sent"
+        (event,) = _delegate_events("chat-lim")
+        data = json.loads(event["event_data"])
+        assert data["run_id"] == run_id
+        assert data["output_text"] == '⚠ Delegated task "the lane" was not run: Agent usage limit exceeded'
+        assert len(woken) == 1 and pages == []

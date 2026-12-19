@@ -4,7 +4,7 @@ import asyncio
 import logging
 from typing import cast
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from psycopg.errors import LockNotAvailable
 from pydantic import BaseModel
@@ -18,6 +18,7 @@ logger = logging.getLogger("otodock")
 router = APIRouter()
 
 _SETUP_DONE = "Setup already completed"
+CLOUD_SETS_UP = "OtoDock cloud sets up this OtoDock."
 
 
 class SetupRequest(BaseModel):
@@ -27,7 +28,62 @@ class SetupRequest(BaseModel):
     origin: str = ""  # window.location.origin — first-run DASHBOARD_PUBLIC_URL capture
 
 
-@router.post("/auth/setup")
+async def finish_first_owner(sub: str) -> None:
+    """The first owner's agents: the Personal Assistant from the catalog and
+    the default agents. Run by the setup and, on a hosted install, by the
+    owner's first sign-in (``hosted_sign_in``)."""
+    # Auto-install the Personal Assistant from the community catalog as the
+    # new owner's agent. Runs WITH the admin's identity + admin role so the
+    # install pipeline's admin branch (services/community/community_agent_installer.py)
+    # auto-installs/enables every required MCP inline — no admin-
+    # approval requests, no permission prompts. The admin lands on the
+    # dashboard with the assistant ready to chat.
+    #
+    # Network failure (offline / GitHub unreachable) is non-fatal: the admin
+    # can install it manually via Browse Community Agents later.
+    #
+    # ``consent_all``: the platform's own default template is installed
+    # with the consent a dialog would carry — the admin is creating the
+    # platform and the template is the platform's choice, as bundling it
+    # was; the owner-only rule
+    # still applies to every copy.
+    try:
+        from services.community import community_agent_installer
+        result = await community_agent_installer.install_from_catalog(
+            template_slug="personal-assistant",
+            target_slug="personal-assistant",
+            installer_user_sub=sub,
+            installer_role="admin",
+            consent_all=True,
+        )
+        logger.info(
+            "Setup wizard: Personal Assistant installed for new owner: %s",
+            {k: v for k, v in result.items() if k != "agent"},
+        )
+    except Exception:
+        logger.exception(
+            "Setup wizard: Personal Assistant catalog install failed (non-fatal)"
+        )
+
+    # Walk the default-for-new-users agents and attach the new
+    # admin as the manifest-declared role. PA-lite (just installed above)
+    # declares ``role: viewer`` — but admin is already the manager via
+    # _assign_installer_as_manager, so the ON CONFLICT branch keeps the
+    # higher role. No-op if install failed: there are simply no defaults
+    # to walk. Always marks the user default_agents_assigned=TRUE so future
+    # OIDC re-logins skip the pass.
+    from services.community import default_agent_assigner
+    await asyncio.to_thread(default_agent_assigner.assign_default_agents, sub)
+
+
+def _not_on_a_hosted_install() -> None:
+    """OtoDock cloud makes a hosted install's owner at the owner's first
+    sign-in: the setup is refused whatever the request carries."""
+    if app_config.OTODOCK_CLOUD:
+        raise HTTPException(status_code=403, detail=CLOUD_SETS_UP)
+
+
+@router.post("/auth/setup", dependencies=[Depends(_not_on_a_hosted_install)])
 async def setup_first_user(req: SetupRequest):
     """Create the first admin user. Only works when no users exist.
 
@@ -74,48 +130,7 @@ async def setup_first_user(req: SetupRequest):
     if not user:
         raise HTTPException(status_code=500, detail="Failed to create user")
 
-    # Auto-install the Personal Assistant from the community catalog as the
-    # new owner's agent. Runs WITH the admin's identity + admin role so the
-    # install pipeline's admin branch (services/community/community_agent_installer.py)
-    # auto-installs/enables every required MCP inline — no admin-
-    # approval requests, no permission prompts. The admin lands on the
-    # dashboard with the assistant ready to chat.
-    #
-    # Network failure (offline / GitHub unreachable) is non-fatal: the admin
-    # can install it manually via Browse Community Agents later.
-    #
-    # ``consent_all``: the platform's own default template is installed
-    # with the consent a dialog would carry — the admin is creating the
-    # platform and the template is the platform's choice, as bundling it
-    # was (COMMUNITY-AGENTS-REGISTRY.md "Consent"); the owner-only rule
-    # still applies to every copy.
-    try:
-        from services.community import community_agent_installer
-        result = await community_agent_installer.install_from_catalog(
-            template_slug="personal-assistant",
-            target_slug="personal-assistant",
-            installer_user_sub=sub,
-            installer_role="admin",
-            consent_all=True,
-        )
-        logger.info(
-            "Setup wizard: Personal Assistant installed for new owner: %s",
-            {k: v for k, v in result.items() if k != "agent"},
-        )
-    except Exception:
-        logger.exception(
-            "Setup wizard: Personal Assistant catalog install failed (non-fatal)"
-        )
-
-    # Walk the default-for-new-users agents and attach the new
-    # admin as the manifest-declared role. PA-lite (just installed above)
-    # declares ``role: viewer`` — but admin is already the manager via
-    # _assign_installer_as_manager, so the ON CONFLICT branch keeps the
-    # higher role. No-op if install failed: there are simply no defaults
-    # to walk. Always marks the user default_agents_assigned=TRUE so future
-    # OIDC re-logins skip the pass.
-    from services.community import default_agent_assigner
-    await asyncio.to_thread(default_agent_assigner.assign_default_agents, sub)
+    await finish_first_owner(sub)
 
     # Re-fetch user data after agent install, and the session length the
     # cookie and its token both take (one settings read, off the loop).

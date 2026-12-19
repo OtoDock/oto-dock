@@ -15,6 +15,7 @@ import time
 import types
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -86,8 +87,13 @@ async def _memory_op(user: UserContext, body: dict) -> dict:
 def test_memory_route(temp_db, loop_db_guard):
     """Every command of the tool as a person's session, and a caller on an
     external route, who is refused: an outside session writes no memory."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
     agent_store.create_agent(AGENT, "Page Agent", created_by=ADMIN)
     _set_username(MEMBER, "vic")
+    # A live person's session has its registered context, as its start writes one.
+    session_state.set_session_security("s-memory", SecurityContext(
+        role="editor", username="vic", agent=AGENT, is_admin_agent=False, session_scope="user"))
     session = _memory_session()
     caller = _memory_session("session:s-call", external_claim="phone:+302100000000")
     answers = []
@@ -147,8 +153,8 @@ def card_world(temp_db, monkeypatch, always_cold_agents):
     from services.apps import app_follow, releases
     from services.cards import status as st
     from services.memory import memory_file
-    from storage import db_apps
     from storage.agents import db_departments
+    from storage.apps import db_apps
     from storage.knowledge import db_knowledge_libraries
 
     monkeypatch.setattr("services.community.community_agents_catalog.fetch_registry",
@@ -182,11 +188,33 @@ def card_world(temp_db, monkeypatch, always_cold_agents):
         "update": {"release": 3, "mode": "update"}})
     monkeypatch.setattr(releases, "current_number", lambda row: 2)
     db_knowledge_libraries.promote(SOURCE, created_by=ADMIN)
+    db_knowledge_libraries.attach(SOURCE, AGENT, writable=False, created_by=ADMIN)
+    from services.checks import documents as check_documents
+    check_documents.write_check(AGENT, "", {"name": "tidy", "description": "Tidies.",
+                                            "judge": {"rubric": "Say what is untidy."}}, None, updated_by=ADMIN)
+    # One enabled tool with a function its maker labels as reading, for the
+    # limits card (as tests/api/test_self_config_doors.py has it).
+    from services.mcp import mcp_manifest_store, mcp_permissions
+    from services.mcp.mcp_manifest_types import (
+        CredentialConfig,
+        McpManifest,
+        ServerConfig,
+    )
+    crm = McpManifest(name="crm", label="Crm", description="crm does things.", version="1.0.0", category="custom",
+                      server=ServerConfig(runtime="python", transport="stdio"), credentials=CredentialConfig(),
+                      config=[], env={}, agent_env={}, exclude_from=[], skills=[], server_name="",
+                      mcp_dir=Path(config.MCPS_DIR) / "custom" / "crm")
+    for where in ("api.agents.tool_limits", "api.agents.outside", "services.mcp"):
+        monkeypatch.setattr(f"{where}.mcp_registry.get_agent_mcps_all_placements",
+                            lambda name: [crm] if name == AGENT else [])
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {"crm": crm})
+    monkeypatch.setattr(mcp_permissions, "_hints", {"crm": {"find": {"readOnlyHint": True}, "update": {}}})
+    monkeypatch.setattr(mcp_permissions, "_hints_loaded", True)
 
     params = {
         "install_agent": {"template_slug": "yacht-crew", "target_slug": "crew-new", "display_name": "New crew",
                           "department_id": dept["id"], "level_id": level, "_agent": AGENT},
-        "install_department_set": {"set_slug": "yacht-office", "department_name": "Lady G"},
+        "install_department_set": {"set_slug": "yacht-office", "department_name": "Aurora"},
         "move_agent": {"agent": AGENT, "department_id": dept["id"], "level_id": level},
         "hand_files": {"paths": ["a.md"], "_agent": AGENT},
         "promote_memory": {"topic": "suppliers.md", "_agent": AGENT},
@@ -196,8 +224,18 @@ def card_world(temp_db, monkeypatch, always_cold_agents):
         "send_release_to_source": {"app_slug": "board", "_agent": AGENT},
         "create_department": {"name": "Marketing"},
         "set_department": {"department_id": dept["id"], "mode": "down"},
+        "detach_library": {"source_agent": SOURCE, "target_agent": AGENT, "_agent": AGENT},
+        "set_outside_people": {"web": True, "_agent": AGENT},
+        "set_tool_limits": {"tools": [{"mcp": "crm", "chats": {"access": "read_only", "functions": []}}],
+                            "_agent": AGENT},
+        "share_library": {"enable": True, "name": "Notes", "subdir": "", "_agent": AGENT},
+        "save_check": {"name": "lint", "doc": {"description": "Lints the change.",
+                                               "judge": {"rubric": "Read the diff. Say what breaks."}},
+                       "script": None, "_agent": AGENT},
+        "remove_check": {"name": "tidy", "_agent": AGENT},
     }
-    return SimpleNamespace(dept=dept, level=level, params=params, st=st, topics=topics)
+    yield SimpleNamespace(dept=dept, level=level, params=params, st=st, topics=topics)
+    mcp_permissions.reset_cache()
 
 
 def _catalog():
@@ -356,6 +394,14 @@ def test_card_catalog_runs(card_world, loop_db_guard, monkeypatch, tmp_path):
     # Their own routes' cached reads: api/agents/_common.py, knowledge_libraries.py.
     monkeypatch.setattr(actions_team, "move_agent_paths", AsyncMock(return_value={"moved": ["a.md"], "failed": []}))
     monkeypatch.setattr(actions_team.libraries_api, "attach_knowledge_library", AsyncMock(return_value={"created": True}))
+    # The self-config doors' presses run their routes, as the attach does.
+    from api.cards import actions_self_config as self_config
+    for module, route in ((actions_team.libraries_api, "detach_knowledge_library"),
+                          (self_config.libraries_api, "set_knowledge_library"),
+                          (self_config.outside_api, "set_outside_people"),
+                          (self_config.limits_api, "set_tool_limits"),
+                          (self_config.checks_api, "put_check"), (self_config.checks_api, "delete_check")):
+        monkeypatch.setattr(module, route, AsyncMock(return_value={}))
     done = {"release": 2, "text": "Release 2 waits for approval."}
     monkeypatch.setattr(app_follow, "take", AsyncMock(return_value=done))
     monkeypatch.setattr(app_follow, "send_back", AsyncMock(return_value=done))
@@ -376,12 +422,34 @@ def test_card_catalog_runs(card_world, loop_db_guard, monkeypatch, tmp_path):
         "hand_files": st.OUTCOME_DONE, "promote_memory": st.OUTCOME_DONE, "share_app": st.OUTCOME_DONE,
         "attach_library": st.OUTCOME_DONE, "update_followed_app": st.OUTCOME_DONE,
         "send_release_to_source": st.OUTCOME_DONE, "create_department": st.OUTCOME_DONE,
-        "set_department": st.OUTCOME_DONE}
+        "set_department": st.OUTCOME_DONE, "detach_library": st.OUTCOME_DONE,
+        "set_outside_people": st.OUTCOME_DONE, "set_tool_limits": st.OUTCOME_DONE,
+        "share_library": st.OUTCOME_DONE, "save_check": st.OUTCOME_DONE, "remove_check": st.OUTCOME_DONE}
     assert outcomes["install_agent"].text.startswith("New crew is installed as crew-new")
     assert "Page Agent can hand work to it." in outcomes["install_agent"].text
     assert outcomes["promote_memory"].text == 'The topic "suppliers.md" is now shared with everyone on Page Agent.'
     assert outcomes["share_app"].text == 'The app "board" is live on Page Target.'
     assert outcomes["attach_library"].text == "Page Target now reads the library of Page Source."
+    assert outcomes["save_check"].text == 'The check "lint" is saved on Page Agent.'
+
+
+def test_a_sessions_check_cards_read_nothing_on_the_loop(card_world, loop_db_guard):
+    """The draw of a check's card as the session that asks: the checks' own
+    rules for that session (a capped one, a task's run) read the chat."""
+    actions = _catalog()
+    u = UserContext(sub=ADMIN, email="", name="", role="member", is_api_key=True, session_id="s-door",
+                    agent=AGENT, agents=[AGENT], agent_roles={AGENT: "manager"})
+    refusals = {}
+    recorded: set = set()
+    for name in ("save_check", "remove_check"):
+        params = card_world.params[name]
+
+        async def one(name=name, params=params):
+            refusals[name] = await actions.get(name).check(params, u)
+
+        recorded |= _record(loop_db_guard, one)
+    _check("card catalog: a session's check cards", recorded)
+    assert refusals == {"save_check": None, "remove_check": None}
 
 
 def test_assign_reads_nothing_on_the_loop(card_world, loop_db_guard):
@@ -521,8 +589,10 @@ def payer_world(temp_db, monkeypatch):
     bind(sid, PAYER)
     layer = FakeExecutionLayer()
     layer.alive.add(sid)
+    _engines.hold(monkeypatch, "claude-code-cli", layer)
     conn = _bare_connection(cid, sid, user_sub=MEMBER, agent=SHARED, layer=layer)
     conn.user = {"role": "member", "username": "vic"}
+    _set_username(MEMBER, "vic")   # the person's own row: what every door compares
     conn.user_agents = [SHARED]
     conn.agent_roles = {SHARED: "manager"}
     recycled: list[str] = []
@@ -596,13 +666,11 @@ def test_session_payer_on_a_queued_turn(payer_world, loop_db_guard):
     assert outcomes[0] == (input_queue.DELIVERY_DEFERRED, "the turn could not start")
 
 
-def test_session_payer_on_a_key_turn(payer_world, loop_db_guard, monkeypatch):
+def test_session_payer_on_a_key_turn(payer_world, loop_db_guard):
     """A key's turn on a session that does not run as its sender: the
     username and the payer come in one job, and the close follows it."""
     from api.public import key_turns
-    from core.session import session_delivery
     w = payer_world
-    monkeypatch.setattr(session_delivery, "chat_layer", AsyncMock(return_value=w.layer))
     key = UserContext(sub=MEMBER, email="", name="", role="member", api_key_runs_unasked=True)
     _set_username(MEMBER, "vic")
     chat = w.db.get_chat(w.cid)
@@ -624,10 +692,9 @@ def test_the_key_door_closes_only_a_session_bound_to_another_person(payer_world,
     is kept when it is bound to the sender, and closed when another person
     pays for it."""
     from api.public import key_turns
-    from core.session import session_delivery, session_kind, session_state
+    from core.session import session_kind, session_state
     w = payer_world
     w.bind(w.sid, bound_to)
-    monkeypatch.setattr(session_delivery, "chat_layer", AsyncMock(return_value=w.layer))
     monkeypatch.setattr(session_state, "recorded_session_mode", lambda sid: "default")
     monkeypatch.setattr(session_state, "get_session_client_type", lambda sid: session_kind.DASHBOARD.name)
     monkeypatch.setattr(session_state, "remembers_tool_allows", lambda sid: False)
@@ -635,19 +702,6 @@ def test_the_key_door_closes_only_a_session_bound_to_another_person(payer_world,
     _set_username(MEMBER, "vic")
     asyncio.run(key_turns._session_ready(key, w.db.get_chat(w.cid), "default"))
     assert (w.layer.closed_sessions == [w.sid]) is closed
-def test_the_payer_of_a_known_session_takes_no_hop(payer_world):
-    """The common case: the in-memory maps know the payer, so nothing is
-    awaited between the checks around it."""
-    from services.engines import subscription_pool
-    from ws.dashboard_chat_send import ChatSendMixin
-    w = payer_world
-    subscription_pool.bind_session(w.sid, "sub-page", layer="claude-code-cli", user_sub=PAYER)
-    read = ChatSendMixin._session_payer(w.sid)
-    with pytest.raises(StopIteration) as answered:
-        read.send(None)
-    assert answered.value.value == PAYER
-
-
 def _parked_payer_read(monkeypatch) -> SimpleNamespace:
     """``get_session_payer_sub`` parked in its worker until the test lets it
     go, with the sessions it was asked about."""
@@ -941,7 +995,7 @@ def test_an_engine_switch_resolves_its_layer_off_the_loop(temp_db, monkeypatch, 
     """Narrower than a flow: the switch's re-check and rebind stay on the loop
     in their no-await window, so only the layer's re-homing with no pin is
     judged, through the real resolver. The liveness gates' own resolve
-    (``chat_process_alive``, ws/dashboard.py) is not this row's."""
+    (``chat_process_alive``, ws/dashboard_chat_state.py) is not this row's."""
     from services.remote import remote_status
     from storage import database as db
     real_resolver = remote_status.resolve_execution_target

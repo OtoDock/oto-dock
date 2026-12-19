@@ -1,0 +1,92 @@
+[
+ [
+  "a session with no transcript",
+  [
+   [
+    "send",
+    {
+     "command_id": "r1",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "the workspace home",
+  [
+   [
+    "send",
+    {
+     "command_id": "r2",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an agent with no folder",
+  [
+   [
+    "send",
+    {
+     "command_id": "r3",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an unsafe slug",
+  [
+   [
+    "send",
+    {
+     "command_id": "r4",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an unsafe session id",
+  [
+   [
+    "send",
+    {
+     "command_id": "r5",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "no session id",
+  [
+   [
+    "send",
+    {
+     "command_id": "r6",
+     "reason": "missing",
+     "resumable": false,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ]
+]

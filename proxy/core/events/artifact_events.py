@@ -2,11 +2,11 @@
 
 Display-MCP and file-tools artifacts (galleries, charts, URLs, files, media,
 Collabora previews) reach the proxy as items on a session's **permission
-queue** (``api/hooks/hooks.py`` → ``core/session_state.get_permission_queue``), keyed
+queue** (``api/hooks/hooks.py`` → ``core/session/state/hook_state.get_permission_queue``), keyed
 by ``event_type``. Two consumers turn those items into the WS frames the
 dashboard renders (``lib/messageBlocks.ts::eventToBlock``):
 
-* the ``-p``/pump path — ``core/events/stream_pump.py::_handle_perm_event`` (which also
+* the ``-p``/pump path — ``core/events/pump_prompts.py::_handle_perm_event`` (which also
   buffers the frame into ``_turn_blocks``/live-state for DB persistence + reconnect);
 * the **interactive** path — ``ws/dashboard.py::_attach_pty_viewer`` drainer
   callback (there is no pump; floating windows).
@@ -15,14 +15,13 @@ This module is the one place the **frame shape** is defined, so the two paths
 can never drift. It is pure (no I/O, no state) and unit-testable; callers own
 their own buffering / forwarding / placeholder-replacement around it.
 
-Since core-seams phase 9 it is also the one place the **behaviour per kind**
-is defined: ``KINDS`` carries a row per artifact kind — whether the frame is
-a renderable block or a removal signal, which placeholder it evicts, the
-identity a later push replaces by, whether the pump defers it to the turn's
-flush, persists it, and whether a share snapshot copies it — and every set
-below derives from the rows. The pump's one artifact arm, the interactive
-drainer, the snapshot and the dashboard mirror
-(``dashboard/src/lib/kinds/artifact.ts``, bound by
+It is also the one place the **behaviour per kind** is defined: ``KINDS``
+carries a row per artifact kind — whether the frame is a renderable block or
+a removal signal, which placeholder it evicts, the identity a later push
+replaces by, whether the pump defers it to the turn's flush, persists it,
+and whether a share snapshot copies it — and every set below derives from
+the rows. The pump's one artifact arm, the interactive drainer, the snapshot
+and the dashboard mirror (``dashboard/src/lib/kinds/artifact.ts``, bound by
 ``tests/core/test_kinds.py``) read the rows; nothing compares a kind's word.
 """
 
@@ -49,8 +48,7 @@ class ArtifactKind:
 
 # ``saved``: ``image_generating`` is persisted though no history renderer
 # draws the row (only the live-state rebuild has an arm) while its media
-# twin is dropped at save — kept as the catalogue says until the operator
-# decides (core-seams phase 9, "Put to the operator"). ``shareable``: a
+# twin is dropped at save — kept as the catalogue says. ``shareable``: a
 # ``document_preview`` is a session-bound Collabora URL — the snapshot has
 # no bytes to copy and the share host no renderer for it — so it is
 # unshareable by design, not by omission.
@@ -223,9 +221,10 @@ def artifact_event_from_perm_item(perm_data: dict) -> dict | None:
 QUEUE_CAP = 3
 
 
-def event_row_json(interaction: dict) -> str:
+def event_row_json(interaction: dict, *, steered: bool = False) -> str:
     """The persisted event row / ws frame payload (``artifact_interaction``
-    or ``app_action`` by kind)."""
+    or ``app_action`` by kind). ``steered``: an app's note the running turn
+    took (``pump_queue.record_press_steer``), drawn inside that turn."""
     if interaction.get("kind") == wire.APP_ACTION:
         return json.dumps({
             "type": wire.APP_ACTION,
@@ -235,6 +234,7 @@ def event_row_json(interaction: dict) -> str:
             "action_id": interaction["action_id"],
             "label": interaction["label"],
             "prompt": interaction["prompt"],
+            **({"steered": True} if steered else {}),
         })
     return json.dumps({
         "type": wire.ARTIFACT_INTERACTION,
@@ -249,14 +249,16 @@ def event_type(interaction: dict) -> str:
     return wire.APP_ACTION if interaction.get("kind") == wire.APP_ACTION else wire.ARTIFACT_INTERACTION
 
 
-def ws_frame(interaction: dict, chat_id: str) -> dict:
-    """The live ws frame for one delivered interaction (chip render)."""
+def ws_frame(interaction: dict, chat_id: str, *, steered: bool = False) -> dict:
+    """The live ws frame for one delivered interaction (chip render).
+    ``steered`` as ``event_row_json`` takes it."""
     if interaction.get("kind") == wire.APP_ACTION:
         return {
             "type": wire.APP_ACTION, "app_id": interaction["app_id"],
             "slug": interaction["slug"], "title": interaction["title"],
             "action_id": interaction["action_id"], "label": interaction["label"],
             "prompt": interaction["prompt"], "chat_id": chat_id,
+            **({"steered": True} if steered else {}),
         }
     return {
         "type": wire.ARTIFACT_INTERACTION, "token": interaction["token"],

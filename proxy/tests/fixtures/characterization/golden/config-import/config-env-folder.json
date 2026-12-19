@@ -1,0 +1,18 @@
+{
+ "returncode": 1,
+ "stderr": [
+  "FATAL: the OtoDock config file at <TMP>/cfg/config.env is a directory, not a file.",
+  "Docker creates an empty directory at a bind-mount source that does not",
+  "exist — the compose file mounts ${OTODOCK_ENV_FILE:-./.env} here, so this",
+  "means there was no .env file next to docker-compose.yml at compose up.",
+  "Fix it on the Docker host, in the directory with docker-compose.yml:",
+  "    docker compose down     # release the mount so the dir can be removed",
+  "    rmdir .env              # remove the empty directory Docker created",
+  "    mv config.env .env      # upgrading and your settings live in config.env",
+  "    # fresh install instead: cp config.env.example .env  (then edit it)",
+  "    docker compose up -d",
+  "(Source checkouts use scripts/compose.sh, which points the mount at",
+  "config.env via OTODOCK_ENV_FILE and is not affected.)"
+ ],
+ "stdout": ""
+}

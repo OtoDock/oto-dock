@@ -313,7 +313,7 @@ export function liveBlockToMessageBlock(ib: LiveBlock): MessageBlock | null {
     case WIRE.PLAN_MODE:
       return { type: 'plan', action: ib.action || 'enter', toolInput: ib.tool_input }
     case WIRE.SYSTEM:
-      return { type: 'system', subtype: ib.subtype || '', message: ib.message, reason: ib.reason, resetsAt: ib.resets_at, agentName: ib.agent_display_name || ib.agent, agentColor: ib.agent_color }
+      return { type: 'system', subtype: ib.subtype || '', message: ib.message, reason: ib.reason, resetsAt: ib.resets_at, agentName: ib.agent_display_name || ib.agent, agentColor: ib.agent_color, ...(ib.why ? { why: ib.why } : {}) }
     case WIRE.CHECK_VERDICT:
       // The pump keeps the verdict card event in the live state as-is.
       return eventToBlock(ib)
@@ -368,6 +368,7 @@ export function eventToBlock(evt: PersistedEvent, dbMessageId?: number): Message
         toolId: evt.tool_id || evt.name || '',
         summary: evt.summary || '',
         status: 'done',  // Historical = always done
+        ...(evt.is_error ? { isError: true } : {}),
         toolInput: evt.tool_input,
         toolResult: evt.tool_result,
         resultSummary: evt.result_summary,
@@ -405,7 +406,7 @@ export function eventToBlock(evt: PersistedEvent, dbMessageId?: number): Message
     case WIRE.DELEGATE_RESULT:
       return null  // Handled by post-processing (marks matching delegate_spawn as completed)
     case WIRE.CHECK_VERDICT:
-      // A check judged this turn (CHECKS.md): the compact verdict card.
+      // A check judged this turn: the compact verdict card.
       return {
         type: 'checkverdict', check: evt.check || '', status: evt.status || 'error',
         pass: !!evt.pass, score: evt.score ?? null, summary: evt.summary || '',
@@ -414,6 +415,9 @@ export function eventToBlock(evt: PersistedEvent, dbMessageId?: number): Message
         round: evt.round || 1, rounds: evt.rounds || 0, ranOn: evt.ran_on || '',
         costUsd: typeof evt.cost_usd === 'number' ? evt.cost_usd : 0, verdictId: evt.verdict_id || undefined,
       }
+    case WIRE.TOOL_JOB:
+      // A tool's job ended: its own line in the chat.
+      return { type: 'tooljob', line: evt.line || '', state: evt.state || '', answer: evt.answer || '' }
     case EVENT_ROW.WRAPUP:
       // The wrap-up after a call: the card under the conversation.
       return {
@@ -457,7 +461,7 @@ export function eventToBlock(evt: PersistedEvent, dbMessageId?: number): Message
         ...(evt.action ? {} : { unanswered: true }),  // its plan row may say more (withPlanRows)
       }
     case WIRE.SYSTEM:
-      return { type: 'system', subtype: evt.subtype || '', message: evt.message, reason: evt.reason, resetsAt: evt.resets_at, agentName: evt.agent_display_name || evt.agent, agentColor: evt.agent_color }
+      return { type: 'system', subtype: evt.subtype || '', message: evt.message, reason: evt.reason, resetsAt: evt.resets_at, agentName: evt.agent_display_name || evt.agent, agentColor: evt.agent_color, ...(evt.why ? { why: evt.why } : {}) }
     case WIRE.METADATA:
       return { type: 'metadata', costUsd: evt.cost_usd ?? 0, durationMs: evt.duration_ms ?? evt.duration_api_ms ?? 0, costBilled: costBilledOf(evt) }
     case PERSISTED.BG_NUDGE:
@@ -466,7 +470,7 @@ export function eventToBlock(evt: PersistedEvent, dbMessageId?: number): Message
       return nudgeBlock(SYSTEM_SUBTYPE.BG_COMMANDS_COMPLETED, evt.count)
     case WIRE.CONTEXT_COMPACT:
       // The pump persists the compaction's `completed` block; the live path
-      // shows the same separator (core-seams phase 6, D9b).
+      // shows the same separator.
       return { type: 'system', subtype: SYSTEM_SUBTYPE.CONTEXT_COMPRESSED }
     case WIRE.FG_AGENTS_COMPLETE:
     case WIRE.BG_AGENT_DONE:
@@ -548,6 +552,16 @@ export function openTurnBubbles(messages: DisplayMessage[], streaming: boolean):
   return open
 }
 
+/** An app's note the running turn took (its row is marked steered): its
+ * chip stays inside that turn, where a queued note opens a turn of its own. */
+function steeredNote(m: DbMessageRow): boolean {
+  try {
+    return JSON.parse(m.event_data || '{}').steered === true
+  } catch {
+    return false
+  }
+}
+
 export function dbMessagesToDisplay(
   dbMessages: DbMessageRow[],
   agents: Array<{ name: string; display_name?: string; color?: string }> | undefined,
@@ -562,7 +576,18 @@ export function dbMessagesToDisplay(
   // The boundary armed is a background review's: its bubble goes on from
   // the agent's bubble above (`continuation`).
   let continueNext = false
+  // The rows each bubble holds: a row belongs to the newest bubble once it
+  // is read (the one it opened, or the one it went on).
+  const rowsAt = new Map<number, number[]>()
+  let readRow: number | null = null
+  const settleRow = () => {
+    if (readRow === null || displayMsgs.length === 0) return
+    const at = displayMsgs.length - 1
+    rowsAt.set(at, [...(rowsAt.get(at) ?? []), readRow])
+  }
   for (const m of dbMessages) {
+    settleRow()
+    readRow = m.id
     if (m.role === 'user') {
       const blocks: MessageBlock[] = []
       let agentMeta: { agent_slug?: string; agent_display_name?: string; agent_color?: string; badge?: string } = {}
@@ -662,9 +687,11 @@ export function dbMessagesToDisplay(
         continue
       }
       // delegate_result / bg_nudge / artifact_interaction / app_action
-      // signal a new LLM turn (a nudge's line opens the review's bubble)
+      // signal a new LLM turn (a nudge's line opens the review's bubble),
+      // except an app's note the running turn took
       const nudge = m.event_type === PERSISTED.BG_NUDGE || m.event_type === PERSISTED.BG_COMMAND_NUDGE
-      if (m.event_type === WIRE.DELEGATE_RESULT || nudge || m.event_type === WIRE.ARTIFACT_INTERACTION || m.event_type === WIRE.APP_ACTION) {
+      if (m.event_type === WIRE.DELEGATE_RESULT || nudge || m.event_type === WIRE.ARTIFACT_INTERACTION
+          || (m.event_type === WIRE.APP_ACTION && !steeredNote(m))) {
         newTurnNext = true
         continueNext = nudge
       }
@@ -836,6 +863,8 @@ export function dbMessagesToDisplay(
     }
   }
   // Post-process: intra-message document_preview dedupe — within ONE message
+  settleRow()
+  displayMsgs.forEach((dm, i) => { if (rowsAt.has(i)) dm.rows = rowsAt.get(i) })
   // keep only the LAST block per fileId (interactive chats persist every
   // intra-turn push; the pump path already dedupes per turn). Cross-message
   // instances are KEPT: each is a card of its own version.
@@ -1030,7 +1059,7 @@ export function terminalLimitCard(messages: DisplayMessage[], now = Date.now()):
   return card.resetsAt && Date.parse(card.resetsAt) <= now ? undefined : card
 }
 
-/** Which limit a terminal's card is, for hiding it (lib/chatNoticeDismissals,
+/** Which limit a terminal's card is, for hiding it (lib/chat/chatNoticeDismissals,
  *  kind `limitcard`): its reset, else its line. A later limit has another
  *  reset, so it shows again; the engine refusing again inside the same
  *  window gives the same reset, the same limit. */
@@ -1141,53 +1170,16 @@ export function lastTurnPrompt(messages: DisplayMessage[]):
   return { text, images, files }
 }
 
+/** A person's message: a bubble on the person's side (a prompt another
+ *  agent sent in their place included). */
+export function isPersonMessage(m: DisplayMessage | undefined): boolean {
+  return m?.role === 'user'
+}
+
 /** An agent's reply, the thing a person may report: never a person's
  *  message, nor another agent's prompt shown as an agent's bubble. */
 export function isAgentReply(m: DisplayMessage): boolean {
   // The platform's own prompt (a wake card) is drawn as an assistant message
   // and is nobody's reply.
   return m.role === 'assistant' && m.delegateCard?.kind !== CARD_KIND.WAKE
-}
-
-/** A bubble built from stored rows is named by its first row
- *  (`dbMessagesToDisplay`): `db-<id>`, `db-evt-<id>`, `db-delresult-<id>`. */
-const STORED_BUBBLE = /^db-(?:evt-|delresult-)?(\d+)$/
-
-/** The first stored row of a bubble the history built, else null: every
- *  other id is a bubble the page streamed, kept until the chat reloads. */
-export function storedRowId(messageId: string): number | null {
-  const m = STORED_BUBBLE.exec(messageId)
-  return m ? Number(m[1]) : null
-}
-
-/** A reply's answer as the person read it, for comparing a streamed bubble
- *  with the same reply built from its rows: the text without the progress
- *  notes, with no spacing (the two join their pieces differently). */
-function answerKey(m: DisplayMessage): string {
-  return m.blocks
-    .flatMap((b) => (b.type === WIRE.TEXT && !b.note ? [b.content] : []))
-    .join('')
-    .replace(/\s+/g, '')
-}
-
-/** A bubble whose reply is whole: built from stored rows, or its turn's
- *  metadata arrived. */
-function completeReply(m: DisplayMessage): boolean {
-  return storedRowId(m.id) !== null || m.blocks.some((b) => b.type === WIRE.METADATA)
-}
-
-/** The first stored row of the streamed reply `messages[index]`, found
- *  among `rows` (the chat's newest, oldest first): the stored reply with the
- *  same answer at the same place from the end among equal answers (a later
- *  equal reply still being written is not stored yet, so it does not count).
- *  Null when it is not there (not stored yet, or it reads differently):
- *  never a guess. */
-export function findStoredReply(messages: DisplayMessage[], index: number, rows: DbMessageRow[]): number | null {
-  const key = answerKey(messages[index])
-  if (!key) return null
-  const twinsAfter = messages.slice(index + 1)
-    .filter((m) => isAgentReply(m) && completeReply(m) && answerKey(m) === key).length
-  const stored = dbMessagesToDisplay(rows, undefined).filter((m) => isAgentReply(m) && answerKey(m) === key)
-  const match = stored[stored.length - 1 - twinsAfter]
-  return match ? storedRowId(match.id) : null
 }

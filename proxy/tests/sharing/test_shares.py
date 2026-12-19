@@ -1,4 +1,4 @@
-"""Shares (SHARING.md): the internal half — who may share, the union in
+"""Shares: the internal half — who may share, the union in
 ``app_access``, the grantee's surfaces, the live-apps audience, hide-for-me
 through the share row, suspend on soft unpin, expiry and revoke, the
 directory switch, and the human-only gate on every share route.
@@ -17,6 +17,7 @@ from api.apps import apps as apps_api
 from app import app
 from auth.providers import UserContext, get_current_user
 from services.apps import audience
+from services.notifications import connections
 from storage import database as task_store
 from storage.sharing import share_store
 
@@ -241,9 +242,19 @@ def test_grantee_hides_and_restores_through_the_share_row():
     # The section's x on their own share: the same hide, no body needed.
     share_id = client.get("/v1/shares/inbox").json()["items"][0]["id"]
     assert client.post(f"/v1/shares/{share_id}/hide").status_code == 200
-    assert client.get("/v1/shares/inbox").json()["items"] == []
+    inbox = client.get("/v1/shares/inbox").json()
+    assert inbox["items"] == []
+    # A hidden share is listed apart, with Restore alone.
+    assert [(i["id"], i["actions"]) for i in inbox["hidden"]] == [(share_id, ["restore"])]
     assert client.post(f"/v1/shares/{share_id}/unhide").status_code == 200
-    assert [i["id"] for i in client.get("/v1/shares/inbox").json()["items"]] == [share_id]
+    inbox = client.get("/v1/shares/inbox").json()
+    assert [i["id"] for i in inbox["items"]] == [share_id] and inbox["hidden"] == []
+    # A hidden share of a soft-unpinned app is listed nowhere.
+    assert client.post(f"/v1/shares/{share_id}/hide").status_code == 200
+    task_store.set_app_hidden(row["id"], True)
+    assert client.get("/v1/shares/inbox").json()["hidden"] == []
+    task_store.set_app_hidden(row["id"], False)
+    assert client.post(f"/v1/shares/{share_id}/unhide").status_code == 200
     # The owner's own hide request keeps today's answer.
     _as(_user())
     assert client.post(f"/v1/apps/{row['id']}/hide").status_code == 400
@@ -290,7 +301,7 @@ def test_soft_unpin_suspends_shares_and_resume_needs_the_row_back():
     assert share_store.get_share(share_id)["state"] == "suspended"
     assert share_store.internal_grant("app", row["id"], OUTSIDER) is None
     _as(outsider)
-    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0}
+    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0, "hidden": []}
     _as(_user())
     assert client.patch(f"/v1/shares/{share_id}", json={"resume": True}).status_code == 409
     # The re-pin restores the row, not the share; the sharer resumes it.
@@ -870,7 +881,7 @@ def test_a_decline_reads_declined_and_a_new_share_replaces_it():
     assert client.post(f"/v1/shares/{share['id']}/decline").status_code == 200
     assert client.post(f"/v1/shares/{share['id']}/decline").status_code == 404
     assert apps_api.app_access(row, newcomer) is False
-    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0}
+    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0, "hidden": []}
     _as(_owner_everywhere())
     listed = client.get(f"/v1/shares?target_kind=app&target={row['id']}").json()["shares"]
     assert [(s["decision"], s["decided_by"]) for s in listed] == [("declined", NEWCOMER)]
@@ -903,7 +914,6 @@ def test_a_person_removes_a_share_they_accepted_and_may_be_shared_it_again():
     works."""
     import asyncio as _asyncio
 
-    from services.notifications import notification_manager as nm
     from tests.session.test_notification_fanout import _Conn, _frames
     _agents()
     row = _shared()
@@ -916,9 +926,9 @@ def test_a_person_removes_a_share_they_accepted_and_may_be_shared_it_again():
     assert [a["placement"]["kind"] for a in _panel(RECEIVING) if a.get("placement")] == ["person"]
     # The audience is cached with them in it, so the revoke must forget it.
     assert NEWCOMER in audience.app_audience(row)
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     me = _Conn("c-newcomer")
-    nm._user_connections[NEWCOMER] = [me]
+    connections._user_connections[NEWCOMER] = [me]
     try:
         r = _revoke(share["id"])
         assert r.status_code == 200, r.text
@@ -926,11 +936,11 @@ def test_a_person_removes_a_share_they_accepted_and_may_be_shared_it_again():
         assert _frames(me) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
     fresh = share_store.get_share(share["id"])
     assert fresh["revoked_at"] and fresh["decision"] == "accepted"
     assert [a for a in _panel(RECEIVING) if a.get("placement")] == []
-    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0}
+    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0, "hidden": []}
     assert apps_api.app_access(row, newcomer) is False
     assert NEWCOMER not in audience.app_audience(row)
     assert share_store.placement_for(row["id"], RECEIVING, NEWCOMER) is None
@@ -956,7 +966,7 @@ def test_a_person_removes_a_pending_share_too():
     _as(_newcomer())
     assert client.get("/v1/shares/inbox").json()["pending"] == 1
     assert _revoke(share["id"]).status_code == 200
-    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0}
+    assert client.get("/v1/shares/inbox").json() == {"items": [], "pending": 0, "hidden": []}
 
 
 def test_the_person_s_revoke_reaches_their_own_app_share_alone():
@@ -1063,10 +1073,13 @@ def test_a_removal_beside_a_team_placement_leaves_the_team_row_at_its_own_cap():
     placed = [a for a in _panel(RECEIVING) if a.get("placement")]
     assert [(a["placement"]["kind"], a["placement"]["share_id"]) for a in placed] == [("agent", team["id"])]
     assert placed[0]["viewer_role"] == "editor"
+    # Their own share beside the team's row is theirs to remove.
+    assert placed[0]["placement"]["own_share_id"] == mine["id"]
     assert _revoke(mine["id"]).status_code == 200
     placed = [a for a in _panel(RECEIVING) if a.get("placement")]
     assert [(a["placement"]["kind"], a["placement"]["share_id"]) for a in placed] == [("agent", team["id"])]
     assert placed[0]["viewer_role"] == "viewer"
+    assert not placed[0]["placement"]["own_share_id"]
     assert share_store.placements_for_agent(RECEIVING, NEWCOMER)[0]["placement"]["person_cap"] is None
     assert share_store.get_share(team["id"])["revoked_at"] is None
     # Shared again, the person's share waits while the team row stands.
@@ -1080,7 +1093,6 @@ def test_a_removal_beside_a_team_placement_leaves_the_team_row_at_its_own_cap():
 def test_a_demoted_admin_removes_a_placement_in_an_agent_they_no_longer_hold():
     import asyncio as _asyncio
 
-    from services.notifications import notification_manager as nm
     from tests.session.test_notification_fanout import _Conn, _frames
     _agents()
     row = _shared()
@@ -1094,16 +1106,16 @@ def test_a_demoted_admin_removes_a_placement_in_an_agent_they_no_longer_hold():
     # Demoted, before the reconcile: the share is still accepted there.
     task_store.update_user_role(admin, "member")
     assert share_store.get_share(share["id"])["decision"] == "accepted"
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     me = _Conn("c-demoted")
-    nm._user_connections[admin] = [me]
+    connections._user_connections[admin] = [me]
     try:
         _as(_user(admin, agents=(), agent_roles={}))
         assert _revoke(share["id"]).status_code == 200
         assert _frames(me) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
     assert share_store.get_share(share["id"])["revoked_at"]
 
 
@@ -1261,22 +1273,22 @@ def test_the_focus_line_names_a_placed_app_the_viewer_looks_at():
         cid = str(uuid.uuid4())
         nm.register_user_connection(NEWCOMER, cid, _asyncio.Queue(), live_queue=nm.LiveQueue())
         nm.set_connection_focus(NEWCOMER, cid, {"surface": "app", "app_id": row["id"]})
-        line = focus_context.focus_line(NEWCOMER, connection_id=cid)
-        assert line == '[The user is looking at the app "Team" (team) right now.]'
+        line = focus_context.focus_line(NEWCOMER, connection_id=cid, agent=RECEIVING)
+        assert line == f'[The user is looking at the app "Team" (team, from {AGENT}) right now.]'
         # An outsider who holds no agent it sits in gets nothing.
         other = str(uuid.uuid4())
         nm.register_user_connection(OUTSIDER, other, _asyncio.Queue(), live_queue=nm.LiveQueue())
         nm.set_connection_focus(OUTSIDER, other, {"surface": "app", "app_id": row["id"]})
-        assert focus_context.focus_line(OUTSIDER, connection_id=other) == ""
+        assert focus_context.focus_line(OUTSIDER, connection_id=other, agent=RECEIVING) == ""
         # A person's own placement names it too.
         with _notify_patch():
             mine = _share_to(row["id"], "person", OUTSIDER)["share"]
         task_store.add_user_agent(OUTSIDER, THIRD, "viewer", "test")
         _as(_user(OUTSIDER, agents=(THIRD,), agent_roles={THIRD: "viewer"}))
         assert client.post(f"/v1/shares/{mine['id']}/accept", json={"agent": THIRD}).status_code == 200
-        assert focus_context.focus_line(OUTSIDER, connection_id=other) == line
+        assert focus_context.focus_line(OUTSIDER, connection_id=other, agent=THIRD) == line
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
         focus_context._prefs_cache.clear()
         _asyncio.set_event_loop(_asyncio.new_event_loop())
 
@@ -1317,14 +1329,13 @@ def test_a_placement_hide_is_per_agent_and_the_audience_follows_it():
 def test_share_inbox_frames_reach_the_connected_recipients():
     import asyncio as _asyncio
 
-    from services.notifications import notification_manager as nm
     from tests.session.test_notification_fanout import _Conn, _frames
     _agents()
     row = _shared()
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     me, member = _Conn("c-newcomer"), _Conn("c-member")
-    nm._user_connections[NEWCOMER] = [me]
-    nm._user_connections[MEMBER] = [member]
+    connections._user_connections[NEWCOMER] = [me]
+    connections._user_connections[MEMBER] = [member]
     try:
         _as(_owner_everywhere())
         with _notify_patch():
@@ -1339,21 +1350,24 @@ def test_share_inbox_frames_reach_the_connected_recipients():
         _share_to(row["id"], "agent", RECEIVING)
         assert _frames(me) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
         assert _frames(member) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
+        # A soft unpin pauses both shares and tells their people.
+        assert client.delete(f"/v1/apps/{row['id']}").status_code == 200
+        assert _frames(me) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
+        assert _frames(member) == [{"type": "share_inbox", "pending": 0, "agents": [RECEIVING]}]
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
 
 
 def test_a_moved_placement_names_the_agent_it_left_in_the_frame():
     import asyncio as _asyncio
 
-    from services.notifications import notification_manager as nm
     from tests.session.test_notification_fanout import _Conn, _frames
     _agents()
     row = _shared()
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     me = _Conn("c-member")
-    nm._user_connections[MEMBER] = [me]
+    connections._user_connections[MEMBER] = [me]
     try:
         _as(_owner_everywhere())
         with _notify_patch():
@@ -1369,7 +1383,7 @@ def test_a_moved_placement_names_the_agent_it_left_in_the_frame():
                                 "agents": sorted([RECEIVING, THIRD])}]
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
 
 
 def test_viewer_me_reports_the_role_the_share_gives():
@@ -1433,11 +1447,13 @@ def test_the_single_app_read_follows_the_panel_s_row_beside_a_team_placement():
     assert (page["placement"]["kind"], page["placement"]["share_id"], page["placement"]["agent"]) == (
         "agent", team["id"], RECEIVING)
     assert page["granted"] is True and page["share_id"] == mine["id"]
+    assert page["placement"]["own_share_id"] == mine["id"]
     _as(_owner_everywhere())
     assert client.patch(f"/v1/shares/{team['id']}", json={"revoke": True}).status_code == 200
     _as(_newcomer())
     page = client.get(f"/v1/apps/{row['id']}").json()
     assert (page["placement"]["kind"], page["placement"]["share_id"]) == ("person", mine["id"])
+    assert not page["placement"]["own_share_id"]
 
 
 def test_a_member_of_the_home_agent_with_a_person_share_sees_the_home_row_once():
@@ -1584,8 +1600,8 @@ def test_two_shares_in_one_agent_make_one_row_the_agent_share_owns_at_the_strong
 
 
 def test_placement_role_is_the_role_a_session_acts_at_and_describe_placements_lists_them():
-    """The two reads the app proxy's caller and the audience take (APPS.md
-    "Agents call apps", "Platform catalog"): a session's role through a
+    """The two reads the app proxy's caller and the audience take:
+    a session's role through a
     placement, and every receiving agent with its members at the capped
     role."""
     from auth import roles
@@ -1861,6 +1877,94 @@ def test_the_admin_list_holds_every_share_with_its_standing_and_filters_in_the_q
     assert client.get("/v1/admin/shares", params={"standing": "pending"}).status_code == 400
 
 
+def test_the_admin_list_shows_live_only_for_what_serves():
+    """A share the database calls live that serves nothing reads paused with
+    its reason, and the standing filter follows it: a link a platform switch
+    stops, a share of a personal app whose owner left its agent."""
+    from storage.pg import get_conn
+    personal = _personal()
+    with _notify_patch():
+        grant = _share(personal["id"], OUTSIDER)["share"]
+    share_store.set_decision(grant["id"], share_store.ACCEPTED, OUTSIDER)
+    link = share_store.create_external_share(target_kind="app", target_id=personal["id"],
+                                             created_by=OWNER, token_hash="c" * 64, public=True)
+    _as(_user("user-admin", role="admin"))
+    task_store.upsert_user("user-admin", "user-admin@test.com", "Root", "admin")
+    assert {s["id"]: s["standing"] for s in _admin_list()["shares"]} == {grant["id"]: "live", link["id"]: "live"}
+    task_store.set_platform_setting("sharing_public_links_enabled", "0")
+    try:
+        by_id = {s["id"]: s for s in _admin_list()["shares"]}
+        assert (by_id[link["id"]]["standing"], by_id[link["id"]]["paused_reason"]) == (
+            "paused", "Links without a password are turned off on this install.")
+        assert by_id[grant["id"]]["paused_reason"] == ""
+        assert _ids(_admin_list(standing="paused")) == {link["id"]}
+        assert _ids(_admin_list(standing="live")) == {grant["id"]}
+    finally:
+        task_store.set_platform_setting("sharing_public_links_enabled", "1")
+    with get_conn() as conn:
+        conn.execute("DELETE FROM user_agents WHERE sub = %s AND agent = %s", (OWNER, AGENT))
+        conn.commit()
+    by_id = {s["id"]: s for s in _admin_list()["shares"]}
+    assert (by_id[grant["id"]]["standing"], by_id[grant["id"]]["paused_reason"]) == (
+        "paused", "Its app's owner left the agent.")
+    assert _ids(_admin_list(standing="live")) == set()
+
+
+def test_the_admin_list_pauses_the_shares_of_a_template_copy_its_owner_removed():
+    """A template's copy that was unpinned or purged stays behind hidden as
+    the owner's opt-out: its shares serve nothing, and the admin list says so."""
+    from storage.pg import get_conn
+    _agents()
+    row = _shared("tplcopy")
+    with get_conn() as conn:
+        conn.execute("UPDATE pinned_apps SET template_ref = %s WHERE id = %s", ("tpl:board", row["id"]))
+        conn.commit()
+    _as(_owner_everywhere())
+    made = _share_to(row["id"], "agent", RECEIVING)["share"]
+    _as(_user("root-sub", role="admin"))
+    task_store.upsert_user("root-sub", "root-sub@test.com", "Root", "admin")
+    assert {s["id"]: s["standing"] for s in _admin_list()["shares"]}[made["id"]] == "live"
+    task_store.set_template_state(row["id"], "opted_out", hidden=True)
+    by_id = {s["id"]: s for s in _admin_list()["shares"]}
+    assert (by_id[made["id"]]["standing"], by_id[made["id"]]["paused_reason"]) == (
+        "paused", "Its app was removed from the agent.")
+
+
+@pytest.mark.parametrize("cause", ["nolist", "closed", "rolled_back", "record"])
+def test_a_link_s_pause_reason_names_its_own_cause(cause, monkeypatch):
+    """Each cause a link's app opens nothing has its own sentence."""
+    from api.sharing import external
+    from services.apps import outside_reach
+    monkeypatch.setattr(external, "_link_check", lambda share: (({"target_kind": "app"}, {"id": "a"}), ""))
+    monkeypatch.setattr(outside_reach, "shut_by", lambda row, **kw: cause)
+    said = external.link_pause_reason({})
+    assert said == external.SHUT_WORDS[cause]
+    assert len(set(external.SHUT_WORDS.values())) == 4
+
+
+def test_a_chat_link_s_pause_reason_is_never_an_app_s_rule(monkeypatch):
+    """A live link to a chat serves by the link's own rule alone: an app's
+    shut rule is never read for it, so the admin's list names no cause."""
+    from api.sharing import external
+    from services.apps import outside_reach
+    monkeypatch.setattr(external, "_link_check", lambda share: (({"target_kind": "chat"}, {"id": "c"}), ""))
+    monkeypatch.setattr(outside_reach, "shut_by", lambda row, **kw: "closed")
+    assert external.link_pause_reason({}) == ""
+
+
+def test_a_link_to_an_app_pinned_to_one_chat_does_not_stand():
+    """A scoped app (the Dock of one chat or project) takes no link: one
+    made before it was scoped stands no more, and says why."""
+    from api.sharing import external
+    chat_id = str(uuid.uuid4())
+    task_store.create_chat(chat_id, OWNER, AGENT)
+    row = task_store.upsert_scoped_app(AGENT, _username(OWNER), OWNER, "dock",
+                                       scope_chat_id=chat_id, rel_path="dock.html")
+    link = share_store.create_external_share(target_kind="app", target_id=row["id"],
+                                             created_by=OWNER, token_hash="d" * 64, password_hash="x")
+    assert external._link_check(link) == (None, "Its app is pinned to one chat or project.")
+
+
 def test_the_admin_list_keeps_the_newest_of_each_kind_and_says_when_it_cut(monkeypatch):
     from api.sharing import shares as shares_api
     _agents()
@@ -1879,7 +1983,6 @@ def test_the_admin_list_keeps_the_newest_of_each_kind_and_says_when_it_cut(monke
 def test_an_admin_revoke_from_the_list_ends_a_share_everywhere_and_tells_nobody():
     import asyncio as _asyncio
 
-    from services.notifications import notification_manager as nm
     from tests.session.test_notification_fanout import _Conn, _frames
     _agents()
     row = _shared()
@@ -1897,10 +2000,10 @@ def test_an_admin_revoke_from_the_list_ends_a_share_everywhere_and_tells_nobody(
     task_store.create_chat(chat_id, OWNER, AGENT)
     with _notify_patch(), patch("services.sharing.chat_snapshot.build", return_value="ref"):
         chat = _share_to(chat_id, "person", NEWCOMER, target_kind="chat")["share"]
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     member, root = _Conn("c-member"), _Conn("c-root")
-    nm._user_connections[MEMBER] = [member]
-    nm._user_connections["user-admin"] = [root]
+    connections._user_connections[MEMBER] = [member]
+    connections._user_connections["user-admin"] = [root]
     _as(_user("user-admin", role="admin"))
     try:
         with _notify_patch() as fired:
@@ -1914,7 +2017,7 @@ def test_an_admin_revoke_from_the_list_ends_a_share_everywhere_and_tells_nobody(
         assert _frames(root)[0]["agents"] == sorted([RECEIVING, THIRD])
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     finally:
-        nm._user_connections.clear()
+        connections._user_connections.clear()
     assert share_store.placements_for_agent(RECEIVING) == []
     assert share_store.placements_for_agent(THIRD) == []
     for s in (to_dept, person, paused, chat):

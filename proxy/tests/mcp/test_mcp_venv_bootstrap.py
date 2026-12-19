@@ -485,9 +485,9 @@ async def test_node_rebuild_failure_is_advisory(fake_mcps_root):
 
 
 class TestSuccessMarkerStaleness:
-    """Interrupted installs poison the mtime heuristic (live-hit 2026-07-11):
-    the success marker (requirements sha256, written only after a dep sync
-    exits 0) is what the staleness check trusts."""
+    """Interrupted installs poison the mtime heuristic: the success marker
+    (requirements sha256, written only after a dep sync exits 0) is what the
+    staleness check trusts."""
 
     def _mcp(self, tmp_path, with_pkg):
         from services.mcp.mcp_venv_bootstrap import _requirements_hash
@@ -872,6 +872,26 @@ def test_the_scan_builds_nothing_and_names_the_stale(fake_mcps_root, monkeypatch
     assert plan.results["fresh-mcp"] == "fresh"
     assert installs == [] and not (stale / "venv").exists()
 
+
+
+@pytest.mark.parametrize("broken", [
+    '{"name": "broken-mcp", "server": "not a block"}',
+    '{"name": "broken-mcp", "server": {"runtime": "python"}, "nested": ' + "[" * 100_000 + "]" * 100_000 + "}",
+    "{nope",
+    "[1, 2]",
+], ids=["a block of the wrong type", "JSON nested past the reader's limit", "not JSON", "not an object"])
+def test_the_scan_leaves_a_manifest_it_cannot_read_and_still_names_the_stale(fake_mcps_root, broken):
+    """One package whose manifest cannot be read breaks nothing else: the
+    real scan goes past it (the registry's scan names it) and still finds
+    the tool whose environment is not built."""
+    broken_dir = fake_mcps_root / "custom" / "broken-mcp"
+    broken_dir.mkdir()
+    (broken_dir / "manifest.json").write_text(broken)
+    stale = _make_mcp(fake_mcps_root, "custom", "stale-mcp",
+                      {"name": "stale-mcp", "server": {"runtime": "python"}})
+    (stale / "requirements.txt").write_text("x\n")
+    plan = mcp_venv_bootstrap.scan_bundled_venvs()
+    assert plan.names == {"stale-mcp"} and "broken-mcp" not in plan.labels
 
 def test_the_notice_names_the_stale_tools_by_label_and_the_command(fake_mcps_root):
     """What an admin reads once per boot: the tools by the name a person

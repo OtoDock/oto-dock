@@ -15,8 +15,8 @@ a stale refresh value.
 Lock granularity: ``(user_sub, mcp_name, account_label)`` — the finest
 key that matches what gets persisted (one token file per account). Locks
 are kept in a process-local dict; this is fine for single-replica deploys
-(everything OtoDock ships today). Multi-replica deploys (post-launch
-hibernation work) need a Redis/DB advisory lock here.
+(everything OtoDock ships today). Multi-replica deploys need a Redis/DB
+advisory lock here.
 """
 
 from __future__ import annotations

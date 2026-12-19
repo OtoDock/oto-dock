@@ -79,7 +79,10 @@ or the slug is not an app of this agent), **400** with the declared
 handler names (the handler is not in the app's `on_trigger` list),
 **409** "approve the app first" (the app's card is still waiting), and on
 an older platform **400** "at least one action" (app handlers are not
-there yet). A wake that dies (the handler answered 4xx, or five attempts
+there yet). From a session that runs below its person's role (a call on a
+phone line tied to an admin, and the work it set up) any trigger aimed at an
+app's handler gets **403** "Triggers that run an app cannot be set up or
+fired from this session. Do it in the dashboard." A wake that dies (the handler answered 4xx, or five attempts
 failed) writes the reason to the trigger's `last_error`, and the app's
 own `deploy_status` lists its last wakes.
 

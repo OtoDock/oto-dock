@@ -11,8 +11,8 @@ refactor: a drift is a behaviour change to explain. `CHARACTERIZATION_WRITE=1` w
 them (from a tree whose behaviour is the one to keep, with the reason in the commit) and fails each test it
 rewrote: run again without it. A suite with several goldens keeps them in a folder of its own under `golden/`.
 
-The folders under `golden/` belong to the suites that recorded the modules split in 2.0, and
-`route-table.json` to the app's route table.
+Each folder under `golden/` belongs to the suite of its name, and `route-table.json` to the
+app's route table.
 
 Every file is scrubbed: the agent tree's paths read `/users/dev-admin/...`, the OS
 user is `person`, the person's address is `person@example.com`, the organization
@@ -25,16 +25,16 @@ recorded.
 ## Raw Claude Code streams (real)
 
 `claude-tools.jsonl`, `claude-subagent.jsonl`, `claude-todo.jsonl`, `claude-plan.jsonl`:
-the stream-json NDJSON the pinned Claude Code (2.1.296, `VERSIONS.md`) wrote on the
-dev box on 2026-10-17, headless with the proxy's own argv (`-p --input-format
-stream-json --output-format stream-json --verbose --include-partial-messages --model
-claude-sonnet-5-5 --effort medium`, `core/layers/cli/session.py` `_build_persistent_cmd`),
-one prompt each: a turn with Bash, Write, Read and Edit; a foreground Agent spawn with
-its inner frames; TaskCreate and TaskUpdate (the checklist snapshot) with ToolSearch
-and thinking; and a plan-mode turn (`--permission-mode plan`: the plan file written,
-thinking-token pings). The init frame's MCP server list and the slash-command list
-are emptied (the host's own). The suite turns the lines into CommonEvents through
-the real translator, so the recording is the input and the translator is part of
+the stream-json NDJSON the pinned Claude Code (2.1.296, `VERSIONS.md`) wrote on
+2026-10-17, headless with the proxy's own argv (`-p --input-format stream-json
+--output-format stream-json --verbose --include-partial-messages --model claude-sonnet-5-5
+--effort medium`, `core/layers/cli/session.py` `_build_persistent_cmd`), one prompt each:
+a turn with Bash, Write, Read and Edit; a foreground Agent spawn with its inner frames;
+TaskCreate and TaskUpdate (the checklist snapshot) with ToolSearch and thinking; and a
+plan-mode turn (`--permission-mode plan`: the plan file written, thinking-token pings).
+The init frame's MCP server list and the slash-command list are emptied (the host's own).
+The suite turns the lines into CommonEvents through the real translator, so the recording
+is the input and the translator is part of
 the code under the pump. The three captures under `tests/fixtures/cli_wake/`
 (a backgrounded Bash, a background subagent, the user-turn race; recorded on
 2.1.243) are replayed the same way.
@@ -42,21 +42,21 @@ the code under the pump. The three captures under `tests/fixtures/cli_wake/`
 ## The Codex turn (composed)
 
 `codex-turn.json`: the app-server notifications of one turn, as `[method, params]`
-pairs. Composed, not recorded: the box holds no Codex login a recorder may use
-outside the platform and the proxy logs no raw notification (a recorder behind a
-debug flag would let it be re-taken). The items are the ones the T1 rollout below
-recorded for that very turn (a command, a failed command, the display MCP's
-`send_url`, the agent messages, the plan), in the v2 wire's camelCase, plus the
-shapes the Codex tests pin from live probes (`test_codex_subagent_turn.py`'s collab
-sub-agent, `test_codex_steer.py`'s token usage, the reasoning deltas). It runs
-through the real `CodexEventTranslator`.
+pairs. Composed, not recorded: no Codex login here may serve a recorder outside the
+platform and the proxy logs no raw notification (a recorder behind a debug flag
+would let it be re-taken). The items are the ones the rollout below recorded for
+that very turn (a command, a failed command, the display MCP's `send_url`, the
+agent messages, the plan), in the v2 wire's camelCase, plus the shapes the Codex
+tests pin from live probes (`test_codex_subagent_turn.py`'s collab sub-agent,
+`test_codex_steer.py`'s token usage, the reasoning deltas). It runs through the
+real `CodexEventTranslator`.
 
-## Transcript files (real, from T1)
+## Transcript files (real)
 
-`claude-transcript.jsonl`: the session JSONL of a headless chat run on T1 on
-2026-10-16 for this purpose (personal-assistant-lite, the admin, Sonnet 5.5): the
-prompt, a Bash and a refused Read, a foreground Agent spawn with its report, a
-Write, a Read, the `send_url` MCP call, the assistant's `end_turn`, the CLI's own
+`claude-transcript.jsonl`: the session JSONL of a headless chat run on 2026-10-16
+for this purpose (personal-assistant-lite, the admin, Sonnet 5.5): the prompt, a
+Bash and a refused Read, a foreground Agent spawn with its report, a Write, a
+Read, the `send_url` MCP call, the assistant's `end_turn`, the CLI's own
 `attachment`, `queue-operation`, `last-prompt` and `atis-latch` records (bodies
 emptied) and the stop-hook summary. `codex-rollout.jsonl`: the rollout of the same
 chat on Codex (GPT-6.1 Sol): `session_meta`, `turn_context`, the developer and
@@ -76,7 +76,8 @@ the CLI synthesized, the interrupt marker, a compaction and its reseed line, a
 repeated text on a new line and a re-delivered line, an unparsable line, a blank
 one; for Codex the `update_plan`, `exec_command` and `apply_patch` pairs, a tool
 search, a web search, an MCP call, the skipped delegation call, two `token_count`
-lines (one with the window state), `request_user_input` open then answered, an
+lines that are one call's report sent twice (the same running total, the first with
+the window state), `request_user_input` open then answered, an
 `error` event, `turn_aborted`, `compacted`.
 
 ## The hook items and the injected events (composed from the routes)

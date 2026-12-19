@@ -77,7 +77,7 @@ TOOLS = [
                 },
                 "allow_loss": {
                     "type": "boolean",
-                    "description": "If true, save even though the workbook holds content this tool cannot keep (the refusal lists it), dropping that content. Only after the person agreed. Default false.",
+                    "description": "If true, save even though the workbook holds content this tool cannot keep (the refusal lists it), dropping that content. Only after the person agreed. A DDE or OLE link is never dropped: such a workbook is refused. Default false.",
                 },
                 "fix": FIX_PROPERTY,
             },
@@ -89,8 +89,8 @@ TOOLS = [
 
 HANDLERS = {"write_xlsx": ("excel", "handle_write_xlsx")}
 
-# .xls reaches the modern reader until the legacy intake converts it first.
-READERS = {".xlsx": read, ".xlsm": read, ".xltx": read, ".xltm": read, ".xls": read}
+# An .xls is the legacy intake's: it converts the file and reads the copy here.
+READERS = {".xlsx": read, ".xlsm": read, ".xltx": read, ".xltm": read}
 
 READ_PROPERTIES: dict[str, dict] = {
     "sheet": {

@@ -103,12 +103,15 @@ export function usePortalMenu(
     }
   }, [open, closeOnMove])
 
+  // The focus moves once per open, when the panel is first placed: a panel
+  // that grows or moves while open (a row added) leaves it where it is.
+  const placed = placement !== null
   useEffect(() => {
-    if (!open || !placement) return
+    if (!open || !placed) return
     const panel = panelRef.current
     const chosen = focus ? panel?.querySelector<HTMLElement>(focus) : null
     ;(chosen ?? panel?.querySelector<HTMLElement>(enabled))?.focus()
-  }, [open, placement, focus, enabled])
+  }, [open, placed, focus, enabled])
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
     const rows = Array.from(panelRef.current?.querySelectorAll<HTMLElement>(enabled) ?? [])

@@ -3,7 +3,7 @@
 // as cards with a fixed icon set. The server decides who is eligible to be
 // told (GET /v1/users/me/release-card); this file decides what they see, and
 // whether a member sees anything at all (an empty `everyone` list: nothing).
-// tests/releaseHighlights.test.ts and the release gate hold the file to the
+// tests/ui/releaseHighlights.test.ts and the release gate hold the file to the
 // rules below.
 
 import data from './highlights.json'

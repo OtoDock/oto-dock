@@ -29,7 +29,7 @@ class GroqAdapter(OpenAIAdapter):
         return endpoint_url or "https://api.groq.com/openai/v1"
 
     def _effort_allowed_with_tools(self) -> bool:
-        # Verified live (gpt-oss-120b, function tools + reasoning_effort).
+        # Verified with gpt-oss-120b (function tools + reasoning_effort).
         return True
 
     def _extra_api_kwargs(self, model: str, has_tools: bool, effort: str) -> dict:

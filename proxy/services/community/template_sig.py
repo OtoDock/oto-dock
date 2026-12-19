@@ -1,4 +1,4 @@
-"""Signatures of a template's apps (COMMUNITY-AGENTS-REGISTRY.md "Consent").
+"""Signatures of a template's apps.
 
 A template app is consented on the install dialog from the registry's copy
 of its documents and approved at install from the tarball's folder, so both
@@ -25,7 +25,8 @@ BLUEPRINT_DOC = "blueprint.json"
 # What an installer's consent may never cover on a copy seeded for someone
 # else (the owner approves those on their own card): buttons that run with
 # the owner's identity and credentials, wakes and scripts that run in the
-# owner's name, secrets, public routes, file writes.
+# owner's name, calls to other apps made in the owner's name, secrets,
+# public routes, file writes.
 FIRE_TASK = "fire_task"
 OWNER_ACTION_TYPES = frozenset({"mcp_tool", FIRE_TASK})
 # The keys of a fire_task button that name its task: the slug as shipped,
@@ -33,7 +34,7 @@ OWNER_ACTION_TYPES = frozenset({"mcp_tool", FIRE_TASK})
 # words, not a session kind's).
 BUTTON_TARGET_KEYS = frozenset({"task", "task_id"})
 OWNER_METHODS = frozenset({"files.write"})
-OWNER_BLOCKS = ("handlers", "steps", "inbound", "secrets")
+OWNER_BLOCKS = ("handlers", "steps", "inbound", "secrets", "bindings")
 
 
 def canonical(doc: object) -> str:
@@ -71,6 +72,18 @@ def template_app_sig(app_json: object, blueprint_json: object | None, tree: str)
     """The signature the dialog shows and the installer checks."""
     return sha256_text(canonical({"app_json": app_json, "blueprint": blueprint_json,
                                   "tree_sha": tree}))
+
+
+def registry_item_holds(item: dict) -> bool:
+    """Whether a registry's app item gives its own signature: the documents a
+    dialog shows hash, with the item's tree hash, to the signature its
+    consent carries (the catalog's generator writes all three from one
+    folder). An item that does not is never shown for a consent."""
+    app_json, blueprint = item.get("app_json"), item.get("blueprint_json")
+    tree, sig = item.get("tree_sha"), item.get("sig")
+    if not isinstance(app_json, dict) or not isinstance(tree, str) or not isinstance(sig, str) or not sig:
+        return False
+    return template_app_sig(app_json, blueprint if isinstance(blueprint, dict) and blueprint else None, tree) == sig
 
 
 def targets_masked(doc: dict) -> dict:

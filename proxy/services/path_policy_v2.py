@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from auth import roles
@@ -90,6 +90,10 @@ class ResolveItem:
     realpath_verify: bool = False  # Satellite sets True on the
                                    # second-pass check after running
                                    # realpath() on its filesystem.
+    relative_anchor: str = ""      # A declared argument's own: a
+                                   # sandbox-virtual folder,
+                                   # ``ANCHOR_WORKSPACE``, or that word
+                                   # and a folder (``anchor_folder``).
 
 
 @dataclass(frozen=True)
@@ -126,6 +130,10 @@ class PathPolicyContext:
     # (an RBAC-exempt satellite root) and the PTY spawn cwd — reusing it
     # would widen remote file access and break satellite session spawn.
     relative_anchor: str = ""
+    # The session's own workspace folder, sandbox-virtual (the form of its
+    # ``OTO_WORKSPACE_DIR``): what a declared argument's ``workspace`` anchor
+    # names.
+    workspace: str = layout.V_WORKSPACE
     # Claude-CLI runtime-tree carve input: THIS session's CLI session id (the
     # placement carries the satellite's reported ``<tempdir>/claude-<uid>``
     # root). Both non-empty → the session's own runtime subtree
@@ -168,40 +176,63 @@ _SANDBOX_VIRTUAL_SEGMENTS = (
     "caller",   # an external caller's tree (local sessions only — never synced)
 )
 
-# Schemes / prefixes that mean "definitely NOT a filesystem path".
-_NON_PATH_PREFIXES = (
-    "http://", "https://", "ftp://", "ftps://", "file://",
-    "data:", "base64:", "blob:",
-)
-
-# Template-literal markers. Bare ``{var}`` is left to MCPs (it's their
-# convention to interpret); ``${var}`` and ``{{var}}`` ALWAYS skip
-# translation because they would break path comparison.
-_TEMPLATE_MARKERS = ("${", "{{")
+#: The word a declaration's ``relative_anchor`` names the session's own
+#: workspace folder by, beside a sandbox-virtual folder (``/...``). With a
+#: folder after it (``workspace:generated-assets``), a value with no folder
+#: goes into that folder of the workspace, where the tool's own guard puts it.
+ANCHOR_WORKSPACE = layout.WORKSPACE
+_ANCHOR_FOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-def is_path_string(value: str) -> bool:
-    """Type-detection heuristic.
+def anchor_folder(anchor: str) -> str | None:
+    """The folder of a ``workspace:<folder>`` anchor, "" for the plain word,
+    None for any other anchor or a folder that is no one plain name."""
+    word, colon, folder = anchor.partition(":")
+    if word != ANCHOR_WORKSPACE:
+        return None
+    if not colon:
+        return ""
+    if not _ANCHOR_FOLDER_RE.fullmatch(folder) or not folder.strip("."):
+        return None
+    return folder
 
-    Returns True if the resolver should attempt to translate this value
-    as a path. False for URLs, data URIs, long base64 blobs, template
-    literals.
-    """
-    if not isinstance(value, str) or not value:
-        return False
-    lo = value.lower()
-    for prefix in _NON_PATH_PREFIXES:
-        if lo.startswith(prefix):
-            return False
-    for marker in _TEMPLATE_MARKERS:
-        if marker in value:
-            return False
-    # Very long single-token strings without slashes — likely base64.
-    # 500 chars is empirical; anything longer than a typical absolute
-    # path on Windows with a deep tree.
-    if len(value) > 500 and "/" not in value and "\\" not in value:
-        return False
-    return True
+# A text that is an address and no path. A scheme has two letters or more, so
+# ``C://x`` stays the path it is.
+_ADDRESS_RE = re.compile(r"file:|[a-z][a-z0-9+.-]+://", re.IGNORECASE)
+
+ADDRESS_REFUSED = "An address is not the path of a file. Save the file first and give its path."
+ADDRESS_NO_PLACE = "An address is no place to save a file. Write the path to save it at."
+CLIMBS_REFUSED = "The path leaves the session's folders. Write the absolute path."
+EDGE_SPACE_REFUSED = "The path begins or ends with white space. Write it without."
+NO_DRIVE_REFUSED = "The path has no drive letter. Write it with its drive, as in C:/Users."
+MAC_NAME_REFUSED = ("The path goes through a second name of the disk or of a file. Write it from the "
+                    "root, as in /Users/name/file.txt, with no '..' in it.")
+LINUX_NAME_REFUSED = ("The path goes through a link of the system to another place. Write that place's "
+                      "own path from the root, with no '..' in it. pwdx shows a process's folder.")
+OWN_STATE_REFUSED = "the machine's own OtoDock folder and agents root are not available to sessions"
+STREAM_REFUSED = "A process's streams are no file. Write the path of a file."
+DOTDOT_REFUSED = "The path holds a '..'. Write it from the root without one."
+WINDOWS_NAME_REFUSED = ("The path goes through an older name of the Users folder. Write it from Users, as in "
+                        "C:/Users.")
+BACKSLASH_REFUSED = ("A backslash is a letter of a name on this computer. Write / between the "
+                     "folders of the path.")
+
+# What a program drops around a path before it opens it: Python's white space
+# and U+FEFF, which JavaScript's ``trim`` takes too.
+_EDGE_EXTRA = "\ufeff"
+
+
+def without_edge_space(text: str) -> str:
+    """``text`` without the white space around it, as most programs drop it."""
+    while (out := text.strip().strip(_EDGE_EXTRA)) != text:
+        text = out
+    return text
+
+
+def edge_space(text: str) -> bool:
+    """``text`` begins or ends with white space: a program that drops it
+    opens another place than the text names."""
+    return without_edge_space(text) != text
 
 
 def normalize_path(raw: str) -> str:
@@ -337,6 +368,99 @@ def _is_under(child: str, parent: str, target_os: str) -> bool:
 # optional extension (``PROGRA~1``, ``OTO-DO~1``, ``REPORT~2.TXT``).
 _SHORT_NAME_RE = re.compile(r"~[0-9]+(\.[^.]*)?$")
 
+# A Windows device, which opens under its name in any folder and with any
+# extension (``NUL``, ``con.txt``, ``COM1``).
+_DEVICE_NAME_RE = re.compile(
+    r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])\s*(?:\..*)?", re.IGNORECASE)
+
+
+# The names a system gives a place beside the one from the root, each as the
+# parts read so far (a system that folds case: without it), and what is said:
+# a Mac's lookup prefixes and its data volume's mount (xnu ``sys/paths.h``),
+# the links of Linux's process folder that lead to a place, the streams of a
+# process, and the folder Windows keeps beside ``Users`` for older programs.
+_STREAMS = r"/dev/(?:fd|std(?:in|out|err))"
+_SECOND_NAMES = {
+    host_os.DARWIN: (re.compile(r"/(?:\.vol|\.nofollow|\.resolve|system/volumes/data)|" + _STREAMS),
+                     MAC_NAME_REFUSED),
+    host_os.LINUX: (re.compile(r"/proc/[^/]+(?:/task/[^/]+)?/(?:root|cwd|fd|map_files)|" + _STREAMS),
+                    LINUX_NAME_REFUSED),
+    host_os.WINDOWS: (re.compile(r"/documents and settings"), WINDOWS_NAME_REFUSED),
+}
+# No name above has more parts, and none of a name's own words has as many
+# letters (a process's number may be any text): what the walk keeps is
+# bounded, so its time grows with the path and no faster.
+_NAME_PARTS = 5
+_NAME_LETTERS = 32
+# The fork of a file is a name at any depth, one part of its own.
+_MAC_FORK = "..namedfork"
+# A process's numbered stream, a stream's name and the folder that lists them:
+# a shell's own words (``tee /dev/fd/2``, ``ls /proc/77/fd``), and no path of
+# a tool's.
+_SHELL_WORD_RE = re.compile(
+    r"/dev/(?:fd(?:/[0-9]+)?|std(?:in|out|err))"
+    r"|/proc/(?:self|thread-self|[0-9]+)(?:/task/[0-9]+)?/(?:fd(?:/[0-9]+)?|map_files)")
+
+
+# How many disks of ``/Volumes`` a Mac's path may go through: each is one more
+# reading of the rest.
+_DISKS = 8
+
+
+def _second_name(path: str, where: PlacementCapabilities, *, shell_word: bool = False) -> str:
+    """Why a path as the tool wrote it is refused before its ``..`` is
+    folded, or "": it goes through another name the computer's own system
+    gives a place. Each rule below reads a place by its name from the root,
+    so that is the one name a path here has. The parts are read in order,
+    and a ``..`` after one that may be a link is refused too, since the
+    place it leads to is not in the text. A disk under ``/Volumes`` is a
+    root of its own (``_below_disk``). What a person links, mounts or joins
+    has no name here."""
+    family = where.os_family
+    if family not in _SECOND_NAMES:
+        return ""
+    if family != host_os.WINDOWS and path.startswith("/") and _SHELL_WORD_RE.fullmatch(
+            "/" + "/".join(part for part in path.split("/") if part not in ("", "."))):
+        return "" if shell_word else STREAM_REFUSED
+    from services import path_roles
+    names, refused = _SECOND_NAMES[family]
+    if family == host_os.WINDOWS and _WINDOWS_DRIVE_RE.match(path):
+        path = path[2:]
+    fold = host_os.ROWS[family].case_insensitive
+    # A relative path's parts are no names from the root.
+    at: list[str] = [] if path.startswith("/") else [""]
+    disks = 0
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if (disks and not at) or (family == host_os.LINUX and at[:1] == ["proc"]):
+                return refused
+            del at[-1:]
+            continue
+        name = path_roles.folded_name(part) if fold else part
+        if family == host_os.DARWIN and name == _MAC_FORK:
+            return refused
+        at.append(name[:_NAME_LETTERS])
+        if len(at) <= _NAME_PARTS and names.fullmatch("/" + "/".join(at)):
+            return refused
+        if family == host_os.DARWIN and len(at) == 2 and at[0] == "volumes":
+            at, disks = [], disks + 1
+            if disks > _DISKS:
+                return refused
+    return ""
+
+
+def _below_disk(normalized: str, where: PlacementCapabilities) -> str:
+    """A Mac's path on a disk of ``/Volumes`` with the disk taken off, or "":
+    the boot disk shows there by its name, so what lies below a disk is
+    judged by both readings."""
+    from services import path_roles
+    _root, *parts = normalized.split("/")
+    if where.os_family != host_os.DARWIN or path_roles.folded_name(parts[0]) != "volumes":
+        return ""
+    return "/" + "/".join(parts[2:])
+
 
 def _host_alias(normalized: str, where: PlacementCapabilities) -> str:
     """Why a satellite-host path is refused before any root compare, or "":
@@ -344,10 +468,11 @@ def _host_alias(normalized: str, where: PlacementCapabilities) -> str:
     ``//`` on every family (on Windows a UNC or device path, which can name
     any drive or the loopback share; on POSIX a second spelling of ``/``).
     On Windows also a component with the 8.3 short-name shape, one ending in
-    a dot or a space (Win32 drops both) and a colon past the drive (a stream
-    name). The machine's own reported runtime root is its own spelling (the
-    temp folder often carries the profile's short name): only what follows
-    it is judged."""
+    a dot or a space (Win32 drops both), a colon past the drive (a stream
+    name) and a device's name. The machine's own reported runtime root is its
+    own spelling (the temp folder often carries the profile's short name):
+    only what follows it is judged. ``_second_name`` has the names a system
+    gives a place beside these spellings of one."""
     if normalized.startswith("//"):
         return ("network, device and double-slash paths are not available to "
                 "sessions; state the plain absolute path")
@@ -372,6 +497,8 @@ def _host_alias(normalized: str, where: PlacementCapabilities) -> str:
         if _SHORT_NAME_RE.search(seg):
             return (f"the path component {seg!r} looks like a Windows short (8.3) "
                     "name; state the full name")
+        if _DEVICE_NAME_RE.fullmatch(seg):
+            return f"the path component {seg!r} names a Windows device; use another name"
     return ""
 
 
@@ -393,6 +520,15 @@ def _is_session_runtime_path(normalized: str, ctx: PathPolicyContext) -> bool:
     )
 
 
+def _agent_root(ctx: PathPolicyContext) -> str:
+    """The agent's own folder on the satellite,
+    ``{target_agents_dir}/{agent_slug}``; empty when the context lacks
+    either."""
+    if not ctx.placement.agents_dir or not ctx.agent_slug:
+        return ""
+    return ctx.placement.agents_dir.rstrip("/") + "/" + ctx.agent_slug
+
+
 def _virtual_to_satellite_host(
     sandbox_virtual: str, ctx: PathPolicyContext,
 ) -> str:
@@ -404,10 +540,8 @@ def _virtual_to_satellite_host(
     Returns empty string when the context doesn't have the satellite's
     agents_dir or agent_slug (programming error — caller checks).
     """
-    if not ctx.placement.agents_dir or not ctx.agent_slug:
-        return ""
-    base = ctx.placement.agents_dir.rstrip("/") + "/" + ctx.agent_slug
-    return base + sandbox_virtual  # sandbox_virtual already starts with /
+    base = _agent_root(ctx)
+    return base + sandbox_virtual if base else ""  # sandbox_virtual already starts with /
 
 
 def _satellite_host_to_virtual(
@@ -417,10 +551,8 @@ def _satellite_host_to_virtual(
     sandbox-virtual form when the absolute path sits inside the synced
     tree, or empty string otherwise.
     """
-    if not ctx.placement.agents_dir or not ctx.agent_slug:
-        return ""
-    base = ctx.placement.agents_dir.rstrip("/") + "/" + ctx.agent_slug
-    if not _is_under(abs_path, base, ctx.placement.os_family):
+    base = _agent_root(ctx)
+    if not base or not _is_under(abs_path, base, ctx.placement.os_family):
         return ""
     rel = abs_path[len(base):].lstrip("/")
     sub = _agent_tree_subroot(rel)
@@ -429,20 +561,29 @@ def _satellite_host_to_virtual(
     return "/" + rel
 
 
+def _in_own_state(normalized: str, ctx: PathPolicyContext) -> bool:
+    """Whether a computer's own path lies in its OtoDock folder, its MCP
+    folder or its agents root, which holds every agent's synced tree."""
+    return any(_is_under(normalized, root, ctx.placement.os_family)
+               for root in (*ctx.placement.state_dirs, ctx.placement.agents_dir) if root)
+
+
 def _reject(error: str, *, protected: bool = False) -> PathResolution:
     return PathResolution(access_path="", allowed=False, error=error, protected=protected)
 
 
-def _is_secret_path(normalized: str, *, writing: bool) -> bool:
+def _is_secret_path(normalized: str, *, writing: bool, agent_root: str = "") -> bool:
     """The universal set: OAuth credential material and the agent's own CLI
-    config (with the hook scripts and settings on a write) — the denials
-    that hold for every role, an admin on an admin agent included."""
+    config (with the hook scripts and settings, and the agent's checks
+    folder below ``agent_root``, on a write) — the denials that hold for
+    every role, an admin on an admin agent included."""
     from services import path_roles
     return (path_roles.is_protected_credentials_path(normalized)
-            or path_roles.is_protected_agent_config_path(normalized, writing=writing))
+            or path_roles.is_protected_agent_config_path(normalized, writing=writing)
+            or (writing and path_roles.is_agent_checks_path(normalized, agent_root)))
 
 
-def _protected_path_denial(normalized: str, *, writing: bool) -> str:
+def _protected_path_denial(normalized: str, *, writing: bool, agent_root: str = "") -> str:
     """Denial reason if ``normalized`` (forward-slash form) targets protected
     credential / secret material, else ``""``.
 
@@ -480,6 +621,10 @@ def _protected_path_denial(normalized: str, *, writing: bool) -> str:
     # the permission system runs from.
     if path_roles.is_protected_agent_config_path(normalized, writing=writing):
         return "agent CLI config files are protected"
+    # The agent's checks folder, in the sandbox's form or below the agent's
+    # own folder on the computer: a check changes only through a person.
+    if writing and path_roles.is_agent_checks_path(normalized, agent_root):
+        return path_roles.AGENT_CHECKS_REFUSED
     segs = [p for p in normalized.split("/") if p]
     if any(s.lower() == ".ssh" for s in segs):
         # Read-only carve-out: ``.ssh/config`` + ``.ssh/known_hosts*`` are
@@ -505,6 +650,8 @@ def resolve_path_for_session(
     *,
     writing: bool = False,
     realpath_verify: bool = False,
+    shell_word: bool = False,
+    host_only: bool = False,
 ) -> PathResolution:
     """Resolve a single tool-arg path against the session's policy.
 
@@ -516,6 +663,10 @@ def resolve_path_for_session(
     on the second-pass check after running ``realpath()``. Semantically
     identical to a normal check; the flag is preserved in logs for
     diagnostics.
+
+    ``shell_word``: a word of a shell's command, which may name a process's
+    streams. ``host_only``: the computer's own path, whatever its first
+    folder is called.
     """
     from services import path_roles  # lazy (mirrors _protected_path_denial) —
     # also used below for the Claude bg-output read exception; without this bind
@@ -547,6 +698,13 @@ def resolve_path_for_session(
     expanded, _was_tilde = expand_tilde(raw_path, ctx.placement.home_dir)
     # 4. Normalize.
     normalized = normalize_path(expanded)
+    if ctx.placement.needs_path_translation:
+        walked = normalized
+        if ctx.work_cwd and classify_path(normalized) == "relative":
+            walked = ctx.work_cwd.rstrip("/") + "/" + normalized
+        why = _second_name(walked, ctx.placement, shell_word=shell_word)
+        if why:
+            return _reject(why, protected=True)
     # 5. Collapse `..` segments.
     if "/" in normalized:
         normalized = os.path.normpath(normalized).replace("\\", "/")
@@ -554,6 +712,8 @@ def resolve_path_for_session(
     kind = classify_path(normalized)
     if kind == "invalid":
         return _reject("invalid path")
+    if host_only and kind == "sandbox_virtual":
+        kind = "satellite_host"
 
     # Credential / secret denylist (mirrors auth.path_policy). Runs for EVERY
     # kind here — agent_tree included, because the OAuth token dirs live at
@@ -561,9 +721,10 @@ def resolve_path_for_session(
     # and the stdio interceptor / Docker-MCP callers trust this verdict
     # verbatim (they don't re-check via auth.path_policy). resolve_path_batch
     # loops this fn, so it's covered too.
-    _denial = _protected_path_denial(normalized, writing=writing)
+    _root = _agent_root(ctx)
+    _denial = _protected_path_denial(normalized, writing=writing, agent_root=_root)
     if _denial:
-        return _reject(_denial, protected=_is_secret_path(normalized, writing=writing))
+        return _reject(_denial, protected=_is_secret_path(normalized, writing=writing, agent_root=_root))
 
     # ----- Sandbox-virtual paths ---------------------------------------
     if kind == "sandbox_virtual":
@@ -579,6 +740,12 @@ def resolve_path_for_session(
                 path_ref=PathRef("agent_tree", normalized.lstrip("/")),
                 sandbox_relative=normalized,
             )
+        # A Mac's disk folds case, so this text is also a name of its own
+        # ``Users``: where nothing hands a rewritten path back, the computer
+        # opens that one.
+        if ctx.placement.os_family == host_os.DARWIN and _in_own_state(normalized, ctx):
+            return _reject(MAC_NAME_REFUSED if _satellite_host_to_virtual(normalized, ctx) else OWN_STATE_REFUSED,
+                           protected=True)
         # Remote: translate to satellite-host.
         access = _virtual_to_satellite_host(normalized, ctx)
         if not access:
@@ -608,7 +775,7 @@ def resolve_path_for_session(
                 ctx.work_cwd.rstrip("/") + "/" + normalized)
             return resolve_path_for_session(
                 ctx, anchored, writing=writing,
-                realpath_verify=realpath_verify,
+                realpath_verify=realpath_verify, shell_word=shell_word,
             )
         # A leading `..` would escape the virtual anchor below, and the
         # policy can't know the caller's real cwd — any resolution we pick
@@ -666,12 +833,19 @@ def resolve_path_for_session(
     # ``agents/<slug>`` subtree never lands here; a name-only rule before it
     # would refuse that tree too) and BEFORE every admission band below, so
     # no band can widen it. ``protected`` closes the admin fast path as well.
-    for root in (*ctx.placement.state_dirs, ctx.placement.agents_dir):
-        if root and _is_under(normalized, root, ctx.placement.os_family):
-            return _reject(
-                "the machine's own OtoDock folder and agents root are not "
-                "available to sessions", protected=True,
-            )
+    if _in_own_state(normalized, ctx):
+        return _reject(OWN_STATE_REFUSED, protected=True)
+
+    # A path on a Mac's disk is judged without the disk as well, and refused
+    # when that reading is: whatever it is on a whole-disk pairing, and what
+    # is refused to every session on any.
+    below = _below_disk(normalized, ctx.placement)
+    if below:
+        again = resolve_path_for_session(ctx, below, writing=writing, shell_word=shell_word, host_only=True)
+        if not again.allowed and (again.protected or ctx.placement.allow_full_fs):
+            return again
+        if again.allowed and again.sandbox_relative:
+            return _reject(MAC_NAME_REFUSED, protected=True)
 
     # Pure satellite-host path (outside the agent tree): also block READING
     # the OS user's real .env secret files. Write is already denied above; an
@@ -767,15 +941,99 @@ def resolve_path_batch(
     """Batched form. The hook always uses this — single round-trip per
     tool call regardless of arg count. Output order matches input.
     """
-    return [
-        resolve_path_for_session(
-            ctx,
-            item.raw_path,
-            writing=item.write,
-            realpath_verify=item.realpath_verify,
-        )
-        for item in items
-    ]
+    return [_resolve_declared(ctx, item) for item in items]
+
+
+def _resolve_declared(ctx: PathPolicyContext, item: ResolveItem) -> PathResolution:
+    """The answer for one declared argument's value. Every text is judged as
+    it is written, whatever its shape, without the white space around it
+    (tools drop it), and the tool gets the answer. Refused beside the
+    policy's own refusals: an address, an answer the host opens as another
+    place (``refusal_of``), and on Windows an answer with no drive, which
+    the tool would open on its current one."""
+    raw = without_edge_space(item.raw_path)
+    if _ADDRESS_RE.match(raw):
+        return _reject(ADDRESS_NO_PLACE if item.write else ADDRESS_REFUSED)
+    if item.relative_anchor:
+        raw = _anchored(raw, item.relative_anchor, ctx)
+        if not raw:
+            return _reject(CLIMBS_REFUSED)
+    res = resolve_path_for_session(
+        ctx, raw, writing=item.write, realpath_verify=item.realpath_verify,
+    )
+    if not res.allowed:
+        return res
+    why = refusal_of(res, ctx.placement)
+    if why:
+        return _reject(why, protected=True)
+    if (res.path_ref is not None and res.path_ref.kind == "satellite_host"
+            and ctx.placement.os_family == host_os.WINDOWS and not _WINDOWS_DRIVE_RE.match(res.access_path)):
+        return _reject(NO_DRIVE_REFUSED)
+    if (anchor_folder(item.relative_anchor) and without_edge_space(item.raw_path).endswith(("/", "\\"))
+            and not res.access_path.endswith(("/", "\\"))):
+        # A final slash names a folder, where the tool's guard makes a file.
+        return replace(res, access_path=res.access_path + "/")
+    return res
+
+
+def _anchored(raw: str, anchor: str, ctx: PathPolicyContext) -> str:
+    """``raw`` as the declared ``anchor`` places it: a relative path below
+    that folder, its ``..`` folded, anything else as it is; under
+    ``workspace:<folder>`` a value with no folder (read on the raw text)
+    goes into that folder of the workspace, and one that leaves the
+    workspace is refused (the tool's guard would keep its name alone). ""
+    for one that leaves the session's folders: what is above them has no
+    name here."""
+    normalized = normalize_path(raw)
+    if normalized.startswith("~") or classify_path(normalized) != "relative":
+        return raw
+    folder = anchor_folder(anchor)
+    if folder is None:
+        base = anchor
+    elif folder and "/" not in raw and "\\" not in raw:
+        base = ctx.workspace.rstrip("/") + "/" + folder
+    else:
+        base = ctx.workspace
+    placed = posixpath.normpath(base.rstrip("/") + "/" + normalized)
+    home = ctx.workspace.rstrip("/")
+    if folder and placed != home and not placed.startswith(home + "/"):
+        return ""
+    return placed if classify_path(placed) == "sandbox_virtual" else ""
+
+
+def refusal_of(res: PathResolution, where: PlacementCapabilities) -> str:
+    """Why an answer is refused to a tool, or "": the policy's own denial, an
+    allowed answer that begins or ends with white space, and one that names a
+    place in the agent's own tree that the host opens as another one (a path
+    outside the tree meets ``_host_alias`` on its way)."""
+    if not res.allowed:
+        return res.error or "path denied by machine policy"
+    if edge_space(res.access_path):
+        return EDGE_SPACE_REFUSED
+    if res.sandbox_relative and where.needs_path_translation:
+        return _host_alias(res.sandbox_relative, where)
+    return ""
+
+
+def native_text_refusal(raw: str, where: PlacementCapabilities) -> str:
+    """Why the path of an engine's own file tool, or of a patch, is refused
+    by its text, or "": the engine opens another text than the policy judges.
+    It drops the white space around a path (on every placement). On a
+    computer that is not Windows it reads a backslash as a letter of a name,
+    which the policy reads as a separator, and may walk a ``..`` the policy
+    folds by text (a relative path's is the session's own anchor's). On every
+    computer it may read a leading ``~`` as a name, and fold a ``..`` after it
+    from another place than the home."""
+    if edge_space(raw):
+        return EDGE_SPACE_REFUSED
+    if not where.needs_path_translation:
+        return ""
+    windows = where.os_family == host_os.WINDOWS
+    if "\\" in raw and not windows:
+        return BACKSLASH_REFUSED
+    if raw.startswith("~" if windows else ("/", "~")) and ".." in raw.replace("\\", "/").split("/"):
+        return DOTDOT_REFUSED
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -815,6 +1073,7 @@ def context_from_security(security_ctx: object) -> PathPolicyContext:
         session_allowed_roots=session_allowed_roots,
         work_cwd=work_cwd,
         relative_anchor=relative_anchor,
+        workspace=layout.virtual_workspace(mount_username),
         cli_session_id=getattr(security_ctx, "cli_session_id", "") or "",
     )
 

@@ -3,7 +3,8 @@
 Covers:
   * The batched ``/v1/hooks/resolve-tool-arg-paths`` proxy endpoint.
   * The pure functions inside the interceptor script (JSONPath
-    tokenize/walk, path-string detection, ``_process_inbound_line``).
+    tokenize, ``_process_inbound_line``; every shape of a declared value is
+    ``test_declared_paths.py``'s).
   * The satellite-side ``wrap_interceptor_in_mcp_config`` helper.
 
 End-to-end (CLI ↔ interceptor ↔ MCP) testing happens manually on a
@@ -29,18 +30,16 @@ if str(_REPO_ROOT) not in sys.path:
 from auth.path_policy import SecurityContext
 from core import placement
 from satellite._vendored.stdio_path_interceptor import (
-    _looks_like_path,
     _process_inbound_line,
     _synthesize_error_response,
     _tokenize_jsonpath,
-    _walk,
 )
 from satellite.sessions.mcp_interceptor import (
     wrap_interceptor_in_mcp_config,
 )
 
 # ---------------------------------------------------------------------------
-# JSONPath tokenize + walk
+# JSONPath tokenize
 # ---------------------------------------------------------------------------
 
 
@@ -69,70 +68,6 @@ class TestTokenize:
             ("field", "b"), ("wildcard", ""),
             ("field", "c"),
         ]
-
-
-class TestWalk:
-    def test_top_field(self):
-        obj = {"path": "/foo", "other": "x"}
-        out = _walk(obj, _tokenize_jsonpath("path"))
-        assert out == [(obj, "path")]
-
-    def test_nested_field(self):
-        obj = {"data": {"file_path": "/foo"}}
-        out = _walk(obj, _tokenize_jsonpath("data.file_path"))
-        assert len(out) == 1
-        parent, key = out[0]
-        assert parent[key] == "/foo"
-
-    def test_array_wildcard(self):
-        obj = {"images": [{"source": "/a"}, {"source": "/b"}]}
-        out = _walk(obj, _tokenize_jsonpath("images[*].source"))
-        assert len(out) == 2
-        assert [p[k] for p, k in out] == ["/a", "/b"]
-
-    def test_missing_field_returns_empty(self):
-        obj = {"other": "x"}
-        out = _walk(obj, _tokenize_jsonpath("path"))
-        assert out == []
-
-    def test_wildcard_on_non_list_returns_empty(self):
-        obj = {"images": "not-a-list"}
-        out = _walk(obj, _tokenize_jsonpath("images[*]"))
-        assert out == []
-
-    def test_rewrite_in_place(self):
-        obj = {"images": [{"source": "/a"}, {"source": "/b"}]}
-        for parent, key in _walk(obj, _tokenize_jsonpath("images[*].source")):
-            parent[key] = "REWRITTEN"
-        assert obj == {"images": [{"source": "REWRITTEN"}, {"source": "REWRITTEN"}]}
-
-
-# ---------------------------------------------------------------------------
-# Path-string detection (mirrors path_policy_v2.is_path_string)
-# ---------------------------------------------------------------------------
-
-
-class TestLooksLikePath:
-    @pytest.mark.parametrize("value", [
-        "/etc/hosts", "/users/a/foo.png", "~/Desktop/foo.png",
-        "C:/Users/a/foo.png", "C:\\Users\\a\\foo.png",
-        "Desktop/foo.png",  # relative
-        "foo.png",          # relative
-    ])
-    def test_accepts(self, value):
-        assert _looks_like_path(value) is True
-
-    @pytest.mark.parametrize("value", [
-        "http://example.com/foo.png",
-        "https://example.com/foo.png",
-        "data:image/png;base64,iVBORw0KG",
-        "/foo${BAR}/x.png",        # template
-        "/foo{{BAR}}/x.png",       # template
-        "A" * 600,                  # long, no slash → base64-like
-        "",
-    ])
-    def test_rejects(self, value):
-        assert _looks_like_path(value) is False
 
 
 # ---------------------------------------------------------------------------
@@ -188,20 +123,6 @@ class TestProcessInboundLine:
         to_mcp, to_cli = _process_inbound_line(line, decls, "sess-x")
         assert to_mcp == line
 
-    def test_url_path_value_skipped(self):
-        decls = [{"tool": "T", "json_path": "path", "mode": "read"}]
-        msg = {
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "T",
-                       "arguments": {"path": "https://example.com/x.png"}},
-        }
-        line = (json.dumps(msg) + "\n").encode()
-        # No hook should fire — URL is not a path. Passthrough.
-        with patch("satellite._vendored.stdio_path_interceptor._hook_post") as h:
-            to_mcp, to_cli = _process_inbound_line(line, decls, "sess-x")
-            h.assert_not_called()
-        assert to_mcp == line
-
     def test_path_rewritten_on_allow(self):
         decls = [{"tool": "T", "json_path": "path", "mode": "read"}]
         msg = {
@@ -230,6 +151,7 @@ class TestProcessInboundLine:
             "tool": "display_images",
             "json_path": "images[*].source",
             "mode": "read",
+            "web_address": True,
         }]
         msg = {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -245,7 +167,7 @@ class TestProcessInboundLine:
             },
         }
         line = (json.dumps(msg) + "\n").encode()
-        # Hook receives only the 2 path-like values (the URL is skipped).
+        # The judge gets the two paths; the web address is no file here.
         resp = _hook_ok_response([
             {"access_path": "/sat/foo.png", "allowed": True, "error": ""},
             {"access_path": "/sat/baz.png", "allowed": True, "error": ""},
@@ -260,6 +182,16 @@ class TestProcessInboundLine:
         assert sources == [
             "/sat/foo.png", "https://cdn.example/bar.png", "/sat/baz.png",
         ]
+
+    def test_the_platform_is_asked_with_the_sessions_id(self):
+        decls = [{"tool": "T", "json_path": "path", "mode": "read"}]
+        line = (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "T", "arguments": {"path": "a"}}}) + "\n").encode()
+        resp = _hook_ok_response([{"access_path": "/sat/a", "allowed": True, "error": ""}])
+        with patch("satellite._vendored.stdio_path_interceptor._hook_post", return_value=resp) as h:
+            _process_inbound_line(line, decls, "sess-x")
+        _endpoint, body = h.call_args.args
+        assert body["session_id"] == "sess-x" and body["tool"] == "T"
 
     def test_denial_synthesizes_error_to_cli(self):
         decls = [{"tool": "T", "json_path": "path", "mode": "read"}]
@@ -528,6 +460,51 @@ class TestResolveToolArgPathsEndpoint:
         assert items[2]["allowed"] is True
         assert items[2]["access_path"] == "/home/dave/Desktop/x.png"
         assert items[2]["path_ref"]["kind"] == "satellite_host"
+
+    @pytest.mark.parametrize("role, value, write, allowed", [
+        ("manager", "/users/bob/workspace/a.md", False, False),
+        ("manager", "/users/alice/workspace/a.md", True, True),
+        ("viewer", "/workspace/a.md", False, True),
+        ("viewer", "/knowledge/a.md", False, True),
+        ("viewer", "/knowledge/a.md", True, False),
+        ("viewer", "/config/a.md", False, False),
+        ("editor", "/config/a.md", False, False),
+        ("manager", "/config/a.md", False, True),
+        ("manager", "/home/dave/.oto-dock/agents/my-agent/users/bob/workspace/a.md", False, False),
+    ])
+    def test_a_declared_value_meets_the_role_and_the_persons_folder(
+            self, client, monkeypatch, role, value, write, allowed):
+        ctx = SecurityContext(
+            role=role, username="alice", agent="my-agent", is_admin_agent=False,
+            placement=placement.PlacementCapabilities(
+                kind=placement.KIND_USER_REMOTE, machine_id="m1", agents_dir="/home/dave/.oto-dock/agents",
+                home_dir="/home/dave", os="linux", allow_full_fs=True))
+        monkeypatch.setattr("api.hooks.paths.get_session_security", lambda sid: ctx)
+        r = client.post("/v1/hooks/resolve-tool-arg-paths", json={
+            "session_id": "s1", "items": [{"value": value, "write": write}]},
+            headers={"Authorization": "Bearer test"})
+        item = r.json()["items"][0]
+        assert item["allowed"] is allowed, item
+        assert allowed or item["error"]
+
+    @pytest.mark.parametrize("anchor, value, judged", [
+        ("", "a.md", "users/alice/a.md"),
+        ("workspace", "a.md", "users/alice/workspace/a.md"),
+        ("/workspace", "a.md", "workspace/a.md"),
+        ("workspace", "../../bob/workspace/a.md", None),
+        ("/users/bob/workspace", "a.md", None),
+        ("/config", "a.md", "config/a.md"),
+    ])
+    def test_the_declared_folder_places_a_value_the_role_still_judges(
+            self, client, monkeypatch, anchor, value, judged):
+        monkeypatch.setattr("api.hooks.paths.get_session_security", lambda sid: self._ctx(allow_full_fs=True))
+        r = client.post("/v1/hooks/resolve-tool-arg-paths", json={
+            "session_id": "s1", "items": [{"value": value, "relative_anchor": anchor}]},
+            headers={"Authorization": "Bearer test"})
+        item = r.json()["items"][0]
+        assert item["allowed"] is (judged is not None), item
+        if judged:
+            assert item["access_path"] == f"/home/dave/.oto-dock/agents/my-agent/{judged}"
 
     def test_write_mode_marks_remote_push(self, client, monkeypatch):
         monkeypatch.setattr(

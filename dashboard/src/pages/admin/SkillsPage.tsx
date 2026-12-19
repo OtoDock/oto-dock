@@ -16,6 +16,7 @@ import CommunitySkillsBrowser from '../../components/CommunitySkillsBrowser'
 import { useDialogs } from '../../components/ui/dialogs'
 import Button from '../../components/ui/Button'
 import { BADGE_BASE, BADGE_TONE, BUTTON_DANGER_QUIET, CARD, PAGE_TITLE } from '../../components/ui/classes'
+import { Badge } from '../../components/ui/SettingsControls'
 
 export default function SkillsPage() {
   const { data: mcps, isLoading } = useAdminMcps()
@@ -33,7 +34,8 @@ export default function SkillsPage() {
       onSuccess: r => setInstallMsg({
         ok: true,
         text: `${r.status === 'updated' ? 'Updated' : 'Installed'} ${r.name} v${r.version}`
-          + (r.has_scripts ? ', with bundled scripts' : ''),
+          + (r.has_scripts ? ', with bundled scripts' : '')
+          + (r.notes?.length ? `. ${r.notes.join(' ')}` : ''),
       }),
       onError: e => setInstallMsg({ ok: false, text: (e as Error)?.message || 'The skill package was not installed.' }),
     })
@@ -137,7 +139,7 @@ export default function SkillsPage() {
 function SkillPackageRow({ pkg, updateInfo }: { pkg: McpServer; updateInfo?: McpUpdateInfo }) {
   const dialogs = useDialogs()
   const updateMcp = useUpdateMcp()
-  const deleteMcp = useDeleteMcp()
+  const deleteMcp = useDeleteMcp('The skill package was removed.')
   const [error, setError] = useState<string | null>(null)
 
   const agentCount = pkg.agents?.length ?? 0
@@ -177,12 +179,10 @@ function SkillPackageRow({ pkg, updateInfo }: { pkg: McpServer; updateInfo?: Mcp
               {skillCount} skill{skillCount === 1 ? '' : 's'}
             </span>
             {pkg.has_scripts && (
-              <span
-                className={`${BADGE_BASE} ${BADGE_TONE.warning}`}
-                title="This package bundles executable helper scripts the agent can run"
-              >
+              <Badge variant="warning" infoLabel={`Bundles scripts: ${pkg.label}`}
+                info="This package bundles executable helper scripts the agent can run">
                 Bundles scripts
-              </span>
+              </Badge>
             )}
             {agentCount > 0 && (
               <span className={`${BADGE_BASE} ${BADGE_TONE.success}`}>
@@ -198,8 +198,7 @@ function SkillPackageRow({ pkg, updateInfo }: { pkg: McpServer; updateInfo?: Mcp
         <div className="flex items-center gap-1.5 shrink-0">
           {updateInfo?.reason === 'ahead' && (
             // Installed past the catalog: never an offer, never moved back on
-            // its own; the way back is explicit (proxy MCP-FRAMEWORK.md
-            // "Automatic MCP Updates").
+            // its own; the way back is explicit.
             <Button variant="secondary" size="xs"
               onClick={async () => {
                 if (!(await dialogs.confirm({

@@ -9,7 +9,7 @@ import { useNotificationSound } from './useNotificationSound'
 import { usePushSubscription } from './usePushSubscription'
 import { useAgents } from '../api/agents'
 import { isAlarm } from '../lib/status/notificationSeverity'
-import { INBOX_KEY, useAcceptShare, useDeclineShare, useHideShare, useShareInbox, type ShareInboxItem } from '../api/shares'
+import { INBOX_KEY, useAcceptShare, useDeclineShare, useHideShare, useShareInbox, useUnhideShare, type ShareInboxItem } from '../api/shares'
 import type {
   NotificationCountFrame, NotificationFrame, NotificationSilentFrame, ShareInboxFrame,
 } from '../api/wireEvents'
@@ -20,7 +20,7 @@ import { agentLinkHere } from '../lib/chat/agentLink'
  * Shared notification surface for the chat page (AgentChat).
  * Owns the inbox/toast/badge state (`useNotifications`), the per-severity sounds
  * + danger alarm (`useNotificationSound`), Web Push registration, the
- * "Shared with you" section's data (`useShareInbox`, SHARING.md) and the
+ * "Shared with you" section's data (`useShareInbox`) and the
  * deep-link navigation rule. Returns the bell + toast as ready-to-render nodes
  * plus the `/ws/dashboard` callbacks (wired into `useChatStream`, and the
  * `share_inbox` frame through the socket's registry).
@@ -54,6 +54,7 @@ export function useChatNotifications() {
   const accept = useAcceptShare()
   const decline = useDeclineShare()
   const hide = useHideShare()
+  const unhide = useUnhideShare()
   const [inboxBusyId, setInboxBusyId] = useState('')
   const [inboxError, setInboxError] = useState('')
   useEffect(() => {
@@ -103,6 +104,8 @@ export function useChatNotifications() {
     runShare(item, () => decline.mutateAsync({ id: item.id })), [decline, runShare])
   const onHideShare = useCallback((item: ShareInboxItem) =>
     runShare(item, () => hide.mutateAsync({ id: item.id })), [hide, runShare])
+  const onRestoreShare = useCallback((item: ShareInboxItem) =>
+    runShare(item, () => unhide.mutateAsync({ id: item.id })), [unhide, runShare])
   const onOpenShare = useCallback((item: ShareInboxItem) => {
     closePanel()
     if (item.href.startsWith('/') && !item.href.startsWith('//')) navigate(item.href)
@@ -128,11 +131,13 @@ export function useChatNotifications() {
           onNavigate={handleNotifNavigate}
           onClose={notif.closePanel}
           inbox={inbox?.items}
+          inboxHidden={inbox?.hidden}
           inboxBusyId={inboxBusyId}
           inboxError={inboxError}
           onAcceptShare={onAcceptShare}
           onDeclineShare={onDeclineShare}
           onHideShare={onHideShare}
+          onRestoreShare={onRestoreShare}
           onOpenShare={onOpenShare}
         />
       )}

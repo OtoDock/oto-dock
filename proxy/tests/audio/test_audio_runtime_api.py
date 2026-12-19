@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from auth.providers import UserContext, get_current_user
 from services.media import audio_service
+from services.phone.phone_config_seed import DICTATION_MAX_SECONDS
 from storage import database as task_store
 
 # --- fakes ----------------------------------------------------------------
@@ -176,7 +177,31 @@ def test_stt_session_mint(client):
     r = client.post("/v1/audio/stt/session", json={"provider_id": 5})
     assert r.status_code == 200
     body = r.json()
-    assert "ws_token" in body and body["max_seconds"] == 300
+    # Nothing stored: the default, 15 minutes.
+    assert "ws_token" in body and body["max_seconds"] == DICTATION_MAX_SECONDS == 900
+
+
+def test_an_upgraded_install_mints_fifteen_minutes(client):
+    """The value 1.9.0 to 2.0 seeded, walked at the first start: the token
+    carries 15 minutes. A value no save allows reads as the default."""
+    from services.phone.phone_config_seed import seed_phone_config
+    _set("audio_chat_user_policy", "user_choice")
+    _set("audio_chat_stt_max_seconds", "300")
+    seed_phone_config()
+    assert client.post("/v1/audio/stt/session", json={"provider_id": 5}).json()["max_seconds"] == 900
+    _set("audio_chat_stt_max_seconds", "0")
+    assert client.post("/v1/audio/stt/session", json={"provider_id": 5}).json()["max_seconds"] == 900
+
+
+def test_the_mint_holds_any_value_to_the_bounds(client, monkeypatch):
+    """A value no save allows reaches the token held to 1 to 60 minutes: a
+    forced one over the stored one, and one stored before the route checked."""
+    import config
+    _set("audio_chat_user_policy", "user_choice")
+    _set("audio_chat_stt_max_seconds", "30")
+    assert client.post("/v1/audio/stt/session", json={"provider_id": 5}).json()["max_seconds"] == 60
+    monkeypatch.setattr(config, "_FORCED_SETTINGS", {"audio_chat_stt_max_seconds": "999999"})
+    assert client.post("/v1/audio/stt/session", json={"provider_id": 5}).json()["max_seconds"] == 3600
 
 
 def test_stt_session_blocked_when_disabled(client):

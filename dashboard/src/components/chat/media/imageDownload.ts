@@ -4,6 +4,7 @@
 // <a download> is ignored).
 
 import { emitAppToast } from '../../../lib/appToasts'
+import { savedBytes } from '../../../lib/media/svg'
 import { saveNativeFile } from '../../../lib/nativeBridge'
 import { safeHref } from '../../../lib/safeUrl'
 import { NOTIFICATION_SEVERITY } from '../../../lib/status/notificationSeverity'
@@ -43,7 +44,7 @@ export async function triggerDownload(img: LightboxImage, index: number) {
     const byteArr = new Uint8Array(byteChars.length)
     for (let i = 0; i < byteChars.length; i++) byteArr[i] = byteChars.charCodeAt(i)
     const blob = new Blob([byteArr], { type: img.mimeType || 'image/jpeg' })
-    const blobUrl = URL.createObjectURL(blob)
+    const blobUrl = URL.createObjectURL(savedBytes(blob))
     const link = document.createElement('a')
     link.href = blobUrl
     link.download = filename
@@ -60,7 +61,7 @@ export async function triggerDownload(img: LightboxImage, index: number) {
   try {
     const resp = await fetch(fetchUrl)
     const blob = await resp.blob()
-    const blobUrl = URL.createObjectURL(blob)
+    const blobUrl = URL.createObjectURL(savedBytes(blob))
     const link = document.createElement('a')
     link.href = blobUrl
     link.download = filename

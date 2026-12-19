@@ -29,9 +29,11 @@ from core.events.common_events import (
     CommonEvent,
 )
 from core.events.pump_bg_monitors import (
+    STALL_REVIEW_S,
     format_job_list,
     hold_bg_monitors,
     ride_out_grace,
+    still_running_note,
 )
 from core.execution_layer import ExecutionLayer
 from core.session.session_state import get_subagent_registry, has_pending_prompt
@@ -95,7 +97,7 @@ async def task_produce(
     bg_poll: float = 2.0,
     bg_cmd_ceiling: float = 600.0,
     bg_sub_ceiling: float = 1800.0,
-    bg_stall_nudge: float = 120.0,
+    bg_stall_nudge: float = STALL_REVIEW_S,
     bg_max_rounds: int = 10,
     inject_time: bool = False,
 ) -> None:
@@ -423,14 +425,9 @@ async def task_produce(
                 )
                 # The stall-nudge path legitimately fires while siblings still
                 # run — say so, or the model treats a mid-write output file as
-                # final (THE dogfooding bug this round fixes). Abandoned work
-                # is still running too, so use the raw pending counts.
-                still_running = reg.pending_count + bgreg.pending_count
-                if still_running:
-                    nudge += (
-                        f" Note: {still_running} background job(s) are still "
-                        f"running — do not treat their output as final."
-                    )
+                # final. Abandoned work is still running too, so use the raw
+                # pending counts.
+                nudge += still_running_note(reg.pending_count + bgreg.pending_count)
                 logger.info("Task %s: sending bg completion nudge (%s)", run_id[:8], what)
                 # The review turn we are about to send surfaces them.
                 bgreg.clear_unsurfaced()

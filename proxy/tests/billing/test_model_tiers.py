@@ -24,9 +24,9 @@ class TestRegistry:
     def test_the_ranking_the_registry_comments_describe(self):
         tier = {m: e["tier"] for m, e in app_config.MODEL_REGISTRY.items()}
         assert tier["claude-fable-5-2"] < tier["claude-opus-5-5"] < tier["claude-sonnet-5-5"] < tier["claude-haiku-5-5"]
-        assert tier["gpt-6.2-astra"] < tier["gpt-6.2-sol"] < tier["gpt-6.1-terra"] < tier["gpt-6-luna"]
+        assert tier["gpt-6.3-astra"] < tier["gpt-6.2-sol"] < tier["gpt-6.1-terra"] < tier["gpt-6-luna"]
         assert tier["qwen/qwen3.8-27b"] == tier["openai/gpt-oss-120b"] == 4
-        assert tier["claude-fable-5-2"] == tier["gpt-6.2-astra"] == 1
+        assert tier["claude-fable-5-2"] == tier["gpt-6.3-astra"] == 1
 
     def test_get_model_tier_reads_the_registry_first(self):
         assert app_config.get_model_tier("claude-fable-5-2") == (

@@ -20,8 +20,7 @@ and the same level to each other, so a junior can hand work or files up to its m
 The **reach** is independent of the mode and applies to whatever it wires: *One level up or
 down* (only the level directly above or below) or *Whole department* (every level, however
 far apart), so with all directions and the whole department a bottom-level agent reaches the
-head and back. Departments that existed before 1.7 keep the wiring they had (one with
-auto-delegation off became *Off*). Cycles are refused at spawn time (an agent already in
+head and back. Cycles are refused at spawn time (an agent already in
 the delegation chain 403s) and chains cap at 4 hops by default. Auto-wired edges show locked ("via
 <Department>") in the agent's Delegation Targets and retract cleanly when an agent leaves;
 hand-checked targets are never touched. Every agent's prompt states its department, level,
@@ -70,16 +69,17 @@ department is deleted (apps.md).
 seating by level, activity-heat borders, a pulse on agents responding right now (both
 follow the sessions the viewer may see, their own Active now list), delegation lines
 between agents. Opened from a chat's agent pill, the map starts on that agent's
-department. From elsewhere it starts on the department of the person's favorite agent
-(★). Zoom navigates (out = whole company, in = enter a department). Grid view groups by
-department with level badges, and the choice roams across devices.
+department, from elsewhere on the department of the person's favorite agent (★). Zoom
+navigates (out = whole company, in = enter a department). Grid view groups by
+department.
 
 ## Delegation
 
 An agent hands work to another agent on its **Delegation Targets** roster (Agent Settings
 → Configuration). A session's delegation targets are that roster: the edges its department
-wires (locked, "via <Department>") plus the targets a manager ticks by hand *(manager)*;
-the agent's prompt lists them. A worker that runs as the target agent (agent scope) needs
+wires (locked, "via <Department>") plus the targets a manager ticks by hand *(manager;
+ticking a new target needs the editor role or above on it)*; the agent's prompt lists
+them. A worker that runs as the target agent (agent scope) needs
 the person behind the chat to be an **editor+** there; a personal worker runs as that
 person and needs only access. A chat lane runs on that person's own AI account either
 way, on every agent, Shared only ones included, as their own chat there would. A task
@@ -94,10 +94,8 @@ change its knowledge is steered and continued by that agent's managers only), or
 background task — and results report back to the delegating
 chat. A worker's report shows in the delegating chat as a collapsed card on the right,
 where the person's own messages sit. It has a short preview, the task's name, its files
-as chips and an "Open lane" link to the worker's chat. A click on the card opens it
-whole. The task a lane receives, a follow-up into it, a task run's own prompt and a
-scheduled wake show the same way, and the platform's framing text around them is
-hidden. A worker that stopped before writing its report
+as chips and an "Open the worker's chat" link, shown to people who may open the worker's
+agent. A click on the card opens it whole. A worker that stopped before writing its report
 gets a card that reads "ended without a report". Multi-lane jobs turn the delegating chat
 into an **orchestrator** with a dock of live lane cards and a board file. Agents can also
 pass real files: deliverables copy into the target's `workspace/inbox/<sender>/` (passive
@@ -121,8 +119,13 @@ Several agents in one conversation: a moderator convenes with a topic + particip
 directs questions (parallel answers supported), and closes with a summary. Invitees follow
 the **convening user's access** (each agent joins with that user's role); meetings
 convened by no-user scheduled runs are limited to the agent's delegation roster.
+In a chat several people use, a running meeting belongs to the person who convened it:
+only their messages reach it, everyone else reads "<name> is running a meeting in this
+chat. Please wait until the meeting has ended.", and a manager of the agent can stop it.
 Transcripts stream live with per-agent attribution; history sits on each agent's
-**Meetings** section and a platform-wide admin Meetings page. Meetings are personal (convened
+**Meetings** section (an agent-scoped meeting shows to people who are editors or managers
+of every agent in it) and
+a platform-wide admin Meetings page. Meetings are personal (convened
 from your chat) or agent-scoped (convened on the agent's behalf). An admin caps how many
 participants one person's meetings hold at once under **Admin → MCP Servers → Meeting
 Rooms** (four by default). 0 turns meetings off.
@@ -131,8 +134,8 @@ Rooms** (four by default). 0 turns meetings off.
 
 Promote an agent's `knowledge/` folder — or any subfolder — to a **named library**
 ("Brand Guidelines") and attach it to other agents installation-wide: **Agent Settings →
-Configuration → Shared Knowledge** *(platform admin/creator; managers see it
-read-only)*. Attached agents read it at `knowledge/shared/<source>/…` (remote machines
+Configuration → Shared Knowledge** *(an admin, or a creator who manages the agent; other
+managers see it read-only)*. Attached agents read it at `knowledge/shared/<source>/…` (remote machines
 included). Per attachment: **read-only** (edited on the source; stray edits are captured
 to the Recover bin and healed) or **writable** (edits AND deletes flow back to the source
 and on to every other copy — a file a writable agent deletes in its session or on a remote
@@ -140,8 +143,7 @@ machine is gone everywhere within a turn, with the source copy kept in the sourc
 Recover bin; a file deleted at the source disappears from every copy). Agents
 with self-config tools can wire libraries from chat — every change confirmed in-chat.
 
-**The Notebook** (since 1.9.1): a dated, append-only record between
-agents. Library bulletins no longer load, and their files stay. Each
+**The Notebook**: a dated, append-only record between agents. Each
 agent posts short entries about its own work with `notebook_post`: an
 editor or a manager in a person's chat, or a run of the agent itself. A
 viewer's or a contributor's chat only reads, and an agent that keeps each
@@ -151,8 +153,10 @@ away, in either direction. So a department's mode decides who reads
 whom: `down` the head and each member, `down_across` and `both` the
 siblings too, `off` none. A manual edge counts the same. People read the
 entries on the agent's Overview and in the department's card, and a
-manager of the posting agent deletes one. The share of each prompt is set
-in Setup → System Settings *(admin)*.
+manager of the posting agent deletes one. An agent can remove an entry it
+posted, with `notebook_remove`: a chat what the same person's chats
+posted, a run what a run posted, a manager's chat any. Nothing is edited.
+The share of each prompt is set in Setup → System Settings *(admin)*.
 
 **Who writes knowledge**: managers (dashboard + machines); manager sessions in chat;
 and agent-scope scheduled/delegated runs **created by a manager or admin** (editor-made

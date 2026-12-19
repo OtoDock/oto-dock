@@ -17,9 +17,17 @@
 #   - proxy/core/layers/codex/app_server_client.py → satellite/_vendored/app_server_client.py
 #   - proxy/core/layers/codex/session_text.py      → satellite/_vendored/session_text.py
 #   - proxy/core/layers/codex/codex_approvals.py   → satellite/_vendored/codex_approvals.py
+#   - proxy/core/layers/codex/codex_start_settings.py → satellite/_vendored/codex_start_settings.py
+#   - proxy/core/layers/cli/cli_start_settings.py  → satellite/_vendored/cli_start_settings.py
+#     (each engine's start settings: the platform and a paired computer
+#     build them with the same functions, each passing its own paths)
 #   - proxy/core/stdio_path_interceptor.py         → satellite/_vendored/stdio_path_interceptor.py
 #   - proxy/core/terminal_queries.py               → satellite/_vendored/terminal_queries.py
 #   - proxy/core/layout.py                         → satellite/_vendored/layout.py
+#   - proxy/core/file_hash.py                      → satellite/_vendored/file_hash.py
+#     (one hash of a file and its cache, on both sides of a sync)
+#   - proxy/core/sync_rules.py                     → satellite/_vendored/sync_rules.py
+#     (what a sync lists, on both sides; it imports layout beside it)
 #   - proxy/core/loop_watchdog.py                  → satellite/_vendored/loop_watchdog.py
 #   - proxy/core/sandbox/sandbox_render.py         → satellite/_vendored/sandbox_render.py
 #   - proxy/core/sandbox/host_resources.py         → satellite/_vendored/host_resources.py
@@ -57,10 +65,14 @@ ENTRIES=(
     "proxy/services/mcp/mcp_pin.py|satellite/_vendored/mcp_pin.py|SHARED_MCP_PIN_HASH"
     "proxy/core/layers/codex/app_server_client.py|satellite/_vendored/app_server_client.py|SHARED_APP_SERVER_CLIENT_HASH"
     "proxy/core/layers/codex/codex_approvals.py|satellite/_vendored/codex_approvals.py|SHARED_CODEX_APPROVALS_HASH"
+    "proxy/core/layers/codex/codex_start_settings.py|satellite/_vendored/codex_start_settings.py|SHARED_CODEX_START_SETTINGS_HASH"
+    "proxy/core/layers/cli/cli_start_settings.py|satellite/_vendored/cli_start_settings.py|SHARED_CLI_START_SETTINGS_HASH"
     "proxy/core/layers/codex/session_text.py|satellite/_vendored/session_text.py|SHARED_SESSION_TEXT_HASH"
     "proxy/core/stdio_path_interceptor.py|satellite/_vendored/stdio_path_interceptor.py|SHARED_STDIO_INTERCEPTOR_HASH"
     "proxy/core/terminal_queries.py|satellite/_vendored/terminal_queries.py|SHARED_TERMINAL_QUERIES_HASH"
     "proxy/core/layout.py|satellite/_vendored/layout.py|SHARED_LAYOUT_HASH"
+    "proxy/core/file_hash.py|satellite/_vendored/file_hash.py|SHARED_FILE_HASH_HASH"
+    "proxy/core/sync_rules.py|satellite/_vendored/sync_rules.py|SHARED_SYNC_RULES_HASH"
     "proxy/core/loop_watchdog.py|satellite/_vendored/loop_watchdog.py|SHARED_LOOP_WATCHDOG_HASH"
     "proxy/core/sandbox/sandbox_render.py|satellite/_vendored/sandbox_render.py|SHARED_SANDBOX_RENDER_HASH"
     "proxy/core/sandbox/host_resources.py|satellite/_vendored/host_resources.py|SHARED_HOST_RESOURCES_HASH"

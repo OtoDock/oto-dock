@@ -1,5 +1,4 @@
-"""The signed manifest and the per-action role floor (APPS.md "The
-signed manifest", "min_role").
+"""The signed manifest and the per-action role floor.
 
 Load-bearing: an approval recorded before the other manifest blocks
 existed keeps matching (the legacy actions hash is the degenerate case of

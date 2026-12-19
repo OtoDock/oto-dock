@@ -148,10 +148,10 @@ async def test_goal_cleared_nulls_column_across_pumps(temp_db):
 
 def test_goal_straggler_applies_out_of_band(temp_db, monkeypatch):
     """Codex accounts goal progress AT TURN STOP — the completion update can
-    land after turn/completed with no consumer/pump (live-observed: a goal
-    "marked complete" stayed active in the DB). The notification routers hand
-    such stragglers to apply_goal_events_oob: chats.thread_goal updates and
-    the owner's connections get a goal_update broadcast."""
+    land after turn/completed with no consumer/pump (a goal "marked
+    complete" stayed active in the DB). The notification routers hand such
+    stragglers to apply_goal_events_oob: chats.thread_goal updates and the
+    owner's connections get a goal_update broadcast."""
     import json as _json
 
     from core.layers.codex import CodexEvent, CodexEventTranslator
@@ -163,7 +163,7 @@ def test_goal_straggler_applies_out_of_band(temp_db, monkeypatch):
 
     sent = []
     monkeypatch.setattr(notification_manager, "broadcast_goal_update",
-                        lambda u, c, g: sent.append((u, c, g)))
+                        lambda u, c, g, *, agent: sent.append((u, c, g, agent)))
 
     t = CodexEventTranslator()
     events = t.translate(CodexEvent(type="thread/goal/updated", data={
@@ -175,13 +175,13 @@ def test_goal_straggler_applies_out_of_band(temp_db, monkeypatch):
 
     stored = _json.loads(task_store.get_chat("gc5")["thread_goal"])
     assert stored["status"] == "complete"
-    assert sent == [("user-admin", "gc5", stored)]
+    assert sent == [("user-admin", "gc5", stored, "a1")]
 
     # A cleared straggler NULLs the column and broadcasts a null goal.
     events = t.translate(CodexEvent(type="thread/goal/cleared", data={"threadId": "th"}))
     apply_goal_events_oob("sess-gc5", events)
     assert task_store.get_chat("gc5")["thread_goal"] is None
-    assert sent[-1] == ("user-admin", "gc5", None)
+    assert sent[-1] == ("user-admin", "gc5", None, "a1")
 
     # Non-goal events and unknown sessions are no-ops.
     apply_goal_events_oob("sess-unknown", events)

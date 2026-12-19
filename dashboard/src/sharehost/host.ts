@@ -1,12 +1,17 @@
-// The external link's host (SHARING.md "External links"): the pure half.
+// The external link's host: the pure half.
 // `main.ts` wires it to the page served at /s/<token>; this file holds what
 // can be tested without a DOM — the routes, the message allowlist, the
 // batch protocol and the open rule. The host is deliberately smaller than
 // the dashboard's AppFrame: no warm, no feeds, no navigation, no live
-// frames; a link opens only the hosts its manifest declares (APPS.md
-// "External links"). A link is a viewer of one page.
+// frames; a link opens only the hosts its manifest declares.
+// A link is a viewer of one page.
 
+import { mediaDownloadAddress } from '../lib/media/mediaDownload'
 import { pacedWaitMs, sendPaced } from '../lib/sendPaced'
+import { ackSentence } from '../lib/appRefusals'
+
+/** A link page's answer for what only the dashboard does. */
+const LINK_ONLY = 'not available on shared links'
 
 export interface ShareConfig {
   token: string
@@ -17,11 +22,11 @@ export interface ShareConfig {
   needs_password: boolean
   actions: boolean
   turnstile_site_key: string
-  /** A folder app (APPS.md): its document is addressed by the release hash
+  /** A folder app: its document is addressed by the release hash
       and its page gets a viewer claim for the app's own API. */
   folder: boolean
   release_sha: string
-  /** APPS.md "External links": the public hosts the host page may open in
+  /** External links: the public hosts the host page may open in
       a new tab (empty until the manifest is approved), and how long the
       app's session cookie lives. Absent from an older proxy's config. */
   external_links: string[]
@@ -88,6 +93,11 @@ export interface ActionCall {
  *  browser (`localStorage.theme`), else the device's. Only the two words
  *  pass: anything else (the dashboard's `system`, a stray value) is the
  *  device's scheme, so no stored string reaches the class list or a URL. */
+// The bot check's overlay over the frame: the kit's own scrim, in the
+// person's theme, as the kit's dialog backdrop reads it.
+export const CHALLENGE_OVERLAY_STYLE =
+  'position:fixed;inset:0;z-index:10;display:flex;align-items:center;justify-content:center;background:var(--p-scrim)'
+
 export const pickTheme = (stored: string | null, prefersDark: boolean): 'light' | 'dark' =>
   stored === 'light' || stored === 'dark' ? stored : prefersDark ? 'dark' : 'light'
 
@@ -106,6 +116,19 @@ export const snapshotUiUrl = (cfg: ShareConfig, token: string, theme: 'light' | 
   `/s/${encodeURIComponent(cfg.token)}/ui/${encodeURIComponent(token)}?theme=${theme}`
 export const snapshotMediaUrl = (cfg: ShareConfig, token: string): string =>
   `/s/${encodeURIComponent(cfg.token)}/media/${encodeURIComponent(token)}`
+
+/** A picture of a snapshot opened at full size in a new tab, on the same
+ * address the page draws it from (the link's own media route, or an http(s)
+ * picture of another site, never another page of this install), with no
+ * opener and no referrer; nothing for any other address. */
+export function fullSizeLink(src: string, ownOrigin: string): Record<string, string> | null {
+  if (!src) return null
+  if (!src.startsWith('/s/')) {
+    const url = webUrl(src)
+    if (!url || new URL(url).origin === ownOrigin) return null
+  }
+  return { href: src, target: '_blank', rel: 'noopener noreferrer', title: 'Open the picture at full size' }
+}
 
 /** The link's token is the page's own address (`/s/<token>`), never part of
  * the served HTML. */
@@ -152,13 +175,17 @@ export type Reply =
   /** A folder app's page is ready for (or lost) its viewer claim. */
   | { kind: 'token' }
   /** The page asks the host to keep (a token) or drop ('') the app's own
-      session in the link's cookie (APPS.md "External links"). */
+      session in the link's cookie. */
   | { kind: 'session'; token: string }
   /** The page asks for a bot check; the host answers `challenge_result`. */
   | { kind: 'challenge'; call_id: string }
   /** The page asks to open a URL in a new tab (`otodock.openExternal` or a
       bridged <a href>); the host decides by `openAllowed`. */
   | { kind: 'open'; url: string; call_id: string }
+  /** The page asks the host to save a document of the app's own media
+      (`otodockWidgets.media.download`); the host decides by
+      `mediaDownloadAddress`. */
+  | { kind: 'download'; url: string; call_id: string }
   | { kind: 'ignore' }
 
 /** The URL the host may open for the page, or the reason it may not: an
@@ -180,6 +207,28 @@ export function openAllowed(cfg: ShareConfig, raw: string, ownOrigin = ''): { ur
     return { error: cfg.external_links.length ? 'host not declared by the app' : 'this app opens no sites from a link' }
   }
   return { url: u.href }
+}
+
+/** The opens and the saves a link's page may ask, together: three in ten
+ * seconds. */
+export const OPEN_BURST = 3
+export const OPEN_WINDOW_MS = 10_000
+
+/** The address the host saves for a visitor's click on a document of the
+ * app's own media, or the reason it saves nothing: a browser that cannot
+ * say whether a person clicked, no click, an address that is not this
+ * link's own media route, or a fourth open or save within ten seconds.
+ * `times` is the host's own list of opens and saves, pruned and grown
+ * here. */
+export function downloadAllowed(raw: unknown, activation: { isActive: boolean } | undefined, times: number[],
+  now: number, place: { origin: string; base: string }): { url: string } | { error: string } {
+  if (!activation || !activation.isActive) return { error: 'no user gesture' }
+  const address = mediaDownloadAddress(raw, { kind: 'link', ...place })
+  if (!address) return { error: 'not a document of this app' }
+  while (times.length && now - times[0] > OPEN_WINDOW_MS) times.shift()
+  if (times.length >= OPEN_BURST) return { error: 'rate limited' }
+  times.push(now)
+  return { url: address }
 }
 
 /** A snapshot's own URL (a link card, an image or media by address) as an
@@ -228,16 +277,26 @@ export function classify(d: HostMessage | null | undefined): Reply {
     case 'app_action':
       return { kind: 'actions', calls: [{ call_id: '', id: String(d.id || ''), args: d.args === undefined ? null : d.args }] }
     case 'feed_subscribe':
-      return { kind: 'ack', type: 'feed_update', payload: { feed: String(d.feed || ''), error: 'not available on shared links' } }
+      return { kind: 'ack', type: 'feed_update', payload: { feed: String(d.feed || ''), error: LINK_ONLY } }
     case 'open_target':
-      return { kind: 'ack', type: 'open_ack', payload: { status: 'unavailable', reason: 'not available on shared links' } }
+      return { kind: 'ack', type: 'open_ack', payload: { status: 'unavailable', reason: LINK_ONLY } }
     case 'open_url':
       return { kind: 'open', url: String(d.url || ''), call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '' }
     case 'action':
-      return { kind: 'ack', type: 'action_ack', payload: { status: 'unavailable', reason: 'not available on shared links' } }
+      return { kind: 'ack', type: 'action_ack', payload: {
+        status: 'unavailable', reason: LINK_ONLY, ...ackSentence('unavailable', LINK_ONLY) } }
     case 'platform_call':
       return { kind: 'ack', type: 'platform_result', payload: {
-        call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '', ok: false, reason: 'not available on shared links' } }
+        call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '', ok: false, reason: LINK_ONLY } }
+    case 'share_link':
+      return { kind: 'ack', type: 'share_link_result', payload: {
+        call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '', ok: false, reason: LINK_ONLY } }
+    case 'media_download':
+      return { kind: 'download', url: String(d.url || ''), call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '' }
+    case 'media_share':
+    case 'media_remove':
+      return { kind: 'ack', type: 'media_result', payload: {
+        call_id: typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : '', ok: false, reason: LINK_ONLY } }
     case 'ready':
     case 'viewer_token_expired':
       return { kind: 'token' }
@@ -291,7 +350,7 @@ export async function sendLinkBatch(calls: ActionCall[], send: (calls: ActionCal
         got = Object.fromEntries(pending.map((k) => [k.call_id, { status: 'denied', reason: detail, code: 429, retry_after_ms: wait }]))
       } else {
         const lines = res.ok ? (await res.text()).split('\n')
-          : pending.map((k) => JSON.stringify({ call_id: k.call_id, status: 'denied', reason: res.status === 401 ? 'password required' : 'not available on shared links' }))
+          : pending.map((k) => JSON.stringify({ call_id: k.call_id, status: 'denied', reason: res.status === 401 ? 'password required' : LINK_ONLY }))
         got = settleBatch(pending, lines)
       }
     } catch {
@@ -312,10 +371,11 @@ export async function sendLinkBatch(calls: ActionCall[], send: (calls: ActionCal
 // A call's statuses that mean it ran (these are answers to a call, not frame names).
 const RAN = new Set(['ok', 'sent', 'done'])
 
-export function resultMessage(call: ActionCall, r: { status: string; reason?: string; result?: string }): Record<string, unknown> {
+export function resultMessage(call: ActionCall, r: { status: string; reason?: string; result?: string; structured?: Record<string, unknown> }): Record<string, unknown> {
   const ok = RAN.has(r.status)
   return {
     source: 'otodock-host', type: 'action_result', id: call.id, call_id: call.call_id,
     ok, result: ok ? (r.result || '') : (r.reason || r.status),
+    ...(ok && r.structured ? { structured: r.structured } : {}),
   }
 }

@@ -24,6 +24,7 @@ this container can make it change the tag or remove the machine.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -54,6 +55,13 @@ UPDATE_EXIT, REMOVED_EXIT = 76, 77
 #: What its host service tells it: the image it runs, the host's shape (the
 #: number its options and mounts carry; the platform says when it is behind).
 IMAGE_ENV, HOST_SHAPE_ENV = "OTODOCK_COMPUTE_IMAGE", "OTODOCK_COMPUTE_HOST_SHAPE"
+
+#: What a machine on another server says when no sign-in reached it, and the
+#: code it stops with: its start says it (``proxy/compute_start.py``, in the
+#: same words), and so does its program when its pipe holds no secret.
+NO_SIGN_IN = ("No sign-in reached this compute machine. Press Pair again on its card in OtoDock "
+              "and run the new command on this server.")
+NO_SIGN_IN_EXIT = 1
 
 #: The file a machine on another host leaves in its state folder when the
 #: platform refused its sign-in (a new one was made, or it was removed): the
@@ -173,6 +181,30 @@ def ended(config, refused: ComputeSignInRefused) -> int:
     if refused.mark:
         note_refused_sign_in(config)
     return refused.exit_code
+
+
+#: The most the secret's pipe may hold.
+_SECRET_MAX = 4096
+
+
+def take_secret(fd: int) -> str:
+    """The machine's secret from the pipe its start hands it (``--secret-fd``,
+    ``proxy/compute_start.py``, on another server): this process takes itself
+    out of reach first (its exec made it dumpable again, and no other process
+    runs in the container yet), then reads the pipe to its end and closes it.
+    The secret is held nowhere else."""
+    not_dumpable()
+    data = b""
+    try:
+        while len(data) <= _SECRET_MAX:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    return data[:_SECRET_MAX].decode("utf-8", "replace").strip()
 
 
 def not_dumpable() -> bool:

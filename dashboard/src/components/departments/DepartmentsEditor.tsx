@@ -590,7 +590,7 @@ function LevelsEditor({ department }: { department: Department }) {
           disabled={!dirty || invalid || setLevels.isPending}
           className={PRIMARY_BTN}
         >
-          {setLevels.isPending ? 'Saving...' : 'Save levels'}
+          {setLevels.isPending ? 'Saving…' : 'Save levels'}
         </button>
         {dirty && !confirming && (
           <button type="button" onClick={() => { setDraft(makeDraft()); setConfirming(false) }} className={SECONDARY_BTN_XS}>
@@ -714,8 +714,8 @@ function DepartmentCard({
   const update = useUpdateDepartment()
   const del = useDeleteDepartment()
   const { stateOf, run } = useSaveState()
-  // Collapsed pill by default (round 17 — the AI Engines settings idiom):
-  // the header row is the summary, expanding reveals the full editor.
+  // Collapsed pill by default (the AI Engines settings idiom): the header
+  // row is the summary, expanding reveals the full editor.
   const [expanded, setExpanded] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   // Local mirrors so the pickers respond instantly; re-synced from the
@@ -882,8 +882,8 @@ export default function DepartmentsEditor({ onInstallFromCommunity }: { onInstal
   const { data: departments, isLoading } = useDepartments()
   // Transient banner after a department delete that dropped agents.
   const [deletedUnassigned, setDeletedUnassigned] = useState<string[]>([])
-  // The create form hides behind the button (round 17) — the always-open
-  // card dwarfed the actual department list.
+  // The create form hides behind the button — an always-open card
+  // dwarfed the actual department list.
   const [showCreate, setShowCreate] = useState(false)
 
   if (isLoading && !departments) {
@@ -895,7 +895,7 @@ export default function DepartmentsEditor({ onInstallFromCommunity }: { onInstal
   return (
     <div className="space-y-4">
       {/* Title + create action — stacked on phones (the explanatory
-          sentence crammed 5 lines beside the button there; round 18). */}
+          sentence crams 5 lines beside the button there). */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h2 className="text-lg font-bold text-primary">Departments</h2>
         {canCreate && !showCreate && (

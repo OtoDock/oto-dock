@@ -1,0 +1,340 @@
+{
+ "host chat note": [
+  {
+   "by": "",
+   "kind": "note",
+   "person": "user-admin",
+   "prompt": "[Meeting \"Plan the launch\" (mtg-direct) ended <time> UTC after 4 turns, with Head, Alpha, Beta, Gamma. Summary: Wrapping up.We launch Monday. The person sees the whole meeting in this chat; you have only this note.]",
+   "role": "admin"
+  }
+ ],
+ "meeting row": {
+  "active": [
+   "head",
+   "alpha",
+   "beta",
+   "gamma"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "timeline": [
+  [
+   "system",
+   "meeting_started",
+   {
+    "max_turns": 30,
+    "meeting_id": "mtg-direct",
+    "moderator": "head",
+    "participants": [],
+    "topic": "Plan the launch"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-direct"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Alpha, where is the launch plan?"
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "alpha"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "cost",
+   {
+    "_meeting_account": "",
+    "_meeting_cost": true,
+    "_meeting_payer": null,
+    "cost_usd": 0.25,
+    "session_id": "s-mtg-head"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-direct"
+   }
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "text",
+   "alpha",
+   "The plan is ready; Gamma owns the date."
+  ],
+  [
+   "tool_use",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "alpha",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "gamma",
+     "alpha",
+     "zeta"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "cost",
+   {
+    "_meeting_account": "",
+    "_meeting_cost": true,
+    "_meeting_payer": null,
+    "cost_usd": 0.5,
+    "session_id": "s-mtg-alpha"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "gamma",
+    "agent_color": "#7744aa",
+    "agent_display_name": "Gamma",
+    "meeting_id": "mtg-direct"
+   }
+  ],
+  [
+   "send",
+   "gamma"
+  ],
+  [
+   "text",
+   "gamma",
+   "Monday works."
+  ],
+  [
+   "tool_use",
+   "gamma",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "gamma",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "head"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "gamma",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_use",
+   "gamma",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "gamma",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "gamma",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "gamma",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-direct"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Wrapping up."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "text",
+   "head",
+   "We launch Monday."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "cost",
+   {
+    "_meeting_account": "",
+    "_meeting_cost": true,
+    "_meeting_payer": null,
+    "cost_usd": 0.5,
+    "session_id": "s-mtg-head"
+   }
+  ],
+  [
+   "system",
+   "meeting_concluded",
+   {
+    "cost_usd": 1.25,
+    "meeting_id": "mtg-direct",
+    "total_turns": 4
+   }
+  ],
+  [
+   "producer_done"
+  ]
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Alpha, where is the launch plan?",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.25
+  ],
+  [
+   2,
+   "alpha",
+   "assistant",
+   "The plan is ready; Gamma owns the date.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-alpha",
+   0.5
+  ],
+  [
+   3,
+   "gamma",
+   "assistant",
+   "Monday works.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    },
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-gamma",
+   0.0
+  ],
+  [
+   4,
+   "head",
+   "assistant",
+   "Wrapping up.We launch Monday.",
+   [
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-head",
+   0.5
+  ]
+ ]
+}

@@ -6,9 +6,6 @@
     "sid-life": "sid-life",
     "sid-nobody": null
    },
-   "live_local": [
-    "sid-life"
-   ],
    "live_session_ids": [
     "sid-life"
    ],
@@ -19,7 +16,7 @@
     "sid-life",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -50,9 +47,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -66,7 +60,7 @@
   ]
  },
  {
-  "replay": "earlier screen end",
+  "replay": "earlier screen\u001b[6n end",
   "state": {
    "sid-life": {
     "alive": true,
@@ -86,9 +80,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -117,9 +108,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -148,9 +136,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -182,10 +167,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready",
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -198,7 +179,7 @@
    ]
   ],
   "viewer_output": [
-   "\u001b[2Jwelcome"
+   "\u001b[2Jwelcome\u001b[6n"
   ]
  },
  {
@@ -224,10 +205,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_submit",
-     "_fire_submit"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -264,12 +241,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_submit",
-     "_fire_submit",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -283,10 +254,6 @@
    [
     "_run_post_output_tail",
     3.0
-   ],
-   [
-    "_run_resume_tail",
-    1.5
    ]
   ],
   "viewer_output": [
@@ -316,13 +283,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_cold_flush",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -330,11 +290,15 @@
   "step": "the Enter goes",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -359,9 +323,6 @@
    "get": {
     "sid-life": "sid-life"
    },
-   "live_local": [
-    "sid-life"
-   ],
    "live_session_ids": [
     "sid-life"
    ],
@@ -388,14 +349,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -405,10 +358,6 @@
    [
     "_fire_title_timer",
     30.0
-   ],
-   [
-    "_run_midturn_tail",
-    1.0
    ]
   ]
  },
@@ -433,14 +382,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -480,15 +421,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_midturn_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -517,9 +449,6 @@
    "get": {
     "sid-life": "sid-life"
    },
-   "live_local": [
-    "sid-life"
-   ],
    "live_session_ids": [
     "sid-life"
    ],
@@ -545,14 +474,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -590,14 +511,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -634,14 +547,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -678,13 +583,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -713,14 +611,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -759,16 +649,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail",
-     "_warm_enter"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -776,11 +656,11 @@
   "step": "a warm line submit: the text",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ],
    [
@@ -788,11 +668,11 @@
     0.12
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ]
   ]
@@ -820,15 +700,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -859,15 +730,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -875,11 +737,11 @@
   "step": "a multi-line submit is a bracketed paste",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ],
    [
@@ -887,11 +749,11 @@
     0.12
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     4.0
    ]
   ]
@@ -929,15 +791,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -967,15 +820,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1007,15 +851,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1052,15 +887,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1068,7 +894,7 @@
   "step": "a resize"
  },
  {
-  "replay": "earlier screen end",
+  "replay": "earlier screen\u001b[6n end",
   "state": {
    "sid-life": {
     "alive": true,
@@ -1088,15 +914,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1110,7 +927,7 @@
   "mirror_output": [
    "to both"
   ],
-  "replay": "earlier screen end",
+  "replay": "earlier screen\u001b[6n end",
   "second_output": [
    "to both"
   ],
@@ -1133,15 +950,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1177,15 +985,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1219,15 +1018,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_dropped_turn",
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_post_output_tail",
-     "_run_resume_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -1253,7 +1043,6 @@
    "get": {
     "sid-life": null
    },
-   "live_local": [],
    "live_session_ids": [],
    "streaming_chat_ids": []
   },
@@ -1279,9 +1068,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }

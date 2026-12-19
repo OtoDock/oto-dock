@@ -26,9 +26,9 @@ from core.engine_records import PROXY_MANAGED
 
 logger = logging.getLogger("otodock.remote-status")
 
-# The live-state vocabulary, named once (core-seams phase 8; the dashboard
-# mirror is ``lib/status/machine.ts``). The persisted column keeps its own
-# three words (``remote_store.STATUS_*``); every route overlays this state.
+# The live-state vocabulary, named once (the dashboard mirror is
+# ``lib/status/machine.ts``). The persisted column keeps its own three
+# words (``remote_store.STATUS_*``); every route overlays this state.
 ONLINE = "online"
 STALE = "stale"
 PAUSED = "paused"
@@ -164,6 +164,19 @@ def _link(conn) -> dict[str, Any]:
 def is_reachable(machine_id: str) -> bool:
     """Shortcut: True iff the machine can accept commands right now."""
     return get_live_machine_status(machine_id)["reachable"]
+
+
+def stands(machine_id: str, *, updating: bool = False) -> bool:
+    """Whether a door that picks a session's place takes this machine: it is
+    reachable, or (``updating``) it is in its update, its restart included,
+    which the build's ``machine_away.settled_placement`` waits for. A call
+    passes no ``updating``: nobody stays on a silent line for minutes."""
+    if is_reachable(machine_id):
+        return True
+    if not updating:
+        return False
+    from services.remote import machine_away
+    return machine_away.finishing_update(machine_id)
 
 
 def _is_compute(machine_id: str) -> bool:
@@ -311,12 +324,39 @@ def chat_place(chat: dict | None) -> ChatPlace:
     return ChatPlace(machine, record and not machine, bool(machine) and work)
 
 
+def engine_place(execution_path: str) -> str:
+    """The platform's place for a session of an engine that runs there
+    alone (Direct LLM: its loop runs in the proxy, and
+    ``remote_session_start`` refuses it), whatever a pin, a person's own
+    machine, a pick or the agent's default names; "" for an engine a
+    machine runs, and for an id no engine claims. The one reading of that
+    fact: the resolver asks it for the agent's engine, and the builders of
+    a chat, a task's run and a meeting's participant, a wake's start and the
+    dashboard's doors ask it for the session's own engine."""
+    from core.session.session_manager import get_layer_capabilities
+    caps = get_layer_capabilities(execution_path) if execution_path else None
+    if caps is not None and not caps.runtime.supports_remote_execution:
+        return placement.LOCAL
+    return ""
+
+
 def resolve_execution_target(
     agent_slug: str,
     user_sub: str | None = None,
     role: str = roles.MANAGER,
+    *,
+    own_override: bool = True,
+    updating_stands: bool = False,
 ) -> tuple[str, str | None]:
     """Resolve effective execution target: user override > agent default > local.
+
+    ``own_override=False``: the person's own override is not read (a chat the
+    agent works in as itself runs on the agent's default target), while the
+    person still counts for the machine's every-role switch.
+
+    ``updating_stands``: a session's build, whose ``settled_placement`` waits
+    for a machine in its update, takes such a machine as reachable
+    (``stands``). The other callers read today's reachability.
 
     Returns (target, fallback_reason) where:
     - target is a machine_id, ``placement.LOCAL``, or the offline sentinel
@@ -346,18 +386,13 @@ def resolve_execution_target(
     from storage import database as _db, remote_store
     from storage.agents import agent_store
 
-    # The Direct LLM engine runs in-process on the server, never on a
-    # satellite (``session_manager.get_execution_layer`` returns it before
-    # any target and remote_session_start refuses it), so a direct-llm
-    # agent's target is the platform's place whatever its pin or the user's
-    # override says. Deciding it HERE covers every builder (chat, task,
-    # meeting, phone), the dashboard's pin/mismatch logic and the scheduler
-    # in one place, so none of them shapes a paired machine's prompt or
-    # device tools for a session that runs on the server.
+    # A direct-llm agent's target is the platform's place whatever its pin
+    # or the user's override says (``engine_place``), so no caller shapes a
+    # paired machine's prompt or device tools for a session that runs on
+    # the server. A session on another engine than the agent's asks
+    # ``engine_place`` for its own.
     agent = agent_store.get_agent(agent_slug)
-    from core.session.session_manager import get_layer_capabilities
-    _ec = get_layer_capabilities((agent or {}).get("execution_path") or "")
-    if _ec is not None and not _ec.runtime.supports_remote_execution:
+    if engine_place((agent or {}).get("execution_path") or ""):
         if not placement.is_local((agent or {}).get("execution_target")):
             logger.info(
                 "resolve_execution_target: %s runs on the Direct LLM engine — "
@@ -372,14 +407,14 @@ def resolve_execution_target(
 
     # 1. Check user-level override. Works for all roles (viewer included) —
     #    user paired their own hardware.
-    if user_sub:
+    if user_sub and own_override:
         user_target = remote_store.get_user_remote_target(user_sub, agent_slug)
         if user_target and _is_compute(user_target["machine_id"]):
             # Never written by the store; a row edited by hand is no place.
             user_target = None
         if user_target:
             machine_id = user_target["machine_id"]
-            if is_reachable(machine_id):
+            if stands(machine_id, updating=updating_stands):
                 return (machine_id, None)
             # User's machine is offline. Fall through to agent-default if
             # allowed, else hard-fail with sentinel.
@@ -431,7 +466,7 @@ def resolve_execution_target(
         )
 
     # 4. An owner (manager/admin), or a person the switch admits — honor if reachable.
-    if is_reachable(agent_target):
+    if stands(agent_target, updating=updating_stands):
         if _user_override_fallback:
             return (agent_target, "user-override-offline")
         return (agent_target, "all-roles-on-admin-remote" if on_switch else None)

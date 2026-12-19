@@ -220,8 +220,8 @@ def set_default(provider_id: int, context: str) -> dict:
             raise ValueError(f"Provider {provider_id} not found")
         if not bool(row["enabled"]):
             raise ProviderDefaultDisabledError(
-                f"Provider {provider_id} is not enabled for {context}; "
-                "enable it before making it the default."
+                f"The provider {provider_id} is not turned on for {context}. "
+                "Turn it on before making it the default."
             )
         provider_type = row["provider_type"]
         conn.execute(

@@ -13,6 +13,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from api.auth._common import refuse_cloud_managed
 from auth.providers import (
     UserContext,
     get_current_user,
@@ -38,8 +39,10 @@ async def admin_retention_run_now(
 ):
     """Run the full retention sweep immediately (all passes; the aged-chats
     pass still honors the enabled toggle). dry_run reports what WOULD be
-    deleted without touching anything."""
+    deleted without touching anything. Refused on a hosted install, where
+    OtoDock cloud manages retention."""
     require_admin(user)
+    refuse_cloud_managed()
     return await retention.run_sweep(dry_run=req.dry_run)
 
 
@@ -82,10 +85,10 @@ async def admin_purge_offboarded(
     except FileNotFoundError:
         raise HTTPException(404, "No archive for this username") from None
     except retention.ArchiveBusy:
-        raise HTTPException(409, "This archive is still being written; try again in a few minutes") from None
+        raise HTTPException(409, "This archive is still being written. Try again in a few minutes.") from None
     except OSError:
         logger.warning("The archive of %s was not deleted", username, exc_info=True)
-        raise HTTPException(500, "The archive could not be deleted; the server log names why") from None
+        raise HTTPException(500, "The archive could not be deleted. The server log has the details.") from None
     logger.info("Admin %s purged the archive of %s (%d bytes)",
                 mask_email(u.email), username, result["bytes"])
     return result

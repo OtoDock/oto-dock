@@ -43,7 +43,9 @@ from core.session.background_frames import (
     running_work,
 )
 from core.session.session_state import get_permission_queue, get_subagent_registry
+from core.session.state import pump_bridge
 from tests._paths import PROXY_DIR
+from tests._session_state import set_state
 from ws import wire_events as wire
 
 
@@ -56,9 +58,8 @@ def chat_frames(monkeypatch):
     """The frames pushed to chats (no pump runs between turns: the push
     answers False and the broadcast is recorded)."""
     pushed: list[tuple[str, dict]] = []
-    monkeypatch.setattr(session_state, "_push_pump_event_fn", lambda cid, ev: False)
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, frame, **kw: pushed.append((cid, frame)))
+    monkeypatch.setattr(pump_bridge, "_push_pump_event_fn", lambda cid, ev: False)
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame, **kw: pushed.append((cid, frame)))
     return pushed
 
 
@@ -126,7 +127,7 @@ class _ModuleTime:
 def test_a_sub_agents_lines_and_frames_stamp_it_alive(sid, monkeypatch):
     reg = _agent(sid)
     clock = iter([100.0, 200.0, 300.0, 400.0])
-    monkeypatch.setattr(session_state, "time", _ModuleTime(lambda: next(clock)))
+    set_state(monkeypatch, "time", _ModuleTime(lambda: next(clock)))
     line = {"type": "assistant", "parent_tool_use_id": "tuA1", "message": {"content": []}}
     assert resolve_background_frame(sid, line) == FRAME_BACKGROUND
     assert reg.last_seen["a1"] == 100.0
@@ -231,7 +232,7 @@ def test_the_census_warns_only_for_the_main_agents_lines(caplog):
     log_between_turns_census("Remote session s1", {"background": 675})
     log_between_turns_census("Remote session s2", {"background": 3, "assistant": 2, "result": 1})
     log_between_turns_census("Remote session s3", {"wake_captured": 1})
-    # The operator's 675-line drain: background lines and four rate limits.
+    # A 675-line drain: background lines and four rate limits.
     log_between_turns_census("Remote session s4", {"background": 671, "neutral": 4})
     records = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert (logging.INFO, "Remote session s1: read 675 lines of background work between turns "
@@ -379,14 +380,13 @@ class _IdleLayer:
 def monitor_env(monkeypatch, sid):
     clock = _Clock()
     monkeypatch.setattr(pump_bg_monitors, "time", _ModuleTime(clock.monotonic))
-    monkeypatch.setattr(session_state, "time", _ModuleTime(clock.monotonic))
+    set_state(monkeypatch, "time", _ModuleTime(clock.monotonic))
     monkeypatch.setattr(pump_bg_monitors, "AGENT_POLL_S", 0.001)
     monkeypatch.setattr(pump_bg_monitors.task_store, "get_chat", lambda cid: {})
     monkeypatch.setattr(background_leash, "background_work_ceiling", lambda: 1800.0)
     pushed: list[tuple[str, dict]] = []
-    monkeypatch.setattr(session_state, "_push_pump_event_fn", lambda cid, ev: False)
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, frame, **kw: pushed.append((cid, frame)))
+    monkeypatch.setattr(pump_bridge, "_push_pump_event_fn", lambda cid, ev: False)
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame, **kw: pushed.append((cid, frame)))
     queue: asyncio.Queue = asyncio.Queue()
     session_state._dashboard_notify_queues[sid] = queue
     yield clock, queue, pushed

@@ -3,8 +3,9 @@
 Drives a persistent ``codex app-server`` JSON-RPC daemon (no bwrap), mirroring
 the proxy's ``CodexAppServerSession`` but satellite-flavoured: native execution,
 path translation on the prompt + env, and forwarding each app-server
-notification verbatim as a ``session_event`` ``{method, params}`` for the proxy's
-shared ``CodexEventTranslator``. Replaces the old per-turn ``codex exec`` model.
+notification verbatim (a recording's bytes excepted: ``audio_paths_only``) as
+a ``session_event`` ``{method, params}`` for the proxy's shared
+``CodexEventTranslator``. Replaces the old per-turn ``codex exec`` model.
 
 The transport (:class:`AppServerClient`) is vendored from the proxy via
 ``scripts/sync-satellite-code.sh`` so both sides share one NDJSON JSON-RPC client.
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import config
-from .._vendored import layout, session_text
+from .._vendored import codex_start_settings, layout, session_text
 from .._vendored.app_server_client import (
     AppServerClient,
     AppServerError,
@@ -43,21 +44,19 @@ from ..config import (
     write_command_wrappers,
     write_if_changed,
 )
-from ..host import env_hygiene, path_translator
+from ..host import auth_paths, env_hygiene, path_translator
 from ..transport import file_sync
 from . import sandbox_host, session_homes, start_slots
+from .codex_audio import audio_paths_only
 from .codex_files import (
     CODEX_HEADLESS_ROOT_KEYS,
     CODEX_MEMORIES_TABLE,
     CODEX_TOOLS_TABLE,
-    LOCAL_PROVIDER,
     _validate_config_toml,
     chmod_private,
-    drop_store_leftovers,
     features_table,
     local_provider_toml,
     runs_on_local_model,
-    write_or_drop_auth_json,
     write_or_drop_model_catalog,
 )
 
@@ -107,55 +106,29 @@ def session_text_of(config: dict) -> str:
 
 def _write_codex_hooks(codex_dir: Path, *, session_text_hook: bool = False, start_context: bool = False,
                        scripts_dir: Path | None = None) -> None:
-    """Write hooks.json for the Codex hook system.
-
-    MUST match the schema the proxy's ``core/layers/codex/config_dir.build_hooks`` emits
-    (per the Codex docs): an OBJECT
-    ``{"hooks": {"<Event>": [{"matcher": "", "hooks":
-    [{"type": "command", "command": <cmd>, "timeout": <s>}]}]}}``. The OLD shape
-    here was a LIST ``[{event, matcher, commands}]`` — Codex's strict parser
-    rejected it (``failed to parse hooks config … trailing characters``) and the
-    permission FLOOR silently failed to load. Who runs it: the interactive
-    Codex TUI (``--dangerously-bypass-hook-trust``) and, from 0.5.118, the
-    ``-p`` app-server for UNATTENDED sessions (``codex_hooks_floor`` in the
-    start payload → thread-level ``bypass_hook_trust``; see
-    ``CodexSession._thread_overrides``); from 0.5.143 attended dashboard
-    chats too (``codex_attended_floor``), whose gate judges every call (the
-    JSON-RPC approval bridge takes what crosses the sandbox). Uses ``codex_hook_command()`` — on Windows a
-    quote-free .cmd wrapper, because Codex's cmd.exe /C hook runner cannot
-    re-parse the quoted two-token form (exit-1 on every call otherwise).
-    ``codex_dir`` is the folder the engine reads (a session's home when it
-    has one); the scripts stay in ``scripts_dir``, the store."""
+    """Write hooks.json from the platform's builder (``codex_start_settings.hooks``,
+    vendored) with this computer's values: the hook wait, the ``SessionStart``
+    entries the payload's flags ask for, and ``codex_hook_command()`` (on
+    Windows a quote-free .cmd wrapper, because Codex's cmd.exe /C hook runner
+    cannot re-parse the quoted two-token form: exit 1 on every call
+    otherwise). Who runs it: the interactive Codex TUI
+    (``--dangerously-bypass-hook-trust``), the ``-p`` app-server of an
+    unattended session (``codex_hooks_floor``, thread-level
+    ``bypass_hook_trust``; see ``CodexSession._thread_overrides``) and of an
+    attended dashboard chat (``codex_attended_floor``), whose gate judges every
+    call (the JSON-RPC approval bridge takes what crosses the sandbox). The
+    SubagentStop and Stop scripts stay quiet where they self-gate (the
+    TUI's OTO_INTERACTIVE). ``codex_dir`` is the folder the engine reads (a
+    session's home when it has one); the scripts stay in ``scripts_dir``, the
+    store."""
     scripts = scripts_dir or codex_dir
-
-    def _hook(script: str, timeout: int) -> dict:
-        return {
-            "matcher": "",
-            "hooks": [{
-                "type": "command",
-                "command": codex_hook_command(scripts / script),
-                "timeout": timeout,
-            }],
-        }
-    # The same four events as the proxy's core/layers/codex/config_dir.build_hooks (satellite
-    # 0.5.121; proxy docs/architecture/HOOKS.md): SubagentStop feeds the
-    # proxy's SubagentRegistry over the tunnel, Stop carries the turn-end
-    # verdict that may hold the turn open (the legacy {"decision":"block"}
-    # shape, the one Codex accepts on Stop). Both stay quiet where the
-    # scripts self-gate (the interactive TUI's OTO_INTERACTIVE).
-    hooks = {
-        "hooks": {
-            "PreToolUse": [_hook("permission_gate.py", config.HOOK_WAIT_S)],
-            "PostToolUse": [_hook("tool_result_forwarder.py", 10)],
-            "SubagentStop": [_hook("subagent_tracker.py", 10)],
-            "Stop": [_hook("stop_tracker.py", config.HOOK_WAIT_S)],
-        },
-    }
-    # The proxy's config_dir.session_start_hook: the thread's text and a terminal's start data, neither trimmed.
-    starts = [{**_hook(s, t)["hooks"][0], "additionalContextLimit": 0} for s, t, on in (
-        ("session_text.py", 10, session_text_hook), ("start_context.py", 20, start_context)) if on]
-    if starts:
-        hooks["hooks"]["SessionStart"] = [{"matcher": "", "hooks": starts}]
+    hooks = codex_start_settings.hooks(
+        lambda script: codex_hook_command(scripts / script),
+        gate_timeout=config.HOOK_WAIT_S,
+        stop_timeout=config.HOOK_WAIT_S,
+        session_text=session_text_hook,
+        start_context=start_context,
+    )
     write_if_changed(codex_dir / "hooks.json", (json.dumps(hooks, indent=2) + "\n").encode("utf-8"))
 
 
@@ -281,6 +254,13 @@ def _summary_refused(params) -> bool:
     if _SUMMARY_REFUSAL in text:
         return True
     return _SUMMARY_PARAM in text and ("400" in text or err.get("codexErrorInfo") == "badRequest")
+
+
+# The agent's line for each recording kept as a ``localAudio`` item, by the
+# path the text's path line shows (``_sound_items``), so it does not open the
+# file with a tool as well. Written here, where the item is kept: a recording
+# that gives no item leaves the path line.
+_YOU_HEAR = "You hear {path} with this message."
 
 
 def _write_codex_hook_scripts(codex_dir: Path, scripts: dict[str, str]) -> None:
@@ -521,7 +501,7 @@ class CodexSession:
                 # none: Codex refuses a local thread there as not configured,
                 # and a computer whose own Codex config sets a provider keeps
                 # resuming the threads born on it.
-                resume["modelProvider"] = LOCAL_PROVIDER
+                resume["modelProvider"] = codex_start_settings.LOCAL_PROVIDER
             try:
                 res = await self._client.request("thread/resume", {**resume, **overrides})
                 self._note_thread_settings(res)
@@ -568,7 +548,7 @@ class CodexSession:
                                                    self.config.get("session_home"))
         in_home = self._engine_dir != self._codex_dir
         if in_home:
-            drop_store_leftovers(self.agent_dir, self.config["codex_dir_relative"])
+            session_homes.clear_store(self.agent_dir, self.config["codex_dir_relative"])
 
         # --- write the .codex/ config tree (unchanged from the exec model) ---
         _write_codex_hook_scripts(self._codex_dir, self.config.get("hook_scripts", {}))
@@ -630,7 +610,8 @@ class CodexSession:
         write_or_drop_model_catalog(self._engine_dir, local_provider)
         config_path.write_text(config_text)
         chmod_private(config_path)
-        write_or_drop_auth_json(self._engine_dir, self.config.get("auth_json"))
+        session_homes.write_or_drop_sign_in(self._engine_dir, "auth.json", self.config.get("auth_json"),
+                                           indent=2)
         _write_codex_hooks(self._engine_dir, session_text_hook=own_text,
                            start_context=bool(self.config.get("start_context_parts")),
                            scripts_dir=self._codex_dir)
@@ -649,6 +630,8 @@ class CodexSession:
         # overlay (which survives curation). Defense-in-depth — see env_hygiene.py.
         env = env_hygiene.curate_satellite_env(os.environ)
         env.update(self.config.get("env", {}))
+        # The variables every Codex spawn sets (``codex_start_settings.spawn_env``).
+        env.update(codex_start_settings.spawn_env())
         env["CODEX_HOME"] = str(self._engine_dir)
         if in_home:
             # The databases stay the store's, as the rollouts do (its link).
@@ -657,9 +640,10 @@ class CodexSession:
         # Interpreter for the Windows .cmd hook wrappers (codex_hook_command).
         env["OTO_HOOK_PY"] = sys.executable
         if self._hooks_on:
-            # The hook processes inherit the daemon env. Codex's PreToolUse
-            # hook rejects permissionDecision:"allow", so permission_gate.py
-            # emits JSON only to DENY; the PostToolUse forwarder stays quiet
+            # The hook processes inherit the daemon env. Under Codex
+            # permission_gate.py prints a deny, and for a shell line it lets
+            # through an allow that carries the line into bash (Codex takes
+            # an allow only with a rewrite); the PostToolUse forwarder stays quiet
             # (the JSON-RPC stream already carries every tool result — a
             # forward would render each card twice). Assigned, not defaulted:
             # a stray operator variable must not win. Twin of the local
@@ -843,7 +827,7 @@ class CodexSession:
         return data if isinstance(data, list) else []
 
     async def run_turn(
-        self, prompt: str, *, inject_time: bool = False, forward=None,
+        self, prompt: str, *, inject_time: bool = False, forward=None, sounds=(),
     ) -> None:
         """Drive ONE turn, serialized per session so turns can never overlap.
 
@@ -852,7 +836,9 @@ class CodexSession:
         including a background sub-agent's after the main turn ends — rides
         it, so the proxy (which holds the translator) supervises bg work
         centrally while this side stays a dumb pipe. None keeps the current
-        forwarder (tests drive turns without one).
+        forwarder (tests drive turns without one). ``sounds`` are the
+        platform's paths of the recordings the model hears with the text
+        (``_sound_items``), each kept one adding its "You hear" line.
 
         Why the lock matters: the satellite runs every WS command as its own
         task and the proxy releases its per-session lock the moment a turn is
@@ -869,9 +855,10 @@ class CodexSession:
         if forward is not None:
             self.set_event_forwarder(forward)
         async with self._turn_lock:
-            await self._run_turn_locked(prompt, inject_time=inject_time)
+            await self._run_turn_locked(prompt, inject_time=inject_time,
+                                        **({"sounds": sounds} if sounds else {}))
 
-    async def _run_turn_locked(self, prompt: str, *, inject_time: bool = False) -> None:
+    async def _run_turn_locked(self, prompt: str, *, inject_time: bool = False, sounds=()) -> None:
         """Drive ONE turn: ``turn/start``, then wait for the MAIN thread's terminal.
 
         Does NOT consume notif_queue — the persistent forwarder (_run_forwarder)
@@ -905,11 +892,18 @@ class CodexSession:
                 prompt, agent_dir=self.agent_dir, username=self._username,
             )
 
+        # Off the loop: each recording is checked on disk before it becomes an item.
+        kept = await asyncio.to_thread(self._sound_items, sounds) if sounds else []
+        if kept:
+            heard = "\n".join(_YOU_HEAR.format(path=shown) for shown, _item in kept)
+            prompt = f"{prompt}\n\n{heard}"
+        sound_items = [item for _shown, item in kept]
+
         self._item_paths.clear()
         sandbox_mode = self.config.get("sandbox_mode", "workspace-write")
         turn_params: dict = {
             "threadId": self.thread_id,
-            "input": [{"type": "text", "text": prompt, "text_elements": []}],
+            "input": [{"type": "text", "text": prompt, "text_elements": []}, *sound_items],
             # Per-turn permission knobs — authoritative for the session's
             # current mode so a propagated set_permission_mode takes effect.
             "approvalPolicy": self._approval_policy(),
@@ -954,6 +948,39 @@ class CodexSession:
             self._summary_retry = False
             self._current_turn_id = None
 
+    def _sound_items(self, sounds) -> list[tuple[str, dict]]:
+        """One ``localAudio`` item per recording the platform named, in its
+        order, each with the path its "You hear" line names. Each path is a
+        platform path. A paired computer reads it through the session's
+        translation: the line names the translated path, as the text's path
+        line does, and the item the file's real one. A compute session's
+        daemon runs in the sandbox and reads it as sent, in both. An item is
+        kept only for a regular file inside the session's workspace
+        (``users/<u>/workspace``, or the agent's ``workspace``), links
+        resolved: the platform names no other, and the person's folder above
+        it holds the engine's sign-in. A file under an engine's own folder
+        (``path_translator.STATE_DIRS``, which the agent's workspace holds)
+        gives none either. Any other path gives no item and no "You hear"
+        line, and the text's path line stays the model's only word of it."""
+        username = layout.user_of(self.config.get("cwd_relative", ""))
+        folder = layout.workspace_dir(self.agent_dir, username)
+        engine_dirs = [layout.state_dir(self.agent_dir, username, name) for name in path_translator.STATE_DIRS]
+        kept: list[tuple[str, dict]] = []
+        for sound in sounds:
+            if not isinstance(sound, str) or not sound:
+                continue
+            host = path_translator.translate_path(sound, agent_dir=self.agent_dir, username=username)
+            if host == sound:  # not a platform path
+                continue
+            real = path_translator.file_inside(host, folder)
+            if real is None or any(auth_paths.is_path_under_root(real, d) for d in engine_dirs):
+                logger.info("Codex [%s] a recording is not a file the session may hear; its path line stays",
+                            self.session_id[:8])
+                continue
+            line, path = (sound, sound) if self._compute else (host, str(real))
+            kept.append((line, {"type": "localAudio", "path": path}))
+        return kept
+
     async def _start_turn(self, turn_params: dict) -> None:
         """``turn/start``, and the turn's id once the daemon answers. Until
         then a Stop has no id to interrupt, so ``abort`` waits for it here.
@@ -971,7 +998,8 @@ class CodexSession:
 
     async def _run_forwarder(self) -> None:
         """Persistent SOLE consumer of the daemon's notif_queue. Forwards every
-        notification to the proxy verbatim as a session_event (the proxy's shared
+        notification to the proxy verbatim (a recording's bytes excepted:
+        ``_forward``) as a session_event (the proxy's shared
         CodexEventTranslator + router do all parsing/demux) and signals the active
         run_turn when the MAIN thread's turn reaches its terminal. A background
         sub-agent's events keep flowing here AFTER the main turn ends, so the
@@ -1041,12 +1069,13 @@ class CodexSession:
         return True
 
     async def _forward(self, event: dict) -> None:
-        """Ship one notification to the proxy via the session_manager-set cb."""
+        """Ship one notification to the proxy via the session_manager-set cb,
+        with no recording's bytes in it (``audio_paths_only``)."""
         cb = self._forward_event
         if cb is None:
             return
         try:
-            await cb(event)
+            await cb(audio_paths_only(event))
         except Exception:
             logger.exception("Codex forward failed for %s", self.session_id)
 
@@ -1188,10 +1217,12 @@ class CodexSession:
             if "permission_mode" in kwargs:
                 self.config["permission_mode"] = kwargs["permission_mode"]
 
-    def detect_file_changes(self) -> list[dict]:
+    def detect_file_changes(self) -> list[file_sync.Change]:
+        """What changed since the session's baseline, in a thread, each change
+        claimed only as it is sent (``file_sync.report_changes``)."""
         if self._compute and not self._own_copy:
             return []
-        return file_sync.detect_changes(self.agent_dir, self._file_snapshot)
+        return file_sync.scan_changes(self.agent_dir, self._file_snapshot)
 
     @property
     def is_alive(self) -> bool:

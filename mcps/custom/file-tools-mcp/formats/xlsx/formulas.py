@@ -356,19 +356,74 @@ def _lambda_params(text: str) -> str:
 
 
 def spills(text: str) -> str | None:
-    """The spilling function whose result reaches the cell, or None."""
+    """The spilling function whose result reaches the cell, or None. A
+    reducer around it collapses its result; in a LET only the last argument
+    reaches the cell, and a name the LET binds carries its value's spill to
+    where the result uses it."""
     tokens = locate_tokens(text)
     if tokens is None:
         return None
-    stack: list[str] = []
-    for tok in tokens:
+    return _spill_in(_arguments(tokens, 0)[0][0], {})
+
+
+def _arguments(tokens: list, i: int) -> tuple[list[list], int]:
+    """The arguments of the call whose tokens start at ``i`` (the formula's
+    own, one argument, at the top), each a list of tokens and nested calls
+    ``(name, arguments)``; and the index after the call's close. A comma in
+    an array constant or in brackets separates no argument."""
+    args: list[list] = [[]]
+    nested = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
         if tok.type == "FUNC" and tok.subtype == "OPEN":
-            name = bare_name(tok.value[:-1])
-            if name in SPILLING and not any(f in _REDUCERS for f in stack):
+            inner, i = _arguments(tokens, i)
+            args[-1].append((bare_name(tok.value[:-1]), inner))
+        elif tok.type == "FUNC" and tok.subtype == "CLOSE":
+            return args, i
+        elif tok.type in ("ARRAY", "PAREN"):
+            nested += 1 if tok.subtype == "OPEN" else -1
+            args[-1].append(tok)
+        elif tok.type == "SEP" and tok.subtype == "ARG" and not nested:
+            args.append([])
+        else:
+            args[-1].append(tok)
+    return args, i
+
+
+_LET = "LET"
+_PARAMETER_PREFIX = "_XLPM."
+
+
+def _bound(name: str) -> str:
+    """A LET name as the formula uses it, its storage prefix removed."""
+    name = name.upper()
+    return name[len(_PARAMETER_PREFIX):] if name.startswith(_PARAMETER_PREFIX) else name
+
+
+def _spill_in(items: list, bound: dict[str, str | None]) -> str | None:
+    for item in items:
+        if isinstance(item, tuple):
+            name, args = item
+            # A call of a name LET bound to a LAMBDA runs that LAMBDA.
+            if bound.get(_bound(name)):
+                return bound[_bound(name)]
+            if name in _REDUCERS:
+                continue
+            if name in SPILLING:
                 return name
-            stack.append(name)
-        elif tok.type == "FUNC" and tok.subtype == "CLOSE" and stack:
-            stack.pop()
+            if name == _LET and len(args) >= 3 and len(args) % 2:
+                inner = dict(bound)
+                for names, value in zip(args[:-1:2], args[1:-1:2], strict=True):
+                    if len(names) == 1 and not isinstance(names[0], tuple):
+                        inner[_bound(names[0].value)] = _spill_in(value, inner)
+                found = _spill_in(args[-1], inner)
+            else:
+                found = next((hit for arg in args if (hit := _spill_in(arg, bound))), None)
+            if found:
+                return found
+        elif item.type == "OPERAND" and item.subtype == "RANGE" and bound.get(_bound(item.value)):
+            return bound[_bound(item.value)]
     return None
 
 
@@ -413,6 +468,18 @@ def unsafe_functions(text: str) -> list[str]:
             if re.search(rf"{re.escape(_ETA_PREFIX)}{re.escape(name)}(?![\w.])", chunk):
                 found.add(name)
     return sorted(found)
+
+
+# A formula that is one DDE link and nothing else: `=app|topic!item`, the
+# app and the topic bare or in single quotes.
+_QUOTED_OR_BARE = r"(?:'(?:[^']|'')*'|[^'\"|!\s()+\-*/&=<>,;]+)"
+_DDE_LINK_RE = re.compile(rf"^=?\s*{_QUOTED_OR_BARE}\|{_QUOTED_OR_BARE}!{_QUOTED_OR_BARE}\s*$")
+
+
+def is_dde_link(text: str) -> bool:
+    """Whether the formula is one DDE link (another program's data) and
+    names no cell of this workbook."""
+    return bool(_DDE_LINK_RE.match(text))
 
 
 def names_another_file(text: str) -> bool:

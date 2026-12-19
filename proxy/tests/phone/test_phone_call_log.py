@@ -160,8 +160,8 @@ class TestIngest:
         assert r.status_code in (401, 403)
 
     def test_report_is_on_the_service_key_allowlist(self):
-        """Live-hit 2026-08-14: the daemon's teardown reports all 403'd —
-        the ``service_key_confinement`` middleware rejected the master key
+        """Off the list the daemon's teardown reports all 403'd — the
+        ``service_key_confinement`` middleware rejected the master key
         before ``verify_api_key`` ever ran, because the new endpoint wasn't
         on the S2S allowlist (tests mount the router without middleware, so
         nothing caught it). Pin the entry, method-scoped."""

@@ -1,0 +1,22 @@
+{
+ "answered": {
+  "rq-late": false,
+  "rq-quiet": false
+ },
+ "approved": false,
+ "has_pending_prompt": false,
+ "late_answer": false,
+ "session_of": {
+  "rq-late": null,
+  "rq-quiet": null
+ },
+ "took_no_answer": [
+  true,
+  false
+ ],
+ "unwatched_approved": false,
+ "waits": {
+  "rq-late": false,
+  "rq-quiet": false
+ }
+}

@@ -82,7 +82,10 @@ def surface(monkeypatch):
     pings: list[dict] = []
 
     async def _ping(user_sub, title, body, chat_id=None, **kw):
-        pings.append({"user_sub": user_sub, "title": title, "body": body, "chat_id": chat_id, **kw})
+        # A card's ``still_due`` is recorded by what it answers at the call.
+        pings.append({"user_sub": user_sub, "title": title, "body": body, "chat_id": chat_id,
+                      **{k: v() if callable(v) else v for k, v in kw.items()}})
+        return True
 
     monkeypatch.setattr(notification_manager, "fire_ephemeral", _ping)
     return SimpleNamespace(viewer=viewer, pings=pings)

@@ -4,10 +4,7 @@
 // opacity whatever the theme: a palette that is not the interface's, so
 // each string carries its own exemption.
 
-/** The image viewer's backdrop. */
-// eslint-disable-next-line otodock/no-raw-palette -- the media stage is dark in both themes
-export const STAGE = 'bg-black/85'
-/** A video's own frame, behind the picture. */
+/** The image viewer's backdrop, and a video's own frame, behind the picture. */
 // eslint-disable-next-line otodock/no-raw-palette -- the media stage is dark in both themes
 export const STAGE_FRAME = 'bg-black'
 /** A control or a label on the stage. */

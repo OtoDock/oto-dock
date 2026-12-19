@@ -39,7 +39,7 @@ Lifecycle:
   the entry at refcount 0).
 - ``emit`` appends to history and broadcasts.
 - ``snapshot_inflight`` lets the dashboard replay history on connect.
-- Sweeper task in ``app.py`` removes entries older than 600s as a backstop.
+- The boot's job ``registry-sweep`` (``startup_jobs``) removes entries older than 600s as a backstop.
 
 Module-level state:
   _inflight: dict[(machine_id, agent_slug), InflightInstall]   guarded by _lock
@@ -67,8 +67,8 @@ _HISTORY_MAX = 50
 # (mcp_sync.py:170 — 10 min).
 _SWEEP_AGE_SECONDS = 600
 
-# Per-user delivery hook. Set once at startup (app.py) to
-# ws/satellite.py::push_install_event. Held as a registered callable rather
+# Per-user delivery hook. Set once by the boot's services step
+# (``startup._boot_services``) to ws/satellite.py::push_install_event. Held as a registered callable rather
 # than an import so this core module never imports the ws layer.
 #
 # ``fn(machine_id, event, recipients)`` pushes the event into the dashboard
@@ -245,8 +245,8 @@ def snapshot_inflight() -> list[InflightInstall]:
 async def sweep_stale() -> int:
     """Remove entries older than _SWEEP_AGE_SECONDS regardless of state.
 
-    Returns count removed (for logging). Called periodically from a
-    background task in proxy/app.py. Belt-and-suspenders for any path
+    Returns count removed (for logging). Called by the boot's 60 s sweep
+    (``startup_sweeps._sweep_items``). Belt-and-suspenders for any path
     that forgets to unregister.
     """
     now = time.monotonic()

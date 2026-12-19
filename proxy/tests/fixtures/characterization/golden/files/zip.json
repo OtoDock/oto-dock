@@ -1,0 +1,144 @@
+{
+ "empty": {
+  "detail": "Pick at least one file or folder.",
+  "status": 400
+ },
+ "missing": {
+  "detail": "workspace/missing.md no longer exists.",
+  "status": 404
+ },
+ "one-file": {
+  "content_disposition": "attachment; filename=\"top.zip\"",
+  "entries": [
+   [
+    "top.md",
+    3
+   ]
+  ],
+  "status": 200
+ },
+ "refused-config": {
+  "detail": "Agent config is owner-only and not accessible to editors or viewers",
+  "status": 403
+ },
+ "refused-other-user": {
+  "detail": "Access denied: path outside allowed scope",
+  "status": 403
+ },
+ "selection": {
+  "content_disposition": "attachment; filename=\"workspace-files-<YYYYMMDD-HHMM>.zip\"",
+  "entries": [
+   [
+    "proj/",
+    0
+   ],
+   [
+    "proj/sub/",
+    0
+   ],
+   [
+    "proj/.env",
+    3
+   ],
+   [
+    "proj/plan.txt",
+    4
+   ],
+   [
+    "proj/sub/deep.md",
+    4
+   ],
+   [
+    "notes/",
+    0
+   ],
+   [
+    "notes/n.md",
+    5
+   ],
+   [
+    "notes_1/",
+    0
+   ],
+   [
+    "notes_1/w.md",
+    12
+   ],
+   [
+    "a.md",
+    2
+   ],
+   [
+    "a_1.md",
+    2
+   ]
+  ],
+  "status": 200
+ },
+ "whole-workspace": {
+  "content_disposition": "attachment; filename=\"workspace.zip\"",
+  "entries": [
+   [
+    "workspace/",
+    0
+   ],
+   [
+    "workspace/.hidden/",
+    0
+   ],
+   [
+    "workspace/node_modules/",
+    0
+   ],
+   [
+    "workspace/notes/",
+    0
+   ],
+   [
+    "workspace/proj/",
+    0
+   ],
+   [
+    "workspace/a.md",
+    2
+   ],
+   [
+    "workspace/top.md",
+    3
+   ],
+   [
+    "workspace/.hidden/h",
+    1
+   ],
+   [
+    "workspace/node_modules/x/",
+    0
+   ],
+   [
+    "workspace/node_modules/x/i.js",
+    2
+   ],
+   [
+    "workspace/notes/w.md",
+    12
+   ],
+   [
+    "workspace/proj/sub/",
+    0
+   ],
+   [
+    "workspace/proj/.env",
+    3
+   ],
+   [
+    "workspace/proj/plan.txt",
+    4
+   ],
+   [
+    "workspace/proj/sub/deep.md",
+    4
+   ]
+  ],
+  "status": 200
+ }
+}

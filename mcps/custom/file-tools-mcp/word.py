@@ -45,6 +45,7 @@ from formats.docx.ids import (
     ensure_w14_namespace,
     is_fallback_copy,
     new_text_id,
+    next_drawing_id,
     paragraph_id,
     stamp_part,
     stamping_order,
@@ -65,7 +66,6 @@ from formats.docx.opkit import (
     equation_runs,
     fill_runs,
     first_text_rpr,
-    one_of,
     paragraph_at,
     plain_props,
     put_back,
@@ -232,7 +232,6 @@ def _target_table(job: _DocxJob, ctx: OpCtx, op: dict, default: int, *, destruct
     or cell), else table_index."""
     from docx.table import Table
 
-    one_of(op, "table_index")
     if op.get("target") is not None:
         located = locate(job.book, ctx, op, kinds=(addr.TABLE,), destructive=destructive)
         job.book.touch(located.part)
@@ -307,7 +306,6 @@ def _op_insert_paragraph(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
     from docx.oxml import OxmlElement
     from docx.text.paragraph import Paragraph
 
-    one_of(op, "index")
     if op.get("target") is not None:
         paragraph = cursor(job.book, ctx, op).paragraph()
     else:
@@ -553,7 +551,6 @@ def _op_merge_table_cells(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
 
 def _op_add_table_row(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
     """A row at the end of the table, or after (or before) the target row."""
-    one_of(op, "table_index")
     anchor = None
     address = addr.parse(op["target"]) if op.get("target") is not None else None
     if address is not None and address.segments and address.segments[-1][0] == addr.ROW:
@@ -594,8 +591,6 @@ def _remove_row(job: _DocxJob, ctx: OpCtx, op: dict, tr: Any) -> None:
 
 
 def _op_delete_table_row(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
-    one_of(op, "table_index")
-    one_of(op, "row_index")
     if op.get("target") is not None:
         located = locate(job.book, ctx, op, kinds=(addr.ROW,))
         job.book.touch(located.part)
@@ -748,8 +743,11 @@ def _op_add_image(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
         width = None  # python-docx scales it from the picture and the height
     align = alignment(op["alignment"]) if op.get("alignment") is not None else None
     paragraph = cursor(job.book, ctx, op).paragraph()
+    drawing_id = next_drawing_id(job.doc)
     with shared.safe_open_read(op["image_path"]) as image:
         picture = paragraph.add_run().add_picture(image, width=width, height=height)
+    doc_pr = picture._inline.docPr
+    doc_pr.set("id", str(max(drawing_id, int(doc_pr.get("id")))))
     # From a file object python-docx names the picture image.<ext>: it keeps
     # its own file name, as it did when read by name.
     picture._inline.graphic.graphicData.pic.nvPicPr.cNvPr.set("name", os.path.basename(op["image_path"]))
@@ -943,12 +941,8 @@ def _add_hyperlink_to_paragraph(paragraph: Any, url: str | None, text: str, colo
 
 def _op_add_hyperlink(job: _DocxJob, ctx: OpCtx, op: dict) -> None:
     url, bookmark = op.get("url"), op.get("bookmark")
-    if url is not None and bookmark is not None:
-        raise OpError(Code.BAD_VALUE, "give url or bookmark, not both",
-                      hint="url links out of the document; bookmark links to a place in it.")
     if bookmark is not None:
         bookmark = link_target(job, bookmark)
-    one_of(op, "paragraph_index")
     pi = op.get("paragraph_index")
     if op.get("target") is None and pi is not None and not 0 <= pi < len(job.doc.paragraphs):
         ctx.warn(f"paragraph_index {pi} is past the end of the document ({len(job.doc.paragraphs)} paragraphs); "
@@ -1123,6 +1117,7 @@ _PAGE_KEYS = (
     KeySpec("margin_right", ("length",), unit="in"),
 )
 _TABLE_INDEX_LAST = KeySpec("table_index", ("int",), default=_LAST, help="0-based; -1 is the last table")
+_TARGET_OR_TABLE = (("target", "table_index"),)
 _SECTION_INDEX = KeySpec("section_index", ("int",), default=_LAST, help="-1 is the last section")
 _KIND = KeySpec("kind", ("str",), default="default",
                 help="default | first (the section's first page) | even (even pages; odd ones take default)")
@@ -1151,26 +1146,27 @@ CATALOG = Catalog("write_docx", [
         KeySpec("index", ("int",), default=0, help="insert before this paragraph, 0-based, counted now"),
         KeySpec("text", ("str",), default=""), *RUN_KEYS, ALIGN, *_SPACING_KEYS, *PLACE, *TRACKED,
     ), "PARAGRAPHS", note="index inserts before that paragraph; target inserts after it unless position: before",
-        setup=({"op": "add_paragraph", "text": "x"},),
+        exclusive=(("target", "index"),), setup=({"op": "add_paragraph", "text": "x"},),
         examples=({"op": "insert_paragraph", "index": 0, "text": "First", "italic": True},
                   {"op": "insert_paragraph", "target": "p0", "text": "Second", "track": True,
                    "author": "Legal"})),
     OpSpec("delete_paragraph", _op_delete_paragraph, (
         KeySpec("index", ("int",), default=0), *AT, *TRACKED,
-    ), "PARAGRAPHS", setup=({"op": "add_paragraph", "text": "x"}, {"op": "add_paragraph", "text": "y"}),
+    ), "PARAGRAPHS", exclusive=(("target", "index"),),
+        setup=({"op": "add_paragraph", "text": "x"}, {"op": "add_paragraph", "text": "y"}),
         examples=({"op": "delete_paragraph", "index": 0}, {"op": "delete_paragraph", "target": "p0",
                                                            "expect_text": "x"},
                   {"op": "delete_paragraph", "target": "p1", "track": True})),
     OpSpec("set_paragraph_text", _op_set_paragraph_text, (
         KeySpec("index", ("int",)), KeySpec("text", ("str",), default=""), RUNS, *RUN_KEYS, *AT, *TRACKED,
     ), "PARAGRAPHS", note="replaces the text; the paragraph's style and the first run's formatting stay",
-        setup=({"op": "add_paragraph", "text": "Old", "bold": True},),
+        exclusive=(("target", "index"),), setup=({"op": "add_paragraph", "text": "Old", "bold": True},),
         examples=({"op": "set_paragraph_text", "target": "p0", "text": "New", "expect_text": "Old"},
                   {"op": "set_paragraph_text", "index": 0, "runs": [{"text": "Mixed", "italic": True}]},
                   {"op": "set_paragraph_text", "target": "p0", "text": "Old and new", "track": True})),
     OpSpec("set_paragraph_format", _op_set_paragraph_format, (
         KeySpec("index", ("int",), default=0), ALIGN, *_SPACING_KEYS, *AT,
-    ), "PARAGRAPHS", setup=({"op": "add_paragraph", "text": "x"},),
+    ), "PARAGRAPHS", exclusive=(("target", "index"),), setup=({"op": "add_paragraph", "text": "x"},),
         examples=({"op": "set_paragraph_format", "index": 0, "alignment": "center", "space_after": 6},)),
     OpSpec("add_horizontal_rule", _op_add_horizontal_rule, (
         KeySpec("style", ("str",), default="single", help="single | double | dotted | dashed | thick"),
@@ -1212,26 +1208,30 @@ CATALOG = Catalog("write_docx", [
         KeySpec("style", ("str",), default=_TABLE_GRID), *PLACE,
     ), "TABLES", examples=_A_TABLE),
     OpSpec("delete_table", _op_delete_table, (_TABLE_INDEX_LAST, *AT), "TABLES", setup=_A_TABLE,
+           exclusive=_TARGET_OR_TABLE,
            examples=({"op": "delete_table", "target": "t0", "expect_text": "Item"},)),
     OpSpec("merge_table_cells", _op_merge_table_cells, (
         KeySpec("table_index", ("int",), default=0),
         KeySpec("start_row", ("int",), required=True), KeySpec("start_col", ("int",), required=True),
         KeySpec("end_row", ("int",), required=True), KeySpec("end_col", ("int",), required=True), *AT,
-    ), "TABLES", setup=_A_TABLE,
+    ), "TABLES", setup=_A_TABLE, exclusive=_TARGET_OR_TABLE,
         examples=({"op": "merge_table_cells", "start_row": 1, "start_col": 0, "end_row": 2, "end_col": 0},)),
     OpSpec("add_table_row", _op_add_table_row, (
         _TABLE_INDEX_LAST, KeySpec("values", ("list",), default=[]), *PLACE, *TRACKED,
     ), "TABLES", note="at the end of the table, or after (before) the target row", setup=_A_TABLE,
+        exclusive=_TARGET_OR_TABLE,
         examples=({"op": "add_table_row", "values": ["Paper", "10"]},
                   {"op": "add_table_row", "target": "t0/r0", "values": ["First", "1"], "track": True})),
     OpSpec("delete_table_row", _op_delete_table_row, (
         _TABLE_INDEX_LAST, KeySpec("row_index", ("int",), default=_LAST, help="-1 is the last row"), *AT,
         *TRACKED,
-    ), "TABLES", setup=_A_TABLE, examples=({"op": "delete_table_row", "row_index": 1},
-                                           {"op": "delete_table_row", "target": "t0/r1", "author": "Legal"})),
+    ), "TABLES", setup=_A_TABLE, exclusive=(*_TARGET_OR_TABLE, ("target", "row_index")),
+        examples=({"op": "delete_table_row", "row_index": 1},
+                  {"op": "delete_table_row", "target": "t0/r1", "author": "Legal"})),
     OpSpec("set_table_column_widths", _op_set_table_column_widths, (
         _TABLE_INDEX_LAST, KeySpec("widths", ("list",), default=[], of=("length",), unit="in"), *AT,
-    ), "TABLES", setup=_A_TABLE, examples=({"op": "set_table_column_widths", "widths": [4, "3cm"]},)),
+    ), "TABLES", setup=_A_TABLE, exclusive=_TARGET_OR_TABLE,
+        examples=({"op": "set_table_column_widths", "widths": [4, "3cm"]},)),
     OpSpec("style_table", _op_style_table, (
         _TABLE_INDEX_LAST,
         KeySpec("header", ("dict",), fields=(
@@ -1244,7 +1244,7 @@ CATALOG = Catalog("write_docx", [
         KeySpec("border", ("bool", "dict"), fields=(
             KeySpec("color", COLOR), KeySpec("size", ("int",), help="eighths of a point"),
         ), help="true, or {color, size}"), *AT,
-    ), "TABLES", setup=_A_TABLE,
+    ), "TABLES", setup=_A_TABLE, exclusive=_TARGET_OR_TABLE,
         examples=({"op": "style_table", "header": {"fill": "1F4E79", "font_color": "white"},
                    "alternating_colors": ["FFFFFF", "F2F2F2"], "row_fill": {"2": "lightyellow"},
                    "border": {"color": "808080", "size": 4}},)),
@@ -1287,7 +1287,7 @@ CATALOG = Catalog("write_docx", [
         KeySpec("color", COLOR, default=_HYPERLINK_BLUE),
         KeySpec("underline", ("bool",), default=True),
         KeySpec("paragraph_index", ("int",), help="join this paragraph; else a new one at the end"), *AT,
-    ), "LINKS", one_of=(("url", "bookmark"),),
+    ), "LINKS", one_of=(("url", "bookmark"),), exclusive=(("url", "bookmark"), ("target", "paragraph_index")),
         examples=({"op": "add_hyperlink", "url": "https://example.com", "text": "Example"},
                   {"op": "add_hyperlink", "bookmark": "_top", "text": "Back to the top"})),
     *FIELD_OPS,

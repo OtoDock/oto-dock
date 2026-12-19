@@ -30,11 +30,11 @@ function machine({ profiles } = {}) {
   return { home, cwd, log: path.join(cwd, "fake.log") };
 }
 
-function run(m, opts, lines) {
+function run(m, opts, lines, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [RUN, FAKE], {
       cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, FAKE_LOG: m.log, OTO_BROWSER_PROFILE_DIR: "Injected",
+      env: { ...process.env, ...extraEnv, FAKE_LOG: m.log, OTO_BROWSER_PROFILE_DIR: "Injected",
         SUP_OPTS: JSON.stringify({ home: m.home, hasToken: true, agentSlug: "dev", ...opts }) },
     });
     const answers = new Map();
@@ -92,6 +92,26 @@ const calls = (m) => (fs.existsSync(m.log) ? fs.readFileSync(m.log, "utf8") : ""
     // No profile chosen: no hook, and the environment's own value never reaches it.
     assert.ok(!log[0].execArgv.includes("--require") && !log[0].hooked && log[0].profileDir === "");
   }
+  // The start hands upstream OtoDock's own address on the refused list and
+  // the guard that empties a document of it as the init script.
+  {
+    const m = machine();
+    await run(m, {}, [
+      { id: 1, method: "tools/call", params: { name: "browser_navigate", arguments: { url: "https://example.test" } } },
+    ], { OTODOCK_OWN_ORIGINS: "https://otodock.example.com", PLAYWRIGHT_MCP_BLOCKED_ORIGINS: "" });
+    const start = calls(m)[0];
+    assert.strictEqual(start.blocked, "https://otodock.example.com");
+    assert.ok(fs.readFileSync(start.initScript, "utf8").includes('["https://otodock.example.com"]'));
+  }
+  // Every start of upstream, in each of the three modes, takes that
+  // environment (the install of a browser build is no start).
+  {
+    const source = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+    const starts = source.match(/spawn\(process\.execPath, (?:\[cli(?!, "install-browser")|args)[\s\S]{0,160}?\)/g);
+    assert.strictEqual(starts.length, 3, starts.join("\n"));
+    for (const s of starts) assert.ok(/env(: innerEnv\(\)|\b)/.test(s) && !/process\.env/.test(s), s);
+    assert.ok(/const env = innerEnv\(\);\s*const args = \[cli, "--extension"\]/.test(source));
+  }
   // A path outside the session's folder: upstream's refusal, nothing called.
   {
     const m = machine();
@@ -103,7 +123,7 @@ const calls = (m) => (fs.existsSync(m.log) ? fs.readFileSync(m.log, "utf8") : ""
   }
   // Browser profile names a profile: the hook loads with its folder.
   {
-    const m = machine({ profiles: { Default: { name: "Dimitris" }, "Profile 1": { name: "Work" } } });
+    const m = machine({ profiles: { Default: { name: "Theodora" }, "Profile 1": { name: "Work" } } });
     await run(m, { profileSetting: "work" }, [
       { id: 1, method: "tools/call", params: { name: "browser_navigate", arguments: { url: "https://example.test" } } },
     ]);
@@ -115,12 +135,12 @@ const calls = (m) => (fs.existsSync(m.log) ? fs.readFileSync(m.log, "utf8") : ""
   }
   // A name no profile has, and a token the platform withheld: refused at once.
   {
-    const m = machine({ profiles: { Default: { name: "Dimitris" } } });
+    const m = machine({ profiles: { Default: { name: "Theodora" } } });
     const named = await run(m, { profileSetting: "Home" }, [
       { id: 1, method: "tools/call", params: { name: "browser_navigate", arguments: { url: "https://example.test" } } },
     ]);
     assert.strictEqual(named.get(1).error.message,
-      'No Chrome profile is named "Home". This browser has: Dimitris (Default). ' +
+      'No Chrome profile is named "Home". This browser has: Theodora (Default). ' +
       "Set Browser profile in the machine's settings to one of them.");
     const withheld = await run(machine(), { tokenWithheld: true, hasToken: false }, [
       { id: 1, method: "tools/call", params: { name: "browser_navigate", arguments: { url: "https://example.test" } } },

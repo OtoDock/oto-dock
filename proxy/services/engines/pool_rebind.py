@@ -6,11 +6,12 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from core import background
 from core.execution_layer import SubscriptionHandle
 from services.engines.pool_acquire import (
+    REBIND_OWNER,
     _move_scope_group,
     _rebind_lock,
-    _rebind_tasks,
 )
 from services.engines.pool_moves import Cause
 from services.engines.pool_state import (
@@ -35,14 +36,11 @@ def schedule_rebind(reason: str) -> None:
     worker's per-tick pass is the retry loop, so a lost task only delays
     convergence by ≤5 min."""
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return  # sync caller (tests / scripts) — the worker pass converges
-    task = loop.create_task(
-        asyncio.to_thread(rebind_delisted_sessions, reason=reason)
-    )
-    _rebind_tasks.add(task)
-    task.add_done_callback(_rebind_tasks.discard)
+    background.spawn(asyncio.to_thread(rebind_delisted_sessions, reason=reason), name="rebind",
+                     owner=REBIND_OWNER, at_stop=background.FINISH)
 
 
 def _selection_contains(sub_id: str, layer: str, scope_sub: str) -> bool:

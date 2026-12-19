@@ -204,9 +204,12 @@ def test_the_card_draws_in_a_shared_chat_and_in_a_chat_another_person_owns(temp_
 
 
 def test_the_card_never_draws_where_nobody_is_at_the_keyboard(temp_db, monkeypatch):
-    """An agent-scope task's chat, a call, and a scheduled run whose token
-    names its creator in the creator's own chat: nobody would read it then.
-    A task chat a person reopened in the dashboard does draw."""
+    """An agent-scope task's chat, a call, a person's chat while a call holds
+    it, and a scheduled run whose token names its creator in the creator's
+    own chat: nobody would read it then. A task chat a person reopened in the
+    dashboard does draw."""
+    from services.phone import call_chats
+    monkeypatch.setitem(call_chats._held, "chat-card-phone-mine", "sid-chat-card-phone-mine")
     for chat_id, owner, source_type in [
         ("chat-card-task", visibility.task_chat_owner("pa"), session_kind.TASK.source_type),
         ("chat-card-phone", visibility.PHONE_CHAT_OWNER, session_kind.PHONE.source_type),

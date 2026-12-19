@@ -5,7 +5,7 @@ app's server, a step and a build belong on a compute machine or a paired
 computer, started by the satellite there. What the proxy's own process may
 start is short and none of it runs an agent's code: git for the memory and
 config folders, the Docker tools' commands, ffmpeg for media, a syntax check,
-the quota helper, an engine's sign-in.
+the quota helper, an engine's sign-in, the command check's readers.
 
 What the test proves, in words the release notes may use: no part of the
 server starts a chat's engine, a terminal, a tool or a build. The release
@@ -98,7 +98,10 @@ SITES: dict[tuple[str, str], tuple[str, str, tuple[str, ...]]] = {
     # ── what the control plane itself runs ──────────────────────────────────
     ("api/auth/openai_oauth.py", "create_subprocess_exec"): (
         STAYS, "an engine's sign-in (codex login)", ("oauth_start",)),
-    ("services/apps/app_deploy.py", "subprocess.run"): (
+    ("core/check_pool.py", "create_subprocess_exec"): (
+        STAYS, "the command check's readers: the server's own code, which reads a tool call's text and runs none of it",
+        ("launch_reader",)),
+    ("services/apps/app_json.py", "subprocess.run"): (
         STAYS, "the syntax check of an app's script at deploy", ("step_script_problem",)),
     ("services/infra/git_writer.py", "subprocess.run"): (
         STAYS, "git, on the histories in the proxy's own data: it is never given a folder a session writes",
@@ -112,11 +115,15 @@ SITES: dict[tuple[str, str], tuple[str, str, tuple[str, ...]]] = {
         STAYS, "docker compose, for the Docker tools", ("_LiveRun", "_end_group", "_exited", "_run_compose_streaming")),
     ("services/mcp/docker_manager.py", "subprocess.run"): (
         STAYS, "docker and docker compose, for the Docker tools",
-        ("_build_state", "_compose_up_attempts", "_engine_api_version", "_image_id",
+        ("_build_state", "_compose_up_attempts", "_engine_api_version", "_image_id", "_project_rows",
          "_settle_interrupted_recreate", "_settle_interrupted_recreate", "_warn_foreign_mcp_leftovers",
-         "container_state", "remove_container", "remove_image", "start_container", "stop_container")),
+         "remove_container", "remove_image", "start_container", "stop_container")),
     ("services/containers/lifecycle.py", "subprocess.run"): (
-        STAYS, "docker compose stop, a Docker tool put to sleep", ("sleep_container",)),
+        STAYS, "docker compose stop, a Docker tool put to sleep, and docker update, its new memory limit",
+        ("sleep_container", "update_memory", "update_memory", "update_memory")),
+    ("services/containers/platform_service.py", "subprocess.run"): (
+        STAYS, "docker list, inspect, wait, start and stop of a platform service's own container, "
+        "and the Docker tools' own networks", ("_docker",)),
     ("services/mcp/mcp_output_relocation.py", "subprocess.Popen"): (
         STAYS, "docker cp, a Docker tool's outputs", ("_docker_cp",)),
     ("services/mcp/mcp_venv_bootstrap.py", "subprocess.run"): (STAYS, "node --version", ("_node_major",)),

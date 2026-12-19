@@ -221,12 +221,11 @@ def chat_spender(chat: dict | None, asker: str | None, *, woken: bool = False) -
 
 
 def _lane_round(chat_id: str) -> dict | None:
-    """The newest delegate run of a lane's chat, None for any other chat. A
-    lane's delegate row goes with its round; its run rows stay."""
-    if not chat_id:
-        return None
-    lane = task_store.get_run_for_chat(chat_id)
-    return lane if lane and (lane.get("task_type") or "") == task_kinds.DELEGATE else None
+    """The newest delegate run of a lane's chat (``visibility.newest_lane_round``),
+    None for any other chat. A lane's delegate row goes with its round; its
+    run rows stay."""
+    from core.session.visibility import newest_lane_round
+    return newest_lane_round(chat_id)
 
 
 def round_spender(chat_id: str) -> Spender | None:
@@ -266,7 +265,30 @@ def serves_lane(chat_id: str, session_id: str, *, built_for: str | None = None) 
     paid = round_spender(chat_id)
     if paid is None:
         return True
-    return serves_payer(built_for, paid) if built_for is not None else serves(session_id, paid)
+    if not (serves_payer(built_for, paid) if built_for is not None else serves(session_id, paid)):
+        return False
+    return names_the_round(chat_id, session_id)
+
+
+def names_the_round(chat_id: str, session_id: str, *, chat: dict | None = None) -> bool:
+    """Whether a live session of a chat the agent works in as itself
+    (``visibility.lane_scope``) is who the lane's round is, by what its own
+    registration recorded (``session_username``): nobody, or the newest
+    round's delegator on their own computer, where the round runs as them
+    (``task_config_builder.worker_machine_owner``). A typist's session is
+    theirs alone, so a turn nobody typed builds the round's own. True for
+    every other chat and for a session with no registered context. ``chat``:
+    the chat's row when the caller holds it. Synchronous: the DB executor."""
+    from core.session import session_state, visibility
+    ctx = session_state.get_session_security(session_id) if session_id else None
+    if ctx is None or not ctx.username:
+        return True
+    if chat is None:
+        chat = task_store.get_chat(chat_id) if chat_id else None
+    if not chat or visibility.lane_scope(chat) is None:
+        return True
+    by = (_lane_round(chat_id) or {}).get("created_by") or ""
+    return bool(by) and ctx.placement.user_paired and ctx.username == task_store.get_username_by_sub(by)
 
 
 def wake_rides(chat_id: str, session_id: str) -> bool:
@@ -362,15 +384,15 @@ def _account_word(layer: str) -> str:
 def lane_block(layer: str, person: str, agent: str) -> str:
     """The sentence a lane's person reads when their accounts cannot run the
     lane's engine, as their own chat on ``agent`` would not."""
-    head = ("This chat lane runs on the AI account of the person whose chat asked for it, "
-            f"as their own chat on {agent} would.")
+    head = ("This chat lane uses the AI account of the person whose chat started it. "
+            f"Their own chat on {agent} would too.")
     reason = subscription_pool.user_scope_block_reason(layer, person)
     if reason == "own_sub_expired":
-        return f"{head} Their {_account_word(layer)} sign-in has expired. They can reconnect it under Settings, AI Engines."
+        return f"{head} Their {_account_word(layer)} sign-in has expired. They can reconnect it in User Settings, AI Engines."
     if reason in ("throttled", "pool_cap"):
         return str(subscription_pool.NoSubscriptionError(reason))
     return (f"{head} They have no {_account_word(layer)} they can use there. "
-            "They can connect one under Settings, AI Engines.")
+            "They can connect one in User Settings, AI Engines.")
 
 
 def refusal(spender: Spender, layer: str, *, agent: str = "", lane: bool = False) -> str:
@@ -392,18 +414,28 @@ def can_run(layer: str, person: str) -> bool:
     return subscription_pool.user_can_run(layer, person)
 
 
-def spend_env(spender: Spender, layer: str, *, model: str = "", agent_info: dict | None = None,
-              sticky_scope: str = "", agent: str = "", lane: bool = False,
-              call_fallback: bool = False) -> Spent:
+def spend_env(spender: Spender, layer: str, *, agent: str, model: str = "",
+              agent_info: dict | None = None, sticky_scope: str = "", lane: bool = False,
+              call_fallback: bool = False, last_step: bool = False) -> Spent:
     """Acquire the account ``spender`` pays with and the engine's
     environment. A person who resolves nothing is refused with the reason
     (a lane's own sentence when ``lane``); the shared subscriptions never
     stand in, except for a call to a person's route (``call_fallback``),
     which then binds to nobody. Every engine with no single vendor gets the
-    person its provider switch draws for (``_USER_SUB``)."""
+    person its provider switch draws for (``_USER_SUB``). Every session
+    builder calls it with its agent: on a hosted install a paused agent and a
+    payer with no seat on the plan are refused here, before any account is
+    taken. ``last_step``: a check's judge or a call's wrap-up, the last step
+    of work under way at a pause, which the pause does not refuse
+    (``license.pause_refusal``)."""
+    from auth import license
     from core.session.session_manager import capabilities_for_path
     if spender.refused:
         raise subscription_pool.NoSubscriptionError("lost_agent", spender.refused)
+    if paused := license.pause_refusal(agent, last_step=last_step):
+        raise subscription_pool.NoSubscriptionError("agent_paused", paused)
+    if spender.sub and license.sub_seat_locked(spender.sub):
+        raise subscription_pool.NoSubscriptionError("no_seat", license.NO_SEAT_WORK)
     person = spender.sub
     subscription_id, env = "", dict[str, str]()
     try:
@@ -473,3 +505,63 @@ def serves_payer(payer: str | None, spender: Spender) -> bool:
 def serves(session_id: str, spender: Spender) -> bool:
     """Whether a live session serves this spender (``serves_payer``)."""
     return serves_payer(session_payer(session_id), spender)
+
+
+def session_username(session_id: str) -> str | None:
+    """IDENTITY: the username of the person a live session's registered
+    context names (its ``SecurityContext``, behind its token, ``OTO_*`` env
+    and role), "" when it names no person (the agent's own session), None
+    when it has no context. Its mode is never read: whether a person may
+    drive it is ``session_state.runs_for_nobody``. In memory, no read."""
+    from core.session import session_state
+    warmed = session_state.get_session_security(session_id) if session_id else None
+    return None if warmed is None else (warmed.username or "")
+
+
+def session_person(session_id: str) -> str | None:
+    """IDENTITY by sub (``session_username``): the person's sub, "" for the
+    agent's own session, None for no context or a name nobody holds.
+    Synchronous: the DB executor."""
+    username = session_username(session_id)
+    if not username:
+        return username
+    return task_store.get_user_sub_by_username(username) or None
+
+
+class ServingFacts(NamedTuple):
+    """What ``session_serves`` compares, read once by ``serving_facts``: the
+    person's username by their sub, and the payer the session's binding
+    names (``session_payer``)."""
+    username: str
+    payer: str | None
+
+
+def serving_facts(session_id: str, sub: str) -> ServingFacts:
+    """The one reader of what ``session_serves`` compares, so every door
+    judges a person by the same record. Read apart from the decision: a
+    caller that must decide with no await after another read (a socket's
+    recycle reads the chat's pump last) reads these first. Synchronous: the
+    DB executor."""
+    username = (task_store.get_username_by_sub(sub) or "") if sub else ""
+    return ServingFacts(username, session_payer(session_id))
+
+
+def session_serves(session_id: str, chat: dict, sub: str, facts: ServingFacts) -> bool:
+    """The one answer to whether a person's own input (a message, a spoken
+    turn, a press, a card's answer, a pick) reaches a live session of
+    ``chat``: it is attended (its mode is one a person picks, not
+    ``session_state.runs_for_nobody``), its identity is this person
+    (``session_username``) and the payer its binding names serves them
+    (``serves_payer``), from ``facts`` (``serving_facts``). In memory, no
+    read. Fails closed: a session whose identity cannot be proven serves no
+    person (a person with no username included), since a turn that acts as
+    someone else is what this guards."""
+    from core.session import session_state
+    if not sub or not facts.username:
+        return False
+    lane = chat.get("origin") == "delegated"
+    if session_state.runs_for_nobody(session_id, chat.get("id") or "", lane=lane):
+        return False
+    if session_username(session_id) != facts.username:
+        return False
+    return serves_payer(facts.payer, Spender(sub, "chat"))

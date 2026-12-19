@@ -1,4 +1,4 @@
-"""Inbound hooks (APPS.md "Inbound hooks").
+"""Inbound hooks.
 
 Load-bearing: the ``inbound`` block is validated, signed and carried, and
 its handlers count as declared handlers; the route is verified-then-enqueue
@@ -42,11 +42,8 @@ from services.apps import (
     call_rate,
     manifest as _mf,
 )
-from storage import (
-    database as task_store,
-    db_app_deliveries as deliveries,
-    db_app_secrets,
-)
+from storage import database as task_store
+from storage.apps import db_app_deliveries as deliveries, db_app_secrets
 
 client = TestClient(app)
 
@@ -114,7 +111,10 @@ def agent_tree(tmp_path, monkeypatch):
 def _row(slug: str = "shop", *, inbound: dict | None = None, secrets: list[dict] | None = None,
          handlers: dict | None = None, actions: list[dict] | None = None, files: dict | None = None,
          username: str = "alice", owner: str | None = "alice-sub", approve: bool = True,
-         values: bool = True) -> dict:
+         values: bool = True, live_inbound: dict | None = None) -> dict:
+    """An app row and, for one that declares hooks, its live release: a copy
+    whose own app.json declares the hooks (``live_inbound``, else the row's)
+    and the secrets, as a deploy cuts it."""
     root = f"users/{username}/workspace" if username else "workspace"
     blocks = {"inbound": CANON(inbound) if inbound else "", "secrets": CANON(secrets) if secrets else "",
               "handlers": CANON(handlers) if handlers else "", "files": CANON(files) if files else ""}
@@ -131,6 +131,15 @@ def _row(slug: str = "shop", *, inbound: dict | None = None, secrets: list[dict]
         for s in (secrets or []):
             if s["name"] in VALUES:
                 db_app_secrets.set_value(row["id"], s["name"], VALUES[s["name"]], "alice-sub")
+    if inbound:
+        from services.apps import releases
+        src = config.AGENTS_DIR / AGENT / root / "apps" / slug
+        (src / "client").mkdir(parents=True, exist_ok=True)
+        (src / "client" / "index.html").write_text("<p>hooks</p>")
+        (src / "app.json").write_text(json.dumps({"title": slug.title(), "secrets": secrets or [],
+                                                  "inbound": inbound if live_inbound is None else live_inbound}))
+        rel, sha, _n = releases.cut_folder_release(row, src)
+        task_store.set_app_release(row["id"], rel, sha)
     return task_store.get_app(row["id"])
 
 
@@ -193,6 +202,29 @@ def test_the_inbound_block_is_validated_signed_and_carried(agent_tree):
 
 
 # ── the route ───────────────────────────────────────────────────────────────
+
+
+def test_a_hook_the_live_release_does_not_declare_answers_404(agent_tree):
+    """The hooks are the live release's own copy's, never the row's: a
+    waiting release's manifest on the row names a hook the live one has
+    not, and a vendor's call to it reaches nothing."""
+    row = _row(inbound=INBOUND, secrets=SECRETS, live_inbound={"stripe": INBOUND["stripe"]})
+    body = json.dumps({"id": "evt_beta"}).encode()
+    gh = hmac.new(VALUES["GH_SECRET"].encode(), body, hashlib.sha256).hexdigest()
+    assert _post(row, "gh", body, {"X-Hub-Signature-256": f"sha256={gh}", "X-GitHub-Delivery": "d-1",
+                                   "X-GitHub-Event": "push"}).status_code == 404
+    r = _post(row, "stripe", body, {"Stripe-Signature": _stripe_header(VALUES["STRIPE_WEBHOOK_SECRET"], body)})
+    assert r.status_code == 200, r.text
+
+
+def test_a_hook_of_a_copy_an_older_version_cut_answers(agent_tree):
+    """The live copy names NODE_ENV, which today's rules refuse, beside the
+    hook's secret: that entry is left out and the hook still answers."""
+    row = _row(inbound={"stripe": INBOUND["stripe"]},
+               secrets=[SECRETS[0], {"name": "NODE_ENV", "env": True}])
+    body = json.dumps({"id": "evt_old_copy"}).encode()
+    r = _post(row, "stripe", body, {"Stripe-Signature": _stripe_header(VALUES["STRIPE_WEBHOOK_SECRET"], body)})
+    assert r.status_code == 200, r.text
 
 
 def test_the_route_verifies_then_enqueues_and_nothing_else(agent_tree, monkeypatch):
@@ -361,8 +393,10 @@ def test_an_untrusted_forwarder_is_one_client_for_the_per_address_bucket(agent_t
 def test_wrong_signatures_meet_the_hooks_failure_bucket(agent_tree, monkeypatch):
     """c7: a signature that fails against the secret counts against the hook,
     and against the client too for a distinct client, checked right before
-    the next verification: a bearer hook on an address every client shares
-    faces more than the per-app event bucket. A delivery that verifies, a
+    the next verification. A bearer hook behind an address every client
+    shares is not paused when its secret has 32 characters or more: one
+    sender's wrong tokens would pause it for every sender. A shorter one,
+    set before that floor, keeps the count. A delivery that verifies, a
     refusal that tested no secret, another hook, another app and another
     client's own key never count."""
     from fastapi.testclient import TestClient as _TC
@@ -384,22 +418,37 @@ def test_wrong_signatures_meet_the_hooks_failure_bucket(agent_tree, monkeypatch)
 
     good = {"Authorization": f"Bearer {VALUES['BEARER_SECRET']}"}
     signed = {"X-Signature": "sha256=" + _hex(VALUES["HMAC_SECRET"], b"{}")}
+    forged = {"X-Signature": "sha256=" + _hex("not-the-secret", b"{}")}
     for _ in range(5):
-        assert post(edge, row, "token", good, edge_headers).status_code == 200
+        assert post(edge, row, "generic", signed, edge_headers).status_code == 200
     for _ in range(5):  # missing_header: no secret tested
-        assert post(edge, row, "token", {}, edge_headers).status_code == 401
+        assert post(edge, row, "generic", {}, edge_headers).status_code == 401
+    for _ in range(3):
+        r = post(edge, row, "generic", forged, edge_headers)
+        assert r.status_code == 401 and "signature_mismatch" in r.text
+    r = post(edge, row, "generic", forged, edge_headers)
+    assert r.status_code == 429 and r.headers.get("retry-after")
+    # Refused before the verification: the right signature too, on that hook.
+    assert post(edge, row, "generic", signed, edge_headers).status_code == 429
+    # Another app is not locked.
+    assert post(edge, other, "generic", signed, edge_headers).status_code == 200
+    assert ("app_inbound_fail", f"{row['id']}:generic") in rate_limiter._attempts
+    # The bearer hook behind the shared address, its secret short (set
+    # before the floor): its wrong tokens count, and they pause it.
+    assert len(VALUES["BEARER_SECRET"]) < 32
     for i in range(3):
         r = post(edge, row, "token", {"Authorization": f"Bearer wrong-{i}"}, edge_headers)
         assert r.status_code == 401 and "signature_mismatch" in r.text
-    r = post(edge, row, "token", {"Authorization": "Bearer wrong-3"}, edge_headers)
-    assert r.status_code == 429 and r.headers.get("retry-after")
-    # Refused before the verification: the right secret too, on that hook.
     assert post(edge, row, "token", good, edge_headers).status_code == 429
-    # Another hook of the app, and another app, are not locked.
-    assert post(edge, row, "generic", signed, edge_headers).status_code == 200
-    assert post(edge, other, "token", good, edge_headers).status_code == 200
-    assert ("app_inbound_fail", f"{row['id']}:token") in rate_limiter._attempts
-    # A distinct client counts against its own key: it locks only itself.
+    # With a secret of 32 characters or more, wrong tokens never pause it.
+    long_key = _row("longkey", inbound=INBOUND, secrets=SECRETS)
+    db_app_secrets.set_value(long_key["id"], "BEARER_SECRET", "b" * 40, "alice-sub")
+    for i in range(6):
+        r = post(edge, long_key, "token", {"Authorization": f"Bearer wrong-{i}"}, edge_headers)
+        assert r.status_code == 401 and "signature_mismatch" in r.text
+    assert post(edge, long_key, "token", {"Authorization": "Bearer " + "b" * 40}, edge_headers).status_code == 200
+    assert ("app_inbound_fail", f"{long_key['id']}:token") not in rate_limiter._attempts
+    # A distinct client counts against its own key, a bearer hook too: it locks only itself.
     a = _TC(app, client=("198.51.100.7", 40000))
     b = _TC(app, client=("198.51.100.8", 40000))
     for i in range(3):
@@ -409,6 +458,21 @@ def test_wrong_signatures_meet_the_hooks_failure_bucket(agent_tree, monkeypatch)
     assert post(edge, other, "token", good, edge_headers).status_code == 200
     assert ("app_inbound_fail", f"{other['id']}:token:ip:198.51.100.7") in rate_limiter._attempts
     lan_check.reset_state()
+
+
+def test_a_bearer_hook_s_secret_takes_32_characters_and_a_short_one_is_named(agent_tree):
+    """Where its value is set, a bearer hook's secret takes 32 characters or
+    more. One set shorter before keeps working, and the agent's status names
+    its hook (``short_bearer_hooks``)."""
+    from services.apps import app_secrets
+    row = _row(inbound=INBOUND, secrets=SECRETS)
+    assert len(VALUES["BEARER_SECRET"]) < 32
+    assert app_secrets.short_bearer_hooks(row) == ["token"]
+    r = client.put(f"/v1/apps/{row['id']}/secrets/BEARER_SECRET", json={"value": "x" * 31})
+    assert r.status_code == 400 and "32 characters or more" in r.json()["detail"], r.text
+    assert client.put(f"/v1/apps/{row['id']}/secrets/HMAC_SECRET", json={"value": "short"}).status_code == 200
+    assert client.put(f"/v1/apps/{row['id']}/secrets/BEARER_SECRET", json={"value": "y" * 32}).status_code == 200
+    assert app_secrets.short_bearer_hooks(task_store.get_app(row["id"])) == []
 
 
 def test_a_dormant_personal_app_takes_no_inbound_event(agent_tree):

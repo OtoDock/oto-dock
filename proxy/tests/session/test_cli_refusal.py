@@ -216,8 +216,8 @@ def test_the_limit_matcher_knows_both_engines_notices():
                  "You've hit your 5-hour limit · resets 3pm (UTC)",
                  "You've hit your usage limit. Upgrade to Pro or try again at 4:55 PM.",
                  "Claude AI usage limit reached|1790000000",
-                 # The usage-credits wording of the same notice (first met live 2026-10-04),
-                 # its 2.1.296 form and the org's wording on a Team or Enterprise login.
+                 # The usage-credits wording of the same notice, its 2.1.296 form and the
+                 # org's wording on a Team or Enterprise login.
                  "You're out of usage credits. Switch to another model, or manage usage "
                  "credits at claude.ai/settings/usage, to continue.",
                  "You're out of usage credits. Run /usage-credits to keep using Fable 5.1 "

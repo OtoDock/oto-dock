@@ -126,6 +126,9 @@ def registered(monkeypatch, person, tmp_path):
     )
     token_file = config.SESSIONS_DIR / f"{PROVIDER}-tokens" / username / "ws-1.json"
     assert token_file.exists()
+    # The pair the connect asked, as every working account has it.
+    from storage.identity import bearer_allowlist
+    bearer_allowlist.add_allowed(PROVIDER, "mcp.example.com", "test")
     vendor = Vendor()
     monkeypatch.setattr(ma, "_client", vendor.client)
     monkeypatch.setattr(ma, "_resolve_addresses", lambda host: ["8.8.8.8"])
@@ -454,7 +457,8 @@ class TestLockAndWrites:
     async def test_a_cancelled_tick_keeps_the_lock_and_stop_waits_for_the_write(self, registered):
         """The tick awaiting the shielded refresh is cancelled while the
         vendor call is in flight: the lock stays held, the refresh finishes
-        its write, and stop_worker waits for it."""
+        its write, and the stop's first pass waits for it after it cancelled
+        the boot's job."""
         gate = asyncio.Event()
         lock = credential_locks.get_lock(registered.sub, PROVIDER, "ws-1")
         seen = {}
@@ -478,10 +482,13 @@ class TestLockAndWrites:
                 await tick
             # the shielded refresh is still running under the lock
             assert w._inflight and lock.locked()
-            w._worker_task = asyncio.create_task(asyncio.sleep(3600))
-            stopper = asyncio.create_task(w.stop_worker())
+            import startup_jobs
+            from core import background
+            job = background.spawn(asyncio.sleep(3600), name="oauth-refresh", owner=startup_jobs.OWNER,
+                                   at_stop=background.CANCEL)
+            stopper = asyncio.create_task(startup_jobs.stop_first())
             await asyncio.sleep(0.05)
-            assert not stopper.done()
+            assert job.cancelled() and not stopper.done()
             gate.set()
             await stopper
         finally:

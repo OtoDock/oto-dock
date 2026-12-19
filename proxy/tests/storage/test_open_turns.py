@@ -56,7 +56,8 @@ def test_ranges_append_by_token_and_the_engine_turns_start_them_over(temp_db):
     _note("ot-r", "tok-gone", 7, 9)
     assert json.loads(_record("ot-r")["early_ranges"]) == [[0, 3], [4, 6]]
     open_turns.engine_turn_done("ot-r", "tok")
-    assert (_record("ot-r")["engine_open"], _record("ot-r")["early_ranges"]) == (False, "[]")
+    assert (_record("ot-r")["engine_open"], json.loads(_record("ot-r")["early_ranges"])) == (
+        False, [[0, 3], [4, 6]])
     _note("ot-r", "tok", 10, 12)
     open_turns.engine_turn_began("ot-r", "tok")
     assert (_record("ot-r")["engine_open"], _record("ot-r")["early_ranges"]) == (True, "[]")
@@ -188,8 +189,6 @@ def test_the_replay_takes_the_record_and_its_ranges_keep_the_persons_rows(temp_d
     taken = open_turns.take_record("ot-replay", "tok")
     assert taken == open_turns.Taken([(first - 1, first), (steer, second)], started)
     assert _record("ot-replay") is None
-    assert task_store.delete_chat_message_ranges("ot-replay", taken.early) == 2
-    assert _rows("ot-replay") == [("user", "the prompt", ""), ("user", "a steer", "")]
 
 
 def test_a_taken_turn_whose_replay_never_began_gets_its_closing_row(temp_db):

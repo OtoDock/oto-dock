@@ -1,5 +1,5 @@
 """Worker results carry files: the delegation MCP's ``attach_result_files``
-backend (PROJECTS.md "Result files").
+backend.
 
 A delegated worker names files of its own workspace while its run is live.
 The proxy resolves the run from the caller's session token alone, computes
@@ -34,6 +34,7 @@ import config
 from auth import roles
 from core import layout
 from core.session.visibility import SCOPE_AGENT, SCOPE_USER
+from services import path_roles
 from services.delegation import file_transfer
 from services.delegation.file_transfer import SendFilesAuthz, validate_send_path
 from services.infra import safe_fs
@@ -185,6 +186,7 @@ async def authorize(run: dict, task_row: dict, session_id: str) -> ResultAuthz:
         task_row.get("on_complete_chat_id") or None,
         task_row.get("on_complete_session_id") or "",
         created_by, scope, target_agent,
+        cap=task_row.get("role_cap") or "", run_id=run.get("id") or "",
     )
     if identity.refused:
         raise AttachRefused(
@@ -197,7 +199,7 @@ async def authorize(run: dict, task_row: dict, session_id: str) -> ResultAuthz:
             raise AttachRefused(
                 409, "The person this result reports to has no username; nothing was copied.")
     vis = await run_db(_wake_visibility, target_agent, username, identity.role,
-                       identity.person or None)
+                       identity.person or None, agents_work=identity.agents_work)
     if identity.person and vis.mount_scope == SCOPE_AGENT \
             and not roles.can_write_workspace(identity.standing):
         # The chat's mount is the agent's shared workspace (the agent became
@@ -297,6 +299,9 @@ def _classify(src_fd: int, scope_ws: str, raw_paths: list[str], *, cap: int,
         if is_engine_machinery_path(rel) or rel.endswith(".partial"):
             _skip(skipped, rel, "engine state is not a deliverable")
             continue
+        if path_roles.git_part(rel):
+            _skip(skipped, rel, "a .git folder is not a deliverable")
+            continue
         src_rel = f"{scope_ws}/{rel}"
         try:
             st = safe_fs.lstat_beneath(src_fd, src_rel)
@@ -354,7 +359,7 @@ def _walk_dir(src_fd: int, rel: str, src_rel: str, picks: list[_Pick], skipped: 
             for name in step.files:
                 entry_src = step.path(name)
                 entry = _under(rel, src_rel, entry_src)
-                if name.endswith(".partial") or is_engine_machinery_path(entry):
+                if name.endswith(".partial") or is_engine_machinery_path(entry) or path_roles.git_part(entry):
                     continue
                 try:
                     fst = safe_fs.lstat_beneath(src_fd, entry_src)

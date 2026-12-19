@@ -42,6 +42,8 @@ interface Props {
   /** Why this person cannot write in the chat now (a call writes in it, it
    *  runs on someone else's computer), "" when they can. */
   lockSentence: string
+  /** Whose turn runs on a shared chat, for everyone else (useTurnHolder). */
+  turnLine?: string
   viewedStreaming: boolean
   warming: boolean
   ws: Stream['ws']
@@ -62,7 +64,7 @@ interface Props {
 
 export default function ChatBanners({
   sessionExecutionTarget, sessionFallbackReason, offlineMachineName, engineNotice,
-  chatId, pendingEngineSwitch, targetMismatch, phoneCallActive, platformUpdating, lockSentence,
+  chatId, pendingEngineSwitch, targetMismatch, phoneCallActive, platformUpdating, lockSentence, turnLine,
   viewedStreaming, warming, ws, agentName,
   mode, model, chatActiveLayer, selectedLayer, interactive, preWarmedRef, preWarmPath,
   layers, engineSwitchBusy, engineSwitchError,
@@ -70,7 +72,7 @@ export default function ChatBanners({
 }: Props) {
   return (
     <div className={COMPOSER_INSET}>
-      <div className={COMPOSER_COLUMN}>
+      <div data-chat-banners="" className={COMPOSER_COLUMN}>
       <MachineUpdateBanner
         machineId={machineOf(sessionExecutionTarget) || null}
       />
@@ -157,6 +159,7 @@ export default function ChatBanners({
       />
 
       <ChatLockNotice sentence={lockSentence} />
+      <ChatLockNotice sentence={turnLine ?? ''} />
       </div>
     </div>
   )

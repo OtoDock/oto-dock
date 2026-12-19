@@ -121,10 +121,8 @@ class TestPumpPayerAttribution:
 
 class TestBatchUsagePayerAttribution:
     def _batch(self):
-        return {"claude-sonnet-5": {
-            "input_tokens": 100, "output_tokens": 50,
-            "cache_read": 0, "cache_write": 0,
-        }}
+        from config import RequestTokens
+        return {"claude-sonnet-5": [RequestTokens(input_tokens=100, output_tokens=50)]}
 
     def test_interactive_user_paid_bills_payer(self, monkeypatch):
         from core.session import transcript_tool_events as tte

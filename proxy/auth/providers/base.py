@@ -20,6 +20,9 @@ class AuthResult:
     requires_2fa: bool = False
     totp_session_token: str = ""  # short-lived JWT for 2FA step
     must_change_password: bool = False
+    # The account's password change time as this sign-in read it with the
+    # password (a second step's token carries it, ``auth/totp.py``).
+    password_changed_at: str = ""
     # The ID token's verified claims (OIDC): the confirm flow reads
     # ``auth_time`` and ``sub`` from them.
     id_claims: dict = field(default_factory=dict)

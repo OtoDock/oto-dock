@@ -2,13 +2,13 @@
 // the stuck-pinch machinery is unit-testable without WebGL (the same reason
 // the map math lives in layout.ts).
 //
-// The failure class this guards (live-hit 2026-08-15, "pinch randomly stops
-// working on the phone"): touch pointers get IMPLICIT pointer capture to
-// their pointerdown target, so when a CSS3D chip is torn down mid-gesture
-// (the 15s activity-poll rebuild) the browser delivers pointercancel at the
-// DETACHED node — it reaches neither the container nor document, and the
-// tracker keeps a ghost entry forever. A ghost then corrupts every later
-// pinch (distances measured against a dead point) or blocks it outright.
+// The failure this guards (a pinch that randomly stops working on a phone):
+// touch pointers get IMPLICIT pointer capture to their pointerdown target,
+// so when a CSS3D chip is torn down mid-gesture (the 15s activity-poll
+// rebuild) the browser delivers pointercancel at the DETACHED node — it
+// reaches neither the container nor document, and the tracker keeps a ghost
+// entry forever. A ghost then corrupts every later pinch (distances
+// measured against a dead point) or blocks it outright.
 
 export interface TrackedPointer {
   x: number

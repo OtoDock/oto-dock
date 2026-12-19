@@ -103,37 +103,74 @@ def test_the_start_facts_are_secret_free_and_a_narrowed_credential_rides_the_tun
     facts = _gateway_facts({"vendor": mcp_broker.SecretBundle(gateway=plain),
                             "narrowed": mcp_broker.SecretBundle(gateway=narrowed)})
     assert facts["vendor"]["tunneled"] is False and facts["narrowed"]["tunneled"] is True
+    assert facts["vendor"]["as_written"] is False and facts["narrowed"]["as_written"] is True
+    sidecar = GatewayCredential(upstream="http://localhost:8935", path="/mcp", allowlist_key="k",
+                                value="v", proxy_local=True)
+    assert _gateway_facts({"s": mcp_broker.SecretBundle(gateway=sidecar)})["s"]["as_written"] is False
     assert "xoxb-real" not in str(facts)
 
 
+def _marked_facts():
+    facts = _narrowed_facts()
+    facts["vendor"] = {**facts["vendor"], "as_written": True}
+    return facts
 
-def test_a_live_token_stays_on_the_gateway_entries_and_the_callbacks_get_their_kind():
-    """With a real session token (a fake key passes both branches unchanged):
-    every gateway entry carries the token itself, which keys the machine's
-    gateway table; a Docker tool's callback entry carries the callback
-    kind minted from it, in both formats."""
-    from auth.session_token import (
-        CALLBACK_JWT_SENTINEL_BEARER,
-        create_session_token,
-        validate_callback_token,
-        validate_session_token,
+
+def test_a_vendor_account_the_platform_forwards_carries_the_body_mark_and_a_sidecar_none():
+    """The tunnel on a paired computer passes the body of a vendor's account
+    the platform forwards as the agent wrote it: both writers mark that entry
+    alone, never a sidecar or a vendor the computer's own gateway reaches."""
+    out = _rewrite_mcp_json_for_remote(
+        {"mcpServers": _servers()}, SAT, session_id=SID, proxy_api_key=JWT, gateway=_marked_facts(),
+    )["mcpServers"]
+    assert out["vendor"]["headers"]["X-OtoDock-Body"] == "as-written"
+    assert all("X-OtoDock-Body" not in (out[k].get("headers") or {})
+               for k in ("maps", "github-mcp", "file-tools"))
+    toml = _servers_to_toml({k: {**v, "type": "streamable-http"} for k, v in _servers().items()})
+    out = _rewrite_mcp_toml_for_remote(
+        toml, SAT, session_id=SID, proxy_api_key=JWT, gateway=_marked_facts(),
     )
+    vendor_section = out.split("[mcp_servers.vendor]")[1].split("[mcp_servers.maps]")[0]
+    assert '"X-OtoDock-Body" = "as-written"' in vendor_section
+    assert out.count("X-OtoDock-Body") == 1
+
+
+def test_a_body_mark_the_writers_did_not_set_is_dropped():
+    """A manifest's, an account's or a person's own config never brings the
+    mark: the writers alone set it, whatever its case."""
+    servers = _servers()
+    for key in ("maps", "file-tools"):
+        servers[key]["headers"] = {**servers[key]["headers"], "x-otodock-body": "as-written"}
+    out = _rewrite_mcp_json_for_remote(
+        {"mcpServers": servers}, SAT, session_id=SID, proxy_api_key=JWT, gateway=_facts(),
+    )["mcpServers"]
+    assert "x-otodock-body" not in str(out).lower()
+    toml = _servers_to_toml({k: {**v, "type": "streamable-http"} for k, v in servers.items()})
+    assert "x-otodock-body" in toml.lower()
+    out = _rewrite_mcp_toml_for_remote(
+        toml, SAT, session_id=SID, proxy_api_key=JWT, gateway=_facts(),
+    )
+    assert "x-otodock-body" not in out.lower()
+
+
+
+def test_a_live_token_stays_on_the_gateway_entries_and_no_callback_token_is_made():
+    """With a real session token: every gateway entry, a Docker tool's
+    included, carries the token itself, which keys the machine's gateway
+    table, in both formats. A callback token is the door's to add on the
+    platform: the rewrite makes none."""
+    from auth.session_token import create_session_token, validate_callback_token
     real = create_session_token(SID, "personal-assistant", "sub-9")
     servers = _servers()
-    servers["file-tools"]["headers"]["Authorization"] = CALLBACK_JWT_SENTINEL_BEARER
     out = _rewrite_mcp_json_for_remote(
         {"mcpServers": servers}, SAT, session_id=SID, proxy_api_key=real, gateway=_facts(),
     )["mcpServers"]
-    for name in ("vendor", "maps", "github-mcp"):
+    for name in ("vendor", "maps", "github-mcp", "file-tools"):
         assert out[name]["headers"]["Authorization"] == f"Bearer {real}", name
-    callback = out["file-tools"]["headers"]["Authorization"].removeprefix("Bearer ")
-    assert callback != real and validate_session_token(callback) is None
-    assert validate_callback_token(callback)["sid"] == SID
     toml = _rewrite_mcp_toml_for_remote(
         _servers_to_toml({k: {**v, "type": "streamable-http"} for k, v in servers.items()}),
         SAT, session_id=SID, proxy_api_key=real, gateway=_facts(),
     )
-    assert toml.count(f'"Authorization" = "Bearer {real}"') == 3
     import re
-    others = [b for b in re.findall(r'"Authorization" = "Bearer ([^"]+)"', toml) if b != real]
-    assert len(others) == 1 and validate_callback_token(others[0])["sid"] == SID
+    bearers = re.findall(r'"Authorization" = "Bearer ([^"]+)"', toml)
+    assert bearers == [real] * 4 and validate_callback_token(real) is None

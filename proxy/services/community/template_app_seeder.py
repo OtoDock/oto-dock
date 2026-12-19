@@ -1,14 +1,17 @@
-"""Template apps seeded per member (COMMUNITY-AGENTS-REGISTRY.md "Per-user
-template apps", APPS.md "Blueprints and templates").
+"""The copies of an agent's community catalog apps.
 
-A template's ``user-apps/<slug>/`` is one folder app PER MEMBER: the
-installer's copy at install, every later member's copy on attach, from a
-seed source the install keeps at ``config/community/user-apps/<slug>/``.
-Each copy is a cold deploy — the folder, release 1, the row, no rendered
-check and no server start (the first open starts it) — approved with the
-installer's recorded consent when that consent may cover the copy
-(``admits``: the same signature, no owner-only surface, the installer's
-authority still standing), else pending on the owner's card.
+Each app an agent holds from the catalog has a record
+(``storage/apps/db_catalog_apps.py``): a template carried it, a template named
+it or a manager added it alone (``services/community/catalog_apps.py``). An
+app of kind ``agent`` is one shared copy; one of kind ``user`` is one copy
+PER MEMBER: the installer's copy at install, every later member's copy on
+attach, from the seed source the install keeps at
+``config/community/user-apps/<slug>/`` (a shared app's at
+``config/community/apps/<slug>/``). Each copy is a cold deploy — the folder,
+release 1, the row, no rendered check and no server start (the first open
+starts it) — approved with the record's consent when that consent may cover
+the copy (``admits``: the same signature, no owner-only surface, the copies
+the consent's recorded reach names), else pending on the owner's card.
 
 The attach hook runs in a worker thread at seven call sites; the deploy
 pipeline lives on the loop. So the hook ENQUEUES and one loop-side worker
@@ -26,10 +29,12 @@ import contextlib
 import json
 import logging
 import os
+import shutil
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING
 
 import config
 from auth import roles
@@ -39,22 +44,29 @@ from services.community import template_sig
 from services.community.community_agent_template_store import (
     AppItem,
     CommunityAgentTemplate,
-    TemplateValidationError,
+    app_item_from_dict,
     available_visibilities,
-    load_template_from_dict,
 )
 from storage import database as task_store
 from storage.agents import agent_store
+from storage.apps import db_catalog_apps
 from storage.pg import run_db
+
+if TYPE_CHECKING:
+    from services.community.catalog_trust import Checked
 
 logger = logging.getLogger("otodock.community-agent-installer")
 
 SEED_SUBDIR = ("config", "community", "user-apps")
+# What a seed of one copy answers (``seed_shared_copy``, ``seed_user_copy``).
+SEEDED, PENDING, FAILED = "seeded", "pending", "failed"
+SHARED_SEED_SUBDIR = ("config", "community", "apps")
+# The mark of an app a manager added alone: no template slug holds a colon.
+LONE_MARK = "app:"
 HEAL_INTERVAL_S = 60.0
 
 _loop: asyncio.AbstractEventLoop | None = None
 _queue: asyncio.Queue | None = None
-_worker: asyncio.Task | None = None
 _locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _healed: dict[tuple[str, str], float] = {}
 # (agent, owner_sub, slug) → the failure the people were told of: a copy
@@ -64,32 +76,52 @@ _failure_told: dict[tuple[str, str, str], str] = {}
 
 
 def install(loop: asyncio.AbstractEventLoop | None = None) -> None:
-    """Startup: the queue and its worker on the loop."""
-    global _loop, _queue, _worker
+    """Startup: the queue on the loop; its worker is the boot's job
+    ``template-app-seeder`` (``drain``)."""
+    global _loop, _queue
     _loop = loop or asyncio.get_running_loop()
     _queue = asyncio.Queue()
-    _worker = _loop.create_task(_drain())
 
 
-async def stop() -> None:
-    global _worker
-    if _worker is not None:
-        _worker.cancel()
-        _worker = None
+def queue_ready() -> bool:
+    """Whether ``install`` made the queue the worker drains."""
+    return _queue is not None
 
 
-def _origin(template) -> tuple[str, str]:
-    """Where a seeded copy's code came from: the template and its version
-    (a template read before the version field existed has none)."""
-    return str(getattr(template, "slug", "") or ""), str(getattr(template, "version", "") or "")
+def mark_of(record: dict) -> str:
+    """What a copy's ``template_ref`` and its seeded tasks' and triggers'
+    ``community_template`` name: the template that brought the app, else
+    ``app:<entry>`` for an app a manager added alone."""
+    return str(record.get("template") or "") or f"{LONE_MARK}{record.get('entry') or ''}"
+
+
+def _origin(record: dict) -> tuple[str, str]:
+    """Where a seeded copy's code came from: its mark and the version."""
+    return mark_of(record), str(record.get("version") or "")
+
+
+def agent_kinds(row: dict) -> set[str]:
+    """The kinds of app an agent's mode takes: a shared space takes the
+    team's apps, personal spaces the apps of each member."""
+    return set(available_visibilities(bool(row.get("collaborative", True)), row.get("default_scope") or "user"))
+
+
+def item_of(record: dict) -> AppItem:
+    """The item an agent's record of a catalog app holds."""
+    item = app_item_from_dict(dict(record.get("item") or {}), str(record.get("kind") or ""))
+    item.slug = item.slug or str(record.get("slug") or "")
+    return item
 
 
 def template_ref(template_slug: str, slug: str) -> str:
     return f"{template_slug}:{slug}"
 
 
-def seed_source_dir(agent: str, slug: str) -> Path:
-    return config.get_agent_dir(agent).joinpath(*SEED_SUBDIR) / slug
+def seed_source_dir(agent: str, slug: str, kind: str) -> Path:
+    """The stored copy of a catalog app on an agent: one folder for each
+    member's copies to be cut from, and one for a shared app."""
+    sub = SEED_SUBDIR if kind == db_catalog_apps.KIND_USER else SHARED_SEED_SUBDIR
+    return config.get_agent_dir(agent).joinpath(*sub) / slug
 
 
 class LinkedPath(ValueError):
@@ -116,8 +148,8 @@ def guard(root: Path, path: Path) -> Path:
 
 
 def write_seed_source(agent: str, item: AppItem) -> Path:
-    """The template's copy of a per-user app, kept for later members and
-    for an update: the files a release takes (``walk_tree``: no dotfiles,
+    """The stored copy of a catalog app, kept for later members, a restore
+    and an update: the files a release takes (``walk_tree``: no dotfiles,
     no ``data/``, no ``node_modules``, no links), verbatim. The copy lives
     under ``/config``, which a manager's session writes, so it is removed
     and written beneath the agents tree (``safe_fs``): a link at or above
@@ -127,7 +159,7 @@ def write_seed_source(agent: str, item: AppItem) -> Path:
     from services.infra import safe_fs
     assert item.dir is not None
     files = releases.walk_tree(item.dir)
-    dest = seed_source_dir(agent, item.slug)
+    dest = seed_source_dir(agent, item.slug, item.visibility)
     src_root, src_base = releases.tree_root(item.dir)
     dst_root, dst_base = releases.agents_rel(dest)
     safe_fs.rmtree_beneath(dst_root, dst_base, missing_ok=True)
@@ -151,6 +183,18 @@ def _blueprint(folder: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return doc if isinstance(doc, dict) else {}
+
+
+def waits_because(why: str, res: dict, username: str) -> str:
+    """Why a seeded copy waits on its card: the consent's refusal, a key
+    with no value, or a release with keys that a manager approves (the
+    owner on a personal app), since the consent stands for it only while
+    its person decides the app."""
+    from services.apps import outside_reach
+    found = why or str(res.get("consent_refused") or res.get("waiting") or "")
+    if found or res.get("brings_secrets") is not True:
+        return found
+    return outside_reach.LOWERS_OWNER if username else outside_reach.LOWERS_MANAGER
 
 
 def _refusal_reason(res: dict) -> str:
@@ -213,10 +257,11 @@ def preview_shape(app_json: dict, visibility: str, blueprint: dict | None, *,
     exists, for the install dialog's approval-card components: the raw
     manifest's blocks through the same parsers a stored row goes through,
     a ``fire_task`` button's task named from the blueprint, and whether its
-    folder holds a server (the card's media line reads it). Nothing is
-    approved, nothing is stored."""
-    from services.apps import manifest as _mf
-    from storage.db_apps import MANIFEST_BLOCKS
+    folder holds a server (the card's media line reads it), with the name
+    a person reads for each tool a setup action grades (``graded_labels``).
+    Nothing is approved, nothing is stored."""
+    from services.apps import catalog, manifest as _mf
+    from storage.apps.db_apps import MANIFEST_BLOCKS
     pseudo = {name: (json.dumps(app_json.get(name)) if app_json.get(name) not in (None, "", [], {}) else "")
               for name in (*MANIFEST_BLOCKS, "requires")}
     tasks = blueprint_task_slugs(blueprint)
@@ -228,6 +273,7 @@ def preview_shape(app_json: dict, visibility: str, blueprint: dict | None, *,
         if a.get("type") == "fire_task" and a.get("task"):
             a["task_name"] = str(tasks.get(str(a["task"]), {}).get("description") or a["task"])
         actions.append(a)
+    catalog.graded_labels(actions)
     steps = {name: {k: v for k, v in spec.items() if k in ("run", "timeout")}
              for name, spec in (app_json.get("steps") or {}).items() if isinstance(spec, dict)}
     return {
@@ -246,25 +292,53 @@ def preview_shape(app_json: dict, visibility: str, blueprint: dict | None, *,
     }
 
 
-def check_words(entry: dict) -> str:
-    """One plain line for a template check on the dialog: what consenting
-    to it lets run, and where."""
-    sections = set(entry.get("sections") or [])
-    parts = []
-    if "script" in sections:
-        parts.append("runs a script in your members' sessions, on their machines")
-    if "judge" in sections:
-        parts.append("a judge run per turn")
-    if "handler" in sections:
-        app = entry.get("handler_app") or "an app"
-        parts.append(f"sends the changed files to the app {app}")
-    if "schema" in sections:
-        parts.append("checks the answer against a schema")
-    words = "; ".join(parts)
-    applies = entry.get("applies") or []
-    if applies and len(applies) < 3:
-        words += f" (on {', '.join(applies)})"
-    return words
+def consent_lines(agent: str, template: CommunityAgentTemplate, old: CommunityAgentTemplate | None) -> dict:
+    """The apps and checks of the new version the presser consents to, in
+    the install dialog's shape, each marked new or changed against the
+    installed version (an unchanged one needs no new consent), and an app
+    marked ``adds_server`` when it has a server the installed version does
+    not run (``_installed_runs_server``)."""
+    from services.apps import app_sandbox
+    from services.checks import words
+    from services.community import community_checks
+    from services.community.catalog_apps import _installed_runs_server
+    old_apps = {a.slug: a for a in (old.apps if old else [])}
+    old_checks = {c.name: c for c in (old.checks if old else [])}
+    record = agent_store.get_community_template_data(agent) or {}
+    apps = []
+    for a in template.apps:
+        assert a.dir is not None
+        doc = json.loads((a.dir / template_sig.MANIFEST_DOC).read_text(encoding="utf-8"))
+        bp = a.blueprint or None
+        has_server = bool(app_sandbox.server_entry(a.dir))
+        row = preview_shape(doc, a.visibility, bp, has_server=has_server)
+        row["slug"] = a.slug
+        prev = old_apps.get(a.slug)
+        apps.append({
+            "slug": a.slug, "title": a.title or a.slug, "visibility": a.visibility, "sig": a.sig,
+            "owner_approval": a.owner_approval, "row": row,
+            "adds_server": has_server and not _installed_runs_server(agent, a),
+            "blueprint_tasks": [{"slug": str(t.get("slug") or ""), "description": str(t.get("description") or ""),
+                                 "prompt": str(t.get("prompt") or "")}
+                                for t in (bp or {}).get("tasks") or [] if isinstance(t, dict)],
+            "blueprint_triggers": [{"slug": str(t.get("slug") or ""), "handler": str(t.get("handler") or ""),
+                                    "description": str(t.get("description") or "")}
+                                   for t in (bp or {}).get("triggers") or [] if isinstance(t, dict)],
+            "change": "new" if prev is None else ("changed" if prev.sig != a.sig else "same"),
+        })
+    checks = []
+    for c in template.checks:
+        prev_check = old_checks.get(c.name)
+        change = "new" if prev_check is None else ("changed" if prev_check.sig != c.sig else "same")
+        if prev_check is not None:
+            change = community_checks.asks_again(agent, record, c.name) or change
+        checks.append({
+            "name": c.name, "description": str(c.doc.get("description") or ""), "mandatory": c.mandatory,
+            "applies": list(c.doc.get("applies") or []), "script": c.script_name or "", "sig": c.sig,
+            "words": words.check_words(words.summary_of(c.doc)),
+            "change": change,
+        })
+    return {"apps": apps, "checks": checks}
 
 
 # ── consent ─────────────────────────────────────────────────────────────────
@@ -272,14 +346,21 @@ def check_words(entry: dict) -> str:
 
 def record_consent(data: dict, template: CommunityAgentTemplate,
                    app_consent: dict[str, str] | None, check_consent: dict[str, str] | None,
-                   consent_by: str, *, servers: list[str] | None = None) -> list[str]:
-    """Write the installer's consent into the persisted record: an app or a
-    check whose signature the caller rendered matches what the tarball
-    holds. ``servers`` names the apps whose server the dialog showed: their
-    entry says ``server`` when the app's folder holds one (``consent_reach``).
-    Returns the names whose given signature did NOT match (they land
-    pending or offered, never approved)."""
-    from services.apps import app_sandbox
+                   consent_by: str, *, agent: str,
+                   servers: list[str] | None = None, checked: Checked | None = None,
+                   capped: bool = False) -> tuple[list[str], dict[str, dict]]:
+    """The installer's consent: a check's goes into the persisted template
+    record, an app's is returned for the app's own record
+    (``catalog_apps.given_consent``, with the copies it reaches on
+    ``agent``). Each counts only where the signature the caller rendered
+    matches what the tarball holds. ``servers`` names the apps whose server
+    the dialog showed: their entry says ``server`` when the app's folder
+    holds one (``consent_reach``). ``checked`` and ``capped`` go to each
+    app's reach (``catalog_apps.given_reach``): an update passes them, an
+    install never does. Returns the names whose given signature
+    did NOT match (they land pending or offered, never approved) and the
+    apps' entries by slug. Synchronous: it reads the person's standing."""
+    from services.community.catalog_apps import given_consent
     now = datetime.now(timezone.utc).isoformat()
     ignored: list[str] = []
     apps: dict[str, dict] = {}
@@ -288,9 +369,8 @@ def record_consent(data: dict, template: CommunityAgentTemplate,
         if not given or not consent_by:
             continue
         if given == item.sig:
-            apps[item.slug] = {"sig": item.sig, "by": consent_by, "at": now}
-            if item.slug in (servers or ()) and item.dir is not None and app_sandbox.server_entry(item.dir):
-                apps[item.slug]["server"] = True
+            apps[item.slug] = given_consent(item, given, consent_by, server=item.slug in (servers or ()),
+                                            agent=agent, checked=checked, capped=capped)
         else:
             ignored.append(f"app:{item.slug}")
     checks: dict[str, dict] = {}
@@ -302,8 +382,8 @@ def record_consent(data: dict, template: CommunityAgentTemplate,
             checks[c.name] = {"sig": c.sig, "by": consent_by, "at": now}
         else:
             ignored.append(f"check:{c.name}")
-    data["consent"] = {"apps": apps, "checks": checks}
-    return ignored
+    data["consent"] = {"checks": checks}
+    return ignored, apps
 
 
 def consent_entry(data: dict | None, kind: str, key: str) -> dict | None:
@@ -312,18 +392,42 @@ def consent_entry(data: dict | None, kind: str, key: str) -> dict | None:
 
 
 def admits(item: AppItem, entry: dict | None, agent: str, username: str,
-           owner_sub: str | None) -> tuple[str, str]:
+           owner_sub: str | None, *, manifest: dict | None = None) -> tuple[str, str]:
     """Whose consent approves this copy: ``(sub, "")``, or ``("", why
     not)``. A per-user copy that does things only its owner may approve
-    is admitted only when the consenting person IS the owner."""
+    is admitted only when the consenting person IS the owner. A consent
+    covers the copies its recorded reach names
+    (``catalog_apps.given_reach``), whoever stands now: an admin's every
+    copy, a team approver's the team's copy and their own, anyone else's
+    their own copy alone. A consent that recorded no reach counts only
+    while its person may still approve the copy. ``manifest`` is the
+    ``app.json`` of the copy about to be imported (``matched_copy``): the
+    owner's rule reads it as well as the record's mark, which an older
+    record wrote under an older rule."""
     from services.apps.manifest import sub_can_approve_surface
+    from services.community import catalog_trust
+    from services.community.catalog_apps import (
+        CONSENT_REACHES,
+        REACH_CHECKED,
+        REACH_EVERYONE,
+        REACH_TEAM,
+    )
     if entry is None:
         return "", "no consent was given for this app"
     by = str(entry.get("by") or "")
     if entry.get("sig") != item.sig or not by:
         return "", "the template changed since the consent was given"
-    if item.visibility == "user" and item.owner_approval and by != (owner_sub or ""):
+    needs_owner = item.owner_approval or (manifest is not None and template_sig.needs_owner(manifest))
+    if item.visibility == "user" and needs_owner and by != (owner_sub or ""):
         return "", "the owner approves this app on their own card"
+    reach = entry.get("reach")
+    if reach == REACH_CHECKED and not catalog_trust.still_trusted(str((entry.get("checked") or {}).get("key_id") or "")):
+        reach = REACH_TEAM
+    if reach in CONSENT_REACHES:
+        own = bool(username) and by == (owner_sub or "")
+        if reach in (REACH_EVERYONE, REACH_CHECKED) or own or (reach == REACH_TEAM and not username):
+            return by, ""
+        return "", "the person who consented could not approve this copy"
     if not sub_can_approve_surface(by, {"agent": agent, "username": username, "owner_sub": owner_sub}):
         return "", "the person who consented may no longer approve it"
     return by, ""
@@ -349,6 +453,59 @@ def copy_matches(item: AppItem, folder: Path) -> bool:
     return bool(item.sig) and sig == item.sig
 
 
+def matched_copy(item: AppItem, source: Path) -> Path | None:
+    """A private copy of the stored copy ``source`` that hashes to the
+    item's signature, or None. The stored copy lives under ``/config``,
+    which a manager's session writes, and a paired computer's file sync, so
+    what a consent approves is read from this copy and never from ``source``
+    again: the files ``walk_tree`` lists, each read beneath its root with no
+    link followed and counted against the release's caps, into a fresh
+    folder of the proxy's own, then hashed there (``copy_matches``). The
+    caller removes it (``drop_copy``). Synchronous."""
+    from core import agent_folder
+    from services.apps import releases
+    from services.infra import safe_fs
+    if not item.sig:
+        return None
+    dest: Path | None = None
+    try:
+        private = tempfile.mkdtemp(prefix="catalog-copy-")
+        dest = Path(private)
+        src_root, src_base = agent_folder.beneath_agent(source)
+        total = 0
+        for rel, _path in releases.walk_tree(source):
+            total += safe_fs.copy_file_beneath(
+                os.fspath(src_root), f"{src_base}/{rel}", private, rel,
+                max_size=releases.MAX_RELEASE_FILE_BYTES, mode=releases.RELEASE_FILE_MODE, mkdirs=True)
+            if total > releases.MAX_RELEASE_BYTES:
+                raise releases.ReleaseInvalid("the stored copy is larger than an app may be")
+        if copy_matches(item, dest):
+            return dest
+    except Exception as exc:  # noqa: BLE001  # a copy that cannot be taken is not the consented copy
+        logger.warning("catalog app %s: no private copy of its stored copy (%s: %s)",
+                       item.slug, type(exc).__name__, exc)
+    drop_copy(dest)
+    return None
+
+
+def copy_manifest(copy: Path | None) -> dict | None:
+    """The ``app.json`` of a folder ``matched_copy`` answered, None for
+    none. Synchronous."""
+    if copy is None:
+        return None
+    try:
+        doc = json.loads(template_sig.read_file(copy, template_sig.MANIFEST_DOC).decode("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def drop_copy(copy: Path | None) -> None:
+    """Remove a folder ``matched_copy`` answered. Synchronous."""
+    if copy is not None:
+        shutil.rmtree(copy, ignore_errors=True)
+
+
 COPY_CHANGED = "the template's stored copy of the app changed since the consent was given"
 
 
@@ -360,13 +517,17 @@ def consent_reach(item: AppItem | None, entry: dict | None, row: dict | None) ->
     server added to a copy that runs a release with none. An entry recorded
     before the dialogs said it covers a first copy alone, as it did. A copy
     its owner opted out of gets neither: its restore (the agent's
-    ``pin_app``, or "Take the new version") brings back an app the owner
+    ``pin_app``, or "Update this file") brings back an app the owner
     removed, so a server it brings waits on the card. ``entry`` is the
     consent the caller admitted (with none admitted, the deploy approves
-    nothing and covers nothing)."""
+    nothing and covers nothing). ``consent_recorded`` says the consent
+    holds the reach it was given with (``admits``): its copy's targets are
+    then judged alone, whoever its person is now."""
+    from services.community.catalog_apps import CONSENT_REACHES
     if item is None or (row or {}).get("template_state") == "opted_out":
-        return {"consent_tree": "", "consent_server": False}
-    return {"consent_tree": item.tree_sha, "consent_server": (entry or {}).get("server") is True}
+        return {"consent_tree": "", "consent_server": False, "consent_recorded": False}
+    return {"consent_tree": item.tree_sha, "consent_server": (entry or {}).get("server") is True,
+            "consent_recorded": (entry or {}).get("reach") in CONSENT_REACHES}
 
 
 # ── seeding ─────────────────────────────────────────────────────────────────
@@ -376,72 +537,81 @@ def _lock(agent: str, username: str, slug: str) -> asyncio.Lock:
     return _locks.setdefault((agent, username, slug), asyncio.Lock())
 
 
-async def seed_shared(agent: str, template: CommunityAgentTemplate, data: dict) -> dict:
-    """The template's shared apps, once, through the cold deploy."""
+async def seed_shared_copy(agent: str, item: AppItem, record: dict, *, hold: bool = False) -> tuple[str, str]:
+    """The shared copy of one catalog app, through the cold deploy, from
+    the folder the item was read from: ``("seeded" | "pending" | "failed",
+    detail)``. ``record`` is the app's record as it stands or as the caller
+    is about to write it (its mark, version and consent). ``hold`` parks
+    the first release for a person, whatever the consent admits."""
     from services.apps import app_blueprints
-    out: dict = {"seeded": [], "pending": [], "failed": []}
-    for item in template.apps:
-        if item.visibility != "user":
-            assert item.dir is not None
-            entry = consent_entry(data, "apps", item.slug)
-            by, why = await run_db(admits, item, entry, agent, "", None)
-            try:
-                res = await app_blueprints.import_folder(
-                    agent, "", None, item.slug, item.dir, template_slug=template.slug,
-                    tasks=list(item.blueprint.get("tasks") or []), cold=True, approve_as=by,
-                    **consent_reach(item, entry, None),
-                    template_ref=template_ref(template.slug, item.slug),
-                    triggers=list(item.blueprint.get("triggers") or []),
-                    origin=_origin(template))
-            except Exception as e:
-                logger.exception("template app %s: import failed", item.slug)
-                out["failed"].append({"slug": item.slug, "reason": str(e)})
-                continue
-            status = str(res.get("status") or "")
-            if status == app_deploy.RESULT_REFUSED:
-                out["failed"].append({"slug": item.slug, "reason": _refusal_reason(res)})
-            elif status == app_deploy.RESULT_PENDING_APPROVAL:
-                out["pending"].append({"slug": item.slug,
-                                       "reason": why or res.get("consent_refused") or res.get("waiting") or ""})
-            else:
-                out["seeded"].append(item.slug)
-    return out
+    assert item.dir is not None
+    entry = record.get("consent") or None
+    by, why = await run_db(admits, item, entry, agent, "", None)
+    try:
+        res = await app_blueprints.import_folder(
+            agent, "", None, item.slug, item.dir, template_slug=mark_of(record),
+            tasks=list(item.blueprint.get("tasks") or []), cold=True, approve_as=by,
+            **consent_reach(item, entry, None),
+            template_ref=template_ref(mark_of(record), item.slug),
+            triggers=list(item.blueprint.get("triggers") or []),
+            origin=_origin(record), hold=hold)
+    except Exception as e:
+        logger.exception("catalog app %s: import failed", item.slug)
+        return "failed", str(e)
+    status = str(res.get("status") or "")
+    if status == app_deploy.RESULT_REFUSED:
+        return "failed", _refusal_reason(res)
+    if res.get("app_id"):
+        await asyncio.to_thread(write_lineage, str(res["app_id"]), item.sig, edited=res.get("folder_changed") is True)
+    if status == app_deploy.RESULT_PENDING_APPROVAL:
+        return "pending", waits_because(why, res, "")
+    return "seeded", f"release {res.get('release')}"
 
 
-async def seed_for_install(agent: str, template: CommunityAgentTemplate, data: dict,
-                           installer_sub: str | None) -> dict:
-    """At install: the shared apps, the seed sources of the per-user apps,
-    and the installer's own copies. Awaited, so the envelope is complete."""
-    out = await seed_shared(agent, template, data)
-    out["user"] = []
-    for item in template.apps:
-        if item.visibility != "user":
+# A catalog copy's lineage in ``pinned_apps.follows``: the signature of the
+# version it took and its own release at that moment
+# (services/apps/app_follow.py reads it through services/community/catalog_apps.py).
+LINEAGE = "catalog"
+
+
+def catalog_lineage(row: dict) -> dict | None:
+    """The catalog lineage ``row`` keeps, None for none (or another kind)."""
+    try:
+        follow = json.loads(row.get("follows") or "")
+    except (TypeError, ValueError):
+        return None
+    return follow if isinstance(follow, dict) and follow.get(LINEAGE) else None
+
+
+def write_lineage(app_id: str, sig: str, *, edited: bool = False) -> None:
+    """A catalog copy that took the version of signature ``sig``: its lineage
+    at its highest release (a cut that waits for approval counts). A copy
+    that stopped following, or follows another agent's app, keeps what it
+    has. ``edited``: the copy's release is not the tree its import wrote, so
+    it stands as a copy with changes of its own (at 0, its card offers the
+    merge). Synchronous."""
+    from services.apps import releases
+    from storage.apps import db_apps
+    row = task_store.get_app(app_id)
+    if row is None:
+        return
+    held = catalog_lineage(row)
+    if (row.get("follows") and held is None) or (held or {}).get("stopped"):
+        return
+    db_apps.set_follows(app_id, json.dumps(
+        {LINEAGE: 1, "sig": sig, "copy_release": 0 if edited else releases.highest_number(row)}, sort_keys=True))
+
+
+def member_records(records: list[dict], role: str) -> list[dict]:
+    """The per-member apps a member with ``role`` gets on attach."""
+    out = []
+    for record in records:
+        if record.get("kind") != db_catalog_apps.KIND_USER:
             continue
-        try:
-            await asyncio.to_thread(write_seed_source, agent, item)
-        except Exception as e:
-            logger.exception("template app %s: seed source not written", item.slug)
-            out["failed"].append({"slug": item.slug, "reason": str(e)})
-            continue
-        if installer_sub:
-            status, detail = await seed_user_copy(agent, installer_sub, item.slug, data=data)
-            _record(out, item.slug, status, detail, key="user")
+        item = item_of(record)
+        if item.auto_create_for_new_users and (not item.roles or role in item.roles):
+            out.append(record)
     return out
-
-
-def _record(out: dict, slug: str, status: str, detail: str, *, key: str) -> None:
-    if status == "seeded":
-        out[key].append(slug)
-    elif status == "pending":
-        out["pending"].append({"slug": slug, "reason": detail})
-    elif status == "failed":
-        out["failed"].append({"slug": slug, "reason": detail})
-
-
-def user_items(template: CommunityAgentTemplate, role: str) -> list[AppItem]:
-    """The per-user apps a member with ``role`` gets on attach."""
-    return [a for a in template.apps if a.visibility == "user" and a.auto_create_for_new_users
-            and (not a.roles or role in a.roles)]
 
 
 def enqueue(agent: str, owner_sub: str, slug: str) -> bool:
@@ -454,20 +624,24 @@ def enqueue(agent: str, owner_sub: str, slug: str) -> bool:
     return True
 
 
-def enqueue_for_member(agent: str, template: CommunityAgentTemplate, owner_sub: str, role: str) -> int:
+def enqueue_for_member(agent: str, owner_sub: str, role: str) -> int:
+    """A member's copies of the agent's per-member catalog apps, queued.
+    Synchronous: the attach hook runs in a worker thread."""
     count = 0
-    for item in user_items(template, role):
-        if enqueue(agent, owner_sub, item.slug):
+    for record in member_records(db_catalog_apps.list_for_agent(agent), role):
+        if enqueue(agent, owner_sub, str(record["slug"])):
             count += 1
     return count
 
 
-async def _drain() -> None:
+async def drain() -> None:
+    """The worker: one seed job at a time, in the order queued."""
     assert _queue is not None
     while True:
         agent, owner_sub, slug = await _queue.get()
         try:
-            status, detail = await seed_user_copy(agent, owner_sub, slug)
+            status, detail = (await heal_shared_copy(agent, slug) if not owner_sub
+                              else await seed_user_copy(agent, owner_sub, slug))
             logger.info("template app %s for %s on %s: %s %s", slug, owner_sub, agent, status, detail)
         except Exception:
             logger.exception("template app %s for %s on %s: seed crashed", slug, owner_sub, agent)
@@ -475,36 +649,55 @@ async def _drain() -> None:
             _queue.task_done()
 
 
-async def seed_user_copy(agent: str, owner_sub: str, slug: str, *,
-                         data: dict | None = None) -> tuple[str, str]:
-    """One member's copy of one per-user template app: ``("seeded" |
-    "pending" | "exists" | "restored" | "kept" | "skipped" | "failed",
-    detail)``. Idempotent: an existing row of this template gets its
-    schedule rows checked and nothing else; a row the member made
-    themselves, a folder without a row, an opted-out copy and a mode that
-    offers no personal apps are left alone."""
-    from services.apps import app_blueprints, app_handlers
-    if data is None:
-        data = await asyncio.to_thread(agent_store.get_community_template_data, agent)
-    if not data:
-        return "skipped", "the agent has no template record"
+async def heal_shared_copy(agent: str, slug: str) -> tuple[str, str]:
+    """The team's copy of a catalog app brought back from its stored copy
+    under the record's consent, when it has no row and no folder (a crash
+    between the record and the copy, a copy deleted by hand)."""
+    record = await asyncio.to_thread(db_catalog_apps.get, agent, slug)
+    source = seed_source_dir(agent, slug, db_catalog_apps.KIND_AGENT)
+    if record is None or record.get("kind") != db_catalog_apps.KIND_AGENT or not source.is_dir():
+        return "skipped", "the stored copy of the app is not on this install"
+    if await asyncio.to_thread(task_store.get_app_by_slug, agent, "", slug) is not None \
+            or (config.get_agent_dir(agent) / layout.WORKSPACE / "apps" / slug).is_dir():
+        return "exists", "the team's copy is there"
+    item = item_of(record)
+    copy = await asyncio.to_thread(matched_copy, item, source)
+    if copy is None:
+        return "skipped", COPY_CHANGED
+    item.dir = copy
     try:
-        template = load_template_from_dict(data)
-    except TemplateValidationError as e:
-        return "skipped", f"the template record is unreadable: {e}"
-    item = next((a for a in template.apps if a.slug == slug and a.visibility == "user"), None)
-    if item is None:
-        return "skipped", "the template ships no per-user app of that name"
+        return await seed_shared_copy(agent, item, record)
+    finally:
+        await asyncio.to_thread(drop_copy, copy)
+
+
+async def seed_user_copy(agent: str, owner_sub: str, slug: str, *,
+                         record: dict | None = None, hold: bool = False) -> tuple[str, str]:
+    """One member's copy of one per-member catalog app: ``("seeded" |
+    "pending" | "exists" | "restored" | "kept" | "skipped" | "failed",
+    detail)``. Idempotent: an existing row of this app gets its schedule
+    rows checked and nothing else; a row the member made themselves, a
+    folder without a row, an opted-out copy and a mode that offers no
+    personal apps are left alone. ``record`` is the app's record as the
+    caller is about to write it (a template update); otherwise the stored
+    one is read. ``hold`` parks the first release for a person."""
+    from services.apps import app_blueprints, app_handlers
+    if record is None:
+        record = await asyncio.to_thread(db_catalog_apps.get, agent, slug)
+    if not record:
+        return "skipped", "the agent holds no catalog app of that name"
+    if record.get("kind") != db_catalog_apps.KIND_USER:
+        return "skipped", "the app is not one for each member"
+    item = item_of(record)
     row = await asyncio.to_thread(agent_store.get_agent, agent)
     if not row:
         return "skipped", "no such agent"
-    if "user" not in available_visibilities(bool(row.get("collaborative", True)),
-                                            row.get("default_scope") or "user"):
+    if db_catalog_apps.KIND_USER not in agent_kinds(row):
         return "skipped", "the agent's mode offers no personal apps"
     username = await asyncio.to_thread(task_store.get_username_by_sub, owner_sub) or ""
     if not username:
         return "skipped", "the member has no username"
-    ref = template_ref(template.slug, slug)
+    ref = template_ref(mark_of(record), slug)
     async with _lock(agent, username, slug):
         existing = await asyncio.to_thread(task_store.get_app_by_slug, agent, username, slug)
         agent_dir = config.get_agent_dir(agent)
@@ -524,67 +717,82 @@ async def seed_user_copy(agent: str, owner_sub: str, slug: str, *,
                               else "already seeded")
         if folder.is_dir():
             return "kept", "the member has a folder of their own under that name"
-        source = seed_source_dir(agent, slug)
+        source = seed_source_dir(agent, slug, db_catalog_apps.KIND_USER)
         if not source.is_dir():
-            return "skipped", "the template's copy of the app is not on this install"
-        entry = consent_entry(data, "apps", slug)
-        by, why = await run_db(admits, item, entry, agent, username, owner_sub)
-        if by and not await asyncio.to_thread(copy_matches, item, source):
-            by, why = "", COPY_CHANGED
+            return "skipped", "the stored copy of the app is not on this install"
+        entry = record.get("consent") or None
+        copy = await asyncio.to_thread(matched_copy, item, source)
         try:
-            res = await app_blueprints.import_folder(
-                agent, username, owner_sub, slug, source, template_slug=template.slug,
-                tasks=_blueprint_tasks(source), cold=True, approve_as=by, **consent_reach(item, entry, None),
-                template_ref=ref,
-                triggers=_blueprint_triggers(source), origin=_origin(template))
-        except Exception as e:
-            reason = str(e)
-            logger.exception("template app %s for %s: seed failed", slug, username)
-            await _notify_failed(agent, owner_sub, item, reason)
-            return "failed", reason
+            manifest = await asyncio.to_thread(copy_manifest, copy)
+            by, why = await run_db(admits, item, entry, agent, username, owner_sub, manifest=manifest)
+            if by and copy is None:
+                by, why = "", COPY_CHANGED
+            read = copy or source
+            try:
+                res = await app_blueprints.import_folder(
+                    agent, username, owner_sub, slug, read, template_slug=mark_of(record),
+                    tasks=_blueprint_tasks(read), cold=True, approve_as=by, **consent_reach(item, entry, None),
+                    template_ref=ref,
+                    triggers=_blueprint_triggers(read), origin=_origin(record), hold=hold)
+            except Exception as e:
+                reason = str(e)
+                logger.exception("template app %s for %s: seed failed", slug, username)
+                await _notify_failed(agent, owner_sub, item, reason)
+                return "failed", reason
+        finally:
+            await asyncio.to_thread(drop_copy, copy)
     status = str(res.get("status") or "")
     if status == app_deploy.RESULT_REFUSED:
         reason = _refusal_reason(res)
         await _notify_failed(agent, owner_sub, item, reason)
         return "failed", reason
     _failure_told.pop((agent, owner_sub, slug), None)
+    if res.get("app_id"):
+        await asyncio.to_thread(write_lineage, str(res["app_id"]), item.sig, edited=res.get("folder_changed") is True)
     await _notify_triggers_skipped(agent, owner_sub, item, res.get("triggers") or {})
     if status == app_deploy.RESULT_PENDING_APPROVAL:
-        return "pending", why or str(res.get("consent_refused") or res.get("waiting") or "")
+        return "pending", waits_because(why, res, username)
     return "seeded", f"release {res.get('release')}"
 
 
 async def restore(row: dict) -> dict:
-    """The pin hook's restore of an opted-out or unpinned template copy:
-    the row comes back from the template's copy through the same seed."""
+    """The pin hook's restore of an opted-out or unpinned copy of a
+    per-member catalog app: the row comes back from the stored copy through
+    the same seed."""
     from services.apps import app_blueprints
     agent = row["agent"]
     slug = row["slug"]
     username = row.get("username") or ""
-    data = await asyncio.to_thread(agent_store.get_community_template_data, agent)
-    template = load_template_from_dict(data) if data else None
-    item = next((a for a in (template.apps if template else []) if a.slug == slug), None)
-    source = seed_source_dir(agent, slug) if username else None
-    if item is None or source is None or not source.is_dir():
+    record = await asyncio.to_thread(db_catalog_apps.get, agent, slug)
+    source = seed_source_dir(agent, slug, db_catalog_apps.KIND_USER) if username else None
+    if record is None or record.get("kind") != db_catalog_apps.KIND_USER or source is None \
+            or not source.is_dir():
         from fastapi import HTTPException
         raise HTTPException(status_code=400,
-                            detail=f"the template's copy of '{slug}' is not on this install")
-    entry = consent_entry(data, "apps", slug)
-    by, _why = await run_db(admits, item, entry, agent, username, row.get("owner_sub"))
-    if by and not await asyncio.to_thread(copy_matches, item, source):
-        by = ""
-    async with _lock(agent, username, slug):
-        # The import's upsert clears the state and unhides the row itself;
-        # an import that fails leaves the opt-out as it was.
-        tpl = cast("CommunityAgentTemplate", template)
-        res = await app_blueprints.import_folder(
-            agent, username, row.get("owner_sub"), slug, source, template_slug=tpl.slug,
-            tasks=_blueprint_tasks(source), cold=True, approve_as=by, **consent_reach(item, entry, row),
-            template_ref=row.get("template_ref") or template_ref(tpl.slug, slug),
-            triggers=_blueprint_triggers(source), origin=_origin(tpl))
+                            detail=f"the stored copy of '{slug}' is not on this install")
+    item = item_of(record)
+    entry = record.get("consent") or None
+    copy = await asyncio.to_thread(matched_copy, item, source)
+    try:
+        manifest = await asyncio.to_thread(copy_manifest, copy)
+        by, _why = await run_db(admits, item, entry, agent, username, row.get("owner_sub"), manifest=manifest)
+        if copy is None:
+            by = ""
+        read = copy or source
+        async with _lock(agent, username, slug):
+            # The import's upsert clears the state and unhides the row itself;
+            # an import that fails leaves the opt-out as it was.
+            res = await app_blueprints.import_folder(
+                agent, username, row.get("owner_sub"), slug, read, template_slug=mark_of(record),
+                tasks=_blueprint_tasks(read), cold=True, approve_as=by, **consent_reach(item, entry, row),
+                template_ref=row.get("template_ref") or template_ref(mark_of(record), slug),
+                triggers=_blueprint_triggers(read), origin=_origin(record))
+    finally:
+        await asyncio.to_thread(drop_copy, copy)
     if res.get("app_id"):
         await asyncio.to_thread(resume_copy_triggers, str(res["app_id"]))
-    res["restored"] = "brought back from the template's copy"
+        await asyncio.to_thread(write_lineage, str(res["app_id"]), item.sig, edited=res.get("folder_changed") is True)
+    res["restored"] = "brought back from the stored copy"
     return res
 
 
@@ -606,8 +814,9 @@ async def on_user_removed(agent: str, sub: str) -> int:
 
 def heal_missing(agent: str, viewer_sub: str, username: str) -> int:
     """From the apps list: a member whose copy never landed (a crash
-    mid-loop, a restore) gets it enqueued again, at most once a minute per
-    viewer. Synchronous — the list route runs it off the loop."""
+    mid-loop, a restore) gets it enqueued again, and so does the team's copy
+    of an app that has a stored copy and no row and no folder, at most once
+    a minute per viewer. Synchronous — the list route runs it off the loop."""
     if not username or not viewer_sub:
         return 0
     key = (agent, viewer_sub)
@@ -616,24 +825,33 @@ def heal_missing(agent: str, viewer_sub: str, username: str) -> int:
     if last is not None and now - last < HEAL_INTERVAL_S:
         return 0
     _healed[key] = now
-    data = agent_store.get_community_template_data(agent)
-    if not data:
+    records = db_catalog_apps.list_for_agent(agent)
+    if not records:
         return 0
-    try:
-        template = load_template_from_dict(data)
-    except TemplateValidationError:
-        return 0
-    # The row alone: the template names per-agent roles, never the platform one.
+    # The row alone: an app names per-agent roles, never the platform one.
     role = roles.row_role(task_store.get_user_agent_roles(viewer_sub), agent)
     if not role:
         return 0
     count = 0
-    for item in user_items(template, role):
-        if task_store.get_app_by_slug(agent, username, item.slug) is not None:
+    for record in records:
+        slug = str(record["slug"])
+        if record.get("kind") != db_catalog_apps.KIND_AGENT or task_store.get_app_by_slug(agent, "", slug) is not None:
             continue
-        if (layout.user_dir(config.get_agent_dir(agent), username) / layout.WORKSPACE / "apps" / item.slug).is_dir():
+        # A team's copy installed under 2.0 has no stored copy until its
+        # first update: nothing to heal from.
+        if not seed_source_dir(agent, slug, db_catalog_apps.KIND_AGENT).is_dir():
             continue
-        if enqueue(agent, viewer_sub, item.slug):
+        if (config.get_agent_dir(agent) / layout.WORKSPACE / "apps" / slug).is_dir():
+            continue
+        if enqueue(agent, "", slug):
+            count += 1
+    for record in member_records(records, role):
+        slug = str(record["slug"])
+        if task_store.get_app_by_slug(agent, username, slug) is not None:
+            continue
+        if (layout.user_dir(config.get_agent_dir(agent), username) / layout.WORKSPACE / "apps" / slug).is_dir():
+            continue
+        if enqueue(agent, viewer_sub, slug):
             count += 1
     return count
 

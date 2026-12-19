@@ -17,9 +17,9 @@ INFO line, numbers only: the top two languages, the model's time and how
 far the reading trails the feed (a reading every half second of voice until
 the final, at most ``MAX_VOICED_S`` of it).
 
-One identifier worker per process (``_executor``): at this box's speed a
-3 s window costs about 0.4 s, so one worker keeps up with about two calls
-deciding at once; on AVX2 hardware several times that. A run that waited in
+One identifier worker per process (``_executor``): on a processor without
+AVX2 a 3 s window costs about 0.4 s, so one worker keeps up with about two
+calls deciding at once; on AVX2 hardware several times that. A run that waited in
 the worker's queue until it was stale is skipped before the model runs, so
 a busy worker spends no time on readings nobody applies.
 """

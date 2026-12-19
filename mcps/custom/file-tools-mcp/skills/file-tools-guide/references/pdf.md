@@ -19,7 +19,8 @@ check.
   plain text and named in the result.
 - A fillable form: write it in HTML with inputs (text, textarea, checkbox,
   radio, select) and pass `form_fields: true`; each input becomes a field
-  named by its name attribute.
+  named by its name attribute. The person cannot fill the form in the chat's
+  preview. They download it to fill it, or you fill it with `fill_form`.
 - For a document the person will edit later, write a Word file with
   `write_docx` and convert it with `convert_document` when they need the
   PDF. A PDF made from Markdown is for reading, not for editing.
@@ -94,8 +95,9 @@ and `y` taken from the read.
   file. Pages with no text layer are reported as scanned.
 - **Scanned pages**: read them with your own eyes through
   `screenshot_document`, up to ten pages a call; `dpi: 300` for
-  handwriting and fine print. A call can stop short on its picture budget;
-  the result names the page to continue from. Pages count from 1.
+  handwriting and fine print. A call can stop short on its picture budget
+  or on its time. The result names the page to continue from. Pages count
+  from 1.
 - `ocr` in `edit_pdf` makes printed text searchable. It never reads
   handwriting. Always set `language` (`ell` for Greek, `ell+eng` for Greek
   and English): the default English misreads other alphabets. A long

@@ -135,8 +135,10 @@ must keep working:
   service and the MCPs exchange with the proxy stay compatible.
 - A change to the code the satellite runs (a re-vendored module included)
   bumps `SATELLITE_VERSION` in `satellite/config.py`: paired machines update
-  to it. `MIN_SATELLITE_VERSION` moves only for a break in the wire
-  protocol.
+  to it. A major release raises `MIN_SATELLITE_VERSION` to its own
+  `SATELLITE_VERSION`. Any release may raise it when it removes a path older
+  satellites need, or when a security rule holds only in the machine's own
+  program.
 
 Internal code has no such promise: replace it outright, without a
 deprecated twin or a fallback.

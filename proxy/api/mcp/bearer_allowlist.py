@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth.providers import UserContext, get_current_user, require_admin, require_user
-from services.mcp import mcp_registry
+from services.mcp import mcp_registry, tool_envs
 
 router = APIRouter(dependencies=[Depends(require_user)])
 
@@ -67,11 +67,16 @@ async def add_bearer_allowlist(
     body: AddBearerAllowlistRequest,
     user: UserContext = Depends(get_current_user),
 ):
-    """Approve a (provider, host_pattern) pair. Idempotent on conflict."""
+    """Approve a (provider, host_pattern) pair: one address, or addresses
+    inside one domain (``bearer_allowlist.pattern_refusal``, 400 with its
+    sentence). Idempotent on conflict."""
     require_admin(user)
     from storage.identity import bearer_allowlist
     if not body.provider_id.strip() or not body.host_pattern.strip():
-        raise HTTPException(400, "provider_id and host_pattern required")
+        raise HTTPException(400, "Enter the provider and the host pattern.")
+    refusal = bearer_allowlist.pattern_refusal(body.host_pattern.strip())
+    if refusal:
+        raise HTTPException(400, refusal)
     added_by = "api-key" if user.is_api_key else user.sub
     row_id = await asyncio.to_thread(
         bearer_allowlist.add_allowed,
@@ -99,6 +104,10 @@ async def remove_bearer_allowlist(
         if mcp_registry.get_manifest(row["source"]) is not None:
             raise HTTPException(409, f"This address belongs to the MCP {row['source']}. "
                                      "Turn the MCP off or remove it to take it away.")
+        # A tool the start could not read keeps its rows for its return.
+        if row["source"] in tool_envs.unreadable_names():
+            raise HTTPException(409, f"{tool_envs.unreadable_reason(row['source'])} "
+                                     "Its addresses stay until then.")
         await asyncio.to_thread(bearer_allowlist.forget_mcp, row["source"])
     elif not await asyncio.to_thread(bearer_allowlist.delete_allowed, row_id):
         raise HTTPException(404, "Allowlist entry not found")

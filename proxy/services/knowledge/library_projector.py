@@ -32,7 +32,7 @@ base row means the SOURCE deleted it → the mirror copy is removed (kept in
 the recover-bin only if it diverged from the base); no base row means a
 genuinely new mirror file → adopted (RW) or captured+removed (RO).
 
-Guards (the satellite delete-attribution incident class stays closed):
+Guards (no copy that went missing reads as a person's delete):
 - MASS-DELETE GUARD — one reconcile pass never propagates more deletes
   from one consumer's mirror than ``max(MASS_DELETE_MIN,
   MASS_DELETE_FRACTION × tracked files)`` of that library: a wiped or
@@ -90,7 +90,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import config
-from core import agent_folder, layout
+from core import agent_folder, file_hash, layout
 from core.background import spawn
 from services.infra import safe_fs
 from services.infra.path_confinement import join_under
@@ -176,14 +176,12 @@ def _beneath(path: Path) -> tuple[Path, str]:
     return agent_folder.beneath_agent(path)
 
 
-def _hash_file(path: Path) -> str:
-    """sha256 of a regular file reached with no symlink followed (a link
-    raises, an ``OSError`` the callers already treat as "skip")."""
-    h = hashlib.sha256()
+def _bare_hash(path: Path) -> str:
+    """The hash of a regular file reached with no symlink followed (a link
+    raises, an ``OSError`` the callers already treat as "skip"), as this
+    module's rows hold it: the hex alone."""
     with safe_fs.open_file_for_read(*_beneath(path)) as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return file_hash.bare(file_hash.hash_fd(f.fileno()))
 
 
 def _walk_rel(root: Path, *, prune_top: bool = True) -> dict[str, os.stat_result] | None:
@@ -339,16 +337,16 @@ async def _fan_out(agent_slug: str, rel_path: str, path: Path | None) -> None:
 
 def _capture_and_log(agent_slug: str, rel_path: str, path: Path, reason: str) -> None:
     try:
-        content = safe_fs.read_bytes_beneath(
-            *_beneath(path), max_size=config.RECOVER_BIN_MAX_BYTES,
-        )
+        fd, st = safe_fs.open_regular_for_read(*_beneath(path))
     except OSError:
-        return  # a link, a special file or one over the bin's cap: nothing to keep
+        return  # a link or a special file: nothing to keep
     try:
-        recover_bin_store.capture(agent_slug, rel_path, content, reason)
+        recover_bin_store.capture(agent_slug, rel_path, fd, reason, size=st.st_size)
     except Exception:
         logger.exception("library recover-bin capture failed: %s/%s",
                          agent_slug, rel_path)
+    finally:
+        os.close(fd)
 
 
 class _BaseBook:
@@ -422,8 +420,8 @@ def _sync_pair_files(src_file: Path, mir_file: Path, *, writable: bool,
 
     The library's ``bulletin/`` subtree gets NO special-casing since 1.5:
     a writable attachment covers bulletin authorship like any other
-    library content (operator decision 2026-08-28); read-only mirrors
-    keep the capture+heal behavior for every path, bulletins included.
+    library content; read-only mirrors keep the capture+heal behavior
+    for every path, bulletins included.
 
     Jobs are ``(agent_slug, rel_path, path-or-None)`` — path None = delete.
     """
@@ -520,11 +518,11 @@ def _sync_pair_files(src_file: Path, mir_file: Path, *, writable: bool,
         # Converged pair. Record the base once (hash) when it is missing or
         # stale; steady state costs a stat per side, no reads.
         if not _matches_base(src_st, base):
-            _set(_hash_file(src_file), src_st)
+            _set(_bare_hash(src_file), src_st)
         return jobs, False
     if src_st.st_size == mir_st.st_size:
-        src_hash = _hash_file(src_file)
-        if src_hash == _hash_file(mir_file):
+        src_hash = _bare_hash(src_file)
+        if src_hash == _bare_hash(mir_file):
             if int(src_st.st_mtime) != int(mir_st.st_mtime):
                 _touch(mir_file, src_st)
             _set(src_hash, src_st)
@@ -598,7 +596,7 @@ async def reconcile_source(source_agent: str) -> None:
                     if base is None or src_map[lib_rel].st_size != base["base_size"]:
                         continue
                     try:
-                        if _hash_file(lib_src_root / lib_rel) == base["base_hash"]:
+                        if _bare_hash(lib_src_root / lib_rel) == base["base_hash"]:
                             deliberate.add(lib_rel)
                     except OSError:
                         continue

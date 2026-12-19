@@ -1,11 +1,13 @@
-"""A chat lane a person delegated from their own chat is built with the
-chat's tool context (``task_config_builder.attended_chat_worker``): the MCPs
-whose manifests leave out ``task`` (the agent's settings, the agent creator,
-the MCP catalog, location) load in it, the prompt lists them, and the
-shared-chat context keeps the person's own settings tool out. Every other
-run keeps the task context: a scheduled task, a task-surface worker, a lane
-whose round a task, a call or another lane delegated, an agent-scope lane,
-and a delegator below the editor tier."""
+"""A chat lane a person delegated from their own chat, by a turn they
+typed, is built with the chat's tool context
+(``task_config_builder.attended_chat_worker``): the MCPs whose manifests
+leave out ``task`` (the agent's settings, the agent creator, the MCP
+catalog, location) load in it, the prompt lists them, and the shared-chat
+context keeps the person's own settings tool out. Every other run keeps the
+task context: a scheduled task, a task-surface worker, a lane whose round a
+task, a call, another lane or a turn nobody typed delegated (it still runs
+as its person), an agent-scope lane, and a delegator below the editor
+tier."""
 from __future__ import annotations
 
 import json
@@ -34,8 +36,14 @@ def _chat(chat_id: str, owner: str = PERSON, **fields) -> str:
 
 
 def _lane(parent_chat_id: str | None, *, scope: str = "user", created_by: str = PERSON,
-          task_type: str | None = None, target: str = "lane-chat"):
+          task_type: str | None = None, target: str = "lane-chat", typed: bool = True):
+    """The lane's round; ``typed``: its person typed the turn that
+    delegated it (the spawn route's stamp on its row)."""
     from services.scheduler import task_kinds
+    from storage import database as task_store
+    task_store.create_dynamic_task(
+        "dyn-lane", AGENT, "lane", "do the work", "cli", task_type or task_kinds.DELEGATE,
+        None, None, None, 600, created_by, target_chat_id=target, attended_by_turn=typed)
     return SimpleNamespace(
         scope=scope, created_by=created_by, task_type=task_type or task_kinds.DELEGATE,
         target_chat_id=target, parent_chat_id=parent_chat_id, agent=AGENT,
@@ -56,13 +64,15 @@ def test_a_lane_from_the_persons_own_chat_is_attended(rig):
 
 @pytest.mark.parametrize("case", [
     "task-chat", "phone-chat", "worker-chat", "another-persons-chat", "no-parent",
-    "missing-parent", "agent-scope", "task-surface", "scheduled-task",
+    "missing-parent", "agent-scope", "task-surface", "scheduled-task", "a-turn-nobody-typed",
 ])
-def test_every_other_round_keeps_the_task_context(rig, case):
+def test_every_other_round_keeps_the_task_context(rig, case, monkeypatch):
+    from services.phone import call_chats
     from services.scheduler import task_kinds
     _chat("own-chat")
     _chat("task-run1")
     _chat("phone-1", source_type="phone")
+    monkeypatch.setitem(call_chats._held, "phone-1", "sid-call")   # a call holds the person's chat
     _chat("lane-a", origin="delegated", delegate_role="worker", parent_chat_id="own-chat")
     _chat("max-chat", owner="user-manager")
     task = {
@@ -75,6 +85,8 @@ def test_every_other_round_keeps_the_task_context(rig, case):
         "agent-scope": lambda: _lane("own-chat", scope="agent"),
         "task-surface": lambda: _lane("own-chat", target="task-run2"),
         "scheduled-task": lambda: _lane("own-chat", task_type=task_kinds.SCHEDULED),
+        # A woken turn of the person's own chat (a result, a scheduled wake).
+        "a-turn-nobody-typed": lambda: _lane("own-chat", typed=False),
     }[case]()
     assert not _attended(task)
 
@@ -98,6 +110,19 @@ def test_the_builder_gives_the_attended_lane_the_chats_context(rig):
     assert mcp["task_mode"] is True and mcp["chat_worker"] is True and mcp["shared_chat"] is True
     prompt = _calls(rig, "build_agent_prompt")
     assert prompt["client_type"] == "dashboard" and prompt["shared_chat"] is True
+
+
+def test_a_side_chat_opened_from_a_result_runs_as_its_person_with_the_task_tools(rig):
+    """A turn nobody typed in the person's own chat (a worker's result woke
+    it) opens a chat lane: the lane keeps the task context, so the tools
+    only an attended lane gets stay out, and it still runs as the person."""
+    from core.config.task_config_builder import build_task_agent_config
+    _chat("own-chat")
+    run(build_task_agent_config(AGENT, _lane("own-chat", typed=False), "sid-lane-woken"))
+    call = [c for c in rig.calls if c["call"] == "build_session_mcp_config"][-1]
+    assert call["args"][1] == PERSON
+    assert call["kwargs"]["chat_worker"] is False and call["kwargs"]["shared_chat"] is False
+    assert _calls(rig, "build_agent_prompt")["client_type"] == "task"
 
 
 def test_the_builder_keeps_a_task_run_in_the_task_context(rig):

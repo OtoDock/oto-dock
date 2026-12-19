@@ -52,9 +52,10 @@ _VER_RE = re.compile(r"(\d+\.\d+\.\d+)")
 # Per-user npm prefix the reconcile falls back to when the GLOBAL prefix
 # isn't writable by the service user — the normal state on Linux with the
 # NodeSource packages (prefix ``/usr``, root-owned; the satellite runs
-# sudo-less). Windows/macOS npm prefixes are user-writable, so the fallback
-# never fires there. ``ensure_user_npm_bin_on_path`` (called at satellite
-# startup) makes binaries installed here resolvable by every spawn.
+# sudo-less), and on a Mac whose Homebrew belongs to another account (the
+# installer leaves the CLIs to this road there). Windows' prefix is the
+# user's own. ``ensure_user_npm_bin_on_path`` (called at satellite startup)
+# makes binaries installed here resolvable by every spawn.
 _USER_NPM_PREFIX = Path.home() / ".npm-global"
 
 # cli_pins key -> (npm package, bin name on PATH) — each engine's row.
@@ -424,8 +425,9 @@ def _npm_install(pkg: str, version: str) -> bool:
     """Install/upgrade an npm-global package to the EXACT version. Fail-open.
 
     Tries the global prefix first (works when it's user-writable: Windows,
-    macOS, a preconfigured user prefix). On failure — the sudo-less service
-    can't write NodeSource's root-owned ``/usr`` prefix — retries into the
+    a Mac's own Homebrew, a preconfigured user prefix). On failure — the
+    sudo-less service can't write NodeSource's root-owned ``/usr`` prefix,
+    or another account's Homebrew on a Mac — retries into the
     per-user ``~/.npm-global`` prefix, whose ``bin/`` is on PATH via
     ``ensure_user_npm_bin_on_path``.
     """

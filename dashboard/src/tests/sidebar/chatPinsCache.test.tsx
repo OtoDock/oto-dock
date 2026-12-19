@@ -142,7 +142,7 @@ describe('useSetChatPinned', () => {
     await act(async () => {
       await result.current.mutateAsync({ chatId: 'a', pinned: true }).catch((e: Error) => { message = e.message })
     })
-    expect(message).toBe('Chat not found')
+    expect(message).toBe('Chat not found.')
     expect(qc.getQueryData<ChatList>(['chats', 'dev'])?.chats[0].pinned).toBe(false)
   })
 })

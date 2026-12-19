@@ -61,3 +61,42 @@ def test_adoption_insertion_and_removal_still_write(temp_db):
     # The registry drops one: the stale built-in is deleted.
     assert store.sync_builtin_models(LAYER, _registry()) == 1
     assert all(m["model_id"] != "claude-test-2" for m in store.list_models(layer=LAYER))
+
+
+def _two(first: str, second: str) -> list[dict]:
+    rows = _registry(value=first, label=first)
+    return [*rows, {**rows[1], "value": second, "label": second}]
+
+
+SUCCESSORS = {"claude-test-1": "claude-test-2", "claude-test-0": "claude-test-1"}
+
+
+def test_a_new_successor_keeps_the_admins_off(temp_db):
+    store.sync_builtin_models(LAYER, _registry(), SUCCESSORS)
+    store.update_model(_row()["id"], enabled=False)
+    # The successor ships with its predecessor still listed, then the predecessor leaves.
+    store.sync_builtin_models(LAYER, _two("claude-test-1", "claude-test-2"), SUCCESSORS)
+    assert _row("claude-test-2")["enabled"] is False
+    store.sync_builtin_models(LAYER, _registry(value="claude-test-2", label="claude-test-2"), SUCCESSORS)
+    assert _row("claude-test-2")["enabled"] is False
+
+
+def test_a_successor_already_there_keeps_its_own_switch(temp_db):
+    store.sync_builtin_models(LAYER, _two("claude-test-1", "claude-test-2"), SUCCESSORS)
+    store.update_model(_row()["id"], enabled=False)
+    store.sync_builtin_models(LAYER, _registry(value="claude-test-2", label="claude-test-2"), SUCCESSORS)
+    assert _row("claude-test-2")["enabled"] is True
+
+
+def test_a_successor_at_the_end_of_a_chain_takes_the_switch_of_the_row_it_replaces(temp_db):
+    store.sync_builtin_models(LAYER, _registry(value="claude-test-0", label="claude-test-0"), SUCCESSORS)
+    store.update_model(_row("claude-test-0")["id"], enabled=False)
+    store.sync_builtin_models(LAYER, _registry(value="claude-test-2", label="claude-test-2"), SUCCESSORS)
+    assert _row("claude-test-2")["enabled"] is False
+
+
+def test_a_successor_of_two_rows_is_on_when_either_was_on(temp_db):
+    store.sync_builtin_models(LAYER, _two("claude-test-0", "claude-test-1"), SUCCESSORS)
+    store.update_model(_row("claude-test-0")["id"], enabled=False)
+    store.sync_builtin_models(LAYER, _registry(value="claude-test-2", label="claude-test-2"), SUCCESSORS)
+    assert _row("claude-test-2")["enabled"] is True

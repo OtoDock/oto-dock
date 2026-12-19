@@ -1,0 +1,42 @@
+{
+ "platform 1": [
+  "Recover a file",
+  "The version of “file-1.md” in OtoDock differed from the one on studio-pc, so it is kept in the Recover bin."
+ ],
+ "platform 2": [
+  "Recover files",
+  "The versions of 2 files in OtoDock differed from the ones on studio-pc, so they are kept in the Recover bin: file-1.md and file-2.md."
+ ],
+ "platform 3": [
+  "Recover files",
+  "The versions of 3 files in OtoDock differed from the ones on studio-pc, so they are kept in the Recover bin: file-1.md, file-2.md and file-3.md."
+ ],
+ "platform 4": [
+  "Recover files",
+  "The versions of 4 files in OtoDock differed from the ones on studio-pc, so they are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 1 more."
+ ],
+ "platform 7": [
+  "Recover files",
+  "The versions of 7 files in OtoDock differed from the ones on studio-pc, so they are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 4 more."
+ ],
+ "satellite 1": [
+  "Recover a file",
+  "The version of “file-1.md” on studio-pc differed from the one in OtoDock, so it is kept in the Recover bin."
+ ],
+ "satellite 2": [
+  "Recover files",
+  "The versions of 2 files on studio-pc differed from the ones in OtoDock, so they are kept in the Recover bin: file-1.md and file-2.md."
+ ],
+ "satellite 3": [
+  "Recover files",
+  "The versions of 3 files on studio-pc differed from the ones in OtoDock, so they are kept in the Recover bin: file-1.md, file-2.md and file-3.md."
+ ],
+ "satellite 4": [
+  "Recover files",
+  "The versions of 4 files on studio-pc differed from the ones in OtoDock, so they are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 1 more."
+ ],
+ "satellite 7": [
+  "Recover files",
+  "The versions of 7 files on studio-pc differed from the ones in OtoDock, so they are kept in the Recover bin: file-1.md, file-2.md, file-3.md and 4 more."
+ ]
+}

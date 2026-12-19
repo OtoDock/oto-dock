@@ -6,11 +6,9 @@ This worker periodically scans for subscriptions whose ``expires_at`` is
 within a configurable lead time and calls the manifest's
 ``registration.renew`` template to extend them.
 
-Lifecycle mirrors ``oauth_refresh_worker.py`` exactly:
-  * Started from ``proxy/app.py`` lifespan AFTER ``mcp_registry.scan_manifests()``
-  * Cancelled BEFORE ``_shutdown_sessions``
-  * Module-global ``_worker_task`` handle; ``start_worker``/``stop_worker``
-    are both idempotent.
+Lifecycle mirrors ``oauth_refresh_worker.py`` exactly: the boot's job
+``subscription-renewer`` (``startup_jobs``), started after
+``mcp_registry.scan_manifests()`` and stopped before ``_shutdown_sessions``.
 
 Failure modes:
   * Vendor 401 (token revoked) → row → ``renew_failed``, last_error set.
@@ -25,7 +23,6 @@ Single-replica only for v1.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from datetime import datetime, timezone
 
@@ -41,38 +38,13 @@ _INTERVAL_SECONDS = 300
 # Wake renewal when expires_at is within this many seconds of now.
 _RENEW_LEAD_TIME = 24 * 60 * 60  # 24 hours
 
-# Module-level handle so app.py can cancel cleanly on shutdown.
-_worker_task: asyncio.Task | None = None
-
-
-def start_worker() -> asyncio.Task:
-    """Spawn the renewer task. Idempotent."""
-    global _worker_task
-    if _worker_task and not _worker_task.done():
-        return _worker_task
-    _worker_task = asyncio.create_task(_renew_loop(), name="subscription-renewer")
+async def renew_loop() -> None:
+    """Main loop. Sleeps first so the proxy can finish boot before the
+    first tick (matches oauth_refresh_worker.py)."""
     logger.info(
         "subscription renewer started (interval=%ds, lead=%ds)",
         _INTERVAL_SECONDS, _RENEW_LEAD_TIME,
     )
-    return _worker_task
-
-
-async def stop_worker() -> None:
-    """Cancel + await the worker. Idempotent; safe during shutdown."""
-    global _worker_task
-    if not _worker_task:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await _worker_task
-    _worker_task = None
-    logger.info("subscription renewer stopped")
-
-
-async def _renew_loop() -> None:
-    """Main loop. Sleeps first so the proxy can finish boot before the
-    first tick (matches oauth_refresh_worker.py)."""
     while True:
         try:
             await asyncio.sleep(_INTERVAL_SECONDS)

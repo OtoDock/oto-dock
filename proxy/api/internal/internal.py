@@ -134,6 +134,38 @@ async def internal_work(
     return drain.work()
 
 
+@router.post("/v1/internal/users/sign-out-everywhere")
+async def internal_sign_out_everywhere(
+    request: Request,
+    user: UserContext | None = Depends(get_current_user),
+):
+    """The admin command's "sign out everywhere": the Users page's function,
+    from this machine with the master key. Body: {"sub": ..., "at": the
+    command's instant}. ``at`` only says whether an earlier ask landed: a
+    caller's value never becomes an epoch. Answers once the sign-ins ended;
+    the running chats close after."""
+    _require_admin_command(request, user)
+    import asyncio
+
+    from api.auth.sign_ins import end_every_sign_in
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or not isinstance(body.get("sub"), str):
+        raise HTTPException(400, "A JSON object with a sub is required")
+    at = body.get("at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        raise HTTPException(400, "at is the command's instant, in seconds")
+    target = await asyncio.to_thread(task_store.get_user, body["sub"])
+    if not target:
+        return {"state": "no account"}
+    await end_every_sign_in(target["sub"], target.get("username") or "", "signed_out",
+                            unless_since=float(at))
+    logger.info("Internal sign-out everywhere of one person by the admin command")
+    return {"state": "signed out"}
+
+
 @router.post("/v1/internal/drain")
 async def internal_drain(
     request: Request,

@@ -2,7 +2,7 @@ import { useState } from 'react'
 
 import { isLocalTarget } from '../../../lib/placement'
 
-// A check's verdict on a turn (proxy CHECKS.md "Rendering"): one compact
+// A check's verdict on a turn: one compact
 // line — the check, the verdict, the round — with the summary and the
 // first findings behind a fold. Short on purpose; the whole verdict is on
 // the agent's Checks page.

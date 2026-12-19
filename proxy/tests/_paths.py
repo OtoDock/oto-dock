@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 # tests/_paths.py -> parent = tests/ -> parent.parent = proxy/
@@ -27,6 +29,32 @@ PROXY_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = PROXY_DIR.parent
 # Bundled MCP server sources.
 CUSTOM_MCPS = REPO_ROOT / "mcps" / "custom"
+
+
+def _git_listing(root: Path, roots: Sequence[str]) -> list[str] | None:
+    """What git tracks under ``roots`` when ``root`` is a repository's top level,
+    else None: inside another checkout git would answer from that one."""
+    try:
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        if Path(top).resolve() != Path(root).resolve():
+            return None
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", *roots],
+                             capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return [p for p in out.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
+
+
+def tracked_files(roots: Sequence[str], suffixes: tuple[str, ...], *, root: Path = REPO_ROOT) -> list[Path]:
+    """The files under ``roots`` (relative to ``root``) that git tracks, with one
+    of ``suffixes``, sorted: ``git ls-files`` in a checkout, and a walk of the same
+    roots in a tree that is no repository's top level (the exported public cut,
+    a folder with no git checkout)."""
+    rel = _git_listing(root, roots)
+    if rel is None:
+        rel = [str(p.relative_to(root)) for top in roots for p in (root / top).rglob("*") if p.is_file()]
+    return sorted(root / p for p in rel if p.endswith(suffixes))
 
 
 def load_mcp_server(mcp_dir: Path):

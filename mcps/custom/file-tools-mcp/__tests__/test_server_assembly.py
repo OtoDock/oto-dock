@@ -58,20 +58,26 @@ def test_a_tool_routes_through_the_table(monkeypatch):
 
 
 # Each format's extensions, exactly: a format lane that adds one adds it here.
+# The old binary kinds (.doc, .xls, .ppt) are the legacy intake's, which
+# converts them and reads the copy with its modern kind's reader.
 _READERS = {
     "pdf_tool": {".pdf"},
-    "xlsx_tool": {".xlsx", ".xlsm", ".xltx", ".xltm", ".xls"},
-    "docx_tool": {".docx", ".dotx", ".docm", ".dotm", ".doc"},
-    "pptx_tool": {".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".ppt"},
+    "xlsx_tool": {".xlsx", ".xlsm", ".xltx", ".xltm"},
+    "docx_tool": {".docx", ".dotx", ".docm", ".dotm"},
+    "pptx_tool": {".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"},
 }
 
 
 def test_each_extension_has_one_reader_and_the_formats_are_today_s():
+    import legacy
+
     owners: dict[str, set[str]] = {}
     for ext, reader in server.READ_DISPATCH.items():
         assert reader.__name__ == "read" and reader.__module__.endswith("_tool"), ext
         owners.setdefault(reader.__module__, set()).add(ext)
     assert owners == _READERS
+    assert not set(server.READ_DISPATCH) & set(legacy.LEGACY)
+    assert set(legacy.LEGACY.values()) <= set(server.READ_DISPATCH)
 
 
 def test_two_modules_claiming_one_extension_fail_the_assembly(monkeypatch):
@@ -103,8 +109,9 @@ def test_read_options_merge_when_identical_and_fail_when_not(monkeypatch):
 def test_the_read_description_joins_the_formats_within_budget():
     description = server.READ_DOCUMENT.description
     assert description.startswith(server._READ_HEAD + " For XLSX: ")
-    assert description.endswith("For DOCX: every block prints with its address (p12, t2/r3/c1, header0/p0) and "
-                                "paragraph id (#1A2B3C4D), which write_docx takes as target; a long document "
+    assert description.endswith("For DOCX: every block prints with its address (p12, t2/r3/c1, header0/p0) and, "
+                                "when it has one, its paragraph id (#1A2B3C4D), which write_docx takes as target; "
+                                "a long document "
                                 "reads in windows (start_at), equations as LaTeX, tracked changes as {+inserted+} "
                                 "{-deleted-}, then notes and comments.")
     for module in server.FORMAT_MODULES:

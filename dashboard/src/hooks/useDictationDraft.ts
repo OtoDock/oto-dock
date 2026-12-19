@@ -1,10 +1,12 @@
-// The composer's dictation draft: live interims REPLACE (a preview over the
-// committed text), finals ACCUMULATE, and a language switch from the platform
-// engine REWRITES exactly the words the session placed. Bound to the chat the
-// dictation started in: after a switch the old attempt's interims, finals and
+// The dictation draft of the composer and of a question card's answer: live
+// interims REPLACE (a preview over the committed text), finals ACCUMULATE, and
+// a language switch from the platform engine REWRITES exactly the words the
+// session placed. Bound to the chat (or the question) the dictation started in: after a switch the old attempt's interims, finals and
 // replaces are dropped (this also keeps the duplex caption bridge's
 // deactivation, an empty interim fired once its session ends on the switch,
-// from wiping the new chat's restored draft).
+// from wiping the new chat's restored draft). Once an attempt has stopped,
+// the person's first edit wins: the words that attempt still owes (a stop can
+// owe its last words for a while) are dropped, never written over the edit.
 
 import { useRef, type RefObject } from 'react'
 
@@ -25,7 +27,7 @@ export function findWords(text: string, placed: string): number {
 }
 
 export function useDictationDraft({ valueRef, draftKeyRef, setText, onStart, afterChange }: {
-  valueRef: RefObject<string | undefined>   // the composer's current text
+  valueRef: RefObject<string | undefined>   // the box's current text
   draftKeyRef: RefObject<string | undefined>  // the chat the composer belongs to
   setText: (text: string) => void
   onStart: () => void                 // dictation engaged (the composer grows into view)
@@ -41,14 +43,17 @@ export function useDictationDraft({ valueRef, draftKeyRef, setText, onStart, aft
   const placedAtRef = useRef(-1)
   const keyRef = useRef('')   // the chat the dictation started in (set when the mic engages)
   const dictatingRef = useRef(false)   // mic actively dictating → manual edits re-baseline
+  // The person edited the box after the attempt stopped: its late words drop.
+  const editedRef = useRef(false)
 
-  const here = () => keyRef.current === (draftKeyRef.current ?? '')
+  const here = () => keyRef.current === (draftKeyRef.current ?? '') && !editedRef.current
 
   // Dictation started → snapshot whatever is already in the input as the base
   // (live partials append onto it).
   const onMicActive = (active: boolean) => {
     dictatingRef.current = active
     if (active) {
+      editedRef.current = false
       onStart()
       keyRef.current = draftKeyRef.current ?? ''
       baseRef.current = valueRef.current ?? ''
@@ -108,9 +113,13 @@ export function useDictationDraft({ valueRef, draftKeyRef, setText, onStart, aft
   }
   // A manual edit mid-dictation: the next partial or final builds on the
   // edited text (otherwise a deleted phrase reappears on the next utterance),
-  // and an edit before the placed words moves their offset with them.
+  // and an edit before the placed words moves their offset with them. An
+  // edit after the stop ends the attempt's words.
   const rebaseline = (value: string) => {
-    if (!dictatingRef.current) return
+    if (!dictatingRef.current) {
+      editedRef.current = true
+      return
+    }
     const old = baseRef.current
     const at = placedAtRef.current
     if (at >= 0) {

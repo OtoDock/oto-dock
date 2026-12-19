@@ -1,0 +1,457 @@
+{
+ "answers": {
+  "": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "/workspace/abs.md": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "C:/Users/a/workspace/x.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "README.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "app-data/app/db.sqlite": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "app-releases/app/1/index.html": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "config/agent.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": false,
+   "agent-scope manager": true,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "config/context/brief.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": false,
+   "agent-scope manager": true,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "externals/caller/x.txt": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "knowledge/.credentials/sa.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "knowledge/facts.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared/lib-src": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared/lib-src/guide.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared/lib-src/marketing-extra/plan.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared/lib-src/marketing/plan.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "knowledge/shared/other-src/doc.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "service-accounts/sa.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "shares/snap/s.json": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "users": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "users/alice": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.claude": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.claude/commands/c.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.claude/history.jsonl": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.claude/projects/h/s.jsonl": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.codex/prompts/p.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.codex/sessions/t.jsonl": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/.credentials/github-tokens/t.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "users/alice/workspace/.claude/settings.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/alice/workspace/a.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": false
+  },
+  "users/bob/workspace/b.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": true
+  },
+  "workspace/../config/x.md": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "workspace/./dot.md": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "workspace/.claude": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.claude/projects/h/s.jsonl": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.claude/settings.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.claude/skills/x/SKILL.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.codex/config.toml": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.codex/prompts/p.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/.codex/state_5.sqlite": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace//double.md": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "workspace/notes.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/nul\u0000.md": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "workspace/repo/.claude/projects/h/s.jsonl": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/repo/.claude/settings.json": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  },
+  "workspace/x/": {
+   "admin-shared manager": false,
+   "admin-shared viewer": false,
+   "agent-scope manager": false,
+   "agent-scope no role": false,
+   "alice editor": false,
+   "alice manager": false,
+   "bob admin": false
+  },
+  "workspace\\win.md": {
+   "admin-shared manager": true,
+   "admin-shared viewer": true,
+   "agent-scope manager": true,
+   "agent-scope no role": true,
+   "alice editor": true,
+   "alice manager": true,
+   "bob admin": true
+  }
+ },
+ "targets": {
+  "admin-shared manager": [
+   null,
+   "manager"
+  ],
+  "admin-shared viewer": [
+   null,
+   "viewer"
+  ],
+  "agent-scope manager": [
+   "",
+   "manager"
+  ],
+  "agent-scope no role": [
+   "",
+   ""
+  ],
+  "alice editor": [
+   "alice",
+   "editor"
+  ],
+  "alice manager": [
+   "alice",
+   "manager"
+  ],
+  "bob admin": [
+   "bob",
+   "admin"
+  ]
+ }
+}

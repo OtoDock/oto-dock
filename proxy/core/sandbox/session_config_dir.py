@@ -261,6 +261,117 @@ def unlink_in(folder: Path, name: str) -> None:
         os.close(fd)
 
 
+def engine_store_leftovers() -> dict[str, tuple[tuple[str, str | None], ...]]:
+    """Each engine's ``store_leftovers`` by its folder's name."""
+    from core.session.session_manager import (
+        capabilities_for_path,
+        valid_execution_paths,
+    )
+    out: dict[str, tuple[tuple[str, str | None], ...]] = {}
+    for path in sorted(valid_execution_paths()):
+        auth = capabilities_for_path(path).auth
+        if auth.credential_file is not None and auth.session_home is not None:
+            out[auth.credential_file.dirname] = auth.session_home.store_leftovers
+    return out
+
+
+def neutralize(folder: Path, leftovers: tuple[tuple[str, str | None], ...]) -> None:
+    """Each name of ``leftovers`` in ``folder`` holds its neutral content:
+    a regular file with another content is rewritten in place (truncated
+    and written through its own descriptor, opened beneath the folder's
+    handle with no link followed), so the mask a live sandbox holds on its
+    name stays. A file with a second name on the disk is never written
+    into: the name gets a file of its own (a live sandbox then loses its
+    mask on that one name until it ends), and the engine's sign-in keeps
+    :func:`_write_in_place`'s rule, left as it is while a home may mask it.
+    A link at a name goes, never its target; a missing name, a folder and
+    anything else are left, and so is a name that cannot be opened (logged,
+    never a failed start). A folder that is not there is fine."""
+    try:
+        fd = _open_folder(folder)
+    except FileNotFoundError:
+        return
+    sign_in = engine_sign_ins().get(folder.name, "")
+    try:
+        for name, neutral in leftovers:
+            try:
+                _neutralize_name(fd, folder, name, (neutral or "").encode(), sign_in=name == sign_in)
+            except OSError:
+                logger.warning("store leftover %s in %s left as it is", name, folder, exc_info=True)
+    finally:
+        os.close(fd)
+
+
+def _neutralize_name(fd: int, folder: Path, name: str, data: bytes, *, sign_in: bool) -> None:
+    """One name of :func:`neutralize` in the folder held by ``fd``: looked
+    at first, opened for writing only when its content is not ``data``."""
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=fd)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if st.st_nlink != 1:
+        if sign_in and _a_home_may_mask(*beneath_agent(folder / name)):
+            logger.warning("store sign-in %s in %s has a second name: left as it is", name, folder)
+            return
+        os.unlink(name, dir_fd=fd)
+        leaf = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+        try:
+            os.write(leaf, data)
+        finally:
+            os.close(leaf)
+        return
+    leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        if not stat.S_ISREG(os.fstat(leaf).st_mode) or os.read(leaf, len(data) + 1) == data:
+            return
+    finally:
+        os.close(leaf)
+    leaf = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        now = os.fstat(leaf)
+        # The name swapped or linked between the look and the open: left.
+        if not stat.S_ISREG(now.st_mode) or now.st_ino != st.st_ino or now.st_nlink != 1:
+            return
+        os.ftruncate(leaf, 0)
+        os.pwrite(leaf, data, 0)
+    finally:
+        os.close(leaf)
+
+
+def drop_sign_in(folder: Path, *names: str, older_than: float = 0.0) -> None:
+    """Remove each of ``names`` in ``folder`` through a handle on the folder
+    (:func:`unlink_in`'s rule: a link at a name goes, never its target, a
+    link at the folder or above it is refused), keeping an empty file (an
+    empty sign-in in a store is the mount point a live sandbox holds its
+    mask over, ``sandbox_render.home_args``, which an unlink would detach), a
+    folder at the name, and a file changed in the last ``older_than``
+    seconds. A folder that is not there is fine."""
+    try:
+        fd = _open_folder(folder)
+    except FileNotFoundError:
+        return
+    try:
+        for name in names:
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_size == 0):
+                continue
+            if older_than and time.time() - st.st_mtime < older_than:
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def restrict_dir(agent_name: str, folder: Path) -> None:
     """``chmod 0700`` on an engine folder through a handle opened beneath
     the agent's real folder (:func:`beneath_agent`) with no link at any part
@@ -514,12 +625,17 @@ def _clear_wrapper_dir(root: Path, rel: str) -> None:
 #: Every hook script a session config dir carries, for both engines
 #: (``proxy/hooks/``; the satellite receives the same set in its start
 #: payload). ``credential_helper.py`` is not a hook: git and the command
-#: wrappers invoke it (HOOKS.md "The credential helper").
+#: wrappers invoke it.
 HOOK_SCRIPTS: tuple[str, ...] = (
     "permission_gate.py", "tool_result_forwarder.py",
     "subagent_tracker.py", "stop_tracker.py", "credential_helper.py",
     "usage_report.py", "session_text.py", "start_context.py",
 )
+
+#: Every script a session's state dir holds that the sandbox binds read-only
+#: over its copy: the hook scripts and the stdio interceptor. The path judge
+#: and a computer's preparation read the same names.
+BOUND_SCRIPTS: tuple[str, ...] = (*HOOK_SCRIPTS, _INTERCEPTOR_SRC.name)
 
 #: The file in each engine's state dir that names the hook scripts (the
 #: sandbox binds it read-only beside them, ``SandboxBuilder._hook_file_binds``).
@@ -663,7 +779,7 @@ def make_session_home(store, session_id: str, spec) -> Path:
     home for every engine; what an engine writes into it is its own config
     writer's."""
     from core.sandbox import session_home
-    home = session_home.prepare(Path(store), session_id, spec.links, spec.seed_map())
+    home = session_home.prepare(Path(store), session_id, spec.links, spec.seed_map(), spec.kept_out_map())
     # Through a handle on the home itself: a link at its name is never
     # followed to another folder's times.
     fd = _open_folder(home)
@@ -715,23 +831,42 @@ def _own_home(session_id: str, folder: str) -> bool:
                 and agent_holding(folder))
 
 
-def drop_unstarted_home(session_id: str, home: str) -> bool:
+def drop_unstarted_home(session_id: str, home: str, start=None) -> bool:
     """A start that failed after it made the session's home: the home goes
     now, with the sign-in the start wrote in it. The session was bound to
     nothing, so no close finds it (``close_session_home`` reads the
-    binding). True when a home was removed; a failure is logged and left to
-    the daily pass."""
-    from core.sandbox import session_home
-    if not _own_home(session_id, home):
+    binding). A start of the id since then made the same home, so it is left
+    to that one: asked on the thread that removes it, before its hold and
+    right before the removal. True when a home was removed; a failure is
+    logged and left to the daily pass."""
+    from core.session import session_closing
+    if not _own_home(session_id, home) or not session_closing.free(session_id, start=start):
         return False
+    with session_closing.closing(session_id):
+        return _remove_home(session_id, home, start)
+
+
+def drop_left_home(session_id: str, home: str) -> bool:
+    """The home an earlier session of the id left, in a store that is not
+    its successor's: nothing of the successor's is there."""
+    return _own_home(session_id, home) and _drop_home(session_id, home)
+
+
+def _remove_home(session_id: str, home: str, start=None, record: object | None = None) -> bool:
+    from core.session import session_closing
+    return session_closing.free(session_id, record, start=start) and _drop_home(session_id, home)
+
+
+def _drop_home(session_id: str, home: str) -> bool:
+    from core.sandbox import session_home
     try:
         return session_home.drop(session_home.store_of(home), session_id, ())
-    except Exception:  # noqa: BLE001  # a home's removal must never replace the start's own failure
-        logger.warning("session home of %s not removed after its failed start", session_id[:8], exc_info=True)
+    except Exception:  # noqa: BLE001  # a home's removal must never stop the close or replace the start's own failure
+        logger.warning("session home of %s not removed", session_id[:8], exc_info=True)
         return False
 
 
-def close_session_home(session_id: str) -> bool:
+def close_session_home(session_id: str, record: object | None = None) -> bool:
     """At a session's close, before its binding is released: the home its
     binding names (``pool_bindings.bound_folder``), when it is on the
     platform's disk, loses its renewal target and then is removed. Every
@@ -739,25 +874,64 @@ def close_session_home(session_id: str) -> bool:
     back after a restart: adoption restores the binding first), so no record
     carries the home. A compute machine beside the platform shares this
     disk; a paired computer's home is the satellite's, never here, and its
-    own close removes it. A start of the id in flight owns the home (a
-    terminal replaced under its id is closed inside its successor's start),
-    so it is left; otherwise the id is held while the home goes, so a start
-    of it waits (``session_closing``). True when a home was removed; a
-    failure is logged and left to the daily pass, never raised into the
-    close."""
-    from core.sandbox import session_home
-    from core.session import session_closing, session_state
+    own close removes it. A start of the id in flight, or another session's
+    record, owns the home (a terminal replaced under its id is closed inside
+    its successor's start), so it is left; otherwise the id is held while the
+    home goes, so a start of it waits (``session_closing``). Asked before the
+    hold and again right before the removal, on this thread. A removal already
+    past its second question when a start begins can end after that start
+    made its home: it takes a disk that hangs past the hold. True when a home
+    was removed; a failure is logged and left to the daily pass, never raised
+    into the close."""
+    from core.session import session_closing
     from services.engines import pool_bindings, token_fanout
     folder = pool_bindings.bound_folder(session_id)
-    if not _own_home(session_id, folder) or session_state.is_starting(session_id):
+    if not _own_home(session_id, folder):
+        _drop_own_folder_sign_in(session_id, folder, record)
+        return False
+    if not session_closing.free(session_id, record):
         return False
     with session_closing.closing(session_id):
         token_fanout.unregister_session_target(session_id)
-        try:
-            return session_home.drop(session_home.store_of(folder), session_id, ())
-        except Exception:  # noqa: BLE001  # a home's removal must never stop the close that releases the seat
-            logger.warning("session home of %s not removed at its close", session_id[:8], exc_info=True)
-            return False
+        return _remove_home(session_id, folder, record=record)
+
+
+def engine_sign_ins() -> dict[str, str]:
+    """Each engine's sign-in file by its folder's name (``.claude`` to
+    ``.credentials.json``), from the engines' declarations."""
+    from core.session.session_manager import (
+        capabilities_for_path,
+        valid_execution_paths,
+    )
+    out: dict[str, str] = {}
+    for path in sorted(valid_execution_paths()):
+        spec = capabilities_for_path(path).auth.credential_file
+        if spec is not None:
+            out[spec.dirname] = spec.filename
+    return out
+
+
+def _drop_own_folder_sign_in(session_id: str, folder: str, record: object | None) -> None:
+    """At the close of a session that ran from a folder of its own on the
+    platform's disk (an outside caller's, not a home), its sign-in there
+    goes, unless another live session or a start in flight reads that folder
+    (``token_fanout.drop_unread``, which records first that this session no
+    longer does). A paired computer's folder is never here. A removal that
+    fails is logged and left to the daily pass, never raised into the close."""
+    from core.sandbox import session_home
+    from core.session import session_closing
+    from services.engines import token_fanout
+    if not folder or session_home.is_home(folder) or not agent_holding(folder):
+        return
+    filename = engine_sign_ins().get(Path(folder).name)
+    if not filename or not session_closing.free(session_id, record):
+        return
+    try:
+        with session_closing.closing(session_id):
+            token_fanout.unregister_session_target(session_id)
+            token_fanout.drop_unread(Path(folder), (filename,), leaving=session_id)
+    except Exception:  # noqa: BLE001  # a sign-in's removal must never stop the close: the daily pass takes it
+        logger.warning("sign-in of %s not removed at its close", session_id[:8], exc_info=True)
 
 
 def prepare_mcp_config_for_sandbox(
@@ -942,6 +1116,13 @@ class AgentStateRefused(RuntimeError):
     person's to read."""
 
 
+#: What a person below the editor role reads on a Shared-only agent, whose
+#: chats, tasks and meetings run as the agent itself: the same short sentence
+#: for a viewer, a contributor and a person a share let in with no role there.
+SHARED_ONLY_BELOW_EDITOR = ("You need the editor role to chat with this agent. Ask an admin for it, or "
+                            "ask the agent's manager to turn on personal chats.")
+
+
 def refuse_agent_state_below_editor(scope: str, role: str, *, external: bool = False,
                                     shared_only: bool = True) -> None:
     """Raise :class:`AgentStateRefused` when a session of ``scope`` (its
@@ -958,19 +1139,14 @@ def refuse_agent_state_below_editor(scope: str, role: str, *, external: bool = F
     from core.session.visibility import SCOPE_AGENT
     if scope != SCOPE_AGENT or external or roles.can_edit(role):
         return
-    ran_as = role or "no role"
+    ran_as = role or "none"
     if not shared_only:
         raise AgentStateRefused(
-            "This chat runs as the agent itself (an agent-scope chat), which "
-            f"takes the editor role or above (this one would run as {ran_as}). "
-            "Ask a manager of the agent for the editor role."
+            "This chat runs as the agent itself, which takes the editor role "
+            f"or above. Your role here is {ran_as}. "
+            "Ask an admin for the editor role."
         )
-    raise AgentStateRefused(
-        "This agent is set to Shared only, so its chats and tasks run as the "
-        "agent itself, which takes the editor role or above (this one would "
-        f"run as {ran_as}). Ask a manager of the agent for the "
-        "editor role, or to turn on personal chats."
-    )
+    raise AgentStateRefused(SHARED_ONLY_BELOW_EDITOR)
 
 
 def refuse_session_on_agent_state(ctx) -> None:

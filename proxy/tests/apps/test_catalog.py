@@ -1,4 +1,4 @@
-"""The platform catalog, v1 (APPS.md "Platform catalog"): the
+"""The platform catalog, v1: the
 registry behind the manifest, snapshots as the viewer's slice, methods as
 the viewer, the emit sites, the sequence per feed, and the live queue's
 rule for catalog frames.
@@ -16,7 +16,7 @@ from api.apps import apps as apps_api
 from app import app
 from auth.providers import UserContext, get_current_user
 from services.apps import catalog, manifest as _mf
-from services.notifications import notification_manager as nm
+from services.notifications import connections, notification_manager as nm
 from storage import database as task_store
 
 client = TestClient(app)
@@ -45,10 +45,10 @@ def _world():
     task_store.add_user_agent(VIEWER, AGENT, "viewer", "test")
     catalog._seq.clear()
     apps_api._fire_rate.clear()
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     _as(_user())
     yield
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     app.dependency_overrides.pop(get_current_user, None)
 
 
@@ -217,7 +217,8 @@ def _connect(sub: str, feeds: tuple[str, ...] = ("sessions", "tasks"),
     ``catalog_subscribe`` frames)."""
     q = nm.LiveQueue()
     cid = f"conn-{sub}-{uuid.uuid4()}"
-    nm.register_user_connection(sub, cid, asyncio.Queue(), live_queue=q)
+    # The feed's audience decides here, not the person's place: every agent.
+    nm.register_user_connection(sub, cid, asyncio.Queue(), live_queue=q, every_agent=True)
     for feed in feeds:
         assert catalog.handle_subscription(sub, cid, {"type": "catalog_subscribe", "agent": agent, "feed": feed})
     return q
@@ -255,7 +256,7 @@ def test_deltas_carry_a_sequence_per_feed_and_reach_the_right_users():
     task_store.create_run("run-9", tid, AGENT, "manual", None, "do", scope="agent", created_by=OWNER)
     catalog.install(asyncio.new_event_loop())
     catalog._loop = None  # the hook emits inline in tests (no loop to hop to)
-    task_store.update_run("run-9", status="completed", completed_at="2026-09-12T00:00:00+00:00")
+    assert task_store.end_run("run-9", "completed", completed_at="2026-09-12T00:00:00+00:00")
     frames = [f for f in _drain(live) if f["type"] == "catalog"]
     assert frames and frames[-1]["feed"] == "tasks"
     # The next run rides the delta (a cron just moved a day); a trigger
@@ -368,8 +369,8 @@ def test_live_queue_keeps_opens_and_lets_a_snapshot_supersede_its_deltas():
 def test_integrations_status_judges_the_identity_the_buttons_run_with(monkeypatch):
     """A shared app's buttons run with the agent's service account, so the
     method (and the card's `requires_status`) reports THAT account — not
-    whether the viewer connected one (the card told the agent's own
-    buttons "not connected for you" on the internal install)."""
+    whether the viewer connected one (else the card tells the agent's
+    own buttons "not connected for you")."""
     from types import SimpleNamespace as NS
 
     from services.mcp import mcp_registry
@@ -383,11 +384,11 @@ def test_integrations_status_judges_the_identity_the_buttons_run_with(monkeypatc
     class _Ref:
         def __init__(self, label, owner):
             self.label, self.owner_sub = label, owner
-    bound = {"github-mcp": _Ref("dimitris", OWNER)}
+    bound = {"github-mcp": _Ref("theodora", OWNER)}
     monkeypatch.setattr(credential_resolver, "pick_account",
                         lambda mcp, agent, *, user_sub="": bound.get(mcp) if not user_sub else None)
     monkeypatch.setattr(credential_store, "list_user_accounts",
-                        lambda owner, mcp: [{"account_label": "dimitris", "display_email": "d@example.com"}])
+                        lambda owner, mcp: [{"account_label": "theodora", "display_email": "d@example.com"}])
     row = _shared_app([_method("integrations.status")])
     out = client.post(f"/v1/apps/{row['id']}/catalog/integrations.status", json={}).json()
     assert out["ok"] and out["result"]["providers"] == [
@@ -405,7 +406,7 @@ def test_integrations_status_judges_the_identity_the_buttons_run_with(monkeypatc
         {"provider": "slack", "mcp": "", "connected": False, "account": "", "identity": ""}]
     # A grantee who is not a member learns that the agent's account is
     # connected, never whose it is (the method and the card alike).
-    bound["github-mcp"] = _Ref("dimitris", OWNER)
+    bound["github-mcp"] = _Ref("theodora", OWNER)
     outsider = _user(OTHER, agent_roles={}, agents=())
     assert catalog.provider_status(AGENT, row, outsider) == [
         {"mcp": "github-mcp", "provider": "github", "connected": True, "account": "", "identity": "the agent"}]
@@ -414,7 +415,7 @@ def test_integrations_status_judges_the_identity_the_buttons_run_with(monkeypatc
     assert catalog.provider_status(AGENT, row, _user())[0]["account"] == "d@example.com"
 
 
-# ───────────────────────── the checks feed (CHECKS.md) ──────────────────────
+# ───────────────────────── the checks feed ──────────────────────
 
 
 def _checks_world(tmp_path, monkeypatch) -> None:
@@ -522,7 +523,7 @@ def test_a_check_written_or_removed_and_a_verdict_landing_update_the_checks_feed
 
 
 def test_agent_feeds_answer_nothing_to_a_grantee_who_is_not_a_member():
-    """A live internal share admits its grantee to the APP (SHARING.md), not
+    """A live internal share admits its grantee to the APP, not
     to the agent: the agent's feeds are the members' slice, so a grantee
     with no row on the agent reads none of its chats, tasks or triggers —
     on a Shared-only agent too, where the chat pool is one list."""
@@ -578,7 +579,7 @@ def test_the_agents_own_work_reaches_the_editor_tier_through_the_feeds(monkeypat
                                    OWNER, scope="agent", notification_mode="none")
     task_store.create_run("run-own", tid, AGENT, "manual", None, "do", scope="agent", created_by=OWNER)
     nm.agent_audience(AGENT)  # the cache filled off the loop (a test has none)
-    task_store.update_run("run-own", status="completed", completed_at="2026-10-27T00:00:00+00:00")
+    assert task_store.end_run("run-own", "completed", completed_at="2026-10-27T00:00:00+00:00")
     catalog.trigger_fired({"id": "trg-1", "agent": AGENT, "scope": "agent", "name": "Hook"}, None)
     catalog.verdict_landed({"id": "v-1", "check_name": "coding", "status": "pass"}, AGENT, "")
 

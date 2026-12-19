@@ -17,9 +17,12 @@ After each tool call from an MCP with `outputs`:
 1. Determine which file(s) the tool just produced — **precisely**, by parsing
    the tool's result text for the basename(s) it reported (move-by-filename).
    This isolates concurrent multi-user sessions (each moves only its own file)
-   and leaves no orphans. If the result text isn't available (e.g. the Codex
+   and leaves no orphans. If the result text names none (e.g. the Codex
    app-server / interactive paths run no PostToolUse hook), fall back to the
-   `mtime > tool_start` scan of the source dir — no worse than before.
+   `mtime > tool_start` scan of the source dir, only for a call whose start
+   was recorded and that no other caller's call of the tool overlaps (another
+   session's, or an app's own, recorded under ``app_caller``): otherwise the
+   new files stay with the tool.
 2. Move them into the per-session **workspace** under `destination_template`
    (a HIDDEN `.screenshots/` — kept out of the platform↔satellite file-sync so
    the `keep_recent` cap never gets resurrected).
@@ -80,19 +83,53 @@ _CHUNK = 1024 * 1024
 
 
 @dataclass
-class _SessionToolStart:
-    """Per-(session, mcp) tool-call start times — the mtime cutoff the
-    move-by-filename FALLBACK uses to tell new files from pre-existing ones."""
+class _ToolCalls:
+    """One caller's latest call of each MCP: when it started and, once it
+    ended, when. The move-by-filename FALLBACK takes a file only for a call
+    whose start it knows and that no other caller's call overlaps."""
     started_at: dict[str, float] = field(default_factory=dict)
+    ended_at: dict[str, float] = field(default_factory=dict)
 
 
-_state: dict[str, _SessionToolStart] = {}
+# By caller: a session's id, or ``app_caller(row id)`` for an app's own call.
+_state: dict[str, _ToolCalls] = {}
 
 
-def record_tool_start(session_id: str, mcp_name: str) -> None:
-    """Mark when a tool call from an MCP started (mtime cutoff for the fallback)."""
-    st = _state.setdefault(session_id, _SessionToolStart())
-    st.started_at[mcp_name] = time.time()
+def record_tool_start(caller: str, mcp_name: str) -> None:
+    """Mark when a caller's call of an MCP started."""
+    _state.setdefault(caller, _ToolCalls()).started_at[mcp_name] = time.time()
+
+
+def record_tool_end(caller: str, mcp_name: str) -> None:
+    """Mark when a caller's call of an MCP ended."""
+    _state.setdefault(caller, _ToolCalls()).ended_at[mcp_name] = time.time()
+
+
+def app_caller(row_id: str) -> str:
+    """The caller an app's own call of a tool is recorded under."""
+    return f"app:{row_id}"
+
+
+def output_tool(server_key: str) -> str:
+    """The MCP a call's server key names when it declares ``outputs``, else ""."""
+    from services.mcp import mcp_registry
+    m = mcp_registry.get_manifest_by_config_key(server_key)
+    return m.name if m is not None and m.outputs else ""
+
+
+def _overlapped(caller: str, mcp_name: str, start: float, limit: float) -> bool:
+    """Whether another caller's call of the same MCP overlaps the call that
+    started at ``start``: still open (for ``limit`` at most) or ended after
+    that start."""
+    now = time.time()
+    for other, st in list(_state.items()):
+        began = st.started_at.get(mcp_name)
+        if other == caller or began is None:
+            continue
+        ended = st.ended_at.get(mcp_name)
+        if ((ended is None or ended < began) and now - began < limit) or (ended is not None and ended > start):
+            return True
+    return False
 
 
 def _resolve_template(
@@ -427,7 +464,15 @@ def relocate_for_tool(
         return []
 
     st = _state.get(session_id)
-    start_ts = st.started_at.get(mcp_name, 0.0) if st else 0.0
+    started = st.started_at.get(mcp_name) if st else None
+    record_tool_end(session_id, mcp_name)
+    # A call whose end never came (a cut answer) counts as open for the
+    # tool's own limit, else for the longest any engine waits for a call (a
+    # Direct LLM chat's).
+    from core.layers.direct.mcp import TOOL_CALL_TIMEOUT_CHAT
+    limit = float(getattr(manifest.server, "tool_timeout_sec", 0) or TOOL_CALL_TIMEOUT_CHAT)
+    shared = started is None or _overlapped(session_id, mcp_name, started, limit)
+    start_ts = started or 0.0
     workspace = session_workspace_dir(ctx)
     is_t2 = deployment.current_mode() == deployment.MANAGED_SOCKPROX
 
@@ -440,7 +485,11 @@ def relocate_for_tool(
             continue
         src_rel, dest_rel = rels
         names = _parse_output_names(result_text, Path(out.source).name)
-        if is_t2:
+        if not names and shared:
+            # The folder's new files may be another caller's: they stay.
+            logger.info("tool %s: session %s's call is not the only one; its folder's files stay with the tool",
+                        mcp_name, session_id[:8])
+        elif is_t2:
             moved += _relocate_via_docker(manifest, out, names, dest_rel, start_ts)
         else:
             moved += _relocate_local(manifest.mcp_dir, src_rel, names, dest_rel, start_ts)

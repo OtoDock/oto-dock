@@ -231,8 +231,9 @@ def test_an_unchanged_timezone_writes_nothing(index_iso):
 
 def test_the_suite_writes_its_own_session_index():
     """The suite must never rewrite the live install's ``sessions/index.json``
-    (the T1 dev install runs from this checkout): the conftest points the
-    sessions dir, and so the two index files, under its scratch root."""
+    (a bare-metal install may run from this checkout): the conftest
+    points the sessions dir, and so the two index files, under its
+    scratch root."""
     import tempfile
     from pathlib import Path
 

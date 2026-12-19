@@ -94,12 +94,11 @@ async def maybe_alert(machine_id: str, agent_slug: str, *, source: str,
             size_txt = f"~{max(1, new_bytes // 1024)}KB"
         title = f"Large workspace sync: {agent_slug} on {machine_name}"
         body = (
-            f"A {source} sync moved {new_files} new files "
-            f"({size_txt}) from '{machine_name}' for "
-            f"agent '{agent_slug}'. Largest subtrees: {top_txt or 'n/a'}. "
-            f"If this is generated build output, it may belong in the "
-            f"platform's sync-ignore rule table (SYNC_IGNORE_RULES). "
-            f"Sync completed normally — this is informational."
+            f"A {source} sync brought {new_files} new files, "
+            f"{size_txt}, from {machine_name} for the "
+            f"agent {agent_slug}. The largest folders: {top_txt or 'not known'}. "
+            "If they are build output, they may belong in the sync's ignore "
+            "rules. The sync itself finished normally."
         )
         admin_subs = await asyncio.to_thread(_list_admin_subs)
         for sub in admin_subs:

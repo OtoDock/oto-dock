@@ -13,13 +13,14 @@ Search the web for images matching `query`. Returns up to `count` candidates.
 
 - `prefer_provider`:
   - `"stock"` — free Unsplash + Pexels only. Best for scenic / object / lifestyle / abstract queries. **Costs nothing.**
-  - `"google"` — real Google Image Search results (across the entire web) via SerpAPI's `google_images` engine. Best for specific real-world things (people, news, products, brands). **Paid (~$0.01/call).**
+  - `"google"` — real Google Image Search results (across the entire web) via SerpAPI's `google_images` engine. Best for specific real-world things (people, news, products, brands). **Paid (~$0.015/call).**
   - `"all"` (default) — every configured provider in parallel. Best coverage. **Paid (Google contributes via SerpAPI).**
 - `orientation`: `""` (any), `"landscape"`, `"portrait"`, `"square"`.
 
 Returns:
 ```json
 {
+  "searched": ["unsplash", "pexels"],
   "images": [
     {"url": "https://...", "source": "unsplash",
      "attribution": "Photo by Jane Doe",
@@ -30,7 +31,9 @@ Returns:
 }
 ```
 
-If no provider keys are configured: returns an `{"error": "..."}` you should surface to the user verbatim — they need an admin to add API keys.
+`searched` names the providers that answered. A call is paid only when `google` is among them.
+
+If no provider keys are configured: the call fails with an `{"error": "..."}` you should surface to the user verbatim — they need an admin to add API keys.
 
 **Pick a few good results, don't dump all of them.** Then call `display_images` from display-mcp:
 ```
@@ -89,9 +92,11 @@ Download an image URL and save it to the agent's workspace. Use only when the us
 
 - `url`: http(s) URL to download. The host, and every redirect it answers with, must resolve to a public address; a private or internal host is refused with the reason.
 - `dest_path`:
-  - Empty (default) → auto-generates `images/saved_<uuid>.<ext>`.
-  - Relative (e.g. `"iceland/landscape1.jpg"`) → joined under your workspace root.
-  - Sandbox-absolute (e.g. `"/users/{u}/workspace/photos/x.jpg"`) → validated to stay inside your writable scope.
+  - Empty (default) → auto-generates `images/saved_<8 hex>.<ext>`.
+  - A bare file name (e.g. `"landscape1.jpg"`) → saved in `images/`.
+  - Relative with a folder (e.g. `"iceland/landscape1.jpg"`) → joined under your workspace root.
+  - Ending in `/` → a made-up file name in that folder.
+  - Sandbox-absolute under your workspace → kept. A path outside it, or one that climbs out with `..`, lands in `images/` under its file name.
 - `alt_text`: optional alt text (reserved for future sidecar `.alt` files).
 
 Returns:
@@ -102,4 +107,4 @@ Returns:
  "width": 1920, "height": 1080}
 ```
 
-Errors clearly if the URL isn't an image, the file is > 15MB, or the destination is outside your writable scope.
+Errors clearly if the URL isn't an image, the file is over 15MB, or the destination cannot be written.

@@ -4,8 +4,7 @@ The compose file bind-mounts ``${OTODOCK_ENV_FILE:-./.env}`` onto the
 config.env path; a missing host file makes Docker create an empty DIRECTORY
 there, which dotenv silently reads as "no config" and which crash-loops the
 proxy at the first secret persist (IsADirectoryError) with no hint of the
-cause — the 2026-07-19 internal-upgrade outage. The guard turns that into an
-immediate, self-explaining fatal error.
+cause. The guard turns that into an immediate, self-explaining fatal error.
 """
 
 import stat
@@ -13,6 +12,7 @@ import stat
 import pytest
 
 import config
+import config_env
 from config import _reject_directory_config
 
 
@@ -51,7 +51,9 @@ def test_persisted_secret_creates_config_env_owner_only(tmp_path, monkeypatch):
     env = tmp_path / "config.env"
     monkeypatch.setattr(config, "RUNNING_IN_DOCKER", False)
     monkeypatch.setattr(config, "_config_env", env)
-    monkeypatch.setattr(config, "_file_cfg", {})
+    file_cfg: dict = {}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
     config._persist_secret("NEW_SECRET", "s3cret")
     assert env.read_text() == "NEW_SECRET=s3cret\n"
     assert _mode(env) == 0o600
@@ -63,12 +65,15 @@ def test_persisted_secret_tightens_an_existing_file(tmp_path, monkeypatch):
     env.chmod(0o664)
     monkeypatch.setattr(config, "RUNNING_IN_DOCKER", False)
     monkeypatch.setattr(config, "_config_env", env)
-    monkeypatch.setattr(config, "_file_cfg", {})
+    file_cfg: dict = {}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
     config._persist_secret("APPENDED", "a")
     assert _mode(env) == 0o600
     env.chmod(0o664)
-    config._persist_secret("BLANK", "b")
-    assert env.read_text() == "KEEP=1\nBLANK=b\nAPPENDED=a\n"
+    # An empty line of the name is never written over: the line appended after it is the one read.
+    assert config._persist_secret("BLANK", "b") == "b"
+    assert env.read_text() == "KEEP=1\nBLANK=\nAPPENDED=a\nBLANK=b\n"
     assert _mode(env) == 0o600
 
 
@@ -108,7 +113,9 @@ def test_in_a_container_the_host_fixes_the_mode(tmp_path, monkeypatch, capsys):
     assert _mode(env) == 0o664
     assert "On the Docker host: chmod 600 .env" in capsys.readouterr().err
     monkeypatch.setattr(config, "_config_env", env)
-    monkeypatch.setattr(config, "_file_cfg", {})
+    file_cfg: dict = {}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
     monkeypatch.setattr(config, "RUNNING_IN_DOCKER", True)
     config._persist_secret("NEW_SECRET", "s")
     assert _mode(env) == 0o664

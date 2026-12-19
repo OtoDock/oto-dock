@@ -16,6 +16,12 @@ from tests._paths import PROXY_DIR, REPO_ROOT
 from ws import wire_events as wire
 
 MIRROR = REPO_ROOT / "dashboard" / "src" / "api" / "wireEvents.ts"
+# The catalogue's frames by subject (``api/wire/``), read with it as one text.
+MIRROR_PARTS = (MIRROR, *sorted((MIRROR.parent / "wire").glob("*.ts")))
+
+
+def _mirror_text() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in MIRROR_PARTS)
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +51,7 @@ def test_every_frame_is_a_constant_and_every_constant_a_frame():
     # Every FRAMES key is the value of an upper-case module constant.
     values = set(_constants(wire).values())
     assert names <= values, sorted(names - values)
-    assert len(names) == 125
+    assert len(names) == 129
     # No frame name is spelled twice.
     assert len(_frame_constants()) == len(names)
 
@@ -66,7 +72,9 @@ def test_per_chat_is_derived_from_the_table():
     assert wire.STEERED in wire.PER_CHAT_FRAMES
     # A retired prompt's card belongs to the viewed chat's stream.
     assert wire.FRAMES[wire.PROMPT_RETIRED] == wire.Frame(True, None)
-    assert len(wire.PER_CHAT_FRAMES) == 63
+    # A refused card's answer opens the card again in the viewed chat.
+    assert wire.FRAMES[wire.CARD_REFUSED] == wire.Frame(True, None)
+    assert len(wire.PER_CHAT_FRAMES) == 66
 
 
 def test_a_client_frame_loses_the_platforms_own_keys():
@@ -91,7 +99,7 @@ def test_the_persisted_spellings():
     assert {f.persisted for f in wire.FRAMES.values() if f.persisted} <= wire.PERSISTED_EVENT_TYPES
     assert {"tool", "bg_nudge", "bg_command_nudge", "schedule_wake", "thinking", "system",
             "metadata", "mcp_cost", "context_compact", "check_verdict", "ui"} <= wire.PERSISTED_EVENT_TYPES
-    assert len(wire.PERSISTED_EVENT_TYPES) == 31
+    assert len(wire.PERSISTED_EVENT_TYPES) == 32
     # The wake is a frame and its row keeps the frame's name.
     assert wire.persisted_of(wire.SCHEDULE_WAKE) == wire.PERSISTED_SCHEDULE_WAKE == "schedule_wake"
 
@@ -113,6 +121,7 @@ def test_the_rename_table_covers_every_forwarded_common_event():
     assert ce.DONE not in wire.WIRE_OF_EVENT
     assert ce.ARTIFACT_TURN not in wire.WIRE_OF_EVENT
     assert ce.BG_REVIEW_TURN not in wire.WIRE_OF_EVENT
+    assert ce.ENGINE_TURN_SENT not in wire.WIRE_OF_EVENT
     assert ce.QUESTION not in wire.WIRE_OF_EVENT
     assert ce.DELEGATE_RESULT not in wire.WIRE_OF_EVENT
     # The renames the finding named.
@@ -143,7 +152,7 @@ def test_the_other_vocabularies_beside_the_wire():
 def test_the_three_error_shapes_share_one_string():
     assert wire.ERROR == wire.PHONE_ERROR == "error"
     assert set(wire.ErrorFrame.__annotations__) == {"chat_id", "message", "reason", "resets_at",
-                                                    "queue_id"}
+                                                    "queue_id", "turn_for", "turn_chat", "plan_path"}
     assert set(wire.PhoneErrorFrame.__annotations__) == {"turn", "data"}
     assert set(wire.DuplexErrorFrame.__annotations__) == {"reason"}
 
@@ -166,7 +175,7 @@ MID_STREAM_NAMES = {
     "chat", "artifact_interaction", "app_action", "cancel_queued", "cancel_all_queued", "abort",
     "resume_chat", "leave_chat", "mode_change", "model_change", "ping", "close", "warmup", "pre_warmup",
     "user_active", "user_idle", "focus", "catalog_subscribe", "catalog_unsubscribe", "chat_read",
-    "target_check",
+    "target_check", "switch_engine",
 }
 
 
@@ -222,14 +231,16 @@ def test_the_history_delta_declares_what_it_always_carries():
     # ChatHistoryDeltaFrame requires them; the rest stay optional.
     assert {"chat_id", "messages", "since_id"} <= wire.ChatHistoryDeltaFrame.__required_keys__
     assert "has_more" in wire.ChatHistoryDeltaFrame.__optional_keys__
-    text = MIRROR.read_text(encoding="utf-8")
+    text = _mirror_text()
     body = re.search(r"export interface ChatHistoryDeltaFrame[^{]*\{(.*?)\n\}", text, re.S).group(1)
     for key in ("chat_id", "since_id"):
         assert re.search(rf"^\s*{key}: ", body, re.M), key
 
 
 def test_the_dashboard_mirror_equals_the_authority():
-    text = MIRROR.read_text(encoding="utf-8")
+    text = _mirror_text()
+    assert f"export const PLATFORM_UPDATING = '{wire.PLATFORM_UPDATING}'" in text
+    assert f"export const REASON_UPDATING = '{wire.REASON_UPDATING}'" in text
     ts_wire = _ts_const_object(text, "WIRE")
     assert ts_wire == _frame_constants()
     ts_frames = _ts_frames(text)
@@ -253,11 +264,13 @@ def test_the_dashboard_mirror_equals_the_authority():
     assert set(ts_reasons.values()) == wire.WARMUP_FAILED_REASONS
     assert _ts_const_object(text, "UNDELIVERED_REASON") == {
         "QUEUED": wire.UNDELIVERED_QUEUED, "TURN_FAILED": wire.UNDELIVERED_TURN_FAILED,
-        "STOPPED": wire.UNDELIVERED_STOPPED}
+        "STOPPED": wire.UNDELIVERED_STOPPED, "NOT_READ": wire.UNDELIVERED_NOT_READ}
     assert _ts_const_object(text, "CHAT_MOVED_REASON") == {
         "FAILED": wire.MOVED_FAILED, "RESUME_STOPPED": wire.MOVED_RESUME_STOPPED,
         "RESUME_SKIPPED": wire.MOVED_RESUME_SKIPPED, "ACCOUNT_CHANGED": wire.MOVED_ACCOUNT_CHANGED,
-        "ACCOUNT_CHANGE_WAITS": wire.MOVED_ACCOUNT_CHANGE_WAITS}
+        "ACCOUNT_CHANGE_WAITS": wire.MOVED_ACCOUNT_CHANGE_WAITS, "PLACE_CHANGED": wire.MOVED_PLACE_CHANGED}
+    assert _ts_const_object(text, "SESSION_RESEEDED_REASON") == {
+        "QUESTION_CLOSED": wire.RESEEDED_QUESTION_CLOSED}
     assert tuple(_ts_const_object(text, "MOVE_PHASE").values()) == wire.MOVE_PHASES
     assert _ts_const_object(text, "WAKE_SOURCE") == {"MOVE": wire.WAKE_SOURCE_MOVE,
                                                      "RELOAD": wire.WAKE_SOURCE_RELOAD,
@@ -269,8 +282,8 @@ def test_the_dashboard_mirror_equals_the_authority():
                                                        "TERMINAL": input_queue.WAITING_TERMINAL,
                                                        "UPDATING": input_queue.WAITING_UPDATING}
     # The artifact kinds' replayable set derives from the facts table in
-    # lib/kinds/artifact.ts — bound by tests/core/test_kinds.py (phase 9).
-    # Every frame has a payload interface in the union.
+    # lib/kinds/artifact.ts — bound by tests/core/test_kinds.py. Every
+    # frame has a payload interface in the union.
     union = re.search(r"export type WireFrame =(.*?)\n\n", text, re.S).group(1)
     members = set(re.findall(r"\b([A-Z][A-Za-z]+Frame)\b", union))
     declared = set(re.findall(r"export interface ([A-Z][A-Za-z]+Frame)\b", text))
@@ -329,16 +342,19 @@ _KEY_BOUND_FRAMES = ("DocumentPreviewFrame", "PromptRetiredFrame", "QueueCleared
 
 
 def test_the_mirror_declares_the_same_keys_per_frame():
-    table = _ts_interfaces(MIRROR.read_text(encoding="utf-8"))
+    table = _ts_interfaces(_mirror_text())
     for name in _KEY_BOUND_FRAMES:
         cls = getattr(wire, name)
         py_keys = set(cls.__required_keys__) | set(cls.__optional_keys__)
         assert py_keys == _ts_keys(name, table), name
-    # The two background-completion frames share one payload (``CountFrame``).
+    # The two background-completion frames share one payload (``CountFrame``);
+    # the commands' adds what still runs (``CommandsCountFrame``).
     count_keys = set(wire.CountFrame.__required_keys__) | set(wire.CountFrame.__optional_keys__)
     assert count_keys == {"chat_id", "count", "review"}
-    for name in ("BgAgentsCompleteFrame", "BgCommandsCompleteFrame"):
-        assert _ts_keys(name, table) == count_keys, name
+    assert _ts_keys("BgAgentsCompleteFrame", table) == count_keys
+    commands_keys = set(wire.CommandsCountFrame.__required_keys__) | set(wire.CommandsCountFrame.__optional_keys__)
+    assert commands_keys == count_keys | {"still_running"}
+    assert _ts_keys("BgCommandsCompleteFrame", table) == commands_keys
     # The parser reads what the frames carry (a guard against a vacuous pass).
     assert {"access_token", "access_token_ttl", "wopi_url", "chat_id"} <= _ts_keys(
         "DocumentPreviewFrame", table)
@@ -380,7 +396,7 @@ def test_the_share_snapshot_keeps_the_persisted_tool_kinds():
     assert chat_snapshot.ARTIFACT_EVENTS == {wire.UI, wire.IMAGES, wire.VIDEO, wire.AUDIO,
                                              wire.FILE, wire.URL}
     from core.events import artifact_events
-    assert chat_snapshot.ARTIFACT_EVENTS is artifact_events.SHAREABLE  # the table's shareable rows (phase 9)
+    assert chat_snapshot.ARTIFACT_EVENTS is artifact_events.SHAREABLE  # the table's shareable rows
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +412,8 @@ def test_the_catalogue_is_a_leaf():
          "import sys, ws.wire_events; print(sorted(m for m in sys.modules if m.startswith(('core', 'ws', 'services', 'storage', 'api'))))"],
         cwd=PROXY_DIR, capture_output=True, text=True, check=True,
     ).stdout.strip()
-    assert out == "['core', 'core.events', 'core.events.common_events', 'ws', 'ws.wire_events']", out
+    assert out == ("['core', 'core.events', 'core.events.common_events', 'ws', 'ws.wire_events', "
+                   "'ws.wire_payloads']"), out
 
 
 def test_the_cli_layer_spells_the_inverse_of_the_rename_table():

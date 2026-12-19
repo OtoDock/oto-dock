@@ -17,7 +17,7 @@ and the permission authority (`api/hooks/permission.py`).
   also `path_args` questions. Each is asked under the test's fixed
   matrix of contexts (roles, placements, Shared-only, libraries, an external
   caller, the judge, satellites with and without the full filesystem, a
-  Windows satellite, an `otodock` command-line session).
+  Windows satellite, a macOS satellite, an `otodock` command-line session).
 - `split`, `path_args`, `command_strings`, `classify`, `write_paths`,
   `path_arg_checks`, `tool_calls`: what the suite handed the inner functions,
   with the recorded context (`contexts`, only the fields that differ from the
@@ -30,7 +30,8 @@ and the permission authority (`api/hooks/permission.py`).
   this list: it says why each of those recorded answers looks wrong.
 
 One recorded input is left out: a 3 MB PowerShell encoded-command test input
-(inputs over 16 KB are not kept).
+(inputs over 16 KB are not kept). The lines the command check's private kit
+holds are left out too.
 
 Paths are stored against `{AGENTS}`, `{PROXY}` and `{HOME}` and replayed
 against the run's own roots. The `verdicts-*.json` files hold the answers:

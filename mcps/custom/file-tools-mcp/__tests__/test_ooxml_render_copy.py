@@ -208,9 +208,9 @@ def test_a_document_copy_changes_only_its_relationship_parts(tmp_path):
         assert zf.read("word/document.xml") == b"<w:document/>"
 
 
-# The ways a linked resource got past the copy (review of round 1): each
-# relationship below must go, unless it is an http(s) hyperlink that only
-# hyperlink elements use.
+# The ways a linked resource got past the copy: each relationship below
+# must go, unless it is an http(s) hyperlink that only hyperlink elements
+# use.
 
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"

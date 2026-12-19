@@ -497,7 +497,7 @@ def test_every_finding_comes_at_once_up_to_the_cap(tmp_path):
 
 def test_the_rules_only_code_can_state_still_hold(tmp_path):
     root = _write(tmp_path / "t", _broken({"dashboards.json": {"dashboards": [{"slug": "d", "file": "d.html"}]}}))
-    with pytest.raises(store.TemplateValidationError, match="missing file dashboards/d.html"):
+    with pytest.raises(store.TemplateValidationError, match="the file dashboards/d.html is missing"):
         store.load_template_from_dir(root)
     root = _write(tmp_path / "u", _broken({"user-apps/home/app.json": HOME, "user-apps/home/client/index.html": "<p>",
                                            "user-apps/home/blueprint.json": {"triggers": [{"slug": "a", "handler": "nap"}]}}))

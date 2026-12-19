@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING
 import config
 from core.events import turn_ending
 from core.events.common_events import DONE, ERROR, CommonEvent
-from core.remote import upload_inflight
+from core.execution_layer import prompt_handed, prompt_refused
+from core.remote import computer_reach, upload_inflight
+from core.remote.connection.commands import CommandUnanswered
 from core.remote.remote_session_info import RemoteSessionInfo
 from core.session import session_kind
 from core.session.background_frames import (
@@ -68,6 +70,14 @@ else:
 class RemoteTurnMixin(_Host):
     # --- ExecutionLayer interface: one turn ---
 
+    def took_back(self, session_id: str) -> None:
+        """The session's computer came back and its held queue was taken back
+        (``satellite_connection.register``): nothing of the turn could be read
+        while it was away, so the turn's silence counts from now."""
+        info = self._sessions.get(session_id)
+        if info is not None:
+            info.last_event_at = info.last_activity = time.monotonic()
+
     def engine_for(self, session_id: str) -> str:
         """The engine behind a remote session, for ``session_events`` — read
         from that engine's own descriptor. "" for an unknown session (this
@@ -97,11 +107,17 @@ class RemoteTurnMixin(_Host):
         # at a bound the turn proceeds without the file, and the agent and the
         # chat are told. Returns immediately (no wait) when nothing is in
         # flight, i.e. the vast majority of turns.
+        files_late = False
         if info.files_synced and not await upload_inflight.wait_settled(
                 info.agent_name, machine_id=info.machine_id,
                 ceiling=_barrier_ceiling(session_id, kwargs)):
             message = await upload_inflight.turn_goes_on_without_files(
                 session_id, info.machine_id, info.agent_name, message)
+            files_late = True
+        # The person's own files on the engine's last word: the model, the
+        # place and the files' arrival are known only here.
+        message, frame_files = await adapter.turn_files(
+            info, message, list(kwargs.get("files") or ()), late=files_late)
 
         inject_time = kwargs.get("inject_time", False)
         settle_after_result = kwargs.get("settle_after_result", 0)
@@ -116,13 +132,11 @@ class RemoteTurnMixin(_Host):
             message = f"[Current time: {config.format_current_time(user_tz)}]\n\n{message}"
         # The start's riding part on the conversation's first turn, then the
         # other chats of the agent on change, as the local sessions say it.
-        # Claude Code on a satellite that says so takes the block as its own
-        # message, which the CLI's terminal never draws; elsewhere it leads
-        # the turn's text.
+        # Claude Code takes the block as its own message, which the CLI's
+        # terminal never draws; elsewhere it leads the turn's text.
         start = await start_context.prelude(session_id, parallel=inject_time)
         own_message = bool(start.block) and \
-            start_context.engine_door(info.execution_path) == start_context.DOOR_MESSAGE and \
-            self._cm.satellite_takes_start_context(info.machine_id)
+            start_context.engine_door(info.execution_path) == start_context.DOOR_MESSAGE
         lead = start.line if own_message else start.prefix
         if lead:
             message = f"{lead}\n\n{message}"
@@ -170,7 +184,13 @@ class RemoteTurnMixin(_Host):
         command_id = str(uuid.uuid4())
         info.current_send_command_id = command_id
 
+        # The engine runs this reply in the session's mode: a pick held while
+        # a reply ran, or one a restart left unknown, goes before the message.
+        await self.sync_engine_mode(info)
+
         # Send message to satellite
+        if not prompt_handed():
+            return
         try:
             await self._cm.send_command(info.machine_id, {
                 "type": "send_message",
@@ -179,9 +199,14 @@ class RemoteTurnMixin(_Host):
                 "execution_path": info.execution_path,
                 "inject_time": inject_time,
                 **({"start_context": start.block} if own_message else {}),
+                **frame_files,
             }, command_id=command_id)
             start.started()
         except RuntimeError as e:
+            if not isinstance(e, CommandUnanswered):
+                # Refused by the computer, or never written. A frame whose
+                # answer never came stays sent: the computer may hold it.
+                prompt_refused()
             # If the satellite reports there's no live session to take the
             # message, flag it so the dashboard's auto-resume path spawns a
             # fresh one (resumed from the on-disk transcript) on the next
@@ -227,9 +252,18 @@ class RemoteTurnMixin(_Host):
         info.turn_active = True
         try:
             async with contextlib.aclosing(adapter.stream_turn(info, self._cm)) as events:
+                failures = computer_reach.Failures()
                 async for event in events:
-                    ending = turn_ending.from_dict(event.data.get("ending")) \
-                        if event.type == ERROR else None
+                    event, ending, at_once = await computer_reach.read_event(
+                        self._cm, info.machine_id, event, failures)
+                    if at_once:
+                        # The engine retries a connection it cannot make for
+                        # minutes in silence: its process ends here, and the
+                        # next message resumes it.
+                        await self._hard_abort(session_id)
+                        yield event
+                        yield CommonEvent(type=DONE)
+                        return
                     if (ending is not None and ending.reason in turn_ending.KILLS_PROCESS
                             and self.capabilities_for(session_id).runtime.hard_abort_kills_process):
                         # A typed ending (a decline, a usage limit): the

@@ -14,25 +14,47 @@ ROUTES = {
     "/chat/personal-assistant": {"url": "/chat/personal-assistant", "selector": "textarea", "what": "the chat composer"},
 }
 
-# Runs in the file-tools service, which carries a headless browser.
+# Runs in a container of the render browser's image, the one image with a headless
+# browser, in place of its own server: that one draws an app's page alone. The server
+# uses that service only while it has one container, so a walk cut off leaves none.
+BROWSER = "render-browser"
+WALKER = "rig-pages-walk"
 PAGE_WALK = r"""
 import json, sys
 from playwright.sync_api import sync_playwright
 base, email, password, routes = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
 seen = {"failed": [], "errors": [], "pages": {}, "login": None}
 watching = [False]
+waiting = set()
 
 def answered(response):
+    waiting.discard(response.request)
     path = response.url.split(base, 1)[-1]
     if watching[0] and response.status >= 400 and path.startswith(("/v1/", "/auth/")):
         seen["failed"].append(f"{response.status} {path[:120]}")
 
+# The page loaded, then every request it made answered for half a second, within 30 s.
+# The browser's own "networkidle" never comes: it counts a request as open while no
+# script reads the body of an answer that no cache may keep.
+def visit(url):
+    waiting.clear()
+    page.goto(url, wait_until="load")
+    quiet = 0
+    for _ in range(300):
+        page.wait_for_timeout(100)
+        quiet = 0 if waiting else quiet + 1
+        if quiet == 5:
+            return
+    raise TimeoutError(f"{url} had no answer for 30 s to {[r.url for r in waiting][:5]}")
+
 with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("request", lambda r: waiting.add(r))
+    page.on("requestfailed", lambda r: waiting.discard(r))
     page.on("response", answered)
     page.on("pageerror", lambda e: seen["errors"].append(str(e)[:200]))
-    page.goto(base + "/", wait_until="networkidle")
+    visit(base + "/")
     page.fill('input[type="email"]', email)
     page.fill('input[type="password"]', password)
     with page.expect_response(lambda r: r.url.endswith("/auth/login/local")) as login:
@@ -45,7 +67,7 @@ with sync_playwright() as p:
             # An app's frame mints one viewer token per two seconds and person:
             # a person changes pages slower than that, and so does the walk.
             page.wait_for_timeout(2500)
-            page.goto(base + route, wait_until="networkidle")
+            visit(base + route)
             seen["pages"][route] = {
                 "url": page.url.split(base, 1)[-1],
                 "password_fields": page.locator('input[type="password"]').count(),
@@ -61,9 +83,14 @@ def pages(ctx, broken: bool = False):
     """The sign-in form signs in, and the home page, the admin pages and a chat page
     render in a real browser. Broken: the browser signs in with a wrong password, and
     every page draws the sign-in form."""
-    # That service has no route to the public address; the proxy's name serves the same pages.
-    done = ctx.compose("exec", "-T", "file-tools", "python3", "-c", PAGE_WALK, "http://otodock-proxy:8400",
-                       ctx.email("owner"), ("wrong-" if broken else "") + ctx.password("owner"), json.dumps(ROUTES), timeout=180)
+    # That network has no route to the public address; the proxy's name serves the same pages.
+    try:
+        done = ctx.compose("run", "--rm", "-T", "--no-deps", "--name", WALKER, "--user", "render",
+                           "--entrypoint", "python3", BROWSER, "-c", PAGE_WALK, "http://otodock-proxy:8400",
+                           ctx.email("owner"), ("wrong-" if broken else "") + ctx.password("owner"),
+                           json.dumps(ROUTES), timeout=180)
+    finally:
+        ctx.docker("rm", "-f", WALKER)
     check(done.returncode == 0, f"the browser walk exited {done.returncode}: {done.stderr[-900:]}")
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     check(seen["login"] == 200, f"the sign-in form's request answered {seen['login']}")

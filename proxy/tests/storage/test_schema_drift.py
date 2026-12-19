@@ -3,8 +3,8 @@
 The guard builds the expected schema in a scratch pg schema inside a
 rolled-back transaction and diffs information_schema against the live DB —
 catching the "column added to CREATE TABLE without a run_migrations ALTER"
-class of breakage (the friend's-install incident) at boot instead of as
-UndefinedColumn 500s at query time.
+class of breakage at boot instead of as UndefinedColumn 500s at query
+time.
 
 Run standalone (one file at a time — concurrent pytest deadlocks on schema-init).
 """

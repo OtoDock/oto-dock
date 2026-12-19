@@ -74,6 +74,8 @@ _BESIDE_THE_CODE = {
     ("PLATFORM_DATA_DIR", "host-media-cache"): "walled",
     ("PLATFORM_DATA_DIR", "media-cache"): "read: copies of media from the agents folder, which the unit holds",
     ("PLATFORM_DATA_DIR", "mcp-tool-hints.json"): "read: the tools' approval labels, no secret",
+    ("PLATFORM_DATA_DIR", "sync-told"): "read: names of files and folders in the agents folder (those a computer "
+                                         "cannot hold, or has not mounted), which the unit holds",
     ("PLATFORM_ROOT", "VERSIONS.md"): "read: code",
     ("PLATFORM_ROOT", "mcps"): "read: the bundled tools; the community tools bound, the SSH keys walled",
     ("PLATFORM_ROOT", "scripts"): "read: code",
@@ -82,7 +84,7 @@ _BESIDE_THE_CODE = {
     ("BASE_DIR", "scripts"): "read: code; the quota helper walled",
     ("BASE_DIR", "sessions"): "walled",
     ("BASE_DIR", "proxy.log"): "read: the server's log, with tokens redacted. A wall on a file that rotation "
-                               "renames does not hold: it moves to a walled folder (ROADMAP)",
+                               "renames does not hold: it belongs in a walled folder",
 }
 
 

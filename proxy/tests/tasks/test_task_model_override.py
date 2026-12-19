@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from core import concurrency_scan
 from core.execution_layer import ResumeVerdict
 from tests._compute import COMPUTE, serve
 from tests._paths import PROXY_DIR
@@ -160,7 +161,7 @@ class TestValidation:
     def test_layer_outside_agent_envelope_400(self, client):
         r = _create_scheduled(client, layer="codex-cli")
         assert r.status_code == 400
-        assert "not enabled" in r.json()["detail"]
+        assert "is not turned on" in r.json()["detail"]
 
     def test_model_alone_is_accepted_where_an_allowed_engine_offers_it(self, client):
         # hosted-mini is enabled on direct-llm, not on the agent's primary:
@@ -195,6 +196,38 @@ class TestValidation:
     def test_rejected_task_is_not_created(self, client):
         _create_scheduled(client, layer="codex-cli")
         assert task_store.list_dynamic_tasks(enabled_only=False) == []
+
+
+class TestARetiredModel:
+    """A model the start replaced, named after it (an agent's memory, a
+    persona): the schedules API stores its successor, on create and on edit,
+    and still refuses an unknown id."""
+
+    @pytest.fixture(autouse=True)
+    def _codex(self, client, monkeypatch):
+        from storage.billing import subscription_store
+        agent_store.update_agent(AGENT, execution_paths='["claude-code-cli", "codex-cli"]')
+        listed = subscription_store.list_models
+        monkeypatch.setattr(subscription_store, "list_models", lambda layer=None, **kw: (
+            [{"model_id": "gpt-6.3-astra", "enabled": True}] if layer == "codex-cli" else listed(layer)))
+
+    def test_create_stores_the_successor(self, client):
+        for r in (_create_scheduled(client, model="gpt-6.2-astra", layer="codex-cli"),
+                  _create_one_time(client, model="gpt-6.2-astra")):
+            assert r.status_code == 200, r.text
+            assert task_store.get_dynamic_task(r.json()["task_id"])["override_model"] == "gpt-6.3-astra"
+
+    def test_edit_stores_the_successor(self, client):
+        tid = _create_scheduled(client, layer="codex-cli").json()["task_id"]
+        r = client.post(f"/v1/tasks/{tid}/edit", json={"model": "gpt-6.2-astra"})
+        assert r.status_code == 200, r.text
+        assert task_store.get_dynamic_task(tid)["override_model"] == "gpt-6.3-astra"
+
+    def test_an_unknown_id_is_still_refused(self, client):
+        assert _create_scheduled(client, model="gpt-6.9-astra", layer="codex-cli").status_code == 400
+        tid = _create_scheduled(client, layer="codex-cli").json()["task_id"]
+        assert client.post(f"/v1/tasks/{tid}/edit", json={"model": "gpt-6.9-astra"}).status_code == 400
+        assert task_store.get_dynamic_task(tid)["override_model"] == ""
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -723,7 +756,8 @@ class TestContinuedLaneModelChange:
     SID = "44444444-4444-4444-8444-444444444444"
     CHAT = "worker-model-change"
 
-    def _drive(self, monkeypatch, *, respawn: bool) -> dict:
+    def _drive(self, monkeypatch, *, respawn: bool, live_model: str = MODEL_STRONG,
+               terminal: bool = False, call_chat: bool = False) -> dict:
         import asyncio
         import contextlib
         from types import SimpleNamespace
@@ -732,14 +766,22 @@ class TestContinuedLaneModelChange:
         from core.config import task_config_builder
         from core.session import session_manager, session_state
         from services.remote import remote_status
-        from services.scheduler import lanes, runner, shared
+        from services.scheduler import interactive, lanes, runner, shared
 
         task_store.create_chat(self.CHAT, "user-admin", AGENT, "auto",
                                origin="delegated", model=MODEL_STRONG,
                                execution_path="claude-code-cli")
         task_store.update_chat(self.CHAT, session_id=self.SID)
+        if call_chat:
+            # A chat a call wrote for a person, whose row still names the
+            # call's own session: the call's close failed.
+            from storage.pg import get_conn
+            with get_conn() as conn:
+                conn.execute("UPDATE chats SET source_type = 'phone' WHERE id = %s", (self.CHAT,))
+                conn.commit()
+            session_state._sessions[self.SID] = {"client_type": "phone"}
         events: list = []
-        seen: dict = {"events": events, "reuse": 0, "acquire": []}
+        seen: dict = {"events": events, "reuse": 0, "acquire": [], "slots": []}
 
         class _Holder:
             """The layer holding the chat's live session."""
@@ -753,6 +795,15 @@ class TestContinuedLaneModelChange:
             async def close_session(self, sid):
                 events.append(("close", sid))
 
+            def record_of(self, sid):
+                # The model the machine reports for the session it holds.
+                return SimpleNamespace(model=live_model) if sid == self.SID else None
+
+            async def is_session_alive(self, sid):
+                # Its process is not there to ride: the round resumes it.
+                return False
+
+        _Holder.SID = self.SID
         holder = _Holder()
         monkeypatch.setattr(session_manager, "find_layer_for_session",
                             lambda sid: holder if sid == self.SID else None)
@@ -784,10 +835,12 @@ class TestContinuedLaneModelChange:
 
         async def _acquire(sid, kind, **kw):
             seen["acquire"].append((sid, kind, kw.get("blocking")))
+            return concurrency.Admission(True)
 
         @contextlib.asynccontextmanager
         async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-            yield
+            seen["slots"].append(session_id)
+            yield concurrency.Admission(True)
 
         # The round's slot is taken on the compute machine that serves.
         serve(monkeypatch)
@@ -803,6 +856,23 @@ class TestContinuedLaneModelChange:
                             lambda *a, **k: ("local", None))
         monkeypatch.setattr(lanes, "_try_reuse_warm_session", _reuse)
         monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
+        if terminal:
+            # A person opened the chat's terminal after the route's check.
+            typed: list = []
+            seen["typed"] = typed
+
+            class _Hold:
+                def release(self):
+                    events.append(("hold-released",))
+
+            async def _hold(chat_id):
+                return _Hold()
+
+            async def _lane_terminal(chat_id, task=None):
+                term = SimpleNamespace(session_id=self.SID, queue_prompt=lambda *a, **k: typed.append(a))
+                return interactive.LaneTerminal(term, "")
+            monkeypatch.setattr(interactive, "hold_terminal", _hold)
+            monkeypatch.setattr(interactive, "lane_terminal", _lane_terminal)
 
         task = shared.TaskDefinition(
             id="t-model-change", name="follow", agent=AGENT, prompt="go on",
@@ -831,9 +901,11 @@ class TestContinuedLaneModelChange:
             ("lock", self.SID), ("close", self.SID), ("unlock", self.SID),
             ("start", self.SID, True, MODEL_STRONG),
         ]
-        # Never the warm session; the close's slot release is taken back.
+        # Never the warm session. The round's slot is held under its run id
+        # and counts the new process: the close releases the session's own
+        # slot and none is taken back for it.
         assert seen["reuse"] == 0
-        assert seen["acquire"] == [(self.SID, "task", True)]
+        assert seen["slots"] == ["run-model-change"] and seen["acquire"] == []
 
     def test_a_plain_continue_round_keeps_the_live_session(self, temp_db, monkeypatch):
         seen = self._drive(monkeypatch, respawn=False)
@@ -841,6 +913,69 @@ class TestContinuedLaneModelChange:
         assert seen["events"][0] == ("start", self.SID, True, MODEL_STRONG)
         assert seen["reuse"] == 1
         assert seen["acquire"] == []
+
+    def test_a_round_into_a_chat_never_rides_a_calls_session_that_outlived_it(self, temp_db, monkeypatch):
+        """A round a person delegates into a chat a call wrote for them, while
+        the call's own session still lives, closes that session under the
+        holder's lock and resumes the conversation in the chat's own."""
+        seen = self._drive(monkeypatch, respawn=False, call_chat=True)
+        assert seen["events"][:4] == [
+            ("lock", self.SID), ("close", self.SID), ("unlock", self.SID),
+            ("start", self.SID, True, MODEL_STRONG),
+        ]
+        assert seen["reuse"] == 0
+
+    def test_a_live_session_on_another_model_is_closed_with_no_mark(self, temp_db, monkeypatch):
+        """The route's mark is in memory: after a restart the round reads
+        the live session's own model, and a session the machine kept on the
+        old model is closed before the round resumes on the new one."""
+        seen = self._drive(monkeypatch, respawn=False, live_model=MODEL_DEFAULT)
+        assert seen["events"][:4] == [
+            ("lock", self.SID), ("close", self.SID), ("unlock", self.SID),
+            ("start", self.SID, True, MODEL_STRONG),
+        ]
+        assert seen["reuse"] == 0
+
+    def test_a_terminal_opened_after_the_check_takes_nothing_of_the_round(
+            self, temp_db, monkeypatch):
+        from services.scheduler import lanes
+        seen = self._drive(monkeypatch, respawn=True, terminal=True)
+        assert seen["typed"] == []
+        assert ("close", self.SID) not in seen["events"]
+        assert not [e for e in seen["events"] if e[0] == "start"]
+        assert ("hold-released",) in seen["events"]
+        run = task_store.get_run("run-model-change")
+        assert run["status"] == "failed" and lanes.MODEL_TERMINAL_OPEN in (run.get("error_message") or "")
+
+
+def test_the_close_takes_the_slot_back_for_the_rounds_engine(monkeypatch):
+    """A round whose slot is the session's own takes it back after the close
+    sized as the round's start takes it: its engine, its MCP config, its
+    ring."""
+    import asyncio
+
+    from core import concurrency
+    from core.session import chat_rebuild, session_manager
+    from services.scheduler import lanes
+    taken: list = []
+
+    async def _close(chat, **kw):
+        return True
+
+    async def _acquire(sid, kind, **kw):
+        taken.append((sid, kind, kw))
+        return concurrency.Admission(True)
+    monkeypatch.setattr(chat_rebuild, "close_chat_session", _close)
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: object())
+    monkeypatch.setattr(concurrency, "acquire", _acquire)
+    closed = asyncio.run(lanes._close_for_model_change(
+        "sid-own", "run-own", slot_target="local", execution_path="codex-cli",
+        mcp_config_path="/configs/sid-own.json", ring_key="user-ben"))
+    assert closed is True
+    assert taken == [("sid-own", "task", {
+        "target": "local", "execution_path": "codex-cli", "blocking": True,
+        "mcp_config_path": "/configs/sid-own.json", "ring_key": "user-ben",
+        "wait_s": concurrency_scan.task_wait_s()})]
 
 
 class TestAFreshContinueRound:
@@ -851,25 +986,35 @@ class TestAFreshContinueRound:
     one the failure path returns."""
 
     SID = "55555555-5555-4555-8555-555555555555"
+    NEW_SID = "66666666-6666-4666-8666-666666666666"
     CHAT = "worker-fresh-round"
 
     def _drive(self, monkeypatch, *, second_build_fails: bool = False,
-               verdict: ResumeVerdict = ResumeVerdict.FRESH) -> dict:
+               verdict: ResumeVerdict = ResumeVerdict.FRESH, continue_session: str | None = SID,
+               seed: str = "", until: str = "start") -> dict:
+        """``until``: the round ends at its start, or at its turn once the
+        start went (``seen["engine_prompt"]``). ``seed``: the chat's pending
+        history seed before the round."""
         import asyncio
         import contextlib
         from types import SimpleNamespace
 
         from core import concurrency
         from core.config import config_builder, task_config_builder
-        from core.session import session_manager, session_state
+        from core.session import session_closing, session_manager, session_state
         from services.remote import remote_status
-        from services.scheduler import lanes, runner, shared
+        from services.scheduler import lanes, runner, shared, task_run
 
         task_store.create_chat(self.CHAT, "user-admin", AGENT, "auto",
                                origin="delegated", model=MODEL_STRONG,
                                execution_path="claude-code-cli")
-        task_store.update_chat(self.CHAT, session_id=self.SID)
-        seen: dict = {"builds": [], "starts": [], "released": []}
+        # A chat with no session to resume names none (a move on a summary).
+        task_store.update_chat(self.CHAT, session_id=self.SID if continue_session else None,
+                               pending_history_seed=seed)
+        run_sid = continue_session or self.NEW_SID
+        task_store.add_chat_message(self.CHAT, "user", "plan the launch")
+        task_store.add_chat_message(self.CHAT, "assistant", "here is the plan")
+        seen: dict = {"builds": [], "starts": [], "released": [], "opening": [], "slots_released": []}
 
         class _Stop(Exception):
             pass
@@ -878,17 +1023,29 @@ class TestAFreshContinueRound:
             async def can_resume_session(self, sid, **kw):
                 return verdict
 
+            async def prepare_resume(self, sid):
+                seen["prepared"] = sid
+
             async def start_session(self, sid, cfg):
                 seen["starts"].append((sid, cfg.extra_env.get("MEETINGS_MCP_SESSION_ID"),
                                        cfg.credential_env["OTO_SESSION_ID"], cfg.mcp_config_path))
                 seen["resume_at_start"] = cfg.resume
                 seen["released_before_start"] = list(seen["released"])
-                raise _Stop("the test ends the round at the spawn")
+                if until == "start":
+                    raise _Stop("the test ends the round at the spawn")
 
             async def close_session(self, sid):
                 pass
 
+        async def _turn(run):
+            seen["engine_prompt"] = run.engine_prompt
+            raise _Stop("the test ends the round at its turn")
+        monkeypatch.setattr(task_run.TaskRun, "_drive_turn", _turn)
+        monkeypatch.setattr(concurrency, "release_chat_slot", seen["slots_released"].append)
+
         async def _cfg(agent, task_def, sid, **kw):
+            # The build runs as a start in flight of the id it builds for.
+            seen["opening"].append(session_closing.any_start(sid))
             if second_build_fails and seen["builds"]:
                 seen["builds"].append(sid)
                 raise RuntimeError("the second build failed")
@@ -901,7 +1058,7 @@ class TestAFreshContinueRound:
 
         @contextlib.asynccontextmanager
         async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-            yield
+            yield concurrency.Admission(True)
 
         async def _reuse(*a, **k):
             return False
@@ -924,7 +1081,7 @@ class TestAFreshContinueRound:
 
         task = shared.TaskDefinition(
             id="t-fresh-round", name="follow", agent=AGENT, prompt="go on",
-            scope="agent", notification_mode="none", continue_session=self.SID,
+            scope="agent", notification_mode="none", continue_session=continue_session,
             target_chat_id=self.CHAT,
         )
         run_id = "run-fresh-round"
@@ -933,7 +1090,7 @@ class TestAFreshContinueRound:
         shared._active_task_ids[task.id] = run_id
         try:
             asyncio.run(asyncio.wait_for(
-                runner._run_task(run_id, self.SID, task, task.prompt, "manual", None, 1),
+                runner._run_task(run_id, run_sid, task, task.prompt, "manual", None, 1),
                 timeout=30))
         finally:
             for sid in seen["builds"]:
@@ -964,6 +1121,112 @@ class TestAFreshContinueRound:
         seen = self._drive(monkeypatch, second_build_fails=True)
         assert seen["starts"] == []
         assert seen["released"] == [(self.SID, self.SID)]
+
+    @staticmethod
+    def _cards(chat_id: str) -> list[str]:
+        import json
+        return [json.loads(m["event_data"]).get("reason") for m in task_store.get_chat_messages(chat_id)
+                if m["role"] == "event" and "session_reseeded" in (m.get("event_data") or "")]
+
+    def test_the_fresh_rounds_first_prompt_carries_the_chats_history(self, temp_db, monkeypatch):
+        """The dead session is settled by its owner: the chat's row names the
+        new id and a seed, which the round's first prompt takes; the round's
+        own row stays the delegator's words."""
+        seen = self._drive(monkeypatch, until="drive")
+        new = seen["builds"][1]
+        assert seen["prepared"] == self.SID
+        assert "plan the launch" in seen["engine_prompt"] and seen["engine_prompt"].endswith("go on")
+        chat = task_store.get_chat(self.CHAT)
+        assert chat["session_id"] == new and not chat["pending_history_seed"]
+        assert self._cards(self.CHAT) == ["resume_failed"]
+        rows = [m["content"] for m in task_store.get_chat_messages(self.CHAT) if m["role"] == "user"]
+        assert rows == ["plan the launch", "go on"]
+
+    def test_the_fresh_round_starts_its_new_id_before_it_builds_for_it(self, temp_db, monkeypatch):
+        seen = self._drive(monkeypatch)
+        assert seen["opening"] == [True, True]
+
+    def test_the_fresh_round_keeps_the_slot_its_run_holds_under_the_dead_id(self, temp_db, monkeypatch):
+        seen = self._drive(monkeypatch)
+        assert self.SID not in seen["slots_released"]
+
+    def test_a_seed_the_chat_held_is_the_one_its_fresh_round_takes(self, temp_db, monkeypatch):
+        seen = self._drive(monkeypatch, seed="machine_removed:Laptop", until="drive")
+        assert "plan the launch" in seen["engine_prompt"]
+        assert self._cards(self.CHAT) == ["machine_removed"]
+
+    def test_a_round_with_no_session_to_resume_takes_the_pending_seed(self, temp_db, monkeypatch):
+        """A chat moved on a summary has no session: the round starts fresh,
+        and its first prompt carries the digest the move left."""
+        seen = self._drive(monkeypatch, continue_session=None, seed="machine_removed:Laptop",
+                           until="drive")
+        assert seen["builds"] == [self.NEW_SID]
+        assert "plan the launch" in seen["engine_prompt"] and seen["engine_prompt"].endswith("go on")
+        assert not task_store.get_chat(self.CHAT)["pending_history_seed"]
+        rows = [m["content"] for m in task_store.get_chat_messages(self.CHAT) if m["role"] == "user"]
+        assert rows == ["plan the launch", "go on"]
+
+    def test_a_round_that_resumes_keeps_the_seed(self, temp_db, monkeypatch):
+        seen = self._drive(monkeypatch, verdict=ResumeVerdict.RESUMABLE, seed="machine_removed:Laptop",
+                           until="drive")
+        assert seen["engine_prompt"] == "go on"
+        assert task_store.get_chat(self.CHAT)["pending_history_seed"] == "machine_removed:Laptop"
+        assert self._cards(self.CHAT) == []
+
+
+class TestATerminalRoundsSeed:
+    """A terminal round that resumes nothing keeps the chat's history digest
+    for the terminal's first submit (a paste ahead of the first prompt),
+    never on its launch line, and its first prompt stays the round's own."""
+
+    def test_the_digest_waits_for_the_terminals_first_submit(self, temp_db, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+
+        from core.session import interactive_registry
+        from services.scheduler import runner, shared, task_run
+        chat = "chat-term-seed"
+        task_store.create_chat(chat, "user-admin", AGENT, "auto", origin="delegated")
+        task_store.update_chat(chat, pending_history_seed="machine_removed:Laptop")
+        task_store.add_chat_message(chat, "user", "plan the launch")
+        task_store.add_chat_message(chat, "assistant", "here is the plan")
+        task = shared.TaskDefinition(id="t-term-seed", name="t", agent=AGENT, prompt="go on",
+                                     scope="agent", notification_mode="none", target_chat_id=chat)
+        run = task_run.TaskRun("run-term-seed", "sid-term-seed", task, "go on", "manual", None, 1,
+                               None, None, "local")
+        run.agent_cfg = SimpleNamespace(interactive=True, resume=False, execution_path="codex-cli",
+                                        chat_id="", extra_env={}, interactive_first_prompt="")
+        pasted: list[str] = []
+
+        class _Terminal:
+            def set_pending_seed(self, digest):
+                pasted.append(digest)
+
+        class _Layer:
+            async def start_session(self, sid, cfg):
+                interactive_registry._sessions[sid] = _Terminal()
+
+        async def _prelude(prompt, run_tz, session_id):
+            return prompt
+        from core.session import session_state
+        monkeypatch.setattr(runner, "_interactive_prelude", _prelude)
+        monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
+        run.layer = _Layer()
+
+        async def _go():
+            try:
+                await run._prepare_interactive()
+                await run._start_session()
+            finally:
+                if run.terminal_hold is not None:
+                    run.terminal_hold.release()
+                interactive_registry._sessions.pop("sid-term-seed", None)
+                session_state._sessions.pop("sid-term-seed", None)
+        asyncio.run(_go())
+        assert run.first_prompt_in_argv is False and run.agent_cfg.interactive_first_prompt == ""
+        assert run.engine_prompt == "go on"
+        assert len(pasted) == 1 and "plan the launch" in pasted[0]
+        assert not task_store.get_chat(chat)["pending_history_seed"]
 
 
 class TestFireOfAGoneRow:
@@ -1327,8 +1590,12 @@ class TestTaskMachineAtRunTime:
         task = self._task(task_type=task_kinds.DELEGATE, scope="agent", target_chat_id=cid,
                           continue_session=sid, created_by="user-viewer")
         run = TaskRun("run-c", sid, task, "go", "delegate", None, 1, None, _agent_identity(), "")
+
+        async def _built_and_placed():
+            await run._build_config()
+            await run._place_build()
         with pytest.raises(RuntimeError) as e:
-            _asyncio.run(run._build_config())
+            _asyncio.run(_built_and_placed())
         assert str(e.value) == ("rack-1 is offline, so this work cannot run there now. "
                                 "Reconnect it, then continue the work.")
 
@@ -1364,8 +1631,12 @@ class TestTaskMachineAtRunTime:
         monkeypatch.setattr(tcb, "build_task_agent_config", _cfg)
         monkeypatch.setattr(config_builder, "release_config_seat", lambda *a, **k: None)
         run = TaskRun("run-r", sid, task, "go", "delegate", None, 1, None, _agent_identity(), "")
+
+        async def _built_and_placed():
+            await run._build_config()
+            await run._place_build()
         with pytest.raises(RuntimeError) as e:
-            _asyncio.run(run._build_config())
+            _asyncio.run(_built_and_placed())
         assert str(e.value) == ("This chat runs on viewer-laptop, which this work can't use. "
                                 "Move the chat, then continue it.")
         assert task_store.get_chat(cid)["execution_target"] == "m-own"
@@ -1480,7 +1751,7 @@ class TestTaskMachineAtRunTime:
         @contextlib.asynccontextmanager
         async def _slot(session_id, target="", execution_path=None, ring_key=""):
             slots.append(target)
-            yield
+            yield concurrency.Admission(True)
 
         class _Stop(Exception):
             pass

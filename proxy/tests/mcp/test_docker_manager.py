@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import config
 from services.mcp import docker_manager, mcp_registry
 from tests._timing import bound
 
@@ -19,11 +20,15 @@ def _no_mcp_installs_at_boot():
 
 
 @pytest.fixture
-def file_tools_manifest():
+def file_tools_manifest(monkeypatch):
+    """The shipped file-tools, its agents-tree bind filled with the
+    platform's agents folder as its start fills it (the own-folder rule
+    reads that value before every compose run)."""
     mcp_registry.scan_manifests()
     m = mcp_registry.get_manifest("file-tools")
     if m is None:
         pytest.skip("file-tools manifest not present in this checkout")
+    monkeypatch.setenv("HOST_AGENTS_DIR", str(config.AGENTS_DIR))
     return m
 
 
@@ -657,6 +662,23 @@ def recreate_rig(tmp_path, monkeypatch):
     monkeypatch.setattr(docker_manager, "_compose_up",
                         lambda m, args, **kw: state["up"].append(args) or True)
     return m, state
+
+
+def test_a_start_and_a_restart_are_counted_on_the_host(recreate_rig, monkeypatch):
+    from core import concurrency
+    from services.containers import lifecycle
+    m, state = recreate_rig
+    counted: list[int] = []
+    monkeypatch.setattr(concurrency, "note_tool_start", counted.append)
+    monkeypatch.setattr(lifecycle, "tool_estimate_mb", lambda manifest: 640)
+    monkeypatch.setattr(docker_manager, "_run_compose_streaming", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(docker_manager, "_build_up", lambda manifest, args: state["up"].append(args) or True)
+    assert docker_manager.restart_container(m) is True
+    assert docker_manager.start_container(m) is True
+    state["status"] = "stopped"
+    assert docker_manager.restart_container(m, start_exited=True) is True
+    # A container that replaces a running one adds nothing.
+    assert counted == [0, 640, 640] and len(state["up"]) == 3
 
 
 @pytest.mark.parametrize("status", ["running", "unhealthy", "starting"])
@@ -1397,3 +1419,196 @@ def test_a_compose_run_and_a_wake_never_run_on_one_tool_at_once(fake_docker_mani
         t.join()
     assert max(peak) == 1
     assert not state.of(fake_docker_manifest.name).lock._is_owned()
+
+
+# ---------------------------------------------------------------------------
+# The move onto each tool's own network, at the first start after the update
+# ---------------------------------------------------------------------------
+
+def test_the_boot_moves_a_running_tool_with_a_2_0_0_file(tmp_path, monkeypatch):
+    """A Docker install's first boot after the update, on Docker's own
+    comparison of each tool's file: a tool that runs is made again on its
+    own network from the images on the host (no pull), and counts nothing
+    in the memory it replaces; of a tool that sleeps, the helpers that
+    still run are made again alone and its own service stays asleep; a tool
+    that does not run, and one whose file did not change, are left. The
+    same boot a second time makes nothing again."""
+    import config
+    from core import concurrency
+    from services.containers import platform_service, tool_network
+    from services.mcp import compose_rewrite
+    from storage.mcp import mcp_store
+    from tests.mcp.test_tool_network import HOST, OWN, FakeDocker, _tool
+    fake = FakeDocker()
+    monkeypatch.setattr(config, "RUNNING_IN_DOCKER", True)
+    monkeypatch.setattr(platform_service, "_docker", fake)
+    monkeypatch.setattr(platform_service.socket, "gethostname", lambda: HOST)
+    monkeypatch.setattr(compose_rewrite, "_collect_used_subnets", lambda exclude_network=None: [])
+    tool_network.reset_for_tests(own=tool_network._UNASKED)
+    tools = {n: _tool(tmp_path, n, helpers={"db": {}} if n == "notes" else None)
+             for n in ("pages", "notes", "idle", "moved")}
+    compose_rewrite.ensure_pull_compose(tools["moved"])   # moved already: its file is the new one
+    running = {"pages", "moved"}
+    monkeypatch.setattr(docker_manager, "container_state", lambda m: (
+        docker_manager.RUNNING if m.name in running else docker_manager.STOPPED, []))
+    fake.ps = {docker_manager._project_name(tools["notes"]): [
+        {"Service": "notes", "State": "exited"}, {"Service": "db", "State": "running"}]}
+    runs: list[tuple[str, list[str]]] = []
+    counted: list[int] = []
+    monkeypatch.setattr(docker_manager, "_run_compose_streaming",
+                        lambda m, cmd, **k: runs.append((m.name, cmd[cmd.index("up"):])) or (0, ""))
+    monkeypatch.setattr(docker_manager, "_inject_mcp_env", lambda m: False)
+    monkeypatch.setattr(mcp_store, "get_mcp_state", lambda name: {"enabled": True})
+    monkeypatch.setattr(concurrency, "note_tool_start", counted.append)
+    monkeypatch.setattr(mcp_registry, "get_all_manifests", lambda: tools)
+    monkeypatch.setattr(docker_manager, "_warn_foreign_mcp_leftovers", lambda: None)
+    docker_manager.startup_docker_mcps()
+    assert sorted(runs) == [
+        ("notes", ["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "db"]),
+        ("pages", ["up", "-d", "--force-recreate", "--no-build", "--pull", "never"])]
+    assert counted == [0], "a container that replaces one adds nothing to the count"
+    notes_net = f"otodock-{config.INSTALL_ID}-tool-notes".lower()
+    assert list(fake.networks[notes_net]["Containers"]) == [OWN]
+    runs.clear()
+    docker_manager.startup_docker_mcps()
+    assert runs == [], "the second boot makes nothing again"
+
+
+def test_the_moves_compose_run_and_a_wake_never_run_on_one_tool_at_once(tmp_path, monkeypatch):
+    """The boot's move of a sleeping tool's helpers holds the tool's lock:
+    a call's wake of the same tool runs after it, never beside it."""
+    import threading
+    import time as _time
+
+    from services.containers import lifecycle, state, tool_network
+    from tests.mcp.test_tool_network import _tool
+    tool = _tool(tmp_path, "notes", helpers={"db": {}})
+    inside: list[int] = []
+    peak: list[int] = []
+
+    def run(*a, **k):
+        inside.append(1)
+        peak.append(len(inside))
+        _time.sleep(0.2)
+        inside.pop()
+        return 0, ""
+    monkeypatch.setattr(docker_manager, "_run_compose_streaming", run)
+    monkeypatch.setattr(docker_manager, "container_state", lambda m: (docker_manager.STOPPED, []))
+    monkeypatch.setattr(tool_network, "_running_helpers", lambda m: ["db"])
+    monkeypatch.setattr(docker_manager, "_compose_drifted", lambda m: True)
+    monkeypatch.setattr(docker_manager, "_inject_mcp_env", lambda m: False)
+    monkeypatch.setattr(docker_manager, "_target_service", lambda m: "notes")
+    monkeypatch.setattr(docker_manager, "_record_compose_hash", lambda m: None)
+    from services.mcp import compose_rewrite
+    monkeypatch.setattr(compose_rewrite, "check_start", lambda m: None)
+    mover = threading.Thread(target=tool_network.move, args=(tool,))
+    mover.start()
+    _time.sleep(0.05)
+    lifecycle.wake_container(tool)
+    mover.join()
+    assert len(peak) == 2 and max(peak) == 1
+    state.reset_for_tests()
+
+
+def test_a_drifted_start_recreates_every_service(tmp_path, monkeypatch):
+    """A wake whose compose file changed while the tool slept recreates every
+    service of the tool, its helpers too; one whose ``.env`` alone changed
+    makes its own service again and leaves its helpers; with no change, its
+    own service alone comes up."""
+    from services.containers import lifecycle, state
+    from tests.mcp.test_tool_network import _tool
+    tool = _tool(tmp_path, "notes", helpers={"db": {}})
+    seen: list[list[str]] = []
+    monkeypatch.setattr(docker_manager, "_target_service", lambda m: "notes")
+    monkeypatch.setattr(docker_manager, "_compose_up", lambda m, args, **kw: seen.append(args) or True)
+    for drifted, env in ((True, False), (True, True), (False, True), (False, False)):
+        monkeypatch.setattr(docker_manager, "_compose_drifted", lambda m, d=drifted: d)
+        monkeypatch.setattr(docker_manager, "_inject_mcp_env", lambda m, e=env: e)
+        assert lifecycle.wake_container(tool) is True
+    wake = ["up", "-d", "--no-build", "--pull", "never"]
+    assert seen == [[*wake, "--force-recreate"], [*wake, "--force-recreate"],
+                    [*wake, "--force-recreate", "notes"], [*wake, "notes"]]
+    state.reset_for_tests()
+
+
+def _refused(manifest, monkeypatch, compose="services:\n  fake:\n    image: x\n    volumes: ['./:/data']\n"):
+    """A tool whose compose gives its container its own folder, on an
+    install without Docker Compose; every compose run it would make is
+    recorded instead."""
+    from core.config import deployment
+    (manifest.mcp_dir / "docker-compose.yml").write_text(compose)
+    monkeypatch.setattr(deployment, "in_docker_compose", lambda: False)
+    monkeypatch.setattr(docker_manager, "_inject_mcp_env", lambda m: False)
+    runs: list = []
+    monkeypatch.setattr(docker_manager, "_run_up", lambda *a, **k: runs.append(a) or (0, ""))
+    monkeypatch.setattr(docker_manager, "_run_compose_streaming", lambda *a, **k: runs.append(a) or (0, ""))
+    return runs
+
+
+def test_a_compose_that_gives_its_container_the_tools_folder_never_runs(fake_docker_manifest, monkeypatch):
+    """On an install without Docker Compose the refusal comes before any
+    compose run, and the tool's row says why."""
+    from services.containers import compose_own_folder, state
+    runs = _refused(fake_docker_manifest, monkeypatch)
+    assert docker_manager.start_container(fake_docker_manifest) is False
+    assert runs == []
+    assert state.of("fake").last_error == compose_own_folder.FOUND
+    state.reset_for_tests()
+
+
+def test_every_compose_up_meets_the_rule_the_wake_and_a_restart_too(fake_docker_manifest, monkeypatch):
+    """The door's wake of a sleeping tool and an admin's Restart reach the
+    compose run through ``_compose_up``: refused, nothing runs, the row
+    reads the sentence."""
+    from services.containers import compose_own_folder, lifecycle, state
+    from storage.mcp import mcp_store
+    runs = _refused(fake_docker_manifest, monkeypatch)
+    monkeypatch.setattr(docker_manager, "_target_service", lambda m: "fake")
+    assert lifecycle.wake_container(fake_docker_manifest) is False
+    assert runs == [] and state.of("fake").last_error == compose_own_folder.FOUND
+    state.reset_for_tests()
+    monkeypatch.setattr(mcp_store, "get_mcp_state", lambda name: {"enabled": True})
+    monkeypatch.setattr(docker_manager, "get_container_status", lambda m: docker_manager.STOPPED)
+    assert docker_manager.restart_container(fake_docker_manifest, start_exited=True) is False
+    assert runs == [] and state.of("fake").last_error == compose_own_folder.FOUND
+    state.reset_for_tests()
+    assert docker_manager._compose_up(fake_docker_manifest, ["up", "-d"], timeout=5) is False
+    assert runs == [] and state.of("fake").last_error == compose_own_folder.FOUND
+    state.reset_for_tests()
+
+
+_OWN_UP = {"Service": "fake", "State": "running"}
+_OWN_ASLEEP = {"Service": "fake", "State": "exited", "ExitCode": 0}
+
+
+@pytest.mark.parametrize("label, rows, word, stops", [
+    ("its own service runs", [_OWN_UP], "running", True),
+    ("its own service runs and a helper ended badly",
+     [_OWN_UP, {"Service": "db", "State": "exited", "ExitCode": 1}], "stopped", True),
+    ("a helper runs while its own service sleeps",
+     [_OWN_ASLEEP, {"Service": "db", "State": "running"}], "stopped", True),
+    ("nothing of it runs", [_OWN_ASLEEP, {"Service": "db", "State": "exited", "ExitCode": 0}], "stopped", False),
+    ("it has no container", [], "not_found", False),
+])
+def test_the_boot_records_a_refused_tool_and_leaves_nothing_of_it_running(
+        fake_docker_manifest, monkeypatch, label, rows, word, stops):
+    """At the boot a refused tool's row says why at once, asleep or not.
+    Whatever its own service's state word says, a container of the tool that
+    is up (its own service or a helper) is brought down, and the next wake
+    runs nothing."""
+    from services.containers import compose_own_folder, lifecycle, state
+    runs = _refused(fake_docker_manifest, monkeypatch,
+                    "services:\n  fake:\n    image: x\n    secrets: [{source: s}]\nsecrets:\n  s: {file: .env}\n")
+    monkeypatch.setattr(docker_manager, "_project_rows", lambda m: rows)
+    monkeypatch.setattr(docker_manager, "_target_service", lambda m: "fake")
+    monkeypatch.setattr(lifecycle, "starts_at_boot", lambda m: True)
+    assert docker_manager.get_container_status(fake_docker_manifest) == word, label
+    calls = []
+    monkeypatch.setattr(docker_manager, "stop_container", lambda m: calls.append("stop") or True)
+    monkeypatch.setattr(docker_manager, "start_container", lambda m, **k: calls.append("start") or True)
+    docker_manager._bring_up("fake", fake_docker_manifest)
+    assert calls == (["stop"] if stops else []), label
+    assert state.of("fake").last_error == compose_own_folder.FOUND
+    assert lifecycle.wake_container(fake_docker_manifest) is False
+    assert runs == []
+    state.reset_for_tests()

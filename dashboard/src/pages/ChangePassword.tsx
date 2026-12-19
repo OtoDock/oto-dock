@@ -6,6 +6,7 @@ import PasswordStrengthBar from '../components/PasswordStrengthBar'
 import { errorText, apiOk } from '../lib/http/apiJson'
 import Button from '../components/ui/Button'
 import { Input } from '../components/ui/Field'
+import { SignOutOthersBox } from './UserSettings.signIns'
 
 export default function ChangePassword() {
   const { user, setUser } = useAuth()
@@ -16,6 +17,7 @@ export default function ChangePassword() {
   const [confirmPassword, setConfirmPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [signOutOthers, setSignOutOthers] = useState(false)
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -33,6 +35,7 @@ export default function ChangePassword() {
         body: JSON.stringify({
           current_password: currentPassword,
           new_password: newPassword,
+          sign_out_others: signOutOthers,
         }),
       }, 'Failed to change password')
       // Refresh user to clear must_change_password flag
@@ -81,6 +84,9 @@ export default function ChangePassword() {
                 onChange={e => setConfirmPassword(e.target.value)}
                 required autoComplete="new-password" className="h-control-lg" />
             </div>
+
+            <SignOutOthersBox checked={signOutOthers} onChange={setSignOutOthers}
+              label="Also sign out of your other devices" />
 
             <Button variant="primary" size="lg" type="submit" disabled={loading}
               className="w-full">

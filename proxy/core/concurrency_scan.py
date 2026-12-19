@@ -53,6 +53,48 @@ _ADMITTED = Admission(True)
 # A pre-warm that finds no room for two is skipped without a word: nothing
 # was asked for yet.
 _DENY_SPECULATIVE = Admission(False, "speculative", None)
+# A task whose wait for a place passed the admin's bound
+# (``OTODOCK_TASK_WAIT_MINUTES``): its run ends as refused with the sentence.
+BUSY_WAITED = "busy_waited"
+_DENY_WAITED = Admission(False, BUSY_WAITED,
+                         "The server was too busy to start this run in time. An admin can let runs wait longer.")
+
+
+class SlotWaited(RuntimeError):
+    """A run's wait for its slot passed the bound: a refusal with its sentence."""
+
+
+def task_wait_s() -> float | None:
+    """How long a task waits for a place while its line does not move, None
+    without end (the setting at 0)."""
+    minutes = config.OTODOCK_TASK_WAIT_MINUTES
+    return minutes * 60.0 if minutes > 0 else None
+
+
+# Tasks admitted from the line since the start: a waiting task's clock
+# starts again at each, so a queue that is served is never refused.
+_task_admits = [0]
+
+
+def note_task_admitted() -> None:
+    _task_admits[0] += 1
+
+
+async def wait_moving(cond: asyncio.Condition, pred, wait_s: float | None) -> bool:
+    """Wait on ``cond`` (held) until ``pred()``, at most ``wait_s`` with no
+    task admitted meanwhile: each admit starts the clock again. True once
+    ``pred()`` held, False at the bound."""
+    while True:
+        seen = _task_admits[0]
+
+        def moved(seen: int = seen) -> bool:
+            return bool(pred()) or _task_admits[0] != seen
+        try:
+            await asyncio.wait_for(cond.wait_for(moved), timeout=wait_s)
+        except asyncio.TimeoutError:
+            return False
+        if pred():
+            return True
 
 
 class _Scan(NamedTuple):
@@ -98,6 +140,11 @@ _session_added_at: dict[str, float] = {}  # session_id -> time.monotonic() at ac
 _session_owner: dict[str, str] = {}       # session_id -> the person it runs for, when known
 _grow_debits: collections.deque = collections.deque()  # (time.monotonic(), MB, host) of each tool's late start
 _session_grown: dict[str, dict[str, int]] = {}  # session_id -> {tool: MB its starts added (``grow``)}
+# An id whose eviction close raised, and when: the evictor's own memory, so it
+# picks another victim instead of the same session again (``_evictable``).
+_unclosable: dict[str, float] = {}
+# How long such an id is not picked again.
+_UNCLOSABLE_S = 60.0
 _line: list[tuple[object, str]] = []      # queued admits in arrival order (their tasks), with their box's host
 
 
@@ -226,6 +273,14 @@ def compute_reading(machine_id: str) -> Reading:
     return Reading(total, available, bool(memory.get("capped")), True)
 
 
+def report_age(machine_id: str) -> float:
+    """How old a compute machine's last memory report is, in seconds, 0 with
+    none: the one reader of the report's time beside ``compute_reading``."""
+    from core.remote.satellite_connection import get_connection_manager
+    held = get_connection_manager().machine_memory_report(machine_id, compute=True)
+    return held[1] if held else 0.0
+
+
 def host_of(box: str) -> str:
     """The host a box's memory belongs to: ``""`` for the platform and for
     every compute machine beside it (one budget, one count, one debit), the
@@ -244,6 +299,13 @@ def _box_reserved_mb(box: str) -> int:
     boxes = dict(_session_box)
     return sum(est for sid, est in tuple(_session_est.items()) if boxes.get(sid, "") == box)
 
+
+
+def note_tool_start(est_mb: int) -> None:
+    """A tool's container starting on the platform's host, debited like an
+    admission while it grows (a start nobody asks: an early wake, an admin's
+    start, an update's, the boot's). One append: safe from a worker thread."""
+    _grow_debits.append((time.monotonic(), est_mb, ""))
 
 def _growin_debit_mb(host: str = "") -> int:
     """Σ un-materialized estimate of sessions admitted < ``_GROW_WINDOW_S`` ago
@@ -397,7 +459,7 @@ def compute_sessions() -> list[tuple[str, object, str, str]]:
                 out.append((sid, info, "remote", info.machine_id))
     try:
         from core.session import interactive_session as _is
-        for sid in _is.live_session_ids() - _is.live_session_ids(local_only=True):
+        for sid in _is.live_session_ids():
             s = _is.get(sid)
             machine = placed_on_compute(sid) if s is not None else ""
             if machine:
@@ -405,6 +467,42 @@ def compute_sessions() -> list[tuple[str, object, str, str]]:
     except ImportError:
         pass
     return out
+
+
+# An eviction source whose victim an engine's layer holds in the proxy.
+_EVICT_CLOSE = {"direct": "direct-llm"}
+
+
+def _holder(source: str):
+    """The layer that holds an eviction source's sessions, None for the
+    terminals' and for an engine that holds none in the proxy."""
+    from core.session import session_manager
+    if source == "remote":
+        return session_manager._remote_layer
+    return session_manager.holding_engines().get(_EVICT_CLOSE.get(source, ""))
+
+
+def _record_of(sid: str, source: str) -> object | None:
+    """The record an eviction source holds under ``sid`` now."""
+    if source == "interactive":
+        from core.session import interactive_session
+        return interactive_session.get(sid)
+    holder = _holder(source)
+    return holder.record_of(sid) if holder is not None else None
+
+
+def _evictable(sid: str, record: object | None) -> bool:
+    """Whether the slot under ``sid`` is ``record``'s to give: no start of the
+    id is in flight and no other record owns what is kept by it. An id with a
+    slot and no record is a start in flight. An id whose eviction close just
+    raised is no victim for ``_UNCLOSABLE_S``: its session still runs."""
+    from core.session import session_closing
+    failed_at = _unclosable.get(sid)
+    if failed_at is not None:
+        if time.monotonic() - failed_at < _UNCLOSABLE_S:
+            return False
+        _unclosable.pop(sid, None)
+    return record is not None and session_closing.free(sid, record)
 
 
 async def _oldest_evictable_local(min_idle_s: float, *,
@@ -454,8 +552,8 @@ async def _oldest_evictable_local(min_idle_s: float, *,
 
     def consider(sid: str, s: object, source: str) -> None:
         nonlocal spared_background, spared_live
-        if _sessions.get(sid) != "chat":
-            return  # must hold a reclaimable reservation to be worth evicting
+        if _sessions.get(sid) != "chat" or not _evictable(sid, s):
+            return  # must hold a reclaimable reservation, its own, to be worth evicting
         if host is not None and _session_host.get(sid, "") != host:
             return
         if only_user is not None and _cap_owner(sid) != only_user:
@@ -471,7 +569,7 @@ async def _oldest_evictable_local(min_idle_s: float, *,
                 spared_live += 1
                 return
             if (pending_leash_s is not None and age < pending_leash_s
-                    and background_leash.background_pending_count(sid)):
+                    and background_leash.holds_session(sid)):
                 spared_background += 1
                 return
         group = 0 if is_pw else (1 if (prefer_user and owner == prefer_user) else 2)
@@ -484,14 +582,6 @@ async def _oldest_evictable_local(min_idle_s: float, *,
         async with _direct_sessions_lock:
             for sid, s in list(_direct_sessions.items()):
                 consider(sid, s, "direct")
-    except ImportError:
-        pass
-    try:
-        from core.session import interactive_session as _is
-        for sid in _is.live_session_ids(local_only=True):
-            s = _is.get(sid)
-            if s is not None:
-                consider(sid, s, "interactive")
     except ImportError:
         pass
     from core.session import session_manager
@@ -523,8 +613,8 @@ def _satellite_stats() -> list[dict]:
 
 def _live_local_sids() -> set[str]:
     """Every session id a registry holds alive that holds a slot here:
-    Direct LLM's pool, the live pumps, the local interactive PTYs and the
-    sessions a compute machine runs for the platform."""
+    Direct LLM's pool, the live pumps and the sessions (terminals included)
+    a compute machine runs for the platform."""
     from core.events.stream_pump import _active_pumps
     from core.session.session_manager import holding_engines
 
@@ -536,10 +626,5 @@ def _live_local_sids() -> set[str]:
         live_sids.update(layer.local_session_ids())
     live_sids.update(p.session_id for p in _active_pumps.values() if not p.is_done)
 
-    try:
-        from core.session.interactive_session import live_session_ids
-        live_sids.update(live_session_ids(local_only=True))
-    except ImportError:
-        pass
     live_sids.update(sid for sid, _s, _source, _machine in compute_sessions())
     return live_sids

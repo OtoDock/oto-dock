@@ -12,6 +12,7 @@ yet wait here too, bounded, for the report that takes them back (``HeldLines``).
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -74,8 +75,8 @@ class HeldLines:
 
 
 _GRACE_EXPIRED_MSG = (
-    "⚠ stream interrupted — the remote machine disconnected and did not "
-    "reconnect in time; output may be incomplete"
+    "⚠ The machine running this chat went away and did not come back in "
+    "time. The output may be incomplete."
 )
 
 
@@ -102,8 +103,10 @@ class SatelliteGraceMixin(_Host):
         window ends only the waiting: the queues stay held, so a reconnect
         at any time re-adopts them (``register``), the turns' silence stays
         quiet (``is_session_in_grace``) and a send waits for the machine. An
-        open turn ends at the turn ceiling by the stall watch, an idle session
-        at the idle timeout by the reaper, both as on a connected machine.
+        open turn waits for the machine up to its day and is ended past it by
+        the reaper (``away_day``), an idle session at the idle timeout, as on
+        a connected machine. A command held for the machine's return fails
+        (``fail_held_commands``).
         Before 2.0 this ended every held turn with the lost marker."""
         # _GRACE_WINDOW_S stays in satellite_connection (shared with deregister +
         # monkeypatched by tests) — read it live each call.
@@ -113,6 +116,10 @@ class SatelliteGraceMixin(_Host):
         except asyncio.CancelledError:
             return
         self._grace_timers.pop(machine_id, None)
+        failed = self.fail_held_commands(machine_id)
+        if failed:
+            logger.info("Satellite %s: reconnect window ran out, %d held command(s) failed",
+                        machine_id[:8], failed)
         held = self._grace_sessions.get(machine_id)
         if held:
             logger.info(
@@ -124,6 +131,7 @@ class SatelliteGraceMixin(_Host):
         """End every session held for a machine with the lost marker (a
         machine removed): what the window's expiry did before 2.0."""
         held = self._grace_sessions.pop(machine_id, None)
+        self._grace_turn_seqs.pop(machine_id, None)
         timer = self._grace_timers.pop(machine_id, None)
         if timer is not None and not timer.done():
             timer.cancel()
@@ -140,7 +148,7 @@ class SatelliteGraceMixin(_Host):
         the machine (``remote_pty.machine_away``), their viewers keep the
         reconnecting banner, the idle reaper spares them, and the machine's
         report decides each at its return. The reaper's sweep ends them
-        after a day. Before 2.0 this ended every held terminal."""
+        once the machine is away past its day. Before 2.0 this ended every held terminal."""
         from core.remote.satellite_connection import _GRACE_WINDOW_S
         try:
             await asyncio.sleep(_GRACE_WINDOW_S)
@@ -193,11 +201,11 @@ class SatelliteGraceMixin(_Host):
         # chat gets a record once its entry has closed (the hooks). Its facts
         # are read here, before the reconcile below fires its exit: the close
         # that exit starts forgets them.
-        gone = remote_pty.machine_pty_session_ids(machine_id) - alive
+        gone = remote_pty.machine_pty_session_ids(machine_id, opened=True) - alive
         lost = []
         for sid in gone:
             sess = interactive_session.get(sid)
-            if sess is not None and sess.chat_id and sess.turn_open:
+            if sess is not None and sess.chat_id and sess.turn_open and not sess.escape_kept:
                 lost.append(satellite_link.LostTerminal(sid, sess.chat_id, session_state.session_facts(sid), sess))
         readopted, exited, orphans = remote_pty.reconcile_machine_ptys(
             machine_id, alive,
@@ -205,7 +213,15 @@ class SatelliteGraceMixin(_Host):
         self._links.terminals_lost(machine_id, lost)
         # Side effects: viewer notifications + orphan reaping
         # (which sends a WS frame). `exited` already fired teardown inside.
+        # A terminal taken back was heard from now: nobody could use it while
+        # its machine was away, so the idle reaper ages it from the return.
+        back = time.monotonic()
         for sid in readopted:
+            sess = interactive_session.get(sid)
+            if sess is not None:
+                sess.last_activity = back
+                sess.cold_flush_back()
+                sess.escape_back()
             self._notify_pty_status(sid, "reconnected")
         for sid in orphans:
             frame = {"type": "pty_close", "session_id": sid}

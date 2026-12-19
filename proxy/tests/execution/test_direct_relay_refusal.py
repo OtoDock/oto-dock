@@ -69,6 +69,64 @@ async def test_a_relay_refusal_reads_as_its_sentence(answer, provider):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", sorted(_ROUTES))
+async def test_a_model_the_relay_paused_says_it_comes_back(answer, provider):
+    answer["body"] = {"detail": "model_not_allowed", "model": _ROUTES[provider][1], "reason": "switched_off",
+                      "message": "This model is paused on OtoDock for a while."}
+    path, _model = _ROUTES[provider]
+    message = await _error_of(_session(provider, _RELAY + path))
+    assert message == relay_client.RELAY_PAUSED_MESSAGES["model_not_allowed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", sorted(_ROUTES))
+async def test_a_busy_relay_is_asked_again_and_then_says_so(answer, provider):
+    """The relay was too busy to start the call: the SDK sends it again by itself,
+    twice, and the person then reads one sentence."""
+    answer["status"], answer["body"] = 503, {"detail": "relay_busy"}
+    path, _model = _ROUTES[provider]
+    message = await _error_of(_session(provider, _RELAY + path))
+    assert message == "OtoDock is busy right now. Try again in a minute."
+    assert len(answer["urls"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_service_the_relay_paused_says_it_comes_back(answer):
+    answer["status"], answer["body"] = 403, {"detail": "vendor_disabled", "reason": "switched_off"}
+    message = await _error_of(_session("anthropic", _RELAY + _ROUTES["anthropic"][0]))
+    assert message == relay_client.RELAY_PAUSED_MESSAGES["vendor_disabled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", ["openai", "anthropic"])
+async def test_the_sdks_own_error_reads_as_the_adapters_does(answer, sdk):
+    """A caller that holds the SDK's own error, with no adapter around it,
+    reads the same sentence from it."""
+    import anthropic
+    import openai
+
+    from services.infra import pinned_http
+    answer["status"], answer["body"] = 403, {"detail": "vendor_disabled", "reason": "switched_off"}
+    hi = [{"role": "user", "content": "hi"}]
+    if sdk == "openai":
+        endpoint = _RELAY + _ROUTES["openai"][0]
+        client = openai.AsyncOpenAI(api_key="t", base_url=endpoint, max_retries=0,
+                                    http_client=pinned_http.sdk_client(endpoint))
+        with pytest.raises(openai.APIStatusError) as raised:
+            await client.chat.completions.create(model=_ROUTES["openai"][1], messages=hi, stream=True)
+    else:
+        endpoint = _RELAY + _ROUTES["anthropic"][0]
+        claude = anthropic.AsyncAnthropic(api_key="t", base_url=endpoint, max_retries=0,
+                                          http_client=pinned_http.sdk_client(endpoint))
+        with pytest.raises(anthropic.APIStatusError) as raised:
+            await claude.messages.create(model=_ROUTES["anthropic"][1], max_tokens=16, messages=hi, stream=True)
+    assert raised.value.__cause__ is None
+    assert relay_client.relay_refusal_message(raised.value, "text", endpoint_url=endpoint) == \
+        relay_client.RELAY_PAUSED_MESSAGES["vendor_disabled"]
+    assert answer["urls"] and all(u.startswith(endpoint) for u in answer["urls"])
+
+
+@pytest.mark.asyncio
 async def test_a_relay_code_with_no_sentence_keeps_the_providers_text(answer):
     answer["body"] = {"detail": "tool_not_allowed"}
     message = await _error_of(_session("openai", _RELAY + _ROUTES["openai"][0]))

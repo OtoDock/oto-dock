@@ -5,6 +5,9 @@
  "catalog_install_registry sweep": [
   "sweep_stale"
  ],
+ "community apps weekly update sweep": [
+  "maybe_run_weekly"
+ ],
  "docker tools idle sweep": [
   "sweep_once"
  ],
@@ -42,6 +45,9 @@
  ],
  "tombstone reap": [
   "tombstones.delete_expired"
+ ],
+ "tool job sweep": [
+  "tool_jobs.sweep"
  ],
  "transfer_registry sweep": [
   "transfer.sweep_stale"

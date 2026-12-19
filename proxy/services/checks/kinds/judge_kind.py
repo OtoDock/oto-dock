@@ -1,4 +1,4 @@
-"""The judge kind (CHECKS.md "The judge profile"): a task run of the
+"""The judge kind: a task run of the
 judged session's identity — the same agent, its persona and knowledge in
 the prompt — read-only, with the check's MCPs only, on the judged
 session's machine (or the platform when the check says so), one turn that
@@ -22,6 +22,7 @@ from pathlib import Path
 import psycopg
 
 import config
+from auth import git_reads
 from core import placement
 from core.session import session_events
 from services.checks import kinds, spend
@@ -139,6 +140,7 @@ def build_prompt(check, target, changed: dict, inputs: list[tuple[str, str]]) ->
         lines += ["", f"## Input: {rel}", text]
     lines += [
         "", "## Your answer",
+        git_reads.FLAGS_SENTENCE,
         "Read the files above with your tools (and any other you need), judge them against "
         "the rubric, then end your message with ONE fenced ```json block:",
         "```json",
@@ -198,6 +200,10 @@ async def _one_run(task, *, timeout: float, cancelled, trigger_source: str) -> d
     from storage import database as task_store
     run_id = await scheduler.trigger_task_now(task, trigger_type=task_kinds.TRIGGER_CHECK,
                                               trigger_source=trigger_source)
+    judged = (getattr(task, "judge", None) or {}).get("for_chat") or ""
+    if run_id and judged:
+        # The run is a step of the judged chat's job: the history names it.
+        await asyncio.to_thread(task_store.update_run, run_id, judged_chat_id=judged)
     status = await wait_run(run_id, timeout=timeout, cancelled=cancelled, what="the check's judge")
     row = await asyncio.to_thread(task_store.get_run, run_id) or {"id": run_id}
     row["status"] = row.get("status") or status
@@ -268,6 +274,9 @@ async def run(check, target, changed: dict, *, round_no: int) -> Verdict:
     from core.config import spender
     judged = await asyncio.to_thread(spender.judged_spender, target.session_id, target.chat,
                                      target.user_sub or None)
+    # A judge of work a session built below its person's role set up runs at
+    # that role (``auth/providers.work_cap``).
+    role_cap = getattr(target.security, "role_cap", "") or ""
     task = TaskDefinition(
         id=f"check-{uuid.uuid4().hex[:12]}", name=f"Check: {check.name} — {title}"[:120],
         agent=target.agent, prompt=prompt, timeout_seconds=timeout,
@@ -278,7 +287,7 @@ async def run(check, target, changed: dict, *, round_no: int) -> Verdict:
         task_type=task_kinds.CHECK,
         override_model=config.live_model_id(judge.get("model") or "") or None,
         override_execution_path=judge.get("engine") or None, judge=spec,
-        execution_target_override=target_override, spender_sub=judged.sub or "",
+        execution_target_override=target_override, spender_sub=judged.sub or "", role_cap=role_cap,
     )
 
     def cancelled() -> bool:
@@ -311,6 +320,7 @@ async def run(check, target, changed: dict, *, round_no: int) -> Verdict:
             override_model=task.override_model, override_execution_path=task.override_execution_path,
             judge=spec, execution_target_override=target_override, spender_sub=task.spender_sub,
             continue_session=session_id, target_chat_id=chat_id, use_persistent=True,
+            role_cap=task.role_cap,
         )
         row2 = await _one_run(retry, timeout=min(timeout, RETRY_TIMEOUT_MAX_S) + WAIT_MARGIN_S,
                               cancelled=cancelled,

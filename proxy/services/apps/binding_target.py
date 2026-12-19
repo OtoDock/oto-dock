@@ -2,7 +2,9 @@
 
 A binding names an agent by slug. A department set's apps name the other
 members by their templates' slugs, and a second install of the set, or a
-member the install adopted or replaced, carries another slug. So when the
+member the install adopted or replaced, carries another slug. A binding
+that names the template the calling app's own agent was installed from
+reaches that agent first. Otherwise, when the
 calling app's agent is a member of a department, and that department
 recorded a member under the binding's name (``department_set_members``),
 the binding reaches that recorded agent, if it is still a member of the
@@ -19,6 +21,7 @@ gate (``api/apps/app_bindings.gate``) on the row this answers.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from services.apps import manifest as _mf
@@ -61,9 +64,15 @@ def follows_department(row: dict, binding: dict, snap: Snapshot | None = None) -
 
 
 def agent_of(row: dict, binding: dict, snap: Snapshot | None = None) -> str:
-    """The slug of the agent the binding of ``row`` reaches, '' for none."""
+    """The slug of the agent the binding of ``row`` reaches, '' for none.
+    A binding that names the template the app's own agent was installed
+    from reaches that agent first, on its own or in any department."""
     name = str(binding.get("agent") or "")
-    department = db_departments.department_of(_agent(str(row.get("agent") or ""), snap))
+    own = str(row.get("agent") or "")
+    me = _agent(own, snap)
+    if name and me is not None and str(me.get("community_template") or "") == name:
+        return own
+    department = db_departments.department_of(me)
     if department and name:
         recorded = _record(department, name, snap)
         if recorded is not None:
@@ -87,6 +96,19 @@ def shared_app_row(agent: str, slug: str) -> dict | None:
 def target_of(row: dict, binding: dict) -> dict | None:
     """The row the binding of ``row`` reaches, or None."""
     return shared_app_row(agent_of(row, binding), str(binding.get("app") or ""))
+
+
+def reached(row: dict, may_see: Callable[[str], bool], snap: Snapshot | None = None) -> dict[str, str]:
+    """The agent each binding of ``row`` reaches, by the binding's name, for
+    the card's words: only an agent ``may_see`` admits (a viewer who may not
+    access an agent learns nothing of it, not even that the binding reaches
+    one)."""
+    out: dict[str, str] = {}
+    for b in _mf.parse_bindings(row) or []:
+        target = agent_of(row, b, snap)
+        if target and may_see(target):
+            out[str(b.get("name") or "")] = target
+    return out
 
 
 def following(row: dict) -> list[str]:

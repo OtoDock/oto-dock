@@ -83,8 +83,8 @@ TOOLS = [
 
 HANDLERS = {"write_docx": ("word", "handle_write_docx")}
 
-# .doc reaches the modern reader until the legacy intake converts it first.
-READERS = {".docx": read, ".dotx": read, ".docm": read, ".dotm": read, ".doc": read}
+# A .doc is the legacy intake's: it converts the file and reads the copy here.
+READERS = {".docx": read, ".dotx": read, ".docm": read, ".dotm": read}
 
 READ_PROPERTIES: dict[str, dict] = {
     "start_at": {
@@ -100,7 +100,7 @@ READ_PROPERTIES: dict[str, dict] = {
 }
 
 READ_DESCRIPTION = (
-    "For DOCX: every block prints with its address (p12, t2/r3/c1, header0/p0) and paragraph id "
-    "(#1A2B3C4D), which write_docx takes as target; a long document reads in windows (start_at), "
+    "For DOCX: every block prints with its address (p12, t2/r3/c1, header0/p0) and, when it has one, "
+    "its paragraph id (#1A2B3C4D), which write_docx takes as target; a long document reads in windows (start_at), "
     "equations as LaTeX, tracked changes as {+inserted+} {-deleted-}, then notes and comments."
 )

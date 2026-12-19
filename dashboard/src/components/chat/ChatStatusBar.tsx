@@ -1,10 +1,10 @@
-import { useState, useEffect, useLayoutEffect, useRef, type JSX } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, type JSX, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ASK_MODE, AUTO_REVIEW_MODE, DONT_ASK_CHIP, DONT_ASK_MODE, PLAN_MODE, modeOffered,
 } from '../../lib/engines/modes'
 import IconDropdown, { type IconDropdownGroup } from '../ui/IconDropdown'
-import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT, POPOVER } from '../ui/classes'
+import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT, FLOAT_PILL as FLOAT_PILL_BASE, POPOVER } from '../ui/classes'
 import { useDialogs } from '../ui/dialogs'
 import { emitAppToast } from '../../lib/appToasts'
 import { BG_COMMAND_BLOCK } from '../../lib/kinds/block'
@@ -28,6 +28,11 @@ interface CacheStats {
 
 interface Props {
   streaming: boolean
+  /** The chat's running tool jobs (ToolJobsBadge), drawn beside "Commands"
+   *  in the form each place takes: the floated pill and its compact form on
+   *  a phone. ``jobsCount`` says whether any runs. */
+  jobsBadge?: (form: { float: boolean; compact: boolean }) => ReactNode
+  jobsCount?: number
   /** Session is spawning (MCP install / daemon start) — shows a "Getting ready…"
    * badge until warmup_ready. Distinct from streaming/thinking. */
   warming?: boolean
@@ -209,6 +214,8 @@ function InteractiveToggle({ on, disabled, disabledReason, onToggle }: {
 
 export default function ChatStatusBar({
   streaming,
+  jobsBadge,
+  jobsCount = 0,
   warming,
   startTime,
   thinkingActive,
@@ -311,6 +318,7 @@ export default function ChatStatusBar({
       <AgentBadge agents={fgAgents} label="Foreground" {...AGENT_WORK} />
       <AgentBadge agents={bgAgents} label="Background" {...AGENT_WORK} />
       <AgentBadge agents={bgCommands} label="Commands" {...COMMANDS} />
+      {jobsBadge?.({ float: false, compact: false })}
       <AgentBadge agents={delegatedAgents} label="Delegated" {...AGENT_WORK} />
     </div>
   )
@@ -321,13 +329,15 @@ export default function ChatStatusBar({
           corner, so nothing moves when one comes or goes (a row of their
           own where the pane holds no chat), inline on desktop. */}
       {badgeFloat ? createPortal(
-        <FloatBadges kinds={badgeKinds} meetingActive={!!meetingActive} terminalShown={!!terminalShown} />,
+        <FloatBadges kinds={badgeKinds} meetingActive={!!meetingActive} terminalShown={!!terminalShown}
+          jobsCount={jobsCount} jobsBadge={jobsBadge} />,
         badgeFloat,
-      ) : (hasActiveAgents || meetingActive) && (
+      ) : (hasActiveAgents || meetingActive || jobsCount > 0) && (
         <div className="flex items-center gap-2 mb-1.5 justify-end md:hidden">
           <AgentBadge agents={fgAgents} label="Foreground" {...AGENT_WORK} />
           <AgentBadge agents={bgAgents} label="Background" {...AGENT_WORK} />
           <AgentBadge agents={bgCommands} label="Commands" {...COMMANDS} />
+          {jobsBadge?.({ float: false, compact: false })}
           <AgentBadge agents={delegatedAgents} label="Delegated" {...AGENT_WORK} />
           {meetingActive && (
             <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-agent-bg border border-accent-agent-border text-accent-agent-fg whitespace-nowrap shrink-0">
@@ -684,20 +694,25 @@ function Glyph({ path }: { path: string }) {
   )
 }
 
-// A floated pill sits on the page colour under its own tint: its fill is
-// solid over the chat and the terminal, in light and dark.
-const FLOAT_PILL_BASE = 'pointer-events-auto rounded-full bg-surface-page shadow-elevation-1'
 
 /** The badges floated over a phone's chat. Several pills, or the terminal
  *  under them, take the compact form (the kind's glyph and the count), so
  *  they stay in one row in the right half and cover less of the engine's
  *  last line; one pill over the history keeps its label. */
-function FloatBadges({ kinds, meetingActive, terminalShown }: { kinds: BadgeKind[]; meetingActive: boolean; terminalShown: boolean }) {
+function FloatBadges({ kinds, meetingActive, terminalShown, jobsCount = 0, jobsBadge }: {
+  kinds: BadgeKind[]; meetingActive: boolean; terminalShown: boolean
+  jobsCount?: number; jobsBadge?: (form: { float: boolean; compact: boolean }) => ReactNode
+}) {
   const shown = kinds.filter((k) => k.agents.length > 0)
-  const compact = terminalShown || shown.length + (meetingActive ? 1 : 0) > 1
+  const compact = terminalShown || shown.length + (meetingActive ? 1 : 0) + (jobsCount > 0 ? 1 : 0) > 1
+  // A tool's jobs sit with "Commands", before the delegated lanes.
+  const before = shown.filter((k) => k.label !== 'Delegated')
+  const after = shown.filter((k) => k.label === 'Delegated')
   return (
     <>
-      {shown.map((k) => <FloatBadge key={k.label} kind={k} compact={compact} />)}
+      {before.map((k) => <FloatBadge key={k.label} kind={k} compact={compact} />)}
+      {jobsCount > 0 && jobsBadge?.({ float: true, compact })}
+      {after.map((k) => <FloatBadge key={k.label} kind={k} compact={compact} />)}
       {meetingActive && (
         <span className={FLOAT_PILL_BASE}>
           <span

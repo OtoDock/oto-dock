@@ -81,7 +81,8 @@ async def test_start_answers_at_once_and_the_job_runs_to_its_log(monkeypatch):
     assert state["running"] == {}
     assert state["finished"]["pkg"]["status"] == "done"
     assert state["finished"]["pkg"]["log"] == "npm ok"
-    assert gate.calls == [("pkg", {"settled_only": False})]
+    # An admin's update is attended: a skill version with more than text is theirs to take.
+    assert gate.calls == [("pkg", {"settled_only": False, "unattended": False})]
 
 
 @pytest.mark.asyncio
@@ -420,6 +421,31 @@ def test_restart_without_a_job_keeps_the_missing_image_sentence(monkeypatch, tem
     assert r.status_code == 500
     assert "run Update again" in r.json()["detail"]
 
+
+
+def test_a_failed_restart_names_composes_own_line(monkeypatch, temp_db):
+    from services.containers import state
+    from services.mcp import docker_manager
+    _docker_controls(monkeypatch)
+    state.reset_for_tests()
+
+    def fails(m, **k):
+        state.failed_start(m.name, "Container otodock-mcp-camoufox Starting\n"
+                                   "Error response from daemon: driver failed programming external connectivity")
+        return False
+    monkeypatch.setattr(docker_manager, "restart_container", fails)
+    with _client() as client:
+        r = client.post("/v1/admin/mcps/camoufox/docker/restart")
+    assert r.status_code == 500
+    assert r.json()["detail"] == ("The container did not start again: Error response from daemon: "
+                                  "driver failed programming external connectivity")
+    # A missing image keeps the sentence that says what to do.
+    monkeypatch.setattr(docker_manager, "restart_container",
+                        lambda m, **k: state.failed_start(m.name, "No such image: ghcr.io/x:1") or False)
+    with _client() as client:
+        r = client.post("/v1/admin/mcps/camoufox/docker/restart")
+    assert "run Update again" in r.json()["detail"]
+    state.reset_for_tests()
 
 def test_a_control_waits_for_a_change_that_holds_the_lock(monkeypatch, temp_db):
     from core.credentials import catalog_install_registry

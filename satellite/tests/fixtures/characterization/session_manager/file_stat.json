@@ -1,0 +1,191 @@
+[
+ [
+  "an agent-tree file",
+  [
+   [
+    "send",
+    {
+     "command_id": "s1",
+     "error": "",
+     "exists": true,
+     "mtime_ns": 1700000000000000000,
+     "size": 8,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an agent-tree file that is missing",
+  [
+   [
+    "send",
+    {
+     "command_id": "s2",
+     "error": "",
+     "exists": false,
+     "mtime_ns": 0,
+     "size": 0,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an agent-tree folder",
+  [
+   [
+    "send",
+    {
+     "command_id": "s3",
+     "error": "",
+     "exists": false,
+     "mtime_ns": 0,
+     "size": 0,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an agent-tree link",
+  [
+   [
+    "send",
+    {
+     "command_id": "s4",
+     "error": "",
+     "exists": false,
+     "mtime_ns": 0,
+     "size": 0,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "a link on the way",
+  [
+   [
+    "send",
+    {
+     "command_id": "s4b",
+     "error": "path not authorized: SymlinkRefused",
+     "exists": false,
+     "mtime_ns": 0,
+     "size": 0,
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an agent-tree '..' path",
+  [
+   [
+    "send",
+    {
+     "command_id": "s5",
+     "error": "path not authorized: unsafe rel_path: '../../etc/passwd'",
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an unsafe slug",
+  [
+   [
+    "send",
+    {
+     "command_id": "s6",
+     "error": "path not authorized: unsafe agent_slug: '../a1'",
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "a home file",
+  [
+   [
+    "send",
+    {
+     "command_id": "s7",
+     "error": "",
+     "exists": true,
+     "mtime_ns": 1700000000000000000,
+     "size": 11,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "a home file that is missing",
+  [
+   [
+    "send",
+    {
+     "command_id": "s8",
+     "error": "",
+     "exists": false,
+     "mtime_ns": 0,
+     "size": 0,
+     "status": "ok",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "the machine's configuration",
+  [
+   [
+    "send",
+    {
+     "command_id": "s9",
+     "error": "path not authorized: satellite-host path '<TMP>/home/.oto-dock/satellite.conf' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "a relative host path",
+  [
+   [
+    "send",
+    {
+     "command_id": "s10",
+     "error": "path not authorized: satellite-host path must be absolute: 'relative/x.txt'",
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ],
+ [
+  "an unknown path kind",
+  [
+   [
+    "send",
+    {
+     "command_id": "s11",
+     "error": "path not authorized: unknown path_kind: 'elsewhere'",
+     "status": "error",
+     "type": "ack"
+    }
+   ]
+  ]
+ ]
+]

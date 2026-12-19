@@ -152,7 +152,7 @@ class TestRun:
     @pytest.mark.parametrize("takes", [True, False])
     async def test_a_run_takes_updates_as_the_one_rule_says(self, sync, monkeypatch, takes):
         """A sign-in after a release installs what a machine holds outdated
-        too, under the same gate (the operator, 2026-11-11)."""
+        too, under the same gate."""
         calls, _, _ = sync
         monkeypatch.setattr(tools_ahead, "SIGNIN_SPREAD_S", 0)
         monkeypatch.setattr(tools_ahead, "takes_updates", lambda row: takes)

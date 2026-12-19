@@ -131,8 +131,8 @@ def validate_user_permissions(perms: list[str]) -> list[str]:
             raise ValueError(f"Unknown user permission: {p!r}")
         if p not in ENABLED_USER_PERMISSIONS_V1:
             raise ValueError(
-                f"Permission {p!r} not enabled yet — only "
-                f"{sorted(ENABLED_USER_PERMISSIONS_V1)} are supported in v1"
+                f"The permission {p!r} cannot be given yet. A key can have: "
+                f"{sorted(ENABLED_USER_PERMISSIONS_V1)}"
             )
         seen.add(p)
         out.append(p)
@@ -152,8 +152,8 @@ def validate_agent_permissions(perms: list[str]) -> list[str]:
             raise ValueError(f"Unknown agent permission: {p!r}")
         if p not in ENABLED_AGENT_PERMISSIONS_V1:
             raise ValueError(
-                f"Permission {p!r} not enabled yet — only "
-                f"{sorted(ENABLED_AGENT_PERMISSIONS_V1)} are supported in v1"
+                f"The permission {p!r} cannot be given yet. A key can have: "
+                f"{sorted(ENABLED_AGENT_PERMISSIONS_V1)}"
             )
         seen.add(p)
         out.append(p)
@@ -250,16 +250,35 @@ def _iso(value) -> datetime | None:
 
 
 def is_pre_2_0(row: dict) -> bool:
-    """A user key minted before keys had an expiry: it keeps working as it
-    did (no expiry, the password change does not end it)."""
+    """A user key minted before keys had an expiry: no expiry, and only an
+    act after the update that moves its person's token epoch ends it."""
     return not row.get("expires_at")
+
+
+SIGNED_OUT_EVERYWHERE = "This key ended when its account was signed out everywhere."
+
+def _signed_out_since_update(user: dict) -> bool:
+    """The person's token epoch moved after 2.1's first start (its stamp,
+    the epoch step's done mark): an admin's "Sign out everywhere", the
+    command line's or a lowered platform role. The epoch step of that start
+    dates every epoch it writes before its own stamp, so the update itself
+    ends no key made before 2.0. The stamp is read only for a person with
+    an epoch."""
+    epoch = _iso(user.get("token_epoch_at"))
+    if epoch is None:
+        return False
+    from storage import database as task_store
+    from storage.identity import db_sign_ins
+    stamp = _iso(task_store.get_platform_setting(db_sign_ins.SINCE_SETTING))
+    return stamp is not None and epoch > stamp
 
 
 def key_row_refusal(row: dict, kind: str = KEY_KIND_USER, user: dict | None = None) -> str:
     """Why this key may not be used now ("" when it may): revoked, switched
-    off for the install, expired, or (a user key with an expiry) its person
-    is gone or changed their password or signed out everywhere since the key
-    was made. ``user`` is the person's row, read by the caller. Synchronous."""
+    off for the install, expired, or its person is gone or was signed out
+    everywhere since the key was made (a password change ends no key). A
+    key made before 2.0 ends only at a sign-out everywhere after the update.
+    ``user`` is the person's row, read by the caller. Synchronous."""
     if row.get("revoked_at"):
         return "This key was revoked."
     if keys_switched_off():
@@ -269,15 +288,19 @@ def key_row_refusal(row: dict, kind: str = KEY_KIND_USER, user: dict | None = No
     expires = _iso(row.get("expires_at"))
     if expires is not None and expires <= datetime.now(timezone.utc):
         return "This key has expired."
+    from auth import license
+    if user and license.seat_locked(user):
+        return license.NO_SEAT_KEY
     if is_pre_2_0(row):
-        return ""
+        return SIGNED_OUT_EVERYWHERE if user and _signed_out_since_update(user) else ""
     if not user:
         return "This key's account is gone."
     created = _iso(row.get("created_at"))
     from auth.providers import session_cookie_current
     if created is None or not session_cookie_current(user, {"iat": int(created.timestamp())}):
-        return "This key ended when its account's password changed or it signed out everywhere."
+        return SIGNED_OUT_EVERYWHERE
     return ""
+
 
 
 # =====================================================================

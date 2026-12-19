@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 from core.permission_modes import UNATTENDED_MODE
-from core.session import chat_rebuild, session_delivery
+from core.session import chat_rebuild, dead_session, session_delivery
 from services.scheduler import delivery, wake_session
 from tests.fixtures.ws_dashboard_harness import (
     TEST_MODEL,
@@ -130,7 +130,7 @@ def test_the_ladder_gets_what_the_caller_named(monkeypatch):
     assert kw["oneshot_fn"].func is delivery._deliver_via_oneshot
     assert kw["oneshot_fn"].keywords == {
         "permission_mode": "ask", "client_type": "dashboard", "build": "chat",
-        "fresh_without_session": True, "driven_by": "reload"}
+        "fresh_without_session": True, "driven_by": "reload", "cap": ""}
     assert kw["persist_event"] is hook
     assert (kw["allow_ws"], kw["allow_pty"], kw["allow_live_turn"]) == (False, False, False)
     # A wake that may start nothing gets no rung that starts.
@@ -152,10 +152,10 @@ def test_a_rungs_error_reaches_the_caller(monkeypatch):
 # -- the closer ---------------------------------------------------------------
 
 class _Terminal:
-    def __init__(self, chat_id, session_id, target="local"):
+    def __init__(self, chat_id, session_id, target="m-stand-in"):
         self.chat_id, self.session_id = chat_id, session_id
         self.alive, self.turn_open, self.created_at = True, False, 0.0
-        self.target, self.is_remote = target, target != "local"
+        self.target = target
         self.closed: list[str] = []
 
     async def close(self, *, reason="closed"):
@@ -218,15 +218,22 @@ def test_the_closer_closes_a_headless_session_through_its_holder(temp_db, monkey
     assert layer.closed_sessions == ["s-a", "s-b"] and seen["locked"] == [False, True]
 
 
-def test_the_closer_leaves_what_nobody_holds_unless_given_a_layer(temp_db, monkeypatch):
+def test_the_closer_leaves_what_nobody_holds_unless_asked(temp_db, monkeypatch):
+    from core.session import session_manager
     layer, _seen = _layer(monkeypatch)
+    given: list[str] = []
+    monkeypatch.setattr(session_manager, "release_unheld", given.append)
     assert _close({"id": "c", "session_id": "s-dead"}) is False
-    assert _close({"id": "c", "session_id": ""}, fallback_layer=layer) is False
-    assert layer.closed_sessions == []
-    # The plan's fresh start frees what a dead id still holds: the close
-    # runs, and it ended nothing live.
-    assert _close({"id": "c", "session_id": "s-dead"}, fallback_layer=layer) is False
-    assert layer.closed_sessions == ["s-dead"]
+    assert _close({"id": "c", "session_id": ""}, unheld_too=True) is False
+    assert given == []
+    # The plan's fresh start and the engine switch free what a dead id still
+    # holds, which ends nothing live.
+    assert _close({"id": "c", "session_id": "s-dead"}, unheld_too=True) is False
+    assert given == ["s-dead"]
+    # One a layer holds is closed by it, whose close gives it back.
+    layer.alive.add("s-a")
+    assert _close({"id": "c", "session_id": "s-a"}, unheld_too=True) is True
+    assert given == ["s-dead"] and layer.closed_sessions == ["s-a"]
 
 
 class _Remote(FakeExecutionLayer):
@@ -289,12 +296,11 @@ def test_the_closer_asks_who_holds_the_session_not_where_the_chat_is_pinned(temp
     # A local or a stale pin, a holder on a machine: closed there.
     assert _close({"id": "c", "session_id": "s-there", "execution_target": "local"}) is True
     assert remote.closed_sessions == ["s-there"]
-    # A machine's pin, nothing held anywhere: the remote layer is not asked
-    # to close an id it does not hold, and the fallback frees what is left.
+    # A machine's pin, nothing held anywhere: no layer is asked to close an id
+    # it does not hold.
     assert _close({"id": "c", "session_id": "s-gone", "execution_target": "m-1"}) is False
-    assert _close({"id": "c", "session_id": "s-gone", "execution_target": "m-1"},
-                  fallback_layer=local) is False
-    assert local.closed_sessions == ["s-here", "s-gone"] and remote.closed_sessions == ["s-there"]
+    assert _close({"id": "c", "session_id": "s-gone", "execution_target": "m-1"}, unheld_too=True) is False
+    assert local.closed_sessions == ["s-here"] and remote.closed_sessions == ["s-there"]
 
 
 def test_a_model_change_closes_what_holds_the_lanes_session(temp_db, monkeypatch):
@@ -311,7 +317,7 @@ def test_a_model_change_closes_what_holds_the_lanes_session(temp_db, monkeypatch
 
     async def _acquire(sid, kind, **kw):
         taken.append((sid, kw["target"]))
-        return True
+        return concurrency.Admission(True)
 
     monkeypatch.setattr(concurrency, "acquire", _acquire)
 
@@ -469,13 +475,11 @@ def test_a_chat_built_session_takes_the_role_the_dashboard_reads(temp_db, monkey
         return _run(wake_session._role_after_wait(agent, sub, "manager", "local", "s-1", **kw))
 
     # A platform admin with no row on the agent: the delivery's own build
-    # and the chat's both run at the role the dashboard reads (the team
+    # and the chat's run at the role the dashboard reads (the team
     # account's floor judges the wake as it judges the person).
     assert role("user-admin", pinned=True) == "admin"
-    assert role("user-admin", pinned=True, as_chat=True) == "admin"
-    # Nobody who lost the agent gets a session from either.
+    # Nobody who lost the agent gets a session.
     assert role("user-viewer", pinned=True) is None
-    assert role("user-viewer", pinned=True, as_chat=True) is None
 
 
 # -- what a wake starts ---------------------------------------------------------
@@ -605,7 +609,7 @@ def test_the_chats_mode_is_read_when_the_session_is_built(temp_db, monkeypatch):
         FakeExecutionLayer(), "s-mode", agent, "wake", user_sub="user-admin", role="admin",
         chat_id="c-mode", chat_row=stale, exec_path="claude-code-cli", target="local",
         username="admin", permission_mode=chat_rebuild.CHAT_OWN_MODE, client_type="dashboard",
-        build=chat_rebuild.AS_CHAT))
+        build=chat_rebuild.AS_CHAT, dead=dead_session.Settled("s-mode", dead_session.Outcome.RESUMABLE)))
     assert started is False and seen == ["ask"]
 
 
@@ -644,3 +648,389 @@ def test_a_session_built_for_no_person_on_a_chat_people_open_is_always_unattende
     assert chat_move._builds_as(shared, "u-asker", "editor") == ("u-asker", "editor")
     assert chat_move._builds_as({"id": "c-own", "agent": "a", "user_sub": "u"}, "u", "viewer") == (
         "u", "viewer")
+
+
+# -- a judged chat's wake acts for its own person -----------------------------
+
+#: The people of the judged-chat tests: their subs and usernames.
+_NAMES = {"u-p": "pee", "u-q": "queue", "u-b": "bee", "u-c": "cee"}
+
+
+def _live_session(monkeypatch, sid: str, *, identity: str, attended: bool = True,
+                  built_for: str = "") -> None:
+    """``sid`` as a live session's registered facts say it: its context names
+    ``identity`` (a sub of ``_NAMES``, "" for no person), its mode is one a
+    person picks or the unattended word, and whom a wake of nobody started
+    it for. Restored after the test."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    from storage import database as task_store
+    monkeypatch.setattr(task_store, "get_user_sub_by_username",
+                        {v: k for k, v in _NAMES.items()}.get)
+    monkeypatch.setattr(task_store, "get_username_by_sub", _NAMES.get)
+    monkeypatch.setitem(session_state._session_security, sid, SecurityContext(
+        role="editor", username=_NAMES.get(identity, ""), agent="pool", is_admin_agent=False))
+    monkeypatch.setitem(session_state._session_modes, sid,
+                        "default" if attended else UNATTENDED_MODE)
+    if built_for:
+        monkeypatch.setitem(session_state._built_for, sid, built_for)
+        # The person it was built for still holds the role it was built at.
+        from auth import providers
+        real = providers.acting_role_of
+        monkeypatch.setattr(providers, "acting_role_of", lambda sub, agent, **kw: (
+            "editor" if sub == built_for else real(sub, agent, **kw)))
+
+
+class _JudgedWake:
+    """A judged chat ``c-pool`` (a Shared-only agent's chat, or with
+    ``shared_only`` False the shared chat of an agent that is not
+    Shared-only) whose live session ``s-live`` names ``identity`` and is
+    ``attended`` or not (``_live_session``), with what the ladder got
+    recorded."""
+
+    def __init__(self, monkeypatch, *, identity: str, attended: bool = True,
+                 built_for: str = "", origin: str = "dashboard", owner: str = "agent::pool",
+                 turn_open: bool = False, shared_only: bool = True):
+        from core.events import stream_pump
+        from core.session import interactive_session, session_manager, visibility
+        from storage import database as task_store
+        self.chat = {"id": "c-pool", "agent": "pool", "user_sub": owner,
+                     "session_id": "s-live", "origin": origin}
+        self.calls: list[dict] = []
+        self.closed: list[str] = []
+        self.kept: list[tuple] = []
+        monkeypatch.setattr(task_store, "get_chat",
+                            lambda cid: dict(self.chat) if cid == "c-pool" else None)
+        monkeypatch.setattr(visibility, "is_shared_only",
+                            lambda agent: shared_only and agent == "pool")
+        _live_session(monkeypatch, "s-live", identity=identity, attended=attended,
+                      built_for=built_for)
+        monkeypatch.setattr(session_manager, "live_session",
+                            lambda sid: object() if sid == "s-live" else None)
+        monkeypatch.setattr(interactive_session, "find_live_for_chat", lambda cid: None)
+        if turn_open:
+            monkeypatch.setitem(stream_pump._active_pumps, "c-pool",
+                                type("P", (), {"is_done": False, "session_id": "s-live"})())
+
+        async def _close(chat, **kw):
+            self.closed.append(chat.get("session_id") or "")
+            return True
+        monkeypatch.setattr(chat_rebuild, "close_chat_session", _close)
+
+        async def _store(chat_id, wakes, **kw):
+            self.kept.append((chat_id, tuple(wakes), kw.get("person"), kw.get("by")))
+            return True
+        monkeypatch.setattr(delivery, "_store_undelivered_wakes", _store)
+
+        async def _ladder(chat_id, text, **kw):
+            self.calls.append(kw)
+            return session_delivery.DeliveryOutcome("none", chat_id=chat_id)
+        monkeypatch.setattr(session_delivery, "deliver_prompt", _ladder)
+
+    def wake(self, person, *, outcomes=None, by=""):
+        def _hook(outcome):
+            if outcomes is not None:
+                outcomes.append(outcome.path)
+        payload: dict = {"type": "task_result_prompt"}
+        out = _run(chat_rebuild.rebuild_and_resume(
+            "c-pool", "a result", source="delegate_result", person=person, role="editor",
+            mode=chat_rebuild.CHAT_OWN_MODE if person else UNATTENDED_MODE,
+            kind="dashboard" if person else "",
+            build=chat_rebuild.AS_CHAT if person else chat_rebuild.AS_WAKE,
+            session_id="s-live", agent="pool", notify_payload=payload, on_outcome=_hook, by=by))
+        return out, payload
+
+
+def test_a_wake_rides_the_session_that_acts_for_its_person(temp_db, monkeypatch):
+    w = _JudgedWake(monkeypatch, identity="u-p")
+    out, payload = w.wake("u-p")
+    (kw,) = w.calls
+    assert kw["persistent_fn"] is not None and kw["allow_ws"] and kw["allow_live_turn"]
+    assert not kw["allow_pty"] and w.closed == [] and w.kept == []
+    assert payload["wake_person"] == "u-p"
+
+
+def test_a_wake_closes_another_persons_idle_session_and_builds_its_own(temp_db, monkeypatch):
+    w = _JudgedWake(monkeypatch, identity="u-q")
+    w.wake("u-p")
+    (kw,) = w.calls
+    assert w.closed == ["s-live"]
+    assert kw["persistent_fn"] is None and kw["oneshot_fn"] is not None
+    assert (kw["allow_ws"], kw["allow_pty"], kw["allow_live_turn"]) == (False, False, False)
+
+
+def test_a_wake_is_kept_for_its_person_while_another_persons_turn_runs(temp_db, monkeypatch):
+    w = _JudgedWake(monkeypatch, identity="u-q", turn_open=True)
+    seen: list[str] = []
+    out, _payload = w.wake("u-p", outcomes=seen)
+    (kw,) = w.calls
+    assert kw["persistent_fn"] is None and kw["oneshot_fn"] is None and kw["on_outcome"] is None
+    assert (kw["allow_ws"], kw["allow_pty"], kw["allow_live_turn"]) == (False, False, False)
+    assert w.closed == [] and w.kept == [("c-pool", ("a result",), "u-p", "")]
+    assert out.path == chat_rebuild.KEPT and seen == [chat_rebuild.KEPT]
+
+
+def test_a_wake_for_nobody_rides_only_a_session_built_for_nobody(temp_db, monkeypatch):
+    """It never closes a person's session: it waits, kept with its creator,
+    for that person's next turn."""
+    w = _JudgedWake(monkeypatch, identity="", attended=False)
+    w.wake(None)
+    assert w.calls[-1]["persistent_fn"] is not None and w.closed == []
+    v = _JudgedWake(monkeypatch, identity="u-q")
+    out, _payload = v.wake(None, by="u-c")
+    assert v.closed == [] and v.kept == [("c-pool", ("a result",), "", "u-c")]
+    assert out.path == chat_rebuild.KEPT
+
+
+@pytest.mark.parametrize("origin,owner", [("delegated", "agent::pool"), ("dashboard", "u-p")])
+def test_a_lanes_and_a_persons_own_chats_wake_as_before(temp_db, monkeypatch, origin, owner):
+    from core.session import visibility
+    w = _JudgedWake(monkeypatch, identity="u-q", origin=origin, owner=owner)
+    monkeypatch.setattr(visibility, "is_shared_only", lambda agent: owner.startswith("agent::"))
+    _out, payload = w.wake("u-p")
+    (kw,) = w.calls
+    assert (kw["allow_ws"], kw["allow_pty"], kw["allow_live_turn"]) == (True, True, True)
+    assert w.closed == [] and "wake_person" not in payload
+
+
+def test_a_stored_wake_is_taken_by_its_own_person(temp_db):
+    take_p = chat_rebuild.takes_wake("u-p", "pool")
+    take_unknown = chat_rebuild.takes_wake(None, "pool")
+    mine, theirs = {"person": "u-p", "by": ""}, {"person": "u-q", "by": ""}
+    agents, by_q = {"person": "", "by": "pool"}, {"person": "", "by": "u-q"}
+    assert take_p(mine) and not take_p(theirs) and not take_p(agents) and not take_p(by_q)
+    assert not take_unknown(mine) and not take_unknown(agents) and not take_unknown({"person": ""})
+
+
+def test_a_claim_takes_only_what_its_rule_allows_and_keeps_the_rest_in_order(temp_db):
+    from storage import database as task_store
+    task_store.create_chat("chat-t", "agent::pa", "pa")
+    for prompt, person in (("ann 1", "ann"), ("bo 1", "bo"), ("ann 2", "ann"), ("bo 2", "bo")):
+        task_store.append_pending_delegate_wake("chat-t", prompt, person=person, role="editor")
+    assert task_store.claim_pending_delegate_wake(
+        "chat-t", take=lambda r: r["person"] == "ann") == ["ann 1", "ann 2"]
+    assert [r["prompt"] for r in task_store.claim_pending_wake_records("chat-t")] == [
+        "bo 1", "bo 2"]
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_a_wake_for_nobody_rides_its_creators_own_session(temp_db, monkeypatch, shared_only):
+    """On the shared chat of any agent a wake that names nobody rides the
+    live session of the person who created it, idle or in a turn (it joins or
+    queues there), and runs as that session's person."""
+    for turn_open in (False, True):
+        w = _JudgedWake(monkeypatch, identity="u-p", turn_open=turn_open, shared_only=shared_only)
+        out, payload = w.wake(None, by="u-p")
+        (kw,) = w.calls
+        assert kw["persistent_fn"] is not None and kw["allow_ws"] and kw["allow_live_turn"]
+        assert w.closed == [] and w.kept == []
+        assert payload | {"type": None} == {
+            "type": None, "wake_person": "", "wake_by": "u-p", "wake_role": "editor"}
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_a_wake_for_nobody_rides_its_creators_own_terminal(temp_db, monkeypatch, shared_only):
+    """Never another person's: there it is kept for its creator."""
+    from core.session import interactive_session
+    terminal = type("T", (), {"alive": True, "session_id": "s-term"})()
+    for serves, rides in (("u-p", True), ("u-q", False)):
+        w = _JudgedWake(monkeypatch, identity=serves, shared_only=shared_only)
+        _live_session(monkeypatch, "s-term", identity=serves)
+        monkeypatch.setattr(interactive_session, "find_live_for_chat",
+                            lambda cid: terminal if cid == "c-pool" else None)
+        out, payload = w.wake(None, by="u-p")
+        (kw,) = w.calls
+        assert kw["allow_pty"] is rides and not kw["allow_ws"] and kw["persistent_fn"] is None
+        assert (w.kept == []) is rides and payload["wake_by"] == "u-p"
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_a_wake_for_nobody_never_runs_inside_another_persons_session(
+        temp_db, monkeypatch, shared_only):
+    w = _JudgedWake(monkeypatch, identity="u-q", shared_only=shared_only)
+    out, _payload = w.wake(None, by="u-p")
+    (kw,) = w.calls
+    assert kw["persistent_fn"] is None and kw["oneshot_fn"] is None
+    assert (kw["allow_ws"], kw["allow_pty"], kw["allow_live_turn"]) == (False, False, False)
+    assert w.closed == [] and w.kept == [("c-pool", ("a result",), "", "u-p")]
+    assert out.path == chat_rebuild.KEPT
+
+
+def test_a_record_of_the_agents_own_work_is_no_persons(temp_db):
+    take_p = chat_rebuild.takes_wake("u-p", "pool")
+    take_nobody = chat_rebuild.takes_wake("", "pool")
+    for record in ({"person": "", "by": ""}, {"person": "", "by": "pool"}):
+        assert not take_p(record) and take_nobody(record)
+    assert take_p({"person": "", "by": "u-p"}) and take_nobody({"person": "", "by": "u-p"})
+    assert not take_nobody({"person": "u-p", "by": ""})
+
+
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_a_kept_wake_runs_once_when_what_held_it_lets_go_before_it_is_stored(
+        temp_db, monkeypatch, lets_go):
+    """The turn that held the chat may end between the decision and the
+    store: then the chat's replay runs once, as no turn end would."""
+    from core.events import stream_pump
+    w = _JudgedWake(monkeypatch, identity="u-q", turn_open=True)
+    replays: list[str] = []
+    monkeypatch.setattr(stream_pump, "replay_noted_wakes", replays.append)
+    stored = delivery._store_undelivered_wakes
+
+    async def _store_as_the_turn_ends(chat_id, wakes, **kw):
+        if lets_go:
+            stream_pump._active_pumps.pop("c-pool", None)
+            w.chat["session_id"] = ""
+        return await stored(chat_id, wakes, **kw)
+    monkeypatch.setattr(delivery, "_store_undelivered_wakes", _store_as_the_turn_ends)
+    out, _payload = w.wake("u-p")
+    assert out.path == chat_rebuild.KEPT and w.kept == [("c-pool", ("a result",), "u-p", "")]
+    assert replays == (["c-pool"] if lets_go else [])
+
+
+def test_a_resume_of_a_chat_another_person_holds_is_not_told_kept(temp_db, monkeypatch):
+    """A caller that resumes a person's own turn gets "none" and keeps its
+    own undo: nothing is stored for it, and it never reads "kept"."""
+    w = _JudgedWake(monkeypatch, identity="u-q", turn_open=True)
+    seen: list[str] = []
+
+    def _hook(outcome):
+        seen.append(outcome.path)
+    out = _run(chat_rebuild.rebuild_and_resume(
+        "c-pool", "continue", source="continue", person="u-p", role="editor",
+        mode=chat_rebuild.CHAT_OWN_MODE, kind="dashboard", build=chat_rebuild.AS_CHAT,
+        session_id="s-live", agent="pool", on_outcome=_hook, stores_when_held=False))
+    (kw,) = w.calls
+    assert kw["persistent_fn"] is None and kw["oneshot_fn"] is None
+    assert kw["on_outcome"] is _hook
+    assert out.path == "none" and w.kept == []
+
+
+# -- the wake rule: whom a session acts for is the person its context names ------
+
+def _where(w) -> str:
+    """Where the recorded ladder call put the wake."""
+    (kw,) = w.calls
+    if kw["allow_pty"]:
+        return "terminal"
+    if kw["persistent_fn"] is not None:
+        return "ride"
+    if w.closed:
+        return "restart"
+    return "start" if kw["oneshot_fn"] is not None else "keep"
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+@pytest.mark.parametrize("person,by,identity,attended,built_for,turn_open,where", [
+    # A wake that names a person: that person's session, whatever its mode.
+    ("u-p", "", "u-p", True, "", False, "ride"),
+    ("u-p", "", "u-p", False, "", False, "ride"),
+    ("u-p", "", "u-q", True, "", False, "restart"),
+    ("u-p", "", "u-q", False, "", False, "restart"),
+    ("u-p", "", "u-q", True, "", True, "keep"),
+    ("u-p", "", "", False, "", False, "restart"),
+    ("u-p", "", "", False, "u-p", False, "ride"),
+    ("u-p", "", "", False, "u-q", False, "restart"),
+    # A wake that names nobody, created by u-b: a session of no person or of
+    # u-b, whatever its mode, never another person's.
+    (None, "u-b", "", False, "", False, "ride"),
+    (None, "u-b", "", True, "", False, "ride"),
+    (None, "u-b", "u-b", True, "", False, "ride"),
+    (None, "u-b", "u-b", False, "", False, "ride"),
+    (None, "u-b", "u-q", False, "", False, "keep"),
+    (None, "u-b", "u-q", True, "", False, "keep"),
+    # The agent's own work: a session of no person alone.
+    (None, "", "", False, "", False, "ride"),
+    (None, "", "u-q", False, "", False, "keep"),
+])
+def test_a_wake_runs_on_a_session_by_the_person_its_context_names(
+        temp_db, monkeypatch, shared_only, person, by, identity, attended, built_for,
+        turn_open, where):
+    w = _JudgedWake(monkeypatch, identity=identity, attended=attended, built_for=built_for,
+                    turn_open=turn_open, shared_only=shared_only)
+    w.wake(person, by=by)
+    assert _where(w) == where
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_one_admins_results_and_continuations_run_on_the_session_any_of_them_built(
+        temp_db, monkeypatch, shared_only):
+    """A worker's result for the admin, and an agent-scope result or a
+    continuation the admin created, arrive in any order while a session one
+    of them started is live, idle or in its turn: each runs on it now, with
+    no keep and no restart."""
+    built = (("u-p", False, ""), ("", False, "u-p"))   # by a result, by a wake of nobody
+    for identity, attended, built_for in built:
+        for turn_open in (False, True):
+            for person, by in (("u-p", ""), (None, "u-p"), (None, "u-p")):
+                w = _JudgedWake(monkeypatch, identity=identity, attended=attended,
+                                built_for=built_for, turn_open=turn_open, shared_only=shared_only)
+                w.wake(person, by=by)
+                assert (_where(w), w.closed, w.kept) == ("ride", [], []), (identity, person)
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_a_wake_of_nobody_marks_the_session_it_starts_as_its_creators(
+        temp_db, monkeypatch, shared_only):
+    from core.session import session_manager, session_state
+    w = _JudgedWake(monkeypatch, identity="", shared_only=shared_only)
+    monkeypatch.setattr(session_manager, "live_session", lambda sid: None)
+
+    async def _starts(chat_id, text, **kw):
+        w.chat["session_id"] = "s-new"
+        return session_delivery.DeliveryOutcome("oneshot", chat_id=chat_id, session_id="s-live")
+    monkeypatch.setattr(session_delivery, "deliver_prompt", _starts)
+    monkeypatch.setitem(session_state._built_for, "s-new", "")
+    # Built at the creator's own role there: their own wakes ride it.
+    from auth import providers
+    from auth.path_policy import SecurityContext
+    monkeypatch.setitem(session_state._session_security, "s-new", SecurityContext(
+        role="editor", username="", agent="pool", is_admin_agent=False))
+    monkeypatch.setattr(providers, "acting_role_of", lambda sub, agent, **kw: "editor")
+    w.wake(None, by="u-p")
+    assert session_state.built_for("s-new") == "u-p"
+
+
+@pytest.mark.parametrize("shared_only", [True, False])
+def test_a_stored_record_follows_the_same_rule_at_every_claim(temp_db, monkeypatch, shared_only):
+    """``takes_wake`` and a terminal's hand (``wake_taker``) read the
+    session's context, whatever its mode."""
+    from storage.chat.db_chats import WAKE_NOTE
+    of_p = {"person": "u-p", "by": ""}
+    of_b = {"person": "", "by": "u-b"}
+    own = {"person": "", "by": ""}
+    note = {"person": "", "by": "", "kind": WAKE_NOTE}
+    cells = [  # identity, built_for, record, taken
+        ("u-p", "", of_p, True), ("u-q", "", of_p, False), ("", "u-p", of_p, True),
+        ("", "", of_p, False), ("", "", of_b, True), ("u-b", "", of_b, True),
+        ("u-q", "", of_b, False), ("", "", own, True), ("u-p", "", own, False),
+        ("u-p", "", note, True), ("u-q", "", note, True), (None, "", note, False),
+    ]
+    for identity, built_for, record, taken in cells:
+        take = chat_rebuild.takes_wake(identity, "pool", built_for=built_for)
+        assert take(record) is taken, (identity, built_for, record)
+    for attended in (True, False):
+        _JudgedWake(monkeypatch, identity="u-p", attended=attended, shared_only=shared_only)
+        take = chat_rebuild.wake_taker("c-pool", "s-live")
+        assert take(of_p) and not take(of_b) and not take(own), attended
+        _JudgedWake(monkeypatch, identity="u-q", attended=attended, shared_only=shared_only)
+        assert not chat_rebuild.wake_taker("c-pool", "s-live")(of_b), attended
+
+
+def test_a_held_chat_kept_wake_replays_only_when_it_could_run(temp_db, monkeypatch):
+    """A wake for a person meets another person's idle session while the
+    chat is held: it is kept, and nothing replays it until it can run (a
+    replay into the same hold would only keep it again)."""
+    from core.events import input_queue, stream_pump
+    w = _JudgedWake(monkeypatch, identity="u-q")
+    replays: list[str] = []
+    monkeypatch.setattr(stream_pump, "replay_noted_wakes", replays.append)
+    q = input_queue.get("c-pool")
+    claim = q.try_claim()
+    try:
+        for _ in range(3):
+            out, _payload = w.wake("u-p")
+            assert out.path == chat_rebuild.KEPT
+    finally:
+        q.release(claim)
+        input_queue._registry.pop("c-pool", None)
+    assert len(w.kept) == 3 and replays == []

@@ -1,0 +1,255 @@
+[
+ {
+  "case": "toasted on the active devices",
+  "catalog": [
+   [
+    "notifications",
+    "user-manager",
+    "Report ready"
+   ]
+  ],
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "The weekly report is in.",
+       "chat_id": "chat-n1",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id1>",
+       "notification_id": null,
+       "scope": "user",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Report ready"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "The weekly report is in.",
+       "chat_id": "chat-n1",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id1>",
+       "notification_id": null,
+       "scope": "user",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Report ready"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "The weekly report is in.",
+       "chat_id": "chat-n1",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id1>",
+       "notification_id": null,
+       "scope": "user",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Report ready"
+      },
+      "type": "notification"
+     }
+    ]
+   }
+  },
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "The weekly report is in.",
+    "chat_id": "chat-n1",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id1>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "user",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Report ready",
+    "user_sub": "user-manager"
+   }
+  ]
+ },
+ {
+  "case": "no active device: pushed, an idle copy",
+  "catalog": [
+   [
+    "notifications",
+    "user-viewer",
+    "Disk almost full"
+   ]
+  ],
+  "frames": {
+   "viewer-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "Free some space.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "/settings/storage",
+       "id": "<id2>",
+       "notification_id": null,
+       "scope": "user",
+       "severity": "warning",
+       "source": "mcp",
+       "title": "Disk almost full"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   }
+  },
+  "pushes": [
+   [
+    "send_to_user",
+    "user-viewer",
+    {
+     "body": "Free some space.",
+     "click_url": "/settings/storage",
+     "delivery_id": "<id2>",
+     "install_id": "<install-id>",
+     "severity": "warning",
+     "title": "Alpha · Disk almost full"
+    }
+   ]
+  ],
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "Free some space.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "/settings/storage",
+    "id": "<id2>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "user",
+    "severity": "warning",
+    "source": "mcp",
+    "title": "Disk almost full",
+    "user_sub": "user-viewer"
+   }
+  ]
+ },
+ {
+  "case": "no connection at all: pushed",
+  "catalog": [
+   [
+    "notifications",
+    "user-viewer2",
+    "Your file changed"
+   ]
+  ],
+  "frames": {},
+  "pushes": [
+   [
+    "send_to_user",
+    "user-viewer2",
+    {
+     "body": "Recover the old copy.",
+     "click_url": "/chat/alpha?recover=1",
+     "delivery_id": "<id3>",
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha · Your file changed"
+    }
+   ]
+  ],
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "Recover the old copy.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id3>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "user",
+    "severity": "info",
+    "source": "file_conflict",
+    "title": "Your file changed",
+    "user_sub": "user-viewer2"
+   }
+  ]
+ },
+ {
+  "case": "a task run's chat: pushed with its link",
+  "catalog": [
+   [
+    "notifications",
+    "user-viewer2",
+    "Run done"
+   ]
+  ],
+  "frames": {},
+  "pushes": [
+   [
+    "send_to_user",
+    "user-viewer2",
+    {
+     "body": "It went well.",
+     "click_url": "/chat/alpha/task-run-n1?tasks=1",
+     "delivery_id": "<id4>",
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha · Run done"
+    }
+   ]
+  ],
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "It went well.",
+    "chat_id": "task-run-n1",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id4>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "user",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Run done",
+    "user_sub": "user-viewer2"
+   }
+  ]
+ },
+ {
+  "case": "no target",
+  "frames": {},
+  "returned": []
+ }
+]

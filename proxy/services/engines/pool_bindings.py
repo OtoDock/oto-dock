@@ -19,6 +19,7 @@ from services.engines.pool_state import (
     _scope_recent,
     _session_binding_ctx,
     _session_bound_at,
+    _session_left_folder,
     _session_maps_lock,
     _session_models,
     _session_moved_at,
@@ -26,6 +27,7 @@ from services.engines.pool_state import (
     _session_subscriptions,
     _session_token_expiry,
     _start_token_expiry,
+    _starts_in_flight,
 )
 from services.engines.pool_writer import (
     _guarded,
@@ -155,26 +157,53 @@ def bound_folder(session_id: str) -> str:
     return key.split(":", 1)[1] if ":" in key else ""
 
 
-def folder_bound(folder: str) -> bool:
+def folder_bound(folder: str, *, besides: Collection[str] = (), own_sub: str | None = None) -> bool:
     """Whether a session may still read ``folder`` itself as its sign-in
-    folder, so a home start keeps the store's own files
-    (``codex.spawn._make_home``). A session bound to the folder
-    (``bound_folder``: one that runs from its scope's folder, not a home)
-    counts on a machine that works on the platform's own folders, and on
-    one not connected now, whose session may come back. A paired computer
-    or a compute machine with its own copy reads its own disk, which the
-    removal never reaches. After a restart the map is whole only once each
-    compute machine beside the platform has reported the sessions it kept
+    folder, so a removal there keeps what it reads (a home start's store
+    leftovers, a close, the daily pass, a start that carries no sign-in). A
+    session bound to the folder (``bound_folder``: one that runs from its
+    scope's folder, not a home) counts, and so does each start in flight,
+    from its acquire to its bind or its abandoned start
+    (``_starts_in_flight``), but one of ``own_sub``'s, the asking start's
+    own. Each counts on a machine that works on the
+    platform's own folders, and on one not connected now, whose session may
+    come back. A paired computer or a compute machine with its own copy
+    reads its own disk, which the removal never reaches. ``besides`` and a
+    session that left the folder at its close (:func:`leave_folder`) do not
+    count. After a restart the map is whole only once each compute machine
+    beside the platform has reported the sessions it kept
     (``_reports_owed``): until then every folder counts."""
     from core.remote.satellite_connection import get_connection_manager
     cm = get_connection_manager()
     with _session_maps_lock:
-        keys = [key.split(":", 1) for key in _session_scope_keys.values() if ":" in key]
+        keys = [key.split(":", 1) for sid, key in _session_scope_keys.items()
+                if ":" in key and sid not in besides and sid not in _session_left_folder]
+        for key, starts in _starts_in_flight.items():
+            own = int(own_sub is not None and any(sub == own_sub for sub, _at in starts))
+            if ":" in key and len(starts) > own:
+                keys.append(key.split(":", 1))
     for target, bound in keys:
         machine = placement.machine_of(target)
         if bound == folder and (not machine or not cm.is_connected(machine) or cm.shares_folders(machine)):
             return True
     return _reports_owed()
+
+
+def bound_with(session_ids: Collection[str]) -> list[str]:
+    """The other sessions bound to the sign-in folder of any of
+    ``session_ids`` (the same scope key), whatever they are signed in with:
+    a folder's neighbours."""
+    with _session_maps_lock:
+        keys = {_session_scope_keys[sid] for sid in session_ids if sid in _session_scope_keys}
+        return [sid for sid, key in _session_scope_keys.items() if key in keys and sid not in session_ids]
+
+
+def leave_folder(session_id: str) -> None:
+    """``session_id`` no longer reads its sign-in folder: it is closing, and
+    the step that may remove the folder's sign-in runs under the folder's
+    lock. Undone at its release and at a new bind of the id."""
+    with _session_maps_lock:
+        _session_left_folder.add(session_id)
 
 
 def _reports_owed() -> bool:
@@ -207,9 +236,9 @@ def _sticky_subscription_id(scope_key: str) -> str | None:
     in no registry is a ghost from an un-clean kill (proxy restart mid-turn,
     satellite death) and gets deleted on sight — before this check a single
     ghost pinned its scope to one account for the full startup-prune TTL (up
-    to 7 days), which is how a busy agent's scope never re-consulted headroom
-    (live-observed 2026-07-11). Within the post-boot grace window the verdict
-    is skipped (registries still warming; behave like the pre-check code)."""
+    to 7 days), which is how a busy agent's scope never re-consulted
+    headroom. Within the post-boot grace window the verdict is skipped
+    (registries still warming; behave like the pre-check code)."""
     with _session_maps_lock:
         # Newest first, as the persisted rows below: after a refusal one
         # session of a shared folder restarted on a new account while an older
@@ -271,6 +300,7 @@ def release_subscription(session_id: str) -> None:
         _session_token_expiry.pop(session_id, None)
         _session_binding_ctx.pop(session_id, None)
         _session_scope_keys.pop(session_id, None)
+        _session_left_folder.discard(session_id)
         _session_models.pop(session_id, None)
         _session_moved_at.pop(session_id, None)
         _session_bound_at.pop(session_id, None)
@@ -280,10 +310,26 @@ def release_subscription(session_id: str) -> None:
     _queue_write("releasing a session binding", _release_rows, session_id, sub_id)
     if sub_id:
         logger.info("Pool: released subscription %s for session %s", sub_id[:8], session_id[:8])
-        # A wake its chat held back while this session served another person
-        # may run now: the delivery's business, handed the id alone.
-        from services.scheduler import delivery
-        delivery.replay_after_release(session_id)
+    # A wake its chat held back while this session served another person may
+    # run now, whether or not the session held a seat: the delivery's
+    # business, handed the id alone.
+    from services.scheduler import delivery
+    delivery.replay_after_release(session_id)
+
+
+def _end_start(scope_key: str, subscription_id: str) -> None:
+    """One start in flight on ``scope_key`` acquired on
+    ``subscription_id`` ended (its bind or its abandoned start). Under
+    ``_session_maps_lock``."""
+    starts = _starts_in_flight.get(scope_key) if scope_key else None
+    if not starts:
+        return
+    for i, (sub, _at) in enumerate(starts):
+        if sub == subscription_id:
+            del starts[i]
+            break
+    if not starts:
+        _starts_in_flight.pop(scope_key, None)
 
 
 def release_unbound_seat(subscription_id: str, sticky_scope: str = "") -> None:
@@ -305,6 +351,7 @@ def release_unbound_seat(subscription_id: str, sticky_scope: str = "") -> None:
         claim = _scope_recent.get(sticky_scope) if sticky_scope else None
         if claim and claim[0] == subscription_id:
             _scope_recent.pop(sticky_scope, None)
+        _end_start(sticky_scope, subscription_id)
     _queue_write("releasing an unbound seat", subscription_store.decrement_active_sessions,
                  subscription_id)
     logger.info(
@@ -457,6 +504,7 @@ def bind_session(
     with _session_maps_lock:
         prior_sub = _session_subscriptions.get(session_id)
         _session_subscriptions[session_id] = subscription_id
+        _session_left_folder.discard(session_id)
         _session_bound_at[session_id] = bound_at if bound_at is not None else time.time()
         if layer and user_sub is not None:
             _session_binding_ctx[session_id] = (layer, user_sub)
@@ -466,6 +514,10 @@ def bind_session(
             _session_scope_keys[session_id] = scope_key
             # The live binding supersedes the acquire-window claim.
             _scope_recent.pop(scope_key, None)
+            if bound_at is None:
+                # A start's own bind ends its start in flight; a binding
+                # restored after a restart (its own ``bound_at``) had none.
+                _end_start(scope_key, subscription_id)
         else:
             _session_scope_keys.pop(session_id, None)
         if exp:

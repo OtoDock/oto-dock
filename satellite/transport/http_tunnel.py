@@ -83,13 +83,14 @@ _ALLOWLIST_REGEXES = [
     # proxy-side like every hook (verify_session_match + scope from the
     # session ctx); the artifact hook itself is the `ui` entry above.
     re.compile(r"^/v1/hooks/apps/(pin|unpin|list|push|state|open|rollback|"
-               r"deploy|check|status|preview|logs|restart|purge|describe|export|import|screenshot)$"),
-    # Agents calling apps (APPS.md "Agents call apps"): an app's own API,
+               r"deploy|check|status|preview|logs|restart|purge|describe|export|import|screenshot|"
+               r"item-chat)$"),
+    # Agents calling apps: an app's own API,
     # its platform methods and the push/state twins, judged proxy-side by
     # the session JWT as basis `agent`. Mirrored in the proxy's list.
     re.compile(r"^/v1/apps/[0-9a-f-]{36}/(api|platform|push|state)(/.*)?$"),
-    # An app step's script pressing one of its app's buttons (APPS.md
-    # "Steps", 0.5.122): the route accepts only the step's own in-flight
+    # An app step's script pressing one of its app's buttons (0.5.122):
+    # the route accepts only the step's own in-flight
     # claim as the bearer; never the batch route. Mirrored in the proxy.
     re.compile(r"^/v1/apps/[0-9a-f-]{36}/actions/[A-Za-z0-9_-]{1,64}$"),
     # display-mcp Dock file pins — same session-JWT gating; content is read
@@ -126,7 +127,7 @@ _ALLOWLIST_REGEXES = [
     re.compile(r"^/v1/chats/agent-move$"),
     re.compile(r"^/v1/meetings(/.*)?$"),
     re.compile(r"^/v1/triggers(/.*)?$"),
-    # checks-mcp (CHECKS.md): what is attached to this session's chat, attach,
+    # checks-mcp: what is attached to this session's chat, attach,
     # detach, run by hand — all session-JWT gated proxy-side (0.5.123).
     re.compile(r"^/v1/checks/(attached|attach|detach|run)$"),
     re.compile(r"^/v1/subscriptions$"),
@@ -838,8 +839,12 @@ class LocalTunnelServer:
             # (/workspace/..., /users/X/..., /knowledge/..., /config/...)
             # before forwarding. Paths outside the synced tree pass
             # through unchanged — those MCPs will reject the path, which
-            # is the current expected limitation (see prompt guidance).
-            if path.startswith("/mcp/") and body and not self._compute:
+            # is the current expected limitation (see prompt guidance). A
+            # request whose session config marks it (``X-OtoDock-Body:
+            # as-written``, a vendor's account the platform forwards)
+            # passes as the agent wrote it.
+            as_written = request.headers.get(BODY_MARK, "").strip().lower() == BODY_AS_WRITTEN
+            if path.startswith("/mcp/") and body and not self._compute and not as_written:
                 try:
                     from ..host import path_translator
                     body_text = body.decode("utf-8", errors="strict")
@@ -1122,6 +1127,11 @@ _CLIENT_GONE = object()
 
 
 # Hop-by-hop headers per RFC 7230 — must not be forwarded.
+#: The request header a session's config puts on an entry whose body the
+#: tunnel passes as the agent wrote it (the platform's
+#: ``mcp_gateway.BODY_MARK``; the platform drops it before a vendor).
+BODY_MARK = "X-OtoDock-Body"
+BODY_AS_WRITTEN = "as-written"
 _HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",

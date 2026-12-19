@@ -1,4 +1,4 @@
-"""Run-stream wait mode (tour finding 2, fixed 2026-07-19).
+"""Run-stream wait mode.
 
 - The schedules-mcp Timeout construction: httpx >= 0.28 requires a default (or
   all four params) — the old ``Timeout(connect=..., read=...)`` form raised
@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 import config
 from auth.providers import UserContext
 from storage import database as task_store
+from tests.tasks._run_rows import set_status
 
 
 class TestTimeoutConstruction:
@@ -84,7 +85,7 @@ class TestStreamStatusFrame:
 
     def test_terminal_run_has_no_status_frame(self, stream_client):
         task_store.create_run("run-s2", "task-x", "pa", "manual", None, "p")
-        task_store.update_run("run-s2", status="completed", output_text="hi")
+        set_status("run-s2", status="completed", output_text="hi")
         r = stream_client.get("/v1/tasks/runs/run-s2/stream")
         frames = _frames(r.text)
         assert [f["type"] for f in frames] == ["text", "done"]
@@ -102,7 +103,7 @@ class TestStreamAuth:
 class TestQueuedRunVisibility:
     """The run's chat row + runs.chat_id exist BEFORE the admission slot —
     a parked run must render as an honest 'queued' page, not 'Chat not
-    found' (tour finding 3)."""
+    found'."""
 
     def test_chat_row_exists_while_run_still_pending(self, temp_db, monkeypatch):
         import asyncio

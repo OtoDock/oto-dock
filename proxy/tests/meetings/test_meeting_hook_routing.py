@@ -150,7 +150,7 @@ def test_subagent_stop_resolves_to_parent_chat(meeting_participant, temp_db):
         "active_agents": [{"tool_use_id": "tu-ag1", "active": True}],
     }
     with patch("api.hooks.lifecycle.verify_session_match_async", new_callable=AsyncMock), \
-         patch("core.session.session_state.push_pump_event", return_value=True) as push:
+         patched_state("push_pump_event", MagicMock(return_value=True)) as push:
         resp = client.post(
             "/v1/hooks/subagent",
             json={"session_id": meeting_participant, "agent_id": "ag1"},
@@ -186,8 +186,8 @@ async def test_participant_bg_monitor_starter_binds_and_launches(monkeypatch):
     async def fake_cmd_monitor(layer, s, c, n):
         started.append(("commands", layer, s, c, n))
 
-    monkeypatch.setattr(mo, "_bg_agent_monitor", fake_agent_monitor)
-    monkeypatch.setattr(mo, "_bg_command_monitor", fake_cmd_monitor)
+    monkeypatch.setattr(meeting_turns, "_bg_agent_monitor", fake_agent_monitor)
+    monkeypatch.setattr(meeting_turns, "_bg_command_monitor", fake_cmd_monitor)
     try:
         mo._start_participant_bg_monitors("agent-a", sid, "parent-chat-9")
         await asyncio.sleep(0)  # let create_task run the stub monitors
@@ -212,8 +212,8 @@ async def test_participant_bg_monitor_starter_noop_without_pending(monkeypatch):
     async def fake_monitor(layer, s, c, n):
         started.append(s)
 
-    monkeypatch.setattr(mo, "_bg_agent_monitor", fake_monitor)
-    monkeypatch.setattr(mo, "_bg_command_monitor", fake_monitor)
+    monkeypatch.setattr(meeting_turns, "_bg_agent_monitor", fake_monitor)
+    monkeypatch.setattr(meeting_turns, "_bg_command_monitor", fake_monitor)
     try:
         mo._start_participant_bg_monitors("agent-a", sid, "parent-chat-9")
         await asyncio.sleep(0)
@@ -307,8 +307,10 @@ def test_drain_system_notes_routes_nudges_to_moderator():
 #
 # Once a meeting participant's hook has allowed a routing tool, every later
 # tool call in the same turn is denied (the orchestrator routes only at the
-# turn boundary — a participant that keeps working stalls the whole meeting;
-# observed live 2026-09-09, 304 s and 27 API turns after the first direct_to).
+# turn boundary — a participant that keeps working stalls the whole meeting,
+# 304 s and 27 API turns in one case).
+
+from unittest.mock import MagicMock
 
 from api.hooks.hooks import decide_tool_permission
 from auth.path_policy import SecurityContext
@@ -317,6 +319,8 @@ from core.session.session_state import (
     get_meeting_session_info,
     set_session_mode,
 )
+from services.meetings import meeting_turns
+from tests._session_state import patched_state
 
 
 def _register_meeting_session(sid: str, *, is_moderator: bool) -> None:

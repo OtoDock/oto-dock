@@ -165,16 +165,12 @@ class _Ring:
 
 
 class _Sess:
-    def __init__(self, data: bytes, *, remote: bool):
+    def __init__(self, data: bytes):
         self.pty = _Ring(data)
-        self.is_remote = remote
 
 
-def test_a_replay_strips_a_local_rings_queries_and_every_rings_clipboard_writes():
-    """The overflow replay used to strip clipboard writes only: a local ring
-    is raw, so its replay must lose the program's terminal queries too, the
-    rule the attach replay follows."""
+def test_a_replay_strips_every_rings_clipboard_writes():
+    """The overflow replay loses the clipboard writes, the rule the attach
+    replay follows; a machine's ring is stripped of queries where it is fed."""
     raw = b"text\x1b[6nmore\x1b]52;c;aGk=\x07end"
-    assert _mirror_replay(_Sess(raw, remote=False)) == b"textmoreend"
-    # A remote ring is stripped of queries where it is fed.
-    assert _mirror_replay(_Sess(raw, remote=True)) == b"text\x1b[6nmoreend"
+    assert _mirror_replay(_Sess(raw)) == b"text\x1b[6nmoreend"

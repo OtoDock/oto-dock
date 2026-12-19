@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import config
+from core import background, file_hash, sync_rules
 from core.remote import (
     file_sync,
     machine_push_lane as lane_mod,
@@ -25,6 +26,7 @@ from core.remote.remote_execution import RemoteExecutionLayer
 from core.session import visibility
 from services.remote import workspace_fanout
 from storage.files import file_tombstones_store, recover_bin_store, sync_state_store
+from tests._bin import bytes_of
 from tests._timing import bound
 from tests.remote import link_fakes as lf
 
@@ -50,8 +52,10 @@ def world(temp_db, monkeypatch, tmp_path):
     remote_file_flow._pull_stat_records.clear()
     remote_file_cache._merged_agents.clear()
     workspace_fanout._idle_identities.clear()
-    # A path lock a read and its re-push contended binds to that test's loop.
+    # A path lock a read and its re-push contended binds to that test's loop,
+    # and so does a pair's lock a push or a settling held.
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     held: list[str] = []
 
     def hold(sid: str, machine_id: str) -> None:
@@ -68,6 +72,7 @@ def world(temp_db, monkeypatch, tmp_path):
     yield SimpleNamespace(cm=cm, layer=layer, agents=agents, hold=hold, write=write)
     lane_mod.reset()
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     remote_file_flow._platform_ahead.clear()
     remote_file_flow._pull_stat_records.clear()
     remote_file_cache._merged_agents.clear()
@@ -140,6 +145,24 @@ async def test_a_name_changed_again_is_pushed_once_more_with_the_newest_bytes(wo
     assert m.files[(AGENT, "workspace/a.txt")] == b"v4"
     # The push that was on its way, then one for the three changes after it.
     assert len(_pushes(m, "workspace/a.txt")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_write_after_a_delete_clears_the_copy_the_delete_kept(world):
+    """A delete's name carries the hash of the copy it put into the Recover bin.
+    A write of the name after it ends that: the platform's copy is another one."""
+    m = lf.FakeMachine(world.cm, "m-1", mode=lf.FROZEN)
+    await m.connect()
+    world.hold("s-1", "m-1")
+    key = (AGENT, "workspace/tmp.txt")
+    lane_mod.mark("m-1", *key, deleted=True, kept="sha256:kept")
+    assert lane_mod._lane("m-1").names[key].kept == "sha256:kept"
+    lane_mod.mark("m-1", *key, deleted=True)
+    assert lane_mod._lane("m-1").names[key].kept == "sha256:kept"
+    lane_mod.mark("m-1", *key)
+    assert lane_mod._lane("m-1").names[key].kept == ""
+    lane_mod.mark("m-1", *key, deleted=True)
+    assert lane_mod._lane("m-1").names[key].kept == ""
 
 
 @pytest.mark.asyncio
@@ -464,7 +487,8 @@ async def test_a_store_error_in_a_push_is_tried_again_and_the_file_arrives(world
     path = world.write("workspace/notes.md", b"the person's save")
     await workspace_fanout.fan_out_write(AGENT, "workspace/notes.md", path)
     assert await lane_mod.drain(5.0)
-    assert m.files[(AGENT, "workspace/notes.md")] == b"the person's save" and len(calls) == 2
+    # The failed read, then the push's two of the base: the held check and what it expects.
+    assert m.files[(AGENT, "workspace/notes.md")] == b"the person's save" and len(calls) == 3
 
 
 @pytest.mark.asyncio
@@ -798,8 +822,10 @@ def merging(temp_db, monkeypatch, tmp_path):
     remote_file_flow._pull_stat_records.clear()
     remote_file_cache._merged_agents.clear()
     workspace_fanout._idle_identities.clear()
-    # A path lock a read and its re-push contended binds to that test's loop.
+    # A path lock a read and its re-push contended binds to that test's loop,
+    # and so does a pair's lock a push or a settling held.
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     held: list[str] = []
 
     def hold(sid: str, machine_id: str) -> None:
@@ -817,6 +843,7 @@ def merging(temp_db, monkeypatch, tmp_path):
     yield SimpleNamespace(cm=cm, layer=layer, agents=agents, hold=hold, write=write)
     lane_mod.reset()
     remote_file_flow._global_path_locks.clear()
+    remote_file_flow._pair_locks.clear()
     remote_file_flow._platform_ahead.clear()
     remote_file_flow._pull_stat_records.clear()
     remote_file_cache._merged_agents.clear()
@@ -824,31 +851,41 @@ def merging(temp_db, monkeypatch, tmp_path):
         session_state._session_security.pop(sid, None)
 
 
-def _manifest(merging, monkeypatch, files: dict[str, tuple[bytes, float]] | None) -> None:
-    """The machine's manifest answer, its real hashes and mtimes. None: it does not come."""
+def _manifest(merging, monkeypatch, files: dict[str, tuple] | None) -> None:
+    """The machine's manifest answer, by the platform's rules, its real hashes
+    and times: ``(bytes, mtime)`` in seconds, or ``(bytes, mtime, mtime_ns)``
+    with the time in ns the program names beside it. None: it does not come."""
     real = merging.cm.send_command
 
     async def answer(machine_id, msg, timeout=30.0, **kw):
         if msg.get("type") == "request_manifest":
             if files is None:
                 raise RuntimeError("no manifest came")
-            return {"files": [{"path": p, "size": len(d), "hash": _h(d), "mtime": m}
-                              for p, (d, m) in files.items()]}
+            return {"rules": sync_rules.RULES,
+                    "files": [{"path": p, "size": len(d), "hash": _h(d), "mtime": m,
+                               "mtime_ns": ns[0] if ns else round(m * 1e9)}
+                              for p, (d, m, *ns) in files.items()]}
         return await real(machine_id, msg, timeout=timeout, **kw)
 
     monkeypatch.setattr(merging.cm, "send_command", answer)
 
 
-def _machine_holds(merging, monkeypatch, data: bytes, *, mtime_ns: int = 1) -> list:
-    """The machine's copy as a read's probe and pull see it; answers the pulls."""
+def _machine_holds(merging, monkeypatch, data: bytes, *, mtime_ns: int = 1, readable: bool = True) -> list:
+    """The machine's copy as a read's probe and pull see it; answers the pulls,
+    as the real one does, or fails them all when the machine cannot read it."""
     pulled: list = []
     monkeypatch.setattr(merging.cm, "stat_file", AsyncMock(
         return_value={"exists": True, "size": len(data), "mtime_ns": mtime_ns}))
 
     async def pull(machine_id, ref, dest, **kw):
-        pulled.append(str(dest))
+        if not readable:
+            return False
+        if os.fspath(dest).startswith(os.fspath(config.AGENTS_DIR)):
+            pulled.append(str(dest))              # a compare's private file lands nothing
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+        if kw.get("hash_out") is not None:
+            kw["hash_out"].update(hash=_h(data), size=len(data), wrote=os.stat(dest))
         return True
 
     monkeypatch.setattr(merging.cm, "pull_file_to_path", pull)
@@ -992,7 +1029,7 @@ async def test_a_merges_failed_push_leaves_the_mark_and_the_save_is_not_pulled_o
     for _ in range(3):
         assert await remote_file_flow.pull_through("s-1", REL) == path.resolve()
     assert not pulled and path.read_bytes() == save and save != older
-    await asyncio.gather(*list(remote_file_flow._repush_tasks), return_exceptions=True)
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER), return_exceptions=True)
     # And the next merge that can push brings it to the machine.
     good = AsyncMock(return_value=True)
     monkeypatch.setattr(merging.cm, "push_file", good)
@@ -1053,9 +1090,9 @@ async def test_a_both_changed_read_leaves_the_machines_newer_edit_for_the_merge_
     captured: list = []
     real = recover_bin_store.capture
 
-    def capture(agent, rel, data, reason):
-        captured.append(data)
-        return real(agent, rel, data, reason)
+    def capture(agent, rel, data, reason, **kw):
+        captured.append(bytes_of(data))
+        return real(agent, rel, data, reason, **kw)
 
     monkeypatch.setattr(recover_bin_store, "capture", capture)
     assert await _merge_now(merging) is True
@@ -1073,7 +1110,7 @@ async def test_a_read_in_the_window_does_not_undo_a_delete_the_restart_forgot(me
     merging.hold("s-1", "m-1")
     sync_state_store.record_one("m-1", AGENT, REL, _h(data), 1.0)
     file_tombstones_store.record(AGENT, REL, 2.0)
-    pulled = _machine_holds(merging, monkeypatch, data)
+    pulled = _machine_holds(merging, monkeypatch, data, mtime_ns=10**9)
     path = merging.agents / AGENT / REL
     assert await remote_file_flow.pull_through("s-1", REL) is None
     assert not pulled and not path.exists()
@@ -1101,12 +1138,12 @@ async def test_repeated_reads_in_the_window_hash_an_unchanged_copy_once(merging,
     merging.hold("s-1", "m-1")
     path = merging.write(REL, b"the person's save")
     os.utime(path, (1000.0, 1000.0))             # past the cache's racy window
-    file_sync.forget_hash(path)
+    file_sync.HASHES.forget(path)
     sync_state_store.record_one("m-1", AGENT, REL, _h(b"older"), 1.0)
     _machine_holds(merging, monkeypatch, b"older")
-    real = file_sync._hash_fd
+    real = file_hash.hash_fd
     hashed: list = []
-    monkeypatch.setattr(file_sync, "_hash_fd", lambda fd: hashed.append(fd) or real(fd))
+    monkeypatch.setattr(file_hash, "hash_fd", lambda fd: hashed.append(fd) or real(fd))
     for _ in range(3):
         await remote_file_flow.pull_through("s-1", REL)
     assert len(hashed) == 1
@@ -1133,7 +1170,7 @@ async def test_a_delete_the_machine_kept_is_not_brought_back_and_the_next_merge_
     m, path = await _deleted_here(merging)
     lane_mod.mark("m-1", AGENT, REL, deleted=True)
     await _until(lambda: lane_mod.owed("m-1", AGENT, REL) == "")
-    pulled = _machine_holds(merging, monkeypatch, DELETED)
+    pulled = _machine_holds(merging, monkeypatch, DELETED, mtime_ns=10**9)
     assert await remote_file_flow.pull_through("s-1", REL) is None
     assert not pulled and not path.exists()
     _manifest(merging, monkeypatch, {REL: (DELETED, 1.0)})
@@ -1224,7 +1261,7 @@ async def _a_merges_push_failed_with_the_link_down(merging, monkeypatch, listed=
     if listed:
         sync_state_store.record_one("m-1", AGENT, REL, _h(older), 1.0)
     ns = 1_762_000_000_123_456_789
-    _manifest(merging, monkeypatch, {REL: (older, ns / 1e9)} if listed else {"workspace/other.md": (b"x", 1.0)})
+    _manifest(merging, monkeypatch, {REL: (older, ns / 1e9, ns)} if listed else {"workspace/other.md": (b"x", 1.0)})
     monkeypatch.setattr(merging.cm, "push_file", AsyncMock(return_value=False))
     monkeypatch.setattr(merging.cm, "stat_file", AsyncMock(return_value=None))
     if not listed:
@@ -1233,7 +1270,7 @@ async def _a_merges_push_failed_with_the_link_down(merging, monkeypatch, listed=
     pushes: list = []
 
     async def push(machine_id, ref, src, **kw):
-        pushes.append(kw.get("expect"))
+        pushes.append(_stat_part(kw.get("expect")))
         return True
 
     monkeypatch.setattr(merging.cm, "push_file", push)
@@ -1241,31 +1278,40 @@ async def _a_merges_push_failed_with_the_link_down(merging, monkeypatch, listed=
 
 
 @pytest.mark.asyncio
-async def test_a_machines_edit_after_a_merges_failed_push_with_the_link_down_is_not_overwritten(merging, monkeypatch):
+@pytest.mark.parametrize(("edit", "later_ns"), [(b"edited on the machine", 60_000_000_000), (b"the older bytez", 1)],
+                         ids=["another size, a minute later", "the same size, a nanosecond later"])
+async def test_a_machines_edit_after_a_merges_failed_push_with_the_link_down_is_not_overwritten(
+        merging, monkeypatch, edit, later_ns):
+    """The manifest's stat is the mark's baseline. Any copy there but the very one it
+    names, at its size and its time in ns, is the machine's edit: it wins and the save
+    is kept."""
     path, save, _older, ns, pushes = await _a_merges_push_failed_with_the_link_down(merging, monkeypatch)
     assert remote_file_flow._platform_ahead[("m-1", AGENT, REL)]["machine"]["size"] == len(b"the older bytes")
-    pulled = _machine_holds(merging, monkeypatch, b"edited on the machine", mtime_ns=ns + 60_000_000_000)
+    pulled = _machine_holds(merging, monkeypatch, edit, mtime_ns=ns + later_ns)
     captured: list = []
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda agent, rel, data, reason: captured.append((data, reason)) or {"entry_id": "e"})
+                        lambda agent, rel, data, reason, **kw: captured.append((bytes_of(data), reason)) or {"entry_id": "e"})
     await remote_file_flow.pull_through("s-1", REL)
-    await asyncio.gather(*list(remote_file_flow._repush_tasks), return_exceptions=True)
-    assert pulled and not pushes and path.read_bytes() == b"edited on the machine"
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER), return_exceptions=True)
+    assert pulled and not pushes and path.read_bytes() == edit
     assert captured == [(save, "conflict")]
 
 
 @pytest.mark.asyncio
-async def test_a_baseline_read_off_the_manifest_is_the_same_copy_despite_its_rounding(merging, monkeypatch):
-    """The manifest's mtime travels as seconds. Read as a change, the machine's
-    older bytes would be pulled over the save."""
+async def test_a_baseline_read_off_the_manifest_is_the_copy_a_probe_of_it_finds(merging, monkeypatch):
+    """The manifest names each file's time in whole ns, as a probe does. The
+    merge's push that did not land left the path: the read compares, finds the
+    very copy both held, and the lane's push expects the copy it compared."""
     path, save, older, ns, pushes = await _a_merges_push_failed_with_the_link_down(merging, monkeypatch)
     mark = remote_file_flow._platform_ahead[("m-1", AGENT, REL)]
-    assert mark["machine"]["mtime_ns"] != ns and abs(mark["machine"]["mtime_ns"] - ns) <= 1_000
+    assert mark["machine"] == {"exists": True, "size": len(older), "mtime_ns": ns}
+    assert remote_file_cache.left_entry("m-1", AGENT, REL) is not None
     pulled = _machine_holds(merging, monkeypatch, older, mtime_ns=ns)
     assert await remote_file_flow.pull_through("s-1", REL) == path.resolve()
-    await asyncio.gather(*list(remote_file_flow._repush_tasks), return_exceptions=True)
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER), return_exceptions=True)
+    await _until(lambda: pushes)
     assert not pulled and path.read_bytes() == save
-    assert pushes == [{"size": len(older), "mtime_ns": mark["machine"]["mtime_ns"]}]
+    assert pushes == [{"size": len(older), "mtime_ns": ns}]
 
 
 @pytest.mark.asyncio
@@ -1274,7 +1320,7 @@ async def test_a_file_the_machine_made_after_a_failed_push_of_a_new_one_is_not_o
     assert remote_file_flow._platform_ahead[("m-1", AGENT, REL)]["machine"] == {"exists": False}
     pulled = _machine_holds(merging, monkeypatch, b"made on the machine")
     await remote_file_flow.pull_through("s-1", REL)
-    await asyncio.gather(*list(remote_file_flow._repush_tasks), return_exceptions=True)
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER), return_exceptions=True)
     assert pulled and not pushes and path.read_bytes() == b"made on the machine"
 
 
@@ -1296,11 +1342,18 @@ async def test_a_probe_that_answers_is_the_baseline_over_the_manifest(merging, m
 # -- a lane's push cut by a drop ----------------------------------------------------------
 
 
-def _counting_pushes(merging, monkeypatch, m, *, drop_first):
+def _stat_part(expect: dict | None) -> dict | None:
+    """What a push expects of the copy's stat (its hashes apart)."""
+    return None if expect is None else {k: v for k, v in expect.items() if k != "hashes"}
+
+
+def _counting_pushes(merging, monkeypatch, m, *, drop_first, hashes: list | None = None):
     expects: list = []
+    hashes = [] if hashes is None else hashes
 
     async def push(machine_id, ref, src, **kw):
-        expects.append(kw.get("expect"))
+        expects.append(_stat_part(kw.get("expect")))
+        hashes.append(kw.get("expect", {}).get("hashes"))
         if drop_first and len(expects) == 1:
             await m.drop()
             return False
@@ -1327,13 +1380,24 @@ async def test_a_lane_push_cut_by_a_drop_retries_expecting_what_the_machine_held
 
 
 @pytest.mark.asyncio
-async def test_a_lane_push_takes_the_baseline_a_merges_failed_push_left(merging, monkeypatch):
-    _path, _save, older, _ns, _pushes = await _a_merges_push_failed_with_the_link_down(merging, monkeypatch)
-    baseline = remote_file_flow._platform_ahead[("m-1", AGENT, REL)]["machine"]
-    expects = _counting_pushes(merging, monkeypatch, None, drop_first=False)
+@pytest.mark.parametrize("answers", [True, False], ids=["the machine answers", "it answers no probe"])
+async def test_a_lane_push_after_a_merges_failed_push_compares_first(merging, monkeypatch, answers):
+    """The merge's push that did not land left its path: the lane compares before
+    it pushes, and expects the copy it compared. A machine that answers no probe
+    is not pushed to."""
+    _path, save, older, ns, _pushes = await _a_merges_push_failed_with_the_link_down(merging, monkeypatch)
+    if answers:
+        _machine_holds(merging, monkeypatch, older, mtime_ns=ns)
+    hashes: list = []
+    expects = _counting_pushes(merging, monkeypatch, None, drop_first=False, hashes=hashes)
     lane_mod.mark("m-1", AGENT, REL)
-    await _until(lambda: expects)
-    assert expects == [{"size": len(older), "mtime_ns": baseline["mtime_ns"]}]
+    if answers:
+        await _until(lambda: expects)
+        assert expects == [{"size": len(older), "mtime_ns": ns}]
+        assert _h(older) in hashes[0]
+    else:
+        assert await lane_mod.drain(5.0)
+        assert expects == [] and remote_file_cache.left_entry("m-1", AGENT, REL) is not None
 
 
 # -- what a merge left to the next one --------------------------------------------------
@@ -1344,7 +1408,7 @@ def _manifest_skips(merging, monkeypatch, *entries):
 
     async def answer(machine_id, msg, timeout=30.0, **kw):
         if msg.get("type") == "request_manifest":
-            return {"files": list(entries)}
+            return {"rules": sync_rules.RULES, "files": list(entries)}
         return await real(machine_id, msg, timeout=timeout, **kw)
 
     monkeypatch.setattr(merging.cm, "send_command", answer)
@@ -1369,10 +1433,10 @@ async def test_a_save_at_a_path_the_machine_could_not_read_waits_for_the_merge_t
     assert await _merge_now(merging) is True
     assert AGENT in remote_file_cache._merged_agents["m-1"]
     # The lock is gone: the read still takes nothing, and pushes over nothing nobody compared.
-    pulled = _machine_holds(merging, monkeypatch, older)
+    pulled = _machine_holds(merging, monkeypatch, older, readable=False)
     for _ in range(2):
         assert await remote_file_flow.pull_through("s-1", REL) == path.resolve()
-    await asyncio.gather(*list(remote_file_flow._repush_tasks), return_exceptions=True)
+    await asyncio.gather(*background.running(remote_file_flow.REPUSH_OWNER), return_exceptions=True)
     assert not pulled and path.read_bytes() == save
     push.assert_not_awaited()
     # The merge that can read it carries the save, and the path is an ordinary one again.
@@ -1400,7 +1464,7 @@ async def test_a_path_left_unread_with_both_sides_changed_keeps_both_for_the_mer
     captured: list = []
     real = recover_bin_store.capture
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda agent, rel, data, reason: captured.append(data) or real(agent, rel, data, reason))
+                        lambda agent, rel, data, reason, **kw: captured.append(bytes_of(data)) or real(agent, rel, data, reason, **kw))
     _manifest(merging, monkeypatch, {REL: (edit, time.time())})
     assert await _merge_now(merging) is True
     assert path.read_bytes() == edit and captured == [save]
@@ -1460,21 +1524,22 @@ async def test_a_save_after_the_manifest_is_not_pulled_over_and_the_next_merge_k
     path = merging.write(REL, base)
     sync_state_store.record_one("m-1", AGENT, REL, _h(base), 1.0)
     _manifest(merging, monkeypatch, {REL: (edit, 2.0)})
-    pulled = _machine_holds(merging, monkeypatch, edit)
+    pulled = _machine_holds(merging, monkeypatch, edit, mtime_ns=2_000_000_000)   # the copy its list named
     real = _save_before_apply(merging, path, save)
     captured: list = []
     real_capture = recover_bin_store.capture
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda agent, rel, data, reason: captured.append(data) or real_capture(agent, rel, data, reason))
+                        lambda agent, rel, data, reason, **kw: captured.append(bytes_of(data)) or real_capture(agent, rel, data, reason, **kw))
     assert await _merge_now(merging) is True
     assert not pulled and path.read_bytes() == save and not captured
     assert sync_state_store.get_one("m-1", AGENT, REL)[0] == _h(base)
-    # Nor does a read before the next merge take the machine's over it.
+    # Nor does a read before the next merge take the machine's over it: it compares,
+    # finds both changed and leaves the path. The merge its lane owes sees both
+    # changed: the platform is newer here, the machine's edit is kept.
     await remote_file_flow.pull_through("s-1", REL)
     assert not pulled and path.read_bytes() == save
-    # The next merge sees both changed: the platform is newer here, the machine's edit is kept.
     merging.layer._sync_apply = real
-    assert await _merge_now(merging) is True
+    assert await lane_mod.drain(10.0)
     assert path.read_bytes() == save and captured == [edit]
 
 
@@ -1638,3 +1703,14 @@ async def test_a_file_an_upload_brought_back_and_a_session_removed_is_recorded_a
         assert file_tombstones_store.get(AGENT, rel)["origin"] == "session-delete"
     finally:
         file_bookkeeping._scans.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_save_whose_push_kept_raising_is_one_to_keep(world):
+    """Nothing brings it now but a merge: a read there serves it, and should the
+    machine's copy win first, the save goes to the Recover bin."""
+    (config.AGENTS_DIR / AGENT / "workspace" / "x.md").write_bytes(b"a save")
+    lane = lane_mod._lane("m-1")
+    await lane_mod._gave_up(lane, (AGENT, "workspace/x.md"), lane_mod._Name(seq=1, first=1))
+    mark = remote_file_flow._platform_ahead[("m-1", AGENT, "workspace/x.md")]
+    assert mark["failed"] is True and mark["machine"] is None

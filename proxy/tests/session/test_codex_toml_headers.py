@@ -302,7 +302,7 @@ def test_config_toml_without_catalog_has_no_key_and_drops_a_stale_file(tmp_path)
 def test_config_toml_local_endpoint_env_key_only_when_keyed(tmp_path):
     from core.layers.codex.layer import _LOCAL_ENDPOINT_KEY_ENV
     cfg = _written_config(
-        tmp_path, local_endpoint="http://192.168.1.8:8080/v1", local_endpoint_keyed=True,
+        tmp_path, local_endpoint="http://192.168.1.30:8080/v1", local_endpoint_keyed=True,
     )
     assert cfg["model_providers"]["oto_local"]["env_key"] == _LOCAL_ENDPOINT_KEY_ENV
     assert _LOCAL_ENDPOINT_KEY_ENV != "CODEX_API_KEY"
@@ -399,14 +399,17 @@ def test_config_toml_hook_floor_and_shell_knobs(tmp_path):
 
 
 def test_session_without_oauth_drops_a_stale_auth_json(tmp_path):
-    # An API-key / local-endpoint session must not load a previous ChatGPT
-    # session's auth.json from the persistent CODEX_HOME (Codex loops on
-    # refreshing the stale, neutralized token).
-    (tmp_path / "auth.json").write_text('{"auth_mode": "chatgpt"}')
-    _Layer._drop_stale_auth_json(tmp_path)
-    assert not (tmp_path / "auth.json").exists()
-    _Layer._drop_stale_auth_json(tmp_path)              # already gone → no error
-    _Layer._drop_stale_auth_json(tmp_path / "absent")   # no dir → no error
+    # A local-endpoint session must not load a previous ChatGPT session's
+    # auth.json from its folder (Codex loops on refreshing the stale,
+    # neutralized token).
+    from services.engines.token_fanout import write_start_sign_in
+    home = tmp_path / ".codex" / "own" / "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text('{"auth_mode": "chatgpt"}')
+    write_start_sign_in(home, "auth.json", None, session_id=home.name)
+    assert not (home / "auth.json").exists()
+    write_start_sign_in(home, "auth.json", None, session_id=home.name)              # already gone
+    write_start_sign_in(tmp_path / "absent", "auth.json", None, session_id=home.name)  # no folder
 
 
 def test_config_toml_headless_carries_the_tools_approval_tables(tmp_path, monkeypatch):

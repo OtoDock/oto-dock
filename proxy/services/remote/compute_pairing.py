@@ -50,11 +50,13 @@ NOT_THIS_INSTALL = ("This install runs outside Docker, so a compute machine on a
 NO_IMAGE = ("This install was built from source. Set OTODOCK_REMOTE_COMPUTE_IMAGE to the image you load on "
             "its servers.")
 BAD_IMAGE = "OTODOCK_REMOTE_COMPUTE_IMAGE must name an image with a tag, like registry.example.com/otodock:7."
-#: The shape of the host service the install command writes: the options,
-#: mounts and environment it gives the container. They are the installed
-#: tool's, never the platform's word, so a change to them raises this number
-#: and a server whose host claims a lower one is paired again (its card says
-#: so). The lane that raises it adds the refusal at sign-in.
+#: The lowest shape of the host service the install command writes (the
+#: options, mounts and environment it gives the container) that the platform
+#: does not ask to pair again. They are the installed tool's, never the
+#: platform's word: the tool raises its own number with any change to them,
+#: and may be above this one. A server whose host claims a lower one is asked
+#: to pair again (its card says so); the lane that raises this number adds
+#: the refusal at sign-in.
 HOST_SHAPE = 1
 #: At most one "sign-in refused" notice per machine in this many seconds.
 NOTICE_EVERY_S = 15 * 60

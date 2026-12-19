@@ -22,7 +22,6 @@ from services.path_policy_v2 import (
     context_from_security,
     expand_tilde,
     is_other_user_tilde,
-    is_path_string,
     normalize_path,
     resolve_path_batch,
     resolve_path_for_session,
@@ -59,58 +58,6 @@ def _admin_remote_ctx(*, allow_full_fs: bool = True) -> PathPolicyContext:
         role="admin",
         placement=placement.PlacementCapabilities(kind=placement.KIND_ADMIN_REMOTE, machine_id="machine-xyz", home_dir="/home/svcuser", os_user="svcuser", user_dirs={"desktop": "/home/svcuser/Desktop"}, allow_full_fs=allow_full_fs, agents_dir="/home/svcuser/.oto-dock/agents", os="linux"),
     )
-
-
-# ---------------------------------------------------------------------------
-# Type detection
-# ---------------------------------------------------------------------------
-
-class TestIsPathString:
-    def test_unix_abs(self):
-        assert is_path_string("/etc/hosts") is True
-
-    def test_sandbox_virtual(self):
-        assert is_path_string("/users/alice/workspace/foo.png") is True
-
-    def test_tilde(self):
-        assert is_path_string("~/Desktop/foo.png") is True
-
-    def test_windows_drive(self):
-        assert is_path_string("C:/Users/dave/Desktop/foo.png") is True
-
-    def test_windows_drive_backslash(self):
-        assert is_path_string("C:\\Users\\dave\\Desktop\\foo.png") is True
-
-    def test_relative(self):
-        assert is_path_string("Desktop/foo.png") is True
-
-    def test_url_http(self):
-        assert is_path_string("http://example.com/foo.png") is False
-
-    def test_url_https(self):
-        assert is_path_string("https://example.com/foo.png") is False
-
-    def test_data_uri(self):
-        assert is_path_string("data:image/png;base64,iVBORw0KG...") is False
-
-    def test_template_dollar(self):
-        assert is_path_string("/users/${user}/workspace/x.png") is False
-
-    def test_template_double_brace(self):
-        assert is_path_string("/users/{{user}}/workspace/x.png") is False
-
-    def test_empty(self):
-        assert is_path_string("") is False
-
-    def test_long_base64_blob(self):
-        # 600 chars, no slash → likely base64
-        blob = "A" * 600
-        assert is_path_string(blob) is False
-
-    def test_long_with_slash_is_path(self):
-        # Longer than 500 but contains slash — still a path
-        long_path = "/very/" + ("nested/" * 100) + "file.txt"
-        assert is_path_string(long_path) is True
 
 
 # ---------------------------------------------------------------------------
@@ -764,9 +711,9 @@ class TestRelativeSessionAnchor:
         assert r.sandbox_relative == "/users/alice/workspace/downloads/x.png"
 
     def test_windows_remote_relative_resolves_through_virtual_anchor(self):
-        # Windows satellite (the efpolis shape): the relative path anchors
-        # at the VIRTUAL session cwd and translates to the satellite host
-        # form — never a direct join onto a C:\ path.
+        # Windows satellite: the relative path anchors at the VIRTUAL
+        # session cwd and translates to the satellite host form — never a
+        # direct join onto a C:\ path.
         from dataclasses import replace
         ctx = replace(
             _user_remote_ctx(

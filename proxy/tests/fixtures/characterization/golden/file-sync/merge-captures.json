@@ -1,0 +1,356 @@
+{
+ "a personal path": {
+  "case": {
+   "authors": {
+    "users/alice/workspace/own.md": "bob"
+   },
+   "base": {
+    "users/alice/workspace/own.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "users/alice/workspace/own.md",
+     "sha256:a",
+     100.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 200.0,
+     "path": "users/alice/workspace/own.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:b",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "platform",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": "bob",
+     "op": "pull",
+     "rel_path": "users/alice/workspace/own.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "an agent-scope session": {
+  "case": {
+   "authors": {
+    "workspace/shared.md": "bob"
+   },
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     200.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 100.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:a",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "workspace/shared.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "an unknown author": {
+  "case": {
+   "authors": {},
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     100.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 200.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:b",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "platform",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "workspace/shared.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "another person, the machine wins": {
+  "case": {
+   "authors": {
+    "workspace/shared.md": "bob"
+   },
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     100.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 200.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:b",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "platform",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": "bob",
+     "op": "pull",
+     "rel_path": "workspace/shared.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "another person, the platform wins": {
+  "case": {
+   "authors": {
+    "workspace/shared.md": "bob"
+   },
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     200.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 100.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:a",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "satellite",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": "alice",
+     "op": "push",
+     "rel_path": "workspace/shared.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the machine wins but may not write": {
+  "case": {
+   "authors": {
+    "workspace/shared.md": "bob"
+   },
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "viewer",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     100.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 200.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ },
+ "the same person": {
+  "case": {
+   "authors": {
+    "workspace/shared.md": "alice"
+   },
+   "base": {
+    "workspace/shared.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "clock_offset": 0.0,
+    "satellite_user": "alice",
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "workspace/shared.md",
+     "sha256:a",
+     100.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:b",
+     "mtime": 200.0,
+     "path": "workspace/shared.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:b",
+     "capture_based": true,
+     "capture_free_only": false,
+     "capture_reason": "conflict",
+     "capture_side": "platform",
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": "alice",
+     "op": "pull",
+     "rel_path": "workspace/shared.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": []
+  }
+ }
+}

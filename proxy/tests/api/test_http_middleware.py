@@ -211,7 +211,8 @@ def test_the_app_proxy_reads_its_own_body():
 
 def test_the_per_route_caps():
     backstop = config.MAX_REQUEST_BODY_BYTES
-    assert middleware.body_cap("POST", "/v1/upload") == (backstop, True)
+    whole = config.UPLOAD_ONE_REQUEST_MAX_BYTES + 64 * 1024
+    assert middleware.body_cap("POST", "/v1/upload") == (whole, True)
     assert middleware.body_cap("PUT", "/v1/upload/chunked/AbC_-1/3") == (
         config.UPLOAD_CHUNK_BYTES + 64 * 1024, True)
     assert middleware.body_cap("POST", "/v1/hooks/images") == (64 * 1024 * 1024, True)
@@ -221,7 +222,8 @@ def test_the_per_route_caps():
     assert MAX_BODY_BYTES > config.MAX_JSON_BODY_BYTES
     assert middleware.body_cap("POST", "/v1/mcp-gateway/github/mcp") == (
         min(MAX_BODY_BYTES, backstop), True)
-    assert middleware.body_cap("POST", "/wopi/files/abc/contents") == (backstop, True)
+    assert middleware.body_cap("POST", "/wopi/files/abc/contents") == (whole, True)
+    assert middleware.body_cap("POST", "/v1/audio/transcribe") == (whole, True)
     from services.mcp.tool_listing import MAX_LISTING_BYTES
     assert middleware.body_cap("POST", "/v1/hooks/tool-start") == (4 * MAX_LISTING_BYTES, True)
     assert middleware.body_cap("POST", "/v1/webhooks/github/x")[1] is False
@@ -230,21 +232,35 @@ def test_the_per_route_caps():
     assert save == 6 * config.INLINE_TEXT_MAX_BYTES + 64 * 1024
 
 
+def test_a_body_read_whole_stops_at_its_bound_whatever_the_file_limit(monkeypatch):
+    """A one-request upload, a transcription and the editor's save are read
+    whole: their caps follow what one request carries, never the larger file
+    limit that pieces reach."""
+    monkeypatch.setattr(config, "MAX_REQUEST_BODY_BYTES", 2112 * 1024 * 1024)
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024 * 1024 * 1024)
+    for method, path in (("POST", "/v1/upload"), ("POST", "/v1/audio/transcribe"),
+                         ("POST", "/wopi/files/abc/contents"), ("POST", "/wopi/files/abc")):
+        assert middleware.body_cap(method, path) == (1024 * 1024 * 1024 + 64 * 1024, True), path
+
+
 def test_the_zip_install_cap_covers_the_handlers_own(monkeypatch):
     from api.mcp import mcps
     cap, _ = middleware.body_cap("POST", "/v1/admin/mcps/install")
     assert cap > mcps._MAX_UPLOAD_SIZE
 
 
-def test_the_file_save_cap_follows_an_unlimited_inline_setting(monkeypatch):
-    monkeypatch.setattr(config, "INLINE_TEXT_MAX_BYTES", 0)
-    cap, _ = middleware.body_cap("PUT", "/v1/agents/a/files/workspace/big.txt")
-    assert cap == config.MAX_REQUEST_BODY_BYTES
-
-
-def test_a_tier_set_to_zero_is_off(monkeypatch):
-    monkeypatch.setattr(config, "MAX_JSON_BODY_BYTES", 0)
-    assert middleware.body_cap("POST", "/v1/triggers")[0] == config.MAX_REQUEST_BODY_BYTES
+def test_a_cap_set_to_0_falls_back_to_what_one_request_carries(monkeypatch):
+    """A body read whole never reaches past one request's bound, also when
+    an install turned the inline limit or a tier off (0), whatever the
+    backstop allows."""
+    monkeypatch.setattr(config, "MAX_REQUEST_BODY_BYTES", 4096 * 1024 * 1024)
+    monkeypatch.setattr(config, "UPLOAD_ONE_REQUEST_MAX_BYTES", 1024 * 1024)
+    for key in ("INLINE_TEXT_MAX_BYTES", "MAX_JSON_BODY_BYTES", "MAX_AUTH_BODY_BYTES", "MAX_WEBHOOK_BODY_BYTES"):
+        monkeypatch.setattr(config, key, 0)
+    one = 1024 * 1024 + 64 * 1024
+    for method, path in (("PUT", "/v1/agents/a/files/workspace/big.txt"), ("POST", "/v1/agents"),
+                         ("POST", "/auth/login/local"), ("POST", "/v1/webhooks/github")):
+        assert middleware.body_cap(method, path)[0] == one, path
 
 
 # ── the body deadline ───────────────────────────────────────────────────────
@@ -581,6 +597,15 @@ def test_the_script_policy_rides_the_shell_only(path, expected):
         assert headers.get("content-security-policy") == "frame-ancestors 'none'"
 
 
+def test_the_shell_policy_grants_the_pdf_viewer_nothing_of_its_own():
+    # The dashboard's viewer draws PDFs with workers and decoders of its own
+    # address and no WebAssembly: the policy keeps exactly these words.
+    assert middleware.SHELL_SCRIPT_POLICY == (
+        "script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
+        "object-src 'none'; base-uri 'self'; report-uri /v1/csp-report"
+    )
+
+
 def test_a_route_policy_and_a_json_answer_carry_no_report_only_header():
     _, headers, _ = _drive("GET", "/", target=_html_app(own_policy="sandbox allow-scripts"))
     assert "content-security-policy-report-only" not in headers
@@ -692,3 +717,34 @@ def test_a_csp_report_logs_one_line_with_a_numeric_line_number(caplog):
 def test_a_large_csp_report_is_refused():
     status, _, _ = _drive("POST", "/v1/csp-report", chunks=20)
     assert status == 413
+
+
+def _wopi_request(path: str, token: str, headers: dict):
+    from starlette.requests import Request
+    raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+    return Request({"type": "http", "method": "POST", "path": path, "raw_path": path.encode(),
+                    "query_string": f"access_token={token}".encode(), "headers": raw})
+
+
+@pytest.mark.parametrize("ended_hours, exit_save, proof, valid", [
+    (0.1, True, True, True),     # the editor's last save, its pass ended moments ago
+    (23, True, True, True),
+    (25, True, True, False),     # past the day an ended pass is read for
+    (0.1, False, True, False),   # any other save with an ended pass
+    (0.1, True, False, False),   # no proof's headers
+])
+def test_the_editors_last_save_with_an_ended_pass_reaches_the_route(ended_hours, exit_save, proof, valid,
+                                                                    monkeypatch):
+    from api.media import wopi_access
+    from api.media.wopi import create_wopi_token, encode_file_id
+    from api.media.wopi_proof import _PROOF_HEADERS
+    monkeypatch.setattr(config, "WOPI_ACCEPT_UNSIGNED", False, raising=False)
+    monkeypatch.setattr(wopi_access, "_WOPI_TOKEN_TTL", -int(ended_hours * 3600))
+    rel = "agent-x/workspace/doc.docx"
+    token, _ = create_wopi_token(rel, "user-admin", "Admin", "edit", "agent-x")
+    headers = {h: "x" for h in _PROOF_HEADERS} if proof else {}
+    if exit_save:
+        headers["X-COOL-WOPI-IsExitSave"] = "true"
+    path = f"/wopi/files/{encode_file_id(rel)}/contents"
+    state = middleware.credential_state(_wopi_request(path, token, headers), {}, path)
+    assert (state == "valid") is valid

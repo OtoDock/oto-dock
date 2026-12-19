@@ -1,0 +1,161 @@
+{
+ "dropped": {
+  "attached": true,
+  "connected": false,
+  "dropped_recently": true,
+  "engines": [],
+  "in_grace": true,
+  "link_callback": [
+   "sat-char-1",
+   "sat-char-1"
+  ],
+  "machines": [],
+  "name": "sat-char",
+  "os": "",
+  "persisted": [
+   [
+    "status",
+    "sat-char-1",
+    "disconnected",
+    "<iso>"
+   ]
+  ],
+  "sent": [],
+  "tunnel": [
+   true,
+   0
+  ],
+  "version": ""
+ },
+ "session_queue": {
+  "attached": true,
+  "connected": true,
+  "dropped_recently": false,
+  "engines": [
+   "claude-code-cli",
+   "codex-cli"
+  ],
+  "in_grace": false,
+  "link_callback": [
+   "sat-char-1"
+  ],
+  "machines": [
+   "sat-char-1"
+  ],
+  "maxsize": 1000,
+  "name": "Studio",
+  "os": "linux",
+  "tunnel": [
+   true,
+   40100
+  ],
+  "version": "9.9.9"
+ },
+ "signed_in": {
+  "attached": false,
+  "connected": true,
+  "dropped_recently": false,
+  "engines": [
+   "claude-code-cli",
+   "codex-cli"
+  ],
+  "in_grace": false,
+  "link_callback": [
+   "sat-char-1"
+  ],
+  "machines": [
+   "sat-char-1"
+  ],
+  "name": "Studio",
+  "os": "linux",
+  "persisted": [
+   [
+    "status",
+    "sat-char-1",
+    "online",
+    "<iso>"
+   ],
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "active_sessions": 1,
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "local_tunnel_port": 40100,
+     "os": "linux",
+     "tunnel_ok": true
+    }
+   ]
+  ],
+  "sent": [],
+  "tunnel": [
+   true,
+   40100
+  ],
+  "version": "9.9.9"
+ },
+ "signed_in_again": {
+  "attached": true,
+  "connected": true,
+  "dropped_recently": false,
+  "engines": [
+   "claude-code-cli",
+   "codex-cli"
+  ],
+  "in_grace": false,
+  "link_callback": [
+   "sat-char-1",
+   "sat-char-1",
+   "sat-char-1"
+  ],
+  "machines": [
+   "sat-char-1"
+  ],
+  "name": "sat-char",
+  "os": "linux",
+  "persisted": [
+   [
+    "status",
+    "sat-char-1",
+    "online",
+    "<iso>"
+   ],
+   [
+    "caps",
+    "sat-char-1",
+    {
+     "active_sessions": 1,
+     "engines": [
+      "claude-code-cli",
+      "codex-cli"
+     ],
+     "installed_clis": [
+      "claude"
+     ],
+     "local_tunnel_port": 40100,
+     "os": "linux",
+     "tunnel_ok": true
+    }
+   ]
+  ],
+  "same_queue": true,
+  "tunnel": [
+   true,
+   40100
+  ],
+  "version": "9.9.9"
+ },
+ "stale_drop": {
+  "link_callback": [
+   "sat-char-1",
+   "sat-char-1"
+  ],
+  "persisted": []
+ }
+}

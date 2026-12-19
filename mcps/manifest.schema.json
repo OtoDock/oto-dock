@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.0.0/mcps/manifest.schema.json",
+  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.1.0/mcps/manifest.schema.json",
   "title": "OtoDock MCP package manifest",
   "description": "The catalog contract for the manifest.json of an OtoDock MCP package (OtoDock is a fair source project). It accepts every manifest the platform's parser (services/mcp/mcp_manifest_parse.py) and install gate (services/community/community_installer.py) accept, refuses what they refuse where JSON Schema can say it, and adds the community catalog's own rules: a git+ source pins a full commit, a remote source names its endpoint and a non-stdio transport. Unknown keys are allowed at the top level and in every block the parser leaves open: a catalog is additive.",
-  "$comment": "Custom annotation keywords. x-otodock-since: the platform release that first reads the field; an entry that gives the field a value (not null, empty or false) needs platform_min_version at least that release. x-otodock-floors (on server.source): a list of {pattern, since}; a value matching the pattern needs that release. Validators ignore both keywords.",
+  "$comment": "Custom annotation keywords. x-otodock-since: the platform release that first reads the field; an entry that gives the field a value (not null, empty or false) needs platform_min_version at least that release. x-otodock-floors (on server.source and a path's relative_anchor): a list of {pattern, since}; a value matching the pattern needs that release. Validators ignore both keywords.",
   "type": "object",
   "required": ["name", "label", "description", "version", "category", "server"],
   "additionalProperties": true,
@@ -242,6 +242,31 @@
           "server": {
             "required": ["docker_compose"],
             "properties": { "docker_compose": { "type": "string", "minLength": 1 } }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "_validate_manifest: proxy_callbacks only for a Docker tool the platform runs (a docker runtime, no remote source, a url_template on ${docker_mcp_host} or loopback, at most a port after it, then a path or the end). A host's letter case is not compared (not expressible): the schema asks for lower case.",
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "type": "object",
+            "required": ["proxy_callbacks"],
+            "properties": { "proxy_callbacks": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "required": ["runtime", "url_template"],
+            "properties": {
+              "runtime": { "$ref": "#/$defs/dockerRuntimeWord" },
+              "source": { "not": { "pattern": "^remote:" } },
+              "url_template": { "pattern": "^[A-Za-z][A-Za-z0-9+.-]*://(\\$\\{docker_mcp_host\\}|localhost|127\\.0\\.0\\.1|\\[::1\\])(:([0-9]+|\\$\\{port\\}))?(/|$)" }
+            }
           }
         }
       }
@@ -548,13 +573,20 @@
           "pattern": "^/[A-Za-z0-9_\\-/.]{0,199}$",
           "description": "A Docker tool's path that answers GET with {\"busy\": true} while it works on a job. The platform keeps the tool awake while it says so, for at most its tool_timeout_sec (30 minutes when none), then puts it to sleep as usual. A platform that does not read the key ignores it."
         },
+        "jobs": {
+          "x-otodock-since": "2.1.0",
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_.-]{1,128})$" },
+          "description": "A Docker tool's tools whose calls may go on as a job of the platform, or [\"*\"] for every tool. A call still running after two and a half minutes answers the agent that it runs on as a job; the platform keeps the call open, and its result comes back to the chat by itself. The tool declares the files it made in the answer's _meta[\"otodock/outputs\"], each written under its hidden temp name beside its place, and the platform gives them their names. Needs tool_timeout_sec of 180 or more."
+        },
         "url_template": {
           "type": "string",
           "description": "A container's base URL (http://${docker_mcp_host}:${port}) or a remote MCP's endpoint (https://mcp.vendor.com/mcp), whose host is its identity."
         },
         "proxy_callbacks": {
           "type": "boolean",
-          "description": "A Docker/HTTP MCP that calls back to the proxy hooks gets a per-session JWT. Not for community packages."
+          "description": "A Docker tool the platform runs whose server calls OtoDock back (the file callbacks, listen): its door adds a callback token to each call it forwards. Refused on any other package."
         },
         "service_name": {
           "type": "string",
@@ -580,7 +612,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3600,
-          "description": "Seconds one tool call of this server may take before the engine fails the call. Without it Codex allows 60 seconds and Claude Code 5 minutes of silence over HTTP. For a server whose tools run for minutes: a media generation, a document conversion, an install. A platform that does not read the key ignores it."
+          "description": "Seconds one tool call of this server may take before the engine fails the call. Without it Codex allows 60 seconds and Claude Code 5 minutes of silence over HTTP. Direct LLM allows 5 minutes. A phone call or a voice conversation on Direct LLM waits 5 minutes at most, an app's button 60 seconds. For a server whose tools run for minutes: a media generation, a document conversion, an install. A platform that does not read the key ignores it."
         },
         "starts": {
           "enum": ["first_call", "with_chat", "with_platform"],
@@ -645,10 +677,6 @@
         "fields": {
           "type": ["array", "null"],
           "items": { "$ref": "#/$defs/credentialField" }
-        },
-        "server_config_fields": {
-          "type": ["array", "null"],
-          "items": { "type": "object" }
         },
         "service_account": {
           "type": "boolean",
@@ -1448,7 +1476,10 @@
           "description": "In effect until an admin saves a value (1.8.0): a string as written, a number as its text, a bool as true/false; an empty string or any other type sets nothing."
         },
         "required": { "type": "boolean" },
-        "user_overridable": { "type": "boolean" },
+        "user_overridable": {
+          "type": "boolean",
+          "description": "Each person may set their own value on their own account of the tool, which an empty value hands back to the admin's. OtoDock accepts it only on a tool that starts its own program for each chat and keeps an account for each person, never on a password or a field of the person's account, a network target's address or a setting another package reads. Mark only what a person may choose for themselves, such as their own server's address. Never mark a limit an admin sets."
+        },
         "description": { "type": "string" }
       }
     },
@@ -1473,7 +1504,7 @@
     },
     "toolArgPaths": {
       "type": ["object", "null"],
-      "description": "Which tool arguments carry paths: {\"<tool>\": {\"<json_path>\": {mode, optional, relative_anchor}}}. json_path is a JSONPath subset: name, a.b, name[*] and their combinations.",
+      "description": "Which tool arguments carry paths: {\"<tool>\": {\"<json_path>\": {mode, optional, relative_anchor, web_address}}}. json_path is a JSONPath subset: name, a.b, name[*] and their combinations.",
       "propertyNames": { "minLength": 1 },
       "additionalProperties": {
         "type": "object",
@@ -1482,13 +1513,24 @@
         },
         "additionalProperties": {
           "type": "object",
+          "not": {
+            "properties": { "mode": { "const": "write" }, "web_address": { "const": true } },
+            "required": ["mode", "web_address"]
+          },
           "properties": {
             "mode": { "enum": ["read", "write"] },
             "optional": { "type": "boolean" },
+            "web_address": {
+              "$comment": "No x-otodock-since: an older release ignores the key and takes an address at every declared argument, so an entry can carry it to an install before its upgrade.",
+              "type": "boolean",
+              "description": "The argument also takes a web address (http or https), which the tool never opens as a file. Only with mode read. Without it every value is judged as a path."
+            },
             "relative_anchor": {
+              "description": "The folder a relative path of this argument is placed below: a sandbox path, or the word workspace for the session's own workspace folder. workspace:<folder> puts a bare file name into that folder of the workspace, where the tool saves one itself. Empty, the session's own root.",
+              "x-otodock-floors": [{ "pattern": "^workspace(:[A-Za-z0-9._-]{1,64})?$", "since": "2.1.0" }],
               "anyOf": [
                 { "$ref": "#/$defs/falsy" },
-                { "type": "string", "pattern": "^/" }
+                { "type": "string", "pattern": "^(/|workspace$|workspace:[A-Za-z0-9._-]{1,64}$)" }
               ]
             }
           }
@@ -1696,11 +1738,39 @@
                       "type": "array",
                       "minItems": 1,
                       "items": { "type": ["string", "number", "boolean", "null"] }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The argument is given and not empty.",
+                      "required": ["present"],
+                      "additionalProperties": false,
+                      "properties": { "present": { "const": true, "x-otodock-since": "2.1.0" } }
                     }
                   ]
                 }
               },
-              "multiply_by": { "type": "string" }
+              "multiply_by": {
+                "type": "string",
+                "description": "The argument whose number multiplies amount, its whole part, multiply_max at most. A missing or unreadable number, or one below 1, counts 1."
+              },
+              "multiply_max": {
+                "type": "integer",
+                "description": "The most any one number of this row counts: multiply_by's, and each of extra's (a list's length too). 1000 where the row names none. Needs multiply_by or extra.",
+                "minimum": 1,
+                "x-otodock-since": "2.1.0"
+              },
+              "extra": {
+                "type": "object",
+                "description": "Added on top of amount times multiply_by: each named argument's price times its number, or a list's length.",
+                "minProperties": 1,
+                "additionalProperties": { "type": "number", "minimum": 0 },
+                "x-otodock-since": "2.1.0"
+              },
+              "result_has": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Words the first sentence of the tool's answer must hold for the rule to apply."
+              }
             }
           }
         }

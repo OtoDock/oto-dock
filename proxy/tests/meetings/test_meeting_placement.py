@@ -1,4 +1,4 @@
-"""A meeting participant's placement (core-seams phase 7, D17).
+"""A meeting participant's placement.
 
 The builder resolves the participant's placement once — the FULL object
 gates the MCP set and the prompt — but its ``SecurityContext`` carries the
@@ -6,7 +6,7 @@ kind and the label only, exactly what it carried before the descriptor: a
 remote participant fail-closes satellite paths and device tools, is reached
 by neither live refresher nor the revocation check, and a Codex participant's
 sandbox mode ignores the machine's flag. Carrying the full object would open
-all five; that is the operator's decision, not this refactor's.
+all five.
 """
 
 from __future__ import annotations
@@ -183,6 +183,50 @@ def test_with_no_serving_machine_a_participant_is_refused(monkeypatch, engine):
     assert "mcp_placement" not in captured
 
 
+@pytest.mark.parametrize("connected", [True, False])
+def test_a_direct_llm_participant_of_an_agent_on_a_paired_computer_runs_on_otodocks_place(
+        monkeypatch, tmp_path, connected):
+    """The payer's engine is Direct LLM and the agent's place is a connected
+    paired computer: the participant is built on OtoDock's own place, as a
+    chat's and a task's run are. With a compute machine connected it starts,
+    its tools' exit on that machine; with none it is refused with the
+    sentence before its tools are built."""
+    from core.credentials import credential_exit
+    from core.layers.direct import layer as direct_layer
+    from services.engines.engine_resolution import Work
+    from services.mcp import mcp_session_config
+    from services.meetings import meeting_context as mc
+    from services.remote import remote_status
+    from storage import remote_store
+    from tests.execution.test_direct_on_compute import _start_world
+    captured: dict = {}
+    _stub(monkeypatch, captured)
+    _work(monkeypatch, Work("direct-llm", "m", True))
+    monkeypatch.setattr(remote_status, "serving_compute_machine",
+                        lambda *a, **k: {"id": "compute-1"} if connected else None)
+    monkeypatch.setattr(remote_store, "placement_of", lambda target, *a, compute=None, **k: (
+        _COMPUTE if compute else _FULL if target == "m-1" else placement.LOCAL_PLACEMENT))
+    meeting = {"scope": "user", "created_by": "alice-sub", "id": "mt-1"}
+    if not connected:
+        with pytest.raises(placement.NoComputeMachine) as refused:
+            asyncio.run(mc.build_meeting_agent_config("pa", meeting, "sess-1"))
+        assert str(refused.value) == placement.NO_COMPUTE_SENTENCE
+        assert "mcp_placement" not in captured
+        return
+    cfg = asyncio.run(mc.build_meeting_agent_config("pa", meeting, "sess-1"))
+    assert placement.is_local(cfg.execution_target) and cfg.execution_path == "direct-llm"
+    assert cfg.security_context.placement.machine_id == "compute-1"
+    real_attach = credential_exit.attach_sandbox
+    seen, _attached = _start_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(credential_exit, "attach_sandbox", real_attach)
+    exits: list = []
+    monkeypatch.setattr(mcp_session_config, "exit_machine_refusal",
+                        lambda machine: exits.append(machine.machine_id) or "no exit in this test")
+    cfg.sandbox_host_claude_dir = str(tmp_path)
+    asyncio.run(direct_layer.DirectLLMExecutionLayer()._start_session_impl("sess-1", cfg))
+    assert exits == ["compute-1"] and seen["machine_id"] == "compute-1"
+
+
 def test_the_meeting_build_judges_the_audience_with_the_participants_role(monkeypatch):
     """A Direct LLM participant's tools are this build's: the audience gate
     needs the role, which the manager's own build used to apply."""
@@ -256,3 +300,65 @@ def test_an_agent_scope_meeting_with_no_account_is_left_to_the_pool(monkeypatch)
     cfg = asyncio.run(mc.build_meeting_agent_config(
         "pa", {"scope": "agent", "created_by": "", "id": "mt-1"}, "sess-1"))
     assert cfg.subscription_id in ("", None)
+
+
+def _work(monkeypatch, work):
+    from services.engines import engine_resolution
+    asked: list = []
+
+    def _engine_of_work(agent, person):
+        asked.append((agent, person))
+        return work
+    monkeypatch.setattr(engine_resolution, "engine_of_work", _engine_of_work)
+    return asked
+
+
+def test_a_meeting_a_person_starts_runs_each_agent_on_that_persons_engine(monkeypatch):
+    """The engine and model of the payer's own AI engine on the agent, as a
+    task's run takes them, for every participant of a person's meeting."""
+    from services.engines.engine_resolution import Work
+    from services.meetings import meeting_context as mc
+    _stub(monkeypatch, {})
+    asked = _work(monkeypatch, Work("codex-cli", "gpt-6.2-sol", True))
+    cfg = asyncio.run(mc.build_meeting_agent_config(
+        "pa", {"scope": "user", "created_by": "alice-sub", "id": "mt-1"}, "sess-1"))
+    assert (cfg.execution_path, cfg.model) == ("codex-cli", "gpt-6.2-sol")
+    assert asked == [("pa", "alice-sub")]
+
+
+def test_an_agents_own_meeting_runs_on_its_default_engine(monkeypatch):
+    from services.meetings import meeting_context as mc
+    _stub(monkeypatch, {})
+    cfg = asyncio.run(mc.build_meeting_agent_config(
+        "pa", {"scope": "agent", "created_by": "pa", "id": "mt-2"}, "sess-2"))
+    assert (cfg.execution_path, cfg.model) == ("claude-code-cli", "m")
+
+
+def test_a_participant_started_again_keeps_its_engine(monkeypatch):
+    """A start again builds on the engine and model its session ran on, so it
+    resumes its own conversation: nothing is resolved again."""
+    from services.meetings import meeting_context as mc
+    _stub(monkeypatch, {})
+    asked = _work(monkeypatch, None)
+    cfg = asyncio.run(mc.build_meeting_agent_config(
+        "pa", {"scope": "user", "created_by": "alice-sub", "id": "mt-3"}, "sess-3",
+        kept=("codex-cli", "gpt-6.2-sol")))
+    assert (cfg.execution_path, cfg.model) == ("codex-cli", "gpt-6.2-sol") and asked == []
+
+
+def test_a_restart_passes_the_engine_its_session_ran_on(monkeypatch):
+    from services.meetings import meeting_sessions as ms
+    seen: dict = {}
+
+    async def _build(agent, meeting, sid, *, kept=None):
+        seen["kept"] = kept
+        return SimpleNamespace(execution_path=kept[0], model=kept[1], security_context=None,
+                               execution_target="", mcp_config_path="")
+
+    async def _start(agent, sid, held_on, cfg):
+        return None                                  # the session came back
+    monkeypatch.setattr(ms, "build_meeting_agent_config", _build)
+    monkeypatch.setattr(ms, "_start_participant", _start)
+    monkeypatch.setitem(ms._meeting_session_engines, "sess-4", ("codex-cli", "gpt-6.2-sol"))
+    asyncio.run(ms._restart_participant({"id": "mt-4"}, "pa", "sess-4", SimpleNamespace()))
+    assert seen["kept"] == ("codex-cli", "gpt-6.2-sol")

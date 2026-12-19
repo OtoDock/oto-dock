@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from core import placement
 from core.engine import Engine
-from core.execution_layer import ExecutionLayer, LayerCapabilities
+from core.execution_layer import RECONNECT_WAIT_S, ExecutionLayer, LayerCapabilities
 from core.layers.cli import CLIExecutionLayer
 from core.layers.codex import CodexCLIExecutionLayer
 from core.layers.direct import DirectLLMExecutionLayer
@@ -110,6 +110,12 @@ def _iter_session_holders() -> list[ExecutionLayer]:
     return layers
 
 
+def holding_layers() -> list[ExecutionLayer]:
+    """The layers that hold sessions: the machines' and the proxy's own."""
+    remote = [_remote_layer] if _remote_layer is not None else []
+    return [*remote, *holding_engines().values()]
+
+
 def find_layer_for_session(session_id: str) -> ExecutionLayer | None:
     """The layer holding ``session_id``, or None.
 
@@ -161,6 +167,31 @@ def live_session(session_id: str) -> LiveSession | None:
     return LiveSession(holder, machine,
                        linked=bool(machine) and get_connection_manager().is_connected(machine),
                        grace=remote.is_session_grace_held(session_id))
+
+
+def reconnecting(session_id: str) -> bool:
+    """A machine's reconnect grace holds the session: it is coming back, so
+    nothing of it is dropped and it is not started a second time."""
+    live = live_session(session_id)
+    return live is not None and live.grace
+
+
+async def wait_reconnect(session_id: str, *, timeout: float = RECONNECT_WAIT_S) -> bool:
+    """Wait, at most ``timeout`` seconds, for a session whose machine is
+    reconnecting, on the layer that holds it: True when it is alive again.
+    At once when its machine is not reconnecting, or nothing holds it. The
+    caller reads the session again after it: a close or a start may have
+    run meanwhile."""
+    live = live_session(session_id)
+    return live is not None and bool(await live.layer.wait_session_reconnect(session_id, timeout=timeout))
+
+
+async def alive_holder(session_id: str) -> ExecutionLayer | None:
+    """The layer that holds the session while it says the session is alive,
+    None for one nobody holds or whose process is gone: the layer to act on
+    a running session through, whatever layer a socket has in hand."""
+    live = live_session(session_id)
+    return live.layer if live is not None and await live.layer.is_session_alive(session_id) else None
 
 
 def compute_placement_for(execution_path: str, *, prefer: str = "",
@@ -225,7 +256,7 @@ def _compute_holds(live: LiveSession, session_id: str) -> bool:
     return bool(pl is not None and pl.kind == placement.KIND_COMPUTE and pl.machine_id == live.machine_id)
 
 
-def no_compute_for(chat: dict, *, held: bool = True) -> bool:
+def no_compute_for(chat: dict, *, held: bool = True, person: str | None = None) -> bool:
     """Whether the chat is the platform's and no compute machine can take a
     session of it now: what its builders would refuse
     (``remote_status.compute_row_for``). A chat on a paired computer, and
@@ -233,20 +264,34 @@ def no_compute_for(chat: dict, *, held: bool = True) -> bool:
     included, or its terminal runs), answer for themselves. ``held=False``
     asks for the machine alone: a session a machine that is away still
     holds does not answer for the chat (a spoken turn, which cannot wait
-    for that machine). Synchronous: callers run it on the store's
-    executor."""
+    for that machine). ``person``: the sub a start of a chat with no
+    session yet is built for, as the dashboard builds it, on the place of
+    ``config_builder.fresh_start_target`` (its row holds the column's
+    default until a start records one); with none, the row's pin is read,
+    as a key's turn builds such a chat. A chat whose engine runs on the
+    platform's place alone (``remote_status.engine_place``) is the
+    platform's whatever its row or its start would name, as its builders
+    place it. Synchronous: callers run it on the store's executor."""
     from core.session import interactive_registry
     from services.remote import remote_status
-    if not placement.is_local(chat.get("execution_target")):
+    agent = chat.get("agent") or ""
+    path = resolve_execution_path(agent, chat.get("execution_path") or "")
+    engine_only = remote_status.engine_place(path)
+    if not engine_only and not placement.is_local(chat.get("execution_target")):
         return False
     sid = chat.get("session_id") or ""
     if held and sid and live_session(sid) is not None:
         return False
     if held and interactive_registry.find_live_for_chat(chat.get("id") or "") is not None:
         return False
+    if person is not None and not sid and not engine_only:
+        from auth.providers import acting_role_of
+        from core.config.config_builder import fresh_start_target
+        target, _reason = fresh_start_target(chat.get("id") or "", agent, person or None,
+                                             acting_role_of(person, agent))
+        if not placement.is_local(target):
+            return False
     place = remote_status.chat_place(chat)
-    agent = chat.get("agent") or ""
-    path = resolve_execution_path(agent, chat.get("execution_path") or "")
     return compute_placement_for(path, prefer=place.machine, shared_folder=place.shared,
                                  agent=place.agent_for(agent)) is None
 
@@ -303,15 +348,11 @@ def release_unheld(session_id: str) -> None:
     permission state, the broker's secrets, its subscription seat and its
     slot. The work a layer's ``close_session`` does after its own pool's
     close, for a caller whose session has no layer left to close it on (a
-    pre-warm a pool dropped, a victim that ended by itself)."""
-    from core.concurrency import release_chat_slot
-    from core.credentials import mcp_broker
-    from core.session.session_state import cleanup_session_permission_state
-    from services.engines.subscription_pool import release_subscription
-    cleanup_session_permission_state(session_id)
-    mcp_broker.purge_session(session_id)
-    release_subscription(session_id)
-    release_chat_slot(session_id)
+    pre-warm a pool dropped). A start of the id in flight, or a record that
+    owns by now, keeps what it registered."""
+    from core.session import session_closing, session_state
+    session_state.forget_parts(session_id, None, session_state.get_session_security(session_id))
+    session_closing.release_held(session_id)
 
 
 def engine_layer_for_session(session_id: str) -> Engine | None:
@@ -467,9 +508,9 @@ def get_execution_layer(
         # that no layer claims is a configuration error, and the caller must
         # see it.
         raise UnknownExecutionPath(
-            f"Agent '{agent_name}' is configured with execution_path "
-            f"'{execution_path}', which no AI engine is registered for. "
-            f"Known engines: {', '.join(sorted(_ENGINES))}."
+            f"The agent {agent_name} is set to the engine {execution_path}, "
+            "which this install does not have. "
+            f"The engines it has: {', '.join(sorted(_ENGINES))}."
         )
     # The platform's place with no compute placement: the platform starts no
     # session of a process engine itself, so there is no layer to answer.
@@ -498,8 +539,8 @@ def get_layer_by_path(execution_path: str) -> Engine:
     layer = _ENGINES.get(execution_path)
     if not layer:
         raise UnknownExecutionPath(
-            f"No AI engine is registered for execution_path "
-            f"'{execution_path}'. Known engines: {', '.join(sorted(_ENGINES))}."
+            f"This install has no AI engine called {execution_path}. "
+            f"The engines it has: {', '.join(sorted(_ENGINES))}."
         )
     return layer
 

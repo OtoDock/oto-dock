@@ -1,4 +1,4 @@
-import { RUN_STATUS, type RunStatus } from '../lib/status/run'
+import { RUN_STATUS, runStatusWord, type RunStatus } from '../lib/status/run'
 import { MEETING_STATUS, type MeetingStatus } from '../lib/status/meeting'
 import { Badge } from './ui/SettingsControls'
 import type { BADGE_TONE } from './ui/classes'
@@ -13,6 +13,7 @@ const STATUS_TONE: Record<RunStatus | MeetingStatus, keyof typeof BADGE_TONE> = 
   running: 'info',
   completed: 'success',
   failed: 'danger',
+  // A run a person stopped: grey, which no other run's status takes.
   cancelled: 'neutral',
   limit_exceeded: 'warning',
   // The meeting (lib/status/meeting.ts); pending and failed share the run's rows
@@ -29,7 +30,7 @@ export default function StatusBadge({ status }: { status: Status }) {
       {(status === RUN_STATUS.RUNNING || status === MEETING_STATUS.ACTIVE) && (
         <span className={`w-2 h-2 rounded-full animate-pulse ${status === MEETING_STATUS.ACTIVE ? 'bg-accent-agent-solid' : 'bg-status-info-solid'}`} />
       )}
-      {status === RUN_STATUS.PENDING ? 'queued' : status}
+      {runStatusWord(status)}
     </Badge>
   )
 }

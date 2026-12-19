@@ -3,7 +3,7 @@ import { useState } from 'react'
 import type { TargetMismatch } from '../../store/chatStore'
 import { placePhrase, useChatTargets } from '../../api/remoteMachines'
 import { isLocalTarget } from '../../lib/placement'
-import { loadDismissed, recordDismissed } from '../../lib/chatNoticeDismissals'
+import { loadDismissed, recordDismissed } from '../../lib/chat/chatNoticeDismissals'
 import { ChatTargetsMenu } from './RunsOnChip'
 
 interface Props {
@@ -26,7 +26,7 @@ const BUTTON = 'ml-auto shrink-0 px-2 py-1 rounded-control border border-current
 // Persistent (until X'd) notice that this chat is pinned to an execution
 // target different from where the agent's NEW chats run, with the "move it"
 // escape hatch: the chat's places as a menu (the chip's). Dismissal is
-// sticky per resolved target (lib/chatNoticeDismissals): the same mismatch
+// sticky per resolved target (lib/chat/chatNoticeDismissals): the same mismatch
 // never re-shows, a NEW resolved target shows once again — and it only hides
 // the banner; the chip and the sidebar kebab keep the move reachable. A
 // place a person chose (`place_chosen` in the chat's targets answer) is no

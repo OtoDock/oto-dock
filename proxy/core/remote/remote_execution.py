@@ -29,16 +29,20 @@ import logging
 from contextlib import asynccontextmanager
 
 from core import file_commit, placement
-from core.execution_layer import ExecutionLayer, LayerCapabilities
-from core.permission_modes import AUTO_REVIEW_MODE
+from core.background import spawn
+from core.execution_layer import SOUND_ENGINE, ExecutionLayer, LayerCapabilities
+from core.permission_modes import AUTO_REVIEW_MODE, PLAN_MODE
 from core.remote.satellite_connection import SatelliteConnectionManager
 from core.remote.tunnel_state import session_port_moved
-from core.session import key_rows, session_closing
+from core.session import session_closing
 from core.session.session_state import (
     clear_starting,
-    forget_session,
+    forget_closed,
+    forget_parts,
     get_session_mode,
+    get_session_security,
     mark_closing,
+    recorded_session_mode,
     resolve_permission,
     set_session_mode,
 )
@@ -117,11 +121,13 @@ class RemoteExecutionLayer(
     def is_spawning(self, session_id: str) -> bool:
         return session_id in self._spawning
 
-    async def _insert_session(self, info: RemoteSessionInfo) -> None:
+    async def _insert_session(self, info: RemoteSessionInfo, *, token_minted_at: int = 0) -> None:
         """Hold ``info`` as its session's record. A record already held under
         the id (a re-warm of a live session, a session adopted while this
         start ran) has its engine state ended first: its router reads a queue
-        nothing feeds any more."""
+        nothing feeds any more. Its process ends, so its token's floor is
+        renewed to the new start's mint (``token_minted_at``). A live
+        terminal of the id declines it (``SessionHeld``)."""
         prior = self._sessions.get(info.session_id)
         if prior is not None and prior is not info:
             try:
@@ -129,7 +135,26 @@ class RemoteExecutionLayer(
             except Exception:
                 logger.exception("Insert of %s: the replaced record's state did not close",
                                  info.session_id[:8])
+        if session_closing.terminal_holds(info.session_id):
+            # One live record per id: a terminal of the id registered while
+            # this start ran. The look is the last step before the write; the
+            # start's undo ends its process and its queue.
+            try:
+                await self._adapter(info).close_state(info)
+            except Exception:
+                logger.exception("Insert of %s: the declined record's state did not close",
+                                 info.session_id[:8])
+            from core.session.dead_session import SessionHeld
+            raise SessionHeld(info.session_id)
         self._sessions[info.session_id] = info
+        if prior is not None and prior is not info:
+            from core.session import session_state
+            session_state.renew_life(info.session_id, info.mode, token_minted_at)
+        if prior is not None and prior is not info and prior.machine_id != info.machine_id:
+            # The program ends a stale object of the id at its own new start.
+            # On another machine no record names the process any more.
+            spawn(self.close_unadopted(prior.machine_id, info.session_id, prior.incarnation),
+                  name="close_replaced", owner="remote_execution")
 
     # --- ExecutionLayer interface: control surface ---
 
@@ -137,10 +162,12 @@ class RemoteExecutionLayer(
                               incarnation: str = "") -> None:
         """End a process a satellite reported after a restart that the
         platform does not take back (closed on purpose, or placed on another
-        machine). Only the satellite's process: nothing of the session's
-        state here is touched, since it may belong to the session on its own
-        machine. ``incarnation`` (the report's) makes the satellite close only
-        the object it reported, never one a later start put under the id."""
+        machine), or that a start or an insert left with no record. Only the
+        satellite's process: nothing of the session's state here is touched,
+        since it may belong to the session on its own machine.
+        ``incarnation`` (the report's, or the start's ack's) makes the
+        satellite close only that object, never one a later start put under
+        the id."""
         frame = {"type": "close_session", "session_id": session_id}
         if incarnation:
             frame["incarnation"] = incarnation
@@ -153,24 +180,29 @@ class RemoteExecutionLayer(
         info = self._sessions.pop(session_id, None)
         if not info:
             return
-        # A start of this id waits for the lines below: they clear by id.
+        # A start of this id waits for the lines below. One that went on
+        # beside them (a close past its bound), or was in flight before, owns
+        # what is kept by the id: each step asks (``session_closing``).
         with session_closing.closing(session_id):
             await self._close_popped(session_id, info)
 
     async def _close_popped(self, session_id: str, info: RemoteSessionInfo) -> None:
         """The close of a record already taken out of the registry. Whatever
-        fails on the way, the seat and the slot go back."""
+        fails on the way, the seat and the slot go back, and a close its
+        caller cut forgets what is kept by the id as its own end would: the
+        machine's next report never takes the session back."""
+        ctx = get_session_security(session_id)   # the outputs' place, read while it is the session's
         try:
-            await self._close_steps(session_id, info)
+            await self._close_steps(session_id, info, ctx)
+        except BaseException:
+            forget_parts(session_id, info, ctx)
+            raise
         finally:
-            from services.engines.subscription_pool import release_subscription
-            release_subscription(session_id)
-            from core.concurrency import release_chat_slot
-            release_chat_slot(session_id)
+            session_closing.release_held(session_id, info)
 
-    async def _close_steps(self, session_id: str, info: RemoteSessionInfo) -> None:
-        await self.release_prompt_before_close(session_id, info)
-        key_rows.forget_session(session_id)
+    async def _close_steps(self, session_id: str, info: RemoteSessionInfo, ctx) -> None:
+        if session_closing.alone(session_id, info):
+            await self.release_prompt_before_close(session_id, info)
         mark_closing(session_id)
         clear_starting(session_id)
         info.alive = False
@@ -179,51 +211,47 @@ class RemoteExecutionLayer(
         # is left waiting on an orphaned queue and every still-pending
         # background sub-agent and terminal is resolved.
         await self._adapter(info).close_state(info)
-        try:
-            await self._cm.send_command(info.machine_id, {
-                "type": "close_session",
-                "session_id": session_id,
-            }, timeout=15.0)
-        except Exception as e:  # noqa: BLE001  # the satellite close must not skip the slot release below
-            logger.warning("Remote close failed: %s", e)
+        await self._end_process(session_id, info)
         # Keep the cached heartbeat count roughly honest between heartbeats —
         # the capacity pre-check + eviction loop read it (see
         # debit_reported_session).
         self._cm.debit_reported_session(info.machine_id)
-        self._cm.remove_session_queue(info.machine_id, session_id)
+        later = self._sessions.get(session_id)
+        if not session_closing.queue_is_a_starts(session_id) and (
+                later is None or later.machine_id != info.machine_id):
+            self._cm.remove_session_queue(info.machine_id, session_id)
         # The context's removal is on disk before the close goes on: a crash
         # after the close never lets this machine's report take it back.
-        await forget_session(session_id)
+        await forget_closed(session_id, info, ctx)
         if info.prompt_file:
             # The compute session's own prompt file: another session of the
             # folder keeps its own. Removed beneath its root, never by path.
-            from core.layers.cli.spawn import remove_prompt_file
             with contextlib.suppress(OSError):
-                await file_commit.run_in("session-homes", remove_prompt_file, info.prompt_file)
+                await file_commit.run_in("session-homes", self._drop_prompt_file, session_id, info)
         from core.sandbox.session_config_dir import close_session_home
         await file_commit.run_in("session-homes", close_session_home, session_id)
+        await session_closing.end_strangers(session_id, info)
 
-        # Purge the remote-file-flow cache for this session (per-session dir
-        # under AGENTS_DIR/.remote-host-cache/). Must come AFTER _sessions.pop so
-        # is_remote_session() on any in-flight hook returns False.
-        try:
-            from core.remote import remote_file_flow
-            remote_file_flow.cleanup_session(session_id)
-        except Exception as e:  # noqa: BLE001  # the host cache purge must not skip the slot release below
-            logger.warning("remote_file_flow cleanup failed: %s", e)
+    @staticmethod
+    def _drop_prompt_file(session_id: str, info: RemoteSessionInfo) -> None:
+        from core.layers.cli.spawn import remove_prompt_file
+        if session_closing.free(session_id, info):
+            remove_prompt_file(info.prompt_file)
 
-        # Purge any per-session `outputs` subdirectories (e.g. camoufox
-        # screenshots under workspace/.screenshots/{session_id}/).
+    async def _end_process(self, session_id: str, info: RemoteSessionInfo) -> None:
+        """The close frame of a record: it names the object the machine
+        started, so a later start's under the id is never ended by it. A record
+        that names none closes by the id, and only while no later record or
+        start of the id may be what the machine holds."""
+        frame = {"type": "close_session", "session_id": session_id}
+        if info.incarnation:
+            frame["incarnation"] = info.incarnation
+        elif session_id in self._sessions or session_closing.start_in_flight(session_id):
+            return
         try:
-            from core.session import session_state
-            from services.mcp import mcp_output_relocation
-            ctx = session_state.get_session_security(session_id)
-            if ctx is not None:
-                mcp_output_relocation.cleanup_session(
-                    session_id, ctx.agent, ctx.username,
-                )
-        except Exception as e:  # noqa: BLE001  # output cleanup must not skip the subscription and slot release
-            logger.warning("mcp_output_relocation cleanup failed: %s", e)
+            await self._cm.send_command(info.machine_id, frame, timeout=15.0)
+        except Exception as e:  # noqa: BLE001  # the satellite close must not skip the slot release below
+            logger.warning("Remote close failed: %s", e)
 
     async def respond_permission(
         self, session_id: str, request_id: str, approved: bool,
@@ -256,11 +284,14 @@ class RemoteExecutionLayer(
         self, session_id: str, request_id: str, approved: bool, tool_input: dict,
     ) -> None:
         """The satellite writes the answer into the CLI's stdin as given:
-        ``response`` carries it in the shape the CLI parses."""
+        ``response`` carries it in the shape the CLI parses. An allow that
+        moves the CLI to another mode (a plan's exit) is what the engine
+        runs from then on (``info.mode``)."""
         info = self._sessions.get(session_id)
         if info is None:
             return
-        from core.session.engine_prompts import answer_frame
+        from core.session.engine_prompts import answer_frame, mode_the_answer_sets
+        moves_to = mode_the_answer_sets(request_id) if approved else ""
         await self._cm.send_fire_and_forget(info.machine_id, {
             "type": "control_response",
             "session_id": session_id,
@@ -268,6 +299,8 @@ class RemoteExecutionLayer(
             "approved": approved,
             "response": answer_frame(request_id, approved, tool_input)["response"],
         })
+        if moves_to:
+            info.mode = moves_to
 
     async def change_model(self, session_id: str, model: str) -> None:
         """The model change reaches the satellite in the engine's shape
@@ -283,18 +316,43 @@ class RemoteExecutionLayer(
 
     async def change_mode(self, session_id: str, mode: str) -> None:
         """The proxy-side gate verdict follows the new mode at once
-        (``set_session_mode``); the engine's own mode reaches the satellite
+        (``set_session_mode``). The engine's own mode reaches the satellite
         in the engine's shape (Claude's stdin control frame; Codex's sandbox
         mode, which its satellite twin re-derives approvalPolicy from and
-        rebuilds the per-turn sandboxPolicy with)."""
+        rebuilds the per-turn sandboxPolicy with) at once, unless a reply runs
+        on an engine that cannot take it then (``takes_mode_during_reply``),
+        or on an engine in Plan (sent it, or entered by its own tool) or whose
+        mode is not known (a session taken back): an engine leaves Plan only
+        with the plan's own answer or at its next reply, so a refused plan's
+        edits stay out of the reply that refused it. Held, it is sent at the
+        next reply's start (``sync_engine_mode``)."""
         info = self._sessions.get(session_id)
         if not info:
             return
-        info.mode = mode
         set_session_mode(session_id, mode)
-        await self._adapter(info).control_request(
-            info, self._cm, "set_permission_mode", mode=mode,
-        )
+        adapter = self._adapter(info)
+        if info.turn_active and (not adapter.takes_mode_during_reply
+                                 or info.mode in ("", PLAN_MODE)):
+            logger.info("Remote session %s: mode %s held for the next reply (the engine runs %s)",
+                        session_id[:8], mode, info.mode or "an unknown mode")
+            return
+        info.mode = mode
+        logger.info("Remote session %s: mode %s sent to the engine", session_id[:8], mode)
+        await adapter.control_request(info, self._cm, "set_permission_mode", mode=mode)
+
+    async def sync_engine_mode(self, info: RemoteSessionInfo) -> None:
+        """At a reply's start: the engine is sent the session's recorded mode
+        when it runs another (a pick held during a reply, a refused plan, a
+        session taken back after a restart). Every start records its mode, so
+        a task's or a call's reply finds the mode it started in and is sent
+        nothing; a session that records none is left as it started."""
+        recorded = recorded_session_mode(info.session_id)
+        if not recorded or recorded == info.mode:
+            return
+        logger.info("Remote session %s: mode %s sent at the reply's start (the engine ran %s)",
+                    info.session_id[:8], recorded, info.mode or "an unknown mode")
+        info.mode = recorded
+        await self._adapter(info).control_request(info, self._cm, "set_permission_mode", mode=recorded)
 
     async def reenter_review(self, session_id: str) -> bool:
         """The engine's review re-entered on the satellite while the session
@@ -355,12 +413,15 @@ class RemoteExecutionLayer(
             return capabilities_for_path(info.execution_path)
         from core.session import interactive_session
         isess = interactive_session.get(session_id) if session_id else None
-        if isess is not None and not placement.is_local(isess.target):
+        if isess is not None:
             return capabilities_for_path(isess.execution_path)
         return self.capabilities
 
     def owns_session(self, session_id: str) -> bool:
         return session_id in self._sessions
+
+    def record_of(self, session_id: str) -> object | None:
+        return self._sessions.get(session_id)
 
     def canonical_tool_name(self, session_id: str, native: str) -> str:
         """The engine behind the session answers (a placement has no tool
@@ -454,6 +515,24 @@ class RemoteExecutionLayer(
             return False
         from core.session.start_context import fence_turn
         return await self._adapter(info).steer(info, self._cm, fence_turn(text))
+
+    def hears_recording(self, session_id: str, files: list[dict]) -> bool:
+        """The engine's own answer for a REMOTE headless session
+        (``RemoteEngineAdapter.hears_recording``); a session this layer does
+        not hold hears nothing."""
+        info = self._sessions.get(session_id)
+        if not info or not files:
+            return False
+        return self._adapter(info).hears_recording(info, files)
+
+    async def sound_refusal(self, session_id: str) -> str:
+        """The engine's own answer for a REMOTE headless session
+        (``RemoteEngineAdapter.sound_refusal``); a session this layer does
+        not hold takes no sound."""
+        info = self._sessions.get(session_id)
+        if not info:
+            return SOUND_ENGINE
+        return await self._adapter(info).sound_refusal(info)
 
     async def compact(self, session_id: str) -> dict | None:
         """Manual context compaction for a REMOTE headless session — the

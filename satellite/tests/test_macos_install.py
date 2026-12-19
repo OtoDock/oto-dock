@@ -59,8 +59,61 @@ def test_the_plist_carries_that_path_and_starts_in_the_desktop_session():
     assert "<key>PATH</key><string>$(macos_daemon_path)</string>" in plist
     assert 'launchctl bootstrap "gui/$UID_NUM" "$PLIST_FILE"' in TEXT
     # `launchctl load` from an SSH pairing lands the job outside the desktop
-    # session: only the no-desktop fallback uses it.
-    assert "launchctl load \"$PLIST_FILE\"" in TEXT.split('launchctl print "gui/$UID_NUM"')[-1]
+    # session: only the no-desktop try uses it.
+    assert 'launchctl load "$PLIST_FILE"' in TEXT.split('launchctl print "gui/$UID_NUM"')[-1]
+
+
+_STEP7_LOAD = TEXT[TEXT.index('    if launchctl print "gui/$UID_NUM" >/dev/null 2>&1; then'):
+                   TEXT.index('\nelse\n    warn "Could not install system service')]
+
+
+@pytest.mark.parametrize("desktop, loads", [(True, True), (False, True), (False, False)])
+def test_with_nobody_at_the_screen_the_install_tries_the_background_and_ends_clean(tmp_path, desktop, loads):
+    """With someone at the screen the satellite starts in their desktop session.
+    With nobody there the install tries the background start quietly, as a macOS
+    that allows it starts the satellite at once. Where macOS refuses (27 exits
+    134), the pairing is complete on disk, so the install ends clean with one
+    sentence, and launchd starts the satellite at the next sign-in."""
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    (fakes / "launchctl").write_text(
+        '#!/bin/sh\necho "launchctl $*" >> "$CALLS"\n'
+        'case "$1" in print) [ "$DESKTOP" = yes ]; exit $? ;; load) [ "$LOADS" = yes ] || exit 134 ;;'
+        ' list) [ "$LOADS" = yes ]; exit $? ;; esac\nexit 0\n')
+    (fakes / "launchctl").chmod(0o755)
+    calls = tmp_path / "calls.log"
+    calls.touch()
+    script = ('ok() { echo "[OK] $*"; }; warn() { echo "[WARN] $*"; }; err() { echo "[ERROR] $*" >&2; }\n'
+              'macos_stop_job() { :; }\nUID_NUM=501\nLAUNCHD_LABEL=com.otodock.satellite\nPLIST_FILE=/tmp/x.plist\n'
+              + _STEP7_LOAD + "\necho end\n")
+    out = _bash(script, PATH=f"{fakes}:/usr/bin:/bin", CALLS=str(calls), DESKTOP="yes" if desktop else "no",
+                LOADS="yes" if loads else "no")
+    logged = calls.read_text().splitlines()
+    assert out.endswith("end")
+    if desktop:
+        assert logged == ["launchctl print gui/501", "launchctl bootstrap gui/501 /tmp/x.plist"]
+        assert "in your desktop session" in out
+    elif loads:
+        assert logged == ["launchctl print gui/501", "launchctl load /tmp/x.plist", "launchctl list com.otodock.satellite"]
+        assert "[OK] launchd service installed and started" in out and "starts in the background" in out
+    else:
+        assert logged == ["launchctl print gui/501", "launchctl load /tmp/x.plist"]
+        said = [line for line in out.splitlines() if line.startswith("[OK]")]
+        assert len(said) == 1 and said[0].startswith("[OK] This Mac comes online the next time you sign in at its screen as ")
+        assert said[0].count(".") == 1 and "[WARN]" not in out
+    # The full name the login window shows, the short one where `id -F` is not there.
+    assert '$(id -F 2>/dev/null || id -un)' in _STEP7_LOAD
+
+
+def test_launchd_sends_the_programs_output_to_satellite_err():
+    """The program writes satellite.log itself and rotates it: launchd keeps
+    no handle on it, and catches only what comes before the log in
+    satellite.err."""
+    agent = TEXT.index("<key>Label</key>")
+    plist = TEXT[agent:TEXT.index("</plist>", agent)]
+    assert "<key>StandardOutPath</key><string>$OTO_DIR/satellite.err</string>" in plist
+    assert "<key>StandardErrorPath</key><string>$OTO_DIR/satellite.err</string>" in plist
+    assert "satellite.log" not in plist
 
 
 def test_a_mac_prefers_the_platforms_minor_through_homebrews_opt_path():

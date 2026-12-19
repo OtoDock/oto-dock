@@ -82,8 +82,8 @@ def _public_host() -> str:
     if not host:
         raise HTTPException(
             status_code=400,
-            detail="Set DASHBOARD_PUBLIC_URL before you add a compute machine: its command needs the "
-                   "address the server reaches OtoDock at.")
+            detail="Set DASHBOARD_PUBLIC_URL before you add a compute machine. Its command needs the "
+                   "address where the machine reaches OtoDock.")
     return host
 
 

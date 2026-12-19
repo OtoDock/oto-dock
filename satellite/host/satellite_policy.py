@@ -10,7 +10,7 @@ flags so it can re-validate `PathRef("satellite_host")` writes locally.
 If the proxy is compromised and tries to make a home-only satellite
 write to `/etc/sudoers`, the satellite rejects based on its own copy of
 `allow_full_fs` even though the proxy admitted the call (``is_full_fs_allowed``
-is read by ``session_manager``'s satellite-host path re-check).
+is read by ``sessions/host_paths``'s satellite-host path re-check).
 
 The policy lands here via two paths:
 
@@ -84,9 +84,8 @@ def set_policy(policy: _Policy) -> None:
             # side exclude what the proxy includes → the diff misattributes
             # the whole tree as satellite deletes. Malformed / over-cap
             # tables also clear (predictable legacy state, mirrored by the
-            # proxy's version gate). Lazy import: transport.file_sync
-            # imports this module lazily in the other direction.
-            from ..transport.file_sync import validate_ignore_rules
+            # proxy's version gate).
+            from .._vendored.sync_rules import validate_ignore_rules
             validated = (validate_ignore_rules(policy["sync_ignore_rules"])
                          if policy["sync_ignore_rules"] is not None else None)
             if validated is not None:

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 import config
-from core import concurrency, placement
+from core import concurrency, drain, placement
 from core.events import chat_writer
 from core.events.common_events import DONE, TEXT, CommonEvent
 from core.execution_layer import MachineReach, ResumeVerdict
@@ -45,6 +45,7 @@ from tests.fixtures.ws_dashboard_harness import (
     FakeDashboardWebSocket,
     FakeExecutionLayer,
     FakeInteractiveSession,
+    RemoteFace,
     dashboard_connection,
     drain_startup,
     make_test_agent,
@@ -82,6 +83,13 @@ class _Golden:
             value = _NOW.sub("[Current time: <now>]", value)
             return value.replace(str(config.AGENTS_DIR), "<agents>").replace(tempfile.gettempdir(), "<tmp>")
         return value
+
+
+def _runs_on(layer, world) -> bool:
+    """Whether a session runs on the harness's engine: the fake itself, or
+    the remote layer that holds the fake's sessions for a machine's place,
+    as production's remote layer holds the engine's."""
+    return layer is world.layer or (isinstance(layer, RemoteFace) and layer.engine is world.layer)
 
 
 def _config_of(sid: str, cfg) -> dict:
@@ -224,8 +232,7 @@ async def _inline_warmup(ws, msg: dict) -> None:
 
 @pytest.fixture
 def world(temp_db, monkeypatch):
-    from services.scheduler import shared
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     prewarm_session_registry._entries.clear()
     yield _World(monkeypatch)
     prewarm_session_registry._entries.clear()
@@ -537,6 +544,10 @@ def _connection(user_sub="user-admin", agent=""):
                                user=task_store.get_user(user_sub))
     conn.agent_name, conn.chat_id, conn.session_id, conn.layer = agent, None, None, None
     conn.session_execution_target, conn.session_fallback_reason = "", None
+    conn.user_role = (conn.user or {}).get("role") or ""
+    # What the socket's first authorization reads in.
+    conn.agent_roles = task_store.get_user_agent_roles(user_sub)
+    conn.user_agents = list(conn.agent_roles)
     return conn
 
 
@@ -604,14 +615,14 @@ def test_a_dead_session_warmed_behind_the_viewed_chat(world):
             out[name] = {"session_id": res.session_id, "interactive": res.interactive,
                          "execution_target": res.execution_target, "fallback_reason": res.fallback_reason,
                          "first_prompt_in_argv": res.first_prompt_in_argv,
-                         "layer_is_the_fake": res.layer is world.layer}
+                         "layer_is_the_fake": _runs_on(res.layer, world)}
             await chat_writer.drain(cid, timeout=5)
         out["viewed"] = [conn.chat_id, conn.session_id, conn.layer is None]
         # ``adopt=True``: the viewed chat's own session; the connection takes it.
         res = await conn._resume_dead_session_for_chat(viewed, chat_viewed, world.layer, adopt=True)
         await chat_writer.drain(chat_viewed, timeout=5)
         out["viewed_adopted"] = {"result_session": res.session_id, "session_id": conn.session_id,
-                                 "layer_is_the_fake": conn.layer is world.layer,
+                                 "layer_is_the_fake": _runs_on(conn.layer, world),
                                  "execution_target": conn.session_execution_target,
                                  "fallback_reason": conn.session_fallback_reason}
     run_ws_scenario(scenario)
@@ -657,7 +668,7 @@ def test_the_funnel_refuses_a_second_runtime_on_a_live_terminal(world, monkeypat
             out[f"adopt={adopt}"] = {
                 "session_id": res.session_id, "interactive": res.interactive,
                 "execution_target": res.execution_target, "fallback_reason": res.fallback_reason,
-                "viewed": [conn.session_id, conn.layer is world.layer, conn.session_execution_target]}
+                "viewed": [conn.session_id, _runs_on(conn.layer, world), conn.session_execution_target]}
     run_ws_scenario(scenario)
     world.sockets.append([])
     check_golden("warmup/funnel-live-terminal", world.seen({"results": out}))

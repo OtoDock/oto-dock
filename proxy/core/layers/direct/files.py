@@ -279,9 +279,9 @@ ProgramCall = Callable[..., Awaitable[dict]]
 #: What the platform does once a path's call was answered: ``then(path,
 #: answer)``, with the path the program was asked for.
 ThenAt = Callable[[str, dict], Coroutine[Any, Any, None]]
-#: What judges a place a link lands, before it is opened: ``judge(asked,
-#: landed)`` raises ``FileToolError``.
-LandingJudge = Callable[[str, str], None]
+#: What judges a place a link lands, before it is opened: ``await
+#: judge(asked, landed)`` raises ``FileToolError``.
+LandingJudge = Callable[[str, str], Awaitable[None]]
 
 
 def program_facts(description: SandboxDescription, builder: SandboxBuilder) -> dict:
@@ -380,7 +380,7 @@ async def _through_links(call: ProgramCall, operation: str, vpath: str, args: di
     landed = answer.get("landed")
     if not isinstance(landed, str):
         raise FileToolError(ELSEWHERE)
-    judge(vpath, landed)
+    await judge(vpath, landed)
     return await call(operation, {**args, "path": landed, "strict": True}, **piece(landed))
 
 
@@ -574,10 +574,10 @@ async def look(call: ProgramCall, vpath: str, *, judge: LandingJudge, then: Then
     another last name is refused before it is judged or looked at, so the
     name that is removed is the name the model gave and the approval showed.
     ``then(path, answer)`` rides the call with the path that was looked at."""
-    def same_name(asked: str, landed: str) -> None:
+    async def same_name(asked: str, landed: str) -> None:
         if posixpath.basename(landed) != posixpath.basename(asked):
             raise FileToolError(ELSEWHERE)
-        judge(asked, landed)
+        await judge(asked, landed)
 
     return await _through_links(call, "stat", vpath, {}, same_name, then)
 

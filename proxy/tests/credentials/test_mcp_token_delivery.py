@@ -203,6 +203,21 @@ def test_a_renewal_of_a_purged_session_or_another_tool_is_refused(tmp_path):
     assert _status(renewal) == 404
 
 
+def test_a_renewal_of_a_tool_taken_out_answers_the_account_sentence(tmp_path):
+    """The account the tool was built on left the agent: its renewal is
+    refused with the sentence, which the tool reads as final."""
+    _write(tmp_path)
+    bundle = _provision(tmp_path)
+    mcp_broker.withdraw("s1", {"gws"})
+    try:
+        with pytest.raises(HTTPException) as e:
+            _ask(bundle.env[mcp_gateway.TOKEN_RENEWAL_ENV])
+        assert (e.value.status_code, e.value.detail) == (
+            409, "This account no longer works for the agent. The tool did not use it.")
+    finally:
+        mcp_broker.purge_session("s1")
+
+
 def test_a_renewal_past_its_life_says_to_start_a_new_chat(tmp_path):
     _write(tmp_path)
     _provision(tmp_path)

@@ -1,8 +1,7 @@
 /**
- * What the template panel says about what a template is (an agent, or a
- * department and how many agents), the line of a member agent, a member's
- * choice of an agent the person has, the new agents' IDs, and how a
- * department is set up.
+ * What a department is (how many agents, installed as one team), the line
+ * of a member agent, a member's choice of an agent the person has, the new
+ * agents' IDs, and how a department is set up.
  */
 
 import type { SetMemberOption, SetPreviewMember } from '../../api/communityAgents'
@@ -16,11 +15,6 @@ export function departmentTeamLine(agents: number): string {
 /** The small title above a department's team. */
 export function departmentAgentsTitle(agents: number): string {
   return agents === 1 ? '1 agent in this department' : `${agents} agents in this department`
-}
-
-/** The template panel's line under the name: what it is. */
-export function templateWhatLine(kind: 'agent' | 'department', agents = 1): string {
-  return kind === 'department' ? departmentTeamLine(agents) : 'One agent, installed on its own.'
 }
 
 /** A member agent's line: the department it belongs to. */

@@ -120,8 +120,8 @@ if [ "$OS" = "Linux" ] && command -v systemctl &>/dev/null; then
 elif [ "$OS" = "Darwin" ]; then
     LABEL="com.otodock.satellite"
     PLIST_FILE="$HOME/Library/LaunchAgents/$LABEL.plist"
-    # The desktop session's domain, and the user domain an older pairing
-    # over SSH may have loaded it into.
+    # The desktop session's domain, and the user domain, where a pairing over
+    # SSH with nobody at the screen loads it when macOS allows that (27 does not).
     info "Stopping the satellite's login item..."
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
     launchctl bootout "user/$(id -u)/$LABEL" 2>/dev/null || true

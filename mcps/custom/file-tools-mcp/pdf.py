@@ -18,11 +18,13 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 
 import render_engine
 import safe_fs
+from batch import PIPELINE_BUDGET_S
 from formats.pdf import edit as _edit
 from formats.pdf.edit import (
     CATALOG,  # noqa: F401  # edit_pdf's catalogue, read here by the tool tests
@@ -271,8 +273,10 @@ def _read_text(doc, path: str, pages, file_size: int) -> str:
     return "\n".join(result)
 
 
-def _page_ranges(pages: list[int]) -> str:
-    """0-based pages as 1-based ranges: [0, 1, 2, 5] -> "1–3, 6"."""
+def _page_ranges(pages: list[int], *, as_spec: bool = False) -> str:
+    """0-based pages as 1-based ranges: [0, 1, 2, 5] -> "1–3, 6", or with
+    ``as_spec`` the pages argument that names them: "1-3,6"."""
+    dash, comma = ("-", ",") if as_spec else ("–", ", ")
     parts: list[str] = []
     start = prev = None
     for p in pages:
@@ -281,11 +285,11 @@ def _page_ranges(pages: list[int]) -> str:
         elif p == prev + 1:
             prev = p
         else:
-            parts.append(f"{start + 1}–{prev + 1}" if prev != start else f"{start + 1}")
+            parts.append(f"{start + 1}{dash}{prev + 1}" if prev != start else f"{start + 1}")
             start = prev = p
     if start is not None:
-        parts.append(f"{start + 1}–{prev + 1}" if prev != start else f"{start + 1}")
-    return ", ".join(parts)
+        parts.append(f"{start + 1}{dash}{prev + 1}" if prev != start else f"{start + 1}")
+    return comma.join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -375,12 +379,22 @@ _WRITE_PDF_ADVICE = (
 )
 
 
-# The references a PDF's HTML and CSS may name: ``src="..."``, CSS
-# ``url(...)`` (quoted or bare) and ``@import``. Each one that is not a
-# ``data:`` URL is resolved through the proxy like a tool argument; the
-# render then fetches only what resolved (``_AllowedFilesFetcher``), so an
-# external URL or a file outside the session's tree is dropped, never read.
-_SRC_RE = re.compile(r'src="([^"]+)"')
+# The references a PDF's HTML and CSS may name: a ``src`` attribute (in
+# double quotes, single quotes or none), the ``href`` of a ``<link>`` and of
+# an SVG ``<image>`` (``xlink:href`` too), CSS ``url(...)`` (quoted or bare)
+# and ``@import``. Each one that is not a ``data:`` URL is resolved through
+# the proxy like a tool argument; the render then fetches only what resolved
+# (``_AllowedFilesFetcher``), so an external URL or a file outside the
+# session's tree is dropped, never read. An ``<a href>`` is a link in the
+# PDF, never fetched, and is never rewritten: no container path reaches a
+# reader. ``srcset`` and ``poster`` stay unread, WeasyPrint draws neither.
+# Only a tag's own attributes are read, never the text between tags or
+# another attribute's value. A ``>`` inside a value ends the tag early: what
+# follows it is not read, so its picture is dropped, never misplaced.
+_TAG_RE = re.compile(r"<([A-Za-z][\w:-]*)([^<>]*)>")
+_ATTR_RE = re.compile(r"""([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
+_HREF_TAGS = frozenset({"link", "image"})
+_HREF_ATTRS = frozenset({"href", "xlink:href"})
 _CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""")
 _CSS_IMPORT_RE = re.compile(r"""@import\s+(?!url\()(['"])([^'"]+)\1""")
 # A referenced asset past this is not an image or a stylesheet.
@@ -512,24 +526,42 @@ async def _resolve_references(*texts: str, base_dir: str | None = None) -> dict[
     reference is resolved against that folder."""
     refs: set[str] = set()
     for text in texts:
-        refs.update(_SRC_RE.findall(text))
+        for tag in _TAG_RE.finditer(text):
+            refs.update(_attr_value(m) for m in _ATTR_RE.finditer(tag.group(2)) if _fetched(tag.group(1), m))
         refs.update(m[1] for m in _CSS_URL_RE.findall(text))
         refs.update(m[1] for m in _CSS_IMPORT_RE.findall(text))
     out: dict[str, str] = {}
     for ref in refs:
-        if ref.lower().startswith("data:"):
+        if not ref or ref.lower().startswith("data:"):
             continue
         with contextlib.suppress(Exception):
             out[ref] = await _resolve_path(_anchored(ref, base_dir))
     return out
 
 
+def _fetched(tag: str, attr: re.Match) -> bool:
+    """Whether a tag's attribute names a file the render fetches: any
+    ``src``, and the ``href`` of a ``<link>`` or an SVG ``<image>``."""
+    name = attr.group(1).lower()
+    return attr.group(0) != attr.group(1) and (
+        name == "src" or (tag.lower() in _HREF_TAGS and name in _HREF_ATTRS))
+
+
+def _attr_value(match: re.Match) -> str:
+    """The value of an attribute ``_ATTR_RE`` matched, in whichever of its
+    three quotings it was written."""
+    return next((v for v in match.groups()[1:] if v is not None), "")
+
+
 def _rewrite_references(text: str, resolved: dict[str, str]) -> str:
     """Point every resolved reference at its ``file:`` URL; the rest stay as
     written (the fetcher refuses them)."""
-    def _src(match):
-        r = resolved.get(match.group(1))
-        return f'src="{_file_url(r)}"' if r else match.group(0)
+    def _tag(match):
+        def _attr(attr):
+            r = resolved.get(_attr_value(attr)) if _fetched(match.group(1), attr) else None
+            return f'{attr.group(1)}="{_file_url(r)}"' if r else attr.group(0)
+
+        return f"<{match.group(1)}{_ATTR_RE.sub(_attr, match.group(2))}>"
 
     def _url(match):
         r = resolved.get(match.group(2))
@@ -539,7 +571,7 @@ def _rewrite_references(text: str, resolved: dict[str, str]) -> str:
         r = resolved.get(match.group(2))
         return f'@import url("{_file_url(r)}")' if r else match.group(0)
 
-    text = _SRC_RE.sub(_src, text)
+    text = _TAG_RE.sub(_tag, text)
     text = _CSS_URL_RE.sub(_url, text)
     return _CSS_IMPORT_RE.sub(_imp, text)
 
@@ -782,9 +814,18 @@ _SCREENSHOT_LONG_EDGE_STD = 2000
 _SCREENSHOT_LONG_EDGE_HIGH = 3600
 _SCREENSHOT_PNG_FALLBACK_BYTES = int(1.5 * 1024 * 1024)
 _SCREENSHOT_TOTAL_BYTES = 8 * 1024 * 1024
+# No page starts this close to the call's end: the page being drawn and the
+# answer's encoding fit in it. A page that alone takes longer still meets the
+# worker's deadline, and the pages drawn before it are lost with it: the
+# worker answers once, so keeping them would mean a reply per page.
+_SCREENSHOT_SEND_S = 20.0
+# With less than this left before the first page, no page is drawn: the call
+# says so instead of meeting the worker's deadline.
+_SCREENSHOT_FIRST_PAGE_S = 5.0
 
 
-def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str | None = None) -> dict:
+def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str | None = None,
+                            stop_by: float | None = None) -> dict:
     """Worker core: the fitz render loop with the payload caps below.
     Returns raw bytes — base64 and mcp.types stay in the parent (they never
     cross the pipe).
@@ -797,7 +838,8 @@ def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str |
     untouched). Encoding follows CONTENT: pages with a text layer stay PNG
     (JPEG ringing is worst on crisp text) with a byte-size JPEG fallback;
     scanned pages go straight to JPEG q85. A total budget truncates the
-    batch with a note."""
+    batch with a note. Past ``stop_by`` (monotonic) no further page is
+    drawn: the call keeps the pages it has and says where it stopped."""
     import fitz
 
     zoom = dpi / 72.0
@@ -807,7 +849,7 @@ def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str |
     if not page_indices:
         doc.close()
         return {"total": total, "images": [], "rendered": [],
-                "capped": False, "truncated_at": None}
+                "capped": False, "truncated_at": None, "left": []}
 
     capped = False
     if len(page_indices) > _MAX_INLINE_PAGES:
@@ -821,7 +863,11 @@ def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str |
     rendered: list = []
     total_bytes = 0
     truncated_at = None
-    for pi in page_indices:
+    left: list[int] = []
+    for n, pi in enumerate(page_indices):
+        if images and stop_by is not None and time.monotonic() > stop_by:
+            left = page_indices[n:]
+            break
         page = doc[pi]
         long_edge = max(page.rect.width, page.rect.height) * zoom
         eff_zoom = zoom if long_edge <= long_edge_cap else (
@@ -851,15 +897,16 @@ def _render_screenshot_core(pdf_path: str, pages_spec, dpi: int, password: str |
 
     doc.close()
     return {"total": total, "images": images, "rendered": rendered,
-            "capped": capped, "truncated_at": truncated_at}
+            "capped": capped, "truncated_at": truncated_at, "left": left}
 
 
-async def _contact_sheet(pdf_path: str, src_path: str, pages_spec, password: str | None) -> tuple[dict, str]:
+async def _contact_sheet(pdf_path: str, src_path: str, pages_spec, password: str | None,
+                         end: float | None = None) -> tuple[dict, str]:
     """The contact sheet of the rendered pages and its text."""
     from formats.pdf import screenshot as shot
 
     sheet = await run_parse(shot.contact_sheet_core, pdf_path, pages_spec, src_path, password,
-                            _advice=_RENDER_ADVICE)
+                            _advice=_RENDER_ADVICE, _deadline_at=end)
     if "error" in sheet:
         return {}, sheet["error"]
     pages, rest, total = sheet["pages"], sheet["rest"], sheet["total"]
@@ -886,6 +933,9 @@ async def handle_screenshot_document(args: dict) -> list:
 
     from formats.pdf import screenshot as shot
 
+    # The call ends within a write's budget, the 600 s tool limit less the
+    # way back: every step gets what is left, and the pages stop in time.
+    end = time.monotonic() + PIPELINE_BUDGET_S
     path = await _resolve_path(args.get("path", ""))
     if (await asyncio.to_thread(safe_kind, path)).kind in ("missing", "dir"):
         return [TextContent(type="text", text=f"Error: file not found: {_to_agents_relative(path)}")]
@@ -919,7 +969,7 @@ async def handle_screenshot_document(args: dict) -> list:
             pdf_path = os.path.join(temp_dir, Path(path).stem + ".pdf")
             await run_parse(
                 _render_temp_pdf_core, full_html, pdf_path, allowed,
-                _advice=_RENDER_ADVICE,
+                _advice=_RENDER_ADVICE, _deadline_at=end,
             )
         # Other non-PDF formats: a temp PDF from render_engine
         elif ext != ".pdf":
@@ -931,7 +981,8 @@ async def handle_screenshot_document(args: dict) -> list:
             # workbook shows its values). With a sheet, the copy prints that
             # sheet alone, so pages count within it.
             if ext in shot.XLSX_EXTS:
-                made = await run_parse(shot.workbook_core, path, temp_dir, sheet, _advice=_RENDER_ADVICE)
+                made = await run_parse(shot.workbook_core, path, temp_dir, sheet, _advice=_RENDER_ADVICE,
+                                       _deadline_at=end)
                 if made.get("error"):
                     return [TextContent(type="text", text=f"Error: {made['error']}.")]
                 if made["path"] is None:
@@ -957,10 +1008,17 @@ async def handle_screenshot_document(args: dict) -> list:
             # In a folder of its own: the laid-out workbook copy lives in
             # temp_dir, and the PDF keeps its name.
             pdf_path = await render_engine.to_pdf(
-                convert_path, out_dir=await asyncio.to_thread(render_engine.output_folder, temp_dir, "pdf"))
+                convert_path, out_dir=await asyncio.to_thread(render_engine.output_folder, temp_dir, "pdf"),
+                deadline=end)
+
+        if end - time.monotonic() < _SCREENSHOT_FIRST_PAGE_S:
+            advice = ("Convert it to PDF with convert_document first, then take the screenshot of the PDF."
+                      if pdf_path != path else "Try again.")
+            return [TextContent(type="text", text=(
+                f"Opening {Path(path).name} took all the time this call has, so no page was drawn. {advice}"))]
 
         if grid:
-            made, text = await _contact_sheet(pdf_path, path, pages_spec, password)
+            made, text = await _contact_sheet(pdf_path, path, pages_spec, password, end)
             if not made:
                 return [TextContent(type="text", text=text)]
             if notes:
@@ -971,8 +1029,8 @@ async def handle_screenshot_document(args: dict) -> list:
         # Render in a bounded worker child (fitz pixmaps are the memory
         # hazard); the parent only b64-encodes and assembles content items.
         render = await run_parse(
-            _render_screenshot_core, pdf_path, pages_spec, dpi, password,
-            _advice=_RENDER_ADVICE,
+            _render_screenshot_core, pdf_path, pages_spec, dpi, password, end - _SCREENSHOT_SEND_S,
+            _advice=_RENDER_ADVICE, _deadline_at=end,
         )
 
         if not render["rendered"]:
@@ -997,6 +1055,9 @@ async def handle_screenshot_document(args: dict) -> list:
         if render["capped"]:
             lines.append(f"  (capped at {_MAX_INLINE_PAGES} pages — use specific page ranges for more, "
                          "or grid: true for every page on one sheet)")
+        if render["left"]:
+            lines.append(f"  (stopped before page {render['left'][0] + 1} so the call ends in time: ask for "
+                         f"pages '{_page_ranges(render['left'], as_spec=True)}' in another call)")
         if render["truncated_at"] is not None:
             lines.append(
                 f"  (stopped before page {render['truncated_at']}: inline image budget "

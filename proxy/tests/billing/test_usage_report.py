@@ -69,7 +69,7 @@ class _Spies:
     def __init__(self, row: dict, trusted: dict | None = None):
         self.insert = MagicMock(return_value=True)
         self.rebalance = MagicMock()
-        self.clear_rests = MagicMock()
+        self.settle = MagicMock()
         self.request_poll = MagicMock(return_value=True)
         self._row = row
         self._trusted = trusted
@@ -85,7 +85,7 @@ class _Spies:
             patch(f"{_STORE}.get_subscription", return_value=self._row),
             patch(f"{_POOL}.get_session_subscription", return_value=self._row["id"]),
             patch(f"{_POOL}.schedule_rebalance", self.rebalance),
-            patch(f"{_POOL}.clear_rests_with_headroom", self.clear_rests),
+            patch(f"{_POOL}.settle_rests", self.settle),
             patch.object(sw, "request_poll", self.request_poll),
         ]
         for p in self._patches:
@@ -107,7 +107,7 @@ def test_a_hint_never_moves_a_session_rests_an_account_or_ends_a_rest():
     assert s.insert.call_args.kwargs["hint"] is True
     assert s.insert.call_args.args == ("sub-a",)
     s.rebalance.assert_not_called()
-    s.clear_rests.assert_not_called()
+    s.settle.assert_not_called()
     # It disagrees with the account's reading (none past the mark): one confirming poll.
     s.request_poll.assert_called_once()
     assert s.request_poll.call_args.args == ("sub-a",)
@@ -125,7 +125,7 @@ def test_a_hint_below_the_mark_of_an_account_past_it_asks_for_a_poll_and_ends_no
     with _Spies(_CLAUDE, trusted=_trusted_row(96.0)) as s:
         sw.record_for_session("s1", _windows("claude_statusline", 20.0))
     s.request_poll.assert_called_once()
-    s.clear_rests.assert_not_called()
+    s.settle.assert_not_called()
 
 
 def test_a_reading_from_the_stream_is_acted_on():
@@ -133,7 +133,7 @@ def test_a_reading_from_the_stream_is_acted_on():
         assert sw.record_for_session("s1", _windows("claude_event", 97.0))
     assert s.insert.call_args.kwargs.get("hint", False) is False
     s.rebalance.assert_called_once()
-    s.clear_rests.assert_called_once()
+    s.settle.assert_called_once()
     s.request_poll.assert_not_called()
 
 
@@ -514,3 +514,120 @@ def test_the_scripts_note_never_follows_a_link(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"rate_limits": _limits(42, 17)})))
     script.main()
     assert target.read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_the_tick_reads_an_account_whose_refusal_waits_for_its_reading():
+    """A refusal no reading has explained, newer than the account's newest poll: the tick reads the account. Once
+    read, an ended rest, and an account the tick does not poll, are not asked."""
+    from services.engines import pool_rests
+    now = datetime.now(timezone.utc)
+    t = now.timestamp()
+    rows = [{"id": i, "layer": "claude-code-cli", "auth_type": "oauth", "status": "active"}
+            for i in ("refused", "read", "ended")]
+    rows.append({"id": "key", "layer": "claude-code-cli", "auth_type": "api_key", "status": "active"})
+    fresh = {"observed_at": (now - timedelta(seconds=30)).isoformat(), "source": "claude_event"}
+    polls = {"refused": {"observed_at": (now - timedelta(minutes=3)).isoformat()},
+             "read": {"observed_at": (now - timedelta(seconds=10)).isoformat()},
+             "ended": {"observed_at": (now - timedelta(minutes=3)).isoformat()}}
+
+    def _latest(ids, *, source=None, hints=False):
+        return {i: polls[i] for i in ids if i in polls} if source == "poll" else {i: fresh for i in ids}
+    rests = {("refused", "fable"): (t + 800, t - 60), ("read", "fable"): (t + 800, t - 60),
+             ("ended", "fable"): (t - 1, t - 60), ("key", ""): None}
+    asked: list[str] = []
+
+    async def _poll_one(sub, client, **kw):
+        asked.append(sub["id"])
+        return True
+    try:
+        for (sid, scope), rest in rests.items():
+            if rest is not None:
+                sp._scoped_rests[(sid, scope)] = rest
+            pool_rests._unexplained[(sid, scope)] = t - 60
+        sp._throttled_until["key"] = t + 800
+        with patch.object(sw, "is_enabled", return_value=True), patch.object(sw, "_air_gapped", return_value=False), \
+             patch(f"{_STORE}.list_subscriptions", return_value=rows), \
+             patch(f"{_STORE}.latest_window_samples", side_effect=_latest), \
+             patch(f"{_STORE}.prune_window_samples"), \
+             patch(f"{_POOL}.bound_oauth_subscription_ids", return_value=set()), \
+             patch.object(sw, "poll_one", _poll_one):
+            n = await sw.poll_due(client=MagicMock(), now=now)
+    finally:
+        for key in list(rests):
+            sp._scoped_rests.pop(key, None)
+            pool_rests._unexplained.pop(key, None)
+        sp._throttled_until.pop("key", None)
+    assert asked == ["refused"] and n == 1
+
+
+def _refused_tick_world(t: float, now: datetime):
+    """One account whose refusal waits for its reading, its newest poll three minutes old."""
+    from services.engines import pool_rests
+    sp._scoped_rests[("refused", "fable")] = (t + 800, t - 60)
+    pool_rests._unexplained[("refused", "fable")] = t - 60
+    rows = [{"id": "refused", "layer": "claude-code-cli", "auth_type": "oauth", "status": "active"}]
+    fresh = {"observed_at": (now - timedelta(seconds=30)).isoformat(), "source": "claude_event"}
+    poll = {"observed_at": (now - timedelta(minutes=3)).isoformat()}
+
+    def _latest(ids, *, source=None, hints=False):
+        return {i: poll for i in ids} if source == "poll" else {i: fresh for i in ids}
+    return rows, _latest
+
+
+def _forget_refused():
+    from services.engines import pool_rests
+    sp._scoped_rests.pop(("refused", "fable"), None)
+    pool_rests._unexplained.pop(("refused", "fable"), None)
+
+
+@pytest.mark.asyncio
+async def test_refusals_a_minute_apart_ask_one_read_a_tick():
+    """A refusal comes again before the next tick: the tick that read the account does not read it again."""
+    from services.engines import pool_rests
+    now = datetime.now(timezone.utc)
+    t = now.timestamp()
+    rows, _latest = _refused_tick_world(t, now)
+    asked: list[str] = []
+
+    async def _poll_one(sub, client, **kw):
+        with sw._poll_lock:
+            sw._last_asked[sub["id"]] = time.monotonic()
+        asked.append(sub["id"])
+        return True
+    try:
+        with patch.object(sw, "is_enabled", return_value=True), patch.object(sw, "_air_gapped", return_value=False), \
+             patch(f"{_STORE}.list_subscriptions", return_value=rows), \
+             patch(f"{_STORE}.latest_window_samples", side_effect=_latest), \
+             patch(f"{_STORE}.prune_window_samples"), \
+             patch(f"{_POOL}.bound_oauth_subscription_ids", return_value=set()), \
+             patch.object(sw, "poll_one", _poll_one):
+            assert await sw.poll_due(client=MagicMock(), now=now) == 1
+            pool_rests._unexplained[("refused", "fable")] = t - 1      # refused again
+            assert await sw.poll_due(client=MagicMock(), now=now) == 0
+    finally:
+        _forget_refused()
+    assert asked == ["refused"]
+
+
+@pytest.mark.asyncio
+async def test_the_tick_reads_no_account_backed_off_for_its_refusal():
+    """The tick takes the account, and the backoff of a failed read keeps it from asking the vendor."""
+    now = datetime.now(timezone.utc)
+    rows, _latest = _refused_tick_world(now.timestamp(), now)
+    creds = MagicMock()
+    client = MagicMock()
+    with sw._poll_lock:
+        sw._backoff["refused"] = (time.monotonic() + 600, 600.0)
+    try:
+        with patch.object(sw, "is_enabled", return_value=True), patch.object(sw, "_air_gapped", return_value=False), \
+             patch(f"{_STORE}.list_subscriptions", return_value=rows), \
+             patch(f"{_STORE}.latest_window_samples", side_effect=_latest), \
+             patch(f"{_STORE}.prune_window_samples"), \
+             patch(f"{_STORE}.get_credential_data", creds), \
+             patch(f"{_POOL}.bound_oauth_subscription_ids", return_value=set()):
+            assert await sw.poll_due(client=client, now=now) == 1
+    finally:
+        _forget_refused()
+    creds.assert_not_called()
+    assert not client.mock_calls

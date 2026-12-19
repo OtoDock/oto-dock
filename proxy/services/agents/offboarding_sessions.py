@@ -37,15 +37,26 @@ import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import psycopg
 
 from auth import roles
 from services.agents import offboarding
 from storage.pg import run_db
 
+if TYPE_CHECKING:
+    from core.events.stream_pump import ChatStreamPump
+
 logger = logging.getLogger("otodock.offboarding")
 
 SUBSCRIBER = "sessions"
 REASON = "access_revoked"
+# Why the platform ended a person's run, as its delegator and its page read
+# it (``REASON`` stays in the log line): a run on an agent its person lost,
+# and a lane whose session closed with its person's access or sign-in.
+RUN_NO_ACCESS = "Its person no longer has access to the agent."
+RUN_ACCESS_CHANGED = "Its person's sign-in or access changed, and the platform ended it."
 RESWEEP_AFTER_S = (75.0, 240.0)
 BOOT_RECONCILE_AFTER_S = 120.0
 CLOSE_CONCURRENCY = 4
@@ -58,7 +69,6 @@ _LOGGED = 10
 # The kinds of live session the closer tells apart.
 POOL, INTERACTIVE, PREWARM, WORKER = "pool", "interactive", "prewarm", "worker"
 
-_background: set[asyncio.Task] = set()
 # The pending later passes per person, with the event they sweep.
 _resweeps: dict[str, tuple[asyncio.Task, offboarding.OffboardEvent]] = {}
 
@@ -72,12 +82,6 @@ class Live:
     role: str       # the role it started with ("" when unknown)
     user_sub: str   # "" when only the username is known
     username: str
-
-
-def _keep(task: asyncio.Task) -> asyncio.Task:
-    _background.add(task)
-    task.add_done_callback(_background.discard)
-    return task
 
 
 def live_sessions() -> list[Live]:
@@ -152,6 +156,43 @@ def _people(subs: set[str], usernames: set[str]) -> tuple[dict, dict]:
     return rows, by_name
 
 
+def _built_and_gone(ctx, *, standing: bool) -> set[tuple]:
+    """The ``(tool, lender's sub, label)`` a session's tools were built on
+    that its agent's own set holds no more: by the set's rows, and with
+    ``standing`` also a row whose lender no longer lends it (no seat on a
+    hosted install, no longer a manager). Empty when the store cannot be
+    read. Synchronous: the DB executor."""
+    from storage.identity import service_account_set
+    built = {tuple(a) for a in getattr(ctx, "agent_accounts", ()) or ()}
+    if not built:
+        return set()
+    try:
+        held = {(tool, b.account_owner_sub, b.account_label) for tool in {a[0] for a in built}
+                for b in service_account_set.list_service_agent_set(tool, ctx.agent, standing_only=standing)}
+    except psycopg.Error:
+        logger.warning("The accounts of agent %s were not read", ctx.agent, exc_info=True)
+        return set()
+    return built - held
+
+
+def account_left(ctx) -> bool:
+    """Whether a session's tools were built on an account that is out of its
+    agent's own set now, which the set's rows alone say: a store that cannot
+    be read ends nobody's session. Asked for a context that names such
+    accounts (``agent_accounts``). Synchronous: the DB executor."""
+    return bool(_built_and_gone(ctx, standing=False))
+
+
+def accounts_left(ctx) -> set[str]:
+    """The tools of a session (by their key in the session's configuration,
+    ``mcp_broker``'s) built on an account its agent's own set no longer
+    lends: out of the set, or its lender no longer stands. What a running
+    session withdraws (``account_closing.withdraw_left``); a store that
+    cannot be read withdraws nothing. Synchronous: the DB executor."""
+    from services.mcp import tool_listing
+    return {tool_listing.server_key_of(tool) for tool, _owner, _label in _built_and_gone(ctx, standing=True)}
+
+
 def _role_now(rows: dict, sub: str, agent: str) -> str:
     user, agent_roles = rows.get(sub) or (None, {})
     if not user:
@@ -168,22 +209,34 @@ def _outranked(start: str, now: str, lost_here: bool) -> bool:
     return roles.rank(start) > roles.rank(now)
 
 
-def stop_turn(session_id: str, *, queue_reason: str = "revoked") -> None:
-    """Stop the session's live turn the way the Stop button's hard path
-    does, before its session is closed: no check judges the cut turn, the
-    chat's queue goes back to its authors (``queue_reason``), the pump is
-    aborted. The turn ends here, so the close never reaches the chat as a
-    lost machine or an engine that exited. Synchronous. The one owner of this
-    stop: offboarding and an account leaving an agent's set
-    (``services/remote/chat_reload.py``) call it."""
+def running_pump(session_id: str):
+    """The pump of the turn that runs on a session now, None when none does."""
     from core.events.stream_pump import _active_pumps
-    from core.session import session_events
-    pump = next((p for p in list(_active_pumps.values())
+    return next((p for p in list(_active_pumps.values())
                  if p.session_id == session_id and not p.is_done), None)
-    if pump is None:
-        return
-    session_events.note_user_message(session_id)
-    pump.cancel_all_queued(queue_reason)
+
+
+def stop_turn(pump: ChatStreamPump, *, drop_queued: bool = True,
+              queue_reason: str = "revoked", by: str = "") -> None:
+    """Stop the pump's live turn the way the Stop button's hard path does,
+    before its session is closed: no check judges the cut turn, the pump is
+    aborted. The turn ends here, so the close never reaches the chat as a
+    lost machine or an engine that exited. ``drop_queued``: the chat's queue
+    goes back to its authors (``queue_reason``) and what waits on the pump
+    goes with it; False leaves both to the caller, so a spoken utterance or
+    the plan's implement message nothing sent ends as the chat's undelivered
+    card at the pump's end. Synchronous. The one owner of this stop:
+    offboarding, an account leaving an agent's set
+    (``services/remote/chat_reload.py``), a session closed by its id
+    (``api/sessions/sessions.py``, through ``chat_rebuild.stop_running_turn``)
+    and the dashboard's Stop (``drop_queued=False``) call it. ``by``: who
+    stopped it on the pump (``chat_rebuild.STOP_BY_PERSON`` for a Stop a
+    person pressed on that turn, the platform else)."""
+    from core.session import chat_rebuild
+    chat_rebuild.note_stopped(pump.chat_id or "", pump.session_id, by=chat_rebuild.STOP_BY_PLATFORM)
+    chat_rebuild.mark_stopped(pump, by=by or chat_rebuild.STOP_BY_PLATFORM)
+    if drop_queued:
+        pump.cancel_all_queued(queue_reason)
     pump.abort()
 
 
@@ -207,22 +260,21 @@ def _stop_worker_run(session_id: str) -> None:
     for rid, running in list(shared._running_tasks.items()):
         run = None if running.done() else task_store.get_run(rid)
         if run and run.get("session_id") == session_id:
-            platform_cancel_run(rid, REASON)
+            logger.info("offboarding: stopping run %s of lane session %s (%s)",
+                        rid, session_id[:8], REASON)
+            platform_cancel_run(rid, RUN_ACCESS_CHANGED)
 
 
 async def _close_one(v: Live, reason: str, drop_queued: bool) -> None:
-    if v.kind == INTERACTIVE:
-        from core.session import interactive_session
-        # Revoked: the close itself drops the queued server prompts (a queue
-        # that filled between the early drop in close_sessions and this
-        # close included).
-        await interactive_session.close_session(
-            v.session_id, reason=reason, drop_queued=drop_queued)
-        return
-    from core.session.session_manager import find_layer_for_session
-    layer = find_layer_for_session(v.session_id)
-    if layer is not None:
-        await layer.close_session(v.session_id)
+    from core.session import chat_rebuild
+    # By the id alone, whichever it is: a person who lost access keeps no
+    # session, its machine there or not. Revoked: the close itself drops the
+    # queued server prompts (a queue that filled between the early drop in
+    # close_sessions and this close included).
+    terminal = v.kind == INTERACTIVE
+    await chat_rebuild.close_chat_session(
+        {"session_id": v.session_id}, reason=reason, require_idle=False, lock=False, drop_queued=drop_queued,
+        drop_away=True, terminal_by_id=terminal, headless_only=not terminal)
 
 
 async def close_sessions(victims: list[Live], why: str, *, reason: str = REASON,
@@ -244,7 +296,9 @@ async def close_sessions(victims: list[Live], why: str, *, reason: str = REASON,
             if revoked:
                 _drop_queued_prompts(v.session_id)
         else:
-            stop_turn(v.session_id, queue_reason="revoked" if revoked else "stopped")
+            pump = running_pump(v.session_id)
+            if pump is not None:
+                stop_turn(pump, queue_reason="revoked" if revoked else "stopped")
         if v.kind == WORKER:
             _stop_worker_run(v.session_id)
     for v in victims:
@@ -276,7 +330,45 @@ async def close_sessions(victims: list[Live], why: str, *, reason: str = REASON,
             logger.warning("offboarding: %d close(s) still running after %.0f s (%s)",
                            len(pending), CLOSE_BATCH_TIMEOUT_S, why)
 
-    _keep(asyncio.ensure_future(batch()))
+    from core import background
+    background.spawn(batch(), name="close", owner="offboarding", at_stop=background.FINISH)
+
+
+def agent_chat_sessions(agent: str) -> list[Live]:
+    """Every live chat session of the agent, with or without a person behind
+    it (a pause): pre-warms, interactive sessions and the engines' chat
+    sessions. A task's session, an outside call's and a meeting's are not
+    chats: each ends with its own work. On the loop, with no await."""
+    from core.session import (
+        interactive_session,
+        prewarm_session_registry as prewarm,
+        session_kind,
+    )
+    from core.session.session_manager import _iter_session_holders
+    from core.session.session_state import (
+        _meeting_session_info,
+        get_session_client_type,
+        get_session_security,
+    )
+    out: dict[str, Live] = {}
+    for sid, entry in list(prewarm._entries.items()):
+        if entry.agent == agent:
+            out[sid] = Live(sid, agent, PREWARM, entry.role or "", entry.user_sub or "", "")
+    for sid in interactive_session.live_session_ids():
+        s = interactive_session.get(sid)
+        if s is not None and s.agent_name == agent and not session_kind.is_task_chat_id(s.chat_id):
+            out.setdefault(sid, Live(sid, agent, INTERACTIVE, s.role or "", s.user_sub or "",
+                                     s.username or ""))
+    for layer in _iter_session_holders():
+        for sid in layer.local_session_ids():
+            if sid in out or sid in _meeting_session_info:
+                continue
+            ctx = get_session_security(sid)
+            if ctx is None or ctx.agent != agent or ctx.is_external \
+                    or get_session_client_type(sid) not in _CHAT_CLIENT_TYPES:
+                continue
+            out[sid] = Live(sid, agent, POOL, ctx.role or "", "", ctx.username or "")
+    return list(out.values())
 
 
 def _person_matches(v: Live, sub: str, username: str) -> bool:
@@ -284,36 +376,50 @@ def _person_matches(v: Live, sub: str, username: str) -> bool:
         not v.user_sub and bool(username) and v.username == username)
 
 
-async def _stop_runs(sub: str, lost: set[str] | None, rows: dict) -> int:
-    """Stop the person's live user-scope runs on agents they can no longer
-    reach (``lost`` None: any agent)."""
-    from core.session.visibility import SCOPE_USER
+async def _live_runs(keep: Callable[[dict], bool]) -> list[dict]:
+    """The live runs whose row ``keep`` takes (the run selection every stop
+    below makes)."""
     from services.scheduler import shared
-    from services.scheduler.scheduler import platform_cancel_run
     from storage import database as task_store
     run_ids = [rid for rid, t in list(shared._running_tasks.items()) if not t.done()]
     if not run_ids:
-        return 0
+        return []
 
-    def mine() -> list[dict]:
+    def pick() -> list[dict]:
         out = []
         for rid in run_ids:
             run = task_store.get_run(rid)
-            if run and run.get("scope") == SCOPE_USER and run.get("created_by") == sub:
+            if run and keep(run):
                 out.append(run)
         return out
+    return await run_db(pick)
 
-    stopped = 0
-    for run in await run_db(mine):
-        agent = run.get("agent") or ""
-        if lost is not None and agent not in lost:
-            continue
-        if _role_now(rows, sub, agent) != roles.NO_ACCESS:
-            continue
-        if platform_cancel_run(run["id"], REASON):
-            stopped += 1
+
+def _persons_run(sub: str) -> Callable[[dict], bool]:
+    from core.session.visibility import SCOPE_USER
+    return lambda run: run.get("scope") == SCOPE_USER and run.get("created_by") == sub
+
+
+async def _cancel(runs: list[dict], reason: str) -> int:
+    from services.scheduler.scheduler import platform_cancel_run
+    return sum(1 for run in runs if platform_cancel_run(run["id"], reason))
+
+
+async def stop_person_runs(sub: str, reason: str) -> int:
+    """Stop every live user-scope run of the person, on every agent (a
+    seat lock: the person's standing on each agent is unchanged)."""
+    return await _cancel(await _live_runs(_persons_run(sub)), reason)
+
+
+async def _stop_runs(sub: str, lost: set[str] | None, rows: dict) -> int:
+    """Stop the person's live user-scope runs on agents they can no longer
+    reach (``lost`` None: any agent)."""
+    runs = [run for run in await _live_runs(_persons_run(sub))
+            if (lost is None or (run.get("agent") or "") in lost)
+            and _role_now(rows, sub, run.get("agent") or "") == roles.NO_ACCESS]
+    stopped = await _cancel(runs, RUN_NO_ACCESS)
     if stopped:
-        logger.info("offboarding: stopped %d user-scope run(s) of %s", stopped, sub)
+        logger.info("offboarding: stopped %d user-scope run(s) of %s (%s)", stopped, sub, REASON)
     return stopped
 
 
@@ -381,7 +487,9 @@ async def on_offboard(event: offboarding.OffboardEvent) -> None:
             prev_task.cancel()
             pending = prev_event
     later = _widened(pending, event)
-    task = _keep(asyncio.ensure_future(_resweep(later)))
+    from core import background
+    task = background.spawn(_resweep(later), name="resweep", owner="offboarding-later",
+                            at_stop=background.CANCEL)
     _resweeps[event.sub] = (task, later)
 
     def _forget(done: asyncio.Task, sub: str = event.sub) -> None:
@@ -410,7 +518,9 @@ async def reconcile() -> int:
     return len(victims)
 
 
-async def _reconcile_after_boot() -> None:
+async def reconcile_after_boot() -> None:
+    """The boot's job ``offboarding-sessions-reconcile``: one pass once the
+    boot settles."""
     try:
         await asyncio.sleep(BOOT_RECONCILE_AFTER_S)
         await reconcile()
@@ -422,8 +532,9 @@ async def _reconcile_after_boot() -> None:
 
 async def close_person_sessions(sub: str, username: str, reason: str) -> int:
     """Close the person's chat sessions on every agent (not their runs): for
-    a change that ends their old credentials, a password change, so a warm
-    chat starts again with a fresh token. Returns how many."""
+    a change that ends their old credentials (an admin's sign out
+    everywhere, a lowered platform role), so a warm chat starts again with a
+    fresh token. Returns how many."""
     victims = [v for v in live_sessions() if _person_matches(v, sub, username)]
     await close_sessions(victims, f"{sub} {reason}")
     # A remote session the index kept across a restart, not yet reported by
@@ -432,8 +543,8 @@ async def close_person_sessions(sub: str, username: str, reason: str) -> int:
     from core.session import session_state
     dropped = session_state.drop_reloaded_contexts_of(username)
     if dropped:
-        # On disk before the change is answered: a crash after it never lets
-        # their machine's report take them back.
+        # On disk at once: a crash after it never lets their machine's report
+        # take them back (the moved epoch refuses their old token as well).
         await session_state.security_index_written()
         logger.info("offboarding: %s %s: %d reloaded session(s) awaiting re-adoption dropped",
                     sub[:12], reason, len(dropped))
@@ -441,9 +552,8 @@ async def close_person_sessions(sub: str, username: str, reason: str) -> int:
 
 
 def register() -> None:
-    """Subscribe the closer and schedule the boot reconcile. Called once
-    from the lifespan (a running loop)."""
+    """Subscribe the closer. Called once from the lifespan; its boot
+    reconcile is the boot's job (``reconcile_after_boot``)."""
     offboarding.subscribe(SUBSCRIBER, on_offboard, priority=10)
-    _keep(asyncio.ensure_future(_reconcile_after_boot()))
     logger.info("offboarding: %s subscribed (a person's live sessions close with their access)",
                 SUBSCRIBER)

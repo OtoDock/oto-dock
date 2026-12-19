@@ -456,7 +456,7 @@ async def test_interrupt_for_queued_send_failure_never_denies_blind(monkeypatch)
 # -- a close with a card open ------------------------------------------------
 
 def _closing_layer(monkeypatch, order: list):
-    from core.remote import remote_execution
+    from core.session import session_state
     layer = _make_layer()
     layer._cm.is_connected = MagicMock(return_value=True)
     layer._cm.send_fire_and_forget = AsyncMock(
@@ -464,7 +464,7 @@ def _closing_layer(monkeypatch, order: list):
     layer._cm.send_command = AsyncMock(side_effect=lambda _m, frame, **_k: order.append(frame["type"]))
     layer._cm.debit_reported_session = MagicMock()
     layer._cm.remove_session_queue = MagicMock()
-    monkeypatch.setattr(remote_execution, "forget_session", AsyncMock())
+    monkeypatch.setattr(session_state, "security_index_written", AsyncMock())
     real = remote_abort.resolve_session_permissions
 
     def _deny(sid, approved=False):

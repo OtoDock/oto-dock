@@ -184,10 +184,15 @@ _ACCEPTED_WHY = re.compile(r"^(?:[A-G]\d{1,2}|new): " + re.escape(agent_tree_sit
 _TEXT_ONLY = frozenset({"rel_under", "split_under"})
 #: The place of a root a helper takes by its keyword only.
 KEYWORD_ONLY = 99
-#: What a root is when it is one of these, by its import name.
-ROOT_NAMES = {"config.AGENTS_DIR": "agents", "config.SESSIONS_DIR": "sessions", "config.MCPS_DIR": "tools",
-              **{f"config.{name}": "own" for name in ("RECOVER_BIN_DIR", "PREVIEW_SNAPSHOT_DIR", "UPLOAD_STAGING_DIR",
-                                                       "MEDIA_CACHE_DIR", "HOOKS_DIR", "PLATFORM_DATA_DIR")}}
+#: What a root is when it is one of these, by its import name: ``config``'s, and the
+#: ``config_*`` piece's that defines it (a tree reference follows the re-export there).
+_ROOT_HOMES = {"AGENTS_DIR": "config_folders", "SESSIONS_DIR": "config_folders", "MCPS_DIR": "config_folders",
+               "RECOVER_BIN_DIR": "config_folders", "PREVIEW_SNAPSHOT_DIR": "config_folders",
+               "UPLOAD_STAGING_DIR": "config_folders", "MEDIA_CACHE_DIR": "config_programs", "HOOKS_DIR": "config",
+               "PLATFORM_DATA_DIR": "config_paths"}
+_ROOT_KINDS = {"AGENTS_DIR": "agents", "SESSIONS_DIR": "sessions", "MCPS_DIR": "tools"}
+ROOT_NAMES = {f"{module}.{name}": _ROOT_KINDS.get(name, "own")
+              for name, home in _ROOT_HOMES.items() for module in {"config", home}}
 #: The calls whose answer is a root of a kind, by their import name.
 ROOT_MAKERS = {"core.agent_folder.agent_root": "agent", "core.agent_folder.beneath_agent": "agent",
                "services.infra.safe_fs.open_root": "handle", "services.infra.safe_fs.open_dir_beneath": "handle",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 import config
+import config_env
 from core.config import deployment
 from services.mcp import mcp_egress, mcp_registry
 from services.mcp.mcp_registry import McpManifest, NetworkTargetDecl, ServerConfig
@@ -104,8 +105,11 @@ def test_the_phone_address_is_read_again_when_the_daemon_moves(monkeypatch, comp
 
 def test_the_sidecar_plane_follows_its_config_key(monkeypatch, compose):
     real_cfg = config._cfg
-    monkeypatch.setattr(config, "_cfg", lambda k, d="": (
-        "10.99.0.0/24" if k == "OTODOCK_INTERNAL_SUBNET" else real_cfg(k, d)))
+
+    def _cfg(k, d=""):
+        return "10.99.0.0/24" if k == "OTODOCK_INTERNAL_SUBNET" else real_cfg(k, d)
+    monkeypatch.setattr(config, "_cfg", _cfg)
+    monkeypatch.setattr(config_env, "_cfg", _cfg)
     compose["target.lan"] = ["10.99.0.5", "10.204.0.5"]
     assert _egress(monkeypatch, [_homelab()], [("target.lan", 9090)]) == ["10.204.0.5"]
 

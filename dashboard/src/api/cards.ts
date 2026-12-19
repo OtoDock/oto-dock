@@ -60,6 +60,14 @@ export interface CardState {
   outcome: CardOutcome | null
   /** The sentence that says why the card takes no click, else null. */
   expired: string | null
+  /** The stored text a person reads before the press (a check's document and
+   *  script), present only on an action that has it. */
+  detail?: CardDetail
+}
+
+export interface CardDetail {
+  document: string
+  script: string
 }
 
 /** A say click answers `queued` (the server sent the message through the

@@ -8,8 +8,9 @@ last writer differs from the satellite session's user, the divergence is
 write-back path and the session-start merge hold natively, so neither pays a
 sub-resolution on the hot path (a sub is resolved only when actually firing a
 notification). Updated on every platform-side write (dashboard write/upload,
-local file-tools + WOPI via ``propagate_write``, applied satellite write-back,
-initial-sync pull) and cleared on delete.
+local file-tools + WOPI via ``propagate_write``) and by every machine's copy
+that lands (``core/remote/sync/landing.py``: the person who wrote it, or
+cleared when none is known). Cleared on delete.
 
 **Best-effort by design**: an unknown author degrades a shared-file
 divergence to a *silent* safety capture — never to data loss — so missing a
@@ -33,9 +34,11 @@ def _now_iso() -> str:
 
 def record(agent_slug: str, rel_path: str, last_writer: str) -> None:
     """Upsert the platform last-writer (username slug) for a file. A falsy
-    ``last_writer`` (agent-scope / system write with no user identity) is
-    ignored — keep the last *known* human writer rather than blanking it."""
+    ``last_writer`` (an agent's own run, a system write with no person) ends the
+    row: whoever wrote the file before did not write these bytes, and a copy
+    that loses a clash is then told as nobody's."""
     if not last_writer:
+        clear(agent_slug, rel_path)
         return
     with get_conn() as conn:
         conn.execute(

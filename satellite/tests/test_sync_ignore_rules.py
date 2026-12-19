@@ -11,13 +11,13 @@ fixture trees here are the shared symmetry contract.
 
 import pytest
 
+from satellite._vendored.sync_rules import validate_ignore_rules
 from satellite.host import satellite_policy
 from satellite.transport.file_sync import (
     compute_fingerprint,
     compute_manifest,
     detect_changes,
     snapshot_agent_dir,
-    validate_ignore_rules,
 )
 
 # A v1 table shaped like config.SYNC_IGNORE_RULES (subset — the mechanics,

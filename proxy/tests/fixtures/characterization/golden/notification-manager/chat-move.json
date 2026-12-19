@@ -1,0 +1,194 @@
+[
+ {
+  "case": "the tabs that show the chat",
+  "focused": [
+   "user-viewer",
+   "user-viewer2"
+  ]
+ },
+ {
+  "case": "progress, twice before a drain",
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-m1",
+      "done": 2,
+      "step": "copying",
+      "type": "chat_move_progress"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-m1",
+      "done": 2,
+      "step": "copying",
+      "type": "chat_move_progress"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-m1",
+      "done": 1,
+      "step": "copying",
+      "type": "chat_move_progress"
+     },
+     {
+      "chat_id": "chat-m1",
+      "done": 2,
+      "step": "copying",
+      "type": "chat_move_progress"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-m1",
+      "done": 2,
+      "step": "copying",
+      "type": "chat_move_progress"
+     }
+    ]
+   },
+   "viewer-web": {
+    "notify": [
+     {
+      "chat_id": "chat-m1",
+      "done": 2,
+      "step": "copying",
+      "type": "chat_move_progress"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "moved",
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "agent": "alpha",
+      "chat_id": "chat-m1",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "agent": "alpha",
+      "chat_id": "chat-m1",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "agent": "alpha",
+      "chat_id": "chat-m1",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "agent": "alpha",
+      "chat_id": "chat-m1",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "viewer-web": {
+    "notify": [
+     {
+      "agent": "alpha",
+      "chat_id": "chat-m1",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a Shared-only agent's chat moved by nobody",
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "agent": "pool",
+      "chat_id": "chat-m2",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "agent": "pool",
+      "chat_id": "chat-m2",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "agent": "pool",
+      "chat_id": "chat-m2",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "agent": "pool",
+      "chat_id": "chat-m2",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   },
+   "viewer2-web": {
+    "notify": [
+     {
+      "agent": "pool",
+      "chat_id": "chat-m2",
+      "ok": true,
+      "target": "machine-1",
+      "type": "chat_moved"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a move frame with no chat",
+  "frames": {}
+ }
+]

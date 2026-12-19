@@ -1,0 +1,308 @@
+{
+ "a participant fails": {
+  "host chat note": [
+   {
+    "by": "",
+    "kind": "note",
+    "person": "user-admin",
+    "prompt": "[Meeting \"Plan the launch\" (mtg-fail) ended <time> UTC after 3 turns, with Head, Alpha, Beta. The moderator's last turn: Alpha, retry please. The person sees the whole meeting in this chat; you have only this note.]",
+    "role": "admin"
+   }
+  ],
+  "meeting row": {
+   "active": [
+    "head",
+    "beta"
+   ],
+   "status": "active",
+   "summary": ""
+  },
+  "timeline": [
+   [
+    "system",
+    "meeting_started",
+    {
+     "max_turns": 30,
+     "meeting_id": "mtg-fail",
+     "moderator": "head",
+     "participants": [],
+     "topic": "Plan the launch"
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "head",
+     "agent_color": "#aa3300",
+     "agent_display_name": "Head",
+     "meeting_id": "mtg-fail"
+    }
+   ],
+   [
+    "send",
+    "head"
+   ],
+   [
+    "text",
+    "head",
+    "Alpha and Beta, status?"
+   ],
+   [
+    "tool_use",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "tool_input",
+    "head",
+    "mcp__meetings-mcp__direct_to",
+    {
+     "agents": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ],
+   [
+    "tool_result",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "system",
+    "meeting_turn_end",
+    {
+     "agent": "head",
+     "cost_usd": 0
+    }
+   ],
+   [
+    "send",
+    "alpha"
+   ],
+   [
+    "send",
+    "beta"
+   ],
+   [
+    "system",
+    "meeting_agent_failed",
+    {
+     "agent": "alpha",
+     "error": "the engine stopped"
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "beta",
+     "agent_color": "#22aa44",
+     "agent_display_name": "Beta",
+     "meeting_id": "mtg-fail"
+    }
+   ],
+   [
+    "text",
+    "beta",
+    "All green here."
+   ],
+   [
+    "tool_use",
+    "beta",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "tool_input",
+    "beta",
+    "mcp__meetings-mcp__direct_to",
+    {
+     "agents": [
+      "head",
+      "alpha"
+     ]
+    }
+   ],
+   [
+    "tool_result",
+    "beta",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "system",
+    "meeting_turn_end",
+    {
+     "agent": "beta",
+     "cost_usd": 0
+    }
+   ],
+   [
+    "close",
+    "alpha"
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "head",
+     "agent_color": "#aa3300",
+     "agent_display_name": "Head",
+     "meeting_id": "mtg-fail"
+    }
+   ],
+   [
+    "send",
+    "head"
+   ],
+   [
+    "text",
+    "head",
+    "Alpha, retry please."
+   ],
+   [
+    "tool_use",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "tool_input",
+    "head",
+    "mcp__meetings-mcp__direct_to",
+    {
+     "agents": [
+      "alpha"
+     ]
+    }
+   ],
+   [
+    "tool_result",
+    "head",
+    "mcp__meetings-mcp__direct_to"
+   ],
+   [
+    "system",
+    "meeting_turn_end",
+    {
+     "agent": "head",
+     "cost_usd": 0
+    }
+   ],
+   [
+    "system",
+    "meeting_concluded",
+    {
+     "cost_usd": 0.0,
+     "meeting_id": "mtg-fail",
+     "total_turns": 3
+    }
+   ],
+   [
+    "producer_done"
+   ]
+  ],
+  "turn rows": [
+   [
+    1,
+    "head",
+    "assistant",
+    "Alpha and Beta, status?",
+    [
+     {
+      "name": "mcp__meetings-mcp__direct_to"
+     }
+    ],
+    "s-mtg-head",
+    0.0
+   ],
+   [
+    2,
+    "beta",
+    "assistant",
+    "All green here.",
+    [
+     {
+      "name": "mcp__meetings-mcp__direct_to"
+     }
+    ],
+    "s-mtg-beta",
+    0.0
+   ],
+   [
+    3,
+    "head",
+    "assistant",
+    "Alpha, retry please.",
+    [
+     {
+      "name": "mcp__meetings-mcp__direct_to"
+     }
+    ],
+    "s-mtg-head",
+    0.0
+   ]
+  ]
+ },
+ "the moderator fails": {
+  "host chat note": [],
+  "meeting row": {
+   "active": [
+    "alpha"
+   ],
+   "status": "active",
+   "summary": ""
+  },
+  "timeline": [
+   [
+    "system",
+    "meeting_started",
+    {
+     "max_turns": 30,
+     "meeting_id": "mtg-fail-mod",
+     "moderator": "head",
+     "participants": [],
+     "topic": "Plan the launch"
+    }
+   ],
+   [
+    "system",
+    "meeting_turn_start",
+    {
+     "agent": "head",
+     "agent_color": "#aa3300",
+     "agent_display_name": "Head",
+     "meeting_id": "mtg-fail-mod"
+    }
+   ],
+   [
+    "send",
+    "head"
+   ],
+   [
+    "system",
+    "meeting_agent_failed",
+    {
+     "agent": "head",
+     "error": "the moderator's engine stopped"
+    }
+   ],
+   [
+    "close",
+    "head"
+   ],
+   [
+    "system",
+    "meeting_concluded",
+    {
+     "cost_usd": 0.0,
+     "meeting_id": "mtg-fail-mod",
+     "total_turns": 0
+    }
+   ],
+   [
+    "producer_done"
+   ]
+  ],
+  "turn rows": []
+ }
+}

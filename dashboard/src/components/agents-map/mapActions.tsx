@@ -1,5 +1,5 @@
 /** The agent (⋯ / right-click) and map (long-press / right-click) menu
- * actions — plain builders returning `MapMenuAction[]` for the MapMenu
+ * actions — plain builders returning `MenuAction[]` for the MapMenu
  * overlays (split out of AgentsMap3D.tsx on 2026-09-10). */
 import type { Dispatch, SetStateAction } from 'react'
 import type { NavigateFunction } from 'react-router-dom'
@@ -11,7 +11,8 @@ import { toastError } from '../../lib/http/apiJson'
 import { ROLE, canManageAgent, isAdmin } from '../../lib/permissions'
 import type { MapNode } from './layout'
 import type { MenuState, PopupState } from './mapConstants'
-import { MenuIcon, type MapMenuAction } from './MapOverlays'
+import { MenuIcon } from './MapOverlays'
+import type { MenuAction } from '../workspace/FileContextMenu'
 
 export function buildAgentActions({
   popup, user, navigate, setDefault, refreshUser, popupPartners, nodeBySlug,
@@ -34,8 +35,8 @@ export function buildAgentActions({
   popupDept: Department | undefined
   qc: QueryClient
   addMe: ReturnType<typeof useAdminAddUserAgent>
-}): MapMenuAction[] {
-  const agentActions: MapMenuAction[] = []
+}): MenuAction[] {
+  const agentActions: MenuAction[] = []
   if (popup) {
     const n = popup.node
     if (!n.grayed) {
@@ -137,8 +138,8 @@ export function buildMapActions({
   setNewDeptName: Dispatch<SetStateAction<string | null>>
   onCreateAgent: () => void
   onBrowseCommunity: () => void
-}): MapMenuAction[] {
-  const mapActions: MapMenuAction[] = []
+}): MenuAction[] {
+  const mapActions: MenuAction[] = []
   if (menu) {
     if (menu.departmentId) {
       mapActions.push({
@@ -157,7 +158,7 @@ export function buildMapActions({
       })
       // Same actions (and the same page-hosted popups) as the grid view's
       // header buttons — the map must not make agent creation harder to
-      // reach than the fallback view (operator round 17).
+      // reach than the fallback view.
       mapActions.push({
         key: 'create-agent',
         label: 'Create agent…',

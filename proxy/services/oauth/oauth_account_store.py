@@ -286,8 +286,27 @@ def get_canonical_access_token(raw: dict) -> str:
 # The ``extra.flow`` of a token issued by the MCP server's own authorization
 # server to the client this install registered (services/oauth/mcp_authorization.py).
 MCP_AUTHORIZATION_FLOW = "mcp_authorization"
+# The keys of such a token's ``extra`` that its connect writes over the
+# vendor's token answer. A refresh keeps the file's own values of them over
+# the vendor's answer too, so the address the allowlist judges
+# (``resource``), the issuer and where a revoke goes stay the connect's.
+MCP_AUTHORIZATION_KEYS = ("flow", "registration_id", "issuer", "resource", "revocation_endpoint",
+                          "token_endpoint_auth_method")
+
+
+def with_connect_keys(answer: dict, own: dict) -> dict:
+    """``answer`` with every key of ``MCP_AUTHORIZATION_KEYS`` taken from
+    ``own``, and left out where ``own`` has none: a vendor's value under
+    one of those names never reaches the file."""
+    kept = {k: v for k, v in answer.items() if k not in MCP_AUTHORIZATION_KEYS}
+    kept.update((k, own[k]) for k in MCP_AUTHORIZATION_KEYS if k in own)
+    return kept
+# The ``extra.flow`` of a user token GitHub narrowed for an account of
+# OtoDock's GitHub App (services/oauth/github_scoped.py).
+GITHUB_SCOPED_FLOW = "github_scoped"
 # The flows whose files carry no refresh token by design.
-_FLOWS_WITHOUT_REFRESH = ("client_credentials", "personal_access_token", oauth_app_kinds.INSTALLATION_FLOW)
+_FLOWS_WITHOUT_REFRESH = ("client_credentials", "personal_access_token", oauth_app_kinds.INSTALLATION_FLOW,
+                          GITHUB_SCOPED_FLOW)
 
 
 def _parse_expiry(expiry: str) -> datetime | None:
@@ -606,10 +625,15 @@ def account_label_for(
 
 def other_mcps_naming(user_sub: str, provider_id: str, mcp_name: str, label: str) -> list[str]:
     """The installed MCPs of ``provider_id`` other than ``mcp_name`` whose
-    account rows name ``label`` for this person (they share its file)."""
-    from services.mcp import mcp_registry
+    account rows name ``label`` for this person (they share its file). A
+    tool the start could not read (``tool_envs``) counts when its manifest
+    names ``provider_id``, and so does one known by its folder alone, whose
+    provider cannot be read: a sign-in it may share is kept, never ended."""
+    from services.mcp import mcp_registry, tool_envs
     from storage.identity import credential_store
-    siblings = {m.name for m in mcp_registry.get_mcps_by_provider(provider_id)} - {mcp_name}
+    siblings = ({m.name for m in mcp_registry.get_mcps_by_provider(provider_id)}
+                | tool_envs.unreadable_of_provider(provider_id))
+    siblings -= {mcp_name}
     if not siblings:
         return []
     return sorted(siblings & set(credential_store.mcps_naming_label(user_sub, label)))
@@ -629,6 +653,35 @@ def _pick_label(*, user_sub: str, provider_id: str, mcp_name: str, hint: str, ow
     )
 
 
+#: The answer to a sign-in that landed while its tool was being removed,
+#: and to one whose tool is no longer installed.
+SIGNIN_NOT_KEPT = "The tool is being removed. The sign-in was not kept."
+SIGNIN_TOOL_GONE = "This tool is no longer installed, so the sign-in was not kept."
+
+
+def undo_if_removed(user_sub: str, provider_id: str, mcp_name: str, label: str) -> None:
+    """A sign-in just written for a tool whose removal runs now, or is
+    done, is not kept: its account rows go, and its token file unless
+    another installed tool names the label for this person (the file is
+    that tool's too). Raises the refusal the sign-in shows; returns while
+    the tool stays. Called under the label's lock, after the write: a
+    sign-in never waits for a removal, an install or an update."""
+    from services.mcp import mcp_registry
+    from services.oauth import account_release, mcp_authorization
+    from storage import database as task_store
+    from storage.identity import credential_store
+    removing = account_release.being_removed(mcp_name)
+    if not removing and mcp_registry.get_manifest(mcp_name) is not None:
+        return
+    username = task_store.get_username_by_sub(user_sub)
+    if username and not other_mcps_naming(user_sub, provider_id, mcp_name, label):
+        delete_account_token(get_token_base_dir(provider_id, create=False) / username, label)
+    credential_store.delete_user_credentials(user_sub, mcp_name, label)
+    logger.info("A %s sign-in for %s was not kept: the tool is %s", provider_id, mcp_name,
+                "being removed" if removing else "not installed")
+    raise mcp_authorization.AuthorizationError(SIGNIN_NOT_KEPT if removing else SIGNIN_TOOL_GONE, status=409)
+
+
 @contextlib.asynccontextmanager
 async def signin_label(*, user_sub: str, provider_id: str, mcp_name: str, hint: str,
                        own_label: str, userinfo, identity: str, issued: str):
@@ -637,7 +690,8 @@ async def signin_label(*, user_sub: str, provider_id: str, mcp_name: str, hint: 
     written under the person's provider lock and then the label's own lock
     (the one the refresh worker holds across a rewrite). The provider lock
     is the key ``(person, provider, "")``, which no label can be; it is
-    always taken before a label lock and never while one is held."""
+    always taken before a label lock and never while one is held. A sign-in
+    written while its tool is being removed is undone (``undo_if_removed``)."""
     from core.credentials import credential_locks
     async with credential_locks.get_lock(user_sub, provider_id, ""):
         label = await asyncio.to_thread(functools.partial(
@@ -646,3 +700,8 @@ async def signin_label(*, user_sub: str, provider_id: str, mcp_name: str, hint: 
         ))
         async with credential_locks.get_lock(user_sub, provider_id, label):
             yield label
+            await asyncio.to_thread(undo_if_removed, user_sub, provider_id, mcp_name, label)
+    # The account is written: a tool of the person's with no labels yet is
+    # listed with it (``tool_listing.credential_arrived``).
+    from services.mcp import tool_listing
+    tool_listing.credential_arrived(mcp_name, person=user_sub)

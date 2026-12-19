@@ -7,8 +7,10 @@ import type { useArtifactWindows } from '@/hooks/useArtifactWindows'
 import PermissionDialog from '../PermissionDialog'
 import SystemEvent from '../SystemEvent'
 import { limitCardKey, type SystemBlock } from '@/lib/messageBlocks'
-import { loadDismissed, recordDismissed } from '@/lib/chatNoticeDismissals'
+import { loadDismissed, recordDismissed } from '@/lib/chat/chatNoticeDismissals'
 import ArtifactWindows from '../artifacts/ArtifactWindows'
+import QueuedMessages from '../QueuedMessages'
+import type { QueuedMessage } from '@/store/types'
 
 /**
  * The live view of an interactive CLI (PTY) session: a
@@ -35,9 +37,17 @@ interface Props {
    *  terminal, never over its last rows, while no permission card is and
    *  until a person hides that limit's card in this chat. */
   notice?: SystemBlock
+  /** The chat's waiting messages (the page's `shownQueued`): the chips the
+   *  conversation view draws, under the terminal, so a person who stays in
+   *  this view sees that a message waits and does not send it again. */
+  queued?: QueuedMessage[]
+  onCancelQueued?: (index: number) => void
+  mayCancelQueued?: (item: QueuedMessage) => boolean
 }
 
-export default function TerminalView({ ws, chatId, className, agent, artifacts, onExit, notice }: Props) {
+export default function TerminalView({
+  ws, chatId, className, agent, artifacts, onExit, notice, queued, onCancelQueued, mayCancelQueued,
+}: Props) {
   const {
     containerRef, pendingPermission, respondPermission, exited, exitReason,
     reconnecting, focus, readOnly, controller, takeOver,
@@ -64,10 +74,10 @@ export default function TerminalView({ ws, chatId, className, agent, artifacts, 
       if (exited) return { status: 'unavailable', reason: 'session ended' }
       const built = buildArtifactInteractionText(title, payload)
       if ('error' in built) return { status: 'denied', reason: built.error }
-      ws.sendPtyInput(chatId, ptyPasteB64(withInteractiveTime(built.framed)), true)
+      ws.sendPtyInput(chatId, ptyPasteB64(withInteractiveTime(built.framed, agent)), true)
       return { status: 'sent' }
     },
-    [ws, chatId, exited],
+    [ws, chatId, exited, agent],
   )
 
   // plan_review/question get a richer native UI later; for now they render
@@ -147,6 +157,18 @@ export default function TerminalView({ ws, chatId, className, agent, artifacts, 
         </div>
       )}
       </div>
+
+      {/* Its own strip, as the limit's card below: the terminal refits above
+          it, so the engine's own rows and input line stay in view. */}
+      {queued && queued.length > 0 && (
+        <div className="shrink-0 px-3 pt-2 max-h-48 overflow-y-auto" data-testid="terminal-queued">
+          {/* Room for a chip's cancel button, which sits over its corner:
+              the strip's scroll box cuts whatever reaches outside it. */}
+          <div className="max-w-2xl mx-auto pt-3 pr-3 pb-3">
+            <QueuedMessages items={queued} agentName={agent} onCancel={onCancelQueued} mayCancel={mayCancelQueued} />
+          </div>
+        </div>
+      )}
 
       {/* Its own strip: the terminal refits above it, so the engine's own
           rows and input line stay in view. */}

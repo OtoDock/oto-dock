@@ -1,0 +1,14 @@
+{
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "member": [
+  403,
+  "Admin access required"
+ ],
+ "session_token": [
+  403,
+  "This needs a person who is signed in, not an API key."
+ ]
+}

@@ -32,8 +32,9 @@ async def check(chat: dict[str, Any], u) -> None:
     chat is not being deleted, the person may still open it, somebody is at
     the keyboard (the chat's session, as at the draw), and in the agent's
     person may drive it (``visibility.drive_refusal``: the agent's shared
-    space takes the edit tier, a run its own rule). A refusal queues nothing
-    and spends no click."""
+    space takes the edit tier, a run its own rule), and no other person's
+    turn runs there (``turn_holder``). A refusal queues nothing and spends
+    no click."""
     from core.events import input_queue
     from core.session import visibility
     from services.cards.cards import person_present
@@ -52,6 +53,11 @@ async def check(chat: dict[str, Any], u) -> None:
                 and not roles.can_edit(role)):
             refusal = st.SHARED_NEEDS_EDITOR
         raise SayRefused(403, refusal)
+    # While another person's turn runs on a shared chat, nobody else sends.
+    from core.session import turn_holder
+    said = turn_holder.send_refusal(await turn_holder.holder(chat), u.acting_sub or "")
+    if said:
+        raise SayRefused(409, said)
     q = await input_queue.loaded(chat["id"])
     if len(q.items) >= input_queue.CAP:
         raise SayRefused(409, st.TOO_MANY_QUEUED)

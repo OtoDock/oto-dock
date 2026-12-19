@@ -10,7 +10,7 @@ import logging
 import re
 import time
 
-from proxy.client import TOOL_USE_SIGNAL
+from proxy.client import _ERROR_APOLOGY, TOOL_USE_SIGNAL
 from telephony.audio_socket import TYPE_AUDIO, TYPE_HANGUP, AudioSocketError
 from telephony.transfer import loggable_label
 
@@ -25,6 +25,9 @@ UNADOPTED_OPENING_WAIT_S = 15.0
 #: the summary turn queues behind the engine's last turn at the proxy, and a
 #: local model takes 20 to 40 s a turn. Past it the record closes without.
 OUTCOME_SUMMARY_TIMEOUT_S = 45.0
+#: The rest of a finalize besides its summary (a transfer's settle, the
+#: record's update), within which the cleanup waits for it.
+_FINALIZE_MARGIN_S = 5.0
 SUMMARY_UNAVAILABLE = "Call completed (summary unavailable)"
 #: Why an outbound call ended at the PIN gate, as the record and the chat
 #: read it.
@@ -76,16 +79,15 @@ class OutboundMixin:
         Returns the client to use as ``self.llm`` (None → create a fresh
         backend). The pre-generation runs on the SAME proxy session the live
         call continues on; sending the opening prompt again while it is still
-        in flight queues a duplicate prompt behind it (live-hit 2026-09-07: a
-        local model needed ~20 s for the first turn, the old 15 s wait fell
-        back, the model saw the task twice and hung up on its second answer).
-        So the wait is bounded only by ``opening_pregen_timeout_s`` and a
-        timeout CANCELS the pre-generation (its client closes; the fallback
-        turn then runs on a fresh session) instead of racing it. The line
-        stays SILENT while waiting — no thinking filler, no other
-        pre-recorded audio: the first thing the callee hears is the agent's
-        own opening (operator decision 2026-09-07 after a call that played
-        four fillers in a row).
+        in flight queues a duplicate prompt behind it (a local model needed
+        ~20 s for the first turn, the old 15 s wait fell back, the model saw
+        the task twice and hung up on its second answer). So the wait is
+        bounded only by ``opening_pregen_timeout_s`` and a timeout CANCELS
+        the pre-generation (its client closes; the fallback turn then runs on
+        a fresh session) instead of racing it. The line stays SILENT while
+        waiting — no thinking filler, no other pre-recorded audio: the first
+        thing the callee hears is the agent's own opening, never a row of
+        fillers.
         """
         call = self._call_manager.get_call(self._outbound_call_id) if self._call_manager else None
         if call is None:
@@ -289,12 +291,11 @@ class OutboundMixin:
         Drains the AudioSocket TCP receive buffer so frames don't accumulate.
         The STT stream gets each frame as SILENCE via ``feed_during_tts``
         (same echo-management contract as playback mute) so its audio
-        timeline stays continuous — live-hit 2026-08-14 (Call C): with only
-        KeepAlives for the ~10 s opening, Deepgram's socket survived but the
-        streaming session went stale and the first two real utterances after
-        the opening produced no transcript at all. The periodic
-        ``feed_during_opening`` keepalive stays as the belt for providers
-        whose feed_during_tts is a no-op.
+        timeline stays continuous: with only KeepAlives for the ~10 s
+        opening, Deepgram's socket survived but the streaming session went
+        stale and the first two real utterances after the opening produced
+        no transcript at all. The periodic ``feed_during_opening`` keepalive
+        stays as the belt for providers whose feed_during_tts is a no-op.
         """
         frames_read = 0
         try:
@@ -409,7 +410,30 @@ class OutboundMixin:
             self.conn.peer_addr, how, 'sent' if sent else 'not sent')
 
     async def _finalize_outbound_call(self) -> None:
-        """Finalize the outbound call: get outcome summary and update status."""
+        """Finalize the outbound call once, as a task of its own: the call's
+        maximum duration ends the conversation, never the writing of its
+        outcome. A cancel of the caller leaves the task running, and the
+        cleanup waits for it before it closes the call's clients
+        (``_await_finalize``)."""
+        task = self.state._finalize_task
+        if task is None:
+            task = self.state._finalize_task = asyncio.create_task(self._write_outbound_outcome())
+        await asyncio.shield(task)
+
+    async def _await_finalize(self) -> None:
+        """A finalize that began ends before anything it reads is closed,
+        within its own wait for the summary."""
+        task = self.state._finalize_task
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=OUTCOME_SUMMARY_TIMEOUT_S + _FINALIZE_MARGIN_S)
+        except Exception as e:  # noqa: BLE001  # the outcome is best effort, the call already ended
+            logger.warning("[%s] The outbound call's record did not close before the cleanup: %s",
+                           self.conn.peer_addr, type(e).__name__)
+
+    async def _write_outbound_outcome(self) -> None:
+        """Get the outcome summary and update the call's status."""
         if not self._call_manager or not self._outbound_call_id:
             return
 
@@ -465,13 +489,19 @@ class OutboundMixin:
             except Exception as e:  # noqa: BLE001  # the outcome summary is best effort, the call already ended
                 logger.error("[%s] Failed to get outcome summary: %s", self.conn.peer_addr, e)
                 outcome = SUMMARY_UNAVAILABLE
+            # A summary turn that ended in an error answers the client's
+            # apology: the record says the summary is missing, never the apology.
+            if outcome in ("", _ERROR_APOLOGY):
+                outcome = SUMMARY_UNAVAILABLE
 
+            summarized = outcome != SUMMARY_UNAVAILABLE
             self._call_manager.update_status(
                 self._outbound_call_id,
                 CallStatus.COMPLETED,
                 outcome=outcome,
             )
-            logger.info("[%s] Outbound call completed: %s", self.conn.peer_addr, outcome)
+            logger.info("[%s] Outbound call completed %s", self.conn.peer_addr,
+                        "with its summary" if summarized else "with no summary")
         else:
             if self.state.call_outcome == "hangup":
                 how = "the person hung up before the call was completed"

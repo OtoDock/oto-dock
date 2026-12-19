@@ -1,4 +1,4 @@
-"""The checks stores (CHECKS.md): the document index, the verdicts and the
+"""The checks stores: the document index, the verdicts and the
 per-agent settings. Synchronous; callers use ``run_db`` or ``to_thread``.
 """
 
@@ -181,7 +181,7 @@ _VERDICT_DELETE_BATCH = 5000
 
 
 def delete_verdicts_before(cutoff_iso: str, *, agent: str = "", dry_run: bool = False) -> int:
-    """The retention sweep (SESSIONS.md): verdicts older than the session
+    """The retention sweep: verdicts older than the session
     retention window go with the session files, in committed batches, or
     one agent's under its history window (``agent``); the count, or what
     would go on a dry run."""
@@ -216,17 +216,11 @@ def last_verdict_for_chat(chat_id: str, check_name: str) -> dict | None:
 
 
 def judge_spend_today(agent: str, day_start_iso: str) -> float:
-    """The agent's judge spend since ``day_start_iso``: the runs of
-    ``task_type='check'`` joined to the usage ledger through the run's chat
-    (USAGE.md, the unattended grouping)."""
-    from services.scheduler import task_kinds
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(ur.cost_usd),0) AS total FROM task_runs tr "
-            "JOIN usage_records ur ON ur.source_id = tr.chat_id "
-            "WHERE tr.agent=%s AND tr.task_type=%s AND ur.created_at>=%s",
-            (agent, task_kinds.RUN_CHECK, day_start_iso)).fetchone()
-        return float(row["total"] or 0) if row else 0.0
+    """The agent's judge spend since ``day_start_iso``, as the usage page
+    reads it (``db_usage.get_usage_by_check``): each judge chat's usage
+    once however many judge runs it holds."""
+    from storage.billing import db_usage
+    return sum(float(r["total_cost"] or 0) for r in db_usage.get_usage_by_check(day_start_iso, agent=agent))
 
 
 # ── the settings ────────────────────────────────────────────────────────────

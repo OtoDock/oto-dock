@@ -6,38 +6,49 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_deregister_cancels_pending_acks_for_machine():
-    """When a satellite disconnects, all its pending ack futures receive
-    RuntimeError immediately instead of timing out at 30s."""
+async def test_a_drop_fails_every_wait_but_the_four_kinds():
+    """When a satellite disconnects, its waits fail at once instead of timing
+    out, but a start, a message, a terminal's open and a steer to a program
+    that runs a command id once: those wait for its return. Another
+    machine's waits are left alone."""
+    from unittest.mock import AsyncMock, patch
+
     from core.remote.satellite_connection import SatelliteConnectionManager
 
+    class _WS:
+        async def send_text(self, text):
+            pass
+
+        async def close(self, code=1000, reason=""):
+            pass
+
     cm = SatelliteConnectionManager()
-    # Create fake pending-ack entries directly (no real WS)
-    loop = asyncio.get_event_loop()
-    fut_a1 = loop.create_future()
-    fut_a2 = loop.create_future()
-    fut_b = loop.create_future()
-    cm._pending_acks["cmd-a1"] = ("machine-a", fut_a1, None)
-    cm._pending_acks["cmd-a2"] = ("machine-a", fut_a2, None)
-    cm._pending_acks["cmd-b"] = ("machine-b", fut_b, None)
+    with patch("storage.remote_store.update_machine_status"), \
+         patch("storage.remote_store.update_machine_capabilities"), \
+         patch("storage.remote_store.get_remote_machine", return_value=None), \
+         patch("services.engines.token_fanout.machine_signed_in", new=AsyncMock()):
+        await cm.register("machine-a", _WS(), {"runs_once": "boot-a"})
+        await cm.register("machine-b", _WS(), {})
+        waits = {kind: asyncio.create_task(cm.send_command("machine-a", {"type": kind}, timeout=30))
+                 for kind in ("start_session", "send_message", "pty_open", "steer_turn", "codex_steer",
+                              "file_stat", "close_session")}
+        other = asyncio.create_task(cm.send_command("machine-b", {"type": "send_message"}, timeout=30))
+        await asyncio.sleep(0.05)
 
-    # Pretend machine-a was connected (deregister needs to find it)
-    cm._connections["machine-a"] = type("FakeConn", (), {
-        "session_queues": {},
-    })()
+        await cm.deregister("machine-a")
+        await asyncio.sleep(0)
 
-    await cm.deregister("machine-a")
-
-    # Both machine-a futures must be done with RuntimeError
-    assert fut_a1.done()
-    with pytest.raises(RuntimeError):
-        fut_a1.result()
-    assert fut_a2.done()
-    with pytest.raises(RuntimeError):
-        fut_a2.result()
-
-    # machine-b is unaffected
-    assert not fut_b.done()
+        for kind in ("file_stat", "close_session"):
+            with pytest.raises(RuntimeError, match="disconnected"):
+                await waits[kind]
+        assert not any(waits[kind].done()
+                       for kind in ("start_session", "send_message", "pty_open", "steer_turn", "codex_steer"))
+        assert not other.done()
+        for task in [*waits.values(), other]:
+            task.cancel()
+        await asyncio.gather(*waits.values(), other, return_exceptions=True)
+        for timer in cm._grace_timers.values():
+            timer.cancel()
 
 
 @pytest.mark.asyncio

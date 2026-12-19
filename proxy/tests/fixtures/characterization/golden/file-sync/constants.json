@@ -1,0 +1,47 @@
+{
+ "CLOCK_JITTER_MARGIN_SECONDS": 2.0,
+ "DEFAULT_PUSH_ONLY_PREFIXES": [
+  "config/"
+ ],
+ "DEFAULT_PUSH_ONLY_SEGMENTS": [
+  ".claude",
+  ".codex",
+  ".credentials"
+ ],
+ "INCLUDE_DOTTED_DIRS": [
+  ".claude",
+  ".codex"
+ ],
+ "PLATFORM_ONLY_TREES": [
+  "externals",
+  "app-releases",
+  "app-data",
+  "shares"
+ ],
+ "SATELLITE_OWNED_SUBPATHS": [
+  [
+   ".claude",
+   "projects"
+  ],
+  [
+   ".claude",
+   "tasks"
+  ],
+  [
+   ".codex",
+   "sessions"
+  ]
+ ],
+ "_ENGINE_HOME_SYNCED_CHILDREN": {
+  ".claude": [
+   "agents",
+   "commands",
+   "output-styles",
+   "skills"
+  ],
+  ".codex": [
+   "prompts",
+   "skills"
+  ]
+ }
+}

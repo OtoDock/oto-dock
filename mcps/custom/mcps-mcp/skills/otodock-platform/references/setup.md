@@ -9,7 +9,10 @@
   `DASHBOARD_PUBLIC_URL` (the address users browse to — drives cookies, OAuth
   redirects, notification links, and remote-machine pairing; connecting an account works
   only from the dashboard at this address), `TRUSTED_PROXY` (reverse proxy IP), `TZ`,
-  `PROXY_PORT`, `OTODOCK_MAX_FILE_MB` (upload/sync cap, default 1 GB), `OIDC_*` (SSO).
+  `PROXY_PORT`, `OTODOCK_MAX_FILE_MB` (upload/sync cap, default 2 GB), `OIDC_*` (SSO; a
+  first single sign-on whose email another account here uses is refused with "Another account
+  here already uses this email. Ask an admin for help."). `CREDENTIAL_ENCRYPTION_KEY`
+  locks the stored passwords and sign-ins: never delete it.
   A yes/no setting takes `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`; another
   word stops the server at start, naming the setting.
 - **Behind a reverse proxy / forced-login gateway**, these paths must skip the login:
@@ -19,40 +22,55 @@
   `/v1/api/` when anyone uses a personal API key or the `otodock` command, and
   `/v1/twilio/` with Twilio phone lines.
   Nothing else: the tab icon and the document editor (`/collabora/`) pass with the
-  gateway's own sign-in, and `/collabora/` must not be exempted (since 1.9.0 OtoDock
-  admits a request there only with a signed-in person's session).
+  gateway's own sign-in, and `/collabora/` must not be exempted (OtoDock admits a request
+  there only with a signed-in person's session). A cache in front of OtoDock, such as a
+  CDN, keeps a copy of the dashboard's own files alone, as OtoDock's answers say. A rule
+  there that makes it ignore what OtoDock says must go.
 - **Upgrading** = `scripts/upgrade.sh` on a Docker install (it backs up first and prints
   the release's notes); a source install pulls and rebuilds.
   The update waits for open work first: new work is held, and running chats, tasks, calls
   and meetings get up to ten minutes to finish (`OTODOCK_DRAIN_BOUND_S`). What still runs
   then is cut and continues after the update. A turn waiting for a person's answer is not
-  waited for, and it asks again afterwards. A server older than 2.0 cannot wait, so the
-  update to 2.0 cuts what runs and nothing continues by itself: run it when nothing is
-  running. A source install waits only once its service file carries the three new lines
-  of `proxy/proxy.service`. Stopping the stack by hand does not wait: what it cuts
-  continues after the start.
+  waited for, and it asks again afterwards. A source install waits only when its service
+  file carries the stop lines of `proxy/proxy.service`. Stopping the stack by hand does
+  not wait: what it cuts continues after the start. The update stops before it downloads
+  when Docker has under 13 GB free where it keeps its images (`OTODOCK_MIN_FREE_GB` in
+  the shell that runs it, `0` skips the check).
   `backup.sh` and `restore.sh`
-  back up and restore the whole install, and a restore refuses a backup from a newer
-  release. After a restore nothing continues by itself: a cut chat gets the card, a cut run
-  fails, and no one-time task fires for the time that passed. Messages and wakes stored in
-  the backup still go out and start turns. **Setup → OtoDock** *(admin)* shows the running version and whether a newer
-  release is out; after an upgrade a one-time dialog shows what is new. Since 1.9.0 the
+  back up and restore the whole install. A restore refuses while OtoDock runs (it names what still
+  runs and the command that stops it), and refuses a backup from a newer release or from
+  before 2.0. After a restore nothing continues by itself: a cut chat
+  gets the card, a cut run fails, and no one-time task fires for the time that passed.
+  What waited in a chat is set aside with a line, and a typed message is kept on a card.
+  After a restore made any other way, run `scripts/restore.sh --marks-only` before the
+  first start. **Setup → OtoDock** *(admin)* shows the running version and whether a newer
+  release is out; after an upgrade a one-time dialog shows what is new. The
   stack needs Docker Engine 26 and Docker Compose 2.26 or later (the document editor's key
   is mounted as one file of a volume): `install.sh` and `upgrade.sh` check both before
   they change anything. Locked out (a lost admin password, a lost authenticator)?
   `otodock-admin.sh`, downloaded for the running release into the install folder and run
   there with the stack up, resets a password (`user reset-password <email>`), turns off a
-  lost authenticator (`user disable-2fa <email>`) and prints support information with
-  every secret left out (`support-info`).
+  lost authenticator (`user disable-2fa <email>`), ends every sign-in of a person (`user
+  sign-out-everywhere <email>`) and prints support information with every secret left
+  out (`support-info`).
   It also tells whether this is a good moment to update: `status` prints "Idle. A good
   moment to update." or what is busy, such as "Busy: 2 turns, 1 task run. 1 turn waits for
   a person." `drain` waits for open work and holds new work before a restart, and `resume`
   calls that off. A hold with no restart takes new work again after 15 minutes *(whoever
-  runs the server, since 2.0)*.
+  runs the server)*.
 - RAM guide: each concurrent Claude/Codex session grows to ~1 GB; 8 GB ≈ 5–6 sessions,
-  16 GB ≈ 10–12. The platform admits sessions based on live free memory.
+  16 GB ≈ 10–12. The platform admits sessions based on live free memory. A task run that
+  finds no room waits. After 24 hours in which no run ahead of it started
+  (`OTODOCK_TASK_WAIT_MINUTES`), it ends with "The server was too busy to start this run in
+  time."
+- **A full disk**: under 5 GB free on the disk that holds the agents' files
+  (`OTODOCK_MIN_FREE_DISK_MB`, `0` turns it off), no new chat, task or meeting starts:
+  "The server's disk is almost full, so new work cannot start now." Work that runs goes
+  on, and the admins are told before.
 - **Compute machines.** A Docker install runs two containers of OtoDock itself: the
-  server (`otodock-proxy`) and its compute machine (`otodock-compute`). The platform's
+  server (`otodock-proxy`) and its compute machine (`otodock-compute`). A third,
+  `render-browser`, draws pictures of apps and stops by itself, so `docker compose ps -a`
+  shows it exited. The platform's
   chats, tasks, calls and meetings run on a compute machine, each in its sandbox, and
   apps on the one that comes with the platform. No person owns a compute machine.
   **Admin → Remote Machines → Compute machines** *(admin)* lists them with their sessions
@@ -63,7 +81,7 @@
     command it shows on that server as an account that can use sudo. The command works
     once, within an hour, and the server downloads OtoDock's image (about 4 GB). The
     machine shows as Online once it signs in. **Pair again** makes a new command while it
-    is offline. Add only a server you control: chats there run with the accounts of the
+    is offline, and its log saying "No sign-in reached this compute machine" asks for it. Add only a server you control: chats there run with the accounts of the
     people who use them. Only an install in Docker can add one.
   - "OtoDock's compute machine is not connected, so this cannot run now. Try again in a
     few minutes." means the compute machine is down or still starting. Admins get the
@@ -78,8 +96,7 @@
   - A compose override that mounts a folder or an engine into `otodock-proxy` must mount
     the same into `otodock-compute`. `upgrade.sh` stops before it touches the running
     install when it does not, and names the mounts and the command to run after the
-    fix. `upgrade.sh --dry-run` says the same ahead. Coming from 1.9.1, `docker compose`
-    refuses the folder between that fix and the update: run the update right away.
+    fix. `upgrade.sh --dry-run` says the same ahead.
   - An install from source needs its compute unit: stop OtoDock and run
     `scripts/dev-setup.sh --service`, which writes it and builds the bundled tools.
     Without the unit the server answers and nothing runs.
@@ -118,9 +135,10 @@ Two places, same platform:
   (Anthropic, OpenAI, Groq), and **local models** (**Ollama** or an **OpenAI-compatible
   server** by URL), plus per-provider model lists and pricing.
 
-Each engine has its own default model, chosen by tier, which an agent on **Auto** runs:
-Claude Opus 5.5 on Claude Code, GPT-6.2 Sol on Codex, Sonnet 5.5 on Direct LLM. Every
-model list shows its tier, and a pin on a retired model runs on its successor.
+Each engine has its own default model, chosen by tier, which an agent on **Auto** runs.
+Every model list shows its tier, and a pin on a retired model runs on its successor.
+
+Default models: Claude Opus 5.5 on Claude Code, GPT-6.2 Sol on Codex, Sonnet 5.5 on Direct LLM.
 
 Routing rule, engines resolve per person: a person's own connections work on every
 agent that allows the engine (an agent's AI Engines switches are an allowlist, every
@@ -133,13 +151,13 @@ platform lends them. There is nothing to set: picking another engine a few times
 it first. A chat lane an agent starts from a person's chat is theirs on every agent,
 Shared-only ones included: it runs on their own accounts and on the engine their own
 chat there takes. If they have no account for that engine, the lane is refused with a
-note that they can connect one under Settings, AI Engines. Anything that belongs to an
+note that they can connect one in User Settings, AI Engines. Anything that belongs to an
 *agent* (agent-scope tasks and triggers, task lanes that work for the whole agent, every
 task on a Shared-only agent, phone calls) runs
 on the agent's default engine with the subscriptions and keys admins share with agents
-(**Shared with agents** on an admin's account, and Setup → AI Engines). A meeting runs
-on each agent's default engine too, on the accounts of the person who started it when it
-is theirs. A user with
+(**Shared with agents** on an admin's account, and Setup → AI Engines). A personal
+meeting runs each agent on its person's own engine there, with their accounts, and an
+agent-scoped one on each agent's default engine. A user with
 nothing connected can be granted **Platform API** (Admin → Users, per-user switch, off
 by default) to borrow platform **API-key or local** connections — never anyone's
 personal OAuth subscription. When their own account on an engine reaches its limit,
@@ -150,6 +168,8 @@ A task pinned to a model keeps its pin until they edit the task.
 Login health: the platform pre-warns 72 h and 24 h before a Claude login ends and
 names the account in the notice. From 72 h before, the account row shows "Login
 ends in N days" with a **Reconnect** button. A dead login keeps its Reconnect button.
+A sign-out typed in a terminal (`/logout`) ends that terminal's sign-in alone. An account
+is removed under User Settings → AI Engines, **Remove**.
 
 ## Voice & phone (optional add-on)
 
@@ -180,9 +200,19 @@ The `otodock-phone` service ships as a compose overlay
   a shell), **A platform user** (the call runs as that user's own chat, capped at
   manager; require a PIN on an inbound line, or from the person who answers an outbound
   one) or **The agent itself** (a team line: the call runs as the agent's own session,
-  the tools that manage OtoDock off unless the route ticks each). Caller files, phone conversations and the call log age out
+  in its shared space with its memory and its Notebook, so callers read, change and remove
+  what it remembers; the tools that manage OtoDock off unless the route ticks each; a
+  line saved with no PIN asks first). On a route tied to an
+  admin the call acts at manager, and so does the work it sets up: its tasks, check backs,
+  delegated workers and meetings never run above manager. From that call checks cannot be
+  set up, run or detached, no trigger aimed at an app is made, changed or fired, an app
+  deploy or pin waits for a person's approval, and a rollback is left to a person in the
+  app's menu. A task the call changes keeps the lower role. Making it again from the
+  dashboard gives it full rights. Caller files, phone conversations and the call log age out
   together under **Setup → Phone → Caller Data** (90 days by default; **Forget all
   caller data now** is permanent).
+- Talking over the agent, in a voice conversation or on a call, cuts its voice alone: its
+  work goes on, and the words reach it as a typed message does. Stop stops it.
 - On a call the agent hangs up itself when the conversation is done, hands the caller
   to one of the route's transfer targets by name (a blind transfer, on inbound and
   outbound calls) and, on a call another agent placed, asks that agent. An outbound
@@ -210,19 +240,19 @@ The `otodock-phone` service ships as a compose overlay
   Under *Platform only* dictation runs through the speech service when one is set for
   dictation, else on the device. In the Android and iOS apps a device dictation keeps
   listening across pauses until the microphone is tapped again, and stops at the next
-  pause when the app goes to the background. A language the phone offers to download
-  dictates online meanwhile. A phone that hears nothing in a language says so at the
-  stop: pick another language, or ask an admin for a speech provider (User's choice or
-  Platform only). On Android 16, dictation needs the current app.
-  Automatic detection follows the words as they arrive. Where the speech service scores its words, the
-  clearer words decide, so a speaker's accent does not switch the language there. While
-  it decides, for up to 20 seconds on each dictation or call, one or two extra speech
-  streams run, and the speech provider bills them. A dictation tries at most two other
-  languages, and one its words ruled out stays out. A fixed language never adds them. It
-  is on for dictation set to Automatic and for routes made since 1.8.0. An older route
-  turns it on with **Detect the caller's language**. List only the languages the
+  pause when the app goes to the background. A phone that hears nothing in a language
+  says so at the stop: pick another language, or ask an admin for a speech provider.
+  While automatic detection decides, for up to 20 seconds on each dictation or call, one
+  or two extra speech streams run, and the speech provider bills them. A fixed language
+  never adds them. It
+  is on for dictation set to Automatic and for a new route, and **Detect the caller's
+  language** turns it on or off per route. List only the languages the
   install's callers speak: with more to choose from, a caller ends on a neighbouring
   language more often.
+- A dictation through the speech service runs up to the **Dictation limit** (15 minutes
+  unless an admin set 1 to 60 under **Setup → Audio**). The person is told 20 seconds
+  before. At the limit it stops and keeps what it heard. With Automatic it can stop
+  sooner, since the extra streams count.
 
 ## Remote machines
 
@@ -268,20 +298,24 @@ the same dashboard. Pairing is outbound-only (no open ports) and needs
   which switch is still off. For browser control, install Chrome and open it once by
   hand. Running the install command again keeps the permissions. Removing the Mac and
   pairing it again asks for them again.
-- **A Mac paired before 1.9.1** starts chats again after the update. Pair it again so
-  every tool installs: remove it under Remote Machines, pair it, then give back its
-  agents and its browser and computer control.
+- **A Mac paired long ago** may keep an older Python, and a tool may then not install.
+  Remove the Mac under Remote Machines, pair it again, then give back its agents and its
+  browser and computer control.
 - **From the machine's own terminal**: `otodock claude <agent>` (or `otodock codex
   <agent>`) opens a terminal chat with the agent in the current folder, as the machine's
   owner; `--mode ask|auto|dontAsk|plan` picks how much it asks (Auto when left out).
   The chat shows in the dashboard too, where it can be taken over.
-- Files sync **both ways** automatically; generated build directories are auto-skipped;
-  conflicts and deletes land in the workspace **Recover bin** (7 days). A file a program
+- Files sync **both ways** automatically; generated build directories are auto-skipped.
+  When a file changed on both sides, the newer copy stands and the other goes to the
+  workspace **Recover bin** as "A different version", with a "Recover a file" notice;
+  deletes land there too (7 days). A file a program
   on the machine is still writing is never replaced by a save from the platform: that save
-  goes to the Recover bin. Under the engines' own folders (`.claude`, `.codex`) only a
-  person's skills, commands, agents and output styles (Codex: prompts and skills) sync,
-  the rest stays each side's own. Chats on a machine untouched for the retention period
-  (180 days by default) lose their session files there too, never their history (**Setup →
+  goes to the Recover bin. Under the engines' own folders (`.claude`, `.codex`) a person's
+  skills, commands, agents and output styles (Codex: prompts and skills) go from OtoDock
+  to the machine, one made on their own computer stays there, and the rest stays each
+  side's own. On a Linux or Mac machine Claude Code and Codex run commands in bash, also
+  where the person's shell is zsh. Chats on a machine untouched for the retention period
+  (60 days by default) lose their session files there too, never their history (**Setup →
   System Settings → Storage and Retention**, *admin*). Transfers are paced so a slow uplink
   keeps its connection, and a large file keeps going instead of failing on a timeout.
   Whole folders upload too, dropped on the chat or the workspace. Machine cards show live
@@ -295,12 +329,14 @@ the same dashboard. Pairing is outbound-only (no open ports) and needs
   still on their way, so it may not see them yet." A file may be missing or an older copy,
   so the agent checks it before relying on it and says so if it could not use it. The next
   turn does not wait for the same files.
-- **Updates**: with **Auto-update** on (the machine card, admin), a machine takes the
-  platform's new version by itself once nothing runs on it, with one restart. Until then
-  its card shows **Update waiting**. A machine too old to wait updates at its first
+- **Updates**: with **Auto-update** on (the machine's card, under Admin → Remote Machines,
+  and for the person who paired it under User Settings → Remote Machines), a machine takes
+  the platform's new version by itself once nothing runs on it, with one restart. Until
+  then its card shows **Update waiting**. A machine too old to wait updates at its first
   sign-in, which ends its chats. With Auto-update off, OtoDock refuses the machine when it
-  needs a newer version, and **Update now** updates it after saying how many sessions it
-  stops. After an update a chat that was working continues by itself, and an idle chat
+  needs a newer version. **Update now** waits until nothing runs there, and **Update now
+  anyway** asks first, because it stops the sessions there. A machine on a plain http
+  link gets no update pushed: run the installer there again. After an update a chat that was working continues by itself, and an idle chat
   starts again at its next message. The Claude Code and Codex CLIs
   move to the platform's pins on every reconnect; the machine's other tools stay as
   they are.
@@ -318,15 +354,14 @@ the same dashboard. Pairing is outbound-only (no open ports) and needs
   stays open. A turn it lost continues by itself if it reports back within a day. Until the report the chat waits, and after three minutes
   it shows "This turn is waiting for its machine". A person's message continues the chat
   at once. A task run there waits up
-  to 30 minutes, then fails and tells its delegator once.
+  to 30 minutes while the machine is connected, and while it is away up to a day, never
+  past the task's own timeout. Then it fails and tells its delegator once.
 - **A machine that goes away**: a machine that sends nothing reads "slow connection"
   after a minute and offline within 90 seconds. Only its own turns and files wait for it,
   never another machine's or a chat on the platform. The program on the machine keeps
-  working: when the link is back, the turn goes on as if nothing happened, also after a
-  longer break. A message sent meanwhile waits with a line that says the machine is
-  reconnecting or not answering, and goes out when it is back. Files it is owed arrive
-  when it returns. A machine too slow to take what it is sent is cut and reconnects by
-  itself. When the machine restarts while the platform stays up, for an update or after a
+  working, and when the link is back the turn goes on. A message sent meanwhile waits with
+  a line that says so, and goes out, with the files the machine is owed, when it is back.
+  A machine too slow to take what it is sent is cut and reconnects by itself. When the machine restarts while the platform stays up, for an update or after a
   crash, a chat that was working continues by itself.
 
 ## The Android and iOS apps
@@ -334,16 +369,15 @@ the same dashboard. Pairing is outbound-only (no open ports) and needs
 The Android app opens the same dashboard and adds what a phone does best: push
 notifications, an alarm that rings for a danger notification until it is dismissed or
 for up to five minutes, the phone's location for an agent that asks (Android asks the
-person first) and dictation with the phone's microphone. It comes to Google Play after
-the 1.9.0 release, and it works best with an OtoDock server on 1.9.0 or later. The **iOS
-app** (iPhone and iPad, on TestFlight for now) does the same, but when the app is not on
+person first) and dictation with the phone's microphone. It is on Google Play. The **iOS
+app** (iPhone and iPad, on the App Store) does the same, but when the app is not on
 screen a danger notification does not ring until dismissed: it is a time-sensitive alert
 with its sound, which passes Focus. On first launch **Connect to Server** asks for the
 address people use for the dashboard (`DASHBOARD_PUBLIC_URL`). The app can hold several
 servers: the avatar menu's **App Settings** lists them under **Installations**, where a
 tap switches, and a three-finger swipe across any page switches too, where the phone
-does not keep that gesture for itself. In the 1.9.1 apps a switch works while an agent
-replies, and the reply is there on return. During a live meeting or voice conversation
+does not keep that gesture for itself. A switch works while an agent replies, and the
+reply is there on return. During a live meeting or voice conversation
 in the chat the swipe refuses, and the **Installations** list asks first, because the
 switch ends it.
 If alarms come late, App Settings shows **Alarms on this phone** while Android may hold

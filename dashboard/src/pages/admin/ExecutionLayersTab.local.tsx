@@ -118,12 +118,14 @@ function LocalEndpointRow({ group: g, layer, engines, onDiscover }: {
   const manageable = rows.every((e) => e.is_mine)
   const here = g.engines[layer]
   const canDiscover = here?.status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE
+  // The server's name, which each engine's controls carry: one per server.
+  const server = g.label || g.endpoint_url
 
   return (
     <div className="flex flex-wrap items-center gap-2 sm:gap-3 py-2 px-3 rounded-card hover:bg-surface-hover group">
       <div className="flex-1 min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-sm font-medium text-primary truncate">{g.label || g.endpoint_url}</span>
+          <span className="text-sm font-medium text-primary truncate">{server}</span>
           <Badge variant="info">{PROVIDER_LABELS[g.provider] || g.provider}</Badge>
           {g.has_api_key && <Badge>Key set</Badge>}
         </div>
@@ -134,7 +136,7 @@ function LocalEndpointRow({ group: g, layer, engines, onDiscover }: {
               <label className="flex items-center gap-1 text-xs text-tertiary cursor-pointer">
                 <input
                   type="checkbox"
-                  aria-label={e.label}
+                  aria-label={`${e.label} on ${server}`}
                   checked={g.engines[e.id]?.status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE}
                   disabled={!manageable || setEngine.isPending}
                   onChange={(ev) => {
@@ -145,7 +147,7 @@ function LocalEndpointRow({ group: g, layer, engines, onDiscover }: {
                 />
                 {e.label}
               </label>
-              <InfoTip label={e.label}>{`Make this server available on ${e.label}`}</InfoTip>
+              <InfoTip label={`${e.label} on ${server}`}>{`Make this server available on ${e.label}`}</InfoTip>
               <SaveState state={stateOf(e.id)} />
             </span>
           ))}
@@ -205,8 +207,8 @@ export function AddLocalEndpointForm({ currentLayer, engines, onDone }: {
   const [label, setLabel] = useState('')
   const [url, setUrl] = useState<string>(LOCAL_PROVIDERS[1].url)
   const [apiKey, setApiKey] = useState('')
-  // Every engine that accepts a local endpoint is on by default (operator
-  // decision): the admin unticks what it should not serve.
+  // Every engine that accepts a local endpoint is on by default: the
+  // admin unticks what it should not serve.
   const [layers, setLayers] = useState<string[]>(() => engines.map((e) => e.id))
   const addMut = useAddLocalEndpoint()
   const formRef = useRef<HTMLDivElement>(null)

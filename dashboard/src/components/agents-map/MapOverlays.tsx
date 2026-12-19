@@ -1,12 +1,13 @@
 /** The map's small presentational overlays: the link/move ModeBanner, the
- * MapMenu context-menu idiom (+ its MenuIcon and MapMenuAction shape) and
+ * MapMenu context menu (+ its MenuIcon, on the workspace menu's row type) and
  * the inline New-department form (split out of AgentsMap3D.tsx on
  * 2026-09-10). */
 import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { useCreateDepartment } from '../../api/departments'
 import { pushEscHandler } from '../../lib/escStack'
-import { POPOVER } from '../ui/classes'
+import { MENU_ITEM, MENU_ITEM_DANGER, POPOVER } from '../ui/classes'
+import type { MenuAction } from '../workspace/FileContextMenu'
 
 /** The mode banner (link / move): the app's glass idiom — dark panel,
  * classic border, the source agent as a color-tinted chip (initials +
@@ -56,14 +57,6 @@ export function MenuIcon({ d }: { d: string }) {
   )
 }
 
-export interface MapMenuAction {
-  key: string
-  label: string
-  tone?: 'default' | 'danger'
-  icon: ReactNode
-  onClick: () => void
-}
-
 /** The workspace context-menu idiom (FileContextMenu's exact styling) with
  * an optional header block: agent/department name + subtitle (no
  * description: the menu is for acting, not reading). */
@@ -71,7 +64,7 @@ export function MapMenu({ x, y, header, actions, onClose }: {
   x: number
   y: number
   header?: { title: string; subtitle?: string }
-  actions: MapMenuAction[]
+  actions: MenuAction[]
   onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -112,11 +105,7 @@ export function MapMenu({ x, y, header, actions, onClose }: {
             a.onClick()
             onClose()
           }}
-          className={`w-full flex items-center gap-2 px-3 py-1.5 text-xs transition-colors duration-fast ${
-            a.tone === 'danger'
-              ? 'text-status-danger-fg hover:bg-status-danger-bg'
-              : 'text-primary hover:bg-surface-hover'
-          }`}
+          className={a.tone === 'danger' ? MENU_ITEM_DANGER : MENU_ITEM}
         >
           {a.icon}
           <span>{a.label}</span>
@@ -155,8 +144,8 @@ export function NewDepartmentInline({ name, onName, onClose, onCreated }: {
       </button>
       <button onClick={onClose} className="text-hero-text-muted hover:text-hero-text text-xs">✕</button>
       {create.isError && (
-        <span role="alert" className="flex items-center gap-1 text-xs text-hero-text">
-          <span aria-hidden className="text-status-danger-solid">⚠</span>
+        <span role="alert" className="flex items-center gap-1 text-xs text-hero-danger">
+          <span aria-hidden>⚠</span>
           {(create.error as Error).message}
         </span>
       )}

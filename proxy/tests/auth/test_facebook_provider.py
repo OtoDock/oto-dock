@@ -279,13 +279,13 @@ class TestFacebookRefresh:
 class TestFacebookUserinfo:
     async def test_userinfo_with_email(self, provider):
         client = _client(get_response=_resp(
-            {"id": "1020304050", "name": "Dimi Tsis", "email": "d@example.com"},
+            {"id": "1020304050", "name": "Dora Vale", "email": "d@example.com"},
         ))
         with patch("auth.oauth_providers.facebook.httpx.AsyncClient",
                    return_value=client):
             info = await provider.fetch_userinfo(access_token="AT")
         assert info.email == "d@example.com"
-        assert info.name == "Dimi Tsis"
+        assert info.name == "Dora Vale"
         assert info.account_id == "1020304050"
         assert client.get.await_args.kwargs["params"] == {
             "fields": "id,name,email",
@@ -296,12 +296,12 @@ class TestFacebookUserinfo:
         profile NAME substitutes so the account label (and token filename)
         stays human-readable instead of a numeric Graph id."""
         client = _client(get_response=_resp(
-            {"id": "1020304050", "name": "Dimi Tsis"},
+            {"id": "1020304050", "name": "Dora Vale"},
         ))
         with patch("auth.oauth_providers.facebook.httpx.AsyncClient",
                    return_value=client):
             info = await provider.fetch_userinfo(access_token="AT")
-        assert info.email == "Dimi Tsis"
+        assert info.email == "Dora Vale"
         assert info.account_id == "1020304050"
 
     async def test_userinfo_error_raises(self, provider):

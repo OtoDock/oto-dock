@@ -1,0 +1,751 @@
+{
+ "a Shared-only agent": {
+  "case": {
+   "base": {
+    "users/bob/workspace/old.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "exclude_user_dirs": true,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "app-data/app/db.sqlite",
+    "externals/caller/x.txt",
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json",
+    "service-accounts/sa.json",
+    "shares/snap/s.json"
+   ]
+  }
+ },
+ "a compute machine many share, alice's session": {
+  "case": {
+   "base": {
+    "users/bob/workspace/old.md": [
+     "sha256:o",
+     1.0
+    ]
+   },
+   "kwargs": {
+    "shared_by_many": true,
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:a",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "users/alice/workspace/a.md"
+    },
+    {
+     "base_hash": "sha256:m",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/workspace/mine.md"
+    },
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "app-data/app/db.sqlite",
+    "externals/caller/x.txt",
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json",
+    "service-accounts/sa.json",
+    "shares/snap/s.json"
+   ]
+  }
+ },
+ "a compute machine many share, the agent's own run": {
+  "case": {
+   "kwargs": {
+    "shared_by_many": true,
+    "target_role": "manager",
+    "target_username": ""
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "app-data/app/db.sqlite",
+    "externals/caller/x.txt",
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json",
+    "service-accounts/sa.json",
+    "shares/snap/s.json"
+   ]
+  }
+ },
+ "a machine whose owner is gone": {
+  "case": {
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": ""
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:m",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/workspace/mine.md"
+    },
+    {
+     "base_hash": "sha256:t",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/bob/workspace/theirs.md"
+    },
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "app-data/app/db.sqlite",
+    "externals/caller/x.txt",
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json",
+    "service-accounts/sa.json",
+    "shares/snap/s.json",
+    "users/alice/workspace/a.md",
+    "users/bob/workspace/b.md"
+   ]
+  }
+ },
+ "alice's own machine": {
+  "case": {
+   "kwargs": {
+    "target_role": "editor",
+    "target_username": "alice"
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:a",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "users/alice/workspace/a.md"
+    },
+    {
+     "base_hash": "sha256:m",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/workspace/mine.md"
+    },
+    {
+     "base_hash": "sha256:t",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/bob/workspace/theirs.md"
+    },
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "app-data/app/db.sqlite",
+    "externals/caller/x.txt",
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json",
+    "service-accounts/sa.json",
+    "shares/snap/s.json",
+    "users/bob/workspace/b.md"
+   ]
+  }
+ },
+ "an admin-shared machine, alice's session": {
+  "case": {
+   "kwargs": {
+    "session_username": "alice",
+    "target_role": "editor",
+    "target_username": null
+   },
+   "local": [
+    [
+     "users/alice/workspace/mine.md",
+     "sha256:m",
+     1.0
+    ],
+    [
+     "users/bob/workspace/theirs.md",
+     "sha256:t",
+     1.0
+    ],
+    [
+     "workspace/w.md",
+     "sha256:w",
+     1.0
+    ]
+   ],
+   "remote": [
+    {
+     "hash": "sha256:a",
+     "mtime": 1.0,
+     "path": "users/alice/workspace/a.md"
+    },
+    {
+     "hash": "sha256:b",
+     "mtime": 1.0,
+     "path": "users/bob/workspace/b.md"
+    },
+    {
+     "hash": "sha256:sa",
+     "mtime": 1.0,
+     "path": "service-accounts/sa.json"
+    },
+    {
+     "hash": "sha256:kc",
+     "mtime": 1.0,
+     "path": "knowledge/.credentials/sa.json"
+    },
+    {
+     "hash": "sha256:mc",
+     "mtime": 1.0,
+     "path": "knowledge/shared/lib-src/.credentials/t.json"
+    },
+    {
+     "hash": "sha256:ex",
+     "mtime": 1.0,
+     "path": "externals/caller/x.txt"
+    },
+    {
+     "hash": "sha256:sh",
+     "mtime": 1.0,
+     "path": "shares/snap/s.json"
+    },
+    {
+     "hash": "sha256:ad",
+     "mtime": 1.0,
+     "path": "app-data/app/db.sqlite"
+    },
+    {
+     "hash": "sha256:w",
+     "mtime": 1.0,
+     "path": "workspace/w.md"
+    }
+   ]
+  },
+  "plan": {
+   "actions": [
+    {
+     "base_hash": "sha256:a",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "pull",
+     "rel_path": "users/alice/workspace/a.md"
+    },
+    {
+     "base_hash": "sha256:m",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/alice/workspace/mine.md"
+    },
+    {
+     "base_hash": "sha256:t",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "push",
+     "rel_path": "users/bob/workspace/theirs.md"
+    },
+    {
+     "base_hash": "sha256:w",
+     "capture_based": null,
+     "capture_free_only": false,
+     "capture_reason": null,
+     "capture_side": null,
+     "capture_told": true,
+     "clear_base": false,
+     "drop_tombstone": false,
+     "keep_mtime": null,
+     "notify_user": null,
+     "op": "noop",
+     "rel_path": "workspace/w.md"
+    }
+   ],
+   "left_unread": [],
+   "to_scrub": [
+    "knowledge/.credentials/sa.json",
+    "knowledge/shared/lib-src/.credentials/t.json"
+   ]
+  }
+ }
+}

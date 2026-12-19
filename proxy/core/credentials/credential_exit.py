@@ -1,7 +1,7 @@
 """The platform's half of the credential exit. Every session runs on a
 machine, and that machine's satellite runs the relay (``exit_relay.Relay``,
 vendored byte for byte) on its loopback; the platform gives each session its
-door and its values (CREDENTIALS.md "The credential exit"):
+door and its values:
 
 * **The door** (``machine_block``): the session's secret, derived per
   session (``_door_secret``, stored nowhere), the hash its pushed values are
@@ -139,7 +139,7 @@ _sessions: dict[str, _Session] = {}
 
 async def attach_sandbox(session_id: str, builder, extra_env: dict[str, str],
                          host_config_dir: str | Path, *, sandbox_config_dir: str,
-                         direct_hosts: Iterable[str] = (), machine=None) -> None:
+                         machine, direct_hosts: Iterable[str] = ()) -> None:
     """A compute session's half of the exit at its start: its carves
     registered, the exit's port on the sandbox description
     (``SandboxBuilder.exit_port``, spliced by the render onto the machine's
@@ -149,14 +149,13 @@ async def attach_sandbox(session_id: str, builder, extra_env: dict[str, str],
     spawns later for the session (``env_of``). Nothing is attached when the
     one machine rule refuses the machine (``exit_machine_refusal``): the
     build has left out every tool that holds a declared key there, so its
-    render gets the description without the exit. A session with no
-    machine has no exit: every session runs on one, and such a start is
-    logged."""
+    render gets the description without the exit. ``machine`` is the
+    session's compute placement: every session runs on one, and its build
+    refuses a session with none first, so None is a caller's error."""
     from core.sandbox.sandbox_render import EXIT_BUNDLE_PATH
     from services.mcp.mcp_session_config import exit_machine_refusal
     if machine is None:
-        logger.warning("credential exit: %s starts on no machine, so no exit is attached", session_id[:8])
-        return
+        raise ValueError(f"exit {session_id[:8]}: no compute machine for the session")
     if exit_machine_refusal(machine):
         return
     carves = tuple(str(h) for h in getattr(builder.cfg, "net_allow_hosts", ()) or ())

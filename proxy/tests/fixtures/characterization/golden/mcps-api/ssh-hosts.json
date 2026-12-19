@@ -1,0 +1,135 @@
+{
+ "darwin": {
+  "body": {
+   "hosts": [
+    {
+     "command": "ssh -i \"$OTO_SSH_KEY_DIR/prod_key.pub\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C\" -o ControlPersist=60s -p 2222 root@192.0.2.10",
+     "host": "192.0.2.10",
+     "key_name": "prod_key",
+     "name": "prod",
+     "port": "2222",
+     "username": "root"
+    },
+    {
+     "command": "ssh -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C\" -o ControlPersist=60s -p 22 192.0.2.11",
+     "host": "192.0.2.11",
+     "key_name": "",
+     "name": "192.0.2.11",
+     "port": "22",
+     "username": ""
+    }
+   ]
+  },
+  "status": 200
+ },
+ "linux": {
+  "body": {
+   "hosts": [
+    {
+     "command": "ssh -i \"$OTO_SSH_KEY_DIR/prod_key.pub\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C\" -o ControlPersist=60s -p 2222 root@192.0.2.10",
+     "host": "192.0.2.10",
+     "key_name": "prod_key",
+     "name": "prod",
+     "port": "2222",
+     "username": "root"
+    },
+    {
+     "command": "ssh -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C\" -o ControlPersist=60s -p 22 192.0.2.11",
+     "host": "192.0.2.11",
+     "key_name": "",
+     "name": "192.0.2.11",
+     "port": "22",
+     "username": ""
+    }
+   ]
+  },
+  "status": 200
+ },
+ "live_editor_session": {
+  "body": {
+   "hosts": [
+    {
+     "command": "\"${OTO_SSH:-ssh}\" -i \"$OTO_SSH_KEY_DIR/prod_key.pub\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -p 2222 root@192.0.2.10",
+     "host": "192.0.2.10",
+     "key_name": "prod_key",
+     "name": "prod",
+     "port": "2222",
+     "username": "root"
+    },
+    {
+     "command": "\"${OTO_SSH:-ssh}\" -o StrictHostKeyChecking=accept-new -p 22 192.0.2.11",
+     "host": "192.0.2.11",
+     "key_name": "",
+     "name": "192.0.2.11",
+     "port": "22",
+     "username": ""
+    }
+   ],
+   "note": "On this Windows computer the lines run Windows' own ssh, `$OTO_SSH`, because the `ssh` and `scp` of Git Bash cannot reach the agent: copy files with `scp -S \"$OTO_SSH\"`."
+  },
+  "status": 200
+ },
+ "live_viewer_session": [
+  403,
+  "The editor role or above on this agent is required to list SSH hosts"
+ ],
+ "not_enabled": [
+  403,
+  "ssh-hosts is not enabled for this agent"
+ ],
+ "session_with_no_live_context": [
+  403,
+  "This session is not handed the agent's SSH hosts"
+ ],
+ "unknown_os": {
+  "body": {
+   "hosts": [
+    {
+     "command": "ssh -i \"$OTO_SSH_KEY_DIR/prod_key.pub\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -p 2222 root@192.0.2.10",
+     "host": "192.0.2.10",
+     "key_name": "prod_key",
+     "name": "prod",
+     "port": "2222",
+     "username": "root"
+    },
+    {
+     "command": "ssh -o StrictHostKeyChecking=accept-new -p 22 192.0.2.11",
+     "host": "192.0.2.11",
+     "key_name": "",
+     "name": "192.0.2.11",
+     "port": "22",
+     "username": ""
+    }
+   ]
+  },
+  "status": 200
+ },
+ "viewer": [
+  403,
+  "Manager access required for this agent"
+ ],
+ "windows": {
+  "body": {
+   "hosts": [
+    {
+     "command": "\"${OTO_SSH:-ssh}\" -i \"$OTO_SSH_KEY_DIR/prod_key.pub\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -p 2222 root@192.0.2.10",
+     "host": "192.0.2.10",
+     "key_name": "prod_key",
+     "name": "prod",
+     "port": "2222",
+     "username": "root"
+    },
+    {
+     "command": "\"${OTO_SSH:-ssh}\" -o StrictHostKeyChecking=accept-new -p 22 192.0.2.11",
+     "host": "192.0.2.11",
+     "key_name": "",
+     "name": "192.0.2.11",
+     "port": "22",
+     "username": ""
+    }
+   ],
+   "note": "On this Windows computer the lines run Windows' own ssh, `$OTO_SSH`, because the `ssh` and `scp` of Git Bash cannot reach the agent: copy files with `scp -S \"$OTO_SSH\"`."
+  },
+  "status": 200
+ }
+}

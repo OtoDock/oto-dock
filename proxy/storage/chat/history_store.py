@@ -38,7 +38,8 @@ def agents_with_chats() -> list[str]:
 def candidate_chats(agent: str, cutoff_iso: str, source_types: list[str], limit: int) -> list[dict]:
     """The agent's chats past the cutoff, oldest first, whose whole group is
     past it too. Meetings hang on their parent chat with no foreign key and
-    mint no row of their own, so a meeting's parent stays."""
+    mint no row of their own, so a meeting's parent stays. A conversation of
+    the Conversations tab is never one: the caller-data pass owns it."""
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT c.id, c.user_sub, c.agent, c.session_id, c.codex_thread_id,
@@ -47,6 +48,7 @@ def candidate_chats(agent: str, cutoff_iso: str, source_types: list[str], limit:
                  FROM chats c
                 WHERE c.agent = %(agent)s
                   AND c.source_type = ANY(%(sources)s)
+                  AND NOT (c.source_type = 'phone' AND c.user_sub = 'phone')
                   AND c.updated_at < %(cutoff)s
                   AND NOT EXISTS (SELECT 1 FROM meetings m WHERE m.parent_chat_id = c.id)
                   AND NOT EXISTS (SELECT 1 FROM chats p

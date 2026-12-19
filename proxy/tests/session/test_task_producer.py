@@ -285,9 +285,9 @@ async def test_a_stop_before_the_run_began_still_reviews(clean_registries):
 
 @pytest.mark.asyncio
 async def test_pending_command_never_resolves_gives_up_without_nudge(clean_registries):
-    """The incident shape: a command that never exits. The producer must wait
-    out ONE bounded ceiling, then finish WITHOUT nudging — never a false
-    "completed their work" turn, never an unbounded loop."""
+    """A command that never exits. The producer must wait out ONE bounded
+    ceiling, then finish WITHOUT nudging — never a false "completed their
+    work" turn, never an unbounded loop."""
     sid = "tp-stuck"
     clean_registries.append(sid)
     bgreg = get_bg_command_registry(sid)
@@ -523,7 +523,7 @@ async def test_the_producer_never_sends_the_streams_done(clean_registries):
 @pytest.mark.asyncio
 async def test_nudge_names_finished_commands(clean_registries):
     """Labels captured at spawn ride the review nudge, so the model can tell
-    WHICH command finished (2026-08-27 dogfooding find)."""
+    WHICH command finished."""
     sid = "tp-cmd-labels"
     clean_registries.append(sid)
     bgreg = get_bg_command_registry(sid)
@@ -602,9 +602,9 @@ async def test_a_review_names_the_prompts_agent_count(clean_registries):
 
 @pytest.mark.asyncio
 async def test_stall_nudge_warns_of_still_running_siblings(clean_registries):
-    """THE dogfooding scenario (staggered jobs): the stall nudge fires for the
-    finished agents while a command still runs — it must say so, or the model
-    reads the still-running job's output file as final."""
+    """Staggered jobs: the stall nudge fires for the finished agents while a
+    command still runs — it must say so, or the model reads the still-running
+    job's output file as final."""
     sid = "tp-still-running"
     clean_registries.append(sid)
     bgreg = get_bg_command_registry(sid)

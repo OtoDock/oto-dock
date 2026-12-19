@@ -106,14 +106,14 @@ export default function AgentGrid({ embedded = false }: { embedded?: boolean }) 
   const displayName = (name: string) =>
     name.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
 
-  // Departments as collapsible groups above the plain grid (operator
-  // 2026-08-15). Grouping keys ride the agents payload itself
-  // (department_id / department_level_id); useDepartments supplies names,
-  // level labels, and the display order (name-ascending from the API). In-
-  // group order matches the 3D map's stage: level rank asc, then slug asc
-  // (the agents list arrives slug-sorted; the rank sort is stable). Members
-  // with no/dangling level sort last with no role badge — the map DROPS
-  // those from its amphitheater, the grid must not.
+  // Departments as collapsible groups above the plain grid. Grouping keys
+  // ride the agents payload itself (department_id / department_level_id);
+  // useDepartments supplies names, level labels, and the display order
+  // (name-ascending from the API). In-group order matches the 3D map's
+  // stage: level rank asc, then slug asc (the agents list arrives
+  // slug-sorted; the rank sort is stable). Members with no/dangling level
+  // sort last with no role badge — the map DROPS those from its
+  // amphitheater, the grid must not.
   const groups = useMemo(() => {
     if (!agents || !departments) return []
     const byDept = new Map<string, AgentSummary[]>()

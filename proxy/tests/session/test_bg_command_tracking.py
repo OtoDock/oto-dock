@@ -16,6 +16,8 @@ or  ./venv/bin/python -m pytest tests/session/test_bg_command_tracking.py -q
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +26,7 @@ from core.events.bg_command_state import get_bg_command_registry
 from core.layers.cli.layer import cli_chunk_to_events
 from core.layers.cli.translator import ClaudeCLIEventTranslator
 from core.session.session_state import get_subagent_registry
+from core.session.state import pump_bridge
 
 
 def _bash_tool_call(idx: int, tool_id: str, input_json: str) -> list[dict]:
@@ -343,8 +346,8 @@ def test_interrupt_diagnostic_error_is_dropped():
     # The same marker can arrive as an is_error RESULT when the graceful
     # interrupt lands mid-tool-use (stop_reason=tool_use) — a duplex
     # barge-in during a web search rendered "Error: [ede_diagnostic] …"
-    # in the chat (live-hit 2026-08-11). Drop it on the error path too;
-    # real errors still surface.
+    # in the chat. Drop it on the error path too; real errors still
+    # surface.
     from core.layers.cli.helpers import ClaudeStreamChunk
     noise = ClaudeStreamChunk(
         text="[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
@@ -486,8 +489,7 @@ def bound_turn(monkeypatch):
     from core.events import bg_command_state
     from core.session import session_state
     pushed: list[tuple[str, dict]] = []
-    monkeypatch.setattr(session_state, "_push_pump_event_fn",
-                        lambda cid, ev: pushed.append((cid, ev)) or True)
+    monkeypatch.setattr(pump_bridge, "_push_pump_event_fn", lambda cid, ev: pushed.append((cid, ev)) or True)
     sid = "s-bound-turn"
     get_subagent_registry(sid).chat_id = "chat-bound"
     get_bg_command_registry(sid).chat_id = "chat-bound"
@@ -531,7 +533,7 @@ def test_between_turns_the_frame_goes_to_the_chat_s_viewers(monkeypatch):
 
     from core.events import bg_command_state
     from core.session import session_state
-    monkeypatch.setattr(session_state, "_push_pump_event_fn", lambda cid, ev: False)
+    monkeypatch.setattr(pump_bridge, "_push_pump_event_fn", lambda cid, ev: False)
     queue: asyncio.Queue = asyncio.Queue()
     session_state._dashboard_notify_queues["s-viewer"] = queue
     sid = "s-between"
@@ -578,16 +580,24 @@ class _MonitorLayer:
         return self._on_drain()
 
 
-async def _run_monitor(monkeypatch, sid: str, on_drain) -> list[dict]:
+class _SelfWakingLayer(_MonitorLayer):
+    """An engine that reviews finished background work by itself (Claude)."""
+
+    async def session_self_wakes(self, session_id: str) -> bool:
+        return True
+
+
+async def _run_monitor(monkeypatch, sid: str, on_drain, layer=_MonitorLayer, *,
+                       chat: dict | None = None) -> list[dict]:
     import asyncio
 
     from core.events import pump_bg_monitors
     from core.session.session_state import _dashboard_notify_queues
-    monkeypatch.setattr(pump_bg_monitors.task_store, "get_chat", lambda cid: {})
+    monkeypatch.setattr(pump_bg_monitors.task_store, "get_chat", lambda cid: chat or {})
     queue: asyncio.Queue = asyncio.Queue()
     _dashboard_notify_queues[sid] = queue
     try:
-        await pump_bg_monitors._bg_command_monitor(_MonitorLayer(on_drain), sid, "c-" + sid, 1)
+        await pump_bg_monitors._bg_command_monitor(layer(on_drain), sid, "c-" + sid, 1)
     finally:
         _dashboard_notify_queues.pop(sid, None)
     return [queue.get_nowait() for _ in range(queue.qsize())]
@@ -631,6 +641,142 @@ async def test_monitor_nudges_for_a_completion_the_model_never_saw(monkeypatch):
         "type": "bg_command_done", "tool_use_id": "tuM2", "status": "completed"}}
     assert nudge["type"] == "bg_command_nudge"
     assert nudge["labels"] == ["bM2 — make test"]
+
+
+def _a_test_run_beside_a_server(sid: str, *, server_ends_after: float | None = None):
+    """A test run that finishes at the first look and a dev server that runs
+    on (until ``server_ends_after`` seconds, when given): the drain the
+    monitor polls, on a fresh registry."""
+    import time
+
+    from core.session.session_state import resolve_bg_command_frame
+    reg = get_bg_command_registry(sid)
+    reg.register_spawn("cTest", "tuTest", label="npm test")
+    reg.register_spawn("cServer", "tuServer", label="npm run dev")
+    started = time.monotonic()
+
+    def drain() -> bool:
+        def ends(task_id: str) -> bool:
+            return resolve_bg_command_frame(sid, {"type": "system", "subtype": "task_updated",
+                                                  "task_id": task_id, "patch": {"status": "completed"}})
+        if "cTest" not in reg.completed and "cTest" in reg.spawned:
+            return ends("cTest")
+        if (server_ends_after is not None and "cServer" in reg.spawned and "cServer" not in reg.completed
+                and time.monotonic() - started >= server_ends_after):
+            return ends("cServer")
+        return False
+    return reg, drain
+
+
+def _nudges(items: list[dict]) -> list[dict]:
+    return [i for i in items if i.get("type") == "bg_command_nudge"]
+
+
+@pytest.mark.asyncio
+async def test_a_finished_command_beside_a_running_one_is_reviewed_on_codex(monkeypatch):
+    """On an engine that does not review by itself (Codex), a command that
+    finished beside one that runs on is reviewed once nothing has moved
+    for the stall's time, and the review says the other one still runs."""
+    from core.events import pump_bg_monitors
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    reg, drain = _a_test_run_beside_a_server("s-mon-stall")
+    [nudge] = _nudges(await asyncio.wait_for(_run_monitor(monkeypatch, "s-mon-stall", drain), 10))
+    assert (nudge["labels"], nudge["still_running"]) == (["npm test"], 1)
+    assert reg.pending_count == 1
+    words = pump_bg_monitors.compose_command_nudge(1, ["npm test"], still_running=1)
+    assert words.endswith("Note: 1 background job(s) are still running — do not treat their output as final.")
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_wakes_itself_gets_no_stall_review(monkeypatch):
+    """Claude reviews a finished command by itself: the monitor waits for
+    the whole cohort as before, and its one review names both."""
+    from core.events import pump_bg_monitors
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    monkeypatch.setattr(pump_bg_monitors, "WAKE_GRACE_S", 0.2)
+    _reg, drain = _a_test_run_beside_a_server("s-mon-wakes", server_ends_after=1.5)
+    [nudge] = _nudges(await asyncio.wait_for(
+        _run_monitor(monkeypatch, "s-mon-wakes", drain, layer=_SelfWakingLayer), 10))
+    assert (sorted(nudge["labels"]), nudge["still_running"]) == (["npm run dev", "npm test"], 0)
+
+
+@pytest.mark.asyncio
+async def test_a_second_look_with_nothing_new_starts_no_review(monkeypatch):
+    """Each completion is reviewed once: the review turn's start clears what
+    it reviewed, so the monitor armed after it waits for the server's own
+    end and reviews only that."""
+    from core.events import pump_bg_monitors
+    from core.events.bg_command_state import reset_bg_command_registry
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    sid = "s-mon-second"
+    _reg, drain = _a_test_run_beside_a_server(sid, server_ends_after=1.5)
+    [first] = _nudges(await asyncio.wait_for(_run_monitor(monkeypatch, sid, drain), 10))
+    reset_bg_command_registry(sid)                  # the review turn starts
+    [second] = _nudges(await asyncio.wait_for(_run_monitor(monkeypatch, sid, drain), 10))
+    assert (first["labels"], second["labels"], second["still_running"]) == (["npm test"], ["npm run dev"], 0)
+
+
+def _done_frame(sid: str, tool_use_id: str) -> dict:
+    return {"type": "chat_ui_frame", "chat_id": "c-" + sid, "frame": {
+        "type": "bg_command_done", "tool_use_id": tool_use_id, "status": "completed"}}
+
+
+@pytest.mark.asyncio
+async def test_a_stall_review_not_sent_leaves_the_running_command_watched(monkeypatch, caplog):
+    """The person stopped the chat's last turn: the stall's review is not
+    sent, and the monitor watches the server on, so its badge clears at its
+    own end (and, the turn still stopped, nothing is reviewed). The stall is
+    not judged again until something moved."""
+    from core.events import pump_bg_monitors
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    sid = "s-mon-stopped"
+    reg, drain = _a_test_run_beside_a_server(sid, server_ends_after=1.5)
+    with caplog.at_level(logging.INFO, logger="otodock"):
+        items = await asyncio.wait_for(
+            _run_monitor(monkeypatch, sid, drain, chat={"last_turn_aborted": True}), 10)
+    assert (_nudges(items), _done_frame(sid, "tuServer") in items, reg.pending_count) == ([], True, 0)
+    assert len([r for r in caplog.records if "no review now" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stall_review_a_run_held_back_reviews_the_commands_end(monkeypatch):
+    """The wait for a run's report gave up at the stall: the monitor watches
+    the server on, and its end is reviewed with the test's."""
+    from core.events import pump_bg_monitors
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    waits: list[str] = []
+
+    async def window(layer, session_id: str, chat_id: str) -> bool | None:
+        waits.append(session_id)
+        return None if len(waits) == 1 else False
+    monkeypatch.setattr(pump_bg_monitors, "_wait_report_window", window)
+    sid = "s-mon-held"
+    _reg, drain = _a_test_run_beside_a_server(sid, server_ends_after=1.5)
+    [nudge] = _nudges(await asyncio.wait_for(_run_monitor(monkeypatch, sid, drain), 10))
+    assert (nudge["labels"], nudge["still_running"]) == (["npm run dev", "npm test"], 0)
+
+
+@pytest.mark.asyncio
+async def test_a_stall_a_runs_report_took_watches_the_rest(monkeypatch):
+    """A run's report took the finished test at the stall (its turn's start
+    cleared what it reviewed): the monitor watches the server on, and its
+    end alone is reviewed."""
+    from core.events import pump_bg_monitors
+    from core.events.bg_command_state import reset_bg_command_registry
+    monkeypatch.setattr(pump_bg_monitors, "STALL_REVIEW_S", 0.3)
+    sid = "s-mon-report"
+    waits: list[str] = []
+
+    async def window(layer, session_id: str, chat_id: str) -> bool | None:
+        waits.append(session_id)
+        if len(waits) == 1:
+            reset_bg_command_registry(sid)
+            return True
+        return False
+    monkeypatch.setattr(pump_bg_monitors, "_wait_report_window", window)
+    _reg, drain = _a_test_run_beside_a_server(sid, server_ends_after=1.5)
+    [nudge] = _nudges(await asyncio.wait_for(_run_monitor(monkeypatch, sid, drain), 10))
+    assert (nudge["labels"], nudge["still_running"]) == (["npm run dev"], 0)
 
 
 @pytest.mark.asyncio
@@ -1073,8 +1219,6 @@ async def test_an_agent_review_after_another_turn_follows_the_engine(
 
 @pytest.mark.asyncio
 async def test_a_chat_busy_for_every_round_logs_once(review_env, monkeypatch, caplog):
-    import logging
-
     from core.events import pump_bg_monitors
     monkeypatch.setattr(pump_bg_monitors, "REVIEW_WAIT_S", 0.05)
     sid, chat_id = "s-rv8", "c-rv8"

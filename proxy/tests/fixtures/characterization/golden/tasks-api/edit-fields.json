@@ -1,0 +1,403 @@
+{
+ "checks-cleared": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "checks": []
+  },
+  "changed": {
+   "checks": [
+    "[\"agent:review\"]",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "checks-unknown": {
+  "answer": {
+   "detail": "No check named 'no-such-check' is on this agent or among your own."
+  },
+  "body": {
+   "checks": [
+    "no-such-check"
+   ]
+  },
+  "changed": {},
+  "status": 400
+ },
+ "interval_seconds": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "interval_seconds": 3600
+  },
+  "changed": {
+   "interval_seconds": [
+    null,
+    3600
+   ],
+   "schedule": [
+    "0 9 * * 1",
+    null
+   ]
+  },
+  "status": 200
+ },
+ "layer": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "layer": "claude-code-cli"
+  },
+  "changed": {
+   "override_execution_path": [
+    "",
+    "claude-code-cli"
+   ]
+  },
+  "status": 200
+ },
+ "layer-not-enabled": {
+  "answer": {
+   "detail": "The engine direct-llm is not turned on for the agent fx-tasks. Its engines: claude-code-cli."
+  },
+  "body": {
+   "layer": "direct-llm"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "model": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "model": "claude-sonnet-5-5"
+  },
+  "changed": {
+   "override_model": [
+    "",
+    "claude-sonnet-5-5"
+   ]
+  },
+  "status": 200
+ },
+ "model-cleared": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "model": ""
+  },
+  "changed": {
+   "override_model": [
+    "claude-opus-5-5",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "model-null": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "model": null
+  },
+  "changed": {
+   "override_model": [
+    "claude-opus-5-5",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "model-unknown": {
+  "answer": {
+   "detail": "Model 'no-such-model' is not available on any execution layer agent 'fx-tasks' allows."
+  },
+  "body": {
+   "model": "no-such-model"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "name": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "name": "Renamed"
+  },
+  "changed": {
+   "name": [
+    "Task t-edit-00",
+    "Renamed"
+   ]
+  },
+  "status": 200
+ },
+ "nothing": {
+  "answer": {
+   "detail": "At least one editable field must be provided"
+  },
+  "body": {},
+  "changed": {},
+  "status": 400
+ },
+ "notification_mode": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "notification_mode": "none"
+  },
+  "changed": {
+   "notification_mode": [
+    "auto",
+    "none"
+   ]
+  },
+  "status": 200
+ },
+ "notify_audience": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "notify_audience": "viewer"
+  },
+  "changed": {
+   "notify_audience": [
+    "editor",
+    "viewer"
+   ]
+  },
+  "status": 200
+ },
+ "notify_audience-unknown": {
+  "answer": {
+   "detail": "Who is told must be one of: manager, editor, contributor, viewer."
+  },
+  "body": {
+   "notify_audience": "everyone"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "notify_severity": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "notify_severity": "warning"
+  },
+  "changed": {
+   "notify_severity": [
+    "info",
+    "warning"
+   ]
+  },
+  "status": 200
+ },
+ "notify_severity-unknown": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "notify_severity": "loud"
+  },
+  "changed": {
+   "notify_severity": [
+    "warning",
+    "info"
+   ]
+  },
+  "status": 200
+ },
+ "permission_mode-auto": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "permission_mode": "autoReview"
+  },
+  "changed": {
+   "permission_mode": [
+    "",
+    "autoReview"
+   ]
+  },
+  "status": 200
+ },
+ "permission_mode-dont-ask": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "permission_mode": "dontAsk"
+  },
+  "changed": {
+   "permission_mode": [
+    "autoReview",
+    ""
+   ]
+  },
+  "status": 200
+ },
+ "prompt": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "prompt": "the new prompt"
+  },
+  "changed": {
+   "prompt": [
+    "prompt of t-edit-01",
+    "the new prompt"
+   ]
+  },
+  "status": 200
+ },
+ "run_at": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "run_at": "2099-03-01T09:00:00"
+  },
+  "changed": {
+   "run_at": [
+    null,
+    "2099-03-01T09:00:00+02:00"
+   ],
+   "schedule": [
+    "0 9 * * 1",
+    null
+   ],
+   "task_type": [
+    "scheduled",
+    "one_time"
+   ]
+  },
+  "status": 200
+ },
+ "run_at-not-a-time": {
+  "answer": {
+   "detail": "That time is not valid. Use a date and time like 2026-10-18T09:00."
+  },
+  "body": {
+   "run_at": "next tuesday"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "schedule": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "schedule": "30 7 * * *"
+  },
+  "changed": {
+   "schedule": [
+    "0 9 * * 1",
+    "30 7 * * *"
+   ]
+  },
+  "status": 200
+ },
+ "schedule-not-cron": {
+  "answer": {
+   "detail": "That schedule is not a valid cron line. Example: 0 9 * * 1."
+  },
+  "body": {
+   "schedule": "not a cron line"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "schedule-null": {
+  "answer": {
+   "detail": "This task needs a schedule, an interval or a time to run at. Set one, or pause the task."
+  },
+  "body": {
+   "schedule": null
+  },
+  "changed": {},
+  "status": 400
+ },
+ "timeout_seconds": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "timeout_seconds": 1200
+  },
+  "changed": {
+   "timeout_seconds": [
+    600,
+    1200
+   ]
+  },
+  "status": 200
+ },
+ "two-timings": {
+  "answer": {
+   "detail": "Set only one of these: a schedule, a time to run, or an interval."
+  },
+  "body": {
+   "interval_seconds": 60,
+   "schedule": "0 8 * * *"
+  },
+  "changed": {},
+  "status": 400
+ },
+ "user_tz": {
+  "answer": {
+   "status": "updated",
+   "task_id": "<task>"
+  },
+  "body": {
+   "user_tz": "America/New_York"
+  },
+  "changed": {
+   "user_tz": [
+    "Europe/Athens",
+    "America/New_York"
+   ]
+  },
+  "status": 200
+ },
+ "user_tz-unknown": {
+  "answer": {
+   "detail": "That time zone is not known. Use a name like Europe/Athens."
+  },
+  "body": {
+   "user_tz": "Mars/Olympus"
+  },
+  "changed": {},
+  "status": 400
+ }
+}

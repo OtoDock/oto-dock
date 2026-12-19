@@ -36,6 +36,7 @@ _ALLOWLIST: list[tuple[re.Pattern, frozenset[str]]] = [
     (re.compile(r"^/v1/internal/fire-notification$"), frozenset({"POST"})),
     (re.compile(r"^/v1/internal/work$"), frozenset({"GET"})),  # the admin command's status
     (re.compile(r"^/v1/internal/drain$"), frozenset({"POST"})),  # the admin command's drain and resume
+    (re.compile(r"^/v1/internal/users/sign-out-everywhere$"), frozenset({"POST"})),  # the admin command's sign-out
     (re.compile(r"^/metrics$"), frozenset({"GET"})),  # a controller inside the install, from this machine
     (re.compile(r"^/v1/sessions/[^/]+$"), frozenset({"DELETE"})),  # close session
     (re.compile(r"^/v1/phone/usage/turn-classifier$"), frozenset({"POST"})),

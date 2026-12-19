@@ -116,6 +116,7 @@
   },
   {
    "event": {
+    "is_error": false,
     "result_content": "total 5064\ndrwxrwxr-x 9 person person    4096 Oct 16 22:09 .\ndrwxrwxr-x 8 person person    4096 Jul 26 04:07 ..\n-rw-r--r-- 1 person person      28 Oct 16 22:09 c9p1-note.txt\n",
     "summary": "5 lines",
     "tool_name": "Bash",
@@ -178,6 +179,7 @@
   },
   {
    "event": {
+    "is_error": false,
     "result_content": "Completed the workspace note.\n",
     "summary": "2 lines",
     "tool_name": "Bash",
@@ -220,8 +222,9 @@
   },
   {
    "event": {
+    "is_error": true,
     "result_content": "(exit 1)",
-    "summary": "1 lines",
+    "summary": "error: (exit 1)",
     "tool_name": "Bash",
     "tool_use_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
     "type": "tool_result"
@@ -258,6 +261,7 @@
   },
   {
    "event": {
+    "is_error": false,
     "result_content": "Link sent to user: [Example](https://example.com)",
     "summary": "ok",
     "tool_name": "mcp__display__send_url",
@@ -449,7 +453,7 @@
     "active": false,
     "is_error": true,
     "name": "Bash",
-    "result_summary": "1 lines",
+    "result_summary": "error: (exit 1)",
     "summary": "cat /users/dev-admin/workspace/missing.txt",
     "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
     "tool_input": {

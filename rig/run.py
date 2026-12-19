@@ -414,6 +414,20 @@ def load_scenarios(layer: str) -> None:
             importlib.import_module(f"{folder}.{path.stem}")
 
 
+def layer_items(layer: str) -> list:
+    """The rows of a layer in run order: its own scenarios, then the claims. The
+    live layer leaves out the claims that run in the scripted layer alone."""
+    if layer not in ("scripted", "live"):
+        return REGISTRY.layer(layer)
+    claims = [c for c in REGISTRY.layer("claims") if layer == "scripted" or not c.scripted_only]
+    return REGISTRY.layer(layer) + claims
+
+
+def scripted_alone(layer: str) -> set[str]:
+    """The claims a layer leaves out because they count with the scripted model alone."""
+    return {c.name for c in REGISTRY.layer("claims") if c.scripted_only} if layer == "live" else set()
+
+
 def passed_key(layer: str, name: str) -> str:
     """What passed is kept per layer: a claim runs in every layer it is listed in."""
     return f"{layer}:{name}"
@@ -585,13 +599,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     load_scenarios(args.layer)
-    items = REGISTRY.layer(args.layer) + (REGISTRY.layer("claims") if args.layer in ("scripted", "live") else [])
+    items = layer_items(args.layer)
     if args.list:
         for item in items:
             print(f"{item.name}: {item.about}")
         return 0
     only = {w for w in args.only.split(",") if w}
-    unknown = only - {i.name for i in items}
+    # `--layer all --only` names the same rows to both layers: a claim of the
+    # scripted layer alone is left out of the live one, and said so.
+    for name in sorted(only & scripted_alone(args.layer)):
+        print(f"{name}: runs in the scripted layer only", flush=True)
+    unknown = only - {i.name for i in items} - scripted_alone(args.layer)
     if unknown:
         print(f"no such scenario: {sorted(unknown)}", file=sys.stderr)
         return 2
@@ -638,7 +656,8 @@ def main(argv: list[str] | None = None) -> int:
         if not wait_for_room(ctx):
             print(f"under {ROOM_GB} GB of memory for {ROOM_WAIT_S} s: stopping before {item.name}", flush=True)
             results.append({"name": item.name, "result": FAIL, "seconds": ROOM_WAIT_S, "about": item.about,
-                            "detail": f"this machine stayed under {ROOM_GB} GB of memory: the run stopped here"})
+                            "detail": f"this machine stayed under {ROOM_GB} GB of memory: the run stopped here",
+                            "stopped": True})
             break
         print(f"--- {item.name}", flush=True)
         outcome = run_row(item, ctx, broken=run_broken)

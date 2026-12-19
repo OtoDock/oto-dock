@@ -7,9 +7,15 @@ import { useCallback, useEffect, useEffectEvent, useRef } from 'react'
 import { useChatStore } from '@/store/chatStore'
 import type { DisplayMessage } from '../../components/chat/types'
 import { eventToBlock } from '../../lib/messageBlocks'
-import { WIRE, type UiFrame, type CheckVerdictFrame, type ArtifactInteractionFrame, type AppActionFrame } from '../../api/wireEvents'
+import { WIRE, type UiFrame, type CheckVerdictFrame, type ArtifactInteractionFrame, type AppActionFrame, type ToolJobFrame } from '../../api/wireEvents'
 import type { useDashboardWs } from '../useDashboardWs'
 import type { StreamCore } from './core'
+import { liveBubbleId } from '../../lib/chat/liveBubbleId'
+
+// A press's note may join a running turn, and a steer takes about 15 s on a
+// paired machine and up to a minute behind its files: a press waits this long
+// for its ack, where a page's send waits 10 s.
+const PRESS_ACK_WAIT_MS = 90_000
 
 export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useDashboardWs>) {
   const {
@@ -18,12 +24,12 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
   } = core
 
   // display_ui artifacts ride the generic frame registry rather than a
-  // useDashboardWs switch case — the registry fires for EVERY frame type, so
-  // a self-contained feature needs no dispatcher growth. `ui` is not in
-  // PER_CHAT_FRAMES, so the handler self-gates by chat_id (background chats'
+  // case of a frame handler (hooks/dashboardWs/) — the registry fires for
+  // EVERY frame type, so a self-contained feature needs no dispatcher growth.
+  // `ui` is not in PER_CHAT_FRAMES, so the handler self-gates by chat_id (background chats'
   // frames must not render here). An effect event, so the once-registered
   // subscriber calls the newest closure.
-  const onUiFrame = useEffectEvent((msg: UiFrame | CheckVerdictFrame) => {
+  const onUiFrame = useEffectEvent((msg: UiFrame | CheckVerdictFrame | ToolJobFrame) => {
     if (discardingRef.current) return
     if (msg.chat_id && chatIdRef.current && msg.chat_id !== chatIdRef.current) return
     const block = eventToBlock(msg)
@@ -35,11 +41,16 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
   useEffect(() => wsSubscribe(WIRE.UI, (msg) => {
     if (msg.type === WIRE.UI) onUiFrame(msg)
   }), [wsSubscribe])
-  // A check's verdict card (CHECKS.md) rides the same path: the evaluator
+  // A check's verdict card rides the same path: the evaluator
   // pushes the `check_verdict` event onto the chat's pump after the turn,
   // and history replays the persisted event row through eventToBlock.
   useEffect(() => wsSubscribe(WIRE.CHECK_VERDICT, (msg) => {
     if (msg.type === WIRE.CHECK_VERDICT) onUiFrame(msg)
+  }), [wsSubscribe])
+  // So does a tool job's end: the frame that carries its line follows the
+  // row, and the badge reads every frame of the job on its own.
+  useEffect(() => wsSubscribe(WIRE.TOOL_JOB, (msg) => {
+    if (msg.type === WIRE.TOOL_JOB && msg.line) onUiFrame(msg)
   }), [wsSubscribe])
 
   // display_ui backchannel. Two disjoint chip-append sources: the
@@ -48,13 +59,13 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
   // server only ever emits one of the two per send, so no dedupe is needed.
   const appendArtifactChipTurn = useCallback((token: string, title: string | undefined, payload: unknown) => {
     const chipMsg: DisplayMessage = {
-      id: `artifact-int-${Date.now()}`,
+      id: liveBubbleId('artifact-int'),
       role: 'assistant',
       blocks: [{ type: 'artifact_interaction', token, title, payload }],
       createdAt: new Date().toISOString(),
     }
     const placeholder: DisplayMessage = {
-      id: `stream-${Date.now()}`,
+      id: liveBubbleId('stream'),
       role: 'assistant',
       blocks: [],
       createdAt: new Date().toISOString(),
@@ -119,7 +130,7 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
   // idle path), acks keyed by app+action.
   const appendAppActionChipTurn = useCallback((msg: { app_id?: string; slug?: string; title?: string; action_id?: string; label?: string; prompt?: string }) => {
     const chipMsg: DisplayMessage = {
-      id: `app-action-${Date.now()}`,
+      id: liveBubbleId('app-action'),
       role: 'assistant',
       blocks: [{
         type: 'app_action', appId: msg.app_id || '', slug: msg.slug || undefined,
@@ -129,7 +140,7 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
       createdAt: new Date().toISOString(),
     }
     const placeholder: DisplayMessage = {
-      id: `stream-${Date.now()}`,
+      id: liveBubbleId('stream'),
       role: 'assistant',
       blocks: [],
       createdAt: new Date().toISOString(),
@@ -141,6 +152,13 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
   const onAppActionFrame = useEffectEvent((msg: AppActionFrame) => {
     if (discardingRef.current) return
     if (msg.chat_id && chatIdRef.current && msg.chat_id !== chatIdRef.current) return
+    // A note the running turn took: its chip inside that turn, the turn's clock running on.
+    const block = msg.steered ? eventToBlock(msg) : null
+    if (block) {
+      ensureAssistantMsg()
+      appendBlock(block)
+      return
+    }
     appendAppActionChipTurn(msg)
   })
   useEffect(() => wsSubscribe(WIRE.APP_ACTION, (msg) => {
@@ -169,7 +187,7 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
         const timer = setTimeout(() => {
           appActionAckWaiters.current.delete(key)
           resolve({ status: 'denied', reason: 'timeout' })
-        }, 10000)
+        }, PRESS_ACK_WAIT_MS)
         appActionAckWaiters.current.set(key, (ack) => {
           clearTimeout(timer)
           if (ack.status === 'sent') {
@@ -181,7 +199,8 @@ export function useArtifactChannels(core: StreamCore, ws: ReturnType<typeof useD
             ws.setStreaming(true)
             useChatStore.getState().setStreaming(cid)
           }
-          resolve(ack)
+          // The running turn took it (its chip comes with its frame): a page reads it as sent.
+          resolve(ack.status === 'steered' ? { ...ack, status: 'sent' } : ack)
         })
         ws.sendAppAction(cid, app.id, actionId, args)
       })

@@ -263,11 +263,12 @@ async def test_a_stalled_push_fails_and_leaves_nothing_on_the_bulk_lane(monkeypa
     await _settle()
     assert conn.bulk_credit.inflight == 0
     assert mgr._pending_acks == {}
-    # The writer drops what the push abandoned instead of sending it.
+    # The writer drops what the push abandoned instead of sending it, and the
+    # machine is told the push is given up on.
     wire = conn.ws
     conn.writer_task = asyncio.create_task(mgr._writer_loop(conn))
     await _settle()
-    assert wire.sent == []
+    assert [f["type"] for f in wire.sent] == ["file_push_cancel"]
     conn.writer_task.cancel()
 
 

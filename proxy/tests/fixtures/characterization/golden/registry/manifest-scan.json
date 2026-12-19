@@ -54,8 +54,15 @@
   "char-unapproved",
   "char-context"
  ],
- "refused": "char-refused: audience must be one of ['owner', 'editor', 'workspace'] when declared, got 'team'",
- "registry_after_the_refusal": true,
+ "found_beside_the_refusal": [
+  "char-beside"
+ ],
+ "left_out": [
+  "char-refused"
+ ],
+ "left_out_of_the_catalog": [
+  "char-bad-json"
+ ],
  "shadowed_label": "Char Tools",
  "states": {
   "char-admin-only": true,

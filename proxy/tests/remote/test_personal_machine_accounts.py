@@ -556,6 +556,7 @@ def test_the_wake_that_resumes_a_moved_shared_chat_carries_the_owners_own(temp_d
     import asyncio
     from datetime import datetime, timezone
 
+    import config
     from core.execution_layer import ResumeVerdict
     from core.session import session_kind, session_manager, visibility
     from services.engines import subscription_pool
@@ -591,11 +592,15 @@ def test_the_wake_that_resumes_a_moved_shared_chat_carries_the_owners_own(temp_d
             env={mcp_registry.BROWSER_TOKEN_ENV: TOKEN, "OTHER": "x"})}, set()
     monkeypatch.setattr(mcp_registry, "build_session_mcp_config", _build)
     monkeypatch.setattr(subscription_pool, "resolve_subscription_env", lambda *a, **k: ("sub-1", {}))
+    monkeypatch.setattr(config, "get_cli_model", lambda _a, layer=None: "claude-test-1")
     seen: dict = {}
 
     class _Layer:
         async def can_resume_session(self, sid, agent_name="", username="", external_home=""):
             return ResumeVerdict.RESUMABLE
+
+        async def prepare_resume(self, _sid):
+            return None
 
         async def start_session(self, sid, cfg):
             seen["cfg"] = cfg
@@ -724,7 +729,7 @@ def test_a_session_a_keys_turn_builds_through_the_chat_builder_follows_the_unatt
         return (bundle.env if bundle is not None else {}).get(mcp_registry.BROWSER_TOKEN_ENV, "")
 
     def keys_own_build() -> str:
-        key_rows.hold(cid, "req-key")
+        key_rows.hold(cid, "req-key", "sub-key")
         return token("s-key")
     try:
         # The key's own turn builds its session: the token with the tick only.

@@ -6,7 +6,7 @@ with CLISession" but NOTHING ever diffed it — no turn-end scan exists on the
 PTY path, so a file the TUI session wrote (e.g. an owner curating
 ``config/context/``) never produced a ``file_changed`` and sat satellite-only
 until some later merge... where the identity-less idle sweep could even scrub
-it (see proxy core/remote/file_sync.py admin-shared scrub fix).
+it (see proxy core/remote/sync/merge.py admin-shared scrub fix).
 
 Fix: the transcript tail loop scans on QUIESCENCE — the first quiet poll after
 a burst of forwarded transcript lines (≈ the turn just ended) — plus a forced

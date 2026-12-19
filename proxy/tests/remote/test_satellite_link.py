@@ -20,7 +20,7 @@ def cm(monkeypatch):
     monkeypatch.setattr(sc, "_connection_manager", manager)
     monkeypatch.setattr(sc, "_persist_write", lambda *a, **k: None)
     from core.session import session_manager
-    layer = SimpleNamespace(_sessions={}, _cm=manager,
+    layer = SimpleNamespace(_sessions={}, _cm=manager, took_back=lambda session_id: None,
                             sync_all_agents_on_reconnect=AsyncMock(),
                             moved_port_idle_sessions=lambda mid: [])
     layer.owns_session = lambda sid: sid in layer._sessions
@@ -158,8 +158,34 @@ async def test_a_link_callback_that_raises_undoes_neither_the_connect_nor_the_le
 
 @pytest.mark.asyncio
 async def test_ten_quick_reconnects_run_each_step_once_now_and_once_at_the_windows_end(cm, monkeypatch):
-    monkeypatch.setattr(satellite_link, "STEP_WINDOW_S", 0.3)
+    from types import SimpleNamespace
+
     from services.remote import tools_ahead
+    monkeypatch.setattr(satellite_link, "STEP_WINDOW_S", 0.3)
+    # The window's clock in hand: the link's clock and its steps' timers move
+    # only when the test moves them, so the box's load ends no window early.
+    now = [1000.0]
+    monkeypatch.setattr(satellite_link, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    due: list = []
+
+    class _Due:
+        def __init__(self, callback, args):
+            self.callback, self.args, self.cancelled = callback, args, False
+
+        def cancel(self):
+            self.cancelled = True
+
+    class _Loop:
+        def __init__(self, loop):
+            self._loop = loop
+
+        def call_later(self, delay, callback, *args):
+            if getattr(callback, "__name__", "") != "_fire":
+                return self._loop.call_later(delay, callback, *args)
+            due.append(_Due(callback, args))
+            return due[-1]
+    real_loop = asyncio.get_running_loop
+    monkeypatch.setattr(satellite_link, "asyncio", SimpleNamespace(get_running_loop=lambda: _Loop(real_loop())))
     ahead: list[str] = []
 
     async def _ahead(machine_id):
@@ -172,11 +198,20 @@ async def test_ten_quick_reconnects_run_each_step_once_now_and_once_at_the_windo
         await m.drop()
     await m.connect()
     await _settle()
+    for _ in range(400):                 # the first read runs off the loop
+        if cm.machine_reads:
+            break
+        await asyncio.sleep(0.005)
     # The tools' step is install ahead's sign-in run (its sync verifies).
     assert ahead == ["m-flap"]
     assert len(cm.machine_reads) == 1
-    await asyncio.sleep(0.4)
-    await _settle()
+    now[0] += 0.4                        # the window's end
+    for entry in [d for d in due if not d.cancelled]:
+        entry.callback(*entry.args)
+    for _ in range(400):                 # the read runs off the loop
+        if len(cm.machine_reads) == 2:
+            break
+        await asyncio.sleep(0.005)
     assert ahead == ["m-flap", "m-flap"]
     assert len(cm.machine_reads) == 2
 
@@ -660,3 +695,51 @@ async def test_a_start_on_its_way_to_the_machine_keeps_its_waiting_update_back(c
     await cm._frame_heartbeat("m1", {"type": "heartbeat", "active_sessions": 0})
     await _settle()
     assert idle == ["m1"] and cm.links.update_waiting("m1") == ""
+
+
+# -- the machine's clock -------------------------------------------------------------------------
+
+
+def test_a_connection_keeps_the_smallest_of_its_last_clock_measures():
+    """A heartbeat's wait on the machine's lane reads as skew, so the offset is
+    the smallest of the connection's last measures; one older than those drops
+    out, so a clock set right later is followed."""
+    from core.remote.connection.machine_socket import (
+        CLOCK_MEASURES,
+        SatelliteConnection,
+    )
+    from core.remote.connection.machines import note_clock
+    conn = SatelliteConnection(machine_id="m", ws=None)
+    assert conn.clock_offset is None and not conn.clock_known.is_set()
+    for offset in (5.0, 3.0, 4.0):
+        note_clock(conn, offset)
+    assert conn.clock_offset == 3.0 and conn.clock_known.is_set()
+    for _ in range(CLOCK_MEASURES):
+        note_clock(conn, 9.0)
+    assert conn.clock_offset == 9.0
+
+
+@pytest.mark.asyncio
+async def test_what_waits_for_a_clock_reads_the_machines_connection_of_the_moment(cm):
+    """A machine that signs in again during the wait is read again: its new
+    connection's first measure ends the wait."""
+    from core.remote.connection.machines import note_clock
+    first = sc.SatelliteConnection(machine_id="m", ws=None)
+    cm._connections["m"] = first
+    waits = asyncio.ensure_future(cm.clock_known("m", 5.0))
+    await asyncio.sleep(0.05)
+    second = sc.SatelliteConnection(machine_id="m", ws=None)
+    cm._connections["m"] = second
+    note_clock(second, 1.0)
+    assert await asyncio.wait_for(waits, 3.0) is True
+    del cm._connections["m"]
+    assert await cm.clock_known("m", 5.0) is False
+    cm._connections["m"] = sc.SatelliteConnection(machine_id="m", ws=None)
+    assert await cm.clock_known("m", 0.05) is False
+
+
+def test_a_heartbeat_time_that_does_not_parse_measures_nothing():
+    from core.remote.connection.machines import clock_measure
+    for sent in (None, "", "yesterday", 12, "9" * 100):
+        assert clock_measure(sent) is None
+    assert abs(clock_measure("2026-01-01T00:00:00") - clock_measure("2026-01-01T00:00:00+00:00")) < 1.0

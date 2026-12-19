@@ -11,15 +11,15 @@ the pool from the calling thread:
   spares, so ``asyncio.to_thread`` traffic can never delay ``run_db``;
 * any other thread → the **shared pool**.
 
-Event-loop rule (2026-09-04, from the 09-03 stall incident): a store call
-must never run ON the event loop thread from a PERIODIC or RECONNECT-STORM
-path — a slow disk turns every ``COMMIT`` (WAL fsync) into a full proxy
-freeze (no pings served → every satellite / dashboard / phone socket drops at
-once → reconnects add more writes). Off-loop DB work goes through
-``run_db``. The loop pool bounds what the remaining on-loop calls cost when
-Postgres restarts or freezes: one short wait per outage, then an instant
-``DatabaseUnavailable`` until Postgres answers again. ``loop_guard`` is the
-test-time fence (see ``tests/conftest.py``).
+Event-loop rule: a store call must never run ON the event loop thread from a
+PERIODIC or RECONNECT-STORM path — a slow disk turns every ``COMMIT`` (WAL
+fsync) into a full proxy freeze (no pings served → every satellite /
+dashboard / phone socket drops at once → reconnects add more writes).
+Off-loop DB work goes through ``run_db``. The loop pool bounds what the
+remaining on-loop calls cost when Postgres restarts or freezes: one short
+wait per outage, then an instant ``DatabaseUnavailable`` until Postgres
+answers again. ``loop_guard`` is the test-time fence (see
+``tests/conftest.py``).
 """
 
 import asyncio

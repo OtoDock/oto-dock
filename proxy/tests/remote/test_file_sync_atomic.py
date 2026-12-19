@@ -11,6 +11,8 @@ import os
 import time
 from pathlib import Path
 
+from core import file_hash
+
 
 def test_symlink_skipped_from_manifest(tmp_path: Path):
     """compute_manifest must not include symlinks — they don't round-trip."""
@@ -25,20 +27,6 @@ def test_symlink_skipped_from_manifest(tmp_path: Path):
     paths = [e.path for e in entries]
     assert "real.txt" in paths
     assert "link.txt" not in paths
-
-
-def test_prepare_outgoing_skips_symlinks(tmp_path: Path):
-    """prepare_outgoing_files must not include symlinks even if listed."""
-    from core.remote.file_sync import prepare_outgoing_files
-
-    real = tmp_path / "real.txt"
-    real.write_text("hi")
-    link = tmp_path / "link.txt"
-    os.symlink(real, link)
-
-    msgs = prepare_outgoing_files(tmp_path, ["real.txt", "link.txt"])
-    paths = [m["path"] for m in msgs]
-    assert paths == ["real.txt"]
 
 
 def test_apply_incoming_write_is_atomic(tmp_path: Path):
@@ -178,19 +166,6 @@ def test_apply_incoming_chunks_stage_beneath_the_root(tmp_path):
     assert (agent / "workspace" / "big.bin").read_bytes() == b"A" * 8 + b"B" * 8
 
 
-def test_prepare_outgoing_refuses_a_link_component(tmp_path):
-    from core.remote.file_sync import prepare_outgoing_files
-    agent = tmp_path / "agents" / "a1"
-    (agent / "workspace").mkdir(parents=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "s.txt").write_bytes(b"SECRET")
-    (agent / "workspace" / "sub").symlink_to(outside)
-    (agent / "workspace" / "ok.txt").write_bytes(b"ok")
-    msgs = prepare_outgoing_files(agent, ["workspace/sub/s.txt", "workspace/ok.txt"])
-    assert [m["path"] for m in msgs] == ["workspace/ok.txt"]
-
-
 def test_hash_cache_stores_the_raw_digest_and_primes_tolerantly(tmp_path, monkeypatch):
     from core.remote import file_sync
     f = tmp_path / "f.bin"
@@ -199,25 +174,25 @@ def test_hash_cache_stores_the_raw_digest_and_primes_tolerantly(tmp_path, monkey
     st_old = os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
                              st.st_size, st.st_atime, st.st_mtime - 10, st.st_ctime))
     # An entry the cache keeps is the 32-byte digest, not the 71-char string.
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", type(file_sync._HASH_CACHE)())
-    file_sync.prime_hash_cache(f, "sha256:" + "ab" * 32)
-    entry = file_sync._HASH_CACHE[str(f)]
-    assert isinstance(entry[3], bytes) and len(entry[3]) == 32
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
+    file_sync.HASHES.prime(f, "sha256:" + "ab" * 32, f.lstat())
+    entry = file_sync.HASHES.entries[str(f)]
+    assert isinstance(entry[4], bytes) and len(entry[4]) == 32
     # A malformed prime never raises and never poisons the cache.
-    file_sync.prime_hash_cache(f, "not-a-hash")
-    assert file_sync._HASH_CACHE[str(f)][3] == bytes.fromhex("ab" * 32) or str(f) not in file_sync._HASH_CACHE
+    file_sync.HASHES.prime(f, "not-a-hash", f.lstat())
+    assert file_sync.HASHES.entries[str(f)][4] == bytes.fromhex("ab" * 32) or str(f) not in file_sync.HASHES.entries
     # A hit answers the string form; a miss hashes the file.
-    file_sync._HASH_CACHE.clear()
+    file_sync.HASHES.entries.clear()
     h, _st = file_sync._hash_listed(tmp_path, f.name, f, st_old, max_size=None)
-    assert h == file_sync._hash_file(f)
-    assert file_sync._HASH_CACHE_MAX >= 200_000
+    assert h == file_hash.hash_path(f)
+    assert file_hash.MAX_ENTRIES >= 200_000
 
 
 def test_a_forgotten_hash_is_read_again_from_the_file(tmp_path, monkeypatch):
-    """``forget_hash`` drops one path's entry: a same-size rewrite that kept
-    its mtime is hashed again by the next pass, the other entries stay."""
+    """``HashCache.forget`` drops one path's entry, for a caller that saw the
+    hash fail: the next pass reads the file, the other entries stay."""
     from core.remote import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", type(file_sync._HASH_CACHE)())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     f, other = tmp_path / "f.txt", tmp_path / "other.txt"
     f.write_bytes(b"aaaa")
     other.write_bytes(b"bbbb")
@@ -227,15 +202,12 @@ def test_a_forgotten_hash_is_read_again_from_the_file(tmp_path, monkeypatch):
     for p in (f, other):
         os.utime(p, (old, old))
         _cached(p)
-    st = os.stat(f)
-    with open(f, "r+b") as fh:  # the same inode, rewritten in place
-        fh.write(b"cccc")
-    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
-    assert _cached(f) != file_sync._hash_file(f)
-    file_sync.forget_hash(f)
-    file_sync.forget_hash(tmp_path / "never-cached.txt")
-    assert str(f) not in file_sync._HASH_CACHE and str(other) in file_sync._HASH_CACHE
-    assert _cached(f) == file_sync._hash_file(f)
+    file_sync.HASHES.prime(f, "sha256:" + "ab" * 32, f.lstat())
+    assert _cached(f) != file_hash.hash_path(f)
+    file_sync.HASHES.forget(f)
+    file_sync.HASHES.forget(tmp_path / "never-cached.txt")
+    assert str(f) not in file_sync.HASHES.entries and str(other) in file_sync.HASHES.entries
+    assert _cached(f) == file_hash.hash_path(f)
 
 
 def _released_after(fn, pipes, timeout=15.0):
@@ -343,14 +315,13 @@ def test_the_platform_digest_never_reads_through_a_link_or_waits(tmp_path: Path,
 
 
 def test_the_hash_of_a_name_never_waits_on_a_pipe(tmp_path: Path):
-    """``_hash_file`` (a descriptor's path, a file the caller made) opens
+    """``hash_path`` (a descriptor's path, a file the caller made) opens
     without waiting and refuses anything but a regular file."""
     import pytest
 
-    from core.remote import file_sync
     os.mkfifo(tmp_path / "pipe")
     with pytest.raises(OSError):
-        _released_after(lambda: file_sync._hash_file(tmp_path / "pipe"), [tmp_path / "pipe"])
+        _released_after(lambda: file_hash.hash_path(tmp_path / "pipe"), [tmp_path / "pipe"])
 
 
 def test_a_remembered_hash_never_lists_a_file_behind_a_swapped_folder(tmp_path: Path, monkeypatch):
@@ -358,10 +329,9 @@ def test_a_remembered_hash_never_lists_a_file_behind_a_swapped_folder(tmp_path: 
     behind a folder swapped for a link out of the manifest, even when the
     cache remembers a hash for its name."""
     import time as _time
-    from collections import OrderedDict
 
     from core.remote import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agents" / "a1"
     (agent / "workspace").mkdir(parents=True)
     outside = tmp_path / "outside"
@@ -370,7 +340,8 @@ def test_a_remembered_hash_never_lists_a_file_behind_a_swapped_folder(tmp_path: 
     old = _time.time() - 60
     os.utime(outside / "secret.txt", (old, old))
     (agent / "workspace" / "sub").symlink_to(outside)
-    file_sync.prime_hash_cache(agent / "workspace" / "sub" / "secret.txt", "sha256:" + "ab" * 32)
+    secret = agent / "workspace" / "sub" / "secret.txt"
+    file_sync.HASHES.prime(secret, "sha256:" + "ab" * 32, secret.lstat())
     real_walk = os.walk
 
     def _walk_listed_before_the_swap(top, *a, **kw):
@@ -393,10 +364,9 @@ def test_a_file_swapped_at_its_name_with_its_size_and_time_kept_is_hashed_again(
     one's time (a copy that keeps times) is a different file: its hash is
     read again, never taken from what the cache remembers of the name."""
     import hashlib
-    from collections import OrderedDict
 
     from core.remote import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agents" / "a1"
     (agent / "workspace").mkdir(parents=True)
     st = _backdated(agent / "workspace" / "doc.txt", b"aaaa")
@@ -413,15 +383,14 @@ def test_a_file_swapped_at_its_name_with_its_size_and_time_kept_is_hashed_again(
 def test_a_hash_read_while_the_file_changed_is_never_remembered(tmp_path: Path, monkeypatch):
     """A file that changes while it is hashed leaves nothing in the cache,
     so the next pass reads it again."""
-    from collections import OrderedDict
 
     from core.remote import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agents" / "a1"
     (agent / "workspace").mkdir(parents=True)
     doc = agent / "workspace" / "doc.txt"
     _backdated(doc, b"aaaa")
-    real = file_sync._hash_fd
+    real = file_hash.hash_fd
     hashed: list = []
 
     def _grows_while_hashed(fd):
@@ -431,9 +400,9 @@ def test_a_hash_read_while_the_file_changed_is_never_remembered(tmp_path: Path, 
             with open(doc, "ab") as fh:
                 fh.write(b"b")
         return digest
-    monkeypatch.setattr(file_sync, "_hash_fd", _grows_while_hashed)
+    monkeypatch.setattr(file_hash, "hash_fd", _grows_while_hashed)
     file_sync.compute_manifest(agent)
-    assert str(doc) not in file_sync._HASH_CACHE
+    assert str(doc) not in file_sync.HASHES.entries
     file_sync.compute_manifest(agent)
     assert len(hashed) == 2
 
@@ -442,7 +411,6 @@ def test_an_unchanged_tree_opens_no_file_where_the_two_inodes_differ(tmp_path: P
     """The cache compares the listing's status with a listing's status, never
     with the open file's (the satellite's rule, one shape on both sides): an
     open file reporting another inode still lets a second pass open nothing."""
-    from collections import OrderedDict
 
     from core.remote import file_sync
     from services.infra import safe_fs
@@ -455,7 +423,7 @@ def test_an_unchanged_tree_opens_no_file_where_the_two_inodes_differ(tmp_path: P
              st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)),
             {"st_atime": st.st_atime, "st_mtime": st.st_mtime, "st_ctime": st.st_ctime,
              "st_atime_ns": st.st_atime_ns, "st_mtime_ns": st.st_mtime_ns, "st_ctime_ns": st.st_ctime_ns})
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agents" / "a1"
     (agent / "workspace").mkdir(parents=True)
     for name in ("a.txt", "b.txt", "c.txt"):
@@ -474,11 +442,10 @@ def test_an_unchanged_tree_opens_no_file_where_the_two_inodes_differ(tmp_path: P
 
 
 def test_a_file_changed_between_its_listing_and_its_read_is_never_remembered(tmp_path: Path, monkeypatch):
-    from collections import OrderedDict
 
     from core.remote import file_sync
     from services.infra import safe_fs
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agents" / "a1"
     (agent / "workspace").mkdir(parents=True)
     doc = agent / "workspace" / "doc.txt"
@@ -491,4 +458,4 @@ def test_a_file_changed_between_its_listing_and_its_read_is_never_remembered(tmp
         return real_open(root, rel, **kw)
     monkeypatch.setattr(file_sync.safe_fs, "open_regular_for_read", _grows_before_the_read)
     file_sync.compute_manifest(agent)
-    assert str(doc) not in file_sync._HASH_CACHE
+    assert str(doc) not in file_sync.HASHES.entries

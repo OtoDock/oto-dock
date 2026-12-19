@@ -16,6 +16,7 @@ from PIL import Image
 
 import config
 from auth.path_policy import SecurityContext
+from core import background
 from core.session import session_state
 from services.mcp import result_files as rf
 from services.mcp.mcp_manifest_types import ResultFilesDecl
@@ -383,7 +384,10 @@ async def test_a_slow_push_does_not_hold_the_answer_past_the_wait(manifests, ses
     t0 = loop.time()
     kept = await rf.keep(sid, "mcp__maps-mcp__static_map", rf.blobs_of([_image(_png())]))
     assert kept.saved and loop.time() - t0 < 2
-    for task in list(rf._PUSHES):
+    # The push goes on after the answer, held by the starter under its owner.
+    pushes = background.running(rf.PUSH_OWNER)
+    assert len(pushes) == 1
+    for task in pushes:
         task.cancel()
 
 

@@ -7,6 +7,8 @@ description: Professional Lightroom-style photo editing workflow and parameter r
 
 **Keep the original:** `edit_image` overwrites the input unless you give `output_path`, so save the edit beside it.
 
+**A cut-out:** it keeps its transparency in PNG, WebP and TIFF. GIF keeps it without soft edges. JPEG and BMP fill it with white, so save a cut-out of a JPEG photo with an `output_path` ending in `.png`.
+
 When editing photos, **always call `analyze_image` first** to see the histogram, zone balance, and color data before choosing adjustment values. This prevents over-editing.
 
 Then apply edits with `edit_image` following this professional Lightroom-style workflow in order:
@@ -19,14 +21,23 @@ Then apply edits with `edit_image` following this professional Lightroom-style w
      around mean 100-130):
      - mildly off (mean within ~30 of target): gamma 1.05-1.2 (or 0.85-0.95 to darken)
      - clearly dark (mean 60-90): gamma 1.3-1.6
-     - severely underexposed (mean < 60): gamma 1.8-2.2 is legitimate — the
-       0.85-1.2 range will barely move it (measured: gamma 1.2 + shadows +30
-       moved a mean-32 photo only to 42)
-   - `highlights` — recover blown highlights (amount -15 to -50 for recovery, conservative)
-   - `shadows` — open up dark areas (amount +10 to +35 for recovery, conservative)
-   - Response curve note: `highlights`/`shadows` effects are progressive — below
-     ~20 the change is nearly invisible and it steepens toward 50. Move in steps
-     of 10-15 and read the Tone check line after each pass.
+     - severely underexposed (mean < 60): gamma 1.8-2.2, or gamma 1.2 with
+       shadows +30 (measured on a mean-31 photo: gamma 1.2 alone took it to 43,
+       with shadows +30 to 55, gamma 2.0 to 86)
+   - `highlights` — bring bright areas back (amount -20 to -60; up to -100 on a
+     bright sky). Measured on a grey ramp: -50 takes 224 to 204, -100 takes it to
+     185; middle grey and pure white stay where they are. A positive amount
+     brightens the bright tones and presses the brightest together just under
+     white, where they lose detail: keep it to +60.
+   - `shadows` — open up dark areas (amount +20 to +60; a dark photo takes +80).
+     Measured: +50 lifts a level of 32 to 51, +100 to 71; mid grey moves a
+     little, the bright tones none.
+     A strong colour in shade (a red jacket, a blue car) opens only as far as its
+     strongest channel allows: it keeps its texture and lifts less than the
+     greys around it, so do not push the amount to make it match.
+   - Response note: both work on luminance with the picture's local contrast
+     kept, and the effect grows evenly with the amount (+50 moves half as far as
+     +100). Read the Tone check line after each pass.
    - `whites` — white point (level is RELATIVE: positive brightens highlights, negative
      compresses them; 0 = no change). Use 10 to 30. It clips the brightest tones first
      (measured: +50 took a full ramp from 2 % to 11 % clipped whites), so read the Tone check.
@@ -37,7 +48,9 @@ Then apply edits with `edit_image` following this professional Lightroom-style w
 
 2. **Presence** (add punch and clarity):
    - `clarity` — midtone local contrast (amount 15-35 on 0-100 scale, don't exceed 40)
-   - `dehaze` — cut through haze in outdoor shots (strength 0.15-0.35, don't exceed 0.5).
+   - `dehaze` — cut through haze in outdoor shots (strength 0.2-0.5; 0.7-1.0 for a
+     heavy veil). Measured: 1.0 brings a photo veiled 45 % with light grey back
+     near its clean brightness.
      Dehaze lowers the mean — on a genuinely hazy photo that drop IS the fix
      (the veil was false brightness), so judge by the median: compensate with a
      small exposure lift only if the median fell well below ~100 on a daylight
@@ -67,8 +80,8 @@ Then apply edits with `edit_image` following this professional Lightroom-style w
 - Always use `analyze_image` first — never guess values blindly
 - **Clipping in the SOURCE is unrecoverable.** If `analyze_image` shows more than
   a few % clipped whites (≥250) or blacks (≤5), that detail is gone — no
-  `highlights`/`shadows` amount brings it back (measured: highlights -40 on a
-  30%-blown sky left 28% clipped). Contain instead: darken/brighten the mids so
+  `highlights`/`shadows` amount brings it back (measured: highlights -100 leaves
+  pure white at 255). Contain instead: darken/brighten the mids so
   the rest of the frame reads well, and say so rather than stacking recovery passes.
 - **Verify numerically after: every tonal edit result ends with a "Tone check"
   line (mean/median luminance, zone %, clipping — before → after). Read it.
@@ -77,7 +90,8 @@ Then apply edits with `edit_image` following this professional Lightroom-style w
   do not judge brightness from the inline preview alone.**
 - The effects compound: 6 subtle adjustments > 1 heavy adjustment
 - If shadows + highlights are both pushed hard, the image will look flat/HDR — be conservative
-- Never exceed: highlights ±50, shadows ±35, clarity 40, dehaze 0.5, split_tone strength 0.15
+- Never exceed: highlights +60, shadows ±80, clarity 40, split_tone strength 0.15.
+  Highlights -100 and dehaze 1.0 are for a bright sky and a heavy veil only
 - The "professional" look comes from restraint, not from maxing out sliders
 
 **Tips:**

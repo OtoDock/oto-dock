@@ -267,7 +267,7 @@ class TestAsTheApp:
 
     def test_verify_refuses_another_apps_key(self, app, fake, key_pair):
         fake.routes[("GET", "/app")] = (200, {"id": 9, "slug": "other"})
-        with pytest.raises(ValueError, match="another app"):
+        with pytest.raises(ValueError, match="another GitHub App"):
             github_app.verify_app_credentials({"GITHUB_APP_ID": "4242", "GITHUB_APP_PRIVATE_KEY": key_pair[0]}, FIELDS)
 
     def test_verify_names_a_refused_key(self, app, fake, key_pair):
@@ -373,6 +373,121 @@ class TestUserInstallations:
         with pytest.raises(OAuthTokenError) as exc:
             github_app.user_installations("ghu_t", app_id="4242")
         assert exc.value.code == "invalid_grant"
+
+
+class TestTheTokensOwnListings:
+    """What a user token itself is shown: an installation's repositories
+    with GitHub's count and which are public, the installations it names,
+    and GitHub's GraphQL answer per repository."""
+
+    def test_a_listing_carries_the_count_and_the_public_repositories(self, fake):
+        fake.routes[("GET", "/user/installations/11/repositories")] = (200, {
+            "total_count": 3, "repository_selection": "all", "repositories": [
+                {"full_name": "octo/a", "private": True}, {"full_name": "octo/b", "private": False},
+                {"full_name": "octo/c"}]})
+        listing = github_app.list_installation_repositories("ghu_t", 11)
+        assert listing.names == ["octo/a", "octo/b", "octo/c"]
+        assert listing.public == frozenset({"octo/b"})
+        assert (listing.total_count, listing.selection, listing.truncated, listing.complete) == (3, "all", False, True)
+
+    @pytest.mark.parametrize("total", [4, None, "3", True])
+    def test_a_listing_short_of_githubs_count_is_not_complete(self, fake, total):
+        fake.routes[("GET", "/user/installations/11/repositories")] = (200, {
+            **({"total_count": total} if total is not None else {}),
+            "repositories": [{"full_name": f"octo/r{i}", "private": True} for i in range(3)]})
+        assert github_app.list_installation_repositories("ghu_t", 11).complete is False
+
+    def test_the_bound_reads_ten_pages_and_marks_a_longer_listing(self, fake):
+        def pages(request):
+            n = int(request.url.params.get("page"))
+            return httpx.Response(200, json={"total_count": 1200, "repositories": [
+                {"full_name": f"octo/r{n}-{i}", "private": True} for i in range(100)]})
+        fake.routes[("GET", "/user/installations/11/repositories")] = pages
+        listing = github_app.list_installation_repositories("ghu_t", 11, limit=1000)
+        assert len(listing.names) == 1000 and listing.truncated is True and listing.complete is False
+        assert len(fake.requests) == 10
+        assert len(github_app.list_installation_repositories("ghu_t", 11).names) == 200
+
+    def test_the_installations_a_token_names_and_whether_that_is_all(self, fake):
+        fake.routes[("GET", "/user/installations")] = (200, {"total_count": 2, "installations": [
+            _inst(10), _inst(11, target="Organization", login="octo", account_id=9)]})
+        rows, complete = github_app.token_installations("ghu_n")
+        assert [r["id"] for r in rows] == [10, 11] and complete is True
+        fake.routes[("GET", "/user/installations")] = (200, {"total_count": 3, "installations": [_inst(10)]})
+        assert github_app.token_installations("ghu_n")[1] is False
+        fake.routes[("GET", "/user/installations")] = (200, {"installations": [_inst(10)]})
+        assert github_app.token_installations("ghu_n")[1] is False
+
+    def test_graphql_reads_each_repository_by_its_own_alias(self, fake):
+        asked: list[dict] = []
+
+        def graphql(request):
+            body = json.loads(request.content)
+            asked.append(body)
+            return httpx.Response(200, json={
+                "data": {"r0": {"id": "R_a"}, "r1": None, "r2": None, "r3": None, "r4": None, "r5": None},
+                "errors": [
+                    {"type": "FORBIDDEN", "path": ["r1"], "message": "no"},
+                    {"type": "NOT_FOUND", "path": ["r2"], "message": "no"},
+                    {"type": "FORBIDDEN", "path": ["r5", "id"], "message": "no"},
+                ]})
+        fake.routes[("POST", "/graphql")] = graphql
+        names = ["octo/a", "octo/b", "other/c", "octo/d", "octo/e", "octo/f", "octo/g"]
+        got = github_app.read_repositories("ghu_n", names)
+        assert got == {"octo/a": github_app.FOUND, "octo/b": github_app.REFUSED, "other/c": github_app.REFUSED,
+                       "octo/d": github_app.UNREAD, "octo/e": github_app.UNREAD, "octo/f": github_app.UNREAD,
+                       "octo/g": github_app.UNREAD}
+        assert asked[0]["variables"]["o2"] == "other" and asked[0]["variables"]["n2"] == "c"
+        assert "octo" not in asked[0]["query"] and "r6: repository(owner: $o6, name: $n6)" in asked[0]["query"]
+        assert fake.requests[0].headers["authorization"] == "Bearer ghu_n"
+
+    @pytest.mark.parametrize("answer, code", [
+        ({"data": None, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}, "rate_limited"),
+        ({"data": {"r0": None}, "errors": [{"type": "RATE_LIMITED", "path": ["r0"]}]}, "rate_limited"),
+        ({"data": {"r0": None}, "errors": [{"type": "INTERNAL", "path": ["r0"]}]}, "unreachable"),
+        ({"data": {"r0": {"id": "R"}}, "errors": {"type": "FORBIDDEN"}}, "unreachable"),
+        ({"data": [], "errors": []}, "unreachable"),
+    ])
+    def test_graphql_at_its_limit_or_its_fault_is_no_answer(self, fake, answer, code):
+        fake.routes[("POST", "/graphql")] = (200, answer)
+        with pytest.raises(OAuthTokenError) as exc:
+            github_app.read_repositories("ghu_n", ["octo/a"])
+        assert exc.value.code == code
+
+    @pytest.mark.parametrize("status, body, headers, code", [
+        (429, {"message": "too many"}, {}, "rate_limited"),
+        (403, {"message": "no"}, {"x-ratelimit-remaining": "0"}, "rate_limited"),
+        (403, {"message": "no"}, {"retry-after": "30"}, "rate_limited"),
+        (403, {"message": "API rate limit exceeded for user"}, {}, "rate_limited"),
+        (403, {"message": "Resource not accessible by integration"}, {}, "http_403"),
+        (401, {"message": "Bad credentials"}, {}, "invalid_grant"),
+    ])
+    def test_githubs_limit_reads_as_its_limit(self, fake, status, body, headers, code):
+        fake.routes[("GET", "/user/installations/11/repositories")] = \
+            lambda request: httpx.Response(status, json=body, headers=headers)
+        with pytest.raises(OAuthTokenError) as exc:
+            github_app.list_installation_repositories("ghu_t", 11)
+        assert exc.value.code == code
+
+    def test_graphql_asks_a_hundred_names_a_query(self, fake):
+        sizes: list[int] = []
+
+        def graphql(request):
+            variables = json.loads(request.content)["variables"]
+            sizes.append(len(variables) // 2)
+            return httpx.Response(200, json={"data": {f"r{i}": {"id": "x"} for i in range(len(variables) // 2)}})
+        fake.routes[("POST", "/graphql")] = graphql
+        got = github_app.read_repositories("ghu_n", [f"octo/r{i}" for i in range(250)] + ["octo/r0"])
+        assert sizes == [100, 100, 50] and len(got) == 250
+        assert set(got.values()) == {github_app.FOUND}
+        assert github_app.read_repositories("ghu_n", []) == {}
+
+    @pytest.mark.parametrize("status, code", [(401, "invalid_grant"), (502, "http_502")])
+    def test_graphql_not_answered_is_an_error(self, fake, status, code):
+        fake.routes[("POST", "/graphql")] = (status, {"message": "no"})
+        with pytest.raises(OAuthTokenError) as exc:
+            github_app.read_repositories("ghu_n", ["octo/a"])
+        assert exc.value.code == code
 
 
 # ---------------------------------------------------------------------------

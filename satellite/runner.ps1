@@ -11,6 +11,25 @@
 # The task is registered (install.ps1) with WorkingDirectory = <OtoDock>
 # (the PARENT of the dir we may rename), so the swap's `Move-Item $SatDir`
 # never fails with "directory in use as the current working directory".
+#
+# The task brings back neither a clean exit nor a program that started and
+# died, so the runner starts a program that ended with an error again
+# itself, each time through the swap section first: the boot guard's own
+# counter then rolls a bad update back. A clean exit ends the runner.
+#
+# Windows runs this file under Windows PowerShell 5.1: no syntax that only
+# PowerShell 7 reads (satellite/tests/test_runner_script.py lists it).
+
+# The task passes none of these. A run shorter than QuickExitS is a quick
+# death, PausesS are the waits before the next start after the first,
+# second and later ones, and MaxQuickExits in a row end the runner until
+# the next start. SwapTries bounds each folder swap's tries.
+param(
+    [double]$QuickExitS = 600,
+    [string]$PausesS = '10,30,60',
+    [int]$MaxQuickExits = 5,
+    [int]$SwapTries = 12
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -38,7 +57,7 @@ $RunnerLog = Join-Path $OtoDir "runner.log"
 # left NO trace anywhere, so a silently-failed swap (the slow-Windows-laptop
 # orphan-lock) looked like nothing happened. Add-Content is wrapped +
 # SilentlyContinue so a logging hiccup can NEVER break the launch (the same
-# reason we never stream-redirect to satellite.log — see the hand-off note below).
+# reason we never stream-redirect to satellite.log -- see the hand-off note below).
 function Log-Runner {
     param([string]$Message)
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [runner] $Message"
@@ -48,7 +67,7 @@ function Log-Runner {
     # so a logging hiccup can NEVER break the launch.
     try {
         if ((Test-Path -LiteralPath $RunnerLog) -and
-            ((Get-Item -LiteralPath $RunnerLog -ErrorAction SilentlyContinue).Length -gt 1MB)) {
+            ([System.IO.FileInfo]::new($RunnerLog).Length -gt 1MB)) {
             $tail = Get-Content -LiteralPath $RunnerLog -Tail 200 -ErrorAction SilentlyContinue
             Set-Content -LiteralPath $RunnerLog -Value $tail -ErrorAction SilentlyContinue
         }
@@ -64,7 +83,7 @@ function Log-Runner {
 # that bricked the 0.4.27 auto-update).
 function Invoke-DirSwap {
     param([string]$Src, [string]$Dst, [string]$Backup)
-    $maxAttempts = 12
+    $maxAttempts = [Math]::Max($SwapTries, 1)
     $delayMs = 250
     for ($i = 1; $i -le $maxAttempts; $i++) {
         $movedToBackup = $false
@@ -97,94 +116,125 @@ function Invoke-DirSwap {
 }
 
 # Log rotation is owned by the Python daemon (RotatingFileHandler on
-# $env:OTO_SATELLITE_LOG, set just before exec below) — runner.ps1 does not
-# touch the log file.
+# $env:OTO_SATELLITE_LOG, set just before the launch below) -- runner.ps1 does
+# not touch the log file.
 
-# --- Boot-guard rollback (pre-import). The daemon's crash-loop detector
-# can't swap back in-process on Windows (the running venv is locked), so it
-# drops .rollback-pending and relaunches us. Restore the last known-good
-# code from satellite.previous\ BEFORE any Python import. Checked first: a
-# rollback supersedes any pending forward update.
-if (Test-Path $RollbackMarker) {
-    Log-Runner "applying boot-guard rollback (satellite.previous -> satellite)..."
-    if (Test-Path $SatPrev) {
-        # Swap satellite.previous -> satellite, stashing the broken current
-        # build at satellite.new (cleared on the next successful update).
-        if (Invoke-DirSwap -Src $SatPrev -Dst $SatDir -Backup $SatNew) {
+# The swap section, run before every start (pre-import, so no satellite
+# files are open).
+function Invoke-PendingSwap {
+    # Boot-guard rollback. The daemon's crash-loop detector can't swap back
+    # in-process on Windows (the running venv is locked), so it drops
+    # .rollback-pending and relaunches us. Restore the last known-good code
+    # from satellite.previous\ BEFORE any Python import. Checked first: a
+    # rollback supersedes any pending forward update.
+    if (Test-Path $RollbackMarker) {
+        Log-Runner "applying boot-guard rollback (satellite.previous -> satellite)..."
+        if (-not (Test-Path $SatPrev)) {
+            Log-Runner ".rollback-pending present but satellite.previous\ missing -- clearing"
+        } elseif (Invoke-DirSwap -Src $SatPrev -Dst $SatDir -Backup $SatNew) {
+            # The broken build is stashed at satellite.new (cleared on the
+            # next successful update).
             Log-Runner "rollback done"
         } else {
-            Log-Runner "rollback swap FAILED -- leaving markers for next start"
+            # .rollback-pending stays: the next pass or start tries the
+            # rollback again. (The boot guard removed its own marker before it
+            # asked for the rollback, so the broken build starts meanwhile
+            # with no count.)
+            Log-Runner "rollback swap FAILED -- leaving .rollback-pending for the next try"
+            return
         }
-    } else {
-        Log-Runner ".rollback-pending present but satellite.previous\ missing -- clearing"
+        Remove-Item $RollbackMarker -Force -ErrorAction SilentlyContinue
+        Remove-Item $UpdateInProgress -Force -ErrorAction SilentlyContinue
     }
-    # Clear both markers so the rolled-back code starts clean. (Best-effort:
-    # if the swap failed above, a retry happens on the next task start.)
-    Remove-Item $RollbackMarker -Force -ErrorAction SilentlyContinue
-    Remove-Item $UpdateInProgress -Force -ErrorAction SilentlyContinue
-}
 
-# --- Apply a staged auto-update (pre-import, so no satellite files are open).
-elseif (Test-Path $Marker) {
-    Log-Runner "applying staged update (satellite.new -> satellite)..."
-    if (-not (Test-Path $SatNew)) {
-        Log-Runner ".update-pending present but satellite.new\ missing -- clearing marker"
-        Remove-Item $Marker -Force -ErrorAction SilentlyContinue
-    } else {
-        # Swap satellite.new -> satellite, backing the current build up at
-        # satellite.previous (the rollback copy the boot guard / auth-finalize
-        # remove once the new code authenticates). Invoke-DirSwap handles the
-        # Defender lock window + the half-swap rollback that, left unguarded,
-        # bricked the 0.4.27 auto-update on Windows.
-        if (Invoke-DirSwap -Src $SatNew -Dst $SatDir -Backup $SatPrev) {
-            # Marker cleared only AFTER the swap succeeds.
+    # Apply a staged auto-update.
+    elseif (Test-Path $Marker) {
+        Log-Runner "applying staged update (satellite.new -> satellite)..."
+        if (-not (Test-Path $SatNew)) {
+            Log-Runner ".update-pending present but satellite.new\ missing -- clearing marker"
+            Remove-Item $Marker -Force -ErrorAction SilentlyContinue
+        } elseif (Invoke-DirSwap -Src $SatNew -Dst $SatDir -Backup $SatPrev) {
+            # The current build is backed up at satellite.previous (the
+            # rollback copy the boot guard / auth-finalize remove once the
+            # new code authenticates). Marker cleared only AFTER the swap.
             Remove-Item $Marker -Force -ErrorAction SilentlyContinue
             Log-Runner "swap done -- now running the staged version"
         } else {
-            # Marker left in place: the task's restart-on-failure (or the next
-            # logon) retries once the lock clears. Invoke-DirSwap did NOT leave
-            # a half-swapped tree, so the OLD code still runs meanwhile.
+            # Marker left in place: the next start retries once the lock
+            # clears. Invoke-DirSwap did NOT leave a half-swapped tree, so
+            # the OLD code still runs meanwhile.
             Log-Runner "swap NOT applied -- leaving .update-pending; OLD code runs (will retry next start)"
         }
     }
 }
 
-# Move into the satellite dir so `python -m satellite` resolves the nested
-# package layout (<SatDir>\satellite\__init__.py).
-Set-Location $SatDir
+$Pauses = @($PausesS -split ',' | ForEach-Object { [double]$_ })
+$quickDeaths = 0
 
-$Python = Join-Path $SatDir "venv\Scripts\python.exe"
-if (-not (Test-Path $Python)) {
-    Write-Error "[runner] python.exe not found at $Python"
-    exit 1
+while ($true) {
+    # Each pass starts where the task starts the runner: the swap fails from
+    # inside satellite\, and the launch below leaves 'Continue' set.
+    Set-Location $OtoDir
+    $ErrorActionPreference = 'Stop'
+    Invoke-PendingSwap
+
+    # Move into the satellite dir so `python -m satellite` resolves the
+    # nested package layout (<SatDir>\satellite\__init__.py).
+    Set-Location $SatDir
+
+    $Python = Join-Path $SatDir "venv\Scripts\python.exe"
+    if (-not (Test-Path $Python)) {
+        Log-Runner "python.exe not found at $Python"
+        exit 1
+    }
+
+    # Friendly process name: copy python.exe -> OtoDockSatellite.exe so Task
+    # Manager shows "OtoDockSatellite.exe" instead of "python.exe". python.exe
+    # from `python -m venv` is a true interpreter on Windows (not a stub), so a
+    # byte copy preserves all behaviour. -Force overwrites any prior copy
+    # (idempotent; survives auto-update venv recreation because it runs before
+    # every start).
+    $Branded = Join-Path $SatDir "venv\Scripts\OtoDockSatellite.exe"
+    try {
+        Copy-Item $Python $Branded -Force
+    } catch {
+        Write-Warning "[runner] failed to create $Branded ($_); falling back to python.exe"
+        $Branded = $Python
+    }
+
+    # Hand off to Python. The daemon writes its OWN log file (see
+    # __main__._setup_logging, which adds a FileHandler on
+    # $env:OTO_SATELLITE_LOG) -- runner.ps1 does NOT redirect the streams.
+    # Reason: the satellite logs to stderr, and a PowerShell stream redirect
+    # (`*>> $LogFile`) under `$ErrorActionPreference='Stop'` promotes the
+    # FIRST native-stderr line to a terminating "NativeCommandError", killing
+    # the daemon on its very first log line and leaving an empty log. Letting
+    # Python own the file sidesteps PowerShell's stream machinery entirely.
+    # 'Continue' keeps the daemon's own non-zero exit from being re-raised
+    # before the loop reads it. A launch that never started reads as exit 1.
+    $ErrorActionPreference = 'Continue'
+    $env:OTO_SATELLITE_LOG = $LogFile
+    $global:LASTEXITCODE = 1
+    $started = Get-Date
+    & $Branded -m satellite
+    $code = $global:LASTEXITCODE
+    $ranS = ((Get-Date) - $started).TotalSeconds
+
+    # A clean exit ends the runner: an update's or a rollback's relaunch, an
+    # uninstall, a second program that left.
+    if ($code -eq 0) {
+        exit 0
+    }
+    if ($ranS -ge $QuickExitS) {
+        $quickDeaths = 0
+    } else {
+        $quickDeaths = $quickDeaths + 1
+    }
+    if ($quickDeaths -ge $MaxQuickExits) {
+        Log-Runner "The program stopped $MaxQuickExits times soon after its start, so it is not started again until the next sign-in."
+        exit $code
+    }
+    $pause = $Pauses[[Math]::Min([Math]::Max($quickDeaths, 1), $Pauses.Count) - 1]
+    Log-Runner "the program ended with exit code $code after $([int]$ranS) s -- starting it again in $pause s"
+    Start-Sleep -Milliseconds ([int]($pause * 1000))
 }
-
-# Friendly process name: copy python.exe -> OtoDockSatellite.exe so Task
-# Manager shows "OtoDockSatellite.exe" instead of "python.exe". python.exe
-# from `python -m venv` is a true interpreter on Windows (not a stub), so a
-# byte copy preserves all behaviour. -Force overwrites any prior copy
-# (idempotent; survives auto-update venv recreation because runner.ps1 runs
-# on every start).
-$Branded = Join-Path $SatDir "venv\Scripts\OtoDockSatellite.exe"
-try {
-    Copy-Item $Python $Branded -Force
-} catch {
-    Write-Warning "[runner] failed to create $Branded ($_); falling back to python.exe"
-    $Branded = $Python
-}
-
-# Hand off to Python. The daemon writes its OWN log file (see
-# __main__._setup_logging, which adds a FileHandler on
-# $env:OTO_SATELLITE_LOG) — runner.ps1 does NOT redirect the streams.
-# Reason: the satellite logs to stderr, and a PowerShell stream redirect
-# (`*>> $LogFile`) under `$ErrorActionPreference='Stop'` promotes the FIRST
-# native-stderr line to a terminating "NativeCommandError", killing the
-# daemon on its very first log line and leaving an empty log — exactly what
-# broke the 0.5.0 Windows bring-up (Last task result 0x1, empty
-# satellite.log). Letting Python own the file sidesteps PowerShell's stream
-# machinery entirely. We still drop to 'Continue' so the daemon's own
-# non-zero exit isn't re-raised before we can propagate it.
-$ErrorActionPreference = 'Continue'
-$env:OTO_SATELLITE_LOG = $LogFile
-& $Branded -m satellite
-exit $LASTEXITCODE

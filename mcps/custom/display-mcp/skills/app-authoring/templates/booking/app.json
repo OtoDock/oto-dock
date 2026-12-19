@@ -29,6 +29,7 @@
     "stripe": {"verify": "stripe", "secret": "STRIPE_WEBHOOK_SECRET", "handler": "payment"}
   },
   "external": {
+    "reach": {"routes": ["/me", "/slots", "/register", "/login", "/logout", "/bookings", "/checkout", "/live"]},
     "links": ["checkout.stripe.com"],
     "challenge": ["/register"],
     "session_days": 30

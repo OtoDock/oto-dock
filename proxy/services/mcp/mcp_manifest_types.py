@@ -12,6 +12,7 @@ the manifest schema is importable without pulling in the registry engine.
 """
 
 import re
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -25,6 +26,8 @@ class ConfigField:
     default: str = ""
     required: bool = False
     user_overridable: bool = False
+    # The longer text behind the field's info button; the label stays short.
+    description: str = ""
 
 
 # Skill loading modes. "always" = full body inlined into the system prompt
@@ -65,7 +68,7 @@ class SkillDef:
 
 # ``replaces``: a catalog entry's declaration of the sources it supersedes and
 # the credential keys it renames. Information for the admin's switch decision,
-# never an authorization (COMMUNITY-MARKETPLACE.md "Source changes"). A key is
+# never an authorization. A key is
 # a plain identifier; the platform's control keys start with ``_`` and are
 # never renamed.
 REPLACES_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
@@ -97,13 +100,16 @@ class ServerConfig:
     # awake for a bounded time (``services/containers/idle.py``). "" = never
     # asked, the tool sleeps by its use alone.
     busy_endpoint: str = ""
+    # A Docker tool's tools whose calls the platform's door may hand on as a
+    # job (``services/containers/door_jobs.py``), ``("*",)`` for every tool;
+    # () keeps every call inside its call. Read by the door alone.
+    jobs: tuple[str, ...] = ()
     url_template: str = ""
-    # Opt-in for Docker/HTTP MCPs that call back to the proxy hooks
-    # (resolve-path, document-preview, file-written, images). When true, the
-    # framework injects a per-session JWT as the ``Authorization`` bearer on
-    # this MCP's session config (the shared container can't hold a session-
-    # scoped env token like stdio MCPs do). Default false; only file-tools sets
-    # it today. See auth/session_token.SESSION_JWT_PLACEHOLDER.
+    # Opt-in for a Docker tool the platform runs that calls the proxy back
+    # (the five file callbacks and listen): its door adds a callback token to
+    # each call it forwards (``mcp_gateway.GatewayCredential.callbacks``). The
+    # install refuses it on any other package, and the build reads it for
+    # none. Default false; file-tools and video-tools set it.
     proxy_callbacks: bool = False
     # T2 (Docker-Compose) service-DNS name for this Docker MCP's container.
     # Absent ⇒ the manifest's canonical ``name``. Only consulted when the proxy
@@ -148,7 +154,6 @@ class CredentialConfig:
     label: str = ""
     description: str = ""
     fields: list[dict[str, str]] = field(default_factory=list)
-    server_config_fields: list[dict[str, str]] = field(default_factory=list)
     service_account: bool = False
     oauth: dict | None = None
     # Vendor webhook receiver declaration. Dict kept as-is so the
@@ -323,18 +328,23 @@ class ToolArgPathDeclaration:
       * ``mode`` — ``"read"`` (default) or ``"write"``. Drives the
         ``writing`` flag passed to ``path_policy_v2`` and triggers
         push-back semantics for Docker MCPs on writes.
-      * ``optional`` — when ``True``, a missing field in the tool args
-        is silently skipped instead of being a parse error.
-      * ``relative_anchor`` — sandbox-virtual prefix that relative
-        paths inside this arg anchor to. Almost never needed; the
-        framework defaults to ``OTO_WORKSPACE_DIR`` which matches the
-        existing community contract.
+      * ``optional`` — the tool works without the argument, so a refusal
+        of its value says it may be left out. A missing field is never
+        judged, whatever this says.
+      * ``relative_anchor`` — the folder a relative path of this argument
+        is placed below: a sandbox-virtual prefix (``/...``), or the word
+        ``workspace`` for the session's own workspace folder. Empty, the
+        session's own root.
+      * ``web_address`` — the argument also takes a web address
+        (``http://`` or ``https://``), which the tool never opens as a
+        file. Without it every text is judged as a path.
     """
     tool: str
     json_path: str
     mode: str = "read"
     optional: bool = False
     relative_anchor: str = ""
+    web_address: bool = False
 
 
 _VALID_TOOL_ARG_MODES = {"read", "write"}
@@ -416,9 +426,14 @@ class CostRule:
     amount: float                            # base price (USD)
     match: dict[str, Any] = field(default_factory=dict)  # arg-equality conditions; {} = catch-all
     multiply_by: str = ""                    # optional integer arg name; missing/garbage → multiplier 1
+    multiply_max: int = 0                    # the most any one number of the row counts; 0 = it names none
     # Words the tool's answer must contain: a default that hangs on a credential
     # cannot show in the arguments, so the answer names the model that ran.
     result_has: str = ""
+    # Each named argument's price times its number (a list: its length), on
+    # top of ``amount × multiplier``: the seconds of a reference video or the
+    # pictures a call sends are priced from the arguments.
+    extra: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -743,12 +758,12 @@ class McpManifest:
 
 
 # ---------------------------------------------------------------------------
-# The MCP runtime (core-seams phase 9): ``server.runtime`` is ``python`` or
-# ``node`` (installed on the host that runs them — a venv, ``node_modules``
-# — with a server process), ``docker`` (a container on the platform host)
-# or ``none`` (a context-only MCP with no server process). Generic code asks
-# the three questions below; ``mcp_installer.py`` keeps its own compares
-# because the satellite runs a byte copy of it. The dashboard mirror is
+# The MCP runtime: ``server.runtime`` is ``python`` or ``node`` (installed on
+# the host that runs them — a venv, ``node_modules`` — with a server
+# process), ``docker`` (a container on the platform host) or ``none`` (a
+# context-only MCP with no server process). Generic code asks the three
+# questions below; ``mcp_installer.py`` keeps its own compares because the
+# satellite runs a byte copy of it. The dashboard mirror is
 # ``dashboard/src/lib/kinds/mcpRuntime.ts`` (``tests/core/test_kinds.py``).
 # ---------------------------------------------------------------------------
 
@@ -817,6 +832,182 @@ def has_process(server) -> bool:
     ``runtime: none``, contributes context and skills and no process)."""
     rt = _runtime_of_server(server)
     return bool(rt and rt.process)
+
+
+# ---------------------------------------------------------------------------
+# A person's own value for a tool's setting: where a ``config`` row's
+# ``user_overridable`` mark may stand. One answer for the parse, the install
+# rule and the catalog's gate (which loads this module by path: it imports
+# nothing of the proxy).
+# ---------------------------------------------------------------------------
+
+# ``${config:<tool>:<key>}``: a package reads a tool's setting by name.
+_CONFIG_TOKEN_RE = re.compile(r"\$\{config:([^:}]+):([^}]+)\}")
+
+
+@dataclass(frozen=True)
+class OwnSettings:
+    """What ``own_settings`` answers for one package."""
+    # The config keys each person may set on their own account.
+    keys: frozenset[str] = frozenset()
+    # The 2.0 form: optional credentials fields named like a config row,
+    # read as that row's mark, so they leave the credentials fields.
+    from_credentials: frozenset[str] = frozenset()
+    # One sentence for each mark that may not stand.
+    refusals: tuple[str, ...] = ()
+
+
+def _keyed(items: Any) -> dict[str, list[Mapping[str, Any]]]:
+    """The entries of a list by their key, every entry of a key kept; an
+    entry whose key is no text names nothing."""
+    out: dict[str, list[Mapping[str, Any]]] = {}
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, Mapping) and isinstance(item.get("key"), str) and item["key"]:
+            out.setdefault(item["key"], []).append(item)
+    return out
+
+
+def _rows(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [r for rows in _keyed(data.get("config")).values() for r in rows]
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _kind_refusal(data: Mapping[str, Any], tool: str) -> str:
+    """Why this package's tool cannot keep a value for each person, as the
+    start of a sentence; "" when it starts its own program for each session
+    and keeps a plain account for each person."""
+    server = data.get("server")
+    server = server if isinstance(server, Mapping) else {}
+    source = _text(server.get("source"))
+    rt = runtime_of(_text(server.get("runtime")))
+    transport = server.get("transport")
+    if source.startswith("remote:"):
+        return f"{tool} runs on its vendor's server"
+    if not server or rt is None or not rt.process:
+        return f"{tool} starts no program of its own"
+    if rt.container or server.get("docker_compose") or not rt.installed \
+            or (transport is not None and not isinstance(transport, str)) \
+            or not is_stdio_transport(_text(transport)):
+        return f"{tool} runs one copy for every chat"
+    creds = data.get("credentials")
+    creds = creds if isinstance(creds, Mapping) else {}
+    if creds.get("oauth"):
+        return f"{tool} signs each person in with its vendor"
+    if creds.get("type") != "per_user":
+        return f"{tool} keeps no account for each person"
+    return ""
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every text a package holds, its keys too, as written. It keeps a list
+    of what is left to read and never calls itself, so a package is read
+    however deep it nests."""
+    left = [value]
+    while left:
+        item = left.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, Mapping):
+            for k, v in item.items():
+                if isinstance(k, str):
+                    yield k
+                left.append(v)
+        elif isinstance(item, list):
+            left.extend(item)
+
+
+def _tokens(data: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """Every ``(tool, key)`` a package's tokens read, letter for letter as
+    the template reader reads them."""
+    return {found for text in _strings(data) for found in _CONFIG_TOKEN_RE.findall(text)}
+
+
+def own_settings(data: Mapping[str, Any], others: Iterable[Mapping[str, Any]] = ()) -> OwnSettings:
+    """Which settings of a package (its raw manifest) each person may set.
+
+    The mark stands only on a tool that starts its own program for each
+    session and keeps a plain account for each person. A key is judged by
+    every row and every account field the package gives it: on another
+    kind of tool, on a key that any row or field calls a password, on a
+    key that is a field of each person's account, on a setting a network
+    target or an admin's instance field names, and on a setting a
+    ``${config:...}`` token names in this package or in ``others`` (the
+    other packages' raw manifests), each mark is refused with its
+    sentence. A package whose token reads a setting another package marks
+    is refused too. An optional ``per_user`` credentials field that is no
+    password, named like a config row (the 2.0 form), is that row's mark
+    where the mark may stand, and stays a credentials field elsewhere: it
+    is never refused. A key that is no text names nothing, and a package's
+    texts are read however deep it nests: a package the parse read on 2.0
+    never makes this raise."""
+    tool = str(data.get("label") or data.get("name") or "This tool")
+    name = str(data.get("name") or "")
+    rows = _keyed(data.get("config"))
+    creds = data.get("credentials")
+    creds = creds if isinstance(creds, Mapping) else {}
+    fields = _keyed(creds.get("fields"))
+    marked = [k for k, rs in rows.items() if any(r.get("user_overridable") is True for r in rs)]
+    legacy = [] if creds.get("oauth") else [
+        k for k, fs in fields.items() if k in rows and all(f.get("required") is False for f in fs)]
+
+    def label_of(key: str) -> str:
+        return str(rows[key][0].get("label") or key)
+
+    def is_password(key: str) -> bool:
+        return any(e.get("input_type") == "password" for e in (*rows.get(key, ()), *fields.get(key, ())))
+
+    targets = data.get("network_targets")
+    named_by_target = {t.get(k) for t in (targets if isinstance(targets, list) else [])
+                       if isinstance(t, Mapping) for k in ("host_key", "port_key")
+                       if isinstance(t.get(k), str)}
+    inst = data.get("instances")
+    named_by_instance = set(_keyed(inst.get("fields") if isinstance(inst, Mapping) else None))
+    own_tokens = {key for ref, key in _tokens(data) if ref == name}
+    others = [o for o in others if isinstance(o, Mapping) and o.get("name") != name]
+    read_by: dict[str, str] = {}
+    for other in others:
+        for ref, key in _tokens(other):
+            if ref == name:
+                read_by.setdefault(key, str(other.get("label") or other.get("name") or "Another tool"))
+
+    def setting_refusal(key: str) -> str:
+        if is_password(key):
+            return f"{label_of(key)} of {tool} is a password"
+        if key in fields and key not in legacy:
+            return f"{label_of(key)} of {tool} is a field of each person's account"
+        if key in named_by_target:
+            return f"OtoDock opens the network for {tool} at {label_of(key)}"
+        if key in named_by_instance:
+            return f"An admin sets {label_of(key)} of {tool} for each agent"
+        if key in own_tokens:
+            return f"{tool} reads {label_of(key)} itself, with the admin's value"
+        if key in read_by:
+            return f"{read_by[key]} reads {label_of(key)} of {tool}"
+        return ""
+
+    kind = _kind_refusal(data, tool)
+    keys: set[str] = set()
+    refusals: list[str] = []
+    for key in marked:
+        if kind:
+            refusals.append(f"{kind}, so its package cannot let each person set {label_of(key)}.")
+        elif why := setting_refusal(key):
+            refusals.append(f"{why}, so its package cannot let each person set it.")
+        else:
+            keys.add(key)
+    keys |= {key for key in legacy if not kind and not setting_refusal(key)}
+    from_credentials = keys & set(legacy)
+    for other in others:
+        theirs = own_settings(other).keys if any(ref == other.get("name") for ref, _k in _tokens(data)) else ()
+        for ref, key in sorted(_tokens(data)):
+            if ref == other.get("name") and key in theirs:
+                label = str(_keyed(other.get("config"))[key][0].get("label") or key)
+                refusals.append(f"{tool} reads {label} of {other.get('label') or ref}, which each person sets "
+                                "for themselves. A package can read only a setting an admin sets.")
+    return OwnSettings(frozenset(keys), frozenset(from_credentials), tuple(refusals))
 
 
 # ---------------------------------------------------------------------------

@@ -162,19 +162,94 @@ class TestFanOut:
         assert not (tmp_path / "auth.json").exists()
         assert not (tmp_path / ".credentials.json").exists()
 
-    def test_remote_targets_skipped_without_loop(self, monkeypatch):
-        # No captured event loop (unit-test context) → remote push is skipped
-        # with a log line, never raises, never calls back. An earlier test's
-        # app startup leaves its closed loop here.
-        monkeypatch.setattr(tf, "_loop", None)
+    def test_remote_targets_skipped_without_loop(self, caplog):
+        # No bound event loop (unit-test context) → remote push is skipped
+        # with a log line, never raises, never calls back.
+        from core import background
+        background.unbind_loop()
         tf.register_session_target("s1", tf.CredentialFileTarget(
             layer="claude-code-cli", machine_id="m1", agent_name="agent",
             dir_relative="users/u/.claude",
         ))
         written = []
-        tf.fan_out(["s1"], layer="claude-code-cli", payload=CLAUDE_FILE,
-                   on_written=written.append)
+        with caplog.at_level("WARNING"):
+            tf.fan_out(["s1"], layer="claude-code-cli", payload=CLAUDE_FILE,
+                       on_written=written.append)
         assert written == []
+        assert "fan-out: no event loop captured — 1 remote credential dir(s) skipped" in caplog.text
+
+    def test_a_push_the_loop_did_not_take_is_counted_and_told(self, monkeypatch, caplog):
+        """The loop is bound when the fan-out reads it and refuses the hand-over
+        after (it closed between the two): each push not handed over counts,
+        and the warning says how many, as with no loop."""
+        from core import background
+        monkeypatch.setattr(background, "bound_loop", object)
+        handed: list[str] = []
+
+        def refuses(make, *, name, owner, at_stop):
+            handed.append(name)
+            return name.endswith("m1")
+        monkeypatch.setattr(background, "spawn_from_thread", refuses)
+        for sid, machine in (("s1", "m1"), ("s2", "m2"), ("s3", "m3")):
+            tf.register_session_target(sid, tf.CredentialFileTarget(
+                layer="claude-code-cli", machine_id=machine, agent_name="agent",
+                dir_relative="users/u/.claude",
+            ))
+        with caplog.at_level("WARNING"):
+            tf.fan_out(["s1", "s2", "s3"], layer="claude-code-cli", payload=CLAUDE_FILE,
+                       on_written=lambda sid: None)
+        assert sorted(handed) == ["push-m1", "push-m2", "push-m3"]
+        assert "fan-out: no event loop captured — 2 remote credential dir(s) skipped" in caplog.text
+        # Every push taken: the fan-out says nothing.
+        monkeypatch.setattr(background, "spawn_from_thread", lambda make, **_kw: True)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            tf.fan_out(["s1", "s2", "s3"], layer="claude-code-cli", payload=CLAUDE_FILE,
+                       on_written=lambda sid: None)
+        assert "fan-out:" not in caplog.text
+
+    def test_on_loop_answers_false_when_the_loop_closes_under_the_hand_over(self, monkeypatch):
+        import asyncio
+
+        from core import background
+        closed = asyncio.new_event_loop()
+        closed.close()
+        monkeypatch.setattr(background, "bound_loop", lambda: closed)   # read open, closed at the hand-over
+        ran: list[str] = []
+        assert tf.on_loop(lambda: ran.append("x")) is False and ran == []
+
+    def test_on_loop_answers_whether_the_callback_reaches_the_platforms_loop(self):
+        """No loop bound: False, nothing runs. From a worker thread with the
+        loop bound: True, it runs on the loop's thread. On the loop itself:
+        True, at once. The bound loop closed: False, nothing runs."""
+        import asyncio
+        import threading
+
+        from core import background
+        ran: list[str] = []
+        background.unbind_loop()
+        assert tf.on_loop(lambda: ran.append("no loop")) is False
+
+        async def scene():
+            background.bind_loop()
+            done = asyncio.Event()
+            answers: dict[str, bool] = {}
+
+            def from_the_thread():
+                ran.append(threading.current_thread().name)
+                done.set()
+            worker = threading.Thread(target=lambda: answers.update(thread=tf.on_loop(from_the_thread)),
+                                      name="pool-worker")
+            worker.start()
+            worker.join()
+            await asyncio.wait_for(done.wait(), 2)
+            answers["loop"] = tf.on_loop(lambda: ran.append("at once"))
+            answers["at once"] = ran[-1:] == ["at once"]
+            return answers
+        assert asyncio.run(scene()) == {"thread": True, "loop": True, "at once": True}
+        assert ran[0] == threading.main_thread().name
+        assert tf.on_loop(lambda: ran.append("closed")) is False
+        assert ran == [threading.main_thread().name, "at once"]
 
     def test_remote_push_groups_by_dir_and_acks(self):
         import asyncio
@@ -222,9 +297,10 @@ class TestFanOut:
         cm = MagicMock()
         cm.is_connected.return_value = True
         cm.send_command = AsyncMock()
+        from core import background
         loop = asyncio.new_event_loop()
         try:
-            tf._loop = loop
+            background.bind_loop(loop)
             with patch("core.remote.satellite_connection.get_connection_manager",
                        return_value=cm):
                 tf.fan_out(["s1"], layer="codex-cli", payload=CODEX_FILE,
@@ -232,7 +308,7 @@ class TestFanOut:
                 loop.run_until_complete(asyncio.sleep(0))
                 loop.run_until_complete(asyncio.sleep(0))
         finally:
-            tf._loop = None
+            background.unbind_loop()
             loop.close()
         msg = cm.send_command.call_args.args[1]
         assert msg["kind"] == "codex" and msg["dir_relative"] == "workspace/.codex"

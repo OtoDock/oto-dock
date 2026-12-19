@@ -19,7 +19,9 @@
 //
 // Everything else is configured via PLAYWRIGHT_MCP_* env vars that
 // @playwright/mcp reads natively, set upstream of this process:
-//   * PLAYWRIGHT_MCP_BLOCKED_ORIGINS  — an admin config value (the manifest ships none)
+//   * PLAYWRIGHT_MCP_BLOCKED_ORIGINS  — an admin config value (the manifest ships none),
+//                                       with OtoDock's own addresses added, and their guard
+//                                       script as PLAYWRIGHT_MCP_INIT_SCRIPT (own_origins.js)
 //   * PLAYWRIGHT_MCP_ALLOWED_ORIGINS  — proxy per-agent injection (optional)
 //   * OTO_BROWSER_CHANNEL             — admin/user config (which browser)
 //
@@ -39,6 +41,7 @@ const os = require("os");
 const path = require("path");
 
 const studio = require("./studio.js");
+const { innerEnv } = require("./own_origins.js");
 const ownProfile = require("./own_profile.js");
 const ownUpload = require("./own_upload.js");
 
@@ -124,11 +127,27 @@ function resolveCliPath(baseDir) {
   }
 }
 
+// The Mac's browsers, in the order they are picked.
+const MAC_BROWSERS = [
+  { channel: "chrome", apps: ["Google Chrome.app/Contents/MacOS/Google Chrome"] },
+  { channel: "msedge", apps: ["Microsoft Edge.app/Contents/MacOS/Microsoft Edge"] },
+  { apps: ["Brave Browser.app/Contents/MacOS/Brave Browser"] },
+  { apps: ["Vivaldi.app/Contents/MacOS/Vivaldi", "Chromium.app/Contents/MacOS/Chromium"] },
+];
+
+// Every browser in the shared Applications folder first, then every one in the
+// person's own: a person who is no administrator of the Mac can install an app
+// only there, and a browser that already ran from the shared folder keeps its
+// profile. ``root`` is the shared folder's root ("/").
+function macRows(rows, home, root) {
+  const at = (dir) => rows.map(({ apps, ...row }) => ({ ...row, paths: apps.map((app) => path.join(dir, "Applications", app)) }));
+  return [...at(root), ...at(home)];
+}
+
 // Per-platform installed-browser candidate table, shared by auto-detection and
 // the explicit-channel executable lookup (the CDP daemon needs a concrete exe
 // path even when the user configured a channel by name).
-function browserCandidates() {
-  const plat = process.platform;
+function browserCandidates(plat = process.platform, home = os.homedir(), root = "/") {
   if (plat === "win32") {
     const pf = process.env["ProgramFiles"] || "C:\\Program Files";
     const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
@@ -140,14 +159,7 @@ function browserCandidates() {
       { paths: [`${pf}\\Vivaldi\\Application\\vivaldi.exe`, `${la}\\Vivaldi\\Application\\vivaldi.exe`] },
     ];
   }
-  if (plat === "darwin") {
-    return [
-      { channel: "chrome", paths: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] },
-      { channel: "msedge", paths: ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"] },
-      { paths: ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"] },
-      { paths: ["/Applications/Vivaldi.app/Contents/MacOS/Vivaldi", "/Applications/Chromium.app/Contents/MacOS/Chromium"] },
-    ];
-  }
+  if (plat === "darwin") return macRows(MAC_BROWSERS, home, root);
   return [
     { channel: "chrome", paths: ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome"] },
     { channel: "msedge", paths: ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"] },
@@ -159,19 +171,18 @@ function browserCandidates() {
 // System Firefox candidates — only a SIGNAL that the user's browser is
 // Firefox: the dedicated mode then drives Playwright's own Firefox build
 // (downloaded on first use), never the system Firefox itself.
-function firefoxCandidates() {
-  const plat = process.platform;
+function firefoxCandidates(plat = process.platform, home = os.homedir(), root = "/") {
   if (plat === "win32") {
     const pf = process.env["ProgramFiles"] || "C:\\Program Files";
     const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
     return [`${pf}\\Mozilla Firefox\\firefox.exe`, `${pf86}\\Mozilla Firefox\\firefox.exe`];
   }
-  if (plat === "darwin") return ["/Applications/Firefox.app/Contents/MacOS/firefox"];
+  if (plat === "darwin") return macRows([{ apps: ["Firefox.app/Contents/MacOS/firefox"] }], home, root).flatMap((r) => r.paths);
   return ["/usr/bin/firefox", "/usr/bin/firefox-esr", "/snap/bin/firefox", "/usr/lib/firefox/firefox"];
 }
 
-function detectSystemFirefox() {
-  return firefoxCandidates().find((p) => p && fs.existsSync(p)) || null;
+function detectSystemFirefox(candidates = firefoxCandidates()) {
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
 // Auto-detect an installed, drivable browser on THIS machine (a fleet may have
@@ -182,8 +193,8 @@ function detectSystemFirefox() {
 // the CDP daemon can launch the browser itself. Firefox/WebKit are Playwright's
 // OWN downloaded builds (not the system Firefox), so we don't auto-pick them —
 // set the channel explicitly via OTO_BROWSER_CHANNEL if that's what you want.
-function detectBrowser() {
-  for (const c of browserCandidates()) {
+function detectBrowser(candidates = browserCandidates()) {
+  for (const c of candidates) {
     for (const p of c.paths) {
       if (p && fs.existsSync(p)) {
         return c.channel ? { channel: c.channel, executablePath: p } : { executablePath: p };
@@ -377,8 +388,8 @@ function reapOrphanedBrowser(profileDir) {
 //   * tabs that survive session switches and session death,
 //   * no profile lock to go stale (nobody launches on a locked profile).
 // The endpoint is discovered from Chromium's own DevToolsActivePort file in
-// the profile dir and verified live via /json/version before use. The debug
-// port binds to 127.0.0.1 only (Chromium default) on a dedicated automation
+// the profile dir and checked via /json/version before use. The debug port
+// binds to 127.0.0.1 only (Chromium default) on a dedicated automation
 // profile. Origin limits (PLAYWRIGHT_MCP_ALLOWED_ORIGINS, and
 // PLAYWRIGHT_MCP_BLOCKED_ORIGINS when an admin sets one) are enforced by
 // @playwright/mcp via context.route on the attached context, so they apply
@@ -432,10 +443,10 @@ async function liveCdpEndpoint(profileDir) {
 // "<Agent Name> (OtoDock)" instead of "Person 1"/"Guest". Name ONLY: a custom
 // avatar IMAGE is not possible for a signed-out profile — Chromium's identity
 // service scrubs non-GAIA profile pictures at startup (deletes the picture
-// file and clears gaia_picture_file_name; verified live), so seeding one is
-// pure churn. Chromium reads these files at startup only, and we only get
-// here when no browser runs on the profile, so the writes are safe. Any
-// failure is cosmetic — swallow it.
+// file and clears gaia_picture_file_name), so seeding one is pure churn.
+// Chromium reads these files at startup only, and we only get here when no
+// browser runs on the profile, so the writes are safe. Any failure is
+// cosmetic — swallow it.
 function agentDisplayName(agentSlug) {
   const words = sanitizeAgent(agentSlug).split(/[-_]+/).filter(Boolean);
   const title = words.map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
@@ -1141,7 +1152,7 @@ async function main() {
   // friendly hints.
   const child = spawn(process.execPath, [cli], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: process.env,
+    env: innerEnv(),
   });
   wireStderrHints(child, profileDir);
 
@@ -1332,7 +1343,7 @@ function runCdpSupervisor(cli, profileDir, cfg, initialEndpoint) {
   function spawnChild(endpoint) {
     const child = spawn(process.execPath, [cli, "--cdp-endpoint", endpoint], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: innerEnv(),
     });
     const out = new LineSplitter();
     child.stdout.on("data", (chunk) => {
@@ -1722,7 +1733,7 @@ function runExtensionSupervisor(cli, cfg, opts) {
   }
 
   function spawnChild() {
-    const env = { ...process.env };
+    const env = innerEnv();
     const args = [cli, "--extension"];
     if (profile.folder) {
       env.OTO_BROWSER_PROFILE_DIR = profile.folder;
@@ -2080,7 +2091,7 @@ if (require.main === module) {
     LineSplitter, peekRpc, rewriteInitId, buildErrorResponse,
     buildToolTextResponse, REINIT_ID,
     classifyClientLine,
-    firefoxCandidates, detectSystemFirefox, playwrightFirefoxPath,
+    browserCandidates, firefoxCandidates, detectSystemFirefox, playwrightFirefoxPath,
     EXTENSION_ID, EXTENSION_INSTALL_URL, extensionBrowserEnv, defaultUserDataDir,
     extensionLooksInstalled, extensionInProfile, rewriteClientName, toolErrorText, resultText,
     isClosedBrowserError, connectTimeoutMs,

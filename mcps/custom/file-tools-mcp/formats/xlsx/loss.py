@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from formats.xlsx.package import related, sheet_targets
+from formats.xlsx.package import program_links, related, sheet_targets
 
 _MACRO_EXTS = frozenset({".xlsm", ".xltm"})
 
@@ -38,6 +38,7 @@ _DROPPED_PARTS = (
 # Dropped, but nothing the person sees: SharePoint and OneDrive keep a
 # library's columns here and write them again when the file is uploaded.
 _SHAREPOINT_PARTS = "customXml/"
+_PROGRAM_LINK = "a link to another program (a DDE or OLE link)"
 _SHAREPOINT = "SharePoint document properties (the library sets them again on upload)"
 _CHART_EX_TYPE = b"application/vnd.ms-office.chartex+xml"
 _SHAPE_RE = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?(?:sp|grpSp|cxnSp)[\s>]")
@@ -72,20 +73,22 @@ _DEFAULT_COMMENT_SIZE = (108.0, 59.25)
 class Loss:
     """One class of content an edit would drop or simplify: refused unless
     allow_loss, or a warning that says the save drops it (``drops``) or
-    simplifies it."""
+    simplifies it. A ``final`` one is refused even with allow_loss: the save
+    cannot drop it and keep the rest of the workbook right."""
     what: str
     where: list[str] = field(default_factory=list)
     refuse: bool = True
     parts: list[str] = field(default_factory=list)
     drops: bool = False
+    final: bool = False
 
     def line(self) -> str:
         return self.what + (f" (on {', '.join(sorted(set(self.where)))})" if self.where else "")
 
 
 def _add(found: dict[str, Loss], what: str, *, where: str = "", refuse: bool = True, part: str = "",
-         drops: bool = False) -> None:
-    loss = found.setdefault(what, Loss(what, refuse=refuse, drops=drops))
+         drops: bool = False, final: bool = False) -> None:
+    loss = found.setdefault(what, Loss(what, refuse=refuse, drops=drops, final=final))
     if where and where not in loss.where:
         loss.where.append(where)
     if part and part not in loss.parts:
@@ -127,6 +130,10 @@ def scan_zip(zf: zipfile.ZipFile, ext: str) -> list[Loss]:
         for name in names:
             if posixpath.basename(name).startswith("chartEx"):
                 _add(found, "charts of the newer kinds (waterfall, treemap, funnel, map...)", part=name)
+    for part in program_links(zf):
+        # openpyxl writes the link back empty, and a formula that names it
+        # by number would then name nothing.
+        _add(found, _PROGRAM_LINK, part=part, final=True)
     for part in outside_pivots(zf)[0]:
         _add(found, "pivot tables that read another workbook (they would read this one)", part=part)
     for title, part in sheet_targets(zf).items():
@@ -218,6 +225,18 @@ def outside_pivots(zf: zipfile.ZipFile) -> tuple[list[str], list[str]]:
 
 def refused(losses: list[Loss]) -> list[Loss]:
     return [loss for loss in losses if loss.refuse]
+
+
+def final(losses: list[Loss]) -> list[Loss]:
+    return [loss for loss in losses if loss.final]
+
+
+def final_refusal(path_shown: str, losses: list[Loss]) -> str:
+    """The answer for a workbook no write_xlsx edit can save: what it holds
+    and where to make the change."""
+    held = " and ".join(loss.line() for loss in losses)
+    return (f"Nothing saved: {path_shown} is unchanged. It has {held}, which write_xlsx cannot keep, and "
+            "saving without it would leave its formulas pointing at nothing. Make this change in Excel.")
 
 
 def refusal(path_shown: str, existed: bool, losses: list[Loss]) -> str:

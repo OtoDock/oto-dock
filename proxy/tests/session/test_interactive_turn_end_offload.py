@@ -25,6 +25,7 @@ async def test_turn_end_stamps_are_one_ordered_off_loop_job(loop_db_guard, monke
     monkeypatch.setattr(notification_manager, "broadcast_chat_read", lambda *a, **k: None)
 
     sess = InteractiveSession(
+        target="m-stand-in",
         session_id="s1", chat_id="c1", agent_name="alpha", user_sub="user-admin",
         chat_row={"title_generated": True, "user_sub": "user-admin"},
     )

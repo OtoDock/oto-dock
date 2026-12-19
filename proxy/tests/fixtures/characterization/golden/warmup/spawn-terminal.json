@@ -70,7 +70,7 @@
   },
   {
    "chat_id": "<id3>",
-   "message": "The previous session could not be resumed — this chat continued with a fresh session. The conversation was restored from history; the previous session's working files may no longer be available.",
+   "message": "The previous session could not be resumed, so this chat started a fresh one. Its history was restored, but the previous session's working files may be gone.",
    "subtype": "session_reseeded",
    "type": "system"
   },
@@ -101,10 +101,10 @@
   "messages": [],
   "mode_changes": [],
   "model_changes": [],
-  "prepared_resume": [],
-  "reconnect_waits": [
+  "prepared_resume": [
    "<id5>"
   ],
+  "reconnect_waits": [],
   "started": [
    {
     "agent": "warm-spawn-term",
@@ -138,7 +138,7 @@
     "mode": "ask",
     "model": "test-model",
     "resume": false,
-    "resume_handle": null,
+    "resume_handle": "",
     "role": "admin",
     "session_id": "<id4>",
     "user_sub": "user-admin",
@@ -169,7 +169,9 @@
     }
    ]
   ],
-  "released": []
+  "released": [
+   "<id5>"
+  ]
  },
  "submitted": [
   [

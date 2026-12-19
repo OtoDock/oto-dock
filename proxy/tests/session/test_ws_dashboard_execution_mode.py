@@ -1,12 +1,12 @@
 """The per-chat interactive toggle's persist frame (``execution_mode_change``)
 names its chat — a frame without ``chat_id`` persists nothing.
 
-Found on T1 (engine-contract phase 4, 2026-09-20): the dashboard's new-chat
-view sent the frame with no ``chat_id`` (a brand-new chat has no row; its
-mode rides the first warmup) and the handler fell back to the connection's
-bound ``chat_id`` — the LAST chat opened on that socket — so flipping the
-toggle on a new chat rewrote the previous chat's ``chats.execution_mode``.
-The live switch (``execution_mode_switch``) shares the rule.
+The dashboard's new-chat view once sent the frame with no ``chat_id`` (a
+brand-new chat has no row; its mode rides the first warmup) and the handler
+fell back to the connection's bound ``chat_id`` — the LAST chat opened on
+that socket — so flipping the toggle on a new chat rewrote the previous
+chat's ``chats.execution_mode``. The live switch
+(``execution_mode_switch``) shares the rule.
 
 Run: cd proxy && python -m pytest tests/session/test_ws_dashboard_execution_mode.py -v
 """

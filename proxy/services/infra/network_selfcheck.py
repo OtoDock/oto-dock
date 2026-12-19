@@ -46,6 +46,8 @@ _PLANE_MEMBERS = {
     # The compute link, and the way in to an app server on the compute machine
     # (its relay on that address admits this plane's other member alone).
     "otodock-compute": frozenset({"otodock-proxy", "otodock-compute"}),
+    # The render browser's one road, to the proxy.
+    "otodock-render": frozenset({"otodock-proxy", "render-browser"}),
 }
 _PLATFORM_PROJECT = "otodock"
 _PLATFORM_SERVICE_LABELS = _CONTROL_SERVICES | {"otodock-proxy"}

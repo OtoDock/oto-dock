@@ -11,21 +11,21 @@ import asyncio
 import logging
 import os
 import re
+import stat
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import config
 from api.sessions.sessions import verify_session_match_async
-from auth import roles
+from auth import check_call, check_paths, roles
 from auth.path_policy import (
     SecurityContext,
     check_host_path_access,
-    enforce_agent_tree_rbac,
 )
-from core import layout
+from core import check_pool, layout
 from core.session.session_state import (
     get_session_security,
 )
@@ -42,9 +42,14 @@ router = APIRouter()
 # Sandbox path resolution — used by Docker MCPs (file-tools, etc.)
 # ---------------------------------------------------------------------------
 
+#: A hook request's path field: the longest path any of the three systems
+#: opens. A longer one is refused before any judging.
+PathText = Annotated[str, Field(max_length=check_call.PATH_FIELD_MAX_CHARS)]
+
+
 class ResolvePathRequest(BaseModel):
     session_id: str
-    path: str
+    path: PathText
     # True when the caller resolves a WRITE target (output/save path). Write
     # targets tolerate a missing file: on remote sessions the pull miss
     # resolves to the platform creation path instead of falling through to
@@ -87,57 +92,34 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
     raw = req.path
     agent_dir = config.AGENTS_DIR / ctx.agent
 
-    # Model-echoed DISPLAY paths: tool results print agents-relative forms
-    # ("<slug>/users/<u>/workspace/x.png") and models echo them back as
-    # inputs; classified as "relative" they anchor at /workspace/<display>,
-    # double the slug and 403. A slash-less path whose FIRST segment EQUALS
-    # this session's agent slug (never merely "a known slug" — that would
-    # admit cross-agent display paths) and which resolves to an existing
-    # file CONTAINED in this agent's tree (the containment check is what
-    # stops <slug>/../other-agent/… and <slug>/../../etc/passwd) is
-    # admitted as agents-relative — READS ONLY: a write target would
-    # silently create an agents/<slug>/<slug>/ tree. RBAC rides on the
-    # FINAL host path via check_host_path_access — NOT
-    # enforce_agent_tree_rbac, whose _translate_sandbox_path re-anchoring
-    # would validate a different path than the one returned.
-    if (
-        not req.writing
-        and raw
-        and "\x00" not in raw
-        and not raw.startswith("/")
-        and raw.split("/", 1)[0] == ctx.agent
-    ):
-        candidate = (config.AGENTS_DIR / raw).resolve()
-        try:
-            contained = candidate.is_relative_to(agent_dir.resolve())
-        except (OSError, ValueError):
-            contained = False
-        if contained and candidate.is_file():
-            return _answer(_judged_or_403(req.session_id, ctx, candidate, writing=False), ctx)
+    # The path's whole judging crosses as one question (``auth/check_paths``):
+    # the first look for a model-echoed display path of this agent (a read
+    # alone), else the resolution, then the role check. A display path the
+    # look finds is judged where it lands, by the role matrix on the final
+    # host path, never by the re-anchoring role check of a resolution.
+    judged = await check_pool.read(req.session_id, check_call.Call(
+        question=check_call.PATH, context=ctx,
+        items=(check_paths.item(raw, writing=req.writing, first_look=check_paths.AGENT_LOOK),),
+    ))
+    result = judged.results[0]
+    if result.get("direct") and not req.writing:
+        return _answer(await _judged_or_403(req.session_id, ctx, result["direct"], writing=False), ctx)
+    if not result["role_allowed"]:
+        raise HTTPException(status_code=403, detail=result.get("role_reason") or "access denied")
+    resolution = check_paths.resolution_of(result)
 
     from core.remote import remote_file_flow
-    is_remote = remote_file_flow.is_remote_session(req.session_id)
-
-    # Classify the input via path_policy_v2 so satellite-host
-    # paths take the lazy-pull branch on remote sessions.
     from services import path_policy_v2 as _v2
+    is_remote = remote_file_flow.is_remote_session(req.session_id)
     policy_ctx = _v2.context_from_security(ctx)
-    resolution = _v2.resolve_path_for_session(policy_ctx, raw, writing=req.writing)
-
-    # path_policy_v2 admits any in-tree path incl. /users/OTHER — re-impose
-    # cross-user + role RBAC for agent_tree resolutions (local + remote). A
-    # satellite-host path is already home/full-FS-gated.
-    _rbac = enforce_agent_tree_rbac(resolution, ctx, writing=req.writing)
-    if not _rbac.allowed:
-        raise HTTPException(status_code=403, detail=_rbac.reason or "access denied")
 
     # Diagnostic: pinpoint why a satellite-host path (e.g. a Desktop
     # file) does/doesn't take the lazy-pull branch. Shows is_remote + policy
     # verdict + path_ref kind + home_dir/full_fs so a repro is decisive.
     logger.info(
-        "resolve-path: path=%r is_remote=%s allowed=%s ref_kind=%s "
+        "resolve-path: path=%r (%d characters) is_remote=%s allowed=%s ref_kind=%s "
         "home_dir=%r full_fs=%s err=%r",
-        raw, is_remote, resolution.allowed,
+        raw[:200], len(raw), is_remote, resolution.allowed,
         getattr(resolution.path_ref, "kind", None),
         getattr(policy_ctx, "home_dir", ""),
         getattr(policy_ctx, "allow_full_fs", None),
@@ -178,7 +160,7 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
         # agents-relative form lets file-tools' existing
         # `MOUNT_AGENTS_DIR + agents_rel` logic work unchanged — no
         # MCP-side code change needed for satellite-host paths.
-        return _answer(_judged_or_403(req.session_id, ctx, cached, writing=req.writing), ctx)
+        return _answer(await _judged_or_403(req.session_id, ctx, cached, writing=req.writing), ctx)
 
     # ANY policy denial → 403 with the resolver's reason. This must precede both
     # the remote pull-through and the local _sandbox_to_host translate below: a
@@ -211,7 +193,12 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
         else:
             rel = raw.lstrip("/")
         held: list[str] = []
-        cached = await remote_file_flow.pull_through(req.session_id, rel, held=held)
+        clash: list[tuple[str, bool | str]] = []
+        cached = await remote_file_flow.pull_through(req.session_id, rel, held=held, clash=clash)
+        if clash and req.writing:
+            # The machine changed the file too: a write here would edit a copy
+            # that change has not met, and its push could not go there.
+            raise HTTPException(status_code=409, detail=remote_file_flow.clash_reason(raw, clash[0][1]))
         if held and req.writing:
             # A write here would edit the platform copy and the push after it
             # would overwrite the machine's, for a path the session's own
@@ -222,7 +209,7 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
                        "write that folder",
             )
         if cached is not None and cached.is_file():
-            return _answer(_judged_or_403(req.session_id, ctx, cached, writing=req.writing), ctx)
+            return _answer(await _judged_or_403(req.session_id, ctx, cached, writing=req.writing), ctx)
         if held:
             # The machine's copy is never read for a path the session may
             # not write back, and the platform has none: the lexical
@@ -243,7 +230,7 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
         ):
             from core.remote.file_sync import is_canonical_rel_path
             if is_canonical_rel_path(rel):
-                return _answer(_judged_or_403(req.session_id, ctx, agent_dir / rel, writing=True), ctx)
+                return _answer(await _judged_or_403(req.session_id, ctx, agent_dir / rel, writing=True), ctx)
 
     # Translate sandbox-internal paths to host paths (local sessions) and
     # judge the TRANSLATION where it lands: _sandbox_to_host is purely
@@ -255,9 +242,7 @@ async def resolve_path(req: ResolvePathRequest, authorization: str | None = Head
     host_path = _sandbox_to_host(raw, ctx, agent_dir)
     if not _names_agents_tree(host_path):
         return _answer(host_path, ctx)
-    answer, why = await asyncio.to_thread(
-        _judge, req.session_id, ctx, host_path, writing=req.writing,
-    )
+    answer, why = await _judge_in_thread(req.session_id, ctx, host_path, writing=req.writing)
     if answer is None:
         raise HTTPException(status_code=403, detail=why)
     return _answer(str(answer), ctx)
@@ -316,7 +301,10 @@ def _judge(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], 
     never resolves it again, so a link put in after this judgement is
     refused at the open instead of followed (``safe_fs.canonical_rel``'s
     rule). A session that writes no files (``_writes_no_files``) is refused
-    every write. Blocking (a realpath)."""
+    every write, and every session a write beneath a ``.git`` part
+    (``path_roles.git_part``): a Docker tool that writes for a session
+    passes here. Blocking (a realpath)."""
+    from services import path_roles
     if writing and _writes_no_files(session_id, ctx):
         return None, _WRITES_NO_FILES
     try:
@@ -324,6 +312,8 @@ def _judge(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], 
         rel = safe_fs.rel_under(real, config.AGENTS_DIR)
     except (OSError, ValueError):
         return None, _OUTSIDE
+    if writing and path_roles.git_part(rel):
+        return None, path_roles.GIT_PART_REFUSED
     if rel == ctx.agent or rel.startswith(ctx.agent + "/"):
         acc = check_host_path_access(Path(real), ctx, writing=writing)
         if not acc.allowed:
@@ -331,6 +321,47 @@ def _judge(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], 
     elif not in_own_host_cache(session_id, rel):
         return None, _OUTSIDE
     return config.AGENTS_DIR / rel, ""
+
+
+#: Why ``heard_file`` names no file: the session may not read the place, the
+#: place lies under an engine's own folder, or it holds no regular file.
+PLACE_UNREAD, PLACE_ENGINE, PLACE_NO_FILE = "unread", "engine", "no file"
+
+
+def heard_file(session_id: str, ctx: SecurityContext, path: str) -> tuple[Path | None, str]:
+    """The regular file a tool may hand the session's model as sound:
+    ``(file, "")``, else ``(None, why)``. ``path`` is the agents-relative
+    name resolve-path answered, with or without its leading slash. Judged as
+    resolve-path judges a read (``_judge``: the kernel's place, links
+    followed and ``..`` folded, the role matrix in the session's own agent,
+    the session's own host cache as it stands), so it reaches what the
+    session may read, which is wider than the workspace a person's
+    recording comes from. Never under an engine's own folder
+    (``path_roles.in_session_state_dir``: a scope root's ``.claude`` or
+    ``.codex`` and everything below, any letter case), where conversations
+    and sign-ins lie: the program's guard for a person's recording refuses
+    the same (``codex_session._sound_items``). A regular file only, read
+    without following a link. Blocking (a realpath, a stat).
+
+    It judges where the name leads now and hands back no path. So the
+    asking tool reads the very name it asks about, the one resolve-path
+    answered, beneath the agents folder, follows no link at any part of it,
+    reads nothing when that open fails (``safe_fs``'s rule), and opens
+    nothing after the answer. Video Tools reads it before it asks, so a file
+    put at that name between its read and its ask is judged while the
+    earlier one is heard."""
+    from services import path_roles
+    answer, _why = _judge(session_id, ctx, config.AGENTS_DIR / path.lstrip("/"), writing=False)
+    if answer is None:
+        return None, PLACE_UNREAD
+    rel = safe_fs.rel_under(answer, config.AGENTS_DIR)
+    if rel.startswith(ctx.agent + "/") and path_roles.in_session_state_dir(rel[len(ctx.agent) + 1:]):
+        return None, PLACE_ENGINE
+    try:
+        regular = stat.S_ISREG(os.lstat(answer).st_mode)
+    except OSError:
+        regular = False
+    return (answer, "") if regular else (None, PLACE_NO_FILE)
 
 
 def in_own_host_cache(session_id: str, rel: str) -> bool:
@@ -345,10 +376,18 @@ def in_own_host_cache(session_id: str, rel: str) -> bool:
     return rel == root or rel.startswith(root + "/")
 
 
-def _judged_or_403(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], *,
-                   writing: bool) -> str:
+async def _judge_in_thread(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], *,
+                           writing: bool) -> tuple[Path | None, str]:
+    """``_judge`` off the server's loop, as every coroutine asks it: its
+    cost follows the path's length, which a hook's request holds at
+    ``check_call.PATH_FIELD_MAX_CHARS``."""
+    return await asyncio.to_thread(_judge, session_id, ctx, host, writing=writing)
+
+
+async def _judged_or_403(session_id: str, ctx: SecurityContext, host: str | os.PathLike[str], *,
+                         writing: bool) -> str:
     """``_judge``'s answer as text, or the 403 that carries its reason."""
-    answer, why = _judge(session_id, ctx, host, writing=writing)
+    answer, why = await _judge_in_thread(session_id, ctx, host, writing=writing)
     if answer is None:
         raise HTTPException(status_code=403, detail=why)
     return str(answer)
@@ -397,13 +436,12 @@ def _sandbox_to_host(sandbox_path: str, ctx: SecurityContext, agent_dir: Path) -
     identity ("" for agent-scope mounts, including Shared-only human chats,
     whose ``ctx.username`` stays set for attribution). Keying on the raw
     username misdirected Shared-only sessions' paths into per-user dirs
-    that their mode doesn't even mount (found live 2026-07-10).
+    that their mode doesn't even mount.
 
     A run of slashes is collapsed first: the ``Path`` joins below slice the
     root off (``p[11:]``), and ``pathlib`` restarts a join at an absolute
     component — ``/workspace//etc/passwd`` mapped to ``/etc/passwd`` while
-    the policy verdict before it had judged the collapsed form (core-seams
-    phase 10, audit A1)."""
+    the policy verdict before it had judged the collapsed form."""
     p = _SLASH_RUN_RE.sub("/", sandbox_path)
 
     # External caller with a private tree (SecurityContext.external_home):
@@ -508,16 +546,18 @@ def _to_agents_relative(host_path: str) -> str:
 
 
 class ResolveToolArgItem(BaseModel):
-    value: str
+    value: PathText
     write: bool = False
-    json_path: str = ""
+    json_path: PathText = ""
     realpath_verify: bool = False
+    # The declaration's own folder for a relative value ("" = the session's).
+    relative_anchor: PathText = ""
 
 
 class ResolveToolArgPathsRequest(BaseModel):
     session_id: str
     tool: str = ""  # echoed back for diagnostics; never used for resolution
-    items: list[ResolveToolArgItem]
+    items: list[ResolveToolArgItem] = Field(max_length=check_call.BATCH_MAX_ITEMS)
 
 
 @router.post("/v1/hooks/resolve-tool-arg-paths")
@@ -534,7 +574,8 @@ async def resolve_tool_arg_paths(
 
     Always returns 200 with structured per-item ``allowed``/``error``
     fields — the interceptor synthesizes a JSON-RPC tool-error to the
-    LLM when any item is rejected.
+    LLM when any item is rejected. A request past the batch's count or a
+    value past a path's length is refused whole with a 422.
     """
     await verify_session_match_async(authorization, req.session_id)
 
@@ -542,30 +583,25 @@ async def resolve_tool_arg_paths(
     if not ctx:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    from services import path_policy_v2 as _v2
-    policy_ctx = _v2.context_from_security(ctx)
-    resolutions = _v2.resolve_path_batch(
-        policy_ctx,
-        [
-            _v2.ResolveItem(
-                raw_path=item.value,
-                write=item.write,
-                json_path=item.json_path,
-                realpath_verify=item.realpath_verify,
-            )
+    # Each item's resolution and, for an admitted one, its role check cross
+    # as one question: path_policy_v2 admits any in-tree path incl.
+    # /users/OTHER, and the role check re-imposes the cross-user and role
+    # rules per item (honouring its write flag).
+    judged = await check_pool.read(req.session_id, check_call.Call(
+        question=check_call.PATHS, context=ctx,
+        items=tuple(
+            check_paths.item(item.value, writing=item.write, json_path=item.json_path,
+                             realpath_verify=item.realpath_verify, relative_anchor=item.relative_anchor)
             for item in req.items
-        ],
-    )
+        ),
+    ))
 
     out: list[dict] = []
-    for item, r in zip(req.items, resolutions, strict=False):
+    for result in judged.results:
+        r = check_paths.resolution_of(result)
         allowed, error = r.allowed, r.error
-        # path_policy_v2 admits any in-tree path incl. /users/OTHER —
-        # re-impose cross-user + role RBAC per item (honouring its write flag).
-        if allowed:
-            _rbac = enforce_agent_tree_rbac(r, ctx, writing=item.write)
-            if not _rbac.allowed:
-                allowed, error = False, (_rbac.reason or "access denied")
+        if allowed and not result["role_allowed"]:
+            allowed, error = False, (result.get("role_reason") or "access denied")
         path_ref = (
             {"kind": r.path_ref.kind, "value": r.path_ref.value}
             if r.path_ref is not None else None
@@ -625,6 +661,22 @@ def _resolve_hook_path(session_id: str, raw_path: str) -> Path:
     return host  # return original — caller will raise 404
 
 
+def _local_place(session_id: str, ctx: SecurityContext, raw_path: str, writing: bool) -> Path | None:
+    """The answer of ``_classify_and_pull`` for a session on the platform's
+    own machine: the hook path's host form (``_resolve_hook_path``), judged
+    where it lands, a regular file. The local form-2 resolver skips the
+    security context, so the landing judge is what stops a session reading
+    another user's file through the display, preview, media and temp-image
+    hooks. A text no system opens (a name past its length, a NUL) names no
+    file. Blocking (stats and a realpath)."""
+    try:
+        host = _resolve_hook_path(session_id, raw_path)
+    except (OSError, ValueError):
+        return None
+    answer, _why = _judge(session_id, ctx, host, writing=writing)
+    return answer if answer is not None and answer.is_file() else None
+
+
 async def _classify_and_pull(
     session_id: str, raw_path: str, *, writing: bool = False,
 ) -> tuple["Path | None", "PathResolution | None"]:
@@ -665,55 +717,54 @@ async def _classify_and_pull(
     # (a Desktop/Downloads file the resolve-path hook already policy-gated
     # and pulled) is allowed; another session's cache stays denied.
     if not remote_file_flow.is_remote_session(session_id):
-        host = _resolve_hook_path(session_id, raw_path)
-        # The local form-2 resolver skips the security context →
-        # re-gate so a session can't read another user's file via the
-        # display / preview / media / temp-image hooks.
-        answer, _why = _judge(session_id, ctx, host, writing=writing)
-        if answer is None or not answer.is_file():
-            return None, None
-        return answer, None
+        return await asyncio.to_thread(_local_place, session_id, ctx, raw_path, writing), None
 
     # Docker MCPs (file-tools) post an ALREADY-RESOLVED agents-relative path —
     # the exact form the resolve-path hook handed back: "<agent>/users/.../f.docx"
     # for a synced workspace file, or ".remote-host-cache/<hash>/f.docx" for a
     # lazy-pulled satellite-host file (e.g. a Desktop doc). Both already exist
     # on the proxy under AGENTS_DIR and were RBAC-gated at resolve-path time.
-    # Use them directly — re-classifying as an LLM path would mis-anchor the
+    # The first look finds them there and the landing judge takes them as
+    # they are: re-classifying as an LLM path would mis-anchor the
     # (slash-less) relative path to /workspace and try to pull a proxy-only
     # cache path FROM the satellite → None → 400 on document-preview.
-    if raw_path and not raw_path.startswith("/"):
-        agents_root = config.AGENTS_DIR.resolve()
-        direct = (agents_root / raw_path).resolve()
-        if direct.is_file() and (direct == agents_root or agents_root in direct.parents):
-            answer, _why = _judge(session_id, ctx, direct, writing=writing)
-            return answer, None
-
-    from services import path_policy_v2 as _v2
-    policy_ctx = _v2.context_from_security(ctx)
-    resolution = _v2.resolve_path_for_session(policy_ctx, raw_path, writing=writing)
+    # Anything else is resolved, then given the role check: path_policy_v2
+    # admits any in-tree path incl. /users/OTHER, and the role check
+    # re-imposes the cross-user and role rules (satellite-host paths are
+    # already home/full-FS-gated).
+    judged = await check_pool.read(session_id, check_call.Call(
+        question=check_call.PATH, context=ctx,
+        items=(check_paths.item(raw_path, writing=writing, first_look=check_paths.AGENTS_LOOK),),
+    ))
+    result = judged.results[0]
+    if result.get("direct"):
+        answer, _why = await _judge_in_thread(session_id, ctx, result["direct"], writing=writing)
+        return answer, None
+    resolution = check_paths.resolution_of(result)
     if not resolution.allowed or resolution.path_ref is None:
         return None, resolution
-
-    # path_policy_v2 admits any in-tree path incl. /users/OTHER — re-impose
-    # cross-user + role RBAC (satellite-host paths are already home/full-FS-gated).
-    _rbac = enforce_agent_tree_rbac(resolution, ctx, writing=writing)
-    if not _rbac.allowed:
+    if not result["role_allowed"]:
         import dataclasses
         return None, dataclasses.replace(
-            resolution, allowed=False, error=_rbac.reason or "access denied",
+            resolution, allowed=False, error=result.get("role_reason") or "access denied",
         )
 
     ref = resolution.path_ref
     held: list[str] = []
+    clash: list[tuple[str, bool | str]] = []
     if ref.kind == "satellite_host":
         pulled = await remote_file_flow.pull_through_host_path(session_id, ref.value)
     else:  # agent_tree
-        pulled = await remote_file_flow.pull_through(session_id, ref.value, held=held)
+        pulled = await remote_file_flow.pull_through(session_id, ref.value, held=held, clash=clash)
+    if clash and writing:
+        import dataclasses
+        return None, dataclasses.replace(
+            resolution, allowed=False, error=remote_file_flow.clash_reason(raw_path, clash[0][1]),
+        )
     if pulled is not None and pulled.is_file():
         # Judged once more where the pull's answer lands, after the path
         # lock's wait: the role check above read the path before it.
-        answer, why = _judge(session_id, ctx, pulled, writing=writing)
+        answer, why = await _judge_in_thread(session_id, ctx, pulled, writing=writing)
         if answer is None:
             import dataclasses
             return None, dataclasses.replace(resolution, allowed=False, error=why)

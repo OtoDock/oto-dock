@@ -3,6 +3,18 @@ import { Outlet, Navigate, useParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { isAdmin as isPlatformAdmin } from '../lib/permissions'
 import { useAgents } from '../api/agents'
+import { emitAppToast } from '../lib/appToasts'
+
+const NO_ACCESS = { title: 'You cannot open that agent.', body: 'You have no access to it. An admin can add you.' }
+const GONE = { title: 'That agent no longer exists.', body: 'It was deleted.' }
+
+/** Back to the agents page, with a sentence that says why: a link to an
+ *  agent the person cannot open (a delegate card's worker chat, an old
+ *  bookmark) never lands on the page with no word. */
+function Bounce({ why }: { why: { title: string; body: string } }) {
+  useEffect(() => { emitAppToast({ ...why, severity: 'info' }) }, [why])
+  return <Navigate to="/agents" replace />
+}
 
 export default function AgentGuard() {
   const { name } = useParams<{ name: string }>()
@@ -45,7 +57,7 @@ export default function AgentGuard() {
   if (!isAdmin && !inSnapshot) {
     if (isError) return <Navigate to="/agents" replace />
     if (isLoading || !agents) return null
-    if (!inLive) return <Navigate to="/agents" replace />
+    if (!inLive) return <Bounce why={NO_ACCESS} />
   }
 
   // Existence gate: once the live list has loaded, a slug that isn't in it has
@@ -53,7 +65,7 @@ export default function AgentGuard() {
   // chat URL (its chats are gone server-side and warmup is refused anyway).
   // Wait for load so we don't bounce on first paint.
   if (!isLoading && agents && !agents.some(a => a.name === name)) {
-    return <Navigate to="/agents" replace />
+    return <Bounce why={GONE} />
   }
 
   return <Outlet />

@@ -1,0 +1,309 @@
+{
+ "__main__.py": [
+  [
+   "cleanup_orphans",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "config",
+   {
+    "kind": "SatelliteConfig",
+    "on": "instance"
+   }
+  ],
+  [
+   "local_tunnel_port",
+   {
+    "kind": "int",
+    "on": "instance"
+   }
+  ],
+  [
+   "memory_units",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "compute",
+   {
+    "kind": "bool",
+    "on": "instance"
+   }
+  ],
+  [
+   "mark_ended_for_memory",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "session_id"
+    ]
+   }
+  ],
+  [
+   "app_servers",
+   {
+    "kind": "AppServers",
+    "on": "instance"
+   }
+  ],
+  [
+   "tool_relay",
+   {
+    "kind": "ToolRelay",
+    "on": "instance"
+   }
+  ],
+  [
+   "sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "pty_sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ]
+ ],
+ "sessions/alive_report.py": [
+  [
+   "sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "replays_turns",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "execution_path"
+    ]
+   }
+  ],
+  [
+   "turn_state",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "headless_sessions_alive",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ]
+ ],
+ "terminal/local_socket.py": [
+  [
+   "pty_sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "attach_local_conn",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "session_id",
+     "conn",
+     "attach"
+    ]
+   }
+  ],
+  [
+   "detach_local_conn",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "session_id",
+     "conn"
+    ]
+   }
+  ]
+ ],
+ "transport/ws_client.py": [
+  [
+   "kill_steps",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "reason"
+    ]
+   }
+  ],
+  [
+   "tool_relay",
+   {
+    "kind": "ToolRelay",
+    "on": "instance"
+   }
+  ],
+  [
+   "cancel_pulls",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "drop_pushes",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "pty_sessions",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "replays_turns_of",
+   {
+    "kind": "frozenset",
+    "on": "instance"
+   }
+  ],
+  [
+   "detect_capabilities",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "compute_agent_fingerprints",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": []
+   }
+  ],
+  [
+   "config",
+   {
+    "kind": "SatelliteConfig",
+    "on": "instance"
+   }
+  ]
+ ],
+ "transport/ws_frames.py": [
+  [
+   "file_pull",
+   {
+    "kind": "coroutine function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ],
+  [
+   "_pulls",
+   {
+    "kind": "dict",
+    "on": "instance"
+   }
+  ],
+  [
+   "session_move_pull",
+   {
+    "kind": "coroutine function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ],
+  [
+   "session_move_push",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "msg"
+    ]
+   }
+  ],
+  [
+   "session_move",
+   {
+    "kind": "coroutine function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ],
+  [
+   "file_pull_cancel",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ],
+  [
+   "queue_push",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ],
+  [
+   "file_push_cancel",
+   {
+    "kind": "function",
+    "on": "class",
+    "params": [
+     "msg",
+     "ws"
+    ]
+   }
+  ]
+ ]
+}

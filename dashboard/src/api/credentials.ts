@@ -67,10 +67,14 @@ export interface AuthorizationServerMeta {
   active?: boolean
 }
 
+/** A setting the tool lets each person set for themselves. */
 export interface OverridableConfigField {
   key: string
   label: string
   input_type: string
+  /** The longer text behind the field's info button. */
+  description?: string
+  /** The value that counts when the person sets none: the admin's, else the tool's own. */
   default_value: string
 }
 
@@ -115,6 +119,8 @@ export interface AccountSummary {
   is_default: boolean
   created_at: string
   configured_keys: string[]
+  /** The person's own value for each setting they set on this account. */
+  own_values?: Record<string, string>
   connected_services: string[]
   /** Every agent whose set of accounts holds this one: an agent may use
    * several of the person's accounts of one tool. */

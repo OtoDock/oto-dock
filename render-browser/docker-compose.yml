@@ -1,0 +1,33 @@
+# The render browser on a bare-metal install (T1): the proxy builds this
+# image when the folder changes, creates the container stopped, and starts it
+# for each job; the server exits after its job. The compose stack (T2) has
+# its own service in the root docker-compose.yml. The proxy writes
+# PROXY_URL into the override beside this file, from the address the tools are
+# told (host.docker.internal, extra_hosts, on the proxy's own port), never from
+# its own environment; the firewall the entrypoint writes lets out that address
+# and port alone, and with no PROXY_URL the container does not start.
+services:
+  render-browser:
+    build: .
+    image: otodock-render:local
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, SETPCAP, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${OTODOCK_RENDER_MEM_LIMIT:-1g}
+    memswap_limit: ${OTODOCK_RENDER_MEM_LIMIT:-1g}
+    oom_score_adj: 500
+    ports:
+      - "127.0.0.1:8941:8941"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

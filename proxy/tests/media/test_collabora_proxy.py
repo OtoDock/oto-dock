@@ -466,13 +466,13 @@ async def test_a_store_that_cannot_be_read_keeps_an_open_socket(relay_people, mo
     """A store blip at the 60 s recheck must not drop every live editor: only
     a person known to no longer hold closes the socket (a new request is
     refused meanwhile)."""
-    from api.media import collabora_proxy, wopi
+    from api.media import collabora_proxy
     free, _held = relay_people
 
     def _down(sub, iat):
         raise psycopg.OperationalError("store down")
 
-    monkeypatch.setattr(wopi, "_person_holds_now", _down)
+    monkeypatch.setattr("api.media.wopi_access._person_holds_now", _down)
     cookie = {"session": _cookie(free)}
     assert await collabora_proxy._socket_still_authorized({}, cookie) is True
     assert await collabora_proxy._collabora_authorized({}, cookie) is None
@@ -549,7 +549,7 @@ def test_the_gate_refuses_a_new_request_when_the_store_cannot_be_read(
     def _down(*key):
         raise psycopg.OperationalError("store down")
 
-    monkeypatch.setattr(wopi, "_standing_now", _down)
+    monkeypatch.setattr("api.media.wopi_access._standing_now", _down)
     upstream = MagicMock(status_code=200, content=b"x", headers={})
     monkeypatch.setattr("httpx.AsyncClient.request", AsyncMock(return_value=upstream))
     with TestClient(app_with_router) as client:
@@ -604,7 +604,7 @@ async def test_an_open_socket_judges_its_document_past_the_tokens_end(monkeypatc
     judges the token's document without the expiry, so a removal still
     closes it."""
     from api.media import collabora_proxy, wopi
-    monkeypatch.setattr(wopi, "_WOPI_TOKEN_TTL", -60)
+    monkeypatch.setattr("api.media.wopi_access._WOPI_TOKEN_TTL", -60)
     expired, _ = wopi.create_wopi_token("a/workspace/x.docx", "pat", "N", "edit", "a")
     assert wopi.validate_wopi_token(expired) is None
     standing = {"answer": "edit"}
@@ -963,3 +963,24 @@ def test_the_editor_socket_takes_only_the_persons_own_token(app_with_router, sub
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()
     assert exc_info.value.code == 1008 and upstream2.sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_open_editor_closes_when_its_sign_in_ends(relay_people):
+    """An open editor socket meets "Sign out everywhere else" as a new
+    request does: its sign-in was issued before the floor and is not the
+    kept one."""
+    import time as _time
+
+    from api.media import collabora_proxy
+    from auth import session_revocation
+    free, _held = relay_people
+    now = int(_time.time())
+    other = _cookie(free, iat=now - 3, exp_in=-60, jti="the other browser")
+    kept = _cookie(free, iat=now - 3, exp_in=-60, jti="the browser that pressed")
+    session_revocation.set_floor(free, now, "the browser that pressed")
+    try:
+        assert await collabora_proxy._socket_still_authorized({}, {"session": other}) is False
+        assert await collabora_proxy._socket_still_authorized({}, {"session": kept}) is True
+    finally:
+        session_revocation.reset_for_tests()

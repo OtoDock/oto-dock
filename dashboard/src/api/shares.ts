@@ -3,8 +3,9 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { apiFetch } from './auth'
 import { ApiError, apiJson, raiseApiError } from '../lib/http/apiJson'
 import type { AgentRole } from '../lib/permissions'
+import { detailSentence } from '../lib/http/serverSentence'
 
-// Shares of apps and chats (SHARING.md): a share names a person, an agent or
+// Shares of apps and chats: a share names a person, an agent or
 // a department and carries a role cap; a person's app share waits in their
 // "Shared with you" section until they accept it into one of their agents;
 // external links are for people without an account. Every write here is
@@ -185,9 +186,9 @@ async function shareWrite<T>(path: string, method: string, body: unknown, fallba
     return await apiJson<T>(path, { method, json: body }, fallback)
   } catch (e) {
     if (e instanceof ApiError && e.status === 428 && e.detail && typeof e.detail === 'object') {
-      const d = e.detail as { method?: string; message?: string; provider?: string }
+      const d = e.detail as { method?: string; provider?: string }
       const m: ConfirmMethod = d.method === 'password' || d.method === 'passkey' || d.method === 'oidc' ? d.method : 'none'
-      throw new ConfirmRequired(m, d.message || 'Confirmation required', d.provider, e.detail)
+      throw new ConfirmRequired(m, detailSentence(e.detail) || 'Confirmation required', d.provider, e.detail)
     }
     throw e
   }
@@ -261,6 +262,8 @@ export interface ShareInbox {
   items: ShareInboxItem[]
   /** Decisions waiting on the viewer (apps only). */
   pending: number
+  /** The viewer's hidden received shares, each with Restore alone. */
+  hidden: ShareInboxItem[]
 }
 
 export const INBOX_KEY = ['shares', 'inbox'] as const
@@ -270,7 +273,7 @@ export const useShareInbox = (enabled = true) =>
     queryKey: INBOX_KEY,
     queryFn: async (): Promise<ShareInbox> => {
       const body = await apiJson<Partial<ShareInbox>>('/v1/shares/inbox', {}, 'Could not load what was shared with you')
-      return { items: body.items ?? [], pending: body.pending ?? 0 }
+      return { items: body.items ?? [], pending: body.pending ?? 0, hidden: body.hidden ?? [] }
     },
     enabled,
     staleTime: 15_000,
@@ -325,7 +328,7 @@ export const useUnhideShare = () => {
   })
 }
 
-/** A chat share's snapshot (SHARING.md "Chat shares"): the messages as they
+/** A chat share's snapshot: the messages as they
  * stood when it was shared, with the copies the page renders through
  * `/v1/shares/<id>/ui/<token>` and `/media/<token>`. */
 export interface SnapshotMessage {
@@ -384,6 +387,9 @@ export interface AdminShare extends Share {
   title: string
   agent: string
   standing: ShareStanding
+  /** Why a share the database calls live serves nothing now (a platform
+   *  switch, its app's owner gone...): it then reads paused. */
+  paused_reason?: string
 }
 
 export interface AdminShareList {

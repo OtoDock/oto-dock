@@ -78,7 +78,7 @@ def test_cannot_default_a_disabled_context(client):
     p = _create(client, enabled_for_calls=False)
     r = client.put(f"/v1/admin/audio/providers/{p['id']}/default?context=calls")
     assert r.status_code == 400
-    assert "enabled" in r.json()["detail"].lower()
+    assert "turned on" in r.json()["detail"].lower()
 
 
 def test_disabling_a_context_demotes_its_default(client):

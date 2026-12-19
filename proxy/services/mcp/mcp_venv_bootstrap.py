@@ -149,12 +149,12 @@ def _venv_is_stale(
     given — not success-marked for the current requirements; without a
     marker, when it is older than ``deps_file``. The marker hash (written
     only after a dep sync exits 0) catches an INTERRUPTED install: mtime
-    alone called a created-but-never-synced venv fresh forever (live-hit
-    2026-07-11). A marker outranks the mtime: a sync rewrites the venv's
-    contents, never the folder's own mtime, so once a checkout touched the
-    requirements file the venv read older than it forever and every start
-    rebuilt it. Marker-less but populated venvs (pre-marker installs) are
-    backfilled without a rebuild; marker-less EMPTY venvs rebuild."""
+    alone called a created-but-never-synced venv fresh forever. A marker
+    outranks the mtime: a sync rewrites the venv's contents, never the
+    folder's own mtime, so once a checkout touched the requirements file
+    the venv read older than it forever and every start rebuilt it.
+    Marker-less but populated venvs (pre-marker installs) are backfilled
+    without a rebuild; marker-less EMPTY venvs rebuild."""
     if not target_dir.is_dir():
         return True
     if mcp_dir is not None:
@@ -311,12 +311,13 @@ def scan_bundled_venvs() -> VenvPlan:
                 continue
             try:
                 manifest = json.loads(manifest_file.read_text())
-            except (OSError, json.JSONDecodeError) as e:
-                logger.warning("ensure_bundled_venvs: bad manifest at %s: %s", mcp_dir, e)
+                name = manifest.get("name") or mcp_dir.name
+                label = str(manifest.get("label") or name)
+                runtime = manifest.get("server", {}).get("runtime", "")
+            except Exception as e:  # noqa: BLE001  # one manifest that cannot be read leaves its package alone; the registry's scan names it
+                logger.warning("ensure_bundled_venvs: bad manifest at %s: %s: %s", mcp_dir, type(e).__name__, e)
                 continue
-            name = manifest.get("name") or mcp_dir.name
-            plan.labels[name] = str(manifest.get("label") or name)
-            runtime = manifest.get("server", {}).get("runtime", "")
+            plan.labels[name] = label
             if runtime == _mt.RUNTIME_DOCKER:
                 plan.results[name] = "skipped-docker"
             elif runtime == _mt.RUNTIME_PYTHON:
@@ -409,6 +410,7 @@ def prune_unused_pythons() -> list[str]:
 
 #: The admins' notice of the bundled MCPs a start left out (``tell_admins``).
 NOTICE_TITLE = "Tools need their environment built"
+UNREADABLE_TITLE = "A tool could not be read"
 
 
 def build_notice(plan: VenvPlan) -> str:
@@ -424,21 +426,29 @@ def build_notice(plan: VenvPlan) -> str:
 
 async def tell_admins() -> str | None:
     """Once per start, with the boot's other notices
-    (``startup._boot_continue``): every admin is told which bundled MCPs the
+    (``startup_jobs._boot_continue``): every admin is told which bundled MCPs the
     scan left out and what builds them, in the log's own words
-    (``tool_envs.notice``). The server used to build them at its boot, so
-    without this the duty moved onto an admin nobody told. None when every
-    MCP is built."""
+    (``tool_envs.notice``), and which tools the start could not read
+    (``tool_envs.unreadable_notice``): one notice per kind. The server used
+    to build them at its boot, so without this the duty moved onto an admin
+    nobody told. The answer names each kind it told; None when no tool is
+    left out."""
     from services.mcp import tool_envs
     from services.notifications import notification_manager
-    text = tool_envs.notice()
-    if not text:
-        return None
-    await notification_manager.fire_notification(
-        title=NOTICE_TITLE, body=text, severity="warning", scope="admin",
-        source="platform", source_id="tools/environment",
-    )
-    return f"{len(tool_envs.stale_names())} tools named to the admins"
+    told: list[str] = []
+    for title, text, names, key, kind in (
+            (NOTICE_TITLE, tool_envs.notice(), tool_envs.stale_names(), "environment",
+             "whose environment is not built"),
+            (UNREADABLE_TITLE, tool_envs.unreadable_notice(), tool_envs.unreadable_names(), "unreadable",
+             "the start could not read")):
+        if not text:
+            continue
+        await notification_manager.fire_notification(
+            title=title, body=text, severity="warning", scope="admin",
+            source="platform", source_id=f"tools/{key}",
+        )
+        told.append(f"{len(names)} tools {kind}")
+    return f"{' and '.join(told)} named to the admins" if told else None
 
 
 async def build_bundled_venvs(plan: VenvPlan, causes: dict[str, str] | None = None) -> dict[str, str]:

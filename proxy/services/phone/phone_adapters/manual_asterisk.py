@@ -33,7 +33,7 @@ class ManualAsteriskAdapter(PhoneServerAdapter):
     async def health_check(self) -> HealthStatus:
         return HealthStatus(
             healthy=True,
-            detail="Manual adapter — connection is not actively monitored.",
+            detail="This phone server is set up by hand, so its connection is not watched.",
         )
 
     async def get_bootstrap_snippet(self) -> str:
@@ -44,7 +44,7 @@ class ManualAsteriskAdapter(PhoneServerAdapter):
         # explicit confirmation that they installed the bridge context.
         return BootstrapResult(
             status="verified",
-            detail="Marked verified (manual adapter — bootstrap not introspected).",
+            detail="Marked as verified. This phone server is set up by hand, so its setup was not checked.",
         )
 
     async def provision_route(self, route: dict) -> RouteHandle:
@@ -66,8 +66,8 @@ class ManualAsteriskAdapter(PhoneServerAdapter):
             instructions = (
                 "On the Asterisk server, map this DID to the call:\n"
                 f'    asterisk -rx "database put {astdb_key} {uuid}"\n'
-                f"Then route {did} into [oto-audiosocket-bridge] with EXTEN={did} "
-                f"(e.g. a Custom Destination / Goto oto-audiosocket-bridge,{did},1)."
+                f"Then route {did} into [oto-audiosocket-bridge] with EXTEN={did}, "
+                f"for example with a Custom Destination or Goto oto-audiosocket-bridge,{did},1."
             )
         else:
             instructions = (
@@ -85,9 +85,9 @@ class ManualAsteriskAdapter(PhoneServerAdapter):
         return RouteHandle(
             adapter_data={"mode": "manual"},
             instructions=(
-                "Outbound calls are placed via AMI Originate using this server's "
-                "AMI credentials and the route's dialplan context — no inbound "
-                "provisioning is needed. Ensure the outbound context/trunk exists "
-                "on the PBX."
+                "Outbound calls go out with AMI Originate, using this server's "
+                "AMI credentials and the route's dialplan context. This route "
+                "needs no inbound setup. Make sure the outbound context or trunk "
+                "exists on the PBX."
             ),
         )

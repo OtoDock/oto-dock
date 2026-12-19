@@ -6,9 +6,9 @@
 // Native availability is PROBED, not assumed: inside the APK the plugins are
 // asked whether the device can actually recognize/speak (a phone without a
 // RecognitionService or TTS voices used to report native anyway, and the mic
-// died silently — operator report 2026-07-12). The probes are memoized in the
-// backends and run inside queryFn, so the key stays static and the first
-// capability resolve simply waits the extra round-trip once.
+// died silently). The probes are memoized in the backends and run inside
+// queryFn, so the key stays static and the first capability resolve simply
+// waits the extra round-trip once.
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type ChatAudioCapability } from '../audio/types'

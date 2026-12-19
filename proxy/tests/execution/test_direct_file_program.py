@@ -760,9 +760,12 @@ def test_the_temp_file_has_the_platforms_own_shape():
     assert fp._temp_name("a.md") != fp._temp_name("a.md")
     long = fp._temp_name("n" * 300)
     assert re.fullmatch(r"\.n{200}\.[0-9a-f]{12}\.partial", long) and len(os.fsencode(long)) <= 255
-    # A name cut inside a character keeps exactly its first 200 bytes.
+    # A name cut between letters keeps exactly its first 200 bytes, and one
+    # cut inside a letter keeps that letter whole.
     greek = "α" * 150 + "b"
-    assert os.fsencode(fp._temp_name(greek))[1:201] == os.fsencode(greek)[:200]
+    assert os.fsencode(fp._temp_name(greek))[1:202] == os.fsencode(greek)[:200] + b"."
+    cjk = "影" * 70 + ".mp4"
+    assert os.fsencode(fp._temp_name(cjk))[1:203] == ("影" * 67).encode() + b"."
 
 
 # -- edit ---------------------------------------------------------------------

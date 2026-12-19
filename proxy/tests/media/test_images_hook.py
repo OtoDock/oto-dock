@@ -312,7 +312,7 @@ def test_temp_url_serves_raster_with_fixed_mime_and_inert_headers(tmp_agent_imag
     assert serve.headers["x-content-type-options"] == "nosniff"
     assert "sandbox" in serve.headers["content-security-policy"]
     assert "default-src 'none'" in serve.headers["content-security-policy"]
-    assert serve.headers["cache-control"] == "no-store"
+    assert serve.headers["cache-control"] == "private, no-store"
     assert "content-disposition" not in serve.headers
     # Upper-case suffixes from cameras mint too.
     path = _write_image(tmp_agent_image, "IMG_1.JPG", b"\xff\xd8\xff\xe0x")

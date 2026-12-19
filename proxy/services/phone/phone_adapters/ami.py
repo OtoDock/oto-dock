@@ -87,11 +87,11 @@ class AMIClient:
             )
         except asyncio.TimeoutError as e:
             raise PhoneAdapterError(
-                f"AMI connect timed out ({self.host}:{self.port})", status_code=504,
+                f"The AMI connection to {self.host}:{self.port} timed out.", status_code=504,
             ) from e
         except OSError as e:
             raise PhoneAdapterError(
-                f"AMI connect failed ({self.host}:{self.port}): {e}", status_code=502,
+                f"The AMI connection to {self.host}:{self.port} failed: {e}", status_code=502,
             ) from e
         try:
             # The connection above set the reader.
@@ -101,7 +101,7 @@ class AMIClient:
         except asyncio.TimeoutError as e:
             await self.close()  # tear down the half-open socket
             raise PhoneAdapterError(
-                f"AMI banner read timed out ({self.host}:{self.port})", status_code=504,
+                f"The AMI greeting from {self.host}:{self.port} timed out.", status_code=504,
             ) from e
         logger.debug("AMI connected: %s", banner.decode(errors="replace").strip())
 

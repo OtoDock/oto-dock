@@ -51,6 +51,10 @@ _phone_configured = False
 # One read at a time: a read that hangs on a frozen database keeps its lane
 # thread, and the next rounds wait for it rather than take another.
 _inflight: asyncio.Future | None = None
+# The disk's reading and the admins' notice about it, one of each at a time,
+# each beside the round: neither may delay or hide the database's read.
+_disk_inflight: asyncio.Future | None = None
+_notice_inflight: asyncio.Task | None = None
 
 
 def _ping() -> None:
@@ -64,10 +68,41 @@ def _has_phone_server() -> bool:
     return bool(phone_server_store.get_all_servers())
 
 
+async def _sample_disk() -> None:
+    """The disk of the agents' files, read before the database (a full disk
+    is a common reason the database stops answering), under the database's
+    bound: a reading stuck on the disk keeps its thread and the next rounds
+    skip it. The admins' notice reads and writes the database, so it runs
+    beside the round, one at a time. A failure of either is logged and stops
+    no other read."""
+    global _disk_inflight, _notice_inflight
+    from core.background import spawn
+    from storage.files import disk_floor
+    if _disk_inflight is not None and not _disk_inflight.done():
+        return
+    _disk_inflight = asyncio.ensure_future(asyncio.to_thread(disk_floor.sample, config.AGENTS_DIR))
+    try:
+        reading = await asyncio.wait_for(asyncio.shield(_disk_inflight), DB_BOUND_S)
+    except Exception:  # noqa: BLE001  # the disk's read failed or is slow: the next round reads again
+        logger.debug("health: the disk's reading failed or is slow", exc_info=True)
+        return
+    if _notice_inflight is None or _notice_inflight.done():
+        _notice_inflight = spawn(_tell(reading), name="disk-notice", owner="health")
+
+
+async def _tell(reading) -> None:
+    from services.infra import disk_watch
+    try:
+        await disk_watch.after_reading(reading)
+    except Exception:  # noqa: BLE001  # the notice failed: the next round tells again
+        logger.debug("health: the disk's notice failed", exc_info=True)
+
+
 async def sample_once() -> None:
     """One round of the reads the answer cannot make itself."""
     global _db_ok, _db_answered_at, _phone_configured, _inflight
     from storage.pg import run_db_fast
+    await _sample_disk()
     if _inflight is not None and not _inflight.done():
         _db_ok = False
         return
@@ -101,9 +136,9 @@ def _database() -> str:
 
 
 def _tools() -> str:
-    """Whether every bundled tool's environment is built: the boot's scan
-    found none stale (``tool_envs``)."""
-    return FAILED if tool_envs.stale_names() else OK
+    """Whether every tool is in use: the boot's scans found none stale and
+    none it could not read (``tool_envs``)."""
+    return FAILED if tool_envs.left_out() else OK
 
 
 def _scheduler() -> str:
@@ -169,11 +204,12 @@ def detail() -> dict:
     of = parts()
     answered = None if _db_answered_at is None else round(time.monotonic() - _db_answered_at, 1)
     return {**of, "state": state(of), "ready": ready(of),
-            "tools_failed": sorted(tool_envs.stale_names()),
+            "tools_failed": sorted(tool_envs.left_out()),
             "scheduler_mode": config.SCHEDULER_MODE,
             "database_answered_s_ago": answered}
 
 
 def reset_for_tests() -> None:
-    global _db_ok, _db_answered_at, _phone_configured, _inflight
+    global _db_ok, _db_answered_at, _phone_configured, _inflight, _disk_inflight, _notice_inflight
     _db_ok, _db_answered_at, _phone_configured, _inflight = True, None, False, None
+    _disk_inflight = _notice_inflight = None

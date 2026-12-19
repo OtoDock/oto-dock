@@ -22,7 +22,7 @@
 # the bare base file use a `.env` next to it instead (auto-loaded by compose).
 set -euo pipefail
 
-_here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+_here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 _root="$(cd "$_here/.." && pwd)"
 
 # --- Prerequisites: Docker Engine + the Compose v2 plugin -------------------
@@ -131,7 +131,7 @@ if [ -z "${OTODOCK_APPARMOR_PROFILE:-}" ] \
         # No tty → sudo can't prompt; try passwordless, else fall through to
         # the manual instructions instead of hanging.
         if [ ! -t 0 ] && [ "${#_sudo[@]}" -gt 0 ]; then _sudo=(sudo -n); fi
-        if "${_sudo[@]}" bash "$_here/setup-apparmor-userns.sh"; then
+        if ${_sudo[@]+"${_sudo[@]}"} bash "$_here/setup-apparmor-userns.sh"; then
             export OTODOCK_APPARMOR_PROFILE=otodock_userns
         else
             echo >&2
@@ -145,4 +145,4 @@ if [ -z "${OTODOCK_APPARMOR_PROFILE:-}" ] \
 fi
 
 export OTODOCK_ENV_FILE="$_root/config.env"
-exec docker compose --env-file "$_root/config.env" "${_files[@]}" "$@"
+exec docker compose --env-file "$_root/config.env" ${_files[@]+"${_files[@]}"} "$@"

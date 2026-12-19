@@ -1,9 +1,9 @@
 """Regression tests for the 2026-09-02 relaunch assurance pass.
 
 Covers the verified findings that did not already have targeted coverage:
-require_admin principal gate, the rate-limiter escalation fix, the
-session-vs-password-change invalidation, the sandbox symlink-refusing bind
-guard, and the local-login tarpit recording.
+require_admin principal gate, the rate-limiter escalation fix, a cookie's
+timeline (the token epoch, not a password change), the sandbox
+symlink-refusing bind guard, and the local-login tarpit recording.
 """
 
 import os
@@ -16,7 +16,7 @@ import config
 from auth.providers import (
     UserContext,
     require_admin,
-    session_iat_after_password_change,
+    session_cookie_current,
 )
 
 # --- require_admin rejects non-cookie principals (session-token / API key) ---
@@ -38,28 +38,27 @@ def test_require_admin_allows_real_admin_cookie():
     assert require_admin(u) is u
 
 
-# --- session cookie invalidated by a later password change --------------------
+# --- a session cookie follows the token epoch, never a password change -------
 
 def _iso_ts(iso: str) -> int:
     from datetime import datetime
     return int(datetime.fromisoformat(iso).timestamp())
 
 
-def test_session_iat_after_password_change():
-    now = int(time.time())
-    changed = "2026-09-02T12:00:00+00:00"
-    changed_ts = _iso_ts(changed)
-    # Cookie minted BEFORE the change (beyond the 5s grace) → invalid.
-    assert session_iat_after_password_change(
-        {"password_changed_at": changed}, {"iat": changed_ts - 3600}) is False
-    # Cookie minted AFTER the change → valid.
-    assert session_iat_after_password_change(
-        {"password_changed_at": changed}, {"iat": changed_ts + 3600}) is True
-    # No password_changed_at (OIDC / legacy) → fail open (valid).
-    assert session_iat_after_password_change({}, {"iat": now}) is True
+def test_a_cookie_follows_the_token_epoch_and_not_a_password_change():
+    at = "2026-09-02T12:00:00+00:00"
+    at_ts = _iso_ts(at)
+    created = "2020-01-01T00:00:00+00:00"
+    # A password changed after the cookie was minted ends nothing.
+    assert session_cookie_current(
+        {"created_at": created, "password_changed_at": at}, {"iat": at_ts - 3600}) is True
+    # A token epoch after it does.
+    assert session_cookie_current(
+        {"created_at": created, "token_epoch_at": at}, {"iat": at_ts - 3600}) is False
+    assert session_cookie_current(
+        {"created_at": created, "token_epoch_at": at}, {"iat": at_ts}) is True
     # Missing iat on a cookie that should have one → treated as stale.
-    assert session_iat_after_password_change(
-        {"password_changed_at": changed}, {}) is False
+    assert session_cookie_current({"created_at": created}, {}) is False
 
 
 # --- rate limiter: escalation survives a window lapse -------------------------

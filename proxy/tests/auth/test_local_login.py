@@ -356,8 +356,8 @@ def test_the_failure_undo_is_the_users_stores_own_statement():
     """One less, the last failure kept while another remains, never below
     zero; it sits beside ``record_failed_login`` in the store."""
     sub = _user()
-    db.record_failed_login(sub)
-    db.record_failed_login(sub)
+    db.record_failed_login(sub, forget_s=rate_limiter.TARPIT_FORGET_S)
+    db.record_failed_login(sub, forget_s=rate_limiter.TARPIT_FORGET_S)
     db.undo_failed_login(sub)
     row = db.get_user(sub)
     assert row["failed_login_attempts"] == 1 and row["last_failed_login"] is not None
@@ -537,3 +537,212 @@ def test_a_failed_stamp_never_fails_the_sign_in(monkeypatch):
     monkeypatch.setattr(identity.task_store, "record_login", _boom)
     r = asyncio.run(identity._login_response(db.get_user(sub), "local"))
     assert r.status_code == 200
+
+
+# ── an email with no password account answers as one with an account ─────
+
+
+def _answers(email: str, ip: str, n: int) -> list[tuple[int, str]]:
+    c = _client(ip)
+    out = []
+    for _ in range(n):
+        r = _post_login(c, email=email, pw="not the password 1")
+        detail = r.json().get("detail", "")
+        # The wait's own number is the clock's, not the account's.
+        out.append((r.status_code, detail.split(" Please wait")[0]))
+    return out
+
+
+def test_an_unknown_email_gets_the_answers_a_known_one_gets(monkeypatch):
+    # The slow-down's clock stands still, so a slow run spaces no attempt
+    # past a wait.
+    start = time.time()
+    monkeypatch.setattr(rate_limiter, "_now", lambda: start)
+    _user("known@t.com")
+    db.upsert_user("oidc:someone", "sso@t.com", "S", "member")
+    kinds = {"a password account": "known@t.com", "no account": "nobody@t.com",
+             "a single sign-on account": "sso@t.com"}
+    seen = {kind: _answers(email, f"198.51.100.{20 + i}", 7) for i, (kind, email) in enumerate(kinds.items())}
+    assert seen["a password account"] == [(401, "Invalid email or password")] * 5 + \
+        [(429, "Too many failed attempts.")] * 2
+    assert seen["no account"] == seen["a password account"]
+    assert seen["a single sign-on account"] == seen["a password account"]
+    # After an hour of quiet every count is forgotten, by one rule.
+    later = time.time() + rate_limiter.TARPIT_FORGET_S + 1
+    monkeypatch.setattr(rate_limiter, "_now", lambda: later)
+    local_provider._tarpitted_until.clear()
+    for i, email in enumerate(kinds.values()):
+        assert _answers(email, f"198.51.100.{40 + i}", 2) == [(401, "Invalid email or password")] * 2, email
+
+
+def test_an_accounts_old_failures_are_forgotten_after_an_hour():
+    sub = _user()
+    with __import__("storage.pg", fromlist=["get_conn"]).get_conn() as conn:
+        old = (datetime.now(timezone.utc) - timedelta(seconds=rate_limiter.TARPIT_FORGET_S + 60)).isoformat()
+        conn.execute("UPDATE users SET failed_login_attempts=9, last_failed_login=%s WHERE sub=%s", (old, sub))
+        conn.commit()
+    db.record_failed_login(sub, forget_s=rate_limiter.TARPIT_FORGET_S)
+    assert db.get_user(sub)["failed_login_attempts"] == 1
+
+
+# ── two accounts with one email: the password decides ────────────────────
+
+
+def _pair(first_pw: str, second_pw: str) -> tuple[str, str]:
+    """Two password accounts with one email in two cases, as an older
+    release could leave them, beside a single sign-on account with it."""
+    first = _user("pair@t.com", first_pw)
+    second = _user("pair-second@t.com", second_pw)
+    with __import__("storage.pg", fromlist=["get_conn"]).get_conn() as conn:
+        conn.execute("UPDATE users SET email='PAIR@t.com' WHERE sub=%s", (second,))
+        conn.commit()
+    db.upsert_user("oidc:pair", "pair@t.com", "S", "member")
+    return first, second
+
+
+def _failures(*subs: str) -> list[int]:
+    return [db.get_user(s)["failed_login_attempts"] for s in subs]
+
+
+def test_each_of_two_accounts_with_one_email_signs_in_with_its_own_password(email_pairs, monkeypatch):
+    first, second = _pair("first-Password-77!", "second-Password-77!")
+    c = _client("198.51.100.60")
+    for pw, sub in (("first-Password-77!", first), ("second-Password-77!", second)):
+        r = _post_login(c, email="pair@t.com", pw=pw)
+        assert r.status_code == 200, r.text
+        assert c.get("/auth/me").json()["user"]["sub"] == sub
+        c.cookies.clear()
+    # A password that fits neither counts a failure on each.
+    assert _post_login(c, email="Pair@T.com", pw="neither-Password-77!").status_code == 401
+    assert _failures(first, second) == [1, 1]
+    assert _post_login(c, email="pair@t.com", pw="first-Password-77!").status_code == 200
+    assert _failures(first, second) == [0, 1]
+    # A lookup that wants one account finds none, and an admin's create of
+    # the email is refused.
+    from api.auth import admin_users
+    from auth.providers import UserContext
+    assert db.get_user_by_email("pair@t.com") is None
+    admin = UserContext(sub="user-admin", email="admin@test.com", name="Admin", role="admin")
+    monkeypatch.setattr(admin_users, "check_seat_limit", lambda: (True, 1, 99))
+    with pytest.raises(identity.HTTPException) as refused:
+        asyncio.run(admin_users.admin_create_user(
+            admin_users.CreateUserRequest(email="Pair@t.com", display_name="P", role="member",
+                                          password="third-Password-77!"), user=admin))
+    assert refused.value.status_code == 409
+    assert len(db.users_with_email("pair@t.com")) == 3
+    # The forgotten password sends a link only to an email one password
+    # account has: of two, the password decides at the sign-in.
+    from services.notifications import smtp
+    monkeypatch.setattr(smtp, "is_smtp_configured", lambda: True)
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://dash.example.test")
+    monkeypatch.setattr(identity, "spawn", lambda coro, **_: coro.close())
+    links = []
+    mint = identity.tokens.mint
+    monkeypatch.setattr(identity.tokens, "mint", lambda kind, claims, **kw: (
+        links.append(claims["sub"]), mint(kind, claims, **kw))[1])
+    lone = _user("lone@t.com")
+    for email in ("pair@t.com", "lone@t.com"):
+        asyncio.run(identity.forgot_password(identity.ForgotPasswordRequest(email=email),
+                                             _request("198.51.100.61")))
+    assert links == [lone]
+
+
+def test_one_password_that_fits_both_accounts_is_refused(email_pairs):
+    first, second = _pair("same-Password-77!", "same-Password-77!")
+    c = _client("198.51.100.62")
+    r = _post_login(c, email="pair@t.com", pw="same-Password-77!")
+    assert (r.status_code, r.json()["detail"]) == (409, local_provider.SHARED_EMAIL)
+    assert c.get("/auth/me").status_code == 401
+    assert _failures(first, second) == [0, 0]
+
+
+def _users_indexes() -> dict[str, str]:
+    with __import__("storage.pg", fromlist=["get_conn"]).get_conn() as conn:
+        rows = conn.execute("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'users'").fetchall()
+    return {r["indexname"]: r["indexdef"] for r in rows}
+
+
+def test_the_index_is_unique_where_no_pair_exists_and_the_start_survives_a_pair(email_pairs):
+    from storage.identity import schema as identity_schema
+    from storage.pg import get_conn
+
+    def start() -> None:
+        with get_conn() as conn:
+            identity_schema.init_identity(conn)
+            identity_schema.migrate_identity(conn)
+            conn.commit()
+
+    # A database as 2.0 left it: the plain index on the raw column, and two
+    # accounts whose emails differ by case.
+    with get_conn() as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_users_email_lower")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+        conn.commit()
+    first, second = _pair("first-Password-77!", "second-Password-77!")
+    start()
+    seen = _users_indexes()
+    assert "idx_users_email" not in seen and "uq_users_email" not in seen
+    assert "UNIQUE" not in seen["idx_users_email_lower"] and "lower(email)" in seen["idx_users_email_lower"]
+    assert sorted(u["sub"] for u in db.users_with_email("pair@t.com", password_accounts=True)) == \
+        sorted([first, second])
+    c = _client("198.51.100.64")
+    for pw in ("first-Password-77!", "second-Password-77!"):
+        assert _post_login(c, email="pair@t.com", pw=pw).status_code == 200
+        c.cookies.clear()
+    # Once no pair is left the next start makes it unique, and a write that
+    # meets it says the email is in use.
+    # Two accounts with no email are part of no pair.
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='second@t.com' WHERE sub=%s", (second,))
+        conn.execute("UPDATE users SET email='sso@t.com' WHERE sub='oidc:pair'")
+        conn.commit()
+    db.upsert_user("oidc:no-email-1", "", "No Email One", "member")
+    db.upsert_user("oidc:no-email-2", "", "No Email Two", "member")
+    start()
+    seen = _users_indexes()
+    assert "idx_users_email_lower" not in seen
+    assert "UNIQUE" in seen["uq_users_email"] and "lower(email)" in seen["uq_users_email"]
+    db.upsert_user("oidc:no-email-3", "", "No Email Three", "member")
+    assert db.get_user("oidc:no-email-3")["email"] == ""
+    with pytest.raises(db.EmailInUse):
+        db.upsert_user("oidc:late", "PAIR@t.com", "Late", "member")
+    with pytest.raises(db.EmailInUse):
+        db.update_user_email(second, "Pair@t.com")
+    assert db.get_user("oidc:late") is None and db.get_user(second)["email"] == "second@t.com"
+
+
+def test_the_admins_are_told_once_of_a_pair(email_pairs, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from api.auth import admin_users
+    from services.notifications import notification_manager
+    from storage.pg import get_conn
+    told = AsyncMock(return_value=[])
+    monkeypatch.setattr(notification_manager, "fire_notification", told)
+
+    def tell():
+        return asyncio.run(admin_users.tell_admins_of_email_pairs())
+
+    assert tell() is None
+    _pair("first-Password-77!", "second-Password-77!")
+    assert tell() and tell() is None
+    assert told.await_count == 1
+    assert told.await_args.kwargs["body"].startswith(
+        "These emails are used by more than one account: pair@t.com. Check them in Admin, Users.")
+    # A new pair is told again, with both.
+    duo = _user("duo@t.com")
+    db.upsert_user("oidc:duo", "duo-sso@t.com", "D", "member")
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='Duo@t.com' WHERE sub='oidc:duo'")
+        conn.commit()
+    assert tell() and told.await_count == 2
+    assert "one account: duo@t.com, pair@t.com." in told.await_args.kwargs["body"]
+    # None left: nothing to tell, and a pair made later is told again.
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email = sub || '@apart.test' WHERE sub <> %s", (duo,))
+        conn.commit()
+    assert tell() is None and db.get_platform_setting(admin_users.EMAIL_PAIRS_TOLD) == ""
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET email='DUO@t.com' WHERE sub='oidc:duo'")
+        conn.commit()
+    assert tell() and told.await_count == 3

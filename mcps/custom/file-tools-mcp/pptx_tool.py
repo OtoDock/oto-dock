@@ -79,8 +79,8 @@ TOOLS = [
 
 HANDLERS = {"write_pptx": ("powerpoint", "handle_write_pptx")}
 
-# .ppt reaches the modern reader until the legacy intake converts it first.
-READERS = {ext: read for ext in (".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".ppt")}
+# A .ppt is the legacy intake's: it converts the file and reads the copy here.
+READERS = {ext: read for ext in (".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm")}
 
 READ_PROPERTIES: dict[str, dict] = {
     "slides": {

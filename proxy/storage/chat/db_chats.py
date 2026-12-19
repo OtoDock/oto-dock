@@ -1,4 +1,7 @@
-"""Chat, message, media-token, and plan queries.
+"""Chat and message queries. The chat lists, wakes, inputs, retention, media
+tokens and plans have modules of their own (``db_chat_lists``,
+``db_chat_wakes``, ``db_chat_inputs``, ``db_chat_retention``,
+``db_media_tokens``, ``db_chat_plans``), re-exported here.
 
 Part of the ``storage.database`` facade; import names from
 ``storage.database`` rather than this module directly. All functions are
@@ -17,8 +20,61 @@ import psycopg
 
 from core.permission_modes import ASK_MODE
 from core.session import session_kind
-from storage.chat import chat_pins
-from storage.chat.search_anchor import stamp_match_anchors
+from storage.chat.db_chat_inputs import (
+    chats_with_queued_input as chats_with_queued_input,
+    delete_chat_input as delete_chat_input,
+    delete_chat_inputs_where as delete_chat_inputs_where,
+    enqueue_chat_input as enqueue_chat_input,
+    list_chat_input_queue as list_chat_input_queue,
+    list_chats_with_waiting_input as list_chats_with_waiting_input,
+    queued_chats_of as queued_chats_of,
+)
+from storage.chat.db_chat_lists import (
+    SEARCH_QUERY_MAX as SEARCH_QUERY_MAX,
+    list_chats as list_chats,
+    list_task_chats as list_task_chats,
+    list_unread_finished_chats as list_unread_finished_chats,
+    search_chats as search_chats,
+    search_task_chats as search_task_chats,
+)
+from storage.chat.db_chat_plans import (
+    add_chat_plan as add_chat_plan,
+    chat_plan_held_elsewhere as chat_plan_held_elsewhere,
+    get_chat_plans as get_chat_plans,
+    update_chat_plan_status as update_chat_plan_status,
+)
+from storage.chat.db_chat_retention import (
+    flag_chats_for_retention as flag_chats_for_retention,
+    get_all_session_refs as get_all_session_refs,
+    get_phone_chats as get_phone_chats,
+    get_protected_session_refs as get_protected_session_refs,
+    get_remote_retention_candidate_chats as get_remote_retention_candidate_chats,
+    get_retention_candidate_chats as get_retention_candidate_chats,
+    get_session_refs_by_target as get_session_refs_by_target,
+)
+from storage.chat.db_chat_wakes import (
+    PAST_DAY as PAST_DAY,
+    WAKE_NOTE as WAKE_NOTE,
+    append_pending_delegate_wake as append_pending_delegate_wake,
+    claim_pending_delegate_wake as claim_pending_delegate_wake,
+    claim_pending_notes as claim_pending_notes,
+    claim_pending_wake_records as claim_pending_wake_records,
+    drop_pending_wakes_of as drop_pending_wakes_of,
+    keep_past_day as keep_past_day,
+    list_chats_with_due_wakes as list_chats_with_due_wakes,
+    list_chats_with_pending_wakes as list_chats_with_pending_wakes,
+    past_its_day as past_its_day,
+    pending_wake_agents_of as pending_wake_agents_of,
+    put_back as put_back,
+    wake_records as wake_records,
+)
+from storage.chat.db_media_tokens import (
+    create_media_token as create_media_token,
+    get_cache_owned_media_for_chat as get_cache_owned_media_for_chat,
+    get_media_token as get_media_token,
+    sweep_expired_media_tokens as sweep_expired_media_tokens,
+    update_media_token_path as update_media_token_path,
+)
 from storage.pg import get_conn
 
 logger = logging.getLogger("db_chats")
@@ -35,10 +91,10 @@ _SEARCHED_ROLES = ("user", "assistant")
 # The most text one chat's search row indexes, its newest. Postgres refuses
 # a tsvector past 1 MB (counted in unique lexemes, not characters), and a
 # refused rebuild would leave the row stale for good, its new words never
-# found: two million characters of prose stay far below it (the internal
-# install's largest chat, 1.2 M characters, makes a 140 kB vector), and text
-# dense in unique tokens (pasted paths, hashes) that still passes it is
-# indexed again on a halved window, down to the floor.
+# found: two million characters of prose stay far below it (a chat of 1.2 M
+# characters makes a 140 kB vector), and text dense in unique tokens (pasted
+# paths, hashes) that still passes it is indexed again on a halved window,
+# down to the floor.
 _SEARCH_CONTENT_MAX = 2_000_000
 _SEARCH_CONTENT_FLOOR = 20_000
 
@@ -96,126 +152,6 @@ def _rebuild_chat_search_row(conn, chat_id: str) -> None:
             window //= 2
 
 
-# The longest query text the searches parse: a longer paste is cut, not
-# refused.
-SEARCH_QUERY_MAX = 200
-
-
-def _tsquery_lexeme(lexeme: str, weight: str = "") -> str:
-    """One lexeme as a quoted tsquery operand with prefix matching: inside the
-    quotes a quote is doubled and a backslash escaped, so any lexeme the
-    parser yields (a path, an address, an email) stays one operand.
-    ``weight`` holds it to the vector's lexemes of that weight."""
-    return "'" + lexeme.replace("\\", "\\\\").replace("'", "''") + "':*" + weight
-
-
-def _query_words(conn, query: str) -> list[tuple[str, list[str]]]:
-    """The query as the index reads text: each word parsed by the same parser
-    and dictionary as ``chat_search.search_vector`` (english), with the
-    lexemes it yields (``_format_tsquery`` makes the tsquery: every lexeme a
-    prefix, every word required). ``config.env``, ``1.8.0`` or ``chats.py``
-    stay the one token the index holds; a word the parser splits
-    (``dashboard_warmup``) also matches as the start of one token
-    (``dashboard_warmup.py``); a stop word drops out; a query with no lexeme
-    at all yields no words, and the searches answer no rows."""
-    text = (query or "").strip()
-    if len(text) > SEARCH_QUERY_MAX:
-        # Cut at a word boundary: a word cut short would stem to something
-        # that is no prefix of the indexed word.
-        cut = text[:SEARCH_QUERY_MAX]
-        text = cut if text[SEARCH_QUERY_MAX].isspace() else cut.rsplit(None, 1)[0] if " " in cut.strip() else cut
-    words = text.split()
-    if not words:
-        return []
-    rows = conn.execute(
-        """SELECT w.i, l.lexeme
-             FROM unnest(%s::text[]) WITH ORDINALITY AS w(word, i),
-                  LATERAL ts_debug('english', w.word) d,
-                  LATERAL unnest(d.lexemes) AS l(lexeme)""",
-        (words,),
-    ).fetchall()
-    by_word: dict[int, list[str]] = {}
-    for r in rows:
-        if r["lexeme"]:
-            by_word.setdefault(r["i"], []).append(r["lexeme"])
-    return [(words[i - 1], lexemes) for i, lexemes in sorted(by_word.items())]
-
-
-def _format_tsquery(words: list[tuple[str, list[str]]], weight: str = "") -> str:
-    """The parsed words as a tsquery, every word required; ``weight`` holds
-    every operand to that weight (``B``: the chat's text, not its title)."""
-    operands: list[str] = []
-    for word, lexemes in words:
-        parts = " & ".join(_tsquery_lexeme(lx, weight) for lx in dict.fromkeys(lexemes))
-        whole = word.lower().strip(".,;:!?()[]{}<>\"'`")
-        if len(lexemes) > 1 and whole and whole not in lexemes:
-            parts = f"({_tsquery_lexeme(whole, weight)} | ({parts}))"
-        operands.append(parts)
-    return " & ".join(operands)
-
-
-# The task kind's ``source_type`` spellings — what chat mode excludes and
-# task mode selects (core-seams phase 4: the scheduler writes ``task`` on
-# the rows it mints). The ``LIKE 'task-%%'`` halves beside them keep the
-# rows minted BEFORE the write (``source_type='chat'`` with a ``task-`` id)
-# in the right list; a backfill that stamps those rows retires the halves.
-_TASK_SOURCE_TYPES = session_kind.source_types(session_kind.TASK)
-_NOT_TASK_ROW = "NOT (c.source_type = ANY(%s)) AND c.id NOT LIKE 'task-%%'"
-_TASK_ROW = "(c.source_type = ANY(%s) OR c.id LIKE 'task-%%')"
-# The sidebar lists' order, total: the id breaks a tie of rows written with
-# one timestamp, so a cursor neither skips nor repeats a row. The cursor's
-# plain bound repeats the row comparison's first column so the scan of
-# idx_chats_agent_updated can start at it instead of filtering every newer
-# row.
-_LIST_ORDER = "c.updated_at DESC, c.id DESC"
-_AFTER_CURSOR = "c.updated_at <= %s AND (c.updated_at, c.id) < (%s, %s)"
-
-
-def _search_failed(kind: str, query: str, exc: Exception) -> list[dict]:
-    # The type alone: a tsquery error's message would carry the query text.
-    logger.warning("chat search (%s) failed for a %d-character query: %s", kind,
-                   len(query or ""), type(exc).__name__)
-    return []
-
-
-def search_chats(user_sub: str, agent: str, query: str, limit: int = 50, *,
-                 hide_agent_runs: bool = False, pinned_by: str | None = None) -> list[dict]:
-    """Chats whose title or text holds every word of ``query`` (each as a
-    prefix), newest first: the sidebar groups the answer by day, and a
-    recent chat that names a word once must not lose its place to an old
-    one that names it often.
-
-    Chat mode only — task-run chats are excluded (a user-scoped task chat
-    carries the creator's sub, so the owner filter alone would leak it here);
-    task mode searches through ``search_task_chats``. ``hide_agent_runs``
-    leaves out the chats that carry an agent-scope run (below the editor
-    tier). ``pinned_by`` keeps only that person's pinned chats."""
-    hidden = f"AND {_NO_AGENT_RUN}" if hide_agent_runs else ""
-    pinned = f"AND {chat_pins.PINNED_BY}" if pinned_by is not None else ""
-    with get_conn() as conn:
-        try:
-            words = _query_words(conn, query)
-            tsquery = _format_tsquery(words)
-            if not tsquery:
-                return []
-            rows = conn.execute(
-                f"""SELECT c.* FROM chat_search s
-                   JOIN chats c ON c.id = s.chat_id
-                   WHERE s.user_sub = %s AND s.agent = %s
-                   AND {_NOT_TASK_ROW} {hidden} {pinned}
-                   AND s.search_vector @@ %s::tsquery
-                   ORDER BY {_LIST_ORDER}
-                   LIMIT %s""",
-                (user_sub, agent, _TASK_SOURCE_TYPES,
-                 *(() if pinned_by is None else (pinned_by,)), tsquery, limit),
-            ).fetchall()
-        except psycopg.Error as e:
-            return _search_failed("chats", query, e)
-        results = [dict(r) for r in rows]
-        stamp_match_anchors(conn, results, tsquery, _format_tsquery(words, "B"))
-        return results
-
-
 # Latest-run join for task-run chats: multi-round continues share one chat, so
 # the sidebar row reflects the newest run's status/task. LEFT JOIN dynamic_tasks
 # for the human task name — NULL when the task row is gone (one-time tasks
@@ -257,102 +193,6 @@ def rebuild_chat_search(chat_id: str) -> None:
         _warn_rebuild_failed(chat_id, e)
 
 
-_TASK_RUN_JOIN = """
-      JOIN LATERAL (
-           SELECT id, task_id, status, task_type, scope, created_by
-             FROM task_runs
-            WHERE chat_id = c.id
-            ORDER BY COALESCE(started_at, '') DESC LIMIT 1
-      ) tr ON TRUE
- LEFT JOIN dynamic_tasks dt ON dt.id = tr.task_id
-"""
-
-_TASK_RUN_COLS = """
-       FALSE AS unread,
-       tr.id AS run_id, tr.status AS run_status, tr.task_type AS run_task_type,
-       tr.task_id AS task_id, tr.scope AS run_scope,
-       tr.created_by AS run_created_by,
-       dt.name AS task_name, dt.created_by AS task_created_by,
-       dt.scope AS task_scope
-"""
-
-# The run-visibility rule of /v1/tasks/runs' user-view: agent-scoped runs for
-# anyone with agent access (the API layer gates that), user-scoped runs only
-# for their creator. NULL scope (legacy rows) counts as agent-scoped.
-_TASK_SCOPE_COND = ("(tr.scope IS DISTINCT FROM 'user' "
-                    "OR tr.created_by = %s)")
-# Below the editor tier only the caller's own user-scope runs: what the agent
-# does on its own behalf stays with the editors.
-_OWN_TASK_COND = "(tr.scope = 'user' AND tr.created_by = %s)"
-# A chat that carries an agent-scope run (a delegated worker in a shared
-# pool): left out of a below-editor listing of that pool.
-_NO_AGENT_RUN = ("NOT EXISTS (SELECT 1 FROM task_runs wr WHERE wr.chat_id = c.id "
-                 "AND wr.scope IS DISTINCT FROM 'user')")
-
-
-def list_task_chats(agent: str, scope_user_sub: str | None = None,
-                    limit: int = 50, *, own_only: bool = False,
-                    before: tuple[str, str] | None = None) -> list[dict]:
-    """Task-run chats for an agent (the sidebar's task mode), newest first,
-    each joined with its latest run. ``scope_user_sub=None`` skips the
-    user-scope filter (service callers only); ``own_only`` keeps only that
-    user's own user-scope runs (below the editor tier). ``before`` is the
-    last shown row's ``(updated_at, id)``: the rows after it (``_LIST_ORDER``).
-    Tasks carry no unread state — every row reports ``unread=false``."""
-    conditions = ["c.agent=%s", _TASK_ROW]
-    params: list[Any] = [agent, _TASK_SOURCE_TYPES]
-    if scope_user_sub is not None:
-        conditions.append(_OWN_TASK_COND if own_only else _TASK_SCOPE_COND)
-        params.append(scope_user_sub)
-    if before is not None:
-        conditions.append(_AFTER_CURSOR)
-        params.extend((before[0], before[0], before[1]))
-    params.append(limit)
-    with get_conn() as conn:
-        rows = conn.execute(
-            f"""SELECT c.*, {_TASK_RUN_COLS}
-                  FROM chats c {_TASK_RUN_JOIN}
-                 WHERE {' AND '.join(conditions)}
-              ORDER BY {_LIST_ORDER} LIMIT %s""",
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def search_task_chats(agent: str, query: str, scope_user_sub: str | None = None,
-                      limit: int = 50, *, own_only: bool = False) -> list[dict]:
-    """Task-mode FTS: task-run chats of one agent, gated by the same run rules
-    as ``list_task_chats``, newest first like the chat mode. The search row's
-    ``user_sub`` is the chat's synthetic owner (``task::``/creator), so
-    scoping joins the run instead."""
-    with get_conn() as conn:
-        try:
-            words = _query_words(conn, query)
-            tsquery = _format_tsquery(words)
-            if not tsquery:
-                return []
-            conditions = ["s.agent = %s", _TASK_ROW, "s.search_vector @@ %s::tsquery"]
-            params: list[Any] = [agent, _TASK_SOURCE_TYPES, tsquery]
-            if scope_user_sub is not None:
-                conditions.append(_OWN_TASK_COND if own_only else _TASK_SCOPE_COND)
-                params.append(scope_user_sub)
-            params.append(limit)
-            rows = conn.execute(
-                f"""SELECT c.*, {_TASK_RUN_COLS}
-                      FROM chat_search s
-                      JOIN chats c ON c.id = s.chat_id {_TASK_RUN_JOIN}
-                     WHERE {' AND '.join(conditions)}
-                  ORDER BY {_LIST_ORDER}
-                     LIMIT %s""",
-                params,
-            ).fetchall()
-        except psycopg.Error as e:
-            return _search_failed("tasks", query, e)
-        results = [dict(r) for r in rows]
-        stamp_match_anchors(conn, results, tsquery, _format_tsquery(words, "B"))
-        return results
-
-
 # --- Chat CRUD ---
 
 
@@ -388,78 +228,6 @@ def get_chats_by_ids(chat_ids: list[str]) -> dict[str, dict]:
             "SELECT * FROM chats WHERE id = ANY(%s)", (ids,),
         ).fetchall()
         return {r["id"]: dict(r) for r in rows}
-
-
-def list_chats(user_sub: str, agent: str | None = None, limit: int = 50, *,
-               hide_agent_runs: bool = False,
-               before: tuple[str, str] | None = None,
-               pinned_by: str | None = None) -> list[dict]:
-    """List a chat-history owner's chats, newest first. Each row carries a
-    computed ``unread`` bool: the last assistant response landed after the
-    owner identity's read marker (``chat_reads`` is keyed by the same owner
-    identity as this listing, so shared-only chats clear for everyone once
-    any user opens them). ``hide_agent_runs`` leaves out the chats that carry
-    an agent-scope run (a shared pool's workers, below the editor tier).
-    ``before`` is the last shown row's ``(updated_at, id)``: the rows after
-    it in ``_LIST_ORDER``. ``pinned_by`` keeps only that person's pinned
-    chats (the history's pinned view): every other condition stays, so the
-    view is never more than the history."""
-    # Task-run chats never list in chat mode — their single home is the
-    # sidebar's task mode (list_task_chats), delegate workers included.
-    conditions = ["c.user_sub=%s", _NOT_TASK_ROW]
-    if hide_agent_runs:
-        conditions.append(_NO_AGENT_RUN)
-    params: list[Any] = [user_sub, user_sub, _TASK_SOURCE_TYPES]
-    if agent:
-        conditions.append("c.agent=%s")
-        params.append(agent)
-    if before is not None:
-        conditions.append(_AFTER_CURSOR)
-        params.extend((before[0], before[0], before[1]))
-    if pinned_by is not None:
-        conditions.append(chat_pins.PINNED_BY)
-        params.append(pinned_by)
-    where = f"WHERE {' AND '.join(conditions)}"
-    params.append(limit)
-    with get_conn() as conn:
-        rows = conn.execute(
-            f"""SELECT c.*,
-                       (c.last_response_at IS NOT NULL
-                        AND (r.last_read_at IS NULL
-                             OR c.last_response_at > r.last_read_at)) AS unread
-                  FROM chats c
-             LEFT JOIN chat_reads r ON r.chat_id = c.id AND r.user_sub = %s
-                {where} ORDER BY {_LIST_ORDER} LIMIT %s""",
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def list_unread_finished_chats(since: str, limit: int = 30) -> list[dict]:
-    """Chats whose last assistant response landed after ``since`` and has not
-    been opened yet — the finished-unread backfill for the cross-agent
-    "Active now" widget (a finished result must stay visible until someone
-    actually opens it; without this a page reload dropped it from the panel).
-
-    Unread is judged against the chat's own history-owner identity (real
-    user_sub, or ``agent::<slug>`` for shared-only chats) — the same rule as
-    ``list_chats``, so a shared chat clears for everyone once any user opens
-    it. Task-run chats are excluded — tasks carry no unread state anywhere
-    (notifications cover completion); the widget keeps its in-session task
-    rows via the client store instead. Caller applies per-row access."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            f"""SELECT c.*, TRUE AS unread
-                 FROM chats c
-            LEFT JOIN chat_reads r ON r.chat_id = c.id AND r.user_sub = c.user_sub
-                WHERE c.last_response_at IS NOT NULL
-                  AND c.last_response_at > %s
-                  AND {_NOT_TASK_ROW}
-                  AND (r.last_read_at IS NULL OR c.last_response_at > r.last_read_at)
-             ORDER BY c.last_response_at DESC LIMIT %s""",
-            (since, _TASK_SOURCE_TYPES, limit),
-        ).fetchall()
-        return [dict(r) for r in rows]
 
 
 def mark_chat_read(chat_id: str, owner_identity: str) -> None:
@@ -505,6 +273,15 @@ def list_chats_by_project(project_id: str, limit: int = 100) -> list[dict]:
             (project_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def mark_turn_aborted(chat_id: str, graceful: bool = False) -> bool:
+    """A person stopped the chat's turn: the one writer that sets the two
+    flags. ``last_turn_aborted`` tells the next turn its last one was cut and
+    a run that its lane was interrupted; ``graceful`` says the engine kept the
+    partial turn itself, so the next turn is not told again. A write that
+    clears them (a turn's or a round's start) is ``update_chat``'s."""
+    return update_chat(chat_id, last_turn_aborted=True, last_abort_graceful=graceful)
 
 
 def update_chat(chat_id: str, **fields: Any) -> bool:
@@ -587,197 +364,6 @@ def claim_pending_history_seed(chat_id: str) -> str:
         ).fetchone()
         conn.commit()
         return row["pending_history_seed"] if row else ""
-
-
-# A record that waits for the chat's next typed message (a concluded
-# meeting's note): it never runs as a turn of its own, so the redelivery
-# sweeps and a terminal's start leave it stored and only a typed turn takes
-# it. A record without a kind is a wake the sweeps deliver.
-WAKE_NOTE = "note"
-
-
-def _is_note(record: dict) -> bool:
-    return record.get("kind") == WAKE_NOTE
-
-
-def wake_records(raw: str) -> list[dict]:
-    """The wake records of a ``pending_delegate_wake`` value, oldest first:
-    ``{"prompt", "person", "role", "by"}`` each, plus ``"kind"`` on a note
-    (``WAKE_NOTE``). A plain string (the form 1.7.0 stored) is a wake with no
-    person; anything else is dropped."""
-    try:
-        items = json.loads(raw or "[]")
-    except ValueError:
-        return []
-    if not isinstance(items, list):
-        return []
-    out: list[dict] = []
-    for item in items:
-        if isinstance(item, str):
-            item = {"prompt": item}
-        if not isinstance(item, dict):
-            continue
-        prompt = item.get("prompt")
-        if isinstance(prompt, str) and prompt:
-            record = {"prompt": prompt, "person": str(item.get("person") or ""),
-                      "role": str(item.get("role") or ""), "by": str(item.get("by") or "")}
-            if item.get("kind") == WAKE_NOTE:
-                record["kind"] = WAKE_NOTE
-            out.append(record)
-    return out
-
-
-def append_pending_delegate_wake(chat_id: str, wake_prompt: str, *,
-                                 person: str = "", role: str = "", by: str = "",
-                                 note: bool = False) -> bool:
-    """Append an undeliverable wake to the chat's durable replay store
-    (``chats.pending_delegate_wake``: a JSON array of ``{"prompt", "person",
-    "role", "by"}``: the person and role the delivery ran as, "" for no
-    person, and for a wake that runs as nobody at its creator's role, that
-    creator, so a replay reads their role again). ``note``: the record waits
-    for the next typed message instead (``WAKE_NOTE``).
-    Written when every delivery-ladder rung failed; claimed and injected at
-    the chat's next warmup/turn, or redelivered by the sweep as its person.
-    Row-locked read-modify-write so two concurrent failed deliveries can't
-    drop each other's wake.
-    """
-    if not wake_prompt:
-        return False
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT pending_delegate_wake FROM chats WHERE id = %s FOR UPDATE",
-            (chat_id,),
-        ).fetchone()
-        if row is None:
-            conn.commit()
-            return False
-        wakes = wake_records(row["pending_delegate_wake"])
-        record = {"prompt": wake_prompt, "person": person or "", "role": role or "", "by": by or ""}
-        if note:
-            record["kind"] = WAKE_NOTE
-        wakes.append(record)
-        conn.execute(
-            "UPDATE chats SET pending_delegate_wake = %s WHERE id = %s",
-            (json.dumps(wakes), chat_id),
-        )
-        conn.commit()
-        return True
-
-
-def claim_pending_wake_records(chat_id: str, *, notes: bool = False,
-                               wakes: bool = True) -> list[dict]:
-    """Atomically claim-and-clear the chat's pending wakes (``wakes``) and
-    notes (``notes``), each with the person and role it was stored for
-    (oldest first; ``[]`` when none); the records of the kind not asked for
-    stay stored, in order. One locked read-modify-write: exactly one of two
-    racing claimers gets each record.
-    """
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT pending_delegate_wake FROM chats WHERE id = %s FOR UPDATE",
-            (chat_id,),
-        ).fetchone()
-        if row is None or not row["pending_delegate_wake"]:
-            conn.commit()
-            return []
-        records = wake_records(row["pending_delegate_wake"])
-        taken = [r for r in records if (notes if _is_note(r) else wakes)]
-        kept = [r for r in records if not (notes if _is_note(r) else wakes)]
-        conn.execute("UPDATE chats SET pending_delegate_wake = %s WHERE id = %s",
-                     (json.dumps(kept) if kept else "", chat_id))
-        conn.commit()
-    return taken
-
-
-def claim_pending_delegate_wake(chat_id: str, *, notes: bool = False) -> list[str]:
-    """The prompts of :func:`claim_pending_wake_records`, for a claimer whose
-    own turn carries them (it runs as its own person): the wakes, and with
-    ``notes`` (a typed turn, or a drop) the notes too."""
-    return [w["prompt"] for w in claim_pending_wake_records(chat_id, notes=notes)]
-
-
-def claim_pending_notes(chat_id: str) -> list[str]:
-    """The notes waiting for this chat's next typed message, claimed; its
-    wakes stay stored for their own delivery."""
-    return [w["prompt"] for w in claim_pending_wake_records(chat_id, notes=True, wakes=False)]
-
-
-def _wake_of(wake: dict, person: str) -> bool:
-    return person in (wake["person"], wake["by"])
-
-
-def pending_wake_agents_of(person: str) -> list[str]:
-    """The agents whose chats hold a stored wake ``person`` runs as or
-    scheduled."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT agent, pending_delegate_wake FROM chats WHERE pending_delegate_wake <> ''"
-        ).fetchall()
-    return sorted({r["agent"] for r in rows
-                   if any(_wake_of(w, person) for w in wake_records(r["pending_delegate_wake"]))})
-
-
-def drop_pending_wakes_of(person: str, agents: list[str] | None) -> int:
-    """Remove the stored wakes ``person`` runs as or scheduled from the chats
-    of ``agents`` (every agent for None), the other wakes kept in order.
-    Returns how many went."""
-    q = "SELECT id, pending_delegate_wake FROM chats WHERE pending_delegate_wake <> ''"
-    params: tuple = ()
-    if agents is not None:
-        q += " AND agent = ANY(%s)"
-        params = (list(agents),)
-    dropped = 0
-    with get_conn() as conn:
-        for r in conn.execute(q + " FOR UPDATE", params).fetchall():
-            wakes = wake_records(r["pending_delegate_wake"])
-            kept = [w for w in wakes if not _wake_of(w, person)]
-            if len(kept) == len(wakes):
-                continue
-            dropped += len(wakes) - len(kept)
-            conn.execute("UPDATE chats SET pending_delegate_wake = %s WHERE id = %s",
-                         (json.dumps(kept) if kept else "", r["id"]))
-        conn.commit()
-    return dropped
-
-
-def list_chats_with_pending_wakes(execution_target: str | None = None,
-                                  session_ids: list[str] | tuple[str, ...] = ()) -> list[dict]:
-    """Chats holding undelivered delegate wakes (see
-    ``append_pending_delegate_wake``). ``execution_target`` scopes the list to
-    one machine's chats (satellite-reconnect redelivery): pinned to it, or
-    running one of ``session_ids`` (the sessions the platform holds there; a
-    chat with an empty target). None = all — the startup sweep. Claiming
-    stays per-chat and atomic, so this list is a candidate set, not a lock."""
-    q = ("SELECT id, agent, user_sub, session_id, execution_target, pending_delegate_wake "
-         "FROM chats WHERE pending_delegate_wake <> ''")
-    params: tuple = ()
-    if execution_target:
-        q += " AND (execution_target = %s OR session_id = ANY(%s))"
-        params = (execution_target, list(session_ids))
-    with get_conn() as conn:
-        rows = conn.execute(q, params).fetchall()
-    # A chat holding notes alone has nothing for a sweep to deliver.
-    out: list[dict] = []
-    for r in rows:
-        row = dict(r)
-        if any(not _is_note(w) for w in wake_records(row.pop("pending_delegate_wake"))):
-            out.append(row)
-    return out
-
-
-def list_chats_with_waiting_input(execution_target: str,
-                                  session_ids: list[str] | tuple[str, ...] = ()) -> list[str]:
-    """Chats holding messages in ``chat_input_queue`` that run on one machine:
-    pinned to it by ``execution_target``, or running one of ``session_ids``
-    (the sessions the platform holds there; a chat with an empty target).
-    A candidate set for the reconnect pass, not a claim."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT c.id FROM chat_input_queue q JOIN chats c ON c.id = q.chat_id "
-            "WHERE c.execution_target = %s OR c.session_id = ANY(%s)",
-            (execution_target, list(session_ids)),
-        ).fetchall()
-        return sorted(r["id"] for r in rows)
 
 
 def claim_title_generation(chat_id: str) -> tuple[bool, str | None]:
@@ -880,177 +466,6 @@ def update_chat_title_cas(chat_id: str, new_title: str,
         return True
 
 
-def get_retention_candidate_chats(cutoff_iso: str, *,
-                                  fileless_paths: list[str]) -> list[dict]:
-    """Chats whose LOCAL on-disk session may be aged out by the retention
-    sweep (services/infra/retention.py). Remote-pinned chats are the satellite's
-    business; ''-target rows (post-#11 machine deletion) already have NULL
-    session ids. ``fileless_paths`` is the resolved list of engines that keep
-    NO session files (the caller reads it off the registry:
-    ``behaviour.rebuilds_history_from_db`` — a SQL literal cannot read a
-    descriptor); their chats are skipped, every other ``execution_path`` —
-    the empty default included — is a candidate, and an empty list skips
-    nothing.
-    """
-    with get_conn() as conn:
-        rows = conn.execute(
-            """SELECT id, user_sub, agent, session_id, codex_thread_id
-                 FROM chats
-                WHERE execution_target = 'local'
-                  AND execution_path <> ALL(%s)
-                  AND (session_id IS NOT NULL OR codex_thread_id IS NOT NULL)
-                  AND updated_at < %s""",
-            (list(fileless_paths), cutoff_iso),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_remote_retention_candidate_chats(cutoff_iso: str, *,
-                                         fileless_paths: list[str]) -> list[dict]:
-    """The remote half of ``get_retention_candidate_chats``: chats pinned to
-    a machine (``execution_target`` neither ``'local'`` nor ``''``) whose
-    session there may be aged out, with the machine they are pinned to.
-    The same engine and age rules."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            """SELECT id, user_sub, agent, session_id, codex_thread_id, execution_target
-                 FROM chats
-                WHERE execution_target NOT IN ('local', '')
-                  AND execution_path <> ALL(%s)
-                  AND (session_id IS NOT NULL OR codex_thread_id IS NOT NULL)
-                  AND updated_at < %s""",
-            (list(fileless_paths), cutoff_iso),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_session_refs_by_target() -> dict[str, set[str]]:
-    """Every session and thread id a row still points at, keyed by the
-    row's stored ``execution_target`` as it is (the caller asks
-    ``core.placement`` which machine, if any, a value names), or by the
-    compute machine on another host its engine record lives on
-    (``compute_machine``: its pin stays ``local``);
-    ``dynamic_tasks``' refs are under ``""``. The remote retention pass
-    reads it after the flagging, so an aged chat's old ids are in no
-    list."""
-    by_target: dict[str, set[str]] = {"": set()}
-    with get_conn() as conn:
-        for r in conn.execute(
-            "SELECT execution_target, compute_machine, session_id, codex_thread_id FROM chats "
-            "WHERE session_id IS NOT NULL OR codex_thread_id IS NOT NULL"
-        ).fetchall():
-            bucket = by_target.setdefault(r["compute_machine"] or r["execution_target"] or "", set())
-            for ref in (r["session_id"], r["codex_thread_id"]):
-                if ref:
-                    bucket.add(ref)
-        for sql in (
-            "SELECT DISTINCT continue_session AS r FROM dynamic_tasks "
-            "WHERE continue_session IS NOT NULL AND continue_session != ''",
-            "SELECT DISTINCT on_complete_session_id AS r FROM dynamic_tasks "
-            "WHERE on_complete_session_id IS NOT NULL AND on_complete_session_id != ''",
-        ):
-            by_target[""].update(r["r"] for r in conn.execute(sql).fetchall())
-    return by_target
-
-
-def get_phone_chats(cutoff_iso: str | None = None) -> list[dict]:
-    """The agent's phone conversations (``source_type='phone'`` with the
-    ``phone`` owner) — all of them, or only those untouched since
-    ``cutoff_iso``. The caller-data retention sweep and "Forget all" delete
-    them whole (rows, messages, session files) —
-    services/infra/external_retention.py. A call on a route tied to a person
-    is that person's own chat and is not caller data."""
-    sql = ("SELECT id, agent, session_id, codex_thread_id, updated_at FROM chats "
-           "WHERE source_type = 'phone' AND user_sub = 'phone'")
-    params: list = []
-    if cutoff_iso:
-        sql += " AND updated_at < %s"
-        params.append(cutoff_iso)
-    with get_conn() as conn:
-        rows = conn.execute(sql + " ORDER BY updated_at", params).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_protected_session_refs(cutoff_iso: str) -> tuple[set[str], set[str]]:
-    """Session/thread ids referenced by ANY chat fresher than the cutoff.
-
-    Sessions are shared across chat rows (continue_session delegation runs
-    reuse one session id on a fresh task chat each round) — an aged sibling
-    row must never get the shared file deleted out from under the live chain.
-    """
-    with get_conn() as conn:
-        sids = {
-            r["session_id"] for r in conn.execute(
-                "SELECT DISTINCT session_id FROM chats "
-                "WHERE updated_at >= %s AND session_id IS NOT NULL",
-                (cutoff_iso,),
-            ).fetchall()
-        }
-        tids = {
-            r["codex_thread_id"] for r in conn.execute(
-                "SELECT DISTINCT codex_thread_id FROM chats "
-                "WHERE updated_at >= %s AND codex_thread_id IS NOT NULL",
-                (cutoff_iso,),
-            ).fetchall()
-        }
-        return sids, tids
-
-
-def get_all_session_refs() -> set[str]:
-    """Every session/thread id any DB row still points at — the orphan-pass
-    reference set. Includes dynamic_tasks' session refs (continue_session
-    delegation + on-complete notify), which outlive their chat rows.
-    """
-    refs: set[str] = set()
-    with get_conn() as conn:
-        for sql in (
-            "SELECT DISTINCT session_id AS r FROM chats WHERE session_id IS NOT NULL",
-            "SELECT DISTINCT codex_thread_id AS r FROM chats WHERE codex_thread_id IS NOT NULL",
-            "SELECT DISTINCT continue_session AS r FROM dynamic_tasks "
-            "WHERE continue_session IS NOT NULL AND continue_session != ''",
-            "SELECT DISTINCT on_complete_session_id AS r FROM dynamic_tasks "
-            "WHERE on_complete_session_id IS NOT NULL AND on_complete_session_id != ''",
-        ):
-            refs.update(r["r"] for r in conn.execute(sql).fetchall())
-    return refs
-
-
-# Chats per retention UPDATE: the first sweep of a large install flags
-# thousands at once, and one statement for all of them could outlast the
-# pool's statement timeout.
-_RETENTION_FLAG_BATCH = 500
-
-
-def flag_chats_for_retention(chat_ids: list[str], cutoff_iso: str) -> list[str]:
-    """Transition aged-out chats to the reseed flow, in committed batches;
-    returns the ids actually flagged. ``cutoff_iso`` is the candidate
-    query's cutoff: a chat resumed since that query (its ``updated_at``
-    moved past the cutoff) is left alone, and the sweep keeps its files.
-
-    Mirrors remote_store.delete_remote_machine's chat transition. Deliberately
-    NOT update_chat: that helper bumps updated_at, which would float every
-    aged chat to the top of the chat list the moment the sweep runs.
-    """
-    if not chat_ids:
-        return []
-    flagged: list[str] = []
-    with get_conn() as conn:
-        for i in range(0, len(chat_ids), _RETENTION_FLAG_BATCH):
-            rows = conn.execute(
-                """UPDATE chats
-                      SET session_id = NULL, codex_thread_id = NULL,
-                          pending_history_seed = 'retention',
-                          last_turn_aborted = FALSE, last_abort_graceful = FALSE,
-                          context_used = 0
-                    WHERE id = ANY(%s) AND updated_at < %s
-                RETURNING id""",
-                (chat_ids[i:i + _RETENTION_FLAG_BATCH], cutoff_iso),
-            ).fetchall()
-            conn.commit()
-            flagged.extend(r["id"] for r in rows)
-    return flagged
-
-
 def get_chat_by_session(session_id: str) -> dict | None:
     """Reverse lookup: find the most recent chat for a session_id."""
     with get_conn() as conn:
@@ -1059,6 +474,16 @@ def get_chat_by_session(session_id: str) -> dict | None:
             (session_id,),
         ).fetchone()
         return dict(row) if row else None
+
+
+def chat_ids_of_session(session_id: str, limit: int = 2) -> list[str]:
+    """The ids of the chats whose row names ``session_id``, at most
+    ``limit``: no index makes the id unique, so a reader that needs the one
+    chat of a session counts them (``person_render``)."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT id FROM chats WHERE session_id=%s LIMIT %s",
+                            (session_id, limit)).fetchall()
+    return [r["id"] for r in rows]
 
 
 def models_of_sessions(session_ids: list[str]) -> dict[str, str]:
@@ -1113,6 +538,8 @@ def delete_chat_bound(chat_id: str, *, untouched_before: str = "",
             db_reply_reports.delete_for_chat(chat_id, conn=conn)
         gone = conn.execute("DELETE FROM chats WHERE id=%s RETURNING session_id", (chat_id,)).fetchone()
         conn.execute("DELETE FROM chat_search WHERE chat_id=%s", (chat_id,))
+        from storage.mcp import tool_job_store
+        tool_job_store.remove_for_chat(chat_id, conn=conn)
         conn.execute("DELETE FROM chat_reads WHERE chat_id=%s", (chat_id,))
         # Scoped Dock pins die with their scope: the chat's own pin always;
         # the project's pin when this was the LAST chat of that project. The
@@ -1151,12 +578,8 @@ def add_chat_message(chat_id: str, role: str, content: str = "",
     platform writes into many chats at once moves none of them up."""
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
-        cur = conn.execute(
-            """INSERT INTO chat_messages (chat_id, role, content, event_type, event_data, author_sub, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-            (chat_id, role, content, event_type, event_data, author_sub, now),
-        )
-        row_id = cur.fetchone()["id"]
+        row_id = add_chat_message_on(conn, chat_id, role, content, event_type, event_data,
+                                     author_sub, now=now)
         conn.commit()
         # Also touch the chat's updated_at
         if touch_chat:
@@ -1213,6 +636,21 @@ def _row_refused(exc: Exception) -> bool:
         return True
     return (isinstance(exc, psycopg.IntegrityError)
             and not isinstance(exc, psycopg.errors.ForeignKeyViolation))
+
+
+def add_chat_message_on(conn, chat_id: str, role: str, content: str = "",
+                        event_type: str = "", event_data: str = "", author_sub: str = "", *,
+                        now: str = "") -> int:
+    """The row ``add_chat_message`` writes, on ``conn`` inside the caller's
+    transaction, and nothing else: the chat keeps its place in the list and
+    its search row. Returns the row's id."""
+    cur = conn.execute(
+        """INSERT INTO chat_messages (chat_id, role, content, event_type, event_data, author_sub, created_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+        (chat_id, role, content, event_type, event_data, author_sub,
+         now or datetime.now(timezone.utc).isoformat()),
+    )
+    return cur.fetchone()["id"]
 
 
 def add_chat_messages_batch(chat_id: str,
@@ -1358,18 +796,21 @@ def get_chat_messages_page(
     return rows, has_more
 
 
-def get_chat_messages_since(floors: dict[str, int]) -> list[dict]:
+def get_chat_messages_since(floors: dict[str, int], *, bare_events: bool = False) -> list[dict]:
     """The rows of several chats above a per-chat floor, ascending by id:
-    the task chat's delta (``ws/dashboard_chat_resume.py``). One query with
-    each chat's own floor (a sibling run at floor 0 fetches its rows alone,
-    not every chat's since id 0). An empty map answers ``[]`` with no
-    query."""
+    the task chat's delta (``ws/dashboard_chat_resume.py``), a lane's round.
+    One query with each chat's own floor (a sibling run at floor 0 fetches
+    its rows alone, not every chat's since id 0). ``bare_events``: what was
+    said, and an event row with no data (a tool's may hold 50,000
+    characters). An empty map answers ``[]`` with no query."""
     floors = {c: int(f) for c, f in floors.items() if c}
     if not floors:
         return []
+    columns = ("m.id, m.chat_id, m.role, m.content, m.event_type, "
+               "CASE WHEN m.role = 'event' THEN '' ELSE m.event_data END AS event_data") if bare_events else "m.*"
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT m.* FROM chat_messages m
+            f"""SELECT {columns} FROM chat_messages m
                JOIN unnest(%s::text[], %s::bigint[]) AS f(chat_id, floor)
                  ON m.chat_id = f.chat_id AND m.id > f.floor
                ORDER BY m.id""",
@@ -1389,13 +830,31 @@ def get_last_chat_message_id(chat_id: str) -> int:
     return int(row["m"]) if row and row["m"] is not None else 0
 
 
-def get_last_user_message_text(chat_id: str) -> str:
-    """``content`` of the most recent user message ('' if none)."""
+def last_message_before(chat_id: str, at: str) -> int:
+    """The id of the chat's last row written before ``at`` (an ISO time):
+    with none, the id below its first row, 0 for an empty chat."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT content FROM chat_messages WHERE chat_id=%s AND role=%s "
-            "ORDER BY id DESC LIMIT 1",
-            (chat_id, _ROLE_USER),
+            """SELECT MAX(id) FILTER (WHERE created_at < %s) AS before, MIN(id) AS first
+               FROM chat_messages WHERE chat_id=%s""", (at, chat_id),
+        ).fetchone()
+    if row is None or row["first"] is None:
+        return 0
+    return int(row["before"] if row["before"] is not None else row["first"] - 1)
+
+
+def get_last_user_message_text(chat_id: str, *, with_text: bool = False, role: str = _ROLE_USER) -> str:
+    """``content`` of the most recent user message ('' if none), by role, how
+    many rows ever came after it. ``with_text``: the newest one that has
+    text past its whitespace (a photo with no words is passed over).
+    ``role``: the newest row of another role instead (``"assistant"``, the
+    result a check reads)."""
+    text = r" AND content ~ '\S'" if with_text else ""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT content FROM chat_messages WHERE chat_id=%s AND role=%s" + text +
+            " ORDER BY id DESC LIMIT 1",
+            (chat_id, role),
         ).fetchone()
     return (row["content"] or "") if row else ""
 
@@ -1417,99 +876,13 @@ def get_last_user_message_author(chat_id: str) -> str:
     return (row["author_sub"] or "") if row else ""
 
 
-def enqueue_chat_input(chat_id: str, queue_id: str, author_sub: str, *, text: str,
-                       cli_text: str, event_data: str, images: str,
-                       origin_conn: str) -> dict | None:
-    """Insert one waiting message (``chat_input_queue``), or None when the
-    chat already holds that ``queue_id`` (a re-send after a reconnect)."""
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        row = conn.execute(
-            """INSERT INTO chat_input_queue
-                   (chat_id, queue_id, author_sub, text, cli_text, event_data, images,
-                    origin_conn, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (chat_id, queue_id) DO NOTHING
-               RETURNING *""",
-            (chat_id, queue_id, author_sub, text, cli_text, event_data, images,
-             origin_conn, now),
-        ).fetchone()
-        conn.commit()
-    return dict(row) if row else None
-
-
-def chats_with_queued_input() -> list[str]:
-    """Every chat holding messages in ``chat_input_queue`` (the boot arms
-    each one's delivery)."""
-    with get_conn() as conn:
-        rows = conn.execute("SELECT DISTINCT chat_id FROM chat_input_queue").fetchall()
-    return sorted(r["chat_id"] for r in rows)
-
-
-def queued_chats_of(author_sub: str) -> list[dict]:
-    """The chats holding messages ``author_sub`` queued: ``id``, ``agent``,
-    ``user_sub`` (the owner)."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT c.id, c.agent, c.user_sub FROM chat_input_queue q "
-            "JOIN chats c ON c.id = q.chat_id WHERE q.author_sub = %s",
-            (author_sub,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def list_chat_input_queue(chat_id: str) -> list[dict]:
-    """The chat's waiting messages in queue order."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM chat_input_queue WHERE chat_id=%s ORDER BY id",
-            (chat_id,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def delete_chat_input(chat_id: str, queue_id: str) -> dict | None:
-    """Remove one waiting message; the row it was, or None when none."""
-    with get_conn() as conn:
-        row = conn.execute(
-            "DELETE FROM chat_input_queue WHERE chat_id=%s AND queue_id=%s RETURNING *",
-            (chat_id, queue_id),
-        ).fetchone()
-        conn.commit()
-    return dict(row) if row else None
-
-
-def delete_chat_inputs_where(*, chat_id: str = "", author_sub: str = "",
-                             origin_conn: str = "") -> list[dict]:
-    """Remove the waiting messages a connection queued (``origin_conn``) or a
-    person queued (``author_sub``), in one chat when ``chat_id`` is given:
-    the rows that went, for the chats' frames. Nothing without a person or
-    a connection to match."""
-    if not (author_sub or origin_conn):
-        return []
-    where, args = [], []
-    for col, val in (("chat_id", chat_id), ("author_sub", author_sub),
-                     ("origin_conn", origin_conn)):
-        if val:
-            where.append(f"{col}=%s")
-            args.append(val)
-    with get_conn() as conn:
-        rows = conn.execute(
-            f"DELETE FROM chat_input_queue WHERE {' AND '.join(where)} "
-            "RETURNING chat_id, queue_id",
-            tuple(args),
-        ).fetchall()
-        conn.commit()
-    return [dict(r) for r in rows]
-
-
 def delete_message_ranges_in(conn: psycopg.Connection, chat_id: str,
                              ranges: list[tuple[int, int]]) -> int:
     """Delete, inside the caller's transaction, the assistant and event rows
     of ``chat_id`` whose id falls in one of ``ranges`` (each ``(after,
-    upto)``: above ``after``, at most ``upto``), user rows kept: the blocks a
-    turn saved early that its replay after a restart writes again. The search
-    row follows when anything went. Returns the rows deleted."""
+    upto)``: above ``after``, at most ``upto``), user rows kept: a card a later
+    write replaces (``delete_chat_message_ranges``). The search row follows
+    when anything went. Returns the rows deleted."""
     deleted = 0
     for after, upto in ranges:
         cur = conn.execute(
@@ -1526,8 +899,8 @@ def delete_message_ranges_in(conn: psycopg.Connection, chat_id: str,
 def chat_rows_in_ranges(chat_id: str, ranges: list[tuple[int, int]]) -> list[dict]:
     """The assistant and event rows of ``chat_id`` whose id falls in one of
     ``ranges`` (each ``(after, upto)``, as ``delete_message_ranges_in`` reads
-    them), in id order: the blocks a turn saved early, which a truncated
-    replay after a restart must not write again."""
+    them), in id order: the blocks a turn saved early, which its replay after
+    a restart must not write again."""
     rows: dict[int, dict] = {}
     with get_conn() as conn:
         for after, upto in ranges:
@@ -1556,7 +929,9 @@ def accept_chat_inputs(chat_id: str, rows: list[dict]) -> list[int]:
     user message per row, in order, its ``event_data`` carrying the
     ``queue_id`` with the attachment meta and its ``author_sub`` kept.
     Returns the message ids. ``rows``: ``{queue_id, text, event_data (a
-    JSON string, "" for none), author_sub}`` each."""
+    JSON string, "" for none), author_sub}`` each, and ``notice``, an
+    ``(event_type, event_data)`` event row written right after that
+    message's row, when it has one."""
     if not rows:
         return []
     now = datetime.now(timezone.utc).isoformat()
@@ -1578,6 +953,13 @@ def accept_chat_inputs(chat_id: str, rows: list[dict]) -> list[int]:
                 (chat_id, _ROLE_USER, r.get("text") or "", "",
                  json.dumps(meta) if meta else "", r.get("author_sub") or "", now),
             ).fetchone()["id"])
+            if r.get("notice"):
+                event_type, event_data = r["notice"]
+                conn.execute(
+                    """INSERT INTO chat_messages (chat_id, role, content, event_type, event_data, author_sub, created_at)
+                       VALUES (%s,'event','',%s,%s,'',%s)""",
+                    (chat_id, event_type, event_data, now),
+                )
         conn.execute("UPDATE chats SET updated_at=%s WHERE id=%s", (now, chat_id))
         first = next((r.get("text") for r in rows if r.get("text")), "")
         if first and session_kind.is_task_chat_id(chat_id):
@@ -1672,113 +1054,6 @@ def get_cost_rows(chat_ids: list[str], turn_type: str, fee_type: str) -> tuple[d
             [d for r in rows if r["event_type"] == fee_type and (d := _data(r["event_data"])) is not None])
 
 
-# --- Media tokens (audio/video capability URLs; see schema.media_tokens) ---
-
-
-def create_media_token(
-    token: str,
-    abs_path: str,
-    *,
-    mime: str = "",
-    media_kind: str = "",
-    chat_id: str | None = None,
-    session_id: str = "",
-    machine_id: str | None = None,
-    cache_owned: bool = False,
-    expires_at: str = "",
-    origin_path: str = "",
-    owner_sub: str = "",
-    agent: str = "",
-) -> None:
-    """Persist a media capability token. `expires_at` empty = no expiry (the
-    row lives until its chat is deleted via CASCADE); set it for workspace
-    (chat_id=None) tokens so the TTL sweep can reap them. `origin_path` is the
-    satellite-host abs path (Desktop/Downloads) so `serve_media` can re-pull it
-    from the laptop on replay instead of retaining a copy. `owner_sub`/`agent`
-    are the serve-time access stamps (see `api.media.access`)."""
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO media_tokens
-               (token, abs_path, mime, media_kind, chat_id, session_id,
-                machine_id, cache_owned, created_at, expires_at, origin_path,
-                owner_sub, agent)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (token, abs_path, mime, media_kind, chat_id, session_id,
-             machine_id, 1 if cache_owned else 0, now, expires_at, origin_path,
-             owner_sub, agent),
-        )
-        conn.commit()
-
-
-def update_media_token_path(token: str, abs_path: str, *, mime: str | None = None) -> None:
-    """Repoint a token at a freshly re-pulled / transcoded file (satellite-host
-    replay). Updates abs_path, and mime when given."""
-    with get_conn() as conn:
-        if mime is not None:
-            conn.execute(
-                "UPDATE media_tokens SET abs_path=%s, mime=%s WHERE token=%s",
-                (abs_path, mime, token),
-            )
-        else:
-            conn.execute(
-                "UPDATE media_tokens SET abs_path=%s WHERE token=%s",
-                (abs_path, token),
-            )
-        conn.commit()
-
-
-def get_media_token(token: str) -> dict | None:
-    """Return the token row, or None if missing/expired. Purges on expiry."""
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM media_tokens WHERE token=%s", (token,),
-        ).fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        exp = d.get("expires_at") or ""
-        if exp:
-            try:
-                if datetime.now(timezone.utc) > datetime.fromisoformat(exp):
-                    conn.execute("DELETE FROM media_tokens WHERE token=%s", (token,))
-                    conn.commit()
-                    return None
-            except ValueError:
-                pass  # malformed expiry → treat as non-expiring
-        return d
-
-
-def get_cache_owned_media_for_chat(chat_id: str) -> list[dict]:
-    """A chat's cache-owned (proxy-side copy) media rows: what places each
-    copy (``abs_path``, ``session_id``, ``agent``, ``cache_owned``), safe to
-    remove when the chat is deleted. Agent-tree files are not cache_owned."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT abs_path, session_id, agent, cache_owned FROM media_tokens "
-            "WHERE chat_id=%s AND cache_owned=1",
-            (chat_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def sweep_expired_media_tokens() -> list[dict]:
-    """Delete expired media_tokens and return the rows deleted (what places
-    each file: ``abs_path``, ``session_id``, ``agent``, ``cache_owned``), so
-    the caller removes the cache-owned copies
-    (``media_pipeline.remove_cache_copies``; storage opens no file).
-    Best-effort; safe to call periodically."""
-    now_iso = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        rows = conn.execute(
-            "DELETE FROM media_tokens WHERE expires_at <> '' AND expires_at < %s "
-            "RETURNING abs_path, session_id, agent, cache_owned",
-            (now_iso,),
-        ).fetchall()
-        conn.commit()
-        return [dict(r) for r in rows]
-
-
 def get_chat_message_count(chat_id: str) -> int:
     with get_conn() as conn:
         row = conn.execute(
@@ -1786,65 +1061,6 @@ def get_chat_message_count(chat_id: str) -> int:
             (chat_id,),
         ).fetchone()
         return row["cnt"] if row else 0
-
-
-# --- Chat plans ---
-
-
-def add_chat_plan(chat_id: str, filename: str, content: str,
-                  status: str = "pending") -> int:
-    """Insert or update a plan. If a plan with the same filename exists for this
-    chat, update its content and status instead of creating a duplicate."""
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        existing = conn.execute(
-            "SELECT id FROM chat_plans WHERE chat_id=%s AND filename=%s",
-            (chat_id, filename),
-        ).fetchone()
-        if existing:
-            conn.execute(
-                "UPDATE chat_plans SET content=%s, status=%s, created_at=%s WHERE id=%s",
-                (content, status, now, existing["id"]),
-            )
-            conn.commit()
-            return existing["id"]
-        cur = conn.execute(
-            """INSERT INTO chat_plans (chat_id, filename, content, status, created_at)
-               VALUES (%s,%s,%s,%s,%s) RETURNING id""",
-            (chat_id, filename, content, status, now),
-        )
-        row_id = cur.fetchone()["id"]
-        conn.commit()
-        return row_id
-
-
-def update_chat_plan_status(chat_id: str, filename: str, status: str) -> bool:
-    with get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE chat_plans SET status=%s WHERE chat_id=%s AND filename=%s",
-            (status, chat_id, filename),
-        )
-        conn.commit()
-        return cur.rowcount > 0
-
-
-def get_chat_plans(chat_id: str) -> list[dict]:
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM chat_plans WHERE chat_id=%s ORDER BY id ASC",
-            (chat_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def chat_plan_held_elsewhere(filename: str, chat_id: str) -> bool:
-    """Whether a chat other than ``chat_id`` holds a saved plan row named
-    ``filename`` (any chat's row when ``chat_id`` is empty)."""
-    with get_conn() as conn:
-        return conn.execute(
-            "SELECT 1 FROM chat_plans WHERE filename=%s AND chat_id<>%s LIMIT 1",
-            (filename, chat_id or ""),
-        ).fetchone() is not None
 
 
 def touch_chat(chat_id: str) -> None:

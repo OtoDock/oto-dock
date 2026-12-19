@@ -40,7 +40,10 @@ before retired usernames were kept, and moves the same way. An agent slug,
 ``api``, the master key and a session principal are not a person's and are
 left alone; any other creator no user row carries (an identity provider's
 subject, which has no shape of its own) is left in place and named in the
-owner's boot notice for review.
+owner's boot notice for review. The boot also removes the user-scope tasks,
+triggers and notifications of every person no user row carries, as a
+deletion removes them (a row a request committed after the deletion), with
+the clock jobs of those tasks.
 
 A deleted person's ``users/<username>`` directories leave every agent tree
 into ``AGENTS_DIR/.offboarded/<username>/<agent>/`` (0700), by rename
@@ -103,14 +106,7 @@ _NOT_A_PERSON = ("api", "api-key")
 # ``[agent, creator]``: each is named once, not at every restart.
 _REPORTED_KEY = "offboarding_unknown_creators_reported"
 
-_background: set[asyncio.Task] = set()
 _repasses: dict[str, asyncio.Task] = {}
-
-
-def _keep(task: asyncio.Task) -> asyncio.Task:
-    _background.add(task)
-    task.add_done_callback(_background.discard)
-    return task
 
 
 def _people(subs: set[str]) -> dict[str, tuple[dict | None, dict[str, str]]]:
@@ -205,9 +201,9 @@ def _notification_text(sub: str, reason: str, names: tuple[str, str, str],
     who = _person_label(sub, names)
     lines = []
     if any(_moved_anything(r) for r in moved.values()):
-        lines.append(f"{who} ({_REASON_TEXT.get(reason, reason)}) left automations that act "
-                     f"as agents you manage. They are yours now and keep their schedules; "
-                     f"their chat continuations ended.")
+        lines.append(f"{who} left automations that act as agents you manage. The reason: "
+                     f"{_REASON_TEXT.get(reason, reason)}. They are yours now and keep their "
+                     "schedules. Their wake-ups in chats ended.")
     for agent, result in sorted(moved.items()):
         c = _counts(result)
         parts = []
@@ -217,7 +213,7 @@ def _notification_text(sub: str, reason: str, names: tuple[str, str, str],
             more = f" and {len(clocked) - _NAMED} more" if len(clocked) > _NAMED else ""
             parts.append(f"{c['tasks']} task(s): {shown}{more}")
         if c["continuations"]:
-            parts.append(f"{c['continuations']} chat continuation(s) ended")
+            parts.append(f"{c['continuations']} wake-up(s) in chats ended")
         if c["triggers"]:
             shown = ", ".join(t["name"] or t["slug"] for t in result["triggers"][:_NAMED])
             more = (f" and {len(result['triggers']) - _NAMED} more"
@@ -239,9 +235,9 @@ def _notification_text(sub: str, reason: str, names: tuple[str, str, str],
     for agent, creators in sorted((unknown or {}).items()):
         shown = ", ".join(creators[:_NAMED])
         more = f" and {len(creators) - _NAMED} more" if len(creators) > _NAMED else ""
-        lines.append(f"{agent}: automations created by an account this install does not "
-                     f"know ({shown}{more}) act as the agent. They were left as they are; "
-                     f"review them.")
+        lines.append(f"{agent}: some automations act as the agent, made by accounts this "
+                     f"install does not know: {shown}{more}. They were left as they are. "
+                     "Review them.")
     title = ("Automations transferred to you" if any(_moved_anything(r) for r in moved.values())
              else "Automations to review")
     return title, "\n".join(lines)
@@ -379,7 +375,7 @@ async def reconcile_person(sub: str, *, actor: str, reason: str,
         logger.exception("offboarding: the user-scope rows of %s were not swept", sub)
     if reason != offboarding.DELETED:
         # An app share placed in an agent they no longer hold (a demoted
-        # admin held every agent) waits again in their section (SHARING.md);
+        # admin held every agent) waits again in their section;
         # a membership removal already did this in its own transaction.
         try:
             from storage.sharing import share_store
@@ -405,7 +401,9 @@ async def reconcile_person(sub: str, *, actor: str, reason: str,
     except Exception:
         logger.exception("offboarding: the meetings of %s were not ended", sub)
     if any(_moved_anything(r) for r in moved.values()):
-        _keep(asyncio.ensure_future(_notify(target, sub, reason, names, moved)))
+        from core import background
+        background.spawn(_notify(target, sub, reason, names, moved), name="notify", owner="offboarding",
+                         at_stop=background.FINISH)
     return moved
 
 
@@ -430,7 +428,9 @@ async def on_offboard(event: offboarding.OffboardEvent) -> None:
     previous = _repasses.pop(event.sub, None)
     if previous is not None and not previous.done():
         previous.cancel()
-    task = _keep(asyncio.ensure_future(_later(event, names)))
+    from core import background
+    task = background.spawn(_later(event, names), name="later", owner="offboarding-later",
+                            at_stop=background.CANCEL)
     _repasses[event.sub] = task
 
     def _forget(done: asyncio.Task, sub: str = event.sub) -> None:
@@ -528,19 +528,44 @@ def transferred_from_names(subs: Iterable[str]) -> dict[str, str]:
 # --- boot ----------------------------------------------------------------------
 
 
+async def _sweep_the_deleted(holders: dict[str, list[str]], people: dict) -> int:
+    """The user-scope tasks, triggers and notifications of every person no
+    user row carries go, as their deletion removes them, and the clock jobs
+    of those tasks with them. Returns how many people's rows went."""
+    from services.scheduler.runner import _drop_job
+    swept = 0
+    for sub, task_ids in sorted(holders.items()):
+        if (people.get(sub) or (None, {}))[0]:
+            continue
+        try:
+            await _sweep_user_scope(sub, offboarding.DELETED, people)
+        except Exception:
+            logger.exception("offboarding: the user-scope rows of %s were not swept at boot", sub)
+            continue
+        for task_id in task_ids:
+            _drop_job(task_id)
+        swept += 1
+        logger.info("offboarding: the user-scope rows of %s, who no longer exists, removed at boot",
+                    sub)
+    return swept
+
+
 async def reconcile_at_boot() -> dict[str, dict]:
-    """Every agent-scope row whose creator is a live person below the
-    editor tier on the agent, or a person deleted since (a retired subject,
-    or a local one no user row carries), moves to the install owner; the
-    meetings of those people on agents they cannot reach end; every retired
-    username with a tree still present is archived. A creator the install
-    cannot place is named in the owner's notice. Returns what moved, by
-    agent."""
+    """The user-scope rows of every person no user row carries go, as a
+    deletion removes them. Every agent-scope row whose creator is a live
+    person below the editor tier on the agent, or a person deleted since (a
+    retired subject, or a local one no user row carries), moves to the
+    install owner; the meetings of those people on agents they cannot reach
+    end; every retired username with a tree still present is archived. A
+    creator the install cannot place is named in the owner's notice.
+    Returns what moved, by agent."""
     pairs = await run_db(task_store.list_automation_creators, list(KINDS))
+    holders = await run_db(task_store.user_scope_holders)
     moved: dict[str, dict] = {}
     unknown: dict[str, list[str]] = {}
     creators = {creator for _agent, creator in pairs}
-    people = await run_db(_people, creators) if creators else {}
+    people = await run_db(_people, creators | set(holders)) if creators or holders else {}
+    swept = await _sweep_the_deleted(holders, people)
     retired = await run_db(task_store.retired_subs)
     owner = await run_db(task_store.get_owner_sub) or ""
     from storage.agents import agent_store
@@ -602,15 +627,19 @@ async def reconcile_at_boot() -> dict[str, dict]:
     if owner:
         unknown = await run_db(_unreported, unknown)
     if owner and (unknown or any(_moved_anything(r) for r in moved.values())):
-        _keep(asyncio.ensure_future(_notify(owner, "", REASON_BOOT,
-                                            ("several people", "", ""), moved, unknown)))
+        from core import background
+        background.spawn(_notify(owner, "", REASON_BOOT, ("several people", "", ""), moved, unknown),
+                         name="notify", owner="offboarding", at_stop=background.FINISH)
     logger.info("offboarding: boot reconcile over %d creator row(s): %d agent(s) with rows moved, "
-                "%d person(s) checked for meetings, %d retired name(s) checked for trees",
-                len(pairs), len(moved), len(to_end), archived)
+                "%d person(s) checked for meetings, %d retired name(s) checked for trees, "
+                "%d deleted person(s) with their user-scope rows removed",
+                len(pairs), len(moved), len(to_end), archived, swept)
     return moved
 
 
-async def _reconcile_after_boot() -> None:
+async def reconcile_after_boot() -> None:
+    """The boot's job ``offboarding-transfer-reconcile``: one pass once the
+    boot settles."""
     try:
         await asyncio.sleep(BOOT_RECONCILE_AFTER_S)
         await reconcile_at_boot()
@@ -621,9 +650,8 @@ async def _reconcile_after_boot() -> None:
 
 
 def register() -> None:
-    """Subscribe the transfer and schedule the boot reconcile. Called once
-    from the lifespan (a running loop)."""
+    """Subscribe the transfer. Called once from the lifespan; its boot
+    reconcile is the boot's job (``reconcile_after_boot``)."""
     offboarding.subscribe(SUBSCRIBER, on_offboard, priority=20)
-    _keep(asyncio.ensure_future(_reconcile_after_boot()))
     logger.info("offboarding: %s subscribed (a person's automations follow their standing)",
                 SUBSCRIBER)

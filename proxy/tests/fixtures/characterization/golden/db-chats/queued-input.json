@@ -1,0 +1,214 @@
+{
+ "accept": {
+  "message ids": [
+   "<msg-1>",
+   "<msg-2>"
+  ],
+  "messages written": [
+   {
+    "author_sub": "user-viewer",
+    "chat_id": "c-machine",
+    "content": "first",
+    "created_at": "<clock>",
+    "event_data": "{\"files\": [\"a.png\"], \"queue_id\": \"q1\"}",
+    "event_type": "",
+    "id": "<msg-1>",
+    "role": "user"
+   },
+   {
+    "author_sub": "user-viewer2",
+    "chat_id": "c-machine",
+    "content": "steered",
+    "created_at": "<clock>",
+    "event_data": "",
+    "event_type": "",
+    "id": "<msg-2>",
+    "role": "user"
+   }
+  ],
+  "nothing": [],
+  "the queue after": [
+   {
+    "author_sub": "user-viewer2",
+    "chat_id": "c-machine",
+    "cli_text": "second",
+    "created_at": "<clock>",
+    "event_data": "",
+    "id": "<queue-2>",
+    "images": "",
+    "origin_conn": "conn-2",
+    "queue_id": "q2",
+    "text": "second"
+   }
+  ]
+ },
+ "chats with queued input": [
+  "c-local",
+  "c-machine",
+  "c-unpinned"
+ ],
+ "chats with queued input after": [
+  "c-local"
+ ],
+ "delete": {
+  "a chat alone": [],
+  "a connection's": [
+   {
+    "chat_id": "c-unpinned",
+    "queue_id": "q3"
+   }
+  ],
+  "a person's and a connection's": [],
+  "a person's in one chat": [
+   {
+    "chat_id": "c-local",
+    "queue_id": "q4"
+   }
+  ],
+  "one": {
+   "author_sub": "user-viewer2",
+   "chat_id": "c-machine",
+   "cli_text": "second",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-2>",
+   "images": "",
+   "origin_conn": "conn-2",
+   "queue_id": "q2",
+   "text": "second"
+  },
+  "the same again": null,
+  "with no person or connection": []
+ },
+ "enqueue": [
+  {
+   "author_sub": "user-viewer",
+   "chat_id": "c-machine",
+   "cli_text": "first (cli)",
+   "created_at": "<clock>",
+   "event_data": "{\"files\": [\"a.png\"]}",
+   "id": "<queue-1>",
+   "images": "[\"img-1\"]",
+   "origin_conn": "conn-1",
+   "queue_id": "q1",
+   "text": "first"
+  },
+  {
+   "author_sub": "user-viewer2",
+   "chat_id": "c-machine",
+   "cli_text": "second",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-2>",
+   "images": "",
+   "origin_conn": "conn-2",
+   "queue_id": "q2",
+   "text": "second"
+  },
+  {
+   "author_sub": "user-viewer",
+   "chat_id": "c-unpinned",
+   "cli_text": "third",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-3>",
+   "images": "",
+   "origin_conn": "conn-1",
+   "queue_id": "q3",
+   "text": "third"
+  },
+  {
+   "author_sub": "user-viewer2",
+   "chat_id": "c-local",
+   "cli_text": "fourth",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-4>",
+   "images": "",
+   "origin_conn": "conn-2",
+   "queue_id": "q4",
+   "text": "fourth"
+  },
+  null
+ ],
+ "queued chats of": {
+  "user-nobody": [],
+  "user-viewer": [
+   {
+    "agent": "agent-char",
+    "id": "c-machine",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "id": "c-unpinned",
+    "user_sub": "agent::agent-char"
+   }
+  ],
+  "user-viewer2": [
+   {
+    "agent": "agent-char",
+    "id": "c-local",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "id": "c-machine",
+    "user_sub": "user-viewer"
+   }
+  ]
+ },
+ "the queue of c-local after": [
+  {
+   "author_sub": "user-viewer",
+   "chat_id": "c-local",
+   "cli_text": "fifth",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-5>",
+   "images": "",
+   "origin_conn": "conn-3",
+   "queue_id": "q5",
+   "text": "fifth"
+  }
+ ],
+ "the queue of c-machine": [
+  {
+   "author_sub": "user-viewer",
+   "chat_id": "c-machine",
+   "cli_text": "first (cli)",
+   "created_at": "<clock>",
+   "event_data": "{\"files\": [\"a.png\"]}",
+   "id": "<queue-1>",
+   "images": "[\"img-1\"]",
+   "origin_conn": "conn-1",
+   "queue_id": "q1",
+   "text": "first"
+  },
+  {
+   "author_sub": "user-viewer2",
+   "chat_id": "c-machine",
+   "cli_text": "second",
+   "created_at": "<clock>",
+   "event_data": "",
+   "id": "<queue-2>",
+   "images": "",
+   "origin_conn": "conn-2",
+   "queue_id": "q2",
+   "text": "second"
+  }
+ ],
+ "waiting on a machine": {
+  "a machine with none": [],
+  "local": [
+   "c-local"
+  ],
+  "machine-1": [
+   "c-machine"
+  ],
+  "machine-1 with an unpinned session": [
+   "c-machine",
+   "c-unpinned"
+  ]
+ }
+}

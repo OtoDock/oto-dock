@@ -33,11 +33,15 @@ logger = logging.getLogger("remote-layer")
 
 def queue_frame_reader(info: "RemoteSessionInfo"):
     """Frame reader over ``info.event_queue`` for a wake-bracket capture:
-    skips synthetic markers, bumps ``last_activity`` (idle reaper), None
-    on timeout. The queue's end sentinel (the process exited on the
-    machine) answers None at once and marks the CLI dead, as the turn
-    stream does when it reads it, so ``stream_alive`` ends the bracket
-    there. The caller holds ``info.lock`` for the whole capture."""
+    skips synthetic markers and liveness lines (``liveness_only``: the
+    bracket's silent gap and the idle reaper count through them), bumps
+    ``last_activity`` (idle reaper), None on timeout. The queue's end
+    sentinel (the process exited on the machine) answers None at once and
+    marks the CLI dead, as the turn stream does when it reads it, so
+    ``stream_alive`` ends the bracket there. The caller holds ``info.lock``
+    for the whole capture."""
+    from core.layers.cli.translator import liveness_only
+
     async def _read(timeout: float) -> dict | None:
         kept = next_carried(info)
         if kept is not None:
@@ -55,7 +59,7 @@ def queue_frame_reader(info: "RemoteSessionInfo"):
             if raw is None:
                 info.cli_dead = True
                 return None
-            if isinstance(raw, dict):
+            if isinstance(raw, dict) and not liveness_only(raw):
                 info.last_activity = time.monotonic()
                 return raw
     return _read
@@ -126,7 +130,7 @@ async def capture_engine_turn(info: "RemoteSessionInfo", cm, first_frame: dict, 
     return await wake_capture.capture_wake_turn(
         info.session_id, first_frame, _read, source=source,
         alive=stream_alive(info, cm), turn_guard=engine_turn_guard(info, turn),
-        steered=_steered,
+        steered=_steered, follow=info.follow_engine,
     )
 
 
@@ -146,6 +150,7 @@ async def read_between_turns(info: "RemoteSessionInfo", cm, *, quiet_s: float,
     work or nobody's answer (``read_line_between_turns``). Returns whether
     background work ended, and the census of the lines read."""
     from core.events import wake_capture
+    from core.layers.cli.translator import liveness_only
     from core.session.background_frames import read_line_between_turns
     census: Counter[str] = Counter()
     progressed = False
@@ -161,7 +166,8 @@ async def read_between_turns(info: "RemoteSessionInfo", cm, *, quiet_s: float,
         if not isinstance(raw, dict):
             census["?"] += 1
             continue
-        info.last_activity = time.monotonic()
+        if not liveness_only(raw):
+            info.last_activity = time.monotonic()
         if wake_capture.opens_turn(raw) and not info.proxy_killed:
             census["wake_captured"] += 1
             await capture_engine_turn(info, cm, raw, source=source)
@@ -193,8 +199,8 @@ def wake_reader(info: "RemoteSessionInfo", cm) -> None:
 
 async def _reader(info: "RemoteSessionInfo", cm) -> None:
     """Reads while lines wait; ends when the session is quiet. It bumps the
-    session's activity only for a line it reads, so it keeps no idle session
-    open."""
+    session's activity only for a line it reads (never a liveness line), so
+    it keeps no idle session open."""
     while info.alive and lines_wait(info):
         async with info.lock:
             if not lines_wait(info):

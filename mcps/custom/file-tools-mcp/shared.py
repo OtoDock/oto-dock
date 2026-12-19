@@ -21,6 +21,7 @@ from typing import BinaryIO
 import httpx
 
 import safe_fs
+from _refusal import reason_of, refused
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -164,13 +165,12 @@ async def _resolve_via_proxy(path: str, writing: bool = False) -> tuple[str | No
                 "proxy resolved the path but returned no agents-relative "
                 "mapping (it is outside the synced agent tree)"
             )
-        # Surface the proxy's real reason (403 policy reject / 404 not reachable).
-        detail = ""
+        # The proxy's real reason (403 policy reject / 404 not reachable), as its sentence.
         try:
-            detail = str(resp.json().get("detail", "")).strip()
-        except (ValueError, AttributeError):
-            detail = (resp.text or "")[:200].strip()
-        return None, "", f"proxy resolve-path {resp.status_code}: {detail or '(no detail)'}"
+            body = resp.json()
+        except ValueError:
+            body = None
+        return None, "", reason_of(resp.status_code, body)
     except (httpx.HTTPError, ValueError, AttributeError) as e:
         logger.debug("resolve-path failed for '%s': %s", path, e)
         return None, "", f"resolve-path request failed: {e}"
@@ -554,6 +554,11 @@ _WRITE_OP_ADVICE = (
 # ---------------------------------------------------------------------------
 
 
+class SaveRefused(RuntimeError):
+    """The platform refused a file this call wrote: the call answers it as an
+    error, so an agent never says the file was saved."""
+
+
 async def _notify_file_written(file_path: str) -> bool:
     """Tell the proxy that we just finished writing a file.
 
@@ -563,7 +568,9 @@ async def _notify_file_written(file_path: str) -> bool:
     session the proxy pushes nothing (it answers `local: true`) and, like
     on a remote one, announces the change with `file_updated` unless the
     file still holds the bytes its newest push's document knows.
-    Fire-and-forget — the tool's success is independent of sync success.
+    Fire-and-forget — the tool's success is independent of sync success,
+    but a refusal (``ok: false`` with its sentence, or a refusing status
+    with one) raises ``SaveRefused``: the platform did not take the file.
     """
     session_id, auth = _current_session()
     if not PROXY_URL or not session_id or not auth:
@@ -576,19 +583,27 @@ async def _notify_file_written(file_path: str) -> bool:
                 json={"session_id": session_id, "path": agents_rel},
                 headers={"Authorization": auth},
             )
-            if resp.status_code == 200:
-                return bool(resp.json().get("ok"))
+            body = resp.json() if resp.content else {}
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
         logger.warning("file-written notify failed (non-fatal): %s", exc)
+        return False
+    said = isinstance(body, dict) and any(
+        isinstance(body.get(k), str) and body[k].strip() for k in ("error", "detail"))
+    if resp.status_code == 200 and isinstance(body, dict) and body.get("ok"):
+        return True
+    if said and (resp.status_code == 200 or 400 <= resp.status_code < 500):
+        raise SaveRefused(refused(f"{Path(file_path).name} was not saved.", resp))
     return False
 
 
-async def _push_preview(file_path: str, filename: str | None = None):
+async def _push_preview(file_path: str, filename: str | None = None, *, written: bool = True):
     """Push a document preview event to the dashboard via proxy hook.
 
     Also notifies the proxy that the file was written first, so a remote
     session's machine holds the new bytes before the preview, and every
-    open view of the file hears of the change.
+    open view of the file hears of the change. ``written`` False: the call
+    wrote nothing (a preview of a file as it is), so the platform's refusal
+    of a file the session may not write never stops the preview.
     """
     session_id, auth = _current_session()
     if not PROXY_URL or not session_id or not auth:
@@ -596,7 +611,11 @@ async def _push_preview(file_path: str, filename: str | None = None):
     # Flush any platform-cache write back to the remote satellite before
     # the preview loads — otherwise the dashboard's download link could
     # race with the sync and serve stale bytes.
-    await _notify_file_written(file_path)
+    try:
+        await _notify_file_written(file_path)
+    except SaveRefused:
+        if written:
+            raise
     agents_rel = _to_agents_relative(file_path)
     fname = filename or Path(file_path).name
     try:
@@ -619,6 +638,101 @@ async def _push_preview(file_path: str, filename: str | None = None):
 _PREVIEW_MAX_BYTES = int(1.5 * 1024 * 1024)
 _PREVIEW_LONG_EDGE = 2000
 
+# The deep grey modes Pillow opens a 16 or 32 bit grey picture in, and the
+# light checkerboard a preview draws transparency on.
+DEEP_GREY_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N", "F"})
+_CHECKER = ((255, 255, 255), (230, 230, 230))
+_CHECKER_PX = 8
+
+
+# The ranges a deep grey picture's values fill: 8, 10, 12, 16 and 32 bits.
+_DEPTHS = (255.0, 1023.0, 4095.0, 65535.0, 4294967295.0)
+# The modes that name the byte order a 16-bit grey picture was stored in.
+_ORDERED_GREY = frozenset({"I;16B", "I;16L", "I;16N"})
+
+
+def native_grey(img):
+    """``img`` with a 16-bit grey picture of a named byte order made
+    ``I;16``, its values and its info kept. Pillow resizes ``I;16B`` by the
+    wrong byte order, clips it at 255 when it converts it, and saves none of
+    the three as PNG, so every reader of a picture passes it here once it is
+    decoded (``images._open_image``, ``analyze_image``, a pasted picture)
+    and ``deep_grey_to_16`` before a save."""
+    if img.mode not in _ORDERED_GREY:
+        return img
+    import numpy as np
+    from PIL import Image
+
+    native = Image.fromarray(np.asarray(img).astype("<u2"))
+    native.info = dict(img.info)
+    return native
+
+
+def deep_grey_peak(img) -> float:
+    """The top of a deep grey picture's own range: 1 for an F picture whose
+    values lie in 0..1, else the smallest of 8, 10, 12, 16 or 32 bits that
+    holds its brightest value. A 12-bit scan stored in 16 bits reads as
+    12 bits, and an I picture of 0..255 as 8 bits."""
+    import numpy as np
+
+    arr = np.nan_to_num(np.asarray(img, dtype=np.float64))
+    top = float(arr.max()) if arr.size else 0.0
+    if img.mode == "F" and top <= 1.0:
+        return 1.0
+    return next((depth for depth in _DEPTHS if top <= depth), _DEPTHS[-1])
+
+
+def deep_grey_to_l(img):
+    """A grey picture of more than 8 bits as 8 bit grey, scaled from its own
+    range (``deep_grey_peak``) to 0..255, so its tones stay where they were
+    and never turn near black. A negative value clips to 0."""
+    import numpy as np
+    from PIL import Image
+
+    arr = np.nan_to_num(np.asarray(img, dtype=np.float64))
+    scale = 255.0 / deep_grey_peak(img)
+    return Image.fromarray(np.clip(np.rint(arr * scale), 0, 255).astype(np.uint8), "L")
+
+
+def deep_grey_to_16(img):
+    """A grey picture of more than 8 bits in a mode PNG keeps: values that
+    fill 8 bits as L, anything finer (an F picture of 0..1 included) as I;16
+    scaled from its own range to 0..65535. An I;16 picture keeps its values,
+    in the byte order PNG saves (``native_grey``)."""
+    import numpy as np
+    from PIL import Image
+
+    if img.mode.startswith("I;16"):
+        return native_grey(img)
+    peak = deep_grey_peak(img)
+    if peak == 255.0:
+        return deep_grey_to_l(img)
+    arr = np.nan_to_num(np.asarray(img, dtype=np.float64))
+    return Image.fromarray(np.clip(np.rint(arr * (65535.0 / peak)), 0, 65535).astype("<u2"))
+
+
+def has_transparency(img) -> bool:
+    return img.mode in ("RGBA", "LA", "PA", "RGBa", "La") or (img.mode == "P" and "transparency" in img.info)
+
+
+def preview_rgb(img):
+    """Any picture as RGB for a person's eyes: deep grey scaled to 8 bit, a
+    transparent part drawn on a light checkerboard (where a plain convert
+    would show what the transparent pixels hold, often black)."""
+    import numpy as np
+    from PIL import Image
+
+    if img.mode in DEEP_GREY_MODES:
+        img = deep_grey_to_l(img)
+    if not has_transparency(img):
+        return img.convert("RGB")
+    rgba = img.convert("RGBA")
+    rows, cols = np.indices((rgba.height, rgba.width)) // _CHECKER_PX
+    board = np.where(((rows + cols) % 2)[:, :, None] == 1, _CHECKER[1], _CHECKER[0]).astype(np.uint8)
+    out = Image.fromarray(board, "RGB")
+    out.paste(rgba, mask=rgba.getchannel("A"))
+    return out
+
 
 async def _push_image_preview(
     image_bytes: bytes, mime: str, caption: str = ""
@@ -636,7 +750,7 @@ async def _push_image_preview(
             img = Image.open(io.BytesIO(image_bytes))
             img.thumbnail((_PREVIEW_LONG_EDGE, _PREVIEW_LONG_EDGE))
             buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="JPEG", quality=85)
+            preview_rgb(img).save(buf, format="JPEG", quality=85)
             image_bytes, mime = buf.getvalue(), "image/jpeg"
         except Exception:  # noqa: BLE001  # Pillow on the tool's image raises anything from a decoder
             pass  # best-effort — an oversized preview beats none

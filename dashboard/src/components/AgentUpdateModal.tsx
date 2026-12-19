@@ -1,27 +1,31 @@
 /**
- * Update an installed community agent to its template's catalog version
- * (COMMUNITY-AGENTS-REGISTRY.md "Updates"): the plan says what is replaced
- * (still as installed), added, and kept (edited locally, the new version
- * stored beside it); the new version's apps and checks take the same
- * consent as the install dialog; the apply runs as a job whose report
- * lands here and by notification.
+ * Update an installed community agent to its template's catalog version:
+ * the plan says what is replaced (still as installed), added, and not
+ * updated (the new version stored beside it); the new version's apps and
+ * checks take the same consent as the install dialog; the apply runs as a
+ * job whose report lands here and by notification.
  */
 
 import { useEffect, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import {
+  APP_KEPT,
   useApplyTemplateUpdate,
   useTakeNewVersion,
   useTemplateUpdatePlan,
   useTemplateUpdateStatus,
   taskPinNotes,
+  SKILLS_HEADING,
+  SKILLS_UPDATED,
   TASK_PINS_HEADING,
   type TemplateUpdateKept,
   type TemplateUpdateReport,
 } from '../api/communityAgents'
 import { refusalProblems } from '../lib/http/apiJson'
+import { SCOPE_CHANGED, approvalHint, tickReachesEveryMember } from '../lib/status/templateApps'
 import TemplateApps from './common/TemplateApps'
+import { CATALOG_CHANGED, LOOK_AGAIN, PersonaPlan } from './common/TemplatePersona'
 import Dialog from './ui/Dialog'
 import Button from './ui/Button'
 import { DIALOG_PANEL } from './ui/classes'
@@ -32,9 +36,35 @@ interface Props {
   onClose: () => void
 }
 
-/** A count of pieces in words: "1 piece is", "2 pieces were". */
-function piecesWere(n: number, past: boolean): string {
-  return n === 1 ? `1 piece ${past ? 'was' : 'is'}` : `${n} pieces ${past ? 'were' : 'are'}`
+/** The heading over the files a person changed, which the update leaves. */
+export const NOT_UPDATED = 'Not updated, because you changed them:'
+/** The heading over the pieces nobody changed that the update leaves. */
+export const NOT_UPDATED_OTHER = 'Not updated:'
+/** The report's button that takes a kept file's new version. */
+export const UPDATE_THIS_FILE = 'Update this file'
+
+/** The kept reasons that mean a person changed the piece. */
+const CHANGED_REASONS = new Set<string>(['edited locally', APP_KEPT.EDITED, APP_KEPT.STOPPED])
+
+/** What a person can do about a kept piece, when there is something:
+ * an app's merge, an app's name in use, a refusal's own words. */
+function keptNote(reason: string): string {
+  if (reason === APP_KEPT.EDITED) return 'Its card offers a merge.'
+  if (reason === APP_KEPT.NAME_HELD) return 'Not added. The agent has another app with this name.'
+  if (reason.startsWith('refused: ')) return reason
+  return ''
+}
+
+/** The heading over what the update brings in its new version, and its
+ *  report's heading over what it brought. */
+export const WILL_BE_UPDATED = 'Will be updated:'
+export const UPDATED = 'Updated'
+
+/** The parts the update leaves as they are, counted in words. */
+function otherPartsUpToDate(n: number, past: boolean): string {
+  return n === 1
+    ? `1 other part ${past ? 'was' : 'is'} already up to date.`
+    : `${n} other parts ${past ? 'were' : 'are'} already up to date.`
 }
 
 export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
@@ -68,6 +98,7 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
     if (report || failed) {
       qc.invalidateQueries({ queryKey: ['community-agents'] })
       qc.invalidateQueries({ queryKey: ['agent-info', agentSlug] })
+      qc.invalidateQueries({ queryKey: ['agent-persona', agentSlug] })
     }
   }, [report, failed, qc, agentSlug])
 
@@ -87,6 +118,8 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
       await applyUpdate.mutateAsync({
         agent_slug: agentSlug,
         from_version: plan.data.from_version ?? '',
+        persona_sha256: plan.data.persona?.sha256 ?? '',
+        consent_scope: plan.data.consent_scope === 'everyone' ? 'everyone' : 'own',
         ...(approveAll && hasConsentItems
           ? {
               approve_apps: Object.fromEntries(consentApps.map(a => [a.slug, a.sig])),
@@ -105,7 +138,7 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
   const take = async (k: TemplateUpdateKept) => {
     try {
       const r = await takeNew.mutateAsync({ agent_slug: agentSlug, new_path: k.new_path })
-      setTaken(t => ({ ...t, [k.new_path]: r.status === 'replaced' ? 'taken' : r.status || 'done' }))
+      setTaken(t => ({ ...t, [k.new_path]: r.status === 'replaced' ? 'updated' : r.status || 'done' }))
     } catch (e) {
       setTaken(t => ({ ...t, [k.new_path]: `failed: ${(e as Error).message}` }))
     }
@@ -121,9 +154,35 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
       </div>
     ) : null
 
+  const keptGroup = (title: string, items: TemplateUpdateKept[], withTake: boolean, testId: string) =>
+    items.length > 0 ? (
+      <div className="mb-3" data-testid={testId}>
+        <div className="font-medium text-primary mb-1">{title}</div>
+        <ul className="list-disc pl-5 space-y-1 text-secondary">
+          {items.map((k, i) => (
+            <li key={i} data-testid="kept-row">
+              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>{k.what}</span>
+                {keptNote(k.reason) && <span className="text-tertiary">{keptNote(k.reason)}</span>}
+                {withTake && k.new_path && (
+                  taken[k.new_path]
+                    ? <span className="text-2xs text-tertiary">{taken[k.new_path]}</span>
+                    : (
+                      <Button type="button" onClick={() => take(k)} disabled={takeNew.isPending}>
+                        {UPDATE_THIS_FILE}
+                      </Button>
+                    )
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null
+
   const keptList = (all: TemplateUpdateKept[], withTake: boolean) => {
-    const items = all.filter(k => k.reason !== 'removed locally')
     const removed = all.filter(k => k.reason === 'removed locally')
+    const rest = all.filter(k => k.reason !== 'removed locally')
     return (<>
     {removed.length > 0 && (
       <div className="mb-3" data-testid="removed-list">
@@ -133,31 +192,8 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
         </ul>
       </div>
     )}
-    {items.length > 0 ? (
-      <div className="mb-3">
-        <div className="font-medium text-primary mb-1">
-          Kept as you have them{withTake ? ', with the new version stored beside each' : ', with the new version to be stored beside each'}
-        </div>
-        <ul className="space-y-1 text-secondary">
-          {items.map((k, i) => (
-            <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1" data-testid="kept-row">
-              <span>{k.what}</span>
-              <span className="text-tertiary">· {k.reason}</span>
-              {k.path && <code className="text-2xs text-tertiary">{k.path}</code>}
-              {withTake && k.new_path && (
-                taken[k.new_path]
-                  ? <span className="text-2xs text-tertiary">{taken[k.new_path]}</span>
-                  : (
-                    <Button type="button" onClick={() => take(k)} disabled={takeNew.isPending}>
-                      Take the new version
-                    </Button>
-                  )
-              )}
-            </li>
-          ))}
-        </ul>
-      </div>
-    ) : null}
+    {keptGroup(NOT_UPDATED, rest.filter(k => CHANGED_REASONS.has(k.reason)), withTake, 'kept-changed')}
+    {keptGroup(NOT_UPDATED_OTHER, rest.filter(k => !CHANGED_REASONS.has(k.reason)), withTake, 'kept-other')}
     </>)
   }
 
@@ -167,14 +203,15 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
         <div className="text-xs" data-testid="update-report">
           <p className="text-sm text-primary mb-3">
             Updated to <strong>{report.to_version}</strong>.
-            {report.unchanged ? ` ${piecesWere(report.unchanged, true)} already current.` : ''}
+            {report.unchanged ? ` ${otherPartsUpToDate(report.unchanged, true)}` : ''}
           </p>
-          {list('Replaced', report.replaced)}
+          {list(UPDATED, report.replaced)}
           {list('Added', report.added)}
           {keptList(report.kept, true)}
           {list('App releases waiting for approval on their cards', report.pending_apps)}
           {list('Checks offered, not mandatory', report.offered_checks)}
           {report.mcps?.requested?.length ? list('MCPs waiting for an admin', report.mcps.requested) : null}
+          {report.skills?.moved?.length ? list(SKILLS_UPDATED, report.skills.moved) : null}
           {report.notes?.length ? list('Notes', report.notes) : null}
           {list(TASK_PINS_HEADING, taskPinNotes(report))}
           {(report.members?.user_setup_kept ?? 0) > 0 && (
@@ -216,30 +253,30 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
       <div className="text-xs">
         <p className="text-sm text-primary mb-3">
           <strong>{p.display_name}</strong> {p.from_version || 'unknown'} → <strong>{p.to_version}</strong>
-          {!p.has_baseline && (
-            <span className="block text-tertiary mt-1">
-              This agent was installed before updates existed, so nothing is replaced. Every piece is kept, with the new version stored beside it. What the new version adds is added.
-            </span>
-          )}
         </p>
-        {list('Will be replaced, unchanged since the install', p.replaced)}
+        {list(WILL_BE_UPDATED, p.replaced)}
         {list('Will be added', p.added)}
         {keptList(p.kept, false)}
-        {p.unchanged > 0 && <p className="text-tertiary mb-3">{piecesWere(p.unchanged, false)} already current.</p>}
+        {p.persona && <PersonaPlan persona={p.persona} />}
+        {p.unchanged > 0 && <p className="text-tertiary mb-3">{otherPartsUpToDate(p.unchanged, false)}</p>}
         {p.mcps?.new?.length ? list('MCPs the new version needs', p.mcps.new) : null}
+        {p.skills?.moves?.length ? list(SKILLS_HEADING, p.skills.moves) : null}
         {list(TASK_PINS_HEADING, taskPinNotes(p))}
 
         {hasConsentItems && (
           <div className="rounded-card border border-subtle p-3" data-testid="update-consent">
             <TemplateApps
+              // A plan fetched again with another scope opens its details anew.
+              key={p.consent_scope}
               apps={consentApps}
               checks={consentChecks}
+              detailsOpen={tickReachesEveryMember(p.consent_scope === 'everyone' ? 'everyone' : 'own', consentApps)}
               approval={{
                 checked: approveAll,
                 onChange: setApproveAll,
                 scope: p.consent_scope === 'everyone' ? 'everyone' : 'own',
                 testId: 'update-consent-checkbox',
-                hint: 'Unticked, each new app release waits for approval on its card. Each check stays offered, not mandatory.',
+                hint: approvalHint('update'),
               }}
             />
           </div>
@@ -267,7 +304,15 @@ export default function AgentUpdateModal({ open, agentSlug, onClose }: Props) {
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
           {body()}
-          {error && <p className="text-xs text-status-danger-fg mt-3">{error}</p>}
+          {error && (
+            <p className="text-xs text-status-danger-fg mt-3 flex flex-wrap items-center gap-2">
+              {error}
+              {(error === CATALOG_CHANGED || error === SCOPE_CHANGED) && (
+                <Button size="xs" onClick={() => { setError(null); void plan.refetch() }}
+                  data-testid="update-look-again">{LOOK_AGAIN}</Button>
+              )}
+            </p>
+          )}
         </div>
         <div className="shrink-0 flex justify-end gap-2 px-5 py-3 border-t border-subtle">
           <Button size="md" onClick={onClose}>

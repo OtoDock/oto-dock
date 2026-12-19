@@ -55,6 +55,7 @@ PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
 SESSION_ID = os.environ.get("OTO_SESSION_ID", "")
 
 import app_tools
+from _refusal import refused
 from _tool_args import ToolArgs
 from app_tools import (
     MAX_UI_HTML_BYTES,
@@ -624,7 +625,7 @@ async def _handle_display_images(arguments: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         return [TextContent(
             type="text",
-            text=f"Error posting gallery: HTTP {e.response.status_code} — {e.response.text[:200]}",
+            text=f"Error posting gallery: {refused('The images were not shown.', e.response)}",
         )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error posting gallery: {e}")]
@@ -690,7 +691,7 @@ async def _handle_send_file(arguments: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         return [TextContent(
             type="text",
-            text=f"Error sending file: HTTP {e.response.status_code} — {e.response.text[:200]}",
+            text=f"Error sending file: {refused('The file was not sent.', e.response)}",
         )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(
@@ -734,6 +735,11 @@ async def _handle_send_url(arguments: dict) -> list[TextContent]:
             text=f"Link sent to user: [{title}]({url})",
         )]
 
+    except httpx.HTTPStatusError as e:
+        return [TextContent(
+            type="text",
+            text=f"Error sending URL: {refused('The link was not sent.', e.response)}",
+        )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(
             type="text",
@@ -780,7 +786,7 @@ async def _handle_display_media(arguments: dict, media_kind: str) -> list[TextCo
     except httpx.HTTPStatusError as e:
         return [TextContent(
             type="text",
-            text=f"Error displaying {media_kind}: HTTP {e.response.status_code} — {e.response.text[:200]}",
+            text=f"Error displaying {media_kind}: {refused(f'The {media_kind} was not shown.', e.response)}",
         )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error displaying {media_kind}: {e}")]
@@ -854,7 +860,7 @@ async def _handle_display_ui(arguments: dict) -> list[TextContent]:
     except httpx.HTTPStatusError as e:
         return [TextContent(
             type="text",
-            text=f"Error displaying UI artifact: HTTP {e.response.status_code} — {e.response.text[:200]}",
+            text=f"Error displaying UI artifact: {refused('The artifact was not saved or shown.', e.response)}",
         )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error displaying UI artifact: {e}")]

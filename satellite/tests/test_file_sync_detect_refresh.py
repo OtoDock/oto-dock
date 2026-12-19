@@ -3,7 +3,7 @@
 The bug: ``file_sync.detect_changes`` was returning the diff between the
 agent_dir and the snapshot, but NOT refreshing the snapshot afterwards.
 Combined with the session lifecycle (snapshot taken ONCE at session
-``prepare``, only mutated by ``apply_file_push``), this meant every
+``prepare``, only mutated by the platform's pushes), this meant every
 end-of-turn scan re-reported every file the session had ever modified.
 
 User-visible symptom: after a few turns the satellite's send queue
@@ -27,6 +27,8 @@ import os
 
 import pytest
 
+from satellite._vendored import file_hash, sync_rules
+from satellite.tests.push_now import push_now
 from satellite.transport import file_sync as _file_sync
 from satellite.transport.file_sync import (
     compute_manifest,
@@ -326,14 +328,14 @@ def test_windows_hashes_every_file(tmp_path, monkeypatch):
     the turn-end scan must all see the files there."""
     import hashlib
 
-    from satellite.transport.file_sync import _hash_file
+    from satellite._vendored.file_hash import hash_path
     _windows_os(monkeypatch)
     agent = tmp_path
     (agent / "workspace").mkdir()
     (agent / "workspace" / "a.txt").write_text("v1")
     expected = "sha256:" + hashlib.sha256(b"v1").hexdigest()
 
-    assert _hash_file(agent / "workspace" / "a.txt") == expected
+    assert hash_path(agent / "workspace" / "a.txt") == expected
     snap = snapshot_agent_dir(agent)
     assert snap == {"workspace/a.txt": expected}
     assert [e["path"] for e in compute_manifest(agent)] == ["workspace/a.txt"]
@@ -569,12 +571,35 @@ def test_only_the_persons_folders_sync_under_an_engine_home(tmp_path):
                 "users/alice/.claude/bin", "users/alice/.claude/prompts/p.md",
                 "workspace/.codex/state/s.json", "workspace/.codex/commands/c.md",
                 "workspace/.codex/models_cache.json"):
-        assert _file_sync.is_unsynced_engine_home_path(rel), rel
+        assert sync_rules.is_unsynced_engine_home_path(rel), rel
     for rel in ("users/alice/.claude/skills", "users/alice/.claude/skills/x/SKILL.md",
                 "users/alice/.claude/commands/d.md", "workspace/.codex/prompts/q.md",
                 "workspace/repo/.claude/commands/deploy.md", "users/alice/notes.md",
                 "workspace/.claude", "users/alice/.codex"):
-        assert not _file_sync.is_unsynced_engine_home_path(rel), rel
+        assert not sync_rules.is_unsynced_engine_home_path(rel), rel
+
+
+@pytest.mark.parametrize("scope", ["Workspace", "USERS/alice"])
+def test_a_scope_folder_recased_on_a_folding_computer_is_still_an_engine_homes(tmp_path, monkeypatch, scope):
+    """A person re-cased ``workspace`` (or ``users``) on a computer whose file
+    system folds names: the walk knows the engine home there by layout's rule
+    for names on that computer, so the CLI's own files are never listed and
+    the platform never scrubs them. The same rule refuses a push there."""
+    from satellite import config
+    from satellite.sessions.host_paths import _under_engine_home
+    monkeypatch.setattr(config, "HOST", config.of(config.DARWIN))
+    for rel in (f"{scope}/.claude/notes-of-the-cli.json", f"{scope}/.claude/bin/gh",
+                f"{scope}/.claude/Skills/s/SKILL.md", f"{scope}/notes.md"):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    expected = {f"{scope}/.claude/Skills/s/SKILL.md", f"{scope}/notes.md"}
+    assert set(snapshot_agent_dir(tmp_path)) == expected
+    assert {e["path"] for e in compute_manifest(tmp_path)} == expected
+    assert _under_engine_home(f"{scope}/.claude/history.jsonl", "agent_tree", tmp_path)
+    assert not _under_engine_home(f"{scope}/.claude/skills/s/SKILL.md", "agent_tree", tmp_path)
+    monkeypatch.setattr(config, "HOST", config.of(config.LINUX))
+    assert f"{scope}/.claude/notes-of-the-cli.json" in snapshot_agent_dir(tmp_path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="links stand in for junctions on POSIX")
@@ -592,7 +617,7 @@ def test_a_sessions_home_never_syncs_nor_what_its_links_reach(tmp_path):
     assert set(snapshot_agent_dir(tmp_path)) == {"users/alice/.claude/skills/x/SKILL.md"}
     for rel in (f"users/alice/.claude/own/{sid}/.credentials.json",
                 f"users/alice/.claude/own/{sid}/skills/x/SKILL.md", "workspace/.claude/own"):
-        assert _file_sync.is_unsynced_engine_home_path(rel), rel
+        assert sync_rules.is_unsynced_engine_home_path(rel), rel
 
 
 def test_the_per_session_mcp_config_copies_never_sync(tmp_path):
@@ -658,14 +683,14 @@ def test_snapshot_hash_cache_skips_rehash(tmp_path, monkeypatch):
         _os.utime(f, (old, old))
 
     calls = {"n": 0}
-    real = fs._hash_fd
+    real = file_hash.hash_fd
 
     def _counting(fd):
         calls["n"] += 1
         return real(fd)
 
-    monkeypatch.setattr(fs, "_hash_fd", _counting)
-    fs._HASH_CACHE.clear()
+    monkeypatch.setattr(file_hash, "hash_fd", _counting)
+    fs.HASHES.entries.clear()
 
     snapshot_agent_dir(agent)
     assert calls["n"] == 2  # cold
@@ -681,21 +706,21 @@ def test_hash_cache_keeps_the_raw_digest_and_primes_tolerantly(tmp_path):
     from satellite.transport import file_sync as fs
     f = tmp_path / "f.bin"
     f.write_bytes(b"content")
-    fs._HASH_CACHE.clear()
+    fs.HASHES.entries.clear()
     fs.prime_hash_cache(f, "sha256:" + "ab" * 32)
-    entry = fs._HASH_CACHE[str(f)]
-    assert isinstance(entry[3], bytes) and len(entry[3]) == 32
+    entry = fs.HASHES.entries[str(f)]
+    assert isinstance(entry[4], bytes) and len(entry[4]) == 32
     fs.prime_hash_cache(f, "not-a-hash")  # never raises, never poisons
-    assert fs._HASH_CACHE[str(f)][3] == bytes.fromhex("ab" * 32)
-    fs._HASH_CACHE.clear()
+    assert fs.HASHES.entries[str(f)][4] == bytes.fromhex("ab" * 32)
+    fs.HASHES.entries.clear()
     import os as _os
     import time as _time
     old = _time.time() - 60
     _os.utime(f, (old, old))
     st = _os.lstat(f)
-    assert fs._hash_listed(str(tmp_path), f.name, f, st, 100) == fs._hash_file(f)
-    assert fs._hash_listed(str(tmp_path), f.name, f, st, 100) == fs._hash_file(f)  # the hit answers the text form
-    assert fs._HASH_CACHE_MAX >= 200_000
+    assert fs._hash_listed(str(tmp_path), f.name, f, st, 100) == file_hash.hash_path(f)
+    assert fs._hash_listed(str(tmp_path), f.name, f, st, 100) == file_hash.hash_path(f)  # the hit answers the text form
+    assert file_hash.MAX_ENTRIES >= 200_000
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
@@ -821,7 +846,7 @@ def test_a_listed_file_is_opened_with_no_link_on_its_way_whatever_its_folder_che
         yield from real_walk(top, *a, **kw)
         yield str(agent / "workspace" / "sub"), [], ["secret.txt"]
     monkeypatch.setattr(file_sync.os, "walk", _listed_before_the_swap)
-    monkeypatch.setattr(file_sync, "_folder_refused", lambda root, rel: None)
+    monkeypatch.setattr(file_sync, "_folder_refused", lambda root, rel: (None, None))
     assert snapshot_agent_dir(agent) == {}
     monkeypatch.setattr(file_sync, "snapshot_agent_dir",
                         lambda d: {"workspace/sub/secret.txt": "sha256:" + "0" * 64})
@@ -841,10 +866,9 @@ def test_a_file_swapped_at_its_name_with_its_size_and_time_kept_is_hashed_again(
     """Another file renamed onto the name with the same size and the first
     one's time is a different file: the snapshot reads it again."""
     import hashlib
-    from collections import OrderedDict
 
     from satellite.transport import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agent"
     (agent / "workspace").mkdir(parents=True)
     st = _backdated(agent / "workspace" / "doc.txt", b"aaaa")
@@ -859,15 +883,13 @@ def test_a_file_swapped_at_its_name_with_its_size_and_time_kept_is_hashed_again(
 def test_a_hash_read_while_the_file_changed_is_never_remembered(tmp_path, monkeypatch):
     """A file that changes while it is hashed leaves nothing in the cache,
     so the next snapshot reads it again."""
-    from collections import OrderedDict
-
     from satellite.transport import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agent"
     (agent / "workspace").mkdir(parents=True)
     doc = agent / "workspace" / "doc.txt"
     _backdated(doc, b"aaaa")
-    real = file_sync._hash_fd
+    real = file_hash.hash_fd
     hashed: list = []
 
     def _grows_while_hashed(fd):
@@ -877,9 +899,9 @@ def test_a_hash_read_while_the_file_changed_is_never_remembered(tmp_path, monkey
             with open(doc, "ab") as fh:
                 fh.write(b"b")
         return digest
-    monkeypatch.setattr(file_sync, "_hash_fd", _grows_while_hashed)
+    monkeypatch.setattr(file_hash, "hash_fd", _grows_while_hashed)
     snapshot_agent_dir(agent)
-    assert str(doc) not in file_sync._HASH_CACHE
+    assert str(doc) not in file_sync.HASHES.entries
     snapshot_agent_dir(agent)
     assert len(hashed) == 2
 
@@ -927,12 +949,10 @@ def test_an_unchanged_tree_opens_no_file_where_the_two_inodes_differ(tmp_path, m
     """The cache compares the listing's status with a listing's status, never
     with the open file's: on a Windows-shaped host whose open file reports
     another inode, a second scan of an unchanged tree still opens nothing."""
-    from collections import OrderedDict
-
     from satellite.transport import file_sync
     _windows_os(monkeypatch)
     _fstat_with_another_inode(monkeypatch)
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agent"
     (agent / "workspace").mkdir(parents=True)
     for name in ("a.txt", "b.txt", "c.txt"):
@@ -950,10 +970,8 @@ def test_an_unchanged_tree_opens_no_file_where_the_two_inodes_differ(tmp_path, m
 
 
 def test_a_file_changed_between_its_listing_and_its_read_is_never_remembered(tmp_path, monkeypatch):
-    from collections import OrderedDict
-
     from satellite.transport import file_sync
-    monkeypatch.setattr(file_sync, "_HASH_CACHE", OrderedDict())
+    monkeypatch.setattr(file_sync, "HASHES", file_hash.HashCache())
     agent = tmp_path / "agent"
     (agent / "workspace").mkdir(parents=True)
     doc = agent / "workspace" / "doc.txt"
@@ -966,7 +984,7 @@ def test_a_file_changed_between_its_listing_and_its_read_is_never_remembered(tmp
         return real(root, rel, path, cap)
     monkeypatch.setattr(file_sync, "_open_listed", _grows_before_the_read)
     snapshot_agent_dir(agent)
-    assert str(doc) not in file_sync._HASH_CACHE
+    assert str(doc) not in file_sync.HASHES.entries
 
 
 def test_a_push_refreshed_during_the_scan_keeps_its_hash(tmp_path, monkeypatch):
@@ -1008,17 +1026,17 @@ def _agent_with_two_files(tmp_path):
 
 
 def _push_lands(monkeypatch, agent, snap, msg, *, before_walk: bool):
-    """The satellite's own ``apply_file_push`` with the session's snapshot,
+    """The satellite's own writer (``push_now``) with the session's snapshot,
     run whole between two steps of the scan, as the event loop runs it
     beside the scan's thread."""
     real = _file_sync.snapshot_agent_dir
 
     def _walk(d):
         if before_walk:
-            _file_sync.apply_file_push(agent, msg, snapshots=[snap])
+            push_now(agent, msg, snapshots=[snap])
             return real(d)
         current = real(d)
-        _file_sync.apply_file_push(agent, msg, snapshots=[snap])
+        push_now(agent, msg, snapshots=[snap])
         return current
     monkeypatch.setattr(_file_sync, "snapshot_agent_dir", _walk)
     return real
@@ -1101,7 +1119,7 @@ def test_a_scan_inside_a_push_never_reports_the_push(tmp_path, monkeypatch, msg,
     agent = _agent_with_two_files(tmp_path)
     snap = snapshot_agent_dir(agent)
     reports = _scan_inside(monkeypatch, step, agent, snap, after=after)
-    _file_sync.apply_file_push(agent, msg, snapshots=[snap])
+    push_now(agent, msg, snapshots=[snap])
     monkeypatch.undo()
     assert reports == [[]]
     assert detect_changes(agent, snap) == []
@@ -1121,8 +1139,8 @@ def test_a_push_that_fails_leaves_the_baseline_as_it_was(tmp_path, monkeypatch, 
     def _fails(*a, **kw):
         raise PermissionError(13, "refused")
     monkeypatch.setattr(safe_fs, step, _fails)
-    with pytest.raises(PermissionError):
-        _file_sync.apply_file_push(agent, msg, snapshots=[snap])
+    outcome = push_now(agent, msg, snapshots=[snap])
+    assert outcome.status == "error" and "PermissionError" in outcome.fields["error"]
     monkeypatch.undo()
     assert snap == before
     (agent / "workspace" / "doc.txt").write_text("changed on the machine")
@@ -1233,10 +1251,10 @@ def test_a_scan_inside_a_chunked_pushs_commit_never_reports_the_push(tmp_path, m
     snap = snapshot_agent_dir(agent)
     rel, data = "workspace/doc.txt", b"from the platform, in pieces"
     full = "sha256:" + hashlib.sha256(data).hexdigest()
-    _file_sync.apply_file_push(agent, {"path": rel, "action": "write_chunk", "chunk_index": 0,
+    push_now(agent, {"path": rel, "action": "write_chunk", "chunk_index": 0,
                                        "content_b64": base64.b64encode(data[:10]).decode()}, snapshots=[snap])
     reports = _scan_inside(monkeypatch, "commit_partial", agent, snap, after=after)
-    _file_sync.apply_file_push(agent, {"path": rel, "action": "write_chunk", "chunk_index": 1,
+    push_now(agent, {"path": rel, "action": "write_chunk", "chunk_index": 1,
                                        "content_b64": base64.b64encode(data[10:]).decode(), "hash": full},
                                snapshots=[snap])
     monkeypatch.undo()
@@ -1256,7 +1274,7 @@ def test_a_push_marks_and_settles_every_session_of_the_agent(tmp_path, monkeypat
     agent = _agent_with_two_files(tmp_path)
     one, two = snapshot_agent_dir(agent), snapshot_agent_dir(agent)
     reports = _scan_inside(monkeypatch, step, agent, two, after=True)
-    _file_sync.apply_file_push(agent, msg, snapshots=[one, two])
+    push_now(agent, msg, snapshots=[one, two])
     monkeypatch.undo()
     assert reports == [[]]
     assert one == two and _file_sync._PUSHING not in two.values()
@@ -1290,7 +1308,7 @@ def test_a_pushs_mark_waits_for_the_baselines_lock(tmp_path):
     before = dict(snap)
     msg = _write_msg("workspace/doc.txt", b"from the platform")
     with _file_sync._baseline_lock:
-        push = threading.Thread(target=_file_sync.apply_file_push, args=(agent, msg),
+        push = threading.Thread(target=push_now, args=(agent, msg),
                                 kwargs={"snapshots": [snap]})
         push.start()
         push.join(0.5)
@@ -1345,7 +1363,7 @@ def test_a_delete_pushed_after_the_scan_read_a_change_of_that_file_is_never_sent
     def _delete_lands_after_the_read(root, rel, path):
         out = real(root, rel, path)
         if rel == "workspace/doc.txt":
-            _file_sync.apply_file_push(agent, {"path": rel, "action": "delete"}, snapshots=[snap])
+            push_now(agent, {"path": rel, "action": "delete"}, snapshots=[snap])
         return out
     monkeypatch.setattr(_file_sync, "_read_inline", _delete_lands_after_the_read)
     first = detect_changes(agent, snap)
@@ -1410,3 +1428,83 @@ def test_a_close_that_is_removing_holds_back_a_start_of_the_same_file(tmp_path, 
     assert (agent / "users" / "alice" / "cfg" / "settings.json").exists()
     session_files.wipe_agent_files("s-2")
     assert not (agent / "users" / "alice" / "cfg" / "settings.json").exists()
+
+
+def test_a_manifest_entry_names_its_time_as_a_whole_number(tmp_path):
+    """``mtime_ns`` beside ``mtime``: the time a push's stat names, with no
+    rounding through seconds."""
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    doc = agent / "workspace" / "doc.txt"
+    doc.write_bytes(b"one")
+    os.utime(doc, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+    [entry] = compute_manifest(agent)
+    assert entry["mtime_ns"] == 1_700_000_000_123_456_789 == os.lstat(doc).st_mtime_ns
+    assert type(entry["mtime_ns"]) is int and entry["mtime"] == os.lstat(doc).st_mtime
+
+
+def _folding_stat(monkeypatch, top):
+    """``os.stat`` beneath ``top`` as a disk that folds names answers it: a name
+    finds the entry stored under any case of it."""
+    real = os.stat
+
+    def stat(path, *a, **kw):
+        text = os.fspath(path)
+        if isinstance(text, str) and text.startswith(f"{top}/"):
+            at, parts = str(top), text[len(str(top)) + 1:].split("/")
+            for part in parts:
+                names = os.listdir(at) if os.path.isdir(at) else []
+                at = os.path.join(at, next((n for n in names if n.casefold() == part.casefold()), part))
+            text = at
+        return real(text, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", stat)
+
+
+def test_a_rename_by_case_sends_the_old_names_delete_first(tmp_path, monkeypatch):
+    """The old name still finds the file, which the walk lists under its new
+    spelling alone: the old name's delete goes before the new name's write."""
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    (agent / "workspace" / "Report.md").write_bytes(b"one")
+    (agent / "workspace" / "other.md").write_bytes(b"two")
+    snap = snapshot_agent_dir(agent)
+    (agent / "workspace" / "Report.md").rename(agent / "workspace" / "report.md")
+    _folding_stat(monkeypatch, agent)
+    assert os.stat(agent / "workspace" / "Report.md").st_size == 3
+    changes = detect_changes(agent, snap)
+    assert [(c["path"], c["action"]) for c in changes] == [
+        ("workspace/Report.md", "delete"), ("workspace/report.md", "write")]
+    assert sorted(snap) == ["workspace/other.md", "workspace/report.md"]
+    assert detect_changes(agent, snap) == []
+
+
+def test_a_twin_that_leaves_the_list_on_a_disk_that_tells_case_apart_is_no_delete(tmp_path, monkeypatch):
+    """Two names that differ by case are two files on a disk that tells case
+    apart. One grows past the size limit and leaves the scan's list, still
+    there: no change is reported."""
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    a, b = agent / "workspace" / "Data.csv", agent / "workspace" / "data.csv"
+    a.write_bytes(b"one")
+    b.write_bytes(b"two")
+    snap = snapshot_agent_dir(agent)
+    assert sorted(snap) == ["workspace/Data.csv", "workspace/data.csv"]
+    a.write_bytes(b"x" * 64)
+    monkeypatch.setattr(_file_sync, "max_file_size", lambda: 16)
+    assert detect_changes(agent, snap) == []
+    assert a.read_bytes() == b"x" * 64
+
+
+@pytest.mark.parametrize("size", [3, _file_sync.CHUNK_THRESHOLD + 1], ids=["inline", "large"])
+def test_every_write_a_scan_reports_names_its_size_and_time(tmp_path, size):
+    """The platform records them as the machine's stat of the copy."""
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    snap = snapshot_agent_dir(agent)
+    doc = agent / "workspace" / "doc.bin"
+    doc.write_bytes(b"x" * size)
+    os.utime(doc, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+    [change] = detect_changes(agent, snap)
+    assert (change["size"], change["mtime_ns"]) == (size, 1_700_000_000_123_456_789)
+    assert ("content_b64" in change) is (size == 3)

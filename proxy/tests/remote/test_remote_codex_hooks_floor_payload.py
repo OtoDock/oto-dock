@@ -95,6 +95,21 @@ class TestCodexHooksFloorPayload:
         claude = await _build(layer, _config(execution_path="claude-code-cli"), "claude-code-cli")
         assert "LESSSECURE" not in claude["env"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interactive", [False, True], ids=["chat", "terminal"])
+    async def test_a_sign_out_on_the_machine_ends_that_sessions_sign_in_alone(self, layer, interactive):
+        """A paired computer's Codex start carries the setting a platform
+        start does (``codex.env.LOCAL_SIGN_OUT``): a ``/logout`` typed in its
+        terminal, or run as the agent's command, asks no one to end the
+        account's token."""
+        from core.layers.codex.env import LOCAL_SIGN_OUT
+        turn_back = {"CODEX_REVOKE_TOKEN_URL_OVERRIDE": "https://auth.openai.com/oauth/revoke"}
+        payload = await _build(layer, _config(client_type="dashboard", permission_mode="default",
+                                              interactive=interactive, extra_env=turn_back))
+        assert {k: payload["env"].get(k) for k in LOCAL_SIGN_OUT} == LOCAL_SIGN_OUT
+        claude = await _build(layer, _config(execution_path="claude-code-cli"), "claude-code-cli")
+        assert not set(LOCAL_SIGN_OUT) & set(claude["env"])
+
 
 class TestCodexAttendedFloorPayload:
     """An attended chat: ``codex_attended_floor`` makes the satellite trust

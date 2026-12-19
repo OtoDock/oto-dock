@@ -84,9 +84,8 @@ def grant_refusal(scopes: list[str], subscription_type: str) -> str:
     if sub_type:
         what += f"; subscription type {sub_type}"
     return (
-        "This Anthropic account granted Console (API) access only "
-        f"({what}), not a Claude subscription — Claude Code would answer "
-        "every turn with \"Not logged in\". Connect an account that has a "
+        "This sign-in gave only Console API access, not a Claude subscription: "
+        f"{what}. Claude Code cannot sign in with it. Connect an account that has a "
         "Claude subscription, or add this account's API key as an API-key "
         "credential instead."
     )

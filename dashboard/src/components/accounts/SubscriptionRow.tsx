@@ -10,6 +10,7 @@ import { fetchSigningSecret, mcpStateMark, type WebhookSubscription } from '../.
 import { isRelayDelivery } from './useDeleteWithConfirm'
 import { BADGE_BASE, BADGE_TONE } from '../ui/classes'
 import { copyOrSay } from '../../lib/copyText'
+import { Badge } from '../ui/SettingsControls'
 
 export function SubscriptionRow({
   sub,
@@ -60,7 +61,7 @@ export function SubscriptionRow({
           )}
           {isRelay && (
             <span className={`${BADGE_BASE} ${BADGE_TONE.info}`}>
-              {/* plain-sentences: allow: the operator keeps this pill's words as they are */}
+              {/* plain-sentences: allow: this pill keeps its words as they are */}
               via OtoDock
             </span>
           )}
@@ -155,10 +156,7 @@ export function ScopePill({
 }) {
   const isAgent = sub.scope === 'service'
   return (
-    <span
-      className={`${BADGE_BASE} ${BADGE_TONE[isAgent ? 'agent' : 'neutral']}`}
-      title={isAgent ? `Created for agent ${sub.agent ?? ''}` : 'Your personal subscription'}
-    >
+    <span className={`${BADGE_BASE} ${BADGE_TONE[isAgent ? 'agent' : 'neutral']}`}>
       {isAgent ? `Agent ${agentLabel || sub.agent || ''}` : 'Personal'}
     </span>
   )
@@ -167,11 +165,7 @@ export function ScopePill({
 export function McpStatePill({ state }: { state: WebhookSubscription['mcp_state'] }) {
   const mark = mcpStateMark(state)
   if (!mark) return null
-  return (
-    <span className={`${BADGE_BASE} ${BADGE_TONE.warning}`} title={mark.why} data-testid="subscription-mcp-state">
-      {mark.note}
-    </span>
-  )
+  return <Badge variant="warning" testId="subscription-mcp-state" info={mark.why}>{mark.note}</Badge>
 }
 
 export function StatusPill({ status }: { status: WebhookSubscription['status'] }) {

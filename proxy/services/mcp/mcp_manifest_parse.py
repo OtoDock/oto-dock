@@ -29,6 +29,7 @@ from services.mcp.mcp_manifest_blocks import (  # noqa: F401
     _busy_endpoint,
     _declared_env_names,
     _declares_token_folder,
+    _jobs,
     _parse_agent_context,
     _parse_builder_block,
     _parse_costs_block,
@@ -70,6 +71,7 @@ from services.mcp.mcp_manifest_types import (
     SkillDef,
     SystemRequirements,
     _parse_companion_app,
+    own_settings,
 )
 from services.mcp.mcp_validate_oauth import _validate_oauth_services
 from services.mcp.mcp_validate_webhooks import _validate_webhooks_block
@@ -80,6 +82,14 @@ from services.mcp.mcp_validate_webhooks import _validate_webhooks_block
 # symlink by its target. Windows forms are refused on every host because the
 # same manifest is synced to satellites of every platform.
 SKILL_FILE_MAX_LEN = 512
+# The longest skill that loads in every chat: a core tool's card, and a
+# skill of a tool that does not ship with the platform (past it, it loads
+# when needed). The catalog's lint holds a template's persona to the same
+# number.
+ALWAYS_MAX_BYTES = 4500
+#: The (tool, skill) pairs the bound made load when needed in this process,
+#: for the start's one notice to the admins (``skill_bound.tell_admins``).
+BOUNDED: set[tuple[str, str]] = set()
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # A PyPI distribution name (``server.source_build`` entries).
@@ -181,6 +191,27 @@ def resolve_skill_file(mcp_dir: Path, rel: str) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
+def _bounded_loading(loading: str, tool: str, skill_id: str, sk: dict, mcp_dir: Path) -> str:
+    """The loading of a skill: an always-loaded one of a tool that does not
+    ship with the platform (decided by its folder, never its ``category``)
+    loads when needed past ``ALWAYS_MAX_BYTES``. A skill with no description
+    could never be picked when needed, so it keeps loading in every chat
+    (the one exception, logged)."""
+    if loading != "always" or ships_with_platform(mcp_dir):
+        return loading
+    text = read_skill_file(mcp_dir, sk["file"])
+    if text is None or len(text.encode("utf-8")) <= ALWAYS_MAX_BYTES:
+        return "always"
+    if not str(sk.get("description") or "").strip():
+        logger.warning("%s: skill %r is longer than %d bytes but has no description, so it still "
+                       "loads in every chat", tool, skill_id, ALWAYS_MAX_BYTES)
+        return "always"
+    logger.info("%s: skill %r is longer than %d bytes, so it loads when needed", tool, skill_id,
+                ALWAYS_MAX_BYTES)
+    BOUNDED.add((tool, skill_id))
+    return "on_demand"
+
+
 def read_skill_file(mcp_dir: Path, rel: str) -> str | None:
     """The text of the skill file ``rel`` names (:func:`resolve_skill_file`'s
     answer, where an honest link inside the folder lands), read beneath the
@@ -274,6 +305,7 @@ def _parse_manifest(manifest_path: Path) -> McpManifest | None:
         port=srv_data.get("port", 0),
         health_endpoint=srv_data.get("health_endpoint", ""),
         busy_endpoint=_busy_endpoint(srv_data, data.get("name", manifest_path.parent.name)),
+        jobs=_jobs(srv_data, data.get("name", manifest_path.parent.name)),
         url_template=srv_data.get("url_template", ""),
         proxy_callbacks=bool(srv_data.get("proxy_callbacks", False)),
         service_name=_service_name(srv_data.get("service_name", ""), data.get("name", "")),
@@ -292,12 +324,17 @@ def _parse_manifest(manifest_path: Path) -> McpManifest | None:
     exit_data = cred_data.get("exit")
     app_cred_fields = oauth_data.get("app_credential_fields", []) if oauth_data else []
 
+    # Which settings each person may set (``own_settings``): a mark that may
+    # not stand is dropped here too, and a 2.0 credentials field read as a
+    # mark leaves the credentials fields.
+    own = own_settings(data)
     credentials = CredentialConfig(
         type=cred_data.get("type", "none"),
         label=cred_data.get("label", ""),
         description=cred_data.get("description", ""),
-        fields=cred_data.get("fields", []),
-        server_config_fields=cred_data.get("server_config_fields", []),
+        fields=[f for f in cred_data.get("fields", [])
+                if not (isinstance(f, dict) and isinstance(f.get("key"), str)
+                        and f["key"] in own.from_credentials)],
         service_account=cred_data.get("service_account", False),
         has_service_account=cred_data.get("service_account", False),
         oauth=oauth_data,
@@ -318,7 +355,8 @@ def _parse_manifest(manifest_path: Path) -> McpManifest | None:
             input_type=cf.get("input_type", "text"),
             default=cf.get("default", ""),
             required=cf.get("required", False),
-            user_overridable=cf.get("user_overridable", False),
+            user_overridable=isinstance(cf["key"], str) and cf["key"] in own.keys,
+            description=cf["description"] if isinstance(cf.get("description"), str) else "",
         ))
 
     # Skills. Fail closed per-skill, not per-manifest: a bad skill entry is
@@ -368,6 +406,7 @@ def _parse_manifest(manifest_path: Path) -> McpManifest | None:
                 sorted(VALID_SKILL_LOADING), SKILL_LOADING_DEFAULT,
             )
             loading = SKILL_LOADING_DEFAULT
+        loading = _bounded_loading(loading, str(data.get("name") or mcp_dir.name), skill_id, sk, mcp_dir)
         audience = sk.get("audience", "") or ""
         if skill_audience_error(audience) is not None:
             # Fail closed: a skill meant for a tier must not reach everyone

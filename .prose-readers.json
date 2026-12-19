@@ -1,0 +1,844 @@
+{
+  "_comment": "The sentences of the server that no person reads, so the writing check leaves them alone: an agent does, whoever wrote what it is about (builder), or a program. Each file, or each of its functions, with the count. A sentence this list does not name is a person's.",
+  "proxy/adapters/phone.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/api/agent_data/memory.py": {
+    "_DEMOTION": ["agent", 1],
+    "_FOLDER_AWAY": ["agent", 1],
+    "_LINKED_FOLDER": ["agent", 1],
+    "_require_mcp_caller": ["agent", 2],
+    "_scope_unavailable": ["agent", 1],
+    "_session_scopes": ["agent", 3],
+    "memory_op": ["agent", 5]
+  },
+  "proxy/api/agents/conversations.py": {
+    "_session_of": ["agent", 1],
+    "_tool_reader": ["agent", 2],
+    "record_conversation": ["agent", 1],
+    "tool_read_conversation": ["agent", 1]
+  },
+  "proxy/api/agents/discovery.py": {
+    "complete_agent_setup": ["agent", 5]
+  },
+  "proxy/api/agents/file_access.py": {
+    "_SessionGrant.check": ["agent", 7]
+  },
+  "proxy/api/agents/session_reload.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/api/apps/app_actions.py": {
+    "_delivery_caller": ["builder", 2],
+    "_run_action": ["builder", 8, ["076d1f16", "07d106fe", "282f5794", "29a09a02", "31c9ca73", "506b3cf8", "834c7c4c", "a1dbd898"]],
+    "_step_caller": ["builder", 1],
+    "_validate_action_args": ["builder", 1],
+    "route_app_press": ["builder", 2],
+    "run_app_action": ["builder", 2],
+    "run_app_actions_batch": ["builder", 4],
+    "run_app_actions_batch._one": ["builder", 2]
+  },
+  "proxy/api/apps/app_bindings.py": {
+    "*": ["builder", 35]
+  },
+  "proxy/api/apps/app_egress.py": {
+    "*": ["builder", 10]
+  },
+  "proxy/api/apps/app_inbound.py": {
+    "*": ["builder", 6]
+  },
+  "proxy/api/apps/app_media.py": {
+    "_INCOMPLETE": ["program", 1],
+    "_refused": ["builder", 2],
+    "server_media_call": ["builder", 4]
+  },
+  "proxy/api/apps/app_outside.py": {
+    "check_outside_method": ["builder", 1],
+    "outside_caller": ["builder", 3, ["64394613", "a3efcb9c", "bac44380"]]
+  },
+  "proxy/api/apps/app_proxy.py": {
+    "_agent_caller": ["builder", 3],
+    "_check_placed_export": ["builder", 3],
+    "_notify_from_handler": ["builder", 2],
+    "_row_or_404_any": ["builder", 1],
+    "_viewer_behind": ["builder", 6],
+    "_writer": ["builder", 4],
+    "asset_response": ["builder", 1],
+    "caller_from_token": ["builder", 2],
+    "client_asset": ["builder", 1],
+    "inflight_delivery": ["builder", 3],
+    "platform_method": ["builder", 15],
+    "proxy_api": ["builder", 1],
+    "push_rest": ["builder", 1],
+    "state_rest": ["builder", 2],
+    "verify_render_token": ["program", 1]
+  },
+  "proxy/api/apps/apps.py": {
+    "_catalog_entry": ["builder", 2],
+    "call_catalog_method": ["builder", 1],
+    "cut_and_point": ["agent", 1],
+    "method_gate": ["builder", 1],
+    "read_app_state": ["builder", 1],
+    "read_catalog_feed": ["builder", 2],
+    "read_catalog_feed._load": ["builder", 1]
+  },
+  "proxy/api/audio/audio.py": {
+    "_read_capped": ["agent", 1],
+    "transcribe_audio": ["agent", 5],
+    "tts_generate": ["agent", 7],
+    "tts_voices": ["agent", 2],
+    "tts_voices_search": ["agent", 1]
+  },
+  "proxy/api/auth/license_push.py": {
+    "*": ["program", 10]
+  },
+  "proxy/api/auth/platform.py": {
+    "get_license_in_force": ["program", 1]
+  },
+  "proxy/api/cards/actions_self_config.py": {
+    "_check_fit": ["agent", 2]
+  },
+  "proxy/api/checks/checks.py": {
+    "_session_chat": ["agent", 2],
+    "attach": ["agent", 2],
+    "detach": ["agent", 2],
+    "run_now": ["agent", 1]
+  },
+  "proxy/api/events/subscriptions.py": {
+    "_reject_on_behalf": ["agent", 1]
+  },
+  "proxy/api/hooks/app_deploy.py": {
+    "*": ["agent", 20]
+  },
+  "proxy/api/hooks/artifacts.py": {
+    "*": ["agent", 12]
+  },
+  "proxy/api/hooks/credentials.py": {
+    "*": ["agent, program", 22]
+  },
+  "proxy/api/hooks/lifecycle.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/api/hooks/listen.py": {
+    "*": ["agent", 13]
+  },
+  "proxy/api/hooks/paths.py": {
+    "*": ["agent", 9]
+  },
+  "proxy/api/hooks/permission.py": {
+    "PLAN_CANCELLED_REASON": ["agent", 1],
+    "_PLAN_REFUSAL": ["agent", 1],
+    "_ToolCall.dashboard": ["agent", 1, ["c3cca50f"]],
+    "_ToolCall.no_context": ["agent", 1],
+    "_ToolCall.plan_exit": ["agent", 1],
+    "_ToolCall.refused_without_review": ["agent", 1],
+    "_ToolCall.unattended": ["agent", 1],
+    "hook_permission": ["agent", 1],
+    "outside_floor": ["agent", 4],
+    "unattended_floor": ["agent", 2]
+  },
+  "proxy/api/hooks/pins.py": {
+    "_file_pin_candidates": ["agent", 2],
+    "_file_pin_scope": ["agent", 3],
+    "_find_app_row": ["agent", 3],
+    "_release_page": ["agent", 1],
+    "_require_shared_pin_authority": ["agent", 1],
+    "_resolve_pin_visibility": ["agent", 3],
+    "hook_app_list": ["agent", 1],
+    "hook_app_open": ["agent", 10],
+    "hook_app_open._placed_for": ["agent", 1],
+    "hook_app_pin": ["agent", 12],
+    "hook_app_push": ["agent", 1],
+    "hook_app_rollback": ["agent", 1],
+    "hook_app_state": ["agent", 1],
+    "hook_app_unpin": ["agent", 1],
+    "hook_file_pin": ["agent", 6],
+    "hook_file_unpin": ["agent", 2],
+    "push_row": ["agent", 1]
+  },
+  "proxy/api/hooks/preview.py": {
+    "*": ["agent", 3]
+  },
+  "proxy/api/hooks/questions.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/api/hooks/routing.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/api/hooks/tool_start.py": {
+    "*": ["program", 2]
+  },
+  "proxy/api/hooks/usage.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/api/internal/internal.py": {
+    "*": ["program", 13]
+  },
+  "proxy/api/internal/metrics.py": {
+    "*": ["program", 20]
+  },
+  "proxy/api/mcp/agent_mcps.py": {
+    "_require_session_editor_tier": ["agent", 2],
+    "get_agent_ssh_hosts": ["agent", 2]
+  },
+  "proxy/api/mcp/community.py": {
+    "list_agent_mcp_requests": ["agent", 2]
+  },
+  "proxy/api/mcp/gateway.py": {
+    "*": ["agent", 6]
+  },
+  "proxy/api/mcp/local_templates.py": {
+    "*": ["agent", 31]
+  },
+  "proxy/api/mcp/tool_jobs.py": {
+    "_held": ["agent", 1],
+    "_session_caller": ["agent", 1],
+    "collected_tool_job": ["agent", 1],
+    "kept_tool_job": ["agent", 1]
+  },
+  "proxy/api/media/collabora_proxy.py": {
+    "*": ["program", 2]
+  },
+  "proxy/api/media/document_downloads.py": {
+    "verify_convert_token": ["program", 1]
+  },
+  "proxy/api/media/images.py": {
+    "*": ["agent, program", 10]
+  },
+  "proxy/api/media/wopi_access.py": {
+    "_open_wopi_regular": ["program", 1],
+    "_wopi_claims": ["program", 1],
+    "_wopi_path_of": ["program", 1]
+  },
+  "proxy/api/media/wopi_files.py": {
+    "*": ["program", 6]
+  },
+  "proxy/api/media/wopi_proof.py": {
+    "*": ["program", 4]
+  },
+  "proxy/api/meetings/meetings.py": {
+    "START_AGENTS": ["agent", 1],
+    "START_BELOW_EDITOR": ["agent", 1],
+    "START_PERSONAL": ["agent", 1],
+    "_check_participants": ["agent", 4],
+    "_host": ["agent", 2],
+    "_participant_named": ["agent", 3],
+    "_refuse_while_updating": ["agent", 1],
+    "_scope_refusal": ["agent", 1],
+    "create_meeting": ["agent", 8],
+    "end_meeting_endpoint": ["agent", 2],
+    "leave_meeting_endpoint": ["agent", 1],
+    "propose_conclude_endpoint": ["agent", 1],
+    "start_meeting_endpoint": ["agent", 1]
+  },
+  "proxy/api/notebook/notebook.py": {
+    "_poster": ["agent", 1],
+    "_require_session": ["agent", 1]
+  },
+  "proxy/api/notifications/notifications.py": {
+    "create_notification": ["agent", 1, ["b8d6be1f"]]
+  },
+  "proxy/api/phone/call_control.py": {
+    "*": ["agent", 8]
+  },
+  "proxy/api/phone/phone_relay.py": {
+    "*": ["agent", 25]
+  },
+  "proxy/api/phone/phone_usage.py": {
+    "*": ["program", 2]
+  },
+  "proxy/api/public/description.py": {
+    "*": ["builder", 1]
+  },
+  "proxy/api/remote/chat_placement.py": {
+    "agent_move": ["agent", 2],
+    "move_chat_route": ["agent", 1]
+  },
+  "proxy/api/remote/compute_machines.py": {
+    "compute_host_answer": ["program", 1]
+  },
+  "proxy/api/remote/remote_machines.py": {
+    "self_uninstall_notify": ["program", 2]
+  },
+  "proxy/api/sessions/sessions.py": {
+    "*": ["agent, program", 8]
+  },
+  "proxy/api/settings/settings.py": {
+    "NO_PERSON_SIGNED_IN": ["agent", 1]
+  },
+  "proxy/api/sharing/external.py": {
+    "_gate": ["builder", 1],
+    "_json_only": ["builder", 1],
+    "_link_caller": ["builder", 1],
+    "_require_challenge": ["builder", 2],
+    "_run_link_action": ["builder", 3],
+    "share_action": ["builder", 1],
+    "share_actions_batch": ["builder", 2],
+    "share_actions_batch._one": ["builder", 1],
+    "share_api": ["builder", 1],
+    "share_client_asset": ["builder", 1]
+  },
+  "proxy/api/tasks/continuations.py": {
+    "*": ["agent", 9]
+  },
+  "proxy/api/tasks/delegation.py": {
+    "CALLS_ARE_READ_FENCED": ["agent", 1],
+    "LANE_WORKS_AS_AGENT": ["agent", 1],
+    "LANE_WORKS_AS_PERSON": ["agent", 1],
+    "_continue_model_change": ["agent", 1],
+    "_provider_change_blocker": ["agent", 1],
+    "_require_delegation_enabled": ["agent", 1],
+    "_spawn": ["agent", 2],
+    "adopt_project": ["agent", 3],
+    "attach_result_files": ["agent", 4],
+    "list_delegation_sessions": ["agent", 2],
+    "peek_delegation_session": ["agent", 2],
+    "send_files": ["agent", 3],
+    "spawn_delegate": ["agent", 3]
+  },
+  "proxy/api/tasks/tasks.py": {
+    "cancel_run._judge": ["agent", 1],
+    "create_scheduled_task": ["agent", 2]
+  },
+  "proxy/app.py": {
+    "dashboard_legacy_redirect": ["program", 1]
+  },
+  "proxy/auth/automations.py": {
+    "_OF_KIND": ["agent", 3, ["43b24a1e", "56e8b802", "fbed13e0"]],
+    "_SENTENCES": ["agent", 1, ["7bc4a8de"]]
+  },
+  "proxy/auth/check_call.py": {
+    "*": ["agent", 11]
+  },
+  "proxy/auth/external_endpoints.py": {
+    "CALLBACK_OUTSIDE_DETAIL": ["agent", 1],
+    "EXTERNAL_BLOCKED_DETAIL": ["agent", 1],
+    "FIELD_REFUSED": ["agent", 1],
+    "PERSON_ROUTES_DETAIL": ["agent", 1],
+    "SESSION_DEAD_DETAIL": ["agent", 1],
+    "SESSION_ROUTE_DETAIL": ["agent", 1],
+    "WRAPUP_BLOCKED_DETAIL": ["agent", 1]
+  },
+  "proxy/auth/git_reads.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/auth/github_reach.py": {
+    "COMPARE_REFUSED": ["agent", 1],
+    "GH_SHOWS_TOKEN": ["agent", 1],
+    "GH_UNREADABLE": ["agent", 1],
+    "LINKS_REFUSED": ["agent", 1],
+    "METHOD_REFUSED": ["agent", 1],
+    "PATH_REFUSED": ["agent", 1],
+    "SEARCH_ADDRESS": ["agent", 1],
+    "SEARCH_CONTROL": ["agent", 1],
+    "SEARCH_OWN_WORD": ["agent", 1],
+    "UNREADABLE": ["agent", 1],
+    "_EVERY_CHANGE": ["agent", 1],
+    "_WIDENING_SENTENCE": ["agent", 1],
+    "_gh_owner_missing": ["agent", 1],
+    "_gh_search_refusal": ["agent", 1],
+    "_judge_call": ["agent", 3],
+    "_judge_message": ["agent", 1],
+    "_names_none": ["agent", 1],
+    "_only": ["agent", 2],
+    "_reads_only": ["agent", 2],
+    "helper_too_old": ["agent", 1],
+    "instructions_line": ["agent", 3],
+    "judge_gh": ["agent", 6],
+    "judge_request": ["agent", 1],
+    "list_search_fault": ["agent", 2],
+    "outside_sentence": ["agent", 1],
+    "push_refused": ["agent", 1],
+    "read_only_sentence": ["agent", 1]
+  },
+  "proxy/auth/lan_check.py": {
+    "*": ["program", 1]
+  },
+  "proxy/auth/oauth_providers/__init__.py": {
+    "*": ["builder", 1]
+  },
+  "proxy/auth/path_policy.py": {
+    "*": ["agent", 48]
+  },
+  "proxy/auth/path_prompt.py": {
+    "*": ["agent", 42]
+  },
+  "proxy/auth/path_shell.py": {
+    "*": ["agent", 30]
+  },
+  "proxy/auth/path_shell_floor.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/auth/path_shell_hosts.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/auth/path_shell_powershell.py": {
+    "*": ["agent", 14]
+  },
+  "proxy/auth/path_shell_segments.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/auth/providers/__init__.py": {
+    "_GATE_DETAIL": ["agent", 2],
+    "session_bound_to._bound": ["agent", 1]
+  },
+  "proxy/auth/render_principal.py": {
+    "*": ["program", 1]
+  },
+  "proxy/auth/webhook_providers/__init__.py": {
+    "*": ["builder", 1]
+  },
+  "proxy/config.py": {
+    "get_agent_dir": ["builder", 1]
+  },
+  "proxy/configuration/prompts.py": {
+    "*": ["agent", 13]
+  },
+  "proxy/core/config/phone_config_builder.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/config/task_config_builder.py": {
+    "continue_refused": ["agent", 1]
+  },
+  "proxy/core/credentials/exit_relay.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/credentials/mcp_broker.py": {
+    "*": ["program", 1]
+  },
+  "proxy/core/credentials/mcp_gateway.py": {
+    "*": ["agent", 10]
+  },
+  "proxy/core/events/pump_bg_monitors.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/core/events/task_producer.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/events/turn_ending.py": {
+    "TurnEnding.callback_note": ["agent", 14]
+  },
+  "proxy/core/layers/cli/translator.py": {
+    "*": ["program", 1]
+  },
+  "proxy/core/layers/codex/capabilities.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/layers/codex/helpers.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/core/layers/direct/builtins.py": {
+    "*": ["agent", 18]
+  },
+  "proxy/core/layers/direct/files.py": {
+    "*": ["agent", 19]
+  },
+  "proxy/core/layers/direct/mcp.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/core/layers/direct/session.py": {
+    "_gate_tool_calls": ["agent", 1],
+    "run_direct_stream": ["program", 1, ["1b0040f6"]]
+  },
+  "proxy/core/layers/direct/tool_catalog.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/remote/remote_file_flow.py": {
+    "clash_reason": ["agent", 3],
+    "held_reason": ["agent", 1]
+  },
+  "proxy/core/remote/satellite_http_tunnel.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/core/remote/tool_relay.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/sandbox/session_config_dir.py": {
+    "_write_in_place": ["program", 1]
+  },
+  "proxy/core/sandbox/skills_materializer.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/session/engine_prompts.py": {
+    "_REVIEW_LIMIT_MESSAGE": ["agent", 1],
+    "answer_frame": ["agent", 1]
+  },
+  "proxy/core/session/sibling_awareness.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/core/session/start_context.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/core/stdio_path_interceptor.py": {
+    "*": ["agent", 10]
+  },
+  "proxy/hooks/permission_gate.py": {
+    "*": ["agent", 3]
+  },
+  "proxy/hooks/session_text.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/middleware.py": {
+    "SESSION_OUTSIDE_DETAIL": ["agent", 1],
+    "_origin_refusal": ["program", 1],
+    "_service_key_refusal": ["program", 1]
+  },
+  "proxy/services/agents/repository_instructions.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/apps/app_folders.py": {
+    "*": ["builder", 19]
+  },
+  "proxy/services/apps/app_guide.py": {
+    "NOTE": ["agent", 1]
+  },
+  "proxy/services/apps/app_json.py": {
+    "*": ["builder", 100]
+  },
+  "proxy/services/apps/app_lint.py": {
+    "*": ["agent", 19]
+  },
+  "proxy/services/apps/app_lint_brand.py": {
+    "*": ["agent", 9]
+  },
+  "proxy/services/apps/app_lint_text.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/apps/app_lint_words.py": {
+    "*": ["agent", 6]
+  },
+  "proxy/services/apps/app_media_store.py": {
+    "STILL_COPYING": ["builder", 1]
+  },
+  "proxy/services/apps/app_render.py": {
+    "*": ["agent", 7]
+  },
+  "proxy/services/apps/app_supervisor.py": {
+    "_pump._say_dropped": ["builder", 1]
+  },
+  "proxy/services/apps/call_rate.py": {
+    "*": ["builder", 1]
+  },
+  "proxy/services/apps/catalog.py": {
+    "*": ["builder", 6]
+  },
+  "proxy/services/apps/headless_exec.py": {
+    "execute_app_tool": ["builder", 3]
+  },
+  "proxy/services/apps/item_chats.py": {
+    "*": ["agent", 8]
+  },
+  "proxy/services/apps/manifest.py": {
+    "GRADED_OVER_CAP": ["agent", 1],
+    "OWNER_MAY_NOT_RUN": ["builder", 1],
+    "_check_list": ["builder", 6],
+    "_check_value": ["builder", 9],
+    "_fire_task_target_error": ["agent", 3],
+    "_graded_names": ["agent", 3],
+    "_min_role": ["agent", 2],
+    "_platform_entry": ["agent", 2],
+    "_send_prompt_entry": ["agent", 3],
+    "_target_refusal": ["builder", 4],
+    "floor_reason": ["builder", 1],
+    "validate_actions": ["agent", 17],
+    "validate_args": ["builder", 3],
+    "validate_args_schema": ["agent", 11]
+  },
+  "proxy/services/apps/outside_reach.py": {
+    "NOT_OPEN": ["builder", 1],
+    "_log_line": ["builder", 1],
+    "_release_app_json": ["builder", 2],
+    "validate_reach": ["builder", 7]
+  },
+  "proxy/services/apps/person_render.py": {
+    "*": ["agent", 11]
+  },
+  "proxy/services/apps/release_hold.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/apps/releases.py": {
+    "_walk_sized": ["builder", 7],
+    "copy_tree": ["builder", 4, ["111c0206", "59d6025c", "965afe29", "e540c9a4"]],
+    "cut_release": ["builder", 2],
+    "tree_root": ["builder", 1]
+  },
+  "proxy/services/cards/cards.py": {
+    "TOO_MANY_OPEN": ["agent", 1],
+    "draw": ["agent", 10]
+  },
+  "proxy/services/cards/lists.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/services/cards/status.py": {
+    "NO_SUCH_LIST": ["agent", 1],
+    "ONE_DO_BUTTON": ["agent", 1],
+    "TEXT_TOO_LONG": ["agent", 1],
+    "TITLE_TOO_LONG": ["agent", 1],
+    "TOO_LARGE": ["agent", 1]
+  },
+  "proxy/services/checks/evaluator.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/services/checks/kinds/judge_kind.py": {
+    "*": ["agent", 3]
+  },
+  "proxy/services/checks/render.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/community/community_agents_catalog.py": {
+    "fetch_entries_into": ["agent", 1]
+  },
+  "proxy/services/community/mcp_install_rules.py": {
+    "*": ["builder", 10]
+  },
+  "proxy/services/community/template_app_seeder.py": {
+    "restore": ["agent", 1]
+  },
+  "proxy/services/containers/door.py": {
+    "SENTENCE_FAILED": ["agent", 1],
+    "SENTENCE_IMAGE": ["agent", 1],
+    "SENTENCE_LOST": ["agent", 1],
+    "SENTENCE_MEMORY": ["agent", 1],
+    "SENTENCE_OFF": ["agent", 1],
+    "SENTENCE_SILENT": ["agent", 1],
+    "SENTENCE_STARTING": ["agent", 1],
+    "_run_service_wake": ["agent", 1],
+    "step": ["agent", 2]
+  },
+  "proxy/services/containers/door_jobs.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/services/delegation/file_transfer.py": {
+    "*": ["agent", 32]
+  },
+  "proxy/services/delegation/result_files.py": {
+    "*": ["agent", 13]
+  },
+  "proxy/services/delegation/spawn_authz.py": {
+    "_refuse_zero_cap": ["agent", 1],
+    "authorize_spawn": ["agent", 11],
+    "check_delegation_chain": ["agent", 2],
+    "check_spawn_cap": ["agent", 3]
+  },
+  "proxy/services/infra/external_data.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/infra/path_confinement.py": {
+    "join_under": ["builder", 1]
+  },
+  "proxy/services/mcp/account_context.py": {
+    "EVENT_ACCOUNT_GONE": ["agent", 1],
+    "EVENT_ACCOUNT_KEPT": ["agent", 1],
+    "TEAM_FLOOR": ["agent", 1],
+    "_RUN_TAIL": ["agent", 1],
+    "_SWITCH_TAIL": ["agent", 1],
+    "_agents_tool_line": ["agent", 1],
+    "whose_accounts_line": ["agent", 1]
+  },
+  "proxy/services/mcp/compose_rewrite.py": {
+    "_checked_services": ["builder", 4],
+    "_harden_service": ["builder", 2],
+    "_pick_pull_target": ["builder", 1],
+    "_pick_target_service": ["builder", 1],
+    "_plan_pull_compose": ["builder", 2, ["193eb11b", "f5da7cc6"]],
+    "_reject_compose_labels": ["builder", 1],
+    "_reject_foreign_env_file": ["builder", 1],
+    "_reject_interpolation": ["builder", 2],
+    "_reject_manifest_volume_declarations": ["builder", 4],
+    "_reject_platform_volume": ["builder", 1],
+    "_reject_reserved_name": ["builder", 1],
+    "_rewrite_volumes": ["builder", 3],
+    "transform_compose_dict": ["builder", 1]
+  },
+  "proxy/services/mcp/dynamic_providers.py": {
+    "*": ["agent", 15]
+  },
+  "proxy/services/mcp/mcp_agent_skills.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/mcp/mcp_manifest_blocks.py": {
+    "*": ["builder", 105]
+  },
+  "proxy/services/mcp/mcp_manifest_parse.py": {
+    "*": ["builder", 20]
+  },
+  "proxy/services/mcp/mcp_manifest_types.py": {
+    "_parse_companion_app": ["builder", 4],
+    "own_settings": ["builder", 3]
+  },
+  "proxy/services/mcp/mcp_validate_oauth.py": {
+    "*": ["builder", 87]
+  },
+  "proxy/services/mcp/mcp_validate_webhooks.py": {
+    "*": ["builder", 99]
+  },
+  "proxy/services/mcp/outside_picks.py": {
+    "session_apps": ["agent", 1]
+  },
+  "proxy/services/mcp/result_files.py": {
+    "*": ["agent", 9]
+  },
+  "proxy/services/mcp/team_line.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/services/mcp/tool_limits.py": {
+    "prompt_section": ["agent", 1]
+  },
+  "proxy/services/media/audio_service.py": {
+    "provider_error_message": ["agent", 2]
+  },
+  "proxy/services/meetings/meeting_context.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/services/meetings/meeting_sessions.py": {
+    "_start_participant": ["program", 1]
+  },
+  "proxy/services/memory/memory_file.py": {
+    "DATE_REMINDER": ["agent", 1],
+    "_beneath": ["agent", 1],
+    "_check_caps_for_write": ["agent", 6],
+    "_read_text": ["agent", 2],
+    "op_delete": ["agent", 2],
+    "op_insert": ["agent", 1],
+    "op_rename": ["agent", 1],
+    "op_str_replace": ["agent", 1],
+    "op_view": ["agent", 2],
+    "split_virtual_path": ["agent", 2],
+    "validate_rel": ["agent", 2]
+  },
+  "proxy/services/memory/memory_nudge.py": {
+    "*": ["agent", 1]
+  },
+  "proxy/services/notebook/entries.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/services/notebook/notebook_prompt.py": {
+    "*": ["agent", 9]
+  },
+  "proxy/services/notebook/posting.py": {
+    "*": ["agent", 14]
+  },
+  "proxy/services/path_policy_v2.py": {
+    "*": ["agent", 34]
+  },
+  "proxy/services/path_roles.py": {
+    "AGENT_CHECKS_REFUSED": ["agent", 1]
+  },
+  "proxy/services/phone/call_control.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/services/phone/in_session_calls.py": {
+    "*": ["agent", 2]
+  },
+  "proxy/services/phone/wrapup.py": {
+    "_DAEMON_OPENING": ["agent", 1],
+    "record_from_session": ["agent", 2],
+    "render_transcript": ["agent", 2]
+  },
+  "proxy/services/remote/chat_move.py": {
+    "resume_nudge": ["agent", 1]
+  },
+  "proxy/services/remote/chat_reload.py": {
+    "A_CALL": ["agent", 1],
+    "DELEGATED_WORK": ["agent", 1],
+    "FRESH_NUDGE": ["agent", 1],
+    "LIMIT_NUDGE": ["agent", 1],
+    "MOVING": ["agent", 1],
+    "NOBODY": ["agent", 1],
+    "NOT_DRIVER": ["agent", 1],
+    "NOT_EDITOR": ["agent", 1],
+    "NO_CHOICE": ["agent", 1],
+    "NO_RUN": ["agent", 1],
+    "ONLY_A_CHAT": ["agent", 1],
+    "RUN_TERMINAL": ["agent", 1],
+    "VOICE_IN_USE": ["agent", 1],
+    "_bound": ["agent", 2],
+    "_choices": ["agent", 3],
+    "resume_nudge": ["agent", 1]
+  },
+  "proxy/services/remote/compute_pairing.py": {
+    "address_refusal": ["program", 2],
+    "image_refusal": ["program", 4]
+  },
+  "proxy/services/scheduler/continue_pass.py": {
+    "CONTINUE_WORDS": ["agent", 1],
+    "MACHINE_WORDS": ["agent", 1],
+    "_CUT_CALL": ["agent", 1],
+    "words": ["agent", 2]
+  },
+  "proxy/services/scheduler/delivery.py": {
+    "SECOND_COPY": ["agent", 1]
+  },
+  "proxy/services/scheduler/interactive.py": {
+    "*": ["agent", 3]
+  },
+  "proxy/services/scheduler/lanes.py": {
+    "LANE_MACHINE_AWAY": ["agent", 1],
+    "LANE_NOT_TAKEN_UP": ["agent", 1],
+    "LANE_STILL_BUSY": ["agent", 1],
+    "MODEL_TERMINAL_OPEN": ["agent", 1],
+    "missing_report_note": ["agent", 1]
+  },
+  "proxy/services/title_generator.py": {
+    "*": ["agent", 5]
+  },
+  "proxy/services/tool_jobs/jobs.py": {
+    "_go": ["agent", 1],
+    "_note_text": ["agent", 1],
+    "_say": ["agent", 2],
+    "_wake_text": ["agent", 2]
+  },
+  "proxy/services/webhooks/relay_notices.py": {
+    "receive": ["program", 5]
+  },
+  "proxy/services/webhooks/webhook_dispatcher.py": {
+    "*": ["program", 17]
+  },
+  "proxy/storage/files/disk_floor.py": {
+    "*": ["program", 2]
+  },
+  "proxy/storage/identity/credential_keys.py": {
+    "*": ["program", 3]
+  },
+  "proxy/storage/remote_store.py": {
+    "mint_compute_secret": ["program", 1]
+  },
+  "proxy/ws/dashboard_cancelled.py": {
+    "*": ["agent", 4]
+  },
+  "proxy/ws/dashboard_chat_send.py": {
+    "ChatSendMixin._handle_app_action": ["builder", 3],
+    "ChatSendMixin._handle_artifact_interaction": ["builder", 4]
+  },
+  "proxy/ws/dashboard_chat_support.py": {
+    "ChatSupportMixin._process_attachments": ["agent", 2]
+  },
+  "proxy/ws/dashboard_dispatch.py": {
+    "ClientMessageDispatcher._on_app_action": ["builder", 4],
+    "ClientMessageDispatcher._on_artifact_interaction": ["builder", 4]
+  },
+  "proxy/ws/duplex.py": {
+    "*": ["program", 3]
+  },
+  "proxy/ws/duplex_attach.py": {
+    "on_teardown_resume": ["agent", 1]
+  },
+  "proxy/ws/phone.py": {
+    "*": ["program", 5]
+  },
+  "proxy/ws/phone_attach.py": {
+    "*": ["program", 5]
+  },
+  "proxy/ws/phone_management.py": {
+    "*": ["program", 2]
+  },
+  "proxy/ws/satellite.py": {
+    "_admitted_machine": ["program", 4],
+    "_refuse_first_frame": ["program", 2],
+    "_ws_satellite_handler": ["program", 14, ["17d4c312", "2df9b91a", "44d2f7e0", "533c4a41", "911052fb", "9823a35c", "9c86d8fd", "a1973d5c", "a9bd8f3a", "adca8d3f", "ca3fce81", "de73cac4", "e18a5e14", "efcff94c"]],
+    "compute_link_refusal": ["program", 6],
+    "ws_satellite_handler": ["program", 1]
+  },
+  "proxy/ws/wire_events.py": {
+    "RESUME_TEXT": ["agent", 1]
+  }
+}

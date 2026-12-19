@@ -7,6 +7,7 @@ opaque person and never the number."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from api.apps.app_proxy import Caller, _refuse
@@ -23,8 +24,8 @@ _outside_picks_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 def _outside_apps_now(agent: str) -> tuple[str, ...]:
     """The apps ``agent`` opens to outside people now (``outside_picks.load``:
-    each picked, approved, opening a method to them and reading no folder
-    they may not see). Synchronous."""
+    each picked, approved, with a release that has a list and a method open
+    to them). Synchronous."""
     from services.mcp import outside_picks
     now = time.monotonic()
     cached = _outside_picks_cache.get(agent)
@@ -82,10 +83,14 @@ async def outside_caller(payload: dict, row: dict) -> Caller:
                   extra={"outside": sid, "channel": channel, "person": person})
 
 
-def check_outside_method(row: dict, path: str) -> None:
+async def check_outside_method(row: dict, path: str) -> None:
     """An outside person's session reaches the methods its app opens to
-    them: the first path segment an exported method floored ``external``."""
-    from services.apps import manifest as _mf
+    them: an app whose serving release opens anything to outside people
+    (``outside_reach``), and the first path segment an exported method
+    floored ``external``."""
+    from services.apps import manifest as _mf, outside_reach
+    if await asyncio.to_thread(outside_reach.admit, row, outside_reach.METHOD):
+        raise _refuse(404, "not open to outside people")
     entry = _mf.exported_method(row, path)
     if entry is None or entry.get("min_role") != _mf.OUTSIDE_FLOOR:
         raise _refuse(404, "not open to outside people")

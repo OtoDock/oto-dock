@@ -97,3 +97,24 @@ describe('the chat page feeds the line', () => {
     expect(page).toContain('platformUpdating={platformUpdating}')
   })
 })
+
+
+describe('the line of a shared chat\'s running turn', () => {
+  it('says whose turn runs, nearest the composer, and nothing when none does', () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const line = 'Maria is working in this chat. Please wait until the agent has finished.'
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <ChatBanners {...QUIET} chatId="c1" platformUpdating={false} turnLine={line} />
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText(line)).toBeTruthy()
+    rerender(
+      <QueryClientProvider client={qc}>
+        <ChatBanners {...QUIET} chatId="c1" platformUpdating={false} turnLine="" />
+      </QueryClientProvider>,
+    )
+    expect(screen.queryByText(line)).toBeNull()
+  })
+})
+

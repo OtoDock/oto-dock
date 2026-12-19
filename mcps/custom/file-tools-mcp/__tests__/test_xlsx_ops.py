@@ -64,6 +64,21 @@ def test_bad_links_are_refused(tmp_path, op, words):
     assert words in msg and not f.exists()
 
 
+@pytest.mark.parametrize("name", ["report.xls", "report.ods", "report.csv", "report"])
+def test_a_new_workbook_under_another_kind_s_name_is_refused(tmp_path, name):
+    f = tmp_path / name
+    msg = _write(f, [{"op": "write_cells", "sheet": "Sheet", "data": [[1]]}])
+    assert msg == (f"Nothing saved: {f} was not created. write_xlsx makes Excel workbooks, and {name} is not a "
+                   f"workbook's name. Save it as report.xlsx.")
+    assert not f.exists()
+
+
+def test_a_new_workbook_under_a_workbook_s_name_is_made(tmp_path):
+    for name in ("book.xlsx", "BOOK2.XLSX", "plan.xltx"):
+        assert _write(tmp_path / name, [{"op": "write_cells", "sheet": "Sheet", "data": [[1]]}]).startswith(
+            "Workbook saved"), name
+
+
 def test_a_coloured_cell_keeps_its_colour_when_linked(tmp_path):
     f = tmp_path / "coloured.xlsx"
     _write(f, [{"op": "write_cells", "cells": [{"cell": "A1", "value": "go"}]},
@@ -501,3 +516,16 @@ def test_a_sheet_added_later_takes_the_workbooks_paper(tmp_path):
     wb.save(mixed)
     _write(mixed, [{"op": "create_sheet", "name": "Later"}])
     assert openpyxl.load_workbook(mixed)["Later"].page_setup.paperSize is None
+
+
+def test_the_catalogue_keeps_its_operations_in_their_order():
+    """One list holds every operation: the workbook's own first, then the
+    modules' that add theirs, in the order the help shows them."""
+    import excel
+    from formats.xlsx import annotations, csv_import, inventory, printing
+
+    names = list(excel.CATALOG.ops)
+    tail = [spec.name for spec in (*annotations.OPS, *csv_import.OPS, *inventory.OPS, *printing.OPS)]
+    assert names[0] == "create_sheet"
+    assert names[-len(tail):] == tail
+    assert len(names) == len(set(names)) == len(excel._OP_SPECS)

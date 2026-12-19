@@ -44,7 +44,7 @@ class TestMatches:
 
     def test_case_insensitive(self):
         assert _limit_notice("YOU'VE HIT YOUR SESSION LIMIT") is not None
-        # Claude Code's usage-credits wording of the limit notice (first met live 2026-10-04).
+        # Claude Code's usage-credits wording of the limit notice.
         assert _limit_notice("You're out of usage credits. Switch to another model, "
                              "or manage usage credits at claude.ai/settings/usage, to continue.") is not None
 

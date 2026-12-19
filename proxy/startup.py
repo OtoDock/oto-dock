@@ -16,14 +16,13 @@ from fastapi import FastAPI
 
 import config
 from core.events.stream_pump import _active_pumps
-from core.layers.direct import reap_idle_direct_sessions
 from core.session.session_state import set_pump_callbacks
 from services.notifications import notification_manager
 from services.scheduler import scheduler
 from startup_shutdown import (  # noqa: F401
     _arm_exit_failsafe,
-    _bg_tasks,
     _flush_active_pumps,
+    _give_back_first,
     _shutdown_cleanup,
     _shutdown_remote_sessions,
     _shutdown_sessions,
@@ -33,7 +32,6 @@ from startup_sweeps import (  # noqa: F401
     _purge_mcp_build_outputs,
     _registry_sweep_loop,
     _sweep_items,
-    _sweep_ticks,
     run_sweep_items,
 )
 from storage import database as task_store, pg as pg_pool, schema as pg_schema
@@ -152,128 +150,6 @@ def _inject_to_pump(chat_id: str, event) -> bool:
     return False
 
 
-# Docker MCP bring-up runs in the BACKGROUND: on a fresh box it pulls
-# multi-GB images (file-tools → Collabora), and doing that synchronously
-# here blocked the HTTP bind for minutes with the service reading as
-# `active` but unbound — indistinguishable from a hang. Sessions that
-# start before a container is up get connect-refused tool errors until it
-# is (same behavior as a boot where docker was unavailable); the pull
-# progress itself is logged by docker_manager.
-async def _docker_mcp_bringup(docker_manager) -> None:
-    """The docker MCPs brought up off the loop, a failure logged. The server
-    sessions the tools' door held before this start are lost (their
-    sessions' next calls say so)."""
-    from services.containers import door
-    door.load_held()
-    try:
-        await asyncio.to_thread(docker_manager.startup_docker_mcps)
-    except Exception:
-        logger.exception("Docker MCP bring-up failed (non-fatal)")
-
-
-# The language identifier (dictation's Automatic pick): the 22 MB model
-# (about 100 MB resident) loads once per process, off the loop, ahead of
-# the first socket (one that lands first loads it itself, off the loop),
-# and only where a chat STT provider exists.
-def _prewarm_language_identifier() -> None:
-    from services.media import audio_service
-    if audio_service.language_identify_prewarm_wanted():
-        from audio.providers.lid.ecapa import prewarm_language_identifier
-        prewarm_language_identifier(None, audio_service.language_identify_threads())
-
-
-# What the last process left, once the boot settles, in this order: the
-# messages that waited in a chat's queue are armed, the turns it cut are
-# continued (``continue_pass``), the reloads and moves that waited are
-# settled, the runs that never started start, the wakes parked on chats are
-# redelivered (delayed so satellites get their reconnect window first: a
-# wake whose machine is still offline just re-persists and that machine's
-# own reconnect pass retries it), and what came due in the downtime fires.
-# The order is the rule: a wake or a fire must not start a session on a chat
-# whose cut turn the pass has not reached.
-_BOOT_SETTLE_S = 10.0
-_BOOT_WAKES_AFTER_S = 15.0
-
-
-async def _end_start_hold() -> None:
-    """Wait for a compute machine the reloaded sessions run on
-    (``compute_bootstrap.await_back``, bounded), then end the start's hold.
-    The continue's steps run after this, so what a door held goes out in the
-    boot's order."""
-    from core import drain
-    from services.remote import compute_bootstrap
-    if not drain.starting():
-        return
-    try:
-        await compute_bootstrap.await_back()
-    except BaseException:
-        drain.drop_start_hold()
-        raise
-    await drain.end_start_hold()
-
-
-async def _boot_continue() -> None:
-    from services.apps import link_upgrade
-    from services.mcp import mcp_venv_bootstrap, tool_listing
-    from services.phone import outside_upgrade, wrapup
-    from services.scheduler import continue_pass, run_recovery
-    await asyncio.sleep(_BOOT_SETTLE_S)
-    await _end_start_hold()
-    steps = (
-        ("the queued messages", continue_pass.arm_queues),
-        ("the continue pass", continue_pass.run_pending),
-        ("the runs not taken up again", run_recovery.report_failed_at_boot),
-        ("the waiting reloads and moves", continue_pass.settle_waiters),
-        ("the runs that never started", run_recovery.start_pending_runs),
-        ("the outside callers of the update", outside_upgrade.first_boot),
-        ("the earlier calls of the update", outside_upgrade.name_old_calls),
-        ("the conversations tool of the update", outside_upgrade.add_conversations_tool),
-        ("the shared links of the update", link_upgrade.first_boot),
-        ("the wrap-ups left open", wrapup.resume_after_boot),
-        ("the bundled tools of the update", tool_listing.relist_bundled_after_upgrade),
-        ("the tools whose environment is not built", mcp_venv_bootstrap.tell_admins),
-    )
-    for name, step in steps:
-        try:
-            done = await step()
-            if done:
-                logger.info("Startup, %s: %s", name, done)
-        except Exception:
-            logger.exception("Startup, %s: failed (continuing)", name)
-    await asyncio.sleep(max(0.0, _BOOT_WAKES_AFTER_S - _BOOT_SETTLE_S))
-    try:
-        held = await scheduler.fire_held()
-        if held:
-            logger.info("Startup: fired %d continuation(s) held while the platform started", held)
-    except Exception:
-        logger.exception("Startup: the held continuations failed")
-    try:
-        woken = await scheduler.redeliver_pending_wakes()
-        if woken:
-            logger.info("Startup wake redelivery: woke %d chat(s)", woken)
-    except Exception:
-        logger.exception("Startup wake redelivery sweep failed")
-    try:
-        fired = await scheduler.fire_downtime()
-        if fired:
-            logger.info("Startup: fired %d task(s) that came due while the platform was down",
-                        fired)
-    except Exception:
-        logger.exception("Startup: the downtime's fires failed")
-
-
-async def _alive_beat() -> None:
-    """Say the platform is alive (``platform_marks``), so the next boot
-    knows since when it was down."""
-    from services.infra import platform_marks
-    while True:
-        await asyncio.sleep(platform_marks.BEAT_S)
-        try:
-            await asyncio.to_thread(platform_marks.beat)
-        except Exception:  # noqa: BLE001  # a database outage: the next beat tries again
-            logger.debug("the alive beat failed", exc_info=True)
-
-
 def _note_stop_signal() -> None:
     """The stop signal sets the platform's ending before uvicorn's own
     handler runs: an engine that dies while the sockets drain (a unit that
@@ -282,7 +158,7 @@ def _note_stop_signal() -> None:
     import signal
     import threading
 
-    from core.events.stream_pump import note_platform_ending
+    from core import drain
     if threading.current_thread() is not threading.main_thread():
         return
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -291,42 +167,10 @@ def _note_stop_signal() -> None:
             continue
 
         def _handler(sig, frame, _previous=previous) -> None:
-            note_platform_ending()
+            drain.note_stopping()
             _previous(sig, frame)
 
         signal.signal(signum, _handler)
-
-
-# One register per relay provider in use, once boot settles: an upgraded
-# install sends its event kinds and signs, a mistaken switch-off is healed,
-# and the unbinds left pending are sent.
-async def _boot_relay_events() -> None:
-    await asyncio.sleep(20)
-    try:
-        from services.webhooks import relay_events
-        await relay_events.sync_all()
-    except Exception:
-        logger.exception("Startup relay events registration failed (non-fatal)")
-
-
-# Hosted turn-classifier token refresh. When the Groq turn classifier runs
-# through the hosted relay, the minted token baked into the pushed phone
-# config expires server-side after 24h, and the proxy re-mints at most every
-# 12h (in-process cache). Re-push the phone config every 6h so a long-lived
-# phone daemon always holds a fresh, non-expired token. Cheap + gated: a
-# no-op unless the hosted classifier is actually in use (an active relay Groq
-# sub with no BYO key overriding it — base_url is empty otherwise), and with
-# no phone daemon connected nothing is sent (the config is still assembled).
-async def _phone_classifier_token_refresh_loop():
-    from services.phone import phone_config
-    while True:
-        await asyncio.sleep(6 * 3600)
-        try:
-            _, base_url = await phone_config.classifier_credentials()
-            if base_url:
-                await phone_config.notify_phone_config_changed()
-        except Exception:
-            logger.exception("phone classifier token refresh failed")
 
 
 def not_dumpable() -> bool:
@@ -335,18 +179,16 @@ def not_dumpable() -> bool:
     environment holds config.env's secrets, its root and its open files lead
     past the unit's walls), as ``prctl(PR_SET_DUMPABLE, 0)`` does. A container
     is a boundary of its own, and an install that runs no compute machine of
-    its own keeps its core dumps and an inspector of the same user. True when
-    set."""
+    its own keeps its core dumps and an inspector of the same user. The
+    command check's readers follow the server (``check_pool.reader_environment``).
+    True when set."""
     import config
     from core import host_os
     from services.remote import compute_bootstrap
     if config.RUNNING_IN_DOCKER or host_os.host_os().name != host_os.LINUX or not compute_bootstrap.runs_own():
         return False
     try:
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
-            raise OSError(ctypes.get_errno(), "prctl")
+        host_os.take_out_of_reach()
     except (OSError, AttributeError):
         logger.warning("Startup: the server could not take itself out of reach of /proc", exc_info=True)
         return False
@@ -480,12 +322,35 @@ def _boot_compute() -> None:
         drain.hold_for_start()
 
 
+async def _boot_recover_bin() -> None:
+    """The Recover bin: its expired entries go, each agent's bin is put under
+    its cap, then the rows whose file is gone go (a restore that brought back
+    the database without the bin's files), so the bin lists nothing it cannot
+    restore. A boot step, before any machine connects, so no change holds a
+    copy: one taken past the cap before a restart made no room (enforce_caps),
+    and a row is written only after its file. A file no row names stays the
+    daily sweep's, after its day of grace: a start on a database that is not
+    the install's own deletes none."""
+    from storage.files import recover_bin_store
+    try:
+        await asyncio.to_thread(recover_bin_store.delete_expired)
+        await asyncio.to_thread(recover_bin_store.enforce_caps)
+        await asyncio.to_thread(recover_bin_store.prune_missing_blobs)
+    except Exception:
+        logger.exception("Recover bin pass at boot failed (continuing)")
+
+
 async def _boot_registrations() -> None:
     """The registrations and the one-time passes: offboarding, the app
     lifecycle, the key canary, the timezone seed, the edge recompile, the
     run recovery, the security index, the revocations, the histories'
     move, the persona migration, the app releases, the catalog, the checks, the seeder, the
-    app handlers, the license and phone seeds."""
+    app handlers, the license and phone seeds. Its background jobs start
+    as its last statement (``startup_jobs``)."""
+    # The platform's loop, which a thread's work hops onto
+    # (``background.spawn_from_thread``): bound before anything registers.
+    from core import background
+    background.bind_loop()
     # The stores' post-commit steps (an agent's repo and quota, a person's
     # folders): installed before anything below can create an agent or
     # change a membership.
@@ -502,17 +367,25 @@ async def _boot_registrations() -> None:
     offboarding_sessions.register()
     offboarding_transfer.register()
     offboarding_bindings.register()
+    # A session built on a GitHub list before the list changed is closed as
+    # it registers; one built before an account left the agent and kept
+    # running loses that account's tools.
+    from services.oauth import github_apps as _github_apps
+    _github_apps.register()
+    from services.remote import account_closing as _account_closing
+    _account_closing.register()
     from ws import dashboard as _dashboard_ws
     _dashboard_ws.register_offboarding()
     from api.media import wopi as _wopi
     _wopi.register_offboarding()
     from services.apps import app_lifecycle as _app_lifecycle
     _app_lifecycle.register()
-    # Credential-key canary: one loud ERROR when stored secrets can't be
-    # decrypted (JWT_SECRET changed / config.env recreated) instead of
-    # scattered use-time 500s and silently-empty credential reads.
-    from storage.identity.credential_store import startup_key_canary
-    startup_key_canary()
+    # The install's key, before any secret is used: made, written into the
+    # settings file and read back at the first start, recorded, every stored
+    # secret written again under it; then one loud line when a stored secret
+    # opens with none of the install's keys.
+    from storage.identity import credential_keys
+    await asyncio.to_thread(credential_keys.settle_at_start)
     # First-install only: default the platform timezone to the server's local
     # wall clock (UTC otherwise). Guarded on the setting being absent → set once,
     # never overwritten by later updates or an admin's change.
@@ -567,8 +440,30 @@ async def _boot_registrations() -> None:
     from services.scheduler import run_recovery
     parked_runs, orphaned_runs = run_recovery.defer_orphaned_runs(
         catches_up=marks.catches_up, clean_stop=marks.clean_stop)
+    # A computer away at this boot keeps its day from its last contact: it is
+    # marked before any machine can sign in, since a sign-in writes its
+    # contact first (``away_day``).
+    from services.remote import away_day
+    try:
+        away_day.mark_away()
+    except Exception:
+        logger.exception("Startup: the away machines' marks were not written (continuing)")
+    from services.scheduler import run_end
+    run_end.hold_owed()
+    # A boot that does not catch up runs nothing that waited: set aside
+    # before any machine reports and any wake or queued message goes out.
+    from services.scheduler import continue_pass
+    continue_pass.set_aside_at_boot(marks)
     platform_marks.stamp_at_boot()
     orphaned_meetings = task_store.mark_orphaned_meetings_failed()
+    # A tool's job of the platform's own process (a press's, a Direct LLM
+    # chat's) ends with it, and after a restore every job does
+    # (services/tool_jobs).
+    try:
+        from services.tool_jobs import jobs as tool_jobs
+        await tool_jobs.at_boot()
+    except Exception:
+        logger.exception("Startup: the tool jobs left running were not read (continuing)")
     if parked_runs or orphaned_runs or orphaned_meetings:
         logger.info(
             "Startup recovery: parked %s run(s) for re-adopt, "
@@ -579,12 +474,10 @@ async def _boot_registrations() -> None:
     # The sign-ins a logout revoked survive a restart (auth/session_revocation.py).
     from auth import session_revocation
     await asyncio.to_thread(session_revocation.load)
-
-    # The histories an earlier release kept inside the tracked folders move
-    # into the proxy's own data, in the background: a folder's first use
-    # moves its own first (services/infra/history_move.py).
-    from services.infra import history_move
-    _bg_tasks.append(asyncio.create_task(asyncio.to_thread(history_move.run_pass)))
+    # The names and the folders not mounted each computer's people were told
+    # of (core/remote/sync/told.py).
+    from core.remote.sync import told
+    await told.load_told_at_start()
 
     # Converge pre-1.4 agents on the agent.md persona filename before any
     # session builds a prompt (readers accept both names; this makes disk,
@@ -611,38 +504,36 @@ async def _boot_registrations() -> None:
     try:
         from services.infra import file_bookkeeping as _bookkeeping
         _bookkeeping.install_session_delete_watch()
-        _bg_tasks.append(asyncio.create_task(
-            asyncio.to_thread(_bookkeeping.prime_session_delete_watch)))
     except Exception:
         logger.exception("Session delete watch install failed (continuing)")
-    # Checks (CHECKS.md): the one turn_end handler that judges a session's
+    # Checks: the one turn_end handler that judges a session's
     # work; nothing runs until a check is attached to an agent or a chat.
     try:
         from services.checks import evaluator as _checks
         _checks.install()
     except Exception:
         logger.exception("Checks install failed (continuing)")
-    # Template apps seeded per member (COMMUNITY-AGENTS-REGISTRY.md): the
-    # attach hook queues, this worker deploys.
+    # Template apps seeded per member: the attach hook queues, the boot's
+    # job ``template-app-seeder`` deploys.
     try:
         from services.community import template_app_seeder as _seeder
         _seeder.install()
     except Exception:
         logger.exception("Template app seeder install failed (continuing)")
-    # App handlers (APPS.md "Handlers"): deliveries left in flight at the
-    # crash go back to the queue, and due rows wake their apps.
-    try:
-        from services.apps import app_handlers as _handlers
-        _bg_tasks.append(asyncio.create_task(_handlers.boot()))
-    except Exception:
-        logger.exception("App handlers boot failed (continuing)")
-    # Managed/cloud installs: seed the bootstrap license key ONCE (when the DB
-    # has none). The license_check_worker then owns updates via the relay
-    # re-issue (adopt-on-check) — a worker-adopted key is never overwritten.
+    # The bootstrap license key, seeded once (auth/license.seed_license_key),
+    # and the line about the cloud's licence push key.
     from auth import license as L
-    if config.OTODOCK_LICENSE_KEY and not L.get_license_key():
-        L.set_license_key(config.OTODOCK_LICENSE_KEY)
-        logger.info("Seeded license_key from OTODOCK_LICENSE_KEY (bootstrap)")
+    L.seed_license_key()
+    if push_line := L.push_key_line():
+        logger.warning(push_line)
+    # The seats follow the licence on file (``api/auth/seat_lock.py``): a
+    # push stored before a crash is applied here; a self-hosted install's
+    # boot clears every lock and pause instead.
+    try:
+        from api.auth import seat_lock
+        await seat_lock.run("boot")
+    except Exception:
+        logger.exception("The boot's seat pass failed (the next push or removal runs it again)")
     # Phone server: seed default settings and routes if tables are empty
     from services.phone.phone_config_seed import (
         remap_retired_audio_models,
@@ -662,12 +553,14 @@ async def _boot_registrations() -> None:
         remap_shipped_call_prompts()
     except Exception:
         logger.exception("call prompt remap failed (non-fatal)")
+    import startup_jobs
+    startup_jobs.start(startup_jobs.REGISTRATIONS)
 
 
 async def _boot_mcps() -> None:
     """The MCPs: the manifest scan, the bundled venvs, the docker bring-up."""
     # MCP Framework: discover manifests, seed DB, start Docker MCPs
-    from services.mcp import docker_manager, mcp_registry, mcp_venv_bootstrap, tool_envs
+    from services.mcp import mcp_registry, mcp_venv_bootstrap, tool_envs
     mcp_registry.scan_manifests()
     # The browsers whose local network an admin opened: outside people's
     # sessions never get one (``mcp_session_filter``).
@@ -685,6 +578,13 @@ async def _boot_mcps() -> None:
         await asyncio.to_thread(manifest_hosts.seed_shipped)
     except Exception:
         logger.exception("The shipped tools' allowlist rows were not refreshed (continuing)")
+    # A catalog read from an address of the install's own is not checked:
+    # the log says so once per start.
+    try:
+        from services.community import catalog_trust
+        await asyncio.to_thread(catalog_trust.log_own_addresses)
+    except Exception:
+        logger.exception("The catalogs' addresses were not read (continuing)")
     try:
         # What a failed rollback of an install left goes first.
         from services.community import community_installer
@@ -710,7 +610,6 @@ async def _boot_mcps() -> None:
             # The admins' notification goes out once the start is over (``_boot_continue``).
             logger.warning("%s", notice)
 
-    _bg_tasks.append(asyncio.create_task(_docker_mcp_bringup(docker_manager)))
     # NOTE: there is deliberately NO boot backfill of core MCPs onto existing
     # agents (removed 2026-07-26; it ran every boot until then). Core MCPs are
     # assigned at exactly two moments — agent creation
@@ -721,6 +620,8 @@ async def _boot_mcps() -> None:
     # introduced by a FUTURE version reaches only agents created after the
     # upgrade; pre-existing agents pick it up via re-install or a release-note
     # instruction, never silently.
+    import startup_jobs
+    startup_jobs.start(startup_jobs.MCPS)
 
 
 def _boot_subscriptions() -> None:
@@ -780,7 +681,7 @@ def _boot_subscriptions() -> None:
     from core.session.session_manager import get_all_capabilities
     _caps = get_all_capabilities()
     for _path, _layer_caps in _caps.items():
-        subscription_store.sync_builtin_models(_path, _layer_caps.get("models", []))
+        subscription_store.sync_builtin_models(_path, _layer_caps.get("models", []), config.MODEL_SUCCESSORS)
     # Retired-builtin remaps (config.MODEL_SUCCESSORS): one-time lossless
     # moves of every persisted pin of a retired id onto its successor —
     # without them a pinned agent's NEW chats would silently fall back to the
@@ -800,73 +701,41 @@ def _boot_subscriptions() -> None:
 
 
 async def _boot_services() -> None:
-    """The services and the background loops: concurrency, the scheduler,
-    notifications, the reapers, the gateway push, the sweeps, the tunnel,
-    the broadcasters, the six workers."""
+    """The services and their registrations: concurrency, the scheduler,
+    notifications, the credential gateway's hooks, the machines' reports,
+    the planned stop, the tunnel, the broadcasters. Its background jobs (the
+    reapers, the push loop, the sweeps, the six workers) start as its last
+    statement (``startup_jobs``)."""
     # Initialize concurrency control (reads limits from DB)
     from core import concurrency
     concurrency.init()
     scheduler.start()
     # Initialize notification system (after scheduler so it can register jobs)
     notification_manager.start()
-    _bg_tasks.append(asyncio.create_task(reap_idle_direct_sessions()))
-    logger.info(
-        "Direct session reaper started "
-        "(timeout=%ss)", config.DIRECT_SESSION_TIMEOUT
-    )
-    from core.remote.remote_execution import reap_idle_remote_sessions
-    _bg_tasks.append(asyncio.create_task(reap_idle_remote_sessions()))
-    logger.info("Remote session reaper started")
-    # The credential gateway's push loop: a machine session's vendor tokens
-    # are renewed under their lease and wiped at the session's purge.
+    # A chat move a restart cut short failed, and its staging goes: before the
+    # first request, so no move started after the boot is taken for one of
+    # them.
+    try:
+        from services.remote import chat_move
+        await asyncio.to_thread(chat_move.settle_at_start)
+    except Exception:
+        logger.exception("chat move settle at start failed")
+    # The credential gateway's purge hooks: a machine session's vendor tokens
+    # are renewed under their lease (the boot's push loop) and wiped at the
+    # session's purge.
     from core.credentials import mcp_gateway as _mcp_gateway
     from core.remote import mcp_gateway_push as _mcp_gateway_push
     _mcp_gateway.add_purge_hook(_mcp_gateway_push.on_purge)
-    _bg_tasks.append(asyncio.create_task(_mcp_gateway_push.run_push_loop()))
-    logger.info("MCP gateway push loop started")
-    # The SSH signer's sockets die with the session; those of an earlier
-    # process are swept. The credential exit runs on the machines, so the
-    # authority an earlier release kept here goes, and so do the private key
-    # files earlier releases wrote into the scopes' key dirs.
-    from core.credentials import (
-        credential_exit as _credential_exit,
-        ssh_signer as _ssh_signer,
-    )
-    _ssh_signer.register_purge_hook()
-    _ssh_signer.sweep_at_boot()
+    from services.oauth import token_refusals as _token_refusals
+    _mcp_gateway.add_purge_hook(_token_refusals.forget_session)
+    # The credential exit runs on the machines, so the authority an earlier
+    # release kept here goes, and so do the private key files earlier
+    # releases wrote into the scopes' key dirs.
+    from core.credentials import credential_exit as _credential_exit
     _credential_exit.register_purge_hook()
     await asyncio.to_thread(_credential_exit.retire_platform_authority)
     from core.sandbox import session_config_dir as _scd
     await asyncio.to_thread(_scd.sweep_private_ssh_keys)
-    # Task ("is_task") session-index entries are popped on run completion in
-    # scheduler._run_task; this is the backstop for any that leak (pre-launch
-    # failure / restart mid-run) so the index can't grow unbounded.
-    from core.session.session_state import reap_idle_task_sessions
-    _bg_tasks.append(asyncio.create_task(reap_idle_task_sessions()))
-    logger.info("Task session reaper started")
-    # Interactive CLI (PTY-backed) sessions: idle reaper spares viewed/active
-    # sessions; the 120s slot reconciler already counts them live.
-    from core.session import interactive_session
-    interactive_session.start_idle_reaper()
-    logger.info("Interactive CLI idle reaper started")
-    from core.concurrency import _reconciliation_loop, maintenance_loop
-    _bg_tasks.append(asyncio.create_task(_reconciliation_loop()))
-    logger.info("Chat slot reconciliation started (120s interval)")
-    _bg_tasks.append(asyncio.create_task(maintenance_loop()))
-    logger.info("Concurrency maintenance loop started (parked-task wakeups + eviction)")
-    from core.session import prewarm_session_registry
-    _bg_tasks.append(asyncio.create_task(prewarm_session_registry.reap_loop()))
-
-    _bg_tasks.append(asyncio.create_task(asyncio.to_thread(_prewarm_language_identifier)))
-    logger.info("Pre-warm TTL reaper started")
-    from services.knowledge import library_projector
-    _bg_tasks.append(asyncio.create_task(library_projector.reconcile_loop()))
-    logger.info("Knowledge-library reconcile sweep started (300s interval)")
-    # App servers (APPS.md): idle stop, backoff bookkeeping, rows gone.
-    from services.apps import app_supervisor
-    _bg_tasks.append(asyncio.create_task(app_supervisor.sweep_loop()))
-    logger.info("App supervisor sweep started (30s interval)")
-    # Start satellite heartbeat monitor
     from core.remote.satellite_connection import get_connection_manager
     from services.scheduler import run_recovery
     _sat_cm = get_connection_manager()
@@ -885,38 +754,27 @@ async def _boot_services() -> None:
     # The update that waits for a busy machine to go idle.
     from ws import satellite as satellite_ws
     satellite_ws.register()
-    _bg_tasks.append(asyncio.create_task(_sat_cm.heartbeat_monitor()))
-    logger.info("Satellite heartbeat monitor started")
+    # A computer that cannot update by itself reads as needing an update from
+    # the first request on (``machine_update.load_refused``).
+    from api.remote import machine_update
+    await asyncio.to_thread(machine_update.load_refused)
 
     # The planned stop's counters and hooks (``core.drain``).
     import startup_drain
     startup_drain.register()
-    _bg_tasks.append(asyncio.create_task(_boot_continue()))
-    _bg_tasks.append(asyncio.create_task(_alive_beat()))
-    from services.infra import health_parts
-    _bg_tasks.append(asyncio.create_task(health_parts.sample_loop()))
-    _bg_tasks.append(asyncio.create_task(startup_drain.activity_loop()))
-    _bg_tasks.append(asyncio.create_task(_boot_relay_events()))
 
-    # Start the HTTP-over-WS tunnel dispatcher (sweeps leaked streams,
-    # owns the singleton httpx.AsyncClient).
+    # The HTTP-over-WS tunnel dispatcher's clients (its sweep of leaked
+    # streams is a boot job).
     from core.remote.satellite_http_tunnel import get_dispatcher
     await get_dispatcher().start()
     logger.info("Satellite HTTP tunnel dispatcher started")
-
-    # Periodic sweeper for in-flight warmup + install registry entries.
-    # Belt-and-suspenders behind the try/finally blocks in _handle_warmup
-    # (warmup) and RemoteExecutionLayer.start_session (install); in
-    # practice those handle all real paths and the sweep only kicks in
-    # if a code path is added that forgets to unregister.
-    from core.remote import install_registry as _install_registry
-    from core.session import warmup_registry as _warmup_registry
 
     # Wire install-progress delivery to the per-user dashboard notify channel
     # (the same path satellite-update events use). install_registry stays in
     # core and never imports the ws layer; the broadcaster is injected here so
     # every install event reaches all the owning user's dashboard tabs, immune
     # to the per-connection attach races that previously hid the install bar.
+    from core.remote import install_registry as _install_registry
     from ws.satellite import push_install_event as _push_install_event
     _install_registry.set_broadcaster(_push_install_event)
 
@@ -925,73 +783,21 @@ async def _boot_services() -> None:
     from ws.satellite import push_transfer_event as _push_transfer_event
     _transfer_registry.set_broadcaster(_push_transfer_event)
 
+    import startup_jobs
+    startup_jobs.start(startup_jobs.SERVICES)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    sweep_items = _sweep_items(_warmup_registry, _install_registry, _transfer_registry)
-    _bg_tasks.append(asyncio.create_task(_registry_sweep_loop(sweep_items, _sweep_ticks)))
-    logger.info("Warmup + install registry sweeper started (60s interval)")
-    from api.media import uploads as _uploads
-    _bg_tasks.append(asyncio.create_task(_uploads.staging_sweep_loop()))
-
-
-    _bg_tasks.append(asyncio.create_task(_phone_classifier_token_refresh_loop()))
-    logger.info("Hosted phone-classifier token refresh started (6h interval)")
-
-    # OAuth token refresh worker — proactively refreshes per-user
-    # OAuth tokens whose access lifetime is <5 min remaining, so agents
-    # never pay a refresh round-trip on the first call after a quiet
-    # period. Started AFTER scan_manifests so the provider
-    # registry is populated when the worker first scans.
-    from services.oauth import oauth_refresh_worker
-    oauth_refresh_worker.start_worker()
-
-    # Webhook subscription renewal worker — extends
-    # vendor-side subscriptions before their TTL expires. MS Graph
-    # subscriptions cap at 3 days; the worker renews with 24h lead time
-    # so even prolonged worker downtime still gives plenty of room.
-    # Mirrors the oauth_refresh_worker lifecycle exactly.
-    from services.webhooks import subscription_renewer
-    subscription_renewer.start_worker()
-
-    # License liveness worker — a connected, self-hosted install with
-    # a subscription/lifetime key binds once (activation) then checks in weekly.
-    # No-op (doesn't start) when cloud or the relay isn't configured.
-    from services.billing import license_check_worker
-    license_check_worker.start_worker()
-
-    # The daily release check: admins are told when a newer release exists.
-    # Not started when air-gapped, on the cloud or switched off by its key.
-    from services.infra import release_check
-    release_check.start_worker()
-
-    # Phone-server health + drift worker — probes verified phone servers'
-    # adapters and reconciles their provisioned routes against the DB. No-op
-    # until a phone server is added.
-    from services.phone import phone_health_worker
-    phone_health_worker.start_worker()
-
-    # Token-freshness worker — keeps every bound OAuth subscription's runway
-    # above the turn-guard threshold, fanning each rotation out to live
-    # sessions' credential files in place, so no session (interactive
-    # terminals and otodock-attached ones included) ever reaches its token's
-    # death. Also captures the event loop the fan-out uses for satellite
-    # credential pushes.
-    from services.engines import token_fanout
-    token_fanout.start_worker()
+async def _boot_check_pool() -> None:
+    """The command check's readers, before the first request
+    (``core/check_pool.py``). A tool call's text is never read on this loop,
+    so with no reader every call that needs a reading is refused: a start
+    that fails is said and the server serves."""
+    from core import check_pool
+    try:
+        await check_pool.start(workers=config.COMMAND_CHECK_WORKERS, limit_s=config.COMMAND_CHECK_LIMIT_S)
+    except Exception:
+        logger.exception("Startup: the command check's readers did not start (continuing): every tool call "
+                         "that needs a reading is refused")
 
 
 def _boot_arm(app: FastAPI, default_executor: ThreadPoolExecutor) -> None:
@@ -1029,21 +835,28 @@ def _boot_arm(app: FastAPI, default_executor: ThreadPoolExecutor) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from core.events.stream_pump import note_platform_ending, note_platform_running
-    note_platform_running()
+    from core import drain
+    drain.note_running()
     default_executor = _boot_process()
     await _boot_database()
+    await _boot_recover_bin()
     await _boot_registrations()
     await _boot_mcps()
     _boot_subscriptions()
+    # Before the services: a job they start may ask a tool call's check in
+    # the boot's first second.
+    await _boot_check_pool()
     await _boot_services()
     _boot_arm(app, default_executor)
 
     yield
     # ── Graceful Shutdown ──
     logger.info("Proxy shutdown starting...")
-    note_platform_ending()
+    drain.note_stopping()
     await _stop_workers()
+    # What the stop gives back runs before the steps that can use up the
+    # stop's time (a container gets 60 s).
+    await _give_back_first(logger)
 
     try:
         await asyncio.wait_for(_shutdown_sessions(logger), timeout=30)
@@ -1058,7 +871,8 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("App supervisor shutdown failed (continuing)")
 
-    # Close the HTTP tunnel dispatcher (httpx client + sweeper task).
+    # Close the HTTP tunnel dispatcher's two clients (its sweeper is the boot's
+    # job ``tunnel-sweeper``, which the tail's ``cancel_all`` ends).
     try:
         from core.remote.satellite_http_tunnel import get_dispatcher
         await get_dispatcher().shutdown()

@@ -13,9 +13,11 @@ import logging
 from typing import TYPE_CHECKING
 
 import config
+from core import work_gate
 from core.events import chat_writer, input_queue
 from core.events.common_events import photos_not_attached
 from core.session import visibility as _vis
+from core.session.session_manager import alive_holder
 from storage import database as task_store
 from storage.automation import run_status
 from ws import chat_phase, wire_events as wire
@@ -49,10 +51,11 @@ _RESULT_LIST_KEYS = ("files", "files_skipped")
 
 
 def result_event_from_notify(notification: dict) -> dict:
-    """The ``delegate_result`` event (the persisted row's data and the frame
-    without its ``type``) rebuilt from a ``task_result_prompt`` notify item:
-    the base keys, the typed ending when the item has a reason, and every
-    other extra present on it."""
+    """The ``delegate_result`` event (the row's data and the frame without
+    its ``type``) a ``task_result_prompt`` notify item carries: the base
+    keys, the typed ending when the item has a reason, and every other extra
+    present on it. The row and the frame themselves are the send's
+    transaction's, never a socket's."""
     event = {
         "task_id": notification.get("task_id", ""),
         "task_name": notification.get("task_name", ""),
@@ -71,6 +74,8 @@ def result_event_from_notify(notification: dict) -> dict:
         event["background_pending"] = notification["background_pending"]
     if notification.get("report_missing"):
         event["report_missing"] = True
+    if notification.get("run_id"):
+        event["run_id"] = notification["run_id"]
     return event
 
 
@@ -89,7 +94,7 @@ class ServerNotificationController(_Host):
         """Whether ``chat_id`` is the chat this socket shows: the one answer
         every frame of a chat sent outside a pump's stream and every server
         turn's viewed check read. A socket on no chat (the page's new-chat
-        view, ``_off_chat``) shows none."""
+        view, ``dashboard_bind.off_chat``) shows none."""
         return bool(chat_id) and chat_id == self.chat_id
 
     async def _item_chat(self, notification: dict) -> tuple[str, str | None]:
@@ -164,8 +169,8 @@ class ServerNotificationController(_Host):
         if ntype in _DIRECT_COPY_ONLY:
             # The acting socket already received this frame directly; the
             # broadcast copy meant for the user's OTHER tabs stays undelivered
-            # until the broadcast carries its origin connection (a carried
-            # defect, core-seams phase 6 audit A1 — Deferred).
+            # until the broadcast carries its origin connection (a known
+            # defect).
             return
 
         if ntype in wire.FRAMES:
@@ -285,7 +290,8 @@ class ServerNotificationController(_Host):
                 return
             from core.events.pump_bg_monitors import compose_command_nudge
             labels = notification.get("labels") or []
-            nudge = compose_command_nudge(count, labels)
+            still_running = int(notification.get("still_running") or 0)
+            nudge = compose_command_nudge(count, labels, still_running=still_running)
             task_store.add_chat_message(nudge_chat_id, "event", "",
                     event_type=wire.PERSISTED_BG_COMMAND_NUDGE,
                     event_data=json.dumps({"count": count, "labels": labels}))
@@ -293,9 +299,12 @@ class ServerNotificationController(_Host):
             # bg_command_done can't deliver post-turn (the turn's pump is gone —
             # app.py _push_to_pump needs an active pump), so this notify-queue
             # path is the reliable clear, exactly like bg_nudge → bg_agents_complete.
+            # A review while other commands run on says how many: the page
+            # keeps their badges (the finished ones went with their own
+            # bg_command_done).
             if self._shows_chat(nudge_chat_id):
-                await self._send({"type": wire.BG_COMMANDS_COMPLETE, "count": count,
-                                  "chat_id": nudge_chat_id})
+                await self._send({"type": wire.BG_COMMANDS_COMPLETE, "count": count, "chat_id": nudge_chat_id,
+                                  **({"still_running": still_running} if still_running else {})})
             nudge_layer = self.layer if self._shows_chat(nudge_chat_id) else await self._resolve_layer_for_chat_async(nudge_chat_id)
             await self._run_server_turn_or_keep(
                 nudge,
@@ -344,19 +353,13 @@ class ServerNotificationController(_Host):
             res_chat_id, res_sid = await self._item_chat(notification)
             if not res_chat_id:
                 return
-            # The event as the ladder would persist it (the status drives the
-            # badge icon; user_interrupted marks a lane the user stopped).
-            event = result_event_from_notify(notification)
-            # Save the delegate_result event on the DELEGATING chat.
-            task_store.add_chat_message(res_chat_id, "event", "",
-                event_type=wire.DELEGATE_RESULT,
-                event_data=json.dumps(event, default=str))
-            # Notify the frontend (delegate block status + result) — only when
-            # this socket is viewing the delegating chat.
-            if self._shows_chat(res_chat_id):
-                await self._send({"type": wire.DELEGATE_RESULT, **event, "chat_id": res_chat_id})
+            # The result's row and its card are the send's transaction's
+            # (``delivery._do_deliver``): this handler writes no row and
+            # sends no frame, it runs the turn the result wakes.
             # Drive the synthesis turn on the delegating chat (headless if unviewed).
             res_layer = self.layer if self._shows_chat(res_chat_id) else await self._resolve_layer_for_chat_async(res_chat_id)
+            if await self._kept_for_its_person(notification, res_chat_id, res_sid, result_prompt):
+                return
             try:
                 turn_pump = await self._run_server_turn(
                     result_prompt,
@@ -364,20 +367,19 @@ class ServerNotificationController(_Host):
                     target_chat_id=res_chat_id,
                     target_layer=res_layer,
                     cause=wire.CAUSE_DELEGATE_RESULT,
+                    wake_person=self._named_wake_person(notification),
+                    wake_by=str(notification.get("wake_by") or ""),
+                    carried=[notification["record"]] if notification.get("record") else None,
                 )
             except TurnDeferred:
                 turn_pump = None
             if turn_pump is None and result_prompt:
                 # No turn ran (dead target that couldn't warm, layer gone, its
-                # machine still reconnecting): the event row above is only a
-                # bubble. Park the prompt as a
-                # durable wake, for the person this socket's turn runs as, so
-                # the next warmup/turn on the chat replays it (the
+                # machine still reconnecting): the event row is only a
+                # bubble. The result's record goes back as it was (``_keep``),
+                # so the next warmup/turn on the chat replays it (the
                 # _start_new_stream chokepoint claims pending wakes).
-                from core.events.stream_pump import store_chat_wake
-                from storage.pg import run_db
-                stored = await run_db(store_chat_wake, res_chat_id, result_prompt,
-                                      self.user_sub or "")
+                stored = await self._keep(notification, res_chat_id, res_sid, result_prompt)
                 logger.warning(
                     "WS dashboard: delegate-result turn could not start for "
                     "chat=%s — wake "
@@ -415,8 +417,11 @@ class ServerNotificationController(_Host):
                 broadcast_chat_frame(wake_chat_id, wake_frame,
                                      skip=getattr(self, "notify_queue", None))
             wake_layer = self.layer if self._shows_chat(wake_chat_id) else await self._resolve_layer_for_chat_async(wake_chat_id)
+            if await self._kept_for_its_person(notification, wake_chat_id, wake_sid, wake_prompt):
+                return
             await self._run_server_turn_or_keep(
                 wake_prompt,
+                notification=notification,
                 target_session_id=wake_sid,
                 target_chat_id=wake_chat_id,
                 target_layer=wake_layer,
@@ -429,7 +434,8 @@ class ServerNotificationController(_Host):
     async def _run_server_turn(self,
         prompt: str, *, target_session_id: str | None, target_chat_id: str,
         target_layer: "ExecutionLayer | None", cause: str, images: list[dict] | None = None,
-        force_headless: bool = False, typed: bool = False,
+        files: list[dict] | None = None, force_headless: bool = False, typed: bool = False, wake_person: str | None = None,
+        wake_by: str = "", carried: list[dict] | None = None,
     ) -> object | None:
         """Run a server-initiated turn (bg nudge / delegate result / server-kick)
         on its ORIGINATING chat, regardless of what this socket is viewing.
@@ -444,18 +450,22 @@ class ServerNotificationController(_Host):
         the persisted marker for when the chat is reopened.
 
         ``images`` (Direct LLM vision blocks) is forwarded for the first
-        server-kicked turn that carried chat-attached photos. ``force_headless``
+        server-kicked turn that carried chat-attached photos, ``files`` (the
+        person's own files) for the same turn. ``force_headless``
         runs the turn headless even when the target IS the viewed chat — used
         when the WS is gone (no socket to stream to, no main loop to attach).
         ``cause`` (``wire.SERVER_TURN_CAUSES``) rides ``server_turn_start``:
-        the viewer draws a review's nudge line only for its own turn."""
+        the viewer draws a review's nudge line only for its own turn.
+        ``wake_person`` and ``wake_by``: the person the prompt's delivery
+        names and its creator, ``carried`` the stored record it came from
+        (``_start_new_stream``)."""
         is_viewed = self._shows_chat(target_chat_id) and not force_headless
         # The chat's claim covers this starter too: a send, a drain or a
         # queued delivery holding the chat for the turn it is starting, or a
         # pump driving it, means this prompt is the caller's to keep (a
         # stored wake, a parked result), never a second pump on the chat.
         q = input_queue.get(target_chat_id)
-        claim = q.try_claim()
+        claim = q.try_claim(wake_person, wake_by)
         if claim is None:
             logger.info("WS dashboard: server turn on chat=%s not started, "
                         "another starter holds the chat", target_chat_id[:8])
@@ -467,7 +477,11 @@ class ServerNotificationController(_Host):
                 target_chat_id=target_chat_id,
                 target_layer=target_layer,
                 images=images,
+                files=files,
                 typed=typed,
+                wake_person=wake_person,
+                wake_by=wake_by,
+                carried=carried,
             )
         finally:
             q.release(claim)
@@ -496,13 +510,83 @@ class ServerNotificationController(_Host):
             pass
         return pump
 
-    async def _run_server_turn_or_keep(self, prompt: str, **target) -> None:
+    @staticmethod
+    def _named_wake_person(notification: dict | None) -> str | None:
+        """The person a server prompt's delivery names (``wake_person``: ""
+        nobody), None when it names none."""
+        named = (notification or {}).get("wake_person")
+        return named if isinstance(named, str) else None
+
+    async def _wake_for(self, notification: dict, chat_id: str, sid: str | None) -> dict:
+        """Whom a server prompt that did not run is kept for, as
+        ``store_chat_wake`` takes it (``person``, ``by``, ``role``): what its
+        delivery names (``wake_person``, ``wake_by``, ``wake_role``), else the
+        identity of the session its turn would have run on (``_turn_person``),
+        never merely this socket's person."""
+        named = self._named_wake_person(notification)
+        if named is not None:
+            return {"person": named, "by": str(notification.get("wake_by") or ""),
+                    "role": str(notification.get("wake_role") or "")}
+        _inputs, identity, _take = await self._turn_person(chat_id, sid or "")
+        from core.session.session_state import built_role
+        return {"person": identity or "", "by": "",
+                "role": "" if identity else built_role(sid or "")}
+
+    async def _keep(self, notification: dict, chat_id: str, sid: str | None, prompt: str,
+                    kept: dict | None = None) -> bool:
+        """Keep a server prompt that did not run here: the stored record it
+        was claimed from (a delegate result's) goes back as it was
+        (``put_back``: its run, ``since`` and tries kept); any other is
+        stored for whom ``_wake_for`` names (``kept``, when read already)."""
+        from storage.pg import run_db
+        record = notification.get("record")
+        if isinstance(record, dict):
+            return bool(await run_db(task_store.put_back, chat_id, [record]))
+        from core.events.stream_pump import store_chat_wake
+        kept = kept if kept is not None else await self._wake_for(notification, chat_id, sid)
+        return bool(await run_db(functools.partial(store_chat_wake, chat_id, prompt, **kept)))
+
+    async def _kept_item_for(self, item: dict) -> dict:
+        """``_wake_for`` a notify item this socket never ran."""
+        return await self._wake_for(item, item.get("chat_id") or "", item.get("session_id"))
+
+    async def _kept_for_its_person(self, notification: dict, chat_id: str, sid: str | None,
+                                   prompt: str) -> bool:
+        """A wake for another person than this socket's, on a judged chat
+        (``visibility.judged``), runs here only on a live session whose
+        identity carries it (``chat_rebuild.carries_wake``): else it is kept
+        for its person with its creator and role (``store_chat_wake``,
+        replayed for them) and nothing is warmed here. True when kept."""
+        person = self._named_wake_person(notification)
+        if person is None or person == (self.user_sub or "") or not prompt:
+            return False
+        chat = await self._judged_chat_row(chat_id)
+        if chat is None:
+            return False
+        from core.session import chat_rebuild
+        from storage.pg import run_db
+        kept = await self._wake_for(notification, chat_id, sid)
+        holder = await alive_holder(sid or "")
+        if (sid and holder is not None and not await holder.is_session_process_dead(sid)
+                and await run_db(chat_rebuild.carries_wake_on, sid, person, kept["by"], chat_id)):
+            return False
+        await self._keep(notification, chat_id, sid, prompt, kept)
+        logger.info("WS dashboard: a wake for another person on chat=%s kept for them",
+                    chat_id[:8])
+        return True
+
+    async def _run_server_turn_or_keep(self, prompt: str, *, notification: dict | None = None,
+                                       **target) -> None:
         """``_run_server_turn`` for a platform prompt (a check-back, a job
-        review): when the chat's machine is still reconnecting, or another
-        starter holds the chat, the prompt is kept as the chat's stored wake,
-        which the reconnect or the chat's next turn start replays."""
+        review, a continuation): when the chat's machine is still
+        reconnecting, or another starter holds the chat, the prompt is kept as
+        the chat's stored wake for its person (``_wake_for``: the one its
+        delivery names), which the reconnect or the chat's next turn start
+        replays."""
         try:
-            pump = await self._run_server_turn(prompt, **target)
+            pump = await self._run_server_turn(
+                prompt, wake_person=self._named_wake_person(notification),
+                wake_by=str((notification or {}).get("wake_by") or ""), **target)
         except TurnDeferred:
             pump = None
         if pump is not None:
@@ -512,7 +596,8 @@ class ServerNotificationController(_Host):
             return
         from core.events.stream_pump import store_chat_wake
         from storage.pg import run_db
-        stored = await run_db(store_chat_wake, chat_id, prompt, self.user_sub or "")
+        kept = await self._wake_for(notification or {}, chat_id, target.get("target_session_id") or "")
+        stored = await run_db(functools.partial(store_chat_wake, chat_id, prompt, **kept))
         logger.info("WS dashboard: server turn on chat=%s did not start — "
                     "wake %s",
                     chat_id[:8], 'stored for the next start' if stored else 'NOT stored')
@@ -542,6 +627,15 @@ class ServerNotificationController(_Host):
         if not rec:
             return
         k_agent = rec.get("agent") or ""
+        # The kick the viewed chat's door answers the same way: a pause
+        # refuses it, and the card under its row keeps the pause's sentence.
+        if refused := work_gate.refusal(k_agent, wake=True):
+            from core.events.common_events import TurnInput
+            from core.events.stream_pump import shelve_undelivered
+            shelve_undelivered(wcid, [TurnInput(text, image_meta=list(images or []), files=list(files or []))],
+                               why=refused)
+            logger.info("WS dashboard: headless server kick for chat=%s refused: %s", wcid[:8], refused)
+            return
         k_layer = await self._resolve_layer_for_chat_async(wcid)
         if not k_layer:
             logger.warning(
@@ -587,6 +681,7 @@ class ServerNotificationController(_Host):
                 target_layer=k_layer,
                 cause=wire.CAUSE_KICK,
                 images=attached_images or None,
+                files=_vfiles or None,
                 force_headless=force_headless,
                 typed=True,
             )

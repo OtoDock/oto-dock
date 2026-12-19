@@ -1,5 +1,5 @@
-"""The role surface — the acceptance test of core-seams phase 5, in the
-shape of ``tests/execution/test_engine_id_surface.py``.
+"""The role surface — one vocabulary, one owner, in the shape of
+``tests/execution/test_engine_id_surface.py``.
 
 One authority: ``auth/roles.py`` (the members, the tiers, the ranks, the
 resolver); the dashboard mirrors it in ``lib/permissions.ts``. Generic
@@ -48,7 +48,7 @@ _MAP_READS = ("agent_roles", "get_user_agent_roles")
 # {path: (reason, count of member operands)} — sites outside the authority
 # that compare one of the six words, each ANOTHER vocabulary sharing it.
 KNOWN_SITES: dict[str, tuple[str, int]] = {
-    "proxy/services/notifications/notification_manager.py": (
+    "proxy/services/notifications/audience.py": (
         "the notification scope (user | agent | global | admin), not a role", 1),
     "proxy/api/apps/app_proxy.py": (
         "the app token basis (viewer | external | agent | app | step), not a role", 3),

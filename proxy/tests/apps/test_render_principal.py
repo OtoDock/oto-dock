@@ -1,5 +1,5 @@
-"""The render principal (auth/render_principal.py, APPS.md "Security
-model"): a live render token in its own cookie is a viewer of one app and
+"""The render principal (auth/render_principal.py):
+a live render token in its own cookie is a viewer of one app and
 nothing else — the allowlist answers 403 everywhere else, the token dies
 with its job, a session validator never takes it, a proxied peer never
 gets it — and the viewer claim it mints names the check instance, which is
@@ -118,8 +118,9 @@ def test_the_cookie_is_a_viewer_of_one_app_and_403_everywhere_else():
     ]:
         r = client.request(method, path)
         assert r.status_code == 403 and r.json()["detail"] == blocked, (method, path, r.text)
-    # file-tools' question: live, then not.
-    assert client.get("/v1/internal/render/verify", headers={"Authorization": f"Bearer {token}"}).status_code == 204
+    # The render browser's question: live, naming the app it may draw, then not.
+    live = client.get("/v1/internal/render/verify", headers={"Authorization": f"Bearer {token}"})
+    assert live.status_code == 200 and live.json() == {"app": row["id"]}
     rp.release(jti)
     assert client.get("/v1/internal/render/verify", headers={"Authorization": f"Bearer {token}"}).status_code == 401
     assert client.get(f"/v1/apps/{row['id']}").status_code == 403
@@ -203,3 +204,25 @@ def test_a_check_claim_reaches_the_check_instance_only_while_it_runs(tmp_path):
         assert r.status_code == 503 and r.headers.get("x-otodock-server") != "up"
     finally:
         srv.shutdown()
+
+
+def test_a_render_as_a_person_mints_the_claim_a_press_of_theirs_would():
+    """Drawn as a person (decision 56), the claim names that person, their
+    username and role on the agent, the check instance and ``person``; the
+    app judges their own access, so one who may not see it gets nothing."""
+    task_store.upsert_user("pia-sub", "pia@test.com", "Pia", "member")
+    task_store.add_user_agent("pia-sub", AGENT, "editor", "test")
+    row = _row()
+    token, jti = rp.mint(row["id"], "pia-sub", AGENT, person=True)
+    client.cookies.set(rp.COOKIE_NAME, token)
+    r = client.post(f"/v1/apps/{row['id']}/viewer-token")
+    assert r.status_code == 200, r.text
+    claims = app_tokens.verify(r.json()["token"], row["id"], app_tokens.PURPOSE_VIEWER)
+    assert claims["sub"] == "pia-sub" and claims["person"] is True and claims["instance"] == "check"
+    assert claims["username"] == (task_store.get_username_by_sub("pia-sub") or "") and claims["role"] == "editor"
+    rp.release(jti)
+    task_store.upsert_user("quinn-sub", "quinn@test.com", "Quinn", "member")
+    token, jti = rp.mint(row["id"], "quinn-sub", AGENT, person=True)
+    client.cookies.set(rp.COOKIE_NAME, token)
+    assert client.post(f"/v1/apps/{row['id']}/viewer-token").status_code == 404
+    rp.release(jti)

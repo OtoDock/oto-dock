@@ -35,6 +35,7 @@ from satellite.terminal.otodock_proto import (
     T_OPENED,
     T_OUTPUT,
     T_RESIZE,
+    T_WAITING,
     encode,
     encode_json,
     read_frame,
@@ -441,6 +442,104 @@ async def test_evict_local_conn():
         and _check("evict-local: PTY kept alive", "s1" in sm.pty_sessions)
         and _check("evict-local: conn removed", "s1" not in sm._otodock_conns)
     )
+
+
+class _AnswersInTurn(FakeWS):
+    """A platform that answers each ask with the next answer of ``answers``."""
+
+    def __init__(self, answers):
+        super().__init__(None)
+        self.answers, self.asks = list(answers), []
+
+    async def request_local_session(self, args, timeout=30.0):
+        self.asks.append(dict(args))
+        await asyncio.sleep(0)          # a request goes out over the link
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+_RUNNING = {"type": "local_session_error", "code": "turn_running", "wait_s": 7200,
+            "reason": "This chat is still answering in the dashboard. It can open here once the reply is done."}
+
+
+async def test_a_resume_waits_while_the_reply_runs_then_opens(monkeypatch):
+    monkeypatch.setattr(local_socket, "_ASK_AGAIN_S", 0.01)
+    sm = FakeSM(FakeSession())
+    ws = _AnswersInTurn([_RUNNING, _RUNNING, {"type": "local_session_opened", "session_id": "s1", "chat_id": "c1"}])
+    srv = local_socket.LocalControlServer(ws, sm)
+    await srv.start()
+    try:
+        reader, writer = await _client_open({"agent": "a", "execution_path": "claude-code-cli", "cwd": "/tmp",
+                                             "resume_chat_id": "c1"})
+        first = await asyncio.wait_for(read_frame(reader), 2)
+        second = await asyncio.wait_for(read_frame(reader), 2)
+        writer.close()
+    finally:
+        await asyncio.wait_for(srv.stop(), 2)
+    assert first == (T_WAITING, json.dumps({"reason": _RUNNING["reason"]}).encode())   # said once
+    assert second[0] == T_OPENED and json.loads(second[1])["session_id"] == "s1"
+    assert len(ws.asks) == 3 and all(a["wait"] is True and a["resume_chat_id"] == "c1" for a in ws.asks)
+
+
+async def test_a_client_that_leaves_while_it_waits_ends_the_asks(monkeypatch):
+    monkeypatch.setattr(local_socket, "_ASK_AGAIN_S", 0.05)
+    sm = FakeSM(FakeSession())
+    ws = _AnswersInTurn([_RUNNING])
+    srv = local_socket.LocalControlServer(ws, sm)
+    waited: list = []
+    ended = asyncio.Event()
+    real = local_socket.LocalControlServer._open_when_free
+
+    async def _tracked(self, *a, **kw):
+        try:
+            waited.append(await real(self, *a, **kw))
+            return waited[-1]
+        finally:
+            ended.set()
+    monkeypatch.setattr(local_socket.LocalControlServer, "_open_when_free", _tracked)
+    await srv.start()
+    try:
+        reader, writer = await _client_open({"agent": "a", "execution_path": "claude-code-cli", "cwd": "/tmp",
+                                             "resume_chat_id": "c1"})
+        assert (await asyncio.wait_for(read_frame(reader), 2))[0] == T_WAITING
+        writer.close()                                       # Ctrl-C
+        await asyncio.wait_for(ended.wait(), 2)              # the wait ended: no ask comes after it
+    finally:
+        await asyncio.wait_for(srv.stop(), 2)
+    assert waited == [None] and len(ws.asks) <= 2 and sm.attached == {}
+
+
+async def test_a_wait_ends_at_the_turns_ceiling(monkeypatch):
+    monkeypatch.setattr(local_socket, "_ASK_AGAIN_S", 0.01)
+    sm = FakeSM(None)
+    ws = _AnswersInTurn([{**_RUNNING, "wait_s": 0.05}])
+    srv = local_socket.LocalControlServer(ws, sm)
+    await srv.start()
+    try:
+        reader, writer = await _client_open({"agent": "a", "execution_path": "claude-code-cli", "cwd": "/tmp",
+                                             "resume_chat_id": "c1"})
+        assert (await asyncio.wait_for(read_frame(reader), 2))[0] == T_WAITING
+        ftype, payload = await asyncio.wait_for(read_frame(reader), 2)
+        writer.close()
+    finally:
+        await asyncio.wait_for(srv.stop(), 2)
+    assert ftype == T_ERROR and json.loads(payload)["reason"] == local_socket.REPLY_STILL_RUNS
+
+
+async def test_a_refusal_with_no_name_is_passed_on_as_before():
+    """A platform older than this program refuses a running turn in words
+    alone: the command prints them and stops."""
+    sm = FakeSM(None)
+    ws = _AnswersInTurn([{"type": "local_session_error", "reason": "that chat was not found"}])
+    srv = local_socket.LocalControlServer(ws, sm)
+    await srv.start()
+    try:
+        reader, writer = await _client_open({"agent": "a", "execution_path": "claude-code-cli", "cwd": "/tmp",
+                                             "resume_chat_id": "c1"})
+        ftype, payload = await asyncio.wait_for(read_frame(reader), 2)
+        writer.close()
+    finally:
+        await asyncio.wait_for(srv.stop(), 2)
+    assert ftype == T_ERROR and json.loads(payload)["reason"] == "that chat was not found" and len(ws.asks) == 1
 
 
 async def main():

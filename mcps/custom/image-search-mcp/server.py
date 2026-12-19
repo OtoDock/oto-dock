@@ -31,9 +31,11 @@ from urllib.parse import urlparse
 import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool, ToolAnnotations
+from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from PIL import Image
 
+import _path_guard
+from _refusal import refused
 from _tool_args import ToolArgs
 from _url_guard import validate_outbound_url
 
@@ -78,7 +80,7 @@ def _has_stock() -> bool:
 # (deprecated by Google late 2024 / early 2025), so site-restricted CSEs
 # are the only thing it can produce — useless for general image search.
 # SerpAPI's `google_images` engine returns the actual full Google Image
-# Search results across the entire web at ~$0.01 per query.
+# Search results across the entire web at ~$0.015 per query.
 def _has_google() -> bool:
     return bool(SERPAPI_KEY)
 
@@ -204,9 +206,11 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Download an image URL and save it to the agent's workspace. "
                 "Use only when the user explicitly asks to save an image. "
-                "dest_path may be empty (auto-generates images/saved_<uuid>.<ext>), "
-                "relative (joined under workspace), or a sandbox-absolute path "
-                "under the agent's writable scope. Rejects non-image URLs and "
+                "dest_path may be empty (auto-generates images/saved_<8 hex>.<ext>), "
+                "a bare file name (saved in images/), a relative path with a folder "
+                "(joined under workspace), or a sandbox-absolute path under the "
+                "workspace. A path outside the workspace, or one that climbs out, "
+                "lands in images/ under its file name. Rejects non-image URLs and "
                 "files >15MB. No API keys required — pure HTTP download."
             ),
             inputSchema={
@@ -220,8 +224,9 @@ async def list_tools() -> list[Tool]:
                         "type": "string",
                         "default": "",
                         "description": (
-                            "Empty = auto-generate. Relative = under workspace. "
-                            "Absolute sandbox path = validated to stay inside writable scope."
+                            "Empty = auto-generate in images/. A bare name = saved in images/. "
+                            "A relative path with a folder = under workspace. A path ending in / = "
+                            "a made-up name in that folder. A path outside the workspace = images/<name>."
                         ),
                     },
                     "alt_text": {
@@ -238,7 +243,7 @@ async def list_tools() -> list[Tool]:
 
 
 @server.call_tool(validate_input=False)
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict) -> list[TextContent] | CallToolResult:
     arguments, refusal = TOOL_ARGS.check(name, arguments)
     if refusal is not None:
         return refusal
@@ -254,7 +259,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     except Exception as e:
         logger.exception("Tool %s crashed: %s", name, e)
         result = {"error": f"internal error: {e}"}
-    return [TextContent(type="text", text=json.dumps(result))]
+    answer = [TextContent(type="text", text=json.dumps(result))]
+    if "error" in result:
+        # A refusal or a failure is an error result: no cost row counts it.
+        return CallToolResult(content=answer, isError=True)
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -293,12 +302,16 @@ async def _tool_find_images(args: dict) -> dict:
     # Fan out — per-provider count is balanced so a single down provider
     # doesn't starve the result set. Final list is deduped + truncated to `count`.
     per_provider = max(count, 5)
+    asked: list[str] = []
     tasks: list[asyncio.Task] = []
     if use_stock and UNSPLASH_KEY:
+        asked.append("unsplash")
         tasks.append(asyncio.create_task(_search_unsplash(query, per_provider, orientation)))
     if use_stock and PEXELS_KEY:
+        asked.append("pexels")
         tasks.append(asyncio.create_task(_search_pexels(query, per_provider, orientation)))
     if use_google:
+        asked.append("google")
         tasks.append(asyncio.create_task(_search_google(query, per_provider, orientation)))
 
     raw_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -306,10 +319,12 @@ async def _tool_find_images(args: dict) -> dict:
     merged: list[dict] = []
     seen_urls: set[str] = set()
     errors: list[str] = []
-    for res in raw_results:
+    searched: list[str] = []
+    for provider, res in zip(asked, raw_results, strict=True):
         if isinstance(res, Exception):
             errors.append(str(res))
             continue
+        searched.append(provider)
         for hit in res:
             url = hit.get("url") or ""
             if not url or url in seen_urls:
@@ -322,7 +337,10 @@ async def _tool_find_images(args: dict) -> dict:
     if errors:
         logger.warning("Some providers failed: %s", errors)
 
-    return {"images": merged[:count]}
+    # The providers that answered come first, the paid one last of them: the
+    # manifest's cost row reads the answer's start (the pictures of a paid
+    # search may all be cut by ``count``).
+    return {"searched": searched, "images": merged[:count]}
 
 
 async def _search_unsplash(query: str, count: int, orientation: str) -> list[dict]:
@@ -386,7 +404,7 @@ async def _search_google(query: str, count: int, orientation: str) -> list[dict]
     Google Image Search results without that restriction.
 
     Same SERPAPI_KEY as `search_by_image` (Google Lens), same plan quota.
-    Pricing: ~$0.01 per call (counted as one SerpAPI search).
+    Pricing: ~$0.015 per call (counted as one SerpAPI search).
     """
     params: dict[str, str] = {
         "engine": "google_images",
@@ -499,7 +517,7 @@ async def _create_temp_url(abs_path: str) -> tuple[str | None, str | None]:
             )
             if resp.status_code == 200:
                 return resp.json().get("url"), None
-            return None, f"proxy returned {resp.status_code}: {resp.text[:300]}"
+            return None, refused("The search by image did not run.", resp)
     except (httpx.HTTPError, ValueError, AttributeError) as e:
         return None, f"failed to mint temp URL: {e}"
 
@@ -562,7 +580,7 @@ async def _tool_search_by_image(args: dict) -> dict:
             "error": (
                 "Reverse image search not configured. Ask an admin to add "
                 "SERPAPI_KEY in the image-search-mcp admin page "
-                "(https://serpapi.com/manage-api-key — ~$0.01/search)."
+                "(https://serpapi.com/manage-api-key — ~$0.015/search)."
             )
         }
 
@@ -683,39 +701,13 @@ _EXT_FROM_MIME = {
 
 
 def _resolve_save_path(dest_path: str, ext: str) -> tuple[str | None, str | None]:
-    """Resolve dest_path to a writable absolute path inside IMAGE_WORKSPACE.
-
-    Mirrors image-gen-mcp's `_get_save_path` semantics: empty → auto-name,
-    relative → joined under workspace, absolute sandbox path → validated to
-    stay inside workspace. Re-anchors out-of-scope absolute paths to the
-    default subdir so accidental escapes (`/etc/passwd`) become safe writes
-    under workspace/images/.
-    """
-    if not IMAGE_WORKSPACE:
-        return None, "IMAGE_WORKSPACE not set"
-    workspace = IMAGE_WORKSPACE.rstrip("/")
-    default_dir = os.path.join(workspace, DEFAULT_SAVE_SUBDIR)
-
-    if not dest_path:
-        return os.path.join(default_dir, f"saved_{uuid.uuid4().hex[:8]}.{ext}"), None
-
-    if os.path.isabs(dest_path):
-        # Path is already in satellite-host form on remote (stdio
-        # interceptor) or sandbox-virtual on local (bwrap maps to host).
-        # IMAGE_WORKSPACE is also pre-translated to match.
-        host_path = os.path.normpath(dest_path)
-        if host_path == workspace or host_path.startswith(workspace + os.sep):
-            return host_path, None
-        # Re-anchor out-of-scope absolute paths to the default subdir
-        # (MCP-level safety so save_image always writes inside workspace
-        # even when the LLM picks an external full-FS-admitted path).
-        return os.path.join(default_dir, os.path.basename(host_path) or f"saved_{uuid.uuid4().hex[:8]}.{ext}"), None
-
-    # Relative path — block parent escapes, then join.
-    normalized = os.path.normpath(dest_path)
-    if normalized.startswith("..") or normalized == "..":
-        return None, "parent-traversal (..) is not allowed in dest_path"
-    return os.path.join(workspace, normalized), None
+    """``(path, None)`` where a picture is saved under IMAGE_WORKSPACE
+    (``_path_guard``, its folder ``images/``), or ``(None, why)``."""
+    try:
+        return _path_guard.save_path(IMAGE_WORKSPACE, dest_path, ext=ext, prefix="saved",
+                                     root_name="IMAGE_WORKSPACE", default_dir=DEFAULT_SAVE_SUBDIR), None
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
 
 
 async def _open_final(client: httpx.AsyncClient, method: str, url: str):

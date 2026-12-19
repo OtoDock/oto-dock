@@ -1,5 +1,5 @@
 """A paired machine's memory on the platform (``core/concurrency_paired.py``,
-``core/remote/machine_memory.py``, the count in ``satellite_connection``).
+``core/remote/machine_memory.py``, the count in ``connection/machines.py``).
 
 A personal or admin machine whose satellite reports its memory starts a NEW
 session only when it leaves the machine's reserve free: idle sessions there

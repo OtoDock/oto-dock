@@ -751,7 +751,7 @@ def test_agent_trigger_on_personal_subscription_points_at_the_agent_surface(temp
         _register(scope="agent", subscription_id=sid)
     msg = str(ei.value)
     assert "personal" in msg
-    assert "Agent Settings → MCPs → github-mcp → one of its accounts → Subscribe to events" in msg
+    assert "in the agent's settings, MCPs, github-mcp: open one of its accounts and choose Subscribe to events" in msg
 
 
 def test_user_trigger_on_agent_subscription_points_at_connected_accounts(temp_db):
@@ -760,8 +760,8 @@ def test_user_trigger_on_agent_subscription_points_at_connected_accounts(temp_db
     with pytest.raises(TriggerValidationError) as ei:
         _register(scope="user", subscription_id=sid)
     msg = str(ei.value)
-    assert "belongs to agent 'agent-x'" in msg
-    assert "Subscribe as: Me" in msg
+    assert "belongs to the agent 'agent-x'" in msg
+    assert "Add one in User Settings, Integrations, Connected Accounts" in msg
 
 
 def test_matching_scopes_link(temp_db):
@@ -772,8 +772,7 @@ def test_matching_scopes_link(temp_db):
 
 def test_a_trigger_made_before_its_subscription_is_bound_later(temp_db):
     """An app's trigger is usually created before the agent's subscription
-    exists (found on the internal install: the developer dashboard's
-    github trigger sat with no subscription while the events went nowhere).
+    exists (else it sits with no subscription while the events go nowhere).
     An edit binds it under the creation rule; '' unbinds."""
     from services.scheduler import trigger_manager
     from storage.automation import trigger_store
@@ -781,7 +780,7 @@ def test_a_trigger_made_before_its_subscription_is_bound_later(temp_db):
     assert row["subscription_id"] is None
     personal = _seed_subscription(scope="user", owner="user-test", agent=None)
     ok, err = trigger_manager.update_trigger(row["id"], {"subscription_id": personal})
-    assert not ok and "one of its accounts → Subscribe to events" in (err or "")
+    assert not ok and "open one of its accounts and choose Subscribe to events" in (err or "")
     sid = _seed_subscription(scope="service", owner="", agent="agent-x")
     ok, err = trigger_manager.update_trigger(row["id"], {"subscription_id": sid})
     assert ok and err is None
@@ -811,8 +810,8 @@ def _seed_member(sub: str, agent: str, role: str = "editor"):
 
 def test_agent_trigger_notify_without_target_reaches_its_agent(temp_db, monkeypatch):
     """The dashboard's create modal and the phone-route button send no target:
-    the notify broadcasts to the trigger's agent (TRIGGERS.md "NULL =
-    broadcast"), it does not go to nobody."""
+    the notify broadcasts to the trigger's agent,
+    it does not go to nobody."""
     import asyncio
     _seed_user("user-ed", "ed")
     _seed_member("user-ed", "agent-x")
@@ -1033,6 +1032,59 @@ def test_firing_a_trigger_by_id_needs_the_edit_authority(temp_db, monkeypatch):
     assert fired == [tx["id"], tx["id"], ty["id"]]
 
 
+def test_a_vendor_triggers_test_fire_reaches_it_as_a_delivery_would(temp_db, monkeypatch):
+    """A trigger of a vendor subscription gets its sample normalized as the
+    vendor's delivery would be (the provider's normalizer, the catalog's
+    key), so its placeholders read the event; a plain trigger's sample fires
+    as it was sent."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from api.events import triggers as api
+    from auth import webhook_providers
+    from auth.webhook_providers.generic import GenericWebhookProvider
+    from services.webhooks import webhook_dispatcher
+    from storage.automation import trigger_store, webhook_subscription_store
+    tx, _ty, cookie, _session = _by_id_world()
+    webhook_subscription_store.create_subscription(
+        scope="service", owner="", agent="agent-x", mcp_name="sample-mcp", provider_id="samplevendor",
+        account_label="default", vendor_target="", selected_events=["thing.changed"],
+        selected_subevents={}, signing_secret="", created_by="user-admin", subscription_id="sub-sample")
+    vendor = trigger_store.create_trigger(
+        slug="on-change", name="On change", scope="agent", agent="agent-x", created_by="user-admin",
+        notify_enabled=True, notify_title="t", notify_body="b", notify_target_scope="agent",
+        subscription_id="sub-sample")
+    block = {"event_catalog": [{"key": "thing.changed", "label": "Things",
+                                "match": {"event_type": "changed"}}],
+             "payload_normalization": {"event_type_path": "body.type",
+                                       "actor": {"id_path": "body.user.id"}}}
+    monkeypatch.setattr(webhook_subscription_store, "get_subscription", lambda sid: {
+        "id": sid, "provider_id": "samplevendor", "mcp_name": "sample-mcp"}
+        if sid == "sub-sample" else None)
+    monkeypatch.setattr(webhook_dispatcher.mcp_registry, "get_manifest", lambda name: SimpleNamespace(
+        credentials=SimpleNamespace(webhooks=block)) if name == "sample-mcp" else None)
+    monkeypatch.setitem(webhook_providers._MANIFEST_CACHE, "samplevendor",
+                        GenericWebhookProvider(provider_id="samplevendor"))
+    fired = []
+
+    async def _fire(row, body, **kw):
+        fired.append((row["id"], body, kw.get("vendor_event")))
+        return {"status": "ok"}
+    monkeypatch.setattr(api.trigger_manager, "fire_trigger", _fire)
+
+    class _Sample:
+        async def json(self):
+            return {"type": "changed", "user": {"id": "U42"}}
+
+    manager = cookie("user-m", "manager")
+    assert asyncio.run(api.fire_test_endpoint(vendor["id"], _Sample(), user=manager))["status"] == "ok"
+    assert asyncio.run(api.fire_test_endpoint(tx["id"], _FireReq(), user=manager))["status"] == "ok"
+    (vid, vbody, event), (tid, tbody, none) = fired
+    assert vid == vendor["id"] and vbody == {"type": "changed", "user": {"id": "U42"}}
+    assert event.event_type == "thing.changed" and event.actor.get("id") == "U42"
+    assert tid == tx["id"] and tbody == {"msg": "hi"} and none is None
+
+
 def test_a_user_backed_session_manages_only_its_own_agents_triggers(temp_db):
     """Edit, pause, resume and delete by id pin a session to its own agent,
     as create does — a manager's (or an admin's) session included; a no-user
@@ -1042,14 +1094,16 @@ def test_a_user_backed_session_manages_only_its_own_agents_triggers(temp_db):
     from fastapi import HTTPException
 
     from api.events import triggers as api
+    from auth import automations
     from auth.providers import UserContext
     from storage.automation import trigger_store
     tx, ty, _cookie, session = _by_id_world()
     for ctx in (session("user-m", "agent-y"), session("user-admin", "agent-y", "admin")):
-        assert api._can_manage_trigger(tx, ctx) is False
-        with pytest.raises(HTTPException) as e:
-            api._check_trigger_mutation_authority(tx, ctx)
-        assert e.value.status_code == 403
+        for act in (automations.USE, automations.RESUME, automations.STOP):
+            assert api._may_act(tx, ctx, act) is False
+            with pytest.raises(HTTPException) as e:
+                api._check_trigger_act(tx, ctx, act)
+            assert e.value.status_code == 403
         for call in (
             lambda ctx=ctx: api._edit_impl(tx["id"], api.EditTriggerRequest(name="x"), ctx),
             lambda ctx=ctx: api.pause_trigger_endpoint(tx["id"], user=ctx),
@@ -1205,3 +1259,98 @@ def test_a_vendor_task_fire_that_failed_leaves_the_event_to_the_next_delivery(te
                                          {}, vendor_event=event, event_id="github:g-9"))
     assert first["status"] == "failed" and second["actions"] == ["task"]
     assert calls == ["trig-a", "trig-b"]
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# A vendor's event whose account is gone runs no task
+# ───────────────────────────────────────────────────────────────────────────
+
+_PROV, _TOOL, _AGENT, _LENDER = "prov-x", "mail-x", "agent-ev", "user-admin"
+
+
+def _event_world(monkeypatch):
+    """An agent whose own set lends Mail X's accounts ``c`` and ``d``, one
+    subscription on each and a trigger of each, both linking one task that
+    also notifies. Runs and notifications recorded."""
+    from services.notifications import notification_manager
+    from services.scheduler import scheduler, trigger_manager
+    from storage.agents import agent_store
+    from storage.automation import webhook_subscription_store
+    from storage.identity import credential_store, service_account_set
+    agent_store.create_agent(_AGENT, "Event Agent")
+    _create_trigger_task(task_id="dyn-ev", scope="agent", created_by=_LENDER, agent=_AGENT)
+    out = {"runs": [], "notified": []}
+    for label in ("c", "d"):
+        credential_store.set_user_credentials(_LENDER, _TOOL, {"K": label}, account_label=label)
+        assert service_account_set.add_service_account_to_agent(
+            _TOOL, _AGENT, account_label=label, owner_sub=_LENDER) == ""
+        sub = webhook_subscription_store.create_subscription(
+            scope="service", owner=_LENDER, agent=_AGENT, mcp_name=_TOOL, provider_id=_PROV,
+            account_label=label, vendor_target="o/r", selected_events=["push"], selected_subevents={},
+            signing_secret="", created_by=_LENDER)
+        out[label] = trigger_manager.register_trigger(
+            name=f"On push {label}", scope="agent", agent=_AGENT, created_by=_LENDER, task_id="dyn-ev",
+            notify_enabled=True, notify_title="Pushed", notify_body="A push", subscription_id=sub["id"])
+
+    async def _now(task_def, **kw):
+        out["runs"].append((kw["trigger_source"], kw["trigger_payload"]))
+        return f"run-{len(out['runs'])}"
+
+    async def _notify(**kw):
+        out["notified"].append(kw["source_id"])
+        return [{"id": "d-1"}]
+    monkeypatch.setattr(scheduler, "trigger_task_now", _now)
+    monkeypatch.setattr(notification_manager, "fire_notification", _notify)
+    monkeypatch.setattr(trigger_manager, "_vendor_task_fires", {})
+    return out
+
+
+def _deliver(trigger: dict, *, source: str | None = None, vendor=True):
+    """A delivery of one event through the trigger's subscription; with
+    ``source`` a test fire of a sample (``vendor``) or a key's call."""
+    import asyncio
+
+    from auth.webhook_providers.base import NormalizedEvent
+    from services.scheduler import trigger_manager
+    from services.webhooks import webhook_dispatcher
+    from storage.automation import trigger_store
+    event = NormalizedEvent(event_type="push", vendor_event_id="ev-1", global_event_id="g-1") if vendor else None
+    return asyncio.run(trigger_manager.fire_trigger(
+        trigger_store.get_trigger(trigger["id"]), {}, vendor_event=event,
+        trigger_source=source or webhook_dispatcher.event_source(_PROV, trigger["subscription_id"], "push"),
+        event_id="" if source else f"{_PROV}:g-1"))
+
+
+def test_an_event_whose_account_left_runs_no_task_says_why_notifies_and_frees_the_event(temp_db, monkeypatch):
+    """Account ``c`` leaves the agent's set while its subscription row stands
+    (the window before the sweep): the event's task does not run, the trigger
+    holds the sentence, its notification is sent, and the same event through
+    ``d``'s subscription runs the task on its own account."""
+    from storage.automation import trigger_store
+    from storage.identity import credential_store
+    world = _event_world(monkeypatch)
+    assert credential_store.remove_service_agent_binding(_TOOL, _AGENT, account_label="c")
+    out = _deliver(world["c"])
+    assert world["runs"] == [] and world["notified"] == [world["c"]["id"]]
+    assert out["status"] == "partial" and out["actions"] == ["notify"]
+    sentence = "The task did not run. The account this event came from is no longer connected."
+    assert trigger_store.get_trigger(world["c"]["id"])["last_error"] == sentence
+    out = _deliver(world["d"])
+    assert out["actions"] == ["task", "notify"]
+    [(source, payload)] = world["runs"]
+    assert (payload["provider_id"], payload["subscription_id"]) == (_PROV, world["d"]["subscription_id"])
+    assert source.startswith("webhook:")
+
+
+def test_only_a_vendors_event_is_held_to_the_account_it_came_from(temp_db, monkeypatch):
+    """A test fire and a key's call carry no event from the subscription's
+    account: with that account gone their task runs as it does today; the
+    vendor's own delivery of an event does not run it."""
+    from storage.identity import credential_store
+    world = _event_world(monkeypatch)
+    assert credential_store.remove_service_agent_binding(_TOOL, _AGENT, account_label="c")
+    key = f"agent:{_AGENT}/{world['c']['slug']}"
+    _deliver(world["c"], source="test:user-adm")
+    _deliver(world["c"], source=key, vendor=False)
+    assert _deliver(world["c"])["actions"] == ["notify"]
+    assert [(s, p["provider_id"]) for s, p in world["runs"]] == [("test:user-adm", ""), (key, "")]

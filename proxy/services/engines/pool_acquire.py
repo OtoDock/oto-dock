@@ -12,6 +12,7 @@ from typing import cast
 
 import psycopg
 
+from core import background
 from core.execution_layer import SubscriptionHandle
 from services.billing import pool_caps as _pool_caps
 from services.engines import pool_moves
@@ -39,6 +40,7 @@ from services.engines.pool_state import (
     _session_scope_keys,
     _session_subscriptions,
     _session_token_expiry,
+    _starts_in_flight,
 )
 from services.engines.pool_writer import (
     _queue_write,
@@ -81,9 +83,9 @@ class NoSubscriptionError(Exception):
         "local_only": "This agent allows only local models on this engine. Ask an "
                       "administrator to add a local model server in Setup, AI "
                       "Engines, or pick another engine.",
-        "folder_busy": "Other sessions of this agent are running on another AI account, and "
-                       "this engine cannot change its sign-in while they run. It can start "
-                       "once they end.",
+        "folder_busy": "Other sessions of this agent run on another AI account. This "
+                       "engine cannot change its sign-in while they run. Try again once "
+                       "they end.",
     }
 
     def __init__(self, reason: str, message: str = ""):
@@ -153,12 +155,11 @@ def _select_sticky(
     model, the spawn goes there and a rebalance pass is scheduled so the
     scope's other sessions follow onto the same account (the new spawn's
     credential file already points them there; the pass formalizes the
-    bindings). Live-observed
-    2026-09-11: sessions kept spawning onto an account at 96 % of its
-    session window for a tick while the other account had headroom. The
-    pin of an engine that refuses another account's sign-in under a live
-    process (``_takes_sign_in_in_place``) yields only to a refusal of the
-    pinned account, never to a window past its mark."""
+    bindings). Otherwise sessions keep spawning onto an account at 96 %
+    of its session window for a tick while the other account has
+    headroom. The pin of an engine that refuses another account's sign-in
+    under a live process (``_takes_sign_in_in_place``) yields only to a
+    refusal of the pinned account, never to a window past its mark."""
     if not sticky_scope:
         return None
     pinned = _sticky_subscription_id(sticky_scope)
@@ -356,6 +357,7 @@ def acquire_subscription(
         # concurrent same-scope spawn can't pick a different one meanwhile.
         with _session_maps_lock:
             _scope_recent[sticky_scope] = (handle.subscription_id, time.time())
+            _starts_in_flight.setdefault(sticky_scope, []).append((handle.subscription_id, time.time()))
     return handle
 
 
@@ -365,9 +367,8 @@ def acquire_subscription(
 _rebind_lock = threading.Lock()
 
 
-# Keep fire-and-forget rebind tasks referenced until done (an unreferenced
-# asyncio.Task can be garbage-collected mid-flight).
-_rebind_tasks: set[asyncio.Task] = set()
+#: The owner of the rebinds a pool change asks for (``core.background``).
+REBIND_OWNER = "pool-rebind"
 
 
 def schedule_rebalance(reason: str) -> None:
@@ -377,19 +378,16 @@ def schedule_rebalance(reason: str) -> None:
     instead of erroring until the next freshness tick. Unlike
     ``schedule_rebind`` this must also work from WORKER THREADS: the
     interactive tailers (the main limit reporters) run via ``to_thread``, so
-    with no running loop it hops to the loop token_fanout captured at startup.
+    with no running loop it hops to the loop the boot bound (``token_fanout.on_loop``).
     The worker's per-tick pass is the retry loop, so a lost task (no loop at
     all: tests/scripts) only delays convergence by ≤5 min."""
-    def _spawn(loop: asyncio.AbstractEventLoop) -> None:
-        task = loop.create_task(
-            asyncio.to_thread(rebalance_scopes, reason=reason)
-        )
-        _rebind_tasks.add(task)
-        task.add_done_callback(_rebind_tasks.discard)
+    def _spawn() -> None:
+        background.spawn(asyncio.to_thread(rebalance_scopes, reason=reason), name="rebalance",
+                         owner=REBIND_OWNER, at_stop=background.FINISH)
 
     from services.engines import token_fanout
     # No loop at all (tests / scripts): the worker pass converges.
-    token_fanout.on_loop(lambda: _spawn(asyncio.get_running_loop()))
+    token_fanout.on_loop(_spawn)
 
 
 def _move_seat(old_sub: str, new_sub: str, session_id: str = "") -> None:
@@ -631,6 +629,10 @@ def _prune_scope_maps(live_keys: set[str]) -> None:
     with _session_maps_lock:
         for key in [k for k, (_s, at) in _scope_recent.items() if at < cutoff]:
             _scope_recent.pop(key, None)
+        for key, starts in list(_starts_in_flight.items()):
+            starts[:] = [(sub, at) for sub, at in starts if at >= cutoff]
+            if not starts:
+                _starts_in_flight.pop(key, None)
 
 
 def _cause_for(old_sub: str, layer: str, facts: _ScopeFacts) -> Cause | None:

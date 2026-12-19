@@ -90,6 +90,17 @@ def open_cards_in_chat(chat_id: str, session_id: str, since: str) -> int:
             (chat_id, session_id, since)).fetchone()["n"])
 
 
+def open_cards_of_action(chat_id: str, session_id: str, since: str, action: str) -> int:
+    """The open cards of the chat's current session (as ``open_cards_in_chat``
+    counts them) with a button of ``action``."""
+    with get_conn() as conn:
+        return int(conn.execute(
+            "SELECT COUNT(*) AS n FROM chat_cards c WHERE c.chat_id = %s AND c.session_id = %s "
+            "AND c.resolved_at IS NULL AND c.created_at >= %s AND c.buttons @> %s::jsonb "
+            "AND NOT EXISTS (SELECT 1 FROM card_clicks k WHERE k.card_id = c.id)",
+            (chat_id, session_id, since, json.dumps([{"action": action}]))).fetchone()["n"])
+
+
 def claim_click(card_id: str, button: str, person_sub: str, options: dict, *, resolves: bool) -> dict | None:
     """The click's row, written before the action runs; None when the
     button was clicked already or, for a click that resolves the card, when

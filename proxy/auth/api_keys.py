@@ -40,7 +40,7 @@ from starlette.responses import JSONResponse, Response
 
 import config
 from auth import api_key_endpoints as endpoints, rate_limiter
-from auth.providers import UserContext, auth_gate
+from auth.providers import UserContext, auth_gate, session_cookie_name
 
 logger = logging.getLogger("otodock.api-keys")
 
@@ -168,8 +168,9 @@ def _principal(row: dict, scope_needed: str) -> UserContext:
         # A key that matched and has ended is no failed guess.
         raise KeyRefused(401, refusal or "This key's account is gone.", failed=False)
     if api_key_manager.is_pre_2_0(row):
-        # No end date, and no sign-in ends it: it keeps what it had, the
-        # person's webhook fires, and reaches no public route.
+        # No end date: it keeps what it had (the person's webhook fires) and
+        # reaches no public route. A sign-out everywhere after the update
+        # ends it (``key_row_refusal``).
         raise KeyRefused(403, TRIGGERS_ONLY, failed=False)
     if auth_gate(user):
         raise KeyRefused(403, "This key's account must change its password or set up "
@@ -267,7 +268,8 @@ async def gate(request: Request) -> Response | None:
     if not endpoints.is_key_bearer(authorization):
         if not path.startswith(endpoints.PUBLIC_PREFIX):
             return None
-        if path in endpoints.COOKIE_PATHS and method == "GET" and request.cookies.get("session"):
+        if (path in endpoints.COOKIE_PATHS and method == "GET"
+                and request.cookies.get(session_cookie_name())):
             return None
         return _refusal(401, NO_KEY)
     route = endpoints.key_route(method, path)

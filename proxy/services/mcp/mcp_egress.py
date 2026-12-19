@@ -160,7 +160,8 @@ def _platform_targets() -> _PlatformTargets:
         # The compose interpolation variables never reach the container's
         # environment; ``config.env`` is the bind-mounted ``.env`` there.
         for key, default in (("OTODOCK_SOCKETPROXY_SUBNET", "10.202.0.0/24"),
-                             ("OTODOCK_DATA_SUBNET", "10.203.0.0/24")):
+                             ("OTODOCK_DATA_SUBNET", "10.203.0.0/24"),
+                             ("OTODOCK_RENDER_SUBNET", "10.206.0.0/24")):
             networks.append(pinned_http.subnet_setting(key, default))
         sidecar_networks.append(pinned_http.subnet_setting("OTODOCK_INTERNAL_SUBNET", "10.204.0.0/24"))
         for host in (*db_hosts, config.DOCKER_SOCKET_PROXY_HOST):

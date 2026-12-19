@@ -5,6 +5,7 @@ itself. Where a test reads the launcher and bwrap argv, it is that
 description rendered as a machine holding the same folders renders it
 (``_rendered``)."""
 
+import dataclasses
 import os
 from pathlib import Path
 
@@ -50,6 +51,13 @@ def tmp_agents(tmp_path):
     return agents_dir, mcps_dir
 
 
+def _tool(mcp_dir, transport="stdio", server_name=""):
+    """An installed tool as the registry holds it, for the folder binds."""
+    from types import SimpleNamespace
+    return SimpleNamespace(name=Path(mcp_dir).name, server_name=server_name, mcp_dir=Path(mcp_dir),
+                           server=SimpleNamespace(transport=transport))
+
+
 def _make_config(agents_dir, mcps_dir, role="manager", username="alice",
                  agent="personal-assistant", mcp_mounts=None,
                  mcp_dir_binds=None):
@@ -72,7 +80,39 @@ def _make_config(agents_dir, mcps_dir, role="manager", username="alice",
         # refuses a description with no forward. The value is cosmetic for
         # these mount-only tests.
         net_forwards=["8400"],
+        # A session with no home runs from its engine folder.
+        runs_from_store=True,
     )
+
+
+def empty_start_file(folder: Path | None = None) -> str:
+    """A machine's empty file, which a session's start-up files are laid
+    over: made in ``folder`` (the sessions folder by default, beside the
+    empty mask folder), by its real path."""
+    import config as app_config
+    folder = (folder or app_config.SESSIONS_DIR).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / ".empty-file"
+    if not f.exists():
+        f.touch(mode=0o644)
+    return str(f)
+
+
+def codex_rules_file(folder: Path | None = None) -> str:
+    """A machine's file of Codex's one rule, beside its empty file."""
+    import config as app_config
+    folder = (folder or app_config.SESSIONS_DIR).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / ".codex-requirements.toml"
+    if not f.exists():
+        f.write_bytes(sandbox_render.CODEX_REQUIREMENTS)
+        f.chmod(0o644)
+    return str(f)
+
+
+def held_files(folder: Path | None = None) -> dict[str, str]:
+    """Both files a machine's render binds into a session's sandbox."""
+    return {"empty_file": empty_start_file(folder), "codex_requirements": codex_rules_file(folder)}
 
 
 def _host(builder: SandboxBuilder, **overrides) -> sandbox_render.RenderHost:
@@ -93,6 +133,7 @@ def _host(builder: SandboxBuilder, **overrides) -> sandbox_render.RenderHost:
         "proxy_target_port": int(getattr(app_config, "INTERNAL_LISTENER_PORT", 0) or 0),
         "extra_ro_binds": tuple(builder.cfg.extra_ro_binds),
         "allow_abs": True,
+        **held_files(),
     }
     values.update(overrides)
     return sandbox_render.RenderHost(**values)
@@ -323,6 +364,58 @@ class TestSandboxBuilderManager:
         assert "/users/bob" not in cmd_str
 
 
+class TestChecksFolderReadOnly:
+    """The agent's checks folder is bound read-only wherever ``/config`` is
+    bound read-write, after it, so a session writes no check at any role;
+    the folder is made first. A session with no ``/config`` gets no bind."""
+
+    @staticmethod
+    def _binds(cfg) -> list[tuple[str, str, str]]:
+        cmd = _rendered(SandboxBuilder(cfg), ["claude"])
+        return [(cmd[i], cmd[i + 1], cmd[i + 2]) for i in range(len(cmd) - 2)
+                if cmd[i] in ("--bind", "--ro-bind")]
+
+    @pytest.mark.parametrize("role,username,extra", [
+        ("manager", "alice", {}),
+        ("admin", "alice", {}),
+        ("manager", "alice", {"mount_shared": False}),
+        ("manager", "", {"config_visible": True}),
+        ("admin", "", {"config_visible": True}),
+    ])
+    def test_read_only_over_the_writable_config(self, tmp_agents, role, username, extra):
+        agents_dir, mcps_dir = tmp_agents
+        agent_dir = agents_dir / "personal-assistant"
+        assert not (agent_dir / "config" / "checks").exists()
+        cfg = dataclasses.replace(_make_config(agents_dir, mcps_dir, role=role, username=username), **extra)
+        binds = self._binds(cfg)
+        config_rw = ("--bind", f"{agent_dir}/config", "/config")
+        checks_ro = ("--ro-bind", f"{agent_dir}/config/checks", "/config/checks")
+        assert config_rw in binds and checks_ro in binds
+        assert binds.index(checks_ro) > binds.index(config_rw)
+        assert (agent_dir / "config" / "checks").is_dir()
+
+    @pytest.mark.parametrize("role,username,extra", [
+        ("editor", "alice", {}),
+        ("contributor", "alice", {}),
+        ("viewer", "alice", {}),
+        ("manager", "", {}),
+        ("manager", "", {"knowledge_rw": True}),
+        ("manager", "alice", {"config_visible": False}),
+    ])
+    def test_no_bind_where_config_is_not_mounted(self, tmp_agents, role, username, extra):
+        agents_dir, mcps_dir = tmp_agents
+        cfg = dataclasses.replace(_make_config(agents_dir, mcps_dir, role=role, username=username), **extra)
+        assert not any(dest in ("/config", "/config/checks") for _f, _s, dest in self._binds(cfg))
+
+    def test_a_link_at_the_checks_folder_refuses_the_build(self, tmp_agents, tmp_path):
+        agents_dir, mcps_dir = tmp_agents
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (agents_dir / "personal-assistant" / "config" / "checks").symlink_to(elsewhere)
+        with pytest.raises(RuntimeError):
+            SandboxBuilder(_make_config(agents_dir, mcps_dir, role="manager")).workspace_mount_table()
+
+
 class TestSandboxBuilderAgentTask:
     def test_cwd(self, tmp_agents):
         agents_dir, mcps_dir = tmp_agents
@@ -518,36 +611,50 @@ class TestSandboxBuilderMCPs:
             # substring assert would false-positive.
             assert str(mcps_dir.resolve()) not in cmd
 
-    def test_mcp_dir_binds_from_config_json_and_toml(self, tmp_agents, tmp_path, monkeypatch):
-        """Derivation scans the session's generated config (either format) for
-        MCPS_DIR-prefixed paths and returns unique existing dir roots +
-        .uv-python; nonexistent dirs are dropped."""
+    def test_mcp_dir_binds_come_from_the_config_keys_json_and_toml(self, tmp_agents, tmp_path, monkeypatch):
+        """Each server key of the session's config (either format) names its
+        installed tool, and its stdio tool's folder is bound with the
+        interpreter folders. A folder a value names is never bound, nor an
+        HTTP tool's or an unknown key's; a tool the build forced in keeps
+        its folder."""
+        import json
+
         import config as app_config
         from core.sandbox.sandbox import mcp_dir_binds_from_config
+        from services.mcp import mcp_manifest_store
 
         _, mcps_dir = tmp_agents
         monkeypatch.setattr(app_config, "MCPS_DIR", mcps_dir)
-        (mcps_dir / ".uv-python").mkdir()
+        (mcps_dir / "custom" / "meetings-mcp").mkdir()
+        monkeypatch.setattr(mcp_manifest_store, "_manifests", {
+            "schedules-mcp": _tool(mcps_dir / "custom" / "schedules-mcp"),
+            "meetings-mcp": _tool(mcps_dir / "custom" / "meetings-mcp"),
+            "camoufox": _tool(mcps_dir / "community" / "camoufox", transport="http", server_name="playwright"),
+        })
         task_dir = str((mcps_dir / "custom" / "schedules-mcp").resolve())
-        root = str(mcps_dir.resolve())
+        camoufox = str((mcps_dir / "community" / "camoufox").resolve())
 
         cfg_json = tmp_path / "mcp-config.json"
-        cfg_json.write_text(
-            f'{{"mcpServers": {{"schedules-mcp": {{"command": "{task_dir}/venv/bin/python", '
-            f'"args": ["{task_dir}/server.py", "{root}/community/ghost-mcp/x.py"]}}}}}}'
-        )
+        cfg_json.write_text(json.dumps({"mcpServers": {
+            "schedules-mcp": {"command": f"{task_dir}/venv/bin/python",
+                              "args": [f"{task_dir}/server.py", f"{camoufox}/screenshots/x.py"]},
+            "playwright": {"type": "http", "url": "http://127.0.0.1:9/mcp/"},
+            "ghost-mcp": {"command": f"{camoufox}/run"},
+        }}))
         binds = mcp_dir_binds_from_config(cfg_json)
         assert task_dir in binds
-        assert str(mcps_dir / ".uv-python") in binds
-        assert not any("ghost-mcp" in b for b in binds)  # nonexistent → dropped
-        assert binds.count(task_dir) == 1                # deduped
+        assert str(mcps_dir.resolve() / ".uv-python") in binds
+        assert not any(b.startswith(camoufox) for b in binds)
+        assert binds.count(task_dir) == 1
 
         cfg_toml = tmp_path / "config.toml"
         cfg_toml.write_text(
             f'[mcp_servers.schedules-mcp]\ncommand = "{task_dir}/venv/bin/python"\n'
-            f'args = ["{task_dir}/server.py"]\n'
+            f'[mcp_servers."meetings-mcp"]\ncommand = "python"\n'
         )
-        assert task_dir in mcp_dir_binds_from_config(cfg_toml)
+        toml_binds = mcp_dir_binds_from_config(cfg_toml)
+        assert task_dir in toml_binds
+        assert str((mcps_dir / "custom" / "meetings-mcp").resolve()) in toml_binds
 
         # No config / missing file → no binds (fail closed).
         assert mcp_dir_binds_from_config(None) == []
@@ -728,6 +835,32 @@ class TestEnsurePersistentClaudeDir:
                   "TaskGet", "TaskOutput", "TaskStop"):
             assert t not in denied, f"{t} should NOT be in deny list"
 
+    def test_claude_codes_own_clean_up_takes_the_admins_window(self, tmp_agents, monkeypatch):
+        """The settings a session on the platform or on a compute machine
+        runs with name the session retention's window as Claude Code's own
+        clean-up: 60 days by default, the admin's number, ten years while
+        the retention is off."""
+        import json
+
+        import config as app_config
+        from storage import database as db
+        agents_dir, _ = tmp_agents
+        monkeypatch.setattr(app_config, "AGENTS_DIR", agents_dir)
+        monkeypatch.setattr(app_config, "BASE_DIR", agents_dir.parent / "proxy")
+        hooks_dir = agents_dir.parent / "proxy" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        (hooks_dir / "permission_gate.py").write_text("# gate")
+
+        def written() -> int:
+            result = ensure_persistent_claude_dir("personal-assistant", username="alice", scope="user")
+            return json.loads((result / "settings.json").read_text())["cleanupPeriodDays"]
+
+        assert written() == 60
+        db.set_platform_setting("session_retention_days", "120")
+        assert written() == 120
+        db.set_platform_setting("session_retention_enabled", "0")
+        assert written() == 3650
+
 
 class TestCopyHookLf:
     """Hook scripts MUST land in the sandbox with LF endings + the exec bit.
@@ -735,7 +868,7 @@ class TestCopyHookLf:
     A CRLF shebang (``#!/usr/bin/env python3\\r``) makes the kernel look for an
     interpreter literally named ``python3\\r`` → the hook fails to start
     (``/usr/bin/env: 'python3\\r': No such file or directory``) and silently
-    bypasses enforcement (observed live after a CRLF crept into a hook source).
+    bypasses enforcement.
     """
 
     def test_strips_crlf_and_sets_executable(self, tmp_path):
@@ -804,14 +937,16 @@ class TestDisallowedBuiltinsConstant:
 
     def test_sandbox_cli_settings_uses_same_list(self):
         from core.layers.cli.config_dir import DISALLOWED_BUILTIN_TOOLS, build_settings
+        from services import path_roles
         settings = build_settings("/users/test/.claude")
-        assert set(settings["permissions"]["deny"]) == set(DISALLOWED_BUILTIN_TOOLS)
+        assert settings["permissions"]["deny"] == [*DISALLOWED_BUILTIN_TOOLS, *path_roles.engine_read_denials()]
 
     def test_sandbox_cli_settings_disables_plugins(self):
         """Platform is the only skill source: with the Skill tool allowed,
         plugin skills must not activate outside install/approval — the
         always-rewritten settings.json keeps every plugin off."""
-        from core.layers.cli.config_dir import DISABLED_BUILTIN_PLUGINS, build_settings
+        from core.layers.cli.cli_start_settings import DISABLED_BUILTIN_PLUGINS
+        from core.layers.cli.config_dir import build_settings
         settings = build_settings("/users/test/.claude")
         # Claude Code 2.1.287 ships built-in mods that an empty map leaves ON
         # (verified on 2.1.289: plugin-authoring loaded and its skill reached
@@ -827,25 +962,41 @@ class TestDisallowedBuiltinsConstant:
                     "cc-plugin-easel@builtin", "cc-plugin-claude-platform@builtin",
                     "cc-plugin-privacy@builtin"):
             assert off in DISABLED_BUILTIN_PLUGINS
-        # The four the platform keeps on are never in the disable map.
-        for keep in ("cc-plugin-agents-md", "cc-plugin-diff", "cc-plugin-telemetry", "cc-plugin-sec-default"):
+        # 2.1.346's built-ins: the words, the terminal's progress, title mark,
+        # example prompts and promos load unless named; three more wait behind
+        # a remote flag.
+        for off in ("cc-plugin-verbs@builtin", "cc-plugin-example-prompts@builtin",
+                    "cc-plugin-promos@builtin", "cc-plugin-terminal-progress@builtin",
+                    "cc-plugin-title-mark@builtin", "cc-plugin-buddy@builtin",
+                    "cc-plugin-keep-awake@builtin", "cc-plugin-plan@builtin"):
+            assert off in DISABLED_BUILTIN_PLUGINS
+        # The four the platform keeps on, and the managed-only HIPAA guard, are
+        # never in the disable map.
+        for keep in ("cc-plugin-agents-md", "cc-plugin-diff", "cc-plugin-telemetry", "cc-plugin-sec-default",
+                     "cc-plugin-hipaa-default"):
             assert not any(p.startswith(keep) for p in DISABLED_BUILTIN_PLUGINS)
         assert set(settings["permissions"]["deny"]) >= {"Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck"}
 
-    def test_the_satellite_switches_off_the_same_builtins(self):
-        """The satellite writes settings.json itself (cli_session._write_cli_hooks):
-        its list of built-ins is the proxy's, read from the file as a literal."""
+    def test_the_satellite_switches_off_the_same_builtins(self, tmp_path):
+        """The satellite writes settings.json itself (cli_session._write_cli_hooks)
+        from the vendored builder: the built-ins its file switches off are the
+        platform's list, and the program keeps no list of its own."""
         import ast
+        import json
+        import sys
 
-        from core.layers.cli.config_dir import DISABLED_BUILTIN_PLUGINS
+        from core.layers.cli.cli_start_settings import DISABLED_BUILTIN_PLUGINS
         from tests._paths import REPO_ROOT
+        # The satellite's tree sits beside proxy/: on the path whatever ran first.
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from satellite.sessions import cli_session
+        cli_session._write_cli_hooks(tmp_path, ["CronCreate"])
+        written = json.loads((tmp_path / "settings.json").read_text())
+        assert written["enabledPlugins"] == {p: False for p in DISABLED_BUILTIN_PLUGINS}
         tree = ast.parse((REPO_ROOT / "satellite" / "sessions" / "cli_session.py").read_text(encoding="utf-8"))
-        twin = None
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "DISABLED_BUILTIN_PLUGINS" for t in node.targets):
-                twin = ast.literal_eval(node.value)
-        assert twin == tuple(DISABLED_BUILTIN_PLUGINS)
+        assert not [node for node in tree.body if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "DISABLED_BUILTIN_PLUGINS" for t in node.targets)]
 
 
 # ---------------------------------------------------------------------------
@@ -1269,7 +1420,7 @@ class TestNetnsIntegration:
         host = _render.RenderHost(
             agents_root=str(agents_dir), mcps_root=str(mcps_dir), empty_dir=str(empty_mount_dir()),
             launcher=str(_LAUNCHER), uid=os.getuid(), gid=os.getgid(),
-            proxy_target_port=link_port,
+            proxy_target_port=link_port, **held_files(),
         )
         probe = (
             "import socket,sys\n"
@@ -1493,13 +1644,19 @@ class TestRefusalWording:
     chats, or an agent-scope chat on any other agent."""
 
     def test_shared_only_is_the_default_sentence(self):
+        """Every role below the editor, and a person with no role there, reads
+        the one short sentence."""
         from core.sandbox.session_config_dir import (
+            SHARED_ONLY_BELOW_EDITOR,
             AgentStateRefused,
             refuse_agent_state_below_editor,
         )
-        with pytest.raises(AgentStateRefused, match="set to Shared only") as e:
-            refuse_agent_state_below_editor("agent", "viewer")
-        assert "run as viewer" in str(e.value) and "turn on personal chats" in str(e.value)
+        for role in ("viewer", "contributor", ""):
+            with pytest.raises(AgentStateRefused) as e:
+                refuse_agent_state_below_editor("agent", role)
+            assert str(e.value) == SHARED_ONLY_BELOW_EDITOR == (
+                "You need the editor role to chat with this agent. Ask an admin for it, or ask the agent's "
+                "manager to turn on personal chats.")
 
     def test_an_agent_scope_chat_elsewhere_says_what_it_runs_as(self):
         from core.sandbox.session_config_dir import (
@@ -1511,7 +1668,7 @@ class TestRefusalWording:
         msg = str(e.value)
         assert msg.startswith("This chat runs as the agent itself")
         assert "Shared only" not in msg and "personal chats" not in msg
-        assert "editor role" in msg and "run as contributor" in msg
+        assert "editor role" in msg and "Your role here is contributor" in msg
         refuse_agent_state_below_editor("agent", "editor", shared_only=False)
 
 
@@ -1555,8 +1712,9 @@ class TestEnginesRefuseTheAgentStateBelowEditor:
         with pytest.raises(AgentStateRefused):
             await get_layer_by_path(path)._prepare("sess-x", cfg)
 
-    def test_the_start_time_refusal_names_what_the_session_runs_as(self, temp_db):
+    def test_the_start_time_refusal_says_what_the_session_needs(self, temp_db):
         from core.sandbox.session_config_dir import (
+            SHARED_ONLY_BELOW_EDITOR,
             AgentStateRefused,
             refuse_session_on_agent_state,
         )
@@ -1565,8 +1723,9 @@ class TestEnginesRefuseTheAgentStateBelowEditor:
         with pytest.raises(AgentStateRefused, match="runs as the agent itself"):
             refuse_session_on_agent_state(self._ctx("contributor"))
         agent_store.update_agent("personal-assistant", collaborative=False, default_scope="agent")
-        with pytest.raises(AgentStateRefused, match="set to Shared only"):
+        with pytest.raises(AgentStateRefused) as e:
             refuse_session_on_agent_state(self._ctx("contributor"))
+        assert str(e.value) == SHARED_ONLY_BELOW_EDITOR
 
     @pytest.mark.asyncio
     async def test_a_machine_refuses_before_any_frame(self):
@@ -1702,7 +1861,11 @@ class TestHeldBindSources:
             _make_config(agents_dir, mcps_dir, username=""),
             app_mounts=[_Mount(str(tmp_path), "/app", False)], app_cwd="/app")
         cmd = _rendered(SandboxBuilder(cfg), ["bun"])
-        assert "--beneath" not in cmd[:cmd.index("--")]
+        head = cmd[:cmd.index("--")]
+        # Only the machine's empty file, which the start-up files are laid
+        # from, is held: no root of the table.
+        assert [head[k + 1] for k, a in enumerate(head) if a == "--beneath"] == [
+            os.path.dirname(empty_start_file())]
 
     def test_the_launcher_takes_the_root_before_its_own_flags(self):
         mod = _launcher_module()
@@ -1983,11 +2146,14 @@ class TestEnginesResolveTheMcpMounts:
 
 def test_the_session_env_turns_the_advisor_tool_off():
     """Claude Code's advisor tool is a second model call its result frame
-    does not count: off on every local spawn (the satellite twins set it
-    too)."""
+    does not count: off on every local spawn, with every other flag of the
+    one copy the satellite's spawns set too (``cli_start_settings.spawn_env``)."""
+    from core.layers.cli.cli_start_settings import spawn_env
+    from core.layers.codex.codex_start_settings import root_bash
     from core.sandbox.env_builder import build_session_env
     env = build_session_env("sess-advisor", "personal-assistant")
     assert env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
+    assert {k: env.get(k) for k in spawn_env(root_bash())} == spawn_env(root_bash())
 
 
 def test_tools_that_really_start_connect_together(monkeypatch):
@@ -1997,11 +2163,13 @@ def test_tools_that_really_start_connect_together(monkeypatch):
     import os
 
     from core import stdio_path_interceptor as itc
+    from core.layers.cli.cli_start_settings import spawn_env
     from core.sandbox.env_builder import build_session_env
     for cores, window in ((1, "3"), (6, "12"), (64, "16"), (None, "3")):
         monkeypatch.setattr(os, "cpu_count", lambda c=cores: c)
         assert build_session_env("sess-window", "personal-assistant")[
             "MCP_SERVER_CONNECTION_BATCH_SIZE"] == window
+        assert spawn_env("")["MCP_SERVER_CONNECTION_BATCH_SIZE"] == window
     assert itc._volatile("MCP_SERVER_CONNECTION_BATCH_SIZE")
 
 
@@ -2032,6 +2200,23 @@ class TestAgentScopePersonalOnly:
         )
         assert "/workspace" in {m.sandbox for m in SandboxBuilder(shared).workspace_mount_table()}
 
+    def test_no_shared_space_starts_in_the_sessions_home(self, tmp_agents, tmp_path, monkeypatch):
+        """The agent scope of an agent with no shared space starts in the
+        session's home: bwrap refuses to enter a /workspace it does not bind,
+        and the tool exits before it lists. Its shared twin starts in
+        /workspace, and a person's session with no shared space in the
+        person's own folder."""
+        agents_dir, mcps_dir = tmp_agents
+        monkeypatch.setattr(_app_config, "SESSIONS_DIR", tmp_path / "sessions")
+        agent_scope = _make_config(agents_dir, mcps_dir, role="manager", username="")
+        for shared, cwd in ((False, sandbox_render.SESSION_HOME), (True, "/workspace")):
+            builder = SandboxBuilder(dataclasses.replace(agent_scope, config_visible=False, mount_shared=shared))
+            assert builder.get_cwd() == cwd
+            assert builder.describe().cwd == cwd
+        person = SandboxBuilder(dataclasses.replace(
+            _make_config(agents_dir, mcps_dir, role="manager", username="alice"), mount_shared=False))
+        assert person.get_cwd() == person.describe().cwd == "/users/alice"
+
 
 # ---------------------------------------------------------------------------
 # The histories of memory and settings are out of every session's reach
@@ -2053,6 +2238,35 @@ _TABLE_SHAPES = [
 ]
 
 
+def _shape_builder(agents_dir, mcps_dir, role: str, username: str, shape: dict) -> SandboxBuilder:
+    """The builder of one of ``_TABLE_SHAPES``, its home made when it names one."""
+    fields = dict(shape)
+    home = fields.pop("home", "")
+    if home:
+        caller = agents_dir / "personal-assistant" / "externals" / "phone" / "caller-1"
+        (caller / ".claude").mkdir(parents=True)
+        fields[home] = str(caller)
+    return SandboxBuilder(dataclasses.replace(_make_config(agents_dir, mcps_dir, role=role, username=username),
+                                              **fields))
+
+
+@pytest.mark.parametrize("role, username, shape", _TABLE_SHAPES,
+                         ids=lambda v: v if isinstance(v, str) else "+".join(sorted(v)) or "plain")
+def test_every_session_starts_in_a_folder_its_table_binds(tmp_agents, tmp_path, monkeypatch,
+                                                          role, username, shape):
+    """bwrap's --chdir enters a folder the table binds, or one inside it, or
+    the session's own home: a working folder the table leaves out stops
+    every program of the session before it runs."""
+    import config as app_config
+    agents_dir, mcps_dir = tmp_agents
+    monkeypatch.setattr(app_config, "SESSIONS_DIR", tmp_path / "sessions")
+    builder = _shape_builder(agents_dir, mcps_dir, role, username, shape)
+    cwd = builder.describe().cwd
+    bound = [m.sandbox.rstrip("/") for m in builder.workspace_mount_table()]
+    assert cwd == sandbox_render.SESSION_HOME or any(cwd == b or cwd.startswith(b + "/") for b in bound), \
+        (cwd, bound)
+
+
 @pytest.mark.parametrize("role, username, shape", _TABLE_SHAPES,
                          ids=lambda v: v if isinstance(v, str) else "+".join(sorted(v)) or "plain")
 def test_no_table_reaches_the_histories_of_memory_and_settings(tmp_agents, tmp_path, monkeypatch,
@@ -2071,16 +2285,9 @@ def test_no_table_reaches_the_histories_of_memory_and_settings(tmp_agents, tmp_p
     monkeypatch.setattr(app_config, "SESSIONS_DIR", tmp_path / "sessions")
     store = git_writer.history_root()
     store.mkdir(parents=True)
-    fields = dict(shape)
-    home = fields.pop("home", "")
-    if home:
-        caller = agents_dir / "personal-assistant" / "externals" / "phone" / "caller-1"
-        (caller / ".claude").mkdir(parents=True)
-        fields[home] = str(caller)
-    cfg = dataclasses.replace(_make_config(agents_dir, mcps_dir, role=role, username=username), **fields)
-    builder = SandboxBuilder(cfg)
+    builder = _shape_builder(agents_dir, mcps_dir, role, username, shape)
     table = builder.workspace_mount_table()
-    assert table or not cfg.mount_shared, "only an agent scope with nothing shared binds nothing"
+    assert table or not builder.cfg.mount_shared, "only an agent scope with nothing shared binds nothing"
     real_store = os.path.realpath(store)
     for mount in table:
         host = os.path.realpath(mount.host)
@@ -2092,17 +2299,19 @@ def test_no_table_reaches_the_histories_of_memory_and_settings(tmp_agents, tmp_p
 
 @pytest.mark.parametrize("named", ["../sessions/history", "./../sessions", "../sessions", "..", "./x"])
 def test_a_tool_folder_bind_never_leaves_the_tools_folder(tmp_agents, tmp_path, monkeypatch, named):
-    """The tool folders a session binds are read from its MCP config's text:
-    only a folder named by two plain parts under the tools folder is bound,
-    so no text there can bind the histories of memory and settings, the
-    sessions folder or anything above them."""
+    """The tool folders a session binds come from its MCP config's server
+    keys: whatever a value there names, only the tool's own folder under the
+    tools folder is bound, so no text there can bind the histories of memory
+    and settings, the sessions folder or anything above them."""
     import dataclasses
     import json
 
     import config as app_config
     from services.infra import git_writer
+    from services.mcp import mcp_manifest_store
     agents_dir, mcps_dir = tmp_agents
     monkeypatch.setattr(app_config, "MCPS_DIR", mcps_dir)
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {"tool": _tool(mcps_dir / "custom" / "tool")})
     monkeypatch.setattr(app_config, "SESSIONS_DIR", tmp_path / "sessions")
     store = git_writer.history_root() / "agents" / "personal-assistant" / "config.git"
     store.mkdir(parents=True)
@@ -2124,3 +2333,40 @@ def test_a_tool_folder_bind_never_leaves_the_tools_folder(tmp_agents, tmp_path, 
         host = os.path.realpath(os.path.join(mcps, rel))
         assert host.startswith(mcps + os.sep), rel
         assert not real_store.startswith(host + os.sep) and not host.startswith(real_store), rel
+
+
+def _named_tool_folders(text: str, mcps_root: str) -> set[str]:
+    """Every folder under the tools folder that a config's text names by two
+    plain parts: the folders a text scan of the config would bind."""
+    import re
+    found = set()
+    for m in re.finditer(re.escape(mcps_root) + r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)", text):
+        if not {m.group(1), m.group(2)} & {".", ".."}:
+            found.add(f"{mcps_root}/{m.group(1)}/{m.group(2)}")
+    return found
+
+
+def test_every_shipped_tool_binds_each_folder_its_config_names(tmp_path, monkeypatch):
+    """For every stdio tool the repository ships, each folder its config
+    entry names lies in a folder its key binds: binding by the key loses no
+    tool a folder it needs."""
+    import json
+
+    import config as app_config
+    from services.mcp import mcp_manifest_store, mcp_server_resolve
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {})
+    mcp_manifest_store.scan_manifests()
+    root = str(app_config.MCPS_DIR.resolve())
+    tools = [m for m in mcp_manifest_store.get_all_manifests().values() if m.server.transport == "stdio"]
+    assert len(tools) > 10
+    compared = 0
+    for m in tools:
+        cfg = tmp_path / f"{m.name}.json"
+        entry = mcp_server_resolve.resolve_server_config(m, "personal-assistant")
+        cfg.write_text(json.dumps({"mcpServers": {m.server_name or m.name: entry}}))
+        bound = _sandbox_mod.mcp_dir_binds_from_config(cfg)
+        named = _named_tool_folders(cfg.read_text(), root)
+        compared += sum(os.path.isdir(d) for d in named)
+        lost = {d for d in named if os.path.isdir(d) and not any(d == b or d.startswith(b + "/") for b in bound)}
+        assert not lost, (m.name, lost)
+    assert compared >= len(tools)

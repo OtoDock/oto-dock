@@ -1,6 +1,6 @@
 """The visibility mirror (``lib/visibility.ts``) in lock-step with
 ``core/session/visibility.py``: the two scopes, the four mode keys and the
-questions. Core-seams phase 5 (the scope hygiene)."""
+questions."""
 
 from __future__ import annotations
 

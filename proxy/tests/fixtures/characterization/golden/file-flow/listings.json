@@ -26,12 +26,20 @@
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   },
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "report_skipped": true,
    "type": "request_manifest"
@@ -56,24 +64,40 @@
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   },
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   },
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   },
   {
    "agent_slug": "flow-agent",
    "command_id": "<id>",
+   "lost_read": {
+    "folders": [],
+    "list": ""
+   },
    "page_size": 4096,
    "type": "request_manifest"
   }

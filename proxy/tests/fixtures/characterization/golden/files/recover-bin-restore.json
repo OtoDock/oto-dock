@@ -1,0 +1,86 @@
+{
+ "answer": {
+  "denied": [
+   "<entry-8>",
+   "no-such-entry"
+  ],
+  "renamed": [
+   {
+    "entry_id": "<entry-1>",
+    "original": "workspace/doc.txt",
+    "restored_as": "workspace/doc (recovered).txt"
+   },
+   {
+    "entry_id": "<entry-2>",
+    "original": "workspace/doc.txt",
+    "restored_as": "workspace/doc (recovered 2).txt"
+   },
+   {
+    "entry_id": "<entry-3>",
+    "original": "workspace/doc.txt",
+    "restored_as": "workspace/doc (recovered 3).txt"
+   },
+   {
+    "entry_id": "<entry-4>",
+    "original": "workspace/README",
+    "restored_as": "workspace/README (recovered)"
+   },
+   {
+    "entry_id": "<entry-5>",
+    "original": "workspace/a/b/report.tar.gz",
+    "restored_as": "workspace/a/b/report.tar (recovered).gz"
+   },
+   {
+    "entry_id": "<entry-7>",
+    "original": "config/agent.md",
+    "restored_as": "config/agent (recovered).md"
+   }
+  ],
+  "restored": [
+   {
+    "entry_id": "<entry-1>",
+    "rel_path": "workspace/doc (recovered).txt"
+   },
+   {
+    "entry_id": "<entry-2>",
+    "rel_path": "workspace/doc (recovered 2).txt"
+   },
+   {
+    "entry_id": "<entry-3>",
+    "rel_path": "workspace/doc (recovered 3).txt"
+   },
+   {
+    "entry_id": "<entry-4>",
+    "rel_path": "workspace/README (recovered)"
+   },
+   {
+    "entry_id": "<entry-5>",
+    "rel_path": "workspace/a/b/report.tar (recovered).gz"
+   },
+   {
+    "entry_id": "<entry-6>",
+    "rel_path": "workspace/gone/new.md"
+   },
+   {
+    "entry_id": "<entry-7>",
+    "rel_path": "config/agent (recovered).md"
+   }
+  ]
+ },
+ "config_after": [
+  "config/agent (recovered).md",
+  "config/agent.md"
+ ],
+ "status": 200,
+ "workspace_after": [
+  "workspace/README",
+  "workspace/README (recovered)",
+  "workspace/a/b/report.tar (recovered).gz",
+  "workspace/a/b/report.tar.gz",
+  "workspace/doc (recovered 2).txt",
+  "workspace/doc (recovered 3).txt",
+  "workspace/doc (recovered).txt",
+  "workspace/doc.txt",
+  "workspace/gone/new.md"
+ ]
+}

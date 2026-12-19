@@ -1,4 +1,4 @@
-"""App steps on the satellite (proxy APPS.md "Steps", 0.5.122).
+"""App steps on the satellite (0.5.122).
 
 Load-bearing: the frame is validated before anything is written (the
 delivery id, the slug, the hash, the working folder inside the agent's
@@ -133,7 +133,7 @@ async def test_a_personal_apps_step_runs_in_the_owners_workspace_without_knowled
 
 @pytest.mark.asyncio
 async def test_a_checks_fields_point_the_payload_and_the_working_folder(sat, tmp_path):
-    """0.5.123 (proxy CHECKS.md): ``payload_env`` names more env variables
+    """0.5.123: ``payload_env`` names more env variables
     that point at the payload file; ``cwd_absolute`` runs the script in a
     session's folder outside the synced tree, through the same guard the
     PTY spawn uses."""
@@ -186,6 +186,16 @@ async def test_the_frame_is_refused_before_anything_is_written(sat):
     await refused("no script", script="")
     big = "#!/bin/sh\n" + "#" * (257 * 1024)
     await refused("256 KB", script=big, sha256=hashlib.sha256(big.encode()).hexdigest())
+
+
+@pytest.mark.asyncio
+async def test_a_working_folder_ending_in_a_line_break_is_refused(sat):
+    cfg, _agents = sat
+    ws = _WS()
+    await SessionManager(cfg).step_run(_frame("#!/bin/sh\necho x\n", workspace_relative="workspace\n"), ws)
+    ack = ws.ack()
+    assert ack["status"] == "error" and "the working folder is not a workspace" in ack["error"], ack
+    assert not step_runner.steps_root().exists() or not any(step_runner.steps_root().iterdir())
 
 
 @pytest.mark.asyncio
@@ -390,8 +400,8 @@ def test_a_missing_interpreter_answers_its_sentence():
 
 @pytest.mark.asyncio
 async def test_a_windows_machine_without_the_baseline_answers_the_sentence(sat, monkeypatch):
-    """The operator's script check on Windows ended "[WinError 2] The system
-    cannot find the file specified": now the ack names what is missing."""
+    """A script check on Windows ended "[WinError 2] The system cannot find
+    the file specified": now the ack names what is missing."""
     from satellite import config as sat_config
     cfg, _agents = sat
     monkeypatch.setattr(step_runner.config, "HOST", sat_config._table()[sat_config.WINDOWS])

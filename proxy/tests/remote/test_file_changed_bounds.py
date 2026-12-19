@@ -8,6 +8,7 @@ for an inline write only.
 import asyncio
 import base64
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -15,14 +16,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import config
+from core import placement
 from core.remote import remote_file_flow, satellite_file_transfer as sft
 from core.remote.satellite_connection import SatelliteConnectionManager
+from core.remote.sync import keep
 from tests._timing import bound
 
 
 def _sec(machine_id="machine-1", agent="my-agent", role="manager"):
     return SimpleNamespace(
-        placement=SimpleNamespace(machine_id=machine_id), role=role, username="alice",
+        placement=placement.PlacementCapabilities(kind=placement.KIND_ADMIN_REMOTE, machine_id=machine_id),
+        role=role, username="alice",
         agent=agent, mount_username=None, knowledge_rw=False,
     )
 
@@ -32,7 +36,7 @@ def _frame(i, session="sess-1", agent="my-agent", path=None):
         "type": "file_changed", "agent_slug": agent,
         "path": path or f"workspace/f{i:04d}.txt", "action": "write",
         "session_id": session, "hash": _X_HASH,
-        "content_b64": base64.b64encode(b"x").decode(),
+        "content_b64": base64.b64encode(b"x").decode(), "size": 1, "mtime_ns": 1,
     }
 
 
@@ -53,6 +57,8 @@ class _Counter:
         self.peak = 0
         self.total = 0
         self.pulling = 0
+        # The platform copy each landing was handed as the one it was judged against.
+        self.replaces: list[object] = []
 
 
 def _parked_applier(cm, gate: asyncio.Event, counter: _Counter):
@@ -98,7 +104,8 @@ def _parked_platform_work(cm, gate: asyncio.Event, counter: _Counter, *, pull_fi
     fleet slot, so its count is the count of fleet slots in use.
     ``pull_first``: an event a "large file" waits on with its slot given back,
     as a pull from its machine does."""
-    async def _inner(agent_dir, msg, machine_id, agent_slug, action, *, slot=None):
+    async def _inner(road, agent_dir, msg, machine_id, writer, *, slot=None, replaces=None):
+        counter.replaces.append(replaces)
         if pull_first is not None and "content_b64" not in msg:
             async with slot.released():
                 counter.pulling += 1
@@ -109,13 +116,13 @@ def _parked_platform_work(cm, gate: asyncio.Event, counter: _Counter, *, pull_fi
         await gate.wait()
         counter.running -= 1
         return True
-    return patch.object(cm, "_apply_file_changed_inner", new=_inner)
+    return patch.object(cm, "_land_write", new=_inner)
 
 
 def _big(i, session, path=None):
     return {"type": "file_changed", "agent_slug": "my-agent", "action": "write",
             "path": path or f"workspace/big{i:04d}.bin", "session_id": session,
-            "hash": f"sha256:{i:064x}", "size": 5_000_000}
+            "hash": f"sha256:{i:064x}", "size": 5_000_000, "mtime_ns": 1}
 
 
 @pytest.mark.asyncio
@@ -144,6 +151,10 @@ async def test_the_global_bound_holds_across_machines(monkeypatch, tmp_path):
             if counter.total == 40 and counter.running == 0:
                 break
     assert counter.total == 40 and counter.peak <= 6
+    # Each report was judged against the platform's copy, here none: the landing
+    # is handed that look.
+    from core.remote.satellite_file_verbs import ABSENT
+    assert counter.replaces == [ABSENT] * 40
 
 
 @pytest.mark.asyncio
@@ -313,6 +324,13 @@ async def test_a_replaced_connection_finishes_on_its_own_lane(monkeypatch):
     assert old.inflight == 0 and new.inflight == 0
 
 
+# A machine's write a minute after the platform's copies here, by the clocks.
+def _later_ns() -> int:
+    """A report's time a minute after now, read when the frame is made: the
+    platform's copy, written at the test, is the older by the clocks."""
+    return time.time_ns() + 60 * 1_000_000_000
+
+
 def _real_applier_patches(fan_out, targets, pull_ok=None):
     return [
         patch("core.session.session_state.get_session_security", return_value=_sec()),
@@ -322,6 +340,8 @@ def _real_applier_patches(fan_out, targets, pull_ok=None):
         patch("storage.files.file_author_store.record"),
         patch("storage.files.file_author_store.get", return_value=None),
         patch("storage.files.recover_bin_store.capture", return_value=None),
+        # The copy a write replaces is kept: a copy the bin cannot keep waits instead.
+        patch("core.remote.sync.keep.keep_platform_copy", new=AsyncMock(return_value=keep.Copy(keep.Kept.KEPT))),
         patch("services.remote.workspace_fanout.fanout_targets", return_value=targets),
         patch("services.remote.workspace_fanout.fan_out_write", new=fan_out),
         patch("services.notifications.notification_manager.broadcast_file_updated",
@@ -368,9 +388,10 @@ async def test_a_pulled_file_fans_out_a_path_after_the_path_lock_is_released(tmp
         seen["fanout_locked"] = fanout_lock.locked()
     frame = {"type": "file_changed", "agent_slug": "my-agent", "path": "workspace/big.bin",
              "action": "write", "session_id": "sess-1", "hash": "sha256:" + "0" * 64,
-             "size": 8}
+             "size": 8, "mtime_ns": _later_ns()}
     patches = _real_applier_patches(fan_out, ["m2"]) + [
         patch.object(cm, "pull_file_to_path", new=AsyncMock(return_value=True)),
+        patch.object(cm, "get_clock_offset", return_value=0.0),
     ]
     for p in patches:
         p.start()
@@ -405,6 +426,7 @@ async def test_a_pulled_file_lands_at_the_named_path_and_fans_out_only_from_it(t
     pull = AsyncMock(return_value=True)
     patches = _real_applier_patches(fan_out, ["m2"]) + [
         patch.object(cm, "pull_file_to_path", new=pull),
+        patch.object(cm, "get_clock_offset", return_value=0.0),
     ]
     for p in patches:
         p.start()
@@ -413,7 +435,7 @@ async def test_a_pulled_file_lands_at_the_named_path_and_fans_out_only_from_it(t
             await cm._apply_file_changed("machine-1", {
                 "type": "file_changed", "agent_slug": "my-agent", "path": rel,
                 "action": "write", "session_id": "sess-1", "hash": "sha256:" + "0" * 64,
-                "size": 8})
+                "size": 8, "mtime_ns": _later_ns()})
     finally:
         for p in patches:
             p.stop()

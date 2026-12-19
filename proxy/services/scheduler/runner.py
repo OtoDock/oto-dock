@@ -1,7 +1,7 @@
 """The task runner: ``_fire_task`` (the APScheduler job entry), ``_execute_task``
 and ``_run_task`` (mutually recursive through the retry; the frame around
-``_run_task_body``, the admitted run), the run's chat row, the run's end
-(``_end_run``: the terminal stamp, then the stream's ``done``) and the
+``_run_task_body``, the admitted run), the run's chat row, the end of a
+run its body never stamped (through ``run_end``, the one end) and the
 run-event broadcast.
 
 One piece of the task scheduler; ``services/scheduler/scheduler.py`` is the
@@ -16,7 +16,6 @@ import functools
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol, TypeGuard, cast
 
 import psycopg
@@ -26,24 +25,25 @@ from core import drain, placement
 from core.background import spawn
 from core.permission_modes import task_run_mode
 from core.session import session_kind
-from core.session.visibility import shared_chat_owner, task_chat_owner
+from core.session.visibility import SCOPE_USER, shared_chat_owner, task_chat_owner
 from services.scheduler import (
+    delivery,
     firing,
     lanes,
+    run_end,
     shared,
+    task_fields,
     task_kinds,
     task_run,
 )
 from storage import database as task_store
 from storage.agents import agent_store
-from storage.agents.schema import DEFAULT_EXECUTION_PATH
 from storage.automation import run_status
 
 if TYPE_CHECKING:
     from core.config.spender import Spender
 
 logger = logging.getLogger("otodock.scheduler")
-
 
 def _rebuilds_from_rows(agent_cfg) -> bool:
     """The round's engine keeps no conversation of its own (Direct LLM): it
@@ -119,6 +119,65 @@ def _is_valid_session_uuid(v) -> TypeGuard[str]:
         return False
 
 
+def continued_chats(agent: str, session_id: str) -> list[dict]:
+    """The chats that name ``session_id``, newest first, when a task of
+    ``agent`` may continue it whoever asks: one chat at least names it, and
+    each is a task run's or a delegated worker's of that agent. [] for any
+    other session: one a person's own chat or another agent's chat names,
+    or one no chat names. The half of the rule that needs no caller, asked
+    where a task is made (``delegation.session_continue_refusal`` adds the
+    caller's half) and where a stored one-time task fires
+    (``_continues_none``). Synchronous: the DB executor."""
+    chats = task_store.chats_of_session(session_id)
+    if any((c.get("agent") or "") != agent or not (
+            session_kind.is_task_chat_id(c.get("id") or "") or c.get("origin") == "delegated")
+            for c in chats):
+        return []
+    return chats
+
+
+#: The first line of a run whose stored task named a session it may not
+#: continue (``_continues_none``).
+OWN_SESSION_LINE = ("This task was set to continue an earlier conversation. A task may not "
+                    "continue that conversation. This run started a new one.")
+
+
+async def _continues_none(task: shared.TaskDefinition) -> bool:
+    """A stored task of a kind ``POST /v1/tasks/one-time`` makes (one-time,
+    trigger) whose ``continue_session`` no longer passes ``continued_chats``
+    continues nothing: its run starts a session of its own and says so in
+    its first line, and its row keeps no session, so a later start of the
+    run (a held fire, a reopen) and a trigger's next fire start their own
+    too. One log line. A task kept in memory with no kind word (none is
+    stored so) and the other kinds are not asked here: a follow-up and a
+    judge continue what their own rules named."""
+    from storage.pg import run_db
+    stored = task_kinds.of_word(task.task_type)
+    sid = task.continue_session
+    if stored is None or not stored.unscheduled or not _is_valid_session_uuid(sid):
+        return False
+    if await run_db(continued_chats, task.agent, sid):
+        return False
+    logger.warning("Task %s: continue_session %s is not a task run's or a worker's on agent %s, "
+                   "so its run starts a session of its own", task.id, sid[:8], task.agent)
+    await run_db(task_store.drop_continue_session, task.id)
+    return True
+
+
+async def note_run_chat(chat_id: str, subtype: str, message: str, label: str) -> None:
+    """A line of the run's own in its chat, a ``system`` row with
+    ``subtype`` and ``message``: persisted, so a reload shows it where the
+    run started, and sent to the pages that show the chat."""
+    from core.events import chat_writer
+    from core.session.session_state import broadcast_chat_frame
+    from ws import wire_events as wire
+    block = {"type": wire.SYSTEM, "subtype": subtype, "message": message}
+    await chat_writer.submit(chat_id, functools.partial(
+        task_store.add_chat_message, chat_id, "event", "",
+        event_type=wire.SYSTEM, event_data=json.dumps(block)), label=label)
+    broadcast_chat_frame(chat_id, {**block, "chat_id": chat_id})
+
+
 def _create_task_chat_row(chat_id: str, run_id: str, task: shared.TaskDefinition) -> None:
     """The run's chat row + ``runs.chat_id`` stamp (sync — call via to_thread).
 
@@ -133,7 +192,7 @@ def _create_task_chat_row(chat_id: str, run_id: str, task: shared.TaskDefinition
     use (``_task_engine_and_model``: the pins, else the creator's own engine
     for a user-scope run, else the agent's default), resolved ONCE here:
     the builder reads the row back, so the row, the session and billing
-    (``services/execution/stream_pump.py`` → ``usage_records``, which reads
+    (``core/events/pump_rows.py`` → ``usage_records``, which reads
     the model off the chat row) never name different engines, and a re-warm
     of the run's chat follows the engine the run used."""
     task_path, task_model = _task_engine_and_model(task)
@@ -155,7 +214,7 @@ def _create_task_chat_row(chat_id: str, run_id: str, task: shared.TaskDefinition
         row = task_store.create_chat(chat_id, user_sub, task.agent, task_run_mode(task),
                                      model=task_model, execution_path=task_path,
                                      source_type=session_kind.TASK.source_type,
-                                     # A check's judge run (CHECKS.md) says what it
+                                     # A check's judge run says what it
                                      # is in the task history; other runs are
                                      # titled from their first prompt.
                                      title=task.name if kind.judge else "",
@@ -198,11 +257,9 @@ def _task_engine(task: _EngineInputs, *, payer: "Spender | None" = None) -> tupl
     model = ""
     person = (payer if payer is not None else spender.run_spender(task)).sub or ""
     pinned = config.live_model_id(task.override_model or "")
-    if not path and person:
-        resolved = engine_resolution.resolve_session_engine(task.agent, person)
-        path, model = resolved.execution_path, resolved.model
     if not path:
-        path = agent.get("execution_path") or DEFAULT_EXECUTION_PATH
+        work = engine_resolution.engine_of_work(task.agent, person)
+        path, model = work.engine, work.model
     if pinned and not task.override_execution_path:
         try:
             path = engine_resolution.engine_for_model(agent, pinned, first=path) or path
@@ -220,7 +277,7 @@ def _task_engine_and_model(task: _EngineInputs, *,
     (``config.resolve_run_model``, layer-aware, which raises when the
     engine has no enabled model)."""
     path, model = _task_engine(task, payer=payer)
-    pinned = config.live_model_id(task.override_model or "")
+    pinned = config.live_model_id(task.override_model or "", path)
     if pinned:
         model = pinned
     elif not model:
@@ -235,29 +292,55 @@ def _task_layer(task: shared.TaskDefinition) -> str:
     return _task_engine(task)[0]
 
 
-async def _pool_cap_block(task: shared.TaskDefinition) -> str:
-    """The subscription pool cap on this run's engine and payer
-    (``services.billing.pool_caps``): the reason when it blocks, else "".
-    ``continue`` lets the run proceed when a key is there to continue on
-    (the pool applies the exclusion at spawn)."""
+async def _limit_refusal(task: shared.TaskDefinition) -> str:
+    """Why a new run of ``task`` may not start, by the one verdict on its
+    payer and its typist (``budget.verdict``): "User usage limit exceeded"
+    for a person's limit, "Agent usage limit exceeded" for the agent's, the
+    pool cap's own reason, else "". The payer and the pool are the ones the
+    spawn draws on (``core/config/spender.py``), not the scope the row
+    stores: a person's for a run their accounts pay, the agent's and the
+    platform's for the shared subscriptions. A run a person's turn started
+    (``task.typist``: a lane their typed turn delegated, their own Run now)
+    reads that person's own ceilings beside the payer's; a run nobody typed
+    reads the payer's alone. An engine that cannot be named reads no cap,
+    and a reading that fails holds no run. On a hosted install a paused
+    agent's run, and a run its payer or its person's own task pays with no
+    seat on the plan, is refused with the plan's sentence; a check's judge
+    and a call's wrap-up, the last step of work under way, pass the pause."""
+    from auth import license
+    from core import work_gate
     from core.config import spender
-    from services.billing import pool_caps
-    from services.engines import subscription_pool
-    # The pool the spawn draws on (``core/config/spender.py``), not the
-    # scope the row stores: a person's cap for a run their accounts pay,
-    # the platform's for the shared subscriptions.
-    payer = await asyncio.to_thread(spender.run_spender, task)
-    scope, target = ("user", payer.sub) if payer.sub else ("platform", "")
-    layer = await asyncio.to_thread(_task_layer, task)
-    cap = await asyncio.to_thread(pool_caps.evaluate, scope, target, layer)
-    if cap.allowed:
-        return ""
-    if cap.on_reached == "continue" and await asyncio.to_thread(
-        subscription_pool.cap_continue_available, layer, target or None,
-    ):
-        return ""
-    logger.warning("Task %s blocked by the %s pool cap: %s", task.id, scope, cap.hit_text())
-    return cap.short_reason()
+    from services.billing import budget
+    from storage.pg import run_db
+    # The platform refuses new work (a pause, a full disk); a check's judge
+    # and a call's wrap-up finish work under way, as the drain lets them pass.
+    judge = task_kinds.of(task).judge
+    if refused := work_gate.refusal(task.agent, wake=judge, last_step=judge):
+        return refused
+    payer = await run_db(spender.run_spender, task)
+    if config.OTODOCK_CLOUD:
+        person = task.created_by if task.scope == SCOPE_USER else ""
+        for sub in sorted({payer.sub or "", person or ""} - {""}):
+            if await run_db(license.sub_seat_locked, sub):
+                return license.NO_SEAT_WORK
+    try:
+        engine = await asyncio.to_thread(_task_layer, task)
+    except Exception:  # noqa: BLE001  # an engine that cannot be named reads no cap
+        logger.warning("Task %s: its engine could not be named for the pool cap", task.id, exc_info=True)
+        engine = ""
+    answer = await run_db(functools.partial(
+        budget.verdict, payer.sub or None, agent=task.agent, engine=engine, typist=task.typist))
+    if answer.stopped_by == budget.LIMIT:
+        if answer.reader:
+            logger.warning("Task %s blocked by user limit: %s", task.id, answer.reader)
+            return "User usage limit exceeded"
+        logger.warning("Task %s blocked by agent limit: %s", task.id, task.agent)
+        return "Agent usage limit exceeded"
+    if answer.stopped_by == budget.CAP and answer.cap is not None:
+        logger.warning("Task %s blocked by the %s pool cap: %s", task.id,
+                       "user" if answer.reader else "platform", answer.cap.hit_text())
+        return answer.cap.short_reason()
+    return ""
 
 
 async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "scheduled",
@@ -278,7 +361,7 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
             return ""
         return await firing._fire_continuation(task)
 
-    # An app handler's schedule (APPS.md "Handlers"): a delivery row and a
+    # An app handler's schedule: a delivery row and a
     # wake of the app's server, never a session — before any identity work.
     if kind.fires == task_kinds.HANDLER:
         from services.apps import app_handlers
@@ -292,45 +375,29 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
         final_prompt += "\n\n" + "\n\n".join(task.extra_context)
 
     # ── Usage limit check before execution ──
+    # A limit stops new work from starting: a run's start asks it, and its
+    # delegator is told of a run it refused.
+    blocked_by = ""
     try:
-        from services.billing import usage_service
-        blocked_by = ""
-        # The limit of whoever pays (``core/config/spender.py``): the
-        # person's for a run their accounts pay, the agent's otherwise.
-        from core.config import spender
-        payer = await run_db(spender.run_spender, task)
-        if payer.sub:
-            payer_row = await run_db(task_store.get_user, payer.sub)
-            limit_status = await asyncio.to_thread(
-                usage_service.check_user_limit, payer.sub, (payer_row or {}).get("role", "member"))
-            if not limit_status["allowed"]:
-                logger.warning("Task %s blocked by user limit: %s", task.id, payer.sub)
-                blocked_by = "User usage limit exceeded"
-        else:
-            limit_status = await asyncio.to_thread(
-                usage_service.check_agent_limit, task.agent
-            )
-            if not limit_status["allowed"]:
-                logger.warning("Task %s blocked by agent limit: %s", task.id, task.agent)
-                blocked_by = "Agent usage limit exceeded"
-        if not blocked_by:
-            blocked_by = await _pool_cap_block(task)
-        if blocked_by:
-            task_type = task_kinds.run_kind_of(task)
-            await run_db(
-                task_store.create_run, run_id, task.id, task.agent,
-                trigger_type, trigger_source, final_prompt, task_type,
-                task.scope, _run_creator(task), task.spender_sub,
-            )
-            await run_db(
-                task_store.update_run, run_id,
-                status=run_status.LIMIT_EXCEEDED,
-                error_message=blocked_by,
-                completed_at=datetime.now(timezone.utc).isoformat(),
-            )
-            return run_id
+        blocked_by = await _limit_refusal(task)
     except Exception as e:  # noqa: BLE001  # a failed limit check lets the task run, as it always did
         logger.error("Usage limit check failed for task %s: %s", task.id, e)
+    if blocked_by:
+        task_type = task_kinds.run_kind_of(task)
+        await run_db(
+            task_store.create_run, run_id, task.id, task.agent,
+            trigger_type, trigger_source, final_prompt, task_type,
+            task.scope, _run_creator(task), task.spender_sub, task.role_cap,
+        )
+        told = f'⚠ Delegated task "{task.name}" was not run: {blocked_by}'
+        lane_chat_id = task.target_chat_id or ""
+        await run_end.end(
+            run_id, run_end.refused(blocked_by, completed_at=shared.now_iso()), task=task,
+            shape=run_end.result_shape(run_status.FAILED, told, lane_chat_id=lane_chat_id),
+            report=functools.partial(
+                delivery._deliver_task_result, task, run_status.FAILED, told,
+                run_id=run_id, lane_chat_id=lane_chat_id))
+        return run_id
 
     # Scheduled fires only (manual Run-Now has a human waiting and event
     # triggers should react immediately): the spacing slot, taken only by a
@@ -367,6 +434,9 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
                 "\n\n" + "\n\n".join(task.extra_context) if task.extra_context else "")
 
     task_type = task_kinds.run_kind_of(task)
+    own_session = await _continues_none(task)
+    if own_session:
+        task = task.model_copy(update={"continue_session": None})
 
     # Dedup guard (general, every task type): never run the same task concurrently.
     # Reject a duplicate only on the first attempt; a retry (attempt > 1) is a
@@ -411,7 +481,7 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
     _state._sessions.setdefault(session_id, {"created": True, "message_count": 0})
     _state._sessions[session_id]["is_task"] = True
     if kind.judge:
-        # A check's judge session is never judged (CHECKS.md).
+        # A check's judge session is never judged.
         _state._sessions[session_id]["check"] = True
     # Stamp last_active so a stub that leaks before _run_task's finally runs
     # (a pre-launch failure) is still ageable by reap_task_sessions.
@@ -422,7 +492,7 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
         await run_db(
             task_store.create_run,
             run_id, task.id, task.agent, trigger_type, trigger_source, final_prompt,
-            task_type, task.scope, _run_creator(task), task.spender_sub,
+            task_type, task.scope, _run_creator(task), task.spender_sub, task.role_cap,
         )
 
         # Create the run's chat row BEFORE the admission slot: a parked run
@@ -434,6 +504,10 @@ async def _execute_task(task: shared.TaskDefinition, trigger_type: str = "schedu
             await run_db(
                 _create_task_chat_row, session_kind.task_chat_id(run_id), run_id, task,
             )
+        if own_session:
+            from ws import wire_events as wire
+            await note_run_chat(task.target_chat_id or session_kind.task_chat_id(run_id),
+                                wire.SUBTYPE_SESSION_RESEEDED, OWN_SESSION_LINE, "own_session")
 
         # Read here, with no await before the launch: a fire may have waited
         # for its spawn slot since a drain began.
@@ -497,7 +571,7 @@ async def _end_unentered(run_id: str, task: shared.TaskDefinition) -> None:
     """What the frame does for a run cancelled before its slot, for a task
     that never ran it: the row's end, then the release."""
     try:
-        await _end_unstamped(run_id)
+        await _end_unstamped(run_id, task=task)
     finally:
         await _retire(run_id, task)
 
@@ -508,12 +582,13 @@ def reopen(run: dict, task: shared.TaskDefinition, prompt: str, *, fresh: bool =
     stamp, the running task), then the run's body as a continue round on its
     own session. ``fresh``: the run never started a session, so it runs its
     own prompt from the start, on the session its fire names (a follow-up
-    keeps its lane's conversation), else a new one. False when the task runs
-    already."""
+    keeps its lane's conversation), else a new one. It runs at the role it
+    was started at (``shared.as_run``). False when the task runs already."""
     from core.session import session_state as _state
     run_id = run["id"]
     if task.id in shared._active_task_ids or run_id in shared._running_tasks:
         return False
+    task = shared.as_run(task, run)
     session_id = run.get("session_id") or ""
     if fresh or not _is_valid_session_uuid(session_id):
         fresh = True
@@ -570,14 +645,14 @@ async def _run_task(run_id: str, session_id: str, task: shared.TaskDefinition, p
         await _run_task_body(run_id, session_id, task, prompt, trigger_type,
                              trigger_source, attempt, trigger_payload, reopened=reopened)
     except asyncio.CancelledError:
-        await _end_unstamped(run_id)
+        await _end_unstamped(run_id, task=task)
         raise
     except Exception as e:
         logger.exception(
             "Task failed outside its run body: run=%s, task=%s: %s",
             run_id, task.id, e,
         )
-        await _end_unstamped(run_id, error=str(e))
+        await _end_unstamped(run_id, error=str(e), task=task)
     finally:
         await _retire(run_id, task)
 
@@ -605,9 +680,14 @@ async def _retire(run_id: str, task: shared.TaskDefinition) -> None:
             and not left
             and not await _left_running_for_restart(run_id)):
         try:
-            await asyncio.to_thread(task_store.delete_dynamic_task, task.id)
-            shared._dynamic_task_ids.discard(task.id)
-            logger.debug("Cleaned up fired one-time task: %s", task.id)
+            # While the run's report is owed the row stays for its send,
+            # which retires it by this mark (``run_end.send``).
+            if await asyncio.to_thread(task_store.mark_report_retire, run_id):
+                logger.debug("One-time task %s retires with its run's report", task.id)
+            else:
+                await asyncio.to_thread(task_store.delete_dynamic_task, task.id)
+                shared._dynamic_task_ids.discard(task.id)
+                logger.debug("Cleaned up fired one-time task: %s", task.id)
         except Exception:  # noqa: BLE001  # the task row's removal must not skip the reservation release
             pass  # non-critical, task was already marked fired
     if left and not opened:
@@ -627,7 +707,7 @@ async def _retire(run_id: str, task: shared.TaskDefinition) -> None:
 async def _left_running_for_restart(run_id: str) -> bool:
     """The shutdown path leaves a recoverable remote run ``running`` for the
     restart's recovery to finish; its task row must survive with it."""
-    if not (shared._shutting_down or drain.stopping()):
+    if not drain.stopping():
         return False
     try:
         run = await asyncio.to_thread(task_store.get_run, run_id)
@@ -637,8 +717,10 @@ async def _left_running_for_restart(run_id: str) -> bool:
 
 
 async def _slot_target_of(task, ident) -> str:
-    """Where a run's slot is taken: the builder's own decision (a judge's
-    machine, the task's machine, then the resolver, then the compute machine
+    """Where a run's slot is taken: the builder's own decision (the
+    platform's place for an engine that runs there alone,
+    ``remote_status.engine_place``, else a judge's machine, the task's
+    machine, then the resolver, then the compute machine
     that serves the platform's place, one that shares the platform's folder
     for a judge, for a call's wrap-up and for an agent whose tool reaches a
     local address, ``remote_status.keeps_beside``), so the slot counts where
@@ -653,10 +735,11 @@ async def _slot_target_of(task, ident) -> str:
     from services.remote import remote_status
     shared = bool(getattr(task, "judge", None) or getattr(task, "wrapup", None))
     try:
-        target = (await asyncio.to_thread(task_target, task, ident)).target
+        engine = await asyncio.to_thread(_task_layer, task)
+        target = (remote_status.engine_place(engine)
+                  or (await asyncio.to_thread(task_target, task, ident)).target)
         if not placement.is_local(target):
             return target
-        engine = await asyncio.to_thread(_task_layer, task)
         # The rule of a tool's local address, read once here: the wait below
         # asks its predicate on the loop at every sign-in.
         shared = shared or await asyncio.to_thread(remote_status.keeps_beside, getattr(task, "agent", "") or "")
@@ -678,12 +761,16 @@ async def _run_task_body(run_id: str, session_id: str, task: shared.TaskDefiniti
                          trigger_payload: dict | None = None, *,
                          reopened: dict | None = None) -> None:
     from core.concurrency import task_slot
+    from core.concurrency_scan import BUSY_WAITED, SlotWaited
     from core.config.task_config_builder import (
         resolve_task_identity,
         task_allows_knowledge_rw,
     )
     from storage.pg import run_db
 
+    if task.timeout_seconds > task_fields.MAX_TIMEOUT_S:
+        # A row stored before the routes refused a longer one.
+        task = task.model_copy(update={"timeout_seconds": task_fields.MAX_TIMEOUT_S})
     # Resolve the execution target BEFORE entering the task slot so a REMOTE task
     # doesn't take a local-G slot or block on the local queue (it's bounded by its
     # own satellite). Cheap standalone resolve with the SAME identity inputs
@@ -699,17 +786,26 @@ async def _run_task_body(run_id: str, session_id: str, task: shared.TaskDefiniti
     # user-paired machine.
     _ident = await run_db(
         resolve_task_identity, task.agent, task.scope, task.created_by,
-        allow_knowledge_rw=task_allows_knowledge_rw(task),
+        allow_knowledge_rw=task_allows_knowledge_rw(task), cap=task.role_cap,
     )
     _slot_target = await _slot_target_of(task, _ident)
+    # A follow-up runs on its lane's session: its slot is held under its own
+    # id, so its end never gives back what that session holds.
+    slot_id = run_id if session_id == task.continue_session else session_id
 
-    async with task_slot(session_id, target=_slot_target, ring_key=task.created_by or ""):
+    async with task_slot(slot_id, target=_slot_target, ring_key=task.created_by or "") as admission:
         run = task_run.TaskRun(run_id, session_id, task, prompt, trigger_type, trigger_source,
-                               attempt, trigger_payload, _ident, _slot_target, reopened=reopened)
+                               attempt, trigger_payload, _ident, _slot_target, reopened=reopened,
+                               slot_id=slot_id)
         lanes.hold_report(*run.report_keys)
 
         try:
+            if admission.reason == BUSY_WAITED:
+                # Its wait for a place passed the admin's bound: ended as refused.
+                raise SlotWaited(admission.user_message)
             await run.admitted()
+        except task_run.RoundLost:
+            logger.info("Run %s ended before its round opened: nothing of it ran", run_id)
         except task_run.LeftForReopen:
             # The platform's stop cut the run's turn before the cancel
             # reached it, or its machine came back without its session: the
@@ -724,7 +820,14 @@ async def _run_task_body(run_id: str, session_id: str, task: shared.TaskDefiniti
                 raise
             await run.cancelled()
         except Exception as e:  # noqa: BLE001  # the run's last line: failed() logs it and ends the run
-            await run.failed(e)
+            if run.cut_by_the_stop(e):
+                # Its start met the platform's stop (a machine's link closes
+                # with the server): left as it is for the boot, no retry.
+                shared._left_for_reopen.add(run_id)
+                logger.info("Run %s left for the boot: the platform stopped as it started (%s)",
+                            run_id, e)
+            else:
+                await run.failed(e)
         finally:
             run.release()
 
@@ -759,20 +862,8 @@ def _resume_username_needed(task: shared.TaskDefinition) -> str | bool | None:
     return task.scope == "user" and task.created_by
 
 
-async def _end_run(run_id: str, status: str, **fields) -> None:
-    """Stamp the row terminal, then tell the run stream. The ``done`` frame
-    carries the word just written, so a subscriber that reads the row on
-    ``done`` reads the row as the runner left it; every terminal write the
-    scheduler task makes goes through here, and nothing else sends ``done``.
-    ``done`` is the last frame: the buffer and the subscriber list retire
-    with it, so a frame the closing CLI still yields reaches nobody."""
-    await asyncio.to_thread(task_store.update_run, run_id, status=status, **fields)
-    await _broadcast(run_id, {"type": "done", "status": status})
-    shared._run_event_buffer.pop(run_id, None)
-    shared._run_subscribers.pop(run_id, None)
-
-
-async def _end_unstamped(run_id: str, *, error: str | None = None) -> None:
+async def _end_unstamped(run_id: str, *, error: str | None = None,
+                         task: shared.TaskDefinition | None = None) -> None:
     """The end of a run its body never stamped: a cancel or a failure before
     the slot admitted it (the pre-slot window, the parked slot). A row past
     ``pending`` was stamped by the body's own handlers — or is the shutdown
@@ -788,43 +879,40 @@ async def _end_unstamped(run_id: str, *, error: str | None = None) -> None:
         if not run:
             return
         if run.get("status") == run_status.RUNNING and run_id not in shared._open_rounds:
-            await _end_reopened(run, error)
+            await _end_reopened(run, error, task=task)
             return
         if run.get("status") != run_status.PENDING:
             return
-        if error is None and shared._shutting_down and run_id not in shared._user_cancelled_runs:
-            # The platform's stop: the run never started and stays pending
-            # for the boot to start (``run_recovery.start_pending_runs``).
+        if (error is None and run_id not in shared._user_cancelled_runs
+                and run_id not in shared._platform_interrupts and drain.stopping()):
+            # The platform's stop, which names no reason: the run never
+            # started and stays pending for the boot to start
+            # (``run_recovery.start_pending_runs``).
             return
-        if error is not None:
-            status, message = run_status.FAILED, error
-        elif run_id in shared._user_cancelled_runs:
-            status, message = run_status.CANCELLED, "Interrupted by user"
-        else:
-            status = run_status.FAILED
-            message = shared._platform_interrupts.get(run_id) or "Cancelled while queued"
-        await _end_run(run_id, status, error_message=message, completed_at=shared.now_iso())
+        await _end_reopened(run, error, word="It was cancelled before it started.", task=task)
     except Exception:
         logger.exception("pre-admission stamp failed for run %s", run_id)
 
 
-async def _end_reopened(run: dict, error: str | None) -> None:
-    """A reopened run ended before this frame opened its round, by what
-    ended it, in the order a ``pending`` run's end reads: a failure, a
-    person's Stop, the platform's stop with its reason. None of them: the
-    row stays live."""
+async def _end_reopened(run: dict, error: str | None, *, word: str = "",
+                        task: shared.TaskDefinition | None = None) -> None:
+    """A run this frame opened no round of, ended by what ended it, in this
+    order: a failure, a person's Stop, the platform's stop with its reason.
+    ``word`` is the reason of a stop that names none (a ``pending`` run's);
+    without it such a run stays live. Its delegator is told once
+    (``run_recovery.report_failed``, ``report_stopped``), and ``task`` (the
+    frame's) pages its people by the end's rule (``run_end``)."""
     from services.scheduler import run_recovery
     run_id = run["id"]
     why = error
     if why is None and run_id not in shared._user_cancelled_runs:
-        why = shared._platform_interrupts.get(run_id)
+        why = shared._platform_interrupts.get(run_id) or word or None
     if why is not None:
-        await _end_run(run_id, run_status.FAILED, error_message=why, completed_at=shared.now_iso())
-        await run_recovery.report_failed(run, why)
+        await run_end.end(run_id, run_end.failed(why, completed_at=shared.now_iso()), task=task,
+                          report=functools.partial(run_recovery.report_failed, run, why))
     elif run_id in shared._user_cancelled_runs:
-        await _end_run(run_id, run_status.CANCELLED, error_message="Interrupted by user",
-                       completed_at=shared.now_iso())
-        await run_recovery.report_stopped(run)
+        await run_end.end(run_id, run_end.stopped_by_person(completed_at=shared.now_iso()), task=task,
+                          report=functools.partial(run_recovery.report_stopped, run))
 
 
 async def _broadcast(run_id: str, event: dict) -> None:

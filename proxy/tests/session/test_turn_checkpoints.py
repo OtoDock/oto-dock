@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from core import drain
 from core.events import (
     artifact_events,
     chat_writer,
@@ -28,6 +29,7 @@ from core.events.common_events import (
     ERROR,
     PRODUCER_DONE,
     SUBAGENT_START,
+    SYSTEM,
     TEXT,
     THINKING,
     TOOL_INPUT,
@@ -438,11 +440,113 @@ async def test_an_eviction_never_lets_words_into_a_block_being_trimmed(temp_db):
         _cleanup(pump)
 
 
+async def test_a_held_preview_is_checkpointed_and_rewritten(temp_db, _quiet_media, monkeypatch):
+    """A checkpoint saves a held document preview with the blocks after it,
+    and a later push of the same document rewrites that row: one row, the
+    newest version, the older version's snapshot deleted once the rewrite
+    has landed. The turn's end writes no second row."""
+    task_store.create_chat("ck-pv", "user-admin", "a1")
+    real = task_store.update_chat_message_event_data
+
+    def _rewrite(chat_id, row_id, event_data):
+        _quiet_media.append("rewrite")
+        return real(chat_id, row_id, event_data)
+    monkeypatch.setattr(task_store, "update_chat_message_event_data", _rewrite)
+    pump = _pump("ck-pv")
+    try:
+        for step in (_ev(TEXT, content="Writing a note. "), _item("document_preview"),
+                     _ev(TOOL_USE, name="Bash", tool_id="tp"),
+                     _ev(TOOL_RESULT, name="Bash", tool_id="tp")):
+            await _step(pump, step)
+        await (await _checkpoint(pump))
+        assert [r[2] or r[0] for r in _rows("ck-pv")] == ["assistant", "document_preview", "tool"]
+        await _step(pump, _item("document_preview_again"))
+        await chat_writer.drain("ck-pv", timeout=5)
+        previews = [r[3] for r in _rows("ck-pv") if r[2] == "document_preview"]
+        assert [p["snapshot_id"] for p in previews] == ["snap-2"]
+        assert _quiet_media == ["rewrite", "delete:snap-1"]
+        await _step(pump, _ev(TEXT, content="Done. "))
+        await _step(pump, _ev(DONE))
+        await chat_writer.drain("ck-pv", timeout=5)
+        assert [r[2] or r[0] for r in _rows("ck-pv")] == [
+            "assistant", "document_preview", "tool", "assistant"]
+    finally:
+        _cleanup(pump)
+
+
+async def test_a_held_preview_is_rewritten_only_within_its_speakers_turn(temp_db, _quiet_media):
+    """Two meeting speakers show the same document: each speaker's turn end
+    saves its blocks, and the second push is a row of its own. Both cards
+    and both versions stay; no saved row of the first speaker changes."""
+    task_store.create_chat("ck-meet", "user-admin", "a1")
+    pump = _pump("ck-meet")
+    try:
+        for speaker, preview in (("alpha", "document_preview"), ("beta", "document_preview_again")):
+            await _step(pump, _ev(TEXT, content=f"{speaker} shows the note. "))
+            await _step(pump, _item(preview))
+            await _step(pump, _ev(SYSTEM, subtype=wire.SUBTYPE_MEETING_TURN_END, message="x", agent=speaker))
+        await chat_writer.drain("ck-meet", timeout=5)
+        previews = [r[3] for r in _rows("ck-meet") if r[2] == "document_preview"]
+        assert [p["snapshot_id"] for p in previews] == ["snap-1", "snap-2"]
+        assert [r[1] for r in _rows("ck-meet") if r[0] == "assistant"] == [
+            "alpha shows the note. ", "beta shows the note. "]
+        assert not [c for c in _quiet_media if c.startswith("delete")]
+    finally:
+        _cleanup(pump)
+
+
+async def test_a_checkpointed_preview_is_new_row_for_the_next_speaker(temp_db, _quiet_media):
+    """A checkpoint saves alpha's held preview; alpha goes on and its turn
+    ends; beta shows the same document: a row of its own, the first
+    version kept. The speaker's turn end forgets the checkpoint's row."""
+    task_store.create_chat("ck-meet2", "user-admin", "a1")
+    pump = _pump("ck-meet2")
+    try:
+        await _step(pump, _ev(TEXT, content="alpha shows the note. "))
+        await _step(pump, _item("document_preview"))
+        await _step(pump, _ev(TOOL_USE, name="Bash", tool_id="tm"))
+        await _step(pump, _ev(TOOL_RESULT, name="Bash", tool_id="tm"))
+        await (await _checkpoint(pump))
+        await _step(pump, _ev(TEXT, content="alpha goes on. "))
+        await _step(pump, _ev(SYSTEM, subtype=wire.SUBTYPE_MEETING_TURN_END, message="x", agent="alpha"))
+        await _step(pump, _ev(TEXT, content="beta shows the note. "))
+        await _step(pump, _item("document_preview_again"))
+        await _step(pump, _ev(SYSTEM, subtype=wire.SUBTYPE_MEETING_TURN_END, message="x", agent="beta"))
+        await chat_writer.drain("ck-meet2", timeout=5)
+        previews = [r[3] for r in _rows("ck-meet2") if r[2] == "document_preview"]
+        assert [p["snapshot_id"] for p in previews] == ["snap-1", "snap-2"]
+        assert not [c for c in _quiet_media if c.startswith("delete") or c == "rewrite"]
+    finally:
+        _cleanup(pump)
+
+
+async def test_a_held_preview_a_steer_showed_keeps_its_row(temp_db, _quiet_media):
+    """A steer shows the held previews and saves them with the blocks before
+    it: the version shown keeps its row, and a later push of the same
+    document in the same turn is a row of its own."""
+    from core.events import input_queue
+    task_store.create_chat("ck-steer", "user-admin", "a1")
+    pump = _pump("ck-steer")
+    try:
+        await _step(pump, _ev(TEXT, content="Writing a note. "))
+        await _step(pump, _item("document_preview"))
+        await pump._accept_steer({"item": input_queue.QueuedInput(
+            queue_id="", chat_id="ck-steer", author_sub="user-admin", item=TurnInput("shorter please"))})
+        await _step(pump, _item("document_preview_again"))
+        await _step(pump, _ev(DONE))
+        await chat_writer.drain("ck-steer", timeout=5)
+        previews = [r[3] for r in _rows("ck-steer") if r[2] == "document_preview"]
+        assert [p["snapshot_id"] for p in previews] == ["snap-1", "snap-2"]
+        assert not [c for c in _quiet_media if c.startswith("delete")]
+    finally:
+        _cleanup(pump)
+        input_queue._registry.pop("ck-steer", None)
+
+
 async def test_the_stops_hold_while_they_should_and_then_release(temp_db, monkeypatch):
     """A plan review stops the checkpoint while its prompt is pending and a
     moment after its answer; a foreground subagent until its report, or its
-    call's end; a placeholder until its picture; a held preview until the
-    turn's end."""
+    call's end; a placeholder until its picture."""
     task_store.create_chat("ck-wait", "user-admin", "a1")
     cases = (
         (_item("plan_review_unnamed"), "answer"),
@@ -451,7 +555,6 @@ async def test_the_stops_hold_while_they_should_and_then_release(temp_db, monkey
         (_ev(SUBAGENT_START, tool_use_id="a8", run_in_background=False),
          _ev(TOOL_RESULT, name="Agent", tool_id="a8")),
         (_item("image_generating"), _item("images")),
-        (_item("document_preview"), None),
     )
     for held, settle in cases:
         pump = _pump("ck-wait")
@@ -471,14 +574,12 @@ async def test_the_stops_hold_while_they_should_and_then_release(temp_db, monkey
                 assert fut is not None
                 await fut
                 assert pump._turn_blocks == []
-            elif settle is not None:
+            else:
                 await _step(pump, settle)
                 fut = await _checkpoint(pump)
                 assert fut is not None
                 await fut
                 assert pump._turn_blocks == []
-            else:
-                assert await _checkpoint(pump) is None
         finally:
             _cleanup(pump)
             monkeypatch.setattr(turn_checkpoint, "REVIEW_ANSWER_S", 5.0)
@@ -528,8 +629,8 @@ async def test_a_steer_after_a_checkpoint_keeps_the_order(temp_db):
 
 async def test_every_early_save_is_noted_with_its_rows_and_the_result_clears_them(temp_db):
     """The checkpoint's and the steer's ranges reach the open-turn record in
-    their rows' transaction, for any turn; the engine's result makes the rows
-    final (a replay covers the next engine turn only)."""
+    their rows' transaction, for any turn; the engine's result ends the
+    engine turn and keeps its ranges (the next engine turn starts them over)."""
     task_store.create_chat("ck-note", "user-admin", "a1")
     pump = _pump("ck-note")
     pump._recovery_eligible = False
@@ -547,8 +648,60 @@ async def test_every_early_save_is_noted_with_its_rows_and_the_result_clears_the
         await _step(pump, _ev(DONE))
         await chat_writer.drain("ck-note", timeout=5)
         rec = _record("ck-note")
-        assert (rec["engine_open"], rec["early_ranges"]) == (False, "[]")
+        assert (rec["engine_open"], json.loads(rec["early_ranges"])) == (False, [[0, max(ids)]])
     finally:
+        _cleanup(pump)
+
+
+async def test_an_engine_turns_end_lands_with_its_last_rows(temp_db, monkeypatch):
+    """The engine's result: its last rows and the record's "engine turn over"
+    land in one transaction, and the record keeps the range of that engine
+    turn's rows, so a process that ends right after the rows never reads as
+    a cut turn, and a replay of the turn finds every row it already has."""
+    task_store.create_chat("ck-done", "user-admin", "a1")
+    pump = _pump("ck-done")
+    pump._recovery_eligible = False
+    pump._turn_token = "tok-done"
+    open_turns.open_turn("ck-done", "tok-done", "sid-ck")
+
+    def _process_ended(*a, **kw):
+        raise RuntimeError("the process ended before this job")
+    monkeypatch.setattr(open_turns, "engine_turn_done", _process_ended)
+    try:
+        await _step(pump, _ev(TEXT, content="the whole answer"))
+        await _step(pump, _ev(DONE))
+        await chat_writer.drain("ck-done", timeout=5)
+        assert _record("ck-done")["engine_open"] is False
+        taken = open_turns.take_record("ck-done", "tok-done")
+        assert [r["content"] for r in task_store.chat_rows_in_ranges("ck-done", taken.early)] == [
+            "the whole answer"]
+    finally:
+        _cleanup(pump)
+
+
+async def test_a_turn_kept_for_its_replay_keeps_its_record_at_the_engines_end(temp_db):
+    """A stop that leaves the turn to its computer's replay writes nothing at
+    the engine's result, the record included: the replay finds the ranges
+    the turn saved before the stop, and the engine turn still open."""
+    task_store.create_chat("ck-kept", "user-admin", "a1")
+    pump = _pump("ck-kept")
+    pump._recovery_eligible = False
+    pump._turn_token = "tok-kept"
+    open_turns.open_turn("ck-kept", "tok-kept", "sid-ck")
+    try:
+        await _step(pump, _ev(TEXT, content="saved early "))
+        await _step(pump, _ev(TOOL_USE, name="Bash", tool_id="t1"))
+        await _step(pump, _ev(TOOL_RESULT, name="Bash", tool_id="t1"))
+        await (await _checkpoint(pump))
+        before = _record("ck-kept")["early_ranges"]
+        stream_pump.suppress_recovery_flush("ck-kept")
+        await _step(pump, _ev(TEXT, content="after the stop"))
+        await _step(pump, _ev(DONE))
+        await chat_writer.drain("ck-kept", timeout=5)
+        rec = _record("ck-kept")
+        assert (rec["engine_open"], rec["early_ranges"]) == (True, before)
+    finally:
+        stream_pump._recovery_suppress_flush.discard("ck-kept")
         _cleanup(pump)
 
 
@@ -605,7 +758,7 @@ async def test_a_turn_that_ends_with_nothing_new_still_indexes_its_checkpoints(t
 async def test_a_compaction_opening_the_next_engine_turn_is_replayed_once(temp_db):
     """After the engine's result, a compaction is the next engine turn's
     first block: its checkpoint range survives the turn's first words, so a
-    replay deletes it before writing it again."""
+    replay finds it held and writes it once."""
     task_store.create_chat("ck-compact", "user-admin", "a1")
     pump = _pump("ck-compact")
     pump._turn_token = "tok-compact"
@@ -625,8 +778,7 @@ async def test_a_compaction_opening_the_next_engine_turn_is_replayed_once(temp_d
                            if r.get("event_type") == wire.CONTEXT_COMPACT)
         early = open_turns.take_record("ck-compact", "tok-compact").early
         assert any(after < compact_row <= upto for after, upto in early)
-        task_store.delete_chat_message_ranges("ck-compact", early)
-        assert [r[1] for r in _rows("ck-compact")] == ["first turn "]
+        assert [r["id"] for r in task_store.chat_rows_in_ranges("ck-compact", early)] == [compact_row]
     finally:
         _cleanup(pump)
 
@@ -639,13 +791,13 @@ async def _run(chat_id: str, events: list[CommonEvent], *, ending: bool = False)
     pump = ChatStreamPump(chat_id=chat_id, session_id="sid-rec", producer=producer,
                           event_queue=q, perm_queue=None)
     _active_pumps[chat_id] = pump
-    stream_pump._platform_ending = ending
+    drain._stopping = ending
     try:
         await pump.start()
         await chat_writer.drain(chat_id, timeout=5)
         return pump, open_turns.list_open()
     finally:
-        stream_pump._platform_ending = False
+        drain._stopping = False
         _cleanup(pump)
 
 
@@ -739,25 +891,26 @@ async def test_a_turn_the_person_stopped_under_the_stop_leaves_no_record(temp_db
                           producer=asyncio.get_running_loop().create_task(asyncio.sleep(3600)))
     pump.stopped = True
     _active_pumps["ck-stopped"] = pump
-    stream_pump._platform_ending = True
+    drain._stopping = True
     try:
         await pump.start()
         await chat_writer.drain("ck-stopped", timeout=5)
         assert not pump.cut_by_platform and open_turns.list_open() == []
     finally:
-        stream_pump._platform_ending = False
+        drain._stopping = False
         _cleanup(pump)
 
 
 async def test_the_record_says_who_the_turn_runs_as_and_how(temp_db, quiet_end, monkeypatch):
     """The facts a continue needs are on the row from the turn's start: the
     person from the session's own security context, the kind from the
-    pump's driver, the mode, the machine, the run and the plan."""
+    pump's driver, the mode, the machine, the run, the plan and the role a
+    session built below its person's role keeps."""
     from types import SimpleNamespace
 
     from core.session import session_state
     task_store.create_chat("ck-facts", "user-admin", "a1")
-    ctx = SimpleNamespace(username="who", placement=SimpleNamespace(machine_id="m-7"))
+    ctx = SimpleNamespace(username="who", placement=SimpleNamespace(machine_id="m-7"), role_cap="manager")
     monkeypatch.setattr(session_state, "get_session_security", lambda sid: ctx)
     monkeypatch.setattr(session_state, "recorded_session_mode", lambda sid: "ask")
     monkeypatch.setattr(task_store, "get_user_sub_by_username",
@@ -770,17 +923,39 @@ async def test_the_record_says_who_the_turn_runs_as_and_how(temp_db, quiet_end, 
                           source_type="task", implementing_plan="plan.md")
     pump.run_id = "run-42"
     _active_pumps["ck-facts"] = pump
-    stream_pump._platform_ending = True
+    drain._stopping = True
     try:
         await pump.start()
         await chat_writer.drain("ck-facts", timeout=5)
         row = open_turns.get_open("ck-facts")
         assert [row[name] for name in open_turns.FACTS] == [
-            "user-admin", "task", "ask", "m-7", "run-42", "plan.md"]
+            "user-admin", "task", "ask", "m-7", "run-42", "plan.md", "manager", ""]
         # A turn the stop cut did not implement its plan.
         assert task_store.get_chat_plans("ck-facts") == []
     finally:
-        stream_pump._platform_ending = False
+        drain._stopping = False
+        _cleanup(pump)
+
+
+async def test_the_record_names_who_typed_the_engine_turn_it_runs(temp_db):
+    """From the turn's start, and again at each engine turn its producer
+    starts: a person's message, then a result behind it, then the person's
+    queued message. A continue after a cut is typed only by that person."""
+    task_store.create_chat("ck-typist", "user-admin", "a1")
+    pump = _pump("ck-typist")
+    _active_pumps["ck-typist"] = pump
+    pump.typed_by = "user-admin"
+    pump._submit_turn_start()
+    try:
+        await chat_writer.drain("ck-typist", timeout=5)
+        assert open_turns.get_open("ck-typist")["typist"] == "user-admin"
+        pump.typed_by = ""
+        await chat_writer.drain("ck-typist", timeout=5)
+        assert open_turns.get_open("ck-typist")["typist"] == ""
+        pump.typed_by = "user-admin"
+        await chat_writer.drain("ck-typist", timeout=5)
+        assert open_turns.get_open("ck-typist")["typist"] == "user-admin"
+    finally:
         _cleanup(pump)
 
 
@@ -833,6 +1008,6 @@ async def test_settled_prefix_never_splits_a_live_text_block():
     review = {"type": wire.PLAN_REVIEW, "request_id": "r"}
     second = {"type": wire.TEXT, "content": "b"}
     twins = {id(first): (first, live), id(second): (second, live)}
-    stops = turn_checkpoint.Stops(lambda rid: True, set(), {})
+    stops = turn_checkpoint.Stops(lambda rid: True, set())
     assert turn_checkpoint.settled_prefix([first, meta, review, second], [], twins, stops) == 0
     assert turn_checkpoint.settled_prefix([first, meta, second], [], twins, stops) == 3

@@ -7,9 +7,10 @@ import Button from '../ui/Button'
 import { DIALOG_PANEL } from '../ui/classes'
 import { Input } from '../ui/Field'
 import { copyText } from '../../lib/copyText'
+import { KEYS_SET_BY_MANAGER, canSetSecrets, liveCopyLine } from './appRow'
 
 /**
- * The app's settings (APPS.md "Secrets"): a dialog over the frame, opened
+ * The app's settings: a dialog over the frame, opened
  * from the menu's Settings and from the cards' Set buttons, for whoever may
  * manage the row — the owner of a personal app, an editor or a manager of a
  * shared one. It lists every secret the manifest declares with where its
@@ -20,8 +21,8 @@ import { copyText } from '../../lib/copyText'
  * next request. A stored name the manifest no longer declares is listed as
  * such, with Remove alone. The platform's own words are one line per
  * section; the app's description of a secret is clamped to two lines
- * (found on the VM pass 2026-09-18: an agent wrote a paragraph per secret
- * and the panel on a phone was all text).
+ * (an agent may write a paragraph per secret, and the panel on a phone
+ * would be all text).
  */
 
 interface Props {
@@ -68,7 +69,7 @@ function when(iso: string | undefined): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
 }
 
-/** What a hook's vendor must send, in words (APPS.md "Inbound hooks"). */
+/** What a hook's vendor must send, in words. */
 function inboundSchemeText(h: AppInboundHook): string {
   if (h.verify === 'stripe') return 'Stripe-signed events with the Stripe-Signature header'
   if (h.verify === 'github') return 'GitHub-signed events with the X-Hub-Signature-256 header'
@@ -77,7 +78,7 @@ function inboundSchemeText(h: AppInboundHook): string {
 }
 
 /** The URL a vendor posts to: the origin the person is using plus the
- * route (APPS.md "Inbound hooks"). */
+ * route. */
 function inboundUrl(appId: string, name: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
   return `${origin}/v1/apps/${appId}/inbound/${name}`
@@ -94,7 +95,7 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
   const [copied, setCopied] = useState('')
   const title = app.title || app.slug
   const hooks = Object.entries(app.inbound ?? {})
-  // The triggers aimed at this app (APPS.md "Handlers"; a template's
+  // The triggers aimed at this app (a template's
   // blueprint seeds one per copy): the address each is fired at and the
   // key it takes, so the member never hunts the Triggers tab for them.
   const triggersQ = useTriggers({ agent })
@@ -137,6 +138,8 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
 
   const secrets = data?.secrets ?? []
   const busy = set.isPending || del.isPending
+  // An editor of a shared app reads which keys are set; a manager sets them.
+  const canSet = canSetSecrets(app)
 
   return (
     <Dialog
@@ -155,9 +158,15 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
           <section>
             <h3 className="text-3xs font-semibold uppercase tracking-wide text-tertiary">Secrets</h3>
-            <p className="mt-0.5 text-tertiary">
-              A value is typed here by a person and never shown again.
-            </p>
+            {canSet && (
+              <p className="mt-0.5 text-tertiary">A value is typed here by a person and never shown again.</p>
+            )}
+            {!canSet && (
+              <p className="mt-0.5 text-secondary" data-testid="secrets-set-by-manager">{KEYS_SET_BY_MANAGER}</p>
+            )}
+            {data && liveCopyLine(data) && (
+              <p className="mt-1 text-status-warning-fg" data-testid="secrets-live-copy">{liveCopyLine(data)}</p>
+            )}
             {isLoading && <p className="mt-2 text-tertiary">Loading…</p>}
             {error && <p className="mt-2 text-status-danger-fg">{(error as Error).message}</p>}
             {!isLoading && !error && secrets.length === 0 && (
@@ -174,6 +183,7 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
                       <>
                         {s.required && <span className="rounded-sm bg-status-warning-bg px-1 py-px text-3xs text-status-warning-fg">required</span>}
                         <span className={s.env ? 'text-status-warning-fg' : 'text-secondary'}>{secretUseText(s)}</span>
+                        {s.live_only && <span className="text-tertiary" data-testid={`secret-live-only-${s.name}`}>Named by the live release only</span>}
                       </>
                     )}
                   </div>
@@ -184,7 +194,7 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
                       : s.required ? 'Not set, required' : 'Not set'}
                   </p>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    {s.declared !== false && (
+                    {canSet && s.declared !== false && (
                       <>
                         <Input
                           compact
@@ -208,7 +218,7 @@ export default function AppSettingsPanel({ app, agent, onClose }: Props) {
                         </Button>
                       </>
                     )}
-                    {s.set && (
+                    {canSet && s.set && (
                       <Button type="button" onClick={() => void remove(s.name)} disabled={busy}>
                         Remove
                       </Button>

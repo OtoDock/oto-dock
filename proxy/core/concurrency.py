@@ -84,18 +84,30 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import cast
 
 import config
 from core import concurrency_paired, placement
 from core.background import spawn
+from core.concurrency_box import (
+    NO_COMPUTE_WAIT_S,
+    _box_away_since,
+    _box_for,
+    _box_left,
+    _evicted_credit,
+    _no_machine,
+    _note_evicted_credit,
+    _reported_at,
+)
 from core.concurrency_scan import (
     _ADMITTED,
     _DENY_SPECULATIVE,
+    _DENY_WAITED,
     _GROW_WINDOW_S,
     _STDIO_MCP_MB,
+    BUSY_WAITED,
     Admission,
     _at_user_cap,
     _box_reserved_mb,
@@ -103,14 +115,17 @@ from core.concurrency_scan import (
     _deny_busy_background,
     _deny_user_cap,
     _estimate_mb,
+    _evictable,
     _fill_owner,
     _grow_debits,
     _growin_debit_mb,
+    _holder,
     _is_head,
     _line,
     _live_local_sids,
     _oldest_evictable_local,
     _owned,
+    _record_of,
     _ring_join,
     _ring_leave,
     _satellite_stats,
@@ -125,10 +140,14 @@ from core.concurrency_scan import (
     _swap_credit_mb,
     _task_ring,
     _task_ring_order,
+    _unclosable,
     compute_reading,
     compute_sessions,
     host_of,
-    placed_on_compute,
+    note_task_admitted,
+    note_tool_start,
+    task_wait_s,
+    wait_moving,
 )
 from core.sandbox import host_resources
 from core.session import background_leash, session_kind
@@ -151,10 +170,6 @@ _QUEUE_SLICE_S = 5.0
 # A parked background wake re-checks whether a person took the chat over.
 _WAKE_SLICE_S = 1.0
 
-# An eviction source whose victim an engine's layer holds in the proxy.
-_EVICT_CLOSE = {"direct": "direct-llm"}
-
-
 _DENY_TOOL_MEMORY = Admission(
     False, "tool_memory",
     "There is not enough free memory to start this tool right now. Try again in a few minutes.",
@@ -165,9 +180,6 @@ _DENY_TOOL_MEMORY = Admission(
 # door says, decided before any gate, so it never reads as "low on memory"
 # and never reaches a paired computer's check or the platform's own box.
 _DENY_NO_COMPUTE = Admission(False, "no_compute", placement.NO_COMPUTE_SENTENCE)
-# How long a task, a delegated lane, a judge and a wrap-up wait for a compute
-# machine before their run fails with that sentence.
-NO_COMPUTE_WAIT_S = 300.0
 
 
 def _grow_on_paired(session_id: str, judged: bool) -> Admission:
@@ -255,19 +267,6 @@ def _live_available_mb() -> int:
     return mb
 
 
-# A compute box's evicted estimates since its last report: the report is
-# the only read of its free memory and an eviction does not change it, so
-# each one counts as freed until a report newer than it (box -> [(when, MB)]).
-_evicted_credit: dict[str, list[tuple[float, int]]] = {}
-
-
-def _reported_at(box: str) -> float:
-    """When a compute machine's last memory report was taken (monotonic)."""
-    from core.remote.satellite_connection import get_connection_manager
-    held = get_connection_manager().machine_memory_report(box, compute=True)
-    return time.monotonic() - (held[1] if held else 0.0)
-
-
 def _box_live_mb(box: str = "") -> int:
     """A box's free memory: the platform's own read, or a compute machine's
     report (0 when none is fresh) plus what it evicted since that report.
@@ -282,14 +281,6 @@ def _box_live_mb(box: str = "") -> int:
     reported_at = _reported_at(box)
     credit = [c for c in tuple(_evicted_credit.get(box, ())) if c[0] > reported_at]
     return reading.available_mb + sum(mb for _, mb in credit)
-
-
-def _note_evicted_credit(box: str, mb: int) -> None:
-    """What an eviction on a compute box gives back until its next report,
-    with the credits that report already shows dropped. On the loop."""
-    reported_at = _reported_at(box)
-    kept = [c for c in _evicted_credit.get(box, []) if c[0] > reported_at]
-    _evicted_credit[box] = [*kept, (time.monotonic(), mb)]
 
 
 def _reserve_of(total_mb: int) -> int:
@@ -501,32 +492,6 @@ def _schedule_notify() -> None:
 # Acquire / release
 # ---------------------------------------------------------------------------
 
-def _box_for(session_id: str, target: str) -> str | None:
-    """The box a session reserves on: the compute machine its registered
-    placement names (a resume or a re-attach passes the chat's ``local``
-    pin) while that machine is connected or the remote layer still holds the
-    session (its machine in its grace), else its caller's target, ``""`` for
-    the platform's own and a connected compute machine's id for one
-    (``placement.admission_target``); None for a personal or admin machine,
-    which counts its own sessions. A placement kept across a restart whose
-    machine is gone resumes on the platform: its box knows nothing."""
-    from core.remote.satellite_connection import get_connection_manager
-    from core.session import session_manager
-    manager = get_connection_manager()
-    machine = placed_on_compute(session_id)
-    if machine and (manager.is_compute(machine) or session_manager.live_session(session_id) is not None):
-        return machine
-    if placement.is_local(target):
-        return ""
-    return target if manager.is_compute(target) else None
-
-
-def _no_machine(session_id: str, target: str) -> bool:
-    """Whether the session is the platform's with no compute machine to take
-    it (``placement.NO_COMPUTE``, what ``placement.admission_target`` answers
-    for it) and no machine holds it already."""
-    return target == placement.NO_COMPUTE and not _box_for(session_id, placement.LOCAL)
-
 
 def compute_signed_in(machine_id: str = "") -> None:
     """A compute machine signed in: what waits for one looks again (a task
@@ -562,13 +527,14 @@ async def acquire(session_id: str, kind: str, *, target: str = placement.LOCAL,
                   execution_path: str | None = None, blocking: bool = False,
                   user_sub: str | None = None, per_user_cap: bool = True,
                   speculative: bool = False, queue_wait_s: float | None = None,
-                  mcp_config_path: str = "", ring_key: str = "") -> Admission:
+                  mcp_config_path: str = "", ring_key: str = "", wait_s: float | None = None) -> Admission:
     """Acquire a local-session slot.
 
     Returns an :class:`Admission` (truthy = admitted) — admitted immediately
     when the target is a machine (satellite-budgeted, not counted) or the id is
     already tracked (idempotent). ``blocking`` (tasks) wait until both gates
-    allow; interactive admits check-and-reject, but on a Gate-1 (budget) failure
+    allow, at most ``wait_s`` (None: without end), then answer ``BUSY_WAITED``;
+    interactive admits check-and-reject, but on a Gate-1 (budget) failure
     first try to evict an idle local session to make room. A denial carries
     ``reason`` + ``user_message`` ("busy" = sessions fill the budget/cap;
     "host_memory" = the Gate-2 live-RAM veto, i.e. NON-session pressure;
@@ -596,14 +562,15 @@ async def acquire(session_id: str, kind: str, *, target: str = placement.LOCAL,
     box = _box_for(session_id, target)
     if box is None:
         return await _admit_on_paired(session_id, target, execution_path, blocking=blocking,
-                                      speculative=speculative, mcp_config_path=mcp_config_path)
+                                      speculative=speculative, mcp_config_path=mcp_config_path,
+                                      wait_s=wait_s)
 
     assert _cond is not None, "concurrency.init() not called"
     est = await _session_estimate(session_id, execution_path, mcp_config_path)
     owner = user_sub or ""
 
     if blocking:
-        return await _acquire_task(session_id, kind, est, owner, ring_key=ring_key, box=box)
+        return await _acquire_task(session_id, kind, est, owner, ring_key=ring_key, box=box, wait_s=wait_s)
     if speculative:
         async with _cond:
             if session_id in _sessions:
@@ -647,7 +614,8 @@ async def acquire(session_id: str, kind: str, *, target: str = placement.LOCAL,
 
 
 async def _admit_on_paired(session_id: str, machine: str, execution_path: str | None, *,
-                           blocking: bool, speculative: bool, mcp_config_path: str) -> Admission:
+                           blocking: bool, speculative: bool, mcp_config_path: str,
+                           wait_s: float | None = None) -> Admission:
     """A personal or admin machine reserves nothing here; a NEW start there
     is checked against the memory its satellite reports (``concurrency_paired``):
     an interactive one closes idle sessions there first and is then refused
@@ -659,7 +627,10 @@ async def _admit_on_paired(session_id: str, machine: str, execution_path: str | 
         return _ADMITTED
     est = await _session_estimate(session_id, execution_path, mcp_config_path)
     if blocking:
-        await concurrency_paired.wait_in_line(session_id, machine, est, _cond)
+        if not await concurrency_paired.wait_in_line(session_id, machine, est, _cond, wait_s):
+            logger.info("Task %s gave up its place in line on %s: it waited past its bound",
+                        session_id[:8], placement.log_id(machine))
+            return _DENY_WAITED
         return _ADMITTED
     if concurrency_paired.room(machine, est) is False:
         await concurrency_paired.make_room(machine, est)
@@ -767,26 +738,6 @@ async def _make_room_under_user_cap(session_id: str, owner: str) -> Admission | 
         await _evict_one(*scan.victim)
 
 
-#: When each compute box a task waits on was first seen away.
-_box_away_since: dict[str, float] = {}
-
-
-def _box_left(box: str) -> bool:
-    """Whether a waiting task's compute machine has been away for longer than
-    ``NO_COMPUTE_WAIT_S``: the ticket then gives up and its run's build
-    decides (another machine, or the sentence). While the machine is away
-    for less, its box knows nothing and the ticket stays parked: a sign-in
-    wakes it (``compute_signed_in``), so a short restart of the compute
-    machine costs a waiting run nothing."""
-    if not box:
-        return False
-    from core.remote.satellite_connection import get_connection_manager
-    if get_connection_manager().is_compute(box):
-        _box_away_since.pop(box, None)
-        return False
-    return time.monotonic() - _box_away_since.setdefault(box, time.monotonic()) > NO_COMPUTE_WAIT_S
-
-
 def _ring_turn(key: str, ticket: tuple[str, int, str]) -> bool:
     """Whether ``ticket`` is the one the ring admits now: the head of the
     first creator in ring order whose head fits (a heavy head of one creator
@@ -811,10 +762,12 @@ def _ring_rotate(key: str) -> None:
 
 
 async def _acquire_task(session_id: str, kind: str, est: int, owner: str = "",
-                        ring_key: str = "", box: str = "") -> Admission:
+                        ring_key: str = "", box: str = "", wait_s: float | None = None) -> Admission:
     """Blocking task acquire — waits until both gates allow (with the task headroom),
     in the parked tasks' ring: the creators take turns. Task-side eviction is
-    driven by the maintenance loop (keeps wait_for pure)."""
+    driven by the maintenance loop (keeps wait_for pure). A wait that passes
+    ``wait_s`` with no task admitted meanwhile gives up its place and answers
+    ``BUSY_WAITED``, unless the id was admitted in the same moment."""
     global _parked_tasks
     async with cast("asyncio.Condition", _cond):
         if session_id in _sessions:
@@ -828,8 +781,11 @@ async def _acquire_task(session_id: str, kind: str, est: int, owner: str = "",
             logger.info("Task %s parked: no slot (reserved=%d/%dMB, sessions=%d)",
                         session_id[:8], _reserved_mb, _budget_mb, len(_sessions))
             try:
-                await cast("asyncio.Condition", _cond).wait_for(
-                    lambda: session_id in _sessions or _box_left(box) or _ring_turn(key, ticket))
+                served = await wait_moving(cast("asyncio.Condition", _cond), lambda: (
+                    session_id in _sessions or _box_left(box) or _ring_turn(key, ticket)), wait_s)
+                if not served and session_id not in _sessions:
+                    logger.info("Task %s gave up its place in line: it waited past its bound", session_id[:8])
+                    return _DENY_WAITED
             finally:
                 _parked_tasks -= 1  # decrement even on Cancelled/Timeout
                 _ring_leave(key, ticket)
@@ -842,6 +798,7 @@ async def _acquire_task(session_id: str, kind: str, est: int, owner: str = "",
                         session_id[:8], placement.log_id(box))
             return _DENY_NO_COMPUTE
         _add(session_id, kind, est, owner, box)
+        note_task_admitted()
         return _ADMITTED
 
 
@@ -1014,6 +971,34 @@ async def grow(session_id: str, *, judged: bool, server: str = "") -> Admission:
         return _ADMITTED
 
 
+
+_wake_unread_noted = False
+
+
+async def admit_wake(name: str, est_mb: int) -> Admission:
+    """A call's wake of a sleeping Docker tool or platform service: the
+    host's own free memory (``MemAvailable`` with no swap credit: the
+    container lives outside the proxy's cap), less the grow-in debit, must
+    leave ``est_mb`` above the platform box's floor. Admitted, one grow-in
+    debit and no ledger entry: nothing to release. A reading that fails
+    admits, logged once."""
+    global _wake_unread_noted
+    if _cond is None:
+        return _ADMITTED
+    async with _cond:
+        avail = host_resources._proc_meminfo_available_bytes()
+        if avail is None and not _wake_unread_noted:
+            _wake_unread_noted = True
+            logger.warning("This host's free memory cannot be read: a tool's wake is not checked")
+        elif avail is not None and avail // (1024 * 1024) - _growin_debit_mb("") - est_mb < _box_floor_mb(""):
+            logger.info("Tool wake refused (host memory): %s needs %dMB", name, est_mb)
+            return _DENY_TOOL_MEMORY
+        now = time.monotonic()
+        while _grow_debits and now - _grow_debits[0][0] >= _GROW_WINDOW_S:
+            _grow_debits.popleft()
+        note_tool_start(est_mb)
+        return _ADMITTED
+
 async def shrink(session_id: str, server: str = "") -> None:
     """A tool's start that ``grow`` counted and that did not happen: one
     program given back, never more than that tool's starts added (at the cap
@@ -1169,18 +1154,21 @@ def release_chat_slot(session_id: str) -> None:
 
 async def rehome_slot(session_id: str, *, kind: str = "chat", target: str = placement.LOCAL,
                       execution_path: str | None = None, user_sub: str | None = None,
-                      mcp_config_path: str = "") -> Admission:
+                      per_user_cap: bool = True, mcp_config_path: str = "") -> Admission:
     """The reservation of a live session rebuilt in place, on the box it runs
     on now. One the reaper released is acquired again. One held on another
     box moves there in one step under the lock, and stays where it is when
     that box has no room: nothing is given up that cannot be replaced, so the
-    session never ends up with neither. A denial ends nothing: the caller's
-    session is already running."""
+    session never ends up with neither. A paired machine counts its own, so one
+    that lands there gives its reservation up. A denial ends nothing: the
+    caller's session is already running."""
     assert _cond is not None, "concurrency.init() not called"
     if _no_machine(session_id, target):
         return _DENY_NO_COMPUTE
     box = _box_for(session_id, target)
     async with _cond:
+        if box is None and _remove(session_id) is not None:
+            _cond.notify_all()
         if box is not None and session_id in _sessions and _session_box.get(session_id, "") != box:
             est = _session_est[session_id]
             if not (_box_cap_ok(box, est, 0) and _gate2(est, is_task=False, box=box)):
@@ -1192,39 +1180,27 @@ async def rehome_slot(session_id: str, *, kind: str = "chat", target: str = plac
             _cond.notify_all()
             return _ADMITTED
     return await acquire_chat_slot(session_id, kind=kind, target=target, execution_path=execution_path,
-                                   user_sub=user_sub, mcp_config_path=mcp_config_path)
-
-
-async def reap_session(session_id: str, close: Callable[[str], Awaitable[object]]) -> None:
-    """An idle reaper's close of one session: its chat slot and its
-    subscription seat are released whatever the close does (both releases
-    are pops, so a second one releases nothing), and a close that raises is
-    logged, never ending the reaper's batch."""
-    from services.engines.subscription_pool import release_subscription
-    try:
-        await close(session_id)
-    except Exception:  # one session's close must not leak its seat nor end the batch
-        logger.exception("Reaping session %s: the close failed", session_id[:8])
-    finally:
-        try:
-            release_chat_slot(session_id)
-        finally:
-            release_subscription(session_id)
+                                   user_sub=user_sub, per_user_cap=per_user_cap, mcp_config_path=mcp_config_path)
 
 
 @asynccontextmanager
 async def task_slot(session_id: str, *, target: str = placement.LOCAL,
                     execution_path: str | None = None, ring_key: str = ""):
-    """Background-task slot — blocking acquire (both gates + the task headroom), then
-    always releases on exit. A remote task consumes no local slot and never blocks.
-    ``ring_key`` (the task's creator) is the parked tasks' round-robin key: never
-    the slot's owner, which keeps counting chats only."""
-    await acquire(session_id, "task", target=target, execution_path=execution_path,
-                  blocking=True, ring_key=ring_key)
+    """Background-task slot — blocking acquire (both gates + the task headroom),
+    yielding its ``Admission``, then releasing on exit. A remote task consumes no
+    local slot. ``ring_key`` (the task's creator) is the parked tasks'
+    round-robin key: never the slot's owner, which keeps counting chats only. A
+    wait past the admin's bound (``task_wait_s``) yields ``BUSY_WAITED`` and
+    releases nothing: it took nothing. A compute machine that stayed away
+    yields its denial and the run's build decides, which may take a slot
+    under the id on another box."""
+    admission = await acquire(session_id, "task", target=target, execution_path=execution_path,
+                              blocking=True, ring_key=ring_key, wait_s=task_wait_s())
     try:
-        yield
+        yield admission
     finally:
-        release(session_id)
+        if admission.reason != BUSY_WAITED:
+            release(session_id)
 
 
 async def acquire_meeting_slots(session_ids: list[str], *,
@@ -1287,44 +1263,44 @@ def release_meeting_slots(session_ids: list[str]) -> None:
 async def _evict_one(sid: str, source: str, is_prewarm: bool = False) -> bool:
     """Free the reservation under _cond, then close the real session OUTSIDE _cond
     (close is slow). The later release() from close_session is a no-op (already
-    removed). Existing dead-session resume covers the evicted-user-returns race."""
-    if is_prewarm:
-        # Atomically take the pre-warm out of the reapable set so the reuse path
-        # in _spawn_tail can't adopt the session we're about to kill. If someone
-        # else just claimed it (for reuse), don't evict — it's a real session now.
-        try:
-            from core.session.prewarm_session_registry import claim
-            if not await claim(sid):
-                return False
-        except ImportError:
-            pass
+    removed). Existing dead-session resume covers the evicted-user-returns race.
+    An id with no record of ``source``, or whose slot is a start's in flight or
+    another record's by now, is no victim (``_evictable``)."""
+    from core.session import prewarm_session_registry
     async with cast("asyncio.Condition", _cond):
-        if sid not in _sessions:
+        if sid not in _sessions or not _evictable(sid, _record_of(sid, source)):
+            return False
+        # A pre-warm is taken out of the reapable set last, so the reuse path
+        # cannot adopt the session closed here, and one the reuse path took
+        # first is a real session now. The registry's lock never waits on _cond.
+        if is_prewarm and not await prewarm_session_registry.claim(sid):
             return False
         est, box = _session_est.get(sid, 0), _session_box.get(sid, "")
         # Only the share the machine's report already shows in use comes back:
         # a session inside its grow-in window was debited the rest, and that
         # debit goes with it.
         now = time.monotonic()
-        grown = min(1.0, (now - _session_added_at.get(sid, now - _GROW_WINDOW_S)) / _GROW_WINDOW_S)
+        added_at = _session_added_at.get(sid, now - _GROW_WINDOW_S)
+        grown = min(1.0, (now - added_at) / _GROW_WINDOW_S)
+        terms = (_sessions.get(sid, "chat"), est, _session_owner.get(sid, ""), box, added_at,
+                 dict(_session_grown.get(sid, {})))
         _remove(sid)
+        credit = None
         if box:
             _note_evicted_credit(box, int(est * grown))
+            credit = _evicted_credit[box][-1]
     logger.info("Concurrency: evicting idle %ssession %s (%s) to admit a new one",
                 "pre-warm " if is_prewarm else "", sid[:8], source)
     try:
-        from core.session import interactive_session as _is, session_manager
         if source == "interactive":
+            from core.session import interactive_session as _is
             await _is.close_session(sid, reason="evicted_for_capacity")
-        elif source == "remote":
-            if session_manager._remote_layer is not None:
-                await session_manager._remote_layer.close_session(sid)
-        elif (holder := session_manager.holding_engines().get(_EVICT_CLOSE[source])) is not None:
+        elif (holder := _holder(source)) is not None:
             await holder.close_session(sid)
-        else:  # an engine that holds no session in the proxy has no such victim
-            session_manager.release_unheld(sid)
-    except Exception as e:  # noqa: BLE001  # closing an evicted session must not skip the cache reset below
+    except Exception as e:  # noqa: BLE001  # a close that raised leaves the session running: it is counted again
         logger.warning("Concurrency: eviction close failed for %s (%s): %s", sid[:8], source, e)
+        await _put_back(sid, terms, credit)
+        return False
     # The victim's RSS is freed now — drop the ≤1s live-RAM cache so the
     # eviction loop's immediate re-check reads reality instead of evicting a
     # second session against a stale pre-close number.
@@ -1334,6 +1310,27 @@ async def _evict_one(sid: str, source: str, is_prewarm: bool = False) -> bool:
         async with _cond:
             _cond.notify_all()
     return True
+
+
+async def _put_back(sid: str, terms: tuple, credit: tuple[float, int] | None) -> None:
+    """A session whose eviction close raised still runs: its reservation comes
+    back with its own terms (no new grow-in debit), the credit its box was
+    given is taken back, and the evictor does not pick it again for a while
+    (``_unclosable``). One the reconciler counted meanwhile, or that is gone
+    by now, is left as it is."""
+    kind, est, owner, box, added_at, grown = terms
+    async with cast("asyncio.Condition", _cond):
+        _unclosable[sid] = time.monotonic()
+        if box and credit is not None:
+            with contextlib.suppress(ValueError):
+                _evicted_credit.get(box, []).remove(credit)
+        if sid in _sessions or sid not in _live_local_sids():
+            return
+        _add(sid, kind, est, owner, box)
+        _session_added_at[sid] = added_at
+        if grown:
+            _session_grown[sid] = grown
+    logger.warning("Concurrency: %s keeps its slot: its close failed and it still runs", sid[:8])
 
 
 # ---------------------------------------------------------------------------

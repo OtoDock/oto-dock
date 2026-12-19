@@ -12,6 +12,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
+from core import background
 from core.session.session_state import has_pending_prompt, resolve_session_permissions
 
 logger = logging.getLogger("remote-layer")
@@ -19,14 +20,13 @@ logger = logging.getLogger("remote-layer")
 # Soft-interrupt escalation window: the
 # frame rides the satellite WS and the CLI's result event rides back the
 # same way, so budget for two hops plus the CLI's own reaction time.
-# 30s (was 12): a CLI mid-TOOL on a slow machine legitimately needs longer
-# to close the turn after control_request{interrupt} — live 2026-08-12 an
-# old laptop mid-WebSearch missed 12s, the escalation tree-killed the CLI
-# and every later spoken turn errored (duplex had no dead-session heal
-# then; ws/headless_resume.py now respawns, this window just makes the
-# trigger rare). The window is invisible to users: barge-in already cut the
-# TTS and Stop already acked — this only delays the wedge repair for
-# genuinely dead/stuck processes.
+# 30s: a CLI mid-TOOL on a slow machine legitimately needs longer to close
+# the turn after control_request{interrupt} (an old laptop mid-WebSearch
+# misses 12s), and the escalation tree-kills the CLI. ws/headless_resume.py
+# then respawns it for a spoken turn; this window just makes the trigger
+# rare. The window is invisible to users: barge-in already cut the TTS and
+# Stop already acked — this only delays the wedge repair for genuinely
+# dead/stuck processes.
 _REMOTE_INTERRUPT_WATCHDOG_S = 30.0
 # A compute machine beside the platform reads the platform's own folders and
 # is no network hop away: the bound the platform's own sessions had.
@@ -41,9 +41,6 @@ def _interrupt_watchdog_s(info) -> float:
     if info is not None and info.compute and not info.files_synced:
         return _BESIDE_INTERRUPT_WATCHDOG_S
     return _REMOTE_INTERRUPT_WATCHDOG_S
-
-# Strong refs — a bare create_task is GC-collectable mid-flight.
-_remote_watchdog_tasks: set[asyncio.Task] = set()
 
 
 if TYPE_CHECKING:
@@ -68,7 +65,7 @@ class RemoteAbortMixin(_Host):
         closing turn's tail — the deployed satellites' ``interrupt_turn``
         handler is CLI-only). The ``session_aborted`` ack the satellite
         sends back drains the event queue only when a HARD abort armed it
-        (see satellite_connection), so it can't steal the closing turn's
+        (see connection/frames.py), so it can't steal the closing turn's
         tail. Either way the producer/pump keep running to persist the
         partial turn, and a watchdog falls back to the hard path if the turn
         doesn't close.
@@ -94,14 +91,10 @@ class RemoteAbortMixin(_Host):
                 "session_id": session_id,
             })
             self._adapter(info).note_interrupt(info)
-            _wd = asyncio.create_task(
-                self._soft_interrupt_watchdog(
-                    session_id, info.current_send_command_id,
-                ),
-                name=f"remote-interrupt-watchdog-{session_id[:8]}",
+            background.spawn(
+                self._soft_interrupt_watchdog(session_id, info.current_send_command_id),
+                name=f"watchdog-{session_id[:8]}", owner="interrupt-watchdog", at_stop=background.CANCEL,
             )
-            _remote_watchdog_tasks.add(_wd)
-            _wd.add_done_callback(_remote_watchdog_tasks.discard)
             return True
         return await self._hard_abort(session_id)
 

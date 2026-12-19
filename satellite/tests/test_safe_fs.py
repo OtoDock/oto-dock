@@ -48,6 +48,23 @@ def test_bad_rels_are_refused_before_any_call(tree, rel):
         safe_fs.atomic_write_beneath(root, rel, b"x")
 
 
+@pytest.mark.parametrize("rel", ["C:", "C:/x", "c:/a1/f.txt"])
+def test_a_drive_as_a_first_part_is_refused_on_every_host(tree, rel):
+    root, _ = tree
+    with pytest.raises(safe_fs.UnsafePathError, match="a drive as a first part"):
+        safe_fs.atomic_write_beneath(root, rel, b"x")
+
+
+@pytest.mark.skipif(not config.HOST.posix, reason="Windows refuses a colon in any name")
+@pytest.mark.parametrize("name", ["a:b.txt", "C:notes.txt"])
+def test_a_first_part_that_only_begins_like_a_drive_is_a_name_on_posix(tree, name):
+    """A host path's place is the file's folder and its name alone."""
+    root, _ = tree
+    folder = root / "a1" / "workspace"
+    safe_fs.atomic_write_beneath(folder, name, b"x")
+    assert (folder / name).read_bytes() == b"x"
+
+
 def test_a_relative_or_empty_root_is_refused(tree):
     with pytest.raises(safe_fs.UnsafePathError):
         safe_fs.lstat_beneath("agents", "a1/workspace/sub/f.txt")
@@ -501,3 +518,268 @@ def test_the_branch_follows_the_host_table(tree, monkeypatch):
     monkeypatch.setattr(config, "HOST", config.of(config.DARWIN))
     assert safe_fs._posix() is True
     assert errno.ELOOP  # the refusal's errno on every family
+
+
+# ── the writer's hooks: the look before the commit, a delete's answer ──
+
+
+def _tmps(folder):
+    return sorted(p.name for p in folder.iterdir() if p.name.endswith(".partial"))
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_before_commit_sees_the_name_after_the_fsync_and_a_raise_leaves_it(tree, monkeypatch, windows):
+    root, _ = tree
+    if windows:
+        _FakeWin(monkeypatch)
+    folder = root / "a1" / "workspace" / "sub"
+    seen = []
+
+    def look(st):
+        # The temp is whole beside the name, the name still the old file.
+        staged = [p for p in folder.iterdir() if p.name.startswith(".f.txt.")]
+        seen.append((st.st_size, (folder / "f.txt").read_bytes(), [p.read_bytes() for p in staged]))
+
+    safe_fs.atomic_write_beneath(root, "a1/workspace/sub/f.txt", b"new bytes", before_commit=look)
+    assert seen == [(len(b"inside"), b"inside", [b"new bytes"])]
+    assert (folder / "f.txt").read_bytes() == b"new bytes" and _tmps(folder) == []
+
+    def refuse(st):
+        raise safe_fs.SafeFsError(errno.EBUSY, "changed meanwhile", "f.txt")
+
+    with pytest.raises(safe_fs.SafeFsError):
+        safe_fs.atomic_write_beneath(root, "a1/workspace/sub/f.txt", b"other", before_commit=refuse)
+    assert (folder / "f.txt").read_bytes() == b"new bytes" and _tmps(folder) == []
+    absent = []
+    safe_fs.atomic_write_beneath(root, "a1/workspace/sub/new.txt", b"n", before_commit=absent.append)
+    assert absent == [None]
+
+
+def test_a_whole_writes_temp_takes_the_word_it_is_given(tree, monkeypatch):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    names = []
+    safe_fs.atomic_write_beneath(root, "a1/workspace/sub/f.txt", b"x", word="0123456789ab",
+                                 before_commit=lambda st: names.extend(_tmps(folder)))
+    assert names == [".f.txt.0123456789ab.partial"]
+    assert safe_fs._temp_name("f.txt", "0123456789ab") == ".f.txt.0123456789ab.partial"
+    assert len(safe_fs._temp_name("f.txt")) == len(".f.txt.") + 12 + len(".partial")
+
+
+#: Names and how many of their bytes a temp name keeps: the first 200, and
+#: the rest of the letter the 200th is part of (the platform's own rows).
+TEMP_ROWS = {
+    "cjk": ("\u5f71" * 70 + ".mp4", 201),
+    "emoji": ("a" * 199 + "\U0001f600" + "tail", 203),
+    "mark": ("a" * 199 + "e\u0301" + "x", 200),
+    "exactly-200": ("x" * 196 + ".pdf", 200),
+    "ascii-250": ("n" * 250, 200),
+    "short": ("report.pdf", 10),
+    "no-text": (os.fsdecode(b"a" * 198 + b"\xe5\xbd" + b"x" * 10), 200),
+    "stray-run": (os.fsdecode(b"a" * 199 + b"\x80" * 40), 203),
+}
+#: The same on Windows, whose names may hold a lone surrogate.
+WINDOWS_ROWS = {
+    **{k: v for k, v in TEMP_ROWS.items() if k not in ("no-text", "stray-run")},
+    "lone-surrogate": ("a" * 199 + "\ud800" + "x", 202),
+}
+
+
+class _WindowsNames:
+    """``os`` as the twin reads it on Windows: names encode with ``surrogatepass``."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def fsencode(name):
+        return name.encode("utf-8", "surrogatepass") if isinstance(name, str) else name
+
+    @staticmethod
+    def fsdecode(name):
+        return name.decode("utf-8", "surrogatepass") if isinstance(name, bytes) else name
+
+
+def _is_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_a_temp_name_keeps_whole_letters(monkeypatch, windows):
+    rows = WINDOWS_ROWS if windows else TEMP_ROWS
+    if windows:
+        monkeypatch.setattr(safe_fs, "os", _WindowsNames())
+    enc = safe_fs.os.fsencode
+    for row, (name, head) in rows.items():
+        temp = safe_fs._temp_name(name, "0123456789ab")
+        assert enc(temp) == b"." + enc(name)[:head] + b".0123456789ab.partial", row
+        assert len(enc(temp)) <= 255 and (windows or _is_text(temp) == _is_text(name)), row
+
+
+@pytest.mark.parametrize("row", sorted(TEMP_ROWS))
+def test_the_sweep_beside_a_long_name_knows_its_temps_alone(tree, row):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    name, _ = TEMP_ROWS[row]
+    old = os.path.getmtime(folder / "f.txt") - 2 * 86400
+    for each, _ in TEMP_ROWS.values():
+        temp = folder / safe_fs._temp_name(each)
+        temp.write_bytes(b"x")
+        os.utime(temp, (old, old))
+    assert safe_fs.sweep_temps_beneath(root, f"a1/workspace/sub/{name}", older_than_s=86400) == 1
+    assert len(_tmps(folder)) == len(TEMP_ROWS) - 1
+
+
+def test_names_told_apart_by_the_cut_letter_keep_their_own_temps():
+    for a, b in (("a" * 198 + "\u5f71", "a" * 198 + "\u5149"), ("a" * 198 + "\u5f71z", "a" * 198 + "\u5f69z")):
+        assert safe_fs._temp_prefix(a) != safe_fs._temp_prefix(b)
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_a_commit_of_a_staged_file_looks_right_before_its_rename(tree, monkeypatch, windows):
+    root, _ = tree
+    if windows:
+        _FakeWin(monkeypatch)
+    folder = root / "a1" / "workspace" / "sub"
+    (folder / ".f.txt.0123456789ab.partial").write_bytes(b"staged")
+    seen = []
+
+    def refuse(st):
+        seen.append(st.st_size)
+        raise safe_fs.SafeFsError(errno.EBUSY, "changed meanwhile", "f.txt")
+
+    with pytest.raises(safe_fs.SafeFsError):
+        safe_fs.commit_partial(root, "a1/workspace/sub/.f.txt.0123456789ab.partial", "a1/workspace/sub/f.txt",
+                               before_commit=refuse)
+    assert seen == [len(b"inside")] and (folder / "f.txt").read_bytes() == b"inside"
+    assert (folder / ".f.txt.0123456789ab.partial").read_bytes() == b"staged"
+    safe_fs.commit_partial(root, "a1/workspace/sub/.f.txt.0123456789ab.partial", "a1/workspace/sub/f.txt",
+                           before_commit=seen.append)
+    assert (folder / "f.txt").read_bytes() == b"staged" and _tmps(folder) == []
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_unlink_beneath_says_whether_it_removed_a_name(tree, monkeypatch, windows):
+    root, _ = tree
+    if windows:
+        _FakeWin(monkeypatch)
+    assert safe_fs.unlink_beneath(root, "a1/workspace/sub/f.txt", missing_ok=True) is True
+    assert safe_fs.unlink_beneath(root, "a1/workspace/sub/f.txt", missing_ok=True) is False
+    assert safe_fs.unlink_beneath(root, "a1/workspace/gone/f.txt", missing_ok=True) is False
+    with pytest.raises(FileNotFoundError):
+        safe_fs.unlink_beneath(root, "a1/workspace/sub/f.txt")
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_the_sweep_beside_one_name_takes_its_old_temps_alone(tree, monkeypatch, windows):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    old = os.path.getmtime(folder / "f.txt") - 2 * 86400
+
+    def put(name, *, aged=True):
+        (folder / name).write_bytes(b"x")
+        if aged:
+            os.utime(folder / name, (old, old))
+
+    put(".f.txt.0123456789ab.partial")
+    put(".f.txt.ba9876543210.partial", aged=False)
+    put("f.txt.partial")
+    put(".f.txt.0123456789a.partial")
+    put(".g.txt.0123456789ab.partial")
+    linked = os.path.normpath(str(folder / ".f.txt.aaaaaaaaaaaa.partial"))
+    put(".f.txt.aaaaaaaaaaaa.partial")
+    if windows:
+        _FakeWin(monkeypatch, tags={linked: SYMLINK_TAG})
+    assert safe_fs.sweep_temps_beneath(root, "a1/workspace/sub/f.txt", older_than_s=86400) == (1 if windows else 2)
+    left = sorted(p.name for p in folder.iterdir())
+    assert ".f.txt.0123456789ab.partial" not in left
+    assert {".f.txt.ba9876543210.partial", "f.txt.partial", ".f.txt.0123456789a.partial",
+            ".g.txt.0123456789ab.partial", "f.txt"} <= set(left)
+    assert (".f.txt.aaaaaaaaaaaa.partial" in left) is windows
+    assert safe_fs.sweep_temps_beneath(root, "a1/absent/f.txt", older_than_s=0) == 0
+
+
+# ── the name a file is stored under ────────────────────────────────────
+
+
+class _Folding:
+    """Folders that hold a name in any case as one file, by their inode, as a
+    case-folding file system answers a lookup (the rest of the tree tells case
+    apart): the stat of a name finds the stored entry whatever its case."""
+
+    def __init__(self, monkeypatch, *folders):
+        self.inodes = {os.stat(f).st_ino for f in folders}
+        real = safe_fs._name_stat_posix
+        self.asked: list[str] = []
+
+        def stat_of(pfd, name):
+            self.asked.append(name)
+            if os.fstat(pfd).st_ino in self.inodes:
+                lfd = safe_fs._listing_fd(pfd)
+                try:
+                    stored = next((n for n in os.listdir(lfd) if n.casefold() == name.casefold()), name)
+                finally:
+                    os.close(lfd)
+                name = stored
+            return real(pfd, name)
+
+        monkeypatch.setattr(safe_fs, "_name_stat_posix", stat_of)
+        monkeypatch.setattr(safe_fs, "_FOLDS", type(safe_fs._FOLDS)())
+
+
+def test_a_name_in_a_folder_that_tells_case_apart_is_its_own(tree, monkeypatch):
+    root, _ = tree
+    _Folding(monkeypatch)
+    (root / "a1" / "workspace" / "sub" / "Notes.md").write_bytes(b"n")
+    assert safe_fs.exact_name(root, "a1/workspace/sub/Notes.md") == "Notes.md"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/notes.md") is None
+    assert safe_fs.exact_name(root, "a1/workspace/absent/notes.md") is None
+
+
+def test_a_folding_folder_answers_the_stored_spelling(tree, monkeypatch):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    (folder / "Notes.md").write_bytes(b"n")
+    (folder / "2024").write_bytes(b"no letter")
+    _Folding(monkeypatch, folder)
+    assert safe_fs.exact_name(root, "a1/workspace/sub/notes.md") == "Notes.md"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/NOTES.MD") == "Notes.md"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/Notes.md") == "Notes.md"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/2024") == "2024"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/other.md") is None
+
+
+def test_a_name_with_no_letter_asks_with_another_name_of_its_folder(tree, monkeypatch):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    (folder / "2024").write_bytes(b"no letter")
+    fake = _Folding(monkeypatch, folder)
+    assert safe_fs.exact_name(root, "a1/workspace/sub/2024") == "2024"
+    assert "F.TXT" in fake.asked and safe_fs._FOLDS[(os.stat(folder).st_dev, os.stat(folder).st_ino)] is True
+
+
+def test_a_casefold_folder_beneath_a_plain_root_is_asked(tree, monkeypatch):
+    """Two folders of one device, one folding: each is asked by its own inode."""
+    root, _ = tree
+    plain, folding = root / "a1" / "workspace", root / "a1" / "workspace" / "sub"
+    (plain / "Plain.md").write_bytes(b"p")
+    (folding / "Notes.md").write_bytes(b"n")
+    assert os.stat(plain).st_dev == os.stat(folding).st_dev
+    _Folding(monkeypatch, folding)
+    assert safe_fs.exact_name(root, "a1/workspace/Plain.md") == "Plain.md"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/notes.md") == "Notes.md"
+    assert safe_fs.exact_name(root, "a1/workspace/plain.md") is None
+
+
+def test_windows_answers_the_stored_spelling_from_the_final_path(tree, monkeypatch):
+    root, _ = tree
+    folder = root / "a1" / "workspace" / "sub"
+    _FakeWin(monkeypatch)
+    monkeypatch.setattr(safe_fs, "_w_realpath", lambda path: os.path.join(os.path.dirname(path), "F.TXT"))
+    assert safe_fs.exact_name(root, "a1/workspace/sub/f.txt") == "F.TXT"
+    assert safe_fs.exact_name(root, "a1/workspace/sub/absent.txt") is None
+    assert folder.is_dir()

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { usePortalRoot } from '../ui/portalRoot'
-import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT, POPOVER } from '../ui/classes'
+import { BADGE_TONE, BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT, POPOVER } from '../ui/classes'
 
 import {
   isBatchRunning, useTransferStore, type TransferItem, type TransferMachineRow,
@@ -23,12 +23,12 @@ interface Props {
 }
 
 function MachineRowView({ row }: { row: TransferMachineRow }) {
-  const chip = {
-    queued: 'bg-surface-muted text-secondary',
-    active: 'bg-status-info-bg text-status-info-fg',
-    done: 'bg-status-success-bg text-status-success-fg',
-    failed: 'bg-status-danger-bg text-status-danger-fg',
-  }[row.state]
+  const chip = BADGE_TONE[({
+    queued: 'neutral',
+    active: 'info',
+    done: 'success',
+    failed: 'danger',
+  } as const)[row.state]]
   return (
     <div className="flex flex-col gap-0.5 pl-5 pr-1 py-0.5" title={row.error || undefined}>
       <div className="flex items-center gap-2 min-w-0">

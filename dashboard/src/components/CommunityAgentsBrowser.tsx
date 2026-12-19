@@ -3,54 +3,77 @@
  *
  * Mirrors `CommunityMcpsBrowser.tsx` layout (centered modal, not a side
  * drawer) so it renders well on phones and small screens. One list: the
- * departments first, then the agents, with a filter on top (All,
- * Departments, Agents). Each card is the template panel (`TemplatePanel`),
- * contracted until "Show details" opens it whole with its folded lines
- * (the tools by name, the apps and checks). A member agent says which
- * department it belongs to and opens it; a department's Show details opens
- * each agent of its team in place. "Install" opens `AgentInstallModal` or
- * `DepartmentInstallModal`, which show the same panel.
+ * departments first, then the agents, then the apps in groups by their
+ * category, with a filter on top (All, Departments, Agents, Apps). Each
+ * card is the catalogs' one card (`CatalogCard`), contracted until "Show
+ * details" opens it whole with its folded lines (the tools by name, the
+ * apps and checks). A member agent says which department it belongs to and
+ * opens it; a department's Show details opens each agent of its team in
+ * place. "Install" opens `AgentInstallModal` or `DepartmentInstallModal`,
+ * which show the same panel. An app's Install opens
+ * `CatalogAppInstallModal`, on the agent the store was opened for (an
+ * agent's Apps panel, Agent Settings' Apps, the admin's Community Apps). A
+ * person who manages an agent but creates none sees the apps alone.
  */
 
 import { useMemo, useState, type ReactNode } from 'react'
 
 import {
   CommunityAgentRegistryEntry,
+  type CommunityAppEntry,
   type CommunityDepartmentSet,
+  communityAppIcon,
   useCommunityAgents,
+  useCommunityApps,
   useCommunitySets,
 } from '../api/communityAgents'
+import { useAuth } from '../contexts/AuthContext'
+import { errorText } from '../lib/http/apiJson'
+import { ROLE, isCreatorOrAbove } from '../lib/permissions'
 import { safeHref } from '../lib/safeUrl'
 import { memberOfLine } from '../lib/status/departmentSet'
-import { appsCountLine, type TemplateApp } from '../lib/status/templateApps'
+import { DEPRECATED_FACT } from '../lib/status/catalogFacts'
+import { appsCountLine, namesInProse, type TemplateApp } from '../lib/status/templateApps'
 import AgentInstallModal from './AgentInstallModal'
 import AgentUpdateModal from './AgentUpdateModal'
+import CatalogAppInstallModal from './apps/CatalogAppInstallModal'
+import CatalogCard from './catalog/CatalogCard'
+import CatalogGroups from './catalog/CatalogGroups'
 import DepartmentInstallModal from './departments/DepartmentInstallModal'
 import RequiredTools from './RequiredTools'
 import TemplateApps from './common/TemplateApps'
-import TemplatePanel from './common/TemplatePanel'
+import CatalogPanel from './catalog/CatalogPanel'
 import Dialog from './ui/Dialog'
 import Button from './ui/Button'
 import { Input, Select } from './ui/Field'
-import { BUTTON_BASE, BUTTON_SIZE, CARD, DIALOG_PANEL, SEGMENT } from './ui/classes'
+import { BUTTON_BASE, BUTTON_SIZE, DIALOG_PANEL, SEGMENT } from './ui/classes'
 
 interface Props {
   open: boolean
   onClose: () => void
-  /** `sets`: open on the departments (the Departments tab's link). */
-  section?: 'agents' | 'sets'
+  /** `sets`: open on the departments (the Departments tab's link). `apps`:
+   * open on the apps (an agent's Apps panel, Agent Settings' Apps, the
+   * admin's Community Apps). */
+  section?: 'agents' | 'sets' | 'apps'
+  /** The agent the app install dialog starts on. */
+  agent?: string
 }
 
-type View = 'all' | 'departments' | 'agents'
+type View = 'all' | 'departments' | 'agents' | 'apps'
 
 /** The list's filter, the first the default. */
-const VIEWS: [View, string][] = [['all', 'All'], ['departments', 'Departments'], ['agents', 'Agents']]
+const VIEWS: [View, string][] = [['all', 'All'], ['departments', 'Departments'], ['agents', 'Agents'], ['apps', 'Apps']]
+
+/** The view a section opens on. */
+const SECTION_VIEW: Record<NonNullable<Props['section']>, View> = { agents: VIEWS[0][0], sets: 'departments', apps: 'apps' }
 
 /** The catalog's apps of a template, as the apps line reads them. */
 function storeApps(entry: CommunityAgentRegistryEntry | undefined): TemplateApp[] {
   return (entry?.apps ?? []).map(a => ({
     slug: a.slug, title: a.title, visibility: a.visibility, description: a.description, adds_server: a.has_server,
-    picture: a.picture_url ? `/v1/community/agents/${entry!.slug}/pictures/${a.slug}.png` : undefined,
+    picture: a.picture_url
+      ? `/v1/community/agents/${encodeURIComponent(entry!.slug)}/pictures/${encodeURIComponent(a.slug)}.png`
+      : undefined,
   }))
 }
 
@@ -66,16 +89,25 @@ function storeLines(entry: CommunityAgentRegistryEntry | undefined): ReactNode {
   )
 }
 
-export default function CommunityAgentsBrowser({ open, onClose, section = 'agents' }: Props) {
-  const { data, isLoading, isError } = useCommunityAgents(open)
-  const sets = useCommunitySets(open)
+export default function CommunityAgentsBrowser({ open, onClose, section = 'agents', agent: forAgent }: Props) {
+  const { user } = useAuth()
+  // The templates are a creator's; the apps a creator's too, and those of
+  // anyone who manages an agent (the proxy's community_apps readers).
+  const readsTemplates = isCreatorOrAbove(user)
+  const readsApps = readsTemplates || Object.values(user?.agent_roles ?? {}).includes(ROLE.MANAGER)
+  const { data, isLoading, isError, error } = useCommunityAgents(open && readsTemplates)
+  const sets = useCommunitySets(open && readsTemplates)
+  const apps = useCommunityApps(open && readsApps)
   const [search, setSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [statusFilter, setStatusFilter] = useState<string>('all')
-  const [view, setView] = useState<View>(section === 'sets' ? 'departments' : VIEWS[0][0])
+  const [chosenView, setView] = useState<View>(SECTION_VIEW[section])
+  const view: View = readsTemplates ? chosenView : 'apps'
+  const views = readsTemplates ? VIEWS : VIEWS.filter(([v]) => v === 'apps')
   const [expandedSet, setExpandedSet] = useState<string | null>(null)
   const [selectedTemplate, setSelectedTemplate] = useState<CommunityAgentRegistryEntry | null>(null)
   const [selectedSet, setSelectedSet] = useState<CommunityDepartmentSet | null>(null)
+  const [selectedApp, setSelectedApp] = useState<CommunityAppEntry | null>(null)
   const [updateSlug, setUpdateSlug] = useState<string | null>(null)
   const onlyInstalled = statusFilter === 'installed'
   const onlyNew = statusFilter === 'not_installed'
@@ -114,16 +146,36 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
     })
   }, [data, search, categoryFilter, onlyInstalled, onlyNew])
 
+  const appList = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return (apps.data?.apps ?? []).filter(a => {
+      if (categoryFilter !== 'all' && a.category !== categoryFilter) return false
+      if (onlyInstalled && a.installed.length === 0) return false
+      if (onlyNew && a.installed.length > 0) return false
+      if (!q) return true
+      const hay = `${a.slug} ${a.title} ${a.summary ?? ''} ${a.description} ${(a.tags ?? []).join(' ')} ${a.author ?? ''}`.toLowerCase()
+      return hay.includes(q)
+    })
+  }, [apps.data, search, categoryFilter, onlyInstalled, onlyNew])
+
   const categories = useMemo(() => {
     const seen = new Set<string>()
     ;(data?.agents ?? []).forEach(a => seen.add(a.category))
+    ;(apps.data?.apps ?? []).forEach(a => { if (a.category) seen.add(a.category) })
     return Array.from(seen).sort()
-  }, [data])
+  }, [data, apps.data])
 
   if (!open) return null
 
-  const showSets = view !== 'agents' && setList.length > 0
-  const showAgents = view !== 'departments'
+  const showSets = (view === 'all' || view === 'departments') && setList.length > 0
+  const showAgents = view === 'all' || view === 'agents'
+  const showApps = readsApps && (view === 'all' || view === 'apps')
+  // A person who sees the apps alone browses apps.
+  const heading = readsTemplates ? 'Browse Community Agents' : 'Browse Community Apps'
+  const counts = [
+    view !== 'apps' && data ? `${filtered.length} of ${data.agents.length} agents` : '',
+    showApps && apps.data ? `${appList.length} of ${apps.data.apps.length} apps` : '',
+  ].filter(Boolean).join(', ')
   // A member agent's link: the department's card, opened and in view.
   const openDepartment = (s: CommunityDepartmentSet) => {
     if (view === 'agents') setView('all')
@@ -140,15 +192,15 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
       <Dialog
         onClose={onClose}
         placement="top"
-        aria-label="Browse Community Agents"
+        aria-label={heading}
         panelClassName={`${DIALOG_PANEL} max-w-6xl max-h-[calc(100vh-4rem)] flex flex-col overflow-hidden`}
       >
           {/* Header */}
           <div className="flex items-center justify-between px-5 py-4 border-b border-subtle">
             <div>
-              <h3 className="text-base font-semibold text-primary">Browse Community Agents</h3>
+              <h3 className="text-base font-semibold text-primary">{heading}</h3>
               <p className="text-xs text-tertiary mt-0.5">
-                Ready-made agents and departments to install.
+                {readsTemplates ? 'Ready-made agents and departments to install.' : 'Ready-made apps for the agents you manage.'}
                 {data?.updated_at && (
                   <> Updated {new Date(data.updated_at).toLocaleString()}.</>
                 )}
@@ -165,19 +217,21 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
           {/* Filters — the view on its own line, then search and the two
               dropdowns: mobile wraps them, desktop keeps one row. */}
           <div className="flex flex-wrap items-center gap-2 px-5 py-3 border-b border-subtle">
-            <div className="flex gap-1 w-full" role="group" aria-label="Show" data-testid="store-view">
-              {VIEWS.map(([v, label]) => (
-                <button
-                  key={v}
-                  type="button"
-                  aria-pressed={view === v}
-                  onClick={() => setView(v)}
-                  className={`${BUTTON_BASE} ${BUTTON_SIZE.xs} ${view === v ? SEGMENT.on : SEGMENT.off}`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            {views.length > 1 && (
+              <div className="flex gap-1 w-full" role="group" aria-label="Show" data-testid="store-view">
+                {views.map(([v, label]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    aria-pressed={view === v}
+                    onClick={() => setView(v)}
+                    className={`${BUTTON_BASE} ${BUTTON_SIZE.xs} ${view === v ? SEGMENT.on : SEGMENT.off}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             <Input
               type="text"
               value={search}
@@ -210,12 +264,12 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
 
           {/* Body */}
           <div className="flex-1 overflow-y-auto px-5 py-4 bg-surface-page">
-            {isLoading && (
+            {isLoading && view !== 'apps' && (
               <div className="text-sm text-tertiary">Loading the community list...</div>
             )}
-            {isError && (
-              <div className="rounded-card border border-status-danger-border bg-status-danger-bg p-3 text-sm text-status-danger-fg">
-                Could not load the community list. Try again in a minute.
+            {isError && view !== 'apps' && (
+              <div className="rounded-card border border-status-danger-border bg-status-danger-bg p-3 text-sm text-status-danger-fg" data-testid="catalog-unread">
+                {errorText(error)}
               </div>
             )}
 
@@ -264,12 +318,39 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
                 </div>
               </section>
             )}
+
+            {showApps && (
+              <section
+                className={view === 'all' ? 'mt-5' : ''}
+                data-testid="community-apps"
+                {...(view === 'all' ? { 'aria-labelledby': 'community-apps-heading' } : { 'aria-label': 'Apps' })}
+              >
+                {view === 'all' && <h4 id="community-apps-heading" className="text-sm font-semibold text-primary">Apps</h4>}
+                <p className="text-xs text-tertiary mt-0.5 mb-2">Add an app to an agent you manage.</p>
+                {apps.isLoading && <div className="text-sm text-tertiary">Loading the apps...</div>}
+                {apps.isError && (
+                  <div className="rounded-card border border-status-danger-border bg-status-danger-bg p-3 text-sm text-status-danger-fg" data-testid="apps-unread">
+                    {errorText(apps.error)}
+                  </div>
+                )}
+                {apps.data && appList.length === 0 && (
+                  <div className="text-sm text-tertiary">No apps match the current filters.</div>
+                )}
+                <CatalogGroups
+                  items={appList}
+                  groupOf={a => a.category}
+                  keyOf={a => a.slug}
+                  testId="app-group"
+                  render={a => <AppCard app={a} onInstall={() => setSelectedApp(a)} />}
+                />
+              </section>
+            )}
           </div>
 
           {/* Footer */}
           <div className="flex items-center justify-between px-5 py-3 border-t border-subtle">
             <p className="text-2xs text-tertiary">
-              {data ? `${filtered.length} of ${data.agents.length} agents` : ''}
+              {counts}
               {data?.fetched_from && (
                 <>
                   {' · '}<a
@@ -304,6 +385,9 @@ export default function CommunityAgentsBrowser({ open, onClose, section = 'agent
         templates={templatesBySlug}
         onClose={() => setSelectedSet(null)}
       />
+      {selectedApp && (
+        <CatalogAppInstallModal app={selectedApp} agent={forAgent} onClose={() => setSelectedApp(null)} />
+      )}
     </>
   )
 }
@@ -322,7 +406,8 @@ function SetCard({ set, templates, expanded, onToggle, onInstall, onInstallAgent
   onInstallAgent: (template: CommunityAgentRegistryEntry) => void
 }) {
   const [member, setMember] = useState<string | null>(null)
-  const blocked = set.problems.length > 0 || set.missing_members.length > 0 || !set.platform_compat_ok
+  // An OtoDock too old for the set: the card's own rule takes its Install away.
+  const blocked = set.problems.length > 0 || set.missing_members.length > 0
   const entries = set.members.map(m => templates[m.template]).filter((e): e is CommunityAgentRegistryEntry => Boolean(e))
   const tools = [...new Map(entries.flatMap(e => e.required_mcps).map(t => [t.name, t])).values()]
   const groups = set.members.map(m => ({
@@ -330,13 +415,16 @@ function SetCard({ set, templates, expanded, onToggle, onInstall, onInstallAgent
   }))
   const opened = expanded && member ? templates[member] : undefined
   return (
-    <div className={`${CARD} p-4 flex flex-col gap-3`} data-testid={`set-card-${set.slug}`}>
-      {opened ? (
+    <CatalogCard
+      testId={`set-card-${set.slug}`}
+      expanded={expanded}
+      onToggle={() => { setMember(null); onToggle() }}
+      replace={opened && (
         <div className="flex flex-col gap-3" data-testid={`set-member-panel-${opened.slug}`}>
           <button type="button" className="self-start text-xs text-secondary underline" onClick={() => setMember(null)}>
             Back to {set.name}
           </button>
-          <TemplatePanel
+          <CatalogPanel
             kind="agent"
             variant="full"
             name={opened.display_name}
@@ -346,54 +434,54 @@ function SetCard({ set, templates, expanded, onToggle, onInstall, onInstallAgent
             summary={opened.summary}
             description={opened.description}
             features={opened.highlights ?? []}
+            facts={opened.deprecated ? [DEPRECATED_FACT] : []}
             memberOf={<p className="text-xs text-secondary">{memberOfLine(set.name)}</p>}
             folded={storeLines(opened)}
           />
           <Button size="xs" className="self-start" onClick={() => onInstallAgent(opened)}>Install only this agent</Button>
         </div>
-      ) : (
-        <TemplatePanel
-          kind="department"
-          variant={expanded ? 'full' : 'card'}
-          name={set.name}
-          color={set.color || set.members[0]?.color}
-          version={set.version}
-          author={set.author}
-          agents={set.members.length}
-          summary={set.summary}
-          description={set.description}
-          features={set.highlights ?? []}
-          team={{
-            members: set.members, levels: set.levels, colors: templates,
-            onOpen: expanded ? (t) => setMember(t) : undefined,
-          }}
-          folded={(
-            <>
-              <RequiredTools names={tools} />
-              <TemplateApps store apps={groups.flatMap(g => g.apps)} checks={groups.flatMap(g => g.checks)} groups={groups} />
-            </>
+      )}
+      panel={{
+        kind: 'department',
+        name: set.name,
+        color: set.color || set.members[0]?.color,
+        version: set.version,
+        author: set.author,
+        agents: set.members.length,
+        summary: set.summary,
+        description: set.description,
+        features: set.highlights ?? [],
+        facts: set.deprecated ? [DEPRECATED_FACT] : [],
+        team: {
+          members: set.members, levels: set.levels, colors: templates,
+          onOpen: expanded ? (t) => setMember(t) : undefined,
+        },
+        folded: (
+          <>
+            <RequiredTools names={tools} />
+            <TemplateApps store apps={groups.flatMap(g => g.apps)} checks={groups.flatMap(g => g.checks)} groups={groups} />
+          </>
+        ),
+      }}
+      tooOld={set.platform_compat_ok === false ? { minVersion: set.platform_min_version } : null}
+      lines={(
+        <>
+          {set.installed.length > 0 && (
+            <div className="text-2xs text-status-success-fg truncate">✓ Installed as: {set.installed.map(d => d.name).join(', ')}</div>
           )}
-        />
+          {blocked && (
+            <div className="text-2xs text-status-danger-fg">
+              {set.problems.length > 0 ? 'This department has errors in the catalog.' : 'An agent of this department is not in the catalog.'}
+            </div>
+          )}
+        </>
       )}
-      {set.installed.length > 0 && (
-        <div className="text-2xs text-status-success-fg truncate">✓ Installed as: {set.installed.map(d => d.name).join(', ')}</div>
-      )}
-      {blocked && (
-        <div className="text-2xs text-status-danger-fg">
-          {!set.platform_compat_ok ? 'Needs a newer OtoDock.'
-            : set.problems.length > 0 ? 'This department has errors in the catalog.'
-            : 'An agent of this department is not in the catalog.'}
-        </div>
-      )}
-      <div className="flex items-center gap-2 mt-auto">
-        <Button onClick={() => { setMember(null); onToggle() }}>
-          {expanded ? 'Hide details' : 'Show details'}
-        </Button>
+      install={(
         <Button variant="primary" size="xs" className="flex-1" onClick={onInstall} disabled={blocked}>
           Install the department
         </Button>
-      </div>
-    </div>
+      )}
+    />
   )
 }
 
@@ -439,90 +527,144 @@ function AgentCard({
   ))
 
   return (
-    <div className={`${CARD} p-4 flex flex-col gap-3`} data-testid={`agent-card-${agent.slug}`}>
-      <TemplatePanel
-        kind="agent"
-        variant={expanded ? 'full' : 'card'}
-        name={agent.display_name}
-        color={agent.color}
-        version={agent.version}
-        author={author}
-        summary={agent.summary}
-        description={agent.description}
-        features={agent.highlights ?? []}
-        memberOf={memberLine}
-        folded={storeLines(agent)}
-      />
-      {agent.deprecated && (
-        <div className="text-2xs text-status-danger-fg">⚠ Deprecated</div>
-      )}
+    <CatalogCard
+      testId={`agent-card-${agent.slug}`}
+      expanded={expanded}
+      onToggle={() => setExpanded(e => !e)}
+      panel={{
+        kind: 'agent',
+        name: agent.display_name,
+        color: agent.color,
+        version: agent.version,
+        author,
+        summary: agent.summary,
+        description: agent.description,
+        features: agent.highlights ?? [],
+        facts: agent.deprecated ? [DEPRECATED_FACT] : [],
+        memberOf: memberLine,
+        folded: storeLines(agent),
+      }}
+      tooOld={agent.platform_compat_ok === false ? { minVersion: agent.platform_min_version } : null}
+      needsTestId={`needs-version-${agent.slug}`}
+      lines={(
+        <>
+          {/* Tags, when no highlights say what it does */}
+          {!expanded && agent.tags.length > 0 && !(agent.highlights?.length) && (
+            <div className="flex flex-wrap gap-1">
+              {agent.tags.slice(0, 6).map(tag => (
+                <span
+                  key={tag}
+                  className="px-1.5 py-0.5 rounded-sm text-3xs bg-surface-muted text-secondary"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
 
-      {/* Tags, when no highlights say what it does */}
-      {!expanded && agent.tags.length > 0 && !(agent.highlights?.length) && (
-        <div className="flex flex-wrap gap-1">
-          {agent.tags.slice(0, 6).map(tag => (
-            <span
-              key={tag}
-              className="px-1.5 py-0.5 rounded-sm text-3xs bg-surface-muted text-secondary"
-            >
-              {tag}
-            </span>
+          {/* What it comes with; the tools, apps and checks have their own lines once opened */}
+          <div className="text-2xs text-secondary flex flex-wrap items-center gap-x-3 gap-y-1">
+            {!expanded && (
+              <span>
+                <span className="font-medium text-primary">{agent.required_mcps.length}</span>{' '}
+                tool{agent.required_mcps.length !== 1 ? 's' : ''}
+              </span>
+            )}
+            {agent.has_setup && <span>· a setup guide</span>}
+            {agent.has_tasks && <span>· scheduled tasks</span>}
+            {agent.has_triggers && <span>· triggers</span>}
+            {agent.has_notifications && <span>· reminders</span>}
+            {!expanded && agent.has_apps && <span>· shared apps</span>}
+            {!expanded && agent.has_user_apps && <span>· an app for each member</span>}
+            {!expanded && agent.has_checks && <span>· checks of its work</span>}
+            {agent.has_context && <span>· notes it always reads</span>}
+          </div>
+
+          {/* A closed card names its apps in one line; each app's line and picture are under Show details */}
+          {!expanded && (agent.apps?.length ?? 0) > 0 && (
+            <p className="text-xs font-medium text-primary" data-testid={`apps-of-${agent.slug}`}>
+              {appsCountLine(storeApps(agent))}
+            </p>
+          )}
+          {expanded && agent.category && (
+            <div className="text-3xs text-tertiary">Category: {agent.category}</div>
+          )}
+
+          {installed && (
+            <div className="text-2xs text-status-success-fg truncate">
+              ✓ Installed as: {installedAs.join(', ')}
+            </div>
+          )}
+          {updatable.map(i => (
+            <div key={i.agent_slug} className="flex items-center justify-between gap-2 text-2xs" data-testid={`update-row-${i.agent_slug}`}>
+              <span className="text-secondary truncate">
+                <span className="font-mono">{i.agent_slug}</span>: {i.version || 'unknown'} → {agent.version}
+              </span>
+              {/* A version this OtoDock cannot take is no update. */}
+              {i.compat_ok !== false && (
+                <Button variant="secondary" size="xs" onClick={() => onUpdate(i.agent_slug)} className="whitespace-nowrap">
+                  Update
+                </Button>
+              )}
+            </div>
           ))}
-        </div>
+        </>
       )}
-
-      {/* What it comes with; the tools, apps and checks have their own lines once opened */}
-      <div className="text-2xs text-secondary flex flex-wrap items-center gap-x-3 gap-y-1">
-        {!expanded && (
-          <span>
-            <span className="font-medium text-primary">{agent.required_mcps.length}</span>{' '}
-            tool{agent.required_mcps.length !== 1 ? 's' : ''}
-          </span>
-        )}
-        {agent.has_setup && <span>· a setup guide</span>}
-        {agent.has_tasks && <span>· scheduled tasks</span>}
-        {agent.has_triggers && <span>· triggers</span>}
-        {agent.has_notifications && <span>· reminders</span>}
-        {!expanded && agent.has_apps && <span>· shared apps</span>}
-        {!expanded && agent.has_user_apps && <span>· an app for each member</span>}
-        {!expanded && agent.has_checks && <span>· checks of its work</span>}
-        {agent.has_context && <span>· notes it always reads</span>}
-      </div>
-
-      {/* A closed card names its apps in one line; each app's line and picture are under Show details */}
-      {!expanded && (agent.apps?.length ?? 0) > 0 && (
-        <p className="text-xs font-medium text-primary" data-testid={`apps-of-${agent.slug}`}>
-          {appsCountLine(storeApps(agent))}
-        </p>
-      )}
-      {expanded && agent.category && (
-        <div className="text-3xs text-tertiary">Category: {agent.category}</div>
-      )}
-
-      {installed && (
-        <div className="text-2xs text-status-success-fg truncate">
-          ✓ Installed as: {installedAs.join(', ')}
-        </div>
-      )}
-      {updatable.map(i => (
-        <div key={i.agent_slug} className="flex items-center justify-between gap-2 text-2xs" data-testid={`update-row-${i.agent_slug}`}>
-          <span className="text-secondary truncate">
-            <span className="font-mono">{i.agent_slug}</span>: {i.version || 'unknown'} → {agent.version}
-          </span>
-          <Button variant="secondary" size="xs" onClick={() => onUpdate(i.agent_slug)} className="whitespace-nowrap">
-            Update
-          </Button>
-        </div>
-      ))}
-
-      <div className="flex items-center gap-2 mt-auto">
-        <Button onClick={() => setExpanded(e => !e)}>
-          {expanded ? 'Hide details' : 'Show details'}
-        </Button>
+      install={(
         <Button variant="primary" size="xs" className="flex-1" onClick={onInstall}>
           Install
         </Button>
-      </div>
-    </div>
+      )}
+    />
+  )
+}
+
+// ---------------------------------------------------------------------------
+// An app's card
+// ---------------------------------------------------------------------------
+
+/** How many highlights a closed app card shows; more open Show details. */
+const APP_CARD_FEATURES = 4
+
+/** One app of the catalog: its icon, its name with its badge (Shared or
+ *  Personal), its version and author, what it does and its highlights. The
+ *  agents that hold it are named in plain text: their updates and removals
+ *  live in Agent Settings' Apps panel and in the admin's Community Apps.
+ *  Show details opens its longer text and the tools it needs by name. */
+function AppCard({ app, onInstall }: { app: CommunityAppEntry; onInstall: () => void }) {
+  const holders = app.installed.map(i => i.agent_name || i.agent_slug)
+  const tools = app.required_mcps ?? []
+  const more = Boolean(app.summary?.trim() && app.description)
+    || tools.length > 0 || (app.highlights?.length ?? 0) > APP_CARD_FEATURES
+  return (
+    <CatalogCard
+      testId={`app-card-${app.slug}`}
+      details={more}
+      panel={{
+        kind: 'app',
+        appKind: app.kind,
+        name: app.title,
+        icon: app.icon_url ? communityAppIcon(app.slug) : undefined,
+        version: app.version,
+        author: app.author,
+        summary: app.summary,
+        description: app.description,
+        features: app.highlights ?? [],
+        ids: { text: 'app-card-text', features: 'app-card-features' },
+        folded: tools.length > 0 ? <RequiredTools names={tools} /> : undefined,
+      }}
+      tooOld={app.platform_compat_ok === false ? { minVersion: app.platform_min_version } : null}
+      needsTestId="app-card-needs"
+      lines={holders.length > 0 && (
+        <p className="text-2xs text-status-success-fg" data-testid="app-card-holders">
+          Installed on {namesInProse(holders)}
+        </p>
+      )}
+      install={(
+        <Button variant="primary" size="xs" className="flex-1" onClick={onInstall}>
+          Install
+        </Button>
+      )}
+    />
   )
 }

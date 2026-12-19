@@ -1,0 +1,153 @@
+[
+ [
+  "an unreadable file, skips not asked",
+  [
+   {
+    "agent_slug": "a1",
+    "command_id": "m1",
+    "file_count": 2,
+    "files": [
+     {
+      "hash": "sha256:3088e5b60779a95389e4ed08d2ecee6eaac2311c590dab3f2e4beb3090a54f00",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "users/alice/.claude/skills/x/SKILL.md",
+      "size": 6
+     },
+     {
+      "hash": "sha256:4a28fc250c09e1f28c9f37486fca6db3c7a4ee707373216f6f7bd62ade5d9330",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/notes.md",
+      "size": 8
+     }
+    ],
+    "lane": "send",
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "an unreadable file, skips asked",
+  [
+   {
+    "agent_slug": "a1",
+    "command_id": "m2",
+    "file_count": 3,
+    "files": [
+     {
+      "hash": "sha256:3088e5b60779a95389e4ed08d2ecee6eaac2311c590dab3f2e4beb3090a54f00",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "users/alice/.claude/skills/x/SKILL.md",
+      "size": 6
+     },
+     {
+      "hash": "sha256:4a28fc250c09e1f28c9f37486fca6db3c7a4ee707373216f6f7bd62ade5d9330",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/notes.md",
+      "size": 8
+     },
+     {
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/sub/data.json",
+      "size": 9,
+      "skipped": "unreadable"
+     }
+    ],
+    "lane": "send",
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "no page size",
+  [
+   {
+    "agent_slug": "a1",
+    "command_id": "m3",
+    "file_count": 3,
+    "files": [
+     {
+      "hash": "sha256:3088e5b60779a95389e4ed08d2ecee6eaac2311c590dab3f2e4beb3090a54f00",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "users/alice/.claude/skills/x/SKILL.md",
+      "size": 6
+     },
+     {
+      "hash": "sha256:4a28fc250c09e1f28c9f37486fca6db3c7a4ee707373216f6f7bd62ade5d9330",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/notes.md",
+      "size": 8
+     },
+     {
+      "hash": "sha256:fbf7612302afd65c06009618d5144fcb3957387bd75bd9b9d232a27293d9c072",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/sub/data.json",
+      "size": 9
+     }
+    ],
+    "lane": "send",
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "a page size that is not a number",
+  [
+   {
+    "agent_slug": "a1",
+    "command_id": "m4",
+    "file_count": 3,
+    "files": [
+     {
+      "hash": "sha256:3088e5b60779a95389e4ed08d2ecee6eaac2311c590dab3f2e4beb3090a54f00",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "users/alice/.claude/skills/x/SKILL.md",
+      "size": 6
+     },
+     {
+      "hash": "sha256:4a28fc250c09e1f28c9f37486fca6db3c7a4ee707373216f6f7bd62ade5d9330",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/notes.md",
+      "size": 8
+     },
+     {
+      "hash": "sha256:fbf7612302afd65c06009618d5144fcb3957387bd75bd9b9d232a27293d9c072",
+      "mtime": 1700000000.0,
+      "mtime_ns": 1700000000000000000,
+      "path": "workspace/sub/data.json",
+      "size": 9
+     }
+    ],
+    "lane": "send",
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "an agent with no folder",
+  [
+   {
+    "agent_slug": "nobody",
+    "command_id": "m5",
+    "file_count": 0,
+    "files": [],
+    "lane": "send",
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ]
+]

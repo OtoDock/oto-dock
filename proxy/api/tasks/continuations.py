@@ -24,7 +24,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from api.tasks import task_quota
-from auth.providers import UserContext, get_current_user, require_auth, require_user
+from auth.providers import (
+    UserContext,
+    get_current_user,
+    require_auth,
+    require_user,
+    work_cap,
+)
 from core.session.session_state import get_user_tz
 from core.session.visibility import is_synthetic_owner
 from services.scheduler import scheduler, task_kinds
@@ -122,6 +128,7 @@ async def create_continuation(
         id=task_id,
         name=req.name or f"Continuation: {req.prompt[:40]}",
         agent=chat["agent"],
+        role_cap=work_cap(u, chat["agent"]),
         prompt=req.prompt,
         task_type=task_kinds.CONTINUATION,
         target_chat_id=chat["id"],

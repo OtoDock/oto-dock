@@ -20,6 +20,7 @@ from services.infra import platform_marks
 from services.scheduler import continue_pass, run_recovery
 from storage import database as task_store
 from storage.chat import cut_records, pending_rebuilds
+from tests.tasks._run_rows import set_status, task_of_row
 from ws import wire_events as wire
 
 AGENT = "pa"
@@ -171,7 +172,7 @@ def test_a_run_that_is_live_is_reopened_whatever_pump_recorded_its_turn(person):
     chat_id = session_kind.task_chat_id("run-live")
     _chat(chat_id)
     task_store.create_run("run-live", "task-x", AGENT, "manual", None, "do it")
-    task_store.update_run("run-live", status="running", chat_id=chat_id)
+    set_status("run-live", status="running", chat_id=chat_id)
     for kind in (session_kind.TASK.name, session_kind.DASHBOARD.name):
         verdict = continue_pass.judge(_record(chat_id, kind=kind, run_id="run-live"))
         assert verdict.action == continue_pass.REOPEN and verdict.run["id"] == "run-live"
@@ -234,19 +235,23 @@ def test_the_words_are_one_text_for_every_engine_with_what_the_record_adds(perso
 
 def test_an_engine_that_rebuilds_from_rows_is_told_its_tool_calls(person, monkeypatch):
     """Direct LLM sees no tool call of the cut turn in its rebuilt history,
-    so the words name them, answered or not."""
+    so the words name them as their rows' lines say: the input's summary and
+    whether the call finished, failed or had no answer. A checklist's
+    restore-only snapshot is no call."""
     from core.session import session_manager
     _chat("cp-direct")
-    task_store.add_chat_message("cp-direct", "event", "", event_type=wire.PERSISTED_TOOL,
-                                event_data=json.dumps({"name": "Read", "active": False}))
-    task_store.add_chat_message("cp-direct", "event", "", event_type=wire.PERSISTED_TOOL,
-                                event_data=json.dumps({"name": "mcp__mail__send", "active": True}))
+    for block in ({"name": "Read", "summary": "notes.md", "active": False},
+                  {"name": "Bash", "summary": "make test", "active": False, "is_error": True},
+                  {"name": "TodoWrite", "panel_only": True},
+                  {"name": "mcp__mail__send", "active": True}):
+        task_store.add_chat_message("cp-direct", "event", "", event_type=wire.PERSISTED_TOOL,
+                                    event_data=json.dumps(block))
     monkeypatch.setattr(session_manager, "capabilities_for_path", lambda path: SimpleNamespace(
         behaviour=SimpleNamespace(rebuilds_history_from_db=True)))
     text = continue_pass.words(_record("cp-direct"), task_store.get_chat("cp-direct"))
     assert text.endswith(
-        "Before the cut you had called: Read (answered), mcp__mail__send "
-        "(no answer, it may have finished). This list may be short.")
+        "Before the cut you had called: Read: notes.md (finished), Bash: make test (failed), "
+        "mcp__mail__send (no answer, it may have run). This list may be short.")
 
 
 # --- the pass ----------------------------------------------------------------------
@@ -267,11 +272,11 @@ def test_the_continue_is_the_one_call_with_nothing_defaulted(person, resumed):
     assert call["chat_id"] == "cp-call" and call["text"] == continue_pass.CONTINUE_WORDS
     assert {k: call[k] for k in ("source", "person", "role", "kind", "build", "allow_ws",
                                  "allow_pty", "allow_live_turn", "fresh_without_session",
-                                 "session_id", "agent")} == {
+                                 "session_id", "agent", "stores_when_held")} == {
         "source": "continue", "person": PERSON, "role": roles.EDITOR,
         "kind": session_kind.DASHBOARD.name, "build": chat_rebuild.AS_CHAT, "allow_ws": False,
         "allow_pty": False, "allow_live_turn": False, "fresh_without_session": True,
-        "session_id": "sid-cp-call", "agent": AGENT}
+        "session_id": "sid-cp-call", "agent": AGENT, "stores_when_held": False}
     assert call["mode"] == chat_rebuild.chat_mode(task_store.get_chat("cp-call"))
     assert _state(record) == (cut_records.CONTINUED, "")
     # What the chat reads: the platform's words under a wake row, no card,
@@ -280,6 +285,25 @@ def test_the_continue_is_the_one_call_with_nothing_defaulted(person, resumed):
                                   "source": wire.WAKE_SOURCE_CONTINUE}]
     assert _cards("cp-call") == []
     assert not task_store.get_chat("cp-call")["last_turn_aborted"]
+
+
+@pytest.mark.parametrize("typist", [PERSON, ""], ids=["their-own-turn", "a-results-turn"])
+def test_a_continued_turn_is_typed_only_when_its_cut_turn_was(person, monkeypatch, typist):
+    """A person's own cut turn goes on as theirs. A result's or a wake's turn
+    a restart cut goes on as nobody's, so a side chat it opens is
+    unattended (``lanes._typist_of``, the turn's pump's ``typed_by``)."""
+    from services.scheduler import lanes
+    named: list[str] = []
+
+    async def _start(chat_id, text, **kw):
+        named.append(lanes._typist_of(kw["source"], kw["person"]))
+        return DeliveryOutcome("oneshot", chat_id=chat_id)
+    monkeypatch.setattr(chat_rebuild, "rebuild_and_resume", _start)
+    _chat("cp-typed")
+    record = _record("cp-typed", typist=typist)
+    assert asyncio.run(_pass()) == 1
+    assert named == [typist]
+    assert _state(record) == (cut_records.CONTINUED, "")
 
 
 def test_a_start_that_did_not_happen_is_tried_again_then_gets_the_card(person, resumed):
@@ -378,7 +402,7 @@ def test_a_run_is_reopened_and_one_that_cannot_be_gets_the_card(person, monkeypa
         chat_id = session_kind.task_chat_id(run_id)
         _chat(chat_id)
         task_store.create_run(run_id, "task-x", AGENT, "manual", None, "do it")
-        task_store.update_run(run_id, status="running", chat_id=chat_id)
+        set_status(run_id, status="running", chat_id=chat_id)
         records[run_id] = _record(chat_id, kind=session_kind.TASK.name, run_id=run_id, person="")
 
     async def scene():
@@ -945,7 +969,7 @@ def test_a_machine_away_past_the_bound_gets_the_card(person, resumed):
 
 def _live_run(chat_id: str, run_id: str, *, status: str = "running") -> None:
     task_store.create_run(run_id, "task-x", AGENT, "manual", None, "do it", "delegate", "agent", None)
-    task_store.update_run(run_id, status=status, chat_id=chat_id, session_id=f"sid-{chat_id}")
+    set_status(run_id, status=status, chat_id=chat_id, session_id=f"sid-{chat_id}")
 
 
 @pytest.fixture
@@ -958,7 +982,7 @@ def told(monkeypatch):
         said.append(kw.get("run_id"))
     monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
     monkeypatch.setattr(task_store, "get_dynamic_task", lambda task_id: {"id": task_id})
-    monkeypatch.setattr(scheduler, "_row_to_task", lambda row: SimpleNamespace(id=row["id"]))
+    monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
     return said
 
 
@@ -1019,8 +1043,22 @@ def test_a_chat_with_a_run_takes_the_door_of_any_continue(person):
     """A worker's chat a person drove: the run's gate, as for their own send."""
     _chat("cp-gate")
     task_store.create_run("run-gate", "task-x", AGENT, "manual", None, "do it", "delegate", "agent", None)
-    task_store.update_run("run-gate", status="completed", chat_id="cp-gate", completed_at=_old_stamp(0))
+    set_status("run-gate", status="completed", chat_id="cp-gate", completed_at=_old_stamp(0))
     assert continue_pass.judge(_record("cp-gate")).action == continue_pass.CONTINUE
     _role(PERSON, roles.VIEWER)
     verdict = continue_pass.judge(_record("cp-gate"))
     assert (verdict.action, verdict.reason) == (continue_pass.CARD, "its person may not continue this chat")
+
+
+@pytest.mark.parametrize(("hours", "card"), [(25, True), (23, False)])
+def test_a_turn_waits_a_day_for_its_machine(person, hours, card):
+    """One bound for a cut turn on a machine: a day from its cut, then the
+    card; within it the pass judges it as any other."""
+    _chat(f"cp-day-{hours}")
+    record = _record(f"cp-day-{hours}")
+    with task_store.get_conn() as conn:
+        conn.execute("UPDATE chat_cut_turns SET cut_at=%s WHERE id=%s",
+                     ((datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(), record["id"]))
+        conn.commit()
+    verdict = continue_pass.judge(cut_records.get(record["id"]))
+    assert (verdict.action == continue_pass.CARD and verdict.reason == "its machine was away too long") is card

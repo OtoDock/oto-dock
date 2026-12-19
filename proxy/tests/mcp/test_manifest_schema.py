@@ -62,6 +62,13 @@ def test_every_catalog_entry_validates_and_declares_its_floor(catalog):
         assert mf.schema_errors(data, SCHEMA) == [], path.parent.name
 
 
+def _calls_back_at(address: str):
+    """A row's change: a Docker tool that calls back, at ``address``."""
+    return lambda d: d.update(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather",
+        "docker_compose": "docker-compose.yml", "url_template": address, "proxy_callbacks": True})
+
+
 REFUSED = {
     "missing name": lambda d: d.pop("name"),
     "bad name": lambda d: d.update(name="weather tools!"),
@@ -78,7 +85,37 @@ REFUSED = {
     "skill file outside": lambda d: d.update(skills=[{"id": "x", "file": "../x/SKILL.md"}]),
     "replaces without source": lambda d: d.update(replaces=[{"credentials": {}}]),
     "bad source_build": lambda d: d["server"].update(source_build=["-e ./evil"]),
+    "callbacks on a hosted tool": lambda d: d.update(server={
+        "source": "remote:mcp.example.com", "transport": "streamable_http",
+        "url_template": "https://mcp.example.com/mcp", "proxy_callbacks": True}),
+    "callbacks on a stdio tool": lambda d: d["server"].update(proxy_callbacks=True),
+    "callbacks on a container at another host": lambda d: d.update(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather", "docker_compose": "docker-compose.yml",
+        "url_template": "http://tools.example.lan:8933", "proxy_callbacks": True}),
+    "callbacks with a login before the platform's host": lambda d: d.update(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather", "docker_compose": "docker-compose.yml",
+        "url_template": "http://example.com\\@${docker_mcp_host}:8932", "proxy_callbacks": True}),
+    "callbacks at an address with no scheme": lambda d: d.update(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather", "docker_compose": "docker-compose.yml",
+        "url_template": "//${docker_mcp_host}:8932", "proxy_callbacks": True}),
+    "callbacks at a host that starts with the platform's word": lambda d: d.update(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather", "docker_compose": "docker-compose.yml",
+        "url_template": "http://localhost.example.com:8932", "proxy_callbacks": True}),
+    "callbacks at another host after the platform's word and a port":
+        _calls_back_at("http://${docker_mcp_host}:${port}@example.com"),
+    "callbacks at another host after localhost and a port": _calls_back_at("http://localhost:8932@example.com/mcp"),
+    "callbacks at another host after the platform's word and a word": _calls_back_at("http://${docker_mcp_host}:x@example.com"),
 }
+
+
+@pytest.mark.parametrize("url_template", ["http://${docker_mcp_host}:${port}", "http://localhost:8933",
+                                          "http://127.0.0.1:8933/", "http://[::1]:8933"])
+def test_a_docker_tool_the_platform_runs_may_call_back(url_template):
+    data = _base(version="1.0.0", server={
+        "runtime": "docker", "transport": "http", "source": "docker:weather", "docker_compose": "docker-compose.yml",
+        "url_template": url_template, "proxy_callbacks": True})
+    assert ci._validate_manifest(data) == []
+    assert mf.schema_errors(data, SCHEMA) == []
 
 
 @pytest.mark.parametrize("name", sorted(REFUSED))
@@ -111,6 +148,27 @@ def test_tool_timeout_sec_is_whole_seconds_within_an_hour_and_asks_for_no_floor(
         assert mf.platform_floor(data, SCHEMA) == ("1.0.0", [])
 
 
+@pytest.mark.parametrize("anchor, floor", [
+    ("", "1.0.0"), ("/workspace", "1.0.0"), ("workspace", "2.1.0"), ("workspace/ui", None), ("ui", None)])
+def test_a_relative_anchors_word_asks_for_the_release_that_reads_it(anchor, floor):
+    data = _base(tool_arg_paths={"show": {"source": {"relative_anchor": anchor}}})
+    assert (mf.schema_errors(data, SCHEMA) == []) is (floor is not None)
+    if floor:
+        assert mf.platform_floor(data, SCHEMA)[0] == floor
+
+
+@pytest.mark.parametrize("declared, ok", [
+    ({"mode": "read", "web_address": True}, True), ({"web_address": True}, True),
+    ({"mode": "write", "web_address": False}, True),
+    ({"mode": "write", "web_address": True}, False), ({"web_address": "true"}, False),
+])
+def test_a_web_address_needs_mode_read_and_asks_for_no_floor(declared, ok):
+    data = _base(tool_arg_paths={"show": {"source": declared}})
+    assert (mf.schema_errors(data, SCHEMA) == []) is ok
+    if ok:
+        assert mf.platform_floor(data, SCHEMA) == ("1.0.0", [])
+
+
 @pytest.mark.parametrize("value, ok", [
     ("/busy", True), ("/v1/jobs.busy", True),
     ("busy", False), ("/busy?x=1", False), ("http://h/busy", False), (1, False),
@@ -129,6 +187,27 @@ def test_busy_endpoint_is_a_path_and_asks_for_no_floor(value, ok):
 def test_busy_endpoint_parses_or_is_dropped(raw, parsed):
     from services.mcp.mcp_manifest_blocks import _busy_endpoint
     assert _busy_endpoint({} if raw is None else {"busy_endpoint": raw}, "t") == parsed
+
+
+@pytest.mark.parametrize("value, ok", [
+    (["render_composition", "edit_video"], True), (["*"], True), ([], True),
+    (["bad name"], False), ("render", False), ([1], False),
+])
+def test_jobs_is_a_list_of_tool_names_and_asks_for_2_1(value, ok):
+    """An entry that hands its files to the platform needs a platform that names them."""
+    data = _base(server={**_base()["server"], "jobs": value})
+    assert (mf.schema_errors(data, SCHEMA) == []) is ok
+    if ok and value:
+        assert mf.platform_floor(data, SCHEMA)[0] == "2.1.0"
+
+
+@pytest.mark.parametrize("raw, parsed", [
+    (None, ()), ([], ()), (["a", "b", "a"], ("a", "b")), (["a", "*"], ("*",)),
+    ("a", ()), (["a b"], ()), ([7], ()), (["x"] * 65, ()),
+])
+def test_jobs_parses_or_is_dropped(raw, parsed):
+    from services.mcp.mcp_manifest_blocks import _jobs
+    assert _jobs({} if raw is None else {"jobs": raw}, "t") == parsed
 
 
 @pytest.mark.parametrize("value, ok", [
@@ -181,6 +260,18 @@ def test_every_field_the_parser_reads_is_described():
                  "source": "pypi:pkg[extra]"}}, "1.8.0", "/server/source matching"),
     ({"server": {"runtime": "python", "transport": "stdio", "command": "x",
                  "source": "pypi:pkg"}}, "1.0.0", None),
+    ({"costs": {"currency": "USD", "provider": "v", "rules": [
+        {"tool": "t", "amount": 1, "match": {"model": "a", "size": ["s", "m"]}, "multiply_by": "n"}]}},
+     "1.0.0", None),                                        # a scalar or a list asks nothing
+    ({"costs": {"currency": "USD", "provider": "v", "rules": [
+        {"tool": "t", "amount": 1, "match": {"clips": {"present": True}}}]}},
+     "2.1.0", "/costs/rules/0/match/clips/present (2.1.0)"),
+    ({"costs": {"currency": "USD", "provider": "v", "rules": [
+        {"tool": "t", "amount": 1, "extra": {"seconds": 0.5}}]}},
+     "2.1.0", "/costs/rules/0/extra (2.1.0)"),
+    ({"costs": {"currency": "USD", "provider": "p", "rules": [
+        {"tool": "t", "amount": 1, "multiply_by": "n", "multiply_max": 4}]}},
+     "2.1.0", "/costs/rules/0/multiply_max (2.1.0)"),
 ])
 def test_the_floor_is_the_release_that_first_reads_each_field(over, floor, reason):
     got, why = mf.platform_floor(_base(**over), SCHEMA)

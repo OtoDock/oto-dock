@@ -1,5 +1,5 @@
 """The chat's liveness vocabulary — the sidebar live-dot, the stop button
-and the Active-now widget (core-seams phase 8).
+and the Active-now widget.
 
 Two spoken sets, every spelling frozen. The ``chat_status`` frame carries
 ``streaming`` (a turn opened: the pump's turn start, an interactive

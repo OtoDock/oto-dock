@@ -139,8 +139,8 @@ class TestWakeKeywordsEndpoint:
         assert lines[0].endswith(" @alpha") and lines[1].endswith(" @beta")
         # every line is "<bpe tokens> [modifiers] @slug"
         assert all(line.startswith("▁HE Y ") for line in lines)
-        # agent lines carry their own rider pair (2026-09-11: measured on an
-        # operator's accented recordings — recall doubled, no false fires)
+        # agent lines carry their own rider pair (measured on accented
+        # recordings: recall doubled, no false fires)
         assert all(" :2 " in line and " #0.2 " in line for line in lines[:2])
         assert lines[0].endswith(" :2 #0.2 @alpha")
         # every platform variant targets the favorite, tag last on the line
@@ -166,7 +166,7 @@ class TestWakeKeywordsEndpoint:
     def test_admin_scoped_to_added_agents(self, three_agents):
         # Admins have blanket ACCESS but wake only compiles their ADDED
         # roster — a name added on another account must never voice-wake
-        # here (live-hit 2026-08-15: "hey otodock" opened a foreign "Oto").
+        # here ("hey otodock" opened a foreign "Oto").
         admin = UserContext(sub="user-admin", email="admin@test.com", name="A",
                             role="admin", agents=["beta"], agent_roles={})
         data = _make_client(admin).get("/v1/users/me/wake-keywords").json()

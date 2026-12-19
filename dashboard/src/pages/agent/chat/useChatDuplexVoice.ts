@@ -58,7 +58,7 @@ export function useChatDuplexVoice({ chatId, warming, duplexActiveRef, searchPar
   // style (the duplex context told it the user hears replies aloud — that
   // stopped being true the moment the session closed). Bound to the chat the
   // session lived in: an armed note must never leak into another chat (it
-  // showed up as the first message of a brand-new chat in live testing).
+  // would show up as the first message of a brand-new chat).
   const duplexLiveChatRef = useRef<string | null>(null)
   const duplexExitNoteRef = useRef<string | null>(null)
   // A session that never ran a turn (failed connect, instant close) never
@@ -169,10 +169,10 @@ export function useDuplexWakeArm({
   // state here — in the commit of a wake navigation from another open chat it
   // is STALE (useChatUrlEntry clears it in the same commit, after this
   // render), and starting on it attached duplex to the previous agent's dead
-  // interactive chat (live-hit 2026-08-14: session_dead → heal refused
-  // interactive_chat → spoken error, no reply). Stale state runs
-  // handleNewChat — the canonical full reset, and wake means "new chat" by
-  // decision — then the effect re-fires once chatId clears.
+  // interactive chat (session_dead → heal refused interactive_chat → spoken
+  // error, no reply). Stale state runs handleNewChat — the canonical full
+  // reset, and wake means "new chat" by decision — then the effect re-fires
+  // once chatId clears.
   useEffect(() => {
     if (!wakeRequested || !ws.connected || warming) return
     if (!audioCapability?.duplex) return // capability still loading
@@ -238,8 +238,8 @@ export function useDuplexVoiceProp({
         // message payload — the same shape the install-retry path
         // uses), then start once chatId + session land. A
         // phone-mode start from the home keeps the dashboards
-        // panel showing through the chat entry (operator rule —
-        // the only phone entry not derivable from the URL).
+        // panel showing through the chat entry (the only phone entry
+        // not derivable from the URL).
         keepAppsOnChatEntryRef.current = true
         duplexPendingRef.current = true
         ws.warmup(agentName, undefined, mode, model,

@@ -1,4 +1,70 @@
 {
+  "2.1.0": {
+    "everyone": [
+      {
+        "icon": "document",
+        "title": "One viewer for pictures and PDFs",
+        "text": "Pictures and PDFs open in one viewer in the chat, the workspace and apps. Zoom in, find words and copy text."
+      },
+      {
+        "icon": "picture",
+        "title": "Pictures from a newer model",
+        "text": "Agents now make pictures with Nano Banana 3, a newer Google model. With the company's Google AI key, an agent can also split one into layers you move."
+      },
+      {
+        "icon": "key",
+        "title": "Where you are signed in",
+        "text": "User Settings, General lists each browser and app you use. You can sign out any of them there."
+      },
+      {
+        "icon": "app",
+        "title": "Long work goes on as a job",
+        "text": "A long video or picture goes on while the agent works. The chat's jobs badge shows it, with Cancel."
+      },
+      {
+        "icon": "mic",
+        "title": "Agents hear voice notes",
+        "text": "An agent on GPT-6.3 Astra can listen to a recording you attach. With a ChatGPT sign-in, the sound goes to OpenAI. Ask your admin which agents use it."
+      },
+      {
+        "icon": "chat",
+        "title": "Search ignores accents",
+        "text": "Typing cafe finds Café in your chats, tasks and files."
+      }
+    ],
+    "admins": [
+      {
+        "icon": "app",
+        "title": "Approve your shared apps",
+        "text": "An app that outside people open shows them nothing until it lists what they may reach. Ask its agent to add the list, then approve it."
+      },
+      {
+        "icon": "key",
+        "title": "A new line in .env",
+        "text": "OtoDock added a key for stored passwords to .env. Never delete it. Take a backup now, since older copies of .env lack it."
+      },
+      {
+        "icon": "backup",
+        "title": "Get the new backup scripts",
+        "text": "Download backup.sh and restore.sh from the 2.1.0 tag on GitHub into OtoDock's folder. Backups now hold tools, skills and deleted files too."
+      },
+      {
+        "icon": "bell",
+        "title": "Check usage after a day",
+        "text": "Tool calls now count in more places. A tool on the company's key counts toward the limit of the person it ran for. See Admin, Usage."
+      },
+      {
+        "icon": "sparkle",
+        "title": "Agents and skills update weekly",
+        "text": "Community agents and skills now update each week. Turn it off in Admin, Setup, System Settings, Automatic updates."
+      },
+      {
+        "icon": "sparkle",
+        "title": "AI engines updated",
+        "text": "Agents run on Claude Code 2.1.346 and Codex 0.177.4. Only tools added in OtoDock start in their chats, and Codex leaves out ChatGPT's own apps."
+      }
+    ]
+  },
   "2.0.0": {
     "everyone": [
       {

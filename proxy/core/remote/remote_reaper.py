@@ -1,6 +1,6 @@
 """The idle reaper for remote sessions.
 
-``reap_idle_remote_sessions`` is the background task ``startup.py`` runs: it
+``reap_idle_remote_sessions`` is the boot's job ``remote-reaper`` (``startup_jobs``): it
 closes remote sessions that went idle past the platform timeout or lost
 their satellite, with the same in-flight and pending-work leashes the local
 reaper applies, and walks the chat moves waiting for their target's proof
@@ -40,8 +40,9 @@ def _idle_session_has_pending_work(sid: str, now: float, idle_timeout: float) ->
     # A running background COMMAND completes on the satellite's forwarded
     # stdout, which the satellite forwards as long as the proxy's bound: the
     # session is kept so the next turn's stale drain reads the command's end.
-    from core.session.background_leash import pending_background
-    return pending_background(sid)[0] > 0
+    # A tool's job runs in the session's own program: the session is kept.
+    from core.session.background_leash import holds_session
+    return holds_session(sid)
 
 
 # One at a time each: a sweep, or one machine's reaping, that still runs when
@@ -76,10 +77,12 @@ async def _sweep(what: str, run) -> None:
         logger.exception("%s failed", what)
 
 
-def _verdict(layer, sid: str, info, now: float, idle_timeout: float) -> str:
+def _verdict(layer, sid: str, info, now: float, idle_timeout: float, *,
+             away_within: bool = False) -> str:
     """What the reaper does with one session now, with no await: ``KEEP``,
     ``REAP``, or ``PROBE`` (an in-flight turn gone silent: reaped only when
-    its machine says the process is dead)."""
+    its machine says the process is dead). ``away_within``: the session's
+    machine is away within its day (``away_day``)."""
     import config as app_config
     from core.session import session_state as _state
     idle = now - info.last_activity
@@ -98,12 +101,17 @@ def _verdict(layer, sid: str, info, now: float, idle_timeout: float) -> str:
         # message starts a session either way. A start of the id under way
         # replaces the record itself.
         return REAP
+    if info.turn_active and away_within and not layer._cm.is_connected(info.machine_id):
+        # A held turn waits for its machine up to the machine's day: back
+        # within it, its report takes the turn up. Past it the turn is ended
+        # below, as at the turn ceiling.
+        return KEEP
     if info.turn_active and connected and idle <= app_config.CLAUDE_TIMEOUT:
         # Mid-turn event silence is not idleness: a network stall
         # on the satellite box leaves the CLI alive and working
-        # with zero stream events (Mode D). Give in-flight turns
-        # the CLI turn ceiling, and inside it reap only on a
-        # probe-confirmed dead process.
+        # with zero stream events. Give in-flight turns the CLI turn
+        # ceiling, and inside it reap only on a probe-confirmed dead
+        # process.
         return PROBE if idle > idle_timeout else KEEP
     if idle > idle_timeout or not connected:
         # Between-turns leash, bounded by the CLI turn ceiling so
@@ -118,13 +126,27 @@ def _verdict(layer, sid: str, info, now: float, idle_timeout: float) -> str:
 async def _reap_machine(layer, machine_id: str, sids: list[str], idle_timeout: float) -> None:
     """One machine's sessions, one after another: each judged again right
     before its close (the closes before it may have taken a while), probed
-    when its turn is in flight, then closed."""
+    when its turn is in flight, then closed. A machine that is not connected
+    is asked once whether it is away within its day: a store that cannot
+    be read reaps nothing of the machine at this tick."""
+    within = False
+    if not layer._cm.is_connected(machine_id):
+        from services.remote import away_day
+        from storage.pg import run_db
+        try:
+            gone = await run_db(away_day.away, machine_id)
+        except Exception:
+            logger.exception("Remote session reaper: the day of machine %s could not be read",
+                             machine_id[:8])
+            return
+        within = gone is not None and not gone.past()
     for sid in sids:
         try:
             info = layer._sessions.get(sid)
             if info is None or info.machine_id != machine_id:
                 continue
-            verdict = _verdict(layer, sid, info, time.monotonic(), idle_timeout)
+            verdict = _verdict(layer, sid, info, time.monotonic(), idle_timeout,
+                               away_within=within)
             if verdict == KEEP:
                 continue
             if verdict == PROBE:
@@ -157,7 +179,7 @@ def reap_dead(layer, machine_id: str, sid: str) -> bool:
 
 
 async def reap_once() -> None:
-    """One tick: start the three sweeps and one reaping task per machine that
+    """One tick: start the four sweeps and one reaping task per machine that
     has something to reap. Waits for none of them."""
     from core.session.session_manager import _get_remote_layer
     from services.remote import chat_move, switch_leftovers
@@ -165,9 +187,10 @@ async def reap_once() -> None:
 
     # Fail parked runs whose satellite never reconnected (Mode C deadline).
     _start_once("sweep:recovery", lambda: _sweep("recovery sweep", run_recovery.sweep_expired))
-    # The terminals of a machine away for a day are ended.
-    from core.remote import remote_pty
-    remote_pty.sweep_away()
+    # The terminals of a machine away past its day are ended.
+    from services.remote import machine_sessions
+    _start_once("sweep:away-terminals",
+                lambda: _sweep("away terminals sweep", machine_sessions.sweep_away_terminals))
     # The moves waiting for the target's proof: the source copy goes.
     _start_once("sweep:chat-move", lambda: _sweep("chat move sweep", chat_move.sweep))
     # The session files an engine switch left, once the new engine answered.
@@ -193,13 +216,9 @@ async def reap_once() -> None:
 
 
 async def reap_idle_remote_sessions() -> None:
-    """Background task: reap idle remote sessions periodically."""
-    # A chat move a restart cut short failed, and its staging goes.
-    try:
-        from services.remote import chat_move
-        await asyncio.to_thread(chat_move.settle_at_start)
-    except Exception:
-        logger.exception("chat move settle at start failed")
+    """The boot's job ``remote-reaper``: idle remote sessions reaped
+    periodically. The chat moves a restart cut short are settled by the boot
+    itself, before the first request (``startup._boot_services``)."""
     while True:
         await asyncio.sleep(60)
         await reap_once()

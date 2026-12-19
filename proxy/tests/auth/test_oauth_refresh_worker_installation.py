@@ -66,12 +66,12 @@ class TestInstallationArm:
 
         def remint(path, raw, *, provider_id):
             seen.append((path, provider_id))
-            return {**raw, "access_token": "ghs_new", "expires_at": "2027-01-01T00:00:00Z"}
+            return {**raw, "access_token": "ghs_new", "expires_at": "2099-01-01T00:00:00Z"}
         monkeypatch.setattr(github_apps, "remint_file", remint)
         assert await _tick(app_file) is True
         assert seen == [(app_file, "github")]
         written = json.loads(app_file.read_text())
-        assert written["access_token"] == "ghs_new" and written["expires_at"] == "2027-01-01T00:00:00Z"
+        assert written["access_token"] == "ghs_new" and written["expires_at"] == "2099-01-01T00:00:00Z"
 
     @pytest.mark.asyncio
     async def test_a_fresh_file_is_left_alone(self, app_file, monkeypatch):

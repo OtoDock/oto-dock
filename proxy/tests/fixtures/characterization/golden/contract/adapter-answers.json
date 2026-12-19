@@ -41,6 +41,5 @@
     "system_prompt": "You are X.\n\n\n---\n\n# Unavailable Tools\n\nThe following MCP servers are NOT available in this session:\n\n- **a-mcp**: no credentials\n- **b-mcp**: not installed\n\nDo not attempt to use tools from these servers. If the user asks about them, explain they need to be configured first."
    }
   }
- },
- "uncovered": []
+ }
 }

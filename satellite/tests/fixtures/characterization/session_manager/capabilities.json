@@ -1,0 +1,239 @@
+{
+ "keys": [
+  [
+   "os",
+   "str"
+  ],
+  [
+   "arch",
+   "str"
+  ],
+  [
+   "agents_dir",
+   "str"
+  ],
+  [
+   "otodock_dir",
+   "str"
+  ],
+  [
+   "mcps_dir",
+   "str"
+  ],
+  [
+   "home_dir_unresolved",
+   "str"
+  ],
+  [
+   "otodock_dir_unresolved",
+   "str"
+  ],
+  [
+   "local_tunnel_port",
+   "int"
+  ],
+  [
+   "exit_port",
+   "int"
+  ],
+  [
+   "exit_ok",
+   "bool"
+  ],
+  [
+   "exit_why",
+   "str"
+  ],
+  [
+   "exit_upstream",
+   "bool"
+  ],
+  [
+   "os_user",
+   "str"
+  ],
+  [
+   "home_dir",
+   "str"
+  ],
+  [
+   "user_dirs",
+   {
+    "dict": [
+     [
+      "desktop",
+      "str"
+     ],
+     [
+      "downloads",
+      "str"
+     ],
+     [
+      "documents",
+      "str"
+     ],
+     [
+      "pictures",
+      "str"
+     ],
+     [
+      "music",
+      "str"
+     ],
+     [
+      "videos",
+      "str"
+     ]
+    ]
+   }
+  ],
+  [
+   "display",
+   {
+    "dict": [
+     [
+      "has_display",
+      "bool"
+     ],
+     [
+      "server",
+      "str"
+     ],
+     [
+      "session_active_unlocked",
+      "bool"
+     ]
+    ]
+   }
+  ],
+  [
+   "claude_runtime_root",
+   "str"
+  ],
+  [
+   "installed_clis",
+   {
+    "list": [
+     "str"
+    ]
+   }
+  ],
+  [
+   "engines",
+   {
+    "list": [
+     "str"
+    ]
+   }
+  ],
+  [
+   "installed_mcps",
+   {
+    "list": [
+     "str"
+    ]
+   }
+  ],
+  [
+   "interactive_pty",
+   "bool"
+  ],
+  [
+   "tools_listed",
+   "bool"
+  ],
+  [
+   "start_context_hook",
+   "bool"
+  ],
+  [
+   "between_turns_stream",
+   "bool"
+  ],
+  [
+   "session_homes",
+   "bool"
+  ],
+  [
+   "session_home_dirs",
+   {
+    "list": [
+     "str"
+    ]
+   }
+  ],
+  [
+   "steps",
+   "bool"
+  ],
+  [
+   "mcp_gateway",
+   "bool"
+  ],
+  [
+   "paced_transfers",
+   "bool"
+  ],
+  [
+   "session_move",
+   "bool"
+  ],
+  [
+   "cpu_count",
+   "int"
+  ],
+  [
+   "mem_total_bytes",
+   "int"
+  ],
+  [
+   "recommended_max_sessions",
+   "int"
+  ],
+  [
+   "active_sessions",
+   "int"
+  ]
+ ],
+ "values": {
+  "active_sessions": 0,
+  "agents_dir": "<TMP>/home/.oto-dock/agents",
+  "between_turns_stream": true,
+  "claude_runtime_root": "<TMP>/systmp/claude-<UID>",
+  "cpu_count": 4,
+  "engines": [
+   "claude-code-cli",
+   "codex-cli"
+  ],
+  "exit_ok": true,
+  "exit_port": 47123,
+  "exit_upstream": false,
+  "exit_why": "",
+  "home_dir": "<TMP>/home",
+  "home_dir_unresolved": "<TMP>/home",
+  "installed_clis": [
+   "claude-code"
+  ],
+  "installed_mcps": [
+   "fixture-mcp",
+   "fixture_server"
+  ],
+  "local_tunnel_port": 0,
+  "mcp_gateway": true,
+  "mcps_dir": "<TMP>/home/.oto-dock/mcps",
+  "mem_total_bytes": 8589934592,
+  "otodock_dir": "<TMP>/home/.oto-dock",
+  "otodock_dir_unresolved": "<TMP>/home/.oto-dock",
+  "paced_transfers": true,
+  "recommended_max_sessions": 8,
+  "session_home_dirs": [
+   ".claude",
+   ".codex"
+  ],
+  "session_homes": true,
+  "session_move": true,
+  "start_context_hook": true,
+  "steps": true,
+  "tools_listed": true
+ }
+}

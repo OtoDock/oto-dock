@@ -4,8 +4,8 @@ its stdio tools.
 The session's record names the machine (its tools' callbacks come through its
 link), the direct layer reads its tool machine from that record, and every
 reader of "where a session is" answers for a session whose only presence on
-the machine is its tools: nothing there to wait for or take back. With no
-machine or under ``local``, nothing changes.
+the machine is its tools: nothing there to wait for or take back. A start
+with no compute machine is a caller's error, refused at the exit.
 """
 
 from __future__ import annotations
@@ -62,27 +62,29 @@ async def test_the_layer_reads_its_tool_machine_from_the_sessions_record(monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ctx", [None, _ctx()])
-async def test_on_this_host_there_is_no_machine(monkeypatch, tmp_path, ctx):
+async def test_a_start_with_no_compute_machine_is_a_callers_error(monkeypatch, tmp_path, ctx):
+    """A Direct session's tools run on a compute machine, and its build
+    refuses a session with none first: a start that comes with none is
+    refused at the exit and no session is made."""
+    from core.credentials import credential_exit
+    real_attach = credential_exit.attach_sandbox
     seen, _attached = _start_world(monkeypatch, tmp_path)
-    await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-l", AgentConfig(
-        agent_name="ag", sandbox_host_claude_dir=str(tmp_path), security_context=ctx))
-    assert seen["machine_id"] == ""
+    monkeypatch.setattr(credential_exit, "attach_sandbox", real_attach)
+    with pytest.raises(ValueError, match="no compute machine"):
+        await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-l", AgentConfig(
+            agent_name="ag", sandbox_host_claude_dir=str(tmp_path), security_context=ctx))
+    assert seen == {}
 
 
 @pytest.mark.asyncio
-async def test_the_credential_exit_is_attached_here_and_with_the_compute_machine(monkeypatch, tmp_path):
-    """The exit is attached for a session on this host and for one whose
-    tools run on the compute machine, which is told so: that machine's own
-    exit swaps the placeholders the build minted (the attach decides from
-    the machine what it does)."""
+async def test_the_credential_exit_is_attached_with_the_compute_machine(monkeypatch, tmp_path):
+    """The exit is attached for a session whose tools run on the compute
+    machine, which is told so: that machine's own exit swaps the
+    placeholders the build minted."""
     _seen, attached = _start_world(monkeypatch, tmp_path)
-    layer = direct_layer.DirectLLMExecutionLayer()
-    await layer._start_session_impl("s-local", AgentConfig(
-        agent_name="ag", sandbox_host_claude_dir=str(tmp_path), security_context=_ctx()))
-    assert len(attached) == 1 and attached[0][1]["machine"] is None
-    await layer._start_session_impl("s-compute", AgentConfig(
+    await direct_layer.DirectLLMExecutionLayer()._start_session_impl("s-compute", AgentConfig(
         agent_name="ag", sandbox_host_claude_dir=str(tmp_path), security_context=_ctx(COMPUTE)))
-    assert len(attached) == 2 and attached[1][1]["machine"].machine_id == "compute-1"
+    assert len(attached) == 1 and attached[0][1]["machine"].machine_id == "compute-1"
 
 
 # -- a session whose tools were lost ------------------------------------------
@@ -102,7 +104,6 @@ def _pooled(monkeypatch, *, lost=True, running=False):
     async def close(sid):
         closed.append(sid)
     monkeypatch.setattr(direct_layer, "close_direct_session", close)
-    monkeypatch.setattr(direct_layer, "cleanup_session_permission_state", lambda _sid: None)
     monkeypatch.setattr("services.engines.subscription_pool.release_subscription", lambda _sid: None)
     return layer, closed
 
@@ -142,7 +143,6 @@ async def test_the_reaper_closes_a_session_whose_tools_were_lost_once_no_turn_ho
     import asyncio
     import time
 
-    from core import concurrency
     from core.layers.direct import session as sess
     from core.session import session_state
     reaped: list = []
@@ -162,7 +162,7 @@ async def test_the_reaper_closes_a_session_whose_tools_were_lost_once_no_turn_ho
 
     busy = session_of(True)
     monkeypatch.setattr(sess, "_direct_sessions", {"s-gone": session_of(True), "s-fine": session_of(False), "s-busy": busy})
-    monkeypatch.setattr(concurrency, "reap_session", reap)
+    monkeypatch.setattr(session_state, "reap", reap)
     monkeypatch.setattr(session_state, "cached_idle_timeout", idle)
     monkeypatch.setattr(sess, "has_pending_prompt", lambda _s: False)
     monkeypatch.setattr(sess, "mark_closing", lambda _s: None)
@@ -267,3 +267,82 @@ def test_a_direct_prewarm_is_judged_by_its_tools_machine(monkeypatch):
     assert tail._built_where_it_starts("pw-1", "direct-llm") is True
     monkeypatch.setattr(concurrency_scan, "placed_on_compute", lambda _sid: "")
     assert tail._built_where_it_starts("pw-1", "direct-llm") is False
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_a_wake_into_another_persons_direct_llm_chat_is_built_on_otodocks_place(temp_db, monkeypatch, connected):
+    """A wake into a Direct LLM chat that is not its person's own, on an
+    agent whose place is a connected paired computer: it is built on
+    OtoDock's own place with the compute machine that serves, as the chat's
+    builder places the chat. With none connected the wake is kept for
+    later and nothing is built."""
+    import asyncio
+
+    from core.session import session_manager
+    from services.remote import remote_status
+    from services.scheduler import delivery
+    from storage import database as task_store
+    from storage.agents import agent_store
+    from tests.fixtures.wake_defaults import WAKE
+    agent_store.create_agent("dl-wake", "DL", collaborative=False)
+    task_store.create_chat("dl-chat", "user-manager", "dl-wake", "auto", execution_path="direct-llm")
+    monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **k: ("m-office", None))
+    monkeypatch.setattr(remote_status, "serving_compute_machine", lambda *a, **k: (
+        {"id": "compute-1", "name": "Compute", "pairing_scope": "compute"} if connected else None))
+    asked: list = []
+
+    class _Stop(Exception):
+        pass
+
+    def _layer(agent, **kw):
+        asked.append(kw)
+        raise _Stop
+    monkeypatch.setattr(session_manager, "get_execution_layer", _layer)
+
+    def wake():
+        return asyncio.run(delivery._deliver_via_oneshot(
+            "s-dl-wake", "dl-wake", "a result", user_sub="user-admin", role="manager",
+            chat_id="dl-chat", **WAKE))
+    if not connected:
+        assert wake() is None and asked == []
+        return
+    with pytest.raises(_Stop):
+        wake()
+    assert placement.is_local(asked[0]["execution_target"])
+    assert asked[0]["placement_built"].machine_id == "compute-1"
+
+
+def test_a_wake_into_a_persons_own_direct_llm_chat_placed_on_a_computer_is_built_on_otodocks_place(
+        temp_db, monkeypatch):
+    """A person's own Direct LLM chat whose row names a computer that is
+    offline: the engine's place is asked before the chat's pin, so the wake
+    is built on OtoDock's own place with the compute machine that serves."""
+    import asyncio
+
+    from core.session import session_manager
+    from services.remote import remote_status
+    from services.scheduler import delivery
+    from storage import database as task_store
+    from storage.agents import agent_store
+    from tests.fixtures.wake_defaults import WAKE
+    agent_store.create_agent("dl-own", "DL", collaborative=False)
+    task_store.create_chat("dl-own-chat", "user-admin", "dl-own", "auto", execution_path="direct-llm")
+    task_store.update_chat("dl-own-chat", execution_target="m-office")
+    monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **k: ("m-office", None))
+    monkeypatch.setattr(remote_status, "serving_compute_machine", lambda *a, **k: (
+        {"id": "compute-1", "name": "Compute", "pairing_scope": "compute"}))
+    asked: list = []
+
+    class _Stop(Exception):
+        pass
+
+    def _layer(agent, **kw):
+        asked.append(kw)
+        raise _Stop
+    monkeypatch.setattr(session_manager, "get_execution_layer", _layer)
+    with pytest.raises(_Stop):
+        asyncio.run(delivery._deliver_via_oneshot(
+            "s-dl-own", "dl-own", "a result", user_sub="user-admin", role="manager",
+            chat_id="dl-own-chat", **WAKE))
+    assert placement.is_local(asked[0]["execution_target"])
+    assert asked[0]["placement_built"].machine_id == "compute-1"

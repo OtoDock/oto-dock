@@ -10,9 +10,11 @@ venv — the proxy test venv doesn't carry it, the display-mcp venv does.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import sys
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -273,9 +275,10 @@ async def test_display_ui_htmlless_redisplay_reads_file(monkeypatch, tmp_path):
             return _Resp()
 
     monkeypatch.setattr(d.httpx, "AsyncClient", _Client)
-    out = await d._handle_display_ui({"save_path": "/workspace/games/board.html"})
+    page = str(ws / "games" / "board.html")
+    out = await d._handle_display_ui({"save_path": page})
     assert posted["payload"]["html"] == "<b>edited</b>"
-    assert posted["payload"]["save_path"] == "/workspace/games/board.html"
+    assert posted["payload"]["save_path"] == page
     assert "Displayed UI artifact" in out[0].text
 
     # Missing file → guidance, no POST.
@@ -283,3 +286,40 @@ async def test_display_ui_htmlless_redisplay_reads_file(monkeypatch, tmp_path):
     out = await d._handle_display_ui({"save_path": "games/missing.html"})
     assert "no artifact file found" in out[0].text
     assert not posted
+
+
+# ───────────────────────────── a web address opens no file ──────────────────
+
+
+@pytest.mark.parametrize("source", ["http://host/a.png", "https://host/a.png?x=1", "https://host"])
+def test_a_web_address_opens_no_file(monkeypatch, source):
+    """display-mcp declares that three of its arguments also take a web
+    address, which the platform then forwards as it is."""
+    posted = []
+
+    class Client:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json, headers):
+            posted.append(json)
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    def no_file(*a, **k):
+        raise AssertionError("a web address was opened as a file")
+
+    monkeypatch.setattr(d.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(d, "open", no_file, raising=False)
+    monkeypatch.setattr(d, "_read_local_image", no_file)
+    shown = [asyncio.run(d._handle_display_images({"images": [{"source": source}]})),
+             asyncio.run(d._handle_display_media({"source": source}, "video")),
+             asyncio.run(d._handle_display_media({"source": source}, "audio"))]
+    assert [answer[0].text.startswith("Displayed") for answer in shown] == [True] * 3
+    assert posted[0]["images"][0]["url"] == source and posted[0]["images"][0]["image_data"] == ""
+    assert [p["source"] for p in posted[1:]] == [source, source]

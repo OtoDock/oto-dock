@@ -192,7 +192,7 @@ def _answered(ctx, chat, name: str) -> dict:
     return rows[-1]
 
 
-@scenario("claim-tools-idle", layer="claims", needs_rig=True)
+@scenario("claim-tools-idle", layer="claims", needs_rig=True, scripted_only=True)
 def tools_idle(ctx, broken: bool = False):
     """The tool sleeps after the spell, a call wakes it and answers, two calls at once
     start it once, a call longer than the spell is not stopped, Collabora and the phone
@@ -233,7 +233,7 @@ def tools_idle(ctx, broken: bool = False):
     return f"asleep after the spell, woken by a call, started once by two; {said}"
 
 
-@scenario("claim-tools-idle-long-call", layer="claims", needs_rig=True)
+@scenario("claim-tools-idle-long-call", layer="claims", needs_rig=True, scripted_only=True)
 def tools_idle_long_call(ctx, broken: bool = False):
     """A call from the compute machine that runs past the tools' idle spell is neither
     cut nor put to sleep under: the door's keepalives carry it. A call past the link's

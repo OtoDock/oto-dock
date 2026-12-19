@@ -3,7 +3,7 @@
   "server_name": "local",
   "label": "Local Browser",
   "description": "Drive a real, logged-in Chrome/Edge/Brave on this machine (Playwright). The agent navigates, reads the page's accessibility tree, clicks, types, and fills forms on sites you're signed into. By default it works in a DEDICATED browser profile you log into once. A machine can opt into \"Use my own browser\" instead. There the agent works in a tab group inside the browser you are signed into (Playwright Extension).",
-  "version": "0.0.82",
+  "version": "0.0.85",
   "category": "custom",
   "server": {
     "runtime": "node",
@@ -24,7 +24,6 @@
       "label": "Browser channel",
       "input_type": "text",
       "default": "auto",
-      "user_overridable": true,
       "help": "auto (default) = the wrapper detects an installed browser on EACH machine and uses it. That is Google Chrome or Microsoft Edge via their system channel, or a Chromium-family browser (Brave, Vivaldi, Opera, Chromium) via its executable. With no Chromium browser but a system Firefox, it falls back to Playwright's own Firefox build. That build is downloaded once, on the first browser call. Set an explicit value to force one: chrome, msedge, chromium, firefox, or webkit. Note: firefox/webkit use Playwright's OWN downloaded builds (a one-time ~80MB install on that machine), not your system Firefox. The dedicated per-agent profile lives under ~/.oto-dock/browser-profiles/<agent>/. A machine's \"Use my own browser\" opt-in (Chrome/Edge/Brave only) attaches to the signed-in browser instead."
     }
   ],

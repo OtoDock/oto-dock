@@ -1,0 +1,36 @@
+[
+ {
+  "sent": [],
+  "status": "rejected",
+  "step": "calendar rejected"
+ },
+ {
+  "sent": [
+   {
+    "body": "Your community agent Char Agent is ready.\n1 of 3 tools was approved.\n\nRejected: calendar\n- calendar: Not on this desk.\n\nCancelled: mail",
+    "scope": "user",
+    "severity": "warning",
+    "source": "mcp",
+    "source_id": "batch:11111111-2222-3333-4444-555555555555",
+    "target": "user-manager",
+    "title": "Community agent Char Agent: setup complete"
+   }
+  ],
+  "status": "cancelled",
+  "step": "mail cancelled"
+ },
+ {
+  "sent": [
+   {
+    "body": "Your community agent The Other Desk is ready.\n1 of 1 tool was approved.",
+    "scope": "user",
+    "severity": "info",
+    "source": "mcp",
+    "source_id": "batch:66666666-7777-8888-9999-000000000000",
+    "target": "user-named",
+    "title": "Community agent The Other Desk: setup complete"
+   }
+  ],
+  "step": "a batch of one installed"
+ }
+]

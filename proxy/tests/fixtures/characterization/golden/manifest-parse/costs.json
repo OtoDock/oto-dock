@@ -5,14 +5,26 @@
  "amount bool": {
   "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be a number, got bool"
  },
+ "amount endless": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be a finite number, got inf"
+ },
  "amount negative": {
   "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be >= 0, got -1.0"
+ },
+ "amount no number": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be a finite number, got nan"
+ },
+ "amount of 400 digits": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be a finite number, got inf"
  },
  "amount text": {
   "refused": "char-mcp: invalid costs block — costs.rules[0].amount must be a number, got str"
  },
  "bad currency": {
   "refused": "char-mcp: invalid costs block — costs.currency must be \"USD\" (v1 only), got 'EUR'"
+ },
+ "duplicate present": {
+  "refused": "char-mcp: invalid costs block — costs.rules[1] duplicates an earlier rule for tool='fetch' match={'k': {'present': True}}"
  },
  "duplicate rule": {
   "refused": "char-mcp: invalid costs block — costs.rules[1] duplicates an earlier rule for tool='fetch' match={}"
@@ -22,6 +34,30 @@
  },
  "empty tool": {
   "refused": "char-mcp: invalid costs block — costs.rules[0].tool must be a non-empty string"
+ },
+ "extra blank name": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra bool": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra empty": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra endless": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra negative": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra no number": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra not an object": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
+ },
+ "extra of 400 digits": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].extra must name arguments, each with a price of 0 or more"
  },
  "good": {
   "parsed": {
@@ -49,6 +85,20 @@
      },
      "multiply_by": "n",
      "tool": "fetch"
+    },
+    {
+     "amount": 1.0,
+     "extra": {
+      "clip_n": 0.5,
+      "pics": 2.0
+     },
+     "match": {
+      "clips": {
+       "present": true
+      }
+     },
+     "multiply_by": "n",
+     "tool": "fetch"
     }
    ]
   }
@@ -63,7 +113,13 @@
   "refused": "char-mcp: invalid costs block — costs.rules[0].match must be an object, got list"
  },
  "match object": {
-  "refused": "char-mcp: invalid costs block — costs.rules[0].match['k'] must be a scalar or a list of scalars"
+  "refused": "char-mcp: invalid costs block — costs.rules[0].match['k'] must be a scalar, a list of scalars or {\"present\": true}"
+ },
+ "match present and more": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].match['k'] must be a scalar, a list of scalars or {\"present\": true}"
+ },
+ "match present false": {
+  "refused": "char-mcp: invalid costs block — costs.rules[0].match['k'] must be a scalar, a list of scalars or {\"present\": true}"
  },
  "multiply_by number": {
   "refused": "char-mcp: invalid costs block — costs.rules[0].multiply_by must be a string (arg name), got int"
@@ -73,6 +129,32 @@
  },
  "not an object": {
   "refused": "char-mcp: invalid costs block — costs must be an object, got list"
+ },
+ "present beside a list of the word": {
+  "parsed": {
+   "currency": "USD",
+   "provider": "v",
+   "rules": [
+    {
+     "amount": 1.0,
+     "match": {
+      "k": [
+       "present"
+      ]
+     },
+     "tool": "fetch"
+    },
+    {
+     "amount": 1.0,
+     "match": {
+      "k": {
+       "present": true
+      }
+     },
+     "tool": "fetch"
+    }
+   ]
+  }
  },
  "rule not an object": {
   "refused": "char-mcp: invalid costs block — costs.rules[0] must be an object, got int"

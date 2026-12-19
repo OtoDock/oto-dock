@@ -13,14 +13,15 @@ import pytest
 import pytest_asyncio
 
 import config  # (also ensures conftest path/env setup ran)
-from core import concurrency
+from core import concurrency, placement
 from core.session import (
     interactive_input,
     interactive_output,
     interactive_session as isess,
 )
 from core.session.session_state import get_permission_queue
-from tests._terminal import register
+from tests._session_state import set_state
+from tests._terminal import close_all, register
 
 
 def _ensure_concurrency():
@@ -49,14 +50,14 @@ async def _clean_registry():
     concurrency._sessions.clear()
     concurrency._session_added_at.clear()
     # Pin the live-RAM veto: it reads the HOST's real free memory, so on a
-    # loaded dev box it denies the slot and every register() here fails.
+    # loaded machine it denies the slot and every register() here fails.
     # The reservation-budget gate stays real — only Gate 2 is made
     # deterministic.
     real_live = concurrency._live_available_mb
     concurrency._live_available_mb = lambda: 32768
     yield
     concurrency._live_available_mb = real_live
-    await isess.close_all(reason="test-teardown")
+    await close_all(reason="test-teardown")
     isess._sessions.clear()
     concurrency._sessions.clear()
     concurrency._session_added_at.clear()
@@ -64,8 +65,29 @@ async def _clean_registry():
 
 @pytest.mark.asyncio
 class TestInteractiveSession:
-    async def test_register_tracks_and_acquires_slot(self):
-        s = await _register("sid-track")
+    @pytest.mark.parametrize("target", [placement.LOCAL, "", placement.NO_COMPUTE,
+                                        placement.offline_sentinel("m-gone")],
+                             ids=("the-platforms-place", "empty", "no-compute", "an-away-machine"))
+    async def test_a_terminal_registers_only_on_a_machine(self, target):
+        """Every terminal is a machine's: a registration that names none, or
+        a machine's offline sentinel, is a caller's error, raised before the
+        terminal it would replace is closed, before the slot and the PTY."""
+        existing = await _register("sid-guard")
+        made, slots = [], dict(concurrency._sessions)
+        bad = isess.InteractiveSession(session_id="sid-guard", chat_id="chat-1", agent_name="agent",
+                                       target=target)
+        try:
+            with pytest.raises(ValueError, match="a terminal runs on a machine"):
+                await isess._register_session(bad, pty_factory=made.append)
+            assert made == [] and concurrency._sessions == slots
+            assert isess.get("sid-guard") is existing and existing.alive
+        finally:
+            await existing.close()
+
+    async def test_register_tracks_and_acquires_slot(self, monkeypatch):
+        """A terminal on the compute machine holds its slot there while it lives."""
+        from tests import _compute
+        s = await _register("sid-track", target=_compute.connect(monkeypatch))
         try:
             assert isess.get("sid-track") is s
             assert s.alive
@@ -196,8 +218,8 @@ class TestInteractiveSession:
         # Second confirmation source: a hook of this session fired after the
         # cold Enter (PreToolUse for the turn's first tool) — the turn runs
         # even though no transcript line arrived (late forward, or a CLI that
-        # journals nothing). No re-emit, no breadcrumb (T1 2026-09-10: the
-        # replay landed in the open AskUserQuestion dialog).
+        # journals nothing). No re-emit, no breadcrumb (a replay would land
+        # in an open AskUserQuestion dialog).
         monkeypatch.setattr(interactive_input, "_SUBMIT_SETTLE_S", 0.1)
         monkeypatch.setattr(interactive_output, "_SUBMIT_SETTLE_S", 0.1)
         monkeypatch.setattr(interactive_input, "_COLD_RETRY_S", 0.5)
@@ -260,7 +282,7 @@ class TestInteractiveSession:
             tte, "persist_event",
             lambda store, chat_id, block: captured.append((chat_id, block)),
         )
-        prompt = b"please redeploy the internal install and verify the card\r"
+        prompt = b"please redeploy the reporting script and verify the card\r"
         s = await _register("sid-breadcrumb")
         try:
             s.write_input(prompt)
@@ -270,7 +292,7 @@ class TestInteractiveSession:
             chat_id, block = captured[0]
             assert chat_id == "chat-1"
             assert block["subtype"] == "undelivered_input"
-            assert "redeploy the internal install" in block["message"]
+            assert "redeploy the reporting script" in block["message"]
         finally:
             await s.close()
 
@@ -769,22 +791,6 @@ class TestInteractiveSession:
         finally:
             await s.close()
 
-    async def test_reapers_see_through_closed_turn_output(self):
-        # A new chat on the agent rewrites the scope's hook files and the idle
-        # TUI redraws between turns: both readers of the age still see it
-        # idle.
-        s = await _register("sid-reap-noise")
-        try:
-            s.last_activity = time.monotonic() - 1000
-            s._fanout_output(b"redraw")
-            scan = await concurrency._oldest_evictable_local(300)
-            assert scan.victim == ("sid-reap-noise", "interactive", False)
-            assert await isess.reap_idle(timeout_s=100) == 1
-            assert isess.get("sid-reap-noise") is None
-        finally:
-            if isess.get("sid-reap-noise") is not None:
-                await s.close()
-
     async def test_close_is_idempotent(self):
         s = await _register("sid-idem")
         await s.close()
@@ -814,7 +820,7 @@ class TestInteractiveSession:
     # empty. Built directly (no PTY needed — the method touches neither).
 
     async def test_turn_complete_fires_once_when_bg_empty(self):
-        s = isess.InteractiveSession(session_id="tc-1", chat_id="c", agent_name="agent")
+        s = isess.InteractiveSession(target="m-stand-in", session_id="tc-1", chat_id="c", agent_name="agent")
         fired = []
         s.on_turn_complete = fired.append
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)  # past min-time
@@ -825,7 +831,7 @@ class TestInteractiveSession:
         assert fired == ["final answer"]
 
     async def test_turn_complete_holds_within_min_time(self):
-        s = isess.InteractiveSession(session_id="tc-2", chat_id="c", agent_name="agent")
+        s = isess.InteractiveSession(target="m-stand-in", session_id="tc-2", chat_id="c", agent_name="agent")
         fired = []
         s.on_turn_complete = fired.append
         # Freshly created → within MIN_TURN_S → no false-trigger on warm quiet.
@@ -834,7 +840,7 @@ class TestInteractiveSession:
 
     async def test_turn_complete_holds_while_bg_subagent_pending(self):
         from core.session.session_state import get_subagent_registry
-        s = isess.InteractiveSession(session_id="tc-3", chat_id="c", agent_name="agent")
+        s = isess.InteractiveSession(target="m-stand-in", session_id="tc-3", chat_id="c", agent_name="agent")
         fired = []
         s.on_turn_complete = fired.append
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
@@ -848,7 +854,7 @@ class TestInteractiveSession:
 
     async def test_turn_complete_no_callback_is_noop(self):
         # A chat never sets on_turn_complete → the whole path is a harmless no-op.
-        s = isess.InteractiveSession(session_id="tc-4", chat_id="c", agent_name="agent")
+        s = isess.InteractiveSession(target="m-stand-in", session_id="tc-4", chat_id="c", agent_name="agent")
         s.created_at = time.monotonic() - 100
         s._maybe_fire_turn_complete("whatever")  # must not raise
 
@@ -863,7 +869,7 @@ class TestInteractiveSession:
         async def _ping(user_sub, **kw):
             pings.append(kw.get("title", ""))
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
-        s = isess.InteractiveSession(session_id="woken-1", chat_id="c", agent_name="agent", user_sub="u1")
+        s = isess.InteractiveSession(target="m-stand-in", session_id="woken-1", chat_id="c", agent_name="agent", user_sub="u1")
         s.on_turn_complete = lambda message: None
         s._fire_turn_notification()
         await asyncio.sleep(0.05)
@@ -890,7 +896,7 @@ class TestInteractiveSession:
         async def _ping(user_sub, **kw):
             pings.append(kw.get("title", ""))
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
-        s = isess.InteractiveSession(session_id="park-1", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-1", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
         s._title_armed = False
@@ -930,7 +936,7 @@ class TestInteractiveSession:
         async def _ping(user_sub, **kw):
             return None
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
-        s = isess.InteractiveSession(session_id="park-stale", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-stale", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
         s._title_armed = False
@@ -968,7 +974,7 @@ class TestInteractiveSession:
         assert got == [("AskUserQuestion", 77.0), ("ExitPlanMode", None)]
 
     async def test_every_fold_site_passes_the_signal_time(self, monkeypatch):
-        s = isess.InteractiveSession(session_id="park-sites", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-sites", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         seen = []
         monkeypatch.setattr(s, "_apply_turn_signal",
@@ -993,7 +999,7 @@ class TestInteractiveSession:
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
         monkeypatch.setattr(tte, "persist_event",
                             lambda store, chat_id, block: rows.append(block))
-        s = isess.InteractiveSession(session_id="park-3", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-3", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
         s._title_armed = False
@@ -1016,7 +1022,7 @@ class TestInteractiveSession:
         async def _ping(user_sub, **kw):
             pings.append(kw.get("title", ""))
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
-        s = isess.InteractiveSession(session_id="park-3", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-3", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
         s._title_armed = False
@@ -1043,7 +1049,7 @@ class TestInteractiveSession:
         async def _ping(user_sub, **kw):
             return None
         monkeypatch.setattr(nm, "fire_ephemeral", _ping)
-        s = isess.InteractiveSession(session_id="park-2", chat_id="c", agent_name="agent",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="park-2", chat_id="c", agent_name="agent",
                                      user_sub="u1")
         s.created_at = time.monotonic() - (isess.MIN_TURN_S + 1)
         s._title_armed = False
@@ -1081,113 +1087,7 @@ class TestInteractiveSession:
     # (promptless self-resume / in-TUI question answer); an open turn or a
     # remote target never arms it.
 
-    async def test_resume_tail_arms_only_while_turn_closed(self):
-        s = await _register("sid-resume")
-        try:
-            s._mark_ready()
-            assert not s._turn_open
-            s._fanout_output(b"\x1b[2K spinner")
-            assert s._resume_tail_handle is not None
-            armed = s._resume_tail_handle
-            # Further output while one is pending must not re-arm (single fuse).
-            s._fanout_output(b"more output")
-            assert s._resume_tail_handle is armed
-            armed.cancel()
-            s._resume_tail_handle = None
-            # Open turn → the normal debounce owns freshness, no resume probe.
-            s._set_turn_open(True)
-            s._fanout_output(b"streaming output")
-            assert s._resume_tail_handle is None
-        finally:
-            await s.close()
-
-    async def test_resume_tail_never_arms_for_remote(self):
-        s = await _register("sid-resume-remote")
-        try:
-            s._mark_ready()
-            s.target = "machine-1"  # remote: forwarded lines carry turn state
-            assert not s._turn_open
-            s._fanout_output(b"remote output")
-            assert s._resume_tail_handle is None
-        finally:
-            await s.close()
-
-    async def test_resume_tail_runner_skips_open_turn(self):
-        s = await _register("sid-resume-run")
-        try:
-            s._mark_ready()
-            tailed = []
-            s._tail_and_maybe_complete = lambda: tailed.append(1) or _noop()
-            s._turn_open = True
-            s._run_resume_tail()
-            assert tailed == []
-            s._turn_open = False
-            s._run_resume_tail()
-            await asyncio.sleep(0)
-            assert tailed == [1]
-        finally:
-            await s.close()
-
     # -- mid-turn periodic tail (local incremental persistence) ---------------
-
-    async def test_midturn_tail_arms_on_open_and_cancels_on_close(self):
-        s = await _register("sid-midturn")
-        try:
-            assert s._midturn_tail_handle is None
-            s._set_turn_open(True)
-            assert s._midturn_tail_handle is not None
-            s._set_turn_open(False)
-            assert s._midturn_tail_handle is None
-        finally:
-            await s.close()
-
-    async def test_midturn_tail_never_arms_for_remote(self):
-        s = await _register("sid-midturn-remote")
-        try:
-            s.target = "machine-1"  # remote: satellite polling already persists mid-turn
-            s._set_turn_open(True)
-            assert s._midturn_tail_handle is None
-        finally:
-            await s.close()
-
-    async def test_midturn_tail_runner_tails_and_rearms_while_open(self):
-        s = await _register("sid-midturn-run")
-        try:
-            tailed = []
-            s._tail_and_maybe_complete = lambda: tailed.append(1) or _noop()
-            s._turn_open = True
-            s._run_midturn_tail()
-            await asyncio.sleep(0)
-            assert tailed == [1]
-            assert s._midturn_tail_handle is not None  # cycle re-armed
-            s._midturn_tail_handle.cancel()
-            s._midturn_tail_handle = None
-            # Turn closed → the runner stands down without tailing or re-arming.
-            s._turn_open = False
-            s._run_midturn_tail()
-            await asyncio.sleep(0)
-            assert tailed == [1]
-            assert s._midturn_tail_handle is None
-        finally:
-            await s.close()
-
-    async def test_midturn_tail_skips_beat_while_previous_inflight(self):
-        s = await _register("sid-midturn-busy")
-        try:
-            tailed = []
-            s._tail_and_maybe_complete = lambda: tailed.append(1) or _noop()
-            s._turn_open = True
-            s._midturn_tail_task = asyncio.get_running_loop().create_task(
-                asyncio.sleep(30))  # previous tail still off-thread
-            s._run_midturn_tail()
-            await asyncio.sleep(0)
-            assert tailed == []                        # beat skipped
-            assert s._midturn_tail_handle is not None  # but the cycle continues
-            s._midturn_tail_handle.cancel()
-            s._midturn_tail_handle = None
-            s._midturn_tail_task.cancel()
-        finally:
-            await s.close()
 
     # -- question-parked injection gate ---------------------------------------
 
@@ -1236,18 +1136,154 @@ class TestInteractiveSession:
         finally:
             await s.close()
 
+    # -- composer hold while the terminal asks about a call ---------------------
+
+    async def test_a_message_waits_while_the_terminal_asks_about_a_call(self):
+        """The hook handed a call to the terminal's own question: a message
+        from the chat's box waits in the queue, its Enter never answering
+        the question; the queue's drain holds it too."""
+        from core.session.session_state import end_terminal_ask, note_terminal_ask
+        s = await _register("sid-ask")
+        try:
+            s._mark_ready()
+            s.created_at = time.monotonic() - 60
+            s._apply_turn_signal("start")
+            note_terminal_ask("sid-ask", "toolu-ask")
+            s.deliver_dashboard_input(b"\x1b[200~go on\x1b[201~\r", composer=True)
+            assert [i["text"] for i in s._prompt_queue] == ["go on"]
+            assert s._prompt_gates_blocked(steering=True) == "terminal_asks"
+            end_terminal_ask("sid-ask", "toolu-ask")
+            assert s._prompt_gates_blocked(steering=True) != "terminal_asks"
+        finally:
+            end_terminal_ask("sid-ask")
+            await s.close()
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["answered yes", "answered no"])
+    async def test_the_waiting_message_goes_in_once_the_call_is_answered(self, failed):
+        """The call's result, a refused one too, ends the question."""
+        from core.session import session_events
+        from core.session.session_state import end_terminal_ask, note_terminal_ask
+        s = await _register("sid-ans")
+        try:
+            note_terminal_ask("sid-ans", "toolu-ans")
+            assert s.dialog_gate() == "terminal_asks"
+            session_events.post_tool("sid-ans", "Bash", tool_use_id="toolu-ans", is_error=failed)
+            assert s.dialog_gate() is None
+        finally:
+            end_terminal_ask("sid-ans")
+            await s.close()
+
+    async def test_a_codex_terminal_holds_a_message_while_it_asks(self):
+        from core.session.session_state import end_terminal_ask, note_terminal_ask
+        s = await _register("sid-codex-ask", execution_path="codex-cli")
+        try:
+            s._mark_ready()
+            note_terminal_ask("sid-codex-ask", "call-1")
+            s.deliver_dashboard_input(b"\x1b[200~go on\x1b[201~\r", composer=True)
+            assert [i["text"] for i in s._prompt_queue] == ["go on"]
+        finally:
+            end_terminal_ask("sid-codex-ask")
+            await s.close()
+
+    async def test_a_message_with_no_question_on_screen_goes_in_at_once(self):
+        s = await _register("sid-noask")
+        try:
+            s._mark_ready()
+            s.deliver_dashboard_input(b"\x1b[200~go on\x1b[201~\r", composer=True)
+            assert not s._prompt_queue and s.dialog_gate() is None
+        finally:
+            await s.close()
+
+    # -- an Enter typed after its text, while the terminal asks -----------------
+    # Every line OtoDock types goes in as its text, then its Enter apart: the
+    # Enter of a steer, a wake, a result or a voice line waits for the echo to
+    # settle, a warm one a short gap. A question the hook hands the terminal in
+    # between holds that Enter, which would choose the question's highlighted
+    # option.
+
+    @staticmethod
+    def _writes(s) -> list[bytes]:
+        writes: list[bytes] = []
+        orig = s.pty.write
+        s.pty.write = lambda b: (writes.append(bytes(b)), orig(b))[1]
+        return writes
+
+    async def _asking(self, sid: str, *, warm: bool):
+        """A session in a turn whose line went in, its Enter not yet, then
+        the terminal asks about a call."""
+        from core.session.session_state import note_terminal_ask
+        s = await _register(sid)
+        s._mark_ready()
+        s.created_at = time.monotonic() - 60
+        s._apply_turn_signal("start")
+        await asyncio.sleep(0.05)
+        writes = self._writes(s)
+        if warm:
+            s._submitted_once = True
+            assert s.write_input(b"go on\r")
+        else:
+            assert s.submit_prompt("go on", settle=True)
+        await asyncio.sleep(0.02)
+        assert any(b"go on" in w for w in writes) and b"\r" not in writes
+        note_terminal_ask(sid, "toolu-x")
+        await asyncio.sleep(1.5)
+        assert b"\r" not in writes, "the Enter went in while the terminal asks"
+        return s, writes
+
+    @pytest.mark.parametrize("warm", [False, True], ids=["settled", "warm"])
+    async def test_an_enter_waits_while_the_terminal_asks_and_goes_in_after(self, warm):
+        from core.session import session_events
+        from core.session.session_state import end_terminal_ask
+        s, writes = await self._asking(f"sid-held-{int(warm)}", warm=warm)
+        try:
+            session_events.post_tool(s.session_id, "Bash", tool_use_id="toolu-x")
+            await asyncio.sleep(1.0)
+            assert writes.count(b"\r") == 1
+        finally:
+            end_terminal_ask(s.session_id)
+            await s.close()
+
+    async def test_the_held_enter_goes_in_after_the_persons_answer(self):
+        """The person answers the question in the terminal (No here): those
+        keys go to the question, and the held Enter goes in after the call."""
+        from core.session import session_events
+        from core.session.session_state import end_terminal_ask
+        s, writes = await self._asking("sid-held-no", warm=False)
+        try:
+            s.write_input(b"2")
+            s.write_input(b"\r")
+            session_events.post_tool(s.session_id, "Bash", tool_use_id="toolu-x", is_error=True)
+            await asyncio.sleep(1.0)
+            assert writes[-3:] == [b"2", b"\r", b"\r"]
+        finally:
+            end_terminal_ask(s.session_id)
+            await s.close()
+
+    async def test_a_held_enter_is_dropped_when_the_person_typed_since(self):
+        from core.session import session_events
+        from core.session.session_state import end_terminal_ask
+        s, writes = await self._asking("sid-held-typed", warm=False)
+        try:
+            s.write_input(b"x")
+            session_events.post_tool(s.session_id, "Bash", tool_use_id="toolu-x")
+            await asyncio.sleep(1.0)
+            assert b"\r" not in writes
+        finally:
+            end_terminal_ask(s.session_id)
+            await s.close()
+
     # -- baked TUI theme -----------------------------------------------------
     # Viewers render their xterm with the session's seeded theme (a dark-seeded
     # TUI in a light xterm paints white-on-white); the field normalizes to the
     # two values Claude's seed accepts and defaults dark.
 
     async def test_tui_theme_normalizes(self):
-        s = isess.InteractiveSession(session_id="th-1", chat_id="c", agent_name="a",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="th-1", chat_id="c", agent_name="a",
                                      tui_theme="Light-daltonized")
         assert s.tui_theme == "light"
-        s2 = isess.InteractiveSession(session_id="th-2", chat_id="c", agent_name="a")
+        s2 = isess.InteractiveSession(target="m-stand-in", session_id="th-2", chat_id="c", agent_name="a")
         assert s2.tui_theme == "dark"
-        s3 = isess.InteractiveSession(session_id="th-3", chat_id="c", agent_name="a",
+        s3 = isess.InteractiveSession(target="m-stand-in", session_id="th-3", chat_id="c", agent_name="a",
                                       tui_theme="")
         assert s3.tui_theme == "dark"
 
@@ -1262,7 +1298,7 @@ class TestPostBatchEffects:
         calls = []
         monkeypatch.setattr(nm, "broadcast_chat_rows",
                             lambda sub, cid, agent="": calls.append((sub, cid, agent)))
-        s = isess.InteractiveSession(session_id="pb-1", chat_id="c-pb",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-1", chat_id="c-pb",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"  # skip the DB lookup
         s._post_batch_effects({"persisted": 3})
@@ -1274,13 +1310,12 @@ class TestPostBatchEffects:
     async def test_every_chat_id_shape_nudges(self, monkeypatch):
         """The rows nudge keys on the chat id being set, never on its shape —
         an interactive session's chat is always a real chat (a meeting spawns
-        headless participants; core-seams phase 4 dropped the dead ``meeting-``
-        guard)."""
+        headless participants, so no ``meeting-`` guard exists)."""
         from services.notifications import notification_manager as nm
         calls = []
         monkeypatch.setattr(nm, "broadcast_chat_rows",
                             lambda *a, **k: calls.append(a))
-        s = isess.InteractiveSession(session_id="pb-2", chat_id="meeting-x",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-2", chat_id="meeting-x",
                                      agent_name="agent", user_sub="u1")
         s._post_batch_effects({"persisted": 2})
         assert len(calls) == 1
@@ -1296,14 +1331,14 @@ class TestPostBatchEffects:
         monkeypatch.setattr(nm, "broadcast_chat_rows", lambda *a, **k: None)
         monkeypatch.setattr(duplex_attach, "on_interactive_batch",
                             lambda chat_id, **kw: fed.append((chat_id, kw)))
-        s = isess.InteractiveSession(session_id="pb-feed", chat_id="c-feed",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-feed", chat_id="c-feed",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._post_batch_effects({"persisted": 2})
         assert fed == [("c-feed", {"persisted": 2, "turn_open": s._turn_open})]
 
     async def test_compaction_while_idle_runs_turn_end(self, monkeypatch):
-        s = isess.InteractiveSession(session_id="pb-3", chat_id="c-pb3",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-3", chat_id="c-pb3",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         ends, pings = [], []
@@ -1325,7 +1360,7 @@ class TestPostBatchEffects:
         monkeypatch.setattr(isess.InteractiveSession, "_turn_end_effects", lambda self: None)
         monkeypatch.setattr(isess.InteractiveSession, "_fire_turn_notification",
                             lambda self, question=False, compacted=False: None)
-        s = isess.InteractiveSession(session_id="pb-sc", chat_id="c-pbsc",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-sc", chat_id="c-pbsc",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._post_batch_effects({"persisted": 0})
@@ -1335,7 +1370,7 @@ class TestPostBatchEffects:
     async def test_compaction_mid_turn_is_silent(self, monkeypatch):
         # Auto-compact inside an open turn: the turn continues — no close,
         # no ping (the real end_turn fires the normal completion later).
-        s = isess.InteractiveSession(session_id="pb-4", chat_id="c-pb4",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-4", chat_id="c-pb4",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._turn_open = True
@@ -1353,7 +1388,7 @@ class TestPostBatchEffects:
         # open turn when the manual boundary lands is stale state (nothing
         # else ever closes it: the command record + reseed are all
         # signal-filtered). The boundary closes it + fires the compacted ping.
-        s = isess.InteractiveSession(session_id="pb-5", chat_id="c-pb5",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-5", chat_id="c-pb5",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._turn_open = True
@@ -1371,7 +1406,7 @@ class TestPostBatchEffects:
     async def test_manual_compaction_yields_to_newer_prompt(self, monkeypatch):
         # A prompt landing right after the boundary in the SAME batch wins:
         # the batch's open signal means a real turn is running — never close.
-        s = isess.InteractiveSession(session_id="pb-6", chat_id="c-pb6",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-6", chat_id="c-pb6",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._turn_open = True
@@ -1390,7 +1425,7 @@ class TestPostBatchEffects:
     async def test_triggerless_boundary_never_closes_open_turn(self, monkeypatch):
         # Old-CLI boundaries without compactMetadata (no trigger) stay
         # conservative: an open turn is left alone (only "manual" closes).
-        s = isess.InteractiveSession(session_id="pb-7", chat_id="c-pb7",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-7", chat_id="c-pb7",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s._turn_open = True
@@ -1412,7 +1447,7 @@ class TestPostBatchEffects:
         # ping fires ONCE with compacted wording (was: "compacted" AND
         # "finished", a double ping).
         import time as _time
-        s = isess.InteractiveSession(session_id="pb-8", chat_id="c-pb8",
+        s = isess.InteractiveSession(target="m-stand-in", session_id="pb-8", chat_id="c-pb8",
                                      agent_name="agent", user_sub="u1")
         s._chat_owner_sub = "u1"
         s.created_at = _time.monotonic() - 9999  # clear the min-turn gate
@@ -1530,7 +1565,8 @@ class TestDelegateWakeReplayOnRegister:
             typed = []
             sess = SimpleNamespace(session_id=sid, chat_id="chat-lane", alive=True, target="m-1", user_sub=person,
                                    agent_name="is-shared", execution_path="claude-code-cli", payer=None,
-                                   queue_prompt=lambda text, source, _typed=typed, **_k: _typed.append("W"))
+                                   queue_prompt=lambda text, source, _typed=typed, **_k: (
+                                       _typed.append("W") or {"text": text, "source": source}))
             await isess._finish_adoption(sess)
             assert typed == taken
         assert task_store.claim_pending_delegate_wake("chat-lane") == []
@@ -1548,13 +1584,13 @@ class TestDelegateWakeReplayOnRegister:
 
 @pytest.mark.asyncio
 class TestSpawnCollisionGuard:
-    """5a spawn-collision guards (incident 2026-08-06): the warmup spawn
-    funnel must never start a second runtime for a session id a LIVE
-    interactive session already owns (the headless pump twin), and a composer
-    `chat` frame landing while the layer's liveness check says dead must be
-    delivered to the live PTY instead of re-warming. Exercised by direct
-    method calls on stub connections — the full `chat`-frame WS flow is
-    pinned by tests/session/test_ws_dashboard_*."""
+    """Spawn-collision guards: the warmup spawn funnel must never start a
+    second runtime for a session id a LIVE interactive session already owns
+    (the headless pump twin), and a composer `chat` frame landing while the
+    layer's liveness check says dead must be delivered to the live PTY
+    instead of re-warming. Exercised by direct method calls on stub
+    connections — the full `chat`-frame WS flow is pinned by
+    tests/session/test_ws_dashboard_*."""
 
     async def test_warmup_funnel_refuses_spawn_over_live_interactive(
             self, temp_db, caplog):
@@ -1617,6 +1653,7 @@ class TestSpawnCollisionGuard:
                 sent.append(frame)
 
             conn._send = _send
+            conn._target_mismatch_fields = lambda cid: {}
             handled = await conn._deliver_chat_to_live_interactive(
                 {"text": "hello twin"})
             assert handled == "typed"
@@ -1936,10 +1973,9 @@ class TestDroppedTurn:
         import json
 
         from core.events import chat_writer
-        from core.session import session_state
         rows, frames = [], []
         monkeypatch.setattr(chat_writer, "submit", lambda cid, job, **k: rows.append((cid, job)))
-        monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda cid, f: frames.append((cid, f)))
+        set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: frames.append((cid, f)))
         s, closed = await self._open("sid-card")
         try:
             s.write_input(b"\x1b")
@@ -2044,14 +2080,13 @@ async def test_a_terminal_the_memory_guard_ended_tells_its_chat(monkeypatch):
     import json
 
     from core.events import turn_ending
-    from core.session import session_state
     from storage import database as task_store
     from ws import wire_events as wire
 
     order: list = []
     monkeypatch.setattr(task_store, "add_chat_message",
                         lambda chat_id, role, text, **kw: order.append(("row", chat_id, json.loads(kw["event_data"]))))
-    monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda chat_id, frame: order.append(("frame", chat_id)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda chat_id, frame: order.append(("frame", chat_id)))
     s = await _register("sid-memory", chat_id="chat-memory")
     s.on_close = lambda sess, reason: order.append(("close", reason))
     s.pty.exit_reason = "memory"
@@ -2153,6 +2188,31 @@ def test_a_close_removes_a_home_whose_agents_folder_is_behind_a_link(tmp_path, m
         pool_bindings._session_scope_keys.pop(sid, None)
 
 
+def test_a_start_that_begins_after_the_closes_first_ask_keeps_the_home(tmp_path, monkeypatch):
+    """The home's removal asks again right before it removes: a start of the
+    id that went on beside the close in between owns the home."""
+    import contextlib
+
+    from core.sandbox import session_home
+    from core.sandbox.session_config_dir import close_session_home
+    from core.session import session_closing
+    from services.engines import pool_bindings, token_fanout
+    sid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1"
+    store = tmp_path / "agents" / "pa" / "workspace" / ".claude"
+    store.mkdir(parents=True)
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path / "agents")
+    home = session_home.prepare(store, sid, ())
+    pool_bindings._session_scope_keys[sid] = pool_bindings.scope_key_for("c-1", str(store), str(home))
+    with contextlib.ExitStack() as stack:
+        monkeypatch.setattr(token_fanout, "unregister_session_target",
+                            lambda _sid: stack.enter_context(session_closing.starting(sid)))
+        try:
+            assert close_session_home(sid) is False and home.is_dir()
+        finally:
+            pool_bindings._session_scope_keys.pop(sid, None)
+    assert not session_closing.any_start(sid)
+
+
 def test_a_start_that_failed_drops_the_home_it_made(tmp_path, monkeypatch):
     """A start on the platform makes the session's home and writes its
     sign-in before the machine answers. One that fails there is bound to
@@ -2206,3 +2266,114 @@ def test_a_close_while_a_start_of_its_id_runs_leaves_the_home(tmp_path, monkeypa
     finally:
         session_state.clear_starting(sid)
         pool_bindings._session_scope_keys.pop(sid, None)
+
+
+def test_a_terminal_taken_back_keeps_its_background_report(monkeypatch):
+    """A terminal whose last Stop listed background work keeps that report
+    across a restart: the session index holds it with its time, and the
+    terminal taken back is spared as before, its ceiling counted from that
+    Stop, not from the take-back. A report past its ceiling is not restored."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from core.session import background_leash, interactive_registry, session_state
+    sid = "s-taken-back"
+    monkeypatch.setitem(interactive_registry._sessions, sid, SimpleNamespace(_background_reported=False))
+    try:
+        interactive_registry.note_background_report(sid, ["shell"])
+        del interactive_registry._sessions[sid]            # the restart: the object is gone
+        back = SimpleNamespace(session_id=sid, _background_reported=False, question_parked=False,
+                               turn_open=False, idle_seconds=99999.0, token_expires_at=_time.time() + 9999)
+        # Its Stop came ten minutes before the take-back.
+        session_state._sessions[sid]["terminal_background_at"] = _time.time() - 600
+        interactive_registry.restore_background_report(back)
+        assert back._background_reported
+        assert 590 <= _time.monotonic() - session_state.get_hook_activity(sid) <= 610
+        assert interactive_registry.reap_spare_reason(back, timeout_s=60) == "background-pending"
+        # A report older than the ceiling holds nothing.
+        later = SimpleNamespace(session_id=sid, _background_reported=False)
+        session_state._sessions[sid]["terminal_background_at"] = (
+            _time.time() - background_leash.background_work_ceiling() - 60)
+        interactive_registry.restore_background_report(later)
+        assert not later._background_reported
+    finally:
+        session_state._sessions.pop(sid, None)
+        session_state._session_hook_activity.pop(sid, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, work, lines", [
+    ("idle", True, 1), ("evicted_for_capacity", True, 1), ("moved", True, 1), ("every_role_off", True, 1),
+    ("closed", True, 0), ("idle", False, 0),
+], ids=["its idle ceiling", "room for another", "a move over work past its ceiling",
+        "its computer no longer runs the agent for its person's role", "its person's close", "no work reported"])
+async def test_a_terminal_closed_over_its_work_leaves_one_line(temp_db, reason, work, lines):
+    """A terminal the platform closes at its idle ceiling, to make room or to
+    move the chat while the agent's background work was reported there (a
+    move goes on only once the platform no longer counts it), leaves one line
+    in its chat, as its other endings do: that work may have ended with it. A
+    person's own close leaves none, and so does a terminal with no work."""
+    import json
+
+    from core.events import chat_writer
+    from ws import wire_events as wire
+    temp_db.create_chat("chat-bgc", "user-admin", "agent")
+    s = await _register("sid-bgc", chat_id="chat-bgc")
+    if work:
+        isess.note_background_report("sid-bgc", ["shell"])
+    await s.close(reason=reason)
+    await s.close(reason=reason)
+    await chat_writer.drain("chat-bgc", timeout=5)
+    rows = [json.loads(r["event_data"] or "{}") for r in temp_db.get_chat_messages("chat-bgc")
+            if r.get("event_type") == wire.SYSTEM]
+    assert [r for r in rows if r.get("subtype") == wire.SUBTYPE_TERMINAL_CLOSED_OVER_WORK] == (
+        [{"type": wire.SYSTEM, "subtype": wire.SUBTYPE_TERMINAL_CLOSED_OVER_WORK}] * lines)
+
+
+class TestSettleSubmit:
+    class _FakePty:
+        closed = False
+
+        def __init__(self):
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+
+    @pytest.mark.asyncio
+    async def test_settle_arms_deferred_enter(self):
+        from core.session import interactive_session as isess_mod
+        s = isess_mod.InteractiveSession(
+            target="m-stand-in",
+            session_id="st-1", chat_id="c", agent_name="agent")
+        s.pty = self._FakePty()
+        s._ready = True
+        s._submitted_once = True  # warm session — the bug's precondition
+
+        s.submit_prompt("line one\nline two", settle=True)
+
+        joined = b"".join(s.pty.writes)
+        assert b"line one\nline two" in joined
+        # The body went out WITHOUT an immediate trailing Enter …
+        assert not joined.endswith(b"\r")
+        # … because the Enter is armed on the settle machinery instead.
+        assert s._submit_settle_handle is not None
+        assert s._submit_max_handle is not None
+        s._cancel_deferred_submit()
+
+    @pytest.mark.asyncio
+    async def test_plain_submit_unchanged_for_user_path(self):
+        from core.session import interactive_session as isess_mod
+        s = isess_mod.InteractiveSession(
+            target="m-stand-in",
+            session_id="st-2", chat_id="c", agent_name="agent")
+        s.pty = self._FakePty()
+        s._ready = True
+        s._submitted_once = True
+
+        s.submit_prompt("hello", settle=False)
+
+        # Body written; the fixed-gap Enter is scheduled (not the settle arm).
+        assert any(b"hello" in w for w in s.pty.writes)
+        assert s._submit_settle_handle is None
+        s._cancel_deferred_submit()

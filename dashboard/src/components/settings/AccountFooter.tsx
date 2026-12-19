@@ -1,8 +1,8 @@
 import { useAuth } from '../../contexts/AuthContext'
-import { roleBadge, roleLabel } from '../../lib/permissions'
+import { roleLabel } from '../../lib/permissions'
 import Button from '../ui/Button'
-import { BADGE_BASE } from '../ui/classes'
 import { IconArrowLeft } from '../icons/nav'
+import { RoleChip } from '../ui/SettingsControls'
 
 /** The signed-in person and their role, with Logout, at the foot of a
  *  settings area's sidebar and of its phone list. */
@@ -13,9 +13,7 @@ export function AccountFooter() {
     <div className="p-3 border-t border-subtle">
       <p className="text-xs text-secondary truncate">{user.name}</p>
       <div className="flex items-center gap-2 mt-1">
-        <span className={`${BADGE_BASE} ${roleBadge(user.role)}`}>
-          {roleLabel(user.role)}
-        </span>
+        <RoleChip>{roleLabel(user.role)}</RoleChip>
         <button
           type="button"
           onClick={logout}

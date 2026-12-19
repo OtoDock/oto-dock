@@ -1,7 +1,7 @@
-"""core/session/session_events — what lane 3 added for the checks: the
-headless forwarder's paths (the ``_paths`` key), the shell command on the
-record, the result text a proxy-driven loop hands turn_end, the person's
-message flag, and the hook interval (HOOKS.md)."""
+"""core/session/session_events — what the checks read: the headless
+forwarder's paths (the ``_paths`` key), the shell command on the record,
+the result text a proxy-driven loop hands turn_end, the person's message
+flag, and the hook interval."""
 
 import pytest
 

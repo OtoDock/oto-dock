@@ -7,6 +7,7 @@ import {
   type RestoreResult,
 } from '../../api/agents'
 import Button from '../ui/Button'
+import InfoTip from '../ui/InfoTip'
 import { DIALOG_PANEL } from '../ui/classes'
 import { toastError } from '../../lib/http/apiJson'
 
@@ -18,7 +19,7 @@ interface Props {
 
 const REASON_LABEL: Record<RecoverBinEntry['reason'], string> = {
   deleted: 'Deleted',
-  conflict: 'Replaced by a newer version',
+  conflict: 'A different version',
 }
 
 function parentFolder(relPath: string): string {
@@ -32,7 +33,8 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-/** Recover files that were removed or replaced. Entries are grouped by their
+/** Recover the copies kept when a file was deleted, or when two versions of it
+ * differed. Entries are grouped by their
  * parent folder; every one starts selected and can be deselected. Restoring
  * returns each file to its original path — if something already occupies that
  * path the recovered copy is saved alongside as "name (recovered).ext" so
@@ -121,12 +123,17 @@ export default function RecoverBinModal({ agent, entries, onClose }: Props) {
     >
         {/* Header */}
         <div className="p-4 border-b border-subtle">
-          <h3 id="recover-bin-title" className="text-sm font-semibold text-primary">Recover files</h3>
-          <p className="text-xs text-secondary mt-1">
-            {result
-              ? 'All done.'
-              : "These files were removed or replaced by a newer version. Choose which to restore. Each goes back to where it was. If a file is already there, the recovered copy is saved next to it. Nothing is overwritten."}
-          </p>
+          <div>
+            <h3 id="recover-bin-title" className="inline text-sm font-semibold text-primary">Recover files</h3>
+            {!result && (
+              <InfoTip label="Recover files">
+                These copies were kept when a file was deleted, or when two versions of it differed. Choose which to
+                restore. Each goes back to where it was. If a file is already there, the recovered copy is saved next
+                to it. Nothing is overwritten.
+              </InfoTip>
+            )}
+          </div>
+          {result && <p className="text-xs text-secondary mt-1">All done.</p>}
         </div>
 
         {/* Body */}

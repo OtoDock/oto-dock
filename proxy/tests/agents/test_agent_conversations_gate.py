@@ -173,10 +173,10 @@ def _session(sub, agent, *, ext=""):
 def test_one_rule_for_every_principal_kind(temp_db):
     """``may_open_chat`` behind ``can_access_chat`` for each kind of
     principal (ONE-DOOR #13): a no-user session opens its own agent's pool
-    and agent-scope runs and never another agent's (audit B1); a person's
-    session on its own agent with no row opens the pool's human chats as a
-    viewer; an outside session opens none; a viewer never an agent-scope
-    run; a user-scope run only its creator."""
+    and agent-scope runs and never another agent's; a person's session on
+    its own agent with no row opens the pool's human chats as a viewer; an
+    outside session opens none; a viewer never an agent-scope run; a
+    user-scope run only its creator."""
     import uuid
 
     from storage import database as task_store

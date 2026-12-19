@@ -1,0 +1,58 @@
+{
+ "admin-machine-for-a-manager": {
+  "detail": "rack-1 is not a machine this work can run on. The choices are: OtoDock platform, manager-laptop, or default.",
+  "status": 400
+ },
+ "admin-machine-for-an-admin-agent-scope": {
+  "status": "ok",
+  "value": "m-rack"
+ },
+ "default-empty": {
+  "status": "ok",
+  "value": ""
+ },
+ "default-omitted": {
+  "status": "ok",
+  "value": ""
+ },
+ "default-word": {
+  "status": "ok",
+  "value": ""
+ },
+ "local": {
+  "status": "ok",
+  "value": "local"
+ },
+ "no-person-master-key": {
+  "detail": "Only a person can pick a machine for this work. Leave machine out and it runs on the agent's default.",
+  "status": 400
+ },
+ "no-person-session": {
+  "detail": "Only a person can pick a machine for this work. Leave machine out and it runs on the agent's default.",
+  "status": 400
+ },
+ "no-person-session-default": {
+  "status": "ok",
+  "value": ""
+ },
+ "personal-by-id": {
+  "status": "ok",
+  "value": "m-mgr"
+ },
+ "personal-by-name": {
+  "status": "ok",
+  "value": "m-mgr"
+ },
+ "personal-of-someone-else": {
+  "detail": "editor-laptop is not a machine this work can run on. The choices are: OtoDock platform, manager-laptop, or default.",
+  "status": 400
+ },
+ "personal-on-agent-scope": {
+  "detail": "manager-laptop is not a machine this work can run on. The choices are: OtoDock platform, or default.",
+  "status": 400
+ },
+ "unknown-name": {
+  "detail": "no-such-machine is not a machine this work can run on. The choices are: OtoDock platform, manager-laptop, or default.",
+  "status": 400
+ }
+}

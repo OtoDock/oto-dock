@@ -5,24 +5,33 @@ import { useQueryClient } from '@tanstack/react-query'
 import { onFileUpdate } from '../../lib/fileUpdates'
 import { onAppDeployed, onAppPush, onAppState, onCatalog, subscribeCatalog, unsubscribeCatalog } from '../../lib/appLive'
 import { appMounted, appUnmounted } from '../../lib/focus'
-import { emitIframeSwipe } from '../../lib/iframeGestures'
+import { emitIframeSwipe } from '../../lib/ui/iframeGestures'
 import { sendPaced } from '../../lib/sendPaced'
 import { hasStrictUserActivation, hasUserActivation, openExternalUrl, validateBridgedUrl } from '../../lib/openExternal'
 import { buildOpenTarget, SETTINGS_KINDS } from '../../lib/openTarget'
 import { callPlatformMethod, fetchCatalogFeed, fireAppActions, mintViewerToken, useAppState, warmApp, type AppActionCall, type AppActionResult, type AppPromptAction, type AppState, type PinnedApp } from '../../api/apps'
-import { MEDIA_STAYS, carriesMediaSecret, fileCanWrite, rememberMediaSecrets } from '../../lib/appMedia'
+import { MEDIA_STAYS, carriesMediaSecret, fileCanWrite, rememberMediaSecrets } from '../../lib/media/appMedia'
+import { mediaDownloadAddress } from '../../lib/media/mediaDownload'
+import { clickDownload } from '../../lib/http/download'
 import { useAuth } from '../../contexts/AuthContext'
 import FilePreviewBody from '../workspace/FilePreviewBody'
+import SharePopover from '../sharing/SharePopover'
 import { meetsFloor } from '../../lib/permissions'
 import { appKind } from '../../lib/kinds/app'
 import { useActiveChats } from '../../hooks/useActiveChats'
+import { PLATFORM_UPDATING, REASON_UPDATING } from '../../api/wireEvents'
 import { onIdle as speechIdle } from '../../audio/speechActivity'
 import { APP_SERVER_STATE, FRAME_STATE, type AppServerState, type FrameState } from '../../lib/status/appServer'
 import { claimKey, heldClaim, holdClaim } from './appFrameClaims'
+import { useAppDictation } from './useAppDictation'
 import { holdBack } from '../../lib/ui/backLayer'
 import { useTheme } from '../../contexts/useTheme'
 import { isRecord } from '../../lib/json/guards'
 import Button from '../ui/Button'
+import { useDialogs } from '../ui/dialogs'
+import { MEDIA_OWN_ROAD, MEDIA_PUT_METHODS, askCopy, removeCopy, type MediaAnswer } from './appMediaAsk'
+import { KEYS_SET_BY_MANAGER, canSetSecrets } from './appRow'
+import { ackSentence } from '../../lib/appRefusals'
 import { CARD, POPOVER } from '../ui/classes'
 
 /**
@@ -61,7 +70,19 @@ import { CARD, POPOVER } from '../ui/classes'
  * Media links (`files.media`): the host remembers the secret of every link
  * it handed this frame and passes on no page text that carries one — an
  * address to open, a button's arguments, a platform call's. A link is an
- * address that needs no sign-in, so it stays in the app (lib/appMedia).
+ * address that needs no sign-in, so it stays in the app (lib/media/appMedia).
+ *
+ * The app's own media (`media.put`, `media.remove`): the page asks the host
+ * (`media_share`, `media_remove`), behind what `open_target` takes; the host
+ * asks the person in the platform's own dialog (appMediaAsk). The road of
+ * platform calls refuses both names.
+ *
+ * A link's address (`share_link`): the page asks for a link behind what
+ * `open_target` takes; the host opens the platform's own Share dialog on its
+ * Link tab, which says the app will get the address, and the first link made
+ * there goes to the page that asked, once, by one function
+ * (`handLinkToApp`), while that frame shows the same app and has not loaded
+ * again. Nothing else of this host posts a link's address to a frame.
  */
 
 interface Props {
@@ -83,7 +104,7 @@ interface Props {
   /** Folder apps: show the working copy the agent is editing (the owner or
       an editor, after a preview_app) instead of the live release. */
   preview?: boolean
-  /** The platform's own render (APPS.md "Deploy pipeline"): the copy to
+  /** The platform's own render: the copy to
       load, by its tree hash; no keep-warm, no dashboard socket. */
   renderSha?: string
 }
@@ -185,8 +206,8 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   // no-store; re-setting src re-runs the app's scripts on fresh HTML).
   const [nonce, setNonce] = useState(0)
   // A folder app's document is addressed by its release's tree hash, so
-  // its relative assets resolve under the hashed prefix (APPS.md "Client
-  // files"); a single file keeps the cookie-authed html route. A render
+  // its relative assets resolve under the hashed prefix;
+  // a single file keeps the cookie-authed html route. A render
   // names the copy it judges by its own hash.
   const folder = appKind(app).servesTree
   const showPreview = folder && preview && !!app.preview_sha && !renderSha
@@ -205,6 +226,12 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   const expectedLoadsRef = useRef(0)
   const [navigatedAway, setNavigatedAway] = useState(false)
   const navigatedAwayRef = useRef(false)
+  // False once the frame is gone: a copy it started asks no more.
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   useEffect(() => { expectedLoadsRef.current = 1 }, [src])
   // The viewer token a folder app's page sends with its own API calls: the
   // reloads a deploy or an approval causes each say `ready` again and reuse
@@ -219,12 +246,27 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   const onSendPromptRef = useRef(onSendPrompt)
   const navigateRef = useRef(navigate)
   const readOnlyRef = useRef(readOnly)
-  // The platform's own rendered check (APPS.md "The rendered check"): a
+  // The platform's own rendered check: a
   // synthetic viewer that must never press a real button.
   const renderRef = useRef(!!renderSha)
+  const dialogs = useDialogs()
+  // One of the host's media questions at a time.
+  const mediaAskRef = useRef(false)
+  // The page that asked for a link, as the host knew it at the ask: its
+  // window, the app, the load it was on. Cleared by the hand-over or a close.
+  const shareAskRef = useRef<{ win: Window; callId: string; appId: string; load: number } | null>(null)
+  const loadsRef = useRef(0)
+  const [sharingAsk, setSharingAsk] = useState(false)
   const appRef = useRef(app)
   const agentRef = useRef(agent)
+  // Dictation into the app's fields: a signed-in person's own host alone.
+  const dictation = useAppDictation({
+    iframeRef, loadsRef, appId: app.id, title: app.title || app.slug, sub: user?.sub ?? '',
+    allowed: !!user?.sub && user.auth_provider !== 'render' && !readOnly && !renderSha && !preview,
+  })
+  const dictationRef = useRef(dictation)
   useLayoutEffect(() => {
+    dictationRef.current = dictation
     showPreviewRef.current = showPreview
     onSendPromptRef.current = onSendPrompt
     navigateRef.current = navigate
@@ -246,13 +288,13 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   // useCollaboraLiveReload: agent_slug + rel_path). Feed subscriptions die
   // with the outgoing document HERE, at reload initiation — NOT in onLoad:
   // the page subscribes while parsing, BEFORE the load event, so an onLoad
-  // clear wipes a fresh subscription and every later push is skipped
-  // (found live on T1 — the initial snapshot arrived, updates never did).
-  // Agents write app files exactly at turn end, and a reload is a full
-  // iframe document parse on the main thread — defer past live TTS
-  // (speechIdle runs synchronously when nothing is speaking). The clear +
-  // nonce bump stay ONE unit inside the deferred callback (see above —
-  // splitting them strands the live document unsubscribed).
+  // clear wipes a fresh subscription and every later push is skipped: the
+  // initial snapshot arrives, updates never do. Agents write app files
+  // exactly at turn end, and a reload is a full iframe document parse on
+  // the main thread — defer past live TTS (speechIdle runs synchronously
+  // when nothing is speaking). The clear + nonce bump stay ONE unit inside
+  // the deferred callback (see above — splitting them strands the live
+  // document unsubscribed).
   const reloadAtRef = useRef(0)
   const requestReload = useCallback(() => {
     const now = Date.now()
@@ -270,7 +312,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   // A deploy (a pin or a rollback) names the manifest it ships with: the
   // row is refetched first, and the frame reloads once the row in hand
   // carries that signature, so a newly declared feed is never refused by
-  // a stale manifest (APPS.md "Releases and rollback").
+  // a stale manifest.
   const pendingSigRef = useRef<string | null>(null)
   useEffect(() => onAppDeployed((f) => {
     if (f.app_id !== app.id) return
@@ -356,7 +398,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
     }
     return { error: 'unknown feed' }
   }, [])
-  // Platform-answered feeds (APPS.md "Platform catalog"): the snapshot
+  // Platform-answered feeds: the snapshot
   // comes over REST as the viewer, deltas as `catalog` frames with a
   // per-feed sequence; a gap, or a reopened socket, re-requests the snapshot.
   const catalogRowsRef = useRef<Map<string, Record<string, unknown>[]>>(new Map())
@@ -452,13 +494,13 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
   const batchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastBatchAtRef = useRef(0)
 
-  // ── Live apps (APPS.md "Live apps") ──────────────────────────────
+  // ── Live apps ──────────────────────────────
   // Focus: a mounted frame is what the viewer sees; a read-only view is not.
   useEffect(() => {
     if (readOnly) return
-    appMounted({ id: app.id, title: app.title || app.slug, slug: app.slug }, app.pin_scope === 'chat')
+    appMounted({ id: app.id, title: app.title || app.slug, slug: app.slug, agent: app.agent }, app.pin_scope === 'chat')
     return () => appUnmounted(app.id)
-  }, [app.id, app.title, app.slug, app.pin_scope, readOnly])
+  }, [app.id, app.title, app.slug, app.agent, app.pin_scope, readOnly])
   // The state document: fetched once, kept current by app_state frames (the
   // higher rev always wins), posted to the page on load and on change. The
   // page reads it through the otodock:state event, never a host request.
@@ -484,7 +526,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
     if (win) postTo(win, { type: 'push', payload: f.payload, ts: f.ts })
   }), [app.id])
 
-  // The viewer token (APPS.md "Viewer identity"): minted for the person at
+  // The viewer token: minted for the person at
   // the keyboard when a folder app's page says `ready`, posted into the
   // frame, re-minted before it expires. A read-only host and a file app
   // never mint one; the page keeps waiting and its API calls never leave.
@@ -605,10 +647,13 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
       if (navigatedAwayRef.current) return
       if (d.type === 'ready') {
         // The runtime is installed: a folder app's page gets its viewer
-        // token now (a file app has no API to call).
+        // token now (a file app has no API to call), and dictation where
+        // this host offers it.
         postViewerToken(win)
+        dictationRef.current.offer(win)
         return
       }
+      if (dictationRef.current.handle(win, d)) return
       if (d.type === 'viewer_token_expired') {
         postViewerToken(win, true)
         return
@@ -636,7 +681,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
         return
       }
       if (d.type === 'session_set' || d.type === 'session_clear') {
-        // Accounts kept by the host are a link's (APPS.md "External links");
+        // Accounts kept by the host are a link's;
         // an internal viewer has an identity in the claim already.
         return postTo(win, { type: 'app_session', token: null, status: 'unavailable' })
       }
@@ -660,7 +705,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
         // actions_approved-gated; an actionless app approves vacuously and
         // the first-use origin chip below is its consent). Validation +
         // activation + burst mirror UiArtifact. A host the manifest
-        // declares under external.links (APPS.md "External links") was
+        // declares under external.links was
         // approved on the card, so it opens without the chip.
         const callId = typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : undefined
         if (!appRef.current.actions_approved) {
@@ -715,8 +760,77 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
         setOpenPrompt({ kind: 'settings', label: route.label })
         return
       }
-      const ack = (status: string, reason?: string, callId?: string) =>
-        postTo(win, { type: 'action_ack', status, ...(reason ? { reason } : {}), ...(callId ? { call_id: callId } : {}) })
+      if (d.type === 'share_link') {
+        const callId = typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : ''
+        const refuse = (reason: string) => postTo(win, { type: 'share_link_result', call_id: callId, ok: false, reason })
+        if (readOnlyRef.current || renderRef.current) return refuse('not available in this view')
+        if (!appRef.current.actions_approved) return refuse('actions not approved')
+        if (!hasStrictUserActivation()) return refuse('no user gesture')
+        if (!burstAllows()) return refuse('rate limited')
+        if (shareAskRef.current) return refuse('a question is already open')
+        shareAskRef.current = { win, callId, appId: appRef.current.id, load: loadsRef.current }
+        setSharingAsk(true)
+        return
+      }
+      if (d.type === 'media_download') {
+        // A document of the app's own media, saved by the host from a
+        // person's click: the frame cannot save a file itself.
+        const callId = typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : ''
+        const reply = (r: MediaAnswer) => postTo(win, {
+          type: 'media_result', call_id: callId, ok: !!r.ok,
+          ...(r.ok ? { result: r.result } : { reason: r.reason || 'unavailable' }),
+        })
+        if (readOnlyRef.current || renderRef.current) return reply({ ok: false, reason: 'not available in this view' })
+        if (!appRef.current.actions_approved) return reply({ ok: false, reason: 'actions not approved' })
+        if (!hasStrictUserActivation()) return reply({ ok: false, reason: 'no user gesture' })
+        const address = mediaDownloadAddress(d.url, { kind: 'app', origin: window.location.origin, appId: appRef.current.id },
+          mediaSecretsRef.current)
+        if (!address) return reply({ ok: false, reason: 'not a document of this app' })
+        if (!burstAllows()) return reply({ ok: false, reason: 'rate limited' })
+        clickDownload(address, '')
+        return reply({ ok: true, result: { saved: true } })
+      }
+      if (d.type === 'media_share' || d.type === 'media_remove') {
+        const callId = typeof d.call_id === 'string' ? d.call_id.slice(0, 64) : ''
+        const method = d.type === 'media_share' ? 'media.put' : 'media.remove'
+        const current = appRef.current
+        const reply = (r: MediaAnswer) => postTo(win, {
+          type: 'media_result', call_id: callId, ok: !!r.ok,
+          ...(r.ok ? { result: r.result } : { reason: r.reason || 'unavailable' }),
+        })
+        const declared = current.actions.find((a) => a.type === 'platform' && a.method === method)
+        if (readOnlyRef.current || renderRef.current) return reply({ ok: false, reason: 'not available in this view' })
+        if (!declared) return reply({ ok: false, reason: 'not declared by this app' })
+        if (!current.actions_approved) return reply({ ok: false, reason: 'actions not approved' })
+        if (!meetsFloor(declared, current.viewer_role)) return reply({ ok: false, reason: `needs the ${declared.min_role} role` })
+        if (!hasStrictUserActivation()) return reply({ ok: false, reason: 'no user gesture' })
+        if (!burstAllows()) return reply({ ok: false, reason: 'rate limited' })
+        if (method === 'media.remove') {
+          // A removal of the app's own copy asks nothing and opens no question.
+          void removeCopy(current.id, d.name).then(
+            (r) => { if (!navigatedAwayRef.current) reply(r) },
+            () => { if (!navigatedAwayRef.current) reply({ ok: false, reason: 'network error' }) },
+          )
+          return
+        }
+        if (mediaAskRef.current) return reply({ ok: false, reason: 'a question is already open' })
+        mediaAskRef.current = true
+        const title = current.title || current.slug
+        // The guard holds the question alone: a copy that runs for a minute
+        // lets a removal or another copy follow.
+        const release = () => { mediaAskRef.current = false }
+        const asked = askCopy(current.id, title, d.path, dialogs, {
+          asked: release, alive: () => mountedRef.current && !navigatedAwayRef.current,
+        })
+        void asked.then(
+          (r) => { if (!navigatedAwayRef.current) reply(r) },
+          () => { if (!navigatedAwayRef.current) reply({ ok: false, reason: 'network error' }) },
+        )
+        return
+      }
+      const ack = (status: string, reason?: string, callId?: string) => postTo(win, {
+        type: 'action_ack', status, ...(reason ? { reason } : {}), ...ackSentence(status, reason), ...(callId ? { call_id: callId } : {}),
+      })
       if (d.type === 'action') {
         // Free-form otodock.send has no chat binding in app context.
         return ack('unavailable', 'apps use declared actions')
@@ -765,6 +879,8 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
             type: 'platform_result', call_id: callId, ok,
             ...(ok ? { result } : { reason, ...(retryAfterMs ? { retry_after_ms: retryAfterMs } : {}) }),
           })
+        // A copy into the app and its removal ask the person first.
+        if (MEDIA_PUT_METHODS.has(method)) return reply(false, undefined, MEDIA_OWN_ROAD[method])
         const declared = current.actions.find((a) => a.type === 'platform' && a.method === method)
         if (!declared) return reply(false, undefined, 'not declared by this app')
         if (!current.actions_approved) return reply(false, undefined, 'actions not approved')
@@ -808,8 +924,8 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
         // mcp_tool pages await `otodock:action-result` to re-enable controls
         // and clear spinners — EVERY accepted-or-refused invocation must end
         // in exactly one terminal result (rate-denials and network failures
-        // included; a swallowed refusal is a forever-spinner, found live on
-        // the trusted VM after fast button bursts).
+        // included; a swallowed refusal is a forever-spinner after a fast
+        // burst of clicks).
         const postResult = (ok: boolean, result: string) => {
           if (action.type !== 'mcp_tool') return
           postTo(win, { type: 'action_result', id: action.id, ok, result, ...(callId ? { call_id: callId } : {}) })
@@ -841,10 +957,11 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
           if (now - lastSendAtRef.current < 1000) { ack('denied', 'rate limited', callId); continue }
           const send = onSendPromptRef.current
           if (!send) { ack('unavailable', 'not available in this view', callId); continue }
-          // A button that starts a new chat moves the person and costs a
-          // turn in a chat of its own: it takes what a move takes, a real
-          // click and the burst window (the server counts the presses too).
-          if (action.new_chat) {
+          // A button that starts a new chat, or goes to its item's chat,
+          // moves the person and costs a turn in another chat: it takes what
+          // a move takes, a real click and the burst window (the server
+          // counts the presses too).
+          if (action.new_chat || action.chat_of) {
             if (!hasStrictUserActivation()) { ack('denied', 'no user gesture', callId); continue }
             if (!burstAllows()) { ack('denied', 'rate limited', callId); continue }
           }
@@ -852,7 +969,9 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
           void send(current, {
             id: action.id, label: action.label, prompt: action.prompt || '',
             ...(action.new_chat ? { new_chat: true } : {}),
-          }, raw.args).then((r) => ack(r.status, r.reason, callId))
+            ...(action.chat_of ? { chat_of: action.chat_of } : {}),
+          // A click refused while the platform updates reads its one sentence.
+          }, raw.args).then((r) => ack(r.status, r.reason === REASON_UPDATING ? PLATFORM_UPDATING : r.reason, callId))
           continue
         }
         // mcp_tool / fire_task: rate per ACTION+ARGS so a data panel fires
@@ -886,12 +1005,13 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
           enqueue({ call, done: (r) => done((answer = r)) })
         })
         void sendPaced(send, (r) => Number(r.retry_after_ms) || 0).then((r) => {
-          postTo(win, { type: 'action_ack', status: r.status, call_id: call.call_id, ...(r.reason ? { reason: r.reason } : {}) })
+          postTo(win, { type: 'action_ack', status: r.status, call_id: call.call_id, ...(r.reason ? { reason: r.reason } : {}), ...ackSentence(r.status, r.reason) })
           if (isTool) {
             postTo(win, {
               type: 'action_result', id: action.id, call_id: call.call_id,
               ok: r.status === 'done' || r.status === 'sent',
               result: r.result ?? r.reason ?? r.status,
+              ...(r.structured ? { structured: r.structured } : {}),
             })
           }
         })
@@ -899,9 +1019,25 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [deliverOpenTarget, enqueue, feedRows, loadCatalogFeed, postFeed, postViewerToken])
+  }, [deliverOpenTarget, dialogs, enqueue, feedRows, loadCatalogFeed, postFeed, postViewerToken])
 
   // Live theme switch → child (payload carries only the theme string).
+  // The one place this host posts a link's address into a frame: only to the
+  // page that asked, while it shows the same app and has not loaded again.
+  const handLinkToApp = useCallback((url: string) => {
+    const ask = shareAskRef.current
+    shareAskRef.current = null
+    if (!ask || navigatedAwayRef.current || ask.win !== iframeRef.current?.contentWindow) return
+    if (ask.appId !== appRef.current.id || ask.load !== loadsRef.current) return
+    postTo(ask.win, { type: 'share_link_result', call_id: ask.callId, ok: true, url })
+  }, [])
+  const closeShareAsk = useCallback(() => {
+    const ask = shareAskRef.current
+    shareAskRef.current = null
+    setSharingAsk(false)
+    if (ask) postTo(ask.win, { type: 'share_link_result', call_id: ask.callId, ok: false, reason: 'cancelled' })
+  }, [])
+
   const themeRef = useRef(resolvedTheme)
   useLayoutEffect(() => { themeRef.current = resolvedTheme })
   useEffect(() => {
@@ -947,7 +1083,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
           : serverStatus.state === APP_SERVER_STATE.UNAPPROVED
             ? <><span className="font-medium text-primary">{title}</span> is waiting for approval.</>
             : serverStatus.state === APP_SERVER_STATE.SECRETS
-              ? <><span className="font-medium text-primary">{title}</span> is waiting for a secret to be set{app.can_manage ? '. Open Settings in the menu.' : '.'}</>
+              ? <><span className="font-medium text-primary">{title}</span> is waiting for a secret to be set{canSetSecrets(app) ? '. Open Settings in the menu.' : app.scope === 'shared' ? `. ${KEYS_SET_BY_MANAGER}` : '.'}</>
             : serverStatus.state === APP_SERVER_STATE.QUOTA_FULL
               ? <><span className="font-medium text-primary">{title}</span> stopped: its storage quota is full.</>
             : app.can_manage
@@ -981,7 +1117,11 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
     <div className={`relative w-full ${autoHeight ? '' : 'h-full'}`}>
     {openChip}
     {serverBanner}
+    {dictation.node}
     {awayNotice}
+    {sharingAsk && (
+      <SharePopover app={app} initialTab="link" handOver={handLinkToApp} onClose={closeShareAsk} />
+    )}
     {filePreview && (
       <FilePreviewBody
         agent={filePreview.agent}
@@ -1003,6 +1143,7 @@ export default function AppFrame({ app, agent, onSendPrompt, projectLanes, autoH
       // (No feed-subscription clear here: the page subscribes BEFORE the
       // load event fires — see the file_updated handler.)
       onLoad={() => {
+        loadsRef.current += 1
         if (navigatedAwayRef.current) return
         if (expectedLoadsRef.current > 0) {
           expectedLoadsRef.current -= 1

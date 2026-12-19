@@ -51,7 +51,7 @@ export function LanguageCandidatesRow() {
         {SUPPORTED_BASES.map(code => (
           <label key={code} className="flex items-center gap-1 text-xs text-primary cursor-pointer">
             <input type="checkbox" checked={picked.includes(code)} onChange={() => toggle(code)}
-              disabled={busy} className="accent-brand" />
+              disabled={busy} className="accent-action" />
             {NAMES[code] || code}
           </label>
         ))}

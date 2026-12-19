@@ -19,6 +19,10 @@
     "satellite/_vendored/mcp_installer.py::_reap_group": [
       "os.WNOHANG"
     ],
+    "satellite/_vendored/sandbox_render.py::_held_file_source": [
+      "os.O_NOFOLLOW",
+      "os.getuid"
+    ],
     "satellite/_vendored/sandbox_render.py::_sign_in_mount_point": [
       "os.O_NOFOLLOW"
     ],
@@ -26,12 +30,21 @@
       "os.O_DIRECTORY",
       "os.O_NOFOLLOW"
     ],
+    "satellite/_vendored/session_home.py::_FdOps._keep_out": [
+      "os.O_NOFOLLOW",
+      "os.O_NONBLOCK"
+    ],
     "satellite/_vendored/session_home.py::_FdOps._mkdir_open": [
       "os.fchmod"
     ],
     "satellite/_vendored/session_home.py::_FdOps._seed": [
       "os.O_NOFOLLOW",
       "os.O_NONBLOCK"
+    ],
+    "satellite/config.py::_try_install_lock": [
+      "fcntl.LOCK_EX",
+      "fcntl.LOCK_NB",
+      "fcntl.flock"
     ],
     "satellite/config.py::relaunch_self": [
       "os.getuid"
@@ -61,14 +74,14 @@
     "satellite/host/safe_fs.py::_parent_posix": [
       "os.O_NOFOLLOW"
     ],
+    "satellite/host/safe_fs.py::_sweep_folder": [
+      "os.O_DIRECTORY"
+    ],
     "satellite/host/safe_fs.py::atomic_write_beneath": [
       "os.O_NOFOLLOW"
     ],
     "satellite/host/safe_fs.py::open_root": [
       "os.O_NOFOLLOW"
-    ],
-    "satellite/host/safe_fs.py::sweep_temps_beneath": [
-      "os.O_DIRECTORY"
     ],
     "satellite/host/service_unit.py::systemctl_env": [
       "os.getuid"
@@ -103,6 +116,10 @@
     "satellite/sessions/memory_guard.py::_age_s": [
       "time.CLOCK_BOOTTIME",
       "time.clock_gettime"
+    ],
+    "satellite/sessions/sandbox_host.py::_held_file": [
+      "os.fchmod",
+      "os.getuid"
     ],
     "satellite/sessions/sandbox_host.py::_write_private": [
       "os.O_NOFOLLOW",
@@ -177,11 +194,11 @@
       "os.setsid",
       "termios.TIOCSCTTY"
     ],
-    "satellite/transport/file_sync.py::_hash_file": [
-      "os.set_blocking"
-    ],
     "satellite/transport/lifecycle_update.py::_self_uninstall_and_exit": [
       "os.getuid"
+    ],
+    "satellite/transport/sync_mounts.py::_identity": [
+      "os.statvfs"
     ]
   },
   "darwin": {

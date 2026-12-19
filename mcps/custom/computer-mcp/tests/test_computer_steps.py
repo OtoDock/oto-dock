@@ -895,7 +895,7 @@ def test_typed_text_reaches_no_line_and_no_log(rig, caplog):
 
 
 # ===========================================================================
-# the review's findings, each held by a test
+# one fault each, held by a test
 # ===========================================================================
 
 def test_a_window_that_comes_forward_during_the_wait_is_in_the_spot_frame(rig):

@@ -227,8 +227,7 @@ async def begin(
             # the upload response already promised remote_push=true and the
             # client waits for a terminal. Complete at birth — with zero rows
             # set_state would never fire transfer_done and the popup/chip hung
-            # on "Processing…" / "Syncing to machines…" forever (found live
-            # 2026-09-02 on an install with idle satellites).
+            # on "Processing…" / "Syncing to machines…" forever.
             async with _lock:
                 item.done_at = time.monotonic()
             await _emit({

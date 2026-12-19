@@ -6,11 +6,11 @@ call the turn's take waits for it (bounded) and the words join the turn.
 A live stream answers in windows of a few seconds. On continuous Greek,
 Deepgram's nova-3 answers some windows EMPTY (interims and final alike) or
 keeps only a window's tail; measured on the same audio: 7 of 15 windows of
-fast speech, 3 of 32 of read speech, 1 of 7 of the operator's own voice,
-none of English; at 8 kHz on a call, 7 of 30 finals of fast speech, 15 of
-71 of read speech. The batch endpoint hears the same audio: one cut misses
-spans another cut of a different length finds, so a gap's cuts go out one
-at a time and the first with words in the gap wins.
+fast speech, 3 of 32 of read speech, 1 of 7 of a calm voice, none of
+English; at 8 kHz on a call, 7 of 30 finals of fast speech, 15 of 71 of
+read speech. The batch endpoint hears the same audio: one cut misses spans
+another cut of a different length finds, so a gap's cuts go out one at a
+time and the first with words in the gap wins.
 
 The pieces, all owned by one live stream:
 
@@ -107,8 +107,8 @@ SEAM_S = 0.3
 #: far plus the extra: beyond it a window goes out as the live stream left
 #: it. Measured on fast Greek with half its windows answered empty, the
 #: second listen bought 1.03 times the stream's seconds and its spend peaked
-#: at about 1.15 times the stream so far plus the extra; read speech and the
-#: operator's own voice stayed near a fifth.
+#: at about 1.15 times the stream so far plus the extra; read speech and a
+#: calm voice stayed near a fifth.
 RELISTEN_BUDGET_RATIO = 1.25
 RELISTEN_BUDGET_EXTRA_S = 10.0
 

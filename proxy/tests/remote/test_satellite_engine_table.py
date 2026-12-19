@@ -1,12 +1,12 @@
-"""The proxy ↔ satellite engine contract (engine-contract lane, phase 4).
+"""The proxy ↔ satellite engine contract.
 
 The satellite's ``ENGINES`` table (``satellite/engines.py``) and the proxy's
 engine descriptors describe the same two engines from either side of the
 wire. Where a fact appears on both — the config dir, the credential kind and
 file, the pin key, the binary, whether an in-flight turn survives a proxy
 restart — they must agree, and an engine registered on one side must exist
-on the other. This is the operator's "``runtime.config_dir_name`` agrees
-with ``auth.credential_file.dirname`` wherever both exist" made into the
+on the other. This is "``runtime.config_dir_name`` agrees with
+``auth.credential_file.dirname`` wherever both exist" made into the
 whole cross-tree contract.
 
 The satellite module is imported (it is stdlib-only and ``satellite/__init__``

@@ -158,7 +158,10 @@ export default function InfoTip({ label, children }: {
     else if (mode === 'pinned' && to?.matches(FOCUSABLE) && to.tagName !== 'DIALOG') close()
   }
 
-  const onClick = () => {
+  // A press on the button or its bubble is the info button's alone: a row
+  // around it that opens on a click (a runs table's row) does not open too.
+  const onClick = (e: React.MouseEvent) => {
+    e.stopPropagation()
     pressRef.current = false
     if (mode === 'pinned') close()
     else if (mode !== null) {
@@ -251,6 +254,7 @@ export default function InfoTip({ label, children }: {
           className={`fixed z-[70] max-h-[calc(100dvh-16px)] max-w-[min(320px,calc(100vw-16px))] overflow-y-auto whitespace-normal break-words p-3 text-left text-sm font-normal leading-normal ${POPOVER}`}
           onPointerEnter={(e) => { if (e.pointerType === 'mouse') stayOpen() }}
           onPointerLeave={(e) => { if (e.pointerType === 'mouse' && mode === 'hover') leaveSoon() }}
+          onClick={(e) => e.stopPropagation()}
         >
           {children}
         </div>,

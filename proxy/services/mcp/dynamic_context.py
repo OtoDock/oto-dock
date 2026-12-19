@@ -90,7 +90,10 @@ async def get_dynamic_contexts(
     receive ``assigned_mcps`` (this session's full assigned list) so a block
     can defer to another MCP's block instead of duplicating it.
     ``account_choices`` (the chat's account per tool) is what the ``account.*``
-    tokens, builders and reach lines read.
+    tokens, builders and reach lines read. ``accounts_sub``: whose accounts
+    those read when not the person's (``""`` the agent's own, a person's turn
+    in a chat the agent works in as itself), the person staying for the
+    ``user.*`` tokens and the templates' apps.
 
     Async because manifest builder blocks invoke remote MCP tools.
     Python providers stay sync (no I/O) and are called directly inside
@@ -98,6 +101,8 @@ async def get_dynamic_contexts(
     """
     results: list[tuple[str, str]] = []
     user_sub = kwargs.get("user_sub", "") or ""
+    accounts_sub = kwargs.pop("accounts_sub", None)
+    accounts = user_sub if accounts_sub is None else accounts_sub
     user_role = kwargs.get("user_role", "") or ""
     session_ctx = kwargs.get("session_ctx") or {}
     trigger_payload = kwargs.get("trigger_payload") or None
@@ -116,7 +121,7 @@ async def get_dynamic_contexts(
         kwargs["template_apps"] = await asyncio.to_thread(_template_apps, agent_name, user_sub)
     # A session is told once where its GitHub reach stops (the gateway and
     # the credential helper refuse past it), by the scope it resolves in.
-    reach_lines = await asyncio.to_thread(_reach_lines, agent_name, assigned_mcp_names, user_sub,
+    reach_lines = await asyncio.to_thread(_reach_lines, agent_name, assigned_mcp_names, accounts,
                                           account_choices)
 
     for mcp_name in assigned_mcp_names:
@@ -144,7 +149,7 @@ async def get_dynamic_contexts(
         try:
             blocks = await _resolve_manifest_blocks(
                 mcp_name, agent_name, user_sub, user_role, session_ctx,
-                trigger_payload, account_choices,
+                trigger_payload, account_choices, accounts_sub=accounts_sub,
             )
             for text in blocks:
                 results.append((mcp_name, text))
@@ -160,7 +165,7 @@ async def get_dynamic_contexts(
         try:
             blocks = await _resolve_manifest_blocks(
                 mcp_name, agent_name, user_sub, user_role, session_ctx,
-                trigger_payload, account_choices, builders_only=True,
+                trigger_payload, account_choices, builders_only=True, accounts_sub=accounts_sub,
             )
             for text in blocks:
                 results.append((mcp_name, text))
@@ -304,8 +309,11 @@ def _build_token_map(
     session_ctx: dict[str, str],
     trigger_payload: dict | None = None,
     account_choices: dict[str, str] | None = None,
+    accounts_sub: str | None = None,
 ) -> dict[str, str]:
     """Build the ``${ns.key} → value`` map for one (mcp, session).
+    ``accounts_sub``: whose accounts the ``account.*`` tokens read when not
+    ``user_sub``'s (``""`` the agent's own); ``user.*`` stays the person's.
 
     Both scopes resolve ``account.*`` via ``credential_resolver.pick_account``,
     in the scope the session's tools resolve in (``account_context.reader_scope``):
@@ -360,15 +368,16 @@ def _build_token_map(
 
     from core.session.visibility import SCOPE_USER
     from services.mcp import account_context
-    if account_context.reader_scope(agent_name, user_sub)[0] == SCOPE_USER:
+    acc_sub = user_sub if accounts_sub is None else accounts_sub
+    if account_context.reader_scope(agent_name, acc_sub)[0] == SCOPE_USER:
         # User scope: bound user account.
         ref = credential_resolver.pick_account(
-            mcp_name, agent_name, user_sub=user_sub, **credential_resolver.choice_kw(account_choices),
+            mcp_name, agent_name, user_sub=acc_sub, **credential_resolver.choice_kw(account_choices),
         )
         if ref is not None:
             account_label = ref.label
             tokens["account.label"] = account_label
-            accounts = credential_store.list_user_accounts(user_sub, mcp_name)
+            accounts = credential_store.list_user_accounts(acc_sub, mcp_name)
             match = next(
                 (a for a in accounts if a["account_label"] == account_label),
                 None,
@@ -381,7 +390,7 @@ def _build_token_map(
             # Only available for OAuth MCPs using the generic_oauth_v1 schema.
             _populate_account_extras(
                 tokens, mcp_name, _provider_id, account_label,
-                user_sub=user_sub,
+                user_sub=acc_sub,
             )
     else:
         # Agent scope: the agent's own account (a user's own account a
@@ -596,6 +605,7 @@ async def _resolve_manifest_blocks(
     trigger_payload: dict | None = None,
     account_choices: dict[str, str] | None = None,
     builders_only: bool = False,
+    accounts_sub: str | None = None,
 ) -> list[str]:
     """Render the ``agent_context`` blocks for one assigned MCP.
     ``builders_only`` renders the builder blocks alone (a lookup before an
@@ -617,7 +627,8 @@ async def _resolve_manifest_blocks(
         return []
 
     from services.mcp import account_context
-    current_scope = account_context.reader_scope(agent_name, user_sub)[0]
+    acc_sub = user_sub if accounts_sub is None else accounts_sub
+    current_scope = account_context.reader_scope(agent_name, acc_sub)[0]
     tokens: dict[str, str] | None = None  # lazy — only build if needed
 
     # Pass 1: filter + render template-only blocks; collect builder coros.
@@ -633,7 +644,7 @@ async def _resolve_manifest_blocks(
         if tokens is None:
             tokens = _build_token_map(
                 mcp_name, agent_name, user_sub, user_role, session_ctx,
-                trigger_payload, account_choices,
+                trigger_payload, account_choices, accounts_sub=accounts_sub,
             )
 
         # Pre-builder gate: only check source-token requirements
@@ -663,7 +674,7 @@ async def _resolve_manifest_blocks(
             trigger_payload=trigger_payload,
             mcp_name=mcp_name,
             agent_name=agent_name,
-            user_sub=user_sub,
+            user_sub=acc_sub,
             **({"account_choices": account_choices} if account_choices else {}),
         )
         builder_jobs.append((idx, asyncio.ensure_future(coro)))

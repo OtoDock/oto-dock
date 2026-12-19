@@ -1,16 +1,15 @@
 """Characterization of the execution contract (``core/execution_layer.py``,
 ``engine_records.py``, ``remote_engine_adapter.py``):
-every record's fields and defaults, what each ``to_dict`` serializes, the pure
-helpers, the enums, and the answers an engine inherits from ``ExecutionLayer``
-and ``RemoteEngineAdapter`` when it overrides only what they make abstract.
-A drift is a behaviour change, and the commit that records it says why. Annotations are recorded with no
-module path, so a record moving to another module changes nothing here."""
+what each ``to_dict`` serializes, the pure helpers, the enums, and the answers
+an engine inherits from ``ExecutionLayer`` and ``RemoteEngineAdapter`` when it
+overrides only what they make abstract. A drift is a behaviour change, and the
+commit that records it says why. The records' fields, the classes' members and
+a dict's key order are their shape, not their behaviour: nothing here pins them."""
 import asyncio
 import dataclasses
 import inspect
-import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import timezone
 from enum import Enum
 from pathlib import Path
 
@@ -43,45 +42,6 @@ from core.execution_layer import (
     provider_entry,
 )
 from tests.fixtures.characterization.golden_master import check_golden
-
-RECORDS = (
-    AgentConfig, EngineIdentity, RuntimeProfile, BehaviourProfile, ModelPolicy,
-    CredentialFileSpec, AuthProfile, SubscriptionHandle, OAuthRefresh, WindowSpec,
-    UsageProfile, Window, Scoped, Windows, RemoteStartPlan, RemoteStartContext,
-    LayerCapabilities,
-)
-
-# A dotted module path in front of a class name, in an annotation's text.
-_MODULE_PATH = re.compile(r"\b(?:core|pathlib)(?:\.\w+)*\.(?=[A-Z])")
-
-
-def _no_path(text: str) -> str:
-    return _MODULE_PATH.sub("", text)
-
-
-def _type_text(annotation) -> str:
-    if isinstance(annotation, str):
-        return _no_path(annotation)
-    return _no_path(annotation.__name__ if isinstance(annotation, type) else repr(annotation))
-
-
-def _shown(value) -> str:
-    """A default as text: ``repr`` tells a tuple from a list and a frozenset
-    from a set, and a dataclass's names no module. A clock reading reads as
-    what it is."""
-    if isinstance(value, datetime):
-        return f"<now, tz={value.tzname()}>"
-    return repr(value)
-
-
-def _field_row(f: dataclasses.Field) -> dict:
-    row = {"name": f.name, "type": _type_text(f.type), "kw_only": f.kw_only, "default": "<required>"}
-    if f.default is not dataclasses.MISSING:
-        row["default"] = _shown(f.default)
-    elif f.default_factory is not dataclasses.MISSING:
-        row["default"] = _shown(f.default_factory())
-        row["factory"] = True
-    return row
 
 
 def _plain(value):
@@ -140,13 +100,6 @@ def _filled_caps() -> LayerCapabilities:
 
 
 class TestRecords:
-    def test_every_field_with_its_default(self):
-        check_golden("contract/record-fields", {
-            cls.__name__: {
-                "frozen": cls.__dataclass_params__.frozen,
-                "fields": [_field_row(f) for f in dataclasses.fields(cls)],
-            } for cls in RECORDS
-        })
 
     def test_constants(self):
         reexported = (
@@ -178,8 +131,6 @@ class TestRecords:
             "groups_default": {g: getattr(default_caps, g).to_dict() for g in groups},
             "groups_filled": {g: getattr(filled, g).to_dict() for g in groups},
             "credential_file": CredentialFileSpec("k", "d", "f").to_dict(),
-            "key_order": list(default_caps.to_dict()),
-            "runtime_key_order": list(default_caps.runtime.to_dict()),
         })
 
     def test_instances_and_their_isolation(self):
@@ -281,27 +232,6 @@ class TestHelpers:
 
 # --- the two ABCs ----------------------------------------------------------
 
-def _surface(cls) -> dict:
-    """Every attribute the class body defines: its kind, whether it is
-    abstract, and its signature or value."""
-    rows = {}
-    for name, member in vars(cls).items():
-        if name.startswith("__") or name == "_abc_impl":
-            continue
-        fn = member.fget if isinstance(member, property) else member
-        if isinstance(member, property) or callable(member):
-            kind = ("property" if isinstance(member, property)
-                    else "async" if inspect.iscoroutinefunction(fn)
-                    else "async generator" if inspect.isasyncgenfunction(fn)
-                    else "async context manager" if name == "session_lock"
-                    else "sync")
-            rows[name] = {"kind": kind, "abstract": getattr(fn, "__isabstractmethod__", False),
-                          "signature": _no_path(str(inspect.signature(fn)))}
-        else:
-            rows[name] = {"kind": "attribute", "value": repr(member)}
-    return rows
-
-
 class _Layer(ExecutionLayer):
     """The smallest concrete layer: only what the ABC makes abstract."""
 
@@ -357,6 +287,9 @@ class _Layer(ExecutionLayer):
 
     async def is_session_process_dead(self, session_id):
         return self.dead
+
+    def record_of(self, session_id):
+        return None
 
     async def prepare_resume(self, session_id):
         return None
@@ -465,10 +398,6 @@ async def _answered(calls: dict) -> dict:
     return answers
 
 
-def _concrete(cls) -> set[str]:
-    return {name for name, row in _surface(cls).items() if not row.get("abstract")}
-
-
 class TestAbstractSurface:
     def test_abstract_sets(self):
         check_golden("contract/abstract-sets", {
@@ -479,24 +408,12 @@ class TestAbstractSurface:
                         for cls in (ExecutionLayer, RemoteEngineAdapter)},
         })
 
-    def test_the_three_surfaces(self):
-        """An engine's facts (``Engine``), the session methods a layer that
-        holds sessions adds (``ExecutionLayer``), and the adapter's."""
-        check_golden("contract/surfaces", {
-            "Engine": _surface(Engine),
-            "ExecutionLayer": _surface(ExecutionLayer),
-            "RemoteEngineAdapter": _surface(RemoteEngineAdapter),
-        })
-
-
 class TestLayerAnswers:
     def test_every_inherited_answer(self):
         layer = _Layer()
         calls = _layer_calls(layer)
         check_golden("contract/layer-answers", {
             "answers": asyncio.run(_answered(calls)),
-            # send_message and wait_for_bg_subagents have tests of their own.
-            "uncovered": sorted((_concrete(ExecutionLayer) | _concrete(Engine)) - set(calls)),
         })
 
     def test_the_answers_of_a_layer_that_declares_more(self):
@@ -538,6 +455,21 @@ class TestLayerAnswers:
             "turns": layer.turns,
             "events": [{"type": ev.type, "data": ev.data} for ev in events],
         })
+
+    def test_a_spoken_turns_follow_up_is_spoken(self, monkeypatch):
+        from core.session import session_events
+
+        async def _two_rounds(session_id, engine, message, run_turn):
+            for text in (message, "the reason to continue"):
+                async for ev in run_turn(text):
+                    yield ev
+        monkeypatch.setattr(session_events, "drive_turns", _two_rounds)
+        layer = _Layer()
+
+        async def _drive():
+            return [ev async for ev in layer.send_message("s", "hello", barge_in_chars=40, spoken=True)]
+        asyncio.run(_drive())
+        assert [t["kwargs"] for t in layer.turns] == [{"barge_in_chars": 40, "spoken": True}, {"spoken": True}]
 
     def test_the_wait_for_background_subagents(self):
         from core.session import session_state
@@ -600,6 +532,5 @@ class TestAdapterAnswers:
         }
         check_golden("contract/adapter-answers", {
             "answers": asyncio.run(_answered(calls)),
-            "uncovered": sorted(_concrete(RemoteEngineAdapter) - set(calls)),
         })
 

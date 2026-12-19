@@ -274,8 +274,7 @@ def test_the_shipped_first_party_tools_declare_their_exit_entries():
         "music-gen-mcp": {"ELEVENLABS_API_KEY": ["api.elevenlabs.io"]},
         # fal's queue answers name queue.fal.run for the status and the
         # result, so the host is literal and applies by itself.
-        "video-gen-mcp": {"GOOGLE_AI_API_KEY": google, "RUNWAY_API_KEY": ["api.dev.runwayml.com"],
-                          "FAL_API_KEY": ["rest.fal.ai", "queue.fal.run"]},
+        "video-gen-mcp": {"GOOGLE_AI_API_KEY": google, "FAL_API_KEY": ["rest.fal.ai", "queue.fal.run"]},
     }
     for name, keys in expected.items():
         path = root / name / "manifest.json"
@@ -287,8 +286,8 @@ def test_the_shipped_first_party_tools_declare_their_exit_entries():
         # Every declared host is literal: none waits for an admin's Allow.
         assert not any("*" in h for hosts in declared.values() for h in hosts), name
         # The entries whose request can carry a picture or a file inline ask
-        # for the larger path. Runway's file goes to an address its first
-        # answer names and fal's with fal's own short token, so neither asks.
+        # for the larger path. fal's files go to its CDN with fal's own short
+        # token, so its entry does not ask.
         large = {"image-gen-mcp": set(image_keys) | ({"OTODOCK_RELAY_TOKEN"} if image_hosted else set()),
                  "video-gen-mcp": {"GOOGLE_AI_API_KEY"}}.get(name, set())
         assert {e["key"] for e in manifest.credentials.exit or () if e.get("streams") is True} == large, name

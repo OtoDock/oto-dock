@@ -200,8 +200,8 @@ class AnthropicAdapter(ProviderAdapter):
             # their result the following ``*_tool_result`` block. The runner
             # never executes them, so it is the result block that ends the
             # tool's turn for the dashboard (tool_end) — without it the tool
-            # row spun forever (live-hit 2026-09-07). Tracked by id so a
-            # server tool the stream never answers is still closed at the end.
+            # row spun forever. Tracked by id so a server tool the stream
+            # never answers is still closed at the end.
             open_server_tools: dict[str, str] = {}
 
             try:

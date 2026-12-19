@@ -1,5 +1,5 @@
-"""The status surface — the acceptance test of core-seams phase 8, in the
-shape of ``tests/core/test_placement_surface.py``.
+"""The status surface — one vocabulary, one owner, in the shape of
+``tests/core/test_placement_surface.py``.
 
 Eleven status machines, each named once in the store that owns it (the
 task run and the delegate result in ``storage/automation/run_status.py``,
@@ -48,6 +48,11 @@ _SCAN_ROOTS = ("proxy", "satellite", "mcps/custom")
 _EXCLUDED_PARTS = {"tests", "docs", "venv", ".venv", "_vendored", "skills", "node_modules", "__pycache__"}
 _PREFIX_METHODS = ("startswith", "endswith")
 
+# The community MCP installer's pieces (``community_installer`` is their facade).
+_INSTALLER_PIECES = tuple(f"proxy/services/community/{p}.py" for p in (
+    "mcp_source_identity", "mcp_catalog_fetch", "mcp_folder_swap",
+    "mcp_install_rules", "mcp_approval_effects", "mcp_request_notices"))
+
 
 @dataclass(frozen=True)
 class Machine:
@@ -66,28 +71,35 @@ MACHINES: tuple[Machine, ...] = (
             frozenset({"pending", "running", "completed", "failed", "cancelled"}),
             ("proxy/storage/automation/run_status.py",),
             ("proxy/services/scheduler/", "proxy/storage/automation/db_tasks.py", "proxy/api/tasks/",
-             "proxy/ws/", "proxy/core/events/stream_pump.py", "proxy/core/events/task_producer.py",
-             "proxy/core/session/session_state.py", "proxy/services/checks/kinds/judge_kind.py",
+             "proxy/ws/", "proxy/core/events/stream_pump.py", "proxy/core/events/pump_",
+             "proxy/core/events/turn_cards.py", "proxy/core/events/stored_wakes.py",
+             "proxy/core/events/task_producer.py",
+             "proxy/core/session/session_state.py", "proxy/core/session/state/",
+             "proxy/services/checks/kinds/judge_kind.py",
              "proxy/services/apps/app_handlers.py", "proxy/services/apps/app_steps.py",
              "proxy/services/apps/catalog.py", "proxy/services/delegation/"),
             ("dashboard/src/lib/status/run.ts",),
             ("dashboard/src/api/runs.ts", "dashboard/src/lib/runs.ts", "dashboard/src/components/StatusBadge.tsx",
              "dashboard/src/components/chat/TaskMetadata.tsx", "dashboard/src/components/chat/DelegateTaskInfo.tsx",
              "dashboard/src/components/chat/ChatHistory.tsx", "dashboard/src/pages/History.tsx",
-             "dashboard/src/lib/messageBlocks.ts", "dashboard/src/hooks/useChatStream.ts",
-             "dashboard/src/hooks/chatStream/",
+             "dashboard/src/lib/messageBlocks.ts", "dashboard/src/lib/chat/storedBubbles.ts",
+             "dashboard/src/hooks/useChatStream.ts", "dashboard/src/hooks/chatStream/",
              "dashboard/src/components/GroupedRunsTable.tsx")),
     Machine("chat_phase",
             frozenset({"streaming", "warming", "finished", "generating", "awaiting_user"}),
             frozenset({"ready", "idle"}),
             ("proxy/ws/chat_phase.py", "proxy/services/delegation/lane_status.py"),
-            ("proxy/ws/", "proxy/core/events/stream_pump.py", "proxy/core/session/interactive_",
+            ("proxy/ws/", "proxy/core/events/stream_pump.py", "proxy/core/events/pump_",
+             "proxy/core/events/turn_cards.py", "proxy/core/events/stored_wakes.py", "proxy/core/session/interactive_",
              "proxy/api/agents/chats.py", "proxy/services/notifications/", "proxy/services/apps/catalog.py",
              "proxy/core/session/sibling_awareness.py"),
             ("dashboard/src/lib/status/chat.ts",),
             ("dashboard/src/store/chatStore.ts", "dashboard/src/hooks/useActiveChats.ts",
-             "dashboard/src/hooks/useDashboardWs.ts", "dashboard/src/components/chat/ActiveChatsPanel.tsx",
+             "dashboard/src/hooks/useDashboardWs.ts", "dashboard/src/hooks/dashboardWs/",
+             "dashboard/src/components/chat/ActiveChatsPanel.tsx",
              "dashboard/src/components/chat/ChatHistory.tsx", "dashboard/src/pages/agent/AgentChat.tsx",
+             "dashboard/src/pages/agent/chat/useChatSendHandlers.ts",
+             "dashboard/src/pages/agent/chat/useChatSessionHandlers.ts",
              "dashboard/src/components/projects/ProjectsOverlay.tsx", "dashboard/src/api/chats.ts")),
     Machine("meeting",
             frozenset({"concluding", "concluded"}),
@@ -101,8 +113,10 @@ MACHINES: tuple[Machine, ...] = (
             frozenset({"approved", "installing", "install_failed", "installed"}),
             frozenset({"pending", "rejected", "cancelled"}),
             ("proxy/storage/mcp/mcp_request_store.py",),
-            ("proxy/services/community/community_installer.py",
-             "proxy/services/community/community_agent_installer.py", "proxy/api/mcp/community.py"),
+            ("proxy/services/community/community_installer.py", *_INSTALLER_PIECES,
+             "proxy/services/community/community_agent_installer.py",
+             "proxy/services/community/template_file_seeder.py", "proxy/services/community/template_task_seeder.py",
+             "proxy/api/mcp/community.py"),
             ("dashboard/src/lib/status/mcpRequest.ts",),
             ("dashboard/src/api/community.ts", "dashboard/src/pages/admin/McpRequestsPage.tsx")),
     Machine("webhook_subscription",
@@ -134,7 +148,7 @@ MACHINES: tuple[Machine, ...] = (
     Machine("app_delivery",
             frozenset({"inflight", "dead"}),
             frozenset({"pending", "done"}),
-            ("proxy/storage/db_app_deliveries.py",),
+            ("proxy/storage/apps/db_app_deliveries.py",),
             ("proxy/services/apps/", "proxy/api/apps/", "proxy/services/scheduler/trigger_manager.py"),
             (), ()),
     Machine("deploy_answer",
@@ -146,7 +160,7 @@ MACHINES: tuple[Machine, ...] = (
     Machine("deploy_state",
             frozenset(),
             frozenset({"idle", "pending"}),
-            ("proxy/storage/db_apps.py",),
+            ("proxy/storage/apps/db_apps.py",),
             ("proxy/services/apps/app_deploy.py", "proxy/api/apps/apps.py"),
             ("dashboard/src/lib/status/appDeploy.ts",),
             ("dashboard/src/api/apps.ts", "dashboard/src/components/apps/AppApprovalCard.tsx",
@@ -155,7 +169,9 @@ MACHINES: tuple[Machine, ...] = (
             frozenset({"unhealthy", "not_found", "not_checked"}),
             frozenset({"running", "starting", "stopped", "error", "unknown"}),
             ("proxy/services/mcp/docker_manager.py",),
-            ("proxy/api/mcp/mcps.py", "proxy/services/community/community_installer.py", "proxy/services/mcp/"),
+            ("proxy/api/mcp/mcps.py", "proxy/api/mcp/mcp_controls.py", "proxy/api/mcp/agent_mcps.py",
+             "proxy/services/community/community_installer.py", *_INSTALLER_PIECES,
+             "proxy/services/mcp/"),
             ("dashboard/src/lib/status/docker.ts",),
             ("dashboard/src/api/mcps.ts", "dashboard/src/pages/admin/McpServersPage.row.tsx")),
     Machine("machine",
@@ -165,7 +181,7 @@ MACHINES: tuple[Machine, ...] = (
             ("proxy/core/remote/", "proxy/api/remote/", "proxy/services/remote/"),
             ("dashboard/src/lib/status/machine.ts",),
             ("dashboard/src/api/remoteMachines.ts", "dashboard/src/components/RemoteBadge.tsx",
-             "dashboard/src/pages/admin/RemoteMachinesPage.tsx", "dashboard/src/pages/agent/AgentConfig.tsx",
+             "dashboard/src/pages/admin/RemoteMachinesPage.tsx", "dashboard/src/pages/agent/AgentConfig.",
              "dashboard/src/components/AgentCard.tsx", "dashboard/src/pages/UserSettings.machines.tsx")),
 )
 
@@ -186,8 +202,6 @@ KNOWN_SITES: dict[str, tuple[str, dict[str, int]]] = {
     "proxy/api/hooks/app_deploy.py": (
         "the check hook's own words: the render report's verdict (ok | soft | hard | unavailable) and a "
         "manifest-dict key test", {"deploy_answer:ok": 3}),
-    "proxy/api/notifications/notifications.py": (
-        "a notification's source (static), not a server state", {"app_server:static": 1}),
     "proxy/core/events/stream_pump.py": (
         "the compaction phase (context_compact: started | completed | failed | usage), not a run",
         {"run:completed": 1}),
@@ -205,15 +219,13 @@ KNOWN_TS_SITES: dict[str, tuple[str, dict[str, int]]] = {
     "dashboard/src/components/CommunityAgentsBrowser.tsx": (
         "the catalog browser's filter: an entry installed on the platform, not a request",
         {"mcp_request:installed": 1}),
-    "dashboard/src/components/CommunityMcpsBrowser.tsx": (
-        "the catalog browser's installed flag, not a request", {"mcp_request:installed": 1}),
-    "dashboard/src/components/CommunitySkillsBrowser.tsx": (
-        "the catalog browser's installed flag, not a request", {"mcp_request:installed": 1}),
     "dashboard/src/components/apps/AppApprovalCard.tsx": (
         "a manifest block key (secrets), not a server state", {"app_server:secrets": 1}),
     "dashboard/src/components/chat/InstallProgressBar.tsx": (
         "the dashboard's install job (installing | verifying | done | failed), not a request",
         {"mcp_request:installing": 3}),
+    "dashboard/src/components/chat/media/DocumentFrame.tsx": (
+        "a document pass's renewal answer, not a deploy", {"deploy_answer:refused": 1}),
     "dashboard/src/components/ui/IconDropdown.tsx": (
         "a placement direction (up | down), not a server state", {"app_server:up": 1}),
     "dashboard/src/hooks/useChatStream.ts": (
@@ -223,6 +235,8 @@ KNOWN_TS_SITES: dict[str, tuple[str, dict[str, int]]] = {
     "dashboard/src/hooks/chatStream/useStreamBlocks.ts": (
         "the compaction phase (completed | failed), not a run's status",
         {"run:completed": 1, "run:failed": 1}),
+    "dashboard/src/hooks/useCollaboraIdle.ts": (
+        "a document pass's renewal answer, not a deploy", {"deploy_answer:refused": 1}),
     "dashboard/src/store/installStore.ts": (
         "the dashboard's install job, not a request", {"mcp_request:installing": 2}),
 }

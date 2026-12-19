@@ -10,12 +10,12 @@ import psycopg
 import pytest
 
 import config
+from core.session.state import liveness
 
 
 @pytest.fixture
 def fresh_idle_cache(monkeypatch):
-    from core.session import session_state
-    monkeypatch.setattr(session_state, "_idle_timeout_cache", None)
+    monkeypatch.setattr(liveness, "_setting_cache", {})
 
 
 class TestIdleTimeoutRead:
@@ -88,3 +88,31 @@ class TestIdleTimeoutRead:
             direct_session._direct_sessions.update(saved)
         assert reads == [1]
         assert reaped_mcps == [5]
+
+
+class TestTheTurnCeilingRead:
+    def test_before_any_pass_it_is_the_config_constant(self, fresh_idle_cache):
+        assert liveness.turn_ceiling_now() == config.CLAUDE_TIMEOUT
+
+    @pytest.mark.asyncio
+    async def test_a_pass_reads_it_once_off_the_loop_and_a_spare_check_reads_nothing(
+            self, monkeypatch, fresh_idle_cache):
+        import threading
+        from types import SimpleNamespace
+
+        from core.session import interactive_registry
+        loop_thread = threading.get_ident()
+        reads = []
+
+        def counting():
+            reads.append(threading.get_ident() != loop_thread)
+            return 77
+        monkeypatch.setattr(config, "get_session_timeout", counting)
+        await interactive_registry.reap_idle(timeout_s=600)
+        assert reads == [True] and liveness.turn_ceiling_now() == 77
+        turn = SimpleNamespace(session_id="s-ceiling", question_parked=False, turn_open=True, idle_seconds=10.0,
+                               _background_reported=False)
+        assert interactive_registry.reap_spare_reason(turn, 5.0) == "turn-open"
+        turn.idle_seconds = 100.0
+        assert interactive_registry.reap_spare_reason(turn, 5.0) != "turn-open"
+        assert reads == [True]

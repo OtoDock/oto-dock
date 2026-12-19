@@ -90,15 +90,14 @@ class PlaybackMixin:
     # Voice-sender nesting depth: >0 while a TTS segment or filler clip is
     # actively sending. The ambience bed must NOT inject frames during a
     # sender's HICCUP — that decorates every >30 ms pacing stall with an
-    # overlapping bed frame, an audible tick (audit F12: segment-scoped,
-    # fillers included). Inter-turn silence (depth 0) keeps the bed as before.
+    # overlapping bed frame, an audible tick (segment-scoped, fillers
+    # included). Inter-turn silence (depth 0) keeps the bed as before.
     _voice_senders = 0
     # …but a sender that has been silent this long is STARVED, not stalled —
     # a synthesis gap, a barge-in pause, or a provider's end-of-utterance
-    # wait — and the line must keep its bed rather than go dead (live-hit
-    # 2026-09-07: 2 s of total silence after every sentence, heard as a
-    # dropout on every call). A pacing hiccup is 30–100 ms; this is 12 frame
-    # periods.
+    # wait — and the line must keep its bed rather than go dead (2 s of
+    # total silence after every sentence, heard as a dropout on every call).
+    # A pacing hiccup is 30–100 ms; this is 12 frame periods.
     _BED_RESUME_GAP_S = 0.25
 
     def _select_tts(self, lang: str) -> TTSProvider:
@@ -646,7 +645,7 @@ class PlaybackMixin:
                     self._on_tts_playback_start()
                     logger.debug("[%s] First TTS audio arrived, barge-in enabled", self.conn.peer_addr)
                     # Segment active: the ambience bed must not decorate this
-                    # sender's stalls with overlapping frames (audit F12).
+                    # sender's stalls with overlapping frames.
                     self._voice_senders += 1
                     segment_marked = True
                     # First-audio latency breakdown (P4): which span is slow —
@@ -756,27 +755,27 @@ class PlaybackMixin:
             # starvation window — probe (and reconnect if dead) right away
             # instead of waiting for the guard tick. ensure_alive returns
             # immediately when healthy and never clears the queue here
-            # (audit F6: after barge-in it holds the interrupter's finals).
+            # (after barge-in it holds the interrupter's finals).
             if (chunk_count > 0 and self.state._running
                     and self.state._stt_active and not self.conn.is_closed):
                 spawn(self._stt_reconnect(), name="stt_reconnect", owner="call")
 
     # -- barge-in pause/confirm/commit ---------------------------------------
     #
-    # VAD evidence alone never kills a turn (live-hit 2026-08-20/21: a stuck
-    # "speech" state with zero transcripts aborted mid-tool generations and
-    # left dead air). Speech-start PAUSES the sender — reversible, the engine
-    # turn and TTS synthesis keep running; only a non-empty FINAL transcript
-    # commits (cancels TTS + aborts the turn, via the transcript consumers'
-    # choke points in turn.py). An episode that never produces words resumes
+    # VAD evidence alone never kills a turn (a stuck "speech" state with zero
+    # transcripts aborted mid-tool generations and left dead air).
+    # Speech-start PAUSES the sender — reversible, the engine turn and TTS
+    # synthesis keep running; only a non-empty FINAL transcript commits
+    # (cancels TTS + aborts the turn, via the transcript consumers' choke
+    # points in turn.py). An episode that never produces words resumes
     # playback where it froze.
 
     def _speech_evidence(self) -> bool:
         """ANY sign the current "speech" is producing text: a live partial, a
         finalized-but-undrained provider queue entry (mid-speech is_finals
         CLEAR the partial — the queue is where a long utterance's proof
-        lives; live-hit 2026-08-24: missing it resumed the reply over a
-        mid-sentence caller), a queued dispatch, or accumulated segments."""
+        lives: missing it resumed the reply over a mid-sentence caller), a
+        queued dispatch, or accumulated segments."""
         return (
             bool(self.state._queued_speech)
             or bool(self.state._turn_segments)
@@ -826,11 +825,10 @@ class PlaybackMixin:
                 # real (long) episode whose final just landed — the restart
                 # re-stamped the episode clock, but those words are the
                 # commit evidence; discarding them here would resume the
-                # reply over a confirmed sentence (audit B2, 2026-08-24).
-                # Fall through to normal processing instead. A pause whose
-                # ONLY episode was short keeps the ack rule: "ok"/"ναι"
-                # over playback is ignored even when its final beat the
-                # gate.
+                # reply over a confirmed sentence. Fall through to normal
+                # processing instead. A pause whose ONLY episode was short
+                # keeps the ack rule: "ok"/"ναι" over playback is ignored
+                # even when its final beat the gate.
                 logger.info(
                     "[%s] Barge-in: short episode "
                     "(%.2fs) but a long episode's final is "
@@ -882,11 +880,11 @@ class PlaybackMixin:
     async def _pause_confirm_expire(self) -> None:
         """Evidence-aware monitor for a pause that never resolves.
 
-        Replaces the single-shot wall-clock backstop (live-hit 2026-08-24:
-        it resumed the reply over a mid-sentence caller at expiry — a long
-        utterance whose first phrase Deepgram had already finalized looked
-        exactly like phantom VAD, because the old evidence tuple missed the
-        provider QUEUE). Policy, sampled every 0.25 s:
+        Replaces the single-shot wall-clock backstop (it resumed the reply
+        over a mid-sentence caller at expiry — a long utterance whose first
+        phrase Deepgram had already finalized looked exactly like phantom
+        VAD, because the old evidence tuple missed the provider QUEUE).
+        Policy, sampled every 0.25 s:
 
         - NO speech evidence for ``bargein_confirm_timeout_s`` → phantom:
           heal ``_user_silent`` when VAD is wedged in SPEAKING (the
@@ -1057,15 +1055,15 @@ class PlaybackMixin:
                     self.state._aborted_turn_text = self.state._parallel_llm_text
                 self.state._parallel_llm_text = ""
 
-        # Interrupt-style upstream abort (duplex chat attach + WS-proxy
-        # CLI/Codex routes): the token loop may be parked on an empty frame
-        # queue (silent tool run) and never notice _utterance_cancelled — the
-        # abort unwinds the turn server-side so 'done' arrives and everything
-        # drains. Erase-style clients (Direct) keep the llm-loop abort path,
-        # which owns the transcript refold; a stale abort is a server no-op.
-        # Gated on turn liveness: a commit that lands AFTER the engine turn
-        # finished (audio was still playing/paused) must not fire a
-        # session-scoped abort that could kill an unrelated queued turn.
+        # The talk-over told upstream (every proxy route and the dashboard's
+        # voice): the token loop may be parked on an empty frame queue (a
+        # silent tool run) and never notice _utterance_cancelled. The proxy
+        # answers the abort with the cut turn's 'done' at once, so everything
+        # drains while the agent's turn goes on. An erase-style client keeps
+        # the llm-loop abort path, which owns the transcript refold; a stale
+        # abort is a server no-op. Gated on turn liveness: a commit that lands
+        # after the engine turn finished (audio was still playing or paused)
+        # has no turn to end.
         if (getattr(self.llm, "supports_abort", False)
                 and not getattr(self.llm, "abort_erases_turn", True)
                 and getattr(self.llm, "turn_in_flight", True)):

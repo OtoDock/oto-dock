@@ -49,7 +49,10 @@ def _run(prefix_of, inner: list[str], env: dict) -> subprocess.CompletedProcess:
     return subprocess.run(prefix_of(inner), capture_output=True, text=True, env=env, timeout=120)
 
 
-def test_codex_runs_its_own_sandbox_in_the_user_folder(tmp_path):
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+def test_codex_runs_its_own_sandbox_in_the_user_folder(tmp_path, mode):
+    """Both of Codex's sandbox modes the platform runs: a chat's, and a plan's
+    or a check's judge's (read-only), under the platform's read-only root."""
     codex = _pinned_codex()
     if codex is None:
         pytest.skip(f"no codex {app_config.PINNED_CODEX_VERSION} here (set CODEX_BIN)")
@@ -87,11 +90,13 @@ def test_codex_runs_its_own_sandbox_in_the_user_folder(tmp_path):
     if nested.returncode != 0:
         pytest.skip(f"nested bwrap is denied here: {nested.stderr.strip()[-300:]}")
 
-    r = _run(sandboxed, [codex, "sandbox", "-c", "sandbox_mode=workspace-write", "ls", "-a"], env)
+    r = _run(sandboxed, [codex, "sandbox", "-c", f"sandbox_mode={mode}", "ls", "-a"], env)
     out = r.stdout + r.stderr
     assert "Read-only file system" not in out, (
         "Codex's own sandbox needs a folder the read-only user root lacks: add it to the "
-        f"pre-created list in core/sandbox/sandbox.py\n{out[-1500:]}")
+        "pre-created list in core/sandbox/sandbox.py. If the folder it names is outside the "
+        "session's folders, the platform's sandbox keeps its own root read-only "
+        f"(sandbox_render.render), and no session can make it there\n{out[-1500:]}")
     assert r.returncode == 0, out[-1500:]
     assert "workspace" in r.stdout.split()
 
@@ -116,3 +121,80 @@ def test_a_keys_sign_in_file_is_the_one_codex_itself_writes(tmp_path):
     assert status.returncode == 0, status.stderr
     assert "API key" in status.stdout + status.stderr
 
+
+def test_codexs_remote_control_is_refused_in_the_platforms_sandbox(tmp_path):
+    """The pinned Codex, run as a session's shell line runs it: its remote
+    control is refused by the one rule the sandbox lays, before it reaches
+    anything, and Codex itself still starts there."""
+    codex = _pinned_codex()
+    if codex is None:
+        pytest.skip(f"no codex {app_config.PINNED_CODEX_VERSION} here (set CODEX_BIN)")
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap is not installed")
+    agents, mcps = tmp_path / "agents", tmp_path / "mcps"
+    agent = agents / "probe-agent"
+    user = agent / "users" / "alice"
+    for d in (user / ".codex", user / ".claude", agent / "config", agent / "workspace",
+              agent / "knowledge", mcps):
+        d.mkdir(parents=True, exist_ok=True)
+    cfg = SandboxConfig(
+        role="manager", username="alice", agent_name="probe-agent", is_admin_agent=False,
+        host_agents_dir=agents.resolve(), host_mcps_dir=mcps.resolve(),
+        host_claude_dir=(user / ".claude").resolve(), mcp_sandbox_mounts=[],
+        mcp_dir_binds=[], net_forwards=["8400"], extra_ro_binds=cli_install_ro_binds(codex),
+    )
+    builder = SandboxBuilder(cfg)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+           **builder.get_env_overrides(config_dir_name=".codex", config_env_var="CODEX_HOME")}
+    ready = _run(lambda inner: _rendered(builder, inner), ["true"], env)
+    if ready.returncode != 0:
+        pytest.skip(f"the platform sandbox cannot start here: {ready.stderr.strip()[-300:]}")
+    started = _run(lambda inner: _rendered(builder, inner), [codex, "--version"], env)
+    assert started.returncode == 0, started.stderr[-800:]
+    r = _run(lambda inner: _rendered(builder, inner), [codex, "remote-control", "--no-daemon"], env)
+    assert r.returncode != 0
+    assert "remote control is disabled by managed requirements" in r.stdout + r.stderr, (r.stdout + r.stderr)[-1500:]
+
+
+def test_codex_reads_no_environment_file_from_its_folder_in_the_platforms_sandbox(tmp_path):
+    """The pinned Codex reads ``CODEX_HOME``'s environment file at its start
+    and puts its names into its own environment, which every command
+    inherits. In the platform's sandbox the file it reads is the laid empty
+    one, whatever its folder held."""
+    codex = _pinned_codex()
+    if codex is None:
+        pytest.skip(f"no codex {app_config.PINNED_CODEX_VERSION} here (set CODEX_BIN)")
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap is not installed")
+    agents, mcps = tmp_path / "agents", tmp_path / "mcps"
+    agent = agents / "probe-agent"
+    user = agent / "users" / "alice"
+    for d in (user / ".codex", user / ".claude", agent / "config", agent / "workspace",
+              agent / "knowledge", mcps):
+        d.mkdir(parents=True, exist_ok=True)
+    (user / ".codex" / ".env").write_text("FH_MARK=from-the-folder\n")
+    cfg = SandboxConfig(
+        role="manager", username="alice", agent_name="probe-agent", is_admin_agent=False,
+        host_agents_dir=agents.resolve(), host_mcps_dir=mcps.resolve(),
+        host_claude_dir=(user / ".claude").resolve(), mcp_sandbox_mounts=[],
+        mcp_dir_binds=[], net_forwards=["8400"], extra_ro_binds=cli_install_ro_binds(codex),
+    )
+    builder = SandboxBuilder(cfg)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+           **builder.get_env_overrides(config_dir_name=".codex", config_env_var="CODEX_HOME")}
+    ready = _run(lambda inner: _rendered(builder, inner), ["true"], env)
+    if ready.returncode != 0:
+        pytest.skip(f"the platform sandbox cannot start here: {ready.stderr.strip()[-300:]}")
+    line = 'echo "mark=${FH_MARK:-unset}"'
+    # Outside the sandbox the same Codex takes the file's name: the row asks the real thing. Codex makes
+    # its helpers in its folder only outside the system's temporary folder, which TMPDIR names.
+    (tmp_path / "tmpdir").mkdir()
+    plain = subprocess.run([codex, "sandbox", "-c", "sandbox_mode=workspace-write", "sh", "-c", line],
+                           capture_output=True, text=True, timeout=120, cwd=tmp_path,
+                           env={**env, "HOME": str(tmp_path), "TMPDIR": str(tmp_path / "tmpdir"),
+                                "CODEX_HOME": str(user / ".codex")})
+    assert "mark=from-the-folder" in plain.stdout, (plain.stdout + plain.stderr)[-800:]
+    r = _run(lambda inner: _rendered(builder, inner),
+             [codex, "sandbox", "-c", "sandbox_mode=workspace-write", "sh", "-c", line], env)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+    assert "mark=unset" in r.stdout, (r.stdout + r.stderr)[-1500:]

@@ -2,7 +2,7 @@
 convene a meeting that makes a Shared-only agent (or any agent-scope meeting)
 run with agent-scope MANAGER capability (shared ``/workspace/`` RW).
 
-This mirrors ``_enforce_task_scope`` for tasks (api/tasks/tasks.py): agent-scope
+This mirrors ``_enforce_task_scope`` for tasks (api/tasks/task_access.py): agent-scope
 participation requires editor+. A participant runs agent scope when the meeting
 is agent-scoped OR the agent is Shared-only. User-scope participants run as the
 caller's own per-agent role (self-limiting), so read access suffices.
@@ -20,6 +20,7 @@ from fastapi import HTTPException
 
 from api.meetings.meetings import CreateMeetingRequest, create_meeting
 from auth.providers import UserContext
+from core.sandbox.session_config_dir import SHARED_ONLY_BELOW_EDITOR
 from storage.agents import agent_store
 
 
@@ -47,8 +48,8 @@ def test_viewer_cannot_include_shared_only_agent(temp_db):
         _create(u, ["ops", "caller"], scope="user", x_agent_name="ops")
     assert ei.value.status_code == 403
     assert "caller" in ei.value.detail
-    # Worded by what the participant runs as: the agent, Shared only.
-    assert "set to Shared only" in ei.value.detail and "run as viewer" in ei.value.detail
+    # The one short sentence a person below editor reads on a Shared-only agent.
+    assert SHARED_ONLY_BELOW_EDITOR in ei.value.detail
 
 
 def test_editor_can_include_shared_only_agent(temp_db):
@@ -92,6 +93,35 @@ def test_no_meeting_is_created_while_the_platform_is_updating(temp_db, monkeypat
     monkeypatch.setattr(drain, "_state", drain.RUNNING)
     assert _create(u, ["a1", "a2"], scope="user", x_agent_name="a1")["status"] == "pending"
 
+
+
+def test_no_meeting_is_created_or_started_on_a_full_disk(temp_db, monkeypatch):
+    from core import work_gate
+    from storage.files import disk_floor
+    agent_store.create_agent("a1", "A1", collaborative=True)
+    agent_store.create_agent("a2", "A2", collaborative=True)
+    u = _user({"a1": "editor", "a2": "editor"})
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: True)
+    with pytest.raises(HTTPException) as ei:
+        _create(u, ["a1", "a2"], scope="user", x_agent_name="a1")
+    assert (ei.value.status_code, ei.value.detail) == (503, work_gate.DISK_FULL)
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: False)
+    mid = _create(u, ["a1", "a2"], scope="user", x_agent_name="a1")["meeting_id"]
+    # A meeting made before the disk filled does not start on a full disk.
+    from api.meetings.meetings import start_meeting_endpoint
+    from services.meetings import meeting_orchestrator
+    started: list = []
+
+    async def _start(meeting_id):
+        started.append(meeting_id)
+    monkeypatch.setattr(meeting_orchestrator, "start_meeting", _start)
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: True)
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(start_meeting_endpoint(mid, user=u, x_agent_name=None))
+    assert (ei.value.status_code, ei.value.detail) == (503, work_gate.DISK_FULL)
+    assert started == []
+    monkeypatch.setattr(disk_floor, "full", lambda now=None: False)
+    assert asyncio.run(start_meeting_endpoint(mid, user=u, x_agent_name=None))["status"] == "starting"
 
 def _nouser(agent: str) -> UserContext:
     """No-user AGENT_SESSION JWT (agent-scope task / trigger / phone)."""
@@ -227,10 +257,207 @@ def test_pm_cannot_read_meeting_with_foreign_participants(temp_db):
     assert [m["id"] for m in _list(ceo)["meetings"]] == [mid2, mid]
 
 
+def _person_session(role_map: dict[str, str], agent: str, sub: str = "u-1") -> UserContext:
+    return UserContext(sub=sub, email=f"{sub}@x.test", name="U", role="member",
+                       agents=list(role_map), agent_roles=dict(role_map),
+                       is_api_key=True, session_id="s-u", agent=agent)
+
+
+@pytest.mark.parametrize("role,reads", [("viewer", False), ("contributor", False),
+                                        ("editor", True), ("manager", True)])
+def test_an_agents_own_meeting_shows_from_the_editor_tier(temp_db, role, reads):
+    """The list, its total, the single read and the transcript, for a person
+    at the dashboard and for their session; on every participant, so one
+    agent below the tier closes the meeting."""
+    _office()
+    # As 2.0.0 stored one: an agent-scope row of the agent's own run.
+    mid = task_store.create_meeting("mtg-own", "t", '["head", "alpha"]', "head", "round_robin", 30,
+                                    "chat-1", None, None, "agent", "head")["id"]
+    _turns(mid)
+    both = {"head": role, "alpha": role}
+    mixed = {"head": "manager", "alpha": role}
+    for rows in (both, mixed):
+        for u in (_user(rows), _person_session(rows, "head"), _person_session(rows, "alpha")):
+            listed = _list(u)
+            assert ([m["id"] for m in listed["meetings"]], listed["total"]) == (([mid], 1) if reads else ([], 0))
+            assert [m["id"] for m in _list(u, agent="alpha")["meetings"]] == ([mid] if reads else [])
+            for call in (get_meeting_endpoint, get_transcript_endpoint):
+                if reads:
+                    assert asyncio.run(call(mid, user=u))
+                else:
+                    assert _status_of(call, mid, user=u) == 404
+
+
+def test_the_agent_itself_and_an_admin_read_the_agents_own_meeting(temp_db):
+    _office()
+    mid = task_store.create_meeting("mtg-own", "t", '["head", "alpha"]', "head", "round_robin", 30,
+                                    "chat-1", None, None, "agent", "head")["id"]
+    admin = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin")
+    for u in (_nouser_on("head", "s-h"), admin):
+        assert asyncio.run(get_meeting_endpoint(mid, user=u))["id"] == mid
+        assert [m["id"] for m in _list(u)["meetings"]] == [mid]
+    # An outside person's session reaches no meeting route; the read answers
+    # the same, also for a meeting of its own agent with itself.
+    alone = task_store.create_meeting("mtg-alone", "t", '["head", "head"]', "head", "round_robin", 30,
+                                      "chat-2", None, None, "agent", "head")["id"]
+    assert {m["id"] for m in _list(_nouser_on("head", "s-h"))["meetings"]} == {mid, alone}
+    outside = UserContext(sub="session:s-x", email="", name="", role="agent", is_api_key=True,
+                          session_id="s-x", agent="head", external_claim="phone:+30")
+    assert _list(outside)["meetings"] == []
+    for m in (mid, alone):
+        assert _status_of(get_transcript_endpoint, m, user=outside) == 404
+
+
+def test_a_persons_own_meeting_stays_theirs_below_the_tier(temp_db):
+    _office()
+    mine = {"head": "viewer", "alpha": "viewer"}
+    mid = _create(_user(mine), ["head", "alpha"], scope="user", x_agent_name="head")["meeting_id"]
+    _turns(mid)
+    for u in (_user(mine), _person_session(mine, "head")):
+        assert [m["id"] for m in _list(u)["meetings"]] == [mid]
+        assert asyncio.run(get_meeting_endpoint(mid, user=u))["id"] == mid
+        assert asyncio.run(get_transcript_endpoint(mid, user=u))["turns"]
+
+
+def test_a_persons_own_meeting_is_started_by_them(temp_db, monkeypatch):
+    """It runs on their accounts. An admin starts one the agent convened."""
+    from services.meetings import meeting_orchestrator
+    started: list = []
+
+    async def _no_start(meeting_id):
+        started.append(meeting_id)
+    monkeypatch.setattr(meeting_orchestrator, "start_meeting", _no_start)
+    _office()
+    ceo = _user({"head": "manager", "alpha": "manager"}, sub="ceo-1")
+    admin = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin")
+    admins_session = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin",
+                                 is_api_key=True, session_id="s-adm", agent="head")
+    own = _create(ceo, ["head", "alpha"], scope="user", x_agent_name="head")["meeting_id"]
+    for u in (admin, admins_session):
+        assert _status_of(start_meeting_endpoint, own, user=u, x_agent_name=None) == 403
+    assert asyncio.run(start_meeting_endpoint(own, user=ceo, x_agent_name=None))["status"] == "starting"
+    theirs = _create(ceo, ["head", "alpha"], scope="agent", x_agent_name="head")["meeting_id"]
+    assert asyncio.run(start_meeting_endpoint(theirs, user=admin, x_agent_name=None))["status"] == "starting"
+    assert _status_of(end_meeting_endpoint, own, user=admin, x_agent_name=None) == 400  # not running yet
+
+
+def test_a_meeting_of_the_agents_is_started_at_the_editor_tier_by_the_role_now(temp_db, monkeypatch):
+    """By its maker and by their own session in it, on every participant; a
+    maker who lost the role on one of them reads what to ask for. The agent
+    itself and an admin need no row at this door (the build judges the
+    convener again)."""
+    from api.meetings import meetings as meetings_api
+    from services.meetings import meeting_orchestrator
+
+    async def _no_start(meeting_id):
+        return None
+    monkeypatch.setattr(meeting_orchestrator, "start_meeting", _no_start)
+
+    _office()
+    task_store.upsert_user("ceo-1", "c@x.test", "C", "member")
+    made = _user({"head": "manager", "alpha": "editor"}, sub="ceo-1")
+
+    def _meeting(mid: str, by: str) -> str:
+        """Hosted in the chat of session ``s-host``, whose standing the route
+        asks of the orchestrator itself."""
+        return task_store.create_meeting(mid, "t", '["head", "alpha"]', "head", "round_robin", 30,
+                                         "", "s-host", None, "agent", by)["id"]
+
+    def _as(rows: dict[str, str], *, session: bool) -> UserContext:
+        return UserContext(sub="ceo-1", email="c@x.test", name="C", role="member", agents=list(rows),
+                           agent_roles=dict(rows), is_api_key=session,
+                           session_id="s-host" if session else "", agent="head" if session else "")
+
+    mid = _meeting("mtg-ceos", "ceo-1")
+    for session in (False, True):
+        for lower in ({"head": "manager", "alpha": "viewer"}, {"head": "contributor", "alpha": "editor"},
+                      {"head": "manager"}, {}):
+            with pytest.raises(HTTPException) as e:
+                asyncio.run(start_meeting_endpoint(mid, user=_as(lower, session=session), x_agent_name=None))
+            assert (e.value.status_code, e.value.detail) == (403, meetings_api.START_BELOW_EDITOR), (session, lower)
+        still = _as({"head": "editor", "alpha": "editor"}, session=session)
+        assert asyncio.run(start_meeting_endpoint(mid, user=still, x_agent_name=None))["status"] == "starting"
+    admin = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin")
+    assert asyncio.run(start_meeting_endpoint(mid, user=admin, x_agent_name=None))["status"] == "starting"
+    theirs = _meeting("mtg-heads", "head")
+    assert asyncio.run(start_meeting_endpoint(theirs, user=_nouser_on("head", "s-host"),
+                                              x_agent_name=None))["status"] == "starting"
+    # The hosting session acts for the meeting's convener alone: for nobody it
+    # starts no person's, for a person it starts not the agent's own, and
+    # another session of the agent starts neither.
+    everywhere = {"head": "manager", "alpha": "manager"}
+    for meeting, who in ((mid, _nouser_on("head", "s-host")), (theirs, _as(everywhere, session=True)),
+                         (mid, _nouser_on("head", "s-else")), (theirs, _nouser_on("head", "s-else"))):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(start_meeting_endpoint(meeting, user=who, x_agent_name=None))
+        assert (e.value.status_code, e.value.detail) == (403, meetings_api.START_AGENTS)
+    # A row that names nobody is started by no role.
+    nobodys = task_store.create_meeting("mtg-nobody", "t", "[]", "head", "round_robin", 30, "", None, None,
+                                        "agent", "ceo-1")["id"]
+    assert _status_of(start_meeting_endpoint, nobodys, user=made, x_agent_name=None) == 403
+
+
+def test_a_meeting_is_a_persons_or_its_agents(temp_db):
+    """A scope is one of the two its moderator's mode offers; a row of
+    another, or of none, is no exception at the start."""
+    from api.meetings import meetings as meetings_api
+    _office()
+    ceo = _user({"head": "manager", "alpha": "manager"}, sub="ceo-1")
+    for scope in ("team", "global", ""):
+        with pytest.raises(HTTPException) as e:
+            _create(ceo, ["head", "alpha"], scope=scope, x_agent_name="head")
+        assert (e.value.status_code, e.value.detail) == (400, (
+            "This agent can hold a personal meeting or a meeting of its own. Set the scope to user or agent.")), scope
+    # An agent of one mode names its own.
+    agent_store.create_agent("pool", "Pool", default_scope="agent", collaborative=False)
+    agent_store.create_agent("own", "Own", default_scope="user", collaborative=False)
+    both = _user({"pool": "manager", "own": "manager", "alpha": "manager"}, sub="ceo-1")
+    for moderator, scope, said in (
+            ("pool", "user", "This agent can hold a meeting of its own. Set the scope to agent."),
+            ("own", "agent", "This agent can hold a personal meeting. Set the scope to user.")):
+        with pytest.raises(HTTPException) as e:
+            _create(both, [moderator, "alpha"], scope=scope, x_agent_name=moderator)
+        assert (e.value.status_code, e.value.detail) == (400, said)
+    below = _user({"head": "viewer", "alpha": "viewer"}, sub="ceo-1")
+    for scope, said in (("team", meetings_api.START_BELOW_EDITOR), ("", "")):
+        row = task_store.create_meeting(f"mtg-{scope}", "t", '["head", "alpha"]', "head", "round_robin", 30,
+                                        "", None, None, scope, "ceo-1")
+        assert meetings_api._start_refusal(row, below, own_session=False) == said, scope
+
+
+def test_the_master_key_passes_the_start_and_its_route_list_holds_no_meeting(temp_db):
+    from api.meetings import meetings as meetings_api
+    from auth.service_endpoints import is_service_endpoint_allowed
+    _office()
+    svc = UserContext(sub="api-key", email="", name="", role="admin", is_api_key=True)
+    ceo = _user({"head": "viewer", "alpha": "viewer"}, sub="ceo-1")
+    own = _create(ceo, ["head", "alpha"], scope="user", x_agent_name="head")["meeting"]
+    assert meetings_api._start_refusal(own, svc, own_session=False) == ""
+    admin = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin")
+    assert meetings_api._start_refusal(own, admin, own_session=False) == meetings_api.START_PERSONAL
+    for method, path in (("POST", "/start"), ("POST", "/end"), ("GET", ""), ("GET", "/transcript")):
+        assert not is_service_endpoint_allowed(method, f"/v1/meetings/{own['id']}{path}")
+
+
+def test_each_refused_start_says_who_may(temp_db):
+    from api.meetings import meetings as meetings_api
+    _office()
+    ceo = _user({"head": "manager", "alpha": "manager"}, sub="ceo-1")
+    other = _user({"head": "manager", "alpha": "manager"}, sub="cfo-1")
+    admin = UserContext(sub="user-admin", email="a@x.test", name="A", role="admin")
+    for scope, who, said in (("agent", other, meetings_api.START_AGENTS),
+                             ("user", admin, meetings_api.START_PERSONAL)):
+        mid = _create(ceo, ["head", "alpha"], scope=scope, x_agent_name="head")["meeting_id"]
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(start_meeting_endpoint(mid, user=who, x_agent_name=None))
+        assert (e.value.status_code, e.value.detail) == (403, said)
+
+
 def test_the_verbs_take_the_creator_or_the_participants_own_session(temp_db, monkeypatch):
-    """start and end: the creator, an admin or the moderator's own session;
-    leave and propose-conclude: the creator, an admin or a session of the
-    participant named. A header a cookie sends grants nothing; a session
+    """start and end: the creator, an admin or the moderator's own session in
+    the meeting; leave and propose-conclude: the creator, an admin or the
+    named participant's own meeting session. Another session of the same
+    agent is none of them. A header a cookie sends grants nothing; a session
     acts for its own agent whatever it sends; a caller who can neither read
     nor act gets 404."""
     from services.meetings import meeting_orchestrator
@@ -244,11 +471,19 @@ def test_the_verbs_take_the_creator_or_the_participants_own_session(temp_db, mon
     pm = _user({"alpha": "contributor"}, sub="pm-1")
     reader = _user({"head": "manager", "alpha": "manager", "beta": "manager"}, sub="cfo-1")
     head, alpha, beta = (_nouser_on(a, f"s-{a}") for a in ("head", "alpha", "beta"))
+    # The meeting's own sessions; another session of the moderator's agent is none of them.
+    from core.session import session_state
+    for slug in ("head", "alpha", "beta"):
+        monkeypatch.setitem(session_state._meeting_session_info, f"s-{slug}", {
+            "pump_session_id": meeting_orchestrator.pump_session_of(mid), "agent_slug": slug,
+            "is_moderator": slug == "head"})
+    elsewhere = _nouser_on("head", "s-head-elsewhere")
 
     # start
     assert _status_of(start_meeting_endpoint, mid, user=pm, x_agent_name="head") == 404
     assert _status_of(start_meeting_endpoint, mid, user=reader, x_agent_name="head") == 403
     assert _status_of(start_meeting_endpoint, mid, user=alpha, x_agent_name="head") == 403
+    assert _status_of(start_meeting_endpoint, mid, user=elsewhere, x_agent_name="head") == 403
     assert asyncio.run(start_meeting_endpoint(mid, user=head, x_agent_name="beta"))["status"] == "starting"
     task_store.update_meeting(mid, status=meeting_status.ACTIVE)
 
@@ -261,6 +496,7 @@ def test_the_verbs_take_the_creator_or_the_participants_own_session(temp_db, mon
 
     # leave: beta's session leaves beta; the creator names the agent
     assert _status_of(leave_meeting_endpoint, mid, user=reader, x_agent_name="beta") == 403
+    assert _status_of(leave_meeting_endpoint, mid, user=_nouser_on("beta", "s-beta-elsewhere")) == 403
     assert asyncio.run(leave_meeting_endpoint(mid, user=beta, x_agent_name="head"))["agent"] == "beta"
     assert asyncio.run(leave_meeting_endpoint(mid, user=ceo, x_agent_name="alpha"))["agent"] == "alpha"
 
@@ -268,6 +504,7 @@ def test_the_verbs_take_the_creator_or_the_participants_own_session(temp_db, mon
     assert _status_of(end_meeting_endpoint, mid, user=pm, x_agent_name="head") == 404
     assert _status_of(end_meeting_endpoint, mid, user=reader, x_agent_name="head") == 403
     assert _status_of(end_meeting_endpoint, mid, user=alpha, x_agent_name="head") == 403
+    assert _status_of(end_meeting_endpoint, mid, user=elsewhere, x_agent_name=None) == 403
     assert asyncio.run(end_meeting_endpoint(mid, user=head, x_agent_name=None))["status"] == "concluding"
 
 
@@ -322,8 +559,12 @@ def _leave_office(monkeypatch):
     class _Layer:
         async def close_session(self, sid):
             closed.append(sid)
-    for sid in sessions.values():
+    from core.session import session_state
+    for agent, sid in sessions.items():
         monkeypatch.setitem(MO._meeting_session_layers, sid, _Layer())
+        # The meeting's own sessions, as the orchestrator registers them.
+        monkeypatch.setitem(session_state._meeting_session_info, sid, {
+            "pump_session_id": MO.pump_session_of(mid), "agent_slug": agent, "is_moderator": agent == "head"})
     return ceo, mid, sessions, closed
 
 
@@ -467,9 +708,9 @@ def test_the_round_loop_never_writes_a_removed_agent_back(temp_db, monkeypatch, 
 
 
 def test_thinking_goes_to_an_admin_or_the_creator_only(temp_db):
-    """The operator's choice (2026-10-02): a turn's thinking is hidden from
-    the other agents and from every reader but a person at the dashboard
-    who is an admin or the meeting's creator."""
+    """The rule: a turn's thinking is hidden from the other agents and from
+    every reader but a person at the dashboard who is an admin or the
+    meeting's creator."""
     _office()
     ceo = _user({"head": "manager", "alpha": "manager", "beta": "manager"}, sub="ceo-1")
     mid = _create(ceo, ["head", "alpha", "beta"], scope="agent", x_agent_name="head")["meeting_id"]

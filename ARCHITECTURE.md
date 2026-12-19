@@ -12,8 +12,10 @@ documented at [docs.otodock.io](https://docs.otodock.io).
 - **The proxy** is the platform core, in `proxy/`. It is a FastAPI
   application on Python 3.13. It owns sessions, the security model,
   scheduling, MCP wiring and files, and it serves the built dashboard.
-  It starts no session, tool or build itself. Every Claude Code and Codex
-  session runs on a compute machine or on a paired computer.
+  It starts no engine process and no stdio tool program itself, and it builds
+  no tool package. Every Claude Code and Codex session runs on a compute
+  machine or on a paired computer. The direct engine's sessions are held in
+  the proxy's own process, and the proxy starts the container MCPs.
   PostgreSQL is the only service it requires. Its entry point is
   `proxy/app.py`. Startup lives in `proxy/startup.py`, the periodic sweeps in
   `proxy/startup_sweeps.py` and shutdown in `proxy/startup_shutdown.py`. The proxy
@@ -24,7 +26,8 @@ documented at [docs.otodock.io](https://docs.otodock.io).
   19, Vite, TypeScript and Tailwind 4. Its entry point is
   `dashboard/src/main.tsx`. It calls the proxy's REST API under `/v1/`. One
   websocket, `/ws/dashboard`, carries the chat and the live state. Voice uses
-  three more: `/ws/audio/stt`, `/ws/audio/tts` and `/ws/duplex`.
+  two more: `/ws/audio/stt` and `/ws/duplex`. Text to speech comes over REST,
+  from `/v1/audio/tts/synthesize`.
 - **The Android app** is a Capacitor shell around the built dashboard, in
   `dashboard/android/`. It adds native push, alarms and a location bridge. It
   runs the same dashboard over the same sockets, against the server address
@@ -50,9 +53,10 @@ documented at [docs.otodock.io](https://docs.otodock.io).
   `/ws/phone-management` for its configuration, `/ws/phone` for each call and
   `/ws/duplex-engine/{id}` for voice in the dashboard. Its own page is
   [`phone/README.md`](phone/README.md).
-- **The audio package** is `oto-audio`, in `audio/`. Speech to text, text to
-  speech, voice activity and turn detection sit behind one provider registry.
-  The registry is `audio/providers/registry.py`. The package is a library.
+- **The audio package** is `oto-audio`, in `audio/`. Speech to text and text
+  to speech sit behind one provider registry, `audio/providers/registry.py`.
+  Voice activity and turn detection are modules of their own, in
+  `audio/providers/vad/` and `audio/providers/turn/`. The package is a library.
   The proxy imports it for chat audio, and the phone service imports it with
   its `localmodels` extra.
 - **The first-party MCPs** live in `mcps/custom/`, one MCP server per folder.
@@ -61,8 +65,9 @@ documented at [docs.otodock.io](https://docs.otodock.io).
   `mcps/_shared/`. A stdio MCP's program runs beside its session: in the
   session's sandbox on a compute machine, as a plain process on a paired
   computer. By default it starts at the agent's first call. A container MCP runs beside the
-  proxy and stops when nobody uses it. An MCP calls back to the proxy over
-  HTTP with the session's token.
+  proxy and stops when nobody uses it. A stdio MCP calls back to the proxy
+  over HTTP with the session's token. A container MCP calls back with a token
+  of its own kind, good for the file callbacks alone.
 - **The catalogs** install at run time, through `proxy/services/community/`.
   Each kind has its schema beside the manifest one:
   `mcps/agent-template.schema.json` (an agent template's folder, read as one
@@ -93,8 +98,10 @@ documented at [docs.otodock.io](https://docs.otodock.io).
   compute machine runs beside that proxy as a unit of its own,
   `proxy/compute.service`.
 
-Every pinned version lives in one place, `VERSIONS.md`. That covers the
-runtimes, the images, the engine CLIs and the satellite.
+The pinned versions of the shared toolchain live in one place,
+`VERSIONS.md`: the runtimes, the Docker base images and the engine CLIs. It
+also mirrors the satellite's version, which `satellite/config.py` sets.
+Library versions live in each component's lockfile.
 
 ## One message, end to end
 
@@ -114,7 +121,10 @@ happens, then where it happens in the code.
    `proxy/ws/wire_events.py`.
 2. **Receive.** When no turn is streaming, the proxy hands the frame to the
    send path. While a turn is streaming, the dispatcher steers the message
-   into that turn or queues it in the chat's input queue.
+   into that turn or queues it in the chat's input queue. On a chat several
+   people use, a turn belongs to one person from its start to its end. A
+   message from anyone else is refused with a sentence that names that
+   person, which `proxy/core/session/turn_holder.py` writes.
    `ws_dashboard_handler` in `proxy/ws/dashboard.py` keeps one
    `DashboardConnection` per socket. The dispatcher in
    `proxy/ws/dashboard_dispatch.py` routes the frame. The send path is
@@ -124,9 +134,9 @@ happens, then where it happens in the code.
    cap. Then it writes the person's message through the chat's ordered
    writer, which keeps one lane per chat. The writer is
    `proxy/core/events/chat_writer.py`.
-4. **Find or start a session.** Every start goes through one function,
-   `_create_or_resume_session`, except the pre-warm a new chat gets before
-   its first message. The function builds the session's configuration and
+4. **Find or start a session.** Every start from the dashboard's socket goes
+   through one function, `_create_or_resume_session`, except a pre-warm.
+   Tasks, calls and meetings start their sessions through their own code. The function builds the session's configuration and
    prompt, takes a slot from the admission gate, resolves the engine and
    starts it. The function lives in the warmup controller's spawn half,
    `proxy/ws/dashboard_warmup_spawn.py`. The configuration and the prompt come from
@@ -152,11 +162,14 @@ happens, then where it happens in the code.
    The sandbox is bubblewrap in its own network namespace. That namespace
    reaches the public internet but not the host, the local network or the
    cloud metadata address. The only local doors it opens are the proxy's
-   port and the hosts the session's MCPs and local models need. The hook
+   port, the credential exit's port and the hosts the session's MCPs and
+   local models need. The hook
    scripts are written into the session's config folder first. Codex has
    the same shape around a `codex app-server` daemon. The CLI layer is
-   `CLIExecutionLayer`, in `proxy/core/layers/cli/layer.py`. The plan is
-   `ClaudeSpawn`, in `proxy/core/layers/cli/spawn.py`. The sandbox's
+   `CLIExecutionLayer`, in `proxy/core/layers/cli/layer.py`. The plan is a
+   `SpawnPlan`, in `proxy/core/engine_records.py`. `ClaudeSpawn`, in
+   `proxy/core/layers/cli/spawn.py`, builds its command line and
+   environment. The sandbox's
    description is `proxy/core/sandbox/sandbox.py`, and its one render is
    `proxy/core/sandbox/sandbox_render.py`.
 7. **Run the turn.** A producer holds the session's lock and iterates the
@@ -204,12 +217,15 @@ are the same. The remote layer is `RemoteExecutionLayer`, in
   `get_execution_layer`, `find_layer_for_session` and the capabilities the
   dashboard reads. Among the modules beside it in `proxy/core/session/`
   are these:
-  - `session_state.py` holds the module-level session state.
+  - `session_state.py` holds the module-level session state. Its pieces
+    sit in `state/`, such as the sub-agent registry and the liveness tables.
   - `session_kind.py` names the session kinds: dashboard, phone, task,
     meeting, trigger, internal and app.
   - `visibility.py` holds the agent visibility modes.
-- **The execution layer.** `ExecutionLayer` is the base every engine
-  implements. Its methods start a session, send a turn, abort, steer and
+- **The execution layer.** `Engine` is the base every engine implements, in
+  `proxy/core/engine.py`. `ExecutionLayer` extends it for a layer that holds
+  sessions: the remote layer and the direct engine's layer.
+  `ExecutionLayer`'s methods start a session, send a turn, abort, steer and
   compact. A start is given an `AgentConfig`. `ExecutionLayer` is in
   `proxy/core/execution_layer.py`, `AgentConfig` in
   `proxy/core/engine_records.py`.
@@ -226,12 +242,16 @@ are the same. The remote layer is `RemoteExecutionLayer`, in
   - `proxy/core/layers/providers/` holds the direct engine's provider
     adapters.
 - **Remote placement.** `proxy/core/remote/` holds the remote layer and the
-  satellite connection. An engine's remote specifics sit behind its
+  satellite connection, the connection's pieces in `connection/` and the file
+  sync's in `sync/`. An engine's remote specifics sit behind its
   `RemoteEngineAdapter`. Claude Code's adapter is
   `proxy/core/layers/cli/remote.py`. Codex's is
   `proxy/core/layers/codex/remote.py`.
 - **Admission.** `proxy/core/concurrency.py` reserves memory for each
-  session. It vetoes a start when the host is short of memory.
+  session a compute machine runs. It vetoes a start when that machine's own
+  report shows it short of memory. A paired computer's sessions reserve
+  nothing there. A new start on one is checked against the memory its
+  satellite reports.
 
 ### Events and the stream
 
@@ -261,24 +281,32 @@ are the same. The remote layer is `RemoteExecutionLayer`, in
     its way out. A paired macOS or Windows computer gets the token itself,
     for that command alone. The helper asks with the session's command-line
     token, which the shell holds and no MCP server is given.
+  - `start_context.py` runs at a session's start. It adds the data that
+    changes between starts, such as memory and notes.
+  - `session_text.py` gives a resumed Codex thread its session's text once.
+  - `usage_report.py` is Claude Code's status line command. It tells the
+    proxy the account's usage windows.
 - **The decision.** The gate posts to `/v1/hooks/permission`. There,
   `decide_tool_permission` is the single authority. It checks the path
   policy and the revocations first. Then it applies the session's permission
-  mode: ask, auto, don't ask or plan, or the unattended mode of a task or a
-  call. In auto it allows reads, edits and the safe tools, and leaves the rest
+  mode: ask, auto, don't ask or plan, the unattended mode of a task or a
+  call, or the read-only mode of a check's judge. In auto it allows reads, edits and the safe tools, and leaves the rest
   to the engine's own reviewer. The modes live in
   `proxy/core/permission_modes.py`, the route in
   `proxy/api/hooks/permission.py`.
 - **The path policy.** `proxy/auth/path_policy.py` decides what a session may
   read and write, by role, scope and placement.
-- **The floor.** `proxy/auth/path_shell.py` refuses catastrophic commands for
-  every role on every host, an admin included. It holds on every engine,
-  mode and placement:
+- **The floor.** The command gate, `proxy/auth/path_shell.py`, refuses
+  catastrophic commands for every role on every host, an admin included. The
+  patterns it refuses are in `proxy/auth/path_shell_floor.py` and, for
+  PowerShell, in `proxy/auth/path_shell_powershell.py`. The floor holds
+  on every engine, mode and placement:
   - On Claude Code, the hook enforces it.
   - On Codex, the hook enforces it on every call, and the approval bridge
     on what crosses Codex's sandbox. The bridge is
     `proxy/core/layers/codex/codex_approvals.py`.
-  - On the direct engine, its built-in tools enforce it.
+  - The direct engine has no shell tool. Its built-in file tools apply the
+    path policy themselves.
   - On a satellite, the hooks the satellite runs enforce it.
 
 ### Callers, tokens and agent folders
@@ -317,8 +345,10 @@ are the same. The remote layer is `RemoteExecutionLayer`, in
   `/v1/mcp-gateway/{mcp}/...`. The session never sees that credential. A
   satellite runs its own twin of the gateway for machine sessions.
 - **Installs.** `proxy/services/mcp/mcp_installer.py` installs a package's
-  environment. `proxy/services/mcp/docker_manager.py` runs the container
-  MCPs.
+  environment, on the machine that builds the tool.
+  `proxy/services/mcp/docker_manager.py` runs the compose commands of the
+  container MCPs. `proxy/services/containers/` wakes a container at its
+  first call and puts it to sleep when it is idle.
 
 ### Storage
 
@@ -383,7 +413,7 @@ The host OS table is a twin instead. The proxy defines it in
   `core`, `services` and `configuration` never import `api` or `ws`. A few shared vocabulary
   modules may be imported from anywhere.
   `proxy/tests/core/test_import_layers.py` enforces these rules.
-  No upward import is left since 1.9.0. A lower layer that needs a higher
+  No upward import is left. A lower layer that needs a higher
   one's work takes a value passed in, or calls a function the higher layer
   registers at startup.
   `proxy/core/execution_layer.py` is a leaf that every side may import.
@@ -428,6 +458,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `mcps/` | first-party MCP servers, shared helpers, the catalog's installed skill packages |
 | `phone/` | phone-call service: telephony, STT/TTS pipeline, proxy client |
 | `proxy/` | FastAPI backend, the platform core |
+| `render-browser/` | the render browser's image: a small container that draws one app page and reaches only OtoDock |
 | `rig/` | the end-to-end test rig: a fresh install, the scripted and live layers, the claims, the upgrade run, the scripted model server |
 | `satellite/` | remote-machine agent (Windows / Linux / macOS) |
 | `scripts/` | install and operations scripts, and the writing check every repository runs (prose/) |
@@ -445,7 +476,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | Directory | What it holds |
 |---|---|
 | `dashboard/android/` | the Capacitor Android app that wraps the dashboard |
-| `dashboard/build/` | build helpers vite.config.ts imports (precompression, the build id) |
+| `dashboard/build/` | build helpers vite.config.ts imports (precompression, the build id, the PDF viewer's engine data) |
 | `dashboard/design/` | the design tokens (tokens.json), their generator, the colour lint, the codemod, the reference page, the Figma variables, the mark's masters with their export (brand/) and the settings catalog's generator |
 | `dashboard/ios/` | the Capacitor iOS app that wraps the dashboard (App/ the Xcode project, OtoDockShell/ the shell's rules and their tests) |
 | `dashboard/public/` | static files served as they are (the favicons and logos, the setup page, the boot screen's script) |
@@ -470,6 +501,12 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `dashboard/src/tests/` | vitest suite |
 | `dashboard/src/uikit/` | the widget kit for app pages (built to ui-kit/otodock-widgets.js) |
 
+### `dashboard/src/api/`
+
+| Directory | What it holds |
+|---|---|
+| `dashboard/src/api/wire/` | the wire catalogue's frames by subject, read with api/wireEvents.ts as one catalogue |
+
 ### `dashboard/src/components/`
 
 | Directory | What it holds |
@@ -479,6 +516,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `dashboard/src/components/agents-map/` | the 3D company map |
 | `dashboard/src/components/apps/` | apps and dashboards |
 | `dashboard/src/components/audio/` | voice and dictation UI |
+| `dashboard/src/components/catalog/` | the community catalogs' one card, one install dialog, their panel, mark and groups, and the tools' and skills' shared card |
 | `dashboard/src/components/chat/` | chat surface: messages, input, tool activity |
 | `dashboard/src/components/common/` | shared widgets |
 | `dashboard/src/components/departments/` | departments editor, and the dialog that installs a department set |
@@ -487,10 +525,11 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `dashboard/src/components/notebook/` | the Notebook list the agent page and the department card share |
 | `dashboard/src/components/phone/` | phone call log and settings |
 | `dashboard/src/components/projects/` | delegation projects |
-| `dashboard/src/components/settings/` | the settings shell of User Settings, Agent Settings and Admin: the sidebar, the phone's section list, the section configs, the history trail behind back, and the settings catalog the chat's settings card reads |
+| `dashboard/src/components/settings/` | the settings shell of User Settings, Agent Settings and Admin: the sidebar, the phone's section list, the section configs and the history trail behind back. Also the settings catalog the chat's settings card reads |
 | `dashboard/src/components/sharing/` | the share popover and the shared-with-me surfaces |
 | `dashboard/src/components/ui/` | primitives |
 | `dashboard/src/components/usage/` | usage: the subscription pool cap section and the charts' colours |
+| `dashboard/src/components/viewer/` | the one viewer for pictures and PDFs: zoom, pan and pages |
 | `dashboard/src/components/workspace/` | workspace file browser and previews |
 
 ### `mcps/`
@@ -524,9 +563,9 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `proxy/api/` | HTTP endpoint routers, one subpackage per surface |
 | `proxy/assets/` | static assets the proxy serves |
 | `proxy/auth/` | authentication, path policy, OAuth and webhook providers |
-| `proxy/configuration/` | the parts of config.py behind its facade: the model registry, the system prompt's rendering, the value parsers and the key registry |
+| `proxy/configuration/` | three parts of config.py behind its facade: the model registry, the prompt's rendering, the parsers with the key registry. Also the words of the on/off settings |
 | `proxy/core/` | sessions, sandbox, execution layers, remote execution, events |
-| `proxy/hooks/` | the scripts run inside agent sessions: the permission gate, the tool-result forwarder, the sub-agent and stop trackers, the command-line credential helper |
+| `proxy/hooks/` | the scripts run inside agent sessions: the permission gate, the tool-result forwarder, the sub-agent and stop trackers and the command-line credential helper. Also the start context, the Codex session text and the usage report |
 | `proxy/scripts/` | proxy-side maintenance scripts |
 | `proxy/services/` | business logic, one subpackage per domain |
 | `proxy/storage/` | schema and database access, one sub-package per domain |
@@ -597,7 +636,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 
 | Directory | What it holds |
 |---|---|
-| `proxy/services/agents/` | agent state: the setup state, the offboarding event and its subscribers, Shared-only membership, the repository instruction files lifted into the prompt, the provisioning steps after an agent or a membership commits |
+| `proxy/services/agents/` | agent state: the setup state, the offboarding event and its subscribers, and Shared-only membership. Also the repository instruction files lifted into the prompt, and the provisioning steps after an agent or a membership commits |
 | `proxy/services/apps/` | app storage and rendering, the actions manifest and the platform catalog |
 | `proxy/services/billing/` | licensing, usage accounting |
 | `proxy/services/cards/` | cards in the chat: the words, the action catalog, the draw and the click |
@@ -621,6 +660,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | `proxy/services/scheduler/` | task scheduler and triggers |
 | `proxy/services/scripts/` | the script runner app steps and check scripts share: the local sandbox and the step_run frame |
 | `proxy/services/sharing/` | chat snapshots for shares |
+| `proxy/services/tool_jobs/` | a tool's long call that runs on as a job: its open, its pass, its end, a press's job |
 | `proxy/services/webhooks/` | inbound webhooks |
 
 ### `proxy/storage/`
@@ -628,7 +668,7 @@ checks keep. A pull request that adds a directory leaves the tables to them.
 | Directory | What it holds |
 |---|---|
 | `proxy/storage/agents/` | agents, agent memory, departments, department set installs |
-| `proxy/storage/apps/` | the apps domain's schema (its stores sit one level up, in db_apps and db_app_*) |
+| `proxy/storage/apps/` | the apps domain: its schema and its stores (db_apps, db_app_deliveries, db_app_secrets) |
 | `proxy/storage/automation/` | tasks, triggers, notifications, webhook subscriptions |
 | `proxy/storage/billing/` | subscriptions and usage |
 | `proxy/storage/cards/` | the cards a tool draws and the clicks a person makes |

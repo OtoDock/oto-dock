@@ -173,7 +173,7 @@ def _extract_result_text(tool_result: dict) -> str:
             result_text = _text_blocks(result_text)
         # Read responses nest the body under file.content — without this
         # every Read pill summarized as "empty file" even though the read
-        # returned content (live find 2026-07-11).
+        # returned content.
         if (not isinstance(result_text, str) or not result_text.strip()) \
                 and isinstance(tool_result.get("file"), dict):
             file_content = tool_result["file"].get("content")
@@ -193,7 +193,7 @@ def _extract_result_text(tool_result: dict) -> str:
 
 
 def _extract_summary(tool_name: str, tool_input: dict, result_text: str) -> str:
-    """Extract a one-line summary from the tool result text, by role (the
+    """One line for the result of a call that did not fail, by role (the
     proxy's ``transcript_tool_events.result_summary`` is the same policy)."""
     role = TOOL_ROLES.get(tool_name, "")
 
@@ -223,28 +223,8 @@ def _extract_summary(tool_name: str, tool_input: dict, result_text: str) -> str:
         lines = result_text.count("\n") + 1
         return f"{lines} lines"
 
-    # A write: ok
-    if role == "write":
-        if "error" in result_text.lower()[:100]:
-            first_line = result_text.strip().splitlines()[0] if result_text.strip() else ""
-            return f"error: {first_line[:80]}"
-        return "ok"
-
-    # MCP tools: check for error, otherwise "ok"
-    if tool_name.startswith("mcp__"):
-        if not result_text.strip():
-            return "ok"
-        first_line = result_text.strip().splitlines()[0]
-        if "error" in first_line.lower()[:100]:
-            return f"error: {first_line[:80]}"
-        return "ok"
-
-    # Default
-    if not result_text.strip():
-        return "ok"
-    first_line = result_text.strip().splitlines()[0]
-    if "error" in first_line.lower()[:100]:
-        return f"error: {first_line[:80]}"
+    # A write, an MCP tool, anything else: ok. Whether a call failed is the
+    # engine's word (``_failure_summary``), never a word of its text.
     return "ok"
 
 
@@ -278,20 +258,12 @@ def _tool_command(tool_name: str, tool_input) -> str:
     return cmd[:_COMMAND_MAX]
 
 
-def _is_error_result(tool_result, summary: str) -> bool:
-    """Did this tool call fail?
-
-    Reported to the proxy so the MCP cost engine can skip charging for a failed
-    call (a failed image generation shouldn't cost credits). Prefer the
-    structured MCP error flag; fall back to the summary, which already
-    classifies an ``Error…``-prefixed result as an error — some MCPs (e.g.
-    image-gen) return failures as plain text rather than setting is_error.
-    """
-    if isinstance(tool_result, dict) and (
-        tool_result.get("is_error") or tool_result.get("isError")
-    ):
-        return True
-    return summary.lower().startswith("error")
+def _is_error_result(tool_result) -> bool:
+    """Whether a call Claude Code reports as finished carries the failure
+    flag (an MCP result's). The text decides nothing: a call that worked may
+    say "error" in its first words."""
+    return isinstance(tool_result, dict) and bool(
+        tool_result.get("is_error") or tool_result.get("isError"))
 
 
 # Claude Code's event for a call that failed (a non-zero exit it reads as an
@@ -363,7 +335,7 @@ def main():
             "session_id": session_id,
             "tool_name": tool_name,
             "summary": "",
-            "is_error": _is_error_result(tool_result, ""),
+            "is_error": _is_error_result(tool_result),
             "memory_only": True,
         }).encode()
         req = urllib.request.Request(
@@ -382,10 +354,11 @@ def main():
     tool_name = inp.get("tool_name", "")
     tool_input = inp.get("tool_input", {})
     # The CLI's PostToolUse input carries the result under ``tool_response``
-    # (verified live, CLI 2.1.201); the old ``tool_result`` read matched
-    # nothing, so every headless Claude pill shipped an EMPTY body ("ok"
-    # summaries, no Output section). Keep the legacy key as a fallback. A
-    # failed call's input has no response: its result is the ``error`` text.
+    # (since CLI 2.1.201 at the latest); a ``tool_result`` read alone
+    # matches nothing, and every headless Claude pill ships an EMPTY body
+    # ("ok" summaries, no Output section). Keep the legacy key as a
+    # fallback. A failed call's input has no response: its result is the
+    # ``error`` text.
     tool_result = (_failure_text(inp) if failed
                    else inp.get("tool_response") or inp.get("tool_result") or {})
 
@@ -395,11 +368,11 @@ def main():
         return
 
     result_text = _extract_result_text(tool_result)
-    summary = (_failure_summary(result_text) if failed
+    is_error = failed or _is_error_result(tool_result)
+    summary = (_failure_summary(result_text) if is_error
                else _extract_summary(tool_name, tool_input, result_text))
     if not summary:
         return
-    is_error = failed or _is_error_result(tool_result, summary)
 
     # Cap result content to avoid huge payloads (500 lines or 50KB)
     result_content = result_text

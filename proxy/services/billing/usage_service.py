@@ -8,7 +8,8 @@ from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
-from storage import database as task_store, db_apps
+from storage import database as task_store
+from storage.apps import db_apps
 
 # ---------------------------------------------------------------------------
 # Period calculation helpers
@@ -325,7 +326,7 @@ def get_admin_overview(days: int = 30) -> dict:
             "breakdown": agent_breakdown_by_name.get(a["agent"], []),
         })
 
-    # Unattended spend per app (APPS.md "Handlers"): runs a handler fired,
+    # Unattended spend per app: runs a handler fired,
     # named by the app's title while the row exists.
     apps_usage = []
     for a in task_store.get_usage_by_app(m_start, m_end):
@@ -339,7 +340,7 @@ def get_admin_overview(days: int = 30) -> dict:
             "scope": db_apps.app_scope(app_row.get("username")) if app_row else "gone",
         })
 
-    # Judge spend per check (CHECKS.md "Spend"): the judge runs a check
+    # Judge spend per check: the judge runs a check
     # started, grouped by agent and check.
     checks_usage = [
         {**c, "total_cost": round(float(c.get("total_cost") or 0), 4)}

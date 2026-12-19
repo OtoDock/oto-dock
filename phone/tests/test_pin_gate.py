@@ -91,8 +91,8 @@ async def test_star_clears_the_entry(make_pipeline, fresh_store):
 
 async def test_typeahead_digits_collected_while_prompt_plays(make_pipeline, fresh_store):
     """Digits arriving MID-PROMPT must count — the prompt runs concurrently
-    with the read loop and never blocks collection (audit F8: a sequential
-    prompt would let Twilio's drop-oldest queue eat type-ahead digits)."""
+    with the read loop and never blocks collection (a sequential prompt
+    would let Twilio's drop-oldest queue eat type-ahead digits)."""
     p, conn = _gate_pipeline(make_pipeline, frames=[])  # silent line at start
 
     prompt_playing = asyncio.Event()

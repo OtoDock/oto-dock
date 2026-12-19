@@ -2,26 +2,14 @@
  {
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "the budget is full"
  },
@@ -41,26 +29,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "evicts the most idle: a terminal"
  },
@@ -79,26 +55,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "then the compute machine's Codex session"
  },
@@ -117,26 +81,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "then direct"
  },
@@ -155,26 +107,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "then its Claude Code session"
  },
@@ -187,26 +127,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "only a fresh one left"
  }

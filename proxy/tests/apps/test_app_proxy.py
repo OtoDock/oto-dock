@@ -1,5 +1,4 @@
-"""The proxied routes of a folder app (APPS.md "Proxied routes", "Client
-files", "Viewer identity", "Agents call apps").
+"""The proxied routes of a folder app.
 
 Load-bearing: the routes resolve their caller from the header alone (a
 cookie-only request is refused), the viewer claim reaches the app and the
@@ -119,6 +118,9 @@ class _Echo(BaseHTTPRequestHandler):
         self.send_header("X-App-Custom", "yes")
         self.send_header("Content-Security-Policy", "default-src *")
         self.send_header("Access-Control-Allow-Origin", "https://evil.example")
+        # Words an upstream addresses to a gateway in front of the install.
+        for name in ("X-Accel-Redirect", "X-Accel-Limit-Rate", "X-Accel-Charset", "X-Sendfile"):
+            self.send_header(name, "/internal")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -218,6 +220,8 @@ def test_api_refuses_a_cookie_only_request_and_forwards_the_claim(agent_tree, up
     # Response hygiene: the app's cookie, CSP and CORS never reach the
     # browser; its custom header does; ours are the CORS answer.
     assert "set-cookie" not in r.headers and r.headers["x-app-custom"] == "yes"
+    for name in ("x-accel-redirect", "x-accel-limit-rate", "x-accel-charset", "x-sendfile"):
+        assert name not in r.headers, name
     assert r.headers["access-control-allow-origin"] == "*"
     assert "evil.example" not in str(r.headers)
     # The app's own CSP is dropped; the platform's API default takes its place.
@@ -359,6 +363,22 @@ def test_api_answers_503_in_backoff_404_for_static_and_429_on_bursts(agent_tree,
     codes = [client.get(f"/v1/apps/{row['id']}/api/x", headers=_bearer(tok)).status_code
              for _ in range(12)]
     assert 429 in codes and codes[0] == 200
+
+
+def test_an_outside_person_reads_no_start_failure_of_the_app():
+    """The reason a server is down can carry its own failure, which is its
+    writer's to read: a link's visitor and a caller read one sentence, with
+    the same status, state and wait; a member reads the reason."""
+    e = app_supervisor.AppUnavailable("server/index.ts:3 TypeError: secret is undefined", 5)
+    visitor = app_proxy.Caller(basis="external", sub="", role="external")
+    member = app_proxy.Caller(basis="viewer", sub="m", role="viewer")
+    assert app_proxy.unavailable_reason(e, visitor) == app_proxy.OUTSIDE_UNAVAILABLE
+    assert app_proxy.unavailable_reason(e, member) == e.reason == app_proxy.unavailable_reason(e)
+    told = app_proxy._unavailable(e, visitor)
+    body = json.loads(told.body)
+    assert told.status_code == 503 and told.headers["retry-after"] == "5"
+    assert body == {"detail": app_proxy.OUTSIDE_UNAVAILABLE, "state": e.state, "retry_after": 5}
+    assert json.loads(app_proxy._unavailable(e, member).body)["detail"] == e.reason
 
 
 # ── the socket bridge ───────────────────────────────────────────────────────
@@ -749,9 +769,10 @@ def test_a_servers_platform_call_without_args_is_refused_not_dropped(agent_tree,
     r = client.post(f"/v1/apps/{shared['id']}/platform/notifications.create",
                     json={"title": "A visitor chose a house", "body": "b", "severity": "info"}, headers=hdr)
     assert r.status_code == 400 and "args" in r.json()["detail"], r.text
+    # A missing title answers as it answers a viewer's claim: ok false.
     r = client.post(f"/v1/apps/{shared['id']}/platform/notifications.create",
                     json={"args": {"body": "no title"}}, headers=hdr)
-    assert r.status_code == 400 and "title" in r.text, r.text
+    assert r.status_code == 200 and r.json() == {"ok": False, "reason": "title is required"}, r.text
     assert sent == []
     r = client.post(f"/v1/apps/{shared['id']}/platform/notifications.create",
                     json={"args": {"title": "A visitor chose a house", "body": "b"}}, headers=hdr)
@@ -761,8 +782,8 @@ def test_a_servers_platform_call_without_args_is_refused_not_dropped(agent_tree,
 
 def test_the_agent_caller_judges_the_tokens_holder(agent_tree, upstream):
     """A session token whose person is gone, or was minted before
-    their last password change, reaches no app; a living person's token and
-    a no-user token do."""
+    their token epoch (signed out everywhere), reaches no app; a living
+    person's token and a no-user token do."""
     from datetime import datetime, timedelta, timezone
 
     from storage.pg import get_conn
@@ -776,7 +797,7 @@ def test_the_agent_caller_judges_the_tokens_holder(agent_tree, upstream):
     stale = live_session_token("s-b", AGENT, "bob-sub")
     later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     with get_conn() as conn:
-        conn.execute("UPDATE users SET password_changed_at=%s WHERE sub=%s", (later, "bob-sub"))
+        conn.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (later, "bob-sub"))
         conn.commit()
     assert client.get(url, headers=_bearer(stale)).status_code == 401
 
@@ -947,9 +968,9 @@ def test_the_runtime_hands_back_one_socket_per_path():
     socket. The wrapper reconnects with its own backoff, so a page that
     wrapped a reconnect around it would double the sockets on every close
     until the per-viewer cap refused them all and the app looked
-    permanently offline (found live on the internal install, 2026-09-13).
+    permanently offline.
     """
-    from api.apps.apps import APP_RUNTIME
+    from api.apps.app_runtime import APP_RUNTIME
     body = APP_RUNTIME.replace("<script>", "", 1)
     body = body[: body.rindex("</script>")]
     harness = """
@@ -990,7 +1011,88 @@ def test_the_runtime_hands_back_one_socket_per_path():
     assert seen == {"same": True, "other": True, "opened": 2}
 
 
-# ── a placed app and the receiving agent's sessions (SHARING.md) ────────────
+def test_the_runtime_hands_a_tool_s_structured_answer_to_the_page():
+    """An mcp_tool button's result event carries the tool's structured
+    answer beside its text, and null when it gave none."""
+    from api.apps.app_runtime import APP_RUNTIME
+    body = APP_RUNTIME.replace("<script>", "", 1)
+    body = body[: body.rindex("</script>")]
+    harness = """
+      var listeners = [], seen = [];
+      globalThis.window = globalThis;
+      globalThis.otodock = {};
+      globalThis.location = {protocol: 'https:', host: 'h', pathname: '/'};
+      globalThis.parent = {postMessage: function(){}};
+      globalThis.addEventListener = function(t, cb){ listeners.push([t, cb]); };
+      globalThis.CustomEvent = function(name, init){ this.type = name; this.detail = init.detail; };
+      globalThis.dispatchEvent = function(e){ if (e.type === 'otodock:action-result') seen.push(e.detail); };
+      globalThis.document = {documentElement: {scrollHeight: 1}, body: {scrollHeight: 1}};
+      globalThis.setInterval = function(){};
+    """
+    tail = """
+      for (var i = 0; i < listeners.length; i++) {
+        if (listeners[i][0] === 'message') {
+          listeners[i][1]({data: {source: 'otodock-host', type: 'action_result', id: 't', ok: true,
+                                  result: 'x', call_id: 'c1', structured: {n: 2}}});
+          listeners[i][1]({data: {source: 'otodock-host', type: 'action_result', id: 't', ok: true,
+                                  result: 'y', call_id: 'c2'}});
+        }
+      }
+      console.log(JSON.stringify(seen.map(function(d){ return [d.call_id, d.structured]; })));
+    """
+    out = subprocess.run(["node", "-e", harness + body + tail],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr[-800:]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == [["c1", {"n": 2}], ["c2", None]]
+
+
+def test_a_refused_click_says_why_unless_the_page_is_quiet():
+    """A refusal shows the host's sentence in the runtime's own toast, never
+    the reason's code; a reason with no sentence (a page's own mistake), a
+    ran status or a quiet page shows none."""
+    from api.apps.app_runtime import APP_RUNTIME
+    body = APP_RUNTIME.replace("<script>", "", 1)
+    body = body[: body.rindex("</script>")]
+    harness = """
+      var listeners = [], shown = [];
+      globalThis.window = globalThis;
+      globalThis.otodock = {};
+      globalThis.location = {protocol: 'https:', host: 'h', pathname: '/'};
+      globalThis.parent = {postMessage: function(){}};
+      globalThis.addEventListener = function(t, cb){ listeners.push([t, cb]); };
+      globalThis.dispatchEvent = function(){};
+      globalThis.CustomEvent = function(){};
+      globalThis.setInterval = function(){};
+      globalThis.setTimeout = function(){};
+      function el(){ return {style: '', attrs: {}, kids: [], textContent: '',
+        setAttribute: function(k, v){ this.attrs[k] = v; },
+        appendChild: function(c){ this.kids.push(c); },
+        attachShadow: function(o){ this.shadow = el(); this.shadow.mode = o.mode; return this.shadow; }}; }
+      globalThis.document = {documentElement: {scrollHeight: 1},
+        body: {scrollHeight: 1, appendChild: function(h){ shown.push(h); }},
+        createElement: function(){ return el(); }};
+      function ack(detail){
+        for (var i = 0; i < listeners.length; i++)
+          if (listeners[i][0] === 'otodock:action-ack') listeners[i][1]({detail: detail});
+      }
+    """
+    tail = """
+      ack({status: 'denied', reason: 'rate limited', sentence: 'Too many presses at once.', call_id: 'c1'});
+      ack({status: 'denied', reason: 'unknown action', sentence: '', call_id: 'c2'});
+      ack({status: 'sent', reason: '', sentence: '', call_id: 'c3'});
+      window.otodock.quiet = true;
+      ack({status: 'denied', reason: 'rate limited', sentence: 'Quiet now.', call_id: 'c4'});
+      console.log(JSON.stringify(shown.map(function(h){
+        return [h.shadow.mode, h.shadow.kids[0].textContent, h.shadow.kids[0].attrs.role]; })));
+    """
+    out = subprocess.run(["node", "-e", harness + body + tail],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr[-800:]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == [
+        ["closed", "Too many presses at once.", "status"]]
+
+
+# ── a placed app and the receiving agent's sessions ────────────
 
 THIRD_AGENT = "proxy-third"
 
@@ -1043,7 +1145,7 @@ def contexts():
 
 
 def test_a_placement_admits_the_receiving_agents_sessions_on_its_exports(agent_tree, upstream):
-    """SHARING.md "Agents use a placed app": an agent share lets every
+    """Agents use a placed app: an agent share lets every
     session of the receiving agent call the app's signed exports at the
     person's row there capped by the share, and nothing else of the app."""
     from storage.sharing import share_store
@@ -1239,7 +1341,18 @@ CALLER_NUMBER = "+302101234567"
 def _outside_row(slug: str = "booking") -> dict:
     row = task_store.upsert_app(AGENT, "", None, slug, title=slug.title(), rel_path=f"workspace/apps/{slug}",
                                 kind="folder", actions_json="[]",
-                                blocks={"exports": task_store.canonical_actions_json(OUTSIDE_EXPORTS)})
+                                blocks={"exports": task_store.canonical_actions_json(OUTSIDE_EXPORTS),
+                                        "external": task_store.canonical_actions_json({"reach": {}})})
+    # A live release with the same manifest: what outside people reach is
+    # read from the release that serves.
+    src = config.AGENTS_DIR / AGENT / row["rel_path"]
+    for rel, text in {"app.json": json.dumps({"exports": OUTSIDE_EXPORTS, "external": {"reach": {}}}),
+                      "client/index.html": "<p>x</p>",
+                      "server/index.ts": "export {}"}.items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text)
+    rel, sha, _n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
     task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), "alice-sub")
     return task_store.get_app(row["id"])
 

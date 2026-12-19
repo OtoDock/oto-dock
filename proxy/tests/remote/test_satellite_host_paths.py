@@ -9,8 +9,12 @@ Covers:
     paths to push-back-host vs the legacy push-back.
 """
 
+import asyncio
+import hashlib
 import json
+import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 
@@ -172,9 +176,10 @@ class TestPullThroughHostPath:
 
         fake_cm = AsyncMock()
 
-        async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug=""):
+        async def fake_pull_to_path(machine_id, ref, dest_path, *, agent_slug="", hash_out=None, replaces=None):
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             dest_path.write_bytes(b"file-bytes")
+            hash_out.update(hash="sha256:" + hashlib.sha256(b"file-bytes").hexdigest())
             return True
 
         fake_cm.pull_file_to_path.side_effect = fake_pull_to_path
@@ -192,6 +197,8 @@ class TestPullThroughHostPath:
         meta = json.loads(rff._host_cache_paths("sess-x", "m1", "/etc/hosts")[1].read_text())
         assert meta["machine_id"] == "m1"
         assert meta["abs_path"] == "/etc/hosts"
+        # The bytes that came: a tool's save expects that copy there.
+        assert meta["hash"] == "sha256:" + hashlib.sha256(b"file-bytes").hexdigest()
 
     @pytest.mark.asyncio
     async def test_returns_none_on_pull_failure(self, monkeypatch, tmp_path):
@@ -466,6 +473,19 @@ class TestResolvePathHookSatelliteHost:
         }, headers={"Authorization": "Bearer test"})
         assert r.status_code == 403
 
+    @pytest.mark.parametrize("path", ["/dev/fd", "/dev/fd/3", "/dev/stdin", "/proc/77/fd", "/proc/77/fd/3",
+                                      "/proc/77/map_files"])
+    @pytest.mark.parametrize("writing", [False, True])
+    def test_a_docker_tools_path_is_no_process_stream(self, client, monkeypatch, path, writing):
+        """The door asks as a tool does: a shell's own words are no path of a
+        Docker tool's."""
+        from services.path_policy_v2 import STREAM_REFUSED
+        monkeypatch.setattr("api.hooks.paths.get_session_security", lambda sid: _make_remote_ctx(allow_full_fs=True))
+        monkeypatch.setattr("core.remote.remote_file_flow.is_remote_session", lambda sid: True)
+        r = client.post("/v1/hooks/resolve-path", json={"session_id": "s1", "path": path, "writing": writing},
+                        headers={"Authorization": "Bearer test"})
+        assert r.status_code == 403 and r.json()["detail"] == STREAM_REFUSED
+
     def test_a_cache_answer_keeps_the_configured_agents_folder(self, client, monkeypatch, tmp_path):
         """A data folder that is itself a link: the answer for a host-cache
         file names it under the agents folder as configured, never its
@@ -569,7 +589,7 @@ class TestResolvePathHookSatelliteHost:
         cache_file.write_bytes(b"x")
         captured: dict = {}
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             captured["rel"] = rel
             return cache_file
 
@@ -607,7 +627,7 @@ class TestResolvePathHookSatelliteHost:
         cache_file.write_bytes(b"x")
         captured: dict = {}
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             captured["rel"] = rel
             return cache_file
 
@@ -640,7 +660,7 @@ class TestResolvePathHookSatelliteHost:
         cache_file.write_bytes(b"x")
         captured: dict = {}
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             captured["rel"] = rel
             return cache_file
 
@@ -669,7 +689,7 @@ class TestResolvePathHookSatelliteHost:
             "core.remote.remote_file_flow.is_remote_session", lambda sid: True,
         )
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             return None  # not on the satellite — it's a new file
 
         monkeypatch.setattr(
@@ -709,7 +729,7 @@ class TestResolvePathHookSatelliteHost:
         cache_file.parent.mkdir(parents=True)
         cache_file.write_bytes(b"current")
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             return cache_file
 
         monkeypatch.setattr(
@@ -737,7 +757,7 @@ class TestResolvePathHookSatelliteHost:
         platform_copy = tmp_path / "shared.md"
         platform_copy.write_bytes(b"platform")
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             held.append(rel)
             return platform_copy
 
@@ -762,7 +782,7 @@ class TestResolvePathHookSatelliteHost:
             "core.remote.remote_file_flow.is_remote_session", lambda sid: True,
         )
 
-        async def fake_pull_through(session_id, rel, held=None):
+        async def fake_pull_through(session_id, rel, held=None, clash=None):
             held.append(rel)
             return None
 
@@ -808,6 +828,269 @@ class TestResolvePathHookSatelliteHost:
         assert "outside the synced agent tree" in r.json()["detail"]
 
 
+def _sha(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+class _Computer:
+    """A computer's file at one host path, and the rule H2b's program writes it
+    by: an expectation with ``hashes`` holds when the copy there is one of them
+    (or the push's own), else the save is ``stale`` and nothing is written; no
+    expectation writes it. Its ok carries the committed stat."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data, self.mtime_ns = data, 1_700_000_000_000_000_000
+        self.expects: list = []
+        # What happens on the platform while a pull's bytes travel.
+        self.during_pull = None
+
+    def cm(self):
+        cm = AsyncMock()
+
+        async def _push(machine_id, ref, source, *, content_hash=None, expect=None, stale_out=None,
+                        ack_out=None, **kw):
+            from pathlib import Path as _P
+            self.expects.append(expect)
+            here = _sha(self.data)
+            if expect and "hashes" in expect and here not in expect["hashes"] and here != content_hash:
+                stale_out.update(reason="changed", size=len(self.data), mtime_ns=self.mtime_ns, hash=here)
+                return False
+            self.data, self.mtime_ns = _P(source).read_bytes(), self.mtime_ns + 1  # noqa: ASYNC240  # a test's own temporary file
+            ack_out["committed"] = {"size": len(self.data), "mtime_ns": self.mtime_ns}
+            return True
+
+        async def _pull(machine_id, ref, dest, *, hash_out=None, replaces=None, **kw):
+            from core.remote.satellite_file_verbs import ABSENT, seen_copy
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if self.during_pull is not None:
+                self.during_pull()
+            if replaces is not None:
+                # The commit's look: nothing lands over another copy than the judged one.
+                there = seen_copy(os.lstat(dest)) if dest.exists() else ABSENT
+                if there != replaces:
+                    return False
+            dest.write_bytes(self.data)
+            if hash_out is not None:
+                hash_out.update(hash=_sha(self.data))
+            return True
+
+        async def _stat(machine_id, ref, **kw):
+            return {"exists": True, "size": len(self.data), "mtime_ns": self.mtime_ns}
+
+        cm.push_file.side_effect = _push
+        cm.pull_file_to_path.side_effect = _pull
+        cm.stat_file.side_effect = _stat
+        return cm
+
+
+DOC = "/home/alice/Desktop/report.docx"
+
+
+class TestAHostSaveByContent:
+    @pytest.fixture(autouse=True)
+    def _session(self, monkeypatch, tmp_path, temp_db):
+        import config
+        from core.session import session_state
+        monkeypatch.setattr(config, "AGENTS_DIR", tmp_path / "agents")
+        monkeypatch.setattr(config, "SESSIONS_DIR", tmp_path / "sessions")
+        monkeypatch.setattr(config, "RECOVER_BIN_DIR", tmp_path / "bin")
+        (tmp_path / "agents" / "my-agent").mkdir(parents=True)
+        (tmp_path / "sessions").mkdir()
+        monkeypatch.setattr(rff, "_get_remote_session_info", lambda sid: _FakeInfo())
+        monkeypatch.setattr(rff, "_may_write_host_path", lambda sid, p: True)
+        monkeypatch.setattr(session_state, "_session_security",
+                            {"sess1": SimpleNamespace(username="alice", agent="my-agent")})
+
+    async def _opened(self, computer):
+        with patch("core.remote.satellite_connection.get_connection_manager", return_value=computer.cm()):
+            return await rff.pull_through_host_path("sess1", DOC)
+
+    async def _saved(self, computer, cache, **kw) -> tuple[bool, dict]:
+        refused: dict = {}
+        with patch("core.remote.satellite_connection.get_connection_manager", return_value=computer.cm()):
+            ok = await rff.push_back_host_path("sess1", str(cache), refused_out=refused, **kw)
+        return ok, refused
+
+    @pytest.mark.asyncio
+    async def test_a_save_expects_the_copy_its_record_names_and_records_what_landed(self):
+        computer = _Computer(b"pulled")
+        cache = await self._opened(computer)
+        cache.write_bytes(b"the tool's save")
+        ok, refused = await self._saved(computer, cache)
+        assert ok and not refused and computer.data == b"the tool's save"
+        assert computer.expects == [{"hashes": [_sha(b"pulled")], "size": 6,
+                                     "mtime_ns": 1_700_000_000_000_000_000}]
+        meta = json.loads(rff._host_cache_paths("sess1", "m1", DOC)[1].read_text())
+        assert meta["hash"] == _sha(b"the tool's save")
+        assert meta["stat"] == {"exists": True, "size": 15, "mtime_ns": 1_700_000_000_000_000_001}
+
+    @pytest.mark.asyncio
+    async def test_a_record_from_before_the_hash_sends_its_stat_and_one_a_save_emptied_nothing(self):
+        computer = _Computer(b"pulled")
+        cache, meta_path = _pulled("sess1", "m1", DOC, b"the tool's save")
+        rff._write_host_meta(meta_path, {"machine_id": "m1", "abs_path": DOC,
+                                         "stat": {"exists": True, "size": 6, "mtime_ns": 5}})
+        await self._saved(computer, cache)
+        rff._write_host_meta(meta_path, {"machine_id": "m1", "abs_path": DOC})
+        await self._saved(computer, cache)
+        assert computer.expects == [{"size": 6, "mtime_ns": 5}, None]
+
+    @pytest.mark.asyncio
+    async def test_a_host_save_over_an_edit_is_refused_with_its_sentence(self, monkeypatch):
+        """The hook answers the sentence. The refused bytes are kept in the Recover
+        bin under the person's own workspace before a read pulls the computer's
+        copy over the cache."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from api.hooks import hooks as hooks_mod, lifecycle
+        from storage.files import recover_bin_store
+        computer = _Computer(b"pulled")
+        cache = await self._opened(computer)
+        computer.data = b"the agent's edit on the computer"
+        cache.write_bytes(b"the tool's save")
+        monkeypatch.setattr(lifecycle, "verify_session_match_async", _pass_async)
+        monkeypatch.setattr(rff, "is_remote_session", lambda sid: True)
+        app = FastAPI()
+        app.include_router(hooks_mod.router)
+        with patch("core.remote.satellite_connection.get_connection_manager", return_value=computer.cm()):
+            r = await asyncio.to_thread(TestClient(app).post, "/v1/hooks/file-written",
+                                        json={"session_id": "sess1", "path": str(cache)},
+                                        headers={"Authorization": "Bearer test"})
+        assert r.json() == {"ok": False, "kind": "satellite_host", "error": rff.HOST_SAVE_REFUSED}
+        assert computer.data == b"the agent's edit on the computer"
+        assert await self._opened(computer) == cache and cache.read_bytes() == computer.data
+        entries = recover_bin_store.list_for("my-agent", "", False, False, True)
+        assert [(e["rel_path"], e["reason"]) for e in entries] == [
+            ("users/alice/workspace/Not saved/report.docx", "conflict")]
+        assert recover_bin_store.read_bytes(entries[0]) == b"the tool's save"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_host_save_the_bin_cannot_keep_is_not_pulled_over(self, monkeypatch):
+        """The bin could not keep the refused save: the cache holds its one copy, and
+        no read pulls the computer's over it until the bin keeps it."""
+        import config
+        from storage.files import recover_bin_store
+        computer = _Computer(b"pulled")
+        cache = await self._opened(computer)
+        computer.data = b"the agent's edit on the computer"
+        cache.write_bytes(b"the tool's save")
+        monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 4)
+        ok, refused = await self._saved(computer, cache)
+        assert not ok and refused == {"changed": True}
+        for _ in range(2):
+            assert await self._opened(computer) == cache and cache.read_bytes() == b"the tool's save"
+        monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 1024)
+        assert await self._opened(computer) == cache and cache.read_bytes() == computer.data
+        entries = recover_bin_store.list_for("my-agent", "", False, False, True)
+        assert [recover_bin_store.read_bytes(e) for e in entries] == [b"the tool's save"]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_host_save_is_kept_once_more_at_its_sessions_close(self, monkeypatch):
+        """The session closes while the bin could not keep its refused save: the close
+        asks the bin once more before the cache goes."""
+        import config
+        from storage.files import recover_bin_store
+        computer = _Computer(b"pulled")
+        cache = await self._opened(computer)
+        computer.data = b"the agent's edit on the computer"
+        cache.write_bytes(b"the tool's save")
+        monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 4)
+        await self._saved(computer, cache)
+        monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 1024)
+        rff._remove_host_cache("sess1")
+        assert not cache.exists()
+        entries = recover_bin_store.list_for("my-agent", "", False, False, True)
+        assert [(e["rel_path"], recover_bin_store.read_bytes(e)) for e in entries] == [
+            ("users/alice/workspace/Not saved/report.docx", b"the tool's save")]
+
+    @pytest.mark.asyncio
+    async def test_overwrite_after_a_tool_read_the_path_is_refused(self):
+        """The pane's save expects the bytes its document was built from, never the
+        record, which a tool's read of the changed file wrote again."""
+        computer = _Computer(b"opened in the pane")
+        cache = await self._opened(computer)
+        computer.data, computer.mtime_ns = b"the agent's edit", computer.mtime_ns + 7
+        assert await self._opened(computer) == cache
+        cache.write_bytes(b"the person's overwrite")
+        ok, refused = await self._saved(computer, cache, pane=True, base=_sha(b"opened in the pane"))
+        assert not ok and refused == {"changed": True} and computer.data == b"the agent's edit"
+        assert computer.expects == [{"hashes": [_sha(b"opened in the pane")]}]
+
+    @pytest.mark.asyncio
+    async def test_a_pane_save_with_no_base_known_sends_nothing(self):
+        computer = _Computer(b"pulled")
+        cache = await self._opened(computer)
+        ok, refused = await self._saved(computer, cache, pane=True, base=None)
+        assert not ok and refused == {"changed": True} and computer.expects == []
+
+    async def _refreshed(self, computer, cache) -> bool:
+        with patch("core.remote.satellite_connection.get_connection_manager", return_value=computer.cm()):
+            return await rff.refresh_host_cache("sess1", str(cache))
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_takes_the_computers_copy(self):
+        """After a refused pane save: the document opened again is the computer's."""
+        computer = _Computer(b"opened in the pane")
+        cache = await self._opened(computer)
+        computer.data, computer.mtime_ns = b"the agent's edit", computer.mtime_ns + 7
+        assert await self._refreshed(computer, cache) is True
+        assert cache.read_bytes() == b"the agent's edit"
+        meta = json.loads(rff._host_cache_paths("sess1", "m1", DOC)[1].read_text())
+        assert meta["hash"] == _sha(b"the agent's edit")
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_for_a_path_the_session_may_not_write_pulls_nothing(self, monkeypatch):
+        """The platform's own check of the path comes before the refresh's pull,
+        as before the save's push."""
+        computer = _Computer(b"opened in the pane")
+        cache = await self._opened(computer)
+        computer.data, computer.mtime_ns = b"the agent's edit", computer.mtime_ns + 7
+        pulled: list[bool] = []
+        computer.during_pull = lambda: pulled.append(True)
+        monkeypatch.setattr(rff, "_may_write_host_path", lambda session_id, abs_path: False)
+        assert await self._refreshed(computer, cache) is False
+        assert pulled == [] and cache.read_bytes() == b"opened in the pane"
+
+    @pytest.mark.parametrize("fails", ["the cache's read", "the pull", "the record's write"])
+    @pytest.mark.asyncio
+    async def test_a_refresh_that_fails_answers_false_and_raises_nothing(self, monkeypatch, fails):
+        """The pane's 409 stands whatever the refresh meets. A refresh that
+        failed before its pull landed leaves the cache as it was."""
+        from core import file_hash
+        computer = _Computer(b"opened in the pane")
+        cache = await self._opened(computer)
+        computer.data, computer.mtime_ns = b"the agent's edit", computer.mtime_ns + 7
+
+        def broken(*a, **kw):
+            raise OSError(5, "Input/output error")
+
+        if fails == "the cache's read":
+            monkeypatch.setattr(file_hash, "hash_fd", broken)
+        elif fails == "the pull":
+            computer.during_pull = broken
+        else:
+            monkeypatch.setattr(rff, "_write_host_meta", broken)
+        assert await self._refreshed(computer, cache) is False
+        if fails != "the record's write":
+            assert cache.read_bytes() == b"opened in the pane"
+
+    @pytest.mark.parametrize("when", ["before the refresh", "while its bytes travel"])
+    @pytest.mark.asyncio
+    async def test_a_refresh_never_pulls_over_a_tools_save_not_yet_on_the_computer(self, when):
+        """Bytes a tool wrote into the cache and has not pushed are the only copy:
+        the refresh leaves them, whether they came before it or during its pull."""
+        computer = _Computer(b"opened in the pane")
+        cache = await self._opened(computer)
+        computer.data, computer.mtime_ns = b"the agent's edit", computer.mtime_ns + 7
+        if when == "before the refresh":
+            cache.write_bytes(b"the tool's save on its way")
+        else:
+            computer.during_pull = lambda: cache.write_bytes(b"the tool's save on its way")
+        assert await self._refreshed(computer, cache) is False
+        assert cache.read_bytes() == b"the tool's save on its way"
+
+
 class TestFileWrittenHookDispatch:
     @pytest.fixture
     def client(self, monkeypatch):
@@ -832,7 +1115,7 @@ class TestFileWrittenHookDispatch:
         )
         called = {"count": 0}
 
-        async def fake_push_host(session_id, cache_path):
+        async def fake_push_host(session_id, cache_path, **kw):
             called["count"] += 1
             return True
 
@@ -1137,10 +1420,10 @@ class TestFileWrittenHookDispatch:
 # Write-RBAC through the endpoint (LOCAL sandbox-virtual paths)
 #
 # The role rules themselves are unit-covered in test_path_policy.py; this
-# pins that a Docker MCP's resolve-path call with writing=True actually
-# hits them (5f914e2) — the container writes with its own I/O outside the
-# bwrap hook gate, so this 403 is the ONLY thing between an editor and an
-# owner-only /knowledge write.
+# pins that a Docker MCP's resolve-path call with writing=True actually hits
+# them — the container writes with its own I/O outside the bwrap hook gate,
+# so this 403 is the ONLY thing between an editor and an owner-only
+# /knowledge write.
 # ---------------------------------------------------------------------------
 
 
@@ -1200,9 +1483,9 @@ class TestResolvePathWriteRbac:
 
 
 # ---------------------------------------------------------------------------
-# Preview/display classify gate — host-cache carve-out (2026-07-19 live hit:
-# the agent-tree confinement 400'd EVERY satellite-host preview because the
-# lazy-pull cache lives beside, not inside, the agent trees)
+# Preview/display classify gate — host-cache carve-out (without it the
+# agent-tree confinement answers 400 to EVERY satellite-host preview, because
+# the lazy-pull cache lives beside, not inside, the agent trees)
 # ---------------------------------------------------------------------------
 
 
@@ -1334,14 +1617,18 @@ class TestPullThroughMirrorFallback:
 
         monkeypatch.setattr(rff, "_state", _state)
 
-        async def _probe(cm, mid, ref, agent_slug=""):
+        async def _probe(cm, mid, ref, agent_slug="", away=None):
             return None
 
         monkeypatch.setattr(rff, "_probe_stat", _probe)
 
         class _CM:
-            async def pull_file_to_path(self, mid, ref, dest, agent_slug="", hash_out=None):
+            async def pull_file_to_path(self, mid, ref, dest, agent_slug="", hash_out=None, replaces=None, came_out=None,
+                                        mtime=None, read=False):
                 return False  # satellite can't serve it (flush not landed)
+
+            def is_connected(self, mid):
+                return False  # the lane the unanswered probe hands the path to starts no worker
 
         from core.remote import satellite_connection
         monkeypatch.setattr(satellite_connection, "get_connection_manager", _CM)
@@ -1369,13 +1656,14 @@ class TestPullThroughMirrorFallback:
 
         monkeypatch.setattr(rff, "_state", _state)
 
-        async def _probe(cm, mid, ref, agent_slug=""):
+        async def _probe(cm, mid, ref, agent_slug="", away=None):
             return None
 
         monkeypatch.setattr(rff, "_probe_stat", _probe)
 
         class _CM:
-            async def pull_file_to_path(self, mid, ref, dest, agent_slug="", hash_out=None):
+            async def pull_file_to_path(self, mid, ref, dest, agent_slug="", hash_out=None, replaces=None, came_out=None,
+                                        mtime=None, read=False):
                 return False
 
         from core.remote import satellite_connection
@@ -1459,12 +1747,11 @@ class TestHostCachePreviewEditMint:
             monkeypatch.setattr("storage.database.get_username_by_sub",
                                 lambda sub: sub.removeprefix("sub-"))
             monkeypatch.setattr("auth.providers.acting_role_of", lambda sub, agent: role)
-        preview._wopi_token_cache.clear()
         from collections import OrderedDict
         monkeypatch.setattr(preview, "_pushed_generations", OrderedDict())
         minted = {}
 
-        def _fake_mint(rel, sub, name, permissions, agent, chat_id="", generation=0):
+        def _fake_mint(rel, sub, name, permissions, agent, chat_id="", generation=0, ttl=None):
             minted["permissions"] = permissions
             return "tok", 3600
 

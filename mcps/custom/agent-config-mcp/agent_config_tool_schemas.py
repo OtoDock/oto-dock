@@ -11,6 +11,11 @@ from __future__ import annotations
 
 from typing import Any
 
+#: The first words of every tool that proposes a change of the agent's own
+#: setup: the change is made only by a person's press on the card.
+DOOR_CARD = ("Proposes the change below as a card in the chat: nothing changes until a person "
+             "who may make the change presses it. ")
+
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "get_agent_config": {
         "description": (
@@ -301,7 +306,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "set_outside_people": {
         "description": (
-            "Change what external identities get on this agent. Only what you pass "
+            DOOR_CARD + "Change what external identities get on this agent. Only what you pass "
             "changes; everything else stays as it is. tools: each named tool's "
             "choice, read_only (the parts its maker labels as only reading), "
             "read_write, or custom with the function names to give; remove_tools: "
@@ -358,13 +363,13 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "set_tool_limits": {
         "description": (
-            "Limit what this agent may use of an enabled MCP, for its own runs and "
+            DOOR_CARD + "Limit what this agent may use of an enabled MCP, for its own runs and "
             "for people's chats. Only what you pass changes. tools: each named tool "
             "with runs and/or chats, each read_only (the functions its maker labels as "
             "only reading) or a list of function names to allow; remove: columns to "
-            "set back to all tools. From a session you may only tighten a limit: add "
-            "one, or shrink a list. Widening or removing one takes a manager at Agent "
-            "Settings, and the platform says so. Run get_tool_limits first."
+            "set back to all tools. You may only ask for a tighter limit: add one, or "
+            "shrink a list. Widening or removing one takes a manager at Agent Settings, "
+            "and the platform says so. Run get_tool_limits first."
         ),
         "inputSchema": {
             "type": "object",
@@ -524,7 +529,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "share_knowledge_folder": {
         "description": (
-            "Share (or un-share) THIS agent's knowledge folder — or one of "
+            DOOR_CARD + "Share (or un-share) THIS agent's knowledge folder — or one of "
             "its subfolders — as an installation-wide knowledge library that "
             "other agents can attach. An agent can share several disjoint "
             "subfolders as independent libraries. Platform admins/creators "
@@ -568,7 +573,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "attach_knowledge_library": {
         "description": (
-            "Attach a shared knowledge library to THIS agent — its content "
+            DOOR_CARD + "Attach a shared knowledge library to THIS agent — its content "
             "mirrors to /knowledge/shared/<source>/<subdir>/ (read-only "
             "unless writable). Also updates the writable flag of an "
             "existing attachment. Platform admins/creators only."
@@ -600,7 +605,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "detach_knowledge_library": {
         "description": (
-            "Detach a shared knowledge library from THIS agent and remove "
+            DOOR_CARD + "Detach a shared knowledge library from THIS agent and remove "
             "its mirror. Platform admins/creators only."
         ),
         "inputSchema": {
@@ -625,7 +630,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "set_department": {
         "description": (
-            "Assign THIS agent to a department + level on the company map "
+            DOOR_CARD + "Assign THIS agent to a department + level on the company map "
             "(names resolved case-insensitively), or clear the assignment "
             "by passing an empty department. Wires delegation edges per "
             "the department's structure. Platform admins and creators, into a "

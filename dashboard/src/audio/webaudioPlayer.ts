@@ -77,8 +77,8 @@ export function createPcmPlayer(
   let nextStart = ctx.currentTime + leadS
   let carry = new Uint8Array(0)
   let stopped = false
-  // The lead ADAPTS (R4.5): one player spans many TTS segments, and the
-  // [pcm] round-3 data split cleanly in two — gaps over ~1 s are natural
+  // The lead ADAPTS: one player spans many TTS segments, and the measured
+  // [pcm] gaps split cleanly in two — gaps over ~1 s are natural
   // inter-segment silences (filler→reply, pre-tool speech→post-tool answer,
   // turn→turn), NOT underruns; the real micro-interruptions were repeated
   // 10-99 ms gaps within continuous audio, i.e. delivery running slightly
@@ -90,9 +90,9 @@ export function createPcmPlayer(
   const LEAD_STEP_S = 0.15
   const LEAD_MAX_S = 1
   let lead = leadS
-  // R3.1 instrumentation: count real underruns and their sizes so a live
-  // test says where remaining micro-interruptions come from. Read the
-  // summary line (a debug breadcrumb on stop) next to the daemon's TTS logs.
+  // Count real underruns and their sizes, so a listening test says where
+  // remaining micro-interruptions come from. Read the summary line (a debug
+  // breadcrumb on stop) next to the daemon's TTS logs.
   let underruns = 0
   let underrunS = 0
   let chunks = 0

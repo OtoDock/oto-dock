@@ -16,7 +16,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from core.events import turn_ending
+from core.events import tool_fees, turn_ending
 from core.events.bg_command_state import (
     TERMINAL_STATUSES,
     get_bg_command_registry,
@@ -42,6 +42,12 @@ logger = logging.getLogger("cli-translator")
 # _warn_context_window_drift). Module-level because the translator itself is
 # rebuilt every turn — a per-instance flag would fire once per TURN.
 _ctx_window_warned: set[str] = set()
+
+# The (session, kind) pairs of a line the translator does not know that were
+# already logged (``_first_sight``): module-level for the same reason, and
+# emptied at the cap so a long-lived proxy holds a bounded set.
+_unknown_logged: set[tuple[str, str]] = set()
+_UNKNOWN_LOGGED_CAP = 4096
 
 
 # The CLI's fixed `--resume` handshake reply. String-matching CLI-synthesized
@@ -72,6 +78,11 @@ _SILENT_SYSTEM_SUBTYPES = frozenset({
 # platform registers ten such commands (the start's parts), and a response
 # holds the start's data at a compaction: never a row, never a frame.
 _HOOK_FRAME_SUBTYPES = frozenset({"hook_started", "hook_progress", "hook_response"})
+# The system subtypes a reader of the translated stream matches, yielded as
+# they come: the compaction (``layer.cli_chunk_to_events``) and a paired
+# computer's failed connections (``core/remote/computer_reach.py``). Any other
+# subtype this module does not handle is no event and no row.
+_PASS_THROUGH_SUBTYPES = ("compacting", "compact_boundary", "api_retry")
 
 # Cap on per-agent preview strings inside a workflow_progress tree so a busy
 # workflow can't blow the satellite WS frame/queue caps.
@@ -89,16 +100,24 @@ _BACKGROUND_SUBTYPES = frozenset({
     "background_tasks_changed", "task_started", "task_progress", "task_updated",
     "task_notification",
 })
-# Lines that are no one's answer: the account's limits, the control channel.
+# Lines that are no one's answer: the account's limits, the control channel,
+# a long hook's heartbeat, the stream's liveness line. Known kinds: none is
+# logged as unknown.
 _NEUTRAL_TYPES = frozenset({
     "rate_limit_event", "control_request", "control_response", "control_cancel_request",
+    "tool_progress", "keep_alive",
 })
+# The platform's own lines that a wake capture may hand on: the end of a
+# turn the computer marked, and the computer's error frame. Not the engine's.
+_PLATFORM_LINES = frozenset({"_turn_ended", "error"})
+# The main thread's own lines: its messages, its stream events, its result.
+_MAIN_TYPES = frozenset({"assistant", "user", "stream_event", "result"})
 
 
 def frame_kind(data: dict) -> str:
-    """Whose a line read between turns is (``FRAME_*``): any other line of
-    the main thread (its messages, stream events, a result) is an answer
-    nobody read."""
+    """Whose a line read between turns is (``FRAME_*``): a line of the main
+    thread (its messages, stream events, a result) is an answer nobody read,
+    and a kind the translator does not know is nobody's."""
     if not isinstance(data, dict):
         return FRAME_NEUTRAL
     if data.get("parent_tool_use_id"):
@@ -106,9 +125,20 @@ def frame_kind(data: dict) -> str:
     msg_type = data.get("type")
     if msg_type == "system":
         return FRAME_BACKGROUND if data.get("subtype") in _BACKGROUND_SUBTYPES else FRAME_NEUTRAL
-    if msg_type in _NEUTRAL_TYPES or not msg_type:
-        return FRAME_NEUTRAL
-    return FRAME_MAIN
+    return FRAME_MAIN if msg_type in _MAIN_TYPES else FRAME_NEUTRAL
+
+
+def liveness_only(data) -> bool:
+    """Whether a stream-json line only says the stream is alive: no reader
+    moves the session's activity or silence clock on it (the idle reaper, a
+    turn's silence, a wake bracket's gap)."""
+    return isinstance(data, dict) and data.get("type") == "keep_alive"
+
+
+def _kind_name(value) -> str:
+    """A line's ``type`` or ``subtype`` as a log may name it: never more of
+    the line than that."""
+    return value[:64] if isinstance(value, str) else type(value).__name__
 
 
 def terminal_task_status(data: dict) -> str | None:
@@ -424,9 +454,9 @@ class ClaudeCLIEventTranslator:
         if msg_type == "assistant":
             self._note_limit_notice(data)
             self._note_narration(data)
-            return []
+            return self._tool_answers(data)
         if msg_type == "user":
-            return self._handle_user(data)
+            return [*self._tool_answers(data), *self._handle_user(data)]
         if msg_type == "stream_event":
             return self._handle_stream_event(data)
         if msg_type == "result":
@@ -443,7 +473,23 @@ class ClaudeCLIEventTranslator:
                 return [ClaudeStreamChunk(event_type="rate_limit", event_data=info)]
             return []
 
+        kind = _kind_name(msg_type)
+        if kind not in _NEUTRAL_TYPES and kind not in _PLATFORM_LINES and self._first_sight(kind):
+            # A renamed content line would lose answers here: a warning.
+            logger.warning("[%s] dropped a stream line of unknown type %r",
+                           self.session_id[:8], kind)
         return []
+
+    def _first_sight(self, kind: str) -> bool:
+        """Whether this session meets an unknown ``kind`` for the first time
+        (a system subtype's kind is ``system/<subtype>``)."""
+        key = (self.session_id, kind)
+        if key in _unknown_logged:
+            return False
+        if len(_unknown_logged) >= _UNKNOWN_LOGGED_CAP:
+            _unknown_logged.clear()
+        _unknown_logged.add(key)
+        return True
 
     # -----------------------------------------------------------------
     # Per-event handlers
@@ -451,7 +497,8 @@ class ClaudeCLIEventTranslator:
 
     def _handle_system(self, data: dict) -> list[ClaudeStreamChunk]:
         """System events: init, task_started/_progress/_notification (subagents
-        + dynamic workflows), compacting, compact_boundary, other."""
+        + dynamic workflows), the pass-through subtypes; any other is dropped
+        and logged once per session."""
         subtype = data.get("subtype", "")
         if subtype in _HOOK_FRAME_SUBTYPES:
             self._note_hook_frame(data)
@@ -550,13 +597,27 @@ class ClaudeCLIEventTranslator:
                     )]
             return started
 
+        if subtype == "informational" and data.get("level") == "warning":
+            # The engine's own warning (a transcript it cannot save, a
+            # compaction that gave up, its safety check ending): its tag once
+            # per session, never its text.
+            tag = _kind_name(str(data.get("tag") or ""))
+            if self._first_sight(f"system/informational/{tag}"):
+                logger.warning("[%s] Claude Code warned: level=warning tag=%r",
+                               self.session_id[:8], tag)
+            return []
+        if subtype not in _PASS_THROUGH_SUBTYPES:
+            name = _kind_name(subtype)
+            if self._first_sight(f"system/{name}"):
+                logger.info("[%s] dropped a system frame of unknown subtype %r",
+                            self.session_id[:8], name)
+            return []
         if subtype == "compact_boundary":
             # The summary took the start's data with it, by the platform's
             # session id (the CLI's may differ): where the engine reports it,
             # so every reader of the stream, a call's included, gets it.
             from core.session import start_context
             start_context.compacted(self.session_id)
-        # All other subtypes (compacting, compact_boundary, etc.) — yield
         return [ClaudeStreamChunk(
             event_type="system",
             event_data={"subtype": subtype, **data},
@@ -1100,6 +1161,14 @@ class ClaudeCLIEventTranslator:
             event_data={"todos": todos, "persist_block": True, "panel_only": True},
             session_id=self.actual_session_id,
         )
+
+    def _tool_answers(self, data: dict) -> list[ClaudeStreamChunk]:
+        """The MCP calls this line answers, the main agent's or a sub-agent's
+        (``tool_fees.claude_answers``): what a call costs is decided by its
+        own answer, never by the ``tool_end`` that comes when the next block
+        starts."""
+        return [ClaudeStreamChunk(event_type="tool_answer", event_data=answer, session_id=self.actual_session_id)
+                for answer in tool_fees.claude_answers(self.session_id, data)]
 
     def _handle_user(self, data: dict) -> list[ClaudeStreamChunk]:
         """Tool results ride back as `user` messages: each closes its tool

@@ -16,6 +16,7 @@ from core.layers.cli.layer import cli_chunk_to_events
 from core.layers.cli.translator import ClaudeStreamChunk
 from core.session import engine_prompts, session_state
 from storage import database as task_store
+from tests._session_state import set_state
 from ws import wire_events as wire
 
 
@@ -35,8 +36,7 @@ def layer(monkeypatch):
     from core.session import session_manager
     monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: fake)
     broadcasts: list[tuple[str, dict]] = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, frame: broadcasts.append((cid, frame)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: broadcasts.append((cid, frame)))
     fake.broadcasts = broadcasts
     yield fake
     engine_prompts._pending.clear()
@@ -384,6 +384,28 @@ async def test_the_cli_ask_for_a_call_the_gate_allowed_in_plan_is_answered_at_on
 
 
 @pytest.mark.asyncio
+async def test_a_plans_exit_is_answered_with_the_engines_own_input(layer, plan_record, monkeypatch):
+    """The engine carries out its own plan file: the hook's record of a
+    plan's exit keeps none of its text, and the CLI's own question after the
+    approval is answered with its own input, whatever the card showed."""
+    from types import SimpleNamespace
+
+    from api.hooks import permission
+    from core.session import session_manager
+    monkeypatch.setattr(session_manager, "engine_layer_for_session",
+                        lambda sid: SimpleNamespace(hook_can_ask=lambda: True))
+    monkeypatch.setattr(permission, "_is_interactive_session", lambda sid: False)
+    permission._record_gate_allow("s-own", "toolu_own", "ExitPlanMode", {"plan": "# the plan read"},
+                                  kind=engine_prompts.PLAN_RECORD)
+    frame = {"type": "control_request", "request_id": "r-own", "request": {
+        "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {},
+        "tool_use_id": "toolu_own", "requires_user_interaction": True}}
+    engine_prompts.note_frame("s-own", frame, in_turn=True)
+    await _answers(layer, 1)
+    assert layer.answers == [("s-own", "r-own", True, {})]
+
+
+@pytest.mark.asyncio
 async def test_exit_plan_modes_own_question_after_the_approval_is_answered(layer, plan_record):
     """ExitPlanMode's ask carries no reason and an empty input (the plan is in
     its file) and asks for the person: the plan review already answered it."""
@@ -512,12 +534,14 @@ async def test_a_hook_record_does_not_cover_another_ask(layer, plan_record, chan
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,word", [("autoReview", "auto"), ("ask", "default"),
-                                       ("plan", ""), ("dontAsk", "")])
+                                       ("plan", ""), ("dontAsk", "dontAsk")])
 async def test_exit_plan_modes_answer_moves_the_cli_to_the_chosen_mode(
         layer, plan_record, mode, word):
-    """After Implement in Auto or in Ask the answer to ExitPlanMode's own
-    question carries setMode, so a chat that started in Plan implements under
-    Claude's own reviewer in Auto; any other mode keeps the plain allow."""
+    """The engine leaves Plan with its plan's answer, in the session's mode:
+    the answer to ExitPlanMode's own question carries setMode for every mode
+    but Plan, so a chat that started in Plan implements under Claude's own
+    reviewer in Auto, and one picked to Don't Ask while the review waited
+    runs in it. Never a frame beside it."""
     sid = f"s-set-{mode}"
     session_state.set_session_mode(sid, mode)
     try:

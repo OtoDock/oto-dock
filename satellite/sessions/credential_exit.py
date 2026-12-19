@@ -53,7 +53,10 @@ machine's loopback, with this module as its backend:
   good after one failed accept: the loop handler (``transport/http_tunnel
   .make_loop_exception_handler``) names this listener's socket to
   ``heal_soon``, which binds the same port again (the sessions' environments
-  name it) and reports ``exit_ok`` false meanwhile.
+  name it) and reports ``exit_ok`` false meanwhile. A start asks the
+  listener before anything runs (``refuse_if_silent``): one that takes no
+  connection is healed then, and a start that names the exit is refused
+  while it still takes none.
 
 Admission is the session's secret, compared in constant time. A loopback
 port is open to every process of this machine's account; the secret sits in
@@ -484,7 +487,8 @@ def owns_socket(sock: object) -> bool:
 
 def heal_soon(reason: str) -> None:
     """Bind the same port again after the listening socket stopped
-    accepting; one heal at a time, on the loop that serves the relay."""
+    accepting (the loop's handler) or a start's connection was not taken
+    (``answering``); one heal at a time, on the loop that serves the relay."""
     loop = _state.loop
     if loop is None or _state.relay is None:
         return
@@ -506,6 +510,66 @@ async def _heal() -> None:
     else:
         logger.warning("credential exit: the port could not be bound again; the tools that need a key stay off "
                        "here until it is")
+
+
+#: The ack's ``reason`` of a start refused because this machine's exit does
+#: not answer: the platform says its sentence naming the computer.
+SILENT = "exit_silent"
+#: How long a start waits for the listener to take a connection.
+ANSWER_S = 2.0
+
+
+class ExitSilent(RuntimeError):
+    """A start whose payload names the exit, refused before anything runs:
+    the listener took no connection, also after its heal."""
+    reason = SILENT
+
+    def __init__(self) -> None:
+        super().__init__("OtoDock's credential exit on this computer takes no connection")
+
+
+async def refuse_if_silent(config: dict) -> None:
+    """Before a start makes anything: a start whose payload names the exit
+    (its ``exit`` block) asks the listener to take a connection, healed once
+    when it does not (``answering``), and is refused (``ExitSilent``) when it
+    still does not. A start that names no exit is never refused, and heals a
+    listener known to be down, so the next session finds the exit back."""
+    names = isinstance(config.get("exit"), dict)
+    if not names and (_state.relay is None or _state.ok):
+        return
+    if not await answering() and names:
+        raise ExitSilent()
+
+
+async def answering() -> bool:
+    """Whether the listener takes a connection now; when it does not, its
+    port is bound again once (the heal), the connection asked again and the
+    platform told the new state. False with no listener."""
+    relay = _state.relay
+    if relay is None:
+        return False
+    if relay.listening() and await _takes(int(relay.port)):
+        return True
+    heal_soon("a start's connection was not taken")
+    heal = _state.heal_task
+    if heal is None or _state.loop is not asyncio.get_running_loop():
+        return False
+    await asyncio.shield(heal)
+    ok = bool(_state.ok) and relay.listening() and await _takes(int(relay.port))
+    _state.ok = ok
+    await _tell_platform()
+    return ok
+
+
+async def _takes(port: int) -> bool:
+    try:
+        _reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), ANSWER_S)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    with contextlib.suppress(Exception):
+        await writer.wait_closed()
+    return True
 
 
 def start(session_id: str, config: dict) -> None:

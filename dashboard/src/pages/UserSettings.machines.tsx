@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useAuth } from '../contexts/AuthContext'
 import { useFlag } from '../hooks/useFlag'
-import { roleBadge, type AgentRole } from '../lib/permissions'
+import { type AgentRole } from '../lib/permissions'
 import { useMyRemoteMachines, usePairMyMachine, useDeleteMyMachine, useSetMyRemoteTarget, useRemoveMyRemoteTarget, useSetMyAllowFullFs, useSetMyDeviceGrants, DEVICE_CAPABILITY_INFO, deviceGrantBody, type PairResult } from '../api/remoteMachines'
 import { PAIRING_SCOPE } from '../lib/placement'
 import RemoteBadge, { MachineLinkNotice } from '../components/RemoteBadge'
@@ -15,14 +15,17 @@ import Button from '../components/ui/Button'
 import { Input } from '../components/ui/Field'
 import { BADGE_BASE, BADGE_TONE, CARD, DIALOG_PANEL } from '../components/ui/classes'
 import InfoTip from '../components/ui/InfoTip'
-import { CheckboxRow, SaveState } from '../components/ui/SettingsControls'
+import { CheckboxRow, SaveState, RoleChip } from '../components/ui/SettingsControls'
 import { useSaveState } from '../hooks/useSaveState'
 import MachineToolsLine from '../components/MachineToolsLine'
+import { useExecutionLayers } from '../api/agents'
+import MachineUpdateControls from '../components/common/MachineUpdateControls'
 
 export function MyMachinesSection() {
   const dialogs = useDialogs()
   const { user } = useAuth()
   const { data, isLoading } = useMyRemoteMachines()
+  const { data: layers } = useExecutionLayers()
   const pairMachine = usePairMyMachine()
   const deleteMachine = useDeleteMyMachine()
   const setTarget = useSetMyRemoteTarget()
@@ -140,13 +143,10 @@ export function MyMachinesSection() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <p className="text-sm font-medium text-primary truncate">{m.name}</p>
+                      {/* In the header, which is the card's toggle: what it
+                          means is the open card's first line. */}
                       {isAdminPaired && (
-                        <span
-                          className={`${BADGE_BASE} ${BADGE_TONE.info}`}
-                          title="Paired by an admin for the whole platform. An admin removes it in Admin, Remote Machines."
-                        >
-                          Platform
-                        </span>
+                        <span className={`${BADGE_BASE} ${BADGE_TONE.info} shrink-0`}>Platform</span>
                       )}
                     </div>
                     <p className="text-xs text-tertiary truncate">
@@ -154,7 +154,7 @@ export function MyMachinesSection() {
                       {m.capabilities?.os_user ? ` · ${m.capabilities.os_user}` : ''}
                     </p>
                     <MachineLinkNotice linkOk={m.link_ok} downS={m.link_down_s} error={m.link_error} detail={expanded} />
-                    <MachineToolsLine machine={m} />
+                    <MachineToolsLine machine={m} engines={layers} />
                   </div>
                 </div>
                 <svg
@@ -167,6 +167,11 @@ export function MyMachinesSection() {
 
               {expanded && (
                 <div className="px-4 pb-1 border-t border-subtle divide-y divide-subtle">
+                  {isAdminPaired && (
+                    <p className="py-3 text-xs text-secondary" data-testid="machine-platform-line">
+                      Paired by an admin for the whole platform. An admin removes it in Admin, Remote Machines.
+                    </p>
+                  )}
                   {/* Remove — user-owned machines only (admin-paired ones are
                       managed from the admin Remote Machines page). */}
                   {!isAdminPaired && (
@@ -187,6 +192,14 @@ export function MyMachinesSection() {
                     </div>
                   )}
 
+              {/* The person's own update controls, through the person's
+                  routes (admin-paired machines update from the admin page). */}
+              {!isAdminPaired && (
+                <div className="pb-3">
+                  <MachineUpdateControls machine={m} mine />
+                </div>
+              )}
+
               {/* Per-machine filesystem-access policy. Only
                   shown for user-owned machines (admin-paired machines
                   are managed from the admin Remote Machines page). */}
@@ -196,7 +209,7 @@ export function MyMachinesSection() {
                     <div className="flex flex-col gap-0.5 max-w-md">
                       <p className="text-xs font-medium text-tertiary">
                         Filesystem access
-                        <InfoTip label="Filesystem access">
+                        <InfoTip label={`Filesystem access on ${m.name}`}>
                           {(m.allow_full_fs ?? false)
                             ? "The machine's own OtoDock folder stays off limits."
                             : 'Agents stay in their agent folders and your OS home folder.'}
@@ -276,7 +289,7 @@ export function MyMachinesSection() {
                               />
                               <span className="font-medium">{cap.label}</span>
                             </label>
-                            <InfoTip label={cap.label}>{desc}</InfoTip>
+                            <InfoTip label={`${cap.label} on ${m.name}`}>{desc}</InfoTip>
                             {isBrowser && on && <BrowserModeSelect machine={m} scope="me" />}
                           </div>
                           {/* Own mode's token block belongs to this row, not to the list. */}
@@ -325,9 +338,7 @@ export function MyMachinesSection() {
                             className="h-4 w-4 accent-action"
                           />
                           <span className="font-mono text-xs">{slug}</span>
-                          <span className={`${BADGE_BASE} ${roleBadge(role)}`}>
-                            {role}
-                          </span>
+                          <RoleChip>{role}</RoleChip>
                           {onOtherMachine && (
                             <span className="text-xs text-status-warning-fg">
                               Currently on {otherName}

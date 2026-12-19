@@ -134,7 +134,7 @@ async def test_a_read_command_allowed_in_plan_is_recorded_for_the_clis_ask(
 
 def _sensitive_file_ask(inp: dict, blocked_path: str) -> dict:
     """Claude Code 2.1.322's ask for a plan its session writes through its home's ``plans`` link (its
-    fields as read on T1's compute machine): the link's target reads as a sensitive file."""
+    fields as a compute machine sends them): the link's target reads as a sensitive file."""
     return {"subtype": "can_use_tool", "tool_use_id": "toolu_plan", "tool_name": "Write", "input": inp,
             "decision_reason_type": "safetyCheck", "classifier_approvable": True, "blocked_path": blocked_path,
             "decision_reason": f"Claude requested permissions to edit {inp['file_path']} which is a sensitive file."}
@@ -304,7 +304,7 @@ async def test_a_hook_ask_or_defer_records_nothing(plan_session, monkeypatch, re
     even when a Plan stage had marked the call."""
     _bind(monkeypatch)
 
-    async def _decided(session_id, tool_name, tool_input, pass1_out, live, *, wait_s):
+    async def _decided(session_id, tool_name, tool_input, pass1_out, live, *, wait_s, **_):
         pass1_out[permission._GATE_RECORD] = "plan"
         return {"decision": decision}
 
@@ -574,8 +574,9 @@ async def test_a_blocked_path_that_is_the_written_path_keeps_the_card(plan_sessi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approvable", [False, None])
 async def test_a_person_only_sensitive_file_ask_keeps_the_card(plan_session, monkeypatch, records, approvable):
-    """The record answers the ask as read on T1 (``classifier_approvable`` true): one the CLI marks for
-    a person alone (a landing outside the working folders, a path it calls suspicious) stays a card."""
+    """The record answers the ask as the CLI sends it (``classifier_approvable`` true): one the CLI
+    marks for a person alone (a landing outside the working folders, a path it calls suspicious) stays
+    a card."""
     from core.session import engine_prompts
     _bind(monkeypatch)
     inp = {"file_path": _home_plan("compute", plan_session), "content": "# p"}

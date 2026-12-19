@@ -31,7 +31,6 @@ import convert_route
 import docx_tool
 import pdf_tool
 import pptx_tool
-import render
 import xlsx_tool
 from _tool_args import ToolArgs
 from shared import (
@@ -113,8 +112,9 @@ READ_DOCUMENT = Tool(
 PREVIEW_DOCUMENT = Tool(
     name="preview_document",
     description=(
-        "Show a live Collabora preview of a document in the user's chat. "
-        "Supports PDF, DOCX, XLSX, PPTX, and other office formats. "
+        "Show a document or a picture in the chat's preview. A PDF or a picture "
+        "opens in the platform's viewer (zoom, pages, find), a Word, Excel or "
+        "PowerPoint file in the live editor. "
         "Write tools call this automatically — use this for manual previews "
         "(e.g., after downloading a file from Nextcloud)."
     ),
@@ -330,7 +330,7 @@ async def _handle_preview_document(args: dict) -> str:
     path = await _resolve_path(args["path"])
     if (await asyncio.to_thread(safe_kind, path)).kind == "missing":
         return f"Error: File not found: {args['path']}"
-    await _push_preview(path)
+    await _push_preview(path, written=False)
     return f"Preview pushed for: {_to_agents_relative(path)}"
 
 
@@ -421,9 +421,10 @@ async def mcp_asgi_app(scope, receive, send):
 
 
 async def handle_health(request):
-    # `render` says whether the app checks' headless browser is in this
-    # image (render.py); the proxy reads it before asking for a render.
-    return JSONResponse({"status": "ok", "render": render.render_available()})
+    # `render_engine` tells an admin which engine draws documents now.
+    import render_engine
+
+    return JSONResponse({"status": "ok", "render_engine": render_engine.engine_name()})
 
 
 @asynccontextmanager
@@ -441,9 +442,6 @@ starlette_app = Starlette(
         Mount("/mcp", app=mcp_asgi_app),
         # Health check
         Route("/health", endpoint=handle_health),
-        # The app checks' render (APPS.md "Deploy pipeline"): the proxy
-        # alone calls it, with the render token it minted as the bearer.
-        Route("/render", endpoint=render.handle_render, methods=["POST"]),
         # The document pane's downloads (convert_route.py): the proxy alone
         # calls it, with a one-shot token as the bearer.
         Route("/convert", endpoint=convert_route.handle_convert, methods=["POST"]),

@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { Run } from '../api/runs'
-import { groupRunsBySession, getTaskTypeLabel, getTaskTypeStyle } from '../lib/runs'
+import { groupRunsBySession, getTaskTypeLabel, getTaskTypeTone } from '../lib/runs'
 import StatusBadge from './StatusBadge'
 import { formatDuration, formatRelativeTime } from '../lib/format'
 import { BADGE_BASE, BADGE_TONE } from './ui/classes'
+import { Badge } from './ui/SettingsControls'
 
 interface GroupedRunsTableProps {
   runs: Run[]
@@ -62,7 +63,7 @@ export default function GroupedRunsTable({ runs, showAgent = true, showType = fa
                 {showAgent && <td className="py-2 pr-4 text-secondary">{run.agent}</td>}
                 {showType && (
                   <td className="py-2 pr-4">
-                    <span className={`${BADGE_BASE} ${getTaskTypeStyle(run.task_type)}`}>
+                    <span className={`${BADGE_BASE} ${BADGE_TONE[getTaskTypeTone(run.task_type)]}`}>
                       {getTaskTypeLabel(run.task_type)}
                     </span>
                   </td>
@@ -70,12 +71,10 @@ export default function GroupedRunsTable({ runs, showAgent = true, showType = fa
                 <td className="py-2 pr-4">
                   <StatusBadge status={group.latestStatus} />
                   {run.background_pending ? (
-                    <span
-                      title="Background work was still running when the run ended. The session was kept for it. Its output is not part of this run."
-                      className={`${BADGE_BASE} ${BADGE_TONE.warning} ml-2`}
-                    >
+                    <Badge variant="warning" className="ml-2" infoLabel="Left running"
+                      info="Background work was still running when the run ended. The session was kept for it. Its output is not part of this run.">
                       {run.background_pending} left running
-                    </span>
+                    </Badge>
                   ) : null}
                 </td>
                 <td className="py-2 pr-4 text-secondary">

@@ -106,8 +106,8 @@ def test_permission_request_round_trip():
 def test_codex_translator_text_delta():
     """app-server `item/agentMessage/delta` notifications → incremental TEXT.
 
-    Shapes verified live against codex 0.120.0: userMessage items are suppressed
-    (we persist the user turn ourselves), text streams as incremental `delta`s.
+    Shapes as of codex 0.120.0: userMessage items are suppressed (we persist the
+    user turn ourselves), text streams as incremental `delta`s.
     """
     from core.layers.codex import CodexEvent, CodexEventTranslator
 
@@ -262,6 +262,27 @@ def test_codex_translator_mcp_result_and_error_bodies():
     assert res.data["result_content"] == "server exploded"
     assert res.data["is_error"] is True
 
+    # A tool's own refusal: a completed call whose result carries the MCP error
+    # flag failed, so it is never charged.
+    out = t.translate(CodexEvent(type="item/completed", data={
+        "item": {"id": "m4", "type": "mcpToolCall", "server": "s", "tool": "t",
+                 "status": "completed",
+                 "result": {"isError": True, "content": [{"type": "text", "text": "Error: no."}]}},
+    }))
+    res = [e for e in out if e.type == "tool_result"][0]
+    assert res.data["result_content"] == "Error: no."
+    assert res.data["is_error"] is True
+
+    # The flag counts with no text too.
+    for result in ({"isError": True, "content": []}, {"isError": True}):
+        out = t.translate(CodexEvent(type="item/completed", data={
+            "item": {"id": "m5", "type": "mcpToolCall", "server": "s", "tool": "t",
+                     "status": "completed", "result": result},
+        }))
+        res = [e for e in out if e.type == "tool_result"][0]
+        assert res.data["result_content"] == "(failed)"
+        assert res.data["is_error"] is True
+
     # No result/error → no body keys (a bare completion stays shape-stable).
     out = t.translate(CodexEvent(type="item/completed", data={
         "item": {"id": "m3", "type": "mcpToolCall", "server": "s", "tool": "t",
@@ -317,8 +338,8 @@ def test_codex_translator_plan_updated_to_todo_update():
 def test_codex_translator_goal_updated_to_goal_update():
     """app-server `thread/goal/updated` → GOAL_UPDATE (snake_cased ThreadGoal).
 
-    Wire shape verified LIVE vs 0.142.5 (thread/goal/set RPC probe): params
-    {threadId, turnId, goal} with ThreadGoal {threadId, objective, status,
+    Wire shape as of 0.142.5 (thread/goal/set RPC): params {threadId,
+    turnId, goal} with ThreadGoal {threadId, objective, status,
     tokenBudget, tokensUsed, timeUsedSeconds, createdAt, updatedAt}."""
     from core.layers.codex import CodexEvent, CodexEventTranslator
 
@@ -337,7 +358,7 @@ def test_codex_translator_goal_updated_to_goal_update():
         "time_used_seconds": 61, "cleared": False,
     }
     # A model "mark complete" arrives as an update with status "complete"
-    # (verified live) — NOT as thread/goal/cleared. The panel hides on it.
+    # — NOT as thread/goal/cleared. The panel hides on it.
     out = t.translate(CodexEvent(type="thread/goal/updated", data={
         "threadId": "th-1", "turnId": "turn-1",
         "goal": {"objective": "Ship the release", "status": "complete",
@@ -477,6 +498,152 @@ def test_codex_translator_prices_a_prompt_past_272k_at_the_tier():
     assert abs(cost_of(300_000, 50_000) - over) < 1e-12
 
 
+# A Codex reply's usage reports, one per model call, as the app-server sends
+# them (``last`` the call, ``total`` the thread's running sum), and its cost
+# at GPT-6.1 Sol's tuple ($2 / $10 / $2.50 / $0.10 per 1M).
+_SOL = (2.0, 10.0, 2.5, 0.10)
+
+
+def _sol(*calls: tuple[int, int, int]) -> float:
+    """(prompt, cached, output) of each call, each priced alone."""
+    return sum(((p - c) * 2.0 + c * 0.10 + o * 10.0) / 1_000_000 for p, c, o in calls)
+
+
+def _report(total: int, prompt: int, cached: int = 0, output: int = 10, *, turn: str = "turn-1",
+            last_total: int | None = None):
+    from core.layers.codex import CodexEvent
+    return CodexEvent(type="thread/tokenUsage/updated", data={
+        "threadId": "thr-1", "turnId": turn, "tokenUsage": {
+            "last": {"inputTokens": prompt, "cachedInputTokens": cached, "outputTokens": output,
+                     "totalTokens": prompt + output if last_total is None else last_total},
+            "total": {"totalTokens": total}, "modelContextWindow": 475_000}})
+
+
+def _sol_translator():
+    from core.layers.codex import CodexEventTranslator
+    t = CodexEventTranslator(model="gpt-6.1-sol")
+    t.turn_rates = ("gpt-6.1-sol", _SOL)
+    return t
+
+
+def _started(t, turn: str = "turn-1") -> None:
+    from core.layers.codex import CodexEvent
+    t.translate(CodexEvent(type="turn/started", data={"threadId": "thr-1", "turn": {"id": turn}}))
+
+
+def _ended(t, status: str = "completed", turn: str = "turn-1") -> list:
+    from core.layers.codex import CodexEvent
+    return t.translate(CodexEvent(type="turn/completed", data={
+        "threadId": "thr-1", "turn": {"id": turn, "status": status}}))
+
+
+def _metas(events: list) -> list:
+    return [e for e in events if e.type == "metadata"]
+
+
+def test_codex_reply_costs_each_call_and_a_repeated_report_once():
+    """Codex sends a report again with a rate-limit update: one call."""
+    t = _sol_translator()
+    _started(t)
+    t.translate(_report(1_010, 1_000, 500))
+    t.translate(_report(1_010, 1_000, 500))
+    t.translate(_report(2_120, 1_100, 600))
+    (meta,) = _metas(_ended(t))
+    assert meta.data["cost_usd"] == pytest.approx(_sol((1_000, 500, 10), (1_100, 600, 10)))
+    assert meta.data["input_tokens"] == 500 + 500 and meta.data["cache_read"] == 1_100
+    assert meta.data["output_tokens"] == 20 and meta.data["cache_write"] == 0
+    assert meta.data["context_used"] == 1_100 and meta.data["context_max"] == 475_000
+
+
+def test_codex_a_resumed_process_repeat_is_not_the_next_reply_s_call():
+    """A resumed Codex process sends the thread's last report again, with the
+    previous reply's id, before the next reply starts: on the translator that
+    saw it first, and on a fresh one (a session re-adopted after a restart).
+    The next reply costs its own two calls, never the repeat."""
+    kept = _sol_translator()
+    _started(kept)
+    kept.translate(_report(1_010, 1_000, 500))
+    _ended(kept)
+    fresh = _sol_translator()
+    for t in (kept, fresh):
+        t.translate(_report(1_010, 1_000, 500))
+        _started(t, "turn-2")
+        t.translate(_report(2_120, 1_100, 600, turn="turn-2"))
+        t.translate(_report(3_330, 1_200, 700, turn="turn-2"))
+        (meta,) = _metas(_ended(t, turn="turn-2"))
+        assert meta.data["cost_usd"] == pytest.approx(_sol((1_100, 600, 10), (1_200, 700, 10)))
+
+
+def test_codex_a_replay_with_no_reply_start_counts_from_the_translator_start():
+    """A re-adopted session's replay can lose its head, the reply's start
+    with it: the reports it replays are the reply's calls."""
+    t = _sol_translator()
+    t.translate(_report(1_010, 1_000, 500))
+    t.translate(_report(2_120, 1_100, 600))
+    (meta,) = _metas(_ended(t))
+    assert meta.data["cost_usd"] == pytest.approx(_sol((1_000, 500, 10), (1_100, 600, 10)))
+
+
+def test_codex_a_reply_with_no_report_costs_nothing():
+    """The previous reply's last call is never priced again."""
+    t = _sol_translator()
+    _started(t)
+    t.translate(_report(1_010, 1_000, 500))
+    _ended(t)
+    _started(t, "turn-2")
+    (meta,) = _metas(_ended(t, turn="turn-2"))
+    assert meta.data["cost_usd"] == 0.0
+    assert (meta.data["input_tokens"], meta.data["output_tokens"], meta.data["cache_read"]) == (0, 0, 0)
+
+
+def test_codex_a_compaction_s_last_report_and_a_full_window_add_nothing():
+    """A compaction's last report keeps the running total with no tokens: no
+    call. A full context window sets the total to the window's size with no
+    tokens: a call of nothing, and the calls after it count."""
+    t = _sol_translator()
+    _started(t)
+    t.translate(_report(1_010, 1_000, 500))
+    t.translate(_report(1_010, 0, 0, 0, last_total=6_882))
+    t.translate(_report(475_000, 0, 0, 0, last_total=473_990))
+    t.translate(_report(476_110, 1_100, 600))
+    (meta,) = _metas(_ended(t))
+    assert meta.data["cost_usd"] == pytest.approx(_sol((1_000, 500, 10), (1_100, 600, 10)))
+    assert meta.data["output_tokens"] == 20
+
+
+def test_codex_a_failed_or_stopped_reply_costs_its_calls_once():
+    """Codex sends the final error ahead of the failed turn/completed, and the
+    pump ends at the first ERROR: the calls ride one METADATA marked
+    cost_only ahead of it, and the failed turn/completed adds none. A failed
+    reply with no error before it, and a Stop, cost their calls the same way.
+    A reply that made no call ends with no METADATA."""
+    from core.layers.codex import CodexEvent
+    one_call = _sol((1_000, 500, 10))
+    t = _sol_translator()
+    _started(t)
+    t.translate(_report(1_010, 1_000, 500))
+    first = t.translate(CodexEvent(type="error", data={
+        "threadId": "thr-1", "turnId": "turn-1", "willRetry": False, "error": {"message": "boom"}}))
+    assert [e.type for e in first] == ["metadata", "error"]
+    assert first[0].data["cost_only"] is True
+    assert first[0].data["cost_usd"] == pytest.approx(one_call)
+    assert first[0].data["cache_read"] == 500 and first[0].data["output_tokens"] == 10
+    assert [e.type for e in _ended(t, "failed")] == ["error", "done"]
+
+    for status, kinds in (("failed", ["metadata", "error", "done"]), ("interrupted", ["metadata", "done"])):
+        t = _sol_translator()
+        _started(t)
+        t.translate(_report(1_010, 1_000, 500))
+        out = _ended(t, status)
+        assert [e.type for e in out] == kinds, status
+        assert out[0].data["cost_only"] is True and out[0].data["cost_usd"] == pytest.approx(one_call)
+
+    t = _sol_translator()
+    _started(t)
+    assert [e.type for e in _ended(t, "interrupted")] == ["done"]
+    assert t.unpriced_cost() == []
+
+
 def test_codex_translator_turn_failed_to_error():
     """turn/completed with status=failed → ERROR + DONE (no turn/failed method)."""
     from core.layers.codex import CodexEvent, CodexEventTranslator
@@ -495,10 +662,11 @@ def test_codex_translator_turn_failed_to_error():
 def test_codex_usage_limit_and_policy_declines_are_typed_endings():
     """``codexErrorInfo`` names the reason (app-server 0.156.1): a usage limit
     ends with its reset from the last rate-limit snapshot's reached window,
-    a cyber or misalignment policy block ends as a decline; any other failure
-    stays a plain error."""
+    a cyber, biology or misalignment policy block ends as a decline; any
+    other failure stays a plain error."""
     from core.events import turn_ending
     from core.layers.codex import CodexEvent, CodexEventTranslator
+    from core.layers.codex.translator import task_complete_ending
 
     t = CodexEventTranslator()
     t.translate(CodexEvent(type="account/rateLimits/updated", data={"rateLimits": {
@@ -534,13 +702,24 @@ def test_codex_usage_limit_and_policy_declines_are_typed_endings():
         ending = turn_ending.from_dict(out[0].data["ending"])
         assert (ending.window, ending.resets_at) == (window, turn_ending.epoch_to_iso(at))
 
-    for info, detail in (("cyberPolicy", "cyber"), ("misalignmentPolicyViolation", "policy"),
+    for info, detail in (("cyberPolicy", "cyber"), ("bioPolicy", "bio"),
+                         ("misalignmentPolicyViolation", "policy"),
                          ("tooManyDenials", turn_ending.DENIALS)):
         out = CodexEventTranslator().translate(CodexEvent(type="error", data={
             "error": {"message": "blocked", "codexErrorInfo": info},
             "threadId": "t", "turnId": "u", "willRetry": False}))
         ending = turn_ending.from_dict(out[0].data["ending"])
         assert (ending.reason, ending.detail) == (turn_ending.DECLINED, detail)
+    # Codex 0.171's biology policy reads as the cyber one does, in a chat's
+    # turn and in a terminal's rollout (snake case there).
+    bio = CodexEventTranslator().translate(CodexEvent(type="turn/completed", data={"turn": {
+        "status": "failed", "error": {"message": "blocked", "codexErrorInfo": "bioPolicy"}}}))
+    assert turn_ending.from_dict(bio[0].data["ending"]) == turn_ending.TurnEnding(
+        reason=turn_ending.DECLINED, detail="bio")
+    assert task_complete_ending({"error": {"message": "blocked", "codex_error_info": "bio_policy"}}) == (
+        turn_ending.TurnEnding(reason=turn_ending.DECLINED, detail="bio"))
+    assert bio[0].data["message"] == ("⚠ The model's safety classifier declined this turn (bio), so it "
+                                      "ended here. Rephrase the request, or continue on another model.")
     # Codex 0.160's Guardian circuit breaker: not the model's classifier, so
     # the ending says what happened and does not offer a model change.
     denials = turn_ending.TurnEnding(reason=turn_ending.DECLINED, detail=turn_ending.DENIALS)
@@ -558,6 +737,33 @@ def test_codex_usage_limit_and_policy_declines_are_typed_endings():
     out = CodexEventTranslator().translate(CodexEvent(type="turn/completed", data={"turn": {
         "status": "failed", "error": {"message": "boom", "codexErrorInfo": "internalServerError"}}}))
     assert turn_ending.from_dict(out[0].data["ending"]).reason == turn_ending.ERROR
+
+
+@pytest.mark.parametrize("info, scope", [
+    ("apiKeySpendLimitExceeded", "key"),
+    ("projectSpendLimitExceeded", "project"),
+    ("organizationSpendLimitExceeded", "organization"),
+])
+def test_codex_api_spend_limits_are_limits_that_name_their_scope(info, scope):
+    """An OpenAI API spend limit (Codex 0.172) is a limit, not an engine
+    error: its detail is Codex's own words, which name the scope, and it
+    names no window and no reset. The same in a chat's turn and in a
+    terminal's rollout (snake case there)."""
+    import re
+
+    from core.events import turn_ending
+    from core.layers.codex import CodexEvent, CodexEventTranslator
+    from core.layers.codex.translator import task_complete_ending
+
+    words = f"Your API {scope} has reached its spend limit."
+    out = CodexEventTranslator().translate(CodexEvent(type="turn/completed", data={"turn": {
+        "status": "failed", "error": {"message": words, "codexErrorInfo": info}}}))
+    assert [e.type for e in out] == ["error", "done"]
+    ending = turn_ending.from_dict(out[0].data["ending"])
+    assert ending == turn_ending.TurnEnding(reason=turn_ending.LIMIT, detail=words)
+    assert out[0].data["message"] == f"⚠ Usage limit reached. {words}"
+    snake = re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), info)
+    assert task_complete_ending({"error": {"message": words, "codex_error_info": snake}}) == ending
 
 
 def test_codex_error_codex_retries_does_not_end_the_turn():

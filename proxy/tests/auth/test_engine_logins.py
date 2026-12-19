@@ -12,6 +12,7 @@ module's global path when the env carries none).
 import asyncio
 import base64
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,7 @@ from auth import rate_limiter
 
 A = SimpleNamespace(sub="user-a", role="member")
 B = SimpleNamespace(sub="user-b", role="member")
+ADMIN = SimpleNamespace(sub="user-admin", role="admin")
 BEARER = SimpleNamespace(sub="user-a", role="admin", is_api_key=True)
 
 _BUCKET = getattr(openai_api, "_START_BUCKET", "oauth_start_openai")
@@ -298,7 +300,7 @@ def test_finish_stores_the_login_off_the_loop(rig, monkeypatch):
         }]
         ra, pa = await _connected(rig, A)
         pa.complete(_blob("A"))
-        assert await _finish(ra["login_id"], A) == {"subscription": {"id": "refreshed-sub"}}
+        assert await _finish(ra["login_id"], A) == {"subscription": {"id": "refreshed-sub"}, "created": False}
         rig.store.get_subscription.assert_called_once_with("row-a")
         rig.store.add_subscription.assert_called_once()
 
@@ -507,6 +509,42 @@ def test_a_login_is_registered_before_its_output_is_read(rig):
     asyncio.run(scenario())
 
 
+def test_the_log_says_a_line_came_and_never_holds_the_code(rig, caplog):
+    caplog.set_level(logging.DEBUG, logger=openai_api.logger.name)
+
+    async def scenario():
+        task = _start(A)
+        proc = await _parked(rig, 1)
+        # The link carries the code too: no line of either reaches the log.
+        proc._lines = [b"Open https://auth.openai.com/codex/device?user_code=ABCD-EFGH\n", b"ABCD-EFGH\n"]
+        proc.release()
+        started = await task
+        assert started["user_code"] == "ABCD-EFGH"
+        assert "ABCD-EFGH" in started["url"]
+
+    asyncio.run(scenario())
+    said = [r.getMessage() for r in caplog.records]
+    assert not any("ABCD-EFGH" in m for m in said)
+    assert any("output line 2 read" in m for m in said)
+
+
+def test_a_start_that_reads_no_code_ends_its_sign_in(rig):
+    async def scenario():
+        task = _start(A)
+        proc = await _parked(rig, 1)
+        # The code comes before the link, so the start never reads it as one.
+        proc._lines = [b"ABCD-EFGH\n", b"Open https://auth.openai.com/codex/device\n"]
+        proc.release()
+        exc = await _refusal(task)
+        assert exc.status_code == 500
+        assert "could not start" in exc.detail
+        assert openai_api._active_logins == {}
+        assert proc.signals
+        assert not rig.base.exists() or list(rig.base.iterdir()) == []
+
+    asyncio.run(scenario())
+
+
 def test_a_start_replaced_by_a_newer_one_answers_409(rig):
     async def scenario():
         ta = _start(A)
@@ -521,6 +559,218 @@ def test_a_start_replaced_by_a_newer_one_answers_409(rig):
         ra2 = await ta2
         assert list(openai_api._active_logins) == [ra2["login_id"]]
         assert not Path(pa.env["CODEX_HOME"]).exists()  # noqa: ASYNC240  # a test's own temporary files
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Whose account a sign-in is stored for, and on which row
+# ---------------------------------------------------------------------------
+
+async def _signed_in(rig, user, owner_type: str, blob: dict):
+    """A login started by ``user`` for ``owner_type`` whose CLI wrote ``blob``."""
+    task = asyncio.ensure_future(openai_api.oauth_start(OAuthStartRequest(owner_type=owner_type), user=user))
+    proc = await _parked(rig, len(rig.procs) + 1)
+    proc.release()
+    started = await task
+    proc.complete(blob)
+    return started["login_id"]
+
+
+def _row(owner: str, identity: str, **over) -> dict:
+    return {"id": f"row-{owner}", "auth_type": "oauth", "provider": "openai", "oauth_email": identity,
+            "status": "active", "contribute_platform": False, "label": "ChatGPT (subscription)",
+            "owner_sub": owner, **over}
+
+
+def test_an_admins_platform_sign_in_is_a_new_row_of_theirs_in_the_pool(rig):
+    async def scenario():
+        login = await _signed_in(rig, ADMIN, "platform", _blob("A"))
+        done = await _finish(login, ADMIN)
+        kw = rig.store.add_subscription.call_args.kwargs
+        assert (kw["owner_sub"], kw["layer"], kw["oauth_email"]) == ("user-admin", "codex-cli", "acct-A")
+        assert kw["use_personal"] is True and kw["contribute_platform"] is True
+        assert done == {"subscription": {"id": "new-sub"}, "created": True}
+
+    asyncio.run(scenario())
+
+
+def test_a_members_own_sign_in_is_theirs_and_out_of_the_pool(rig):
+    async def scenario():
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        await _finish(login, A)
+        kw = rig.store.add_subscription.call_args.kwargs
+        assert kw["owner_sub"] == "user-a"
+        assert kw["use_personal"] is True and kw["contribute_platform"] is False
+
+    asyncio.run(scenario())
+
+
+def _roles(monkeypatch, **by_sub: str) -> None:
+    """The role the database holds for each person, read when the finish stores."""
+    from storage import database
+    monkeypatch.setattr(database, "get_user", lambda sub: {"role": by_sub.get(sub, "member")})
+
+
+def test_an_admins_own_sign_in_from_settings_is_theirs_and_shared_with_the_agents(rig, monkeypatch):
+    _roles(monkeypatch, **{"user-admin": "admin"})
+
+    async def scenario():
+        login = await _signed_in(rig, ADMIN, "user", _blob("A"))
+        await _finish(login, ADMIN)
+        kw = rig.store.add_subscription.call_args.kwargs
+        assert kw["owner_sub"] == "user-admin"
+        assert kw["use_personal"] is True and kw["contribute_platform"] is True
+
+    asyncio.run(scenario())
+
+
+def test_an_own_sign_in_is_shared_by_the_role_the_person_holds_at_the_finish(rig, monkeypatch):
+    raised = SimpleNamespace(sub="user-a", role="admin")
+    lowered = SimpleNamespace(sub="user-admin", role="member")
+
+    async def scenario():
+        # Made an admin after the start: the new row is shared with the agents.
+        _roles(monkeypatch, **{"user-admin": "admin"})
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        _roles(monkeypatch, **{"user-a": "admin", "user-admin": "admin"})
+        await _finish(login, raised)
+        kw = rig.store.add_subscription.call_args.kwargs
+        assert kw["owner_sub"] == "user-a" and kw["contribute_platform"] is True
+
+        # An admin lowered after the start: the new row is not shared.
+        _roles(monkeypatch, **{"user-a": "admin", "user-admin": "admin"})
+        login = await _signed_in(rig, ADMIN, "user", _blob("B"))
+        _roles(monkeypatch, **{"user-a": "admin"})
+        await _finish(login, lowered)
+        kw = rig.store.add_subscription.call_args.kwargs
+        assert kw["owner_sub"] == "user-admin" and kw["contribute_platform"] is False
+
+    asyncio.run(scenario())
+
+
+def test_a_members_platform_start_is_refused(rig):
+    async def scenario():
+        exc = await _refusal(openai_api.oauth_start(OAuthStartRequest(owner_type="platform"), user=A))
+        assert exc.status_code == 403
+        assert rig.procs == []
+
+    asyncio.run(scenario())
+
+
+def test_a_platform_finish_by_someone_no_longer_an_admin_stores_nothing(rig):
+    async def scenario():
+        login = await _signed_in(rig, ADMIN, "platform", _blob("A"))
+        exc = await _refusal(_finish(login, SimpleNamespace(sub="user-admin", role="member")))
+        assert exc.status_code == 403
+        rig.store.add_subscription.assert_not_called()
+        rig.store.update_credential_data.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_the_match_reads_the_signing_persons_rows_alone(rig):
+    # B already holds the account A signs in as: A gets a row of their own.
+    b_row = _row("user-b", "acct-A")
+    rig.store.list_subscriptions.side_effect = (
+        lambda layer=None, owner_sub=None, include_disabled=False: [b_row] if owner_sub in (None, "user-b") else [])
+
+    async def scenario():
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        await _finish(login, A)
+        assert rig.store.list_subscriptions.call_args.kwargs["owner_sub"] == "user-a"
+        assert rig.store.add_subscription.call_args.kwargs["owner_sub"] == "user-a"
+        rig.store.update_credential_data.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_a_renewed_row_keeps_its_pool_flag_its_turned_off_status_and_its_name(rig):
+    mine = _row("user-a", "acct-A", status="disabled", contribute_platform=False, label="Our Plus seat")
+    rig.store.list_subscriptions.return_value = [mine]
+
+    async def scenario():
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        done = await _finish(login, A)
+        # Turned-off rows are read too: the match finds this one, never a second row.
+        assert rig.store.list_subscriptions.call_args.kwargs["include_disabled"] is True
+        rig.store.add_subscription.assert_not_called()
+        rig.store.update_credential_data.assert_called_once()
+        kw = rig.store.update_subscription.call_args.kwargs
+        assert kw["status"] == "disabled"
+        assert "label" not in kw and "contribute_platform" not in kw and "use_personal" not in kw
+        assert done == {"subscription": {"id": "refreshed-sub"}, "created": False}
+
+    asyncio.run(scenario())
+
+
+def test_a_row_with_no_identity_is_never_adopted(rig):
+    rig.store.list_subscriptions.return_value = [_row("user-a", "")]
+
+    async def scenario():
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        await _finish(login, A)
+        rig.store.update_credential_data.assert_not_called()
+        assert rig.store.add_subscription.call_args.kwargs["oauth_email"] == "acct-A"
+
+    asyncio.run(scenario())
+
+
+def test_a_finish_naming_another_engine_stores_on_the_logins_own(rig):
+    async def scenario():
+        login = await _signed_in(rig, A, "user", _blob("A"))
+        await openai_api.oauth_finish(OAuthFinishRequest(login_id=login, layer="claude-code-cli"), user=A)
+        assert rig.store.add_subscription.call_args.kwargs["layer"] == "codex-cli"
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# A login the server no longer holds says it ended, never that it was stored
+# ---------------------------------------------------------------------------
+
+_ENDED = "This sign-in has ended. Start it again."
+
+
+async def _refusal(call) -> HTTPException:
+    with pytest.raises(HTTPException) as exc:
+        await call
+    return exc.value
+
+
+def test_a_login_replaced_by_a_newer_start_says_it_ended(rig):
+    async def scenario():
+        ra, _ = await _connected(rig, A)
+        await _connected(rig, A)
+        for call in (_status(ra["login_id"], A), _finish(ra["login_id"], A)):
+            exc = await _refusal(call)
+            assert (exc.status_code, exc.detail) == (404, _ENDED)
+        rig.store.add_subscription.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_a_swept_login_and_an_unknown_one_say_they_ended(rig):
+    async def scenario():
+        ra, _ = await _connected(rig, A)
+        openai_api._active_logins[ra["login_id"]]["started_at"] -= 1201
+        await _connected(rig, B)
+        for login_id in (ra["login_id"], "never-started"):
+            for call in (_status(login_id, A), _finish(login_id, A)):
+                exc = await _refusal(call)
+                assert (exc.status_code, exc.detail) == (404, _ENDED)
+        rig.store.add_subscription.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_another_persons_login_is_refused_and_stays_theirs(rig):
+    async def scenario():
+        ra, _ = await _connected(rig, A)
+        for call in (_status(ra["login_id"], B), _finish(ra["login_id"], B)):
+            exc = await _refusal(call)
+            assert exc.status_code == 403
+        assert ra["login_id"] in openai_api._active_logins
 
     asyncio.run(scenario())
 
@@ -563,7 +813,7 @@ def test_bearer_principals_are_refused_on_every_connect_route(rig):
         with pytest.raises(HTTPException) as exc:
             asyncio.run(call())
         assert exc.value.status_code == 403
-        assert "not API key" in exc.value.detail
+        assert "not an API key" in exc.value.detail
     assert rig.procs == []
     assert openai_api._active_logins == {}
     assert claude_api._oauth_states == {}

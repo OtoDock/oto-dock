@@ -15,6 +15,7 @@ engines.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.server
 import json
 import os
@@ -25,6 +26,7 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -34,8 +36,12 @@ from pathlib import Path
 import pytest
 import yaml
 
+from storage.identity.credential_keys import _fingerprint
+
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = REPO / "scripts"
+# What a restore run from this checkout tells a person to type: its stack's wrapper.
+CHECKOUT_COMPOSE = f"bash {REPO}/scripts/compose.sh"
 
 from tests.deploy.fake_docker import (
     FAKE_DOCKER,
@@ -80,6 +86,13 @@ def fakebin(tmp_path):
         p = b / name
         p.write_text(body)
         p.chmod(0o755)
+    # The scripts run the key function on this host's python3 when the install
+    # has no venv of its own: the test's own interpreter, which has the loader.
+    # Every other program runs on the host's python3 as before.
+    host_python = shutil.which("python3") or sys.executable
+    (b / "python3").write_text(f'#!/bin/sh\ncase "$*" in *dotenv*) exec "{sys.executable}" "$@" ;; esac\n'
+                               f'exec "{host_python}" "$@"\n')
+    (b / "python3").chmod(0o755)
     write_host_fakes(b)
     yield b
     assert host_calls(b) == [], "a script reached a command that acts on the host"
@@ -106,13 +119,15 @@ def test_no_script_run_here_names_a_host_command_without_a_fake(tmp_path, fakebi
 def _env(tmp_path, fakebin, containers, **extra):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("POSTGRES_", "OTODOCK_", "PLATFORM_", "PROXY_"))}
-    (tmp_path / "config.env").write_text("JWT_SECRET=placeholder\n")
+    (tmp_path / "config.env").write_text(f"JWT_SECRET={JWT_A}\n")
     (tmp_path / "agents").mkdir(exist_ok=True)
     env.update({
         "PATH": f"{fakebin}:{env.get('PATH', '/usr/bin:/bin')}",
         "FAKE_CONTAINERS": json.dumps(containers),
         "FAKE_LOG": str(tmp_path / "docker.log"),
         "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+        "FAKE_SERVER_PYTHON": sys.executable,
+        "FAKE_IMAGE_PYTHON": sys.executable,
         "OTODOCK_BACKUP_DIR": str(tmp_path / "backups"),
         "OTODOCK_ENV_FILE": str(tmp_path / "config.env"),
         "OTODOCK_AGENTS_DIR": str(tmp_path / "agents"),
@@ -669,7 +684,12 @@ EOF
 }
 
 
-def _macos_setup(tmp_path, *, brew_on_path=False, brew_at_candidate=False, fast_sleep=False, **env_extra):
+_BREW_INSTALLER = _MACOS_FAKES["curl"].split("<<'EOF'\n", 1)[1].rsplit("EOF\n", 1)[0]
+_BREW_COMMIT = "c0ffee" * 6 + "c0ff"
+
+
+def _macos_setup(tmp_path, *, brew_on_path=False, brew_at_candidate=False, fast_sleep=False, brew_sha=None,
+                 **env_extra):
     """install_macos_all from the real installer on a fake Mac: PATH holds
     the fakes and the system tools it runs, never the host's own brew or
     curl. The standard prefixes are two folders under ``tmp_path``;
@@ -686,9 +706,10 @@ def _macos_setup(tmp_path, *, brew_on_path=False, brew_at_candidate=False, fast_
     if fast_sleep:
         (fakes / "sleep").write_text('#!/bin/sh\nexec "$REAL_SLEEP" 0.05\n')
         (fakes / "sleep").chmod(0o755)
-    for name in ("bash", "cat", "chmod", "cp", "mkdir", "mktemp", "rm", "sleep", "tr", "wc"):
+    for name in ("bash", "cat", "chmod", "cp", "mkdir", "mktemp", "rm", "sha256sum", "sleep", "tr", "wc"):
         (tools / name).symlink_to(shutil.which(name))
     first, second = tmp_path / "opt" / "bin" / "brew", tmp_path / "usrlocal" / "bin" / "brew"
+    sha = brew_sha or hashlib.sha256(_BREW_INSTALLER.encode()).hexdigest()
     path = f"{fakes}:{tools}"
     if brew_on_path:
         onpath = tmp_path / "onpath"
@@ -707,7 +728,9 @@ def _macos_setup(tmp_path, *, brew_on_path=False, brew_at_candidate=False, fast_
               'warn() { echo "[WARN] $*"; }; err() { echo "[ERROR] $*" >&2; }\n'
               'SUDO=sudo\nSKIP_TIER_2=false\nOTODOCK_PYTHON_MINOR=3.13\n'
               f'BREW_CANDIDATES="{first} {second}"\nHOMEBREW_INSTALL_URL=https://brew.example/install.sh\n'
-              + "".join(_baseline_function(n) for n in ("install_macos_all", "_find_brew", "_install_homebrew", "_brew_failed"))
+              f'HOMEBREW_INSTALL_COMMIT={_BREW_COMMIT}\nHOMEBREW_INSTALL_SHA256={_BREW_COMMIT}:{sha}\n'
+              + "".join(_baseline_function(n) for n in ("install_macos_all", "_find_brew", "_install_homebrew",
+                                                        "_brew_failed", "_download_matches"))
               + 'install_macos_all\necho "PATH-AFTER=$PATH"\n')
     env = {"PATH": path, "FAKE_CALLS": str(calls), "FAKEBIN": str(fakes), "REAL_SLEEP": shutil.which("sleep"),
            "FAKE_BREW_AT": str(first), "TMPDIR": str(tmp_path), **env_extra}
@@ -761,6 +784,23 @@ def test_macos_stops_when_homebrew_cannot_install(tmp_path, fail, said):
     assert r.returncode == 1
     assert said in r.stderr
     assert not [c for c in calls if c.startswith("brew ")], calls
+
+
+def test_homebrews_installer_runs_only_at_its_commit_and_hash(tmp_path):
+    """Homebrew's installer comes from its pinned commit, and a file whose
+    SHA-256 is not the pinned one never runs: one sentence, and the step
+    stops."""
+    default = re.search(r'^HOMEBREW_INSTALL_URL="\$\{HOMEBREW_INSTALL_URL:-([^}]+)\}"$', _BASELINE, re.M)
+    assert default and default.group(1) == ("https://raw.githubusercontent.com/Homebrew/install/"
+                                            "$HOMEBREW_INSTALL_COMMIT/install.sh")
+    r, calls, brew = _macos(tmp_path, brew_sha="0" * 64)
+    assert r.returncode == 1
+    assert r.stderr.strip().splitlines() == [
+        "[ERROR] The download of Homebrew's installer is not the file this version of OtoDock expects, so it was "
+        "not installed. Run this command again. If it says this again, OtoDock needs an update."]
+    assert any(c.startswith("curl -fsSL -o ") for c in calls)
+    assert not [c for c in calls if c.startswith(("installer", "brew "))], calls
+    assert not brew.exists()
 
 
 def test_macos_sudo_refresh_ends_with_an_interrupted_run(tmp_path):
@@ -891,6 +931,23 @@ def test_macos_helper_gives_back_a_gitconfig_an_older_installer_left_to_root(tmp
     r, calls, prefix = _helper(tmp_path, "macos", root_owned_gitconfig=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert f"sudo chown 501:20 {prefix}/etc/gitconfig" in calls
+
+
+def test_macos_helper_never_takes_another_accounts_gitconfig(tmp_path):
+    # Its Homebrew another account's: the gitconfig there is theirs, and a
+    # sudo chown would ask a person who is no administrator for a password.
+    if os.geteuid() == 0:
+        pytest.skip("root writes a read-only folder")
+    prefix = tmp_path / "brew"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin").chmod(0o555)
+    try:
+        r, calls, _ = _helper(tmp_path, "macos", root_owned_gitconfig=True)
+    finally:
+        (prefix / "bin").chmod(0o755)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [c for c in calls if c.startswith("sudo")], calls
+    assert "[WARN] Could not install the git credential helper" in r.stdout
 
 
 @pytest.mark.parametrize("os_type", ["macos", "linux"])
@@ -1038,6 +1095,92 @@ def test_npm_files_already_the_persons_and_a_system_prefix_are_left_alone(tmp_pa
     finally:
         (prefix / "lib" / "node_modules").chmod(0o755)
     assert r.returncode == 0 and calls == [f"sudo chown -R -h 501:20 {tmp_path / 'system' / 'home' / '.npm'}"]
+
+
+
+def _cli_step(tmp_path, os_type, *, writable, claude="2.1.1", codex="0.1.0"):
+    """install_clis from the real installer: claude, codex, npm and sudo are
+    logging fakes (npm answers a prefix under ``tmp_path``, writable or not),
+    with the real grep, head and awk. Returns the run and the calls logged."""
+    if not writable and os.geteuid() == 0:
+        pytest.skip("root writes a read-only folder")
+    fakes, tools, prefix = tmp_path / "clibin", tmp_path / "clitools", tmp_path / "brew"
+    for d in (fakes, tools, prefix / "lib" / "node_modules", prefix / "bin"):
+        d.mkdir(parents=True)
+    bodies = {
+        "claude": f'#!/bin/sh\necho "{claude} (Claude Code)"\n',
+        "codex": f'#!/bin/sh\necho "codex-cli {codex}"\n',
+        "npm": f'#!/bin/sh\n[ "$1" = prefix ] && {{ echo "{prefix}"; exit 0; }}\necho "npm $*" >> "$FAKE_CALLS"\n',
+        "sudo": '#!/bin/sh\necho "sudo $*" >> "$FAKE_CALLS"\n',
+    }
+    for name, body in bodies.items():
+        (fakes / name).write_text(body)
+        (fakes / name).chmod(0o755)
+    for name in ("bash", "grep", "head", "awk"):
+        (tools / name).symlink_to(shutil.which(name))
+    calls = tmp_path / "cli.log"
+    calls.touch()
+    script = ('set -euo pipefail\n'
+              'info() { echo "[INFO] $*"; }; ok() { echo "[OK] $*"; }\n'
+              'warn() { echo "[WARN] $*"; }; err() { echo "[ERROR] $*" >&2; }\n'
+              f'SUDO=sudo\nOS_TYPE={os_type}\nSKIP_CLAUDE_CLI=false\nSKIP_CODEX_CLI=false\n'
+              'CLAUDE_CODE_VERSION=2.1.346\nCODEX_VERSION=0.177.4\nCLIS_LEFT=""\n'
+              # A function an older installer lacks is left out: such an installer
+              # then fails these tests on what it does, never on the harness.
+              + "".join(_baseline_function(n) for n in ("_cli_ver", "_shown", "_verify_resolved_cli", "_npm_sudo",
+                                                        "_npm_folder_not_yours_on_a_mac", "_install_pinned_cli",
+                                                        "install_clis") if re.search(rf"^{n}\(\) \{{", _BASELINE, re.M))
+              + "install_clis\necho done\n")
+    if not writable:
+        (prefix / "lib" / "node_modules").chmod(0o555)
+    try:
+        r = subprocess.run([str(tools / "bash"), "-c", script], env={"PATH": f"{fakes}:{tools}", "FAKE_CALLS": str(calls)},
+                           cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    finally:
+        (prefix / "lib" / "node_modules").chmod(0o755)
+    return r, calls.read_text().splitlines()
+
+
+SHARED_TOOLS = "for you when it starts, since this Mac's shared tools are not yours to change."
+
+
+def test_a_mac_whose_homebrew_is_another_accounts_asks_nothing_for_the_clis(tmp_path):
+    # A person who is no administrator of the Mac, its Homebrew another
+    # account's with older CLIs: the install asked for sudo and ended before
+    # the satellite was unpacked. Now nothing is asked, nothing is installed
+    # there, the run goes on, and one sentence says who installs them.
+    r, calls = _cli_step(tmp_path, "macos", writable=False)
+    assert r.returncode == 0 and r.stdout.rstrip().endswith("done"), r.stdout + r.stderr
+    assert calls == [], calls
+    said = [line for line in r.stdout.splitlines() if SHARED_TOOLS in line]
+    assert said == [f"[INFO] OtoDock installs its own copies of Claude Code and Codex {SHARED_TOOLS}"]
+    words = said[0].removeprefix("[INFO] ")
+    assert ";" not in words and "\u2014" not in words and words.count(".") == 1
+
+
+def test_a_mac_names_only_the_cli_that_is_off_its_pin(tmp_path):
+    r, calls = _cli_step(tmp_path, "macos", writable=False, claude="2.1.346")
+    assert r.returncode == 0 and calls == [], r.stdout + r.stderr
+    assert "[OK] Claude Code CLI at pinned 2.1.346" in r.stdout
+    assert f"[INFO] OtoDock installs its own copy of Codex {SHARED_TOOLS}" in r.stdout
+
+
+def test_a_mac_whose_homebrew_is_the_persons_installs_the_clis_there_with_no_sudo(tmp_path):
+    r, calls = _cli_step(tmp_path, "macos", writable=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls == ["npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.346",
+                     "npm install -g --allow-scripts=@openai/codex @openai/codex@0.177.4"]
+    assert SHARED_TOOLS not in r.stdout
+
+
+def test_linux_keeps_sudo_for_a_system_npm_folder(tmp_path):
+    # NodeSource's /usr: install.sh unlocked sudo at its start (a person with
+    # no sudo stopped at the system packages before this step).
+    r, calls = _cli_step(tmp_path, "linux", writable=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls == ["sudo npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.346",
+                     "sudo npm install -g --allow-scripts=@openai/codex @openai/codex@0.177.4"]
+    assert SHARED_TOOLS not in r.stdout
 
 
 # ── dev-setup.sh stops while the platform's units run ──────────────────
@@ -1472,8 +1615,12 @@ def test_disk_preflight_floor_must_be_a_whole_number(tmp_path):
 import gzip
 import io
 
-KEY_A = "a" * 32
-KEY_B = "b" * 32
+# The fingerprints the server records for a key (credential_keys._fingerprint):
+# KEY_A is the test install's own JWT_SECRET (``_env`` writes it), KEY_B another
+# install's.
+JWT_A = "placeholder"
+KEY_A = _fingerprint(JWT_A)
+KEY_B = _fingerprint("another install's secret")
 
 
 TOKEN_FILE = "./github-tokens/dev-admin/walk-a1.json"
@@ -1497,7 +1644,7 @@ def _archive(path: Path, members: dict) -> None:
                 tf.addfile(info, io.BytesIO(data))
 
 
-def _run_dir(tmp_path, *, version="1.8.0", keys=None, floor=None, tree=True, db_name="db.sql.gz",
+def _run_dir(tmp_path, *, version="2.0.0", keys=None, tree=True, db_name="db.sql.gz",
              members=None, errors=0, sessions="present") -> Path:
     """A backup.sh run directory: the dump, the agents archive built from
     ``members``, the sessions archive (``sessions``: "present" writes it,
@@ -1513,8 +1660,6 @@ def _run_dir(tmp_path, *, version="1.8.0", keys=None, floor=None, tree=True, db_
         lines.append(f"sessions={sessions if tree else 'pruned'}")
     if keys is not None:
         lines.append("credential_keys=" + json.dumps(keys))
-    if floor is not None:
-        lines.append("credential_keys_floor=" + json.dumps(floor))
     lines.append("complete=1")
     (d / "manifest").write_text("\n".join(lines) + "\n")
     if tree:
@@ -1548,15 +1693,29 @@ def _stack(tmp_path, *, running=False, status=None, sessions_volume=True):
 def _restore(tmp_path, fakebin, containers, target, *args, **extra):
     extra.setdefault("FAKE_VOLUMES", json.dumps({"vol-agents": str(tmp_path / "vol-agents"),
                                                  "vol-sessions": str(tmp_path / "vol-sessions")}))
-    extra.setdefault("FAKE_IMAGE_VERSION", "1.8.0")
+    extra.setdefault("FAKE_IMAGE_VERSION", "2.1.0")
     extra.setdefault("FAKE_KEYS", json.dumps({KEY_A: "JWT_SECRET"}))
     # A set OTODOCK_AGENTS_DIR means the host, so the stack's restores unset it.
     extra.setdefault("OTODOCK_AGENTS_DIR", "")
     return _run("restore.sh", tmp_path, fakebin, containers, str(target), *args, stdin="yes\n", **extra)
 
 
+#: The mark the next boot reads as a restore (``platform_marks.RESTORED``).
+_RESTORE_MARK = "VALUES ('platform_restored', '1')"
+
+
+#: The image's own Python: a one-off run on it is the key function, which reads
+#: the settings text on its standard input and mounts nothing.
+IMAGE_PY = "/opt/otodock/proxy/venv/bin/python"
+
+
 def _one_offs(tmp_path) -> list[list[str]]:
-    return [a for a in _calls(tmp_path) if a[:1] == ["run"]]
+    """The one-off containers that reach a volume or a file (the key function's left out)."""
+    return [a for a in _calls(tmp_path) if a[:1] == ["run"] and IMAGE_PY not in a]
+
+
+def _mounts(args: list[str]) -> list[str]:
+    return [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-v"]
 
 
 def test_a_run_directory_restores_the_database_and_the_tree_into_the_volume(tmp_path, fakebin):
@@ -1564,23 +1723,24 @@ def test_a_run_directory_restores_the_database_and_the_tree_into_the_volume(tmp_
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 0, r.stderr
-    assert "every key the backup needs is held here" in r.stdout
+    assert "every key the backup needs is in" in r.stdout
     assert _fed(tmp_path)
     schema = [a for a in _calls(tmp_path) if a[:1] == ["exec"] and "DROP SCHEMA IF EXISTS public CASCADE" in a]
     assert schema, "the public schema is recreated before the dump"
     runs = _one_offs(tmp_path)
     checks = [a for a in runs if "-c" in a and "--network" in a and "vol-agents:/opt/otodock/agents:ro" in a]
     assert checks, "the archive is checked by a one-off with the archive on stdin and the volume read-only"
-    assert not any(".tar.gz" in " ".join(a) for a in runs), "no archive path is mounted into a container"
+    assert not any(".tar.gz" in m for a in runs for m in _mounts(a)), "no archive path is mounted into a container"
     calls = _calls(tmp_path)
     first_check = next(i for i, a in enumerate(calls) if a[:1] == ["run"] and "-c" in a)
     first_psql = next(i for i, a in enumerate(calls) if a[:1] == ["exec"] and "psql" in a and "-v" in a)
     assert first_check < first_psql, "the archives are checked before the database is touched"
-    assert any(a[:1] == ["exec"] and "DELETE FROM platform_settings WHERE key = 'credential_key_fingerprints'" in " ".join(a)
-               for a in calls), "the restored record of the source's keys is cleared"
-    # A restore takes up nothing the dump left open.
-    assert any(a[:1] == ["exec"] and "'platform_alive_at', 'platform_held_at', 'platform_clean_stop'" in " ".join(a)
-               for a in calls), "the restored marks of the source's last boot are cleared"
+    # A restore takes up nothing the dump left open, clears the restored record of the source's keys and
+    # leaves its own marks, the key's among them: one statement.
+    marks = [" ".join(a) for a in calls if a[:1] == ["exec"] and _RESTORE_MARK in " ".join(a)]
+    assert len(marks) == 1
+    assert ("'platform_alive_at', 'platform_held_at', 'platform_clean_stop', 'credential_key_fingerprints', "
+            "'credential_rows_key'") in marks[0] and "('credential_key_awaited', '1')" in marks[0]
     assert any("vol-agents:/opt/otodock/agents" in a for a in runs), "the tree goes into the volume"
     assert (vol / "helper" / "workspace" / "notes.md").read_text() == "restored"
     assert os.readlink(vol / "helper" / "py") == "/usr/bin/python3"
@@ -1591,9 +1751,11 @@ def test_a_run_directory_restores_the_database_and_the_tree_into_the_volume(tmp_
     assert any("vol-sessions:/opt/otodock/sessions" in a for a in runs), "the sessions tree goes into its volume"
     assert (sessions / TOKEN_FILE[2:]).read_text() == '{"access_token": "restored"}'
     assert not (sessions / "stale-index.json").exists() and not list(sessions.glob(".pre-restore-*"))
-    order = [a for a in runs if "-v" in a and ":ro" not in " ".join(a)]
-    assert "vol-agents:/opt/otodock/agents" in order[0] and "vol-sessions:/opt/otodock/sessions" in order[-1]
-    assert "the sessions tree in vol-sessions" in r.stdout
+    rw = [a for a in runs if _mounts(a) and not _mounts(a)[0].endswith(":ro")]
+    puts = [_mounts(a)[0] for a in rw if not a[-1].startswith(".pre-restore-")]
+    assert puts == ["vol-sessions:/opt/otodock/sessions", "vol-agents:/opt/otodock/agents"], "the sign-ins go back first"
+    assert all(a[-1].startswith(".pre-restore-") for a in rw[len(puts):]), "the kept folders go after every step"
+    assert "the sign-in tokens in vol-sessions; the agents' files in vol-agents: replaced by the backup's." in r.stdout
 
 
 @pytest.mark.parametrize("sessions, said", [
@@ -1602,9 +1764,9 @@ def test_a_run_directory_restores_the_database_and_the_tree_into_the_volume(tmp_
     ("skipped", "backup skipped the sessions tree"),
 ])
 def test_a_run_without_a_sessions_archive_restores_the_rest_and_says_so(tmp_path, fakebin, sessions, said):
-    """A 1.8.0 run from before the sessions tree was archived, or one whose
-    trees retention pruned: the agents tree comes back, the connected
-    accounts' tokens do not, and the operator is told to connect them again."""
+    """A run whose sessions archive is missing, pruned by the retention or
+    skipped: the agents tree comes back, the connected accounts' tokens do
+    not, and the operator is told to connect them again."""
     containers, vol = _stack(tmp_path)
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, sessions=sessions)
     r = _restore(tmp_path, fakebin, containers, d)
@@ -1614,7 +1776,7 @@ def test_a_run_without_a_sessions_archive_restores_the_rest_and_says_so(tmp_path
     assert (tmp_path / "vol-sessions" / "stale-index.json").exists()
     # Nothing of the sessions tree is replaced, and with no histories in it
     # nothing is said about them.
-    assert not any(".tar.gz" in " ".join(a) or "sessions:ro" in " ".join(a) for a in _one_offs(tmp_path))
+    assert not any(".tar.gz" in m or m.endswith("sessions:ro") for a in _one_offs(tmp_path) for m in _mounts(a))
     assert "kept aside" not in r.stdout and not list((tmp_path / "vol-sessions").glob("history*"))
 
 
@@ -1641,7 +1803,7 @@ def test_histories_that_did_not_come_with_the_run_are_set_aside_never_deleted(tm
     runs = [a for a in _one_offs(tmp_path) if "vol-sessions:/opt/otodock/sessions" in a]
     assert len(runs) == 1 and "--network" in runs[0] and "none" in runs[0]
     order = [" ".join(a) for a in _one_offs(tmp_path) if "-v" in a and ":ro" not in " ".join(a)]
-    assert "vol-agents" in order[0] and "vol-sessions" in order[-1], "after the agents tree is in place"
+    assert "vol-agents" in order[0] and "vol-sessions" in order[1], "after the agents tree is in place"
 
 
 def test_histories_that_came_with_the_run_replace_this_installs_own(tmp_path, fakebin):
@@ -1676,7 +1838,7 @@ def test_a_sessions_archive_that_fails_the_check_changes_nothing(tmp_path, fakeb
     (d / "manifest").write_text((d / "manifest").read_text() + "sessions=present\n")
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1
-    assert "sessions.tar.gz did not pass the check" in r.stderr
+    assert "The backup's file sessions.tar.gz holds an entry that cannot be restored safely: ./a/../../evil" in r.stderr
     assert not _fed(tmp_path) and (vol / "stale.txt").exists()
     assert (tmp_path / "vol-sessions" / "stale-index.json").exists()
 
@@ -1687,21 +1849,21 @@ def test_db_only_leaves_the_tree_alone(tmp_path, fakebin):
     r = _restore(tmp_path, fakebin, containers, d, "--db-only")
     assert r.returncode == 0, r.stderr
     assert _fed(tmp_path)
-    assert not any("python3" in a for a in _one_offs(tmp_path))
+    assert not any(m for a in _one_offs(tmp_path) for m in _mounts(a) if not m.endswith(":ro"))
     assert (vol / "stale.txt").exists()
 
 
 def test_a_backup_from_a_newer_release_is_refused_unless_allowed(tmp_path, fakebin):
     containers, vol = _stack(tmp_path)
-    d = _run_dir(tmp_path, version="1.9.0", keys={KEY_A: "JWT_SECRET"})
+    d = _run_dir(tmp_path, version="2.2.0", keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1
-    assert "taken on OtoDock 1.9.0 and this install runs 1.8.0" in r.stderr
+    assert "taken on OtoDock 2.2.0 and this install runs 2.1.0" in r.stderr
     assert "OTODOCK_ALLOW_NEWER_DATABASE=true" in r.stderr
     assert not _fed(tmp_path) and (vol / "stale.txt").exists()
     r = _restore(tmp_path, fakebin, containers, d, "--allow-newer")
     assert r.returncode == 0, r.stderr
-    assert "WARNING: this backup was taken on OtoDock 1.9.0" in r.stderr
+    assert "WARNING: this backup was taken on OtoDock 2.2.0" in r.stderr
     assert _fed(tmp_path)
 
 
@@ -1710,41 +1872,14 @@ def test_a_backup_whose_keys_this_install_lacks_is_refused_naming_them(tmp_path,
     d = _run_dir(tmp_path, keys={KEY_B: "CREDENTIAL_ENCRYPTION_KEY entry 1", KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1
-    assert "keys this install cannot read" in r.stderr
+    assert "need keys this install does not have" in r.stderr
     assert f"CREDENTIAL_ENCRYPTION_KEY entry 1 {KEY_B[:8]}" in r.stderr
     assert "JWT_SECRET " + KEY_A[:8] not in r.stderr
     assert "totp_enabled = false" in r.stderr
     assert not _fed(tmp_path) and (vol / "stale.txt").exists()
     r = _restore(tmp_path, fakebin, containers, d, "--ignore-credential-key")
     assert r.returncode == 0, r.stderr
-    assert "WARNING: the credentials in this backup" in r.stderr and _fed(tmp_path)
-
-
-def test_a_1_7_1_backup_is_checked_by_the_secret_floor_record(tmp_path, fakebin):
-    containers, _ = _stack(tmp_path)
-    d = _run_dir(tmp_path, version="1.7.1", floor={"JWT_SECRET": [KEY_B]})
-    r = _restore(tmp_path, fakebin, containers, d)
-    assert r.returncode == 1
-    assert f"JWT_SECRET {KEY_B[:8]}" in r.stderr
-    d2 = _run_dir(tmp_path / "ok", version="1.7.1", floor={"JWT_SECRET": [KEY_A]}) if (tmp_path / "ok").mkdir() is None else None
-    r = _restore(tmp_path, fakebin, containers, d2)
-    assert r.returncode == 0, r.stderr
-
-
-def test_a_target_that_never_recorded_its_keys_or_a_bare_dump_is_not_checked(tmp_path, fakebin):
-    containers, _ = _stack(tmp_path)
-    d = _run_dir(tmp_path, keys={KEY_B: "JWT_SECRET"})
-    r = _restore(tmp_path, fakebin, containers, d, FAKE_KEYS="")
-    assert r.returncode == 0, r.stderr
-    assert "has not recorded its credential keys yet" in r.stderr
-    dump = tmp_path / "old.sql.gz"
-    with gzip.open(dump, "wb") as fh:
-        fh.write(b"SELECT 1;\n")
-    (tmp_path / "docker.log").unlink()
-    r = _restore(tmp_path, fakebin, containers, dump)
-    assert r.returncode == 0, r.stderr
-    assert "a dump alone" in r.stderr and _fed(tmp_path)
-    assert not any("python3" in a for a in _one_offs(tmp_path))
+    assert "WARNING: the stored passwords and sign-ins in this backup" in r.stderr and _fed(tmp_path)
 
 
 def test_a_pruned_tree_restores_the_database_and_says_so(tmp_path, fakebin):
@@ -1766,10 +1901,10 @@ def test_a_skipped_tree_restores_the_database_and_says_why(tmp_path, fakebin):
     assert "backup skipped the trees" in r.stderr and (vol / "stale.txt").exists()
 
 
-def _snapshot_dir(tmp_path, *, version="1.8.0", shape="1.9", folder="upgrade-20261030-120000") -> Path:
-    """An upgrade.sh snapshot: the dump under its timestamped name, the env
-    and compose copies, and the manifest a 1.9.0 (``trees=none``) or a 1.8.x
-    (``agents=skipped``) upgrade.sh wrote."""
+def _snapshot_dir(tmp_path, *, version="2.0.0", folder="upgrade-20261030-120000") -> Path:
+    """An upgrade.sh folder as 2.0.0's update writes it: the dump under its
+    timestamped name, the copies of .env and the compose file, and its
+    manifest (``trees=none``)."""
     d = tmp_path / folder
     d.mkdir()
     dump = "otodock-otodock-20261030-120000.sql.gz"
@@ -1777,55 +1912,33 @@ def _snapshot_dir(tmp_path, *, version="1.8.0", shape="1.9", folder="upgrade-202
         fh.write(b"SELECT 1;\n")
     for name in (".env", "docker-compose.yml"):
         (d / name).write_text("# the copy upgrade.sh made\n")
-    trees = ["trees=none"] if shape == "1.9" else ["agents=skipped", "ssh_keys=skipped"]
     lines = [f"otodock_version={version}", "created_at=2026-10-30T12:00:00Z", "topology=docker",
-             "project=otodock", "database=otodock", f"db={dump}", "env=1", *trees,
+             "project=otodock", "database=otodock", f"db={dump}", "env=1", "trees=none",
              "credential_keys=" + json.dumps({KEY_A: "JWT_SECRET"}), "errors=0", "complete=1"]
     (d / "manifest").write_text("\n".join(lines) + "\n")
     return d
 
 
-@pytest.mark.parametrize("shape, folder", [
-    ("1.9", "upgrade-20261030-120000"),
-    ("1.8", "renamed-by-hand"),          # the 1.8.x manifest's own shape
-    ("1.8", "upgrade-20261030-120000-2"),
-], ids=["trees-none", "1.8-shape", "1.8-folder-name"])
-def test_an_upgrade_snapshot_restores_the_database_and_says_it_holds_no_trees(
-        tmp_path, fakebin, shape, folder):
+def test_an_update_folder_restores_the_database_and_keeps_the_settings_file(tmp_path, fakebin):
     containers, vol = _stack(tmp_path)
-    d = _snapshot_dir(tmp_path, shape=shape, folder=folder)
+    d = _snapshot_dir(tmp_path)
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 0, r.stderr
-    assert "the snapshot upgrade.sh takes before it changes anything" in r.stderr
-    assert "copy .env\n  and the compose files from" in r.stderr
-    assert "not readable" not in r.stderr and "skipped the trees" not in r.stderr
+    assert "This folder was made by the update script. It holds the database and no files" in r.stderr
+    assert ("copy docker-compose.yml from this folder into the install folder, keep .env as it is and set "
+            "its\n  OTODOCK_VERSION line to 2.0.0.") in r.stderr
+    assert ".env.after-update" not in r.stderr, "2.0.0's update keeps no such file"
     assert _fed(tmp_path) and (vol / "stale.txt").exists()
-
-
-def test_a_1_8_shaped_manifest_with_a_host_line_is_a_backup_run(tmp_path, fakebin):
-    """backup.sh always records the host: its skipped trees keep their reason."""
-    containers, _ = _stack(tmp_path)
-    d = _snapshot_dir(tmp_path, shape="1.8", folder="renamed-by-hand")
-    (d / "manifest").write_text((d / "manifest").read_text() + "host=box\n")
+    assert any(a[:1] == ["exec"] and _RESTORE_MARK in " ".join(a) for a in _calls(tmp_path))
+    (d / ".env.after-update").write_text("OTODOCK_VERSION=2.1.0\n")
     r = _restore(tmp_path, fakebin, containers, d)
-    assert r.returncode == 0, r.stderr
-    assert "backup skipped the trees" in r.stderr and "upgrade.sh takes" not in r.stderr
-
-
-def test_an_older_upgrade_snapshot_says_the_running_release_migrates_it_again(tmp_path, fakebin):
-    containers, _ = _stack(tmp_path)
-    d = _snapshot_dir(tmp_path, version="1.7.1")
-    r = _restore(tmp_path, fakebin, containers, d)
-    assert r.returncode == 0, r.stderr
-    assert "taken on OtoDock 1.7.1 and this install runs 1.8.0" in r.stderr
-    assert "migrates the restored database to 1.8.0 again" in r.stderr
-    # A backup.sh run as old says nothing of the kind.
+    assert f"The settings file as the update left it is {d}/.env.after-update." in r.stderr
+    # A backup.sh run of the same release says nothing of the kind.
     (tmp_path / "two").mkdir()
     containers2, _ = _stack(tmp_path / "two")
-    r = _restore(tmp_path / "two", fakebin, containers2,
-                 _run_dir(tmp_path / "two", version="1.7.1", keys={KEY_A: "JWT_SECRET"}))
+    r = _restore(tmp_path / "two", fakebin, containers2, _run_dir(tmp_path / "two", keys={KEY_A: "JWT_SECRET"}))
     assert r.returncode == 0, r.stderr
-    assert "migrates the restored database" not in r.stderr
+    assert "update script" not in r.stderr
 
 
 def test_a_set_agents_dir_restores_onto_this_host_beside_a_stack(tmp_path, fakebin):
@@ -1834,7 +1947,7 @@ def test_a_set_agents_dir_restores_onto_this_host_beside_a_stack(tmp_path, fakeb
     even with the project's proxy container present (stopped)."""
     containers, vol = _stack(tmp_path)
     # On this host the running version is the checkout's VERSIONS.md.
-    d = _run_dir(tmp_path, version="1.7.0", keys={KEY_A: "JWT_SECRET"})
+    d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     host_dir = tmp_path / "agents"
     r = _restore(tmp_path, fakebin, containers, d, OTODOCK_AGENTS_DIR=str(host_dir))
     assert r.returncode == 0, r.stderr
@@ -1845,7 +1958,7 @@ def test_a_set_agents_dir_restores_onto_this_host_beside_a_stack(tmp_path, fakeb
 
 def test_on_this_host_histories_that_did_not_come_with_the_run_are_set_aside(tmp_path, fakebin):
     containers, _vol = _stack(tmp_path)
-    d = _run_dir(tmp_path, version="1.7.0", keys={KEY_A: "JWT_SECRET"}, sessions=None)
+    d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, sessions=None)
     host_sessions = tmp_path / "host-sessions"
     (host_sessions / "history" / "agents" / "helper" / "config.git").mkdir(parents=True)
     (host_sessions / "index.json").write_text("{}")
@@ -1866,8 +1979,9 @@ def test_a_running_restarting_or_paused_proxy_refuses_the_restore_on_docker(tmp_
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1
-    assert f"the platform is running (container proxy-t2, state {status})" in r.stderr
-    assert "Stop it first. In the install folder, run: docker compose stop otodock-proxy otodock-compute" in r.stderr
+    assert (f"parts of OtoDock still run (otodock-proxy). Stop them first: {CHECKOUT_COMPOSE} stop otodock-proxy\n"
+            in r.stderr)
+    assert "Nothing was changed." in r.stderr
     assert not _fed(tmp_path)
 
 
@@ -1879,7 +1993,7 @@ def test_an_archive_that_fails_the_check_changes_nothing(tmp_path, fakebin):
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, members={"./ok.txt": "y", "./a/../../evil": "x"})
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1
-    assert "did not pass the check" in r.stderr
+    assert "The backup's file agents.tar.gz holds an entry that cannot be restored safely: ./a/../../evil" in r.stderr
     assert not _fed(tmp_path), "the database is untouched when an archive fails its check"
     assert (vol / "stale.txt").exists() and not (vol / "ok.txt").exists()
     (tmp_path / "two").mkdir()
@@ -1907,7 +2021,7 @@ def test_a_member_through_an_archived_link_fails_the_check_before_the_database(t
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, members=_through_a_link(outside, shape))
     r = _restore(tmp_path, fakebin, containers, d)
     assert r.returncode == 1, r.stderr
-    assert "did not pass the check" in r.stderr and "archived link" in r.stderr
+    assert "holds an entry that cannot be restored safely" in r.stderr and "archived link" in r.stderr
     assert not _fed(tmp_path)
     assert (vol / "stale.txt").exists() and not list(vol.glob(".pre-restore-*"))
     assert list(outside.iterdir()) == []
@@ -1929,10 +2043,10 @@ def test_an_archive_that_does_not_fit_the_volume_is_refused_before_the_database(
     (site / "sitecustomize.py").write_text(_NO_SPACE)
     r = _restore(tmp_path, fakebin, containers, d, PYTHONPATH=str(site))
     assert r.returncode == 1, r.stderr
-    assert "MB free" in r.stderr and "did not pass the check" in r.stderr
+    assert "The backup's file sessions.tar.gz unpacks to about" in r.stderr and "MB free" in r.stderr
     assert not _fed(tmp_path) and (vol / "stale.txt").exists()
     checks = [a for a in _one_offs(tmp_path) if "-c" in a]
-    assert checks and any(a.startswith("vol-agents:/opt/otodock/agents:ro") for a in checks[0]), \
+    assert checks and _mounts(checks[0]) == ["vol-sessions:/opt/otodock/sessions:ro"], \
         "the check mounts the volume read-only to measure its free space"
 
 
@@ -1941,16 +2055,18 @@ def test_a_failed_schema_recreation_stops_the_restore_before_the_dump(tmp_path, 
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, containers, d, FAKE_PSQL_FAIL="DROP SCHEMA")
     assert r.returncode == 1
-    assert "could not be recreated" in r.stderr and "PARTIAL" in r.stderr
+    assert "could not be recreated" in r.stderr and "The restore stopped while it put back the database." in r.stderr
+    assert f'Run: bash {SCRIPTS / "restore.sh"} "{d}" --db-only' in r.stderr
     assert not _fed(tmp_path), "the dump is never fed into the old schema"
-    assert (vol / "stale.txt").exists()
+    [aside] = list(vol.glob(".pre-restore-*"))
+    assert (aside / "stale.txt").exists(), "the previous files stay kept until every step succeeded"
 
 
 def test_the_postgres_container_can_be_named_outright(tmp_path, fakebin):
     """The bare-metal checkout beside a compose stack: its project has no proxy
     (host topology, the checkout's VERSIONS.md) and its Postgres is named."""
     containers, _ = _stack(tmp_path)
-    d = _run_dir(tmp_path, version="1.7.0", keys={KEY_A: "JWT_SECRET"}, tree=False)
+    d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, tree=False)
     r = _restore(tmp_path, fakebin, containers + [PG_T1], d,
                  OTODOCK_COMPOSE_PROJECT="oto-dock", OTODOCK_POSTGRES_CONTAINER="otodock-postgres")
     assert r.returncode == 0, r.stderr
@@ -1979,7 +2095,7 @@ def test_restore_on_bare_metal_refuses_while_the_compute_unit_runs(tmp_path, fak
     sysctl.chmod(0o755)
     log = tmp_path / "systemctl.log"
     containers, _ = _stack(tmp_path)
-    d = _run_dir(tmp_path, version="1.7.0", keys={KEY_A: "JWT_SECRET"}, tree=False)
+    d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"}, tree=False)
     r = _restore(tmp_path, fakebin, containers + [PG_T1], d, OTODOCK_COMPOSE_PROJECT="oto-dock",
                  OTODOCK_POSTGRES_CONTAINER="otodock-postgres", FAKE_SYSTEMCTL_LOG=str(log),
                  FAKE_ACTIVE="otodock-compute" if active else "")
@@ -2009,22 +2125,6 @@ def test_a_named_project_restores_only_its_own_containers(tmp_path, fakebin):
     r = _restore(tmp_path, fakebin, containers + [PG_T1], d, OTODOCK_COMPOSE_PROJECT="laneu-b")
     assert r.returncode == 1
     assert "project laneu-b" in r.stderr and not _fed(tmp_path)
-
-
-def test_a_missing_decrypt_only_key_warns_and_a_missing_first_key_refuses(tmp_path, fakebin):
-    containers, _ = _stack(tmp_path)
-    k_old = "c" * 32
-    d = _run_dir(tmp_path, keys={KEY_B: "CREDENTIAL_ENCRYPTION_KEY entry 1", k_old: "CREDENTIAL_ENCRYPTION_KEY entry 2",
-                                 KEY_A: "JWT_SECRET"}, tree=False)
-    r = _restore(tmp_path, fakebin, containers, d, FAKE_KEYS=json.dumps({KEY_A: "JWT_SECRET", KEY_B: "CREDENTIAL_ENCRYPTION_KEY entry 1"}))
-    assert r.returncode == 0, r.stderr
-    assert "older decrypt-only keys" in r.stderr and f"entry 2 {k_old[:8]}" in r.stderr
-    assert _fed(tmp_path)
-    (tmp_path / "two").mkdir()
-    d = _run_dir(tmp_path / "two", floor={"JWT_SECRET": [k_old, KEY_A]}, tree=False)
-    r = _restore(tmp_path, fakebin, containers, d)
-    assert r.returncode == 0, r.stderr
-    assert "older decrypt-only keys" in r.stderr
 
 
 def test_an_incomplete_tree_is_named_before_the_confirmation(tmp_path, fakebin):
@@ -2302,6 +2402,29 @@ def test_the_image_boot_check_gives_the_proxy_no_privilege_and_the_compute_run_t
     assert 'if ! out="$(timeout 60 "${AS_COMPUTE[@]}" "${SHAPE[@]}" 2>&1)"; then\n    fail ' in boot
 
 
+def test_the_image_boot_check_runs_the_render_browser_as_its_compose_file_does():
+    """The render browser boots with the capability set, the read-only root,
+    the tmpfs and the bounds its compose service gives it, and once without
+    NET_ADMIN, where its start must fail with 1 (its firewall cannot be
+    written). Its health must say its wall is up."""
+    boot = (SCRIPTS / "image-boot-check.sh").read_text()
+    opts = _boot_run(boot, "RENDER_OPTS=(", ")\n")
+    service = yaml.safe_load((REPO / "render-browser" / "docker-compose.yml").read_text())["services"][
+        "render-browser"]
+    added = [opts[i + 1] for i, w in enumerate(opts) if w == "--cap-add"]
+    assert added == service["cap_add"] == ["NET_ADMIN", "NET_RAW", "SETPCAP", "SETUID", "SETGID"]
+    assert opts[opts.index("--cap-drop") + 1] == "ALL" and service["cap_drop"] == ["ALL"]
+    assert "--read-only" in opts and service["read_only"] is True
+    assert [opts[opts.index("--tmpfs") + 1]] == service["tmpfs"]
+    assert [opts[opts.index("--security-opt") + 1]] == service["security_opt"]
+    assert int(opts[opts.index("--pids-limit") + 1]) == service["pids_limit"]
+    closed = _boot_run(boot, 'timeout 60 docker run --rm --network "$NET"', ">/dev/null")
+    assert "NET_ADMIN" not in closed and closed[-1] == "$RENDER_IMAGE"
+    assert '[ "$rc" = 1 ] || fail ' in boot
+    assert "http://127.0.0.1:8941/health status=ok render=true wall=true" in boot
+    assert 'docker run -d --name "$RENDER" --network "$NET" "${RENDER_OPTS[@]}" "$RENDER_IMAGE"' in boot
+
+
 def test_the_image_boot_check_runs_the_compute_services_own_start_check():
     """An image whose satellite does not import, or whose real start check
     fails, booted its proxy and ran a hand-written shape, and no chat ran on
@@ -2394,8 +2517,9 @@ def test_restore_refuses_while_the_compute_service_runs(tmp_path, fakebin, statu
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, [*containers, {**COMPUTE_T2, "status": status}], d)
     assert r.returncode == 1
-    assert "the compute service is running (container compute-t2): stop it first" in r.stderr
-    assert "docker compose stop otodock-proxy otodock-compute" in r.stderr
+    assert (f"parts of OtoDock still run (otodock-compute). Stop them first: {CHECKOUT_COMPOSE} stop "
+            "otodock-compute\n") in r.stderr
+    assert "Nothing was changed." in r.stderr
     assert not any(a[:1] == ["exec"] and "psql" in a and "-v" in a for a in _calls(tmp_path))
     assert (vol / "stale.txt").exists()
 
@@ -2405,10 +2529,9 @@ def test_restore_with_the_compute_service_stopped_restores_and_says_it_gets_a_ne
     d = _run_dir(tmp_path, keys={KEY_A: "JWT_SECRET"})
     r = _restore(tmp_path, fakebin, [*containers, {**COMPUTE_T2, "running": False}], d)
     assert r.returncode == 0, r.stderr
-    assert ("Restore complete. Start the platform with: docker compose up -d. It reads the .env you edited, "
-            "updates the database as it starts, and gives the compute service a new sign-in if it needs one. "
-            "Community tools are in no backup: on a new host, install them again under Admin, MCP Servers."
-            in r.stdout)
+    assert (f"Restore complete. Start the platform with: {CHECKOUT_COMPOSE} up -d. It starts with the settings in "
+            f"{tmp_path}/config.env, updates the database as it starts, and gives the compute service a new sign-in "
+            "if it needs one.") in r.stdout
 
 
 def test_restore_yes_asks_nothing(tmp_path, fakebin):
@@ -2417,7 +2540,7 @@ def test_restore_yes_asks_nothing(tmp_path, fakebin):
     r = _run("restore.sh", tmp_path, fakebin, containers, str(d), "--yes", stdin="",
              FAKE_VOLUMES=json.dumps({"vol-agents": str(tmp_path / "vol-agents"),
                                       "vol-sessions": str(tmp_path / "vol-sessions")}),
-             FAKE_IMAGE_VERSION="1.8.0", FAKE_KEYS=json.dumps({KEY_A: "JWT_SECRET"}), OTODOCK_AGENTS_DIR="")
+             FAKE_IMAGE_VERSION="2.1.0", FAKE_KEYS=json.dumps({KEY_A: "JWT_SECRET"}), OTODOCK_AGENTS_DIR="")
     assert r.returncode == 0, r.stderr
     assert "Type 'yes' to continue" not in r.stdout and "Restore complete" in r.stdout
 
@@ -2430,8 +2553,9 @@ def test_marks_only_clears_the_continuity_marks_and_nothing_else(tmp_path, fakeb
     assert r.returncode == 0, r.stderr
     assert "the continuity marks are cleared" in r.stdout
     changes = [a for a in _calls(tmp_path) if a[:1] in (["exec"], ["run"]) and "DELETE" in " ".join(a)]
-    assert len(changes) == 2
-    assert "'platform_alive_at', 'platform_held_at', 'platform_clean_stop'" in " ".join(changes[1])
+    assert len(changes) == 1
+    assert "'platform_alive_at', 'platform_held_at', 'platform_clean_stop'" in " ".join(changes[0])
+    assert _RESTORE_MARK in " ".join(changes[0]) and "('credential_key_awaited', '1')" in " ".join(changes[0])
     assert not any(a[:1] == ["run"] for a in _calls(tmp_path))
     assert (vol / "stale.txt").exists()
 
@@ -2439,6 +2563,7 @@ def test_marks_only_clears_the_continuity_marks_and_nothing_else(tmp_path, fakeb
 def test_marks_only_refuses_while_the_platform_runs(tmp_path, fakebin):
     containers, _vol = _stack(tmp_path, running=True)
     r = _run("restore.sh", tmp_path, fakebin, containers, "--marks-only", OTODOCK_AGENTS_DIR="")
-    assert r.returncode == 1 and "stop the proxy first" in r.stderr
+    assert r.returncode == 1
+    assert f"parts of OtoDock still run (otodock-proxy). Stop them first: {CHECKOUT_COMPOSE} stop otodock-proxy" in r.stderr
     assert not any("DELETE" in " ".join(a) for a in _calls(tmp_path))
 

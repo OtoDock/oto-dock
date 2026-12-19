@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from services.notifications import notification_manager as nm
+from services.notifications import (
+    connections,
+    file_updates,
+    notification_manager as nm,
+)
 from storage.automation import notification_store
 
 pytestmark = pytest.mark.asyncio
@@ -40,11 +44,11 @@ def _frames(c: _Conn) -> list[dict]:
 
 @pytest.fixture(autouse=True)
 def _clean():
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     nm._file_batches.clear()
     nm._install_id_value = ""
     yield
-    nm._user_connections.clear()
+    connections._user_connections.clear()
     nm._file_batches.clear()
     nm._install_id_value = ""
 
@@ -53,7 +57,9 @@ def _clean():
 
 async def test_a_fan_out_writes_its_rows_in_one_job_and_delivers_concurrently(monkeypatch):
     subs = [f"u{i}" for i in range(12)]
-    monkeypatch.setattr(nm, "resolve_targets", lambda scope, target, audience=None: list(subs))
+    _resolve_targets = lambda scope, target, audience=None: list(subs)
+    monkeypatch.setattr(nm, "resolve_targets", _resolve_targets)
+    monkeypatch.setattr(file_updates, "resolve_targets", _resolve_targets)
     jobs: list[str] = []
     created: list[str] = []
 
@@ -71,6 +77,7 @@ async def test_a_fan_out_writes_its_rows_in_one_job_and_delivers_concurrently(mo
         return fn(*a, **kw)
 
     monkeypatch.setattr(nm, "run_db", _run_db)
+    monkeypatch.setattr(file_updates, "run_db", _run_db)
     in_flight = 0
     peak = 0
     order: list[str] = []
@@ -107,6 +114,7 @@ async def test_the_install_id_is_read_once_and_shared_by_the_first_callers(monke
 
     monkeypatch.setattr(nm, "_install_id", _read)
     monkeypatch.setattr(nm, "run_db", _run_db)
+    monkeypatch.setattr(file_updates, "run_db", _run_db)
     assert await asyncio.gather(*(nm._install_id_async() for _ in range(5))) == ["install-1"] * 5
     assert reads == 1
     assert await nm._install_id_async() == "install-1" and reads == 1
@@ -121,8 +129,11 @@ def _wire_audience(monkeypatch, users: dict[str, _Conn]):
     deltas: list[tuple[list[str], str, str]] = []
     monkeypatch.setattr(catalog, "file_changed",
                         lambda told, agent, rel, **kw: deltas.append((sorted(told), rel, kw.get("source"))))
-    monkeypatch.setattr(nm, "resolve_targets", lambda scope, target, audience=None: list(users))
-    monkeypatch.setattr(nm, "acting_role_of", lambda sub, agent: "editor")
+    _resolve_targets = lambda scope, target, audience=None: list(users)
+    monkeypatch.setattr(nm, "resolve_targets", _resolve_targets)
+    monkeypatch.setattr(file_updates, "resolve_targets", _resolve_targets)
+    _acting_role_of = lambda sub, agent: "editor"
+    monkeypatch.setattr(file_updates, "acting_role_of", _acting_role_of)
     monkeypatch.setattr(task_store, "get_username_by_sub", lambda sub: sub)
     monkeypatch.setattr(file_sync, "should_sync_to_target", lambda rel, username, role: True)
     audience_reads = []
@@ -132,7 +143,8 @@ def _wire_audience(monkeypatch, users: dict[str, _Conn]):
         return fn(*a, **kw)
 
     monkeypatch.setattr(nm, "run_db", _run_db)
-    nm._user_connections.update({u: [c] for u, c in users.items()})
+    monkeypatch.setattr(file_updates, "run_db", _run_db)
+    connections._user_connections.update({u: [c] for u, c in users.items()})
     return deltas, audience_reads
 
 
@@ -153,7 +165,8 @@ async def test_a_burst_is_one_audience_read_and_one_frame_per_path(monkeypatch):
 async def test_the_window_closes_by_itself(monkeypatch):
     c1 = _Conn("c1")
     _wire_audience(monkeypatch, {"u1": c1})
-    monkeypatch.setattr(nm, "_FILE_UPDATED_WINDOW_S", 0.02)
+    _file_updated_window_s = 0.02
+    monkeypatch.setattr(file_updates, "_FILE_UPDATED_WINDOW_S", _file_updated_window_s)
     await nm.broadcast_file_updated("agent-x", "workspace/a.md")
     await asyncio.sleep(0.1)
     assert [f["rel_path"] for f in _frames(c1)] == ["workspace/a.md"]
@@ -188,7 +201,8 @@ async def test_the_summary_frame_and_a_refusing_live_queue(monkeypatch):
     assert full.live_queue.put({"type": wire.OPEN_APP, "app_id": "x"})
     c2 = _Conn("b", live_queue=nm.LiveQueue())
     _wire_audience(monkeypatch, {"u1": full, "u2": c2})
-    monkeypatch.setattr(nm, "_FILE_UPDATED_MAX_FRAMES", 1)
+    _file_updated_max_frames = 1
+    monkeypatch.setattr(file_updates, "_FILE_UPDATED_MAX_FRAMES", _file_updated_max_frames)
     await nm.broadcast_file_updated("agent-x", "workspace/a.md")
     await nm.broadcast_file_updated("agent-x", "workspace/b.md")
     await nm.flush_file_updates()
@@ -231,7 +245,7 @@ async def test_a_change_during_a_flush_opens_the_next_window(monkeypatch):
         await gate.wait()
         await real_send(agent, paths)
 
-    monkeypatch.setattr(nm, "_send_file_updates", _slow)
+    monkeypatch.setattr(file_updates, "_send_file_updates", _slow)
     await nm.broadcast_file_updated("agent-x", "workspace/first.md")
     nm._flush_file_batch("agent-x")                # the flush is in flight, parked
     await nm.broadcast_file_updated("agent-x", "workspace/second.md")
@@ -244,7 +258,8 @@ async def test_a_change_during_a_flush_opens_the_next_window(monkeypatch):
 async def test_a_burst_past_the_cap_ends_with_one_agent_level_frame(monkeypatch):
     c1 = _Conn("c1")
     deltas, _ = _wire_audience(monkeypatch, {"u1": c1})
-    monkeypatch.setattr(nm, "_FILE_UPDATED_MAX_FRAMES", 3)
+    _file_updated_max_frames = 3
+    monkeypatch.setattr(file_updates, "_FILE_UPDATED_MAX_FRAMES", _file_updated_max_frames)
     for i in range(7):
         await nm.broadcast_file_updated("agent-x", f"workspace/f{i}.md")
     await nm.flush_file_updates()
@@ -274,7 +289,9 @@ async def test_offline_recipients_with_pushes_never_deadlock_the_fan_out(monkeyp
     slot on a send slot none of them can free)."""
     from services.notifications import push_sender as ps
     subs = [f"u{i}" for i in range(10)]
-    monkeypatch.setattr(nm, "resolve_targets", lambda scope, target, audience=None: list(subs))
+    _resolve_targets = lambda scope, target, audience=None: list(subs)
+    monkeypatch.setattr(nm, "resolve_targets", _resolve_targets)
+    monkeypatch.setattr(file_updates, "resolve_targets", _resolve_targets)
     monkeypatch.setattr(notification_store, "create_delivery", lambda **kw: {
         "id": "d", "user_sub": kw["user_sub"], "title": "t", "body": "b", "severity": "info",
         "scope": "agent", "source": "", "delivered_at": "t", "notification_id": None,
@@ -294,6 +311,7 @@ async def test_offline_recipients_with_pushes_never_deadlock_the_fan_out(monkeyp
         return fn(*a, **kw)
 
     monkeypatch.setattr(nm, "run_db", _run_db)
+    monkeypatch.setattr(file_updates, "run_db", _run_db)
     monkeypatch.setattr("storage.pg.run_db", _run_db)
 
     async def _deliver(user_sub, delivery):          # the offline branch: a push
@@ -307,7 +325,8 @@ async def test_offline_recipients_with_pushes_never_deadlock_the_fan_out(monkeyp
 async def test_pins_and_saves_keep_their_frame_past_the_cap(monkeypatch):
     c1 = _Conn("c1")
     _wire_audience(monkeypatch, {"u1": c1})
-    monkeypatch.setattr(nm, "_FILE_UPDATED_MAX_FRAMES", 3)
+    _file_updated_max_frames = 3
+    monkeypatch.setattr(file_updates, "_FILE_UPDATED_MAX_FRAMES", _file_updated_max_frames)
     for i in range(6):
         await nm.broadcast_file_updated("agent-x", f"workspace/f{i}.md")
     await nm.broadcast_file_updated("agent-x", "workspace/plan.md", pin=True)

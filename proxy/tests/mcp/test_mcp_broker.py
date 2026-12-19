@@ -30,6 +30,7 @@ def clean_store():
     mcp_broker._store.clear()
     yield
     mcp_broker._store.clear()
+    mcp_broker._withdrawn.clear()
 
 
 # ── store lifecycle ────────────────────────────────────────────────────────
@@ -176,6 +177,47 @@ def test_cleanup_session_permission_state_purges_broker():
     mcp_broker.provision("s1", {"github": SecretBundle(env={"GH_TOKEN": "gh"})})
     session_state.cleanup_session_permission_state("s1")
     assert mcp_broker.get("s1", "github") is None
+
+
+# ── a tool taken out of a session ──────────────────────────────────────────
+
+def test_a_tool_taken_out_of_a_session_stays_out_until_the_session_ends():
+    """Its bundle goes from the dict the session holds (the same object a
+    start recorded), a later provision (a build that waited) and a put-back
+    hold it no more, the session's other tools stay, and only the session's
+    end forgets it."""
+    mcp_broker.provision("s1", {"mail": SecretBundle(env={"K": "1"}), "drive": SecretBundle(env={"K": "2"})})
+    held = mcp_broker.installed("s1")
+    before = dict(held)
+    mcp_broker.withdraw("s1", {"mail"})
+    assert mcp_broker.installed("s1") is held and set(held) == {"drive"}
+    assert mcp_broker.get("s1", "mail") is None and mcp_broker.get("s1", "drive").env == {"K": "2"}
+    assert mcp_broker.withdrawn("s1", "mail") and not mcp_broker.withdrawn("s1", "drive")
+    assert not mcp_broker.withdrawn("s2", "mail")
+    mcp_broker.provision("s1", {"mail": SecretBundle(env={"K": "3"}), "drive": SecretBundle(env={"K": "4"})})
+    assert mcp_broker.get("s1", "mail") is None and mcp_broker.get("s1", "drive").env == {"K": "4"}
+    mcp_broker.reinstall("s1", before)
+    assert mcp_broker.get("s1", "mail") is None and mcp_broker.get("s1", "drive").env == {"K": "2"}
+    assert mcp_broker.left_refusal("s1", "mail").detail == mcp_broker.ACCOUNT_LEFT
+    assert mcp_broker.left_refusal("s1", "drive") is None
+    mcp_broker.purge_session("s1")
+    assert not mcp_broker.withdrawn("s1", "mail")
+    mcp_broker.provision("s1", {"mail": SecretBundle(env={"K": "5"})})
+    assert mcp_broker.get("s1", "mail").env == {"K": "5"}
+
+
+def test_a_fetch_of_a_tool_taken_out_answers_the_account_sentence():
+    mcp_broker.provision("s1", {"mail": SecretBundle(env={"K": "1"}), "drive": SecretBundle(env={"K": "2"})})
+    mcp_broker.withdraw("s1", {"mail"})
+    with pytest.raises(HTTPException) as ei:
+        _call(f"Bearer {mcp_broker.mint_token('s1', 'mail')}")
+    assert (ei.value.status_code, ei.value.detail) == (
+        409, "This account no longer works for the agent. The tool did not use it.")
+    assert _call(f"Bearer {mcp_broker.mint_token('s1', 'drive')}") == {"env": {"K": "2"}}
+    with pytest.raises(HTTPException) as ei:
+        _call(f"Bearer {mcp_broker.mint_token('s1', 'other')}")
+    assert ei.value.status_code == 404
+    mcp_broker.purge_session("s1")
 
 
 # ── OAuth token files ride the bundle ────────────────

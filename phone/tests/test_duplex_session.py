@@ -201,9 +201,9 @@ async def test_llm_client_turn_flow_and_barge_in_chars():
 async def test_llm_client_tool_end_is_a_boundary_too():
     """tool_end must yield TOOL_USE_SIGNAL like tool_start: Codex reports
     tool calls only on completion and interactive row feeds land post-hoc,
-    so tool_end may be the ONLY boundary a layer ever sends (live-test
-    forensics 2026-08-10: three tool_ends, zero tool_starts — the pre-tool
-    sentence sat unfinalized in the TTS context until the turn ended)."""
+    so tool_end may be the ONLY boundary a layer ever sends (three
+    tool_ends, zero tool_starts: without it the pre-tool sentence sits
+    unfinalized in the TTS context until the turn ends)."""
     conn = FakeConnForLlm()
     llm = DuplexLlmClient(conn)
 
@@ -362,12 +362,12 @@ class _AbortProbeLlm:
 
 @pytest.mark.asyncio
 async def test_queued_speech_aborts_silent_turn_interrupt_style():
-    """R4.1 (the Patras case): speech queued while a turn runs a SILENT
-    phase (no TTS playing) aborts the in-flight generation for
-    interrupt-style clients — the token loop's own abort branch needs
-    tokens flowing, so a loop parked on a tool run never fires it. During
-    audible playback the barge-in machinery owns interruption (no abort),
-    and erase-style (Direct) clients keep run-to-completion."""
+    """Speech queued while a turn runs a SILENT phase (no TTS playing)
+    aborts the in-flight generation for interrupt-style clients — the
+    token loop's own abort branch needs tokens flowing, so a loop parked
+    on a tool run never fires it. During audible playback the barge-in
+    machinery owns interruption (no abort), and erase-style (Direct)
+    clients keep run-to-completion."""
     from duplex.session import DuplexSession
     from pipeline.state import CallState
 
@@ -507,8 +507,7 @@ async def test_typed_utterance_interrupts_running_turn():
     playing) must queue + abort — NOT dispatch a concurrent turn. The
     concurrent dispatch abandoned the running turn's frame queue (zombie
     task holding _utterance_task forever) and rode the proxy's post-turn
-    queue, so the reply only came after the full response (live-hit
-    2026-08-11 09:17)."""
+    queue, so the reply only came after the full response."""
     sess = _bare_session()
     sess.llm = _AbortProbeLlm()
     dispatched: list[str] = []
@@ -539,8 +538,8 @@ async def test_orphan_final_sweep_dispatches_and_queues():
     """A provider final with no VAD speech cycle (speech under Silero's
     threshold that the STT still transcribed) must not rot in the queue:
     idle → runs the normal turn machinery; turn in flight → queued + the
-    interrupt-style abort (live-hit 2026-08-11 09:17: the sentence tail
-    sat in the composer until manually sent, then echoed twice)."""
+    interrupt-style abort (the sentence tail sat in the composer until
+    manually sent, then echoed twice)."""
     sess = _bare_session()
     sess.llm = _AbortProbeLlm()
     timers: list[str] = []
@@ -778,9 +777,9 @@ async def test_turn_dispatch_hook_sends_final_and_thinking():
     """Every REAL dispatched turn must consume the composer caption
     (`final`) and drive the halo (`thinking`) — the hook fires per pipeline
     loop iteration, so continuation/queued re-dispatches get frames too
-    (live-hit 2026-08-12 04:07: a barge-in utterance re-dispatched from the
-    queue left its caption stuck in the composer for the whole think phase
-    and the halo frozen on the stale phase)."""
+    (a barge-in utterance re-dispatched from the queue left its caption
+    stuck in the composer for the whole think phase and the halo frozen on
+    the stale phase)."""
     from duplex.session import DuplexSession
 
     conn = FakeConnForLlm()
@@ -801,10 +800,10 @@ async def test_turn_dispatch_hook_sends_final_and_thinking():
 
 @pytest.mark.asyncio
 async def test_muted_frames_feed_keepalive_and_unmute_heals():
-    """2026-08-12 dead-mic incident: while muted/held, dropped mic frames
-    must ride a provider keepalive (Deepgram idle-kills after ~12s of
-    nothing), and the unmute edge must health-check + reconnect a provider
-    that died anyway — the failure was silent and permanent before."""
+    """While muted/held, dropped mic frames must ride a provider keepalive
+    (Deepgram idle-kills after ~12s of nothing), and the unmute edge must
+    health-check + reconnect a provider that died anyway — the failure was
+    silent and permanent before."""
     ws = FakeWs()
     conn = DuplexEngineConnection(ws, duplex_id="e" * 32,
                                   rate_in=16000, rate_out=24000)
@@ -845,9 +844,9 @@ async def test_muted_frames_feed_keepalive_and_unmute_heals():
 async def test_session_mute_hooks_drive_stt_lifecycle():
     """The session wires the connection hooks to the STT provider's own
     no-audio lifecycle: dropped frames feed silence at the mic cadence
-    (timeline continuity — audit F16) plus the throttled keepalive, and the
-    unmute edge heals via ensure_alive (re-marking STT active on success,
-    clearing the muted window's discarded-by-design queue)."""
+    (timeline continuity) plus the throttled keepalive, and the unmute edge
+    heals via ensure_alive (re-marking STT active on success, clearing the
+    muted window's discarded-by-design queue)."""
     from duplex.session import DuplexSession
     from pipeline.state import CallState
 
@@ -959,9 +958,8 @@ async def test_connection_routes_release_with_text():
 async def test_release_seeds_draft_and_arms_timer_when_idle():
     """Unmute-after-hold with a draft and nothing running: the draft seeds
     the pending turn and the classifier timer is armed — new speech appends,
-    or the timer sends it alone after the grace (operator design
-    2026-08-24). The STT heal runs FIRST (its clear touches only
-    muted-window artifacts, never the seed)."""
+    or the timer sends it alone after the grace. The STT heal runs FIRST
+    (its clear touches only muted-window artifacts, never the seed)."""
     sess = _bare_session()
     order: list[str] = []
 
@@ -980,7 +978,7 @@ async def test_release_seeds_draft_and_arms_timer_when_idle():
     assert list(sess.state._queued_speech) == []
     # The seed echoes back through the ACCUMULATE caption channel so the
     # composer keeps showing the held words while the user talks on
-    # (operator live-test 2026-08-25: the draft vanished at unmute).
+    # (without it the draft vanishes at unmute).
     assert {"type": "interim_final", "text": "the held draft"} in sess.conn.events
 
     # Empty draft = plain unmute: heal only, nothing seeded.
@@ -998,10 +996,10 @@ async def test_release_seeds_draft_and_arms_timer_when_idle():
 
 @pytest.mark.asyncio
 async def test_release_queues_draft_behind_busy_typed_turn_without_abort():
-    """Audit F3+F4 (2026-08-24): with a turn in flight — INCLUDING the
-    duplex typed lane, invisible to the busy checks before — the released
-    draft queues with continuation semantics: no interrupt, no concurrent
-    dispatch, consumed when the running turn finishes."""
+    """With a turn in flight — INCLUDING the duplex typed lane, invisible
+    to the busy checks before — the released draft queues with
+    continuation semantics: no interrupt, no concurrent dispatch,
+    consumed when the running turn finishes."""
     sess = _bare_session()
     sess.llm = _AbortProbeLlm()
 

@@ -1,0 +1,53 @@
+{
+ "a machine not connected": {
+  "error": [
+   "RuntimeError",
+   "Satellite sat-char not connected"
+  ]
+ },
+ "acked": {
+  "command_id": "<cmd2>",
+  "result": {
+   "alive": true,
+   "command_id": "<cmd2>",
+   "status": "ok",
+   "type": "ack"
+  }
+ },
+ "forgotten, then acked late": {
+  "cancelled": true
+ },
+ "nacked: the ack unjudged": {
+  "command_id": "<cmd1>",
+  "result": {
+   "command_id": "<cmd1>",
+   "error": "disk full",
+   "status": "error",
+   "type": "ack"
+  }
+ },
+ "the machine dropped": {
+  "error": [
+   "RuntimeError",
+   "Satellite sat-char disconnected"
+  ]
+ },
+ "the_machine_read": [
+  {
+   "command_id": "<cmd1>",
+   "type": "probe_err"
+  },
+  {
+   "command_id": "<cmd2>",
+   "type": "probe_ok"
+  },
+  {
+   "command_id": "<cmd3>",
+   "type": "probe_silent"
+  },
+  {
+   "command_id": "<cmd4>",
+   "type": "probe_silent"
+  }
+ ]
+}

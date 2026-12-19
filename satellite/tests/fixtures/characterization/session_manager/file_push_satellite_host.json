@@ -1,0 +1,182 @@
+[
+ [
+  "a write in the home",
+  {
+   "file_after": "landed",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h1",
+      "error": "",
+      "mtime_ns": "<MTIME_NS of the written file>",
+      "size": 6,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a write whose hash is wrong",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h2",
+      "error": "ValueError: hash mismatch on write: got sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 expected sha256:0000000000000000000000000000000000000000000000000000000000000000: bad.txt",
+      "status": "error",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a first chunk",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h3",
+      "error": "",
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "the last chunk",
+  {
+   "file_after": "part-one|part-two",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h4",
+      "error": "",
+      "mtime_ns": "<MTIME_NS of the written file>",
+      "size": 17,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a delete in the home",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h5",
+      "error": "",
+      "removed": true,
+      "status": "ok",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "an unknown action",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h6",
+      "error": "unknown action: 'rename'",
+      "reason": "action",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "the machine's configuration",
+  {
+   "file_after": "secret",
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h7",
+      "error": "path not authorized: satellite-host path '<TMP>/home/.oto-dock/satellite.conf' is inside this machine's own OtoDock state (its configuration, installed MCPs or another agent's tree) and is never reachable from a session",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "outside the home",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h8",
+      "error": "path not authorized: satellite-host path '<TMP>/elsewhere.txt' is outside the OS user's home directory (<TMP>/home) and allow_full_fs is disabled — ask an admin to enable full-FS access for this machine if broader scope is needed",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "a relative path",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h9",
+      "error": "path not authorized: satellite-host path must be absolute: 'relative/x.txt'",
+      "reason": "path",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ],
+ [
+  "the own agent's engine home",
+  {
+   "file_after": null,
+   "frames": [
+    [
+     "send",
+     {
+      "command_id": "h10",
+      "error": "engine home path is host-local",
+      "reason": "engine_home",
+      "status": "rejected",
+      "type": "ack"
+     }
+    ]
+   ]
+  }
+ ]
+]

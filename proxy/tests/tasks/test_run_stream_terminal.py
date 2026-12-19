@@ -1,17 +1,17 @@
 """The run stream's terminal frame (``GET /v1/tasks/runs/{id}/stream``).
 
-Phase 8 of core-seams (the finding's drift): a row that already ended asks
-the run vocabulary's ``is_terminal`` — a ``limit_exceeded`` row (a run the
-usage check blocked before it ran, which no scheduler task ever publishes
-an end for) replays and closes with ``done`` instead of keep-alives forever.
+A row that already ended asks the run vocabulary's ``is_terminal`` — a
+``limit_exceeded`` row (a run the usage check blocked before it ran, which
+no scheduler task ever publishes an end for) replays and closes with
+``done`` instead of keep-alives forever.
 
-The phase's interlude (the cancel stream): the runner is the one sender of
-``done``, after the row is stamped (``runner._end_run``); the producer's
-own three ``done`` frames are gone (they were early, unheard after a cancel,
-or a word the row did not read); the loop asks the row once after the
-subscribe and on every keep-alive tick; a frame broadcast after the run
-ended is dropped, not buffered. The ordering pins read the LIVE row at the
-moment the frame lands — never a patched ``get_run`` or ``_broadcast``.
+The cancel stream: the runner is the one sender of ``done``, after the row
+is stamped (``run_end.end``); the producer's own three ``done`` frames are
+gone (they were early, unheard after a cancel, or a word the row did not
+read); the loop asks the row once after the subscribe and on every
+keep-alive tick; a frame broadcast after the run ended is dropped, not
+buffered. The ordering pins read the LIVE row at the moment the frame lands
+— never a patched ``get_run`` or ``_broadcast``.
 """
 
 from __future__ import annotations
@@ -23,12 +23,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.events.common_events import DONE, TEXT, CommonEvent
+from core.concurrency_scan import Admission
+from core.events.common_events import DONE, METADATA, TEXT, CommonEvent
 from core.execution_layer import ResumeVerdict
-from services.scheduler import interactive, runner, scheduler, shared
+from services.scheduler import interactive, run_end, runner, scheduler, shared
 from storage import database as task_store
 from storage.automation import run_status
 from tests._compute import serve
+from tests.tasks._run_rows import set_status
 
 pytestmark = pytest.mark.asyncio
 
@@ -110,8 +112,7 @@ async def test_end_run_stamps_then_tells_and_the_word_is_the_rows(temp_db):
     q = _SnapQueue(run_id)
     shared._run_subscribers.setdefault(run_id, []).append(q)
     try:
-        await runner._end_run(run_id, run_status.CANCELLED,
-                              error_message="Interrupted by user", completed_at=shared.now_iso())
+        await run_end.end(run_id, run_end.stopped_by_person(completed_at=shared.now_iso()))
         assert q.dones() == [({"type": "done", "status": run_status.CANCELLED}, run_status.CANCELLED)]
         assert temp_db.get_run(run_id)["error_message"] == "Interrupted by user"
         # ``done`` is the last frame: the buffer and the subscribers retired with it.
@@ -180,11 +181,11 @@ def _dones(lines: list[str]) -> list[str]:
 async def test_a_stamp_with_no_broadcast_closes_the_stream_on_the_next_tick(temp_db, monkeypatch):
     run_id = "run-tick"
     temp_db.create_run(run_id, "t1", "agent-x", "manual", None, "p")
-    task_store.update_run(run_id, status=run_status.RUNNING)
+    set_status(run_id, run_status.RUNNING)
 
     async def _stamp_later():
         await asyncio.sleep(0.15)
-        task_store.update_run(run_id, status=run_status.CANCELLED)
+        task_store.end_run(run_id, run_status.CANCELLED)
 
     stamp = asyncio.ensure_future(_stamp_later())
     try:
@@ -201,13 +202,13 @@ async def test_a_stamp_with_no_broadcast_closes_the_stream_on_the_next_tick(temp
 async def test_a_row_that_ended_between_the_precheck_and_the_subscribe_closes_at_once(temp_db, monkeypatch):
     run_id = "run-gap"
     temp_db.create_run(run_id, "t1", "agent-x", "manual", None, "p")
-    task_store.update_run(run_id, status=run_status.RUNNING)
+    set_status(run_id, run_status.RUNNING)
     # The subscribe replays the buffer (the runner appends every frame there
     # while the run lives); the stamp lands in the gap.
     shared._run_event_buffer[run_id] = [{"type": "text", "text": "partial"}]
 
     def _ended(_q):
-        task_store.update_run(run_id, status=run_status.COMPLETED, output_text="partial")
+        task_store.end_run(run_id, run_status.COMPLETED, output_text="partial")
 
     try:
         lines = await asyncio.wait_for(_live_stream(monkeypatch, run_id, keepalive=5.0, after_subscribe=_ended), 5)
@@ -223,10 +224,10 @@ async def test_a_row_that_ended_between_the_precheck_and_the_subscribe_closes_at
 async def test_a_queued_done_and_a_terminal_row_yield_exactly_one_done(temp_db, monkeypatch):
     run_id = "run-both"
     temp_db.create_run(run_id, "t1", "agent-x", "manual", None, "p")
-    task_store.update_run(run_id, status=run_status.RUNNING)
+    set_status(run_id, run_status.RUNNING)
 
     def _both(q):
-        task_store.update_run(run_id, status=run_status.CANCELLED)
+        task_store.end_run(run_id, run_status.CANCELLED)
         q.put_nowait({"type": "done", "status": run_status.CANCELLED})
 
     lines = await asyncio.wait_for(_live_stream(monkeypatch, run_id, keepalive=5.0, after_subscribe=_both), 5)
@@ -236,10 +237,10 @@ async def test_a_queued_done_and_a_terminal_row_yield_exactly_one_done(temp_db, 
 async def test_a_terminal_row_read_with_no_text_yet_replays_the_output(temp_db, monkeypatch):
     run_id = "run-out"
     temp_db.create_run(run_id, "t1", "agent-x", "manual", None, "p")
-    task_store.update_run(run_id, status=run_status.RUNNING)
+    set_status(run_id, run_status.RUNNING)
 
     def _ended(_q):
-        task_store.update_run(run_id, status=run_status.COMPLETED, output_text="final answer")
+        task_store.end_run(run_id, run_status.COMPLETED, output_text="final answer")
 
     lines = await asyncio.wait_for(_live_stream(monkeypatch, run_id, keepalive=5.0, after_subscribe=_ended), 5)
     assert lines[1:] == [
@@ -251,12 +252,12 @@ async def test_a_terminal_row_read_with_no_text_yet_replays_the_output(temp_db, 
 async def test_the_runners_end_reaches_a_live_subscriber_through_the_queue(temp_db, monkeypatch):
     run_id = "run-live"
     temp_db.create_run(run_id, "t1", "agent-x", "manual", None, "p")
-    task_store.update_run(run_id, status=run_status.RUNNING)
+    set_status(run_id, run_status.RUNNING)
     shared._run_event_buffer[run_id] = []
 
     async def _end_later():
         await asyncio.sleep(0.1)
-        await runner._end_run(run_id, run_status.COMPLETED, output_text="x", completed_at=shared.now_iso())
+        await run_end.end(run_id, run_end.finished(output_text="x", completed_at=shared.now_iso()))
 
     ending = asyncio.ensure_future(_end_later())
     try:
@@ -332,14 +333,15 @@ class _Layer:
 
 @asynccontextmanager
 async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-    yield
+    yield Admission(True)
 
 
 def _drive(monkeypatch, layer: _Layer, task: shared.TaskDefinition, run_id: str,
-           session_id: str) -> tuple[asyncio.Task, _SnapQueue]:
+           session_id: str, *, reopened: dict | None = None) -> tuple[asyncio.Task, _SnapQueue]:
     """``_run_task`` the way ``_execute_task`` launches it: the run row, the
     dedup reservation and the running-tasks registry set; the builders and
-    the slot patched; a snapshotting subscriber registered up front."""
+    the slot patched; a snapshotting subscriber registered up front.
+    ``reopened``: the run's row as the restart's reopen hands it."""
     from core import concurrency
     from core.config import task_config_builder
     from core.session import session_manager, session_state
@@ -367,7 +369,7 @@ def _drive(monkeypatch, layer: _Layer, task: shared.TaskDefinition, run_id: str,
     q = _SnapQueue(run_id)
     shared._run_subscribers.setdefault(run_id, []).append(q)
     t = asyncio.get_running_loop().create_task(
-        runner._run_task(run_id, session_id, task, task.prompt, "manual", None, 1))
+        runner._run_task(run_id, session_id, task, task.prompt, "manual", None, 1, reopened=reopened))
     shared._running_tasks[run_id] = t
     t.add_done_callback(lambda _: shared._running_tasks.pop(run_id, None))
     return t, q
@@ -431,6 +433,44 @@ async def test_a_run_left_to_complete_sends_exactly_one_done_after_the_stamp(tem
     assert q.dones() == [({"type": "done", "status": run_status.COMPLETED}, run_status.COMPLETED)]
     assert [e["type"] for e, _ in q.seen] == ["text", "done"]
     assert _registries_clear(run_id, "t-cx2")
+
+
+class _Spending(_Layer):
+    """A turn that costs 0.05 (a per-turn cost, as Codex reports it)."""
+
+    async def send_message(self, session_id, prompt, **kw):
+        yield CommonEvent(type=TEXT, data={"content": "1\n2\n"})
+        yield CommonEvent(type=METADATA, data={"cost_usd": 0.05, "cost_is_delta": True})
+        yield CommonEvent(type=DONE, data={})
+
+
+@pytest.mark.parametrize(("worker", "reopened"), [(True, False), (False, False), (True, True)],
+                         ids=["worker-chat", "own-chat", "reopened-worker-chat"])
+async def test_a_run_records_what_its_round_spent(temp_db, monkeypatch, worker, reopened):
+    """A worker chat that spent 0.10 in earlier rounds runs one round of
+    0.05: the run records 0.05. A run's own chat records its whole cost, and
+    so does a worker chat's run the restart reopened: its 0.10 is the round
+    it ran before the restart."""
+    run_id, session_id = "run-cx6", "66666666-6666-4666-8666-666666666666"
+    task = _task("t-cx6")
+    chat_id = f"task-{run_id}"
+    if worker:
+        chat_id = task.target_chat_id = "worker-cx6"
+        temp_db.create_chat(chat_id, "", "agent-x", source_type="task")
+        temp_db.update_chat(chat_id, total_cost=0.10)
+    row = {"id": run_id, "started_at": "2026-01-01T00:00:00+00:00", "prompt_text": task.prompt}
+    t, _q = _drive(monkeypatch, _Spending(hold=False), task, run_id, session_id,
+                   reopened=row if reopened else None)
+    try:
+        await asyncio.wait_for(t, 20)
+        await _settle(chat_id)
+    finally:
+        shared._run_subscribers.pop(run_id, None)
+        shared._run_event_buffer.pop(run_id, None)
+    row = temp_db.get_run(run_id)
+    assert row["status"] == run_status.COMPLETED
+    assert row["cost_usd"] == pytest.approx(0.15 if reopened else 0.05)
+    assert temp_db.get_chat(chat_id)["total_cost"] == pytest.approx(0.15 if worker else 0.05)
 
 
 async def test_the_run_owes_its_report_while_it_runs(temp_db, monkeypatch):
@@ -516,7 +556,8 @@ async def test_a_stopped_ending_leaves_the_run_interrupted_not_failed(temp_db, m
     """A review turn or a queued message met the process the person's Stop
     ended (the pump recorded the ``stopped`` ending and its line as the
     error): the run reads as the person's stop, with no chat flag to say so,
-    never as an engine failure."""
+    never as an engine failure: ``cancelled``, "Interrupted by user", its
+    output kept (a person's Stop wrote ``completed`` before ``run_end``)."""
     from core.events import stream_pump, turn_ending
     run_id, session_id = "run-cx6", "66666666-6666-4666-8666-666666666666"
     layer = _Layer(hold=False)
@@ -537,10 +578,10 @@ async def test_a_stopped_ending_leaves_the_run_interrupted_not_failed(temp_db, m
         shared._run_subscribers.pop(run_id, None)
         shared._run_event_buffer.pop(run_id, None)
     row = temp_db.get_run(run_id)
-    assert row["status"] == run_status.COMPLETED
-    assert row["error_message"] is None
+    assert row["status"] == run_status.CANCELLED
+    assert row["error_message"] == "Interrupted by user"
     assert row["output_text"] == "1\n2\n"
-    assert q.dones() == [({"type": "done", "status": run_status.COMPLETED}, run_status.COMPLETED)]
+    assert q.dones() == [({"type": "done", "status": run_status.CANCELLED}, run_status.CANCELLED)]
 
 
 async def test_a_cancel_in_the_pre_slot_window_ends_the_row(temp_db, monkeypatch):
@@ -698,7 +739,7 @@ async def test_an_interactive_runs_first_prompt_carries_the_time_once(temp_db, m
     monkeypatch.setattr(sibling_awareness, "prelude_line", _line)
     driven: list[str] = []
 
-    async def _run(sid, chat_id, prompt, first_prompt_in_argv):
+    async def _run(sid, chat_id, prompt, first_prompt_in_argv, *, run_id=""):
         driven.append(prompt)
         assert first_prompt_in_argv is via_argv
     monkeypatch.setattr(interactive, "_run_interactive_task", _run)

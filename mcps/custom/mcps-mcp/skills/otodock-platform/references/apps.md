@@ -27,12 +27,23 @@ button** beside the chat composer opens and closes them; several sit in tabs (sh
 first; an amber dot means an approval is waiting). An app pinned to one chat or one
 delegation project sits on that chat's **Dock** instead and is reached only through it.
 
+On a phone, a small laptop or a tablet with its keyboard open, a tap in a docked app gives
+it the room: the message box folds to a pill (the draft, "Working" with Stop, "Needs you",
+"Notice" or "New reply") and the tabs to a thin handle. One tap on either brings both back.
+
 **The look.** An app an agent builds wears OtoDock's look in both themes by default.
 For a client or a customer outside the company, the agent asks whose brand the app
 should carry and matches it when asked. An offer, a comparison, a proposal or a form
-that someone else will open is an app shared by link, not a document. An app built
-before 1.9.0 on OtoDock's styles takes the new look at its next load. If one looks
+that someone else will open is an app shared by link, not a document. If one looks
 wrong, ask the agent that built it.
+
+**Community apps.** Browse Community's **Apps** view lists ready apps, each marked
+**Shared** (one for the team) or **Personal** (one for each member). A
+manager of the agent adds one under Agent Settings → Apps (**Browse community**) or with
+**Add from the community** in an empty Apps panel, and an admin under Admin → Community
+Apps. **Update** and **Remove** are there too: a removed app stays with its data and gets
+no more updates. Once a week the **Apps** box of Automatic updates takes a version that
+changes the page alone. Any other waits for a manager on the app itself.
 
 ## What an app can do
 
@@ -71,13 +82,18 @@ Nothing an app declares works until a person approves it. The card lists in plai
 everything the app may do (buttons, platform data, files, hosts, wakes, what it offers
 and uses from other apps, the secrets it needs), with **Details** and the exact manifest
 beneath. Any change to what the app may do voids the approval and the new release waits
-on the card, as does a release whose required secret has no value yet. A release that
+on the card, as does a release whose required secret has no value yet, and any release from a call on a
+phone line tied to an admin or from the work that call set up. A release that
 gives the app its own program waits too, even when nothing else changed. The card then
 says "This release runs its own program on your OtoDock, so it needs approval." A new
 app's first release with its own program waits the same way. A person with the right (the table
 below) presses **Approve and go live** or **Reject** on the card. The approver
 must also be allowed to run every task the app's buttons fire. The card is never
-approved automatically and your session cannot approve it.
+approved automatically and your session cannot approve it. Some releases wait for a
+manager of the agent (the owner, on a personal app), and the card says so. Such a release
+hands the app's scripts the agent's accounts, brings its keys to a changed program or
+turns its approval off. Every release of an app that shows workspace or knowledge files
+to outside people waits for a manager too.
 
 ## Releases and rollback
 
@@ -88,16 +104,20 @@ deploy the platform checks the app: what the sandbox would refuse, and how it re
 a phone, a tablet and a desktop in both themes. **Roll back** (app menu, or your
 `rollback_app`) returns to the release before the current one, and a folder app's
 database goes back with it. Your `rollback_app` refuses to bring back a release with its
-own program while the live one has none: a person rolls that back from the app's menu.
+own program while the live one has none, or another program on an app with keys: a
+person rolls that back from the app's menu, a manager on a shared app. A roll back of an
+app that shows files to outside people is a manager's too.
+From a call on a phone line tied to an admin, and the work it set up, `rollback_app` is
+refused: a person rolls back from the app's menu.
 
 ## Who does what
 
 | Action | Personal app | Shared app |
 | --- | --- | --- |
 | Pin (the person's chat pins it) | anyone with access | **editor+**; a contributor's or viewer's pin stays personal |
-| Approve the card | its owner | **editor+** (a manager when its scripts receive the agent's accounts; the card says so) |
-| Roll back, Logs, View the working copy, Unpin (**Stop app** on an app with a server), Delete app and its data | its owner | **editor+** (**Unpin for everyone** / **Stop app for everyone**) |
-| Set a secret (app menu → **Settings**) | its owner | **editor+** |
+| Approve the card | its owner | **editor+** (a manager for the releases above; the card says so) |
+| Roll back, Logs, View the working copy, Unpin (**Stop app** on an app with a server), Delete app and its data | its owner | **editor+** (a manager for the roll backs above; **Unpin for everyone** / **Stop app for everyone**) |
+| Set a secret (app menu → **Settings**) | its owner | **manager** (an editor sees which are set) |
 | Share | its owner (with people only) | **editor+** (with a person; with an agent they are also editor+ on; a department: admin) |
 | **Hide for me** | a person it was shared with | anyone, and any member of an agent it was placed in |
 | **Remove for me** (in place of Hide for me) | a person who accepted it into one of their agents (not where an agent or department share also places it: that row is the team's) | the same; it removes their share, and anyone who may share the app can share it again |
@@ -106,7 +126,9 @@ own program while the live one has none: a person rolls that back from the app's
 
 Logs, View the working copy, Settings and Delete exist only on a folder app, Roll back
 once there is an earlier release. Admins hold the same authority on every app
-(another person's personal app is not in their list; they reach it at its address).
+(another person's personal app is not in their list; they reach it at its address),
+except Update, Merge and Send where the copy or its source is a person's own app: only
+that person presses them.
 
 Approving, sharing and setting a secret are always a person's action on the dashboard.
 You, in a session, build, check, preview and deploy an app, pin and re-pin it, push live
@@ -119,20 +141,21 @@ at" and "Agents may open apps on my screen" (both on by default).
 
 ## Templates and `.otoapp` bundles
 
-- **Community agent templates ship apps**: shared copies for the agent and personal
-  copies, one per member (one of which can be the agent's setup page), up to four in all,
-  approved once in the install dialog (an admin's consent covers every member's copy; a
-  copy that acts as the member needs that member's own approval). The install and update
-  dialogs say which app comes with its own program on the install. A template update
-  replaces an untouched copy and keeps an edited one, with the new version beside it.
-  **Update and approve** puts its new app releases live, a new program included.
+- **Community agent templates come with apps**, their own or ones they name from the
+  community catalog: shared copies for the agent and personal copies, one per member (one
+  of which can be the agent's setup page), up to four in all. They are approved once in
+  the install dialog. An admin's consent covers every member's copy, and a copy that acts
+  as the member needs that member's own approval. The install and update dialogs say
+  which app comes with its own program on the install. An update moves every copy nobody changed. A copy someone
+  changed is never overwritten: its card offers **Ask the agent to merge** or **Replace
+  with version N**. **Update and approve** puts its new app releases live, a new program included.
   Unticked, each waits on its card.
 - **`.otoapp`**: `export_app(slug)` packs an app with a server as `apps/<slug>.otoapp`,
   with the tasks its buttons fire; `import_app(path)` installs a bundle on the agent
   whose session runs it (to move an app, copy the bundle into the other agent's
   workspace and import it there). An import always lands waiting for approval, with no
   secret set and no share.
-- **A copy follows its source** (a copy made before 1.9.1 has no source and follows
+- **A copy follows its source** (a copy with no recorded source follows
   nothing): an app shared to another agent (the
   `share_app` card, or `export_app` then `import_app` there) keeps where it came from.
   When the source releases again, the copy's card offers **Update to release N** (its
@@ -176,9 +199,11 @@ Default visibility never changes; a share adds access on top.
   and shown once) and expires by default (30 days, or the admin's longest share
   expiry when that is shorter; editable within it), and it can be revoked any time. A link's visitors are external identities. A button works there only
   when the app opens it to them and the link's **Buttons** box is ticked. When the link is
-  made, that box is **Let the link use the buttons**. A link never sends prompts, reads the agent's files or opens platform
-  pages. An app that reads the agent's folders gets a link only when each is a knowledge
-  folder added on the agent's **External identities** card. Making a
+  made, that box is **Let the link use the buttons**. A link never sends prompts or opens platform pages. A folder app
+  serves a link's visitors only what its manifest lists, and without the list its links
+  show nothing. An app that shows workspace or knowledge files to outside people takes a
+  manager for its links, its releases and its roll backs, and a personal app that uses its owner's files
+  cannot have a shared link. Making a
   link and turning its buttons on ask the person to confirm who they are; a link without
   a password takes a second confirmation.
 - **A shared chat** is a read-only copy of the conversation as it stood when shared
@@ -192,6 +217,8 @@ Default visibility never changes; a share adds access on top.
   shares of that kind; the existing ones stand until removed), **External links**,
   **Links without a password**, **User directory when sharing** and **Longest share
   expiry**; turning a link switch off also stops the existing links of that kind.
+  **Setup → Security → Apps → Approval at every release** makes every release of a new
+  folder app wait for a person.
 
 You have no share tool. When a user asks you to share, tell them where **Share** is and
 the role it takes. An app shared with your agent shows in `list_apps` under "Placed

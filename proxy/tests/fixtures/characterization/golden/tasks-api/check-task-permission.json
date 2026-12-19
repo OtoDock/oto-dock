@@ -1,0 +1,222 @@
+{
+ "admin": {
+  "t-ed-user": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-once": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-other": {
+   "status": "ok"
+  },
+  "t-sched": {
+   "status": "ok"
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "editor": {
+  "t-ed-user": {
+   "status": "ok"
+  },
+  "t-once": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-other": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-sched": {
+   "detail": "An editor changes the tasks they made. A manager of the agent changes any.",
+   "status": 403
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "manager": {
+  "t-ed-user": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-once": {
+   "status": "ok"
+  },
+  "t-other": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-sched": {
+   "status": "ok"
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "master-key": {
+  "t-ed-user": {
+   "status": "ok"
+  },
+  "t-once": {
+   "status": "ok"
+  },
+  "t-other": {
+   "status": "ok"
+  },
+  "t-sched": {
+   "status": "ok"
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "status": "ok"
+  },
+  "unknown-scope": {
+   "status": "ok"
+  }
+ },
+ "session": {
+  "t-ed-user": {
+   "detail": "This session acts for no person, so it cannot change a person's own task.",
+   "status": 403
+  },
+  "t-once": {
+   "detail": "This session acts for no person, so it cannot change a person's own task.",
+   "status": 403
+  },
+  "t-other": {
+   "detail": "This session changes another agent's tasks only where its own agent made them. To change this one, delegate to its agent.",
+   "status": 403
+  },
+  "t-sched": {
+   "status": "ok"
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "detail": "This session acts for no person, so it cannot change a person's own task.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "unknown-person": {
+  "t-ed-user": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-once": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-other": {
+   "detail": "Unknown user",
+   "status": 403
+  },
+  "t-sched": {
+   "detail": "Unknown user",
+   "status": 403
+  },
+  "t-trig": {
+   "detail": "Unknown user",
+   "status": 403
+  },
+  "t-view-own": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "user-session": {
+  "t-ed-user": {
+   "status": "ok"
+  },
+  "t-once": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-other": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-sched": {
+   "detail": "An editor changes the tasks they made. A manager of the agent changes any.",
+   "status": 403
+  },
+  "t-trig": {
+   "status": "ok"
+  },
+  "t-view-own": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ },
+ "viewer": {
+  "t-ed-user": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-once": {
+   "detail": "This task is another person's own. Only they can do this.",
+   "status": 403
+  },
+  "t-other": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-sched": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-trig": {
+   "detail": "This task is the agent's. It takes the editor role or above on the agent.",
+   "status": 403
+  },
+  "t-view-own": {
+   "status": "ok"
+  },
+  "unknown-scope": {
+   "detail": "This task has a scope the platform does not know.",
+   "status": 403
+  }
+ }
+}

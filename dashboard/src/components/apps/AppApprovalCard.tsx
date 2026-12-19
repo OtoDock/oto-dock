@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { useApproveApp, type AppAction, type AppArgProp, type AppInboundHook, type AppSecret, type PinnedApp } from '../../api/apps'
+import { useRemoveAllMedia } from './appMediaAsk'
 import AppSettingsPanel from './AppSettingsPanel'
 import { ROLE, type ActionFloor } from '../../lib/permissions'
 import { placePhrase } from '../../api/remoteMachines'
@@ -7,14 +8,15 @@ import { SITE, TARGET_LOCAL } from '../../lib/placement'
 import { appKind } from '../../lib/kinds/app'
 import Button from '../ui/Button'
 import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT } from '../ui/classes'
-import { mediaServerSentence } from './appRow'
+import { canSetSecrets, mediaServerSentence } from './appRow'
+import { scriptsWait, scriptsWaitLine } from './AppApprovalCard.helpers'
 
 /**
  * Approval card — shared between the standing apps overlay, the Dock
  * (chat/project-scoped pins) and the full-screen page, so every surface
  * renders the SAME plain-language summary over the same sig-checked
- * approve call. Driven by the manifest's BLOCKS (APPS.md "The approval
- * card"): the body is one plain list, one short line per kind of thing the
+ * approve call. Driven by the manifest's BLOCKS:
+ * the body is one plain list, one short line per kind of thing the
  * app may do (`ManifestSummary`); the full groups, one sentence per
  * declaration (`ManifestBlocks`), sit behind a "Details" fold and the raw
  * manifest behind "Exact manifest" — both toggles in the pinned footer next
@@ -31,9 +33,17 @@ import { mediaServerSentence } from './appRow'
  * deploy card reuses.
  */
 
+/** What the server adds to an action for the card's words: never declared. */
+const SERVER_ACTION_KEYS = ['mcp_available', 'mcp_labels', 'task_name'] as const
+
 /** The manifest as declared — the expander's text (non-empty blocks only). */
 function exactManifest(app: PinnedApp): Record<string, unknown> {
-  const out: Record<string, unknown> = { actions: app.actions }
+  const actions = app.actions.map((a) => {
+    const declared: Record<string, unknown> = { ...a }
+    for (const k of SERVER_ACTION_KEYS) delete declared[k]
+    return declared
+  })
+  const out: Record<string, unknown> = { actions }
   const files = app.files
   if (files && (files.read.length || files.write.length)) {
     // The declaration as the manifest has it: an empty list of folders to
@@ -49,10 +59,14 @@ function exactManifest(app: PinnedApp): Record<string, unknown> {
   if (app.steps && Object.keys(app.steps).length) out.steps = app.steps
   if (app.inbound && Object.keys(app.inbound).length) out.inbound = app.inbound
   const ext = app.external
-  if (ext && (ext.links.length || ext.challenge.length || ext.session_days !== 30)) {
+  if (ext && (ext.reach || ext.links.length || ext.challenge.length || ext.session_days !== 30)) {
     // The row fills every key with its default; the declaration is what
     // differs from the defaults.
     out.external = {
+      ...(ext.reach ? { reach: {
+        ...(ext.reach.routes.length ? { routes: ext.reach.routes } : {}),
+        ...(ext.reach.state.length ? { state: ext.reach.state } : {}),
+      } } : {}),
       ...(ext.links.length ? { links: ext.links } : {}),
       ...(ext.challenge.length ? { challenge: ext.challenge } : {}),
       ...(ext.session_days !== 30 ? { session_days: ext.session_days } : {}),
@@ -76,7 +90,7 @@ function declaredSecrets(app: PinnedApp): AppSecret[] {
   return (app.secrets ?? []).filter((s) => s.declared !== false)
 }
 
-/** What an inbound hook receives, in words (APPS.md "Inbound hooks"). */
+/** What an inbound hook receives, in words. */
 function inboundWords(h: AppInboundHook): ReactNode {
   if (h.verify === 'stripe') return 'Stripe-signed events'
   if (h.verify === 'github') return 'GitHub-signed events'
@@ -84,7 +98,7 @@ function inboundWords(h: AppInboundHook): ReactNode {
   return <>HMAC-signed events with the <Code>{h.header}</Code> header</>
 }
 
-/** Where a secret's value goes, in words (APPS.md "Secrets"). */
+/** Where a secret's value goes, in words. */
 function secretUseWords(s: AppSecret): ReactNode {
   if (s.sends_to) {
     return <>The platform sends it to <Code>{s.sends_to.host}</Code> as <Code>{s.sends_to.header}</Code>. The server never sees it.</>
@@ -221,11 +235,16 @@ export function ActionLine({ ac }: { ac: AppAction }) {
             Asks the platform for <code className="font-mono text-2xs">{ac.method}</code>
             : {PLATFORM_METHOD_WORDS[ac.method || ''] || 'your own view of it'}
           </span>
+          {Array.isArray(ac.mcps) && ac.mcps.length > 0 && (
+            <span className="[overflow-wrap:anywhere]" data-testid="graded-tools-line">
+              It also checks whether these tools are ready for you: {every(ac.mcps.map((n) => ac.mcp_labels?.[n] || n))}.
+            </span>
+          )}
           {pageFills.map((k) => <ParamChip key={k} k={k} v="filled by the page" />)}
         </>
       ) : (
         <span className="[overflow-wrap:anywhere]">
-          {ac.new_chat ? 'Starts a new chat with' : 'Sends to the chat'}: “{(ac.prompt || '').slice(0, 100)}{(ac.prompt || '').length > 100 ? '…' : ''}”
+          {ac.chat_of ? 'Sends your note to the chat that works on that item' : ac.new_chat ? 'Starts a new chat with' : 'Sends to the chat'}: “{(ac.prompt || '').slice(0, 100)}{(ac.prompt || '').length > 100 ? '…' : ''}”
         </span>
       )}
       <FloorChip role={ac.min_role} acts={BUTTON_TYPES.includes(ac.type)} />
@@ -233,7 +252,7 @@ export function ActionLine({ ac }: { ac: AppAction }) {
   )
 }
 
-// The catalog methods in words (APPS.md "Platform catalog").
+// The catalog methods in words.
 const PLATFORM_METHOD_WORDS: Record<string, string> = {
   'viewer.me': 'who you are, with your name, username and role on this agent',
   'integrations.status': 'which connected-account providers you have connected',
@@ -249,6 +268,10 @@ const PLATFORM_METHOD_WORDS: Record<string, string> = {
   'viewer.data.read': 'your own saved data in this app, a small document each viewer keeps for themselves',
   'app.forget_copies': 'to remove the older copies of its database that the platform keeps for a rollback. Then what it deleted is gone from those too. A rollback after that keeps today\u2019s data. Only the app\u2019s own server may ask.',
   'viewer.data.write': 'to save your own data in this app, in a document of your own that nobody else reads',
+  'media.put': 'to copy a file you choose into its own media. Its program, and the sites it reaches, can read the copy.',
+  'media.remove': 'to remove a file from its own media. Its own program may remove one too.',
+  'media.link': 'to show the files of its own media to the people its program serves',
+  'media.list': 'the names and sizes of the files in its own media',
 }
 
 // The same methods in two or three words, for the summary line.
@@ -266,9 +289,13 @@ const PLATFORM_METHOD_SHORT: Record<string, string> = {
   'viewer.data.read': 'your saved data',
   'app.forget_copies': 'removing its old database copies',
   'viewer.data.write': 'saving your data',
+  'media.put': 'copying your files into it',
+  'media.remove': 'removing its media',
+  'media.link': 'showing its media',
+  'media.list': 'listing its media',
 }
 
-// The platform events a handler may wake on (APPS.md "Handlers").
+// The platform events a handler may wake on.
 const EVENT_WORDS: Record<string, string> = {
   chat_created: 'a chat starts',
   task_finished: 'a task finishes',
@@ -289,7 +316,7 @@ function eventWords(e: string): ReactNode {
   return EVENT_WORDS[e] || e
 }
 
-/** A step's timeout in words (APPS.md "Steps": 60 s by default, two hours at most). */
+/** A step's timeout in words (60 s by default, two hours at most). */
 function timeoutWords(seconds: number | undefined): string {
   const s = seconds ?? 60
   if (s % 3600 === 0) return `${s / 3600} hour${s === 3600 ? '' : 's'}`
@@ -315,6 +342,16 @@ function stepPlaceWords(app: PinnedApp): ReactNode {
   return `on ${placePhrase(TARGET_LOCAL, '')}`
 }
 
+/** "Remove all media" on the card: the action the app's menu also offers. */
+function ClearMedia({ app }: { app: PinnedApp }) {
+  const removeAll = useRemoveAllMedia(app)
+  return (
+    <Button size="xs" variant="danger" disabled={removeAll.busy} data-testid="media-clear" onClick={() => void removeAll.ask()}>
+      Remove all media
+    </Button>
+  )
+}
+
 function Code({ children }: { children: ReactNode }) {
   return <code className="font-mono text-2xs">{children}</code>
 }
@@ -332,7 +369,7 @@ function Group({ heading, count, children }: { heading: string; count?: number; 
   )
 }
 
-/** The Secrets group (APPS.md "Secrets"): each declared name, where its
+/** The Secrets group: each declared name, where its
  * value goes, and whether a person has set one — with a Set button when
  * the host offers the settings panel. Shared by the approval card and the
  * deploy card. */
@@ -384,6 +421,10 @@ export function ManifestBlocks({ app, onSetSecret }: {
   const links = app.external?.links ?? []
   const challenge = app.external?.challenge ?? []
   const sessionDays = app.external?.session_days
+  const reach = app.external?.reach ?? null
+  const managerApproves = app.external?.manager_approves === true
+  const mediaFrom = app.external?.media_from
+  const mediaDamaged = app.external?.media_damaged === true
   const h = app.handlers ?? {}
   const schedules = Object.entries(h.on_schedule ?? {})
   const triggers = h.on_trigger ?? []
@@ -393,7 +434,7 @@ export function ManifestBlocks({ app, onSetSecret }: {
   const unattended = wakesPressButtons(app)
   const ex = app.exports ?? {}
   const offers = [
-    ...Object.entries(ex.methods ?? {}).map(([name, e]) => ({ kind: 'Answers the call', name, ...e })),
+    ...Object.entries(ex.methods ?? {}).map(([name, e]) => ({ kind: 'Other apps can call', name, ...e })),
     ...Object.entries(ex.snapshots ?? {}).map(([name, e]) => ({ kind: 'Publishes the snapshot', name, ...e })),
     ...Object.entries(ex.events ?? {}).map(([name, e]) => ({ kind: 'Emits the event', name, ...e })),
   ]
@@ -441,8 +482,35 @@ export function ManifestBlocks({ app, onSetSecret }: {
           )}
         </Group>
       )}
-      {(challenge.length > 0 || (sessionDays !== undefined && sessionDays !== 30)) && (
-        <Group heading="On a link">
+      {(reach || managerApproves || challenge.length > 0 || (sessionDays !== undefined && sessionDays !== 30)) && (
+        <Group heading="Outside people">
+          {managerApproves && (
+            <li data-testid="outside-manager-line">
+              A manager of this agent approves each release. This app can show files from your workspace or knowledge to people outside OtoDock.
+            </li>
+          )}
+          {reach && (
+            <li data-testid="outside-routes-line">
+              {reach.routes.length > 0
+                ? <>Visitors of a link can use these addresses of its program, and no other: {codeList(reach.routes)}</>
+                : 'Visitors of a link can use none of its program'}
+            </li>
+          )}
+          {reach?.media && (
+            <li data-testid="outside-media-line">Visitors of a link can see the app’s media and download its documents.</li>
+          )}
+          {reach && (
+            <li data-testid="outside-state-line">
+              {reach.state.length > 0
+                ? <>They see this part of its shared data: {codeList(reach.state)}</>
+                : 'They see none of its shared data'}
+            </li>
+          )}
+          {reach && files.read.length > 0 && (
+            <li data-testid="outside-folders-line">
+              It also reads files under {codeList(files.read)}. What it shows outside people comes from its own program.
+            </li>
+          )}
           {challenge.length > 0 && (
             <li data-testid="external-challenge-line">
               Asks a visitor to pass a bot check before {codeList(challenge)}
@@ -451,6 +519,21 @@ export function ManifestBlocks({ app, onSetSecret }: {
           {sessionDays !== undefined && sessionDays !== 30 && (
             <li data-testid="external-session-line">Keeps a visitor’s login for {sessionDays} day{sessionDays === 1 ? '' : 's'}</li>
           )}
+        </Group>
+      )}
+      {(mediaDamaged || (mediaFrom?.length ?? 0) > 0) && (
+        <Group heading="Its media">
+          {(mediaFrom?.length ?? 0) > 0 && (
+            <li data-testid="media-held-line">
+              It holds media copied from {codeList(mediaFrom ?? [])}.
+            </li>
+          )}
+          {mediaDamaged && (
+            <li className="text-status-warning-fg" data-testid="media-damaged-line">
+              Its media cannot be read. A manager can remove them all.
+            </li>
+          )}
+          {app.external?.may_clear_media && <li><ClearMedia app={app} /></li>}
         </Group>
       )}
       {wakes > 0 && (
@@ -524,23 +607,27 @@ export function ManifestBlocks({ app, onSetSecret }: {
       )}
       {uses.length > 0 && (
         <Group heading="Uses other apps" count={uses.length}>
-          {uses.map((b) => (
-            <li key={b.name}>
-              {follows.has(b.name)
-                ? <><Code>{b.app}</Code>, of the <Code>{b.agent}</Code> agent in its department</>
-                : <><Code>{b.app}</Code>, of the agent <Code>{b.agent}</Code></>}
-            </li>
-          ))}
+          {uses.map((b) => {
+            // The agent the binding reaches where the app would stand (an
+            // install preview names it); absent, the declaration's words.
+            const reached = app.bindings_reach?.[b.name]
+            return (
+              <li key={b.name} data-testid={`uses-${b.name}`}>
+                {reached
+                  ? <><Code>{b.app}</Code>, of the agent <Code>{reached}</Code>{follows.has(b.name) ? ' in its department' : ''}</>
+                  : follows.has(b.name)
+                    ? <><Code>{b.app}</Code>, of the <Code>{b.agent}</Code> agent in its department</>
+                    : <><Code>{b.app}</Code>, of the agent <Code>{b.agent}</Code></>}
+              </li>
+            )
+          })}
         </Group>
       )}
       {(needMcps.length > 0 || needProviders.length > 0) && (
         <Group heading="Needs">
           {needMcps.map((m) => (
-            <li key={`m-${m.name}`}>
-              The MCP <Code>{m.name}</Code>
-              {m.assigned === undefined ? '' : m.assigned ? ', assigned to this agent' : (
-                <span className="text-status-warning-fg">, not assigned to this agent</span>
-              )}
+            <li key={`m-${m.name}`} className={m.assigned === false ? 'text-status-warning-fg' : undefined}>
+              {toolLine(m, 'The')}
             </li>
           ))}
           {needProviders.map((p) => (
@@ -575,8 +662,38 @@ function wakesPressButtons(app: PinnedApp): boolean {
   return own > 0 && app.actions.some((a) => a.type === 'fire_task' || a.type === 'mcp_tool')
 }
 
-function neededMcps(app: PinnedApp) {
-  return app.requires_status?.mcps ?? (app.requires?.mcps ?? []).map((name) => ({ name, assigned: undefined }))
+/** `labels`: the names a person reads by tool id, for a row that carries
+ *  the ids alone (a template app before its install). */
+function neededMcps(app: PinnedApp, labels?: Record<string, string>): { name: string; label?: string; assigned?: boolean }[] {
+  return app.requires_status?.mcps
+    ?? (app.requires?.mcps ?? []).map((name) => ({ name, label: labels?.[name], assigned: undefined }))
+}
+
+/** The name a person reads for a tool: its label, else its id. */
+function toolName(m: { name: string; label?: string }): string {
+  return m.label || m.name
+}
+
+/** "the GitHub tool" and whether this agent has it, in plain words. */
+function toolLine(m: { name: string; label?: string; assigned?: boolean }, article = 'the'): string {
+  const tool = `${article} ${toolName(m)} tool`
+  if (m.assigned === undefined) return tool
+  return m.assigned ? `${tool}, which this agent has` : `${tool}, which this agent does not have yet`
+}
+
+/** The tools a setup page sees the standing of without needing them (a
+ *  `setup.status` action's `mcps`), each once and never one it needs. */
+function gradedTools(app: PinnedApp, labels?: Record<string, string>): { name: string; label?: string }[] {
+  const needed = new Set(neededMcps(app).map((m) => m.name))
+  const out: { name: string; label?: string }[] = []
+  for (const a of app.actions) {
+    if (a.method !== 'setup.status' || !Array.isArray(a.mcps)) continue
+    for (const name of a.mcps) {
+      if (needed.has(name) || out.some((m) => m.name === name)) continue
+      out.push({ name, label: a.mcp_labels?.[name] || labels?.[name] })
+    }
+  }
+  return out
 }
 
 function neededProviders(app: PinnedApp) {
@@ -590,6 +707,12 @@ function codeList(items: string[]): ReactNode {
 
 /** How many of a list a summary line names before "and N more". */
 const FEW = 4
+
+/** Every item in prose, "a, b and c": for a list a person approves name by
+ *  name, which its manifest already caps. */
+function every(items: ReactNode[]): ReactNode {
+  return few(items, items.length)
+}
 
 /** A list in prose: "a, b and c", or "a, b, c, d and 3 more". */
 function few(items: ReactNode[], max = FEW): ReactNode {
@@ -613,8 +736,10 @@ export interface SummaryLine {
 
 /** The plain list: one short line per kind of thing the app may do, in the
  * order of the groups. The sentences with every name, hash and address are
- * the groups behind "Details". */
-function summaryLines(app: PinnedApp): SummaryLine[] {
+ * the groups behind "Details". `gradedNames`: a host whose list already
+ * sits behind a fold names the tools the app only looks at; a card's own
+ * list counts them, and Details names them. */
+function summaryLines(app: PinnedApp, toolLabels?: Record<string, string>, gradedNames = false): SummaryLine[] {
   const out: SummaryLine[] = []
   const buttons = app.actions.filter((a) => BUTTON_TYPES.includes(a.type))
   const data = app.actions.filter((a) => !BUTTON_TYPES.includes(a.type))
@@ -630,6 +755,15 @@ function summaryLines(app: PinnedApp): SummaryLine[] {
       out.push({
         key: 'new-chat', testId: 'summary-new-chat',
         text: <>Starts a new chat each time: {few(fresh.map((a) => a.label))}</>,
+      })
+    }
+    // A button that sends to its item's chat: its note may land in another
+    // chat than the one on screen, so the summary says which ones.
+    const items = buttons.filter((a) => a.chat_of)
+    if (items.length) {
+      out.push({
+        key: 'item-chat', testId: 'summary-item-chat',
+        text: <>Sends your note to the chat that works on that item: {few(items.map((a) => a.label))}</>,
       })
     }
   }
@@ -651,6 +785,24 @@ function summaryLines(app: PinnedApp): SummaryLine[] {
   }
   if (app.egress?.length) out.push({ key: 'hosts', text: <>Its program may reach {few(codeItems(app.egress))}</> })
   const ext = app.external
+  if (ext?.reach) {
+    out.push({
+      key: 'outside', testId: 'summary-outside',
+      text: ext.reach.routes.length
+        ? <>Visitors of a link reach only {few(codeItems(ext.reach.routes))}</>
+        : 'Visitors of a link reach none of its program',
+    })
+  }
+  if (ext?.reach?.media) {
+    out.push({ key: 'outside-media', testId: 'summary-outside-media', text: 'Visitors of a link can be shown its media' })
+  }
+  if (ext?.media_from?.length) {
+    out.push({ key: 'media-held', text: <>Holds media copied from {few(codeItems(ext.media_from))}</> })
+  }
+  if (ext?.media_damaged) out.push({ key: 'media-damaged', warn: true, text: 'Its media cannot be read' })
+  if (ext?.manager_approves) {
+    out.push({ key: 'outside-manager', testId: 'summary-outside-manager', warn: true, text: 'A manager of this agent approves each release' })
+  }
   if (ext?.links.length) out.push({ key: 'links', text: <>Its page may open {few(codeItems(ext.links))}</> })
   if (ext?.challenge.length) out.push({ key: 'challenge', text: <>Bot check before {few(codeItems(ext.challenge))}</> })
   if (ext && ext.session_days !== 30) {
@@ -747,26 +899,40 @@ function summaryLines(app: PinnedApp): SummaryLine[] {
   // One line for the MCPs an app needs (a template app lists every tool
   // its cards describe — seven lines said the same thing on a phone), the
   // missing ones named; a single MCP keeps its own line.
-  const mcps = neededMcps(app)
+  const mcps = neededMcps(app, toolLabels)
   if (mcps.length > 1) {
     const missing = mcps.filter((m) => m.assigned === false)
     const judged = mcps.some((m) => m.assigned !== undefined)
     out.push({
       key: 'mcps', testId: 'summary-mcps', warn: missing.length > 0,
       text: <>
-        Needs the MCPs {few(codeItems(mcps.map((m) => m.name)))}
+        Needs the tools {few(mcps.map(toolName))}
         {!judged ? '' : missing.length
-          ? <>. Not assigned to this agent: {few(codeItems(missing.map((m) => m.name)))}</>
-          : ', all assigned'}
+          ? <>. This agent does not have {few(missing.map(toolName))} yet.</>
+          : ', which this agent has.'}
       </>,
     })
   } else {
     for (const m of mcps) {
       out.push({
         key: `mcp-${m.name}`, testId: `summary-mcp-${m.name}`, warn: m.assigned === false,
-        text: <>Needs the MCP <Code>{m.name}</Code>{m.assigned === undefined ? '' : m.assigned ? ', assigned' : ', not assigned to this agent'}</>,
+        text: <>Needs {toolLine(m)}.</>,
       })
     }
+  }
+  // The tools it only looks at: never switched on, so never a need. Where
+  // they are named, every one is, and a long name with no break in it
+  // wraps, never cut.
+  const graded = gradedTools(app, toolLabels)
+  if (graded.length) {
+    out.push({
+      key: 'graded', testId: 'summary-graded',
+      text: <span className="[overflow-wrap:anywhere]">{graded.length === 1
+        ? <>Checks whether {toolLine(graded[0])} is ready for you</>
+        : gradedNames
+          ? <>Checks whether these tools are ready for you: {every(graded.map(toolName))}</>
+          : <>Checks whether {graded.length} tools are ready for you</>}</span>,
+    })
   }
   for (const p of neededProviders(app)) {
     const who = p.connected === undefined ? ''
@@ -791,10 +957,14 @@ function codeItems(items: string[]): ReactNode[] {
  * deploy card put its own first line (the files it changes) on top; `only`
  * keeps the named lines alone (the deploy card waiting on a secret of an
  * approved manifest says the secrets, nothing else again). */
-export function ManifestSummary({ app, onSetSecret, before, only }: {
+export function ManifestSummary({ app, onSetSecret, before, only, toolLabels, gradedNames }: {
   app: PinnedApp; onSetSecret?: () => void; before?: SummaryLine[]; only?: string[]
+  /** The names a person reads for the tools, by id, for a row that carries the ids alone. */
+  toolLabels?: Record<string, string>
+  /** Name the tools the app only looks at in the list itself (a list a person opened a fold to read). */
+  gradedNames?: boolean
 }) {
-  const own = summaryLines(app).filter((l) => !only || only.includes(l.key))
+  const own = summaryLines(app, toolLabels, gradedNames).filter((l) => !only || only.includes(l.key))
   const lines = [...(before ?? []), ...own]
   if (!lines.length) return null
   return (
@@ -891,23 +1061,30 @@ export default function AppApprovalCard({ app, agent }: Props) {
   const approve = useApproveApp(agent)
   const [showManifest, setShowManifest] = useState(false)
   const [details, setDetails] = useState(false)
-  // The settings panel (APPS.md "Secrets"), opened from a Set button: the
+  // The settings panel, opened from a Set button: the
   // card owns it, so every host that mounts the card offers it.
   const [settings, setSettings] = useState(false)
-  const canSet = appKind(app).hasSettings && app.can_manage
+  const canSet = appKind(app).hasSettings && canSetSecrets(app)
   const onSetSecret = canSet ? () => setSettings(true) : undefined
   const n = app.actions.length
   const onlyButtons = Object.keys(exactManifest(app)).length === 1
   const headline = app.approval_stale
     ? 'The approval of this app’s actions no longer holds. Review and approve them again.'
-    : onlyButtons && n > 0
-      ? `“${app.title || app.slug}” declares ${n} action button${n > 1 ? 's' : ''}. Review ${n > 1 ? 'them' : 'it'} before use.`
-      : `“${app.title || app.slug}” declares what it may do. Review it before it works.`
+    : scriptsWait(app)
+      ? scriptsWaitLine(app)
+      : onlyButtons && n > 0
+        ? `“${app.title || app.slug}” declares ${n} action button${n > 1 ? 's' : ''}. Review ${n > 1 ? 'them' : 'it'} before use.`
+        : `“${app.title || app.slug}” declares what it may do. Review it before it works.`
 
   return (
     <AppCardShell
       testId="app-approval-card"
-      header={<p className="font-medium text-primary">{headline}</p>}
+      header={(
+        <>
+          <p className="font-medium text-primary">{headline}</p>
+          {app.description && <p className="mt-0.5 text-secondary" data-testid="app-description">{app.description}</p>}
+        </>
+      )}
       body={(
         <>
           <ManifestSummary app={app} onSetSecret={onSetSecret} />
@@ -929,11 +1106,13 @@ export default function AppApprovalCard({ app, agent }: Props) {
             </Button>
           ) : (
             <span className="text-tertiary">
-              {app.steps_need_manager
-                ? 'Approval needs a manager of this agent: its scripts receive the agent’s accounts.'
-                : app.scope === 'shared'
-                  ? 'Approval needs an editor of this agent with run access to the tasks.'
-                  : 'Approval needs run access to the referenced tasks.'}
+              {app.external?.manager_approves
+                ? 'Approval needs a manager of this agent. This app can show files from your workspace or knowledge to people outside OtoDock.'
+                : app.steps_need_manager
+                  ? 'Approval needs a manager of this agent: its scripts receive the agent’s accounts.'
+                  : app.scope === 'shared'
+                    ? 'Approval needs an editor of this agent with run access to the tasks.'
+                    : 'Approval needs run access to the referenced tasks.'}
             </span>
           )}
           <DetailsToggle open={details} onToggle={() => setDetails((v) => !v)} />

@@ -293,25 +293,70 @@ def test_atomic_write_never_exposes_new_content_under_looser_bits(tree):
     assert stat.S_IMODE(f.stat().st_mode) == 0o600
 
 
-def test_a_long_multibyte_name_still_gets_a_temp(tree):
-    root, _ = tree
-    name = "\u6587" * 80  # 240 bytes: a legal name, too long once decorated by characters
-    safe_fs.atomic_write_beneath(root, f"a/{name}", b"x")
-    assert (root / "a" / name).read_bytes() == b"x"
+#: Names and how many of their bytes a temp name keeps (``_temp_head``):
+#: the first 200, and the rest of the letter the 200th is part of. Shared
+#: by every other maker of the platform's temp name.
+TEMP_ROWS = {
+    "cjk": ("\u5f71" * 70 + ".mp4", 201),                    # 214 bytes, byte 200 inside letter 67
+    "emoji": ("a" * 199 + "\U0001f600" + "tail", 203),         # a four-byte letter from byte 199
+    "mark": ("a" * 199 + "e\u0301" + "x", 200),                # the mark after the boundary's letter goes
+    "exactly-200": ("x" * 196 + ".pdf", 200),
+    "ascii-250": ("n" * 250, 200),
+    "short": ("report.pdf", 10),
+    "no-text": (os.fsdecode(b"a" * 198 + b"\xe5\xbd" + b"x" * 10), 200),
+    "stray-run": (os.fsdecode(b"a" * 199 + b"\x80" * 40), 203),
+}
 
 
-@pytest.mark.parametrize("name", ["report.pdf", "x" * 240, "\u6587" * 80],
-                         ids=["short", "long", "multibyte"])
-def test_is_partial_of_follows_the_temp_name_rule(tree, name):
+def _is_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("row", sorted(TEMP_ROWS))
+def test_a_temp_name_keeps_whole_letters(row):
+    name, head = TEMP_ROWS[row]
+    raw = os.fsencode(name)
+    temp = safe_fs._temp_name(name)
+    assert len(safe_fs._temp_head(name)) == head
+    assert safe_fs._temp_head(name).startswith(raw[:200])
+    assert os.fsencode(temp)[1:1 + head] == raw[:head] and len(os.fsencode(temp)) <= 255
+    assert _is_text(temp) == _is_text(name)
+    assert safe_fs.is_partial_of(temp, name) and not safe_fs.is_partial_of(name, name)
+    for other, (other_name, _) in TEMP_ROWS.items():
+        if other != row:
+            assert not safe_fs.is_partial_of(temp, other_name), other
+
+
+@pytest.mark.parametrize("row", sorted(TEMP_ROWS))
+def test_is_partial_of_knows_the_temp_a_write_lists(tree, row):
     root, _ = tree
-    assert safe_fs.is_partial_of(safe_fs._temp_name(name), name)
-    # The temp as the directory listing reports it: a name cut inside a
-    # multibyte character comes back surrogate-escaped.
+    name, _ = TEMP_ROWS[row]
     with safe_fs.atomic_writer(root, f"a/{name}") as fh:
         fh.write(b"x")
         [tmp] = [e for e in os.listdir(root / "a") if e.endswith(".partial")]
         assert safe_fs.is_partial_of(tmp, name)
-    assert not safe_fs.is_partial_of(name, name)
+    assert (root / "a" / name).read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("row", sorted(TEMP_ROWS))
+def test_a_pulls_staging_name_is_cut_as_a_temp_name_is(row):
+    from core.remote.satellite_file_verbs import _staging_name
+    name, head = TEMP_ROWS[row]
+    staged = _staging_name(name)
+    assert os.fsencode(staged)[1:-25] == safe_fs._temp_head(name) and len(safe_fs._temp_head(name)) == head
+    assert _is_text(staged) == _is_text(name) and len(os.fsencode(staged)) <= 255
+
+
+def test_names_told_apart_by_the_cut_letter_keep_their_own_temps():
+    # Before byte 200 and from byte 200 on: the letter at the cut is kept whole.
+    for a, b in (("a" * 198 + "\u5f71", "a" * 198 + "\u5149"), ("a" * 198 + "\u5f71z", "a" * 198 + "\u5f69z")):
+        assert safe_fs._temp_head(a) != safe_fs._temp_head(b)
+        assert not safe_fs.is_partial_of(safe_fs._temp_name(a), b)
+        assert not safe_fs.is_partial_of(safe_fs._temp_name(b), a)
 
 
 def test_is_partial_of_wants_the_exact_shape():

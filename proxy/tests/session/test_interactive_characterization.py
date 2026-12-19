@@ -13,7 +13,10 @@ module, the satellite's connection manager. The session's clock is the session
 itself: its timers go through ``session._loop``, which the fake spawn replaces
 with one the test fires by hand, and its idle and quiet ages are set through
 ``last_activity`` / ``created_at``. No global of the module under test is
-patched and none of its locks is reset.
+patched and none of its locks is reset. A timer's arming is recorded where it
+happens; which timers wait at a step is how the session keeps its clock, not
+what it does, so a step's state leaves them out. A close is the one point where
+what waits is what it does: no timer of a closed session may wait.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from core import concurrency
 from core.background import running
 from core.remote import remote_pty, satellite_connection
 from core.session import (
+    chat_rebuild,
     interactive_session as isess,
     session_delivery,
     session_events,
@@ -43,7 +47,8 @@ from services.delegation import lane_status
 from services.knowledge import library_projector
 from services.notifications import notification_manager
 from storage import database as task_store
-from tests._terminal import register
+from tests._session_state import set_state
+from tests._terminal import close_all, register
 from tests.fixtures.characterization.golden_master import check_golden
 from tests.fixtures.ws_dashboard_harness import make_test_agent, run_ws_scenario
 
@@ -97,8 +102,9 @@ class _SessionLoop:
     def __getattr__(self, name):
         return getattr(self._real, name)
 
-    def pending(self) -> list[str]:
-        return sorted(t.name for t in self.timers if not t.cancelled and not t.fired)
+    def waiting(self) -> set[str]:
+        """The timers that still wait."""
+        return {t.name for t in self.timers if not t.cancelled and not t.fired}
 
 
 class _Pty:
@@ -139,6 +145,9 @@ class _ConnectionManager:
     def is_pty_in_grace(self, machine_id):
         return machine_id in self.in_grace
 
+    def get_connection(self, machine_id):
+        return None
+
     async def send_fire_and_forget(self, machine_id, msg):
         self._world.last_inject_id = msg["inject_id"]
         self._world.note("satellite", {**msg, "inject_id": "<inject>", "machine": machine_id})
@@ -163,6 +172,7 @@ class _World:
         monkeypatch.setattr(remote_pty, "spawn_remote_pty", self._spawn_remote_pty)
         monkeypatch.setattr(satellite_connection, "get_connection_manager", lambda: self.manager)
         monkeypatch.setattr(concurrency, "acquire_chat_slot", self._acquire)
+        monkeypatch.setattr(concurrency, "rehome_slot", self._rehome)
         monkeypatch.setattr(concurrency, "release_chat_slot", lambda sid: self.note("slot_released", sid))
         for name in ("broadcast_chat_status", "broadcast_chat_rows", "broadcast_chat_read"):
             monkeypatch.setattr(notification_manager, name, self._recorder(name))
@@ -172,8 +182,7 @@ class _World:
         monkeypatch.setattr(library_projector, "schedule_reconcile_for_agent",
                             lambda agent: self.note("library_reconcile", agent))
         monkeypatch.setattr(session_delivery, "deliver_prompt", self._deliver)
-        monkeypatch.setattr(session_state, "get_subagent_registry",
-                            lambda sid: SimpleNamespace(has_pending=sid in self.bg_pending))
+        set_state(monkeypatch, "get_subagent_registry", lambda sid: SimpleNamespace(has_pending=sid in self.bg_pending))
 
     # -- the boundaries ------------------------------------------------------
     def note(self, channel: str, value) -> None:
@@ -205,6 +214,10 @@ class _World:
         self.note("slot_acquired", [sid, kwargs])
         return self.admission
 
+    async def _rehome(self, sid, **kwargs):
+        self.note("slot_rehomed", [sid, kwargs])
+        return self.admission
+
     async def _ephemeral(self, user_sub, *, title, body, chat_id=None, **kw):
         self.note("ephemeral", {"user_sub": user_sub, "title": title, "body": body, "chat_id": chat_id, **kw})
 
@@ -226,12 +239,18 @@ class _World:
 
     async def settle(self) -> None:
         """What the sessions spawned has run to its end (drains, tails, notices,
-        the turn-end stamp)."""
+        the turn-end stamp), and each live terminal's drainer has taken what
+        its queue held: a step never races a terminal's output."""
+        from core.session.state import hook_state
         loop = asyncio.get_running_loop()
 
         def _pending() -> list:
             spawned = [t for t in running("interactive_session") if t.get_loop() is loop]
             return spawned + [b for b in self.background if not b.done()]
+
+        def _undrained() -> bool:
+            return any(not queue.empty() for sid, queue in list(hook_state._permission_emitters.items())
+                       if sid in self.loops and isess.get(sid) is not None)
 
         while True:
             pending = _pending()
@@ -239,6 +258,8 @@ class _World:
                 await asyncio.wait(pending, timeout=5)
                 continue
             await asyncio.sleep(0)
+            if _undrained():
+                continue
             if not _pending():
                 return
 
@@ -263,7 +284,7 @@ class _World:
     def step(self, name: str, *sessions, **answers) -> None:
         entry: dict = {"step": name, **{k: v for k, v in self.fresh.items() if v}, **answers}
         if sessions:
-            entry["state"] = {s.session_id: _state_of(s, self.loops.get(s.session_id)) for s in sessions}
+            entry["state"] = {s.session_id: _state_of(s) for s in sessions}
         self.fresh = defaultdict(list)
         self.steps.append(entry)
 
@@ -272,16 +293,18 @@ class _World:
             try:
                 await scenario()
             finally:
-                await isess.close_all(reason="test-end")
+                await close_all(reason="test-end")
                 await self.settle()
         run_ws_scenario(_main, timeout=60.0)
+        left = {sid: loop.waiting() for sid, loop in self.loops.items() if loop.waiting()}
+        assert not left, f"timers wait after the close: {left}"
 
 
 def _item(item: dict) -> dict:
     return {k: ("<row>" if k == "db_message_id" else v) for k, v in item.items()}
 
 
-def _state_of(s, loop) -> dict:
+def _state_of(s) -> dict:
     return {
         "alive": s.alive, "closing": s.closing, "ready": s._ready, "turn_open": s.turn_open,
         "question_parked": s.question_parked, "composer_dirty": s._composer_dirty,
@@ -290,7 +313,7 @@ def _state_of(s, loop) -> dict:
         "queue": [q["text"] for q in s._prompt_queue], "held": s._last_held_reason,
         "input_buffer": [_text(b) for b in s._input_buffer],
         "cold_flush": {"pending": _text(s._cold_flush_pending), "attempts": s._cold_flush_attempts},
-        "title_armed": s._title_armed, "timers": loop.pending() if loop else [],
+        "title_armed": s._title_armed,
     }
 
 
@@ -308,7 +331,6 @@ def _registry(chat_id: str, *session_ids) -> dict:
         "get": {sid: (isess.get(sid).session_id if isess.get(sid) else None) for sid in session_ids},
         "find_live_for_chat": found.session_id if found else None,
         "live_session_ids": sorted(isess.live_session_ids()),
-        "live_local": sorted(isess.live_session_ids(local_only=True)),
         "streaming_chat_ids": sorted({cid for sid, cid in lane_status.working_sessions().items() if isess.get(sid)}),
     }
 
@@ -439,8 +461,10 @@ def test_a_terminal_from_registration_to_close(world, temp_db):
         world.step("a local terminal holds the input", s, written=written, size=[s.rows, s.cols])
         s.otodock_attached = False
 
+        assert world.loops[sid].waiting(), "no timer waits at the close: it holds nothing"
         answered = await isess.close_session(sid, reason="closed")
         await world.settle()
+        assert not world.loops[sid].waiting()
         world.step("the close", s, answered=answered, registry=_registry(cid, sid))
         answered = await isess.close_session(sid)
         world.step("a second close finds nothing", answered=answered, written=s.write_input(b"x"),
@@ -456,7 +480,7 @@ def test_a_terminal_from_registration_to_close(world, temp_db):
 
 def test_the_cold_flush_retries_and_leaves_its_breadcrumb(world, temp_db):
     slug = make_test_agent("term-cold")
-    prompt = "please redeploy the internal install and verify the card"
+    prompt = "please redeploy the reporting script and verify the card"
 
     async def cold(sid, cid, *, seed=""):
         _chat(temp_db, cid, slug)
@@ -759,9 +783,6 @@ def test_tails_fold_into_the_turn_end(world, temp_db, monkeypatch):
         try:
             await tail("a batch with no signal", s, {"persisted": 0, "reason": "no_transcript"})
             await tail("the user line opens the turn", s, {"persisted": 1, "last_signal": "user"})
-            batches.append({"persisted": 3, "last_signal": "tool_use", "tool_rows": 3})
-            await world.fire(s, "_run_midturn_tail")
-            world.step("rows while open: the mid-turn tail, armed again", s)
             await tail("the turn ends: title, notice, waiter", s, {
                 "persisted": 2, "last_signal": "end_turn", "turn_complete": True, "last_message": "the answer"})
             world.step("the waiter fired once", s, waited=list(waited))
@@ -978,9 +999,12 @@ def test_the_registry_answers(world, temp_db):
         world.step("the lease: one process per session id", again, first_b, **_registry("chat-b", "sid-b"),
                    holds_the_new_one=isess.get("sid-b") is again)
 
-        closed = await isess.close_for_chat("chat-a", reason="superseded")
+        async def close_chat_terminals(cid):
+            return await chat_rebuild.close_chat_session(
+                {"id": cid, "session_id": ""}, reason="superseded", require_idle=False, lock=False, terminals_only=True)
+        closed = await close_chat_terminals("chat-a")
         await world.settle()
-        world.step("close_for_chat", closed=closed, nothing=await isess.close_for_chat(""),
+        world.step("every terminal of a chat closed", closed=closed, nothing=await close_chat_terminals(""),
                    **_registry("chat-a", "sid-a", "sid-a2"))
 
         wake = await world.register("sid-wake", "chat-wake", slug)
@@ -1023,7 +1047,7 @@ def test_the_registry_answers(world, temp_db):
                    holds_the_tokens_expiry=with_token.token_expires_at == expiry,
                    stands_in_a_day=abs(without.token_expires_at - time.time() - 24 * 3600) < 600)
 
-        await isess.close_all(reason="shutdown")
+        await close_all(reason="shutdown")
         await world.settle()
         world.step("close_all", **_registry("chat-b", "sid-b", "sid-wake"))
 
@@ -1130,7 +1154,7 @@ def test_a_remote_terminal(world, temp_db, monkeypatch):
             session_id=sid, chat_id=cid, agent_name=slug, machine_id="m-1",
             execution_path="claude-code-cli", config_payload={"env": {"X": "1"}, "argv": []},
             user_sub="user-admin", role="manager", username="admin", tui_theme="light")
-        world.step("registered on its machine", s, is_remote=s.is_remote, target=s.target, theme=s.tui_theme,
+        world.step("registered on its machine", s, target=s.target, theme=s.tui_theme,
                    remote_os=s.remote_os, registry=_registry(cid, sid))
         pty = world.ptys[sid]
         pty.ring = b"earlier\x1b[6n"

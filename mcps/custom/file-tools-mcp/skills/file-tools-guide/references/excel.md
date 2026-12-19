@@ -24,6 +24,9 @@ operation's keys and examples; read it before `add_chart` and
 
 - A1 notation: columns are letters, rows count from 1; ranges `B2:D10` or
   `Data!A1:C7`. `sheet` defaults to the first sheet.
+- write_xlsx makes `.xlsx`, `.xlsm`, `.xltx` and `.xltm` files. A new
+  workbook named `.xls`, `.ods` or `.csv`, or with no extension, is refused.
+  Save it as `.xlsx`.
 - A new workbook starts with one sheet named Sheet. Rename it
   (`{"op": "rename_sheet", "old_name": "Sheet", "new_name": "Budget"}`)
   rather than adding a second sheet that the other operations would miss.
@@ -89,10 +92,12 @@ Example batch for the top of a budget:
 ## Refused formulas
 
 A formula that calls WEBSERVICE, IMAGE, STOCKHISTORY, TRANSLATE,
-DETECTLANGUAGE, COPILOT, RTD, CALL, REGISTER, EXEC, PY or SQL.REQUEST, or
-holds a DDE link, is refused wherever this batch would store it, and the
-whole batch is refused with the cell named. Formulas the file already had
-are kept. Tell the person to write the value itself, or use a function that
+DETECTLANGUAGE, COPILOT, RTD, CALL, REGISTER, REGISTER.ID, EXEC, DDE, PY or
+SQL.REQUEST, or holds a DDE link, is refused wherever this batch would store
+it, and the whole batch is refused with the cell named. Formulas the file
+already had are kept. A workbook that already holds a link to another
+program (a DDE or OLE link) is the exception: write_xlsx refuses every edit
+of it. Tell the person to write the value itself, or use a function that
 reads only the workbook.
 
 ## Content a save would drop
@@ -105,13 +110,19 @@ same batch with `allow_loss: true`, or suggest they make the change in
 Excel. Never set `allow_loss` without their agreement. Macros survive in
 `.xlsm` and `.xltm`.
 
+A workbook with a link to another program (a DDE or OLE link) reads as
+usual. Every edit of it is refused, even with `allow_loss: true`. Tell the
+person to make the change in Excel.
+
 ## Structure edits
 
 `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`,
 `move_rows` and `move_columns` move every formula, name, rule, validation,
 chart series, table and picture that reads the cells. Inserting inside a
-summed range grows the SUM. References to deleted cells become `#REF!`.
-The note counts what was updated. `rename_sheet` updates every formula,
+summed range grows the SUM. A row inserted or moved just below a summed
+range is outside it, as in Excel: the total stays one row short. After such
+an edit, read the total and widen its range with `set_formula`. References
+to deleted cells become `#REF!`. The note counts what was updated. `rename_sheet` updates every formula,
 name and chart that names the sheet.
 
 ## CSV data

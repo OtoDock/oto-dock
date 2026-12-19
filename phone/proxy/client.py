@@ -445,32 +445,24 @@ class ProxyClient:
 
     @property
     def supports_abort(self) -> bool:
-        """Whether an in-flight turn can be cancelled server-side: over the
-        socket, in both modes. Direct aborts cleanly (the API stream unwinds
-        and the session pops the un-answered user message). Proxy mode runs
-        the same graceful per-layer interrupt the duplex chat attach uses
-        (CLI stdin control_request, Codex interrupt), keeping the partial
-        turn; the daemon's turn-id filter drops the tail frames.
+        """Whether a talk-over can be told to the proxy: over the socket, on
+        every route. The proxy answers the abort frame with the cut turn's
+        ``done`` and stops nothing: the agent's turn goes on, and the
+        daemon's turn-id filter drops the tail frames.
         """
         return self._ws_connected
 
     @property
     def abort_erases_turn(self) -> bool:
-        """Direct-layer abort semantics: the un-answered user message is
-        popped server-side — the turn "never happened" — so the pipeline
-        refolds its transcript into the next dispatch. Proxy-mode aborts
-        merely INTERRUPT the turn (like the duplex chat attach: the user row
-        and partial reply stay in chat history with an interruption note),
-        so this stays False there and the pipeline dispatches only the NEW
-        speech."""
-        return self.llm_mode == "direct"
+        """False on every route: the proxy never erases a turn, so the
+        person's earlier words stay in the chat's history and the pipeline
+        sends only the NEW words."""
+        return False
 
     async def abort_turn(self) -> None:
-        """Abort the in-flight turn (barge-in / continuation on Direct): the
-        proxy cancels the turn's producer — the API stream and any in-flight
-        tool unwind, and the direct session pops the un-answered user message
-        so the pipeline can resend it batched with the caller's new speech.
-        Callers gate on supports_abort.
+        """Tell the proxy the person talked over the reply: it ends the open
+        turn for this call with its ``done`` at once. Callers gate on
+        supports_abort.
         """
         if not (self._ws_connected and self._ws):
             return

@@ -19,12 +19,9 @@ import psycopg
 
 import config
 from auth import roles
+from core import background, work_gate
 from services.scheduler import delivery, shared
-from services.scheduler.delivery_identity import (
-    _shared_chat_person,
-    _standing_of,
-    _wake_refused,
-)
+from services.scheduler.delivery_identity import resolve_delivery_person, wake_role
 from storage import database as task_store
 from ws import wire_events as wire
 
@@ -50,6 +47,22 @@ _continuation_cursors: dict[str, int] = {}
 # In-memory like the cursors — a restart just restarts the grace window.
 _continuation_skip_counts: dict[str, int] = {}
 _SKIP_AGING_GRACE = 2
+# The recurring continuations whose last fire was kept for its person
+# (``chat_rebuild.KEPT``): a fire while that wake waits joins it, unaged.
+# In memory on purpose: a stored wake names no task, so after a restart a
+# kept fire may fire again beside its copy.
+_continuation_kept: set[str] = set()
+
+
+def _kept_still(task, chat: dict) -> bool:
+    """Whether a recurring continuation's last fire was kept for its person
+    and its wake still waits stored on ``chat`` (a record of its own words,
+    not a note)."""
+    from storage.chat.db_chats import wake_records
+    if task.id not in _continuation_kept:
+        return False
+    return any(r["prompt"] == task.prompt and "kind" not in r
+               for r in wake_records(chat.get("pending_delegate_wake") or ""))
 
 
 # ── Same-tick spawn spacing ─────────────────────────────────────────────
@@ -131,6 +144,13 @@ class _FairGate:
         self.waiting.clear()
         self.order.clear()
 
+    def cancel_all(self) -> None:
+        for q in self.waiting.values():
+            for fut in q:
+                fut.cancel()
+        self.waiting.clear()
+        self.order.clear()
+
 
 _fair_gates: dict[asyncio.AbstractEventLoop, _FairGate] = {}
 
@@ -160,7 +180,10 @@ async def _dispatch_fair(gate: _FairGate) -> None:
     """Release the waiting fires one spaced slot at a time, the next creator
     in round robin at each slot. A waiter left behind by an ending
     dispatcher is released, never stranded (a stranded fire would keep its
-    task id in ``_spacing_pending`` and drop every later fire of it)."""
+    task id in ``_spacing_pending`` and drop every later fire of it). At a
+    stop the dispatcher is cancelled, and each fire still waiting is
+    cancelled with it: it writes nothing, as when the scheduler's own stop
+    cancels a fire."""
     try:
         while gate.has_waiters():
             wait = await _reserve_spawn_slot()
@@ -169,6 +192,9 @@ async def _dispatch_fair(gate: _FairGate) -> None:
             fut = gate.pop_next()
             if fut is not None:
                 fut.set_result(None)
+    except asyncio.CancelledError:
+        gate.cancel_all()
+        raise
     finally:
         gate.release_all()
 
@@ -189,7 +215,8 @@ async def _spawn_spacing_gate(task_id: str) -> None:
         gate.order.append(creator)
     gate.waiting[creator].append(fut)
     if gate.dispatcher is None or gate.dispatcher.done():
-        gate.dispatcher = loop.create_task(_dispatch_fair(gate))
+        gate.dispatcher = background.spawn(_dispatch_fair(gate), name="dispatch-fair", owner="spacing-gate",
+                                           at_stop=background.CANCEL)
     queued_at = loop.time()
     await fut
     waited = loop.time() - queued_at
@@ -205,8 +232,13 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
     slot — the driven turn's cost lands on the chat like any other turn.
 
     Guards, in order: chat gone → self-cancel; past ``until_at`` → self-cancel;
-    coalesce (previous wake unprocessed → skip). Post-fire: one-shot rows
-    auto-delete; recurring rows count fires and self-cancel at ``max_runs``."""
+    coalesce (previous wake unprocessed → skip). A chat whose computer is
+    away (``away_day.chat_away``) tries no rung: the wake is kept as an
+    undelivered one is, for the machine's return within its day, and past
+    its day for the person's next message there. So is the wake of an agent
+    paused on a hosted install's plan (``work_gate``, a wake), for a turn
+    once the agent runs again. Post-fire: one-shot rows auto-delete;
+    recurring rows count fires and self-cancel at ``max_runs``."""
     from core.session import chat_rebuild
 
     # the registry API; a module import would cycle with the facade
@@ -219,6 +251,7 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
         await _api.remove_dynamic_task(task.id)
         _continuation_cursors.pop(chat_id, None)
         _continuation_skip_counts.pop(task.id, None)
+        _continuation_kept.discard(task.id)
         return ""
 
     if task.until_at:
@@ -236,6 +269,15 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
     last_id = await asyncio.to_thread(task_store.get_last_chat_message_id, chat_id)
     prev = _continuation_cursors.get(chat_id)
     recurring = bool(task.schedule) or task.interval_seconds is not None
+    if recurring and _kept_still(task, chat):
+        # Its last fire waits stored for its own person's turn: this fire
+        # joins it, whatever was written since, and the series does not age
+        # toward its end (one stored copy, one card, one counted run).
+        logger.info(
+            "Continuation %s: previous wake kept for its person on chat %s, "
+            "this fire joins it", task.id, chat_id[:8]
+        )
+        return ""
     if prev is not None and last_id <= prev and not recurring:
         # A one-shot carries its own words and has no next run: it goes down
         # the ladder like a delegate result, behind the wake in front of it.
@@ -267,14 +309,15 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
     from core.events import chat_writer
     from core.session.session_state import broadcast_chat_frame
     from storage.pg import run_db
-    # A Shared-only chat is woken as the person who scheduled the wake; a
-    # personal chat's wake is its owner's (``scope == "user"``).
-    shared_person = await run_db(_shared_chat_person, chat, task.created_by)
-    person = shared_person or (task.created_by if task.scope == "user" else "")
-    standing = row = ""
-    if person:
-        standing, row = await run_db(_standing_of, person, task.agent)
-    if person and _wake_refused(standing, shared=bool(shared_person)):
+    # Whom the wake acts for, at which role, and whether it may: the one
+    # rule a result's delivery asks (``resolve_delivery_person``, of the
+    # record this wake would store; the agent's own wake is stored at the
+    # manager role). A person's own chat wakes as its owner, a chat the
+    # agent works in as itself as its round is, a Shared-only chat as the
+    # person who scheduled the wake.
+    identity = await resolve_delivery_person(chat_id, "", task.created_by, task.scope, task.agent,
+                                             cap=task.role_cap, role=roles.MANAGER)
+    if identity.refused:
         # The delegate rung's rule, before any rung is tried: a person who
         # no longer holds the agent (on a Shared-only chat: the editor tier)
         # wakes nothing and stores nothing. The fire still counts, so the
@@ -282,7 +325,7 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
         logger.info(
             "Continuation %s not delivered: %s no longer "
             "holds agent '%s': chat=%s",
-            task.id, person[:8], task.agent, chat_id[:8]
+            task.id, identity.person[:8], task.agent, chat_id[:8]
         )
         await _end_fired_row(task)
         return ""
@@ -310,24 +353,15 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
                 "prompt": wake_prompt, "task_id": task.id,
             })
 
-    # Same identity resolution as delegate delivery: the chat owner's remote
-    # pins / role must be honored on the persistent/one-shot rungs.
-    creator = ""
-    if person:
-        deliver_user_sub: str | None = person
-        # On a Shared-only chat the person's effective role, the one their
-        # own turn there runs at; elsewhere the role the dashboard reads
-        # (``acting_role_of``), as the wake's own build reads it again.
-        from auth.providers import acting_role_of
-        deliver_role = standing if shared_person else await run_db(acting_role_of, person, task.agent)
-    else:
-        deliver_user_sub = None
-        # A person who scheduled a wake from a shared chat never wakes it
-        # above their own role; the agent's own wakes keep the agent's.
-        creator = task.created_by if task.created_by and task.created_by != task.agent else ""
-        deliver_role = ((roles.row_role(await run_db(task_store.get_user_agent_roles, creator),
-                                        task.agent)
-                         or roles.VIEWER) if creator else roles.MANAGER)
+    # The chat owner's remote pins and role are honoured on the persistent
+    # and one-shot rungs, as a result's are. A wake of nobody keeps who
+    # scheduled it as its creator, whose role now it runs at.
+    deliver_user_sub: str | None = identity.person or None
+    deliver_role = identity.role
+    creator = ("" if deliver_user_sub else
+               await run_db(chat_rebuild.wake_creator, task.created_by or "", task.agent))
+    record = {"person": deliver_user_sub or "", "role": deliver_role, "by": creator,
+              "cap": task.role_cap}
     # A wake that runs as nobody below the editor tier would run from the
     # agent's own state, which the start floor refuses: it rides a live
     # process (the call it was scheduled from) and starts none, and an
@@ -337,16 +371,14 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
     async def _save_echo(outcome) -> None:
         # Every rung refused (a reservation that timed out on a full box, or
         # gave way to a person opening the chat): the wake is kept for the
-        # chat's next turn, unless the person who scheduled it no longer
-        # holds the agent (the delegate rung's rule).
+        # chat's next turn, unless the rule refuses its person by now (the
+        # delegate rung's rule).
         if outcome.path == "none" and chat_id:
-            if deliver_user_sub and _wake_refused(
-                    (await run_db(_standing_of, deliver_user_sub, task.agent))[0],
-                    shared=bool(shared_person)):
+            if (await run_db(wake_role, record, chat)).refused:
                 logger.info(
                     "Continuation %s wake not stored: %s "
                     "no longer holds agent '%s': chat=%s",
-                    task.id, deliver_user_sub[:8], task.agent, chat_id[:8]
+                    task.id, (deliver_user_sub or "-")[:8], task.agent, chat_id[:8]
                 )
             elif not spawns:
                 logger.info(
@@ -356,7 +388,7 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
                 )
             elif await delivery._store_undelivered_wakes(
                     chat_id, [wake_prompt], person=deliver_user_sub or "", role=deliver_role,
-                    by=creator):
+                    by=creator, cap=task.role_cap):
                 logger.info(
                     "Continuation %s wake undeliverable: stored for the "
                     "chat's next turn: chat=%s", task.id, chat_id[:8]
@@ -376,6 +408,26 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
             from core.session import session_state as _state_mod
             _state_mod._save_pending_result(outcome.session_id, outcome.response)
 
+    from core.session.session_delivery import DeliveryOutcome
+    from services.remote import away_day
+    paused = work_gate.refusal(task.agent, wake=True)
+    gone = None if paused else await run_db(away_day.chat_away, chat)
+    if paused or gone is not None:
+        # No rung may take it (the agent is paused) or reach its computer:
+        # the wake's row and its record, as the hook keeps an undelivered
+        # one, and the cursor coalesces the series' later fires behind it.
+        logger.info("Continuation %s: chat %s waits for %s, the wake is stored",
+                    task.id, chat_id[:8], "its agent" if paused else "its computer")
+        _persist_wake(chat_id)
+        await _save_echo(DeliveryOutcome("none", chat_id=chat_id,
+                                         session_id=chat.get("session_id") or ""))
+        if gone is not None and gone.past():
+            await run_db(task_store.keep_past_day, chat_id)
+        _continuation_kept.discard(task.id)
+        mark = await _handed_over_at(chat_id, wake_row)
+        _continuation_cursors[chat_id] = max(mark, _continuation_cursors.get(chat_id, 0))
+        await _end_fired_row(task)
+        return ""
     # A person's own chat wakes as the chat, any other as nobody's.
     woken = await run_db(chat_rebuild.wake_build, chat, deliver_user_sub, deliver_role)
     try:
@@ -398,14 +450,19 @@ async def _fire_continuation(task: shared.TaskDefinition) -> str:
             },
             persist_event=_persist_wake,
             on_outcome=_save_echo,
+            by=creator,
+            cap=task.role_cap,
         )
         logger.info("Continuation %s fired via %s: chat=%s", task.id, outcome.path, chat_id[:8])
+        if outcome.path == chat_rebuild.KEPT:
+            _continuation_kept.add(task.id)
+        else:
+            _continuation_kept.discard(task.id)
     except Exception:
         # A rung that raises never reaches the ladder's hook: the event row
         # is written if no rung wrote it, and the wake is stored the way the
         # hook stores an undelivered one (the standing re-check included).
         logger.exception("Continuation %s delivery failed: chat=%s", task.id, chat_id[:8])
-        from core.session.session_delivery import DeliveryOutcome
         if not persisted:
             _persist_wake(chat_id)
         await _save_echo(DeliveryOutcome("none", chat_id=chat_id,

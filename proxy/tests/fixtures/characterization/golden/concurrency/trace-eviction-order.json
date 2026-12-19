@@ -14,26 +14,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "a pre-warm goes first, at any age"
  },
@@ -52,26 +40,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "then the person's own"
  },
@@ -90,26 +66,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "then the most idle"
  },
@@ -122,26 +86,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "a turn and background work are spared"
  },
@@ -160,26 +112,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "background work past the ceiling goes"
  },
@@ -192,26 +132,14 @@
   },
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "a turn alone is spared without a word"
  },
@@ -230,26 +158,14 @@
   ],
   "parked": 0,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "a turn past the ceiling goes, a failed close too"
  }

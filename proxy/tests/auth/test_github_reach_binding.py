@@ -20,6 +20,7 @@ import json
 import pytest
 
 from auth import github_reach
+from services.infra import git_writer
 from services.mcp import dynamic_context, mcp_registry
 from services.oauth import (
     credential_resolver,
@@ -418,7 +419,7 @@ class TestTheSession:
         assert mine is not None and mine.reach is None          # a person's own session reaches what it reaches
         resolved = credential_resolver.resolve_credentials(AGENT, None, task_scope="agent")
         assert resolved.cli_credentials[MCP].reach == cred.reach
-        assert resolved.env_vars.get("GIT_CONFIG_COUNT") == "4"
+        assert resolved.env_vars.get("GIT_CONFIG_COUNT") == str(4 + len(git_writer.SESSION_SETTINGS))
         lines = asyncio.run(dynamic_context.get_dynamic_contexts(AGENT, [MCP], user_sub=""))
         text = "\n".join(t for name, t in lines if name == MCP)
         assert "This agent may reach only these GitHub repositories: alice/repo." in text
@@ -464,7 +465,8 @@ class TestAPersonsOwnReach:
                            "evil/x is not one of them.")
         resolved = credential_resolver.resolve_credentials(AGENT, narrow.sub, task_scope="user")
         cli = resolved.cli_credentials[MCP]
-        assert cli.reach == cred.reach and resolved.env_vars.get("GIT_CONFIG_COUNT") == "4"
+        assert cli.reach == cred.reach and resolved.env_vars.get("GIT_CONFIG_COUNT") == str(
+            4 + len(git_writer.SESSION_SETTINGS))
         reach = github_reach.Reach.from_dict(cli.reach)
         assert github_reach.judge_git(reach, f"{github_reach.PUSH_MARKER}/alice/repo.git") == (
             "You made this agent read only in your GitHub connection. git push was refused.")
@@ -713,6 +715,71 @@ class TestTheCopyAtAddTime:
         assert credential_resolver.binding_reach(MCP, AGENT, user_sub=mine.sub, task_scope="user") is None
 
 
+def test_every_route_that_saves_a_list_hands_a_change_on(mine, monkeypatch):
+    """Each route that saves a list hands a change of a row's list or Read
+    only to ``reach_changed``, which closes the chats built on that row
+    (``tests/remote/test_chat_reload.py``). A save that changes nothing
+    hands none."""
+    calls = []
+
+    async def changed(mcp_name, agent, owner_sub, label, *, personal):
+        calls.append((mcp_name, agent, owner_sub, label, personal))
+        return set()
+    monkeypatch.setattr(github_apps, "reach_changed", changed)
+    assert _add_svc(mine, installation_id="10").status_code == 200
+    for body in ({"repositories": ["alice/repo"]}, {"repositories": ["alice/repo"]}, {"read_only": True}):
+        assert _reach(mine, **body).status_code == 200
+    for body in ({"repositories": ["alice/repo"]}, {"repositories": ["alice/repo"]}):
+        assert _own_put(mine, **body).status_code == 200
+    resp = mine.client.put(f"/v1/users/me/integrations/{MCP}/agent-accounts",
+                           json={"agent_name": AGENT, "account_label": "alice", "repositories": []})
+    assert resp.status_code == 200, resp.text
+    agents, own = (MCP, AGENT, mine.sub, "alice", False), (MCP, AGENT, mine.sub, "alice", True)
+    assert calls == [agents, agents, own, own]
+
+
+def test_a_persons_changed_reach_finds_their_sessions_on_that_account(monkeypatch):
+    """A person's own row: the live sessions of that agent in that person's
+    own scope whose tool was built on the account, a pre-warm of theirs
+    included. Another account, another agent, a session in the agent's own
+    scope, and a session on the agent's own row of the same name are not."""
+    from types import SimpleNamespace
+
+    from core.credentials import mcp_gateway
+    from core.session import session_state
+    from services.agents import offboarding_sessions as closer
+    live = [closer.Live(sid, agent, kind, "", sub, "") for sid, agent, kind, sub in (
+        ("s-own", AGENT, closer.POOL, ""), ("s-other-account", AGENT, closer.POOL, ""),
+        ("s-other-agent", "other", closer.POOL, ""), ("s-agents", AGENT, closer.POOL, ""),
+        ("s-agent-scope", AGENT, closer.POOL, ""),
+        ("s-warm", AGENT, closer.PREWARM, "sub-1"))]
+    contexts = {
+        "s-own": SimpleNamespace(session_scope="user", agent_accounts=()),
+        "s-other-account": SimpleNamespace(session_scope="user", agent_accounts=()),
+        "s-other-agent": SimpleNamespace(session_scope="user", agent_accounts=()),
+        "s-agents": SimpleNamespace(session_scope="user", agent_accounts=((MCP, "sub-1", "alice"),)),
+        "s-agent-scope": SimpleNamespace(session_scope="agent", agent_accounts=()),
+    }
+    built = {"s-own": "sub-1|alice", "s-other-account": "sub-1|work", "s-other-agent": "sub-1|alice",
+             "s-agents": "sub-1|alice", "s-agent-scope": "sub-1|alice", "s-warm": "sub-1|alice"}
+    monkeypatch.setattr(closer, "live_sessions", lambda: live)
+    monkeypatch.setattr(session_state, "get_session_security", contexts.get)
+    key = getattr(mcp_registry.get_manifest(MCP), "server_name", "") or MCP
+    monkeypatch.setattr(mcp_gateway, "accounts_of", lambda sid: {key: built[sid]})
+    assert github_apps._own_sessions_on(MCP, AGENT, "sub-1", "alice") == ["s-own", "s-warm"]
+    closed = []
+
+    async def close(session_ids, agent, mcp_name):
+        closed.append(sorted(session_ids))
+        return set()
+    monkeypatch.setattr(github_apps, "_close_on_reach", close)
+    try:
+        asyncio.run(github_apps.reach_changed(MCP, AGENT, "sub-1", "alice", personal=True))
+    finally:
+        session_state._reach_changes.pop((AGENT, MCP, "sub-1", "alice", True), None)
+    assert closed == [["s-own", "s-warm"]]
+
+
 @pytest.mark.parametrize("table", ["service_agent_bindings", "agent_account_bindings"])
 def test_the_reach_lives_in_two_additive_columns(table):
     from storage.pg import get_conn
@@ -723,3 +790,35 @@ def test_the_reach_lives_in_two_additive_columns(table):
     assert cols["repositories"][0] == "text" and "'[]'" in str(cols["repositories"][1])
     assert cols["read_only"][0] == "boolean" and "false" in str(cols["read_only"][1]).lower()
 
+
+
+@pytest.mark.parametrize("save", ["set_account_agent_binding", "add_account_to_agent"])
+def test_two_saves_of_a_persons_choice_keep_both(narrow, monkeypatch, save):
+    """Two saves of a person's choice for one agent, one changing the list
+    and one Read only, keep both changes: the second save reads the row
+    only after the first has written it."""
+    import threading
+    write = getattr(credential_store, save)
+    assert credential_store.set_account_agent_binding(narrow.sub, MCP, AGENT, "alice")
+    first_read, second_read = threading.Event(), threading.Event()
+    real = credential_store._repositories_text
+
+    def held(repositories, prior):
+        if threading.current_thread().name == "first":
+            first_read.set()
+            second_read.wait(1.5)       # the second save reads here, unless the set's lock holds it
+        else:
+            second_read.set()
+        return real(repositories, prior)
+    monkeypatch.setattr(credential_store, "_repositories_text", held)
+    first = threading.Thread(name="first", target=write,
+                             args=(narrow.sub, MCP, AGENT, "alice"), kwargs={"repositories": ["alice/repo"]})
+    second = threading.Thread(name="second", target=write,
+                              args=(narrow.sub, MCP, AGENT, "alice"), kwargs={"read_only": True})
+    first.start()
+    assert first_read.wait(5)
+    second.start()
+    first.join(10)
+    second.join(10)
+    row = credential_store.get_account_agent_binding(narrow.sub, MCP, AGENT)
+    assert list(row.repositories) == ["alice/repo"] and row.read_only is True

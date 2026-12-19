@@ -263,7 +263,7 @@ async def test_the_body_hash_must_be_the_catalog_manifest_the_card_showed(rig):
     })
     with pytest.raises(HTTPException) as ei:
         await swap.switch("pkg-mcp", **{**_switch_args(state), "manifest_hash": ""})
-    assert ei.value.status_code == 409 and "carries no catalog manifest" in ei.value.detail
+    assert ei.value.status_code == 409 and "came without its catalog entry" in ei.value.detail
 
 
 @pytest.mark.asyncio
@@ -363,7 +363,7 @@ async def test_a_failure_after_the_install_ends_switched_with_the_error(rig, mon
     assert credential_store.get_infra_credentials("pkg-mcp") == {"USER": "infra-u"}
     with pytest.raises(HTTPException) as ei:
         await swap.switch("pkg-mcp", **_switch_args(state))
-    assert ei.value.status_code == 409 and "not pending" in ei.value.detail
+    assert ei.value.status_code == 409 and "is not waiting" in ei.value.detail
 
 
 @pytest.mark.asyncio

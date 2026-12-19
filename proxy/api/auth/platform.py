@@ -7,11 +7,11 @@ import asyncio
 import contextlib
 import logging
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 
 import config
-from api.auth import _common
+from api.auth import _common, license_push
 from api.auth._router import router
 from auth import lan_check
 from auth.license import get_current_license, get_license_key, set_license_key
@@ -55,6 +55,12 @@ class PlatformSettingsRequest(BaseModel):
     offboarded_retention_days: str | None = None
     # Automatic MCP updates (services/mcp/mcp_autoupdate.py)
     mcp_auto_update_enabled: bool | None = None
+    # The community apps' weekly update (services/community/catalog_auto_update.py)
+    community_apps_auto_update_enabled: bool | None = None
+    # The weekly update of community skills (services/mcp/mcp_autoupdate.py)
+    # and agents (services/community/agents_weekly.py): each its own switch.
+    community_skills_auto_update_enabled: bool | None = None
+    community_agents_auto_update_enabled: bool | None = None
     # Read each OAuth account's 5-hour / weekly usage from the vendor
     # (services/engines/subscription_windows.py). Default ON (unset = on).
     subscription_windows_enabled: bool | None = None
@@ -82,7 +88,7 @@ class PlatformSettingsRequest(BaseModel):
     # Passkey sign-in mode: "passwordless" (primary sign-in button; UV-required
     # so always ≥2 factors) or "second_factor" (passkeys only at the 2FA step).
     passkey_login_mode: str | None = None
-    # Sharing (SHARING.md): external links at all, public (no-password)
+    # Sharing: external links at all, public (no-password)
     # links, the longest expiry a link may have (empty = no cap) and whether
     # members may browse the user directory when sharing internally.
     sharing_external_enabled: bool | None = None
@@ -93,6 +99,9 @@ class PlatformSettingsRequest(BaseModel):
     # admin) can be turned off; new ones are then refused.
     sharing_to_agents_enabled: bool | None = None
     sharing_to_departments_enabled: bool | None = None
+    # The company default: every new app starts with approval at every
+    # release (``services/apps/release_hold.every_release_waits``).
+    apps_every_release_waits: bool | None = None
     # The Notebook's share of every prompt, in bytes (services/notebook/entries.py); 0 loads
     # no entries.
     notebook_inline_bytes: str | None = None
@@ -173,6 +182,16 @@ async def _enforce_user_paired_disabled() -> None:
         logger.exception("user-paired-disabled cascade failed")
 
 
+# On a hosted install OtoDock's service sets the licence: an admin's paste,
+# release and re-check are refused there (the dashboard hides them too).
+CLOUD_PLAN_SENTENCE = "On OtoDock cloud the plan changes on the OtoDock website."
+
+
+def _refuse_on_the_cloud() -> None:
+    if config.OTODOCK_CLOUD:
+        raise HTTPException(status_code=403, detail=CLOUD_PLAN_SENTENCE)
+
+
 def _license_now_iso() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
@@ -184,7 +203,12 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
     require_admin(user)
     from core import execution_mode
     from services.billing import relay_client
-    from services.infra import storage_quota, turnstile
+    from services.infra import (
+        retention as _retention,
+        storage_quota,
+        turnstile,
+        working_files as _working_files,
+    )
     settings = await asyncio.to_thread(task_store.get_all_platform_settings)
     license_info = await asyncio.to_thread(get_current_license)
     user_count = await asyncio.to_thread(task_store.count_users)
@@ -224,14 +248,17 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
         "interactive_cli_enabled": execution_mode.effective_enabled(
             settings.get(execution_mode.KILL_SWITCH_KEY, ""),
         ),
-        # Session retention (services/infra/retention.py). Default ON @ 180 days
-        # (unset = "1" semantics); the days knob governs the aged-chats pass
-        # only — junk/orphan cleanup always runs.
+        # Session retention (services/infra/retention.py). Default ON @ 60 days
+        # (unset = "1" semantics); the days knob governs the aged chats, the
+        # checks' verdicts and Claude Code's own clean-up — junk/orphan
+        # cleanup always runs.
         "session_retention_enabled": settings.get("session_retention_enabled", "") != "0",
-        "session_retention_days": settings.get("session_retention_days", "") or "180",
+        # Each window as its sweep reads it.
+        "session_retention_days": str(_retention.session_days_from(settings.get("session_retention_days", ""))),
         # The working-files window (unset = ON at 180 days).
         "working_files_retention_enabled": settings.get("working_files_retention_enabled", "") != "0",
-        "working_files_retention_days": settings.get("working_files_retention_days", "") or "180",
+        "working_files_retention_days": str(_working_files.days_from(
+            settings.get("working_files_retention_days", ""), _working_files.DEFAULT_DAYS)),
         # Off and absent from the card unless an operator set it.
         "chat_rows_retention_days": _chat_rows_days_shown(settings.get("chat_rows_retention_days", "")),
         # The archive of removed people: its own toggle (unset = ON) and days
@@ -248,6 +275,12 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
         # updates in a low-traffic window, deferring docker MCPs that are in use.
         # Failure-only admin notification + an inline run-history log.
         "mcp_auto_update_enabled": settings.get("mcp_auto_update_enabled", "") != "0",
+        # The community apps' weekly update: default ON, a page alone.
+        "community_apps_auto_update_enabled": settings.get("community_apps_auto_update_enabled", "") != "0",
+        # The community skills' and agents' weekly update: default ON, each
+        # read alone (the MCP switch turns no other kind off).
+        "community_skills_auto_update_enabled": settings.get("community_skills_auto_update_enabled", "") != "0",
+        "community_agents_auto_update_enabled": settings.get("community_agents_auto_update_enabled", "") != "0",
         # The apps' store review ask (api/auth/_common.py): default ON, 90 days,
         # no field of the PUT (an operator sets them in OTODOCK_FORCED_SETTINGS).
         "store_review_enabled": settings.get("store_review_enabled", "") != "0",
@@ -300,10 +333,11 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
         # Deployment axis — the UI adapts (cloud shows plan + usage; self-host
         # shows the license-key entry).
         "cloud": config.OTODOCK_CLOUD,
-        # Operator-forced settings (managed installs) — keys the admin can't
+        # Operator-forced settings (managed installs) and, on a hosted
+        # install, the ones OtoDock cloud manages — keys the admin can't
         # change. Their values above already reflect the forced overlay; the UI
         # locks/hides these. Empty on a normal self-host.
-        "forced_keys": sorted(config.forced_settings().keys()),
+        "forced_keys": sorted(config.managed_keys()),
         # OtoDock account connection (API/credit relay) — the "OtoDock Connection"
         # admin card binds to this. connected = an account_token is stored (paid
         # auto-link OR browser handshake); enabled = the master toggle; active =
@@ -324,7 +358,7 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
         # forced enrollment after login — never a silent lockout.
         "require_2fa": settings.get("require_2fa", "") == "1",
         "passkey_login_mode": settings.get("passkey_login_mode", "") or "passwordless",
-        # Sharing (SHARING.md). Default ON for the switches (unset = "1"
+        # Sharing. Default ON for the switches (unset = "1"
         # semantics); the expiry cap is empty when there is none.
         "sharing_external_enabled": settings.get("sharing_external_enabled", "") != "0",
         "sharing_public_links_enabled": settings.get("sharing_public_links_enabled", "") != "0",
@@ -332,6 +366,8 @@ async def get_platform_settings(user: UserContext | None = Depends(get_current_u
         "user_directory_visible_to_members": settings.get("user_directory_visible_to_members", "") != "0",
         "sharing_to_agents_enabled": settings.get("sharing_to_agents_enabled", "") != "0",
         "sharing_to_departments_enabled": settings.get("sharing_to_departments_enabled", "") != "0",
+        # Off unless an admin turned it on.
+        "apps_every_release_waits": settings.get("apps_every_release_waits", "") == "1",
         "notebook_inline_bytes": str(
             notebook_entries.parse_inline_bytes(settings.get(notebook_entries.INLINE_BYTES_SETTING))),
     }
@@ -358,8 +394,8 @@ async def _refuse_require_2fa_that_would_hold(u: UserContext) -> None:
     if await run_db(_job):
         raise HTTPException(
             status_code=409,
-            detail=("Set up two-step sign-in on your own account first (an authenticator "
-                    "app or a passkey): turning this on would hold you on the enrolment "
+            detail=("Set up two-step sign-in on your own account first, with an authenticator "
+                    "app or a passkey. Turning this on now would hold you on the setup "
                     "screen."),
         )
 
@@ -405,6 +441,43 @@ def _validated_working_days(value: str | None) -> int | None:
     return days
 
 
+def _validated_session_days(value: str | None) -> int | None:
+    """The session window a PUT carries, read by the sweep's own parser and
+    refused before anything is written when it is no number: an empty field
+    must never store the default over an admin's own number."""
+    if value is None:
+        return None
+    from services.infra import retention as _retention
+    try:
+        int(str(value).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"Enter a number of days, {_retention.MIN_DAYS} or more.") from None
+    return _retention.session_days_from(value)
+
+
+_QUOTA_KEYS = ("quota_shared_folder_mb", "quota_user_folder_mb",
+               "quota_shared_folder_inodes", "quota_user_folder_inodes")
+
+
+def _validated_quotas(req: PlatformSettingsRequest) -> dict[str, int]:
+    """The storage limits a PUT carries, refused before anything is written
+    when one is empty, no number or below 0: 0 is "no limit", which an
+    empty field must never become."""
+    out: dict[str, int] = {}
+    for key in _QUOTA_KEYS:
+        value = getattr(req, key)
+        if value is None:
+            continue
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            number = -1
+        if number < 0:
+            raise HTTPException(400, "Enter a whole number, or 0 for no limit.")
+        out[key] = number
+    return out
+
+
 async def _save_working_files(enabled: bool | None, days: int | None) -> None:
     """The working-files toggle and window, already judged."""
     from services.infra import working_files as _working_files
@@ -416,13 +489,32 @@ async def _save_working_files(enabled: bool | None, days: int | None) -> None:
             task_store.set_platform_setting, _working_files.DAYS_KEY, str(days))
 
 
+async def _save_weekly_switches(req) -> None:
+    """The weekly update's switches for community skills and agents, each
+    stored as "1" or "0" when the request names it."""
+    for key in ("community_skills_auto_update_enabled", "community_agents_auto_update_enabled"):
+        value = getattr(req, key)
+        if value is not None:
+            await asyncio.to_thread(task_store.set_platform_setting, key, "1" if value else "0")
+
+
+def _refuse_cloud_managed_fields(req: PlatformSettingsRequest) -> None:
+    """On a hosted install, a request that sets a setting OtoDock cloud
+    manages is refused whole, before anything is written."""
+    if config.OTODOCK_CLOUD and any(
+            getattr(req, key, None) is not None for key in config.CLOUD_MANAGED_KEYS):
+        _common.refuse_cloud_managed()
+
+
 @router.put("/v1/admin/platform-settings")
 async def set_platform_settings(
     req: PlatformSettingsRequest,
     user: UserContext | None = Depends(get_current_user),
 ):
-    """Update platform settings. Admin only."""
+    """Update platform settings. Admin only. On a hosted install a setting
+    OtoDock cloud manages is refused before anything is written."""
     u = require_admin(user)
+    _refuse_cloud_managed_fields(req)
     # A destructive setting is judged before anything is written: an
     # unreadable value is refused, never guessed ("-1" meant as "for ever"
     # must not become 180 days).
@@ -435,9 +527,11 @@ async def set_platform_settings(
             archive_days = -1
         if not 0 <= archive_days <= _retention.OFFBOARDED_MAX_DAYS:
             raise HTTPException(
-                400, f"offboarded_retention_days must be a whole number from 0 (keep for ever) "
-                     f"to {_retention.OFFBOARDED_MAX_DAYS}")
+                400, f"Keep the archives of people who left for 0 to {_retention.OFFBOARDED_MAX_DAYS} "
+                     "days, in whole days. 0 keeps them for ever.")
     working_days = _validated_working_days(req.working_files_retention_days)
+    session_days = _validated_session_days(req.session_retention_days)
+    quotas = _validated_quotas(req)
     notebook_bytes = _validated_notebook_bytes(req.notebook_inline_bytes)
     if req.require_2fa:
         await _refuse_require_2fa_that_would_hold(u)
@@ -492,7 +586,7 @@ async def set_platform_settings(
         subscription_windows.invalidate_setting_cache()
     for key in ("sharing_external_enabled", "sharing_public_links_enabled",
                 "user_directory_visible_to_members", "sharing_to_agents_enabled",
-                "sharing_to_departments_enabled"):
+                "sharing_to_departments_enabled", "apps_every_release_waits"):
         val = getattr(req, key)
         if val is not None:
             await asyncio.to_thread(task_store.set_platform_setting, key, "1" if val else "0")
@@ -500,7 +594,7 @@ async def set_platform_settings(
         raw = req.sharing_max_expiry_days.strip()
         if raw and (not raw.isdigit() or not 1 <= int(raw) <= 3650):
             raise HTTPException(status_code=400,
-                                detail="sharing_max_expiry_days must be 1 to 3650, or empty")
+                                detail="The longest a share may last is 1 to 3650 days, or empty for no limit.")
         await asyncio.to_thread(task_store.set_platform_setting, "sharing_max_expiry_days", raw)
     if req.remote_fallback_user_override is not None:
         await asyncio.to_thread(
@@ -538,35 +632,22 @@ async def set_platform_settings(
             "mcp_auto_update_enabled",
             "1" if req.mcp_auto_update_enabled else "0",
         )
-    if req.session_retention_days is not None:
-        # Clamp to the sweep's floor; garbage falls back to the default.
-        from services.infra import retention as _retention
-        try:
-            days = max(_retention.MIN_DAYS, int(req.session_retention_days))
-        except (TypeError, ValueError):
-            days = _retention.DEFAULT_DAYS
+    if req.community_apps_auto_update_enabled is not None:
+        await asyncio.to_thread(
+            task_store.set_platform_setting, "community_apps_auto_update_enabled",
+            "1" if req.community_apps_auto_update_enabled else "0")
+    await _save_weekly_switches(req)
+    if session_days is not None:
         await asyncio.to_thread(
             task_store.set_platform_setting,
-            "session_retention_days", str(days),
+            "session_retention_days", str(session_days),
         )
     # Storage quotas — non-negative integers; 0 = unlimited. On any change,
     # re-apply the limits to live XFS projects so a new cap takes effect at once
     # (kernel tier); the soft-tier monitor picks it up on its next sweep anyway.
-    quota_changed = False
-    for _val, _key in (
-        (req.quota_shared_folder_mb, "quota_shared_folder_mb"),
-        (req.quota_user_folder_mb, "quota_user_folder_mb"),
-        (req.quota_shared_folder_inodes, "quota_shared_folder_inodes"),
-        (req.quota_user_folder_inodes, "quota_user_folder_inodes"),
-    ):
-        if _val is not None:
-            try:
-                _clean = max(0, int(_val))
-            except (TypeError, ValueError):
-                _clean = 0
-            await asyncio.to_thread(task_store.set_platform_setting, _key, str(_clean))
-            quota_changed = True
-    if quota_changed:
+    for _key, _limit in quotas.items():
+        await asyncio.to_thread(task_store.set_platform_setting, _key, str(_limit))
+    if quotas:
         from services.infra import quota_monitor, storage_quota
         spawn(asyncio.to_thread(storage_quota.reapply_all_limits),
               name="reapply_all_limits", owner="platform")
@@ -606,7 +687,7 @@ async def set_platform_settings(
         clear_auth_gate_caches()
     if req.passkey_login_mode is not None:
         if req.passkey_login_mode not in ("passwordless", "second_factor"):
-            raise HTTPException(status_code=400, detail="Invalid passkey_login_mode")
+            raise HTTPException(status_code=400, detail="This way to sign in with a passkey is not known.")
         await asyncio.to_thread(
             task_store.set_platform_setting,
             "passkey_login_mode", req.passkey_login_mode,
@@ -618,6 +699,7 @@ async def set_platform_settings(
 @router.post("/v1/admin/license")
 async def set_license(
     req: LicenseKeyRequest,
+    request: Request,
     user: UserContext | None = Depends(get_current_user),
 ):
     """Set (or clear) the platform license key + activate it. Admin only.
@@ -626,9 +708,14 @@ async def set_license(
     connected install — binds it to this install via the relay. A key
     change/clear releases the previous binding first. Returns the recomputed
     status + a message (e.g. activation_limit_reached guidance). The license is
-    set ONLY here, not via the platform-settings PUT.
+    set ONLY here, not via the platform-settings PUT. On a hosted install an
+    admin is refused, and OtoDock's controller pushes the licence here with
+    its own key (``license_push``).
     """
+    if config.OTODOCK_CLOUD and license_push.presented(request):
+        return await license_push.push(request, req.license_key)
     u = require_admin(user)
+    _refuse_on_the_cloud()
     from auth import license as L
     from services.billing import relay_client
 
@@ -675,6 +762,16 @@ async def set_license(
             "activation_state": lic_now.activation_state}
 
 
+@router.get("/v1/admin/license")
+async def get_license_in_force(request: Request):
+    """The licence in force, for OtoDock's controller on a hosted install
+    (``license_push.read``). A self-hosted install answers as for a route
+    it does not have."""
+    if not config.OTODOCK_CLOUD:
+        raise HTTPException(status_code=404, detail="Not found")
+    return await license_push.read(request)
+
+
 @router.post("/v1/admin/license/deactivate")
 async def deactivate_license_binding(
     user: UserContext | None = Depends(get_current_user),
@@ -682,9 +779,11 @@ async def deactivate_license_binding(
     """Release this install's license binding ("Move license"). Admin only.
 
     Best-effort relay call + clears the cached activation; the key itself stays
-    so the admin can re-activate here or move it to another install.
+    so the admin can re-activate here or move it to another install. Refused
+    on a hosted install.
     """
     u = require_admin(user)
+    _refuse_on_the_cloud()
     from services.billing import relay_client
     key = await asyncio.to_thread(get_license_key)
     if key:
@@ -705,8 +804,10 @@ async def deactivate_license_binding(
 async def recheck_license(
     user: UserContext | None = Depends(get_current_user),
 ):
-    """Force an immediate liveness re-check (same path + lock as the worker)."""
+    """Force an immediate liveness re-check (same path + lock as the worker).
+    Refused on a hosted install."""
     require_admin(user)
+    _refuse_on_the_cloud()
     from services.billing import license_check_worker
     try:
         await license_check_worker._do_check_under_lock(force=True)
@@ -738,8 +839,10 @@ async def admin_test_smtp(
     req: SmtpTestRequest,
     user: UserContext | None = Depends(get_current_user),
 ):
-    """Test SMTP connection. Admin only."""
+    """Test SMTP connection. Admin only; refused on a hosted install, where
+    OtoDock cloud manages the mail server."""
     require_admin(user)
+    _common.refuse_cloud_managed()
     from services.notifications.smtp import test_smtp_connection
     success, message = await asyncio.to_thread(
         test_smtp_connection, req.host, req.port, req.user,
@@ -749,8 +852,6 @@ async def admin_test_smtp(
 
 
 # --- the release notice and the release dialog -------------------------------
-# features/BACKUP-RESTORE.md "Admins are told a release exists" and "The
-# version in the dashboard".
 
 
 @router.get("/v1/admin/release-notice")

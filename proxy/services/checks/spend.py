@@ -1,8 +1,8 @@
-"""Judge spend (CHECKS.md "Spend"): the per-agent daily cap — the agent's
+"""Judge spend: the per-agent daily cap — the agent's
 own setting, else the platform's ``checks_daily_cap_usd``, else none — and
 today's total from the judge runs (``task_runs.task_type='check'`` joined
-to the usage ledger through the run's chat, as the unattended grouping in
-USAGE.md). A cap that is reached is a visible ``skipped`` verdict, never a
+to the usage ledger through the run's chat, as the unattended grouping
+does). A cap that is reached is a visible ``skipped`` verdict, never a
 silent pass."""
 
 from __future__ import annotations

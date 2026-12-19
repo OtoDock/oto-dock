@@ -1,9 +1,11 @@
 """Characterization of the memory admission gate (``core/concurrency.py``,
 ``concurrency_scan.py``):
 scripted admission traces on a fixed box, each step's ``Admission`` (or
-answer), ``get_stats()`` after it and the sessions it closed, compared with
-golden files. A drift is a behaviour change, and the commit that records it says
-why.
+answer), what the gate holds after it (its sessions, their reservation, the
+count per surface) and the sessions it closed, compared with golden files. The
+rest of ``get_stats()`` is the dashboard's view of the same state, recorded
+whole once (``stats-satellites``). A drift is a behaviour change, and the commit
+that records it says why.
 
 Only the boundaries are faked: the memory readings on ``host_resources``, the
 idle sessions in their holders (Direct LLM's pool, the remote layer's records
@@ -59,7 +61,10 @@ class _Box:
         C._live_cache = None
 
     def step(self, name: str, result=None) -> None:
-        entry: dict = {"step": name, "stats": C.get_stats(), "parked": C._parked_tasks}
+        stats = C.get_stats()
+        held = {"active": stats["sessions"]["active"], "reserved_mb": stats["sessions"]["reserved_mb"],
+                "by_surface": stats["by_surface"]}
+        entry: dict = {"step": name, "stats": held, "parked": C._parked_tasks}
         if isinstance(result, C.Admission):
             entry["admission"] = result._asdict() | {"admitted": bool(result)}
         elif result is not None:
@@ -98,7 +103,7 @@ class _Box:
             self._drop(sid)
             if sid in self.fail_close:
                 raise RuntimeError("the close failed")
-        return SimpleNamespace(close_session=close_session)
+        return SimpleNamespace(close_session=close_session, record_of=self.pools["direct"].get)
 
     async def terminal_close(self, sid: str, *, reason: str = "closed", **_kw) -> bool:
         self.closes.append({"close": "interactive", "session": sid, "reason": reason})
@@ -117,6 +122,9 @@ class _Remote:
 
     def owns_session(self, sid: str) -> bool:
         return sid in self._sessions
+
+    def record_of(self, sid: str):
+        return self._sessions.get(sid)
 
     def machine_of_session(self, sid: str) -> str:
         return COMPUTE if sid in self._sessions else ""
@@ -168,7 +176,11 @@ def box(monkeypatch):
     monkeypatch.setattr(session_manager, "_remote_layer", _Remote(rig))
     # No hook ever ran: its 0 would floor a fake's age at this box's uptime.
     monkeypatch.setattr(session_state, "get_hook_activity", lambda _sid: float("-inf"))
-    monkeypatch.setattr(interactive_session, "live_session_ids", lambda local_only=False: set(rig.terminals))
+    monkeypatch.setattr(interactive_session, "live_session_ids", lambda: set(rig.terminals))
+    # A terminal runs on a machine: here the compute machine, by its placement.
+    from core import concurrency_scan
+    monkeypatch.setattr(concurrency_scan, "placed_on_compute",
+                        lambda sid: COMPUTE if sid in rig.terminals else "")
     monkeypatch.setattr(interactive_session, "get", rig.terminals.get)
     monkeypatch.setattr(interactive_session, "close_session", rig.terminal_close)
 
@@ -526,12 +538,13 @@ async def test_the_admission_queue(box, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reconcile_and_the_release_paths(box, monkeypatch):
-    from core.session import session_manager
+    from core.session import session_manager, session_state
     from services.engines import subscription_pool
     s = box.step
     seats: list[str] = []
     monkeypatch.setattr(session_manager, "holding_engines",
-                        lambda: {"char": SimpleNamespace(local_session_ids=lambda: ["live"])})
+                        lambda: {"char": SimpleNamespace(local_session_ids=lambda: ["live"],
+                                                         owns_session=lambda sid: False)})
     monkeypatch.setattr(subscription_pool, "release_subscription", seats.append)
     await C.acquire("live", "chat")
     await C.acquire("orphan", "chat")
@@ -549,9 +562,9 @@ async def test_reconcile_and_the_release_paths(box, monkeypatch):
         closed.append(sid)
         raise RuntimeError("the close failed")
 
-    await C.reap_session("live", _close)
+    await session_state.reap("live", _close)
     s("a reap frees slot and seat", {"closed": list(closed), "seats": list(seats)})
-    await C.reap_session("job", _close_raises)
+    await session_state.reap("job", _close_raises)
     s("a failed close frees them too", {"closed": list(closed), "seats": list(seats)})
     await _settled()
     check_golden("concurrency/trace-release-paths", box.steps)

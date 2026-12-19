@@ -63,10 +63,6 @@ QUIET_S = 5.0
 BACKGROUND_STILL_S = 60.0
 _POLL_S = 1.0
 
-#: The reason a terminal is closed for when the platform itself stops: its
-#: turn's open-turn row stays for the boot.
-PLATFORM_STOPPING = "platform-stopping"
-
 #: The kinds of open work, in the order a person reads them.
 KINDS = ("turns", "runs", "calls", "duplex", "meetings", "terminals", "moves", "background")
 BACKGROUND = "background"

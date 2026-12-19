@@ -21,6 +21,7 @@ the per-caller external principal — never on a user's session.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -67,6 +68,9 @@ class RouteIdentity:
     #: The tied platform user's row + effective (capped) per-agent role.
     user: dict | None = None
     user_role: str = ""
+    #: ``user_role`` when the line holds it below the tied person's own role
+    #: on the agent, "" otherwise: the work the call sets up keeps it.
+    role_cap: str = ""
     #: For a user route: the caller's claim (``phone:<id>``) — rides the
     #: session token for liveness + the call-log audit; the principal stays
     #: the user.
@@ -111,6 +115,9 @@ def tied_user_problem(sub: str, agent: str) -> str:
         return "the tied user has no username"
     if user.get("locked_until"):
         return "the tied user account is locked"
+    from auth import license
+    if license.seat_locked(user):
+        return "the tied user has no seat on the current plan"
     if not roles.is_admin(user.get("role")) and agent not in task_store.get_user_agent_roles(sub):
         return "the tied user has no access to this agent"
     return ""
@@ -118,9 +125,18 @@ def tied_user_problem(sub: str, agent: str) -> str:
 
 def effective_user_role(user: dict, agent: str) -> str:
     """The tied user's per-agent role, capped for a phone line."""
-    return roles.capped(
-        roles.acting_role(user.get("role"), task_store.get_user_agent_roles(user["sub"]), agent),
-        USER_ROUTE_ROLE_CAP)
+    return roles.capped(_own_role(user, agent), USER_ROUTE_ROLE_CAP)
+
+
+def line_role_cap(user: dict, agent: str) -> str:
+    """The capped role when the line holds the tied person below their own
+    role on ``agent``, "" when it does not."""
+    capped = effective_user_role(user, agent)
+    return capped if roles.rank(capped) < roles.rank(_own_role(user, agent)) else ""
+
+
+def _own_role(user: dict, agent: str) -> str:
+    return roles.acting_role(user.get("role"), task_store.get_user_agent_roles(user["sub"]), agent)
 
 
 def route_identity_mode(route: dict) -> str:
@@ -216,6 +232,7 @@ def resolve_route_identity(
             return RouteIdentity(
                 mode="user", role=EXTERNAL_ROUTE_ROLE, external=None, user=user,
                 user_role=effective_user_role(user, agent),
+                role_cap=line_role_cap(user, agent),
                 caller_claim=audit.claim,
             )
         logger.error(
@@ -278,3 +295,43 @@ def pop_call_identity(session_id: str) -> str:
     """The stamped label for a session ("" when unknown); consumed once."""
     entry = _call_identity.pop(session_id, None)
     return entry[0] if entry else ""
+
+
+# A caller's number as a log line may name it: with a ``+``, its country and
+# its last two digits (``+30••••••••67``); with none, its last two digits
+# alone; the rest masked. The phone service masks its own lines by the same
+# rule (``phone/telephony/transfer.loggable_number``). The two share no code,
+# so one test feeds both the labels this platform makes and compares them.
+_ONE_DIGIT_CODES = {"1", "7"}
+_TWO_DIGIT_CODES = {
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46",
+    "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
+    "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+}
+_MASK = "\u2022"
+_NUMBER_ID = re.compile(r"\+?\d+")
+
+
+def _loggable_number(number: str) -> str:
+    digits = re.sub(r"\D", "", number)
+    if not digits:
+        return "a withheld number"
+    if len(digits) <= 2:
+        return _MASK * len(digits)
+    if not number.startswith("+"):
+        return _MASK * (len(digits) - 2) + digits[-2:]
+    code = (digits[:1] if digits[:1] in _ONE_DIGIT_CODES
+            else digits[:2] if digits[:2] in _TWO_DIGIT_CODES else digits[:3])
+    return "+" + code + _MASK * max(len(digits) - len(code) - 2, 0) + digits[-2:]
+
+
+def loggable_identity(label: str) -> str:
+    """A call's identity label as a log line may name it: the number inside an
+    outside caller's ``caller:<id>`` or ``caller-pin:<id>`` masked as the
+    phone service masks a number; every other label whole. The label itself
+    stays whole where it is stored (the call log, Forget, the people view
+    read it)."""
+    kind, sep, ident = (label or "").partition(":")
+    if not sep or kind not in ("caller", "caller-pin") or not _NUMBER_ID.fullmatch(ident):
+        return label
+    return f"{kind}:{_loggable_number(ident)}"

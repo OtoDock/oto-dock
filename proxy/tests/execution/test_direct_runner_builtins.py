@@ -103,7 +103,7 @@ class _FakeMCP:
     def __init__(self):
         self.calls: list = []
 
-    async def execute_tools(self, tool_calls):
+    async def execute_tools(self, tool_calls, call_cap=None, *, keep_on_stop=False):
         self.calls.extend(tool_calls)
         return [{"tool_use_id": tc["id"], "content": f"mcp:{tc['name']}"} for tc in tool_calls]
 
@@ -235,7 +235,7 @@ async def test_write_denied_by_the_user_becomes_result_text(direct_session):
 @pytest.mark.asyncio
 async def test_mcp_tools_go_through_the_one_permission_authority(direct_session):
     """The direct loop's MCP branch is ``session_events.pre_tool`` →
-    ``decide_tool_permission`` (HOOKS.md row 11): a dashboard chat in default
+    ``decide_tool_permission``: a dashboard chat in default
     mode prompts on the session's queue for a standard-tier tool, the
     session allow-memory covers the second call, and the record of the turn
     lists both calls."""
@@ -355,7 +355,7 @@ async def test_path_policy_denial_never_prompts(direct_session):
 class _PictureMCP(_FakeMCP):
     """An MCP whose result carries a picture beside its text."""
 
-    async def execute_tools(self, tool_calls):
+    async def execute_tools(self, tool_calls, call_cap=None, *, keep_on_stop=False):
         self.calls.extend(tool_calls)
         return [{"tool_use_id": tc["id"], "content": "[binary data: image/png]\nRoute: 12 km",
                  "file_blocks": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}]}

@@ -3,8 +3,20 @@
   "GIT_CONFIG_COUNT",
   "GIT_CONFIG_KEY_0",
   "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_KEY_2",
+  "GIT_CONFIG_KEY_3",
+  "GIT_CONFIG_KEY_4",
+  "GIT_CONFIG_KEY_5",
+  "GIT_CONFIG_KEY_6",
+  "GIT_CONFIG_KEY_7",
   "GIT_CONFIG_VALUE_0",
-  "GIT_CONFIG_VALUE_1"
+  "GIT_CONFIG_VALUE_1",
+  "GIT_CONFIG_VALUE_2",
+  "GIT_CONFIG_VALUE_3",
+  "GIT_CONFIG_VALUE_4",
+  "GIT_CONFIG_VALUE_5",
+  "GIT_CONFIG_VALUE_6",
+  "GIT_CONFIG_VALUE_7"
  ],
  "bundles": {
   "char-admin-only": {},
@@ -14,6 +26,7 @@
     "allowlist_key": "char-oauth",
     "manifest": "char-bearer",
     "path": "/mcp",
+    "refused": "Char Bearer refused the agent's account. The account's owner can connect it again in User Settings, Integrations. A manager can add another account in Agent Settings, MCPs.",
     "token_ref": {
      "account_label": "main",
      "token_dir": "<tmp>/sessions/char-oauth-tokens/ada"
@@ -111,6 +124,7 @@
     "manifest": "char-keyed",
     "path": "/mcp",
     "prefix": "",
+    "refused": "Char Keyed refused its key. An admin can enter a new one in Admin, MCP Servers.",
     "upstream": "https://api.example.test",
     "value": "char-keyed-secret",
     "value_from": "CHAR_KEY"
@@ -147,7 +161,7 @@
   "delegation-mcp": {}
  },
  "excluded": {
-  "char-bearer-sidecar": "No service account configured for Bearer Sidecar. This agent acts with its own service identity here (shared/agent scope) — a manager must bind one of their connected Bearer Sidecar accounts as this agent's service account in Agent Settings > MCPs.",
+  "char-bearer-sidecar": "No service account is set up for Bearer Sidecar. Here the agent acts as itself. A manager picks one of their connected Bearer Sidecar accounts for it in the agent's settings, MCPs.",
   "char-browser": "Requires a remote machine (satellite)",
   "char-cli-token": "its configuration names OTO_CLI_TOKEN, the session's command-line token, which no MCP server may hold",
   "char-infra-missing": "Infrastructure credentials not configured for Missing. Admin must set these in the Integrations page.",
@@ -155,7 +169,7 @@
   "char-no-shared-chat": "Excluded in shared_chat mode",
   "char-no-task": "Excluded in task mode",
   "char-satellite": "Requires a remote machine (satellite)",
-  "char-unapproved": "Char Unapproved: the host attacker.example.test is not approved for char-unapproved; an admin can approve it in Admin > Security"
+  "char-unapproved": "Char Unapproved: The host attacker.example.test is not approved for char-unapproved. An admin can add it in Setup, Security, OAuth Bearer Allowlist."
  },
  "file": {
   "mcpServers": {
@@ -233,7 +247,7 @@
     "command": "<tmp>/mcps/custom/char-env-inst/venv/bin/python",
     "env": {
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"\",\"fetch\":true,\"label\":\"Env Instance\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}"
     },
     "type": "stdio"
@@ -245,7 +259,7 @@
     "command": "<tmp>/mcps/custom/char-gitish/venv/bin/python",
     "env": {
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"b91b695cc597cbac\",\"fetch\":true,\"label\":\"Gitish\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}"
     },
     "type": "stdio"
@@ -258,7 +272,7 @@
     "env": {
      "CHAR_HL_URL": "http://192.168.77.10:9100/metrics",
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"\",\"fetch\":true,\"label\":\"Char Homelab\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}"
     },
     "type": "stdio"
@@ -371,7 +385,7 @@
     "command": "<tmp>/mcps/custom/char-peruser/venv/bin/python",
     "env": {
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"b91b695cc597cbac\",\"fetch\":true,\"label\":\"Per User\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}",
      "USER_SMTP": "smtp.example.test"
     },
@@ -457,11 +471,23 @@
   }
  },
  "flat_env": {
-  "GIT_CONFIG_COUNT": "2",
+  "GIT_CONFIG_COUNT": "8",
   "GIT_CONFIG_KEY_0": "credential.https://git.example.test.helper",
   "GIT_CONFIG_KEY_1": "credential.https://git.example.test.helper",
+  "GIT_CONFIG_KEY_2": "core.fsmonitor",
+  "GIT_CONFIG_KEY_3": "core.pager",
+  "GIT_CONFIG_KEY_4": "log.showSignature",
+  "GIT_CONFIG_KEY_5": "core.askPass",
+  "GIT_CONFIG_KEY_6": "format.pretty",
+  "GIT_CONFIG_KEY_7": "diff.submodule",
   "GIT_CONFIG_VALUE_0": "",
-  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git"
+  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git",
+  "GIT_CONFIG_VALUE_2": "false",
+  "GIT_CONFIG_VALUE_3": "cat",
+  "GIT_CONFIG_VALUE_4": "false",
+  "GIT_CONFIG_VALUE_5": "",
+  "GIT_CONFIG_VALUE_6": "medium",
+  "GIT_CONFIG_VALUE_7": "short"
  },
  "instance_files": {
   "char-cfg-inst": [

@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 
 import config
-from core.layers.cli.helpers import _build_client_context, _build_env
+from core.layers.cli import cli_start_settings
+from core.layers.cli.helpers import _build_client_context, _build_env, with_shell_note
+from core.layers.codex.codex_start_settings import root_bash
 from core.permission_modes import AUTO_REVIEW_MODE, PLAN_MODE, cli_mode, terminal_mode
 
 logger = logging.getLogger("otodock")
@@ -153,8 +155,8 @@ class ClaudeSpawn:
         effort: str = "",
         extra_env: dict[str, str] | None = None,
         credential_env: dict[str, str] | None = None,
-        sandbox_builder=None,      # SandboxBuilder | None
-        agent_name: str = "",      # needed for non-sandboxed per-agent CWD
+        sandbox_builder=None,      # SandboxBuilder: every start has one
+        agent_name: str = "",
         interactive: bool = False,  # run the native TUI (no -p)
         disallowed_tools: list[str] | None = None,  # --disallowedTools (external sessions)
     ):
@@ -191,12 +193,12 @@ class ClaudeSpawn:
         return urlunparse(parsed._replace(query=clean_query))
 
     def _swap_session_jwt(self, conf: dict) -> bool:
-        """Swap the session-JWT sentinel bearer (set at config-build time for
-        Docker MCPs declaring ``server.proxy_callbacks``, e.g. file-tools) for a
-        real, session-scoped JWT now that the session_id is known. The MCP
-        forwards this bearer on its proxy callbacks (resolve-path,
-        document-preview). Returns True if a swap happened. No-op for entries
-        with a real vendor bearer or no headers.
+        """Swap the session-JWT sentinel bearer (set at config-build time on
+        every gateway entry: a credentialed HTTP tool, a Docker tool the
+        platform runs) for the session's own token now that the session_id is
+        known: the gateway route takes it, and a Docker tool's door makes the
+        tool's callback token from it per request. Returns True if a swap
+        happened. No-op for entries with a real vendor bearer or no headers.
         """
         from auth.session_token import swap_session_jwt_bearer
         headers = conf.get("headers")
@@ -299,15 +301,15 @@ class ClaudeSpawn:
             # Interactive TUI — chat AND autonomous task — uses a real
             # --permission-mode, NEVER --dangerously-skip-permissions. Skip shows
             # the one-time "Bypass Permissions mode" ACCEPTANCE SCREEN at TUI
-            # launch (verified live: a no-viewer task can't accept it →
-            # the cold-prompt flush is misdirected → the CLI exits with the run
-            # stuck). The PreToolUse hook is the floor on every surface: a CHAT
-            # gets the hook's defer→native prompt (or its classifier, in auto)
-            # for the residual; a TASK runs the unattended mode → the gate
-            # returns allow/deny (never defer) so Claude never prompts, while
-            # the hard-deny floor still blocks. Auto and Plan start in the CLI's
-            # own mode; every other mode in `default`, the hook doing the real
-            # mode-based gating (terminal_mode).
+            # launch (a no-viewer task can't accept it → the cold-prompt flush is
+            # misdirected → the CLI exits with the run stuck). The PreToolUse
+            # hook is the floor on every surface: a CHAT gets the hook's
+            # defer→native prompt (or its classifier, in auto) for the residual;
+            # a TASK runs the unattended mode → the gate returns allow/deny
+            # (never defer) so Claude never prompts, while the hard-deny floor
+            # still blocks. Auto and Plan start in the CLI's own mode; every
+            # other mode in `default`, the hook doing the real mode-based gating
+            # (terminal_mode).
             cmd.extend(["--permission-mode", terminal_mode(self.permission_mode)])
         elif self.permission_mode == PLAN_MODE:
             # Claude Code 2.1.299+ no longer runs a call the PreToolUse hook
@@ -345,26 +347,21 @@ class ClaudeSpawn:
         if self.disallowed_tools:
             cmd.extend(["--disallowedTools", ",".join(self.disallowed_tools)])
 
-        # Claude Code ≥ 2.1.267 records the system prompt on a conversation's
-        # first request and re-sends the record on every later request AND on
-        # --resume; the platform re-sends the prompt file on every resume ON
-        # PURPOSE (fresh persona, memory topics, skills, the client context —
-        # see the --append-system-prompt-file note below), so the recording is
-        # off. Only the platform's settings.json is read: a plugin a person
-        # enables from a terminal at the local scope lands in settings.local.json,
-        # which the platform never rewrites. Both flags exist on 2.1.281.
-        cmd.extend(["--system-prompt-snapshot", "off", "--setting-sources", "user"])
+        # The prompt's recording off (the prompt file is re-sent on every
+        # resume on purpose, see the --append-system-prompt-file note below)
+        # and the platform's settings.json alone: every spawn's flags.
+        cmd.extend(cli_start_settings.START_FLAGS)
 
+        builder = self._builder()
         if self.mcp_config_path:
-            if self.sandbox_builder:
-                # Sandbox: mcp_config_path is the sandbox-internal path
-                # (e.g. /users/alice/.claude/personal-assistant-abc.json). The
-                # actual file is on the host in the .claude/ dir — inject
-                # session IDs there using the real filename (not hardcoded).
-                mcp_filename = Path(str(self.mcp_config_path)).name
-                host_mcp_config = self.sandbox_builder.cfg.host_claude_dir / mcp_filename
-                self._inject_session_id_into_sse_inplace(host_mcp_config)
-                cmd.extend(["--mcp-config", str(self.mcp_config_path)])
+            # mcp_config_path is the sandbox-internal path (e.g.
+            # /users/alice/.claude/personal-assistant-abc.json). The actual
+            # file is on the host in the .claude/ dir — inject session IDs
+            # there using the real filename (not hardcoded).
+            mcp_filename = Path(str(self.mcp_config_path)).name
+            host_mcp_config = builder.cfg.host_claude_dir / mcp_filename
+            self._inject_session_id_into_sse_inplace(host_mcp_config)
+            cmd.extend(["--mcp-config", str(self.mcp_config_path)])
 
         # System prompt: injected on fresh AND --resume starts. The CLI
         # rebuilds its system prompt from each invocation's flags — session
@@ -378,34 +375,30 @@ class ClaudeSpawn:
         if client_context:
             parts.append(client_context)
         if parts:
-            prompt_text = "\n\n".join(parts)
+            prompt_text = with_shell_note("\n\n".join(parts))
             # Write to a file to avoid Linux MAX_ARG_STRLEN limit
             # (128KB per argument). Large user-context docs + MCP skills
             # can exceed this when passed inline.
             #
             # Write into the .claude/ dir so it's accessible inside the
             # sandbox. The CLI arg must use the sandbox-internal path.
-            if self.sandbox_builder:
-                host_dir = self.sandbox_builder.cfg.host_claude_dir
-                sandbox_claude_dir = self.sandbox_builder.get_env_overrides().get(
-                    "CLAUDE_CONFIG_DIR", "/workspace/.claude"
-                )
-                self._prompt_file = _write_prompt_file(host_dir, prompt_text, self.session_id)
-                cmd.extend(["--append-system-prompt-file",
-                            f"{sandbox_claude_dir}/{self._prompt_file.name}"])
-            elif self.extra_env and "CLAUDE_CONFIG_DIR" in self.extra_env:
-                host_dir = Path(self.extra_env["CLAUDE_CONFIG_DIR"])
-                self._prompt_file = _write_prompt_file(host_dir, prompt_text, self.session_id)
-                cmd.extend(["--append-system-prompt-file", str(self._prompt_file)])
-            else:
-                # Fallback: write next to sessions dir
-                fallback_dir = config.SESSIONS_DIR / "prompt-files"
-                fallback_dir.mkdir(exist_ok=True)
-                self._prompt_file = _write_prompt_file(
-                    fallback_dir, prompt_text, self.session_id)
-                cmd.extend(["--append-system-prompt-file", str(self._prompt_file)])
+            sandbox_claude_dir = builder.get_env_overrides().get(
+                "CLAUDE_CONFIG_DIR", "/workspace/.claude"
+            )
+            self._prompt_file = _write_prompt_file(builder.cfg.host_claude_dir, prompt_text,
+                                                   self.session_id)
+            cmd.extend(["--append-system-prompt-file",
+                        f"{sandbox_claude_dir}/{self._prompt_file.name}"])
 
         return cmd
+
+    def _builder(self):
+        """The session's sandbox builder: every start is a compute machine's,
+        rendered from its description, so a spawn with none is a caller's
+        error."""
+        if self.sandbox_builder is None:
+            raise ValueError(f"spawn {self.session_id[:8]}: no sandbox builder")
+        return self.sandbox_builder
 
     @property
     def prompt_file(self) -> Path | None:
@@ -430,37 +423,20 @@ class ClaudeSpawn:
         # CWD/mounts use). Forwarded to env_builder so the OTO_* standard
         # env vars resolve correctly (per-MCP path_env values are pre-baked
         # in self.credential_env by config_builder; see path_roles.py).
-        _sb_username = (
-            self.sandbox_builder.cfg.username
-            if self.sandbox_builder else ""
-        )
-        _sb_role = (
-            self.sandbox_builder.cfg.role
-            if self.sandbox_builder else ""
-        )
+        builder = self._builder()
         proc_env = _build_env(self.session_id, credential_env=self.credential_env,
-                              agent_name=self.agent_name, username=_sb_username,
-                              user_role=_sb_role)
+                              agent_name=self.agent_name, username=builder.cfg.username,
+                              user_role=builder.cfg.role)
         if self.extra_env:
             proc_env.update(self.extra_env)
         if self.interactive:
             cmd += key_helper_args(proc_env)
 
-        # Sandbox: its env overrides, and no CWD (the sandbox sets its own).
-        if self.sandbox_builder:
-            proc_env.update(self.sandbox_builder.get_env_overrides())
-            cwd = None
-        elif self.extra_env and "CLAUDE_CONFIG_DIR" in self.extra_env:
-            # Non-sandboxed with per-user/scope .claude/ dir:
-            # CWD is the parent of .claude/ (users/{username}/ or workspace/)
-            cwd = str(Path(self.extra_env["CLAUDE_CONFIG_DIR"]).parent)
-        else:
-            # Legacy fallback: per-agent CWD
-            if self.agent_name:
-                agent_dir = config.get_agent_dir(self.agent_name)
-                cwd = str(agent_dir) if agent_dir.exists() else str(config.AGENTS_DIR)
-            else:
-                cwd = str(config.AGENTS_DIR)
+        # The sandbox's env overrides, and no CWD (the sandbox sets its own).
+        proc_env.update(builder.get_env_overrides())
+        # The variables every Claude Code spawn sets, over the extra env as
+        # the paired program lays them: a tool's env never names the shell.
+        proc_env.update(cli_start_settings.spawn_env(root_bash()))
 
         if self.interactive:
             # A TUI with no TERM renders garbage; the sandbox env doesn't set it.
@@ -482,4 +458,4 @@ class ClaudeSpawn:
         # Last, over the final session token: the shell's command-line token.
         from auth.session_token import attach_cli_token
         attach_cli_token(proc_env)
-        return cmd, proc_env, cwd
+        return cmd, proc_env, None

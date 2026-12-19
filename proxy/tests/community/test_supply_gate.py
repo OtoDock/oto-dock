@@ -19,7 +19,7 @@ from fastapi import HTTPException
 
 import config
 from core.config import deployment
-from services.community import community_installer as ci
+from services.community import community_installer as ci, mcp_install_rules
 from services.mcp import mcp_manifest_parse as mmp, mcp_manifest_store, mcp_registry
 from tests._compute import builds
 
@@ -115,7 +115,7 @@ async def test_a_docker_mcp_without_an_image_is_refused_before_any_file_moves(
     with pytest.raises(HTTPException) as ei:
         await ci.install_from_extracted_folder(_folder(tmp_path, manifest, "a", compose=CLEAN))
     assert ei.value.status_code == 400
-    assert "pre-built image" in ei.value.detail
+    assert "ready-made image" in ei.value.detail
     assert not (mcps_dir / "community" / "dock-mcp").exists()
 
 
@@ -140,7 +140,7 @@ async def test_the_incoming_tree_walk_runs_off_the_loop(mcps_dir, tmp_path, monk
         seen.append(threading.current_thread() is threading.main_thread())
         return real(root)
 
-    monkeypatch.setattr(ci, "_refuse_shipped_trees", _spy)
+    monkeypatch.setattr(mcp_install_rules, "_refuse_shipped_trees", _spy)
     manifest = {"name": "ctx-mcp", "label": "c", "description": "d", "version": "1",
                 "category": "community", "server": {"runtime": "none", "transport": "none"}}
     await ci.install_from_extracted_folder(_folder(tmp_path, manifest, "a"))

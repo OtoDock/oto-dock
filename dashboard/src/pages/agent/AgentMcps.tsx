@@ -20,7 +20,7 @@ import Button from '../../components/ui/Button'
 import { Input } from '../../components/ui/Field'
 import InfoTip from '../../components/ui/InfoTip'
 import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
-import { SaveState } from '../../components/ui/SettingsControls'
+import { SaveState, Badge } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
 
 export default function AgentMcps() {
@@ -205,12 +205,10 @@ export default function AgentMcps() {
                 </label>
                 {mcp.description && <InfoTip label={mcp.label}>{mcp.description}</InfoTip>}
                 {mcp.authorized_by === 'admin' && (
-                  <span
-                    className={`${BADGE_BASE} ${BADGE_TONE.info}`}
-                    title="Made available by admin via an instance assignment. You can still enable or disable it for this agent."
-                  >
+                  <Badge variant="info"
+                    info="Made available by admin via an instance assignment. You can still enable or disable it for this agent.">
                     Via admin
-                  </span>
+                  </Badge>
                 )}
                 {(skillCounts.get(mcp.name) ?? 0) > 0 && (
                   <Link
@@ -245,6 +243,7 @@ export default function AgentMcps() {
         open={showBrowse}
         onClose={() => setShowBrowse(false)}
         agentSlug={name}
+        agentName={info?.display_name}
       />
     </div>
   )

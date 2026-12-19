@@ -20,17 +20,44 @@ improvising.
 
 ## The community first
 
-Before writing anything, `search_community_agents` with a few words about
-the job. The catalog holds ready agent templates and **department sets**
-(several agents installed as one department, each at its level, the
-head's library shared, the schedules paused). When one fits, propose it:
-`propose_install` for a template (optionally into a department at a
-level, from `list_departments`), `propose_department_install` for a set
-(with the department's name: a boat's, a team's). Each draws a **card in
-the chat**; the person presses its button and the platform installs with
-their own role. Nothing is installed by the call: say so, and read
-`check_card` only when the person says they pressed it. A template's apps
-wait for approval on their cards and its checks are offered.
+Look for the parts of a new agent in this order, and take the first that
+fits. Before writing anything, call `search_community_agents` with a few
+words about the job: it answers in the same order.
+
+1. **A community template or set.** The catalog holds ready agent
+   templates and **department sets** (several agents installed as one
+   department, each at its level, the head's library shared, the
+   schedules paused). When one fits, propose it: `propose_install` for a
+   template (optionally into a department at a level, from
+   `list_departments`), `propose_department_install` for a set (with the
+   department's name: a boat's, a team's). Each draws a **card in the
+   chat**. The person presses its button and the platform installs with
+   their own role. Nothing is installed by the call: say so, and read
+   `check_card` only when the person says they pressed it. A template's
+   apps wait for approval on their cards and its checks are offered.
+2. **A community tool.** When no template fits, write a template folder
+   (the flow below). Name the catalog's tool the agent needs in
+   `mcps.json`. An admin's install adds it, and a creator's install asks
+   an admin for it.
+3. **A community app.** The search answers the catalog's apps last, each
+   with its version, sig and kind. A community agent usually comes with
+   its apps, so an app is optional: name one only when the agent needs
+   it. An app that comes with another agent may be named too. Name it in
+   the folder's `apps.json` with those four values, and the template
+   carries no copy of it. Kind `agent` is one copy for the team, `user`
+   one copy for each member. Add `slug` when the app needs another name
+   on this agent.
+
+   ```json
+   {"required": [{"name": "render-queue", "version": "1.2.0", "sig": "<the search's 64 hex>", "kind": "agent"}]}
+   ```
+
+   After the install the app waits for approval on its card. You never
+   install, preview or update a catalog app yourself. A manager adds one
+   to an agent that exists already, from Browse Community.
+4. **A tool of your own, for an admin.** When no tool in the catalog does
+   the job, write an MCP package with the `mcp-authoring` skill, check it
+   with `validate_mcp_package` and hand it to an admin, who installs it.
 
 Write a new agent from a folder only when nothing in the catalog fits or
 the person declines what fits. An existing agent moves into a department
@@ -66,7 +93,7 @@ entries. Siblings do not delegate to each other. The steps, in order:
 4. The `move_agent` card for the head to the Head level, then one for each
    project agent to the Team level.
 5. The head's method shared as a library. The head shares its own folder
-   with `share_knowledge_folder` (an admin or a creator in the chat), or
+   with `share_knowledge_folder` (a card an admin or a creator presses), or
    the person does it at Agent Settings → Configuration → Shared Knowledge.
    `attach_library` refuses a folder that is not shared yet.
 6. The `attach_library` card of that library to each project agent
@@ -99,7 +126,8 @@ skill's company page ("Setting a team up").
 1. **Interview the user** — what should this agent do, for whom, what does it
    need access to? Don't guess a persona from one line of brief.
 2. **`list_building_blocks`** — the canonical MCP names and skill packages
-   available on THIS platform, plus taken slugs. Never invent an MCP name.
+   available on THIS platform, the community catalog's apps with what
+   `apps.json` names them by, plus taken slugs. Never invent an MCP name.
 3. **Write the folder** somewhere you can write: `/workspace/<something>/` for
    a shared agent, or your own `/users/<you>/workspace/<something>/`. On a
    remote machine it must be inside the synced workspace, otherwise the
@@ -122,6 +150,7 @@ skill's company page ("Setting a team up").
 ├── mcps.json           # required — which MCPs the agent needs
 ├── README.md           # required — what this agent is for
 ├── skills.json         # optional — standalone skill packages
+├── apps.json           # optional: catalog apps it names (The community first)
 ├── tasks.json          # optional — scheduled tasks
 ├── triggers.json       # optional — webhook-fired tasks
 ├── notifications.json  # optional — scheduled notifications
@@ -163,7 +192,8 @@ apps/board/                # ONE shared app: every member opens the same copy
 ├── app.json               # required — the manifest deploy_app takes (title, actions, egress, files…); a folder without one is ignored
 ├── blueprint.json         # optional — {"format": 1, "tasks": [...], "triggers": [...], "auto_create_for_new_users": true, "roles": null}
 ├── client/index.html      # required — the page every viewer opens
-└── server/index.ts        # optional — a Bun server with its own SQLite
+├── server/index.ts        # optional — a Bun server with its own SQLite
+└── GUIDE.md               # optional: the guide for the agent, at most 4 KB (app-authoring skill)
 user-apps/home/            # ONE app PER MEMBER: each gets their own copy and data
 └── …same layout…
 ```
@@ -188,9 +218,9 @@ on a webhook of its member's own; an app with handlers is each member's
 to approve, and its trigger waits with the copy until they do. The
 visibility must be one the template's mode offers: a Personal-only
 template ships `user-apps/` only, a Shared-only one `apps/` only. Rules
-the platform enforces: at most 4 apps per template across both folders,
-one slug namespace (1–40 chars of `[a-z0-9-]`, starting alphanumeric);
-dotfiles, `.env`, `data/` and `node_modules` inside an app folder never
+the platform enforces: at most 4 apps per template across both folders
+and `apps.json`, one slug namespace (1–40 chars of `[a-z0-9-]`, starting
+alphanumeric); dotfiles, `.env`, `data/` and `node_modules` inside an app folder never
 ship; a per-user app never takes an inbound hook and never declares `files` under `knowledge/` (it may wake on a trigger — the blueprint's `triggers` above, one seeded per copy). Leave
 `deploy_requires_approval` unset: `true` parks every seeded copy on its
 card even when a person consented. Validation runs the deploy's own
@@ -198,6 +228,14 @@ checks over each app before the agent exists (the manifest validator and
 the static checks — a failure is reported with its file and line,
 warnings are not); an `mcp_tool` action may name an MCP that `mcps.json`
 or the app's own `requires.mcps` lists.
+
+**A catalog app the template names.** `apps.json` names an app of the
+community catalog in place of a folder. Each pin in its `required` list
+holds the `name`, `version`, `sig` and `kind` that `search_community_agents`
+gives. Add `slug` for another name on this agent ("The community first" has
+an example). The app then comes from its catalog entry, and a pin that does
+not match that entry refuses the folder. Shipped and named apps count
+together: at most four.
 
 An app may also declare `files.create`: a folder the platform makes once
 the app's release is approved. The app-authoring skill's "A folder the app
@@ -226,13 +264,14 @@ platform method `setup.status` and calls `setup.complete` shows each new
 member a welcome (what the agent does, a Setup button) and then its normal
 dashboard, in place of walking them through `user-setup.md` in chat; the
 answer names the agent and grades every MCP the app's manifest names — its
-`requires.mcps` and the `mcp` of any tool button — (enabled for the agent, connected for the member, what
+`requires.mcps`, the `mcp` of any tool button and the `mcps` of the
+`setup.status` action, which grades a tool without needing it — (enabled for the agent, connected for the member, what
 would fix it), so a card greys out where a tool is missing. The
 app-authoring skill's "setup page" bullet has the contract. Keep
 `user-setup.md` beside it: it is the chat path, and a platform before 1.7
 installs the template without the app. Keep that app's manifest free of
 anything that acts as the member (`mcp_tool` or `fire_task` buttons,
-`files.write`, handlers, steps, inbound hooks, secrets), so a person's
+`files.write`, handlers, steps, inbound hooks, secrets, `bindings`), so a person's
 consent on a catalog install can approve every member's copy and the
 welcome opens without a card first. Tell the new agent in `context/` how
 the app keeps its data and how to change it from a chat: `list_apps` →
@@ -302,6 +341,13 @@ authored templates; if you set it as a creator it is ignored and reported.
 
 This is the agent's identity, and the single highest-leverage file. Write it
 as instructions to the agent itself, in second person.
+
+A community agent's persona has two parts. A template's `agent.md` becomes
+the community's text, which the agent reads first and only an update changes.
+The agent's own `agent.md` then holds its managers' own instructions, read
+after it, and they win. So a template's `agent.md` holds role and standards
+only: procedures and sector knowledge are skills the template names in
+`skills.json`.
 
 **Include**: its role and purpose, who it works for, how it should think and
 decide, its standards and tone, the boundaries of what it should and should
@@ -375,12 +421,14 @@ notes — read it and distill a persona from it rather than pasting it in.
 ## `skills.json` (optional)
 
 ```json
-{"required": [{"name": "theme-factory"}]}
+{"required": [{"name": "theme-factory", "version": "1.2.0"}]}
 ```
 
-Standalone skill packages — knowledge without tools. A package that isn't
-installed on the platform yet can only be added by an admin; validation tells
-you when that blocks you.
+Standalone skill packages from the skills catalog: knowledge without tools.
+`version` is the lowest version of the package the agent needs. A package the
+platform does not have yet is installed when an admin installs the agent; for
+anyone else a request waits for an admin, and the agent works without it until
+then.
 
 ## `tasks.json` / `triggers.json` / `notifications.json` (optional)
 
@@ -433,8 +481,8 @@ an older platform installs the task without these):
 - `permission_mode` (`dontAsk`, the default, or `autoReview`: the engine's
   own reviewer checks a tool that needs approval, the choice for a task that
   reads untrusted input such as mail or a CV) and `timeout_seconds` (how long
-  a run waits for work it left running in the background, 600 by default and
-  at most 7200; less than 600 changes nothing). An engine with no reviewer
+  a run waits for work it left running in the background, 600 by default,
+  from 30 to 86400, a day; less than 600 changes nothing). An engine with no reviewer
   runs the task on Don't Ask and the install reports it. A blueprint task
   (`blueprint.json`) takes the same two fields.
   `list_building_blocks` lists this install's engines, which one an install
@@ -464,7 +512,12 @@ context on every turn until completed.
 
 Markdown or text that should be in the agent's head on every single turn —
 stable operational rules, vocabulary, business context. It auto-loads
-forever, so anything volatile belongs in memory instead.
+forever, so anything volatile belongs in memory instead. A template that names
+its skills with a version carries no `context/` folder: such text is a skill.
+
+No route copies, exports or renames an agent. A zip of an agent's folder, or a
+local template built from its files, holds its own instructions alone, not the
+community's text.
 
 ## After creating
 

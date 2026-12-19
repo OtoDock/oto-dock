@@ -87,6 +87,23 @@ _IGNORED_DIRS = frozenset({"__pycache__"})
 # config can make git run a program or read a file elsewhere, off for every
 # call. The store's config is the server's own, so most lines guard a way no
 # writer reaches: they hold if that ever stops being true.
+#: The settings every session's git runs with, through its environment
+#: (``credential_resolver.settle_git_hosts``): of the proxy's own list, the
+#: ones that start a program on a status, a diff, a log or a commit and that
+#: a real git run proves harmless to set (the file watcher, the pager, the
+#: signature display, the password prompt, a log format the settings name and
+#: a submodule's own diff, the last two at git's own defaults). A diff
+#: program and a signing program have no value that means none, and a
+#: project's hooks stay on.
+SESSION_SETTINGS: tuple[str, ...] = (
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "log.showSignature=false",
+    "core.askPass=",
+    "format.pretty=medium",
+    "diff.submodule=short",
+)
+
 SETTINGS: tuple[str, ...] = (
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
@@ -98,6 +115,8 @@ SETTINGS: tuple[str, ...] = (
     "commit.gpgSign=false",
     "tag.gpgSign=false",
     "log.showSignature=false",
+    "format.pretty=medium",
+    "diff.submodule=short",
     # A bare repository reads HEAD:.mailmap, a file of the history itself.
     "log.mailmap=false",
     "mailmap.file=",
@@ -410,7 +429,8 @@ def _unsafe_part(path: str) -> bool:
             return True
     except PathOutsideRoot:
         return True
-    return any(part.lower() == ".git" for part in path.split("/"))
+    from services import path_roles
+    return path_roles.git_part(path)
 
 
 def _quoted(path: str) -> bytes:
@@ -649,6 +669,65 @@ def _blob_at(store: Path, commit: str, rel_path: str) -> tuple[bool, bytes] | No
     if content.returncode != 0:
         return None
     return fields[0] == b"100755", content.stdout
+
+
+def file_at(repo_dir: Path, commit: str, rel_path: str) -> bytes | None:
+    """The bytes of the plain file ``rel_path`` in ``commit`` of the history
+    of ``repo_dir``: what a write checks before it replaces a file whose
+    text it committed first. None when that commit holds no such file."""
+    store = _existing(repo_dir)
+    if store is None or not _COMMIT_SHA_RE.match(commit or "") or _unsafe_part(rel_path):
+        return None
+    try:
+        found = _blob_at(store, commit, rel_path)
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("history: %s of %s @ %s was not read", rel_path, repo_dir, commit)
+        return None
+    return found[1] if found else None
+
+
+def file_versions(repo_dir: Path, rel_path: str, limit: int, max_bytes: int = MAX_FILE_BYTES) -> list[bytes]:
+    """The bytes of the plain file ``rel_path`` as each of the newest
+    ``limit`` commits of the history that changed it left it, newest first,
+    each at most ``max_bytes``: one ``git log`` and one ``cat-file`` batch,
+    whatever ``limit``. A link, a removal and a larger file are left out."""
+    store = _existing(repo_dir)
+    if store is None or _unsafe_part(rel_path):
+        return []
+    try:
+        listing = _git(store, "log", "--no-mailmap", "--raw", "--no-abbrev", "--no-renames", "--format=",
+                       f"--max-count={int(limit)}", BRANCH, "--", rel_path)
+        if listing.returncode != 0:
+            return []
+        blobs: list[str] = []
+        for line in listing.stdout.decode(errors="replace").splitlines():
+            meta, _, name = line.partition("\t")
+            fields = meta.lstrip(":").split()
+            # The new side's mode and blob; a plain file's modes alone.
+            if len(fields) == 5 and name == rel_path and fields[1] in ("100644", "100755") \
+                    and _FULL_SHA_RE.match(fields[3]):
+                blobs.append(fields[3])
+        if not blobs:
+            return []
+        batch = _git(store, "cat-file", "--batch", data="".join(f"{b}\n" for b in blobs).encode())
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("history: the versions of %s in %s were not read", rel_path, repo_dir)
+        return []
+    if batch.returncode != 0:
+        return []
+    out: list[bytes] = []
+    data, at = batch.stdout, 0
+    for _blob in blobs:
+        end = data.find(b"\n", at)
+        header = data[at:end].split() if end >= 0 else []
+        if len(header) != 3 or header[1] != b"blob":
+            return out
+        size = int(header[2])
+        content = data[end + 1:end + 1 + size]
+        at = end + 1 + size + 1
+        if size <= max_bytes:
+            out.append(content)
+    return out
 
 
 def revert_file_to(

@@ -1,0 +1,91 @@
+{
+ "append": {
+  "a capped note": true,
+  "a capped wake": true,
+  "a missing chat": false,
+  "a note": true,
+  "a wake as another": true,
+  "a wake as the owner": true,
+  "an empty prompt": false
+ },
+ "claims": [
+  {
+   "answer": [
+    {
+     "by": "",
+     "person": "user-viewer",
+     "prompt": "w1",
+     "role": "editor",
+     "since": "2026-01-02T00:00:00+00:00"
+    }
+   ],
+   "step": "the owner's wakes",
+   "stored": "[{\"prompt\": \"n1\", \"person\": \"\", \"role\": \"viewer\", \"by\": \"user-viewer2\", \"kind\": \"note\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"w2\", \"person\": \"\", \"role\": \"manager\", \"by\": \"user-viewer2\", \"cap\": \"viewer\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"w3\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"n2\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"kind\": \"note\", \"cap\": \"editor\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+  },
+  {
+   "answer": [
+    "n1"
+   ],
+   "step": "the notes, those by another",
+   "stored": "[{\"prompt\": \"w2\", \"person\": \"\", \"role\": \"manager\", \"by\": \"user-viewer2\", \"cap\": \"viewer\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"w3\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"n2\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"kind\": \"note\", \"cap\": \"editor\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+  },
+  {
+   "answer": [
+    "w2",
+    "w3"
+   ],
+   "step": "the wakes as prompts",
+   "stored": "[{\"prompt\": \"n2\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"kind\": \"note\", \"cap\": \"editor\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+  },
+  {
+   "answer": [
+    "n2"
+   ],
+   "step": "the notes with the wakes",
+   "stored": ""
+  },
+  {
+   "answer": [],
+   "step": "nothing left",
+   "stored": ""
+  },
+  {
+   "answer": [],
+   "step": "a missing chat",
+   "stored": ""
+  }
+ ],
+ "stored": {
+  "c-wake": "[{\"prompt\": \"w1\", \"person\": \"user-viewer\", \"role\": \"editor\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"n1\", \"person\": \"\", \"role\": \"viewer\", \"by\": \"user-viewer2\", \"kind\": \"note\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"w2\", \"person\": \"\", \"role\": \"manager\", \"by\": \"user-viewer2\", \"cap\": \"viewer\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"w3\", \"person\": \"user-viewer2\", \"role\": \"\", \"by\": \"\", \"since\": \"2026-01-02T00:00:00+00:00\"}, {\"prompt\": \"n2\", \"person\": \"user-viewer\", \"role\": \"\", \"by\": \"\", \"kind\": \"note\", \"cap\": \"editor\", \"since\": \"2026-01-02T00:00:00+00:00\"}]"
+ },
+ "wake_records": {
+  "an object": [],
+  "empty": [],
+  "mixed": [
+   {
+    "by": "",
+    "person": "",
+    "prompt": "the 1.7.0 string",
+    "role": "",
+    "since": "2026-01-01T00:00:00+00:00"
+   },
+   {
+    "by": "",
+    "cap": "editor",
+    "kind": "note",
+    "person": "",
+    "prompt": "a note",
+    "role": "",
+    "since": "2026-01-01T00:00:00+00:00"
+   },
+   {
+    "by": "user-viewer",
+    "person": "",
+    "prompt": "another kind",
+    "role": "",
+    "since": "2026-01-01T00:00:00+00:00"
+   }
+  ],
+  "not json": []
+ }
+}

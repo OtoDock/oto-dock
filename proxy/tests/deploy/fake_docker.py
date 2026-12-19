@@ -7,8 +7,9 @@ The fake reads its world from the environment:
 * ``FAKE_CONTAINERS``: a JSON list of ``{id, name, labels, running, status,
   image, mounts}``; ``status`` is what ``inspect`` reports for
   ``.State.Status`` (default ``running`` or ``exited`` from ``running``);
-  ``mounts`` maps a destination inside the container to ``{name, source}``
-  (a named volume's name, the host path that stands in for it in the test).
+  ``mounts`` maps a destination inside the container to ``{name, source,
+  rw}`` (a named volume's name, the host path that stands in for it in the
+  test, read-write unless ``rw`` is false).
   ``ps`` applies the daemon's filter semantics (every label filter must
   match; any name filter, a regex searched in the name with and without its
   leading slash; ``-a`` includes a stopped one). ``inspect`` takes an id or
@@ -18,9 +19,23 @@ The fake reads its world from the environment:
   answers for the schema_meta row and the two fingerprint settings.
 * ``FAKE_PSQL_FAIL``: a ``psql`` call whose argv carries this text fails
   (exit 1, one line on stderr); ``FAKE_PG_DUMP_RC``: pg_dump's exit status.
+* ``FAKE_RUN_DRAINS_STDIN``: ``run -i`` reads the caller's standard input to
+  its end, as the docker CLI forwards it to the container whether the
+  program reads it or not.
+* ``FAKE_CONTAINER_PATHS``: what a command in a container writes on stderr
+  names its files by their paths in the container, as a real one does.
+* ``FAKE_SCHEMA_OWNER`` (``otodock``) and ``FAKE_APP_ROLE`` (none): the owner of
+  the public schema and whether the app role ``otodock`` exists, as ``psql``
+  answers them.
+* ``FAKE_ROWS_KEY``: the pass's mark ``psql`` answers;
+  ``FAKE_DUMP_SETS_ROWS_KEY``: pg_dump sets the mark to this value while it
+  runs (kept in ``rows_key`` beside ``FAKE_LOG``), as the server's pass can.
 * ``FAKE_IMAGE_VERSION``: the ``OTODOCK_VERSION`` the image's VERSIONS.md
   carries (the ``sed`` read inside the image).
 * ``FAKE_DU_K``: what ``du -sk`` inside the image answers, when set.
+* ``FAKE_IMAGE_PYTHON``: the interpreter that stands in for the image's
+  ``python3`` (the pinned 3.13 of ``PYTHON_IMAGE``, whose ``tarfile`` and
+  ``os.path`` differ from older ones); the host's ``python3`` when unset.
 * ``FAKE_VOLUMES``: a JSON map of volume name to the host directory that
   stands in for it in a one-off ``docker run -v name:path``.
 * ``FAKE_API_VERSION`` and ``FAKE_COMPOSE_VERSION``: what ``docker version``
@@ -38,7 +53,9 @@ programs the scripts stream in run for real against test directories;
 ``FAKE_ADMIN_<VERB>_SIGNAL`` (a signal name) first sends that signal to the
 script that called docker, as a Ctrl+C or a ``timeout`` in that verb would. ``stop`` and ``start`` exit ``FAKE_STOP_RC`` and
 ``FAKE_START_RC``. ``inspect -f`` answers a label with
-``index .Config.Labels "<key>"``.
+``index .Config.Labels "<key>"``; a format over ``.Mounts`` with ``.RW``
+answers one ``name|source|rw`` line per mount, and ``{{.Name}}`` the
+container's name with its leading slash.
 
 ``write_host_fakes`` writes a refusing fake of every host command
 (``HOST_COMMANDS``) and ``host_commands_named`` reads which of them a script
@@ -104,10 +121,17 @@ def mapped(path, mounts):
     return path
 
 
+def _rows_key_file():
+    from pathlib import Path
+    return Path(os.environ.get("FAKE_LOG", "docker.log")).parent / "rows_key"
+
+
 def run_cmd(cmd, mounts):
     if not cmd:
         return 0
     if cmd[0] == "pg_dump":
+        if os.environ.get("FAKE_DUMP_SETS_ROWS_KEY"):
+            _rows_key_file().write_text(os.environ["FAKE_DUMP_SETS_ROWS_KEY"])
         print("-- dump")
         return int(os.environ.get("FAKE_PG_DUMP_RC", "0"))
     if cmd[0] == "psql":
@@ -120,12 +144,15 @@ def run_cmd(cmd, mounts):
             print(os.environ.get("FAKE_DB_VERSION", ""))
         elif "credential_key_fingerprints" in sql:
             print(os.environ.get("FAKE_KEYS", ""))
+        elif "credential_rows_key" in sql:
+            f = _rows_key_file()
+            print(f.read_text() if f.exists() else os.environ.get("FAKE_ROWS_KEY", ""))
         elif "secret_floor" in sql:
             print(os.environ.get("FAKE_FLOOR", ""))
         elif "pg_get_userbyid" in sql:
-            print("otodock")
+            print(os.environ.get("FAKE_SCHEMA_OWNER", "otodock"))
         elif "rolname" in sql:
-            print("")
+            print(os.environ.get("FAKE_APP_ROLE", ""))
         elif sql:
             print("1")
         elif "-c" not in cmd:
@@ -150,8 +177,18 @@ def run_cmd(cmd, mounts):
         return int(os.environ.get(f"FAKE_ADMIN_{verb.upper()}_RC", "0"))
     real = [mapped(a, mounts) for a in cmd]
     if real[0] == "python3":
-        real[0] = shutil.which("python3") or sys.executable
-    return subprocess.call(real)
+        real[0] = os.environ.get("FAKE_IMAGE_PYTHON") or shutil.which("python3") or sys.executable
+    if real[0] == "/opt/otodock/proxy/venv/bin/python":   # the image's own Python, with the server's loader
+        real[0] = os.environ.get("FAKE_SERVER_PYTHON") or sys.executable
+    if not os.environ.get("FAKE_CONTAINER_PATHS"):
+        return subprocess.call(real)
+    child = subprocess.run(real, stderr=subprocess.PIPE, text=True)
+    err = child.stderr
+    for dest, m in sorted(mounts.items(), key=lambda kv: -len(kv[0])):
+        if m.get("source"):
+            err = err.replace(m["source"], dest)
+    sys.stderr.write(err)
+    return child.returncode
 
 
 if args[:1] == ["version"]:
@@ -188,7 +225,12 @@ if args[:1] == ["inspect"]:
     if c is None:
         sys.exit(1)
     status = c.get("status") or ("running" if c.get("running", True) else "exited")
-    if ".Id" in fmt and ".State.Status" in fmt:
+    if ".RW" in fmt:
+        for m in c.get("mounts", {}).values():
+            print(f"{m.get('name', '')}|{m.get('source', '')}|{'true' if m.get('rw', True) else 'false'}")
+    elif fmt == "{{.Name}}":
+        print("/" + c["name"])
+    elif ".Id" in fmt and ".State.Status" in fmt:
         print(f"{c['id']} {status}")
     elif "Health" in fmt:
         print(c.get("health", "healthy"))
@@ -224,7 +266,10 @@ if args[:1] == ["run"]:
         else:
             break
     cmd = ([entry] if entry else []) + rest[i + 1:]
-    sys.exit(run_cmd(cmd, mounts))
+    rc = run_cmd(cmd, mounts)
+    if "-i" in rest[:i] and os.environ.get("FAKE_RUN_DRAINS_STDIN"):
+        sys.stdin.read()
+    sys.exit(rc)
 sys.exit(0)
 '''
 

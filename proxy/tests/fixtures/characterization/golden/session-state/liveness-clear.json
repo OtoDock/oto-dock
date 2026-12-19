@@ -1,0 +1,53 @@
+{
+ "again": {
+  "viewer": []
+ },
+ "broadcast": [
+  {
+   "chat_id": "char-chat",
+   "frame": {
+    "task_id": "dt-1",
+    "type": "delegate_result"
+   },
+   "type": "chat_ui_frame"
+  }
+ ],
+ "first": {
+  "commands": false,
+  "live_chats": [
+   "char-chat-other"
+  ],
+  "registry": false,
+  "viewer": [
+   {
+    "chat_id": "char-chat",
+    "reason": "session_closed",
+    "session_id": "char-sess",
+    "type": "liveness_clear"
+   },
+   {
+    "chat_id": "char-chat-cmd",
+    "reason": "session_closed",
+    "session_id": "char-sess",
+    "type": "liveness_clear"
+   },
+   {
+    "chat_id": "char-chat-reg",
+    "reason": "session_closed",
+    "session_id": "char-sess",
+    "type": "liveness_clear"
+   }
+  ]
+ },
+ "other session": {
+  "live_chats": [],
+  "viewer": [
+   {
+    "chat_id": "char-chat-other",
+    "reason": "",
+    "session_id": "char-sess-2",
+    "type": "liveness_clear"
+   }
+  ]
+ }
+}

@@ -3,17 +3,17 @@
 import base64
 import hashlib
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
+from core import file_hash
 from core.remote.file_sync import (
     FileEntry,
-    _hash_file,
     apply_incoming_file,
     can_write_back,
     compute_manifest,
     diff_manifests,
-    prepare_outgoing_files,
     should_sync_to_target,
 )
 
@@ -334,26 +334,6 @@ class TestDiffManifests:
         a = _act(diff_manifests([], remote, target_role="manager"), "workspace/data.txt")
         assert a and a.op == "pull"
 
-    def test_an_older_satellites_engine_home_files_get_no_action(self):
-        """A satellite below 0.5.150 still lists the CLIs' own files under an
-        engine home; the platform walk lists none. Read as satellite-only
-        extras under a push-only segment they would be scrubbed at every
-        merge (the command wrappers of a live session among them): a path
-        the allowlist leaves to each host gets no action from either side,
-        whatever the base, a tombstone or a hold says about it."""
-        remote = [_r("workspace/.claude/history.jsonl", "sha256:1"),
-                  _r("workspace/.claude/bin/gh", "sha256:2"),
-                  _r("users/alice/.codex/installation_id", "sha256:3"),
-                  _r("users/alice/.claude/commands/deploy.md", "sha256:4")]
-        local = [FileEntry("users/alice/.claude/commands/deploy.md", "sha256:4", 10, 1.0)]
-        plan = diff_manifests(
-            local, remote, target_role="manager", target_username="alice",
-            base={"workspace/.claude/bin/gh": ("sha256:9", 1.0)},
-            tombstones={"users/alice/.codex/installation_id": 5.0},
-            holds={"workspace/.claude/history.jsonl": 5.0},
-        )
-        assert plan.actions == [] and plan.to_scrub == []
-
     def test_exclude_user_dirs_ignores_users_paths_both_sides(self):
         """Shared-only agents: users/ paths are invisible to the merge — a
         stray satellite-side copy is neither pulled nor scrubbed, and a
@@ -393,24 +373,49 @@ class TestDiffManifests:
         plan = diff_manifests([], [_r("workspace/x.txt", "sha256:4")])
         assert _act(plan, "workspace/x.txt") is None and not plan.to_scrub
 
-    def test_push_only_subtrees_scrubbed_not_pulled(self):
+    @pytest.mark.parametrize("given", [False, True], ids=["made there", "given by OtoDock"])
+    @pytest.mark.parametrize("machine", ["a person's own", "an admin's", "a compute machine"])
+    def test_push_only_subtrees_scrubbed_not_pulled(self, machine, given):
         # A satellite-only skill under .claude/.codex, and config/ on the
         # satellite without a platform copy, are platform-authoritative
-        # extras → to_scrub (never pulled/captured). The CLIs' own files
-        # directly under an engine home are nobody's to sync (left alone).
-        remote = [
-            _r("users/alice/.claude/skills/evil/SKILL.md", "sha256:a"),
-            _r("users/alice/.codex/skills/evil/SKILL.md", "sha256:b"),
-            _r("users/alice/.claude/settings.json", "sha256:d"),
+        # extras → to_scrub (never pulled/captured). A person's own computer
+        # keeps the skill, command or prompt OtoDock never gave it.
+        made = ["users/alice/.claude/skills/x/SKILL.md", "users/alice/.codex/prompts/p.md",
+                "workspace/.claude/commands/go.md", "workspace/repo/.claude/agents/rev.md"]
+        remote = [_r(rel, "sha256:a") for rel in made] + [
             _r("config/prompt.md", "sha256:c"),
         ]
-        plan = diff_manifests([], remote, target_role="manager", target_username="alice")
+        base = {rel: ("sha256:old", 1.0) for rel in made} if given else {}
+        plan = diff_manifests([], remote, base=base, target_role="manager",
+                              target_username=None if machine == "an admin's" else "alice",
+                              shared_by_many=machine == "a compute machine")
         assert not plan.actions
-        assert set(plan.to_scrub) == {
-            "users/alice/.claude/skills/evil/SKILL.md",
-            "users/alice/.codex/skills/evil/SKILL.md",
-            "config/prompt.md",
-        }
+        kept = machine == "a person's own" and not given
+        assert set(plan.to_scrub) == (set() if kept else set(made)) | (
+            {"config/prompt.md"} if machine == "a person's own" else set())
+
+    def test_a_row_stored_for_a_file_no_walk_lists_is_read_as_no_row(self):
+        """An older release stored rows for the CLIs' own files under an engine
+        home. Neither walk lists such a file: its base, tombstone and hold are
+        read as no row, and the merge plans nothing for them."""
+        listed = [_r("users/alice/.claude/commands/deploy.md", "sha256:4")]
+        local = [FileEntry("users/alice/.claude/commands/deploy.md", "sha256:4", 10, 1.0)]
+        plan = diff_manifests(
+            local, listed, target_role="manager", target_username="alice",
+            base={"workspace/.claude/bin/gh": ("sha256:9", 1.0),
+                  "users/alice/.claude/commands/deploy.md": ("sha256:4", 1.0)},
+            tombstones={"users/alice/.codex/installation_id": 5.0},
+            holds={"workspace/.claude/history.jsonl": 5.0},
+        )
+        assert plan.actions == [] and plan.to_scrub == []
+
+    def test_a_command_deleted_here_goes_from_a_persons_computer_with_no_base_of_it(self):
+        """A computer paired again has no base rows: a delete recorded here says
+        the file was OtoDock's."""
+        path = "workspace/.claude/commands/deploy.md"
+        plan = diff_manifests([], [_r(path, "sha256:a")], tombstones={path: 1.0},
+                              target_role="member", target_username="bob")
+        assert plan.to_scrub == [path] and not plan.actions
 
     def test_satellite_owned_state_untouched(self):
         # Satellite-authoritative session state (.claude/projects, .claude/tasks,
@@ -482,7 +487,8 @@ class TestDiffManifests:
             [], remote, push_only_dirs=set(),
             target_role="manager", target_username="alice",
         )
-        assert "users/alice/.claude/skills/x/SKILL.md" in plan.to_scrub  # segment still push-only
+        assert "users/alice/.claude/skills/x/SKILL.md" not in plan.to_scrub  # alice's own, made there
+        assert not _act(plan, "users/alice/.claude/skills/x/SKILL.md")      # and it never travels
         assert "config/notes.md" not in plan.to_scrub                 # config/ now adoptable
         a = _act(plan, "config/notes.md")
         assert a and a.op == "pull"
@@ -499,7 +505,7 @@ class TestDiffManifests:
         plan = diff_manifests(
             [], remote, push_only_dirs=set(),
             target_role="admin", target_username=None,
-            session_username="dimitris",
+            session_username="theodora",
         )
         a = _act(plan, "config/context/dev-users.md")
         assert a and a.op == "pull"
@@ -527,7 +533,7 @@ class TestDiffManifests:
         plan = diff_manifests(
             [], remote, push_only_dirs=set(),
             target_role="admin", target_username="",
-            session_username="dimitris",
+            session_username="theodora",
         )
         assert _act(plan, "config/context/dev-users.md") is None
         assert not plan.to_scrub
@@ -599,18 +605,19 @@ class TestMergeDivergence:
         assert (a and a.op == "pull" and a.capture_side == "platform"
                 and a.notify_user == "other")
 
-    def test_personal_divergence_no_capture(self):
+    def test_a_personal_divergence_keeps_the_loser(self):
         a = _act(self._diverge("other", "me", 2000.0, 1000.0, path="users/me/a"),
                  "users/me/a")
-        assert a and a.op == "push" and a.capture_reason is None
+        assert a and a.op == "push" and a.capture_reason == "conflict" and a.notify_user == "me"
 
-    def test_unknown_author_silent_capture(self):
-        a = _act(self._diverge(None, "me", 2000.0, 1000.0), "workspace/a")
-        assert a and a.capture_reason == "conflict" and a.notify_user is None
+    def test_a_platform_copy_of_an_unknown_author_names_nobody(self):
+        a = _act(self._diverge(None, "me", 1000.0, 2000.0), "workspace/a")
+        assert a and a.op == "pull" and a.capture_reason == "conflict" and a.notify_user is None
+        assert a.capture_told
 
-    def test_same_user_divergence_no_capture(self):
+    def test_one_persons_divergence_keeps_the_loser_and_tells_her(self):
         a = _act(self._diverge("me", "me", 2000.0, 1000.0), "workspace/a")
-        assert a and a.capture_reason is None
+        assert a and a.capture_reason == "conflict" and a.notify_user == "me" and a.capture_told
 
     def test_unknown_clock_offset_platform_wins(self):
         a = _act(self._diverge("other", "me", 1000.0, 9999.0, offset=None), "workspace/a")
@@ -646,26 +653,6 @@ class TestTombstones:
         assert a and a.op == "noop" and a.clear_base
 
 
-class TestPrepareOutgoingFiles:
-    def test_encodes_file_as_base64(self, agent_dir):
-        messages = prepare_outgoing_files(agent_dir, ["config/prompt.md"])
-        assert len(messages) == 1
-        msg = messages[0]
-        assert msg["action"] == "write"
-        assert msg["path"] == "config/prompt.md"
-        content = base64.b64decode(msg["content_b64"])
-        assert content == b"# Test Agent"
-        assert msg["hash"].startswith("sha256:")
-
-    def test_skips_missing_files(self, agent_dir):
-        messages = prepare_outgoing_files(agent_dir, ["nonexistent.txt"])
-        assert len(messages) == 0
-
-    def test_path_traversal_blocked(self, agent_dir):
-        messages = prepare_outgoing_files(agent_dir, ["../../etc/passwd"])
-        assert len(messages) == 0
-
-
 class TestApplyIncomingFile:
     def test_write_file(self, agent_dir):
         content = base64.b64encode(b"new content").decode()
@@ -697,7 +684,7 @@ class TestHashFile:
     def test_correct_hash(self, tmp_path):
         f = tmp_path / "test.txt"
         f.write_text("hello world")
-        h = _hash_file(f)
+        h = file_hash.hash_path(f)
         expected = hashlib.sha256(b"hello world").hexdigest()
         assert h == f"sha256:{expected}"
 
@@ -726,6 +713,13 @@ class TestShouldSyncToTarget:
     def test_user_paired_sensitive_blocked(self):
         assert should_sync_to_target("service-accounts/k.json", "bob", "manager") is False
         assert should_sync_to_target("knowledge/.credentials/t.json", "bob", "manager") is False
+
+    @pytest.mark.parametrize("rel", ["users/bob/../alice/x.md", "workspace/./x.md", "workspace//x.md",
+                                     "/workspace/x.md", "workspace/x.md/", "workspace/x\x00.md", ".."])
+    def test_a_path_that_is_not_its_own_clean_form_is_never_pushed(self, rel):
+        for username in (None, "bob"):
+            assert should_sync_to_target(rel, username, "admin") is False
+        assert should_sync_to_target("users/bob/x.md", "bob", "admin") is True
 
     def test_config_owner_only(self):
         assert should_sync_to_target("config/p.md", "bob", "viewer") is False
@@ -841,67 +835,64 @@ class TestPruneEmptyParents:
         assert (tmp_path / "workspace").exists()
 
 
-class TestFileChangedInnerRouting:
-    """`_apply_file_changed_inner` routing: content key present (even "") =
-    inline write; absent + size>0 = chunked pull; absent + size 0 = drop."""
+# The platform copy a report was judged against, as the landing is handed it.
+_JUDGED = (12, 1_795_000_000_000_000_000, 4242, 1_795_000_000_000_000_001)
 
-    def _host(self, pulls, ok=True):
+
+class TestWriteRouting:
+    """`_land_write` routing: content key present (even "") = inline write;
+    absent + size>0 = chunked pull; absent + size 0 = drop."""
+
+    def _land(self, msg, ok=True):
+        import asyncio as _a
+
         from core.remote.satellite_file_transfer import SatelliteFileTransferMixin
+        road = AsyncMock()
+        road.agent_slug = "agent-x"
+        road.pull.return_value = ok
 
         class H(SatelliteFileTransferMixin):
             def __init__(self):
                 pass
 
-            async def pull_file_to_path(self, machine_id, ref, dest,
-                                        agent_slug="", timeout=0.0):
-                pulls.append(str(dest))
-                return ok
+            async def stat_file(self, machine_id, ref, *, agent_slug=""):
+                raise AssertionError("a reported write asks the machine nothing")
 
-        return H()
+        return _a.run(H()._land_write(road, Path("/agents/agent-x"), msg, "m1", "alice",
+                                      replaces=_JUDGED)), road
 
-    def test_empty_inline_write_lands(self, tmp_path):
-        import asyncio as _a
-        pulls: list = []
-        msg = {"path": "workspace/pkg/__init__.py", "content_b64": ""}
-        assert _a.run(self._host(pulls)._apply_file_changed_inner(
-            tmp_path, msg, "m1", "agent-x", "write")) is True
-        assert (tmp_path / "workspace/pkg/__init__.py").exists()
-        assert pulls == []
-
-    def test_a_delete_lands(self, tmp_path):
-        import asyncio as _a
-        (tmp_path / "workspace").mkdir()
-        (tmp_path / "workspace/gone.md").write_text("x")
-        assert _a.run(self._host([])._apply_file_changed_inner(
-            tmp_path, {"path": "workspace/gone.md"}, "m1", "agent-x", "delete")) is True
-        assert not (tmp_path / "workspace/gone.md").exists()
+    def test_empty_inline_write_lands(self):
+        landed, road = self._land({"path": "workspace/pkg/__init__.py", "content_b64": "", "hash": "sha256:e",
+                                   "size": 0, "mtime_ns": 7})
+        assert landed is True and road.pull.await_count == 0
+        road.write.assert_awaited_once_with("m1", Path("/agents/agent-x"), "", "sha256:e", writer="alice",
+                                            replaces=_JUDGED, stat={"exists": True, "size": 0, "mtime_ns": 7})
 
     @pytest.mark.parametrize("ok", [True, False])
-    def test_large_file_routes_to_pull_and_answers_whether_it_landed(self, tmp_path, ok):
-        import asyncio as _a
-        pulls: list = []
-        msg = {"path": "workspace/big.bin", "size": 999}
-        assert _a.run(self._host(pulls, ok)._apply_file_changed_inner(
-            tmp_path, msg, "m1", "agent-x", "write")) is ok
-        assert len(pulls) == 1
-        assert not (tmp_path / "workspace/big.bin").exists()
+    def test_large_file_routes_to_pull_and_answers_whether_it_landed(self, ok):
+        """The pull expects the copy the report names, and nothing is asked first."""
+        landed, road = self._land(
+            {"path": "workspace/big.bin", "size": 999, "mtime_ns": 5, "hash": "sha256:b"}, ok)
+        assert landed is ok and road.write.await_count == 0
+        assert road.pull.await_args.args[1:] == ("m1", Path("/agents/agent-x/workspace/big.bin"))
+        assert road.pull.await_args.kwargs == {
+            "writer": "alice", "listed_hash": "sha256:b",
+            "stat": {"exists": True, "size": 999, "mtime_ns": 5}, "replaces": _JUDGED,
+            "fans_out": False}
 
-    def test_a_large_file_on_a_refused_path_is_not_pulled(self, tmp_path):
-        import asyncio as _a
-        pulls: list = []
-        msg = {"path": "workspace/../big.bin", "size": 999}
-        assert _a.run(self._host(pulls)._apply_file_changed_inner(
-            tmp_path, msg, "m1", "agent-x", "write")) is False
-        assert pulls == []
-
-    def test_no_content_no_size_drops(self, tmp_path):
-        import asyncio as _a
-        pulls: list = []
-        msg = {"path": "workspace/mystery"}
-        assert _a.run(self._host(pulls)._apply_file_changed_inner(
-            tmp_path, msg, "m1", "agent-x", "write")) is False
-        assert pulls == []
-        assert not (tmp_path / "workspace/mystery").exists()
+    @pytest.mark.parametrize("msg", [
+        {"path": "workspace/../big.bin", "size": 999, "mtime_ns": 5},
+        {"path": "workspace/mystery", "size": 0, "mtime_ns": 5},
+        {"path": "workspace/a.md", "content_b64": "", "hash": "sha256:e"},
+        {"path": "workspace/a.md", "content_b64": "", "hash": "sha256:e", "size": 0, "mtime_ns": 5.0},
+        {"path": "workspace/big.bin", "size": 999, "hash": "sha256:b"}],
+        ids=["a refused path", "no content and no size", "an inline write that names no stat",
+             "a time that is not a whole number", "a large write that names no time"])
+    def test_what_lands_nothing(self, msg):
+        """Every write report names the stat of the copy it read: one that names
+        none, or not as whole numbers, lands nothing, as a frame with no body."""
+        landed, road = self._land(msg)
+        assert landed is False and road.pull.await_count == road.write.await_count == 0
 
 
 class TestWriteBackGuardLogLevel:
@@ -909,9 +900,9 @@ class TestWriteBackGuardLogLevel:
     for every role by design, so it is said quietly — at debug with a live
     context, at info when the session's context is already gone (the
     engine's last write landing after the close, e.g. Claude's
-    `.claude/.last-cleanup` a few ms after a mode-switch close; T1
-    2026-09-22). A NORMAL path with no context keeps the WARNING: that is the
-    anomaly the log exists to surface. Nothing is written in either case."""
+    `.claude/.last-cleanup` a few ms after a mode-switch close). A NORMAL
+    path with no context keeps the WARNING: that is the anomaly the log
+    exists to surface. Nothing is written in either case."""
 
     def _host(self):
         from core.remote.satellite_file_transfer import SatelliteFileTransferMixin
@@ -986,14 +977,14 @@ class TestManifestCapAndHashCache:
 
         d = self._tree(tmp_path)
         calls = {"n": 0}
-        real = fs._hash_fd
+        real = file_hash.hash_fd
 
         def _counting(fd):
             calls["n"] += 1
             return real(fd)
 
-        monkeypatch.setattr(fs, "_hash_fd", _counting)
-        fs._HASH_CACHE.clear()
+        monkeypatch.setattr(file_hash, "hash_fd", _counting)
+        fs.HASHES.entries.clear()
 
         first = compute_manifest(d)
         n_files = len(first)
@@ -1010,7 +1001,7 @@ class TestManifestCapAndHashCache:
         compute_manifest(d)
         assert calls["n"] == n_files + 1
 
-    def test_prime_hash_cache_prevents_first_hash(self, tmp_path, monkeypatch):
+    def test_a_primed_hash_prevents_the_first_read(self, tmp_path, monkeypatch):
         from core.remote import file_sync as fs
 
         d = tmp_path / "agent"
@@ -1021,27 +1012,27 @@ class TestManifestCapAndHashCache:
         import time as _time
         old = _time.time() - 60
         _os.utime(f, (old, old))  # settle past the racily-clean window
-        expected = fs._hash_file(f)
+        expected = file_hash.hash_path(f)
 
-        fs._HASH_CACHE.clear()
-        fs.prime_hash_cache(f, expected)
+        fs.HASHES.entries.clear()
+        fs.HASHES.prime(f, expected, f.lstat())
 
         calls = {"n": 0}
-        real = fs._hash_fd
+        real = file_hash.hash_fd
 
         def _counting(fd):
             calls["n"] += 1
             return real(fd)
 
-        monkeypatch.setattr(fs, "_hash_fd", _counting)
+        monkeypatch.setattr(file_hash, "hash_fd", _counting)
         entries = compute_manifest(d)
         assert [e.hash for e in entries] == [expected]
         assert calls["n"] == 0  # primed — never re-hashed
 
 
 def test_real_venv_and_dependency_dirs_never_enter_the_manifest(tmp_path):
-    """The in-workspace virtualenv is the sanctioned persistent package home
-    (SANDBOX.md "Persistent packages — the workspace venv"): a real venv
+    """The in-workspace virtualenv is the sanctioned persistent package home:
+    a real venv
     (pyvenv.cfg) under ANY name, plus ``.venv`` / ``node_modules`` by name,
     stay platform-local — the satellite skips the same set — while a dir
     merely NAMED ``venv`` still syncs."""
@@ -1063,26 +1054,32 @@ def test_real_venv_and_dependency_dirs_never_enter_the_manifest(tmp_path):
     assert paths == {"workspace/app/index.js", "workspace/venv/notes.md"}
 
 
-class TestReplacedNotice:
-    """The words a person reads when a conflict replaced their version."""
+class TestKeptNotice:
+    """The words a person reads of a copy a clash kept in the Recover bin."""
 
-    def test_one_file_names_it_and_the_recover_bin(self):
-        from core.remote.file_sync import replaced_notice
-        assert replaced_notice(["notes.md"]) == (
-            "Recover your file",
-            "Your version of “notes.md” was replaced by a newer version. It is in the Recover bin.",
+    def test_one_file_names_it_both_places_and_the_recover_bin(self):
+        from core.remote.sync.merge import kept_notice
+        assert kept_notice(["notes.md"], "ana-laptop", side="satellite") == (
+            "Recover a file",
+            "The version of “notes.md” on ana-laptop differed from the one in OtoDock, "
+            "so it is kept in the Recover bin.",
         )
+        assert kept_notice(["notes.md"], "ana-laptop", side="platform")[1] == (
+            "The version of “notes.md” in OtoDock differed from the one on ana-laptop, "
+            "so it is kept in the Recover bin.")
 
     def test_several_files_are_counted_and_three_are_named(self):
-        from core.remote.file_sync import replaced_notice
-        title, body = replaced_notice(["a.md", "b.md", "c.md", "d.md", "e.md"])
-        assert title == "Recover your files"
-        assert body == ("5 of your files were replaced by newer versions. "
-                        "They are in the Recover bin: a.md, b.md, c.md +2 more.")
-        assert replaced_notice(["a.md", "b.md"])[1].endswith("They are in the Recover bin: a.md, b.md.")
+        from core.remote.sync.merge import kept_notice
+        title, body = kept_notice(["a.md", "b.md", "c.md", "d.md", "e.md"], "ana-laptop", side="satellite")
+        assert title == "Recover files"
+        assert body == ("The versions of 5 files on ana-laptop differed from the ones in OtoDock, "
+                        "so they are kept in the Recover bin: a.md, b.md, c.md and 2 more.")
+        assert kept_notice(["a.md", "b.md"], "pc", side="platform")[1].endswith(
+            "kept in the Recover bin: a.md and b.md.")
 
-    def test_no_notice_names_another_user(self):
-        from core.remote.file_sync import replaced_notice
+    def test_no_notice_says_whose_or_that_a_version_was_replaced(self):
+        from core.remote.sync.merge import kept_notice
         for names in (["a.md"], ["a.md", "b.md"]):
-            assert "another user" not in replaced_notice(names)[1]
-            assert "other users" not in replaced_notice(names)[1]
+            for side in ("platform", "satellite"):
+                body = kept_notice(names, "pc", side=side)[1]
+                assert "your" not in body.lower() and "replaced" not in body

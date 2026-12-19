@@ -1,0 +1,30 @@
+{
+ "bad_mode": [
+  400,
+  "The sign-in is either Hosted or Self-managed."
+ ],
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "hosted": {
+  "body": {
+   "mode": "hosted",
+   "name": "char-hosted",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "listed_mode": "hosted",
+ "no_hosted_block": [
+  400,
+  "MCP 'char-tools' does not support hosted OAuth"
+ ],
+ "stored": {
+  "_hosted_service_mode": "hosted"
+ },
+ "unknown": [
+  400,
+  "MCP 'char-nobody' does not support hosted OAuth"
+ ]
+}

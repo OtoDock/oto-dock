@@ -1,12 +1,13 @@
 """Notebook routes (the rules live in ``services/notebook/``).
 
-The tools' two routes sit under ``/v1/delegation/`` because the delegation
+The tools' three routes sit under ``/v1/delegation/`` because the delegation
 MCP calls them, and that prefix is already on both loopback-tunnel
 allowlists (a paired machine's MCP reaches them with no satellite change).
 They take a session token only: the token's ``agent`` claim is the entry's
 agent, never a header or the body. The posting floor reads the session's
 registered security context, so the role that decided the prompt's posting
-paragraph is the role that decides the post.
+paragraph is the role that decides the post. A session removes an entry of
+its own agent by the same floor and the author rule (``posting``).
 
 The dashboard's routes read an agent's read set (anyone who can open the
 agent) and a department's members (the members the person can open), and a
@@ -59,6 +60,16 @@ def _surface(session_id: str) -> str:
     return session_kind.of_chat(chat).source_type if chat else ""
 
 
+def _record(u: UserContext, agent: str):
+    """The session's registered record, read once, when it is this agent's;
+    else None."""
+    sid = u.session_id or ""
+    ctx = session_state.get_session_security(sid) if sid else None
+    if ctx is None or getattr(ctx, "agent", "") != agent:
+        return None
+    return ctx
+
+
 def _poster(u: UserContext, agent: str) -> tuple[str | None, str]:
     """(author_sub, surface) for a session allowed to post, else a 403.
 
@@ -69,8 +80,8 @@ def _poster(u: UserContext, agent: str) -> tuple[str | None, str]:
     and belongs to the agent, and a person driving it holds the role now (a
     demotion since the session started is refused at once)."""
     sid = u.session_id or ""
-    ctx = session_state.get_session_security(sid) if sid else None
-    if ctx is None or getattr(ctx, "agent", "") != agent:
+    ctx = _record(u, agent)
+    if ctx is None:
         raise HTTPException(
             403, "This session cannot post to the Notebook. Start a new session and try again.",
         )
@@ -85,6 +96,34 @@ def _poster(u: UserContext, agent: str) -> tuple[str | None, str]:
     if refusal is not None:
         raise HTTPException(403, refusal)
     return u.acting_sub, _surface(sid)
+
+
+def _removal_floor(u: UserContext, agent: str, ctx) -> str | None:
+    """``posting.removal_refusal`` fed from the one read of the record."""
+    return posting.removal_refusal(
+        u, agent, role=getattr(ctx, "role", ""),
+        read_only=bool(getattr(ctx, "read_only", False)),
+        app=bool(getattr(ctx, "app_press", False)),
+        external=bool(getattr(ctx, "is_external", False)),
+    )
+
+
+def _remover(u: UserContext, agent: str) -> None:
+    """A 403 unless the session may remove entries of its agent: its
+    record is read once, and every fact of the floor is that record's."""
+    ctx = _record(u, agent)
+    if ctx is None:
+        raise HTTPException(403, posting.NO_RECORD)
+    refusal = _removal_floor(u, agent, ctx)
+    if refusal is not None:
+        raise HTTPException(403, refusal)
+
+
+def _may_remove_any(u: UserContext, agent: str) -> bool:
+    """Whether the read marks entries at all: the session's record is
+    readable and passes the removal's floor."""
+    ctx = _record(u, agent)
+    return ctx is not None and _removal_floor(u, agent, ctx) is None
 
 
 def _parse_when(value: str | None, *, field: str) -> datetime | None:
@@ -160,9 +199,49 @@ async def read_entries(
     except entries.EntryRefused as e:
         raise HTTPException(403, str(e)) from None
     agents = await asyncio.to_thread(read_set.read_set, own)
+    removes = await asyncio.to_thread(_may_remove_any, u, own)
     tz = _platform_tz()
-    return {"entries": [_tool_entry(r, tz) for r in rows], "read_set": agents,
+    shown = []
+    for r in rows:
+        entry = _tool_entry(r, tz)
+        if removes and r["agent"] == own and posting.author_refusal(u, own, r) is None:
+            entry["removable"] = True
+        shown.append(entry)
+    return {"entries": shown, "read_set": agents,
             "timezone": getattr(tz, "key", "") or str(tz)}
+
+
+@router.delete("/v1/delegation/notebook/{entry_id}")
+async def remove_entry(entry_id: str, user: UserContext | None = Depends(get_current_user)):
+    """``notebook_remove``: the session takes back an entry of its own
+    agent. The floor answers before the lookup, so a refused session learns
+    nothing from an id; another agent's entry, an unknown id and a removed
+    one get one answer. The row stays, its text blanked, and says which
+    session removed it for which person."""
+    u = require_auth(user)
+    agent = _require_session(u)
+    await asyncio.to_thread(_remover, u, agent)
+    row = await asyncio.to_thread(db_notebook.get_entry, entry_id)
+    if row is None or row["deleted_at"] is not None or row["agent"] != agent:
+        raise HTTPException(404, posting.NO_SUCH_ENTRY)
+    refusal = posting.author_refusal(u, agent, row)
+    if refusal is not None:
+        raise HTTPException(403, refusal)
+    sid = u.session_id or ""
+    answer = await asyncio.to_thread(
+        db_notebook.soft_delete, entry_id, posting.removed_by(sid, u.acting_sub),
+        agent=agent, max_per_hour=entries.POSTS_PER_HOUR,
+    )
+    if answer == db_notebook.OVER:
+        raise HTTPException(400, posting.REMOVAL_LIMIT)
+    if answer != db_notebook.REMOVED:
+        raise HTTPException(404, posting.NO_SUCH_ENTRY)
+    logger.info(
+        "notebook entry %s of %s removed by session %s (%s) for %s", entry_id, agent, sid,
+        session_state.get_session_client_type(sid) or "unknown kind",
+        u.acting_sub or "no person",
+    )
+    return Response(status_code=204)
 
 
 def _author_names(subs: set[str]) -> dict[str, str]:
@@ -284,7 +363,8 @@ async def delete_entry(entry_id: str, user: UserContext | None = Depends(get_cur
         raise HTTPException(
             403, "Only a manager of the agent that posted an entry can delete it.",
         )
-    if not await asyncio.to_thread(db_notebook.soft_delete, entry_id, u.acting_sub):
+    answer = await asyncio.to_thread(db_notebook.soft_delete, entry_id, u.acting_sub)
+    if answer != db_notebook.REMOVED:
         raise HTTPException(404, "This entry is already gone.")
     logger.info(
         "notebook entry %s of %s deleted by %s", entry_id, row["agent"], u.acting_sub,

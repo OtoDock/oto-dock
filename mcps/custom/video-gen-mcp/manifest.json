@@ -1,8 +1,8 @@
 {
   "name": "video-gen-mcp",
   "label": "Video Generation",
-  "description": "AI video generation, transitions, and editing (Gemini Omni Flash, Veo 3.1 through fal.ai, Seedance, Runway Aleph 2.0)",
-  "version": "1.2.1",
+  "description": "AI video generation, transitions, and editing (Gemini Omni Flash, Seedance 2.5 through fal.ai)",
+  "version": "2.0.1",
   "category": "custom",
   "server": {
     "runtime": "python",
@@ -16,9 +16,23 @@
   "credentials": {
     "type": "none",
     "exit": [
-      {"key": "GOOGLE_AI_API_KEY", "header": "x-goog-api-key", "hosts": ["generativelanguage.googleapis.com"], "streams": true},
-      {"key": "RUNWAY_API_KEY", "header": "Authorization", "prefix": "Bearer ", "hosts": ["api.dev.runwayml.com"]},
-      {"key": "FAL_API_KEY", "header": "Authorization", "prefix": "Key ", "hosts": ["rest.fal.ai", "queue.fal.run"]}
+      {
+        "key": "GOOGLE_AI_API_KEY",
+        "header": "x-goog-api-key",
+        "hosts": [
+          "generativelanguage.googleapis.com"
+        ],
+        "streams": true
+      },
+      {
+        "key": "FAL_API_KEY",
+        "header": "Authorization",
+        "prefix": "Key ",
+        "hosts": [
+          "rest.fal.ai",
+          "queue.fal.run"
+        ]
+      }
     ]
   },
   "instances": {
@@ -31,14 +45,8 @@
         "secret": true
       },
       {
-        "key": "RUNWAY_API_KEY",
-        "label": "Runway API Key",
-        "input_type": "password",
-        "secret": true
-      },
-      {
         "key": "FAL_API_KEY",
-        "label": "fal.ai API Key (for Veo and Seedance)",
+        "label": "fal.ai API Key (for Seedance 2.5)",
         "input_type": "password",
         "secret": true
       }
@@ -62,9 +70,17 @@
       "image_path": {
         "mode": "read"
       },
+      "reference_images[*]": {
+        "mode": "read"
+      },
+      "reference_videos[*]": {
+        "mode": "read"
+      },
+      "reference_audio[*]": {
+        "mode": "read"
+      },
       "save_path": {
-        "mode": "write"
-      }
+        "mode": "write", "relative_anchor": "workspace:generated-assets" }
     },
     "generate_transition": {
       "video_a_path": {
@@ -74,16 +90,28 @@
         "mode": "read"
       },
       "save_path": {
-        "mode": "write"
-      }
+        "mode": "write", "relative_anchor": "workspace:generated-assets" }
     },
     "edit_video": {
       "video_path": {
         "mode": "read"
       },
+      "reference_images[*]": {
+        "mode": "read"
+      },
       "save_path": {
-        "mode": "write"
-      }
+        "mode": "write", "relative_anchor": "workspace:generated-assets" }
+    },
+    "finish_video": {
+      "draft_path": {
+        "mode": "read"
+      },
+      "save_path": {
+        "mode": "write", "relative_anchor": "workspace:generated-assets" }
+    },
+    "fetch_video": {
+      "save_path": {
+        "mode": "write", "relative_anchor": "workspace:generated-assets" }
     }
   },
   "costs": {
@@ -97,7 +125,11 @@
           "resolution": "4k"
         },
         "amount": 0.209,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_video",
@@ -106,7 +138,11 @@
           "resolution": "1080p"
         },
         "amount": 0.104,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_video",
@@ -114,41 +150,139 @@
           "model": "omni-flash"
         },
         "amount": 0.07,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_video",
         "match": {
-          "model": "veo-3.1",
+          "model": "seedance-2.5",
+          "draft": true,
+          "reference_videos": {
+            "present": true
+          }
+        },
+        "amount": 0.1319,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 0.1319
+        }
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
+          "draft": true
+        },
+        "amount": 0.2205,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
+          "resolution": "4k",
+          "reference_videos": {
+            "present": true
+          }
+        },
+        "amount": 1.1353,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 1.1353
+        }
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
+          "resolution": "1080p",
+          "reference_videos": {
+            "present": true
+          }
+        },
+        "amount": 0.6964,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 0.6964
+        }
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
+          "resolution": "480p",
+          "reference_videos": {
+            "present": true
+          }
+        },
+        "amount": 0.1319,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 0.1319
+        }
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
+          "reference_videos": {
+            "present": true
+          }
+        },
+        "amount": 0.2829,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 0.2829
+        }
+      },
+      {
+        "tool": "generate_video",
+        "match": {
+          "model": "seedance-2.5",
           "resolution": "4k"
         },
-        "amount": 0.6,
-        "multiply_by": "duration_seconds"
+        "amount": 1.84,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_video",
         "match": {
-          "model": "veo-3.1"
+          "model": "seedance-2.5",
+          "resolution": "1080p"
         },
-        "amount": 0.4,
-        "multiply_by": "duration_seconds"
+        "amount": 1.164,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_video",
         "match": {
-          "model": "veo-3.1-fast",
-          "resolution": "4k"
+          "model": "seedance-2.5",
+          "resolution": "480p"
         },
-        "amount": 0.35,
-        "multiply_by": "duration_seconds"
+        "amount": 0.2205,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_video",
         "match": {
-          "model": "veo-3.1-fast"
+          "model": "seedance-2.5"
         },
-        "amount": 0.15,
-        "multiply_by": "duration_seconds"
+        "amount": 0.473,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_video",
@@ -156,7 +290,11 @@
           "resolution": "4k"
         },
         "amount": 0.209,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_video",
@@ -164,60 +302,103 @@
           "resolution": "1080p"
         },
         "amount": 0.104,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_video",
         "amount": 0.07,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 15,
+        "extra": {
+          "reference_images": 0.0017
+        }
       },
       {
         "tool": "generate_transition",
         "match": {
-          "model": "seedance"
+          "model": "seedance-2.5",
+          "resolution": "1080p"
         },
-        "amount": 0.1814,
-        "multiply_by": "duration_seconds"
+        "amount": 1.164,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_transition",
         "match": {
-          "model": "veo-3.1-fast"
+          "model": "seedance-2.5",
+          "resolution": "480p"
         },
-        "amount": 0.15,
-        "multiply_by": "duration_seconds"
+        "amount": 0.2205,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_transition",
         "match": {
-          "model": "veo-3.1"
+          "model": "seedance-2.5"
         },
-        "amount": 0.4,
-        "multiply_by": "duration_seconds"
+        "amount": 0.473,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
       },
       {
         "tool": "generate_transition",
-        "match": {
-          "model": "omni-flash"
-        },
         "amount": 0.07,
-        "multiply_by": "duration_seconds"
-      },
-      {
-        "tool": "generate_transition",
-        "result_has": "transition with Gemini Omni Flash.",
-        "amount": 0.07,
-        "multiply_by": "duration_seconds"
-      },
-      {
-        "tool": "generate_transition",
-        "amount": 0.1814,
-        "multiply_by": "duration_seconds"
+        "multiply_by": "duration_seconds",
+        "multiply_max": 10
       },
       {
         "tool": "edit_video",
-        "amount": 0.28,
-        "multiply_by": "duration_seconds"
+        "match": {
+          "resolution": "1080p"
+        },
+        "amount": 1.3928,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31
+      },
+      {
+        "tool": "edit_video",
+        "match": {
+          "resolution": "480p"
+        },
+        "amount": 0.2638,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31
+      },
+      {
+        "tool": "edit_video",
+        "amount": 0.5658,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31
+      },
+      {
+        "tool": "finish_video",
+        "match": {
+          "reference_seconds": {
+            "present": true
+          }
+        },
+        "amount": 0.6964,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 31,
+        "extra": {
+          "reference_seconds": 0.6964
+        }
+      },
+      {
+        "tool": "finish_video",
+        "amount": 1.164,
+        "multiply_by": "duration_seconds",
+        "multiply_max": 30
+      },
+      {
+        "tool": "fetch_video",
+        "amount": 0
       }
     ]
   },
@@ -226,7 +407,7 @@
       "id": "video-gen-usage",
       "loading": "on_demand",
       "file": "skills/video-gen-usage/SKILL.md",
-      "description": "Generate AI videos, transitions between clips, and AI video edits. Use when a task needs new video footage, an AI transition bridge between two clips, or an object-level edit of an existing video.",
+      "description": "Generate AI videos from words, pictures, reference clips and voices, transitions between clips, and AI edits of a clip. Use when a task needs new video footage, a film made from references (a Blender layout, character sheets, voices), a bridge between two clips, or an edit of an existing clip.",
       "default_exclude_from": [
         "meeting"
       ]

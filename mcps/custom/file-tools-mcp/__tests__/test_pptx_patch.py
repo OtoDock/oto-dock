@@ -143,7 +143,7 @@ _REFUSED = [
     ({"xpath": "//p:spTree", "action": "insert_child",
       "xml": '<p14:creationId xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" val="1"/>'},
      "<p:spTree> never holds a <p14:creationId>"),
-    # The walk's chart-axis patch on a slide: the axis is in the chart's own part.
+    # A chart-axis patch on a slide: the axis is in the chart's own part.
     ({"xpath": "//c:catAx/c:delete", "action": "remove"}, "sit in the chart's own part"),
 ]
 

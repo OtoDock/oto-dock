@@ -73,18 +73,19 @@ _ALLOWLIST_REGEXES = [
         r"start-context)$"
     ),
     # display-mcp pinned apps (pin/unpin/list) and the live-apps hooks
-    # (push/state/open, APPS.md "Live apps") — session-JWT gated
+    # (push/state/open) — session-JWT gated
     # proxy-side like every hook (verify_session_match_async + scope from
     # the session ctx); the artifact hook itself is the `ui` entry above.
     re.compile(r"^/v1/hooks/apps/(pin|unpin|list|push|state|open|rollback|"
-               r"deploy|check|status|preview|logs|restart|purge|describe|export|import|screenshot)$"),
-    # Agents calling apps (APPS.md "Agents call apps"): an app's own API,
+               r"deploy|check|status|preview|logs|restart|purge|describe|export|import|screenshot|"
+               r"item-chat)$"),
+    # Agents calling apps: an app's own API,
     # its platform methods and the push/state twins, with the session JWT
     # the routes judge as basis `agent`. Never the client files or the
     # socket bridge (browser surfaces).
     re.compile(r"^/v1/apps/[0-9a-f-]{36}/(api|platform|push|state)(/.*)?$"),
-    # An app step's script pressing one of its app's buttons (APPS.md
-    # "Steps"; satellite 0.5.122 admits the same): the route accepts only
+    # An app step's script pressing one of its app's buttons
+    # (satellite 0.5.122 admits the same): the route accepts only
     # the step's own in-flight claim as the bearer; never the batch route.
     re.compile(r"^/v1/apps/[0-9a-f-]{36}/actions/[A-Za-z0-9_-]{1,64}$"),
     # display-mcp Dock file pins — same session-JWT gating; content is read
@@ -122,7 +123,7 @@ _ALLOWLIST_REGEXES = [
     re.compile(r"^/v1/chats/agent-move$"),
     re.compile(r"^/v1/meetings(/.*)?$"),
     re.compile(r"^/v1/triggers(/.*)?$"),
-    # checks-mcp (CHECKS.md): what is attached to this session's chat, attach,
+    # checks-mcp: what is attached to this session's chat, attach,
     # detach, run by hand — all session-JWT gated proxy-side (0.5.123).
     re.compile(r"^/v1/checks/(attached|attach|detach|run)$"),
     re.compile(r"^/v1/subscriptions$"),
@@ -373,15 +374,25 @@ async def _gateway_forward(session_id: str, path: str, method: str, headers: dic
     reach narrows comes through here, judged), when the MCP takes a credential
     the session does not hold (a store miss: a session adopted with no
     gateway descriptor; the session token is never handed to the sidecar as
-    its token) or when the gateway refuses, else the prepared forward (the
-    sidecar's credential added, the session token kept here)."""
+    its token), when the tool was taken out of the session (its account left
+    the agent), when the request carries the body's mark for an entry the
+    session's config did not mark (a tool the platform runs judges sandbox
+    paths, which the machine rewrote for it) or when the gateway refuses,
+    else the prepared forward (the sidecar's credential added, the session
+    token kept here)."""
     base, _, query = path.partition("?")
     m = _MCP_PATH_RE.match(base)
     if not m:
         return None
-    from core.credentials import mcp_gateway
+    from core.credentials import mcp_broker, mcp_gateway
     name = m.group(1)
     cred = mcp_gateway.credential(session_id, name)
+    if cred is None and (left := mcp_broker.left_refusal(session_id, name)) is not None:
+        return left
+    if any(str(k).lower() == mcp_gateway.BODY_MARK.lower() for k in headers) and not (
+            cred is not None and cred.body_as_written):
+        return mcp_gateway.Refusal(
+            "body_mark", "Only a vendor's account the platform forwards may ask for its body as written.")
     if cred is None:
         if _takes_gateway_credential(name):
             return mcp_gateway.Refusal("no_credential", mcp_gateway._REFUSAL_NO_CREDENTIAL)
@@ -617,29 +628,22 @@ class SatelliteHttpTunnelDispatcher:
         self._lock = asyncio.Lock()
         self._mcp_client: httpx.AsyncClient | None = None
         self._hook_client: httpx.AsyncClient | None = None
-        self._sweep_task: asyncio.Task | None = None
         # Open streams per (machine, class) and across the fleet for the
         # MCP class; kept by ``handle_request_frame`` and ``_forget``.
         self._open: dict[tuple[str, str], int] = {}
         self._open_mcp_total = 0
 
     async def start(self) -> None:
-        """Start the background sweeper. Idempotent."""
-        if self._sweep_task is not None:
+        """Make the two httpx clients. Idempotent. Its sweep of leaked
+        streams is the boot's job ``tunnel-sweeper``
+        (``sweep_leaked_streams``), which touches no client."""
+        if self._mcp_client is not None and self._hook_client is not None:
             return
         self._mcp_client = _new_client(True)
         self._hook_client = _new_client(False)
-        self._sweep_task = asyncio.create_task(
-            self._sweep_leaked_streams(), name="http-tunnel-sweeper",
-        )
 
     async def shutdown(self) -> None:
-        """Cancel the sweeper and close both httpx clients."""
-        if self._sweep_task is not None:
-            self._sweep_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._sweep_task
-            self._sweep_task = None
+        """Close both httpx clients."""
         for attr in ("_mcp_client", "_hook_client"):
             client = getattr(self, attr)
             if client is not None:
@@ -744,9 +748,10 @@ class SatelliteHttpTunnelDispatcher:
                 self._open_mcp_total += 1
 
         # Run the dispatch in the background so the main message loop returns.
-        stream.task = asyncio.create_task(
+        from core import background
+        stream.task = background.spawn(
             self._dispatch(manager, machine_id, stream_id, stream, msg),
-            name=f"tunnel-dispatch-{stream_id[:8]}",
+            name=f"dispatch-{stream_id[:8]}", owner="http-tunnel", at_stop=background.FINISH,
         )
 
     def handle_request_chunk(self, machine_id: str, msg: dict) -> None:
@@ -1045,9 +1050,12 @@ class SatelliteHttpTunnelDispatcher:
             # (the original camoufox "Issue B" failure). Drop the read-timeout for
             # /mcp/* (the connect-timeout still guards a dead upstream); keep the
             # bounded read for fast hook callbacks.
+            # Every road asks for plain bytes when the client named no
+            # encoding: the answer is streamed back as it came.
+            from core.credentials import mcp_gateway
             req = client.build_request(
                 method, url,
-                headers=headers,
+                headers=mcp_gateway.ask_identity(dict(headers)),
                 content=body_bytes,
                 timeout=httpx.Timeout(
                     connect=10.0,
@@ -1272,7 +1280,7 @@ class SatelliteHttpTunnelDispatcher:
             )
         return expired
 
-    async def _sweep_leaked_streams(self) -> None:
+    async def sweep_leaked_streams(self) -> None:
         """Force-fail streams that go idle past their declared timeout.
 
         Defense against bad satellite implementations that send a request

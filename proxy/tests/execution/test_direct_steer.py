@@ -97,7 +97,7 @@ class _Tools:
     def tools_lost(self):
         return False
 
-    async def execute_tools(self, tool_calls):
+    async def execute_tools(self, tool_calls, call_cap=None, *, keep_on_stop=False):
         self.calls.extend(tool_calls)
         return [{"tool_use_id": tc["id"], "content": "pong"} for tc in tool_calls]
 
@@ -301,24 +301,24 @@ def test_a_direct_engine_declares_steering():
 
 
 def _dispatch(images: bool):
-    """What ``_steer_possible`` reads of a connection, a pump and a message."""
+    """What ``chat_steer.steerable`` reads of a hand, a pump and a message."""
     from core.session import session_kind
-    from ws import dashboard_dispatch as dd
     layer = SimpleNamespace(capabilities_for=lambda _sid: SimpleNamespace(behaviour=SimpleNamespace(
-        supports_steer=True, attach_images_inline=images)))
+        supports_steer=True, attach_images_inline=images)), owns_session=lambda _sid: True)
     conn = SimpleNamespace(session_id="s-1", layer=layer)
-    pump = SimpleNamespace(source_type=session_kind.DASHBOARD.source_type)
-    return dd, conn, pump
+    pump = SimpleNamespace(source_type=session_kind.DASHBOARD.source_type, session_id="s-1", chat_id="c-1")
+    return None, conn, pump
 
 
 def _steer_possible():
-    import inspect
+    """The one steer rule (``chat_steer.steerable``), read as the typed road
+    reads it: with the layer the connection holds."""
+    from core.events import chat_steer
 
-    from ws import dashboard_dispatch as dd
-    for _name, klass in inspect.getmembers(dd, inspect.isclass):
-        if "_steer_possible" in klass.__dict__:
-            return klass.__dict__["_steer_possible"]
-    raise AssertionError("the dashboard's steer rule is gone")
+    def rule(conn, pump, item=None):
+        return chat_steer.steerable(pump, item or SimpleNamespace(images=[]),
+                                    chat_steer.Hand(sub="u", layer=conn.layer), lane=False)
+    return rule
 
 
 def test_a_message_with_photos_waits_on_an_engine_that_takes_them_with_a_turn():

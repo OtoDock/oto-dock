@@ -8,16 +8,17 @@ import type {
   ImagesFrame, LimitReachedFrame, LimitWarningFrame, LivenessFrame, LiveStateFrame,
   LocationRequestFrame, McpCostFrame, MediaFailedFrame, MediaProcessingFrame, MetadataFrame,
   NotificationCountFrame, NotificationFrame, NotificationSilentFrame, PermissionPromptFrame,
-  PermissionResolvedFrame, PromptRetiredFrame,
+  CardRefusedFrame, PermissionResolvedFrame, PromptRetiredFrame,
   PlanModeFrame, PlanReviewFrame, PlanStatusFrame, PreWarmupReadyFrame, PreWarmupRefusedFrame, QuestionFrame,
   SettingsCardFrame, ActionCardFrame, ListCardFrame, ScheduleWakeFrame, ShareInboxFrame,
-  QueueRemovedFrame, QueueSentFrame, QueuedFrame, SatelliteUpdateFailedFrame,
-  SatelliteUpdatedFrame, SatelliteUpdatingFrame, ServerTurnStartFrame, SteeredFrame, SwitchEngineDeniedFrame,
+  SatelliteUpdateFailedFrame,
+  SatelliteUpdatedFrame, SatelliteUpdatingFrame, ServerTurnStartFrame, SwitchEngineDeniedFrame,
   SystemFrame, TaskSpawnFrame, ThinkingFrame, TitleUpdatedFrame, TodoUpdateFrame,
   ToolEndFrame, ToolInfoFrame, ToolResultFrame, ToolStartFrame, TurnCompleteFrame, UrlFrame,
   VideoFrame, WarmupFailedFrame, WarmupReadyFrame, WarmupStartedFrame, WorkflowEndFrame,
   WorkflowProgressFrame, WorkflowStartFrame,
 } from '../api/wireEvents'
+import type { QueueRemovedFrame, QueueSentFrame, QueuedFrame, SteeredFrame } from '../api/wire/queueFrames'
 
 // The payload shapes live in the wire catalogue (api/wireEvents.ts); this
 // file is the callback object the socket hook dispatches into. A callback
@@ -82,6 +83,9 @@ export interface WsCallbacks {
   onPromptRetired?: (data: PromptRetiredFrame) => void
   // A card answered on another socket of the chat: close it by request_id.
   onPermissionResolved?: (data: PermissionResolvedFrame) => void
+  /** A card's answer the server refused (another person's turn runs on the
+   *  shared chat): the card opens again with the sentence. */
+  onCardRefused?: (data: CardRefusedFrame) => void
   onLocationRequest?: (data: LocationRequestFrame) => void
   onPlanMode?: (data: PlanModeFrame) => void
   onPlanReview?: (data: PlanReviewFrame) => void
@@ -94,6 +98,8 @@ export interface WsCallbacks {
    *  turn ends: the page keeps its warmup and hands the text back). */
   onError?: (message: string, ending?: { reason: string; resets_at?: string },
              refused?: RefusedSend) => void
+  /** A plan's Implement refused before it started: the plan and the reason. */
+  onPlanRefused?: (planPath: string, message: string) => void
   onImages?: (data: ImagesFrame) => void
   onImageGenerating?: (data: ImageGeneratingFrame) => void
   onMcpCost?: (data: McpCostFrame) => void
@@ -150,6 +156,9 @@ export interface WsCallbacks {
   onSatelliteUpdateFailed?: (data: SatelliteUpdateFailedFrame) => void
   onPreWarmupReady?: (data: PreWarmupReadyFrame) => void
   onPreWarmupRefused?: (data: PreWarmupRefusedFrame) => void
+  /** After a reconnect: the cold send's warmup began on an earlier socket and
+   *  the server lists no warmup for the viewed chat (a restart lost it). */
+  onWarmupLost?: () => void
   /** `refusal`: why a live terminal took no pick (the mode is the chat's own). */
   onModeChanged?: (mode: string, refusal?: string) => void
   onExecutionModeChanged?: (data: ExecutionModeChangedFrame) => void
@@ -183,7 +192,7 @@ export interface WsCallbacks {
   // sync while the user is on another tab or in the background. No toast, no sound.
   onNotificationSilent?: (data: NotificationSilentFrame) => void
   onNotificationCount?: (data: NotificationCountFrame) => void
-  // "Shared with you" changed for this person (SHARING.md): the pending
+  // "Shared with you" changed for this person: the pending
   // count and the agents whose Apps panel gained or lost a placed app.
   onShareInbox?: (data: ShareInboxFrame) => void
   onTurnComplete?: (data: TurnCompleteFrame) => void

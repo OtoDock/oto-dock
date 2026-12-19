@@ -8,6 +8,7 @@ import fnmatch
 import ipaddress
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from services.mcp.mcp_manifest_types import (
     ToolArgPathDeclaration,
     ToolFilterConfig,
 )
+from services.path_policy_v2 import anchor_folder
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,26 @@ def _busy_endpoint(srv_data: dict, name: str) -> str:
         return raw
     logger.warning("%s: server.busy_endpoint %r is not a path such as /busy; it is not asked", name, raw)
     return ""
+
+
+_JOB_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+#: The most tool names ``server.jobs`` keeps.
+JOBS_MAX = 64
+
+
+def _jobs(srv_data: dict, name: str) -> tuple[str, ...]:
+    """The ``server.jobs`` a manifest declares: the tools whose calls may go
+    on as a job of the door, ``("*",)`` for every tool, or () for an absent
+    or malformed value, which is logged and dropped: every call then ends
+    inside its call."""
+    raw = srv_data.get("jobs")
+    if raw is None or raw == []:
+        return ()
+    if (isinstance(raw, list) and 0 < len(raw) <= JOBS_MAX
+            and all(isinstance(t, str) and (t == "*" or _JOB_TOOL_RE.match(t)) for t in raw)):
+        return ("*",) if "*" in raw else tuple(dict.fromkeys(raw))
+    logger.warning("%s: server.jobs %r is not a list of tool names; no call goes on as a job", name, raw)
+    return ()
 
 
 #: ``server.starts``: when a session starts the server's program.
@@ -206,6 +228,14 @@ def _is_permission_glob(tool: str) -> bool:
     return any(ch in tool for ch in "*?[")
 
 
+def _price(number: int | float) -> float:
+    """A manifest's number as a float, endless when no float holds it."""
+    try:
+        return float(number)
+    except OverflowError:
+        return math.inf
+
+
 def _parse_costs_block(raw: Any, mcp_name: str) -> CostsBlock | None:
     """Parse + validate a manifest's ``costs`` block.
 
@@ -247,7 +277,9 @@ def _parse_costs_block(raw: Any, mcp_name: str) -> CostsBlock | None:
             raise ValueError(
                 f"costs.rules[{idx}].amount must be a number, got {type(amount_raw).__name__}"
             )
-        amount = float(amount_raw)
+        amount = _price(amount_raw)
+        if not math.isfinite(amount):
+            raise ValueError(f"costs.rules[{idx}].amount must be a finite number, got {amount}")
         if amount < 0:
             raise ValueError(f"costs.rules[{idx}].amount must be >= 0, got {amount}")
         match_raw = rraw.get("match", {})
@@ -255,18 +287,20 @@ def _parse_costs_block(raw: Any, mcp_name: str) -> CostsBlock | None:
             raise ValueError(
                 f"costs.rules[{idx}].match must be an object, got {type(match_raw).__name__}"
             )
-        # Each match value is a SCALAR (exact equality) or a non-empty LIST of
-        # scalars (membership; see mcp_cost_engine._matches). Reject anything else
-        # so a malformed manifest fails loudly at load.
+        # Each match value is a SCALAR (exact equality), a non-empty LIST of
+        # scalars (membership) or {"present": true} (given and not empty; see
+        # mcp_cost_engine._matches). Reject anything else so a malformed manifest
+        # fails loudly at load.
         for mk, mv in match_raw.items():
             if isinstance(mv, list):
                 if not mv or any(isinstance(x, (dict, list)) for x in mv):
                     raise ValueError(
                         f"costs.rules[{idx}].match[{mk!r}] must be a non-empty list of scalars"
                     )
-            elif isinstance(mv, dict):
+            elif isinstance(mv, dict) and not (list(mv) == ["present"] and mv["present"] is True):
                 raise ValueError(
-                    f"costs.rules[{idx}].match[{mk!r}] must be a scalar or a list of scalars"
+                    f"costs.rules[{idx}].match[{mk!r}] must be a scalar, a list of scalars "
+                    "or {\"present\": true}"
                 )
         multiply_by = rraw.get("multiply_by", "")
         if not isinstance(multiply_by, str):
@@ -278,10 +312,30 @@ def _parse_costs_block(raw: Any, mcp_name: str) -> CostsBlock | None:
         if not isinstance(result_has, str) or ("result_has" in rraw and not result_has):
             raise ValueError(f"costs.rules[{idx}].result_has must be non-empty words")
 
+        extra_raw = rraw.get("extra", {})
+        if not isinstance(extra_raw, dict) or ("extra" in rraw and not extra_raw) or any(
+            not isinstance(ek, str) or not ek.strip() or isinstance(ev, bool)
+            or not isinstance(ev, (int, float)) or ev < 0 or not math.isfinite(_price(ev))
+            for ek, ev in extra_raw.items()
+        ):
+            raise ValueError(
+                f"costs.rules[{idx}].extra must name arguments, each with a price of 0 or more"
+            )
+
+        multiply_max = rraw.get("multiply_max", 0)
+        if "multiply_max" in rraw and (
+            isinstance(multiply_max, bool) or not isinstance(multiply_max, int) or multiply_max < 1
+            or not math.isfinite(_price(multiply_max)) or not (multiply_by or extra_raw)
+        ):
+            raise ValueError(
+                f"costs.rules[{idx}].multiply_max must be a whole number of 1 or more, beside multiply_by or extra"
+            )
+
         # Duplicate detection: same tool + same match = ambiguous rule order. List
-        # values normalize to tuples so the dedup key stays hashable.
+        # values normalize to tuples so the dedup key stays hashable, and
+        # {"present": true} to a tuple no list of scalars can give.
         key = (tool, result_has, tuple(sorted(
-            (k, tuple(v) if isinstance(v, list) else v)
+            (k, tuple(v) if isinstance(v, list) else (("present",),) if isinstance(v, dict) else v)
             for k, v in match_raw.items()
         )))
         if key in seen:
@@ -292,7 +346,7 @@ def _parse_costs_block(raw: Any, mcp_name: str) -> CostsBlock | None:
 
         rules.append(CostRule(
             tool=tool, amount=amount, match=dict(match_raw), multiply_by=multiply_by,
-            result_has=result_has,
+            multiply_max=multiply_max, result_has=result_has, extra={k: float(v) for k, v in extra_raw.items()},
         ))
 
     return CostsBlock(currency=currency, provider=provider.strip(), rules=rules)
@@ -541,16 +595,14 @@ def _parse_tool_filter(raw: Any, mcp_name: str) -> ToolFilterConfig | None:
 def _declared_env_names(data: dict, config_fields, credentials, instances, path_env) -> set[str]:
     """Every key the MCP's env may carry besides the tool filter's two: the
     ``env`` and ``agent_env`` declarations, the config keys, the credential
-    fields (an infra MCP's secrets and its server config), the instance
-    fields and the ``path_env`` names."""
+    fields, the instance fields and the ``path_env`` names."""
     names: set[str] = set()
     for block in ("env", "agent_env"):
         raw = data.get(block)
         if isinstance(raw, dict):
             names.update(str(k) for k in raw)
     names.update(cf.key for cf in config_fields)
-    for fields in (credentials.fields, credentials.server_config_fields):
-        names.update(str(f["key"]) for f in (fields or []) if isinstance(f, dict) and f.get("key"))
+    names.update(str(f["key"]) for f in (credentials.fields or []) if isinstance(f, dict) and f.get("key"))
     if instances is not None:
         names.update(f.key for f in instances.fields)
     names.update(path_env)
@@ -772,7 +824,8 @@ def _parse_tool_arg_paths(
           "<tool_name>": {
             "<json_path>": { "mode": "read"|"write",
                              "optional": false,
-                             "relative_anchor": "" }
+                             "relative_anchor": "",
+                             "web_address": false }
           }
         }
 
@@ -821,11 +874,23 @@ def _parse_tool_arg_paths(
                 )
             optional = bool(decl_raw.get("optional", False))
             relative_anchor = decl_raw.get("relative_anchor", "") or ""
-            if relative_anchor and not relative_anchor.startswith("/"):
+            if relative_anchor and not (isinstance(relative_anchor, str) and (
+                    relative_anchor.startswith("/") or anchor_folder(relative_anchor) is not None)):
                 raise ValueError(
                     f"tool_arg_paths['{tool_name}']['{json_path}']: "
-                    f"relative_anchor must start with '/', got "
-                    f"{relative_anchor!r}"
+                    f"relative_anchor must start with '/', be workspace, or be workspace: and "
+                    f"one folder name, got {relative_anchor!r}"
+                )
+            web_address = decl_raw.get("web_address", False)
+            if not isinstance(web_address, bool):
+                raise ValueError(
+                    f"tool_arg_paths['{tool_name}']['{json_path}']: "
+                    f"web_address must be true or false, got {web_address!r}"
+                )
+            if web_address and mode != "read":
+                raise ValueError(
+                    f"tool_arg_paths['{tool_name}']['{json_path}']: "
+                    f"web_address needs mode read, got {mode!r}"
                 )
             declarations.append(
                 ToolArgPathDeclaration(
@@ -834,6 +899,7 @@ def _parse_tool_arg_paths(
                     mode=mode,
                     optional=optional,
                     relative_anchor=relative_anchor,
+                    web_address=web_address,
                 )
             )
     return declarations
@@ -1069,9 +1135,12 @@ def _engine_host_refusal(low: str) -> str:
 
 
 def _check_exit_host(host: Any, where: str) -> str:
-    """A literal hostname, or ``*.`` before one of at least two labels;
-    never an address, ``localhost``, a ``.localhost`` name or a name with a
-    trailing dot. Returns the host lowered for the duplicate check."""
+    """A literal hostname, or ``*.`` before a name the allowlist's breadth
+    rule keeps (``bearer_allowlist.pattern_refusal``: a domain of two labels,
+    or a name of the local network); never an address, ``localhost``, a
+    ``.localhost`` name or a name with a trailing dot. Returns the host
+    lowered for the duplicate check."""
+    from storage.identity import bearer_allowlist
     if not isinstance(host, str) or not host.strip():
         raise ValueError(f"{where} must be a non-empty string")
     wild = host.startswith("*.")
@@ -1091,8 +1160,8 @@ def _check_exit_host(host: Any, where: str) -> str:
     low = name.lower().rstrip(".")
     if low == "localhost" or low.endswith(".localhost"):
         raise ValueError(f"{where}={host!r} is a local name")
-    if wild and len([lbl for lbl in name.split(".") if lbl]) < 2:
-        raise ValueError(f"{where}={host!r} is too broad: a wildcard needs a domain of two labels")
+    if wild and bearer_allowlist.pattern_refusal(host):
+        raise ValueError(f"{where}={host!r} is too broad: a wildcard must stay inside one domain")
     return host.lower()
 
 

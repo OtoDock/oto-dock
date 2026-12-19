@@ -16,6 +16,7 @@ directly under ``asyncio.run`` via ``run_ws_scenario``.
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import time
 import uuid
@@ -184,9 +185,14 @@ class FakeExecutionLayer:
         self.severed: set[str] = set()
         self.probed_dead: set[str] = set()
         self.prepared_resume: list[str] = []
+        # A dead session's record a door dropped: nothing holds the id then.
+        self.dropped: set[str] = set()
         # Mid-turn steering scripting (N2): the real default is unsupported.
         self.steered: list[tuple[str, str]] = []
         self.steer_accepts = False
+        # Whether the session hears a message's recording (the real
+        # default: no engine listens).
+        self.hears = False
         # Graceful-abort scripting (N1): the real default is a hard kill.
         self.abort_graceful = False
         # Stop-and-send scripting (R7.2): the real default is unsupported.
@@ -217,6 +223,7 @@ class FakeExecutionLayer:
         if self.start_gate is not None:
             await self.start_gate.wait()
         self.started.append((sid, agent_cfg))
+        self.dropped.discard(sid)
         self.alive.add(sid)
         # Contract mirrored from CLIExecutionLayer.start_session: the layer
         # stamps the session's mode (+ security context) from the built config.
@@ -228,16 +235,23 @@ class FakeExecutionLayer:
         if getattr(agent_cfg, "security_context", None) is not None:
             set_session_security(sid, agent_cfg.security_context)
 
+    def record_of(self, sid: str) -> object | None:
+        return self if self.owns_session(sid) else None
+
     def owns_session(self, sid: str) -> bool:
         """Registry membership, the way a real layer answers it.
 
         A session this fake knows about in ANY state — live, dead-process,
-        or merely started — is one it holds, exactly like the real layers'
-        pool dicts (an entry survives its process dying until something
-        pops it).
+        reconnecting, or merely started — is one it holds, exactly like the
+        real layers' pool dicts (an entry survives its process dying until
+        something pops it).
         """
+        if sid in self.dropped:
+            return sid in self.alive
         return (sid in self.alive
                 or sid in self.dead_processes
+                or sid in self.reconnecting
+                or sid in self.grace_held
                 or any(s == sid for s, _ in self.started))
 
     def capabilities_for(self, sid: str):
@@ -250,7 +264,7 @@ class FakeExecutionLayer:
             self.alive | self.dead_processes | {s for s, _ in self.started}
         )
 
-    # --- The config dir and the interactive resume (phase 6) --------------
+    # --- The config dir and the interactive resume ------------------------
     # The builders reach the registered layer for its config dir; the fake
     # answers the way the CLI layer does, through the (harness-patched)
     # builder. The warmup asks the engine whether an interactive spawn
@@ -267,7 +281,7 @@ class FakeExecutionLayer:
     def resumes_interactive(self, config) -> bool:
         return config.resume
 
-    # --- The credential / usage adapter (engine-contract phase 3) ---------
+    # --- The credential / usage adapter -----------------------------------
     # The harness stubs resolve_subscription_env, so none of these is reached
     # in a dashboard test; they exist so a path that DOES reach the registered
     # layer's adapter fails with a clear assertion, not an AttributeError
@@ -331,6 +345,9 @@ class FakeExecutionLayer:
         self.steered.append((sid, text))
         return self.steer_accepts
 
+    def hears_recording(self, sid: str, files: list[dict]) -> bool:
+        return self.hears and any("sound" in f for f in files)
+
     async def interrupt_for_queued(self, sid: str) -> bool:
         self.queued_interrupts.append(sid)
         if self.on_interrupt_for_queued is not None:
@@ -342,6 +359,7 @@ class FakeExecutionLayer:
 
     async def prepare_resume(self, sid: str) -> None:
         self.alive.discard(sid)
+        self.dropped.add(sid)
         self.prepared_resume.append(sid)
 
     def remote_stream_severed(self, sid: str) -> bool:
@@ -384,6 +402,11 @@ class FakeExecutionLayer:
         self.control_requests.append((sid, subtype, kwargs))
 
     async def send_message(self, sid: str, prompt: str, **kwargs):
+        # A real layer marks the prompt handed right before its frame, and
+        # sends nothing once what the turn carried went back.
+        from core.execution_layer import prompt_handed
+        if not prompt_handed():
+            return
         self.messages.append((sid, prompt, kwargs))
         events = self.turn_events
         if callable(events):
@@ -413,9 +436,8 @@ class FakeInteractiveSession:
         self.chat_id = chat_id
         self.alive = True
         self._turn_open = False  # read by lane_status.working_chat_ids (connect snapshot)
-        self.target = "local"
-        # read by the viewer's reset replays (ws/dashboard_pty._mirror_replay)
-        self.is_remote = False
+        # a terminal runs on a machine
+        self.target = "m-stand-in"
         # read by find_live_for_chat's newest-alive sort (chat_process_alive)
         self.created_at = time.time()
         self.tui_theme = tui_theme
@@ -482,6 +504,27 @@ class FakeInteractiveSession:
         self.closed_reasons.append(reason)
 
 
+class RemoteFace:
+    """The remote layer as production hands it out: the engine's sessions
+    run through it (here the fake's), and its own descriptor is the
+    placement's (``RemoteExecutionLayer.capabilities``), never an engine's;
+    an engine's facts are read per session (``capabilities_for``)."""
+
+    def __init__(self, engine: FakeExecutionLayer):
+        self.engine = engine
+
+    def __getattr__(self, name: str):
+        return getattr(self.engine, name)
+
+    @property
+    def capabilities(self):
+        from core.remote.remote_execution import RemoteExecutionLayer
+        return RemoteExecutionLayer.capabilities.fget(self)
+
+    def capabilities_for(self, session_id: str):
+        return self.engine.capabilities
+
+
 #: The compute machine that serves the platform's place in the harness.
 HARNESS_COMPUTE = {"id": "compute-0123456789ab", "name": "Compute", "pairing_scope": "compute",
                    "satellite_version": "", "compute_address": ""}
@@ -504,7 +547,8 @@ def stub_dashboard_seams(monkeypatch, fake_layer: FakeExecutionLayer):
                         lambda *a, **k: ("local", None))
     # The platform's place is served by one compute machine, which the fake
     # layer stands for: the builders place a session there, the layer lookup
-    # answers the fake for that placement, and a test that wants none
+    # answers the remote layer for that placement (``RemoteFace`` over the
+    # fake, with the placement's descriptor), and a test that wants none
     # connected patches ``serving_compute_machine`` to None.
     from core import placement as _placement
     monkeypatch.setattr(remote_status, "serving_compute_machine",
@@ -513,7 +557,17 @@ def stub_dashboard_seams(monkeypatch, fake_layer: FakeExecutionLayer):
         remote_store, "placement_of",
         lambda *a, compute=None, **k: (_placement.from_machine(_placement.KIND_COMPUTE, compute)
                                        if compute else _placement.LOCAL_PLACEMENT))
-    monkeypatch.setattr(sm, "_get_remote_layer", lambda: fake_layer)
+    remote = RemoteFace(fake_layer)
+    monkeypatch.setattr(sm, "_get_remote_layer", lambda: remote)
+    # It stands for a machine's layer too, so its grace is the session's.
+    real_live = sm.live_session
+
+    def _live(sid: str):
+        live = real_live(sid)
+        if live is None or live.layer is not fake_layer:
+            return live
+        return dataclasses.replace(live, grace=fake_layer.is_session_grace_held(sid))
+    monkeypatch.setattr(sm, "live_session", _live)
 
     from core.config import config_builder as cb
     monkeypatch.setattr(cb.mcp_registry, "build_session_mcp_config",

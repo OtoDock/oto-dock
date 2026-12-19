@@ -1,4 +1,4 @@
-"""App steps on a machine, the proxy side (APPS.md "Steps").
+"""App steps on a machine, the proxy side.
 
 Load-bearing: the output frames reach the registered callback and nobody
 else. ``run_remote`` turns the ack, an error ack, a timeout and a dropped

@@ -72,12 +72,34 @@ def test_the_manifest():
     assert m["category"] == "core" and m["exclude_from"] == ["meeting", "phone", "external"]
     assert m["skills"][0]["id"] == "checks" and (_MCP_DIR / m["skills"][0]["file"]).is_file()
     assert m["agent_env"]["CHECKS_MCP_AGENT"] == "${agent_name}"
-    # Changing or removing the agent's checks prompts in every mode (a
-    # mandatory check is what judges the session asking to weaken it).
+    # Changing or removing the agent's checks only proposes a card (a
+    # mandatory check is what judges the session asking to weaken it): the
+    # person's press makes the change, so the tool itself asks nothing.
     tiers = {r["tool"]: r["tier"] for r in m["permissions"]["rules"]}
-    assert tiers["set_check"] == tiers["delete_check"] == "critical"
+    assert tiers["set_check"] == tiers["delete_check"] == "open"
     skill = (_MCP_DIR / "skills" / "checks" / "SKILL.md").read_text()
     assert skill.startswith("---\nname: checks\n") and "contract" not in skill.lower()
+
+
+def test_the_check_tools_say_first_that_they_propose_a_card():
+    mod = _load({"CHECKS_MCP_AGENT": "pa", "OTO_ROLE": "manager", "OTO_CAN_MANAGE_AGENT": "true", "OTO_USERNAME": "alice"})
+    for name in ("set_check", "delete_check"):
+        first = mod._TOOL_SCHEMAS[name]["description"].split(": nothing changes until a manager presses it.")[0]
+        assert first.startswith("Proposes") and first.endswith("as a card in the chat"), name
+
+
+def test_with_nobody_in_the_chat_the_check_tools_say_what_the_self_config_tools_say():
+    from types import SimpleNamespace
+    mod = _load({"CHECKS_MCP_AGENT": "pa", "OTO_ROLE": "manager", "OTO_CAN_MANAGE_AGENT": "true", "OTO_USERNAME": "alice"})
+    words = load_mcp_server(CUSTOM_MCPS / "agent-config-mcp").cards
+    refusal = SimpleNamespace(status_code=403, json=lambda: {"detail": words.NO_PERSON})
+
+    async def fake_request(method, path, *, what, **kwargs):
+        raise RuntimeError(mod.refused(what, refusal))
+    mod._request = fake_request
+    for name, args in (("set_check", {"name": "c", "doc": {"judge": {"rubric": "r"}}}), ("delete_check", {"name": "c"})):
+        out = asyncio.run(mod.call_tool(name, args))[0].text
+        assert out == f"❌ {words.refusal_words(words.NO_PERSON)}", (name, out)
 
 
 def test_the_tools_call_their_routes():
@@ -98,12 +120,13 @@ def test_the_tools_call_their_routes():
     assert ("GET", "/v1/agents/pa/checks") in paths and ("GET", "/v1/checks/attached") in paths
     assert ("POST", "/v1/checks/attach") in paths and ("POST", "/v1/checks/detach") in paths
     assert ("POST", "/v1/checks/run") in paths
-    assert ("PUT", "/v1/agents/pa/checks/coding") in paths
     assert ("PUT", "/v1/agents/pa/user-checks/mine") in paths
-    assert ("DELETE", "/v1/agents/pa/checks/coding") in paths
     assert ("DELETE", "/v1/agents/pa/user-checks/mine") in paths
-    set_body = next(b for m, p, b in calls if p == "/v1/agents/pa/checks/coding" and m == "PUT")
-    assert set_body["doc"]["name"] == "coding" and set_body["doc"]["judge"]["rubric"] == "r"
+    # The agent's own checks: a card each, never the route.
+    assert not [p for m, p in paths if p.startswith("/v1/agents/pa/checks/")]
+    drawn = [b["buttons"][0] for m, p, b in calls if p == "/v1/cards" and m == "POST"]
+    assert [(d["action"], d["params"]["name"]) for d in drawn] == [("save_check", "coding"), ("remove_check", "coding")]
+    assert drawn[0]["params"]["doc"]["judge"]["rubric"] == "r" and "name" not in drawn[0]["params"]["doc"]
     # A tool outside the set is refused, not called.
     mod2 = _load({"CHECKS_MCP_AGENT": "pa", "OTO_ROLE": "viewer"})
     out = asyncio.run(mod2.call_tool("set_check", {"name": "x", "doc": {}}))[0].text

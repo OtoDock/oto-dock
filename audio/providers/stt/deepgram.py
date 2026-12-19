@@ -218,7 +218,7 @@ class DeepgramSTT(STTProvider):
         self._fatal_error: str | None = None  # last Error event, surfaced once via pop_fatal_error
         # Rate actually negotiated by the last start() — reconnects MUST reuse
         # it: falling back to the constructor default decodes a 16 kHz stream
-        # as 8 kHz → permanent garbage transcripts (live duplex bug, audit F5).
+        # as 8 kHz → permanent garbage transcripts.
         self._active_rate = sample_rate
         self._send_skips = 0  # closed-connection sends since last open (one WARNING per incident)
         # Every connection's result times start at zero: the audio clock at
@@ -515,10 +515,10 @@ class DeepgramSTT(STTProvider):
         KeepAlive keeps the SOCKET alive without feeding audio — but it does
         NOT keep the streaming model's audio timeline warm: a session that
         receives only KeepAlives for ~10 s goes stale and the first real
-        utterances return empty transcripts (live-hit 2026-08-14, outbound
-        opening). Pair it with a silence feed (``feed_during_tts``) whenever
-        real audio is being withheld for long; KeepAlive alone is only right
-        for short gaps.
+        utterances return empty transcripts (an outbound opening). Pair it
+        with a silence feed (``feed_during_tts``) whenever real audio is
+        being withheld for long; KeepAlive alone is only right for short
+        gaps.
         """
         if not self._connection or not self._is_open:
             return
@@ -548,7 +548,7 @@ class DeepgramSTT(STTProvider):
             self._turn_relisten.take()
         # A discarded utterance's live partial must go with it — a stale
         # interim that never finalizes reads as permanent speech "evidence"
-        # to the barge-in pause monitor (audit A5, 2026-08-24).
+        # to the barge-in pause monitor.
         self._latest_interim = ""
         self._latest_interim_words = []
         self._promoted_edge = None
@@ -746,10 +746,7 @@ class DeepgramSTT(STTProvider):
         frame as silence via ``feed_during_tts`` — KeepAlive alone kept the
         socket alive but left the streaming model's audio timeline stale,
         and the first 1-2 real utterances after the opening returned empty
-        transcripts (live-hit 2026-08-14; the silence feed fixed it,
-        verified live the same night — an older theory here claimed silence
-        would "train the model to expect silence"; the live test came out
-        the other way).
+        transcripts (silence does not "train the model to expect silence").
         """
         await self.send_keep_alive()
 
@@ -765,14 +762,14 @@ class DeepgramSTT(STTProvider):
         ``clear_queue`` only applies to the healthy path — after an opening
         (echo artifacts) pass True; after a barged-in playback or from the
         guard task pass False (the queue may hold the interrupting
-        utterance's finals — audit F6).
+        utterance's finals).
         """
         if self._is_open:
             if clear_queue:
                 self.clear_queue()
             logger.debug("Deepgram STT healthy")
             return True
-        # Connection died — reconnect with the same negotiated rate (F5).
+        # Connection died — reconnect with the same negotiated rate.
         skipped = self._send_skips
         with contextlib.suppress(Exception):
             await self.close()

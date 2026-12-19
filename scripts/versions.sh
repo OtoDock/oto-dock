@@ -12,7 +12,7 @@
 # Or query a single key:
 #     scripts/versions.sh PYTHON_IMAGE   # prints the value (or nothing)
 #
-# Grammar mirrors proxy/config.py::_read_pinned_version exactly: a line of the
+# Grammar mirrors proxy/config_paths.py::_read_pinned_version exactly: a line of the
 # form `KEY=value` (the `=` lines inside VERSIONS.md's code fences). Keys absent
 # from VERSIONS.md are left unset, so the Dockerfile `ARG` / Compose `${VAR:-…}`
 # literal default takes over — a missing/garbled VERSIONS.md is never fatal.

@@ -391,16 +391,16 @@ def test_a_webhook_address_carries_the_username_and_the_display_name_still_resol
         conn.execute(
             "INSERT INTO users (sub, email, name, role, created_at, last_login, username) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (sub) DO UPDATE SET username=%s, name=%s",
-            ("sub-dev-admin", "admin@test.com", "Dev Admin", "admin", now, now, "dev-admin", "dev-admin", "Dev Admin"))
+            ("sub-dev-admin", "dev-admin@test.com", "Dev Admin", "admin", now, now, "dev-admin", "dev-admin", "Dev Admin"))
         conn.commit()
     assert notification_store.resolve_username_to_sub("dev-admin") == "sub-dev-admin"
     assert notification_store.resolve_username_to_sub("Dev Admin") == "sub-dev-admin"
     assert notification_store.resolve_sub_to_username("sub-dev-admin") == "dev-admin"
     assert notification_store.resolve_sub_to_display_name("sub-dev-admin") == "Dev Admin"
     with get_conn() as conn:
-        conn.execute("UPDATE users SET display_name=%s WHERE sub=%s", ("Dimi", "sub-dev-admin"))
+        conn.execute("UPDATE users SET display_name=%s WHERE sub=%s", ("Dora", "sub-dev-admin"))
         conn.commit()
-    assert notification_store.resolve_sub_to_display_name("sub-dev-admin") == "Dimi"
+    assert notification_store.resolve_sub_to_display_name("sub-dev-admin") == "Dora"
     assert notification_store.resolve_sub_to_username("sub-dev-admin") == "dev-admin"
     _row, raw = akm.create_user_key(expires_in_days=30, user_sub="sub-dev-admin", name="hook", permissions=["triggers"])
     assert akm.verify_bearer_for_user(f"Bearer {raw}", username="dev-admin")["user_sub"] == "sub-dev-admin"

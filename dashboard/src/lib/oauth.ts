@@ -12,7 +12,7 @@ import { Capacitor } from '@capacitor/core'
 import { exchangeOAuthCode } from '../api/oauth'
 import { emitAppToast } from './appToasts'
 import { hasNativeBridge, openNativeBrowser } from './nativeBridge'
-import { queryClient } from './queryClient'
+import { queryClient } from './http/queryClient'
 
 // ---------------------------------------------------------------------------
 // Deep link callback system (native only)

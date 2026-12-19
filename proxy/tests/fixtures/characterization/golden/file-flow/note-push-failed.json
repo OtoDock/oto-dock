@@ -1,16 +1,22 @@
 {
  "an_older_push_failing_under_a_newer_mark": {
   "sat-one-0|flow-agent|workspace/p.txt": {
+   "failed": true,
+   "failed_at": 1000.0,
    "in_flight_until": 0.0,
    "machine": null,
    "mtime_ns": 100,
+   "person": "",
    "retry_at": 0.0,
    "size": 10,
-   "stale": false
+   "stale": false,
+   "tries": 0
   }
  },
  "no_answer_takes_the_fallback": {
   "sat-one-0|flow-agent|workspace/p.txt": {
+   "failed": true,
+   "failed_at": 1000.0,
    "in_flight_until": 0.0,
    "machine": {
     "exists": true,
@@ -18,9 +24,11 @@
     "size": 1
    },
    "mtime_ns": 100,
+   "person": "",
    "retry_at": 0.0,
    "size": 10,
-   "stale": false
+   "stale": false,
+   "tries": 0
   }
  },
  "probe_frames": [
@@ -34,6 +42,8 @@
  ],
  "probed": {
   "sat-one-0|flow-agent|workspace/p.txt": {
+   "failed": true,
+   "failed_at": 1000.0,
    "in_flight_until": 0.0,
    "machine": {
     "exists": true,
@@ -41,9 +51,11 @@
     "size": 10
    },
    "mtime_ns": 100,
+   "person": "",
    "retry_at": 0.0,
    "size": 10,
-   "stale": false
+   "stale": false,
+   "tries": 0
   }
  }
 }

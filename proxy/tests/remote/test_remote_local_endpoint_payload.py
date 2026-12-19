@@ -24,7 +24,7 @@ from core.layers.codex.helpers import (
 from core.layers.codex.local_model_catalog import LOCAL_MODEL_ROWS_ENV
 from core.remote.remote_execution import RemoteExecutionLayer
 
-_URL = "http://192.168.1.8:8080/v1"
+_URL = "http://192.168.1.30:8080/v1"
 
 
 def _machine():

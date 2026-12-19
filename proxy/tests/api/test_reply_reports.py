@@ -31,6 +31,8 @@ from auth.providers import UserContext, get_current_user
 from services.notifications import notification_manager as nm
 from storage import database as task_store, pg, schema as pg_schema
 from storage.pg import get_conn
+from tests._paths import PROXY_DIR
+from tests.tasks._run_rows import set_status
 
 client = TestClient(app)
 
@@ -148,7 +150,7 @@ def test_an_agent_scope_task_runs_chat_is_reported_by_its_readers(as_user, fired
     cid = f"task-{run_id}"
     task_store.create_chat(cid, f"task::{AGENT}", AGENT)
     task_store.create_run(run_id, "t-rep", AGENT, "schedule", None, "check backups", scope="agent")
-    task_store.update_run(run_id, status="completed", chat_id=cid)
+    set_status(run_id, status="completed", chat_id=cid)
     task_store.add_chat_message(cid, "user", "check backups")
     reply = task_store.add_chat_message(cid, "assistant", "Backups are fine.")
     # Its readers are the editor tier: a contributor does not read the run.
@@ -473,7 +475,7 @@ def test_a_task_runs_notice_opens_its_own_view_at_the_reply(as_user, fired):
     cid = f"task-{run_id}"
     task_store.create_chat(cid, f"task::{AGENT}", AGENT)
     task_store.create_run(run_id, "t-href", AGENT, "schedule", None, "check", scope="agent")
-    task_store.update_run(run_id, status="completed", chat_id=cid)
+    set_status(run_id, status="completed", chat_id=cid)
     task_store.add_chat_message(cid, "user", "check")
     reply = task_store.add_chat_message(cid, "assistant", "Fine.")
     as_user(OWNER)
@@ -560,6 +562,28 @@ def test_a_review_naming_both_kinds_is_one_reply(as_user, fired):
     # One row: the reports from the second kind's row and the text row were
     # repeats of the first.
     assert [(r["message_id"], r["reply_text"]) for r in _rows()] == [(agents, "All three finished.")]
+
+
+def test_a_note_the_running_reply_took_stays_inside_it(as_user, fired):
+    """An app's note steered into a running reply is drawn inside it
+    (``steeredNote``), so any row of the reply names its first row and the
+    text is the whole reply's. A note that waited starts a reply of its own."""
+    cid = "chat-steered"
+    task_store.create_chat(cid, "user-viewer", AGENT)
+    task_store.add_chat_message(cid, "user", "Start the report")
+    note = {"app_id": "a1", "slug": "infra", "title": "Infra", "action_id": "refresh",
+            "label": "Refresh data", "prompt": "Refresh the data"}
+    first = task_store.add_chat_message(cid, "assistant", "Part one.")
+    steered = _event(cid, "app_action", {**note, "steered": True})
+    second = task_store.add_chat_message(cid, "assistant", "Part two.")
+    waited = _event(cid, "app_action", note)
+    own = task_store.add_chat_message(cid, "assistant", "Its own answer.")
+    as_user(OWNER)
+    for named in (first, steered, second, own):
+        rate_limiter._attempts.clear()
+        assert _report(cid, named).status_code == 200
+    assert [(r["message_id"], r["reply_text"]) for r in _rows()] == [
+        (first, "Part one.\n\nPart two."), (waited, "Its own answer.")]
 
 
 def test_a_hidden_slash_command_row_does_not_end_the_reply(as_user, fired):
@@ -658,6 +682,10 @@ def test_an_admin_key_reads_no_list(as_user):
 
 def test_a_report_outlives_its_chat(as_user, fired):
     cid, _, reply = _chat()
+    with get_conn() as conn:
+        replied = conn.execute("SELECT created_at FROM chat_messages WHERE id = %s",
+                               (reply,)).fetchone()["created_at"]
+    assert replied
     task_store.update_chat(cid, title="Bedtime story")
     as_user(OWNER)
     _report(cid, reply)
@@ -668,7 +696,7 @@ def test_a_report_outlives_its_chat(as_user, fired):
     as_user(ADMIN)
     [listed] = client.get("/v1/admin/reply-reports").json()["reports"]
     assert (listed["chat_id"], listed["chat_agent"], listed["chat_title"]) == ("", "", "Bedtime story")
-    assert listed["reply_at"] == "" and listed["state"] == "open"
+    assert listed["reply_at"] == replied and listed["state"] == "open"
 
 
 # --- a released install's database -----------------------------------------
@@ -691,7 +719,7 @@ def test_the_table_comes_with_the_boot_on_a_database_without_it():
             "WHERE table_schema = current_schema() AND table_name = 'reply_reports'").fetchall()}
     assert cols == {"id", "reporter_sub", "chat_id", "message_id", "agent", "reason",
                     "note", "reply_text", "created_at", "notified_at", "dismissed_at",
-                    "dismissed_by", "handled_at", "handled_by", "chat_title"}
+                    "dismissed_by", "handled_at", "handled_by", "chat_title", "reply_at"}
 
 
 def test_a_table_made_before_dismiss_gains_its_columns_and_keeps_its_rows(as_user, fired):
@@ -936,3 +964,29 @@ def test_a_closed_report_outlives_its_chat_too(as_user, fired):
     assert task_store.delete_chat("chat-dis")
     assert len(_rows()) == 3
     assert client.get("/v1/admin/reply-reports").json()["closed_count"] == 1
+
+
+_WRAPPERS = json.loads((PROXY_DIR / "tests" / "fixtures" / "chat_wrappers.json").read_text(encoding="utf-8"))["cases"]
+
+
+@pytest.mark.parametrize("case", _WRAPPERS, ids=[c["name"] for c in _WRAPPERS])
+def test_the_report_hides_what_the_page_hides(case):
+    """A person's row ends a reply unless the page hides it: the one rule
+    the page and the titles read (``chat_titles.clean_user_text``), with the
+    page's two exceptions, an attachment and an agent's prompt card."""
+    row = {"role": "user", "content": case["input"], "event_data": ""}
+    assert reply_reports._hidden_person_row(row) is (case["stripped"] is None)
+    for kept in ({"images": [{"name": "a.png"}]}, {"agent_slug": "boss", "badge": "Boss"}):
+        assert not reply_reports._hidden_person_row({**row, "event_data": json.dumps(kept)})
+
+
+def test_a_long_person_row_is_read_in_linear_time():
+    """A row of many tags that never close (a paste, a typo) is read as
+    fast as its length allows: while a report is filed, every live reply
+    of the platform waits on the same thread."""
+    import time
+    for opener in ("<system-reminder>", "<command-name>", "[Current time: "):
+        text = opener + opener * 20_000
+        started = time.monotonic()
+        reply_reports._hidden_person_row({"role": "user", "content": text, "event_data": ""})
+        assert time.monotonic() - started < 1.0, opener

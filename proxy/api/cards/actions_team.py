@@ -38,14 +38,17 @@ from services.cards.actions import (
     Action,
     Outcome,
     display,
+    joined,
+    one_line,
     plain,
     quoted,
     sentence,
 )
 from services.infra import path_confinement
 from services.knowledge import library_rules
-from storage import database as task_store, db_apps
+from storage import database as task_store
 from storage.agents import agent_store, memory_store
+from storage.apps import db_apps
 from storage.knowledge import db_knowledge_libraries
 from storage.pg import run_db
 
@@ -74,6 +77,8 @@ NO_PERSONAL_APPS = "{agent} has no personal apps."
 SHARE_NEEDS_EDITOR = "Only editors and managers share the team's apps of {agent}."
 ADD_NEEDS_EDITOR = "Only editors and managers add shared apps to {agent}."
 ATTACH_NEEDS_CREATOR = "Only admins and creators attach libraries."
+DETACH_NEEDS_CREATOR = "Only admins and creators take a library off an agent."
+NOT_ATTACHED = "{target} does not read {lib}."
 NOT_A_LIBRARY = "{agent} has no shared knowledge library there."
 NO_MEMORY_SCOPE = "{agent} keeps no {scope} memory, so nothing can be shared."
 NO_SUCH_TOPIC = "There is no memory topic named {topic} in your private memory."
@@ -101,13 +106,6 @@ def _names(*agents: str) -> list[str]:
     """The agents' names as one job: ``display`` reads the agents' table
     on a cold cache."""
     return [display(agent) for agent in agents]
-
-
-def _joined(words: list[str]) -> str:
-    """``a``, ``a and b``, ``a, b and c``."""
-    if len(words) <= 1:
-        return "".join(words)
-    return ", ".join(words[:-1]) + " and " + words[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -200,9 +198,9 @@ async def _hand_words(params: dict[str, Any], u) -> dict[str, str]:
     else:
         what = [w for w in (_count(files, "file", "files") if files else "",
                             _count(folders, "folder", "folders") if folders else "") if w]
-        title = f"Hand {_joined(what)} to the team"
+        title = f"Hand {joined(what)} to the team"
     verb = "Moves" if not params.get("copy") else "Copies"
-    text = f"{verb} {_joined(named)} from your space to {_where(dest)}, where everyone on the agent reads them."
+    text = f"{verb} {joined(named)} from your space to {_where(dest)}, where everyone on the agent reads them."
     return {"title": title, "text": text, "label": "Hand over"}
 
 
@@ -357,7 +355,7 @@ async def _promote_words(params: dict[str, Any], u) -> dict[str, str]:
     topic = quoted(_shown_topic(str(params.get("topic") or "")))
     new_name = str(params.get("new_name") or "")
     text = (f"Moves the topic {topic} from your private memory to the shared memory of "
-            f"{await run_db(display, _agent_of(params))}, where every user of the agent reads it.")
+            f"{await run_db(display, _agent_of(params))}. Every user of the agent reads it there.")
     if new_name:
         text += f" Its shared name will be {quoted(new_name)}."
     return {"title": f"Share the memory topic {topic} with the team", "text": text, "label": "Share"}
@@ -664,8 +662,8 @@ async def _attach_check(params: dict[str, Any], u) -> str | None:
     if not u.is_admin and not u.can_access_agent(source):
         return libraries_api.NO_SOURCE_ACCESS
     if params.get("writable") and not u.is_admin and not u.can_edit_agent(source):
-        return ("Writable attachment requires editor, manager, or admin role on the source agent. "
-                "Attach read-only instead.")
+        return ("Attach this library read-only. Writing to it needs the "
+                "editor role or above on the agent it comes from.")
     _source, _target, subdir, lib, source_name, target_name = await run_db(_attach_sides, params)
     if not await asyncio.to_thread(db_knowledge_libraries.is_promoted, source, subdir):
         return NOT_A_LIBRARY.format(agent=source_name)
@@ -705,7 +703,48 @@ ATTACH_LIBRARY = Action(
     schema={"type": "object", "required": ["source_agent", "target_agent"], "additionalProperties": False,
             "properties": {"source_agent": SLUG, "target_agent": SLUG, "writable": {"type": "boolean"},
                            "subdir": {"type": "string", "maxLength": 200}, "_agent": AGENT_FIELD}},
-    words=_attach_words, check=_attach_check, run=_attach_run,
+    words=_attach_words, check=_attach_check, run=_attach_run, whole_words=True,
+)
+
+
+async def _detach_words(params: dict[str, Any], u) -> dict[str, str]:
+    _source, _target, _subdir, lib, source_name, target_name = await run_db(_attach_sides, params)
+    return {"title": f"Take the library of {source_name} off {target_name}",
+            "text": f"{target_name} no longer reads {lib}. Its sessions lose the files at their next start.",
+            "label": "Take off"}
+
+
+async def _detach_check(params: dict[str, Any], u) -> str | None:
+    if u.acting_sub is None:
+        return NOT_A_PERSON
+    if not roles.is_creator_or_above(u.role):
+        return DETACH_NEEDS_CREATOR
+    source, target, subdir, lib, _source_name, target_name = await run_db(_attach_sides, params)
+    if not library_rules.may_wire_library(u, target):
+        return library_rules.NOT_YOUR_LIBRARY_AGENT
+    if await asyncio.to_thread(_attachment, source, target, subdir) is None:
+        return NOT_ATTACHED.format(target=target_name, lib=lib)
+    return None
+
+
+async def _detach_run(params: dict[str, Any], options: dict[str, bool], u) -> Outcome:
+    refusal = await _detach_check(params, u)
+    if refusal:
+        return Outcome(st.OUTCOME_FAILED, refusal)
+    source, target, subdir, _lib, source_name, target_name = await run_db(_attach_sides, params)
+    try:
+        await libraries_api.detach_knowledge_library(target, source, subdir=subdir, user=u)
+    except HTTPException as exc:
+        return Outcome(st.OUTCOME_FAILED, sentence(str(exc.detail)))
+    return Outcome(st.OUTCOME_DONE, f"{target_name} no longer reads the library of {source_name}.")
+
+
+DETACH_LIBRARY = Action(
+    name="detach_library",
+    schema={"type": "object", "required": ["source_agent", "target_agent"], "additionalProperties": False,
+            "properties": {"source_agent": SLUG, "target_agent": SLUG,
+                           "subdir": {"type": "string", "maxLength": 200}, "_agent": AGENT_FIELD}},
+    words=_detach_words, check=_detach_check, run=_detach_run, whole_words=True,
 )
 
 
@@ -740,29 +779,36 @@ async def _followed_check(params: dict[str, Any], u, move: str) -> str | None:
     return why.detail if why else None
 
 
-def _followed_words(row: dict | None) -> tuple[str, str, str, int]:
+def _followed_words(row: dict | None) -> tuple[str, str, str, int, str]:
     """The app's title, the source agent's name and slug, the release the
-    card speaks of (0 when the state offers none)."""
+    card speaks of (0 when the state offers none), and the community
+    catalog's version for a catalog copy ("" otherwise)."""
     if not row:
-        return "", "", "", 0
+        return "", "", "", 0, ""
     follow = app_follow.parse(row) or {}
     current = app_follow.state(row) or {}
     update = current.get("update") or {}
     source = current.get("source") or {}
-    return (str(row.get("title") or row["slug"]), str(source.get("agent_name") or follow.get("agent") or ""),
-            str(follow.get("slug") or ""), int(update.get("release") or 0))
+    return (str(row.get("title") or row["slug"]), one_line(source.get("agent_name") or follow.get("agent") or ""),
+            str(follow.get("slug") or ""), int(update.get("release") or 0),
+            str(update.get("version") or "") if source.get("catalog") else "")
 
 
 async def _update_words(params: dict[str, Any], u) -> dict[str, str]:
     _agent, row = await _followed_row(params, u)
-    title, source, _slug, release = await asyncio.to_thread(_followed_words, row)
+    title, source, _slug, release, version = await asyncio.to_thread(_followed_words, row)
     slug = str(params.get("app_slug") or "")
-    shown = f"release {release}" if release else "its newer release"
+    shown = f"version {version}" if version else f"release {release}" if release else "its newer release"
     if params.get("mode") == app_follow.MODE_MERGE:
         return {"title": f"Ask the agent to merge {shown} into {quoted(title or slug)}",
                 "text": (f"Unpacks {shown} of {source}'s app beside this app's files. The agent merges the two "
                          "into one release and deploys it as always."),
                 "label": "Merge"}
+    if version:
+        return {"title": f"Update the app {quoted(title or slug)} to {shown}",
+                "text": (f"Brings {shown} from {source} to {quoted(slug)}. The app's data stays. A version no "
+                         "manager approved for this agent waits for approval here."),
+                "label": "Update"}
     return {"title": f"Update the app {quoted(title or slug)} to {shown}",
             "text": (f"Replaces the files of {quoted(slug)} with {shown} of {source}'s app. The app's data stays. "
                      "The new release waits for approval here."),
@@ -807,7 +853,7 @@ UPDATE_FOLLOWED_APP = Action(
 async def _send_words(params: dict[str, Any], u) -> dict[str, str]:
     from services.apps import releases
     _agent, row = await _followed_row(params, u)
-    title, source, source_slug, _release = await asyncio.to_thread(_followed_words, row)
+    title, source, source_slug, _release, _version = await asyncio.to_thread(_followed_words, row)
     slug = str(params.get("app_slug") or "")
     n = await asyncio.to_thread(releases.current_number, row) if row else 0
     return {"title": f"Send release {n} of {quoted(title or slug)} to {source}",
@@ -841,5 +887,5 @@ SEND_RELEASE_TO_SOURCE = Action(
 )
 
 
-ACTIONS: tuple[Action, ...] = (HAND_FILES, PROMOTE_MEMORY, SHARE_APP, ATTACH_LIBRARY, UPDATE_FOLLOWED_APP,
-                               SEND_RELEASE_TO_SOURCE)
+ACTIONS: tuple[Action, ...] = (HAND_FILES, PROMOTE_MEMORY, SHARE_APP, ATTACH_LIBRARY, DETACH_LIBRARY,
+                               UPDATE_FOLLOWED_APP, SEND_RELEASE_TO_SOURCE)

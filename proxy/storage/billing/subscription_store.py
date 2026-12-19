@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -672,7 +673,7 @@ def get_pool_consumption(
     """Total cost_usd recorded on a set of subscriptions since an ISO instant,
     in one usage bucket: ``scope='agent'`` is the platform pool's spend,
     ``scope='user'`` with ``user_sub`` one user's spend on their own accounts
-    (rows are stamped with the payer, see USAGE.md "Two Usage Buckets")."""
+    (rows are stamped with the payer)."""
     ids = [s for s in sub_ids if s]
     if not ids:
         return 0.0
@@ -1086,7 +1087,8 @@ def delete_model(model_db_id: int) -> bool:
         return cur.rowcount > 0
 
 
-def sync_builtin_models(layer: str, models: list[dict]) -> int:
+def sync_builtin_models(layer: str, models: list[dict],
+                        successors: dict[str, str] | None = None) -> int:
     """Sync predefined models from LayerCapabilities into DB.
 
     Adds missing builtins, updates existing builtins to fully match the registry
@@ -1107,11 +1109,19 @@ def sync_builtin_models(layer: str, models: list[dict]) -> int:
     display_name/pricing/etc. This is the expected self-hosted upgrade path —
     users who added a model ahead of us don't end up with a duplicate or a
     stale custom entry after the platform ships the model as built-in.
+
+    ``successors`` (``config.MODEL_SUCCESSORS``): a built-in this sync inserts
+    takes the admin's switch of the built-ins on this engine whose chain ends
+    at it, whenever it ships (before or with their retirement): on when any of
+    them is on. A successor already there keeps its own switch.
     """
     now = _now()
     with get_conn() as conn:
         current_ids = set()
         changed = 0
+        switches = {str(r["model_id"]): bool(r["enabled"]) for r in conn.execute(
+            "SELECT model_id, enabled FROM execution_layer_models WHERE layer = %s AND is_builtin = TRUE",
+            (layer,)).fetchall()}
         for m in models:
             model_id = m.get("value", "")
             if not model_id:
@@ -1164,7 +1174,15 @@ def sync_builtin_models(layer: str, models: list[dict]) -> int:
                 (layer, provider, model_id, display_name,
                  ctx_win, p_in, p_out, p_cw, p_cr, reasoning, xhigh, tier, good_at, now, now),
             )
+            inserted = bool(cur.rowcount)
             changed += cur.rowcount or 0
+            replaced = [on for old, on in switches.items()
+                        if old != model_id and successors and _chain_end(successors, old) == model_id]
+            if inserted and replaced and not any(replaced):
+                conn.execute(
+                    "UPDATE execution_layer_models SET enabled = FALSE WHERE layer = %s AND model_id = %s",
+                    (layer, model_id),
+                )
             # Update existing builtins to fully match the registry — provider,
             # context_window, pricing, reasoning, xhigh and tier all follow the
             # registry. The platform owns builtin model definitions, so price /
@@ -1220,17 +1238,23 @@ def sync_builtin_models(layer: str, models: list[dict]) -> int:
     return changed
 
 
-def custom_model_exists(model_id: str) -> bool:
-    """Whether an admin has (re-)added ``model_id`` as a custom row on any
-    layer (``is_builtin = FALSE``). The boot walk over ``MODEL_SUCCESSORS``
-    skips such an id: the admin chose to keep the retired model, so the pins
-    on it stay."""
+def custom_model_layers(model_id: str) -> set[str]:
+    """The engines where an admin has (re-)added ``model_id`` as a custom row
+    (``is_builtin = FALSE``): there the retired model was chosen to stay."""
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM execution_layer_models WHERE model_id = %s AND is_builtin = FALSE LIMIT 1",
+        rows = conn.execute(
+            "SELECT layer FROM execution_layer_models WHERE model_id = %s AND is_builtin = FALSE",
             (model_id,),
-        ).fetchone()
-        return row is not None
+        ).fetchall()
+    return {str(r["layer"]) for r in rows}
+
+
+def custom_model_exists(model_id: str, layers: Iterable[str] = ()) -> bool:
+    """Whether ``model_id`` is a custom row on one of ``layers``, or on any
+    engine when ``layers`` is empty (a pin whose engine is decided later)."""
+    found = custom_model_layers(model_id)
+    wanted = {layer for layer in layers if layer}
+    return bool(found & wanted) if wanted else bool(found)
 
 
 def _chain_end(successors: dict[str, str], model_id: str) -> str:
@@ -1247,26 +1271,47 @@ def _chain_end(successors: dict[str, str], model_id: str) -> str:
 def remap_retired_models(successors: dict[str, str]) -> dict[str, int]:
     """The boot walk over ``config.MODEL_SUCCESSORS`` (startup.py): every
     retired id is remapped to the END of its chain (``claude-opus-4-8[1m]``
-    lands on ``claude-opus-5-5`` however the dict is ordered), and an id an
-    admin has re-added as a custom row is skipped — the walk runs on every
-    boot and would otherwise rewrite those pins at each restart. Returns
-    ``{old_id: rows remapped}`` (skipped ids absent); one failing entry
-    never stops the others."""
+    lands on ``claude-opus-5-5`` however the dict is ordered), except where an
+    admin re-added it as a custom row (``remap_retired_model``'s ``kept_on``):
+    the walk runs on every boot and would otherwise rewrite those pins at each
+    restart. Returns ``{old_id: rows remapped}``; one failing entry never stops
+    the others."""
     remapped: dict[str, int] = {}
     for old_id in successors:
         new_id = _chain_end(successors, old_id)
         try:
-            if custom_model_exists(old_id):
-                logger.info("retired-model remap %s -> %s skipped: %s is re-added as a custom model",
-                            old_id, new_id, old_id)
-                continue
-            remapped[old_id] = remap_retired_model(old_id, new_id)
+            kept_on = custom_model_layers(old_id)
+            if kept_on:
+                logger.info("retired-model remap %s -> %s keeps the pins its custom rows serve (%s)",
+                            old_id, new_id, ", ".join(sorted(kept_on)))
+            remapped[old_id] = remap_retired_model(old_id, new_id, kept_on=kept_on)
         except Exception:
             logger.exception("retired-model remap %s -> %s failed (non-fatal)", old_id, new_id)
     return remapped
 
 
-def remap_retired_model(old_id: str, new_id: str) -> int:
+def _pins_kept(conn, old_id: str, kept_on: set[str]) -> tuple[list[str], list[str]]:
+    """The agents and the chats whose pin of ``old_id`` an engine in
+    ``kept_on`` serves: an agent's pin is read on every engine it allows, a
+    chat's on its own engine (the agent's when the chat names none)."""
+    from storage.agents.agent_store import _get_execution_paths
+    agents = [
+        str(row["slug"]) for row in conn.execute(
+            "SELECT slug, execution_path, execution_paths FROM agents WHERE default_model = %s",
+            (old_id,)).fetchall()
+        if set(_get_execution_paths(dict(row))) & kept_on
+    ]
+    chats = [
+        str(row["id"]) for row in conn.execute(
+            """SELECT c.id FROM chats c LEFT JOIN agents a ON a.slug = c.agent
+                WHERE c.model = %s
+                  AND COALESCE(NULLIF(c.execution_path, ''), a.execution_path, '') = ANY(%s)""",
+            (old_id, sorted(kept_on))).fetchall()
+    ]
+    return agents, chats
+
+
+def remap_retired_model(old_id: str, new_id: str, *, kept_on: set[str] | None = None) -> int:
     """One-time remap of a retired builtin model id onto its successor.
 
     Rewrites every persisted pin of ``old_id`` to ``new_id``:
@@ -1280,16 +1325,26 @@ def remap_retired_model(old_id: str, new_id: str) -> int:
     boot all four match zero rows.
     ``updated_at`` is deliberately NOT bumped (an administrative rewrite must
     not reorder chat lists).
+    ``kept_on``: the engines where an admin kept ``old_id`` as a custom row.
+    An agent's pin stays when any engine the agent allows is one of them, a
+    chat's when its own engine is, and a task's and a wrap-up's pin, whose
+    engine is decided at the run, stay when there is any.
     Returns the total number of rows remapped.
     """
+    kept_on = kept_on or set()
     with get_conn() as conn:
         remapped: dict[str, int] = {}
-        for table, col in (("agents", "default_model"), ("chats", "model"),
-                           ("dynamic_tasks", "override_model"),
-                           ("agent_outside", "wrapup_model")):
+        kept_agents, kept_chats = _pins_kept(conn, old_id, kept_on) if kept_on else ([], [])
+        for table, col, key, kept in (("agents", "default_model", "slug", kept_agents),
+                                      ("chats", "model", "id", kept_chats),
+                                      ("dynamic_tasks", "override_model", "", []),
+                                      ("agent_outside", "wrapup_model", "", [])):
+            if kept_on and not key:
+                continue
             cur = conn.execute(
-                f"UPDATE {table} SET {col} = %s WHERE {col} = %s",
-                (new_id, old_id),
+                f"UPDATE {table} SET {col} = %s WHERE {col} = %s"
+                + (f" AND {key} <> ALL(%s)" if key else ""),
+                (new_id, old_id, *([kept] if key else [])),
             )
             if cur.rowcount:
                 remapped[f"{table}.{col}"] = cur.rowcount
@@ -1345,13 +1400,14 @@ def seed_hosted_llm_subscriptions(relay_rows: list[tuple[str, str]]) -> None:
 # ---------------------------------------------------------------------------
 
 def get_user_allow_platform_auth(user_sub: str) -> bool:
-    """Check if user is allowed to use platform subscriptions."""
+    """Whether a person may borrow the shared keys (their Platform Auth
+    switch). A name no person holds borrows nothing."""
     with get_conn() as conn:
         row = conn.execute(
             "SELECT allow_platform_auth FROM users WHERE sub = %s",
             (user_sub,),
         ).fetchone()
-        return bool(row["allow_platform_auth"]) if row else True
+        return bool(row["allow_platform_auth"]) if row else False
 
 
 def set_user_allow_platform_auth(user_sub: str, allowed: bool) -> None:

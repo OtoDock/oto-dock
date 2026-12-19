@@ -38,6 +38,10 @@ export interface Run {
    * same rule as the sidebar chat dot). Cleared by viewing the run's chat (the
    * chat page sends chat_read). Runs without a chat are never unread. */
   unread?: boolean
+  /** A check's run: the chat it judged and that chat's title. Absent on an
+   * older proxy. */
+  judged_chat_id?: string
+  judged_chat_title?: string
 }
 
 export interface RunsResponse {

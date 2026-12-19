@@ -7,12 +7,16 @@ next to the rollout's token counts (in band). The vendor tells its two
 windows apart by LENGTH, not by name; each is filed under the declared
 window whose length covers it (``subscription_windows.spec_for_length``).
 Each normalizer returns None on a shape it does not recognise.
+
+The same reports carry each model request's tokens: ``CodexReports`` reads them
+into the requests a reply or a terminal's batch is priced by.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from config import RequestTokens
 from core.execution_layer import Window, Windows, WindowSpec
 
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -205,3 +209,34 @@ def record_snapshot(session_id: str, snapshot: dict, observed_at: str | None = N
         w.observed_at = min(stamped, datetime.now(timezone.utc))
     from services.engines import subscription_windows
     return subscription_windows.record_for_session(session_id, w)
+
+
+class CodexReports:
+    """One Codex thread's usage reports, read into its model requests: the one
+    reading of both of the engine's stream consumers. Codex reports each
+    request once, in the app-server's ``thread/tokenUsage/updated`` and the
+    rollout's ``token_count`` alike, ``last`` that request and ``total`` the
+    thread's running sum. A report that repeats the previous report's running
+    total is no new request: a rate-limit update sends the current report
+    again, a resumed process sends the thread's last one again, and a
+    compaction's last report keeps the total with no tokens. The previous
+    report only: a full context window sets the running total to the
+    window's size, which can be below it, so "not above the highest total"
+    would drop every request after it."""
+
+    def __init__(self) -> None:
+        self._total: int | None = None
+
+    def take(self, *, total: int | None, input_tokens: int, cached: int,
+             cache_write: int, output: int) -> RequestTokens | None:
+        """The report's request, None for a repeat. OpenAI counts the cached
+        tokens inside the input, and the cache writes are part of the uncached
+        rest, billed at their own rate instead of the input's."""
+        if total is not None:
+            if total == self._total:
+                return None
+            self._total = total
+        uncached = max(0, input_tokens - cached)
+        cache_write = min(cache_write, uncached)
+        return RequestTokens(input_tokens=uncached - cache_write, output_tokens=output,
+                             cache_write_tokens=cache_write, cache_read_tokens=cached)

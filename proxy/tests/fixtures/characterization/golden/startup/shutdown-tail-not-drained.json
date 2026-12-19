@@ -1,5 +1,4 @@
 {
- "bg_tasks_left": 0,
  "logged": [
   [
    "info",
@@ -27,10 +26,9 @@
   ]
  ],
  "order": [
-  "abort s-open",
   "list_orphaned_runs",
   {
-   "call": "mark_orphaned_runs_failed",
+   "call": "end_many",
    "kwargs": {
     "exclude_ids": [
      "run-replayed",
@@ -40,7 +38,7 @@
   },
   "mark_orphaned_meetings_failed",
   "end_running_compose",
-  "a background loop was cancelled",
+  "check_pool.stop",
   {
    "call": "cancel_all",
    "kwargs": {

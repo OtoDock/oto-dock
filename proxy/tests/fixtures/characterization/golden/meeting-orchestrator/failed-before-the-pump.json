@@ -1,0 +1,26 @@
+{
+ "failed by the offboarding": {
+  "a pump on the chat": false,
+  "status": "failed",
+  "summary": "The convener lost access to Alpha.",
+  "the chat claimed": false
+ },
+ "started by a viewer of its agents": {
+  "a pump on the chat": false,
+  "status": "failed",
+  "summary": "The meeting could not start: head: This chat runs as the agent itself, which takes the editor role or above. Your role here is viewer. Ask an admin for the editor role.",
+  "the chat claimed": false
+ },
+ "started when already active": {
+  "a pump on the chat": false,
+  "status": "active",
+  "summary": "",
+  "the chat claimed": false
+ },
+ "started with no row": {
+  "a pump on the chat": false,
+  "status": null,
+  "summary": null,
+  "the chat claimed": false
+ }
+}

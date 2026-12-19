@@ -2,9 +2,11 @@
  "order": [
   "_boot_process",
   "_boot_database",
+  "_boot_recover_bin",
   "_boot_registrations",
   "_boot_mcps",
   "_boot_subscriptions",
+  "_boot_check_pool",
   "_boot_services",
   {
    "args": [

@@ -209,9 +209,14 @@ def agents_with_pick(mcp_name: str) -> list[str]:
 
 
 def picked_mcp_names() -> list[str]:
-    """Every MCP some agent's tool rows (a pick or a limit) name."""
+    """Every MCP that some agent's outside pick or Read only limit names:
+    the rows that read the tool's labels."""
     with get_conn() as conn:
-        rows = conn.execute("SELECT DISTINCT mcp_name FROM agent_outside_tools ORDER BY mcp_name").fetchall()
+        rows = conn.execute(
+            "SELECT DISTINCT mcp_name FROM agent_outside_tools "
+            "WHERE governs = %s OR access = 'read_only' ORDER BY mcp_name",
+            (OUTSIDE,),
+        ).fetchall()
     return [r["mcp_name"] for r in rows]
 
 

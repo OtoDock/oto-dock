@@ -16,50 +16,19 @@ from storage.pg import run_db
 logger = logging.getLogger("otodock")
 
 
-async def close_chat_terminal(chat_id: str) -> None:
-    """Close a deleted chat's live interactive terminal, so the person's
-    session count and the subscription seat are freed with the chat instead
-    of at the idle reap. The queued server prompts are dropped, never handed
-    back: the chat is going. Bounded re-read: a respawn race can leave two
-    live sessions on one chat for a moment. Best-effort, like the pooled
-    close below."""
-    from core.session import interactive_session
-    for _ in range(4):
-        live = interactive_session.find_live_for_chat(chat_id)
-        if live is None:
-            return
-        try:
-            await interactive_session.close_session(
-                live.session_id, reason="chat_deleted", drop_queued=True)
-        except Exception:  # noqa: BLE001  # closing a deleted chat's terminal, the next round re-reads
-            # The next round re-reads: a close that raised may have left
-            # this session registered, or a respawn's twin behind it.
-            logger.warning("Chat delete: closing terminal %s failed",
-                           live.session_id[:8], exc_info=True)
-
-
-async def close_chat_session(chat: dict) -> None:
-    """Close a deleted chat's live pooled session on whichever layer holds it
-    (the engine switch calls this too, with a bare session_id/agent dict).
-
-    Without this, deleting a chat leaves its warm CLI/daemon running headless
-    (holding a subscription seat + satellite/local slot) until the idle
-    reaper — or longer, when background work keeps extending the reaper's
-    leash. Registry membership, not resolution, picks the layer: the chat's
-    stored execution_path may be stale relative to where the session actually
-    lives. Best-effort — an absent/dead session is fine."""
-    session_id = chat.get("session_id") or ""
-    if not session_id:
-        return
+async def _close_live(chat: dict) -> None:
+    """Close what a deleted chat has live, so the person's session count, the
+    subscription seat and the slot are freed with the chat instead of at the
+    idle reap (or later, when background work keeps a warm engine). The queued
+    server prompts are dropped, never handed back, and a machine that is away
+    keeps no record of a chat that is gone. Best-effort."""
+    from core.session import chat_rebuild
     try:
-        from core.session.session_manager import find_layer_for_session
-        layer = find_layer_for_session(session_id)
-        if layer is None:
-            return
-        await layer.close_session(session_id)
+        await chat_rebuild.close_chat_session(chat, reason="chat_deleted", require_idle=False, lock=False,
+                                              drop_queued=True, drop_away=True)
     except Exception:  # noqa: BLE001  # closing a deleted chat's live session on whatever layer holds it
-        logger.warning("Chat delete: closing live session %s failed",
-                       session_id[:8], exc_info=True)
+        logger.warning("Chat delete: closing the live session of %s failed",
+                       (chat.get("id") or "")[:8], exc_info=True)
 
 
 async def remove_chat(chat: dict, *, untouched_before: str = "",
@@ -72,25 +41,25 @@ async def remove_chat(chat: dict, *, untouched_before: str = "",
     from core.events import input_queue
     from core.events.stream_pump import _active_pumps
     from services.scheduler import scheduler
-    # A deleted chat must never be woken — cancel its pending continuations
-    # (row + APScheduler job) before the row goes.
-    for cont in await run_db(task_store.list_continuations_for_chat, chat_id):
-        await scheduler.remove_dynamic_task(cont["id"])
     # From here to the row delete landing, nothing starts on the chat and
     # no delivery runs on it; its pump ends first (its rows and turn-end
     # job queue on the lane ahead of the delete), then the session goes.
     # The mark outlives a landed delete a while (a slow viewer's loop asks
     # after its ``done``) and is lifted by a failed one, whose queue is
-    # reloaded from the rows the cascade never took.
+    # reloaded from the rows the cascade never took. It is set before this
+    # function's first await: a caller's check of the chat holds up to it.
     input_queue.mark_deleting(chat_id)
     try:
+        # A deleted chat must never be woken — cancel its pending
+        # continuations (row + APScheduler job) before the row goes.
+        for cont in await run_db(task_store.list_continuations_for_chat, chat_id):
+            await scheduler.remove_dynamic_task(cont["id"])
         pump = _active_pumps.get(chat_id)
         if pump is not None:
             await pump.end_for_delete()
-        await close_chat_terminal(chat_id)
-        await close_chat_session(chat)
-        # The chat's share rows cascade with it; their snapshot copies do not
-        # (SHARING.md): take them first, remove them after. The row delete
+        await _close_live(chat)
+        # The chat's share rows cascade with it; their snapshot copies do not:
+        # take them first, remove them after. The row delete
         # rides the chat's writer lane so it lands behind any row job of the
         # chat still queued (a turn ending right now) instead of racing it.
         from services.sharing import chat_snapshot
@@ -111,7 +80,7 @@ async def remove_chat(chat: dict, *, untouched_before: str = "",
     if bound and bound != (chat.get("session_id") or ""):
         # A start that bound its session after the caller read the row (a
         # warm-up's bind landing late) left it out of the close above.
-        await close_chat_session({"session_id": bound})
+        await _close_live({"id": chat_id, "session_id": bound})
     for share in doomed:
         await asyncio.to_thread(chat_snapshot.remove, share)
     from services.media import media_pipeline, preview_snapshots

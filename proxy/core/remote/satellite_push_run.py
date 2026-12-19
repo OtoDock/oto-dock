@@ -3,7 +3,7 @@ that holds what the loop's locals held, the frame builder and the ack
 callback as its methods, and the loop's three stages, each answering the
 verdict the loop acts on. ``push_file`` keeps the entry checks, the chunk
 sizing (the names the tests patch on its module) and the ``try/finally``.
-``satellite_connection`` imports the mixin, so its exception and its token
+``connection/machine_socket`` imports the mixin, so its exception and its token
 are imported inside the stages that use them, never at module level.
 """
 
@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
+
+from core.remote.sync import landing
 
 if TYPE_CHECKING:
     from core.remote.satellite_connection import (
@@ -81,6 +83,16 @@ class _PushRun:
     # push names its scope, never a path): every frame then carries the chunk
     # fields, the hash on the last.
     frame_fields: dict | None = None
+    # The push's own word on every frame (12 lowercase hex): the program
+    # stages it under that word, and a cancel names it.
+    transfer: str = ""
+    # What the machine answered beyond ok and stale (``push_file(ack_out=)``):
+    # a refusal's reason, the committed file's stat.
+    ack_out: dict | None = None
+    # The newest frame sent, and whether the push gave up on its answers with
+    # the link up (no answer in time, past its ceiling, a frame lost).
+    last_cid: str = ""
+    gave_up: bool = False
 
     async def notify(self, sent: int, total: int) -> None:
         """The caller's progress callback, sync or async, fenced: it never
@@ -130,22 +142,36 @@ class _PushRun:
             msg["chunk_index"] = idx
             msg["total_chunks"] = self.total_chunks
             msg["hash"] = self.content_hash if idx == self.total_chunks - 1 else ""
+        if self.transfer:
+            msg["transfer"] = self.transfer
         if self.expect is not None:
             msg["expect"] = self.expect
         return msg
 
-    def on_answer(self, fut: asyncio.Future, n: int) -> None:
+    def on_answer(self, fut: landing.PushAck, n: int, last: bool) -> None:
         """The done callback of a frame's ack future, ``n`` the frame's bytes
-        bound at the send (a late-bound read would release the wrong credit)."""
+        and ``last`` whether it was the last frame, bound at the send (a
+        late-bound read would release the wrong credit). A landing is noted
+        here, before any task the same read wakes can ask for it."""
         from core.remote.remote_file_flow import PUSH_ACK_STALE
         # The credit comes back exactly once per frame, however its
         # wait ended. A stale answer is the satellite's, in time.
         answered = not fut.cancelled() and fut.exception() is None
         if answered:
             self.conn.last_transfer_at = time.monotonic()
-        self.credit.release(
-            n, acked=answered and (fut.result() or {}).get("status") in ("ok", PUSH_ACK_STALE),
-        )
+        ack = (fut.result() or {}) if answered else {}
+        if (last and ack.get("status") == "ok" and "size" in ack and self.ref.kind == "agent_tree"
+                and self.frame_fields is None):
+            landing.note_push_landed(self.machine_id, self.agent_slug, self.ref.value,
+                                     fut.received, self.content_hash)
+        self.credit.release(n, acked=ack.get("status") in ("ok", PUSH_ACK_STALE))
+
+
+def landed_late(machine_id: str, agent_slug: str, rel_path: str, content_hash: str) -> None:
+    """The ok of a push's last frame that came after the platform gave up on it
+    (``sync.push.late_answer``): its landing, noted where every push's ack is, at
+    its place among the frames received."""
+    landing.note_push_landed(machine_id, agent_slug, rel_path, landing.receipt(), content_hash)
 
 
 async def _push_reap_answers(run: _PushRun) -> str:
@@ -169,6 +195,11 @@ async def _push_reap_answers(run: _PushRun) -> str:
             if run.stale_out is not None:
                 run.stale_out.update(reason=reason, size=ack.get("size"),
                                      mtime_ns=ack.get("mtime_ns"))
+                # The copy's hash when the program hashed it, and the name it
+                # stands under when that is another spelling.
+                for key in ("hash", "name"):
+                    if isinstance(ack.get(key), str) and ack[key]:
+                        run.stale_out[key] = ack[key]
             logger.info(
                 "push to %s %s not applied: the machine's copy %s",
                 run.machine_id[:8], run.ref.value,
@@ -178,6 +209,8 @@ async def _push_reap_answers(run: _PushRun) -> str:
             return FAILED
         if ack.get("status") != "ok":
             run.failure = f"the satellite refused it ({ack.get('error') or 'error'})"
+            if ack.get("status") == "rejected" and run.ack_out is not None:
+                run.ack_out["rejected"] = str(ack.get("reason") or "")
             return FAILED
         last = end >= run.size
         if (last and run.ref.kind == "agent_tree" and run.frame_fields is None
@@ -194,6 +227,10 @@ async def _push_reap_answers(run: _PushRun) -> str:
         run.acked_end = end
         if last and run.ref.kind == "agent_tree":
             record_committed_stat(run.machine_id, run.agent_slug, run.ref.value, ack)
+        if last and run.ack_out is not None:
+            size, mtime_ns = ack.get("size"), ack.get("mtime_ns")
+            if isinstance(size, int) and isinstance(mtime_ns, int) and not isinstance(size, bool):
+                run.ack_out["committed"] = {"size": size, "mtime_ns": mtime_ns}
         if end < run.size:
             await run.notify(end, run.size)
     if run.outstanding and any(f.done() for _c, f, _t, _e in list(run.outstanding)[1:]):
@@ -201,6 +238,7 @@ async def _push_reap_answers(run: _PushRun) -> str:
         # later answer with the oldest unanswered means that
         # frame was lost.
         run.failure = "a frame was never answered"
+        run.gave_up = True
         return FAILED
     return IDLE
 
@@ -270,8 +308,10 @@ async def _push_send_frame(run: _PushRun) -> str:
             return FAILED
         run.ready = False
         cid = str(uuid.uuid4())
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        fut.add_done_callback(lambda f, n=run.taking_n: run.on_answer(f, n))  # type: ignore[misc]  # mypy infers no type for a lambda with a default argument (checker limitation)
+        run.last_cid = cid
+        fut = landing.PushAck(loop=asyncio.get_running_loop())
+        fut.add_done_callback(lambda f, n=run.taking_n, last=run.idx == run.total_chunks - 1:
+                              run.on_answer(f, n, last))  # type: ignore[misc]  # mypy infers no type for a lambda with a default argument (checker limitation)
         run.mgr._pending_acks[cid] = (run.machine_id, fut, run.conn)
         token = _XferToken()
         msg = run.frame(run.idx, run.chunk)

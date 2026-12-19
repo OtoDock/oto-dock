@@ -1,4 +1,4 @@
-"""Chat snapshots (SHARING.md "Chat shares"): what a shared chat looks like
+"""Chat snapshots: what a shared chat looks like
 at the moment it was shared.
 
 A chat share is a copy, never a live view: the user and assistant text,

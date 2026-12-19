@@ -12,6 +12,9 @@ import { apiJson } from '../lib/http/apiJson'
 import type { McpRuntime } from '../lib/kinds/mcpRuntime'
 import type { McpRequestStatus } from '../lib/status/mcpRequest'
 
+/** A catalog list that could not be read and whose refusal says nothing. */
+export const CATALOG_UNREAD = 'Could not load the community list. Try again in a minute.'
+
 export interface CommunityMcpEntry {
   name: string
   label: string
@@ -43,12 +46,18 @@ export interface CommunityMcpEntry {
   // Who stands behind the entry, from the catalog; an untagged one reads
   // third-party (the proxy normalizes it).
   trust?: McpTrustTier
+  // What it does for a person, as agents and apps carry it: one or two short
+  // sentences and up to six icon rows. Absent until the catalog writes them.
+  summary?: string
+  highlights?: { icon: string; text: string }[]
+  // False when this OtoDock is older than the catalog's platform_min_version.
+  platform_compat_ok: boolean
   // Augmentation added by the proxy (local platform state).
   installed: boolean
   installed_version: string | null
   update_available: boolean
   // The catalog source moved: the Browse button cannot apply it, the MCP
-  // Servers page carries the switch (proxy COMMUNITY-MARKETPLACE.md).
+  // Servers page carries the switch.
   source_changed?: boolean
   // A git+ entry the catalog pins to a tag or a branch: the install from
   // the catalog refuses it, so no Update until the catalog pins a commit.
@@ -63,12 +72,6 @@ export interface CommunityMcpEntry {
 
 export type McpTrustTier = 'first-party' | 'maintained' | 'third-party'
 
-// The badge and its tooltip per tier.
-export const MCP_TRUST_TIERS: Record<McpTrustTier, { label: string; title: string }> = {
-  'first-party': { label: 'first-party', title: 'OtoDock writes or maintains this server.' },
-  maintained: { label: 'maintained', title: "The vendor's or a maintained project's own server, reviewed for the community list." },
-  'third-party': { label: 'third-party', title: 'A community package that follows its upstream project.' },
-}
 
 export interface CommunityMcpsResponse {
   registry_version: string
@@ -100,8 +103,9 @@ export function useCommunityMcps(enabled: boolean = true, agentSlug?: string) {
     : '/v1/community/mcps'
   return useQuery<CommunityMcpsResponse>({
     queryKey: ['community-mcps', agentSlug ?? null],
-    queryFn: () => apiFetch(url).then(r => r.json()),
+    queryFn: () => apiJson<CommunityMcpsResponse>(url, {}, CATALOG_UNREAD),
     enabled,
+    retry: false,
     staleTime: 30_000,
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
@@ -137,6 +141,11 @@ export interface CommunitySkillEntry {
   // The package bundles executable scripts/ content (registry-emitted;
   // absent on registries generated before 2026-08-27).
   has_scripts?: boolean
+  // The word the store groups it under; absent on a registry that has none.
+  group?: string
+  summary?: string
+  highlights?: { icon: string; text: string }[]
+  platform_compat_ok: boolean
   // Augmentation added by the proxy (local platform state).
   installed: boolean
   installed_version: string | null
@@ -154,6 +163,9 @@ export interface CommunitySkillsResponse {
   /** True when the skills registry could not be fetched AND no cache exists —
    *  the catalog degrades to an empty list instead of a 502. Render a banner. */
   catalog_unreachable: boolean
+  /** The sentence of a list OtoDock refused (with `catalog_unreachable`).
+   *  Absent on an older proxy. */
+  catalog_refused?: string | null
   skills: CommunitySkillEntry[]
 }
 
@@ -167,8 +179,9 @@ export function useCommunitySkills(enabled: boolean = true, agentSlug?: string) 
     : '/v1/community/skills'
   return useQuery<CommunitySkillsResponse>({
     queryKey: ['community-skills', agentSlug ?? null],
-    queryFn: () => apiFetch(url).then(r => r.json()),
+    queryFn: () => apiJson<CommunitySkillsResponse>(url, {}, CATALOG_UNREAD),
     enabled,
+    retry: false,
     staleTime: 30_000,
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
@@ -179,6 +192,10 @@ export function useCommunitySkills(enabled: boolean = true, agentSlug?: string) 
 // Install / Update — admin only
 // ---------------------------------------------------------------------------
 
+/** A catalog install job's states, named once: the cards compare through it. */
+export const CATALOG_JOB = { RUNNING: 'running', DONE: 'done', FAILED: 'failed' } as const
+export type CatalogJobState = (typeof CATALOG_JOB)[keyof typeof CATALOG_JOB]
+
 /**
  * A single admin catalog-install job (the unit the progress bar renders).
  * Keyed server-side by MCP name; surfaced via the installs poll below.
@@ -187,7 +204,7 @@ export interface CatalogInstallJob {
   name: string
   label: string
   runtime: McpRuntime | ''
-  status: 'running' | 'done' | 'failed'
+  status: CatalogJobState
   // fetch | prepare | install | image | start | finalize | done | failed
   phase: string
   pct: number

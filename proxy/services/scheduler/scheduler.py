@@ -13,13 +13,17 @@ The engine lives in the pieces this module assembles:
 * ``delivery.py``    — delegate result delivery and continuation wakes
 * ``firing.py``      — spawn spacing and the self-continuation fire
 * ``runner.py``      — _fire_task, _execute_task, _run_task (the frame) and
-  _run_task_body (the admitted run), _end_run (the stamp, then the stream's done)
+  _run_task_body (the admitted run)
+* ``run_end.py``    — the one end of a run: its row, its stream's done, its page, its report
 
 Consumers keep reading everything through this module (``from
-services.scheduler import scheduler``); the names below are re-exported for
-them and for the tests. A test that patches a private name patches the piece
-that defines it (``lanes._await_lane_quiescence``), never this facade: the
-pieces read their globals from their own module.
+services.scheduler import scheduler``); the functions, models and registries
+below are re-exported for them and for the tests. A constant is read from
+the piece that defines it (``lanes._DELEGATE_PREVIEW_CAP``), never through
+this facade: a copy here would not follow a change of the piece's own. A
+test that patches a private name patches the piece that defines it
+(``lanes._await_lane_quiescence``), never this facade: the pieces read
+their globals from their own module.
 """
 
 import asyncio
@@ -46,7 +50,6 @@ from services.scheduler.delivery import (  # noqa: F401
     redeliver_pending_wakes,
 )
 from services.scheduler.firing import (  # noqa: F401
-    _SKIP_AGING_GRACE,
     _continuation_cursors,
     _continuation_skip_counts,
     _fire_continuation,
@@ -56,13 +59,11 @@ from services.scheduler.firing import (  # noqa: F401
     wake_skips,
 )
 from services.scheduler.interactive import (  # noqa: F401
-    INTERACTIVE_TASK_MAX_S,
     _close_interactive_task_session,
     _InteractiveSessionDied,
     _run_interactive_task,
 )
 from services.scheduler.lanes import (  # noqa: F401
-    _DELEGATE_PREVIEW_CAP,
     _await_lane_quiescence,
     _collect_lane_output_since,
     _collect_task_output,
@@ -79,7 +80,6 @@ from services.scheduler.lanes import (  # noqa: F401
 from services.scheduler.runner import (  # noqa: F401
     _broadcast,
     _create_task_chat_row,
-    _end_run,
     _end_unstamped,
     _execute_task,
     _fire_task,
@@ -180,7 +180,6 @@ def stop() -> None:
 
 async def shutdown() -> None:
     """Cancel all running task asyncio.Tasks for graceful proxy shutdown."""
-    shared._shutting_down = True
     if not shared._running_tasks:
         logger.info("Scheduler shutdown: no running tasks")
         return
@@ -222,11 +221,11 @@ def _register_task(task: shared.TaskDefinition) -> None:
     job_id = f"task_{task.id}"
     task_tz = _resolve_task_tz(task)
 
-    # Trigger-only tasks don't get an APScheduler entry — they're fired by
-    # the trigger fire path (services/scheduler/trigger_manager.py). Storing them
-    # without an APScheduler job is the correct end state.
+    # A kind its own door fires gets no APScheduler entry: a trigger task
+    # (services/scheduler/trigger_manager.py), a delegate (its spawn) and a
+    # judge (its check). Storing them without a job is the correct end state.
     if not task_kinds.of(task).clocked:
-        logger.debug("Skipping APScheduler registration for trigger-only task: %s", task.id)
+        logger.debug("Skipping APScheduler registration for task %s: its kind has no timer", task.id)
         return
 
     if task.run_at:
@@ -285,19 +284,27 @@ def _register_task(task: shared.TaskDefinition) -> None:
     logger.info("Registered task: %s (agent=%s)", task.id, task.agent)
 
 
-def _delay_due(task: shared.TaskDefinition) -> datetime | None:
-    """When a ``delay_seconds`` task is due: its creation plus the delay, so
-    no boot gives an unfired task a new countdown. None for a task with no
-    creation yet (one being created now), whose delay counts from here."""
-    if task.delay_seconds is None or not task.created_at:
+def _created_at(task: shared.TaskDefinition) -> datetime | None:
+    """When the task's row was written (UTC for a stamp with no zone); None
+    for a task with no creation yet (one being created now) or a stamp that
+    does not parse."""
+    if not task.created_at:
         return None
     try:
         created = datetime.fromisoformat(task.created_at)
     except ValueError:
         return None
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    return created + timedelta(seconds=task.delay_seconds)
+    return created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+
+
+def _delay_due(task: shared.TaskDefinition) -> datetime | None:
+    """When a ``delay_seconds`` task is due: its creation plus the delay, so
+    no boot gives an unfired task a new countdown. None for a task with no
+    creation yet (one being created now), whose delay counts from here."""
+    if task.delay_seconds is None:
+        return None
+    created = _created_at(task)
+    return None if created is None else created + timedelta(seconds=task.delay_seconds)
 
 
 def _one_time_due(task: shared.TaskDefinition) -> datetime | None:
@@ -335,14 +342,89 @@ def due_in_downtime() -> list[shared.TaskDefinition]:
     return due
 
 
+#: How many of a clock's times a downtime's catch-up reads at most per task.
+_MISSED_STEPS_MAX = 100_000
+
+
+def _newest_missed(task: shared.TaskDefinition, since: datetime, now: datetime) -> datetime | None:
+    """The newest time a recurring task's clock named between ``since`` and
+    ``now``, and not before the task existed; None for none (or a clock that
+    does not parse)."""
+    created = _created_at(task)
+    if created is not None and created > since:
+        since = created
+    tz = _resolve_task_tz(task)
+    try:
+        trigger = (scheduler_triggers.build_interval_trigger(task.interval_seconds, task.created_at, tz)
+                   if task.interval_seconds is not None
+                   else scheduler_triggers.build_cron_trigger(task.schedule, tz))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    newest = None
+    when = trigger.get_next_fire_time(None, since)
+    for _ in range(_MISSED_STEPS_MAX):
+        if when is None or when > now:
+            break
+        newest = when
+        when = trigger.get_next_fire_time(when, when)
+    return newest
+
+
+def _ran_since(task_id: str, when: datetime) -> bool:
+    """Whether the task's newest started run began at ``when`` or later."""
+    runs = task_store.list_runs(limit=1, task_id=task_id)
+    started = (runs[0].get("started_at") or "") if runs else ""
+    try:
+        at = datetime.fromisoformat(started) if started else None
+    except ValueError:
+        return False
+    return at is not None and (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) >= when
+
+
+def missed_in_downtime() -> list[tuple[shared.TaskDefinition, datetime]]:
+    """The recurring tasks (a cron or an interval of a kind whose fire writes
+    a run row) whose clock named a time while the platform was down, each
+    with the newest such time: enabled, with no live run, not run since that
+    time. A recurring continuation writes no run row, so a fire it made just
+    before the platform went down could not be told apart: it waits for its
+    next time. None on a
+    boot that does not catch up (an unknown downtime, a restore, a downtime
+    past ``platform_marks.MAX_DOWNTIME``) and none in standalone mode (the
+    external scheduler owns the fires). Synchronous."""
+    from services.infra import platform_marks
+    since = platform_marks.boot().down_since
+    if since is None or config.SCHEDULER_MODE == "standalone":
+        return []
+    now = datetime.now(timezone.utc)
+    running = {r.get("task_id") for r in task_store.list_orphaned_runs()}
+    missed: list[tuple[shared.TaskDefinition, datetime]] = []
+    for row in task_store.list_dynamic_tasks(enabled_only=True):
+        if row["id"] in running or not (row.get("schedule") or row.get("interval_seconds") is not None):
+            continue
+        task = _row_to_task(row)
+        kind = task_kinds.of(task)
+        if not kind.clocked or kind.run_kind is None:
+            continue
+        when = _newest_missed(task, since, now)
+        if when is not None and not _ran_since(task.id, when):
+            missed.append((task, when))
+    return missed
+
+
 async def fire_downtime() -> int:
-    """Fire what came due in the downtime, once each (boot, after the
-    continue pass). Returns how many fired."""
+    """Fire what came due in the downtime (boot, after the continue pass): a
+    one-time task once, and a recurring task once for the newest of the
+    times it missed. Returns how many fired."""
     tasks = await asyncio.to_thread(due_in_downtime)
     for task in tasks:
         logger.info("Task %s came due while the platform was down: firing it now", task.id)
         await runner._fire_task(task)
-    return len(tasks)
+    missed = await asyncio.to_thread(missed_in_downtime)
+    for task, when in missed:
+        logger.info("Task %s missed its time of %s while the platform was down: firing it once now",
+                    task.id, when.isoformat())
+        await runner._fire_task(task)
+    return len(tasks) + len(missed)
 
 
 async def fire_held() -> int:
@@ -353,6 +435,50 @@ async def fire_held() -> int:
         if row and row.get("enabled", True):
             await runner._fire_task(_row_to_task(row))
     return len(held)
+
+
+#: When this process started: a row written since belongs to work under way.
+_PROCESS_STARTED = datetime.now(timezone.utc)
+
+
+def _written_before(row: dict, before: datetime) -> bool:
+    raw = row.get("created_at")
+    if raw is None:
+        return True
+    try:
+        when = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
+    except ValueError:
+        return True
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)) < before
+
+
+def _leftover_rows(before: datetime) -> list[str]:
+    """The delegate rows nothing runs or reports again. Synchronous."""
+    live = {r.get("task_id") for r in task_store.list_orphaned_runs()}
+    owed = {r.get("task_id") for r in task_store.owed_runs()}
+    return [r["id"] for r in task_store.list_dynamic_tasks()
+            if (r.get("task_type") or "") == task_kinds.DELEGATE and r.get("enabled")
+            and r["id"] not in live and r["id"] not in owed and _written_before(r, before)]
+
+
+def _remove_leftovers(before: datetime) -> int:
+    delegates = _leftover_rows(before)
+    for task_id in delegates:
+        task_store.delete_dynamic_task(task_id)
+        runner._drop_job(task_id)
+    return len(delegates)
+
+
+async def remove_leftovers(before: datetime | None = None) -> str:
+    """At every boot, the delegate rows nothing will run again: a delegate's
+    row goes with its run's end or its report's send, so one a stopped
+    process left with no live run and no report owed is removed. Rows
+    written since this process started are work under way and stay. A
+    deleted person's own rows are the offboarding's boot pass
+    (``offboarding_transfer.reconcile_at_boot``). Returns what it removed,
+    for the boot's log line."""
+    delegates = await asyncio.to_thread(_remove_leftovers, before or _PROCESS_STARTED)
+    return f"removed {delegates} of delegates" if delegates else ""
 
 
 def _row_to_task(row: dict) -> shared.TaskDefinition:
@@ -389,12 +515,14 @@ def _row_to_task(row: dict) -> shared.TaskDefinition:
         target_chat_id=row.get("target_chat_id"),
         max_runs=row.get("max_runs"),
         until_at=row.get("until_at"),
+        run_count=_col(row, "run_count", 0),
         # "" (the column default) means inherit — normalise to None so every
         # `override or default` consumer reads the same way.
         override_model=row.get("override_model") or None,
         override_execution_path=row.get("override_execution_path") or None,
         target_machine=row.get("target_machine") or "",
         spender_sub=row.get("spender_sub"),
+        role_cap=row.get("role_cap") or "",
         permission_mode=row.get("permission_mode") or "",
         notify_audience=row.get("notify_audience") or roles.VIEWER,
         app_id=row.get("app_id") or None,
@@ -582,15 +710,23 @@ async def trigger_task_now(task: shared.TaskDefinition, trigger_type: str = "man
     task was fired by a webhook trigger. Carries the normalised event data
     that downstream ``agent_context`` builder blocks resolve via
     ``${trigger.*}`` tokens. ``None`` for manual / scheduled fires.
+
+    Inside ``shared.started_at_most`` the run keeps the lower of the task's
+    stored role and that one.
     """
+    cap = shared.lower_cap(task.role_cap, shared._start_cap.get())
+    if cap != task.role_cap:
+        task = task.model_copy(update={"role_cap": cap})
     return await runner._execute_task(task, trigger_type=trigger_type,
                                trigger_source=trigger_source,
                                prompt_override=prompt_override,
                                trigger_payload=trigger_payload)
 
 
-async def add_dynamic_task(task: shared.TaskDefinition) -> str:
-    """Persist to DB + register with APScheduler live. Returns task.id."""
+async def add_dynamic_task(task: shared.TaskDefinition, *, attended_by_turn: bool = False) -> str:
+    """Persist to DB + register with APScheduler live. Returns task.id.
+    ``attended_by_turn``: the spawn route's stamp of a chat lane a person's
+    own turn delegated, in the row's one insert."""
     # Resolve task_type: explicit value wins; otherwise auto-derive.
     # Recurring = cron schedule OR interval_seconds. One-time = run_at/delay.
     task_type = task.task_type or task_kinds.derive(task.schedule, task.interval_seconds)
@@ -625,11 +761,13 @@ async def add_dynamic_task(task: shared.TaskDefinition) -> str:
         override_execution_path=task.override_execution_path,
         target_machine=task.target_machine or "",
         spender_sub=task.spender_sub,
+        role_cap=task.role_cap,
         permission_mode=task.permission_mode,
         notify_audience=task.notify_audience,
         app_id=task.app_id,
         app_handler=task.app_handler,
         checks=json.dumps(list(task.checks)) if task.checks else "",
+        attended_by_turn=attended_by_turn,
     )
     shared._dynamic_task_ids.add(task.id)
     # Hydrate the in-memory task with the DB-side timestamp so _register_task
@@ -703,6 +841,9 @@ async def resume_dynamic_task(task_id: str) -> bool:
         if refreshed and refreshed.get("enabled"):
             task = _row_to_task(refreshed)
             _register_task(task)
+            # A run the pause held starts with the task.
+            from services.scheduler import run_recovery
+            await run_recovery.start_held_runs(task_id)
     return True
 
 
@@ -744,11 +885,11 @@ async def update_dynamic_task(task_id: str, fields: dict) -> tuple[bool, str | N
     if not dyn:
         return False, None  # caller maps to 404
     # An app handler's row is kept in step with its manifest at every
-    # go-live (APPS.md "Handlers"); an edit here would turn it back into a
+    # go-live; an edit here would turn it back into a
     # prompt task on its next fire. Pause and resume stay open.
     if dyn.get("app_id"):
-        return False, ("this schedule comes from the app's manifest — change app.json "
-                       "and redeploy")
+        return False, ("this schedule comes from the app's app.json. Change it there "
+                       "and deploy again")
 
     payload = dict(fields)  # don't mutate caller's dict
 
@@ -810,6 +951,14 @@ async def update_dynamic_task(task_id: str, fields: dict) -> tuple[bool, str | N
         payload["task_type"] = task_kinds.ONE_TIME
 
     timing_changed = any(k in payload for k in _TIMING_FIELDS)
+    after = {**dyn, **payload}
+    if (any(k in payload for k in ("schedule", "run_at", "interval_seconds"))
+            and task_kinds.of(_row_to_task(after)).clocked
+            and not any(after.get(k) not in (None, "")
+                        for k in ("schedule", "run_at", "delay_seconds", "interval_seconds"))):
+        # A clocked row with no timing never fires again, and nothing says so.
+        return False, ("This task needs a schedule, an interval or a time to run at. "
+                       "Set one, or pause the task.")
 
     ok = await asyncio.to_thread(task_store.update_dynamic_task, task_id, payload)
     if not ok:
@@ -834,8 +983,8 @@ async def cancel_run(run_id: str) -> bool:
     """Cancel a running asyncio.Task. Callers of this function are user
     surfaces (run-cancel API / dashboard Stop), so the run is stamped
     user-cancelled — its delegate callback reports "user_interrupted". A run
-    no task drives because it waits for its replay or its reopen is stopped
-    by ``stranded_runs.stop``: Stop means stop."""
+    no task drives because it waits for its replay, its reopen or its start
+    is stopped by ``stranded_runs.stop``: Stop means stop."""
     t = shared._running_tasks.get(run_id)
     if t and not t.done():
         if not _ending_on_a_cancel(run_id):
@@ -853,10 +1002,13 @@ def platform_cancel_run(run_id: str, reason: str) -> bool:
     """Cancel a run the PLATFORM decided to stop (stall-reap, unusable
     session) — never a user action. The run is stamped failed with
     ``reason`` so the runs page distinguishes it from a user cancel.
+    ``reason`` is one short sentence a person reads: the run's row shows
+    it, its delegator reads ``failed: <reason>`` and a "Task failed" page
+    carries it. The caller logs its own code for the cancel.
 
     Returns True when a live scheduler task was cancelled. False means no
     scheduler task drives this run (e.g. a dashboard-driven continuation
-    turn on a task chat) — the caller stamps the row directly."""
+    turn on a task chat) — the caller ends the run through ``run_end.end``."""
     t = shared._running_tasks.get(run_id)
     if t and not t.done():
         if not _ending_on_a_cancel(run_id):

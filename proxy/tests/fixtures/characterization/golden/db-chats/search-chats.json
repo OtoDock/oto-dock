@@ -1,0 +1,231 @@
+{
+ "a backslash": [
+  {
+   "id": "c-gamma",
+   "match_message_id": "c-gamma#1",
+   "match_snippet": "path with quote's and a \u0002back\u0003\\\u0002slash\u0003: C:\\work",
+   "title": "Gamma",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  }
+ ],
+ "a dotted token": [
+  {
+   "id": "c-alpha",
+   "match_message_id": "c-alpha#2",
+   "match_snippet": "Done: \u0002config.env\u0003 now sets PORT; see dashboard_warmup.py as well",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "a long paste cut at a word": [
+  {
+   "id": "c-alpha",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "a long single word": [],
+ "a prefix": [
+  {
+   "id": "c-pinned",
+   "match_message_id": "c-pinned#1",
+   "match_snippet": "the pinned \u0002budget\u0003 item",
+   "title": "Pinned",
+   "updated_at": "2026-10-01T10:00:04+00:00"
+  },
+  {
+   "id": "c-delta",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Delta budget",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  },
+  {
+   "id": "c-beta",
+   "match_message_id": "c-beta#2",
+   "match_snippet": "The \u0002budget\u0003 is 40k for",
+   "title": "Beta notes",
+   "updated_at": "2026-10-01T10:00:02+00:00"
+  },
+  {
+   "id": "c-alpha",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "a quote": [
+  {
+   "id": "c-gamma",
+   "match_message_id": "c-gamma#1",
+   "match_snippet": "path with \u0002quote\u0003's and a back\\slash: C:\\work",
+   "title": "Gamma",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  }
+ ],
+ "a stop word": [],
+ "a version": [
+  {
+   "id": "c-alpha",
+   "match_message_id": "c-alpha#1",
+   "match_snippet": "Please draft the config.env changes for release \u00021.8.0\u0003",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "a word": [
+  {
+   "id": "c-pinned",
+   "match_message_id": "c-pinned#1",
+   "match_snippet": "the pinned \u0002budget\u0003 item",
+   "title": "Pinned",
+   "updated_at": "2026-10-01T10:00:04+00:00"
+  },
+  {
+   "id": "c-delta",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Delta budget",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  },
+  {
+   "id": "c-beta",
+   "match_message_id": "c-beta#2",
+   "match_snippet": "The \u0002budget\u0003 is 40k for",
+   "title": "Beta notes",
+   "updated_at": "2026-10-01T10:00:02+00:00"
+  },
+  {
+   "id": "c-alpha",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "a word in a title only": [
+  {
+   "id": "c-delta",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Delta budget",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  }
+ ],
+ "a word the parser splits": [
+  {
+   "id": "c-alpha",
+   "match_message_id": "c-alpha#2",
+   "match_snippet": "Done: config.env now sets PORT; see \u0002dashboard_warmup.py\u0003 as well",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "blank": [],
+ "budget, a task owner": [],
+ "budget, another agent": [
+  {
+   "id": "c-elsewhere",
+   "match_message_id": "c-elsewhere#1",
+   "match_snippet": "\u0002budget\u0003 elsewhere",
+   "title": "Elsewhere",
+   "updated_at": "2026-10-01T10:00:05+00:00"
+  }
+ ],
+ "budget, another person": [
+  {
+   "id": "c-theirs",
+   "match_message_id": "c-theirs#1",
+   "match_snippet": "their \u0002budget\u0003",
+   "title": "Theirs",
+   "updated_at": "2026-10-01T10:00:06+00:00"
+  }
+ ],
+ "budget, one row": [
+  {
+   "id": "c-pinned",
+   "match_message_id": "c-pinned#1",
+   "match_snippet": "the pinned \u0002budget\u0003 item",
+   "title": "Pinned",
+   "updated_at": "2026-10-01T10:00:04+00:00"
+  }
+ ],
+ "budget, pinned": [
+  {
+   "id": "c-pinned",
+   "match_message_id": "c-pinned#1",
+   "match_snippet": "the pinned \u0002budget\u0003 item",
+   "title": "Pinned",
+   "updated_at": "2026-10-01T10:00:04+00:00"
+  }
+ ],
+ "budget, pinned by another": [],
+ "budget, the pool": [
+  {
+   "id": "p-worker",
+   "match_message_id": "p-worker#1",
+   "match_snippet": "worker \u0002budget\u0003",
+   "title": "Pool worker",
+   "updated_at": "2026-10-01T10:00:02+00:00"
+  },
+  {
+   "id": "p-plain",
+   "match_message_id": "p-plain#1",
+   "match_snippet": "pool \u0002budget\u0003",
+   "title": "Pool plain",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "budget, the pool, below the editor": [
+  {
+   "id": "p-plain",
+   "match_message_id": "p-plain#1",
+   "match_snippet": "pool \u0002budget\u0003",
+   "title": "Pool plain",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "no match": [],
+ "punctuation around a word": [
+  {
+   "id": "c-pinned",
+   "match_message_id": "c-pinned#1",
+   "match_snippet": "the pinned \u0002budget\u0003 item",
+   "title": "Pinned",
+   "updated_at": "2026-10-01T10:00:04+00:00"
+  },
+  {
+   "id": "c-delta",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Delta budget",
+   "updated_at": "2026-10-01T10:00:03+00:00"
+  },
+  {
+   "id": "c-beta",
+   "match_message_id": "c-beta#2",
+   "match_snippet": "The \u0002budget\u0003 is 40k for",
+   "title": "Beta notes",
+   "updated_at": "2026-10-01T10:00:02+00:00"
+  },
+  {
+   "id": "c-alpha",
+   "match_message_id": null,
+   "match_snippet": "",
+   "title": "Alpha budget review",
+   "updated_at": "2026-10-01T10:00:01+00:00"
+  }
+ ],
+ "two words": [
+  {
+   "id": "c-beta",
+   "match_message_id": "c-beta#2",
+   "match_snippet": "The \u0002budget\u0003 is \u000240k\u0003 for",
+   "title": "Beta notes",
+   "updated_at": "2026-10-01T10:00:02+00:00"
+  }
+ ]
+}

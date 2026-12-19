@@ -179,10 +179,10 @@ def _in_the_open_wake_turn(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_wake_turn_silent_past_a_settle_slice_is_read_to_its_result(monkeypatch):
-    """The incident: the wake turn's tool is silent for several settle
-    slices. Every event of the wake turn reaches the consumer, the review
-    is noted at the wake turn's result and never at its init, and the
-    stream ends only after that result."""
+    """The wake turn's tool is silent for several settle slices. Every
+    event of the wake turn reaches the consumer, the review is noted at
+    the wake turn's result and never at its init, and the stream ends
+    only after that result."""
     layer, info, turn = _in_the_open_wake_turn(monkeypatch)
     _main, _completion, _head, wake_tail = _script()
     try:

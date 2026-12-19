@@ -24,6 +24,8 @@ import json
 
 _ROLE_USER = "user"
 _in_flight: dict[str, str] = {}
+# The person each key turn in flight is sent by.
+_in_flight_person: dict[str, str] = {}
 # The sessions a key's turn ran on, oldest first (bounded: a session gone with
 # no close of its own leaves its mark until the bound drops it).
 _marked: dict[str, None] = {}
@@ -33,9 +35,15 @@ _MARKED_MAX = 1024
 _own_chat: contextvars.ContextVar[str] = contextvars.ContextVar("key_turn_chat", default="")
 
 
-def hold(chat_id: str, request_id: str) -> None:
+def hold(chat_id: str, request_id: str, person: str) -> None:
     _in_flight[chat_id] = request_id
+    _in_flight_person[chat_id] = person
     _own_chat.set(chat_id)
+
+
+def held_person(chat_id: str) -> str | None:
+    """The person whose key's turn holds the chat, None when none does."""
+    return _in_flight_person.get(chat_id) if chat_id in _in_flight else None
 
 
 def taken_by_another(chat_id: str) -> bool:
@@ -46,6 +54,7 @@ def taken_by_another(chat_id: str) -> bool:
 def release(chat_id: str, request_id: str) -> None:
     if _in_flight.get(chat_id) == request_id:
         _in_flight.pop(chat_id, None)
+        _in_flight_person.pop(chat_id, None)
 
 
 def held_row(chat_id: str, row: dict) -> bool:

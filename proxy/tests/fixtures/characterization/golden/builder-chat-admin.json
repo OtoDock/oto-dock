@@ -47,6 +47,7 @@
     "force_config": true,
     "memory_agent_enabled": true,
     "memory_user_enabled": true,
+    "persona_parts": "",
     "platform_role": "admin",
     "session_id": "s-chat",
     "task_type": "",
@@ -256,7 +257,8 @@
      "slug": "char-agent",
      "team_account": false,
      "team_account_floor": "editor",
-     "updated_at": "<stamp>"
+     "updated_at": "<stamp>",
+     "weekly_persona_update": true
     },
     "model": "claude-char-1",
     "sticky_scope": "local:/char/.claude"

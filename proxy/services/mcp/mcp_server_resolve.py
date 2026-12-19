@@ -8,13 +8,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from auth.session_token import CALLBACK_JWT_SENTINEL_BEARER, SESSION_JWT_SENTINEL_BEARER
+from auth.session_token import SESSION_JWT_SENTINEL_BEARER
 from core.config import deployment
+from core.session.visibility import SCOPE_USER
 from services.mcp import mcp_manifest_types as _mt
 from services.mcp.mcp_manifest_store import effective_config
 from services.mcp.mcp_manifest_types import McpManifest
 from services.mcp.mcp_templating import _resolve_template
-from services.oauth.credential_resolver import choice_kw
+from services.oauth.credential_resolver import INFRA, choice_kw
 from storage.mcp import mcp_store
 
 if TYPE_CHECKING:  # the gateway's types; the module is reached at call time
@@ -26,6 +27,28 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Runtime Config Generation
 # ---------------------------------------------------------------------------
+
+
+# (tool, fields) a process has already told the log of: a session build runs
+# this every time, and an upgraded install may keep the field for long.
+_left_behind_told: set[tuple[str, tuple[str, ...]]] = set()
+
+
+def declared_values(manifest, stored: list[dict]) -> list[dict]:
+    """The stored field values of a manifest's instances, each with only the
+    fields the manifest declares: the one way a stored value leaves for a tool
+    (the env delivery, the config file, a re-adopted session). A field a newer
+    version dropped keeps its stored value, and the exit swaps declared keys
+    alone, so an undeclared secret would reach the session as it is. A process
+    logs one line for each tool and each set of fields left out, never a
+    value."""
+    declared = {f.key for f in manifest.instances.fields}
+    dropped = tuple(sorted({k for values in stored for k in values} - declared))
+    if dropped and (manifest.name, dropped) not in _left_behind_told:
+        _left_behind_told.add((manifest.name, dropped))
+        logger.warning("%s: stored fields its manifest does not declare stay behind: %s",
+                       manifest.name, ", ".join(dropped))
+    return [{k: v for k, v in values.items() if k in declared} for values in stored]
 
 
 def _generate_instance_config_file(
@@ -53,8 +76,7 @@ def _generate_instance_config_file(
         return None
 
     config_data = []
-    for inst in instances:
-        entry = dict(inst["field_values"])
+    for entry in declared_values(manifest, [inst["field_values"] for inst in instances]):
         if inst_cfg.transform == "ssh_hosts":
             entry = _transform_ssh_host(
                 entry, manifest, username=username, user_role=user_role,
@@ -241,8 +263,8 @@ def env_instance_values(manifest, agent_name: str) -> dict[str, str]:
     akr = hosted.api_key_relay if hosted else None
     if chosen.get("hosted_mode") == "hosted" and akr and akr.available:
         return {}
-    return {str(k): "" if v is None else str(v)
-            for k, v in (chosen.get("field_values") or {}).items()}
+    (values,) = declared_values(manifest, [chosen.get("field_values") or {}])
+    return {str(k): "" if v is None else str(v) for k, v in values.items()}
 
 
 def _gateway_bearer_source(
@@ -283,6 +305,28 @@ def _gateway_bearer_source(
     extra = raw.get("extra") or {}
     preferred = str(extra.get("preferred_bearer") or "") if isinstance(extra, dict) else ""
     return TokenRef(str(token_dir), ref.label, preferred), None
+
+
+def refused_sentence(manifest: McpManifest, *, token: bool, persons_own: bool, admins: bool = False) -> str:
+    """What a session reads when the tool's server refuses the credential the
+    gateway added: the tool and who can fix it, by the credential's kind (an
+    admin's key, a person's own key or account, the agent's own), never an
+    account, a person or a value."""
+    tool = manifest.label or manifest.name
+    if admins:
+        return f"{tool} refused its key. An admin can enter a new one in Admin, MCP Servers."
+    if persons_own and token:
+        return (f"{tool} refused the connected account. The person who connected it can connect it "
+                "again in User Settings, Integrations.")
+    if persons_own:
+        return (f"{tool} refused the saved key. The person who saved it can paste a new one in "
+                "User Settings, Integrations.")
+    another = "A manager can add another account in Agent Settings, MCPs."
+    if token:
+        return (f"{tool} refused the agent's account. The account's owner can connect it again in User "
+                f"Settings, Integrations. {another}")
+    return (f"{tool} refused the agent's key. The key's owner can paste a new one in User Settings, "
+            f"Integrations. {another}")
 
 
 def gateway_entry(
@@ -369,10 +413,17 @@ def gateway_entry(
                                       **choice_kw(account_choices))
             except CredentialUnavailable as why:
                 return None, f"{manifest.label}: {why}"
+            # An installation's token (its folder ``_app``) has remedies of its
+            # own (``credential_resolver.reconnect_wording``).
+            from storage.identity import oauth_app_kinds
+            installation = token_ref is not None and (
+                Path(token_ref.token_dir).name == oauth_app_kinds.APP_TOKEN_DIR)
             cred = GatewayCredential(
                 upstream=origin, path=path, allowlist_key=allowlist_key,
                 token_ref=token_ref, proxy_local=proxy_local, manifest=manifest.name,
                 reach=reach.to_dict() if reach is not None else None, **_door_kind(manifest, proxy_local),
+                refused="" if installation else refused_sentence(
+                    manifest, token=True, persons_own=bool(user_sub) and task_scope == SCOPE_USER),
             )
         else:
             allowlist_key = manifest.name
@@ -383,11 +434,15 @@ def gateway_entry(
                     f"{manifest.label}: no {key} value is set for this session; enter "
                     "it in Settings > Integrations or ask an admin"
                 )
+            admins = manifest.credentials.type == INFRA or (
+                manifest.instances is not None and key in {f.key for f in manifest.instances.fields})
             cred = GatewayCredential(
                 upstream=origin, path=path, allowlist_key=allowlist_key,
                 header=str(cast("dict", header_block).get("name") or ""), prefix="", value=value,
                 proxy_local=proxy_local, manifest=manifest.name, value_from=key,
                 **_door_kind(manifest, proxy_local),
+                refused=refused_sentence(manifest, token=False, admins=admins,
+                                         persons_own=bool(user_sub) and task_scope == SCOPE_USER),
             )
 
         allow_host = "localhost" if proxy_local else host
@@ -396,10 +451,7 @@ def gateway_entry(
                 "MCP %s left out of the session: host %s is not on the bearer "
                 "allowlist for %s", manifest.name, host, allowlist_key,
             )
-            return None, (
-                f"{manifest.label}: the host {host} is not approved for {allowlist_key}; "
-                "an admin can approve it in Admin > Security"
-            )
+            return None, f"{manifest.label}: {bearer_allowlist.host_not_approved(host, allowlist_key)}"
 
     entry["url"] = entry_url(srv_key, path)
     headers = dict(entry.get("headers") or {})
@@ -415,36 +467,6 @@ def _door_kind(manifest: McpManifest, proxy_local: bool) -> dict[str, Any]:
     if not (proxy_local and _mt.is_container(manifest.server)):
         return {}
     return {"kind": CONTAINER, "callbacks": bool(manifest.server.proxy_callbacks)}
-
-
-def _inject_session_jwt_sentinel(
-    entry: dict[str, Any], manifest: McpManifest
-) -> dict[str, Any]:
-    """Mark a Docker/HTTP MCP that calls back to the proxy hooks (manifest
-    ``server.proxy_callbacks``; today only file-tools) with a sentinel
-    ``Authorization`` bearer.
-
-    A shared Docker MCP container can't hold a session-scoped credential in its
-    env the way a per-session stdio MCP does, so instead it receives a
-    per-session JWT as a request header. The session_id isn't known at config-
-    build time (it's bound per-layer for pre-warmed sessions), so we set a
-    sentinel here that each per-layer ``?session_id=`` injection site
-    (cli/codex/direct/remote) swaps for the callback kind once the
-    session_id is known. A credentialed entry carries the session sentinel
-    from ``gateway_entry`` instead: the gateway route takes the session's
-    own token.
-
-    No-op for: MCPs that don't opt in, stdio entries (no ``url``), or entries
-    that already carry an ``Authorization`` header. Returns the
-    (possibly-mutated) entry.
-    """
-    if (
-        manifest.server.proxy_callbacks
-        and entry.get("url")
-        and not entry.get("headers", {}).get("Authorization")
-    ):
-        entry.setdefault("headers", {})["Authorization"] = CALLBACK_JWT_SENTINEL_BEARER
-    return entry
 
 
 def _origin_host(origin: str) -> str:

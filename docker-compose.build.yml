@@ -56,3 +56,11 @@ services:
       args:
         - PYTHON_IMAGE
         - OTODOCK_VERSION
+
+  render-browser:
+    pull_policy: build
+    build:
+      context: ./render-browser
+      args:
+        - PYTHON_IMAGE
+        - OTODOCK_VERSION

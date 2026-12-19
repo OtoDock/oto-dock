@@ -39,6 +39,7 @@ export default function SubagentInfo({ description, subagentType, isActive, fail
   return (
     <div className={`my-1.5 rounded-card ${accent.bg} text-xs ${accent.text} overflow-hidden`}>
       <div
+        data-copy="skip"
         className={`flex items-center gap-2 py-1.5 px-2 ${expandable ? 'cursor-pointer hover:bg-surface-hover' : ''}`}
         onClick={expandable ? () => setExpanded(!expanded) : undefined}
       >

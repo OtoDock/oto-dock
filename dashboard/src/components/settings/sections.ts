@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react'
 import {
-  IconBell, IconBolt, IconChart, IconChats, IconChip, IconClipboardList, IconClock,
+  IconApps, IconBell, IconBolt, IconChart, IconChats, IconChip, IconClipboardList, IconClock,
   IconDesktop, IconFlag, IconGear, IconInbox, IconLink, IconOverview, IconPhone,
   IconPuzzle, IconShare, IconShieldCheck, IconSliders, IconSparkles, IconSpeaker,
   IconUser, IconUsers, type NavIconProps,
@@ -45,6 +45,8 @@ export function adminSections(opts: {
     { label: 'Users', path: `${b}/users`, icon: IconUsers },
     { label: 'Usage', path: `${b}/usage`, icon: IconChart },
     { label: 'MCP Servers', path: `${b}/mcp-servers`, icon: IconPuzzle },
+    // Every agent's apps from the community catalog, with their updates.
+    { label: 'Community Apps', path: `${b}/community-apps`, icon: IconApps },
     { label: 'Skills', path: `${b}/skills`, icon: IconSparkles },
     { label: 'MCP Requests', path: `${b}/mcp-requests`, icon: IconInbox, badge: opts.pendingMcpRequests },
     // Hidden when this build ships without the remote-machines feature.
@@ -67,9 +69,11 @@ export function agentSections(name: string, canManage: boolean, canEdit = canMan
     { label: 'Overview', path: `${b}/overview`, icon: IconOverview, index: true },
     { label: 'MCPs', path: `${b}/mcps`, icon: IconPuzzle, visible: canManage },
     { label: 'Skills', path: `${b}/skills`, icon: IconSparkles, visible: canManage },
+    // The apps it has from the community catalog, with their updates.
+    { label: 'Apps', path: `${b}/apps`, icon: IconApps, visible: canManage },
     { label: 'Configuration', path: `${b}/config`, icon: IconSliders, visible: canManage },
     // Everyone sees the offered checks and the verdicts they may see;
-    // managers create and edit the agent's (CHECKS.md).
+    // managers create and edit the agent's.
     { label: 'Checks', path: `${b}/checks`, icon: IconShieldCheck },
     // Monitoring: read-only operational views. Conversations are the phone
     // conversations of outside people and the people who reached the agent,

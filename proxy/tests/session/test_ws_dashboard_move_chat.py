@@ -234,19 +234,23 @@ class TestMoveChatHappyPath:
 _LOCK = "This chat is running on Ann's computer."
 
 
-def _locked_connection(monkeypatch, cid, slug, *, user_sub="user-bob"):
+def _locked_connection(monkeypatch, cid, slug, *, user_sub="user-bob", may_open=True):
     """A socket-less dashboard connection of ``user_sub`` on ``cid``, with the
-    chat locked for everyone but Ann (the machine's owner)."""
+    chat locked for everyone but Ann (the machine's owner). ``may_open``:
+    whether this person may open the chat at all."""
+    from core.session import visibility
     from services.remote import chat_move
     from ws import dashboard_chat_move
     from ws.dashboard import DashboardConnection
     monkeypatch.setattr(chat_move, "lock_sentence",
                         lambda chat, sub: "" if sub == "user-ann" else _LOCK)
+    monkeypatch.setattr(visibility, "can_access_chat", lambda viewer, chat: may_open)
     dashboard_chat_move._lock_cache.clear()
     conn = DashboardConnection.__new__(DashboardConnection)
     conn.user_sub = user_sub
     conn.user = {"role": "member", "username": user_sub}
     conn.user_role = "member"
+    conn.user_agents, conn.agent_roles = [slug], {slug: "editor"}
     conn.chat_id = cid
     conn.agent_name = slug
     conn.session_id = "sid-locked"
@@ -283,6 +287,37 @@ class _Pump:
 
 
 class TestTheLockOnEveryDrivePath:
+    def test_a_person_who_may_not_open_the_chat_is_never_told_where_it_runs(self, temp_db, monkeypatch):
+        """The gate and the dispatcher: the door's own rule answers, and no
+        hand-over is started for that person."""
+        from services.remote import chat_move
+        from ws import dashboard_chat_move
+        slug = make_test_agent()
+        cid = _make_chat(slug, user_sub="user-ann")
+        handed: list = []
+
+        async def _hand_over(chat_id, *, asker):
+            handed.append(chat_id)
+
+        async def go():
+            eve = _locked_connection(monkeypatch, cid, slug, user_sub="user-eve", may_open=False)
+            monkeypatch.setattr(chat_move, "hand_over", _hand_over)
+            assert await dashboard_chat_move.drive_refusal(eve, cid) == ""
+            assert await dashboard_chat_move.before_drive(eve, cid) is True
+            assert eve.sent == [] and handed == []
+            refused = []
+
+            async def _handler(msg):
+                refused.append("its own rule")
+            eve._on_mode_change = _handler
+            eve._turn_refused = lambda spec, msg: _no()
+            await eve._dispatch_client_message({"type": "mode_change", "mode": "plan", "chat_id": cid})
+            assert refused == ["its own rule"] and eve.sent == []
+
+        async def _no():
+            return False
+        asyncio.run(go())
+
     def test_the_gate_answers_with_the_lock_and_lets_the_owner_through(self, temp_db, monkeypatch):
         slug = make_test_agent()
         cid = _make_chat(slug, user_sub="user-ann")
@@ -317,9 +352,16 @@ class TestTheLockOnEveryDrivePath:
         asyncio.run(go())
 
     def test_the_mid_stream_actions_and_cancel_queued_are_refused(self, temp_db, monkeypatch):
+        from storage import database as task_store
         from ws.dashboard_dispatch import StreamCtx
         slug = make_test_agent()
         cid = _make_chat(slug, user_sub="user-ann")
+        # A press the press's reader takes as a press, so the lock answers it.
+        actions = task_store.canonical_actions_json(
+            [{"id": "go", "label": "Go", "type": "send_prompt", "prompt": "Go"}])
+        app = task_store.upsert_app(slug, "", None, "brief", title="Brief",
+                                    rel_path="workspace/apps/brief.html", actions_json=actions)
+        assert task_store.approve_app_actions(app["id"], task_store.actions_sig(actions), "user-admin")
 
         async def go():
             bob = _locked_connection(monkeypatch, cid, slug)
@@ -329,7 +371,7 @@ class TestTheLockOnEveryDrivePath:
                 {"type": "artifact_interaction", "chat_id": cid, "token": "t-1",
                  "title": "x", "payload": {}}, stream=stream)
             await bob._on_app_action(
-                {"type": "app_action", "chat_id": cid, "app_id": "a-1", "action_id": "go"},
+                {"type": "app_action", "chat_id": cid, "app_id": app["id"], "action_id": "go"},
                 stream=stream)
             await bob._on_cancel_queued({"type": "cancel_queued", "queue_id": "q-1"},
                                         stream=stream)

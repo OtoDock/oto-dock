@@ -24,15 +24,17 @@ from services.engines.pool_bindings import (
 )
 from services.engines.pool_rests import (
     _THROTTLE_COOLDOWN_S,
+    _is_throttled,
     _rest_account,
+    _rest_scope,
+    _scope_resting,
     _scoped_rests,
+    _unexplained,
+    clear_rests_with_headroom,
     throttle_cooldown_for,
 )
 from services.engines.pool_state import (
     _session_binding_ctx,
-)
-from services.engines.pool_writer import (
-    _queue_write,
 )
 from storage.billing import subscription_store
 
@@ -59,14 +61,32 @@ def mark_subscription_throttled(session_id: str, *, cooldown_s: int = _THROTTLE_
     sessions included, instead of erroring until the account's window resets.
     An overload nudge deliberately doesn't (see ``_throttled_hard``)."""
     sub_id = get_session_subscription(session_id)
-    if not sub_id:
-        return
+    if sub_id:
+        _throttle(sub_id, cooldown_s, read=True)
+
+
+def _throttle(sub_id: str, cooldown_s: int, *, read: bool) -> None:
+    """Rest the account ``cooldown_s``, the rebalance scheduled for a real
+    limit, and one reading of the account asked when ``read`` (the pool's
+    memory alone when not: ``_rest_from_memory``)."""
     hard = cooldown_s >= _THROTTLE_COOLDOWN_S
     if _rest_account(sub_id, time.time() + cooldown_s, hard=hard):
         logger.info("Pool: throttled subscription %s for %ss (limit hit)", sub_id[:8], cooldown_s)
     if hard:
-        _read_after_limit(sub_id)
+        if read:
+            _read_after_limit(sub_id)
         schedule_rebalance("provider limit")
+
+
+def _rest_from_memory(session_id: str) -> None:
+    """The account's usual cooldown for a refusal whose rest the store could
+    not decide in time (``follow_ending``): the session's live binding, no
+    read of the store, no reading asked (the tick asks it, the rest waits on
+    one). Nothing for a session the pool's memory does not bind."""
+    from services.engines.pool_state import _session_subscriptions
+    sub_id = _session_subscriptions.get(session_id)
+    if sub_id:
+        _throttle(sub_id, _THROTTLE_COOLDOWN_S, read=False)
 
 
 def _read_after_limit(sub_id: str) -> None:
@@ -87,10 +107,11 @@ def rest_after_limit(session_id: str, ending, err_msg: str = "") -> None:
       account; a model family's window (``scoped:<scope key>``) rests it for
       spawns of that scope only (``usage_scope_key``), other models keep
       using it;
-    * any other typed limit ending (no window, no reset, an unknown window):
-      the usual cooldown (``_THROTTLE_COOLDOWN_S``);
-    * no typed ending: the error text's class (``throttle_cooldown_for``: a
-      limit the usual cooldown, a transient overload the brief nudge).
+    * any other typed limit ending (no window, no reset, an unknown window)
+      and a limit read from the error text: a refusal nothing explains
+      (``rest_unexplained``);
+    * any other error: the error text's class (``throttle_cooldown_for``: a
+      transient overload or outage the brief nudge).
 
     Every eligible account resting still falls back to the one that frees
     first (``_select``), so a single-account install shows the vendor's own
@@ -98,11 +119,28 @@ def rest_after_limit(session_id: str, ending, err_msg: str = "") -> None:
     from core.events import turn_ending
     if ending is not None and ending.reason == turn_ending.LIMIT:
         if not _rest_until_reset(session_id, ending):
-            mark_subscription_throttled(session_id)
+            rest_unexplained(session_id, getattr(ending, "window", "") or "")
         return
     cooldown = throttle_cooldown_for(err_msg)
-    if cooldown:
+    if cooldown and cooldown >= _THROTTLE_COOLDOWN_S:
+        rest_unexplained(session_id)
+    elif cooldown:
         mark_subscription_throttled(session_id, cooldown_s=cooldown)
+
+
+def rests_at_once(session_id: str, ending, err_msg: str) -> bool:
+    """Whether ``rest_after_limit`` rests the account from the pool's memory
+    alone, so the pump may take it on the loop before any await: a limit
+    ending that names a declared window with a reset ahead, or an error the
+    text's class rests briefly or not at all. A refusal nothing explains
+    reads the session's model from its chat, off the loop."""
+    from core.events import turn_ending
+    if ending is not None and ending.reason == turn_ending.LIMIT:
+        window = getattr(ending, "window", "") or ""
+        reset = _iso_epoch(getattr(ending, "resets_at", "") or "")
+        return (bool(window) and reset is not None and reset > time.time()
+                and _window_length_s(session_id, window) is not None)
+    return (throttle_cooldown_for(err_msg) or 0) < _THROTTLE_COOLDOWN_S
 
 
 def _iso_epoch(value: str) -> float | None:
@@ -161,7 +199,8 @@ def _rest_until_reset(session_id: str, ending) -> bool:
         scope = window[len("scoped:"):]
         if not scope:
             return False
-        _rest_scope(sub_id, scope, until, now)
+        if _rest_scope(sub_id, scope, until, now):
+            _log_scope_rest(sub_id, scope, until, now)
     elif _rest_account(sub_id, until, window=window, hard=True):
         logger.info("Pool: subscription %s rests until its %s window "
                     "resets (%ss, usage limit)",
@@ -171,16 +210,114 @@ def _rest_until_reset(session_id: str, ending) -> bool:
     return True
 
 
-def _rest_scope(sub_id: str, scope: str, until: float, now: float) -> None:
-    """Rest the account for spawns of one model family's scope until ``until``."""
-    held = _scoped_rests.get((sub_id, scope))
-    if held is None or held[0] < until:
-        _scoped_rests[(sub_id, scope)] = (until, now)
-        _queue_write("saving a rest", subscription_store.save_rest,
-                     sub_id, scope, until, now, "", False)
+def _log_scope_rest(sub_id: str, scope: str, until: float, now: float) -> None:
     logger.info("Pool: subscription %s rests for %s until its window "
                 "resets (%ss, usage limit)",
                 sub_id[:8], scope, int(until - now))
+
+
+def _session_family(session_id: str) -> str:
+    """The scope key of the session's one model on its engine (the engine's
+    ``usage_scope_key``: the per-model window a refusal of it counts
+    against), "" for none. The model is the chat's (``_scope_facts``), so it
+    reads the database: off the loop."""
+    from services.engines.pool_select import _scope_facts, _scope_key
+    ctx = _session_binding_ctx.get(session_id)
+    models = _scope_facts([session_id]).models
+    return _scope_key(ctx[0] if ctx else None, next(iter(models))) if len(models) == 1 else ""
+
+
+def rest_unexplained(session_id: str, window: str = "") -> None:
+    """A refusal no reading explains yet rests the smallest thing that is
+    true: the account for the session's own model family alone, for the
+    usual cooldown, marked unexplained (``_unexplained``), so a later reading
+    of the account may widen or lengthen it (``settle_rests``). The whole
+    account rests instead, as for any refusal before, when the ending names
+    an account-wide window (``window``: not empty and not a model's), when
+    the session has no family, and when the platform polls no windows of
+    the account (``subscription_windows.polled``: a key, the relay, a local
+    endpoint, the setting off), since nothing could then widen the family's
+    rest. A session's row that names no window or a model's window costs
+    one family's cooldown. A fault of the store at these reads is no family:
+    the account rests, as for any refusal before. Synchronous: the DB
+    executor."""
+    sub_id = get_session_subscription(session_id)
+    if not sub_id:
+        return
+    named_account = bool(window) and not window.startswith("scoped:")
+    try:
+        family = "" if named_account else _session_family(session_id)
+        row = subscription_store.get_subscription(sub_id) if family else None
+    except psycopg.Error:
+        logger.info("Pool: subscription %s: the store did not answer for a refusal, the account rests",
+                    sub_id[:8])
+        family, row = "", None
+    if not (family and row and _windows.polled(row)):
+        mark_subscription_throttled(session_id)
+        return
+    now = time.time()
+    if _rest_scope(sub_id, family, now + _THROTTLE_COOLDOWN_S, now, unexplained=True):
+        logger.info("Pool: subscription %s rests for %s for %ss (a refusal its reading "
+                    "does not explain yet)", sub_id[:8], family, _THROTTLE_COOLDOWN_S)
+    _read_after_limit(sub_id)
+    schedule_rebalance("provider limit")
+
+
+def settle_rests(sub_id: str, reading) -> None:
+    """What a window reading of the account does to its rests
+    (``subscription_windows.record``, the poll and an in-band sample
+    alike): it ends the rests it shows with headroom
+    (``clear_rests_with_headroom``), and it adds to each refusal no reading
+    had explained that still runs and that it was observed after
+    (``_unexplained``; an ended rest is dropped, never revived). An
+    account-wide window full (100 % or reached) whose reset is ahead of the
+    clock widens the rest to the account until that reset, bounded by the
+    window's declared length; the rested family's own window full with a
+    reset ahead lengthens that rest until its reset. Anything else leaves
+    the cooldown: a reading never ends or narrows such a rest. Never raises:
+    from worker threads."""
+    try:
+        clear_rests_with_headroom(sub_id, reading)
+        _add_to_unexplained(sub_id, reading)
+    except Exception:  # a reading's rest step never cuts the poll pass
+        logger.exception("Pool: settling the rests of subscription %s failed", sub_id[:8])
+
+
+def _add_to_unexplained(sub_id: str, reading) -> None:
+    observed = reading.observed_at.timestamp()
+    waiting = [scope for (sub, scope), rested_at in list(_unexplained.items())
+               if sub == sub_id and observed > rested_at
+               and (_scope_resting(sub, scope) if scope else _is_throttled(sub))]
+    if not waiting:
+        return
+    now = time.time()
+    key = _account_window_full(reading)
+    win = reading.windows.get(key) if key else None
+    reset = win.resets_at.timestamp() if win is not None and win.resets_at is not None else None
+    if key and reset is not None and reset > now:
+        spec = reading.specs.get(key)
+        until = min(reset, now + spec.length_s) if spec is not None else reset
+        if _rest_account(sub_id, until, window=key, hard=True):
+            logger.info("Pool: subscription %s rests until its %s window resets (%ss, its "
+                        "reading explains a refusal)", sub_id[:8], key, int(until - now))
+            schedule_rebalance("provider limit")
+        for scope in waiting:
+            held = _scoped_rests.get((sub_id, scope)) if scope else None
+            if held is not None:
+                # The account's own window explains the family's refusal.
+                _rest_scope(sub_id, scope, held[0], now)
+        return
+    model_spec = reading.model_spec or _windows.quota_spec(reading.specs)
+    for scope in waiting:
+        s = reading.scoped_for(scope) if scope else None
+        if s is None or s.resets_at is None or not (s.pct >= 100.0 or reading.reached == f"scoped:{scope}"):
+            continue
+        reset = s.resets_at.timestamp()
+        if reset <= now:
+            continue
+        until = min(reset, now + model_spec.length_s) if model_spec is not None else reset
+        if _rest_scope(sub_id, scope, until, now):
+            _log_scope_rest(sub_id, scope, until, now)
 
 
 def nudge_from_cli_error(session_id: str, error_text: str) -> None:
@@ -234,24 +371,22 @@ def _rest_by_reading(session_id: str, ending, *, from_row: bool):
     * no window: every model family the reading shows full rests until its
       own window resets, when no account-wide window is full; an account-wide
       window the reading shows full rests the account until it resets; else
-      the account's usual cooldown;
+      a refusal nothing explains (``rest_unexplained``: the session's own
+      family, the usual cooldown);
     * a window named by a terminal's row (``from_row``: a file the session can
-      write) rests until its reset only when the reading backs it, else the
-      usual cooldown, so a forged row costs a shared account no more than
-      before.
+      write) rests until its reset only when the reading backs it, else as a
+      refusal nothing explains, so a forged row costs a shared account no
+      more than before.
 
     Synchronous: the DB executor."""
     from dataclasses import replace
     from datetime import datetime, timezone
 
-    from services.engines.pool_select import _scope_facts, _scope_key
     sub_id = get_session_subscription(session_id)
     if not sub_id:
         return ending
     reading = _reading_of(sub_id)
-    ctx = _session_binding_ctx.get(session_id)
-    models = _scope_facts([session_id]).models
-    family = _scope_key(ctx[0] if ctx else None, next(iter(models))) if len(models) == 1 else ""
+    family = _session_family(session_id)
     window = getattr(ending, "window", "") or ""
     now = datetime.now(timezone.utc)
     if reading is not None and not window:
@@ -260,8 +395,9 @@ def _rest_by_reading(session_id: str, ending, *, from_row: bool):
             for s in full:
                 reset = (s.resets_at.timestamp() if s.resets_at is not None
                          else _iso_epoch(ending.resets_at or ""))
-                if reset is not None and reset > now.timestamp():
-                    _rest_scope(sub_id, s.key, reset, now.timestamp())
+                if reset is not None and reset > now.timestamp() and _rest_scope(
+                        sub_id, s.key, reset, now.timestamp()):
+                    _log_scope_rest(sub_id, s.key, reset, now.timestamp())
             _read_after_limit(sub_id)
             schedule_rebalance("provider limit")
             first = min((s.resets_at for s in full if s.resets_at is not None), default=None)
@@ -277,11 +413,11 @@ def _rest_by_reading(session_id: str, ending, *, from_row: bool):
             (window.startswith("scoped:") and not _windows.has_headroom(reading, window)
              and reading.scoped_for(window[len("scoped:"):]) is not None)
             or (not window.startswith("scoped:") and _account_window_full(reading) == window))):
-        mark_subscription_throttled(session_id)
+        rest_unexplained(session_id, window)
         return ending
     elif window and _rest_until_reset(session_id, ending):
         return ending
-    mark_subscription_throttled(session_id)
+    rest_unexplained(session_id, window)
     if not ending.resets_at and reading is not None:
         frees = _windows.frees_at(reading, family)
         if frees is not None:
@@ -297,9 +433,13 @@ async def follow_ending(side, ending, typed, data: dict, err_msg: str) -> bool:
     (``side.show_card``, which the side writes its own way). A limit with no
     window or no reset, and any limit a terminal's row raised, rests by the
     account's reading, read off the loop after the turn closed and before
-    the answer, under one deadline (``LIMIT_ANSWER_S``); past it the account
-    rests and the card shows. Every other rest is taken here and now, before
-    any await, as the pump always did. Whether the turn goes on."""
+    the answer, under one deadline (``LIMIT_ANSWER_S``); past it, or when the
+    store fails, the refusal rests unexplained (``rest_unexplained``) under
+    a second bound of that length, then the account from memory alone, and
+    the card shows. A rest the pool's memory decides (``rests_at_once``) is taken
+    here and now, before any await; any other error's rest reads the
+    session's chat off the loop and lands after the turn closed. Whether the
+    turn goes on."""
     from core.background import spawn
     from core.events import turn_ending
     from core.events.stream_pump import _card_frame
@@ -313,7 +453,7 @@ async def follow_ending(side, ending, typed, data: dict, err_msg: str) -> bool:
     from_row = bool(getattr(side, "terminal", False))
     by_reading = limited and (from_row or not typed.window or not typed.resets_at)
     if not by_reading:
-        if old_sub:
+        if old_sub and rests_at_once(sid, typed, err_msg):
             rest_after_limit(sid, typed, err_msg)
         else:
             spawn(run_db(rest_after_limit, sid, typed, err_msg),
@@ -325,8 +465,14 @@ async def follow_ending(side, ending, typed, data: dict, err_msg: str) -> bool:
             ending = typed = await asyncio.wait_for(
                 run_db(functools.partial(_rest_by_reading, sid, typed, from_row=from_row)), LIMIT_ANSWER_S)
         except (TimeoutError, psycopg.Error):
-            logger.info("Pool: session %s: its account's reading came too late, the account rests", sid[:8])
-            await run_db(mark_subscription_throttled, sid)
+            logger.info("Pool: session %s: its account's reading came too late, the refusal rests "
+                        "unexplained", sid[:8])
+            try:
+                await asyncio.wait_for(
+                    run_db(rest_unexplained, sid, getattr(typed, "window", "") or ""), LIMIT_ANSWER_S)
+            except (TimeoutError, psycopg.Error):
+                logger.info("Pool: session %s: the store did not answer, the account rests", sid[:8])
+                _rest_from_memory(sid)
             within = 0.0
         else:
             within = max(0.0, deadline - time.monotonic())
@@ -402,8 +548,9 @@ def rest_ending_for(session_id: str, *, since: float = 0.0):
     cooldown a refusal the reading cannot explain gets, nor an overload's
     brief nudge), else a rest of its model family. Only a rest that began
     after ``since`` counts: the engine answered the session since an older
-    one. The pool's memory only (a terminal's one reading of its limit,
-    ``limit_ending``, on the loop)."""
+    one. A family's refusal no reading explained holds no terminal, as the
+    account's plain cooldown holds none. The pool's memory only (a
+    terminal's one reading of its limit, ``limit_ending``, on the loop)."""
     from datetime import datetime, timezone
 
     from core.events import turn_ending
@@ -429,7 +576,7 @@ def rest_ending_for(session_id: str, *, since: float = 0.0):
         return _ending(until, held[0])
     ctx = _session_binding_ctx.get(session_id)
     family = _scope_key(ctx[0] if ctx else None, _session_models.get(session_id, ""))
-    if family and _scope_resting(sub_id, family):
+    if family and _scope_resting(sub_id, family) and (sub_id, family) not in _unexplained:
         family_until, rested_at = _scoped_rests[(sub_id, family)]
         if rested_at > since:
             return _ending(family_until, f"scoped:{family}")
@@ -446,6 +593,18 @@ def leave_account(chat_id: str, session_id: str, old_sub: str, *, fresh: bool) -
     if fresh:
         task_store.update_chat(chat_id, session_id=None, codex_thread_id=None,
                                pending_history_seed=wire.SEED_RESUME_FAILED)
+
+
+def limit_waiter_person(chat_id: str) -> str | None:
+    """The person whose turn a continuation after a limit waits to continue
+    on the chat (``chat_reload``'s waiter), None when none waits or it started
+    the chat again (its turn is then the chat's own). On the loop."""
+    from services.remote import chat_reload
+    task = chat_reload._waiters.get(chat_id)
+    if (task is None or task.done() or task not in chat_reload._limit_waiters
+            or task in chat_reload._limit_started):
+        return None
+    return chat_reload._limit_persons.get(task, "")
 
 
 async def stop_continuation(chat_id: str, person: str) -> bool:
@@ -482,9 +641,10 @@ async def stop_continuation(chat_id: str, person: str) -> bool:
         if task in chat_reload._limit_started:
             chat_reload._limit_stopped.add(chat_id)
         else:
+            waited_for = limit_waiter_person(chat_id) or ""
             task.cancel()
             if chat_reload._limit_waiters[task]:
-                input_queue.hold_first_turn(chat_id)
+                input_queue.hold_first_turn(chat_id, waited_for)
             chat_reload.limit_turn_ended(chat_id)
             background.spawn(chat_reload._note(chat_id, chat_reload.LIMIT_STOPPED, wire.MOVED_RESUME_SKIPPED),
                              name="chat-limit-stopped", owner="pool_limits")
@@ -578,7 +738,7 @@ def continues_unattended(chat_id: str, session_id: str, driven_for: str) -> bool
     if not person or person != driven_for:
         return False
     verdict = continue_pass.judge({
-        "chat_id": chat_id, "kind": facts.kind, "person": person, "run_id": "",
+        "chat_id": chat_id, "kind": facts.kind, "person": person, "run_id": "", "cap": facts.cap,
         "cause": cut_records.CAUSE_LIMIT, "cut_at": datetime.now(timezone.utc).isoformat(),
     })
     return verdict.action == continue_pass.CONTINUE or (

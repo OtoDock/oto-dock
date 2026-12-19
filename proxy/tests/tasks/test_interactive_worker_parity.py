@@ -185,6 +185,8 @@ class _BorrowedTerminal:
         self.limit_mark = None
         self.last_ending = None
         self.resting = None
+        # What the one answer reads of a terminal on a shared chat.
+        self.turn_open = self.question_parked = self.submit_settling = False
 
     def limit_ending(self):
         return self.resting
@@ -331,9 +333,10 @@ class _RealRuleTerminal(_BorrowedTerminal):
 @pytest.mark.parametrize("real_rule", [False, True])
 def test_a_continue_round_borrows_the_live_terminal(temp_db, monkeypatch, real_rule):
     """The runner's borrowed round end to end: no config build, no layer, no
-    spawn; the follow-up goes to the terminal, the tailer's rows are the
-    output, the report lands, the terminal is neither closed nor stamped a
-    task session, and the chat's hold is released. With the real drive rule
+    spawn; the follow-up goes to the terminal, the run reads running with
+    its start while the terminal's turn runs, the tailer's rows of its own
+    turn alone are the output, the report lands, the terminal is neither
+    closed nor stamped a task session, and the chat's hold is released. With the real drive rule
     on a chat-surface lane (its chat's id a plain uuid, its session in the
     unattended word), the lane's own person's round still borrows it."""
     from contextlib import asynccontextmanager
@@ -379,7 +382,7 @@ def test_a_continue_round_borrows_the_live_terminal(temp_db, monkeypatch, real_r
 
     @asynccontextmanager
     async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-        yield
+        yield concurrency.Admission(True)
     monkeypatch.setattr(concurrency, "task_slot", _instant_slot)
     monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
     session_state._sessions[sid] = {"client_type": "dashboard", "is_task": True}
@@ -394,6 +397,8 @@ def test_a_continue_round_borrows_the_live_terminal(temp_db, monkeypatch, real_r
     task_store.create_run(run_id, task.id, task.agent, "manual", None, task.prompt,
                           "one-time", task.scope, None)
     shared._active_task_ids[task.id] = run_id
+    # The lane's earlier turn: no row of it is this round's output.
+    task_store.add_chat_message(chat_id, "assistant", "the lane's earlier answer")
 
     async def _run():
         t = asyncio.get_running_loop().create_task(
@@ -407,6 +412,9 @@ def test_a_continue_round_borrows_the_live_terminal(temp_db, monkeypatch, real_r
         assert term.queued and term.queued[0]["text"] == "also this"
         assert term.queued[0]["note"] is True
         assert interactive._terminal_locks[chat_id].locked()
+        waiting = task_store.get_run(run_id)
+        assert waiting["status"] == "running" and waiting["started_at"]
+        assert (waiting["chat_id"], waiting["session_id"]) == (chat_id, sid)
         # The round wrote the prompt's row from the injection; the tailer
         # skips the journaled copy and persists the answer, then the turn
         # ends.
@@ -469,7 +477,7 @@ def test_a_continue_round_onto_a_terminal_whose_account_rests_ends_at_once_with_
 
     @asynccontextmanager
     async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-        yield
+        yield concurrency.Admission(True)
     monkeypatch.setattr(concurrency, "task_slot", _instant_slot)
     monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
     session_state._sessions[sid] = {"client_type": "dashboard", "is_task": True}
@@ -519,6 +527,8 @@ def test_a_continue_round_never_drives_another_persons_terminal(temp_db, monkeyp
     task_store.update_chat(chat_id, session_id=sid)
     term = _BorrowedTerminal(chat_id=chat_id, session_id=sid, user_sub="user-bob")
     monkeypatch.setitem(interactive_session._sessions, sid, term)
+    from core.session import interactive_registry
+    monkeypatch.setattr(interactive_registry, "background_reported", lambda s: False)
     closed: list[str] = []
 
     async def _close(session_id, *, reason="closed"):
@@ -540,7 +550,7 @@ def test_a_continue_round_never_drives_another_persons_terminal(temp_db, monkeyp
 
     @asynccontextmanager
     async def _instant_slot(session_id, target="", execution_path=None, ring_key=""):
-        yield
+        yield concurrency.Admission(True)
     monkeypatch.setattr(concurrency, "task_slot", _instant_slot)
     monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
 

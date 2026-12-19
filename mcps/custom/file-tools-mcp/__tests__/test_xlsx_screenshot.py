@@ -84,12 +84,34 @@ def test_cells_and_other_parts_keep_their_bytes(tmp_path):
     with zipfile.ZipFile(src) as a, zipfile.ZipFile(copy) as b:
         assert a.namelist() == b.namelist()
         for name in a.namelist():
-            if name != _SHEET:
+            if name != _SHEET and not name.startswith("xl/chartsheets/"):
                 assert a.read(name) == b.read(name), name
         before, after = a.read(_SHEET), b.read(_SHEET)
     region = before[before.index(b"<sheetData"):before.index(b"</sheetData>")]
     assert region in after
     assert recalc.read_values(after) == {"A2": ("n", b"6")}
+
+
+def test_a_chart_sheet_gets_a4_landscape_when_it_names_no_page():
+    """Collabora drew a chart sheet with no page landscape on Letter and
+    LibreOffice portrait: the render copy names Excel's own default."""
+    bare = b'<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews/></chartsheet>'
+    out = lay_out(bare)
+    assert b'paperSize="9"' in out and b'orientation="landscape"' in out
+    own = (b'<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+           b'<pageSetup paperSize="1" orientation="portrait"/></chartsheet>')
+    kept = lay_out(own)
+    assert b'paperSize="1"' in kept and b'orientation="portrait"' in kept
+
+
+def test_a_chart_sheet_of_a_workbook_is_laid_out(tmp_path):
+    src = _book(tmp_path / "in.xlsx", 3, chartsheet=True)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    copy, _names = prepare_for_screenshot(str(src), str(out_dir))
+    with zipfile.ZipFile(copy) as b:
+        part = next(n for n in b.namelist() if n.startswith("xl/chartsheets/") and n.endswith(".xml"))
+        assert b'orientation="landscape"' in b.read(part)
 
 
 def test_a_sheet_without_a_dimension_is_measured_by_its_cells():

@@ -68,6 +68,7 @@
     "agent_slug": "flow-agent",
     "path": "workspace/r.txt",
     "path_kind": "agent_tree",
+    "read": true,
     "request_id": "<id>",
     "type": "file_pull"
    }
@@ -113,6 +114,7 @@
     "agent_slug": "flow-agent",
     "path": "workspace/r.txt",
     "path_kind": "agent_tree",
+    "read": true,
     "request_id": "<id>",
     "type": "file_pull"
    }
@@ -141,6 +143,7 @@
     "agent_slug": "flow-agent",
     "path": "workspace/r.txt",
     "path_kind": "agent_tree",
+    "read": true,
     "request_id": "<id>",
     "type": "file_pull"
    }
@@ -167,6 +170,7 @@
     "agent_slug": "flow-agent",
     "path": "workspace/none.txt",
     "path_kind": "agent_tree",
+    "read": true,
     "request_id": "<id>",
     "type": "file_pull"
    }
@@ -193,6 +197,7 @@
     "agent_slug": "flow-agent",
     "path": "workspace/r.txt",
     "path_kind": "agent_tree",
+    "read": true,
     "request_id": "<id>",
     "type": "file_pull"
    }

@@ -128,7 +128,7 @@ def _regular_file(path: str) -> os.stat_result | None:
     return st if stat.S_ISREG(st.st_mode) else None
 
 
-def _is_not_modified(response_headers: Headers, request_headers: Headers) -> bool:
+def is_not_modified(response_headers: Headers, request_headers: Headers) -> bool:
     # Same rule as StaticFiles.is_not_modified, usable from a plain route.
     if if_none_match := request_headers.get("if-none-match"):
         etag = response_headers["etag"]
@@ -187,7 +187,7 @@ def negotiated_file_response(
     if response is None:
         response = FileResponse(path, stat_result=stat_result, headers=headers)
 
-    if _is_not_modified(response.headers, request_headers):
+    if is_not_modified(response.headers, request_headers):
         not_modified = NotModifiedResponse(response.headers)
         for key, value in (extra_headers or {}).items():
             not_modified.headers[key] = value

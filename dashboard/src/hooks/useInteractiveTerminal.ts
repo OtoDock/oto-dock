@@ -6,11 +6,12 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { ClipboardAddon } from '@xterm/addon-clipboard'
 import { openTerminalLink } from '../lib/openExternal'
-import { createPtyBrandFilter } from '../lib/ptyBrandColors'
-import { applyCtrlHold } from '../lib/terminalCtrlHold'
-import { attachImeEditRewriter } from '../lib/terminalImeInput'
+import { createPtyBrandFilter } from '../lib/terminal/ptyBrandColors'
+import { applyCtrlHold } from '../lib/terminal/terminalCtrlHold'
+import { attachImeEditRewriter } from '../lib/terminal/terminalImeInput'
 import { noteFold } from '../lib/nativeBridge'
 import { debugLog } from '../lib/debug/log'
+import { isEditable } from '../lib/ui/editable'
 import { WIRE, type WireType, type WireFrame } from '../api/wireEvents'
 import { copyOrSay, terminalClipboard } from '../lib/copyText'
 
@@ -53,7 +54,7 @@ export interface PtyPermission {
 // Claude TUI theme the backend seeds (from the same dashboard mode at warmup) —
 // otherwise Claude's text color clashes with the xterm background. Picked at
 // mount; it stays for the session to stay coherent with Claude's baked theme.
-// The TUI's truecolor diff rows are branded separately (lib/ptyBrandColors).
+// The TUI's truecolor diff rows are branded separately (lib/terminal/ptyBrandColors).
 const DARK_THEME = {
   background: '#0d1117',
   foreground: '#dde3eb',
@@ -322,7 +323,7 @@ export function useInteractiveTerminal(ws: InteractiveWs, chatId: string, onExit
     el.addEventListener('webglcontextlost', onContextLost, true)
     loadWebgl(false)
     // A phone keyboard's edit reaches the TUI as that edit, never as xterm's
-    // diff of its hidden textarea (lib/terminalImeInput).
+    // diff of its hidden textarea (lib/terminal/terminalImeInput).
     const imeEdits = term.element && term.textarea
       ? attachImeEditRewriter(term.element, term.textarea)
       : null
@@ -484,7 +485,7 @@ export function useInteractiveTerminal(ws: InteractiveWs, chatId: string, onExit
       if (Date.now() - lastOutputAt < 5_000) return  // streaming — burst-settle guard owns it
       fullRepaint()
     }, 15_000)
-    // Brand-tint the Claude TUI's truecolor diff rows (see lib/ptyBrandColors).
+    // Brand-tint the Claude TUI's truecolor diff rows (see lib/terminal/ptyBrandColors).
     // Both the xterm theme and the filter can be re-pointed by the session's
     // baked TUI theme (pty_status "attached" below).
     let appliedMode = mode
@@ -740,9 +741,7 @@ export function useInteractiveTerminal(ws: InteractiveWs, chatId: string, onExit
     // input (keyboard actually closing — not just hopping to the ChatInput).
     const resetScroll = () => {
       if (tearingDown) return
-      const a = document.activeElement
-      const typing = !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || (a as HTMLElement).isContentEditable)
-      if (typing) return
+      if (isEditable(document.activeElement)) return
       try {
         window.scrollTo(0, 0)
         if (document.scrollingElement) document.scrollingElement.scrollTop = 0

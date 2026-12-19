@@ -89,6 +89,40 @@ class TestRestoreAdoptedCredentials:
         assert t.dir_relative == "users/alice/.claude"
         assert calls["fanned"] == "sub-9"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored, target", [
+        ({"api_key": "sk-stand-in"}, False),
+        ({"oauth_token": {"accessToken": "at"}}, True),
+        ({"relay": True}, False),
+    ], ids=["key", "login", "relay"])
+    async def test_a_key_is_never_a_renewal_target_at_a_start_or_after_a_restart(self, monkeypatch, stored,
+                                                                                  target):
+        """A Codex session's key rides its sign-in file, which nothing ever
+        renews: it is a renewal target at neither door, a login at both."""
+        from core.execution_layer import AgentConfig
+        from core.remote.remote_execution import RemoteExecutionLayer
+        from core.session import session_state
+        from services.engines import subscription_pool, token_fanout
+        from storage.billing import subscription_store
+
+        registered: list[str] = []
+        monkeypatch.setattr(subscription_store, "get_credential_data", lambda sub_id: stored)
+        monkeypatch.setattr(subscription_pool, "bind_session", lambda *a, **k: None)
+        monkeypatch.setattr(subscription_pool, "restore_session_binding", lambda sid: "sub-k")
+        monkeypatch.setattr(subscription_pool, "bound_folder", lambda sid: "")
+        monkeypatch.setattr(subscription_pool, "fan_out_current_token", lambda sub_id: None)
+        monkeypatch.setattr(session_state, "get_session_security", lambda sid: self._ctx("alice"))
+        monkeypatch.setattr(token_fanout, "register_session_target", lambda sid, t: registered.append(sid))
+        config = AgentConfig(agent_name="pa", execution_path="codex-cli", subscription_id="sub-k",
+                             sandbox_host_claude_dir="/agents/pa/users/alice/.codex", execution_target="local")
+        renews = await RemoteExecutionLayer._sign_in_renews(config, True)
+        RemoteExecutionLayer._bind_subscription("sess-k", config, "codex-cli", True, renews=renews,
+                                                local_file=True)
+        assert registered == (["sess-k"] if target else [])
+        registered.clear()
+        RemoteExecutionLayer._restore_adopted_credentials("sess-k", "mach-1", "pa", "codex-cli")
+        assert registered == (["sess-k"] if target else [])
+
     def test_agent_scope_uses_workspace_dir(self, monkeypatch):
         from core.remote.remote_execution import RemoteExecutionLayer
         from core.session import session_state
@@ -112,7 +146,7 @@ class TestRestoreAdoptedCredentials:
     @pytest.mark.parametrize("local_file", [False, True])
     def test_a_session_in_its_own_home_is_targeted_there(self, monkeypatch, local_file):
         """Rebuilt from the folder the binding was made with, never by the
-        formula: a session's home is its own (finding 6)."""
+        formula: a session's home is its own."""
         import os
 
         import config as app_config

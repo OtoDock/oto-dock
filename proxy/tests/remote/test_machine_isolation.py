@@ -39,6 +39,7 @@ file as JSON lines.
 import asyncio
 import base64
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -133,6 +134,7 @@ def fleet(temp_db, monkeypatch, tmp_path):
     layer = SimpleNamespace(
         _sessions={}, _cm=cm,
         sync_all_agents_on_reconnect=AsyncMock(), sync_agent_in_background=AsyncMock(),
+        took_back=lambda session_id: None,
         moved_port_idle_sessions=lambda mid: [], is_spawning=lambda sid: False,
         resolve_machine_sync_identity=AsyncMock(return_value=None),
         probe_session_process_dead=AsyncMock(return_value=False),
@@ -163,6 +165,7 @@ def fleet(temp_db, monkeypatch, tmp_path):
     remote_file_flow._platform_ahead.clear()
     remote_file_flow._global_path_locks.clear()
     remote_file_flow._fanout_locks.clear()
+    remote_file_flow._pair_locks.clear()
     workspace_fanout._idle_identities.clear()
     mcp_gateway_push._registry.clear()
     remote_reaper._running.clear()
@@ -186,6 +189,7 @@ def fleet(temp_db, monkeypatch, tmp_path):
     remote_file_flow._platform_ahead.clear()
     remote_file_flow._global_path_locks.clear()
     remote_file_flow._fanout_locks.clear()
+    remote_file_flow._pair_locks.clear()
     mcp_gateway_push._registry.clear()
     for _loop, task in list(mcp_gateway_push._machine_ticks.values()):
         task.cancel()
@@ -207,6 +211,30 @@ def _credential(sid: str, machine_id: str) -> None:
     mcp_broker.provision(sid, {"vendor": mcp_broker.SecretBundle(gateway=GatewayCredential(
         upstream="https://mcp.example.com", path="/mcp", allowlist_key=key, value="tok"))})
     mcp_gateway_push.register(sid, machine_id, uuid.uuid4().hex * 2)
+
+
+@pytest.mark.asyncio
+async def test_the_loops_gap_leaves_out_the_collectors_full_passes():
+    """A full pass of the collector on the loop's thread walks a worker's whole
+    old heap, which the code under test never made: it is no lateness of the
+    loop. A block of the loop's own is."""
+    def a_long_pass(phase: str, info: dict) -> None:
+        if phase == "start" and info["generation"] == 2:
+            time.sleep(1.0)
+    gc.callbacks.append(a_long_pass)
+    try:
+        async with lf.Ticker() as ticker:
+            await asyncio.sleep(0.02)
+            gc.collect()
+            await asyncio.sleep(0.02)
+    finally:
+        gc.callbacks.remove(a_long_pass)
+    assert ticker.worst < 0.5
+    async with lf.Ticker() as ticker:
+        await asyncio.sleep(0.02)
+        time.sleep(1.0)  # noqa: ASYNC251  # the deliberate loop block the gap must show
+        await asyncio.sleep(0.02)
+    assert ticker.worst >= 0.99
 
 
 @pytest.mark.asyncio
@@ -293,7 +321,8 @@ async def test_a_frozen_a_starved_and_a_flapping_machine_leave_the_rest_as_they_
         await h1.say({"type": "file_changed", "agent_slug": AGENT, "action": "write",
                       "path": "workspace/from-h1.txt", "session_id": "s-h1",
                       "hash": "sha256:" + hashlib.sha256(b"written on h1").hexdigest(),
-                      "content_b64": base64.b64encode(b"written on h1").decode()})
+                      "content_b64": base64.b64encode(b"written on h1").decode(),
+                      "size": len(b"written on h1"), "mtime_ns": 1})
         with times.step("a healthy machine's change reaches the platform and the other machine", 8.0):
             await times.until(lambda: (fleet.agents / AGENT / "workspace/from-h1.txt").is_file()
                               and h2.files.get((AGENT, "workspace/from-h1.txt")) == b"written on h1", 15)

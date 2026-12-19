@@ -20,6 +20,7 @@ import pytest
 import config as app_config
 from core.sandbox import sandbox as _sandbox_mod, sandbox_render as render
 from core.sandbox.sandbox import SandboxBuilder, SandboxConfig
+from tests.execution.test_sandbox import codex_rules_file, empty_start_file, held_files
 
 
 def _cfg(agents_dir: Path, mcps_dir: Path, *, role="manager", username="alice",
@@ -57,7 +58,7 @@ def test_the_description_names_nothing_of_the_host(roots):
     desc = SandboxBuilder(cfg).describe()
     text = json.dumps(desc.to_dict())
     # No bind source of a role table is absolute: every one hangs off a root.
-    assert all(b.root in (render.ROOT_AGENT, render.ROOT_EMPTY) for b in desc.binds), desc.binds
+    assert all(b.root in (render.ROOT_AGENT, render.ROOT_EMPTY, render.ROOT_NULL) for b in desc.binds), desc.binds
     assert all(not b.rel.startswith("/") for b in desc.binds)
     assert str(agents) not in text.replace(str(mcps), "")
     assert str(os.getuid()) not in [b.rel for b in desc.binds]
@@ -90,7 +91,7 @@ def test_a_machine_renders_the_same_description_with_its_own_values(roots, tmp_p
     resolv = tmp_path / "machine" / "state" / "netns-resolv.conf"
     resolv.write_text("nameserver 169.254.1.1\n")
     host = render.RenderHost(
-        agents_root=str(m_agents), mcps_root=str(m_mcps), empty_dir=str(empty),
+        **held_files(tmp_path / "state"), agents_root=str(m_agents), mcps_root=str(m_mcps), empty_dir=str(empty),
         launcher="/opt/sat/oto-sandbox-net", uid=1000, gid=1000, proxy_target_port=43210,
         resolv_conf=str(resolv), tmp_cap_mb=512, extra_ro_binds=("/opt/npm",),
     )
@@ -128,11 +129,11 @@ def test_an_absolute_source_is_the_proxys_alone(roots, tmp_path):
         forwards=(render.PROXY_FORWARD,), beneath=False,
     )
     (agents / "personal-assistant").mkdir(parents=True, exist_ok=True)
-    machine = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    machine = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                                 launcher="/x", uid=1000, gid=1000)
     with pytest.raises(render.RenderRefused):
         render.render(desc, machine, ["bun"])
-    proxy = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    proxy = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                               launcher="/x", uid=1000, gid=1000, allow_abs=True)
     assert "/usr/local/bin/bun" in render.render(desc, proxy, ["bun"])
 
@@ -141,7 +142,7 @@ def test_no_route_is_refused_before_anything_is_rendered(roots, tmp_path):
     agents, mcps = roots
     desc = render.SandboxDescription(agent="a", binds=(), mcp_binds=(), mcps_root="", extra_binds=(),
                                      cwd="/", proxy_port=8400, forwards=())
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000)
     with pytest.raises(RuntimeError):
         render.render(desc, host, ["true"])
@@ -189,7 +190,7 @@ def test_a_host_that_enforces_no_cap_mounts_the_private_tmp_with_no_size(roots, 
     assert (capped.tmp_size_mb, off.tmp_size_mb) == (4096, 0)
     # A bubblewrap without ``--size``, then the cap turned off on one that has it.
     for desc, has_size in ((capped, False), (off, True)):
-        host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+        host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                                  launcher="/x", uid=1000, gid=1000,
                                  tmp_cap_mb=render.effective_tmp_cap_mb(desc.tmp_size_mb, has_size, 16000))
         argv = render.render(desc, host, ["claude"])
@@ -202,7 +203,7 @@ def test_a_host_that_runs_as_root_maps_no_uid_back(roots, tmp_path):
     launcher still wraps bwrap and the session still holds no capability."""
     agents, mcps = roots
     desc = SandboxBuilder(_cfg(agents, mcps)).describe()
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=0, gid=0)
     argv = render.render(desc, host, ["claude"])
     assert argv[0] == "/x" and argv[argv.index("--") + 1] == "bwrap"
@@ -218,7 +219,7 @@ def test_a_host_with_no_resolver_swap_forwards_no_dns(roots, tmp_path):
     agents, mcps = roots
     desc = SandboxBuilder(_cfg(agents, mcps)).describe()
     for resolv in ("", str(tmp_path / "netns-resolv.conf")):
-        host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+        host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                                  launcher="/x", uid=1000, gid=1000, resolv_conf=resolv)
         argv = render.render(desc, host, ["claude"])
         assert "--dns-forward" not in argv
@@ -279,7 +280,7 @@ def test_the_exit_port_is_a_splice_and_the_socket_a_bind(roots, tmp_path):
     desc = render.SandboxDescription(
         agent="a", binds=(), mcp_binds=(), mcps_root="", extra_binds=(), cwd="/", proxy_port=8400,
         forwards=(render.PROXY_FORWARD,), exit_port=3128, ssh_agent="0123456789ab.sock")
-    proxy = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    proxy = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                               launcher="/x", uid=1000, gid=1000, allow_abs=True, ssh_agent_dir=str(sockets))
     argv = render.render(desc, proxy, ["true"])
     assert argv[argv.index("--forward") + 1] == "8400"
@@ -295,7 +296,7 @@ def test_the_exit_port_is_a_splice_and_the_socket_a_bind(roots, tmp_path):
     # socket folder and its own exit's trust bundle read-only.
     bundle = tmp_path / "bundle.pem"
     bundle.write_text("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n")
-    machine = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    machine = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                                 launcher="/x", uid=1000, gid=1000, proxy_target_port=47001,
                                 exit_target_port=47002, exit_bundle=str(bundle), ssh_agent_dir=str(sockets))
     argv = render.render(desc, machine, ["true"])
@@ -305,11 +306,11 @@ def test_the_exit_port_is_a_splice_and_the_socket_a_bind(roots, tmp_path):
     assert argv[j - 1] == "--ro-bind" and argv[j + 1] == render.EXIT_BUNDLE_PATH
     # A compute machine whose exit is not up refuses a description that
     # names one: never a splice onto nothing and a missing trust file.
-    down = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    down = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000, proxy_target_port=47001, ssh_agent_dir=str(sockets))
     with pytest.raises(render.RenderRefused, match="serves no credential exit"):
         render.render(desc, down, ["true"])
-    gone = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    gone = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000, proxy_target_port=47001,
                              exit_target_port=47002, exit_bundle=str(tmp_path / "missing.pem"),
                              ssh_agent_dir=str(sockets))
@@ -332,7 +333,7 @@ def test_a_socket_the_host_cannot_bind_refuses_the_render(roots, tmp_path, name,
     desc = render.SandboxDescription(
         agent="a", binds=(), mcp_binds=(), mcps_root="", extra_binds=(), cwd="/", proxy_port=8400,
         forwards=(render.PROXY_FORWARD,), ssh_agent=name)
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000,
                              ssh_agent_dir=str(tmp_path / folder) if folder else "")
     with pytest.raises(render.RenderRefused):
@@ -371,7 +372,7 @@ def machine(tmp_path, monkeypatch):
         probe.bounds.append(kw.get("timeout"))
         return probe.answer(argv)
     monkeypatch.setattr(render.subprocess, "run", _run)
-    host = render.RenderHost(agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
                              empty_dir=str(tmp_path / "empty"), launcher=str(launcher), uid=1000, gid=1000)
     return SimpleNamespace(host=host, probe=probe, tmp=tmp_path)
 
@@ -420,7 +421,7 @@ def test_a_host_without_the_tap_device_is_refused_before_the_probe(machine, monk
     assert render.tun_device_problem() == f"{tun} is missing"
     reason = render.preflight(machine.host)
     assert f"{tun} is missing" in reason and "tap device" in reason
-    assert "devices: /dev/net/tun" in reason and "modprobe tun" in reason
+    assert "/dev/net/tun under devices" in reason and "modprobe tun" in reason
     tun.write_text("")
     assert render.tun_device_problem() == f"{tun} is not a character device"
     assert f"{tun} is not a character device" in render.preflight(machine.host)
@@ -436,7 +437,7 @@ def test_a_probe_whose_words_name_the_tap_is_answered_with_the_device_and_its_fi
     _fails(machine, said)
     reason = render.preflight(machine.host)
     assert said in reason and "tap device" in reason
-    assert "devices: /dev/net/tun" in reason and "modprobe tun" in reason
+    assert "/dev/net/tun under devices" in reason and "modprobe tun" in reason
     assert len(machine.probe.ran) == 1
     # The words alone decide it: a failure that names neither is not the tap's.
     assert render.probe_cause("pasta: Failed to open tun socket in namespace") == render.tun_sentence(
@@ -444,8 +445,8 @@ def test_a_probe_whose_words_name_the_tap_is_answered_with_the_device_and_its_fi
     assert render.probe_cause("bwrap: setting up uid map: Permission denied") == ""
 
 
-_DOCTOR = ("Run scripts/sandbox-doctor.sh where the sessions run to find what refuses it (in a Docker install: "
-           "docker compose exec otodock-compute /opt/otodock/scripts/sandbox-doctor.sh).")
+_DOCTOR = ("Run scripts/sandbox-doctor.sh where the sessions run to find what refuses it. In a Docker install, "
+           "run docker compose exec otodock-compute /opt/otodock/scripts/sandbox-doctor.sh.")
 
 
 def test_any_other_failure_says_the_probes_last_line_and_blames_nothing(machine):
@@ -505,7 +506,7 @@ def test_a_failed_probe_with_debians_switch_off_names_it_and_how_to_turn_it_on(m
     _fails(machine, "bwrap: No permissions to create new namespace")
     reason = render.preflight(machine.host)
     assert "No permissions to create new namespace" in reason
-    assert "kernel.unprivileged_userns_clone=0" in reason
+    assert "kernel.unprivileged_userns_clone is 0" in reason
     assert "sysctl kernel.unprivileged_userns_clone=1" in reason and "/etc/sysctl.d" in reason
     assert "apparmor" not in reason.lower()
     (machine.tmp / _DEBIAN_SWITCH).write_text("1\n")
@@ -663,7 +664,7 @@ def test_the_render_refuses_a_folder_that_leaves_its_root(roots, tmp_path, chang
     agents, mcps = roots
     for folder in (agents / "personal-assistant", agents / "other-agent" / "own", tmp_path / "sessions"):
         folder.mkdir(parents=True, exist_ok=True)
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000)
     with pytest.raises(render.RenderRefused) as refused:
         render.render(_plain_description(**change), host, ["true"])
@@ -683,7 +684,7 @@ def test_the_tool_folder_list_takes_a_folder_by_its_real_place_or_drops_it(roots
                                              str(mcps / ".uv-python")])
     desc = SandboxBuilder(cfg).describe()
     assert desc.mcp_binds == ("custom/memory-mcp", ".uv-python")
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000)
     assert str(mcps / "custom" / "memory-mcp") in render.render(desc, host, ["true"])
 
@@ -691,6 +692,337 @@ def test_the_tool_folder_list_takes_a_folder_by_its_real_place_or_drops_it(roots
 def test_a_description_with_no_agent_that_binds_no_agent_folder_still_renders(roots, tmp_path):
     """The host check's probe: no agent and no bind of the agents' root."""
     agents, mcps = roots
-    host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
+    host = render.RenderHost(**held_files(tmp_path / "state"), agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
                              launcher="/x", uid=1000, gid=1000)
     assert render.render(_plain_description(agent=""), host, ["true"])[-1] == "true"
+
+
+# ---------------------------------------------------------------------------
+# A session's start-up files: laid read-only and empty in its home, from the
+# machine's empty file, which the launcher holds by its descriptor.
+# ---------------------------------------------------------------------------
+
+_LAID = (*render.HOME_STARTUP_FILES, *(f"{n}.zwc" for n in render.ZSH_STARTUP_FILES))
+
+
+def _session(agents: Path, mcps: Path, **kw) -> render.SandboxDescription:
+    (agents / "personal-assistant" / "workspace").mkdir(parents=True, exist_ok=True)
+    values = dict(agent="personal-assistant",
+                  binds=(render.Bind(render.ROOT_AGENT, "workspace", "/workspace", True),),
+                  mcp_binds=(), mcps_root=str(mcps), extra_binds=(), cwd="/workspace", proxy_port=8400,
+                  forwards=(render.PROXY_FORWARD,))
+    values.update(kw)
+    return render.SandboxDescription(**values)
+
+
+def _session_host(agents: Path, mcps: Path, tmp_path: Path, **kw) -> render.RenderHost:
+    values = dict(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path / "empty"),
+                  launcher="/x", uid=os.getuid(), gid=os.getgid())
+    values.update(kw)
+    if "empty_file" not in kw:
+        values["empty_file"] = empty_start_file(tmp_path / "state")
+    if "codex_requirements" not in kw:
+        values["codex_requirements"] = codex_rules_file(tmp_path / "state")
+    return render.RenderHost(**values)
+
+
+def test_a_sessions_start_up_files_are_laid_read_only_in_its_home(roots, tmp_path):
+    agents, mcps = roots
+    host = _session_host(agents, mcps, tmp_path)
+    argv = render.render(_session(agents, mcps), host, ["true"])
+    home = argv.index("--tmpfs", argv.index("bwrap")) + 1
+    assert argv[home] == render.SESSION_HOME == "/tmp"
+    lay = argv[home + 1:home + 1 + 3 * len(_LAID)]
+    assert lay == [a for name in _LAID for a in ("--ro-bind", host.empty_file, f"/tmp/{name}")]
+    assert len(_LAID) == 15 and ".bashrc" in _LAID and ".zshrc.zwc" in _LAID and ".bashrc.zwc" not in _LAID
+    # Nothing later mounts over the home or a laid name.
+    later = argv[home + 1 + 3 * len(_LAID):argv.index("--chdir")]
+    targets = {later[k + 2] for k, a in enumerate(later) if a in ("--bind", "--ro-bind", "--tmpfs")
+               and k + 2 < len(later)}
+    assert not targets & {"/tmp", *(f"/tmp/{n}" for n in _LAID)}
+    # The launcher holds the file's folder, so the file bound is the one checked.
+    prefix = argv[:argv.index("--")]
+    assert ["--beneath", str(Path(host.empty_file).parent)] == prefix[prefix.index(str(Path(host.empty_file).parent)) - 1:
+                                                                     prefix.index(str(Path(host.empty_file).parent)) + 1]
+
+
+def test_a_description_from_the_wire_renders_with_the_lay(roots, tmp_path):
+    agents, mcps = roots
+    desc = _session(agents, mcps)
+    wire = json.loads(json.dumps(desc.to_dict()))
+    assert "empty_file" not in wire
+    argv = render.render(render.SandboxDescription.from_dict(wire), _session_host(agents, mcps, tmp_path), ["true"])
+    assert "/tmp/.bashrc" in argv and "/tmp/.profile" in argv
+
+
+@pytest.mark.parametrize("bad", ["none", "missing", "link", "folder", "written", "second name", "under agents",
+                                 "under a written bind", "a link on its way", "relative"])
+def test_a_session_does_not_render_without_a_sound_empty_file(roots, tmp_path, bad):
+    agents, mcps = roots
+    state = (tmp_path / "state").resolve()
+    state.mkdir(exist_ok=True)
+    good = Path(empty_start_file(state))
+    f = good
+    if bad == "none":
+        f = ""
+    elif bad == "missing":
+        good.unlink()
+    elif bad == "link":
+        f = state / "link"
+        f.symlink_to(good)
+    elif bad == "folder":
+        f = state / "folder"
+        f.mkdir()
+    elif bad == "written":
+        good.write_text("x")
+    elif bad == "second name":
+        os.link(good, state / "twin")
+    elif bad == "under agents":
+        f = agents / "personal-assistant" / ".empty-file"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.touch()
+    elif bad == "under a written bind":
+        f = mcps.parent / "written" / ".empty-file"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.touch()
+    elif bad == "a link on its way":
+        (tmp_path / "via").symlink_to(state)
+        f = tmp_path / "via" / ".empty-file"
+    elif bad == "relative":
+        f = Path("state/.empty-file")
+    extra = ((render.Bind(render.ROOT_ABS, str(mcps.parent / "written"), "/w", True),)
+             if bad == "under a written bind" else ())
+    host = _session_host(agents, mcps, tmp_path, empty_file=str(f), allow_abs=True)
+    with pytest.raises(render.RenderRefused):
+        render.render(_session(agents, mcps, extra_binds=extra), host, ["true"])
+
+
+def test_a_held_file_a_session_reaches_is_refused_with_the_setting_to_change(roots, tmp_path):
+    agents, mcps = roots
+    f = agents / "personal-assistant" / ".empty-file"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.touch()
+    host = _session_host(agents, mcps, tmp_path, empty_file=str(f))
+    with pytest.raises(render.RenderRefused) as refused:
+        render.render(_session(agents, mcps), host, ["true"])
+    said = str(refused.value)
+    assert f"lies in the agents folder, {os.path.realpath(agents)}, which a session reaches: {f}" in said
+    assert f"agents_dir and mcps_dir (satellite.conf) to folders that do not hold its state folder, {f.parent}" in said
+
+
+def test_a_build_lays_nothing(tmp_path):
+    tool = tmp_path / "mcps" / "custom" / "t"
+    tool.mkdir(parents=True)
+    desc = render.build_description(str(tool), "pip", mcps_root=str(tmp_path / "mcps"),
+                                    scratch=str(tmp_path / "scratch"), interpreter_dirs=(),
+                                    own_interpreter_dir=str(tmp_path / "py"))
+    host = render.RenderHost(agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
+                             empty_dir=str(tmp_path / "empty"), launcher="/x", uid=os.getuid(), gid=os.getgid(),
+                             allow_abs=True)
+    argv = render.render(desc, host, ["true"])
+    assert not any(a.startswith(f"{render.SESSION_HOME}/.") for a in argv)
+
+
+def test_the_machines_probe_carries_the_lay_and_says_when_it_cannot(machine):
+    assert render.preflight(machine.host) is None
+    assert "/tmp/.bashrc" in machine.probe.ran[-1]
+    gone = render.RenderHost(**{**machine.host.__dict__, "empty_file": ""})
+    reason = render.preflight(gone)
+    assert reason and reason.startswith("the sandbox probe could not be built")
+
+
+def test_a_sessions_own_root_turns_read_only_last(roots, tmp_path):
+    agents, mcps = roots
+    argv = render.render(_session(agents, mcps), _session_host(agents, mcps, tmp_path), ["true"])
+    at = argv.index("--remount-ro")
+    assert argv[at:at + 4] == ["--remount-ro", "/", "--chdir", "/workspace"]
+    # No mount point is made after it.
+    assert not {"--bind", "--ro-bind", "--tmpfs", "--dir", "--symlink"} & set(argv[at:])
+
+
+def test_a_builds_root_stays_as_it_was(tmp_path):
+    tool = tmp_path / "mcps" / "custom" / "t"
+    tool.mkdir(parents=True)
+    desc = render.build_description(str(tool), "pip", mcps_root=str(tmp_path / "mcps"),
+                                    scratch=str(tmp_path / "scratch"), interpreter_dirs=(),
+                                    own_interpreter_dir=str(tmp_path / "py"))
+    host = render.RenderHost(agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
+                             empty_dir=str(tmp_path / "empty"), launcher="/x", uid=os.getuid(), gid=os.getgid(),
+                             allow_abs=True)
+    assert "--remount-ro" not in render.render(desc, host, ["true"])
+
+
+def test_a_claude_homes_snapshot_folder_is_laid_empty_and_read_only(roots, tmp_path):
+    agents, mcps = roots
+    for engine, laid in ((".claude", ["shell-snapshots"]), (".codex", [])):
+        home = agents / "personal-assistant" / "workspace" / engine / "own" / "s1"
+        home.mkdir(parents=True, exist_ok=True)
+        desc = _session(agents, mcps, home=render.Bind(render.ROOT_AGENT, f"workspace/{engine}/own/s1",
+                                                       f"/workspace/{engine}/own/s1", True))
+        host = _session_host(agents, mcps, tmp_path)
+        argv = render.render(desc, host, ["true"])
+        got = [argv[k + 2].rsplit("/", 1)[-1] for k, a in enumerate(argv)
+               if a == "--ro-bind" and argv[k + 1] == host.empty_dir
+               and argv[k + 2].startswith(f"/workspace/{engine}/own/s1/")]
+        assert got == laid, engine
+
+
+def _own_folder_session(agents: Path, mcps: Path, rw: bool = True, **kw) -> render.SandboxDescription:
+    """A session with no home, which runs from a folder of its own: an
+    outside caller's tree at ``/caller``, its engine folders bound writable."""
+    caller = agents / "personal-assistant" / "users" / "bob"
+    for engine in (".claude", ".codex"):
+        (caller / engine).mkdir(parents=True, exist_ok=True)
+    binds = (render.Bind(render.ROOT_AGENT, "workspace", "/workspace", True),
+             render.Bind(render.ROOT_AGENT, "users/bob", "/caller", False),
+             render.Bind(render.ROOT_AGENT, "users/bob/.claude", "/caller/.claude", rw),
+             render.Bind(render.ROOT_AGENT, "users/bob/.codex", "/caller/.codex", rw))
+    return _session(agents, mcps, binds=binds, **kw)
+
+
+def _laid(argv: list[str], source: str, under: str) -> list[str]:
+    return [argv[k + 2] for k, a in enumerate(argv)
+            if a == "--ro-bind" and argv[k + 1] == source and argv[k + 2].startswith(under + "/")]
+
+
+def _fresh(argv: list[str], under: str) -> list[str]:
+    return [argv[k + 1] for k, a in enumerate(argv) if a == "--tmpfs" and argv[k + 1].startswith(under + "/")]
+
+
+def test_a_session_with_no_home_has_the_folders_it_runs_from_laid(roots, tmp_path):
+    agents, mcps = roots
+    host = _session_host(agents, mcps, tmp_path)
+    argv = render.render(_own_folder_session(agents, mcps), host, ["true"])
+    assert _laid(argv, host.empty_dir, "/caller/.claude") == ["/caller/.claude/shell-snapshots"]
+    assert _fresh(argv, "/caller/.claude") == ["/caller/.claude/session-env"]
+    assert _laid(argv, host.empty_dir, "/caller/.codex") == [] and _fresh(argv, "/caller/.codex") == []
+    # After the folder's own bind, before the root turns read-only.
+    for at in ("/caller/.claude/shell-snapshots", "/caller/.claude/session-env"):
+        assert argv.index("/caller/.claude") < argv.index(at) < argv.index("--remount-ro")
+    # A folder the session cannot write takes none.
+    argv = render.render(_own_folder_session(agents, mcps, rw=False), host, ["true"])
+    assert _laid(argv, host.empty_dir, "/caller/.claude") == [] and _fresh(argv, "/caller/.claude") == []
+
+
+def test_a_session_with_a_home_lays_its_home_alone(roots, tmp_path):
+    agents, mcps = roots
+    home = agents / "personal-assistant" / "users" / "bob" / ".claude" / "own" / "s1"
+    home.mkdir(parents=True)
+    host = _session_host(agents, mcps, tmp_path)
+    desc = _own_folder_session(agents, mcps, home=render.Bind(render.ROOT_AGENT, "users/bob/.claude/own/s1",
+                                                              "/caller/.claude/own/s1", True))
+    argv = render.render(desc, host, ["true"])
+    assert _laid(argv, host.empty_dir, "/caller/.claude") == ["/caller/.claude/own/s1/shell-snapshots"]
+    assert _fresh(argv, "/caller/.claude") == ["/caller/.claude/own/s1/session-env"]
+
+
+@pytest.mark.parametrize("home", [True, False])
+def test_claude_codes_session_env_is_a_memory_folder_of_the_sandbox_where_it_runs(roots, tmp_path, home):
+    """Claude Code runs the hook files of its session-env ahead of every
+    command and makes them at its start: the folder is the sandbox's own
+    memory folder, writable and empty at every start of the engine, never the
+    host's folder and never a read-only one (Claude Code's start hook would
+    not run). Codex keeps no such folder."""
+    agents, mcps = roots
+    kw = {}
+    where = "/caller/.claude"
+    if home:
+        (agents / "personal-assistant" / "users" / "bob" / ".claude" / "own" / "s1").mkdir(parents=True)
+        kw["home"] = render.Bind(render.ROOT_AGENT, "users/bob/.claude/own/s1", "/caller/.claude/own/s1", True)
+        where = "/caller/.claude/own/s1"
+    argv = render.render(_own_folder_session(agents, mcps, **kw), _session_host(agents, mcps, tmp_path), ["true"])
+    assert _fresh(argv, "/caller/.claude") == [f"{where}/session-env"]
+    assert not [a for k, a in enumerate(argv[1:], 1) if a == f"{where}/session-env" and argv[k - 1] != "--tmpfs"]
+    assert not [a for a in argv if a.endswith("/.codex/session-env") or a.endswith("/shell-snapshots/session-env")]
+
+
+def test_codexs_environment_file_is_laid_empty_where_its_session_runs(roots, tmp_path):
+    agents, mcps = roots
+    host = _session_host(agents, mcps, tmp_path)
+    argv = render.render(_own_folder_session(agents, mcps), host, ["true"])
+    assert _laid(argv, host.empty_file, "/caller/.codex") == ["/caller/.codex/.env"]
+    assert _laid(argv, host.empty_file, "/caller/.claude") == []
+    assert argv.index("/caller/.codex") < argv.index("/caller/.codex/.env") < argv.index("--remount-ro")
+    home = agents / "personal-assistant" / "users" / "bob" / ".codex" / "own" / "s1"
+    home.mkdir(parents=True)
+    desc = _own_folder_session(agents, mcps, home=render.Bind(render.ROOT_AGENT, "users/bob/.codex/own/s1",
+                                                              "/caller/.codex/own/s1", True))
+    argv = render.render(desc, host, ["true"])
+    assert _laid(argv, host.empty_file, "/caller/.codex") == ["/caller/.codex/own/s1/.env"]
+
+
+@pytest.mark.parametrize("home", [True, False])
+@pytest.mark.parametrize("what", ["link", "folder"])
+def test_anything_but_a_file_where_codexs_environment_file_is_laid_is_refused(roots, tmp_path, home, what):
+    agents, mcps = roots
+    folder = agents / "personal-assistant" / "users" / "bob" / ".codex"
+    kw = {}
+    if home:
+        folder = folder / "own" / "s1"
+        kw["home"] = render.Bind(render.ROOT_AGENT, "users/bob/.codex/own/s1", "/caller/.codex/own/s1", True)
+    folder.mkdir(parents=True, exist_ok=True)
+    if what == "link":
+        (tmp_path / "planted").write_text("FH_MARK=x\n")
+        (folder / ".env").symlink_to(tmp_path / "planted")
+    else:
+        (folder / ".env").mkdir()
+    with pytest.raises(render.RenderRefused, match="something else where the sandbox lays an empty file: .*"
+                                                   r"\.env"):
+        render.render(_own_folder_session(agents, mcps, **kw), _session_host(agents, mcps, tmp_path), ["true"])
+
+
+@pytest.mark.parametrize("name", ["shell-snapshots", "session-env"])
+@pytest.mark.parametrize("home", [True, False])
+@pytest.mark.parametrize("what", ["link", "file"])
+def test_anything_but_a_folder_where_an_engine_folder_is_laid_is_refused(roots, tmp_path, home, what, name):
+    agents, mcps = roots
+    folder = agents / "personal-assistant" / "users" / "bob" / ".claude"
+    kw = {}
+    if home:
+        folder = folder / "own" / "s1"
+        kw["home"] = render.Bind(render.ROOT_AGENT, "users/bob/.claude/own/s1", "/caller/.claude/own/s1", True)
+    folder.mkdir(parents=True, exist_ok=True)
+    if what == "link":
+        (tmp_path / "elsewhere").mkdir()
+        (folder / name).symlink_to(tmp_path / "elsewhere")
+    else:
+        (folder / name).write_text("echo x\n")
+    with pytest.raises(render.RenderRefused, match="something else where the sandbox lays an empty folder: .*" + name):
+        render.render(_own_folder_session(agents, mcps, **kw), _session_host(agents, mcps, tmp_path), ["true"])
+
+
+@pytest.mark.parametrize("held", ["as it must be", "missing", "another rule", "a second line", "empty"])
+def test_codex_is_given_the_one_rule_where_the_platforms_sandbox_wraps_it(roots, tmp_path, held):
+    agents, mcps = roots
+    host = _session_host(agents, mcps, tmp_path)
+    rules = Path(host.codex_requirements)
+    if held == "missing":
+        rules.unlink()
+    elif held == "another rule":
+        rules.write_bytes(b"allow_remote_control = true\n")
+    elif held == "a second line":
+        rules.write_bytes(render.CODEX_REQUIREMENTS + b"allowed_sandbox_modes = []\n")
+    elif held == "empty":
+        rules.write_bytes(b"")
+    if held != "as it must be":
+        with pytest.raises(render.RenderRefused):
+            render.render(_session(agents, mcps), host, ["true"])
+        return
+    assert render.CODEX_REQUIREMENTS == b"allow_remote_control = false\n"
+    argv = render.render(_session(agents, mcps), host, ["true"])
+    at = argv.index(render.CODEX_REQUIREMENTS_PATH)
+    assert argv[at - 2:at + 1] == ["--ro-bind", host.codex_requirements, "/etc/codex/requirements.toml"]
+    assert at < argv.index("--remount-ro")
+
+
+def test_the_systems_program_names_are_bound_read_only_when_the_host_has_them(monkeypatch, tmp_path):
+    host = render.RenderHost(agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
+                             empty_dir=str(tmp_path / "empty"), launcher="/x", uid=os.getuid(), gid=os.getgid())
+    real = os.path.exists
+    for there in (True, False):
+        monkeypatch.setattr(render.os.path, "exists",
+                            lambda path, there=there: there if path == "/etc/alternatives" else real(path))
+        args = render.system_mounts(host)
+        bound = ["--ro-bind", "/etc/alternatives", "/etc/alternatives"]
+        assert any(args[k:k + 3] == bound for k in range(len(args))) is there
+

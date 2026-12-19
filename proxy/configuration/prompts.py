@@ -33,7 +33,7 @@ def _read_persona(agent_fd: int, name: str) -> str:
         agent_fd, f"{layout.CONFIG}/{name}", max_size=_MAX_TOTAL_DOC_BYTES).decode("utf-8")
 
 
-def persona_is_unconfigured(agent_name: str) -> bool:
+def persona_is_unconfigured(agent_name: str, *, two_parts: bool = False) -> bool:
     """True when the agent's persona file still holds nothing but its title.
 
     A dashboard-created agent is seeded with ``# {display_name}\\n\\n`` and
@@ -45,11 +45,13 @@ def persona_is_unconfigured(agent_name: str) -> bool:
 
     Fail-safe: an unreadable/missing file returns False. Never nag when we
     cannot tell (a template-installed agent always has real content).
+    ``two_parts`` is the builder's word (``community_persona.parts_word``):
+    an agent in two parts has the community's part, so it is never empty.
     """
     import config
     from core.agent_folder import agent_root
     from services.infra import safe_fs
-    if not config.is_safe_agent_name(agent_name):
+    if not config.is_safe_agent_name(agent_name) or two_parts:
         return False
     try:
         with safe_fs.open_root(agent_root(agent_name)) as agent_fd:
@@ -70,6 +72,13 @@ def persona_is_unconfigured(agent_name: str) -> bool:
 
 def _read_agent_files(model: str) -> list[tuple[str, str]]:
     """Read an agent's persona (config/agent.md) and every doc under config/context/.
+
+    A community agent in two parts reads the community's part first, then
+    ``agent.md`` as its own part (``services/community/community_persona.py``,
+    ``compose``): a missing ``agent.md`` is then an empty own part. When the
+    agents cache or the persona table cannot answer, the session does not
+    start (``community_persona.PersonaUnreadable``, a refused start with its
+    sentence): never half a persona, and never none.
 
     ``agent.md`` is the persona file; ``prompt.md`` is its pre-1.4 name and
     stays readable so a restored old backup keeps working until the startup
@@ -93,12 +102,18 @@ def _read_agent_files(model: str) -> list[tuple[str, str]]:
     """
     import config
     from core.agent_folder import agent_root
+    from services.community import community_persona
     from services.infra import safe_fs
     if not config.is_safe_agent_name(model):
         return []
     try:
+        heads = community_persona.prompt_heads(model)
+    except Exception as exc:  # the agents cache or the table: the start is refused
+        _prompt_log.warning("prompt of %s: its persona's parts were not read (%s)", model, type(exc).__name__)
+        raise community_persona.PersonaUnreadable() from exc
+    try:
         with safe_fs.open_root(agent_root(model)) as agent_fd:
-            return _agent_files(agent_fd, model)
+            return _agent_files(agent_fd, model, heads)
     except (FileNotFoundError, ValueError):
         return []
     except OSError as exc:
@@ -106,10 +121,12 @@ def _read_agent_files(model: str) -> list[tuple[str, str]]:
         return []
 
 
-def _agent_files(agent_fd: int, model: str) -> list[tuple[str, str]]:
+def _agent_files(agent_fd: int, model: str, heads: list[str]) -> list[tuple[str, str]]:
     """``_read_agent_files`` beneath the agent's handle."""
+    from services.community import community_persona
     from services.infra import safe_fs
     persona_text: str | None = None
+    refused = False
     # Two passes: a concurrent rename/restore can remove the probed file
     # between the listing and the read — re-probe both names before giving up.
     for _attempt in range(2):
@@ -122,15 +139,19 @@ def _agent_files(agent_fd: int, model: str) -> list[tuple[str, str]]:
             except (safe_fs.SafeFsError, UnicodeDecodeError) as exc:
                 _prompt_log.warning("prompt of %s: config/%s was not read (%s)",
                                     model, name, type(exc).__name__)
+                refused = True
                 continue
             except OSError:
+                refused = True
                 continue
         if persona_text is not None:
             break
     if persona_text is None:
-        return []
+        if not heads or refused:
+            return []
+        persona_text = ""
 
-    files: list[tuple[str, str]] = [("agent.md", persona_text)]
+    files: list[tuple[str, str]] = [("agent.md", community_persona.compose(heads, persona_text))]
 
     context_rel = f"{layout.CONFIG}/{layout.CONTEXT}"
     found: list[tuple[str, int]] = []
@@ -751,11 +772,12 @@ def _has_delegation_tools(model: str, placement: PlacementCapabilities) -> bool:
 
 
 def _notebook_functions(model: str, placement: PlacementCapabilities,
-                        tool_limits=None) -> tuple[bool, bool]:
+                        tool_limits=None, excluded_mcps=None) -> tuple[bool, bool]:
     """Whether the session holds ``notebook_read`` and ``notebook_post``:
-    the delegation MCP assigned (``_has_delegation_tools``), each function
-    within the session's tool limits (``tool_limits.allows``)."""
-    if not _has_delegation_tools(model, placement):
+    the delegation MCP assigned (``_has_delegation_tools``) and not left out
+    of this session (``excluded_mcps``, the session's own rule), each
+    function within the session's tool limits (``tool_limits.allows``)."""
+    if "delegation-mcp" in (excluded_mcps or {}) or not _has_delegation_tools(model, placement):
         return False, False
     with contextlib.suppress(Exception):
         from services.mcp import mcp_registry, tool_limits as _tool_limits
@@ -769,7 +791,7 @@ def _notebook_functions(model: str, placement: PlacementCapabilities,
 
 def _render_notebook(model: str, *, role: str, external: bool, read_only: bool,
                      client_type: str, placement: PlacementCapabilities,
-                     tool_limits=None) -> str | None:
+                     tool_limits=None, excluded_mcps=None) -> str | None:
     """The ``# Notebook`` section (``services/notebook/notebook_prompt.py``):
     the latest entries of the agent's read set and when to post. Never for
     an external caller. Whether the session may post is
@@ -780,13 +802,13 @@ def _render_notebook(model: str, *, role: str, external: bool, read_only: bool,
     refusal = posting.posting_refusal(
         model, role=role, read_only=read_only, client_type=client_type,
     )
-    reads, posts = _notebook_functions(model, placement, tool_limits)
+    reads, posts = _notebook_functions(model, placement, tool_limits, excluded_mcps)
     return notebook_prompt.render(model, refusal=refusal, reads=reads, posts=posts)
 
 
 def _notebook_applies(model: str, *, role: str, external: bool, read_only: bool,
                       client_type: str, placement: PlacementCapabilities,
-                      tool_limits=None) -> bool:
+                      tool_limits=None, excluded_mcps=None) -> bool:
     """Whether the session's text has the ``# Notebook`` section, so its
     entries ride."""
     if external:
@@ -797,7 +819,8 @@ def _notebook_applies(model: str, *, role: str, external: bool, read_only: bool,
             model, role=role, read_only=read_only, client_type=client_type,
         )
         return notebook_prompt.applies(
-            model, refusal=refusal, posts=_notebook_functions(model, placement, tool_limits)[1])
+            model, refusal=refusal,
+            posts=_notebook_functions(model, placement, tool_limits, excluded_mcps)[1])
     return False
 
 
@@ -1112,12 +1135,8 @@ def build_agent_prompt(model: str, *,
     # generic context loaders above never see these dirs (user-context glob
     # is flat; knowledge/ isn't auto-loaded) — this is their ONLY injection
     # point. Best-effort: a memory failure never breaks prompt build.
-    # The agent's own line: anyone who dials hears what the prompt carries,
-    # so it carries none of the agent's records. The memory is shut to the
-    # line in its mounts, its path policy and the memory API too.
-    open_line = bool(getattr(kind_rule, "open_line", False))
     with contextlib.suppress(Exception):
-        memory_section = None if open_line else _memory_sections(
+        memory_section = _memory_sections(
             model, agent_dir, username=username, role=role,
             external=external, external_home=wrapup_home if wrapup else external_home,
             wrapup=wrapup, content=False,
@@ -1140,8 +1159,9 @@ def build_agent_prompt(model: str, *,
     # gets them. Best-effort like memory.
     with contextlib.suppress(Exception):
         notebook_section = _render_notebook(
-            model, role=role, external=external or wrapup or open_line, read_only=read_only,
+            model, role=role, external=external or wrapup, read_only=read_only,
             client_type=client_type, placement=placement, tool_limits=tool_limits,
+            excluded_mcps=excluded_mcps,
         )
         if notebook_section:
             parts.append(notebook_section)
@@ -1209,12 +1229,13 @@ def build_agent_prompt(model: str, *,
             client_type=client_type, mount_shared=mount_shared, external=external,
             external_home=external_home,
             outside_knowledge=outside_knowledge,
-            wrapup=wrapup, wrapup_home=wrapup_home, open_line=open_line,
+            wrapup=wrapup, wrapup_home=wrapup_home,
             notes=not (external or wrapup or client_type == PHONE_KIND.name),
-            notebook=_notebook_applies(model, role=role, external=external or wrapup or open_line,
+            notebook=_notebook_applies(model, role=role, external=external or wrapup,
                                        read_only=read_only, client_type=client_type,
-                                       placement=placement, tool_limits=tool_limits),
-            notebook_tools=_notebook_functions(model, placement, tool_limits)[0],
+                                       placement=placement, tool_limits=tool_limits,
+                                       excluded_mcps=excluded_mcps),
+            notebook_tools=_notebook_functions(model, placement, tool_limits, excluded_mcps)[0],
         ))
     return "\n".join(parts)
 
@@ -1236,7 +1257,6 @@ class StartArgs:
     outside_knowledge: tuple[str, ...] = ()
     wrapup: bool = False
     wrapup_home: str = ""
-    open_line: bool = False
     notes: bool = True
     notebook: bool = False
     notebook_tools: bool = False
@@ -1273,16 +1293,15 @@ def start_sections(args: StartArgs) -> list[tuple[str, str, str]]:
         return []
     agent_dir = config.get_agent_dir(args.agent)
     out: list[tuple[str, str, str]] = []
-    if not args.open_line:
-        with contextlib.suppress(Exception):
-            memory = _memory_sections(
-                args.agent, agent_dir, username=args.username or None, role=args.role,
-                external=args.external,
-                external_home=args.wrapup_home if args.wrapup else args.external_home,
-                wrapup=args.wrapup,
-            )
-            if memory:
-                out.append(("memory", TITLES["memory"], memory[1] or "_No memory topics._"))
+    with contextlib.suppress(Exception):
+        memory = _memory_sections(
+            args.agent, agent_dir, username=args.username or None, role=args.role,
+            external=args.external,
+            external_home=args.wrapup_home if args.wrapup else args.external_home,
+            wrapup=args.wrapup,
+        )
+        if memory:
+            out.append(("memory", TITLES["memory"], memory[1] or "_No memory topics._"))
     if args.notes:
         with contextlib.suppress(Exception):
             if _notes_apply(args.agent):

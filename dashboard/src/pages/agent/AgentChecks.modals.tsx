@@ -9,7 +9,7 @@ import Button from '../../components/ui/Button'
 import { Input, Select } from '../../components/ui/Field'
 import { DIALOG_PANEL, FIELD, FIELD_BORDER } from '../../components/ui/classes'
 
-// The check editor (proxy CHECKS.md "The check document"): a name, a
+// The check editor: a name, a
 // sentence, mandatory or offered, what it applies to, when it runs, the
 // rounds, and the sections — the judge's rubric in front, the script, the
 // handler and the schema folded as advanced fields. A private check has

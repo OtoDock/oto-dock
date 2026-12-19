@@ -1,0 +1,248 @@
+{
+ "host chat note": [
+  {
+   "by": "",
+   "kind": "note",
+   "person": "user-admin",
+   "prompt": "[Meeting \"Plan the launch\" (mtg-batch) ended <time> UTC after 5 turns, with Head, Alpha, Beta, Gamma. Summary: Thanks all. The person sees the whole meeting in this chat; you have only this note.]",
+   "role": "admin"
+  }
+ ],
+ "meeting row": {
+  "active": [
+   "head",
+   "alpha",
+   "beta",
+   "gamma"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "timeline": [
+  [
+   "system",
+   "meeting_started",
+   {
+    "max_turns": 30,
+    "meeting_id": "mtg-batch",
+    "moderator": "head",
+    "participants": [],
+    "topic": "Plan the launch"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-batch"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Everyone: one risk each, please."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "send",
+   "beta"
+  ],
+  [
+   "send",
+   "gamma"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "gamma",
+    "agent_color": "#7744aa",
+    "agent_display_name": "Gamma",
+    "meeting_id": "mtg-batch"
+   }
+  ],
+  [
+   "text",
+   "gamma",
+   "Risk: the weather."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "gamma",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "beta",
+    "agent_color": "#22aa44",
+    "agent_display_name": "Beta",
+    "meeting_id": "mtg-batch"
+   }
+  ],
+  [
+   "text",
+   "beta",
+   "Risk: the budget."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "beta",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-batch"
+   }
+  ],
+  [
+   "text",
+   "alpha",
+   "Risk: the venue."
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-batch"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Thanks all."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_concluded",
+   {
+    "cost_usd": 0.0,
+    "meeting_id": "mtg-batch",
+    "total_turns": 5
+   }
+  ],
+  [
+   "producer_done"
+  ]
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Everyone: one risk each, please.",
+   [],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   2,
+   "gamma",
+   "assistant",
+   "Risk: the weather.",
+   [],
+   "s-mtg-gamma",
+   0.0
+  ],
+  [
+   3,
+   "beta",
+   "assistant",
+   "Risk: the budget.",
+   [],
+   "s-mtg-beta",
+   0.0
+  ],
+  [
+   4,
+   "alpha",
+   "assistant",
+   "Risk: the venue.",
+   [],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   5,
+   "head",
+   "assistant",
+   "Thanks all.",
+   [
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ]
+ ]
+}

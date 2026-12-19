@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, cast
 import config
 from auth import roles
 from auth.providers import acting_role_of
-from core import drain, placement
+from core import drain, placement, work_gate
 from core.config.config_builder import (
     build_agent_config,
     release_config_seat,
@@ -34,6 +34,7 @@ from core.sandbox.session_config_dir import (
     refuse_agent_state_below_editor,
 )
 from core.session import (
+    chat_rebuild,
     interactive_session,
     session_kind,
     visibility as _vis,
@@ -45,21 +46,22 @@ from core.session.resume_probe import (
 )
 from core.session.session_manager import (
     get_execution_layer,
-    get_layer_capabilities,
     layer_for_chat,
+    reconnecting,
     resolve_execution_path,
+    wait_reconnect,
 )
 from core.session.session_state import (
-    get_session_mode,
     get_user_tz,
     set_session_user_tz,
 )
+from services.engines.engine_resolution import engine_of_work
 from services.engines.subscription_pool import NoSubscriptionError
 from services.remote import remote_status
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.pg import run_db, run_db_fast
-from ws import wire_events as wire
+from ws import dashboard_bind, dashboard_turn_lock, wire_events as wire
 
 # ws/dashboard.py assembles the connection from the mixins at its end, so
 # its helpers are imported inside the functions that call them: this
@@ -67,7 +69,6 @@ from ws import wire_events as wire
 from ws.dashboard_chat_support import chat_mode_for_path, coerce_chat_mode
 from ws.dashboard_chat_text import (
     NO_COMPUTE_NOT_SENT,
-    grace_layer,
     live_model,
 )
 from ws.dashboard_prewarm import (
@@ -128,6 +129,9 @@ class _WarmupPlan:
     # place, label, default; place "" for the default); when it was minted.
     placed: tuple[str, str, str] = ("", "", "")
     minted_at: float = 0.0
+    # No compute machine can take a session on the person's default place:
+    # a new chat started there is refused before its row.
+    no_machine: bool = False
 
 
 def _built_placement(cfg):
@@ -182,9 +186,7 @@ class WarmupController(WarmupSpawn):
             # pins it local whatever the agent's target says), so there is
             # nothing to move it to — no banner, even when the agent's own
             # layer default resolves to a machine.
-            _wc = get_layer_capabilities(
-                resolve_execution_path(agent, chat.get("execution_path") or ""))
-            if _wc is not None and not _wc.runtime.supports_remote_execution:
+            if remote_status.engine_place(resolve_execution_path(agent, chat.get("execution_path") or "")):
                 return {}
             role = acting_role_of(self.user_sub, agent)
             if chat.get("user_sub") != self.user_sub and not roles.is_admin(role):
@@ -236,11 +238,11 @@ class WarmupController(WarmupSpawn):
             await self._send_error(f"Access denied for agent '{agent}'")
             return
         if not await run_db(agent_store.agent_exists, agent):
-            await self._send_error(f"Agent '{agent}' no longer exists")
+            await self._send_error(f"The agent '{agent}' no longer exists.")
             return
 
         permission_mode = chat_mode_for_path(msg.get("permission_mode", ""), "")
-        requested_model = await live_model(msg.get("model", ""))
+        requested_model = await live_model(msg.get("model", ""), msg.get("execution_path", ""))
         requested_exec_path = msg.get("execution_path", "")
 
         # Resolve current per-agent role — needed for both the match check
@@ -292,7 +294,8 @@ class WarmupController(WarmupSpawn):
         try:
             def _prewarm_path() -> tuple[str, bool, bool]:
                 from services.remote import remote_status
-                path = resolve_execution_path(agent, requested_exec_path)
+                # A frame with no engine: the person's own AI engine on the agent.
+                path = requested_exec_path or engine_of_work(agent, self.user_sub).engine
                 return path, _model_foreign_to_engine(requested_model, path), remote_status.keeps_beside(agent)
 
             resolved_exec_path, foreign_model, beside = await run_db(_prewarm_path)
@@ -466,10 +469,10 @@ class WarmupController(WarmupSpawn):
         # refreshes, so gate on live existence too. Its chats are already gone
         # (delete_agent), this stops a NEW chat from spawning on the dead slug.
         if not await run_db(agent_store.agent_exists, agent):
-            await self._send_error(f"Agent '{agent}' no longer exists")
+            await self._send_error(f"The agent '{agent}' no longer exists.")
             return
 
-        # The app on this screen at SEND time (APPS.md "Live apps"): the
+        # The app on this screen at SEND time: the
         # first prompt runs as a server kick seconds later, after the overlay
         # closed on send, so the kick carries the line captured now.
         if carries_prompt(msg) and "_focus_line" not in msg:
@@ -490,14 +493,16 @@ class WarmupController(WarmupSpawn):
         # rebind to the chat's stored agent and re-run the SAME access gates
         # against it, fail-closed. New chats (no row yet) keep the frame agent.
         _rebind_cid = msg.get("chat_id")
+        _rebind_row: dict = {"id": _rebind_cid, "session_id": ""}
         if _rebind_cid:
-            _chat_agent = ((await run_db_fast(task_store.get_chat, _rebind_cid)) or {}).get("agent") or ""
+            _rebind_row = (await run_db_fast(task_store.get_chat, _rebind_cid)) or _rebind_row
+            _chat_agent = _rebind_row.get("agent") or ""
             if _chat_agent and _chat_agent != agent:
                 if not self._can_access_agent(_chat_agent):
                     await self._send_error(f"Access denied for agent '{_chat_agent}'")
                     return
                 if not await run_db(agent_store.agent_exists, _chat_agent):
-                    await self._send_error(f"Agent '{_chat_agent}' no longer exists")
+                    await self._send_error(f"The agent '{_chat_agent}' no longer exists.")
                     return
                 logger.warning(
                     "WS dashboard warmup: agent mismatch for chat=%s — "
@@ -506,15 +511,29 @@ class WarmupController(WarmupSpawn):
                 )
                 agent = _chat_agent
 
+        # New work does not start while the platform refuses it (a full disk):
+        # a text this warmup carries is refused before any row is written,
+        # for a new chat and for a chat with no live session alike.
+        if carries_prompt(msg) and (refused := work_gate.refusal(agent)):
+            await self._refuse_input(refused, str(msg.get("queue_id") or ""))
+            return
         # A cold send on a chat another page is warming, or whose turn runs:
         # this page joins the chat and its text waits behind the turn in
         # progress, never a second warmup or a second first prompt. The same
         # while the platform holds new work (``core.drain``): the text waits
-        # in the chat's queue and no session is started for it.
+        # in the chat's queue and no session is started for it. A turn that
+        # runs or starts there (``turn_holder.live``) is a chat in progress,
+        # so another person's text is judged by the join before any row of
+        # it is written.
         if (_rebind_cid and carries_prompt(msg) and not input_queue.deleting(_rebind_cid)
-                and (self._chat_in_progress(_rebind_cid) or drain.holding())):
+                and (self._chat_in_progress(_rebind_row) or drain.holding())):
             await self._join_chat_in_progress(_rebind_cid, msg)
             return
+        # Its execution mode is the chat's, as the two execution mode frames
+        # are: during another person's turn the warm-up leaves it as it is.
+        if _rebind_cid and msg.get("execution_mode") and await dashboard_turn_lock.drive_refusal(
+                self, _rebind_cid):
+            msg = {**msg, "execution_mode": ""}
         # A new chat's first message cannot wait anywhere: its chat does not
         # exist yet. Refused before any row is written.
         if carries_prompt(msg) and drain.holding():
@@ -538,7 +557,9 @@ class WarmupController(WarmupSpawn):
         early = ""
         if (_rebind_cid and not input_queue.deleting(_rebind_cid)
                 and warmup_registry.get(_rebind_cid) is None):
-            await warmup_registry.register(_rebind_cid, self.user_sub, agent)
+            entry = await warmup_registry.register(_rebind_cid, self.user_sub, agent)
+            if carries_prompt(msg):
+                entry.prompt_for = self.user_sub or ""
             early = _rebind_cid
 
         # Tracks the warmup-in-progress window across ALL return paths
@@ -563,8 +584,10 @@ class WarmupController(WarmupSpawn):
             # existing chat gets the card under the message it could not send.
             # While the install's own machine restarts, an existing chat's
             # message waits for it instead (below, once this warmup is over).
-            # An existing chat is one the warmup put this socket on: an id
-            # the person may not open is refused as a new chat is.
+            # An existing chat is one the warmup put this socket on: an id it
+            # may not warm again (``_rewarm_chat_allowed``: another person's
+            # own chat, an admin's look at a colleague's included) is refused
+            # as a new chat is.
             cid = msg.get("chat_id") or ""
             if not cid or self.chat_id != cid:
                 raise
@@ -594,7 +617,7 @@ class WarmupController(WarmupSpawn):
                     # The inline kick below registers its pump a few awaits
                     # from here: the hold keeps a joined page's delivery
                     # from starting its text first (the kick's end ends it).
-                    input_queue.hold_first_turn(early)
+                    input_queue.hold_first_turn(early, self.user_sub or "")
                 await warmup_registry.unregister(early)
                 if outcome != "inline":
                     input_queue.first_turn_not_run(early)
@@ -630,7 +653,6 @@ class WarmupController(WarmupSpawn):
                 and input_queue.peek(self.chat_id)):
             input_queue.arm(self.chat_id)
         if outcome == "inline" and carries_prompt(msg) and self.session_id and self.chat_id:
-            holder = grace_layer(self.session_id, self.layer) if self.layer else None
             await self._handle_chat({
                 "text": msg.get("text", ""),
                 "images": msg.get("images", []),
@@ -640,18 +662,18 @@ class WarmupController(WarmupSpawn):
                 "_focus_line": msg.get("_focus_line", ""),
                 "_photos_dropped": msg.get("_photos_dropped", 0),
                 # The reuse above already waited out the machine's reconnect.
-                "_reconnect_waited": bool(holder and holder.is_session_grace_held(self.session_id)),
+                "_reconnect_waited": reconnecting(self.session_id),
             })
             input_queue.first_turn_not_run(self.chat_id)
 
     @staticmethod
-    def _chat_in_progress(cid: str) -> bool:
-        """Whether a cold send on ``cid`` joins it instead of warming it: the
-        chat is getting ready (another page's warmup, its first turn still
-        enqueued), a pump is registered for it (done or not: its end hands
-        the queue on), or a starter holds its claim."""
-        return (input_queue.getting_ready(cid) or _active_pumps.get(cid) is not None
-                or input_queue.is_claimed(cid))
+    def _chat_in_progress(chat: dict) -> bool:
+        """Whether a cold send on ``chat`` (its row) joins it instead of
+        warming it: a turn runs or starts there, the chat is getting ready
+        (another page's warmup, its first turn still enqueued), a pump is
+        registered for it, or a starter holds its claim."""
+        from core.session import turn_holder as th
+        return bool(th.taken(chat, (th.TURN, th.GETTING_READY, th.PUMP, th.CLAIM)))
 
     async def _join_chat_in_progress(self, cid: str, msg: dict, *, waiting: str = "") -> None:
         """A cold send on a chat in progress: the connection joins the chat
@@ -678,6 +700,9 @@ class WarmupController(WarmupSpawn):
         if refusal:
             await self._send({"type": wire.WARMUP_FAILED, "chat_id": cid,
                               "error": refusal, "reason": wire.REASON_BELOW_EDITOR})
+            return
+        # While another person's turn runs on a shared chat, nobody else sends.
+        if await dashboard_turn_lock.refuse_send(self, cid, str(msg.get("queue_id") or "")):
             return
         item = await self._prepare_turn_input(
             msg.get("text", ""), msg.get("images") or [], msg.get("files") or [])
@@ -707,13 +732,16 @@ class WarmupController(WarmupSpawn):
             # remote_store for a remote target; the path is the actual one for
             # storage, never "remote").
             role = acting_role_of(self.user_sub, agent, fallback_user=self.user)
-            path = resolve_execution_path(agent, requested_exec_path)
-            # Before the config exists: the layer the builders would build now.
-            # None when no compute machine can take a session of the
-            # platform's place: an existing chat is still opened (its own
-            # layer is read from its row, and a machine that reconnects may
-            # hold its session), a new chat is refused before its row.
-            # An engine that runs in the proxy (Direct LLM) has a layer either
+            # A frame with no engine: the person's own AI engine on the agent
+            # (an existing chat takes its row's below).
+            path = requested_exec_path or engine_of_work(agent, self.user_sub).engine
+            # Before the config exists: the layer the builders would build now,
+            # on the person's default place. None when no compute machine can
+            # take a session of the platform's place: an existing chat is
+            # still opened (its own layer is read from its row, and a machine
+            # that reconnects may hold its session), a new chat started there
+            # is refused before its row. An engine that runs in the proxy
+            # (Direct LLM, ``remote_status.engine_place``) has a layer either
             # way, and its tools still need the machine: ``no_machine`` says
             # that nothing can take a new session of the platform's place.
             from core.session.session_manager import compute_placement_for
@@ -725,18 +753,22 @@ class WarmupController(WarmupSpawn):
                 )
             except placement.NoComputeMachine:
                 return role, None, path, True
-            in_proxy = not layer.capabilities.runtime.supports_remote_execution
-            return role, layer, path, in_proxy and built is None
+            return role, layer, path, bool(remote_status.engine_place(path)) and built is None
 
         warmup_role, self.layer, effective_exec_path, no_machine = await run_db(_warm_role_layer)
         permission_mode = chat_mode_for_path(msg.get("permission_mode", ""), effective_exec_path)
-        requested_model = await live_model(msg.get("model", ""))  # frontend sends current selection
+        # The frontend sends its current selection.
+        requested_model = await live_model(msg.get("model", ""), effective_exec_path)
         # Dashboard light/dark mode → seeds Claude's TUI theme (interactive only).
         requested_theme = msg.get("theme", "")
         cid = msg.get("chat_id")
         # Task continue-gate: reject re-warm of a task this user can't continue
         # (agent-scoped → editor+; user-scoped → creator/admin) before spawning.
-        if await self._deny_task_continue(cid):
+        # The page draws a failed start with its words; a bare error shows
+        # only inside an open reply.
+        if refusal := await self._deny_task_continue(cid, quiet=True):
+            await self._send({"type": wire.WARMUP_FAILED, "chat_id": cid or "", "error": refusal,
+                              "reason": wire.REASON_SESSION_ERROR})
             return "skip"
         p = _WarmupPlan(
             agent=agent, msg=msg, requested_model=requested_model,
@@ -744,12 +776,16 @@ class WarmupController(WarmupSpawn):
             warmup_role=warmup_role, effective_exec_path=effective_exec_path,
             permission_mode=permission_mode, cid=cid,
             pw_task=self._pre_warmup_task,  # snapshot the in-flight eager pre-warm task
+            no_machine=no_machine,
         )
         if verdict := await self._warm_existing_chat(p):
             return verdict
-        if no_machine and not self.chat_id:
-            # A new chat (or a chat id this person may not open) with no
-            # compute machine: refused before anything is minted.
+        from ws import dashboard_chat_move
+        if no_machine and not self.chat_id and not dashboard_chat_move.picked_place(msg):
+            # A new chat (or a chat id this person may not warm again,
+            # ``_rewarm_chat_allowed``) on the default place with no compute
+            # machine: refused before anything is minted. A place the page
+            # picked is judged by ``place_new_chat`` before the mint.
             raise placement.NoComputeMachine()
         if verdict := await self._warm_mint_chat(p):
             return verdict
@@ -823,25 +859,23 @@ class WarmupController(WarmupSpawn):
                                   "reason": "session_error"})
                 return "skip"
             if p.chat and _rewarm_chat_allowed(
-                    p.chat, p.cid, self.user_sub, self.user_agents):
+                    p.chat, p.cid, self.user_sub, self.user_agents, admin=roles.is_admin(self.user_role)):
                 # A chat the socket was not on: it lets go of the one it was
                 # on, and holds no session until this chat's own is adopted
                 # (a start that fails or is stopped adopts none).
-                if p.cid != self.chat_id:
-                    self._detach_pty_viewer()
-                    self.session_id = None
-                self.chat_id = p.cid
+                dashboard_bind.bind(self, p.cid, p.chat.get("agent") or p.agent,
+                                    keep_session=p.cid == self.chat_id)
                 # Nothing holds the chat's session and no compute machine can
                 # start one: known before its message is written. The
                 # warmup's caller keeps the message waiting while the
                 # machine restarts, else shows the refusal under it.
                 from core.session.session_manager import no_compute_for
-                if await run_db(no_compute_for, p.chat):
+                if await run_db(functools.partial(no_compute_for, p.chat, person=self.user_sub or "")):
                     raise placement.NoComputeMachine()
                 # Persist the prompt at send-time for an existing-chat cold send
                 # (resumed dead session): the frontend warmup carries the text
                 # when its session is cold, and the server-kick skips re-persist.
-                await self._persist_first_prompt(self.chat_id, p.msg)
+                await self._persist_first_prompt(p.cid, p.msg)
                 p.old_session_id = p.chat.get("session_id")
                 p.permission_mode = p.chat.get("permission_mode", p.permission_mode)
                 p.chat_model = p.chat.get("model", "")
@@ -876,95 +910,44 @@ class WarmupController(WarmupSpawn):
                         user_sub=self.user_sub, role=p.warmup_role,
                     ))
 
+                # Live INTERACTIVE session (PTY) — re-attach the viewer rather
+                # than re-spawn, under whatever id the chat's terminal runs.
+                # The headless is_session_alive check below never sees PTY
+                # sessions (they live in interactive_session, not the layer's
+                # registry), so this must come first.
+                isess = interactive_session.find_live_for_chat(p.cid)
+                if isess is not None:
+                    await dashboard_bind.adopt_live_session(self, p.chat, isess.session_id, terminal=isess)
+                    # Client attaches via pty_attach (see _dispatch).
+                    return "inline"
+                # A call's own session that outlived its call is closed, never
+                # reused: the chat starts its own on the transcript below.
+                if p.old_session_id and chat_rebuild.calls_leftover(p.chat, p.old_session_id):
+                    await chat_rebuild.close_chat_session(
+                        {"id": p.cid, "session_id": p.old_session_id}, reason="call ended",
+                        require_idle=False, lock=True, headless_only=True, drop_away=True)
                 # If the process is still alive, reuse directly
                 if p.old_session_id:
-                    # Live INTERACTIVE session (PTY) — re-attach the viewer rather
-                    # than re-spawn. The headless is_session_alive check below
-                    # never sees PTY sessions (they live in interactive_session,
-                    # not the layer's registry), so this must come first.
-                    isess = interactive_session.get(p.old_session_id)
-                    if isess is not None and isess.alive:
-                        from core.concurrency import acquire_chat_slot
-                        # Re-acquire with the live session's target so a REMOTE
-                        # interactive re-attach never takes a local-G slot.
-                        # A LIVE session is already tracked, so this is the
-                        # idempotent path today — but check the Admission
-                        # anyway: silently attaching an unadmitted session is
-                        # the failure mode a future reordering would hit. The
-                        # owner is recorded only for a connection that drives
-                        # the chat; a re-attach is never capped.
-                        adm = await acquire_chat_slot(
-                            p.old_session_id, target=isess.target,
-                            user_sub=None if self._view_only else self.user_sub,
-                            per_user_cap=False)
-                        if not adm:
-                            await self._send_error(cast("str", adm.user_message))
-                            return "inline"
-                        self.session_id = p.old_session_id
-                        await self._send({
-                            "type": wire.WARMUP_READY,
-                            "session_id": self.session_id,
-                            "chat_id": self.chat_id,
-                            "mode": get_session_mode(p.old_session_id),
-                            "model": p.chat_model or await run_db(config.get_cli_model, p.agent),
-                            "execution_path": p.effective_exec_path,
-                            "interactive": True,
-                            # Live turn state at attach: visiting a mid-turn
-                            # interactive chat re-fires warmup_started/ready,
-                            # and status broadcasts are transition-only — this
-                            # field is what keeps the sidebar dot truthful
-                            # (finishWarmup maps True → streaming).
-                            "turn_open": isess.turn_open,
-                        })
-                        # Client attaches via pty_attach (see _dispatch).
-                        return "inline"
                     # A machine in its reconnect grace is coming back: its live
                     # session is reused, never resumed over (still reconnecting
                     # after the wait too: the turn then waits for it).
-                    holder = grace_layer(p.old_session_id, self.layer) if self.layer else None
-                    if holder and (
-                            await cast("ExecutionLayer", self.layer).is_session_alive(p.old_session_id)
-                            or await holder.wait_session_reconnect(p.old_session_id)
-                            or holder.is_session_grace_held(p.old_session_id)):
-                        # Confirm the concurrency slot (idempotent for a tracked
-                        # session), using the chat's pinned target so a REMOTE
-                        # session is a no-op (and a local-full proxy doesn't
-                        # reject reconnecting to a remote chat).
-                        from core.concurrency import acquire_chat_slot
-                        adm = await acquire_chat_slot(
-                            p.old_session_id, target=p.chat.get("execution_target") or placement.LOCAL,
-                            execution_path=p.chat.get("execution_path"),
-                            user_sub=None if self._view_only else self.user_sub,
-                            per_user_cap=False,
-                        )
-                        if not adm:
-                            await self._send_error(cast("str", adm.user_message))
-                            return "skip"
-                        self.session_id = p.old_session_id
-                        await self._send({
-                            "type": wire.WARMUP_READY,
-                            "session_id": self.session_id,
-                            "chat_id": self.chat_id,
-                            "mode": get_session_mode(p.old_session_id),
-                            "model": p.chat_model or await run_db(config.get_cli_model, p.agent),
-                            "execution_path": p.effective_exec_path,
-                            "interactive": False,
-                        })
-                        return "inline"
+                    if self.layer and (
+                            await self.layer.is_session_alive(p.old_session_id)
+                            or await wait_reconnect(p.old_session_id)
+                            or reconnecting(p.old_session_id)):
+                        adopted = await dashboard_bind.adopt_live_session(self, p.chat, p.old_session_id)
+                        return "inline" if adopted else "skip"
             else:
                 # Invalid/denied chat_id — will create new. Also drop any
                 # chat this connection was viewing (resume_chat may have set
                 # it from the SAME denied/deleted row): keeping it would make
                 # the fresh spawn below adopt that chat id and overwrite its
                 # session binding instead of creating a genuinely new chat.
-                self.chat_id = None
-                self.session_id = None
+                dashboard_bind.off_chat(self)
         else:
-            # No chat_id — new chat. Reset viewed connection state from any previous chat
-            # on this WebSocket connection.
-            self._detach_pty_viewer()  # leaving any interactive chat we were viewing
-            self.chat_id = None
-            self.session_id = None
+            # No chat_id — new chat: nothing of any previous chat on this
+            # WebSocket connection stays viewed.
+            dashboard_bind.off_chat(self)
         return None
 
     async def _warm_mint_chat(self, p: _WarmupPlan) -> str | None:
@@ -997,6 +980,10 @@ class WarmupController(WarmupSpawn):
                                                              p.effective_exec_path, p.warmup_role)
             if placed is None:
                 return "skip"
+            if not placed[0] and p.no_machine:
+                # The pick is the person's default, where no compute machine
+                # can take the chat.
+                raise placement.NoComputeMachine()
             p.placed = placed
             # Resolve the model + role that form the pre-warm match key (the tail
             # checks them after awaiting the eager pre-warm). Model precedence:
@@ -1042,8 +1029,9 @@ class WarmupController(WarmupSpawn):
             # first await the eager pre-warm (no longer done on the WS loop), so the
             # chat below is allocated + announced immediately and the reuse happens in
             # the background.
-            self.chat_id = str(uuid.uuid4())
-            self.session_id = None   # a new chat's session is the one its start adopts
+            # A new chat's session is the one its start adopts.
+            new_cid = str(uuid.uuid4())
+            dashboard_bind.bind(self, new_cid, p.agent, minted=True)
             p.minted = True
             p.chat_model = p.target_model
             p.chat_exec_mode = p.requested_exec_mode
@@ -1054,12 +1042,12 @@ class WarmupController(WarmupSpawn):
                     self.deferred_mode = ""
             # The chat row (pinned where placed) first, then the prompt — both on the chat's lane.
             p.minted_at = time.monotonic()
-            await chat_writer.submit(self.chat_id, functools.partial(
-                dashboard_chat_move.mint_new_chat, self.chat_id, chat_owner, self.agent_name,
+            await chat_writer.submit(new_cid, functools.partial(
+                dashboard_chat_move.mint_new_chat, new_cid, chat_owner, self.agent_name,
                 p.permission_mode, model=p.chat_model, execution_path=p.effective_exec_path,
                 execution_mode=p.chat_exec_mode, placed=p.placed, actor=self.user_sub or "",
             ), label="create_chat")
-            await self._persist_first_prompt(self.chat_id, p.msg)
+            await self._persist_first_prompt(new_cid, p.msg)
         return None
 
     async def _warm_announce(self, p: _WarmupPlan) -> None:
@@ -1077,7 +1065,9 @@ class WarmupController(WarmupSpawn):
         # slow session spawn is backgrounded below so the WS loop stays free
         # to handle chat-switch / abort during the spawn.
         # The plan settled the chat (existing or minted) before the announce.
-        await warmup_registry.register(cast("str", self.chat_id), self.user_sub, self.agent_name)
+        entry = await warmup_registry.register(cast("str", self.chat_id), self.user_sub, self.agent_name)
+        if carries_prompt(p.msg) and not entry.prompt_for:
+            entry.prompt_for = self.user_sub or ""
         await warmup_registry.attach_listener(cast("str", self.chat_id), self._send)
         self._attached_warmups.add(cast("str", self.chat_id))
         await warmup_registry.emit(cast("str", self.chat_id), {
@@ -1137,7 +1127,7 @@ class WarmupController(WarmupSpawn):
             # starts keeps waiting behind it (core/events/input_queue.py).
             # A stopped spawn kicks nothing and holds nothing.
             if run.res is not None and not run.res.interactive and carries_prompt(w.msg) and not run.aborted:
-                input_queue.hold_first_turn(w.wcid)
+                input_queue.hold_first_turn(w.wcid, self.user_sub or "")
             # Terminal event emitted; drop the registry entry so the next
             # chat reusing this WS doesn't see stale state.
             await warmup_registry.unregister(w.wcid)

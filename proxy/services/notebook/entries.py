@@ -8,10 +8,10 @@ setting that budgets the prompt section.
 
 from __future__ import annotations
 
-import re
 import uuid
 from datetime import datetime
 
+from core.plain_words import one_line
 from services.notebook.read_set import read_set
 from storage.notebook import db_notebook
 
@@ -25,16 +25,6 @@ INLINE_BYTES_SETTING = "notebook_inline_bytes"
 INLINE_BYTES_DEFAULT = 3072
 INLINE_BYTES_MAX = 16384
 
-# What never reaches the table: C0 and C1 controls (whitespace is folded to
-# one space before this runs), lone surrogates (psycopg refuses them), and
-# the bidirectional and zero-width marks that could make an entry render as
-# something else in another agent's prompt: the set the chat title strips
-# (``api/agents/chats.py``), so ZWNJ and ZWJ (200c, 200d) stay for composite
-# emoji and Persian or Indic text.
-_UNSAFE = re.compile(
-    "[\u0000-\u001f\u007f-\u009f\ud800-\udfff\u200b\u200e\u200f"
-    "\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]"
-)
 
 
 class EntryRefused(ValueError):
@@ -43,8 +33,10 @@ class EntryRefused(ValueError):
 
 def clean_text(text: str) -> str:
     """The text as it is stored: one line, every run of whitespace one
-    space, the unsafe characters gone, trimmed."""
-    return _UNSAFE.sub("", " ".join((text or "").split())).strip()
+    space, the marks OtoDock never puts into a sentence gone
+    (``plain_words.one_line``: lone surrogates, which psycopg refuses,
+    among them), trimmed."""
+    return one_line(text or "")
 
 
 def post(agent: str, author_sub: str | None, surface: str, text: str) -> dict:

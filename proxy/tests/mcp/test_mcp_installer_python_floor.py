@@ -3,9 +3,9 @@
 The pypi branch has always recreated the venv with ``uv venv --python <spec>``
 when the resolver names a Python floor; bundled MCPs (server.py +
 requirements.txt — every custom/core MCP) silently lacked the retry, so a
-satellite whose default python is too old failed them forever (live-hit
-2026-07-19: music-gen-mcp needs >=3.11 on a 3.10 satellite venv). These tests
-script the subprocess sequence to pin the retry behavior.
+satellite whose default python is too old failed them forever (music-gen-mcp
+needs >=3.11, the satellite's venv may be 3.10). These tests script the
+subprocess sequence to pin the retry behavior.
 """
 
 import asyncio

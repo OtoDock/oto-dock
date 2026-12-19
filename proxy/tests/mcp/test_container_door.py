@@ -83,6 +83,10 @@ class FakeTool:
         self.init_status = 200
         self.get_status = 200
         self.call_answer = None
+        # What its tools/list answers in place of the usual list (a server
+        # reinstalled with new code), and how long the answer takes.
+        self.tools: list[dict] | None = None
+        self.list_delay = 0.0
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
         if not self.running:
@@ -130,6 +134,9 @@ class FakeTool:
         if msg["method"].startswith("notifications/"):
             return httpx.Response(202)
         if msg["method"] == "tools/list":
+            await asyncio.sleep(self.list_delay)
+            if self.tools is not None:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": self.tools}})
             # A tool with a sign-in lists what its account may use.
             account = request.headers.get("authorization", "").removeprefix("Bearer ")
             extra = [{"name": f"for-{account}", "inputSchema": {}}] if account.startswith("tok-") else []
@@ -514,6 +521,112 @@ def test_ready_wakes_a_sleeping_tool_for_a_platform_dial(rig):
     assert asyncio.run(door.ready(rig["manifest"])) == ""
     assert len(rig["wakes"]) == 1
 
+
+
+@pytest.fixture
+def host_memory(monkeypatch):
+    """Whether a call's wake finds room on the host, and every wake asked or
+    counted."""
+    from core import concurrency
+    from core.concurrency_scan import Admission
+    seen = {"room": True, "asked": [], "counted": []}
+
+    async def admit(name, est_mb):
+        seen["asked"].append((name, est_mb))
+        if not seen["room"]:
+            return Admission(False, "tool_memory", "no room")
+        seen["counted"].append(est_mb)
+        return Admission(True)
+    monkeypatch.setattr(concurrency, "admit_wake", admit)
+    monkeypatch.setattr(concurrency, "note_tool_start", seen["counted"].append)
+    monkeypatch.setattr(lifecycle, "tool_estimate_mb", lambda m: 850)
+    return seen
+
+
+def test_a_wake_with_no_room_on_the_host_says_so_and_marks_nothing(rig, host_memory):
+    rig["tool"].running = False
+    state.of("video-tools").asleep = True
+    host_memory["room"] = False
+    assert asyncio.run(door.ready(rig["manifest"])) == (
+        "There is not enough free memory to start the Video Tools tool right now. Try again in a few minutes.")
+    assert rig["wakes"] == [] and state.of("video-tools").failed == ""
+    host_memory["room"] = True
+    assert asyncio.run(door.ready(rig["manifest"])) == ""
+    assert len(rig["wakes"]) == 1
+    assert host_memory["asked"] == [("video-tools", 850)] * 2 and host_memory["counted"] == [850]
+
+
+def test_a_wake_nobody_waits_for_is_counted_and_never_asked(rig, host_memory):
+    rig["tool"].running = False
+    state.of("video-tools").asleep = True
+
+    async def scene():
+        door.wake_in_background(rig["manifest"])
+        await door._door.wakes["video-tools"]
+    asyncio.run(scene())
+    assert len(rig["wakes"]) == 1
+    assert host_memory["asked"] == [] and host_memory["counted"] == [850]
+
+
+def test_a_sessions_call_asks_the_servers_memory_before_it_wakes_the_tool(rig, host_memory):
+    """The usual call: the tool's record is saved, the tool sleeps. With no
+    room the call reads the memory sentence, nothing starts and no failure
+    is marked; with room it wakes the tool once, counted once."""
+    rig["tool"].running = False
+    state.of("video-tools").asleep = True
+    host_memory["room"] = False
+
+    async def call():
+        return _answer_of(await _body(await _post("s1", rig["cred"], _call())), 7)
+    refused = asyncio.run(call())
+    assert "There is not enough free memory to start the Video Tools tool right now." in json.dumps(refused)
+    assert rig["wakes"] == [] and state.of("video-tools").failed == ""
+    host_memory["room"] = True
+    assert asyncio.run(call())["result"]["content"][0]["text"] == "done"
+    assert len(rig["wakes"]) == 1
+    assert host_memory["asked"] == [("video-tools", 850)] * 2 and host_memory["counted"] == [850]
+
+
+def test_two_waits_for_one_sleeping_tool_start_it_and_count_it_once(rig, host_memory, monkeypatch):
+    rig["tool"].running = False
+    rig["state"]["wake_s"] = 0.3
+    state.of("video-tools").asleep = True
+
+    def slow_estimate(_m):
+        time.sleep(0.05)
+        return 850
+    monkeypatch.setattr(lifecycle, "tool_estimate_mb", slow_estimate)
+
+    async def dials():
+        return await asyncio.gather(door.ready(rig["manifest"]), door.ready(rig["manifest"]))
+    assert asyncio.run(dials()) == ["", ""]
+    assert len(rig["wakes"]) == 1 and host_memory["counted"] == [850]
+    state.of("video-tools").asleep = True
+    rig["tool"].running = False
+
+    async def one(sid):
+        return _answer_of(await _body(await _post(sid, rig["cred"], _call())), 7)
+
+    async def calls():
+        return await asyncio.gather(one("s2"), one("s3"))
+    assert [a["result"]["content"][0]["text"] for a in asyncio.run(calls())] == ["done", "done"]
+    assert len(rig["wakes"]) == 2 and host_memory["counted"] == [850, 850]
+
+
+def test_a_tool_with_no_record_and_no_room_says_so(rig, host_memory):
+    """The record's first read wakes the tool: refused for memory, the
+    handshake answers the memory sentence, never "still starting"."""
+    rig["records"].clear()
+    rig["tool"].running = False
+    state.of("video-tools").asleep = True
+    host_memory["room"] = False
+
+    async def scenario():
+        return _answer_of(await _body(await _post("s1", rig["cred"], _init())), 1)
+    answer = asyncio.run(scenario())
+    assert answer["error"]["message"] == (
+        "There is not enough free memory to start the Video Tools tool right now. Try again in a few minutes.")
+    assert rig["wakes"] == [] and state.of("video-tools").failed == ""
 
 def test_hold_is_use_for_its_block(rig):
     with door.hold(rig["manifest"]):
@@ -1365,6 +1478,171 @@ def test_a_record_the_store_does_not_keep_is_held_in_memory_and_says_so(rig, mon
         answer = _answer_of(asyncio.run(_body(asyncio.run(_post("s1", rig["cred"], _init())))), 1)
     assert answer["result"]["serverInfo"]["name"] == "video-tools"
     assert any("held in memory only" in r.getMessage() for r in caplog.records)
+
+
+# --- the records forgotten with the saved answers ---------------------------------
+
+
+_NEW_TOOLS = [{"name": "render", "title": "Video render", "inputSchema": {}},
+              {"name": "trim", "title": "Video trim", "inputSchema": {}}]
+
+
+@pytest.fixture
+def store_forget(rig, monkeypatch):
+    """The store's delete on the rig's saved records, by its own filter
+    (``mcp_store.delete_tool_listings``)."""
+    from storage.mcp import mcp_store
+
+    def delete(*, server_name=None, person=None, agent_name=None):
+        if server_name is not None:
+            gone = [k for k in rig["records"] if k[0] == server_name]
+            scoped = [k for k in rig["scoped"] if k[1] == server_name]
+        elif person:
+            gone = []
+            scoped = [k for k in rig["scoped"] if k[0][1] == person and agent_name in (None, k[0][0])]
+        else:
+            return 0
+        for k in gone:
+            rig["records"].pop(k)
+        for k in scoped:
+            rig["scoped"].pop(k)
+        return len(gone) + len(scoped)
+    monkeypatch.setattr(mcp_store, "delete_tool_listings", delete)
+    return rig
+
+
+def test_a_reinstall_at_the_same_version_lists_its_new_tools_and_titles(store_forget):
+    """The fingerprint holds (same version, same settings): only the forget
+    of the update's end reads the server again."""
+    from services.containers import door_jobs
+    from services.mcp import tool_listing
+    rig = store_forget
+
+    async def tools(sid: str) -> list[str]:
+        listed = _answer_of(await _body(await _post(sid, rig["cred"], _list())), 2)
+        return [t["name"] for t in listed["result"]["tools"]]
+
+    async def scenario():
+        held = await tools("s1")
+        title = await door_jobs._title(rig["cred"], rig["manifest"], door._PLATFORM, "render")
+        rig["tool"].tools = _NEW_TOOLS             # the same version installed again with new code
+        before = await tools("s2"), await door_jobs._title(rig["cred"], rig["manifest"], door._PLATFORM, "render")
+        assert await asyncio.to_thread(tool_listing.forget, server="video-tools") == 1
+        after = await tools("s3"), await door_jobs._title(rig["cred"], rig["manifest"], door._PLATFORM, "render")
+        return held, title, before, after
+
+    held, title, before, after = asyncio.run(scenario())
+    assert (held, title) == (["render"], "render")
+    assert before == (["render"], "render")
+    assert after == (["render", "trim"], "Video render")
+
+
+def test_the_forget_follows_the_stores_filter_scope_by_scope(store_forget):
+    from services.mcp import tool_listing
+    held = {("video-tools", None, "fp1"), ("video-tools", ("agent-a", "ana"), "fp1-a"),
+            ("pages", None, "fp9"), ("pages", ("agent-a", "ana"), "fp9-a"),
+            ("pages", ("agent-b", "ana"), "fp9-b"), ("pages", ("agent-a", "bob"), "fp9-c")}
+
+    def hold() -> None:
+        door._door.records.clear()
+        door._door.records.update({m: {"lists": {}} for m in held})
+
+    def left() -> set:
+        return set(door._door.records)
+
+    hold()
+    tool_listing.forget(server="video-tools")
+    assert left() == {m for m in held if m[0] == "pages"}       # another server's stays
+    hold()
+    tool_listing.forget(person="ana", agent="agent-a")
+    assert left() == held - {("video-tools", ("agent-a", "ana"), "fp1-a"), ("pages", ("agent-a", "ana"), "fp9-a")}
+    hold()
+    tool_listing.forget(person="ana")
+    assert left() == {m for m in held if m[1] is None or m[1][1] != "ana"}   # the platform's and Bob's stay
+    hold()
+    tool_listing.forget(agent="agent-a")
+    assert left() == held                                        # an agent alone names nothing
+    hold()
+    tool_listing.forget(server="pages", person="bob")
+    assert left() == {m for m in held if m[0] == "video-tools"}  # a server's every scope, as the store
+
+
+def test_a_read_in_flight_at_the_forget_keeps_nothing_it_read(store_forget):
+    from services.mcp import tool_listing
+    rig = store_forget
+    rig["records"].clear()
+    rig["tool"].list_delay = 0.3
+
+    async def scenario():
+        reading = asyncio.ensure_future(_post("s1", rig["cred"], _list()))
+        await asyncio.sleep(0.1)                     # the door reads the old server
+        assert not reading.done()
+        tool_listing.forget(server="video-tools")
+        await _body(await reading)
+        kept = dict(door._door.records), dict(rig["records"])
+        rig["tool"].list_delay = 0.0
+        await _body(await _post("s2", rig["cred"], _list()))
+        return kept, dict(door._door.records), dict(rig["records"])
+
+    (memory, saved), memory_after, saved_after = asyncio.run(scenario())
+    assert memory == {} and saved == {}
+    assert list(memory_after) == [("video-tools", None, "fp1")] and list(saved_after) == [("video-tools", "fp1")]
+
+
+def test_a_forget_from_a_worker_thread_hides_the_old_record_at_once_and_the_loop_drops_it(store_forget, monkeypatch):
+    """As ``after_install`` calls it: the next read after the forget is the
+    server's new one, and the old record's drop runs on the loop's thread."""
+    import threading
+
+    from core import background
+    from services.mcp import tool_listing
+    rig = store_forget
+    dropped_on: list[int] = []
+    real = door._drop_records
+    monkeypatch.setattr(door, "_drop_records", lambda *a: dropped_on.append(threading.get_ident()) or real(*a))
+
+    async def scenario():
+        background.bind_loop()
+        try:
+            await _body(await _post("s1", rig["cred"], _list()))
+            held = list(door._door.records)
+            rig["tool"].tools = _NEW_TOOLS
+            await asyncio.to_thread(tool_listing.forget, server="video-tools")
+            listing = await door._record(rig["cred"], rig["manifest"], door._PLATFORM)
+            return held, listing, threading.get_ident()
+        finally:
+            background.unbind_loop()
+
+    held, listing, loop_thread = asyncio.run(scenario())
+    assert held == [("video-tools", None, "fp1")]
+    assert [t["name"] for t in listing["lists"]["tools/list"]] == ["render", "trim"]
+    assert dropped_on == [loop_thread]
+
+
+def test_a_held_record_answers_nothing_once_its_forget_returns_before_the_loop_drops_it(store_forget):
+    """The window a worker's result can open: the forget's caller goes on
+    before the loop runs the drop it was handed (here a forget on the loop's
+    own thread, whose drop waits for the loop). The record is still held,
+    and a read finds it stale all the same."""
+    from core import background
+    from services.mcp import tool_listing
+    rig = store_forget
+
+    async def scenario():
+        background.bind_loop()
+        try:
+            await _body(await _post("s1", rig["cred"], _list()))
+            rig["tool"].tools = _NEW_TOOLS
+            tool_listing.forget(server="video-tools")
+            still_held = list(door._door.records)
+            listing = await door._record(rig["cred"], rig["manifest"], door._PLATFORM)
+            return still_held, listing
+        finally:
+            background.unbind_loop()
+
+    still_held, listing = asyncio.run(scenario())
+    assert still_held == [("video-tools", None, "fp1")]
+    assert [t["name"] for t in listing["lists"]["tools/list"]] == ["render", "trim"]
 
 
 def test_the_row_reads_the_switch_from_the_set_it_is_given(rig, monkeypatch):

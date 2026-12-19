@@ -27,22 +27,22 @@ def _row(layer, *, sub_id, provider="openai_compatible", status="active",
 def test_group_by_provider_and_normalized_url():
     rows = [
         (_row("direct-llm", sub_id="d1", label="Local Qwen"),
-         {"endpoint_url": "http://192.168.1.8:8080/v1/", "api_key": "k"}),
+         {"endpoint_url": "http://192.168.1.30:8080/v1/", "api_key": "k"}),
         (_row("codex-cli", sub_id="c1"),
-         {"endpoint_url": " http://192.168.1.8:8080/v1"}),
+         {"endpoint_url": " http://192.168.1.30:8080/v1"}),
         (_row("direct-llm", sub_id="d2", provider="ollama"),
-         {"endpoint_url": "http://192.168.1.8:11434"}),
+         {"endpoint_url": "http://192.168.1.30:11434"}),
     ]
     groups = store_mod.group_local_endpoint_rows(rows)
     assert [g["provider"] for g in groups] == ["openai_compatible", "ollama"]
     shared = groups[0]
-    assert shared["endpoint_url"] == "http://192.168.1.8:8080/v1"
+    assert shared["endpoint_url"] == "http://192.168.1.30:8080/v1"
     assert shared["label"] == "Local Qwen"
     assert shared["has_api_key"] is True
     assert set(shared["engines"]) == {"direct-llm", "codex-cli"}
     assert shared["engines"]["codex-cli"]["id"] == "c1"
     assert shared["group"] == store_mod.local_endpoint_group_key(
-        "openai_compatible", "http://192.168.1.8:8080/v1/")
+        "openai_compatible", "http://192.168.1.30:8080/v1/")
     assert groups[1]["has_api_key"] is False
 
 
@@ -333,7 +333,7 @@ def test_a_vendor_provider_with_an_admins_address_is_refused_on_a_hosted_install
 
     import api.admin.execution_layers as api_mod
     req = api_mod.AddSubscriptionRequest(provider="openai", auth_type="local_endpoint",
-                                         endpoint_url="http://192.168.1.8:8080/v1")
+                                         endpoint_url="http://192.168.1.30:8080/v1")
     with patch.object(api_mod.config, "OTODOCK_CLOUD", True), \
             patch.object(api_mod, "require_admin", lambda u: u):
         with pytest.raises(HTTPException) as ei:
@@ -366,10 +366,10 @@ def test_an_endpoint_the_sdk_dials_is_checked_at_the_dial(monkeypatch):
     from services.infra import pinned_http
     for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
-    checked = openai_adapter._checked_http("http://192.168.1.8:8080/v1")["http_client"]
+    checked = openai_adapter._checked_http("http://192.168.1.30:8080/v1")["http_client"]
     assert isinstance(checked._transport, pinned_http.CheckedTransport)
     assert checked._transport.policy is pinned_http.admin_host
     assert openai_adapter._checked_http(None) == {}
     monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
-    assert pinned_http.admin_host("192.168.1.8")
+    assert pinned_http.admin_host("192.168.1.30")
     asyncio.run(checked.aclose())

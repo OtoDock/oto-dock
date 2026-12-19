@@ -136,6 +136,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": true,
+     "persona_parts": "",
      "platform_role": "member",
      "session_id": "<sid>",
      "task_type": "task",
@@ -163,7 +164,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-agent",
-     "model": "",
+     "model": "gpt-char-1",
      "sticky_scope": "local:/char/.claude"
     }
    }
@@ -181,6 +182,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "gpt-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },
@@ -391,6 +393,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": false,
+     "persona_parts": "",
      "platform_role": "creator",
      "session_id": "<sid>",
      "task_type": "task",
@@ -418,7 +421,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-shared",
-     "model": "",
+     "model": "claude-char-1",
      "sticky_scope": "local:/char/.claude"
     }
    }
@@ -436,6 +439,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "claude-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },
@@ -651,6 +655,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": true,
+     "persona_parts": "",
      "platform_role": "",
      "session_id": "<sid>",
      "task_type": "task",
@@ -678,7 +683,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-agent",
-     "model": "",
+     "model": "claude-char-1",
      "sticky_scope": "local:/char/.claude"
     }
    }
@@ -696,6 +701,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "claude-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },
@@ -904,6 +910,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": true,
+     "persona_parts": "",
      "platform_role": "member",
      "session_id": "<sid>",
      "task_type": "task",
@@ -931,7 +938,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-agent",
-     "model": "",
+     "model": "claude-char-1",
      "sticky_scope": "m-admin:/char/.claude"
     }
    }
@@ -950,6 +957,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "claude-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },
@@ -1153,6 +1161,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": true,
+     "persona_parts": "",
      "platform_role": "member",
      "session_id": "<sid>",
      "task_type": "task",
@@ -1180,7 +1189,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-agent",
-     "model": "",
+     "model": "claude-char-1",
      "sticky_scope": "m-vic:/char/.claude"
     }
    }
@@ -1199,6 +1208,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "claude-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },
@@ -1391,6 +1401,7 @@
      "force_config": false,
      "memory_agent_enabled": true,
      "memory_user_enabled": true,
+     "persona_parts": "",
      "platform_role": "member",
      "session_id": "<uuid>",
      "task_type": "",
@@ -1418,7 +1429,7 @@
     "call": "resolve_subscription_env",
     "kwargs": {
      "agent_info": "char-agent",
-     "model": "",
+     "model": "claude-char-1",
      "sticky_scope": "local:/char/.claude"
     }
    }
@@ -1437,6 +1448,7 @@
     "extra_env": {
      "SUB_ENV": "1"
     },
+    "model": "claude-char-1",
     "multi_value_envs": {
      "OTO_STUB_ROOTS": ":"
     },

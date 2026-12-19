@@ -178,7 +178,7 @@ class TestResourceMetadata:
 
     @pytest.mark.asyncio
     async def test_http_resource_refused_before_any_call(self, vendor):
-        with pytest.raises(ma.AuthorizationError, match="not an https URL"):
+        with pytest.raises(ma.AuthorizationError, match="not an https address"):
             await ma.discover("http://mcp.example.com/mcp")
         assert vendor.requests == []
 
@@ -203,7 +203,7 @@ class TestServerMetadata:
         _standard(vendor)
         vendor.routes[AS_META] = (200, _as_doc(**{key: "https://api.example.com/x"}), {})
         with pytest.raises(ma.AuthorizationError,
-                           match=rf"mcp.example.com's {key} sits on another origin \(api.example.com\)"):
+                           match=rf"mcp.example.com's {key} sits on another origin: api.example.com"):
             await ma.discover(RESOURCE)
 
     @pytest.mark.asyncio
@@ -262,7 +262,7 @@ class TestServerMetadata:
     async def test_a_consent_page_over_http_refused(self, vendor):
         _standard(vendor)
         vendor.routes[AS_META] = (200, _as_doc(authorization_endpoint="http://login.example.org/authorize"), {})
-        with pytest.raises(ma.AuthorizationError, match="not an https URL"):
+        with pytest.raises(ma.AuthorizationError, match="not an https address"):
             await ma.discover(RESOURCE)
 
     @pytest.mark.asyncio
@@ -270,7 +270,7 @@ class TestServerMetadata:
     async def test_a_user_name_in_an_endpoint_refused(self, vendor, key):
         _standard(vendor)
         vendor.routes[AS_META] = (200, _as_doc(**{key: "https://mcp.example.com@evil.example/x"}), {})
-        with pytest.raises(ma.AuthorizationError, match="carries a user name"):
+        with pytest.raises(ma.AuthorizationError, match="holds a user name"):
             await ma.discover(RESOURCE)
 
     @pytest.mark.asyncio
@@ -294,14 +294,14 @@ class TestServerMetadata:
             issuer=issuer, authorization_endpoint="https://platform.postiz.com/oauth/authorize",
             token_endpoint="https://platform.postiz.com/oauth/token"), {})
         with pytest.raises(ma.AuthorizationError,
-                           match=r"api.postiz.com's token_endpoint sits on another origin \(platform.postiz.com\)"):
+                           match=r"api.postiz.com's token_endpoint sits on another origin: platform.postiz.com"):
             await ma.discover(resource)
 
     @pytest.mark.asyncio
     async def test_http_endpoint_refused(self, vendor):
         _standard(vendor)
         vendor.routes[AS_META] = (200, _as_doc(authorization_endpoint="http://mcp.example.com/authorize"), {})
-        with pytest.raises(ma.AuthorizationError, match="not an https URL"):
+        with pytest.raises(ma.AuthorizationError, match="not an https address"):
             await ma.discover(RESOURCE)
 
     @pytest.mark.asyncio

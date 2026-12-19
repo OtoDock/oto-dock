@@ -1,0 +1,235 @@
+{
+ "host chat note": [
+  {
+   "by": "",
+   "kind": "note",
+   "person": "user-admin",
+   "prompt": "[Meeting \"Plan the launch\" (mtg-inbox) ended <time> UTC after 3 turns, with Head, Alpha, Beta. Summary: Budget is fine; we close. The person sees the whole meeting in this chat; you have only this note.]",
+   "role": "admin"
+  }
+ ],
+ "meeting row": {
+  "active": [
+   "head",
+   "alpha",
+   "beta"
+  ],
+  "status": "active",
+  "summary": ""
+ },
+ "notes left": [],
+ "still queued": [],
+ "timeline": [
+  [
+   "system",
+   "meeting_started",
+   {
+    "max_turns": 30,
+    "meeting_id": "mtg-inbox",
+    "moderator": "head",
+    "participants": [],
+    "topic": "Plan the launch"
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-inbox"
+   }
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "text",
+   "head",
+   "Alpha, the agenda."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "alpha"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "queue_turn",
+   [
+    [
+     "q-budget",
+     "user-admin",
+     "What about the budget?"
+    ]
+   ]
+  ],
+  [
+   "send",
+   "head"
+  ],
+  [
+   "send",
+   "alpha"
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "alpha",
+    "agent_color": "#0055aa",
+    "agent_display_name": "Alpha",
+    "meeting_id": "mtg-inbox"
+   }
+  ],
+  [
+   "text",
+   "alpha",
+   "Agenda: venue, budget."
+  ],
+  [
+   "tool_use",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "tool_input",
+   "alpha",
+   "mcp__meetings-mcp__direct_to",
+   {
+    "agents": [
+     "head"
+    ]
+   }
+  ],
+  [
+   "tool_result",
+   "alpha",
+   "mcp__meetings-mcp__direct_to"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "alpha",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_turn_start",
+   {
+    "agent": "head",
+    "agent_color": "#aa3300",
+    "agent_display_name": "Head",
+    "meeting_id": "mtg-inbox"
+   }
+  ],
+  [
+   "text",
+   "head",
+   "Budget is fine; we close."
+  ],
+  [
+   "tool_use",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "tool_input",
+   "head",
+   "mcp__meetings-mcp__end_meeting",
+   {}
+  ],
+  [
+   "tool_result",
+   "head",
+   "mcp__meetings-mcp__end_meeting"
+  ],
+  [
+   "system",
+   "meeting_turn_end",
+   {
+    "agent": "head",
+    "cost_usd": 0
+   }
+  ],
+  [
+   "system",
+   "meeting_concluded",
+   {
+    "cost_usd": 0.0,
+    "meeting_id": "mtg-inbox",
+    "total_turns": 3
+   }
+  ],
+  [
+   "producer_done"
+  ]
+ ],
+ "turn rows": [
+  [
+   1,
+   "head",
+   "assistant",
+   "Alpha, the agenda.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ],
+  [
+   2,
+   "alpha",
+   "assistant",
+   "Agenda: venue, budget.",
+   [
+    {
+     "name": "mcp__meetings-mcp__direct_to"
+    }
+   ],
+   "s-mtg-alpha",
+   0.0
+  ],
+  [
+   3,
+   "head",
+   "assistant",
+   "Budget is fine; we close.",
+   [
+    {
+     "name": "mcp__meetings-mcp__end_meeting"
+    }
+   ],
+   "s-mtg-head",
+   0.0
+  ]
+ ]
+}

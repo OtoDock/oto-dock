@@ -64,7 +64,7 @@ def load_adapter(server_row: dict) -> PhoneServerAdapter:
     cls = ADAPTER_CLASSES.get(adapter_type)
     if cls is None:
         raise PhoneAdapterError(
-            f"Unknown adapter type {adapter_type!r}", status_code=400,
+            f"This kind of phone server is not known: {adapter_type!r}", status_code=400,
         )
     if adapter_type in LOCAL_PBX_ADAPTERS and not config.LOCAL_PBX_ENABLED:
         raise PhoneAdapterError(

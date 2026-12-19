@@ -136,6 +136,76 @@ def test_busy_tree_is_skipped(temp_db):
     assert home.exists() and stats["callers_busy_skipped"] == 1
 
 
+_SIGN_INS = [(".claude", ".credentials.json"), (".co" "dex", "auth.json")]
+
+
+def _sign_in(home: Path, engine: str, name: str, *, age_s: float) -> Path:
+    path = home / engine / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("a sign-in from before")
+    old = time.time() - age_s
+    os.utime(path, (old, old))
+    return path
+
+
+@pytest.mark.parametrize("engine, name", _SIGN_INS)
+def test_a_caller_folder_no_session_uses_keeps_no_sign_in(temp_db, engine, name):
+    """A sign-in left in a remembered caller's folder (an earlier version's, a
+    call the platform's stop cut, two closes at once) goes at the daily pass,
+    whatever the retention switch says; the caller's tree stays. A busy
+    folder keeps its own."""
+    task_store.set_platform_setting("external_retention_enabled", "0")
+    idle, busy = _tree("idle"), _tree("busy")
+    left, kept = _sign_in(idle, engine, name, age_s=7200), _sign_in(busy, engine, name, age_s=7200)
+    stats = _sweep(LiveSnapshot(busy_external_homes={str(busy.resolve())}))
+    assert not left.exists() and (idle / "workspace" / "notes.md").exists()
+    assert kept.exists() and stats["caller_sign_ins_removed"] == 1
+
+
+@pytest.mark.parametrize("engine, name", _SIGN_INS)
+def test_a_sign_in_a_start_just_wrote_stays_in_the_pass(temp_db, engine, name):
+    """A start writes its sign-in before it binds: a file changed in the last
+    hour stays, and so does one a start in flight reads (on the folder's key,
+    before the busy list knew it)."""
+    from services.engines import pool_bindings
+    fresh = _sign_in(_tree("fresh"), engine, name, age_s=60)
+    claimed_home = _tree("claimed")
+    claimed = _sign_in(claimed_home, engine, name, age_s=7200)
+    key = f"local:{claimed_home / engine}"
+    with pool_bindings._session_maps_lock:
+        pool_bindings._starts_in_flight[key] = [("sub-new", time.time())]
+    try:
+        stats = _sweep()
+    finally:
+        with pool_bindings._session_maps_lock:
+            pool_bindings._starts_in_flight.pop(key, None)
+    assert fresh.exists() and claimed.exists() and stats["caller_sign_ins_removed"] == 0
+
+
+@pytest.mark.parametrize("engine, name", _SIGN_INS)
+def test_a_bound_callers_sign_in_stays_with_the_data_folder_behind_a_link(temp_db, monkeypatch, tmp_path,
+                                                                          engine, name):
+    """An install whose data folder sits behind a link: a session bound to a
+    caller's folder names it at its real place, as its start does, so the
+    pass asks for that folder and takes its lock by the same name. The bound
+    session keeps its sign-in, though the busy list missed it and the file
+    is old."""
+    from services.engines import pool_bindings
+    home = _tree("behind-a-link")
+    kept = _sign_in(home, engine, name, age_s=7200)
+    link = tmp_path / "agents-link"
+    link.symlink_to(Path(config.AGENTS_DIR).resolve(), target_is_directory=True)
+    monkeypatch.setattr(config, "AGENTS_DIR", link)
+    with pool_bindings._session_maps_lock:
+        pool_bindings._session_scope_keys["s-bound"] = f"local:{home.resolve() / engine}"
+    try:
+        stats = _sweep()
+    finally:
+        with pool_bindings._session_maps_lock:
+            pool_bindings._session_scope_keys.pop("s-bound", None)
+    assert kept.exists() and stats["caller_sign_ins_removed"] == 0
+
+
 def test_ephemeral_reaped_after_grace_even_when_disabled(temp_db):
     task_store.set_platform_setting("external_retention_enabled", "0")
     leftover = _tree(str(uuid.uuid4()), age_days=2, ephemeral=True)
@@ -339,7 +409,7 @@ def test_external_data_endpoints(client):
 
 
 # ---------------------------------------------------------------------------
-# Check verdicts (CHECKS.md): the same knob and window as Pass A
+# Check verdicts: the same knob and window as Pass A
 # ---------------------------------------------------------------------------
 
 def _verdict(days_old: float, name: str = "coding") -> str:

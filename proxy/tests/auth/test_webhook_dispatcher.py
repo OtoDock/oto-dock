@@ -1,8 +1,8 @@
-"""Dispatcher pipeline — catalog-key canonicalization (finding B) + the
-selected_events gate (finding A), exercised through
-``_process_subscription_events`` with stores monkeypatched.
+"""Dispatcher pipeline — catalog-key canonicalization + the
+selected_events gate, exercised through ``_process_subscription_events``
+with stores monkeypatched.
 
-Live repros covered:
+Covered:
   * A stray ``function_executed_success`` event fired an all-events trigger
     because selected_events was never consulted at dispatch.
   * A trigger filtering ``event_type: message.channels`` could never match —
@@ -26,6 +26,7 @@ if _proxy_root not in sys.path:
 from api.events import webhook_body
 from auth import webhook_providers
 from auth.webhook_providers.generic import GenericWebhookProvider
+from services.scheduler import task_kinds
 from services.webhooks import webhook_dispatcher
 from services.webhooks.event_normalizer import resolve_catalog_keys
 from storage.automation import (
@@ -102,12 +103,12 @@ def _process(row: dict, body: dict, monkeypatch, *, triggers=None, fired_log=Non
     ))
 
 
-# --- finding A: the selected_events gate ---------------------------------------
+# --- the selected_events gate --------------------------------------------------
 
 def test_stray_event_ignored_by_selected_events_gate(monkeypatch):
-    """LIVE REPRO: subscription selects reaction_added only; an all-events
-    trigger exists; a stray function_executed_success arrives → ignored,
-    nothing fires."""
+    """The subscription selects reaction_added only; an all-events trigger
+    exists; a stray function_executed_success arrives → ignored, nothing
+    fires."""
     fired: list = []
     trigger = {"id": "t-all", "subscription_id": "sub-A", "event_filter": "{}"}
     out = _process(
@@ -143,7 +144,7 @@ def test_empty_selection_means_no_gate(monkeypatch):
     assert out["fired"] == 1
 
 
-# --- finding B: canonicalization to catalog keys -------------------------------
+# --- canonicalization to catalog keys ------------------------------------------
 
 def test_channel_message_canonicalizes_and_matches_catalog_filter(monkeypatch):
     """LIVE GAP: a trigger filtering event_type=message.channels must match a
@@ -188,6 +189,35 @@ def test_plain_key_event_keeps_raw_type(monkeypatch):
         monkeypatch, triggers=[trigger], fired_log=fired,
     )
     assert out["fired"] == 1
+
+
+def test_a_vendor_events_run_source_names_its_subscription_and_no_other_source_does(monkeypatch):
+    """The run source a delivery writes reads back as its subscription (what
+    a wake of the run's chat reads, ``account_context.run_subscription``); a
+    key's call, a test fire, a schedule or a malformed source name none."""
+    sources: list[str] = []
+    monkeypatch.setattr(webhook_subscription_store, "record_event_received", lambda sid: None)
+    monkeypatch.setattr(trigger_store, "list_triggers", lambda **kw: [
+        {"id": "t-src", "subscription_id": "sub-S", "event_filter": "{}"}])
+
+    async def fan_out(*, triggers, body, event, trigger_source, event_id=""):
+        sources.append(trigger_source)
+        return (1, [])
+
+    monkeypatch.setattr(webhook_dispatcher, "_fan_out_fire", fan_out)
+    asyncio.run(webhook_dispatcher._process_subscription_events(
+        row=_row("sub-S", []), provider=GenericWebhookProvider(provider_id="slack"),
+        webhooks_block=_WEBHOOKS_BLOCK, parsed_body=_slack_body("reaction_added", event_id="Ev-s"),
+        headers_lc={}))
+    fired = task_kinds.TRIGGER_TRIGGER
+    assert [webhook_dispatcher.subscription_of_source(s, fired) for s in sources] == [("slack", "sub-S")]
+    for other in ("agent:agent-x/deploy", "user:ann/deploy", "test:u-1", "trigger:deploy", "scheduled",
+                  "", "webhook:slack/sub-S", "webhook:/sub-S/x", "webhook:slack//x", "hook:slack/sub-S/x"):
+        assert webhook_dispatcher.subscription_of_source(other, fired) is None, other
+    # Only a trigger's fire writes a delivery's source: on a run anything
+    # else started, the same text names nothing.
+    for kind in sorted(task_kinds.TRIGGER_KINDS - {fired}):
+        assert webhook_dispatcher.subscription_of_source(sources[0], kind) is None, kind
 
 
 # --- resolve_catalog_keys (pure) ------------------------------------------------
@@ -759,12 +789,14 @@ def test_zoom_relay_ingest_no_account_id_ignored(monkeypatch):
 
 # --- the Zoom handshake cannot sign a firing payload ---------------------------
 
-def test_zoom_handshake_signs_nothing_the_dispatcher_fires(monkeypatch):
-    """Through the public route with a Zoom-class manifest: a handshake whose
-    plainToken is shaped like a signed payload is not answered, and under a
-    template that signs the bare body the only strings the handshake still
-    signs are ones the dispatcher never fires (a body that is not a JSON
-    object fires nothing)."""
+_ZOOM_SECRET = "zoom-secret-token"
+
+
+def _zoom_route(monkeypatch):
+    """The public route over a Zoom-class subscription: the client, its URL,
+    the bodies fired and a signer of a body with the subscription's secret."""
+    import hashlib
+    import hmac
     import time
     import uuid
     from types import SimpleNamespace
@@ -774,7 +806,6 @@ def test_zoom_handshake_signs_nothing_the_dispatcher_fires(monkeypatch):
 
     from api.events import webhooks as webhooks_api
 
-    secret = "zoom-secret-token"
     block = {
         "available": True, "provider_id": "zoom",
         "signature": {
@@ -806,7 +837,7 @@ def test_zoom_handshake_signs_nothing_the_dispatcher_fires(monkeypatch):
     monkeypatch.setattr(webhook_dispatcher.mcp_registry, "get_manifest",
                         lambda name: manifest if name == "zoom-mcp" else None)
     monkeypatch.setattr(credential_store, "get_infra_credentials",
-                        lambda slug: {"ZOOM_WEBHOOK_SECRET_TOKEN": secret}
+                        lambda slug: {"ZOOM_WEBHOOK_SECRET_TOKEN": _ZOOM_SECRET}
                         if slug == "zoom-oauth-app" else {})
     monkeypatch.setattr(trigger_store, "list_triggers", lambda **kw: [
         {"id": "t-1", "subscription_id": sub, "event_filter": "{}"}])
@@ -819,32 +850,60 @@ def test_zoom_handshake_signs_nothing_the_dispatcher_fires(monkeypatch):
 
     app = FastAPI()
     app.include_router(webhooks_api.router)
-    client = TestClient(app)
     ts = str(int(time.time()))
+
+    def signed(body: str, request_id: str, sig: str | None = None) -> dict:
+        mac = sig or hmac.new(_ZOOM_SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
+        return {"content-type": "application/json", "x-zm-request-timestamp": ts,
+                "x-zm-signature": "v0=" + mac, "x-zm-request-id": request_id}
+    return TestClient(app), f"/v1/webhooks/zoom/{sub}", fired, signed
+
+
+def _validation(token: str) -> str:
+    return json.dumps({"event": "endpoint.url_validation", "payload": {"plainToken": token}},
+                      separators=(",", ":"))
+
+
+def test_zoom_answers_its_url_validation_only_once_its_signature_passed(monkeypatch):
+    """Zoom signs its validation as it signs its events, and the answer is
+    an HMAC with the subscription's secret: an unsigned or wrongly signed
+    validation is refused before anything is signed for its sender."""
+    client, url, fired, signed = _zoom_route(monkeypatch)
+    body = _validation("1234567890")
+    r = client.post(url, content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 401 and "encryptedToken" not in r.text
+    r = client.post(url, content=body, headers=signed(body, "r0", sig="0" * 64))
+    assert r.status_code == 401 and "encryptedToken" not in r.text
+    r = client.post(url, content=body, headers=signed(body, "r1"))
+    assert r.status_code == 200 and r.json()["plainToken"] == "1234567890"
+    assert r.json()["encryptedToken"] and fired == []
+
+
+def test_zoom_handshake_signs_nothing_the_dispatcher_fires(monkeypatch):
+    """Through the public route with a Zoom-class manifest: a handshake whose
+    plainToken is shaped like a signed payload is not answered, and under a
+    template that signs the bare body the only strings the handshake still
+    signs are ones the dispatcher never fires (a body that is not a JSON
+    object fires nothing)."""
+    client, url, fired, signed = _zoom_route(monkeypatch)
     event_body = json.dumps({"event": "meeting.started", "payload": {}}, separators=(",", ":"))
 
     # A payload-shaped token is not answered: the request falls through to
-    # signature verification, which refuses it.
-    r = client.post(f"/v1/webhooks/zoom/{sub}", json={
-        "event": "endpoint.url_validation", "payload": {"plainToken": event_body}})
-    assert r.status_code != 200 or "encryptedToken" not in r.text
+    # the events, where a validation is no event the subscription takes.
+    shaped = _validation(event_body)
+    r = client.post(url, content=shaped, headers=signed(shaped, "r0"))
+    assert "encryptedToken" not in r.text and fired == []
     # A token inside the alphabet is answered, but what it signs is never a
     # JSON object, so the signed body fires nothing.
-    r = client.post(f"/v1/webhooks/zoom/{sub}", json={
-        "event": "endpoint.url_validation", "payload": {"plainToken": "1234567890"}})
+    body = _validation("1234567890")
+    r = client.post(url, content=body, headers=signed(body, "r1"))
     assert r.status_code == 200
     sig = r.json()["encryptedToken"]
-    r = client.post(f"/v1/webhooks/zoom/{sub}", content="1234567890",
-                    headers={"content-type": "application/json",
-                             "x-zm-request-timestamp": ts, "x-zm-signature": "v0=" + sig,
-                             "x-zm-request-id": "r1"})
+    r = client.post(url, content="1234567890", headers=signed("1234567890", "r2", sig=sig))
     assert fired == []
     assert r.status_code != 200 or r.json().get("fired", 0) == 0
     # A real event with a wrong signature stays refused.
-    r = client.post(f"/v1/webhooks/zoom/{sub}", content=event_body,
-                    headers={"content-type": "application/json",
-                             "x-zm-request-timestamp": ts, "x-zm-signature": "v0=" + sig,
-                             "x-zm-request-id": "r2"})
+    r = client.post(url, content=event_body, headers=signed(event_body, "r3", sig=sig))
     assert r.status_code == 401 and fired == []
 
 
@@ -1486,12 +1545,15 @@ def test_a_refused_body_is_noted_on_the_subscription(monkeypatch):
     assert notes == [("sub-9", "body over 25 MB refused (1 refused)")]
 
 
-def test_a_body_with_no_declared_length_reserves_its_cap(_receivers, monkeypatch):
+def test_a_body_with_no_declared_length_holds_the_floor_not_its_cap(_receivers, monkeypatch):
+    """No declared length holds what was sent, never the 2 MB cap: the small
+    tier's 1 MB half takes it, and the body reaches the receiver."""
     import config
     monkeypatch.setattr(config, "MAX_WEBHOOK_INFLIGHT_BYTES", 2 * 1024 * 1024)
-    webhooks, _calls = _receivers
+    webhooks, calls = _receivers
     r = asyncio.run(webhooks.receive_relay_webhook("slack", _receive_request([b"{}"])))
-    assert r.status_code == 503  # 2 MB reserved > the small tier's 1 MB half
+    assert r.status_code == 401 and calls == [2]
+    assert webhook_body.in_flight() == _NOTHING_IN_FLIGHT
 
 
 # ─── One event id per vendor event ──────────────────────────────────────────
@@ -1559,3 +1621,67 @@ def test_a_duplicate_is_counted_as_one_not_as_fired(monkeypatch):
         triggers=[{"id": "t-1"}, {"id": "t-2"}], body={}, event=NormalizedEvent(),
         trigger_source="webhook:x", event_id="github:g1"))
     assert (fired, errors) == (1, [])
+
+
+def _gated_request(chunks, *, declared: int, ip: str):
+    """A request whose chunks arrive one at a time, each when the test lets it."""
+    from starlette.requests import Request
+    gates = [asyncio.Event() for _ in chunks]
+    pending = list(zip(gates, chunks, strict=True))
+
+    async def receive():
+        gate, chunk = pending.pop(0)
+        await gate.wait()
+        return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
+
+    req = Request({"type": "http", "method": "POST", "path": "/v1/webhooks/x/y",
+                   "headers": [(b"content-length", str(declared).encode())],
+                   "client": (ip, 1234), "server": ("testserver", 80), "scheme": "http",
+                   "query_string": b""}, receive)
+    return req, gates
+
+
+def test_a_read_holds_what_its_sender_sent_not_what_it_declared(monkeypatch):
+    """A sender that declares its cap and sends slowly holds the floor alone;
+    the reservation follows the bytes as they arrive, and is given back."""
+    import config
+    monkeypatch.setattr(config, "MAX_WEBHOOK_INFLIGHT_BYTES", 0)
+    monkeypatch.setattr(config, "MAX_WEBHOOK_INFLIGHT_BYTES_PER_CLIENT", 0)
+    floor = webhook_body._MIN_RESERVE
+    req, gates = _gated_request([b"x" * 10, b"y" * (floor + 10), b"z"],
+                                declared=webhook_body.keyed_cap(), ip="198.51.100.80")
+
+    async def scenario():
+        read = asyncio.create_task(webhook_body.read(req, cap=webhook_body.keyed_cap(), source="t"))
+        await asyncio.sleep(0)
+        seen = [webhook_body.in_flight()["bytes"]]
+        for gate in gates[:2]:
+            gate.set()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            seen.append(webhook_body.in_flight()["bytes"])
+        gates[2].set()
+        return seen, await read
+
+    seen, body = asyncio.run(scenario())
+    assert seen == [floor, floor, 2 * floor]
+    assert len(body) == floor + 21
+    assert webhook_body.in_flight() == _NOTHING_IN_FLIGHT
+
+
+def test_a_read_that_cannot_grow_ends_as_busy(monkeypatch):
+    import config
+    floor = webhook_body._MIN_RESERVE
+    monkeypatch.setattr(config, "MAX_WEBHOOK_INFLIGHT_BYTES", 2 * floor)
+    monkeypatch.setattr(config, "MAX_WEBHOOK_INFLIGHT_BYTES_PER_CLIENT", 0)
+    req, gates = _gated_request([b"x" * floor, b"y" * floor, b"z" * floor],
+                                declared=3 * floor, ip="198.51.100.81")
+
+    async def scenario():
+        for gate in gates:
+            gate.set()
+        return await webhook_body.read(req, cap=webhook_body.keyed_cap(), source="t")
+
+    with pytest.raises(webhook_body.Busy):
+        asyncio.run(scenario())
+    assert webhook_body.in_flight() == _NOTHING_IN_FLIGHT

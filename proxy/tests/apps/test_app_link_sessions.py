@@ -1,4 +1,4 @@
-"""Accounts kept by the host (APPS.md "External links", SHARING.md).
+"""Accounts kept by the host.
 
 Load-bearing: the ``external`` block is validated, signed and carried; the
 link's page keeps the app's own session token in a cookie of the link's
@@ -33,6 +33,7 @@ from services.apps import (
     app_supervisor,
     app_tokens,
     manifest as _mf,
+    outside_reach,
     releases,
 )
 from services.infra import turnstile
@@ -116,7 +117,9 @@ def _folder_app(external: dict | None = None, approve: bool = True) -> tuple[dic
     row = task_store.upsert_app(AGENT, "owner", OWNER, "shop", title="Shop",
                                 rel_path="users/owner/workspace/apps/shop", kind="folder", blocks=blocks)
     src = config.AGENTS_DIR / AGENT / row["rel_path"]
-    for rel, text in {"app.json": "{}", "client/index.html": "<p>link shop</p>",
+    # The release carries the same block: what a link serves is read from it.
+    manifest = json.dumps({"external": external} if external else {})
+    for rel, text in {"app.json": manifest, "client/index.html": "<p>link shop</p>",
                       "server/index.ts": "export {}"}.items():
         p = src / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -189,27 +192,34 @@ def test_the_external_block_is_validated_signed_and_carried():
         with pytest.raises(app_deploy.DeployError):
             v(bad)
     row, _sha = _folder_app({"links": ["checkout.stripe.com"], "challenge": ["/register"], "session_days": 7})
-    assert _mf.parse_external(row) == {"links": ["checkout.stripe.com"], "challenge": ["/register"],
-                                       "session_days": 7}
-    assert _mf.parse_external({"external": ""}) == {"links": [], "challenge": [], "session_days": 30}
-    assert _mf.challenge_path(row, "/register") and _mf.challenge_path(row, "/register/?x=1")
-    assert _mf.challenge_path(row, "/register/step-two") and not _mf.challenge_path(row, "/registered")
-    assert not _mf.challenge_path(row, "/login")
+    assert _mf.parse_external(row) == {"reach": None, "links": ["checkout.stripe.com"],
+                                       "challenge": ["/register"], "session_days": 7}
+    assert _mf.parse_external({"external": ""}) == {"reach": None, "links": [], "challenge": [],
+                                                    "session_days": 30}
+    serving = outside_reach.serving(row)
+    assert outside_reach.challenge_path(serving, "/register") and outside_reach.challenge_path(serving, "/register/?x=1")
+    assert outside_reach.challenge_path(serving, "/register/step-two")
+    assert not outside_reach.challenge_path(serving, "/registered")
+    assert not outside_reach.challenge_path(serving, "/login")
     shaped = apps_api.shape_app_rows([row], _user())[0]
-    assert shaped["external"] == {"links": ["checkout.stripe.com"], "challenge": ["/register"],
-                                  "session_days": 7}
+    assert shaped["external"] == {"reach": None, "links": ["checkout.stripe.com"], "challenge": ["/register"],
+                                  "session_days": 7, "manager_approves": False,
+                                  "outside_open": False, "outside_shut": "nolist"}
     before = task_store.manifest_sig(row)
     row = task_store.upsert_app(AGENT, "owner", OWNER, "shop", blocks={"external": ""})
     assert task_store.manifest_sig(row) != before
-    assert apps_api.shape_app_rows([row], _user())[0]["external"] == {"links": [], "challenge": [],
-                                                                       "session_days": 30}
+    assert apps_api.shape_app_rows([row], _user())[0]["external"] == {"reach": None, "links": [], "challenge": [],
+                                                                       "session_days": 30, "manager_approves": False,
+                                                                       "outside_open": False,
+                                                                       "outside_shut": "nolist"}
 
 
 # ── the session ─────────────────────────────────────────────────────────────
 
 
 def test_the_host_keeps_the_session_and_every_claim_carries_it(upstream, monkeypatch):
-    row, sha = _folder_app({"session_days": 7, "links": ["checkout.stripe.com"], "challenge": ["/register"]})
+    row, sha = _folder_app({"reach": {"routes": ["/me", "/register", "/a", "/b", "/c", "/other"]}, "session_days": 7,
+                            "links": ["checkout.stripe.com"], "challenge": ["/register"]})
     _install(row, upstream.server_port)
     out, token = _link(row["id"])
     share_id = out["share"]["id"]
@@ -310,6 +320,53 @@ def test_the_host_keeps_the_session_and_every_claim_carries_it(upstream, monkeyp
     assert "x-otodock-challenge" in app_proxy._CORS["Access-Control-Allow-Headers"]
 
 
+def _attributes(line: str) -> dict[str, str]:
+    """A ``Set-Cookie`` line's name and attributes, the names lowercased."""
+    name, *rest = [part.strip() for part in line.split(";")]
+    found = {"name": name.split("=", 1)[0]}
+    for part in rest:
+        key, _, value = part.partition("=")
+        found[key.lower()] = value
+    return found
+
+
+@pytest.mark.parametrize("hosted", [True, False], ids=["hosted", "self-hosted"])
+def test_the_session_cookie_is_set_and_cleared_where_the_install_keeps_it(upstream, monkeypatch, hosted):
+    """A hosted install keeps a link's app session in a ``__Host-`` cookie,
+    Secure on the root (a browser refuses one on a link's path); a
+    self-hosted install keeps it on the link's path and clears it as
+    before."""
+    from tests.auth.test_cloud_gate_selfhosted import _WHEN, _cleared_as_before
+    row, _sha = _folder_app({"reach": {"routes": ["/me"]}, "session_days": 7})
+    _install(row, upstream.server_port)
+    out, token = _link(row["id"])
+    share_id = out["share"]["id"]
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", hosted)
+    monkeypatch.setattr(config, "COOKIE_SECURE", True)
+    browser = TestClient(app, base_url="https://testserver")
+    origin = {"Origin": "https://testserver"}
+    assert browser.post(f"/s/{token}/unlock", json={"password": out["password"]}, headers=origin).status_code == 200
+    r = browser.post(f"/s/{token}/session", json={"token": "sess-alpha"}, headers=origin)
+    assert r.status_code == 200, r.text
+    (set_line,) = [c for c in r.headers.get_list("set-cookie") if "share_session_" in c]
+    r = browser.delete(f"/s/{token}/session", headers=origin)
+    assert r.status_code == 200 and r.json()["session"] is None
+    (clear_line,) = [c for c in r.headers.get_list("set-cookie") if "share_session_" in c]
+    apps_api._fire_rate.clear()
+    assert browser.post(f"/s/{token}/viewer-token").json()["session"] is None
+    if hosted:
+        name = f"__Host-share_session_{share_id}"
+        for line in (set_line, clear_line):
+            got = _attributes(line)
+            assert (got["name"], got["path"], "secure" in got) == (name, "/", True), line
+        assert _attributes(clear_line)["max-age"] == "0"
+    else:
+        got = _attributes(set_line)
+        assert (got["name"], got["path"]) == (f"share_session_{share_id}", f"/s/{token}")
+        assert _WHEN.sub("expires=*", clear_line) == _cleared_as_before(f"share_session_{share_id}",
+                                                                         f"/s/{token}")
+
+
 def _external(share_id: str, row: dict, session: str) -> str:
     claims = {"principal": "external", "sub": "", "username": "", "role": "viewer",
               "grant": share_id, "agent": AGENT, "visibility": "personal", "external": True}
@@ -330,7 +387,7 @@ def test_socket_slots_follow_the_actor():
 
 @_needs_node
 def test_the_runtime_asks_the_host_for_the_session_and_the_challenge():
-    from api.apps.apps import APP_RUNTIME
+    from api.apps.app_runtime import APP_RUNTIME
     body = APP_RUNTIME.replace("<script>", "", 1)
     body = body[: body.rindex("</script>")]
     harness = """

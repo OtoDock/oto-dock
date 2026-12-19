@@ -42,6 +42,8 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import cast
 
+from .codex_start_settings import BASH_PATHS, bash_wrapped
+
 
 def self_hash() -> str:
     """SHA256 of this module's source — used by the satellite drift check."""
@@ -83,15 +85,106 @@ AskFn = Callable[[list], Awaitable[dict]]
 # exactly like the Claude CLI's Bash tool. The inner command still goes through
 # every dangerous-pattern / bypass / allow-list / path check.
 _BASH_WRAP_RE = re.compile(
-    r"""^\s*(?:/\S+/)?(?:ba|da|z)?sh\s+-[A-Za-z]*c\s+(['"])(.*)\1\s*$""",
+    r"""^\s*(?:/\S+/)?(?P<shell>(?:ba|da|z|a)?sh)\s+-[A-Za-z]*c\s+(['"])(?P<inner>.*)\2\s*$""",
     re.DOTALL,
 )
+# The wrappers the check is handed whole: ``sh``, ``dash`` and ``ash`` read
+# a string otherwise than bash, and the check reads one handed to them as
+# theirs too. A ``zsh`` wrapper (the login shell on macOS) is read as bash.
+_POSIX_WRAPPERS = frozenset({"sh", "dash", "ash"})
 
 
 def _unwrap_bash_lc(command: str) -> str:
     """``<shell> -…c '<inner>'`` → ``<inner>``; unchanged if not a shell wrapper."""
     m = _BASH_WRAP_RE.match(command or "")
-    return m.group(2) if m else (command or "")
+    return m.group("inner") if m else (command or "")
+
+
+# What a word may hold bare and still be the same word to sh: no expansion,
+# glob, tilde, comment or operator.
+_PLAIN_WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./=:@%+,")
+# The outer shell Codex names for a call, and the flags it writes before the
+# script: ``-c``, ``-lc`` for a login shell, ``-fc`` and ``-lfc`` for its
+# brokered zsh.
+_SHELL_RE = re.compile(r"(?:/[\w.+-]+)*/(?:ba|da|z|a)?sh|(?:ba|da|z|a)?sh")
+_C_FLAG_RE = re.compile(r"-l?f?c")
+
+
+def _quoted_words(text: str) -> list[str] | None:
+    """``text`` split into words as sh reads it, when each character is
+    plain, quoted or escaped (``"…"`` with its four escapes, ``'…'``, a
+    backslash): None when sh would expand, glob or split on any of it."""
+    words: list[str] = []
+    word: list[str] | None = None
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("\\\n", i):
+            i += 2  # a line continuation: no character, no word of its own
+            continue
+        if c in " \t":
+            if word is not None:
+                words.append("".join(word))
+                word = None
+            i += 1
+            continue
+        word = [] if word is None else word
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                return None
+            word.append(text[i + 1:end])
+            i = end + 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] in "$`":
+                    return None
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
+                    word.append("" if text[i + 1] == "\n" else text[i + 1])
+                    i += 2
+                    continue
+                word.append(text[i])
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            word.append(text[i + 1])
+            i += 2
+        elif c in _PLAIN_WORD_CHARS:
+            word.append(c)
+            i += 1
+        else:
+            return None
+    if word is not None:
+        words.append("".join(word))
+    return words
+
+
+def platform_line(command: str) -> str:
+    """The line the permission gate handed bash, when ``command`` is its
+    wrapper (``codex_start_settings.bash_wrapped``), bare or as the outer
+    shell's ``-c`` string that Codex shows; ``command`` itself otherwise.
+    Exact: Codex's quoting is undone by a real word split, and the line is
+    taken only when wrapping it again gives the same text, so a text the
+    gate did not write is shown as it came."""
+    text = command or ""
+    words = _quoted_words(text)
+    if (words and len(words) == 3 and words[0] in BASH_PATHS and words[1] == "-c"
+            and bash_wrapped(words[0], words[2]) == text):
+        return words[2]
+    # Not the wrapper itself: maybe an outer shell's call of it, bash's too.
+    if words and len(words) == 3 and _SHELL_RE.fullmatch(words[0]) and _C_FLAG_RE.fullmatch(words[1]):
+        line = platform_line(words[2])
+        return line if line != words[2] else text
+    return text
+
+
+def _names_a_posix_shell(command: str) -> bool:
+    """``command`` is a wrapper of one of ``_POSIX_WRAPPERS``."""
+    m = _BASH_WRAP_RE.match(command or "")
+    return m is not None and m.group("shell") in _POSIX_WRAPPERS
 
 
 # Codex on Windows runs native commands through the Windows shell —
@@ -123,8 +216,18 @@ def _exec_command(params: dict) -> str:
     on ``item/commandExecution/requestApproval`` in 0.120.0 — verified live);
     else unwrap the ``bash -lc`` wrapper from ``command`` (legacy
     ``execCommandApproval`` sends ``command: string[]``). Multiple actions are
-    joined with ``;`` so ``_check_bash`` validates every segment.
+    joined with ``;`` so ``_check_bash`` validates every segment. A wrapper
+    that names a shell of ``_POSIX_WRAPPERS`` is the command, whole.
     """
+    cmd = params.get("command")
+    if isinstance(cmd, list):  # legacy execCommandApproval = Array<string>
+        cmd = " ".join(str(c) for c in cmd)
+    line = platform_line(cmd or "")
+    if line != (cmd or ""):
+        # The gate's wrapper: bash runs the line, whatever the outer shell.
+        return line
+    if _names_a_posix_shell(cmd or ""):
+        return (cmd or "").strip()
     actions = params.get("commandActions")
     if isinstance(actions, list):
         parts = [a["command"] for a in actions
@@ -132,9 +235,6 @@ def _exec_command(params: dict) -> str:
                  and a["command"].strip()]
         if parts:
             return " ; ".join(parts)
-    cmd = params.get("command")
-    if isinstance(cmd, list):  # legacy execCommandApproval = Array<string>
-        cmd = " ".join(str(c) for c in cmd)
     return _unwrap_bash_lc(cmd or "")
 
 
@@ -170,7 +270,8 @@ def approval_to_tool(
         raw = params.get("command")
         if isinstance(raw, list):  # legacy execCommandApproval = Array<string>
             raw = " ".join(str(c) for c in raw)
-        raw = _unwrap_bash_lc(raw or "")
+        line = platform_line(raw or "")
+        raw = line if line != (raw or "") else _unwrap_bash_lc(raw or "")
         # Windows-shell invocations (powershell/pwsh/cmd /c) route to the platform
         # PowerShell checker; everything else is a POSIX/bash command.
         if _is_windows_shell_wrapper(cmd):

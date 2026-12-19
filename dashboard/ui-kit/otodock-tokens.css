@@ -466,6 +466,14 @@ input:focus, select:focus, textarea:focus { border-color: var(--p-action); }
 .badge.media { background: var(--p-accent-media-bg); color: var(--p-accent-media-fg); }
 .badge.action { background: var(--p-action-subtle); color: var(--p-link); }
 
+/* Dialog (widgets.dialog): over the page's visible area and never taller than
+   it; the body scrolls, the title and the buttons stay in view. */
+.ot-dialog-back { position: fixed; left: 0; right: 0; top: 0; height: 100%; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 0 16px; background: var(--p-scrim); }
+.ot-dialog { display: flex; flex-direction: column; width: min(480px, 100%); overflow: hidden; background: var(--p-surface-raised); border-radius: var(--p-radius); box-shadow: var(--p-elevation-3); outline: none; }
+.ot-dialog-title { margin: 0; padding: 16px 16px 8px; font-size: var(--p-font-size-base); }
+.ot-dialog-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 16px 12px; color: var(--p-text-secondary); }
+.ot-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--p-border-light); }
+
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }
 /* A forced-colour mode drops the fills: the chosen segment takes the
    system's selection colours, or it is the same frame as the others. */

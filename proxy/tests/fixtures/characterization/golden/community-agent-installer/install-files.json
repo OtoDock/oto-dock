@@ -1,0 +1,74 @@
+{
+ "checks": [
+  {
+   "applies": "[\"chats\"]",
+   "doc": "{\"applies\": [\"chats\"], \"condition\": {}, \"description\": \"Lint the change\", \"inputs\": [], \"mandatory\": true, \"name\": \"lint\", \"rounds\": 3, \"script\": {\"run\": \"lint.sh\", \"timeout\": 60}}",
+   "doc_sha256": "cd5e885027c2e8786e10206ebe080e9948a5def554a9f057df842360542503ac",
+   "mandatory": true,
+   "name": "lint",
+   "owner": "",
+   "script_sha256": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
+   "updated_by": "template:char-desk-tpl@1.2.0"
+  },
+  {
+   "applies": "[\"chats\", \"tasks\", \"delegations\"]",
+   "doc": "{\"applies\": [\"chats\", \"tasks\", \"delegations\"], \"condition\": {}, \"description\": \"Keep it tidy\", \"inputs\": [], \"mandatory\": false, \"name\": \"tidy\", \"rounds\": 3, \"script\": {\"run\": \"tidy.sh\", \"timeout\": 600}}",
+   "doc_sha256": "6597f66d5c15b7d11a0e6c7e7b3707a9384ad155361f7e47d885ce0af42b05fe",
+   "mandatory": false,
+   "name": "tidy",
+   "owner": "",
+   "script_sha256": "70da9186c6673d4c08f83e0da52e4c33bc6ead34323414a21c0fd12ecca70613",
+   "updated_by": "template:char-desk-tpl@1.2.0"
+  }
+ ],
+ "files": {
+  "config/agent.md": "# The desk\n",
+  "config/checks/lint/check.json": "{\n  \"applies\": [\n    \"chats\"\n  ],\n  \"condition\": {},\n  \"description\": \"Lint the change\",\n  \"inputs\": [],\n  \"mandatory\": true,\n  \"name\": \"lint\",\n  \"rounds\": 3,\n  \"script\": {\n    \"run\": \"lint.sh\",\n    \"timeout\": 60\n  }\n}\n",
+  "config/checks/lint/lint.sh": "#!/bin/sh\nexit 0\n",
+  "config/checks/tidy/check.json": "{\n  \"applies\": [\n    \"chats\",\n    \"tasks\",\n    \"delegations\"\n  ],\n  \"condition\": {},\n  \"description\": \"Keep it tidy\",\n  \"inputs\": [],\n  \"mandatory\": false,\n  \"name\": \"tidy\",\n  \"rounds\": 3,\n  \"script\": {\n    \"run\": \"tidy.sh\",\n    \"timeout\": 600\n  }\n}\n",
+  "config/checks/tidy/tidy.sh": "#!/bin/sh\necho tidy\n",
+  "config/community/dashboards/mgr-board.html": "<h1>Managers</h1>",
+  "config/community/dashboards/my-board.html": "<h1>Mine on char-desk</h1>",
+  "config/community/dashboards/team-board.html": "<h1>char-desk team</h1>",
+  "config/context/notes.md": "Notes for char-desk.\n",
+  "config/context/setup.md": "Set up char-desk before its first run.\n",
+  "config/context/team/roster.md": "The roster.\n",
+  "config/user-setup.md": "Welcome to char-desk: tell it your hours.\n",
+  "users/admin-user/context/user-setup.md": "Welcome to char-desk: tell it your hours.\n",
+  "users/admin-user/workspace/apps/mgr-board.html": "<h1>Managers</h1>",
+  "users/admin-user/workspace/apps/my-board.html": "<h1>Mine on char-desk</h1>",
+  "workspace/apps/team-board.html": "<h1>char-desk team</h1>"
+ },
+ "pins": [
+  {
+   "actions": "[]",
+   "hidden": false,
+   "kind": "file",
+   "owner_sub": null,
+   "rel_path": "workspace/apps/team-board.html",
+   "slug": "team-board",
+   "title": "Team board",
+   "username": ""
+  },
+  {
+   "actions": "[]",
+   "hidden": false,
+   "kind": "file",
+   "owner_sub": "user-admin",
+   "rel_path": "users/admin-user/workspace/apps/mgr-board.html",
+   "slug": "mgr-board",
+   "title": "mgr-board",
+   "username": "admin-user"
+  },
+  {
+   "actions": "[]",
+   "hidden": false,
+   "kind": "file",
+   "owner_sub": "user-admin",
+   "rel_path": "users/admin-user/workspace/apps/my-board.html",
+   "slug": "my-board",
+   "title": "My board",
+   "username": "admin-user"
+  }
+ ]
+}

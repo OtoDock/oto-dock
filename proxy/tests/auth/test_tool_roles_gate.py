@@ -1,8 +1,8 @@
-"""The permission gate keyed on tool ROLES (core-seams phase 2): an
-undeclared tool with a command payload is refused on every placement — ahead
-of the admin fast path — while an undeclared structured tool keeps the
-catastrophe net; the shells route by dialect; a notebook edit is a write
-under its own key; a patch under ``command`` is a patch, not a shell."""
+"""The permission gate keyed on tool ROLES: an undeclared tool with a
+command payload is refused on every placement — ahead of the admin fast path
+— while an undeclared structured tool keeps the catastrophe net; the shells
+route by dialect; a notebook edit is a write under its own key; a patch
+under ``command`` is a patch, not a shell."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def test_a_patch_under_command_is_a_patch_not_a_shell(monkeypatch):
     from auth import path_policy
     called: list = []
     monkeypatch.setattr(path_policy, "_check_apply_patch",
-                        lambda tool_input, ctx: called.append(tool_input) or path_policy._ALLOW)
+                        lambda tool_input, ctx, cwd=None: called.append(tool_input) or path_policy._ALLOW)
     decision, _ = check_tool_access("apply_patch", {"command": "*** Begin Patch\n*** End Patch"}, _ctx())
     assert decision.allowed and called and "Begin Patch" in called[0]["command"]
 
@@ -143,14 +143,16 @@ def test_a_call_whose_input_is_not_an_object_is_refused(ctx, tool, tool_input):
     assert not decision.allowed and decision.reason == NOT_AN_OBJECT_REASON
 
 
-def test_a_direct_builtin_whose_input_is_not_an_object_is_denied_not_raised(monkeypatch):
+@pytest.mark.asyncio
+async def test_a_direct_builtin_whose_input_is_not_an_object_is_denied_not_raised(monkeypatch):
     from auth.path_policy import NOT_AN_OBJECT_REASON
     from core.layers.direct import builtins
     from core.session import session_state
     monkeypatch.setattr(session_state, "get_session_security", lambda sid: _ctx())
     name = next(n for n, b in builtins._REGISTRY.items() if b.file_path_tool)
     session = type("S", (), {"session_id": "s-obj"})()
-    assert builtins.gate(session, {"name": name, "input": ["/workspace/a"]}, "dontAsk") == ("deny", NOT_AN_OBJECT_REASON)
+    assert await builtins.gate(session, {"name": name, "input": ["/workspace/a"]}, "dontAsk") == (
+        "deny", NOT_AN_OBJECT_REASON)
 
 
 def path_policy_reason() -> str:

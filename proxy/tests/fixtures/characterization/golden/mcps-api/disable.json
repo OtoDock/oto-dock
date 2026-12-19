@@ -1,0 +1,47 @@
+{
+ "container": {
+  "body": {
+   "name": "char-docker",
+   "status": "disabled"
+  },
+  "status": 200
+ },
+ "core": [
+  400,
+  "Core MCPs cannot be disabled at the platform level"
+ ],
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "disableable_core": {
+  "body": {
+   "name": "delegation-mcp",
+   "status": "disabled"
+  },
+  "status": 200
+ },
+ "states": {
+  "char-core": true,
+  "char-docker": false,
+  "delegation-mcp": false
+ },
+ "told": [
+  [
+   "relay_sync",
+   "delegation-mcp"
+  ],
+  [
+   "relay_sync",
+   "char-docker"
+  ],
+  [
+   "stop_container",
+   "char-docker"
+  ]
+ ],
+ "unknown": [
+  404,
+  "MCP 'char-nobody' not found"
+ ]
+}

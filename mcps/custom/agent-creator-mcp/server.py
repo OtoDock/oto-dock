@@ -1,8 +1,9 @@
 """Agent-Creator-MCP — agents create new agents from template folders, and
 propose community agents, department sets and moves as cards.
 
-The community first: ``search_community_agents`` finds a template or a
-department set in the catalog, and the three ``propose_*`` tools draw a
+The community first: ``search_community_agents`` answers the catalog's
+templates and department sets, then its tools, then its apps (the order the
+agent-creation skill gives), and the three ``propose_*`` tools draw a
 card in the chat (the proxy's services/cards) that anyone in the chat may press; the
 press installs, moves or wires through the platform's own routes with the presser's
 role, never through this server. ``check_card`` reads who pressed and what happened. For
@@ -33,6 +34,7 @@ platform creator/admin behind the session JWT.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import urllib.parse
 from typing import Any, Literal
@@ -41,6 +43,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import MAY_HAVE_BEEN_DONE, NOT_FINISHED, reason_of
 from _tool_args import ToolArgs
 
 # ---------------------------------------------------------------------------
@@ -71,9 +74,8 @@ _ALL_TOOLS = {
 }
 
 CARDS_PATH = "/v1/cards"
-# What the person reads on a refusal of the cards route: its own sentences
-# (a 400, 403, 404 or 409 whose detail is a full sentence) are repeated,
-# anything else is this one.
+# What the person reads when the platform did not answer a call: a refusal
+# reads as the platform's reason instead.
 NO_ANSWER = "The platform did not answer. Say what you proposed and ask the person to do it in the dashboard."
 #: The satellite tunnel of a machine older than 0.5.163 refuses the call itself
 #: (the catalog reads, the departments, the card's draw and read).
@@ -98,9 +100,14 @@ ENABLED_TOOLS = _resolve_tool_set()
 # ---------------------------------------------------------------------------
 
 class _ApiError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 0):
+    """``reason`` is the platform's sentence for a refusal ("" for a network
+    error), ``body`` the refusal's parsed answer."""
+
+    def __init__(self, message: str, *, status: int = 0, reason: str = "", body: Any = None):
         super().__init__(message)
         self.status = status
+        self.reason = reason
+        self.body = body
 
 
 # The request never left: retrying it cannot run anything twice.
@@ -112,11 +119,13 @@ _NO_ANSWER = httpx.TransportError
 
 
 async def _request(
-    method: str, path: str, *, retry: Literal["all", "connect"] = "all", **kwargs,
+    method: str, path: str, *, retry: Literal["all", "connect"] = "all",
+    what: str = "The platform did not do it.", **kwargs,
 ) -> Any:
     """``retry="all"`` sends a call once more after a 5xx or any transport
     error; ``"connect"`` only after a connection that never opened, for a
-    call a second run must not repeat or that a retry cannot fix."""
+    call a second run must not repeat or that a retry cannot fix. A refusal
+    raises ``what`` was not done, then the platform's reason."""
     headers = kwargs.pop("headers", {}) or {}
     if API_KEY and "Authorization" not in headers:
         headers["Authorization"] = f"Bearer {API_KEY}"
@@ -135,15 +144,12 @@ async def _request(
                 await asyncio.sleep(1.0)
                 continue
             if resp.status_code >= 400:
-                detail: Any = resp.text
                 try:
-                    js = resp.json()
-                    detail = js.get("detail") or js
-                except (ValueError, AttributeError):
-                    pass
-                raise _ApiError(
-                    f"{method} {path} → {resp.status_code}: {detail}", status=resp.status_code,
-                )
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                reason = reason_of(resp.status_code, body)
+                raise _ApiError(f"{what} {reason}", status=resp.status_code, reason=reason, body=body)
             if resp.status_code == 204 or not resp.content:
                 return None
             return resp.json()
@@ -165,15 +171,12 @@ async def _request(
 # ---------------------------------------------------------------------------
 
 def _refusal_sentence(exc: _ApiError) -> str:
-    """A refusal the person may read: the route's own sentence (it ends
-    with a full stop) or the one sentence for everything else."""
-    text = str(exc)
-    detail = text.split(": ", 2)[-1] if "→" in text else text
-    if exc.status == 403 and "path-not-allowlisted" in detail:
+    """A refusal the person may read: the platform's reason (the route's own
+    sentence, else the fixed one for its status), or the one sentence for a
+    call the platform did not answer."""
+    if exc.status == 403 and isinstance(exc.body, dict) and exc.body.get("error") == "path-not-allowlisted":
         return OLDER_SATELLITE
-    if exc.status in (400, 403, 404, 409) and detail.endswith("."):
-        return detail
-    return NO_ANSWER
+    return exc.reason or NO_ANSWER
 
 
 def _score(words: list[str], *fields: tuple[str, int]) -> int:
@@ -186,6 +189,69 @@ def _score(words: list[str], *fields: tuple[str, int]) -> int:
     return score
 
 
+#: The search's answer, a kind of part at a time in the order the skill's
+#: "The community first" gives: what fits first is what to propose first.
+SEARCH_HEAD = ("The community catalog, in the order to use it. A template or a set that fits comes first: "
+               "propose it with `propose_install` or `propose_department_install`. When none fits, write a "
+               "template folder. Its `mcps.json` names a tool below. A community agent usually comes with its "
+               "apps, so an app is optional. The folder's `apps.json` may name an app below, one that comes "
+               "with another agent too. The app then waits for approval on its card after the install.")
+NO_TEMPLATE = "No template or set fits."
+NO_TOOL = ("No tool in the catalog fits. A tool of your own is an admin's to install: write it with "
+           "the `mcp-authoring` skill and hand it over.")
+_KIND_WORDS = {"agent": "one copy for the team", "user": "one copy for each member"}
+_MAX_TOOLS = _MAX_APPS = 5
+
+
+def _tool_rows(words: list[str], blocks: Any) -> list[str]:
+    """The catalog's and the platform's tools that match, best first. A core
+    tool is every agent's already: never one to name."""
+    rows: list[tuple[int, str]] = []
+    for m in (blocks or {}).get("mcps") or []:
+        if not isinstance(m, dict) or m.get("category") == "core":
+            continue
+        score = _score(words, (m.get("label", ""), 5), (m.get("name", ""), 4), (m.get("description", ""), 1))
+        if words and not score:
+            continue
+        where = ("Installed on this platform." if m.get("installed") else
+                 "Not installed yet: an admin's install adds it, and a creator's asks an admin for it.")
+        rows.append((score, f"- tool `{m.get('name')}` ({m.get('label') or m.get('name')}): "
+                            f"{(m.get('description') or '').strip()[:160]} Name it in `mcps.json`. {where}"))
+    rows.sort(key=lambda r: -r[0])
+    return [r[1] for r in rows[:_MAX_TOOLS]]
+
+
+def _app_rows(words: list[str], agents: Any) -> list[str]:
+    """The catalog's apps that match, best first, each with the item a
+    template's ``apps.json`` names it by and the templates it comes with."""
+    with_templates: dict[str, list[str]] = {}
+    for a in (agents or {}).get("agents") or []:
+        for item in a.get("apps") or []:
+            if isinstance(item, dict) and item.get("entry"):
+                with_templates.setdefault(str(item["entry"]), []).append(str(a.get("slug") or ""))
+    rows: list[tuple[int, str]] = []
+    for e in (agents or {}).get("apps") or []:
+        if not isinstance(e, dict) or not e.get("slug"):
+            continue
+        score = _score(words, (e.get("title", ""), 5), (e.get("slug", ""), 4),
+                       (" ".join(e.get("tags") or []), 3), (e.get("description", ""), 1))
+        if words and not score:
+            continue
+        pin = json.dumps({"name": e["slug"], "version": e.get("version"), "sig": e.get("sig"), "kind": e.get("kind")})
+        line = (f"- app `{e['slug']}` ({e.get('title') or e['slug']}, {e.get('version')}, "
+                f"{_KIND_WORDS.get(str(e.get('kind')), str(e.get('kind')))}): "
+                f"{(e.get('description') or '').strip()[:160]}")
+        if with_templates.get(e["slug"]):
+            line += " Comes with the template " + ", ".join(f"`{t}`" for t in with_templates[e["slug"]]) + "."
+        if e.get("platform_compat_ok") is False:
+            line += " This platform is too old for it."
+        if e.get("deprecated"):
+            line += " The catalog marks it deprecated."
+        rows.append((score, f"{line} In `apps.json`: {pin}"))
+    rows.sort(key=lambda r: -r[0])
+    return [r[1] for r in rows[:_MAX_APPS]]
+
+
 async def _tool_search_community_agents(query: str) -> str:
     words = [w for w in query.lower().split() if len(w) > 1]
     try:
@@ -193,6 +259,12 @@ async def _tool_search_community_agents(query: str) -> str:
         sets = await _request("GET", "/v1/community/departments", retry="connect")
     except _ApiError as exc:
         return f"The catalog could not be read: {_refusal_sentence(exc)}"
+    tools_refused = ""
+    try:
+        tools = _tool_rows(words, await _request("GET", "/v1/agents/local-template/building-blocks",
+                                                 retry="connect"))
+    except _ApiError as exc:
+        tools, tools_refused = [], f"The tools could not be read: {_refusal_sentence(exc)}"
     rows: list[tuple[int, str]] = []
     set_of: dict[str, list[str]] = {}
     for s in (sets or {}).get("departments") or []:
@@ -224,12 +296,16 @@ async def _tool_search_community_agents(query: str) -> str:
             line += " Cannot be installed on this platform: " + (problems or "a member template is not in the catalog.")
         rows.append((score + 1, line))
     rows.sort(key=lambda r: -r[0])
-    if not rows:
+    apps = _app_rows(words, agents)
+    if not rows and not tools and not apps and not tools_refused:
         return ("Nothing in the community catalog matches. Ask the person whether to write a new agent "
-                "from a template folder instead.")
-    head = ["The community catalog, best matches first. Propose one with `propose_install` (a template), "
-            "`propose_department_install` (a set) or write a new one only when nothing fits.", ""]
-    return "\n".join(head + [r[1] for r in rows[:12]])
+                "from a template folder instead. " + NO_TOOL)
+    out = [SEARCH_HEAD, "", "Templates and sets:"]
+    out += [r[1] for r in rows[:12]] or [NO_TEMPLATE]
+    out += ["", "Tools:"] + (tools or [tools_refused or NO_TOOL])
+    if apps:
+        out += ["", "Apps:"] + apps
+    return "\n".join(out)
 
 
 async def _tool_list_departments() -> str:
@@ -321,7 +397,8 @@ async def _tool_check_card(card_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 async def _tool_list_building_blocks() -> str:
-    data = await _request("GET", "/v1/agents/local-template/building-blocks")
+    data = await _request("GET", "/v1/agents/local-template/building-blocks",
+                          what="The building blocks could not be read.")
     if not isinstance(data, dict):
         return "❌ Error: unexpected response from building-blocks"
 
@@ -364,6 +441,8 @@ async def _tool_list_building_blocks() -> str:
     else:
         lines.append("_None available._")
 
+    lines.extend(await _catalog_app_lines())
+
     examples = data.get("check_examples", [])
     if examples:
         lines.append("\n# Check examples")
@@ -388,6 +467,38 @@ async def _tool_list_building_blocks() -> str:
     return "\n".join(lines)
 
 
+async def _catalog_app_lines() -> list[str]:
+    """The community catalog's apps, each with the four values a template's
+    ``apps.json`` names it by (the agents list answers them beside the
+    templates)."""
+    lines = ["\n# Community apps"]
+    try:
+        data = await _request("GET", "/v1/community/agents", retry="connect")
+    except _ApiError as exc:
+        lines.append(f"_The community apps could not be read: {_refusal_sentence(exc)}_")
+        return lines
+    entries = [e for e in (data or {}).get("apps") or [] if isinstance(e, dict) and e.get("slug")]
+    if not entries:
+        lines.append("_None in the catalog._")
+        return lines
+    lines.append(
+        "For `apps.json`: a template names a catalog app by its name, version, sig and kind, and "
+        "carries no copy of it. Kind `agent` is one copy for the team, `user` one copy for each member. "
+        "A community agent usually comes with its apps, so name one only when the agent needs it. "
+        "After the install it waits for approval on its card.\n"
+    )
+    lines.append("| name | version | kind | sig | what it does |")
+    lines.append("|---|---|---|---|---|")
+    for e in entries:
+        desc = (e.get("description") or e.get("title") or "").replace("|", "/")
+        if e.get("platform_compat_ok") is False:
+            desc += " This platform is too old for it."
+        if e.get("deprecated"):
+            desc += " The catalog marks it deprecated."
+        lines.append(f"| `{e['slug']}` | {e.get('version', '')} | {e.get('kind', '')} | `{e.get('sig', '')}` | {desc} |")
+    return lines
+
+
 # The engine descriptor's role an install may make an agent's engine; a
 # supporting engine is only ever enabled by hand.
 _CODING_ROLE = "coding"
@@ -401,7 +512,7 @@ async def _engine_lines() -> list[str]:
     try:
         layers = await _request("GET", "/v1/execution-layers")
     except _ApiError as exc:
-        lines.append(f"_The engines could not be read ({exc}); write the tasks without a pin._")
+        lines.append(f"_The engines could not be read ({exc.reason or exc}); write the tasks without a pin._")
         return lines
     engines = {k: v for k, v in layers.items() if isinstance(v, dict)} if isinstance(layers, dict) else {}
     if not engines:
@@ -512,7 +623,7 @@ async def _tool_validate_agent_template(path: str) -> str:
     # double the wait before the agent hears it.
     result = await _request(
         "POST", "/v1/agents/local-template/validate", json={"path": path.strip()},
-        retry="connect",
+        retry="connect", what="The template was not validated.",
     )
     if not isinstance(result, dict):
         return "❌ Error: unexpected response from validate"
@@ -542,6 +653,7 @@ async def _tool_create_agent(path: str, target_slug: str) -> str:
     try:
         result = await _request(
             "POST", "/v1/agents/install-from-local-template", json=body, retry="connect",
+            what="Nothing was created.",
         )
     except _ApiError as exc:
         if isinstance(exc.__cause__, _NO_ANSWER) and not isinstance(exc.__cause__, _NOT_SENT):
@@ -559,8 +671,19 @@ async def _tool_create_agent(path: str, target_slug: str) -> str:
             # The platform answers 503 only while reading the folder, before
             # the install starts.
             raise _ApiError(
-                f"{exc}. Nothing was created; call `create_agent` again in a moment.",
-                status=exc.status,
+                f"{exc} Call `create_agent` again in a moment.",
+                status=exc.status, reason=exc.reason,
+            ) from exc
+        if exc.status >= 500 and exc.reason == NOT_FINISHED:
+            # The install may have begun: a second call could make a second agent.
+            raise _ApiError(MAY_HAVE_BEEN_DONE, status=exc.status, reason=MAY_HAVE_BEEN_DONE) from exc
+        taken = exc.body.get("detail") if isinstance(exc.body, dict) else None
+        if exc.status == 409 and isinstance(taken, dict) and taken.get("suggested_slug"):
+            # The slug was taken since the validate: the route names a free one.
+            raise _ApiError(
+                f"Nothing was created. {reason_of(exc.status, {'detail': taken.get('message')})} "
+                f"Pass `target_slug` to `create_agent`; suggested: `{taken['suggested_slug']}`.",
+                status=exc.status, reason=exc.reason,
             ) from exc
         raise
     if not isinstance(result, dict):
@@ -654,10 +777,12 @@ _NOTE = {"type": "string", "description": "Your own words for the person, one or
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "search_community_agents": {
         "description": (
-            "Search the community catalog for an agent template or a department set "
-            "before writing a new agent: the best matches with their slugs, versions, "
-            "what is installed already and which set a template belongs to. Call this "
-            "FIRST when asked for a new agent, a team or a department."
+            "Search the community catalog before writing a new agent, in the order to use "
+            "it: the agent templates and department sets that fit (their slugs, versions, "
+            "what is installed already and which set a template belongs to), then the tools "
+            "a template's mcps.json may name, then the apps its apps.json may name, each app "
+            "with its version, sig and kind. Call this FIRST when asked for a new agent, a "
+            "team or a department."
         ),
         "inputSchema": {
             "type": "object",
@@ -756,11 +881,13 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "list_building_blocks": {
         "description": (
             "List the MCPs and skill packages a new agent can be given, the "
-            "check examples a template's checks/ folder can start from, the "
-            "engines and models a scheduled task's pin may name, plus the "
-            "agent slugs already taken. Every list is this install's. Call "
-            "this BEFORE writing `mcps.json` — MCP names are canonical "
-            "platform names and are not always guessable."
+            "community catalog's apps a template's apps.json may name (each "
+            "with its version, sig and kind), the check examples a template's "
+            "checks/ folder can start from, the engines and models a "
+            "scheduled task's pin may name, plus the agent slugs already "
+            "taken. Every list is this install's. Call this BEFORE writing "
+            "`mcps.json` — MCP names are canonical platform names and are not "
+            "always guessable."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},

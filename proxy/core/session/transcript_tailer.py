@@ -43,8 +43,9 @@ accumulates from the transcript.
 The tailer is also the ONLY writer of ``usage_records`` for interactive
 sessions (the pump records headless turns; interactive has no pump): every
 assistant transcript line carries ``message.usage`` + ``message.model``, so
-each fold batch accumulates the newly consumed tokens and writes one usage row
-per model via ``transcript_tool_events.record_batch_usage`` — attributed to
+each fold batch keeps every newly reported API message as one model call and
+writes one usage row per model via ``transcript_tool_events.record_batch_usage``
+(each call priced on its own) — attributed to
 the serving subscription (``source_key``) so the pool's least-consumed routing
 finally sees interactive burn. Dedupe rule: one API message = one line PER
 CONTENT BLOCK, same ``message.id``, identical usage repeated on each — so
@@ -62,7 +63,7 @@ import stat
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.session.history_seed import strip_seed_prefix
 from core.session.session_state import SubagentRegistry, get_subagent_registry
@@ -85,6 +86,9 @@ from storage.chat.chat_titles import (
     without_start_context,
 )
 from ws import wire_events as wire
+
+if TYPE_CHECKING:
+    from config import RequestTokens
 
 logger = logging.getLogger("otodock.transcript_tailer")
 
@@ -125,10 +129,10 @@ _offsets: dict[str, int] = {}
 # NEW transcript file that REPLAYS the prior conversation as copied lines — the
 # attach-time seek ran before that file existed (cursor 0), so without this the
 # first tail re-persisted the whole history as duplicates (text, tool rows, and
-# usage — live-observed as a phantom multi-dollar usage row per re-warm).
-# Copied lines keep their ORIGINAL timestamps, so any line stamped before the
-# attach is a replay. Local-path only: satellite-forwarded lines (tail_lines)
-# ride the satellite's own seek and a remote clock this bound must not judge.
+# usage: a phantom multi-dollar usage row per re-warm). Copied lines keep their
+# ORIGINAL timestamps, so any line stamped before the attach is a replay.
+# Local-path only: satellite-forwarded lines (tail_lines) ride the satellite's
+# own seek and a remote clock this bound must not judge.
 _attach_ts: dict[str, float] = {}
 # Allowance for CLI-vs-proxy stamp jitter (same machine; a copied line is
 # stamped in the PREVIOUS session, strictly before this attach).
@@ -711,6 +715,9 @@ class _LineBatch:
     # "tool_use" (mid-turn), "end_turn" (turn closed), None (nothing
     # turn-relevant in the batch — tool_result-only lines don't count).
     last_signal: str | None = None
+    # A line a person typed came in this batch (a prompt, a slash command). A
+    # turn the engine starts by itself (a notification it answers) has none.
+    prompted: bool = False
     # The model a person picked in this batch (``_model_picks``), or "".
     model_chosen: str = ""
     # The typed ending of an API-error row (a limit, an error), and whether
@@ -733,10 +740,13 @@ class _LineBatch:
     # manual compaction only completes with the CLI idle at the prompt.
     compacted: bool = False
     compact_trigger: str = ""
-    # Provider usage newly consumed this batch, keyed by model (a session can
-    # switch models mid-life via /model). Flushed once at batch end — see
-    # transcript_tool_events.record_batch_usage.
-    usage_by_model: dict[str, dict[str, int]] = field(default_factory=dict)
+    # The API messages newly reported this batch, one model call each, keyed
+    # by model (a session can switch models mid-life via /model). Flushed once
+    # at batch end: transcript_tool_events.record_batch_usage prices each.
+    usage_by_model: dict[str, list[RequestTokens]] = field(default_factory=dict)
+    # The answers of priced tool calls this batch paired, for the fee each may
+    # owe: counted on the event loop (``InteractiveTurnMixin._count_paid_calls``).
+    paid_answers: list[dict] = field(default_factory=list)
 
 
 def _process_lines(session_id: str, chat_id: str, lines, *,
@@ -893,13 +903,14 @@ def _user_tool_results(b: _LineBatch, results: list[dict], at: float | None) -> 
                           is_error=bool(rb.get("is_error")))
             # The Claude terminal's ONE post_tool source is this
             # tailer (the forwarder stands down under
-            # OTO_INTERACTIVE) — session_events / HOOKS.md.
+            # OTO_INTERACTIVE) — session_events.
             from core.session import session_events
             session_events.post_tool(
                 b.session_id, blk.get("name") or "", tool_use_id=tuid,
                 tool_input=blk.get("tool_input") or {},
                 is_error=bool(rb.get("is_error")), source="tailer",
             )
+            _note_paid_answer(b, blk, tuid, text, bool(rb.get("is_error")))
         persist_event(b.task_store, b.chat_id, blk)
         b.persisted += 1
         b.tool_rows += 1  # blocks in the buffer are tool/task_spawn
@@ -908,6 +919,17 @@ def _user_tool_results(b: _LineBatch, results: list[dict], at: float | None) -> 
         # the model answers the result, the turn runs again.
         b.last_signal = SIGNAL_TOOL_USE
         b.last_signal_at = at
+
+
+def _note_paid_answer(b: _LineBatch, blk: dict, tuid: str, text: str, is_error: bool) -> None:
+    """A tool call's answer, kept for its fee when its manifest prices the
+    tool: the count's book lives on the event loop, which this thread is not.
+    A helper agent's lines never reach here (skipped above)."""
+    from core.events import tool_fees
+    name = str(blk.get("name") or "")
+    if tool_fees.paid_tool(name):
+        b.paid_answers.append({"tool_id": tuid, "name": name, "tool_input": blk.get("tool_input") or {},
+                               "is_error": is_error, "answer": text})
 
 
 def _user_line(b: _LineBatch, obj: dict, content) -> None:
@@ -946,6 +968,7 @@ def _user_line(b: _LineBatch, obj: dict, content) -> None:
         b.last_signal_at = line_time(obj)
         return
     if text.strip():
+        b.prompted = True
         cleaned = _strip_command_noise(text)
         if cleaned is None:
             if _MODEL_COMMAND in text:
@@ -955,7 +978,7 @@ def _user_line(b: _LineBatch, obj: dict, content) -> None:
         # its file-history-snapshot line BEFORE the prompt it just
         # appended, so a byte-offset tail (the satellite's, polling
         # every 0.8 s) can read the shifted prompt line a second
-        # time and the row landed twice (T1, 2026-09-21).
+        # time and the row landed twice.
         luid = obj.get("uuid")
         if luid and not b.buf.claim(f"user:{luid}"):
             return
@@ -1016,14 +1039,12 @@ def _assistant_line(b: _LineBatch, obj: dict, msg: dict, content: list) -> None:
         b.model_chosen = str(model)
     if (isinstance(usage, dict) and msg_id
             and b.buf.claim(f"usage:{msg_id}")):
-        acc = b.usage_by_model.setdefault(msg.get("model") or "", {
-            "input_tokens": 0, "output_tokens": 0,
-            "cache_read": 0, "cache_write": 0,
-        })
-        acc["input_tokens"] += int(usage.get("input_tokens") or 0)
-        acc["output_tokens"] += int(usage.get("output_tokens") or 0)
-        acc["cache_read"] += int(usage.get("cache_read_input_tokens") or 0)
-        acc["cache_write"] += int(usage.get("cache_creation_input_tokens") or 0)
+        from config import RequestTokens
+        b.usage_by_model.setdefault(msg.get("model") or "", []).append(RequestTokens(
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            cache_write_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0)))
     msg_text_parts: list[str] = []
     # The CLI writes a message's lines once the message has ended, each with
     # its stop reason: a text of a message that stopped on a tool call is the
@@ -1041,9 +1062,9 @@ def _assistant_line(b: _LineBatch, obj: dict, msg: dict, content: list) -> None:
                 # thinking below: the CLI can re-write a line and a
                 # concurrent-tail race can re-deliver one — text was
                 # the only unclaimed block type, so the SAME assistant
-                # text persisted twice (live-hit 2026-07-19: 37
-                # consecutive duplicate rows in one interactive chat;
-                # tool/thinking/usage were already claim-protected).
+                # text persisted twice (37 consecutive duplicate rows
+                # in one interactive chat; tool/thinking/usage were
+                # already claim-protected).
                 luid = obj.get("uuid") or ""
                 if luid and not b.buf.claim(f"text:{luid}:{bi}"):
                     continue
@@ -1177,8 +1198,12 @@ def _finish_batch(b: _LineBatch) -> dict:
         # Early-title counters (see the init comment above).
         "assistant_chars": b.assistant_chars,
         "tool_rows": b.tool_rows,
+        # A person's line came in this batch, only when one did.
+        **({"prompted": True} if b.prompted else {}),
         # The model a person picked inside the terminal, only when one was.
         **({"model_chosen": b.model_chosen} if b.model_chosen else {}),
+        # The priced calls this batch answered (``_note_paid_answer``).
+        **({"paid_answers": b.paid_answers} if b.paid_answers else {}),
         # A turn that ended short: its typed ending, and whether the engine
         # opened its own limit menu.
         **({"ending": b.ending.as_dict(), "limit_menu": b.limit_menu} if b.ending is not None else {}),

@@ -13,12 +13,15 @@ and its settings.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
+import os
 from pathlib import Path
 
 from .._vendored import layout, session_home
+from .._vendored.sandbox_render import STORE_SIGN_IN_FILES
 from ..config import write_if_changed
 
 logger = logging.getLogger(__name__)
@@ -35,7 +38,9 @@ def open_home(store: Path, session_id: str, spec: object) -> Path:
         return store
     seed = {str(name): tuple(str(k) for k in keys)
             for name, keys in (spec.get("seed") or {}).items()}
-    return session_home.prepare(store, session_id, _links(spec), seed)
+    kept_out = {str(name): tuple(str(k) for k in keys)
+                for name, keys in (spec.get("kept_out") or {}).items()}
+    return session_home.prepare(store, session_id, _links(spec), seed, kept_out)
 
 
 def home_path(store: Path, session_id: str, spec: object) -> Path:
@@ -59,11 +64,98 @@ def close_home(store: Path | None, session_id: str, spec: object) -> None:
         logger.warning("session home of %s not removed", session_id[:8], exc_info=True)
 
 
-def write_sign_in(folder: Path, filename: str, content: object, *, indent: int | None = None) -> None:
-    """A sign-in file in ``folder``, mode 0600, written to a temp beside it
-    and renamed onto its name: a link at the name is replaced, never
-    followed (``config.write_if_changed``)."""
-    write_if_changed(folder / filename, json.dumps(content, indent=indent).encode(), mode=0o600)
+#: What a session in a home must not find in its scope's folder, by engine
+#: folder, each with the neutral content an engine reads there (``None``: no
+#: engine reads it, it holds nothing): an earlier session's sign-in, and for
+#: Codex the settings and hooks it would read as its project's (Codex reads the
+#: ``.codex`` folder of its working folder when that folder is not
+#: ``CODEX_HOME``: every hook would run twice; an empty hooks file makes it warn
+#: at every start). The twin of each engine's ``SessionHomeSpec.store_leftovers``
+#: on the platform, pinned equal by its test.
+STORE_LEFTOVERS = {
+    ".claude": ((".credentials.json", None),),
+    ".codex": (("config.toml", ""), ("hooks.json", "{}"), ("auth.json", None), ("models.json", None)),
+}
+
+
+def clear_store(agent_dir: Path, store_rel: str, *, make_missing: bool = False) -> None:
+    """Each of the engine's ``STORE_LEFTOVERS`` in the store at ``store_rel``
+    in the agent's folder, where a session in a home starts, holds its
+    neutral content: a file with another (an earlier version's, a session
+    that ran from the store) is rewritten in place, so a mask a live sandbox
+    of a compute machine holds on its name stays. Each name is reached
+    beneath the agent's folder (``host/safe_fs``): a link on the way to the
+    store is refused and nothing is changed, a link at a name is removed,
+    never followed. A folder there is left; a missing name is left too,
+    unless ``make_missing`` (a compute machine with its own copy, whose
+    sandboxes bind the file an engine reads over its own name): then it is
+    made with its neutral content."""
+    import stat
+
+    from ..host import safe_fs
+    store_rel = Path(store_rel).as_posix()
+    for name, neutral in STORE_LEFTOVERS.get(Path(store_rel).name, ()):
+        rel = f"{store_rel}/{name}"
+        data = (neutral or "").encode()
+        try:
+            try:
+                st = safe_fs.lstat_beneath(agent_dir, rel)
+            except FileNotFoundError:
+                if make_missing and neutral is not None:
+                    fd = safe_fs.open_append_beneath(agent_dir, rel, mkdirs=False, exclusive=True)
+                    try:
+                        if data:
+                            os.write(fd, data)
+                    finally:
+                        os.close(fd)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                safe_fs.unlink_beneath(agent_dir, rel, missing_ok=True)
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                # Never written into: the name gets a file of its own, but
+                # the sign-in, which a live sandbox of a home masks.
+                if name == STORE_SIGN_IN_FILES.get(Path(store_rel).name):
+                    logger.warning("Store %s: %s has a second name and is left as it is", store_rel, name)
+                    continue
+                safe_fs.unlink_beneath(agent_dir, rel, missing_ok=True)
+                fd = safe_fs.open_append_beneath(agent_dir, rel, mkdirs=False, exclusive=True)
+                try:
+                    if data:
+                        os.write(fd, data)
+                finally:
+                    os.close(fd)
+                continue
+            if not stat.S_ISREG(st.st_mode) or (st.st_size == len(data) and (
+                    not data or safe_fs.read_bytes_beneath(agent_dir, rel, max_size=len(data)) == data)):
+                continue
+            fd = safe_fs.open_append_beneath(agent_dir, rel, truncate=True, mkdirs=False, create=False)
+            try:
+                if data:
+                    os.write(fd, data)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            continue
+        except OSError as e:
+            # A link on the way, or a path that is none: the same for every name.
+            logger.warning("Store %s: its old files are left (%s)", store_rel, e)
+            return
+
+
+def write_or_drop_sign_in(folder: Path, filename: str, content: object, *, indent: int | None = None) -> None:
+    """The session's sign-in file in ``folder`` as its start carries it, for
+    every engine: written mode 0600 to a temp beside it and renamed onto its
+    name, so it is private from its first byte and a link at the name is
+    replaced, never followed (``config.write_if_changed``). A start that
+    carries none (an empty value) removes the file an earlier session left,
+    a link at the name itself and never its target."""
+    path = folder / filename
+    if content:
+        write_if_changed(path, json.dumps(content, indent=indent).encode(), mode=0o600)
+        return
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def sign_in_dir(parts: list[str], config_dir: str) -> bool:

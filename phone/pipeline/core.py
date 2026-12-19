@@ -116,7 +116,7 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
             self.stt = build_route_stt()
         # Silero rides one worker thread: inference off the event loop (its
         # p99 spikes stalled the paced TTS sender — the crackle) and mode
-        # swaps serialized against it (audit F11). See vad_serial.py.
+        # swaps serialized against it. See vad_serial.py.
         self.vad = SerializedVad(SileroVad(
             threshold=self.cfg.vad_threshold,
             silence_duration_ms=self.stt.vad_silence_padding_ms,
@@ -452,10 +452,10 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
                 await greeting_cleanup
 
     async def _stt_guard(self) -> None:
-        """STT liveness guard — a call must never go deaf (live-hit 2026-08-14:
-        Deepgram idle-died mid-call after an inbound media gap, ElevenLabs died
-        during a 16 s playback mute; with no reconnect, every later utterance
-        hit a closed socket and both calls ended deaf).
+        """STT liveness guard — a call must never go deaf (Deepgram idle-died
+        mid-call after an inbound media gap, ElevenLabs died during a 16 s
+        playback mute; with no reconnect, every later utterance hit a closed
+        socket and both calls ended deaf).
 
         Every 2 s: (a) poll provider health (`is_open` + `pop_fatal_error` —
         a dead socket can't raise from send_audio/keepalive, both log-and-
@@ -465,7 +465,7 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
         a timer and not an in-loop check), send the provider keepalive.
         Cadence: 2 s guard + 3 s threshold leaves margin inside Deepgram's
         ~10 s net0001 idle window even with the provider-side KeepAlive rate
-        limit (audit F8)."""
+        limit."""
         try:
             while self.state._running and not self.conn.is_closed:
                 await asyncio.sleep(2.0)
@@ -483,10 +483,10 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
         if fatal or not self.stt.is_open:
             await self._stt_reconnect()
             return
-        # Failure mode #3 — alive but MUTE (live-hit 2026-08-14): socket
-        # open, sends flowing, VAD tracking real speech, zero results.
-        # Neither the death poll above nor the starvation keepalive below
-        # can see it; the accumulated unheard-speech counter can.
+        # Failure mode #3 — alive but MUTE: socket open, sends flowing,
+        # VAD tracking real speech, zero results. Neither the death poll
+        # above nor the starvation keepalive below can see it; the
+        # accumulated unheard-speech counter can.
         last_result = self.stt.last_result_monotonic
         if last_result != self.state._stt_result_seen:
             self.state._stt_result_seen = last_result
@@ -513,8 +513,8 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
 
         `ensure_alive` returns immediately when the probe finds the socket
         healthy, so this doubles as the cheap post-playback probe. Never
-        clears the transcript queue (audit F6 — after a barge-in it holds
-        the interrupting utterance's finals)."""
+        clears the transcript queue (after a barge-in it holds the
+        interrupting utterance's finals)."""
         if self.state._stt_reconnecting:
             return
         self.state._stt_reconnecting = True
@@ -607,10 +607,9 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
                 # the speaker is silent and the user just spoke — a restart
                 # here is the user CONTINUING, and swallowing the event blinds
                 # `_user_silent`/the turn timer, so the continuation batcher
-                # dispatches mid-sentence and the request splits into
-                # several prompts (live-hit 2026-08-24, duplex 7a092c59).
-                # During normal listening, always process speech immediately
-                # so we don't lose short utterances like "ee yes".
+                # dispatches mid-sentence and the request splits into several
+                # prompts. During normal listening, always process speech
+                # immediately so we don't lose short utterances like "ee yes".
                 since_speech_end = time.monotonic() - self.state._speech_end_time
                 if (self.state._tts_playing
                         and not self.state._playback_paused
@@ -665,8 +664,7 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
                     # — the duration gate judges each episode on its own,
                     # EXCEPT that a restart after a long-enough episode marks
                     # the pause: a pending final then survives the gate's
-                    # short path (the words are the long episode's — audit
-                    # B2, 2026-08-24).
+                    # short path (the words are the long episode's).
                     prev_episode_s = (self.state._speech_end_time
                                       - self.state._pause_speech_start)
                     if prev_episode_s >= self.cfg.bargein_timer_s:
@@ -731,7 +729,7 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
         run even though the end event never fired). The synthetic caller
         SKIPS the pause duration gate — the gate's short path clears the
         provider queue, which would discard the very final that justified
-        the synthetic call (audit A3, 2026-08-24)."""
+        the synthetic call."""
         self.state._speech_end_time = time.monotonic()
         # End-to-end stamp: written ONLY here (see state.py note) —
         # dispatch captures the latest one for the turn line.
@@ -849,6 +847,10 @@ class CallPipeline(PinGateMixin, CallControlMixin, LanguageMixin, PlaybackMixin,
         # A transfer whose request went out as the media leg closed under
         # it: its outcome is recorded before anything is cancelled.
         await self._settle_transfer()
+
+        # A finalize that began, under the call's maximum duration too,
+        # writes the call's outcome before its clients close.
+        await self._await_finalize()
 
         # An outbound call that never adopted its pre-warmed client (a hangup
         # during the PIN gate, the max duration): nothing stays open.

@@ -18,6 +18,7 @@ from api.public import key_turns
 from app import app
 from auth import roles
 from auth.providers import create_session_jwt
+from core import drain
 from core.session import session_kind
 from services.infra import api_key_manager as akm
 from storage import database as task_store
@@ -27,6 +28,7 @@ from storage.pg import get_conn
 from tests._compute import serve, serve_none
 
 from auth import rate_limiter as _limiter  # isort: skip
+from tests.tasks._run_rows import set_status
 
 # The limiter's own functions, taken before any fixture stubs them.
 _REAL_CHECK, _REAL_HIT = _limiter.check_rate_limit, _limiter.hit
@@ -43,10 +45,9 @@ PASSWORD = "a long enough password 2026"
 def world(temp_db, monkeypatch):
     from auth import api_keys
     from auth.password import hash_password
-    from services.scheduler import shared
     # ``with _by(key)`` runs the app's lifespan, whose end raises the
     # scheduler's shutdown flag: it comes down with this fixture.
-    monkeypatch.setattr(shared, "_shutting_down", False)
+    monkeypatch.setattr(drain, "_stopping", False)
     api_keys.forget()
     akm.clear_keys_off_cache()
     now = datetime.now(timezone.utc).isoformat()
@@ -200,7 +201,76 @@ def test_a_cookie_reaches_only_the_description_and_the_command(world):
     c = _cookie(ME)
     assert c.get("/v1/api/chats").status_code == 401
     assert c.get("/v1/api/openapi.json").status_code in (200, 404)
+    assert c.get("/v1/api/otodock-platform.zip").status_code == 401
     assert TestClient(app).get("/v1/api/openapi.json").status_code == 401
+    assert TestClient(app).get("/v1/api/otodock-platform.zip").status_code == 401
+
+
+def _platform_skill(root, text: str = "---\nname: otodock-platform\ndescription: The platform.\n---\n\nBody\n"):
+    folder = root / "custom" / "mcps-mcp" / "skills" / "otodock-platform"
+    (folder / "references").mkdir(parents=True)
+    (folder / "SKILL.md").write_text(text)
+    (folder / "references" / "automation.md").write_text("keys and triggers")
+    return folder
+
+
+def test_any_key_of_2_0_gets_the_platform_skill_of_its_install(world, tmp_path, monkeypatch):
+    """Any scope fetches it, built by the one builder from the platform's own
+    package folder: a package elsewhere that names the same skill is never
+    taken for it."""
+    import io
+    import zipfile
+
+    import config
+    monkeypatch.setattr(config, "MCPS_DIR", tmp_path / "mcps")
+    _platform_skill(tmp_path / "mcps")
+    other = tmp_path / "mcps" / "community" / "x" / "skills" / "otodock-platform"
+    other.mkdir(parents=True)
+    (other / "SKILL.md").write_text("---\nname: otodock-platform\ndescription: Not ours.\n---\n")
+    for scopes in (("notifications",), ("chat",)):
+        r = _by(_key(scopes=scopes)).get("/v1/api/otodock-platform.zip")
+        assert r.status_code == 200, (scopes, r.text)
+        assert r.headers["content-type"] == "application/zip"
+        assert "otodock-platform.zip" in r.headers["content-disposition"]
+        assert "no-store" in r.headers.get("cache-control", "")
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            assert sorted(zf.namelist()) == ["otodock-platform/SKILL.md",
+                                             "otodock-platform/references/automation.md"]
+            assert b"The platform." in zf.read("otodock-platform/SKILL.md")
+
+
+def test_the_platform_skill_s_route_answers_one_sentence_when_it_cannot(world, tmp_path, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "MCPS_DIR", tmp_path / "mcps")
+    c = _by(_key())
+    r = c.get("/v1/api/otodock-platform.zip")
+    assert (r.status_code, r.json()["detail"]) == (404, "This install does not carry the platform skill.")
+    folder = _platform_skill(tmp_path / "mcps")
+    (folder / "link").symlink_to(tmp_path)
+    r = c.get("/v1/api/otodock-platform.zip")
+    assert (r.status_code, r.json()["detail"]) == (404, "This install does not carry the platform skill.")
+    # Every other error of the builder answers the same sentence, never a 500.
+    for name, broken in (("not-text", lambda f: (f / "SKILL.md").write_bytes(b"---\nname: \xff\xfe\n---\n")),
+                         ("unreadable", lambda f: (f / "references" / "automation.md").chmod(0))):
+        monkeypatch.setattr(config, "MCPS_DIR", tmp_path / name)
+        broken(_platform_skill(tmp_path / name))
+        r = c.get("/v1/api/otodock-platform.zip")
+        assert (r.status_code, r.json()["detail"]) == (404, "This install does not carry the platform skill."), name
+
+
+def test_an_agents_own_key_and_the_service_key_get_no_platform_skill(world, tmp_path, monkeypatch):
+    """The archive is a person's key's alone: an agent's own key is no key
+    on a public route, and the service key is refused there."""
+    import config
+    from services.infra import api_key_manager
+    monkeypatch.setattr(config, "MCPS_DIR", tmp_path / "mcps")
+    _platform_skill(tmp_path / "mcps")
+    _row, agent_key = api_key_manager.create_agent_key(agent=A, name="hook", permissions=["triggers"],
+                                                       created_by=ADMIN)
+    r = _by(agent_key).get("/v1/api/otodock-platform.zip")
+    assert (r.status_code, r.json()["detail"]) == (401, "This key is not valid.")
+    r = _by(config.API_KEY).get("/v1/api/otodock-platform.zip")
+    assert (r.status_code, r.json()["detail"]) == (403, "This endpoint is not available to the service key")
 
 
 def test_a_key_beside_a_valid_cookie_is_still_only_a_key(world):
@@ -278,15 +348,19 @@ async def test_a_session_token_mints_no_key(world):
     assert api_key_store.list_user_api_keys(user_sub=ME, include_revoked=True) == []
 
 
-def test_an_expired_key_a_password_change_and_the_switch_end_the_key(world):
+def test_an_expired_key_a_sign_out_everywhere_and_the_switch_end_the_key(world):
     key = _key()
     assert _by(key).get("/v1/api/me").status_code == 200
     later = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    # A password change ends no key.
     with get_conn() as conn:
-        conn.execute("UPDATE users SET password_changed_at=%s, token_epoch_at=%s WHERE sub=%s",
-                     (later, later, ME))
+        conn.execute("UPDATE users SET password_changed_at=%s WHERE sub=%s", (later, ME))
+    assert _by(key).get("/v1/api/me").status_code == 200
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (later, ME))
     r = _by(key).get("/v1/api/me")
-    assert r.status_code == 401 and "password" in r.json()["detail"]
+    assert r.status_code == 401
+    assert r.json()["detail"] == "This key ended when its account was signed out everywhere."
 
     key2 = _key(OTHER)
     with get_conn() as conn:
@@ -319,9 +393,9 @@ def test_a_key_minted_before_2_0_keeps_its_triggers_and_gains_no_public_route(wo
     failures: list[str] = []
     monkeypatch.setattr(rate_limiter, "record_attempt",
                         lambda bucket, key, tag="": failures.append(bucket))
-    # The four routes any scope reaches, and one that needs a scope.
+    # The five routes any scope reaches, and one that needs a scope.
     for path in ("/v1/api/me", "/v1/api/agents", "/v1/api/openapi.json", "/v1/api/otodock.py",
-                 "/v1/api/chats"):
+                 "/v1/api/otodock-platform.zip", "/v1/api/chats"):
         r = _by(raw).get(path)
         assert r.status_code == 403 and r.json()["detail"] == api_keys.TRIGGERS_ONLY, (path, r.text)
     # A real key, used where it does not belong, is no failed guess.
@@ -629,6 +703,22 @@ def test_a_message_while_the_platform_is_updating_is_told_to_come_again(world, l
     assert len(ladder.calls) == 2
 
 
+
+def test_a_message_on_a_full_disk_writes_nothing(world, ladder, monkeypatch):
+    from core import work_gate
+    from storage.files import disk_floor
+    cid = _chat(ME)
+    with _by(_key(agents=(A,))) as c:
+        monkeypatch.setattr(disk_floor, "full", lambda now=None: True)
+        r = c.post(f"/v1/api/chats/{cid}/messages", json={"text": "hi", "request_id": "r1"})
+        assert r.status_code == 503 and r.json()["detail"] == work_gate.DISK_FULL, r.text
+        assert ladder.calls == []
+        assert [m for m in task_store.get_chat_messages(cid) if m["role"] == "user"] == []
+        monkeypatch.setattr(disk_floor, "full", lambda now=None: False)
+        r = c.post(f"/v1/api/chats/{cid}/messages", json={"text": "hi", "request_id": "r1"})
+        assert r.status_code == 200 and r.json()["state"] == "done", r.text
+    assert len(ladder.calls) == 1
+
 def test_a_message_with_no_compute_machine_is_told_to_come_again(world, ladder, monkeypatch):
     """The platform runs no turn itself: while no compute machine can take
     the chat's session the request gets 503 with ``Retry-After`` and the
@@ -791,7 +881,7 @@ def test_a_turn_that_starts_while_the_key_reads_the_session_is_never_cut(world, 
     does. The liveness answer before that close takes a moment, and a
     teammate's turn may start in it: the key answers busy and closes nothing."""
     from core.events import stream_pump
-    from core.session import session_delivery
+    from core.session import session_manager
 
     class _Live:
         is_done = False
@@ -810,10 +900,7 @@ def test_a_turn_that_starts_while_the_key_reads_the_session_is_never_cut(world, 
         async def close_session(self, sid):
             closed.append(sid)
 
-    async def _layer(chat):
-        return _Layer()
-
-    monkeypatch.setattr(session_delivery, "chat_layer", _layer)
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: _Layer())
     cid = _chat(ME, session_id="sid-of-someone-else")
     with _by(_key()) as c:
         r = c.post(f"/v1/api/chats/{cid}/messages", json={"text": "x", "request_id": "r1"})
@@ -834,7 +921,7 @@ def test_a_key_that_asks_never_rides_a_tool_the_person_allowed_before(world, lad
     live one is closed first, and the close forgets its allows. A key made
     to run without asking leaves the session alone."""
     from auth.path_policy import SecurityContext
-    from core.session import session_delivery, session_manager, session_state
+    from core.session import session_manager, session_state
     tool = "mcp__schedules-mcp__create_scheduled_task"
     layer = session_manager.holding_engines()["direct-llm"]
     live: set[str] = set()
@@ -849,12 +936,9 @@ def test_a_key_that_asks_never_rides_a_tool_the_person_allowed_before(world, lad
         live.discard(sid)
         await real_close(sid)
 
-    async def _layer(chat):
-        return layer
-
     monkeypatch.setattr(layer, "is_session_alive", _alive)
     monkeypatch.setattr(layer, "close_session", _close)
-    monkeypatch.setattr(session_delivery, "chat_layer", _layer)
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: layer if sid in live else None)
 
     def _session_of_me(allowed: bool) -> tuple[str, str]:
         """A chat of the person with a live session that serves them, in
@@ -1042,7 +1126,7 @@ def test_the_row_being_delivered_is_held_out_of_a_history_rebuild():
     def _row(request_id: str) -> dict:
         return {"role": "user", "event_data": json.dumps({"api_key": {"request_id": request_id}})}
 
-    key_rows.hold("c1", "r1")
+    key_rows.hold("c1", "r1", "sub-key")
     try:
         assert key_rows.held_row("c1", _row("r1"))
         assert not key_rows.held_row("c1", _row("r0"))
@@ -1078,7 +1162,7 @@ def _worker_chat(agent: str = A, *, by: str = ADMIN, kind: str = "delegate",
     cid = _chat(shared_chat_owner(agent), agent, permission_mode="auto")
     run_id = f"run-{uuid.uuid4().hex[:12]}"
     task_store.create_run(run_id, "dyn-x", agent, kind, None, "go", kind, scope, by)
-    task_store.update_run(run_id, status="completed", chat_id=cid, session_id=session_id or None)
+    set_status(run_id, status="completed", chat_id=cid, session_id=session_id or None)
     if session_id:
         task_store.update_chat(cid, session_id=session_id)
     return cid
@@ -1305,6 +1389,51 @@ def test_an_agents_task_is_a_managers_to_run_and_its_makers(world, monkeypatch):
     # The dashboard's own answers for the same two people and the same task.
     assert _cookie(ME).post(f"/v1/tasks/{theirs}/run").status_code == 403
     assert _cookie(OTHER).post(f"/v1/tasks/{theirs}/run").status_code == 200
+    # A row with no scope is its person's, in the list's word for it too.
+    with get_conn() as conn:
+        conn.execute("UPDATE dynamic_tasks SET scope = NULL WHERE id = %s", (mine,))
+        conn.commit()
+    with _by(editor) as c:
+        assert [(t["id"], t["scope"]) for t in c.get("/v1/api/tasks").json()["tasks"]] == [(mine, "user")]
+    with _by(manager) as c:
+        assert [(t["id"], t["scope"]) for t in c.get("/v1/api/tasks").json()["tasks"]] == [(theirs, "agent")]
+
+
+def test_a_key_that_names_its_agents_reaches_only_their_tasks_and_runs(world, monkeypatch):
+    """Its person runs both agents' tasks; the key lists, runs and reads the
+    runs of the one it names."""
+    from services.scheduler import scheduler
+    started: list[str] = []
+
+    async def _now(task, **kw):
+        started.append(task.id)
+        return "run-1"
+    monkeypatch.setattr(scheduler, "trigger_task_now", _now)
+    for agent in (A, B):
+        _assign(ME, agent, roles.MANAGER)
+    tasks, runs = {}, {}
+    with _by(_key(unasked=True)) as every:
+        for agent in (A, B):
+            for scope in ("user", "agent"):
+                tasks[agent, scope] = every.post("/v1/api/tasks", json={
+                    "agent": agent, "name": "n", "prompt": "p", "scope": scope, "run_now": False}).json()["task_id"]
+                runs[agent, scope] = f"run-{agent}-{scope}"
+                with get_conn() as conn:
+                    conn.execute("INSERT INTO task_runs (id, task_id, agent, trigger_type, status, scope, created_by) "
+                                 "VALUES (%s, 't', %s, 'manual', 'completed', %s, %s)",
+                                 (runs[agent, scope], agent, scope, ME))
+                    conn.commit()
+        assert {t["id"] for t in every.get("/v1/api/tasks").json()["tasks"]} == set(tasks.values())
+    with _by(_key(agents=(A,), unasked=True)) as only_a:
+        mine = {tasks[A, "user"], tasks[A, "agent"]}
+        assert {t["id"] for t in only_a.get("/v1/api/tasks").json()["tasks"]} == mine
+        assert only_a.get(f"/v1/api/tasks?agent={B}").status_code == 403
+        for (agent, scope), tid in tasks.items():
+            status = only_a.post(f"/v1/api/tasks/{tid}/run").status_code
+            assert status == (200 if agent == A else 404), (agent, scope)
+            status = only_a.get(f"/v1/api/runs/{runs[agent, scope]}").status_code
+            assert status == (200 if agent == A else 404), (agent, scope)
+    assert set(started) == mine
 
 
 def test_runs_a_colleague_made_stay_theirs(world):
@@ -1372,6 +1501,47 @@ def test_the_file_routes_follow_no_climb_and_no_link_out(world, tmp_path, monkey
     assert not (tmp_path / A / "config" / "new.txt").exists()
 
 
+@pytest.mark.parametrize("names", [(), (B,), (A, B)])
+def test_a_key_reaches_an_agent_only_while_its_person_holds_it(world, tmp_path, monkeypatch, names):
+    """Whatever agents the key names: with no row of its person on an agent
+    it lists, reads and writes no file there, and makes, lists and runs no
+    task and no chat there, also after a row that was taken away."""
+    import config
+    from services.scheduler import scheduler
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
+    for rel in ("workspace/w.txt", "knowledge/k.txt", "users/viewer/m.txt"):
+        (tmp_path / B / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / B / rel).write_text("as it was")
+    started: list = []
+
+    async def _now(task, **kw):
+        started.append(task.id)
+        return "run-1"
+    monkeypatch.setattr(scheduler, "trigger_task_now", _now)
+    key = _key(agents=names, unasked=True)
+    new = {"agent": B, "name": "n", "prompt": "p", "scope": "user", "run_now": False}
+    with _by(key) as c:
+        _assign(ME, B, roles.EDITOR)
+        assert c.get(f"/v1/api/agents/{B}/files").status_code == 200
+        mine = c.post("/v1/api/tasks", json=new).json()["task_id"]
+        with get_conn() as conn:
+            conn.execute("DELETE FROM user_agents WHERE sub = %s AND agent = %s", (ME, B))
+            conn.commit()
+        assert c.get(f"/v1/api/agents/{B}/files").status_code == 403
+        for rel in ("workspace/w.txt", "knowledge/k.txt", "users/viewer/m.txt"):
+            assert c.get(f"/v1/api/agents/{B}/files/{rel}").status_code == 403, rel
+            assert c.put(f"/v1/api/agents/{B}/files/{rel}", json={"content": "new"}).status_code == 403, rel
+            assert (tmp_path / B / rel).read_text() == "as it was"
+        for body in (new, {**new, "scope": "agent"}):
+            assert c.post("/v1/api/tasks", json=body).status_code == 403
+        assert c.get(f"/v1/api/tasks?agent={B}").status_code == 403
+        assert mine not in {t["id"] for t in c.get("/v1/api/tasks").json()["tasks"]}
+        assert c.post(f"/v1/api/tasks/{mine}/run").status_code == 404
+        assert c.post("/v1/api/chats", json={"agent": B}).status_code == 403
+        assert c.post("/v1/api/notifications", json={"title": "t", "agent": B}).status_code == 403
+    assert started == []
+
+
 def test_a_notification_goes_to_the_keys_person(world):
     key = _key(scopes=("notifications",))
     with _by(key) as c:
@@ -1382,6 +1552,25 @@ def test_a_notification_goes_to_the_keys_person(world):
     from storage.automation import notification_store
     assert [d["title"] for d in notification_store.list_deliveries(ME)] == ["Built"]
     assert notification_store.list_deliveries(OTHER) == []
+
+
+@pytest.mark.parametrize("sub,role", [(ME, None), (OTHER, roles.EDITOR)])
+def test_a_key_tells_nobody_but_its_person(world, sub, role):
+    """Whatever fields a request adds: a key sends in the person's own scope,
+    at any role on the agent it names."""
+    from storage.automation import notification_store
+    if role:
+        _assign(sub, A, role)
+    with _by(_key(sub, scopes=("notifications",))) as c:
+        for extra in ({}, {"agent": A}):
+            r = c.post("/v1/api/notifications", json={
+                "title": "t", "scope": "agent", "target": A, "agent_slug": A, "audience": "viewer",
+                "run_at": "2099-01-01T09:00:00", **extra})
+            assert r.status_code == 200, r.text
+    rows = notification_store.list_notifications(enabled_only=False)
+    assert all((n["scope"], n["target"]) == ("user", sub) for n in rows)
+    told = {d["user_sub"] for d in notification_store.list_deliveries(sub)}
+    assert told == {sub} and notification_store.list_deliveries(OTHER if sub == ME else ME) == []
 
 
 def test_a_key_that_names_its_agents_reads_and_sends_only_their_notifications(world):
@@ -1490,7 +1679,7 @@ def test_a_key_never_rides_a_session_that_holds_the_owners_browser_token(world, 
     import uuid
 
     from core.credentials import mcp_broker
-    from core.session import session_delivery, session_state
+    from core.session import session_manager, session_state
     from storage import remote_store
     from storage.remote_store import BrowserTargetSettings
     closed: list[str] = []
@@ -1503,9 +1692,8 @@ def test_a_key_never_rides_a_session_that_holds_the_owners_browser_token(world, 
         async def close_session(self, s):
             closed.append(s)
 
-    async def _layer(chat):
-        return _Layer()
-    monkeypatch.setattr(session_delivery, "chat_layer", _layer)
+    # What is closed before the turn (its end gives the device back by itself).
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda s: None if ladder.calls else _Layer())
     monkeypatch.setattr(remote_store, "get_target_browser_settings",
                         lambda where: BrowserTargetSettings(mode="own", extension_token="T" * 43, unattended=tick))
     _on_my_computer(sid)
@@ -1564,6 +1752,35 @@ def test_a_keys_session_stays_under_a_person_who_took_the_chat_before_its_end(wo
         session_state.cleanup_session_permission_state("sid-x")
 
 
+def test_the_end_of_a_keys_turn_leaves_a_session_a_card_waits_on(world, monkeypatch):
+    """The close at the end of a key's turn reads the session it would close:
+    a card that waits on that session keeps it, with no pump on the chat."""
+    import asyncio
+
+    from api.public import key_turns
+    from core.session import background_leash, session_manager, session_state
+    closed: list[str] = []
+
+    class _Layer:
+        async def close_session(self, s):
+            closed.append(s)
+
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda s: _Layer())
+    monkeypatch.setattr(background_leash, "background_pending_count", lambda s: 0)
+    _on_my_computer("sid-card")
+    cid = _chat(ME, session_id="sid-card")
+    try:
+        monkeypatch.setitem(session_state._session_permission_requests, "sid-card", {"r-card"})
+        monkeypatch.setitem(session_state._permission_events, "r-card", asyncio.Event())
+        asyncio.run(key_turns._give_back_the_device(cid, "sid-card"))
+        assert closed == []
+        session_state._session_permission_requests.pop("sid-card", None)
+        asyncio.run(key_turns._give_back_the_device(cid, "sid-card"))
+        assert closed == ["sid-card"]
+    finally:
+        session_state.cleanup_session_permission_state("sid-card")
+
+
 @pytest.mark.parametrize("reason", ["browser_token", "mode"])
 def test_a_key_never_closes_a_session_whose_last_turn_left_work_running(world, monkeypatch, reason):
     """A session the key's turn would close (it holds the owner's browser
@@ -1573,7 +1790,12 @@ def test_a_key_never_closes_a_session_whose_last_turn_left_work_running(world, m
 
     from api.public import key_turns
     from core.credentials import mcp_broker
-    from core.session import background_leash, session_delivery, session_state
+    from core.session import (
+        background_leash,
+        session_delivery,
+        session_manager,
+        session_state,
+    )
     from storage import remote_store
     from storage.remote_store import BrowserTargetSettings
     closed: list[str] = []
@@ -1586,9 +1808,7 @@ def test_a_key_never_closes_a_session_whose_last_turn_left_work_running(world, m
         async def close_session(self, s):
             closed.append(s)
 
-    async def _layer(chat):
-        return _Layer()
-    monkeypatch.setattr(session_delivery, "chat_layer", _layer)
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda s: _Layer())
     monkeypatch.setattr(session_delivery, "deliver_prompt", _Ladder())
     monkeypatch.setattr(remote_store, "get_target_browser_settings",
                         lambda where: BrowserTargetSettings(mode="own", extension_token="T" * 43, unattended=False))
@@ -1603,7 +1823,7 @@ def test_a_key_never_closes_a_session_whose_last_turn_left_work_running(world, m
         with _by(_key()) as c:
             r = c.post(f"/v1/api/chats/{cid}/messages", json={"text": "x", "request_id": "r1"})
         assert (r.status_code, r.json().get("detail")) == (409, key_turns.BACKGROUND_BUSY), r.text
-        assert key_turns.BACKGROUND_BUSY == ("The chat's last turn started work that is still running. "
+        assert key_turns.BACKGROUND_BUSY == ("The chat's last reply started work that is still running. "
                                              "Send the message again when it ends.")
         assert closed == []
     finally:
@@ -1644,3 +1864,44 @@ def test_a_keys_session_on_a_device_place_closes_at_the_turns_end(world, monkeyp
     finally:
         key_rows.forget_session("sid-x")
         session_state.cleanup_session_permission_state("sid-x")
+
+
+@pytest.mark.parametrize("shared_only", [True, False], ids=["shared-only", "shared-chat"])
+def test_a_keys_turn_names_the_person_whose_turn_runs(temp_db, shared_only):
+    """A key's turn while another person's turn runs on a shared chat is
+    refused with whose turn it is; on its own turn, or a chat nobody shares,
+    with the busy sentence."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from api.public import key_turns
+    from auth.path_policy import SecurityContext
+    from core.events.stream_pump import _active_pumps
+    from core.session import session_state
+    from core.session.visibility import shared_chat_owner
+    from storage.agents import agent_store
+    from storage.pg import get_conn
+    slug = f"key-shared-{shared_only}"
+    agent_store.create_agent(slug, "Shared Desk", default_scope="agent" if shared_only else "user",
+                             collaborative=not shared_only)
+    task_store.upsert_user("sub-kira", "kira@test.com", "Kira", "member")
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username='kira' WHERE sub='sub-kira'")
+        conn.commit()
+    chat = {"id": f"c-key-{shared_only}", "agent": slug, "user_sub": shared_chat_owner(slug),
+            "session_id": "s-kira"}
+    session_state.set_session_mode("s-kira", "default")
+    session_state.set_session_security("s-kira", SecurityContext(
+        role="editor", username="kira", agent=slug, is_admin_agent=False))
+    _active_pumps[chat["id"]] = SimpleNamespace(is_done=False, session_id="s-kira", chat_id=chat["id"],
+                                                source_type="chat", convener=None)
+    try:
+        assert asyncio.run(key_turns._busy_sentence(chat, "sub-other")) == (
+            "Kira is working in this chat. Please wait until the agent has finished, then send it again.")
+        assert asyncio.run(key_turns._busy_sentence(chat, "sub-kira")) == key_turns.BUSY
+        agent_store.create_agent(f"key-own-{shared_only}", "Own Desk", default_scope="user",
+                                 collaborative=True)
+        own = {**chat, "agent": f"key-own-{shared_only}", "user_sub": "sub-kira"}
+        assert asyncio.run(key_turns._busy_sentence(own, "sub-other")) == key_turns.BUSY
+    finally:
+        _active_pumps.pop(chat["id"], None)

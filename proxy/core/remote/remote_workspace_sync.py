@@ -22,19 +22,21 @@ import psycopg
 
 from auth import roles as _roles
 from core import layout, placement
+from core.background import FINISH, spawn
 from core.remote.remote_workspace_apply import (  # noqa: F401
     _DEFER_PULL_MIN_BYTES,
     RemoteWorkspaceApplyMixin,
-    _keep_mtime,
     _partition_deferred_pulls,
     _SyncRun,
 )
+from core.remote.sync import landing, merge, paths as sync_paths, winner
+from core.sync_rules import other_rules, reply_entries
 
 logger = logging.getLogger("remote-layer")
 
 
 class _NoManifest(Exception):
-    """The machine's manifest did not come: no merge ran."""
+    """The machine's manifest did not come, or cannot be read: no merge ran."""
 
 
 
@@ -84,6 +86,9 @@ async def _run_sync_cpu(fn, /, *args, **kwargs):
 # transfer gate. A person's merge takes the sync lock without either gate,
 # so a walk waiting on a gate never holds a person up.
 _RECONNECT_SYNC_JITTER_S = 10.0
+# How long a reconnect walk waits for the machine's clock before it orders two
+# copies by their times: its first heartbeat comes 20 s after its sign-in.
+CLOCK_WAIT_S = 25.0
 _RECONNECT_SYNC_CONCURRENCY = 4
 _BACKGROUND_MANIFEST_CONCURRENCY = 1
 # A machine's reconnect walk starts no sooner than this after its previous
@@ -167,15 +172,61 @@ async def _background_slot():
 _MANIFEST_PAGE_SIZE = 4096
 
 
-def manifest_request(agent_slug: str, *, report_skipped: bool = False) -> dict:
+def manifest_request(agent_slug: str, *, report_skipped: bool = False,
+                     lost_read: tuple[str, tuple[str, ...]] | None = None) -> dict:
     """The paged ``request_manifest`` frame. ``report_skipped`` asks the
     satellite to list what it could not read as entries with ``skipped``
-    and no hash."""
+    and no hash. ``lost_read``: the id of the request whose list the platform
+    acted on, and the lost folders that list named, as the machine listed
+    them. Every request says it, empty too, so the machine ends a folder's
+    lost mark by this word alone (``_lost_read``)."""
+    listing, folders = lost_read or ("", ())
     msg: dict[str, Any] = {"type": "request_manifest", "agent_slug": agent_slug,
-                           "page_size": _MANIFEST_PAGE_SIZE}
+                           "page_size": _MANIFEST_PAGE_SIZE,
+                           "lost_read": {"list": listing, "folders": sorted(folders)}}
     if report_skipped:
         msg["report_skipped"] = True
     return msg
+
+
+# The list each pair's last merge acted on (the id of its request) and the
+# lost folders it named, as the machine listed them: the pair's next request
+# says so. Memory alone: after a restart the machine names them lost again,
+# and the merge reads them again.
+_lost_read: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
+
+
+def _acted_on_lost(machine_id: str, agent_slug: str, listing: str, listed: tuple[str, ...],
+                   waiting: object) -> None:
+    """A merge acted on the list it asked by ``listing``, which named ``listed``
+    lost. A folder the machine says waits for that word (``waiting``, from a
+    program that reads it) owes the pair one more merge at once, whose
+    request says it, so the word comes with a session open too. A folder the
+    word named waits no more, so one word owes one merge."""
+    from core.remote import machine_push_lane
+    _lost_read.pop((machine_id, agent_slug), None)
+    if listed and listing:
+        _lost_read[(machine_id, agent_slug)] = (listing, listed)
+        if isinstance(waiting, list) and set(waiting) & set(listed):
+            machine_push_lane.owe_settle(machine_id, agent_slug, at_once=True)
+
+
+# The machines whose unreadable reply was said (once, until one reads).
+_bad_replies: set[str] = set()
+
+
+def manifest_entries(machine_id: str, agent_slug: str, reply: dict) -> list[dict] | None:
+    """``sync_rules.reply_entries`` of a machine's answer to
+    ``manifest_request``. None is a reply nobody may act on, as if none had
+    come; it is said once for a machine until one of its replies is whole."""
+    entries = reply_entries(reply)
+    if entries is not None:
+        _bad_replies.discard(machine_id)
+    elif machine_id not in _bad_replies:
+        _bad_replies.add(machine_id)
+        logger.warning("the manifest of %s from machine %s cannot be read: nothing is synced by it",
+                       agent_slug, machine_id[:8])
+    return entries
 
 
 def _reconnect_jitter_s() -> float:
@@ -239,10 +290,11 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             per-agent viewer/editor used to get role ``"admin"`` here, which
             granted their personal machine config/ push + write-back; that
             override let a satellite that lost its copy delete-attribute the
-            agent's prompt (Jul 2026 incident). Machine-scope sync authority
-            comes from the pairing + per-agent role, never the platform role.
+            agent's prompt. Machine-scope sync authority comes from the
+            pairing + per-agent role, never the platform role.
 
-        ``None`` ⇒ the machine isn't paired / has vanished (skip it). The role gates
+        ``None`` ⇒ the machine isn't paired / has vanished, or it is the own
+        computer of a person with no seat on the plan (skip it). The role gates
         ``config/`` on the push side and ``can_write_back`` on the satellite→platform
         pull side, so a user machine only ever syncs back its role-allowed folders.
         """
@@ -257,6 +309,13 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             return None
         owner_sub = machine.get("registered_by", "") or ""
         is_admin_paired = placement.machine_is_admin_paired(machine)
+        # A person's own computer whose person has no seat on a hosted
+        # install's plan exchanges nothing until the seat is back; nothing
+        # is deleted on either side. An admin's shared machine is the
+        # install's.
+        from auth import license
+        if not is_admin_paired and owner_sub and await _asyncio.to_thread(license.sub_seat_locked, owner_sub):
+            return None
         # Platform-admin check — ONLY consulted for admin-PAIRED machines
         # (admin-shared, role "admin"). User-paired machines always resolve
         # the owner's per-agent role, platform admins included (see docstring).
@@ -299,12 +358,15 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             target_username=target_username, target_role=target_role,
         )
 
-    async def sync_agent_in_background(self, machine_id: str, agent_slug: str) -> bool:
+    async def sync_agent_in_background(self, machine_id: str, agent_slug: str, *,
+                                       settles_left: bool = False) -> bool:
         """One background merge of ``agent_slug`` with ``machine_id``, as the
         reconnect walk runs it for each agent: the merge a machine is owed
         when it was handed more file names than its lane keeps
         (``core/remote/machine_push_lane``). The identity comes from the
-        machine's pairing. A machine that is not connected is left to its
+        machine's pairing. ``settles_left``: the merge a left path is owed,
+        which compares a left path of a person's folder as that person when
+        the pairing names nobody. A machine that is not connected is left to its
         reconnect walk. False when the merge is still owed: the machine is
         away or no manifest came."""
         if not self._cm.is_connected(machine_id):
@@ -317,7 +379,7 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             return await self._initial_workspace_sync(
                 machine_id, agent_slug,
                 target_username=target_username, target_role=target_role,
-                background=True,
+                background=True, settles_left=settles_left,
             )
 
     async def sync_all_agents_on_reconnect(self, machine_id: str) -> None:
@@ -351,6 +413,9 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
                 return
             await asyncio.sleep(max(_reconnect_jitter_s(), _reconnect_hold_s(machine_id)))
             walk.sleeping = False
+            # No merge orders two copies by their times before it knows the
+            # computer's clock; past the wait it orders them as with none.
+            await self._cm.clock_known(machine_id, CLOCK_WAIT_S)
             while True:
                 if await self._reconnect_pass(machine_id, agents):
                     _note_reconnect_pass_done(machine_id)
@@ -414,6 +479,13 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         from storage.files import sync_state_store
 
         cm = self._cm
+        # What is left on a connected machine is tried again before any of the
+        # skips below: a session open there is the commonest reason it is left.
+        try:
+            from core.remote.sync import push
+            await push.sweep(cm)
+        except Exception:  # noqa: BLE001  # the sweep of left paths stops no merge
+            logger.warning("the sweep of left paths failed", exc_info=True)
         for machine_id in list(cm.get_connected_machines()):
             conn = cm.get_connection(machine_id)
             if conn is None or not conn.agent_fingerprints:
@@ -435,8 +507,9 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
                 if key in _idle_sync_inflight:
                     continue  # its merge is still pending (on the gate)
                 _idle_sync_inflight.add(key)
-                task = _asyncio.create_task(
-                    self._idle_fingerprint_sync_one(machine_id, slug, fp)
+                task = spawn(
+                    self._idle_fingerprint_sync_one(machine_id, slug, fp),
+                    name=f"idle-sync-{machine_id[:8]}", owner="workspace-sync", at_stop=FINISH,
                 )
                 task.add_done_callback(lambda t, key=key: _idle_sync_inflight.discard(key))  # type: ignore[misc]  # mypy infers no type for a lambda with a default argument
                 self._deferred_sync_tasks.add(task)
@@ -478,6 +551,7 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         progress_cb=None,
         background: bool = False,
         shared_by_many: bool = False,
+        settles_left: bool = False,
     ) -> bool:
         """Versioned last-write-wins sync of the agent_dir with a satellite at
         session start. True when it finished, trees in sync included; False when
@@ -488,7 +562,7 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         proxy-always-wins. Deletes propagate only via tombstones; a genuine
         cross-user concurrent conflict captures the loser to the recover-bin and
         notifies them; everything else converges silently. See
-        ``core/remote/file_sync.py``.
+        ``core/remote/sync/merge.py``.
 
         Serialized per-(machine, agent) against concurrent warmups, and per-file
         against live write-backs via the global path lock. ``target_username`` /
@@ -515,6 +589,11 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         many people's sessions share: ``target_username`` is the session's
         person and the other people's folders there are left to their own
         merges (``file_sync.diff_manifests``).
+        ``settles_left`` marks the merge a left path is owed (the lane's compare
+        of a third copy): with no identity of its own, it compares each path left,
+        or waiting (``told.waiting``), in a person's folder as that person, and no
+        other merge compares one there.
+        A merge ends a left path only when it compared it.
         Best-effort: any error is caught by the caller and the session proceeds.
         """
         import asyncio as _asyncio
@@ -539,19 +618,62 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         # double-apply and race the base.
         cpu_gate = _background_manifest_gate() if background else contextlib.nullcontext()
         async with self._cm.get_sync_lock(machine_id, agent_slug):
+            from core.remote import remote_file_cache, remote_file_flow
+            asked = landing.receipt()
+            # The pull gate's person: the pairing's, else the session's.
+            identity = target_username if target_username is not None else session_username
+            as_owner: frozenset[str] = frozenset()
+            if settles_left and not identity and not exclude_users and not shared_by_many:
+                # A path that waits is one by its wait's own entry, which a restart
+                # and a night away keep (``told.waiting``).
+                from core.remote.sync import told
+                as_owner = frozenset(rel for rel in (*remote_file_cache.left_paths(machine_id, agent_slug),
+                                                     *told.waiting(machine_id, agent_slug))
+                                     if layout.is_personal(rel))
+            # What the machine listed and the platform held, and the link it was
+            # asked on: what a push that did not land carried ends by them.
+            facts: dict = {}
             try:
                 run = await self._sync_inputs(
                     machine_id, agent_slug, agent_dir, exclude_users, cpu_gate,
                     target_username=target_username, target_role=target_role,
                     session_username=session_username,
                     session_knowledge_rw=session_knowledge_rw, progress_cb=progress_cb,
-                    shared_by_many=shared_by_many,
+                    shared_by_many=shared_by_many, facts=facts, as_owner=as_owner,
                 )
             except _NoManifest:
                 return False
             deferred_pulls = await self._sync_apply(run) if run is not None else []
-            from core.remote import remote_file_flow
             remote_file_flow.note_merged(machine_id, agent_slug)
+
+            def _read(rel: str) -> bool:
+                # What this merge read: another person's folder on a machine many
+                # share, and every personal folder of a Shared-only agent, is not.
+                if not layout.is_personal(rel):
+                    return True
+                return not exclude_users and not (
+                    shared_by_many and target_username is not None and layout.user_of(rel) != target_username)
+
+            def _compared(rel: str) -> bool:
+                # What this merge compared: a person's folder only as that person,
+                # the pull gate's or the one a left path is compared as.
+                return _read(rel) and (not layout.is_personal(rel) or rel in as_owner
+                                       or (bool(identity) and layout.user_of(rel) == identity))
+            remote_file_flow.end_merged(machine_id, agent_slug, run.seen_at if run else asked, _compared)
+            if facts.get("names") is not None:
+                await self._end_settled_waits(machine_id, agent_slug, run, facts, _compared)
+            remote_file_flow.end_unlanded_merged(
+                machine_id, agent_slug, run.seen_at if run else facts.get("seen_at", asked), _read,
+                link=facts.get("link", 0), listed=facts.get("listed"), platform=facts.get("platform"))
+            listing, lost_listed, lost_waiting = facts.get("lost", ("", (), None))
+            _acted_on_lost(machine_id, agent_slug, listing, lost_listed, lost_waiting)
+            if run is None:
+                # Under the sync lock, as a merge's own: one teller of the pair at a time.
+                from core.remote.sync import told
+                await told.tell_lost_folders(machine_id, agent_slug)
+        # The copies this merge kept owe their notices, now that it has ended.
+        from core.remote.sync import told
+        await told.tell_owed(agent_slug)
         if run is None:
             return True
 
@@ -564,11 +686,13 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
                 "Initial workspace sync for %s: deferring %d large pull(s) to "
                 "background", agent_slug, len(deferred_pulls),
             )
-            task = _asyncio.create_task(
+            task = spawn(
                 self._run_deferred_pulls(
                     machine_id, agent_slug, deferred_pulls, run.satellite_user,
                     {a.rel_path: run.planned_stat(a.rel_path) for a in deferred_pulls},
-                )
+                    {a.rel_path: run.listed_copy(a.rel_path) for a in deferred_pulls},
+                ),
+                name=f"deferred-pulls-{machine_id[:8]}", owner="workspace-sync", at_stop=FINISH,
             )
             self._deferred_sync_tasks.add(task)
             task.add_done_callback(self._deferred_sync_tasks.discard)
@@ -581,15 +705,21 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
         session_knowledge_rw: bool,
         progress_cb: Callable[[float, int], Awaitable[None]] | None,
         shared_by_many: bool = False,
+        facts: dict | None = None,
+        as_owner: frozenset[str] = frozenset(),
     ) -> _SyncRun | None:
         """The merge's inputs, under the sync lock: both manifests, the base,
         the tombstones and holds, the plan with its stale-hold pass; None when
         the trees are in sync. ``_NoManifest`` when the satellite's manifest did
-        not come."""
+        not come. ``facts`` (when given) takes the place the manifest was asked
+        at (``seen_at``), the link it was asked on (``link``), and each path's
+        hash as the machine listed it (``listed``, under the platform's
+        spelling) and as the platform holds it (``platform``). ``as_owner``: the
+        left paths of a person's folder compared as that person."""
         import asyncio as _asyncio
 
         import config as app_config
-        from core.remote import file_sync, remote_file_flow
+        from core.remote import file_sync, remote_file_cache, remote_file_flow
         from storage.files import (
             file_author_store,
             file_tombstones_store,
@@ -607,49 +737,116 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
                 # the same rules or the diff churns.
                 ignore_rules=file_sync.validate_ignore_rules(app_config.SYNC_IGNORE_RULES),
             )
+        seen_at = landing.receipt()
+        asked_on = self._cm.get_connection(machine_id)
+        request = manifest_request(agent_slug, report_skipped=True,
+                                   lost_read=_lost_read.get((machine_id, agent_slug)))
         try:
-            ack = await self._cm.send_command(
-                machine_id,
-                manifest_request(agent_slug, report_skipped=True),
-                timeout=30.0,
-            )
+            ack = await self._cm.send_command(machine_id, request, timeout=30.0)
         except RuntimeError as e:
             logger.warning(
                 "request_manifest failed for %s: %s — skipping initial sync",
                 agent_slug, e,
             )
             raise _NoManifest from e
-        remote_entries = ack.get("files", []) or []
-        remote_size = {
-            e.get("path", ""): int(e.get("size", 0) or 0)
-            for e in remote_entries
-        }
+        remote_entries = manifest_entries(machine_id, agent_slug, ack)
+        if remote_entries is None:
+            raise _NoManifest
+        # A list made by other rules than the platform's may hide a file: what it
+        # does not list is unknown there, never deleted.
+        rules_differ = other_rules(ack)
+        # A mount point the person removed there (``lost``): the copies under it
+        # are lost on that computer, never deleted here. Their base rows end, so
+        # the platform's files go there again, as to any computer that lacks them.
+        # On a computer that folds names a folder covers the platform paths of its fold.
+        # The tree's top is no mount point a person removes: a list that names it
+        # lost is read as a folder it could not read, every path under it unknown.
+        from core.remote.sync import names
+        folds = names.may_fold(self._cm, machine_id)
+        lost = tuple(prefix for prefix in merge.folder_prefixes(remote_entries, sync_paths.LOST, folds=folds)
+                     if prefix)
+        if facts is not None:
+            facts["lost"] = (str(request.get("command_id", "")),
+                             tuple(sorted({str(e.get("path", "")).strip("/") for e in remote_entries
+                                           if e.get("dir") and e.get("skipped") == sync_paths.LOST} - {""})),
+                             ack.get("lost_waiting"))
+        remote_entries = [e for e in remote_entries if not (e.get("dir") and e.get("skipped") == sync_paths.LOST
+                                                              and str(e.get("path", "")).strip("/"))]
+        remote_size = {e["path"]: e.get("size", 0) for e in remote_entries}
         # What a push may expect to replace on the machine: the
-        # manifest's own stat of the file (its mtime travels as seconds,
-        # the satellite allows the rounding), "live" for one it did not
-        # list.
-        remote_stat = {
-            e.get("path", ""): {"size": int(e.get("size", 0) or 0),
-                                "mtime_ns": int(round(float(e.get("mtime", 0) or 0) * 1e9))}
-            for e in remote_entries if e.get("hash")
-        }
+        # manifest's own stat of the file, none for one it did not list.
+        remote_stat = {e["path"]: e["stat"] for e in remote_entries if e.get("stat")}
 
         # Merge inputs: per-machine base, live tombstones, clock offset, and a
         # lazy platform-author resolver for cross-user conflict detection.
         base = await _asyncio.to_thread(
             sync_state_store.load_for_machine_agent, machine_id, agent_slug,
         )
+        for rel in sorted(p for p in base if merge.under_folders(p, lost, folds=folds)):
+            await landing.clear_base(machine_id, agent_slug, rel)
+            del base[rel]
         tombstones = await _asyncio.to_thread(
             file_tombstones_store.load_for_agent, agent_slug,
         )
+        # Names the machine cannot hold, or cannot hold apart: its list is read
+        # under the platform's spelling, and those names are left out.
+        name_plan = await names.plan(self._cm, machine_id, agent_slug, self._cm.satellite_os(machine_id),
+                                     [e.path for e in local_entries], remote_entries, base,
+                                     local_hashes={e.path: e.hash for e in local_entries},
+                                     deleted=set(tombstones))
+        for rel in sorted(name_plan.unheld):
+            await landing.clear_base(machine_id, agent_slug, rel)
+            base.pop(rel, None)
+        for rel, twin in name_plan.borrowed.items():
+            # The file there is the deleted twin's: judged by its base, the
+            # platform's copy goes over it and nothing is pulled from it.
+            base[rel] = base[twin]
+        if name_plan.cannot_hold:
+            from core.remote.sync import told
+            # Their people hear once that they cannot be put there, in one notice
+            # for the merge (a push tells its own name the same way).
+            await told.tell_names(self._cm, machine_id, agent_slug,
+                                  {rel: name_plan.twins.get(rel, "") for rel in name_plan.cannot_hold})
+        if name_plan.aliases:
+            remote_entries = name_plan.renamed(remote_entries)
+            remote_size = {e["path"]: e.get("size", 0) for e in remote_entries}
+            remote_stat = {e["path"]: e["stat"] for e in remote_entries if e.get("stat")}
+        # The folders whose disk is not mounted there: the agent's managers hear of
+        # each once, and nothing under them syncs until they are back.
+        away = merge.folder_prefixes(remote_entries, sync_paths.UNMOUNTED)
+        from core.remote.sync import told
+        await told.tell_mounts(machine_id, agent_slug, away, [e.path for e in local_entries], folds=folds)
+        if facts is not None:
+            facts.update(seen_at=seen_at, link=getattr(asked_on, "link", 0),
+                         listed={e["path"]: e["hash"] for e in remote_entries if e.get("hash")},
+                         platform={e.path: e.hash for e in local_entries if e.hash},
+                         names=frozenset(e["path"] for e in remote_entries) | {e.path for e in local_entries},
+                         unread=merge.folder_prefixes(remote_entries, folds=folds), folds=folds)
         holds = await _asyncio.to_thread(
             file_tombstones_store.load_holds_for_agent, agent_slug,
         )
         clock_offset = self._cm.get_clock_offset(machine_id)
-        satellite_user = target_username or ""  # the satellite-side writer (slug)
+        satellite_user = target_username or ""  # whose copy the machine's is (slug)
 
         def _author_of(p: str):
             return file_author_store.get(agent_slug, p)
+
+        # A save that never reached the machine, and that it never held since.
+        # Under a folder the list names lost the two copies crossed: a disk
+        # connected again there brings copies made apart from the platform's,
+        # compared with no base, and the one that loses is kept and its person
+        # told, as for a save the machine refused.
+        def _missed_save(p: str, platform_hash: str, base_hash: str | None) -> str:
+            if merge.under_folders(p, lost, folds=folds):
+                return winner.REFUSED
+            return remote_file_flow.missed_save(
+                machine_id, agent_slug, p, platform_hash=platform_hash, base_hash=base_hash)
+
+        # The bytes of the platform's pushes that got no answer: the platform's own.
+        unlanded = remote_file_flow.unlanded_of(machine_id, agent_slug)
+
+        def _unlanded(p: str) -> tuple[str, ...]:
+            return unlanded.get(p, ())
 
         # config/ is push-only by default, but an OWNER-tier session
         # (manager/admin with a real username) curates config/ on its remote
@@ -695,6 +892,7 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             for a in _attachments if a["writable"]
         )
         push_only_dirs |= _lib_ro
+        from core.remote.sync import told
         async with cpu_gate:
             plan = await _run_sync_cpu(
                 file_sync.diff_manifests,
@@ -711,28 +909,32 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
                 holds=holds,
                 restore_holds=self._cm.satellite_restores_holds(machine_id),
                 shared_by_many=shared_by_many,
+                missed_save=_missed_save,
+                removed_there=functools.partial(landing.removed_there, machine_id, agent_slug),
+                unlanded=_unlanded,
+                cannot_hold=frozenset(name_plan.cannot_hold | name_plan.unanswered),
+                kept_first=frozenset(name_plan.kept_first),
+                rules_differ=rules_differ,
+                folds=folds,
+                as_owner=as_owner,
+                waiting={rel: bool(wait.get("writes_back", True))
+                         for rel, wait in told.waiting(machine_id, agent_slug).items()},
             )
 
-        remote_file_flow.note_merge_left(machine_id, agent_slug, plan.left_unread)
-
-        # A pull that settles a save the machine refused as stale in the
-        # machine's favour keeps the save in the recover bin first,
-        # whatever the merge's own rule says for the path (a person's own
-        # file, a same-user divergence): the save was explicit. A save the
-        # machine has held since is no longer one (``stale_hold``).
-        platform_hash: dict[str, str] = {}
-        for action in plan.actions:
-            if action.op != "pull" or action.capture_side:
-                continue
-            if not platform_hash:
-                platform_hash = {e.path: e.hash for e in local_entries}
-            if remote_file_flow.stale_hold(
-                    machine_id, agent_slug, action.rel_path,
-                    platform_hash=platform_hash.get(action.rel_path, ""),
-                    base_hash=(base.get(action.rel_path) or (None,))[0]):
-                action.capture_side = "platform"
-                action.capture_reason = "conflict"
-                action.notify_user = action.notify_user or _author_of(action.rel_path)
+        # What lies under a folder that is not mounted there waits for the merge
+        # after it is back, and the folder's notice tells it: a copy changed here,
+        # a delete here the computer has not taken, and a path left there before,
+        # whatever it was left for. So the round asks for each.
+        away = merge.folder_prefixes(remote_entries, sync_paths.UNMOUNTED, folds=folds)
+        remote_file_flow.note_merge_left(
+            machine_id, agent_slug, [p for p in plan.left_unread if not merge.under_folders(p, away, folds=folds)])
+        if away:
+            here = {e.path for e in local_entries}
+            waiting = {*plan.left_unread, *remote_file_cache.left_paths(machine_id, agent_slug),
+                       *(p for p in base if p in tombstones and p not in here)}
+            remote_file_flow.note_merge_left(
+                machine_id, agent_slug, sorted(p for p in waiting if merge.under_folders(p, away, folds=folds)),
+                why=remote_file_flow.UNMOUNTED)
 
         # Sync-delta telemetry (alert-only, never blocks or filters the
         # sync): a huge planned pull of NEW satellite files usually means
@@ -764,5 +966,10 @@ class RemoteWorkspaceSyncMixin(RemoteWorkspaceApplyMixin):
             machine_id=machine_id, agent_slug=agent_slug, agent_dir=agent_dir,
             progress_cb=progress_cb, plan=plan, local_entries=local_entries,
             remote_size=remote_size, remote_stat=remote_stat,
-            satellite_user=satellite_user,
+            # Several people's sessions wrote what a shared machine holds: a
+            # landing there names nobody.
+            satellite_user="" if shared_by_many else satellite_user, base=base, seen_at=seen_at,
+            deleted={**tombstones, **holds},
+            remote_hash={e["path"]: e["hash"] for e in remote_entries if e.get("hash")},
+            unlanded=unlanded,
         )

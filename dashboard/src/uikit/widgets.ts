@@ -1,4 +1,4 @@
-// The widget kit (proxy APPS.md "The widget kit"): standard shapes for app
+// The widget kit: standard shapes for app
 // pages — a session list, lane cards, a task table, a notification list, a
 // checks table, a file link, a connect button and a media player — bound to the catalog
 // feeds and methods through the runtime the host injects (`otodock.feed`,
@@ -19,6 +19,8 @@ interface Otodock {
   feed?: (name: string, cb: FeedCallback) => void
   platform?: (method: string, args?: unknown) => Promise<unknown>
   open?: (target: Record<string, unknown>) => void
+  /** On a link: the link's own address, which the host posts after load. */
+  sharedLink?: { url?: string } | null
 }
 
 declare global {
@@ -63,9 +65,24 @@ export interface MediaInfo {
   path: string
   url: string
   expires_in: number
-  kind: 'video' | 'audio' | 'image'
+  kind: 'video' | 'audio' | 'image' | 'document'
   mime: string
   size: number
+}
+
+/** What a copy into the app's own media answers. */
+export interface MediaCopy {
+  name: string
+  kind: string
+  size: number
+  title: string
+}
+
+export interface MediaLinkOptions {
+  /** A copy of the app's own media: asks the page's own server for its
+   *  address (the server asks `media.link` for the viewer whose claim it
+   *  forwards). Without it the kit asks `files.media` for a workspace file. */
+  ask?: () => Promise<MediaInfo>
 }
 
 /** A file's media link, kept fresh for as long as it is used. */
@@ -101,10 +118,47 @@ export interface MediaHandle extends Handle {
   readonly paused: boolean
 }
 
+/** A dialog's button: its label, its look, and what the dialog resolves with. */
+export interface DialogAction {
+  label: string
+  tone?: 'primary' | 'danger' | 'ghost'
+  value?: string
+}
+
+export interface DialogOptions {
+  title: string
+  /** Text, or a node of the page's own (a form). */
+  body?: string | Node
+  /** Left to right; one OK button when none is given. */
+  actions?: DialogAction[]
+}
+
+/** The margin a dialog keeps from the visible area's edges, top and bottom. */
+export const DIALOG_MARGIN_PX = 16
+
 export interface WidgetsApi {
   version: number
+  /** A dialog over the page: a title, a body that scrolls, and buttons that
+   *  stay in view. Never taller than the page's visible area, also with a
+   *  phone's keyboard open. Resolves with the pressed button's value, '' on
+   *  Escape or a press outside. */
+  dialog: (opts: DialogOptions) => Promise<string>
   mount: (el: HTMLElement, opts: MountOptions) => Handle
-  mediaLink: (path: string) => MediaLink
+  mediaLink: (path: string, opts?: MediaLinkOptions) => MediaLink
+  /** The host asks the person before a copy into the app's own media and
+   *  before a removal; each resolves with the platform's answer, or rejects
+   *  with the reason (`cancelled` when the person said no). */
+  media: {
+    share: (path: string) => Promise<MediaCopy>
+    remove: (name: string) => Promise<unknown>
+    /** A document of the app's own media, saved by the host from a click:
+     *  `info` is what the page's own server answered for `media.link`. */
+    download: (info: { url: string } | string) => Promise<unknown>
+  }
+  /** The host opens the platform's Share dialog on its Link tab, which says
+   *  the app gets the address, and resolves with the first link the person
+   *  makes there; it rejects with the reason (`cancelled` on a close). */
+  shareLink: () => Promise<{ url: string }>
   render: {
     sessions: (rows: Row[], limit?: number) => HTMLElement
     lanes: (rows: Row[], limit?: number) => HTMLElement
@@ -205,8 +259,9 @@ function word(raw: unknown, map: Record<string, string>): string {
 }
 
 const SESSION_WORDS = { generating: 'Working', awaiting_user: 'Needs you', idle: 'Idle' }
-// The run's tones and words follow the dashboard's status badge.
-const RUN_WORDS = { completed: 'Done', failed: 'Failed', running: 'Running', pending: 'Queued', cancelled: 'Cancelled', limit_exceeded: 'Over the limit' }
+// The run's tones follow the dashboard's status badge. Its words are the
+// kit's own: a finished run reads "Done" where the badge says "completed".
+const RUN_WORDS = { completed: 'Done', failed: 'Failed', running: 'Running', pending: 'Queued', cancelled: 'Stopped', limit_exceeded: 'Over the limit' }
 const VERDICT_WORDS = { pass: 'Passed', fail: 'Failed', error: 'Error', skipped: 'Skipped' }
 const SEVERITY_WORDS = { info: 'Note', success: 'Done', warning: 'Warning', danger: 'Problem' }
 const KIND_WORDS = { trigger: 'On trigger', schedule: 'On a schedule', scheduled: 'On a schedule', one_time: 'Once' }
@@ -334,7 +389,7 @@ export function renderTasks(rows: Row[], limit = 20): HTMLElement {
   return scroll
 }
 
-/** When a check runs, in a few words (CHECKS.md "condition"): the Checks
+/** When a check runs, in a few words: the Checks
  * page says it at length; the kit keeps to one cell. */
 export function runsWords(condition: unknown): string {
   const c = (condition && typeof condition === 'object' ? condition : {}) as Record<string, unknown>
@@ -351,7 +406,7 @@ export function runsWords(condition: unknown): string {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
-/** The `checks` feed (CHECKS.md): one row per check the viewer may see —
+/** The `checks` feed: one row per check the viewer may see —
  * the name with its standing, when it runs, and the last verdict as a
  * pill that opens the judged chat or run. */
 export function renderChecks(rows: Row[], limit = 20): HTMLElement {
@@ -590,7 +645,79 @@ function askMedia(path: string): Promise<MediaInfo> {
   })
 }
 
-export function mediaLink(path: string): MediaLink {
+// The app's own media: an address the page's server asked for. On a link
+// it is relative to the link's own address, which the host posts after the
+// page loads, so the kit waits for it.
+function sharedLinkUrl(): Promise<string> {
+  const now = window.otodock?.sharedLink?.url
+  if (now) return Promise.resolve(now)
+  return new Promise((resolve, reject) => {
+    const on = () => {
+      const url = window.otodock?.sharedLink?.url
+      if (!url) return
+      window.clearTimeout(timer)
+      window.removeEventListener('otodock:shared-link', on)
+      resolve(url)
+    }
+    const timer = window.setTimeout(() => {
+      window.removeEventListener('otodock:shared-link', on)
+      reject(Object.assign(new Error(NOT_READY), { passing: true }))
+    }, 15_000)
+    window.addEventListener('otodock:shared-link', on)
+  })
+}
+
+// An address of the app's own media made whole: on a link it is relative
+// to the link's own address.
+function wholeUrl(url: string): Promise<string> {
+  if (/^(\/|https?:)/.test(url)) return Promise.resolve(url)
+  return sharedLinkUrl().then((base) => `${base.replace(/\/+$/, '')}/${url}`)
+}
+
+function askApp(ask: () => Promise<MediaInfo>): Promise<MediaInfo> {
+  return ask().then((info) => {
+    if (!info?.url) throw new Error(GONE)
+    return wholeUrl(info.url).then((url) => ({ ...info, url }))
+  })
+}
+
+let mediaSeq = 0
+const mediaAsks = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+
+function askHost(type: string, fields: Row): Promise<unknown> {
+  const callId = `m${++mediaSeq}`
+  return new Promise((resolve, reject) => {
+    mediaAsks.set(callId, { resolve, reject })
+    window.parent.postMessage({ source: 'otodock-artifact', v: 1, type, call_id: callId, ...fields }, '*')
+  })
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('message', (e: MessageEvent) => {
+    const d = e.data as Row | null
+    if (e.source !== window.parent || !d || d.source !== 'otodock-host') return
+    if (d.type !== 'media_result' && d.type !== 'share_link_result') return
+    const waiting = mediaAsks.get(str(d.call_id))
+    if (!waiting) return
+    mediaAsks.delete(str(d.call_id))
+    if (d.ok) waiting.resolve(d.type === 'share_link_result' ? { url: str(d.url) } : d.result)
+    else waiting.reject(new Error(str(d.reason) || 'unavailable'))
+  })
+}
+
+export const media = {
+  share: (path: string) => askHost('media_share', { path: String(path || '') }) as Promise<MediaCopy>,
+  remove: (name: string) => askHost('media_remove', { name: String(name || '') }),
+  download: (info: { url: string } | string) => {
+    const url = typeof info === 'string' ? info : String(info?.url || '')
+    if (!url) return Promise.reject(new Error(GONE))
+    return wholeUrl(url).then((whole) => askHost('media_download', { url: whole }))
+  },
+}
+
+export const shareLink = () => askHost('share_link', {}) as Promise<{ url: string }>
+
+export function mediaLink(path: string, opts: MediaLinkOptions = {}): MediaLink {
   let el: HTMLMediaElement | HTMLImageElement | null = null
   let timer = 0
   let dead = false
@@ -604,7 +731,7 @@ export function mediaLink(path: string): MediaLink {
 
   const ask = (): Promise<MediaInfo> => {
     if (!asking) {
-      asking = askMedia(path).then((info) => {
+      asking = (opts.ask ? askApp(opts.ask) : askMedia(path)).then((info) => {
         asking = null
         if (!dead) adopt(info)
         return info
@@ -870,6 +997,108 @@ function mediaWidget(el_: HTMLElement, opts: MountOptions): MediaHandle {
   }
 }
 
+// What Tab reaches inside a dialog's box.
+const TABBABLE = 'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), '
+  + 'select:not([disabled]), textarea:not([disabled]), summary, audio[controls], video[controls], '
+  + '[contenteditable]:not([contenteditable="false"]), [tabindex]'
+// A stop takes the focus: not hidden or inert, not out of the Tab order, and
+// drawn. A page with no layout (a test's) draws nothing, so there the
+// attributes alone decide.
+const canFocus = (el: HTMLElement) => !el.closest('[hidden], [inert]')
+  && !(el.getAttribute('tabindex') ?? '').trim().startsWith('-')
+  && (el.getClientRects().length > 0 || document.documentElement.getClientRects().length === 0)
+// Each dialog's title gets its own id, two opened in one millisecond too.
+let dialogCount = 0
+// The open dialogs, the newest last: only the top one answers a key, so one
+// Escape closes one dialog and Tab stays in the one in front.
+const openDialogs: HTMLElement[] = []
+const topDialog = () => {
+  const open = openDialogs.filter((b) => b.isConnected)
+  return open[open.length - 1]
+}
+
+export function dialog(opts: DialogOptions): Promise<string> {
+  const back = document.createElement('div')
+  back.className = 'ot-dialog-back'
+  const box = document.createElement('div')
+  box.className = 'ot-dialog'
+  box.setAttribute('role', 'dialog')
+  box.setAttribute('aria-modal', 'true')
+  box.tabIndex = -1
+  const title = document.createElement('h3')
+  title.className = 'ot-dialog-title'
+  title.id = `ot-dialog-title-${++dialogCount}`
+  title.textContent = String(opts.title || '')
+  box.setAttribute('aria-labelledby', title.id)
+  const body = document.createElement('div')
+  body.className = 'ot-dialog-body'
+  if (typeof opts.body === 'string') body.textContent = opts.body
+  else if (opts.body) body.appendChild(opts.body)
+  const bar = document.createElement('div')
+  bar.className = 'ot-dialog-actions'
+  box.append(title, body, bar)
+  back.appendChild(box)
+  const before = document.activeElement as HTMLElement | null
+  const view = window.visualViewport
+  // The backdrop covers the visible area alone, so the box is never taller
+  // than what shows above a phone's keyboard.
+  const fit = () => {
+    const height = view ? view.height : window.innerHeight
+    back.style.top = `${view ? view.offsetTop : 0}px`
+    back.style.height = `${height}px`
+    box.style.maxHeight = `${Math.max(0, height - 2 * DIALOG_MARGIN_PX)}px`
+  }
+  return new Promise((resolve) => {
+    // A second close (two fast presses on a button) changes nothing: the
+    // stack, the focus and the answer are the first close's.
+    let closed = false
+    const close = (value: string) => {
+      if (closed) return
+      closed = true
+      view?.removeEventListener('resize', fit)
+      view?.removeEventListener('scroll', fit)
+      window.removeEventListener('resize', fit)
+      document.removeEventListener('keydown', onKey, true)
+      openDialogs.splice(openDialogs.indexOf(box), 1)
+      back.remove()
+      before?.focus?.()
+      resolve(value)
+    }
+    // Escape closes. Tab and Shift+Tab wrap between the box's first and last
+    // control, so the keyboard never leaves for the page behind it.
+    const onKey = (e: KeyboardEvent) => {
+      if (topDialog() !== box) return
+      if (e.key === 'Escape') { e.preventDefault(); close(''); return }
+      if (e.key !== 'Tab') return
+      const stops = [...box.querySelectorAll<HTMLElement>(TABBABLE)].filter(canFocus)
+      const at = document.activeElement
+      if (!stops.length) { e.preventDefault(); box.focus(); return }
+      const first = stops[0]
+      const last = stops[stops.length - 1]
+      if (e.shiftKey && (at === first || at === box || !box.contains(at))) { e.preventDefault(); last.focus() }
+      else if (!e.shiftKey && (at === last || !box.contains(at))) { e.preventDefault(); first.focus() }
+    }
+    for (const a of opts.actions?.length ? opts.actions : [{ label: 'OK', tone: 'primary' as const, value: 'ok' }]) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = `btn sm${a.tone ? ` ${a.tone}` : ''}`
+      b.textContent = a.label
+      b.addEventListener('click', () => close(a.value ?? a.label))
+      bar.appendChild(b)
+    }
+    back.addEventListener('click', (e) => { if (e.target === back) close('') })
+    document.addEventListener('keydown', onKey, true)
+    openDialogs.push(box)
+    view?.addEventListener('resize', fit)
+    view?.addEventListener('scroll', fit)
+    window.addEventListener('resize', fit)
+    fit()
+    document.body.appendChild(back)
+    // The box takes the focus, never a field: a phone's keyboard stays down.
+    box.focus()
+  })
+}
+
 export function mount(target: HTMLElement, opts: MountOptions): Handle {
   switch (opts.widget) {
     case 'sessions': return feedWidget(target, opts, 'sessions', renderSessions)
@@ -894,10 +1123,17 @@ export function mount(target: HTMLElement, opts: MountOptions): Handle {
 // connected account is a line rather than a disabled button.
 // 4: the media widget and `mediaLink` (a workspace video, audio file or
 // picture inside the app's own layout, through `files.media`).
+// 5: the app's own media: `media.share` and `media.remove` through the
+// host's question, and `mediaLink`'s `ask` for an address the app's server
+// asked for; `shareLink` through the platform's Share dialog.
+// 6: `dialog`, its height bound to the visible area.
 export const api: WidgetsApi = {
-  version: 4,
+  version: 6,
+  dialog,
   mount,
   mediaLink,
+  media,
+  shareLink,
   render: {
     sessions: renderSessions, lanes: renderLanes, tasks: renderTasks, notifications: renderNotifications,
     checks: renderChecks,

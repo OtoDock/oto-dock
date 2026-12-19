@@ -100,8 +100,8 @@ def test_validation_rejects_absolute_skill_file(tmp_path):
 
 
 def test_scripts_allowed_and_flagged(tmp_path):
-    """Executable scripts/ content is ALLOWED since 2026-08-27 (operator
-    decision — see the module docstring) and surfaced via has_scripts."""
+    """Executable scripts/ content is ALLOWED (see the module docstring)
+    and surfaced via has_scripts."""
     root = _pkg(tmp_path, extra_files={
         "skills/pdf-processing/scripts/run.py": "print()"})
     data = json.loads((root / "manifest.json").read_text())
@@ -227,7 +227,7 @@ async def test_install_rejects_skill_id_collision(temp_db, tmp_path, monkeypatch
 
 
 def test_mcp_installer_rejects_cross_catalog_collisions():
-    """The MCP-side mirror guards exist (plan §3: enforced in BOTH installers)."""
+    """The MCP-side mirror guards exist (enforced in BOTH installers)."""
     import inspect
 
     from services.community import community_installer as ci
@@ -242,7 +242,7 @@ def test_mcp_installer_rejects_cross_catalog_collisions():
 async def test_skills_registry_degrades_to_empty(monkeypatch):
     from services.community import community_catalog as cc
     monkeypatch.setattr(cc, "_skills_registry_cache", cc._CacheEntry(value=None))
-    with patch.object(cc, "_http_get_json",
+    with patch.object(cc, "_http_get_body",
                       AsyncMock(side_effect=RuntimeError("net down"))):
         doc = await cc.fetch_skills_registry()
     assert doc["skills"] == []
@@ -257,7 +257,7 @@ async def test_skills_registry_serves_cache_on_failure(monkeypatch):
         cc, "_skills_registry_cache",
         cc._CacheEntry(value=good, fetched_at=-10_000),
     )
-    with patch.object(cc, "_http_get_json",
+    with patch.object(cc, "_http_get_body",
                       AsyncMock(side_effect=RuntimeError("net down"))):
         doc = await cc.fetch_skills_registry()
     assert doc is good
@@ -274,7 +274,7 @@ async def test_update_one_dispatches_skill_to_skills_installer(temp_db):
          patch.object(si, "install_skill_package_from_catalog",
                       AsyncMock(return_value={"status": "updated"})) as inst:
         result = await mcp_updater.update_one("pdf-skills")
-    inst.assert_awaited_once_with("pdf-skills")
+    inst.assert_awaited_once_with("pdf-skills", unattended=False)
     assert result["status"] == "updated"
 
 

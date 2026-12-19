@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useLayoutEffect, useRef, type RefObject } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { isAdmin as isPlatformAdmin } from '../lib/permissions'
@@ -21,13 +21,9 @@ import {
   useUserUpdateSubscription,
   useStartClaudeOAuth,
   useExchangeClaudeOAuth,
-  useStartOpenAIOAuth,
-  useOpenAIOAuthStatus,
-  useFinishOpenAIOAuth,
-  loginAlreadyFinished,
   alreadyConnectedMessage,
+  reconnectNotice,
   accountEmail,
-  accountName,
   loginEndingChip,
   loginEndsIn,
   ClaudeExchangeError,
@@ -46,9 +42,9 @@ import { Badge, SaveState } from '../components/ui/SettingsControls'
 import { useSaveState } from '../hooks/useSaveState'
 import InfoTip from '../components/ui/InfoTip'
 import { PAGE_TITLE } from '../components/ui/classes'
-import { copyOrSay } from '../lib/copyText'
 import { useSettledOrder } from '../components/engines/useSettledOrder'
 import AccountRunning from '../components/engines/AccountRunning'
+import DeviceCodeSignIn from '../components/engines/DeviceCodeSignIn'
 
 // ---------------------------------------------------------------------------
 // Execution Layers Section
@@ -146,6 +142,9 @@ function UserLayerCard({ layer }: { layer: UserLayerInfo }) {
     sub.label || (sub.auth_type === 'api_key'
       ? `${vendor} API key`
       : `${account} Subscription`)
+  // What a row's own controls are named after: the pill and the email beside
+  // it, since two accounts can share a label.
+  const rowName = (sub: Subscription) => sub.oauth_email ? `${subLabel(sub)}, ${sub.oauth_email}` : subLabel(sub)
 
   return (
     <div className={CARD}>
@@ -284,7 +283,7 @@ function UserLayerCard({ layer }: { layer: UserLayerInfo }) {
                     />
                     Personal use
                   </label>
-                  <InfoTip label="Personal use">Use this account for your own chats</InfoTip>
+                  <InfoTip label={`Personal use for ${rowName(sub)}`}>Use this account for your own chats</InfoTip>
                   <SaveState state={stateOf(`${sub.id}:personal`)} />
                 </span>
                 {isAdmin && (
@@ -303,7 +302,7 @@ function UserLayerCard({ layer }: { layer: UserLayerInfo }) {
                       />
                       Shared with agents
                     </label>
-                    <InfoTip label="Shared with agents">Add this account to the shared subscriptions your agents use</InfoTip>
+                    <InfoTip label={`Shared with agents for ${rowName(sub)}`}>Add this account to the shared subscriptions your agents use</InfoTip>
                     <SaveState state={stateOf(`${sub.id}:shared`)} />
                   </span>
                 )}
@@ -361,23 +360,33 @@ function UserLayerCard({ layer }: { layer: UserLayerInfo }) {
               mutation={addKey} onDone={() => { changed(); setShowApiKey(false) }} returnTo={apiKeyButtonRef}
             />
           )}
-          {connect && (
+          {connect && (oauthFlow(layer.capabilities) === 'device_code' ? (
+            <DeviceCodeSignIn
+              engine={layer.capabilities}
+              ownerType="user"
+              reconnect={connect.reconnect}
+              adding={userSubs.length > 0}
+              onClose={() => { changed(); setConnect(null) }}
+            />
+          ) : (
             <EngineConnectDialog
               layer={layer}
               reconnect={connect.reconnect}
               adding={userSubs.length > 0}
               onClose={() => { changed(); setConnect(null) }}
             />
-          )}
+          ))}
         </div>
       )}
     </div>
   )
 }
 
-// The connect flow, inside a dialog mounted only while it is open: closing
-// it unmounts it, which stops the device-code poll, the popup timer and the
-// native auth flag; `aliveRef` drops every answer that lands after that.
+// The connect flow of an engine whose login pastes a code back (Claude's),
+// inside a dialog mounted only while it is open: closing it unmounts it,
+// which stops the popup timer and the native auth flag; `aliveRef` drops
+// every answer that lands after that. A device-code login opens the one
+// sign-in window of both pages instead (components/engines/DeviceCodeSignIn).
 // A Reconnect opens on the same first step, which names the account to sign
 // in as before the vendor's page opens: signing in as another account is
 // how a Reconnect fails to revive its row.
@@ -388,14 +397,10 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
   onClose: () => void
 }) {
   const engine = layer.capabilities
-  const isDeviceCode = oauthFlow(engine) === 'device_code'
   const vendor = engine.identity.vendor_label
   const account = accountLabel(engine)
   const startClaude = useStartClaudeOAuth()
   const exchangeClaude = useExchangeClaudeOAuth()
-  const startOpenAI = useStartOpenAIOAuth()
-  const checkStatus = useOpenAIOAuthStatus()
-  const finishOpenAI = useFinishOpenAIOAuth()
   // 'waiting': the popup opened, the paste box follows. 'retry': a Claude
   // paste was refused and a fresh flow is ready; the popup opens only on the
   // Try again click (a window.open outside a gesture is blocked by
@@ -407,39 +412,22 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [userCode, setUserCode] = useState('')
-  const [authUrl, setAuthUrl] = useState('')
-  // Nothing closes the dialog while an exchange or a finish runs (the account
-  // would be stored behind a closed dialog). A start may hang: Cancel stays,
+  // Nothing closes the dialog while an exchange runs (the account would be
+  // stored behind a closed dialog). A start may hang: Cancel stays,
   // and the liveness guard drops its late answer.
-  const busy = exchangeClaude.isPending || finishOpenAI.isPending
-  const starting = startClaude.isPending || startOpenAI.isPending
+  const busy = exchangeClaude.isPending
+  const starting = startClaude.isPending
   const startRef = useRef<HTMLButtonElement>(null)
   const stepRef = useRef<HTMLDivElement>(null)
-  // The rows the card listed when the dialog opened: the ChatGPT finish
-  // answers the row alone, so one of these was refreshed, not added.
-  const [knownIds] = useState(() => new Set((layer.user_subscriptions || []).map(s => s.id)))
-
   const aliveRef = useRef(true)
-  // A status call slower than the poll's period must not overlap the next:
-  // two "completed" answers would finish twice.
-  const pollingRef = useRef(false)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const stopPoll = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-  }, [])
   useEffect(() => {
     aliveRef.current = true
     return () => {
       aliveRef.current = false
-      stopPoll()
       if (timerRef.current) clearTimeout(timerRef.current)
     }
-  }, [stopPoll])
+  }, [])
 
   // Block an install switch while a step holds state the switch would lose.
   useEffect(() => {
@@ -462,36 +450,12 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
   // After a Reconnect, verify the renewed row IS the one the user clicked:
   // signing into a different account creates a fresh row (or refreshes
   // another connected one) and leaves the clicked one as it was, which
-  // without this reads as "nothing happened". `created` tells the two apart;
-  // the ChatGPT flow has no such flag, so a row the card already listed
-  // counts as refreshed. False when the dialog must stay open to say so.
-  const reconnectedRightAccount = (sub?: Subscription, created?: boolean): boolean => {
-    if (!reconnect || !sub || sub.id === reconnect.id) return true
-    const who = accountEmail(sub.oauth_email) || 'a different account'
-    const added = created ?? !knownIds.has(sub.id)
-    if (reconnect.status === ENGINE_SUBSCRIPTION_STATUS.ACTIVE) {
-      const clicked = accountName(reconnect, 'the account you chose')
-      const when = loginEndsIn(reconnect)
-      setNotice(
-        (added
-          ? `You signed in as ${who}, so a new subscription was added. `
-          : `You signed in as ${who}, which is already connected, so its login was renewed. `) +
-        (when === 'now'
-          ? `The login of “${clicked}” is ending now. `
-          : when
-            ? `The login of “${clicked}” still ends ${when}. `
-            : `The login of “${clicked}” was not renewed. `) +
-        'Press Reconnect again and sign in as that account to renew it.',
-      )
-    } else {
-      const dead = accountName(reconnect, 'the expired account')
-      setNotice(
-        (added
-          ? `You signed in as ${who}, so a new subscription was added. `
-          : `You signed in as ${who}, which is already connected. `) +
-        `“${dead}” is still expired. Reconnect that exact account to revive it, or remove it.`,
-      )
-    }
+  // without this reads as "nothing happened". `created` tells the two apart.
+  // False when the dialog must stay open to say so.
+  const reconnectedRightAccount = (sub: Subscription | undefined, created: boolean): boolean => {
+    const said = reconnectNotice(reconnect, sub, created)
+    if (!said) return true
+    setNotice(said)
     setOauthStep('other-account')
     return false
   }
@@ -523,58 +487,12 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
     setError('')
     setNotice('')
     try {
-      if (isDeviceCode) {
-        // Device-code flow: a verification URL + one-time code, polled to completion
-        const result = await startOpenAI.mutateAsync({ layer: layer.name, ownerType: 'user' })
-        if (!aliveRef.current) return
-        setAuthUrl(result.url)
-        setUserCode(result.user_code)
-        setOauthStep('code')
-        // Poll for completion (replace any prior poll first)
-        stopPoll()
-        pollRef.current = setInterval(async () => {
-          if (pollingRef.current) return
-          pollingRef.current = true
-          try {
-            const status = await checkStatus.mutateAsync({ loginId: result.login_id })
-            if (!aliveRef.current) return
-            if (status.status === 'completed') {
-              stopPoll()
-              try {
-                const fin = await finishOpenAI.mutateAsync({ loginId: result.login_id, layer: layer.name })
-                if (!aliveRef.current) return
-                if (!reconnectedRightAccount(fin?.subscription)) return
-              } catch (err) {
-                if (!aliveRef.current) return
-                if (!loginAlreadyFinished(err)) {
-                  setError((err as Error).message)
-                  setOauthStep('idle')
-                  return
-                }
-              }
-              onClose()
-            } else if (status.status === 'failed') {
-              stopPoll()
-              setError(status.message || 'Login failed')
-              setOauthStep('idle')
-            }
-          } catch (err) {
-            // 404 = login session consumed (already finished) — stop polling
-            if (err instanceof Error && (err.message.includes('404') || err.message.includes('not found'))) {
-              stopPoll()
-            }
-          } finally {
-            pollingRef.current = false
-          }
-        }, 2000)
-      } else {
-        // Code-paste flow: a popup whose page shows a code the user pastes back
-        const { url, state } = await startClaude.mutateAsync({ layer: layer.name, ownerType: 'user' })
-        if (!aliveRef.current) return
-        setOauthState(state)
-        setClaudeAuthUrl(url)
-        await openClaudePopup(url)
-      }
+      // Code-paste flow: a popup whose page shows a code the user pastes back
+      const { url, state } = await startClaude.mutateAsync({ layer: layer.name, ownerType: 'user' })
+      if (!aliveRef.current) return
+      setOauthState(state)
+      setClaudeAuthUrl(url)
+      await openClaudePopup(url)
     } catch (e) {
       if (aliveRef.current) setError((e as Error).message)
     }
@@ -589,7 +507,7 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
       setCode('')
       setOauthStep('idle')
       const done = reconnect
-        ? reconnectedRightAccount(result?.subscription, result?.created)
+        ? reconnectedRightAccount(result?.subscription, result?.created ?? false)
         : connectedNewAccount(result)
       if (done) onClose()
     } catch (e) {
@@ -630,16 +548,10 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
           <div className="space-y-2">
             <p className="text-sm text-primary">
               {reconnect && who
-                ? isDeviceCode
-                  ? `Click below to sign in again as ${who}.`
-                  : `Click below to sign in again as ${who}. A popup will open for login.`
-                : isDeviceCode
-                  ? `Click below to sign in with your ${account} account.`
-                  : `Click below to authenticate with your ${vendor} account. A popup will open for login.`}
+                ? `Click below to sign in again as ${who}. A popup will open for login.`
+                : `Click below to authenticate with your ${vendor} account. A popup will open for login.`}
             </p>
-            {!isDeviceCode && (
-              <p className="text-xs text-tertiary">{CLAUDE_SECOND_ACCOUNT_HINT}</p>
-            )}
+            <p className="text-xs text-tertiary">{CLAUDE_SECOND_ACCOUNT_HINT}</p>
             <div className="flex gap-2">
               <Button
                 variant="primary"
@@ -661,32 +573,7 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
           </div>
         )}
 
-        {oauthStep === 'code' && isDeviceCode && (
-          <div className="space-y-3">
-            <p className="text-sm font-medium text-primary">Sign in with {account}</p>
-            <div className="space-y-1">
-              <p className="text-xs text-secondary">1. Open this link and sign in:</p>
-              <div className="flex items-center gap-2">
-                <a href={authUrl} target="_blank" rel="noopener noreferrer" className="text-sm text-link hover:underline truncate">{authUrl}</a>
-                <Button variant="primary" size="xs" className="shrink-0" onClick={() => window.open(authUrl, '_blank', 'noopener,noreferrer')}>Open</Button>
-              </div>
-            </div>
-            <div className="space-y-1">
-              <p className="text-xs text-secondary">2. Enter this one-time code:</p>
-              <div className="flex items-center gap-2">
-                <span className="px-4 py-2 text-lg font-mono font-bold tracking-widest bg-surface-sunken border border-subtle rounded-control text-primary select-all">{userCode}</span>
-                <Button variant="secondary" size="xs" onClick={() => void copyOrSay(userCode)}>Copy</Button>
-              </div>
-            </div>
-            <div role="status" className="flex items-center gap-2 text-xs text-secondary">
-              <svg className="animate-spin h-3.5 w-3.5 text-secondary" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" /><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" /></svg>
-              Waiting for authentication...
-            </div>
-            <Button variant="ghost" size="xs" onClick={onClose} disabled={busy}>Cancel</Button>
-          </div>
-        )}
-
-        {oauthStep === 'retry' && !isDeviceCode && (
+        {oauthStep === 'retry' && (
           <div className="space-y-2">
             <p className="text-xs text-tertiary">
               Click Try again to open the login popup once more and paste the new code.
@@ -710,7 +597,7 @@ function EngineConnectDialog({ layer, reconnect, adding, onClose }: {
           </div>
         )}
 
-        {(oauthStep === 'waiting' || oauthStep === 'code') && !isDeviceCode && (
+        {(oauthStep === 'waiting' || oauthStep === 'code') && (
           <div className="space-y-2">
             <p className="text-sm text-primary" role="status">
               {oauthStep === 'waiting'

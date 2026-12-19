@@ -5,10 +5,12 @@ toggle, admin pin, auto-ladder), the atomic once-claim, and the
 request_chat_title orchestration (task-/meeting- skip, generate→update→broadcast
 →meter, exactly-once, disabled no-op, empty-title no-retry). The provider /
 credential layer and the LLM call are monkeypatched so no subscriptions or
-network are needed; the DB calls hit the real test database (temp_db).
+network are needed; the DB calls hit the real test database (temp_db). The
+relay's refusals run the real adapters and SDKs over a mock transport.
 """
 
 import asyncio
+import json
 
 import pytest
 
@@ -782,8 +784,8 @@ def test_task_chat_first_message_stamps_deterministic_title(temp_db):
 
 def test_a_provider_whose_credentials_do_not_resolve_is_reported_not_working(temp_db, monkeypatch):
     """A hosted-relay Groq row with no account behind it is configured, so
-    the status said Active while every chat kept its first words (T1,
-    2026-10-09): the attempt is noted and the status carries it."""
+    the status said Active while every chat kept its first words: the
+    attempt is noted and the status carries it."""
     from services import title_generator as tg
     monkeypatch.setattr(tg, "_last_attempt", None)
     monkeypatch.setattr(tg, "_fail_warned_at", 0.0)
@@ -881,3 +883,87 @@ def test_the_check_route_is_an_admin_s(temp_db, monkeypatch):
         assert r.status_code == 200 and r.json()["last_attempt"]["ok"] is False
     finally:
         app.dependency_overrides.pop(get_current_user, None)
+
+
+# ---------------------------------------------------------------------------
+# A refusal of the relay reads as its sentence on the Setup card
+# ---------------------------------------------------------------------------
+
+_RELAY = "https://relay.example"
+_RELAY_PATHS = {"groq": "/v1/relay/groq/v1", "openai": "/v1/relay/openai/v1",
+                "anthropic": "/v1/relay/anthropic"}
+
+
+@pytest.fixture
+def relay_answer(monkeypatch):
+    """What the title model's SDK call answers (``status``, ``body``): the
+    real adapter and SDK run over a mock transport, nothing leaves the box."""
+    import httpx
+
+    import config
+    from services.infra import pinned_http
+    state: dict = {"status": 400, "body": {}, "urls": [], "bodies": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["urls"].append(str(request.url))
+        state["bodies"].append(request.content)
+        return httpx.Response(state["status"], json=state["body"])
+    monkeypatch.setattr(pinned_http, "sdk_client",
+                        lambda url: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(config, "OTODOCK_RELAY_BASE", _RELAY)
+    return state
+
+
+def _title_attempt(monkeypatch, provider: str, endpoint: str) -> dict:
+    """One title asked of ``provider`` at ``endpoint``: the attempt the
+    Setup card reads ("Titles are not being made: {reason}.")."""
+    from services import title_generator as tg
+    from storage import database as db
+    monkeypatch.setattr(tg, "_last_attempt", None)
+    monkeypatch.setattr(tg, "resolve_title_provider", lambda: (
+        provider, tg._PROVIDER_TITLE_MODEL[provider], "relay-session-token", endpoint))
+    db.create_chat("c-relay", "user-1", "agent-x")
+    db.add_chat_message("c-relay", "user", "plan the release")
+    asyncio.run(tg.request_chat_title("c-relay"))
+    attempt = tg.title_generation_status()["last_attempt"]
+    assert attempt["ok"] is False and attempt["kind"] == "title" and attempt["provider"] == provider
+    return attempt
+
+
+@pytest.mark.parametrize("provider", sorted(_RELAY_PATHS))
+@pytest.mark.parametrize(("status", "body"), [
+    (400, {"detail": "model_not_allowed", "model": "m", "reason": "switched_off",
+           "message": "This model is paused on OtoDock for a while. Try again later, or pick another model."}),
+    (403, {"detail": "vendor_disabled", "reason": "switched_off",
+           "message": "This service is paused on OtoDock for a while. Try again later, or use your own API key."}),
+], ids=["model", "vendor"])
+def test_a_title_model_or_service_the_relay_paused_reads_as_paused(temp_db, monkeypatch, relay_answer,
+                                                                   provider, status, body):
+    from services.billing import relay_client
+    relay_answer["status"], relay_answer["body"] = status, body
+    endpoint = _RELAY + _RELAY_PATHS[provider]
+    attempt = _title_attempt(monkeypatch, provider, endpoint)
+    # The card's line (SystemSettingsTab.tsx) ends the reason with its own full stop.
+    assert f"Titles are not being made: {attempt['reason']}." == \
+        f"Titles are not being made: {relay_client.RELAY_PAUSED_MESSAGES[body['detail']]}"
+    # The call went to the relay, as a streamed call (every title streams).
+    assert relay_answer["urls"] and all(u.startswith(endpoint) for u in relay_answer["urls"])
+    assert all(json.loads(b)["stream"] is True for b in relay_answer["bodies"])
+
+
+@pytest.mark.parametrize(("endpoint", "body", "words"), [
+    # The relay's own answer from another server is that server's error.
+    ("https://api.vendor.example/openai/v1",
+     {"detail": "model_not_allowed", "reason": "switched_off"}, "model_not_allowed"),
+    # A vendor's own error the relay passed through keeps its words.
+    (_RELAY + _RELAY_PATHS["groq"],
+     {"error": {"message": "Invalid schema for function.", "type": "invalid_request_error"}},
+     "Invalid schema for function."),
+], ids=["another-server", "vendor-error-through-the-relay"])
+def test_any_other_title_error_keeps_the_providers_line(temp_db, monkeypatch, relay_answer,
+                                                         endpoint, body, words):
+    relay_answer["body"] = body
+    attempt = _title_attempt(monkeypatch, "groq", endpoint)
+    assert attempt["reason"].startswith("the provider answered an error: Error code: 400")
+    assert words in attempt["reason"]
+    assert relay_answer["urls"] and all(u.startswith(endpoint) for u in relay_answer["urls"])

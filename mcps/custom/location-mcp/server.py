@@ -17,6 +17,7 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 AGENT = os.environ.get("LOC_MCP_AGENT", "personal-assistant")
@@ -96,7 +97,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             text="Location request timed out. The user may not have an active dashboard session.",
         )]
     except httpx.HTTPStatusError as e:
-        return [TextContent(type="text", text=f"Location request failed: {e.response.text}")]
+        return [TextContent(
+            type="text",
+            text="Location request failed: " + refused("The user's location was not read.", e.response),
+        )]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 

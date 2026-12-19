@@ -4,9 +4,11 @@
 // Semantics (matching Explorer / VS Code):
 // - Printable chars accumulate into a buffer; the buffer resets after
 //   RESET_MS of inactivity.
-// - The buffer prefix-matches item names case-insensitively.
+// - The buffer prefix-matches item names with no accent and any case.
 // - Repeating a single char ("aaa") CYCLES through items starting with that
 //   char instead of matching the literal "aaa".
+
+import { fold } from './searchFold'
 
 export const TYPE_AHEAD_RESET_MS = 1000
 
@@ -40,8 +42,8 @@ export function findMatch(
   const { buffer } = state
   if (!buffer) return -1
   const isCycle = buffer.length > 1 && buffer.split('').every((c) => c === buffer[0])
-  const needle = isCycle ? buffer[0] : buffer
-  const matches = (name: string) => name.toLowerCase().startsWith(needle)
+  const needle = fold(isCycle ? buffer[0] : buffer)
+  const matches = (name: string) => fold(name).startsWith(needle)
   if (isCycle) {
     // Start looking AFTER the current selection, wrapping.
     for (let step = 1; step <= names.length; step++) {

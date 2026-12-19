@@ -20,23 +20,25 @@ Hard invariants enforced here:
   ``allowed-tools`` etc. never reach disk (belt-and-braces with the
   scrub at materialization).
 
-Executable content (``scripts/`` — the Agent Skills standard) is ALLOWED
-since 2026-08-27 (operator decision, plan
-the 1.5 skills-completion round): the agent can
-already write and run arbitrary code under its normal permission tiers,
-so skill scripts add provenance risk, not capability — controlled by the
-admin-gated install paths, catalog curation review, the frontmatter
-scrub, and the materializer's digest tamper-repair. ``has_scripts`` is
-computed here and surfaced as a badge wherever packages are listed, so
-the provenance is always visible. (The pre-1.5 v1 policy rejected
-non-empty ``scripts/`` outright.)
+Executable content (``scripts/`` — the Agent Skills standard) is
+ALLOWED: the agent can already write and run arbitrary code under its
+normal permission tiers, so skill scripts add provenance risk, not
+capability — controlled by the admin-gated install paths, catalog
+curation review, the frontmatter scrub, and the materializer's digest
+tamper-repair. ``has_scripts`` is computed here and surfaced as a badge
+wherever packages are listed, so the provenance is always visible. (The
+pre-1.5 v1 policy rejected non-empty ``scripts/`` outright.)
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
+import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -51,11 +53,10 @@ from services.community.community_installer import (
     _apply_extracted_files,
     _emit,
     _existing_enabled_state,
-    _extract_mcp_subfolder,
-    _fetch_catalog_tarball,
     _is_safe_name,
     _rollback_extracted_files,
 )
+from services.community.mcp_catalog_fetch import checked_folder
 from services.infra.path_confinement import PathOutsideRoot, resolve_under
 from services.mcp import mcp_manifest_types as _mt, mcp_registry
 from services.mcp.mcp_manifest_types import SKILL_ID_MAX_LEN, SKILL_ID_RE
@@ -89,8 +90,8 @@ def _validate_skill_package(data: dict, pkg_root: Path) -> list[str]:
         )
     server = data.get("server") or {}
     # Tested invariant: anything else would gain code execution under a
-    # lower-risk label (plan §3). A skill package has no server process
-    # (the runtime's ``process`` fact) and no transport.
+    # lower-risk label. A skill package has no server process (the
+    # runtime's ``process`` fact) and no transport.
     rt = _mt.runtime_of(server.get("runtime"))
     if rt is None or rt.process or server.get("transport") != "none":
         errors.append("skill packages must declare server.runtime and "
@@ -133,15 +134,193 @@ def package_has_scripts(pkg_root: Path) -> bool:
     )
 
 
+# --- What an update changes ---------------------------------------------------
+
+#: The manifest fields a version may change and still change nothing but its
+#: skills' text (each skill's ``description`` too); every other field counts.
+TEXT_FIELDS = ("version", "label", "description", "tags")
+#: Why a version waits for an admin: it is more than its skills' text, or one
+#: of its skills would load in every chat.
+MORE_THAN_TEXT = "its new version changes more than its skills' text"
+LOADS_EVERYWHERE = "one of its skills would load in every chat"
+RUNS_ITSELF = "one of its skills would run a command or read a file by itself"
+#: What Claude Code (the pinned CLI) runs or reads from a skill's body when
+#: the skill loads, with no model choosing it: a shell block or inline
+#: command, and a file mention. A version whose skill text holds one waits
+#: for an admin. Codex runs nothing from a body
+#: (tests/mcp/test_template_skills.py holds the versions read).
+SELF_RUNNING = re.compile(r"```!|(?:^|\s)!`[^`]+`|(?:^|\s)@[^\s@]", re.MULTILINE)
+#: A package that ships a folder the file step never updates is refused.
+PRESERVED_FOLDER = "The skill {label} holds a folder OtoDock does not update."
+
+
+class WaitsForAdmin(Exception):
+    """An unattended update refused before it applied anything: the version
+    waits for an admin. ``reason`` is one of the two sentences above."""
+
+    def __init__(self, name: str, version: str, reason: str) -> None:
+        super().__init__(f"{name} {version}: {reason}")
+        self.name, self.version, self.reason = name, version, reason
+
+
+def _text_files(manifest: dict) -> set[str]:
+    """The declared skill files that are markdown: the only files a text
+    change may touch."""
+    out = set()
+    for sk in manifest.get("skills") or []:
+        rel = str(sk.get("file") or "")
+        if rel.endswith(".md"):
+            out.add(Path(rel).as_posix())
+    return out
+
+
+def _manifest_beyond_text(manifest: dict) -> dict:
+    """The manifest with the text fields left out."""
+    core = copy.deepcopy(manifest)
+    for key in TEXT_FIELDS:
+        core.pop(key, None)
+    for sk in core.get("skills") or []:
+        if isinstance(sk, dict):
+            sk.pop("description", None)
+    return core
+
+
+def _file_digests(root: Path, skip: set[str]) -> dict[str, str]:
+    """SHA-256 of every file under ``root`` but the manifest, the text files
+    and what the file step keeps of an installed folder. A link is a
+    difference (``ValueError``): the compare fails closed."""
+    from services.community.mcp_folder_swap import _PRESERVE_DIRS, _PRESERVE_FILES
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        if here == root:
+            dirnames[:] = [d for d in dirnames if d not in _PRESERVE_DIRS]
+        for d in dirnames:
+            if (here / d).is_symlink():
+                raise ValueError(f"a link: {here / d}")
+        for f in filenames:
+            path = here / f
+            rel = path.relative_to(root).as_posix()
+            if rel == "manifest.json" or rel in skip or (here == root and f in _PRESERVE_FILES):
+                continue
+            if path.is_symlink():
+                raise ValueError(f"a link: {path}")
+            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+#: The package's own page, which no session reads: it counts as text.
+PACKAGE_PAGE = "README.md"
+
+
+def text_only_change(installed_root: Path, new_root: Path, old_manifest: dict,
+                     new_manifest: dict) -> str | None:
+    """None when ``new_root`` changes nothing of the installed package but its
+    skills' text (the declared markdown files and the text fields) and its
+    page (``README.md`` at its root), else the reason it is more. Fails
+    closed: an unreadable file is a difference."""
+    try:
+        if _manifest_beyond_text(old_manifest) != _manifest_beyond_text(new_manifest):
+            return MORE_THAN_TEXT
+        text = _text_files(new_manifest)
+        if text != _text_files(old_manifest):
+            return MORE_THAN_TEXT
+        skip = text | {PACKAGE_PAGE}
+        if _file_digests(installed_root, skip) != _file_digests(new_root, skip):
+            return MORE_THAN_TEXT
+        if any(SELF_RUNNING.search((new_root / rel).read_text(encoding="utf-8")) for rel in sorted(text)):
+            return RUNS_ITSELF
+    except (OSError, ValueError):
+        logger.warning("skill package %s: its files could not be compared", new_manifest.get("name"),
+                       exc_info=True)
+        return MORE_THAN_TEXT
+    return None
+
+
+def becomes_always_loaded(old_manifest: dict, new_manifest: dict) -> bool:
+    """True when a skill of the new version loads in every chat and did not
+    before (a new skill that does, too)."""
+    before = {sk.get("id"): sk.get("loading") for sk in old_manifest.get("skills") or [] if isinstance(sk, dict)}
+    return any(sk.get("loading") == "always" and before.get(sk.get("id")) != "always"
+               for sk in new_manifest.get("skills") or [] if isinstance(sk, dict))
+
+
+def _ships_a_preserved_folder(pkg_root: Path) -> bool:
+    from services.community.mcp_folder_swap import _PRESERVE_DIRS
+    return any((pkg_root / d).exists() for d in _PRESERVE_DIRS)
+
+
+def _installed_manifest(existing) -> dict:
+    """The installed package's own ``manifest.json`` (empty when unreadable,
+    which the compare reads as a difference)."""
+    try:
+        data = json.loads((existing.mcp_dir / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: The mark of the package versions the admins were told wait for them.
+WAITS_TOLD = "skill_waits_told"
+WAITS_TITLE = "A skill waits for an admin"
+
+
+def _told_key(name: str, version: str) -> str:
+    return f"{name}@{version}"
+
+
+async def catalog_version(name: str) -> str:
+    """The version the skills catalog gives ``name`` now, which is the one
+    that waits and the one the weekly run names; empty when the catalog
+    cannot be read or does not list it."""
+    from services.community import community_catalog
+    try:
+        registry = await community_catalog.fetch_skills_registry()
+    except (AttributeError, TypeError):
+        return ""
+    entry = next((e for e in registry.get("skills", []) if isinstance(e, dict) and e.get("name") == name), None)
+    return str((entry or {}).get("version") or "")
+
+
+async def tell_admins_waiting_once(name: str, version: str, body: str) -> bool:
+    """One notice to the admins per package and version that waits for them,
+    from an agent's update or the weekly job alike. True when it was sent."""
+    return await tell_admins_waiting([(name, version, body)]) == 1
+
+
+async def tell_admins_waiting(items: list[tuple[str, str, str]]) -> int:
+    """One notice naming each ``(package, version, line)`` the admins were
+    not told of before; the count of lines it named. The mark keeps the
+    newest version told for each package."""
+    from services.notifications import notification_manager
+    return await notification_manager.tell_admins_once(
+        WAITS_TOLD, [(name, _told_key(name, version), line) for name, version, line in items],
+        title=WAITS_TITLE, source="mcp", source_id="skill-waits")
+
+
+#: The install's line for a skill the bound on an always-loaded skill changed.
+LOADS_WHEN_NEEDED = "{skill} loads when needed: it is longer than a skill that loads in every chat may be."
+
+
+def _bound_notes(data: dict, installed) -> list[str]:
+    """A line for each skill the package marks to load in every chat that
+    the parser made load when needed (``mcp_manifest_parse._bounded_loading``)."""
+    if installed is None:
+        return []
+    now = {sk.id: sk.loading for sk in installed.skills}
+    return [LOADS_WHEN_NEEDED.format(skill=sk.get("id")) for sk in data.get("skills") or []
+            if sk.get("loading") == "always" and now.get(sk.get("id")) == "on_demand"]
+
+
 def _check_collisions(data: dict) -> None:
-    """Flat-namespace guards: package name + every skill id (plan §3)."""
+    """Flat-namespace guards: package name + every skill id."""
     name = data["name"]
     existing = mcp_registry.get_manifest(name)
     if existing is not None and existing.category != "skill":
         raise HTTPException(
             409,
-            f"Name {name!r} is already an installed {existing.category} MCP — "
-            "skill packages share the flat registry namespace",
+            f"The name {name!r} is already an installed {existing.category} MCP. "
+            "Skill packages and MCPs share one list of names",
         )
     for sk in data.get("skills") or []:
         provider = mcp_registry.find_skill_provider(sk["id"])
@@ -161,21 +340,39 @@ def _scrub_package_skills(data: dict, pkg_root: Path) -> None:
 
 
 async def install_skill_package_from_extracted(
-    pkg_root: Path, *, progress_cb: ProgressCb = None,
+    pkg_root: Path, *, progress_cb: ProgressCb = None, unattended: bool = False,
 ) -> dict:
-    """Install or update a skill package from an extracted folder."""
+    """Install or update a skill package from an extracted folder.
+
+    ``unattended`` (the weekly job, and a manager's update of an agent): an
+    update that changes more than the package's skills' text, or makes one
+    of its skills load in every chat, raises ``WaitsForAdmin`` before any
+    file is touched."""
     manifest_path = pkg_root / "manifest.json"
     if not manifest_path.is_file():
-        raise HTTPException(400, "manifest.json not found in skill package")
+        raise HTTPException(400, "The skill package holds no manifest.json.")
     try:
         data = json.loads(manifest_path.read_text())
     except json.JSONDecodeError as e:
-        raise HTTPException(400, f"Invalid manifest.json: {e}") from e
+        raise HTTPException(400, f"The skill package's manifest.json cannot be read: {e}") from e
+    if not isinstance(data, dict):
+        raise HTTPException(400, "The skill package's manifest.json must hold a JSON object.")
 
     errors = _validate_skill_package(data, pkg_root)
     if errors:
         raise HTTPException(400, f"Invalid skill package: {'; '.join(errors)}")
     _check_collisions(data)
+    if _ships_a_preserved_folder(pkg_root):
+        raise HTTPException(400, PRESERVED_FOLDER.format(label=data.get("label") or data["name"]))
+    if unattended:
+        installed = mcp_registry.get_manifest(data["name"])
+        if installed is not None:
+            old = _installed_manifest(installed)
+            reason = await asyncio.to_thread(text_only_change, installed.mcp_dir, pkg_root, old, data)
+            if reason is None and becomes_always_loaded(old, data):
+                reason = LOADS_EVERYWHERE
+            if reason is not None:
+                raise WaitsForAdmin(data["name"], str(data.get("version") or ""), reason)
 
     await _emit(progress_cb, "validate", 30, "Package validated")
     await asyncio.to_thread(_scrub_package_skills, data, pkg_root)
@@ -224,6 +421,7 @@ async def install_skill_package_from_extracted(
 
     await _emit(progress_cb, "done", 100, "Installed")
     has_scripts = package_has_scripts(target_dir)
+    notes = _bound_notes(data, mcp_registry.get_manifest(name))
     logger.info("skill package %s %s (%s -> %s%s)",
                 name, "updated" if is_update else "installed",
                 old_version, version,
@@ -235,6 +433,7 @@ async def install_skill_package_from_extracted(
         "old_version": old_version,
         "kind": "skill",
         "has_scripts": has_scripts,
+        "notes": notes,
     }
 
 
@@ -322,34 +521,17 @@ async def install_bare_skill_folder(
 
 
 async def install_skill_package_from_catalog(
-    name: str, *, progress_cb: ProgressCb = None,
+    name: str, *, progress_cb: ProgressCb = None, unattended: bool = False,
 ) -> dict:
     """Download one package from ``OtoDock/community-skills`` and install it."""
     if not _is_safe_name(name):
         raise HTTPException(400, f"Invalid skill package name: {name!r}")
 
     from services.community import community_catalog
-    try:
-        registry = await community_catalog.fetch_skills_registry()
-        _entry = next(
-            (e for e in registry.get("skills", []) if e.get("name") == name),
-            None,
-        )
-    except (AttributeError, TypeError):
-        _entry = None
-    if _entry is not None:
-        community_catalog.require_platform_compat(
-            name, _entry.get("platform_min_version"),
-        )
-
     await _emit(progress_cb, "fetch", 5, "Downloading from skills catalog")
-    tarball = await _fetch_catalog_tarball(url=SKILLS_TARBALL_URL)
-
     tmp = Path(tempfile.mkdtemp(prefix="skill-catalog-install-"))
     try:
-        pkg_root = await asyncio.to_thread(
-            _extract_mcp_subfolder, tarball, name, tmp,
-        )
+        pkg_root, entry = await checked_folder("skills", name, tmp)
         if pkg_root is None:
             raise HTTPException(
                 404,
@@ -357,8 +539,10 @@ async def install_skill_package_from_catalog(
                 "tarball. The catalog may have been updated since the last "
                 "list refresh.",
             )
+        if entry is not None:
+            community_catalog.require_platform_compat(name, entry.get("platform_min_version"))
         return await install_skill_package_from_extracted(
-            pkg_root, progress_cb=progress_cb,
+            pkg_root, progress_cb=progress_cb, unattended=unattended,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -64,12 +64,12 @@ _REFRESH_RATELIMIT_COOLDOWN_S = 60
 # Refresh at acquire only when the stored token has less runway than this — a
 # new session otherwise REUSES the shared token generation (the official CLIs
 # do the same: reuse until near expiry, never rotate per session). Rotating on
-# ~every spawn was the 2026-07-06 outage mechanism: Anthropic REVOKES older
-# outstanding access tokens on rotation, so each new chat killed every other
-# live session's token. Rotation is safe for live sessions (each one gets the
-# new token fanned out to its credential file), but stays rare — ~once per 6 h
-# instead of per spawn — and every fresh spawn still gets ≥2 h of runway
-# (the freshness worker + turn-start guard keep it above 45 min after that).
+# ~every spawn breaks the others: Anthropic REVOKES older outstanding access
+# tokens on rotation, so each new chat would kill every other live session's
+# token. Rotation is safe for live sessions (each one gets the new token
+# fanned out to its credential file), but stays rare — ~once per 6 h instead
+# of per spawn — and every fresh spawn still gets ≥2 h of runway (the
+# freshness worker + turn-start guard keep it above 45 min after that).
 _SPAWN_REFRESH_RUNWAY_MS = 2 * 3600 * 1000
 
 
@@ -149,7 +149,7 @@ def _sustained_auth_dead(sub_id: str) -> bool:
     the span condition dominates (~13 attempts over 2 h), so a brief vendor
     incident or WAF event can never reach it, while a genuinely dead login
     flips within ~2 h instead of retrying every 10 minutes forever
-    (observed: OpenAI answering 401 invalid_request_error 118+ times)."""
+    (OpenAI answers 401 invalid_request_error every time)."""
     first, count = _auth_fail_streaks.get(sub_id) or (0.0, 0)
     # A recorded streak's first stamp is a time.time() value, never 0.0, so
     # the chain ends on a comparison.

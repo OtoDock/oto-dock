@@ -112,6 +112,19 @@ PROVIDER_DOWN = ("The AI provider did not answer this request, so the turn ended
                  "with this OtoDock install.")
 
 
+#: What a person reads when the engine on a paired computer could not
+#: connect, named by the computer: the satellite there not answering
+#: (its link or its exit reported down), or the computer reaching no AI
+#: provider. Never the engine's own guess at the cause (Claude Code names a
+#: firewall). F3's refused start reads the first.
+PROGRAM_SILENT = "The satellite on {computer} did not answer, so the agent could not run."
+NO_CONNECTION = "{computer} could not connect to the AI provider, so the agent could not run."
+TRY_LATER = "Try again in a few minutes."
+#: The engines' words for a connection they could not make (Claude Code's
+#: ``Connection refused``, its ``Unable to connect to API``).
+_NO_CONNECTION_RE = re.compile(r"connection ?refused|econnrefused|unable to connect to api", re.IGNORECASE)
+
+
 #: What a caller hears when the engine stopped and the next turn starts it again.
 SPOKEN_STOPPED = "Sorry, I had to stop for a moment. Could you say that again?"
 #: What a caller hears when the call could not start (the server is full, no
@@ -147,6 +160,22 @@ class TurnEnding:
     # (Codex's ``unauthorized``, a request answered 401): the pool repairs
     # the account (``pool_tokens.repair_sign_in``).
     sign_in: bool = False
+    # An ``error`` of an engine on a paired computer that could not connect,
+    # or a ``silent`` turn there while OtoDock's own program reported its link
+    # or its exit down (``computer_reach.on_computer``): the computer's name,
+    # and whether the program reported down.
+    computer: str = ""
+    program_down: bool = False
+
+    def computer_sentence(self) -> str:
+        """The plain sentence of a paired computer's failed connection, ""
+        for any other ending."""
+        if self.reason not in (ERROR, SILENT) or not self.computer:
+            return ""
+        if self.program_down:
+            return program_silent(self.computer)
+        name = self.computer[:1].upper() + self.computer[1:]
+        return f"{NO_CONNECTION.format(computer=name)} {TRY_LATER}"
 
     def line(self) -> str:
         """The one user-facing line the chat, the run and the callback show."""
@@ -162,6 +191,8 @@ class TurnEnding:
             head = f"⚠ Usage limit reached{', resets ' + when if when else ''}."
             tail = self.detail or "Continue after the reset, or on another model."
             return f"{head} {tail}"
+        if self.computer_sentence():
+            return f"⚠ {self.computer_sentence()}"
         if self.reason == ERROR and self.sign_in:
             return ("⚠ The AI account's sign-in was refused, so the turn ended here. "
                     "Send the message again in a minute.")
@@ -218,20 +249,22 @@ class TurnEnding:
             when = format_reset(self.resets_at)
             head = f"Usage limit reached{', resets ' + when if when else ''}"
             return f"{head}: {self.detail}" if self.detail else f"{head}."
+        if self.computer_sentence():
+            return self.computer_sentence()
         if self.reason == ERROR and is_provider_down_text(self.detail):
             return f"The AI provider did not answer, usually an outage on its side: {_clip(self.detail)}"
         if self.reason == ERROR:
             return f"Engine error: {self.detail}" if self.detail else "Engine error."
         if self.reason == EXITED:
-            return f"The engine's process exited before its result ({self.detail})." \
+            return f"The engine's process exited before its result: {self.detail}." \
                 if self.detail else "The engine's process exited before its result."
         if self.reason == SILENT:
-            return f"The engine went silent ({self.detail})." if self.detail \
+            return f"The engine went silent: {self.detail}." if self.detail \
                 else "The engine went silent."
         if self.reason == LOST and self.detail == AWAY:
             return "The machine stayed away too long, so the turn was ended."
         if self.reason == LOST:
-            return f"The machine's stream was lost mid-turn ({self.detail})." if self.detail \
+            return f"The machine's stream was lost during the reply: {self.detail}." if self.detail \
                 else "The machine's stream was lost mid-turn."
         if self.reason == RESTARTED and self.detail == MACHINE:
             return "Cut short when its machine restarted."
@@ -261,6 +294,9 @@ class TurnEnding:
             reset = f", which resets {when}" if when else ""
             return (f"The worker's turn stopped on the subscription's usage limit{reset}. "
                     f"Continue it after the reset, or on another model with {cont}.")
+        if self.computer_sentence():
+            return (f"The worker's turn ended: {self.computer_sentence()} Its session is still there: "
+                    f"continue it with {plain}.")
         if self.reason == ERROR and is_provider_down_text(self.detail):
             return ("The worker's turn ended because the AI provider did not answer, usually an "
                     "outage on the provider's side and not a sign-in problem: "
@@ -322,6 +358,9 @@ class TurnEnding:
             out["graceful"] = True
         if self.sign_in:
             out["sign_in"] = True
+        if self.computer:
+            out["computer"] = self.computer
+            out["program_down"] = self.program_down
         return out
 
 
@@ -338,7 +377,20 @@ def from_dict(data) -> TurnEnding | None:
         exit_code=int(code) if isinstance(code, int) and not isinstance(code, bool) else None,
         graceful=bool(data.get("graceful")),
         sign_in=data.get("sign_in") is True,
+        computer=str(data.get("computer") or ""),
+        program_down=data.get("program_down") is True,
     )
+
+
+def program_silent(computer: str) -> str:
+    """The sentence of a computer whose OtoDock program did not answer: a
+    turn's ending there and a start it refused alike."""
+    return f"{PROGRAM_SILENT.format(computer=computer)} {TRY_LATER}"
+
+
+def is_no_connection_text(text: str) -> bool:
+    """Whether an engine's error text says it could not connect."""
+    return bool(_NO_CONNECTION_RE.search(text or ""))
 
 
 def is_limit_text(text: str) -> bool:
@@ -350,6 +402,21 @@ def is_brief_throttle_text(text: str) -> bool:
     """Whether an engine's error text is the vendor's brief throttle: the
     provider is busy for a moment and the account has room."""
     return _BRIEF_THROTTLE in (text or "").lower()
+
+
+#: What a rung hands back when the AI provider refused a turn's sign-in
+#: before it answered anything (``session_delivery.refusal_of``), beside
+#: ``LIMIT`` for a refusal at the account's usage limit.
+REFUSED_SIGN_IN = "sign_in"
+
+
+def refuses_sign_in(ending: TurnEnding | None) -> bool:
+    """Whether an ending says the AI provider refused the session's sign-in:
+    the engine's own flag, or its words alone (Direct LLM's refused key, an
+    engine that sends no typed frame). The flag is the engine's alone: the
+    card's line and the pool's repair read it, never the words."""
+    return (ending is not None and ending.reason == ERROR
+            and (ending.sign_in or _SIGN_IN_RE.search(ending.detail or "") is not None))
 
 
 def is_provider_down_text(text: str) -> bool:

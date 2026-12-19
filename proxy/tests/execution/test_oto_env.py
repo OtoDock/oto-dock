@@ -186,6 +186,8 @@ def test_all_keys_always_present():
         # (empty / "false" for every session that is not external).
         "OTO_EXTERNAL_CHANNEL", "OTO_EXTERNAL_ID", "OTO_EXTERNAL_VERIFIED",
         "OTO_MEMORY_PERSON",
+        # The agent's persona in two parts ("two") or not (empty).
+        "OTO_PERSONA_PARTS",
     }
     for username, role in [
         ("alice", "manager"),
@@ -199,6 +201,13 @@ def test_all_keys_always_present():
             agent_name="b", username=username, user_role=role, session_id="s",
         )
         assert set(env.keys()) == expected_keys
+
+
+def test_the_persona_word_is_the_callers():
+    """``build_oto_env`` reads nothing for it: the caller passes the word
+    it read off the event loop, and no word is the empty one."""
+    assert build_oto_env(agent_name="b")["OTO_PERSONA_PARTS"] == ""
+    assert build_oto_env(agent_name="b", persona_parts="two")["OTO_PERSONA_PARTS"] == "two"
 
 
 def test_platform_role_is_independent_of_agent_role():

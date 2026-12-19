@@ -3,7 +3,7 @@
   "agent": "char-agent",
   "config_visible": false,
   "is_admin_agent": false,
-  "role": "manager",
+  "role": "",
   "session_scope": "agent",
   "username": ""
  },

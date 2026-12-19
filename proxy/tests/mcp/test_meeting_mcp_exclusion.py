@@ -180,6 +180,10 @@ def test_prompt_only_advertises_servers_the_config_loads(monkeypatch, tmp_path, 
         _catalog_manifest("config-clone", ["task", "meeting"]),
         _catalog_manifest("creator-clone", ["phone", "task", "meeting"]),
         _catalog_manifest("meeting-shy", ["meeting"]),
+        # A meeting rides the task lane: a tool or a skill only tasks leave
+        # out is out of a meeting's prompt too, as it is out of its config.
+        _catalog_manifest("task-shy", ["task"], skill=[], tmp_path=tmp_path),
+        _catalog_manifest("task-skill", [], skill=["task"], tmp_path=tmp_path),
         _catalog_manifest("mcps-mcp", []),
     ]
     by_name = {m.name: m for m in manifests}
@@ -205,6 +209,7 @@ def test_prompt_only_advertises_servers_the_config_loads(monkeypatch, tmp_path, 
     assert advertised, catalog
     assert _keys(advertised | skill_owners) <= loaded
     assert loaded == _keys(advertised)
+    assert ("task-skill" in skill_owners) == (context not in ("task", "meeting"))
 
 
 

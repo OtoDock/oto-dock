@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { useAdminMcps, useCheckMcpUpdates, useMcpUpdateState, isUpdateOffer, McpServer, McpUpdateState } from '../../api/mcps'
+import { useAdminMcps, useToolsNetworkNotice, useCheckMcpUpdates, useMcpUpdateState, isUpdateOffer, McpServer, McpUpdateState } from '../../api/mcps'
 import { useBearerPending } from '../../api/oauth'
 import CommunityMcpsBrowser from '../../components/CommunityMcpsBrowser'
 import McpCategoryFilter from '../../components/McpCategoryFilter'
@@ -22,6 +22,8 @@ const CATEGORY_LABEL: Record<string, string> = { core: 'Core', custom: 'Custom',
 
 export default function McpServersPage() {
   const { data: allMcps, isLoading } = useAdminMcps()
+  // The server's own sentence while the Docker tools share one network.
+  const networkNotice = useToolsNetworkNotice()
   // The addresses each MCP waits on for an admin's Allow: one read for every row.
   const { data: bearerPending } = useBearerPending()
   const [showInstall, setShowInstall] = useState(false)
@@ -141,6 +143,11 @@ export default function McpServersPage() {
           <span className="sm:hidden">Browse</span>
         </Button>
       </div>
+      {networkNotice && (
+        <p className="mb-4 rounded-card border border-status-warning-border bg-status-warning-bg px-3 py-2 text-xs text-status-warning-fg" role="status" data-testid="tools-network-notice">
+          {networkNotice}
+        </p>
+      )}
 
       {/* Search + category filter */}
       <div className="mb-4 max-w-md flex items-center gap-2">

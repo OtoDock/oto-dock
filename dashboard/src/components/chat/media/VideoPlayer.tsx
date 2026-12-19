@@ -10,6 +10,9 @@ import { pushEscHandler } from '../../../lib/escStack'
 import { canPresent, popoverOpen } from '../../../lib/ui/topLayer'
 import { isRecord } from '../../../lib/json/guards'
 import { logError } from '../../../lib/debug/log'
+import { errorText, raiseApiError } from '../../../lib/http/apiJson'
+import { ownLink } from '../../viewer/viewerSource'
+import { probeLink } from './documentDownloads'
 import { OVER_MEDIA, STAGE_FRAME, STAGE_TEXT, VIDEO_BAR, VIDEO_BUFFERED, VIDEO_SPINNER, VIDEO_THUMB, VIDEO_TRACK, VIDEO_VOLUME } from './stage'
 
 interface Props {
@@ -173,6 +176,11 @@ export default function VideoPlayer({
   src, mime, poster, caption, title, downloadName, canDownload = true,
 }: Props) {
   const coarse = useCoarsePointer()
+  // Read when a full screen opens: a pointer kind that flips while it is
+  // open (a narrow desktop window widened by the full screen) must not run
+  // the full screen's effect again, whose cleanup would close it.
+  const coarseAtEntry = useRef(coarse)
+  useLayoutEffect(() => { coarseAtEntry.current = coarse })
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hideTimer = useRef<number | null>(null)
@@ -200,7 +208,9 @@ export default function VideoPlayer({
   const leaving = useRef(false)
   const [ratio, setRatio] = useState('16 / 9')
   const [error, setError] = useState(false)
-  const [offline, setOffline] = useState(false)
+  // The server's own sentence for a clip it would not hand over (a machine
+  // that is offline, a database that is not answering): '' otherwise.
+  const [refusal, setRefusal] = useState('')
   const [showControls, setShowControls] = useState(true)
   const [seekFlash, setSeekFlash] = useState<'fwd' | 'back' | null>(null)
 
@@ -362,11 +372,12 @@ export default function VideoPlayer({
   // orientation afterwards.
   useEffect(() => {
     if (!active) return
+    const touch = coarseAtEntry.current
     const w: Window & { __otodockVideoFullscreenActive?: boolean; __otodockVideoFullscreenClose?: () => void } = window
     const v = videoRef.current
     // videoWidth is 0 until metadata loads — never treat that as "wide" (it
     // used to rotate PORTRAIT videos to landscape when fullscreen came fast).
-    const landscape = coarse && !!v && v.videoWidth > 0 && v.videoWidth >= v.videoHeight
+    const landscape = touch && !!v && v.videoWidth > 0 && v.videoWidth >= v.videoHeight
     const close = () => {
       leaving.current = true
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
@@ -376,7 +387,7 @@ export default function VideoPlayer({
     w.__otodockVideoFullscreenActive = true       // MainActivity.handleBackAction checks this
     w.__otodockVideoFullscreenClose = close
     let stopFollow: (() => void) | null = null
-    if (!native && coarse && screenOrientation()?.lock) {
+    if (!native && touch && screenOrientation()?.lock) {
       if (landscape) { try { screenOrientation()?.lock?.('landscape').catch?.(() => {}) } catch { /* unsupported */ } }
       stopFollow = startOrientationFollow(landscape ? 'landscape' : 'portrait')
     }
@@ -398,7 +409,7 @@ export default function VideoPlayer({
       const state: unknown = history.state
       if (pushed && isRecord(state) && state.otoVideoFs) { try { history.back() } catch { /* ignore */ } }
     }
-  }, [active, coarse])
+  }, [active])
 
   // Re-arm auto-hide whenever play-state or fullscreen changes — fixes the
   // control bar staying visible after exiting fullscreen (it only re-hid on the
@@ -440,18 +451,23 @@ export default function VideoPlayer({
 
   const onVideoError = () => {
     setError(true)
-    // Distinguish "remote machine offline" (proxy 503) from a codec failure so
-    // the message can tell the user to reconnect rather than download.
-    if (src.includes('/v1/media/')) {
-      fetch(src, { method: 'GET', headers: { Range: 'bytes=0-0' } })
-        .then((r) => { if (r.status === 503) setOffline(true) })
+    // A clip the server would not hand over (503: its machine is offline, or
+    // the database is not answering) says the server's own sentence instead
+    // of a codec failure's, so the person knows to reconnect or wait rather
+    // than download. Only an address of this install is asked.
+    if (ownLink(src) && src.includes('/v1/media/')) {
+      probeLink(src)
+        .then(async (p) => {
+          if (p.status !== 503) return
+          setRefusal((await raiseApiError(p.response).catch(errorText)) || 'This video cannot be read right now. Try again in a moment.')
+        })
         .catch(() => {})
     }
   }
 
   const retry = () => {
     setError(false)
-    setOffline(false)
+    setRefusal('')
     videoRef.current?.load()
     videoRef.current?.play().catch(() => {})
   }
@@ -529,11 +545,9 @@ export default function VideoPlayer({
   if (error) {
     return (
       <div className="my-2 max-w-md rounded-card bg-surface-sunken p-4 text-sm text-secondary">
-        {offline
-          ? 'This video is on the remote machine, which is offline. Reconnect it and try again.'
-          : "Can't play this video in your browser."}{' '}
+        {refusal || "Can't play this video in your browser."}{' '}
         <button onClick={retry} className="text-link underline hover:text-link-hover">Retry</button>
-        {!offline && canDownload && downloadHref && (
+        {!refusal && canDownload && downloadHref && (
           <>
             {' · '}
             <a href={safeHref(downloadHref)} download={dlName} className="text-link underline hover:text-link-hover">Download</a>

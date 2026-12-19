@@ -41,8 +41,9 @@
     },
     "permission_mode": "ask",
     "resume": false,
+    "retention_days": 60,
     "session_id_for_resume": "",
-    "system_prompt": "You are a test agent.",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n",
     "term": "",
     "use_native_permissions": false,
     "work_cwd": "",
@@ -50,7 +51,8 @@
       "bin/gh": "#!/bin/sh\n# The platform's gh: the real gh runs with the session's GitHub token\n# in its own environment, fetched per command from the credential\n# broker; the session's environment never holds it.\nd=$(dirname \"$0\")\nexec \"${OTO_HOOK_PY:-python3}\" -I \"$d/../credential_helper.py\" run github.com gh -- \"$@\"\n",
       "bin/gh.cmd": "@if \"%OTO_HOOK_PY%\"==\"\" set \"OTO_HOOK_PY=python\"\r\n@\"%OTO_HOOK_PY%\" -I \"%~dp0..\\credential_helper.py\" run github.com gh -- %*\r\n@exit /b %errorlevel%\r\n"
     },
-    "cli_permission_mode": "default"
+    "cli_permission_mode": "default",
+    "start_context_parts": 10
   },
   "claude_interactive_first_prompt": {
     "claude_dir_relative": "users/alice/.claude",
@@ -93,8 +95,9 @@
     },
     "permission_mode": "ask",
     "resume": false,
+    "retention_days": 60,
     "session_id_for_resume": "",
-    "system_prompt": "You are a test agent.",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n",
     "term": "xterm-kitty",
     "use_native_permissions": true,
     "work_cwd": "/home/u/proj",
@@ -102,7 +105,8 @@
       "bin/gh": "#!/bin/sh\n# The platform's gh: the real gh runs with the session's GitHub token\n# in its own environment, fetched per command from the credential\n# broker; the session's environment never holds it.\nd=$(dirname \"$0\")\nexec \"${OTO_HOOK_PY:-python3}\" -I \"$d/../credential_helper.py\" run github.com gh -- \"$@\"\n",
       "bin/gh.cmd": "@if \"%OTO_HOOK_PY%\"==\"\" set \"OTO_HOOK_PY=python\"\r\n@\"%OTO_HOOK_PY%\" -I \"%~dp0..\\credential_helper.py\" run github.com gh -- %*\r\n@exit /b %errorlevel%\r\n"
     },
-    "cli_permission_mode": "default"
+    "cli_permission_mode": "default",
+    "start_context_parts": 10
   },
   "claude_oauth_dashboard": {
     "claude_dir_relative": "users/alice/.claude",
@@ -176,8 +180,9 @@
     },
     "permission_mode": "autoReview",
     "resume": false,
+    "retention_days": 60,
     "session_id_for_resume": "",
-    "system_prompt": "You are a test agent.",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n",
     "term": "",
     "use_native_permissions": false,
     "work_cwd": "",
@@ -185,7 +190,8 @@
       "bin/gh": "#!/bin/sh\n# The platform's gh: the real gh runs with the session's GitHub token\n# in its own environment, fetched per command from the credential\n# broker; the session's environment never holds it.\nd=$(dirname \"$0\")\nexec \"${OTO_HOOK_PY:-python3}\" -I \"$d/../credential_helper.py\" run github.com gh -- \"$@\"\n",
       "bin/gh.cmd": "@if \"%OTO_HOOK_PY%\"==\"\" set \"OTO_HOOK_PY=python\"\r\n@\"%OTO_HOOK_PY%\" -I \"%~dp0..\\credential_helper.py\" run github.com gh -- %*\r\n@exit /b %errorlevel%\r\n"
     },
-    "cli_permission_mode": "auto"
+    "cli_permission_mode": "auto",
+    "start_context_parts": 10
   },
   "claude_resume_judge": {
     "claude_dir_relative": "workspace/.claude",
@@ -228,8 +234,9 @@
     },
     "permission_mode": "judge",
     "resume": true,
+    "retention_days": 60,
     "session_id_for_resume": "sess-1",
-    "system_prompt": "You are a test agent.",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n",
     "term": "",
     "use_native_permissions": false,
     "work_cwd": "",
@@ -237,10 +244,17 @@
       "bin/gh": "#!/bin/sh\n# The platform's gh: the real gh runs with the session's GitHub token\n# in its own environment, fetched per command from the credential\n# broker; the session's environment never holds it.\nd=$(dirname \"$0\")\nexec \"${OTO_HOOK_PY:-python3}\" -I \"$d/../credential_helper.py\" run github.com gh -- \"$@\"\n",
       "bin/gh.cmd": "@if \"%OTO_HOOK_PY%\"==\"\" set \"OTO_HOOK_PY=python\"\r\n@\"%OTO_HOOK_PY%\" -I \"%~dp0..\\credential_helper.py\" run github.com gh -- %*\r\n@exit /b %errorlevel%\r\n"
     },
-    "cli_permission_mode": "default"
+    "cli_permission_mode": "default",
+    "start_context_parts": 10,
+    "session_disallowed_tools": [
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit"
+    ]
   },
   "codex_interactive_resume_thread": {
-    "agents_md_content": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "agents_md_content": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "client_type": "dashboard",
     "codex_dir_relative": "users/alice/.codex",
     "codex_hooks_floor": false,
@@ -253,7 +267,8 @@
       "PROXY_URL": "http://127.0.0.1:18400",
       "OTO_HOOKS_DIR": "/users/alice/.codex",
       "OTO_HOOK_PY": "python3",
-      "LESSSECURE": "1"
+      "LESSSECURE": "1",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE": "off"
     },
     "hook_scripts": {
       "permission_gate.py": "#gate"
@@ -267,7 +282,7 @@
     "permission_mode": "plan",
     "resume": true,
     "sandbox_mode": "read-only",
-    "system_prompt": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "term": "",
     "thread_id": "thread-abc",
     "use_native_permissions": false,
@@ -278,10 +293,11 @@
     },
     "codex_attended_floor": false,
     "cli_permission_mode": "plan",
-    "codex_session_text": true
+    "codex_session_text": true,
+    "start_context_parts": 10
   },
   "codex_judge_full_fs": {
-    "agents_md_content": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "agents_md_content": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "client_type": "dashboard",
     "codex_dir_relative": "workspace/.codex",
     "codex_hooks_floor": false,
@@ -294,7 +310,8 @@
       "PROXY_URL": "http://127.0.0.1:18400",
       "OTO_HOOKS_DIR": "/workspace/.codex",
       "OTO_HOOK_PY": "python3",
-      "LESSSECURE": "1"
+      "LESSSECURE": "1",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE": "off"
     },
     "hook_scripts": {
       "permission_gate.py": "#gate"
@@ -308,7 +325,7 @@
     "permission_mode": "judge",
     "resume": false,
     "sandbox_mode": "read-only",
-    "system_prompt": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "term": "",
     "thread_id": "",
     "use_native_permissions": false,
@@ -319,10 +336,12 @@
     },
     "codex_attended_floor": true,
     "cli_permission_mode": "default",
-    "codex_session_text": true
+    "codex_session_text": true,
+    "mcp_config_toml": "[features]\napps = false\ndefault_mode_request_user_input = true\n\n",
+    "start_context_parts": 10
   },
   "codex_local_endpoint_ollama": {
-    "agents_md_content": "You are a test agent.\n\n# Tools on this model provider\n\nThis session runs on an Ollama server. Your MCP servers' tools load on demand:\nthe function list starts with the built-in tools and tool_search, and a search\nbrings in the tools that match. So the servers listed under \"Available Tools\n(MCPs)\" are callable here after a search. Search before you say a tool is\nmissing. If tool_search is absent from your function list, or a call to a\nfound tool fails as unsupported, the Ollama server is older than 0.34: stop\nand say so plainly, then suggest updating Ollama or running this agent on the\nDirect LLM engine. Never work around a missing tool: do not run an MCP server's command from the shell, do not guess at tool names, do not search the filesystem or read configuration files for credentials, and do not call the platform's HTTP API yourself.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "agents_md_content": "You are a test agent.\n\n# Tools on this model provider\n\nThis session runs on an Ollama server. Your MCP servers' tools load on demand:\nthe function list starts with the built-in tools and tool_search, and a search\nbrings in the tools that match. So the servers listed under \"Available Tools\n(MCPs)\" are callable here after a search. Search before you say a tool is\nmissing. If tool_search is absent from your function list, or a call to a\nfound tool fails as unsupported, the Ollama server is older than 0.34: stop\nand say so plainly, then suggest updating Ollama or running this agent on the\nDirect LLM engine. Never work around a missing tool: do not run an MCP server's command from the shell, do not guess at tool names, do not search the filesystem or read configuration files for credentials, and do not call the platform's HTTP API yourself.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "client_type": "dashboard",
     "codex_dir_relative": "users/alice/.codex",
     "codex_hooks_floor": false,
@@ -336,7 +355,8 @@
       "PROXY_URL": "http://127.0.0.1:18400",
       "OTO_HOOKS_DIR": "/users/alice/.codex",
       "OTO_HOOK_PY": "python3",
-      "LESSSECURE": "1"
+      "LESSSECURE": "1",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE": "off"
     },
     "hook_scripts": {
       "permission_gate.py": "#gate"
@@ -356,7 +376,7 @@
     "permission_mode": "ask",
     "resume": false,
     "sandbox_mode": "workspace-write",
-    "system_prompt": "You are a test agent.\n\n# Tools on this model provider\n\nThis session runs on an Ollama server. Your MCP servers' tools load on demand:\nthe function list starts with the built-in tools and tool_search, and a search\nbrings in the tools that match. So the servers listed under \"Available Tools\n(MCPs)\" are callable here after a search. Search before you say a tool is\nmissing. If tool_search is absent from your function list, or a call to a\nfound tool fails as unsupported, the Ollama server is older than 0.34: stop\nand say so plainly, then suggest updating Ollama or running this agent on the\nDirect LLM engine. Never work around a missing tool: do not run an MCP server's command from the shell, do not guess at tool names, do not search the filesystem or read configuration files for credentials, and do not call the platform's HTTP API yourself.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "system_prompt": "You are a test agent.\n\n# Tools on this model provider\n\nThis session runs on an Ollama server. Your MCP servers' tools load on demand:\nthe function list starts with the built-in tools and tool_search, and a search\nbrings in the tools that match. So the servers listed under \"Available Tools\n(MCPs)\" are callable here after a search. Search before you say a tool is\nmissing. If tool_search is absent from your function list, or a call to a\nfound tool fails as unsupported, the Ollama server is older than 0.34: stop\nand say so plainly, then suggest updating Ollama or running this agent on the\nDirect LLM engine. Never work around a missing tool: do not run an MCP server's command from the shell, do not guess at tool names, do not search the filesystem or read configuration files for credentials, and do not call the platform's HTTP API yourself.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "term": "",
     "thread_id": "",
     "use_native_permissions": false,
@@ -367,10 +387,12 @@
     },
     "codex_attended_floor": true,
     "cli_permission_mode": "default",
-    "codex_session_text": true
+    "codex_session_text": true,
+    "mcp_config_toml": "[features]\napps = false\ndefault_mode_request_user_input = true\n\n",
+    "start_context_parts": 10
   },
   "codex_oauth_dashboard": {
-    "agents_md_content": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "agents_md_content": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "auth_json": {
       "auth_mode": "chatgpt",
       "tokens": {
@@ -392,14 +414,15 @@
       "PROXY_URL": "http://127.0.0.1:18400",
       "OTO_HOOKS_DIR": "/users/alice/.codex",
       "OTO_HOOK_PY": "python3",
-      "LESSSECURE": "1"
+      "LESSSECURE": "1",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE": "off"
     },
     "hook_scripts": {
       "permission_gate.py": "#gate"
     },
     "interactive_first_prompt": "",
     "max_thinking_tokens": 100000,
-    "mcp_config_toml": "[features]\ndefault_mode_request_user_input = true\n\n[mcp_servers.display]\ncommand = \"/opt/otodock/mcps/custom/display-mcp/venv/bin/python\"\nargs = [\"/opt/otodock/mcps/custom/display-mcp/server.py\"]\nenv = { PROXY_URL = \"http://10.0.0.1:8400\", \"PROXY_URL\" = \"http://127.0.0.1:18400\", \"PROXY_API_KEY\" = \"JWT\" }\n\n[mcp_servers.file-tools]\nurl = \"http://127.0.0.1:18400/mcp/file-tools/mcp/?session_id=sess-1\"\n",
+    "mcp_config_toml": "[features]\napps = false\ndefault_mode_request_user_input = true\n\n[mcp_servers.display]\ncommand = \"/opt/otodock/mcps/custom/display-mcp/venv/bin/python\"\nargs = [\"/opt/otodock/mcps/custom/display-mcp/server.py\"]\nenv = { PROXY_URL = \"http://10.0.0.1:8400\", \"PROXY_URL\" = \"http://127.0.0.1:18400\", \"PROXY_API_KEY\" = \"JWT\" }\n\n[mcp_servers.file-tools]\nurl = \"http://127.0.0.1:18400/mcp/file-tools/mcp/?session_id=sess-1\"\n",
     "model": "gpt-5.6-sol",
     "multi_value_envs": {
       "OTO_ALLOWED_ROOTS": ":"
@@ -407,7 +430,7 @@
     "permission_mode": "autoReview",
     "resume": false,
     "sandbox_mode": "workspace-write",
-    "system_prompt": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "term": "",
     "thread_id": "",
     "use_native_permissions": false,
@@ -418,10 +441,11 @@
     },
     "codex_attended_floor": true,
     "cli_permission_mode": "auto",
-    "codex_session_text": true
+    "codex_session_text": true,
+    "start_context_parts": 10
   },
   "codex_task_hooks_floor": {
-    "agents_md_content": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "agents_md_content": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "auth_json": {
       "OPENAI_API_KEY": "sk-openai",
       "auth_mode": "apikey"
@@ -438,7 +462,8 @@
       "PROXY_URL": "http://127.0.0.1:18400",
       "OTO_HOOKS_DIR": "/users/alice/.codex",
       "OTO_HOOK_PY": "python3",
-      "LESSSECURE": "1"
+      "LESSSECURE": "1",
+      "CODEX_REVOKE_TOKEN_URL_OVERRIDE": "off"
     },
     "hook_scripts": {
       "permission_gate.py": "#gate"
@@ -452,7 +477,7 @@
     "permission_mode": "autoReview",
     "resume": false,
     "sandbox_mode": "workspace-write",
-    "system_prompt": "You are a test agent.\n\n# Network in your shell\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
+    "system_prompt": "You are a test agent.\n\n# Your shell\n\nOn Linux and macOS each command you run is handed to bash, whatever shell\nyour environment names (on macOS it is bash 3.2: write a default as\n`\"${x:-none}\"`, with no quotes inside its braces). Write commands for bash,\nand call a program that another shell's own files set up (a zsh function,\nan alias, `conda activate`) by its path.\n\nIn some modes your shell commands run in a sandbox with no network. When a\ncommand fails there because it cannot reach a host (a `git push`, `gh`,\n`curl`, the platform itself), or git's credential helper says the platform\ncannot be reached, request the same command again, once, with escalated\npermissions instead of giving up, reporting the failure or working around\nit. The request is reviewed, and the command then runs with the network.\nIf it fails again, say so.\n",
     "term": "",
     "thread_id": "",
     "use_native_permissions": false,
@@ -463,6 +488,8 @@
     },
     "codex_attended_floor": false,
     "cli_permission_mode": "auto",
-    "codex_session_text": true
+    "codex_session_text": true,
+    "mcp_config_toml": "[features]\napps = false\n\n",
+    "start_context_parts": 10
   }
 }

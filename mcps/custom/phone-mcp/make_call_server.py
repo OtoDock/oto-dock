@@ -9,7 +9,6 @@ so calls work without the session machine needing LAN/DNS reachability to
 the phone daemon, and the telephony secret stays on the platform.
 """
 
-import contextlib
 import logging
 import os
 import re
@@ -18,6 +17,8 @@ import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
+
+from _refusal import refused
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("make-call-mcp")
@@ -248,10 +249,7 @@ async def _handle_make_call(arguments: dict) -> list[TextContent]:
             )
 
             if resp.status_code not in (200, 202):
-                return [TextContent(
-                    type="text",
-                    text=f"Call API error ({resp.status_code}): {resp.text}",
-                )]
+                return [TextContent(type="text", text=refused("The call was not started.", resp, starts_work=True))]
 
             result = resp.json()
             call_id = result.get("call_id", "unknown")
@@ -308,11 +306,10 @@ async def _handle_wait_for_call(arguments: dict) -> list[TextContent]:
 
             if resp.status_code == 404:
                 return [TextContent(type="text", text=f"Error: call {call_id} not found.")]
-            if resp.status_code == 409:
-                detail = ""
-                with contextlib.suppress(Exception):
-                    detail = resp.json().get("detail", "")
-                return [TextContent(type="text", text=detail or "This call cannot be polled.")]
+            if resp.status_code >= 400:
+                # A call inside this chat is refused (409) with the sentence
+                # that tells the agent to end its turn instead.
+                return [TextContent(type="text", text=refused("The call's updates were not read.", resp))]
 
             result = resp.json()
             event = result.get("event", "unknown")
@@ -436,6 +433,8 @@ async def _handle_answer_question(arguments: dict) -> list[TextContent]:
                     type="text",
                     text="No pending question for this call (already answered or call ended).",
                 )]
+            elif resp.status_code >= 400:
+                return [TextContent(type="text", text=refused("The answer was not delivered.", resp))]
 
             return [TextContent(
                 type="text",
@@ -473,6 +472,8 @@ async def _handle_get_status(arguments: dict) -> list[TextContent]:
 
             if resp.status_code == 404:
                 return [TextContent(type="text", text=f"Error: call {call_id} not found.")]
+            if resp.status_code >= 400:
+                return [TextContent(type="text", text=refused("The call's status was not read.", resp))]
 
             result = resp.json()
             return [TextContent(

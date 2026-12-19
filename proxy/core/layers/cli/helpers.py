@@ -28,7 +28,7 @@ class ClaudeStreamChunk:
     session_id: str = ""
     is_error: bool = False
     error_message: str = ""
-    event_type: str = "text"  # text | thinking | tool_start | tool_end | tool_info | task_spawn | subagent_end | workflow_started | workflow_progress | workflow_ended | delegate_spawn | metadata | system | plan_mode | permission_prompt | todo_update | rate_limit
+    event_type: str = "text"  # text | thinking | tool_start | tool_end | tool_info | tool_answer | task_spawn | subagent_end | workflow_started | workflow_progress | workflow_ended | delegate_spawn | metadata | system | plan_mode | permission_prompt | todo_update | rate_limit
     event_data: dict = field(default_factory=dict)
 
 
@@ -89,6 +89,11 @@ def _build_client_context(mcp_config_path: "Path | None", client_type: str) -> s
     return adapter.build_client_context(mcp_config_path)
 
 
+def with_shell_note(system_prompt: str) -> str:
+    """The session's system prompt followed by the note on its shell
+    (``codex.helpers.SHELL_NOTE``, Codex's note's words), once."""
+    from core.layers.codex.helpers import SHELL_NOTE, with_note
+    return with_note(system_prompt, SHELL_NOTE)
 
 
 def _build_env(session_id: str,

@@ -34,6 +34,7 @@ from services.engines.pool_rests import (
     _scope_resting,
     _scoped_rests,
     _throttled_hard,
+    _unexplained,
     _window_rests,
 )
 from services.engines.pool_select import (
@@ -47,6 +48,12 @@ logger = logging.getLogger(__name__)
 
 #: How long a restart waits on text typed into a terminal before the chat is told once.
 TERMINAL_HOLD_NOTICE_S = 15 * 60
+
+#: After a refusal a group may take an account past its mark: each account is used to the vendor's refusal, the
+#: one that frees first first. False: after a refusal a group takes only an account read under every mark, as a move
+#: off a mark does, and with none it stays on the refused account until its rest ends (a turn the limit cut then
+#: shows its card, ``pool_limits.limit_continues``).
+LIMIT_TAKES_PAST_MARK = True
 
 
 class Cause(enum.Enum):
@@ -94,15 +101,19 @@ def accepts(cause: Cause, row: dict, models: frozenset[str], *, old: dict | None
     ``row`` under every mark (an account the pool has not read is not known to be under one), and a return needs
     readings of both accounts and a strictly sooner reset of ``row``'s quota than of ``old``'s: the pool's pick
     falls to spending when they tie or are unknown, and spending alone never moves a live session. After a refusal
-    or a delisting any account the vendor does not refuse will do."""
-    if cause not in (Cause.NEAR, Cause.RETURN):
-        return not refused(row["id"], str(row.get("layer") or ""), models) and not reached(row, models)
+    or a delisting any account the vendor does not refuse will do, past its mark included after a refusal while
+    ``LIMIT_TAKES_PAST_MARK`` holds."""
+    if cause in (Cause.LIMIT, Cause.DELISTED):
+        if refused(row["id"], str(row.get("layer") or ""), models) or reached(row, models):
+            return False
+        if cause is Cause.DELISTED or LIMIT_TAKES_PAST_MARK:
+            return True
     if _is_throttled(row["id"]) or past_mark(row, models):
         return False
     new_reading = _window_readings([row]).get(row["id"])
     if new_reading is None:
         return False
-    if cause is Cause.NEAR:
+    if cause is not Cause.RETURN:
         return True
     old_reading = _window_readings([old]).get(old["id"]) if old else None
     if old_reading is None:
@@ -146,14 +157,16 @@ def _window_name(spec) -> str:
 
 
 def window_words(old_sub: str, layer: str, models: frozenset[str], cause: Cause) -> str:
-    """Which limit, in words: "weekly", "five-hour", or a model's own ("Fable"). "usage" when the pool cannot say."""
+    """Which limit, in words: "weekly", "five-hour", or a model's own ("Fable"). "usage" when the pool cannot say,
+    and for a refusal no reading has explained: the vendor refused, which window is not known."""
     specs = _windows.window_specs(layer)
     if cause is Cause.LIMIT:
         rest = _window_rests.get(old_sub)
         if rest and rest[0] in specs:
             return _window_name(specs[rest[0]])
         for (sub, family), _ in list(_scoped_rests.items()):
-            if sub == old_sub and family in {_scope_key(layer, m) for m in models}:
+            if (sub == old_sub and family in {_scope_key(layer, m) for m in models}
+                    and (sub, family) not in _unexplained):
                 return family.capitalize()
         return "usage"
     reading = _window_readings([{"id": old_sub, "layer": layer, "auth_type": "oauth"}]).get(old_sub)

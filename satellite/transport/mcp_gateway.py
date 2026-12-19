@@ -373,11 +373,18 @@ class LocalMcpGateway:
             for k, v in upstream.headers.items():
                 if k.lower() not in _RESPONSE_DROP:
                     response.headers.add(k, v)
-            await response.prepare(request)
-            async for chunk in upstream.content.iter_any():
-                if request.transport is None or request.transport.is_closing():
-                    break
-                await response.write(chunk)
+            try:
+                await response.prepare(request)
+                async for chunk in upstream.content.iter_any():
+                    if request.transport is None or request.transport.is_closing():
+                        break
+                    await response.write(chunk)
+            except ConnectionResetError:
+                # The client left before the answer ended (a session that
+                # ended, a cancelled turn): a normal end of the call, which
+                # the check above can miss by one write.
+                logger.debug("mcp-gateway: the client of mcp %s left before its answer ended", mcp)
+                return response
             with contextlib.suppress(Exception):
                 await response.write_eof()
             return response

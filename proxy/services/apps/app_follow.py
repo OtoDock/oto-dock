@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -31,8 +33,9 @@ from core import agent_folder, layout
 from services.apps import app_blueprints, app_deploy, releases
 from services.apps.manifest import parse_actions
 from services.infra import path_confinement, safe_fs
-from storage import database as task_store, db_apps
+from storage import database as task_store
 from storage.agents import agent_store
+from storage.apps import db_apps
 from storage.pg import run_db
 
 logger = logging.getLogger("otodock.apps")
@@ -42,7 +45,10 @@ MODE_MERGE = "merge"
 # The card's third state: the source's release is unpacked beside the copy
 # for a merge, and the copy has not released since.
 MODE_ASKED = "asked"
-MODES = (MODE_UPDATE, MODE_MERGE)
+# A catalog copy's third move: the catalog's version in place of an edited
+# copy, always held for a person.
+MODE_REPLACE = "replace"
+MODES = (MODE_UPDATE, MODE_MERGE, MODE_REPLACE)
 
 NOT_FOLLOWING = "This app does not follow another agent's app."
 SOURCE_GONE = "The source of this app is gone. Stop following it from the app's menu."
@@ -62,11 +68,30 @@ SOURCE_WORKING_CHANGED = ("The files of {source}'s app changed since its last re
                           "take this release by hand.")
 NOT_PUT_BACK = "The app's files could not be put back. Ask the agent to deploy its last release again."
 NOT_READ = "The app's files could not be read before the move. Try again."
+# A take or a send-back whose release is not the tree the import wrote
+# (``app_deploy.ImportedTree``): the release waits, and is never worded as the
+# version the move carried.
+TAKE_FOLDER_CHANGED = ("The app's files changed while this release was put in place. "
+                       "It waits for approval on the app's card.")
 
 # The snapshot of a working folder taken before a release is put over it, and
 # the source's note of a release a copy sent, both beside the releases.
 BACKUP_DIRNAME = "update-backup"
 SENT_BACK_NAME = "sent-back.json"
+# The source release the copy stands at, kept beside the copy's releases:
+# the base a merge compares the newer release with (the source keeps three).
+BASE_DIRNAME = "follow-base"
+
+# The catalog's side of a copy whose lineage is the community catalog's
+# (``{"catalog": 1, ...}``): services/community/catalog_apps.py registers it
+# at the proxy's start, so this module imports nothing of services/community.
+# It answers ``state``, ``may_take``, ``refusal``, ``take``, ``stage_merge``
+# and ``SEND_REFUSED`` for such a copy.
+catalog_source: Any = None
+
+
+def is_catalog(follow: dict | None) -> bool:
+    return bool(follow) and bool((follow or {}).get("catalog"))
 
 
 class FollowRefused(Exception):
@@ -122,6 +147,8 @@ def parse(row: dict) -> dict | None:
         follow = json.loads(raw)
     except (TypeError, ValueError):
         return None
+    if isinstance(follow, dict) and follow.get("catalog"):
+        return follow
     if not isinstance(follow, dict) or not follow.get("agent") or not follow.get("slug"):
         return None
     return follow
@@ -131,27 +158,96 @@ def _write(row_id: str, follow: dict | None) -> None:
     db_apps.set_follows(row_id, json.dumps(follow, sort_keys=True) if follow else "")
 
 
-def record(app_id: str, key: tuple[str, str, str], source: dict, copy_release: int) -> None:
+def prompt_hash(prompt: str) -> str:
+    """The hash a seeded task's prompt is known by in the lineage."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def record(app_id: str, key: tuple[str, str, str], source: dict, copy_release: int,
+           seeded: dict[str, str] | None = None) -> None:
     """The lineage of a copy the import just made from ``source``
     (``app_blueprints.clean_source``): written when the copy is another row
     than the source and the source row exists on this install with that id
     (a re-import of one's own export, or a bundle from another install,
-    follows nothing). Synchronous."""
+    follows nothing). ``seeded``: each task the import seeded, by the hash
+    of the prompt it was seeded with. Synchronous."""
     if (source["agent"], source["username"], source["slug"]) == key:
         return
     row = task_store.get_app_by_slug(source["agent"], source["username"], source["slug"])
     if not row or row["id"] != source["id"]:
         return
-    _write(app_id, {"id": source["id"], "agent": source["agent"], "username": source["username"],
-                    "slug": source["slug"], "release": int(source["release"]), "copy_release": int(copy_release)})
+    follow = {"id": source["id"], "agent": source["agent"], "username": source["username"],
+              "slug": source["slug"], "release": int(source["release"]), "copy_release": int(copy_release)}
+    if seeded:
+        follow["seeded"] = dict(seeded)
+    copy = task_store.get_app(app_id)
+    if copy is not None:
+        _set_base(follow, copy, row)
+    _write(app_id, follow)
 
 
 def stop(row: dict) -> None:
-    _write(row["id"], None)
+    """The row follows nothing from now on; a catalog copy keeps the mark
+    that it stopped, so it is never given a lineage again."""
+    _write(row["id"], {"catalog": 1, "stopped": True} if is_catalog(parse(row)) else None)
+    releases.remove_tree(_base_dir(row))
+
+
+def _base_dir(row: dict) -> Path:
+    return releases.app_release_dir(row) / BASE_DIRNAME
+
+
+def _copy_release(src: Path, dest: Path, *, with_manifest: bool) -> bool:
+    """The files of release folder ``src`` written to ``dest`` (cleared
+    first), each read without following a link, with the manifest when
+    asked; False when ``src`` holds no release."""
+    manifest = releases.read_manifest(src)
+    if manifest is None:
+        return False
+    agents_root, dest_rel = releases.agents_rel(dest)
+    safe_fs.rmtree_beneath(agents_root, dest_rel, missing_ok=True)
+    for name in sorted(manifest["files"]):
+        data = releases.read_release_file(src, name)
+        if data is None:
+            continue
+        safe_fs.atomic_write_beneath(agents_root, f"{dest_rel}/{name}", data,
+                                     mode=releases.RELEASE_FILE_MODE, mkdirs=True, fsync=False)
+    if with_manifest:
+        text = releases.read_tree_file(src, releases.MANIFEST_NAME, max_size=releases.MANIFEST_MAX_BYTES)
+        safe_fs.atomic_write_beneath(agents_root, f"{dest_rel}/{releases.MANIFEST_NAME}", text,
+                                     mode=releases.RELEASE_FILE_MODE, mkdirs=True, fsync=False)
+    return True
+
+
+def _set_base(follow: dict, row: dict, source: dict) -> None:
+    """Keep the source's release the lineage stands at as the copy's base
+    (``follow["base"]``, its number); none when that release is gone."""
+    n = int(follow.get("release") or 0)
+    try:
+        if n and _copy_release(releases.app_release_dir(source) / str(n), _base_dir(row), with_manifest=True):
+            follow["base"] = n
+            return
+    except (OSError, releases.ReleaseDamaged):
+        logger.warning("App %s: the source's release %d was not kept as the merge base", row.get("slug"), n)
+    follow.pop("base", None)
+    releases.remove_tree(_base_dir(row))
 
 
 def _display(agent: str) -> str:
     return str((agent_store.get_agent(agent) or {}).get("display_name") or agent)
+
+
+def merge_request(row: dict, source_name: str, release: int, path: str,
+                  base_release: int = 0, base_path: str = "") -> str:
+    """What the agent is asked to merge a staged release: the one writer of
+    the request the card sends or hands the person to copy. With the kept
+    base, the release the copy stands at, unpacked beside it."""
+    ask = (f"Merge release {release} of {source_name}’s app, unpacked at {path}, into the app at "
+           f"/{row['rel_path']} and deploy one release.")
+    if not base_release or not base_path:
+        return ask
+    return (f"{ask} Release {base_release}, the one this app stands at, is at {base_path}: compare the two "
+            f"to see what changed there. Their buttons name {source_name}’s tasks, so keep this app’s own.")
 
 
 def _source_row(follow: dict) -> dict | None:
@@ -171,6 +267,8 @@ def state(row: dict) -> dict | None:
     follow = parse(row)
     if not follow:
         return None
+    if is_catalog(follow):
+        return catalog_source.state(row, follow) if catalog_source is not None else None
     source = _source_row(follow)
     out: dict[str, Any] = {
         "source": {"agent": follow["agent"], "agent_name": _display(follow["agent"]), "slug": follow["slug"],
@@ -178,6 +276,22 @@ def state(row: dict) -> dict | None:
                    "held_release": 0},
         "update": None,
     }
+    waiting_prompts = (follow.get("pending") or {}).get("prompts") or {}
+    if waiting_prompts:
+        # The tasks' names alone: the words go only to a person who may
+        # manage the copy, and the dashboard's list builds them for its own
+        # viewer (``prompt_lines``). Any session of the agent reads this.
+        out["source"]["pending_prompts"] = sorted(
+            str((task_store.get_dynamic_task(t) or {}).get("name") or t) for t in waiting_prompts)
+    if (source is not None and task_store.canonical_manifest(source) != "[]"
+            and task_store.app_actions_approved(source)):
+        # Who approved the source's buttons, and when; shown only while that
+        # approval stands and there are buttons to approve (a release with
+        # the same manifest goes live with no person, so it never names a
+        # release's approver).
+        approver = task_store.get_user(source.get("approved_by") or "") or {}
+        out["source"]["approved_by_name"] = (approver.get("display_name") or approver.get("name") or "")
+        out["source"]["approved_at"] = source.get("actions_approved_at") or ""
     if source is None:
         return out
     changed = False
@@ -187,13 +301,21 @@ def state(row: dict) -> dict | None:
         # A purge and a re-pin under the same slug numbered the releases from
         # one again: the lineage starts over from where both stand now.
         follow = {"id": source["id"], "agent": follow["agent"], "username": follow.get("username") or "",
-                  "slug": follow["slug"], "release": source_current, "copy_release": copy_current}
+                  "slug": follow["slug"], "release": source_current, "copy_release": copy_current,
+                  **({"seeded": follow["seeded"]} if follow.get("seeded") else {})}
         changed = True
     pending = follow.get("pending")
     if pending:
         if copy_current >= int(pending["release"]):
-            follow.update(release=int(pending["source_release"]), copy_release=int(pending["release"]))
+            # A release that was not the tree its take wrote is the source's
+            # release with changes of its own: the next one is a merge.
+            follow.update(release=int(pending["source_release"]),
+                          copy_release=0 if pending.get("changed") else int(pending["release"]))
             follow.pop("pending")
+            if pending.get("prompts"):
+                # The approval that took the release live applies them
+                # (``on_live``); a list read that settles first hands them on.
+                follow["prompts_due"] = {"release": int(pending["release"]), "prompts": pending["prompts"]}
             changed = True
         elif int(row.get("pending_release") or 0) != int(pending["release"]):
             # Rejected (the reject path put the live files back), or replaced
@@ -216,13 +338,14 @@ def state(row: dict) -> dict | None:
             changed = True
     staged = follow.get("staged")
     if staged and copy_current > int(staged["above"]):
-        # The first copy release past the staging is the merge; a later one
-        # is the copy's own work again.
-        merged = min((n for n in releases.release_numbers(row) if n > int(staged["above"])), default=copy_current)
-        follow.update(release=int(staged["release"]), copy_release=merged)
+        # The merge holds the copy's own changes beside the source's release:
+        # the next release is a merge again, from this one as its base.
+        follow.update(release=int(staged["release"]), copy_release=0)
         follow.pop("staged")
         staged = None
         changed = True
+    if changed and int(follow.get("base") or 0) != int(follow.get("release") or 0):
+        _set_base(follow, row, source)
     if changed:
         _write(row["id"], follow)
     out["source"]["release"] = int(follow.get("release") or 0)
@@ -234,6 +357,12 @@ def state(row: dict) -> dict | None:
         # over again (nothing reached the agent by the press itself).
         out["update"] = {"release": source_current, "mode": MODE_ASKED,
                          "path": "/" + staged_dir(row, source_current)[0]}
+        if staged.get("base"):
+            out["update"]["base_release"] = int(staged["base"])
+            out["update"]["base_path"] = "/" + staged_dir(row, int(staged["base"]), base=True)[0]
+        out["update"]["ask"] = merge_request(
+            row, out["source"]["agent_name"], source_current, out["update"]["path"],
+            out["update"].get("base_release", 0), out["update"].get("base_path", ""))
         return out
     if staged or releases.highest_number(row) > int(follow.get("copy_release") or 0):
         mode = MODE_MERGE
@@ -247,21 +376,31 @@ def state(row: dict) -> dict | None:
 
 
 def may_manage(row: dict, u) -> bool:
-    """A shared row: editor or above on its agent; a personal row: its
-    owner; an admin always."""
-    if u.is_admin:
-        return True
+    """Who stops a row's following: whoever presses its moves
+    (``may_move``), and an admin always."""
+    return bool(u.is_admin) or may_move(row, u)
+
+
+def may_move(row: dict, u) -> bool:
+    """Who presses Update, Merge and Send with ``row`` on either side of
+    the move: a shared row's editors and above (an admin is one); a
+    personal row's owner alone, an admin included, since a move onto a
+    person's own app makes tasks in that person's own scope, and a person's
+    own app is read into another app only by its owner's press."""
     if row.get("username"):
         return (row.get("owner_sub") or "") == (u.acting_sub or u.sub)
     return bool(u.can_edit_agent(row.get("agent") or ""))
 
 
 def may_take(row: dict, u) -> bool:
-    """The same rule on the source side of the row's lineage; False when
-    the row follows nothing or the source is gone."""
+    """Whether the card offers ``u`` the moves: ``may_move`` on both sides
+    of the row's lineage; False when the row follows nothing or the source
+    is gone."""
     follow = parse(row)
+    if is_catalog(follow):
+        return catalog_source is not None and bool(catalog_source.may_take(row, u))
     source = _source_row(follow) if follow else None
-    return source is not None and may_manage(source, u)
+    return source is not None and may_move(row, u) and may_move(source, u)
 
 
 def _sides(row: dict, u) -> tuple[dict, dict]:
@@ -271,16 +410,17 @@ def _sides(row: dict, u) -> tuple[dict, dict]:
     source = _source_row(follow)
     if source is None or not agent_store.get_agent(follow["agent"]):
         raise FollowRefused(409, SOURCE_GONE)
-    if not may_manage(row, u):
+    if not may_move(row, u):
         raise FollowRefused(403, needs_role(row))
-    if not may_manage(source, u):
+    if not may_move(source, u):
         raise FollowRefused(403, needs_role(source, side=_display(follow["agent"])))
     return follow, source
 
 
 def needs_role(row: dict, side: str = "") -> str:
-    """The refusal for a person who may not manage ``row``: a personal row
-    is its owner's alone, a shared row needs editor or above. ``side`` names
+    """The refusal for a person who may not move ``row`` or stop its
+    following: a personal row is its owner's alone, a shared row needs
+    editor or above. ``side`` names
     the source's agent when the row is the source."""
     if side:
         return (SOURCE_NEEDS_OWNER if row.get("username") else SOURCE_NEEDS_EDITOR).format(source=side)
@@ -383,8 +523,9 @@ def _bound_tasks(row: dict) -> dict[str, str]:
             if isinstance(a, dict) and a.get("task_id")}
 
 
-def _seeded_tasks(agent: str, slug: str) -> set[str]:
-    mark = f"bundle:{slug}"
+def _seeded_tasks(agent: str, mark: str) -> set[str]:
+    """The tasks seeded on ``agent`` under ``mark`` (``bundle:<slug>`` for a
+    release another agent's app sent, a catalog copy's own mark)."""
     return {t["id"] for t in task_store.list_dynamic_tasks(agent=agent) if t.get("community_template") == mark}
 
 
@@ -404,13 +545,41 @@ def _refused_words(out: dict) -> str:
     return str(render.get("summary") or "the release did not pass its checks")[:240]
 
 
-async def _put(target: dict, source_row: dict, release_dir: Path) -> tuple[int, list[str]]:
+async def _put(target: dict, source_row: dict, release_dir: Path) -> tuple[int, list[str], bool]:
     """``source_row``'s release at ``release_dir`` onto ``target``'s key,
-    held for a person: the target's working folder snapshotted first and put
-    back (with the tasks the import seeded removed) when the deploy refuses.
-    Returns the release number cut and the tasks its new buttons seeded (a
-    later rejection removes them); raises ``FollowRefused`` with the
-    reason."""
+    held for a person (``put_folder``). Returns the release number cut, the
+    tasks its new buttons seeded (a later rejection removes them) and whether
+    the release is not the tree the import wrote; raises ``FollowRefused``
+    with the reason."""
+    slug = target["slug"]
+    try:
+        data, _blueprint = await asyncio.to_thread(app_blueprints.export_bundle, source_row, release_dir=release_dir)
+        folder, blueprint = await asyncio.to_thread(app_blueprints.read_bundle, data)
+    except (app_blueprints.BlueprintError, app_deploy.DeployError) as exc:
+        raise FollowRefused(409, _sentence(str(exc))) from exc
+    try:
+        n, seeded, _status, changed = await put_folder(
+            target, folder, mark=f"bundle:{slug}", tasks=blueprint.get("tasks") or [],
+            origin=app_blueprints.clean_origin(blueprint) or ("", ""))
+    finally:
+        await asyncio.to_thread(shutil.rmtree, folder, True)
+    return n, seeded, changed
+
+
+async def put_folder(target: dict, folder: Path, *, mark: str, tasks: list[dict], origin: tuple[str, str],
+                     hold: bool = True, **live: Any) -> tuple[int, list[str], str, bool]:
+    """The take's core: the files of ``folder`` onto ``target``'s key, the
+    copy's data, dotfiles and ``node_modules`` left alone, a button the copy
+    binds keeping its task; the target's working folder snapshotted first and
+    put back (with the tasks the import seeded removed) when the deploy
+    refuses. ``hold``: the release waits for a person whatever its manifest
+    says; otherwise ``live`` carries the import's ``approve_as``,
+    ``consent_tree``, ``consent_server``, ``template_ref`` and ``triggers``
+    (a catalog copy's consent). Returns the release number, the tasks its new
+    buttons seeded, the deploy's status and whether the release waits because
+    it is not the tree the import wrote (its caller writes its marker as for
+    any release that waits, and answers ``TAKE_FOLDER_CHANGED``); raises
+    ``FollowRefused``."""
     agent, username, slug = target["agent"], target.get("username") or "", target["slug"]
     # A release already waiting there would be replaced by this one (the
     # deploy supersedes it) and lost with its files: the move waits for it.
@@ -422,34 +591,26 @@ async def _put(target: dict, source_row: dict, release_dir: Path) -> tuple[int, 
     except (OSError, releases.ReleaseInvalid) as exc:
         logger.exception("App %s: the working folder could not be snapshotted", slug)
         raise FollowRefused(409, NOT_READ) from exc
-    before = await asyncio.to_thread(_seeded_tasks, agent, slug)
+    before = await asyncio.to_thread(_seeded_tasks, agent, mark)
     keep = _bound_tasks(target)
     reason = ""
     out: dict = {}
     try:
-        data, _blueprint = await asyncio.to_thread(app_blueprints.export_bundle, source_row, release_dir=release_dir)
-        folder, blueprint = await asyncio.to_thread(app_blueprints.read_bundle, data)
-    except (app_blueprints.BlueprintError, app_deploy.DeployError) as exc:
-        await asyncio.to_thread(releases.remove_tree, backup)
-        raise FollowRefused(409, _sentence(str(exc))) from exc
-    try:
         out = await app_blueprints.import_folder(
-            agent, username, target.get("owner_sub"), slug, folder,
-            template_slug=f"bundle:{slug}", tasks=blueprint.get("tasks") or [],
-            origin=app_blueprints.clean_origin(blueprint) or ("", ""),
-            voids_approval=False, replace=False, hold=True, keep_tasks=keep)
+            agent, username, target.get("owner_sub"), slug, folder, template_slug=mark, tasks=tasks,
+            origin=origin, voids_approval=False, replace=False, hold=hold, keep_tasks=keep,
+            **({} if hold else live))
     except (app_blueprints.BlueprintError, app_deploy.DeployError) as exc:
         reason = str(exc)
     except Exception:
         reason = "the release could not be put in place"
         logger.exception("App %s: the follow import failed", slug)
-    finally:
-        await asyncio.to_thread(shutil.rmtree, folder, True)
     status = str(out.get("status") or "")
-    if reason or status != app_deploy.RESULT_PENDING_APPROVAL:
+    landed = (app_deploy.RESULT_PENDING_APPROVAL,) if hold else (app_deploy.RESULT_PENDING_APPROVAL, app_deploy.RESULT_OK)
+    if reason or status not in landed:
         restored = await _restore(target, backup)
         await _push(target)
-        after = await asyncio.to_thread(_seeded_tasks, agent, slug)
+        after = await asyncio.to_thread(_seeded_tasks, agent, mark)
         for task_id in after - before:
             await asyncio.to_thread(task_store.delete_dynamic_task, task_id)
         text = _sentence(reason or _refused_words(out))
@@ -461,8 +622,8 @@ async def _put(target: dict, source_row: dict, release_dir: Path) -> tuple[int, 
         await asyncio.to_thread(releases.remove_tree, backup)
         raise FollowRefused(409, text)
     await asyncio.to_thread(releases.remove_tree, backup)
-    seeded = sorted(await asyncio.to_thread(_seeded_tasks, agent, slug) - before)
-    return int(out.get("release") or 0), seeded
+    seeded = sorted(await asyncio.to_thread(_seeded_tasks, agent, mark) - before)
+    return int(out.get("release") or 0), seeded, status, out.get("folder_changed") is True
 
 
 def _sentence(text: str) -> str:
@@ -482,6 +643,10 @@ def refusal(row: dict, u, move: str) -> FollowRefused | None:
     """Why ``take`` (``MODE_UPDATE``), ``stage_merge`` (``MODE_MERGE``) or
     ``send_back`` (``MOVE_SEND``) would refuse now, or None: the draw-time
     check of a card and the move's own first step. Synchronous."""
+    if is_catalog(parse(row)):
+        if catalog_source is None:
+            return FollowRefused(409, NOT_FOLLOWING)
+        return catalog_source.refusal(row, u, move)
     try:
         follow, source = _sides(row, u)
     except FollowRefused as exc:
@@ -526,38 +691,231 @@ async def _checked(row: dict, u, move: str) -> tuple[dict, dict, dict]:
     return row, follow, source
 
 
+async def replace(row: dict, u) -> dict:
+    """A catalog copy's "Replace with the catalog's version": the catalog's
+    version over an edited copy, held for a person; the copy's own releases
+    stay for a roll back."""
+    if not is_catalog(parse(row)) or catalog_source is None:
+        raise FollowRefused(409, NOT_FOLLOWING)
+    return await catalog_source.take(row, u, replace=True)
+
+
 async def take(row: dict, u) -> dict:
     """The source's live release onto the copy (the "Update to release N"
     click): the checks, the snapshot, the import held for approval, the
     ``pending`` marker. The answer carries ``release`` (the copy's new
     number), ``source_release`` and ``text``."""
+    if is_catalog(parse(row)) and catalog_source is not None:
+        return await catalog_source.take(row, u)
     async with _locked(row["id"]):
         row, follow, source = await _checked(row, u, MODE_UPDATE)
         update = (await asyncio.to_thread(state, row) or {})["update"]
         live = await asyncio.to_thread(_live_dir, source)
         if live is None or not update:
             raise FollowRefused(409, NO_UPDATE.format(source=_display(follow["agent"])))
-        n, seeded = await _put(row, source, live)
-        follow = dict(parse(row) or follow)
+        n, seeded, changed = await _put(row, source, live)
+        fresh = await run_db(task_store.get_app, row["id"]) or row
+        follow = dict(parse(fresh) or follow)
+        prompts, kept = await asyncio.to_thread(_prompt_changes, fresh, follow, live)
         follow["pending"] = {"release": n, "source_release": update["release"], "tree": _cut_tree(row, n),
-                             "tasks": seeded}
+                             "tasks": seeded, **({"prompts": prompts} if prompts else {}),
+                             **({"changed": True} if changed else {})}
         await asyncio.to_thread(_write, row["id"], follow)
+        if changed:
+            return {"release": n, "source_release": update["release"], "text": TAKE_FOLDER_CHANGED}
         text = (f'Release {n} of "{row.get("title") or row["slug"]}" waits for approval here. It carries release '
                 f"{update['release']} of {_display(follow['agent'])}'s app. The app's data stays.")
+        for name in kept:
+            text += f" Your change to the task {name} is kept."
         return {"release": n, "source_release": update["release"], "text": text}
 
 
-def staged_dir(row: dict, release: int) -> tuple[str, Path]:
-    """Where a merge unpacks the source's release: beside the copy's folder,
-    under a name no slug can take (a dot is no slug character)."""
-    rel = f"{layout.scope_workspace(row.get('username') or '')}/apps/{row['slug']}.source-r{release}"
+def _prompt_changes(row: dict, follow: dict, live: Path) -> tuple[dict[str, str], list[str]]:
+    """The new prompts the release the copy takes brings for the copy's own
+    tasks: those of the tasks its own ``app.json`` names (``live``, the
+    source's live release, never the source row's manifest, which may be a
+    waiting release's), as the source's tasks read at the press. Each is
+    ``{task_id: prompt}`` for a task whose prompt is still the one it was
+    seeded with, and the names of those a person changed, which keep theirs.
+    A copy with no ``seeded`` record keeps every prompt, as before."""
+    seeded = follow.get("seeded") or {}
+    if not seeded:
+        return {}, []
+    try:
+        doc = app_deploy.read_app_json(live)
+        items, _actions = app_blueprints._task_items(doc.get("actions") or [])
+    except (app_blueprints.BlueprintError, app_deploy.DeployError, ValueError):
+        return {}, []
+    bound = _bound_tasks(row)
+    prompts: dict[str, str] = {}
+    kept: list[str] = []
+    for item in items:
+        task_id = bound.get(str(item.get("slug") or ""))
+        new = str(item.get("prompt") or "").strip()
+        if not task_id or task_id not in seeded:
+            continue
+        task = task_store.get_dynamic_task(task_id) or {}
+        current = str(task.get("prompt") or "").strip()
+        if new == current:
+            continue
+        if prompt_hash(current) == seeded[task_id]:
+            prompts[task_id] = new
+        else:
+            kept.append(str(task.get("name") or item.get("slug") or task_id))
+    return prompts, kept
+
+
+def may_change_task(sub: str, task: dict) -> bool:
+    """Whether the person ``sub`` may change ``task`` by the task's own rule
+    (``auth.automations``: a person's own task is theirs alone, an admin
+    included). Synchronous."""
+    from auth import automations
+    from auth.providers import user_context_for_sub
+    u = user_context_for_sub(sub) if sub else None
+    if u is None:
+        return False
+    row = automations.row_of(automations.TASK, task)
+    return not automations.refusal(u, automations.TASK, row, automations.USE, reach=(row.agent,))
+
+
+def _task_person(task: dict) -> str:
+    """Who changes ``task`` by its own rule, as a sentence names them: its
+    person for a person's own task; for the agent's, the editor who made it
+    and the agent's managers, or the managers alone for a task no person
+    made (a seeded one)."""
+    maker = task_store.get_user(str(task.get("created_by") or "")) or {}
+    name = str(maker.get("display_name") or maker.get("name") or "")
+    if (task.get("scope") or "user") == "user":
+        return name or "its person"
+    return f"{name} or a manager of the agent" if name else "a manager of the agent"
+
+
+def kept_sentence(task: dict, *, changed: bool) -> str:
+    """Why a task keeps its prompt at a copy's approval."""
+    name = str(task.get("name") or task.get("id") or "")
+    if changed:
+        return f"Your change to the task {name} is kept."
+    return f"The task {name} keeps its prompt. Only {_task_person(task)} changes it."
+
+
+def prompt_lines(follow: dict, prompts: dict[str, str], viewer: str = "") -> list[dict]:
+    """What the copy's card shows of the prompts a waiting release brings:
+    each task's name, its prompt now and the one it gets, and ``kept`` with
+    the sentence when it keeps its own (a person changed it since the
+    press, or ``viewer`` may not change it). Synchronous."""
+    seeded = follow.get("seeded") or {}
+    out = []
+    for task_id, new in prompts.items():
+        task = task_store.get_dynamic_task(task_id) or {}
+        if not task:
+            continue
+        old = str(task.get("prompt") or "").strip()
+        line = {"name": str(task.get("name") or task_id), "old": old, "new": str(new)}
+        if prompt_hash(old) != seeded.get(task_id):
+            line["kept"] = kept_sentence(task, changed=True)
+        elif viewer and not may_change_task(viewer, task):
+            line["kept"] = kept_sentence(task, changed=False)
+        out.append(line)
+    return sorted(out, key=lambda x: x["name"])
+
+
+async def on_live(row: dict, n: int, approver: str = "") -> list[str]:
+    """After release ``n`` of a copy went live through ``approver``'s
+    approval: the prompts the release brought for the copy's tasks are
+    written now, through the owner of task edits, and their hashes move.
+    A task keeps its prompt when a person changed it since the press, or
+    when the approver may not change that task by its own rule; the answer
+    is those sentences. Until then the copy's buttons fire the prompts the
+    copy approved."""
+    from services.scheduler import scheduler
+    follow = parse(await run_db(task_store.get_app, row["id"]) or row)
+    if not follow:
+        return []
+    pending = follow.get("pending") or {}
+    due = follow.get("prompts_due") or {}
+    prompts = (pending.get("prompts") if int(pending.get("release") or 0) == n else None) or (
+        due.get("prompts") if int(due.get("release") or 0) == n else None)
+    if not prompts:
+        return []
+    seeded = dict(follow.get("seeded") or {})
+    said: list[str] = []
+    for task_id, prompt in prompts.items():
+        task = await run_db(task_store.get_dynamic_task, task_id) or {}
+        if not task:
+            continue
+        changed = prompt_hash(str(task.get("prompt") or "").strip()) != seeded.get(task_id)
+        if changed or not await asyncio.to_thread(may_change_task, approver, task):
+            said.append(kept_sentence(task, changed=changed))
+            continue
+        ok, err = await scheduler.update_dynamic_task(task_id, {"prompt": prompt})
+        if ok:
+            seeded[task_id] = prompt_hash(prompt)
+        else:
+            logger.warning("App %s: the prompt of task %s was not updated: %s", row.get("slug"), task_id, err)
+    follow = dict(parse(await run_db(task_store.get_app, row["id"]) or row) or follow)
+    follow["seeded"] = seeded
+    follow.pop("prompts_due", None)
+    if follow.get("pending"):
+        follow["pending"].pop("prompts", None)
+    await asyncio.to_thread(_write, row["id"], follow)
+    return said
+
+
+def staged_dir(row: dict, release: int, *, base: bool = False) -> tuple[str, Path]:
+    """Where a merge unpacks the source's release (``base``: the release the
+    copy stands at): beside the copy's folder, under a name no slug can take
+    (a dot is no slug character)."""
+    kind = "source-base-r" if base else "source-r"
+    rel = f"{layout.scope_workspace(row.get('username') or '')}/apps/{row['slug']}.{kind}{release}"
     return rel, path_confinement.join_under(config.get_agent_dir(row["agent"]), rel)
+
+
+def _stagings(row: dict) -> list[Path]:
+    """The copy's staged source folders beside its own: the names a merge
+    makes (``<slug>.source-r<N>``, ``<slug>.source-base-r<N>``) and no other,
+    listed beneath the agent's folder: a link is never listed or followed."""
+    _rel, first = staged_dir(row, 0)
+    apps = first.parent
+    made = re.compile(rf"^{re.escape(row['slug'])}\.(source(-base)?-r\d+|catalog-(base|v[0-9][0-9A-Za-z.+-]*))$")
+    folders, _files = releases.entries(apps)
+    return sorted(apps / name for name in folders if made.match(name))
+
+
+def _files_in(folder: Path) -> list[str]:
+    """Every file beneath ``folder``, relative to it, walked beneath the
+    agents' folder with no link followed; a folder that cannot be read
+    lists what was read before it."""
+    root, base = releases.agents_rel(folder)
+    out: list[str] = []
+    with contextlib.suppress(OSError):
+        for step in safe_fs.walk_beneath(root, base, onerror=lambda _exc: None):
+            rel_root = step.rel[len(base):].lstrip("/")
+            out.extend(f"{rel_root}/{name}" if rel_root else name for name in step.files)
+    return out
+
+
+async def drop_folder(agent: str, folder: Path) -> None:
+    """``folder`` gone: its files through ``delete_files``, then what stays
+    of it beneath the agents tree. A folder not there is no error."""
+    rels = await asyncio.to_thread(_files_in, folder)
+    await delete_files(agent, folder, rels)
+    agents_root, rel = releases.agents_rel(folder)
+    with contextlib.suppress(OSError):
+        await asyncio.to_thread(safe_fs.rmtree_beneath, agents_root, rel, missing_ok=True)
+
+
+async def _drop_stagings(row: dict) -> None:
+    for folder in await asyncio.to_thread(_stagings, row):
+        await drop_folder(row["agent"], folder)
 
 
 async def stage_merge(row: dict, u) -> dict:
     """The source's live release unpacked beside the copy's files for the
     agent to merge (the "Ask the agent to merge" click); the ``staged``
-    marker. The answer carries ``release``, ``path`` and ``text``."""
+    marker. The answer carries ``release``, ``path``, ``text`` (the notice)
+    and ``ask`` (the request for the agent, ``merge_request``)."""
+    if is_catalog(parse(row)) and catalog_source is not None:
+        return await catalog_source.stage_merge(row, u)
     async with _locked(row["id"]):
         row, follow, source = await _checked(row, u, MODE_MERGE)
         update = (await asyncio.to_thread(state, row) or {})["update"]
@@ -566,38 +924,46 @@ async def stage_merge(row: dict, u) -> dict:
             raise FollowRefused(409, NO_UPDATE.format(source=_display(follow["agent"])))
         release = int(update["release"])
         rel, target = staged_dir(row, release)
+        # Older stagings go first, through the files' own delete, so a
+        # computer holding the folder drops them too; never inside state(),
+        # which runs on every list read while the agent may be merging.
+        await _drop_stagings(row)
 
-        def _unpack() -> None:
-            manifest = releases.read_manifest(live)
-            if manifest is None:
+        follow = dict(parse(row) or follow)
+        base = int(follow.get("base") or 0)
+        base_rel, base_target = staged_dir(row, base, base=True)
+
+        def _unpack() -> bool:
+            if not _copy_release(live, target, with_manifest=False):
                 raise FollowRefused(409, NO_UPDATE.format(source=_display(follow["agent"])))
-            agents_root, dest_rel = releases.agents_rel(target)
-            safe_fs.rmtree_beneath(agents_root, dest_rel, missing_ok=True)
-            for name in sorted(manifest["files"]):
-                data = releases.read_release_file(live, name)
-                if data is None:
-                    continue
-                safe_fs.atomic_write_beneath(agents_root, f"{dest_rel}/{name}", data,
-                                             mode=releases.RELEASE_FILE_MODE, mkdirs=True, fsync=False)
+            # The release the copy stands at, when it was kept: the agent
+            # compares the two to see what the source changed.
+            return bool(base) and _copy_release(_base_dir(row), base_target, with_manifest=False)
 
         try:
-            await asyncio.to_thread(_unpack)
+            with_base = await asyncio.to_thread(_unpack)
         except (OSError, releases.ReleaseDamaged) as exc:
             raise FollowRefused(409, "The source's release could not be unpacked here. Try again.") from exc
         from services.infra import file_bookkeeping
-        try:
-            await file_bookkeeping.push_tree_write(row["agent"], target, config.get_agent_dir(row["agent"]),
-                                                   writer="app-follow")
-        except Exception:
-            logger.exception("App %s: workspace push failed (continuing)", row.get("slug"))
-        follow = dict(parse(row) or follow)
-        follow["staged"] = {"release": release, "above": releases.highest_number(row)}
+        for folder in (target, base_target) if with_base else (target,):
+            try:
+                await file_bookkeeping.push_tree_write(row["agent"], folder, config.get_agent_dir(row["agent"]),
+                                                       writer="app-follow")
+            except Exception:
+                logger.exception("App %s: workspace push failed (continuing)", row.get("slug"))
+        follow["staged"] = {"release": release, "above": releases.highest_number(row),
+                            **({"base": base} if with_base else {})}
         await asyncio.to_thread(_write, row["id"], follow)
         # The paths as the agent's own session names them.
         title = row.get("title") or row["slug"]
         text = (f"Release {release} of {_display(follow['agent'])}'s app is unpacked at /{rel}. Tell the agent "
                 f'to merge it into the app "{title}" at /{row["rel_path"]} and deploy one release.')
-        return {"release": release, "path": "/" + rel, "text": text}
+        out: dict[str, Any] = {"release": release, "path": "/" + rel, "text": text}
+        if with_base:
+            out.update(base_release=base, base_path="/" + base_rel)
+        out["ask"] = merge_request(row, _display(follow["agent"]), release, out["path"],
+                                   out.get("base_release", 0), out.get("base_path", ""))
+        return out
 
 
 async def send_back(row: dict, u) -> dict:
@@ -606,6 +972,8 @@ async def send_back(row: dict, u) -> dict:
     marker on the copy and the source's note for its reject path. The
     answer carries ``release`` (the number cut on the source) and ``text``."""
     known = parse(await run_db(task_store.get_app, row["id"]) or row)
+    if is_catalog(known):
+        raise FollowRefused(409, catalog_source.SEND_REFUSED if catalog_source is not None else NOT_FOLLOWING)
     target = await asyncio.to_thread(_source_row, known) if known else None
     async with _locked(row["id"], (target or {}).get("id") or ""):
         row, follow, source = await _checked(row, u, MOVE_SEND)
@@ -613,7 +981,7 @@ async def send_back(row: dict, u) -> dict:
         live = await asyncio.to_thread(_live_dir, row)
         if live is None:
             raise FollowRefused(409, NOTHING_TO_SEND)
-        n, seeded = await _put(source, row, live)
+        n, seeded, changed = await _put(source, row, live)
         follow["sent"] = {"release": n, "copy_release": releases.current_number(row)}
         await asyncio.to_thread(_write, row["id"], follow)
         note = {"release": n, "copy": row["id"], "tree": _cut_tree(source, n), "tasks": seeded}
@@ -622,6 +990,8 @@ async def send_back(row: dict, u) -> dict:
             root, rel = releases.agents_rel(_note_path(source))
             safe_fs.atomic_write_beneath(root, rel, json.dumps(note).encode("utf-8"), mkdirs=True, fsync=False)
         await asyncio.to_thread(_note)
+        if changed:
+            return {"release": n, "text": TAKE_FOLDER_CHANGED}
         return {"release": n, "text": f"Release {n} of {_display(follow['agent'])}'s app waits for approval there."}
 
 

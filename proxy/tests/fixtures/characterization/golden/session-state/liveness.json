@@ -1,0 +1,127 @@
+{
+ "steps": [
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-unknown",
+   "starting": false,
+   "step": "an id nothing marks"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "",
+   "starting": false,
+   "step": "the empty id, marked every way"
+  },
+  {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "sid": "live-a",
+   "starting": true,
+   "step": "starting, a large ttl"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-a",
+   "starting": false,
+   "step": "its start cleared"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-b",
+   "starting": false,
+   "step": "starting, a ttl below zero"
+  },
+  {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "sid": "live-b",
+   "starting": true,
+   "step": "marked again with a large ttl"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-b",
+   "starting": false,
+   "step": "marked again below zero: the later mark wins"
+  },
+  {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "sid": "live-c",
+   "starting": false,
+   "step": "closing, the default window"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-d",
+   "starting": false,
+   "step": "closing, a ttl below zero"
+  },
+  {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "sid": "live-e",
+   "starting": false,
+   "step": "closing, a large ttl"
+  },
+  {
+   "held": false,
+   "live": true,
+   "refusal": "",
+   "sid": "live-f",
+   "starting": false,
+   "step": "closing after a past start"
+  },
+  {
+   "held": true,
+   "live": true,
+   "refusal": "",
+   "sid": "live-g",
+   "starting": false,
+   "step": "held by the headless pool"
+  },
+  {
+   "held": true,
+   "live": true,
+   "refusal": "",
+   "sid": "live-g",
+   "starting": false,
+   "step": "held, with a start already past"
+  },
+  {
+   "held": false,
+   "live": false,
+   "refusal": "not live",
+   "sid": "live-g",
+   "starting": false,
+   "step": "the headless entry cleared"
+  },
+  {
+   "refusal": [
+    "not live",
+    "not live"
+   ],
+   "step": "a token whose sid is no string"
+  }
+ ],
+ "windows": {
+  "CLOSING_WINDOW_S": 30.0,
+  "READOPT_MARK_TTL_S": 180.0
+ }
+}

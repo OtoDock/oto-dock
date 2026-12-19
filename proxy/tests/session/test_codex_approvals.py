@@ -90,10 +90,10 @@ def test_exec_legacy_joins_array_command():
 
 def test_exec_v2_uses_unwrapped_command_actions():
     """0.120.0 sends `command` as the `bash -lc '<inner>'` wrapper PLUS the
-    unwrapped inner in `commandActions[].command` (verified live). The bridge
-    must hand decide_tool_permission the INNER command so the bash policy sees
-    `curl` (extended tier → prompts) — NOT the outer `bash`, which isn't
-    allow-listed and would hard-deny the call WITHOUT ever prompting."""
+    unwrapped inner in `commandActions[].command`. The bridge must hand
+    decide_tool_permission the INNER command so the bash policy sees `curl`
+    (extended tier → prompts) — NOT the outer `bash`, which isn't allow-listed
+    and would hard-deny the call WITHOUT ever prompting."""
     tn, ti = approval_to_tool(
         "item/commandExecution/requestApproval",
         {
@@ -118,6 +118,28 @@ def test_exec_unwraps_bash_lc_string_fallback():
         {"command": "/bin/bash -lc 'git push origin main'", "cwd": "/work"},
     )
     assert ti["command"] == "git push origin main"
+
+
+def test_exec_wrapper_naming_sh_reaches_the_check_whole():
+    """A wrapper of ``sh``, ``dash`` or ``ash`` is the command the check is
+    handed, its shell named: the check reads a string handed to one of them
+    as that shell's too. The command matched with the hook's card stays the
+    inner one, and a ``bash`` or ``zsh`` wrapper is unwrapped as before."""
+    for shell in ("/bin/sh", "dash", "/usr/bin/ash"):
+        wrapper = f"{shell} -lc '((cat x))'"
+        _, ti = approval_to_tool(
+            "item/commandExecution/requestApproval",
+            {"command": wrapper, "cwd": "/work", "commandActions": [{"command": "((cat x))"}]},
+        )
+        assert ti["command"] == wrapper
+        assert ti["_codex_command"] == "((cat x))"
+    for shell in ("/bin/bash", "/bin/zsh", "zsh"):
+        for actions in ([{"command": "((cat x))"}], None):
+            params = {"command": f"{shell} -lc '((cat x))'", "cwd": "/work"}
+            if actions:
+                params["commandActions"] = actions
+            _, ti = approval_to_tool("item/commandExecution/requestApproval", params)
+            assert ti["command"] == ti["_codex_command"] == "((cat x))"
 
 
 def test_exec_multiple_command_actions_joined():
@@ -245,13 +267,13 @@ def test_v2_command_decision_enum():
 
 
 def test_v2_command_deny_always_declines_never_cancels():
-    # The real daemon advertises only accept-variants + "cancel" (verified live:
-    # ['accept', {acceptWithExecpolicyAmendment: …}, 'cancel']) — it does NOT list
-    # a continue-style deny. A per-command Deny MUST send "decline" (reject this
+    # The real daemon advertises only accept-variants + "cancel" (['accept',
+    # {acceptWithExecpolicyAmendment: …}, 'cancel']) — it does NOT list a
+    # continue-style deny. A per-command Deny MUST send "decline" (reject this
     # command, CONTINUE the turn), never the advertised "cancel" (which aborts the
-    # whole turn — the model gets no rejection and stops). Verified live: decline →
-    # model talks back; cancel → 0 further events. So the decision must NOT depend
-    # on availableDecisions for the deny path.
+    # whole turn — the model gets no rejection and stops). The difference: decline
+    # → model talks back; cancel → 0 further events. So the decision must NOT
+    # depend on availableDecisions for the deny path.
     real = {"availableDecisions": ["accept",
                                     {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["curl"]}},
                                     "cancel"]}
@@ -362,7 +384,7 @@ def test_auto_runs_on_codexs_reviewer_every_other_mode_on_the_bridge():
     crossings go to the reviewer, never to a card. Every other mode keeps
     the sandbox's policy and the bridge (a person through the platform);
     the PreToolUse hook judges every call in every mode, so no mode needs
-    the retired ``untrusted`` policy (HOOKS.md "Codex chats")."""
+    the retired ``untrusted`` policy."""
     from core.layers.codex.codex_approvals import (
         approval_policy,
         approvals_reviewer,
@@ -597,11 +619,147 @@ def test_a_codex_session_reads_how_to_cross_its_box_once():
     is appended once however often the prompt is rebuilt."""
     from core.layers.codex.helpers import BOX_NETWORK_NOTE, with_box_network_note
     text = with_box_network_note("You are an agent.")
-    assert text.startswith("You are an agent.\n\n# Network in your shell")
+    assert text.startswith("You are an agent.\n\n# Your shell")
+    assert "handed to bash" in text and "bash 3.2" in text
     assert "with escalated" in text and text.endswith(BOX_NETWORK_NOTE + "\n")
     # Once, and a second failure is reported: a host that is down is not
     # asked for twice.
     assert "again, once," in text and text.rstrip().endswith("If it fails again, say so.")
     assert with_box_network_note(text) == text
     assert with_box_network_note("") == BOX_NETWORK_NOTE + "\n"
+    # A persona's own heading of the same words hides nothing.
+    persona = "You are an agent.\n\n# Your shell\n\nUse fish."
+    assert with_box_network_note(persona).endswith(BOX_NETWORK_NOTE + "\n")
 
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Codex lines run in bash: the wrapper (codex_start_settings.bash_wrapped)
+# and the exact strip (platform_line)
+# ─────────────────────────────────────────────────────────────────────────
+
+NL, BS = "\n", "\\"
+#: Quotes, two quotes in a row, a line of quotes alone, a backslash before a
+#: newline, a newline, a here-document, ``$'…'``, text beyond ASCII, a quoted
+#: separator, the empty line, a line that starts with a dash.
+WRAPPER_LINES = (
+    "echo hi", "echo 'a b' \"c'd\"", "''", "'x'", "echo ''''", "echo a" + BS + NL + " b",
+    "echo 'a" + BS + NL + "b'", "echo a" + NL + "echo b", "cat <<'EOF'" + NL + "it's" + NL + "EOF",
+    "echo " + BS + BS + " " + BS + "' " + BS + "$x", "echo $'a" + BS + "'b'", "echo \"" + BS + "\"q" + BS + "\"\"",
+    "echo 'ends with" + BS + "'" + BS + NL, "echo é '—' ✓", "x='; touch M2; '; echo \"$x\"",
+    "echo '; touch M2; '", "echo \"'; touch M2; '\"", "", "echo a " + BS + NL + BS + NL + " b",
+    "echo 'x" + BS + "'" + NL + "echo y", "echo x" + BS, "printf '%s' 'a" + BS + NL + "b' c" + BS + NL + "d", "-s",
+)
+
+
+def _strings():
+    """Every string of up to four of a quote, a backslash, a newline and a
+    letter."""
+    import itertools
+    for n in range(5):
+        yield from ("".join(p) for p in itertools.product("'" + BS + NL + "a", repeat=n))
+
+
+def _codex_quoted(word: str) -> list[str]:
+    """``word`` in the two quotings Codex's word joiner writes: single quotes
+    with a quote as ``'\''``, and double quotes with their four escapes."""
+    import shlex
+    double = '"' + "".join(BS + c if c in '$`"' + BS else c for c in word) + '"'
+    return [shlex.quote(word), double]
+
+
+def test_the_strip_gives_back_every_line_the_gate_wrapped():
+    from core.layers.codex.codex_approvals import platform_line
+    from core.layers.codex.codex_start_settings import BASH_PATHS, bash_wrapped
+    for bash in BASH_PATHS:
+        for line in (*WRAPPER_LINES, *_strings()):
+            wrapped = bash_wrapped(bash, line)
+            assert platform_line(wrapped) == line, repr(line)
+            for outer in _codex_quoted(wrapped):
+                for shell in ("/bin/zsh -lc", "/bin/bash -lc", "sh -c", "/usr/bin/dash -c", "/bin/bash -c",
+                              "/usr/bin/bash -c", "bash -c"):
+                    assert platform_line(f"{shell} {outer}") == line, (shell, repr(line))
+
+
+@pytest.mark.parametrize("text", [
+    "ls -la", "/bin/bash -c 'rm x'", "'/bin/bash' '-c' 'rm x' 'y'", "'/opt/bash' '-c' 'rm x'",
+    "'/bin/bash' '-c' 'a'" + BS + "''b'", "'/bin/bash' '-c' \"a'b\"", "'/bin/bash' '-lc' 'rm x'",
+    "'/bin/bash' '-c' 'a'\"'\"", "/bin/zsh -lc \"'/bin/bash' '-c' 'echo a$y'\"",
+    "/bin/zsh -lc \"'/bin/bash' '-c' 'echo `id`'\"", "/*/zsh -lc \"'/bin/bash' '-c' 'x'\"",
+    "~/zsh -lc \"'/bin/bash' '-c' 'x'\"", "/bin/zsh -n \"'/bin/bash' '-c' 'x'\"", "/bin/sh -nc \"'/bin/bash' '-c' 'x'\"",
+    "echo -c \"'/bin/bash' '-c' 'x'\"", "/bin/zsh -lc \"'/bin/bash' '-c' 'x'\" -c y",
+    "/bin/zsh -lc \"'/bin/bash' '-c' '\"$x\"'\"", "/bin/zsh -lc \"'/bin/bash' '-c' '\"*\"'\"",
+    "/bin/zsh -lc 'ls' extra", "pwsh -Command \"'/bin/bash' '-c' 'x'\"", "'/bin/bash' '-c' '*'x", "",
+])
+def test_a_text_the_gate_did_not_write_is_shown_as_it_came(text):
+    from core.layers.codex.codex_approvals import platform_line
+    assert platform_line(text) == text
+
+
+@pytest.mark.parametrize("line", ["printf '%s' \"$HOME\" > out.txt", "echo 'a b' > workspace/o"])
+@pytest.mark.parametrize("shell", ["/bin/zsh -lc", "/bin/sh -lc", "/bin/bash -c", "/usr/bin/bash -c", "/bin/bash -lc"])
+def test_the_bridge_judges_and_keys_a_wrapped_line_as_the_model_wrote_it(shell, line):
+    # The key meets the hook's card for the same line: one crossing, one ask.
+    from api.hooks.permission import _call_key
+    from core.events import tool_roles
+    from core.layers.codex.codex_start_settings import bash_wrapped
+    for outer in _codex_quoted(bash_wrapped("/bin/bash", line)):
+        params = {"command": f"{shell} {outer}", "cwd": "/w",
+                  "commandActions": [{"type": "unknown", "command": "/bin/bash -c 'x'"}]}
+        tool, tool_input = approval_to_tool("item/commandExecution/requestApproval", params)
+        assert (tool, tool_input) == ("Bash", {"command": line, "cwd": "/w", "_codex_command": line})
+        assert _call_key(tool_roles.SHELL, tool, tool_input) == _call_key(tool_roles.SHELL, "Bash", {"command": line})
+
+
+def test_a_wrapped_command_item_shows_the_line():
+    from core.layers.codex.codex_start_settings import bash_wrapped
+    from core.layers.codex.translator import _as_written
+    line = "echo 'a b'"
+    wrapped = "/bin/zsh -lc " + _codex_quoted(bash_wrapped("/bin/bash", line))[0]
+    item = {"type": "commandExecution", "id": "i1", "command": wrapped}
+    assert _as_written(item) == {**item, "command": line}
+    assert _as_written({"type": "commandExecution", "command": "ls"}) == {"type": "commandExecution", "command": "ls"}
+    assert _as_written({"type": "fileChange", "command": wrapped})["command"] == wrapped
+
+
+def _shells():
+    """The shells Codex can start for a call that this computer has, each
+    as it is asked: zsh also with its two quoting options, PowerShell as
+    Codex runs it."""
+    import shutil
+    zsh = shutil.which("zsh")
+    found = [("bash", [shutil.which("bash"), "-c"]), ("sh", [shutil.which("sh"), "-c"]),
+             ("dash", [shutil.which("dash"), "-c"]), ("zsh", [zsh, "-c"]),
+             ("zsh-rc-quotes", [zsh, "-o", "rcquotes", "-c"]),
+             ("zsh-csh-junkie-quotes", [zsh, "-o", "cshjunkiequotes", "-c"]),
+             ("pwsh", [shutil.which("pwsh"), "-NoProfile", "-Command"])]
+    return [(name, argv) for name, argv in found if argv[0]]
+
+
+@pytest.mark.parametrize("name, argv", _shells(), ids=[n for n, _ in _shells()])
+def test_every_shell_hands_bash_the_line_byte_for_byte_or_runs_nothing(name, argv, tmp_path):
+    """The wrapper as Codex hands it to the outer shell: bash writes the text
+    it was handed to a file, compared byte for byte; a quoted separator of a
+    line never runs in the outer shell."""
+    import os
+    import subprocess
+
+    from core.layers.codex.codex_start_settings import bash_wrapped, root_bash
+    bash = root_bash() or pytest.skip("no root-owned bash on this computer")
+    probe = "printf '%s' \"$BASH_EXECUTION_STRING\" > got; "
+    for n, line in enumerate(WRAPPER_LINES):
+        run = tmp_path / str(n)
+        run.mkdir()
+        subprocess.run([*argv, bash_wrapped(bash, probe + line)], cwd=run, capture_output=True, timeout=60,
+                       stdin=subprocess.DEVNULL, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(run)})
+        got = run / "got"
+        assert not (run / "M2").exists(), (name, repr(line))
+        if name == "pwsh" or (name == "zsh-csh-junkie-quotes" and NL in line):
+            assert not got.exists(), (name, repr(line))
+        else:
+            assert got.read_bytes() == (probe + line).encode(), (name, repr(line))
+    # A line that starts with a dash is bash's own options: nothing runs.
+    for line in ("-s touch M2", "-O extglob -c 'touch M2'", "--rcfile M2"):
+        subprocess.run([*argv, bash_wrapped(bash, line)], cwd=tmp_path, capture_output=True, timeout=60,
+                       stdin=subprocess.DEVNULL, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+        assert not (tmp_path / "M2").exists(), (name, line)

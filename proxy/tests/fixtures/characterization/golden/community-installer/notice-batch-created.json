@@ -1,0 +1,26 @@
+{
+ "an empty batch": [],
+ "from the only admin": [],
+ "one MCP from a member": [
+  {
+   "body": "Named Person wants to install the community agent The Other Desk. 1 tool needs an admin:\n\n- Tickets\n\nReview it in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "batch:66666666-7777-8888-9999-000000000000",
+   "target": "user-admin",
+   "title": "Community agent install: 1 MCP needs approval"
+  }
+ ],
+ "three MCPs from a creator": [
+  {
+   "body": "Manager User wants to install the community agent Char Agent. 3 tools need an admin:\n\n- Tickets: The desk's queue\n- calendar\n- mail\n\nReview them in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "batch:11111111-2222-3333-4444-555555555555",
+   "target": "user-admin",
+   "title": "Community agent install: 3 MCPs need approval"
+  }
+ ]
+}

@@ -1,0 +1,379 @@
+[
+ {
+  "row": {
+   "created_by": "2.0.0",
+   "id": 1,
+   "last_migrated_at": "2026-12-04 07:21:14.807929+00:00",
+   "last_migrated_by": "2.0.0",
+   "upgraded_from": ""
+  },
+  "table": "schema_meta"
+ },
+ {
+  "row": {
+   "allow_platform_auth": false,
+   "auth_provider": "local",
+   "created_at": "2026-11-01T00:00:00Z",
+   "default_agent": "",
+   "default_agents_assigned": false,
+   "display_name": "",
+   "email": "admin@fixture.invalid",
+   "failed_login_attempts": 0,
+   "is_owner": false,
+   "last_failed_login": null,
+   "last_login": "2026-11-01T00:00:00Z",
+   "local_only": false,
+   "locked_until": null,
+   "must_change_password": false,
+   "name": "Fixture Admin",
+   "password_changed_at": null,
+   "password_hash": null,
+   "role": "admin",
+   "sub": "fixture-admin",
+   "token_epoch_at": null,
+   "totp_enabled": true,
+   "totp_last_step": 0,
+   "totp_recovery_enc": "gAAAAABrEmnrz2N3tW4q9AynrWPa8KBreukZLSXi-wXlei3SgdRZDes3kT8I6aPqJTkwRxmPtlR3FRBcBR2OjoABQ7SRHjv-W6XAmS8Mk_sNcjLqS7CaCB5oNliQA__FqIAJaUB1dTIe",
+   "totp_secret_enc": "gAAAAABrEmnrxXRxLs_Z35UwK3ZNQbLwd_EB849N9rq9udI2vvsGC736T-hu8qOIlXAMFhZURAknRP51Cl0lDPOD9dQNoRfjhvYl10f2DDRDgx7MfhW_0G4=",
+   "username": ""
+  },
+  "table": "users"
+ },
+ {
+  "row": {
+   "account_label": "default",
+   "created_at": "2026-12-04T07:21:15.614407+00:00",
+   "credential_key": "login",
+   "credential_value_enc": "gAAAAABrEmnrWRSKnHfUX0VS6UPM7Pswdyu3ykHIcIh3skNziSdt6miI1-w_xBFq_fW5aIG2keLT5UXW7WRrG1kjscf5sSW_xMHXQW2XF8pXQexayEXnC5w=",
+   "id": 1,
+   "mcp_name": "fixture-tool",
+   "updated_at": "2026-12-04T07:21:15.614407+00:00",
+   "user_sub": "fixture-admin"
+  },
+  "table": "user_credentials"
+ },
+ {
+  "row": {
+   "created_at": "2026-12-04T07:21:15.633871+00:00",
+   "credential_key": "login",
+   "credential_value_enc": "gAAAAABrEmnrZYU3bWdvYjSL2cerjqZSkiYgvfCnRjpEOlmDcpvpUwVA3T_tqBLWKpkKdDuTe0GQgl_XKa03bQwvUwiyHa3aIEASg38Is0IoAauSz2CdYwc=",
+   "id": 1,
+   "mcp_name": "fixture-infra",
+   "updated_at": "2026-12-04T07:21:15.633871+00:00"
+  },
+  "table": "infra_credentials"
+ },
+ {
+  "row": {
+   "created_at": "2026-12-04T07:21:15.633871+00:00",
+   "credential_key": "endpoint",
+   "credential_value_enc": "gAAAAABrEmnrMeVu4LJy0GVWNZomd6thpZNKwTyxCBT0uaV8EVLcreKAdKh2IaTvlp9VK9wJUHCVAbU5WqkjewsUSE08teVEino_XQ7MCqhf_t48s3PqNg0=",
+   "id": 2,
+   "mcp_name": "fixture-infra",
+   "updated_at": "2026-12-04T07:21:15.633871+00:00"
+  },
+  "table": "infra_credentials"
+ },
+ {
+  "row": {
+   "agents": "[]",
+   "assigned_to_all": false,
+   "created_at": "2026-11-01T00:00:00Z",
+   "field_values_enc": "gAAAAABrEmnrTSE7uq2yIYDhcijUSbDnihmzWZQeimwTruvXylU1Vxg7UDt84f-g1FfVScGInCeUX7-8kjJpTrdZf8Orhj-W_buo4NidstjfXWSt9-wXltgNuOy9mQdVIgK029P79XxculfSG8xGHn9VZwsDwg1GmGbYpL6b2ldOa-TLYKa0A9M=",
+   "hosted_mode": "self_managed",
+   "id": 1,
+   "instance_name": "office",
+   "managed_by": "admin",
+   "mcp_name": "fixture-tool",
+   "updated_at": "2026-11-01T00:00:00Z"
+  },
+  "table": "mcp_instances"
+ },
+ {
+  "row": {
+   "agents": "[]",
+   "assigned_to_all": false,
+   "created_at": "2026-11-01T00:00:00Z",
+   "field_values_enc": "{}",
+   "hosted_mode": "self_managed",
+   "id": 2,
+   "instance_name": "empty",
+   "managed_by": "admin",
+   "mcp_name": "fixture-tool",
+   "updated_at": "2026-11-01T00:00:00Z"
+  },
+  "table": "mcp_instances"
+ },
+ {
+  "row": {
+   "active_sessions": 0,
+   "auth_type": "oauth",
+   "contribute_platform": false,
+   "created_at": "2026-11-01T00:00:00Z",
+   "credential_data_enc": "gAAAAABrEmnrXtv71SNSf-CtbLE4pp6cBkxHzUo_U3bAODbiMhUPCWIwXMfbCaY8LeyAwkTz2yGwAyPaIaSx53eVAvDc__1DaKnqEwYGWx5ZCBZRS04YJ80HSk46tSL4VvgoQS7JuQtB",
+   "id": "fixture-sub",
+   "is_primary": false,
+   "label": "",
+   "layer": "claude-code-cli",
+   "oauth_email": "",
+   "owner_sub": "",
+   "provider": "anthropic",
+   "status": "active",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "use_personal": true
+  },
+  "table": "execution_layer_subscriptions"
+ },
+ {
+  "row": {
+   "active_sessions": 0,
+   "auth_type": "oauth",
+   "contribute_platform": false,
+   "created_at": "2026-11-01T00:00:00Z",
+   "credential_data_enc": "",
+   "id": "fixture-sub-empty",
+   "is_primary": false,
+   "label": "",
+   "layer": "codex-cli",
+   "oauth_email": "",
+   "owner_sub": "",
+   "provider": "openai",
+   "status": "active",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "use_personal": true
+  },
+  "table": "execution_layer_subscriptions"
+ },
+ {
+  "row": {
+   "actions": "[]",
+   "actions_approved_sig": "",
+   "agent": "fixture-agent",
+   "approved_by": "",
+   "bindings": "",
+   "created_at": "2026-11-01T00:00:00Z",
+   "deploy_requires_approval": false,
+   "deploy_state": "idle",
+   "egress": "",
+   "exports": "",
+   "external": "",
+   "files": "",
+   "follows": "",
+   "from_template": "",
+   "from_version": "",
+   "handlers": "",
+   "hidden": false,
+   "id": "fixture-app",
+   "inbound": "",
+   "kind": "file",
+   "owner_sub": null,
+   "pending_release": 0,
+   "position": 0,
+   "rel_path": "apps/board",
+   "release_path": "",
+   "release_sha256": "",
+   "requires": "",
+   "scope_chat_id": null,
+   "scope_project_id": null,
+   "secrets": "",
+   "slug": "board",
+   "steps": "",
+   "template_ref": "",
+   "template_state": "",
+   "title": "",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "username": ""
+  },
+  "table": "pinned_apps"
+ },
+ {
+  "row": {
+   "app_id": "fixture-app",
+   "name": "API_TOKEN",
+   "set_by": "fixture-admin",
+   "updated_at": "2026-12-04T07:21:15.645168+00:00",
+   "value_enc": "gAAAAABrEmnrVhoTtxsclCFrgEC_9COgKInNU-GtiJsJWDQa_SgtysdHaDGlvZ5Y6YLxDwRtmc6_4Hbyx78FEu64MZZZjVJfwLLcMg_sVoHjYpys96mKgjc="
+  },
+  "table": "app_secrets"
+ },
+ {
+  "row": {
+   "client_id": "fixture-client",
+   "client_name": "",
+   "client_secret_enc": "gAAAAABrEmnrkIq7DUmQ-6BBvUhg6XwDpoEplKo0IXNhF1jRPU0BH6_z25Dm0oBk-uWsYRoBg3yWQHz18eICDiP37a6L26N5WAGwr9yNJ6po5--Ypva72OA=",
+   "client_secret_expires_at": "",
+   "created_at": "2026-12-04T07:21:15.650027+00:00",
+   "id": 1,
+   "issuer": "https://id.fixture.invalid",
+   "last_used_at": "2026-12-04T07:21:15.650027+00:00",
+   "redirect_uri": "https://otodock.fixture.invalid/cb",
+   "registration_access_token_enc": "gAAAAABrEmnr6loWE4XPpi0IgqeCZN2KCMSqvpV5P2Y2J7StLKEB3ByF7Y5bscX9riz6eyFFqQVnpwecd23yr0C_lfJ4n9E5v4KsjYXrImtVAoFjSFLcnSE=",
+   "registration_client_uri": "",
+   "registration_endpoint": "https://id.fixture.invalid/register",
+   "requested_auth_method": "",
+   "resources": "",
+   "revoked_at": "",
+   "revoked_reason": "",
+   "scope": "",
+   "token_endpoint_auth_method": "none"
+  },
+  "table": "oauth_client_registrations"
+ },
+ {
+  "row": {
+   "client_id": "fixture-public-client",
+   "client_name": "",
+   "client_secret_enc": "",
+   "client_secret_expires_at": "",
+   "created_at": "2026-12-04T07:21:15.655540+00:00",
+   "id": 2,
+   "issuer": "https://public.fixture.invalid",
+   "last_used_at": "2026-12-04T07:21:15.655540+00:00",
+   "redirect_uri": "https://otodock.fixture.invalid/cb",
+   "registration_access_token_enc": "",
+   "registration_client_uri": "",
+   "registration_endpoint": "https://public.fixture.invalid/register",
+   "requested_auth_method": "",
+   "resources": "",
+   "revoked_at": "",
+   "revoked_reason": "",
+   "scope": "",
+   "token_endpoint_auth_method": "none"
+  },
+  "table": "oauth_client_registrations"
+ },
+ {
+  "row": {
+   "account_label": "fixture",
+   "agent": null,
+   "created_at": "2026-12-04T07:21:15.659198+00:00",
+   "created_by": "fixture-admin",
+   "delivery_mode": "vendor",
+   "event_count": 0,
+   "expires_at": null,
+   "id": "fixture-hook",
+   "last_error": null,
+   "last_event_at": null,
+   "mcp_name": "fixture-tool",
+   "owner": "fixture-admin",
+   "provider_id": "fixture",
+   "scope": "user",
+   "selected_events": [
+    "fixture.event"
+   ],
+   "selected_subevents": {},
+   "signing_secret_enc": "gAAAAABrEmnrdSAwjNL9a05NdriXoC-BniQqz32lZGpNeaiwNyFbLVd4EusAMAZkqA8M2I6LjKxWkaLWk_llO_Tp5nc7hbneVVcP_1vPkIuKMitUEiIMYGg=",
+   "status": "creating",
+   "target_kind": "",
+   "updated_at": "2026-12-04T07:21:15.659198+00:00",
+   "vendor_subscription_id": null,
+   "vendor_target": "fixture-target"
+  },
+  "table": "webhook_subscriptions"
+ },
+ {
+  "row": {
+   "all_roles_run_here": false,
+   "allow_full_fs": false,
+   "auto_update_enabled": true,
+   "browser_extension_token_enc": "gAAAAABrEmnrmAMTdGKfpJ6k5-soxDoe7_4iNPXWvZqS31G1dcPcdQZlcar_B3drtQgtZN6xdkNGO-D-sjvJ2_L3bCIFKbJL99-HYOZUms4kkc14toYS7wc=",
+   "browser_mode": "dedicated",
+   "browser_profile": "",
+   "browser_unattended": false,
+   "capabilities": "{}",
+   "compute_address": "",
+   "compute_address_locked": false,
+   "created_at": "2026-12-04T07:21:15.663716+00:00",
+   "device_grants": "[]",
+   "id": "fixture-machine",
+   "last_seen": null,
+   "last_update_at": null,
+   "last_update_error": null,
+   "machine_secret_hash": null,
+   "max_sessions": null,
+   "name": "fixture-machine",
+   "offline_alerted": false,
+   "pairing_scope": "admin",
+   "pairing_token_created_at": "2026-12-04T07:21:15.663759+00:00",
+   "pairing_token_hash": "619de4219b84b04afe81b67ada1dce588b41bd2eb7b6c3dc96fef2caa90795f9",
+   "paused": false,
+   "pending_update": false,
+   "registered_by": "fixture-admin",
+   "satellite_version": null,
+   "status": "offline",
+   "update_rollback_count": 0,
+   "update_rollback_target": null
+  },
+  "table": "remote_machines"
+ },
+ {
+  "row": {
+   "key": "chat_input_queue_orphans_swept",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "conversation_records_backfilled",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "credential_key_fingerprints",
+   "value": "{\"c90ffc0f795f80ce115494e94e4ca0f3\": \"JWT_SECRET\"}"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "cron_dow_standardized",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "generation_skills_in_tasks",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "memory_usage_rows_dropped",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "secret_floor_fingerprints",
+   "value": "{\"JWT_SECRET\": [\"c90ffc0f795f80ce115494e94e4ca0f3\"]}"
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "smtp_password_enc",
+   "value": "gAAAAABrEmnrQ7z6C1Rb9Lg5ovCa5aOAkZmUh_p5tfNLwBOVjWsMSp3I11sUaTycArCMYKt6zLZkl67hcWjuOl0t5tbhcKC3K8uA-j33Q4IdsDEotK1F7eI="
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "turnstile_secret_key_enc",
+   "value": "gAAAAABrEmnraYoxZtwFT8wQ-w07r8h_kRf--_HLNxlE9rQCPv4q33AA_HHQTaFgkTMc4DVcU5S3VnrIIffaQUQIb4_7CtdHjqlCTR2iV0F7gnL6k2Bw--s="
+  },
+  "table": "platform_settings"
+ },
+ {
+  "row": {
+   "key": "windows_hash_holds",
+   "value": "done"
+  },
+  "table": "platform_settings"
+ }
+]

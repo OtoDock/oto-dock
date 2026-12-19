@@ -47,10 +47,10 @@
   "messages": [],
   "mode_changes": [],
   "model_changes": [],
-  "prepared_resume": [],
-  "reconnect_waits": [
+  "prepared_resume": [
    "<id1>"
   ],
+  "reconnect_waits": [],
   "started": [
    {
     "agent": "warm-task-user",

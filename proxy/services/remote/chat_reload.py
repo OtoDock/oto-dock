@@ -34,7 +34,8 @@ chat is told which account it uses now; a chat that chose it or ran on it as
 the default is told too, and a token file no row names any more goes. So
 none runs on a removed account and none moves to another person's mailbox
 with no word. A task, a call, a meeting and a delegated worker's running
-round keep the account to their end.
+round go on, with that account's tools taken out of them
+(``account_closing.withdraw_left``).
 
 The waiter is a task of this process, and a row says it waits
 (``storage/chat/pending_rebuilds.py``). After a restart that row is settled
@@ -55,10 +56,12 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 
-from core import drain, placement
+from core import background, drain, placement
+from core.session import session_state
 from core.session.interactive_queue import ACCOUNT_LIMIT_SOURCE, person_sent_hooks
 from core.session.visibility import SCOPE_AGENT, SCOPE_USER
-from services.remote import chat_move, chat_targets
+from services.remote import account_closing, chat_move, chat_targets
+from services.remote.account_closing import _sessions_to_close, close_and_tell
 from storage.chat import pending_rebuilds
 
 logger = logging.getLogger("otodock.remote")
@@ -104,6 +107,7 @@ _waiters: dict[str, asyncio.Task] = {}
 #: each with whether it holds the chat's queue; those that started the chat
 #: again (a Stop no longer cancels them); the chats a Stop reached since.
 _limit_waiters: dict[asyncio.Task, bool] = {}
+_limit_persons: dict[asyncio.Task, str] = {}   # whose turn each one continues
 _limit_started: set[asyncio.Task | None] = set()
 _limit_stopped: set[str] = set()
 _recent: dict[str, list[float]] = {}
@@ -177,7 +181,8 @@ def cancel(chat_id: str) -> None:
 
 def reloaded_sentence(reason: str, switched: list[str]) -> str:
     """The chat's line for a reload that happened: the agent's reason, then
-    the platform's own sentence for each account the chat changed to."""
+    the platform's own sentence for each account the chat changed to and the
+    one for the background work it ended."""
     return " ".join([f"The session was reloaded: {reason}.", *switched])
 
 
@@ -196,10 +201,10 @@ def _refusal(chat: dict, asker: chat_move.Asker) -> str:
     at the call and again when the reload fires. Synchronous."""
     from core.session import session_kind, visibility
     cid, owner = chat.get("id") or "", chat.get("user_sub") or ""
-    kind = session_kind.of_chat(chat)
-    if kind is session_kind.PHONE or visibility.is_phone_chat_owner(owner):
+    as_chat = visibility.runs_as_chat(chat)
+    if not as_chat and (session_kind.of_chat(chat) is session_kind.PHONE or visibility.is_phone_chat_owner(owner)):
         return A_CALL
-    if kind is not session_kind.DASHBOARD:
+    if not as_chat:
         return ONLY_A_CHAT
     if chat_move._continues_delegated_work(chat):
         return DELEGATED_WORK
@@ -279,7 +284,6 @@ def _agents_own(chat: dict, *, role: str = "") -> bool:
 def _mark(chat: dict) -> tuple[str, int]:
     """The life of the chat's session now: its id and the floor of its token
     (a session started again under the same id has a later floor)."""
-    from core.session import session_state
     sid = chat.get("session_id") or ""
     return sid, (session_state.live_state(sid)[1] if sid else 0)
 
@@ -312,7 +316,7 @@ async def schedule_after_turn(chat_id: str, *, asker: chat_move.Asker, reason: s
                     chat_id[:8])
     await run_db(functools.partial(
         pending_rebuilds.save, chat_id, pending_rebuilds.RELOAD, person=asker.sub,
-        wait_s=WAIT_S, reason=_why(reason), choices=choices))
+        wait_s=WAIT_S, reason=_why(reason), choices=choices, cap=asker.cap))
     _arm(chat_id, asker, _why(reason), choices, _mark(chat), blocked, WAIT_S)
     return {"scheduled": True, "accounts": choices}
 
@@ -326,7 +330,6 @@ def _arm(chat_id: str, asker: chat_move.Asker, reason: str, choices: dict[str, s
     continuation after a limit (``limit``) begins first (its line, the newest
     person row) and writes its own row with it, never over a reload's or a
     move's; its end lets go of the chat's queue, whatever way it ends."""
-    from core import background
     from core.events import input_queue
     what = pending_rebuilds.LIMIT if limit is not None else pending_rebuilds.RELOAD
 
@@ -339,7 +342,7 @@ def _arm(chat_id: str, asker: chat_move.Asker, reason: str, choices: dict[str, s
                 begun = await _limit_begins(chat_id, begun)
                 saved = asyncio.ensure_future(run_db(functools.partial(
                     pending_rebuilds.save, chat_id, what, person=asker.sub, wait_s=wait_s,
-                    target=begun.target(), replace=False)))
+                    target=begun.target(), replace=False, cap=asker.cap)))
                 await asyncio.shield(saved)   # a Stop now clears the row after it is written
             # A reload's call keeps the shape it always had.
             await _wait_and_reload(chat_id, asker, reason, choices, mark, blocked, wait_s,
@@ -356,16 +359,18 @@ def _arm(chat_id: str, asker: chat_move.Asker, reason: str, choices: dict[str, s
                         await asyncio.shield(saved)
                     await asyncio.shield(run_db(pending_rebuilds.clear, chat_id, what))
 
-    waiter = background.spawn(_waiter(), name="chat-reload-wait", owner="chat_reload")
+    waiter = background.spawn(_waiter(), name="chat-reload-wait", owner="chat_reload", at_stop=background.FINISH)
     _waiters[chat_id] = waiter
     if limit is not None:
         _limit_waiters[waiter] = limit.holds_queue
+        _limit_persons[waiter] = asker.sub
         # A Stop is about the continuation of its moment. One left behind (a
         # Stop while the terminal already typed the continuation) is not this one's.
         _limit_stopped.discard(chat_id)
 
     def _done(t: asyncio.Task) -> None:
         _limit_waiters.pop(t, None)
+        _limit_persons.pop(t, None)
         _limit_started.discard(t)
         if _waiters.get(chat_id) is t:
             _waiters.pop(chat_id, None)
@@ -383,12 +388,17 @@ async def settle_after_restart(row: dict, *, continued: bool, person: str = "",
     returned). ``lives_on``: the chat's session is still there (its machine
     kept the turn, or no turn was cut), so a reload is armed again with what
     is left of its wait. Otherwise the chat is told it did not happen. A
-    move's row is ``chat_move.settle_after_restart``'s."""
+    move's row is ``chat_move.settle_after_restart``'s, a team switch's
+    close ``setup_reload.settle_after_restart``'s."""
     from auth import roles
     from auth.providers import effective_role_of
     from storage import database as task_store
     from storage.pg import run_db
     from ws import wire_events as wire
+    if row["what"] == pending_rebuilds.SETUP:
+        from services.remote import setup_reload
+        await setup_reload.settle_after_restart(row, continued=continued)
+        return []
     chat_id = row["chat_id"]
     chat = await run_db(task_store.get_chat, chat_id)
     if not chat:
@@ -413,10 +423,10 @@ async def settle_after_restart(row: dict, *, continued: bool, person: str = "",
         return switched
     standing = await run_db(effective_role_of, who, chat.get("agent") or "") if who else ""
     if lives_on and who and standing != roles.NO_ACCESS:
-        asker = chat_move.Asker(sub=who, role=standing, platform_admin=roles.is_admin(standing))
+        asker = chat_move.Asker(sub=who, role=standing, platform_admin=roles.is_admin(standing), cap=row.get("cap") or "")
         await run_db(functools.partial(
             pending_rebuilds.save, chat_id, pending_rebuilds.RELOAD, person=who, wait_s=left,
-            reason=row.get("reason") or "", choices=row["choices"]))
+            reason=row.get("reason") or "", choices=row["choices"], cap=asker.cap))
         _arm(chat_id, asker, row.get("reason") or _why(""), row["choices"], _mark(chat), None, left)
         logger.info("chat reload: chat=%s: its reload waits again after the restart", chat_id[:8])
         return []
@@ -444,7 +454,7 @@ async def _settle_limit(row: dict, chat: dict, *, continued: bool, lives_on: boo
     if (limit is not None and lives_on and left > 0 and who and standing != roles.NO_ACCESS
             and schedule_for_limit(chat_id, person=who, session_id=limit.session_id,
                                    old_sub=limit.old_sub, in_place=limit.in_place, fresh=limit.fresh,
-                                   told=True, since=limit.since, wait_s=left,
+                                   told=True, since=limit.since, wait_s=left, cap=row.get("cap") or "",
                                    holds_queue=not await run_db(_is_terminal_chat, chat))):
         logger.info("chat reload: chat=%s: its continuation waits again after the restart", chat_id[:8])
         return
@@ -582,8 +592,10 @@ async def schedule_for_run(chat_id: str, *, asker: chat_move.Asker, session_id: 
     creator's for their own run) and written now (nothing reads a run's
     choice before its next build), and the run's next round recorded
     (``take_task_round``): the run closes its session after this turn and
-    goes on with the account. A run driving a live terminal is refused, and
-    so is one past the chain bound. ``ReloadRefused`` with the sentence."""
+    goes on with the account. A run driving a live terminal is refused, so
+    is one past the chain bound, and so is a switch of a tool the run's
+    event's account holds (``account_context.run_switch_refusal``).
+    ``ReloadRefused`` with the sentence."""
     from core.session import interactive_session
     from services.mcp import account_context
     from storage import database as task_store, remote_store
@@ -596,6 +608,8 @@ async def schedule_for_run(chat_id: str, *, asker: chat_move.Asker, session_id: 
     stopped = _bound(chat_id, await run_db(remote_store.reloads_since_person, chat_id), run=True)
     if stopped:
         raise ReloadRefused(stopped)
+    if accounts and (fixed := await run_db(account_context.run_switch_refusal, chat, asker.sub, asker.role, accounts)):
+        raise ReloadRefused(fixed)
     scope = await run_db(functools.partial(
         account_context.choice_scope, chat_id, mount_scope=SCOPE_USER if asker.sub else SCOPE_AGENT,
         role=asker.role, task=True))
@@ -637,10 +651,11 @@ def _chats_on_default(mcp_name: str, agent_name: str) -> list[str]:
     chat. Synchronous."""
     from core.session.visibility import shared_chat_owner
     from services.mcp import account_context
+    from services.phone import call_chats
     from storage.identity import service_account_set
-    return service_account_set.chats_without_a_choice(
+    return [cid for cid in service_account_set.chats_without_a_choice(
         mcp_name, agent_name, chat_owner=shared_chat_owner(agent_name),
-        any_owner=account_context.people_use_agents_accounts(agent_name))
+        any_owner=account_context.people_use_agents_accounts(agent_name)) if not call_chats.holds(cid)]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -744,6 +759,12 @@ async def _account_note(chat_id: str, message: str) -> None:
     await _note(chat_id, message, wire.MOVED_ACCOUNT_CHANGED, touch_chat=False)
 
 
+async def note_place_change(chat_id: str, message: str) -> None:
+    """A chat's line that its machine no longer runs the agent for a role."""
+    from ws import wire_events as wire
+    await _note(chat_id, message, wire.MOVED_PLACE_CHANGED, touch_chat=False)
+
+
 async def _tell(lines: dict[str, str]) -> None:
     """Each chat's line, on its own: one that cannot be told stops none of
     the others."""
@@ -801,11 +822,12 @@ async def _drop_subscriptions(mcp_name: str, agent_name: str, leaving: Leaving) 
 
 
 async def _reap(mcp_name: str, leaving: Leaving) -> None:
-    """The token files of the leaving installations no standing row names."""
+    """The token files of what left that no standing row names: accounts' narrowed ones, installations'."""
+    from services.oauth import github_apps, github_scoped
+    await github_scoped.mark_left(mcp_name, leaving.accounts)
     if not leaving.installations:
         return
     from services.mcp import mcp_registry
-    from services.oauth import github_apps
     from storage.pg import run_db
     manifest = mcp_registry.get_manifest(mcp_name)
     oauth = (manifest.credentials.oauth or {}) if manifest is not None and manifest.credentials else {}
@@ -829,46 +851,59 @@ async def default_moved(mcp_name: str, agent_name: str, *, already_told: set[str
 async def team_account_changed(agent_name: str, *, lends: bool | None) -> None:
     """The agent's team account changed: the switch went on or off
     (``lends``: what people's chats run on now) or its floor moved (None).
-    Every live session of a dashboard chat on the agent with a person behind
-    it (the chats whose accounts the switch decides: ``offboarding_sessions.live_sessions``)
-    is closed, kept to its transcript, once its turn is over: now when it is
-    idle, else when the open turn ends (``close_when_idle``), never stopping
-    a turn; and each such chat is told one line. A pre-warm is closed
-    outright. A task, a call, a meeting and a worker's round keep their
-    accounts to their end."""
-    from core.session import chat_rebuild
+    A build of the agent that read before now is refused its start
+    (``session_state.note_setup_changed``). Every live session of a dashboard
+    chat on the agent with a person behind it (the chats whose accounts the
+    switch decides: ``offboarding_sessions.live_sessions``), a chat that
+    continues delegated work included, is closed, kept to its transcript,
+    once the answer open on it ends, never stopping one, and each such chat
+    is told one line (``setup_reload.closes_after_switch``). A pre-warm is
+    closed outright. A task, a call, a meeting and a worker's round keep
+    their accounts to their end."""
     from services.agents import offboarding_sessions as closer
+    from services.remote import setup_reload
+    session_state.note_setup_changed(agent_name)
     line = TEAM_FLOOR_MOVED if lends is None else (TEAM_ON if lends else TEAM_OFF)
     live = [v.session_id for v in closer.live_sessions()
             if v.agent == agent_name and v.kind != closer.WORKER]
-    closing = await _sessions_to_close(live, agent_name)
-    told: dict[str, str] = {}
-    for victim, chat in closing.values():
-        if chat is None:
-            await closer.close_sessions([victim], f"team account of {agent_name} changed",
-                                        reason="team-account", revoked=False)
-            continue
-        cid = chat["id"]
-        if chat_rebuild.turn_open_while_held(chat):
-            close_when_idle(cid)
-        else:
-            try:
-                await chat_rebuild.close_chat_session(
-                    chat, reason="team-account", require_idle=True, lock=True)
-            except chat_rebuild.ChatBusy:
-                close_when_idle(cid)
-            except Exception:  # noqa: BLE001  # the chat is told either way; its next start resolves anew
-                logger.warning("chat reload: chat=%s was not closed for the team account",
-                               cid[:8], exc_info=True)
-        told[cid] = line
-    await _tell(told)
+    await _tell(await setup_reload.closes_after_switch(agent_name, live, line))
     # A warm app manager keeps the accounts it was built with: the idle ones
     # go now, a busy one when its press ends (``headless_exec.drop_idle``).
     from services.apps import headless_exec
     await headless_exec.drop_idle(agent_name)
 
 
-def close_when_idle(chat_id: str, *, reason: str = "team-account",
+async def close_once_idle(session_ids: list[str], agent_name: str, *, reason: str,
+                          why: str) -> list[str]:
+    """Close each of ``session_ids`` that is a dashboard chat's session or
+    terminal, or a pre-warm (``account_closing._sessions_to_close``), kept
+    to its transcript once its turn is over: now when it is idle, else when
+    the open turn ends (``close_when_idle``), never stopping a turn. A
+    pre-warm and a session no chat names yet are closed outright. Returns
+    the ids of the chats whose session was closed or waits to be."""
+    from core.session import chat_rebuild
+    from services.agents import offboarding_sessions as closer
+    closing = await _sessions_to_close(session_ids, agent_name)
+    chats: list[str] = []
+    for victim, chat in closing.values():
+        if chat is None:
+            await closer.close_sessions([victim], why, reason=reason, revoked=False)
+            continue
+        cid = chat["id"]
+        if chat_rebuild.turn_open_while_held(chat):
+            close_when_idle(cid, reason=reason)
+        else:
+            try:
+                await chat_rebuild.close_chat_session(chat, reason=reason, require_idle=True, lock=True)
+            except chat_rebuild.ChatBusy:
+                close_when_idle(cid, reason=reason)
+            except Exception:  # noqa: BLE001  # the chat is told either way; its next start resolves anew
+                logger.warning("chat reload: chat=%s was not closed (%s)", cid[:8], why, exc_info=True)
+        chats.append(cid)
+    return chats
+
+
+def close_when_idle(chat_id: str, *, reason: str,
                     hold: Callable[[], bool] | None = None,
                     on_close: Callable[[], Awaitable[None]] | None = None) -> None:
     """Close the chat's live session once the turn open on it ends
@@ -882,8 +917,9 @@ def close_when_idle(chat_id: str, *, reason: str = "team-account",
     if old is not None:
         old.cancel()
     _idle_close_reasons[chat_id] = reason
-    _idle_closes[chat_id] = asyncio.ensure_future(
-        _close_when_idle(chat_id, reason=reason, hold=hold, on_close=on_close))
+    _idle_closes[chat_id] = background.spawn(
+        _close_when_idle(chat_id, reason=reason, hold=hold, on_close=on_close),
+        name=f"idle-close-{chat_id[:8]}", owner="chat-idle-close", at_stop=background.CANCEL)
 
 
 def close_waiting(chat_id: str, reason: str) -> bool:
@@ -904,19 +940,19 @@ async def note_account_change(chat_id: str, message: str, *, waits: bool = False
     await _account_note(chat_id, message)
 
 
-async def _close_when_idle(chat_id: str, *, reason: str = "team-account",
+async def _close_when_idle(chat_id: str, *, reason: str,
                            hold: Callable[[], bool] | None = None,
                            on_close: Callable[[], Awaitable[None]] | None = None) -> None:
-    from core.session import chat_rebuild, session_state
+    from core.session import chat_rebuild
     from storage import database as task_store
     from storage.pg import run_db
+    terminals = chat_rebuild.live_terminals(chat_id)
     try:
         chat = await run_db(task_store.get_chat, chat_id)
         sid = (chat or {}).get("session_id") or ""
-        # While the session the change found lives: a turn open for hours
-        # still ends on the old identity, never a later one. A session that
-        # ended or was built again (a new start resolved anew) needs no close.
-        while chat and sid and chat.get("session_id") == sid and session_state.session_is_held(sid):
+        # While what the change found lives: a turn open for hours still ends on the
+        # old identity. What was built again (a new start resolved anew) is left.
+        while chat and chat_rebuild.still_live(chat, sid, terminals):
             if not await run_db(chat_move.open_turn, chat) and not (hold and hold()):
                 try:
                     await chat_rebuild.close_chat_session(
@@ -939,87 +975,37 @@ async def _close_when_idle(chat_id: str, *, reason: str = "team-account",
             _idle_close_reasons.pop(chat_id, None)
 
 
-async def _sessions_to_close(session_ids: list[str], agent_name: str) -> dict[str, tuple]:
-    """``{session id: (offboarding_sessions.Live, its chat row or None)}`` of
-    the sessions built on an account that left (only a session that ran on
-    the agent's own accounts recorded one): a dashboard chat's session or
-    terminal, whatever its owner or the agent's mode, and a pre-warm. A
-    task, a call, a meeting and an app keep the account to their end, and so
-    does a delegated worker whose round is running."""
-    from core.session import (
-        chat_rebuild,
-        interactive_session,
-        prewarm_session_registry as prewarm,
-        session_kind,
-    )
-    from services.agents import offboarding_sessions as closer
-    from storage import database as task_store
-    from storage.pg import run_db
-    out: dict[str, tuple] = {}
-    for sid in session_ids:
-        if sid in prewarm._entries:
-            out[sid] = (closer.Live(sid, agent_name, closer.PREWARM, "", "", ""), None)
-            continue
-        terminal = interactive_session.get(sid)
-        chat = await run_db(task_store.get_chat, terminal.chat_id) if terminal is not None \
-            else await run_db(task_store.get_chat_by_session, sid)
-        if not chat or session_kind.of_chat(chat) is not session_kind.DASHBOARD:
-            continue
-        if chat_move._continues_delegated_work(chat) and chat_rebuild.turn_open_while_held(chat):
-            continue
-        kind = closer.INTERACTIVE if terminal is not None else closer.POOL
-        out[sid] = (closer.Live(sid, agent_name, kind, "", "", ""), chat)
-    return out
-
-
 async def account_left(mcp_name: str, agent_name: str, leaving: Leaving) -> set[str]:
     """The accounts of ``leaving`` just left the agent's own set of the tool.
     Every live session built on one (``session_state.sessions_built_on``,
-    whatever the default is now) has its running turn stopped and is closed,
-    in offboarding's bounded batch, and its chat is told once its own close
-    is done; a session on a machine that is away is ended there too. Every
-    other chat of ``leaving`` is told now. Returns the chats told."""
-    from core.session import session_state
-    from services.agents import offboarding_sessions as closer
+    whatever the default is now) stops using it first (``withdraw_left``);
+    a chat's session has its turn stopped and is closed in offboarding's
+    bounded batch, its chat told once its close is done; a session on a
+    machine that is away is ended there too. Every other chat of
+    ``leaving`` is told now, and the agent's app managers are built again for
+    their next press (``headless_exec.drop_idle``). A build in flight on one
+    reads as a build before a change, so a chat's start on it is refused
+    (``session_state.refuse_stale``). Returns the chats told."""
     from storage.pg import run_db
     if not leaving.accounts:
         return set()
-    closing = await _sessions_to_close(
-        session_state.sessions_built_on(agent_name, mcp_name, set(leaving.accounts)), agent_name)
-    closed = {chat["id"] for _, chat in closing.values() if chat}
+    for owner_sub, label in leaving.accounts:
+        session_state.note_reach_changed(agent_name, mcp_name, owner_sub, label, personal=False)
+    held: list[dict] = []
+    found = session_state.sessions_built_on(agent_name, mcp_name, set(leaving.accounts))
+    await account_closing.withdraw_left(found)
+    closing = await _sessions_to_close(found, agent_name, held=held)
+    closed = {chat["id"] for _, chat in closing.values() if chat} | {chat["id"] for chat in held}
     others = [cid for cid in dict.fromkeys(leaving.chose + leaving.on_default) if cid not in closed]
     lines = await run_db(functools.partial(
         _lines, mcp_name, agent_name, sorted(closed) + others,
         removed=closed | set(leaving.chose), default_went=bool(leaving.on_default)))
-
-    async def after(v) -> None:
-        await run_db(_forget_on_away_machine, v.session_id)
-        await session_state.security_index_written()   # on disk before anyone is told
-        chat = closing[v.session_id][1]
-        line = lines.pop(chat["id"], None) if chat else None
-        if line is not None:
-            await _tell({chat["id"]: line})
-            logger.info("chat reload: chat=%s: its %s account left the agent", chat["id"][:8], mcp_name)
-
-    await closer.close_sessions([v for v, _ in closing.values()],
-                                f"{mcp_name} account left {agent_name}",
-                                reason="account-removed", revoked=False, after=after)
+    await close_and_tell(closing, f"{mcp_name} account left {agent_name}", lines, reason="account-removed",
+                         held=tuple(held))
     await _tell({cid: lines[cid] for cid in others if cid in lines})
+    from services.apps import headless_exec
+    await headless_exec.drop_idle(agent_name)
     return closed | set(others)
-
-
-def _forget_on_away_machine(session_id: str) -> None:
-    """A session no process holds whose context names a machine that is away
-    (the platform restarted meanwhile): without its context the machine's
-    report at its return is refused and the process there ends
-    (``run_recovery._readopt_state``). Synchronous."""
-    from core.remote.satellite_connection import get_connection_manager
-    from core.session.session_state import get_session_security
-    from services.scheduler import run_recovery
-    context = get_session_security(session_id) if session_id else None
-    machine = getattr(getattr(context, "placement", None), "machine_id", "") or ""
-    if machine and not get_connection_manager().is_connected(machine):
-        run_recovery._drop_local_state(session_id)
 
 
 async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
@@ -1045,6 +1031,7 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
     deadline = time.monotonic() + wait_s
     q = await input_queue.loaded(chat_id)
     hold: Callable[[], bool] | None = None
+    own = {("limit", asker.sub), ("first", asker.sub)} if limit is not None else set()  # no other turn
     while time.monotonic() < deadline:
         claim = await input_queue.claim_when_free(
             chat_id, timeout=max(0.0, deadline - time.monotonic()))
@@ -1060,9 +1047,9 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
             # While new work is held it waits too, its row kept: a close now
             # would leave a session the hold starts nothing on. The resume, or
             # the boot's settle of the row, takes it up.
-            if drain.holding() or (chat and await run_db(chat_move.open_turn, chat)):
+            if drain.holding() or (chat and await run_db(functools.partial(chat_move.open_turn, chat, leave_out=own))):
                 if limit is not None and limit.holds_queue:
-                    input_queue.hold_first_turn(chat_id)   # held while a turn is open
+                    input_queue.hold_first_turn(chat_id, asker.sub)   # held while a turn is open
                 q.release(claim, rearm=True)
                 held = False
                 await asyncio.sleep(chat_move.TURN_POLL_S)
@@ -1074,13 +1061,14 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
             if not chat:
                 return
             # Who may continue the chat is judged on the person's standing
-            # now: the turn that asked may have ended long after the call.
+            # now: the turn that asked may have ended long after the call. A
+            # session built below its person's role asked at most at its own.
             standing = await run_db(effective_role_of, asker.sub, chat.get("agent") or "")
             if standing == roles.NO_ACCESS:
                 await _not_done(chat_id, limit, f"The session was not reloaded: {NOT_DRIVER}")
                 return
-            asker = chat_move.Asker(sub=asker.sub, role=standing,
-                                    platform_admin=roles.is_admin(standing))
+            standing = roles.capped(standing, asker.cap) if asker.cap else standing
+            asker = dataclasses.replace(asker, role=standing, platform_admin=roles.is_admin(standing))
             why = (VOICE_IN_USE if blocked is not None and blocked(chat_id)
                    else await run_db(_refusal, chat, asker))
             if why:
@@ -1106,7 +1094,7 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
                     label=away), away=away)
                 return
             terminal = await run_db(_is_terminal_chat, chat)
-            if limit is not None and limit.in_place:
+            if limit is not None and limit.in_place and await run_db(_still_persons, chat_id, asker.sub):
                 # The rebalance moves the sign-in under the live session. The
                 # claim stays through the wait: a message that waits starts
                 # only on the moved session, and nothing follows it.
@@ -1116,12 +1104,15 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
                     return
                 if await run_db(chat_move._waiting_message_goes_first, chat):
                     return
-                q.release(claim, rearm=True)
-                held = False
-                _count(chat_id)
-                _limit_started.add(asyncio.current_task())   # from here a Stop is the resume's to read
-                await _resume(chat, asker, reason, limit=limit, terminal=terminal)
-                return
+                if await run_db(_still_persons, chat_id, asker.sub):
+                    q.release(claim, rearm=True)
+                    held = False
+                    _count(chat_id)
+                    _limit_started.add(asyncio.current_task())   # from here a Stop is the resume's to read
+                    await _resume(chat, asker, reason, limit=limit, terminal=terminal)
+                    return
+            # Not in place, or the live session is no longer its person's (a
+            # follow-up's round took the chat): close it and build theirs.
             if limit is not None and terminal and hold is None:
                 from services.engines import pool_moves
                 hold = pool_moves.terminal_hold(chat_id, LIMIT_HELD)
@@ -1130,11 +1121,10 @@ async def _wait_and_reload(chat_id: str, asker: chat_move.Asker, reason: str,
             try:
                 held = False   # the hold gives the claim back, whatever happens in it
                 async with chat_rebuild.closed(chat_id, reason="account" if limit else "reload",
-                                               by=asker.sub, claim=claim,
-                                               **({"hold": hold} if hold is not None else {})) as rebuilt:
+                                               by=asker.sub, claim=claim, hold=hold) as rebuilt:
                     switched: list[str] = []
                     if limit is None:
-                        switched = await run_db(_write_choices, rebuilt.chat, asker.sub, choices)
+                        switched = [*await run_db(_write_choices, rebuilt.chat, asker.sub, choices), *filter(None, [rebuilt.ended])]
                         await _note(chat_id, reloaded_sentence(reason, switched))
                     else:
                         from services.engines import pool_limits
@@ -1184,6 +1174,21 @@ async def _not_done(chat_id: str, limit: _Limit | None, line: str, *, away: str 
         await _note(chat_id, LIMIT_FAILED, wire.MOVED_FAILED)
 
 
+def _still_persons(chat_id: str, person: str) -> bool:
+    """Whether the chat's live session is still its person's, so their cut
+    turn may go on in place: always outside a chat the agent works in as
+    itself (``visibility.lane_scope``), there only while the session its row
+    names runs as ``person`` (``spender.session_person``), never a session a
+    follow-up's round started. Synchronous."""
+    from core.config import spender
+    from core.session import visibility
+    from storage import database as task_store
+    chat = task_store.get_chat(chat_id)
+    if not chat or visibility.lane_scope(chat) is None:
+        return True
+    return spender.session_person(chat.get("session_id") or "") == person
+
+
 def _is_terminal_chat(chat: dict) -> bool:
     from core import execution_mode
     return execution_mode.is_interactive(chat_override=chat.get("execution_mode") or None)
@@ -1192,7 +1197,6 @@ def _is_terminal_chat(chat: dict) -> bool:
 def _watch_terminal(chat_id: str) -> None:
     """Tell the chat's viewers when its new terminal is up, so an open page
     attaches to it (live only, no card)."""
-    from core import background
 
     async def _watch() -> None:
         from core.session import interactive_session
@@ -1208,7 +1212,7 @@ def _watch_terminal(chat_id: str) -> None:
                 return
             await asyncio.sleep(0.5)
 
-    background.spawn(_watch(), name="chat-reload-terminal", owner="chat_reload")
+    background.spawn(_watch(), name="chat-reload-terminal", owner="chat_reload", at_stop=background.FINISH)
 
 
 async def _resume(chat: dict, asker: chat_move.Asker, reason: str,
@@ -1309,6 +1313,7 @@ async def _resume(chat: dict, asker: chat_move.Asker, reason: str,
             mode=mode, kind=session_kind.DASHBOARD.name, build=chat_rebuild.AS_CHAT,
             persist_event=_persist, allow_ws=False, allow_pty=terminal,
             fresh_without_session=True, on_outcome=_outcome,
+            stores_when_held=False, cap=asker.cap,
         )
     except Exception:  # noqa: BLE001  # a rung that raises (the spawn's guard, a broken start) is undone like an undelivered nudge
         logger.warning("chat reload: chat=%s: the resume raised", cid[:8], exc_info=True)
@@ -1412,13 +1417,14 @@ def may_continue_after_limit(chat_id: str, person: str) -> bool:
 def schedule_for_limit(chat_id: str, *, person: str, session_id: str, old_sub: str,
                        in_place: bool, fresh: bool = False, told: bool = False,
                        since: int | None = None, wait_s: float = WAIT_S,
-                       holds_queue: bool = False, unattended: bool = False) -> bool:
+                       holds_queue: bool = False, unattended: bool = False, cap: str = "") -> bool:
     """One continuation after a limit, through the reload's own wait and a
     ``LIMIT`` row. ``in_place``: the session takes the new sign-in under it;
     else it is closed and starts on the pool's pick. ``fresh``: it starts
     from the chat's history. ``since``: the newest person row at the limit.
     ``holds_queue``: the chat's queue is held for the waiter until its claim.
-    Nothing when a reload or a continuation already waits; an account close
+    ``cap``: the role its session keeps (its row's after a restart). Nothing
+    when a reload or a continuation already waits; an account close
     waiting for the chat gives way. On the loop. Whether it was scheduled."""
     if waiting(chat_id):
         logger.info("chat reload: chat=%s: a %s already waits", chat_id[:8],
@@ -1431,8 +1437,9 @@ def schedule_for_limit(chat_id: str, *, person: str, session_id: str, old_sub: s
             old.cancel()
     if holds_queue:
         from core.events import input_queue
-        input_queue.hold_first_turn(chat_id)
-    _arm(chat_id, chat_move.Asker(sub=person, role="", platform_admin=False), "", {}, ("", 0),
+        input_queue.hold_first_turn(chat_id, person)
+    cap = cap or getattr(session_state.get_session_security(session_id), "role_cap", "") or ""
+    _arm(chat_id, chat_move.Asker(sub=person, role="", platform_admin=False, cap=cap), "", {}, ("", 0),
          _voice_holds, wait_s,
          limit=_Limit(session_id, old_sub, in_place, fresh, since=since, told=told,
                       holds_queue=holds_queue, unattended=unattended))
@@ -1473,12 +1480,11 @@ def _after_terminal_queue(chat_id: str, session_id: str) -> None:
     """The continuation waits in the live terminal's queue: the terminal's own
     turn end after it clears the chat's mark, and a draft that holds it for
     ``LIMIT_HOLD_S`` tells the chat once."""
-    from core import background
     from core.session import interactive_session
     isess = interactive_session.get(session_id)
     if isess is not None:
         isess.add_turn_end_waiter(lambda *_a: limit_turn_ended(chat_id))
-    background.spawn(_tell_if_held(chat_id, session_id), name="chat-limit-held", owner="chat_reload")
+    background.spawn(_tell_if_held(chat_id, session_id), name="chat-limit-held", owner="chat_reload", at_stop=background.FINISH)
 
 
 async def _tell_if_held(chat_id: str, session_id: str) -> None:

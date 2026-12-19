@@ -1,4 +1,4 @@
-"""Inbound hooks (APPS.md "Inbound hooks"): the verifiers behind
+"""Inbound hooks: the verifiers behind
 ``POST /v1/apps/{id}/inbound/{name}`` — a vendor's signed event checked by
 the platform with the app's declared secret and the named scheme, the
 vendor's event id lifted for de-duplication, and the delivery payload the
@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from storage.db_app_deliveries import PAYLOAD_MAX_BYTES, canonical_payload
+from storage.apps.db_app_deliveries import PAYLOAD_MAX_BYTES, canonical_payload
 
 # The raw body's cap, so the wrapped delivery (the body as text, the header
 # subset, the ids) fits the store's 64 KB.

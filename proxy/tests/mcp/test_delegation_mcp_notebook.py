@@ -1,8 +1,9 @@
 """delegation-mcp's Notebook tools: ``notebook_post``
-sends the text to ``/v1/delegation/notebook`` and reads back the entry or the
-platform's refusal sentence; ``notebook_read`` prints the entries in the
-prompt's line shape with the read set; both word a paired machine's tunnel
-answer in their own sentences."""
+sends the text to ``/v1/delegation/notebook`` and reads back the entry with
+its id or the platform's refusal sentence; ``notebook_read`` prints the
+entries in the prompt's line shape with the read set, and the id of each
+entry the session may remove; ``notebook_remove`` takes one back by its id;
+each words a paired machine's tunnel answer in its own sentences."""
 
 from __future__ import annotations
 
@@ -52,7 +53,7 @@ def test_post_sends_the_text_and_echoes_the_entry(monkeypatch):
     seen = _fake_proxy(mod, monkeypatch, 200, {"entry": {"id": "e1", "text": "Importer landed."}})
     out = _call(mod, "notebook_post", {"text": "Importer landed."})
     assert seen == [("POST", "/v1/delegation/notebook", {"text": "Importer landed."})]
-    assert out == "Posted to the Notebook: Importer landed."
+    assert out == "Posted to the Notebook (id e1): Importer landed."
 
 
 def test_post_reads_the_platform_s_refusal(monkeypatch):
@@ -82,6 +83,54 @@ def test_read_prints_the_prompt_s_lines(monkeypatch):
     assert params == {"limit": "20", "agent": "nb-head", "since": "2026-10-28"}
     assert "times in Europe/Athens; read set: nb-alpha, nb-head" in out
     assert '- 2026-10-28 09:10 \u00b7 nb-head: "Template v3 for every project."' in out
+
+
+def test_read_shows_the_id_of_an_entry_the_session_may_remove(monkeypatch):
+    mod = _mod()
+    _fake_proxy(mod, monkeypatch, 200, {
+        "entries": [
+            {"id": "a" * 32, "agent": "nb-head", "when": "2026-10-28 09:10", "text": "Mine.",
+             "removable": True},
+            {"id": "b" * 32, "agent": "nb-head", "when": "2026-10-28 09:00", "text": "Theirs."},
+        ],
+        "read_set": ["nb-head"],
+    })
+    out = _call(mod, "notebook_read", {})
+    assert f'- 2026-10-28 09:10 \u00b7 nb-head: "Mine." (id {"a" * 32})' in out
+    assert '- 2026-10-28 09:00 \u00b7 nb-head: "Theirs."' in out and "b" * 32 not in out
+
+
+def test_remove_sends_the_id_and_says_what_to_do_next(monkeypatch):
+    mod = _mod()
+    tools = {t.name: t for t in asyncio.run(mod.list_tools())}
+    assert tools["notebook_remove"].inputSchema["required"] == ["entry_id"]
+    assert tools["notebook_remove"].annotations.readOnlyHint is False
+    seen = _fake_proxy(mod, monkeypatch, 204, None)
+    out = _call(mod, "notebook_remove", {"entry_id": "c" * 32})
+    assert seen == [("DELETE", f"/v1/delegation/notebook/{'c' * 32}", {})]
+    assert out == "Removed the entry. Post the right one if it needs correcting."
+
+
+def test_remove_answers_a_mistyped_id_before_any_call(monkeypatch):
+    """With the platform's own sentence: the tool's copy is held to it, as
+    the tool's process cannot import the platform."""
+    from services.notebook import posting
+    mod = _mod()
+    assert mod._NO_SUCH_ENTRY == posting.NO_SUCH_ENTRY
+    seen = _fake_proxy(mod, monkeypatch, 204, None)
+    for bad in ("e1", "C" * 32, "../" + "c" * 29, "c" * 33):
+        assert _call(mod, "notebook_remove", {"entry_id": bad}) == posting.NO_SUCH_ENTRY
+    assert seen == []
+
+
+def test_remove_reads_the_platform_s_refusal_and_an_old_satellite(monkeypatch):
+    mod = _mod()
+    sentence = "A run of the agent itself removes only an entry that a run of the agent posted."
+    _fake_proxy(mod, monkeypatch, 403, {"detail": sentence})
+    assert _call(mod, "notebook_remove", {"entry_id": "c" * 32}) == sentence
+    _fake_proxy(mod, monkeypatch, 403, {"error": "path-not-allowlisted"})
+    out = _call(mod, "notebook_remove", {"entry_id": "c" * 32})
+    assert "older satellite" in out and "remove a Notebook entry" in out
 
 
 def test_read_with_nothing_names_the_read_set(monkeypatch):

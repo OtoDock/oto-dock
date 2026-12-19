@@ -224,6 +224,20 @@
    }
   ],
   [
+   "tool_answer",
+   {
+    "answer": "Link sent to user: [Example](https://example.com)",
+    "is_error": false,
+    "name": "mcp__display__send_url",
+    "once": true,
+    "tool_id": "exec-fc686aa2-8e88-49f0-94f1-c73960a582b3",
+    "tool_input": {
+     "title": "Example",
+     "url": "https://example.com"
+    }
+   }
+  ],
+  [
    "subagent_start",
    {
     "description": "Count the files in the workspace folder and report the number.",
@@ -386,7 +400,7 @@
     "active": false,
     "is_error": true,
     "name": "Bash",
-    "result_summary": "1 lines",
+    "result_summary": "error: (exit 1)",
     "summary": "cat /users/dev-admin/workspace/missing.txt",
     "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
     "tool_input": {
@@ -1791,6 +1805,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "total 5064\ndrwxrwxr-x 9 person person    4096 Oct 16 22:09 .\ndrwxrwxr-x 8 person person    4096 Jul 26 04:07 ..\n-rw-r--r-- 1 person person      28 Oct 16 22:09 c9p1-note.txt\n",
       "summary": "5 lines",
       "tool_name": "Bash",
@@ -2675,6 +2690,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "Completed the workspace note.\n",
       "summary": "2 lines",
       "tool_name": "Bash",
@@ -3442,7 +3458,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -3460,8 +3476,9 @@
    "frames": [
     {
      "event": {
+      "is_error": true,
       "result_content": "(exit 1)",
-      "summary": "1 lines",
+      "summary": "error: (exit 1)",
       "tool_name": "Bash",
       "tool_use_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "type": "tool_result"
@@ -3533,7 +3550,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -3719,7 +3736,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -3810,7 +3827,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -4007,7 +4024,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -4105,7 +4122,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -4305,7 +4322,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -4337,6 +4354,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "Link sent to user: [Example](https://example.com)",
       "summary": "ok",
       "tool_name": "mcp__display__send_url",
@@ -4410,7 +4428,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -4610,7 +4628,293 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
+     "summary": "cat /users/dev-admin/workspace/missing.txt",
+     "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
+     "tool_input": {
+      "command": "cat /users/dev-admin/workspace/missing.txt",
+      "cwd": "/users/dev-admin",
+      "id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
+      "processId": null,
+      "status": "inProgress",
+      "type": "commandExecution"
+     },
+     "tool_result": "(exit 1)",
+     "type": "tool"
+    },
+    {
+     "active": false,
+     "is_error": false,
+     "name": "mcp__display__send_url",
+     "result_summary": "ok",
+     "summary": "display/send_url",
+     "tool_id": "exec-fc686aa2-8e88-49f0-94f1-c73960a582b3",
+     "tool_input": {
+      "title": "Example",
+      "url": "https://example.com"
+     },
+     "tool_result": "Link sent to user: [Example](https://example.com)",
+     "type": "tool"
+    }
+   ],
+   "frames": [],
+   "live": {
+    "active_agents": [],
+    "active_commands": [],
+    "active_delegates": [],
+    "active_tools": [],
+    "goal": null,
+    "live_blocks": [
+     {
+      "content": "**Planning the steps**\n\nThe plan, the listing, the note.",
+      "type": "thinking"
+     },
+     {
+      "content": "I’ll list the workspace, write and read back the note, then display the Example link.\n",
+      "note": true,
+      "type": "text"
+     },
+     {
+      "active": false,
+      "is_error": false,
+      "name": "Bash",
+      "result_summary": "5 lines",
+      "summary": "ls -la /users/dev-admin/workspace/",
+      "tool_id": "exec-fd1af554-383a-4bcc-9eea-6e64ae59007d",
+      "tool_input": {
+       "command": "ls -la /users/dev-admin/workspace/",
+       "cwd": "/users/dev-admin",
+       "id": "exec-fd1af554-383a-4bcc-9eea-6e64ae59007d",
+       "processId": null,
+       "status": "inProgress",
+       "type": "commandExecution"
+      },
+      "tool_result": "total 5064\ndrwxrwxr-x 9 person person    4096 Oct 16 22:09 .\ndrwxrwxr-x 8 person person    4096 Jul 26 04:07 ..\n-rw-r--r-- 1 person person      28 Oct 16 22:09 c9p1-note.txt\n",
+      "type": "tool"
+     },
+     {
+      "active": false,
+      "is_error": false,
+      "name": "Bash",
+      "result_summary": "2 lines",
+      "summary": "printf '%s\\n' 'Completed the workspace note.' > /users/dev-admin/workspace/c9p1-note.txt && cat /use...",
+      "tool_id": "exec-9662c71d-bd26-4bb0-8e49-1a1dfe9d9a52",
+      "tool_input": {
+       "command": "printf '%s\\n' 'Completed the workspace note.' > /users/dev-admin/workspace/c9p1-note.txt && cat /users/dev-admin/workspace/c9p1-note.txt",
+       "cwd": "/users/dev-admin",
+       "id": "exec-9662c71d-bd26-4bb0-8e49-1a1dfe9d9a52",
+       "processId": null,
+       "status": "inProgress",
+       "type": "commandExecution"
+      },
+      "tool_result": "Completed the workspace note.\n",
+      "type": "tool"
+     },
+     {
+      "active": false,
+      "is_error": true,
+      "name": "Bash",
+      "result_summary": "error: (exit 1)",
+      "summary": "cat /users/dev-admin/workspace/missing.txt",
+      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
+      "tool_input": {
+       "command": "cat /users/dev-admin/workspace/missing.txt",
+       "cwd": "/users/dev-admin",
+       "id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
+       "processId": null,
+       "status": "inProgress",
+       "type": "commandExecution"
+      },
+      "tool_result": "(exit 1)",
+      "type": "tool"
+     },
+     {
+      "active": false,
+      "is_error": false,
+      "name": "mcp__display__send_url",
+      "result_summary": "ok",
+      "summary": "display/send_url",
+      "tool_id": "exec-fc686aa2-8e88-49f0-94f1-c73960a582b3",
+      "tool_input": {
+       "title": "Example",
+       "url": "https://example.com"
+      },
+      "tool_result": "Link sent to user: [Example](https://example.com)",
+      "type": "tool"
+     }
+    ],
+    "meeting_agent": null,
+    "meeting_participants": [],
+    "pending_permission": null,
+    "session_id": "sid-pc-codex",
+    "streaming": true,
+    "thinking_active": false,
+    "thinking_text": "",
+    "thinking_tokens": 0,
+    "todos": [
+     {
+      "content": "List the workspace folder.",
+      "status": "completed"
+     },
+     {
+      "content": "Write and print back c9p1-note.txt.",
+      "status": "in_progress"
+     },
+     {
+      "content": "Send the Example link.",
+      "status": "pending"
+     }
+    ],
+    "workflows": {}
+   },
+   "state": {
+    "abort_requested": false,
+    "accepts_in_flight": 0,
+    "active_tools": [],
+    "cache": [
+     0,
+     0
+    ],
+    "completed": false,
+    "context": [
+     0,
+     0
+    ],
+    "cost_delta": 0.0,
+    "cumulative_cost": null,
+    "done": false,
+    "engine_prompts": [],
+    "gc_snapshots_pending": false,
+    "goal": null,
+    "has_pending_prompt": false,
+    "last_ending": null,
+    "last_error": "",
+    "last_session_cost": 0.0,
+    "leftover": [],
+    "llm_cost_delta": 0.0,
+    "mcp_cost_by_key": {},
+    "meeting_agent": null,
+    "pending_permission": null,
+    "pending_previews": [],
+    "pending_text": [],
+    "permission_active": null,
+    "permission_buffer": [],
+    "pinged": [],
+    "plan_filename": "",
+    "queue_closed": true,
+    "recovery_eligible": null,
+    "registry": {
+     "completed": [],
+     "has_pending": false,
+     "spawned": []
+    },
+    "retried": [],
+    "session_mode": "auto",
+    "steer_saved_ranges": [],
+    "thinking_text": "",
+    "title_armed": true,
+    "todos": [
+     {
+      "content": "List the workspace folder.",
+      "status": "completed"
+     },
+     {
+      "content": "Write and print back c9p1-note.txt.",
+      "status": "in_progress"
+     },
+     {
+      "content": "Send the Example link.",
+      "status": "pending"
+     }
+    ],
+    "tokens": [
+     0,
+     0
+    ],
+    "tool_seen": 4,
+    "viewers": [
+     [
+      true,
+      false,
+      0
+     ]
+    ],
+    "workflows_forwarded": []
+   },
+   "step": "event:tool_answer/mcp__display__send_url"
+  },
+  {
+   "blocks": [
+    {
+     "content": "**Planning the steps**\n\nThe plan, the listing, the note.",
+     "type": "thinking"
+    },
+    {
+     "content": "I’ll list the workspace, write and read back the note, then display the Example link.\n",
+     "note": true,
+     "type": "text"
+    },
+    {
+     "name": "TodoWrite",
+     "tool_input": {
+      "todos": [
+       {
+        "content": "List the workspace folder.",
+        "status": "completed"
+       },
+       {
+        "content": "Write and print back c9p1-note.txt.",
+        "status": "in_progress"
+       },
+       {
+        "content": "Send the Example link.",
+        "status": "pending"
+       }
+      ]
+     },
+     "type": "tool"
+    },
+    {
+     "active": false,
+     "is_error": false,
+     "name": "Bash",
+     "result_summary": "5 lines",
+     "summary": "ls -la /users/dev-admin/workspace/",
+     "tool_id": "exec-fd1af554-383a-4bcc-9eea-6e64ae59007d",
+     "tool_input": {
+      "command": "ls -la /users/dev-admin/workspace/",
+      "cwd": "/users/dev-admin",
+      "id": "exec-fd1af554-383a-4bcc-9eea-6e64ae59007d",
+      "processId": null,
+      "status": "inProgress",
+      "type": "commandExecution"
+     },
+     "tool_result": "total 5064\ndrwxrwxr-x 9 person person    4096 Oct 16 22:09 .\ndrwxrwxr-x 8 person person    4096 Jul 26 04:07 ..\n-rw-r--r-- 1 person person      28 Oct 16 22:09 c9p1-note.txt\n",
+     "type": "tool"
+    },
+    {
+     "active": false,
+     "is_error": false,
+     "name": "Bash",
+     "result_summary": "2 lines",
+     "summary": "printf '%s\\n' 'Completed the workspace note.' > /users/dev-admin/workspace/c9p1-note.txt && cat /use...",
+     "tool_id": "exec-9662c71d-bd26-4bb0-8e49-1a1dfe9d9a52",
+     "tool_input": {
+      "command": "printf '%s\\n' 'Completed the workspace note.' > /users/dev-admin/workspace/c9p1-note.txt && cat /users/dev-admin/workspace/c9p1-note.txt",
+      "cwd": "/users/dev-admin",
+      "id": "exec-9662c71d-bd26-4bb0-8e49-1a1dfe9d9a52",
+      "processId": null,
+      "status": "inProgress",
+      "type": "commandExecution"
+     },
+     "tool_result": "Completed the workspace note.\n",
+     "type": "tool"
+    },
+    {
+     "active": false,
+     "is_error": true,
+     "name": "Bash",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -4732,7 +5036,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -4943,7 +5247,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -5059,7 +5363,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -5270,7 +5574,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -5399,7 +5703,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -5610,7 +5914,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -5726,7 +6030,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -5943,7 +6247,7 @@
      "active": false,
      "is_error": true,
      "name": "Bash",
-     "result_summary": "1 lines",
+     "result_summary": "error: (exit 1)",
      "summary": "cat /users/dev-admin/workspace/missing.txt",
      "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
      "tool_input": {
@@ -6081,7 +6385,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {
@@ -6300,7 +6604,7 @@
       "active": false,
       "is_error": true,
       "name": "Bash",
-      "result_summary": "1 lines",
+      "result_summary": "error: (exit 1)",
       "summary": "cat /users/dev-admin/workspace/missing.txt",
       "tool_id": "exec-484a58c0-9e47-4a4f-a1c2-6b0f8ad92e11",
       "tool_input": {

@@ -1,12 +1,14 @@
-"""What a turn touched, in the words a check's condition uses (CHECKS.md
-"Conditions"): the kind of a written file from its extension, the events a
+"""What a turn touched, in the words a check's condition uses:
+the kind of a written file from its extension, the events a
 shell command or a tool call stands for. One table, tested; the dashboard's
 ``lib/fileTypes.ts`` keeps its own for icons.
 """
 
 from __future__ import annotations
 
-import re
+from typing import Any
+
+from services.checks import patterns
 
 KINDS = ("code", "document", "spreadsheet", "presentation", "image", "video",
          "audio", "data", "text", "other")
@@ -54,27 +56,30 @@ def classify_path(path: str) -> str:
 
 
 # Shell commands → events. Each pattern is matched against the whole command
-# text (``re.search``), so a ``cd x && git commit`` counts; the word
-# boundaries keep ``git commit-tree`` and ``pytest-cov`` from matching.
-_COMMAND_EVENTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+# text (a search), so a ``cd x && git commit`` counts; the word boundaries keep
+# ``git commit-tree`` and ``pytest-cov`` from matching. RE2, as a person's
+# pattern (``patterns``): a record's command is read in a straight line.
+_COMMAND_EVENTS: tuple[tuple[str, Any], ...] = tuple((event, patterns.compile(pattern)) for event, pattern in (
     # ``git [options] commit`` within one pipeline segment; ``commit-tree``
     # and ``push-x`` are not the words.
-    ("commit", re.compile(r"\bgit\b[^|;&\n]*?\scommit(?![\w-])")),
-    ("push", re.compile(r"\bgit\b[^|;&\n]*?\spush(?![\w-])")),
-    ("build", re.compile(
-        r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\bmake\b|\bcargo\s+build\b|"
-        r"\bgo\s+build\b|\btsc\b|\bvite\s+build\b|\bdocker\s+(?:buildx\s+)?build\b|"
-        r"\bgradle\w*\s+(?:build|assemble)\b|\bmvn\s+(?:package|install|compile)\b|"
-        r"\bpython3?\s+-m\s+build\b")),
-    ("test", re.compile(
-        r"\bpytest\b|\bvitest\b|\bjest\b|\bmocha\b|\bcargo\s+test\b|\bgo\s+test\b|"
-        r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bpython3?\s+-m\s+(?:pytest|unittest)\b|"
-        r"\bphpunit\b|\brspec\b|\bmvn\s+test\b|\bgradle\w*\s+test\b")),
-    ("render", re.compile(r"\bffmpeg\b|\bblender\b|\bmagick\b|\bconvert\s+\S+\.(?:png|jpg|jpeg|webp)\b")),
-    ("publish", re.compile(
-        r"\bnpm\s+publish\b|\bgh\s+release\s+create\b|\btwine\s+upload\b|\bcargo\s+publish\b|"
-        r"\bgit\b[^|;&\n]*?\spush(?![\w-])[^|;&\n]*--tags\b|\bdocker\s+push\b")),
-)
+    ("commit", r"\bgit\b[^|;&\n]*?\scommit(?:[^\w-]|$)"),
+    ("push", r"\bgit\b[^|;&\n]*?\spush(?:[^\w-]|$)"),
+    ("build",
+     r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\bmake\b|\bcargo\s+build\b|"
+     r"\bgo\s+build\b|\btsc\b|\bvite\s+build\b|\bdocker\s+(?:buildx\s+)?build\b|"
+     r"\bgradle\w*\s+(?:build|assemble)\b|\bmvn\s+(?:package|install|compile)\b|"
+     r"\bpython3?\s+-m\s+build\b"),
+    ("test",
+     r"\bpytest\b|\bvitest\b|\bjest\b|\bmocha\b|\bcargo\s+test\b|\bgo\s+test\b|"
+     r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bpython3?\s+-m\s+(?:pytest|unittest)\b|"
+     r"\bphpunit\b|\brspec\b|\bmvn\s+test\b|\bgradle\w*\s+test\b"),
+    ("render", r"\bffmpeg\b|\bblender\b|\bmagick\b|\bconvert\s+\S+\.(?:png|jpg|jpeg|webp)\b"),
+    # A push's own word, then ``--tags`` in the same segment: the character
+    # after ``push`` is neither a word's nor a segment's end.
+    ("publish",
+     r"\bnpm\s+publish\b|\bgh\s+release\s+create\b|\btwine\s+upload\b|\bcargo\s+publish\b|"
+     r"\bgit\b[^|;&\n]*?\spush[^\w|;&\n-][^|;&\n]*--tags\b|\bdocker\s+push\b"),
+))
 
 # MCP tools that stand for an event on their own (the tool name is on the
 # record on every placement).

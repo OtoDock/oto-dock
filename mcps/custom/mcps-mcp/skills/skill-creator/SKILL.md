@@ -495,3 +495,9 @@ agent in Agent Settings → Skills, and agents can request it via the
 mcps-mcp `request_skill_install` tool. The description-optimization loop
 (`claude -p`) works in Claude-engine sessions here; in Codex-engine
 sessions skip it, as in the Claude.ai guidance above.
+
+A command written in a skill's text does not run when the skill loads on
+OtoDock: a `` ```! `` block or an inline `` !`command` `` reaches the agent
+as a placeholder. Put the command in a script under `scripts/` and say in
+SKILL.md when to run it. The agent runs it like any other command, through
+OtoDock's checks.

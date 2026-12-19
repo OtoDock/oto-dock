@@ -1,0 +1,360 @@
+{
+ "engine_home_children": {
+  "": null,
+  ".claude": null,
+  "users/alice/.claude": [
+   "agents",
+   "commands",
+   "output-styles",
+   "skills"
+  ],
+  "users/alice/.codex": [
+   "prompts",
+   "skills"
+  ],
+  "users/alice/workspace/.claude": null,
+  "workspace": null,
+  "workspace/.claude": [
+   "agents",
+   "commands",
+   "output-styles",
+   "skills"
+  ],
+  "workspace/.codex": [
+   "prompts",
+   "skills"
+  ],
+  "workspace/.git": null
+ },
+ "paths": {
+  "": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "/workspace/abs.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "C:/Users/a/workspace/x.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "README.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "app-data/app/db.sqlite": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": true,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "app-releases/app/1/index.html": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": true,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "config/agent.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "config/context/brief.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "externals/caller/x.txt": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": true,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "knowledge/.credentials/sa.json": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "knowledge/facts.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "knowledge/shared": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": ""
+  },
+  "knowledge/shared/lib-src": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": "lib-src"
+  },
+  "knowledge/shared/lib-src/guide.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": "lib-src"
+  },
+  "knowledge/shared/lib-src/marketing-extra/plan.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": "lib-src"
+  },
+  "knowledge/shared/lib-src/marketing/plan.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": "lib-src"
+  },
+  "knowledge/shared/other-src/doc.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": "other-src"
+  },
+  "service-accounts/sa.json": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "shares/snap/s.json": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": true,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/.claude": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/.claude/commands/c.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/.claude/history.jsonl": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "users/alice/.claude/projects/h/s.jsonl": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "users/alice/.codex/prompts/p.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/.codex/sessions/t.jsonl": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "users/alice/.credentials/github-tokens/t.json": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/workspace/.claude/settings.json": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/alice/workspace/a.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "users/bob/workspace/b.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/../config/x.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/./dot.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/.claude": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/.claude/projects/h/s.jsonl": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "workspace/.claude/settings.json": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "workspace/.claude/skills/x/SKILL.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/.codex/config.toml": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "workspace/.codex/prompts/p.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/.codex/state_5.sqlite": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": true,
+   "library_mirror_source": null
+  },
+  "workspace//double.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/notes.md": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/nul\u0000.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/repo/.claude/projects/h/s.jsonl": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/repo/.claude/settings.json": {
+   "is_canonical_rel_path": true,
+   "is_engine_machinery_path": true,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace/x/": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  },
+  "workspace\\win.md": {
+   "is_canonical_rel_path": false,
+   "is_engine_machinery_path": false,
+   "is_platform_only_tree": false,
+   "is_unsynced_engine_home_path": false,
+   "library_mirror_source": null
+  }
+ }
+}

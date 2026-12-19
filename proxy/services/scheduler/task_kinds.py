@@ -1,6 +1,6 @@
 """The task kinds — one leaf for the three vocabularies a task and its runs
-carry (core-seams phase 9), used module-qualified (``from services.scheduler
-import task_kinds``; ``task_kinds.TRIGGER``).
+carry, used module-qualified (``from services.scheduler import task_kinds``;
+``task_kinds.TRIGGER``).
 
 Three columns, three vocabularies, frozen spellings:
 
@@ -79,13 +79,14 @@ HANDLER = "handler"
 class TaskKind:
     """One definition kind and the facts generic code asks of it."""
     name: str
-    clocked: bool         # registers an APScheduler job when it has timing (a trigger task never)
+    clocked: bool         # registers an APScheduler job when it has timing (a trigger task, a
+                          # delegate and a judge never: each is fired by its door)
     unscheduled: bool     # accepted by POST /v1/tasks/one-time, which needs no clock
     fires: str            # SESSION | WAKE | HANDLER
     judge: bool           # the platform's own run (a check's judge, a call's wrap-up): never
                           # judged, titled by the task's name, never held by a drain
     worker: bool          # a delegate worker: a chat row with lineage, titled by the task's name
-    knowledge_rw: bool    # the manager-provenance knowledge-write opt-in at fire (PERMISSIONS.md)
+    knowledge_rw: bool    # the manager-provenance knowledge-write opt-in at fire
     button_target: bool   # an app's fire_task may point at it (a one-time task deletes itself)
     run_kind: str | None  # the run row's word; None when the kind mints no run row
 
@@ -108,9 +109,9 @@ KINDS: dict[str, TaskKind] = {k.name: k for k in (
              knowledge_rw=False, button_target=False, run_kind=None),
     TaskKind(APP, clocked=True, unscheduled=False, fires=HANDLER, judge=False, worker=False,
              knowledge_rw=False, button_target=False, run_kind=RUN_APP),
-    TaskKind(DELEGATE, clocked=True, unscheduled=False, fires=SESSION, judge=False, worker=True,
+    TaskKind(DELEGATE, clocked=False, unscheduled=False, fires=SESSION, judge=False, worker=True,
              knowledge_rw=True, button_target=False, run_kind=RUN_DELEGATE),
-    TaskKind(CHECK, clocked=True, unscheduled=False, fires=SESSION, judge=True, worker=False,
+    TaskKind(CHECK, clocked=False, unscheduled=False, fires=SESSION, judge=True, worker=False,
              knowledge_rw=False, button_target=False, run_kind=RUN_CHECK),
     # A call's wrap-up (task_type='wrapup', in-memory only, services/phone/wrapup.py).
     TaskKind(WRAPUP, clocked=False, unscheduled=False, fires=SESSION, judge=True, worker=False,
@@ -121,9 +122,9 @@ TASK_KINDS = frozenset(KINDS)
 # The re-warm's opt-in from the run row's word — today's answers preserved:
 # the run column spells ``one-time``, which the old word-set (spelled
 # ``one_time``) never matched, and a trigger task's run row was stamped
-# ``one-time`` before phase 9 fixed the classifier, so neither a one-time
-# nor a trigger task's continued chat opted in. Whether they should follow
-# their fire is the operator's call (the plan's "Put to the operator").
+# ``one-time`` by an older classifier, so neither a one-time nor a trigger
+# task's continued chat opted in. Whether they should follow their fire is
+# not decided.
 RUN_KINDS: dict[str, RunKind] = {k.name: k for k in (
     RunKind(RUN_SCHEDULED, knowledge_rw=True),
     RunKind(RUN_ONE_TIME, knowledge_rw=False),

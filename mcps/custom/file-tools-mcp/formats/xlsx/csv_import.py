@@ -114,14 +114,15 @@ def _op_import_csv(job, ctx: OpCtx, op: dict) -> None:
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.utils import get_column_letter
 
-    import excel
+    from formats.xlsx import cell_coercion
+    from formats.xlsx.read import _parse_cell_ref
 
     ws = job.sheet(op.get("sheet"))
     path = op["csv_path"]
     text = _decode(_read_bounded(path), op.get("encoding"))
     rows = _rows(text, _delimiter(text, op.get("delimiter")))
     width = max(len(row) for row in rows)
-    col0, row0 = excel._parse_cell_ref(op.get("start_cell", "A1"))
+    col0, row0 = _parse_cell_ref(op.get("start_cell", "A1"))
     if col0 + width - 1 > MAX_COL:
         raise OpError(Code.BAD_VALUE, f"{width} columns from {op.get('start_cell', 'A1')} run past column XFD, "
                       "the last one a sheet has", hint="Start further left, or split the file by columns.")
@@ -153,13 +154,13 @@ def _op_import_csv(job, ctx: OpCtx, op: dict) -> None:
                 continue
             if raw.strip().isdigit():
                 kept_text += 1
-            value, kind = excel._coerce_cell_value(raw)
-            if kind is not None and kind in excel._TEMPORAL_KINDS:
-                excel._set_coerced(cell, value, kind, raw=raw)
-                excel._tally_coercion(tally, kind, raw, cell.coordinate)
+            value, kind = cell_coercion._coerce_cell_value(raw)
+            if kind is not None and kind in cell_coercion._TEMPORAL_KINDS:
+                cell_coercion._set_coerced(cell, value, kind, raw=raw)
+                cell_coercion._tally_coercion(tally, kind, raw, cell.coordinate)
                 continue
             if kind is not None:
-                excel._tally_coercion(tally, kind, raw, cell.coordinate)
+                cell_coercion._tally_coercion(tally, kind, raw, cell.coordinate)
             # Text that looks like a formula stays text: a file's '=cmd|...'
             # must never become a formula.
             cell.value = raw
@@ -182,7 +183,7 @@ def _op_import_csv(job, ctx: OpCtx, op: dict) -> None:
         ctx.note(f"{kept_text} digit value(s) with a leading zero or over {_MAX_DIGITS} digits kept as text")
     if stripped:
         ctx.note(f"{stripped} control character(s) a worksheet cannot hold were removed")
-    excel._flush_coercion(tally, ctx, ws.title)
+    cell_coercion._flush_coercion(tally, ctx, ws.title)
 
 
 OPS = [

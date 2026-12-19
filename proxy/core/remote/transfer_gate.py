@@ -21,11 +21,12 @@ path" constant).
 LOCK-ORDER INVARIANT — THE GATE IS INNERMOST. Established order::
 
     sync_lock(machine,agent) → _window(8) → path lock(agent,rel) → GATE
-        → credit → acks
+        → pair lock(machine,agent,rel) → credit → acks
 
-A gate holder only awaits the credit and ack futures (bounded by the push's
-progress deadline; deregister rejects pending futures) — it never acquires
-any outer lock, so the wait-for graph is acyclic. Do NOT acquire the gate
+A gate holder only awaits the pair's lock, whose holder waits for the link,
+and the credit and ack futures (bounded by the push's progress deadline;
+deregister rejects pending futures) — it never acquires any outer lock, so
+the wait-for graph is acyclic. Do NOT acquire the gate
 around anything that takes a sync/path lock. ``asyncio.Semaphore`` wakes
 waiters FIFO → starvation-free.
 

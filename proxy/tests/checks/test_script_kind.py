@@ -1,4 +1,4 @@
-"""The script and handler kinds (CHECKS.md) and the shared script runner:
+"""The script and handler kinds and the shared script runner:
 the spec a check builds from the judged session (its identity, the check
 folder read-only, the changed set as the payload, the session's machine
 folder), the verdict from the exit code or a JSON block, the remote frame
@@ -23,6 +23,7 @@ from services.checks import changed_set as cs, documents as d
 from services.checks.kinds import script_kind
 from services.checks.render import Verdict
 from services.scripts import runner
+from tests.execution.test_sandbox import held_files
 
 AGENT = "script-agent"
 
@@ -493,7 +494,8 @@ def test_a_scripts_sandbox_shows_no_sessions_home(tmp_path, monkeypatch, usernam
     empty = tmp_path / "empty"
     empty.mkdir()
     host = render.RenderHost(agents_root=str(agents), mcps_root=str(tmp_path / "mcps"), empty_dir=str(empty),
-                             launcher="/bin/true", uid=os.getuid(), gid=os.getgid())
+                             launcher="/bin/true", uid=os.getuid(), gid=os.getgid(),
+                             **held_files(tmp_path / "state"))
     script = "for d in /workspace/.claude/own /users/alice/.claude/own; do [ -d $d ] && ls -A $d; done; echo end"
     cmd = render.render(desc, host, ["/bin/sh", "-c", script])
     out = subprocess.run(cmd[cmd.index("bwrap"):], capture_output=True, text=True, timeout=30)
@@ -562,7 +564,8 @@ def test_the_script_that_runs_is_the_script_that_was_judged(tmp_path, monkeypatc
     empty = tmp_path / "empty"
     empty.mkdir()
     host = render.RenderHost(agents_root=str(tmp_path / "agents"), mcps_root=str(tmp_path / "mcps"),
-                             empty_dir=str(empty), launcher="/bin/true", uid=os.getuid(), gid=os.getgid())
+                             empty_dir=str(empty), launcher="/bin/true", uid=os.getuid(), gid=os.getgid(),
+                             **held_files(tmp_path / "state"))
     cmd = render.render(desc, host, ["/bin/sh", "-c", "sh /check/lint.sh; cat /check/helper.txt"])
     out = subprocess.run(cmd[cmd.index("bwrap"):], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
@@ -697,3 +700,126 @@ def test_a_staging_that_fails_midway_leaves_no_run_folder(tmp_path, monkeypatch)
     with pytest.raises(runner.ScriptRefused):
         runner.compute_frame(spec)
     assert not (spec.scratch_root / spec.run_id).exists()
+
+
+# --- the role a script runs at --------------------------------------------------
+
+
+def _person(sub: str, username: str, platform_role: str = "member") -> None:
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO users (sub, email, name, role, created_at, last_login, username) "
+            "VALUES (%s, %s, %s, %s, now()::text, now()::text, %s)",
+            (sub, f"{username}@test.com", username, platform_role, username))
+        conn.commit()
+
+
+def test_a_script_runs_at_the_lower_of_the_sessions_role_and_its_ceiling(tmp_path, monkeypatch):
+    """A check whose ceiling is the manager tier runs at manager inside an
+    admin's turn, one whose ceiling is an editor's writes no knowledge;
+    inside a lower session the session's own role holds."""
+    import config
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path / "agents")
+    check = _check(tmp_path)
+    admin = _target(role="admin", security=SecurityContext(
+        role="admin", username="alice", agent=AGENT, is_admin_agent=False, knowledge_rw=True))
+    spec = script_kind.build_spec(check, admin, _changed(), script=b"x", sha256="s", ceiling="manager")
+    assert spec.role == "manager" and spec.knowledge_rw is True
+    spec = script_kind.build_spec(check, admin, _changed(), script=b"x", sha256="s", ceiling="editor")
+    assert spec.role == "editor" and spec.knowledge_rw is False
+    spec = script_kind.build_spec(check, _target(), _changed(), script=b"x", sha256="s", ceiling="manager")
+    assert spec.role == "editor"
+
+
+def _ran_at(check, role: str, monkeypatch) -> str:
+    """The role the kind's own run gives the script inside a session of ``role``."""
+    ran: list = []
+
+    async def run_remote(spec, machine_id):
+        ran.append(spec.role)
+        return runner.ScriptResult(exit_code=0, output="", timed_out=False, ran_on=machine_id,
+                                   seconds=0.1)
+    monkeypatch.setattr(runner, "run_remote", run_remote)
+    target = _target(role=role, security=SecurityContext(role=role, username="alice", agent=AGENT,
+                                                         is_admin_agent=False),
+                     placement=placement.PlacementCapabilities(kind=placement.KIND_ADMIN_REMOTE,
+                                                               machine_id="m-1", label="laptop"))
+    v = asyncio.run(script_kind.run(check, target, _changed(), round_no=1))
+    assert v.status == "pass", v.reason
+    return ran[-1]
+
+
+#: The judged session's role, and the role an agent's check's script has there.
+_AGENTS_CHECK = {"manager": "manager", "contributor": "contributor", "admin": "manager"}
+
+
+def _saved(saver: str) -> str:
+    """The save's record (``updated_by``) for each kind of saver, with what
+    became of the person since: a manager saved it, then lost the role."""
+    from storage.identity import db_users
+    _person("u-mona", "mona")
+    db_users.add_user_agent("u-mona", AGENT, "manager", "u-admin")
+    if saver == "a manager since demoted":
+        db_users.set_user_agent_role("u-mona", AGENT, "contributor")
+        return "mona"
+    if saver == "a manager since removed from the agent":
+        db_users.set_user_agents("u-mona", [], "u-admin")
+        return "mona"
+    if saver == "a manager whose account is gone":
+        db_users.delete_user("u-mona")
+        return "mona"
+    if saver == "a manager since demoted, on an agent with no personal sessions":
+        db_users.set_user_agent_role("u-mona", AGENT, "contributor")
+        return "u-mona"
+    return {"a hand edit": "file", "a template's install": "template:notes@1"}[saver]
+
+
+@pytest.mark.parametrize("saver", [
+    "a manager since demoted", "a manager since removed from the agent", "a manager whose account is gone",
+    "a manager since demoted, on an agent with no personal sessions", "a hand edit", "a template's install"])
+def test_an_agents_check_runs_with_the_sessions_role_and_never_above_a_managers(
+        temp_db, tmp_path, monkeypatch, saver):
+    from storage.agents import agent_store
+    check = _agents_check(tmp_path, monkeypatch)
+    agent_store.create_agent(AGENT, "Script Agent", created_by="u-admin")
+    check.updated_by = _saved(saver)
+    assert {role: _ran_at(check, role, monkeypatch) for role in _AGENTS_CHECK} == _AGENTS_CHECK
+
+
+def test_a_persons_own_check_has_its_owners_role_at_most(temp_db, tmp_path, monkeypatch):
+    from storage.agents import agent_store
+    from storage.identity import db_users
+    check = _agents_check(tmp_path, monkeypatch)
+    agent_store.create_agent(AGENT, "Script Agent", created_by="u-admin")
+    _person("u-mona", "mona")
+    db_users.add_user_agent("u-mona", AGENT, "manager", "u-admin")
+    check.owner = "mona"
+    assert _ran_at(check, "admin", monkeypatch) == "manager"
+    assert _ran_at(check, "contributor", monkeypatch) == "contributor"
+    db_users.set_user_agent_role("u-mona", AGENT, "contributor")
+    assert _ran_at(check, "admin", monkeypatch) == "contributor"
+    assert _ran_at(check, "manager", monkeypatch) == "contributor"
+    db_users.delete_user("u-mona")
+    assert _ran_at(check, "manager", monkeypatch) == "viewer"
+
+
+def test_an_admins_turn_runs_a_managers_check_at_manager(temp_db, tmp_path, monkeypatch):
+    from storage.agents import agent_store
+    from storage.identity import db_users
+    check = _agents_check(tmp_path, monkeypatch)
+    agent_store.create_agent(AGENT, "Script Agent", created_by="u-admin")
+    _person("u-mona", "mona")
+    db_users.add_user_agent("u-mona", AGENT, "manager", "u-admin")
+    check.updated_by = "mona"
+    ran: list = []
+
+    async def run_remote(spec, machine_id):
+        ran.append(spec.role)
+        return runner.ScriptResult(exit_code=0, output="", timed_out=False, ran_on=machine_id,
+                                   seconds=0.1)
+    monkeypatch.setattr(runner, "run_remote", run_remote)
+    target = _target(role="admin", placement=placement.PlacementCapabilities(
+        kind=placement.KIND_ADMIN_REMOTE, machine_id="m-1", label="laptop"))
+    v = asyncio.run(script_kind.run(check, target, _changed(), round_no=1))
+    assert v.status == "pass" and ran == ["manager"]

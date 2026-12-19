@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 import config
 from api.hooks import routing
+from api.hooks.paths import PathText
 from api.sessions.sessions import verify_api_key_async, verify_session_match_async
 from core.session.session_state import (
     _dashboard_notify_queues,
@@ -47,8 +48,7 @@ class HookToolResultRequest(BaseModel):
     tool_use_id: str = ""
     summary: str
     result_content: str = ""
-    # Whether the tool call failed — the MCP cost engine skips charging for
-    # failed calls (see stream_pump TOOL_RESULT handler).
+    # Whether the tool call failed: the card's mark. No cost is decided by it.
     is_error: bool = False
     # Interactive TUI mcp__ calls: feed the session allow-memory only, no
     # chat rendering (the terminal already rendered the result).
@@ -101,7 +101,7 @@ async def hook_tool_result(req: HookToolResultRequest, authorization: str | None
     # ("don't ask again") now owns interactive persistence.)
     if req.memory_only:
         # A terminal's transcript tailer records the call (one source per
-        # placement — HOOKS.md).
+        # placement).
         return {"status": "ok"}
 
     # The headless Claude placement's ONE post_tool source is this forwarder.
@@ -157,7 +157,7 @@ _KINDS_MAX = 16
 async def hook_stop(req: HookStopRequest, authorization: str | None = Header(None)):
     """Called by the Stop hook at turn end, on both engines.
 
-    The platform's ``turn_end`` verdict (HOOKS.md "Shapes per event"): for a
+    The platform's ``turn_end`` verdict: for a
     TERMINAL session (the CLI drives the turn) the hook is the one point that
     can hold the turn open, so the verdict is answered here as
     ``{"decision": "block", "reason": …}`` and the script prints it; for a
@@ -292,7 +292,7 @@ async def hook_subagent(req: HookSubagentRequest, authorization: str | None = He
 
 class HookFileWrittenRequest(BaseModel):
     session_id: str
-    path: str
+    path: PathText
 
 
 @router.post("/v1/hooks/file-written")
@@ -325,10 +325,8 @@ async def hook_file_written(
         rel = req.path.lstrip("/")
         if slug and rel.startswith(f"{slug}/"):
             rel = rel[len(slug) + 1:]
-            changed = await _note_written(slug, rel)
-            await _announce_written(slug, rel, changed)
-            if changed and _session_may_write(ctx, slug, rel):
-                await _hand_to_machines(slug, rel)
+            hand = await asyncio.to_thread(_session_may_write, ctx, slug, rel)
+            await after_written(slug, rel, hand=hand)
         return {"ok": True, "local": True}
     # Satellite-host cache paths push back to the original
     # absolute path via the pull's record instead of the agent-tree
@@ -344,9 +342,12 @@ async def hook_file_written(
         except ValueError:
             abs_form = ""
     if abs_form and remote_file_flow.is_host_cache_path(abs_form):
+        refused: dict = {}
         ok = await remote_file_flow.push_back_host_path(
-            req.session_id, abs_form,
+            req.session_id, abs_form, refused_out=refused,
         )
+        if refused.get("changed"):
+            return {"ok": False, "kind": "satellite_host", "error": remote_file_flow.HOST_SAVE_REFUSED}
         return {"ok": bool(ok), "kind": "satellite_host"}
     rel = req.path.lstrip("/")
     # file-tools posts the SLUG-PREFIXED agents-relative form
@@ -370,25 +371,53 @@ async def hook_file_written(
     # paired machine.
     ctx = get_session_security(req.session_id)
     slug = getattr(ctx, "agent", "") if ctx is not None else ""
-    if not _session_may_write(ctx, slug, rel):
+    if not await asyncio.to_thread(_session_may_write, ctx, slug, rel):
         # Routine, not an attack: file-tools posts this for every preview,
         # of a read-only file too. Nothing is pushed.
         logger.info("file-written: %r not pushed, session %s may not write it",
                     req.path, req.session_id[:8])
         return {"ok": False, "detail": "this session may not write that file"}
-    # The platform copy is final before the push: the next document
-    # generation is noted now, the change announced once the push answered
-    # (whatever it answered: the platform copy changed).
-    changed = True
-    if slug:
-        try:
-            changed = await _note_written(slug, rel)
-        except ImportError:
-            logger.warning("file-written: noting the write of %s failed", rel, exc_info=True)
-    ok = await remote_file_flow.push_back(req.session_id, rel)
-    if slug:
-        await _announce_written(slug, rel, changed)
-    return {"ok": bool(ok)}
+    return {"ok": await after_written(slug, rel, session_id=req.session_id)}
+
+
+async def after_written(agent_slug: str, rel: str, *, session_id: str = "", hand: bool = True) -> bool:
+    """What follows a file written into an agent's tree, once its writer
+    judged the write: the next document generation noted, the file handed to
+    the session's paired computer (a remote session) or to the machines of
+    the agent that may hold it (``hand``), and every open view told. The
+    ``file-written`` hook and a Docker tool's saved file
+    (``services/mcp/result_files.land``) take this one road. True when a
+    remote session's push was acked, or none was asked."""
+    from core.remote import remote_file_flow
+    if session_id and remote_file_flow.is_remote_session(session_id):
+        # The platform copy is final before the push: the next document
+        # generation is noted now, the change announced once the push
+        # answered (whatever it answered: the platform copy changed).
+        changed = True
+        if agent_slug:
+            try:
+                changed = await _note_written(agent_slug, rel)
+            except ImportError:
+                logger.warning("file-written: noting the write of %s failed", rel, exc_info=True)
+        ok = await remote_file_flow.push_back(session_id, rel)
+        if agent_slug:
+            await _announce_written(agent_slug, rel, changed)
+        return bool(ok)
+    changed = await _note_written(agent_slug, rel)
+    await _announce_written(agent_slug, rel, changed)
+    if changed and hand:
+        await _hand_to_machines(agent_slug, rel)
+    return True
+
+
+def _hand_saves_their_road() -> None:
+    """A Docker tool's saved file takes this module's road (a service may not
+    import the API layer, so the road is handed down)."""
+    from services.mcp import result_files
+    result_files.on_written(after_written)
+
+
+_hand_saves_their_road()
 
 
 def _session_may_write(ctx, agent_slug: str, rel: str) -> bool:

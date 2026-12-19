@@ -5,22 +5,26 @@ import { ReportReplyButton } from './ReportReplyButton'
 import { reportableReply } from '../../api/replyReports'
 
 import type { ChatMessagesHandle, DisplayMessage, MessageBlock } from './types'
-import { CARD_KIND, continuesAbove, delegateCardOf, finishedBubble, isAgentReply, nudgeNote, openTurnBubbles, pairBgCommandBlocks, REPORT_MISSING_BADGE, sendAgainKind, storedRowId, supersededUiBlocks, uiTitlesByPath } from '../../lib/messageBlocks'
-import { asksPerson, deriveActivityRuns, isNote, noteAsides, turnBusy, WORKING_GRACE_MS, type ActivityRun } from '../../lib/activityGroups'
+import { CARD_KIND, continuesAbove, delegateCardOf, finishedBubble, isAgentReply, nudgeNote, openTurnBubbles, pairBgCommandBlocks, REPORT_MISSING_BADGE, sendAgainKind, supersededUiBlocks, uiTitlesByPath } from '../../lib/messageBlocks'
+import { storedRowId } from '../../lib/chat/storedBubbles'
+import { asksPerson, carryGroupKeys, deriveActivityRuns, isNote, noteAsides, sameDrawnGroups, turnBusy, WORKING_GRACE_MS, type ActivityRun, type DrawnGroup } from '../../lib/activityGroups'
 import { useActivityDisplay } from '../../hooks/useActivityDisplay'
 import type { OlderPage } from '../../hooks/useChatMessages'
 import BlockRenderer from './ChatBlockRenderer'
 import ActivityGroup from './ActivityGroup'
-import DelegateCard from './DelegateCard'
+import DelegateCard from './cards/DelegateCard'
 import { useDelegateCards } from '../../hooks/useDelegateCards'
 import { noteChatAtBottom } from '../../lib/device/storeReview'
 import ErrorBoundary from '../ErrorBoundary'
 import type { QueuedMessage } from '../../store/types'
-import { QUEUE_WAITING, WAKE_SOURCE } from '../../api/wireEvents'
+import { WAKE_SOURCE } from '../../api/wireEvents'
 import { CARD_WORDS } from '../../lib/kinds/card'
-import { FILE_ICON_PATH, FOLDER_ICON_PATH } from './attachmentIcons'
+import QueuedMessages, { QueuedAttachments } from './QueuedMessages'
 import { useSearch } from '../../contexts/useSearch'
+import { useAuth } from '../../contexts/AuthContext'
+import { canOpenAgent } from '../../lib/permissions'
 import { copyOrSay } from '../../lib/copyText'
+import { isEditable } from '../../lib/ui/editable'
 
 /** "Working…" under the open turn's newest bubble once it stayed unchanged
  * for the grace with nothing running: every frame replaces the blocks array,
@@ -37,44 +41,6 @@ function TurnWorking({ blocks }: { blocks: MessageBlock[] }) {
     <div role="status" data-testid="turn-working" className="flex items-center gap-1.5 py-1 text-xs text-tertiary">
       <span className="w-1.5 h-1.5 rounded-full bg-status-info-solid animate-pulse" />
       <span className="animate-pulse">Working…</span>
-    </div>
-  )
-}
-
-/** The chips of a queued or held message, from the meta the frame carried:
- * the saved photos through the agent files URL (the same URL the history
- * bubbles use) and one badge per file. */
-function QueuedAttachments({ item, agentName }: { item: QueuedMessage; agentName?: string }) {
-  const images = (item.images ?? []).filter(i => i.path)
-  const files = item.files ?? []
-  if (!images.length && !files.length) return null
-  return (
-    <div className="flex flex-col gap-1 mb-1" data-testid="queued-attachments">
-      {images.length > 0 && (
-        <div className="flex gap-2 flex-wrap">
-          {images.map((img, i) => (
-            agentName ? (
-              <img
-                key={`qi-${i}`}
-                src={`/v1/agents/${agentName}/files/${encodeURI(img.path!)}`}
-                alt={img.name}
-                className="w-14 h-14 rounded-card object-cover border border-subtle"
-              />
-            ) : (
-              <span key={`qi-${i}`} className="text-xs text-secondary">{img.name}</span>
-            )
-          ))}
-        </div>
-      )}
-      {files.map((f, i) => (
-        <div key={`qf-${i}`} className="flex items-center gap-1.5 text-xs text-secondary bg-surface-card rounded-control px-2.5 py-1.5 w-fit">
-          <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                  d={f.folder ? FOLDER_ICON_PATH : FILE_ICON_PATH} />
-          </svg>
-          <span className="truncate max-w-[200px]">{f.name}</span>
-        </div>
-      ))}
     </div>
   )
 }
@@ -117,9 +83,17 @@ interface Props {
   onLoadOlder?: () => void | Promise<OlderPage>
   hasMoreOlder?: boolean
   loadingOlder?: boolean
+  /** The rows' window (a new history, a seed): an oldest bubble that
+   *  changes with it is a new window, not the page asked for. */
+  windowEpoch?: number
   /** A live interactive terminal owns this chat's dialogs — question and
    * plan cards render read-only (see BlockRenderer). */
   dialogsInTerminal?: boolean
+  /** The person may not send in this chat now: a question's answer box
+   * gets no microphone. */
+  questionMicLocked?: boolean
+  /** The connection dropped: the answer box's microphone takes no tap. */
+  questionMicDisabled?: boolean
   /** The open delegate cards, held by the page (`useDelegateCards`); without
    * them the list keeps its own. */
   openCards?: ReadonlySet<string>
@@ -127,26 +101,20 @@ interface Props {
   ref?: Ref<ChatMessagesHandle>
 }
 
-// --- Scroll tuning (items: autoscroll hysteresis + arrow settle) ---
+// --- Scroll tuning: the follow and the arrow ---
+//
+// The list is a reversed column: at its bottom it stays there by itself while
+// text grows, and anywhere else it holds what is read. So the view's place is
+// the rule, and a scroll is a person's move whatever made it (a finger, a
+// wheel, a key, the scrollbar, a wheel over an app's frame).
 
-// Accumulated upward gesture travel (wheel deltas / finger px) that breaks away
-// from the pinned-to-bottom autoscroll during streaming. One mouse-wheel tick
-// (~100px) unsticks immediately; a trackpad/touch graze under this stays pinned.
-const UNSTICK_INTENT_PX = 60
-// Settled |scrollTop| below which autoscroll re-arms during streaming. Wider
-// than the old 10px absolute-bottom rule so a momentum glide back down actually
-// re-sticks, still small enough that deliberate reading positions stay free.
-const RESTICK_STREAMING_PX = 48
-// Idle near-bottom threshold (unchanged historical behavior) — doubles as the
-// scroll-to-bottom button visibility threshold.
-const NEAR_BOTTOM_IDLE_PX = 100
+// Travel down in a row that is a move: less is the jitter of a lifting finger.
+const MOVE_DOWN_PX = 10
+// A move down that comes this near the bottom follows again: the text grows a
+// line or two while a glide ends.
+const REJOIN_PX = 48
 const SCROLL_BTN_SHOW_PX = 100
-// Trailing-timer settle fallback for browsers without the `scrollend` event.
-const SCROLL_SETTLE_MS = 120
-// A settled position only re-sticks when a user gesture happened recently —
-// content churn during streaming (reseeds, image loads) can transiently clamp
-// scrollTop near 0 and must never yank a reading viewport back to the bottom.
-const GESTURE_RESTICK_WINDOW_MS = 3000
+const UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home'])
 // How far above the view the top of the loaded history asks for the next
 // older page: far enough that it usually lands before the top is reached.
 const OLDER_PREFETCH_PX = 600
@@ -157,14 +125,25 @@ const FILL_MAX_PAGES = 6
 
 // --- Helpers ---
 
-// Format timestamp for message headers
-function formatMessageTime(iso: string): string {
+// How far above its bottom (the newest message) the list stands: a reversed
+// column counts down from 0 there, and a bounce past the bottom reads as 0.
+function fromBottom(el: HTMLElement): number {
+  return Math.max(0, -el.scrollTop)
+}
+
+// A message header's date and time ("23 Nov", "14:05").
+function messageTimeParts(iso: string): { date: string; time: string } {
   const d = new Date(iso)
-  const day = d.getDate()
   const mon = d.toLocaleString('en', { month: 'short' })
   const h = d.getHours().toString().padStart(2, '0')
   const m = d.getMinutes().toString().padStart(2, '0')
-  return `${day} ${mon}, ${h}:${m}`
+  return { date: `${d.getDate()} ${mon}`, time: `${h}:${m}` }
+}
+
+// Format timestamp for message headers
+function formatMessageTime(iso: string): string {
+  const { date, time } = messageTimeParts(iso)
+  return `${date}, ${time}`
 }
 
 // Extract plain text from message blocks for the copy button and read
@@ -243,6 +222,8 @@ export default function ChatMessages({
   onQuestionAnswer,
   onQuestionAnswerStructured,
   dialogsInTerminal,
+  questionMicLocked,
+  questionMicDisabled,
   onSendMessage,
   onPlanFetched,
   onArtifactInteraction,
@@ -255,6 +236,7 @@ export default function ChatMessages({
   onLoadOlder,
   hasMoreOlder,
   loadingOlder,
+  windowEpoch = 0,
   openCards: openCardsProp,
   onToggleCard: onToggleCardProp,
   ref,
@@ -270,16 +252,17 @@ export default function ChatMessages({
   // Where the loaded history's top was when a page was asked for, measured
   // from the content's bottom: what lands above it fades in.
   const oldEdgeRef = useRef<number | null>(null)
-  const [showScrollBtn, setShowScrollBtn] = useState(false)
-  // The store review ask waits for the end of a reply (lib/device/storeReview):
-  // the button shows from 100 px above the end.
+  // Where the view stands: at the `end`, let go of it but `near`, or `away`.
+  const [place, setPlace] = useState<'end' | 'near' | 'away'>('end')
+  const showScrollBtn = place === 'away' || (place === 'near' && !!streaming)
+  // The store review ask waits for the end of a reply (lib/device/storeReview).
+  const atEnd = place !== 'away'
   useEffect(() => {
-    noteChatAtBottom(chatId, !showScrollBtn)
+    noteChatAtBottom(chatId, atEnd)
     return () => noteChatAtBottom(chatId, false)
-  }, [chatId, showScrollBtn])
+  }, [chatId, atEnd])
   const { query: searchQuery, currentMatch } = useSearch()
-  const streamingRef = useRef(streaming)
-  useLayoutEffect(() => { streamingRef.current = streaming })
+  const { user } = useAuth()
 
   // A re-displayed ui artifact renders only at its newest position — older
   // instances of the same workspace file collapse to a chip (see UiArtifact) —
@@ -348,13 +331,33 @@ export default function ChatMessages({
     }
     return map
   }, [messages, activityDisplay, openBubbles, asidesByMsg])
+  // Each group's key, carried by the steps it holds from the groups the list
+  // drew (carryGroupKeys): what was drawn is kept per bubble, adjusted while
+  // rendering.
+  const [drawnGroups, setDrawnGroups] = useState<ReadonlyMap<string, DrawnGroup[]>>(() => new Map())
+  const { groupKeyAt, drawn } = useMemo(() => {
+    const groupKeyAt = new Map<string, Map<number, string>>()
+    const drawn = new Map<string, DrawnGroup[]>()
+    for (const msg of messages) {
+      const info = activityRunsByMsg.get(msg.id)
+      if (!info) continue
+      const bubble = msg.renderKey ?? msg.id
+      const runs = [...info.byStart.values()]
+      const groups = carryGroupKeys(drawnGroups.get(bubble), msg.blocks, runs)
+      drawn.set(bubble, groups)
+      groupKeyAt.set(msg.id, new Map(runs.map((r, i) => [r.start, groups[i].key])))
+    }
+    return { groupKeyAt, drawn }
+  }, [messages, activityRunsByMsg, drawnGroups])
+  if (!sameDrawnGroups(drawn, drawnGroups)) setDrawnGroups(drawn)
 
-  // Auto-scroll during streaming: column-reverse handles initial load positioning,
-  // but during streaming we need to keep the user at the bottom as new content arrives.
-  // In flex-col-reverse, scrollTop=0 = bottom (newest messages).
+  // The list follows by itself at its bottom: this brings back a view that
+  // follows and stands off it (a send's smooth scroll, a move down that ended
+  // near). It writes nowhere else, so it never cancels a person's scroll.
   useEffect(() => {
-    if (streaming && !userScrolledUp.current && !searchQuery && containerRef.current) {
-      containerRef.current.scrollTop = 0
+    const el = containerRef.current
+    if (streaming && !userScrolledUp.current && !searchQuery && el && fromBottom(el) >= 1) {
+      el.scrollTop = 0
     }
   }, [messages, streaming, searchQuery])
 
@@ -370,16 +373,6 @@ export default function ChatMessages({
     return () => clearTimeout(timer)
   }, [searchQuery, currentMatch])
 
-  // Detect user scroll intent via wheel/touch events (not onScroll, which fires
-  // from content growth during streaming in flex-col-reverse and causes false
-  // resets). Unsticking during streaming is INTENT-based with hysteresis: upward
-  // gesture travel accumulates until UNSTICK_INTENT_PX breaks the pin (position
-  // alone can't decide — the pin keeps snapping scrollTop back to 0, which is
-  // what made slow trackpad/touch gestures lose the fight). A downward gesture
-  // resets the accumulator; re-sticking happens on scroll settle below.
-  const upIntentRef = useRef(0)
-  const lastGestureAtRef = useRef(0)
-  const lastTouchYRef = useRef<number | null>(null)
   // Pages the fill pass asked for since the last gesture or new history, and
   // its step (defined with the scroll-back below; a gesture runs one).
   const fillPagesRef = useRef(0)
@@ -387,153 +380,77 @@ export default function ChatMessages({
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
-    // Shared post-gesture position check: button visibility + fast-path resets.
-    const checkPosition = () => {
-      requestAnimationFrame(() => {
-        if (!containerRef.current) return
-        const st = Math.abs(containerRef.current.scrollTop)
-        setShowScrollBtn(st >= SCROLL_BTN_SHOW_PX)
-        if (!streamingRef.current) {
-          if (st < NEAR_BOTTOM_IDLE_PX) {
-            userScrolledUp.current = false
-            setShowScrollBtn(false)
-          } else {
-            userScrolledUp.current = true
-          }
-        }
-      })
-    }
-    const accumulateUpIntent = (upDelta: number) => {
-      if (upDelta > 0) {
-        upIntentRef.current += upDelta
-        if (streamingRef.current && upIntentRef.current >= UNSTICK_INTENT_PX) {
-          userScrolledUp.current = true
-        }
-      } else if (upDelta < 0) {
-        upIntentRef.current = 0
-      }
-    }
-    const refreshPrependAnchor = () => {
+    const onGesture = () => {
+      fillPagesRef.current = 0
       // The user kept scrolling while an older page loads — restore to where
       // they ARE, not where they were when the sentinel fired.
-      if (prependAnchorRef.current !== null && containerRef.current) {
-        prependAnchorRef.current = containerRef.current.scrollTop
-      }
-    }
-    const handleWheel = (e: WheelEvent) => {
-      lastGestureAtRef.current = Date.now()
-      fillPagesRef.current = 0
-      accumulateUpIntent(-e.deltaY)
-      refreshPrependAnchor()
-      checkPosition()
+      if (prependAnchorRef.current !== null) prependAnchorRef.current = el.scrollTop
       fillStepRef.current()
     }
-    const handleTouchStart = (e: TouchEvent) => {
-      if (e.touches.length === 1) lastTouchYRef.current = e.touches[0].clientY
-    }
-    const handleTouchMove = (e: TouchEvent) => {
-      lastGestureAtRef.current = Date.now()
-      fillPagesRef.current = 0
-      if (e.touches.length === 1) {
-        const y = e.touches[0].clientY
-        if (lastTouchYRef.current != null) {
-          // Finger moving down reveals older content = upward scroll intent.
-          accumulateUpIntent(y - lastTouchYRef.current)
-        }
-        lastTouchYRef.current = y
-      }
-      refreshPrependAnchor()
-      checkPosition()
-      fillStepRef.current()
-    }
-    const handleTouchEnd = () => { lastTouchYRef.current = null }
-    el.addEventListener('wheel', handleWheel, { passive: true })
-    el.addEventListener('touchstart', handleTouchStart, { passive: true })
-    el.addEventListener('touchmove', handleTouchMove, { passive: true })
-    el.addEventListener('touchend', handleTouchEnd, { passive: true })
+    el.addEventListener('wheel', onGesture, { passive: true })
+    el.addEventListener('touchmove', onGesture, { passive: true })
     return () => {
-      el.removeEventListener('wheel', handleWheel)
-      el.removeEventListener('touchstart', handleTouchStart)
-      el.removeEventListener('touchmove', handleTouchMove)
-      el.removeEventListener('touchend', handleTouchEnd)
+      el.removeEventListener('wheel', onGesture)
+      el.removeEventListener('touchmove', onGesture)
     }
   }, [])
 
-  // Scroll-settle detection (`scrollend` where supported, trailing timer
-  // elsewhere): the momentum tail of a fling lands AFTER the last wheel/touch
-  // event, so the one-shot checks above read a stale position — this is what
-  // left the scroll-to-bottom arrow visible at the bottom, and what made
-  // re-sticking after a glide back down unreliable. Position reads here are
-  // safe during streaming (they never SET userScrolledUp); re-sticking is
-  // gesture-gated so content churn can't yank a reading viewport.
+  // The view's place, read at each scroll and each change of size. A move up
+  // lets go of the bottom; only a move down that comes back to it (or the
+  // arrow, or a send) follows again. With another room to scroll than at the
+  // last reading the content may have moved the view, so it counts for nothing
+  // (no picture that loads and no reseed pulls a reading view down), but for a
+  // view that left the bottom by other than what the content grew.
+  const lastReadRef = useRef({ from: 0, room: 0 })
+  const downTravelRef = useRef(0)
+  const readPlace = useCallback(() => {
+    const el = containerRef.current
+    if (!el) return
+    const last = lastReadRef.current
+    const from = fromBottom(el)
+    const room = el.scrollHeight - el.clientHeight
+    lastReadRef.current = { from, room }
+    const grown = room - last.room
+    const left = last.from < 1 && Math.abs(from - grown) >= 1
+    const moved = grown === 0 || left ? from - last.from : 0
+    if (moved > 0) {
+      downTravelRef.current = 0
+      if (from >= 1) userScrolledUp.current = true
+    } else if (moved < 0) {
+      downTravelRef.current -= moved
+      if (from < 1 || (downTravelRef.current >= MOVE_DOWN_PX && from < REJOIN_PX)) userScrolledUp.current = false
+    }
+    setPlace(from >= SCROLL_BTN_SHOW_PX ? 'away' : userScrolledUp.current && from >= 1 ? 'near' : 'end')
+  }, [])
   useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-    const onSettle = () => {
-      const c = containerRef.current
-      if (!c) return
-      const st = Math.abs(c.scrollTop)
-      setShowScrollBtn(st >= SCROLL_BTN_SHOW_PX)
-      const gestureRecent = Date.now() - lastGestureAtRef.current < GESTURE_RESTICK_WINDOW_MS
-      if (streamingRef.current) {
-        if (gestureRecent && st < RESTICK_STREAMING_PX) {
-          userScrolledUp.current = false
-          upIntentRef.current = 0
-        }
-      } else if (st < NEAR_BOTTOM_IDLE_PX) {
-        userScrolledUp.current = false
-        upIntentRef.current = 0
-        setShowScrollBtn(false)
-      }
-    }
-    const supportsScrollEnd = 'onscrollend' in window
-    let settleTimer: ReturnType<typeof setTimeout> | null = null
-    const onScrollFallback = () => {
-      if (settleTimer) clearTimeout(settleTimer)
-      settleTimer = setTimeout(onSettle, SCROLL_SETTLE_MS)
-    }
-    if (supportsScrollEnd) {
-      el.addEventListener('scrollend', onSettle)
-    } else {
-      el.addEventListener('scroll', onScrollFallback, { passive: true })
-    }
-    // Content resize (image/tool-card load, list reseed, viewport change) can
-    // put the view at the bottom without any scroll event — recompute the
-    // arrow from the settled position.
-    const ro = new ResizeObserver(() => onSettle())
+    const ro = new ResizeObserver(readPlace)
     if (contentRef.current) ro.observe(contentRef.current)
-    return () => {
-      if (supportsScrollEnd) el.removeEventListener('scrollend', onSettle)
-      else el.removeEventListener('scroll', onScrollFallback)
-      if (settleTimer) clearTimeout(settleTimer)
-      ro.disconnect()
-    }
-  }, [])
+    if (containerRef.current) ro.observe(containerRef.current)
+    return () => ro.disconnect()
+  }, [readPlace])
 
-  // onScroll: only used for scroll button visibility when NOT streaming.
-  // During streaming, the wheel/touch handlers + settle detection above manage
-  // everything (content growth fires spurious scroll events here).
-  const handleScroll = useCallback(() => {
-    const el = containerRef.current
-    if (!el) return
-    if (streamingRef.current) return  // Skip — gesture + settle handlers own streaming
-    const atBottom = Math.abs(el.scrollTop) < NEAR_BOTTOM_IDLE_PX
-    if (atBottom) {
-      userScrolledUp.current = false
-      setShowScrollBtn(false)
-    } else {
-      setShowScrollBtn(true)
+  // A key's scroll is the browser's, and Chromium drops it when a line of text
+  // lands as it starts. So a key that goes up leaves the bottom by itself.
+  useEffect(() => {
+    if (!streaming) return
+    const onKey = (e: KeyboardEvent) => {
+      const el = containerRef.current
+      if (!el || e.defaultPrevented || isEditable(e.target) || !UP_KEYS.has(e.key)) return
+      // A key pressed in a menu or a panel is theirs.
+      if (e.target !== document.body && !el.contains(e.target as Node)) return
+      if (fromBottom(el) < 1) el.scrollTop = -1
     }
-  }, [])
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [streaming])
 
   const scrollToBottom = useCallback(() => {
     userScrolledUp.current = false
-    upIntentRef.current = 0
     // An older page still loading must not restore the reading position
     // over the bottom.
     prependAnchorRef.current = null
     oldEdgeRef.current = null
-    setShowScrollBtn(false)
+    setPlace('end')
     if (containerRef.current) {
       // flex-col-reverse: scrollTop=0 = bottom (newest messages)
       containerRef.current.scrollTo({ top: 0, behavior: 'smooth' })
@@ -548,14 +465,13 @@ export default function ChatMessages({
   // Lazy scroll-back: when the top sentinel comes into view, request the next older
   // page. flex-col-reverse is bottom-anchored, so prepending older rows SHOULD
   // preserve the viewport natively — but not every engine scroll-anchors
-  // column-reverse (Firefox, some Android WebViews: the page visibly jumped
-  // when a page landed — operator report 2026-07-12), so the position is
-  // pinned explicitly: capture the bottom-referenced scrollTop when the page
-  // is requested (refreshed on user gestures while it loads), then restore it
-  // pre-paint the moment the oldest row changes. On engines that anchored
-  // correctly the restore writes the value scrollTop already has — a no-op.
-  // Refs keep the observer stable (no re-attach churn); the guard reads the
-  // latest hasMore/loading.
+  // column-reverse (Firefox, some Android WebViews: the page visibly jumps when a
+  // page lands), so the position is pinned explicitly: capture the
+  // bottom-referenced scrollTop when the page is requested (refreshed on user
+  // gestures while it loads), then restore it pre-paint the moment the oldest row
+  // changes. On engines that anchored correctly the restore writes the value
+  // scrollTop already has — a no-op. Refs keep the observer stable (no re-attach
+  // churn); the guard reads the latest hasMore/loading.
   const canLoadOlderRef = useRef(false)
   const onLoadOlderRef = useRef(onLoadOlder)
   useLayoutEffect(() => {
@@ -571,6 +487,10 @@ export default function ChatMessages({
   const committedRef = useRef(messages)
   useLayoutEffect(() => { committedRef.current = messages })
   const refillRef = useRef(false)
+  // The window the list shows, and the one an older page was asked in.
+  const windowEpochRef = useRef(windowEpoch)
+  useLayoutEffect(() => { windowEpochRef.current = windowEpoch })
+  const askedEpochRef = useRef(windowEpoch)
   const oldestId = messages[0]?.id
   const prevOldestIdRef = useRef(oldestId)
   const requestOlder = useCallback(() => {
@@ -578,6 +498,7 @@ export default function ChatMessages({
     const content = contentRef.current
     if (!root || !content || requestingRef.current || !onLoadOlderRef.current) return
     requestingRef.current = true
+    askedEpochRef.current = windowEpochRef.current
     prependAnchorRef.current = root.scrollTop
     const first = content.querySelector<HTMLElement>('[data-msg-id]')
     oldEdgeRef.current = first ? content.getBoundingClientRect().bottom - first.getBoundingClientRect().top : null
@@ -627,8 +548,12 @@ export default function ChatMessages({
     const prev = prevOldestIdRef.current
     prevOldestIdRef.current = oldestId
     if (oldestId === prev) return
-    if (prependAnchorRef.current === null) {
-      fillPagesRef.current = 0  // a new window of history, not a page
+    // A new window of history, not a page: no anchor, or a window that came
+    // while the page was loading (its rows are not the page's).
+    if (prependAnchorRef.current === null || windowEpochRef.current !== askedEpochRef.current) {
+      prependAnchorRef.current = null
+      oldEdgeRef.current = null
+      fillPagesRef.current = 0
       return
     }
     const el = containerRef.current
@@ -690,7 +615,7 @@ export default function ChatMessages({
     <div className="flex-1 relative min-h-0">
     <div
       ref={containerRef}
-      onScroll={handleScroll}
+      onScroll={readPlace}
       className="h-full overflow-y-auto flex flex-col-reverse px-1"
     >
       {/* Single child wrapper — column-reverse anchors this to the visual bottom.
@@ -705,7 +630,7 @@ export default function ChatMessages({
           Below md the bottom padding clears one row of the status badges
           that float over the bottom right corner (ChatBottomPanel), always,
           so a badge that comes or goes never moves the list. */}
-      <div ref={contentRef} className="max-w-[57.5rem] mx-auto w-full px-3 space-y-6 pt-14 pb-9 md:pb-4 overflow-x-clip">
+      <div data-copy="messages" ref={contentRef} className="max-w-[57.5rem] mx-auto w-full px-3 space-y-6 pt-14 pb-9 md:pb-4 overflow-x-clip">
         {/* Lazy scroll-back trigger (visual top = oldest loaded). The observer
             fires onLoadOlder as it nears the viewport; older rows prepend with no
             jump (column-reverse is bottom-anchored). */}
@@ -726,12 +651,12 @@ export default function ChatMessages({
             return (
               // Per-message crash isolation: one corrupt block must not
               // unmount the whole app (blank page) — see ErrorBoundary.
-              <ErrorBoundary key={msg.id} variant="inline" label="This message">
+              <ErrorBoundary key={msg.renderKey ?? msg.id} variant="inline" label="This message">
               {/* The scroll margin keeps its first line clear of the floating
                   top bar when a fold scrolls it into view (Show less). */}
               <div className="flex flex-col items-end group/msg scroll-mt-16" data-msg-id={msg.id}>
                 {/* Timestamp above bubble, and the caption of a message a card sent */}
-                <span className="text-2xs text-tertiary mb-1 mr-1">
+                <span data-copy="skip" className="text-2xs text-tertiary mb-1 mr-1">
                   {formatMessageTime(msg.createdAt)}
                   {msg.fromCard && <span className="ml-2 text-2xs text-tertiary" data-testid="message-from-card">{CARD_WORDS.fromCard}</span>}
                   {msg.sentWithKey && <span className="ml-2 text-2xs text-tertiary" data-testid="message-from-key">Sent with the key {msg.sentWithKey}</span>}
@@ -760,6 +685,8 @@ export default function ChatMessages({
                           onQuestionAnswer={onQuestionAnswer}
                           onQuestionAnswerStructured={onQuestionAnswerStructured}
                           dialogsInTerminal={dialogsInTerminal}
+                          questionMicLocked={questionMicLocked}
+                          questionMicDisabled={questionMicDisabled}
                           onSendMessage={onSendMessage}
                           onSendAgain={onSendAgain && !streaming ? () => onSendAgain(msg.id) : undefined}
                           sendAgainKind={sendAgainKind(messages, msg)}
@@ -807,6 +734,11 @@ export default function ChatMessages({
           // above draws none: it sits on the person's side.
           const prevMsg = msgIdx > 0 ? messages[msgIdx - 1] : undefined
           const continues = !!msg.continuation && continuesAbove(prevMsg, msg)
+          // An unfinished saved part the running turn's live part goes on
+          // from: one reply, so its footer waits for the live part's.
+          const nextMsg = messages[msgIdx + 1]
+          const joinedBelow = !!nextMsg?.continuation && continuesAbove(msg, nextMsg) && !finishedBubble(msg)
+            && openBubbles.has(nextMsg.id)
           const showSeparator = !continues && prevMsg && !delegateCardOf(prevMsg)
             && (prevMsg.role === 'assistant' || !!prevMsg.agentSlug)
 
@@ -835,43 +767,50 @@ export default function ChatMessages({
           ) : (
             <>
               <span
+                data-copy="skip"
                 className={`flex items-center justify-center w-6 h-6 rounded-full text-on-solid text-xs font-semibold shrink-0 ${avatarBg ? '' : 'bg-accent-agent-fill'}`}
                 style={avatarBg ? { backgroundColor: avatarBg } : undefined}
               >
                 {initial}
               </span>
-              {/* A card's header shares a phone's 85 % with the badge and the
-                  time: the name gives way, the badge and the time stay whole,
-                  the task's name waits for a wider screen. */}
-              <span className="text-sm font-semibold text-primary truncate min-w-0">{displayName}</span>
-              {msg.badge && (
-                <span className={`px-1.5 py-0.5 rounded-sm text-3xs font-medium whitespace-nowrap shrink-0 ${
-                  msg.badge === REPORT_MISSING_BADGE
-                    ? 'bg-status-warning-bg text-status-warning-fg'
-                    : 'bg-accent-agent-bg text-accent-agent-fg'
-                }`}>
-                  {msg.badge}
-                </span>
-              )}
+              {/* A card's header shares a phone's 85 % with the time: there
+                  the badge goes under the name, so the name keeps the row,
+                  and the task's name waits for a wider screen. */}
+              <span className={card ? 'flex min-w-0 flex-col items-start gap-0.5 sm:flex-row sm:items-center sm:gap-2' : 'contents'}
+                data-testid="message-header-name">
+                <span className="text-sm font-semibold text-primary truncate min-w-0 max-w-full">{displayName}</span>
+                {msg.badge && (
+                  <span data-copy="skip" className={`px-1.5 py-0.5 rounded-sm text-3xs font-medium whitespace-nowrap shrink-0 ${
+                    msg.badge === REPORT_MISSING_BADGE
+                      ? 'bg-status-warning-bg text-status-warning-fg'
+                      : 'bg-accent-agent-bg text-accent-agent-fg'
+                  }`}>
+                    {msg.badge}
+                  </span>
+                )}
+              </span>
               {card?.kind === CARD_KIND.RESULT && card.taskName && (
                 <span className="hidden sm:inline text-xs text-secondary truncate min-w-0" data-testid="delegate-card-task">
                   {card.taskName}
                 </span>
               )}
-              <span className="text-2xs text-tertiary whitespace-nowrap shrink-0">
-                {formatMessageTime(msg.createdAt)}
+              {/* A phone keeps the time and leaves the date for a wider
+                  screen, so the name has room. */}
+              <span data-copy="skip" className="text-2xs text-tertiary whitespace-nowrap shrink-0" data-testid="delegate-card-time">
+                <span className="hidden sm:inline">{messageTimeParts(msg.createdAt).date}, </span>
+                {messageTimeParts(msg.createdAt).time}
               </span>
             </>
           )
           // The worker's chat, outside the toggle (a click opens the lane,
-          // never the card).
-          const cardActions = card?.kind === CARD_KIND.RESULT && card.workerChatId && msg.agentSlug ? (
+          // never the card), for a person who may open the worker's agent.
+          const cardActions = card?.kind === CARD_KIND.RESULT && card.workerChatId && msg.agentSlug
+            && canOpenAgent(user, msg.agentSlug) ? (
             <Link
               to={`/chat/${msg.agentSlug}/${card.workerChatId}`}
               className="shrink-0 px-1.5 py-0.5 rounded-sm text-3xs font-medium text-accent-agent-fg hover:bg-surface-hover transition-colors"
-              title="Open the worker lane chat"
             >
-              Open lane
+              Open the worker's chat
             </Link>
           ) : undefined
 
@@ -890,7 +829,7 @@ export default function ChatMessages({
                   if (run) {
                     return (
                       <ActivityGroup
-                        key={`${msg.id}:${run.start}`}
+                        key={`${msg.renderKey ?? msg.id}:${groupKeyAt.get(msg.id)?.get(run.start) ?? run.start}`}
                         run={run}
                         blocks={msg.blocks}
                         msgId={msg.id}
@@ -932,6 +871,8 @@ export default function ChatMessages({
                       onQuestionAnswer={onQuestionAnswer}
                       onQuestionAnswerStructured={onQuestionAnswerStructured}
                       dialogsInTerminal={dialogsInTerminal}
+                      questionMicLocked={questionMicLocked}
+                      questionMicDisabled={questionMicDisabled}
                       onSendMessage={onSendMessage}
                       onSendAgain={onSendAgain && !streaming ? () => onSendAgain(msg.id) : undefined}
                       sendAgainKind={sendAgainKind(messages, msg)}
@@ -963,8 +904,8 @@ export default function ChatMessages({
               )}
 
               {/* Footer: copy + badges, all left-aligned */}
-              {(hasText || meta || reportable) && (
-                <div className="flex items-center gap-2 mt-2 text-2xs">
+              {(hasText || meta || reportable) && !joinedBelow && (
+                <div data-copy="skip" className="flex items-center gap-2 mt-2 text-2xs">
                   {meta && (
                     <>
                       {meta.durationMs != null && (
@@ -1006,7 +947,7 @@ export default function ChatMessages({
           )
 
           return (
-            <ErrorBoundary key={msg.id} variant="inline" label="This message">
+            <ErrorBoundary key={msg.renderKey ?? msg.id} variant="inline" label="This message">
             {card ? (
               // A message to the agent from another agent or the platform:
               // on the person's side, at the person's width, its own surface.
@@ -1056,48 +997,10 @@ export default function ChatMessages({
           </div>
         )}
 
-        {/* Queued messages */}
+        {/* Queued messages: the same chips the terminal view draws. */}
         {queuedMessages && queuedMessages.length > 0 && (
-          <div className="space-y-2">
-            {queuedMessages.map((item, i) => (
-              <div key={item.queueId ?? `q-${i}`} className="flex justify-end">
-                <div className="max-w-[85%] rounded-card px-4 py-3 bg-action-subtle text-primary border border-dashed border-action relative group">
-                  <QueuedAttachments item={item} agentName={agentName} />
-                  {item.text && <p className="text-sm whitespace-pre-wrap">{item.text}</p>}
-                  <span className="text-xs text-secondary">queued</span>
-                  {item.waiting && (
-                    <p className="text-xs text-secondary mt-1" data-testid="queued-waiting">
-                      {item.waiting === QUEUE_WAITING.TERMINAL
-                        ? "A teammate's terminal is open on this chat. Your message goes out when it closes."
-                        : item.waiting === QUEUE_WAITING.MACHINE
-                          ? 'The machine running this chat is not answering. Your message goes out when it does.'
-                          : item.waiting === QUEUE_WAITING.UPDATING
-                            ? 'OtoDock is updating. Your message goes out when it is back.'
-                            : 'The machine running this chat is reconnecting. Your message goes out when it is back.'}
-                    </p>
-                  )}
-                  {item.card && <span className="ml-2 text-xs text-secondary" data-testid="queued-from-card">{CARD_WORDS.fromCard}</span>}
-                  {onCancelQueued && !item.card && (mayCancelQueued?.(item) ?? true) && (
-                    // Shown on a touch screen (no hover there), on hover
-                    // with a mouse; a 32 px target. A card's answer is not
-                    // taken back: its chip has no cancel.
-                    <button
-                      onClick={() => onCancelQueued(i)}
-                      aria-label="Cancel queued message"
-                      title="Cancel"
-                      data-testid="cancel-queued"
-                      className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-status-danger-fill text-on-solid text-xs
-                                 flex items-center justify-center transition-opacity
-                                 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100
-                                 focus-visible:opacity-100"
-                    >
-                      &#10005;
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+          <QueuedMessages items={queuedMessages} agentName={agentName} onCancel={onCancelQueued}
+                          mayCancel={mayCancelQueued} />
         )}
 
       </div>

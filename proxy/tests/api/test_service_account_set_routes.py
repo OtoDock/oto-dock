@@ -394,7 +394,8 @@ def test_a_tool_that_runs_only_on_a_remote_machine_is_on_the_integrations_page(r
     cards = rig.client.get("/v1/users/me/integrations").json()
     assert "svcset-pathless" not in [c["mcp_name"] for c in cards]
     [card] = [c for c in cards if c["mcp_name"] == name]
-    assert [f["key"] for f in card["fields"]] == ["APPX_PASSWORD", "APP_URL"]
+    assert [f["key"] for f in card["fields"]] == ["APPX_PASSWORD"]
+    assert [f["key"] for f in card["overridable_config"]] == ["APP_URL"]
     assert rig.team in card["candidate_agents"]
     resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={"credentials": {"APPX_PASSWORD": "pw"}})
     assert resp.status_code == 200, resp.text
@@ -402,6 +403,174 @@ def test_a_tool_that_runs_only_on_a_remote_machine_is_on_the_integrations_page(r
                           json={"agent_name": rig.team, "account_label": "default"})
     assert resp.status_code == 200, resp.text
     credential_store.delete_all_mcp_credentials(name)
+
+
+def test_the_card_answers_an_accounts_own_values_and_never_a_password(rig, monkeypatch, tmp_path):
+    """A setting each person may set: the card names the value in effect
+    when they set none and whose it is, and each account its own saved value
+    alone. No credentials field's value comes back, and an emptied value
+    leaves the account."""
+    from storage.mcp import mcp_store
+    name = "svcset-own"
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "manifest.json").write_text(json.dumps({
+        "name": name, "version": "1.0.0", "description": "Own tool.", "label": "Own Tool",
+        "server": {"runtime": "python", "transport": "stdio", "command": "venv/bin/python", "args": ["s.py"]},
+        "credentials": {"type": "per_user", "label": "Own Tool",
+                        "fields": [{"key": "OWN_PASSWORD", "label": "Password", "input_type": "password"}]},
+        "config": [{"key": "OWN_SERVER", "label": "Server", "input_type": "text", "description": "Where mail goes.",
+                    "default": "https://tool.example", "user_overridable": True}],
+    }))
+    manifest = mcp_manifest_parse._parse_manifest(folder / "manifest.json")
+    monkeypatch.setitem(mcp_manifest_store._manifests, name, manifest)
+    monkeypatch.setattr(mcp_registry, "get_agent_mcps_all_placements", lambda agent, **kw: [manifest])
+
+    def card() -> tuple[dict, str]:
+        resp = rig.client.get("/v1/users/me/integrations")
+        [c] = [c for c in resp.json() if c["mcp_name"] == name]
+        return c, resp.text
+
+    try:
+        resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={
+            "credentials": {"OWN_PASSWORD": "pw-secret-ann", "OWN_SERVER": "https://ann.example"}})
+        assert resp.status_code == 200, resp.text
+        c, text = card()
+        assert c["overridable_config"] == [{"key": "OWN_SERVER", "label": "Server", "input_type": "text",
+                                            "description": "Where mail goes.", "default_value": "https://tool.example"}]
+        [acc] = c["accounts"]
+        assert acc["own_values"] == {"OWN_SERVER": "https://ann.example"}
+        assert acc["configured_keys"] == ["OWN_PASSWORD"]
+        assert "pw-secret-ann" not in text
+        mcp_store.set_mcp_config_value(name, "OWN_SERVER", "https://admin.example")
+        c, _text = card()
+        assert c["overridable_config"][0]["default_value"] == "https://admin.example"
+        resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={"credentials": {"OWN_SERVER": ""}})
+        assert resp.status_code == 200, resp.text
+        c, _text = card()
+        assert c["accounts"][0]["own_values"] == {}
+        assert credential_store.get_user_credentials(rig.ann, name, "default") == {"OWN_PASSWORD": "pw-secret-ann"}
+    finally:
+        credential_store.delete_all_mcp_credentials(name)
+        mcp_store.set_mcp_config_values(name, {})
+
+
+def _own_tool(rig, monkeypatch, tmp_path, name: str, fields: list, config: list):
+    """A per-user stdio tool, its every config row marked after the parse:
+    a package built past the rule, as the card must hold up to it."""
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "manifest.json").write_text(json.dumps({
+        "name": name, "version": "1.0.0", "description": "Own tool.", "label": "Own Tool",
+        "server": {"runtime": "python", "transport": "stdio", "command": "venv/bin/python", "args": ["s.py"]},
+        "credentials": {"type": "per_user", "label": "Own Tool", "fields": fields},
+        "config": config,
+    }))
+    manifest = mcp_manifest_parse._parse_manifest(folder / "manifest.json")
+    for row in manifest.config:
+        row.user_overridable = True
+    monkeypatch.setitem(mcp_manifest_store._manifests, name, manifest)
+    monkeypatch.setattr(mcp_registry, "get_agent_mcps_all_placements", lambda agent, **kw: [manifest])
+
+    def card(label: str = "default") -> tuple[dict, dict, str]:
+        resp = rig.client.get("/v1/users/me/integrations")
+        [c] = [c for c in resp.json() if c["mcp_name"] == name]
+        accounts = {a["account_label"]: a for a in c["accounts"]}
+        return c, accounts.get(label, {}), resp.text
+    return card
+
+
+_PW = {"key": "OWN_PASSWORD", "label": "Password", "input_type": "password"}
+
+
+@pytest.mark.parametrize("fields, config", [
+    # A marked row named like the account's password field.
+    ([{"key": "OWN_KEY", "label": "Key", "input_type": "password"}], [{"key": "OWN_KEY", "label": "Key"}]),
+    # The 2.0 form whose field is a password.
+    ([_PW, {"key": "OWN_KEY", "label": "Key", "input_type": "password", "required": False}],
+     [{"key": "OWN_KEY", "label": "Key"}]),
+    # One key in two rows, one of them a password.
+    ([_PW], [{"key": "OWN_KEY", "label": "Key"}, {"key": "OWN_KEY", "label": "Key", "input_type": "password"}]),
+    # A marked row and a required password field on one key.
+    ([{"key": "OWN_KEY", "label": "Key", "input_type": "password", "required": True}],
+     [{"key": "OWN_KEY", "label": "Key"}]),
+], ids=["named-like-the-password", "2.0-form-password", "two-rows", "required-password"])
+def test_the_card_never_answers_a_secret_whatever_the_package_marks(rig, monkeypatch, tmp_path, fields, config):
+    """Neither a person's saved password nor an admin's value of a
+    password setting comes back on the card, in any shape a package
+    gives a secret, even marked past the rule."""
+    from storage.mcp import mcp_store
+    name = "svcset-secret"
+    card = _own_tool(rig, monkeypatch, tmp_path, name, fields, config)
+    try:
+        mcp_store.set_mcp_config_value(name, "OWN_KEY", "sk-admin-secret")
+        sent = {"OWN_KEY": "sk-ann-secret", **({"OWN_PASSWORD": "pw-ann"} if _PW in fields else {})}
+        resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={"credentials": sent})
+        assert resp.status_code == 200, resp.text
+        c, acc, text = card()
+        assert "sk-ann-secret" not in text and "sk-admin-secret" not in text and "pw-ann" not in text
+        assert c["overridable_config"] == [] and acc["own_values"] == {}
+    finally:
+        credential_store.delete_all_mcp_credentials(name)
+        mcp_store.set_mcp_config_values(name, {})
+
+
+def test_the_card_answers_beside_an_account_field_whose_key_is_no_text(rig, monkeypatch, tmp_path):
+    """A field whose key is no text names nothing: the page lists the tool
+    and its setting to a person with no account of it, as before part 3."""
+    name = "svcset-oddkey"
+    card = _own_tool(rig, monkeypatch, tmp_path, name, [_PW, {"key": ["K"], "label": "Odd"}],
+                     [{"key": "OWN_SERVER", "label": "Server"}])
+    c, _acc, _text = card()
+    assert [f["key"] for f in c["overridable_config"]] == ["OWN_SERVER"] and c["accounts"] == []
+
+
+def test_each_account_of_one_person_keeps_its_own_values(rig, monkeypatch, tmp_path):
+    """One person's two accounts of a tool: each card answers its own
+    account's value, and emptying one clears it in that account alone."""
+    name = "svcset-two"
+    card = _own_tool(rig, monkeypatch, tmp_path, name, [_PW],
+                     [{"key": "OWN_SERVER", "label": "Server", "default": "https://tool.example"}])
+    try:
+        for label, server in (("default", "https://home.example"), ("work", "https://work.example")):
+            resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={
+                "credentials": {"OWN_PASSWORD": f"pw-{label}", "OWN_SERVER": server}, "account_label": label})
+            assert resp.status_code == 200, resp.text
+        assert card("default")[1]["own_values"] == {"OWN_SERVER": "https://home.example"}
+        assert card("work")[1]["own_values"] == {"OWN_SERVER": "https://work.example"}
+        resp = rig.client.put(f"/v1/users/me/integrations/{name}", json={
+            "credentials": {"OWN_SERVER": ""}, "account_label": "work"})
+        assert resp.status_code == 200, resp.text
+        assert card("work")[1]["own_values"] == {}
+        assert card("default")[1]["own_values"] == {"OWN_SERVER": "https://home.example"}
+        assert credential_store.get_user_credentials(rig.ann, name, "default") == {
+            "OWN_PASSWORD": "pw-default", "OWN_SERVER": "https://home.example"}
+        assert credential_store.get_user_credentials(rig.ann, name, "work") == {"OWN_PASSWORD": "pw-work"}
+    finally:
+        credential_store.delete_all_mcp_credentials(name)
+
+
+def test_a_session_or_the_service_key_neither_reads_nor_writes_an_account(rig):
+    """The save, the list and the delete each refuse a session's own token
+    and the service key, and nothing is written."""
+    from api.mcp import credentials as credentials_api
+    principals = (
+        UserContext(sub=rig.ann, email="a@x", name="A", role="member", agents=[rig.pool],
+                    agent_roles={rig.pool: "manager"}, is_api_key=True, session_id="sess-1", agent=rig.pool),
+        UserContext(sub="api-key", email="", name="", role="admin", is_api_key=True),
+    )
+    for who in principals:
+        app = FastAPI()
+        app.include_router(credentials_api.router)
+        app.dependency_overrides[get_current_user] = lambda who=who: who
+        c = TestClient(app)
+        for r in (c.get("/v1/users/me/integrations"),
+                  c.put(f"/v1/users/me/integrations/{MAIL}", json={"credentials": {"MAILX_PASS": "x"},
+                                                                    "account_label": "new"}),
+                  c.delete(f"/v1/users/me/integrations/{MAIL}?account_label=work")):
+            assert (r.status_code, r.json()["detail"]) == (403, "Dashboard only"), (who.sub, r.request.method)
+    assert credential_store.get_user_credentials(rig.ann, MAIL, "new") == {}
+    assert credential_store.get_user_credentials(rig.ann, MAIL, "work") == {"MAILX_PASS": "work"}
 
 
 def _notes(chat_id: str) -> list[str]:

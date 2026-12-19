@@ -135,7 +135,7 @@ def validate_outbound_url(url: str, *, require_https: bool = False) -> str | Non
         addr = info[4][0]
         # typeshed types getaddrinfo()[4][0] as str | int: a str for AF_INET and AF_INET6.
         if ip_blocked(addr):  # type: ignore[arg-type]
-            return f"the host {host!r} resolves to a private or internal address ({addr})"
+            return f"the host {host!r} points to a private or internal address, {addr}"
     return None
 
 

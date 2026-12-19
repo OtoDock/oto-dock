@@ -15,6 +15,7 @@ from core.session import chat_rebuild, visibility
 from storage import database as task_store
 from ws import dashboard_chat_send
 from ws.dashboard_chat_send import ChatSendMixin
+from ws.dashboard_chat_support import ChatSupportMixin
 
 CHAT = "chat-wake-1"
 SID = "sess-wake-1"
@@ -36,8 +37,11 @@ class _Host(ChatSendMixin):
         self.session_id = SID
         self.layer = _Live()
         self.user = {"username": "ana"}
+        self.user_role, self.user_agents = "editor", ["pa"]
         self.recycled: list[str] = []
         self._serves = serves
+
+    _not_theirs_to_start = ChatSupportMixin._not_theirs_to_start
 
     async def _handle_warmup(self, msg, background=False):
         raise AssertionError("nothing is warmed")
@@ -45,10 +49,11 @@ class _Host(ChatSendMixin):
     async def _recycle_session(self, why: str) -> None:
         self.recycled.append(why)
 
-    async def _viewed_session_payer(self) -> str:
-        return ""
+    async def _viewed_serving_facts(self):
+        from core.config import spender
+        return spender.ServingFacts("ana", "")
 
-    def _session_serves_sender(self, sid: str, payer: str, chat: dict) -> bool:
+    def _session_serves_sender(self, sid: str, facts, chat: dict) -> bool:
         return self._serves
 
 
@@ -114,10 +119,31 @@ def test_a_closed_session_leaves_no_question_or_hook_activity():
     from core.session import session_state
     sid = "sess-closed"
     session_state.note_terminal_ask(sid, "toolu_a")
+    session_state.note_terminal_ask(sid, "toolu_b", judged=True)
     session_state.record_hook_activity(sid)
     session_state.cleanup_session_permission_state(sid)
     assert session_state.terminal_ask_since(sid) == 0.0
+    assert not session_state.terminal_may_ask(sid)
     assert session_state.get_hook_activity(sid) == 0
+
+
+def test_a_woken_terminal_tells_its_person_of_a_question_not_of_a_judged_call():
+    """A call the engine's reviewer judges is no question on screen: a long
+    one never makes the woken terminal tell its person that it waits."""
+    import time
+    from types import SimpleNamespace
+
+    from core.session import session_state
+    from services.scheduler.wake_session import _waits_on_person
+    sid = "sess-woken"
+    isess = SimpleNamespace(session_id=sid, turn_open=True, has_viewer=False)
+    try:
+        session_state._session_judged_calls[sid] = {"toolu_long": time.monotonic() - 120}
+        assert session_state.terminal_may_ask(sid) and not _waits_on_person(isess)
+        session_state._session_terminal_ask[sid] = {"toolu_q": time.monotonic() - 120}
+        assert _waits_on_person(isess)
+    finally:
+        session_state.clear_terminal_asks(sid)
 
 
 # -- M1: a session a wake built the unattended way is driven by nobody --------
@@ -156,10 +182,16 @@ class _Door(ChatSendMixin):
         self.session_id = ""
         self.layer = None
         self.user = {"username": "member"}
+        self.user_role, self.user_agents = "member", ["pa"]
         self.read_only: list[str] = []
+
+    _not_theirs_to_start = ChatSupportMixin._not_theirs_to_start
 
     def _viewer_context(self):
         return None
+
+    def _note_connection_agents(self) -> None:
+        """The registry of connections is not these doors' subject."""
 
     async def _send_pty_read_only(self, sess) -> None:
         self.read_only.append(sess.session_id)
@@ -225,8 +257,8 @@ async def test_a_headless_session_in_the_unattended_word_is_recycled_for_its_own
 @pytest.mark.asyncio
 async def test_the_queued_turn_closes_a_shared_chat_session_built_for_another(monkeypatch):
     """The queued door's sender check runs on the agent's shared chat after
-    the agent left Shared-only (review S2, mutation 2)."""
-    from core.session import interactive_session, visibility
+    the agent left Shared-only."""
+    from core.session import interactive_session, session_manager, visibility
     closed: list[str] = []
 
     class _Layer:
@@ -237,6 +269,7 @@ async def test_the_queued_turn_closes_a_shared_chat_session_built_for_another(mo
             closed.append(sid)
             raise RuntimeError("stop here: the close is what is pinned")
 
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda _sid: _Layer())
     monkeypatch.setattr(interactive_session, "find_live_for_chat", lambda _cid: None)
     monkeypatch.setattr(task_store, "get_chat", lambda _cid: {
         "id": CHAT, "agent": "pa", "user_sub": "agent::pa", "session_id": SID})
@@ -252,12 +285,13 @@ async def test_the_queued_turn_closes_a_shared_chat_session_built_for_another(mo
     async def _layer(_cid):
         return _Layer()
 
-    async def _payer(_sid):
-        return "sub-other"
+    async def _facts(_sid):
+        from core.config import spender
+        return spender.ServingFacts("ana", "sub-other")
     door._deny_task_continue = _none
     door._sender_refusal = _none
     door._resolve_layer_for_chat_async = _layer
-    door._session_payer = _payer
+    door._serving_facts = _facts
     with pytest.raises(RuntimeError, match="stop here"):
         await door._deliver_queued(CHAT, [object()])
     assert closed == [SID]
@@ -266,8 +300,9 @@ async def test_the_queued_turn_closes_a_shared_chat_session_built_for_another(mo
 def test_a_steer_never_reaches_a_wakes_unattended_turn(monkeypatch):
     """A person's message while the wake's unattended turn runs waits for
     its end instead of riding it."""
+    from core.events import chat_steer
+    from core.events.common_events import TurnInput
     from core.session import session_state
-    from ws.dashboard_dispatch import ClientMessageDispatcher
 
     class _Pump:
         source_type = "chat"
@@ -283,8 +318,11 @@ def test_a_steer_never_reaches_a_wakes_unattended_turn(monkeypatch):
         def capabilities_for(self, _sid):
             return _Caps()
 
-    conn = type("C", (), {"session_id": "sess-wake-run", "layer": _L()})()
-    possible = ClientMessageDispatcher._steer_possible.__get__(conn)
+        def owns_session(self, _sid):
+            return True
+
+    def possible(pump, lane=False):
+        return chat_steer.steerable(pump, TurnInput("hi"), chat_steer.Hand(sub="u", layer=_L()), lane=lane)
     assert possible(_Pump()) is True
     monkeypatch.setitem(session_state._session_modes, "sess-wake-run", "auto")
     assert possible(_Pump()) is False
@@ -296,17 +334,17 @@ def test_a_steer_never_reaches_a_wakes_unattended_turn(monkeypatch):
 async def test_a_running_lane_turn_is_read_as_a_lane(monkeypatch):
     """The steer reads the chat's origin for a session in the unattended
     word: a chat-surface lane (a plain id) is a lane, a wake's chat is not."""
+    from core.events import chat_steer
     from core.session import session_state
-    from ws.dashboard_dispatch import ClientMessageDispatcher
 
     class _Pump:
         session_id, chat_id = "sess-lane-run", "7a6b5c4d-lane"
     rows = {"7a6b5c4d-lane": {"id": "7a6b5c4d-lane", "origin": "delegated"}}
     monkeypatch.setattr(task_store, "get_chat", rows.get)
     monkeypatch.setitem(session_state._session_modes, "sess-lane-run", "auto")
-    assert await ClientMessageDispatcher._pump_chat_is_lane(_Pump()) is True
+    assert await chat_steer.is_lane(_Pump()) is True
     rows["7a6b5c4d-lane"]["origin"] = "dashboard"
-    assert await ClientMessageDispatcher._pump_chat_is_lane(_Pump()) is False
+    assert await chat_steer.is_lane(_Pump()) is False
 
 
 def _run_the_real_post_tool_use(tool_name: str, tool_use_id: str) -> list[dict]:
@@ -406,12 +444,18 @@ async def test_a_terminals_turn_end_drops_its_questions():
     """A real terminal's turn end (the fold of an end_turn signal) drops the
     calls the tailer never answered (a sub-agent's spawn)."""
     from core.session import interactive_session as I, session_state
-    s = I.InteractiveSession(session_id="sess-end", chat_id="", agent_name="a",
+    s = I.InteractiveSession(target="m-stand-in", session_id="sess-end", chat_id="", agent_name="a",
                              user_sub="u", role="manager", username="u")
     session_state.note_terminal_ask("sess-end", "toolu_spawn")
     s._apply_turn_signal("tool_use")
     s._apply_turn_signal("end_turn")
     assert session_state.terminal_ask_since("sess-end") == 0.0
+
+
+def _gone(session_id: str):
+    """What was settled about a wake's own session."""
+    from core.session import dead_session
+    return dead_session.Settled(session_id, dead_session.Outcome.RESUMABLE)
 
 
 def test_the_spawn_closes_a_headless_wake_for_nobody_on_a_shared_chat(temp_db, monkeypatch):
@@ -455,7 +499,7 @@ def test_the_spawn_closes_a_headless_wake_for_nobody_on_a_shared_chat(temp_db, m
         started, _ = asyncio.run(wake_session._spawn_wake_session(
             _Layer(), "s-w", "pa", "WAKE", user_sub=None if build == chat_rebuild.AS_WAKE else "user-1",
             role="manager", chat_id="chat-w", chat_row=row, exec_path="claude-code-cli",
-            target="local", username="", fresh=fresh,
+            target="local", username="", fresh=fresh, dead=_gone("s-w"),
             permission_mode="auto" if build == chat_rebuild.AS_WAKE else "ask",
             client_type="" if build == chat_rebuild.AS_WAKE else "dashboard", build=build))
         assert started and closed == want, (owner, build, fresh, bg)
@@ -468,7 +512,7 @@ def test_the_spawn_closes_a_headless_wake_for_nobody_on_a_shared_chat(temp_db, m
     with pytest.raises(RuntimeError):
         asyncio.run(wake_session._spawn_wake_session(
             _Layer(), "s-w", "pa", "WAKE", user_sub=None, role="manager", chat_id="chat-w",
-            chat_row=row, exec_path="claude-code-cli", target="local", username="",
+            chat_row=row, exec_path="claude-code-cli", target="local", username="", dead=_gone("s-w"),
             permission_mode="auto", client_type="", build=chat_rebuild.AS_WAKE))
     assert closed == ["s-w"]                      # closed even when its echo raised
 
@@ -583,7 +627,7 @@ async def test_a_mode_pick_never_relabels_a_session_for_nobody(monkeypatch):
     goes to the row, the session is closed (no turn runs), its word stays.
     A lane's chat takes the pick as any chat does."""
     from core.events import chat_writer
-    from core.session import session_state
+    from core.session import session_manager, session_state
     from ws.dashboard_chat_support import ChatSupportMixin
     closed, written, sent = [], [], []
 
@@ -593,6 +637,7 @@ async def test_a_mode_pick_never_relabels_a_session_for_nobody(monkeypatch):
 
     async def _submit(cid, job, *, label=""):
         written.append(cid)
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda _sid: _Layer())
     monkeypatch.setattr(chat_writer, "submit", _submit)
     rows = {"c-old": {"id": "c-old", "origin": "dashboard"}, "c-lane": {"id": "c-lane", "origin": "delegated"}}
     monkeypatch.setattr(task_store, "get_chat", rows.get)
@@ -601,9 +646,9 @@ async def test_a_mode_pick_never_relabels_a_session_for_nobody(monkeypatch):
 
     async def _send(frame):
         sent.append(frame)
-    conn = type("C", (), {"layer": _Layer(), "chat_id": "c-old", "session_id": "s-old",
+    conn = type("C", (), {"layer": _Layer(), "chat_id": "c-old", "session_id": "s-old", "agent_name": "",
                           "deferred_mode": "", "deferred_for": "", "_send": staticmethod(_send)})()
-    pick = ChatSupportMixin._mode_pick_for_nobody.__get__(conn)
+    pick = ChatSupportMixin._mode_pick_for_another.__get__(conn)
     assert await pick("s-old", "c-old", "dontAsk") is True
     assert closed == ["s-old"] and written == ["c-old"] and conn.session_id is None
     assert session_state._session_modes["s-old"] == "auto"
@@ -639,12 +684,150 @@ async def test_voice_closes_a_session_for_nobody_before_its_turn(monkeypatch):
         resumed.append(user_sub)
         return type("R", (), {"session_id": sid, "layer": layer, "resumed": True})()
     monkeypatch.setattr(headless_resume, "resume_dead_session_headless", _resume)
-    monkeypatch.setattr(session_manager, "live_session", lambda sid: None)
     monkeypatch.setattr(task_store, "get_chat", lambda cid: {"id": cid, "session_id": "s-v",
                                                             "origin": "dashboard"})
     monkeypatch.setitem(session_state._session_modes, "s-v", "auto")
     st = duplex_attach._AttachState()
     st.session_id, st.layer = "s-v", _Layer()
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: st.layer if st.layer.alive else None)
     bridge = type("B", (), {"chat_id": "c-v", "sub": "sub-speaker", "duplex_id": "d1234567"})()
     await duplex_attach._ensure_live_session(bridge, st)
     assert closed == ["s-v"] and resumed == ["sub-speaker"]
+
+
+def _another_persons_chat(monkeypatch):
+    """A Shared-only chat whose live session ``s-v`` acts for Alice."""
+    from types import SimpleNamespace
+
+    from core.session import session_state, visibility
+    monkeypatch.setattr(task_store, "get_chat", lambda cid: {
+        "id": cid, "session_id": "s-v", "origin": "dashboard",
+        "agent": "shared-v", "user_sub": "agent::shared-v"})
+    monkeypatch.setattr(visibility, "is_shared_only", lambda agent: True)
+    monkeypatch.setattr(task_store, "get_username_by_sub", {"sub-speaker": "bob"}.get)
+    monkeypatch.setattr(session_state, "get_session_security",
+                        lambda sid: SimpleNamespace(username="alice"))
+
+
+@pytest.mark.asyncio
+async def test_voice_closes_a_session_that_acts_for_another_person(monkeypatch):
+    """A spoken turn never rides a session that acts for someone else: it is
+    closed, and the headless resume starts the speaker's own."""
+    from core.session import session_manager
+    from tests._compute import serve
+    from ws import duplex_attach, headless_resume
+    serve(monkeypatch)
+    _another_persons_chat(monkeypatch)
+    closed: list[str] = []
+
+    class _Layer:
+        alive = True
+
+        async def close_session(self, sid):
+            closed.append(sid)
+            self.alive = False
+
+        async def is_session_process_dead(self, sid):
+            return not self.alive
+
+        async def is_session_alive(self, sid):
+            return self.alive
+
+    resumed: list[str] = []
+
+    async def _resume(chat_id, sid, layer, *, user_sub=""):
+        resumed.append(user_sub)
+        return type("R", (), {"session_id": sid, "layer": layer, "resumed": True})()
+    monkeypatch.setattr(headless_resume, "resume_dead_session_headless", _resume)
+    st = duplex_attach._AttachState()
+    st.session_id, st.layer = "s-v", _Layer()
+    monkeypatch.setattr(session_manager, "find_layer_for_session", lambda sid: st.layer if st.layer.alive else None)
+    bridge = type("B", (), {"chat_id": "c-v", "sub": "sub-speaker", "duplex_id": "d1234567"})()
+    await duplex_attach._ensure_live_session(bridge, st)
+    assert closed == ["s-v"] and resumed == ["sub-speaker"]
+
+
+@pytest.mark.asyncio
+async def test_an_utterance_during_another_persons_turn_is_refused_at_once(monkeypatch):
+    """Another person's running turn never takes a spoken utterance, and the
+    speaker hears at once whose turn it is."""
+    from core.events import chat_steer, stream_pump
+    from services.remote import chat_move
+    from ws import duplex_attach
+    _another_persons_chat(monkeypatch)
+    monkeypatch.setattr(task_store, "get_user_sub_by_username", {"alice": "sub-alice"}.get)
+    monkeypatch.setattr(task_store, "get_user", lambda sub: {"display_name": "Alice"})
+    monkeypatch.setattr(chat_move, "lock_sentence", lambda chat, sub: "")
+    monkeypatch.setattr(chat_steer, "_may_open", lambda sub, chat: True)
+    monkeypatch.setattr(chat_steer, "_rule", lambda chat, hand, task_chat: "")
+    st = duplex_attach._AttachState()
+    st.session_id, st.layer = "s-v", object()
+
+    async def _resolve(bridge):
+        return st
+    monkeypatch.setattr(duplex_attach, "_resolve", _resolve)
+    queued: list[object] = []
+    said: list[dict] = []
+
+    class _Pump:
+        session_id = "s-v"
+        is_done = False
+        source_type = "chat"
+        QUEUE_CLOSED = object()
+
+        def queue_message(self, item):
+            queued.append(item)
+            return None
+
+    async def _send(bridge, frame):
+        said.append(frame)
+    monkeypatch.setattr(duplex_attach, "_engine_send", _send)
+    pump = _Pump()
+    monkeypatch.setitem(stream_pump._active_pumps, "c-v", pump)
+    bridge = type("B", (), {"chat_id": "c-v", "sub": "sub-speaker", "duplex_id": "d1234567",
+                            "cut_turns": set(), "closed": False})()
+    await duplex_attach.run_utterance(bridge, {"turn": 1, "text": "hello"})
+    assert queued == []
+    assert said == [{"type": "error", "turn": 1, "data": {
+        "message": "Alice is working in this chat. Please wait until the agent has finished.",
+        "say": "Alice is working in this chat. Please wait until the agent has finished, then say it again."}}]
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_turn_never_runs_on_a_session_that_acts_for_another_person(monkeypatch):
+    """The session a new spoken turn would use is asked last: one that acts
+    for someone else never carries the speaker's words, which wait for the
+    speaker's own turn."""
+    from core.events import chat_steer
+    from services.remote import chat_move
+    from ws import duplex_attach
+    _another_persons_chat(monkeypatch)
+    monkeypatch.setattr(chat_move, "lock_sentence", lambda chat, sub: "")
+
+    async def _open(chat_id, hand):
+        return None
+    monkeypatch.setattr(chat_steer, "door", _open)
+    st = duplex_attach._AttachState()
+    st.session_id, st.layer = "s-v", object()
+
+    async def _resolve(bridge):
+        return st
+
+    async def _healed(bridge, state):
+        return None
+    ran: list[str] = []
+    waits: list[object] = []
+
+    async def _new_turn(*a, **k):
+        ran.append("turn")
+
+    async def _hand_over(bridge, state, hand, pump, turn, text, chars):
+        waits.append(pump)
+    monkeypatch.setattr(duplex_attach, "_resolve", _resolve)
+    monkeypatch.setattr(duplex_attach, "_ensure_live_session", _healed)
+    monkeypatch.setattr(duplex_attach, "_run_new_turn", _new_turn)
+    monkeypatch.setattr(duplex_attach, "_hand_over", _hand_over)
+    bridge = type("B", (), {"chat_id": "c-v2", "sub": "sub-speaker", "duplex_id": "d1234567",
+                            "cut_turns": set(), "closed": False})()
+    await duplex_attach.run_utterance(bridge, {"turn": 1, "text": "hello"})
+    assert ran == [] and waits == [None]

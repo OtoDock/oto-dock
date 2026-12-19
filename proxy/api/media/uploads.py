@@ -22,7 +22,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -53,6 +52,7 @@ from services.infra.path_confinement import join_under
 from services.media.upload_staging import _occupancy, _open_metas, _user_staging_dirname
 from storage import database as task_store
 from storage.agents import agent_store
+from storage.files.disk_floor import leaves_floor as _free_disk_ok
 from storage.pg import run_db
 
 logger = logging.getLogger("otodock.uploads")
@@ -60,9 +60,9 @@ logger = logging.getLogger("otodock.uploads")
 router = APIRouter(dependencies=[Depends(require_user)])
 
 # The per-file cap is the UNIVERSAL config.MAX_UPLOAD_SIZE_BYTES
-# (OTODOCK_MAX_FILE_MB, default 1GB) — read live in the endpoint so tests and
-# per-install overrides apply without an import-order dance. The old
-# generic-vs-media split collapsed when the universal cap landed.
+# (OTODOCK_MAX_FILE_MB, default 2 GB), and a one-request upload also stops at
+# config.UPLOAD_ONE_REQUEST_MAX_BYTES: both read live in the endpoints so
+# tests and per-install overrides apply without an import-order dance.
 
 # Audio/video extensions (still used for labels/routing decisions elsewhere).
 # Kept in sync with the frontend AUDIO_EXTENSIONS/VIDEO_EXTENSIONS in
@@ -81,7 +81,7 @@ MEDIA_EXTENSIONS = {
 # write arbitrary bytes into the same workspace themselves, and every serving
 # route forces non-inert types (html/svg/xml/…) to ``Content-Disposition:
 # attachment`` + ``nosniff`` so nothing uploaded can render as a same-origin
-# document (see ``api/agents/files.py`` / ``api/media/media.py`` — any NEW
+# document (see ``api/agents/file_io.py`` / ``api/media/media.py`` — any NEW
 # raw-serving route must keep that inline-allowlist rule).
 
 FILE_TYPE_LABELS = {
@@ -143,6 +143,21 @@ _SURROGATES = re.compile(r"[\ud800-\udfff]")
 _NAME_TOO_LONG = "A file or folder name is too long for the file system: shorten it"
 
 
+def one_request_too_large() -> str:
+    """What a one-request upload over its bound reads, from this route and
+    from the middleware alike (``middleware._BodyCap``): how a file that
+    size travels (in pieces), else the file limit when that is the bound."""
+    mb = 1024 * 1024
+    if config.UPLOAD_ONE_REQUEST_MAX_BYTES < config.MAX_UPLOAD_SIZE_BYTES:
+        return (f"One request carries at most {config.UPLOAD_ONE_REQUEST_MAX_BYTES // mb} MB. "
+                "Send this file in pieces: POST /v1/upload/chunked/init, then each piece.")
+    return f"This file is too large. The limit is {config.MAX_UPLOAD_SIZE_BYTES // mb} MB."
+
+
+def _one_request_refusal() -> HTTPException:
+    return HTTPException(status_code=413, detail=one_request_too_large())
+
+
 def _cut_utf8(text: str, limit: int) -> str:
     """``text`` cut to at most ``limit`` UTF-8 bytes on a character boundary."""
     return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
@@ -194,7 +209,7 @@ def _check_target_dir(target_dir: str) -> None:
 
 
 def _resolve_upload_destination(
-    user: UserContext, agent: str, target_dir: str, safe_name: str,
+    user: UserContext, agent: str, target_dir: str, safe_name: str, chat_id: str = "",
 ) -> tuple[Path, Path]:
     """Authorize + resolve the landing directory for an upload.
 
@@ -225,10 +240,11 @@ def _resolve_upload_destination(
         raise HTTPException(status_code=400, detail=f"Unknown agent: {agent}")
 
     # Shared-only agents (incl. service agents like the phone caller) mount the
-    # agent scope even for human chats, so uploads go in the shared agent
-    # workspace, not a per-user dir. See core/session/visibility.py.
-    from core.session.visibility import is_shared_only
-    is_agent_scoped = is_shared_only(agent)
+    # agent scope even for human chats, and so does a chat the agent works in
+    # as itself (``chat_id``): uploads go in the shared agent workspace, not a
+    # per-user dir. See core/session/visibility.py.
+    from core.session.visibility import lands_in_agents_folder
+    is_agent_scoped = lands_in_agents_folder(agent, chat_id)
 
     # Resolve username (only required for user-scoped uploads — agent-scoped
     # writes go under `<agent_dir>/workspace/`).
@@ -264,6 +280,7 @@ def _resolve_upload_destination(
 
     from api.agents.files import (
         _check_engine_state,
+        _check_git_part,
         _check_library_mirror_write,
         _check_oauth_protected,
         safe_agent_path,
@@ -277,6 +294,7 @@ def _resolve_upload_destination(
     name_rel = safe_name if folder_rel == "." else f"{folder_rel}/{safe_name}"
     _check_oauth_protected(name_rel)
     _check_engine_state(name_rel)
+    _check_git_part(name_rel)
     if is_platform_only_tree(name_rel):
         raise HTTPException(status_code=403, detail="Access denied: path outside allowed scope")
     _check_library_mirror_write(name_rel, agent)
@@ -306,21 +324,6 @@ def _landing_rel(upload_dir: Path, agent: str) -> str:
 def _rel_to_agent_path(landed_rel: str) -> str:
     """``<agent>/users/...`` → ``users/...`` (the path the API answers)."""
     return landed_rel.split("/", 1)[1] if "/" in landed_rel else ""
-
-
-def _free_disk_ok(path: Path, incoming: int) -> bool:
-    """Whether ``incoming`` more bytes under ``path`` leave the filesystem
-    above the floor (the larger of ``MIN_FREE_DISK_MB`` and
-    ``MIN_FREE_DISK_PCT``; both 0 = no floor). One statvfs: run it where the
-    caller already blocks (a thread), never on the loop, and on a directory
-    that exists."""
-    floor_mb = config.MIN_FREE_DISK_MB
-    floor_pct = config.MIN_FREE_DISK_PCT
-    if floor_mb <= 0 and floor_pct <= 0:
-        return True
-    usage = shutil.disk_usage(path)
-    floor = max(floor_mb * 1024 * 1024, int(usage.total * floor_pct / 100.0))
-    return usage.free - incoming >= floor
 
 
 def _insufficient_storage() -> HTTPException:
@@ -373,6 +376,15 @@ def _temp_stem(name: str) -> str:
     return os.fsencode(name)[:_TEMP_STEM_BYTES].decode("utf-8", "ignore")
 
 
+def _path_refused(agent: str) -> HTTPException:
+    """The answer to a landing the safe file helpers refused: the agent's
+    folder that is a link says so, anything else is outside the folder."""
+    from core import agent_folder
+    if agent_folder.is_link(agent):
+        return HTTPException(status_code=409, detail=agent_folder.LINKED_FOLDER)
+    return HTTPException(status_code=403, detail="Path outside agent directory")
+
+
 def _open_landing_temp(landing_rel: str, name: str, incoming: int):
     """Create the landing dir and a fresh ``.partial`` temp inside it
     (exclusive, never through a link); refuse below the free-disk floor.
@@ -411,6 +423,7 @@ async def upload_file(
     file: UploadFile = FileParam(...),
     agent: str = Form(...),
     target_dir: str = Form(""),
+    chat_id: str = Form(""),
     user: UserContext | None = Depends(get_current_user),
 ):
     """Upload a binary file to an agent directory.
@@ -421,6 +434,8 @@ async def upload_file(
         target_dir: Optional relative path within agent dir (e.g. "config/context").
                     If empty, defaults to users/{username}/workspace/.
                     Validated via role-based _check_file_role.
+        chat_id: The chat a chat attachment is for: it lands where that chat's
+                 session reads it.
     """
     user = require_auth(user)
     require_agent_access(user, agent)
@@ -428,9 +443,9 @@ async def upload_file(
     original_name = file.filename or "unnamed"
     ext = Path(original_name).suffix.lower()
 
-    # Universal per-file cap (OTODOCK_MAX_FILE_MB) — same for every file type.
-    size_cap = config.MAX_UPLOAD_SIZE_BYTES
-    cap_mb = size_cap // (1024 * 1024)
+    # The file limit (OTODOCK_MAX_FILE_MB), and what one request carries
+    # whole: a bigger file travels in pieces.
+    size_cap = min(config.MAX_UPLOAD_SIZE_BYTES, config.UPLOAD_ONE_REQUEST_MAX_BYTES)
 
     # Sanitize filename
     safe_name = _sanitize_filename(original_name)
@@ -438,19 +453,19 @@ async def upload_file(
         safe_name = f"file{ext}"
 
     upload_dir, agent_dir = await run_db(
-        _resolve_upload_destination, user, agent, target_dir, safe_name,
+        _resolve_upload_destination, user, agent, target_dir, safe_name, chat_id,
     )
 
     # Quick size check via Content-Length header
     content_length = request.headers.get("content-length")
     if content_length and int(content_length) > size_cap + 1024:  # small margin for form fields
-        raise HTTPException(status_code=413, detail=f"File too large (max {cap_mb} MB)")
+        raise _one_request_refusal()
     declared = int(content_length) if content_length and content_length.isdigit() else 0
 
     try:
         landing_rel = _landing_rel(upload_dir, agent)
     except safe_fs.SafeFsError as exc:
-        raise HTTPException(status_code=403, detail="Path outside agent directory") from exc
+        raise _path_refused(agent) from exc
 
     # Stream into a `.partial` temp beside the landing name, then reserve the
     # name with a no-replace rename: a big upload has a long failure window,
@@ -461,7 +476,7 @@ async def upload_file(
     try:
         f, tmp_rel = await file_commit.run(_open_landing_temp, landing_rel, safe_name, declared)
     except safe_fs.SafeFsError as exc:
-        raise HTTPException(status_code=403, detail="Path outside agent directory") from exc
+        raise _path_refused(agent) from exc
     except OSError as e:
         if _name_too_long(e):
             raise HTTPException(status_code=400, detail=_NAME_TOO_LONG) from e
@@ -477,9 +492,7 @@ async def upload_file(
                 break
             total_bytes += len(chunk)
             if total_bytes > size_cap:
-                raise HTTPException(
-                    status_code=413, detail=f"File too large (max {cap_mb} MB)"
-                )
+                raise _one_request_refusal()
             batch += chunk
             if len(batch) >= _WRITE_BATCH_BYTES:
                 await file_commit.run(_write_batch, f, bytes(batch))
@@ -492,7 +505,7 @@ async def upload_file(
     except HTTPException:
         raise
     except safe_fs.SafeFsError as exc:
-        raise HTTPException(status_code=403, detail="Path outside agent directory") from exc
+        raise _path_refused(agent) from exc
     except Exception as e:
         if _name_too_long(e):
             raise HTTPException(status_code=400, detail=_NAME_TOO_LONG) from e
@@ -673,6 +686,7 @@ class ChunkedInitRequest(BaseModel):
     filename: str
     size: int
     target_dir: str = ""
+    chat_id: str = ""
 
 
 # token_urlsafe(16) → 22 chars of [A-Za-z0-9_-]; anything else in the path
@@ -793,8 +807,8 @@ def _admit_and_stage(sub: str, upload_id: str, meta: dict, evicted: list[str]) -
             if len(opened) >= max_open:
                 raise HTTPException(
                     status_code=429,
-                    detail=f"Too many open uploads (UPLOAD_MAX_OPEN={max_open}): "
-                           "finish or cancel one first",
+                    detail=f"You already have {max_open} uploads open. Finish or cancel one first. "
+                           "An admin sets the limit with OTODOCK_UPLOAD_MAX_OPEN.",
                     headers={"Retry-After": "60"},
                 )
         max_mb = config.UPLOAD_STAGING_USER_MB
@@ -803,12 +817,7 @@ def _admit_and_stage(sub: str, upload_id: str, meta: dict, evicted: list[str]) -
             if sum(_occupancy(m) for _p, m, _t in opened) + incoming > cap:
                 opened = _evict_idle(opened, evicted)
                 if sum(_occupancy(m) for _p, m, _t in opened) + incoming > cap:
-                    raise HTTPException(
-                        status_code=429,
-                        detail="Staged uploads over the per-user limit "
-                               f"(UPLOAD_STAGING_USER_MB={max_mb}): finish or cancel one first",
-                        headers={"Retry-After": "60"},
-                    )
+                    raise _staging_full(max_mb)
         max_total = config.UPLOAD_MAX_OPEN_TOTAL
         if max_total > 0 and _count_open_total(root) >= max_total:
             raise HTTPException(
@@ -909,6 +918,7 @@ class UploadFolderRequest(BaseModel):
     name: str
     # The folder it goes in, agent-relative; empty is the chat's landing dir.
     target_dir: str = ""
+    chat_id: str = ""
 
 
 def _reserve_folder(landing_rel: str, name: str) -> str:
@@ -942,13 +952,13 @@ async def reserve_upload_folder(
     require_agent_access(user, body.agent)
     name = _folder_name(body.name)
     upload_dir, _agent_root = await run_db(
-        _resolve_upload_destination, user, body.agent, body.target_dir, name,
+        _resolve_upload_destination, user, body.agent, body.target_dir, name, body.chat_id,
     )
     try:
         landing_rel = _landing_rel(upload_dir, body.agent)
         rel = await file_commit.run(_reserve_folder, landing_rel, name)
     except safe_fs.SafeFsError as exc:
-        raise HTTPException(status_code=403, detail="Path outside agent directory") from exc
+        raise _path_refused(body.agent) from exc
     except OSError as e:
         if _name_too_long(e):
             raise HTTPException(status_code=400, detail=_NAME_TOO_LONG) from e
@@ -996,13 +1006,13 @@ async def chunked_upload_init(
     if body.size <= 0:
         raise HTTPException(status_code=400, detail="Invalid file size")
     if body.size > size_cap:
-        raise HTTPException(status_code=413, detail=f"File too large (max {cap_mb} MB)")
+        raise HTTPException(status_code=413, detail=f"This file is too large. The limit is {cap_mb} MB.")
 
     safe_name = _sanitize_filename(body.filename or "unnamed")
     if not safe_name:
         safe_name = "file"
     await run_db(
-        _resolve_upload_destination, user, body.agent, body.target_dir, safe_name,
+        _resolve_upload_destination, user, body.agent, body.target_dir, safe_name, body.chat_id,
     )
 
     allowed, retry_after = rate_limiter.hit("upload_init", user.sub)
@@ -1018,6 +1028,7 @@ async def chunked_upload_init(
         "sub": user.sub,
         "agent": body.agent,
         "target_dir": body.target_dir,
+        "chat_id": body.chat_id,
         "filename": safe_name,
         "size": body.size,
         "chunk_size": chunk_size,
@@ -1046,11 +1057,28 @@ async def chunked_upload_status(
     }
 
 
-def _open_chunk_target(staging: Path, offset: int, incoming: int):
-    """Open the staging file at the chunk's offset; refuse below the floor.
-    Executor-side."""
+def _staging_full(max_mb: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"This file and your unfinished uploads would pass your limit of {max_mb} MB. Finish or cancel one first. "
+               "An admin sets the limit with OTODOCK_UPLOAD_STAGING_USER_MB.",
+        headers={"Retry-After": "60"},
+    )
+
+
+def _open_chunk_target(staging: Path, offset: int, incoming: int, grows: bool):
+    """Open the staging file at the chunk's offset; refuse below the floor,
+    and a new piece that takes the person's staged uploads over their bound
+    (``UPLOAD_STAGING_USER_MB``): the open asks it of the declared size with
+    what the uploads hold then, so each piece asks it again. Executor-side."""
     if not _free_disk_ok(config.UPLOAD_STAGING_DIR, incoming):
         raise _insufficient_storage()
+    max_mb = config.UPLOAD_STAGING_USER_MB
+    if grows and max_mb > 0:
+        with _admission_lock:
+            held = sum(_occupancy(m) for _p, m, _t in _open_metas(staging.parent))
+        if held + incoming > max_mb * 1024 * 1024:
+            raise _staging_full(max_mb)
     fd = os.open(staging, os.O_RDWR | os.O_NOFOLLOW)
     f = os.fdopen(fd, "r+b")
     f.seek(offset)
@@ -1123,7 +1151,8 @@ async def chunked_upload_chunk(
         f = None
         try:
             meta, staging, meta_path, _staged = await _load_chunk_meta(upload_id, user)
-            f = await file_commit.run(_open_chunk_target, staging, index * chunk_size, expected)
+            f = await file_commit.run(_open_chunk_target, staging, index * chunk_size, expected,
+                                      index not in meta["received"])
             batch = bytearray()
             async for part in request.stream():
                 if not part:
@@ -1132,7 +1161,7 @@ async def chunked_upload_chunk(
                 if received > expected:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Chunk {index} larger than expected ({expected} bytes)",
+                        detail=f"Part {index} of the upload is larger than {expected} bytes. Send the file again.",
                     )
                 batch += part
                 if len(batch) >= _WRITE_BATCH_BYTES:
@@ -1143,7 +1172,7 @@ async def chunked_upload_chunk(
             if received != expected:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Chunk {index} size mismatch (got {received}, expected {expected})",
+                    detail=f"Part {index} of the upload has {received} bytes, not {expected}. Send the file again.",
                 )
             if index not in meta["received"]:
                 meta["received"] = sorted([*meta["received"], index])
@@ -1242,7 +1271,7 @@ async def chunked_upload_complete(
         if len(meta.get("received", [])) != n_chunks:
             missing = n_chunks - len(meta.get("received", []))
             raise HTTPException(
-                status_code=409, detail=f"Upload incomplete ({missing} chunks missing)",
+                status_code=409, detail=f"The upload is not complete. Parts missing: {missing}. Send the file again.",
             )
         if actual != size:
             # Should be unreachable given the exact per-chunk size checks; a
@@ -1257,17 +1286,17 @@ async def chunked_upload_complete(
         if size > size_cap:
             raise HTTPException(
                 status_code=413,
-                detail=f"File too large (max {size_cap // (1024 * 1024)} MB)",
+                detail=f"This file is too large. The limit is {size_cap // (1024 * 1024)} MB.",
             )
 
         upload_dir, _agent_dir = await run_db(
             _resolve_upload_destination, user, meta["agent"], meta.get("target_dir", ""),
-            meta["filename"],
+            meta["filename"], meta.get("chat_id", ""),
         )
         try:
             landing_rel = _landing_rel(upload_dir, meta["agent"])
         except safe_fs.SafeFsError as err:
-            raise HTTPException(status_code=403, detail="Path outside agent directory") from err
+            raise _path_refused(meta["agent"]) from err
         try:
             landed_rel = await file_commit.run(
                 _finalize_staged_file, staging, landing_rel, meta["filename"],
@@ -1276,7 +1305,7 @@ async def chunked_upload_complete(
         except HTTPException:
             raise
         except safe_fs.SafeFsError as err:
-            raise HTTPException(status_code=403, detail="Path outside agent directory") from err
+            raise _path_refused(meta["agent"]) from err
         except OSError as e:
             if _name_too_long(e):
                 raise HTTPException(status_code=400, detail=_NAME_TOO_LONG) from e

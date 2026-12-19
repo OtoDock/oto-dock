@@ -57,13 +57,13 @@ class DuplexEngineConnection(MediaTransport):
         # a spoken-mode turn.
         self.on_hold = None             # async callable | None
         self.on_typed_utterance = None  # async callable(text) | None
-        # Muted-window STT survival (2026-08-12 dead-mic incident): while
-        # muted/held, mic frames are DROPPED — Deepgram idle-kills its
-        # websocket after ~12s without audio or keepalives (close 1011),
-        # and every later utterance was silently discarded ("send skipped —
-        # connection closed"). The session wires these so a keepalive rides
-        # each dropped frame (provider-throttled) and the unmute edge can
-        # health-check + reconnect the provider.
+        # Muted-window STT survival: while muted/held, mic frames are
+        # DROPPED — Deepgram idle-kills its websocket after ~12s without
+        # audio or keepalives (close 1011), and every later utterance was
+        # silently discarded ("send skipped — connection closed"). The
+        # session wires these so a keepalive rides each dropped frame
+        # (provider-throttled) and the unmute edge can health-check +
+        # reconnect the provider.
         self.on_muted_audio = None      # async callable | None
         self.on_unmute = None           # async callable | None
         self.on_release = None          # async callable(text) | None
@@ -102,8 +102,8 @@ class DuplexEngineConnection(MediaTransport):
                         # Frame dropped — the session keeps the STT provider's
                         # socket AND audio timeline alive (silence at the mic
                         # cadence; a keepalive alone leaves the streaming model
-                        # stale after long mutes — audit F16). The frame length
-                        # rides along so the silence matches the real cadence.
+                        # stale after long mutes). The frame length rides along
+                        # so the silence matches the real cadence.
                         cb = self.on_muted_audio
                         if cb is not None:
                             with contextlib.suppress(Exception):

@@ -85,6 +85,19 @@ def _assign_dept(slug: str, dept: dict, level_name: str) -> None:
     edge_compiler.recompile()
 
 
+def _share_app(agent: str, title: str, dept_id: str | None, *, slug: str = "", **share) -> tuple[dict, dict]:
+    """A team app of ``agent`` (shared with the department): its row and the share's."""
+    from storage import database as task_store
+    from storage.sharing import share_store
+    slug = slug or title.lower().replace(" ", "-")
+    row = task_store.upsert_app(agent, "", None, slug, title=title, rel_path=f"workspace/apps/{slug}.html")
+    if dept_id is None:
+        return row, {}
+    return row, share_store.create_internal_share(
+        target_kind="app", target_id=row["id"], created_by=ADMIN, grantee_kind=share_store.DEPARTMENT,
+        grantee_department=dept_id, **{"decision": share_store.ACCEPTED, **share})
+
+
 def _edges() -> set[tuple[str, str, str]]:
     from storage.agents import agent_store
     return {
@@ -392,6 +405,18 @@ class TestEdgeCompiler:
         e = _edges()
         assert ("lv-b", "lv-a", "department") not in e
         assert ("lv-a", "lv-b", "manual") in e
+
+    def test_a_compile_connects_agents_that_are_there_and_refuses_nothing(self, client):
+        """The members are read before the write: one deleted between the two
+        costs its own edges, the rest of every department compiles."""
+        from storage.agents import agent_store
+        for slug in ("dep-a", "dep-b"):
+            agent_store.create_agent(slug, slug)
+        agent_store.replace_department_edges(
+            {("dep-a", "dep-b"), ("dep-a", "dep-gone"), ("dep-gone", "dep-b")})
+        assert {e for e in _edges() if "dep-" in e[0] + e[1]} == {("dep-a", "dep-b", "department")}
+        agent_store.create_agent("dep-gone", "dep-gone")
+        assert agent_store.get_delegation_targets("dep-gone") == []
 
     def test_delete_department_retracts(self, client):
         dept = _mk_dept(client, name="Doomed")
@@ -1015,6 +1040,38 @@ def test_only_the_placement_writes_the_record_of_a_departments_set_members():
     assert "UPDATE department_set_members" in inspect.getsource(db_departments.fill_place)
 
 
+def test_a_placement_asks_the_roles_before_whether_the_agent_is_there(temp_db):
+    """The move card's check, its press and the agent PATCH's department
+    share it: a person who may place no agent of that name reads the same
+    for one that exists and one that does not. An admin reads which."""
+    import asyncio
+
+    from auth.providers import UserContext
+    from services.cards import actions
+    from services.departments import assignment
+    from storage.agents import agent_store, db_departments
+    agent_store.create_agent("mv-there", "There")
+    dept = db_departments.create_department("Move", "user-admin", level_names=["Head"])
+    params = {"department_id": dept["id"], "level_id": dept["levels"][0]["id"]}
+
+    def said(u, agent):
+        card = asyncio.run(actions.MOVE_AGENT.check({**params, "agent": agent}, u))
+        with pytest.raises(assignment.AssignmentRefused) as e:
+            asyncio.run(assignment.assign(agent, params["department_id"], params["level_id"], u))
+        assert card == e.value.detail.rstrip(".") + "."
+        return card
+
+    creator = UserContext(sub="user-creator", email="c@t.com", name="C", role="creator")
+    member = UserContext(sub="user-viewer", email="v@t.com", name="V", role="member")
+    assert said(creator, "mv-there") == said(creator, "mv-none") == assignment.MANAGER_REQUIRED + "."
+    assert said(member, "mv-there") == said(member, "mv-none") == assignment.ONLY_ADMINS_AND_CREATORS
+    admin = UserContext(sub="user-admin", email="a@t.com", name="A", role="admin")
+    assert said(admin, "mv-none") == "There is no agent named mv-none."
+    # Before the department: both wrong, the agent is named.
+    assert asyncio.run(actions.MOVE_AGENT.check({"agent": "mv-none", "department_id": "d", "level_id": "l"}, admin)) \
+        == "There is no agent named mv-none."
+
+
 def test_a_department_is_written_on_an_agent_only_by_a_validated_placement():
     """``update_agent`` fills a department's empty place whenever it writes a
     department: its callers that pass one are the PATCH route (``**fields``,
@@ -1111,6 +1168,60 @@ class TestPlacementRight:
         assert all(d["can_place"] is False and d["place_refusal"] == assignment.ONLY_ADMINS_AND_CREATORS
                    for d in member)
         assert mine["id"]
+
+    def test_the_list_names_the_apps_that_come_with_a_move_to_who_may_make_it(self, client):
+        theirs = _mk_dept(client, name="Theirs")
+        mine = _mk_dept(client, name="Mine", headers=CREATOR_H)
+        for slug in ("ap-in", "ap-src", "ap-other"):
+            _mk_agent(slug)
+        _assign_dept("ap-in", theirs, "Head")
+        _assign_user(CREATOR, {"ap-in": "viewer"})
+        _assign_user(MEMBER, {"ap-in": "manager"})
+        for title in ("Rota", "budget", "Leads"):
+            _share_app("ap-src", title, theirs["id"])
+        _share_app("ap-other", "", mine["id"], slug="no-title")
+
+        def apps(headers) -> dict[str, list]:
+            got = client.get("/v1/departments", headers=headers).json()["departments"]
+            return {d["name"]: d["shared_apps"] for d in got}
+
+        assert apps(ADMIN_H()) == {
+            "Theirs": [{"name": n, "agent": "ap-src"} for n in ("budget", "Leads", "Rota")],
+            "Mine": [{"name": "no-title", "agent": "ap-other"}]}
+        # A department they only see names no app to them.
+        assert apps(CREATOR_H()) == {"Theirs": [], "Mine": [{"name": "no-title", "agent": "ap-other"}]}
+        assert apps(MEMBER_H()) == {"Theirs": []}
+        # The answer of an edit carries the same.
+        r = client.patch(f"/v1/departments/{mine['id']}", json={"name": "Mine too"}, headers=CREATOR_H())
+        assert r.json()["shared_apps"] == [{"name": "no-title", "agent": "ap-other"}]
+        assert _mk_dept(client, name="New")["shared_apps"] == []
+
+    def test_only_a_live_accepted_share_of_the_department_is_named(self, client):
+        from storage import database as task_store
+        from storage.sharing import share_store
+        dept, other = _mk_dept(client, name="One"), _mk_dept(client, name="Two")
+        _mk_agent("li-src")
+        _share_app("li-src", "Kept", dept["id"])
+        _share_app("li-src", "Elsewhere", other["id"])
+        _share_app("li-src", "Waiting", dept["id"], decision=share_store.PENDING)
+        _share_app("li-src", "Ended", dept["id"], expires_at="2020-01-01T00:00:00+00:00")
+        share_store.revoke_share(_share_app("li-src", "Revoked", dept["id"])[1]["id"])
+        task_store.set_app_hidden(_share_app("li-src", "Unpinned", dept["id"])[0]["id"], True)
+        row = _share_app("li-src", "To one agent", None)[0]
+        share_store.create_internal_share(target_kind="app", target_id=row["id"], created_by=ADMIN,
+                                          grantee_kind=share_store.AGENT, grantee_agent="li-src",
+                                          decision=share_store.ACCEPTED)
+        # A person's own app: named while its owner holds the agent it sits in.
+        for title, owner in (("Theirs", MEMBER), ("Gone", CREATOR)):
+            row = task_store.upsert_app("li-src", title.lower(), owner, title.lower(), title=title,
+                                        rel_path=f"workspace/apps/{title.lower()}.html")
+            share_store.create_internal_share(target_kind="app", target_id=row["id"], created_by=ADMIN,
+                                              grantee_kind=share_store.DEPARTMENT, grantee_department=dept["id"],
+                                              decision=share_store.ACCEPTED)
+        _assign_user(MEMBER, {"li-src": "editor"})
+        got = share_store.department_apps([dept["id"], "", "nope"])
+        assert {d: [a["name"] for a in apps] for d, apps in got.items()} == {dept["id"]: ["Kept", "Theirs"]}
+        assert share_store.department_apps([""]) == {} and share_store.department_apps([]) == {}
 
     def test_the_rule_refuses_the_master_key_a_session_with_no_person_and_a_member(self, temp_db):
         from auth.providers import UserContext

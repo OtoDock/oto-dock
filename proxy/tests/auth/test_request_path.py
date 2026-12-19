@@ -1,6 +1,6 @@
-"""``auth.request_path.has_traversal`` — the one request-path traversal guard
-(core-seams phase 3): what it refuses, what it lets through and why that is
-inert, and the satellite's byte twin."""
+"""``auth.request_path.has_traversal`` — the one request-path traversal
+guard: what it refuses, what it lets through and why that is inert, and the
+satellite's byte twin."""
 
 from __future__ import annotations
 

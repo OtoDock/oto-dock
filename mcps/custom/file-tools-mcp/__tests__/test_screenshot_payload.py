@@ -1,7 +1,7 @@
 """screenshot_document payload discipline: dpi-aware long-edge cap, content-
 driven encoding (text layer → PNG, scanned → JPEG), and the total-budget
-truncation note. Fixtures are built with fitz only — LibreOffice is
-installed on neither the dev box nor CI.
+truncation note. Fixtures are built with fitz only — LibreOffice is in
+the image alone.
 """
 
 import asyncio
@@ -103,3 +103,57 @@ def test_total_budget_truncates_with_note(tmp_path, monkeypatch):
     # names the truncation instead of silently dropping pages.
     assert items[0].mimeType.startswith("image/")
     assert "budget" in items[-1].text
+
+
+def test_the_pages_stop_in_time_and_name_the_rest(tmp_path, monkeypatch):
+    """Past the call's budget no further page is drawn: the call keeps the
+    first and names the pages left as the pages argument takes them."""
+    f = tmp_path / "long.pdf"
+    _text_pdf(f, pages=6)
+    monkeypatch.setattr(pdf_mod, "PIPELINE_BUDGET_S", pdf_mod._SCREENSHOT_SEND_S - 1)
+    out = _run(f, pages="1-3,5")
+    images = [c for c in out if c.type == "image"]
+    text = out[-1].text
+    assert len(images) == 1 and "Page 1:" in text and "Page 2:" not in text
+    assert "(stopped before page 2 so the call ends in time: ask for pages '2-3,5' in another call)" in text
+
+
+def test_a_call_with_no_time_left_says_why_no_page_was_drawn(tmp_path, monkeypatch):
+    """When opening the document used the call's time, the answer says so,
+    never that the server is busy."""
+    f = tmp_path / "slow.html"
+    f.write_text("<h1>Report</h1><p>One page.</p>")
+    monkeypatch.setattr(pdf_mod, "PIPELINE_BUDGET_S", pdf_mod._SCREENSHOT_FIRST_PAGE_S - 1)
+    out = _run(f, pages="1")
+    assert [c.type for c in out] == ["text"]
+    assert out[0].text == ("Opening slow.html took all the time this call has, so no page was drawn. Convert it "
+                           "to PDF with convert_document first, then take the screenshot of the PDF.")
+
+def test_a_call_with_time_draws_every_page_it_was_asked_for(tmp_path):
+    f = tmp_path / "short.pdf"
+    _text_pdf(f, pages=3)
+    out = _run(f, pages="1-3")
+    assert len([c for c in out if c.type == "image"]) == 3 and "stopped before" not in out[-1].text
+
+
+def test_the_page_ranges_read_as_a_pages_argument():
+    assert pdf_mod._page_ranges([0, 1, 2, 5], as_spec=True) == "1-3,6"
+    assert pdf_mod._page_ranges([0, 1, 2, 5]) == "1–3, 6"
+
+
+def test_the_conversion_gets_the_call_s_end(tmp_path, monkeypatch):
+    import time
+
+    seen = {}
+
+    async def to_pdf(path, *, out_dir, deadline=None, **kw):
+        seen["deadline"] = deadline
+        raise RuntimeError("no engine here")
+
+    monkeypatch.setattr(pdf_mod.render_engine, "to_pdf", to_pdf)
+    f = tmp_path / "memo.docx"
+    f.write_bytes(b"PK")
+    began = time.monotonic()
+    out = _run(f)
+    assert "no engine here" in out[-1].text
+    assert began + pdf_mod.PIPELINE_BUDGET_S - 1 <= seen["deadline"] <= time.monotonic() + pdf_mod.PIPELINE_BUDGET_S

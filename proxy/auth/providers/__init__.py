@@ -117,10 +117,22 @@ class UserContext:
     # every other principal.
     render_app: str = ""
     render_jti: str = ""
+    # A render drawn as a person (decision 56): the app judges the person's
+    # own access, and the viewer token names them.
+    render_person: bool = False
     # A browser session held by the forced password change or 2FA enrolment
     # (``auth_gate``): ``must_change_password``, ``must_enroll_2fa`` or "".
     # Only the cookie branch sets it.
     auth_gate: str = ""
+    # The dashboard sign-in this cookie belongs to: its id (kept by every
+    # re-mint) and the cookie's issue time. Only the cookie branch sets them,
+    # so a route that ends or lists sign-ins is gated on the id.
+    sign_in_id: str = ""
+    sign_in_iat: int = 0
+    # The role this request's session was built at on purpose below its
+    # person's own (a call on a line tied to a person: the token's ``cap``
+    # claim, else its context's): the work it sets up keeps it (``work_cap``).
+    role_cap: str = ""
     # A person's ``otok_`` key (``PrincipalKind.API_KEY``): its id, name,
     # scopes, named agents (empty: every agent the person holds) and whether
     # it was minted to run without asking. Empty for every other principal.
@@ -331,7 +343,7 @@ def create_oauth_state(redirect_uri: str | None = None, *, purpose: str = "login
     """Generate a random state parameter and store it with a TTL.
 
     ``purpose`` is what the callback may do with the state: ``login`` issues
-    a session; ``confirm`` (SHARING.md "The confirm") mints a one-shot
+    a session; ``confirm`` mints a one-shot
     confirm token for ``sub`` and sends the page back to ``return_to``. A
     state never serves the other purpose; ``created_at`` (wall clock) is the
     instant a confirm's ``auth_time`` is judged against. ``nonce`` and
@@ -447,6 +459,23 @@ def create_session_jwt(sub: str, email: str, name: str, role: str,
     return tokens.mint(tokens.SIGN_IN, payload)
 
 
+# The sign-in cookie's name: on a hosted install one that another site under
+# the same parent name cannot set (``__Host-`` needs Secure and Path=/, which
+# ``config`` forces there). Every reader asks ``session_cookie_name``.
+SESSION_COOKIE = "session"
+HOSTED_SESSION_COOKIE = "__Host-session"
+
+
+def session_cookie_name() -> str:
+    return HOSTED_SESSION_COOKIE if config.OTODOCK_CLOUD else SESSION_COOKIE
+
+
+def clear_session_cookie(response) -> None:
+    """Clear the sign-in cookie. A browser clears a ``__Host-`` one only with
+    Secure and Path=/; a self-hosted install's clear carries no Secure."""
+    response.delete_cookie(key=session_cookie_name(), path="/", secure=bool(config.OTODOCK_CLOUD))
+
+
 def apply_session_cookie(response, token: str, *, expiry_hours: int | None = None) -> None:
     """Set the HttpOnly session cookie with the canonical attributes.
 
@@ -457,7 +486,7 @@ def apply_session_cookie(response, token: str, *, expiry_hours: int | None = Non
     tracks the configured (possibly operator-forced) login-session duration.
     """
     response.set_cookie(
-        key="session",
+        key=session_cookie_name(),
         value=token,
         httponly=True,
         secure=config.COOKIE_SECURE,
@@ -465,34 +494,6 @@ def apply_session_cookie(response, token: str, *, expiry_hours: int | None = Non
         path="/",
         max_age=(expiry_hours if expiry_hours is not None else config.get_jwt_expiry_hours()) * 3600,
     )
-
-
-def session_iat_after_password_change(user: dict, payload: dict) -> bool:
-    """True if this session cookie was issued AT OR AFTER the user's last
-    password change — i.e. it is still valid against the credential timeline.
-
-    A cookie minted before ``password_changed_at`` must be rejected: password
-    change / admin reset / self-service reset all stamp that column, and
-    without this check a cookie stolen before the change stays valid forever
-    (the sliding-refresh middleware would even keep re-minting it). Fails
-    OPEN only when the column is absent/unparseable (legacy rows / OIDC
-    accounts that never set a password) — there is no pre-change baseline to
-    invalidate against, so existing sessions are unaffected.
-    """
-    changed_at = user.get("password_changed_at")
-    if not changed_at:
-        return True
-    iat = payload.get("iat")
-    if not isinstance(iat, int):
-        return False  # a session cookie must carry iat; treat missing as stale
-    try:
-        from datetime import datetime
-        changed_ts = datetime.fromisoformat(changed_at).timestamp()
-    except (ValueError, TypeError):
-        return True
-    # 5 s grace: the fresh cookie issued IN the change response can carry an
-    # iat a hair before the DB write timestamp under clock jitter.
-    return iat >= changed_ts - 5
 
 
 def _iso_ts(value) -> float | None:
@@ -507,55 +508,64 @@ def _iso_ts(value) -> float | None:
 
 def _after_token_epoch(user: dict, iat: int) -> bool:
     """``iat`` is at or after the person's token epoch (``users.token_epoch_at``,
-    moved by a password set and by an admin's "sign out everywhere"; never
-    bumped = no epoch). No grace beyond the epoch's own second: ``iat`` is
-    whole seconds, so the cookie the password change re-issues right after
-    its write lands in that second or a later one, while a sign-in made
-    seconds before an admin's "sign out everywhere" ends with the rest."""
+    moved by an admin's "sign out everywhere" and by a lowered platform role;
+    never moved = no epoch). No grace beyond the epoch's own second: ``iat``
+    is whole seconds, so a sign-in made in that second or a later one passes,
+    while one made seconds before ends with the rest."""
     epoch = _iso_ts(user.get("token_epoch_at"))
     return epoch is None or iat >= int(epoch)
 
 
 def session_token_is_current(user: dict, payload: dict) -> bool:
-    """The credential timeline for an agent session token: refused when
-    minted before the user's last password change, before their token epoch
-    or before the users row existed (a person deleted and re-created under
-    the same sub). A token minted before tokens carried ``iat`` is
-    tolerated: it expires within its 24 h. The password and creation rules
-    keep the cookie's 5 s grace; the epoch has none beyond its own second
-    (``_after_token_epoch``)."""
+    """A person's timeline, for an agent session token and every reader that
+    judges a person by an issue time (an API key, a document token, an app
+    media link, a re-adopted run): refused when minted before the person's
+    token epoch or before the users row existed (a person deleted and
+    re-created under the same sub). A password change is not on it. A token
+    minted before tokens carried ``iat`` is tolerated: it expires within its
+    24 h. The creation rule keeps a 5 s grace; the epoch has none beyond its
+    own second (``_after_token_epoch``). On a hosted install a person with
+    no seat on the plan holds no current token (``license.seat_locked``),
+    whatever it carries."""
+    from auth import license
+    if license.seat_locked(user):
+        return False
     iat = payload.get("iat")
     if not isinstance(iat, int):
         return True
     created = _iso_ts(user.get("created_at"))
     if created is not None and iat < created - 5:
         return False
-    if not _after_token_epoch(user, iat):
-        return False
-    return session_iat_after_password_change(user, payload)
+    return _after_token_epoch(user, iat)
 
 
 def session_cookie_current(user: dict, payload: dict) -> bool:
-    """The credential timeline for a dashboard session cookie: the password
-    rule (``session_iat_after_password_change``), the token epoch, and the
-    users row's creation (a person deleted and re-created under the same
-    sub, an identity provider's especially, does not revive an old
-    cookie). A cookie carries ``iat`` since the first release."""
-    if not session_iat_after_password_change(user, payload):
+    """The person's timeline for a dashboard session cookie, which carries
+    ``iat`` since the first release (``session_token_is_current``). Where a
+    cookie's own sign-in was ended is the denylist's and the floor's
+    (``validate_session_jwt``)."""
+    if not isinstance(payload.get("iat"), int):
         return False
-    iat = payload.get("iat")
-    if not isinstance(iat, int):
+    return session_token_is_current(user, payload)
+
+
+def sign_in_current(user: dict, sign_in_id: str, iat: int) -> bool:
+    """The rule a cookie meets, for a reader that holds a sign-in's id and
+    issue time instead of the cookie (the list of sign-ins, a voice
+    conversation): not on the denylist, not below its person's floor unless
+    kept, and current on the person's timeline. No expiry is read."""
+    from auth import session_revocation
+    if session_revocation.is_revoked(sign_in_id):
         return False
-    created = _iso_ts(user.get("created_at"))
-    if created is not None and iat < created - 5:
+    if session_revocation.below_floor(str(user.get("sub") or ""), sign_in_id, iat):
         return False
-    return _after_token_epoch(user, iat)
+    return session_cookie_current(user, {"iat": iat})
 
 
 def session_token_holder_ok(payload: dict) -> bool:
     """For code that validates a session JWT itself instead of through
     ``get_current_user`` (hooks, the app proxy, the phone relay): False when
-    the token names a user who is gone or whose credentials changed after it
+    the token names a user who is gone or was signed out everywhere after it
     was minted. A token with no user is not judged here. Synchronous: call
     it on the DB executor."""
     sub = payload.get("user_sub") or ""
@@ -687,8 +697,8 @@ def validate_session_jwt(token: str) -> dict | None:
         logger.debug("JWT invalid: %s", e)
         return None
     from auth import session_revocation
-    if session_revocation.is_revoked(session_revocation.session_cookie_id(payload)):
-        logger.debug("JWT rejected: the sign-in was revoked")
+    if session_revocation.refused(payload):
+        logger.debug("JWT rejected: the sign-in was ended")
         return None
     return payload
 
@@ -724,7 +734,8 @@ def user_context_for_sub(sub: str) -> UserContext | None:
     if not sub:
         return None
     user, agent_roles, _ = _load_user(sub, with_default=False)
-    if not user:
+    from auth import license
+    if not user or license.seat_locked(user):
         return None
     return UserContext(
         sub=user["sub"],
@@ -758,7 +769,34 @@ def session_principal(person: UserContext, token: dict) -> UserContext:
     session's person for every route its request reaches."""
     sid, agent = token.get("sid") or "", token.get("agent") or ""
     cap = session_role_cap(sid, agent, person.effective_role(agent), token.get("role"))
-    return capped_principal(person, agent, cap) if cap else person
+    principal = capped_principal(person, agent, cap) if cap else person
+    marked = _marked_cap(sid, token.get("cap"))
+    return dataclasses.replace(principal, role_cap=marked) if marked else principal
+
+
+def _marked_cap(session_id: str, claimed: object) -> str:
+    """The role a builder built the session at on purpose below its person's
+    own: the token's ``cap`` claim, else the session's registered context's."""
+    if isinstance(claimed, str) and claimed:
+        return claimed
+    from core.session.session_state import get_session_security
+    ctx = get_session_security(session_id) if session_id else None
+    cap = getattr(ctx, "role_cap", "") if ctx is not None else ""
+    return cap if isinstance(cap, str) else ""
+
+
+def work_cap(u: UserContext, agent: str) -> str:
+    """The role work ``u`` sets up on ``agent`` keeps (a task, a check back,
+    a delegated worker, a meeting): "" for a request whose session no builder
+    capped, else the role ``u`` acts at there (the cap on its own agent, its
+    own row elsewhere, never an admin's standing); a session of no person
+    keeps its mark. An empty stored role means the role the work runs at for
+    its creator."""
+    if not u.role_cap:
+        return ""
+    if u.is_no_user_session:
+        return u.role_cap
+    return u.acting_role(agent) or roles.VIEWER
 
 
 def session_row_role(sub: str, token: dict) -> str:
@@ -869,81 +907,10 @@ async def _resolve_principal(req: Request) -> UserContext | None:
             from auth.session_token import validate_session_token
             session_payload = validate_session_token(token)
             if session_payload:
-                # The session must be live and the token of its current
-                # life (the HTTP middleware refused it already; a WebSocket
-                # scope has no middleware). In memory, before any read.
-                from core.session.session_state import session_token_refusal
-                if session_token_refusal(session_payload):
-                    return None
-                # If the token was minted with a real user_sub, resolve it
-                # back to the actual users row so API-call attribution
-                # (e.g. mcp_assignment_requests.requested_by) records the
-                # real identity rather than a synthetic session string.
-                # Agent-scope sessions with no human owner get the
-                # synthetic no-user principal.
-                sid = session_payload.get("sid") or ""
-                agent_name = session_payload.get("agent") or ""
-                user_sub = session_payload.get("user_sub") or ""
-                ext = _parse_external_claim(session_payload.get("ext") or "")
-                if ext is None:
-                    # A damaged identity claim names nobody: refused, never
-                    # demoted to the broader no-user principal.
-                    return None
-                subject = session_payload.get("subj") or ""
-                if subject and (user_sub or ext
-                                or not await run_db_fast(_subject_holds, subject, agent_name)):
-                    # The wrap-up's grant names one outside person of its own
-                    # agent: on a token with a person or a caller, or for a
-                    # person forgotten since, it is refused, never ignored.
-                    return None
-                if user_sub:
-                    user, agent_roles, _ = await run_db_fast(
-                        _load_user, user_sub, with_default=False,
-                    )
-                    # A token that names a person is only as good as the
-                    # person: gone, or a password changed since the mint,
-                    # and it resolves to nobody, never to the broader
-                    # no-user agent principal below.
-                    if not user or not session_token_is_current(user, session_payload):
-                        return None
-                    person = UserContext(
-                        sub=user["sub"],
-                        email=user["email"],
-                        name=user["name"],
-                        role=user["role"],
-                        agents=list(agent_roles.keys()),
-                        display_name=user.get("display_name", ""),
-                        agent_roles=agent_roles,
-                        is_owner=bool(user.get("is_owner")),
-                        is_api_key=True,
-                        session_id=sid,
-                        agent=agent_name,
-                        **ext,
-                    )
-                    # A session acts at the role it was built with when that
-                    # is lower than its person's: every route judges the cap.
-                    return session_principal(person, session_payload)
-                # No-user session (phone / trigger / scheduled agent-scope /
-                # meeting service): a low-privilege agent principal. NOT admin —
-                # it can act on its own agent (see can_access_agent) and create
-                # agent-scope work, but cannot manage agents or reach admin
-                # routes. Its lack of a real user is enforced via acting_sub /
-                # is_no_user_session, not via role.
-                return UserContext(
-                    sub=f"{SESSION_SUB_PREFIX}{sid}",
-                    email="session@internal",
-                    name="Session Token",
-                    role=roles.SERVICE,
-                    agents=[],
-                    is_api_key=True,
-                    session_id=sid,
-                    agent=agent_name,
-                    subject_id=subject,
-                    **ext,
-                )
+                return await _session_principal_of(session_payload)
 
     # 2. Session cookie → decode JWT → fetch user from DB
-    session_cookie = req.cookies.get("session")
+    session_cookie = req.cookies.get(session_cookie_name())
     if session_cookie:
         payload = validate_session_jwt(session_cookie)
         if payload:
@@ -951,8 +918,8 @@ async def _resolve_principal(req: Request) -> UserContext | None:
             checked_at = int(time.time())
             user, agent_roles, default_agent, gate = await run_db_fast(_load_cookie_user, sub)
             if user and not session_cookie_current(user, payload):
-                # The cookie predates the last password change, the token
-                # epoch or the row itself: dead.
+                # The cookie predates the token epoch or the row itself:
+                # dead.
                 return None
             if user:
                 # The sliding refresh re-mints this exact cookie without a
@@ -961,6 +928,14 @@ async def _resolve_principal(req: Request) -> UserContext | None:
                 if isinstance(req, HTTPConnection):
                     req.state.otodock_session_cookie = session_cookie
                     req.state.otodock_session_cookie_checked_at = checked_at
+                from auth import session_revocation
+                sign_in_id = session_revocation.session_cookie_id(payload)
+                if session_revocation.touch_due(sign_in_id):
+                    from api.auth import sign_ins
+                    from core.background import spawn
+                    ua = req.headers.get("user-agent", "") if isinstance(req, HTTPConnection) else ""
+                    spawn(sign_ins.record_use(sub, sign_in_id, payload, ua),
+                          name="sign-in use", owner="auth")
                 # auth_provider: prefer DB value, then JWT claim, else "local"
                 auth_prov = user.get("auth_provider") or payload.get("auth_provider", "local")
                 return UserContext(
@@ -975,6 +950,8 @@ async def _resolve_principal(req: Request) -> UserContext | None:
                     auth_provider=auth_prov,
                     is_owner=bool(user.get("is_owner")),
                     auth_gate=gate,
+                    sign_in_id=sign_in_id,
+                    sign_in_iat=int(payload["iat"]),
                 )
         return None
 
@@ -986,6 +963,94 @@ async def _resolve_principal(req: Request) -> UserContext | None:
         return await render_principal.principal_from_cookie(req, render_cookie)
 
     return None
+
+
+async def user_of_session_token(token: str) -> UserContext | None:
+    """The person or the agent a session's own token speaks for, as a route
+    reads it (``_resolve_principal``), None for a token that is no session's
+    or names nobody now. For a caller with the token and no request: the
+    door of a Docker tool (``services/containers/door_jobs.py``)."""
+    from auth.session_token import validate_session_token
+    payload = validate_session_token(token)
+    return await _session_principal_of(payload) if payload else None
+
+
+async def _session_principal_of(session_payload: dict) -> UserContext | None:
+    """A verified session token's principal: its person at the session's
+    cap, or the agent's own principal for a session of no person."""
+    # The session must be live and the token of its current
+    # life (the HTTP middleware refused it already; a WebSocket
+    # scope has no middleware). In memory, before any read.
+    from core.session.session_state import session_token_refusal
+    if session_token_refusal(session_payload):
+        return None
+    # If the token was minted with a real user_sub, resolve it
+    # back to the actual users row so API-call attribution
+    # (e.g. mcp_assignment_requests.requested_by) records the
+    # real identity rather than a synthetic session string.
+    # Agent-scope sessions with no human owner get the
+    # synthetic no-user principal.
+    sid = session_payload.get("sid") or ""
+    agent_name = session_payload.get("agent") or ""
+    user_sub = session_payload.get("user_sub") or ""
+    ext = _parse_external_claim(session_payload.get("ext") or "")
+    if ext is None:
+        # A damaged identity claim names nobody: refused, never
+        # demoted to the broader no-user principal.
+        return None
+    subject = session_payload.get("subj") or ""
+    if subject and (user_sub or ext
+                    or not await run_db_fast(_subject_holds, subject, agent_name)):
+        # The wrap-up's grant names one outside person of its own
+        # agent: on a token with a person or a caller, or for a
+        # person forgotten since, it is refused, never ignored.
+        return None
+    if user_sub:
+        user, agent_roles, _ = await run_db_fast(
+            _load_user, user_sub, with_default=False,
+        )
+        # A token that names a person is only as good as the
+        # person: gone, or signed out everywhere since the mint,
+        # and it resolves to nobody, never to the broader
+        # no-user agent principal below.
+        if not user or not session_token_is_current(user, session_payload):
+            return None
+        person = UserContext(
+            sub=user["sub"],
+            email=user["email"],
+            name=user["name"],
+            role=user["role"],
+            agents=list(agent_roles.keys()),
+            display_name=user.get("display_name", ""),
+            agent_roles=agent_roles,
+            is_owner=bool(user.get("is_owner")),
+            is_api_key=True,
+            session_id=sid,
+            agent=agent_name,
+            **ext,
+        )
+        # A session acts at the role it was built with when that
+        # is lower than its person's: every route judges the cap.
+        return session_principal(person, session_payload)
+    # No-user session (phone / trigger / scheduled agent-scope /
+    # meeting service): a low-privilege agent principal. NOT admin —
+    # it can act on its own agent (see can_access_agent) and create
+    # agent-scope work, but cannot manage agents or reach admin
+    # routes. Its lack of a real user is enforced via acting_sub /
+    # is_no_user_session, not via role.
+    return UserContext(
+        sub=f"{SESSION_SUB_PREFIX}{sid}",
+        email="session@internal",
+        name="Session Token",
+        role=roles.SERVICE,
+        agents=[],
+        is_api_key=True,
+        session_id=sid,
+        agent=agent_name,
+        subject_id=subject,
+        role_cap=_marked_cap(sid, session_payload.get("cap")),
+        **ext,
+    )
 
 
 def _subject_holds(subject: str, agent: str) -> bool:
@@ -1057,7 +1122,7 @@ def require_admin(user: UserContext | None) -> UserContext:
     u = require_auth(user)
     if getattr(u, "is_api_key", False) or getattr(u, "api_key_id", ""):
         raise HTTPException(
-            status_code=403, detail="User authentication required (not API key)"
+            status_code=403, detail="This needs a person who is signed in, not an API key."
         )
     if not u.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
@@ -1078,7 +1143,7 @@ def require_human(user: UserContext | None) -> UserContext:
     u = require_auth(user)
     if getattr(u, "is_api_key", False) or getattr(u, "api_key_id", ""):
         raise HTTPException(
-            status_code=403, detail="User authentication required (not API key)"
+            status_code=403, detail="This needs a person who is signed in, not an API key."
         )
     return u
 
@@ -1094,7 +1159,7 @@ def require_creator(user: UserContext | None) -> UserContext:
     u = require_auth(user)
     if getattr(u, "is_api_key", False) or getattr(u, "api_key_id", ""):
         raise HTTPException(
-            status_code=403, detail="User authentication required (not API key)"
+            status_code=403, detail="This needs a person who is signed in, not an API key."
         )
     if not roles.is_creator_or_above(u.role):
         raise HTTPException(status_code=403, detail="Creator role required")
@@ -1109,21 +1174,16 @@ def require_creator_interactive(user: UserContext | None) -> UserContext:
     admin/creator either way. Still rejects the master key and no-user
     agent sessions.
 
-    This is the deliberate, operator-decided carve-out (2026-08-15,
-    shared-libraries design § D-MCP) for platform-role
-    actions driven from chat via self-config MCP tools. The residual
-    prompt-injection risk is mitigated by the MCP layer: every tool that
-    reaches a ``require_creator_interactive`` endpoint sits in the
-    CRITICAL permission tier — always prompts (every mode incl. dontAsk),
-    denied outright in no-human contexts — so the human approves each
-    call in chat before it runs. Use ``require_creator`` for surfaces
-    that must stay dashboard-only.
+    For a read an agent's own tool makes for its person (the list of
+    shared libraries). A change never takes it: an agent proposes a change
+    through a card in the chat, and the press runs the route with the
+    presser's own sign-in (``require_creator``).
     """
     u = require_auth(user)
     if u.acting_sub is None or u.api_key_id:
         raise HTTPException(
             status_code=403,
-            detail="User authentication required (not a service credential)",
+            detail="This needs a person who is signed in, or a chat that works for one.",
         )
     if not roles.is_creator_or_above(u.role):
         raise HTTPException(status_code=403, detail="Creator role required")
@@ -1182,7 +1242,7 @@ def require_write(user: UserContext, agent: str | None = None) -> None:
             raise HTTPException(status_code=403, detail="Manager access required for this agent")
     else:
         if not user.can_write_files():
-            raise HTTPException(status_code=403, detail="Write access denied (member role)")
+            raise HTTPException(status_code=403, detail="A member cannot make this change. It takes the creator role or above.")
 
 
 def require_edit(user: UserContext, agent: str) -> None:

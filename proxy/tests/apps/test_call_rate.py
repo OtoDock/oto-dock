@@ -244,6 +244,24 @@ def test_both_routes_count_with_one_rule_and_a_relayed_viewer_shares_their_own_r
     assert client.post(page, json={}).status_code == 200
 
 
+def test_a_link_s_visitor_with_an_app_session_draws_on_that_session_s_reserve(row):
+    """A server that relays a link's visitor: the visitor's app session has a
+    reserve of its own, one per session, and a visitor with none draws on
+    the link's."""
+    from api.sharing import external
+    share = {"id": "link-1", "password_hash": ""}
+    caller = app_proxy.Caller(basis="app", sub=row["id"])
+
+    def actor(session: str) -> str:
+        claim = external._external_claim(share, row, session)["token"]
+        return app_proxy._platform_actor({"x-otodock-viewer": claim}, row, caller)
+
+    first = actor("session-one")
+    assert first.startswith("share:link-1:s:") and actor("session-one") == first
+    assert actor("session-two") not in (first, "link:link-1")
+    assert actor("") == "link:link-1"
+
+
 def _peak(calls: list[tuple[str, str]]) -> tuple[int, int, list[int]]:
     """Every call at once: the most that ran together, the most that were
     counted as waiting, and the order they ended in."""

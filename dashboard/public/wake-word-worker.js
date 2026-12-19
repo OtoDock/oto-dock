@@ -116,12 +116,12 @@ function init(msg) {
             modelingUnit: '',
             bpeVocab: '',
           },
-          // Beam of 8, not upstream's 4 (2026-09-11, measured on an
-          // operator's real recordings replayed offline): with the same
-          // per-line riders, a non-native "hey personal assistant" went
-          // from 14 % to 30 % recall and "hey otodock" from 13/21 to 21/21
-          // alignments, zero false fires on control speech, decode time
-          // unchanged (the encoder dominates). 16 buys nothing more.
+          // Beam of 8, not upstream's 4 (measured on real recordings
+          // replayed offline): with the same per-line riders, a non-native
+          // "hey personal assistant" went from 14 % to 30 % recall and
+          // "hey otodock" from 13/21 to 21/21 alignments, zero false fires
+          // on control speech, decode time unchanged (the encoder
+          // dominates). 16 buys nothing more.
           maxActivePaths: 8,
           numTrailingBlanks: 1,
           // Positive-clamp, not ||/??: a zero threshold would fire on

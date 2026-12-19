@@ -698,7 +698,7 @@ def test_subscriptions_list(hooks, loop_db_guard):
     from storage import database as db
     from storage.agents import agent_store
     agent_store.create_agent(AGENT, "Inv", created_by=OWNER)
-    db.add_user_agent("user-viewer", AGENT, "viewer", "test")
+    db.add_user_agent("user-viewer", AGENT, "editor", "test")
     _seed_row(target="own/r")
     agents_row = _seed_row(target="agent/r", scope="service")
     recorded: set = set()
@@ -710,7 +710,7 @@ def test_subscriptions_list(hooks, loop_db_guard):
     everything = _answered(loop_db_guard, recorded, ask(_admin()))["subscriptions"]
     assert len(everything) == 2 and {r["mcp_state"] for r in everything} == {"on"}
     assert {r["created_by_name"] for r in everything} == {"Admin User"}
-    seen = _answered(loop_db_guard, recorded, ask(_member("viewer"), scope="service", mcp_name=AUTO,
+    seen = _answered(loop_db_guard, recorded, ask(_member("editor"), scope="service", mcp_name=AUTO,
                                                   provider_id=VENDOR, account_label="acct"))
     assert [r["id"] for r in seen["subscriptions"]] == [agents_row]
     _check("subscriptions list", recorded)

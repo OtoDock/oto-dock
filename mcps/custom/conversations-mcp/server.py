@@ -25,6 +25,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("conversations-mcp")
 
@@ -138,20 +140,14 @@ async def list_tools() -> list[Tool]:
     return []
 
 
-async def _get(path: str, params: dict | None = None) -> str:
+async def _get(path: str, what: str, params: dict | None = None) -> str:
+    """The route's answer as JSON text; on a refusal, ``what`` was not done
+    and the platform's reason."""
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(f"{_BASE}{path}", params=params or {}, headers=_AUTH_HEADERS)
     if resp.status_code != 200:
-        return _refusal(resp)
+        return refused(what, resp)
     return json.dumps(resp.json(), ensure_ascii=False, indent=1)
-
-
-def _refusal(resp: httpx.Response) -> str:
-    try:
-        detail = resp.json().get("detail") or resp.text
-    except ValueError:
-        detail = resp.text
-    return f"Error {resp.status_code}: {detail}"
 
 
 @server.call_tool()
@@ -160,12 +156,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         if name == "list_conversations":
             params = {k: arguments[k] for k in ("days", "person", "limit") if arguments.get(k)}
-            text = await _get("", params)
+            text = await _get("", "The conversations could not be listed.", params)
         elif name == "read_conversation":
             cid = str(arguments.get("id") or "").strip()
-            text = await _get(f"/{quote(cid, safe='')}") if cid else "Error: id is required."
+            text = (await _get(f"/{quote(cid, safe='')}", "The conversation could not be read.") if cid
+                    else "Error: id is required.")
         elif name == "list_people":
-            text = await _get("/people")
+            text = await _get("/people", "The people could not be listed.")
         elif name == "record_outcome":
             body = {
                 "outcome": str(arguments.get("outcome") or "")[:500],
@@ -174,7 +171,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             }
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(f"{_BASE}/record", json=body, headers=_AUTH_HEADERS)
-            text = "Recorded." if resp.status_code == 200 else _refusal(resp)
+            text = "Recorded." if resp.status_code == 200 else refused("The outcome was not recorded.", resp)
         else:
             text = f"Unknown tool: {name}"
     except httpx.HTTPError as e:

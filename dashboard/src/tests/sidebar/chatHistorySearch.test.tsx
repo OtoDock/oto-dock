@@ -65,10 +65,22 @@ describe('ChatHistory search results', () => {
     render(<ChatHistory chats={[]} activeChatId={null} agentName="dev" onSelect={onSelect} onNew={() => {}} />)
     await searchFor('zeppelin')
     fireEvent.click(screen.getByText('Chat s1'))
-    expect(onSelect).toHaveBeenLastCalledWith('s1', 'zeppelin', 41)
+    expect(onSelect).toHaveBeenLastCalledWith('s1', 'zeppelin x', 41)
     fireEvent.click(screen.getByText('Plans', { exact: false }))
     expect(onSelect).toHaveBeenLastCalledWith('s2', 'zeppelin', undefined)
     expect(screen.getAllByTestId('search-snippet')).toHaveLength(1)
+  })
+
+  it("opens a result with the words its snippet marked, so the find bar finds a word's other form", async () => {
+    searchMock.mockReturnValue({
+      data: [chat('s1', { match_message_id: 41, match_snippet: `it was ${marked('run')} twice, ${marked('Running')} now` })],
+      isFetching: false,
+    })
+    const onSelect = vi.fn()
+    render(<ChatHistory chats={[]} activeChatId={null} agentName="dev" onSelect={onSelect} onNew={() => {}} />)
+    await searchFor('running')
+    fireEvent.click(screen.getByText('Chat s1'))
+    expect(onSelect).toHaveBeenLastCalledWith('s1', 'running run', 41)
   })
 
   it('does the same for task runs', async () => {
@@ -83,6 +95,17 @@ describe('ChatHistory search results', () => {
     expect(screen.getByTestId('search-snippet').textContent).toBe('backup')
     fireEvent.click(screen.getByText('nightly'))
     expect(onSelect).toHaveBeenLastCalledWith('task-r1', 'backup', 7)
+  })
+
+  it('marks a title match whatever its accents and capitals', async () => {
+    searchMock.mockReturnValue({ data: [chat('s2', { title: 'Ο ΣΟΦΟΣ Café της Καλημέρας' })], isFetching: false })
+    render(<ChatHistory chats={[]} activeChatId={null} agentName="dev" onSelect={() => {}} onNew={() => {}} />)
+    await searchFor('cafe')
+    expect(document.querySelector('mark')?.textContent).toBe('Café')
+    await searchFor('καλημερ')
+    expect(document.querySelector('mark')?.textContent).toBe('Καλημέρ')
+    await searchFor('σοφος')
+    expect(document.querySelector('mark')?.textContent).toBe('ΣΟΦΟΣ')
   })
 
   it('shows no snippet once the search is cleared', async () => {

@@ -11,7 +11,7 @@ import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
 import { PAGE_TITLE } from '../../components/ui/classes'
 
 /**
- * Admin → Shares (SHARING.md): every share on the platform, the newest 500
+ * Admin → Shares: every share on the platform, the newest 500
  * of each kind, filtered by kind, agent and standing on the server. The
  * shares to people, agents and departments (what, whose agent, to whom, the
  * role, the standing, who shared it and when) and the external links (who
@@ -40,13 +40,18 @@ function standingText(s: AdminShare): string {
   switch (s.standing) {
     case SHARE_STANDING.DECLINED: return s.decided_by_name ? `declined by ${s.decided_by_name}` : 'declined'
     case SHARE_STANDING.EXPIRED: return 'expired'
-    case SHARE_STANDING.PAUSED: return 'paused while the app is unpinned'
+    case SHARE_STANDING.PAUSED: return s.paused_reason || 'paused while the app is unpinned'
     case SHARE_STANDING.WAITING: return 'waiting to be accepted'
     default: {
       const word = s.grantee_kind !== GRANTEE_KIND.PERSON ? 'placed' : s.target_kind === SHARE_TARGET.APP ? 'accepted' : 'shared'
       return [word, formatExpiry(s.expires_at)].filter(Boolean).join(' · ')
     }
   }
+}
+
+/** What a link's row says about its standing. */
+function linkStandingText(s: AdminShare): string {
+  return s.standing === SHARE_STANDING.PAUSED ? standingText(s) : s.standing
 }
 
 const targetWord = (s: AdminShare) => (s.target_kind === SHARE_TARGET.CHAT ? 'a chat' : 'an app')
@@ -56,6 +61,10 @@ const targetWord = (s: AdminShare) => (s.target_kind === SHARE_TARGET.CHAT ? 'a 
 function revokeConsequence(s: AdminShare): string {
   const title = s.title || targetWord(s)
   const dept = s.to_department ? s.to_department.name || s.to_department.id : ''
+  if (s.standing === SHARE_STANDING.PAUSED && s.paused_reason) {
+    const where = dept ? ` to the ${dept} department's agents` : s.to_agent ? ` to ${s.to_agent.name}'s apps` : ''
+    return `“${title}” will not come back${where} when it serves again.`
+  }
   if (s.standing === SHARE_STANDING.PAUSED) {
     if (dept) return `“${title}” will not return to the ${dept} department's agents when the app is pinned again.`
     if (s.to_agent) return `“${title}” will not come back to ${s.to_agent.name}'s apps when the app is pinned again.`
@@ -72,6 +81,7 @@ function revokeConsequence(s: AdminShare): string {
  * its app is unpinned, the link does not come back with the app. */
 function linkRevokeConsequence(s: AdminShare): string {
   const title = s.title || targetWord(s)
+  if (s.standing === SHARE_STANDING.PAUSED && s.paused_reason) return `The link to “${title}” will not serve again.`
   if (s.standing === SHARE_STANDING.PAUSED) return `The link to “${title}” will not come back when the app is pinned again.`
   return `Anyone with the link to “${title}” loses it at once.`
 }
@@ -204,6 +214,7 @@ export default function SharesPage() {
                         <th className="px-3 py-2">Buttons</th>
                         <th className="px-3 py-2">Opened</th>
                         <th className="px-3 py-2">Expires</th>
+                        <th className="px-3 py-2">Standing</th>
                         <th className="px-3 py-2" />
                       </tr>
                     </thead>
@@ -214,7 +225,6 @@ export default function SharesPage() {
                           <td className="px-3 py-2">
                             <span className="font-medium">{s.title || 'An app'}</span>
                             <span className="ml-1 text-xs text-tertiary">{s.target_kind}</span>
-                            {s.state === 'suspended' && <span className="ml-1 text-xs text-status-warning-fg">paused</span>}
                           </td>
                           <td className="px-3 py-2 text-secondary">{agentName[s.agent] || s.agent}</td>
                           <td className="px-3 py-2 text-secondary">{s.created_by_name || s.created_by}</td>
@@ -228,6 +238,9 @@ export default function SharesPage() {
                             {s.access_count ? `${s.access_count}× · ${s.last_access_at ? formatRelativeTime(s.last_access_at) : ''}` : 'never'}
                           </td>
                           <td className="px-3 py-2 text-xs text-secondary">{s.expires_at ? formatExpiry(s.expires_at) : 'never'}</td>
+                          <td className={`px-3 py-2 text-xs ${s.standing === SHARE_STANDING.PAUSED ? 'text-status-warning-fg' : 'text-secondary'}`}>
+                            {linkStandingText(s)}
+                          </td>
                           <td className="px-3 py-2 text-right">
                             <button type="button" onClick={() => (asksFirst(s) ? setConfirmId(s.id) : revoke(s))}
                               className={revokeButton} aria-expanded={asksFirst(s) ? confirmId === s.id : undefined}>

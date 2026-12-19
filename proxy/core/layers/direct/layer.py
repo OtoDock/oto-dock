@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import config as app_config
 from core import placement
+from core.credentials import mcp_broker
 from core.engine_records import PROXY_MANAGED
 from core.events.common_events import (
     CONTEXT_COMPACT,
@@ -24,6 +25,7 @@ from core.events.common_events import (
     SYSTEM,
     TEXT,
     THINKING,
+    TOOL_ANSWER,
     TOOL_RESULT,
     TOOL_USE,
     CommonEvent,
@@ -44,6 +46,7 @@ from core.execution_layer import (
     RuntimeProfile,
     SubscriptionHandle,
     UsageProfile,
+    prompt_handed,
 )
 from core.layers.direct.mcp import ENGINE_ID
 from core.layers.direct.session import (
@@ -55,14 +58,16 @@ from core.layers.direct.session import (
 )
 from core.session import session_closing, session_kind
 from core.session.session_state import (
-    START_MARK_TTL_S,
     _record_session_use,
-    cleanup_session_permission_state,
     clear_starting,
-    forget_session,
+    forget_closed,
+    forget_failed_start,
+    forget_gathered,
+    get_session_security,
     is_starting,
-    mark_starting,
+    refuse_stale,
     register_session_state,
+    renew_life,
     session_is_held,
     set_session_mode,
 )
@@ -109,10 +114,13 @@ def direct_event_to_common(event: dict) -> CommonEvent | None:
 
     if etype == "tool_end":
         return CommonEvent(type=TOOL_RESULT, data={
-            "name": "",  # run_direct_stream doesn't include name in tool_end
+            "name": data.get("name", ""),
             "tool_id": data.get("tool_use_id", ""),
             "result_preview": data.get("result_preview", ""),
         })
+
+    if etype == "tool_answer":
+        return CommonEvent(type=TOOL_ANSWER, data=data)
 
     if etype == "metadata":
         return CommonEvent(type=METADATA, data={
@@ -159,8 +167,8 @@ _DIRECT_CAPABILITIES = LayerCapabilities(
     mcp_delivery=PROXY_MANAGED,
     mcp_config_format=None,
     providers=[
-        # The ladders are what each provider's API takes (DIRECT-LLM.md
-        # "Effort / Reasoning Mapping"): Anthropic's output_config.effort
+        # The ladders are what each provider's API takes:
+        # Anthropic's output_config.effort
         # keeps xhigh and max apart and rejects xhigh on older models (the
         # row flag, anthropic_adapter); the OpenAI family tops at xhigh, so
         # the adapter folds max and ultra onto it; Groq documents low /
@@ -246,8 +254,8 @@ _DIRECT_CAPABILITIES = LayerCapabilities(
         },
     ),
     model_policy=ModelPolicy(
-        # tier 3: the operator's call (calls included), kept below GPT-6.1
-        # Sol (tier 2, the same price) until decided again
+        # tier 3, calls included: kept below GPT-6.1 Sol (tier 2, the same
+        # price) on purpose
         default_model="claude-sonnet-5-5",
         model_filter_policy="all",            # every provider filtered to active subscriptions
         pricing_editable=True,                # BYO keys are metered per model
@@ -353,15 +361,16 @@ def _rebuild_history_from_db(session, session_id: str, chat_id: str = "", *,
     rebuilt: list[dict] = []
     for chat in chats:
         # A key's message being delivered is this turn's prompt already.
-        rows = [m for m in task_store.get_chat_messages(chat["id"])
-                if not key_rows.held_row(chat["id"], m)]
+        page = task_store.get_chat_messages(chat["id"])
+        rows = [m for m in page if not key_rows.held_row(chat["id"], m)]
         messages_db.extend(rows)
         # A row holds what was typed: fenced as the turn's own text was, so
         # only the platform's block carries the start's tag.
-        rebuilt.extend(_aborted_trimmed(chat, [
-            {"role": m["role"], "content": fence_turn(m["content"])} for m in rows
-            if m.get("role", "") in ("user", "assistant") and m.get("content", "")
-            and not (skip_row and m.get("id") == skip_row)]))
+        told_once = _aborted_trimmed(
+            chat, [m for m in rows if not (skip_row and m.get("id") == skip_row)], page)
+        rebuilt.extend(
+            {"role": m["role"], "content": fence_turn(m["content"])} for m in told_once
+            if m.get("role", "") in ("user", "assistant") and m.get("content", ""))
 
     # Deferred tools the model already discovered in this chat: re-load them
     # so it can keep calling them without another tool_search. A tool call
@@ -416,21 +425,26 @@ def _rebuild_history_from_db(session, session_id: str, chat_id: str = "", *,
         )
 
 
-def _aborted_trimmed(chat: dict, rebuilt: list[dict]) -> list[dict]:
-    """A chat whose last turn was aborted: its trailing aborted messages go
-    (the aborted user message and any partial answer the pump saved). The
-    dashboard re-injects the cancelled turn's context into the next user
-    message; kept here, the LLM would see it twice."""
-    if not (chat.get("last_turn_aborted") and rebuilt):
-        return rebuilt
-    for i in range(len(rebuilt) - 1, -1, -1):
-        if rebuilt[i]["role"] == "user":
-            logger.info(
-                "Direct session resume: dropped %s message(s) from "
-                "the aborted turn of chat %s", len(rebuilt) - i, chat['id'][:8]
-            )
-            return rebuilt[:i]
-    return rebuilt
+def _aborted_trimmed(chat: dict, rows: list[dict], page: list[dict]) -> list[dict]:
+    """A chat whose last turn was aborted: the rows its cancelled turn's
+    context tells again go (``core/session/cut_turn.py``, which the dashboard's
+    re-injection reads too), since kept here the LLM would see them twice.
+    What the context does not tell stays: a finished turn after the cut, and
+    everything when the abort was graceful (a restart: the rows hold the turn
+    and no context is told). ``page``: the newest read ``rows`` are from; the
+    cut turn's start may stand in an older one, which then comes with it."""
+    if not (chat.get("last_turn_aborted") and rows) or chat.get("last_abort_graceful"):
+        return rows
+    from core.session import cut_turn
+    read, turn = cut_turn.read_back(chat, rows, before=page[0].get("id") or 0,
+                                    whole=len(page) < cut_turn.PAGE)
+    kept = cut_turn.rows_untold(read, turn)
+    if len(kept) < len(read):
+        logger.info(
+            "Direct session resume: dropped %s row(s) of "
+            "the aborted turn of chat %s", len(read) - len(kept), chat['id'][:8]
+        )
+    return kept
 
 
 def excluded_server_keys(names) -> set[str]:
@@ -464,20 +478,37 @@ class DirectLLMExecutionLayer(ExecutionLayer):
         external claim from the live context. A failed start drops the
         registration again (see the CLI layer).
         """
-        await session_closing.wait_closed(session_id)
-        held = session_is_held(session_id)
-        mark_starting(session_id, START_MARK_TTL_S)
-        try:
-            register_session_state(session_id, config.permission_mode, config.security_context,
-                                   token_minted_at=config.token_minted_at)
+        beside_a_close = await session_closing.wait_closed(session_id)
+        with session_closing.starting(session_id) as start:
             try:
-                await self._start_session_impl(session_id, config)
-            except BaseException:
-                if not held:
-                    cleanup_session_permission_state(session_id)
-                raise
-        finally:
-            clear_starting(session_id)
+                held = session_is_held(session_id)
+                if beside_a_close and session_closing.alone(session_id):
+                    # The close that still runs leaves this to its successor, and
+                    # the new session must not find it.
+                    forget_gathered(session_id)
+                prior = session_closing.life_of(session_id)
+                refuse_stale(session_id, config.client_type)
+                register_session_state(session_id, config.permission_mode, config.security_context,
+                                       token_minted_at=config.token_minted_at)
+                session_closing.registered(start, prior)
+                secrets_before = mcp_broker.installed(session_id)
+                try:
+                    await self._start_session_impl(session_id, config)
+                except BaseException:
+                    if start.replaced is not None:
+                        # The tools' own loop installed this start's secrets.
+                        start.replaced["secrets"] = session_closing.secrets_replaced(
+                            start, secrets_before, mcp_broker.installed(session_id))
+                    forget_failed_start(start, held=held)
+                    raise
+                session = await get_direct_session(session_id)
+                if session is not None:
+                    session.life = start.life
+                if held:
+                    # The session it replaced is closed: its token goes with it.
+                    renew_life(session_id, config.permission_mode, config.token_minted_at)
+            finally:
+                clear_starting(session_id)
 
     async def _start_session_impl(
         self, session_id: str, config: AgentConfig,
@@ -566,6 +597,7 @@ class DirectLLMExecutionLayer(ExecutionLayer):
             # its variables (``credential_exit.env_of``) and its port and
             # bundle through the sandbox they are wrapped in on the compute
             # machine (the relayed tool's open carries the session's door).
+            # With no compute machine the session's build was refused first.
             from core.credentials import credential_exit
             await credential_exit.attach_sandbox(
                 session_id, sandbox_builder, {}, config.sandbox_host_claude_dir,
@@ -588,6 +620,7 @@ class DirectLLMExecutionLayer(ExecutionLayer):
         excluded = excluded_server_keys({*(config.excluded_mcps or ()), CALL_CONTROL_MCP})
         session = await create_direct_session(
             session_id=session_id,
+            client_type=config.client_type,
             agent_name=config.agent_name,
             phone_mode=phone_mode,
             api_key=api_key,
@@ -629,6 +662,10 @@ class DirectLLMExecutionLayer(ExecutionLayer):
                 _rebuild_history_from_db, session, session_id, chat_id=config.chat_id,
                 skip_row=int(extra.get("_RESUME_SKIP_ROW") or 0)))
         # Bind subscription for pool cleanup
+        from services.engines import subscription_pool
+        if not config.subscription_id and subscription_pool.session_bound(session_id):
+            # An earlier session of the id was bound: not this one's account.
+            subscription_pool.release_subscription(session_id)
         if config.subscription_id:
             from services.engines.subscription_pool import bind_session
             await asyncio.wrap_future(bind_session(
@@ -645,6 +682,8 @@ class DirectLLMExecutionLayer(ExecutionLayer):
 
         Kwargs:
             barge_in_chars: int — for phone barge-in annotation
+            spoken: bool — someone waits on the line for the answer (a call
+                in this chat, a voice conversation): its tool calls are capped
             inject_time: bool — prepend current datetime to message (per-turn).
                 The session-start system prompt also has a datetime, but it
                 goes stale on long-lived sessions. Per-turn injection mirrors
@@ -675,10 +714,12 @@ class DirectLLMExecutionLayer(ExecutionLayer):
 
         # Caller must hold session_lock() — do NOT acquire here (deadlock).
         session.touch()
+        if not prompt_handed():
+            return
         try:
             async for sse_event in run_direct_stream(
                 session, message, barge_in_chars=barge_in_chars,
-                inject_time=inject_time, images=images,
+                inject_time=inject_time, images=images, spoken=bool(kwargs.get("spoken")),
             ):
                 event = direct_event_to_common(sse_event)
                 if event is not None:
@@ -720,25 +761,28 @@ class DirectLLMExecutionLayer(ExecutionLayer):
         return True
 
     async def close_session(self, session_id: str) -> None:
-        """Close the direct session and its MCP servers."""
-        from .session import _direct_sessions
-        if session_id not in _direct_sessions and is_starting(session_id):
-            # What is kept under the id is the start's in flight.
+        """Close the direct session and its MCP servers. With no session here
+        it clears what is kept by the id, unless a start or a record elsewhere
+        owns it (``session_closing``)."""
+        record = self.record_of(session_id)
+        if record is None and is_starting(session_id):
             return
         with session_closing.closing(session_id):
-            await self._drop_session(session_id)
-            from core.concurrency import release_chat_slot
-            release_chat_slot(session_id)
+            try:
+                await self._drop_session(session_id, record)
+            finally:
+                session_closing.release_held(session_id, record)
 
-    async def _drop_session(self, session_id: str) -> None:
-        """The session, its MCP servers, its permission state and its seat."""
+    async def _drop_session(self, session_id: str, record: object | None) -> None:
+        """The session, its MCP servers and its state."""
+        ctx = get_session_security(session_id)
         await close_direct_session(session_id)
         # A closed session must not keep a live permission context: the hook
         # fails closed without one, and a session token that outlives its
         # session is dead only once this is gone.
-        await forget_session(session_id)
-        from services.engines.subscription_pool import release_subscription
-        release_subscription(session_id)
+        await forget_closed(session_id, record, ctx)
+        if record is not None:
+            await session_closing.end_strangers(session_id, record)
 
     async def respond_permission(
         self, session_id: str, request_id: str, approved: bool,
@@ -846,6 +890,10 @@ class DirectLLMExecutionLayer(ExecutionLayer):
         from .session import _direct_sessions
         return session_id in _direct_sessions
 
+    def record_of(self, session_id: str) -> object | None:
+        from .session import _direct_sessions
+        return _direct_sessions.get(session_id)
+
     def local_session_ids(self) -> list[str]:
         from .session import _direct_sessions
         return list(_direct_sessions)
@@ -936,7 +984,13 @@ class DirectLLMExecutionLayer(ExecutionLayer):
         place keeps the one it holds."""
         session = await get_direct_session(session_id)
         if session is not None and self._tools_gone(session_id, session):
-            await self._drop_session(session_id)
+            with session_closing.closing(session_id):
+                await self._drop_session(session_id, session)
+                if session_closing.free(session_id, session):
+                    from services.engines.subscription_pool import release_subscription
+                    release_subscription(session_id)
+                else:
+                    session_closing.leave_to_starts(session_id)
 
     async def can_resume_session(
         self, session_id: str, *, agent_name: str = "", username: str = "",

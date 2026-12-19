@@ -6,6 +6,7 @@ import { useCallback, useEffect, useEffectEvent, useRef } from 'react'
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import * as THREE from 'three'
 import { pushEscHandler } from '../../lib/escStack'
+import { isEditable } from '../../lib/ui/editable'
 import { blockedByModal } from '../../lib/ui/modalLayers'
 import { stageExitPath } from './camera'
 import type { MapCluster, MapLayout, StageLayout } from './layout'
@@ -69,17 +70,16 @@ export function useStageMachine({
       bag.controls.enabled = true
       return
     }
-    // Round 15: ONE continuous flight to the whole-map framing. The pose
-    // sits BEHIND the exited department looking across the ring (your
-    // dais foreground, the company behind it) at the LOWEST allowed
-    // angle — ~8°, just inside the polar clamp: the operator wants the
-    // whole map read from near ground level. The landing is THE paged
-    // whole-map pose (camera.ts, one function with the paged goal — the
-    // exit's own copy of the distance once lacked the viewScale factor,
-    // so the flight landed short and the paged lerp zoomed out again
-    // after it). The PATH arcs around the ring at altitude — round 14's
-    // straight lerp from a desktop stage pose cut through the empty
-    // center and read as a broken two-step zoom.
+    // ONE continuous flight to the whole-map framing. The pose sits
+    // BEHIND the exited department looking across the ring (your dais
+    // foreground, the company behind it) at the LOWEST allowed angle —
+    // ~8°, just inside the polar clamp: the whole map reads from near
+    // ground level. The landing is THE paged whole-map pose (camera.ts,
+    // one function with the paged goal: with a distance of its own the
+    // flight can land short, and the paged lerp then zooms out again
+    // after it). The PATH arcs around the ring at altitude: a straight
+    // lerp from a desktop stage pose cuts through the empty center and
+    // reads as a broken two-step zoom.
     const pose = mapPoseFor(bag.camera, cluster)
     bag.camTarget = null
     bag.lookTarget = null
@@ -103,7 +103,7 @@ export function useStageMachine({
     const order = layout.clusters.map((c) => c.departmentId)
     if (order.length < 2) return
     // Both paged levels page the same ring: the stage dollies around it,
-    // the whole-map view swings behind the next department (round 16).
+    // the whole-map view swings behind the next department.
     const cur = bag.stageId ?? bag.mapId
     if (cur === null) return
     const i = order.indexOf(cur)
@@ -115,20 +115,15 @@ export function useStageMachine({
   const pageDeltaRef = useRef(pageDelta)
   useEffect(() => { pageDeltaRef.current = pageDelta }, [pageDelta])
 
-  // Desktop arrow keys (round 17): ←/→ page the ring on BOTH paged levels
-  // (the same ring the pager strip and swipes drive — stage dollies, the
-  // whole map swings), ↑ dives into the front department's stage, ↓ exits
-  // back to the whole map. Ignored while an editable element has focus so
-  // the map never steals keys from a form.
+  // Desktop arrow keys: ←/→ page the ring on BOTH paged levels (the same
+  // ring the pager strip and swipes drive — stage dollies, the whole map
+  // swings), ↑ dives into the front department's stage, ↓ exits back to
+  // the whole map. Ignored while an editable element has focus so the map
+  // never steals keys from a form.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || blockedByModal(e)) return
-      const el = document.activeElement
-      if (
-        el instanceof HTMLElement
-        && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-          || el.isContentEditable)
-      ) return
+      if (isEditable(document.activeElement)) return
       const bag = bagRef.current
       if (!bag || bag.disposed) return
       switch (e.key) {
@@ -227,8 +222,8 @@ export function useStageMachine({
     const camDist = Math.min(STAGE_CAM_MAX * vs, Math.max(
       STAGE_CAM_MIN, ((arc.halfWidth + 5) / Math.tan(hfov / 2)) * 1.04 * vs,
     ))
-    // Higher camera + lower gaze than round 7: the added pitch spreads the
-    // amphitheater rows apart on screen instead of stacking them.
+    // A high camera + a low gaze: the pitch spreads the amphitheater rows
+    // apart on screen instead of stacking them.
     const camY = 12 + arc.rows * 2
     bag.stageCamGoal = new THREE.Vector3(
       cluster.cx - cluster.outX * camDist,
@@ -253,16 +248,16 @@ export function useStageMachine({
     rememberStagePose(stage.deptId, bag.stageCamGoal, bag.stageLookGoal)
   }, [bagRef, stage, stageData, setStage])
 
-  // Whole-map paged pose (round 16): compose the behind-department framing
-  // whenever the paged overview is active — paging lerps between poses,
-  // exactly like stage paging. A vanished department (deleted / filtered)
-  // falls back to free-roam.
+  // Whole-map paged pose: compose the behind-department framing whenever
+  // the paged overview is active — paging lerps between poses, exactly
+  // like stage paging. A vanished department (deleted / filtered) falls
+  // back to free-roam.
   useEffect(() => {
     const bag = bagRef.current
     if (!bag || bag.disposed) return
     // '' is the INDEPENDENT cluster — a real page. Only null means "no
-    // paged department" (the round-16 truthiness check made paging to
-    // Independent silently drop to free-roam).
+    // paged department" (a truthiness check makes paging to Independent
+    // silently drop to free-roam).
     if (stage || mapDept === null) {
       bag.mapId = null
       bag.mapCamGoal = null

@@ -1,8 +1,8 @@
-"""The pump's one artifact arm (core-seams phase 9): every kind through
-``_handle_perm_event`` on a pump with a live state, each behaving as the
-table in ``core/events/artifact_events.py`` says — the eviction of the
-LATEST placeholder only, a removal kind leaving the pending text unflushed
-and the lists untouched but for the placeholder, the speaker stamped on a
+"""The pump's one artifact arm: every kind through ``_handle_perm_event``
+on a pump with a live state, each behaving as the table in
+``core/events/artifact_events.py`` says — the eviction of the LATEST
+placeholder only, a removal kind leaving the pending text unflushed and
+the lists untouched but for the placeholder, the speaker stamped on a
 placeholder in a meeting, the deferred preview held for the flush, and the
 save dropping the transcode skeleton while keeping the generation one.
 

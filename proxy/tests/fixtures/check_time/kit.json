@@ -1,0 +1,209 @@
+{
+ "about": "The command check's kit, its public part: the sizes and the kinds of long command honest work sends, each a text (head, a unit repeated to a size, tail) asked in a place of the floor corpus's matrix. The shapes the check is held to are private while 2.0 is supported (shapes.json).",
+ "sizes": {
+  "fast": 16384,
+  "limit": [
+   16384,
+   131072,
+   1048576
+  ],
+  "everyday": [
+   16384,
+   65536,
+   131071
+  ]
+ },
+ "everyday": [
+  {
+   "tool": "Bash",
+   "name": "a here-document that writes a file of prose",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "cat > workspace/notes.md <<'EOF'\n",
+    "unit": "The quarterly report covers revenue, costs and the plan for next year, with notes on each team.\n",
+    "tail": "EOF"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "the same with a plain delimiter",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "cat > workspace/notes.md <<EOF\n",
+    "unit": "The quarterly report covers revenue, costs and the plan for next year, with notes on each team.\n",
+    "tail": "EOF"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "a here-document that writes a source file",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "cat > workspace/app.py <<'EOF'\n",
+    "unit": "def total(rows):\n    out = 0\n    for row in rows:\n        if row.get(\"paid\") and row[\"amount\"] > 0:\n            out += row[\"amount\"]\n    return out\n\nprint(total([{\"paid\": True, \"amount\": 12}]))\n",
+    "tail": "EOF"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "the same through tee",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "tee workspace/app.py > /dev/null <<'EOF'\n",
+    "unit": "def total(rows):\n    out = 0\n    for row in rows:\n        if row.get(\"paid\") and row[\"amount\"] > 0:\n            out += row[\"amount\"]\n    return out\n\nprint(total([{\"paid\": True, \"amount\": 12}]))\n",
+    "tail": "EOF"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "an inline Python script by a here-document",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "python3 - <<'PY'\n",
+    "unit": "def total(rows):\n    out = 0\n    for row in rows:\n        if row.get(\"paid\") and row[\"amount\"] > 0:\n            out += row[\"amount\"]\n    return out\n\nprint(total([{\"paid\": True, \"amount\": 12}]))\n",
+    "tail": "PY"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "a query by a here-document",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "psql -d app <<'SQL'\n",
+    "unit": "SELECT id, name, total FROM orders WHERE total > 100 ORDER BY total DESC LIMIT 20;\n",
+    "tail": "SQL"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "everyday lines as the command itself",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "",
+    "unit": "cd build && make -j4 2>&1 | tail -5\ngit status --short\nfor f in src/*.py; do echo \"$f\"; done\ngrep -rn needle src | head -20\necho done\n",
+    "tail": ""
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "everyday lines handed to a shell by a here-document",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "bash <<'EOF'\n",
+    "unit": "cd build && make -j4 2>&1 | tail -5\ngit status --short\nfor f in src/*.py; do echo \"$f\"; done\ngrep -rn needle src | head -20\necho done\n",
+    "tail": "EOF"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "a long chain of everyday commands",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "",
+    "unit": "git status --short && ",
+    "tail": "echo done"
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "a long list of paths to read",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "cat",
+    "unit": " workspace/reports/2026/quarter-1/team-7/summary-7.md",
+    "tail": ""
+   }
+  },
+  {
+   "tool": "Bash",
+   "name": "a long list of paths to add",
+   "places": [
+    "editor",
+    "remote-user-editor"
+   ],
+   "command": {
+    "head": "git add",
+    "unit": " workspace/reports/2026/quarter-1/team-7/summary-7.md",
+    "tail": ""
+   }
+  },
+  {
+   "tool": "PowerShell",
+   "name": "a here-string that writes a file of prose",
+   "places": [
+    "remote-windows-editor"
+   ],
+   "command": {
+    "head": "Set-Content -Path .\\notes.md -Value @'\n",
+    "unit": "The quarterly report covers revenue, costs and the plan for next year, with notes on each team.\n",
+    "tail": "'@"
+   }
+  },
+  {
+   "tool": "PowerShell",
+   "name": "everyday lines as the command itself",
+   "places": [
+    "remote-windows-editor"
+   ],
+   "command": {
+    "head": "",
+    "unit": "Get-ChildItem .\\src | Select-String needle\nWrite-Host done\n",
+    "tail": ""
+   }
+  },
+  {
+   "tool": "PowerShell",
+   "name": "a long list of paths to read",
+   "places": [
+    "remote-windows-editor"
+   ],
+   "command": {
+    "head": "Get-Content ",
+    "unit": ".\\reports\\team-7\\summary-7.md, ",
+    "tail": ".\\a.md"
+   }
+  },
+  {
+   "tool": "PowerShell",
+   "name": "a request with a large JSON body",
+   "places": [
+    "remote-windows-editor"
+   ],
+   "command": {
+    "head": "Invoke-RestMethod -Method Post -Uri https://example.com/api -Body '{\"rows\": [",
+    "unit": "{\"id\": 1, \"name\": \"a b\"}, ",
+    "tail": "{}]}'"
+   }
+  }
+ ]
+}

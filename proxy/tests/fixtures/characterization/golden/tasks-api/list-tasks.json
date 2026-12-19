@@ -1,0 +1,431 @@
+{
+ "admin": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-other",
+    "run_count": 2,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "admin?audit=true": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-other",
+    "run_count": 2,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-ed-user",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-view-own",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-once",
+    "run_count": 1,
+    "will_not_fire": true
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "editor": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "This runs on an AI engine you have not connected yet.",
+    "id": "t-ed-user",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": false,
+    "can_pause": false,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "manager": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "This runs on an AI engine you have not connected yet.",
+    "id": "t-once",
+    "run_count": 1,
+    "will_not_fire": true
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "manager?agent=fx-other": {
+  "status": 200,
+  "tasks": []
+ },
+ "master-key": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-other",
+    "run_count": 2,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-ed-user",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-view-own",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-once",
+    "run_count": 1,
+    "will_not_fire": true
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "session": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": false,
+    "can_pause": false,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-other",
+    "run_count": 2,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "user-session": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": false,
+    "can_resume": true,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-paused",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "This runs on an AI engine you have not connected yet.",
+    "id": "t-ed-user",
+    "run_count": 1,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "",
+    "id": "t-trig",
+    "run_count": 0,
+    "will_not_fire": false
+   },
+   {
+    "can_delete": false,
+    "can_pause": false,
+    "can_resume": false,
+    "can_run": false,
+    "effective_model_source": "pinned",
+    "engine_notice": "",
+    "id": "t-sched",
+    "run_count": 2,
+    "will_not_fire": false
+   }
+  ]
+ },
+ "viewer": {
+  "status": 200,
+  "tasks": [
+   {
+    "can_delete": true,
+    "can_pause": true,
+    "can_resume": false,
+    "can_run": true,
+    "effective_model_source": "agent default",
+    "engine_notice": "This runs on an AI engine you have not connected yet.",
+    "id": "t-view-own",
+    "run_count": 1,
+    "will_not_fire": false
+   }
+  ]
+ }
+}

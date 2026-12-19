@@ -1,9 +1,8 @@
 """The platform's one SSH signer: the SSH agent protocol, answered per session.
 
-No private key leaves the proxy. A session gets a socket (local: the unix
-socket this module serves; a machine: the satellite's socket, posted to
-``/v1/hooks/ssh-agent``) and the two doors call :func:`answer` with one agent
-message; nothing else calls it. The agent whose keys answer is the session's
+No private key leaves the proxy. A session's socket is the compute machine's
+satellite's, each message posted to ``/v1/hooks/ssh-agent``, whose door calls
+:func:`answer` with one agent message; nothing else calls it. The agent whose keys answer is the session's
 registered SecurityContext's, never a caller's argument.
 
 Per message, both the listing and a signature: the session is live, its
@@ -23,19 +22,12 @@ it in a thread. Nothing here reads the feature flag; the callers decide.
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import contextlib
-import functools
 import hashlib
 import logging
-import os
 import re
-import socket
-import stat
 import struct
-import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -43,14 +35,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-import config
-from core import background, file_commit
 from core.sandbox import sandbox_render, session_config_dir
 from core.session import session_state
 
 logger = logging.getLogger("otodock.ssh-signer")
 
-# The socket's path inside the sandbox (the render binds the served socket there).
+# The socket's path inside the sandbox (the render binds the satellite's socket there).
 SANDBOX_SOCKET = sandbox_render.SSH_AGENT_SOCKET
 # draft-miller-ssh-agent message numbers and flags.
 SSH_AGENT_FAILURE = 5
@@ -70,10 +60,8 @@ _USERAUTH_METHOD_HOSTBOUND = b"publickey-hostbound-v00@openssh.com"
 
 FAILURE = bytes([SSH_AGENT_FAILURE])
 
-# One framed agent message on the socket; a longer frame closes the connection.
+# One agent message; a longer one is refused.
 MAX_MESSAGE_BYTES = 256 * 1024
-# sun_path holds 108 bytes; the margin keeps a bind-mount's spelling under it.
-MAX_SOCKET_PATH_BYTES = 100
 _SHORT_ID_LEN = 12
 _NOT_HEX = re.compile(r"[^0-9a-f]")
 
@@ -367,33 +355,7 @@ def answer(session_id: str, message: bytes) -> bytes:
         return FAILURE
 
 
-# --- The local socket door --------------------------------------------------
-
-
-@dataclass
-class _Door:
-    path: Path
-    loop: asyncio.AbstractEventLoop
-    server: asyncio.Server | None = None
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
-    # The open connections, closed with the door: uvloop's ``Server`` has no
-    # ``close_clients``, and ``wait_closed`` waits for every connection.
-    writers: set[asyncio.StreamWriter] = field(default_factory=set)
-    # The bound socket's ``(st_dev, st_ino)``: the one name ``_unbind`` removes.
-    identity: tuple[int, int] = (0, 0)
-    # Set when the start was cancelled: a bind that has not begun never does.
-    abandoned: threading.Event = field(default_factory=threading.Event)
-
-
-_doors: dict[str, _Door] = {}
-_hook_registered = False
-# The binds and the removals of the sockets' names, one at a time: a removal
-# of an old life's name never lands on a socket a new life bound there.
-_names_lock = threading.Lock()
-
-
-def socket_dir() -> Path:
-    return config.SESSIONS_DIR / "ssh-agent"
+# --- The session's socket ---------------------------------------------------
 
 
 def socket_name(session_id: str) -> str:
@@ -403,253 +365,22 @@ def socket_name(session_id: str) -> str:
     return f"{short}.sock" if short else ""
 
 
-async def _connection(session_id: str, door: _Door, reader: asyncio.StreamReader,
-                      writer: asyncio.StreamWriter) -> None:
-    door.writers.add(writer)
-    try:
-        while True:
-            length = struct.unpack(">I", await reader.readexactly(4))[0]
-            if length == 0 or length > MAX_MESSAGE_BYTES:
-                break
-            payload = await reader.readexactly(length)
-            writer.write(_string(await asyncio.to_thread(answer, session_id, payload)))
-            await writer.drain()
-    except (asyncio.IncompleteReadError, OSError):
-        pass
-    finally:
-        door.writers.discard(writer)
-        writer.close()
-        with contextlib.suppress(OSError):
-            await writer.wait_closed()
-
-
-class _Abandoned(Exception):
-    """A bind whose start was cancelled before it began."""
-
-
-def _bind(path: Path, abandoned: threading.Event) -> tuple[socket.socket, tuple[int, int]]:
-    """The session's socket bound at ``path``, with its ``(st_dev,
-    st_ino)``. Blocking: on the file-commit pool. The folder is made and set
-    0700, a socket an earlier process left at the name is removed (a socket
-    alone, a link never followed), and the socket is set 0600 before it
-    listens. A start cancelled before the bind began (``abandoned``) binds
-    nothing: its late bind would take the name from the next life's socket."""
-    folder = path.parent
-    folder.mkdir(parents=True, exist_ok=True)
-    os.chmod(folder, 0o700)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        with _names_lock:
-            if abandoned.is_set():
-                raise _Abandoned(path)
-            with contextlib.suppress(FileNotFoundError):
-                if stat.S_ISSOCK(os.lstat(path).st_mode):
-                    os.unlink(path)
-            sock.bind(str(path))
-            os.chmod(path, 0o600)
-            st = os.lstat(path)
-    except BaseException:
-        sock.close()
-        raise
-    return sock, (st.st_dev, st.st_ino)
-
-
-def _unbind(path: Path, identity: tuple[int, int]) -> None:
-    """Remove ``path`` while it still holds the socket ``_bind`` made there.
-    Blocking: on the file-commit pool."""
-    with _names_lock, contextlib.suppress(FileNotFoundError):
-        st = os.lstat(path)
-        if (st.st_dev, st.st_ino) == identity:
-            os.unlink(path)
-
-
-def _release(sock: socket.socket, path: Path, identity: tuple[int, int]) -> None:
-    """A bound socket no server took: its name removed while the socket
-    still holds it, then the socket closed. Blocking: on the file-commit
-    pool."""
-    try:
-        _unbind(path, identity)
-    finally:
-        sock.close()
-
-
-def _drop_late(path: Path, bound: asyncio.Future) -> None:
-    """A bind that landed after its start was cancelled: its name removed,
-    then its socket closed."""
-    if bound.cancelled() or bound.exception() is not None:
-        return
-    sock, identity = bound.result()
-    file_commit.behind(_release, sock, path, identity, name="ssh-agent socket")
-
-
-def _drop(session_id: str, door: _Door) -> None:
-    """A start that ended without a server: the door goes and its waiters
-    are told."""
-    if _doors.get(session_id) is door:
-        _doors.pop(session_id)
-    door.ready.set()
-
-
-async def _open(session_id: str, door: _Door) -> asyncio.Server:
-    """The door's socket bound on the pool, then served on the loop. The
-    server never removes the name itself (``cleanup_socket``: on 3.13 both
-    uvloop and asyncio would stat it at the start and remove it at the
-    close, on the loop): ``_shut`` does, on the pool."""
-    bound = asyncio.ensure_future(file_commit.run(_bind, door.path, door.abandoned))
-    try:
-        sock, door.identity = await asyncio.shield(bound)
-    except asyncio.CancelledError:
-        door.abandoned.set()
-        bound.add_done_callback(functools.partial(_drop_late, door.path))
-        raise
-    try:
-        return await asyncio.start_unix_server(
-            lambda r, w: _connection(session_id, door, r, w), sock=sock, cleanup_socket=False)
-    except BaseException:
-        # Closed here, on the loop, before its name goes: a cancel inside the
-        # server's last tick can leave the loop serving this socket with no
-        # one holding the server, so a pool thread must not close it.
-        sock.close()
-        file_commit.behind(_unbind, door.path, door.identity, name="ssh-agent socket")
-        raise
-
-
-async def serve(session_id: str) -> str | None:
-    """Serve the session's agent socket; its path, or None when refused.
-    Idempotent per session id: a second call answers the first's path."""
-    door = _doors.get(session_id)
-    if door is not None:
-        await door.ready.wait()
-        return str(door.path) if door.server is not None else None
-    sid = session_id[:8]
-    name = socket_name(session_id)
-    if not name:
-        logger.warning("ssh-signer: %s: no socket, the session id has no hex characters", sid)
-        return None
-    path = socket_dir() / name
-    if len(os.fsencode(path)) > MAX_SOCKET_PATH_BYTES:
-        logger.warning("ssh-signer: %s: no socket, %s exceeds %d bytes",
-                       sid, path, MAX_SOCKET_PATH_BYTES)
-        return None
-    if any(d.path == path for d in _doors.values()):
-        logger.warning("ssh-signer: %s: no socket, another session holds %s", sid, path)
-        return None
-    door = _Door(path=path, loop=asyncio.get_running_loop())
-    _doors[session_id] = door
-    try:
-        server = await _open(session_id, door)
-    except _Abandoned:
-        _drop(session_id, door)
-        return None
-    except OSError as exc:
-        _drop(session_id, door)
-        logger.warning("ssh-signer: %s: no socket at %s: %s", sid, path, exc)
-        return None
-    except BaseException:
-        _drop(session_id, door)
-        raise
-    door.server = server
-    door.ready.set()
-    if _doors.get(session_id) is not door:
-        # Closed while it was opening: the socket must not outlive the session.
-        await _shut(door)
-        return None
-    return str(path)
-
-
-async def attach_sandbox(session_id: str, ctx, builder, extra_env: dict[str, str],
-                         *, compute: bool) -> None:
-    """The socket half of a session's start: a session that
-    takes the agent's keys (``session_takes_ssh_keys``) gets its agent
-    socket named on the sandbox description (``SandboxBuilder.ssh_agent``,
-    bound by the render at ``SANDBOX_SOCKET``) and ``SSH_AUTH_SOCK`` in its
-    environment. A local sandbox's socket is served here (``serve``); a
-    compute machine's satellite opens one of the same name and forwards
+async def attach_sandbox(session_id: str, ctx, builder, extra_env: dict[str, str]) -> None:
+    """The socket half of a session's start: a session that takes the
+    agent's keys (``session_takes_ssh_keys``) gets its agent socket named on
+    the sandbox description (``SandboxBuilder.ssh_agent``, bound by the
+    render at ``SANDBOX_SOCKET``) and ``SSH_AUTH_SOCK`` in its environment.
+    The compute machine's satellite opens a socket of that name and forwards
     each message to ``POST /v1/hooks/ssh-agent`` (every satellite at the
-    platform's floor does). Below the editor tier nothing is added."""
+    platform's floor does). Below the editor tier, and for a session no
+    compute machine runs, nothing is added."""
     from core import placement
     if not session_config_dir.session_takes_ssh_keys(ctx):
         return
-    if compute and placement.compute_of(getattr(ctx, "placement", None)) is None:
+    if placement.compute_of(getattr(ctx, "placement", None)) is None:
         return
     name = socket_name(session_id)
     if not name:
         return
-    if not compute and await serve(session_id) is None:
-        return
     builder.ssh_agent = name
     extra_env["SSH_AUTH_SOCK"] = SANDBOX_SOCKET
-
-
-async def _shut(door: _Door) -> None:
-    # Taken once: a second shut of the door (``close`` and an opening
-    # ``serve`` both shut it) compares nothing after the listener closed.
-    server, door.server = door.server, None
-    if server is None:
-        return
-    # The name first, on the pool: the open listener keeps its inode, so
-    # what goes is this door's own socket or nothing.
-    try:
-        with contextlib.suppress(OSError):
-            await file_commit.run(_unbind, door.path, door.identity)
-    finally:
-        server.close()
-        for writer in list(door.writers):
-            writer.close()
-    await server.wait_closed()
-
-
-async def close(session_id: str) -> None:
-    """Close the session's socket and unlink the path this module created
-    for it; nothing when the session has none."""
-    door = _doors.pop(session_id, None)
-    if door is None:
-        return
-    # A bind that has not begun never does: the next life may bind the
-    # name first, and a late bind would take that socket for a leftover.
-    door.abandoned.set()
-    await door.ready.wait()
-    await _shut(door)
-
-
-def _spawn_close(session_id: str) -> None:
-    background.spawn(close(session_id), name=session_id[:8], owner="ssh-signer")
-
-
-def forget(session_id: str) -> None:
-    """The purge hook's entry: schedule :func:`close` on the loop that serves
-    the session's socket, from the loop's thread or another."""
-    door = _doors.get(session_id)
-    if door is None:
-        return
-    try:
-        running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-    except RuntimeError:
-        running = None
-    if running is door.loop:
-        _spawn_close(session_id)
-    elif not door.loop.is_closed():
-        door.loop.call_soon_threadsafe(_spawn_close, session_id)
-
-
-def register_purge_hook() -> None:
-    """Called once at boot: a purged session loses its socket."""
-    global _hook_registered
-    if _hook_registered:
-        return
-    from core.credentials import mcp_gateway
-    mcp_gateway.add_purge_hook(forget)
-    _hook_registered = True
-
-
-def sweep_at_boot() -> int:
-    """Remove every socket an earlier process left; how many went."""
-    folder = socket_dir()
-    if not folder.is_dir():
-        return 0
-    removed = 0
-    for leftover in folder.glob("*.sock"):
-        with contextlib.suppress(OSError):
-            leftover.unlink()
-            removed += 1
-    return removed

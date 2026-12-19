@@ -1,4 +1,5 @@
 import type { FolderRow } from '../../lib/layout/knowledgeFolders'
+import { FolderIcon } from '../workspace/FileIcon'
 
 /**
  * A folder tree to pick from, browsed and picked like the workspace list:
@@ -48,10 +49,7 @@ export default function FolderTree({
               on ? 'bg-action-subtle text-link' : 'text-primary hover:bg-surface-hover'
             } disabled:opacity-45 disabled:cursor-not-allowed aria-disabled:opacity-60 aria-disabled:cursor-not-allowed cursor-pointer`}
           >
-            <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                    d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-            </svg>
+            <FolderIcon open={false} size={14} />
             <span className={path ? 'font-mono' : ''}>
               {path || rootLabel}
             </span>

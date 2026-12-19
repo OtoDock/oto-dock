@@ -15,7 +15,7 @@ from storage.phone import phone_server_store
 def test_ami_host_falls_back_to_server_host(temp_db):
     s = phone_server_store.create_server({
         "name": "pbx", "adapter_type": "asterisk_freepbx",
-        "host": "192.168.110.10", "config": {"ami_username": "voiceserver"},
+        "host": "192.168.1.10", "config": {"ami_username": "voiceserver"},
     })
     phone_server_store.set_default(s["id"])
     credential_store.set_infra_credentials(
@@ -24,7 +24,7 @@ def test_ami_host_falls_back_to_server_host(temp_db):
     )
     cfg = assemble_phone_config()
     # blank config.ami_host → falls back to the server `host`
-    assert cfg["settings"]["ami_host"] == "192.168.110.10"
+    assert cfg["settings"]["ami_host"] == "192.168.1.10"
     assert cfg["settings"]["ami_username"] == "voiceserver"
     assert cfg["credentials"]["ami_secret"] == "sek"
 
@@ -46,7 +46,7 @@ def test_servers_map_ships_per_server_credentials(temp_db, monkeypatch):
     keys — matching the daemon's normalized lookups."""
     pbx = phone_server_store.create_server({
         "name": "pbx", "adapter_type": "asterisk_freepbx",
-        "host": "192.168.110.10", "config": {"ami_username": "voiceserver"},
+        "host": "192.168.1.10", "config": {"ami_username": "voiceserver"},
     })
     phone_server_store.set_default(pbx["id"])
     credential_store.set_infra_credentials(
@@ -67,7 +67,7 @@ def test_servers_map_ships_per_server_credentials(temp_db, monkeypatch):
     servers = assemble_phone_config()["servers"]
     assert servers[str(pbx["id"])] == {
         "id": pbx["id"], "adapter_type": "asterisk_freepbx",
-        "ami_host": "192.168.110.10", "ami_port": 5038,
+        "ami_host": "192.168.1.10", "ami_port": 5038,
         "ami_username": "voiceserver", "ami_secret": "sek",
     }
     assert servers[str(tw["id"])] == {

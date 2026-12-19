@@ -82,6 +82,17 @@
     {
      "agent": "a1"
     }
+   ],
+   [
+    [
+     "user-admin",
+     "chat-pr-bg",
+     "streaming"
+    ],
+    {
+     "agent": "a1",
+     "turn_over": true
+    }
    ]
   ],
   "titles": [

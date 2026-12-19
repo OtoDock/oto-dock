@@ -612,7 +612,6 @@ def test_the_reaper_leaves_the_manager_of_a_session_that_lives():
 
 
 def test_the_reaper_tick_names_the_sessions_that_live(monkeypatch):
-    from core import concurrency
     from core.layers.direct import session as sess
     from core.session import session_state
     kept: list = []
@@ -629,7 +628,7 @@ def test_the_reaper_tick_names_the_sessions_that_live(monkeypatch):
     live = SimpleNamespace(mcp_manager=None, last_activity=time.monotonic(), lock=asyncio.Lock())
     monkeypatch.setattr(sess, "_direct_sessions", {"s-live": live})
     monkeypatch.setattr(session_state, "cached_idle_timeout", idle)
-    monkeypatch.setattr(concurrency, "reap_session", reap)
+    monkeypatch.setattr(session_state, "reap", reap)
     monkeypatch.setattr(sess.mcp_pool, "reap_idle", reap_idle)
     asyncio.run(sess._reap_idle_direct_pass())
     assert kept == [(900, frozenset({"s-live"}))]

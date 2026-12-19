@@ -1,5 +1,4 @@
-"""The daily release check: admins are told when a newer OtoDock release exists
-(features/BACKUP-RESTORE.md "Admins are told a release exists").
+"""The daily release check: admins are told when a newer OtoDock release exists.
 
 Once a day the worker asks ``OTODOCK_RELEASE_CHECK_URL`` (GitHub's
 ``releases/latest`` answer by default) and compares the tag with the running
@@ -21,7 +20,6 @@ discarded, so a changed URL leaves nothing behind.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import re
@@ -59,7 +57,6 @@ ERROR = "release_check_error"
 NOTIFIED = "release_notified_version"
 _KEYS = (LAST_AT, URL_KEY, LATEST, LATEST_URL, PUBLISHED, ERROR, NOTIFIED)
 
-_worker_task: asyncio.Task | None = None
 _lock = asyncio.Lock()
 _last_run_monotonic: float | None = None
 
@@ -283,32 +280,17 @@ async def check_now(*, force: bool = False) -> dict:
 
 # --- the worker ---------------------------------------------------------------
 
-def start_worker() -> asyncio.Task | None:
-    """Spawn the hourly worker when the check is on. Idempotent."""
-    global _worker_task
-    if _worker_task and not _worker_task.done():
-        return _worker_task
+def not_started_reason() -> str:
+    """The boot's line for not starting its job ``release-check``, "" when
+    the check is on (``disabled_reason``)."""
     reason = disabled_reason()
-    if reason:
-        logger.info("Release check worker not started (%s)", reason)
-        return None
-    _worker_task = asyncio.create_task(_loop(), name="release-check-worker")
+    return f"Release check worker not started ({reason})" if reason else ""
+
+
+async def check_loop() -> None:
+    """The boot's job ``release-check``: an hourly tick, a check when due."""
     logger.info("Release check worker started (first tick in %ds, then every %ds, "
                 "a check every %dh)", FIRST_TICK_S, TICK_S, CHECK_EVERY // timedelta(hours=1))
-    return _worker_task
-
-
-async def stop_worker() -> None:
-    global _worker_task
-    if not _worker_task:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await _worker_task
-    _worker_task = None
-
-
-async def _loop() -> None:
     await asyncio.sleep(FIRST_TICK_S)
     while True:
         try:

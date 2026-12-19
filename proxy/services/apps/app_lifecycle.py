@@ -1,4 +1,4 @@
-"""The lifecycle of a folder app (APPS.md "Lifecycle"): stopping the server
+"""The lifecycle of a folder app: stopping the server
 wherever a row leaves the viewer surfaces, and the purge that removes the
 app with everything it owns.
 
@@ -43,7 +43,7 @@ async def stop_rows(rows: list[dict]) -> int:
 
 async def forget_rows(rows: list[dict]) -> None:
     """A delete site: the handler schedules and the app triggers of every
-    row given go with it (APPS.md "Handlers")."""
+    row given go with it."""
     from services.apps import app_handlers
     for row in rows:
         try:
@@ -53,10 +53,21 @@ async def forget_rows(rows: list[dict]) -> None:
 
 
 async def stop_agent_apps(agent: str) -> int:
-    rows = await run_db(task_store.list_apps, agent, "", True)
-    rows += await run_db(_personal_rows_of_agent, agent)
+    rows = await _rows_of_agent(agent)
     await forget_rows(rows)
     return await stop_rows(rows)
+
+
+async def stop_agent_servers(agent: str) -> int:
+    """Stop the servers of every app of the agent, shared or personal, and
+    keep their rows, schedules and triggers (an agent paused on a hosted
+    install's plan: its apps wait with it)."""
+    return await stop_rows(await _rows_of_agent(agent))
+
+
+async def _rows_of_agent(agent: str) -> list[dict]:
+    rows = await run_db(task_store.list_apps, agent, "", True)
+    return rows + await run_db(_personal_rows_of_agent, agent)
 
 
 def _personal_rows_of_agent(agent: str) -> list[dict]:
@@ -97,12 +108,12 @@ def _dormant_rows_of(sub: str, agents: list[str]) -> list[dict]:
             "SELECT * FROM pinned_apps WHERE owner_sub=%s AND username<>'' AND agent = ANY(%s)",
             (sub, list(agents)),
         ).fetchall()]
-    return [r for r in rows if task_store.personal_row_dormant(r)]
+    return [r for r in rows if task_store.app_row_dormant(r)]
 
 
 async def on_offboard(event: OffboardEvent) -> int:
-    """A person lost standing on some agents: their personal apps there stop
-    (APPS.md "Lifecycle"). Nothing is deleted, hidden or detached: the row,
+    """A person lost standing on some agents: their personal apps there stop.
+    Nothing is deleted, hidden or detached: the row,
     its approval, its data, its schedules and its triggers stay, so a
     re-attach brings the app back on the next open; the handler drain
     already refuses a dormant app's wakes."""
@@ -122,8 +133,8 @@ def register() -> None:
 async def purge(row: dict) -> dict:
     """Remove the app with its data (the caller judged the authority and
     the typed confirmation). A row a template seeded stays behind hidden
-    as the owner's opt-out (COMMUNITY-AGENTS-REGISTRY.md "Per-user template
-    apps"): no seed, reseed or update recreates it, and the assistant's
+    as the owner's opt-out:
+    no seed, reseed or update recreates it, and the assistant's
     ``pin_app(slug)`` brings it back from the template's copy."""
     await app_supervisor.stop(row["id"])
     await forget_rows([row])
@@ -136,8 +147,9 @@ async def purge(row: dict) -> dict:
     audience.forget(row["id"])
     await asyncio.to_thread(releases.remove_release_dir, row)
     await asyncio.to_thread(releases.remove_data_dir, row)
-    from services.apps import viewer_data
+    from services.apps import app_media_store, viewer_data
     await asyncio.to_thread(viewer_data.remove, row)
+    await asyncio.to_thread(app_media_store.remove_all, row)
     removed_files = 0
     agent_dir = config.get_agent_dir(row["agent"])
     folder = agent_dir / (row.get("rel_path") or "")
@@ -161,16 +173,51 @@ async def purge(row: dict) -> dict:
 
 
 async def remove_user_app_dirs(sub: str) -> int:
-    """A user delete: the release copies, the databases and the viewers'
-    documents of every personal app they own go with the rows (the rows
-    cascade with the users row; the directories would not)."""
-    from services.apps import viewer_data
+    """A user delete: the release copies, the databases, the viewers'
+    documents and the media of every personal app they own go with the rows
+    (the rows cascade with the users row; the directories would not), and
+    then the person's two bucket roots in every agent, which also hold the
+    data, viewers and media of slugs they hard-unpinned before. Runs while
+    the person's row still stands: the username is read from it."""
+    from services.apps import app_media_store, viewer_data
+    from storage.identity import db_users
     rows = await run_db(_personal_rows_of_user, sub)
+    username = await run_db(db_users.get_username_by_sub, sub) or ""
     for row in rows:
         await asyncio.to_thread(releases.remove_release_dir, row)
         await asyncio.to_thread(releases.remove_data_dir, row)
         await asyncio.to_thread(viewer_data.remove, row)
+        await asyncio.to_thread(app_media_store.remove_all, row)
+    await asyncio.to_thread(_remove_user_buckets, username)
     return len(rows)
+
+
+def _remove_user_buckets(username: str) -> int:
+    """``app-releases/users/<name>`` and ``app-data/users/<name>`` in every
+    agent (``releases.bucket_root``, ``releases.data_root``), the count
+    removed. An empty name removes nothing: it names the shared bucket.
+    Blocking."""
+    from core import agent_folder
+    from services.infra import safe_fs
+    from services.infra.agent_dirs import agent_dirs
+    if not username:
+        return 0
+    agents_dir = Path(config.AGENTS_DIR)
+    if not agents_dir.is_dir():
+        return 0
+    removed = 0
+    for agent_dir in agent_dirs(agents_dir):
+        root = agent_folder.agent_root(agent_dir.name)
+        for composer in (releases.bucket_root, releases.data_root):
+            try:
+                safe_fs.rmtree_beneath(root, composer(root, username).relative_to(root).as_posix())
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.warning("App folders of %s not removed in %s", username, agent_dir.name, exc_info=True)
+                continue
+            removed += 1
+    return removed
 
 
 async def remove_workspace_folder(agent: str, agent_dir: Path, folder: Path) -> int:

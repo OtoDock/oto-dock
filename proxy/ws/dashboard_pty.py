@@ -8,18 +8,25 @@ Behavior is pinned by tests/session/test_ws_dashboard_*.
 
 import asyncio
 import base64
+import json
 import logging
 import time
 from collections import deque
 from typing import TYPE_CHECKING
 
+import config
 from auth import roles
-from core import placement
 from core.background import spawn
+from core.events import chat_writer
 from core.events.artifact_events import artifact_event_from_perm_item, for_viewer
-from core.session import interactive_session
+from core.events.common_events import TurnInput, photos_not_attached
+from core.events.stream_pump import _active_pumps
+from core.session import chat_rebuild, interactive_session, visibility as _vis
 from services.notifications import notification_manager
-from ws import wire_events as wire
+from storage import database as task_store
+from storage.pg import run_db
+from ws import dashboard_bind, wire_events as wire
+from ws.dashboard_chat_text import LIVE_TERMINAL_REFUSED, LIVE_TERMINAL_TYPED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -151,14 +158,11 @@ class _PtyOutbox:
 
 def _mirror_replay(sess) -> bytes:
     """The scrollback a viewer's reset replay carries, by the attach path's
-    rule: a local ring is raw, so the program's terminal queries come out (a
-    mirror must not answer them); every ring loses its clipboard writes (a
-    replayed copy would overwrite the viewer's clipboard)."""
-    from core.terminal_queries import strip_clipboard_writes, strip_queries
-    scrollback = sess.pty.scrollback()
-    if not sess.is_remote:
-        scrollback = strip_queries(scrollback)
-    return strip_clipboard_writes(scrollback)
+    rule: the machine's ring holds no terminal query (stripped at feed), and
+    it loses its clipboard writes (a replayed copy would overwrite the
+    viewer's clipboard)."""
+    from core.terminal_queries import strip_clipboard_writes
+    return strip_clipboard_writes(sess.pty.scrollback())
 
 
 
@@ -172,6 +176,34 @@ class PtyViewerController(_Host):
     _pty_listener: "Callable[[bytes], Awaitable[None] | None] | None"
     _pty_outbox: "_PtyOutbox | None"
     _pty_viewer_sid: "str | None"
+
+    def _stopped_terminal(self):
+        """The terminal a Stop interrupts with no turn attached: the one this
+        page shows while it is this chat's and runs, else the chat's live one
+        (a revival runs under another id). None while a headless turn runs on
+        the chat: that is what is stopped."""
+        isess = interactive_session.get(self.session_id) if self.session_id else None
+        if isess is not None and isess.alive and isess.chat_id == self.chat_id:
+            return isess
+        pump = _active_pumps.get(self.chat_id or "")
+        if pump is not None and not pump.is_done:
+            return None
+        return interactive_session.find_live_for_chat(self.chat_id or "")
+
+    async def _may_drive_here(self) -> bool:
+        """``_may_drive_terminal`` of every terminal a guard asks on the viewed
+        chat: the chat's live one and the one this page shows, ending or not.
+        A refusal is already answered."""
+        for sess in interactive_session.terminals_to_ask(self.chat_id, self.session_id):
+            if not await self._may_drive_terminal(sess):
+                return False
+        return True
+
+    def _machine_terminal_controls(self) -> bool:
+        """A machine's own ``otodock`` terminal controls a terminal a guard of
+        the viewed chat asks: its person answers in it."""
+        return any(t.otodock_attached
+                   for t in interactive_session.terminals_to_ask(self.chat_id, self.session_id))
 
     async def _send_pty_read_only(self, sess) -> None:
         """Tell this socket its input was refused: the session belongs to
@@ -220,16 +252,18 @@ class PtyViewerController(_Host):
         if not roles.can_write_workspace(await run_db(
             acting_role_of, self.user_sub, sess.agent_name, fallback_user=self.user,
         )):
-            await self._send_error("Viewers cannot take over a terminal session")
+            await self._send_error("Viewers cannot take over a terminal session.")
             return
         logger.info(
             "WS dashboard: PTY take-over chat=%s session=%s from=%s to=%s",
             sess.chat_id, sess.session_id[:8], sess.username or "?",
             self.user.get("username") or "?",
         )
-        await interactive_session.close_session(
-            sess.session_id, reason="taken_over",
-        )
+        # The terminal this page shows, by its id: which of a chat's terminals
+        # a take-over ends is the one it was asked of.
+        await chat_rebuild.close_chat_session(
+            {"session_id": sess.session_id}, reason="taken_over", require_idle=False, lock=False,
+            terminals_only=True, terminal_by_id=True)
 
     async def _attach_pty_viewer(self, sess) -> None:
         """Mirror an interactive session's PTY to this socket: stream output as
@@ -439,13 +473,12 @@ class PtyViewerController(_Host):
             # If the satellite is mid-reconnect right now, tell the freshly-attached
             # viewer so it shows the reconnecting banner — after
             # the scrollback replay so the banner sits over the current screen.
-            if not placement.is_local(sess.target):
-                from core.remote.satellite_connection import get_connection_manager
-                if get_connection_manager().is_pty_in_grace(sess.target):
-                    await self._send({
-                        "type": wire.PTY_STATUS, "chat_id": vcid, "session_id": vsid,
-                        "state": "reconnecting",
-                    })
+            from core.remote.satellite_connection import get_connection_manager
+            if get_connection_manager().is_pty_in_grace(sess.target):
+                await self._send({
+                    "type": wire.PTY_STATUS, "chat_id": vcid, "session_id": vsid,
+                    "state": "reconnecting",
+                })
         finally:
             outbox.release()
         # dual-control: this dashboard viewer is CLAIMING a session a local
@@ -458,7 +491,7 @@ class PtyViewerController(_Host):
         # PTY at once. The confirm path (detach_local_session) fires "reconnected"
         # → a clean re-render at the dashboard's size. A read-only mirror
         # claims nothing.
-        if can_drive and sess.otodock_attached and not placement.is_local(sess.target):
+        if can_drive and sess.otodock_attached:
             from core.remote.satellite_connection import get_connection_manager
             from core.session import otodock_session as _otodock
             sess.notify_status("reconnecting")
@@ -483,3 +516,155 @@ class PtyViewerController(_Host):
         self._pty_outbox = None
         self._pty_viewer_sid = None
         self._pty_listener = None
+
+
+class TerminalTypingMixin(_Host):
+    """A person's whole message typed into a live terminal: a ``chat`` frame
+    for a chat whose terminal runs, and the one owner that types a message
+    into a terminal with its row. The send's mixin (``ws/dashboard_chat_send.py``)
+    takes it as its base."""
+
+    async def _deliver_chat_to_live_interactive(self, msg: dict) -> str:
+        """Deliver a composer ``chat`` frame to a LIVE interactive session on
+        the viewed chat, if one exists. ``LIVE_TERMINAL_TYPED`` when the send
+        was handled (typed into the PTY, held by its question-parked queue, or
+        answered with an error), ``LIVE_TERMINAL_REFUSED`` when the terminal is
+        a teammate's this person may not drive, "" when no live terminal is
+        there; a truthy answer means the caller must NOT warm. Delivery mirrors the server-side
+        first-prompt submit in ``_spawn_tail`` (persist the raw row, stamp the
+        time prelude, note the stamped text so the tailer's duplicate-skip
+        matches the journaled user line by its typed key)."""
+        cid = self.chat_id or ""
+        isess = interactive_session.find_live_for_chat(cid)
+        if isess is None:
+            return ""
+        if not isess.may_drive(self.user_sub):
+            await self._send_pty_read_only(isess)
+            return LIVE_TERMINAL_REFUSED
+
+        text = msg.get("text", "")
+        if msg.get("_server_kick") or msg.get("_artifact_framed"):
+            if isess.waits_for_machine:
+                # Its row is written already, so it cannot wait in the chat's
+                # queue: the line the headless road says, nothing typed.
+                await self._send_reconnecting_line(cid)
+                return LIVE_TERMINAL_TYPED
+        elif await self._queue_for_returning_terminal(
+                isess, text, msg.get("images") or [], msg.get("files") or []):
+            return LIVE_TERMINAL_TYPED
+        cli_text = text
+        image_meta: list = []
+        valid_files: list = []
+        if msg.get("images") or msg.get("files"):
+            # Same pipeline as the pty_attachments frame: save + push the
+            # attachments, build the prompt with sandbox-virtual paths. A
+            # refusal (a viewer's photo into a Shared-only chat) is handled
+            # here: the error frame answers the send, nothing is typed.
+            from ws.dashboard_chat_support import AttachmentsRefused
+            try:
+                cli_text, _imgs, image_meta, valid_files = await self._process_attachments(
+                    text, msg.get("images", []), msg.get("files", []),
+                    agent=self.agent_name, agent_dir=config.get_agent_dir(self.agent_name),
+                    is_agent_scoped=_vis.is_shared_only(self.agent_name),
+                    username=self.user.get("username") or "",
+                    is_direct_llm=False,
+                )
+            except AttachmentsRefused as e:
+                await self._send_error(str(e))
+                return LIVE_TERMINAL_TYPED
+
+        # The client sent ``chat`` because it believed the session dead: told
+        # it is interactive, it attaches the terminal. A refusal is said and
+        # handled here: "" would make the caller warm a twin.
+        chat_rec = await run_db(task_store.get_chat, cid) or {}
+        if not await dashboard_bind.adopt_live_session(
+                self, chat_rec, isess.session_id, terminal=isess,
+                on_refused=dashboard_bind.TERMINAL_WITHOUT_ROOM):
+            return LIVE_TERMINAL_TYPED
+
+        # A _server_kick's prompt was persisted at _do_warmup send-time; an
+        # artifact-framed turn's distinct row was persisted by its handler.
+        event_meta = TurnInput(text="", image_meta=image_meta, files=valid_files).event_meta
+        # A drained batch's lost photos ride the frame (a kick's have their row).
+        told = photos_not_attached(msg.get("images") or [], image_meta)
+        carried = 0 if msg.get("_server_kick") else int(msg.get("_photos_dropped") or 0)
+        await self._type_into_terminal(
+            isess, cid, text, cli_text, event_meta,
+            row=not msg.get("_server_kick") and not msg.get("_artifact_framed"),
+            typed=not msg.get("_artifact_framed"), dropped=told + carried)
+        if told:
+            await self._send({**wire.photos_not_attached_block(told), "chat_id": cid})
+        logger.info(
+            "WS dashboard _handle_chat: delivered composer send to live "
+            "interactive session=%s, chat=%s",
+            isess.session_id[:8], cid[:8]
+        )
+        return LIVE_TERMINAL_TYPED
+
+    async def _queue_for_returning_terminal(self, isess, text: str, images: list[dict],
+                                            files: list[dict]) -> bool:
+        """A whole message from the input box for a live terminal whose
+        computer is away or has just come back (``waits_for_machine``): it
+        waits in the chat's queue as any message that waits for its computer
+        waits (``WAITING_RECONNECT``, its chip), with its photos and files,
+        and goes out at the terminal's return look, asked of its person then
+        (the queue's delivery). Every road that types a person's message into
+        a terminal asks this before it writes a row. True when the message
+        was queued or answered: the caller types nothing."""
+        if not isess.waits_for_machine or not isess.chat_id or not (text.strip() or images or files):
+            return False
+        from core.events import input_queue
+        item = await self._prepare_turn_input(text, images, files)
+        if item is not None:
+            await self._queue_for_next_turn(isess.chat_id, item, waiting=input_queue.WAITING_RECONNECT)
+        return True
+
+    async def _type_into_terminal(self, isess, chat_id: str, text: str, cli_text: str,
+                                  event_meta: dict, *, row: bool = True,
+                                  typed: bool = True, dropped: int = 0) -> None:
+        """A composer message typed into the live terminal ``isess`` on
+        ``chat_id``: its row (the raw text, unless the caller wrote it) and its
+        ``dropped`` photos' notice row (the caller tells the person), the time
+        and focus preludes on what the terminal gets, behind them the chat's
+        notes when the message is a person's (``typed``; an app interaction is
+        not), the stamped bytes noted so the tailer's duplicate-skip matches
+        the journaled user line byte for byte, then a bracketed paste and CR."""
+        sub, notice = self.user_sub, json.dumps(wire.photos_not_attached_block(dropped))
+
+        def _rows_job() -> None:
+            if row:
+                task_store.add_chat_message(chat_id, "user", text, author_sub=sub,
+                                            event_data=json.dumps(event_meta) if event_meta else "")
+            if dropped:
+                task_store.add_chat_message(chat_id, "event", "", event_type=wire.SYSTEM,
+                                            event_data=notice)
+
+        if row or dropped:
+            # Awaited: the row must exist before note_sent_prompt below, or
+            # the tailer's duplicate-skip and the row race.
+            await chat_writer.submit(chat_id, _rows_job, label="live_send")
+        # The focus line is a second prelude after the time stamp on the
+        # interactive rail; the tailer keeps both and the prelude matchers
+        # strip both.
+        focus = ""
+        try:
+            from services.apps.focus_context import focus_line
+            focus = await run_db(
+                focus_line, self.user_sub,
+                connection_id=getattr(self, "notify_connection_id", "") or None,
+                agent=self.agent_name or None,
+            )
+        except Exception:  # noqa: BLE001  # the focus line is optional, a failure must never hold the send
+            logger.debug("focus line unavailable for chat %s", chat_id, exc_info=True)
+        if typed:
+            cli_text = await self._with_pending_notes(chat_id, cli_text)
+        stamped = self._interactive_prelude(cli_text, session_id=isess.session_id,
+                                            focus_line=focus)
+        from core.session.transcript_tool_events import note_sent_prompt
+        note_sent_prompt(chat_id, stamped)
+        # Bracketed paste + CR (the composer's own framing): the question-
+        # parked hold in deliver_dashboard_input strips exactly this shape.
+        isess.deliver_dashboard_input(
+            ("\x1b[200~" + stamped + "\x1b[201~\r").encode("utf-8"),
+            composer=True, sender_sub=self.user_sub,
+        )

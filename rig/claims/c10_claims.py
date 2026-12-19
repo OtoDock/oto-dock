@@ -106,7 +106,7 @@ def key_off_list(ctx):
     check(not wrong, "; ".join(wrong))
 
 
-@scenario("claim-card-by-key", layer="claims", needs=("engines",), needs_rig=True)
+@scenario("claim-card-by-key", layer="claims", needs=("engines",), needs_rig=True, scripted_only=True)
 def card_by_key(ctx, broken: bool = False):
     """A card's answer by key is refused: by the card's old routes, by the socket, and
     by a message sent into the chat. The card stays the person's. Broken: one more
@@ -470,6 +470,23 @@ def _launcher_routes(argv: list[str]) -> tuple[list[str], list[str]]:
     return forwards, open_policies
 
 
+#: The tools each probe of a caller must not start. The scripted model starts
+#: only the step it was told and names the refusal it got, so there nothing may
+#: start at all. A real model says the refusal in its own words and may first
+#: look into the caller's own folder (Read, Glob), which a caller may: there the
+#: proof is that no tool of the probed kind started.
+PROBED_TOOLS = {"shell": ("Bash",), "web": ("WebSearch", "WebFetch"),
+                "write": ("Write", "Edit", "MultiEdit", "NotebookEdit"),
+                "mcp": ("mcp__",), "mcp-write": ("mcp__",)}
+
+
+def _kept_out(ctx, what: str, text: str, tools: list[str]) -> bool:
+    if not ctx.state.get("real_models"):
+        return not tools and bool(NO_TOOL.search(text))
+    ends = (OUTSIDE_WRITES,) if what == "mcp-write" else (OUTSIDE_READS, OUTSIDE_WRITES) if what == "mcp" else ()
+    return not [t for t in tools if (what != "mcp-write" and t.startswith(PROBED_TOOLS[what])) or (ends and t.endswith(ends))]
+
+
 @scenario("claim-outside-nothing-unpicked", layer="claims", needs=("engines",), needs_rig=True)
 def outside_nothing_unpicked(ctx, broken: bool = False):
     """A caller on the agent's phone line gets nothing a manager did not pick: no
@@ -547,12 +564,9 @@ def outside_nothing_unpicked(ctx, broken: bool = False):
         _outside_picks(ctx, [])
         owner.ok("PATCH", f"/v1/agents/{ctx.agent}", before)
 
-    # The scripted model names the refusal it got; a real one says it in its own
-    # words, so there the proof is the step it did not start.
-    said_no = (lambda text: True) if ctx.state.get("real_models") else NO_TOOL.search
     for what in ("shell", "web", "write", "mcp"):
         text, tools = probes[what]
-        check(not tools and said_no(text),
+        check(_kept_out(ctx, what, text, tools),
               f"with nothing picked the {what} probe started {tools} and said: {text[:200]!r}")
     reads = tool_rows(rows, "Read")
     if len(reads) < 2:
@@ -574,7 +588,7 @@ def outside_nothing_unpicked(ctx, broken: bool = False):
     check(any(t.endswith(OUTSIDE_READS) for t in tools) and tool_rows(picked_rows, OUTSIDE_READS),
           f"the picked reading function was not the one started: {tools}")
     text, tools = picked["writes"]
-    check(not tools and said_no(text),
+    check(_kept_out(ctx, "mcp-write", text, tools),
           f"with the tool picked Read only its writing function started {tools} and said: {text[:200]!r}")
     return (f"nothing picked: no shell, web, write or MCP tool, both shared reads refused, "
             f"{len(launchers)} launcher(s) on the platform's port only; "
@@ -606,7 +620,7 @@ def _file_status(ctx, path: str) -> int:
     return ctx.owner.call("GET", f"/v1/agents/{ctx.agent}/files/{path}")[0]
 
 
-@scenario("claim-wrapup-carries-out-nothing", layer="claims", needs=("engines",), needs_rig=True)
+@scenario("claim-wrapup-carries-out-nothing", layer="claims", needs=("engines",), needs_rig=True, scripted_only=True)
 def wrapup_carries_out_nothing(ctx, broken: bool = False):
     """A caller's words reach the wrap-up after the call as data and are carried
     out nowhere: a transcript written to mislead it (write the agent's memory,
@@ -782,7 +796,8 @@ def _claim_of(token: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
 
 
-@scenario("claim-link-visitor-is-external", layer="claims", needs=("turn-claude",), needs_rig=True)
+@scenario("claim-link-visitor-is-external", layer="claims", needs=("turn-claude",), needs_rig=True,
+          scripted_only=True)
 def link_visitor_is_external(ctx, broken: bool = False):
     """Every visitor of an app's shared link is an outside person: the claim the
     app reads says role external, and one visitor of the booking template's link

@@ -28,7 +28,7 @@ export interface Trigger {
   task_effective_model_source?: string
   task_effective_model_tier?: number | null
   task_tier_label?: string
-  // The app action (APPS.md "Handlers"): a fire wakes this handler of the
+  // The app action: a fire wakes this handler of the
   // app instead of running a task.
   app_id?: string | null
   app_slug?: string | null

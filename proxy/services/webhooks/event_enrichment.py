@@ -100,7 +100,12 @@ async def _enrich(event: NormalizedEvent, *, row: dict, lookups: list[dict]) -> 
                 from services.webhooks.subscription_manager import (
                     _resolve_token_or_raise,
                 )
-                token = _resolve_token_or_raise(
+                from storage.pg import run_db
+
+                # The account's row and its token file: store and disk
+                # reads, off the loop.
+                token = await run_db(
+                    _resolve_token_or_raise,
                     provider_id=row.get("provider_id", ""),
                     scope=row.get("scope", "user"),
                     owner=row.get("owner") or "",

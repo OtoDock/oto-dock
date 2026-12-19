@@ -87,14 +87,14 @@ async def enforce_task_caps(u: UserContext, agent: str, created_by: str, scope: 
     if per_user > 0 and own >= per_user:
         raise HTTPException(
             429,
-            f"You already have {_plural(own, 'active scheduled task')} across your agents "
-            f"(the limit is {per_user}). Delete or pause one first.",
+            f"You already have {_plural(own, 'active scheduled task')} across your agents, "
+            f"and the limit is {per_user}. Delete or pause one first.",
         )
     if per_agent > 0 and held >= per_agent:
         raise HTTPException(
             429,
-            f"This agent already has {_plural(held, 'active scheduled task')} "
-            f"(the limit is {per_agent}). Delete or pause one first.",
+            f"This agent already has {_plural(held, 'active scheduled task')}, "
+            f"and the limit is {per_agent}. Delete or pause one first.",
         )
 
 
@@ -116,14 +116,14 @@ async def enforce_continuation_caps(chat_id: str, agent: str) -> None:
     if per_chat > 0 and on_chat >= per_chat:
         raise HTTPException(
             429,
-            f"This chat already has {_plural(on_chat, 'pending self-continuation')} "
-            f"(the limit is {per_chat}). Let one fire, or cancel one first.",
+            f"This chat already has {_plural(on_chat, 'wake-up')} waiting, "
+            f"and the limit is {per_chat}. Wait for one to run, or cancel one first.",
         )
     if per_agent > 0 and on_agent >= per_agent:
         raise HTTPException(
             429,
-            f"This agent already has {_plural(on_agent, 'pending self-continuation')} "
-            f"(the limit is {per_agent}). Let one fire, or cancel one first.",
+            f"This agent already has {_plural(on_agent, 'wake-up')} waiting, "
+            f"and the limit is {per_agent}. Wait for one to run, or cancel one first.",
         )
 
 

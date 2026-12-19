@@ -1,0 +1,28 @@
+{
+ "engines_gone": [
+  [
+   "sat-char-1",
+   "s-1",
+   {
+    "exit_code": 137,
+    "last_line": "killed",
+    "reason": "exited"
+   },
+   "inc-2"
+  ],
+  [
+   "sat-char-1",
+   "s-held",
+   {
+    "reason": "memory"
+   },
+   ""
+  ]
+ ],
+ "persisted": [],
+ "queue": [
+  null,
+  null
+ ],
+ "sent": []
+}

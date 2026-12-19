@@ -3,8 +3,20 @@
   "GIT_CONFIG_COUNT",
   "GIT_CONFIG_KEY_0",
   "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_KEY_2",
+  "GIT_CONFIG_KEY_3",
+  "GIT_CONFIG_KEY_4",
+  "GIT_CONFIG_KEY_5",
+  "GIT_CONFIG_KEY_6",
+  "GIT_CONFIG_KEY_7",
   "GIT_CONFIG_VALUE_0",
-  "GIT_CONFIG_VALUE_1"
+  "GIT_CONFIG_VALUE_1",
+  "GIT_CONFIG_VALUE_2",
+  "GIT_CONFIG_VALUE_3",
+  "GIT_CONFIG_VALUE_4",
+  "GIT_CONFIG_VALUE_5",
+  "GIT_CONFIG_VALUE_6",
+  "GIT_CONFIG_VALUE_7"
  ],
  "bundles": {
   "char-admin-only": {},
@@ -61,7 +73,7 @@
  },
  "excluded": {
   "char-bearer": "Bearer Account uses an account another person connected for this agent, which stays on the platform.",
-  "char-bearer-sidecar": "No service account configured for Bearer Sidecar. This agent acts with its own service identity here (shared/agent scope) — a manager must bind one of their connected Bearer Sidecar accounts as this agent's service account in Agent Settings > MCPs.",
+  "char-bearer-sidecar": "No service account is set up for Bearer Sidecar. Here the agent acts as itself. A manager picks one of their connected Bearer Sidecar accounts for it in the agent's settings, MCPs.",
   "char-cfg-inst": "Config Instance is unavailable on remote machines — its instance config and key files stay on the platform host",
   "char-cli-token": "its configuration names OTO_CLI_TOKEN, the session's command-line token, which no MCP server may hold",
   "char-gitish": "Git Account uses an account another person connected for this agent, which stays on the platform.",
@@ -127,7 +139,7 @@
     "command": "<tmp>/mcps/custom/char-env-inst/venv/bin/python",
     "env": {
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"\",\"fetch\":true,\"label\":\"Env Instance\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}"
     },
     "type": "stdio"
@@ -344,7 +356,7 @@
      "OTO_BROWSER_MODE": "own",
      "OTO_BROWSER_TOKEN_WITHHELD": "1",
      "OTO_CLI_TOKEN": "",
-     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,OTO_CLI_TOKEN",
+     "OTO_STRIP_KEYS": "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_KEY_1,GIT_CONFIG_KEY_2,GIT_CONFIG_KEY_3,GIT_CONFIG_KEY_4,GIT_CONFIG_KEY_5,GIT_CONFIG_KEY_6,GIT_CONFIG_KEY_7,GIT_CONFIG_VALUE_0,GIT_CONFIG_VALUE_1,GIT_CONFIG_VALUE_2,GIT_CONFIG_VALUE_3,GIT_CONFIG_VALUE_4,GIT_CONFIG_VALUE_5,GIT_CONFIG_VALUE_6,GIT_CONFIG_VALUE_7,OTO_CLI_TOKEN",
      "OTO_TOOL_STANDIN": "{\"account\":\"\",\"fetch\":false,\"label\":\"Char Browser\",\"stamp\":\"1.0.0+0.0.0\",\"v\":1}",
      "PLAYWRIGHT_MCP_ALLOWED_ORIGINS": "http://localhost:3000;https://allowed.test",
      "PLAYWRIGHT_MCP_BLOCKED_ORIGINS": "https://blocked.test"
@@ -354,11 +366,23 @@
   }
  },
  "flat_env": {
-  "GIT_CONFIG_COUNT": "2",
+  "GIT_CONFIG_COUNT": "8",
   "GIT_CONFIG_KEY_0": "credential.https://git.example.test.helper",
   "GIT_CONFIG_KEY_1": "credential.https://git.example.test.helper",
+  "GIT_CONFIG_KEY_2": "core.fsmonitor",
+  "GIT_CONFIG_KEY_3": "core.pager",
+  "GIT_CONFIG_KEY_4": "log.showSignature",
+  "GIT_CONFIG_KEY_5": "core.askPass",
+  "GIT_CONFIG_KEY_6": "format.pretty",
+  "GIT_CONFIG_KEY_7": "diff.submodule",
   "GIT_CONFIG_VALUE_0": "",
-  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git"
+  "GIT_CONFIG_VALUE_1": "!\"$OTO_HOOK_PY\" -I \"$OTO_HOOKS_DIR/credential_helper.py\" git",
+  "GIT_CONFIG_VALUE_2": "false",
+  "GIT_CONFIG_VALUE_3": "cat",
+  "GIT_CONFIG_VALUE_4": "false",
+  "GIT_CONFIG_VALUE_5": "",
+  "GIT_CONFIG_VALUE_6": "medium",
+  "GIT_CONFIG_VALUE_7": "short"
  },
  "instance_files": {},
  "path": "<tmp>/sessions/user-mcp-configs/char-reg-b627c7172bac.json",

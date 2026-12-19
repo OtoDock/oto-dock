@@ -281,7 +281,12 @@ class RuntimeProfile:
     own rule (Claude Code: the first answer of the turn after a ``/model``
     command; Codex: a main turn on another model than the one before, in the
     same collaboration mode), which the terminal writes to the chat's row
-    (``InteractiveTurnMixin._note_model_chosen``). ``installed_name`` is the name a satellite's
+    (``InteractiveTurnMixin._note_model_chosen``). ``question_keys``: the
+    letters the engine's terminal takes as the answer to its own question
+    about a call, beside the digits, Escape and Ctrl-C every terminal shares
+    (Codex's ``y``, ``a``, ``n``); such a key, as the first since the
+    question, marks no draft (``write_input``).
+    ``installed_name`` is the name a satellite's
     ``installed_clis`` capability reports for this engine's CLI
     (``claude-code`` / ``codex``) — frozen satellite wire, the ``ENGINES``
     row's ``installed_name``; the machine cards map it to ``binary`` to read
@@ -302,6 +307,7 @@ class RuntimeProfile:
     interactive_submit_backstop: bool = False
     installed_name: str = ""
     interactive_reports_model: bool = False
+    question_keys: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -320,6 +326,7 @@ class RuntimeProfile:
             "event_queue_depth": self.event_queue_depth,
             "interactive_submit_backstop": self.interactive_submit_backstop,
             "interactive_reports_model": self.interactive_reports_model,
+            "question_keys": self.question_keys,
         }
 
 
@@ -383,6 +390,13 @@ class BehaviourProfile:
     a function a limit leaves out is not offered to the model. The hook
     refuses it on every engine regardless; this says the model is spared the
     attempt.
+
+    ``tool_sound_forward``: the engine hands a tool's audio block to the
+    model as sound in a headless chat, and this is the engine's line a tool
+    prints with its clip so the agent hands it on; "" for an engine that
+    does not (it saves the block or turns it into text). The listen hook
+    (``api/hooks/listen.py``) answers no without it, and with it gives the
+    line as its ``forward``. Not in ``to_dict``: no page reads it.
     """
     rebuilds_history_from_db: bool = False
     attach_images_inline: bool = False
@@ -406,6 +420,7 @@ class BehaviourProfile:
     # not declared). A session idle longer than this starts cold on any
     # account, so the pool may move it to the account it would pick now.
     prompt_cache_s: int = 0
+    tool_sound_forward: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -435,21 +450,20 @@ class BehaviourProfile:
 class ModelPolicy:
     """Which model an agent on this engine runs when nobody chose one.
 
-    ``default_model`` is DECLARED, not derived: the operator's rule is the
-    best tier the engine serves with tier 1 offered but never defaulted, so
-    a frontier model is always a deliberate choice. Direct LLM is the one
-    exception: it declares Sonnet 5.5 (tier 3, the operator's call, phone
-    calls included) though it serves GPT-6.2 Sol at tier 2 and the same
-    price per token, until the operator decides again. The resolver honours it
-    when its row is enabled and the platform pool can serve its provider;
+    ``default_model`` is DECLARED, not derived: the rule is the best tier the
+    engine serves with tier 1 offered but never defaulted, so a frontier model
+    is always a deliberate choice. Direct LLM is the one exception: it
+    declares Sonnet 5.5 (tier 3, phone calls included) though it serves
+    GPT-6.2 Sol at tier 2 and the same price per token. The resolver honours
+    it when its row is enabled and the platform pool can serve its provider;
     otherwise it falls DOWN the tiers from it, never up
-    (``configuration/models.py`` ``resolve_agent_model``). ``model_filter_policy`` is how the engine's
-    model list is trimmed to the providers with an active subscription:
-    ``all`` (every provider filtered), ``local_providers`` (only local
-    endpoints are hidden without a row — a personal vendor account must keep
-    seeing the vendor's builtins), ``none``. ``pricing_editable``: the admin
-    page offers the per-row price editor (an engine whose vendor prices per
-    subscription has nothing to edit).
+    (``configuration/models.py`` ``resolve_agent_model``).
+    ``model_filter_policy`` is how the engine's model list is trimmed to the
+    providers with an active subscription: ``all`` (every provider filtered),
+    ``local_providers`` (only local endpoints are hidden without a row — a
+    personal vendor account must keep seeing the vendor's builtins), ``none``.
+    ``pricing_editable``: the admin page offers the per-row price editor (an
+    engine whose vendor prices per subscription has nothing to edit).
     """
     default_model: str = ""
     model_filter_policy: str = "none"   # "all" | "local_providers" | "none"
@@ -520,21 +534,39 @@ class SessionHomeSpec:
     (``core.sandbox.session_home``), so two sessions of one scope run on two
     accounts at once. ``links`` are the store's folders the home reaches by
     a link (the conversations, the plans, the skills: what the platform's
-    readers and a resume find in the store); ``own_files`` the files that are
-    the session's (the sign-in file among them); ``seed`` the own files a new
+    readers and a resume find in the store); ``own_files`` the names that are
+    the session's (the sign-in file among them), a folder's with all it
+    holds; ``seed`` the own files a new
     home copies from the store's, each without the named top-level keys (the
-    account record without the account it names). An engine that declares
-    none keeps one account per scope folder."""
+    account record without the account it names); ``kept_out`` the top-level
+    keys of an own file that no home keeps, left out of its seed and taken
+    out of the home's copy at every start (an engine that takes its
+    environment from the file over the spawn's); ``store_leftovers`` the
+    files a session in a home must not find in its store (an earlier
+    session's sign-in, settings the engine would read as its project's),
+    each with the neutral content an engine reads there (``None`` for a name
+    no engine reads, which holds nothing): every sandbox over a scope's
+    folder sees each read-only (``SandboxBuilder._store_masks``), and a home
+    start that finds another content writes the neutral one in place while
+    no session reads the store itself. The paired program keeps its own copy
+    (``satellite/sessions/session_homes.STORE_LEFTOVERS``). An engine that
+    declares none keeps one account per scope folder."""
     links: tuple[str, ...]
     own_files: tuple[str, ...]
     seed: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    kept_out: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    store_leftovers: tuple[tuple[str, str | None], ...] = ()
 
     def seed_map(self) -> dict[str, tuple[str, ...]]:
         return dict(self.seed)
 
+    def kept_out_map(self) -> dict[str, tuple[str, ...]]:
+        return dict(self.kept_out)
+
     def to_dict(self) -> dict:
         return {"links": list(self.links), "own_files": list(self.own_files),
-                "seed": {name: list(keys) for name, keys in self.seed}}
+                "seed": {name: list(keys) for name, keys in self.seed},
+                "kept_out": {name: list(keys) for name, keys in self.kept_out}}
 
 
 @dataclass
@@ -849,7 +881,7 @@ class LayerCapabilities:
 
     # Typed groups — every capability added since 2026-09-20 lives here.
     # Defaults on every group so a descriptor built with the flat fields alone
-    # (the remote layer's synthetic one, until phase 4) keeps constructing.
+    # (the remote layer's synthetic one) keeps constructing.
     identity: EngineIdentity = field(default_factory=EngineIdentity)
     runtime: RuntimeProfile = field(default_factory=RuntimeProfile)
     behaviour: BehaviourProfile = field(default_factory=BehaviourProfile)

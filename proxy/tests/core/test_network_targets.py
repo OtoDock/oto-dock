@@ -411,12 +411,12 @@ class TestHostedInstall:
         monkeypatch.setattr(mcp_egress, "get_agent_mcps", lambda *a, **k: [m])
         monkeypatch.setattr(mcp_egress, "manifest_capability_available", lambda mm: True)
         monkeypatch.setattr(mcp_egress, "enumerate_mcp_network_targets",
-                            lambda mm, a, **k: [("192.168.180.11", 22)])
+                            lambda mm, a, **k: [("192.168.1.11", 22)])
         _forwards, allow = mcp_registry.resolve_sandbox_egress("pa")
-        assert "192.168.180.11" not in allow
+        assert "192.168.1.11" not in allow
         monkeypatch.setattr(hosted, "OTODOCK_CLOUD", False)
         _forwards, allow = mcp_registry.resolve_sandbox_egress("pa")
-        assert "192.168.180.11" in allow, "the broken form: carved without the flag"
+        assert "192.168.1.11" in allow, "the broken form: carved without the flag"
 
     def test_no_extra_target_such_as_a_local_model(self, monkeypatch, hosted):
         from core.config import deployment

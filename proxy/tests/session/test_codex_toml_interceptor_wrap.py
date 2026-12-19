@@ -165,18 +165,41 @@ class TestEdgeCases:
         # Pass-through expected (no command/args to rewrite).
         assert out == toml
 
-    def test_malformed_args_list_left_alone(self):
-        toml = '\n'.join([
-            '[mcp_servers.broken]',
-            'type = "stdio"',
-            'command = "python"',
-            'args = ["unclosed',  # broken
-            'env = { "OTO_TOOL_ARG_PATHS" = "[]" }',
-            '',
-        ])
-        # Should not crash; passes the section through.
-        out = wrap_interceptor_in_mcp_config_toml(toml)
-        assert 'stdio_path_interceptor.py' not in out
+    @pytest.mark.parametrize("command, args", [
+        ('command = "python"', 'args = ["unclosed'),
+        ('command = "python"', 'args = ["server.py", 3]'),
+        ('command = "python"', "args = ['server.py']"),
+        ('command = "python"', 'args = "server.py"'),
+        ('command = "python"', '"args" = ["server.py"] # a note'),
+        ("command = 'python'", 'args = ["server.py"]'),
+        ('"command" = "python"', 'args = ["server.py"]'),
+    ])
+    @pytest.mark.parametrize("marker", ["OTO_TOOL_ARG_PATHS", "OTO_MCP_FETCH_TOKEN"])
+    def test_a_program_that_cannot_be_wrapped_does_not_start(self, command, args, marker):
+        import tomllib
+        rest = '[mcp_servers.other]\ncommand = "node"\nargs = ["x.js"]\n'
+        out = wrap_interceptor_in_mcp_config_toml(
+            f'[mcp_servers.broken]\n{command}\n{args}\nenv = {{ "{marker}" = "[]" }}\n\n{rest}')
+        servers = tomllib.loads(out)["mcp_servers"]
+        assert servers["other"] == {"command": "node", "args": ["x.js"]}
+        # The interceptor alone, with no program behind it, says so and ends.
+        assert servers["broken"]["args"][0].endswith("stdio_path_interceptor.py")
+        assert servers["broken"]["args"][1:] == ["--"] and set(servers["broken"]) == {"command", "args"}
+        assert servers["broken"]["command"] == sys.executable
+
+    def test_the_interceptor_with_no_program_ends_the_start(self, monkeypatch, capsys):
+        from satellite._vendored import stdio_path_interceptor as itc
+        monkeypatch.setattr(itc.sys, "argv", ["stdio_path_interceptor.py", "--"])
+        monkeypatch.setattr(itc.subprocess, "Popen", lambda *a, **k: pytest.fail("started"))
+        assert itc.main() == 2 and "no wrapped command" in capsys.readouterr().err
+
+    def test_an_argument_with_a_bracket_is_wrapped(self):
+        import json
+        out = wrap_interceptor_in_mcp_config_toml(
+            '[mcp_servers.a]\ncommand = "node"\nargs = ["--only=[a]", "x]", "y"]\n'
+            'env = { "OTO_TOOL_ARG_PATHS" = "[]" }\n')
+        line = next(ln for ln in out.splitlines() if ln.startswith("args = "))
+        assert json.loads(line[len("args = "):])[1:] == ["--", "node", "--only=[a]", "x]", "y"]
 
     def test_trailing_newline_preserved(self):
         toml_with_nl = '[mcp_servers.a]\ntype = "stdio"\ncommand = "x"\nargs = []\nenv = {}\n'

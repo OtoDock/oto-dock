@@ -91,7 +91,9 @@ def seed(conn, capabilities: dict) -> None:
                 capabilities[key] = fields[key]
             else:
                 capabilities.pop(key, None)
-    conn.tunnel_ok = fields.get("tunnel_ok", True)
+    # Every program at the floor reports it: an absent or unreadable one
+    # reads the link as down.
+    conn.tunnel_ok = fields.get("tunnel_ok") is True
     conn.tunnel_rebinds = fields.get("tunnel_rebinds", 0)
     conn.tunnel_error = fields.get("last_tunnel_error", "")
     conn.tunnel_down_since = None if conn.tunnel_ok else time.monotonic()

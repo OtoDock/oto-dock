@@ -44,20 +44,20 @@ def library_name_problem(label: str) -> str | None:
     """Why ``label`` cannot name a library (it names the bulletin file on
     every platform), or None when it can."""
     if len(label) > NAME_MAX:
-        return f"Library name is too long (max {NAME_MAX} characters)."
+        return f"The library's name is too long. It takes at most {NAME_MAX} characters."
     if any(ord(c) < 32 or ord(c) == 0x7F for c in label):
         return "Library name may not contain control characters."
     hit = sorted(set(label) & _NAME_BAD_CHARS)
     if hit:
-        return ("Library name may not contain " + " ".join(hit) +
-                " (it names the library's bulletin file on every platform).")
+        return ("The library's name cannot hold " + " ".join(hit) +
+                ", because it names the library's bulletin file on every system.")
     if label.startswith("."):
         return "Library name may not start with a dot."
     if label.endswith(".") or label.endswith(" "):
         return "Library name may not end with a dot or space."
     if label.split(".", 1)[0].strip().lower() in _WINDOWS_RESERVED:
-        return ("Library name collides with a reserved device name on Windows "
-                "(con, prn, aux, nul, com1-9, lpt1-9).")
+        return ("The library's name is one Windows keeps for itself: con, prn, "
+                "aux, nul, com1 to com9 or lpt1 to lpt9.")
     return None
 
 
@@ -87,16 +87,16 @@ def normalize_subdir(subdir: str) -> str:
     try:
         sub = normalize_rel_path(sub)
     except PathOutsideRoot as exc:
-        raise _bad("Library folder must be a clean relative path "
-                   "(no empty, '.' or '..' segments).") from exc
+        raise _bad("The library's folder must be a clean relative path, "
+                   "with no empty, '.' or '..' parts.") from exc
     segs = sub.split("/")
     for seg in segs:
         if seg.startswith("."):
             raise _bad("Library folder segments may not start with a dot.")
     if segs[0] in _RESERVED_FIRST_SEGMENTS:
         raise _bad(
-            f"'{segs[0]}/' is reserved (agent memory, library mirrors and "
-            "credentials can never be shared).")
+            f"'{segs[0]}/' cannot be shared. Agent memory, library copies and "
+            "credentials never are.")
     return sub
 
 
@@ -111,7 +111,7 @@ def validate_subdir_on_disk(agent: str, sub: str) -> None:
     for seg in sub.split("/"):
         cur = cur / seg
         if cur.is_symlink():
-            raise _bad(f"'{sub}' contains a symlink — share a real folder.")
+            raise _bad(f"'{sub}' holds a link. Share a real folder.")
         if not cur.is_dir():
             raise _bad(f"'{sub}' is not a folder under this agent's "
                        "knowledge/.")
@@ -127,9 +127,9 @@ def validate_subdir_on_disk(agent: str, sub: str) -> None:
                 target = None
             if target is None or not target.is_relative_to(subtree):
                 raise _bad(
-                    f"'{sub}' contains a symlink leaving the folder "
-                    f"({p.relative_to(cur)}) — libraries must be "
-                    "self-contained.")
+                    f"'{sub}' holds a link that leaves the folder: "
+                    f"{p.relative_to(cur)}. A library must hold all its "
+                    "own files.")
 
 
 def validate_disjoint(agent: str, sub: str) -> None:
@@ -146,8 +146,8 @@ def validate_disjoint(agent: str, sub: str) -> None:
         if mine[:n] == theirs[:n]:
             other_label = f"'{other}'" if other else "the whole folder"
             raise _bad(
-                f"Overlaps the existing shared library covering "
-                f"{other_label} — library subtrees must be disjoint.")
+                f"This folder overlaps the shared library "
+                f"{other_label}. Two libraries cannot share folders.")
 
 
 def may_wire_library(u, agent: str) -> bool:

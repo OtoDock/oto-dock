@@ -1,0 +1,110 @@
+{
+ "grant_browser": [
+  200,
+  {
+   "device_grants": [
+    "browser"
+   ],
+   "ok": true
+  }
+ ],
+ "mode_dedicated_keeps_token": [
+  200,
+  {
+   "browser_extension_token_set": true,
+   "browser_mode": "dedicated",
+   "ok": true
+  }
+ ],
+ "mode_own": [
+  200,
+  {
+   "browser_extension_token_set": false,
+   "browser_mode": "own",
+   "ok": true
+  }
+ ],
+ "mode_own_without_grant": [
+  422,
+  "Grant browser control on this machine first."
+ ],
+ "mode_unknown": [
+  422,
+  "Unknown browser mode 'borrowed'. Valid: ['dedicated', 'own']"
+ ],
+ "profile": [
+  200,
+  {
+   "browser_profile": "Work",
+   "ok": true
+  }
+ ],
+ "profile_before_own": [
+  422,
+  "Turn on \"Use my own browser\" first."
+ ],
+ "profile_cleared_before_own": [
+  200,
+  {
+   "browser_profile": "",
+   "ok": true
+  }
+ ],
+ "profile_too_long": [
+  422,
+  "A profile name fits on one line, 100 characters at most."
+ ],
+ "profile_two_lines": [
+  422,
+  "A profile name fits on one line, 100 characters at most."
+ ],
+ "row_after": {
+  "browser_extension_token_set": false,
+  "browser_mode": "dedicated",
+  "browser_profile": "Work",
+  "browser_unattended": false,
+  "device_grants": [
+   "browser"
+  ]
+ },
+ "token_before_own": [
+  422,
+  "Turn on \"Use my own browser\" first."
+ ],
+ "token_cleared": [
+  200,
+  {
+   "browser_extension_token_set": false,
+   "ok": true
+  }
+ ],
+ "token_junk": [
+  422,
+  "That does not look like a Playwright Extension token. Open the extension's page from its toolbar icon, copy the token and paste it here."
+ ],
+ "token_pasted_line": [
+  200,
+  {
+   "browser_extension_token_set": true,
+   "ok": true
+  }
+ ],
+ "unattended_before_own": [
+  422,
+  "Turn on \"Use my own browser\" first."
+ ],
+ "unattended_off_before_own": [
+  200,
+  {
+   "browser_unattended": false,
+   "ok": true
+  }
+ ],
+ "unattended_on": [
+  200,
+  {
+   "browser_unattended": true,
+   "ok": true
+  }
+ ]
+}

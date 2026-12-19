@@ -12,6 +12,7 @@ import json
 import pytest
 
 import config as app_config
+from services.mcp.mcp_manifest_parse import ALWAYS_MAX_BYTES
 from services.mcp.skill_format import parse_frontmatter
 
 # (mcp, card id, guide id)
@@ -24,7 +25,6 @@ CORE_SPLIT = [
     ("meetings-mcp", "meetings", "meetings-guide"),
     ("display-mcp", "display-tools", "app-authoring"),
 ]
-CARD_MAX_BYTES = 4500
 CARDS_TOTAL_MAX_BYTES = 30_000
 
 
@@ -40,7 +40,7 @@ def test_card_is_always_and_small_and_names_its_guide(mcp, card_id, guide_id):
     assert card["loading"] == "always"
     path = app_config.MCPS_DIR / "custom" / mcp / card["file"]
     text = path.read_text()
-    assert len(text.encode()) <= CARD_MAX_BYTES, f"{card_id} card is {len(text.encode())} bytes"
+    assert len(text.encode()) <= ALWAYS_MAX_BYTES, f"{card_id} card is {len(text.encode())} bytes"
     assert f"`{guide_id}`" in text or f"{guide_id} skill" in text, \
         f"{card_id} card must point at its guide {guide_id}"
 

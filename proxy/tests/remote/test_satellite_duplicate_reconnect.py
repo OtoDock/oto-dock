@@ -187,7 +187,7 @@ async def test_a_transfer_that_starts_across_a_replacement_uses_the_new_connecti
         loop = asyncio.get_running_loop()
         old_ws = _RecWS()
         old_conn = await mgr.register("m1", old_ws, {})
-        monkeypatch.setattr("core.remote.file_sync._hash_file", _hash_during_reconnect)
+        monkeypatch.setattr("core.file_hash.hash_path", _hash_during_reconnect)
         held = os.open(src, os.O_RDONLY)
         push = asyncio.create_task(mgr.push_file(
             "m1", PathRef("agent_tree", "w.bin"), Path(safe_fs.fd_path(held)), agent_slug="a1"))
@@ -252,8 +252,8 @@ async def test_a_replaced_sockets_late_heartbeat_leaves_the_live_connection_alon
          patch("storage.remote_store.get_remote_machine", return_value=None), \
          patch.object(mgr, "send_fire_and_forget", AsyncMock()), \
          patch.object(mgr, "_retire_moved_port_sessions"):
-        old = await mgr.register("m1", _FakeWS(), {"local_tunnel_port": 41000})
-        new = await mgr.register("m1", _FakeWS(), {"local_tunnel_port": 41999})
+        old = await mgr.register("m1", _FakeWS(), {"local_tunnel_port": 41000, "tunnel_ok": True})
+        new = await mgr.register("m1", _FakeWS(), {"local_tunnel_port": 41999, "tunnel_ok": True})
         stale = {"type": "heartbeat", "tunnel_ok": False, "local_tunnel_port": 41000,
                  "tunnel_rebinds": 1, "last_tunnel_error": "the listening socket was closed"}
         await _dispatch_frame(mgr, "m1", old, json.dumps(stale))
@@ -318,3 +318,48 @@ async def test_a_dropped_link_ends_its_relayed_tools():
             assert await mgr.drain_persists()
         finally:
             tool_relay._children.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_command_is_sent_again_only_by_the_connection_that_signed_in_last(monkeypatch):
+    """Three sign-ins while each one's catch-up still runs: the held command
+    goes once, on the last connection, whatever order the catch-ups end in."""
+    from services.engines import token_fanout
+
+    class _Recording(_FakeWS):
+        def __init__(self):
+            super().__init__()
+            self.frames = []
+
+        async def send_text(self, text):
+            import json
+            self.frames.append(json.loads(text))
+
+    release = asyncio.Event()
+
+    async def _catch_up(machine_id):
+        await release.wait()
+    monkeypatch.setattr(token_fanout, "machine_signed_in", _catch_up)
+    mgr = SatelliteConnectionManager()
+    with patch("storage.remote_store.update_machine_status"), \
+         patch("storage.remote_store.update_machine_capabilities"), \
+         patch("storage.remote_store.get_remote_machine", return_value=None):
+        first = _Recording()
+        conn = await mgr.register("m1", first, {"runs_once": "boot-a"})
+        wait = asyncio.create_task(mgr.send_command("m1", {"type": "send_message"}, timeout=30))
+        await asyncio.sleep(0.05)
+        await mgr.deregister("m1", expected=conn)
+        sockets = [_Recording(), _Recording(), _Recording()]
+        for ws in sockets:
+            await mgr.register("m1", ws, {"runs_once": "boot-a"})
+        release.set()
+        await asyncio.sleep(0.05)
+        sent_again = [[f for f in ws.frames if f.get("type") == "send_message"] for ws in sockets]
+        assert [len(frames) for frames in sent_again] == [0, 0, 1]
+        assert not wait.done()
+        wait.cancel()
+        await asyncio.gather(wait, return_exceptions=True)
+        await mgr.deregister("m1")
+        for timer in mgr._grace_timers.values():
+            timer.cancel()
+        assert await mgr.drain_persists()

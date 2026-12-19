@@ -4,7 +4,7 @@ import { GLASS, GLASS_HOVER, GLASS_PRESSED } from '../../ui/glass'
 
 interface Props {
   unreadCount: number
-  /** Shares waiting for a decision (SHARING.md): its own mark on the action fill, since
+  /** Shares waiting for a decision: its own mark on the action fill, since
    * each share also fires a delivery the red number already counts. */
   pendingCount?: number
   onClick: () => void

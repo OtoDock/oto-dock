@@ -79,8 +79,6 @@ def _op_add_hyperlink(job, ctx: OpCtx, op: dict) -> None:
     cell = ws[op["cell"]]
     url = op.get("url")
     location = op.get("location")
-    if url is not None and location is not None:
-        raise OpError(Code.ONE_OF, "give url or location, not both")
     link = Hyperlink(ref=cell.coordinate, tooltip=op.get("tooltip"))
     if url is not None:
         if not url.strip().lower().startswith(_SCHEMES):
@@ -170,7 +168,7 @@ OPS = [
         KeySpec("location", ("str",), help="a place in the workbook, e.g. 'Sheet 2'!A1"),
         KeySpec("text", ("str",), help="the cell's text; default the cell's value, else the link"),
         KeySpec("tooltip", ("str",)),
-    ), "CELLS", one_of=(("url", "location"),), aliases=("add_link", "hyperlink"),
+    ), "CELLS", one_of=(("url", "location"),), exclusive=(("url", "location"),), aliases=("add_link", "hyperlink"),
         note="url: http, https or mailto; location: a cell or name in this workbook; the cell gets the "
              "link look unless it already has a font colour",
         examples=({"op": "add_hyperlink", "cell": "A1", "url": "https://example.com", "text": "Site",

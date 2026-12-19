@@ -25,9 +25,10 @@ import config
 from storage import pg, schema
 from storage.automation import db_tasks
 from storage.chat import db_chats, engine_use
+from tests._chat_store import set_get_conn
 
 # The tables the seed fills and the sidebar's query joins.
-_PLANNED = ("chats", "task_runs", "chat_reads")
+_PLANNED = ("chats", "task_runs", "chat_reads", "dynamic_tasks")
 
 
 def _seed(conn) -> None:
@@ -58,6 +59,12 @@ def _seed(conn) -> None:
     conn.cursor().executemany(
         "INSERT INTO task_runs (id, task_id, agent, trigger_type, status, started_at, "
         "session_id, chat_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", runs)
+    # Delegations into the lanes among them, and many tasks with no chat.
+    conn.cursor().executemany(
+        "INSERT INTO dynamic_tasks (id, agent, name, prompt, task_type, created_at, target_chat_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        [(f"d{i}", f"agent{i % 5}", f"task {i}", "do it", "delegate" if i % 8 == 2 else "cron", now,
+          f"c{i}" if i % 8 == 2 else None) for i in range(400)])
     # chat_reads too: with the statistics another test left (or none yet, on
     # a fresh database) the sidebar's plan skips the chats index.
     for table in _PLANNED:
@@ -129,8 +136,7 @@ CASES = [
     # chat_id and a live status: with few live runs the status index is the
     # better plan, and either one keeps it off a sequential scan.
     (("idx_runs_chat_started", "idx_runs_status"), db_tasks, "has_live_run", ("task-r3",)),
-    ("idx_runs_chat_started", db_tasks, "update_latest_run_status_for_chat",
-     ("task-r3", "completed")),
+    ("idx_runs_chat_started", db_tasks, "reopen_for_person_turn", ("task-r3",)),
     ("idx_runs_session", db_tasks, "get_session_cost", ("sess3",)),
     ("idx_runs_session", db_tasks, "get_run_by_session", ("sess3",)),
     ("idx_chats_session", db_chats, "get_chat_by_session", ("s3",)),
@@ -139,6 +145,8 @@ CASES = [
     ("idx_chats_last_response", db_chats, "list_unread_finished_chats", ("2026-01-01",)),
     ("idx_chats_pending_wake", db_chats, "list_chats_with_pending_wakes", ()),
     ("idx_chats_own_engine_use", engine_use, "own_chat_counts", ("u3", "2026-09-01T00:00:00+00:00")),
+    ("idx_dyn_tasks_target_chat", db_tasks, "first_delegate_rounds", (["c2", "c10", "c18"],)),
+    ("idx_runs_chat_started", db_tasks, "first_delegate_rounds", (["c2", "c10", "c18"],)),
 ]
 
 
@@ -146,7 +154,10 @@ CASES = [
                          ids=[f"{c[2]}-{i}" for i, c in enumerate(CASES)])
 def test_the_hot_lookups_use_their_index(seeded, monkeypatch, index, module, fn, args):
     rec = _Recorder()
-    monkeypatch.setattr(module, "get_conn", rec.get_conn)
+    if module is db_chats:
+        set_get_conn(monkeypatch, rec.get_conn)
+    else:
+        monkeypatch.setattr(module, "get_conn", rec.get_conn)
     getattr(module, fn)(*args)
     assert rec.queries, f"{fn} ran no query"
     query, params = rec.queries[0]
@@ -178,7 +189,7 @@ def _a_long_history(user: str) -> None:
 def test_a_sidebar_page_after_a_cursor_reads_the_agent_index(seeded, monkeypatch, fn, args):
     _a_long_history(next(a for a in args if a.startswith("u")))
     rec = _Recorder()
-    monkeypatch.setattr(db_chats, "get_conn", rec.get_conn)
+    set_get_conn(monkeypatch, rec.get_conn)
     getattr(db_chats, fn)(*args, before=("2026-09-26T10:00:00", "c200"))
     query, params = rec.queries[0]
     custom, generic = _plans(query, params)
@@ -346,7 +357,7 @@ def test_the_pinned_view_reads_the_pins_first(seeded, monkeypatch, analysed):
             conn.execute("ANALYZE pinned_chats")
         conn.commit()
     rec = _Recorder()
-    monkeypatch.setattr(db_chats, "get_conn", rec.get_conn)
+    set_get_conn(monkeypatch, rec.get_conn)
     rows = db_chats.list_chats("u-many", agent="agent-many", pinned_by="user-viewer")
     assert sorted(r["id"] for r in rows) == ["m1500", "m5", "m500"]
     query, params = rec.queries[0]
@@ -355,3 +366,20 @@ def test_the_pinned_view_reads_the_pins_first(seeded, monkeypatch, analysed):
     reads = _chat_reads(query, params)
     assert len(reads) == 2, reads
     assert all(read <= 3 for _, read in reads), reads
+
+
+def test_a_database_with_no_lane_index_gains_it_at_the_migration(temp_db):
+    """A 2.0.0 database has no index on a delegation's target chat: the
+    startup's migration adds it, and adds nothing the second time."""
+    from storage import schema
+
+    def _indexes(conn) -> set[str]:
+        return {r["indexname"] for r in conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'dynamic_tasks'").fetchall()}
+    with pg.get_conn() as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_dyn_tasks_target_chat")
+        assert "idx_dyn_tasks_target_chat" not in _indexes(conn)
+        schema.run_migrations(conn)
+        schema.run_migrations(conn)
+        assert "idx_dyn_tasks_target_chat" in _indexes(conn)
+        conn.commit()

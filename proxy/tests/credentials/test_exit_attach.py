@@ -1,14 +1,13 @@
-"""What a session's start attaches for the credential exit: nothing of the
-exit for a start on no machine, the port a compute session's exit is
-spliced onto (``credential_exit.attach_sandbox``, ``_sandbox_exit_port``),
-the SSH agent socket served locally or named for a compute machine
+"""What a session's start attaches for the credential exit: the port a
+compute session's exit is spliced onto (``credential_exit.attach_sandbox``,
+``_sandbox_exit_port``), and a start with no compute machine refused as a
+caller's error, the SSH agent socket named for a compute machine
 (``ssh_signer.attach_sandbox``), the public halves in the key dir in place
 of the private files, the boot sweep of the private files earlier releases
 wrote."""
 
 from __future__ import annotations
 
-import logging
 import os
 import shutil
 import stat
@@ -44,7 +43,7 @@ def _compute(version: str = "0.5.173") -> placement.PlacementCapabilities:
 @pytest.fixture
 def exit_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PLATFORM_DATA_DIR", tmp_path / "data")
-    # A socket path must stay under the signer's 100 bytes: a short dir.
+    # The sessions folder in a temporary dir of its own.
     short = Path(tempfile.mkdtemp(prefix="oto-", dir="/tmp"))
     monkeypatch.setattr(config, "SESSIONS_DIR", short / "sessions")
     yield tmp_path
@@ -52,26 +51,6 @@ def exit_setup(tmp_path, monkeypatch):
 
 
 # --- the exit's half -----------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_start_on_no_machine_attaches_no_exit_and_is_logged_once(exit_setup, caplog):
-    """Every session runs on a machine, whose satellite runs the exit: a
-    start that names none gets no port on its description, no variable, no
-    door and no file in its config dir, and the start is logged."""
-    cfg = exit_setup / "agents" / AGENT / "users" / "alice" / ".claude"
-    cfg.mkdir(parents=True)
-    builder, env, sid = _builder("10.0.0.5", "printer.lan"), {"PATH": "/bin"}, str(uuid.uuid4())
-    with caplog.at_level(logging.WARNING, logger="otodock.credential-exit"):
-        await credential_exit.attach_sandbox(sid, builder, env, cfg, sandbox_config_dir="/users/alice/.claude",
-                                             direct_hosts=("file-tools",))
-    assert builder.exit_port == 0 and env == {"PATH": "/bin"}
-    assert sid not in credential_exit._sessions
-    assert credential_exit.machine_secret(sid) == "" and credential_exit.env_of(sid) == {}
-    assert list(cfg.iterdir()) == []
-    logged = [r for r in caplog.records if r.name == "otodock.credential-exit"]
-    assert len(logged) == 1 and logged[0].levelno == logging.WARNING
-    assert sid[:8] in logged[0].getMessage()
 
 
 def test_a_compute_sessions_exit_port_moves_past_a_port_the_description_holds(monkeypatch):
@@ -96,47 +75,42 @@ def test_a_compute_sessions_exit_port_moves_past_a_port_the_description_holds(mo
 
 
 @pytest.mark.asyncio
-async def test_an_editors_local_session_gets_a_served_socket(exit_setup):
-    builder, env, sid = _builder(), {}, str(uuid.uuid4())
-    try:
-        await ssh_signer.attach_sandbox(sid, _ctx("editor"), builder, env, compute=False)
-        assert builder.ssh_agent == ssh_signer.socket_name(sid)
-        assert env == {"SSH_AUTH_SOCK": "/tmp/oto-ssh-agent.sock"}
-        path = ssh_signer.socket_dir() / builder.ssh_agent
-        assert stat.S_ISSOCK(os.stat(path).st_mode)
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    finally:
-        await ssh_signer.close(sid)
-    assert not (ssh_signer.socket_dir() / builder.ssh_agent).exists()
+async def test_a_start_with_no_compute_machine_is_a_callers_error():
+    """Every session runs on a compute machine and its build refuses one with
+    none first: a start that reaches the exit with none is refused, and
+    nothing of the exit is attached."""
+    builder, env = _builder("api.example.com"), {}
+    with pytest.raises(ValueError, match="no compute machine"):
+        await credential_exit.attach_sandbox("s-none", builder, env, "", sandbox_config_dir="/workspace/.claude",
+                                             machine=None)
+    assert builder.exit_port == 0 and env == {}
 
 
 @pytest.mark.asyncio
-async def test_a_compute_session_gets_the_name_and_no_socket_here(exit_setup):
+async def test_a_compute_session_gets_the_name_its_machine_opens(exit_setup):
     """The machine's satellite opens the socket under that name; the
     render binds it from the machine's socket dir."""
     builder, env, sid = _builder(), {}, str(uuid.uuid4())
-    await ssh_signer.attach_sandbox(sid, _ctx("manager", placement=_compute()), builder, env, compute=True)
+    await ssh_signer.attach_sandbox(sid, _ctx("manager", placement=_compute()), builder, env)
     assert builder.ssh_agent == ssh_signer.socket_name(sid)
     assert env == {"SSH_AUTH_SOCK": "/tmp/oto-ssh-agent.sock"}
-    assert not ssh_signer.socket_dir().exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["viewer", "contributor"])
 async def test_below_the_editor_tier_no_socket_is_attached(exit_setup, role):
     builder, env, sid = _builder(), {}, str(uuid.uuid4())
-    await ssh_signer.attach_sandbox(sid, _ctx(role), builder, env, compute=False)
+    await ssh_signer.attach_sandbox(sid, _ctx(role, placement=_compute()), builder, env)
     assert builder.ssh_agent == "" and env == {}
-    assert not ssh_signer.socket_dir().exists()
 
 
 @pytest.mark.asyncio
-async def test_a_compute_start_with_no_compute_placement_gets_no_name(exit_setup):
-    """A compute start names a socket only for a compute machine's placement:
-    with none in the context its description gets no name and its
-    environment no socket."""
+async def test_a_start_with_no_compute_placement_gets_no_name(exit_setup):
+    """A socket is named only for a compute machine's placement: with none
+    in the context the description gets no name and the environment no
+    socket."""
     builder, env, sid = _builder(), {}, str(uuid.uuid4())
-    await ssh_signer.attach_sandbox(sid, _ctx("manager"), builder, env, compute=True)
+    await ssh_signer.attach_sandbox(sid, _ctx("manager"), builder, env)
     assert builder.ssh_agent == "" and env == {}
 
 

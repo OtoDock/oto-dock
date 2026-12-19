@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 
 import type { DisplayMessage, MessageBlock } from '../components/chat/types'
 import { ApiError, apiJson, apiOk } from '../lib/http/apiJson'
-import { storedRowId } from '../lib/messageBlocks'
+import { storedRowId } from '../lib/chat/storedBubbles'
 import { WIRE, type DbMessageRow } from './wireEvents'
 
 /** What a person picks when reporting an agent's reply, in the dialog's

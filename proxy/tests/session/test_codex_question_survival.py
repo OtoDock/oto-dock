@@ -1,11 +1,11 @@
 """A prompt that waits on a person must not cost them their answer.
 
-Live on T1 (2026-08-06): a headless codex session blocked on a held server
-request was reaped by the idle sweep (which only looked at
-``last_activity``); answering afterwards resolved an event whose waiter was
-gone, and the app-server answer write blew up on a closed transport
-(``RuntimeError: … <WriteUnixTransport closed=True …>``) as an unhandled task
-exception. The answer vanished and the turn never resumed.
+The failure: a headless codex session blocked on a held server request was
+reaped by the idle sweep (which only looked at ``last_activity``); answering
+afterwards resolved an event whose waiter was gone, and the app-server answer
+write blew up on a closed transport (``RuntimeError: … <WriteUnixTransport
+closed=True …>``) as an unhandled task exception. The answer vanished and the
+turn never resumed.
 
 Three seams pinned here:
   * the idle sweep spares a session with a pending prompt (an approval the

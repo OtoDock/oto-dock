@@ -1,17 +1,13 @@
-import { Fragment, useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useAgentInfo, useUpdateAgent, useDeleteAgent, useDelegationTargets, useSetDelegationTargets, useExecutionLayers, useSetDefaultForNewUsers, useKnowledgeAttachments, useKnowledgeLibraries, useSetKnowledgeLibrary, useAttachKnowledgeLibrary, useDetachKnowledgeLibrary, useAgentFiles, useAgentUsers, AgentUpdateError, type AgentInfo, type AgentUser, type SharedOnlySwitchResult, type KnowledgeLibrary } from '../../api/agents'
-import { LOCAL_LABEL, placePhrase, useRemoteMachines } from '../../api/remoteMachines'
-import { PAIRING_SCOPE, TARGET_LOCAL, isLocalTarget } from '../../lib/placement'
-import { MACHINE_STATE, machineStateWord } from '../../lib/status/machine'
+import { useRemoteMachines } from '../../api/remoteMachines'
+import { TARGET_LOCAL } from '../../lib/placement'
 import { useDepartments } from '../../api/departments'
-import { wiringSentence } from '../../lib/kinds/department'
 import { useAuth } from '../../contexts/AuthContext'
 import { useFlag } from '../../hooks/useFlag'
 import { ROLE, allowedOnSharedOnly, canManageAgent, isAdmin as isPlatformAdmin, isCreatorOrAbove, roleLabel, type AgentRole } from '../../lib/permissions'
-import InvokedForm from '../../components/common/InvokedForm'
-import { tierMarkText, tierTitle } from '../../lib/tiers'
 import { toastError } from '../../lib/http/apiJson'
 import {
   type VisibilityMode,
@@ -26,34 +22,36 @@ import {
 } from '../../lib/visibility'
 import StrongConfirmModal from '../../components/StrongConfirmModal'
 import AgentUpdateModal from '../../components/AgentUpdateModal'
-import { engineLabel, hasLocalProviders, isCoding, orderedEngines, runsInteractive, runsRemote, vendorBadge } from '../../lib/engines'
-import { coerceEffort, effortLabel, effortLadder, offeredEffortLevels, type EffortListing } from '../../lib/engines/effort'
+import { engineLabel, orderedEngines, runsInteractive } from '../../lib/engines'
+import { coerceEffort, effortLadder, offeredEffortLevels, type EffortListing } from '../../lib/engines/effort'
 import Switch from '../../components/ui/Switch'
 import Button from '../../components/ui/Button'
 import { Input, Select } from '../../components/ui/Field'
 import InfoTip from '../../components/ui/InfoTip'
 import { SaveState, SettingRow } from '../../components/ui/SettingsControls'
+import { useDialogs } from '../../components/ui/dialogs'
 import { useSaveState } from '../../hooks/useSaveState'
-import { BADGE_BASE, BADGE_TONE, CARD, CARD_BORDERED, FIELD, FIELD_BORDER, FIELD_REGULAR } from '../../components/ui/classes'
+import { CARD, CARD_BORDERED, FIELD, FIELD_BORDER, FIELD_REGULAR } from '../../components/ui/classes'
 import { MemorySection } from './AgentConfig.memory'
 import { HistorySection } from './AgentConfig.history'
 import { ExternalIdentitiesSection } from './AgentConfig.outside'
 import { ToolLimitsSection } from './AgentConfig.limits'
 import { TeamAccountSwitch } from './AgentConfig.teamAccount'
+import { moveQuestion } from '../../lib/departmentMove'
 import { knowledgeFolders } from '../../lib/layout/knowledgeFolders'
-import FolderTree from '../../components/common/FolderTree'
 import { COLOR_PRESETS } from './AgentConfig.presets'
+import { libKey } from './AgentConfig.libraries'
+import { EngineRows } from './AgentConfig.engines'
+import { DepartmentRow } from './AgentConfig.department'
+import { ModelRows } from './AgentConfig.model'
+import { DelegationTargetsCard } from './AgentConfig.delegation'
+import { SharedKnowledgeCard } from './AgentConfig.knowledge'
+import { StopSharingDialog } from './AgentConfig.stopSharing'
+import { PersonaRow } from './AgentConfig.persona'
 
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
-
-// Attachment identity key — agent slugs never contain spaces, so the
-// space join is unambiguous even when a subdir does.
-const libKey = (source: string, subdir: string) => `${source}\u0000${subdir}`
-// The mirror path a library lands at on its consumers.
-const libMountPath = (source: string, subdir: string) =>
-  subdir ? `knowledge/shared/${source}/${subdir}/` : `knowledge/shared/${source}/`
 
 export default function AgentConfig() {
   const { name } = useParams<{ name: string }>()
@@ -74,6 +72,7 @@ export default function AgentConfig() {
   const { data: layers } = useExecutionLayers()
   const { data: machines } = useRemoteMachines()
   const { data: departments } = useDepartments()
+  const dialogs = useDialogs()
   const queryClient = useQueryClient()
 
   const isAdmin = isPlatformAdmin(user)
@@ -254,8 +253,14 @@ export default function AgentConfig() {
   // TOGETHER (a lone id would leave the agent half-assigned). On success the
   // server recompiles department membership + delegation edges, so refetch
   // both feeds.
+  // The agent's new department asks first when it shares apps.
   const saveDepartment = useCallback(
-    (deptId: string, levelId: string) => {
+    async (deptId: string, levelId: string) => {
+      const question = moveQuestion(
+        { slug: name!, displayName: info?.display_name || name!, departmentId },
+        (departments ?? []).find((d) => d.id === deptId),
+      )
+      if (question && !(await dialogs.confirm(question))) return
       setDepartmentId(deptId)
       setDepartmentLevelId(levelId)
       void run('department', () => updateAgent.mutateAsync(
@@ -268,7 +273,7 @@ export default function AgentConfig() {
         revert: back((i) => { setDepartmentId(i.department_id || ''); setDepartmentLevelId(i.department_level_id || '') }),
       })
     },
-    [name, updateAgent, queryClient, run, back],
+    [name, info?.display_name, departmentId, departments, dialogs, updateAgent, queryClient, run, back],
   )
 
   // Folder picker feed for the share form: the agent's knowledge/ subtree,
@@ -449,8 +454,7 @@ export default function AgentConfig() {
   // without one has nothing to run interactively, so the control is hidden
   // (mirrors the resolver + back-end gate). The engine intersection matters:
   // a local model served by two engines is listed under both, which used to
-  // show the control on an agent whose only engine has no TUI (live-hit
-  // 2026-09-07).
+  // show the control on an agent whose only engine has no TUI.
   const defaultModelIsCliLayer = !!defaultModel && enabledEngines.some(e =>
     runsInteractive(e) && e.models.some(m => m.value === defaultModel)
   )
@@ -544,69 +548,6 @@ export default function AgentConfig() {
     setRenamingSubdir(null)
     setShareError('')
   }
-  const shareForm = shareFormOpen && (
-    <InvokedForm onCancel={closeShareForm} fallback={shareButtonRef} className="flex flex-col gap-2">
-      {(close) => (
-        <>
-          {renamingSubdir !== null ? (
-            // Rename keeps the (source, subdir) identity — show the
-            // locked folder instead of the picker.
-            <div className="px-3 py-1.5 text-sm font-mono rounded-control bg-surface-muted text-secondary">
-              {renamingSubdir ? `knowledge/${renamingSubdir}/` : 'The whole knowledge/ folder'}
-            </div>
-          ) : (
-            // Folder picker: the agent's knowledge tree, browsed and picked
-            // like the workspace list.
-            <FolderTree
-              label="Library subfolder"
-              rows={[{ path: '', depth: 0 }, ...shareFolders]}
-              rootLabel="Whole knowledge folder"
-              selected={(path) => librarySubdirDraft === path}
-              onPick={setLibrarySubdirDraft}
-              refusal={(path) => {
-                const overlap = shareOverlap(path)
-                return overlap ? `Overlaps the shared library “${overlap}”` : null
-              }}
-              tag={(path) => (shareOverlap(path) ? 'shared' : null)}
-            />
-          )}
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <Input
-              value={libraryNameDraft}
-              maxLength={64}
-              onChange={(e) => setLibraryNameDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && libraryNameDraft.trim()
-                    && (renamingSubdir !== null || !shareOverlap(librarySubdirDraft))) {
-                  shareLibrary(librarySubdirDraft.trim().replace(/^\/+|\/+$/g, ''), libraryNameDraft.trim(), close)
-                }
-              }}
-              placeholder="Name this library, e.g. Brand Guidelines"
-              aria-label="Library name"
-              className="flex-1"
-            />
-            <div className="flex gap-2">
-              <Button
-                variant="primary" size="xs"
-                onClick={() => shareLibrary(librarySubdirDraft.trim().replace(/^\/+|\/+$/g, ''), libraryNameDraft.trim(), close)}
-                disabled={!libraryNameDraft.trim()
-                  || (renamingSubdir === null && shareOverlap(librarySubdirDraft) !== null)}
-              >
-                {renamingSubdir !== null ? 'Rename' : 'Share'}
-              </Button>
-              <Button size="xs" onClick={() => close(closeShareForm)}>
-                Cancel
-              </Button>
-            </div>
-          </div>
-          {shareError && (
-            <p className="text-xs text-status-danger-fg">{shareError}</p>
-          )}
-        </>
-      )}
-    </InvokedForm>
-  )
-
   return (
     <div className="space-y-6">
       {isReadOnly && (
@@ -629,7 +570,7 @@ export default function AgentConfig() {
           <span>
             <strong>Version {info.template_update.catalog_version}</strong> of this agent's template is available
             {info.template_update.installed_version ? `, and you have ${info.template_update.installed_version}` : ''}.
-            {!info.template_update.compat_ok ? ' It needs a newer OtoDock.' : ' What you changed stays. The update shows what it replaces before it runs.'}
+            {!info.template_update.compat_ok ? ' It needs a newer OtoDock.' : ' What you changed stays. The update shows what it changes before it runs.'}
           </span>
           <Button
             variant="primary" size="xs"
@@ -714,6 +655,7 @@ export default function AgentConfig() {
               </span>
             </div>
           )}
+          {canManage && name && info?.community_template && <PersonaRow name={name} />}
 
           {/* Description */}
           <div className="flex flex-col gap-2">
@@ -771,342 +713,55 @@ export default function AgentConfig() {
             </div>
           </div>
 
-          {/* Execution Path */}
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-medium text-primary">
-                  AI Engines
-                  <InfoTip label="AI Engines">The engines this agent may run on. Each person's chats, the chats delegated from them and their own tasks use their own engine among these.</InfoTip>
-                  <SaveState state={stateOf('execution_paths')} />
-                </p>
-              </div>
-            </div>
-            {/* Click-to-toggle cards (like the visibility options) — full-width,
-                mobile-friendly, with a provider badge per engine. The cards
-                are an allowlist: a person's own account may serve any of
-                them, so none is locked. The platform gate is on the DEFAULT
-                engine alone (the server refuses a move of it onto an engine
-                the platform pool lacks). */}
-            <div className="space-y-2">
-              {orderedEngines(layers).map((engine) => {
-                const path = engine.name
-                const badge = vendorBadge(engine)
-                const label = engineLabel(engine)
-                const checked = executionPaths.includes(path)
-                // `!== false` so a loading list or an older proxy (field
-                // absent) never shows the hint by guess.
-                const configured = engine.configured !== false
-                const localOnly = localOnlyEngines.includes(path)
-                return (
-                  <Fragment key={path}>
-                  <button
-                    type="button"
-                    disabled={isReadOnly}
-                    onClick={() => {
-                      let next: string[]
-                      if (checked) {
-                        next = executionPaths.filter(p => p !== path)
-                        if (next.length === 0) return // at least one required
-                      } else {
-                        next = [...executionPaths, path]
-                      }
-                      setExecutionPaths(next)
-                      setExecutionPath(next[0])
-                      // Reset model if it's not available in any selected engine.
-                      const allModels = next.flatMap(p => layers?.[p]?.models || [])
-                      if (!allModels.some((m: { value: string }) => m.value === defaultModel)) {
-                        setDefaultModel('')
-                        save('default_model', '')
-                      }
-                      save('execution_paths', next, back((i) => {
-                        setExecutionPaths(i.execution_paths || (i.execution_path ? [i.execution_path] : []))
-                        setExecutionPath(i.execution_path || '')
-                      }))
-                    }}
-                    className={`w-full flex items-start gap-2.5 rounded-control border px-3 py-2 text-left transition-colors ${
-                      checked ? 'border-subtle bg-action-subtle' : 'border-subtle hover:bg-surface-hover'
-                    } ${isReadOnly ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-                  >
-                    <span className={`mt-0.5 w-4 h-4 shrink-0 rounded-sm border flex items-center justify-center ${
-                      checked ? 'bg-action border-action text-action-fg' : 'border-strong'
-                    }`}>
-                      {checked && (
-                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                        </svg>
-                      )}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="flex items-center gap-1.5 flex-wrap">
-                        {badge && (
-                          <span className="text-3xs font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded-sm bg-surface-muted text-secondary">
-                            {badge}
-                          </span>
-                        )}
-                        <span className="text-sm font-medium text-primary">{label}</span>
-                      </span>
-                      {!isCoding(engine) && (
-                        <span className="block text-xs text-tertiary mt-0.5">
-                          Supporting engine: fewer tools, faster replies.
-                        </span>
-                      )}
-                      {!configured && (
-                        <span className="block text-xs text-status-warning-fg mt-0.5">
-                          No platform subscription. The agent&apos;s own tasks cannot use it. People with their own account can.
-                          {isAdmin ? ' Connect one in Setup, AI Engines.' : ''}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                  {/* The local-only rule, a row of its own below a checked
-                      card (the card is a button): only on an engine that
-                      declares a local provider, never on Claude Code's. */}
-                  {checked && hasLocalProviders(engine) && (
-                    <div className="flex items-center gap-2 pl-9 pr-2 -mt-0.5">
-                      <Switch
-                        checked={localOnly}
-                        disabled={isReadOnly}
-                        aria-labelledby={`local-only-${path}`}
-                        onChange={(on) => {
-                          const next = on
-                            ? [...localOnlyEngines, path]
-                            : localOnlyEngines.filter(p => p !== path)
-                          setLocalOnlyEngines(next)
-                          save('local_only_engines', next, back((i) => setLocalOnlyEngines(i.local_only_engines || [])))
-                        }}
-                      />
-                      <span id={`local-only-${path}`} className="text-xs text-secondary">Only allow local models</span>
-                      <InfoTip label="Only allow local models">On this engine the agent runs only models from a local model server. A subscription or an API key is not used here.</InfoTip>
-                      <SaveState state={stateOf('local_only_engines')} />
-                    </div>
-                  )}
-                  </Fragment>
-                )
-              })}
-            </div>
-          </div>
+          <EngineRows
+            back={back}
+            defaultModel={defaultModel}
+            executionPaths={executionPaths}
+            executionTarget={executionTarget}
+            isAdmin={isAdmin}
+            isReadOnly={isReadOnly}
+            layers={layers}
+            localOnlyEngines={localOnlyEngines}
+            machines={machines}
+            primaryEngine={primaryEngine}
+            remoteMachinesAvailable={remoteMachinesAvailable}
+            save={save}
+            setDefaultModel={setDefaultModel}
+            setExecutionPath={setExecutionPath}
+            setExecutionPaths={setExecutionPaths}
+            setExecutionTarget={setExecutionTarget}
+            setLocalOnlyEngines={setLocalOnlyEngines}
+            stateOf={stateOf}
+            targetMachine={targetMachine}
+          />
 
-          {/* Execution Target — admins only. Non-admins can't set a remote
-              target (backend enforces admin + admin-paired on save), so the
-              control is hidden rather than shown-then-rejected. Also hidden
-              when this build ships without the remote-machines feature. */}
-          {isAdmin && remoteMachinesAvailable && (
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <div>
-              <p className="text-sm font-medium text-primary">
-                Execution Target
-                {runsRemote(primaryEngine) && (
-                  <InfoTip label="Execution Target">
-                    {`Where this agent runs: ${placePhrase(TARGET_LOCAL, '')} or a remote machine`}
-                  </InfoTip>
-                )}
-                <SaveState state={stateOf('execution_target')} />
-              </p>
-              {!runsRemote(primaryEngine) && (
-                <p className="text-xs text-tertiary">
-                  {`This engine always runs on ${placePhrase(TARGET_LOCAL, '')}`}
-                </p>
-              )}
-            </div>
-            {/* Mobile: the select takes the full row (min-w-0 lets it shrink
-                below its widest option) and the status badge wraps BELOW it;
-                from sm: up the badge sits beside an auto-width select. */}
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              {!runsRemote(primaryEngine) ? (
-                <span className="text-sm text-tertiary">{LOCAL_LABEL}</span>
-              ) : (
-                <Select
-                  value={executionTarget}
-                  onChange={e => {
-                    setExecutionTarget(e.target.value)
-                    save('execution_target', e.target.value, back((i) => setExecutionTarget(i.execution_target || TARGET_LOCAL)))
-                  }}
-                  className="sm:w-auto sm:max-w-xs"
-                >
-                  <option value={TARGET_LOCAL}>{LOCAL_LABEL}</option>
-                  {(machines ?? []).filter(m => m.pairing_scope === PAIRING_SCOPE.ADMIN).map(m => (
-                    <option key={m.id} value={m.id}>
-                      {m.status === MACHINE_STATE.ONLINE ? m.name : `${m.name}, ${machineStateWord(m.status)}`}
-                    </option>
-                  ))}
-                </Select>
-              )}
-              {!isLocalTarget(executionTarget) && (
-                <span className={`${BADGE_BASE} ${
-                  targetMachine?.status === MACHINE_STATE.ONLINE
-                    ? BADGE_TONE.success
-                    : BADGE_TONE.warning
-                }`}>
-                  {targetMachine ? machineStateWord(targetMachine.status) : 'unknown'}
-                </span>
-              )}
-            </div>
-          </div>
-          )}
+          <DepartmentRow
+            assignedDept={assignedDept}
+            canAssignDepartment={canAssignDepartment}
+            departmentId={departmentId}
+            departmentLevelId={departmentLevelId}
+            departments={departments}
+            isReadOnly={isReadOnly}
+            saveDepartment={saveDepartment}
+            stateOf={stateOf}
+          />
 
-          {/* Department — admins + creators only (backend 403s everyone
-              else; hidden rather than shown-then-rejected, like the
-              Execution Target row). Both ids always save together in one
-              PATCH via saveDepartment. */}
-          {canAssignDepartment && (
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <div>
-              <p className="text-sm font-medium text-primary">
-                Department
-                {!assignedDept && (
-                  <InfoTip label="Department">
-                    Auto-wires delegation within the department, following its delegation mode and reach.
-                  </InfoTip>
-                )}
-                <SaveState state={stateOf('department')} />
-              </p>
-              {assignedDept && (
-                <p className="text-xs text-tertiary">{wiringSentence(assignedDept.mode, assignedDept.reach)}</p>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <Select
-                aria-label="Department"
-                value={departmentId}
-                disabled={isReadOnly}
-                onChange={(e) => {
-                  const deptId = e.target.value
-                  if (!deptId) {
-                    // Unassign: both ids clear together (backend contract).
-                    saveDepartment('', '')
-                    return
-                  }
-                  // Picking a department auto-picks its top level (rank
-                  // order) so the pair is always complete in one PATCH.
-                  const dept = (departments ?? []).find((d) => d.id === deptId)
-                  const firstLevel = [...(dept?.levels ?? [])].sort((a, b) => a.rank - b.rank)[0]
-                  saveDepartment(deptId, firstLevel?.id || '')
-                }}
-                className="max-w-max sm:w-auto"
-              >
-                <option value="">None</option>
-                {/* The departments this person may place an agent in (the
-                    server's answer), and the one it is in already. */}
-                {(departments ?? []).filter((d) => d.can_place !== false || d.id === departmentId).map((d) => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </Select>
-              {departmentId && (
-                <Select
-                  aria-label="Level"
-                  value={departmentLevelId}
-                  disabled={isReadOnly || assignedDept?.can_place === false}
-                  onChange={(e) => saveDepartment(departmentId, e.target.value)}
-                  className="max-w-max sm:w-auto"
-                >
-                  {[...((departments ?? []).find((d) => d.id === departmentId)?.levels ?? [])]
-                    .sort((a, b) => a.rank - b.rank)
-                    .map((l) => (
-                      <option key={l.id} value={l.id}>{l.name}</option>
-                    ))}
-                </Select>
-              )}
-            </div>
-          </div>
-          )}
-
-          {/* Default Model */}
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <div>
-              <p className="text-sm font-medium text-primary">
-                Default Model
-                <InfoTip label="Default Model">Model used when no override is set</InfoTip>
-                <SaveState state={stateOf('default_model')} />
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <Select
-                value={defaultModel}
-                onChange={(e) => {
-                  setDefaultModel(e.target.value)
-                  save('default_model', e.target.value, back((i) => setDefaultModel(i.default_model || '')))
-                }}
-                className="sm:w-auto sm:max-w-xs"
-              >
-                <option value="">{autoModel ? `Auto: ${autoModel.label}` : 'Auto'}</option>
-                {modelGroups.map(g => (
-                  <optgroup key={g.path} label={g.label}>
-                    {g.models.map(m => (
-                      <option key={m.value} value={m.value} title={m.tier || m.good_at ? tierTitle(m.tier, m.tier_label, m.good_at) : undefined}>
-                        {m.label}{m.tier ? `  ${tierMarkText(m.tier)}` : ''}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </Select>
-            </div>
-          </div>
-
-          {/* Default Session Mode (Interactive CLI) — only when the
-              default model runs on an engine with a native TUI (its
-              descriptor's supports_interactive_pty), and only when the
-              platform-wide interactive kill-switch is on. Manager-gated
-              server-side (PATCH /v1/agents requires manage). */}
-          {defaultModelIsCliLayer && interactiveTerminalEnabled && (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-              <div>
-                <p className="text-sm font-medium text-primary">
-                  Default Session Mode
-                  <InfoTip label="Default Session Mode">
-                    How new chats and tasks start: the normal way, or in the
-                    Interactive terminal
-                  </InfoTip>
-                  <SaveState state={stateOf('default_execution_mode')} />
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Select
-                  value={defaultExecutionMode || '-p'}
-                  onChange={(e) => {
-                    const v = e.target.value as 'interactive' | '-p'
-                    setDefaultExecutionMode(v)
-                    save('default_execution_mode', v, back((i) => setDefaultExecutionMode(i.default_execution_mode || '')))
-                  }}
-                  className="max-w-max sm:w-auto"
-                >
-                  <option value="-p">Normal, without a terminal</option>
-                  <option value="interactive">Interactive terminal</option>
-                </Select>
-              </div>
-            </div>
-          )}
-
-          {/* Default Effort — the options are the enabled engines' declared
-              ladder as the chosen model's provider takes it (lib/effort);
-              nothing renders until the catalog has answered. No cost warning
-              on Ultra by design — Codex's own TUI communicates quota impact,
-              and Claude's equivalent carries none either. */}
-          {offeredEfforts.length > 0 && (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-              <div>
-                <p className="text-sm font-medium text-primary">
-                  Default Effort
-                  <InfoTip label="Default Effort">Thinking effort level</InfoTip>
-                  <SaveState state={stateOf('default_effort')} />
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Select
-                  value={shownEffort || 'high'}
-                  onChange={(e) => {
-                    setDefaultEffort(e.target.value)
-                    save('default_effort', e.target.value, back((i) => setDefaultEffort(i.default_effort || '')))
-                  }}
-                  className="max-w-max sm:w-auto"
-                >
-                  {offeredEfforts.map(level => (
-                    <option key={level} value={level}>{effortLabel(level)}</option>
-                  ))}
-                </Select>
-              </div>
-            </div>
-          )}
+          <ModelRows
+            autoModel={autoModel}
+            back={back}
+            defaultExecutionMode={defaultExecutionMode}
+            defaultModel={defaultModel}
+            defaultModelIsCliLayer={defaultModelIsCliLayer}
+            interactiveTerminalEnabled={interactiveTerminalEnabled}
+            modelGroups={modelGroups}
+            offeredEfforts={offeredEfforts}
+            save={save}
+            setDefaultEffort={setDefaultEffort}
+            setDefaultExecutionMode={setDefaultExecutionMode}
+            setDefaultModel={setDefaultModel}
+            shownEffort={shownEffort}
+            stateOf={stateOf}
+          />
 
           {/* Visibility & workspace — the four modes (collaborative × default
               scope). Replaces the old Default-Scope dropdown + Internal toggle;
@@ -1274,343 +929,55 @@ export default function AgentConfig() {
       <HistorySection name={name!} />
 
 
-      {/* Delegation Targets */}
-      {delegationData && delegationData.available.length > 0 && (
-        <div className={`${CARD} p-4`}>
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <p className="text-xs font-semibold text-secondary uppercase">
-                Delegation Targets
-                <InfoTip label="Delegation Targets">
-                  Agents this agent can delegate tasks and send files to. This agent's autonomous runs can also read a target's activity. Meetings follow each user's access instead.
-                </InfoTip>
-                <span className="normal-case tracking-normal"><SaveState state={stateOf('delegation_targets')} /></span>
-              </p>
-            </div>
-          </div>
-          {/* Checkbox-style cards — same pattern as the AI Engines selection. */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {delegationData.available.map((agent) => {
-              // Department-compiled edge → locked row: checked + disabled,
-              // annotated with its source department. Never part of the PUT.
-              const compiled = compiledByTarget.get(agent.name)
-              const selected = selectedTargets.has(agent.name)
-              if (compiled) {
-                return (
-                  <button
-                    key={agent.name}
-                    type="button"
-                    disabled
-                    title="Wired by the department, managed automatically"
-                    className="min-w-0 flex items-center gap-2.5 rounded-control border px-3 py-2 text-left border-subtle bg-action-subtle cursor-not-allowed opacity-60"
-                  >
-                    <span className="w-4 h-4 shrink-0 rounded-sm border flex items-center justify-center bg-action border-action text-action-fg">
-                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                      </svg>
-                    </span>
-                    <span
-                      className="w-5 h-5 rounded-full shrink-0 flex items-center justify-center text-on-solid text-3xs font-bold"
-                      style={{ backgroundColor: agent.color || 'var(--color-accent-agent-fill)' }}
-                    >
-                      {agent.name.charAt(0).toUpperCase()}
-                    </span>
-                    <span className="text-sm text-primary truncate">{agent.display_name}</span>
-                    <span className="text-xs text-tertiary italic">via {compiled.department_name}</span>
-                  </button>
-                )
-              }
-              return (
-                <button
-                  key={agent.name}
-                  type="button"
-                  disabled={isReadOnly}
-                  onClick={() => {
-                    // Autosave per toggle (platform convention — same as the
-                    // MCP toggles / policy radios): a selection that only
-                    // LOOKS applied until a Save click gets silently lost.
-                    const next = new Set(selectedTargets)
-                    if (next.has(agent.name)) next.delete(agent.name)
-                    else next.add(agent.name)
-                    setSelectedTargets(next)
-                    void run('delegation_targets', () => setDelegationTargets.mutateAsync(
-                      // Manual set only — compiled targets are filtered even
-                      // if one ever leaks into selectedTargets (defensive;
-                      // the sync effect above already strips them).
-                      { agent: name!, targets: Array.from(next).filter((t) => !compiledByTarget.has(t)) },
-                    ), {
-                      failTitle: 'The delegation targets were not saved',
-                      // Back to the server's truth (manual only).
-                      revert: () => setSelectedTargets(new Set(
-                        delegationData.targets.filter((t) => !compiledByTarget.has(t)),
-                      )),
-                    })
-                  }}
-                  className={`min-w-0 flex items-center gap-2.5 rounded-control border px-3 py-2 text-left transition-colors ${
-                    selected ? 'border-subtle bg-action-subtle' : 'border-subtle hover:bg-surface-hover'
-                  } ${isReadOnly ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-                >
-                  <span className={`w-4 h-4 shrink-0 rounded-sm border flex items-center justify-center ${
-                    selected ? 'bg-action border-action text-action-fg' : 'border-strong'
-                  }`}>
-                    {selected && (
-                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                      </svg>
-                    )}
-                  </span>
-                  <span
-                    className="w-5 h-5 rounded-full shrink-0 flex items-center justify-center text-on-solid text-3xs font-bold"
-                    style={{ backgroundColor: agent.color || 'var(--color-accent-agent-fill)' }}
-                  >
-                    {agent.name.charAt(0).toUpperCase()}
-                  </span>
-                  <span className="text-sm text-primary truncate">{agent.display_name}</span>
-                </button>
-              )
-            })}
-          </div>
-        </div>
-      )}
+      <DelegationTargetsCard
+        compiledByTarget={compiledByTarget}
+        delegationData={delegationData}
+        isReadOnly={isReadOnly}
+        name={name}
+        run={run}
+        selectedTargets={selectedTargets}
+        setDelegationTargets={setDelegationTargets}
+        setSelectedTargets={setSelectedTargets}
+        stateOf={stateOf}
+      />
 
       {/* External identities — managers; near the end, never the last card
           (Shared Knowledge follows for every manager). */}
       <ExternalIdentitiesSection name={name!} />
 
-      {/* Shared knowledge — promote this agent's knowledge folder as an
-          installation-wide library and/or attach other agents' libraries.
-          Wiring is platform-role territory (admins + creators; backend 403s
-          everyone else); per-agent managers see the state read-only. The GET
-          is manager-tier, so the card is hidden-not-rejected below manager. */}
-      {knowledgeData && (
-        <div className={`${CARD} p-4`}>
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <p className="text-xs font-semibold text-secondary uppercase">
-                Shared Knowledge
-                <span className="normal-case tracking-normal"><SaveState state={stateOf('knowledge')} /></span>
-              </p>
-              <p className="text-xs text-tertiary mt-0.5">
-                Libraries mirror into <span className="font-mono">knowledge/shared/&lt;source&gt;/&lt;folder&gt;/</span> on
-                attached agents. Read-only mirrors are edited on the source agent.
-              </p>
-            </div>
-          </div>
-          <div className="divide-y divide-subtle [&>*]:py-4 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0">
-            {/* Source half — libraries this agent shares (whole folder or
-                disjoint knowledge subfolders, each independent). */}
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                <div>
-                  <p className="text-sm font-medium text-primary">
-                    Shared libraries
-                    <InfoTip label="Shared libraries">
-                      Share this agent's knowledge folder, or some of its subfolders, for other agents to attach
-                    </InfoTip>
-                  </p>
-                </div>
-                {canMutateKnowledge && !shareFormOpen && (
-                  <Button
-                    ref={shareButtonRef} size="xs" className="self-start sm:self-auto"
-                    onClick={() => {
-                      setLibraryNameDraft('')
-                      setLibrarySubdirDraft('')
-                      setRenamingSubdir(null)
-                      setShareError('')
-                      setShareFormOpen(true)
-                    }}
-                  >
-                    Share a folder…
-                  </Button>
-                )}
-              </div>
-              {knowledgeData.libraries.length === 0 && !shareFormOpen && (
-                <p className="text-xs text-tertiary">Nothing shared yet.</p>
-              )}
-              {renamingSubdir === null && shareForm}
-              {knowledgeData.libraries.map((lib) => (
-                <Fragment key={lib.subdir}>
-                  <div className="flex items-center gap-2 rounded-card border border-subtle px-3 py-2">
-                    <span className="flex-1 min-w-0 truncate">
-                      <span className="text-sm text-primary">{lib.name || name}</span>
-                      <span className="text-xs font-mono text-tertiary"> · {lib.subdir ? `${lib.subdir}/` : 'whole folder'}</span>
-                    </span>
-                    {lib.consumers.length > 0 ? (
-                      <span className="hidden sm:flex flex-wrap gap-1.5">
-                        {lib.consumers.map((c) => (
-                          <span
-                            key={c.consumer_agent}
-                            className="text-3xs font-semibold px-1.5 py-0.5 rounded-sm bg-surface-muted text-secondary"
-                          >
-                            {c.consumer_agent} ({c.writable ? 'RW' : 'RO'})
-                          </span>
-                        ))}
-                      </span>
-                    ) : (
-                      <span className="hidden sm:inline text-xs text-tertiary">No consumers</span>
-                    )}
-                    {canMutateKnowledge && (
-                      <>
-                        <button
-                          type="button"
-                          aria-label={`Rename library ${lib.subdir || 'root'}`}
-                          title="Rename this library. Its bulletin file follows the name."
-                          onClick={() => {
-                            setLibraryNameDraft(lib.name)
-                            setLibrarySubdirDraft(lib.subdir)
-                            setRenamingSubdir(lib.subdir)
-                            setShareError('')
-                            setShareFormOpen(true)
-                          }}
-                          className="shrink-0 p-1 rounded-sm text-tertiary hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-                        >
-                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Unshare library ${lib.subdir || 'root'}`}
-                          title="Stop sharing this library"
-                          onClick={() => {
-                            if (lib.consumers.length > 0) setUnshareTarget(lib)
-                            else unshareLibrary(lib.subdir)
-                          }}
-                          className="shrink-0 p-1 rounded-sm text-tertiary hover:text-status-danger-fg hover:bg-status-danger-bg transition-colors cursor-pointer"
-                        >
-                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                          </svg>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                  {renamingSubdir === lib.subdir && shareForm}
-                </Fragment>
-              ))}
-            </div>
-
-            {/* Consumer half — libraries attached to this agent */}
-            <div className="flex flex-col gap-2">
-              <div>
-                <p className="text-sm font-medium text-primary">
-                  Attached libraries
-                  <InfoTip label="Attached libraries">Shared knowledge this agent can read or write</InfoTip>
-                </p>
-              </div>
-              {knowledgeData.attachments.length === 0 && (
-                <p className="text-xs text-tertiary">No libraries attached.</p>
-              )}
-              {knowledgeData.attachments.map((a) => {
-                const key = libKey(a.source_agent, a.subdir)
-                const writable = attachmentWritable[key] ?? a.writable
-                return (
-                  <div key={key} className="flex items-center gap-2 rounded-card border border-subtle px-3 py-2">
-                    {/* Label first, mount path second — libraries shared
-                        before names existed fall back to the agent slug. */}
-                    <span className="flex-1 min-w-0 truncate">
-                      <span className="text-sm text-primary">{a.name || a.source_agent}</span>
-                      <span className="text-xs font-mono text-tertiary"> · {libMountPath(a.source_agent, a.subdir)}</span>
-                    </span>
-                    {canMutateKnowledge ? (
-                      <>
-                        <button
-                          type="button"
-                          aria-label={`Writable ${a.source_agent}${a.subdir ? ` ${a.subdir}` : ''}`}
-                          title={writable
-                            ? 'Writable. This agent edits the shared library directly. Click for read-only.'
-                            : 'Read-only. The library is edited on its source agent. Click to make writable.'}
-                          onClick={() => {
-                            const next = !writable
-                            setAttachmentWritable({ ...attachmentWritable, [key]: next })
-                            void run(`knowledge:${key}`, () => attachKnowledgeLibrary.mutateAsync(
-                              { agent: name!, source_agent: a.source_agent, subdir: a.subdir, writable: next },
-                            ), {
-                              failTitle: 'The library access was not changed',
-                              // Back to the server's truth.
-                              revert: () => setAttachmentWritable(Object.fromEntries(
-                                knowledgeData.attachments.map((x) => [libKey(x.source_agent, x.subdir), x.writable]),
-                              )),
-                            })
-                          }}
-                          className={`shrink-0 px-1.5 py-0.5 rounded-sm text-3xs font-semibold border transition-colors cursor-pointer ${
-                            writable
-                              ? 'border-action bg-action text-action-fg'
-                              : 'border-default text-secondary hover:bg-surface-hover'
-                          }`}
-                        >
-                          {writable ? 'RW' : 'RO'}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Detach ${a.source_agent}${a.subdir ? ` ${a.subdir}` : ''}`}
-                          title="Detach this library and remove its mirror"
-                          onClick={() => {
-                            void run(`knowledge:${key}`, () => detachKnowledgeLibrary.mutateAsync(
-                              { agent: name!, source: a.source_agent, subdir: a.subdir },
-                            ), { failTitle: 'The library was not detached' })
-                          }}
-                          className="shrink-0 p-1 rounded-sm text-tertiary hover:text-status-danger-fg hover:bg-status-danger-bg transition-colors cursor-pointer"
-                        >
-                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                          </svg>
-                        </button>
-                      </>
-                    ) : (
-                      <span className="shrink-0 px-1.5 py-0.5 rounded-sm text-3xs font-semibold bg-surface-muted text-secondary">
-                        {writable ? 'RW' : 'RO'}
-                      </span>
-                    )}
-                  </div>
-                )
-              })}
-              {canMutateKnowledge && attachableLibraries.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2">
-                  {/* Mobile: full-width + min-w-0 so long library labels
-                      ellipsize inside the card instead of widening it. */}
-                  <Select
-                    aria-label="Attach library"
-                    value={attachPick}
-                    onChange={(e) => setAttachPick(e.target.value)}
-                    className="sm:w-auto sm:max-w-xs"
-                  >
-                    <option value="">Attach library…</option>
-                    {attachableLibraries.map((l) => (
-                      <option key={libKey(l.source_agent, l.subdir)} value={JSON.stringify([l.source_agent, l.subdir])}>
-                        {(l.name ? `${l.name} · ` : '') + l.source_agent + (l.subdir ? `/${l.subdir}` : '')}
-                      </option>
-                    ))}
-                  </Select>
-                  <label className="flex items-center gap-1.5 text-xs text-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={attachWritable}
-                      onChange={(e) => setAttachWritable(e.target.checked)}
-                      className="accent-action"
-                    />
-                    Writable
-                  </label>
-                  <Button
-                    disabled={!attachPick}
-                    onClick={() => {
-                      const [pickSource, pickSubdir] = JSON.parse(attachPick) as [string, string]
-                      void run(`knowledge:${libKey(pickSource, pickSubdir)}`, () => attachKnowledgeLibrary.mutateAsync(
-                        { agent: name!, source_agent: pickSource, subdir: pickSubdir, writable: attachWritable },
-                      ).then(() => {
-                        setAttachPick('')
-                        setAttachWritable(false)
-                      }), { failTitle: 'The library was not attached' })
-                    }}
-                  >
-                    Attach
-                  </Button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <SharedKnowledgeCard
+        attachKnowledgeLibrary={attachKnowledgeLibrary}
+        attachPick={attachPick}
+        attachWritable={attachWritable}
+        attachableLibraries={attachableLibraries}
+        attachmentWritable={attachmentWritable}
+        canMutateKnowledge={canMutateKnowledge}
+        closeShareForm={closeShareForm}
+        detachKnowledgeLibrary={detachKnowledgeLibrary}
+        knowledgeData={knowledgeData}
+        libraryNameDraft={libraryNameDraft}
+        librarySubdirDraft={librarySubdirDraft}
+        name={name}
+        renamingSubdir={renamingSubdir}
+        run={run}
+        setAttachPick={setAttachPick}
+        setAttachWritable={setAttachWritable}
+        setAttachmentWritable={setAttachmentWritable}
+        setLibraryNameDraft={setLibraryNameDraft}
+        setLibrarySubdirDraft={setLibrarySubdirDraft}
+        setRenamingSubdir={setRenamingSubdir}
+        setShareError={setShareError}
+        setShareFormOpen={setShareFormOpen}
+        setUnshareTarget={setUnshareTarget}
+        shareButtonRef={shareButtonRef}
+        shareError={shareError}
+        shareFolders={shareFolders}
+        shareFormOpen={shareFormOpen}
+        shareLibrary={shareLibrary}
+        shareOverlap={shareOverlap}
+        stateOf={stateOf}
+        unshareLibrary={unshareLibrary}
+      />
 
       {/* What the agent may use: the last card, collapsed; managers only. */}
       <ToolLimitsSection name={name!} />
@@ -1644,32 +1011,12 @@ export default function AgentConfig() {
         />
       )}
 
-      {/* Un-promote confirmation — only when consumers are attached: the
-          server detaches them all and tears their mirror subtrees down
-          (sibling libraries are untouched; v1 warns, never blocks). */}
-      {unshareTarget && (
-        <StrongConfirmModal
-          title={`Stop sharing "${unshareTarget.name || name}"?`}
-          description={
-            <>
-              Un-sharing this library
-              {unshareTarget.subdir ? <> (<span className="font-mono">{unshareTarget.subdir}/</span>)</> : null}
-              {' '}detaches every attached agent and removes their mirrors:{' '}
-              <strong>
-                {unshareTarget.consumers.map((c) => c.consumer_agent).join(', ')}
-              </strong>
-              . Their sessions lose the shared folder at next start.
-            </>
-          }
-          confirmWord="CONFIRM"
-          confirmLabel="Stop sharing"
-          onCancel={() => setUnshareTarget(null)}
-          onConfirm={() => {
-            unshareLibrary(unshareTarget.subdir)
-            setUnshareTarget(null)
-          }}
-        />
-      )}
+      <StopSharingDialog
+        name={name}
+        setUnshareTarget={setUnshareTarget}
+        unshareLibrary={unshareLibrary}
+        unshareTarget={unshareTarget}
+      />
 
       {/* Shared-only flip confirmation. Existing chats are never deleted; only
           which chats a user sees changes (one shared list ↔ per-user lists). */}

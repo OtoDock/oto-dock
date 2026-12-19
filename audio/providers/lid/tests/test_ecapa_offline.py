@@ -51,7 +51,7 @@ def test_the_model_file_is_the_one_the_thresholds_were_set_against():
     that re-runs the benchmark, never a silent replacement."""
     with open(ecapa.default_model_path(), "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()
-    assert digest == "5a9d5daa8a7aba4d1aec92db603377db0443f6869ce8a6cbc339252690190c9d"
+    assert digest == "c0e87719758a29d8b2b3347c1226631fa15567d1fd7c6bd7c5a9e3fc8fcdafe7"
 
 
 def test_an_input_shorter_than_the_graphs_padding_is_padded_not_raised_on():

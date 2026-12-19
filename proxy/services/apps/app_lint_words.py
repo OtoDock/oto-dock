@@ -23,7 +23,7 @@ import re
 from html.parser import HTMLParser
 from itertools import islice
 
-from services.apps.app_lint import (
+from services.apps.app_lint_text import (
     MAX_BODY_SCANS,
     MAX_CANDIDATES,
     MAX_READS,

@@ -13,9 +13,9 @@ The engines' config-dir builders (core/layers/<x>/config_dir.py) create and popu
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
-import re
 import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -126,6 +126,28 @@ def mcp_sandbox_mounts(manifests: Iterable[McpManifest]) -> list[SandboxMount]:
     return mounts
 
 
+def mcp_tool_dirs(manifests: Iterable[McpManifest]) -> list[str]:
+    """The tool folders a session binds: each stdio tool's own folder, named
+    under the resolved tools root, plus every interpreter folder
+    (``mcps/.uv-python``, no secrets) once any is bound. An HTTP tool runs
+    outside the session and gets none. The render skips a folder its host
+    lacks: the session may run on a machine whose folders are its own."""
+    from services.mcp.mcp_manifest_types import is_stdio_transport
+    root = app_config.MCPS_DIR.resolve()
+    dirs: dict[str, None] = {}
+    for m in manifests:
+        if not is_stdio_transport(m.server.transport):
+            continue
+        try:
+            dirs[str(root / Path(m.mcp_dir).relative_to(app_config.MCPS_DIR))] = None
+        except ValueError:
+            dirs[str(m.mcp_dir)] = None
+    if dirs:
+        from services.mcp import mcp_installer
+        dirs.update(dict.fromkeys(str(d) for d in mcp_installer.interpreter_dirs(root)))
+    return list(dirs)
+
+
 @dataclass(frozen=True)
 class Mount:
     """One decided entry of the role mount table: the host directory ``host``
@@ -178,7 +200,7 @@ class SandboxConfig:
     # which stays human-manager-only. Computed by resolve_task_identity
     # from the dynamic task's creator; False everywhere else.
     knowledge_rw: bool = False
-    # The judge profile (CHECKS.md "The judge profile"): every row of the
+    # The judge profile: every row of the
     # table this identity would get, flipped read-only after it is built —
     # the CLI's own state dirs (.claude / .codex) excepted,
     # since the CLI writes its session there. /config never mounts for a
@@ -208,13 +230,16 @@ class SandboxConfig:
     # A session that runs from its own scratch engine home instead of its
     # scope's (the wrap-up, the agent's own phone line; ``own_engine_home``):
     # that home's .claude and .codex at /caller/.claude and /caller/.codex, its
-    # config dir there, and the agent scope's own engine state masked. The
-    # line also has the agent's shared memory masked.
+    # config dir there, and the agent scope's own engine state masked.
     engine_home: str = ""
     # The session's own home (``core/sandbox/session_home``), its host path,
     # bound back in writable over the masked ``own`` folder (``describe``);
     # "" for every sandbox that is not a session running from one.
     session_home: str = ""
+    # A session with no home of its own runs from its engine folder,
+    # ``host_claude_dir``: what its engine reads there is its own, so that
+    # folder takes no store masks (``_store_masks``).
+    runs_from_store: bool = False
     # Attached knowledge libraries: ``(source_slug, subdir, writable)`` per
     # row of knowledge_library_attachments (``subdir == ''`` = whole-folder
     # share). Mirrors are real dirs inside THIS agent's knowledge tree
@@ -241,7 +266,7 @@ class SandboxConfig:
     #                    Docker-MCP container IPs + enabled homelab MCP targets).
     net_forwards: list[str] = field(default_factory=list)
     net_allow_hosts: list[str] = field(default_factory=list)
-    # App servers (services/apps/app_sandbox.py, APPS.md): an explicit mount
+    # App servers (services/apps/app_sandbox.py): an explicit mount
     # table that REPLACES the role table above (the release copy read-only
     # at /app, the app's data directory read-write at /app/data, the Bun
     # binary), a cwd of /app, one inbound splice "hostport:port" so the
@@ -472,8 +497,9 @@ class SandboxBuilder:
             # wrap-up after a conversation, the person's (or its scratch).
             return EXTERNAL_SANDBOX_HOME
         if not username:
-            # Agent-scoped task
-            return layout.V_WORKSPACE
+            # The agent scope of a mode with no shared space binds no
+            # /workspace, and bwrap cannot enter a folder it does not bind.
+            return layout.V_WORKSPACE if self.cfg.mount_shared else _render.SESSION_HOME
         # All user roles (viewer / manager / admin)
         return layout.virtual_user_root(username)
 
@@ -510,7 +536,8 @@ class SandboxBuilder:
             # writes can precede the system dirs), then the system dirs only
             # (a user home isn't mounted).
             "PATH": f"{cfg_dir}/{scd.WRAPPER_DIR}:{scd.SANDBOX_PATH}",
-            "HOME": "/tmp",  # CLI needs a writable HOME for temp files
+            # The CLI needs a writable HOME: the private /tmp, where the render lays the start-up files.
+            "HOME": _render.SESSION_HOME,
             # Where git's credential helper and the wrappers live, and the
             # interpreter that runs them (the same resolved path the hook
             # commands name): the git entries the resolver writes expand
@@ -544,7 +571,7 @@ class SandboxBuilder:
 
     def _hook_file_binds(self, mounts: list[Mount]) -> list[Mount]:
         """A read-only bind of each hook script and the stdio interceptor
-        (``session_config_dir.HOOK_SCRIPTS``), and of the file that names the
+        (``session_config_dir.BOUND_SCRIPTS``), and of the file that names the
         hooks (``settings.json`` in a ``.claude`` dir, ``hooks.json`` in a
         ``.codex`` dir), over its copy in every CLI state dir the table
         leaves read-write: the session's own ``.claude``/``.codex`` (a
@@ -565,9 +592,8 @@ class SandboxBuilder:
         also takes the null device, read-only, over its instruction file
         names (``_shared_text_masks``)."""
         from core.sandbox.session_config_dir import (
-            _INTERCEPTOR_SRC,
+            BOUND_SCRIPTS,
             HOOK_FILE_OF_STATE_DIR,
-            HOOK_SCRIPTS,
             WRAPPER_DIR,
         )
 
@@ -586,7 +612,7 @@ class SandboxBuilder:
                 dirs.append(m.sandbox)
             elif m.sandbox == layout.V_WORKSPACE:
                 dirs.extend(f"{m.sandbox}/{sub}" for sub in state)
-        names = (*HOOK_SCRIPTS, _INTERCEPTOR_SRC.name)
+        names = BOUND_SCRIPTS
         binds: list[Mount] = []
         for d in dict.fromkeys(dirs):
             c = cover(d)
@@ -599,15 +625,18 @@ class SandboxBuilder:
             host_dir = root.joinpath(*rel.split("/")) if rel else root
             if os.path.realpath(host_dir) != str(host_dir):
                 continue
+            own = self.cfg.runs_from_store and os.path.realpath(self.cfg.host_claude_dir) == str(host_dir)
+            store_masks = [] if own else self._store_masks(self._agent_root_real(), host_dir, d)
             files = [host_dir / name
                      for name in (*names, HOOK_FILE_OF_STATE_DIR[d.rsplit("/", 1)[-1]])]
             files = [f for f in files
                      if f.is_file() and not f.is_symlink() and os.path.realpath(f) == str(f)]
-            if not files:
+            if not files and not store_masks:
                 continue
             if c.sandbox != d:
                 binds.append(Mount(str(host_dir), d, True))
             binds.extend(Mount(str(f), f"{d}/{f.name}", False) for f in files)
+            binds.extend(store_masks)
             binds.extend(self._shared_text_masks(self._agent_root_real(), host_dir, d))
             # The command wrappers' directory sits first on the session's
             # PATH: read-only as a whole, so nothing can be added beside
@@ -618,6 +647,73 @@ class SandboxBuilder:
                     and os.path.realpath(wrappers) == str(wrappers)):
                 binds.append(Mount(str(wrappers), f"{d}/{WRAPPER_DIR}", False))
         return binds
+
+    @staticmethod
+    def _store_masks(root: Path, host_dir: Path, d: str) -> list[Mount]:
+        """What a session in a home must not find in its scope's folder (each
+        engine's ``store_leftovers``), read-only in every sandbox over a
+        scope's engine folder (the agent's ``workspace`` one or a person's),
+        so no sandbox leaves there a file another session's engine reads as
+        its project's: the file itself, read-only, over a name an engine reads
+        there (made with its neutral content when there is none: the null
+        device cannot be read through a bind, which an engine takes for a
+        broken settings file), the null device over a name no engine reads. A
+        folder of a session's own (an outside caller's, a scratch one) is not
+        a scope's and takes none, nor does the folder a session with no home
+        runs from (``SandboxConfig.runs_from_store``). Every mount point is
+        made beneath ``root`` with no link followed."""
+        from core.sandbox.session_config_dir import engine_store_leftovers
+        from services.infra import safe_fs
+        if host_dir.is_symlink() or not host_dir.is_dir():
+            return []
+        try:
+            base = safe_fs.rel_under(host_dir, root)
+        except OSError:
+            return []
+        parts = base.split("/")
+        if not ((len(parts) == 2 and parts[0] == layout.WORKSPACE)
+                or (len(parts) == 3 and parts[0] == layout.USERS)):
+            return []
+        masks: list[Mount] = []
+        for name, neutral in engine_store_leftovers().get(parts[-1], ()):
+            if neutral is not None:
+                SandboxBuilder._ready_neutral_file(root, f"{base}/{name}", neutral.encode())
+                source = str(host_dir / name)
+            else:
+                SandboxBuilder._ready_mask_point(root, f"{base}/{name}")
+                source = os.devnull
+            point = host_dir / name
+            if point.is_file() and not point.is_symlink():
+                masks.append(Mount(source, f"{d}/{name}", False))
+        return masks
+
+    @staticmethod
+    def _ready_neutral_file(root: Path, rel: str, data: bytes) -> None:
+        """A store's file that holds ``data`` when no session should leave
+        another content there: anything that is not a regular file is
+        removed first, and so is a file with a second name on the disk (the
+        mask would show what the other name holds), then the file is made
+        with ``data`` if none is there (an existing one is the start's to
+        neutralize). Never blocking; a refusal leaves the name as it is."""
+        from services.infra import safe_fs
+        try:
+            st = safe_fs.lstat_beneath(root, rel)
+        except OSError:
+            st = None
+        if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+            with contextlib.suppress(OSError):
+                if stat.S_ISDIR(st.st_mode):
+                    safe_fs.rmtree_beneath(root, rel)
+                else:
+                    safe_fs.unlink_beneath(root, rel)
+            st = None
+        if st is None:
+            with contextlib.suppress(OSError):
+                fd = safe_fs.open_beneath(root, rel, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
 
     @staticmethod
     def _shared_text_masks(root: Path, host_dir: Path, d: str) -> list[Mount]:
@@ -705,7 +801,8 @@ class SandboxBuilder:
 
         `/config/` is **owner-only** — editor + viewer don't see it at all.
         Config shapes agent BEHAVIOR (prompt, MCP wiring, auto-loaded
-        context). That's owner curation, not workspace collaboration.
+        context). That's owner curation, not workspace collaboration. Its
+        ``checks`` folder is read-only for every role (``_config_mounts``).
 
         Kernel-level enforcement is the single source of truth for file
         access — sidesteps Codex's hook bypass for non-Bash tools. The
@@ -718,7 +815,7 @@ class SandboxBuilder:
         mounts: list[Mount] = []
         if self.cfg.app_mounts is not None:
             # An app server: its own table, no workspace, no users, no
-            # config (APPS.md "The app sandbox").
+            # config.
             return list(self.cfg.app_mounts)
         role = self.cfg.role
         username = self.cfg.username
@@ -834,7 +931,7 @@ class SandboxBuilder:
                 # knowledge RW, /config deliberately NOT mounted).
                 mounts.append(Mount(f"{agent_dir}/{layout.KNOWLEDGE}", layout.V_KNOWLEDGE, True))
                 if config_visible:
-                    mounts.append(Mount(f"{agent_dir}/{layout.CONFIG}", layout.V_CONFIG, True))
+                    mounts.extend(self._config_mounts(agent_root_real))
                 # Read-only library mirrors stay kernel-RO under the RW
                 # parent — one nested bind per library SUBTREE.
                 for _src, _subdir, _writable in lib_attachments:
@@ -850,14 +947,11 @@ class SandboxBuilder:
                 sandbox=f"{layout.V_KNOWLEDGE}/{layout.CREDENTIALS_DIR}"))
             if self.cfg.engine_home:
                 # The agent's own phone line: its scratch engine home at
-                # /caller, the agent scope's own engine state and its shared
-                # memory masked (anyone who dials acts as the agent).
+                # /caller and the agent scope's own engine state masked.
                 mounts.append(Mount(self.cfg.engine_home, EXTERNAL_SANDBOX_HOME, False))
                 mounts.extend(_engine_state_mounts(agent_root_real, Path(self.cfg.engine_home)))
                 if roles.can_edit(role):
                     mounts.extend(self._agent_state_masks(agent_root_real))
-                mounts.extend(self._credentials_mask(
-                    agent_root_real, layout.KNOWLEDGE, "memory", sandbox=f"{layout.V_KNOWLEDGE}/memory"))
             return self._apply_read_only(mounts)
 
         # User-scope MOUNT — the session has its own personal dir. The dir
@@ -900,7 +994,7 @@ class SandboxBuilder:
         # /config — owner-tier only (the agent's behavior layer). Hoisted out of
         # the role branch so Personal-only managers (no shared dirs) still get it.
         if config_visible:
-            mounts.append(Mount(f"{agent_dir}/{layout.CONFIG}", layout.V_CONFIG, True))
+            mounts.extend(self._config_mounts(agent_root_real))
 
         # Shared workspace + knowledge — present only when the agent's mode
         # offers the agent scope. Personal-only (``mount_shared=False``) omits
@@ -940,6 +1034,18 @@ class SandboxBuilder:
                                     _mirror_dest(_src, _subdir), False))
 
         return self._apply_read_only(mounts)
+
+    @staticmethod
+    def _config_mounts(agent_root_real: Path) -> list[Mount]:
+        """``/config`` read-write, with the agent's checks folder
+        (``services/checks/documents.py``) bound read-only over it: a check
+        changes only through a card in the chat or the agent's Checks page,
+        and the next evaluation reads what that folder holds. The folder is
+        made first with no link followed (bwrap binds no missing source)."""
+        from services.checks.documents import CHECKS_DIR_NAME
+        checks = _mkdirs_held(agent_root_real, layout.CONFIG, CHECKS_DIR_NAME)
+        return [Mount(str(agent_root_real / layout.CONFIG), layout.V_CONFIG, True),
+                Mount(str(checks), f"{layout.V_CONFIG}/{CHECKS_DIR_NAME}", False)]
 
     def _credentials_mask(
         self, agent_root_real: Path, *rel_parts: str, sandbox: str,
@@ -1015,7 +1121,7 @@ class SandboxBuilder:
 
     def _apply_read_only(self, mounts: list[Mount]) -> list[Mount]:
         """The judge profile: the identity's table with every row read-only
-        except the CLI state dirs (CHECKS.md). A no-op for every other
+        except the CLI state dirs. A no-op for every other
         session."""
         if not self.cfg.read_only:
             return mounts
@@ -1116,47 +1222,32 @@ from core.sandbox.session_config_dir import (  # noqa: F401
 # ---------------------------------------------------------------------------
 
 def mcp_dir_binds_from_config(mcp_config_path: str | Path | None) -> list[str]:
-    """Derive the MCP dirs a session's sandbox must bind from its MCP config.
-
-    Scans the session's generated MCP config (JSON for CLI/Direct, TOML for
-    Codex — a plain-text prefix scan works for both) for paths under
-    ``MCPS_DIR`` and returns the unique existing ``mcps/<category>/<name>``
-    roots. Deriving from the CONFIG (not the registry) makes the mount set
-    exactly what the session will spawn: force-included MCPs (meetings-mcp)
-    are covered, credential-/context-excluded ones are not. ``mcps/.uv-python``
-    (shared uv-fetched interpreters some venvs symlink into; no secrets) is
-    appended whenever any MCP dir is bound. Any failure returns what was
-    resolved so far — missing dirs just mean that MCP fails to spawn visibly,
-    never a widened mount.
-    """
-    binds: list[str] = []
+    """The tool folders a session binds, read from its generated MCP config:
+    each server key (JSON ``mcpServers``, Codex's ``[mcp_servers.<key>]``)
+    to its installed tool, then that tool's folders (``mcp_tool_dirs``). The
+    config is the source, so a tool the build forced in (meetings-mcp) keeps
+    its folder and one it left out gets none; a folder a value in the config
+    names is never bound. An unreadable config binds nothing."""
     if not mcp_config_path:
-        return binds
+        return []
     try:
         text = Path(mcp_config_path).read_text(encoding="utf-8")
     except OSError:
-        return binds
-    mcps_dir = app_config.MCPS_DIR.resolve()
-    pattern = re.compile(
-        re.escape(str(mcps_dir)) + r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)"
-    )
-    seen: set[str] = set()
-    for m in pattern.finditer(text):
-        # Two plain parts only: a `.` or `..` would name a folder outside
-        # the tools folder (the proxy's own data among them).
-        if {m.group(1), m.group(2)} & {".", ".."}:
-            continue
-        d = str(mcps_dir / m.group(1) / m.group(2))
-        if d not in seen and os.path.isdir(d):
-            seen.add(d)
-            binds.append(d)
-    if binds:
-        # Every interpreter folder, whatever this host's disk holds: the
-        # session may run on a machine whose folders are its own, and the
-        # render skips a source its host lacks.
-        from services.mcp import mcp_installer
-        binds.extend(str(d) for d in mcp_installer.interpreter_dirs(mcps_dir))
-    return binds
+        return []
+    from services.mcp import mcp_manifest_store
+    found = (mcp_manifest_store.get_manifest_by_config_key(k) for k in config_server_keys(text))
+    return mcp_tool_dirs(m for m in found if m is not None)
+
+
+def config_server_keys(text: str) -> list[str]:
+    """The server keys of a session's MCP config, JSON or Codex's TOML."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        from core.layers.codex.app_server_client import mcp_server_names_from_toml
+        return mcp_server_names_from_toml(text)
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return [str(k) for k in servers] if isinstance(servers, dict) else []
 
 
 _STATE_DIR_NAMES = (".claude", ".codex")
@@ -1267,6 +1358,7 @@ def resolve_sandbox_config(
     wrapup_home: str | None = None,
     engine_home: str = "",
     session_home: str = "",
+    runs_from_store: bool = False,
     app_press: bool = False,
     own_copy: bool = False,
 ) -> SandboxConfig:
@@ -1281,7 +1373,8 @@ def resolve_sandbox_config(
     session's picks (``SandboxConfig``); ``wrapup_home`` the wrap-up after a
     conversation's (``None``: not one); ``engine_home`` the scratch engine
     home of a session that does not run from its scope's (``own_engine_home``);
-    ``session_home`` the home a session runs from (``SandboxConfig``);
+    ``session_home`` the home a session runs from and ``runs_from_store``
+    a session with none (``SandboxConfig``);
     ``own_copy`` a session placed on a compute machine on another server,
     whose sandbox opens no tool address (``resolve_sandbox_egress``).
 
@@ -1385,5 +1478,6 @@ def resolve_sandbox_config(
         wrapup_home=wrapup_home,
         engine_home=engine_home or "",
         session_home=session_home or "",
+        runs_from_store=runs_from_store,
         app_press=app_press,
     )

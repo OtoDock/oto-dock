@@ -49,10 +49,11 @@ async def test_remote_reaper_reads_the_cached_timeout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_headless_app_sweep_reads_the_cached_timeout(monkeypatch):
+    import config as app_config
     from core.session import session_state
     from services.apps import headless_exec as hx
     monkeypatch.setattr(session_state, "cached_idle_timeout", AsyncMock(return_value=7))
-    _forbid_on_loop_read(monkeypatch, hx.config)
+    _forbid_on_loop_read(monkeypatch, app_config)
     monkeypatch.setattr(hx, "_pool", {})
     await hx._sweep_once()
     session_state.cached_idle_timeout.assert_awaited_once()

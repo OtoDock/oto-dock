@@ -1,0 +1,204 @@
+{
+ "a .env and a repository": {
+  "detail": "MCP archive must not contain `.env` files. Found: ['.env']. Use `manifest.json` env declarations + DB credentials/instances layer for sensitive values. See https://github.com/OtoDock/community-mcps/blob/main/CONTRIBUTING.md for the env contract.",
+  "files_after": [
+   ".env",
+   ".git/",
+   ".git/HEAD",
+   "manifest.json"
+  ],
+  "refused": 400
+ },
+ "a .env at the root": {
+  "detail": "MCP archive must not contain `.env` files. Found: ['.env']. Use `manifest.json` env declarations + DB credentials/instances layer for sensitive values. See https://github.com/OtoDock/community-mcps/blob/main/CONTRIBUTING.md for the env contract.",
+  "files_after": [
+   ".env",
+   "manifest.json"
+  ],
+  "refused": 400
+ },
+ "a .env folder": {
+  "accepted": {
+   "category": "community",
+   "description": "d",
+   "label": "Node",
+   "name": "char-node",
+   "server": {
+    "args": [
+     "index.js"
+    ],
+    "command": "node",
+    "runtime": "node",
+    "source": "npm:char-node",
+    "transport": "stdio"
+   },
+   "version": "1.0.0"
+  },
+  "files_after": [
+   ".env/",
+   "manifest.json"
+  ]
+ },
+ "a .git file in a subfolder": {
+  "detail": "MCP archive must not contain a repository or a dependency tree (.git, node_modules, venv). Found: ['vendor/x/.git']. The platform installs dependencies itself from `server.source`.",
+  "files_after": [
+   "manifest.json",
+   "vendor/",
+   "vendor/x/",
+   "vendor/x/.git"
+  ],
+  "refused": 400
+ },
+ "a docker folder with a requirements file": {
+  "accepted": {
+   "category": "community",
+   "description": "d",
+   "label": "Dock",
+   "name": "char-dock",
+   "server": {
+    "docker_compose": "docker-compose.yml",
+    "image": "ghcr.io/acme/dock:1",
+    "port": 8080,
+    "runtime": "docker",
+    "source": "docker:dock",
+    "transport": "streamable_http"
+   },
+   "version": "1.0.0"
+  },
+  "files_after": [
+   "Dockerfile",
+   "manifest.json",
+   "requirements.txt"
+  ]
+ },
+ "a lock file that is a link": {
+  "accepted": {
+   "category": "community",
+   "description": "d",
+   "label": "Node",
+   "name": "char-node",
+   "server": {
+    "args": [
+     "index.js"
+    ],
+    "command": "node",
+    "runtime": "node",
+    "source": "npm:char-node",
+    "transport": "stdio"
+   },
+   "version": "1.0.0"
+  },
+  "files_after": [
+   "manifest.json"
+  ]
+ },
+ "a manifest folder": {
+  "detail": "manifest.json not found in MCP folder",
+  "files_after": [
+   "manifest.json/"
+  ],
+  "refused": 400
+ },
+ "a manifest that is a list": {
+  "detail": "manifest.json must hold an object",
+  "files_after": [
+   "manifest.json"
+  ],
+  "refused": 400
+ },
+ "a manifest that is not JSON": {
+  "detail": "Invalid manifest.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+  "files_after": [
+   "manifest.json"
+  ],
+  "refused": 400
+ },
+ "a node folder with lock and config files": {
+  "accepted": {
+   "category": "community",
+   "description": "d",
+   "label": "Node",
+   "name": "char-node",
+   "server": {
+    "args": [
+     "index.js"
+    ],
+    "command": "node",
+    "runtime": "node",
+    "source": "npm:char-node",
+    "transport": "stdio"
+   },
+   "version": "1.0.0"
+  },
+  "files_after": [
+   "index.js",
+   "lib/",
+   "lib/.npmrc",
+   "lib/package-lock.json",
+   "manifest.json"
+  ]
+ },
+ "a python folder with a requirements file": {
+  "accepted": {
+   "category": "community",
+   "description": "d",
+   "label": "Py",
+   "name": "char-py",
+   "server": {
+    "command": "venv/bin/char-py",
+    "runtime": "python",
+    "source": "pypi:char-py",
+    "transport": "stdio"
+   },
+   "version": "1.0.0"
+  },
+  "files_after": [
+   "manifest.json",
+   "server.py",
+   "sub/",
+   "sub/requirements.txt"
+  ]
+ },
+ "a repository": {
+  "detail": "MCP archive must not contain a repository or a dependency tree (.git, node_modules, venv). Found: ['.git']. The platform installs dependencies itself from `server.source`.",
+  "files_after": [
+   ".git/",
+   ".git/HEAD",
+   "manifest.json"
+  ],
+  "refused": 400
+ },
+ "dependency trees": {
+  "detail": "MCP archive must not contain a repository or a dependency tree (.git, node_modules, venv). Found: ['node_modules', 'tools/venv']. The platform installs dependencies itself from `server.source`.",
+  "files_after": [
+   "manifest.json",
+   "node_modules/",
+   "node_modules/x/",
+   "node_modules/x/index.js",
+   "tools/",
+   "tools/venv/",
+   "tools/venv/bin/",
+   "tools/venv/bin/python"
+  ],
+  "refused": 400
+ },
+ "no manifest": {
+  "detail": "manifest.json not found in MCP folder",
+  "files_after": [
+   "README.md"
+  ],
+  "refused": 400
+ },
+ "two deeper .env files": {
+  "detail": "MCP archive must not contain `.env` files. Found: ['a/b/.env', 'config/.env']. Use `manifest.json` env declarations + DB credentials/instances layer for sensitive values. See https://github.com/OtoDock/community-mcps/blob/main/CONTRIBUTING.md for the env contract.",
+  "files_after": [
+   "a/",
+   "a/b/",
+   "a/b/.env",
+   "config/",
+   "config/.env",
+   "manifest.json"
+  ],
+  "refused": 400
+ }
+}

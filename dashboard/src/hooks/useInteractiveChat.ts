@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useLayoutEffect } from 'react'
 import { focusPreludeLine } from '../lib/focus'
-import type { WireImage } from './useDashboardWs'
+import type { WireImage } from './dashboardWs/sends'
 
 // Shared interactive-CLI state + send/warmup routing for the chat surfaces
 // (AgentChat, task chats included). The native TUI runs under a PTY on the backend and
@@ -32,7 +32,7 @@ export function utf8ToB64(s: string): string {
 // followed by a single Enter. The TUI treats the whole block — including embedded
 // newlines — as one pasted unit instead of submitting at the first `\n`, so a
 // multi-line prompt (or our time-stamped prefix below) lands as a single message.
-// Mirrors the backend pty_attachments paste (ws/dashboard.py). Use this for any
+// Mirrors the backend pty_attachments paste (ws/dashboard_chat_send.py). Use this for any
 // ChatInput-sent prompt; raw keystrokes still use utf8ToB64 directly.
 export function ptyPasteB64(text: string): string {
   return utf8ToB64('\x1b[200~' + text + '\x1b[201~\r')
@@ -51,7 +51,7 @@ export function ptyPasteB64(text: string): string {
 // to every ChatInput-sent live prompt (NOT raw terminal keystrokes — those
 // aren't platform prompts). en-US for the date so it's stable regardless of
 // browser locale.
-export function withInteractiveTime(text: string): string {
+export function withInteractiveTime(text: string, agent = ''): string {
   const now = new Date()
   let tzName = 'UTC'
   try {
@@ -70,8 +70,8 @@ export function withInteractiveTime(text: string): string {
   const abs = Math.abs(offMin)
   const offset = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`
   // The viewer-focus line rides as a second prelude when an app is on
-  // screen (APPS.md "Live apps"); the prelude matchers strip both.
-  const focus = focusPreludeLine()
+  // screen; the prelude matchers strip both.
+  const focus = focusPreludeLine(agent)
   return `[Current time: ${date} ${h24} (${h12}) ${tzName} (UTC${offset})]\n\n`
     + (focus ? `${focus}\n\n` : '')
     + text
@@ -248,7 +248,7 @@ export function useInteractiveChat(
   // on the next send. chatId is null on a brand-new chat: then the choice is
   // LOCAL ONLY (the warmup carries execution_mode on the first send) and no
   // frame is sent — a frame without a chat used to be written onto the
-  // connection's previously bound chat (found on T1, 2026-09-20).
+  // connection's previously bound chat.
   const toggle = useCallback((next: boolean, chatId: string | null) => {
     // Write an EXPLICIT mode both ways: turning OFF must persist '-p' (not ''),
     // so it overrides an interactive AGENT default — '' would resolve back to
@@ -355,8 +355,9 @@ export function useInteractiveChat(
       // the photos + types the prompt + Read-tool paths into the PTY; plain text
       // → bracketed paste (the time prefix is multi-line, so a raw `text + \r`
       // would submit at the first newline).
-      if (hasAttachments) ws.sendPtyAttachments(ctx.chatId, withInteractiveTime(text), ctx.images, ctx.files)
-      else ws.sendPtyInput(ctx.chatId, ptyPasteB64(withInteractiveTime(text)), true)
+      const stamped = withInteractiveTime(text, ctx.warmupParams.agentName)
+      if (hasAttachments) ws.sendPtyAttachments(ctx.chatId, stamped, ctx.images, ctx.files)
+      else ws.sendPtyInput(ctx.chatId, ptyPasteB64(stamped), true)
       return 'pty'
     }
     if (interactiveMode && !ctx.sessionId && !ctx.warmingUp) {

@@ -14,7 +14,7 @@ async def test_mcp_autoupdate_gate_reads_off_loop(loop_db_guard, monkeypatch):
     from services.mcp import mcp_autoupdate
     gate_threads: list[int] = []
 
-    def _is_due(now):
+    def _is_due(now, key=mcp_autoupdate.LAST_RUN_KEY):
         gate_threads.append(threading.get_ident())
         return (False, False)   # never due → nothing launched
 

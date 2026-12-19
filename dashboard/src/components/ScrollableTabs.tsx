@@ -12,6 +12,13 @@
  *   - vertical mouse-wheel is translated to horizontal scroll on desktop, and
  *     released back to the page once the row hits an edge
  *
+ * A tab list as a screen reader and a keyboard know it: the row is a named
+ * `tablist`, each tab a `tab` that names its panel (`<idBase>-panel-<id>`,
+ * which the page renders), and only one tab is in the Tab order. Left and
+ * Right move the focus between tabs (wrapping), Home and End go to the ends,
+ * and Enter or Space chooses: each tab loads a page, so a key that only moves
+ * the focus loads nothing.
+ *
  * The tab row of admin Setup.
  */
 
@@ -23,11 +30,16 @@ import {
   useState,
   type ReactNode,
 } from 'react'
+import { tabId, tabPanelId } from './ui/tabIds'
 
 interface ScrollableTabsProps<T extends string> {
   tabs: { id: T; label: ReactNode }[]
   active: T
   onChange: (id: T) => void
+  /** The tab list's name. */
+  label: string
+  /** The prefix of the tabs' and the panels' ids. */
+  idBase: string
   /** Extra classes for the outer track. */
   className?: string
 }
@@ -36,6 +48,8 @@ export function ScrollableTabs<T extends string>({
   tabs,
   active,
   onChange,
+  label,
+  idBase,
   className = '',
 }: ScrollableTabsProps<T>) {
   const rowRef = useRef<HTMLDivElement>(null)
@@ -48,6 +62,10 @@ export function ScrollableTabs<T extends string>({
   const [overflow, setOverflow] = useState(false)
   const [atStart, setAtStart] = useState(true)
   const [atEnd, setAtEnd] = useState(false)
+  // The tab in the Tab order: the chosen one, or the one the arrows reached
+  // while the focus is in the list.
+  const [focused, setFocused] = useState<T | null>(null)
+  const current = focused ?? active
 
   const measure = useCallback(() => {
     const el = rowRef.current
@@ -96,14 +114,33 @@ export function ScrollableTabs<T extends string>({
   // arrows must not move the person off what they were reading.
   useEffect(() => {
     const row = rowRef.current
-    const tab = tabRefs.current.get(active)
+    const tab = tabRefs.current.get(current)
     if (!row || !tab) return
     const r = row.getBoundingClientRect()
     const t = tab.getBoundingClientRect()
     const fade = 20 // the edge fades' w-5
     if (t.left < r.left + fade) row.scrollLeft -= r.left + fade - t.left
     else if (t.right > r.right - fade) row.scrollLeft += t.right - (r.right - fade)
-  }, [active, overflow])
+  }, [current, overflow])
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const at = tabs.findIndex((t) => t.id === current)
+    const to =
+      e.key === 'ArrowRight' ? (at + 1) % tabs.length
+      : e.key === 'ArrowLeft' ? (at - 1 + tabs.length) % tabs.length
+      : e.key === 'Home' ? 0
+      : e.key === 'End' ? tabs.length - 1
+      : -1
+    if (to < 0) return
+    e.preventDefault()
+    const id = tabs[to].id
+    setFocused(id)
+    tabRefs.current.get(id)?.focus({ preventScroll: true })
+  }
+  // The focus left the list: the chosen tab is the one Tab reaches again.
+  const onBlur = (e: React.FocusEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(null)
+  }
 
   const nudge = (dir: -1 | 1) => {
     const el = rowRef.current
@@ -189,7 +226,11 @@ export function ScrollableTabs<T extends string>({
           onPointerCancel={endDrag}
           onPointerLeave={onPointerLeave}
           onClickCapture={onClickCapture}
-          className={`flex gap-1 overflow-x-auto scrollbar-hide select-none ${
+          onKeyDown={onKeyDown}
+          onBlur={onBlur}
+          role="tablist"
+          aria-label={label}
+          className={`flex gap-1 overflow-x-auto scrollbar-hide select-none p-0.5 ${
             overflow ? 'cursor-grab active:cursor-grabbing' : ''
           }`}
         >
@@ -200,8 +241,13 @@ export function ScrollableTabs<T extends string>({
                 if (node) tabRefs.current.set(t.id, node)
                 else tabRefs.current.delete(t.id)
               }}
-              onClick={() => onChange(t.id)}
-              aria-current={active === t.id}
+              type="button"
+              role="tab"
+              id={tabId(idBase, t.id)}
+              aria-selected={active === t.id}
+              aria-controls={tabPanelId(idBase, t.id)}
+              tabIndex={current === t.id ? 0 : -1}
+              onClick={() => { setFocused(null); onChange(t.id) }}
               className={`whitespace-nowrap shrink-0 px-4 py-1.5 text-sm font-medium rounded-control transition-colors ${
                 active === t.id
                   ? 'bg-surface-card text-primary shadow-elevation-1'

@@ -1,0 +1,346 @@
+[
+ {
+  "case": "a person's chat streams",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-manager"
+    ],
+    "chat-s1",
+    "streaming",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a person's chat is ready, no turn holds it",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-manager"
+    ],
+    "chat-s1",
+    "ready",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "ready",
+      "turn_for": null,
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "ready",
+      "turn_for": null,
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s1",
+      "status": "ready",
+      "turn_for": null,
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a Shared-only agent's chat, a turn held",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-admin",
+     "user-manager",
+     "user-viewer2"
+    ],
+    "chat-s2",
+    "streaming",
+    "pool"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s2",
+      "status": "streaming",
+      "turn_for": {
+       "name": "Manager User",
+       "sub": "user-manager"
+      },
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s2",
+      "status": "streaming",
+      "turn_for": {
+       "name": "Manager User",
+       "sub": "user-manager"
+      },
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s2",
+      "status": "streaming",
+      "turn_for": {
+       "name": "Manager User",
+       "sub": "user-manager"
+      },
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s2",
+      "status": "streaming",
+      "turn_for": {
+       "name": "Manager User",
+       "sub": "user-manager"
+      },
+      "type": "chat_status"
+     }
+    ]
+   },
+   "viewer2-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s2",
+      "status": "streaming",
+      "turn_for": {
+       "name": "Manager User",
+       "sub": "user-manager"
+      },
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "the agent's own chat, collaborative agent",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-admin",
+     "user-manager"
+    ],
+    "chat-s3",
+    "streaming",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s3",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s3",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s3",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s3",
+      "status": "streaming",
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "a task run's chat",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-admin",
+     "user-manager"
+    ],
+    "chat-s4",
+    "ready",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s4",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s4",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s4",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s4",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "twice for one chat before a drain",
+  "catalog": [
+   [
+    "sessions",
+    [
+     "user-manager"
+    ],
+    "chat-s5",
+    "streaming",
+    "alpha"
+   ],
+   [
+    "sessions",
+    [
+     "user-manager"
+    ],
+    "chat-s5",
+    "ready",
+    "alpha"
+   ]
+  ],
+  "frames": {
+   "manager-app": {
+    "notify": [
+     {
+      "chat_id": "chat-s5",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "chat_id": "chat-s5",
+      "status": "streaming",
+      "type": "chat_status"
+     },
+     {
+      "chat_id": "chat-s5",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "chat_id": "chat-s5",
+      "status": "ready",
+      "type": "chat_status"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "case": "no chat id",
+  "frames": {}
+ },
+ {
+  "case": "a word that is no phase",
+  "frames": {},
+  "raised": "chat_status carries streaming or ready, not 'idle'"
+ }
+]

@@ -1,4 +1,4 @@
-"""The execution-layer catalog's per-install extras (engine-contract phase 5).
+"""The execution-layer catalog's per-install extras.
 
 ``GET /v1/execution-layers`` serves, beside each engine's descriptor and its
 ``configured`` flag, ``auto_model`` / ``auto_model_label`` — the model an
@@ -195,9 +195,9 @@ class TestResolverFactoring:
         assert rows
         for m in rows:
             subscription_store.update_model(m["id"], enabled=False)
-        with pytest.raises(RuntimeError, match=r"^No enabled model available \(execution_path='codex-cli'\)"):
+        with pytest.raises(RuntimeError, match=r"^No model is turned on in the engine codex-cli\."):
             config.resolve_layer_default_model("codex-cli")
-        with pytest.raises(RuntimeError, match=r"for agent 'x' \(execution_path='codex-cli'\)"):
+        with pytest.raises(RuntimeError, match=r"for agent 'x' in the engine codex-cli\."):
             config.resolve_layer_default_model("codex-cli", agent_name="x")
 
 

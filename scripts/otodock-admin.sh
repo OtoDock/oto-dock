@@ -7,6 +7,7 @@
 #   bash otodock-admin.sh user reset-password you@example.com
 #   bash otodock-admin.sh user reset-password you@example.com --password-stdin
 #   bash otodock-admin.sh user disable-2fa you@example.com [--passkeys]
+#   bash otodock-admin.sh user sign-out-everywhere you@example.com
 #   bash otodock-admin.sh support-info
 #   bash otodock-admin.sh jobs list
 #   bash otodock-admin.sh jobs run recover-bin-reap

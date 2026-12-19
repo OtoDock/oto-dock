@@ -315,7 +315,7 @@ class TestLeadingFeaturesDedupe:
     """Older proxies prepend a bare [features] block to the shipped MCP TOML
     for dashboard chats; the interactive preamble ALREADY declares [features],
     and a duplicate table hard-exits the strict TUI with a blank terminal
-    (root-caused live 2026-07-19: config.toml:13:2 duplicate key)."""
+    (config.toml:13:2 duplicate key)."""
 
     def test_leading_features_block_is_stripped_and_valid(self):
         from satellite.terminal.codex_pty_session import (

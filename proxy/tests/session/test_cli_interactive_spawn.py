@@ -3,9 +3,12 @@
 terminal's TUI argv with the headless flags dropped and TERM set, sharing
 every other flag. DB-free.
 """
+from types import SimpleNamespace
+
 import pytest
 
 from core.layers.cli.spawn import ClaudeSpawn
+from tests._engines import stub_builder
 
 
 def _mk(interactive: bool) -> ClaudeSpawn:
@@ -17,6 +20,7 @@ def _mk(interactive: bool) -> ClaudeSpawn:
         effort="high",
         agent_name="agent",
         interactive=interactive,
+        sandbox_builder=stub_builder(SimpleNamespace(host_claude_dir=None, username="", role="")),
     )
 
 
@@ -32,6 +36,7 @@ def _mk_task(permission_mode: str = "auto") -> ClaudeSpawn:
         interactive=True,
         client_type="task",
         permission_mode=permission_mode,
+        sandbox_builder=stub_builder(SimpleNamespace(host_claude_dir=None, username="", role="")),
     )
 
 
@@ -141,12 +146,15 @@ def _strip_perm_flags(argv):
 
 
 def test_the_satellite_spawns_read_the_platform_settings_only():
-    # The two satellite twins (headless, PTY) carry the same flag; the
-    # satellite suite asserts the headless argv, this reads both files.
+    # The two satellite spawns (headless, PTY) pass the builder's flags, the
+    # platform's own; the satellite suite asserts the headless argv, this
+    # reads both files.
+    from core.layers.cli.cli_start_settings import START_FLAGS
     from tests._paths import REPO_ROOT
+    assert START_FLAGS[START_FLAGS.index("--setting-sources") + 1] == "user"
     for rel in ("satellite/sessions/cli_session.py", "satellite/terminal/pty_session.py"):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert '"--setting-sources", "user"' in text, rel
+        assert "cmd += cli_start_settings.START_FLAGS" in text, rel
 
 
 def test_both_modes_agree_on_shared_tail():
@@ -220,3 +228,15 @@ def test_a_terminal_on_an_api_key_signs_in_through_the_key_helper():
     # A terminal signed in by file carries no helper.
     cmd, _env, _cwd = _mk(True).build_spawn_command()
     assert "--settings" not in cmd
+
+
+@pytest.mark.parametrize("interactive", (False, True), ids=("headless", "terminal"))
+def test_a_spawn_with_no_sandbox_builder_is_refused(interactive):
+    """Every start is a compute machine's, rendered from its description:
+    a spawn assembled with no sandbox builder raises rather than starting
+    the engine from some folder of the platform's own."""
+    bare = ClaudeSpawn(session_id="sess-bare00112233", agent_prompt=None, mcp_config_path=None,
+                       model="claude-opus-5", effort="high", agent_name="agent",
+                       interactive=interactive)
+    with pytest.raises(ValueError, match="no sandbox builder"):
+        bare.build_spawn_command()

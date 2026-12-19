@@ -43,6 +43,7 @@ from websockets.exceptions import ConnectionClosed
 
 from core import background
 from services.media import audio_service, ws_audio_token
+from services.phone.phone_config_seed import DICTATION_MAX_SECONDS
 from storage.pg import run_db
 from ws import wire_events as wire
 
@@ -513,7 +514,7 @@ async def ws_audio_stt_handler(websocket: WebSocket):
             return
 
         user_sub = claims["sub"]
-        max_seconds = int(claims.get("max_seconds", 180))
+        max_seconds = int(claims.get("max_seconds", DICTATION_MAX_SECONDS))
         provider_id = claims.get("provider_id")
         sample_rate = int(init.get("sample_rate", 16000)) or 16000
         # The client-supplied rate feeds BOTH the max_seconds cost cap and the
@@ -734,7 +735,7 @@ async def ws_audio_tts_handler(websocket: WebSocket):
                 if not ok:
                     await websocket.send_json({
                         "type": "error", "code": "rate_limited",
-                        "message": f"TTS character budget exceeded — retry in {retry}s",
+                        "message": f"The speech budget is used up. Try again in {retry} seconds.",
                     })
                     provider.cancel()
                     break

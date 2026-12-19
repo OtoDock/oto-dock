@@ -162,6 +162,50 @@ def test_pin_validation(agent_tree):
         session_state._session_security.pop("sess-nochat", None)
 
 
+def test_a_pinned_example_copy_of_a_text_file_opens_and_reads(agent_tree):
+    """One judge for both doors (``file_io.text_type``): a copy named
+    ``<file>.example`` is pinned as the text file it copies, and the files
+    route the open pin reads gives its text. A bare ``x.example`` names no
+    type, and ``.sample`` or ``.dist`` copies are not taken."""
+    from storage.agents import agent_store
+    agent_store.create_agent(AGENT, "File Pins")
+    _mk_chat(sid=SID_SHARED)
+    workspace = agent_tree / "workspace"
+    (workspace / "config.env.example").write_text("OTODOCK_PORT=8400\n", "utf-8")
+    r = _hook("pin", {"path": "config.env.example"}, sid=SID_SHARED)
+    assert r.status_code == 200, r.text
+    read = client.get(f"/v1/agents/{AGENT}/files/workspace/config.env.example")
+    assert read.status_code == 200, read.text
+    assert read.json() == {"content": "OTODOCK_PORT=8400\n", "encoding": "utf-8"}
+    for name in ("x.example", ".env.example", ".env", "config.env.sample", "config.env.dist", "photo.png.example"):
+        (workspace / name).write_text("A=1\n", "utf-8")
+        refused = _hook("pin", {"path": name}, sid=SID_SHARED)
+        assert refused.status_code == 400 and "pinned" in refused.json()["detail"], name
+        assert client.get(f"/v1/agents/{AGENT}/files/workspace/{name}").status_code == 400, name
+    # A name with no type is told so alone, never with a list that names its
+    # own ending as one a pin shows.
+    for name in (".env", ".env.example", "x.example"):
+        assert _hook("pin", {"path": name}, sid=SID_SHARED).json()["detail"] == (
+            f"'{name}' has no file type, so it cannot be pinned."), name
+    assert _hook("pin", {"path": "photo.png.example"}, sid=SID_SHARED).json()["detail"].startswith(
+        "Only a text file can be pinned, and 'photo.png.example' is not one.")
+
+
+def test_the_dashboard_reads_a_copy_only_as_a_type_the_files_route_reads():
+    """One copy rule on both sides: the Dock's list of the types a
+    ``.example`` copy is read as is the files route's own."""
+    import re
+
+    from api.agents.file_io import TEXT_EXTENSIONS
+    from tests._paths import REPO_ROOT
+    source = REPO_ROOT / "dashboard" / "src" / "lib" / "fileTypes.ts"
+    if not source.is_file():
+        pytest.skip("the dashboard's tree is not in this checkout")
+    block = re.search(r"EXAMPLE_COPY_TYPES = new Set\(\[(.*?)\]\)", source.read_text(), re.S)
+    assert block is not None
+    assert set(re.findall(r"'(\.[a-z0-9]+)'", block.group(1))) == TEXT_EXTENSIONS
+
+
 def test_per_scope_cap_with_repin_exempt(agent_tree):
     _mk_chat(sid=SID_SHARED)
     ws = agent_tree / "workspace"
@@ -196,6 +240,19 @@ def test_unpin_by_path_and_all(agent_tree):
     # Unpin-all clears the scope; a second unpin finds nothing.
     assert _hook("unpin", {}, sid=SID_SHARED).json()["removed"] == 1
     assert _hook("unpin", {}, sid=SID_SHARED).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["workspace/..", ".."])
+def test_an_unpin_that_names_the_agents_own_folder_clears_no_pin(agent_tree, path):
+    """The agent's own folder is no file: its unpin finds no pin, where an
+    empty candidate would clear every pin of the scope."""
+    chat_id = _mk_chat(sid=SID_SHARED)
+    for name in ("a.md", "b.md"):
+        (agent_tree / "workspace" / name).write_text("x", "utf-8")
+        _hook("pin", {"path": name}, sid=SID_SHARED)
+    assert _hook("unpin", {"path": path}, sid=SID_SHARED).status_code == 404
+    left = client.get(f"/v1/chats/{chat_id}/pins").json()["files"]
+    assert sorted(f["rel_path"] for f in left) == ["workspace/a.md", "workspace/b.md"]
 
 
 def test_unpin_resolves_deleted_files(agent_tree):

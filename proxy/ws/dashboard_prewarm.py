@@ -12,20 +12,19 @@ two helpers it takes from there are defined above the point where
 ``ws/dashboard.py`` assembles its mixins.
 """
 
-import asyncio
 import contextlib
 import logging
 import uuid
 
 import config
 from auth.providers import acting_role_of
-from core import placement
+from core import background, placement
 from core.config.config_builder import build_agent_config, release_config_seat
 from core.permission_modes import ASK_MODE
 from core.session import session_kind
-from core.session.session_manager import get_execution_layer, resolve_execution_path
+from core.session.session_manager import get_execution_layer
 from core.session.session_state import get_user_tz, set_session_user_tz
-from services.engines import subscription_pool
+from services.engines import engine_resolution, subscription_pool
 from storage.pg import run_db
 
 # ws/dashboard.py assembles the connection from the mixins at its end, so
@@ -35,7 +34,7 @@ from storage.pg import run_db
 logger = logging.getLogger("otodock")
 
 
-_ROLLBACK_TASKS: set[asyncio.Task] = set()
+ROLLBACK_OWNER = "pre-warmup-rollback"
 
 
 async def _pre_warmup_rollback(sid: str, build, agent_cfg, started: bool, layer) -> None:
@@ -66,9 +65,8 @@ def _built_placement(cfg):
 
 
 def _schedule_pre_warmup_rollback(sid: str, build, agent_cfg, started: bool, layer) -> None:
-    task = asyncio.create_task(_pre_warmup_rollback(sid, build, agent_cfg, started, layer))
-    _ROLLBACK_TASKS.add(task)
-    task.add_done_callback(_ROLLBACK_TASKS.discard)
+    background.spawn(_pre_warmup_rollback(sid, build, agent_cfg, started, layer), name=sid[:8],
+                     owner=ROLLBACK_OWNER, at_stop=background.CANCEL)
 
 
 async def spawn_detached_prewarm(
@@ -91,12 +89,19 @@ async def spawn_detached_prewarm(
     agent_cfg = None
     layer = None
     try:
-        def _path_and_check() -> tuple[str, bool, bool]:
+        def _path_and_check() -> tuple[engine_resolution.Work, bool, bool]:
             from services.remote import remote_status
-            path = resolve_execution_path(agent, "")
-            return path, _model_foreign_to_engine(requested_model, path), remote_status.keeps_beside(agent)
+            work = engine_resolution.engine_of_work(agent, user_sub)
+            return (work, _model_foreign_to_engine(requested_model, work.engine),
+                    remote_status.keeps_beside(agent))
 
-        exec_path, foreign_model, beside = await run_db(_path_and_check)
+        # The person's own AI engine on the agent, the one their first message
+        # takes (``engine_of_work``): a person who holds none gets no pre-warm.
+        work, foreign_model, beside = await run_db(_path_and_check)
+        exec_path = work.engine
+        if not work.held:
+            logger.info("detached pre-warm: skipped (no engine of the person's) agent=%s", agent)
+            return None
         if foreign_model:
             logger.info(
                 "detached pre-warm: skipped (model %s is not a "
@@ -113,7 +118,7 @@ async def spawn_detached_prewarm(
             agent_name=agent, user=user, user_sub=user_sub,
             user_role=role, permission_mode=permission_mode,
             client_type=session_kind.DASHBOARD.name, resume=False,
-            model=requested_model,
+            model=requested_model or work.model,
             execution_path=exec_path,
             session_id=new_sid,
         )
@@ -182,8 +187,8 @@ async def spawn_detached_prewarm(
 def _model_foreign_to_engine(model: str, execution_path: str) -> bool:
     """True when ``model`` is KNOWN to run on other engines only — a
     pre-warm frame can pair the page's model with an engine the resolver
-    then overrides (seen on T1: a Claude model on a Codex pre-warm, which
-    filtered the Codex candidates by the wrong provider and refused). An
+    then overrides (a Claude model on a Codex pre-warm, which would
+    filter the Codex candidates by the wrong provider and refuse). An
     unknown model (custom row, local endpoint) is trusted."""
     if not model or not execution_path:
         return False

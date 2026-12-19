@@ -1,17 +1,24 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ApiError, apiJson, apiOk, withMessage } from '../lib/http/apiJson'
+import { emitAppToast } from '../lib/appToasts'
 import { isRecord } from '../lib/json/guards'
 import { placePhrase } from './remoteMachines'
 import type { McpRuntime } from '../lib/kinds/mcpRuntime'
 import { TARGET_LOCAL } from '../lib/placement'
 import type { DockerStatus, EnableDockerResult } from '../lib/status/docker'
 import type { BearerPending } from './oauth'
+import { detailSentence } from '../lib/http/serverSentence'
 
 export interface ConfigField {
   key: string
   label: string
   input_type: string
   default: string
+  /** Each person can set their own value on their account: the admin's
+   * value is their default, not a limit. */
+  user_overridable?: boolean
+  /** The longer text behind the field's info button. */
+  description?: string
 }
 
 export interface McpSkill {
@@ -118,9 +125,12 @@ export interface McpServer {
   docker_wake_error?: string
   /** It says it is working, so it stays awake this many more minutes at most (0: not held). */
   docker_working_minutes?: number
+  /** The admin's memory limit ("2g"...; "" = the tool's own), the tool's own in MB, and whether the hosting sets it. */
+  docker_mem_limit?: string
+  docker_mem_own?: number
+  docker_mem_forced?: boolean
   agents: string[]
   credential_fields?: { key: string; label: string; input_type: string }[]
-  server_config_fields?: { key: string; label: string; input_type: string }[]
   credential_configured?: boolean
   credential_configured_keys?: string[]
   // App credential (OAuth app credentials managed by admin)
@@ -164,14 +174,21 @@ export interface McpServer {
   tool_filter_regex?: string
 }
 
+/** The admin MCP list's answer: the servers, and the server's own sentence
+ *  while the Docker tools share one network ('' otherwise). */
+interface AdminMcpsAnswer { mcps: McpServer[]; tools_network_notice?: string }
+
+const readAdminMcps = (): Promise<AdminMcpsAnswer> =>
+  apiJson<AdminMcpsAnswer>('/v1/admin/mcps').catch(withMessage('Failed to fetch MCPs'))
+
 export function useAdminMcps() {
-  return useQuery({
-    queryKey: ['admin-mcps'],
-    queryFn: async (): Promise<McpServer[]> => {
-      const data = await apiJson<{ mcps: McpServer[] }>('/v1/admin/mcps').catch(withMessage('Failed to fetch MCPs'))
-      return data.mcps
-    },
-  })
+  return useQuery({ queryKey: ['admin-mcps'], queryFn: readAdminMcps, select: (a): McpServer[] => a.mcps })
+}
+
+/** Admin, MCP Servers' standing line while the Docker tools share one
+ *  network: the server's sentence, read with the list (one request). */
+export function useToolsNetworkNotice(): string {
+  return useQuery({ queryKey: ['admin-mcps'], queryFn: readAdminMcps, select: (a) => a.tools_network_notice ?? '' }).data ?? ''
 }
 
 export interface EnableMcpResult {
@@ -288,6 +305,23 @@ export function useSetKeepRunning() {
   })
 }
 
+/** The sizes an admin may choose for a Docker tool's memory (the server's MEMORY_CHOICES). */
+export const MEMORY_CHOICES = ['2g', '4g', '6g', '8g', '10g', '16g'] as const
+
+export function useSetMemoryLimit() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async ({ name, limit }: { name: string; limit: string }) => {
+      await apiOk(`/v1/admin/mcps/${name}/docker/memory-limit`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit }),
+      }, 'Failed to save the memory limit')
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['admin-mcps'] }),
+  })
+}
+
 export function useDockerAction() {
   const qc = useQueryClient()
   return useMutation({
@@ -299,13 +333,27 @@ export function useDockerAction() {
   })
 }
 
-export function useDeleteMcp() {
+export interface McpRemoval {
+  status: string
+  name: string
+  /** What the admin is told beside a removal that went through: sign-ins
+   *  their service did not confirm it ended, files that stayed. */
+  notes?: string[]
+}
+
+/** Remove an installed MCP or skill package. Its notes show as a toast
+ *  under `removedTitle`, on whatever page the admin is by then. */
+export function useDeleteMcp(removedTitle = 'The tool was removed.') {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: async (name: string) => {
-      return apiJson(`/v1/admin/mcps/${name}`, { method: 'DELETE' }, 'Delete failed')
+    mutationFn: async (name: string) =>
+      apiJson<McpRemoval>(`/v1/admin/mcps/${name}`, { method: 'DELETE' }, 'Delete failed'),
+    onSuccess: (removal) => {
+      if (removal.notes?.length) {
+        emitAppToast({ title: removedTitle, body: removal.notes.join(' '), severity: 'warning' })
+      }
+      return qc.invalidateQueries({ queryKey: ['admin-mcps'] })
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['admin-mcps'] }),
   })
 }
 
@@ -343,8 +391,8 @@ export interface McpSourceChangeResult {
   failed_at?: string
 }
 
-// A community MCP whose catalog source differs from the installed one
-// (proxy COMMUNITY-MARKETPLACE.md "Source changes"): shown until the admin
+// A community MCP whose catalog source differs from the installed one:
+// shown until the admin
 // switches it or the catalog reverts, then as the switch's result until
 // dismissed.
 export interface McpSourceChange {
@@ -372,8 +420,9 @@ export interface McpUpdateInfo {
   // Why an entry exists: a newer package version ('package'), a changed
   // catalog integration manifest ('manifest'), or both; the catalog source
   // moved ('source', a pending switch); a finished switch not yet dismissed
-  // ('switched'); the install is ahead of the catalog ('ahead', no update).
-  reason?: 'package' | 'manifest' | 'both' | 'source' | 'switched' | 'ahead'
+  // ('switched'); the install is ahead of the catalog ('ahead', no update);
+  // a Docker tool's last start found no image ('image': update again).
+  reason?: 'package' | 'manifest' | 'both' | 'source' | 'switched' | 'ahead' | 'image'
   source_change?: McpSourceChange
   // npm/pypi offers: the version the weekly job applies now ("" none) and,
   // while the newest release waits out its first seven days, when it may
@@ -449,7 +498,7 @@ export function automaticUpdateNote(info: McpUpdateInfo, autoUpdateEnabled: bool
 export function isUpdateOffer(info: McpUpdateInfo | undefined): boolean {
   if (!info) return false
   const reason = info.reason ?? 'package'
-  return reason === 'package' || reason === 'manifest' || reason === 'both' || reason === 'source'
+  return reason === 'package' || reason === 'manifest' || reason === 'both' || reason === 'source' || reason === 'image'
 }
 
 // How often the page reads an update job back while one runs.
@@ -604,17 +653,38 @@ export interface McpAutoUpdateRow {
   runtime: string
   old_version: string
   new_version: string
-  status: 'updated' | 'no_change' | 'skipped_in_use' | 'failed' | 'held' | 'needs_approval'
+  status: 'updated' | 'no_change' | 'skipped_in_use' | 'failed' | 'held' | 'needs_approval' | 'waits_for_admin'
   error: string
   trigger: string
   ts: string
 }
 
+/** One line of the update history: what an automatic update changed, or
+ *  why a version waits, for a tool, a skill, an app or an agent. */
+export interface UpdateHistoryLine {
+  ts: string
+  kind: 'tool' | 'skill' | 'app' | 'agent'
+  /** The name a person reads. */
+  name: string
+  from_version: string
+  to_version: string
+  status: McpAutoUpdateRow['status'] | 'waits'
+  /** Why the version waits, or why the update failed. */
+  why: string
+}
+
+export interface McpAutoUpdateLog {
+  runs: McpAutoUpdateRow[]
+  last_run_at: string
+  /** Every kind's lines, newest first. */
+  history?: UpdateHistoryLine[]
+}
+
 export function useMcpAutoUpdateLog() {
   return useQuery({
     queryKey: ['mcp-auto-update-log'],
-    queryFn: async (): Promise<{ runs: McpAutoUpdateRow[]; last_run_at: string }> => {
-      return apiJson<{ runs: McpAutoUpdateRow[]; last_run_at: string }>('/v1/admin/mcps/auto-update-log')
+    queryFn: async (): Promise<McpAutoUpdateLog> => {
+      return apiJson<McpAutoUpdateLog>('/v1/admin/mcps/auto-update-log')
         .catch(withMessage('Failed to fetch auto-update log'))
     },
   })
@@ -653,6 +723,8 @@ export interface SkillInstallResult {
   old_version: string | null
   kind: 'skill'
   has_scripts: boolean
+  /** A line for each skill the install made load when needed (it is too long to load in every chat). */
+  notes?: string[]
 }
 
 // Skill-package zip upload (admin Skills page). Accepts BOTH a platform
@@ -847,7 +919,7 @@ export function useSetAgentMcps() {
           if (isRecord(detail) && Array.isArray(detail.not_visible)) {
             throw new AgentMcpsNotVisibleError(detail.not_visible)
           }
-          throw new Error(String((isRecord(detail) && detail.error) || 'Failed to save agent MCPs'))
+          throw new Error((isRecord(detail) && detailSentence(detail.error)) || 'Failed to save agent MCPs')
         }
         return withMessage('Failed to save agent MCPs')(e)
       })

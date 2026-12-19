@@ -1,0 +1,212 @@
+{
+ "admin": {
+  "body": {
+   "skills": [
+    {
+     "assigned": true,
+     "default_exclude_from": [
+      "task"
+     ],
+     "description": "About char-core-guide.",
+     "enabled": true,
+     "exclude_from": [
+      "task"
+     ],
+     "has_scripts": false,
+     "id": "char-core-guide",
+     "loading": "on_demand",
+     "mcp_label": "Core One",
+     "mcp_name": "char-core",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-explicit-guide.",
+     "enabled": true,
+     "exclude_from": [],
+     "has_scripts": false,
+     "id": "char-explicit-guide",
+     "loading": "on_demand",
+     "mcp_label": "Char Explicit",
+     "mcp_name": "char-explicit",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-pkg-guide.",
+     "enabled": true,
+     "exclude_from": [],
+     "has_scripts": true,
+     "id": "char-pkg-guide",
+     "loading": "always",
+     "mcp_label": "Skill Package",
+     "mcp_name": "char-pkg",
+     "standalone": true
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-guide.",
+     "enabled": true,
+     "exclude_from": [
+      "task",
+      "phone"
+     ],
+     "has_scripts": false,
+     "id": "char-guide",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [
+      "phone"
+     ],
+     "description": "About char-phone-off.",
+     "enabled": true,
+     "exclude_from": [
+      "phone"
+     ],
+     "has_scripts": false,
+     "id": "char-phone-off",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-row-off.",
+     "enabled": false,
+     "exclude_from": [],
+     "has_scripts": false,
+     "id": "char-row-off",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About delegation-guide.",
+     "enabled": true,
+     "exclude_from": [],
+     "has_scripts": false,
+     "id": "delegation-guide",
+     "loading": "always",
+     "mcp_label": "Delegation",
+     "mcp_name": "delegation-mcp",
+     "standalone": false
+    },
+    {
+     "assigned": false,
+     "default_exclude_from": [
+      "external"
+     ],
+     "description": "About char-free-guide.",
+     "enabled": false,
+     "exclude_from": [
+      "external"
+     ],
+     "has_scripts": false,
+     "id": "char-free-guide",
+     "loading": "on_demand",
+     "mcp_label": "Skill Free",
+     "mcp_name": "char-pkg-free",
+     "standalone": true
+    }
+   ]
+  },
+  "status": 200
+ },
+ "other_agent": {
+  "body": {
+   "skills": [
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-guide.",
+     "enabled": true,
+     "exclude_from": [],
+     "has_scripts": false,
+     "id": "char-guide",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [
+      "phone"
+     ],
+     "description": "About char-phone-off.",
+     "enabled": true,
+     "exclude_from": [
+      "phone"
+     ],
+     "has_scripts": false,
+     "id": "char-phone-off",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": true,
+     "default_exclude_from": [],
+     "description": "About char-row-off.",
+     "enabled": true,
+     "exclude_from": [],
+     "has_scripts": false,
+     "id": "char-row-off",
+     "loading": "on_demand",
+     "mcp_label": "Char Tools",
+     "mcp_name": "char-tools",
+     "standalone": false
+    },
+    {
+     "assigned": false,
+     "default_exclude_from": [],
+     "description": "About char-pkg-guide.",
+     "enabled": false,
+     "exclude_from": [],
+     "has_scripts": true,
+     "id": "char-pkg-guide",
+     "loading": "always",
+     "mcp_label": "Skill Package",
+     "mcp_name": "char-pkg",
+     "standalone": true
+    },
+    {
+     "assigned": false,
+     "default_exclude_from": [
+      "external"
+     ],
+     "description": "About char-free-guide.",
+     "enabled": false,
+     "exclude_from": [
+      "external"
+     ],
+     "has_scripts": false,
+     "id": "char-free-guide",
+     "loading": "on_demand",
+     "mcp_label": "Skill Free",
+     "mcp_name": "char-pkg-free",
+     "standalone": true
+    }
+   ]
+  },
+  "status": 200
+ },
+ "viewer": [
+  403,
+  "Manager access required for this agent"
+ ]
+}

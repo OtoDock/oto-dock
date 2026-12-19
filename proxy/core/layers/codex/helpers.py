@@ -51,8 +51,7 @@ LOCAL_MODEL_START_TIMEOUT_S = 180.0
 # rejects the request. A model that sees no tools goes looking for them in the
 # shell (2026-09-06: "the HA tools are not in my function list"; 2026-09-07:
 # placeholder bash commands), so the note tells it the truth for its server —
-# picked by the subscription's provider (``local_provider_note``). See CODEX.md
-# "Local models and MCP tools".
+# picked by the subscription's provider (``local_provider_note``).
 _NOTE_HEADER = "# Tools on this model provider"
 
 _NEVER_WORK_AROUND = (
@@ -155,7 +154,7 @@ def permission_to_sandbox(permission_mode: str, allow_full_fs: bool = False) -> 
     if permission_mode in (DONT_ASK_MODE, UNATTENDED_MODE):
         return "danger-full-access"
     if permission_mode in (PLAN_MODE, JUDGE_MODE):
-        # ``judge`` (CHECKS.md): the same read-only sandbox, without the
+        # ``judge``: the same read-only sandbox, without the
         # plan collaboration mode — the session answers, it does not plan.
         return "read-only"
     if permission_mode == AUTO_REVIEW_MODE:
@@ -184,17 +183,25 @@ def permission_to_sandbox(permission_mode: str, allow_full_fs: bool = False) -> 
 # alone reports the blocked call instead of asking to cross, which is what
 # the note below is for.
 
-#: The Codex config key of the box's network switch, for the terminal's ``-c``.
-BOX_NETWORK_KEY = "sandbox_workspace_write.network_access"
-
-
-_BOX_NOTE_HEADER = "# Network in your shell"
-#: What a Codex session reads about its box, on every placement. Inside the
-#: box a command that needs a host fails, and a model left alone reports the
+_BOX_NOTE_HEADER = "# Your shell"
+#: The shell note's paragraph on bash, the same words for Claude Code, whose
+#: spawn names the same bash (``SHELL_NOTE``).
+SHELL_PARAGRAPH = """On Linux and macOS each command you run is handed to bash, whatever shell
+your environment names (on macOS it is bash 3.2: write a default as
+`"${x:-none}"`, with no quotes inside its braces). Write commands for bash,
+and call a program that another shell's own files set up (a zsh function,
+an alias, `conda activate`) by its path."""
+#: What a Codex session reads about its shell, on every placement: the
+#: permission gate hands each command to bash (``codex_start_settings.root_bash``),
+#: so a model writes for bash whatever shell Codex names, and calls a
+#: program another shell's own files set up by its path. Its box: inside it
+#: a command that needs a host fails, and a model left alone reports the
 #: failure instead of asking to cross. Asked for, the crossing is judged.
 #: Once, so a host that is down is not asked for twice. Worded for every
 #: mode (Don't Ask has no box), so a mode change mid-session leaves it right.
 BOX_NETWORK_NOTE = f"""{_BOX_NOTE_HEADER}
+
+{SHELL_PARAGRAPH}
 
 In some modes your shell commands run in a sandbox with no network. When a
 command fails there because it cannot reach a host (a `git push`, `gh`,
@@ -205,25 +212,25 @@ it. The request is reviewed, and the command then runs with the network.
 If it fails again, say so."""
 
 
-def with_box_network_note(system_prompt: str) -> str:
-    """The session's text of a Codex session: the system prompt followed by
-    the note on its shell's network (appended once)."""
+#: What a Claude Code session reads about its shell: its spawn names the same
+#: bash (``cli_start_settings.spawn_env``), and its box is the platform's.
+SHELL_NOTE = f"{_BOX_NOTE_HEADER}\n\n{SHELL_PARAGRAPH}"
+
+
+def with_note(system_prompt: str, note: str) -> str:
+    """The system prompt followed by ``note``, appended once: found by the
+    note's own text, never by a heading a persona could hold too."""
     prompt = system_prompt or ""
-    if _BOX_NOTE_HEADER in prompt:
+    if note in prompt:
         return prompt
     head = prompt.rstrip() + "\n\n" if prompt.strip() else ""
-    return head + BOX_NETWORK_NOTE + "\n"
+    return head + note + "\n"
 
 
-def tui_box_network_flags() -> list[str]:
-    """The Codex terminal's switch for its box's network: off, in every
-    mode, as a chat's turn sends it (``build_sandbox_policy``). In a
-    terminal the platform's hook does not judge a command at all (it defers
-    everything above the read tier to the terminal's own prompt, and Codex's
-    hook only prints a refusal), and Codex asks only when a command crosses
-    its box. Off, the terminal's own prompt judges the crossing. Said
-    outright, so a resumed thread never keeps another answer."""
-    return ["-c", f"{BOX_NETWORK_KEY}=false"]
+def with_box_network_note(system_prompt: str) -> str:
+    """The session's text of a Codex session: the system prompt followed by
+    the note on its shell and its shell's network, once."""
+    return with_note(system_prompt, BOX_NETWORK_NOTE)
 
 
 # ---------------------------------------------------------------------------
@@ -242,9 +249,9 @@ def tui_box_network_flags() -> list[str]:
 # orchestration (the model proactively spawns parallel sub-agent workstreams;
 # codex-rs sends the API the model's multi-agent effort — "max" on the
 # retired 5.6 Terra and GPT-6 and 5.6 Sols, "xhigh" on the 6.1 and 6.2 Sols,
-# GPT-6.1 Terra and both Astras — and flips MultiAgentMode::Proactive). It is
+# GPT-6.1 Terra and the Astras — and flips MultiAgentMode::Proactive). It is
 # offered per-model in the dashboard (supports_ultra — GPT-6.2 Sol, GPT-6.1
-# Terra and GPT-6.2 Astra; OpenAI's own manifest caps Luna at "max") and clamps to the
+# Terra and GPT-6.3 Astra; OpenAI's own manifest caps Luna at "max") and clamps to the
 # model's ceiling everywhere else, so a stored "ultra" can never reach a
 # model/CLI that rejects it. It complements the platform's own delegation
 # feature: delegate coordinates OtoDock sessions, ultra parallelizes WITHIN
@@ -267,15 +274,15 @@ _EFFORT_TO_CODEX: dict[str, str] = {
 # that are MODEL_SUCCESSORS keys ("gpt-5.6" covers 5.6 Sol, Luna and Terra):
 # a pin can still name one (a custom re-add the boot walk leaves alone, a
 # live session adopted before its row remaps, a pin written after the boot),
-# and it keeps its ceiling. Codex 0.169.1 still serves every one of them
-# (both Astras, the 6.2, 6.1, 6 and 5.6 Sols, 6.1 and 5.6 Terra low…max +
-# ultra, GPT-6 Luna and 5.6 Luna low…max). An id that is neither leaves its
-# tuple.
-_MAX_EFFORT_MODEL_PREFIXES = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna",
-                              "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6", "gpt-6-sol")
-_ULTRA_EFFORT_MODEL_PREFIXES = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra",
-                                "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra",
-                                "gpt-6-sol")
+# and it keeps its ceiling. Codex 0.177.4 still serves every one of them
+# (the 6.3, 6.2 and 6 Astras, the 6.2, 6.1, 6 and 5.6 Sols, 6.1 and 5.6
+# Terra low…max + ultra, GPT-6 Luna and 5.6 Luna low…max). An id that is
+# neither leaves its tuple.
+_MAX_EFFORT_MODEL_PREFIXES = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
+                              "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6", "gpt-6-sol")
+_ULTRA_EFFORT_MODEL_PREFIXES = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra",
+                                "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol",
+                                "gpt-5.6-terra", "gpt-6-sol")
 
 
 def map_effort_to_codex(effort: str, model: str = "") -> str:
@@ -342,7 +349,7 @@ def api_key_auth_json(api_key: str) -> dict:
 
 def will_retry(params) -> bool:
     """Whether Codex retries the error an ``error`` notification reports.
-    The flag sits at the params' top level (0.156.1 to 0.166.0 schema); older builds
+    The flag sits at the params' top level (0.156.1 to 0.177.4 schema); older builds
     nested it in ``error``."""
     if not isinstance(params, dict):
         return False

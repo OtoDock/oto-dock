@@ -1,0 +1,263 @@
+{
+ "a task owner": [],
+ "nobody's": [],
+ "the owner on every agent": [
+  {
+   "agent": "agent-else",
+   "id": "c-elsewhere",
+   "last_response_at": "2026-10-01T10:00:05+00:00",
+   "title": "Elsewhere",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:05+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-pinned",
+   "last_response_at": null,
+   "title": "Pinned",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:04+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-gamma",
+   "last_response_at": null,
+   "title": "Gamma",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-delta",
+   "last_response_at": "2026-10-01T10:00:03+00:00",
+   "title": "Delta budget",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-beta",
+   "last_response_at": "2026-10-01T10:00:02+00:00",
+   "title": "Beta notes",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:02+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-alpha",
+   "last_response_at": "2026-10-01T10:00:01+00:00",
+   "title": "Alpha budget review",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner on every agent, pages of two": [
+  [
+   "c-elsewhere",
+   "c-pinned"
+  ],
+  [
+   "c-gamma",
+   "c-delta"
+  ],
+  [
+   "c-beta",
+   "c-alpha"
+  ],
+  []
+ ],
+ "the owner on the agent": [
+  {
+   "agent": "agent-char",
+   "id": "c-pinned",
+   "last_response_at": null,
+   "title": "Pinned",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:04+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-gamma",
+   "last_response_at": null,
+   "title": "Gamma",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-delta",
+   "last_response_at": "2026-10-01T10:00:03+00:00",
+   "title": "Delta budget",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-beta",
+   "last_response_at": "2026-10-01T10:00:02+00:00",
+   "title": "Beta notes",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:02+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-alpha",
+   "last_response_at": "2026-10-01T10:00:01+00:00",
+   "title": "Alpha budget review",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner, after a tied row": [
+  {
+   "agent": "agent-char",
+   "id": "c-beta",
+   "last_response_at": "2026-10-01T10:00:02+00:00",
+   "title": "Beta notes",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:02+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-alpha",
+   "last_response_at": "2026-10-01T10:00:01+00:00",
+   "title": "Alpha budget review",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner, below the editor": [
+  {
+   "agent": "agent-char",
+   "id": "c-pinned",
+   "last_response_at": null,
+   "title": "Pinned",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:04+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-gamma",
+   "last_response_at": null,
+   "title": "Gamma",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-delta",
+   "last_response_at": "2026-10-01T10:00:03+00:00",
+   "title": "Delta budget",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-beta",
+   "last_response_at": "2026-10-01T10:00:02+00:00",
+   "title": "Beta notes",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:02+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-alpha",
+   "last_response_at": "2026-10-01T10:00:01+00:00",
+   "title": "Alpha budget review",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner, one row": [
+  {
+   "agent": "agent-char",
+   "id": "c-pinned",
+   "last_response_at": null,
+   "title": "Pinned",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:04+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner, pinned": [
+  {
+   "agent": "agent-char",
+   "id": "c-pinned",
+   "last_response_at": null,
+   "title": "Pinned",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:04+00:00",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "id": "c-gamma",
+   "last_response_at": null,
+   "title": "Gamma",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:03+00:00",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "the owner, pinned by another": [],
+ "the pool": [
+  {
+   "agent": "agent-char",
+   "id": "p-worker",
+   "last_response_at": null,
+   "title": "Pool worker",
+   "unread": false,
+   "updated_at": "2026-10-01T10:00:02+00:00",
+   "user_sub": "agent::agent-char"
+  },
+  {
+   "agent": "agent-char",
+   "id": "p-plain",
+   "last_response_at": "2026-10-01T10:00:04+00:00",
+   "title": "Pool plain",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "agent::agent-char"
+  }
+ ],
+ "the pool, after a cursor": [
+  {
+   "agent": "agent-char",
+   "id": "p-plain",
+   "last_response_at": "2026-10-01T10:00:04+00:00",
+   "title": "Pool plain",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "agent::agent-char"
+  }
+ ],
+ "the pool, below the editor": [
+  {
+   "agent": "agent-char",
+   "id": "p-plain",
+   "last_response_at": "2026-10-01T10:00:04+00:00",
+   "title": "Pool plain",
+   "unread": true,
+   "updated_at": "2026-10-01T10:00:01+00:00",
+   "user_sub": "agent::agent-char"
+  }
+ ]
+}

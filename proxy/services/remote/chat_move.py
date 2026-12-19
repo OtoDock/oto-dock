@@ -35,13 +35,14 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from auth import roles
 from core import drain, placement
+from core.session import background_leash, turn_holder
 from services.remote import chat_targets, machine_away
 from storage import move_schema
 
@@ -81,16 +82,22 @@ class MoveRefused(Exception):
     """A move refused; the message is the sentence the person sees."""
 
 
+class WorkRuns(MoveRefused):
+    """Refused while the agent runs background work in the chat (rule M3)."""
+
+
 @dataclass(frozen=True)
 class Asker:
     """Who asks for a move: their sub, their effective role on the chat's
-    agent, whether they are a platform admin, and the session that asks
-    when no person does (a task run moving its own chat)."""
+    agent, whether they are a platform admin, the session that asks when no
+    person does (a task run moving its own chat), and ``cap``, the role a
+    session built below its person's role keeps ("" for none)."""
 
     sub: str
     role: str
     platform_admin: bool
     session_id: str = ""
+    cap: str = ""
 
 
 #: The progress frames' pace: a frame when the copy moved this many points of
@@ -177,8 +184,10 @@ def home_user_of(chat: dict, person: chat_targets.RunPerson) -> str:
         from core.config.task_config_builder import rewarm_task_identity
         ident = rewarm_task_identity(cid, agent)
         return ident.username if ident else ""
+    from core.session.visibility import lane_scope
     username = task_store.get_username_by_sub(person.sub) or "" if person.sub else ""
-    return resolve_visibility(agent, username=username, user_sub=person.sub or "").mount_username
+    return resolve_visibility(agent, username=username, user_sub=person.sub or "",
+                              agents_work=lane_scope(chat) is not None).mount_username
 
 
 def session_place(chat: dict, person: chat_targets.RunPerson) -> str:
@@ -202,9 +211,9 @@ def session_place(chat: dict, person: chat_targets.RunPerson) -> str:
 
 
 def _movable_kind(chat: dict) -> bool:
-    from core.session import session_kind
+    from core.session import session_kind, visibility
     kind = session_kind.of_chat(chat)
-    return kind in (session_kind.DASHBOARD, session_kind.TASK) or session_kind.is_task_chat_id(
+    return kind is session_kind.TASK or visibility.runs_as_chat(chat) or session_kind.is_task_chat_id(
         chat.get("id") or "")
 
 
@@ -224,9 +233,8 @@ def _continues_delegated_work(chat: dict) -> bool:
 
 def _server_only(chat: dict) -> bool:
     """A chat whose engine never runs on a machine (Direct LLM)."""
-    from core.session.session_manager import get_layer_capabilities
-    caps = get_layer_capabilities(chat_targets.chat_engine(chat))
-    return caps is not None and not caps.runtime.supports_remote_execution
+    from services.remote import remote_status
+    return bool(remote_status.engine_place(chat_targets.chat_engine(chat)))
 
 
 def task_asker(chat: dict, session_id: str) -> Asker | None:
@@ -249,7 +257,7 @@ def task_asker(chat: dict, session_id: str) -> Asker | None:
         return None
     sub = ident.creds_user_sub or ""
     return Asker(sub=sub, role=ident.role, platform_admin=bool(sub) and roles.is_admin(ident.role),
-                 session_id=session_id)
+                 session_id=session_id, cap=ident.role_cap)
 
 
 def run_asker(chat: dict, session_id: str) -> Asker | None:
@@ -267,10 +275,10 @@ def run_asker(chat: dict, session_id: str) -> Asker | None:
         return None
     ident = resolve_task_identity(
         chat.get("agent") or "", run.get("scope") or "agent", run.get("created_by"),
-        allow_knowledge_rw=task_kinds.run_allows_knowledge_rw(run.get("task_type")))
+        allow_knowledge_rw=task_kinds.run_allows_knowledge_rw(run.get("task_type")), cap=run.get("role_cap") or "")
     sub = ident.creds_user_sub or ""
     return Asker(sub=sub, role=ident.role, platform_admin=bool(sub) and roles.is_admin(ident.role),
-                 session_id=session_id)
+                 session_id=session_id, cap=run.get("role_cap") or "")
 
 
 def _asker_now(chat: dict, asker: Asker) -> Asker:
@@ -285,8 +293,11 @@ def _asker_now(chat: dict, asker: Asker) -> Asker:
     standing = effective_role_of(asker.sub, chat.get("agent") or "") if asker.sub else roles.NO_ACCESS
     if standing == roles.NO_ACCESS:
         raise MoveRefused(NOT_MOVER)
+    if asker.cap:
+        # A capped session's ask stands no higher than the role it keeps.
+        standing = roles.capped(standing, asker.cap)
     return Asker(sub=asker.sub, role=standing, platform_admin=roles.is_admin(standing),
-                 session_id=asker.session_id)
+                 session_id=asker.session_id, cap=asker.cap)
 
 
 def may_drive(chat: dict, asker: Asker) -> bool:
@@ -356,29 +367,14 @@ def _idle_timeout_s() -> float:
         return float(getattr(config, "PERSISTENT_SESSION_TIMEOUT", 900) or 900)
 
 
-def open_turn(chat: dict) -> bool:
-    """A turn open on the chat: a pump running, a warmup in flight, a prompt
-    waiting, a one-shot delivery running, a terminal turn, an active run,
-    a delegate's round queued or running in it."""
-    from core.events.stream_pump import _active_pumps
-    from core.session import (
-        interactive_session,
-        session_delivery,
-        session_kind,
-        warmup_registry,
-    )
-    from core.session.session_state import has_pending_prompt
+def open_turn(chat: dict, *, leave_out: Collection[tuple] = ()) -> bool:
+    """A turn open on the chat: one running or starting (``turn_holder.live``,
+    the one answer, passing over the asker's own facts ``leave_out``), a
+    warmup in flight, an active run, a delegate's round queued or running in
+    it."""
+    from core.session import session_kind, turn_holder
     cid = chat.get("id") or ""
-    sid = chat.get("session_id") or ""
-    pump = _active_pumps.get(cid)
-    if pump is not None and not pump.is_done:
-        return True
-    if warmup_registry.get(cid) is not None or session_delivery.oneshot_inflight(cid) is not None:
-        return True
-    if sid and has_pending_prompt(sid):
-        return True
-    isess = interactive_session.find_live_for_chat(cid)
-    if isess is not None and isess.turn_open:
+    if turn_holder.taken(chat, (turn_holder.TURN, turn_holder.WARMING), leave_out=leave_out):
         return True
     if session_kind.is_task_chat_id(cid):
         from storage import database as task_store
@@ -435,6 +431,7 @@ def targets_view(chat: dict, asker: Asker, *, blocked: str = "", own_move: bool 
     person = chat_targets.run_person_of_chat(chat, asker.sub, asker.role)
     default, targets = chat_targets.offered(chat.get("agent") or "", person, engine_path=engine,
                                             admin_asker=asker.platform_admin)
+    targets = chat_targets.agents_places(chat, targets)
     current = chat_targets.current_target(chat)
     entries = [t.view() for t in targets]
     known = {t.target for t in targets}
@@ -501,8 +498,7 @@ def _validate(chat: dict, wanted: str, asker: Asker, *, expect_from: str | None,
         raise MoveRefused(NOT_MOVER)
     if remote_store.task_can_continue(chat) or (own_move and chat.get("parent_chat_id")):
         raise MoveRefused(CONTINUES_WORK)
-    lock = lock_sentence(chat, asker.sub)
-    if lock:
+    if lock := lock_sentence(chat, asker.sub):
         raise MoveRefused(lock)
     cid = chat.get("id") or ""
     moving_now = moving_sentence(cid)
@@ -517,7 +513,7 @@ def _validate(chat: dict, wanted: str, asker: Asker, *, expect_from: str | None,
         raise MoveRefused(DIRECT_LOCAL)
     _default, targets = chat_targets.offered(chat.get("agent") or "", person, engine_path=engine,
                                              admin_asker=asker.platform_admin)
-    hit = chat_targets.find(targets, wanted)
+    hit = chat_targets.find(chat_targets.agents_places(chat, targets), wanted)
     if hit is None:
         raise MoveRefused(CANT_THERE)
     if hit.target == current:
@@ -527,6 +523,8 @@ def _validate(chat: dict, wanted: str, asker: Asker, *, expect_from: str | None,
     lane = _lane_without_memory(chat)
     if lane:
         raise MoveRefused(lane)
+    if check_turn and (jobs := turn_holder.work_named(chat)) is not None:
+        raise WorkRuns(background_leash.move_refusal(jobs))
     if check_turn and open_turn(chat):
         raise MoveRefused(LANE_BUSY if _round_live(chat) else FINISH_TURN)
     return hit, person
@@ -597,6 +595,8 @@ async def _start(chat: dict, hit: chat_targets.Target, person: chat_targets.RunP
     try:
         await warmup_registry.register(cid, asker.sub, chat.get("agent") or "")
         fresh = await run_db(_get_chat, cid)
+        if fresh and (jobs := turn_holder.work_named(fresh)) is not None:
+            raise WorkRuns(background_leash.move_refusal(jobs))
         if not fresh or _turn_open_while_held(fresh):
             raise MoveRefused(FINISH_TURN)
         if await run_db(_round_live, fresh):
@@ -733,6 +733,8 @@ async def _run(job: _Job, chat: dict, hit: chat_targets.Target, person: chat_tar
     ok, memory, why, message = False, "", "", ""
     busy_at = ""
     try:
+        if ended := background_leash.ended_sentence(chat.get("session_id") or ""):
+            await run_db(_history_row, cid, ended, "")
         closed = await _close_live(chat)
         result = None
         if not scope.refs:
@@ -926,7 +928,7 @@ async def schedule_after_turn(chat_id: str, wanted: str, *, asker: Asker,
     from storage.chat import pending_rebuilds
     await run_db(functools.partial(
         pending_rebuilds.save, chat_id, pending_rebuilds.MOVE, person=asker.sub,
-        wait_s=TOOL_WAIT_S, target=hit.target))
+        wait_s=TOOL_WAIT_S, target=hit.target, cap=asker.cap))
     _arm(chat_id, hit.target, asker, blocked, TOOL_WAIT_S)
     return {"to_label": hit.label, "memory": memory,
             "to_phrase": chat_targets.place_phrase(hit.target, hit.label)}
@@ -983,10 +985,11 @@ async def settle_after_restart(row: dict, *, lives_on: bool) -> None:
     who = row.get("person") or ""
     left = pending_rebuilds.seconds_left(row)
     if lives_on and left > 0 and target and (who or session_kind.is_task_chat_id(chat_id)):
+        cap = row.get("cap") or ""
         await run_db(functools.partial(
             pending_rebuilds.save, chat_id, pending_rebuilds.MOVE, person=who, wait_s=left,
-            target=target))
-        _arm(chat_id, target, Asker(sub=who, role="", platform_admin=False), None, left)
+            target=target, cap=cap))
+        _arm(chat_id, target, Asker(sub=who, role="", platform_admin=False, cap=cap), None, left)
         logger.info("chat move: chat=%s: its move waits again after the restart", chat_id[:8])
         return
     earlier = _waiters.pop(chat_id, None)
@@ -1005,14 +1008,13 @@ def _machine_away(chat: dict, target: str) -> bool:
 async def _wait_and_move(chat_id: str, target: str, asker: Asker,
                          blocked: Callable[[str], str] | None = None, *,
                          resume: bool = False, wait_s: float = TOOL_WAIT_S) -> None:
-    """Wait for the chat's turn to end, then move it; ``resume``: the chat
-    then continues there by itself. The claim alone is not the end: a
-    terminal turn, a task run and a person's warmup hold no claim, so the
-    claim is given back while one of them is open (``open_turn``) and asked
-    for again. No claim is asked for while the continue pass holds a cut
-    turn of the chat (its start would be refused), and a machine of the move
-    that is away is waited for up to ``MACHINE_WAIT_S``. The asker is read
-    again when it fires."""
+    """Wait for the chat's turn and the agent's background work to end, then
+    move it; ``resume``: the chat then continues there by itself. A terminal
+    turn, a task run and a person's warmup hold no claim, so the claim is
+    given back while one is open (``open_turn``) and asked for again; none
+    is asked for while the continue pass holds a cut turn of the chat, and a
+    machine of the move that is away is waited for up to ``MACHINE_WAIT_S``.
+    The asker is read again when it fires."""
     from core.events import input_queue
     from storage import database as task_store
     from storage.chat import cut_records
@@ -1020,6 +1022,7 @@ async def _wait_and_move(chat_id: str, target: str, asker: Asker,
     deadline = time.monotonic() + wait_s
     q = await input_queue.loaded(chat_id)
     away_since: float | None = None
+    worked = False
     while time.monotonic() < deadline:
         # While new work is held it waits too, its row kept: the boot settles it.
         if drain.holding() or await run_db(cut_records.unsettled_of, chat_id) is not None:
@@ -1038,7 +1041,8 @@ async def _wait_and_move(chat_id: str, target: str, asker: Asker,
             if not chat:
                 q.release(claim, rearm=True)
                 return
-            if drain.holding() or await run_db(open_turn, chat):
+            worked = await run_db(turn_holder.work_named, chat) is not None
+            if drain.holding() or worked or await run_db(open_turn, chat):
                 q.release(claim, rearm=True)
                 await asyncio.sleep(TURN_POLL_S)
                 continue
@@ -1064,7 +1068,7 @@ async def _wait_and_move(chat_id: str, target: str, asker: Asker,
             q.release(claim, rearm=True)
             if not isinstance(e, MoveRefused):
                 raise
-            if str(e) in _BUSY:
+            if str(e) in _BUSY or isinstance(e, WorkRuns):
                 await asyncio.sleep(TURN_POLL_S)
                 continue
             await run_db(_history_row, chat_id, f"The chat did not move. {e}", "failed")
@@ -1072,7 +1076,7 @@ async def _wait_and_move(chat_id: str, target: str, asker: Asker,
     label = await run_db(chat_targets.label_of, target)
     await run_db(_history_row, chat_id,
                  f"The move to {chat_targets.place_phrase(target, label)} did not happen: "
-                 "the turn did not end in time.", "failed")
+                 f"{background_leash.MOVE_WORK_LATE if worked else 'the turn did not end in time.'}", "failed")
 
 
 # -- the resume after the agent's own move ---------------------------------------
@@ -1101,20 +1105,17 @@ def resume_nudge(target: str, label: str) -> str:
 
 
 def _turn_holds_chat(chat_id: str) -> bool:
-    """A turn holds the chat: a pump, a claim, a warmup or a live terminal."""
-    from core.events import input_queue
-    from core.events.stream_pump import _active_pumps
-    from core.session import interactive_session, warmup_registry
-    pump = _active_pumps.get(chat_id)
-    return bool((pump is not None and not pump.is_done) or input_queue.is_claimed(chat_id)
-                or warmup_registry.get(chat_id) is not None
-                or interactive_session.find_live_for_chat(chat_id) is not None)
+    """A turn holds the chat: a pump, a claim, a warmup or a live terminal.
+    Never a turn that starts (``TURN``): the resumed turn's own delivery, its
+    first turn's hold and its waiter would make it give way to itself."""
+    from core.session import turn_holder as th
+    return bool(th.taken({"id": chat_id}, (th.PUMP_RUNS, th.CLAIM, th.WARMING, th.TERMINAL)))
 
 
 def _person_took_chat(chat_id: str) -> bool:
     """A person's turn holds the chat, or their messages wait for it."""
-    from core.events import input_queue
-    return _turn_holds_chat(chat_id) or bool(input_queue.peek(chat_id))
+    from core.session import turn_holder as th
+    return _turn_holds_chat(chat_id) or bool(th.taken({"id": chat_id}, (th.WAITING,)))
 
 
 def _resume_bounds(chat: dict, job: _Job, asker: Asker) -> str:
@@ -1238,6 +1239,10 @@ async def _deliver_resume(chat: dict, job: _Job, asker: Asker) -> None:
             return
         await run_db(_history_row, cid, _skipped_sentence(job), wire.MOVED_RESUME_SKIPPED)
 
+    # A person's own chat, and a typist's turn in a lane's chat, resume as their own warm-up builds.
+    from core.config import spender
+    build = (chat_rebuild.AS_CHAT if run_sub and await run_db(spender.typist_of_lane, chat, run_sub)
+             else (await run_db(chat_rebuild.wake_build, chat, run_sub, run_role)).build)
     if await run_db(_waiting_message_goes_first, chat):
         logger.info("chat move %s: chat=%s does not continue by itself: a person's message "
                     "waits: it goes first", job.move_id[:8], cid[:8])
@@ -1253,17 +1258,13 @@ async def _deliver_resume(chat: dict, job: _Job, asker: Asker) -> None:
         return
     logger.info("chat move %s: chat=%s continues on %s by itself (%s, %s)", job.move_id[:8],
                 cid[:8], job.to_label, mode, kind)
-    # A person's own chat, and a typist's turn in a lane's chat, resume as their own warm-up builds.
-    from core.config import spender
-    build = (chat_rebuild.AS_CHAT if run_sub and await run_db(spender.typist_of_lane, chat, run_sub)
-             else (await run_db(chat_rebuild.wake_build, chat, run_sub, run_role)).build)
     try:
         await chat_rebuild.rebuild_and_resume(
             cid, text, source="move_resume", session_id=chat.get("session_id") or "",
-            agent=chat.get("agent") or "", person=run_sub, role=run_role,
+            agent=chat.get("agent") or "", person=run_sub, role=run_role, cap=asker.cap,
             mode=mode, kind=kind, build=build,
-            persist_event=_persist, allow_ws=False, allow_pty=False,
-            fresh_without_session=True, on_outcome=_outcome,
+            persist_event=_persist, allow_ws=False, allow_pty=False, allow_live_turn=False,
+            fresh_without_session=True, on_outcome=_outcome, stores_when_held=False,
         )
     except Exception:  # noqa: BLE001  # a rung that raises (the spawn's guard, a broken start) is undone like an undelivered nudge
         logger.warning("chat move %s: the resume on %s raised", job.move_id[:8], job.to_label,
@@ -1371,12 +1372,11 @@ async def hand_over(chat_id: str, *, asker: Asker) -> dict | None:
     try:
         return await request_move(chat_id, default, asker=asker, origin=move_schema.ORIGIN_HANDOVER)
     except MoveRefused as e:
-        if str(e) not in _BUSY:
+        if str(e) not in _BUSY and not isinstance(e, WorkRuns):
             raise
         pin = chat.get("execution_target") or ""
-        place = await run_db(chat_targets.label_of, pin)
-        raise MoveRefused(f"This chat is busy on {chat_targets.place_phrase(pin, place)}. Send "
-                          "your message again when its turn ends.") from None
+        place = chat_targets.place_phrase(pin, await run_db(chat_targets.label_of, pin))
+        raise MoveRefused(background_leash.handover_busy(place, await run_db(turn_holder.work_named, chat))) from None
 
 
 # -- the proof sweep ---------------------------------------------------------------

@@ -1172,6 +1172,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "Link sent",
       "summary": "ok",
       "tool_name": "mcp__display__send_url",
@@ -1341,6 +1342,7 @@
    "frames": [
     {
      "event": {
+      "is_error": false,
       "result_content": "late",
       "summary": "1 lines",
       "tool_name": "Bash",

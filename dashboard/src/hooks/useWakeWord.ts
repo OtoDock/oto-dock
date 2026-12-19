@@ -107,7 +107,7 @@ export function useWakeWord(navigate: NavigateFunction, authed: boolean) {
   const location = useLocation()
   // Gated on auth: this hook mounts under RequireAuth BEFORE login renders,
   // and unauthenticated fetches here 401 → apiFetch's expired-session
-  // redirect → the login page reload-loops (live-hit 2026-08-24).
+  // redirect → the login page reload-loops.
   const { data: prefs } = useMyAudioPrefs(authed)
   const { data: capability } = useChatAudioCapability(authed)
   const optedIn = authed && prefs?.wake_word_enabled === true

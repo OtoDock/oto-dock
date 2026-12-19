@@ -18,6 +18,7 @@
     "hash": "sha256:aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123",
     "path": "/sat/ann/x.txt",
     "path_kind": "satellite_host",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -36,6 +37,7 @@
     "hash": "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
     "path": "workspace/refused.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -69,6 +71,7 @@
     "hash": "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
     "path": "workspace/held.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -103,6 +106,7 @@
     "path": "workspace/out.bin",
     "path_kind": "agent_tree",
     "total_chunks": 2,
+    "transfer": "<word>",
     "type": "file_push"
    },
    {
@@ -116,6 +120,7 @@
     "path": "workspace/out.bin",
     "path_kind": "agent_tree",
     "total_chunks": 2,
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -143,6 +148,7 @@
     "hash": "sha256:81db8ebbbbc69c6c6ad4a6aa92b76e0c08af547da236b9e2c9dbe1d8285a8130",
     "path": "workspace/out.bin",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -174,6 +180,7 @@
     "hash": "sha256:pinned",
     "path": "workspace/out.bin",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]

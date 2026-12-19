@@ -1,5 +1,5 @@
-"""The session-kind surface — the acceptance test of core-seams phase 4, in
-the shape of ``tests/execution/test_engine_id_surface.py``.
+"""The session-kind surface — one vocabulary, one owner, in the shape of
+``tests/execution/test_engine_id_surface.py``.
 
 One authority: ``core/session/session_kind.py`` (the kinds, the id shape,
 the read-side resolver) with the owner sentinels in
@@ -60,7 +60,7 @@ KNOWN_SHAPE_SITES: dict[str, tuple[str, int]] = {}
 _DEFINITION_ID = "a dynamic-task DEFINITION id (dynamic_tasks.id), not a chat id"
 KNOWN_MINT_SITES: dict[str, tuple[str, int]] = {
     "proxy/services/apps/app_blueprints.py": (_DEFINITION_ID, 1),
-    "proxy/services/community/community_agent_installer.py": (_DEFINITION_ID, 2),
+    "proxy/services/community/template_task_seeder.py": (_DEFINITION_ID, 2),
 }
 
 

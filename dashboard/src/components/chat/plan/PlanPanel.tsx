@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import MarkdownContent from '../MarkdownContent'
+import MarkdownContent from '../markdown/MarkdownContent'
 import Dialog from '../../ui/Dialog'
 import { GLASS_FILL, GLASS_HOVER } from '../../ui/glass'
 import { DIALOG_PANEL } from '../../ui/classes'

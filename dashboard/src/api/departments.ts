@@ -47,6 +47,9 @@ export interface Department {
   can_place?: boolean
   /** The server's sentence when they may not, else empty. */
   place_refusal?: string
+  /** The apps an agent gets by moving in, for who may move one in, and the
+   * agent each sits in (`lib/departmentMove.ts`). Absent on an older proxy. */
+  shared_apps?: { name: string; agent: string }[]
 }
 
 export interface AgentActivity {

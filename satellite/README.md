@@ -1,13 +1,18 @@
 # OtoDock Satellite
 
 The satellite is the program that runs OtoDock agent sessions on a machine.
-It runs on a paired computer (a Linux, macOS or Windows machine an admin or a
-person pairs) and on a compute machine (the platform's own, which every install
-comes with, or one an admin adds on another server). It keeps one **outbound**
-websocket to the platform (`wss://<public-host>/v1/satellite`), receives
-commands, runs Claude Code and Codex sessions as processes of its own user,
-and streams their events back. Hook callbacks, MCP traffic and the file sync
-ride that same websocket: a paired computer opens no port and needs no VPN.
+It runs on two kinds of machine:
+
+- A paired computer: a Linux, macOS or Windows machine an admin or a person
+  pairs.
+- A compute machine: the platform's own, which every install comes with, or
+  one an admin adds on another server.
+
+It keeps one **outbound** websocket to the platform
+(`wss://<public-host>/v1/satellite`). It receives commands, runs Claude Code
+and Codex sessions as processes of its own user, and streams their events
+back. Hook callbacks, MCP traffic and the file sync ride that same websocket.
+A paired computer opens no port and needs no VPN.
 
 ## How it works
 
@@ -47,12 +52,58 @@ Run with `python -m satellite`. The subpackages each own one concern.
 
 | Path | Responsibility |
 |---|---|
-| `__main__.py`, `config.py`, `engines.py`, `background.py` | `__main__.py` is the entry point and boot guard. `config.py` holds the host OS table (`config.HOST`), `SATELLITE_VERSION` and the vendored hashes. `engines.py` holds the `ENGINES` table. `background.py` holds `spawn(coro, name=, owner=)`, the one way to start a task nobody keeps: held until it ends, a death handed to the loop's exception handler under `owner:name`. |
-| `transport/` | the wire: `ws_client`, `lifecycle_update` (auto-update), `http_tunnel`, `mcp_gateway`, `file_sync`, `compute_link` (what a compute machine takes from the link) |
-| `sessions/` | engine sessions: `session_manager`, `cli_session`, `codex_session`, `codex_files`, `alive_report`, `resume_probe`, `close_hold`, `start_slots` (how many sessions start at once), `memory_guard` (keeps the machine's memory reserve free), `session_homes` (a session's own home, so two sessions of one scope run on two accounts), `session_files` (a session's own secrets folder, wiped at its close), `session_move` (a chat's session files moved on and off this machine, the `session_move` frame), `step_runner` (app steps and script checks, the `step_run` frame), `mcp_install_support` (MCP venvs on the satellite's own Python, the boot's reconcile, a failed install's cause), `mcp_interceptor`, `credential_exit` (the credential exit on this machine: a session holds a placeholder for a tool's key, and the exit adds the value on the way out), `ssh_agent` (a session's SSH agent endpoint. Each message goes to the platform, which signs it, so no private key reaches the machine. A unix socket, and on Windows a named pipe through `ssh_agent_pipe`), and on a compute machine `sandbox_host` (the platform's sandbox, rendered here), `tool_relay` (Direct LLM's tool programs) and `app_server` (app servers) |
+| `__main__.py`, `config.py`, `engines.py`, `background.py` | `__main__.py` is the entry point and boot guard. `config.py` holds the host OS table (`config.HOST`), `SATELLITE_VERSION` and the vendored hashes. `engines.py` holds the `ENGINES` table. `background.py` holds `spawn(coro, name=, owner=)`, the one way to start a task nobody keeps. The task is held until it ends, and a death is handed to the loop's exception handler under `owner:name`. |
+| `transport/` | the wire: `ws_client` and its `ws_frames`, `lifecycle_update` (auto-update), `http_tunnel`, `mcp_gateway`, `compute_link` (what a compute machine takes from the link). File sync: `file_sync`, `pushed_files` (the one writer of a pushed file) and `sync_mounts` (folders whose disk is away). `run_once`: a command sent again runs once. |
+| `sessions/` | engine sessions. Its modules are listed below the table. |
 | `terminal/` | interactive PTYs and the local `otodock` command: `local_socket`, `otodock_cli`, `otodock_proto`, `pty_session_base`, `pty_session`, `codex_pty_session`, `pty_relay`, `winpty_relay` |
-| `host/` | the machine: `host_probe`, `satellite_policy`, `auth_paths`, `safe_fs` (file opens beneath the agents root with no link followed), `env_hygiene`, `path_translator`, `cli_versions` (the CLI pins, and the npm and Mac tool folders put on `PATH` at start), `session_retention` (the retention sweep's keep list applied to the transcripts here), `interpreters` (Git Bash, its `env.exe` and the install's Python on Windows, for a script's first line), `tray`, `service_unit`, `macos_app` (`OtoDock Satellite.app`, the Mac's login item, which `install.sh` builds by running it as a script) |
+| `host/` | the machine. Its modules are listed below the table. |
 | `_vendored/` | byte-for-byte copies of proxy modules. Never edit them (see "Development"). |
+
+The modules of `sessions/`:
+
+- `session_manager`, `cli_session`, `codex_session`, `codex_files`,
+  `codex_audio`, `alive_report`, `resume_probe` and `close_hold`.
+- `session_manager`'s parts: `host_paths` says where a file push, pull or stat
+  may reach on this machine. `mcp_sync` installs the platform's tools and
+  checks them. `file_channel` carries file pushes, pulls and manifests.
+  `terminals` holds a session's terminal, and `session_resume` a headless
+  session across a platform restart. All but `host_paths` are bases of its
+  class.
+- `start_slots`: how many sessions start at once.
+- `memory_guard` keeps the machine's memory reserve free.
+- `session_homes`: a session's own home, so two sessions of one scope run on
+  two accounts.
+- `session_files`: a session's own secrets folder, wiped at its close.
+- `session_move`: a chat's session files moved on and off this machine, the
+  `session_move` frame.
+- `step_runner`: app steps and script checks, the `step_run` frame.
+- `mcp_install_support`: MCP venvs on the satellite's own Python, the boot's
+  reconcile, a failed install's cause.
+- `mcp_interceptor`: the path interceptor in front of a stdio tool whose entry
+  carries `OTO_TOOL_ARG_PATHS` or `OTO_MCP_FETCH_TOKEN`. It wraps Claude
+  Code's JSON and Codex's TOML.
+- `credential_exit`: the credential exit on this machine. A session holds a
+  placeholder for a tool's key, and the exit adds the value on the way out.
+- `ssh_agent`: a session's SSH agent endpoint. Each message goes to the
+  platform, which signs it, so no private key reaches the machine. It is a
+  unix socket, and on Windows a named pipe through `ssh_agent_pipe`.
+- On a compute machine also `sandbox_host` (the platform's sandbox, rendered
+  here), `tool_relay` (Direct LLM's tool programs) and `app_server` (app
+  servers).
+
+The modules of `host/`:
+
+- `host_probe`, `satellite_policy`, `auth_paths`, `env_hygiene`,
+  `path_translator`, `tray` and `service_unit`.
+- `safe_fs`: file opens beneath the agents root with no link followed.
+- `cli_versions`: the CLI pins, and the npm and Mac tool folders put on
+  `PATH` at start.
+- `session_retention`: the retention sweep's keep list applied to the
+  transcripts here.
+- `interpreters`: Git Bash, its `env.exe` and the install's Python on Windows,
+  for a script's first line.
+- `macos_app`: `OtoDock Satellite.app`, the Mac's login item. `install.sh`
+  builds the app by running this module as a script.
 
 `__main__` imports only `config` at module top, so the boot guard can roll a
 broken auto-update back before any subpackage import is attempted.
@@ -61,40 +112,45 @@ broken auto-update back before any subpackage import is attempted.
 
 An admin pairs a machine and assigns agents to it (Admin, Remote Machines).
 The agents' managers and admins run there. Other roles run there only when
-the machine's admin turns on "Every role of its agents runs here". A user may also pair a machine of
-their own (User Settings, Remote Machines) and make it their active target,
-unless an admin turned personal pairing off. A user's target wins over the
-agent's, which wins over the platform's compute machines. When a user's machine is
-offline the session falls back to the agent's target (the
-`remote_fallback_user_override` setting, on by default).
+the machine's admin turns on "Every role of its agents runs here".
+
+A user may also pair a machine of their own (User Settings, Remote Machines)
+and make it their active target, unless an admin turned personal pairing off.
+A user's target wins over the agent's, which wins over the platform's compute
+machines. When a user's machine is offline the session falls back to the
+agent's target (the `remote_fallback_user_override` setting, on by default).
 
 A **compute machine** is different. Nobody owns it, and every session of the
 platform's own place runs on one, in the platform's own sandbox. Every install
 comes with one beside the platform. An admin may add more on other servers
-(Remote Machines, Compute machines), and the platform spreads its sessions
-across the ones that are online. The one beside the platform reads the
-platform's folders through shared mounts and builds and keeps the community
-tools itself. One on another server keeps its own copy of the folders, which
-the platform syncs as it does a paired computer's. The satellite raises its sessions'
-OOM score above its own (`sessions/sandbox_host.with_oom_raise`, raise only), so
-the kernel takes a session before the machine's link. Its satellite runs in compute
-mode (`kind = compute`). It takes no code and no uninstall from the platform,
-and no update is ever pushed to it ("Updates" below).
+(Remote Machines, Compute machines). The platform spreads its sessions across
+the ones that are online.
+
+The one beside the platform reads the platform's folders through shared mounts
+and builds and keeps the community tools itself. One on another server keeps
+its own copy of the folders, which the platform syncs as it does a paired
+computer's.
+
+A compute machine's satellite runs in compute mode (`kind = compute`). It
+raises its sessions' OOM score above its own
+(`sessions/sandbox_host.with_oom_raise`, raise only), so the kernel takes a
+session before the machine's link. It takes no code and no uninstall from the
+platform, and no update is ever pushed to it ("Updates" below).
 
 ### Updates
 
 - With automatic updates on (the default), the platform updates a satellite
-  older than its own copy over the websocket, and the satellite restarts once
-  for it. A machine that still runs a session takes the update once it runs
-  none. Update now on the Remote Machines page pushes it at once, which ends
-  the sessions the machine runs. It runs once. A second press is refused while
-  the update runs. A machine that is away takes it at its next sign-in.
+  older than its own copy over the websocket. The satellite restarts once for
+  it. A machine that still runs a session takes the update once it runs none.
+- Update now on the Remote Machines page waits until the machine runs no
+  session. Update now anyway pushes it at once, which ends those sessions.
+  It runs once. A second press is refused while the update runs. A machine
+  that is away takes it at its next sign-in.
 - A compute machine is never pushed an update. Its version is its image's, and
   the platform refuses one that runs another version. One on another server
   follows the platform's image through its host service.
-- The platform's protocol floor (`MIN_SATELLITE_VERSION`) is 0.5.196. A
-  satellite below it, such as every 1.9.1 machine (0.5.168), cannot connect
-  until it updates:
+- A satellite below the platform's protocol floor (`MIN_SATELLITE_VERSION`)
+  cannot connect until it updates:
   - With automatic updates on, it takes the update at its first sign-in,
     before it serves a session. The machine shows offline for about 30
     seconds, then online again on the platform's own version.
@@ -111,14 +167,15 @@ and no update is ever pushed to it ("Updates" below).
   login item's `PATH` and `OtoDock Satellite.app` arrive only when you pair it
   again.
 - On an opted-in plaintext link (`allow_insecure_transport`) the satellite
-  refuses updates and uninstalls from the platform: run the installer again
+  refuses updates and uninstalls from the platform. Run the installer again
   to update it.
 - A permission prompt raised by the engine itself reaches a person as a card,
   as it does on a compute machine.
 - git and `gh` on a machine ask the platform at each command. On a compute
-  machine and a Linux computer the agent never sees the token: OtoDock adds
+  machine and a Linux computer the agent never sees the token. OtoDock adds
   the connected GitHub account's token to each request on the way out. On a
-  macOS or Windows computer each command gets the token for that command alone. A credential the platform revokes stops on the machine within
+  macOS or Windows computer each command gets the token for that command
+  alone. A credential the platform revokes stops on the machine within
   seconds, and the next call says why.
 
 ## Prerequisites
@@ -127,23 +184,26 @@ and no update is ever pushed to it ("Updates" below).
   installer provisions one where it is missing: the distro's `python3` on
   Linux, Python 3.12 through winget on Windows. On macOS it takes the
   platform's own minor, Homebrew's `python@3.13`, and builds the satellite's
-  venv on `$(brew --prefix)/opt/python@3.13/bin/python3.13`. It installs
-  Homebrew first when it finds none (on `PATH`, at `/opt/homebrew/bin/brew`
-  or at `/usr/local/bin/brew`): that needs an administrator account, whose
-  password it asks for once, and brings Apple's Command Line Tools. With
-  Homebrew there and no Command Line Tools, the installer stops and asks
-  you to run `xcode-select --install`. Without `python@3.13` it warns and
-  builds on Homebrew's newest Python, where tools written in Python may not
-  install. The satellite builds every MCP's venv on its own
-  Python, since Homebrew's plain `python3` moves to a newer minor that no
-  compiled package serves yet. Auto-update keeps the interpreter the
-  venv was built on.
-- macOS, for browser control: Google Chrome (or Edge, Brave, Chromium):
+  venv on `$(brew --prefix)/opt/python@3.13/bin/python3.13`.
+  - On macOS it installs Homebrew first when it finds none on `PATH`, at
+    `/opt/homebrew/bin/brew` or at `/usr/local/bin/brew`. That needs an
+    administrator account, whose password it asks for once, and brings
+    Apple's Command Line Tools.
+  - With Homebrew there and no Command Line Tools, the installer stops and
+    asks you to run `xcode-select --install`.
+  - Without `python@3.13` it warns and builds on Homebrew's newest Python,
+    where tools written in Python may not install.
+  - The satellite builds every MCP's venv on its own Python, since
+    Homebrew's plain `python3` moves to a newer minor that no compiled
+    package serves yet.
+  - Auto-update keeps the interpreter the venv was built on.
+- macOS, for browser control: Google Chrome (or Edge, Brave, Chromium). Run
   `brew install --cask google-chrome`, then open it once by hand, since the
   first launch of a downloaded app asks whether to open it.
 - Network egress to the platform's public `wss://` endpoint.
 - Claude Code and/or Codex: the pairing installer installs them, with the
-  rest of the developer toolchain.
+  rest of the developer toolchain. On a Mac whose Homebrew belongs to another
+  account the satellite installs its own when it starts (below).
 
 ## Install and pair
 
@@ -155,22 +215,28 @@ Remote Machines). The dialog shows an install command to run on the machine:
 bash <(curl -sL -H "X-Pairing-Token: <token>" "https://<public-host>/v1/satellite/bootstrap?os=linux")
 ```
 
-The command and the machine's socket use `https` and `wss`, except on an
-install served over plain `http://` at `localhost`, a loopback address or a
-private LAN address written as a number (10.x, 172.16 to 172.31, 192.168.x,
-169.254.x, fc00::/7, fe80::/10). There they use `http` and `ws`, and the
-pairing crosses that network unencrypted, as signing in does. An install
-reached by any other name over plain HTTP keeps `https`, and its command
-fails.
+The command and the machine's socket use `https` and `wss`. The exception is
+an install served over plain `http://` at `localhost`, a loopback address or a
+private LAN address written as a number. The private ranges are 10.x, 172.16
+to 172.31, 192.168.x, 169.254.x, fc00::/7 and fe80::/10. There they use `http`
+and `ws`, and the pairing crosses that network unencrypted, as signing in
+does. An install reached by any other name over plain HTTP keeps `https`, and
+its command fails.
 
 `/v1/satellite/bootstrap` returns a self-extracting script (bash, or
-PowerShell for Windows). It installs the developer toolchain through
-`scripts/install-baseline-tools.sh` (git, gh, Python with uv, Node with npm
-and pnpm, jq, ripgrep, poppler-utils, sqlite3, ...) and the Claude and Codex
-CLIs, exchanges the pairing token for the machine secret, writes the config
-and registers a **per-user** service (a systemd user unit with
-`loginctl enable-linger`, a launchd LaunchAgent, or a Windows logon
-Scheduled Task). Nothing runs as root or SYSTEM.
+PowerShell for Windows). The script does four things:
+
+- It installs the developer toolchain through
+  `scripts/install-baseline-tools.sh` (git, gh, Python with uv, Node with npm
+  and pnpm, jq, ripgrep, poppler-utils, sqlite3, ...) and the Claude and
+  Codex CLIs.
+- It exchanges the pairing token for the machine secret.
+- It writes the config.
+- It registers a **per-user** service: a systemd user unit with
+  `loginctl enable-linger`, a launchd LaunchAgent, or a Windows logon
+  Scheduled Task.
+
+Nothing runs as root or SYSTEM.
 
 A compute machine on another server pairs through the same door. An admin adds
 it on the Remote Machines page and runs the command shown there on that Linux
@@ -180,20 +246,25 @@ hash, then starts the platform's image under the systemd unit
 `otodock-remote-compute.service`. The compute machine that comes with the
 platform needs no pairing.
 
-On a Mac run the install command as yourself: it refuses root, as Homebrew
+On a Mac run the install command as yourself. It refuses root, as Homebrew
 does, and the toolchain comes from Homebrew. npm and the git credential
 helper need no `sudo` in Homebrew's folder. What an older installer's
 `sudo npm` left owned by root (`~/.npm`, the CLI packages and their links
 in Homebrew's folder) is given back to you.
 
+On a Mac whose Homebrew belongs to another account, the install asks for
+nothing. It uses that Homebrew's tools as they are. The satellite then
+installs its own Claude Code and Codex at the pinned versions in
+`~/.npm-global` when it starts.
+
 > **Windows: Python "App execution aliases".** On a fresh Windows 10 or 11
 > without a real Python, `python.exe` and `python3.exe` under
 > `%LOCALAPPDATA%\Microsoft\WindowsApps\` are Microsoft Store redirect
 > stubs. The installer probes for a real interpreter, so winget still
-> installs Python 3.12. If a run cannot find Python anyway (a real install
-> shadowed by the alias), turn the aliases off: **Settings, Apps, Advanced
-> app settings, App execution aliases**, switch off `python.exe` and
-> `python3.exe`, then run the installer again.
+> installs Python 3.12. A run may still find no Python, when the alias
+> shadows a real install. Then turn the aliases off: open **Settings, Apps,
+> Advanced app settings, App execution aliases** and switch off `python.exe`
+> and `python3.exe`. Then run the installer again.
 
 ### macOS permissions
 
@@ -261,8 +332,7 @@ otodock claude <agent> --mode ask       # start in Ask (ask|auto|dontAsk|plan, d
 ```
 
 The same command uses your OtoDock with a personal API key, made in User
-Settings (`terminal/otodock_api.py`, one standard-library file, which also runs
-alone on a machine with no satellite: download it there as `otodock.py`):
+Settings:
 
 ```bash
 otodock login                                      # asks for the address and the key
@@ -274,10 +344,13 @@ otodock files get --agent <agent> workspace/a.txt
 otodock notify "Build finished"
 ```
 
+The code is `terminal/otodock_api.py`, one standard-library file. It also runs
+alone on a machine with no satellite: download it there as `otodock.py`.
+
 The key is saved where only you can read it, under this machine's OtoDock
 folder, which the machine's sessions are refused. These verbs refuse to run
 inside an agent's session. On a paired machine that is a guard and not a
-boundary: do not keep a key on a machine whose sessions you do not trust.
+boundary. Do not keep a key on a machine whose sessions you do not trust.
 
 `--mode` picks the session's permission mode: `ask`, `auto`, `dontAsk` or
 `plan`, `auto` when it is left out. The older words `default` and
@@ -285,9 +358,10 @@ boundary: do not keep a key on a machine whose sessions you do not trust.
 
 ## Configuration
 
-`~/.oto-dock/satellite.conf` (INI). One satellite runs per home folder: a second one started with `--config`
-naming another file does not start while this file exists. Give it a home folder of its own. If the file is a
-leftover of a satellite that is gone, remove it.
+`~/.oto-dock/satellite.conf` (INI). One satellite runs per home folder. A
+second one started with `--config` naming another file does not start while
+this file exists. Give it a home folder of its own. If the file is a leftover
+of a satellite that is gone, remove it.
 
 | Section | Key | Description |
 |---------|-----|-------------|
@@ -304,7 +378,7 @@ leftover of a satellite that is gone, remove it.
 | `[codex]` | `codex_bin` | a Codex CLI hint (default `codex`), resolved the same way |
 
 The hint keys are the `conf_section` / `conf_key` of each engine's row in
-`engines.py`: a new engine adds a row, not a field.
+`engines.py`. A new engine adds a row, not a field.
 
 ## What is on the machine
 
@@ -318,6 +392,7 @@ The hint keys are the `conf_section` / `conf_key` of each engine's row in
 ├── run/                      # the local control socket of the otodock command
 ├── credential-exit/          # the credential exit's authority and trust bundle
 ├── session-secrets/          # a session's own files (its SSH public keys), wiped at its close
+├── sync-mounts/              # per agent, its folders on a disk of their own: nothing syncs under one that is away
 ├── agents/                   # agent folders, synced with the platform
 │   └── {agent-slug}/
 │       ├── config/           # agent config (the platform's, pushed)
@@ -347,27 +422,35 @@ reference.
   keeps the unit and its sessions alive when the kernel's OOM killer ends
   one child (a headless browser, say). An older unit gets the line at
   daemon start as the drop-in `oto-dock-satellite.service.d/oom-policy.conf`,
-  only when the unit is this install's own (`host/service_unit.is_own_unit`
-  compares its `WorkingDirectory`: one OS user may run several satellites).
+  only when the unit is this install's own. `host/service_unit.is_own_unit`
+  compares its `WorkingDirectory`, since one OS user may run several
+  satellites.
 - **macOS:** the LaunchAgent `~/Library/LaunchAgents/com.otodock.satellite.plist`
   (`KeepAlive`, `RunAtLoad`), started in your desktop session (`launchctl
   bootstrap gui/<uid>`, also when you pair over SSH). Its `PATH` names
   Homebrew's and your own tool folders, since launchd gives a login item
-  only the system ones. It runs `~/.oto-dock/OtoDock Satellite.app`, a small
-  app the installer builds and signs on the Mac (ad hoc, as
-  `com.otodock.satellite`), which starts the satellite and stays its
-  parent. macOS therefore lists the satellite as **OtoDock Satellite** in
-  System Settings, Privacy & Security: turn it on under Accessibility
-  (named Device Control and Data Access from macOS 27) and Screen & System
-  Audio Recording for computer control. Computer control asks for both on
-  its first use. After turning them on, start a new chat on the machine.
-  With no one signed in at the Mac's desktop the installer starts the
-  satellite in the background (`launchctl load`): computer control and the
-  permission questions wait for a desktop sign-in. A Mac without the
-  Command Line Tools or `codesign` runs the satellite without the app, and
-  macOS lists its permissions under Python. Running the install command
-  again over an existing install keeps the app and its permissions.
-  Removing the machine and pairing it again clears both: macOS asks again.
+  only the system ones.
+  - It runs `~/.oto-dock/OtoDock Satellite.app`, a small app the installer
+    builds and signs on the Mac (ad hoc, as `com.otodock.satellite`). The
+    app starts the satellite and stays its parent.
+  - macOS therefore lists the satellite as **OtoDock Satellite** in System
+    Settings, Privacy & Security. For computer control, turn it on under
+    Accessibility (named Device Control and Data Access from macOS 27) and
+    Screen & System Audio Recording. Computer control asks for both on its
+    first use. After turning them on, start a new chat on the machine.
+  - With nobody signed in at the Mac's screen as you, the installer tries to
+    start the satellite in the background. macOS 27 refuses that from a
+    remote session, and the installer then ends clean. The pairing is
+    complete, and the Mac comes online the next time you sign in at its
+    screen.
+  - A Mac without the Command Line Tools or `codesign` runs the satellite
+    without the app. macOS then lists its permissions under Python.
+  - Running the install command again over an existing install keeps the
+    app and its permissions. Removing the machine and pairing it again
+    clears both: macOS asks again.
+  - The satellite writes its own log, `~/.oto-dock/satellite.log`, in files
+    of 5 MB, three older ones kept. What comes before the log starts goes to
+    `satellite.err`, which starts again past 5 MB.
 - **Windows:** the per-user logon task `OtoDockSatellite` (no admin rights)
   and an HKCU Add/Remove Programs entry.
   `Get-ScheduledTask OtoDockSatellite | Get-ScheduledTaskInfo` inspects it.
@@ -403,33 +486,37 @@ WantedBy=default.target
   `WorkingDirectory` is this install's `satellite/` folder, or the unit is
   absent.
 
-The uninstall removes the service registration and the whole install folder
-(code, venv, agents, MCPs, sessions, config and the credentials synced down),
-and the `~/.local/bin/otodock` link when it points into that folder. On
-macOS it also clears the two permissions macOS gave OtoDock Satellite.
-The toolchain the pairing installed (git, gh, Python, Node, pnpm, uv, jq,
-ripgrep, poppler-utils, sqlite3, the Claude Code and Codex npm globals,
-and on macOS Homebrew itself, `python@3.13` and the git credential helper
-in Homebrew's `bin`) **stays**: the installer skipped what was already
-there and keeps no record of what it added, and removing it blindly could
-break other software. The scripts print the `winget`, `apt` or `brew`
-commands for a full cleanup.
+The uninstall removes:
+
+- The service registration.
+- The whole install folder: code, venv, agents, MCPs, sessions, config and
+  the credentials synced down.
+- The `~/.local/bin/otodock` link, when it points into that folder.
+- On macOS, the two permissions macOS gave OtoDock Satellite.
+
+The toolchain the pairing installed **stays**: git, gh, Python, Node, pnpm,
+uv, jq, ripgrep, poppler-utils, sqlite3 and the Claude Code and Codex npm
+globals. On macOS that includes Homebrew itself, `python@3.13` and the git
+credential helper in Homebrew's `bin`. The installer skipped what was already
+there and keeps no record of what it added. Removing it blindly could break
+other software. The scripts print the `winget`, `apt` or `brew` commands for a
+full cleanup.
 
 ## Development
 
 ```bash
-python3 -m venv satellite/venv && satellite/venv/bin/pip install -r satellite/requirements.txt -r proxy/requirements-test.txt   # once
+python3 -m venv satellite/venv && satellite/venv/bin/pip install -r satellite/requirements.txt && satellite/venv/bin/pip install -r proxy/requirements-test.txt   # once
 cd satellite && venv/bin/python -m pytest
 ```
 
 - The suite also runs at the host floor (Python 3.10, CI's `satellite-floor`
-  job): `requirements.txt` carries `tomli` below 3.11, and the tests that
+  job). `requirements.txt` carries `tomli` below 3.11, and the tests that
   parse a composed `config.toml` go through `tests/_toml.py`.
   `tests/test_python_floor.py` pins every site that states the floor, this
   README's Prerequisites included.
-- `_vendored/` holds copies of proxy modules, pinned by hash in
-  `config.py`: edit the proxy source and run `scripts/sync-satellite-code.sh`,
-  never the copy (`PROTOCOL.md`, "Vendored modules").
+- `_vendored/` holds copies of proxy modules, pinned by hash in `config.py`.
+  Edit the proxy source and run `scripts/sync-satellite-code.sh`. Never edit
+  the copy (`PROTOCOL.md`, "Vendored modules").
 - Every change to the satellite's code bumps `SATELLITE_VERSION` in
   `config.py`: that is what makes paired machines update.
 - On a machine that also runs the platform, link the platform's MCPs to skip

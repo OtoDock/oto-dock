@@ -1,6 +1,6 @@
 """SerializedVad — SileroVad behind one worker thread.
 
-Two problems, one mechanism (P2.2 / audit F11):
+Two problems, one mechanism:
 
 - Inference off the event loop: Silero runs synchronously per 20 ms inbound
   frame; its p99 spikes on a busy VM block the paced TTS sender mid-frame —

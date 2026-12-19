@@ -105,7 +105,9 @@ async def test_a_short_stall_is_reported_once_with_its_stack(caplog):
     assert s["stalls"] == 0  # below the 2 s threshold
     assert s["slow"] >= 1
     assert s["histogram_ms"]["250"] >= 1
-    assert s["lateness_ms"]["1m"]["max"] >= 300
+    # The "1m" figure is the current minute only, empty again when a minute
+    # turns between the stall and this read; the hour holds it either way.
+    assert s["lateness_ms"]["1h"]["max"] >= 300
 
 
 @pytest.mark.asyncio
@@ -130,7 +132,11 @@ async def test_lateness_and_executor_stats():
     wd.watch_executor("test", ex)
     try:
         assert wd.start(threshold_s=2.0, report_s=0.25)
-        await asyncio.sleep(0.4)
+        # A loaded box can hold the loop past a fixed sleep: wait for the ticks.
+        for _ in range(100):
+            if wd.stats()["lateness_ms"]["1m"]["ticks"] >= 4:
+                break
+            await asyncio.sleep(0.05)
         s = wd.stats()
         wd.stop()
         one = s["lateness_ms"]["1m"]
@@ -197,7 +203,7 @@ async def test_a_call_holding_the_gil_is_a_stall_not_a_freeze(caplog, monkeypatc
     monkeypatch.setattr(wd, "_FROZEN_S", 0.05)
     assert wd.start(threshold_s=0.1, tick_s=0.01, watch_s=0.005)
     await asyncio.sleep(0.1)  # the first tick lands
-    # About 0.3 s on the dev box, never under 0.15.
+    # About 0.3 s on the reference machine, never under 0.15.
     _wall, share = cpu_share(lambda: _gil_held_call_for_the_test(4_000_000))
     await asyncio.sleep(0.3)  # ticks resume: the recovery is seen
     wd.stop()

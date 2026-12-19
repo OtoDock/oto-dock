@@ -1,4 +1,5 @@
 import type { Run } from '../api/runs'
+import type { BADGE_TONE } from '../components/ui/classes'
 import { RUN_KIND_LABEL, RUN_KIND_STYLE, formatTrigger, isRunKind } from './kinds/task'
 
 export { formatTrigger }
@@ -7,8 +8,8 @@ export { formatTrigger }
 // (the initial release's config-file tasks); no writer has minted it since,
 // so it is a legacy read-through beside the mirror's kinds, not a kind.
 const LEGACY_RUN_KIND_LABEL: Record<string, string> = { static: 'Static' }
-const NEUTRAL_STYLE = 'bg-surface-muted text-secondary'
-const LEGACY_RUN_KIND_STYLE: Record<string, string> = { static: NEUTRAL_STYLE }
+type Tone = keyof typeof BADGE_TONE
+const LEGACY_RUN_KIND_STYLE: Record<string, Tone> = { static: 'neutral' }
 
 // Internal task types that should be filtered out of user-facing lists
 // (admin History). Admin views show them via the audit log.
@@ -28,10 +29,11 @@ export function getTaskTypeLabel(taskType: string | null): string {
   return LEGACY_RUN_KIND_LABEL[taskType] ?? taskType
 }
 
-export function getTaskTypeStyle(taskType: string | null): string {
-  if (!taskType) return NEUTRAL_STYLE
+/** The run kind's chip tone, a key of `BADGE_TONE`; an unknown word is quiet. */
+export function getTaskTypeTone(taskType: string | null): Tone {
+  if (!taskType) return 'neutral'
   if (isRunKind(taskType)) return RUN_KIND_STYLE[taskType]
-  return LEGACY_RUN_KIND_STYLE[taskType] ?? NEUTRAL_STYLE
+  return LEGACY_RUN_KIND_STYLE[taskType] ?? 'neutral'
 }
 
 export interface SessionGroup {

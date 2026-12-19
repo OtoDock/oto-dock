@@ -21,18 +21,20 @@ def create_meeting(meeting_id: str, topic: str, participants: str,
                    moderator: str, strategy: str, max_turns: int,
                    parent_chat_id: str, parent_session_id: str | None,
                    parent_run_id: str | None, scope: str,
-                   created_by: str | None) -> dict:
+                   created_by: str | None, role_cap: str = "") -> dict:
+    """Write a meeting row. ``role_cap`` is the role its participants keep
+    (``auth/providers.work_cap``), "" for none."""
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO meetings
                (id, topic, participants, active_participants, moderator,
                 strategy, max_turns, parent_chat_id, parent_session_id,
-                parent_run_id, scope, created_by, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                parent_run_id, scope, created_by, created_at, role_cap)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (meeting_id, topic, participants, participants, moderator,
              strategy, max_turns, parent_chat_id, parent_session_id,
-             parent_run_id, scope, created_by, now),
+             parent_run_id, scope, created_by, now, role_cap or ""),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM meetings WHERE id=%s", (meeting_id,)).fetchone()
@@ -251,6 +253,26 @@ def get_meeting_count(agent: str | None = None,
     with get_conn() as conn:
         row = conn.execute(f"SELECT COUNT(*) AS cnt FROM meetings {where}", params).fetchone()
         return row["cnt"] if row else 0
+
+
+def list_live_meetings_of_agent(agent: str) -> list[dict]:
+    """The meetings that are not over where the agent is the moderator or a
+    participant (a paused agent's end)."""
+    import json as _json
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM meetings WHERE NOT (status = ANY(%s))",
+            (sorted(meeting_status.TERMINAL),),
+        ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            joined = set(_json.loads(r["participants"] or "[]"))
+        except (TypeError, ValueError):
+            joined = set()
+        if r["moderator"] == agent or agent in joined:
+            out.append(dict(r))
+    return out
 
 
 def list_live_meetings_created_by(sub: str) -> list[dict]:

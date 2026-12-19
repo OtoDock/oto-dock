@@ -14,6 +14,7 @@ import time
 import pytest
 
 from services.infra import file_bookkeeping as fb
+from tests._bin import bytes_of
 
 
 @pytest.fixture
@@ -79,7 +80,8 @@ def owner(monkeypatch):
     from storage.files import recover_bin_store
     seen = {"captured": [], "tombstoned": []}
     monkeypatch.setattr(recover_bin_store, "capture",
-                        lambda agent, rel, content, reason, **_k: seen["captured"].append((rel, content)))
+                        lambda agent, rel, content, reason, **_k: seen["captured"].append((rel, bytes_of(content)))
+                        or {"file_hash": "sha256:kept"})
     monkeypatch.setattr(fb, "tombstone_path_sync", lambda agent, rel, **_k: seen["tombstoned"].append(rel))
     return seen
 
@@ -164,7 +166,7 @@ def test_a_file_moved_over_the_name_after_the_capture_is_not_removed(agent_dir, 
     saw = _saw(target)
 
     def captured_then_swapped(agent, rel, content, reason, **_k):
-        owner["captured"].append((rel, content))
+        owner["captured"].append((rel, bytes_of(content)))
         (target.parent / "theirs").write_text("theirs")
         os.replace(target.parent / "theirs", target)
 
@@ -212,7 +214,7 @@ def test_the_platform_delete_hands_the_values_on_and_finishes_its_record(agent_d
     done: list = []
     monkeypatch.setattr(fb, "schedule_library_projection", lambda agent, rel, *, deleted: done.append(("library", rel, deleted)))
 
-    async def pushed(agent, rel):
+    async def pushed(agent, rel, *, kept=""):
         done.append(("push", rel))
 
     monkeypatch.setattr(fb, "push_file_delete", pushed)
@@ -223,3 +225,28 @@ def test_the_platform_delete_hands_the_values_on_and_finishes_its_record(agent_d
     assert target.exists() and done == []
     assert asyncio.run(fb.delete_platform_file("pa", agent_dir, target, expect=_saw(target))) is False
     assert not target.exists() and done == [("library", REL, True), ("push", REL)]
+
+
+@pytest.mark.parametrize("why", ["a bin full of protected copies", "past the bin's size", "an empty file"])
+def test_a_delete_counts_each_file_the_bin_kept_no_copy_of(agent_dir, monkeypatch, tmp_path, why):
+    """One file and a folder: each file with bytes the bin kept no copy of is
+    counted, whatever kept it out. An empty file needs no copy."""
+    import config
+    from api.agents.file_io import _delete_tree_sync
+    from storage.files import recover_bin_store
+    monkeypatch.setattr(config, "RECOVER_BIN_DIR", tmp_path / "bin")
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path / "agents")
+    docs = agent_dir / "workspace" / "docs"
+    (docs / "c.md").write_text("c")
+    if why == "an empty file":
+        for name in ("a.md", "b.md", "c.md"):
+            (docs / name).write_bytes(b"")
+    elif why == "past the bin's size":
+        monkeypatch.setattr(config, "RECOVER_BIN_MAX_BYTES", 0)
+    else:
+        monkeypatch.setattr(recover_bin_store, "agent_cap", lambda: 1)
+        assert recover_bin_store.capture("pa", "workspace/x.md", b"x", "conflict", based=True) is not None
+    expected = why != "an empty file"
+    assert fb._delete_file_sync("pa", agent_dir, "workspace/docs/c.md") is expected
+    assert _delete_tree_sync("pa", "pa/workspace/docs", "workspace/docs")[0] == (2 if expected else 0)
+

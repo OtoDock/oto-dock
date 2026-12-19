@@ -737,7 +737,7 @@ def _build_folders_section(
             )
             srows.append(
                 "- `/config/` (RW) — The agent's configuration. Holds "
-                "`agent.md` (the persona) and `context/` (auto-loaded every "
+                f"`agent.md` ({_agent_md_words(ctx, 'the persona')}) and `context/` (auto-loaded every "
                 "session). Only managers see this folder.\n"
             )
         else:
@@ -801,7 +801,7 @@ def _build_folders_section(
     if roles.can_manage(ctx.role):
         rows.append(
             "- `/config/` (RW) — The agent's configuration. Holds "
-            "`agent.md` (the agent persona) and `context/` (files that "
+            f"`agent.md` ({_agent_md_words(ctx, 'the agent persona')}) and `context/` (files that "
             "auto-load into every session of this agent). Only managers "
             "see this folder.\n"
         )
@@ -928,6 +928,29 @@ def _missing_tool_block(
     )
 
 
+#: The persona bullet of an agent whose persona has the community's part.
+_TWO_PARTS_PERSONA = (
+    "- This agent's persona has two parts. The community's part comes first "
+    "and only an update changes it. This agent's own instructions are "
+    "`/config/agent.md`, read after it, and they win: write there what a "
+    "manager asks for, never a copy of the community's part."
+)
+
+
+def _persona_has_two_parts(ctx: SecurityContext) -> bool:
+    """The builder's word (``ctx.persona_parts``), read off the event loop:
+    the path prompt makes no store call."""
+    return ctx.persona_parts == "two"
+
+
+def _agent_md_words(ctx: SecurityContext, whole: str) -> str:
+    """What the ``/config/`` row calls ``agent.md``: ``whole`` for a whole
+    persona, the agent's own instructions for one in two parts."""
+    if _persona_has_two_parts(ctx):
+        return "this agent's own instructions, read after the community's part of its persona"
+    return whole
+
+
 def _build_building_agents_section(
     ctx: SecurityContext,
     *,
@@ -1022,9 +1045,11 @@ def _build_building_agents_section(
         # split stated plainly, everything lands in memory instead — memory
         # has an imperative directive, worked examples and a no-approval
         # tool, so it wins every ambiguity by default.
-        "- The persona is `/config/agent.md` (loaded first in every "
-        "session) — this agent's role and soul: its job, working style, "
-        "standards and judgment. When this user tells you WHO this agent "
+        (_TWO_PARTS_PERSONA if _persona_has_two_parts(ctx) else
+         "- The persona is `/config/agent.md` (loaded first in every "
+         "session) — this agent's role and soul: its job, working style, "
+         "standards and judgment.")
+        + " When this user tells you WHO this agent "
         f"should be or HOW it should work, write it there via "
         f"{persona_write}; when they tell you a FACT (people, projects, "
         "state, preferences), that goes to memory instead. Never write "
@@ -1069,7 +1094,7 @@ def _build_building_agents_section(
     notice = ""
     try:
         import config as _config
-        if _config.persona_is_unconfigured(ctx.agent):
+        if _config.persona_is_unconfigured(ctx.agent, two_parts=_persona_has_two_parts(ctx)):
             notice = (
                 f"**The `{ctx.agent}` agent's persona is still empty** — it "
                 "has a title and nothing else, so this agent starts every "
@@ -1208,7 +1233,7 @@ def build_permission_context(
         ) if has_file_tools else ""
         # Sandboxed sessions only: HOME is a tmpfs there (a paired
         # machine has a real home). The workspace venv is the sanctioned persistent
-        # package home — see SANDBOX.md "Persistent packages".
+        # package home.
         persistent_note = "" if unsandboxed else (
             "Installs into HOME (`pip install --user`, `npm -g`, tool "
             "caches) vanish when the session ends — HOME is a temporary "

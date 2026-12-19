@@ -22,6 +22,8 @@ import pytest
 
 import config
 import startup
+import startup_jobs
+from core import background, drain
 from core.events import stream_pump
 from tests.fixtures.characterization.golden_master import check_golden
 
@@ -105,13 +107,10 @@ def _spy_wait_for(monkeypatch) -> list[float]:
 @pytest.fixture(autouse=True)
 def _no_leftovers():
     pumps = dict(stream_pump._active_pumps)
-    tasks = list(startup._bg_tasks)
     stream_pump._active_pumps.clear()
-    startup._bg_tasks.clear()
     yield
     stream_pump._active_pumps.clear()
     stream_pump._active_pumps.update(pumps)
-    startup._bg_tasks[:] = tasks
 
 
 # --- the sweep -------------------------------------------------------------
@@ -193,11 +192,10 @@ async def test_the_loop_starts_a_tick_a_minute(monkeypatch):
 
     async def item():
         runs.append("ran")
-    ticks: set = set()
-    loop = asyncio.create_task(startup._registry_sweep_loop([("char-loop item", item)], ticks))
+    loop = asyncio.create_task(startup._registry_sweep_loop([("char-loop item", item)]))
     with pytest.raises(asyncio.CancelledError):
         await loop
-    while ticks:
+    while background.running("sweeps"):
         await _REAL_SLEEP(0)
     check_golden("startup/sweep-loop", {"sleeps": delays, "runs": runs})
 
@@ -206,7 +204,7 @@ async def test_the_loop_starts_a_tick_a_minute(monkeypatch):
 async def test_what_each_sweep_calls(monkeypatch):
     from core.credentials import catalog_install_registry
     from core.session import session_manager
-    from services.community import community_agent_updater
+    from services.community import catalog_auto_update, community_agent_updater
     from services.containers import idle
     from services.infra import (
         quota_monitor,
@@ -216,6 +214,7 @@ async def test_what_each_sweep_calls(monkeypatch):
     )
     from services.mcp import mcp_autoupdate
     from services.media import media_pipeline, preview_snapshots
+    from services.tool_jobs import jobs as tool_jobs
     from storage import database
     from storage.files import file_tombstones_store, recover_bin_store
 
@@ -227,10 +226,12 @@ async def test_what_each_sweep_calls(monkeypatch):
         (quota_monitor, "check_quotas"), (subscription_health, "check_subscription_health"),
         (subscription_window_alerts, "check_window_alerts"), (mcp_autoupdate, "maybe_run_weekly"),
         (community_agent_updater, "maybe_notify_updates"), (catalog_install_registry, "sweep_stale"),
-        (idle, "sweep_once"),
+        (idle, "sweep_once"), (catalog_auto_update, "maybe_run_weekly"),
     ):
         _spy(monkeypatch, module, name, calls.append)
+    _spy(monkeypatch, tool_jobs, "sweep", calls.append, label="tool_jobs.sweep")
     monkeypatch.setattr(recover_bin_store, "delete_expired", lambda: calls.append("recover_bin_store.delete_expired"))
+    monkeypatch.setattr(recover_bin_store, "enforce_caps", lambda: calls.append("recover_bin_store.enforce_caps"))
     monkeypatch.setattr(file_tombstones_store, "delete_expired", lambda: calls.append("tombstones.delete_expired"))
 
     async def fingerprints():
@@ -398,31 +399,31 @@ async def test_the_delayed_boot_tasks(monkeypatch, caplog):
     _spy(monkeypatch, scheduler, "fire_downtime", calls.append, returns=3)
 
     with caplog.at_level(logging.INFO, logger="otodock"):
-        await startup._boot_continue()
+        await startup_jobs._boot_continue()
         wakes["woken"] = 0
-        await startup._boot_continue()
+        await startup_jobs._boot_continue()
         wakes["woken"] = None
-        await startup._boot_continue()
+        await startup_jobs._boot_continue()
         got["what_the_last_process_left"] = {"sleeps": list(delays), "calls": list(calls),
                                              "logged": _logged(caplog)}
         delays.clear()
         calls.clear()
         caplog.clear()
 
-        await startup._boot_relay_events()
+        await startup_jobs._boot_relay_events()
         _spy(monkeypatch, relay_events, "sync_all", calls.append, raises=RuntimeError("no relay"))
-        await startup._boot_relay_events()
+        await startup_jobs._boot_relay_events()
         got["relay_events"] = {"sleeps": list(delays), "calls": list(calls), "logged": _logged(caplog)}
         delays.clear()
         calls.clear()
         caplog.clear()
 
         bringup = SimpleNamespace(startup_docker_mcps=lambda: calls.append("startup_docker_mcps"))
-        await startup._docker_mcp_bringup(bringup)
+        await startup_jobs._docker_mcp_bringup(bringup)
 
         def _no_docker():
             raise RuntimeError("no docker")
-        await startup._docker_mcp_bringup(SimpleNamespace(startup_docker_mcps=_no_docker))
+        await startup_jobs._docker_mcp_bringup(SimpleNamespace(startup_docker_mcps=_no_docker))
         got["docker_bringup"] = {"calls": list(calls), "logged": _logged(caplog)}
         calls.clear()
         caplog.clear()
@@ -438,15 +439,15 @@ async def test_the_delayed_boot_tasks(monkeypatch, caplog):
         _spy(monkeypatch, phone_config, "notify_phone_config_changed", calls.append)
         delays = _spy_sleep(monkeypatch, ticks=3)
         with pytest.raises(asyncio.CancelledError):
-            await startup._phone_classifier_token_refresh_loop()
+            await startup_jobs._phone_classifier_token_refresh_loop()
         got["phone_token_refresh"] = {"sleeps": list(delays), "calls": list(calls), "logged": _logged(caplog)}
     check_golden("startup/boot-tasks", got)
 
 
 # --- the lifespan ----------------------------------------------------------
 
-BOOT_STEPS = ("_boot_process", "_boot_database", "_boot_registrations", "_boot_mcps",
-              "_boot_subscriptions", "_boot_services", "_boot_arm")
+BOOT_STEPS = ("_boot_process", "_boot_database", "_boot_recover_bin", "_boot_registrations", "_boot_mcps",
+              "_boot_subscriptions", "_boot_check_pool", "_boot_services", "_boot_arm")
 
 
 class _Lifespan:
@@ -466,7 +467,7 @@ class _Lifespan:
                             self._step("_shutdown_sessions", raises.get("_shutdown_sessions")))
         monkeypatch.setattr(startup, "_shutdown_cleanup",
                             self._step("_shutdown_cleanup", raises.get("_shutdown_cleanup")))
-        _spy(monkeypatch, stream_pump, "note_platform_ending", note)
+        _spy(monkeypatch, drain, "note_stopping", note)
         _spy(monkeypatch, app_supervisor, "stop_all", note, raises=raises.get("stop_all"))
 
         async def dispatcher_shutdown():
@@ -512,6 +513,66 @@ def test_the_open_documents_hear_the_offboarding_event():
     assert source.find("_wopi.register_offboarding()") < source.find("_app_lifecycle.register()")
 
 
+def test_the_platforms_loop_is_bound_first_and_a_purged_session_may_be_told_again():
+    """``tool_listing.keep`` runs in a worker thread: without the loop the
+    boot binds its listing is dropped, with every test green (the hop's own
+    test binds the loop itself). The boot binds it before anything
+    registers. A purged session's id may come back: the refusals forget whom
+    they told."""
+    registrations = inspect.getsource(startup._boot_registrations)
+    bind = registrations.find("background.bind_loop()")
+    assert bind != -1 and bind < registrations.find("agent_provisioning.install()")
+    assert ("_mcp_gateway.add_purge_hook(_token_refusals.forget_session)"
+            in inspect.getsource(startup._boot_services))
+
+
+@pytest.mark.asyncio
+async def test_the_bins_caps_are_kept_at_the_boot_before_any_machine_connects(monkeypatch):
+    """A copy taken past the cap before a restart made no room. The boot's own
+    step, which the lifespan awaits before it serves (the lifespan-order golden),
+    reaps the expired entries, puts each agent's bin under its cap, then drops
+    the rows whose file is gone, all done when the step returns."""
+    import threading
+
+    from storage.files import recover_bin_store
+    done: list[str] = []
+    let_go = threading.Event()
+
+    def caps():
+        let_go.wait(5)
+        done.append("caps")
+
+    monkeypatch.setattr(recover_bin_store, "delete_expired", lambda: done.append("reap"))
+    monkeypatch.setattr(recover_bin_store, "enforce_caps", caps)
+    monkeypatch.setattr(recover_bin_store, "prune_missing_blobs", lambda: done.append("rows without files"))
+    later = threading.Timer(0.05, let_go.set)
+    later.start()
+    await startup._boot_recover_bin()
+    assert done == ["reap", "caps", "rows without files"]
+    later.join()
+
+
+def test_the_names_told_are_read_beside_the_other_state_kept_over_a_restart():
+    """The names each computer's people were told it cannot hold are state kept
+    over a restart, read by the sync's own step beside the revoked sign-ins, and
+    no longer in the Recover bin's step."""
+    registrations = inspect.getsource(startup._boot_registrations)
+    read = registrations.find("await told.load_told_at_start()")
+    assert read != -1 and registrations.find("session_revocation.load") < read
+    assert "told" not in inspect.getsource(startup._boot_recover_bin)
+
+
+def test_the_computers_below_the_floor_are_read_back_and_told_at_the_start():
+    """A computer that cannot update by itself reads as refused from the
+    first request on (``load_refused``, once the satellite's hooks are in),
+    and the boot step tells the admins and the owners in one list."""
+    services = inspect.getsource(startup._boot_services)
+    assert services.find("await asyncio.to_thread(machine_update.load_refused)") > services.find(
+        "satellite_ws.register()") > -1
+    assert '("the computers below the floor", machine_update.tell_below_floor)' in inspect.getsource(
+        startup_jobs._boot_continue)
+
+
 def test_the_session_index_loads_before_the_boot_reads_it():
     """Recovery reads a session's machine from its own record: an index loaded
     after it reads every session as unrecorded, and falls back to the pin."""
@@ -520,6 +581,213 @@ def test_the_session_index_loads_before_the_boot_reads_it():
     assert load != -1
     for reader in ("cut_turns.record_at_boot(", "run_recovery.defer_orphaned_runs("):
         assert load < source.find(reader), reader
+
+
+# --- the boot's table (startup_jobs) ----------------------------------------
+
+def _runs(row) -> str:
+    """The function a row's real ``start`` runs, read off its coroutine
+    (closed unrun)."""
+    coro = row.start()
+    try:
+        return f"{coro.cr_frame.f_globals['__name__']}.{coro.cr_code.co_qualname}"
+    finally:
+        coro.close()
+
+
+def test_the_boot_jobs_table():
+    """Every row's name, phase, condition, early stop and the function its
+    real ``start`` runs: a row added, dropped or pointed at another function
+    shows in the golden."""
+    rows = [{"name": row.name, "phase": row.phase,
+             "when": "" if row.when is startup_jobs._always else row.when.__name__,
+             "stops_first": row.stops_first,
+             "after_stop": row.after_stop.__name__ if row.after_stop else "",
+             "runs": _runs(row)} for row in startup_jobs.BOOT_JOBS]
+    assert len({r["name"] for r in rows}) == len(rows)
+    check_golden("startup/boot-jobs", rows)
+
+
+def _fake_starts(monkeypatch, ran: list[str]):
+    import dataclasses
+
+    def fake(name):
+        async def body():
+            ran.append(name)
+            await _REAL_SLEEP(3600)
+        return body
+    monkeypatch.setattr(startup_jobs, "BOOT_JOBS", tuple(
+        dataclasses.replace(row, start=fake(row.name)) for row in startup_jobs.BOOT_JOBS))
+
+
+async def _settle_and_stop() -> None:
+    await _REAL_SLEEP(0)
+    for task in background.running(startup_jobs.OWNER):
+        task.cancel()
+    await _REAL_SLEEP(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row,on,off", [
+    ("license-check", {"cloud": False, "relay": True}, {"cloud": True, "relay": True}),
+    ("license-check", {"cloud": False, "relay": True}, {"cloud": False, "relay": False}),
+    ("release-check", {"disabled": ""}, {"disabled": "air-gapped"}),
+    ("template-app-seeder", {"queue": True}, {"queue": False}),
+])
+async def test_a_row_starts_only_when_its_condition_holds(monkeypatch, caplog, row, on, off):
+    import config
+    from services.billing import license_check_worker, relay_client
+    from services.community import template_app_seeder
+    from services.infra import release_check
+    ran: list[str] = []
+    _fake_starts(monkeypatch, ran)
+    phase = next(r.phase for r in startup_jobs.BOOT_JOBS if r.name == row)
+
+    def world(state):
+        monkeypatch.setattr(config, "OTODOCK_CLOUD", state.get("cloud", False))
+        monkeypatch.setattr(license_check_worker.config, "OTODOCK_CLOUD", state.get("cloud", False))
+        monkeypatch.setattr(relay_client, "is_available", lambda: state.get("relay", True))
+        monkeypatch.setattr(release_check, "disabled_reason", lambda: state.get("disabled", ""))
+        monkeypatch.setattr(template_app_seeder, "_queue", asyncio.Queue() if state.get("queue", True) else None)
+
+    seen = {}
+    for label, state in (("on", on), ("off", off)):
+        world(state)
+        ran.clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="otodock"):
+            started = startup_jobs.start(phase)
+        await _settle_and_stop()
+        seen[label] = (row in started, any("not started" in r.getMessage() for r in caplog.records
+                                           if r.name == "otodock"))
+    assert seen == {"on": (True, False), "off": (False, True)}
+
+
+@pytest.mark.asyncio
+async def test_a_phase_started_twice_starts_each_job_once(monkeypatch):
+    ran: list[str] = []
+    _fake_starts(monkeypatch, ran)
+    first = startup_jobs.start(startup_jobs.REGISTRATIONS)
+    again = startup_jobs.start(startup_jobs.REGISTRATIONS)
+    await _REAL_SLEEP(0)
+    assert first and again == []
+    assert sorted(ran) == sorted(first)
+    await _settle_and_stop()
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_raises_is_logged_and_the_next_one_starts(monkeypatch, caplog):
+    import dataclasses
+
+    from services.community import template_app_seeder
+    monkeypatch.setattr(template_app_seeder, "_queue", asyncio.Queue())
+    ran: list[str] = []
+    _fake_starts(monkeypatch, ran)
+    rows = list(startup_jobs.BOOT_JOBS)
+    names = [r.name for r in rows if r.phase == startup_jobs.REGISTRATIONS]
+
+    def raising_when():
+        raise RuntimeError("no store")
+
+    def raising_start():
+        raise RuntimeError("no module")
+    rows = [dataclasses.replace(r, when=raising_when) if r.name == names[0]
+            else dataclasses.replace(r, start=raising_start) if r.name == names[1] else r for r in rows]
+    monkeypatch.setattr(startup_jobs, "BOOT_JOBS", tuple(rows))
+    with caplog.at_level(logging.ERROR, logger="otodock"):
+        started = startup_jobs.start(startup_jobs.REGISTRATIONS)
+    await _settle_and_stop()
+    assert started == names[2:]
+    failed = [r.getMessage() for r in caplog.records if r.name == "otodock" and r.levelno >= logging.ERROR]
+    assert failed == [f"Startup: {names[0]} did not start (continuing)",
+                      f"Startup: {names[1]} did not start (continuing)"]
+
+
+@pytest.mark.asyncio
+async def test_the_boot_jobs_end_at_once_at_the_stop(monkeypatch):
+    """Every boot job is a loop or a pass the next start takes up again: the
+    stop cancels each at once and waits no grace for any."""
+    import time
+
+    from services.community import template_app_seeder
+    monkeypatch.setattr(template_app_seeder, "_queue", asyncio.Queue())
+    ran: list[str] = []
+    _fake_starts(monkeypatch, ran)
+    for phase in (startup_jobs.REGISTRATIONS, startup_jobs.MCPS, startup_jobs.SERVICES):
+        startup_jobs.start(phase)
+    await _REAL_SLEEP(0)
+    assert len(background.running(startup_jobs.OWNER)) == len(ran) > 30
+    began = time.monotonic()
+    assert await background.cancel_all(grace=2.0, timeout=1.0) == 0
+    assert time.monotonic() - began < 0.5 and background.running(startup_jobs.OWNER) == []
+
+
+def test_the_rows_whose_phase_is_a_need():
+    """The heartbeat after the machines' registrations, the drain's activity
+    after its counters, the 60 s sweep after the broadcasters: all in the
+    services step, which starts its jobs last; the OAuth worker after the
+    manifest scan of the MCP step."""
+    phase = {row.name: row.phase for row in startup_jobs.BOOT_JOBS}
+    order = [row.phase for row in startup_jobs.BOOT_JOBS]
+    for name in ("satellite-heartbeat", "drain-activity", "registry-sweep", "oauth-refresh"):
+        assert phase[name] == startup_jobs.SERVICES, name
+    assert order.index(startup_jobs.MCPS) < order.index(startup_jobs.SERVICES)
+
+
+def _last_statement(fn) -> str:
+    import ast
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    return ast.unparse(tree.body[0].body[-1])
+
+
+def test_each_boot_step_starts_its_jobs_as_its_last_statement():
+    """And the registrations step binds the platform's loop as its first
+    statement, before any of its imports' code can hand work to it."""
+    import ast
+    import textwrap
+    body = ast.parse(textwrap.dedent(inspect.getsource(startup._boot_registrations))).body[0].body
+    code = [stmt for stmt in body if not isinstance(stmt, (ast.Import, ast.ImportFrom))
+            and not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))]
+    assert ast.unparse(code[0]) == "background.bind_loop()"
+    assert _last_statement(startup._boot_registrations) == "startup_jobs.start(startup_jobs.REGISTRATIONS)"
+    assert _last_statement(startup._boot_mcps) == "startup_jobs.start(startup_jobs.MCPS)"
+    assert _last_statement(startup._boot_services) == "startup_jobs.start(startup_jobs.SERVICES)"
+
+
+def test_no_boot_job_starts_outside_the_table():
+    import ast
+    from pathlib import Path
+    root = Path(startup.__file__).resolve().parent
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(("tests/", "venv/")) or rel == "startup_jobs.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.keyword) and node.arg == "owner" and \
+                    isinstance(node.value, ast.Constant) and node.value.value == startup_jobs.OWNER:
+                found.append(f"{rel}:{node.lineno}")
+    assert found == []
+
+
+def test_the_chat_moves_a_restart_cut_settle_in_the_boot_and_the_reaper_opens_on_its_sleep():
+    """The restart pass fails the moves a restart cut and sweeps their
+    staging: awaited by the services step, before the first request, never
+    a background job's first step beside the first sign-ins."""
+    import ast
+    import textwrap
+
+    from core.remote import remote_reaper
+    services = inspect.getsource(startup._boot_services)
+    settle = services.find("await asyncio.to_thread(chat_move.settle_at_start)")
+    assert settle != -1 and settle < services.find("startup_jobs.start(startup_jobs.SERVICES)")
+    body = ast.parse(textwrap.dedent(inspect.getsource(remote_reaper.reap_idle_remote_sessions))).body[0].body
+    loop = next(stmt for stmt in body if isinstance(stmt, ast.While))
+    assert all(isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+               for stmt in body[:body.index(loop)])
+    assert ast.unparse(loop.body[0]) == "await asyncio.sleep(60)"
+    assert "settle_at_start" not in inspect.getsource(remote_reaper.reap_idle_remote_sessions)
 
 
 @pytest.mark.asyncio
@@ -575,33 +843,75 @@ async def test_a_shutdown_step_that_fails(monkeypatch, caplog, failing):
 
 @pytest.mark.asyncio
 async def test_the_workers_stop_in_order(monkeypatch, caplog):
-    from services.billing import license_check_worker
-    from services.engines import token_fanout
-    from services.infra import release_check
+    """The six jobs that stop before the sessions close, in the table's order,
+    each with the bound its stop waits, the OAuth worker's wait for its
+    refreshes right after its own stop; a stop that fails is logged under the
+    job's name and the next is still stopped."""
     from services.oauth import oauth_refresh_worker
-    from services.phone import phone_health_worker
-    from services.webhooks import subscription_renewer
-    workers = {"oauth_refresh_worker": oauth_refresh_worker, "subscription_renewer": subscription_renewer,
-               "license_check_worker": license_check_worker, "release_check": release_check,
-               "phone_health_worker": phone_health_worker, "token_fanout": token_fanout}
-
-    def stopper(label: str, order: list[str], fail: bool):
-        async def stop():
-            order.append(label)
-            if fail:
-                raise RuntimeError(f"{label} failed")
-        return stop
+    first = [row.name for row in startup_jobs.BOOT_JOBS if row.stops_first]
+    bound = inspect.signature(background.stop).parameters["timeout"].default
 
     got = {}
     for run, fail in (("clean", False), ("each one fails", True)):
         order: list[str] = []
-        for label, module in workers.items():
-            monkeypatch.setattr(module, "stop_worker", stopper(label, order, fail))
+        bounds: list[list] = []
+
+        async def waited(order=order):
+            order.append("the refreshes in flight")
+        monkeypatch.setattr(oauth_refresh_worker, "wait_for_refreshes", waited)
+        real_stop = background.stop
+
+        async def stop(owner, *names, fail=fail, real_stop=real_stop, bounds=bounds, **kw):
+            bounds.append([*names, kw.get("timeout", bound)])
+            if fail:
+                raise RuntimeError(f"{names[0]} failed")
+            return await real_stop(owner, *names, **kw)
+        monkeypatch.setattr(background, "stop", stop)
+
+        async def job(name, order=order):
+            try:
+                await _REAL_SLEEP(3600)
+            finally:
+                order.append(name)
+        for name in first:
+            background.spawn(job(name), name=name, owner=startup_jobs.OWNER, at_stop=background.CANCEL)
+        await _REAL_SLEEP(0)
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="otodock"):
             await startup._stop_workers()
-        got[run] = {"order": order, "logged": _logged(caplog)}
+        got[run] = {"order": list(order), "bounds": bounds, "logged": _logged(caplog)}
+        monkeypatch.setattr(background, "stop", real_stop)
+        await background.stop(startup_jobs.OWNER, *first, timeout=1.0)
     check_golden("startup/stop-workers", got)
+
+
+@pytest.mark.asyncio
+async def test_an_early_stop_says_stopped_only_for_a_job_that_ended(monkeypatch, caplog):
+    """A job that outlives its stop's bound gets the starter's error line
+    alone, never "stopped" while it still runs."""
+    row = next(r for r in startup_jobs.BOOT_JOBS if r.stops_first and r.after_stop is None)
+    monkeypatch.setattr(startup_jobs, "BOOT_JOBS", (row,))
+    real_stop = background.stop
+
+    async def short_bound(owner, *names, **_kw):
+        return await real_stop(owner, *names, timeout=0.1)
+    monkeypatch.setattr(background, "stop", short_bound)
+    release = asyncio.Event()
+
+    async def stubborn():
+        try:
+            await _REAL_SLEEP(3600)
+        except asyncio.CancelledError:
+            await release.wait()
+    task = background.spawn(stubborn(), name=row.name, owner=startup_jobs.OWNER, at_stop=background.CANCEL)
+    await _REAL_SLEEP(0)
+    with caplog.at_level(logging.INFO):
+        await startup_jobs.stop_first()
+    said = [r.getMessage() for r in caplog.records]
+    release.set()
+    await task
+    assert f"{row.name} stopped" not in said
+    assert f"background task {startup_jobs.OWNER}:{row.name} did not stop within 0 s" in said
 
 
 class _Layer:
@@ -626,8 +936,6 @@ async def test_the_sessions_close(monkeypatch, remote):
     order: list = []
     _spy(monkeypatch, scheduler, "shutdown", order.append)
     _spy(monkeypatch, meeting_orchestrator, "shutdown_meetings", order.append)
-    from core.session import interactive_session
-    _spy(monkeypatch, interactive_session, "close_all", order.append)
     monkeypatch.setattr(session_manager, "holding_engines", lambda: {
         "engine-a": _Layer(["a-session-1", "a-session-2"], order, fail=("a-session-1",)),
         "engine-b": _Layer(["b-session-1"], order),
@@ -665,10 +973,19 @@ class _Pump:
         self.order, self.fail = order, fail
         self.records_engine_turn = False
 
+    def note_cut_by_stop(self) -> None:
+        self.order.append(f"the turn of {self.session_id} is the stop's cut")
+
     def abort(self) -> None:
         self.order.append(f"abort {self.session_id}")
         if self.fail:
             raise RuntimeError("the abort failed")
+
+    def close_queue(self) -> None:
+        self.order.append(f"close the queue of {self.session_id}")
+
+    async def give_back_unsent(self) -> None:
+        self.order.append(f"give back the unsent of {self.session_id}")
 
 
 @pytest.mark.asyncio
@@ -702,14 +1019,14 @@ class _Tail:
     """Every collaborator of the shutdown's tail faked on its own module."""
 
     def __init__(self, monkeypatch, *, drained: bool = True, fail: bool = False):
-        from core import background, loop_watchdog
+        from core import background, check_pool, loop_watchdog
         from core.events import chat_writer
         from core.layers.direct import mcp as direct_mcp
         from core.remote import satellite_connection
         from core.session import session_state
         from services.engines import subscription_pool
         from services.mcp import docker_manager
-        from services.scheduler import run_recovery, scheduler
+        from services.scheduler import run_end, run_recovery, scheduler
         from storage import database, pg
 
         order: list = []
@@ -743,9 +1060,10 @@ class _Tail:
             {"id": "run-judge", "task_type": task_kinds.RUN_CHECK},
             {"id": "run-had-ended", "completed_at": "2026-01-01T00:00:00+00:00"}])
         _spy(monkeypatch, platform_marks, "note_clean_stop", note, raises=boom)
-        _spy(monkeypatch, database, "mark_orphaned_runs_failed", note, returns=2)
+        _spy(monkeypatch, run_end, "end_many", note, returns=2)
         _spy(monkeypatch, database, "mark_orphaned_meetings_failed", note, returns=1)
         _spy(monkeypatch, docker_manager, "end_running_compose", note, raises=boom, returns=1)
+        _spy(monkeypatch, check_pool, "stop", note, raises=boom, label="check_pool.stop")
         _spy(monkeypatch, background, "cancel_all", note, raises=boom, returns=3)
         _spy(monkeypatch, scheduler, "stop", note, label="scheduler.stop")
 
@@ -766,20 +1084,12 @@ class _Tail:
         self.wait_for_timeouts = _spy_wait_for(monkeypatch)
 
     async def run(self) -> dict:
-        async def _loop_of_the_lifespan():
-            try:
-                await _REAL_SLEEP(3600)
-            except asyncio.CancelledError:
-                self.order.append("a background loop was cancelled")
-                raise
         pump = _Pump("s-open", self.order)
         stream_pump._active_pumps["chat-open"] = pump
-        startup._bg_tasks.append(asyncio.create_task(_loop_of_the_lifespan()))
         await _REAL_SLEEP(0)
         log = _Log()
         await startup._shutdown_cleanup(log)
-        return {"order": self.order, "wait_for_timeouts": self.wait_for_timeouts, "logged": log.lines,
-                "bg_tasks_left": len(startup._bg_tasks)}
+        return {"order": self.order, "wait_for_timeouts": self.wait_for_timeouts, "logged": log.lines}
 
 
 @pytest.mark.asyncio

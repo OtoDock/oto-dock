@@ -152,7 +152,8 @@
      "slug": "char-agent",
      "team_account": false,
      "team_account_floor": "editor",
-     "updated_at": "<stamp>"
+     "updated_at": "<stamp>",
+     "weekly_persona_update": true
     },
     "model": "claude-char-1",
     "sticky_scope": "local:/char/.claude"

@@ -15,6 +15,7 @@ import psycopg
 from auth import roles
 from core import host_os
 from core.placement import LOCAL_PLACEMENT, PlacementCapabilities
+from core.sandbox import sandbox_render
 from services.mcp import team_line
 
 logger = logging.getLogger("otodock")
@@ -404,12 +405,12 @@ def _delegation_mcp_context(
     not here: they change at most starts, so they ride on the start's first
     turn (``core/session/start_context.py``) and the text stays the same.
 
-    Deliberately NO session-start notice for received files (removed
-    2026-08-14 after the first live test): a stamped once-only notice is
-    fragile against warmup/parallel config builds racing to consume it,
-    while the prompt's workspace listing already shows
-    ``workspace/inbox/<sender>/…`` on every session — presence + sender
-    for free. Senders put context IN the files (README) when it matters.
+    Deliberately NO session-start notice for received files: a stamped
+    once-only notice is fragile against warmup/parallel config builds
+    racing to consume it, while the prompt's workspace listing already
+    shows ``workspace/inbox/<sender>/…`` on every session — presence +
+    sender for free. Senders put context IN the files (README) when it
+    matters.
     """
     from storage.agents import agent_store
 
@@ -529,9 +530,10 @@ def _prompt_word(text: str, cap: int = _TEMPLATE_TITLE_CAP) -> str:
 
 def _template_apps(agent_name: str, user_sub: str = "") -> list[dict]:
     """The agent's shared apps and the person's own that a template or a
-    bundle gave: ``{title, slug, from_template, from_version}`` (sync store
-    reads: call off the loop)."""
-    from services.apps import app_blueprints
+    bundle gave: ``{title, slug, from_template, from_version, guide}``, the
+    last whether it brings a guide for the agent (sync store reads: call
+    off the loop)."""
+    from services.apps import app_blueprints, app_guide
     from storage import database as task_store
     username = task_store.get_username_by_sub(user_sub) if user_sub else ""
     rows = task_store.list_apps(agent_name, username or "")
@@ -542,21 +544,29 @@ def _template_apps(agent_name: str, user_sub: str = "") -> list[dict]:
         from_template, from_version = app_blueprints.origin_of(r)
         if from_template:
             out.append({"title": _prompt_word(str(r.get("title") or r.get("slug") or "")), "slug": r.get("slug") or "",
-                        "from_template": from_template, "from_version": from_version})
+                        "from_template": from_template, "from_version": from_version,
+                        "guide": bool(app_guide.live_guide(r))})
     return out
 
 
 def _display_mcp_context(agent_name: str, template_apps: list[dict] | None = None, **kwargs: Any) -> str | None:
-    """Tell the agent which of its apps came from a template, and which
-    one, so it knows the job each app was built for (app_blueprints.py)."""
+    """Tell the agent which of its apps came from a template or from the
+    community's apps, and which one, so it knows the job each app was built
+    for (app_blueprints.py). An app a manager added alone carries the mark
+    ``app:<entry>`` (services/community/template_app_seeder.py)."""
+    from services.community.template_app_seeder import LONE_MARK
     apps = template_apps or []
     if not apps:
         return None
     lines = ["## Apps from templates", "",
-             "These apps came from a template. Each line names it and its version."]
+             "These apps came from a template or from the community's apps. Each line names it and its version."]
     for a in apps[:_TEMPLATE_APPS_CAP]:
-        version = f" {a['from_version']}" if a.get("from_version") else ""
-        lines.append(f"- {_prompt_word(str(a['title']))} (`{a['slug']}`): from the `{a['from_template']}` template{version}.")
+        version = f" {_prompt_word(str(a['from_version']))}" if a.get("from_version") else ""
+        source = str(a["from_template"])
+        origin = (f"the community app `{source.removeprefix(LONE_MARK)}`" if source.startswith(LONE_MARK)
+                  else f"the `{source}` template")
+        guide = " It has a guide for you: `describe_app`." if a.get("guide") else ""
+        lines.append(f"- {_prompt_word(str(a['title']))} (`{a['slug']}`): from {origin}{version}.{guide}")
     if len(apps) > _TEMPLATE_APPS_CAP:
         lines.append(f"- and {len(apps) - _TEMPLATE_APPS_CAP} more: `list_apps` names them.")
     return "\n".join(lines)
@@ -740,17 +750,18 @@ def _ssh_hosts_context(
     #
     # Socket path: NOT under $OTO_SSH_KEY_DIR — on satellites that dir nests
     # in the session-secrets tree and `cm-%C` (40-hex) overflowed the 108-byte
-    # sun_path limit (ssh exits 255 before connecting; hit live 2026-07-11).
-    # The shell expands the chain to the OS's short PRIVATE runtime dir:
-    # XDG_RUNTIME_DIR (/run/user/<uid>, 0700, systemd Linux) → TMPDIR
-    # (per-user 0700 /var/folders/… on macOS) → /tmp (inside the local
-    # sandbox /tmp is mount-namespaced private; the chain only lands on a
-    # shared /tmp for exotic non-systemd admin-paired hosts).
+    # sun_path limit (ssh exits 255 before connecting). The shell expands the
+    # chain to the OS's short PRIVATE runtime dir: XDG_RUNTIME_DIR
+    # (/run/user/<uid>, 0700, systemd Linux) → TMPDIR (per-user 0700
+    # /var/folders/… on macOS) → /tmp (inside the local sandbox /tmp is
+    # mount-namespaced private; the chain only lands on a shared /tmp for
+    # exotic non-systemd admin-paired hosts).
     _row = host_os.of(placement.os)
     mux_capable = placement.isolates_with_bwrap or bool(_row is not None and _row.posix)
     # A machine that is no POSIX one serves the agent on a named pipe, which
     # only Windows' own ssh reads (the satellite names it as OTO_SSH).
     pipe_agent = bool(placement.is_remote and _row is not None and not _row.posix)
+    sandboxed = placement.isolates_with_bwrap
 
     keys_sentence = (
         "The platform holds the keys and signs for you through this session's "
@@ -764,7 +775,10 @@ def _ssh_hosts_context(
         "from your shell. " + keys_sentence
         + " The `StrictHostKeyChecking=accept-new` option makes "
         "the first connect record the host key automatically (later connects "
-        "verify against it) — reuse it on `scp`/`rsync` too."
+        "verify against it)"
+        + (", in the file the `UserKnownHostsFile` option names: reuse both"
+           if sandboxed else " — reuse it")
+        + " on `scp`/`rsync` too."
         + (" The ControlMaster options multiplex repeated commands over one "
            "authenticated connection — reuse them too so command bursts don't "
            "open a new TCP connection each time." if mux_capable else "")
@@ -772,7 +786,7 @@ def _ssh_hosts_context(
     ]
     for inst in instances:
         fv = inst.get("field_values", {}) or {}
-        command = format_ssh_host_command(fv, mux=mux_capable, pipe_agent=pipe_agent)
+        command = format_ssh_host_command(fv, mux=mux_capable, pipe_agent=pipe_agent, sandboxed=sandboxed)
         if command is None:
             continue
         name = (fv.get("name") or "").strip() or (fv.get("host") or "").strip()
@@ -799,6 +813,12 @@ PIPE_AGENT_NOTE = (
     "files with `scp -S \"$OTO_SSH\"`."
 )
 
+#: Where the lines of a session the platform's sandbox wraps keep the host
+#: keys they accept: a file directly in the session's home. ssh takes its own
+#: folder from the system's user list, whose home such a session cannot
+#: write, and makes no folder anywhere else.
+SANDBOXED_KNOWN_HOSTS = f"{sandbox_render.SESSION_HOME}/.ssh-known-hosts"
+
 _SSH_MUX_OPTS = (
     " -o ControlMaster=auto"
     ' -o ControlPath="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/oto-cm-%C"'
@@ -806,7 +826,8 @@ _SSH_MUX_OPTS = (
 )
 
 
-def format_ssh_host_command(field_values: dict, *, mux: bool, pipe_agent: bool = False) -> str | None:
+def format_ssh_host_command(field_values: dict, *, mux: bool, pipe_agent: bool = False,
+                            sandboxed: bool = False) -> str | None:
     """One authorized ssh-hosts instance → its ready-to-run ssh command.
 
     Single source for the SSH Hosts prompt block above AND the
@@ -817,6 +838,8 @@ def format_ssh_host_command(field_values: dict, *, mux: bool, pipe_agent: bool =
     ``pipe_agent``: a Windows machine, whose session agent is a named pipe
     that only Windows' own ssh reads; the line runs it
     (``$OTO_SSH``, the satellite's), since Git Bash's ``ssh`` is Git's own.
+    ``sandboxed``: the platform's sandbox wraps the session, so its host
+    keys go to ``SANDBOXED_KNOWN_HOSTS``.
     """
     fv = field_values or {}
     host = (fv.get("host") or "").strip()
@@ -836,8 +859,9 @@ def format_ssh_host_command(field_values: dict, *, mux: bool, pipe_agent: bool =
     # admin-configured and often reachable only from the machine the
     # session runs on, so a platform-side pre-scan can't replace this
     # (deliberate: reachability from the proxy is NOT assumed).
+    known_part = f" -o UserKnownHostsFile={SANDBOXED_KNOWN_HOSTS}" if sandboxed else ""
     return (
-        f"{program}{key_part} -o StrictHostKeyChecking=accept-new"
+        f"{program}{key_part} -o StrictHostKeyChecking=accept-new{known_part}"
         f"{mux_part} -p {port} {target}"
     )
 

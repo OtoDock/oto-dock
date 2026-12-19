@@ -3,9 +3,10 @@
 The manifest is the ONLY bridge from app-page JS to platform actions:
 buttons invoke by declared id, never free-form. Approval is what delegates
 a fire_task to every app viewer, so the APPROVER must hold the exact
-``/v1/tasks/{id}/run`` authority for each target — checked live at approve
-time and re-checked (DB-reconstructed, the approver may be offline or
-demoted) at every execution.
+``/v1/tasks/{id}/run`` authority for each target when they approve. The
+approval is the app's and outlives its approver: every execution asks
+``task_button_refusal`` of the target as the app stands, never the
+approver's standing.
 
 Shared between the pin hook (api/hooks), the CRUD/exec routes (api/apps)
 and the WS send_prompt path (ws/artifact_interactions).
@@ -15,16 +16,33 @@ import json
 import re
 from typing import cast
 
-from auth import roles
-from auth.providers import UserContext
+from auth import automations, roles
+from auth.providers import UserContext, user_context_for_sub
 from core import placement
+from core.session.visibility import SCOPE_AGENT, SCOPE_USER
 from services.scheduler import task_kinds
 from storage import database as task_store
 
 ACTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-# CHECKS.md: a check's name on a button's ``checks`` list.
+#: A prompt button's ``chat_of``: the name of one argument the page passes.
+CHAT_OF_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
+# Checks: a check's name on a button's ``checks`` list.
 CHECK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MCP_TOOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+# The tools a setup page grades without needing them: the ``mcps`` of a
+# ``setup.status`` action, inside the signed actions text. Nothing switches
+# them on or asks for them, and a name no install knows grades as missing.
+GRADING_METHOD = "setup.status"
+#: The action type of a platform method (``otodock.platform``).
+PLATFORM_ACTION = "platform"
+# A tool's name in its plain form: the ASCII letters, digits, ``-`` and
+# ``_``, its case kept, at most 64. The install gate (``mcp_install_rules``)
+# also takes other letters at any length; such a tool cannot be graded.
+GRADED_MCP_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# For the whole app: the names of every setup.status action, each once.
+MAX_GRADED_MCPS = 16
+GRADED_OVER_CAP = (f"an app's setup.status actions name at most {MAX_GRADED_MCPS} tools "
+                   "in all, each counted once")
 SCHEMA_PROP_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,39}$")
 # Buttons, feeds and platform methods together. An app that edits video or
 # photos needs one action per control: sixteen was a squeeze with no reason
@@ -64,7 +82,11 @@ from services.apps.catalog import (
 
 ALLOWED_DATA_FEEDS = frozenset(_CATALOG_FEEDS)
 ALLOWED_PLATFORM_METHODS = frozenset(_CATALOG_METHODS)
-# Per-action role floor (``min_role``, APPS.md): the default floor is
+# A person reads these at editor or above whatever the author declared: the
+# audience names other people, and a media put or remove changes what the
+# app holds and shows.
+_EDITOR_FLOOR = frozenset({_CATALOG_AUDIENCE, "media.put", "media.remove"})
+# Per-action role floor (``min_role``): the default floor is
 # every viewer of the app and is never stored, so a manifest that names it
 # signs exactly like one that omits it.
 ACTION_ROLES = roles.AGENT_ROLES
@@ -85,7 +107,7 @@ def caller_role(row: dict, user: UserContext | None) -> str:
     """The role an action floor is judged against. A cookie principal's
     per-agent role (the owner of a personal app is its manager; a member of
     the app's agent acts at their row there); a person a share admits holds
-    the role the share gives them (SHARING.md: a person share's cap; an
+    the role the share gives them (a person share's cap; an
     agent or department placement's cap, capped by their role on the
     receiving agent; the strongest share admitting them, whichever panel
     lists the app), read from the store; an outside person's session is
@@ -150,7 +172,11 @@ def check_task_target(task_id: str, agent: str, shared: bool) -> str:
     """'' when the task is a valid fire_task target for this app, else the
     reason. Called at pin, approve, AND exec time (the task may have been
     edited, rescoped, or deleted since approval)."""
-    dyn = task_store.get_dynamic_task(task_id)
+    return _target_refusal(task_store.get_dynamic_task(task_id), agent, shared)
+
+
+def _target_refusal(dyn: dict | None, agent: str, shared: bool) -> str:
+    """``check_task_target`` on a task row the caller read."""
     if not dyn:
         return "fire_task target not found"
     if (dyn.get("agent") or "") != agent:
@@ -516,7 +542,7 @@ def merge_fixed_args(fixed: dict, args: dict) -> dict:
 def _default_floor(entry: dict) -> str | None:
     """The floor an entry gets when its author named none, or named viewer:
     the workspace tier (a contributor writes the shared workspace) for a
-    write through the platform (APPS.md "Files") and for a tool button that
+    write through the platform and for a tool button that
     sends a list of edits ("A list from a button"). The path is still judged
     by the caller's own role at the file API."""
     if entry.get("method") == "files.write":
@@ -540,6 +566,14 @@ def _send_prompt_entry(a: dict, aid: str, label: str) -> tuple[dict | None, str]
         return None, f"action {aid!r}: new_chat is true or false"
     if new_chat:
         entry["new_chat"] = True
+    # The page argument that carries an item's key: the press goes to the
+    # chat that item is linked to (``item_chats``). Stored only when asked
+    # for, as ``new_chat``.
+    chat_of = a.get("chat_of")
+    if chat_of is not None:
+        if not isinstance(chat_of, str) or CHAT_OF_RE.fullmatch(chat_of) is None:
+            return None, f"action {aid!r}: chat_of names one argument (letters, digits, underscores)"
+        entry["chat_of"] = chat_of
     return entry, ""
 
 
@@ -588,7 +622,7 @@ def validate_actions(actions, agent: str, shared: bool, *,
                     return None, f"action {aid!r}: {err}"
                 entry["args_schema"] = schema
             if a.get("checks") is not None:
-                # CHECKS.md: the checks the press attaches to the run, by
+                # Checks: the checks the press attaches to the run, by
                 # name; inside the signed actions text. Resolved at the
                 # press (a missing check is a visible error verdict).
                 names = a.get("checks")
@@ -640,32 +674,103 @@ def validate_actions(actions, agent: str, shared: bool, *,
                 return None, (f"action {aid!r}: unknown feed {feed!r} "
                               f"(available: {sorted(ALLOWED_DATA_FEEDS)})")
             entry = {"id": aid, "label": label, "type": "data_feed", "feed": feed}
-        elif atype == "platform":
-            method = str(a.get("method") or "")
-            if method not in ALLOWED_PLATFORM_METHODS:
-                return None, (f"action {aid!r}: unknown platform method {method!r} "
-                              f"(available: {sorted(ALLOWED_PLATFORM_METHODS)})")
-            entry = {"id": aid, "label": label, "type": "platform", "method": method}
-            # The audience names other people: a person reads it at editor
-            # or above whatever the author declared (the app itself reads
-            # it unattended), so the card's chip says so.
-            if method == _CATALOG_AUDIENCE and roles.rank(min_role) < roles.rank(roles.EDITOR):
-                min_role = roles.EDITOR
-            if a.get("args_schema") is not None:
-                schema, err = validate_args_schema(a["args_schema"])
-                if err:
-                    return None, f"action {aid!r}: {err}"
-                entry["args_schema"] = schema
+        elif atype == PLATFORM_ACTION:
+            platform_entry, min_role, err = _platform_entry(a, aid, label, min_role)
+            if platform_entry is None:
+                return None, err
+            entry = platform_entry
         else:
             return None, f"action {aid!r}: unknown type {atype!r}"
         min_role = min_role or _default_floor(entry)
         if min_role:
             entry["min_role"] = min_role
         out.append(entry)
+    if _graded_over_cap(out):
+        return None, GRADED_OVER_CAP
     canonical = task_store.canonical_actions_json(out)
     if len(canonical.encode("utf-8")) > MAX_MANIFEST_BYTES:
         return None, "manifest too large"
     return canonical, ""
+
+
+def _platform_entry(a: dict, aid: str, label: str,
+                    min_role: str | None) -> tuple[dict | None, str | None, str]:
+    """A ``platform`` action as it is stored and the floor it is judged at,
+    or ``(None, min_role, reason)``."""
+    method = str(a.get("method") or "")
+    if method not in ALLOWED_PLATFORM_METHODS:
+        return None, min_role, (f"action {aid!r}: unknown platform method {method!r} "
+                                f"(available: {sorted(ALLOWED_PLATFORM_METHODS)})")
+    entry: dict = {"id": aid, "label": label, "type": PLATFORM_ACTION, "method": method}
+    if a.get("mcps") is not None:
+        names, err = _graded_names(a["mcps"], aid, method)
+        if err:
+            return None, min_role, err
+        if names:
+            entry["mcps"] = names
+    # The audience names other people: a person reads it at editor
+    # or above whatever the author declared (the app itself reads
+    # it unattended), so the card's chip says so.
+    if method in _EDITOR_FLOOR and roles.rank(min_role) < roles.rank(roles.EDITOR):
+        min_role = roles.EDITOR
+    if a.get("args_schema") is not None:
+        schema, err = validate_args_schema(a["args_schema"])
+        if err:
+            return None, min_role, f"action {aid!r}: {err}"
+        entry["args_schema"] = schema
+    return entry, min_role, ""
+
+
+def _graded_names(value, aid: str, method: str) -> tuple[list[str], str]:
+    """A ``setup.status`` action's ``mcps``: names of ``GRADED_MCP_RE``'s
+    shape, each once, or the reason. The cap is the app's
+    (``_graded_over_cap``); the loop stops as soon as one list alone has
+    more distinct names than it, so a long list of repeats costs little."""
+    if method != GRADING_METHOD:
+        return [], f"action {aid!r}: mcps belongs on the {GRADING_METHOD} method"
+    if not isinstance(value, list):
+        return [], f"action {aid!r}: mcps is a list of tool names"
+    names: list[str] = []
+    for v in value:
+        if not isinstance(v, str) or not GRADED_MCP_RE.fullmatch(v):
+            return [], (f"action {aid!r}: {v!r} in mcps cannot be graded: a graded name is 1 to 64 "
+                        "of the letters a to z or A to Z, digits, - or _")
+        if v not in names:
+            names.append(v)
+            if len(names) > MAX_GRADED_MCPS:
+                return [], GRADED_OVER_CAP
+    return names, ""
+
+
+def _graded_over_cap(entries: list[dict]) -> bool:
+    """Whether the setup.status actions of one manifest grade more than
+    ``MAX_GRADED_MCPS`` distinct tools between them."""
+    names = {n for e in entries if e.get("type") == PLATFORM_ACTION for n in e.get("mcps") or []}
+    return len(names) > MAX_GRADED_MCPS
+
+
+def graded_mcps(row: dict) -> list[str]:
+    """Every tool ``setup.status`` grades for a page, each once: the needs
+    (``requires.mcps``, the ``mcp`` of each ``mcp_tool`` button, stored as
+    the server key), then the ``mcps`` of its ``setup.status`` actions. Only
+    the needs are switched on or asked for by an install."""
+    names: list[str] = []
+    for n in parse_requires(row).get("mcps") or []:
+        if isinstance(n, str) and n and n not in names:
+            names.append(n)
+    actions = parse_actions(row)
+    for a in actions:
+        if isinstance(a, dict) and a.get("type") == "mcp_tool":
+            key = str(a.get("mcp") or "")
+            if key and key not in names:
+                names.append(key)
+    for a in actions:
+        if isinstance(a, dict) and a.get("type") == PLATFORM_ACTION and a.get("method") == GRADING_METHOD \
+                and isinstance(a.get("mcps"), list):
+            for n in a["mcps"]:
+                if isinstance(n, str) and n and n not in names:
+                    names.append(n)
+    return names
 
 
 def parse_actions(row: dict) -> list[dict]:
@@ -692,7 +797,7 @@ def outside_buttons(row: dict) -> list[str]:
 
 
 def parse_egress(row: dict) -> list[str]:
-    """The approved egress hosts of a folder app (APPS.md), [] when none."""
+    """The approved egress hosts of a folder app, [] when none."""
     try:
         hosts = json.loads(row.get("egress") or "[]")
     except (TypeError, ValueError):
@@ -725,15 +830,14 @@ def _parse_block(row: dict, name: str, kind: type):
 
 def parse_handlers(row: dict) -> dict:
     """``{"on_schedule": {name: {"cron": …}}, "on_trigger": [name…],
-    "on_event": {name: [event…]}}`` (APPS.md "Handlers"), keys present only
+    "on_event": {name: [event…]}}``, keys present only
     when declared."""
     return _parse_block(row, "handlers", dict)
 
 
 def handler_names(row: dict) -> set[str]:
     """Every handler the manifest declares: the three kinds of the
-    ``handlers`` block and the handler each inbound hook names (APPS.md
-    "Inbound hooks")."""
+    ``handlers`` block and the handler each inbound hook names."""
     h = parse_handlers(row)
     return (set(h.get("on_schedule") or {}) | set(h.get("on_trigger") or [])
             | set(h.get("on_event") or {})
@@ -742,8 +846,8 @@ def handler_names(row: dict) -> set[str]:
 
 
 def parse_inbound(row: dict) -> dict:
-    """``{name: {verify, secret, handler, header?, prefix?, id_header?}}``
-    (APPS.md "Inbound hooks"): the public routes a vendor may call."""
+    """``{name: {verify, secret, handler, header?, prefix?, id_header?}}``:
+    the public routes a vendor may call."""
     return {k: v for k, v in _parse_block(row, "inbound", dict).items()
             if isinstance(k, str) and isinstance(v, dict)}
 
@@ -752,37 +856,36 @@ SESSION_DAYS_DEFAULT = 30
 
 
 def parse_external(row: dict) -> dict:
-    """``{"links": [host…], "challenge": [path…], "session_days": n}``
-    (APPS.md "External links"), every key present with its default."""
+    """``{"reach": {...} | None, "links": [host…], "challenge": [path…],
+    "session_days": n}`` of the row's own manifest (the waiting one while a
+    release waits: what the approval card shows), every key present with its
+    default. ``reach`` is None when the manifest declares no list. What an
+    outside person reaches is the serving release's
+    (``outside_reach.serving``), never this."""
     block = _parse_block(row, "external", dict)
     links = [h for h in (block.get("links") or []) if isinstance(h, str)]
     paths = [p for p in (block.get("challenge") or []) if isinstance(p, str)]
     days = block.get("session_days")
     if isinstance(days, bool) or not isinstance(days, int) or days < 1:
         days = SESSION_DAYS_DEFAULT
-    return {"links": links, "challenge": paths, "session_days": int(days)}
-
-
-def challenge_path(row: dict, path: str) -> bool:
-    """Whether ``path`` (the app's own API path, no query) is one the
-    manifest marks for a challenge — the entry itself or below it."""
-    p = (path.split("?", 1)[0] or "/").rstrip("/") or "/"
-    for entry in parse_external(row)["challenge"]:
-        if p == entry or p.startswith(entry.rstrip("/") + "/"):
-            return True
-    return False
+    raw = block.get("reach")
+    reach: dict | None = None
+    if isinstance(raw, dict):
+        reach = {**{k: [v for v in (raw.get(k) or []) if isinstance(v, str)] for k in ("routes", "state")},
+                 "media": raw.get("media") is True}
+    return {"reach": reach, "links": links, "challenge": paths, "session_days": int(days)}
 
 
 def parse_exports(row: dict) -> dict:
-    """``{"methods": {…}, "snapshots": {…}, "events": {…}}`` (APPS.md
-    "Bindings"), each value ``{"description": …, "min_role"?: …}``."""
+    """``{"methods": {…}, "snapshots": {…}, "events": {…}}``,
+    each value ``{"description": …, "min_role"?: …}``."""
     return _parse_block(row, "exports", dict)
 
 
 def exported_method(row: dict, path: str) -> dict | None:
     """The signed ``exports.methods`` entry the FIRST segment of ``path``
-    names, for the broker and for a placed agent's session (APPS.md
-    "Bindings", "Agents call apps"): split as sent, no ``lstrip``, so ``/x``
+    names, for the broker and for a placed agent's session:
+    split as sent, no ``lstrip``, so ``/x``
     and ``//x`` name nothing; None for an unexported path."""
     methods = parse_exports(row).get("methods") or {}
     entry = methods.get(path.split("/", 1)[0])
@@ -801,7 +904,7 @@ def parse_requires(row: dict) -> dict:
 
 
 def parse_steps(row: dict) -> dict:
-    """``{name: {"run": …, "timeout": …, "sha256": …}}`` (APPS.md "Steps"):
+    """``{name: {"run": …, "timeout": …, "sha256": …}}``:
     the handlers that run a script instead of the server route."""
     return _parse_block(row, "steps", dict)
 
@@ -810,40 +913,53 @@ def is_step(row: dict, handler: str) -> bool:
     return handler in parse_steps(row)
 
 
+def steps_need_manager(row: dict) -> bool:
+    """Whether a shared app's steps receive the agent's service accounts
+    (``requires.providers``): its manifest is approved by a manager only (the
+    token leaves the platform with the script). The card and the notice of a
+    waiting release ask it (``outside_reach.approver_role``)."""
+    return bool(parse_steps(row) and not row.get("username") and (parse_requires(row).get("providers") or []))
+
+
 def parse_secrets(row: dict) -> list[dict]:
     """``[{name, required, description?, sends_to?: {host, header, prefix?},
-    env?}]`` (APPS.md "Secrets"): the declared names and where the platform
+    env?}]``: the declared names and where the platform
     sends each value — never a value."""
     return [s for s in _parse_block(row, "secrets", list)
             if isinstance(s, dict) and isinstance(s.get("name"), str)]
 
 
-def user_can_run_task(u: UserContext, dyn: dict) -> bool:
-    """The live-caller variant of the ``/v1/tasks/{id}/run`` permission rule
-    (user-scope → creator only; agent-scope → manager any, editor own)."""
-    agent = dyn.get("agent") or ""
-    if not u.can_access_agent(agent) and not u.is_admin:
-        return False
-    own = (dyn.get("created_by") or "") == u.sub
-    if (dyn.get("scope") or "user") == "user":
-        return own or u.is_admin
-    return u.can_manage_agent(agent) or (own and u.can_edit_agent(agent))
+def user_can_run_task(u: UserContext, dyn: dict, app: dict) -> bool:
+    """Whether ``u``'s approval lets a button of ``app`` run the task: the
+    rule of ``/v1/tasks/{id}/run`` (``auth/automations``) on the approver's
+    own reach and role. An admin approves a person's own app with its
+    owner's own personal task in it, as the owner's reach and role are now."""
+    row = automations.row_of(automations.TASK, dyn)
+    owner = (app.get("owner_sub") or "") if app.get("username") else ""
+    if u.is_admin and owner and row.scope == SCOPE_USER and row.created_by == owner:
+        person = user_context_for_sub(owner)
+        return person is not None and automations.may(person, automations.TASK, row, automations.USE)
+    return automations.may(u, automations.TASK, row, automations.USE)
 
 
 def sub_can_approve_surface(sub: str, row: dict) -> bool:
-    """DB-reconstructed APP-surface approval authority for a stored
-    ``approved_by`` — re-checked at every ``mcp_tool`` execution (a demoted
-    approver's standing delegation must die, exactly like fire_task's
-    ``sub_can_run_task``). Personal rows → the owner; shared rows → editor+
-    on the agent; platform admin always, except on a personal row whose
-    owner lost the agent: a dormant app (APPS.md "Lifecycle") counts nobody's
-    authority, so a link or a button an admin once enabled on it stops too."""
+    """DB-reconstructed APP-surface approval authority of a stored person
+    NOW: who stands behind a link (its maker), a handler trigger (its
+    creator), and a template consent that recorded no reach. Never asked of
+    an approval's approver: an approval is the app's. Personal rows → the
+    owner; shared rows → editor+ on the agent; platform admin always, except
+    on a personal row whose owner lost the agent: a dormant app counts
+    nobody's authority, so a link an admin once made on it stops too. On a
+    hosted install an app paused with its agent counts nobody's either,
+    shared or personal, and a person with no seat on the plan counts
+    nothing."""
     if not sub:
         return False
     u = task_store.get_user(sub)
-    if not u:
+    from auth import license
+    if not u or license.seat_locked(u):
         return False
-    if row.get("username") and task_store.personal_row_dormant(row):
+    if task_store.app_row_dormant(row):
         return False
     role = roles.effective_role(u.get("role"), task_store.get_user_agent_roles(sub), row.get("agent") or "")
     if roles.is_admin(role):
@@ -853,30 +969,49 @@ def sub_can_approve_surface(sub: str, row: dict) -> bool:
     return roles.can_edit(role)
 
 
-def sub_can_run_task(sub: str, dyn: dict) -> bool:
-    """DB-reconstructed run authority for a stored ``approved_by`` — the
-    approver isn't in the request, so their CURRENT platform + per-agent
-    role is read back. A demoted approver fails here → "approval stale"."""
-    if not sub:
-        return False
-    u = task_store.get_user(sub)
-    if not u:
-        return False
-    role = roles.effective_role(u.get("role"), task_store.get_user_agent_roles(sub), dyn.get("agent") or "")
-    if roles.is_admin(role):
-        return True
-    if not role:
-        return False
-    own = (dyn.get("created_by") or "") == sub
-    if (dyn.get("scope") or "user") == "user":
-        return own
-    return roles.can_manage(role) or (own and roles.can_edit(role))
+def sub_can_run_task(sub: str, dyn: dict, app: dict) -> bool:
+    """``user_can_run_task`` for a stored person who is not in the request
+    (a personal app's owner): their CURRENT platform and per-agent role is
+    read back. Synchronous: the DB executor."""
+    u = user_context_for_sub(sub)
+    return u is not None and user_can_run_task(u, dyn, app)
 
 
-def _manifest_target_error(row: dict, u: UserContext) -> str:
+#: A personal app's task button whose task its owner may not run now: the
+#: owner left the agent, or may no longer run their own task.
+OWNER_MAY_NOT_RUN = "the app's owner may not run this task"
+#: A personal app's tool button, which runs as its owner, while the owner
+#: holds the agent no more (left it, or has no seat).
+OWNER_MAY_NOT_RUN_TOOL = "the app's owner may not run this tool"
+
+
+def task_button_refusal(row: dict, dyn: dict | None) -> str:
+    """Why a task button of ``row`` may not run ``dyn`` now, '' when it may:
+    the one judge of a press, the list's stale flag, an approval and a
+    consent. The approval lends the run, whoever gave it: the target must
+    hold (``check_task_target``), and on a personal app it is either its
+    owner's own personal task that the owner may run now, or a task of the
+    app's agent while the owner is on that agent. Synchronous."""
+    agent = row.get("agent") or ""
+    err = _target_refusal(dyn, agent, shared=not row.get("username"))
+    if err or not row.get("username"):
+        return err
+    task = cast("dict", dyn)
+    owner = row.get("owner_sub") or ""
+    if (task.get("scope") or SCOPE_USER) == SCOPE_AGENT:
+        return "" if task_store.owner_holds_agent(agent, owner) else OWNER_MAY_NOT_RUN
+    if owner and (task.get("created_by") or "") == owner and sub_can_run_task(owner, task, row):
+        return ""
+    return OWNER_MAY_NOT_RUN
+
+
+def _manifest_target_error(row: dict, u: UserContext | None) -> str:
     """Why ``u`` may not approve the row's manifest as it stands: an MCP
-    the agent lacks, a task target that is gone or one they may not run.
-    Empty when every target holds. Sync — call off the loop."""
+    the agent lacks, a task target that is gone, one they may not run, or
+    one a press would refuse (``task_button_refusal``). ``u`` None: no
+    person stands behind the approval now (a template's consent whose
+    person is gone), so the targets alone are judged. Empty when every
+    target holds. Sync — call off the loop."""
     available_mcps: dict[str, str] | None = None
     for a in parse_actions(row):
         if a.get("type") == "mcp_tool":
@@ -887,12 +1022,12 @@ def _manifest_target_error(row: dict, u: UserContext) -> str:
             continue
         if a.get("type") != "fire_task":
             continue
-        err = check_task_target(
-            a.get("task_id") or "", row["agent"], shared=not row.get("username"),
-        )
+        dyn = task_store.get_dynamic_task(a.get("task_id") or "")
+        err = _target_refusal(dyn, row["agent"], shared=not row.get("username"))
         if err:
             return err
-        dyn = task_store.get_dynamic_task(a.get("task_id") or "")
-        if not user_can_run_task(u, dyn or {}):
+        if u is not None and not user_can_run_task(u, dyn or {}, row):
             return f"action {a.get('id')!r}: you lack run authority for its task"
+        if task_button_refusal(row, dyn):
+            return f"action {a.get('id')!r}: the app's owner may not run its task"
     return ""

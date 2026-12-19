@@ -128,12 +128,16 @@
       "ones", "command", "commands", "account", "accounts", "address", "addresses"
     ]
   },
+  "screen": {
+    "brackets": "\\([^()]*[A-Za-z]{2}[^()]*\\)|\\[[^\\[\\]]*[A-Za-z]{2}[^\\[\\]]*\\]",
+    "code_name": "\\b[A-Za-z0-9]+_[A-Za-z0-9_]+\\b"
+  },
   "screen_parts": [
     "pills?", "badges?", "chips?", "toasts?", "tooltips?", "history strip"
   ],
   "models": {
     "names": [
-      "Fable 5.2", "GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6.1 Sol", "GPT-6.1 Terra", "GPT-6 Astra", "GPT-6 Luna", "GPT-OSS 120B",
+      "Fable 5.2", "GPT-6.2 Sol", "GPT-6.3 Astra", "GPT-6.2 Astra", "GPT-6.1 Sol", "GPT-6.1 Terra", "GPT-6 Astra", "GPT-6 Luna", "GPT-OSS 120B",
       "Haiku 5.5", "Opus 5.5", "Qwen3.8 27B", "Sonnet 5.5", "System Default",
       "Nano Banana", "Runway", "Veo"
     ],
@@ -169,6 +173,14 @@
       "plain-words",
       "model-names",
       "screen-parts"
+    ],
+    "screen": [
+      "model-names",
+      "screen-parts",
+      "screen-words",
+      "brackets",
+      "code-name",
+      "short-sentence"
     ]
   },
   "self_test": {

@@ -33,6 +33,7 @@
      "body": "Allow Bash?",
      "chat_id": "chat-pc-hooks-unwatched",
      "mid_turn": true,
+     "still_due": true,
      "title": "a1 needs your input"
     }
    ],
@@ -44,6 +45,7 @@
      "body": "Delete the keypair file?",
      "chat_id": "chat-pc-hooks-unwatched",
      "mid_turn": true,
+     "still_due": true,
      "title": "a1 needs your input"
     }
    ]

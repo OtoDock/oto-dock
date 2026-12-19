@@ -1,5 +1,5 @@
-"""Event enrichment (finding C) — manifest-driven ID→name lookups:
-success path, fail-open matrix, caching. No DB; httpx mocked."""
+"""Event enrichment — manifest-driven ID→name lookups: success path,
+fail-open matrix, caching. No DB; httpx mocked."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def test_enrichment_writes_resolved_name(monkeypatch):
         assert request.url.params["user"] == "U123"
         return httpx.Response(200, json={
             "ok": True,
-            "user": {"real_name": "Jimmy M",
+            "user": {"real_name": "Jenny M",
                      "profile": {"display_name": "dave"}},
         })
 
@@ -98,12 +98,12 @@ def test_enrichment_writes_resolved_name(monkeypatch):
 def test_enrichment_fallback_path_used(monkeypatch):
     def responder(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={
-            "ok": True, "user": {"real_name": "Jimmy M", "profile": {}},
+            "ok": True, "user": {"real_name": "Jenny M", "profile": {}},
         })
 
     ev = _event()
     _run(ev, block=_block(), monkeypatch=monkeypatch, responder=responder)
-    assert ev.actor["name"] == "Jimmy M"
+    assert ev.actor["name"] == "Jenny M"
 
 
 def test_enrichment_vendor_error_leaves_event_untouched(monkeypatch):
@@ -208,3 +208,20 @@ def test_the_event_value_is_encoded_into_the_url(monkeypatch):
     _run(_event("U1&channel=x#y"), block=_block(), monkeypatch=monkeypatch,
          responder=lambda r: httpx.Response(200, json={}), check=_check)
     assert seen == ["https://slack.test/api/users.info?user=U1%26channel%3Dx%23y"]
+
+
+def test_the_lookups_token_is_read_off_the_event_loop(monkeypatch):
+    """The account's row and its token file are a store read and a disk
+    read: never on the loop that answers the vendor."""
+    import threading
+    on_loop: list[bool] = []
+
+    def token():
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return "xoxp-tok"
+
+    ev = _event()
+    _run(ev, block=_block(), monkeypatch=monkeypatch, token=token,
+         responder=lambda r: httpx.Response(200, json={
+             "ok": True, "user": {"profile": {"display_name": "dave"}}}))
+    assert on_loop == [False] and ev.actor["name"] == "dave"

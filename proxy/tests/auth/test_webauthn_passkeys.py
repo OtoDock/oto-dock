@@ -468,6 +468,35 @@ def test_second_factor_mode_gates_passwordless_and_runs_step_flow(monkeypatch):
                        json={"totp_session_token": step}).status_code == 401
 
 
+def test_a_passkey_step_begun_before_a_password_change_does_not_complete_after_it(monkeypatch):
+    from auth.password import hash_password
+    from auth.totp import PASSWORD_CHANGED_DURING_SIGN_IN, START_AGAIN
+    sub = _mk_user()
+    cred_id = _register(monkeypatch, sub)
+    app.dependency_overrides.pop(get_current_user, None)
+    db.set_platform_setting("passkey_login_mode", "second_factor")
+    clear_rate_limit("login", "testclient")
+    step = client.post("/auth/login/local", json={"email": _EMAIL, "password": _PW}).json()["totp_session_token"]
+    db.set_user_password(sub, hash_password(_PW))
+    monkeypatch.setattr(wa, "verify_authentication_response",
+                        lambda **kw: SimpleNamespace(new_sign_count=2))
+    data = client.post("/auth/passkey/options", json={"totp_session_token": step}).json()
+    resp = client.post("/auth/passkey/verify", json={
+        "state": data["state"], "credential": {"id": cred_id}, "totp_session_token": step})
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": PASSWORD_CHANGED_DURING_SIGN_IN, START_AGAIN: True}
+    assert "session" not in resp.cookies
+    resp = client.post("/auth/passkey/options", json={"totp_session_token": "not-a-token"})
+    assert resp.status_code == 401 and resp.json()[START_AGAIN] is True
+    # A sign-in begun after the change completes.
+    clear_rate_limit("login", "testclient")
+    step = client.post("/auth/login/local", json={"email": _EMAIL, "password": _PW}).json()["totp_session_token"]
+    data = client.post("/auth/passkey/options", json={"totp_session_token": step}).json()
+    resp = client.post("/auth/passkey/verify", json={
+        "state": data["state"], "credential": {"id": cred_id}, "totp_session_token": step})
+    assert resp.status_code == 200, resp.text
+
+
 def test_a_held_step_token_refuses_the_passkey_verify_and_keeps_the_challenge(monkeypatch):
     """While another request holds the step token the verify answers 409
     before it pops the challenge, so the ceremony completes once the holder
@@ -502,7 +531,7 @@ def test_step_token_binds_the_user(monkeypatch):
     other = db.create_local_user("other2@t.com", "O", "O", "member", _hp(_PW))
     app.dependency_overrides.pop(get_current_user, None)
 
-    step_other = create_2fa_session_token(other)
+    step_other = create_2fa_session_token(other, db.get_user(other).get("password_changed_at") or "")
     state = client.post("/auth/passkey/options",
                         json={"totp_session_token": step_other}).json()["state"]
     monkeypatch.setattr(wa, "verify_authentication_response",
@@ -554,7 +583,7 @@ def test_native_exchange_rejects_expired_and_garbage(monkeypatch):
         assert "session" not in resp.cookies
 
 
-# ── the internal listener is not the local network (AUTH.md "Bucket key") ──
+# ── the internal listener is not the local network ──
 
 _INTERNAL = 45123
 _LAN = ("192.168.1.20", 40000)

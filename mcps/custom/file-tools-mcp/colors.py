@@ -117,6 +117,19 @@ class Color:
         return (r / 255, g / 255, b / 255)
 
 
+def _luminance(hex_value: str) -> float:
+    channels = []
+    for i in (0, 2, 4):
+        c = int(hex_value[i:i + 2], 16) / 255
+        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    """The WCAG contrast of two six-digit hex colours, 1 to 21."""
+    light, dark = sorted((_luminance(fg), _luminance(bg)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
 def _bad(value, hint: str = "") -> OpError:
     return OpError(Code.BAD_VALUE, f"{short_repr(value)} is not a colour", hint=hint or f"Give {_FORMS}.")
 

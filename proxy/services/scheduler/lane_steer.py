@@ -1,13 +1,12 @@
 """A delegated follow-up onto a lane that is WORKING steers its live turn.
 
-``delegate(continue_id=…)`` used to become a second run whatever the lane
-was doing: the runner waited for the lane to go quiet
-(``lanes._settle_prior_lane``) and, past its ceiling, aborted the running
-turn. When the running turn is the lane's own delegate run, reporting to the
-same caller, the follow-up belongs INSIDE that turn — the engine reads it at
-its next tool boundary, nothing is interrupted, background work survives,
-and the run's report covers it. That is the dashboard's steer branch
-(``ws/dashboard_dispatch._on_chat``) applied to the delegation API.
+``delegate(continue_id=…)`` becomes a run of its own that waits for the
+lane's turn to end (``lanes._settle_prior_lane``), never ending it. When the
+running turn is the lane's own delegate run for the same person, reporting
+to the same caller, the follow-up belongs INSIDE that turn — the engine
+reads it at its next tool boundary, nothing is interrupted, background work
+survives, and the run's report covers it. That is the dashboard's steer
+branch (``ws/dashboard_dispatch._on_chat``) applied to the delegation API.
 
 Every ``core.*`` import stays function-local so the standalone scheduler can
 import this package without the platform.
@@ -16,7 +15,7 @@ import this package without the platform.
 import functools
 import json
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from services.scheduler import lanes, task_kinds
 from storage import database as task_store
@@ -26,6 +25,12 @@ if TYPE_CHECKING:
     from core.events.stream_pump import ChatStreamPump
 
 logger = logging.getLogger("otodock.scheduler")
+
+
+class RoundTask(NamedTuple):
+    """What ``interactive.lane_terminal`` reads of the running round's task."""
+    created_by: str
+    role_cap: str
 
 
 def running_delegate_run(chat_id: str) -> dict | None:
@@ -38,24 +43,32 @@ def running_delegate_run(chat_id: str) -> dict | None:
 
 
 async def try_steer_continue(
-    chat: dict, prompt: str, *, parent_chat_id: str, source_agent: str,
+    chat: dict, prompt: str, *, parent_chat_id: str, source_agent: str, created_by: str,
+    cap: str = "",
 ) -> dict | None:
     """Steer ``prompt`` into the worker chat's running delegate turn.
 
     Steers only when every condition holds — a live pump on the chat whose
     kind takes a steer and is a task lane (a person's own dashboard turn on
-    the worker chat keeps today's queued run), a RUNNING delegate run on the
+    the worker chat keeps today's queued run), or with no pump a live terminal
+    the one answer lets the running round drive (``interactive.lane_terminal``:
+    a person's own terminal is theirs alone), a RUNNING delegate run on the
     chat whose callback anchor is this caller's chat (the run's report goes
-    where this follow-up's answer must go), a layer that declares steering,
-    and an accepted steer. Returns the spawn response for the running run
+    where this follow-up's answer must go) and whose creator is this
+    follow-up's (``created_by``: the round acts for the same person, or is
+    the agent's own as this one is) and, for a follow-up that keeps a
+    capped session's role (``cap``), whose own stored role is at or below it
+    (``chat_rebuild.within_cap``), a layer that declares steering, and an
+    accepted steer. Returns the spawn response for the running run
     (``steered: True``) or None, in which case the caller queues a run
     exactly as before. Accept is exactly-once: an accepted steer never also
     creates a run."""
     from core.events import chat_writer, input_queue
     from core.events.common_events import TurnInput
     from core.events.stream_pump import _active_pumps
-    from core.session import interactive_session, session_kind
+    from core.session import session_kind
     from core.session.session_delivery import chat_layer
+    from services.scheduler import interactive
     from storage.pg import run_db
 
     chat_id = chat.get("id", "")
@@ -66,20 +79,29 @@ async def try_steer_continue(
     if pump is not None and not pump.is_done:
         if getattr(pump, "source_type", "") != session_kind.TASK.source_type:
             return None
-    else:
-        # No pump: the lane may be a live interactive terminal a running
-        # round drives (a fresh interactive round, a borrowed one) — the
-        # follow-up goes into the terminal the same way, and that round's
-        # report covers it.
-        terminal = interactive_session.find_live_for_chat(chat_id)
-        if terminal is None or not terminal.alive:
-            return None
+    elif (await interactive.lane_terminal(chat_id)).terminal is None:
+        # No pump and no live terminal: nothing to steer into.
+        return None
     run = await run_db(running_delegate_run, chat_id)
     if not run:
         return None
     task_row = await run_db(task_store.get_dynamic_task, run.get("task_id") or "")
-    if not task_row or (task_row.get("on_complete_chat_id") or "") != parent_chat_id:
+    if (not task_row or (task_row.get("on_complete_chat_id") or "") != parent_chat_id
+            or (task_row.get("created_by") or "") != created_by):
         return None
+    from core.session.chat_rebuild import within_cap
+    if not within_cap(cap, run.get("role_cap") or ""):
+        return None
+    if pump is None or pump.is_done:
+        # No pump: the lane may be a live terminal the running round drives
+        # (a fresh interactive round, a borrowed one), and the follow-up goes
+        # into it the same way, covered by that round's report. Only when the
+        # one answer lets that round drive it: a refusal queues a round.
+        found = await interactive.lane_terminal(chat_id, RoundTask(
+            created_by=task_row.get("created_by") or "", role_cap=run.get("role_cap") or ""))
+        if found.terminal is None or found.refusal:
+            return None
+        terminal = found.terminal
     # The row and the live bubble, in the shape the runner gives a run's
     # prompt: the user row wears the delegating agent's badge.
     meta = await run_db(lanes.prompt_row_meta, source_agent, chat.get("agent") or "")
@@ -137,7 +159,7 @@ async def try_steer_continue(
     qi = input_queue.QueuedInput(queue_id="", chat_id=chat_id, author_sub="",
                                  item=TurnInput(prompt))
     if not pump.record_steer(qi, extra_meta=meta, frame_extra={"event_data": meta}):
-        await input_queue.record_steer_late(chat_id, qi, extra_meta=meta,
+        await input_queue.record_steer_late(chat_id, qi, pump, extra_meta=meta,
                                             frame_extra={"event_data": meta})
     logger.info(
         "lane steer: follow-up steered into run=%s chat=%s "

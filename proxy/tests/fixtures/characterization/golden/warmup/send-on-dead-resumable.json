@@ -136,7 +136,6 @@
   "mode_changes": [],
   "model_changes": [],
   "prepared_resume": [
-   "<id2>",
    "<id2>"
   ],
   "reconnect_waits": [
@@ -182,25 +181,6 @@
     "session_id": "<id2>",
     "user_sub": "user-admin",
     "username": "admin"
-   },
-   {
-    "agent": "warm-send-resume",
-    "chat_id": "<id1>",
-    "client_type": "dashboard",
-    "execution_path": "claude-code-cli",
-    "execution_target": "local",
-    "fallback_reason": null,
-    "interactive": false,
-    "interactive_first_prompt": "",
-    "interactive_theme": "dark",
-    "mode": "autoReview",
-    "model": "test-model",
-    "resume": true,
-    "resume_handle": "",
-    "role": "admin",
-    "session_id": "<id2>",
-    "user_sub": "user-admin",
-    "username": "admin"
    }
   ]
  },
@@ -225,20 +205,8 @@
      "target": "compute-0123456789ab",
      "user_sub": "user-admin"
     }
-   ],
-   [
-    "<id2>",
-    {
-     "execution_path": "claude-code-cli",
-     "mcp_config_path": "",
-     "queue_wait_s": "<ADMISSION_QUEUE_WAIT_S>",
-     "target": "compute-0123456789ab",
-     "user_sub": "user-admin"
-    }
    ]
   ],
-  "released": [
-   "<id2>"
-  ]
+  "released": []
  }
 }

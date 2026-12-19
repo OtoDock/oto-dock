@@ -62,6 +62,64 @@ def test_the_grants_per_server_key(labels):
     assert outside_picks.grants(picks2, [_mk("never-listed")]) == (("never-listed", ()),)
 
 
+def test_a_label_never_opens_a_function_its_manifest_rule_holds(labels, monkeypatch):
+    """The manifest names what changes something: a stored label "only
+    reads" on a function its rule rates sensitive leaves the rule's tier,
+    and Read only grants it to nobody, for the agent's people (a limit) and
+    for the people outside (a pick). With no rule the label decides."""
+    from services.mcp import tool_limits
+    from services.mcp.mcp_manifest_types import PermissionRule, PermissionsBlock
+    crm = _mk("crm")
+    crm.permissions = PermissionsBlock(default_tier="standard",
+                                       rules=[PermissionRule(tool="find", tier="sensitive")])
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {"crm": crm})
+    assert mcp_permissions.reads_only(mcp_permissions.tool_hints("crm", "find"))
+    assert mcp_permissions.resolve_tool_tier("crm", "find") == "sensitive"
+    assert outside_picks.read_only_functions("crm") == []
+    picks = outside_picks.OutsidePicks(tools={"crm": outside_picks.ToolPick("read_only")})
+    rows = outside_picks.grants(picks, [crm])
+    assert rows == (("crm", ()),) and not outside_picks.allows(rows, "crm", "find")
+    limit = tool_limits.Limit("read_only", granted=("find",))
+    assert tool_limits.names_of(limit, "crm") == ()
+    crm.permissions = PermissionsBlock(default_tier="standard",
+                                       rules=[PermissionRule(tool="find", tier="open")])
+    assert outside_picks.read_only_functions("crm") == ["find"]
+    assert tool_limits.names_of(limit, "crm") == ("find",)
+
+
+def test_the_managers_notice_counts_no_function_its_manifest_rule_holds(labels, temp_db, monkeypatch):
+    """A label change on a function its rule rates above ``open`` moves
+    nothing Read only gives: the pick keeps its set and nobody is told."""
+    from services.mcp.mcp_manifest_types import PermissionRule, PermissionsBlock
+    crm = _mk("crm")
+    crm.permissions = PermissionsBlock(default_tier="standard",
+                                       rules=[PermissionRule(tool="update", tier="sensitive")])
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {"crm": crm})
+    agent_store.create_agent("notice-a", "Notice", created_by="u")
+    outside_store.update("notice-a", upsert_tools=[
+        {"mcp_name": "crm", "access": "read_only", "functions": [], "granted": ["find"]}])
+    told: list[dict] = []
+    monkeypatch.setattr("services.notifications.notification_manager.fire_from_thread",
+                        lambda **kw: told.append(kw))
+    outside_picks.labels_changed("crm", {"find": _RO, "update": _WRITE}, {"find": _RO, "update": _RO})
+    assert [granted for _a, _g, granted, _t in outside_store.read_only_picks_of("crm")] == [["find"]]
+    assert told == []
+    outside_store.delete_agent_picks("notice-a")
+
+
+def test_an_installed_tools_glob_open_rule_keeps_its_reads_in_read_only(labels, monkeypatch):
+    """The rail rates a catalog tool's glob ``open`` as ``standard`` for the
+    tier; Read only reads the rule as written, so the reads it names stay."""
+    from services.mcp.mcp_manifest_types import PermissionRule, PermissionsBlock
+    installed = _mk("crm")
+    installed.mcp_dir = Path(config.MCPS_DIR) / "community" / "crm"
+    installed.permissions = PermissionsBlock(default_tier="standard",
+                                             rules=[PermissionRule(tool="fin*", tier="open")])
+    monkeypatch.setattr(mcp_manifest_store, "_manifests", {"crm": installed})
+    assert mcp_permissions.resolve_tool_tier("crm", "find") == "standard"
+    assert outside_picks.read_only_functions("crm") == ["find"]
+
+
 def test_nothing_admits_nothing():
     assert not outside_picks.NOTHING.admits("crm") and outside_picks.NOTHING.knowledge == ()
     assert outside_picks.grants(outside_picks.NOTHING, [_mk("crm")]) == ()
@@ -164,20 +222,50 @@ def test_load_keeps_only_the_knowledge_picks_the_rule_and_the_attachments_admit(
 
 # ── apps opened to external identities ────────────────────────────────────
 
-def _app(slug, *, agent="support", username="", kind="folder", methods=None, files=None, approve=True):
+@pytest.fixture(autouse=True)
+def _agents_dir(tmp_path, monkeypatch):
+    import config
+    from services.apps import outside_reach
+    monkeypatch.setattr(config, "AGENTS_DIR", tmp_path)
+    outside_reach.forget()
+    yield
+    outside_reach.forget()
+
+
+def _app(slug, *, agent="support", username="", kind="folder", methods=None, files=None, approve=True,
+         external=None):
     """An app row of ``agent``: exported methods (name to floor) and a files
-    block, approved by default."""
+    block, approved by default; a folder app's live release carries the
+    same manifest, since what outside people reach is read from it, and a
+    list unless ``external`` says otherwise (``{}``: no list)."""
     import json
 
+    import config
+    from services.apps import releases
     from storage import database as task_store
     blocks = {}
+    manifest: dict = {}
     if methods is not None:
-        blocks["exports"] = json.dumps({"methods": {
-            m: ({"description": m, "min_role": f} if f else {"description": m}) for m, f in methods.items()}})
+        manifest["exports"] = {"methods": {
+            m: ({"description": m, "min_role": f} if f else {"description": m}) for m, f in methods.items()}}
+        blocks["exports"] = json.dumps(manifest["exports"])
     if files is not None:
+        manifest["files"] = files
         blocks["files"] = json.dumps(files)
+    if external is None and kind == "folder":
+        external = {"reach": {}}
+    if external:
+        manifest["external"] = external
+        blocks["external"] = json.dumps(external)
     row = task_store.upsert_app(agent, username, None, slug, title=slug.title(),
                                 rel_path=f"workspace/apps/{slug}", kind=kind, blocks=blocks or None)
+    if kind == "folder":
+        src = config.AGENTS_DIR / agent / row["rel_path"]
+        for rel, text in {"app.json": json.dumps(manifest), "client/index.html": "<p>x</p>"}.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        rel, sha, _n = releases.cut_folder_release(row, src)
+        row = task_store.set_app_release(row["id"], rel, sha)
     if approve:
         assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), "u")
     return task_store.get_app(row["id"])
@@ -188,37 +276,40 @@ def test_an_app_is_on_offer_only_while_it_serves_external_identities(temp_db):
     agent_store.create_agent("other", "Other", created_by="u")
     booking = _app("booking", methods={"book": "external", "admin": "editor"})
     assert outside_picks.app_methods(booking) == ["book"]
-    assert outside_picks.app_problem(booking, "support", ()) == ""
+    assert outside_picks.app_problem(booking, "support") == ""
     assert outside_picks.app_refusal(booking, "other") == "This app is not an app of this agent."
     mine = _app("mine", username="alice", methods={"book": "external"})
     assert "shared with the whole agent" in outside_picks.app_refusal(mine, "support")
     page = _app("page", kind="file")
     assert "no server" in outside_picks.app_refusal(page, "support")
     waiting = _app("waiting", methods={"book": "external"}, approve=False)
-    assert outside_picks.app_problem(waiting, "support", ()) == "This app waits for approval."
+    assert outside_picks.app_problem(waiting, "support") == "This app waits for approval."
     members = _app("members", methods={"list": None})
-    assert outside_picks.app_problem(members, "support", ()) == "This app opens nothing to external identities yet."
+    assert outside_picks.app_problem(members, "support") == "This app opens nothing to external identities yet."
+    # With a list, a folder the card did not pick is the manager's rule, not
+    # a refusal of the pick.
     reads = _app("reads", methods={"book": "external"}, files={"read": ["knowledge/faq/prices"]})
-    assert "knowledge/faq/prices" in outside_picks.app_problem(reads, "support", ())
-    assert outside_picks.app_problem(reads, "support", ("faq",)) == ""
+    assert outside_picks.app_problem(reads, "support") == ""
     assert outside_picks.app_refusal(None, "support") == "This app is not an app of this agent."
 
 
 @pytest.mark.parametrize("files, knowledge, problem", [
-    ({"read": ["workspace/reports"]}, ("faq",), "workspace/reports"),
-    ({"read": ["knowledge/faq"]}, ("faq",), ""),
-    ({"read": ["knowledge/faq/2026"]}, ("faq",), ""),
-    ({"read": ["knowledge/faq"]}, ("faq/2026",), "knowledge/faq"),
-    ({"read": ["knowledge/prices"]}, ("faq",), "knowledge/prices"),
-    ({"read": ["knowledge/shared/lib-a/guides"]}, ("shared/lib-a",), ""),
-    ({"read": ["knowledge/faq"], "write": ["workspace/out"]}, ("faq",), "workspace/out"),
-    ({}, (), ""),
+    ({"read": ["workspace/reports"]}, ("faq",), ("workspace/reports",)),
+    ({"read": ["knowledge/faq"]}, ("faq",), ()),
+    ({"read": ["knowledge/faq/2026"]}, ("faq",), ()),
+    ({"read": ["knowledge/faq"]}, ("faq/2026",), ("knowledge/faq",)),
+    ({"read": ["knowledge/prices"]}, ("faq",), ("knowledge/prices",)),
+    ({"read": ["knowledge/shared/lib-a/guides"]}, ("shared/lib-a",), ()),
+    ({"read": ["knowledge/faq"], "write": ["workspace/out"]}, ("faq",), ("workspace/out",)),
+    ({"read": ["workspace/a", "knowledge/prices"], "write": ["workspace/a"]}, ("faq",),
+     ("workspace/a", "knowledge/prices")),
+    ({}, (), ()),
 ])
-def test_the_folder_rule_admits_only_knowledge_the_picks_admit(files, knowledge, problem):
+def test_the_picks_admit_only_their_own_knowledge_folders(files, knowledge, problem):
     import json
 
     from services.apps import app_folders
-    assert app_folders.outside_folder_problem({"files": json.dumps(files)}, knowledge) == problem
+    assert app_folders.folders_outside_picks({"files": json.dumps(files)}, knowledge) == problem
 
 
 def test_load_keeps_the_app_picks_that_serve_and_rides_the_apps_tool(temp_db):
@@ -261,29 +352,60 @@ def test_a_release_that_changes_an_apps_methods_tells_the_managers_once(temp_db,
     assert outside_store.get_app_picks("support")[booking["id"]]["changed_at"]
 
 
-def test_an_app_open_to_external_identities_cannot_be_approved_reading_a_workspace_folder(temp_db):
-    agent_store.create_agent("support", "Support", created_by="u")
-    reads = _app("reads", methods={"book": "external"}, files={"read": ["workspace/reports"]}, approve=False)
-    # Neither picked nor linked: the release is the app's own business.
-    assert outside_picks.approval_refusal(reads) == ""
-    outside_store.update("support", add_apps=[{"app_id": reads["id"], "methods": ["book"]}])
-    refused = outside_picks.approval_refusal(reads)
-    assert "cannot read workspace/reports" in refused and outside_picks.CARD_PLACE in refused
-    assert refused.startswith("This app is open to external identities") and "take the app off" in refused
-    # Open through a link alone: the words name the link and how to stop it.
-    from storage.sharing import share_store
-    linked = _app("linked", methods={"book": "external"}, files={"read": ["workspace/reports"]}, approve=False)
-    share_store.create_external_share(target_kind="app", target_id=linked["id"], created_by="user-admin",
-                                      token_hash="hash-linked", public=True)
-    refused = outside_picks.approval_refusal(linked)
-    assert refused.startswith("This app has a shared link, so it cannot read workspace/reports.")
-    assert "Or stop the link first" in refused
-    # A picked app soft-unpinned from the agent's apps says so.
+def test_a_picked_app_soft_unpinned_from_the_agent_s_apps_says_so(temp_db):
     from storage import database as task_store
+    agent_store.create_agent("support", "Support", created_by="u")
+    reads = _app("reads", methods={"book": "external"})
+    outside_store.update("support", add_apps=[{"app_id": reads["id"], "methods": ["book"]}])
     task_store.set_app_hidden(reads["id"], True)
     assert outside_picks.app_refusal(task_store.get_app(reads["id"]), "support") == \
         "This app was removed from the agent's apps."
-    # A file app is never judged: its link reaches no platform method.
-    page = _app("page", kind="file", files={"read": ["workspace/reports"]}, approve=False)
-    outside_store.update("support", add_apps=[{"app_id": page["id"], "methods": []}])
-    assert outside_picks.approval_refusal(page) == ""
+
+
+def test_a_pick_serves_by_the_release_that_serves(temp_db, monkeypatch):
+    """A listed app may read a workspace folder and still serve a caller; an
+    app with no list serves nothing, whatever the install's version; a
+    release that cannot be read serves nothing."""
+    import config
+    from services.apps import outside_reach, releases
+    agent_store.create_agent("support", "Support", created_by="u")
+    listed = _app("listed", methods={"book": "external"}, files={"read": ["workspace/films"]})
+    assert outside_picks.app_problem(listed, "support") == ""
+    listless = _app("listless", methods={"book": "external"}, external={})
+    for version in ("2.0.0", "2.1.0", "9.9.9", ""):
+        monkeypatch.setattr(config, "PINNED_OTODOCK_VERSION", version)
+        assert "does not say what external identities may use" in outside_picks.app_problem(listless, "support")
+    (releases.live_release_dir(listed) / "app.json").write_text("{broken")
+    outside_reach.forget()
+    assert outside_picks.app_problem(listed, "support") == \
+        "This app has no release that can serve external identities right now."
+
+
+def test_an_approval_that_takes_the_list_away_from_an_open_app_is_refused(temp_db):
+    from api.sharing import external
+    from services.apps import app_deploy, outside_reach
+    from storage import database as task_store
+    from storage.sharing import share_store
+    agent_store.create_agent("support", "Support", created_by="u")
+    row = _app("site", methods={"book": "external"}, external={"reach": {"routes": ["/slots"]}})
+    waiting = app_deploy.validate_app_json({"exports": {"methods": {"book": {
+        "description": "book", "min_role": "external"}}}}, "support", shared=True)
+    row = task_store.upsert_app("support", "", None, "site", blocks=waiting.blocks(), actions_json=waiting.actions_json)
+    row = task_store.set_deploy_state(row["id"], deploy_state=task_store.DEPLOY_PENDING, pending_release=9)
+    assert outside_picks.approval_refusal(row, "u") == ""
+    task_store.upsert_user("u", "u@test.com", "U", "member")
+    share_store.create_external_share(target_kind="app", target_id=row["id"], created_by="u",
+                                      token_hash=external.token_hash("picks-link"), public=True)
+    assert outside_picks.approval_refusal(row, "u") == outside_reach.LIST_TAKEN_AWAY
+
+
+def test_an_app_with_no_list_keeps_its_pick_serving_nothing_and_gains_none(temp_db):
+    agent_store.create_agent("support", "Support", created_by="u")
+    listless = _app("listless", methods={"book": "external"}, external={})
+    listed = _app("listed", methods={"book": "external"})
+    assert outside_picks.app_refusal(listless, "support") == outside_picks.NO_LIST_FOR_A_PICK
+    assert outside_picks.app_refusal(listed, "support") == ""
+    # Picked in 2.0, it stays picked and serves nothing, out of the caller's session.
+    outside_store.update("support", add_apps=[{"app_id": listless["id"], "methods": ["book"]}])
+    assert "does not say what external identities may use" in outside_picks.app_problem(listless, "support")
+    assert outside_picks.load("support").apps == ()

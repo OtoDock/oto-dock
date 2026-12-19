@@ -1,0 +1,98 @@
+name: codeql
+
+# CodeQL of our own, in place of GitHub's automatic setup: that setup builds no
+# Swift, because the iOS app's Capacitor plugins are Swift packages that exist
+# only after `npm ci`. The four languages it scanned, as it scanned them (the
+# default query suite, build mode none, one category per language), and the
+# iOS app's Swift code on macOS, built with signing off. The release gate runs
+# the same suite locally on python, javascript-typescript and java-kotlin.
+#
+# GitHub takes no upload from this file while its automatic setup is on. So on
+# a release candidate branch nothing is uploaded, and the Swift job fails when
+# its build reached no Swift code: a candidate's run proves the workflow before
+# the setup is switched off.
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main, 'rc/**']
+  pull_request:
+  schedule:
+    - cron: '27 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    if: github.repository == 'OtoDock/oto-dock'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, java-kotlin, javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ startsWith(github.ref, 'refs/heads/rc/') && 'never' || 'always' }}
+
+  swift:
+    if: github.repository == 'OtoDock/oto-dock'
+    runs-on: macos-15
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: The dashboard and the Capacitor plugins' Swift packages
+        working-directory: dashboard
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npx cap sync ios
+      - id: init
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: swift
+          build-mode: manual
+      - name: Build the iOS app with signing off
+        working-directory: dashboard/ios/App
+        run: >-
+          xcodebuild -project App.xcodeproj -scheme App
+          -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: /language:swift
+          upload: ${{ startsWith(github.ref, 'refs/heads/rc/') && 'never' || 'always' }}
+      - name: The build reached the Swift code
+        env:
+          CODEQL: ${{ steps.init.outputs.codeql-path }}
+        run: |
+          said="$("$CODEQL" database print-baseline "$RUNNER_TEMP/codeql_databases/swift")"
+          echo "$said"
+          lines="$(printf '%s\n' "$said" | sed -n 's/.*baseline of \([0-9][0-9]*\) lines of code.*/\1/p' | head -n 1)"
+          [ "${lines:-0}" -gt 0 ] || { echo "the Swift database holds no line of code: the build reached none"; exit 1; }

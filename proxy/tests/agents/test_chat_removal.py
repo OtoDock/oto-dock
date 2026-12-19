@@ -254,3 +254,23 @@ def test_an_expired_download_whose_folder_already_went_is_swept_quietly(temp_db,
     with caplog.at_level(logging.WARNING):
         asyncio.run(startup_sweeps._sweep_media())
     assert "Media cache copy not removed" not in caplog.text
+
+
+def test_the_chat_is_marked_deleting_before_the_removals_first_await(temp_db, monkeypatch):
+    """A caller's check of the chat holds up to the mark: nothing starts on
+    the chat from the removal's first step."""
+    from core.events import input_queue
+    from services.agents import chat_removal
+    from storage import pg
+    cid = _chat(age_days=0)
+    chat = task_store.get_chat(cid)
+    seen: list[bool] = []
+    real_run_db = pg.run_db
+
+    async def _first_await(fn, *a, **kw):
+        if not seen:
+            seen.append(input_queue.deleting(cid))
+        return await real_run_db(fn, *a, **kw)
+    monkeypatch.setattr(chat_removal, "run_db", _first_await)
+    assert asyncio.run(chat_removal.remove_chat(chat))
+    assert seen == [True]

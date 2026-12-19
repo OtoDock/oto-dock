@@ -309,7 +309,9 @@ TOOLS = [
             "blue, purple, magenta).\n"
             "DETAIL: sharpness, denoise (strength 1-5), blur, sharpen, edge_enhance, emboss.\n"
             "EFFECTS: auto_enhance, add_text, add_border, paste_image, add_watermark, remove_background (AI: a "
-            "transparent PNG, or background_color), blur_region (a rectangle, for faces, plates, addresses).\n\n"
+            "transparent background, which PNG, WebP, GIF and TIFF keep and JPEG and BMP fill with white, or "
+            "background_color. With a rectangle the subject inside it keeps its place and the rest turns "
+            "transparent), blur_region (a rectangle, for faces, plates, addresses).\n\n"
             "The edited image is shown inline in the chat: do NOT call display_images separately."
         ),
         inputSchema={

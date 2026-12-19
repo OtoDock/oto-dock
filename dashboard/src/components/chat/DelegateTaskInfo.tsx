@@ -4,11 +4,13 @@ import { resolveChatPath, type ResolvedChatPath } from '../../api/chats'
 import type { DelegateResultFile, DelegateResultSkipped } from '../../api/wireEvents'
 import { DELEGATE_RESULT, RUN_STATUS, type DelegateBlockStatus } from '../../lib/status/run'
 
-import ChatFilePreview from './ChatFilePreview'
+import ChatFilePreview from './media/ChatFilePreview'
 import { resultFileChipLabelParts, resultFileLabel } from '../../lib/chat/delegateFiles'
 import { delegatePreviewText } from '../../lib/messageBlocks'
 import { cleanUserMessageText } from '../../lib/transcriptCleanup'
 import { useChatFileContext } from '../../lib/chat/chatFileContext'
+import { useAuth } from '../../contexts/AuthContext'
+import { canOpenAgent } from '../../lib/permissions'
 
 interface Props {
   taskName: string
@@ -24,6 +26,7 @@ interface Props {
 
 export default function DelegateTaskInfo({ taskName, agent, promptPreview, status, prompt, workerChatId }: Props) {
   const [expanded, setExpanded] = useState(false)
+  const { user } = useAuth()
   const fullPrompt = prompt || ''
   const expandable = !!fullPrompt
   // The worker's task, not the platform's wrapper around it (the full
@@ -77,15 +80,14 @@ export default function DelegateTaskInfo({ taskName, agent, promptPreview, statu
           {shownPreview && (
             <span className="hidden sm:inline flex-1 basis-0 truncate text-accent-agent-fg ml-1">{shownPreview}</span>
           )}
-          {workerChatId && (
+          {workerChatId && canOpenAgent(user, agent) && (
             <Link
               to={`/chat/${agent}/${workerChatId}`}
               onClick={(e) => e.stopPropagation()}
               className="shrink-0 ml-auto px-1.5 py-0.5 rounded-sm text-3xs font-medium
                          text-accent-agent-fg hover:bg-surface-hover transition-colors"
-              title="Open the worker lane chat"
             >
-              Open lane ↗
+              Open the worker's chat
             </Link>
           )}
         </div>

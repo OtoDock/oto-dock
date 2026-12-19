@@ -57,7 +57,7 @@ class TestWake:
                 await drain_startup(ws_)
                 session_revocation.revoke(validate_session_jwt(cookie), lifetime_s=60)
                 assert dash.revalidate_user("user-admin") == 1
-                await ws_.expect({"type": "error", "message": "Session expired: please sign in again"})
+                await ws_.expect({"type": "error", "message": "Session expired: please sign in again."})
                 assert await _closed(ws_) == (4001, "Invalid or expired session")
             assert "user-admin" not in dash._connections_by_user
         run_ws_scenario(scenario)
@@ -87,7 +87,7 @@ class TestTick:
             async with dashboard_connection(cookie) as ws_:
                 await drain_startup(ws_)
                 session_revocation.revoke(validate_session_jwt(cookie), lifetime_s=60)
-                await ws_.expect({"type": "error", "message": "Session expired: please sign in again"},
+                await ws_.expect({"type": "error", "message": "Session expired: please sign in again."},
                                  timeout=4.0)
                 assert await _closed(ws_) == (4001, "Invalid or expired session")
         run_ws_scenario(scenario)
@@ -113,7 +113,7 @@ class TestViewedChat:
                     conn.execute("UPDATE users SET role='member' WHERE sub='user-admin'")
                     conn.commit()
                 assert dash.revalidate_user("user-admin") == 1
-                await ws_.expect({"type": "error", "message": "You no longer have access to this chat"})
+                await ws_.expect({"type": "error", "message": "You no longer have access to this chat."})
                 assert await _closed(ws_) == (1000, "access changed")
             assert sid not in _dashboard_notify_queues
         run_ws_scenario(scenario)
@@ -134,7 +134,7 @@ class TestOffboarding:
                 await drain_startup(ws_)
                 session_revocation.revoke(validate_session_jwt(cookie), lifetime_s=60)
                 await offboarding.on_user_offboarded(event)
-                await ws_.expect({"type": "error", "message": "Session expired: please sign in again"})
+                await ws_.expect({"type": "error", "message": "Session expired: please sign in again."})
                 assert await _closed(ws_) == (4001, "Invalid or expired session")
         try:
             run_ws_scenario(scenario)
@@ -163,6 +163,22 @@ class TestConnectPhase:
             assert tickers == []
         run_ws_scenario(scenario)
 
+
+
+def test_a_sockets_end_leaves_no_ticker_running(temp_db):
+    """The ticker's handle is kept: the socket's end cancels its ticker."""
+    from core import background
+
+    async def scenario():
+        async with dashboard_connection(session_cookie()) as ws_:
+            await drain_startup(ws_)
+            assert len(background.running("dashboard-ticker")) == 1
+        for _ in range(100):
+            if not background.running("dashboard-ticker"):
+                break
+            await asyncio.sleep(0.01)
+        assert background.running("dashboard-ticker") == []
+    run_ws_scenario(scenario)
 
 def _bare_connection():
     """A connection object with only the state the revalidation reads."""
@@ -197,6 +213,8 @@ class TestAfterTheClose:
     @pytest.mark.asyncio
     async def test_a_client_message_and_a_tick_in_one_minute_read_once(self, monkeypatch):
         conn = _bare_connection()
+        conn.user_sub, conn.notify_connection_id = "user-a", "conn-a"
+        conn.user_agents, conn.user_role = [], "member"
         reads = []
 
         def _read():
@@ -228,5 +246,5 @@ class TestAfterTheClose:
         await asyncio.sleep(0)
         layer.abort.assert_awaited_once_with("sid-1")
         ran.assert_not_called()
-        # A delegate result left on the queue is parked for the socket's person.
-        extract.assert_awaited_once_with(conn.notify_queue, person="user-a")
+        # A delegate result left on the queue is parked for its own person.
+        extract.assert_awaited_once_with(conn.notify_queue, kept_for=conn._kept_item_for)

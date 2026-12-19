@@ -5,7 +5,7 @@ listened on its loopback tunnel port any more: CPython's Proactor loop closes a
 listening socket for good after one failed accept and reports it to the loop's
 exception handler ("Accept failed on a socket"), which swallowed it.
 
-The dev box and CI are Linux, whose selector loop never closes a listener on a
+These tests run on Linux, whose selector loop never closes a listener on a
 failed accept. The failure is reproduced by what the Proactor does to the
 socket after one (``loop._stop_serving(sock)``: the reader gone, the socket
 closed, the server object none the wiser), and the handler by the context dict

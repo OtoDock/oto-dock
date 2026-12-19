@@ -18,6 +18,8 @@ from services.scheduler import scheduler
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.mcp import mcp_store
+from tests._session_state import set_state
+from tests.tasks._run_rows import set_status
 
 AGENT = "pa"
 PARENT_SESSION = "11111111-1111-1111-1111-111111111111"
@@ -46,6 +48,9 @@ def client(temp_db, monkeypatch):
 
     agent_store.create_agent(AGENT, "PA", collaborative=True, default_scope="user")
     mcp_store.set_mcp_enabled("delegation-mcp", True)
+    # The caller holds the row its principal claims: the drive rule reads it.
+    task_store.upsert_user("user-alice", "alice@test.com", "Alice", "member")
+    task_store.add_user_agent("user-alice", AGENT, "editor", "test")
 
     parent_chat_id = str(uuid.uuid4())
     task_store.create_chat(parent_chat_id, "user-alice", AGENT)
@@ -105,6 +110,25 @@ class TestTaskSurface:
         assert row["target_chat_id"] is None
         assert client.fired and client.fired[0]["task"].id == data["task_id"]
 
+    @pytest.mark.parametrize("surface", ["task", "chat"])
+    @pytest.mark.parametrize("full_trail", [None, False, True])
+    def test_the_callback_asks_for_the_report_or_the_full_trail(self, client, surface, full_trail):
+        asked = {} if full_trail is None else {"full_trail": full_trail}
+        data = _spawn(client, surface=surface, **asked).json()
+        stored = task_store.get_dynamic_task(data["task_id"])["on_complete_prompt"]
+        assert ("{{output}}" in stored, "{{report}}" in stored) == (bool(full_trail), not full_trail)
+        assert client.fired[-1]["task"].on_complete_prompt == stored
+        assert stored.startswith("[BACKGROUND_TASK_RESULT]\n")
+
+    def test_a_continue_asks_for_itself(self, client):
+        task_store.create_chat("task-run-old3", "user-alice", AGENT, "auto",
+                               origin="delegated", title="old lane")
+        task_store.update_chat("task-run-old3", session_id=str(uuid.uuid4()))
+        for full_trail in (True, False):
+            data = _spawn(client, continue_id="task-run-old3", full_trail=full_trail).json()
+            stored = task_store.get_dynamic_task(data["task_id"])["on_complete_prompt"]
+            assert ("{{output}}" in stored) is full_trail
+
     def test_continue_unknown_task_404(self, client):
         r = _spawn(client, continue_id="dyn-gone")
         assert r.status_code == 404
@@ -116,8 +140,8 @@ class TestTaskSurface:
         prior_sid = str(uuid.uuid4())
         task_store.create_run("run-old1", "dyn-old1", AGENT, "manual", None,
                               "old", task_type="delegate")
-        task_store.update_run("run-old1", status="completed",
-                              session_id=prior_sid, chat_id="task-run-old1")
+        set_status("run-old1", status="completed",
+                   session_id=prior_sid, chat_id="task-run-old1")
         task_store.create_chat("task-run-old1", "user-alice", AGENT, "auto",
                                origin="delegated", title="old lane")
         task_store.update_chat("task-run-old1", session_id=prior_sid)
@@ -165,8 +189,8 @@ class TestTaskSurface:
         )
         task_store.create_run("run-live1", "dyn-live1", AGENT, "manual", None,
                               "do the work", task_type="delegate")
-        task_store.update_run("run-live1", status="running",
-                              session_id=prior_sid, chat_id="task-run-live1")
+        set_status("run-live1", status="running",
+                   session_id=prior_sid, chat_id="task-run-live1")
 
         recorded: list = []
 
@@ -179,6 +203,9 @@ class TestTaskSurface:
                 # The pump finished meanwhile: the caller writes the row on
                 # the lane and fans the frame out itself.
                 recorded.append((qi.item.text, kw))
+                return False
+
+            def leaves_steers_unread(self):
                 return False
 
         class _Caps:
@@ -229,6 +256,62 @@ class TestTaskSurface:
         assert pushed[0][1]["text"] == "also X" and pushed[0][1]["message_id"] == rows[0]["id"]
         assert pushed[0][1]["event_data"]["badge"] == "delegated by"
 
+    def test_a_continue_by_another_person_never_steers_the_round(self, client, monkeypatch):
+        """The worker's running round reports to this caller's chat but acts
+        for another person: the follow-up never enters it, it queues a run
+        that waits for the turn's end."""
+        from core.events import stream_pump
+        from core.session import session_delivery
+        from services.scheduler import lane_steer
+
+        prior_sid = str(uuid.uuid4())
+        task_store.create_chat("task-run-live3", "user-alice", AGENT, "auto",
+                               origin="delegated", title="live lane")
+        task_store.update_chat("task-run-live3", session_id=prior_sid)
+        task_store.create_dynamic_task(
+            "dyn-live3", AGENT, "live lane", "do the work", "cli", "delegate",
+            None, None, None, 3600, "user-bob",
+            on_complete_agent=AGENT, on_complete_prompt="report",
+            on_complete_session_id=PARENT_SESSION,
+            on_complete_chat_id=client.parent_chat_id,
+        )
+        task_store.create_run("run-live3", "dyn-live3", AGENT, "manual", None,
+                              "do the work", task_type="delegate")
+        set_status("run-live3", status="running",
+                   session_id=prior_sid, chat_id="task-run-live3")
+        steers: list = []
+
+        class _Pump:
+            session_id = prior_sid
+            is_done = False
+            source_type = "task"
+
+        class _Caps:
+            class behaviour:
+                supports_steer = True
+
+        class _Layer:
+            def capabilities_for(self, sid):
+                return _Caps()
+
+            async def steer(self, sid, text):
+                steers.append((sid, text))
+                return True
+
+        async def _chat_layer(chat):
+            return _Layer()
+        monkeypatch.setattr(session_delivery, "chat_layer", _chat_layer)
+        monkeypatch.setattr(lane_steer, "running_delegate_run",
+                            lambda cid: task_store.get_run("run-live3"))
+        stream_pump._active_pumps["task-run-live3"] = _Pump()
+        try:
+            r = _spawn(client, continue_id="task-run-live3", prompt="also Y")
+        finally:
+            stream_pump._active_pumps.pop("task-run-live3", None)
+        assert r.status_code == 200, r.text
+        assert not r.json().get("steered")
+        assert steers == []
+
     def test_continue_onto_a_lane_working_for_another_caller_queues(
             self, client, monkeypatch):
         # The running run reports to ANOTHER chat: this caller's follow-up
@@ -251,8 +334,8 @@ class TestTaskSurface:
         )
         task_store.create_run("run-live2", "dyn-live2", AGENT, "manual", None,
                               "do the work", task_type="delegate")
-        task_store.update_run("run-live2", status="running",
-                              session_id=prior_sid, chat_id="task-run-live2")
+        set_status("run-live2", status="running",
+                   session_id=prior_sid, chat_id="task-run-live2")
         steers: list = []
 
         class _Caps:
@@ -305,6 +388,7 @@ class TestTaskSurface:
         caller = _session_user()
         caller.agents.append("sa")
         caller.agent_roles["sa"] = "editor"
+        task_store.add_user_agent("user-alice", "sa", "editor", "test")
         client.app_ref.state.user = caller
         prior_sid = str(uuid.uuid4())
         task_store.create_chat("task-run-sa1", "user-alice", "sa", "auto",
@@ -370,6 +454,31 @@ class TestChatSurface:
         assert row["target_chat_id"] == first["chat_id"]
         assert row["continue_session"] == worker_sid
 
+    @pytest.mark.parametrize(("first", "again", "said"), [
+        ("user", "agent", "This chat works as the person who started it. Continue it at that scope, "
+                          "or start a new chat."),
+        ("agent", "user", "This chat works as the agent. Continue it at that scope, or start a new chat."),
+        ("user", "user", None), ("agent", "agent", None)])
+    def test_a_continue_at_another_scope_is_refused(self, client, first, again, said):
+        """A lane keeps the scope its first round ran at, for good."""
+        made = _spawn(client, surface="chat", scope=first)
+        assert made.status_code == 200 and made.json()["scope"] == first
+        r = _spawn(client, surface="chat", continue_id=made.json()["chat_id"], scope=again)
+        if said is None:
+            assert r.status_code == 200
+        else:
+            assert r.status_code == 409 and r.json()["detail"] == said
+
+    def test_a_lane_whose_agent_no_longer_offers_its_scope_works_as_a_person(self, client):
+        """The agent's scope began the lane, and the agent is personal-only
+        since: the lane builds as the person's, so a continue at the person's
+        scope goes on."""
+        from storage.agents import agent_store
+        made = _spawn(client, surface="chat", scope="agent")
+        agent_store.update_agent(AGENT, collaborative=False, default_scope="user")
+        r = _spawn(client, surface="chat", continue_id=made.json()["chat_id"], scope="user")
+        assert r.status_code == 200, r.text
+
     def test_continue_foreign_chat_403(self, client):
         foreign = str(uuid.uuid4())
         task_store.create_chat(foreign, "user-bob", AGENT)
@@ -419,8 +528,8 @@ class TestContinueTakesTheContinueGate:
         run_id = f"run-{uuid.uuid4().hex[:8]}"
         task_store.create_run(run_id, "dyn-mgr", AGENT, "manual", None, "write the handbook",
                               task_type="delegate", scope="agent", created_by=self.MANAGER)
-        task_store.update_run(run_id, status=status, session_id=self.WORKER_SESSION,
-                              chat_id=chat_id)
+        set_status(run_id, status=status, session_id=self.WORKER_SESSION,
+                   chat_id=chat_id)
         task_store.create_chat(chat_id, shared_chat_owner(AGENT), AGENT, "auto",
                                origin="delegated", title="handbook")
         task_store.update_chat(chat_id, session_id=self.WORKER_SESSION)
@@ -490,7 +599,7 @@ class TestContinueTakesTheContinueGate:
         from core.session.visibility import shared_chat_owner
         task_store.create_run("run-own1", "dyn-own", AGENT, "manual", None, "sum up",
                               task_type="delegate", scope="agent", created_by=AGENT)
-        task_store.update_run("run-own1", status="completed", chat_id="task-run-own1")
+        set_status("run-own1", status="completed", chat_id="task-run-own1")
         task_store.create_chat("task-run-own1", shared_chat_owner(AGENT), AGENT, "auto",
                                origin="delegated", title="own")
         client.app_ref.state.user = _no_person_session(PARENT_SESSION)
@@ -625,10 +734,30 @@ class TestSpawnOverrides:
         assert (chat["execution_path"], chat["model"]) == ("direct-llm", "hosted-mini")
         assert asked == ["user-alice"]
 
+    @pytest.mark.parametrize("surface", ["task", "chat"])
+    def test_a_retired_model_is_stored_as_it_runs_today(self, client, monkeypatch, surface):
+        """A delegation that names a model the start replaced (an agent's
+        memory, a persona) is not refused: the worker takes the successor,
+        on the task and on the worker's chat; an unknown id is refused."""
+        from storage.billing import subscription_store
+        agent_store.update_agent(AGENT, execution_paths='["codex-cli"]')
+        monkeypatch.setattr(subscription_store, "list_models",
+                            lambda layer=None: [{"model_id": "gpt-6.3-astra", "enabled": True}])
+        refused = _spawn(client, surface=surface, model="gpt-6.9-astra", layer="codex-cli")
+        assert refused.status_code == 400 and client.fired == []
+        for asked in ({"model": "gpt-6.2-astra", "layer": "codex-cli"}, {"model": "gpt-6.2-astra"}):
+            r = _spawn(client, surface=surface, **asked)
+            assert r.status_code == 200, r.text
+            task = client.fired[-1]["task"]
+            assert task.override_model == "gpt-6.3-astra"
+            assert task_store.get_dynamic_task(task.id)["override_model"] == "gpt-6.3-astra"
+            if surface == "chat":
+                assert task_store.get_chat(r.json()["chat_id"])["model"] == "gpt-6.3-astra"
+
     def test_layer_outside_agent_envelope_400(self, client):
         r = _spawn(client, layer="codex-cli")
         assert r.status_code == 400
-        assert "not enabled" in r.json()["detail"]
+        assert "is not turned on" in r.json()["detail"]
         assert client.fired == []
 
     def test_model_foreign_to_layer_400(self, client, monkeypatch):
@@ -650,8 +779,8 @@ class TestSpawnOverrides:
         prior_sid = str(uuid.uuid4())
         task_store.create_run("run-old2", "dyn-old2", AGENT, "manual", None,
                               "old", task_type="delegate")
-        task_store.update_run("run-old2", status="completed",
-                              session_id=prior_sid, chat_id="task-run-old2")
+        set_status("run-old2", status="completed",
+                   session_id=prior_sid, chat_id="task-run-old2")
         task_store.create_chat("task-run-old2", "user-alice", AGENT, "auto",
                                origin="delegated", title="old lane")
         task_store.update_chat("task-run-old2", session_id=prior_sid)
@@ -695,7 +824,6 @@ class TestContinueModelChange:
 
     @pytest.fixture(autouse=True)
     def _registry_and_frames(self, monkeypatch):
-        from core.session import session_state
         from storage.billing import subscription_store
 
         registry = {
@@ -713,19 +841,18 @@ class TestContinueModelChange:
             return [m for rows in registry.values() for m in rows]
         monkeypatch.setattr(subscription_store, "list_models", _list_models)
         self.frames: list = []
-        monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                            lambda cid, frame: self.frames.append((cid, frame)))
+        set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: self.frames.append((cid, frame)))
 
     def _frames_of(self, chat_id):
         return [frame for cid, frame in self.frames if cid == chat_id]
 
-    def _worker(self, client, chat_id=None, *, model=CLAUDE_OLD):
+    def _worker(self, client, chat_id=None, *, model=CLAUDE_OLD, path="claude-code-cli"):
         chat_id = chat_id or str(uuid.uuid4())
         task_store.create_chat(chat_id, "user-alice", AGENT,
                                origin="delegated",
                                parent_chat_id=client.parent_chat_id,
                                delegate_role="worker", model=model,
-                               execution_path="claude-code-cli")
+                               execution_path=path)
         task_store.update_chat(chat_id, session_id=str(uuid.uuid4()))
         return chat_id
 
@@ -805,9 +932,9 @@ class TestContinueModelChange:
             on_complete_chat_id=client.parent_chat_id,
         )
         task_store.create_run("run-mid1", "dyn-mid1", AGENT, "manual", None,
-                              "do the work", task_type="delegate")
-        task_store.update_run("run-mid1", status="running",
-                              session_id=sid, chat_id=worker)
+                              "do the work", task_type="delegate", scope="user", created_by="user-alice")
+        set_status("run-mid1", status="running",
+                   session_id=sid, chat_id=worker)
         steers: list = []
 
         class _Caps:
@@ -851,6 +978,37 @@ class TestContinueModelChange:
         assert r.status_code == 409
         assert client.fired == []
 
+    def test_refused_while_a_follow_up_of_the_worker_still_waits(self, client):
+        # An earlier follow-up waits at the lane gate with no turn on the
+        # chat: it would run on the old model while the row names the new.
+        worker = self._worker(client)
+        task_store.create_dynamic_task(
+            "dyn-wait1", AGENT, "lane", "first", "cli", "delegate",
+            None, None, None, 3600, "user-alice", target_chat_id=worker)
+        task_store.create_run("run-wait1", "dyn-wait1", AGENT, "manual", None, "first",
+                              task_type="delegate", scope="user", created_by="user-alice")
+        r = _spawn(client, surface="chat", continue_id=worker, model=self.CLAUDE_NEW)
+        assert r.status_code == 409
+        assert r.json()["detail"].startswith("The worker is still working")
+        assert client.fired == []
+        assert task_store.get_chat(worker)["model"] == self.CLAUDE_OLD
+        assert self._frames_of(worker) == []
+
+    def test_refused_while_the_worker_still_owes_a_report(self, client):
+        # The worker's run ended and its report is still owed: a round queued
+        # ahead of the change would run on the old model.
+        from services.scheduler import lanes
+        worker = self._worker(client)
+        lanes.hold_report(worker)
+        try:
+            r = _spawn(client, surface="chat", continue_id=worker, model=self.CLAUDE_NEW)
+        finally:
+            lanes.release_report(worker)
+        assert r.status_code == 409
+        assert r.json()["detail"].startswith("The worker is still working")
+        assert client.fired == []
+        assert task_store.get_chat(worker)["model"] == self.CLAUDE_OLD
+
     def test_refused_when_the_round_would_drive_a_live_terminal(
             self, client, monkeypatch):
         from core.session import interactive_session
@@ -872,6 +1030,37 @@ class TestContinueModelChange:
         task = client.fired[0]["task"]
         assert task.override_model == self.CLAUDE_OLD
         assert task.respawn_for_model is False
+        assert self._frames_of(worker) == []
+
+    def _codex_worker(self, client, monkeypatch, model):
+        from storage.billing import subscription_store
+        agent_store.update_agent(AGENT, execution_paths='["codex-cli"]')
+        rows = [{"model_id": m, "enabled": True, "layer": "codex-cli"} for m in (self.CODEX, "gpt-6.3-astra")]
+        monkeypatch.setattr(subscription_store, "list_models",
+                            lambda layer=None, **kw: rows if layer in (None, "codex-cli") else [])
+        return self._worker(client, model=model, path="codex-cli")
+
+    def test_a_retired_model_moves_the_worker_to_the_model_it_runs_today(self, client, monkeypatch):
+        worker = self._codex_worker(client, monkeypatch, self.CODEX)
+        r = _spawn(client, surface="chat", continue_id=worker, model="gpt-6.9-astra")
+        assert r.status_code == 400 and client.fired == []
+        assert task_store.get_chat(worker)["model"] == self.CODEX
+        r = _spawn(client, surface="chat", continue_id=worker, model="gpt-6.2-astra")
+        assert r.status_code == 200, r.text
+        task = client.fired[0]["task"]
+        assert task.override_model == "gpt-6.3-astra" and task.respawn_for_model is True
+        assert task_store.get_chat(worker)["model"] == "gpt-6.3-astra"
+        assert task_store.get_dynamic_task(task.id)["override_model"] == "gpt-6.3-astra"
+        assert self._frames_of(worker) == [{"type": "model_changed", "model": "gpt-6.3-astra",
+                                           "chat_id": worker}]
+
+    def test_a_retired_model_the_worker_already_runs_as_its_successor_is_no_change(
+            self, client, monkeypatch):
+        worker = self._codex_worker(client, monkeypatch, "gpt-6.3-astra")
+        r = _spawn(client, surface="chat", continue_id=worker, model="gpt-6.2-astra")
+        assert r.status_code == 200, r.text
+        task = client.fired[0]["task"]
+        assert task.override_model == "gpt-6.3-astra" and task.respawn_for_model is False
         assert self._frames_of(worker) == []
 
     def test_an_unpinned_task_run_chat_takes_the_model(self, client):
@@ -900,10 +1089,8 @@ class TestAdoptProject:
         return lane
 
     def test_adopt_stamps_caller_chat_and_broadcasts(self, client, monkeypatch):
-        from core.session import session_state
         frames: list[tuple[str, dict]] = []
-        monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                            lambda cid, frame: frames.append((cid, frame)))
+        set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
         lane = self._mk_project()
         r = client.post("/v1/delegation/adopt", json={"project_id": "proj-x"})
         assert r.status_code == 200
@@ -951,12 +1138,16 @@ class _LiveTerminal:
     """A live interactive session on a lane chat, as find_live_for_chat sees
     it, recording the prompts queued on it."""
 
-    def __init__(self, chat_id: str, session_id: str):
+    def __init__(self, chat_id: str, session_id: str, warmer: str = "user-alice"):
         self.chat_id = chat_id
         self.session_id = session_id
         self.alive = True
         self.created_at = 1.0
         self.queued: list[dict] = []
+        self.warmer = warmer
+
+    def may_drive(self, sender_sub: str) -> bool:
+        return not sender_sub or sender_sub == self.warmer
 
     def queue_prompt(self, text, source, **context):
         item = {"text": text, "source": source, **context}
@@ -984,7 +1175,7 @@ class TestContinueOntoALiveTerminal:
         )
         task_store.create_run(run_id, f"dyn-{run_id}", AGENT, "manual", None,
                               "do the work", task_type="delegate")
-        task_store.update_run(run_id, status="running", session_id=sid, chat_id=chat_id)
+        set_status(run_id, status="running", session_id=sid, chat_id=chat_id)
         return _LiveTerminal(chat_id, sid)
 
     def test_a_working_round_for_this_caller_takes_the_prompt(self, client, monkeypatch):
@@ -1225,6 +1416,7 @@ class TestSpawnMachine:
 
     def _shared_only_teammate(self, client):
         task_store.upsert_user("user-bob", "bob@test.com", "Bob", "member")
+        task_store.add_user_agent("user-bob", "shared-only", "editor", "test")
         bob = _session_user(sub="user-bob")
         bob.agents.append("shared-only")
         bob.agent_roles["shared-only"] = "editor"
@@ -1270,8 +1462,13 @@ class TestSpawnMachine:
         wid = self._worker_on(client, "m-alice", owner="agent::shared-only")
         monkeypatch.setattr(chat_move, "_session_live", lambda chat: True)
         dashboard_chat_move._lock_cache.clear()
-        bob = SimpleNamespace(user_sub="user-bob")
-        alice = SimpleNamespace(user_sub="user-alice")
+        from auth.providers import UserContext
+
+        def _on(sub):
+            viewer = UserContext(sub=sub, email="", name="", role="member", agents=["shared-only"],
+                                 agent_roles={"shared-only": "editor"})
+            return SimpleNamespace(user_sub=sub, _viewer_context=lambda: viewer)
+        bob, alice = _on("user-bob"), _on("user-alice")
         from services.remote import chat_targets
         assert _asyncio.run(dashboard_chat_move.drive_refusal(bob, wid)) == (
             f"This chat is running on {chat_targets.owner_name('user-alice')}'s computer.")
@@ -1307,9 +1504,10 @@ class TestSpawnMachine:
 
 
 class TestFollowUpsAtTheCap:
-    """The parallel cap counts a continue that starts work; a follow-up to a
-    worker in the middle of a turn counts only when it neither steers that
-    turn nor waits behind it (one waiting run per chat)."""
+    """The parallel cap counts a continue that starts work. A follow-up
+    behind a live run of the lane, pump or not, never counts: that run holds
+    the lane's place. Behind a report still owed or a turn of no run, the
+    follow-up waits and counts."""
 
     @pytest.fixture(autouse=True)
     def _at_the_cap(self, client):
@@ -1334,8 +1532,8 @@ class TestFollowUpsAtTheCap:
             task_store.create_run(f"run-{chat_id}", f"dyn-{chat_id}", AGENT, "manual", None,
                                   "do the work", task_type="delegate", scope="user",
                                   created_by="user-alice")
-            task_store.update_run(f"run-{chat_id}", status="running", session_id=sid,
-                                  chat_id=chat_id)
+            set_status(f"run-{chat_id}", status="running", session_id=sid,
+                       chat_id=chat_id)
         return sid
 
     @staticmethod
@@ -1399,13 +1597,21 @@ class TestFollowUpsAtTheCap:
         assert r.status_code == 403 and "Delegation limit reached" in r.json()["detail"]
         self._untouched(client)
 
-    def test_a_refused_steer_waits_behind_the_turn_once(self, client, monkeypatch):
-        # A person's own turn on the worker chat: the steer is not for it, so
-        # the follow-up's run waits behind that turn, uncounted. A second one
-        # while the first still waits counts.
+    def test_a_follow_up_behind_a_persons_turn_counts_and_one_behind_its_run_does_not(
+            self, client, monkeypatch):
+        # A person's own turn on the worker chat, no run of the lane: the
+        # steer is not for it, and the follow-up's run, waiting behind that
+        # turn, is the lane's one. It counts: at the cap it is refused.
         sid = self._lane(client, "task-run-person1", running=False)
         steered = self._pump(monkeypatch, "task-run-person1", sid, kind="chat")
         self._other_lane_running()
+        r = _spawn(client, continue_id="task-run-person1", prompt="when you are done, X")
+        assert r.status_code == 403 and "Delegation limit reached" in r.json()["detail"]
+        assert steered == []
+        self._untouched(client)
+        # With room it goes; a second one while the first's run waits waits
+        # behind that run, uncounted: the lane's rounds run one after another.
+        mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "2"})
         r = _spawn(client, continue_id="task-run-person1", prompt="when you are done, X")
         assert r.status_code == 200, r.text
         assert "steered" not in r.json() and steered == [] and len(client.fired) == 1
@@ -1415,10 +1621,10 @@ class TestFollowUpsAtTheCap:
         task_store.create_run("run-queued1", queued.id, AGENT, "manual", None, "X",
                               task_type="delegate", scope="user", created_by="user-alice")
         assert task_store.live_delegate_run_ids_for_chat("task-run-person1") == ["run-queued1"]
+        assert task_store.count_active_delegate_runs("user-alice") == 2
         r = _spawn(client, continue_id="task-run-person1", prompt="and Y")
-        assert r.status_code == 403 and "Delegation limit reached" in r.json()["detail"]
-        assert "another follow-up already waits for it" in r.json()["detail"]
-        assert len(client.fired) == 1
+        assert r.status_code == 200, r.text
+        assert len(client.fired) == 2
 
     def test_a_refused_steer_behind_the_lanes_own_run_waits_uncounted(self, client, monkeypatch):
         # The lane's own run fills the one slot and its engine takes no
@@ -1431,15 +1637,65 @@ class TestFollowUpsAtTheCap:
         assert r.status_code == 200, r.text
         assert "steered" not in r.json() and steered == [] and len(client.fired) == 1
 
-    def test_the_spawn_window_counts(self, client):
-        # A RUNNING run and no pump yet: the queued run would start at once
-        # beside it (the lane gate waits on a pump only).
+    def test_the_spawn_window_waits_uncounted(self, client):
+        # A RUNNING run and no pump yet (starting, or delivering): the
+        # queued run waits behind it at the lane gate.
         self._lane(client, "task-run-start1")
         r = _spawn(client, continue_id="task-run-start1", prompt="also X")
+        assert r.status_code == 200, r.text
+        assert len(client.fired) == 1
+
+    def test_a_follow_up_behind_a_round_that_waits_for_its_slot_waits_uncounted(self, client):
+        # The lane's earlier round is pending (its slot, the lane gate): no
+        # pump and no RUNNING run, and the follow-up waits behind it.
+        self._lane(client, "task-run-slot1", running=False)
+        task_store.create_dynamic_task(
+            "dyn-slot1", AGENT, "lane", "first", "cli", "delegate",
+            None, None, None, 3600, "user-alice", target_chat_id="task-run-slot1")
+        task_store.create_run("run-slot1", "dyn-slot1", AGENT, "manual", None, "first",
+                              task_type="delegate", scope="user", created_by="user-alice")
+        assert task_store.count_active_delegate_runs("user-alice") == 1
+        r = _spawn(client, continue_id="task-run-slot1", prompt="and then X")
+        assert r.status_code == 200, r.text
+        assert len(client.fired) == 1
+
+    def test_a_follow_up_behind_a_report_still_owed_counts(self, client):
+        # Lane A's run ended and its report is still being collected (a
+        # Stop's settle): no run holds A's place in the count. A fresh
+        # spawn B takes the one slot, and a follow-up to A is refused with
+        # the cap's words: its run would be a worker above the cap.
+        from services.scheduler import lanes
+        self._lane(client, "task-run-owes1", running=False)
+        lanes.hold_report("task-run-owes1")
+        try:
+            r = _spawn(client, name="Lane B")
+            assert r.status_code == 200, r.text
+            # The fire is stubbed: the run row the runner would have made.
+            task_store.create_run("run-b1", client.fired[0]["task"].id, AGENT, "manual", None,
+                                  "do the work", task_type="delegate", scope="user",
+                                  created_by="user-alice")
+            r = _spawn(client, continue_id="task-run-owes1", prompt="also X")
+        finally:
+            lanes.release_report("task-run-owes1")
+        assert r.status_code == 403 and r.json()["detail"].startswith(
+            "Delegation limit reached: 1 worker(s) already active (max 1).")
+        assert len(client.fired) == 1
+
+    def test_a_follow_up_whose_lanes_run_ended_as_it_arrived_counts(self, client, monkeypatch):
+        # A live run of the lane at the first read, ended by the time the
+        # follow-up's run would queue: it starts new work.
+        from api.tasks import delegation as delegation_api
+        self._lane(client, "task-run-done1")
+        self._other_lane_running()
+        reads = iter([True, False])
+
+        async def _holds(chat):
+            return next(reads)
+        monkeypatch.setattr(delegation_api, "_run_holds_place", _holds)
+        r = _spawn(client, continue_id="task-run-done1", prompt="also X")
         assert r.status_code == 403 and "Delegation limit reached" in r.json()["detail"]
         assert r.json()["detail"].endswith(
-            "This follow-up counts: the worker is starting or ending a turn, or another "
-            "follow-up already waits for it. Send it again in a moment.")
+            "This follow-up counts: the worker finished its work as this follow-up arrived, so it starts new work.")
         self._untouched(client, n_tasks=1)
 
     def test_a_model_change_on_a_working_lane_counts(self, client, monkeypatch):
@@ -1463,7 +1719,7 @@ class TestFollowUpsAtTheCap:
         self._other_lane_running()
         r = _spawn(client, continue_id="task-run-bobs1", prompt="X")
         assert r.status_code == 403
-        assert "does not refer to a worker of this chat" in r.json()["detail"]
+        assert "is not a worker of this chat" in r.json()["detail"]
 
     def test_a_fresh_spawn_at_the_cap_is_refused(self, client):
         self._other_lane_running()
@@ -1480,7 +1736,7 @@ class TestFollowUpsAtTheCap:
                               task_type="delegate", scope="user", created_by="user-alice")
         task_store.create_run("run-done1", "dyn-next1", AGENT, "manual", None, "old",
                               task_type="delegate", scope="user", created_by="user-alice")
-        task_store.update_run("run-done1", status="completed")
+        set_status("run-done1", status="completed")
         assert task_store.live_delegate_run_ids_for_chat("task-run-tied1") == [
             "run-next1", "run-task-run-tied1"]
         assert task_store.live_delegate_run_ids_for_chat("task-run-nothing") == []
@@ -1498,7 +1754,7 @@ class TestFollowUpsAtTheCap:
             task_store.create_run(rid, tid, AGENT, "manual", None, "p",
                                   task_type="delegate", scope="user", created_by="user-alice")
             if status:
-                task_store.update_run(rid, status=status)
+                set_status(rid, status=status)
 
         task("dyn-old1", "first lane", "chat-caller1")
         run("run-old1", "dyn-old1", "running")
@@ -1519,6 +1775,174 @@ class TestFollowUpsAtTheCap:
             ["chat-caller1", "chat-caller2"])] == ["dyn-old1", "dyn-new1", "dyn-else1"]
         assert task_store.live_delegations_reporting_to(["chat-nobody"]) == []
         assert task_store.live_delegations_reporting_to([]) == []
+
+
+class TestTwoSpawnsAtOnce:
+    """The cap's count and the run row it guards are one step per creator:
+    spawns of one person at the same instant never both take the last slot."""
+
+    @staticmethod
+    async def _at_once(client, monkeypatch, *bodies):
+        import asyncio
+
+        import httpx
+
+        async def _trigger(task, trigger_type="manual", trigger_source=None,
+                           prompt_override=None, trigger_payload=None):
+            # The runner's own order: the run row lands a moment after the
+            # count, the window two spawns met in.
+            await asyncio.sleep(0.05)
+            rid = f"run-{uuid.uuid4().hex[:8]}"
+            await asyncio.to_thread(
+                task_store.create_run, rid, task.id, AGENT, "manual", None, task.prompt,
+                task_type="delegate", scope="user", created_by=task.created_by)
+            return rid
+
+        monkeypatch.setattr(scheduler, "trigger_task_now", _trigger)
+        transport = httpx.ASGITransport(app=client.app_ref)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            async def _post(i, body):
+                return await ac.post("/v1/delegation/spawn", json={
+                    "name": f"Lane {i}", "prompt": "do the work", "surface": "task",
+                    "agent": AGENT, "source_agent": AGENT, "scope": "user", **body})
+            return await asyncio.gather(*(_post(i, b) for i, b in enumerate(bodies)))
+
+    @pytest.mark.asyncio
+    async def test_one_takes_the_last_slot_and_the_other_is_refused(self, client, monkeypatch):
+        mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "1"})
+        first, second = await self._at_once(client, monkeypatch, {}, {})
+        assert sorted([first.status_code, second.status_code]) == [200, 403]
+        refused = first if first.status_code == 403 else second
+        assert "Delegation limit reached: 1 worker(s) already active (max 1)" in refused.json()["detail"]
+        assert task_store.count_active_delegate_runs("user-alice") == 1
+
+    @pytest.mark.asyncio
+    async def test_one_persons_spawns_on_two_agents_share_the_last_slot(self, client, monkeypatch):
+        """The cap counts a person's workers on every agent, and its lock is
+        keyed by what it counts: her two spawns on two agents at one instant
+        never both take the last slot."""
+        agent_store.create_agent("pb", "PB", collaborative=True, default_scope="user")
+        client.app_ref.state.user = UserContext(
+            sub="user-alice", email="alice@test.com", name="Alice", role="member",
+            agents=[AGENT, "pb"], agent_roles={AGENT: "editor", "pb": "editor"})
+        mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "1"})
+        first, second = await self._at_once(
+            client, monkeypatch, {}, {"agent": "pb", "source_agent": "pb"})
+        assert sorted([first.status_code, second.status_code]) == [200, 403]
+        assert task_store.count_active_delegate_runs("user-alice") == 1
+
+    @pytest.mark.asyncio
+    async def test_both_go_when_there_is_room(self, client, monkeypatch):
+        mcp_store.set_mcp_config_values("delegation-mcp", {"MAX_PARALLEL_SPAWNS": "2"})
+        responses = await self._at_once(client, monkeypatch, {}, {})
+        assert [r.status_code for r in responses] == [200, 200]
+        assert task_store.count_active_delegate_runs("user-alice") == 2
+
+    def test_the_key_is_what_the_cap_counts(self):
+        from services.delegation import spawn_authz
+        assert spawn_authz.cap_key(_session_user(), target_agent="other") == "user-alice"
+        service = UserContext(sub="api-key", email="", name="", role="admin", is_api_key=True)
+        assert spawn_authz.cap_key(service, target_agent="pa", x_agent_name="lead") == "lead"
+        assert spawn_authz.cap_key(service, target_agent="pa") == "pa"
+        agent_session = UserContext(sub="session:s1", email="", name="", role="member",
+                                    is_api_key=True, agent="lead")
+        assert spawn_authz.cap_key(agent_session, target_agent="pa") == "lead"
+
+    @pytest.mark.asyncio
+    async def test_the_lock_is_let_go_however_the_spawn_ends(self):
+        import asyncio
+
+        from services.delegation import spawn_authz
+        with pytest.raises(RuntimeError):
+            async with spawn_authz.cap_held("user-x"):
+                raise RuntimeError("refused")
+        assert "user-x" not in spawn_authz._cap_locks
+        order: list[str] = []
+
+        async def _one(tag):
+            async with spawn_authz.cap_held("user-x"):
+                order.append(f"in {tag}")
+                await asyncio.sleep(0.01)
+                order.append(f"out {tag}")
+
+        await asyncio.gather(_one("a"), _one("b"))
+        assert order == ["in a", "out a", "in b", "out b"]
+        assert spawn_authz._cap_locks == {}
+
+
+class TestAnAttendedLane:
+    """A chat lane is attended only when its person typed the turn that
+    delegates it: the spawn stamps ``dynamic_tasks.attended_by_turn`` from
+    that turn (the pump's own record of who typed the turn it runs, a
+    terminal's line its person sent since the platform last typed into
+    it), and a turn nobody typed (a woken turn, a result, a review), a
+    turn of another person, no turn at all and a task lane stamp nothing."""
+
+    @staticmethod
+    def _turn(client, monkeypatch, typed_by, *, session_id=PARENT_SESSION):
+        """The caller's chat runs a turn ``typed_by`` typed on ``session_id``.
+        Its pump takes the spawn's badge as a pump does (``event_queue``),
+        whether or not the boot's pump callbacks are installed."""
+        import asyncio
+
+        from core.events import stream_pump
+
+        class _Pump:
+            is_done = False
+
+        pump = _Pump()
+        pump.session_id, pump.typed_by = session_id, typed_by
+        pump.event_queue = asyncio.Queue()
+        monkeypatch.setitem(stream_pump._active_pumps, client.parent_chat_id, pump)
+
+    @staticmethod
+    def _stamped(client) -> bool:
+        task = client.fired[-1]["task"]
+        return bool(task_store.get_dynamic_task(task.id)["attended_by_turn"])
+
+    def test_a_turn_its_person_typed_stamps_the_lane(self, client, monkeypatch):
+        self._turn(client, monkeypatch, "user-alice")
+        r = _spawn(client, surface="chat")
+        assert r.status_code == 200, r.text
+        assert self._stamped(client)
+
+    @pytest.mark.parametrize("typed_by", ["", "user-bob"])
+    def test_a_turn_nobody_or_another_person_typed_stamps_nothing(self, client, monkeypatch, typed_by):
+        self._turn(client, monkeypatch, typed_by)
+        assert _spawn(client, surface="chat").status_code == 200
+        assert not self._stamped(client)
+
+    def test_no_turn_on_the_chat_stamps_nothing(self, client):
+        assert _spawn(client, surface="chat").status_code == 200
+        assert not self._stamped(client)
+
+    def test_a_pump_on_another_session_of_the_chat_stamps_nothing(self, client, monkeypatch):
+        self._turn(client, monkeypatch, "user-alice", session_id=str(uuid.uuid4()))
+        assert _spawn(client, surface="chat").status_code == 200
+        assert not self._stamped(client)
+
+    def test_a_task_lane_is_never_stamped(self, client, monkeypatch):
+        self._turn(client, monkeypatch, "user-alice")
+        assert _spawn(client).status_code == 200
+        assert not self._stamped(client)
+
+    @pytest.mark.parametrize("surface", ["chat", "task"])
+    @pytest.mark.parametrize("typed_by, typist", [("user-alice", "user-alice"), ("", None)])
+    def test_the_lanes_run_carries_who_typed_the_turn(self, client, monkeypatch, surface, typed_by, typist):
+        """Its start reads that person's own usage limit beside its payer's
+        (``runner._limit_refusal``); a lane nobody's turn opened, none."""
+        self._turn(client, monkeypatch, typed_by)
+        assert _spawn(client, surface=surface).status_code == 200
+        assert client.fired[-1]["task"].typist == typist
+
+    @pytest.mark.parametrize("typed_by, stamped", [("user-alice", True), ("", False)])
+    def test_a_terminal_stamps_by_the_line_its_person_sent(self, client, monkeypatch, typed_by, stamped):
+        from core.session import interactive_session
+        term = _LiveTerminal(client.parent_chat_id, PARENT_SESSION)
+        term.typed_by = typed_by
+        monkeypatch.setitem(interactive_session._sessions, PARENT_SESSION, term)
+        assert _spawn(client, surface="chat").status_code == 200
+        assert self._stamped(client) is stamped
 
 
 class TestWhoPays:
@@ -1542,7 +1966,7 @@ class TestWhoPays:
         monkeypatch.setattr(subscription_pool, "user_scope_block_reason", lambda layer, sub, **kw: "none")
         r = _spawn(client, surface="chat")
         assert r.status_code == 409
-        assert "as their own chat on pa would" in r.json()["detail"]
+        assert "Their own chat on pa would too." in r.json()["detail"]
         assert "Settings, AI Engines" in r.json()["detail"]
         assert client.fired == []
         assert task_store.list_dynamic_tasks(AGENT) == []
@@ -1588,3 +2012,167 @@ class TestWhoPays:
         assert r.status_code == 409, r.text
         assert "cannot run work on pb now" in r.json()["detail"]
         assert client.fired == []
+
+
+class TestAWorkerKeepsItsCallersMark:
+    def test_a_worker_a_capped_session_spawns_stores_that_role(self, client):
+        import dataclasses
+        client.app_ref.state.user = dataclasses.replace(_session_user(), role_cap="editor")
+        r = _spawn(client)
+        assert r.status_code == 200, r.text
+        assert task_store.get_dynamic_task(r.json()["task_id"])["role_cap"] == "editor"
+        assert client.fired[-1]["task"].role_cap == "editor"
+        client.app_ref.state.user = _session_user()
+        r = _spawn(client, name="Lane 2")
+        assert task_store.get_dynamic_task(r.json()["task_id"])["role_cap"] == ""
+
+
+class TestATaskContinuesOnlyWhatItsCallerMay:
+    """A one-time task's ``continue_session`` is taken only when it is the
+    session of a run or a worker the caller may continue: the rule a
+    ``delegate(continue_id=)`` asks. Never a session a person's own chat
+    names, nor one no chat names."""
+
+    OWN_RUN_SESSION = "22222222-2222-4222-8222-222222222222"
+    PERSONS_SESSION = "33333333-3333-4333-8333-333333333333"
+    BOBS_RUN_SESSION = "55555555-5555-4555-8555-555555555555"
+
+    def _one_time(self, client, session_id):
+        return client.post("/v1/tasks/one-time", json={
+            "name": "again", "agent": AGENT, "prompt": "go on", "delay_seconds": 600,
+            "scope": "user", "notification_mode": "none", "continue_session": session_id})
+
+    def test_a_session_is_continued_only_through_a_run_its_caller_may_continue(
+            self, client, monkeypatch):
+        from api.tasks import delegation, tasks as tasks_api
+        from core.session import session_kind
+        monkeypatch.setattr(scheduler, "_register_task", lambda task: None)
+        client.app_ref.include_router(tasks_api.router)
+        run_chat = session_kind.task_chat_id("run-own")
+        task_store.create_run("run-own", "dyn-own", AGENT, "manual", None, "p", "one_time", "user",
+                              "user-alice")
+        task_store.create_chat(run_chat, "user-alice", AGENT, "auto")
+        task_store.update_run("run-own", chat_id=run_chat, session_id=self.OWN_RUN_SESSION)
+        task_store.update_chat(run_chat, session_id=self.OWN_RUN_SESSION)
+        persons_chat = str(uuid.uuid4())
+        task_store.create_chat(persons_chat, "user-bob", AGENT)
+        task_store.update_chat(persons_chat, session_id=self.PERSONS_SESSION)
+        for refused in (self.PERSONS_SESSION, PARENT_SESSION, "44444444-4444-4444-8444-444444444444"):
+            r = self._one_time(client, refused)
+            assert r.status_code == 403, (refused, r.text)
+            assert r.json()["detail"] == delegation.SESSION_NOT_CONTINUED
+        bobs_chat = session_kind.task_chat_id("run-bob")
+        task_store.create_run("run-bob", "dyn-bob", AGENT, "manual", None, "p", "one_time", "user",
+                              "user-bob")
+        task_store.create_chat(bobs_chat, "user-bob", AGENT, "auto")
+        task_store.update_chat(bobs_chat, session_id=self.BOBS_RUN_SESSION)
+        r = self._one_time(client, self.BOBS_RUN_SESSION)
+        assert r.status_code == 403 and r.json()["detail"] == delegation.CONTINUE_NOT_YOURS
+        ok = self._one_time(client, self.OWN_RUN_SESSION)
+        assert ok.status_code == 200, ok.text
+        assert task_store.get_dynamic_task(ok.json()["task_id"])["continue_session"] == \
+            self.OWN_RUN_SESSION
+
+    OTHER_AGENT = "pb"
+    OTHER_RUN_SESSION = "66666666-6666-4666-8666-666666666666"
+    OTHER_WORKER_SESSION = "77777777-7777-4777-8777-777777777777"
+
+    def test_a_session_of_another_agent_is_never_continued(self, client, monkeypatch):
+        """A task continues a session only on its own agent: the session of
+        another agent's run, and of another agent's worker the caller's own
+        chat delegated, are refused with the rule's sentence."""
+        from api.tasks import delegation, tasks as tasks_api
+        from core.session import session_kind
+        monkeypatch.setattr(scheduler, "_register_task", lambda task: None)
+        client.app_ref.include_router(tasks_api.router)
+        agent_store.create_agent(self.OTHER_AGENT, "PB", collaborative=True, default_scope="user")
+        run_chat = session_kind.task_chat_id("run-pb")
+        task_store.create_run("run-pb", "dyn-pb", self.OTHER_AGENT, "manual", None, "p", "one_time",
+                              "user", "user-alice")
+        task_store.create_chat(run_chat, "user-alice", self.OTHER_AGENT, "auto")
+        task_store.update_run("run-pb", chat_id=run_chat, session_id=self.OTHER_RUN_SESSION)
+        task_store.update_chat(run_chat, session_id=self.OTHER_RUN_SESSION)
+        worker_chat = str(uuid.uuid4())
+        task_store.create_chat(worker_chat, "user-alice", self.OTHER_AGENT, "auto", origin="delegated",
+                               parent_chat_id=client.parent_chat_id)
+        task_store.update_chat(worker_chat, session_id=self.OTHER_WORKER_SESSION)
+        for refused in (self.OTHER_RUN_SESSION, self.OTHER_WORKER_SESSION):
+            r = self._one_time(client, refused)
+            assert r.status_code == 403, (refused, r.text)
+            assert r.json()["detail"] == delegation.SESSION_NOT_CONTINUED
+
+    @pytest.mark.asyncio
+    async def test_a_stored_task_continues_at_its_fire_only_what_the_rule_lets(
+            self, client, monkeypatch, caplog):
+        """A one-time task stored before the rule, with a ``continue_session``
+        and no role of its own, is asked again when it fires, with no caller:
+        every chat that names the session is a task run's or a worker's on
+        the task's agent. A session a person's own chat names is not
+        continued. Its run starts a session of its own and says so in its
+        chat's first line, one log line says why, and the row keeps no
+        session for a later start. A run's session on the task's own agent is
+        continued as stored."""
+        import json
+        import logging
+
+        from core.events import chat_writer
+        from core.session import session_kind, session_state
+        from services.billing import usage_service
+        from services.scheduler import runner, shared
+        from storage.pg import get_conn
+        launched: list[tuple] = []
+        monkeypatch.setattr(runner, "_launch_run", lambda run_id, sid, task, *a, **kw:
+                            launched.append((run_id, sid, task.continue_session)))
+
+        async def _no_cap(task):
+            return ""
+        monkeypatch.setattr(runner, "_limit_refusal", _no_cap)
+        monkeypatch.setattr(usage_service, "check_user_limit", lambda sub, role: {"allowed": True})
+        monkeypatch.setattr(usage_service, "check_agent_limit", lambda agent: {"allowed": True})
+        monkeypatch.setattr("configuration.models.get_cli_model", lambda agent, layer=None: "test-model")
+        monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
+        persons_chat = str(uuid.uuid4())
+        task_store.create_chat(persons_chat, "user-alice", AGENT)
+        task_store.update_chat(persons_chat, session_id=self.PERSONS_SESSION)
+        run_chat = session_kind.task_chat_id("run-own")
+        task_store.create_chat(run_chat, "user-alice", AGENT, "auto")
+        task_store.update_chat(run_chat, session_id=self.OWN_RUN_SESSION)
+        for task_id, sid in (("dyn-stored-persons", self.PERSONS_SESSION),
+                             ("dyn-stored-run", self.OWN_RUN_SESSION)):
+            with get_conn() as conn:
+                conn.execute(
+                    "INSERT INTO dynamic_tasks (id, agent, name, prompt, llm_mode, task_type, "
+                    "delay_seconds, timeout_seconds, created_at, created_by, scope, "
+                    "notification_mode, continue_session) VALUES (%s, %s, 'again', 'go on', "
+                    "'cli', 'one_time', 600, 600, now()::text, 'user-alice', 'user', 'none', %s)",
+                    (task_id, AGENT, sid))
+                conn.commit()
+        stored = scheduler._row_to_task(task_store.get_dynamic_task("dyn-stored-persons"))
+        kept = scheduler._row_to_task(task_store.get_dynamic_task("dyn-stored-run"))
+        assert (stored.role_cap, stored.continue_session) == ("", self.PERSONS_SESSION)
+        try:
+            with caplog.at_level(logging.WARNING, logger="otodock.scheduler"):
+                run_id = await runner._execute_task(stored, trigger_type="manual")
+                kept_run = await runner._execute_task(kept, trigger_type="manual")
+            own_chat = session_kind.task_chat_id(run_id)
+            await chat_writer.drain(own_chat, timeout=5.0)
+            (_r, own_sid, continued), kept_launch = launched
+            assert _r == run_id and continued is None
+            assert own_sid != self.PERSONS_SESSION and runner._is_valid_session_uuid(own_sid)
+            assert task_store.get_dynamic_task("dyn-stored-persons")["continue_session"] is None
+            first = task_store.get_chat_messages(own_chat)[0]
+            assert json.loads(first["event_data"]) == {
+                "type": "system", "subtype": "session_reseeded",
+                "message": "This task was set to continue an earlier conversation. A task may "
+                           "not continue that conversation. This run started a new one."}
+            said = [r for r in caplog.records if "dyn-stored-persons" in r.getMessage()]
+            assert len(said) == 1
+            assert kept_launch == (kept_run, self.OWN_RUN_SESSION, self.OWN_RUN_SESSION)
+            assert task_store.get_dynamic_task("dyn-stored-run")["continue_session"] == \
+                self.OWN_RUN_SESSION
+            assert task_store.get_chat_messages(session_kind.task_chat_id(kept_run)) == []
+        finally:
+            for task_id in ("dyn-stored-persons", "dyn-stored-run"):
+                shared._active_task_ids.pop(task_id, None)
+            for _run, sid, _continued in launched:
+                session_state._sessions.pop(sid, None)

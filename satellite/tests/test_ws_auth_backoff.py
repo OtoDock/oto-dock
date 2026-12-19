@@ -131,6 +131,35 @@ async def test_a_dropped_link_ends_every_relayed_tool(monkeypatch, caplog, steps
 
 @pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+async def test_a_disconnect_gives_up_the_pushes_that_came_on_it(monkeypatch, caplog):
+    """Nothing that came on a link that ended changes the disk: at each drop
+    the writer is asked once, after the link closed, to give its frames up."""
+    monkeypatch.setattr(ws_client, "_RECONNECT_BACKOFF_BASE", 0.02)
+    asked: list[bool] = []
+
+    class _Writing(_SM):
+        def drop_pushes(self) -> int:
+            asked.append(client._ws is None)
+            return 2
+
+    async def _accept_then_drop(ws):
+        await ws.recv()
+        await ws.send('{"type": "auth_result", "status": "ok", "report_id": "r-0"}')
+        await ws.close(1011, "dropped")
+
+    async with websockets.serve(_accept_then_drop, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = SimpleNamespace(machine_id="m-1", machine_secret="s", cli_bins={},
+                              platform_url=f"ws://127.0.0.1:{port}", allow_insecure_transport=False)
+        client = SatelliteWSClient(cfg, _Writing())
+        waits = await _run_until(client, 1, caplog)
+
+    drops = [r for r in caplog.records if r.getMessage() == "Gave up 2 file push(es) on disconnect"]
+    assert waits and asked and all(asked) and len(drops) == len(asked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 async def test_a_link_that_signs_in_and_drops_waits_longer_each_time_up_to_its_own_cap(monkeypatch, caplog):
     """A sign-in alone does not reset the wait: a link that drops right
     after it doubles the wait, capped lower than a refused connect is, so a
@@ -248,3 +277,63 @@ async def test_the_terminals_report_names_each_terminals_open(monkeypatch, caplo
         await _run_until(SatelliteWSClient(cfg, _Terminals()), 1, caplog)
     frame = json.loads(reports[0])
     assert frame["session_ids"] == ["t-1", "t-2"] and frame["open_tokens"] == {"t-1": "aa11"}
+
+
+class _AuthAnswer:
+    """The sign-in's socket: records the auth frame, refuses it."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+    async def recv(self) -> str:
+        return json.dumps({"type": "auth_result", "status": "rejected", "reason": "invalid_credentials"})
+
+
+@pytest.mark.asyncio
+async def test_the_sign_in_carries_the_programs_time():
+    """The platform reads the computer's clock from the sign-in: its time in
+    UTC, written as the frame is sent."""
+    from datetime import datetime, timezone
+    c = SatelliteWSClient(SimpleNamespace(machine_id="m-1", machine_secret="s"), _SM())
+    c._ws = _AuthAnswer()
+    before = datetime.now(timezone.utc)
+    with pytest.raises(ConnectionError, match="Auth rejected"):
+        await c._authenticate()
+    stamped = datetime.fromisoformat(c._ws.sent[0]["timestamp"])
+    assert stamped.tzinfo is not None and before <= stamped <= datetime.now(timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+async def test_no_sign_in_reaches_the_platform_while_an_update_applies(monkeypatch):
+    """While an update applies beside the program (``claim_update``), the
+    reconnect loop signs in nowhere: it waits for the update to end."""
+    from satellite.transport import lifecycle_update
+    monkeypatch.setattr(ws_client, "_RECONNECT_BACKOFF_BASE", 0.02)
+    auths: list[str] = []
+    signed_in = asyncio.Event()
+
+    async def _record(ws):
+        auths.append(await ws.recv())
+        signed_in.set()
+        await ws.close(1013, "the platform could not check this machine now")
+
+    assert lifecycle_update.claim_update({"target_version": "9.9.9"}) == ""
+    async with websockets.serve(_record, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = SimpleNamespace(machine_id="m-1", machine_secret="s",
+                              platform_url=f"ws://127.0.0.1:{port}", allow_insecure_transport=False)
+        loop_task = asyncio.create_task(SatelliteWSClient(cfg, _SM()).connect_forever())
+        try:
+            await asyncio.sleep(0.3)
+            assert auths == []
+            lifecycle_update.release_update()
+            await asyncio.wait_for(signed_in.wait(), timeout=10)
+        finally:
+            loop_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await loop_task
+    assert len(auths) >= 1

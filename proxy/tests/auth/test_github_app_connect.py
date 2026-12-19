@@ -573,7 +573,7 @@ class TestRefresh:
         rig.fake.user_status = 401
         resp = rig.client.post(f"/v1/oauth/{PROVIDER}/app/installations/refresh",
                                json={"mcp_name": MCP, "account_label": "alice"})
-        assert resp.status_code == 409 and "reconnect" in resp.json()["detail"]
+        assert resp.status_code == 409 and "Reconnect it." in resp.json()["detail"]
 
 
 class TestIntegrationsList:
@@ -639,7 +639,7 @@ class TestAdminSave:
         resp = rig.client.put(f"/v1/admin/integrations/infra/{rig.bundle}", json={"credentials": {
             "GITHUB_APP_KIND": kinds.KIND_GITHUB_APP, "GITHUB_APP_CLIENT_ID": "Iv1.changed",
         }})
-        assert resp.status_code == 400 and "another app" in resp.json()["detail"]
+        assert resp.status_code == 400 and "another GitHub App" in resp.json()["detail"]
         assert credential_store.get_infra_credentials(rig.bundle)["GITHUB_APP_CLIENT_ID"] == "Iv1.cafe"
 
     def test_a_rotated_key_marks_the_files_only_after_it_is_saved(self, rig, monkeypatch):
@@ -803,22 +803,34 @@ class TestHostedConnect:
         assert meta["kind"] == kinds.KIND_GITHUB_APP and meta["hosted"] is False
         assert asked == [] and MCP not in credential_store.hosted_app_account_mcps()
 
-    def test_a_hosted_oauth_app_connect_names_no_kind_and_registers_nothing(self, hosted):
+    @staticmethod
+    def _background_syncs(monkeypatch) -> list[str]:
+        """The provider syncs a connect leaves to run after it. An OAuth App
+        account through the relay asks for one and does not wait for it: run
+        on the request's own loop, its register raced the request's end."""
+        from services.webhooks import relay_events
+        asked: list[str] = []
+        monkeypatch.setattr(relay_events, "sync_provider_soon", asked.append)
+        return asked
+
+    def test_a_hosted_oauth_app_connect_names_no_kind_and_registers_nothing(self, hosted, monkeypatch):
+        asked = self._background_syncs(monkeypatch)
         hosted.relay.kind = kinds.KIND_OAUTH_APP
         _connect_with_services(hosted)
         start = hosted.relay.bodies("/v1/oauth/authorize-url")[-1]
         assert start["app_kind"] == "" and start["scopes"] == ["repo"]
-        assert hosted.relay.bodies("/v1/events/register") == []
+        assert hosted.relay.bodies("/v1/events/register") == [] and asked == [PROVIDER]
         assert credential_store.get_account_meta(hosted.sub, MCP, "alice") == {}
 
-    def test_github_sign_in_picked_beside_the_app_lands_an_oauth_app_account(self, hosted):
+    def test_github_sign_in_picked_beside_the_app_lands_an_oauth_app_account(self, hosted, monkeypatch):
+        asked = self._background_syncs(monkeypatch)
         _connect_with_services(hosted, app_kind=kinds.KIND_OAUTH_APP)
         start = hosted.relay.bodies("/v1/oauth/authorize-url")[-1]
         assert start["app_kind"] == kinds.KIND_OAUTH_APP and start["scopes"] == ["repo"]
         raw = oauth_account_store.read_account_token(hosted.token_dir(), "alice")
         assert raw["extra"]["app_kind"] == kinds.KIND_OAUTH_APP and raw["scopes"] == ["repo"]
         assert credential_store.get_account_meta(hosted.sub, MCP, "alice") == {}
-        assert hosted.relay.bodies("/v1/events/register") == []
+        assert hosted.relay.bodies("/v1/events/register") == [] and asked == [PROVIDER]
 
     def test_the_picked_app_asks_no_scope_and_the_oauth_pick_needs_a_service(self, hosted):
         resp = _start(hosted, services=["repos"], app_kind=kinds.KIND_GITHUB_APP)
@@ -1074,3 +1086,22 @@ class TestHostedDisconnect:
         # The last account of that person: nothing left to re-list.
         resp = hosted.client.post(f"/v1/oauth/{PROVIDER}/disconnect", json={"mcp_name": MCP, "account_label": "work"})
         assert resp.status_code == 200 and len(hosted.relay.bodies("/v1/oauth/app-relist")) == 1
+
+    def test_a_failed_relay_relist_never_fails_the_disconnect(self, hosted, monkeypatch):
+        """A re-list at the relay is best effort: an error while re-listing
+        one account neither fails the disconnect nor stops the next one."""
+        import psycopg
+        _connect(hosted)
+        _connect(hosted, label="work")
+        _connect(hosted, label="extra")
+        real = github_apps._account_file
+
+        def store_away(user_sub, mcp_name, account_label):
+            if account_label == "work":
+                raise psycopg.OperationalError("the store is away")
+            return real(user_sub, mcp_name, account_label)
+        monkeypatch.setattr(github_apps, "_account_file", store_away)
+        resp = hosted.client.post(f"/v1/oauth/{PROVIDER}/disconnect", json={"mcp_name": MCP, "account_label": "alice"})
+        assert resp.status_code == 200, resp.text
+        extra = github_apps.account_user_token(hosted.sub, MCP, "extra")
+        assert [b["access_token"] for b in hosted.relay.bodies("/v1/oauth/app-relist")] == [extra]

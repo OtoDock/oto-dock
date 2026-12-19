@@ -1,7 +1,7 @@
 """The session-kind authority (``core/session/session_kind``): the table,
 the questions, the read-side resolver's answers for every row shape the
 install can hold, the driver rule, the owner sentinels, and the dashboard
-mirror in lock-step. Core-seams phase 4."""
+mirror in lock-step."""
 
 from __future__ import annotations
 
@@ -102,18 +102,21 @@ def test_the_driver_rule():
     task_row = {"id": "task-run-1", "source_type": "task"}
     phone_row = {"id": "u1", "source_type": "phone"}
     chat_row = {"id": "u1", "source_type": "chat"}
-    # the session's kind wins
-    assert sk.driver_source_type("task", task_row) == "task"
-    assert sk.driver_source_type("dashboard", task_row) == "chat"
-    assert sk.driver_source_type("phone", phone_row) == "phone"
-    assert sk.driver_source_type("meeting", chat_row) == "meeting"
+    # the session's kind wins, whatever the row runs as
+    for as_chat in (True, False):
+        assert sk.driver_source_type("task", task_row, as_chat=as_chat) == "task"
+        assert sk.driver_source_type("dashboard", task_row, as_chat=as_chat) == "chat"
+        assert sk.driver_source_type("phone", phone_row, as_chat=as_chat) == "phone"
+        assert sk.driver_source_type("meeting", chat_row, as_chat=as_chat) == "meeting"
     # an unrecorded session: the row's kind only when it is externally driven
-    assert sk.driver_source_type("", phone_row) == "phone"
-    assert sk.driver_source_type("", task_row) == "chat"
-    assert sk.driver_source_type("", chat_row) == "chat"
-    assert sk.driver_source_type(None, None) == "chat"
+    # and the row does not run as a person's chat
+    assert sk.driver_source_type("", phone_row, as_chat=False) == "phone"
+    assert sk.driver_source_type("", phone_row, as_chat=True) == "chat"
+    assert sk.driver_source_type("", task_row, as_chat=False) == "chat"
+    assert sk.driver_source_type("", chat_row, as_chat=True) == "chat"
+    assert sk.driver_source_type(None, None, as_chat=True) == "chat"
     # a kind with no spelling of its own falls through the same way
-    assert sk.driver_source_type("app", task_row) == "chat"
+    assert sk.driver_source_type("app", task_row, as_chat=False) == "chat"
 
 
 def test_the_owner_sentinels():

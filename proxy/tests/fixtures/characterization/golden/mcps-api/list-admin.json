@@ -1,0 +1,888 @@
+{
+ "answer": {
+  "body": {
+   "mcps": [
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": false,
+     "capability_available": true,
+     "category": "core",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Core One tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Core One",
+     "name": "char-core",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [
+      {
+       "description": "About char-core-guide.",
+       "id": "char-core-guide"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "core",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Delegation tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Delegation",
+     "name": "delegation-mcp",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [
+      {
+       "description": "About delegation-guide.",
+       "id": "delegation-guide"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Broken tools.",
+     "docker_always_on": false,
+     "docker_image_stale": false,
+     "docker_keep_running": false,
+     "docker_mem_forced": false,
+     "docker_mem_limit": "",
+     "docker_mem_own": 2048,
+     "docker_status": "not_checked",
+     "docker_wake_error": "",
+     "docker_working_minutes": 0,
+     "enabled": false,
+     "icon": false,
+     "label": "Char Broken",
+     "name": "char-broken",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "docker",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "http",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Docker tools.",
+     "docker_always_on": false,
+     "docker_image_stale": true,
+     "docker_keep_running": false,
+     "docker_mem_forced": false,
+     "docker_mem_limit": "",
+     "docker_mem_own": 2048,
+     "docker_status": "running",
+     "docker_wake_error": "",
+     "docker_working_minutes": 0,
+     "enabled": true,
+     "icon": false,
+     "label": "Char Docker",
+     "name": "char-docker",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "docker",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "--enabled-tools",
+     "tool_filter_regex": "",
+     "tool_filter_supported": true,
+     "transport": "http",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Exit tools.",
+     "docker_always_on": false,
+     "docker_image_stale": false,
+     "docker_keep_running": false,
+     "docker_mem_forced": false,
+     "docker_mem_limit": "",
+     "docker_mem_own": 2048,
+     "docker_status": "running",
+     "docker_wake_error": "",
+     "docker_working_minutes": 0,
+     "enabled": true,
+     "has_network_exit": true,
+     "icon": false,
+     "label": "Char Exit",
+     "name": "char-exit",
+     "network_access": true,
+     "patch_note": "",
+     "patched": false,
+     "runtime": "docker",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "http",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "explicit",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Explicit tools.",
+     "enabled": true,
+     "icon": false,
+     "instances": {
+      "delivery": "env",
+      "fields": [
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "INST_HOST",
+        "label": "Host",
+        "required": true,
+        "secret": false
+       },
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "INST_KEY",
+        "label": "Key",
+        "required": false,
+        "secret": true
+       }
+      ],
+      "max_instances": 2
+     },
+     "label": "Char Explicit",
+     "name": "char-explicit",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [
+      {
+       "description": "About char-explicit-guide.",
+       "id": "char-explicit-guide"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": false,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Hidden tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Char Hidden",
+     "name": "char-cap-hidden",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "explicit",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Hosted tools.",
+     "enabled": true,
+     "hosted": {
+      "oauth_app": {
+       "available": true,
+       "default_mode": "self_managed"
+      }
+     },
+     "hosted_oauth_mode": "self_managed",
+     "icon": false,
+     "instances": {
+      "delivery": "env",
+      "fields": [
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "VENDOR_KEY",
+        "label": "VENDOR_KEY",
+        "required": false,
+        "secret": true
+       }
+      ],
+      "max_instances": 0
+     },
+     "label": "Char Hosted",
+     "name": "char-hosted",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_configured": true,
+     "credential_configured_keys": [
+      "CHAR_TOKEN"
+     ],
+     "credential_fields": [
+      {
+       "input_type": "password",
+       "key": "CHAR_TOKEN",
+       "label": "Token"
+      },
+      {
+       "key": "CHAR_URL",
+       "label": "URL"
+      }
+     ],
+     "credential_label": "Infra Key",
+     "credential_type": "infra",
+     "description": "Char Infra tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Char Infra",
+     "name": "char-infra",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_configured": false,
+     "credential_configured_keys": [],
+     "credential_fields": [],
+     "credential_label": "OAuth Account",
+     "credential_type": "per_user",
+     "description": "Char OAuth tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Char OAuth",
+     "name": "char-oauth",
+     "patch_note": "",
+     "patched": false,
+     "provider_id": "char-mcps-oauth",
+     "runtime": "none",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "streamable_http",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [
+      {
+       "default": "https://per.example.test",
+       "description": "",
+       "input_type": "text",
+       "key": "PER_SERVER",
+       "label": "Server",
+       "user_overridable": true
+      },
+      {
+       "default": "5",
+       "description": "",
+       "input_type": "text",
+       "key": "PER_LIMIT",
+       "label": "Limit",
+       "user_overridable": false
+      }
+     ],
+     "config_values": {},
+     "credential_configured": false,
+     "credential_configured_keys": [],
+     "credential_fields": [
+      {
+       "input_type": "password",
+       "key": "USER_TOKEN",
+       "label": "Token"
+      }
+     ],
+     "credential_label": "Per User",
+     "credential_type": "per_user",
+     "description": "Char Per User tools.",
+     "enabled": true,
+     "icon": false,
+     "label": "Char Per User",
+     "name": "char-peruser",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps-other"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Sleepy tools.",
+     "docker_always_on": false,
+     "docker_image_stale": false,
+     "docker_keep_running": false,
+     "docker_mem_forced": false,
+     "docker_mem_limit": "",
+     "docker_mem_own": 2048,
+     "docker_status": "sleeping",
+     "docker_wake_error": "",
+     "docker_working_minutes": 0,
+     "enabled": true,
+     "icon": false,
+     "label": "Char Sleepy",
+     "name": "char-sleepy",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "docker",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "http",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps",
+      "char-mcps-other"
+     ],
+     "assignment_mode": "auto",
+     "author": "Char Author",
+     "author_url": "https://author.example.test",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [
+      {
+       "default": "fast",
+       "description": "",
+       "input_type": "text",
+       "key": "CHAR_MODE",
+       "label": "Mode",
+       "user_overridable": false
+      },
+      {
+       "default": 5,
+       "description": "",
+       "input_type": "text",
+       "key": "CHAR_LIMIT",
+       "label": "CHAR_LIMIT",
+       "user_overridable": false
+      }
+     ],
+     "config_values": {
+      "CHAR_HOST": "192.0.2.5",
+      "CHAR_LIMIT": "9"
+     },
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Tools tools.",
+     "enabled": true,
+     "has_network_targets": true,
+     "icon": false,
+     "label": "Char Tools",
+     "name": "char-tools",
+     "network_access": true,
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [
+      {
+       "description": "About char-guide.",
+       "id": "char-guide"
+      },
+      {
+       "description": "About char-phone-off.",
+       "id": "char-phone-off"
+      },
+      {
+       "description": "About char-row-off.",
+       "id": "char-row-off"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "--enabled-tools",
+     "tool_filter_regex": "^safe_",
+     "tool_filter_supported": true,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "explicit",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Char Unauthorized tools.",
+     "enabled": true,
+     "icon": false,
+     "instances": {
+      "delivery": "env",
+      "fields": [
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "K",
+        "label": "K",
+        "required": false,
+        "secret": false
+       }
+      ],
+      "max_instances": 0
+     },
+     "label": "Char Unauthorized",
+     "name": "char-unauth",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "explicit",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "custom",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "SSH tools.",
+     "enabled": true,
+     "icon": false,
+     "instances": {
+      "delivery": "none",
+      "fields": [
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "name",
+        "label": "Host Name",
+        "required": false,
+        "secret": false
+       },
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "host",
+        "label": "Host / IP",
+        "required": true,
+        "secret": false
+       },
+       {
+        "default": "22",
+        "input_type": "number",
+        "key": "port",
+        "label": "Port",
+        "required": false,
+        "secret": false
+       },
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "username",
+        "label": "Username",
+        "required": false,
+        "secret": false
+       },
+       {
+        "default": "",
+        "input_type": "ssh_key_select",
+        "key": "key_name",
+        "label": "SSH Key",
+        "required": false,
+        "secret": false
+       }
+      ],
+      "max_instances": 0
+     },
+     "label": "SSH",
+     "name": "ssh-hosts",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps-other"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "community",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Comm Catalog tools.",
+     "enabled": true,
+     "icon": true,
+     "label": "Comm Catalog",
+     "name": "char-comm-catalog",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "community",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Comm Icon tools.",
+     "enabled": true,
+     "icon": true,
+     "label": "Comm Icon",
+     "name": "char-comm-icon",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "explicit",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "community",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Comm Plain tools.",
+     "enabled": false,
+     "icon": false,
+     "instances": {
+      "delivery": "env",
+      "fields": [
+       {
+        "default": "",
+        "input_type": "text",
+        "key": "K",
+        "label": "K",
+        "required": false,
+        "secret": false
+       }
+      ],
+      "max_instances": 0
+     },
+     "label": "Comm Plain",
+     "name": "char-comm-plain",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "python",
+     "skills": [],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "stdio",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "skill",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Skill Free tools.",
+     "enabled": true,
+     "has_scripts": false,
+     "icon": false,
+     "label": "Skill Free",
+     "name": "char-pkg-free",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "none",
+     "skills": [
+      {
+       "description": "About char-free-guide.",
+       "id": "char-free-guide"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "none",
+     "version": "1.0.0"
+    },
+    {
+     "agents": [
+      "char-mcps"
+     ],
+     "assignment_mode": "auto",
+     "author": "",
+     "author_url": "",
+     "can_disable": true,
+     "capability_available": true,
+     "category": "skill",
+     "config_fields": [],
+     "config_values": {},
+     "credential_label": null,
+     "credential_type": "none",
+     "description": "Skill Package tools.",
+     "enabled": true,
+     "has_scripts": true,
+     "icon": false,
+     "label": "Skill Package",
+     "name": "char-pkg",
+     "patch_note": "",
+     "patched": false,
+     "runtime": "none",
+     "skills": [
+      {
+       "description": "About char-pkg-guide.",
+       "id": "char-pkg-guide"
+      }
+     ],
+     "source": "",
+     "tool_filter_arg_name": "",
+     "tool_filter_regex": "",
+     "tool_filter_supported": false,
+     "transport": "none",
+     "version": "1.0.0"
+    }
+   ],
+   "tools_network_notice": "Your Docker tools share one network. OtoDock could not give each tool its own."
+  },
+  "status": 200
+ },
+ "containerized_docker_fields": {
+  "char-broken": {
+   "docker_managed": false
+  },
+  "char-docker": {
+   "docker_always_on": false,
+   "docker_image_stale": true,
+   "docker_keep_running": false,
+   "docker_mem_forced": false,
+   "docker_mem_limit": "",
+   "docker_mem_own": 2048,
+   "docker_status": "running",
+   "docker_wake_error": "",
+   "docker_working_minutes": 0
+  },
+  "char-exit": {
+   "docker_managed": false
+  },
+  "char-sleepy": {
+   "docker_managed": false
+  }
+ },
+ "told": [
+  [
+   "warm_registry"
+  ]
+ ]
+}

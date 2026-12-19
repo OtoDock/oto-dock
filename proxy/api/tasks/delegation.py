@@ -27,26 +27,40 @@ import psycopg
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
-from auth.providers import UserContext, get_current_user, require_auth, require_user
+from auth.providers import (
+    UserContext,
+    get_current_user,
+    require_auth,
+    require_user,
+    work_cap,
+)
 from core import placement
 from core.config import spender
-from core.session import session_kind
+from core.session import session_kind, turn_holder
 from core.session.visibility import (
+    SCOPE_AGENT,
+    SCOPE_USER,
     chat_history_owner,
     drive_refusal_for,
+    holds_place,
     is_phone_chat_owner,
     is_task_chat_owner,
+    lane_round,
+    lane_scope,
     nouser_read_targets,
     shared_chat_owner,
 )
 from services.delegation import file_transfer, lane_status, result_files
 from services.delegation.spawn_authz import (
     authorize_spawn,
+    cap_held,
+    cap_key,
     check_delegation_chain,
     check_spawn_cap,
     validate_spawn_overrides,
 )
-from services.scheduler import lane_steer, scheduler, task_kinds
+from services.scheduler import lane_steer, lanes, scheduler, task_kinds
+from services.scheduler.task_fields import Timeout as _Timeout
 from storage import database as task_store
 from storage.mcp import mcp_store
 from ws import wire_events as wire
@@ -63,7 +77,7 @@ _ON_COMPLETE_PROMPT = (
     "[BACKGROUND_TASK_RESULT]\n"
     "Task '{{task_name}}' (id: {{task_id}}, worker chat: {{chat_id}}) "
     "finished with status={{status}}.\n\n"
-    "Output:\n{{output}}\n\n"
+    "Output:\n{{report}}\n\n"
     "Review the result and respond to the user appropriately. If status is "
     "user_interrupted, the user stopped or redirected the worker and the "
     "worker has ALREADY served them directly in its own chat — this callback "
@@ -79,6 +93,14 @@ _ON_COMPLETE_PROMPT = (
 )
 
 
+def _callback_prompt(full_trail: bool) -> str:
+    """The lane's callback template: it brings the worker's report, or with
+    ``full_trail`` every message. The choice rides the stored template, so
+    the send reads it after a restart too."""
+    return (_ON_COMPLETE_PROMPT.replace(lanes.REPORT_TOKEN, lanes.TRAIL_TOKEN) if full_trail
+            else _ON_COMPLETE_PROMPT)
+
+
 class SpawnDelegateRequest(BaseModel):
     name: str
     prompt: str
@@ -92,7 +114,7 @@ class SpawnDelegateRequest(BaseModel):
     continue_id: str | None = None
     project_id: str | None = None
     scope: str = "user"
-    timeout_seconds: int = 1800
+    timeout_seconds: _Timeout = 1800
     # Optional per-lane execution overrides — for task-specific needs only;
     # omitted = the worker inherits the agent's configured defaults exactly
     # as before. Validated against the agent's envelope (enabled layers,
@@ -102,7 +124,7 @@ class SpawnDelegateRequest(BaseModel):
     model: str | None = None
     layer: str | None = None
     mode: Literal["interactive", "non-interactive"] | None = None
-    # Checks (CHECKS.md) on the worker's runs: the target agent's offered
+    # Checks on the worker's runs: the target agent's offered
     # checks and the caller's own, by name; the agent's mandatory ones run
     # regardless. On continue_id the list replaces the worker chat's.
     checks: list[str] | None = None
@@ -111,6 +133,9 @@ class SpawnDelegateRequest(BaseModel):
     # person on the worker agent (``tasks.resolve_task_machine``). IGNORED on
     # continue_id: the continued worker's chat keeps its own machine.
     machine: str | None = None
+    # The result brings every message of the worker's round, not its report
+    # alone. A follow-up steered into a running round keeps that round's.
+    full_trail: bool = False
 
 
 def _resolve_continued_chat(continue_id: str) -> dict | None:
@@ -164,36 +189,91 @@ def _model_is_cross_layer_poison(model: str, layer: str) -> bool:
         return False
 
 
-def _worker_mid_turn(chat_id: str) -> bool:
+#: Why a continue names a chat the caller may not continue.
+CONTINUE_NOT_YOURS = ("That chat is not a worker of this chat or one of your own "
+                      "chats, so it cannot be continued.")
+#: Why a lane is not continued at another scope than its first round's: it
+#: keeps that scope for good (``visibility.lane_round``).
+LANE_WORKS_AS_AGENT = "This chat works as the agent. Continue it at that scope, or start a new chat."
+LANE_WORKS_AS_PERSON = ("This chat works as the person who started it. Continue it at that scope, "
+                        "or start a new chat.")
+#: Why a task may not continue a session.
+SESSION_NOT_CONTINUED = ("That session is not a task run's session or a worker you "
+                         "may continue.")
+
+
+def continue_refusal(u: UserContext, chat: dict, parent_chat_id: str, owner: str) -> str:
+    """Why the caller may not continue ``chat``, "" when it may: a worker of
+    the caller's own chat (``parent_chat_id``) or a chat in the caller's own
+    history pool (``owner``), never an arbitrary chat id, and only one the
+    caller may drive (``drive_refusal_for``). A caller with no chat (a
+    cookie, the master key) has no workers: its empty parent would match
+    every chat that is nobody's worker. Reads the store: off the loop."""
+    is_worker = bool(parent_chat_id) and chat.get("parent_chat_id") == parent_chat_id
+    if not is_worker and chat.get("user_sub") != owner:
+        return CONTINUE_NOT_YOURS
+    return drive_refusal_for(u, chat)
+
+
+def session_continue_refusal(u: UserContext, agent: str, session_id: str) -> str:
+    """Why a task of ``agent`` may not continue ``session_id``, "" when it
+    may: every chat that names the session is a task run's or a delegated
+    worker's of that agent (``runner.continued_chats``, the half the fire
+    asks again), and the caller may continue the newest of them by the rule
+    a ``delegate(continue_id=)`` asks (``continue_refusal``). A session no
+    chat names, or one a person's own chat names, is refused. A value that
+    is no session id starts a new session and continues nothing.
+    Synchronous: the DB executor."""
+    from services.scheduler.runner import _is_valid_session_uuid, continued_chats
+    if not _is_valid_session_uuid(session_id):
+        return ""
+    chats = continued_chats(agent, session_id)
+    if not chats:
+        return SESSION_NOT_CONTINUED
+    caller = task_store.get_chat_by_session(u.session_id) if u.session_id else None
+    owner = (shared_chat_owner(agent) if u.acting_sub is None
+             else chat_history_owner(agent, u.acting_sub))
+    return continue_refusal(u, chats[0], (caller or {}).get("id") or "", owner)
+
+
+async def _worker_mid_turn(chat_id: str) -> bool:
     """The steer's own signals (``lane_steer.try_steer_continue``) that the
     worker is working: a live pump on its chat (a task round or a person's
-    turn), or a RUNNING run on it (the spawn window before the pump, the
-    delivery phase after it)."""
-    from core.events.stream_pump import _active_pumps
+    turn), on a shared chat a turn in any state (``lanes.judged_turn``, the
+    one answer the lane gates read), or a RUNNING run on it (the spawn
+    window before the pump, the delivery phase after it)."""
     from storage.automation import run_status
-    pump = _active_pumps.get(chat_id)
-    if pump is not None and not pump.is_done:
+    if await lanes.lane_busy(chat_id):
         return True
-    return bool(task_store.list_runs(limit=1, chat_id=chat_id, status=run_status.RUNNING))
+    return bool(await asyncio.to_thread(
+        task_store.list_runs, limit=1, chat_id=chat_id, status=run_status.RUNNING))
 
 
-def _follow_up_waits(chat_id: str) -> bool:
-    """A follow-up whose steer was refused queues a run on the chat: it adds
-    no parallel worker when that run will wait behind a live turn (the lane
-    gate, ``lanes._settle_prior_lane``, waits on a live pump only) and no
-    other run is already waiting there (waiting runs are let go together
-    when the turn ends)."""
-    from core.events.stream_pump import _active_pumps
-    pump = _active_pumps.get(chat_id)
-    if pump is None or pump.is_done:
-        return False
-    driving = lane_steer.running_delegate_run(chat_id)
-    others = [rid for rid in task_store.live_delegate_run_ids_for_chat(chat_id)
-              if not driving or rid != driving["id"]]
-    return not others
+async def _follow_up_waits(chat: dict) -> bool:
+    """A follow-up to a working lane: its run waits behind the lane's work at
+    the lane gate (``lanes._settle_prior_lane``: the lane's turn, its earlier
+    rounds one after another, a report it still owes). Working: a turn on
+    the chat (``_worker_mid_turn``), a live run of the lane's own
+    (``_run_holds_place``), or a report the lane still owes
+    (``lanes.report_pending``)."""
+    chat_id = chat.get("id") or ""
+    if lanes.report_pending(chat_id, chat.get("session_id") or ""):
+        return True
+    if await _worker_mid_turn(chat_id):
+        return True
+    return await _run_holds_place(chat)
 
 
-def _round_drives_live_terminal(chat_id: str, continue_session: str | None) -> bool:
+async def _run_holds_place(chat: dict) -> bool:
+    """A live delegate run of the lane, pump or not (waiting for its slot,
+    starting, ending): the cap counts it, so a follow-up that waits behind it
+    adds no parallel worker. Behind a report still owed or a turn of no run,
+    the follow-up's own run is the lane's one and counts."""
+    return bool(await asyncio.to_thread(
+        task_store.live_delegate_run_ids_for_chat, chat.get("id") or ""))
+
+
+async def _round_drives_live_terminal(chat_id: str, continue_session: str | None) -> bool:
     """The runner's predicate (the round's first step,
     ``TaskRun._open_round``): a continue round on a resumable session
     drives the chat's live interactive terminal instead of spawning — the
@@ -201,7 +281,7 @@ def _round_drives_live_terminal(chat_id: str, continue_session: str | None) -> b
     from services.scheduler import interactive
     from services.scheduler.runner import _is_valid_session_uuid
     return (_is_valid_session_uuid(continue_session)
-            and interactive.borrow_terminal(chat_id) is not None)
+            and (await interactive.lane_terminal(chat_id)).terminal is not None)
 
 
 def _provider_change_blocker(chat: dict, layer: str, model: str) -> str:
@@ -223,21 +303,34 @@ def _provider_change_blocker(chat: dict, layer: str, model: str) -> str:
             "worker to use it.")
 
 
+def _asked_model(chat: dict, model: str | None) -> str:
+    """The model ``delegate(continue_id=…, model=…)`` names, as it runs
+    today on the worker's engine (``config.live_model_id``), so a retired
+    id whose successor the worker runs asks no change. The chat's own
+    model as written asks none either."""
+    if not model or model == (chat.get("model") or ""):
+        return model or ""
+    import config as app_config
+    return app_config.live_model_id(model, chat.get("execution_path") or "")
+
+
 async def _continue_model_change(
     chat: dict, model: str | None, continue_session: str | None,
-) -> bool:
+) -> str:
     """Apply ``delegate(continue_id=…, model=…)`` to the continued worker.
 
-    False when there is nothing to change (no model, or the chat's current
+    '' when there is nothing to change (no model, or the chat's current
     one). Otherwise the model is validated against the chat's layer (the
     cross-layer rule of the continue re-derivation), refused while the worker
-    is mid-turn (a steer cannot change a model) or when the round would drive
-    a live terminal, then persisted on the chat row — the round's billing
+    works (``_follow_up_waits``: a steer cannot change a model, and a round
+    queued ahead would run on the old one) or when the round would drive a
+    live terminal, then persisted on the chat row — the round's billing
     and the dashboard header read it — and announced to a viewer of the chat
-    the way the dashboard's own model switch is. True = the round must
-    respawn the worker (``TaskDefinition.respawn_for_model``)."""
+    the way the dashboard's own model switch is. Returns the model the round
+    respawns the worker on (``TaskDefinition.respawn_for_model``), as the
+    validator answers it."""
     if not model or model == (chat.get("model") or ""):
-        return False
+        return ""
     chat_id = chat["id"]
     from core.session.session_manager import resolve_execution_path
     layer = await asyncio.to_thread(
@@ -246,24 +339,21 @@ async def _continue_model_change(
     # The fresh spawn's rule: a model the worker's layer serves and the
     # admin left enabled.
     from services.delegation.spawn_authz import validate_spawn_overrides
-    await asyncio.to_thread(validate_spawn_overrides, chat.get("agent") or "", layer, model)
+    model = await asyncio.to_thread(validate_spawn_overrides, chat.get("agent") or "", layer, model)
     blocker = await asyncio.to_thread(_provider_change_blocker, chat, layer, model)
     if blocker:
         raise HTTPException(400, blocker)
-    if await asyncio.to_thread(_worker_mid_turn, chat_id):
+    if await _follow_up_waits(chat):
+        # A turn, a follow-up that waits, a report it owes: a round queued
+        # ahead of this one would run on the old model.
         raise HTTPException(
             409,
-            "The worker is mid-turn, and a running turn cannot change its "
-            "model. Wait for the worker's result, then continue with the "
+            "The worker is still working, and its model cannot change while it "
+            "works. Wait for the worker's result, then continue with the "
             "model; or continue without a model to send this follow-up now.",
         )
-    if _round_drives_live_terminal(chat_id, continue_session):
-        raise HTTPException(
-            409,
-            "The worker's chat has a live terminal open, and a follow-up is "
-            "typed into that terminal on the model it runs. Continue without "
-            "a model, or continue with it once the terminal is closed.",
-        )
+    if await _round_drives_live_terminal(chat_id, continue_session):
+        raise HTTPException(409, lanes.MODEL_TERMINAL_OPEN)
     from core.events import chat_writer
     await chat_writer.submit(
         chat_id, functools.partial(task_store.update_chat, chat_id, model=model),
@@ -278,7 +368,7 @@ async def _continue_model_change(
         "(was %s): the round respawns it",
         chat_id[:8], model, chat.get('model') or '-'
     )
-    return True
+    return model
 
 
 def _continue_machine(chat: dict, agent: str, scope: str,
@@ -328,7 +418,16 @@ async def spawn_delegate(
     effective_agent = (continued_chat or {}).get("agent") or req.agent
     if not effective_agent:
         raise HTTPException(400, "agent is required for a fresh delegation.")
+    # The cap counts in ``authorize_spawn`` and the run row lands in
+    # ``trigger_task_now``: one spawn of a creator at a time between the two.
+    async with cap_held(cap_key(u, target_agent=effective_agent, source_agent=req.source_agent,
+                                x_agent_name=x_agent_name)):
+        return await _spawn(req, u, x_agent_name, continued_chat, effective_agent)
 
+
+async def _spawn(req: SpawnDelegateRequest, u: UserContext, x_agent_name: str | None,
+                 continued_chat: dict | None, effective_agent: str) -> dict:
+    """``spawn_delegate`` under its creator's cap."""
     authz = await asyncio.to_thread(
         lambda: authorize_spawn(
             u,
@@ -346,6 +445,14 @@ async def spawn_delegate(
     # Never the request's words, never an agent's slug.
     chat_lane = (not session_kind.is_task_chat_id(continued_chat.get("id"))
                  if continued_chat is not None else req.surface == "chat")
+    if continued_chat is not None and chat_lane:
+        # The one answer to whether the chat works as the agent (``lane_scope``,
+        # which also asks the agent's modes): a lane whose agent no longer
+        # offers its scope works as a person, as it builds.
+        first = await asyncio.to_thread(lane_round, continued_chat.get("id") or "")
+        works = SCOPE_AGENT if await asyncio.to_thread(lane_scope, continued_chat) else SCOPE_USER
+        if first is not None and works != authz.scope:
+            raise HTTPException(409, LANE_WORKS_AS_AGENT if works == SCOPE_AGENT else LANE_WORKS_AS_PERSON)
     payer = await asyncio.to_thread(functools.partial(
         spender.lane_spender, authz.acting_sub, u.session_id or "", authz.source_agent,
         agent=effective_agent, scope=authz.scope, chat_lane=chat_lane))
@@ -361,7 +468,8 @@ async def spawn_delegate(
         )
 
     # Per-lane execution overrides: continue keeps the existing worker's
-    # configuration (fresh spawns validate against the agent's envelope);
+    # configuration (fresh spawns validate against the agent's envelope and
+    # store the model the validator answers, a retired id as it runs today);
     # only its model may move, below.
     respawn_for_model = False
     ov_model, ov_layer, ov_mode = (
@@ -369,10 +477,10 @@ async def spawn_delegate(
         else (req.model, req.layer, req.mode)
     )
     if ov_model or ov_layer:
-        await asyncio.to_thread(
+        ov_model = await asyncio.to_thread(
             functools.partial(validate_spawn_overrides, effective_agent, ov_layer, ov_model,
                               user_sub=payer.sub or ""),
-        )
+        ) or None
     from api.tasks.tasks import _validate_checks, resolve_task_machine, task_audience
     # The worker's machine, after the clamp: the run person is the
     # delegating person for a user-scope worker, nobody for an agent-scope
@@ -394,6 +502,11 @@ async def spawn_delegate(
             task_store.get_chat_by_session, parent_session_id,
         )
     parent_chat_id = parent_chat["id"] if parent_chat else ""
+    # Who typed the turn that delegates: the run's start reads their own
+    # usage limit too, and a chat lane is attended only when its person typed
+    # it (``task_config_builder.attended_chat_worker``).
+    typist = turn_holder.typist(parent_chat_id, parent_session_id)
+    attended = chat_lane and bool(authz.acting_sub) and typist == authz.acting_sub
 
     # Chain guard (fresh spawns only): cycles and over-deep chains 403 with a
     # message telling the agent what to do instead. Continues extend a lane
@@ -411,20 +524,11 @@ async def spawn_delegate(
     continue_session: str | None = None
     worker_chat_id = ""
     if continued_chat is not None:
-        # Continuation authority: a worker of THIS chat, or a chat in the
-        # caller's own history pool — never an arbitrary chat id. A caller
-        # with no chat (a cookie, the master key) has no workers: its empty
-        # parent would match every chat that is nobody's worker.
-        is_worker = bool(parent_chat_id) and continued_chat.get("parent_chat_id") == parent_chat_id
-        if not is_worker and continued_chat.get("user_sub") != authz.chat_owner:
-            raise HTTPException(
-                403,
-                "continue_id does not refer to a worker of this chat or "
-                "one of your own chats.",
-            )
-        # A follow-up drives the worker's session, so it takes the rule every
-        # door asks: a run that writes the agent's knowledge is a manager's.
-        refusal = await asyncio.to_thread(drive_refusal_for, u, continued_chat)
+        # Continuation authority (``continue_refusal``): a worker of THIS
+        # chat or a chat in the caller's own history pool, which the caller
+        # may drive (a run that writes the agent's knowledge is a manager's).
+        refusal = await asyncio.to_thread(
+            continue_refusal, u, continued_chat, parent_chat_id, authz.chat_owner)
         if refusal:
             raise HTTPException(403, refusal)
         worker_chat_id = continued_chat["id"]
@@ -440,15 +544,18 @@ async def spawn_delegate(
         worker_machine, place_refusal = await asyncio.to_thread(
             _continue_machine, continued_chat, effective_agent, authz.scope, authz.created_by)
         # The parallel cap counts a continue that starts work: one on an idle
-        # worker, or one that moves the worker to another model (that only
-        # happens on an idle worker, and respawns it). A follow-up to a
-        # worker in the middle of a turn is counted below, only when it
-        # neither steers that turn nor waits behind it. Before any write.
-        asks_model_change = bool(req.model) and req.model != (continued_chat.get("model") or "")
-        follow_up = not asks_model_change and await asyncio.to_thread(_worker_mid_turn, worker_chat_id)
+        # worker, one that moves the worker to another model (that only
+        # happens on an idle worker, and respawns it), and one behind a
+        # report still owed or a turn of no run. A follow-up behind a live
+        # run of the lane never counts, unless that run ended before the
+        # follow-up's run was queued (read again below). Before any write.
+        asked_model = await asyncio.to_thread(_asked_model, continued_chat, req.model)
+        asks_model_change = bool(asked_model) and asked_model != (continued_chat.get("model") or "")
+        follow_up = not asks_model_change and await _follow_up_waits(continued_chat)
+        held_place = follow_up and await _run_holds_place(continued_chat)
         if place_refusal and not follow_up:
             raise HTTPException(409, place_refusal)
-        if not follow_up:
+        if not held_place:
             await asyncio.to_thread(check_spawn_cap, authz.created_by)
         # The chat's CURRENT session — re-read here, not a stale anchor.
         continue_session = continued_chat.get("session_id") or None
@@ -474,11 +581,12 @@ async def spawn_delegate(
         # while it works — BEFORE the steer below, which cannot change a
         # model — or when the round would drive a live terminal; the round
         # then respawns the worker on it.
-        respawn_for_model = await _continue_model_change(
-            continued_chat, req.model, continue_session,
+        moved_to = await _continue_model_change(
+            continued_chat, asked_model, continue_session,
         )
-        if respawn_for_model:
-            ov_model = req.model
+        respawn_for_model = bool(moved_to)
+        if moved_to:
+            ov_model = moved_to
         # A lane that is WORKING on this caller's run takes the follow-up
         # into its live turn (the engine reads it at its next tool boundary,
         # nothing is interrupted) — no second run, the running run's report
@@ -486,6 +594,7 @@ async def spawn_delegate(
         steered = None if respawn_for_model else await lane_steer.try_steer_continue(
             continued_chat, req.prompt,
             parent_chat_id=parent_chat_id, source_agent=authz.source_agent,
+            created_by=authz.created_by, cap=work_cap(u, effective_agent),
         )
         if steered is not None:
             logger.info(
@@ -500,7 +609,7 @@ async def spawn_delegate(
         if place_refusal:
             # Only a new round goes where its chat's session is.
             raise HTTPException(409, place_refusal)
-        if follow_up and not await asyncio.to_thread(_follow_up_waits, worker_chat_id):
+        if held_place and not await _run_holds_place(continued_chat):
             await asyncio.to_thread(
                 functools.partial(check_spawn_cap, authz.created_by, follow_up=True))
     elif req.surface == "chat":
@@ -568,16 +677,18 @@ async def spawn_delegate(
     # notification would be redundant noise.
     task_id = f"dyn-{uuid.uuid4().hex[:8]}"
     has_callback = bool(parent_session_id)
+    callback_prompt = _callback_prompt(req.full_trail)
     task = scheduler.TaskDefinition(
         id=task_id,
         name=req.name,
         agent=effective_agent,
+        role_cap=work_cap(u, effective_agent),
         prompt=req.prompt,
         timeout_seconds=req.timeout_seconds,
         created_by=authz.created_by,
         scope=authz.scope,
         on_complete_agent=authz.source_agent if has_callback else None,
-        on_complete_prompt=_ON_COMPLETE_PROMPT if has_callback else None,
+        on_complete_prompt=callback_prompt if has_callback else None,
         on_complete_session_id=parent_session_id or None,
         continue_session=continue_session,
         use_persistent=True,
@@ -600,14 +711,15 @@ async def spawn_delegate(
         checks=checks,
         # A worker a task run delegates tells who that run tells.
         notify_audience=await task_audience(u, None),
+        typist=typist or None,
     )
-    await scheduler.add_dynamic_task(task)
+    await scheduler.add_dynamic_task(task, attended_by_turn=attended)
     # The persistent callback anchor (survives browser close / proxy restart)
     # rides the row, not the TaskDefinition — registered BEFORE the fire.
     if has_callback:
         await asyncio.to_thread(
             task_store.update_dynamic_task_on_complete,
-            task_id, authz.source_agent, _ON_COMPLETE_PROMPT,
+            task_id, authz.source_agent, callback_prompt,
             parent_session_id, parent_chat_id or None,
         )
 
@@ -784,7 +896,7 @@ async def attach_result_files(
     user: UserContext | None = Depends(get_current_user),
 ):
     """A delegated worker attaches deliverables to its result
-    (``services/delegation/result_files``, PROJECTS.md "Result files").
+    (``services/delegation/result_files``).
 
     The caller is resolved from its session token alone: the RUNNING
     delegate run of that session on the token's agent, and the run's
@@ -893,6 +1005,7 @@ async def adopt_project(
         if r["id"] != caller_chat_id
         and (u.is_admin or r.get("user_sub") == owner
              or r.get("parent_chat_id") == caller_chat_id)
+        and (u.acting_sub is None or holds_place(u, r.get("agent") or ""))
     ]
     if not lanes:
         raise HTTPException(
@@ -1106,8 +1219,9 @@ async def list_delegation_sessions(
         if caller_chat_id:
             for c in task_store.list_chats_by_parent(caller_chat_id, limit=limit):
                 rows[c["id"]] = c
-        merged = sorted(rows.values(), key=lambda c: c.get("updated_at") or "",
-                        reverse=True)[:limit]
+        merged = sorted((c for c in rows.values()
+                         if u.acting_sub is None or holds_place(u, c.get("agent") or "")),
+                        key=lambda c: c.get("updated_at") or "", reverse=True)[:limit]
         return [_session_row(c, caller_chat_id) for c in merged]
 
     return {"sessions": await asyncio.to_thread(_gather)}
@@ -1147,8 +1261,12 @@ async def peek_delegation_session(
     # dashboard's own rule, so the two surfaces can never disagree. No-user
     # callers get the owner/lineage rule plus their DELEGATION edges
     # (agent-shape only) — never the user-derived fallback.
-    if not ((owner and chat.get("user_sub") == owner)
-            or (caller_chat_id and chat.get("parent_chat_id") == caller_chat_id)):
+    own = bool((owner and chat.get("user_sub") == owner)
+               or (caller_chat_id and chat.get("parent_chat_id") == caller_chat_id))
+    # A person with no place on the chat's agent reads none of its chats.
+    if own and u.acting_sub is not None and not holds_place(u, chat.get("agent") or ""):
+        own = False
+    if not own:
         if u.acting_sub is not None:
             from core.session.visibility import can_access_chat
             allowed = await asyncio.to_thread(can_access_chat, u, chat)

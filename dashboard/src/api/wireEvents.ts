@@ -20,6 +20,9 @@ import type { NotificationDelivery } from './notifications'
 import type { ToolInput } from '../lib/tools/input'
 import type { DelegateBlockStatus } from '../lib/status/run'
 import type { MoveMemory } from './remoteMachines'
+import type {
+  QueueClearedFrame, QueueRemovedFrame, QueueSentFrame, QueueSnapshotFrame, QueuedFrame, SteeredFrame,
+} from './wire/queueFrames'
 
 /** The outbound frames (proxy → dashboard). */
 export const WIRE = {
@@ -66,6 +69,7 @@ export const WIRE = {
   LIVE_STATE: 'live_state',
   LIMIT_WARNING: 'limit_warning',
   LIMIT_REACHED: 'limit_reached',
+  TOOL_JOB: 'tool_job',   // a tool's job: its progress live, its end a row the job writes
   // The artifacts.
   IMAGES: 'images',
   IMAGE_GENERATING: 'image_generating',
@@ -94,6 +98,8 @@ export const WIRE = {
   EXECUTION_MODE_CHANGED: 'execution_mode_changed',
   PLAN_STATUS: 'plan_status',
   SERVER_TURN_START: 'server_turn_start',
+  CARD_REFUSED: 'card_refused',
+  TURN_REFUSED: 'turn_refused',
   // The chat and session lifecycle.
   WARMUP_STARTED: 'warmup_started',
   WARMUP_HEARTBEAT: 'warmup_heartbeat',
@@ -128,6 +134,7 @@ export const WIRE = {
   NOTIFICATION_SILENT: 'notification_silent',
   NOTIFICATION_COUNT: 'notification_count',
   FILE_UPDATED: 'file_updated',
+  DOCUMENT_REFUSED: 'document_refused',
   APP_PUSH: 'app_push',
   APP_STATE: 'app_state',
   OPEN_APP: 'open_app',
@@ -241,6 +248,7 @@ export const FRAMES: Record<WireType, FrameMeta> = {
   live_state: { perChat: true, persisted: null },
   limit_warning: { perChat: true, persisted: null },
   limit_reached: { perChat: true, persisted: null },
+  tool_job: { perChat: true, persisted: 'tool_job' },
   images: { perChat: true, persisted: 'images' },
   image_generating: { perChat: true, persisted: 'image_generating' },   // a turn ending mid-generation freezes the placeholder
   image_gen_failed: { perChat: true, persisted: null },
@@ -270,6 +278,8 @@ export const FRAMES: Record<WireType, FrameMeta> = {
   execution_mode_changed: { perChat: false, persisted: null },
   plan_status: { perChat: false, persisted: null },
   server_turn_start: { perChat: false, persisted: null },
+  card_refused: { perChat: true, persisted: null },
+  turn_refused: { perChat: true, persisted: null },
   warmup_started: { perChat: false, persisted: null },
   warmup_heartbeat: { perChat: false, persisted: null },
   warmup_ready: { perChat: false, persisted: null },
@@ -301,6 +311,7 @@ export const FRAMES: Record<WireType, FrameMeta> = {
   notification_silent: { perChat: false, persisted: null },
   notification_count: { perChat: false, persisted: null },
   file_updated: { perChat: false, persisted: null },
+  document_refused: { perChat: false, persisted: null },
   app_push: { perChat: false, persisted: null },
   app_state: { perChat: false, persisted: null },
   open_app: { perChat: false, persisted: null },
@@ -366,9 +377,18 @@ export const SYSTEM_SUBTYPE = {
   MEETING_FAILED: 'meeting_failed',
   MACHINE_RECONNECTING: 'machine_reconnecting',
   MACHINE_NOT_ANSWERING: 'machine_not_answering',
+  // A task run whose task asks for Auto on an engine with no reviewer: it
+  // used Don't Ask, and the server's sentence says why.
+  RUN_MODE: 'run_mode',
+  // A boot that did not catch up (a restore, a downtime past a day): the
+  // results and messages that waited in the chat were not sent.
+  SET_ASIDE: 'set_aside',
   // A turn cut by a restart whose machine has not reported yet: told once.
   TURN_WAITING: 'turn_waiting',
   TURN_DROPPED: 'turn_dropped',
+  // A terminal the platform closed (its idle ceiling, or room for another)
+  // while the agent's background work was reported there.
+  TERMINAL_CLOSED_OVER_WORK: 'terminal_closed_over_work',
   ENGINE_PROMPT_REFUSED: 'engine_prompt_refused',
   // A person's move of the chat: where it went, or why it did not finish
   // (`reason` CHAT_MOVED_REASON).
@@ -386,6 +406,12 @@ export const SYSTEM_SUBTYPE = {
   // server's sentence, and `count`).
   PHOTOS_NOT_ATTACHED: 'photos_not_attached',
   FILES_LATE: 'files_late',
+  // A recording the agent got as a file, not as sound (its length, size or
+  // format): the server's sentence.
+  SOUND_AS_FILE: 'sound_as_file',
+  // A tool's server refused the key or the account the platform added: the
+  // server's sentence names the tool and who can fix it, once per session.
+  TOOL_REFUSED: 'tool_refused',
   // Dashboard-synthesised (never sent by the proxy).
   NO_SUBSCRIPTION: 'no_subscription',
   POOL_CAP: 'pool_cap',
@@ -398,13 +424,22 @@ export const SYSTEM_SUBTYPE = {
   QUEUE_REFUSED: 'queue_refused',
 } as const
 
+/** The platform's one sentence while it updates, and the short reason a
+ *  refused click carries for it (the proxy's `PLATFORM_UPDATING`,
+ *  `REASON_UPDATING`). */
+export const PLATFORM_UPDATING = 'OtoDock is updating. Send it again in a few minutes.'
+export const REASON_UPDATING = 'updating'
+
 /** `undelivered_input.reason` (the proxy's `UNDELIVERED_*`): why a message
  *  from the chat's queue was not sent (a refused delivery, a failed turn, a
- *  Stop). The terminal's abandoned cold flush carries none. */
+ *  Stop), or why one steered into a turn may not have been read (its engine
+ *  went away with nothing after it). The terminal's abandoned cold flush
+ *  carries none. */
 export const UNDELIVERED_REASON = {
   QUEUED: 'queued',
   TURN_FAILED: 'turn_failed',
   STOPPED: 'stopped',
+  NOT_READ: 'not_read',
 } as const
 
 /** `chat_moved.reason` (the proxy's `MOVED_*`): none for a move that
@@ -413,13 +448,21 @@ export const UNDELIVERED_REASON = {
  *  A `session_reloaded` note's `reason` takes the same words,
  *  `account_changed` for a line about an account a chat uses, and
  *  `account_change_waits` for a change of AI account that waits on the text
- *  typed in the chat's terminal. */
+ *  typed in the chat's terminal, and `place_changed` for a chat stopped on a
+ *  machine that no longer runs its agent for the person's role. */
+/** A `session_reseeded` row's `reason` (`wire_events.RESEEDED_QUESTION_CLOSED`):
+ * the engine switch closed the question a turn waited on. */
+export const SESSION_RESEEDED_REASON = {
+  QUESTION_CLOSED: 'question_closed',
+} as const
+
 export const CHAT_MOVED_REASON = {
   FAILED: 'failed',
   RESUME_STOPPED: 'resume_stopped',
   RESUME_SKIPPED: 'resume_skipped',
   ACCOUNT_CHANGED: 'account_changed',
   ACCOUNT_CHANGE_WAITS: 'account_change_waits',
+  PLACE_CHANGED: 'place_changed',
 } as const
 
 /** `chat_move_progress.phase` (the proxy's `MOVE_PHASES`): the platform's
@@ -518,14 +561,14 @@ export const OUT = {
 // stream loop's tag on per-chat frames.
 // ---------------------------------------------------------------------------
 
-interface PerChat { chat_id?: string }
+export interface PerChat { chat_id?: string }
 
 export interface TextFrame extends PerChat { type: typeof WIRE.TEXT; content: string; note?: boolean }
 export interface ThinkingFrame extends PerChat { type: typeof WIRE.THINKING; phase?: string; text?: string; estimated_tokens?: number; note?: boolean }
 export interface ToolStartFrame extends PerChat { type: typeof WIRE.TOOL_START; name: string; tool_id?: string }
 export interface ToolInfoFrame extends PerChat { type: typeof WIRE.TOOL_INFO; name: string; summary?: string; tool_input?: ToolInput | null; file_path?: string }
 export interface ToolEndFrame extends PerChat { type: typeof WIRE.TOOL_END; name: string; tool_id?: string }
-export interface ToolResultFrame extends PerChat { type: typeof WIRE.TOOL_RESULT; tool_name: string; tool_use_id?: string; summary: string; result_content?: string }
+export interface ToolResultFrame extends PerChat { type: typeof WIRE.TOOL_RESULT; tool_name: string; tool_use_id?: string; summary: string; result_content?: string; is_error?: boolean }
 export interface TaskSpawnFrame extends PerChat { type: typeof WIRE.TASK_SPAWN; description: string; subagent_type?: string; run_in_background?: boolean; tool_use_id?: string; tool_input?: ToolInput | null }
 export interface BgAgentDoneFrame extends PerChat { type: typeof WIRE.BG_AGENT_DONE; tool_use_id?: string }
 export interface BgCommandSpawnFrame extends PerChat { type: typeof WIRE.BG_COMMAND_SPAWN; tool_use_id?: string; command?: string; description?: string }
@@ -533,7 +576,8 @@ export interface BgCommandDoneFrame extends PerChat { type: typeof WIRE.BG_COMMA
 /** `review`: a run's own review starts here, inside the run's turn (the
  *  task producer's), its nudge row stored in turn order. */
 export interface BgAgentsCompleteFrame extends PerChat { type: typeof WIRE.BG_AGENTS_COMPLETE; count: number; review?: boolean }
-export interface BgCommandsCompleteFrame extends PerChat { type: typeof WIRE.BG_COMMANDS_COMPLETE; count: number; review?: boolean }
+/** `still_running`: the commands that run on beside the ones a review names; their badges stay. */
+export interface BgCommandsCompleteFrame extends PerChat { type: typeof WIRE.BG_COMMANDS_COMPLETE; count: number; review?: boolean; still_running?: number }
 export interface FgAgentsCompleteFrame extends PerChat { type: typeof WIRE.FG_AGENTS_COMPLETE }
 export interface WorkflowStartFrame extends PerChat { type: typeof WIRE.WORKFLOW_START; tool_use_id: string; workflow_name?: string }
 export interface WorkflowProgressFrame extends PerChat { type: typeof WIRE.WORKFLOW_PROGRESS; tool_use_id: string; workflow_progress: unknown[] }
@@ -568,6 +612,8 @@ export interface DelegateResultFrame extends PerChat {
   // The worker's own chat, for the card's link to the lane (`chat_id` is the
   // delegating chat this frame belongs to).
   worker_chat_id?: string
+  // The run whose report this is; its row and its wake record carry it too.
+  run_id?: string
 }
 /** The platform's own prompt into the chat, sent where a scheduled wake's
  *  row is written (`task_id` names the continuation). The move's resume
@@ -604,7 +650,7 @@ export interface PromptRetiredFrame extends PerChat { type: typeof WIRE.PROMPT_R
 export interface PermissionResolvedFrame extends PerChat { type: typeof WIRE.PERMISSION_RESOLVED; request_id: string; approved?: boolean; action?: string }
 export interface LocationRequestFrame extends PerChat { type: typeof WIRE.LOCATION_REQUEST; request_id: string }
 export interface PlanModeFrame extends PerChat { type: typeof WIRE.PLAN_MODE; action: string; plan?: string; filename?: string; tool_input?: ToolInput | null }
-export interface SystemFrame extends PerChat { type: typeof WIRE.SYSTEM; subtype: string; message?: string; agent?: string; agent_display_name?: string; agent_color?: string; round?: number; participants?: MeetingParticipant[]; max_rounds?: number; max_turns?: number; meeting_id?: string; machine_name?: string; reason?: string; resets_at?: string; mcp?: string; pct?: number; phase?: string; terminal?: boolean }
+export interface SystemFrame extends PerChat { type: typeof WIRE.SYSTEM; subtype: string; message?: string; agent?: string; agent_display_name?: string; agent_color?: string; round?: number; participants?: MeetingParticipant[]; max_rounds?: number; max_turns?: number; meeting_id?: string; machine_name?: string; reason?: string; resets_at?: string; mcp?: string; pct?: number; phase?: string; terminal?: boolean; why?: string }
 export interface MetadataFrame extends PerChat { type: typeof WIRE.METADATA; cost_usd?: number; cost_billed?: boolean; duration_ms?: number; duration_api_ms?: number; context_used?: number; context_max?: number; cache_read?: number; cache_write?: number; input_tokens?: number; output_tokens?: number }
 export interface McpCostFrame extends PerChat { type: typeof WIRE.MCP_COST; cost_usd: number; cost_billed?: boolean; provider: string; model: string; tool: string; mcp: string }
 export interface TodoUpdateFrame extends PerChat { type: typeof WIRE.TODO_UPDATE; todos: Array<{ content: string; status: string; activeForm?: string }> }
@@ -633,6 +679,13 @@ export interface ErrorFrame extends PerChat {
   /** The refusal of a message the page drew no bubble for (a queue-only
    *  send, a busy send): the page keeps its warmup and hands the text back. */
   queue_id?: string
+  /** A message refused while another person's turn runs on a shared chat:
+   *  whose turn it is, on the chat `turn_chat` (no `chat_id`: a refusal ends
+   *  no turn). */
+  turn_for?: TurnFor
+  turn_chat?: string
+  /** A plan's Implement refused before it started: offered again, with why. */
+  plan_path?: string
 }
 export interface AbortedFrame extends PerChat { type: typeof WIRE.ABORTED; session_id?: string }
 export interface LiveStateFrame extends PerChat {
@@ -657,6 +710,12 @@ export interface LiveStateFrame extends PerChat {
 }
 export interface LimitWarningFrame extends PerChat, LimitPayload { type: typeof WIRE.LIMIT_WARNING }
 export interface LimitReachedFrame extends PerChat, LimitPayload { type: typeof WIRE.LIMIT_REACHED }
+/** A tool's job in its chat: live while it runs (the status bar's Jobs badge); its end is also a row,
+ *  which alone carries ``line`` (the chat's line) and ``answer`` (the tool's). */
+export interface ToolJobFrame extends PerChat {
+  type: typeof WIRE.TOOL_JOB; job_id: string; title: string; state: string; fraction: number | null
+  message: string; person: string; set_up_by: string; line?: string; answer?: string
+}
 export interface GalleryImageWire { url?: string; image_data?: string; mime_type?: string; caption?: string; attribution?: string; link_url?: string; download_url?: string }
 export interface ImagesFrame extends PerChat { type: typeof WIRE.IMAGES; images: GalleryImageWire[] }
 export interface ImageGeneratingFrame extends PerChat { type: typeof WIRE.IMAGE_GENERATING; prompt_preview: string; model: string }
@@ -672,33 +731,11 @@ export interface DocumentPreviewFrame extends PerChat { type: typeof WIRE.DOCUME
 export interface UiFrame extends PerChat { type: typeof WIRE.UI; token: string; ui_url: string; title?: string; height?: number | null; path?: string }
 export interface ArtifactInteractionFrame extends PerChat { type: typeof WIRE.ARTIFACT_INTERACTION; token: string; title?: string; payload?: unknown }
 export interface ArtifactAckFrame { type: typeof WIRE.ARTIFACT_ACK; token: string; status: string; reason?: string }
-export interface AppActionFrame extends PerChat { type: typeof WIRE.APP_ACTION; app_id: string; slug?: string; title?: string; action_id: string; label?: string; prompt?: string }
+export interface AppActionFrame extends PerChat { type: typeof WIRE.APP_ACTION; app_id: string; slug?: string; title?: string; action_id: string; label?: string; prompt?: string; steered?: boolean }
 export interface AppActionAckFrame { type: typeof WIRE.APP_ACTION_ACK; app_id: string; action_id: string; status: string; reason?: string }
-/** The attachment meta a queued or steered message carries: the photos as
- * the server saved them (`{name, path}`) and the validated files
- * (`{path, name}`); absent when the message has none. */
-export interface QueueAttachments {
-  /** A photo by its saved path; a refused send's by the data it carried. */
-  images?: Array<{ name: string; path?: string; base64?: string }>
-  files?: Array<{ path: string; name: string }>
-  /** The message a card's say button sent for the person (the proxy's
-   *  `_QueueAttachments.card`): the card and the button pressed. */
-  card?: { card_id: string; button: string }
-}
-/** One waiting message of a chat's queue: its id (client-minted), its text,
- *  who typed it (a shared chat shows a teammate's chips), and the chat its
- *  author viewed when not the queue's own (a task chat viewed through a
- *  sibling run's pump: the chip is filed there). */
-export interface QueueChip extends QueueAttachments {
-  queue_id: string
-  text: string
-  author_sub: string
-  view_chat_id?: string
-  /** What the message waits for besides a free turn (`QUEUE_WAITING`). */
-  waiting?: string
-}
 /** `QueueChip.waiting` (the proxy's `input_queue.WAITING_*`): the chat's
- *  machine is reconnecting, the message goes out when it is back; or a
+ *  machine is reconnecting, the message goes out when it is back within its
+ *  day (past it, `queue_cleared` with `past_day` hands it back); or a
  *  teammate's terminal is open on the chat, it goes out when that closes;
  *  or the platform is about to stop for an update, it goes out when the
  *  platform is back. */
@@ -708,44 +745,6 @@ export const QUEUE_WAITING = {
   TERMINAL: 'terminal',
   UPDATING: 'updating',
 } as const
-/** On the author's sockets only: the message handed back to the composer. */
-export interface QueueReturned extends QueueAttachments { returned?: boolean; text?: string }
-export interface QueuedFrame extends PerChat, QueueChip { type: typeof WIRE.QUEUED; index: number }
-export interface QueueRemovedFrame extends PerChat, QueueReturned {
-  type: typeof WIRE.QUEUE_REMOVED
-  queue_id: string
-  index: number
-}
-/** The turn took the queued messages: their rows' ids, one per message (a
- *  1.7.0 proxy sends neither id list). */
-export interface QueueSentFrame extends PerChat, QueueAttachments {
-  type: typeof WIRE.QUEUE_SENT
-  queue_ids?: string[]
-  message_ids?: number[]
-  text: string
-}
-/** `reason`: cancel, stopped, turn_failed, drive_refused or revoked; the
- *  chips of `queue_ids` go (every chip when it lists none). */
-export interface QueueClearedFrame extends PerChat, QueueReturned {
-  type: typeof WIRE.QUEUE_CLEARED
-  queue_ids?: string[]
-  reason?: string
-}
-/** `queue_chat_id`: the queue's own chat when the viewed chat is a sibling
- *  run's (the resume's snapshot); the audience's snapshot names the queue's
- *  chat as `chat_id` and each entry its `view_chat_id`. */
-export interface QueueSnapshotFrame extends PerChat { type: typeof WIRE.QUEUE_SNAPSHOT; messages: QueueChip[]; queue_chat_id?: string }
-/** A message the running turn took. `message_id` is its row (its place in
- *  the chat: the bubble renders at once); a delegated steer carries the
- *  delegating agent's identity in `event_data` (the same meta the row
- *  stores), so the bubble wears its badge. */
-export interface SteeredFrame extends PerChat, QueueAttachments {
-  type: typeof WIRE.STEERED
-  text: string
-  queue_id?: string
-  message_id?: number | null
-  event_data?: { agent_slug?: string; agent_display_name?: string; agent_color?: string; badge?: string }
-}
 /** `refusal`: why a live terminal took no pick; `mode` is then the chat's own. */
 export interface ModeChangedFrame extends PerChat { type: typeof WIRE.MODE_CHANGED; mode: string; refusal?: string }
 export interface ModelChangedFrame extends PerChat { type: typeof WIRE.MODEL_CHANGED; model: string }
@@ -755,6 +754,12 @@ export interface ModelChangedFrame extends PerChat { type: typeof WIRE.MODEL_CHA
 export interface ExecutionModeChangedFrame { type: typeof WIRE.EXECUTION_MODE_CHANGED; execution_mode: string; chat_id?: string }
 export interface PlanStatusFrame { type: typeof WIRE.PLAN_STATUS; filename: string; status: string }
 export interface ServerTurnStartFrame extends PerChat { type: typeof WIRE.SERVER_TURN_START; cause?: ServerTurnCause }
+/** A card's answer this person may not give (another person's turn runs on
+ *  the shared chat): the card opens again with the sentence. */
+export interface CardRefusedFrame extends PerChat { type: typeof WIRE.CARD_REFUSED; request_id: string; message: string }
+/** A Stop or a press this person may not make while another person's turn
+ *  runs on the shared chat: why, and whose turn it is. It ends nothing. */
+export interface TurnRefusedFrame extends PerChat { type: typeof WIRE.TURN_REFUSED; message: string; turn_for?: TurnFor | null }
 export interface WarmupStartedFrame { type: typeof WIRE.WARMUP_STARTED; chat_id: string; agent: string; execution_path?: string; execution_target?: string; new_chat?: boolean }
 export interface WarmupHeartbeatFrame { type: typeof WIRE.WARMUP_HEARTBEAT; chat_id: string }
 export interface WarmupReadyFrame {
@@ -835,6 +840,8 @@ export interface ChatHistoryFrame {
   /** The live turn's attach follows: hold these rows and paint them with
    *  its `live_state` in one go (a 1.7.0 proxy never sends it). */
   live_pending?: boolean
+  /** While a turn runs on a shared chat: whose turn it is. */
+  turn_for?: TurnFor
   /** Background work still running (absent: none, or an older proxy). */
   running?: RunningBackgroundWire
 }
@@ -851,7 +858,20 @@ export interface ChatHistoryDeltaFrame extends Omit<ChatHistoryFrame, 'type'> {
   chat_id: string
   since_id: number
 }
-export interface ChatStatusFrame { type: typeof WIRE.CHAT_STATUS; chat_id: string; status: string }
+/** Whose turn runs on a shared chat: the person's sub ('' no person), the
+ *  name the line shows, the person who set up a turn of no person, and
+ *  whether it is a meeting. */
+/** Whose turn runs on a shared chat; `line` is the server's sentence for
+ *  everyone else (the page keeps no copy of the words). */
+export interface TurnFor { sub: string; name: string; by: string; meeting?: boolean; line?: string }
+export interface ChatStatusFrame {
+  type: typeof WIRE.CHAT_STATUS
+  chat_id: string
+  status: string
+  /** On a shared chat's `streaming`: whose turn runs there; null when no
+   *  turn holds the chat any more; absent says nothing of the turn. */
+  turn_for?: TurnFor | null
+}
 export interface ChatStatusSnapshotFrame { type: typeof WIRE.CHAT_STATUS_SNAPSHOT; chat_ids: string[] }
 export interface ChatReadFrame { type: typeof WIRE.CHAT_READ; chat_id: string }
 export interface ChatRowsFrame { type: typeof WIRE.CHAT_ROWS; chat_id: string; agent?: string }
@@ -912,9 +932,10 @@ export interface NotificationFrame { type: typeof WIRE.NOTIFICATION; delivery: N
 export interface NotificationSilentFrame { type: typeof WIRE.NOTIFICATION_SILENT; delivery: NotificationDelivery }
 export interface NotificationCountFrame { type: typeof WIRE.NOTIFICATION_COUNT; count: number }
 /** The viewer's "Shared with you" section changed: `pending` decisions wait,
- *  and the Apps panels of `agents` gained or lost a placed app (SHARING.md). */
+ *  and the Apps panels of `agents` gained or lost a placed app. */
 export interface ShareInboxFrame { type: typeof WIRE.SHARE_INBOX; pending?: number; agents?: string[] }
 export interface FileUpdatedFrame { type: typeof WIRE.FILE_UPDATED; agent_slug: string; rel_path: string; file_id?: string; source?: string; pin?: boolean }
+export interface DocumentRefusedFrame { type: typeof WIRE.DOCUMENT_REFUSED; file_id: string; wopi_id: string; why: string; kept?: boolean; agent_slug: string; rel_path: string }
 export interface AppPushFrame { type: typeof WIRE.APP_PUSH; app_id: string; payload: unknown; ts: number }
 export interface AppStateFrame { type: typeof WIRE.APP_STATE; app_id: string; doc: Record<string, unknown>; rev: number }
 export interface OpenAppFrame {
@@ -952,7 +973,7 @@ export interface TransferDoneFrame extends TransferKeyed { type: typeof WIRE.TRA
 export interface TransferStateFrame extends TransferKeyed { type: typeof WIRE.TRANSFER_STATE; rel_path: string; filename: string; kind: string; bytes_total: number; started_at: string; machines: TransferMachineWire[]; done?: boolean }
 export interface SatelliteUpdatingFrame { type: typeof WIRE.SATELLITE_UPDATING; machine_id: string; machine_name?: string; from_version?: string; to_version: string; started_at?: string }
 export interface SatelliteUpdatedFrame { type: typeof WIRE.SATELLITE_UPDATED; machine_id: string; machine_name?: string; version: string }
-export interface SatelliteUpdateFailedFrame { type: typeof WIRE.SATELLITE_UPDATE_FAILED; machine_id: string; machine_name?: string; error: string; rolled_back_to?: string; attempts?: number; auto_update_paused?: boolean }
+export interface SatelliteUpdateFailedFrame { type: typeof WIRE.SATELLITE_UPDATE_FAILED; machine_id: string; machine_name?: string; error: string; rolled_back_to?: string; attempts?: number; auto_update_paused?: boolean; personal?: boolean }
 export interface SatelliteUpdateSyncFrame {
   type: typeof WIRE.SATELLITE_UPDATE_SYNC
   inflight: Array<{ machine_id: string; machine_name?: string; from_version?: string; to_version: string }>
@@ -975,18 +996,19 @@ export type WireFrame =
   | PermissionPromptFrame | PlanReviewFrame | QuestionFrame | SettingsCardFrame | ActionCardFrame | ListCardFrame | PromptRetiredFrame | PermissionResolvedFrame
   | LocationRequestFrame | PlanModeFrame
   | SystemFrame | MetadataFrame | McpCostFrame | TodoUpdateFrame | GoalUpdateFrame | ContextCompactFrame
-  | DoneFrame | ErrorFrame | AbortedFrame | LiveStateFrame | LimitWarningFrame | LimitReachedFrame
+  | DoneFrame | ErrorFrame | AbortedFrame | LiveStateFrame | LimitWarningFrame | LimitReachedFrame | ToolJobFrame
   | ImagesFrame | ImageGeneratingFrame | ImageGenFailedFrame | UrlFrame | FileFrame | VideoFrame | AudioFrame
   | MediaProcessingFrame | MediaFailedFrame | DocumentPreviewFrame | UiFrame
   | ArtifactInteractionFrame | ArtifactAckFrame | AppActionFrame | AppActionAckFrame
   | QueuedFrame | QueueRemovedFrame | QueueSentFrame | QueueClearedFrame | QueueSnapshotFrame | SteeredFrame
   | ModeChangedFrame | ModelChangedFrame | ExecutionModeChangedFrame | PlanStatusFrame | ServerTurnStartFrame
+  | CardRefusedFrame | TurnRefusedFrame
   | WarmupStartedFrame | WarmupHeartbeatFrame | WarmupReadyFrame | WarmupFailedFrame | PreWarmupReadyFrame
   | PreWarmupRefusedFrame
   | ChatHistoryFrame | ChatHistoryDeltaFrame | ChatStatusFrame | ChatStatusSnapshotFrame | ChatReadFrame | ChatRowsFrame | ChatMetaFrame
   | ChatMovedFrame | ChatMoveProgressFrame | ChatViewOnlyFrame | EngineSwitchedFrame | SwitchEngineDeniedFrame | LivenessFrame | TargetMismatchFrame | TitleUpdatedFrame | TurnCompleteFrame
   | PtyOutputFrame | PtyExitFrame | PtyPermissionFrame | PtyArtifactFrame | PtyStatusFrame
-  | NotificationFrame | NotificationSilentFrame | NotificationCountFrame | ShareInboxFrame | FileUpdatedFrame
+  | NotificationFrame | NotificationSilentFrame | NotificationCountFrame | ShareInboxFrame | FileUpdatedFrame | DocumentRefusedFrame
   | AppPushFrame | AppStateFrame | OpenAppFrame | AppDeployedFrame | CatalogFrame
   | InstallStartedFrame | InstallMcpPlanFrame | InstallProgressFrame | InstallHeartbeatFrame
   | InstallVerifyingFrame | InstallDoneFrame | InstallFailedFrame | McpInstallFailedFrame
@@ -1044,6 +1066,8 @@ export interface ToolBlockWire {
   tool_input?: ToolInput | null
   tool_result?: string
   result_summary?: string
+  /** The step ended in an error (its result says so). */
+  is_error?: boolean
 }
 
 /** The persisted kinds that are no frame of their own. */

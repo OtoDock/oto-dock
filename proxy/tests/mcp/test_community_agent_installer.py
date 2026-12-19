@@ -253,10 +253,23 @@ class TestTemplateLoading:
 class TestTemplateAppsAndChecks:
     """Folder apps in ``apps/`` (shared) and ``user-apps/`` (per member),
     checks in ``checks/``: what the loader admits, what it hashes, what it
-    persists (COMMUNITY-AGENTS-REGISTRY.md "Per-template layout")."""
+    persists."""
 
     HOME = {"title": "Home", "egress": ["api.open-meteo.com"],
             "actions": [{"id": "me", "label": "Me", "type": "platform", "method": "viewer.me"}]}
+
+    def test_a_tool_the_page_only_looks_at_is_no_need_of_the_template(self, tmp_path, temp_db):
+        """A user app's ``setup.status`` names a tool to grade: the template
+        needs it no more than before, so its install switches nothing on
+        for it, and the member's own approval is not asked for it."""
+        from services.community.community_agent_template_store import (
+            load_template_from_dir,
+        )
+        graded = {**self.HOME, "actions": [{"id": "s", "label": "State", "type": "platform",
+                                            "method": "setup.status", "mcps": ["schedules-mcp"]}]}
+        tdir = _write_template(tmp_path, user_apps={"home": graded})
+        home = load_template_from_dir(tdir).apps[0]
+        assert home.requires_mcps == [] and home.owner_approval is False
 
     def test_both_folders_discovered_with_their_hashes(self, tmp_path, temp_db):
         from services.community import template_sig
@@ -365,7 +378,7 @@ class TestTemplateAppsAndChecks:
     def test_owner_approval_predicate(self, temp_db):
         from services.community.template_sig import needs_owner
         base = {"title": "H", "egress": ["a.example"], "exports": {"methods": {}},
-                "bindings": [{"name": "b", "agent": "x", "app": "y"}], "external": {"links": ["z"]},
+                "external": {"links": ["z"]},
                 "files": {"read": ["workspace/x/"]},
                 "actions": [{"id": "s", "type": "platform", "method": "setup.status", "label": "S"},
                             {"id": "f", "type": "data_feed", "feed": "tasks", "label": "F"},
@@ -380,6 +393,7 @@ class TestTemplateAppsAndChecks:
             {"inbound": {"x": {"verify": "stripe", "secret": "S", "handler": "h"}}},
             {"secrets": [{"name": "S"}]},
             {"files": {"write": ["workspace/x/"]}},
+            {"bindings": [{"name": "b", "agent": "x", "app": "y"}]},
         ):
             assert needs_owner({**base, **change}) is True, change
 
@@ -409,7 +423,7 @@ class TestTemplateAppsAndChecks:
             ("long", {"triggers": [{"slug": "p" * 62, "handler": "ping"}]}, "at most 64 characters"),
             ("twice", {"triggers": [{"slug": "ping", "handler": "ping"}, {"slug": "ping", "handler": "ping"}]},
              "listed twice"),
-            ("nohandler", {"triggers": [{"slug": "ping", "handler": "pong"}]}, "not one of the manifest's"),
+            ("nohandler", {"triggers": [{"slug": "ping", "handler": "pong"}]}, "not one of the handlers in app.json's"),
             ("many", {"triggers": [{"slug": f"t{i}", "handler": "ping"} for i in range(9)]}, "at most 8"),
         ):
             tdir = _write_template(tmp_path, slug=f"tpl-{slug}",
@@ -496,6 +510,8 @@ class TestTemplateAppsAndChecks:
         from services.community import template_sig
         from services.community.community_agent_template_store import (
             BASELINE_FORMAT,
+            app_item_from_dict,
+            app_item_to_dict,
             item_projection,
             load_template_from_dict,
             load_template_from_dir,
@@ -515,18 +531,19 @@ class TestTemplateAppsAndChecks:
         template = load_template_from_dir(tdir)
         data = template_to_persistable_dict(template, agent_slug="my-agent")
         assert data["baseline_format"] == BASELINE_FORMAT
-        assert [a["slug"] for a in data["apps"]] == ["board"]
-        assert data["user_apps"][0]["slug"] == "home" and data["user_apps"][0]["owner_approval"] is False
-        assert data["user_apps"][0]["sig"] == template.apps[1].sig if template.apps[1].slug == "home" \
-            else data["user_apps"][0]["sig"] == template.apps[0].sig
-        assert "owner_approval" not in data["apps"][0]
+        # The template's record keeps no app: each is a record of the agent's
+        # catalog apps.
+        assert "apps" not in data and "user_apps" not in data
+        by_slug = {a.slug: a for a in template.apps}
+        assert app_item_to_dict(by_slug["home"])["owner_approval"] is False
+        assert "owner_approval" not in app_item_to_dict(by_slug["board"])
         assert data["checks"] == [{"name": "lint", "doc": template.checks[0].doc,
                                    "doc_sha256": template.checks[0].doc_sha256,
                                    "script_sha256": template.checks[0].script_sha256, "mandatory": True,
                                    "sig": template.checks[0].sig}]
         assert template.checks[0].sig == template_sig.check_sig(
             {k: v for k, v in self.CHECK.items() if k != "_script"}, template.checks[0].script_sha256)
-        assert data["consent"] == {"apps": {}, "checks": {}}
+        assert data["consent"] == {"checks": {}}
         sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
         base = data["baseline"]
         assert base["persona"] == sha("# Test Prompt\n")
@@ -540,10 +557,15 @@ class TestTemplateAppsAndChecks:
         assert "baseline" not in template_to_persistable_dict(template)
         # The record round-trips into items the late-joiner path can use.
         back = load_template_from_dict(json.loads(json.dumps(data)))
-        apps = {a.slug: a for a in back.apps}
-        assert apps["home"].visibility == "user" and apps["home"].dir is None
-        assert apps["home"].sig == data["user_apps"][0]["sig"]
-        assert apps["board"].visibility == "agent"
+        assert back.apps == []
+        home = app_item_from_dict(json.loads(json.dumps(app_item_to_dict(by_slug["home"]))), "user")
+        assert home.visibility == "user" and home.dir is None and home.sig == by_slug["home"].sig
+        # A record from 2.0 that still holds the template's apps gives the
+        # template none: its apps moved to their records at the upgrade.
+        stale = load_template_from_dict({**json.loads(json.dumps(data)),
+                                         "user_apps": [app_item_to_dict(by_slug["home"])],
+                                         "consent": {"apps": {"home": {"sig": home.sig, "by": "x"}}}})
+        assert stale.apps == []
         assert back.checks[0].name == "lint" and back.checks[0].mandatory is True
         assert back.checks[0].doc_sha256 == template.checks[0].doc_sha256
         # A record written before this format has none of it and still loads.
@@ -553,8 +575,8 @@ class TestTemplateAppsAndChecks:
 
 
 class TestTemplateAppSeeding:
-    """Template apps and checks at install and on attach (COMMUNITY-AGENTS-
-    REGISTRY.md "Consent", "Per-user template apps"): the cold deploy, the
+    """Template apps and checks at install and on attach:
+    the cold deploy, the
     installer's consent and what it may not cover, late joiners, the
     re-check, the member's own app, the opt-out, removal and re-attach."""
 
@@ -776,13 +798,16 @@ class TestTemplateAppSeeding:
         assert row["owner_sub"] == "bob-sub" and db.app_actions_approved(row)
         assert row["approved_by"] == ADMIN_SUB and row["release_path"]
         assert self._seed("app-agent", "bob-sub", "home") == ("exists", "already seeded")
-        # The consent is re-checked: a demoted installer approves no new copy.
+        # The consent keeps the reach it was given with: the installer, an
+        # admin then, covers a new member's copy after being demoted, and the
+        # copy records no role.
         _make_user("carol-sub", "carol@test.com")
         db.add_user_agent("carol-sub", "app-agent", "viewer", "test")
         db.upsert_user(ADMIN_SUB, "admin@test.com", "admin", "member")
         status, detail = self._seed("app-agent", "carol-sub", "home")
-        assert status == "pending" and "may no longer approve" in detail
-        # Bob's copy is untouched by that.
+        assert status == "seeded", detail
+        carol = db.get_app_by_slug("app-agent", db.get_username_by_sub("carol-sub"), "home")
+        assert db.app_actions_approved(carol) and (carol["approved_by"], carol["approved_role"]) == (ADMIN_SUB, "")
         assert db.app_actions_approved(db.get_app_by_slug("app-agent", bob, "home"))
 
     def test_own_app_opt_out_removal_and_reattach(self, tmp_path, temp_db):
@@ -810,11 +835,11 @@ class TestTemplateAppSeeding:
         assert parked["release_path"] == "" and not own.exists()
         assert self._seed("app-agent", "bob-sub", "home") == ("exists", "opted out")
         assert template_app_seeder.heal_missing("app-agent", "bob-sub", bob) == 0
-        # The restore brings it back from the template's copy, approved.
+        # The restore brings it back from the stored copy, approved.
         with patch("services.notifications.notification_manager.fire_notification",
                    new=AsyncMock()):
             res = asyncio.run(template_app_seeder.restore(parked))
-        assert res["status"] == "ok" and res["restored"]
+        assert res["status"] == "ok" and res["restored"] == "brought back from the stored copy"
         back = db.get_app_by_slug("app-agent", bob, "home")
         assert not back["hidden"] and back["template_state"] == "" and db.app_actions_approved(back)
         # A membership removal parks it; a re-attach restores it.
@@ -825,8 +850,8 @@ class TestTemplateAppSeeding:
         assert not db.get_app_by_slug("app-agent", bob, "home")["hidden"]
 
     def test_blueprint_triggers_seed_one_per_copy(self, tmp_path, temp_db):
-        """A template app's blueprint triggers (APPS.md "Blueprints and
-        templates"): one trigger per copy owned by its member (the agent's
+        """A template app's blueprint triggers:
+        one trigger per copy owned by its member (the agent's
         for a shared app), aimed at the copy, waiting with a pending copy;
         a slug the member already uses skips the trigger and tells them; a
         membership removal pauses it and the re-attach resumes it, a pause
@@ -924,20 +949,27 @@ class TestTemplateAppSeeding:
         _make_user(ADMIN_SUB, "admin@test.com", "admin")
         tdir = _write_template(tmp_path, slug="personal-assistant", user_apps={"home": self.HOME},
                                agent_json_extra={"collaborative": False, "default_scope": "user"})
+        # The fetch hands a copy in a folder of its own, which the install removes.
+        fetched = tmp_path / "fetched"
+        shutil.copytree(tdir, fetched / tdir.name)
         with patch("services.community.community_agents_catalog.fetch_registry",
                    new=AsyncMock(return_value={"mcps": [], "agents": []})), \
                 patch("services.community.community_agents_catalog.fetch_and_extract_template",
-                      new=AsyncMock(return_value=tdir)), \
+                      new=AsyncMock(return_value=(fetched / tdir.name, None))), \
                 patch("services.mcp.mcp_registry.get_all_manifests", return_value={}), \
                 patch("services.notifications.notification_manager.fire_notification",
-                      new=AsyncMock()), \
-                patch("shutil.rmtree"):
+                      new=AsyncMock()):
             result = asyncio.run(install_from_catalog(
                 template_slug="personal-assistant", target_slug="pa", installer_user_sub=ADMIN_SUB,
                 installer_role="admin", consent_all=True))
         assert result["seeded_apps"]["user"] == ["home"]
         row = db.get_app_by_slug("pa", db.get_username_by_sub(ADMIN_SUB), "home")
         assert db.app_actions_approved(row) and row["approved_by"] == ADMIN_SUB
+        # The catalog's road records the template by its slug: an app's
+        # setup.status names it as the community's.
+        from services.community.community_persona import template_origin
+        from storage.agents import agent_store
+        assert template_origin(agent_store.get_agent("pa")) == {"slug": "personal-assistant", "source": "community"}
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +1056,7 @@ class TestPreflight:
         with patch("services.community.community_agents_catalog.fetch_registry",
                    new=AsyncMock(return_value={"mcps": [], "agents": []})), \
                 patch("services.community.community_agents_catalog.fetch_and_extract_template",
-                      new=AsyncMock(return_value=tdir)):
+                      new=AsyncMock(return_value=(tdir, None))):
             with pytest.raises(HTTPException) as exc:
                 asyncio.run(install_from_catalog(
                     template_slug="broken-template", target_slug="broken",
@@ -1998,7 +2030,7 @@ class TestDashboardSeeding:
             dashboards=[{"slug": "x", "file": "nope.html"}],
             dashboard_files={},
         )
-        with _pytest.raises(TemplateValidationError, match="missing file"):
+        with _pytest.raises(TemplateValidationError, match="is missing"):
             load_template_from_dir(tdir2)
 
 
@@ -2095,18 +2127,40 @@ class TestTaskModeAndTimeout:
         assert stored_mode("bypassPermissions") is None and stored_mode(1) is None
 
     def test_clean_timeout_holds_the_bounds(self):
-        from services.scheduler.task_fields import clean_timeout
+        import json
+
+        from services.scheduler.task_fields import (
+            MAX_TIMEOUT_S,
+            MIN_TIMEOUT_S,
+            clean_timeout,
+        )
+        from tests._paths import REPO_ROOT
         assert clean_timeout(None) == 600 and clean_timeout("") == 600
-        assert clean_timeout(60) == 60 and clean_timeout(7200) == 7200
-        assert clean_timeout(59) is None and clean_timeout(7201) is None
+        assert clean_timeout(30) == 30 and clean_timeout(86400) == 86400
+        assert clean_timeout(29) is None and clean_timeout(86401) is None
         assert clean_timeout("600") is None and clean_timeout(True) is None and clean_timeout(1.5) is None
+        # The template's schema states the same bound, for its task and a blueprint's.
+        defs = json.loads((REPO_ROOT / "mcps" / "agent-template.schema.json").read_text(encoding="utf-8"))
+        found: list[dict] = []
+
+        def _walk(node):
+            if isinstance(node, dict):
+                found.extend([node["timeout_seconds"]] if isinstance(node.get("timeout_seconds"), dict) else [])
+                for value in node.values():
+                    _walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    _walk(value)
+        _walk(defs)
+        assert len(found) == 2
+        assert {(f["minimum"], f["maximum"]) for f in found} == {(MIN_TIMEOUT_S, MAX_TIMEOUT_S)}
 
     def test_auto_is_refused_on_an_engine_with_no_reviewer(self):
         from services.scheduler import task_fields
         no_review = SimpleNamespace(permission_modes=("ask",))
         with patch("core.session.session_manager.get_layer_capabilities", return_value=no_review), \
                 patch("core.session.session_manager.resolve_execution_path", return_value="direct-llm"):
-            assert "Auto needs an engine with its own review; direct-llm has none" in \
+            assert "Auto needs an engine with its own review, and direct-llm has none" in \
                 task_fields.mode_problem("agent", None, "autoReview")
             assert task_fields.mode_problem("agent", None, "") == ""
             assert task_fields.mode_problem("agent", None, None) == ""
@@ -2137,8 +2191,8 @@ class TestTaskModeAndTimeout:
 
     @pytest.mark.parametrize(("field", "value", "words"), [
         ("permission_mode", "bypassPermissions", "invalid mode"),
-        ("timeout_seconds", 30, "from 60 to 7200"),
-        ("timeout_seconds", 7201, "from 60 to 7200"),
+        ("timeout_seconds", 29, "from 30 to 86400"),
+        ("timeout_seconds", 86401, "from 30 to 86400"),
     ])
     def test_a_word_or_a_timeout_out_of_bounds_is_refused(self, tmp_path, temp_db, field, value, words):
         from services.community.community_agent_template_store import (
@@ -2378,6 +2432,16 @@ class TestToolLimits:
         assert row["team_account"] is True and row["team_account_floor"] == "contributor"
 
 
+def test_a_templates_git_folder_is_never_one_of_its_context_files(tmp_path):
+    """Read once, for the install's copy and the update's: a file beneath a
+    .git part of a template's context folder is never a context file."""
+    from services.community import community_agent_template_store as store
+    from tests.mcp.test_catalog_schemas import BASE, _write
+    root = _write(tmp_path / "good-one", {**BASE, "context/a.md": "A", "context/.git/config.md": "[core]",
+                                          "context/x/.GIT/hooks/post-commit.md": "#!/bin/sh"})
+    assert sorted(store.load_template_from_dir(root).context_files) == ["context/a.md"]
+
+
 def test_a_new_agents_context_is_written_with_no_link_followed(tmp_path, monkeypatch):
     """The template's context lands beneath the new agent's real folder: a
     config folder replaced by a link gets nothing written where it points."""
@@ -2400,3 +2464,29 @@ def test_a_new_agents_context_is_written_with_no_link_followed(tmp_path, monkeyp
     with pytest.raises(OSError):
         cai._copy_template_context(agents / "other", template, "other")
     assert list(stand_in.iterdir()) == []
+
+
+def test_a_cold_catalog_cache_reaches_no_outside_name(monkeypatch, _no_github_or_hosted_relay):
+    """Each catalog read with its cache cold meets the suite's stand-in for
+    the catalogs' one client, which answers as an install with no network:
+    no name of GitHub's is looked up."""
+    import httpx
+
+    from services.community import (
+        community_agents_catalog as agents_catalog,
+        community_catalog,
+    )
+    for module, name in ((community_catalog, "_registry_cache"), (community_catalog, "_skills_registry_cache"),
+                         (agents_catalog, "_registry_cache")):
+        monkeypatch.setattr(module, name, type(getattr(module, name))(value=None))
+    for module in (community_catalog, agents_catalog):
+        monkeypatch.setattr(module, "_manifest_cache", {})
+        monkeypatch.setattr(module, "_readme_cache", {})
+    reads = (community_catalog.fetch_registry, agents_catalog.fetch_registry,
+             lambda: community_catalog.fetch_manifest("github-mcp"),
+             lambda: agents_catalog.fetch_manifest("personal-assistant"))
+    for read in reads:
+        with pytest.raises(httpx.ConnectError, match="the suite reaches no catalog"):
+            asyncio.run(read())
+    assert asyncio.run(community_catalog.fetch_skills_registry()) == {"skills": [], "catalog_unreachable": True}
+    assert _no_github_or_hosted_relay == []

@@ -14,6 +14,8 @@ import asyncio
 import pytest
 
 from core.events.stream_pump import ChatStreamPump, _active_pumps
+from tests._session_state import set_state
+from tests.fixtures.wake_defaults import bare
 from ws.dashboard_server_events import ServerNotificationController
 
 
@@ -101,38 +103,41 @@ async def test_ready_status_always_forwards(temp_db):
 
 
 @pytest.mark.asyncio
-async def test_a_delegate_result_keeps_its_typed_ending(temp_db):
-    """The dashboard-socket rung of a delegate result: the persisted row and
-    the frame carry the worker's typed ending, as the other rungs do."""
-    import json
+async def test_the_socket_runs_a_results_turn_and_writes_no_row_and_no_card(temp_db):
+    """The dashboard-socket rung of a delegate result: the row and the card
+    are the send's transaction's, written and sent before the ladder; the
+    socket's handler runs the turn and writes nothing of its own."""
     temp_db.create_chat("sc-deleg", "user-admin", "a1")
+    turns: list[dict] = []
 
     class _Viewer(_Conn):
         chat_id = "sc-deleg"
         session_id = "sess-deleg"
         layer = object()
 
-        async def _run_server_turn(self, *a, **k):
+        async def _run_server_turn(self, prompt, **k):
+            turns.append(k)
             return object()
 
     conn = _Viewer()
     await conn._handle_server_notification({
         "type": "task_result_prompt", "chat_id": "sc-deleg", "session_id": "sess-deleg",
         "task_id": "t-1", "task_name": "lane", "result_prompt": "p", "delegate_agent": "w",
-        "output_text": "⚠ declined", "status": "failed",
-        "reason": "declined", "resets_at": "",
+        "output_text": "⚠ declined", "status": "failed", "run_id": "run-1",
+        "reason": "declined", "resets_at": "", "verdict": {"check": "answer", "round": 1},
+        "files": [{"path": "users/u/workspace/inbox/w/r.md", "bytes": 5}], "files_skipped": [],
     })
-    frame = next(f for f in conn.sent if f["type"] == "delegate_result")
-    assert frame["reason"] == "declined" and frame["resets_at"] == ""
-    rows = [m for m in temp_db.get_chat_messages("sc-deleg") if m.get("event_type") == "delegate_result"]
-    assert json.loads(rows[-1]["event_data"])["reason"] == "declined"
+    assert [t["target_chat_id"] for t in turns] == ["sc-deleg"]
+    assert [f for f in conn.sent if f["type"] == "delegate_result"] == []
+    assert [m for m in temp_db.get_chat_messages("sc-deleg")
+            if m.get("event_type") == "delegate_result"] == []
 
 
 @pytest.mark.asyncio
-async def test_a_delegate_result_whose_turn_cannot_start_is_stored_as_the_socket_person(temp_db):
+async def test_a_delegate_result_whose_turn_cannot_start_is_stored_for_its_person(temp_db):
     """No turn ran for the result: the prompt is stored as the chat's wake
-    for the person this socket's turn runs as, at their role on the agent,
-    off the loop."""
+    for the person its delivery names, at their role on the agent, off the
+    loop."""
     from storage.identity import db_users
     temp_db.create_chat("sc-park", "agent::a1", "a1")
     db_users.add_user_agent("user-viewer", "a1", "editor", "user-admin")
@@ -152,43 +157,38 @@ async def test_a_delegate_result_whose_turn_cannot_start_is_stored_as_the_socket
         "type": "task_result_prompt", "chat_id": "sc-park", "session_id": "sess-park",
         "task_id": "t-2", "task_name": "lane", "result_prompt": "the result",
         "delegate_agent": "w", "output_text": "done", "status": "completed",
+        "wake_person": "user-viewer",
     })
-    assert temp_db.claim_pending_wake_records("sc-park") == [
+    assert bare(temp_db.claim_pending_wake_records("sc-park")) == [
         {"prompt": "the result", "person": "user-viewer", "role": "editor", "by": ""}]
 
 
 @pytest.mark.asyncio
-async def test_a_delegate_result_keeps_its_files_and_verdict(temp_db):
-    """The dashboard-socket rung rebuilds the row and the frame from the notify
-    item through one helper: the worker's files, the skipped ones and the
-    failing check's verdict survive it as the typed ending does."""
-    import json
-    temp_db.create_chat("sc-files", "user-admin", "a1")
+async def test_a_results_record_whose_turn_cannot_start_goes_back_as_it_was(temp_db):
+    """The record the send claimed rides the item: it goes back on the chat
+    with its run, ``since`` and tries."""
+    temp_db.create_chat("sc-back", "user-admin", "a1")
+    record = {"prompt": "the result", "person": "user-admin", "role": "admin", "by": "",
+              "run_id": "run-b1", "since": "2026-11-20T08:00:00+00:00", "tries": 2}
 
-    class _Viewer(_Conn):
-        chat_id = "sc-files"
-        session_id = "sess-files"
-        layer = object()
+    class _Dead(_Conn):
+        chat_id = "sc-other"
+        session_id = "sess-other"
+        user_sub = "user-admin"
 
-        async def _run_server_turn(self, *a, **k):
+        async def _resolve_layer_for_chat_async(self, cid):
             return object()
 
-    files = [{"path": "users/u/workspace/inbox/w/r.md", "bytes": 5}]
-    skipped = [{"path": "x", "reason": "symlink"}]
-    verdict = {"check": "answer", "round": 1, "summary": "no"}
-    conn = _Viewer()
-    await conn._handle_server_notification({
-        "type": "task_result_prompt", "chat_id": "sc-files", "session_id": "sess-files",
-        "task_id": "t-2", "task_name": "lane", "result_prompt": "p", "delegate_agent": "w",
-        "output_text": "done", "status": "completed",
-        "files": files, "files_skipped": skipped, "verdict": verdict,
+        async def _run_server_turn(self, *a, **k):
+            return None
+
+    await _Dead()._handle_server_notification({
+        "type": "task_result_prompt", "chat_id": "sc-back", "session_id": "sess-back",
+        "task_id": "t-3", "task_name": "lane", "result_prompt": "the result",
+        "delegate_agent": "w", "output_text": "done", "status": "completed",
+        "run_id": "run-b1", "record": record,
     })
-    frame = next(f for f in conn.sent if f["type"] == "delegate_result")
-    assert frame["files"] == files and frame["files_skipped"] == skipped
-    assert frame["verdict"] == verdict and "reason" not in frame
-    rows = [m for m in temp_db.get_chat_messages("sc-files") if m.get("event_type") == "delegate_result"]
-    data = json.loads(rows[-1]["event_data"])
-    assert data["files"] == files and data["verdict"] == verdict
+    assert temp_db.claim_pending_wake_records("sc-back") == [record]
 
 
 @pytest.mark.asyncio
@@ -212,8 +212,10 @@ async def test_every_server_turn_names_its_cause_on_the_viewed_chat(temp_db, mon
         def __init__(self):
             super().__init__()
             self.layer = layer
+            self.prompts: list[str] = []
 
         async def _start_new_stream(self, prompt, **kw):
+            self.prompts.append(prompt)
             return object()
 
         async def _enter_pump_loop(self):
@@ -242,6 +244,14 @@ async def test_every_server_turn_names_its_cause_on_the_viewed_chat(temp_db, mon
         conn = _Viewer()
         await conn._handle_server_notification(notification)
         assert _causes(conn) == [cause], notification["type"]
+    # A review of commands while others run on says so on this road too.
+    conn = _Viewer()
+    await conn._handle_server_notification({"type": wire.NOTIFY_BG_COMMAND_NUDGE, "count": 1,
+                                            "labels": ["npm test"], "still_running": 1, **base})
+    assert "Note: 1 background job(s) are still running" in conn.prompts[0]
+    # Its frame says how many still run, so the page keeps their badges.
+    [frame] = [f for f in conn.sent if f["type"] == wire.BG_COMMANDS_COMPLETE]
+    assert frame["still_running"] == 1
     # A backgrounded warmup's first turn, when the page is back on its chat.
     conn = _Viewer()
     await conn._run_kick_headless_turn("sc-cause", "sess-cause", "first words", [], [],
@@ -260,12 +270,10 @@ async def test_a_continuations_wake_sends_its_card_to_the_viewer_before_the_turn
     chat sends itself no frame and still broadcasts."""
     import json
 
-    from core.session import session_state
     temp_db.create_chat("sc-wake", "user-admin", "a1")
     order: list[str] = []
     broadcast: list[tuple] = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda cid, frame, skip=None: broadcast.append((cid, frame, skip)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame, skip=None: broadcast.append((cid, frame, skip)))
 
     class _Viewer(_Conn):
         chat_id = "sc-wake"
@@ -334,11 +342,15 @@ class _ResultViewer(_Conn):
 
 @pytest.mark.asyncio
 async def test_a_result_frame_names_the_delegating_chat(temp_db):
-    """The socket that shows the delegating chat gets the result naming that
-    chat, so the page can tell it from every other chat's."""
+    """The socket that shows the delegating chat gets the result's card (the
+    send's broadcast, ahead of its prompt) naming that chat, so the page can
+    tell it from every other chat's; the prompt that follows adds none."""
     from ws import wire_events as wire
     temp_db.create_chat("sc-res", "user-admin", "a1")
     conn = _ResultViewer("sc-res")
+    await conn._handle_server_notification({
+        "type": wire.NOTIFY_CHAT_UI_FRAME, "chat_id": "sc-res",
+        "frame": {"type": wire.DELEGATE_RESULT, "task_id": "t-1", "status": "completed"}})
     await conn._handle_server_notification(_result_item(chat_id="sc-res", session_id="sess-res"))
     frames = [f for f in conn.sent if f["type"] == wire.DELEGATE_RESULT]
     assert len(frames) == 1 and frames[0]["chat_id"] == "sc-res"
@@ -361,8 +373,8 @@ async def test_a_result_that_names_no_chat_never_lands_on_the_chat_on_screen(tem
 @pytest.mark.asyncio
 async def test_a_result_for_the_chat_left_runs_headless_and_sends_nothing(temp_db):
     """The page left the delegating chat (another chat, or its new-chat view):
-    the result is written on the delegating chat and its turn runs there,
-    and this socket sends no frame of it."""
+    the result's turn runs on the delegating chat, and this socket sends no
+    frame of it and writes no row (the row is the send's transaction's)."""
     temp_db.create_chat("sc-left", "user-admin", "a1")
     for shown in ("sc-other", None):
         conn = _ResultViewer(shown)
@@ -370,4 +382,4 @@ async def test_a_result_for_the_chat_left_runs_headless_and_sends_nothing(temp_d
         assert conn.sent == [], shown
         assert [t["target_chat_id"] for t in conn.turns] == ["sc-left"]
     rows = [m for m in temp_db.get_chat_messages("sc-left") if m.get("event_type") == "delegate_result"]
-    assert len(rows) == 2
+    assert rows == []

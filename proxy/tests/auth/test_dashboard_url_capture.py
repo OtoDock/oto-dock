@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 import config
+import config_env
 
 
 @pytest.fixture()
@@ -17,7 +18,9 @@ def cfg_env(tmp_path, monkeypatch):
     env_file = tmp_path / "config.env"
     env_file.write_text("")
     monkeypatch.setattr(config, "_config_env", env_file)
-    monkeypatch.setattr(config, "_file_cfg", {})
+    file_cfg: dict = {}
+    monkeypatch.setattr(config, "_file_cfg", file_cfg)
+    monkeypatch.setattr(config_env, "_file_cfg", file_cfg)
     monkeypatch.delenv("DASHBOARD_PUBLIC_URL", raising=False)
     return env_file
 
@@ -105,9 +108,6 @@ class TestCollaboraScheme:
     def test_a_file_that_cannot_be_written_is_named(self, cfg_env, monkeypatch, capsys):
         config._file_cfg.update({"DASHBOARD_PUBLIC_URL": "https://oto.example.com"})
 
-        def _refuse(text, *, append):
-            raise PermissionError("read-only")
-
-        monkeypatch.setattr(config, "_write_config_env", _refuse)
+        cfg_env.chmod(0o444)
         assert config.sync_collabora_scheme() is None
         assert "set it by hand" in capsys.readouterr().err

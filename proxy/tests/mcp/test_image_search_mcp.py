@@ -98,47 +98,51 @@ def test_resolve_image_path_requires_value(monkeypatch):
 # ───────────────────────── _resolve_save_path ──────────────────────────────
 
 
-def test_resolve_save_path_empty_autoname(monkeypatch):
-    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/users/alice/workspace")
+def test_resolve_save_path_empty_autoname(monkeypatch, tmp_path):
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE=str(tmp_path))
     path, err = s._resolve_save_path("", "jpg")
     assert err is None
-    assert path.startswith("/users/alice/workspace/images/saved_")
+    assert path.startswith(str(tmp_path / "images" / "saved_"))
     assert path.endswith(".jpg")
 
 
-def test_resolve_save_path_relative_joined(monkeypatch):
-    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/users/alice/workspace")
+def test_resolve_save_path_relative_joined(monkeypatch, tmp_path):
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE=str(tmp_path))
     path, err = s._resolve_save_path("photos/cat.png", "png")
     assert err is None
-    assert path == "/users/alice/workspace/photos/cat.png"
+    assert path == str(tmp_path / "photos" / "cat.png")
 
 
-def test_resolve_save_path_absolute_inside_workspace(monkeypatch):
-    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/users/alice/workspace")
-    path, err = s._resolve_save_path("/users/alice/workspace/folder/file.jpg", "jpg")
+def test_resolve_save_path_absolute_inside_workspace(monkeypatch, tmp_path):
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE=str(tmp_path))
+    path, err = s._resolve_save_path(str(tmp_path / "folder" / "file.jpg"), "jpg")
     assert err is None
-    assert path == "/users/alice/workspace/folder/file.jpg"
+    assert path == str(tmp_path / "folder" / "file.jpg")
 
 
-def test_resolve_save_path_absolute_outside_reanchored(monkeypatch):
+def test_resolve_save_path_absolute_outside_reanchored(monkeypatch, tmp_path):
     """Out-of-scope absolute paths get re-anchored under the default subdir
     using the basename — accidental writes to /etc become safe writes
     under workspace/images/."""
-    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/users/alice/workspace")
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE=str(tmp_path))
     path, err = s._resolve_save_path("/etc/passwd", "jpg")
     assert err is None
-    assert path.startswith("/users/alice/workspace/images/")
-    assert path.endswith("passwd")
+    assert path == str(tmp_path / "images" / "passwd")
 
 
-def test_resolve_save_path_rejects_relative_parent_traversal(monkeypatch):
-    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/users/alice/workspace")
-    _, err = s._resolve_save_path("../../../etc/passwd", "jpg")
-    assert err is not None
-    assert "parent-traversal" in err
+def test_resolve_save_path_reanchors_relative_parent_traversal(monkeypatch, tmp_path):
+    """The media tools' one guard: a path that climbs out lands in the tool's
+    folder by its file name, as an absolute one elsewhere does."""
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE=str(tmp_path))
+    path, err = s._resolve_save_path("../../../etc/passwd", "jpg")
+    assert err is None
+    assert path == str(tmp_path / "images" / "passwd")
 
 
-# ───────────────────────── _normalize_serpapi_lens ──────────────────────────
+def test_resolve_save_path_without_a_workspace_says_why(monkeypatch):
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="")
+    path, err = s._resolve_save_path("cat.jpg", "jpg")
+    assert path is None and "IMAGE_WORKSPACE" in err
 
 
 def test_normalize_lens_products_mode_extracts_price(monkeypatch):
@@ -270,3 +274,89 @@ async def test_search_by_image_no_serpapi_key_returns_clear_error(monkeypatch):
     result = await s._tool_search_by_image({"image_path": "/workspace/foo.jpg"})
     assert "error" in result
     assert "SERPAPI_KEY" in result["error"]
+
+
+# ───────────────────────── What a search costs ──────────────────────────────
+
+
+def _searching(monkeypatch, *, keys: tuple[str, ...], failing: tuple[str, ...] = (), title: str = "A cat"):
+    """The server with these keys, each provider a stand-in of 5 pictures."""
+    s = _import_server_with_env(monkeypatch, IMAGE_WORKSPACE="/workspace", **{
+        key: "k" if provider in keys else "" for provider, key in (
+            ("unsplash", "UNSPLASH_ACCESS_KEY"), ("pexels", "PEXELS_API_KEY"), ("google", "SERPAPI_KEY"))})
+
+    def provider(name):
+        async def search(query, count, orientation):
+            if name in failing:
+                raise RuntimeError(f"{name} refused")
+            return [{"url": f"https://{name}.example/{n}", "source": name, "attribution": title}
+                    for n in range(count)]
+        return search
+    for name in ("unsplash", "pexels", "google"):
+        monkeypatch.setattr(s, f"_search_{name}", provider(name))
+    return s
+
+
+async def _cost(s, args: dict) -> float:
+    """What the platform counts for the answer the server really writes."""
+    import json
+
+    from services.mcp import mcp_cost_engine
+    from services.mcp.mcp_registry import _parse_costs_block
+    block = _parse_costs_block(json.loads((MCP_DIR / "manifest.json").read_text())["costs"], "image-search-mcp")
+    answer = await s.call_tool("find_images", {"query": "cats", **args})
+    if getattr(answer, "isError", False):
+        return 0.0
+    hit = mcp_cost_engine.evaluate("image-search-mcp", "find_images", args, block, tool_result=answer[0].text)
+    return hit.amount if hit else 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("keys", "args", "cost"), [
+    (("unsplash", "pexels", "google"), {}, 0.015),
+    (("unsplash", "pexels", "google"), {"prefer_provider": "all"}, 0.015),
+    (("google",), {}, 0.015),
+    (("google",), {"prefer_provider": "google"}, 0.015),
+    (("unsplash", "google"), {"prefer_provider": "stock"}, 0.0),
+    (("unsplash", "pexels"), {}, 0.0),
+    (("unsplash", "pexels"), {"prefer_provider": "all"}, 0.0),
+])
+async def test_a_search_costs_when_the_paid_one_ran(monkeypatch, keys, args, cost):
+    """Named or not: without the paid key the same call is free, and no
+    picture of the paid search need stand in a short answer."""
+    assert await _cost(_searching(monkeypatch, keys=keys), {"count": 3, **args}) == cost
+
+
+@pytest.mark.asyncio
+async def test_a_paid_search_that_failed_costs_nothing(monkeypatch):
+    s = _searching(monkeypatch, keys=("unsplash", "google"), failing=("google",))
+    assert await _cost(s, {}) == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ['"google"], "images"', 'x "searched": ["google"], "images": y', "A. cat"])
+async def test_a_pictures_words_decide_nothing(monkeypatch, title):
+    assert await _cost(_searching(monkeypatch, keys=("unsplash",), title=title), {}) == 0.0
+    assert await _cost(_searching(monkeypatch, keys=("google",), title=title), {}) == 0.015
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "args"), [
+    ("find_images", {"query": "cats"}),           # every provider fails
+    ("find_images", {"query": " "}),
+    ("search_by_image", {"image_path": "x.png"}),  # no key
+    ("save_image", {"url": "file:///x"}),
+])
+async def test_a_refusal_or_a_failure_is_an_error_result(monkeypatch, tool, args):
+    s = _searching(monkeypatch, keys=("unsplash",), failing=("unsplash",))
+    result = await s.call_tool(tool, args)
+    assert result.isError and '"error"' in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_the_answer_keeps_its_pictures(monkeypatch):
+    import json
+    s = _searching(monkeypatch, keys=("unsplash", "google"))
+    [answer] = await s.call_tool("find_images", {"query": "cats", "count": 2})
+    got = json.loads(answer.text)
+    assert got["searched"] == ["unsplash", "google"] and len(got["images"]) == 2

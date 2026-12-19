@@ -5,7 +5,8 @@
    "fan_out_delete": [],
    "fan_out_write": [],
    "file_updated": [],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [],
   "stamp": 0.0,
@@ -21,7 +22,8 @@
    "fan_out_delete": [],
    "fan_out_write": [],
    "file_updated": [],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [],
   "stamp": 1000.0,
@@ -32,12 +34,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/live.txt"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [
@@ -57,7 +54,8 @@
    "file_updated": [
     "flow-agent/workspace/live.txt disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [],
   "stamp": 1000.0,
@@ -75,12 +73,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/live.txt"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [
@@ -100,7 +93,8 @@
    "file_updated": [
     "flow-agent/workspace/live.txt disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [],
   "stamp": 1000.0,
@@ -118,12 +112,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/live.txt"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [
@@ -146,14 +135,15 @@
    "notifications": [
     {
      "agent_slug": "flow-agent",
-     "body": "Your version of “live.txt” was replaced by a newer version. It is in the Recover bin.",
+     "body": "The version of “live.txt” in OtoDock differed from the one on a computer, so it is kept in the Recover bin.",
      "scope": "user",
      "severity": "info",
      "source": "file_conflict",
      "target": "user-viewer",
-     "title": "Recover your file"
+     "title": "Recover a file"
     }
-   ]
+   ],
+   "to_lane": []
   },
   "recover_bin": [
    {
@@ -177,16 +167,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/large.bin"
-   },
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/live.txt"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [
@@ -206,7 +187,8 @@
    "file_updated": [
     "flow-agent/workspace/large.bin disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [
    {
@@ -243,16 +225,7 @@
   ]
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/large.bin"
-   },
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/live.txt"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [
@@ -272,7 +245,8 @@
    "file_updated": [
     "flow-agent/workspace/live.txt disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [
    {
@@ -301,12 +275,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/large.bin"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [
     {
@@ -319,7 +288,8 @@
    "file_updated": [
     "flow-agent/workspace/live.txt disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [
    {
@@ -348,12 +318,7 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/large.bin"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [
     {
@@ -366,7 +331,8 @@
    "file_updated": [
     "flow-agent/workspace/none disk"
    ],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [
    {
@@ -399,17 +365,13 @@
   "wire": []
  },
  {
-  "author": [
-   {
-    "last_writer": "alice",
-    "rel_path": "workspace/large.bin"
-   }
-  ],
+  "author": [],
   "noted": {
    "fan_out_delete": [],
    "fan_out_write": [],
    "file_updated": [],
-   "notifications": []
+   "notifications": [],
+   "to_lane": []
   },
   "recover_bin": [
    {

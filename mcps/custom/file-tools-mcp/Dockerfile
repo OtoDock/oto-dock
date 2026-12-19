@@ -24,15 +24,7 @@ RUN useradd -m -s /bin/bash mcp
 
 WORKDIR /app
 COPY requirements.txt .
-# The headless browser of the app checks (render.py, APPS.md "Deploy
-# pipeline"): Chromium's headless shell, installed system-wide before USER
-# mcp so the runtime user can read it; --with-deps pulls the browser's
-# shared libraries through apt.
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN pip install --no-cache-dir -r requirements.txt \
-    && playwright install --with-deps chromium-headless-shell \
-    && chmod -R a+rX /opt/ms-playwright \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Pre-download the rembg background-removal model (avoids first-use delay +
 # any network at runtime). isnet-general-use = cleaner edges/hair than u2net
@@ -72,6 +64,14 @@ archive = tarfile.open(fileobj=io.BytesIO(data)); \
     && install -m 0644 /usr/share/common-licenses/Apache-2.0 /usr/local/share/fonts/caladea/LICENSE \
     && rm -rf /tmp/caladea && fc-cache -f
 # fonts layer: end
+
+# matplotlib's font list, built here once the fonts are in: without it the
+# first chart of every container scans each font again, seconds of a call.
+# The runtime user writes the folder (matplotlib keeps its settings there).
+ENV MPLCONFIGDIR=/opt/matplotlib
+RUN mkdir -p "$MPLCONFIGDIR" \
+    && python3 -c "import matplotlib.font_manager" \
+    && chown -R mcp:mcp "$MPLCONFIGDIR"
 
 # numpy's OpenBLAS (which openpyxl, matplotlib and PIL import) reserves a
 # buffer per CPU thread when it loads, address space each worker's memory

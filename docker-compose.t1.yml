@@ -9,6 +9,9 @@ services:
     image: ${POSTGRES_IMAGE:-postgres:16.16-alpine@sha256:81e77a4833487b8132fe4b00bedd39dc3f74b8641e387f19312a48f7de218c2e}
     container_name: otodock-postgres
     restart: unless-stopped
+    # A clean stop writes its last checkpoint: about 35 s on a table of 780 MB,
+    # where Docker's 10 s would end it mid-write.
+    stop_grace_period: 60s
     # Secrets live in PLATFORM_ROOT/config.env (proxy/setup.sh auto-generates a
     # strong POSTGRES_PASSWORD there on a fresh install). Bring this up with
     # that env file so ${POSTGRES_PASSWORD} resolves:

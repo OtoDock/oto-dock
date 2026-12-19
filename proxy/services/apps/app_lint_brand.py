@@ -23,7 +23,7 @@ import math
 import re
 from pathlib import Path
 
-from services.apps.app_lint import (
+from services.apps.app_lint_text import (
     MAX_CANDIDATES,
     WARN,
     Finding,
@@ -270,6 +270,21 @@ def _reserved_message(name: str) -> str:
 # holds the frame (the kit's list in the design system's "The artifact kit").
 _RESERVED_PREFIXES = ("--p-status-", "--p-accent-", "--p-code-")
 _RESERVED_NAMES = frozenset({"--p-success", "--p-error", "--p-on-solid", "--p-mono", "color-scheme"})
+# The kit names a brand may set (the design system's "What a brand may
+# override"); any other kit name stays the kit's (``brand.kept``).
+_BRAND_MAY_SET = frozenset({
+    "--p-bg", "--p-card", "--p-surface", "--p-surface-hover", "--p-surface-raised",
+    "--p-surface-overlay", "--p-surface-sunken", "--p-hover",
+    "--p-text", "--p-text-secondary", "--p-text-light",
+    "--p-border", "--p-border-light", "--p-border-strong",
+    "--p-action", "--p-action-hover", "--p-action-active", "--p-action-fg",
+    "--p-action-subtle", "--p-action-subtle-hover", "--p-brand-surface",
+    "--p-link", "--p-link-hover", "--p-primary", "--p-primary-fg",
+    "--p-focus", "--p-font", "--p-font-display",
+    "--p-radius", "--p-radius-sm", "--p-radius-lg", "--p-radius-popover", "--p-radius-chip",
+})
+KEPT_MESSAGE = ("{name} stays the kit's. A brand sets the surfaces, text, borders, action, link, "
+                "focus ring, fonts and radii.")
 # Kit names that hold no colour.
 _NOT_COLOUR_PREFIXES = ("--p-font", "--p-radius", "--p-shadow", "--p-elevation", "--p-mono",
                         "--p-control", "--p-space", "--p-size", "--p-line", "--p-weight",
@@ -436,7 +451,7 @@ def kit_values() -> dict[str, dict[str, str]] | None:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    from services.apps.app_lint import strip_comments
+    from services.apps.app_lint_text import strip_comments
     found = _declarations(strip_comments(text, False))
     light = {n: v for n, v, _at, _w in found[LIGHT]}
     values = {LIGHT: light, DARK: {**light, **{n: v for n, v, _at, _w in found[DARK]}}}
@@ -472,6 +487,9 @@ def lint_brand(css: str, offset: int, file: str, text: str) -> list[Finding]:
         for name, (value, at) in declared[theme].items():
             if name.startswith(_RESERVED_PREFIXES) or name in _RESERVED_NAMES:
                 rows.add("brand.reserved", WARN, at, _reserved_message(name))
+                continue
+            if name.startswith("--p-") and name not in _BRAND_MAY_SET:
+                rows.add("brand.kept", WARN, at, KEPT_MESSAGE.format(name=name))
                 continue
             if not _is_colour_name(name, kit):
                 continue

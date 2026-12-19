@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useLayoutEffect } from 'react'
 
 import { onFileUpdate } from '../../../lib/fileUpdates'
-import { emitIframeSwipe } from '../../../lib/iframeGestures'
+import { emitIframeSwipe } from '../../../lib/ui/iframeGestures'
 import { hasUserActivation, openExternalUrl, validateBridgedUrl } from '../../../lib/openExternal'
 import FilePreviewPortal from '../../workspace/FilePreviewPortal'
 import { useTheme } from '../../../contexts/useTheme'

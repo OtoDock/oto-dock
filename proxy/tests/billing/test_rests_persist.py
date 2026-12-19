@@ -26,6 +26,7 @@ def _forget() -> None:
     pool._throttled_hard.clear()
     pool._window_rests.clear()
     pool._scoped_rests.clear()
+    pool._unexplained.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -300,3 +301,53 @@ def test_load_rests_returns_the_running_rows_of_existing_accounts():
          "window_key": "seven_day", "hard": True}]
     assert [(r["account_id"], r["scope"]) for r in _rows()] == [(a, "")]
     assert store.load_rests(1000.5) == [] and _rows() == []
+
+
+# --- a refusal no reading has explained -------------------------------------
+
+def test_an_unexplained_rest_survives_a_restart_and_its_reading_settles_it():
+    """The limit, a restart, then the reading: the rows carry the mark (``hard`` with no window), the load
+    restores it with its instant, and the reading after the restart lengthens the family's rest."""
+    a, b = _two_accounts()
+    now = time.time()
+    assert pool._rest_scope(a, "fable", now + 900, now, unexplained=True)
+    pool.mark_subscription_throttled("sess-b")
+    assert _restart() == 2
+    assert pool._unexplained[(a, "fable")] == pytest.approx(now)
+    assert (b, "") in pool._unexplained
+    pool.settle_rests(a, _reading(20.0, fable=100.0))
+    assert (a, "fable") not in pool._unexplained
+    assert pool._scoped_rests[(a, "fable")][0] - time.time() > 2 * 86400
+    assert [(r["scope"], r["hard"]) for r in _rows() if r["account_id"] == a] == [("fable", False)]
+
+
+def test_a_settled_rest_reloads_explained_and_is_not_settled_again():
+    """The reading, then a restart: the lengthened rest loads as explained, and a reading with headroom may end
+    it as any explained rest."""
+    a, _b = _two_accounts()
+    now = time.time()
+    pool._rest_scope(a, "fable", now + 900, now, unexplained=True)
+    pool.settle_rests(a, _reading(20.0, fable=100.0))
+    held = pool._scoped_rests[(a, "fable")][0]
+    _restart()
+    assert (a, "fable") not in pool._unexplained
+    assert pool._scoped_rests[(a, "fable")][0] == pytest.approx(held)
+    pool.settle_rests(a, _reading(20.0, fable=40.0, ago_s=-5.0))
+    assert (a, "fable") not in pool._scoped_rests
+
+
+def test_a_scoped_row_of_the_old_shape_loads_as_explained():
+    a = _account()
+    now = time.time()
+    store.save_rest(a, "fable", now + 3600, now - 10, "", False)
+    assert pool.load_rests() == 1
+    assert (a, "fable") in pool._scoped_rests and (a, "fable") not in pool._unexplained
+
+
+def test_an_old_hard_cooldown_loads_as_unexplained():
+    a = _account()
+    now = time.time()
+    store.save_rest(a, "", now + 600, now - 10, "", True)
+    store.save_rest(_account("user-admin"), "", now + 600, now - 10, "five_hour", True)
+    assert pool.load_rests() == 2
+    assert pool._unexplained == {(a, ""): pytest.approx(now - 10)}

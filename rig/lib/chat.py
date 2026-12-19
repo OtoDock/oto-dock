@@ -99,6 +99,17 @@ class ChatSession:
                            "model": model, "execution_path": engine, "theme": "dark"})
         return self.wait_for("pre_warmup_ready", timeout=240)
 
+    def resume(self, chat_id: str) -> None:
+        """Open a chat that exists on a new socket, as the page does when a person
+        opens it from the list: its history, and its running turn when one runs."""
+        self.ws = self.person.socket()
+        self.chat_id = chat_id
+        self.ws.send_json({"type": "resume_chat", "chat_id": chat_id})
+
+    def stop(self) -> None:
+        """The page's Stop: it ends the turn this socket shows."""
+        self.ws.send_json({"type": "abort"})
+
     def send(self, text: str, *, queue_only: bool = False) -> None:
         msg = {"type": "chat", "text": text, "chat_id": self.chat_id, "queue_id": uuid.uuid4().hex}
         if queue_only:

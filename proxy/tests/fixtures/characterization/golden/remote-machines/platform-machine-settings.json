@@ -1,0 +1,58 @@
+{
+ "all_roles_on": [
+  200,
+  {
+   "all_roles_run_here": true,
+   "ok": true
+  }
+ ],
+ "auto_update_off": [
+  200,
+  {
+   "auto_update_enabled": false,
+   "ok": true
+  }
+ ],
+ "ceilings": [
+  [
+   "m-rack",
+   null
+  ]
+ ],
+ "frames": [],
+ "max_sessions_cleared": [
+  200,
+  {
+   "max_sessions": null,
+   "ok": true
+  }
+ ],
+ "owner_auto_update_as_admin": [
+  403,
+  "Not your machine"
+ ],
+ "owner_auto_update_own": [
+  200,
+  {
+   "auto_update_enabled": false,
+   "ok": true
+  }
+ ],
+ "stored": {
+  "m-laptop": {
+   "all_roles_run_here": false,
+   "auto_update_enabled": true,
+   "max_sessions": null
+  },
+  "m-mine": {
+   "all_roles_run_here": false,
+   "auto_update_enabled": false,
+   "max_sessions": null
+  },
+  "m-rack": {
+   "all_roles_run_here": true,
+   "auto_update_enabled": false,
+   "max_sessions": null
+  }
+ }
+}

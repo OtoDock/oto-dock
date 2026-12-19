@@ -28,7 +28,7 @@
 // with a wrapper tag (or is a structural `## Context Usage` report) — pasted
 // markdown or quoted tags mid-message are never hidden. The shapes are pinned
 // by `proxy/tests/fixtures/chat_wrappers.json`, which
-// tests/transcriptCleanup.test.ts reads case by case.
+// tests/messages/transcriptCleanup.test.ts reads case by case.
 //
 // Linear on any input: every viewer of a chat runs this on every person's
 // row, a shared chat's rows included. No pattern searches with an unbounded

@@ -13,7 +13,10 @@ import os
 import stat
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from core.remote.sync import landing, winner
 
 logger = logging.getLogger("otodock.remote-file-flow")
 
@@ -154,7 +157,7 @@ def host_cache_session_root(session_id: str) -> Path:
 # recorded stat is the PRE-pull probe, so a file that changes mid-pull
 # mismatches on the next read and re-pulls (wasteful once, never wrong).
 # Writes invalidate: push_back drops the record, so a read after a write
-# re-pulls (phase 2 — stat-enriched push acks — can tighten that).
+# re-pulls (stat-enriched push acks could tighten that).
 
 # Agent-tree records: (machine_id, agent_slug, rel_path) → stat dict.
 # In-memory, bounded. A restart loses them with the lanes and the marks: until
@@ -163,12 +166,67 @@ _pull_stat_records: dict[tuple[str, str, str], dict] = {}
 # Each machine signed in during this process, with the agents a merge has
 # settled on it since.
 _merged_agents: dict[str, set[str]] = {}
-# The paths a finished merge left to the next one, by (machine, agent): the
-# machine could not read them, or a save landed after the plan. A mark would
-# have a read push over a copy nobody has compared, so these wait for the merge,
-# whose rule keeps the loser.
-_merge_left: dict[tuple[str, str], set[str]] = {}
+# The paths left on a machine, by (machine, agent): the machine refused a save
+# because it was changing the file, a compare found a third copy, a merge could
+# not judge the path, or the path's folder is not mounted there. Nothing of a left
+# path is pushed or deleted there before it is settled (``sync.push``), and a read
+# serves the platform's copy.
+_merge_left: dict[tuple[str, str], dict[str, Left]] = {}
+
+# Why a path was left, and what its last compare said. A path left ``UNMOUNTED``
+# is settled by a merge alone, the one after its folder is back.
+REFUSED, UNJUDGED = "refused", "unjudged"
+THIRD, UNREAD = "a third copy", "cannot be read"
+UNMOUNTED = "not mounted"
+# Two versions, and the bin could not keep the one that would go: neither
+# replaces the other (``sync.told.wait``).
+UNKEPT = "no copy kept"
+
+
+@dataclass
+class Left:
+    why: str
+    made: float = field(default_factory=time.monotonic)
+    # The place it was made (``landing.receipt``): a merge whose machine was
+    # asked for its list after it ends it.
+    at: int = field(default_factory=landing.receipt)
+    # The machine's copy as the last compare saw it, and what it said.
+    stat: dict | None = None
+    verdict: str = ""
+    # The copy a refusal named, with its hash (the program hashed it): a probe
+    # of that very copy is compared by it, with nothing pulled.
+    answered: dict | None = None
+    # The person of the save it holds back (a user sub), told once.
+    person: str = ""
+    told: bool = False
+    # Marked told by a drop with nobody told: the next push that finds it left
+    # (its machine may hold the file again) makes it tellable again.
+    silent: bool = False
+    # A merge of the pair said it cannot settle it: told at the next sweep.
+    tell_now: bool = False
+    # Settlings at once, and the sweep's tries with their pause.
+    settled: int = 0
+    tries: int = 0
+    retry_at: float = 0.0
+
+
 _PULL_STAT_RECORDS_MAX = 4096
+
+# What a push of the platform's copy that did not land expected there, and the
+# hashes such pushes carried, by (machine, agent, path): the next push expects
+# what it expected (an edit made since refuses it), and the machine holding one
+# of those hashes holds the platform's own bytes. Each push keeps the place it
+# went out at (``landing.receipt``) and its link (``SatelliteConnection.link``):
+# the program applies the frames of one path in their order, and may apply one
+# after the platform stopped waiting for it. Memory, bounded.
+_unlanded: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+_UNLANDED_MAX = 4096
+_UNLANDED_HASHES = 4
+# The frames of the pushes and deletes the platform gave up on with the link up,
+# by command id: an answer that still comes is read by ``sync.push.late_answer``.
+# An entry stays after its first answer, with the status read (``read``).
+_given_up: OrderedDict[str, dict] = OrderedDict()
+_GIVEN_UP_MAX = 4096
 
 
 def _stats_match(recorded: dict | None, fresh: dict | None) -> bool:
@@ -184,12 +242,17 @@ def _stats_match(recorded: dict | None, fresh: dict | None) -> bool:
     )
 
 
-async def _probe_stat(cm, machine_id: str, ref, agent_slug: str = "") -> dict | None:
+async def _probe_stat(cm, machine_id: str, ref, agent_slug: str = "", *,
+                      away: list[str | None] | None = None) -> dict | None:
     """The `file_stat` probe: None means don't trust the cache.
 
     Strictly best-effort: ANY failure (timeout, disconnect, or a bug in the
     probe path itself) returns None and the caller does the full pull — the
-    probe must never be able to break a read."""
+    probe must never be able to break a read. ``away`` (when given) takes the
+    folder of a machine's answer that the path's folder is not mounted there
+    (``""`` the whole tree, None when the answer names none), and the probe is
+    None then too."""
+    from core.remote.sync.paths import NotMounted
     try:
         res = await cm.stat_file(machine_id, ref, agent_slug=agent_slug)
         # Type-gate the reply: callers `.get()` it, JSON-serialize it into
@@ -197,24 +260,207 @@ async def _probe_stat(cm, machine_id: str, ref, agent_slug: str = "") -> dict | 
         # that isn't a plain dict (malformed ack, test double) must degrade
         # to "no probe" instead of breaking the read downstream.
         return res if isinstance(res, dict) else None
+    except NotMounted as e:
+        if away is not None:
+            away.append(e.folder)
+        return None
     except (ValueError, TypeError) as e:
         logger.debug("file_stat probe failed (%s) — falling back to pull", e)
         return None
 
 
-def note_merge_left(machine_id: str, agent_slug: str, paths: list[str]) -> None:
-    """What this merge's plan could not judge, in place of the last merge's: a
-    read leaves those platform copies alone until a merge can
-    (``platform_copy_unsettled``)."""
-    if paths:
-        _merge_left[(machine_id, agent_slug)] = set(paths)
+def leave(machine_id: str, agent_slug: str, rel_path: str, why: str, *, person: str = "") -> Left:
+    """``rel_path`` is left on ``machine_id``. One left already keeps its age
+    (``made``, for its notice) and takes this place (``at``): a merge that leaves
+    it again, or did not reach it, does not end it. A newer save's person takes
+    its place. A path whose folder is not mounted there is ``UNMOUNTED``
+    whatever it was left for, and its last compare says nothing more: what it
+    saw there is under a disk that is away. One left ``UNMOUNTED`` and left
+    again for another reason, its folder back, takes that reason and its age
+    from then. ``UNKEPT`` takes the place of any other reason, and keeps it
+    when the path is left again for another."""
+    pair = _merge_left.setdefault((machine_id, agent_slug), {})
+    entry = pair.get(rel_path)
+    if entry is None:
+        entry = pair[rel_path] = Left(why)
     else:
-        _merge_left.pop((machine_id, agent_slug), None)
+        entry.at = landing.receipt()
+        if why != entry.why and UNMOUNTED in (why, entry.why):
+            if entry.why == UNMOUNTED:
+                entry.made = time.monotonic()
+            entry.why, entry.verdict = why, ""
+        elif why == UNKEPT:
+            entry.why = UNKEPT
+    if person:
+        entry.person = person
+    return entry
+
+
+def left_entry(machine_id: str, agent_slug: str, rel_path: str) -> Left | None:
+    return _merge_left.get((machine_id, agent_slug), {}).get(rel_path)
+
+
+def left_paths(machine_id: str, agent_slug: str) -> list[str]:
+    """The paths of ``agent_slug`` left on ``machine_id`` now."""
+    return list(_merge_left.get((machine_id, agent_slug), {}))
+
+
+def note_merge_left(machine_id: str, agent_slug: str, paths: list[str], why: str = UNREAD) -> None:
+    """What a merge's plan could not judge, since the machine could not read it
+    (``why``: or its folder is not mounted there): left on the machine."""
+    for rel_path in paths:
+        leave(machine_id, agent_slug, rel_path, why)
 
 
 def note_merge_left_one(machine_id: str, agent_slug: str, rel_path: str) -> None:
     """One more for the next merge: a pull that found a save it never planned for."""
-    _merge_left.setdefault((machine_id, agent_slug), set()).add(rel_path)
+    leave(machine_id, agent_slug, rel_path, UNJUDGED)
+
+
+def drop_merge_left(machine_id: str, agent_slug: str, rel_path: str) -> None:
+    """The path is settled on the machine: a push landed, both were found to hold
+    the same copy, the machine's own report came."""
+    from core.remote.sync import told
+    left = _merge_left.get((machine_id, agent_slug))
+    if left is not None:
+        left.pop(rel_path, None)
+        if not left:
+            del _merge_left[(machine_id, agent_slug)]
+    told.end_waits(machine_id, agent_slug, (rel_path,))
+
+
+def forget_left(machine_id: str) -> None:
+    """The machine has been away past its lane's keep: its left paths go. What its
+    copies are is known no better for it: every push there expects the platform's
+    own copies by content, so a copy that changed refuses it and is compared then."""
+    for key in [k for k in _merge_left if k[0] == machine_id]:
+        del _merge_left[key]
+
+
+def end_merged(machine_id: str, agent_slug: str, seen_at: int, in_scope) -> None:
+    """A merge of the pair ran to its end, its machine asked for its list at
+    ``seen_at`` (``landing.receipt``): the paths left before that in its scope
+    (``in_scope(rel)``) are settled by it. What it left itself, for the first
+    time or again, is younger (``leave``)."""
+    left = _merge_left.get((machine_id, agent_slug))
+    if left is None:
+        return
+    for rel_path in [p for p, e in left.items() if e.at <= seen_at and in_scope(p)]:
+        del left[rel_path]
+    if not left:
+        del _merge_left[(machine_id, agent_slug)]
+
+
+def note_unlanded(machine_id: str, agent_slug: str, rel_path: str, expected: dict | None,
+                  content_hash: str, *, link: int = 0) -> int:
+    """A push that did not land: what it expected (its stat, else nothing new is
+    known) and the hash of the bytes it carried, on the link ``link``. Returns
+    the place it is noted at."""
+    key = (machine_id, agent_slug, rel_path)
+    entry = _unlanded.pop(key, None) or {"expect": None, "pushes": []}
+    if isinstance(expected, dict) and isinstance(expected.get("size"), int) \
+            and isinstance(expected.get("mtime_ns"), int):
+        entry["expect"] = {"exists": True, "size": expected["size"], "mtime_ns": expected["mtime_ns"]}
+    at = landing.receipt()
+    if content_hash:
+        entry["pushes"] = [*entry["pushes"], {"hash": content_hash, "at": at, "link": link}][-_UNLANDED_HASHES:]
+    entry["at"] = at
+    _unlanded[key] = entry
+    while len(_unlanded) > _UNLANDED_MAX:
+        _unlanded.popitem(last=False)
+    return at
+
+
+def unlanded_expect(machine_id: str, agent_slug: str, rel_path: str) -> dict | None:
+    """What the last push of the path that did not land expected there."""
+    entry = _unlanded.get((machine_id, agent_slug, rel_path))
+    return entry["expect"] if entry else None
+
+
+def _hashes(entry: dict) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(p["hash"] for p in entry["pushes"]))
+
+
+def unlanded_hashes(machine_id: str, agent_slug: str, rel_path: str) -> tuple[str, ...]:
+    entry = _unlanded.get((machine_id, agent_slug, rel_path))
+    return _hashes(entry) if entry else ()
+
+
+def unlanded_of(machine_id: str, agent_slug: str) -> dict[str, tuple[str, ...]]:
+    """The hashes of every path of the pair, for a merge to ask."""
+    return {rel: _hashes(e) for (m, a, rel), e in list(_unlanded.items())
+            if m == machine_id and a == agent_slug and e["pushes"]}
+
+
+def _settle_row(key: tuple[str, str, str], entry: dict) -> None:
+    if not entry["pushes"] and entry["expect"] is None:
+        _unlanded.pop(key, None)
+
+
+def end_unlanded(machine_id: str, agent_slug: str, rel_path: str, *, hashes: bool,
+                 upto: int | None = None) -> None:
+    """A push landed (``hashes``: what it and the pushes before it carried ends;
+    ``upto``: the place a push that landed late went out at, so a push sent after
+    it keeps its hash), or the machine's own copy did: its stat is the one known
+    now, and the hashes stay, since a report and the ack of a push can be lost
+    apart."""
+    key = (machine_id, agent_slug, rel_path)
+    entry = _unlanded.get(key)
+    if entry is None:
+        return
+    entry["expect"] = None
+    if hashes:
+        entry["pushes"] = [] if upto is None else [p for p in entry["pushes"] if p["at"] > upto]
+    _settle_row(key, entry)
+
+
+def drop_unlanded_push(machine_id: str, agent_slug: str, rel_path: str, at: int) -> None:
+    """The machine dropped the push noted at ``at`` with nothing written: its hash
+    ends, unless another push that did not land carried the same bytes."""
+    key = (machine_id, agent_slug, rel_path)
+    entry = _unlanded.get(key)
+    if entry is None:
+        return
+    entry["pushes"] = [p for p in entry["pushes"] if p["at"] != at]
+    _settle_row(key, entry)
+
+
+def end_unlanded_merged(machine_id: str, agent_slug: str, seen_at: int, in_scope, *, link: int = 0,
+                        listed: dict[str, str] | None = None, platform: dict[str, str] | None = None) -> None:
+    """A merge of the pair asked for the machine's list at ``seen_at`` on the link
+    ``link`` and read its hashes. In its scope, what a push noted before that
+    expected ends. The hashes of a push end when it went out on an earlier link
+    (the program dropped what that link brought and did not apply), or on this one
+    when the list showed one of them or the platform's copy (``listed``, ``platform``:
+    each path's hash there and here): a push still queued on the machine may land
+    after the list was made."""
+    for key in [k for k, e in list(_unlanded.items())
+                if k[0] == machine_id and k[1] == agent_slug and e["at"] <= seen_at and in_scope(k[2])]:
+        entry = _unlanded[key]
+        entry["expect"] = None
+        there = (listed or {}).get(key[2])
+        seen = bool(there) and (there in _hashes(entry) or there == (platform or {}).get(key[2]))
+        entry["pushes"] = [p for p in entry["pushes"]
+                           if p["at"] > seen_at or not (p["link"] < link or (p["link"] == link and seen))]
+        _settle_row(key, entry)
+
+
+def note_given_up(command_id: str, facts: dict) -> None:
+    """A frame the platform gave up on with the link up (``late_answer`` reads
+    what still comes for it)."""
+    _given_up[command_id] = facts
+    _given_up.move_to_end(command_id)
+    while len(_given_up) > _GIVEN_UP_MAX:
+        _given_up.popitem(last=False)
+
+
+def read_given_up(command_id: str, status: str) -> str:
+    """The status read before for the frame given up on as ``command_id``
+    (``""`` for none), and ``status`` noted as read."""
+    facts = _given_up[command_id]
+    before = facts.get("read", "")
+    facts["read"] = status
+    return before
 
 
 def note_signed_in(machine_id: str) -> None:
@@ -274,14 +520,10 @@ async def platform_copy_unsettled(key: tuple[str, str, str], host_path: Path) ->
 
 async def delete_stands(cm, key: tuple[str, str, str], host_path: Path, fresh: dict | None) -> bool:
     """Whether a read must not bring back a file deleted here: no platform copy,
-    a tombstone stands, and the machine's copy is not provably made after it,
-    the merge's own rule (``file_sync``). The machine can keep a copy past the
-    delete, and a pull would make two matching copies, which the next merge reads
-    as a reason to retire the tombstone. A hold is not a delete."""
-    from core.remote.file_sync import (
-        CLOCK_JITTER_MARGIN_SECONDS,
-        _adjusted_satellite_mtime,
-    )
+    a tombstone stands, and the machine's copy is no file of its own,
+    the merge's own rule (``winner.outlives_delete``). The machine can keep a
+    copy past the delete, and a pull would make two matching copies, which the
+    next merge reads as a reason to retire the tombstone. A hold is not a delete."""
     from storage.files import file_tombstones_store
     from storage.pg import run_db
     machine_id, agent_slug, rel_path = key
@@ -292,14 +534,19 @@ async def delete_stands(cm, key: tuple[str, str, str], host_path: Path, fresh: d
         return False
     if not fresh or not fresh.get("exists") or not isinstance(fresh.get("mtime_ns"), int):
         return True
-    made_at = _adjusted_satellite_mtime(fresh["mtime_ns"] / 1e9, cm.get_clock_offset(machine_id))
-    return made_at is None or made_at <= row["deleted_at_mtime"] + CLOCK_JITTER_MARGIN_SECONDS
+    # Nothing of the copy is read here, so within the margin the delete stands.
+    return not winner.outlives_delete(
+        None, None, fresh["mtime_ns"] / 1e9, row["deleted_at_mtime"], cm.get_clock_offset(machine_id),
+        removed_there=landing.removed_there(machine_id, agent_slug, rel_path))
 
 
 def _record_agent_stat(key: tuple[str, str, str], stat: dict) -> None:
+    from core.remote.sync import names
     if len(_pull_stat_records) >= _PULL_STAT_RECORDS_MAX:
         _pull_stat_records.pop(next(iter(_pull_stat_records)))
     _pull_stat_records[key] = stat
+    # What the machine was asked of two names that fold is asked again once a copy moved.
+    names.moved(*key, stat)
 
 
 def record_pushed_stat(machine_id: str, agent_slug: str, rel_path: str,
@@ -315,20 +562,20 @@ def record_pushed_stat(machine_id: str, agent_slug: str, rel_path: str,
 
 def take_push_record(machine_id: str, agent_slug: str, rel_path: str) -> dict | None:
     """The machine's copy of ``rel_path`` as last pulled, probed or pushed,
-    taken off the records before a push of the path: the push expects it
-    (``push_expectation_of``), the ack re-records the committed copy, a
-    failed push leaves the next read to pull (the caller keeps it as the
-    mark's fallback baseline, ``note_push_failed``)."""
+    taken off the records before a push of the path: the push expects its
+    stat (``stat_of``), the ack re-records the committed copy, a failed push
+    leaves the next read to pull (the caller keeps it as the mark's fallback
+    baseline, ``note_push_failed``)."""
     return _pull_stat_records.pop((machine_id, agent_slug, rel_path), None)
 
 
-def push_expectation_of(stat: dict | None) -> dict | str:
-    """The ``expect`` a stat record makes: its size and mtime_ns, or
-    ``"live"`` for a record without both."""
-    if (isinstance(stat, dict) and isinstance(stat.get("size"), int)
-            and isinstance(stat.get("mtime_ns"), int)):
-        return {"size": stat["size"], "mtime_ns": stat["mtime_ns"]}
-    return "live"
+def stat_of(record: dict | None) -> dict | None:
+    """The ``{size, mtime_ns}`` a stat record names, None for a record without
+    both."""
+    if (isinstance(record, dict) and isinstance(record.get("size"), int)
+            and isinstance(record.get("mtime_ns"), int) and not isinstance(record.get("size"), bool)):
+        return {"size": record["size"], "mtime_ns": record["mtime_ns"]}
+    return None
 
 
 def stale_machine_stat(stale: dict) -> dict | None:
@@ -340,9 +587,6 @@ def stale_machine_stat(stale: dict) -> dict | None:
         return {"exists": True, "size": size, "mtime_ns": mtime_ns}
     return None
 
-
-# The satellite's ``_EXPECT_MTIME_SLACK_NS``: a manifest's mtime is a float of seconds.
-_MANIFEST_MTIME_SLACK_NS = 1_000
 
 # Platform-ahead markers: the machine holds older bytes than the platform,
 # because a push of the platform copy to it failed (``push_back``, a
@@ -367,14 +611,16 @@ _BASELINE_PROBE_S = 3.0
 
 def note_platform_ahead(machine_id: str, agent_slug: str, rel_path: str,
                         size: int, mtime_ns: int, *, in_flight_s: float = 0.0,
-                        machine: dict | None = None, stale: bool = False) -> None:
+                        machine: dict | None = None, stale: bool = False, failed: bool = False,
+                        person: str = "") -> None:
     """Mark the platform copy (``size``, ``mtime_ns``) ahead on
     ``machine_id``: a push of it failed, or (``in_flight_s``) one is on its
     way for at most that long. ``machine`` is the machine's stat before the
     push when the caller probed it, else the one last pulled. ``stale``: the
-    machine refused the push because it is changing the file; should its
-    copy win later, the platform copy (a person's save) is kept in the
-    recover bin first. A mark of a newer platform copy on the same machine
+    machine refused the push because it is changing the file, or the file's
+    folder is not mounted there. ``failed``: the
+    push did not get there. Either way, should the machine's copy win later,
+    the platform copy (a person's save) is kept in the recover bin first. A mark of a newer platform copy on the same machine
     stands (``_mark_current``). A mark of the same copy is updated in place:
     its window, and its baseline only when the caller probed one (the mark
     may already know the machine holds bytes its record does not name,
@@ -388,28 +634,46 @@ def note_platform_ahead(machine_id: str, agent_slug: str, rel_path: str,
             standing["machine"] = machine
         if stale:
             standing["stale"] = True
+        if failed:
+            if not standing.get("failed"):
+                standing["failed_at"] = time.monotonic()
+            standing["failed"] = True
+        if person:
+            standing["person"] = person
         standing["in_flight_until"] = time.monotonic() + in_flight_s if in_flight_s else 0.0
         _platform_ahead.move_to_end(key)
         return
+    if standing is not None and left_entry(*key) is not None:
+        # A newer save while the path is left takes over what the standing mark
+        # knew: the machine's copy, and that a save was refused there. Reads and
+        # the merge go by it, never a push.
+        machine = machine if machine is not None else standing["machine"]
+        stale = stale or standing["stale"]
     _platform_ahead[key] = {
         "size": size, "mtime_ns": mtime_ns,
         "machine": machine if machine is not None else _pull_stat_records.get(key),
         "in_flight_until": time.monotonic() + in_flight_s if in_flight_s else 0.0,
         "retry_at": 0.0,
         "stale": stale,
+        "failed": failed,
+        # When the save first did not get there: it is told by this age.
+        "failed_at": time.monotonic() if failed else 0.0,
+        "person": person or (standing or {}).get("person", ""),
+        "tries": 0,
     }
     _platform_ahead.move_to_end(key)
     while len(_platform_ahead) > _PLATFORM_AHEAD_MAX:
         _platform_ahead.popitem(last=False)
 
 
-def stale_hold(machine_id: str, agent_slug: str, rel_path: str, *,
-               platform_hash: str, base_hash: str | None) -> bool:
-    """Whether the platform copy of ``rel_path`` is a save ``machine_id``
-    refused as stale (it was changing the file) and never held. The merge
-    that then takes the machine's copy keeps the platform's in the recover
-    bin first and tells its author. A read that takes it keeps the copy and
-    tells nobody (``capture_losing_platform_copy``). The mark is in memory
+def missed_save(machine_id: str, agent_slug: str, rel_path: str, *,
+                platform_hash: str, base_hash: str | None) -> str:
+    """Whether the platform copy of ``rel_path`` is a save ``machine_id`` never
+    held: ``winner.REFUSED`` (it was changing the file, or the file's folder was
+    not mounted there), ``winner.FAILED`` (the push did not get there) or ``""``. The merge or the live write that then
+    takes the machine's copy keeps the platform's in the recover bin first
+    (``winner.loser_to_keep``), as a read that takes it does (``pull_through``).
+    The mark is in memory
     and outlives the push it was made for: a merge that finds both copies
     equal, or the machine's own write reaching the platform, brings the two
     sides together and leaves it. So the save stands only while the
@@ -419,50 +683,9 @@ def stale_hold(machine_id: str, agent_slug: str, rel_path: str, *,
     other, and nothing is lost. With no base, or a platform hash that could
     not be read (``""``), the save stands."""
     marker = _platform_ahead.get((machine_id, agent_slug, rel_path))
-    return bool(marker and marker.get("stale")) and (not platform_hash or platform_hash != base_hash)
-
-
-async def refused_save_stands(key: tuple[str, str, str], host_path: Path) -> bool:
-    """``stale_hold`` for a read, which has no manifest: the platform copy's
-    hash and the machine's merge base are read here."""
-    from storage.files import sync_state_store
-    from storage.pg import run_db
-    machine_id, agent_slug, rel_path = key
-    digest = await asyncio.to_thread(_platform_digest, agent_slug, rel_path, host_path)
-    base = await run_db(sync_state_store.get_one, machine_id, agent_slug, rel_path)
-    return stale_hold(machine_id, agent_slug, rel_path, platform_hash=digest,
-                      base_hash=base[0] if base else None)
-
-
-async def capture_losing_platform_copy(agent_slug: str, rel_path: str, why: str) -> bool:
-    """A save the machine refused as stale, or a merge could not deliver, loses
-    to the copy the machine changed: the platform copy goes to the recover bin (reason conflict)
-    before the machine's bytes replace it, whatever the merge's own capture
-    rule says for the path (a person's own file, a same-user divergence).
-    Best effort: True when an entry was made."""
-    import config
-    from core.remote.file_sync import MAX_FILE_SIZE
-    from services.infra import safe_fs
-    from storage.files import recover_bin_store
-
-    def _capture() -> dict | None:
-        try:
-            data = safe_fs.read_bytes_beneath(
-                config.AGENTS_DIR, f"{agent_slug}/{rel_path}", max_size=MAX_FILE_SIZE)
-        except OSError:
-            return None
-        if not data:
-            return None
-        return recover_bin_store.capture(agent_slug, rel_path, data, "conflict")
-
-    try:
-        entry = await asyncio.to_thread(_capture)
-    except Exception:  # noqa: BLE001  # a safety net on the way to a pull must never stop the pull
-        logger.warning("recover-bin capture of %s failed", rel_path, exc_info=True)
-        return False
-    if entry is not None:
-        logger.info("the platform copy of %s is kept in the recover bin: %s", rel_path, why)
-    return entry is not None
+    if not marker or (platform_hash and platform_hash == base_hash):
+        return ""
+    return winner.REFUSED if marker.get("stale") else winner.FAILED if marker.get("failed") else ""
 
 
 # The push ack's third answer beside ``ok`` and ``error`` (0.5.150): the
@@ -481,36 +704,19 @@ def record_committed_stat(machine_id: str, agent_slug: str, rel_path: str, ack: 
 
 
 async def record_held(machine_id: str, agent_slug: str, rel_path: str,
-                      content_hash: str, mtime: float, size: int) -> None:
-    """``machine_id`` and the platform both hold ``content_hash`` of
-    ``rel_path`` (``size`` bytes), proven by the transfer itself: the bytes
-    an acked push carried (the machine checks them against the hash before
-    its ack) or the bytes a pull received from the machine. That copy
-    becomes the pair's merge base, as the push lane's acked push records it,
-    so a change the machine makes after it reads as one that followed it,
-    not as a clash. A push that was refused, failed or lost its ack proves
-    nothing and records nothing.
-
-    A file larger than the recover bin can keep (``RECOVER_BIN_MAX_BYTES``)
-    gets no base here: the base would also let the machine's later delete
-    of it reach the platform, which keeps no copy of such a file, and what
-    that delete should do is not decided. Such a file merges as it did
-    before these three callers recorded a base.
+                      content_hash: str, mtime: float) -> None:
+    """A tool's write or a read's second push was acked: ``machine_id`` holds
+    the ``content_hash`` it carried (the machine checks the bytes against it
+    before its ack). That copy becomes the pair's merge base
+    (``landing.record_pushed``), so a change the machine makes after it reads
+    as one that followed it, not as a clash. A push that was refused, failed or
+    lost its ack proves nothing and records nothing.
 
     Best effort: a store that does not answer leaves the base to the next
     merge."""
     import psycopg
-
-    import config
-    from storage.files import sync_state_store
-    from storage.pg import run_db
-    if size > config.RECOVER_BIN_MAX_BYTES:
-        logger.debug("no merge base for %s on machine %s: %d bytes, past the recover bin's cap",
-                     rel_path, machine_id[:8], size)
-        return
     try:
-        await run_db(sync_state_store.record_one, machine_id, agent_slug, rel_path,
-                     content_hash, mtime)
+        await landing.record_pushed(machine_id, agent_slug, rel_path, content_hash, mtime)
     except psycopg.Error as e:
         logger.warning("the merge base of %s on machine %s was not recorded: %s",
                        rel_path, machine_id[:8], e)
@@ -518,12 +724,13 @@ async def record_held(machine_id: str, agent_slug: str, rel_path: str,
 
 async def note_push_failed(cm, machine_id: str, agent_slug: str, rel_path: str,
                            size: int, mtime_ns: int, *, fallback: dict | None = None,
-                           stale: bool = False) -> None:
+                           person: str = "") -> None:
     """A push of the platform copy to ``machine_id`` failed: the marker,
     with the machine's stat probed once (the baseline that tells a machine
     still behind from one changed since), the last pulled one when the
     machine does not answer (a record can be older than a change applied
     since; ``fallback`` is the record the push took, ``take_push_record``).
+    The save is kept should the machine's copy win later.
     A newer write's mark standing there loses its baseline
     (``_lose_baseline``)."""
     if not _mark_current((machine_id, agent_slug, rel_path), (size, mtime_ns)):
@@ -532,7 +739,8 @@ async def note_push_failed(cm, machine_id: str, agent_slug: str, rel_path: str,
     machine = await _probe_baseline(cm, machine_id, agent_slug, rel_path)
     if machine is None:
         machine = fallback
-    note_platform_ahead(machine_id, agent_slug, rel_path, size, mtime_ns, machine=machine, stale=stale)
+    note_platform_ahead(machine_id, agent_slug, rel_path, size, mtime_ns, machine=machine,
+                        failed=True, person=person)
 
 
 def _mark_current(key: tuple[str, str, str], stat: tuple[int, int]) -> bool:
@@ -569,7 +777,8 @@ def clear_platform_ahead(machine_id: str, agent_slug: str, rel_path: str, *,
     """A push of the file to ``machine_id`` landed: of the platform copy
     ``stat`` when the caller knows which (a fan-out), which leaves a newer
     write's mark standing, else of the copy as it is (a merge push, a read's
-    re-push, under the path lock)."""
+    re-push, under the path lock). Also when no push goes there any more (the
+    lane drops a name the machine may no longer hold)."""
     key = (machine_id, agent_slug, rel_path)
     if stat is not None and not _mark_current(key, stat):
         _lose_baseline(key)
@@ -598,64 +807,46 @@ def end_in_flight(machine_id: str, agent_slug: str, rel_path: str,
         marker["in_flight_until"] = 0.0
 
 
-# The re-pushes a read started (held so the loop keeps them).
-_repush_tasks: set[asyncio.Task] = set()
+#: The owner of the re-pushes a read starts (``core.background``).
+REPUSH_OWNER = "file-repush"
 
 
-async def _repush(cm, machine_id: str, agent_slug: str, rel_path: str, ref,
+async def _repush(cm, machine_id: str, agent_slug: str, rel_path: str,
                   host_path: Path, key: tuple[str, str, str]) -> None:
     """Push the platform copy a read found ahead on ``machine_id``, under the
     path lock and a transfer slot, if the marker still stands then. An ack
     drops the marker and the machine's stat record, a failure keeps the
     marker and backs off."""
-    src_fd = -1
     try:
         lock = await _acquire_global_path_lock(agent_slug, rel_path)
         async with lock:
-            # The platform copy is opened with no component followed and
-            # judged and pushed from that descriptor (push_back's rule).
-            try:
-                src_fd, src_st = await asyncio.to_thread(_open_platform_copy, agent_slug, rel_path)
-            except OSError:
-                _platform_ahead.pop(key, None)
-                return
-            ahead = _standing_platform_ahead(key, host_path, st=src_st)
+            ahead = _standing_platform_ahead(key, host_path)
             if ahead is None:
                 return
-            from core.remote import transfer_gate
-            from core.remote.satellite_file_transfer import push_ceiling_s
-            from services.infra import safe_fs
-            async with transfer_gate.slot(machine_id, agent_slug, rel_path, ahead["size"]):
-                # The window counts from the slot, as a fan-out's does: a
-                # push that queued behind others still covers the reads.
-                note_platform_ahead(machine_id, agent_slug, rel_path, ahead["size"],
-                                    ahead["mtime_ns"], in_flight_s=push_ceiling_s(ahead["size"]))
-                # The push expects the copy the mark knows: the machine's
-                # record, else the baseline probed at the failure. A copy
-                # changed since is refused as stale and wins at the next read.
-                record = take_push_record(machine_id, agent_slug, rel_path)
-                expect = push_expectation_of(record if record is not None else ahead.get("machine"))
-                # The push carries the hash of the descriptor it streams,
-                # which the machine checks before its ack (``record_held``).
-                from core.remote.file_sync import _hash_fd
-                content_hash = await asyncio.to_thread(_hash_fd, src_fd)
-                ok = await cm.push_file(machine_id, ref, Path(safe_fs.fd_path(src_fd)),
-                                        agent_slug=agent_slug, expect=expect,
-                                        content_hash=content_hash)
-            if ok:
+            from core.remote.sync import push
+
+            def _still(st: os.stat_result) -> bool:
+                return (st.st_size, st.st_mtime_ns) == (ahead["size"], ahead["mtime_ns"])
+
+            # The copy is opened under the pair's lock with no component followed
+            # (push_back's rule), and pushed while the mark still names it. The
+            # push expects the machine's record, else the baseline the mark knows:
+            # a copy changed since is refused as stale and wins at the next read.
+            # A push of the path already under way there is enough.
+            pushed = await push.push_platform_copy(
+                cm, machine_id, agent_slug, rel_path, door=push.READ, gate_size=ahead["size"],
+                in_flight=True,
+                mark_baseline=True, pair_wait=0, still=_still, mark_failures=False)
+            if pushed.outcome is push.Outcome.GONE:
                 _platform_ahead.pop(key, None)
-                await record_held(machine_id, agent_slug, rel_path, content_hash,
-                                  src_st.st_mtime, src_st.st_size)
-            else:
+            elif pushed.outcome not in (push.Outcome.LANDED, push.Outcome.BUSY, push.Outcome.MOVED,
+                                        push.Outcome.STOPPED, push.Outcome.LEFT, push.Outcome.UNHOLDABLE,
+                                        push.Outcome.UNMOUNTED):
                 _back_off(key, ahead)
     except Exception:  # noqa: BLE001  # a re-push task nobody awaits: a raise would vanish unlogged
         logger.warning("re-push of %s to machine %s failed", rel_path, machine_id[:8],
                        exc_info=True)
         _back_off(key, _platform_ahead.get(key))
-    finally:
-        if src_fd >= 0:
-            os.close(src_fd)
-        _repush_tasks.discard(asyncio.current_task())
 
 
 def _back_off(key: tuple[str, str, str], pushed: dict | None) -> None:
@@ -691,15 +882,13 @@ def _standing_platform_ahead(key: tuple[str, str, str], host_path: Path, *,
 
 def _same_machine_copy(before: dict, now: dict) -> bool:
     """The machine's copy is the one it held before the push: both absent,
-    or both there with the same size and mtime (satellite-clock facts). A
-    baseline read off a manifest has its mtime rounded, by the satellite's own
-    slack: read as a change, the older bytes would be pulled over the save."""
+    or both there with the same size and mtime (satellite-clock facts). Each
+    side is the machine's own stat in whole ns (a probe, an ack, a report, a
+    manifest entry), so a rewrite of the same size a nanosecond later is
+    another copy."""
     if not now.get("exists") or not before.get("exists"):
         return not now.get("exists") and not before.get("exists")
-    then, seen = before.get("mtime_ns"), now.get("mtime_ns")
-    if not isinstance(then, int) or not isinstance(seen, int):
-        return (before.get("size"), then) == (now.get("size"), seen)
-    return before.get("size") == now.get("size") and abs(then - seen) <= _MANIFEST_MTIME_SLACK_NS
+    return (before.get("size"), before.get("mtime_ns")) == (now.get("size"), now.get("mtime_ns"))
 
 
 def is_host_cache_path(host_path: str) -> bool:
@@ -814,9 +1003,12 @@ class _PathLock(asyncio.Lock):
 _PATH_LOCKS_MAX = 4096
 _global_path_locks: OrderedDict[tuple[str, str], _PathLock] = OrderedDict()
 _fanout_locks: OrderedDict[tuple[str, str], _PathLock] = OrderedDict()
+# One path on one machine, by (machine, agent, path): every push and delete of
+# it there (``sync.push.pair_lock``). Innermost: taken past the transfer gate.
+_pair_locks: OrderedDict[tuple[str, str, str], _PathLock] = OrderedDict()
 
 
-def _get_or_create_lock(table: OrderedDict, key: tuple[str, str]) -> _PathLock:
+def _get_or_create_lock(table: OrderedDict, key: tuple) -> _PathLock:
     lock = table.get(key)
     if lock is None:
         lock = _PathLock()

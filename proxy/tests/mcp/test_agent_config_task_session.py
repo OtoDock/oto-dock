@@ -96,7 +96,8 @@ def _headers(sid: str, person: str = "") -> dict[str, str]:
     return {"Authorization": f"Bearer {live_session_token(sid, AGENT, person)}"}
 
 
-# Every route the MCP's tools call, in the order of ``server.py``.
+# Every route the MCP's tools call, in the order of ``server.py``, and the doors
+# its change tools proposed a card for (a person's own act, ``PERSON_ROUTES``).
 ROUTES = [
     ("GET", f"/v1/agents/{AGENT}/info", None),
     ("PATCH", f"/v1/agents/{AGENT}", {"description": "changed by a run"}),
@@ -138,10 +139,11 @@ def _wall(client, headers) -> dict[str, tuple[int, str]]:
     for method, path, body in ROUTES:
         r = client.request(method, path, json=body, headers=headers)
         detail = (r.json() or {}).get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else ""
+        from auth.external_endpoints import PERSON_ROUTES_DETAIL
         m = re.match(r"agent-config-mcp is limited for this agent: it may not use (\w+)\. A manager can change this in "
                      r"Agent Settings, Configuration, What the agent may use\.$", str(detail))
         key = f"{method} {path.replace(AGENT, 'A')}" + (f" {body.get('scope')}" if body and "scope" in body else "")
-        out[key] = (r.status_code, m.group(1) if m else "")
+        out[key] = (r.status_code, m.group(1) if m else ("a person's" if detail == PERSON_ROUTES_DETAIL else ""))
     return out
 
 
@@ -159,15 +161,15 @@ def test_a_runs_token_meets_the_wall_on_every_self_config_route_but_the_reload(r
         "GET /v1/agents/A/files": (403, "list_context_files"),
         "PUT /v1/agents/A/files/config/agent.md": (403, "update_persona"),
         "GET /v1/agents/A/outside": (403, "get_outside_people"),
-        "PUT /v1/agents/A/outside": (403, "set_outside_people"),
+        "PUT /v1/agents/A/outside": (403, "a person's"),
         "GET /v1/agents/A/tool-limits": (403, "get_tool_limits"),
-        "PUT /v1/agents/A/tool-limits": (403, "set_tool_limits"),
+        "PUT /v1/agents/A/tool-limits": (403, "a person's"),
         "POST /v1/agents/A/complete-setup agent": (403, "complete_setup"),
         "POST /v1/agents/A/complete-setup user": (403, "complete_setup"),
         "GET /v1/agents/A/knowledge-attachments": (403, "list_knowledge_libraries"),
-        "PUT /v1/agents/A/knowledge-attachments": (403, "attach_knowledge_library"),
-        "DELETE /v1/agents/A/knowledge-attachments/other": (403, "detach_knowledge_library"),
-        "PUT /v1/agents/A/knowledge-library": (403, "share_knowledge_folder"),
+        "PUT /v1/agents/A/knowledge-attachments": (403, "a person's"),
+        "DELETE /v1/agents/A/knowledge-attachments/other": (403, "a person's"),
+        "PUT /v1/agents/A/knowledge-library": (403, "a person's"),
         "GET /v1/internal/memory/agent-settings/A": (403, "get_memory_settings"),
         "PATCH /v1/internal/memory/agent-settings/A": (403, "update_user_memory_enabled"),
         "GET /v1/departments": (200, ""),
@@ -213,7 +215,8 @@ def test_a_run_with_no_person_reaches_the_reads_and_one_write(rig):
 def test_a_managers_run_acts_as_its_creator(rig):
     """A user-scope run's token is its creator's (decision 4): the manager's
     routes answer as they would to the manager at the dashboard, the
-    platform-role routes refuse a member."""
+    platform-role routes refuse a member, and the doors take no session's
+    pass (a person's press on a card makes those changes)."""
     got = _matrix(rig, _headers(USER_SID, MANAGER))
     assert got == {
         "GET /v1/agents/A/info": 200,
@@ -221,9 +224,9 @@ def test_a_managers_run_acts_as_its_creator(rig):
         "GET /v1/agents/A/files": 200,
         "PUT /v1/agents/A/files/config/agent.md": 200,
         "GET /v1/agents/A/outside": 200,
-        "PUT /v1/agents/A/outside": 200,
+        "PUT /v1/agents/A/outside": 403,
         "GET /v1/agents/A/tool-limits": 200,
-        "PUT /v1/agents/A/tool-limits": 200,
+        "PUT /v1/agents/A/tool-limits": 403,
         "POST /v1/agents/A/complete-setup agent": 200,
         "POST /v1/agents/A/complete-setup user": 200,
         "GET /v1/agents/A/knowledge-attachments": 200,

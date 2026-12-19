@@ -19,3 +19,15 @@ export function safeHref(url: string | null | undefined): string | undefined {
   } catch { /* unparseable → treat as unsafe */ }
   return undefined
 }
+
+/** A link to the web (an absolute http or https address): it opens in a new
+ *  tab. A relative path, a fragment or another scheme is not one. */
+export function isWebHref(url: string | null | undefined): boolean {
+  if (!url) return false
+  try {
+    const proto = new URL(url.trim()).protocol
+    return proto === 'http:' || proto === 'https:'
+  } catch {
+    return false
+  }
+}

@@ -7,8 +7,9 @@ duplicated across dashboard warmup, pre-warmup, and plan implementation.
 import asyncio
 import functools
 import logging
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
 
@@ -45,8 +46,15 @@ def release_config_seat(session_id: str, cfg, *, keep_binding: bool = False) -> 
     was re-warming and nothing else will release it: released here too,
     unless ``keep_binding`` says the id is a LIVE session's (a task round
     riding an already-warm session, a phone reconnect reusing its pre-warmed
-    session). No-op without a subscription.
+    session), or another start or record owns what is kept by the id
+    (``session_closing``). No-op without a subscription. The build's record
+    waits for no start any more (``session_state.drop_waiting_build``),
+    unless another start of the id is in flight: that build is its.
     """
+    from core.session import session_closing, session_state
+    if not session_closing.another_start(session_id):
+        session_state.drop_waiting_build(session_id)
+    keep_binding = keep_binding or not session_closing.free_but_for_mine(session_id)
     if not keep_binding:
         # The stand-ins a terminal's first message would have waited for:
         # the start registered them before it could fail. The build's open
@@ -105,6 +113,10 @@ class _SessionIdentity:
     is_admin_only: bool
     vis: "VisibilityResolution"
     shared_only: bool
+    # The chat's row when it is a lane the agent works in as itself
+    # (``visibility.lane_scope``) and a person builds it: the session works
+    # as the agent, with its folder and its accounts.
+    lane_chat: dict | None = None
 
 
 def _session_identity(
@@ -114,9 +126,13 @@ def _session_identity(
     user_role: str,
     task_identity: TaskIdentity | None,
     execution_path: str,
+    role_cap: str = "",
+    chat_id: str = "",
 ) -> _SessionIdentity:
     """The identity a chat session builds in, resolved from the store (a
-    worker-thread job of :func:`build_agent_config`)."""
+    worker-thread job of :func:`build_agent_config`). A person's session of
+    a chat the agent works in as itself (``chat_id``'s ``lane_scope``)
+    answers as the agent's (``resolve_visibility``'s ``agents_work``)."""
     # Task re-warm overrides the viewer's identity with the task's stored
     # scope/identity. Without this, a dead agent-scoped task reopened by an
     # admin would rebuild with the admin's full-FS mounts (/users, /config
@@ -132,9 +148,12 @@ def _session_identity(
         email = ""
         scope_override = task_identity.scope
         # Platform role follows the task's creds user, not the viewer who
-        # reopened it; empty for agent-scope tasks (no human identity).
+        # reopened it; empty for agent-scope tasks (no human identity), a
+        # member for a run that keeps a cap.
         platform_role = ""
-        if task_identity.creds_user_sub:
+        if task_identity.role_cap or role_cap:
+            platform_role = roles.MEMBER
+        elif task_identity.creds_user_sub:
             creds_row = task_store.get_user(task_identity.creds_user_sub) or {}
             platform_role = creds_row.get("role") or ""
     else:
@@ -143,7 +162,9 @@ def _session_identity(
         display_name = user.get("display_name", "")
         email = user.get("email", "")
         scope_override = None
-        platform_role = user.get("role") or ""
+        # A session built below its person's role is a platform member there,
+        # as every route judges it (``auth/providers.capped_principal``).
+        platform_role = roles.MEMBER if role_cap else (user.get("role") or "")
 
     # Resolve delegation targets: DB targets ∩ the session identity's agents.
     # Task re-warm mirrors the scheduler (user-scope → creator's agents;
@@ -188,20 +209,25 @@ def _session_identity(
     # (attribution); the resolver derives the agent-scope MOUNT username ("")
     # for Shared-only chats and service sessions. ``scope_override`` carries a
     # continued task's stored scope.
-    from core.session.visibility import is_shared_only, resolve_visibility
+    from core.session.visibility import is_shared_only, lane_scope, resolve_visibility
+    lane_chat = None
+    if task_identity is None and creds_sub and chat_id:
+        row = task_store.get_chat(chat_id)
+        lane_chat = row if row and lane_scope(row) is not None else None
     vis = resolve_visibility(
         agent_name,
         username=username or "",
         user_role=user_role or "",
         user_sub=creds_sub or "",
         scope_override=scope_override,
+        agents_work=lane_chat is not None,
     )
     return _SessionIdentity(
         username=username, user_role=user_role, creds_sub=creds_sub,
         display_name=display_name, email=email, platform_role=platform_role,
         resolved_targets=resolved_targets, agent_info=agent_info,
         execution_path=execution_path, caps=caps, is_admin_only=is_admin_only,
-        vis=vis, shared_only=is_shared_only(agent_name),
+        vis=vis, shared_only=is_shared_only(agent_name), lane_chat=lane_chat,
     )
 
 
@@ -237,6 +263,22 @@ def _moved_pin(chat_id: str) -> str:
                     "the agent's default takes it", chat_id[:8], pin[:8])
         return ""
     return pin
+
+
+def fresh_start_target(chat_id: str, agent_name: str, user_sub: str | None, role: str, *,
+                       own_override: bool = True, updating_stands: bool = True) -> tuple[str, str | None]:
+    """Where a start with no session to resume is placed, with the
+    resolver's reason: the place a person chose for the chat
+    (``_moved_pin``: it has no session to resume there, so the fresh spawn
+    goes there, not to the agent's default), else
+    ``remote_status.resolve_execution_target``. The builders' reading, and
+    the one a door asks before a config exists
+    (``session_manager.no_compute_for``). Synchronous."""
+    moved = _moved_pin(chat_id) if chat_id else ""
+    if moved:
+        return moved, None
+    return remote_status.resolve_execution_target(
+        agent_name, user_sub, role, own_override=own_override, updating_stands=updating_stands)
 
 
 def personal_owner_of(target: placement.PlacementCapabilities, agents_accounts: bool,
@@ -293,13 +335,19 @@ def personal_machine_bundles(secret_bundles: dict, target: placement.PlacementCa
 
 
 def _placement_refusal(target: str, run_sub: str | None, role: str | None,
-                       agent_default: str | None) -> str:
+                       agent_default: str | None, lane_chat: dict | None = None) -> str:
     """The sentence when a session of this person may not run on ``target``
     (``placement.may_run_on``, ``agent_default`` the agent's own default
-    place); ``""`` when it may. Synchronous."""
+    place); ``""`` when it may. ``lane_chat``: a chat the agent works in as
+    itself, which runs on no person's own computer when the agent started
+    it (``chat_targets.agent_started``). Synchronous."""
     machine = remote_store.get_remote_machine(target)
     if machine is None:
         return ""
+    if lane_chat is not None and placement.machine_is_personal(machine):
+        from services.remote import chat_targets
+        if chat_targets.agent_started(lane_chat):
+            return chat_targets.AGENTS_OWN_WORK
     allowed_user = task_store.get_platform_setting("allow_user_paired_machines") != "0"
     if placement.may_run_on(machine, run_sub=run_sub, run_can_manage=roles.can_manage(role),
                             user_paired_allowed=allowed_user, agent_default=agent_default):
@@ -309,8 +357,8 @@ def _placement_refusal(target: str, run_sub: str | None, role: str | None,
         return f"This chat is on {name}, a compute machine. Chats do not run there yet."
     if placement.machine_is_personal(machine):
         from services.remote.chat_targets import owner_name
-        return (f"This chat is on {owner_name(machine.get('registered_by') or '')}'s computer "
-                f"({name}). Move it to one of your places from the Runs on menu.")
+        return (f"This chat is on {owner_name(machine.get('registered_by') or '')}'s computer, "
+                f"{name}. Move it to one of your places from the Runs on menu.")
     return (f"This chat is on {name}, which your role on this agent can't use. "
             "Move it from the Runs on menu.")
 
@@ -318,16 +366,16 @@ def _placement_refusal(target: str, run_sub: str | None, role: str | None,
 async def _with_accounts_block(
     contexts: list, agent_name: str, assigned: list[str], person: str,
     account_choices: dict[str, str], *, switchable: bool, scope: str = "user",
-    run: bool = False,
+    run: bool = False, fixed: tuple[str, ...] = (),
 ) -> list:
     """``contexts`` with the accounts block (``account_context.account_lines``):
     whose accounts the session runs on when they are a person's, and, for a
     session that can switch (``switchable``, ``scope`` the chat's
-    ``choice_scope``), the accounts it may switch between; ``run`` for a
-    task's session."""
+    ``choice_scope``), the accounts it may switch between but the tools in
+    ``fixed``; ``run`` for a task's session."""
     block = await asyncio.to_thread(
         account_context.account_lines, agent_name, assigned, user_sub=person,
-        account_choices=account_choices, scope=scope if switchable else "", run=run)
+        account_choices=account_choices, scope=scope if switchable else "", run=run, fixed=fixed)
     return [*(contexts or []), (account_context.AGENT_CONFIG_MCP, block)] if block else contexts
 
 
@@ -408,6 +456,7 @@ async def build_agent_config(
     kind_rule=None,
     no_shell: bool = False,
     compute_prefer: str = "",
+    role_cap: str = "",
 ) -> AgentConfig:
     """Build an AgentConfig from agent DB + user context.
 
@@ -461,8 +510,11 @@ async def build_agent_config(
     # The reads before the placement — the task re-warm's creds row, the
     # delegation targets, the agent row, the visibility mode and memory
     # toggles — in one worker-thread job, in their order.
+    # A task chat's re-warm keeps its run's stored role (``rewarm_task_identity``).
+    role_cap = role_cap or (task_identity.role_cap if task_identity else "")
     ident = await asyncio.to_thread(
         _session_identity, agent_name, user, user_sub, user_role, task_identity, execution_path,
+        role_cap, chat_id,
     )
     username, user_role, creds_sub = ident.username, ident.user_role, ident.creds_sub
     _display_name, _email, _platform_role = ident.display_name, ident.email, ident.platform_role
@@ -479,27 +531,30 @@ async def build_agent_config(
     refuse_agent_state_below_editor(vis.mount_scope, user_role or "",
                                     shared_only=ident.shared_only)
 
+    # The build's read time, taken before it reads the place and the
+    # accounts: a change of either after it (the machine's every-role switch,
+    # a team account) refuses the start at its registration
+    # (``session_state.built_before_change``).
+    read_at = time.monotonic()
     # Resolve the execution target + its placement facts BEFORE building the
     # MCP config / prompt / skills / path_env below. Device-local MCPs
     # (computer / browser / app control) attach ONLY when the session runs on
     # a satellite, so every one of those builders needs to know whether this
     # session is remote and whether that machine has an interactive display.
     # (The placement also feeds the SecurityContext.)
-    if not _caps.runtime.supports_remote_execution:
-        # An engine that cannot run on a satellite (Direct LLM: session_manager
-        # routes it local, remote_session_start refuses it): neither a pin nor a
+    if engine_only := remote_status.engine_place(execution_path):
+        # An engine that cannot run on a satellite: neither a pin nor a
         # default machine may shape the placement prompt, the device-MCP set
-        # or the security context. The resolver already answers local for a
-        # direct-llm AGENT; this covers a chat whose execution_path override
-        # picked the engine on an agent that defaults to another layer, and a
-        # chat row that stored a machine pin before the fix (re-pinned local
-        # on this warmup).
+        # or the security context. This covers a chat whose execution_path
+        # override picked the engine on an agent that defaults to another
+        # layer, and a chat row that holds a machine pin (placed on the
+        # platform's place on this warmup).
         if not placement.is_local(pinned_target):
             logger.info(
                 "build_agent_config: %s pinned to %s runs on the Direct LLM "
                 "engine — placed local", agent_name, pinned_target[:8],
             )
-        resolved_target: tuple[str, str | None] = (placement.LOCAL, None)
+        resolved_target: tuple[str, str | None] = (engine_only, None)
     elif pinned_target:
         # RESUME pins to the chat/run's ORIGIN target — never
         # re-resolve. Re-resolving would silently fall back to local when the
@@ -521,15 +576,13 @@ async def build_agent_config(
                 else (placement.offline_sentinel(pinned_target), "pinned-target-offline")
             )
     else:
-        moved = await asyncio.to_thread(_moved_pin, chat_id) if chat_id else ""
-        if moved:
-            # A person chose the chat's place and it has no session to resume
-            # there: the fresh spawn goes there, not to the agent's default.
-            resolved_target = (moved, None)
-        else:
-            resolved_target = await asyncio.to_thread(
-                remote_status.resolve_execution_target, agent_name, creds_sub, user_role,
-            )
+        # A chat the agent works in as itself with no place yet: the agent's
+        # own default place, never the person's, the person counting for the
+        # machine's every-role switch.
+        resolved_target = await asyncio.to_thread(
+            fresh_start_target, chat_id, agent_name, creds_sub, user_role,
+            own_override=ident.lane_chat is None, updating_stands=not phone_mode,
+        )
     target_value = resolved_target[0]
     if not placement.is_local(target_value) and not placement.is_offline_sentinel(target_value):
         # The placement guard: never a session on a place its person may not
@@ -538,7 +591,7 @@ async def build_agent_config(
         # admits the agent's chats). Sent with the sentence that says where
         # the chat is.
         refusal = await asyncio.to_thread(_placement_refusal, target_value, creds_sub, user_role,
-                                          agent_info.get("execution_target"))
+                                          agent_info.get("execution_target"), ident.lane_chat)
         if refusal:
             raise placement.PlacementRefused(refusal)
     # The resolved placement — the kind (local / admin-paired / user-paired)
@@ -604,9 +657,14 @@ async def build_agent_config(
     # the session build asks the same). On the agent's accounts on a personal
     # machine: the machine's owner when they are the person at the chat
     # (``personal_owner_of``), else nobody.
-    agents_accounts = (await asyncio.to_thread(
+    credentials = await asyncio.to_thread(
         account_context.credential_identity, agent_name, creds_sub,
-        mount_scope=vis.mount_scope, role=user_role or "")).agents
+        mount_scope=vis.mount_scope, role=user_role or "")
+    agents_accounts = credentials.agents
+    # The prompt's readers of the accounts read the accounts' person apart
+    # from the person in a chat the agent works in as itself.
+    accounts_sub = (credentials.sub or "") if ident.lane_chat is not None else None
+    lane_reads: dict[str, Any] = {"accounts_sub": accounts_sub} if accounts_sub is not None else {}
     personal_owner = personal_owner_of(target, agents_accounts, creds_sub, target_browser)
     on_personal = target.user_paired and agents_accounts
 
@@ -624,6 +682,12 @@ async def build_agent_config(
         account_choices = await asyncio.to_thread(
             account_context.session_choices, chat_id, creds_sub or "",
             mount_scope=vis.mount_scope, role=user_role or "")
+    # A task chat re-warmed whose run a vendor's event started keeps that
+    # tool on the event's account (``account_context.run_pin``).
+    withheld: dict[str, str] = {}
+    if task_identity is not None:
+        pin = await asyncio.to_thread(account_context.run_pin, chat_id, agent_name, credentials)
+        account_choices, withheld = account_context.pinned_build(pin, account_choices)
 
     # The agent's tool limits for this session's kind (``tool_limits``): a
     # person's identity behind the session takes the chats column (a task
@@ -641,7 +705,10 @@ async def build_agent_config(
             kwargs["personal_owner"] = personal_owner
         if account_choices:
             kwargs["account_choices"] = account_choices
+        if withheld:
+            kwargs["withheld"] = withheld
         kwargs["limits"] = limits or None
+        kwargs["read_at"] = read_at
         return mcp_registry.build_session_mcp_config(*args, **kwargs)
 
     def _prompt_build(*args, **kwargs):
@@ -726,6 +793,8 @@ async def build_agent_config(
     # MCPs they arrive via the parent env, but it's harmless to include
     # them here too — env_builder dedupes naturally on dict update order.
     from core.sandbox import oto_env
+    from services.community import community_persona
+    persona_parts = await asyncio.to_thread(community_persona.parts_word, agent_name)
     credential_env.update(oto_env.build_oto_env(
         agent_name=agent_name,
         username=vis.mount_username,        # MOUNT username ("" for agent scope)
@@ -739,6 +808,7 @@ async def build_agent_config(
         task_type="",  # config_builder is for chat / non-task sessions
         available_scopes=vis.available_scopes,
         force_config=vis.config_visible,
+        persona_parts=persona_parts,
     ))
 
     # Mint the session JWT with the REAL session identity (creds_sub) and bake
@@ -752,7 +822,7 @@ async def build_agent_config(
     from auth.session_token import mint_session_env
     token_minted_at = mint_session_env(
         credential_env, session_id or "", agent_name, creds_sub or "",
-        external=external_claim or "", role=user_role,
+        external=external_claim or "", role=user_role, cap=role_cap,
     )
     multi_value_envs.update(oto_env.OTO_MULTI_VALUE_ENVS)
 
@@ -792,11 +862,13 @@ async def build_agent_config(
         nouser_reads=not creds_sub,
         placement=target,
         **({"account_choices": account_choices} if account_choices else {}),
+        **lane_reads,
     )
     # The accounts the chat may switch between, for a dashboard chat that
     # chooses: the switch is refused everywhere else (a call, a task's chat).
     dynamic_contexts = await _with_accounts_block(
-        dynamic_contexts, agent_name, assigned_mcp_names, creds_sub or "", account_choices,
+        dynamic_contexts, agent_name, assigned_mcp_names,
+        creds_sub or "" if accounts_sub is None else accounts_sub, account_choices,
         switchable=bool(choice_scope) and client_type == session_kind.DASHBOARD.name
         and not phone_mode,
         scope=choice_scope)
@@ -867,6 +939,7 @@ async def build_agent_config(
         _knowledge_libraries = ()
     security_ctx = SecurityContext(
         role=user_role,
+        role_cap=role_cap,
         username=username or "",
         agent=agent_name,
         is_admin_agent=is_admin_only,
@@ -893,6 +966,7 @@ async def build_agent_config(
         no_shell=no_shell,
         open_line=bool(getattr(kind_rule, "open_line", False)),
         tool_limits=limit_pairs,
+        persona_parts=persona_parts,
     )
     perm_ctx = build_permission_context(
         security_ctx,

@@ -4,12 +4,14 @@ Drives _recv_loop/_ws_send_message with a duck-typed WebSocket, pinning the
 client half of the /ws/phone turn protocol: frames are routed by turn id (a
 barged-in turn's tail must never be spoken as the next answer), warmup
 replies flow through the control queue, and abort_turn() is turn-scoped and
-goes over the live WS in both modes (interrupt semantics on proxy mode: the
-partial turn stays in history, so abort_erases_turn is Direct-only).
+goes over the live WS in both modes (the proxy erases no turn on any route, so
+the pipeline sends only the new words).
 """
 
 import asyncio
 import json
+
+import pytest
 
 from proxy.client import ProxyClient
 
@@ -109,26 +111,18 @@ def test_warmup_carries_the_pin_gate_result():
     asyncio.run(run())
 
 
-def test_abort_turn_sends_turn_scoped_abort():
+@pytest.mark.parametrize("llm_mode", ["direct", "proxy"])
+def test_the_phone_service_sends_only_new_words(llm_mode):
+    """A talk-over is told to the proxy as a turn-scoped abort on every
+    route, and no route erases the turn: the proxy keeps the person's earlier
+    words, so the pipeline never sends them again."""
     async def run():
-        c = _client(llm_mode="direct")
+        c = _client(llm_mode=llm_mode)
         c._current_turn = 7
+        assert c.supports_abort
+        assert c.abort_erases_turn is False
         await c.abort_turn()
         assert c._ws.sent == [{"type": "abort", "turn": 7}]
-    asyncio.run(run())
-
-
-def test_abort_turn_proxy_mode_sends_abort_over_ws():
-    """Parity with the platform's graceful CLI/Codex interrupt: a WS-proxy
-    client aborts (the proxy runs layer.abort), with INTERRUPT semantics —
-    the partial turn persists, so abort_erases_turn stays False."""
-    async def run():
-        c = _client(llm_mode="proxy")
-        c._current_turn = 3
-        assert c.supports_abort
-        assert not c.abort_erases_turn
-        await c.abort_turn()
-        assert c._ws.sent == [{"type": "abort", "turn": 3}]
     asyncio.run(run())
 
 

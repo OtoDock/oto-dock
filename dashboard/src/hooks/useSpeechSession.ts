@@ -8,14 +8,15 @@
 import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react'
 import { useChatAudioCapability } from './useChatAudioCapability'
 import { useMyAudioPrefs } from '../api/userAudio'
-import { acquireMic, releaseMic } from '../audio/micCoordinator'
+import { acquireMic, micHeldBy, releaseMic, subscribeMic } from '../audio/micCoordinator'
 import { setDictationActive, stopActivePlayback } from '../audio/speechActivity'
 import { browserSttLang, deviceLanguage, isAutoLanguage } from '../audio/lang'
 import { resolveSttBackend } from '../audio/resolver'
 import { platformStt, STOP_BACKLOG_MAX_MS, STOP_FINAL_WAIT_MS } from '../audio/backends/platformStt'
 import { nativeStt } from '../audio/backends/nativeStt'
 import {
-  DICTATION_DEVICE_FALLBACK, DICTATION_FINISHING, DICTATION_IDLE, DICTATION_NO_MIC, DICTATION_NOT_ALLOWED,
+  DICTATION_DEVICE_FALLBACK, DICTATION_FINISHING, DICTATION_IDLE, DICTATION_IN_CALL, DICTATION_NO_MIC,
+  DICTATION_NOT_ALLOWED,
 } from '../audio/backends/dictationWords'
 import { type STTBackend, type STTSession, isNativePlatform } from '../audio/types'
 import { debugLog, debugWarn } from '../lib/debug/log'
@@ -24,6 +25,8 @@ import { debugLog, debugWarn } from '../lib/debug/log'
 // person stopped and the server's last final has not landed yet, or the
 // server stopped the session on its own).
 export type SpeechStatus = 'idle' | 'connecting' | 'recording' | 'finishing'
+/** No session runs and no words are on the way: what a host compares with. */
+export const SPEECH_IDLE: SpeechStatus = 'idle'
 
 // The longest a stop waits for its last words (the platform engine's bound
 // with a slow uplink's backlog): a start after a stop waits at most this.
@@ -67,12 +70,33 @@ export interface SpeechSession {
   toggle: () => void
 }
 
+// The page's dictations (the composer's button, a question card's): the
+// microphone arbiter and the dictation flag follow whether ANY of them runs,
+// so an idle one that mounts or unmounts never frees the microphone of one
+// that records; and a start stops the one that runs, keeping its words (one
+// microphone, one dictation).
+const runningSessions = new Set<object>()
+let runningStop: ((discardTail?: boolean) => void) | null = null
+
+function markRunning(token: object, running: boolean): void {
+  const before = runningSessions.size > 0
+  if (running) runningSessions.add(token)
+  else runningSessions.delete(token)
+  const now = runningSessions.size > 0
+  if (now === before) return
+  if (now) acquireMic('dictation')
+  else releaseMic('dictation')
+  setDictationActive(now)
+}
+
 export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
   const { data: cap, refetch: refetchCapability } = useChatAudioCapability()
   const { data: prefs } = useMyAudioPrefs()
   const [status, setStatus] = useState<SpeechStatus>('idle')
 
   const sessionRef = useRef<STTSession | null>(null)
+  // This instance in the page's set of running dictations.
+  const [token] = useState(() => ({}))
   // The previous attempt's stop while it still waits for its last words,
   // and the attempt counter a stop bumps (a start waiting on that stop is
   // abandoned when the person stops again meanwhile).
@@ -101,13 +125,11 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
   // Mic arbiter: dictation (platform OR native backend) holds the mic — the
   // ambient wake-word listener must release it while we record. Status-driven
   // so every start/stop/error path is covered without touching each one.
+  // The dictation-active interlock flag (chime suppression) rides the same
+  // status-driven path.
   useEffect(() => {
-    if (status !== 'idle') acquireMic('dictation')
-    else releaseMic('dictation')
-    // Dictation-active interlock flag (chime suppression) — status-driven
-    // for the same every-path coverage as the mic arbiter.
-    setDictationActive(status !== 'idle')
-  }, [status])
+    markRunning(token, status !== 'idle')
+  }, [status, token])
 
   const stop = useCallback((discardTail = false) => {
     if (discardTail) killRef.current?.()
@@ -115,9 +137,10 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
     const attempt = ++attemptRef.current
     const s = sessionRef.current
     sessionRef.current = null
-    // The composer stops treating edits as dictation at once: a late final
-    // lands after what was typed (kept dictating, the interim would join the
-    // base and the final would double it).
+    // The composer stops treating edits as dictation at once: kept
+    // dictating, an edit's interim would join the base and the final would
+    // double it. Once the person edits, the late words drop
+    // (useDictationDraft).
     hRef.current.onActive?.(false)
     const stopped = s ? s.stop().catch(() => {}) : null
     // A plain stop keeps delivering its last words: the next attempt waits
@@ -145,10 +168,27 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
   // Unmount stops a running session too (a plain stop: its tail still lands
   // through the handlers in the draft it was dictated into; a user-stopped
   // attempt has already cleared sessionRef and is untouched).
-  useEffect(() => () => { stop(); releaseMic('dictation'); setDictationActive(false) }, [stop])
+  useEffect(() => () => {
+    stop()
+    markRunning(token, false)
+    if (runningStop === stop) runningStop = null
+  }, [stop, token])
+  useEffect(() => {
+    if (status === 'idle' && runningStop === stop) runningStop = null
+  }, [status, stop])
+  // A voice conversation that starts stops this dictation (its words kept).
+  useEffect(() => subscribeMic(() => {
+    if (micHeldBy('duplex') && sessionRef.current) stop()
+  }), [stop])
 
   const start = useCallback(async () => {
     if (sessionRef.current) return
+    // A voice conversation holds the microphone: a dictation beside it
+    // would record the room twice.
+    if (micHeldBy('duplex')) { hRef.current.onError?.(DICTATION_IN_CALL); return }
+    // One dictation at a time: the one that runs stops and keeps its words.
+    if (runningStop && runningStop !== stop) runningStop()
+    runningStop = stop
     let capability = cap
     if (!capability) {
       // A tap before the capability answered: fetch it now (a stop meanwhile
@@ -235,11 +275,11 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
       // late 'ready' attaches the mic pump and keeps feeding these handlers.
       // The user retries the mic, and two live sessions transcribe the same
       // microphone: every finalized sentence lands in the composer twice
-      // (live repro 2026-07-16: paired 60s max_seconds usage records).
-      // Note: a session stopped by the USER stays undead on purpose — its
-      // tail final (the server's stop flush) must still be delivered.
-      // stop(true) is the exception: Send already took the text, so the
-      // kill switch marks the attempt dead and the tail is dropped.
+      // (and the usage log shows paired 60s records). Note: a session
+      // stopped by the USER stays undead on purpose — its tail final (the
+      // server's stop flush) must still be delivered. stop(true) is the
+      // exception: Send already took the text, so the kill switch marks the
+      // attempt dead and the tail is dropped.
       let dead = false
       killRef.current = () => { dead = true }
       session.onPartial((t) => { if (!dead && t) { heard = true; hRef.current.onInterim?.(t) } })
@@ -293,7 +333,7 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
         // server stop-flush runs first) — often while the next session is
         // CONNECTING. Without the guard it reset status to idle and cleared
         // sessionRef, so the new session came up with a dead icon while
-        // recording in the background (live repro 2026-07-16, third window).
+        // recording in the background.
         if (sessionRef.current === session) {
           setStatus('idle'); hRef.current.onActive?.(false); sessionRef.current = null
         }
@@ -316,10 +356,9 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
         // Detached (stopped) while connecting: that early stop() may have run
         // BEFORE start() had created the mic/socket, in which case its
         // teardown was a no-op and the session just came up in the background
-        // — the second zombie window (live repro 2026-07-16: UI idle, mic
-        // recording, duplicates stacking per retry). Kill it now that its
-        // resources exist; the backend's own stopping-flag checkpoints make
-        // this belt-and-braces.
+        // — the second zombie window (UI idle, mic recording, duplicates
+        // stacking per retry). Kill it now that its resources exist; the
+        // backend's own stopping-flag checkpoints make this belt-and-braces.
         dead = true
         session.stop().catch(() => {})
         return
@@ -344,7 +383,7 @@ export function useSpeechSession(handlers: SpeechHandlers): SpeechSession {
       hRef.current.onError?.(e instanceof Error ? e.message : 'Microphone unavailable.')
       setStatus('idle'); hRef.current.onActive?.(false); sessionRef.current = null
     }
-  }, [cap, prefs, refetchCapability])
+  }, [cap, prefs, refetchCapability, stop])
 
   // A tap while a stopped dictation finishes starts the next one (it waits
   // for those last words); a tap on a live or connecting session stops it.

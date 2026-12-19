@@ -25,6 +25,7 @@ from tests.fixtures.ws_dashboard_harness import (
     sync_dispatch,
     warm_new_chat,
 )
+from tests.tasks._run_rows import set_status
 
 
 class TestBetweenTurnsFrames:
@@ -250,7 +251,7 @@ class TestTaskChatReads:
         rid = f"run-{uuid.uuid4().hex[:10]}"
         temp_db.create_run(rid, "dyn-x", slug, "scheduled", None, "go",
                            "scheduled", "agent", "user-admin")
-        temp_db.update_run(rid, status="completed", chat_id=f"task-{rid}")
+        set_status(rid, status="completed", chat_id=f"task-{rid}")
         temp_db.add_user_agent("user-viewer", slug, "editor", "test")
         sent = []
         conn = DashboardConnection.__new__(DashboardConnection)

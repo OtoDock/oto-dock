@@ -1,4 +1,4 @@
-"""How a verdict reaches people and the agent (CHECKS.md "Rendering"):
+"""How a verdict reaches people and the agent:
 the fixed template that becomes the continue reason, and the compact
 ``check_verdict`` chat event the dashboard renders as a card. Findings are
 data: every quoted text is capped and framed, never inlined raw.

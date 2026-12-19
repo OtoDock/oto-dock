@@ -17,40 +17,40 @@ from typing import TYPE_CHECKING, Any, cast
 
 import config
 from auth.providers import UserContext
-from core import placement
 from core.events import chat_writer, input_queue, turn_ending
 from core.events.common_events import ERROR, CommonEvent
+from core.events.pump_bg_monitors import arm_bg_monitors
 from core.events.stream_pump import (
+    ChatStreamPump,
     _active_pumps,
     _pending_permissions,
 )
 from core.permission_modes import ASK_MODE
 from core.session import (
     interactive_session,
+    session_closing,
     session_kind,
+    turn_holder,
     visibility as _vis,
     warmup_registry,
 )
 from core.session.background_frames import running_fields
-from core.session.session_manager import resolve_execution_path
+from core.session.session_manager import reconnecting, resolve_execution_path
 from core.session.session_state import (
     _chat_streaming_state,
-    get_session_mode,
     get_user_tz,
     set_session_user_tz,
 )
 from storage import database as task_store
 from storage.automation import run_status
 from storage.pg import run_db
-from ws import wire_events as wire
+from ws import dashboard_bind, wire_events as wire
 
 # ws/dashboard.py assembles the connection from the mixins at its end, so
 # its helpers are imported inside the functions that call them: this
 # module imports first too (tests/core/test_import_layers.py).
-from ws.dashboard_chat_text import grace_layer
 
 if TYPE_CHECKING:
-    from core.events.stream_pump import ChatStreamPump
     from core.execution_layer import ExecutionLayer
     from ws.dashboard_host import DashboardHost as _Host
 else:
@@ -260,17 +260,7 @@ class ChatResumeMixin(_Host):
         # The session the socket holds is the chat's it was on: a resume that
         # ends before it reaches this chat's own (a layer that cannot be
         # resolved, a chat a call drives, a refused slot) leaves none.
-        if cid != self.chat_id:
-            self.session_id = None
-        self.chat_id = cid
-        self.agent_name = chat["agent"]
-        # A pick made in the new-chat state (deferred for the chat that
-        # warmup would mint), or for another chat, must not follow this
-        # socket into this chat's re-warm; one made for this chat while its
-        # session was away waits for its next start.
-        if self.deferred_for != cid:
-            self.deferred_model = ""
-            self.deferred_mode = ""
+        dashboard_bind.bind(self, cid, chat["agent"], keep_session=cid == self.chat_id)
         # Resolve execution layer from the chat's stored path AND pinned
         # target, falling back to agent defaults. The pin matters: the
         # liveness/resume checks this layer serves must ask the machine the
@@ -333,15 +323,15 @@ class ChatResumeMixin(_Host):
             return
 
         if pump and not pump.is_done:
-            await self._resume_attach(cid, chat, pump, f)
+            await self._resume_attach(cid, chat, pump)
             return
 
-        if await self._resume_session(chat, old_session_id, f):
+        if await self._resume_session(chat, old_session_id):
             return
 
         await self._resume_lazy(chat, old_session_id, f)
 
-    async def _resume_gate(self, msg: dict) -> tuple[str, dict, dict[str, str], str] | None:
+    async def _resume_gate(self, msg: dict) -> tuple[str, dict, dict[str, Any], str] | None:
         """The chat the resume names, loaded and allowed: ``(cid, chat, locked,
         call_lock)``, or None after the error this sent (a deleting chat gets
         no answer). ``call_lock`` is the rule's sentence when a call holds the
@@ -376,18 +366,21 @@ class ChatResumeMixin(_Host):
         # task chat keeps its own gate and locks nothing here.
         drive_refusal = (refusal if _vis.is_shared_chat_owner(chat.get("user_sub"))
                          and not session_kind.is_task_chat_id(cid) else "")
-        locked = {"drive_refusal": drive_refusal} if drive_refusal else {}
+        locked: dict[str, Any] = {"drive_refusal": drive_refusal} if drive_refusal else {}
+        # A shared chat with a turn running: whose turn it is (the page's line).
+        if turn_for := turn_holder.line(await turn_holder.holder(chat)):
+            locked["turn_for"] = turn_for
         call_lock = refusal if refusal in (_vis.PHONE_CHAT_READ_ONLY, _vis.CALL_IN_PROGRESS) else ""
         return cid, chat, locked, call_lock
 
-    async def _resume_inflight(self, cid: str, chat: dict, locked: dict[str, str],
+    async def _resume_inflight(self, cid: str, chat: dict, locked: dict[str, Any],
                                inflight: warmup_registry.InflightWarmup) -> None:
         """A warmup still running for the chat: this socket joins it as a listener
         and replays the persisted first prompt, then the warmup's events."""
         from ws.dashboard import _CHAT_PAGE, _build_chat_restore
         await warmup_registry.attach_listener(cid, self._send)
         self._attached_warmups.add(cid)
-        await self._onto_chat(chat)
+        await dashboard_bind.onto_chat(self, chat)
         # (DB-first read): the first prompt was persisted at
         # send-time (_persist_first_prompt), so a switch-away/back or a mid-spawn
         # refresh must reload it from the DB — without this the bubble is blank
@@ -602,10 +595,10 @@ class ChatResumeMixin(_Host):
             _stale = _idle is not None and _idle > STALE_TURN_SECS
             # Event silence past the soft ceiling is NOT death: a network
             # stall on the satellite box leaves the CLI alive and working
-            # with zero stream events for many minutes (the Mode D
-            # incident — reaped at idle=505s, answer orphaned). Silence only
-            # ARMS a liveness probe; an alive process gets a long leash and
-            # is reaped only past the CLI turn ceiling.
+            # with zero stream events for many minutes (reaped at idle=505s,
+            # its answer is orphaned). Silence only ARMS a liveness probe;
+            # an alive process gets a long leash and is reaped only past the
+            # CLI turn ceiling.
             # A prompt waiting on a person is silence by design (its own
             # wait bounds it), never a wedge.
             from core.session.session_state import has_pending_prompt
@@ -647,18 +640,21 @@ class ChatResumeMixin(_Host):
                 # stopped it (the runs page must distinguish this from a user
                 # cancel) and cancel its scheduler task before the abort.
                 if _unusable and is_task_chat:
-                    from services.scheduler import scheduler as _sched
+                    from services.scheduler import lanes, scheduler as _sched
                     _rid = session_kind.run_id_of_chat(cid)
-                    _full = f"reaped by platform: {_reason}"
-                    if not _sched.platform_cancel_run(_rid, _full):
-                        def _fail_run() -> None:
-                            _run = task_store.get_run(_rid)
-                            if _run and _run.get("status") == run_status.RUNNING:
-                                task_store.update_run(
-                                    _rid, status=run_status.FAILED, error_message=_full,
-                                    completed_at=datetime.now(timezone.utc).isoformat(),
-                                )
-                        await run_db(_fail_run)
+                    logger.warning("WS dashboard resume_chat: run %s reaped by platform: %s",
+                                   _rid, _reason)
+                    if not _sched.platform_cancel_run(_rid, lanes.RUN_STALLED):
+                        # No scheduler task drives it (a person's turn on the
+                        # task chat): the one end, whose first end reports.
+                        from services.scheduler import run_end, run_recovery
+                        _run = await run_db(task_store.get_run, _rid)
+                        if _run and _run.get("status") == run_status.RUNNING:
+                            await run_end.end(
+                                _rid, run_end.failed(
+                                    lanes.RUN_STALLED, completed_at=datetime.now(timezone.utc).isoformat()),
+                                task=await run_recovery._task_of(_run), chat_id=cid,
+                                report=functools.partial(run_recovery.report_failed, _run, lanes.RUN_STALLED))
                 # A pump whose producer finished on a usable session (a
                 # self-wake turn a reload met as it ended) lingers in its
                 # cleanup: reaped quietly, its turn ended well.
@@ -679,15 +675,19 @@ class ChatResumeMixin(_Host):
                         await self.layer.prepare_resume(_wedged.session_id)
                     except Exception:
                         logger.exception("reap prepare_resume failed for chat=%s", cid)
+                    # Its slot, unless a start of the id took it inside those waits.
                     from core.concurrency import release_chat_slot
-                    release_chat_slot(_wedged.session_id)
+                    if session_closing.free(_wedged.session_id):
+                        release_chat_slot(_wedged.session_id)
+                    else:
+                        session_closing.leave_to_starts(_wedged.session_id)
             elif _stale:
                 logger.info(
                     "WS dashboard resume_chat: chat=%s stalled but process "
                     "alive (idle=%.0fs) — leaving the turn to recover", cid, _idle
                 )
 
-    async def _resume_history(self, cid: str, chat: dict, r: _ResumeRows, locked: dict[str, str],
+    async def _resume_history(self, cid: str, chat: dict, r: _ResumeRows, locked: dict[str, Any],
                               f: _ResumeFacts, call_lock: str) -> tuple["ChatStreamPump | None", bool, str]:
         """The history frame: the pump re-read after the reap, the rows above a
         live pump's cutoff withheld, the view-only notice first on an externally
@@ -798,132 +798,60 @@ class ChatResumeMixin(_Host):
             self._history_floors = (cid, new_floors)
         return pump, view_only_external, kind
 
-    async def _resume_attach(self, cid: str, chat: dict, pump, f: _ResumeFacts) -> None:
+    async def _resume_attach(self, cid: str, chat: dict, pump) -> None:
         """A live pump on the chat: the slot confirmed, warmup_ready and the queue
         snapshot sent, the attach promised to the pump loop."""
-        # Confirm the concurrency slot (idempotent for a tracked session;
-        # the reconciler may have dropped one), using the chat's pinned
-        # target so a REMOTE session stays off the local ceiling G.
-        from core.concurrency import acquire_chat_slot
-        adm = await acquire_chat_slot(
-            pump.session_id, target=chat.get("execution_target") or placement.LOCAL,
-            execution_path=chat.get("execution_path"),
-            user_sub=None if self._view_only else self.user_sub,
-            per_user_cap=False,
-        )
-        if not adm:
-            await self._send_error(cast("str", adm.user_message))
+        if not await self._visit_live(chat, pump.session_id, pump=pump):
             return
-        self.session_id = pump.session_id
-        # Refresh session's user_tz from this user's last client_info —
-        # handles the WS-reconnect case where session was originally
-        # warmed up before any client_info had arrived.
-        _user_default_tz = get_user_tz(self.user_sub)
-        if _user_default_tz and not self._view_only:
-            set_session_user_tz(self.session_id, _user_default_tz)
-        await self._send({
-            "type": wire.WARMUP_READY,
-            "session_id": self.session_id,
-            "chat_id": self.chat_id,
-            "mode": f.perm_mode,
-            "model": f.chat_model,
-            "execution_path": f.effective_exec_path,
-            **(await run_db(self._target_mismatch_fields, self.chat_id)),
-        })
-        # Resync any reload-persisted queuedMessages on the
-        # client against the pump's actual queue. Backend is the source
-        # of truth; without this a reload mid-streaming would show
-        # stale entries (we might have missed a queue_sent during the
-        # disconnect).
-        await self._send(await self._queue_snapshot(pump))
         # live_state is sent from _stream_via_pump AFTER attach() to avoid race
         self.promised_pump_chat = cid  # consumed by _enter_pump_loop
         self._resume_cards = pump
         logger.info("WS dashboard: active pump found for chat=%s, will attach", self.chat_id)
 
-    async def _resume_session(self, chat: dict, old_session_id: str | None, f: _ResumeFacts) -> bool:
+    async def _resume_session(self, chat: dict, old_session_id: str | None) -> bool:
         """The chat's session still alive: a PTY session re-attached as a viewer,
         a headless or grace-held one re-admitted. True when this answered the
         resume (the slot refusal's error included), so no lazy frame follows."""
+        # Live INTERACTIVE session (PTY) — re-attach the viewer, under whatever
+        # id the chat's terminal runs. Checked before the headless
+        # is_session_alive (PTY sessions aren't in the layer registry).
+        isess = interactive_session.find_live_for_chat(chat["id"])
+        if isess is not None:
+            await self._visit_live(chat, isess.session_id, terminal=isess,
+                                   on_refused=dashboard_bind.TERMINAL_WITHOUT_ROOM)
+            # Client attaches the PTY viewer via pty_attach (see _dispatch).
+            return True
         # Try to reconnect to existing session
         if old_session_id:
-            # Live INTERACTIVE session (PTY) — re-attach the viewer. Checked
-            # before the headless is_session_alive (PTY sessions aren't in the
-            # layer registry).
-            isess = interactive_session.get(old_session_id)
-            if isess is not None and isess.alive:
-                from core.concurrency import acquire_chat_slot
-                # Live session's target → a REMOTE interactive re-attach is a no-op.
-                await acquire_chat_slot(old_session_id, target=isess.target,
-                                        user_sub=None if self._view_only else self.user_sub,
-                                        per_user_cap=False)
-                self.session_id = old_session_id
-                _user_default_tz = get_user_tz(self.user_sub)
-                if _user_default_tz and not self._view_only:
-                    set_session_user_tz(self.session_id, _user_default_tz)
-                await self._send({
-                    "type": wire.WARMUP_READY,
-                    "session_id": self.session_id,
-                    "chat_id": self.chat_id,
-                    "mode": get_session_mode(old_session_id) or f.perm_mode,
-                    "model": f.chat_model,
-                    "execution_path": f.effective_exec_path,
-                    "interactive": True,
-                    # Live turn state at attach — same reconciliation as the
-                    # warmup re-attach path: the chat_history sent above makes
-                    # the client reset this chat to 'ready' (expecting a pump
-                    # live_state that interactive sessions never send), so
-                    # without this field visiting a mid-turn chat killed its
-                    # sidebar live state for good (broadcasts are
-                    # transition-only; finishWarmup maps True → streaming).
-                    "turn_open": isess.turn_open,
-                    **(await run_db(self._target_mismatch_fields, self.chat_id)),
-                })
-                await self._send(await self._queue_snapshot())
-                await self._send_engine_prompts()
-                # Client attaches the PTY viewer via pty_attach (see _dispatch).
-                return True
             # A machine in its reconnect grace is coming back: its session
             # stays the chat's (a turn sent meanwhile waits for it).
             if self.layer and (
                     await self.layer.is_session_alive(old_session_id)
-                    or grace_layer(old_session_id, self.layer).is_session_grace_held(
-                        old_session_id)):
-                # Confirm the concurrency slot (idempotent for a tracked
-                # session), using the chat's pinned target so a REMOTE session
-                # stays off G.
-                from core.concurrency import acquire_chat_slot
-                adm = await acquire_chat_slot(
-                    old_session_id, target=chat.get("execution_target") or placement.LOCAL,
-                    execution_path=chat.get("execution_path"),
-                    user_sub=None if self._view_only else self.user_sub,
-                    per_user_cap=False,
-                )
-                if not adm:
-                    await self._send_error(cast("str", adm.user_message))
-                    return True
-                self.session_id = old_session_id
-                # Refresh session's user_tz from this user's last client_info.
-                _user_default_tz = get_user_tz(self.user_sub)
-                if _user_default_tz and not self._view_only:
-                    set_session_user_tz(self.session_id, _user_default_tz)
-                live_mode = get_session_mode(old_session_id) or f.perm_mode
-                await self._send({
-                    "type": wire.WARMUP_READY,
-                    "session_id": self.session_id,
-                    "chat_id": self.chat_id,
-                    "mode": live_mode,
-                    "model": f.chat_model,
-                    "execution_path": f.effective_exec_path,
-                    "interactive": False,
-                    **(await run_db(self._target_mismatch_fields, self.chat_id)),
-                })
-                # No active pump: the chat's queue. Emit so the client
-                # clears any reload-persisted stale entries.
-                await self._send(await self._queue_snapshot())
-                await self._send_engine_prompts()
+                    or reconnecting(old_session_id)):
+                await self._visit_live(chat, old_session_id)
                 return True
         return False
+
+    async def _visit_live(self, chat: dict, session_id: str, *, terminal=None, pump=None,
+                          on_refused: str = dashboard_bind.REFUSE) -> bool:
+        """``adopt_live_session`` for a visit. With it the session takes this
+        person's time zone (one warmed up before any client_info came has
+        none), and the page its chips and its cards. A send and a warm-up
+        never send the queue: the page replaces its chips by it, and the
+        message just sent is in no queue yet. The cards of a turn go out
+        after its attach's live_state, which repaints the chat."""
+        if not await dashboard_bind.adopt_live_session(
+                self, chat, session_id, terminal=terminal, pump=pump, on_refused=on_refused):
+            return False
+        zone = get_user_tz(self.user_sub)
+        if zone and not self._view_only:
+            set_session_user_tz(session_id, zone)
+        # The server's queue is the one that counts: a page that reloaded
+        # while a turn ran may have missed a message that went out.
+        await self._send(await self._queue_snapshot(pump))
+        if pump is None:
+            await self._send_engine_prompts()
+        return True
 
     async def _resume_lazy(self, chat: dict, old_session_id: str | None, f: _ResumeFacts) -> None:
         """No session: a stale permission prompt of the old one saved as rejected,
@@ -983,3 +911,64 @@ class ChatResumeMixin(_Host):
             "chat=%s, agent=%s — will warmup on first message",
             self.chat_id, self.agent_name
         )
+
+
+class ChatTurnTailMixin(_Host):
+    """What a turn's stream reads around its pump: a task chat's live sibling
+    pump, and the background monitors armed at a turn's end. The stream's own
+    mixin (``ws/dashboard_chat_stream.py``) takes it as its base."""
+
+    def _find_task_pump(self) -> ChatStreamPump | None:
+        """For multi-turn task chats, find an active pump on any related run.
+
+        Multi-turn delegates share a session_id but each turn has its own
+        chat_id (task-{runId}). The user views the first run's chat, but the
+        active pump may be on a later turn's chat_id.
+        """
+        if not session_kind.is_task_chat_id(self.chat_id):
+            return None
+        run_id = session_kind.run_id_of_chat(self.chat_id)
+        run = task_store.get_run(run_id)
+        if not run or not run.get("session_id"):
+            return None
+        related = task_store.list_runs(limit=50, session_id=run["session_id"])
+        for r in related:
+            if r.get("chat_id") and r["chat_id"] != self.chat_id:
+                p = _active_pumps.get(r["chat_id"])
+                if p and not p.is_done:
+                    return p
+        return None
+
+    def _ensure_bg_monitor(self,
+        session: str | None = None,
+        chat: str | None = None,
+        layer_: "ExecutionLayer | None" = None,
+    ) -> None:
+        """Launch the background monitors for a session's pending cohorts
+        (``arm_bg_monitors``, idempotent via the monitors' per-session guards).
+        Defaults to the connection's VIEWED session/chat/layer (turn-end +
+        reconnect); a headless server turn passes its own explicit (session,
+        chat, layer) so a backgrounded review/synthesis turn on a non-viewed
+        chat still gets its review nudge."""
+        arm_bg_monitors(layer_ or self.layer, session or self.session_id,
+                        chat or self.chat_id)
+
+    # Per-chat live-dot broadcasts (chat_status) are emitted by the PUMP itself
+    # on every turn start/end — viewed, detached, or headless — via
+    # notification_manager.broadcast_chat_status. No per-connection emission
+    # needed here anymore.
+
+    async def _arm_bg_monitor_after(self,
+        pump: ChatStreamPump, sid: str, cid: str, lyr,
+    ) -> None:
+        """Await a pump's completion, then arm the bg-agent/command monitors for
+        its (session, chat, layer). Spawned by _start_new_stream for EVERY turn
+        (non-blocking), so a turn that leaves background subagents or commands
+        running gets its badges cleared + review nudge even when the viewer
+        detached mid-turn. Awaiting the pump task (not the turn's last event)
+        matters: it completes only after the producer's finally ran, which is
+        where Codex registers bg sub-agents that outlive the turn — checking
+        has_pending any earlier can miss them (``arm_bg_monitors_after``)."""
+        from core.events.pump_bg_monitors import arm_bg_monitors_after
+        await arm_bg_monitors_after(pump, lyr or self.layer, sid or self.session_id,
+                                    cid or self.chat_id)

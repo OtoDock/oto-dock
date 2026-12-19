@@ -1,0 +1,121 @@
+[
+ {
+  "agents": {
+   "owned_alive": [],
+   "pending": [
+    "ag-1",
+    "ag-2",
+    "ag-3"
+   ]
+  },
+  "commands": {
+   "pending": [
+    "sh-1",
+    "sh-2"
+   ],
+   "unsurfaced": []
+  },
+  "is_snapshot": false,
+  "pump": [],
+  "step": "not a system frame"
+ },
+ {
+  "agents": {
+   "owned_alive": [],
+   "pending": [
+    "ag-1",
+    "ag-2",
+    "ag-3"
+   ]
+  },
+  "commands": {
+   "pending": [
+    "sh-1",
+    "sh-2"
+   ],
+   "unsurfaced": []
+  },
+  "is_snapshot": false,
+  "pump": [],
+  "step": "another system frame"
+ },
+ {
+  "agents": {
+   "owned_alive": [
+    "ag-done",
+    "sh-own"
+   ],
+   "pending": [
+    "ag-1"
+   ]
+  },
+  "commands": {
+   "pending": [
+    "sh-2"
+   ],
+   "unsurfaced": [
+    "sh-1"
+   ]
+  },
+  "is_snapshot": true,
+  "pump": [
+   [
+    "push",
+    "char-chat",
+    {
+     "tool_use_id": "tu-a2",
+     "type": "bg_agent_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "completed",
+     "tool_use_id": "tu-c1",
+     "type": "bg_command_done"
+    }
+   ]
+  ],
+  "step": "a snapshot"
+ },
+ {
+  "agents": {
+   "owned_alive": [],
+   "pending": []
+  },
+  "commands": {
+   "pending": [],
+   "unsurfaced": [
+    "sh-1",
+    "sh-2"
+   ]
+  },
+  "is_snapshot": true,
+  "pump": [
+   [
+    "push",
+    "char-chat",
+    {
+     "tool_use_id": "tu-a1",
+     "type": "bg_agent_done"
+    }
+   ],
+   [
+    "push",
+    "char-chat",
+    {
+     "status": "completed",
+     "tool_use_id": "tu-c2",
+     "type": "bg_command_done"
+    }
+   ]
+  ],
+  "step": "an empty snapshot"
+ },
+ {
+  "is_snapshot": true,
+  "pump": [],
+  "step": "a session with no registries"
+ }
+]

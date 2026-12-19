@@ -3,7 +3,7 @@
   "server_name": "display",
   "label": "Display",
   "description": "Display images, files, audio, video, and URLs in chat",
-  "version": "1.21.1",
+  "version": "1.24.1",
   "category": "core",
 
   "server": {
@@ -26,16 +26,19 @@
 
   "tool_arg_paths": {
     "display_images": {
-      "images[*].source": { "mode": "read" }
+      "images[*].source": { "mode": "read", "web_address": true }
     },
     "send_file": {
       "path": { "mode": "read" }
     },
     "display_video": {
-      "source": { "mode": "read" }
+      "source": { "mode": "read", "web_address": true }
     },
     "display_audio": {
-      "source": { "mode": "read" }
+      "source": { "mode": "read", "web_address": true }
+    },
+    "display_ui": {
+      "save_path": { "mode": "read", "optional": true, "relative_anchor": "workspace" }
     }
   },
 
@@ -60,6 +63,10 @@
     "default_tier": "standard",
     "rules": [
       {
+        "tool": "display_ui",
+        "tier": "open"
+      },
+      {
         "tool": "display_*",
         "tier": "open"
       },
@@ -70,6 +77,30 @@
       {
         "tool": "list_apps",
         "tier": "open"
+      },
+      {
+        "tool": "deploy_app",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "import_app",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "pin_app",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "purge_app",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "rollback_app",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "unpin_app",
+        "tier": "sensitive"
       }
     ]
   },

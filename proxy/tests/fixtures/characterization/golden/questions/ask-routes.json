@@ -11,6 +11,7 @@
    {
     "body": "Waiting for your answer",
     "chat_id": "chat-q-idle",
+    "still_due": null,
     "title": "questions-agent needs your input",
     "user_sub": "user-admin"
    }
@@ -94,6 +95,7 @@
    {
     "body": "Waiting for your answer",
     "chat_id": "chat-q-meeting",
+    "still_due": null,
     "title": "questions-agent needs your input",
     "user_sub": "user-admin"
    }

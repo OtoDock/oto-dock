@@ -33,10 +33,11 @@ from . import compute_link
 from .lifecycle_update import (
     _finalize_post_update_state,
     _self_uninstall_and_exit,
-    _self_update_and_restart,
     claim_update,
-    release_update,
+    update_settled,
 )
+from .run_once import RunOnce
+from .ws_frames import WsFramesMixin, _apply_update
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -237,6 +238,10 @@ def _notsent_lowat_option() -> int | None:
 # BLOCKS the producer when full (the PTY reader pauses → the TUI's write() blocks)
 # rather than dropping the oldest — a dropped byte would corrupt the xterm stream.
 _PTY_LANE_SIZE = 256
+# The frames the platform takes twice without harm: one in the writer's hands
+# when the link dies goes first again on its lane, never lost (an answer, a
+# turn's end, a terminal's exit code).
+_PUT_BACK_AT_A_DROP = frozenset({"ack", "turn_ended", "pty_exit"})
 
 
 def _get_system_load() -> dict:
@@ -352,7 +357,6 @@ _SPAWNED_FRAMES: dict[str, tuple[str, bool]] = {
     "check_session_process": ("check_session_process", True),
     "resume_session_stream": ("resume_session_stream", True),
     "request_manifest": ("request_manifest", True),
-    "file_push": ("file_push", True),
     # Cheap cache-revalidation probe (0.5.95+) — replies as
     # a command ack; validation mirrors file_pull.
     "file_stat": ("file_stat", True),
@@ -361,7 +365,7 @@ _SPAWNED_FRAMES: dict[str, tuple[str, bool]] = {
     "session_files_retention": ("session_files_retention", True),
     "sync_mcps": ("sync_mcps", True),
     "sync_mcps_verify": ("sync_mcps_verify", True),
-    # An app step (proxy APPS.md "Steps", 0.5.122): its own
+    # An app step (0.5.122): its own
     # task, so a long script never blocks the loop.
     "step_run": ("step_run", True),
     "app_server_start": ("app_server_start", True),
@@ -370,17 +374,7 @@ _SPAWNED_FRAMES: dict[str, tuple[str, bool]] = {
 }
 
 
-async def _apply_update(msg: dict) -> None:
-    """The update ``claim_update`` took for ``msg``, released when the apply
-    comes back without the exit it ends in (a failed extract, a failed venv),
-    so a later push can apply."""
-    try:
-        await _self_update_and_restart(msg)
-    finally:
-        release_update()
-
-
-class SatelliteWSClient:
+class SatelliteWSClient(WsFramesMixin):
     """WebSocket client that connects to the platform and routes messages.
 
     Uses a writer-task send queue so multiple coroutines can safely enqueue
@@ -436,6 +430,8 @@ class SatelliteWSClient:
         # monotonic), None when it said nothing. Cleared at each sign-in.
         self.platform_back_by: float | None = None
         self._fingerprint_task: asyncio.Task | None = None
+        # The commands this process took that the platform may send again.
+        self._run_once = RunOnce()
 
     def platform_hold_s(self) -> int:
         """Seconds left of the time the platform said it would be away, 0
@@ -526,6 +522,9 @@ class SatelliteWSClient:
                 await self._resume_event.wait()
                 self._resume_event.clear()
                 backoff = _RECONNECT_BACKOFF_BASE
+            # No sign-in while an update applies here: it runs beside the
+            # program, which signs in again once it ended.
+            await update_settled()
             writer_task: asyncio.Task | None = None
             heartbeat_task: asyncio.Task | None = None
             signed_in_at: float | None = None
@@ -618,13 +617,10 @@ class SatelliteWSClient:
                 # triggering restart, the next reconnect attempt will
                 # just see the same mismatch and re-receive the update.
                 if e.code == 4007:
-                    logger.info(
-                        "Update in progress (4007). "
-                        "Awaiting systemd restart with new code."
-                    )
-                    await asyncio.sleep(5.0)
-                    # Fall through to normal reconnect loop in case the
-                    # update task failed; the proxy will retry the push.
+                    # The loop's head waits for the update to end
+                    # (``update_settled``): a failed one signs in again on
+                    # this version, and the proxy offers it again.
+                    logger.info("Update in progress (4007). Waiting for the restart with the new code.")
             except (ConnectionError, OSError) as e:
                 logger.warning("WS connection error: %s", e)
             except Exception:
@@ -698,6 +694,16 @@ class SatelliteWSClient:
                 if stopped or purged:
                     logger.info("Stopped %d file pull(s), purged %d bulk frame(s) on disconnect",
                                 stopped, purged)
+                # Nothing that came on the link that ended changes the disk:
+                # the pushes and deletes not begun are dropped, the one in
+                # work is asked right before its commit.
+                try:
+                    dropped = self.sm.drop_pushes()
+                except Exception:
+                    logger.exception("drop_pushes failed")
+                    dropped = 0
+                if dropped:
+                    logger.info("Gave up %d file push(es) on disconnect", dropped)
 
             # If we were paused (the WS close above was deliberate), skip
             # the backoff sleep and let the top-of-loop gate park us.
@@ -773,6 +779,7 @@ class SatelliteWSClient:
         the network). If the queue is full (sustained disconnect with high
         send volume), drops the oldest message and logs a WARNING.
         """
+        self._run_once.note(msg)
         try:
             self._send_queue.put_nowait(msg)
         except asyncio.QueueFull:
@@ -906,6 +913,25 @@ class SatelliteWSClient:
             lane.put_nowait(frame)
         return dropped
 
+    def _put_first(self, lane: asyncio.Queue, frame: dict) -> None:
+        """Put ``frame`` at the head of ``lane``, the others behind it in
+        their order. Nothing awaits in between, as in ``_drop_from``. A full
+        lane loses its last frame."""
+        rest = []
+        while True:
+            try:
+                rest.append(lane.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        lane.put_nowait(frame)
+        for queued in rest:
+            try:
+                lane.put_nowait(queued)
+            except asyncio.QueueFull:
+                logger.warning("A lane is full: %s dropped behind a frame put first",
+                               queued.get("type") if isinstance(queued, dict) else "?")
+        self._send_wakeup.set()
+
     def _lanes_empty(self) -> bool:
         return (self._send_queue.empty() and self._pty_send_queue.empty()
                 and self._bulk_send_queue.empty())
@@ -935,9 +961,12 @@ class SatelliteWSClient:
         On send failure: requeue to the SAME lane (slight reorder accepted over
         loss) then exit — the outer connect_forever loop reconnects and a fresh
         writer drains the persisted lanes. Once the socket is closing it takes
-        no frame at all (``_link_open``).
+        no frame at all (``_link_open``). A frame of ``_PUT_BACK_AT_A_DROP`` in
+        its hands when the connect loop cancels it, or whose send returned on a
+        socket being lost, goes back first on its lane.
         """
         pty_run = 0
+        in_hand: tuple[asyncio.Queue, dict] | None = None
         try:
             while True:
                 if not self._link_open():
@@ -970,9 +999,11 @@ class SatelliteWSClient:
                     pty_run = pty_run + 1 if lane is self._pty_send_queue else 0
                 if not isinstance(msg, dict):
                     continue
+                in_hand = (lane, msg)
                 try:
                     await self._ws.send(json.dumps(msg))
                 except (ConnectionClosed, ConnectionError) as e:
+                    in_hand = None
                     logger.warning(
                         "writer_loop send failed (%s); requeueing %s",
                         e, msg.get("type"),
@@ -986,13 +1017,27 @@ class SatelliteWSClient:
                         )
                     return
                 except Exception:
+                    in_hand = None
                     logger.exception(
                         "writer_loop unexpected error sending %s",
                         msg.get("type"),
                     )
                     return
+                if not self._link_open():
+                    self._put_back(lane, msg)
+                    return
+                in_hand = None
         except asyncio.CancelledError:
+            if in_hand is not None:
+                self._put_back(*in_hand)
             return
+
+    def _put_back(self, lane: asyncio.Queue, msg: dict) -> None:
+        """A frame the link may not have carried goes first on its lane again
+        when the platform takes it twice without harm; any other is not sent
+        twice."""
+        if msg.get("type") in _PUT_BACK_AT_A_DROP:
+            self._put_first(lane, msg)
 
     @property
     def _takes_no_code(self) -> bool:
@@ -1103,12 +1148,19 @@ class SatelliteWSClient:
             # the sign-in is admitted on a report.
             caps.update(compute_link.claims(self.config))
         caps.update(memory_guard.frame_fields(self._compute))
+        # This process runs a command id once (``RunOnce``): the platform
+        # sends a command held at a drop again only to the same process.
+        from ..sessions import alive_report
+        caps["runs_once"] = alive_report._BOOT
         auth_msg = {
             "type": "auth",
             "machine_id": self.config.machine_id,
             "machine_secret": self.config.machine_secret,
             "capabilities": caps,
             "satellite_version": SATELLITE_VERSION,
+            # This computer's time: the platform reads its clock from the
+            # sign-in, before any step of it runs.
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         # Direct send (writer task not started yet).
         await self._ws.send(json.dumps(auth_msg))
@@ -1211,7 +1263,7 @@ class SatelliteWSClient:
 
         # Cache the satellite-host policy locally so
         # we can re-validate satellite_host file writes/reads in
-        # _apply_satellite_host_push / file_pull. Defense in depth — if
+        # the host path's push (pushed_files) / file_pull. Defense in depth — if
         # the proxy is compromised and sends us a write to /etc/sudoers,
         # we reject locally based on our own copy of allow_full_fs even
         # if the proxy's policy_v2 module would have admitted it. The
@@ -1307,26 +1359,6 @@ class SatelliteWSClient:
             except Exception:
                 logger.exception("Error handling %s", msg_type)
 
-    # The frames the loop answers itself, before it reads the next one: the
-    # client's method for each.
-    _INLINE_FRAMES = {
-        "policy_update": "_frame_policy_update",
-        "file_pull": "_frame_file_pull",
-        "file_pull_cancel": "_frame_file_pull_cancel",
-        "session_move": "_frame_session_move",
-        "mcp_gateway_token": "_frame_gateway",
-        "mcp_gateway_wipe": "_frame_gateway",
-        "uninstall": "_frame_uninstall",
-        "update_required": "_frame_update_required",
-        "local_session_opened": "_frame_local_session_reply",
-        "local_session_error": "_frame_local_session_reply",
-        "local_session_listed": "_frame_local_session_reply",
-        "http_response": "_frame_http_response",
-        "http_response_chunk": "_frame_http_response",
-        "pong": "_frame_pong",
-        "platform_stopping": "_frame_platform_stopping",
-    }
-
     async def _dispatch_frame(self, msg_type, msg: dict) -> None:
         """One platform frame: its work started as a task of its own, or
         answered here. A type that is not a string is unknown, as no frame
@@ -1335,6 +1367,9 @@ class SatelliteWSClient:
             if self._compute and (compute_link.refuses(self.config, msg_type)
                                   or not credential_exit.takes_gateway_frame(msg_type, msg)):
                 await self._refuse_on_compute(msg_type, msg)
+                return
+            if not self._run_once.first(msg_type, msg.get("command_id")):
+                self._answer_again(msg_type, msg)
                 return
             spawned = _SPAWNED_FRAMES.get(msg_type)
             if spawned is not None:
@@ -1348,141 +1383,18 @@ class SatelliteWSClient:
                 return
         logger.debug("Unknown message type: %s", msg_type)
 
-    async def _frame_policy_update(self, msg: dict) -> None:
-        # Live policy refresh (admin / user toggled allow_full_fs or
-        # device_grants from the dashboard). Stores into the same
-        # local cache used at auth time so subsequent satellite_host
-        # writes/reads + device-tool calls re-check the new policy.
-        from ..host.satellite_policy import set_policy
-        set_policy(msg.get("policy") or {})
-        logger.info("Policy updated: %s", msg.get("policy"))
-
-    async def _frame_file_pull(self, msg: dict) -> None:
-        # Registered here, not at the task's first step: a cancel
-        # read in the same batch as its pull must find it.
-        task = spawn(self.sm.file_pull(msg, self), name="file_pull", owner="link")
-        rid = msg.get("request_id", "")
-        if rid:
-            self.sm._pulls[rid] = task
-            task.add_done_callback(
-                lambda t, rid=rid: self.sm._pulls.pop(rid, None)
-                if self.sm._pulls.get(rid) is t else None)
-
-    async def _frame_session_move(self, msg: dict) -> None:
-        # The session move (0.5.156). A pull is registered before the next
-        # frame is read, as a file_pull is; a pushed chunk is written before
-        # any await (the chunks arrive in order and must be written in
-        # order); the other ops run as tasks of their own.
-        from ..sessions import session_move as mv
-        op = msg.get("op")
-        if op == mv.OP_PULL:
-            task = spawn(self.sm.session_move_pull(msg, self), name="session_move_pull", owner="link")
-            rid = msg.get("request_id", "")
-            if rid:
-                self.sm._pulls[rid] = task
-                task.add_done_callback(
-                    lambda t, rid=rid: self.sm._pulls.pop(rid, None)
-                    if self.sm._pulls.get(rid) is t else None)
-        elif op == mv.OP_PUSH:
-            await self.enqueue_send(self.sm.session_move_push(msg))
-        else:
-            spawn(self.sm.session_move(msg, self), name="session_move", owner="link")
-
-    async def _frame_file_pull_cancel(self, msg: dict) -> None:
-        # The platform gave up on a pull (0.5.137): stop producing.
-        self.sm.file_pull_cancel(msg, self)
-
-    async def _frame_gateway(self, msg: dict) -> None:
-        # The credential gateway: a vendor token for a session,
-        # pushed before its spawn and renewed under its lease, or
-        # the wipe at the session's close. Handled inline so a push
-        # that precedes the spawn frame lands first; acknowledged
-        # so the proxy repeats a push the link dropped.
-        if self.tunnel is not None:
-            if msg["type"] == "mcp_gateway_token":
-                ok = self.tunnel.gateway.table.push(msg)
-            else:
-                self.tunnel.gateway.table.wipe(msg)
-                ok = True
-        else:
-            ok = False
-        if msg.get("command_id"):
-            await self.enqueue_send({
-                "type": "ack", "command_id": msg["command_id"],
-                "status": "ok" if ok else "error",
-                **({} if ok else {"error": "gateway unavailable or frame incomplete"}),
-            })
-
-    async def _frame_uninstall(self, msg: dict) -> None:
-        if self._takes_no_code:
-            # Code and the end of the install never come over a
-            # plaintext link: refused, said once.
-            self._log_insecure_refusal("uninstall")
+    def _answer_again(self, msg_type: str, msg: dict) -> None:
+        """A command this process took, sent again by the platform after a
+        drop: its answer goes again, first on the control lane, since the
+        turn's own events queued behind it would fill the session's queue on
+        the platform before anybody read it. While the first still runs,
+        nothing: its answer comes when it ends."""
+        answer = self._run_once.answer(msg.get("command_id"))
+        if answer is None:
+            logger.info("A %s sent again is still running: it is not run twice", msg_type)
             return
-        # Platform asked us to self-uninstall (admin/user
-        # deleted the remote machine from the dashboard). Run
-        # the uninstall script and exit cleanly.
-        logger.info("Received uninstall command — self-cleaning")
-        spawn(_self_uninstall_and_exit(), name="uninstall", owner="link")
-
-    async def _frame_update_required(self, msg: dict) -> None:
-        if self._takes_no_code:
-            self._log_insecure_refusal("update_required")
-            return
-        # Auto-update: platform pushed a fresh
-        # satellite tarball. Apply it atomically, restart
-        # via systemd, the new code reconnects on the new
-        # version. WS close 4007 is sent right after this
-        # message by the proxy.
-        refused = claim_update(msg)
-        if refused:
-            # The version running here, or a second push while one applies
-            # (an older platform, a script, a replayed frame): read, so
-            # answered, and dropped.
-            logger.info("Update to %s not applied: %s", msg.get("target_version", "?"), refused)
-            await self._acknowledge_update(msg)
-            return
-        logger.info(
-            "Received update_required %s → %s — applying",
-            msg.get("previous_version", "?"),
-            msg.get("target_version", "?"),
-        )
-        # Say the push arrived before applying it (the update
-        # task blocks this loop while it unpacks, then exits):
-        # the proxy counts a rollback only for a delivered push.
-        try:
-            await self._acknowledge_update(msg)
-        except BaseException:
-            release_update()
-            raise
-        spawn(_apply_update(msg), name="update", owner="link")
-
-    async def _frame_local_session_reply(self, msg: dict) -> None:
-        # otodock-CLI: response to our local_session_open / _list request.
-        fut = self._local_session_futures.pop(msg.get("request_id", ""), None)
-        if fut is not None and not fut.done():
-            fut.set_result(msg)
-
-    async def _frame_http_response(self, msg: dict) -> None:
-        # Tunneled HTTP response — synchronous dispatch into
-        # the matching pending stream's queue. Fast; no upstream
-        # call from the satellite side.
-        if self.tunnel is not None:
-            self.tunnel.dispatch_response(msg)
-
-    async def _frame_pong(self, msg: dict) -> None:
-        """The heartbeat's answer: nothing to do."""
-
-    async def _frame_platform_stopping(self, msg: dict) -> None:
-        """The platform is about to stop and says for how long at most
-        (0.5.170): the local link then tells a held call how long to hold
-        (``hold_s`` on its 502 and 503). 0 takes an earlier frame back.
-        Anything but an integer from 0 to 3600 is ignored."""
-        raw = msg.get("back_within_s")
-        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= 3600:
-            return
-        self.platform_back_by = time.monotonic() + raw if raw else None
-        logger.info("The platform says it stops for up to %d s", raw)
+        self._put_first(self._send_queue, answer)
+        logger.info("A %s sent again: its answer goes again", msg_type)
 
     async def _heartbeat_loop(self) -> None:
         """Send heartbeat every 20s with system load info.

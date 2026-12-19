@@ -1,5 +1,5 @@
-import { type JSX, useLayoutEffect, useRef, useState } from 'react'
-import MarkdownContent from './MarkdownContent'
+import { type JSX, useState } from 'react'
+import MarkdownContent from './markdown/MarkdownContent'
 import ImageLightbox, { type LightboxImage } from './media/ImageLightbox'
 import ToolActivity from './ToolActivity'
 import ThinkingBlock, { NoteBlock } from './ThinkingBlock'
@@ -8,8 +8,9 @@ import SubagentInfo from './SubagentInfo'
 import BgCommandInfo from './BgCommandInfo'
 import DelegateTaskInfo, { DelegateResultFiles } from './DelegateTaskInfo'
 import CheckVerdictCard from './checks/CheckVerdictCard'
-import WrapupCard from './WrapupCard'
+import WrapupCard from './cards/WrapupCard'
 import SystemEvent from './SystemEvent'
+import ToolJobLine from './ToolJobLine'
 import ImageGallery from './media/ImageGallery'
 import VideoPlayer from './media/VideoPlayer'
 import AudioPlayer from './media/AudioPlayer'
@@ -18,137 +19,75 @@ import DisplayFile from './media/DisplayFile'
 import DocumentCard from './media/DocumentCard'
 import UiArtifact from './media/UiArtifact'
 import PlanView from './plan/PlanView'
-import QuestionDialog from './QuestionDialog'
-import SettingCard from './SettingCard'
-import ActionCard from './ActionCard'
-import ListCard from './ListCard'
-import SearchHighlight from './SearchHighlight'
+import QuestionDialog from './plan/QuestionDialog'
+import SettingCard from './cards/SettingCard'
+import ActionCard from './cards/ActionCard'
+import ListCard from './cards/ListCard'
+import SearchHighlight from './markdown/SearchHighlight'
 
 import type { MessageBlock } from './types'
 import type { BgCommandPair } from '../../lib/messageBlocks'
-import PlanReviewCard from './PlanReviewCard'
-import { FILE_ICON_PATH, FOLDER_ICON_PATH } from './attachmentIcons'
+import PlanReviewCard from './plan/PlanReviewCard'
+import { FILE_ICON_PATH, FOLDER_ICON_PATH } from './media/attachmentIcons'
 import { useSearch } from '../../contexts/useSearch'
+import { countFinds } from '../../lib/chat/findMatcher'
+import FoldedText, { type Fold } from './FoldedText'
 import { BG_COMMAND_BLOCK } from '../../lib/kinds/block'
+import { imageModelLabel } from '../../lib/media/imageModelLabel'
 import { CARD } from '../ui/classes'
+import { linkifyParts } from '../../lib/linkify'
 
-// URL regex for linkifying plain text (user messages)
-const URL_RE = /https?:\/\/[^\s<>)"'\]]+/g
-
+/** A person's text with its typed web addresses as links, by the one rule
+ *  of `lib/linkify`; the plain parts carry find-in-chat's highlight. */
 function linkifyText(text: string, matchIdPrefix?: string, matchOrder?: number): (string | JSX.Element)[] {
-  const parts: (string | JSX.Element)[] = []
-  let last = 0
-  let match: RegExpExecArray | null
   let segIdx = 0
-  URL_RE.lastIndex = 0
-  while ((match = URL_RE.exec(text)) !== null) {
-    if (match.index > last) {
-      const seg = text.slice(last, match.index)
-      if (matchIdPrefix && matchOrder != null) {
-        parts.push(<SearchHighlight key={`s${segIdx}`} text={seg} matchId={`${matchIdPrefix}-s${segIdx}`} order={matchOrder} inUserBubble />)
-      } else {
-        parts.push(seg)
-      }
-      segIdx++
+  let at = 0
+  return linkifyParts(text).map((p) => {
+    const key = at
+    at += p.text.length
+    if ('url' in p) {
+      return (
+        <a
+          key={key}
+          href={p.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2 opacity-90 hover:opacity-100 break-all"
+        >
+          {p.text}
+        </a>
+      )
     }
-    const url = match[0]
-    parts.push(
-      <a
-        key={match.index}
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="underline underline-offset-2 opacity-90 hover:opacity-100 break-all"
-      >
-        {url}
-      </a>
-    )
-    last = match.index + url.length
-  }
-  if (last < text.length) {
-    const seg = text.slice(last)
-    if (matchIdPrefix && matchOrder != null) {
-      parts.push(<SearchHighlight key={`s${segIdx}`} text={seg} matchId={`${matchIdPrefix}-s${segIdx}`} order={matchOrder} inUserBubble />)
-    } else {
-      parts.push(seg)
-    }
-  }
-  return parts
+    const seg = segIdx++
+    return matchIdPrefix && matchOrder != null
+      ? <SearchHighlight key={`s${seg}`} text={p.text} matchId={`${matchIdPrefix}-s${seg}`} order={matchOrder} inUserBubble />
+      : p.text
+  })
 }
 
-// A person's message folds past FOLD_LINES rendered lines (wrapped lines
-// count) to its first FOLDED_LINES.
-const FOLD_LINES = 10
-const FOLDED_LINES = 8
+// A person's message folds past ten rendered lines (wrapped lines count) to
+// its first eight.
+const USER_FOLD: Fold = { over: 10, to: 8 }
 
-/** A person's text, folded when long: measured against its own line height
- *  on every change of text or width, under a fade in the bubble's fill, with
- *  Show more at the bottom. Open while a find-in-chat query matches it, so
- *  the match registers and scrolls into view. An unknown line height (a
- *  layout-free test) never folds; an empty text (a photo-only message)
- *  draws nothing. */
+/** A person's text, folded when long (``FoldedText``) under a fade in the
+ *  bubble's fill. Open while a find-in-chat query matches it, so the match
+ *  registers and scrolls into view. Folding again brings the bubble's top
+ *  back into view. */
 function UserMessageText({ text, blockId, blockOrder }: { text: string; blockId: string; blockOrder: number }) {
   const { query } = useSearch()
-  const textRef = useRef<HTMLParagraphElement>(null)
-  const [open, setOpen] = useState(false)
-  // The folded height in px when the text is long enough to fold, else null.
-  const [foldPx, setFoldPx] = useState<number | null>(null)
-  const needle = query.trim().toLowerCase()
-  const expanded = open || (!!needle && text.toLowerCase().includes(needle))
-
-  useLayoutEffect(() => {
-    const el = textRef.current
-    if (!el) return
-    const measure = () => {
-      const line = parseFloat(getComputedStyle(el).lineHeight)
-      if (!Number.isFinite(line) || line <= 0) {
-        setFoldPx(null)
-        return
-      }
-      setFoldPx(el.scrollHeight > FOLD_LINES * line + 1 ? Math.round(FOLDED_LINES * line) : null)
-    }
-    measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [text])
-
-  if (!text) return null
-  const folded = foldPx !== null && !expanded
-  const toggle = () => {
-    // Closing: the bubble's top back in view, not the place the long text
-    // left the reader at.
-    if (open) textRef.current?.closest('[data-msg-id]')?.scrollIntoView?.({ block: 'nearest' })
-    setOpen(!open)
-  }
   return (
-    <div>
-      <div className="relative">
-        <p
-          ref={textRef}
-          className="text-sm whitespace-pre-wrap"
-          style={folded ? { maxHeight: foldPx, overflow: 'hidden' } : undefined}
-          data-testid="user-message-text"
-        >
-          {linkifyText(text, query ? blockId : undefined, query ? blockOrder : undefined)}
-        </p>
-        {folded && (
-          <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-linear-to-t from-action to-transparent" />
-        )}
-      </div>
-      {foldPx !== null && (
-        <button
-          type="button"
-          onClick={toggle}
-          aria-expanded={expanded}
-          className="mt-1.5 rounded-sm text-xs font-medium underline-offset-2 hover:underline
-                     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-action-fg/60"
-        >
-          {expanded ? 'Show less' : 'Show more'}
-        </button>
-      )}
-    </div>
+    <FoldedText
+      text={text}
+      fold={USER_FOLD}
+      keepOpen={countFinds(text, query) > 0}
+      fadeFrom="from-action"
+      focusRing="focus-visible:ring-action-fg/60"
+      className="text-sm whitespace-pre-wrap"
+      testId="user-message-text"
+      onFold={(el) => el?.closest('[data-msg-id]')?.scrollIntoView?.({ block: 'nearest' })}
+    >
+      {linkifyText(text, query ? blockId : undefined, query ? blockOrder : undefined)}
+    </FoldedText>
   )
 }
 
@@ -203,6 +142,12 @@ function AttachedImageStrip({ srcs }: { srcs: Array<string | null> }) {
   )
 }
 
+/** Why the server refused this person's answer to the card above it. */
+function CardRefusal({ text }: { text?: string }) {
+  if (!text) return null
+  return <p role="status" className="-mt-1 mb-2 text-xs text-status-danger-fg">{text}</p>
+}
+
 export default function BlockRenderer({
   block,
   blockId,
@@ -225,6 +170,8 @@ export default function BlockRenderer({
   uiSuperseded,
   uiTitle,
   dialogsInTerminal,
+  questionMicLocked,
+  questionMicDisabled,
   noteAside,
 }: {
   block: MessageBlock
@@ -250,6 +197,11 @@ export default function BlockRenderer({
    * cards render read-only — the answer / approval happens in the TUI, and a
    * card answer would only be held until the parked turn ends. */
   dialogsInTerminal?: boolean
+  /** The person may not send in this chat now: a question's answer box
+   *  gets no microphone. */
+  questionMicLocked?: boolean
+  /** The connection dropped: the answer box's microphone takes no tap. */
+  questionMicDisabled?: boolean
   /** display_ui backchannel sender — absent on read-only surfaces (history,
       task runs), where the artifact acks `unavailable` instead. */
   onArtifactInteraction?: (token: string, title: string, payload: unknown) => Promise<{ status: string; reason?: string }>
@@ -319,6 +271,7 @@ export default function BlockRenderer({
           name={block.name}
           summary={block.summary}
           status={block.status}
+          isError={block.isError}
           toolInput={block.toolInput}
           toolResult={block.toolResult}
           resultSummary={block.resultSummary}
@@ -360,28 +313,36 @@ export default function BlockRenderer({
 
     case 'permission':
       return (
-        <PermissionDialog
-          requestId={block.requestId}
-          toolName={block.toolName}
-          toolInput={block.toolInput}
-          description={block.description}
-          resolved={block.resolved}
-          approved={block.approved}
-          meetingAgent={block.meetingAgent}
-          onRespond={onPermissionRespond}
-        />
+        <>
+          <PermissionDialog
+            requestId={block.requestId}
+            toolName={block.toolName}
+            toolInput={block.toolInput}
+            description={block.description}
+            resolved={block.resolved}
+            approved={block.approved}
+            meetingAgent={block.meetingAgent}
+            onRespond={onPermissionRespond}
+          />
+          <CardRefusal text={block.refusal} />
+        </>
       )
 
     case 'question':
       return (
-        <QuestionDialog
-          toolInput={block.toolInput}
-          answered={Boolean(block.answered || (dialogsInTerminal && block.followedInTurn))}
-          onAnswer={onQuestionAnswer || (() => {})}
-          requestId={block.requestId}
-          onAnswerStructured={onQuestionAnswerStructured}
-          readOnly={dialogsInTerminal}
-        />
+        <>
+          <QuestionDialog
+            toolInput={block.toolInput}
+            answered={Boolean(block.answered || (dialogsInTerminal && block.followedInTurn))}
+            onAnswer={onQuestionAnswer || (() => {})}
+            requestId={block.requestId}
+            onAnswerStructured={onQuestionAnswerStructured}
+            readOnly={dialogsInTerminal}
+            micLocked={questionMicLocked}
+            micDisabled={questionMicDisabled}
+          />
+          <CardRefusal text={block.refusal} />
+        </>
       )
 
     case 'setting':
@@ -431,21 +392,27 @@ export default function BlockRenderer({
 
     case 'plan_review':
       return (
-        <PlanReviewCard
-          requestId={block.requestId}
-          plan={block.plan}
-          toolInput={block.toolInput}
-          filename={block.filename}
-          resolved={block.resolved}
-          action={block.action}
-          onRespond={onPlanReviewResponse}
-          onSendMessage={onSendMessage}
-          onPlanFetched={onPlanFetched}
-        />
+        <>
+          <PlanReviewCard
+            requestId={block.requestId}
+            plan={block.plan}
+            toolInput={block.toolInput}
+            filename={block.filename}
+            resolved={block.resolved}
+            action={block.action}
+            onRespond={onPlanReviewResponse}
+            onSendMessage={onSendMessage}
+            onPlanFetched={onPlanFetched}
+          />
+          <CardRefusal text={block.refusal} />
+        </>
       )
 
+    case 'tooljob':
+      return <ToolJobLine line={block.line} state={block.state} answer={block.answer} />
+
     case 'system':
-      return <SystemEvent subtype={block.subtype} agentName={block.agentName} agentColor={block.agentColor} message={block.message} reason={block.reason} returned={block.returned} sendAgain={sendAgainKind} onSendAgain={onSendAgain} />
+      return <SystemEvent subtype={block.subtype} agentName={block.agentName} agentColor={block.agentColor} message={block.message} reason={block.reason} returned={block.returned} why={block.why} plan={block.plan} sendAgain={sendAgainKind} onSendAgain={onSendAgain} />
 
     case 'images':
       return <ImageGallery images={block.images} />
@@ -500,7 +467,7 @@ export default function BlockRenderer({
           </div>
           <div className="px-3 py-2">
             <p className="text-xs text-tertiary truncate">
-              {block.model === 'gpt-image' ? 'GPT Image 2.6' : 'Nano Banana Pro'}
+              {imageModelLabel(block.model)}
               {block.promptPreview && `: ${block.promptPreview}`}
             </p>
           </div>
@@ -629,7 +596,7 @@ export default function BlockRenderer({
               Action from app{block.title ? ` “${block.title}”` : ''}{block.label ? `: ${block.label}` : ''}
             </span>
             {promptPreview && (
-              <span className="ml-1.5 break-all text-2xs text-tertiary">{promptPreview}</span>
+              <span className="ml-1.5 break-words text-2xs text-tertiary">{promptPreview}</span>
             )}
           </div>
         </div>

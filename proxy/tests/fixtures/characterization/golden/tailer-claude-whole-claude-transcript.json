@@ -22,6 +22,7 @@
    "last_signal": "end_turn",
    "last_signal_at": 1792188551.072,
    "persisted": 10,
+   "prompted": true,
    "question_pending": false,
    "title_set": true,
    "tool_rows": 7,
@@ -59,7 +60,7 @@
     "active": false,
     "is_error": true,
     "name": "Read",
-    "result_summary": "1 lines",
+    "result_summary": "error: PreToolUse:Read hook error: Read access denied: path outside allowed scope for y",
     "summary": "hostname",
     "tool_id": "toolu_01MSHQfqJZiF63K9xiBy6w76",
     "tool_input": {

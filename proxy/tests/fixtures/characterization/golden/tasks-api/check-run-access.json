@@ -1,0 +1,185 @@
+{
+ "admin": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "status": "ok"
+  },
+  "r-4": {
+   "status": "ok"
+  },
+  "r-5": {
+   "status": "ok"
+  },
+  "r-7": {
+   "status": "ok"
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "status": "ok"
+  }
+ },
+ "editor": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-4": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-5": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  },
+  "r-7": {
+   "status": "ok"
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  }
+ },
+ "manager": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "status": "ok"
+  },
+  "r-4": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-5": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  },
+  "r-7": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  }
+ },
+ "master-key": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "status": "ok"
+  },
+  "r-4": {
+   "status": "ok"
+  },
+  "r-5": {
+   "status": "ok"
+  },
+  "r-7": {
+   "status": "ok"
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "status": "ok"
+  }
+ },
+ "session": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-4": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-5": {
+   "status": "ok"
+  },
+  "r-7": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  }
+ },
+ "user-session": {
+  "r-1": {
+   "status": "ok"
+  },
+  "r-3": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-4": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-5": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  },
+  "r-7": {
+   "status": "ok"
+  },
+  "r-8": {
+   "status": "ok"
+  },
+  "r-9": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  }
+ },
+ "viewer": {
+  "r-1": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-3": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-4": {
+   "status": "ok"
+  },
+  "r-5": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  },
+  "r-7": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-8": {
+   "detail": "Not authorized to access this run",
+   "status": 403
+  },
+  "r-9": {
+   "detail": "Not authorized to access this agent's runs",
+   "status": 403
+  }
+ }
+}

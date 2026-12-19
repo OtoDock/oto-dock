@@ -28,7 +28,7 @@ export interface ActiveChatRow {
 // doesn't vanish under the user's cursor the instant its turn closes. A row
 // that finished UNREAD stays past the linger (fixed "done" styling + dot)
 // until the viewer actually opens it — finishing must not hide a result the
-// user never saw (operator ask, 2026-07-11).
+// user never saw.
 export const FINISHED_LINGER_MS = 4_000
 // Active ids with no seed metadata (a chat that went live after the last
 // seed) re-trigger the seed fetch — bounded per id: attempts spaced at least
@@ -49,9 +49,15 @@ export const _reseedAttempts = new Map<string, { count: number; lastAt: number }
 // evidence that the server's active set changed, so the cap resets: the old
 // lifetime cap burned all four attempts while the backend had not yet seen an
 // interactive turn open (the CLI journals late) and the row then read "New
-// chat" until an unrelated refetch — even after the turn was answered
-// (operator screenshots, 2026-09-10).
+// chat" until an unrelated refetch — even after the turn was answered.
 export const _reseedPhases = new Map<string, string>()
+// The ids that spent their whole cap while streaming and never came back:
+// the server declines them (a chat this viewer may not see). A phase change
+// gives them no fresh cap, so a chat that flips between warm-up and stream
+// stops asking; an id leaves once its chat leaves the active list, so the
+// chat's next turn asks again, within the cap. Module-scoped like the maps
+// above; exported for tests only.
+export const _declinedIds = new Set<string>()
 
 /** Live cross-agent active-chats feed.
  *
@@ -123,21 +129,29 @@ export function useActiveChats(enabled = true): ActiveChatRow[] {
   // by the module-scoped attempt map above.
   useEffect(() => {
     if (!enabled) return
+    for (const id of _declinedIds) {
+      if (activePairs.has(id)) continue
+      _declinedIds.delete(id)
+      _reseedPhases.delete(id)   // its next turn is a transition: a fresh cap
+    }
     for (const [id, phase] of activePairs) {
       if (_reseedPhases.get(id) !== phase) {
         _reseedPhases.set(id, phase)
         const rec = _reseedAttempts.get(id)
         // Fresh cap, same spacing: a transition must not fire a burst.
-        if (rec) _reseedAttempts.set(id, { count: 0, lastAt: rec.lastAt })
+        if (rec && !_declinedIds.has(id)) _reseedAttempts.set(id, { count: 0, lastAt: rec.lastAt })
       }
     }
     const attempt = () => {
       const now = Date.now()
       let due = false
-      for (const id of activePairs.keys()) {
+      for (const [id, phase] of activePairs) {
         if (metaById.has(id)) continue
         const rec = _reseedAttempts.get(id) || { count: 0, lastAt: 0 }
-        if (rec.count >= RESEED_MAX_ATTEMPTS) continue
+        if (rec.count >= RESEED_MAX_ATTEMPTS) {
+          if (phase === CHAT_PHASE.STREAMING) _declinedIds.add(id)
+          continue
+        }
         if (now - rec.lastAt < RESEED_MIN_INTERVAL_MS) continue
         _reseedAttempts.set(id, { count: rec.count + 1, lastAt: now })
         due = true

@@ -18,6 +18,7 @@ def _maps_manifest():
     from services.mcp.mcp_registry import (
         CredentialConfig,
         InstanceConfig,
+        InstanceFieldDef,
         McpManifest,
         ServerConfig,
     )
@@ -26,7 +27,7 @@ def _maps_manifest():
         category="community", server=ServerConfig(runtime="python", transport="stdio"),
         credentials=CredentialConfig(type="none"), config=[], env={}, agent_env={},
         exclude_from=[], skills=[], assignment_mode="explicit",
-        instances=InstanceConfig(delivery="env", fields=[], max_instances=0),
+        instances=InstanceConfig(delivery="env", fields=[InstanceFieldDef(KEY_FIELD, "Key")], max_instances=0),
     )
 
 

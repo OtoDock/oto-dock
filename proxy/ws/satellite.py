@@ -35,7 +35,7 @@ logger = logging.getLogger("otodock.satellite-ws")
 # Every store call in the handshake below runs OFF the event loop (run_db on
 # the dedicated DB executor, or a persister lane): a reconnect storm after a
 # stall re-auths the whole fleet at once, and a synchronous commit here would
-# freeze the loop exactly when it must serve pings (the 09-03 incident).
+# freeze the loop exactly when it must serve pings.
 
 _AUTH_TIMEOUT_S = 5
 
@@ -52,10 +52,23 @@ _MAX_AUTH_FRAME_CHARS = 256 * 1024
 # carries (its ack and its exit name it), the live count in the sign-in's
 # capabilities, the alive report that is complete (report_id, partial), the
 # Codex turn kept for a replay, the engines named by the sign-in's answer.
+# A machine's program asks the platform about every value of a tool's declared
+# path argument (0.5.198). The platform judges only what it is asked about.
+# 0.5.200 is the program whose one writer judges a pushed copy by its
+# content. The platform's file answers assume that writer: an older program
+# could lose a file by them, so none is admitted.
+# 0.5.201 names a lost folder only by the platform's word on its list: a
+# request carries `lost_read` and a reply `lost_waiting`, and the platform
+# keeps no branch for a program that reads neither.
+# 0.5.218 is the program 2.1 is released with. Rules of 2.1 hold only in the
+# program (0.5.205 writes a sign-in file owner-only from its first byte,
+# 0.5.216 starts Claude Code with the named tool servers alone, 0.5.218 keeps
+# away a disk that leaves during a walk over an empty mount point), so the
+# release admits no older one.
 # Below it a satellite with auto-update on is pushed the update at its first
 # sign-in, before it serves a session; one with auto-update off, or on an
 # opted-in plaintext link, is refused with the upgrade error.
-MIN_SATELLITE_VERSION = "0.5.197"
+MIN_SATELLITE_VERSION = "0.5.218"
 
 
 # ----------------------------------------------------------------------
@@ -320,6 +333,17 @@ async def _push_waiting_update(machine_id: str) -> None:
     if pushed:
         logger.info("Satellite %s: idle, so the waiting update to %s is pushed",
                     placement.log_id(machine_id), SATELLITE_VERSION_LATEST)
+
+
+def _tell_below_floor(machine: dict, sat_version: str, capabilities: dict) -> None:
+    """A sign-in refused for its version: the admins and the owner are told of
+    the computer once per floor (``machine_update.tell_below_floor``), as the
+    sign-in reads it. In the background: the refusal goes out at once."""
+    from api.remote import machine_update
+    from core.background import spawn
+    spawn(machine_update.tell_below_floor([{**machine, "satellite_version": sat_version,
+                                            "capabilities": capabilities}]),
+          name="tell_below_floor", owner="satellite")
 
 
 def register() -> None:
@@ -660,6 +684,10 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
     machine_secret = msg.get("machine_secret", "")
     capabilities = msg.get("capabilities", {})
     sat_version = msg.get("satellite_version", "")
+    # The computer's clock, read now: before the database work below, so
+    # the wait on the way is the frame's alone.
+    from core.remote.connection.machines import clock_measure
+    clock_offset = clock_measure(msg.get("timestamp"))
 
     # The id, the secret and the version are strings and the capabilities an
     # object: anything else is refused before it reaches the store or the
@@ -768,7 +796,7 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
         try:
             await _broadcast_satellite_update_failed(
                 machine_id, machine,
-                error=f"Update to {_pushed_target} failed; rolled back.",
+                error=f"The update to {_pushed_target} failed, so the satellite went back to its earlier version.",
                 rolled_back_to=sat_version,
                 attempts=attempts, paused=paused,
             )
@@ -788,7 +816,9 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
         )
         if must_reject:
             from services.remote import machine_away
-            machine_away.note_refused(machine_id, sat_version, plaintext=True)
+            machine_away.note_refused(machine_id, sat_version, plaintext=True,
+                                      own=placement.machine_is_personal(machine))
+            _tell_below_floor(machine, sat_version, capabilities)
             await _refuse(
                 websocket,
                 f"Satellite version {sat_version or 'unknown'} is older than the "
@@ -821,13 +851,14 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
         # A machine with a live session, or a session start on its way to it
         # (``MachineLinks.starting``), takes the update once it is idle
         # (``_push_waiting_update``, at the heartbeat that reports none): the
-        # push ends every session there. Below the floor, on "Update now",
-        # or from a satellite that sends no count (below 0.5.171) it is
-        # pushed at the sign-in, before the machine serves a session.
+        # push ends every session there. So does a queued "Update now", whose
+        # ``pending_update`` stays until the push. Below the floor, or from a
+        # satellite that sends no count, it is pushed at the sign-in, before
+        # the machine serves a session.
         live = _live_sessions(capabilities)
-        update_waits = (needs_update and not must_reject and not pending
+        update_waits = (needs_update and not must_reject
                         and (live > 0 or links.starting(machine_id))
-                        and auto_update and not paused and satellite_source_available())
+                        and (pending or (auto_update and not paused)) and satellite_source_available())
         # A push needs the satellite source tree (the tarball is built from
         # it) — without it, a below-floor satellite falls through to the
         # manual-reject branch instead of a doomed tarball build.
@@ -934,7 +965,9 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
                 placement.log_id(machine_id), sat_version, MIN_SATELLITE_VERSION, why,
             )
             from services.remote import machine_away
-            machine_away.note_refused(machine_id, sat_version, plaintext=False)
+            machine_away.note_refused(machine_id, sat_version, plaintext=False,
+                                      own=placement.machine_is_personal(machine))
+            _tell_below_floor(machine, sat_version, capabilities)
             await _refuse(
                 websocket,
                 f"Satellite version {sat_version or 'unknown'} is older than the "
@@ -954,11 +987,12 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
             await run_db(remote_store.set_satellite_version, machine_id, sat_version)
         except Exception:
             logger.exception("Failed to record satellite_version")
-    # A queued update is pushed at the sign-in, which returned above: a
-    # sign-in that gets here leaves nothing queued. It runs the platform's
+    # A queued update is pushed at the sign-in, which returned above, or
+    # waits for the machine's work to end and keeps its flag. Any other
+    # sign-in that gets here leaves nothing queued: it runs the platform's
     # version or newer, or it cannot take an update (a plaintext link, a
     # build with no satellite source, a rollback).
-    if machine.get("pending_update"):
+    if machine.get("pending_update") and not links.update_waiting(machine_id):
         get_connection_manager().persist_lane(machine_id, "pending_update", False)
     from core.remote import satellite_link
     report_id = satellite_link.new_report_id()
@@ -991,7 +1025,7 @@ async def _ws_satellite_handler(websocket: WebSocket, _free) -> None:
     conn = await cm.register(
         machine_id, websocket, capabilities, satellite_version=sat_version,
         report_id=report_id, compute=placement.machine_is_compute(machine),
-        name=str(machine.get("name") or ""),
+        name=str(machine.get("name") or ""), clock_offset=clock_offset,
         compute_address=str(machine.get("compute_address") or "") if placement.compute_own_copy(machine) else "",
     )
     # Its sessions built before its first heartbeat already compose their
@@ -1243,7 +1277,8 @@ async def _broadcast_satellite_update_failed(
     the OLD version (rollback path). Dashboards render a sticky red
     banner until dismissed. ``attempts`` = consecutive rollbacks of this
     target; ``paused`` = automatic pushes of it are now suspended (the
-    banner tells the admin to use "Update now")."""
+    banner names where "Update now" is: a person's own computer in that
+    user's Settings, ``personal``, any other on the admin page)."""
     await _push_machine_event(machine, {
         "type": wire.SATELLITE_UPDATE_FAILED,
         "machine_id": machine_id,
@@ -1252,4 +1287,5 @@ async def _broadcast_satellite_update_failed(
         "rolled_back_to": rolled_back_to,
         "attempts": attempts,
         "auto_update_paused": paused,
+        "personal": placement.machine_is_personal(machine),
     })

@@ -1,4 +1,4 @@
-"""The engine-subscription status vocabulary, named once (core-seams phase 8).
+"""The engine-subscription status vocabulary, named once.
 
 ``execution_layer_subscriptions.status``: ``active`` (usable; the row a
 connect mints), ``disabled`` (an admin or the owner switched it off — a

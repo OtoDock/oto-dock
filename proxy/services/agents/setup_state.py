@@ -1,8 +1,8 @@
-"""An agent's setup state and its completion (COMMUNITY-AGENTS-REGISTRY.md
-"Setup guides"), shared by the route (``POST /v1/agents/{name}/
+"""An agent's setup state and its completion,
+shared by the route (``POST /v1/agents/{name}/
 complete-setup``, the ``complete_setup`` tool behind it) and the platform
-methods an app declares (``setup.status`` / ``setup.complete``, APPS.md
-"Platform catalog"): one service, three callers.
+methods an app declares (``setup.status`` / ``setup.complete``):
+one service, three callers.
 
 Agent-wide: ``config/context/setup.md`` present = pending; the stamp
 ``agents.setup_completed_at`` = done; neither = the agent never had a

@@ -34,7 +34,8 @@
     "by": "",
     "person": "user-viewer",
     "prompt": "SIX",
-    "role": "editor"
+    "role": "editor",
+    "since": "<stamp>"
    }
   ],
   "c-store": [
@@ -42,19 +43,22 @@
     "by": "",
     "person": "user-viewer",
     "prompt": "ONE",
-    "role": "editor"
+    "role": "editor",
+    "since": "<stamp>"
    },
    {
     "by": "",
     "person": "user-viewer",
     "prompt": "TWO",
-    "role": "editor"
+    "role": "editor",
+    "since": "<stamp>"
    },
    {
     "by": "user-manager",
     "person": "",
     "prompt": "THREE",
-    "role": "viewer"
+    "role": "viewer",
+    "since": "<stamp>"
    }
   ]
  }

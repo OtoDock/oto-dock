@@ -42,11 +42,13 @@ import httpx
 from mcp.server import Server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
-from _tool_args import ToolArgs
-
-# The sibling module (the tool schemas, pure data): found on sys.path[0] when
+# The sibling modules (the tool schemas and words, pure data): found on sys.path[0] when
 # the MCP runs as ``python server.py`` from its folder, and put there by the
 # proxy's test loader while this module executes.
+import agent_config_cards as cards
+import agent_config_persona
+from _refusal import reason_of
+from _tool_args import ToolArgs
 from agent_config_limits import limits_body, limits_lines
 from agent_config_tool_schemas import _TOOL_SCHEMAS
 
@@ -66,6 +68,8 @@ SCOPE = os.environ.get("OTO_SCOPE", "")
 # Non-empty for task-fired sessions (scheduled / one-time / trigger /
 # delegated worker): the "unattended" signal the persona write keys on.
 TASK_TYPE = os.environ.get("OTO_TASK_TYPE", "")
+# The agent's persona has two parts: its own part may be emptied.
+PERSONA_TWO_PARTS = os.environ.get("OTO_PERSONA_PARTS", "") == "two"
 
 PROXY_URL = os.environ.get("PROXY_URL", "http://localhost:8400").rstrip("/")
 API_KEY = os.environ.get("PROXY_API_KEY", "")
@@ -146,15 +150,32 @@ HEX_COLOR_REGEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 # ---------------------------------------------------------------------------
 
 class _ApiError(RuntimeError):
-    #: The status and the ``detail`` sentence of a refused request (0 and
-    #: ``""`` for a network error).
+    #: The status and the route's own ``detail`` sentence of a refused
+    #: request (0 and ``""`` for a network error; ``""`` when it wrote none).
     status: int = 0
     detail: str = ""
+
+
+# What was not done when the platform refuses a call that names nothing
+# more precise (``what=``); the platform's reason follows.
+_NOT_READ = "The agent's settings could not be read."
+_NOT_CHANGED = "Nothing was changed."
 
 
 class _Refused(RuntimeError):
     """The platform's own sentence for a request it refused, written for the
     person: the tool answers it without the request's method and path."""
+
+
+async def _draw(action: str, params: dict) -> str:
+    """Propose a change through a card; the person's press applies it."""
+    try:
+        await _request("POST", cards.CARDS_PATH, json=cards.card_body(action, params), attempts=1)
+    except _ApiError as exc:
+        if 400 <= exc.status < 500 and exc.detail:
+            raise _Refused(cards.refusal_words(exc.detail)) from None
+        raise
+    return cards.CARD_DRAWN
 
 
 async def _request(method: str, path: str, **kwargs) -> Any:
@@ -168,6 +189,7 @@ async def _request(method: str, path: str, **kwargs) -> Any:
     # One retry by default (a 5xx or a network error waits a second and tries
     # again); a caller that must answer fast — tools/list — asks for one attempt.
     attempts = max(1, int(kwargs.pop("attempts", 2)))
+    what = kwargs.pop("what", "") or (_NOT_READ if method == "GET" else _NOT_CHANGED)
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
@@ -177,15 +199,15 @@ async def _request(method: str, path: str, **kwargs) -> Any:
                 await asyncio.sleep(1.0)
                 continue
             if resp.status_code >= 400:
-                detail = resp.text
                 try:
-                    js = resp.json()
-                    detail = js.get("detail") or js
-                except (ValueError, AttributeError):
-                    pass
-                err = _ApiError(f"{method} {path} → {resp.status_code}: {detail}")
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                reason = reason_of(resp.status_code, body)
+                err = _ApiError(f"{what} {reason}")
                 err.status = resp.status_code
-                err.detail = detail if isinstance(detail, str) else ""
+                said = body.get("detail") if isinstance(body, dict) else None
+                err.detail = reason if isinstance(said, str) and said.strip() else ""
                 raise err
             if resp.status_code == 204 or not resp.content:
                 return None
@@ -431,6 +453,7 @@ async def _tool_update_default_model(model_id: str) -> str:
     if not isinstance(data, dict):
         return "❌ Error: unexpected /v1/execution-layers response"
     model_to_layer: dict[str, str] = {}
+    successors: dict[str, str] = {}
     for layer_path, layer in data.items():
         if not isinstance(layer, dict):
             continue
@@ -438,6 +461,11 @@ async def _tool_update_default_model(model_id: str) -> str:
             value = m.get("value")
             if value:
                 model_to_layer[value] = layer_path
+        successors.update(layer.get("model_successors") or {})
+    # A retired id is written as the model it runs as today, as at every
+    # other door that writes a model.
+    if model_id not in model_to_layer:
+        model_id = successors.get(model_id, model_id)
     if model_id not in model_to_layer:
         return (
             f"❌ Error: model '{model_id}' not in the platform's enabled "
@@ -647,7 +675,7 @@ async def _tool_update_persona(content: str) -> str:
             "the persona."
         )
     text = (content or "").strip()
-    if not text:
+    if not text and not PERSONA_TWO_PARTS:
         return (
             "❌ Refusing to write an empty persona — that is the state this "
             "tool exists to fix. Send the full persona text."
@@ -662,8 +690,10 @@ async def _tool_update_persona(content: str) -> str:
     await _request(
         "PUT",
         f"/v1/agents/{AGENT_NAME}/files/config/agent.md",
-        json={"content": text + "\n"},
+        json={"content": text + "\n" if text else ""},
     )
+    if PERSONA_TWO_PARTS:
+        return agent_config_persona.written(len(text.encode("utf-8")))
     return (
         "✅ Persona written to `config/agent.md` "
         f"({len(text.encode('utf-8'))} bytes). It loads first in every "
@@ -1003,10 +1033,7 @@ async def _tool_set_outside_people(args: dict) -> str:
                 body[field] = [by_slug[n] for n in names]
     if not body:
         return "❌ Error: name at least one thing to change"
-    page = await _request("PUT", f"/v1/agents/{AGENT_NAME}/outside", json=body)
-    if not isinstance(page, dict):
-        return "❌ Error: unexpected /outside response"
-    return "✅ Saved. New conversations get this.\n" + "\n".join(_outside_lines(page))
+    return await _draw("set_outside_people", body)
 
 
 _LIMITS_PATH = f"/v1/agents/{AGENT_NAME}/tool-limits"
@@ -1026,15 +1053,7 @@ async def _tool_set_tool_limits(args: dict) -> str:
     body, error = limits_body(args)
     if body is None:
         return error
-    try:
-        page = await _request("PUT", _LIMITS_PATH, json=body, attempts=1)
-    except _ApiError as exc:
-        if 400 <= exc.status < 500 and exc.detail:
-            raise _Refused(exc.detail) from None
-        raise
-    if not isinstance(page, dict):
-        return "❌ Error: unexpected /tool-limits response"
-    return "✅ Saved. New sessions get this.\n" + "\n".join(limits_lines(AGENT_NAME, page))
+    return await _draw("set_tool_limits", body)
 
 
 async def _tool_complete_setup(summary: str = "", scope: str = "") -> str:
@@ -1062,7 +1081,7 @@ async def _tool_complete_setup(summary: str = "", scope: str = "") -> str:
     try:
         result = await _request(
             "POST", f"/v1/agents/{AGENT_NAME}/complete-setup",
-            json=payload,
+            json=payload, what="The setup was not marked complete.",
         )
     except _ApiError as exc:
         return f"❌ Error: {exc}"
@@ -1176,79 +1195,36 @@ async def _tool_share_knowledge_folder(enable: bool, name: str = "",
             "what to call it (e.g. 'Brand Guidelines'), then call again "
             "with name set."
         )
-    resp = await _request(
-        "PUT", f"/v1/agents/{AGENT_NAME}/knowledge-library",
-        json={"enabled": bool(enable), "name": label, "subdir": sub},
-    )
-    if resp.get("status") == "shared":
-        what = (f"knowledge subfolder '{sub}/'" if sub
-                else "whole knowledge folder")
-        return (
-            f"✅ This agent's {what} is now a shared knowledge "
-            f"library named \"{resp.get('name') or label}\". Attach it to "
-            "other agents from their agent settings (Shared knowledge) or "
-            "with attach_knowledge_library in the consumer agent's chat — "
-            f"they read it at {_lib_path(AGENT_NAME, sub)}."
-        )
-    detached = resp.get("detached_consumers") or []
-    tail = (
-        f" Detached consumers: {', '.join(detached)} — their mirrors are "
-        "being removed."
-    ) if detached else ""
-    what = f"library '{sub}/'" if sub else "whole-folder library"
-    return f"✅ The {what} is no longer shared.{tail}"
+    return await _draw("share_library", {"enable": bool(enable), "name": label, "subdir": sub})
 
 
 async def _tool_attach_knowledge_library(source_agent: str, writable: bool,
                                          subdir: str = "") -> str:
     """Attach a shared library to THIS agent (or update its writable flag)."""
     source_agent = (source_agent or "").strip()
-    sub = (subdir or "").strip().strip("/")
     if not source_agent:
         return "❌ Error: source_agent is required."
-    resp = await _request(
-        "PUT", f"/v1/agents/{AGENT_NAME}/knowledge-attachments",
-        json={"source_agent": source_agent, "writable": bool(writable),
-              "subdir": sub},
-    )
-    mode = "read-write" if resp.get("writable") else "read-only"
-    return (
-        f"✅ Library '{_lib_label('', source_agent, sub)}' attached {mode} at "
-        f"`{_lib_path(source_agent, sub)}`. Content materializes now; "
-        "sessions get the mount from their next start (already-running "
-        "ones won't see it)."
-    )
+    return await _draw("attach_library", {"source_agent": source_agent, "target_agent": AGENT_NAME,
+                                          "writable": bool(writable), "subdir": (subdir or "").strip().strip("/")})
 
 
 async def _tool_detach_knowledge_library(source_agent: str,
                                          subdir: str = "") -> str:
     source_agent = (source_agent or "").strip()
-    sub = (subdir or "").strip().strip("/")
     if not source_agent:
         return "❌ Error: source_agent is required."
-    await _request(
-        "DELETE",
-        f"/v1/agents/{AGENT_NAME}/knowledge-attachments/{source_agent}"
-        + (f"?subdir={sub}" if sub else ""),
-    )
-    return (
-        f"✅ Library '{_lib_label('', source_agent, sub)}' detached — its "
-        "mirror is being removed from this agent."
-    )
+    return await _draw("detach_library", {"source_agent": source_agent, "target_agent": AGENT_NAME,
+                                          "subdir": (subdir or "").strip().strip("/")})
 
 
 async def _tool_set_department(department: str, level: str) -> str:
-    """Assign THIS agent to a department + level (or clear with empty args).
-
-    Resolves names → ids via GET /v1/departments (case-insensitive)."""
+    """Propose THIS agent's department + level (or leaving its department
+    with empty args). Resolves names → ids via GET /v1/departments
+    (case-insensitive)."""
     department = (department or "").strip()
     level = (level or "").strip()
     if not department:
-        await _request(
-            "PATCH", f"/v1/agents/{AGENT_NAME}",
-            json={"department_id": "", "department_level_id": ""},
-        )
-        return "✅ Department assignment cleared."
+        return await _draw("move_agent", {"agent": AGENT_NAME, "department_id": "", "level_id": ""})
     depts = await _request("GET", "/v1/departments")
     rows = depts if isinstance(depts, list) else depts.get("departments", [])
     match = next(
@@ -1274,13 +1250,7 @@ async def _tool_set_department(department: str, level: str) -> str:
         lnames = ", ".join(l.get("name", "?") for l in levels)
         return (f"❌ Error: no level '{level}' in '{match.get('name')}'. "
                 f"Levels: {lnames}.")
-    await _request(
-        "PATCH", f"/v1/agents/{AGENT_NAME}",
-        json={"department_id": match["id"], "department_level_id": lvl["id"]},
-    )
-    return (f"✅ Assigned to department '{match.get('name')}' at level "
-            f"'{lvl.get('name')}'. Delegation edges recompiled; sessions "
-            "pick the new roster up at their next start.")
+    return await _draw("move_agent", {"agent": AGENT_NAME, "department_id": match["id"], "level_id": lvl["id"]})
 
 
 # ---------------------------------------------------------------------------
@@ -1294,7 +1264,8 @@ async def _post_reload(payload: dict) -> Any:
     """Post the reload route once. A refusal (a 4xx with a sentence) is the
     platform's words for the person, raised as ``_Refused``."""
     try:
-        return await _request("POST", _RELOAD_PATH, json=payload, attempts=1)
+        return await _request("POST", _RELOAD_PATH, json=payload, attempts=1,
+                              what="The session was not reloaded.")
     except _ApiError as exc:
         if 400 <= exc.status < 500 and exc.detail:
             raise _Refused(exc.detail) from None
@@ -1422,6 +1393,7 @@ async def _engine_schemas() -> dict[str, dict[str, Any]]:
         schemas[name]["description"] = schemas[name]["description"].format(
             engines=engines_text, interactive=interactive_text, local_engines=local_text,
         )
+    schemas["update_persona"] = agent_config_persona.schema(schemas["update_persona"], PERSONA_TWO_PARTS)
     return schemas
 
 

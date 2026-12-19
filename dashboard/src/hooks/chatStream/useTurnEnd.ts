@@ -10,6 +10,8 @@ import { BG_COMMAND_BLOCK } from '../../lib/kinds/block'
 import type { DisplayMessage } from '../../components/chat/types'
 import type { WsCallbacks } from '../useDashboardWs.types'
 import type { StreamCore } from './core'
+import { liveBubbleId } from '../../lib/chat/liveBubbleId'
+import { serverSentence } from '../../lib/http/serverSentence'
 
 // Reasons the backend's NoSubscriptionError classifier emits — all of them are
 // "connect/reconnect an account" prompts and render the amber setup card, not
@@ -43,6 +45,8 @@ export function useTurnEnd(core: StreamCore, deps: {
    * send's bubble marker ends with the turn. */
   flushPendingSteer: (withContinuation?: boolean) => void
   clearSentMarkers: () => void
+  /** The queue id of the send that drew this page's bubble (the queue hook's). */
+  sentWithBubbleIdRef: { current: string | null }
   /** The entry's shared stop cleanup, run again at the server's confirmation. */
   finalizeAbortedTurn: () => void
   /** The entry's: the rows this view lacks, from the socket. */
@@ -53,7 +57,8 @@ export function useTurnEnd(core: StreamCore, deps: {
     setMessages, currentMsgRef, reviewNudgeRef, ensureAssistantMsg, appendBlock, appendToLastTextBlock,
     setTurnStartTime, setThinkingActive, setCompressingActive, setAborting, setPermissionPending, setSessionId,
   } = core
-  const { meetingActive, paintHeldHistory, flushPendingSteer, clearSentMarkers, finalizeAbortedTurn, refetchHistory } = deps
+  const { meetingActive, paintHeldHistory, flushPendingSteer, clearSentMarkers, sentWithBubbleIdRef, finalizeAbortedTurn,
+    refetchHistory } = deps
 
   const callbacks: Pick<WsCallbacks, 'onDone' | 'onError' | 'onWarmupFailed' | 'onServerTurnStart' | 'onAborted'> = {
     onDone: () => {
@@ -184,8 +189,25 @@ export function useTurnEnd(core: StreamCore, deps: {
         // what was refused, on the chat the send was typed into.
         if (discardingRef.current) return
         if (refused.chatId && refused.chatId !== chatIdRef.current) return
+        // The send that drew this page's bubble (a new chat's first message,
+        // a cold send, a message into an idle chat): no turn starts, so the
+        // chat stops getting ready, the bubble goes when its text is back in
+        // the composer, and the card takes the empty placeholder's place.
+        if (refused.queueId && refused.queueId === sentWithBubbleIdRef.current) {
+          clearSentMarkers()
+          setMessages((prev) => {
+            let kept = prev
+            const last = kept[kept.length - 1]
+            if (last?.role === 'assistant' && last.blocks.length === 0) kept = kept.slice(0, -1)
+            const bubble = kept[kept.length - 1]
+            return refused.returned && bubble?.role === 'user' ? kept.slice(0, -1) : kept
+          })
+          currentMsgRef.current = null
+          setTurnStartTime(null)
+          if (options.isWarmingUp) options.onWarmupReset?.()
+        }
         ensureAssistantMsg()
-        appendBlock({ type: 'system', subtype: SYSTEM_SUBTYPE.QUEUE_REFUSED, message,
+        appendBlock({ type: 'system', subtype: SYSTEM_SUBTYPE.QUEUE_REFUSED, message: serverSentence(message),
                       returned: refused.returned })
         return
       }
@@ -216,7 +238,7 @@ export function useTurnEnd(core: StreamCore, deps: {
         appendBlock({ type: 'system', subtype: SYSTEM_SUBTYPE.TURN_ENDED,
                       reason: ending.reason, message })
       } else if (currentMsgRef.current) {
-        appendToLastTextBlock(`\n\n**Error:** ${message}`)
+        appendToLastTextBlock(`\n\n**Error:** ${serverSentence(message)}`)
       }
       // The error ends the turn (no done follows): an accepted steer still
       // owes its user bubble, like at done and abort.
@@ -259,9 +281,9 @@ export function useTurnEnd(core: StreamCore, deps: {
           // chat: leave the empty chat untouched. task: append the error inline.
           return options.appendErrorOnEmptyWarmupFail
             ? [{
-                id: `warmup-fail-${Date.now()}`,
+                id: liveBubbleId('warmup-fail'),
                 role: 'assistant',
-                blocks: [{ type: 'system', subtype, reason, message: data.error }],
+                blocks: [{ type: 'system', subtype, reason, message: serverSentence(data.error) }],
                 createdAt: new Date().toISOString(),
               }]
             : prev
@@ -270,15 +292,15 @@ export function useTurnEnd(core: StreamCore, deps: {
         if (last.role === 'assistant' && last.blocks.length === 0) {
           return [
             ...prev.slice(0, -1),
-            { ...last, blocks: [{ type: 'system', subtype, reason, message: data.error }] },
+            { ...last, blocks: [{ type: 'system', subtype, reason, message: serverSentence(data.error) }] },
           ]
         }
         return [
           ...prev,
           {
-            id: `warmup-fail-${Date.now()}`,
+            id: liveBubbleId('warmup-fail'),
             role: 'assistant',
-            blocks: [{ type: 'system', subtype, reason, message: data.error }],
+            blocks: [{ type: 'system', subtype, reason, message: serverSentence(data.error) }],
             createdAt: new Date().toISOString(),
           },
         ]
@@ -307,7 +329,7 @@ export function useTurnEnd(core: StreamCore, deps: {
       if (nudge && !currentMsgRef.current) {
         const committed = messagesRef.current
         const host: DisplayMessage = {
-          id: `stream-${Date.now()}`,
+          id: liveBubbleId('stream'),
           role: 'assistant',
           blocks: [nudgeBlock(nudge.subtype, nudge.count)],
           createdAt: new Date().toISOString(),

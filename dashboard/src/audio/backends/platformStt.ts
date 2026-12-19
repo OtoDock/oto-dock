@@ -23,6 +23,7 @@ import {
   DICTATION_FINISHING, DICTATION_LOST, DICTATION_NO_CONNECT, DICTATION_NO_START, DICTATION_NO_START_ADMIN,
   DICTATION_SLOW, DICTATION_STOPPED, DICTATION_CAP_SOON,
 } from './dictationWords'
+import { detailSentence } from '../../lib/http/serverSentence'
 
 const TARGET_RATE = 16000
 // The server's stop can wait for a language switch still being decided,
@@ -317,7 +318,7 @@ export const platformStt: STTBackend = {
               // its close shows it).
               serverError = true
               teardown()
-              const said = msg.message || DICTATION_STOPPED
+              const said = detailSentence(msg.message) || DICTATION_STOPPED
               if (ready && marksLast) {
                 pendingError = said
                 handlers.notice(DICTATION_FINISHING)

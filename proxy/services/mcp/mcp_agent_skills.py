@@ -215,7 +215,7 @@ def _iter_agent_skills(
                 exclude_from = db_entry["exclude_from"]
             else:
                 exclude_from = skill_def.default_exclude_from
-            if context in exclude_from:
+            if _prompt_contexts(context, False) & set(exclude_from):
                 continue
             if external and EXTERNAL_CONTEXT in exclude_from:
                 continue
@@ -283,9 +283,9 @@ def get_on_demand_skills_for_materialization(
     by every session context that uses the same config dir (chat + task +
     phone on the workspace scope), and concurrent config-dir ensures MUST
     compute the identical set or reconciliation ping-pongs — one session
-    start deleting the folders another just wrote (plan §2.1). Per-context
-    precision lives on the INLINE path, where the token cost is; an
-    on-demand skill's residual footprint is a one-line CLI index entry.
+    start deleting the folders another just wrote. Per-context precision
+    lives on the INLINE path, where the token cost is; an on-demand
+    skill's residual footprint is a one-line CLI index entry.
 
     ``username`` names the person whose own config dir is being
     materialized: a skill with an ``audience`` their role on the agent

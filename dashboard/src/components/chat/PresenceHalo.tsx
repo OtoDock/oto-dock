@@ -19,23 +19,22 @@
 // is clipped by overflow-x-clip on the chat root). On mobile the viewport
 // clips the bottom bloom → the Siri-style underglow, by construction.
 //
-// ANDROID WEBVIEW HAZARDS (operator-verified, 2026-08-11 — a white slab
-// over the chat, twice): the accelerated 2D canvas corrupts alpha around
-// `destination-out` erases (v1), and CSS mask-image on composited layers
-// draws white-box artifacts (v2). So this component uses ONLY plain
-// source-over drawing, no element masks; the top edge stays clean because
-// the geometry keeps glow away from it and particles dissolve inside
-// TOP_FADE. The bitmap is cleared immediately after any width/height
-// reassignment (a reallocated GPU surface may come up uninitialized —
-// i.e. white — and must never be composited before a clear), and
-// reassignment happens only when the size actually changed.
+// ANDROID WEBVIEW HAZARDS (a white slab over the chat): the accelerated
+// 2D canvas corrupts alpha around `destination-out` erases (v1), and CSS
+// mask-image on composited layers draws white-box artifacts (v2). So this
+// component uses ONLY plain source-over drawing, no element masks; the
+// top edge stays clean because the geometry keeps glow away from it and
+// particles dissolve inside TOP_FADE. The bitmap is cleared immediately
+// after any width/height reassignment (a reallocated GPU surface may come
+// up uninitialized — i.e. white — and must never be composited before a
+// clear), and reassignment happens only when the size actually changed.
 //
-// REDUCED MOTION is "calmer", NEVER "absent": several OEMs (the
-// operator's Honor among them) force the system animator scale off, which
-// makes the WebView report prefers-reduced-motion without user intent.
-// The halo is core product UX, so reduce drops the decorative motion
-// (sparks, orbiting arc, breathing oscillation) but keeps the live,
-// audio-reactive glow and its state colors.
+// REDUCED MOTION is "calmer", NEVER "absent": several OEMs (Honor among
+// them) force the system animator scale off, which makes the WebView
+// report prefers-reduced-motion without user intent. The halo is core
+// product UX, so reduce drops the decorative motion (sparks, orbiting
+// arc, breathing oscillation) but keeps the live, audio-reactive glow and
+// its state colors.
 
 import { useEffect, useRef, useLayoutEffect } from 'react'
 import type { DuplexPhase } from '../../hooks/useDuplexVoice'
@@ -53,8 +52,7 @@ export interface PresenceHaloProps {
 // top must be generous AND the under-bloom's vertical extent is CLAMPED to
 // the available headroom (see paint): a wide desktop pill made the bloom
 // radius (0.55 × pill width ≈ 500px) overshoot a fixed extension, clipping
-// the gradient mid-alpha — a visible horizontal line across the messages
-// (operator photo, 2026-08-12 04:41).
+// the gradient mid-alpha — a visible horizontal line across the messages.
 const TOP_EXT = 192
 const SIDE_EXT = 48
 const TOP_FADE = 64 // particles dissolve within this band below the top edge
@@ -170,11 +168,11 @@ export function PresenceHalo({ phase, getLevels }: PresenceHaloProps) {
 
       // Target intensity: phase base + breathing + audio gain. Reduced
       // motion stills the breath (oscillation) but keeps audio reactivity.
-      // The MIC term rides EVERY live phase (operator ask 2026-08-25): the
-      // halo must visibly react the moment the user's voice registers —
-      // even mid-'speaking' or through a long 'thinking' tool phase, and
-      // even for speech that never dispatches a prompt. Phase changes the
-      // color; the voice always drives the light.
+      // The MIC term rides EVERY live phase: the halo must visibly react
+      // the moment the user's voice registers — even mid-'speaking' or
+      // through a long 'thinking' tool phase, and even for speech that
+      // never dispatches a prompt. Phase changes the color; the voice
+      // always drives the light.
       const breath = reduced ? 0.5
         : 0.5 + 0.5 * Math.sin(t * (ph === 'connecting' ? 2.2 : 1.5))
       let target: number
@@ -352,8 +350,7 @@ export function PresenceHalo({ phase, getLevels }: PresenceHaloProps) {
   // (the desktop "misplaced rectangle"), and on dpr>1 phones measure()'s
   // bitmap writes fed back into the intrinsic size — exponential growth on
   // every resize until the element scrolled the page and the bitmap blew
-  // past the GPU texture limit and composited WHITE (the operator's white
-  // slab, all three rounds).
+  // past the GPU texture limit and composited WHITE.
   return (
     <canvas
       ref={canvasRef}

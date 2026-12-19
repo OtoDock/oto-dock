@@ -7,10 +7,10 @@
 # plenty of droppable page cache exists. A short memory burst from a
 # sandboxed tool container can then leave the server's pages parked in swap,
 # and the next request that touches them stalls the whole dashboard for as
-# long as the page-in takes (observed live: one-minute freezes minutes AFTER
-# the burst had already ended). vm.swappiness=10 keeps reclaim preferring
-# page cache over process memory, which is the right trade for a host whose
-# main job is serving the platform.
+# long as the page-in takes (one-minute freezes, minutes AFTER the burst has
+# ended). vm.swappiness=10 keeps reclaim preferring page cache over process
+# memory, which is the right trade for a host whose main job is serving the
+# platform.
 #
 # What it does — nothing else on the host is touched:
 #   * writes /etc/sysctl.d/90-otodock.conf with vm.swappiness=10

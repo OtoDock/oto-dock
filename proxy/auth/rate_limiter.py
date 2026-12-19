@@ -24,12 +24,14 @@ Two entry points:
 import hashlib
 import logging
 import secrets
+import threading
 import time
 from collections import Counter
 from datetime import datetime
 
 import config
 from auth import tokens
+from auth.password import issued_before_password_change
 from storage import database as db
 from storage.pg import run_db
 
@@ -256,6 +258,27 @@ def release_login_attempt(key: str) -> None:
 _TARPIT_THRESHOLD = 5  # attempts before tarpit kicks in
 _TARPIT_BASE_DELAY = 1.0  # seconds
 _TARPIT_MAX_DELAY = 16.0  # cap
+# A count whose last failure is older than this reads as zero. The delay tops
+# out at 16 s, so an hour of quiet costs the slow-down nothing.
+TARPIT_FORGET_S = 3600.0
+_SHADOW_MAX = 10_000
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _tarpit_wait(attempts: int, last_failed_ts: float | None, now: float) -> float:
+    """The seconds an attempt waits (0: it goes on): 2^(attempts - threshold)
+    seconds after the last failure, capped. One rule for an account and for
+    an email with no password account; the counts themselves start again
+    after ``TARPIT_FORGET_S`` of quiet (``db_users.record_failed_login``,
+    ``shadow_check_and_count``)."""
+    if last_failed_ts is None or attempts < _TARPIT_THRESHOLD:
+        return 0.0
+    delay = min(_TARPIT_BASE_DELAY * (2 ** (attempts - _TARPIT_THRESHOLD)), _TARPIT_MAX_DELAY)
+    elapsed = now - last_failed_ts
+    return 0.0 if elapsed >= delay else delay - elapsed
 
 
 def check_account_tarpit(sub: str) -> tuple[bool, float]:
@@ -266,28 +289,48 @@ def check_account_tarpit(sub: str) -> tuple[bool, float]:
     user = db.get_user(sub)
     if not user:
         return True, 0
-
-    attempts = user.get("failed_login_attempts", 0)
-    if attempts < _TARPIT_THRESHOLD:
-        return True, 0
-
     last_failed = user.get("last_failed_login")
-    if not last_failed:
-        return True, 0
-
-    # Calculate delay: 2^(attempts - threshold) seconds, capped
-    excess = attempts - _TARPIT_THRESHOLD
-    delay = min(_TARPIT_BASE_DELAY * (2 ** excess), _TARPIT_MAX_DELAY)
-
-    # Check if enough time has passed since last failure
     try:
-        last_ts = datetime.fromisoformat(last_failed).timestamp()
-        elapsed = time.time() - last_ts
-        if elapsed >= delay:
-            return True, 0
-        return False, delay - elapsed
+        last_ts = datetime.fromisoformat(last_failed).timestamp() if last_failed else None
     except (ValueError, TypeError):
         return True, 0
+    wait = _tarpit_wait(int(user.get("failed_login_attempts") or 0), last_ts, _now())
+    return (True, 0) if wait <= 0 else (False, wait)
+
+
+# An email that no password account here has meets the slow-down an account
+# meets, so the sign-in page answers it alike: its count is kept in memory by
+# the email's key, since there is no row to keep it on. Lost at a restart.
+_shadow: dict[str, tuple[int, float]] = {}
+_shadow_lock = threading.Lock()
+
+
+def shadow_check_and_count(email: str) -> tuple[bool, float]:
+    """The slow-down's check for an email with no password account and, when
+    the attempt goes on, one failure counted (as ``_check_and_count`` counts
+    one for an account). Returns (allowed, wait_seconds)."""
+    key = forgot_email_key(email)
+    now = _now()
+    with _shadow_lock:
+        count, last = _shadow.get(key, (0, None))
+        wait = _tarpit_wait(count, last, now)
+        if wait > 0:
+            return False, wait
+        if last is None or now - last >= TARPIT_FORGET_S:
+            count = 0
+        _shadow.pop(key, None)
+        _shadow[key] = (count + 1, now)
+        if len(_shadow) > _SHADOW_MAX:
+            for old in [k for k, (_, t) in _shadow.items() if now - t >= TARPIT_FORGET_S]:
+                del _shadow[old]
+            while len(_shadow) > _SHADOW_MAX:
+                del _shadow[next(iter(_shadow))]
+    return True, 0.0
+
+
+def reset_shadow_for_tests() -> None:
+    with _shadow_lock:
+        _shadow.clear()
 
 
 def _clear_account_failures(sub: str) -> None:
@@ -344,13 +387,10 @@ def trusted_device_for(claims: dict | None, user: dict) -> str:
     gives it back when the password was right or none was checked."""
     if not claims or claims.get("sub") != user.get("sub"):
         return ""
-    changed = user.get("password_changed_at")
-    if changed:
-        try:
-            if int(claims.get("iat") or 0) < datetime.fromisoformat(changed).timestamp() - 5:
-                return ""
-        except (ValueError, TypeError):
-            return ""
+    # The change's own request mints the changer's new mark around the same
+    # moment: five seconds of grace keep that mark.
+    if issued_before_password_change(int(claims.get("iat") or 0), user, grace_s=5):
+        return ""
     jti = str(claims["jti"])
     allowed, _ = check_rate_limit("login_device", jti)
     if not allowed:

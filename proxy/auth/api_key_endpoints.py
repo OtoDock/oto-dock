@@ -39,6 +39,7 @@ _ROUTES: tuple[KeyRoute, ...] = (
     KeyRoute(re.compile(r"^/v1/api/agents$"), frozenset({"GET"}), ANY),
     KeyRoute(re.compile(r"^/v1/api/openapi\.json$"), frozenset({"GET"}), ANY),
     KeyRoute(re.compile(r"^/v1/api/otodock\.py$"), frozenset({"GET"}), ANY),
+    KeyRoute(re.compile(r"^/v1/api/otodock-platform\.zip$"), frozenset({"GET"}), ANY),
     KeyRoute(re.compile(r"^/v1/api/chats$"), frozenset({"GET", "POST"}), "chat"),
     KeyRoute(re.compile(rf"^/v1/api/chats/{_SEG}$"), frozenset({"GET"}), "chat"),
     KeyRoute(re.compile(rf"^/v1/api/chats/{_SEG}/messages$"), frozenset({"POST"}), "chat"),

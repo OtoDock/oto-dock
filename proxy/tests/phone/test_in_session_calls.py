@@ -122,6 +122,25 @@ def test_eligibility_needs_the_tied_users_own_dashboard_chat(temp_db, daemon_in_
     assert _eligible(**{**base, "sid": "sid-y"})[1] == "another agent's chat"
 
 
+def test_a_call_placed_from_a_persons_chat_after_its_call_runs_inside_it(temp_db, daemon_in_session):
+    """A chat an earlier call wrote for the tied person is theirs once that
+    call has ended: a call placed from it runs inside it, as from any chat of
+    theirs. While a call holds it, and for the agent's conversation, it does not."""
+    from core.session.visibility import PHONE_CHAT_OWNER
+    from services.phone import call_chats
+    tied = _user("tied-after", "editor")
+    _chat(CHAT, tied, session_id=SID, source_type="phone")
+    base = dict(sid=SID, agent=AGENT, user_sub=tied, route=_user_route(tied))
+    assert _eligible(**base) == (CHAT, "")
+    call_chats.hold(CHAT, "sid-earlier-call")
+    try:
+        assert _eligible(**base) == ("", "a phone chat")
+    finally:
+        call_chats.release(CHAT, "sid-earlier-call")
+    _chat("chat-conv", PHONE_CHAT_OWNER, session_id="sid-conv", source_type="phone")
+    assert _eligible(**{**base, "sid": "sid-conv"}) == ("", "a phone chat")
+
+
 def test_eligibility_needs_a_daemon_that_runs_calls_in_chats(temp_db):
     tied = _user("tied-d", "editor")
     _chat(CHAT, tied, session_id=SID)
@@ -226,8 +245,9 @@ class FakeCallPump:
 
     def __init__(self, *, chat_id, session_id, producer, event_queue, perm_queue,
                  scope, source_type):
-        self.chat_id = chat_id
+        self.chat_id, self.session_id = chat_id, session_id
         self.source_type = source_type
+        self.steers: list = []
         self.producer = producer
         self.event_queue = event_queue
         self.rows: list[str] = []
@@ -249,6 +269,18 @@ class FakeCallPump:
 
     def detach(self, q):
         pass
+
+    def record_steer(self, qi) -> bool:
+        """The steer's record in stream order: ``steered`` comes out where it
+        went in."""
+        if self._done:
+            return False
+        self.steers.append(qi)
+        self.event_queue.put_nowait(CommonEvent("steered", {"queue_id": qi.queue_id}))
+        return True
+
+    def leaves_steers_unread(self) -> bool:
+        return False
 
     def close_queue(self):
         self.closed_queue = True
@@ -297,15 +329,17 @@ def attach_env(phone_ws_env, monkeypatch):  # noqa: F811
         return layer.alive
     layer.is_session_alive = _alive
 
-    from core.events import chat_writer, stream_pump
+    from core.events import chat_writer, pump_queue, stream_pump
     FakeCallPump.instances = []
     stream_pump._active_pumps.clear()
     monkeypatch.setattr(stream_pump, "ChatStreamPump", FakeCallPump)
     # The chat's durable note (the attach ended under the call) and the
     # proxy's close of the daemon's socket, both observable.
     layer.notes = []
-    monkeypatch.setattr(stream_pump, "store_chat_wake",
-                        lambda cid, text, person="": layer.notes.append((cid, text, person)) or True)
+    def _note(cid, text, person=""):
+        return layer.notes.append((cid, text, person)) or True
+    monkeypatch.setattr(stream_pump, "store_chat_wake", _note)
+    monkeypatch.setattr(pump_queue, "store_chat_wake", _note)
     monkeypatch.setattr(chat_writer, "submit", lambda cid, job, label="": job())
     ws.closed = []
 
@@ -327,7 +361,12 @@ def attach_env(phone_ws_env, monkeypatch):  # noqa: F811
     from core.session import session_manager, visibility
     from services.remote import remote_status
     from storage.agents import agent_store
-    monkeypatch.setattr(ws_dashboard, "acting_role_of", lambda sub, agent, fallback_user=None: "editor")
+    from ws import dashboard_session_rules
+
+    def _editor(sub, agent, fallback_user=None):
+        return "editor"
+    monkeypatch.setattr(ws_dashboard, "acting_role_of", _editor)
+    monkeypatch.setattr(dashboard_session_rules, "acting_role_of", _editor)
     monkeypatch.setattr(agent_store, "get_agent", lambda name: {"name": name, "execution_path": "claude-code-cli"})
     monkeypatch.setattr(remote_status, "resolve_execution_target", lambda *a, **kw: ("local", None))
     monkeypatch.setattr(remote_status, "serving_compute_machine", lambda *a, **kw: None)
@@ -343,6 +382,10 @@ def attach_env(phone_ws_env, monkeypatch):  # noqa: F811
     layer.wait_session_reconnect = _wait_reconnect
     monkeypatch.setattr(visibility, "is_shared_only", lambda agent: False)
     monkeypatch.setattr(phone_attach, "_context_text", lambda rid, can_transfer=True: "CTX")
+    # Whether the call's person may open the chat, read at each utterance.
+    from core.events import chat_steer
+    layer.may_open = {"u1"}
+    monkeypatch.setattr(chat_steer, "_may_open", lambda sub, chat: sub in layer.may_open)
     grant = in_session_calls.mint(session_id=SID, chat_id=CHAT, agent="unified",
                                   user_sub="u1", phone_number="+30210")
     return ws, layer, grant
@@ -609,31 +652,210 @@ def test_an_unknown_grant_refuses_the_attach(attach_env):
     asyncio.run(run())
 
 
-def test_a_barge_in_cancels_the_turn_and_the_call_goes_on(attach_env):
+async def _a_call_whose_turn_runs(ws, grant, layer, *, steers=False):
+    """The attach up, its first words' engine turn running (held open)."""
+    handler = await _run_handler(ws)
+    ws.push(_attach_warmup(grant))
+    await ws.wait_for_frame(lambda f: f["type"] == "warmup_ready")
+    layer.supports_steer = steers
+    layer.gate = asyncio.Event()
+    ws.push({"type": "chat", "prompt": "book a table", "turn": 1})
+    await ws.wait_for_frame(lambda f: f["type"] == "text" and f.get("turn") == 1)
+    return handler
+
+
+async def _hang_up(ws, handler):
+    ws.push({"type": "chat", "prompt": "bye", "turn": 99, "system": True, "resume": True})
+    ws.push({"type": "close"})
+    await handler
+    await _pump_finished()
+
+
+def _texts(ws, turn):
+    return "".join(f["data"]["content"] for f in ws.sent if f["type"] == "text" and f.get("turn") == turn)
+
+
+def _dones(ws, turn):
+    return [f for f in ws.sent if f["type"] == "done" and f.get("turn") == turn]
+
+
+async def _until(check, tries=200):
+    for _ in range(tries):
+        if check():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the call never got there")
+
+
+def test_a_talk_over_never_stops_the_agent(attach_env):
+    """A talk-over on a call in a person's chat cuts only the voice: no
+    engine abort, no cancel; the turn runs to its end, and the words after
+    it carry the note of what was heard."""
     ws, layer, grant = attach_env
 
     async def run():
-        handler = await _run_handler(ws)
-        ws.push(_attach_warmup(grant))
-        await ws.wait_for_frame(lambda f: f["type"] == "warmup_ready")
-        layer.gate = asyncio.Event()
-        ws.push({"type": "chat", "prompt": "long one", "turn": 1})
-        await ws.wait_for_frame(lambda f: f["type"] == "text" and f.get("turn") == 1)
+        handler = await _a_call_whose_turn_runs(ws, grant, layer)
         ws.push({"type": "abort", "turn": 1})
         await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
-        assert len(layer.cancelled) == 1 and layer.cancelled[0].endswith("Phone (+30210): long one")
+        assert layer.cancelled == [] and layer.aborted == []
+        layer.gate.set()
+        await _until(lambda: layer.prompts and phone_attach.live_for_chat(CHAT).turn_task is None)
         layer.gate = None
         ws.push({"type": "chat", "prompt": "sorry, go on", "turn": 2})
         await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 2)
-        # The interruption rides the next prompt (the fake layer rebuilds nothing).
-        assert layer.prompts[-1].startswith("[The person interrupted")
-        assert len(FakeCallPump.instances) == 1
-        ws.push({"type": "chat", "prompt": "bye", "turn": 3, "system": True, "resume": True})
-        ws.push({"type": "close"})
-        await handler
-        await _pump_finished()
+        assert layer.prompts[-1] == ("[The user interrupted your previous spoken reply — they did not hear "
+                                     "the rest.]\n\nPhone (+30210): sorry, go on")
+        assert FakeCallPump.instances[-1].rows[-1] == "Phone (+30210): sorry, go on"
+        assert len(FakeCallPump.instances) == 1 and layer.cancelled == []
+        await _hang_up(ws, handler)
     asyncio.run(run())
     assert layer.closed == []
+
+
+def test_a_talk_over_ends_the_cut_reply_for_the_phone_service(attach_env):
+    """The cut turn's ``done`` goes out at once and once: its tail and its
+    engine turn's end send nothing more; a stale turn id gets nothing."""
+    ws, layer, grant = attach_env
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer)
+        ws.push({"type": "abort", "turn": 7})
+        await asyncio.sleep(0.05)
+        assert _dones(ws, 7) == [] and _dones(ws, 1) == []
+        ws.push({"type": "abort", "turn": 1})
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
+        layer.gate.set()
+        await _until(lambda: phone_attach.live_for_chat(CHAT).turn_task is None)
+        await asyncio.sleep(0.05)
+        assert len(_dones(ws, 1)) == 1 and "tail" not in _texts(ws, 1)
+        await _hang_up(ws, handler)
+    asyncio.run(run())
+
+
+def test_a_call_steers_its_own_turn(attach_env):
+    """The person's words go into the call's running engine turn with the
+    call's line prefix: the note in what the engine reads, the prefixed
+    words in the row, the label switched at the ``steered`` frame, the call
+    tools naming the new turn, and the reply's rest spoken under it."""
+    ws, layer, grant = attach_env
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer, steers=True)
+        ws.push({"type": "abort", "turn": 1})
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
+        ws.push({"type": "chat", "prompt": "for four people", "turn": 2, "barge_in_chars": 9})
+        await _until(lambda: layer.steered)
+        assert layer.steered == [(SID, "[The user interrupted your previous spoken reply; they heard only the "
+                                       "first 9 characters — they did not hear the rest.]\n\n"
+                                       "Phone (+30210): for four people")]
+        pump = FakeCallPump.instances[-1]
+        assert [qi.item.text for qi in pump.steers] == ["Phone (+30210): for four people"]
+        await _until(lambda: call_control.binding_for(SID) is not None
+                     and layer.turns_named and layer.turns_named[-1] == 2)
+        layer.gate.set()
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 2)
+        assert "tail" in _texts(ws, 2) and "tail" not in _texts(ws, 1)
+        assert len(_dones(ws, 1)) == 1 and len(_dones(ws, 2)) == 1
+        assert len(layer.prompts) == 1                         # no engine turn of its own
+        await _hang_up(ws, handler)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("frame", [{"system": True}, {"system": True, "resume": True}])
+def test_a_note_of_the_phone_service_never_steers_in_a_chat(attach_env, frame):
+    """S5: the service's own notes keep the call's queue: no row that reads
+    as the person's words, no steer."""
+    ws, layer, grant = attach_env
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer, steers=True)
+        ws.push({"type": "chat", "prompt": "[a note]", "turn": 2, **frame})
+        await asyncio.sleep(0.05)
+        assert layer.steered == [] and FakeCallPump.instances[-1].steers == []
+        layer.gate.set()
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 2)
+        assert layer.prompts[-1] == "[a note]"
+        if not frame.get("resume"):
+            await _hang_up(ws, handler)
+        else:
+            ws.push({"type": "close"})
+            await handler
+            await _pump_finished()
+    asyncio.run(run())
+
+
+def test_a_call_for_a_removed_person_is_refused_at_each_utterance(attach_env):
+    """S2 in a person's chat: the person read again for each thing said;
+    removed, each utterance hears the line's sentence and reaches nothing."""
+    ws, layer, grant = attach_env
+    from core.events import chat_steer
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer, steers=True)
+        layer.gate.set()
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
+        layer.may_open.clear()
+        for turn in (2, 3):
+            ws.push({"type": "chat", "prompt": f"words {turn}", "turn": turn})
+            refused = await ws.wait_for_frame(lambda f, t=turn: f["type"] == "error" and f.get("turn") == t)
+            assert refused["data"]["say"] == chat_steer.LINE_GONE
+        assert len(layer.prompts) == 1 and layer.steered == []
+        assert FakeCallPump.instances[-1].rows == ["Phone (+30210): book a table"]
+        await _hang_up(ws, handler)
+    asyncio.run(run())
+
+
+def test_a_door_that_cannot_answer_refuses_in_a_chat(attach_env, monkeypatch):
+    """S2: the door raises for a later utterance (a store read that failed).
+    The caller hears the turn's error, as on a call of its own, and nothing
+    reaches the agent: no steer, and no turn of their own on the call's
+    queue."""
+    ws, layer, grant = attach_env
+    from core.events import chat_steer
+
+    async def _broken_door(chat_id, hand):
+        raise RuntimeError("the store could not be read")
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer, steers=True)
+        monkeypatch.setattr(chat_steer, "door", _broken_door)
+        ws.push({"type": "chat", "prompt": "and pay the deposit", "turn": 2})
+        error = await ws.wait_for_frame(lambda f: f["type"] == "error" and f.get("turn") == 2)
+        assert "say" not in error["data"]
+        layer.gate.set()
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
+        await asyncio.sleep(0.05)
+        assert layer.steered == [] and FakeCallPump.instances[-1].steers == []
+        assert len(layer.prompts) == 1
+        await _hang_up(ws, handler)
+    asyncio.run(run())
+
+
+def test_a_talk_over_on_words_still_handed_over_is_answered_at_once(attach_env):
+    """M1 and the socket: a steer held in the engine's write, new words
+    arrive and are talked over before the ordered hand-over reaches them:
+    their ``done`` goes out at once, and the words still reach the agent."""
+    ws, layer, grant = attach_env
+
+    async def run():
+        handler = await _a_call_whose_turn_runs(ws, grant, layer, steers=True)
+        layer.steer_gate = asyncio.Event()
+        ws.push({"type": "abort", "turn": 1})
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 1)
+        ws.push({"type": "chat", "prompt": "second", "turn": 2})
+        await asyncio.sleep(0.05)
+        ws.push({"type": "chat", "prompt": "third", "turn": 3})
+        ws.push({"type": "abort", "turn": 3})
+        await ws.wait_for_frame(lambda f: f["type"] == "done" and f.get("turn") == 3, timeout=1.0)
+        assert layer.steered == []
+        layer.steer_gate.set()
+        await _until(lambda: layer.steered)
+        layer.gate.set()
+        await _until(lambda: any(p.endswith("third") for p in layer.prompts))
+        await asyncio.sleep(0.05)
+        assert len(_dones(ws, 3)) == 1 and _texts(ws, 3) == ""
+        await _hang_up(ws, handler)
+    asyncio.run(run())
 
 
 def test_the_chat_runs_its_turn_first(attach_env):
@@ -708,6 +930,34 @@ def test_an_engine_error_in_one_turn_leaves_the_call_running(attach_env):
     asyncio.run(run())
     assert layer.notes == []
     assert phone_attach.live_for_chat(CHAT) is None
+
+
+def test_every_turn_of_a_call_says_it_is_spoken(attach_env):
+    """What a layer caps a tool call by: the opening's, the person's and the
+    words after a cut answer."""
+    from core.events.common_events import TEXT
+    ws, layer, grant = attach_env
+    asked = []
+
+    async def send_message(session_id, prompt, **kwargs):
+        asked.append(kwargs)
+        layer.prompts.append(prompt)
+        yield CommonEvent(TEXT, {"content": "ok"})
+    layer.send_message = send_message
+
+    async def run():
+        handler = await _run_handler(ws)
+        ws.push(_attach_warmup(grant))
+        await ws.wait_for_frame(lambda f: f["type"] == "warmup_ready")
+        for turn, frame in enumerate(({"system": True}, {}, {"barge_in_chars": 12}), start=1):
+            ws.push({"type": "chat", "prompt": "words", "turn": turn, **frame})
+            await ws.wait_for_frame(lambda f, t=turn: f["type"] == "done" and f.get("turn") == t)
+        ws.push({"type": "chat", "prompt": "bye", "turn": 4, "system": True, "resume": True})
+        ws.push({"type": "close"})
+        await handler
+        await _pump_finished()
+    asyncio.run(run())
+    assert len(asked) >= 3 and all(kw.get("spoken") is True for kw in asked)
 
 
 def test_a_session_that_dies_under_the_call_ends_it_and_tells_the_chat(attach_env):

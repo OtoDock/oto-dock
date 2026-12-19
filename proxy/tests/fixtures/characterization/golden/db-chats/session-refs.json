@@ -1,0 +1,63 @@
+{
+ "by target": {
+  "": [
+   "s-continue",
+   "s-notify",
+   "s-unpinned"
+  ],
+  "compute-1": [
+   "s-compute"
+  ],
+  "local": [
+   "s-claude",
+   "s-default",
+   "s-direct",
+   "s-fresh",
+   "s-r-phone-fresh",
+   "s-r-phone-old",
+   "s-r-phone-person",
+   "t-codex",
+   "t-fresh"
+  ],
+  "machine-1": [
+   "s-rdirect",
+   "s-remote"
+  ],
+  "machine-2": [
+   "t-remote"
+  ]
+ },
+ "every ref": [
+  "s-claude",
+  "s-compute",
+  "s-continue",
+  "s-default",
+  "s-direct",
+  "s-fresh",
+  "s-notify",
+  "s-r-phone-fresh",
+  "s-r-phone-old",
+  "s-r-phone-person",
+  "s-rdirect",
+  "s-remote",
+  "s-unpinned",
+  "t-codex",
+  "t-fresh",
+  "t-remote"
+ ],
+ "protected since a later cutoff": [
+  [],
+  []
+ ],
+ "protected since the cutoff": {
+  "sessions": [
+   "s-claude",
+   "s-fresh",
+   "s-r-phone-fresh"
+  ],
+  "threads": [
+   "t-fresh",
+   "t-remote"
+  ]
+ }
+}

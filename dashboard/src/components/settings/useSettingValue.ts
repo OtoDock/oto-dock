@@ -1,5 +1,5 @@
 /**
- * The value behind a settings card in the chat (components/chat/SettingCard),
+ * The value behind a settings card in the chat (components/chat/cards/SettingCard),
  * beside the catalog it reads:
  * read and saved with the viewer's own sign-in through the catalog row's
  * binding (components/settings/catalog.ts). A REST binding reads the GET's

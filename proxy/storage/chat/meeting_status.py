@@ -1,5 +1,4 @@
-"""The meeting's status vocabulary — ``meetings.status`` named once
-(core-seams phase 8).
+"""The meeting's status vocabulary — ``meetings.status`` named once.
 
 Six stored values, every spelling frozen (the column, DEFAULT ``pending``;
 ``/v1/meetings*``): ``pending`` (created, not started), ``active`` (the

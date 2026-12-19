@@ -64,14 +64,16 @@ _LOCAL_RETRY_S = 1.0
 class ResumeUndecided(RuntimeError):
     """The probe gave no answer within its budget: the turn is refused and
     nothing of the chat changed. ``local``: the session's files are on the
-    platform and its disk could not read them (no machine to wait for)."""
+    platform and its disk could not read them (no machine to wait for).
+    ``connected``: its machine is there and silent, so its answer may come."""
 
-    def __init__(self, session_id: str, *, local: bool = False) -> None:
-        what = ("the session files of" if local
-                else "the machine of session")
-        super().__init__(f"{what} {session_id[:8]} did not answer the resume probe")
+    def __init__(self, session_id: str, *, local: bool = False, connected: bool = False) -> None:
+        what = ("The session files of" if local
+                else "The machine of session")
+        super().__init__(f"{what} {session_id[:8]} did not answer when asked to resume.")
         self.session_id = session_id
         self.local = local
+        self.connected = connected
 
 
 class ProbeWaitEnd(Enum):

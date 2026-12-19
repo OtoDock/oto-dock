@@ -52,10 +52,13 @@
     "agent_slug": "flow-agent",
     "body": "edited",
     "command_id": "<id>",
-    "expect": "live",
+    "expect": {
+     "hashes": []
+    },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -90,12 +93,16 @@
     "body": "edited",
     "command_id": "<id>",
     "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
      "mtime_ns": 7000000000,
      "size": 6
     },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
@@ -117,6 +124,8 @@
   ],
   "marks": {
    "sat-one-0|flow-agent|workspace/pb.txt": {
+    "failed": true,
+    "failed_at": 1000.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -124,9 +133,11 @@
      "size": 6
     },
     "mtime_ns": 900,
+    "person": "",
     "retry_at": 0.0,
     "size": 6,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "ok": false,
@@ -139,12 +150,16 @@
     "body": "edited",
     "command_id": "<id>",
     "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
      "mtime_ns": 7000000000,
      "size": 6
     },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    },
    {
@@ -173,6 +188,8 @@
   ],
   "marks": {
    "sat-one-0|flow-agent|workspace/pb.txt": {
+    "failed": true,
+    "failed_at": 1000.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -180,9 +197,11 @@
      "size": 6
     },
     "mtime_ns": 900,
+    "person": "",
     "retry_at": 0.0,
     "size": 6,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "ok": false,
@@ -195,12 +214,16 @@
     "body": "edited",
     "command_id": "<id>",
     "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
      "mtime_ns": 66,
      "size": 6
     },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    },
    {
@@ -229,6 +252,8 @@
   ],
   "marks": {
    "sat-one-0|flow-agent|workspace/pb.txt": {
+    "failed": true,
+    "failed_at": 1000.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -236,9 +261,11 @@
      "size": 6
     },
     "mtime_ns": 900,
+    "person": "",
     "retry_at": 0.0,
     "size": 6,
-    "stale": false
+    "stale": false,
+    "tries": 0
    }
   },
   "ok": false,
@@ -251,12 +278,16 @@
     "body": "edited",
     "command_id": "<id>",
     "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
      "mtime_ns": 66,
      "size": 6
     },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    },
    {
@@ -285,6 +316,8 @@
   ],
   "marks": {
    "sat-one-0|flow-agent|workspace/pb.txt": {
+    "failed": true,
+    "failed_at": 1000.0,
     "in_flight_until": 0.0,
     "machine": {
      "exists": true,
@@ -292,9 +325,11 @@
      "size": 6
     },
     "mtime_ns": 900,
+    "person": "",
     "retry_at": 0.0,
     "size": 6,
-    "stale": true
+    "stale": true,
+    "tries": 0
    }
   },
   "ok": false,
@@ -306,13 +341,58 @@
     "agent_slug": "flow-agent",
     "body": "edited",
     "command_id": "<id>",
-    "expect": "live",
+    "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
+     "mtime_ns": 66,
+     "size": 6
+    },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]
+ },
+ {
+  "fan_out": [
+   {
+    "agent": "flow-agent",
+    "exclude": "sat-one-0",
+    "marked": {
+     "sat-two-0": [
+      1,
+      2
+     ]
+    },
+    "path": "<agents>/flow-agent/workspace/pb.txt",
+    "rel": "workspace/pb.txt"
+   }
+  ],
+  "marks": {
+   "sat-one-0|flow-agent|workspace/pb.txt": {
+    "failed": true,
+    "failed_at": 1000.0,
+    "in_flight_until": 0.0,
+    "machine": {
+     "exists": true,
+     "mtime_ns": 7000000000,
+     "size": 6
+    },
+    "mtime_ns": 900,
+    "person": "",
+    "retry_at": 0.0,
+    "size": 6,
+    "stale": true,
+    "tries": 0
+   }
+  },
+  "ok": false,
+  "record": null,
+  "step": "the refused path is left: its lane settles it, nothing is sent",
+  "wire": []
  },
  {
   "fan_out": [
@@ -343,10 +423,17 @@
     "agent_slug": "flow-agent",
     "body": "edited",
     "command_id": "<id>",
-    "expect": "live",
+    "expect": {
+     "hashes": [
+      "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618"
+     ],
+     "mtime_ns": 66,
+     "size": 6
+    },
     "hash": "sha256:1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
     "path": "workspace/pb.txt",
     "path_kind": "agent_tree",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]

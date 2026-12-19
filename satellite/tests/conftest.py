@@ -8,11 +8,81 @@ swallowed the refusal; a test that needs the real daemon opts out with the
 ``real_codex_app_server`` marker.
 """
 
+import os
+import pathlib
+import sys
+
 import pytest
 
+from satellite import config as _satconfig
 from satellite._vendored.app_server_client import AppServerClient
 
 _REAL_CODEX_MARKER = "real_codex_app_server"
+
+#: What the program computes from the home folder when its module loads:
+#: (module, attribute, its place below the home). Each is pointed at the
+#: test's own home (``test_tests_home.py`` holds this list to the source).
+IMPORT_TIME_HOME = (
+    ("satellite.config", "_DEFAULT_CONFIG_PATH", (_satconfig.OTODOCK_DIRNAME, "satellite.conf")),
+    ("satellite.host.cli_versions", "_USER_NPM_PREFIX", (".npm-global",)),
+)
+_REAL_EXPANDUSER = os.path.expanduser
+_REAL_PATH_EXPANDUSER = pathlib.Path.expanduser
+#: The home folders read outside the tests' temp folders this test.
+_OUTSIDE: list[str] = []
+_TEMP_ROOT: list[pathlib.Path] = []
+
+
+def _inside_the_temp_folders(answer: pathlib.Path) -> pathlib.Path:
+    """``answer``, a home folder, or a refusal recorded for the teardown."""
+    root = _TEMP_ROOT[0] if _TEMP_ROOT else None
+    if root is None or not answer.resolve().is_relative_to(root):
+        _OUTSIDE.append(str(answer))
+        raise RuntimeError(
+            f"a test reached a home folder outside its temp folder ({answer}): "
+            "the program's tests run under the home folder conftest gives them")
+    return answer
+
+
+def _checked_home(cls=None) -> pathlib.Path:
+    """``Path.home`` during a test, which every read of the program's own
+    folder passes (``config.otodock_dir`` and each module that holds it by
+    name): a home outside the tests' temp folders is refused before any
+    caller writes there, and fails the test at its teardown."""
+    return _inside_the_temp_folders(pathlib.Path(_REAL_EXPANDUSER("~")))
+
+
+def _checked_expanduser(path):
+    """``os.path.expanduser`` and ``Path.expanduser`` during a test, which
+    read ``HOME`` without ``Path.home``: a ``~`` that names a home outside
+    the tests' temp folders is refused as ``Path.home`` refuses it."""
+    if os.fspath(path)[:1] in ("~", b"~"):
+        _inside_the_temp_folders(pathlib.Path(_REAL_EXPANDUSER("~")))
+    return _REAL_PATH_EXPANDUSER(path) if isinstance(path, pathlib.PurePath) else _REAL_EXPANDUSER(path)
+
+
+@pytest.fixture(autouse=True)
+def _home_is_a_temp_folder(tmp_path_factory, monkeypatch):
+    """Every test of the program runs with a home folder of its own: the box
+    that runs the suite has a live program under the real one. The home is a
+    temp folder, what the modules computed from the home at import is pointed
+    at it, and ``Path.home`` refuses any home outside the temp folders."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for module, attribute, parts in IMPORT_TIME_HOME:
+        __import__(module)
+        monkeypatch.setattr(sys.modules[module], attribute, home.joinpath(*parts))
+    _TEMP_ROOT[:] = [tmp_path_factory.getbasetemp().resolve()]
+    _OUTSIDE.clear()
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(_checked_home))
+    monkeypatch.setattr(os.path, "expanduser", _checked_expanduser)
+    monkeypatch.setattr(pathlib.Path, "expanduser", _checked_expanduser)
+    yield home
+    outside, _OUTSIDE[:] = list(_OUTSIDE), []
+    if outside:
+        pytest.fail(f"a test reached a home folder outside its temp folder: {', '.join(outside)}",
+                    pytrace=False)
 
 
 def pytest_configure(config):
@@ -80,8 +150,10 @@ def _no_update_claim_left():
     """An update claimed by one test (``claim_update``) is not another's."""
     from satellite.transport import lifecycle_update
     lifecycle_update.release_update()
+    lifecycle_update._stopping.clear()
     yield
     lifecycle_update.release_update()
+    lifecycle_update._stopping.clear()
 
 
 @pytest.fixture

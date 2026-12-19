@@ -1,0 +1,57 @@
+[
+ [
+  "a page size under the floor",
+  [
+   {
+    "agent_slug": "big",
+    "command_id": "p1",
+    "file_count": 256,
+    "lane": "send",
+    "more": true,
+    "page": 0,
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   },
+   {
+    "agent_slug": "big",
+    "command_id": "p1",
+    "file_count": 44,
+    "lane": "send",
+    "more": false,
+    "page": 1,
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "a page size over the ceiling",
+  [
+   {
+    "agent_slug": "big",
+    "command_id": "p2",
+    "file_count": 300,
+    "lane": "send",
+    "more": false,
+    "page": 0,
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ],
+ [
+  "an agent with no folder",
+  [
+   {
+    "agent_slug": "nobody",
+    "command_id": "p3",
+    "file_count": 0,
+    "lane": "send",
+    "more": false,
+    "page": 0,
+    "rules": "<RULES>",
+    "type": "file_manifest"
+   }
+  ]
+ ]
+]

@@ -17,6 +17,7 @@
    "last_signal": "end_turn",
    "last_signal_at": 1792188572.991,
    "persisted": 4,
+   "prompted": true,
    "question_pending": false,
    "title_set": true,
    "tool_rows": 2,

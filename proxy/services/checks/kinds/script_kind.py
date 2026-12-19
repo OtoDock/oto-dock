@@ -1,7 +1,9 @@
-"""The script kind (CHECKS.md "The script kind"): the check's script runs
+"""The script kind: the check's script runs
 through the platform's script runner with the judged session's own
-identity and mounts — the worker's authority, no escalation — where that
-session runs: the session's machine through the ``step_run`` frame, or for
+identity and mounts — the worker's authority, no escalation — at the lower
+of the session's role and the check's ceiling (``role_ceiling``: the
+manager tier for an agent's check, the owner's role for a person's own),
+where that session runs: the session's machine through the ``step_run`` frame, or for
 the platform's place the compute machine that serves it (with none, the
 script does not run: the platform runs no script itself). The check's folder
 is read-only at ``/check``; the
@@ -22,6 +24,7 @@ import uuid
 from pathlib import Path
 
 import config
+from auth import roles
 from core import placement
 from services.checks import changed_set as cs, kinds
 from services.checks.kinds import judge_kind
@@ -67,8 +70,30 @@ def _read_script(check) -> tuple[bytes, str]:
     return data, sha
 
 
-def build_spec(check, target, changed: dict, *, script: bytes, sha256: str) -> runner.ScriptSpec:
+def role_ceiling(check) -> str:
+    """The highest role the check's script runs with. An agent's check is
+    part of the agent's configuration: the manager tier, the role that may
+    write it, with no person looked up, so nobody's later role change, removal
+    or deleted account changes how it runs. A person's own check follows its
+    owner: the owner's role on the agent now (a username, or a sub on an agent
+    with no personal sessions), a viewer's for an owner who is gone.
+    Synchronous: the store, for a person's own check alone."""
+    if not check.owner:
+        return roles.MANAGER
+    from auth.providers import acting_role_of
+    from storage import database as task_store
+    owner = check.owner
+    sub = task_store.get_user_sub_by_username(owner) or (owner if task_store.get_user(owner) else "")
+    return acting_role_of(sub, check.agent) if sub else roles.VIEWER
+
+
+def build_spec(check, target, changed: dict, *, script: bytes, sha256: str,
+               ceiling: str = "") -> runner.ScriptSpec:
+    """The script's run. ``ceiling`` is ``role_ceiling``'s answer: an
+    agent's check runs at the judged session's role, at manager inside an
+    admin's turn, never above."""
     sec = target.security
+    role = roles.capped(target.role, ceiling) if ceiling else target.role
     mount_shared = bool(getattr(sec, "mount_shared", True))
     # A shared session of a logged-in person still names the person; its
     # folder is the agent's workspace, not the person's (which a machine
@@ -76,10 +101,11 @@ def build_spec(check, target, changed: dict, *, script: bytes, sha256: str) -> r
     return runner.ScriptSpec(
         run_id=str(uuid.uuid4()), agent=target.agent, script=script, sha256=sha256,
         run_name=str(check.doc["script"]["run"]),
-        role=target.role, username=target.username, user_sub=target.user_sub,
+        role=role, username=target.username, user_sub=target.user_sub,
         is_admin_agent=bool(getattr(sec, "is_admin_agent", False)),
         mount_shared=mount_shared,
-        knowledge_rw=bool(getattr(sec, "knowledge_rw", False)),
+        # The knowledge write is the manager tier's, as a capped run's is.
+        knowledge_rw=bool(getattr(sec, "knowledge_rw", False)) and roles.can_manage(role),
         default_scope=target.scope,
         workspace_relative=cs.workspace_relative_of(target),
         knowledge_relative="knowledge" if mount_shared else "",
@@ -156,7 +182,8 @@ async def run(check, target, changed: dict, *, round_no: int) -> Verdict:
     place = target.placement.machine_id if remote else placement.LOCAL
     try:
         script, sha = await asyncio.to_thread(_read_script, check)
-        spec = build_spec(check, target, changed, script=script, sha256=sha)
+        ceiling = await asyncio.to_thread(role_ceiling, check)
+        spec = build_spec(check, target, changed, script=script, sha256=sha, ceiling=ceiling)
         if remote:
             res = await runner.run_remote(spec, target.placement.machine_id)
         else:

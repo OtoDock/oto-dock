@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from core import file_hash
 from core.remote.satellite_push_run import (
     FAILED,
     SENT,
@@ -24,6 +25,7 @@ from core.remote.satellite_push_run import (
     _push_send_frame,
     _PushRun,
 )
+from core.remote.sync import steps
 from services.infra import safe_fs
 
 if TYPE_CHECKING:
@@ -57,8 +59,9 @@ def push_ceiling_s(size: int) -> float:
 def _staging_name(name: str) -> str:
     """A pull's own staging name beside ``name``: hidden, random, and
     ending in ``.partial`` (both manifests skip it, retention reaps an
-    orphan). The name part is cut to 200 bytes so the whole fits in 255."""
-    base = os.fsdecode(os.fsencode(name)[:200])
+    orphan). The name part is cut as a temp name's is (``safe_fs``), so the
+    whole fits in 255 and is never cut inside a letter."""
+    base = os.fsdecode(safe_fs._temp_head(name))
     return f".{base}.{secrets.token_hex(8)}.partial"
 
 
@@ -79,6 +82,24 @@ def _close_opened_root(job: "asyncio.Future[tuple[int, str]]") -> None:
         return
     with contextlib.suppress(OSError):
         os.close(job.result()[0])
+
+
+ABSENT = "absent"
+
+
+def seen_copy(got: os.stat_result) -> tuple[int, ...]:
+    """A copy as ``replaces`` names it: its size and time, its inode and its
+    change time, so a rewrite that puts the size and the time back is seen."""
+    return (got.st_size, got.st_mtime_ns, got.st_ino, got.st_ctime_ns)
+
+
+def _copy_at(st: "_PullStream") -> "tuple[int, ...] | str":
+    """The pull's destination as ``replaces`` names it, looked at beneath its root."""
+    try:
+        got = safe_fs.lstat_beneath(st.rootfd, st.dest_rel)
+    except FileNotFoundError:
+        return ABSENT
+    return seen_copy(got)
 
 
 @dataclass
@@ -112,6 +133,9 @@ class _PullStream:
     expected_hash: str = ""
     # The sha256 of the bytes the commit renamed into place.
     committed_hash: str = ""
+    # The staged file's status, closed and not yet renamed.
+    wrote: os.stat_result | None = None
+    mtime: float | None = None
     # The connection the pull went out on (a replacement rejects it by
     # identity), when it started and when its last chunk came (monotonic),
     # and the chunk count the satellite announced (its ceiling).
@@ -126,6 +150,11 @@ class _PullStream:
     # The caller left before the commit ran (its path lock went with it):
     # the job cleans up instead of renaming over a write made since.
     abandoned: bool = False
+    # The copy at the destination the pull may replace (``seen_copy``) or
+    # ``ABSENT`` (``pull_file_to_path(replaces=)``), and what came when the
+    # commit found another one there instead.
+    replaces: object = None
+    came_hash: str = ""
     # The destination is a platform copy the sync hashes (not a private
     # snapshot, nor the host cache under the agents root): only then is its
     # verified hash worth keeping.
@@ -133,6 +162,9 @@ class _PullStream:
     # The caller's ``progress_cb(bytes_received, bytes_expected)``, called in
     # the receive loop after each written chunk: synchronous and quick.
     progress_cb: "Callable[[int, int], object] | None" = None
+    # The folder the machine named when it refused the pull as not mounted
+    # there (``""`` the whole tree), None for any other end.
+    away_folder: str | None = None
 
 
 def _is_descriptor_path(source: object) -> bool:
@@ -158,6 +190,8 @@ class SatelliteFileVerbsMixin(_Host):
         expect: "dict | str | None" = None,
         stale_out: dict | None = None,
         frame_fields: dict | None = None,
+        stop: asyncio.Event | None = None,
+        ack_out: dict | None = None,
     ) -> bool:
         """Push a file to the satellite and wait for its ack.
 
@@ -205,19 +239,33 @@ class SatelliteFileVerbsMixin(_Host):
         caller that records a merge base of that hash never records one of
         other bytes.
 
-        ``expect`` is what the platform knows of the machine's copy of an
-        agent-tree path: its ``{size, mtime_ns}`` (the manifest, a pull, a
-        previous push) or ``"live"`` (nothing). A 0.5.150 satellite leaves a
-        file that does not match, or one written within its live window,
-        alone and answers ``stale``: the push returns False and
-        ``stale_out`` (when given) takes the ack's ``reason`` and the file's
-        ``size`` and ``mtime_ns``. An older satellite ignores the key. The
-        committed stat a 0.5.150 ``ok`` ack carries is recorded as the
-        machine's copy (``remote_file_flow.record_pushed_stat``).
+        ``expect`` is what the platform knows of the machine's copy:
+        ``{"hashes": [...], "size", "mtime_ns"}`` (``sync.push.expectation``),
+        the hashes the copy there may hold and lose, its stat when one is
+        known. A program that does not hold what it expects leaves its file
+        alone and answers ``stale``: the push returns False and ``stale_out``
+        (when given) takes the ack's ``reason``, the file's ``size`` and
+        ``mtime_ns``, its ``hash`` when the program hashed it and the
+        ``name`` it stands under when that is another spelling. The
+        committed stat an ``ok`` ack carries is recorded as the machine's
+        copy (``remote_file_flow.record_pushed_stat``).
+
+        Every frame of one push carries its ``transfer``, minted here. A push
+        that gives up on its answers with the link up (no answer in time,
+        past its ceiling, a frame lost) tells the machine
+        (``file_push_cancel``), which drops it before its commit. ``ack_out``
+        (when given) takes ``rejected`` (a refusal's reason), ``committed``
+        (the last frame's stat) and ``cancelled`` (``transfer``, the newest
+        frame's ``command_id`` and whether the last frame went), so the
+        caller can read an answer that still comes (``sync.push.late_answer``).
+
+        ``stop`` set (a report of the file came) ends a push whose last frame
+        has not gone, with nothing written there, and waits for the ack of one
+        whose last frame has.
 
         Returns True on success, False on a refusal, a stall, a dropped or
-        replaced connection, the cap, or a source that vanished or changed
-        size.
+        replaced connection, the cap, a stop, or a source that vanished or
+        changed size.
         """
         import hashlib as _hashlib
 
@@ -242,7 +290,7 @@ class SatelliteFileVerbsMixin(_Host):
                 st = await asyncio.to_thread(os.stat, path)
                 size = st.st_size
                 if content_hash is None:
-                    content_hash = await asyncio.to_thread(file_sync._hash_file, path)
+                    content_hash = await asyncio.to_thread(file_hash.hash_path, path)
             except OSError as e:
                 logger.warning("push_file: cannot read %s: %s", path, e)
                 return False
@@ -304,16 +352,29 @@ class SatelliteFileVerbsMixin(_Host):
             path=path if from_path else None, size=size, content_hash=content_hash,
             fh=fh, chunk_size=chunk_size, inline=inline, total_chunks=total_chunks,
             stall=stall, started=started, ceiling_at=ceiling_at, last_progress=started,
-            frame_fields=frame_fields,
+            frame_fields=frame_fields, transfer="" if frame_fields is not None else secrets.token_hex(6),
+            ack_out=ack_out,
         )
+        # ``stop`` (a report of the file came): a push whose last frame has not
+        # gone stops before it and has written nothing, since the program puts
+        # the file in place at the last frame alone. One whose last frame has
+        # gone is waited for, by its ack, a stall at most from the stop.
+        stopping = asyncio.ensure_future(stop.wait()) if stop is not None else None
         try:
             while True:
                 if await _push_reap_answers(run) == FAILED:
                     return False
                 if run.idx >= total_chunks and not run.outstanding:
                     break
+                if stop is not None and stop.is_set():
+                    if run.idx < total_chunks:
+                        run.failure = "stopped: the file was changed on the machine"
+                        return False
+                    ceiling_at = run.ceiling_at = min(ceiling_at, time.monotonic() + stall)
                 if await _push_read_chunk(run) == FAILED:
                     return False
+                if stop is not None and stop.is_set() and run.idx < total_chunks:
+                    continue
                 verdict = await _push_send_frame(run)
                 if verdict == FAILED:
                     return False
@@ -325,12 +386,15 @@ class SatelliteFileVerbsMixin(_Host):
                 if now >= deadline:
                     run.failure = (f"no answer for {stall:.0f} s" if deadline < ceiling_at
                                    else f"past its {ceiling_at - started:.0f} s ceiling")
+                    run.gave_up = True
                     return False
                 # Any answer wakes the push: the oldest one moves it on, a
                 # later one first shows a lost frame.
                 waits = {fut for _c, fut, _t, _e in run.outstanding}
                 if run.taking is not None:
                     waits.add(run.taking)
+                if stopping is not None and not stopping.done():
+                    waits.add(stopping)
                 await asyncio.wait(waits, timeout=deadline - now,
                                    return_when=asyncio.FIRST_COMPLETED)
             await run.notify(size, size)
@@ -343,6 +407,8 @@ class SatelliteFileVerbsMixin(_Host):
             )
             return True
         finally:
+            if stopping is not None:
+                stopping.cancel()
             if run.taking is not None:
                 credit.abandon(run.taking_n, run.taking)
             if run.ready:
@@ -352,6 +418,8 @@ class SatelliteFileVerbsMixin(_Host):
                 self._pending_acks.pop(cid, None)
                 if not fut.done():
                     fut.cancel()
+            if run.gave_up and run.last_cid and run.transfer:
+                self._cancel_push(run)
             if run.failure:
                 logger.warning(
                     "push to %s %s failed with %.1f of %.1f MB acked: %s",
@@ -360,6 +428,19 @@ class SatelliteFileVerbsMixin(_Host):
             if fh is not None:
                 with contextlib.suppress(Exception):
                     fh.close()
+
+    def _cancel_push(self, run: "_PushRun") -> None:
+        """A push given up on with the link up: the machine drops it before its
+        commit, and answers ``dropped`` or, past its commit, the push's own
+        ``ok`` (``sync.push.late_answer`` reads either)."""
+        if self._connections.get(run.machine_id) is not run.conn:
+            return
+        if run.ack_out is not None:
+            run.ack_out["cancelled"] = {"transfer": run.transfer, "command_id": run.last_cid,
+                                        "last": run.idx >= run.total_chunks}
+        with contextlib.suppress(Exception):
+            run.conn.enqueue_send_nowait(
+                {"type": "file_push_cancel", "transfer": run.transfer, "command_id": run.last_cid})
 
     async def stat_file(
         self,
@@ -377,7 +458,11 @@ class SatelliteFileVerbsMixin(_Host):
         involves cross-host clock skew. Returns ``None`` on timeout, policy
         reject or disconnect. ``None`` means "don't trust the cache":
         callers fall back to a full pull, never to serving stale bytes.
+        Raises ``NotMounted`` (a ``ValueError``) when the machine answers
+        that the path's folder is not mounted there.
         """
+        from core.remote.connection.commands import CommandRefused
+        from core.remote.sync.paths import UNMOUNTED, NotMounted
         try:
             ack = await self.send_command(
                 machine_id,
@@ -389,6 +474,11 @@ class SatelliteFileVerbsMixin(_Host):
                 },
                 timeout=timeout,
             )
+        except CommandRefused as refused:
+            if refused.ack.get("reason") == UNMOUNTED:
+                folder = refused.ack.get("folder")
+                raise NotMounted(folder if isinstance(folder, str) else None) from None
+            return None
         except RuntimeError:
             return None
         if not isinstance(ack, dict) or ack.get("status") != "ok":
@@ -411,6 +501,10 @@ class SatelliteFileVerbsMixin(_Host):
         request_fields: dict | None = None,
         progress_cb: "Callable[[int, int], object] | None" = None,
         hash_out: dict | None = None,
+        replaces: "tuple[int, ...] | str | None" = None,
+        came_out: dict | None = None,
+        mtime: float | None = None,
+        read: bool = False,
     ) -> bool:
         """Stream a file from the satellite to ``dest_path`` (bounded memory).
 
@@ -435,9 +529,24 @@ class SatelliteFileVerbsMixin(_Host):
         must be synchronous and quick; one that raises is logged and the
         pull goes on.
 
-        ``hash_out`` (when given) takes ``hash`` and ``size``, the sha256 and
-        the length of the bytes the pull committed, on success only: the bytes
-        the machine sent.
+        ``hash_out`` (when given) takes ``hash``, ``size`` and ``wrote``, the sha256,
+        the length and the file's status of the bytes the pull committed, once they are at the
+        destination (a caller cancelled during the commit finds them too): the
+        bytes the machine sent.
+
+        ``replaces`` (``seen_copy`` or ``ABSENT``): the copy at the
+        destination the pull was judged against. The commit looks again right
+        before its rename and fails when another stands there: nothing lands,
+        and ``came_out`` (when given) takes ``hash`` and ``size`` of what came.
+        A filled ``hash_out`` always means the bytes are at the destination.
+
+        ``mtime``: the time the committed file takes (a restore keeps its
+        machine's), given to the staged file before its rename: a save that
+        lands at the name after the rename keeps its own.
+
+        ``read``: a read through the platform, which the machine answers as it
+        answers the read's stat. ``came_out`` (when given) takes ``away``, the
+        folder the machine named when it refused the pull as not mounted there.
 
         Same ``ref.kind`` semantics as ``push_file``. A destination in the
         agents tree is reached beneath the agents root with no component
@@ -494,7 +603,9 @@ class SatelliteFileVerbsMixin(_Host):
             started=started,
             max_bytes=max(0, max_bytes or 0),
             in_agents_tree=_in_agents_tree(dest),
+            replaces=replaces,
             progress_cb=progress_cb,
+            mtime=mtime,
         )
         stall = float(stall_s if stall_s is not None else getattr(config, "PULL_STALL_S", 90.0))
         try:
@@ -503,7 +614,8 @@ class SatelliteFileVerbsMixin(_Host):
             await conn.enqueue_send({
                 "request_id": request_id,
                 **(request_fields or {"type": "file_pull", "path_kind": ref.kind,
-                                      "agent_slug": agent_slug, "path": ref.value}),
+                                      "agent_slug": agent_slug, "path": ref.value,
+                                      **({"read": True} if read else {})}),
             })
             # True means every byte is on disk (the final chunk arrived);
             # False is a failed or refused transfer.
@@ -533,6 +645,8 @@ class SatelliteFileVerbsMixin(_Host):
         if not received:
             self._cleanup_pull_stream(st)
             self._cancel_satellite_pull(machine_id, st, request_id)
+            if came_out is not None and st.away_folder is not None:
+                came_out["away"] = st.away_folder
             return False
         from core import file_commit
         # The commit runs whatever the caller does: a caller cancelled while
@@ -547,7 +661,10 @@ class SatelliteFileVerbsMixin(_Host):
             ok = await asyncio.shield(commit)
         except asyncio.CancelledError:
             st.abandoned = True
-            await asyncio.wait({commit})
+            await steps.to_its_end(commit)
+            if hash_out is not None and not commit.cancelled() \
+                    and commit.exception() is None and commit.result():
+                hash_out.update(hash=st.committed_hash, size=st.received_bytes, wrote=st.wrote)
             raise
         if ok:
             took = time.monotonic() - started
@@ -558,7 +675,9 @@ class SatelliteFileVerbsMixin(_Host):
                 st.received_bytes / 1e3 / max(took, 1e-3),
             )
             if hash_out is not None:
-                hash_out.update(hash=st.committed_hash, size=st.received_bytes)
+                hash_out.update(hash=st.committed_hash, size=st.received_bytes, wrote=st.wrote)
+        elif st.came_hash and came_out is not None:
+            came_out.update(hash=st.came_hash, size=st.received_bytes)
         return ok
 
     def _cancel_satellite_pull(self, machine_id: str, st: "_PullStream", request_id: str) -> None:
@@ -606,6 +725,10 @@ class SatelliteFileVerbsMixin(_Host):
         err = msg.get("error")
         if err:
             st.ended = True
+            from core.remote.sync.paths import UNMOUNTED
+            if msg.get("reason") == UNMOUNTED:
+                folder = msg.get("folder")
+                st.away_folder = folder if isinstance(folder, str) else ""
             self._fail_pull(st, str(err))
             return
         b64 = msg.get("content_b64", "")
@@ -664,12 +787,25 @@ class SatelliteFileVerbsMixin(_Host):
         try:
             if st.handle is not None:
                 st.handle.flush()
+                if st.mtime is not None:
+                    try:
+                        os.utime(st.handle.fileno(), (st.mtime, st.mtime))
+                    except OSError as e:
+                        logger.debug("pull of %s keeps its own time: %s", st.dest_path, e)
                 os.fsync(st.handle.fileno())
+                st.wrote = os.fstat(st.handle.fileno())
                 st.handle.close()
                 st.handle = None
             actual = f"sha256:{st.hasher.hexdigest()}"
             if st.expected_hash and actual != st.expected_hash:
                 logger.warning("pull hash mismatch for %s", st.dest_path)
+                self._cleanup_pull_stream(st)
+                return False
+            if st.replaces is not None and _copy_at(st) != st.replaces:
+                # A write with no path lock landed while the pull streamed: the
+                # pull replaces only the copy it was judged against.
+                logger.info("pull of %s not committed: the copy there moved", st.dest_path)
+                st.came_hash = actual
                 self._cleanup_pull_stream(st)
                 return False
             # A rename replaces a link planted at the destination as a name,
@@ -683,9 +819,9 @@ class SatelliteFileVerbsMixin(_Host):
         st.committed_hash = actual
         # The sha256 of these bytes was just verified — prime the manifest
         # hash cache so the next sync cycle never re-hashes a big pull.
-        if st.in_agents_tree:
-            from core.remote.file_sync import prime_hash_cache
-            prime_hash_cache(st.dest_path, actual)
+        if st.in_agents_tree and st.wrote is not None:
+            from core.remote import file_sync
+            file_sync.HASHES.prime(st.dest_path, actual, st.wrote)
         return True
 
     def _fail_pull(self, st: "_PullStream", reason: str) -> None:

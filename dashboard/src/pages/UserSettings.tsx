@@ -46,13 +46,10 @@ export default function UserSettings() {
 }
 
 export function GeneralSection() {
-  const { user } = useAuth()
-  const isLocal = user?.auth_provider?.startsWith('local')
   return (
     <>
       <ProfileSection />
-      {/* Security — only for local auth users (SSO providers manage it) */}
-      {isLocal && <SecuritySection />}
+      <SecuritySection />
       <AppearanceSection />
       <NotificationsSection />
       <AppsSection />

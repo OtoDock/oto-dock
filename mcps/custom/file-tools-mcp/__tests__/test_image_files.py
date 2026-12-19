@@ -105,3 +105,14 @@ def test_every_notice_entry_ships_its_licence_text_in_the_image():
             assert not _excluded(f"licenses/{name}"), name
             named.add(name)
     assert {p.name for p in _LICENSES.iterdir()} == named, "a text in licenses/ that no entry names"
+
+
+def test_matplotlib_s_font_list_is_built_in_the_image_where_the_tool_looks():
+    """The image builds the font list in MPLCONFIGDIR, a folder the runtime
+    user owns, and the native compose file names the same folder."""
+    dockerfile = (_HERE / "Dockerfile").read_text()
+    folder = re.search(r"^ENV MPLCONFIGDIR=(\S+)$", dockerfile, re.MULTILINE).group(1)
+    build = dockerfile[dockerfile.index("ENV MPLCONFIGDIR="):dockerfile.index("USER mcp")]
+    assert "import matplotlib.font_manager" in build and 'chown -R mcp:mcp "$MPLCONFIGDIR"' in build
+    assert dockerfile.index("# fonts layer: end") < dockerfile.index("ENV MPLCONFIGDIR=")
+    assert f"MPLCONFIGDIR: {folder}" in (_HERE / "docker-compose.yml").read_text()

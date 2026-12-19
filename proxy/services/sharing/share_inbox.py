@@ -1,4 +1,4 @@
-"""The ``share_inbox`` frame (SHARING.md "The section"): who hears that a
+"""The ``share_inbox`` frame: who hears that a
 share changed, and the send.
 
 A share's recipients are read at the moment of the event, from the rows as

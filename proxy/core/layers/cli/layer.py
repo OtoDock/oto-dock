@@ -35,6 +35,7 @@ from core.events.common_events import (
     TEXT,
     THINKING,
     TODO_UPDATE,
+    TOOL_ANSWER,
     TOOL_INPUT,
     TOOL_RESULT,
     TOOL_USE,
@@ -76,6 +77,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("otodock")
 
+#: The engine's transcripts: one folder per working folder, any key resumes.
+SESSION_FILES = layout.SessionFiles("projects", 1, "", None, True)
+
 
 # ---------------------------------------------------------------------------
 # ClaudeStreamChunk → CommonEvent translator
@@ -96,9 +100,9 @@ def cli_chunk_to_events(chunk: ClaudeStreamChunk) -> list[CommonEvent]:
     # emit a "[ede_diagnostic] result_type=… stop_reason=…" marker — as
     # assistant text (invisible before N1 — the hard kill never persisted
     # partial turns), or as an is_error RESULT when the interrupt lands
-    # mid-tool-use (stop_reason=tool_use; live-hit 2026-08-11: a duplex
-    # barge-in during a web search rendered "Error: [ede_diagnostic] …" in
-    # the chat). Never user-facing content; drop it on BOTH paths.
+    # mid-tool-use (stop_reason=tool_use; a duplex barge-in during a web
+    # search rendered "Error: [ede_diagnostic] …" in the chat). Never
+    # user-facing content; drop it on BOTH paths.
     _ede_noise = bool(chunk.text) and chunk.text.lstrip().startswith("[ede_diagnostic]")
 
     if et == "text" and (chunk.text or chunk.event_data.get("note")):
@@ -128,6 +132,9 @@ def cli_chunk_to_events(chunk: ClaudeStreamChunk) -> list[CommonEvent]:
 
     elif et == "tool_end":
         events.append(CommonEvent(type=TOOL_RESULT, data=chunk.event_data))
+
+    elif et == "tool_answer":
+        events.append(CommonEvent(type=TOOL_ANSWER, data=chunk.event_data))
 
     elif et == "task_spawn":
         events.append(CommonEvent(type=SUBAGENT_START, data=chunk.event_data))
@@ -325,8 +332,17 @@ _CLI_CAPABILITIES = LayerCapabilities(
             # on two accounts, and a third home resuming the first's chat.
             links=("projects", "tasks", "todos", "file-history", "plans", "paste-cache",
                    "skills", "commands", "agents", "output-styles", "plugins"),
-            own_files=(".credentials.json", ".claude.json", "settings.json"),
+            # The account record's backups (the engine writes them beside
+            # it, and in a folder of their own) are the session's too.
+            own_files=(".credentials.json", ".claude.json", "settings.json", ".claude.json.backup", "backups"),
             seed=((".claude.json", ("oauthAccount",)),),
+            # Claude Code takes the account record's ``env`` over the spawn's
+            # environment (the shell, a command prefix), and no start writes
+            # the record again: no home keeps one.
+            kept_out=((".claude.json", ("env",)),),
+            # A sign-in a session wrote in the store before homes: an
+            # earlier account's file nothing reads.
+            store_leftovers=((".credentials.json", None),),
         ),
     ),
     usage=UsageProfile(
@@ -482,6 +498,7 @@ class CLIExecutionLayer(Engine):
             # The session's own home, bound in over the masked homes
             # (``session_config_dir.session_home_for``).
             session_home=config.session_home,
+            runs_from_store=not config.session_home,
             # A compute machine on another server opens no tool's local
             # address: its network is not the platform's.
             own_copy=bool(getattr(getattr(ctx, "placement", None), "own_copy", False)),
@@ -491,7 +508,7 @@ class CLIExecutionLayer(Engine):
             await asyncio.to_thread(self._make_home, session_id, config)
         # External sessions never get a shell — the CLI argv is one of the
         # two layers (the hook floor by role is the other; the names are
-        # this engine's ``behaviour.tools``). A judge session (CHECKS.md)
+        # this engine's ``behaviour.tools``). A judge session
         # gets no write tools the same two ways.
         # Off the loop: the first read of the tools' labels loads the table.
         disallowed_tools = await asyncio.to_thread(
@@ -512,12 +529,12 @@ class CLIExecutionLayer(Engine):
         # outranks the file, so the payload must never reach the child env
         # (credential_file_from_env pops it).
         credentials = self.credential_file_from_env(extra_env)
-        if credentials is not None:
-            from services.engines.token_fanout import write_credential_file
-            write_credential_file(
-                Path(config.session_home or config.sandbox_host_claude_dir),
-                cast("CredentialFileSpec", self.capabilities.auth.credential_file).filename, credentials,
-            )
+        from services.engines.token_fanout import write_start_sign_in
+        await asyncio.to_thread(
+            write_start_sign_in, Path(config.session_home or config.sandbox_host_claude_dir),
+            cast("CredentialFileSpec", self.capabilities.auth.credential_file).filename, credentials,
+            session_id=session_id, sub_id=config.subscription_id,
+        )
 
         # Copy MCP config into .claude/ dir (avoids mounting proxy/sessions/)
         if mcp_path:
@@ -547,16 +564,16 @@ class CLIExecutionLayer(Engine):
         # The credential exit and the SSH agent socket: the
         # exit's variables and trust bundle for the session's clients and
         # its port on the description; the signer's socket on the
-        # description and in the env. On a compute machine the exit is that
-        # machine's own (``machine=``), and the satellite opens the agent
-        # socket itself from the description's name.
+        # description and in the env. The exit is the compute machine's own
+        # (``machine=``), and its satellite opens the agent socket itself
+        # from the description's name. With no compute machine the
+        # session's build was refused first.
         from core.credentials import credential_exit, ssh_signer
-        machine = placement.compute_of(getattr(ctx, "placement", None))
         await credential_exit.attach_sandbox(session_id, sandbox_builder, extra_env,
                                              config.sandbox_host_claude_dir,
                                              sandbox_config_dir=sandbox_claude_dir,
-                                             machine=machine)
-        await ssh_signer.attach_sandbox(session_id, ctx, sandbox_builder, extra_env, compute=machine is not None)
+                                             machine=placement.compute_of(getattr(ctx, "placement", None)))
+        await ssh_signer.attach_sandbox(session_id, ctx, sandbox_builder, extra_env)
 
         # Credential broker: populate the per-session secret store so
         # the wrapped stdio MCPs can fetch their secrets at spawn. Must precede
@@ -577,11 +594,13 @@ class CLIExecutionLayer(Engine):
         the scope's folder). A compute machine with its own copy gets the
         home's files and makes the links itself."""
         from core.sandbox import session_config_dir
+        from services.engines import token_fanout
         spec = cast("SessionHomeSpec", self.capabilities.auth.session_home)
         store = Path(config.sandbox_host_claude_dir)
         home = session_config_dir.make_session_home(store, session_id, spec)
         with contextlib.suppress(FileNotFoundError):
             session_config_dir.write_if_changed(home / "settings.json", _store_settings(store, config))
+        token_fanout.clear_store(store, spec.store_leftovers)
 
     async def prepare_spawn(self, session_id: str, config: AgentConfig) -> SpawnPlan:
         """The session's spawn for a machine: the preparation, then the
@@ -739,16 +758,16 @@ class CLIExecutionLayer(Engine):
             files = [Path(p) for p in transcript_tailer.transcript_files(str(home / ".claude"), session_id)]
         except OSError:
             files = []
-        legacy = (Path.home() / ".claude" / "projects"
-                  / str(app_config.AGENTS_DIR).replace("/", "-") / f"{session_id}.jsonl")
+        legacy = (Path.home() / ".claude" / SESSION_FILES.area
+                  / str(app_config.AGENTS_DIR).replace("/", "-") / SESSION_FILES.pattern(session_id))
         if legacy.is_file():
             files.append(legacy)
         return files
 
     def iter_session_files(self, home: Path):
-        projects = home / ".claude" / "projects"
-        for f in projects.glob("*/*.jsonl"):
-            yield f, f.stem
+        projects = home / ".claude" / SESSION_FILES.area
+        for f in projects.glob(f"*/{SESSION_FILES.pattern()}"):
+            yield f, SESSION_FILES.ref_of(f.name)
         # The ``<id>/`` folder (subagents, tool results) of a transcript an
         # older sweep removed alone.
         for d in projects.glob("*/*"):
@@ -939,16 +958,25 @@ class CLIExecutionLayer(Engine):
         return ResumeVerdict.FRESH
 
 
-def expect_terminal_tools(session_id: str, config: AgentConfig) -> None:
-    """The stand-ins a Claude Code terminal's first message waits for: the
-    servers of the session's tool config behind a stand-in
-    (``tool_listing.expect_listed``). Claude Code sends a first message
-    without the servers still connecting; Codex waits for its own."""
+def terminal_tool_servers(config: AgentConfig) -> dict:
+    """The servers of a Claude Code terminal's tool config, read once per
+    start for the two that need them: the stand-ins its first message waits
+    for (``expect_terminal_tools``) and the wait its priced tools get
+    (``mcp_session_config.claude_terminal_wait_env``). Empty for a headless
+    session, a session with no config, or a config that cannot be read."""
     if not config.interactive or not config.mcp_config_path:
-        return
-    from services.mcp import tool_listing
+        return {}
     try:
-        servers = json.loads(Path(config.mcp_config_path).read_text()).get("mcpServers") or {}
+        return json.loads(Path(config.mcp_config_path).read_text()).get("mcpServers") or {}
     except (OSError, ValueError, AttributeError):
-        return
+        return {}
+
+
+def expect_terminal_tools(session_id: str, servers: dict) -> None:
+    """The stand-ins a Claude Code terminal's first message waits for: the
+    ``servers`` of the session's tool config (``terminal_tool_servers``)
+    behind a stand-in (``tool_listing.expect_listed``). Claude Code sends a
+    first message without the servers still connecting; Codex waits for its
+    own."""
+    from services.mcp import tool_listing
     tool_listing.expect_listed(session_id, tool_listing.standin_servers_of(servers))

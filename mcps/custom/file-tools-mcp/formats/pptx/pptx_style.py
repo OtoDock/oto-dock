@@ -13,6 +13,7 @@ _SLOTS = ("lt1", "dk1")
 def text_slot(slide: Any, *, size: float | None = None, bold: bool = False) -> str | None:
     """The theme's light colour, or its dark one when light reads too faint
     on accent 1 at ``size``; None when the theme lacks a colour."""
+    from colors import contrast_ratio
     from formats.pptx import pptx_checks, pptx_geometry
 
     fill, light, dark = (pptx_geometry.scheme_color(slide, slot) for slot in ("accent1", "lt1", "dk1"))
@@ -21,8 +22,8 @@ def text_slot(slide: Any, *, size: float | None = None, bold: bool = False) -> s
     size = size or pptx_geometry.DEFAULT_SIZE_PT
     large = size >= pptx_checks.LARGE_PT or (bold and size >= pptx_checks.LARGE_BOLD_PT)
     need = pptx_checks.CONTRAST_LARGE if large else pptx_checks.CONTRAST_TEXT
-    on_light = pptx_checks.contrast_ratio(light, fill)
-    return "lt1" if on_light >= need or on_light >= pptx_checks.contrast_ratio(dark, fill) else "dk1"
+    on_light = contrast_ratio(light, fill)
+    return "lt1" if on_light >= need or on_light >= contrast_ratio(dark, fill) else "dk1"
 
 
 def _set_font_ref(font_ref: Any, slot: str) -> None:

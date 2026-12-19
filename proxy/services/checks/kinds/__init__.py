@@ -1,4 +1,4 @@
-"""The four kinds (CHECKS.md): each is ``run(check, target, changed, *,
+"""The four kinds: each is ``run(check, target, changed, *,
 round_no) -> Verdict``, registered by section name; the evaluator runs
 the present sections in the fixed order schema → script → handler → judge
 and stops at the first failure."""

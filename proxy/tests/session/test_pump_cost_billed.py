@@ -22,6 +22,10 @@ from core.events.stream_pump import ChatStreamPump
 from services.engines import subscription_pool
 from storage import database as task_store
 
+#: One answer of a paid call that worked, as an engine gives it.
+_ANSWER = {"tool_id": "t1", "once": True, "name": "mcp__image-gen-mcp__generate_image",
+           "tool_input": {}, "is_error": False, "answer": "Generated."}
+
 
 def _mk_pump(chat_id: str, session_id: str | None = None) -> ChatStreamPump:
     producer = asyncio.get_event_loop().create_task(asyncio.sleep(3600))
@@ -83,6 +87,30 @@ async def test_delta_metadata_hides_cost_on_a_subscription(temp_db, monkeypatch)
         # Accounting is exactly what it was: the delta still counts in full.
         assert pump._total_cost_delta == 0.05
         assert pump._llm_cost_delta == 0.05
+    finally:
+        pump.producer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_cost_only_metadata_counts_with_no_frame_and_no_row(temp_db, monkeypatch):
+    """A reply that did not complete still costs its calls: counted in the
+    reply's cost and tokens with no frame and no saved block, so the chat
+    shows it no cost line and cut_turn never reads it as a kept reply."""
+    temp_db.create_chat("cb0", "user-admin", "a1")
+    calls = _bill(monkeypatch, {})
+    pump = _mk_pump("cb0")
+    try:
+        q = pump.attach()
+        await pump._process_event(CommonEvent(type=METADATA, data={
+            "cost_usd": 0.07, "cost_is_delta": True, "cost_only": True, "duration_ms": 900,
+            "input_tokens": 500, "output_tokens": 20, "cache_read": 1_100, "cache_write": 0,
+        }))
+        assert _metadata_frames(q) == []
+        assert pump._turn_blocks == []
+        assert pump._total_cost_delta == pytest.approx(0.07)
+        assert pump._llm_cost_delta == pytest.approx(0.07)
+        assert (pump._input_tokens, pump._output_tokens, pump._cache_read) == (500, 20, 1_100)
+        assert calls["n"] == 0
     finally:
         pump.producer.cancel()
 
@@ -195,7 +223,7 @@ async def test_lookup_runs_off_the_loop_with_the_real_store(temp_db, loop_db_gua
 async def test_mcp_fee_frame_is_billed(temp_db, monkeypatch):
     """A per-tool MCP fee is money whatever the LLM runs on: the mcp_cost
     frame says so, so the gauge shows it even on a subscription chat."""
-    from core.events.common_events import TOOL_RESULT, TOOL_USE
+    from core.events.common_events import TOOL_ANSWER
     from services.mcp import mcp_cost_engine
 
     temp_db.create_chat("cb8", "user-admin", "a1")
@@ -212,9 +240,7 @@ async def test_mcp_fee_frame_is_billed(temp_db, monkeypatch):
     pump = _mk_pump("cb8")
     try:
         q = pump.attach()
-        tool = {"name": "mcp__image-gen-mcp__generate_image", "tool_id": "t1"}
-        await pump._process_event(CommonEvent(type=TOOL_USE, data=dict(tool)))
-        await pump._process_event(CommonEvent(type=TOOL_RESULT, data=dict(tool)))
+        await pump._process_event(CommonEvent(type=TOOL_ANSWER, data=dict(_ANSWER)))
         fees = [
             f["event"] for f in _drain(q)
             if f.get("pump_type") == "ws_event" and f["event"].get("type") == "mcp_cost"
@@ -222,7 +248,7 @@ async def test_mcp_fee_frame_is_billed(temp_db, monkeypatch):
         assert len(fees) == 1
         assert fees[0]["cost_usd"] == 0.04 and fees[0]["cost_billed"] is True
         assert pump._total_cost_delta == pytest.approx(0.04)
-        assert pump._mcp_cost_by_key == {("openai", "gpt-image-1"): 0.04}
+        assert pump._mcp_cost_by_key == {("openai", "gpt-image-1", "", ""): 0.04}
     finally:
         pump.producer.cancel()
 
@@ -231,7 +257,7 @@ async def test_mcp_fee_frame_is_billed(temp_db, monkeypatch):
 async def test_the_cost_engine_reads_the_tools_answer(temp_db, monkeypatch):
     """A rule may price by the model the tool's answer names (``result_has``),
     so the pump hands the engine the answer with the arguments."""
-    from core.events.common_events import TOOL_RESULT, TOOL_USE
+    from core.events.common_events import TOOL_ANSWER
     from services.mcp import mcp_cost_engine
 
     temp_db.create_chat("cb10", "user-admin", "a1")
@@ -243,17 +269,17 @@ async def test_the_cost_engine_reads_the_tools_answer(temp_db, monkeypatch):
     seen = {}
 
     def fake_evaluate(mcp_name, tool_name, tool_input, costs_block, tool_result=None):
-        seen["answer"] = tool_result
+        seen.update(answer=tool_result, arguments=tool_input)
 
     monkeypatch.setattr(mcp_cost_engine, "evaluate", fake_evaluate)
     pump = _mk_pump("cb10")
     try:
         pump.attach()
-        tool = {"name": "mcp__video-gen-mcp__generate_transition", "tool_id": "t1"}
-        await pump._process_event(CommonEvent(type=TOOL_USE, data=dict(tool)))
-        await pump._process_event(CommonEvent(type=TOOL_RESULT, data={
-            **tool, "result_content": "Generated 6s transition with Gemini Omni Flash."}))
-        assert seen == {"answer": "Generated 6s transition with Gemini Omni Flash."}
+        await pump._process_event(CommonEvent(type=TOOL_ANSWER, data={
+            **_ANSWER, "tool_input": {"duration_seconds": 6},
+            "answer": "Generated 6s transition with Gemini Omni Flash."}))
+        assert seen == {"answer": "Generated 6s transition with Gemini Omni Flash.",
+                        "arguments": {"duration_seconds": 6}}
     finally:
         pump.producer.cancel()
 
@@ -262,7 +288,7 @@ async def test_the_cost_engine_reads_the_tools_answer(temp_db, monkeypatch):
 async def test_mcp_fee_is_persisted_in_its_own_row(temp_db, monkeypatch):
     """A reload adds the fees back up from their rows: the metadata row holds
     the model's cost only, so the fee gets a row of its own kind."""
-    from core.events.common_events import TOOL_RESULT, TOOL_USE
+    from core.events.common_events import TOOL_ANSWER
     from services.mcp import mcp_cost_engine
 
     temp_db.create_chat("cb9", "user-admin", "a1")
@@ -279,9 +305,7 @@ async def test_mcp_fee_is_persisted_in_its_own_row(temp_db, monkeypatch):
     pump = _mk_pump("cb9")
     try:
         pump.attach()
-        tool = {"name": "mcp__image-gen-mcp__generate_image", "tool_id": "t1"}
-        await pump._process_event(CommonEvent(type=TOOL_USE, data=dict(tool)))
-        await pump._process_event(CommonEvent(type=TOOL_RESULT, data=dict(tool)))
+        await pump._process_event(CommonEvent(type=TOOL_ANSWER, data=dict(_ANSWER)))
         await pump._process_event(CommonEvent(type=METADATA, data={
             "cost_usd": 0.0, "cost_is_delta": True,
         }))

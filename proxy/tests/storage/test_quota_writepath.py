@@ -52,7 +52,7 @@ def test_write_success_leaves_no_partial(tmp_path):
 
 def test_recover_bin_cap_evicts_oldest(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "RECOVER_BIN_DIR", tmp_path)
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 250)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 250)
     e1 = recover_bin_store.capture("ag", "workspace/a.txt", b"a" * 100, "deleted")
     e2 = recover_bin_store.capture("ag", "workspace/b.txt", b"b" * 100, "deleted")
     assert e1 and e2
@@ -66,7 +66,7 @@ def test_recover_bin_cap_evicts_oldest(tmp_path, monkeypatch):
 
 def test_recover_bin_cap_unlimited_when_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "RECOVER_BIN_DIR", tmp_path)
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 0)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 0)
     ids = []
     for i in range(4):
         e = recover_bin_store.capture("ag", f"workspace/f{i}.txt",

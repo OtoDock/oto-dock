@@ -1,7 +1,9 @@
-"""Lane MACHINE-SESSIONS: a session on a machine survives a restart and a
-dropped link, and a machine does what the platform does."""
+"""A session on a machine survives a restart and a dropped link, and a
+machine does what the platform does."""
 
 from __future__ import annotations
+
+from tests.tasks._run_rows import set_status
 
 
 def test_the_auth_answer_names_the_engines_whose_turns_are_replayed():
@@ -39,6 +41,7 @@ def test_the_sign_in_answer_carries_the_admins_bound_on_session_starts(monkeypat
 
 
 import asyncio
+import contextlib
 import time
 import uuid
 from types import SimpleNamespace
@@ -49,7 +52,7 @@ import pytest_asyncio
 from auth.path_policy import SecurityContext
 from core import background, placement
 from core.remote import remote_pty, satellite_connection as sc, satellite_link
-from core.session import interactive_session, session_state
+from core.session import interactive_session, session_closing, session_state
 from services.remote import machine_sessions
 from services.scheduler import continue_pass, cut_turns
 from storage import database as task_store
@@ -177,6 +180,41 @@ class TestASessionTheMachineLost:
             session_state._sessions.pop(sid, None)
 
     @pytest.mark.asyncio
+    async def test_a_persons_own_turn_while_a_record_waits_gets_its_card(self, temp_db, remote, kicked):
+        """A record of an earlier turn waits for the pass, which gives way to
+        the person who wrote since: their own turn, cut by its machine, gets
+        no mark, so it ends lost with its card, and the record stands."""
+        from core.events import stream_pump
+        chat_id, sid = _chat(temp_db)
+        older = cut_records.add(chat_id, cause=cut_records.CAUSE_CRASH, state=cut_records.PENDING,
+                                session_id="sid-older", kind="dashboard")
+        info = _Info(sid, "machine-1", turn_active=True)
+        remote._sessions[sid] = info
+        ended = asyncio.Event()
+
+        async def pump_body():
+            await ended.wait()
+        stream_pump._active_pumps[chat_id] = SimpleNamespace(
+            _task=asyncio.ensure_future(pump_body()), is_done=False, session_id=sid, run_id="")
+        _placed(sid, "machine-1")
+        try:
+            async def end_when_told():
+                err = await info.event_queue.get()
+                assert err["type"] == "error"
+                assert await info.event_queue.get() is None
+                ended.set()
+            watcher = asyncio.ensure_future(end_when_told())
+            await machine_sessions.on_alive_report(_report())
+            await watcher
+            assert chat_id not in stream_pump._pass_takes
+            assert cut_records.unsettled_of(chat_id)["id"] == older["id"]
+            assert remote.closed == [sid] and kicked == []
+        finally:
+            stream_pump._active_pumps.pop(chat_id, None)
+            stream_pump._pass_takes.discard(chat_id)
+            session_state._sessions.pop(sid, None)
+
+    @pytest.mark.asyncio
     async def test_the_record_comes_before_the_close_and_the_continue_waits_for_it(
             self, temp_db, remote, monkeypatch):
         """The record is written before the close, so a follow-up at the
@@ -236,7 +274,7 @@ class TestASessionTheMachineLost:
         from core.events import stream_pump
         chat_id, sid = _chat(temp_db, task=True)
         task_store.create_run("run-lost", "task-x", "pa", "manual", None, "do it")
-        task_store.update_run("run-lost", status="running", chat_id=chat_id, session_id=sid)
+        set_status("run-lost", status="running", chat_id=chat_id, session_id=sid)
         info = _Info(sid, "machine-1", turn_active=True)
         info.cli_dead = False
         remote._sessions[sid] = info
@@ -344,7 +382,7 @@ class TestASessionTheMachineLost:
         from services.scheduler import run_recovery
         chat_id, sid = _chat(temp_db, task=True)
         task_store.create_run("run-store", "task-x", "pa", "manual", None, "do it")
-        task_store.update_run("run-store", status="running", chat_id=chat_id, session_id=sid)
+        set_status("run-store", status="running", chat_id=chat_id, session_id=sid)
         info = _Info(sid, "machine-1", turn_active=True)
         info.cli_dead = False
         remote._sessions[sid] = info
@@ -560,7 +598,7 @@ class TestTheTerminalClaim:
                     sess._drainer.cancel()
             interactive_session._sessions.pop(sid, None)
         remote_pty._remote_ptys.clear()
-        remote_pty._away_since.clear()
+        remote_pty._away.clear()
         for key in list(session_state._session_security):
             if key.startswith("claim-"):
                 session_state._session_security.pop(key, None)
@@ -585,6 +623,56 @@ class TestTheTerminalClaim:
         if token:
             open_turns.open_turn(chat_id, token, sid, kind=cut_turns.KIND_TERMINAL)
         return chat_id, sid
+
+    @pytest.mark.asyncio
+    async def test_a_claim_inserts_the_terminal_with_nothing_between(self, monkeypatch):
+        """Nothing else runs between the answer that its id is not taken and
+        the terminal's insert."""
+        seen: list[bool] = []
+
+        def _ask(sid):
+            asyncio.get_running_loop().call_soon(lambda: seen.append(interactive_session.get(sid) is not None))
+            return True
+        monkeypatch.setattr(session_state, "may_take_back", _ask)
+        _chat_id, sid = self._chat_on("machine-1")
+        _placed(sid, "machine-1")
+        assert await machine_sessions.claim_terminals("machine-1", frozenset({sid})) == {sid}
+        await asyncio.sleep(0)
+        assert seen == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_paused_agents_terminal_with_its_turn_open_comes_back_and_an_idle_one_does_not(
+            self, monkeypatch):
+        """On a hosted install a pause never cuts work under way across a
+        restart: a terminal whose turn was open is taken back, and closes once
+        that turn ends; an idle one of the paused agent is refused."""
+        import config
+        from auth import license
+        from services.remote import chat_reload
+        from storage.agents import agent_store
+        monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+        with agent_store._paused_lock:
+            agent_store.store_paused({"pa"})
+        closes: list[tuple[str, str]] = []
+        monkeypatch.setattr(chat_reload, "close_when_idle", lambda cid, reason="": closes.append((cid, reason)))
+        busy_chat, busy = self._chat_on("machine-1", token="tok-1")
+        _placed(busy, "machine-1")
+        _idle_chat, idle = self._chat_on("machine-1")
+        _placed(idle, "machine-1")
+        assert await machine_sessions.claim_terminals("machine-1", frozenset({busy, idle})) == {busy}
+        assert closes == [(busy_chat, license.PAUSE_CLOSE)]
+
+    @pytest.mark.asyncio
+    async def test_a_terminal_taken_back_after_a_restart_keeps_its_background_report(self, monkeypatch):
+        """Its last Stop listed background work: the claim's adoption reads the
+        report back from the session index, so the reaper spares it."""
+        import time as _time
+        _chat_id, sid = self._chat_on("machine-1")
+        _placed(sid, "machine-1")
+        monkeypatch.setitem(session_state._sessions, sid, {
+            "created": True, "message_count": 0, "terminal_background_at": _time.time() - 60})
+        assert await machine_sessions.claim_terminals("machine-1", frozenset({sid})) == {sid}
+        assert interactive_session.get(sid)._background_reported is True
 
     @pytest.mark.asyncio
     async def test_a_terminal_taken_back_refills_its_credentials_once(self, monkeypatch):
@@ -762,6 +850,55 @@ class TestTheTerminalClaim:
         # The record's branch: a terminal taken back settles left, no card.
         assert cut_turns._terminal_taken_back(sid, "machine-1")
         assert not cut_turns._terminal_taken_back(sid, "machine-2")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("taken_by", ["nobody", "a close", "an old close", "a start", "a door", "a session"])
+    async def test_a_terminal_whose_id_is_taken_while_the_store_is_read_is_refused(self, monkeypatch, taken_by):
+        """The read is the claim's last wait: what has the id by then keeps it."""
+        chat_id, sid = self._chat_on("machine-1", token="tok-1")
+        _placed(sid, "machine-1")
+        read, go_on = asyncio.Event(), asyncio.Event()
+        real = machine_sessions.run_db
+
+        async def _read(fn, *args):
+            facts = await real(fn, *args)
+            read.set()
+            await go_on.wait()
+            return facts
+        monkeypatch.setattr(machine_sessions, "run_db", _read)
+        claim = asyncio.create_task(machine_sessions.claim_terminals("machine-1", frozenset({sid})))
+        await asyncio.wait_for(read.wait(), 5)
+        with contextlib.ExitStack() as held:
+            if taken_by in ("a close", "an old close"):
+                held.enter_context(session_closing.closing(sid))
+                if taken_by == "an old close":
+                    monkeypatch.setattr(session_closing, "HOLD_MAX_S", 0.0)
+            elif taken_by == "a start":
+                held.enter_context(session_closing.starting(sid))
+            elif taken_by == "a door":
+                start = await session_closing.open_start(sid)
+                held.callback(session_closing.end, start)
+            elif taken_by == "a session":
+                monkeypatch.setattr(session_closing, "records", lambda _sid: [SimpleNamespace(life=None)])
+            go_on.set()
+            taken = await claim
+        assert taken == ({sid} if taken_by == "nobody" else set())
+        assert (interactive_session.get(sid) is not None) is (taken_by == "nobody")
+
+    @pytest.mark.asyncio
+    async def test_a_terminal_whose_session_closed_while_the_store_was_read_is_refused(self, monkeypatch):
+        """Its close forgot the context and ended."""
+        chat_id, sid = self._chat_on("machine-1")
+        _placed(sid, "machine-1")
+        real = machine_sessions.run_db
+
+        async def _read(fn, *args):
+            facts = await real(fn, *args)
+            session_state._session_security.pop(sid)
+            return facts
+        monkeypatch.setattr(machine_sessions, "run_db", _read)
+        assert await machine_sessions.claim_terminals("machine-1", frozenset({sid})) == set()
+        assert interactive_session.get(sid) is None
 
     @pytest.mark.asyncio
     async def test_a_terminal_whose_person_signed_out_after_its_start_is_refused(self):
@@ -1064,7 +1201,7 @@ class TestTheTerminalClaim:
     async def test_the_open_turns_prompt_lands_once_when_the_machine_gives_its_line_back(self):
         """The earlier process wrote the prompt's row and its note went with it:
         the journal's line for it, held by the machine while the platform was
-        away, is skipped once (found by the T1 walk)."""
+        away, is skipped once."""
         from core.session.transcript_tool_events import consume_sent_prompt
         chat_id, sid = self._chat_on("machine-1", token="tok-2")
         task_store.add_chat_message(chat_id, "user", "Run the long command.")
@@ -1117,22 +1254,72 @@ def _ignore(*_a):
 
 class TestTheWindowEndsOnlyTheWaiting:
     @pytest.mark.asyncio
-    async def test_an_away_machines_terminals_wait_and_are_swept_after_a_day(self):
+    async def test_an_away_machines_terminals_wait_for_it_up_to_its_day(self, temp_db, monkeypatch):
+        """The terminals held for an away machine are ended past the
+        machine's day, by the day's one owner (``away_day``). Within it they
+        wait, and a machine that came back while its day was read keeps them
+        for its report."""
+        from services.remote import away_day
+        from tests._away_rig import machine, machines_there
+        machines_there(monkeypatch)
+        within, past, late = machine(seen_hours=3), machine(seen_hours=30), machine(seen_hours=30)
+        read = away_day.past_its_day
+
+        def _back_while_read(mid):
+            if mid == late:
+                remote_pty.machine_back(late)
+            return read(mid)
+        monkeypatch.setattr(away_day, "past_its_day", _back_while_read)
         cm = sc.SatelliteConnectionManager()
-        exits = []
+        exits: dict[str, list] = {within: [], past: [], late: []}
         try:
-            rp = remote_pty.adopt_remote_pty(machine_id="m-away", session_id="t1", rows=24, cols=80,
-                                             on_output=_ignore, on_exit=exits.append)
-            remote_pty.machine_away("m-away")
-            assert cm.is_pty_in_grace("m-away")
-            assert remote_pty.sweep_away(now=time.monotonic()) == 0
-            assert exits == [] and not rp.closed
-            assert remote_pty.sweep_away(now=time.monotonic() + remote_pty.TERMINAL_AWAY_MAX_S + 1) == 1
-            assert exits == [None] and rp.closed
-            assert not cm.is_pty_in_grace("m-away")
+            held = {mid: remote_pty.adopt_remote_pty(
+                        machine_id=mid, session_id=f"t-{mid}", rows=24, cols=80,
+                        on_output=_ignore, on_exit=exits[mid].append)
+                    for mid in exits}
+            for mid in exits:
+                remote_pty.machine_away(mid)
+            assert await machine_sessions.sweep_away_terminals() == 1
+            assert exits[past] == [None] and held[past].closed and not cm.is_pty_in_grace(past)
+            assert exits[within] == [] and not held[within].closed and cm.is_pty_in_grace(within)
+            assert exits[late] == [] and not held[late].closed
+            assert await machine_sessions.sweep_away_terminals() == 0
         finally:
             remote_pty._remote_ptys.clear()
-            remote_pty._away_since.clear()
+            remote_pty._away.clear()
+
+    @pytest.mark.asyncio
+    async def test_a_compute_machines_held_terminals_end_a_day_after_its_last_contact(
+            self, temp_db, monkeypatch):
+        """A compute machine has no mark of its own: its held terminals end a
+        day after the platform's last contact with it, as a paired
+        computer's end past its day, and one that is there keeps them. A
+        computer no longer paired never comes back, so its terminals end
+        too."""
+        from tests._away_rig import machine, machines_there
+        there = machines_there(monkeypatch)
+        laptop = machine(seen_hours=30)
+        compute_gone = machine(seen_hours=30, scope="compute")
+        compute_away = machine(seen_hours=3, scope="compute")
+        compute_there = machine(seen_hours=30, scope="compute")
+        there.add(compute_there)
+        removed = str(uuid.uuid4())
+        exits: dict[str, list] = {laptop: [], compute_gone: [], compute_away: [], compute_there: [],
+                                  removed: []}
+        try:
+            held = {mid: remote_pty.adopt_remote_pty(
+                        machine_id=mid, session_id=f"t-{mid}", rows=24, cols=80,
+                        on_output=_ignore, on_exit=exits[mid].append)
+                    for mid in exits}
+            for mid in exits:
+                remote_pty.machine_away(mid)
+            assert await machine_sessions.sweep_away_terminals() == 3
+            assert [mid for mid in exits if held[mid].closed] == [laptop, compute_gone, removed]
+            assert exits[compute_away] == [] and remote_pty.is_machine_away(compute_away)
+            assert exits[compute_there] == [] and remote_pty.is_machine_away(compute_there)
+        finally:
+            remote_pty._remote_ptys.clear()
+            remote_pty._away.clear()
 
     @pytest.mark.asyncio
     async def test_the_reconcile_feeds_the_held_lines_to_a_claimed_terminal_and_names_the_lost(
@@ -1142,7 +1329,8 @@ class TestTheWindowEndsOnlyTheWaiting:
         satellite_link.reset_hooks()
         fed, lost = [], []
         claimed = SimpleNamespace(target="m-1", feed_transcript_lines=fed.extend, chat_id="c1", turn_open=False)
-        gone = SimpleNamespace(target="m-1", chat_id="c-gone", turn_open=True, feed_transcript_lines=list)
+        gone = SimpleNamespace(target="m-1", chat_id="c-gone", turn_open=True, escape_kept=False,
+                               feed_transcript_lines=list)
         live = {"t-gone": gone}
         monkeypatch.setattr(interactive_session, "get", live.get)
 
@@ -1175,7 +1363,7 @@ class TestTheWindowEndsOnlyTheWaiting:
         finally:
             satellite_link.reset_hooks()
             remote_pty._remote_ptys.clear()
-            remote_pty._away_since.clear()
+            remote_pty._away.clear()
 
     @pytest.mark.asyncio
     async def test_a_terminal_taken_back_keeps_its_open_and_an_orphans_close_names_it(self, monkeypatch):
@@ -1257,8 +1445,7 @@ class TestTheDrainDoesNotWaitForAnAwayMachine:
         import startup_drain
         from core.events import stream_pump
         held = {"s-held"}
-        monkeypatch.setattr(sm, "_get_remote_layer",
-                            lambda: SimpleNamespace(is_session_grace_held=lambda sid: sid in held))
+        monkeypatch.setattr(sm, "reconnecting", lambda sid: sid in held)
         pumps = {
             "c1": SimpleNamespace(is_done=False, source_type="chat", session_id="s-held"),
             "c2": SimpleNamespace(is_done=False, source_type="chat", session_id="s-live"),
@@ -1268,16 +1455,16 @@ class TestTheDrainDoesNotWaitForAnAwayMachine:
         assert startup_drain._turns() == 1
         terms = {
             "t-away": SimpleNamespace(alive=True, turn_open=True, question_parked=False, session_id="t-away",
-                                      is_remote=True, target="m-away"),
+                                      target="m-away"),
             "t-here": SimpleNamespace(alive=True, turn_open=True, question_parked=False, session_id="t-here",
-                                      is_remote=True, target="m-here"),
+                                      target="m-here"),
         }
         monkeypatch.setattr(interactive_session, "_sessions", terms)
         remote_pty.machine_away("m-away")
         try:
             assert startup_drain._terminals() == 1
         finally:
-            remote_pty._away_since.clear()
+            remote_pty._away.clear()
 
 
 class TestTheWakeCaptureOnAMachine:
@@ -1334,6 +1521,43 @@ class TestTheWakeCaptureOnAMachine:
         await feeder
         assert not info.event_queue.empty()
 
+    @pytest.mark.asyncio
+    async def test_a_keep_alive_line_is_no_frame_and_no_activity(self):
+        """Claude Code's liveness line: the reader passes over it to the next
+        frame, and the idle reaper's clock does not move."""
+        info, read, _alive = self._info()
+        info.last_activity = before = time.monotonic() - 10_000
+        info.event_queue.put_nowait({"type": "keep_alive"})
+        assert await read(0.05) is None
+        assert info.last_activity == before
+        result = {"type": "result", "subtype": "success", "result": "ok"}
+        info.event_queue.put_nowait({"type": "keep_alive"})
+        info.event_queue.put_nowait(result)
+        assert await read(1.0) == result and info.last_activity > before
+
+    @pytest.mark.asyncio
+    async def test_keep_alive_lines_do_not_hold_a_dead_bracket_open(self, monkeypatch):
+        """A bracket whose session can no longer write ends on its silent gap
+        even while liveness lines keep coming, not at the ceiling."""
+        from core.events import wake_capture
+        monkeypatch.setattr(wake_capture, "WAKE_FRAME_GAP_S", 0.1)
+        info, read, alive = self._info(attached=False)
+        init = {"type": "system", "subtype": "init", "session_id": "s-wake"}
+        stop = asyncio.Event()
+
+        async def _beat():
+            while not stop.is_set():
+                info.event_queue.put_nowait({"type": "keep_alive"})
+                await asyncio.sleep(0.02)
+        beats = asyncio.ensure_future(_beat())
+        try:
+            closed = await asyncio.wait_for(
+                wake_capture.capture_wake_turn("s-wake", init, read, source="t", alive=alive), 5)
+        finally:
+            stop.set()
+            await beats
+        assert closed is False
+
 
 
 
@@ -1354,7 +1578,6 @@ class TestTheEngineOwnTurnOnAMachine:
         layer._cm.send_fire_and_forget = AsyncMock()
         layer._cm.is_session_stream_attached = lambda mid, sid: True
         layer._cm.is_connected = lambda mid: True
-        layer._cm.satellite_streams_between_turns = lambda mid: False  # part A: an older satellite
         layer._sessions = {info.session_id: info}
         return layer
 
@@ -1494,12 +1717,12 @@ class TestTheEngineOwnTurnOnAMachine:
 
     @pytest.mark.asyncio
     async def test_the_saved_0245_lines_are_recorded_above_the_next_message(self, temp_db, caplog):
-        """The operator's 02:45:07 drain, replayed from its saved census: 667
-        lines waiting on the platform, one turn of the engine's own opening
-        with its init after the tail of another whose opening line was lost.
-        Read before the person's message is written, both turns are recorded
-        above it and no line is dropped (the saved warning counted 559
-        dropped stream lines and one result: that tail opens a record now)."""
+        """A recorded drain, replayed from its saved census: 667 lines waiting
+        on the platform, one turn of the engine's own opening with its init
+        after the tail of another whose opening line was lost. Read before the
+        person's message is written, both turns are recorded above it and no
+        line is dropped (the saved warning counted 559 dropped stream lines
+        and one result: that tail opens a record now)."""
         import logging
 
         from storage import database as task_store
@@ -1539,6 +1762,126 @@ class TestTheEngineOwnTurnOnAMachine:
         assert len(markers) == 2 and order[replies[-1]][2] == "REVIEWED", order
         assert max(markers + replies) < person, order
 
+    @pytest.mark.asyncio
+    async def test_two_wakes_in_a_row_keep_both_replies(self, temp_db):
+        """Two turns the engine started by itself back to back (two background
+        commands ended one after the other): each is its own record with its
+        own reply, in their order, and neither reply is lost."""
+        from storage import database as task_store
+        cid = "chat-two-wakes"
+        task_store.create_chat(cid, "user-admin", "test-agent", "default",
+                               model="claude-sonnet-5", execution_path="claude-code-cli")
+        task_store.update_chat(cid, session_id=self.SID)
+        info = self._info()
+        layer = self._layer(info)
+
+        def _wake(words: str) -> list[dict]:
+            return [{"type": "system", "subtype": "init", "session_id": self.SID},
+                    {"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "text", "text": words}]}},
+                    {"type": "result", "subtype": "success", "result": words}]
+        for frame in [*_wake("FIRST REVIEW"), *_wake("SECOND REVIEW")]:
+            info.event_queue.put_nowait(frame)
+        await layer.record_waiting_turns(self.SID)
+        rows = task_store.get_chat_messages(cid)
+        order = [(r["role"], r.get("event_type") or "", r.get("content") or "") for r in rows]
+        markers = [i for i, r in enumerate(order) if r[1] == "system"]
+        replies = [r[2] for r in order if r[0] == "assistant"]
+        assert len(markers) == 2 and replies == ["FIRST REVIEW", "SECOND REVIEW"], order
+        first_reply = next(i for i, r in enumerate(order) if r[2] == "FIRST REVIEW")
+        assert markers[0] < first_reply < markers[1], order
+
+    async def _own_turn_enters_plan(self, temp_db, cid: str):
+        """A turn the engine started by itself in Auto, its stream carrying the
+        engine's own EnterPlanMode, read to its result. Returns the record
+        the engine runs as it stood while the turn ran."""
+        from core.events.stream_pump import _active_pumps
+        from core.remote.remote_bg_commands import capture_engine_turn
+        from core.session.session_state import recorded_session_mode, set_session_mode
+        from storage import database as task_store
+        from tests.session.test_ws_dashboard_mode_pick import _engine_enters_plan
+        task_store.create_chat(cid, "user-admin", "test-agent", "default",
+                               model="claude-sonnet-5", execution_path="claude-code-cli")
+        task_store.update_chat(cid, session_id=self.SID)
+        info = self._info()
+        info.mode = "autoReview"
+        set_session_mode(self.SID, "autoReview")
+        layer = self._layer(info)
+        init = {"type": "system", "subtype": "init", "session_id": self.SID}
+        capture = asyncio.ensure_future(capture_engine_turn(info, layer._cm, init, source="test"))
+        for _ in range(100):
+            if _active_pumps.get(cid) is not None:
+                break
+            await asyncio.sleep(0.01)
+        for frame in _engine_enters_plan(""):
+            frame.pop("_command_id", None)
+            info.event_queue.put_nowait(frame)
+        for _ in range(200):
+            if recorded_session_mode(self.SID) == "plan":
+                break
+            await asyncio.sleep(0.01)
+        assert recorded_session_mode(self.SID) == "plan"     # the pump followed it
+        return info, layer, capture
+
+    @pytest.mark.asyncio
+    async def test_a_turn_the_engine_started_follows_it_into_plan(self, temp_db):
+        """A plan refused from a page that does not stream that turn: the
+        engine stays in Plan for the rest of it."""
+        from core.session.session_state import (
+            _pre_plan_modes,
+            _session_modes,
+            set_session_mode,
+        )
+        info, layer, capture = await self._own_turn_enters_plan(temp_db, "chat-own-plan")
+        try:
+            assert info.mode == "plan"
+            set_session_mode(self.SID, "autoReview")
+            layer._cm.send_fire_and_forget.reset_mock()
+            await layer.change_mode(self.SID, "autoReview")
+            assert [c.args[1] for c in layer._cm.send_fire_and_forget.await_args_list
+                    if c.args[1].get("subtype") == "set_permission_mode"] == []
+        finally:
+            info.event_queue.put_nowait({"type": "result", "subtype": "success", "result": "ok"})
+            await asyncio.wait_for(capture, timeout=10)
+            _session_modes.pop(self.SID, None)
+            _pre_plan_modes.pop(self.SID, None)
+
+    @pytest.mark.asyncio
+    async def test_the_reply_after_that_turn_runs_in_the_chats_mode(self, temp_db):
+        """A plan refused from the page that streams that turn sends nothing:
+        the next reply's start sends the chat's mode before its message."""
+        from unittest.mock import AsyncMock
+
+        from core.session.session_state import (
+            _pre_plan_modes,
+            _session_modes,
+            pre_plan_mode,
+            set_session_mode,
+        )
+        info, layer, capture = await self._own_turn_enters_plan(temp_db, "chat-own-plan-next")
+        try:
+            set_session_mode(self.SID, pre_plan_mode(self.SID))
+            info.event_queue.put_nowait({"type": "result", "subtype": "success", "result": "ok"})
+            await asyncio.wait_for(capture, timeout=10)
+            order: list[str] = []
+            layer._cm.send_fire_and_forget = AsyncMock(side_effect=lambda _m, frame, **_k: order.append(
+                frame["kwargs"]["mode"]) if frame.get("subtype") == "set_permission_mode" else None)
+            layer._cm.wait_abort_acked = AsyncMock(return_value=True)
+            layer._cm.is_session_in_grace = lambda *_a: False
+
+            async def send_command(_machine, frame, *, command_id="", **_kw):
+                if frame.get("type") == "send_message":
+                    order.append("message")
+                    info.event_queue.put_nowait({"type": "result", "subtype": "success",
+                                                 "result": "ok", "_command_id": command_id})
+                return {}
+            layer._cm.send_command = AsyncMock(side_effect=send_command)
+            [e async for e in layer._send_turn(self.SID, "go on")]
+            assert order == ["auto", "message"] and info.mode == "autoReview"
+        finally:
+            _session_modes.pop(self.SID, None)
+            _pre_plan_modes.pop(self.SID, None)
+
 
 class TestTheOneReaderBetweenTurns:
     """Part B: a line that reaches a session's queue with no turn reading it
@@ -1560,7 +1903,7 @@ class TestTheOneReaderBetweenTurns:
         )
         cm = SatelliteConnectionManager()
         conn = SatelliteConnection(machine_id="m-1", ws=None, satellite_version="0.5.195")
-        conn.capabilities = dict(caps if caps is not None else {"between_turns_stream": True})
+        conn.capabilities = dict(caps or {})
         cm._connections["m-1"] = conn
         cm.send_fire_and_forget = AsyncMock()
         cm.send_command = AsyncMock(return_value={"steered": True})
@@ -1757,20 +2100,6 @@ class TestTheOneReaderBetweenTurns:
         await self._settle(info)
 
     @pytest.mark.asyncio
-    async def test_an_older_satellite_takes_no_steer_into_the_engines_turn(self, temp_db):
-        self._chat()
-        layer, cm, info = self._layer(caps={})
-        await self._send(cm, self._turn("OWN")[:2])
-        for _ in range(100):
-            if info.engine_turn is not None:
-                break
-            await asyncio.sleep(0.01)
-        assert await layer.steer(self.SID, "also this") is False
-        cm.send_command.assert_not_awaited()
-        await self._send(cm, self._turn("OWN")[2:])
-        await self._settle(info)
-
-    @pytest.mark.asyncio
     async def test_a_terminal_chats_lines_never_reach_the_reader(self):
         """A terminal chat's session has no headless record: its output goes
         through its own frames (``pty_output``, ``transcript_lines``), and a
@@ -1818,6 +2147,36 @@ class TestTheOneReaderBetweenTurns:
         assert [r["content"] for r in task_store.get_chat_messages(self.CID)
                 if r["role"] == "assistant"] == ["WHILE AWAY"]
         assert cm.take_held_lines("m-1", self.SID) == []
+
+    @pytest.mark.asyncio
+    async def test_the_idle_take_back_registers_the_kept_background_work_again(self, monkeypatch, temp_db):
+        """The stop kept the session's running job: its idle take-back after
+        the restart registers it again before the lines the machine kept are
+        read, so the job reads pending and the reaper spares the session."""
+        from core.events import bg_command_state
+        from core.remote.remote_execution import RemoteExecutionLayer
+        from core.session import session_state
+        self._chat()
+        layer, cm, _info = self._layer()
+        self._placed(monkeypatch, self.SID)
+        del layer._sessions[self.SID]
+        cm.remove_session_queue("m-1", self.SID)
+        monkeypatch.setattr(RemoteExecutionLayer, "_restore_adopted_credentials",
+                            staticmethod(lambda *a, **k: None))
+
+        async def _no_gateway(*a):
+            return None
+        monkeypatch.setattr(RemoteExecutionLayer, "_reprovision_gateway", staticmethod(_no_gateway))
+        session_state.keep_background(self.SID, [{"task_id": "t-1", "tool_use_id": "tu-1",
+                                                  "label": "npm test", "chat_id": self.CID}])
+        try:
+            assert await layer.adopt_idle_session(machine_id="m-1", session_id=self.SID, agent_name="a",
+                                                  execution_path="claude-code-cli")
+            reg = bg_command_state.get_bg_command_registry(self.SID)
+            assert reg.has_pending and reg.pending_count == 1
+        finally:
+            bg_command_state._bg_command_registries.pop(self.SID, None)
+            session_state._sessions.get(self.SID, {}).pop("background_kept", None)
 
     @pytest.mark.asyncio
     async def test_a_line_waits_only_for_a_session_the_platform_placed_on_this_machine(self, monkeypatch):

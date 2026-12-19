@@ -1,17 +1,15 @@
-"""Failed tool calls must not be charged by the MCP cost engine.
+"""Whether a call failed, as Claude Code's hook says it: by its own event for a
+failed call or by the result's failure flag, never by a word of the text.
 
-The PostToolUse forwarder derives an `is_error` flag (structured MCP error
-flag, or an "Error…" result for MCPs that return failures as plain text, e.g.
-image-gen). The proxy carries it through the hooks API onto the tool block, and
-the stream pump's TOOL_RESULT handler skips the cost evaluation when it's set.
-
-These tests cover the derivation (the heart of the fix) and the request model
-that transports it.
+The flag marks the step on the page (``pump_prompts``). What a call costs is
+decided by the engine's own answer (``core/events/tool_fees``).
 """
 
 from __future__ import annotations
 
 import importlib.util
+
+import pytest
 
 from tests._paths import PROXY_DIR
 
@@ -21,50 +19,30 @@ forwarder = importlib.util.module_from_spec(_spec)
 assert _spec and _spec.loader
 _spec.loader.exec_module(forwarder)
 
+#: Texts of calls that worked and of calls that did not: none of them says which.
+WORDS = ["Error generating image: 429 quota exceeded", "error: none found", "saved to terror.mp4",
+         "Generated image: preview attached", "", '{"error": "x"}']
+
 
 class TestIsErrorDerivation:
-    def test_structured_is_error_flag(self):
-        assert forwarder._is_error_result({"is_error": True, "content": "boom"}, "ok") is True
+    @pytest.mark.parametrize("flag", ["is_error", "isError"])
+    def test_the_structured_flag(self, flag):
+        # The MCP protocol's word is isError; both spellings are read.
+        assert forwarder._is_error_result({flag: True, "content": "boom"}) is True
+        assert forwarder._is_error_result({flag: False, "content": "Error: boom"}) is False
 
-    def test_structured_camelcase_isError(self):
-        # MCP protocol uses camelCase isError; accept both spellings.
-        assert forwarder._is_error_result({"isError": True}, "ok") is True
+    @pytest.mark.parametrize("words", WORDS)
+    def test_a_word_of_the_text_decides_nothing(self, words):
+        for result in ({"content": words}, [{"type": "text", "text": words}], words):
+            assert forwarder._is_error_result(result) is False
 
-    def test_structured_flag_wins_even_with_ok_summary(self):
-        assert forwarder._is_error_result({"is_error": True}, "ok") is True
+    @pytest.mark.parametrize("words", WORDS)
+    @pytest.mark.parametrize("tool", ["mcp__image-gen__generate_image", "Edit", "WebFetch"])
+    def test_the_line_of_a_call_that_worked_never_says_error(self, tool, words):
+        assert forwarder._extract_summary(tool, {}, words) == "ok"
 
-    def test_error_text_summary_without_structured_flag(self):
-        # image-gen swallows the exception and returns the error as plain text,
-        # so there's no structured flag — the summary classifies it instead.
-        assert forwarder._is_error_result(
-            {"content": "Error generating image: 429 quota exceeded"},
-            "error: Error generating image: 429 quota exceeded",
-        ) is True
-
-    def test_success_not_flagged(self):
-        assert forwarder._is_error_result({"content": "saved preview"}, "ok") is False
-
-    def test_success_with_line_count_summary(self):
-        assert forwarder._is_error_result({"content": "x\ny"}, "5 lines") is False
-
-    def test_non_dict_result_with_ok_summary(self):
-        assert forwarder._is_error_result("plain string", "ok") is False
-
-
-class TestSummaryFeedsDerivation:
-    """The image-gen 429 case end-to-end through summary → is_error."""
-
-    def test_failed_image_gen_is_flagged(self):
-        text = "Error generating image: 429 Too Many Requests"
-        summary = forwarder._extract_summary("mcp__image-gen__generate_image_ai", {}, text)
-        assert summary.lower().startswith("error")
-        assert forwarder._is_error_result({"content": text}, summary) is True
-
-    def test_successful_image_gen_is_not_flagged(self):
-        text = "Generated image: preview attached"
-        summary = forwarder._extract_summary("mcp__image-gen__generate_image_ai", {}, text)
-        assert summary == "ok"
-        assert forwarder._is_error_result({"content": text}, summary) is False
+    def test_a_flagged_calls_line_is_its_first_line(self):
+        assert forwarder._failure_summary("Refused: at most 4.\nmore") == "error: Refused: at most 4."
 
 
 class TestHookRequestCarriesFlag:
@@ -85,3 +63,11 @@ class TestFailureEvent:
         assert forwarder._is_failure({"hook_event_name": "PostToolUseFailure"}) is True
         assert forwarder._is_failure({"hook_event_name": "PostToolUse"}) is False
         assert forwarder._is_failure({}) is False
+
+
+@pytest.mark.parametrize("words", WORDS)
+def test_the_terminals_line_and_codexs_follow_the_flag_too(words):
+    from core.session.transcript_tool_events import result_summary
+    assert result_summary("mcp__a__b", words) == "ok"
+    assert result_summary("mcp__a__b", words, failed=True).startswith("error")
+    assert result_summary("Bash", "boom", failed=True) == "error: boom"

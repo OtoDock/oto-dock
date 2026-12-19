@@ -1,5 +1,5 @@
 """core/session/session_events — the named session events every engine
-reports to (docs/architecture/HOOKS.md): the turn-end verdict computed for
+reports to: the turn-end verdict computed for
 one source per placement, the round cap, the reason cap, the tool record,
 the subagent stop, and ``drive_turns`` — the proxy-driven delivery of a
 continue verdict as a follow-up turn."""

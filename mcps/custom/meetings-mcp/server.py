@@ -9,6 +9,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
+from _refusal import refused
 from _tool_args import ToolArgs
 
 server = Server("meetings-mcp")
@@ -210,6 +211,15 @@ async def list_tools() -> list[Tool]:
     ])
 
 
+# What was not done, per tool, when the platform refuses its call.
+_NOT_DONE = {
+    "start_meeting": "The meeting was not started.",
+    "end_meeting": "The meeting was not ended.",
+    "propose_conclude": "The conclusion was not proposed.",
+    "leave_meeting": "You have not left the meeting.",
+}
+
+
 @server.call_tool(validate_input=False)
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     arguments, refusal = TOOL_ARGS.check(name, arguments)
@@ -322,8 +332,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
     except httpx.HTTPStatusError as e:
-        body = e.response.text[:300]
-        return [TextContent(type="text", text=f"API error {e.response.status_code}: {body}")]
+        what = _NOT_DONE.get(name, "The platform did not do it.")
+        return [TextContent(type="text", text=refused(what, e.response, starts_work=name == "start_meeting"))]
     except Exception as e:  # noqa: BLE001  # the tool answers with the error text whatever failed
         return [TextContent(type="text", text=f"Error: {e}")]
 

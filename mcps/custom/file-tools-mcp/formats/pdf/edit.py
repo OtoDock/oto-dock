@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from batch import WriteCall, batch_ops, handle_write_call, read_call
+from batch import WriteCall, batch_ops, discard_deferred, handle_write_call, read_call
 from catalog import Catalog, KeySpec, OpSpec
 from formats.pdf.pages import PageSpecError, page_list, whole
 from results import Code, NoOp, OpCtx, OpError, Status, WriteReport
@@ -66,6 +66,7 @@ class PdfJob:
     compress: dict | None = None
     side_only: set[int] = field(default_factory=set)
     deadline: float | None = None             # time.monotonic() by which OCR stops
+    stop: Any = None                          # a threading.Event a cancelled call sets: OCR stops
     ocr_page: Any = None                      # (page, language, dpi) -> one-page PDF bytes
     owner: bool = False                       # the owner password was given
     restricted: tuple[str, ...] = ()          # what the file's owner does not allow, in words
@@ -755,10 +756,13 @@ def _op_ocr(job: PdfJob, ctx: OpCtx, op: dict) -> None:
     done = 0
     try:
         for count, index in enumerate(pages):
+            if job.stop is not None and job.stop.is_set():
+                # The call was cancelled: the core saves nothing (edit_pdf_core).
+                break
             if job.deadline is not None and time.monotonic() > job.deadline - OCR_SAVE_MARGIN_S:
                 rest = ",".join(str(i + 1) for i in pages[count:])
-                ctx.warn(f"OCR stopped after {done} page(s) so the call ends in time; run ocr again with "
-                         f"pages '{rest}'")
+                made = "1 page" if done == 1 else f"{done} pages"
+                ctx.warn(f"OCR stopped after {made} so the call ends in time. Run ocr again with pages '{rest}'")
                 break
             page = target[index]
             try:
@@ -983,13 +987,6 @@ def _decrypt_passwords(call: WriteCall) -> list[str]:
             if op.get("op") == "decrypt" and op.get("password") not in (None, "")]
 
 
-def _refused(call: WriteCall, reason: str) -> WriteReport:
-    import shared
-
-    state = "is unchanged" if call.existed else "was not created"
-    return WriteReport(f"Nothing saved: {shared._to_agents_relative(call.path)} {state}. {reason}", False)
-
-
 @dataclass
 class Opened:
     doc: Any
@@ -1063,7 +1060,7 @@ def _open(call: WriteCall, fd: int) -> tuple[Opened | None, WriteReport | None]:
                   "password argument." if candidates else
                   "It is password-protected: give its password as edit_pdf's password argument (it stays "
                   "protected after the edit), or add a decrypt op to remove the password.")
-        return None, _refused(call, reason)
+        return None, call.nothing_saved(reason)
     # The owner's restrictions, as a reader without the owner password has them.
     doc.authenticate(user_pw if user_pw is not None else "")
     permissions = doc.permissions
@@ -1093,6 +1090,9 @@ def _signed(doc: Any) -> bool:
         return False
 
 
+CANCELLED = "The call was cancelled, so nothing was saved."
+
+
 def edit_pdf_core(call: WriteCall, *, ocr_page: Any = None) -> WriteReport:
     """The write core: open (with the password when the file needs one), run
     the batch, save once, commit. The PDF is read through one descriptor
@@ -1103,13 +1103,16 @@ def edit_pdf_core(call: WriteCall, *, ocr_page: Any = None) -> WriteReport:
     try:
         fd, st = shared.safe_read_fd(call.path)
     except FileNotFoundError:
-        return _refused(call, "File not found: edit_pdf edits an existing PDF; write_pdf makes a new one.")
+        return call.nothing_saved("File not found: edit_pdf edits an existing PDF; write_pdf makes a new one.")
     except PermissionError as exc:
-        return _refused(call, f"{exc}.")
+        return call.nothing_saved(f"{exc}.")
     try:
         deadline = call.extra.get("deadline")
+        stop = call.extra.get("stop")
+        if stop is not None and stop.is_set():
+            return call.nothing_saved(CANCELLED)
         if deadline is not None and st.st_size > OCR_MAX_BYTES:
-            return _refused(call, f"It is over {OCR_MAX_BYTES // (1024 * 1024)} MB, and OCR runs in the server "
+            return call.nothing_saved(f"It is over {OCR_MAX_BYTES // (1024 * 1024)} MB, and OCR runs in the server "
                                   "process: split it (edit_pdf split) and OCR the parts.")
         opened, refusal = _open(call, fd)
     finally:
@@ -1121,10 +1124,15 @@ def edit_pdf_core(call: WriteCall, *, ocr_page: Any = None) -> WriteReport:
         protected = protection_of(doc)
         # The owner's restrictions bind an edit made without the owner password.
         limits = opened.permissions if protected and not opened.owner else None
-        job = PdfJob(doc, call.path, protected=protected, deadline=deadline, ocr_page=ocr_page or tesseract_page,
-                     owner=opened.owner, restricted=restrictions(opened.permissions if protected else None),
+        job = PdfJob(doc, call.path, protected=protected, deadline=deadline, stop=stop,
+                     ocr_page=ocr_page or tesseract_page, owner=opened.owner,
+                     restricted=restrictions(opened.permissions if protected else None),
                      permissions=limits, password=opened.password)
         outcome = call.run(CATALOG, job)
+        if job.stop is not None and job.stop.is_set():
+            # Nobody waits for this answer, and half a batch is no edit anyone asked for.
+            discard_deferred(outcome.deferred)
+            return call.nothing_saved(CANCELLED)
         for result in outcome.results:
             if result.index in job.side_only:
                 result.side_only = True

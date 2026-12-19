@@ -8,11 +8,13 @@ commercial and out of scope.
 Two deployment models (selected by `config.OTODOCK_CLOUD`):
 
 * SELF-HOSTED — community (no license) = 5 users / unlimited agents; licensed
-  Pro 15 / Team 50 / Business 100 / Enterprise ∞. On expiry, a **two-stage
-  graceful downgrade**: 0-30 days past → block new users; 30+ days → also block
-  new agents. Existing users + agents + automations always keep working.
+  Pro 15 / Team 50 / Business 100 / Enterprise ∞. From the first day past
+  expiry new users are blocked (0-30 days ``grace``, then ``expired``); agents
+  are never limited. Existing users + agents + automations always keep working.
 * CLOUD — tier enforced by OtoDock's control plane (no customer-held key). Free
-  = 1 user / 1 agent. A control-plane-provisioned license raises the cap.
+  = 1 user / 1 agent. Only a cloud licence that names this install counts
+  there (``read_cloud_licence``): it carries its own seat and agent caps, so
+  the install holds no table of the cloud's plans.
 
 The baked public key is the commercial keyserver's published key, with `kid`
 support for rotation (see `_TRUSTED_PUBLIC_KEYS`); tests monkeypatch
@@ -66,8 +68,7 @@ expiry-grace) plus the two-mode subscription model on top:
   the signed key + cached receipt/verdict/timestamps; NEVER calls the relay) and
   the status is **computed every call, never persisted** (only raw facts are
   stored). Only the liveness worker + the activate/recheck endpoints touch the
-  network. Cloud seat-reclaim enforcement is deferred until the control plane
-  ships.
+  network.
 
 Install-side seams for the subscription layer (`activate_license` / `license_check` /
 `deactivate_license`) live in `services/billing/relay_client.py`, stubbed until the
@@ -76,6 +77,7 @@ license server ships — exactly like the hosted relay.
 
 import base64
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -84,13 +86,22 @@ import psycopg
 import config
 from storage import database as db
 
+logger = logging.getLogger("otodock")
+
 COMMUNITY_MAX_USERS = 5
 # Cloud free tier caps.
 CLOUD_FREE_USERS = 1
 CLOUD_FREE_AGENTS = 1
 # Sentinel: agent count is unlimited.
 UNLIMITED = -1
-# Grace window (days past expiry) before the second downgrade stage (offline_term).
+# A cloud licence's tier and deployment: no self-hosted reader of any release
+# takes the tier (it is not in ``_TIERS``), so a cloud licence never grants a
+# seat there.
+CLOUD_TIER = "cloud"
+CLOUD_DEPLOYMENT = "cloud"
+CLOUD_FREE_PLAN = "free"
+# Days past expiry an offline_term licence reads as ``grace`` before ``expired``
+# (both block new users alone).
 GRACE_DAYS = 30
 # Subscription unreachable-grace: keep last-known-good entitlement this many days
 # after the last SUCCESSFUL relay check before lapsing (a network/relay outage
@@ -115,6 +126,14 @@ class LicenseInfo:
     activation_state: str = "none"        # none | activated
     check_status: str = ""                # last raw relay verdict: active|past_due|canceled
     last_ok_at: str = ""                  # ISO ts of last successful check (grace math)
+    # A cloud licence's own fields (``read_cloud_licence``); empty on a
+    # self-hosted key. ``agent_limit`` is UNLIMITED for no cap.
+    deployment: str = ""
+    plan: str = ""
+    install_id: str = ""
+    sequence: int = 0
+    expiry_date: str = ""
+    agent_limit: int = UNLIMITED
 
 
 # Tier → seat cap. Agents are unlimited at every self-hosted tier.
@@ -279,6 +298,148 @@ def validate_license_key(key: str) -> LicenseInfo | None:
     )
 
 
+def _whole(value, minimum: int) -> int | None:
+    """A JSON whole number of at least ``minimum`` (a bool is no number)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        return None
+    return value
+
+
+def read_cloud_licence(token: str) -> LicenseInfo | None:
+    """A cloud licence → its LicenseInfo, else None.
+
+    PURE, like ``validate_license_key``: the same envelope and signature
+    (``verify_license_token``), then the cloud's payload ``{deployment:
+    "cloud", tier: "cloud", plan, install_id, sequence, user_limit,
+    agent_limit, issue_date, expiry_date, company_name}``. Any field missing or
+    malformed makes it unreadable. ``agent_limit`` -1 is no cap. Whether it
+    names this install is the caller's question (``get_current_license``).
+    """
+    if not token or not token.strip():
+        return None
+    payload = verify_license_token(token.strip())
+    if not payload:
+        return None
+    if payload.get("deployment") != CLOUD_DEPLOYMENT or payload.get("tier") != CLOUD_TIER:
+        return None
+    plan, install_id = payload.get("plan"), payload.get("install_id")
+    expiry = payload.get("expiry_date")
+    if not (isinstance(plan, str) and plan and isinstance(install_id, str) and install_id):
+        return None
+    if not isinstance(expiry, str) or _parse_iso(expiry) is None:
+        return None
+    sequence = _whole(payload.get("sequence"), 1)
+    users = _whole(payload.get("user_limit"), 1)
+    raw_agents = payload.get("agent_limit")
+    agents = UNLIMITED if _whole(raw_agents, UNLIMITED) == UNLIMITED else _whole(raw_agents, 1)
+    if sequence is None or users is None or agents is None:
+        return None
+    company = payload.get("company_name", "")
+    return LicenseInfo(
+        tier=plan, max_users=users, status="valid", license_mode="",
+        company_name=company if isinstance(company, str) else "",
+        deployment=CLOUD_DEPLOYMENT, plan=plan, install_id=install_id,
+        sequence=sequence, expiry_date=expiry, agent_limit=agents,
+    )
+
+
+def _cloud_free() -> LicenseInfo:
+    return LicenseInfo(
+        tier=CLOUD_FREE_PLAN, max_users=CLOUD_FREE_USERS, status="valid", license_mode="",
+        deployment=CLOUD_DEPLOYMENT, plan=CLOUD_FREE_PLAN, agent_limit=CLOUD_FREE_AGENTS,
+    )
+
+
+def _cloud_license() -> LicenseInfo:
+    """The licence in force on a hosted install: the cloud licence on file
+    when it names this install, else Free. Its expiry is not read here: seats
+    and agents move only by a new licence."""
+    from services.billing import relay_client
+    lic = read_cloud_licence(get_license_key())
+    if lic is None or lic.install_id != relay_client.get_install_id():
+        return _cloud_free()
+    return lic
+
+
+NO_SEAT = ("This account has no seat on the current plan of this OtoDock. "
+           "Ask an admin of this OtoDock.")
+#: Who changes a hosted install's plan: the website holds its owner alone.
+_PLAN_CHANGES = "The owner changes the plan on the OtoDock website."
+AGENT_PAUSED = ("This agent is paused: the current plan allows fewer agents than this OtoDock has. "
+                + _PLAN_CHANGES)
+#: What a paused agent's chat sessions are closed under.
+PAUSE_CLOSE = "paused"
+
+
+def seat_locked(user_row: dict | None) -> bool:
+    """Whether the person holds no seat on a hosted install's plan
+    (``api/auth/seat_lock.py``). A self-hosted install locks nobody: its boot
+    clears what an install moved from the cloud carried."""
+    return bool(config.OTODOCK_CLOUD and user_row and user_row.get("seat_locked_at"))
+
+
+NO_SEAT_WORK = "The person this belongs to has no seat on the current plan, so it does not run."
+NO_SEAT_KEY = "This key's account has no seat on the current plan."
+
+
+def seat_limit_refusal(current: int, max_users: int) -> str:
+    """The sentence of a full plan when a person is added."""
+    if config.OTODOCK_CLOUD:
+        if max_users == 1:
+            return f"This plan has 1 seat, and it is taken. {_PLAN_CHANGES}"
+        return f"This plan has {max_users} seats, and all are taken. {_PLAN_CHANGES}"
+    return f"This install already has {current} users, and its license allows {max_users}. The license in Setup, OtoDock sets the limit."
+
+
+def agent_limit_refusal(max_agents: int) -> str:
+    """The sentence of a hosted plan with no room for another agent (a
+    self-hosted install never refuses one)."""
+    if max_agents == 1:
+        return f"This plan allows 1 agent, and it is in use. {_PLAN_CHANGES}"
+    return f"This plan allows {max_agents} agents, and all are in use. {_PLAN_CHANGES}"
+
+
+def refuse_new_agents(count: int = 1) -> str:
+    """On a hosted install, why ``count`` new agents may not be made now, or
+    "" (a self-hosted install never refuses an agent). No cap is room for
+    any number."""
+    if not config.OTODOCK_CLOUD or count <= 0:
+        return ""
+    allowed, current, cap = check_agent_count_limit()
+    if cap == UNLIMITED or current + count <= cap:
+        return ""
+    return agent_limit_refusal(cap)
+
+
+def sub_seat_locked(sub: str) -> bool:
+    """``seat_locked`` for a caller that holds only the person's id: one read,
+    on a hosted install alone."""
+    if not config.OTODOCK_CLOUD or not sub:
+        return False
+    from storage.identity import db_seats
+    return db_seats.is_seat_locked(sub)
+
+
+def agent_paused(slug: str) -> bool:
+    """Whether the agent is paused on a hosted install's plan. Reads memory
+    only (``agent_store.paused_slugs``, written by the seat pass)."""
+    if not config.OTODOCK_CLOUD or not slug:
+        return False
+    from storage.agents import agent_store
+    return slug in agent_store.paused_slugs()
+
+
+def pause_refusal(agent: str, *, last_step: bool = False) -> str | None:
+    """Why new work of ``agent`` may not start because of a pause, or None:
+    the one answer every door of new work asks. ``last_step``: the last step
+    of work under way at the pause (a check's judge of a run, a call's
+    wrap-up), which passes; neither can follow work that starts after the
+    pause, since that work is refused at its own start. Reads memory only."""
+    if last_step or not agent_paused(agent):
+        return None
+    return AGENT_PAUSED
+
+
 def _community() -> LicenseInfo:
     return LicenseInfo(
         tier="community", max_users=COMMUNITY_MAX_USERS, valid_until="",
@@ -343,6 +504,41 @@ def set_license_key(key: str) -> None:
     # worker's adoptions): the relay identity the pushes send is read afresh.
     from services.billing import relay_client
     relay_client.reset_identity_cache()
+
+
+NO_PUSH_KEY_LINE = ("OTODOCK_CLOUD is on and no licence push key is set. That switch is only for "
+                    "installs OtoDock runs. A self-hosted install removes the line OTODOCK_CLOUD "
+                    "from its settings file.")
+
+
+def push_key_line() -> str:
+    """The start's line about the licence push key, or "": a hosted install
+    with no usable key (the switch set by mistake, most likely), or a
+    self-hosted install that sets one."""
+    if config.OTODOCK_CLOUD and not config.LICENSE_PUSH_TOKEN:
+        return NO_PUSH_KEY_LINE
+    if not config.OTODOCK_CLOUD and config.LICENSE_PUSH_TOKEN:
+        return "OTODOCK_LICENSE_PUSH_TOKEN is not read on a self-hosted install"
+    return ""
+
+
+def seed_license_key() -> str:
+    """The boot's seed of ``OTODOCK_LICENSE_KEY``: written ONCE, when the
+    install has no key on file; the ``license_check_worker`` then owns
+    updates via the relay re-issue (adopt-on-check), so a worker-adopted key
+    is never overwritten. Not read on a hosted install, whose licence comes
+    from OtoDock's service alone. Returns what it did: "seeded", "kept",
+    "unset" or "hosted"."""
+    if not config.OTODOCK_LICENSE_KEY:
+        return "unset"
+    if config.OTODOCK_CLOUD:
+        logger.info("OTODOCK_LICENSE_KEY is not read on a hosted install")
+        return "hosted"
+    if get_license_key():
+        return "kept"
+    set_license_key(config.OTODOCK_LICENSE_KEY)
+    logger.info("Seeded license_key from OTODOCK_LICENSE_KEY (bootstrap)")
+    return "seeded"
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +619,8 @@ def get_current_license() -> LicenseInfo:
     effective status is computed fresh every call, never persisted. See the
     module docstring's state machine.
     """
+    if config.OTODOCK_CLOUD:
+        return _cloud_license()
     from services.billing import relay_client
     settings = db.get_all_platform_settings()
     key = get_license_key()
@@ -476,8 +674,8 @@ def get_current_license() -> LicenseInfo:
 def check_seat_limit() -> tuple[bool, int, int]:
     """Can another user be created? Returns (allowed, current_count, max_users).
 
-    * Cloud: free tier = 1 user; a provisioned license raises the cap (control
-      plane manages the plan — no grace concept here).
+    * Cloud: the seats of the cloud licence in force, Free's one without one
+      (no grace concept here).
     * Self-hosted: community 5 / licensed cap. Effective status (subscription):
       `unactivated` → SOFT community cap (still create up to 5 until the key
       binds); `grace`/`expired`/`lapsed` → hard-block NEW users (existing keep
@@ -485,10 +683,11 @@ def check_seat_limit() -> tuple[bool, int, int]:
     """
     _advance_seen_clock()   # anti-rollback floor (infrequent call site)
     lic = get_current_license()
-    current = db.count_users()
     if config.OTODOCK_CLOUD:
-        cap = lic.max_users if lic.tier != "community" else CLOUD_FREE_USERS
-        return current < cap, current, cap
+        from storage.identity import db_seats
+        current = db_seats.count_seated_users()
+        return current < lic.max_users, current, lic.max_users
+    current = db.count_users()
     if lic.status == "unactivated":
         # Paid seats require a relay binding; until then, community cap.
         return current < COMMUNITY_MAX_USERS, current, COMMUNITY_MAX_USERS
@@ -498,7 +697,7 @@ def check_seat_limit() -> tuple[bool, int, int]:
 
 
 def _count_user_agents() -> int:
-    """Count agents toward the licensed agent cap — every mode counts the same."""
+    """The agents a self-hosted install has (counted, never capped)."""
     from storage.agents import agent_store
     return len(agent_store.get_all_agents())
 
@@ -506,17 +705,15 @@ def _count_user_agents() -> int:
 def check_agent_count_limit() -> tuple[bool, int, int]:
     """Can another agent be created? Returns (allowed, current, max_agents).
 
-    ``max_agents == UNLIMITED`` (-1) means no cap. Two gating reasons:
-    * Cloud free tier → 1 agent.
-    * Self-hosted with a license expired > GRACE_DAYS (stage-2 downgrade) →
-      block new agents. Otherwise self-hosted agents are unlimited at every tier.
+    ``max_agents == UNLIMITED`` (-1) means no cap. A hosted install's cap is
+    the agents of its cloud licence in force, Free's one without one. A
+    self-hosted install is limited by its people (``check_seat_limit``),
+    never by its agents: no cap at any licence status.
     """
     _advance_seen_clock()   # anti-rollback floor (infrequent call site)
-    lic = get_current_license()
-    current = _count_user_agents()
     if config.OTODOCK_CLOUD:
-        cap = 999999 if lic.tier != "community" else CLOUD_FREE_AGENTS
-        return current < cap, current, cap
-    if lic.status == "expired":
-        return False, current, current
-    return True, current, UNLIMITED
+        from storage.identity import db_seats
+        current = db_seats.count_running_agents()
+        cap = get_current_license().agent_limit
+        return (cap == UNLIMITED or current < cap), current, cap
+    return True, _count_user_agents(), UNLIMITED

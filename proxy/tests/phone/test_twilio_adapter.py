@@ -100,7 +100,7 @@ def test_health_fails_on_http_dashboard_url(monkeypatch):
     monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "http://192.168.1.10:8400")
     _mock(monkeypatch, lambda request: pytest.fail("no request expected"))
     status = asyncio.run(make_adapter().health_check())
-    assert not status.healthy and "dashboard public URL" in status.detail
+    assert not status.healthy and "DASHBOARD_PUBLIC_URL" in status.detail
 
 
 def test_health_fails_on_bad_credentials(monkeypatch):
@@ -189,7 +189,7 @@ def test_provision_inbound_number_not_owned_is_400(monkeypatch):
         asyncio.run(make_adapter().provision_route(
             {"id": "r1", "direction": "inbound", "did": "+19998887777"}))
     assert ei.value.status_code == 400
-    assert "owns no phone number" in ei.value.message
+    assert "has no phone number" in ei.value.message
 
 
 def test_provision_inbound_refuses_twiml_app_numbers(monkeypatch):

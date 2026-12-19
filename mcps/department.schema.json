@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.0.0/mcps/department.schema.json",
+  "$id": "https://raw.githubusercontent.com/OtoDock/oto-dock/v2.1.0/mcps/department.schema.json",
   "title": "OtoDock department set",
   "description": "The catalog rules for a department set (OtoDock is a fair source project): one department.json in its own catalog folder, naming the agent templates of the department with their level, the delegation wiring, the head's shared library, the briefing schedules and the bindings between the members' apps. Installing a set creates the department, installs or adopts every member and places it, shares the library and leaves the schedules paused. The platform's set loader (services/community/community_department_sets.py, through storage/catalog_schema.py) refuses a set that breaks these rules and adds the ones a schema cannot state: a template named once, every member's level named in levels, the library's source and a schedule's or a binding's members among the members. The catalog's generator checks what needs the templates beside the set: that each member exists, that a schedule names a task its template ships, that a binding names an app and a binding the from-app declares. Unknown keys are allowed: a catalog is additive. A field read with a default takes null and is read as absent.",
   "$comment": "x-otodock-first-release: the platform release that first ships this schema and reads the registry's departments key (an older platform lists the templates alone). x-otodock-hint: the words a finding uses for the rule, {value} standing for the value found.",
@@ -137,7 +137,7 @@
     "bindings": {
       "type": ["array", "null"],
       "items": {"$ref": "#/$defs/binding"},
-      "description": "The bindings between the members' apps, named so the catalog can prove each exists. The apps keep naming the members' default slugs."
+      "description": "The bindings between the members' apps, named so the catalog can prove each exists. An app names a member by its template's slug, and its own agent too. Each department installed from the set reads its own members by those names, whatever slug each agent has."
     }
   },
   "$defs": {

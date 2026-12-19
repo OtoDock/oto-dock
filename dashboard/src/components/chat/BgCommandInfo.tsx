@@ -35,6 +35,7 @@ export default function BgCommandInfo({ command, description, isActive, failed, 
   return (
     <div className="my-1.5 rounded-card bg-status-info-bg text-xs text-status-info-fg overflow-hidden">
       <div
+        data-copy="skip"
         className={`flex items-center gap-2 py-1.5 px-2 ${expandable ? 'cursor-pointer hover:bg-surface-hover' : ''}`}
         onClick={expandable ? () => setExpanded(!expanded) : undefined}
       >

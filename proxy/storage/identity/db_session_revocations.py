@@ -8,16 +8,25 @@ from datetime import datetime, timezone
 from storage.pg import get_conn
 
 
-def add(cookie_id: str, user_sub: str, expires_at: float) -> None:
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO revoked_session_ids (id, user_sub, expires_at, revoked_at) "
-            "VALUES (%s, %s, %s, %s) "
-            "ON CONFLICT (id) DO UPDATE SET expires_at = GREATEST("
-            "revoked_session_ids.expires_at, EXCLUDED.expires_at)",
-            (cookie_id, user_sub, expires_at, datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
+def add(cookie_id: str, user_sub: str, expires_at: float, *, conn=None) -> None:
+    """Write a revoked id's row: on ``conn`` (the caller commits), or on a
+    connection of its own."""
+    if conn is not None:
+        _add(conn, cookie_id, user_sub, expires_at)
+        return
+    with get_conn() as own:
+        _add(own, cookie_id, user_sub, expires_at)
+        own.commit()
+
+
+def _add(conn, cookie_id: str, user_sub: str, expires_at: float) -> None:
+    conn.execute(
+        "INSERT INTO revoked_session_ids (id, user_sub, expires_at, revoked_at) "
+        "VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (id) DO UPDATE SET expires_at = GREATEST("
+        "revoked_session_ids.expires_at, EXCLUDED.expires_at)",
+        (cookie_id, user_sub, expires_at, datetime.now(timezone.utc).isoformat()),
+    )
 
 
 def load_live(now: float) -> list[tuple[str, float]]:

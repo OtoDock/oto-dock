@@ -1,0 +1,61 @@
+{
+ "bare metal": {
+  "a build compose with no image": {
+   "accepted": null
+  },
+  "a clean compose": {
+   "accepted": null
+  },
+  "a compose giving its container the tool's own folder": {
+   "detail": "OtoDock does not run this tool. Its setup gives its container the tool's own folder, its compose file or its .env. A tool may keep its files in a folder inside its own folder.",
+   "refused": 400
+  },
+  "a compose reading the platform's config": {
+   "accepted": null
+  },
+  "a compose that is not YAML": {
+   "detail": "OtoDock cannot read this tool's compose file, so it does not run it.",
+   "refused": 400
+  },
+  "a manifest that is not JSON": {
+   "accepted": null
+  },
+  "a python MCP": {
+   "accepted": null
+  },
+  "no compose file": {
+   "accepted": null
+  }
+ },
+ "docker compose": {
+  "a build compose with no image": {
+   "detail": "'char-dock' cannot be installed in Docker-Compose mode: char-dock: this Docker MCP has no ready-made image, since server.image is not set. A Docker install cannot build one, so it cannot install the tool. Add server.image to its manifest.json, or run the tool on a server without Docker.",
+   "refused": 400
+  },
+  "a clean compose": {
+   "accepted": null
+  },
+  "a compose giving its container the tool's own folder": {
+   "accepted": null
+  },
+  "a compose reading the platform's config": {
+   "detail": "'char-dock' cannot be installed in Docker-Compose mode: char-dock: MCP compose service 'dock' env_file '/opt/otodock/config.env' is not the MCP's own .env, refusing (the compose client would read it inside the proxy container)",
+   "refused": 400
+  },
+  "a compose that is not YAML": {
+   "detail": "'char-dock' cannot be installed in Docker-Compose mode: char-dock: compose file 'docker-compose.yml' is not valid YAML: while parsing a flow node\nexpected the node content, but found '<stream end>'\n  in \"<unicode string>\", line 2, column 1:\n    \n    ^",
+   "refused": 400
+  },
+  "a manifest that is not JSON": {
+   "detail": "'char-dock' cannot be installed in Docker-Compose mode: manifest.json could not be read",
+   "refused": 400
+  },
+  "a python MCP": {
+   "accepted": null
+  },
+  "no compose file": {
+   "detail": "'char-dock' cannot be installed in Docker-Compose mode: char-dock: compose file 'docker-compose.yml' not found in <TMP>/compose-4 (it must be a regular file inside the MCP folder)",
+   "refused": 400
+  }
+ }
+}

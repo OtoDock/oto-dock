@@ -37,11 +37,11 @@ _EDITABLE_TRIGGER_COLUMNS = {
     "notify_audience",
     "debounce_seconds",
     "event_filter",
-    # The app action (APPS.md "Handlers"): validated by the manager's
+    # The app action: validated by the manager's
     # linkage rule before either lands here.
     "app_id",
     "handler",
-    # The vendor subscription (TRIGGERS.md "Two sources"): the manager's
+    # The vendor subscription: the manager's
     # scope rule runs before a re-binding lands here.
     "subscription_id",
 }
@@ -78,7 +78,7 @@ def create_trigger(
     role of an agent-scope notify (``editor`` for a new trigger).
 
     ``app_id`` + ``handler`` make the fire wake an app's handler instead
-    of a task (APPS.md "Handlers"); never set together with ``task_id``.
+    of a task; never set together with ``task_id``.
 
     Raises psycopg.errors.UniqueViolation if (scope, agent or created_by, slug)
     collides — caller should map to 400. Also raises on the
@@ -238,7 +238,7 @@ def find_template_trigger(agent: str, item_slug: str, created_by: str | None = N
 
 
 def list_triggers_for_app(app_id: str) -> list[dict]:
-    """Every trigger aimed at one app (APPS.md "Handlers")."""
+    """Every trigger aimed at one app."""
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM triggers WHERE app_id=%s ORDER BY created_at DESC", (app_id,)).fetchall()
@@ -310,8 +310,8 @@ def delete_trigger(trigger_id: str) -> bool:
 
 
 def set_last_error(trigger_id: str, error: str) -> None:
-    """A verdict that arrives after the fire (a handler delivery that died,
-    APPS.md "Handlers"): the error without a second count."""
+    """A verdict that arrives after the fire (a handler delivery that died):
+    the error without a second count."""
     with get_conn() as conn:
         conn.execute("UPDATE triggers SET last_error=%s WHERE id=%s",
                      ((error or "")[:2000], trigger_id))

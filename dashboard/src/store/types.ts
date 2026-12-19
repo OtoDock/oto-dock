@@ -46,9 +46,10 @@ export interface PendingFile {
   /** Live byte progress while the XHR runs (throttled writes). */
   uploadSent?: number
   uploadTotal?: number
-  /** Server transfer id from the upload response — joins the chip to the
-   * phase-2 remote-machine sync progress in transferStore. */
-  transferId?: string
+  /** Server transfer ids from the upload responses (one per file landed, a
+   * folder's files each): they join the chip to the phase-2 remote-machine
+   * sync progress in transferStore. */
+  transferIds?: string[]
   remotePush?: boolean
 }
 

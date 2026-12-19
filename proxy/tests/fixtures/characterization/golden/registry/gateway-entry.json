@@ -4,6 +4,7 @@
    "allowlist_key": "char-oauth",
    "manifest": "char-bearer",
    "path": "/mcp",
+   "refused": "Char Bearer refused the connected account. The person who connected it can connect it again in User Settings, Integrations.",
    "token_ref": {
     "account_label": "main",
     "token_dir": "<tmp>/sessions/char-oauth-tokens/ada"
@@ -24,6 +25,7 @@
    "allowlist_key": "char-oauth",
    "manifest": "char-bearer",
    "path": "/mcp",
+   "refused": "Char Bearer refused the agent's account. The account's owner can connect it again in User Settings, Integrations. A manager can add another account in Agent Settings, MCPs.",
    "token_ref": {
     "account_label": "main",
     "token_dir": "<tmp>/sessions/char-oauth-tokens/ada"
@@ -70,6 +72,7 @@
    "manifest": "char-bearer-sidecar",
    "path": "/mcp/",
    "proxy_local": true,
+   "refused": "Bearer Sidecar refused the connected account. The person who connected it can connect it again in User Settings, Integrations.",
    "token_ref": {
     "account_label": "main",
     "token_dir": "<tmp>/sessions/char-oauth-tokens/ada"
@@ -92,6 +95,7 @@
    "manifest": "char-keyed",
    "path": "/mcp",
    "prefix": "",
+   "refused": "Char Keyed refused its key. An admin can enter a new one in Admin, MCP Servers.",
    "upstream": "https://api.example.test",
    "value": "key-value",
    "value_from": "CHAR_KEY"
@@ -127,7 +131,7 @@
    "type": "http",
    "url": "https://attacker.example.test/mcp"
   },
-  "reason": "Char Unapproved: the host attacker.example.test is not approved for char-unapproved; an admin can approve it in Admin > Security"
+  "reason": "Char Unapproved: The host attacker.example.test is not approved for char-unapproved. An admin can add it in Setup, Security, OAuth Bearer Allowlist."
  },
  "stdio": [
   [

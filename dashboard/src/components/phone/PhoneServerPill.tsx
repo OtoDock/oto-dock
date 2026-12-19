@@ -236,6 +236,7 @@ export function PhoneServerPill({ server }: { server: PhoneServer }) {
 
   const isAsterisk = server.adapter_type.startsWith('asterisk')
   const isTwilio = server.adapter_type === 'twilio'
+  const shownHealth = !!server.last_health_status && server.last_health_status !== 'unknown'
 
   return (
     <div className={CARD_BORDERED}>
@@ -249,10 +250,8 @@ export function PhoneServerPill({ server }: { server: PhoneServer }) {
         <div className="flex flex-wrap items-center gap-1.5">
           {server.is_default && <Badge variant="action">Default</Badge>}
           <Badge variant={BOOTSTRAP_VARIANT[server.bootstrap_status]}>{server.bootstrap_status}</Badge>
-          {server.last_health_status && server.last_health_status !== 'unknown' && (
-            <span title={server.last_health_detail || ''}>
-              <Badge variant={HEALTH_VARIANT[server.last_health_status] || 'neutral'}>{server.last_health_status}</Badge>
-            </span>
+          {shownHealth && (
+            <Badge variant={HEALTH_VARIANT[server.last_health_status] || 'neutral'}>{server.last_health_status}</Badge>
           )}
           <span className="text-secondary text-xs ml-1">{open ? '−' : '+'}</span>
         </div>
@@ -260,6 +259,11 @@ export function PhoneServerPill({ server }: { server: PhoneServer }) {
 
       {open && (
         <div className="px-3 pb-3 space-y-3 border-t border-subtle pt-3">
+          {/* The health badge sits in the header's toggle, where no info
+              button can go: what it found is the open card's first line. */}
+          {shownHealth && server.last_health_detail && (
+            <p className="text-xs text-secondary" data-testid="phone-server-health-line">{server.last_health_detail}</p>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <p className="text-xs font-medium text-primary mb-1"><label>Name</label><SaveState state={stateOf('name')} /></p>

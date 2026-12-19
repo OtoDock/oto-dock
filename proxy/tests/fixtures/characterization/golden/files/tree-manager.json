@@ -1,0 +1,199 @@
+[
+ {
+  "children": [
+   {
+    "children": [
+     {
+      "children": [],
+      "modified": "<mtime>",
+      "name": "c.md",
+      "path": "config/context/c.md",
+      "size": 3,
+      "type": "file"
+     }
+    ],
+    "modified": "<mtime>",
+    "name": "context",
+    "path": "config/context",
+    "size": 0,
+    "type": "dir"
+   },
+   {
+    "children": [],
+    "modified": "<mtime>",
+    "name": "agent.md",
+    "path": "config/agent.md",
+    "size": 7,
+    "type": "file"
+   }
+  ],
+  "modified": "<mtime>",
+  "name": "config",
+  "path": "config",
+  "size": 0,
+  "type": "dir"
+ },
+ {
+  "children": [
+   {
+    "children": [
+     {
+      "children": [],
+      "modified": "<mtime>",
+      "name": "k.md",
+      "path": "knowledge/docs/k.md",
+      "size": 9,
+      "type": "file"
+     }
+    ],
+    "modified": "<mtime>",
+    "name": "docs",
+    "path": "knowledge/docs",
+    "size": 0,
+    "type": "dir"
+   },
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "children": [],
+        "modified": "<mtime>",
+        "name": "guide.md",
+        "path": "knowledge/shared/lib-src/guide.md",
+        "size": 6,
+        "type": "file"
+       }
+      ],
+      "modified": "<mtime>",
+      "name": "lib-src",
+      "path": "knowledge/shared/lib-src",
+      "size": 0,
+      "type": "dir"
+     }
+    ],
+    "modified": "<mtime>",
+    "name": "shared",
+    "path": "knowledge/shared",
+    "size": 0,
+    "type": "dir"
+   }
+  ],
+  "modified": "<mtime>",
+  "name": "knowledge",
+  "path": "knowledge",
+  "size": 0,
+  "type": "dir"
+ },
+ {
+  "children": [
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [],
+          "modified": "<mtime>",
+          "name": "n.md",
+          "path": "users/jim/workspace/notes/n.md",
+          "size": 5,
+          "type": "file"
+         }
+        ],
+        "modified": "<mtime>",
+        "name": "notes",
+        "path": "users/jim/workspace/notes",
+        "size": 0,
+        "type": "dir"
+       }
+      ],
+      "modified": "<mtime>",
+      "name": "workspace",
+      "path": "users/jim/workspace",
+      "size": 0,
+      "type": "dir"
+     }
+    ],
+    "modified": "<mtime>",
+    "name": "jim",
+    "path": "users/jim",
+    "size": 0,
+    "type": "dir"
+   }
+  ],
+  "modified": "<mtime>",
+  "name": "users",
+  "path": "users",
+  "size": 0,
+  "type": "dir"
+ },
+ {
+  "children": [
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "children": [],
+        "modified": "<mtime>",
+        "name": "deep.md",
+        "path": "workspace/proj/sub/deep.md",
+        "size": 4,
+        "type": "file"
+       }
+      ],
+      "modified": "<mtime>",
+      "name": "sub",
+      "path": "workspace/proj/sub",
+      "size": 0,
+      "type": "dir"
+     },
+     {
+      "children": [],
+      "modified": "<mtime>",
+      "name": "plan.txt",
+      "path": "workspace/proj/plan.txt",
+      "size": 4,
+      "type": "file"
+     }
+    ],
+    "modified": "<mtime>",
+    "name": "proj",
+    "path": "workspace/proj",
+    "size": 0,
+    "type": "dir"
+   },
+   {
+    "children": [],
+    "modified": "<mtime>",
+    "name": "alias.md",
+    "path": "workspace/alias.md",
+    "size": 3,
+    "type": "file"
+   },
+   {
+    "children": [],
+    "modified": "<mtime>",
+    "name": "cfg.md",
+    "path": "workspace/cfg.md",
+    "size": 7,
+    "type": "file"
+   },
+   {
+    "children": [],
+    "modified": "<mtime>",
+    "name": "top.md",
+    "path": "workspace/top.md",
+    "size": 3,
+    "type": "file"
+   }
+  ],
+  "modified": "<mtime>",
+  "name": "workspace",
+  "path": "workspace",
+  "size": 0,
+  "type": "dir"
+ }
+]

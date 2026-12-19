@@ -117,10 +117,10 @@ class TestTheWordsOfACutThatDidNotContinue:
         assert "(away)" not in ending.summary()
         assert 'delegate(continue_id="chat-1")' in ending.callback_note("chat-1")
 
-    def test_the_plain_restart_and_the_plain_loss_keep_their_words(self):
+    def test_the_plain_restart_and_the_plain_loss_have_their_words(self):
         assert te.TurnEnding(reason=te.RESTARTED).summary() == "Cut short when the platform restarted."
         assert te.TurnEnding(reason=te.LOST, detail="x").summary() == \
-            "The machine's stream was lost mid-turn (x)."
+            "The machine's stream was lost during the reply: x."
 
     def test_the_details_survive_the_wire(self):
         for reason, detail in ((te.RESTARTED, te.MACHINE), (te.RESTARTED, te.NOT_STARTED),

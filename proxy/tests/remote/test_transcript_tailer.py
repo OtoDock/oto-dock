@@ -648,9 +648,9 @@ def test_unanswered_exit_plan_parks_like_a_question(tmp_path, _capture):
     """The TUI blocks on its native plan-approval dialog exactly like on the
     question cards (the hook defers ExitPlanMode for a human-driven
     interactive session, and the CLI journals the tool_use line while the
-    dialog is open — T1 2.1.263, 2026-09-10): an unanswered ExitPlanMode at
-    batch end closes the turn with question_pending, so the live dot clears
-    and the "needs your input" ping fires instead of a chat stuck 'live'."""
+    dialog is open, as 2.1.263 does): an unanswered ExitPlanMode at batch
+    end closes the turn with question_pending, so the live dot clears and
+    the "needs your input" ping fires instead of a chat stuck 'live'."""
     path = _write(tmp_path, _user("plan it"), _exit_plan("t_p1"))
     stats = T.tail_transcript("sp1", "cp1", path)
     assert stats["last_signal"] == "end_turn"
@@ -899,9 +899,9 @@ def test_denied_spawn_persists_no_row(tmp_path, _capture):
 def test_concurrent_tails_do_not_duplicate_rows(tmp_path, _capture, monkeypatch):
     # Overlapping tail triggers (debounce/sweep/close/Stop hook) run in worker
     # threads; without the per-session tail lock both read the cursor before
-    # either advances it and the same slice persists twice (live-observed as
-    # duplicate user rows). The first thread is held mid-persist; the second
-    # must block on the lock and then find the cursor already advanced.
+    # either advances it and the same slice persists twice (duplicate user
+    # rows). The first thread is held mid-persist; the second must block on
+    # the lock and then find the cursor already advanced.
     import threading
 
     import storage.database as db
@@ -1138,6 +1138,26 @@ def test_usage_one_row_per_batch_deduped_by_message_id(tmp_path, _capture, _usag
     assert row["model"] == "claude-fable-5" and row["provider"] == "anthropic"
     assert row["scope"] == "user" and row["source_type"] == "interactive"
     assert row["source_id"] == "cu1" and row["user_sub"] == "u"
+
+
+def test_usage_prices_each_message_of_a_batch_against_its_own_line(tmp_path, _capture, _usage_env):
+    # Haiku 5.5 bills a request past 100K prompt tokens at 5x. Two messages of
+    # 60K prompt each pass the line only together: each is priced at the base
+    # rates, never the batch at 5x.
+    big = {"input_tokens": 10_000, "output_tokens": 500,
+           "cache_read_input_tokens": 45_000, "cache_creation_input_tokens": 5_000}
+    path = _write(
+        tmp_path,
+        _user("go"),
+        _assistant_usage("msg_a", {"type": "text", "text": "One."}, model="claude-haiku-5-5", usage=big),
+        _assistant_usage("msg_b", {"type": "text", "text": "Two."}, model="claude-haiku-5-5", usage=big),
+    )
+    T.tail_transcript("su-line", "cu-line", path)
+    (row,) = _usage_env
+    one = (10_000 * 10.0 + 500 * 50.0 + 5_000 * 12.5 + 45_000 * 1.0) / 1_000_000
+    assert row["cost_usd"] == pytest.approx(2 * one)
+    assert row["input_tokens"] == 20_000 and row["output_tokens"] == 1_000
+    assert row["cache_read"] == 90_000 and row["cache_write"] == 10_000
     assert row["message_count"] == 1  # keeps $0 rows through the filter
 
 
@@ -1344,8 +1364,8 @@ def test_tail_lines_is_not_bounded_by_attach_time(_capture):
 # ---------------------------------------------------------------------------
 # Send-time-persisted prompt dedupe — the dashboard warmup persists the cold
 # first prompt at send (_persist_first_prompt) and the CLI then journals the
-# SAME text: without the note/consume pair the tailer re-inserted it (the
-# live-observed duplicated first user row on fresh interactive chats).
+# SAME text: without the note/consume pair the tailer re-inserted it (a
+# duplicated first user row on fresh interactive chats).
 # ---------------------------------------------------------------------------
 
 
@@ -1558,8 +1578,8 @@ def test_redelivered_assistant_text_persists_once(tmp_path, _capture):
     """A concurrent-tail race (or a CLI line re-write) can deliver the SAME
     assistant line twice. Text is claimed by line uuid + block index — like
     thinking/tool/usage always were — so the duplicate row never persists
-    (live-hit 2026-07-19: 37 consecutive duplicate rows in one interactive
-    chat's transcript view)."""
+    (37 consecutive duplicate rows in one interactive chat's transcript
+    view)."""
     line = _line({"type": "assistant", "uuid": "uniq-1",
                   "message": {"role": "assistant",
                               "content": [{"type": "text", "text": "once only"}]}})
@@ -1595,8 +1615,8 @@ def test_redelivered_user_line_persists_once(_capture):
     """The CLI inserts its file-history-snapshot line BEFORE the prompt it
     just appended, so a byte-offset tail (the satellite's) can forward the
     shifted prompt line twice, ~one poll apart. The user row is claimed by
-    line uuid like assistant text (T1, 2026-09-21: every remote Claude
-    prompt landed twice)."""
+    line uuid like assistant text (else every remote Claude prompt lands
+    twice)."""
     line = _line({"type": "user", "uuid": "u-shift-1",
                   "message": {"role": "user", "content": "[Current time: X]\n\nonce only"}})
     T.tail_lines("s-u1", "c-u1", [line])
@@ -1688,7 +1708,7 @@ def test_two_queued_platform_prompts_give_two_cards_and_no_plain_row(tmp_path, _
 # ─── Progress notes (the words before a step, a narration block) ──────────
 
 _NOTE = json.dumps({"note": True})
-_NARRATION_SIGNATURE = (  # a narration block's signature, Claude Code 2.1.289 on T1
+_NARRATION_SIGNATURE = (  # a narration block's signature, Claude Code 2.1.289
     "CAQSmQYKEQgSGAI4AUIJbmFycmF0aW9uEgxaN6TWc44tRSdr50QaDCI+v2Ex5HWWFAK4siIwpoXu"
     "uSC8N9/RoWnduz8CKFa/SHkUFca68F7rNvETcpnskhS8n8Rcxll49lxCjvIOKrUFCBC5byly6Wmy"
     "R9ALgwuPvpcsBUo8ToohRc7unTN7PtATgwFjAAjpc5SW1CMvTJMGJyYv4fTaEC933ZcZA1B3nQEt"

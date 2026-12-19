@@ -1,8 +1,8 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useFlag } from '../../hooks/useFlag'
 import { useTitleGeneration, useSaveTitleGeneration, useCheckTitleGeneration } from '../../api/titleGeneration'
-import { useMcpAutoUpdateLog, type McpAutoUpdateRow } from '../../api/mcps'
+import { useMcpAutoUpdateLog, type UpdateHistoryLine } from '../../api/mcps'
 import { useMemorySettings, useUpdateMemorySettings, type MemorySettings } from '../../api/memory'
 import {
   usePlatformSettings,
@@ -10,7 +10,7 @@ import {
   useConcurrencyStats,
   useStorageUsage,
 } from './PlatformPage.hooks'
-import { ConcurrencyRow, QuotaRow } from './PlatformPage.shared'
+import { ConcurrencyRow, QuotaRow, SettingsUnread } from './PlatformPage.shared'
 import type { PlatformSettings } from './PlatformPage.types'
 import { SaveState, SettingRow } from '../../components/ui/SettingsControls'
 import { useSaveState, type SaveStateApi, type SaveStatus } from '../../hooks/useSaveState'
@@ -32,7 +32,7 @@ import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
 function StorageRetentionCard({
   enabled, days, onEnabledChange, onDaysChange, onSaveDays,
   workingEnabled, workingDays, onWorkingEnabledChange, onWorkingDaysChange, onSaveWorkingDays,
-  chatRowsDays, forcedKeys, stateOf,
+  chatRowsDays, forcedKeys, stateOf, unread,
 }: {
   enabled: boolean
   days: string
@@ -47,6 +47,7 @@ function StorageRetentionCard({
   chatRowsDays: string
   forcedKeys: string[]
   stateOf: (key: string) => SaveStatus
+  unread: boolean
 }) {
   const qc = useQueryClient()
   const { data: usage } = useStorageUsage()
@@ -105,6 +106,7 @@ function StorageRetentionCard({
   return (
     <div className={`${CARD} p-5 space-y-5`}>
       <h3 className="text-sm font-semibold text-primary">Storage and Retention</h3>
+      {unread && <SettingsUnread />}
 
       <SettingRow save={stateOf('session_retention_enabled')}
         label="Clean up old chat session files"
@@ -120,7 +122,7 @@ function StorageRetentionCard({
           type="checkbox"
           checked={enabled}
           onChange={(e) => onEnabledChange(e.target.checked)}
-          disabled={forcedKeys.includes('session_retention_enabled')}
+          disabled={unread || forcedKeys.includes('session_retention_enabled')}
           className="h-4 w-4 accent-action"
         />
       </SettingRow>
@@ -128,7 +130,7 @@ function StorageRetentionCard({
       <SettingRow save={stateOf('session_retention_days')}
         label="Days to keep session files"
         htmlFor="session-retention-days"
-        description="Minimum 7."
+        description="Minimum 7, 60 by default."
         info="Sessions idle longer than this are removed in the daily cleanup."
       >
         <Input
@@ -138,7 +140,7 @@ function StorageRetentionCard({
           onChange={(e) => onDaysChange(e.target.value)}
           onBlur={onSaveDays}
           min={7}
-          disabled={!enabled || forcedKeys.includes('session_retention_days')}
+          disabled={unread || !enabled || forcedKeys.includes('session_retention_days')}
           className="max-w-20 text-right"
         />
       </SettingRow>
@@ -146,7 +148,7 @@ function StorageRetentionCard({
       <SettingRow save={stateOf('working_files_retention_enabled')}
         label="Clean up old uploads"
         htmlFor="working-files-enabled"
-        description="Old uploads go to the Recover bin, then for good."
+        description="Old uploads go to the Recover bin first. Then they are deleted for good."
         info={<>
           An upload goes to the Recover bin for 7 days after the period below. Its copy on a paired
           computer goes too. Browser screenshots go after 30 days. Nothing else in a workspace is
@@ -157,7 +159,7 @@ function StorageRetentionCard({
           id="working-files-enabled"
           type="checkbox"
           checked={workingEnabled}
-          disabled={forcedKeys.includes('working_files_retention_enabled')}
+          disabled={unread || forcedKeys.includes('working_files_retention_enabled')}
           onChange={(e) => onWorkingEnabledChange(e.target.checked)}
           className="h-4 w-4 accent-action"
         />
@@ -177,7 +179,7 @@ function StorageRetentionCard({
           onBlur={onSaveWorkingDays}
           min={7}
           max={3650}
-          disabled={!workingEnabled || forcedKeys.includes('working_files_retention_days')}
+          disabled={unread || !workingEnabled || forcedKeys.includes('working_files_retention_days')}
           className="max-w-20 text-right"
         />
       </SettingRow>
@@ -241,7 +243,7 @@ function StorageRetentionCard({
 // (XFS) only when the kernel tier is on — otherwise measurement + warnings.
 // ---------------------------------------------------------------------------
 function StorageQuotasCard({
-  values, enforced, forcedKeys, onChange, onSave, stateOf,
+  values, enforced, forcedKeys, onChange, onSave, stateOf, unread,
 }: {
   values: Record<string, string>
   enforced: boolean
@@ -249,23 +251,32 @@ function StorageQuotasCard({
   onChange: (k: string, v: string) => void
   onSave: (k: string) => void
   stateOf: (key: string) => SaveStatus
+  unread: boolean
 }) {
-  const isForced = (k: string) => forcedKeys?.includes(k)
+  const isForced = (k: string) => unread || forcedKeys?.includes(k)
+  // An empty field is no number: it has no hint, never "Unlimited".
   const gbHint = (mb: string) => {
+    if (unread || mb.trim() === '') return undefined
     const n = Number(mb)
     if (!Number.isFinite(n) || n <= 0) return 'Unlimited'
     return n % 1024 === 0 ? `${n / 1024} GB` : `${(n / 1024).toFixed(1)} GB`
   }
-  const inodeHint = (v: string) => (Number(v) > 0 ? `${Number(v).toLocaleString()} files` : 'Unlimited')
+  const inodeHint = (v: string) => {
+    if (unread || v.trim() === '') return undefined
+    return Number(v) > 0 ? `${Number(v).toLocaleString()} files` : 'Unlimited'
+  }
 
   return (
     <div className={`${CARD} p-5 space-y-5`}>
       <div className="flex items-center justify-between gap-3">
         <h3 className="text-sm font-semibold text-primary">Storage Quotas</h3>
-        <span className={`${BADGE_BASE} ${BADGE_TONE[enforced ? 'success' : 'neutral']} shrink-0`}>
-          {enforced ? 'Hard enforcement on XFS' : 'Measurement and warnings'}
-        </span>
+        {!unread && (
+          <span className={`${BADGE_BASE} ${BADGE_TONE[enforced ? 'success' : 'neutral']} shrink-0`}>
+            {enforced ? 'Hard enforcement on XFS' : 'Measurement and warnings'}
+          </span>
+        )}
       </div>
+      {unread && <SettingsUnread />}
 
       <p className="text-xs text-tertiary">
         Disk limits for each agent's folders on this server. A warning goes out at 90, 95
@@ -570,22 +581,19 @@ export function ChatTitleGenerationCard() {
     </div>
   )
 }
-// Automatic MCP updates — toggle + quiet status line + inline run history.
-// The toggle is part of platform-settings (saved by this tab); the history
-// comes from its own endpoint.
-function McpAutoUpdateCard({ enabled, forced, save, onToggle }: {
-  enabled: boolean
-  forced: boolean
-  save: SaveStatus
-  onToggle: (v: boolean) => void
-}) {
+// The weekly MCP and skill updates' last run, under the MCPs' row of the
+// automatic updates (the log comes from its own endpoint).
+function McpUpdateHistory() {
   const { data } = useMcpAutoUpdateLog()
   const runs = data?.runs || []
   const lastRunAt = data?.last_run_at || ''
 
-  // Counts for the most recent run (rows arrive newest-first).
+  // Counts for the most recent run (rows arrive newest-first). The MCPs and
+  // the skills log here, and `last_run_at` is the newest run of either: rows
+  // older than it belong to an earlier run, so that run found nothing.
   const latestRunId = runs[0]?.run_id
-  const latest = latestRunId ? runs.filter((r) => r.run_id === latestRunId) : []
+  const ranLast = (Date.parse(runs[0]?.ts ?? '') || 0) >= (Date.parse(lastRunAt) || 0)
+  const latest = latestRunId && ranLast ? runs.filter((r) => r.run_id === latestRunId) : []
   const count = (s: string) => latest.filter((r) => r.status === s).length
 
   let statusLine = 'Has not run yet. The first run happens in the next weekly window.'
@@ -597,6 +605,7 @@ function McpAutoUpdateCard({ enabled, forced, save, onToggle }: {
         count('skipped_in_use') ? `${count('skipped_in_use')} skipped while in use` : null,
         count('held') ? `${count('held')} held` : null,
         count('needs_approval') ? `${count('needs_approval')} with a new source to approve` : null,
+        count('waits_for_admin') ? `${count('waits_for_admin')} waiting for an admin` : null,
       ].filter(Boolean)
       statusLine = `Last run ${relativeTime(lastRunAt)}: ${parts.join(', ')}.`
     } else {
@@ -604,47 +613,95 @@ function McpAutoUpdateCard({ enabled, forced, save, onToggle }: {
     }
   }
 
+  return <p className="mt-1 text-xs text-tertiary" data-testid="mcp-auto-update-status">{statusLine}</p>
+}
+
+/** The update history's heading, and each kind's word in it. */
+export const HISTORY_HEADING = 'Update history'
+const KIND_WORD: Record<UpdateHistoryLine['kind'], string> = {
+  tool: 'MCP', skill: 'Skill', app: 'App', agent: 'Agent',
+}
+
+/** A line's versions and what happened: "1.0.0 → 1.1.0, updated". */
+function historyWords(line: UpdateHistoryLine): string {
+  const versions = line.from_version && line.to_version && line.from_version !== line.to_version
+    ? `${line.from_version} → ${line.to_version}`
+    : line.to_version || line.from_version
+  const what = MCP_STATUS_LABEL[line.status] || line.status
+  return versions ? `${versions}, ${what}` : what
+}
+
+// What the automatic updates changed and when, for every kind, under the
+// card's rows: the newest first, a waiting version with its reason.
+function UpdateHistory() {
+  const { data } = useMcpAutoUpdateLog()
+  const lines = data?.history ?? []
+  if (lines.length === 0) return null
   return (
-    <div className={`${CARD} p-5 space-y-4`}>
+    <details className="group border-t border-subtle pt-3" data-testid="update-history">
+      <summary className="text-xs font-medium text-secondary cursor-pointer select-none hover:text-primary">
+        {HISTORY_HEADING} ({lines.length})
+      </summary>
+      <ul className="mt-3 space-y-2">
+        {lines.map((l, i) => (
+          <li key={i} className="text-xs" data-testid="update-history-line">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="min-w-0 truncate">
+                <span className="text-tertiary">{KIND_WORD[l.kind] ?? l.kind}</span>{' '}
+                <span className="font-medium text-primary">{l.name}</span>
+              </span>
+              <span className="text-tertiary whitespace-nowrap">{relativeTime(l.ts)}</span>
+            </div>
+            <div className={l.status === 'failed' ? 'text-status-danger-fg' : 'text-secondary'}>{historyWords(l)}</div>
+            {l.why && <div className="text-tertiary break-words line-clamp-3">{l.why}</div>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
+}
+
+/** One kind the community catalogs bring, with its own weekly switch. */
+interface AutoUpdateKind {
+  id: string
+  label: string
+  line: string
+  checked: boolean
+  forced: boolean
+  save: SaveStatus
+  onToggle: (v: boolean) => void
+  below?: ReactNode
+}
+
+// The automatic updates of what comes from the community catalogs: one row
+// for each kind, each with its own switch and setting. A kind that gains a
+// weekly update is one more row.
+function AutoUpdatesCard({ kinds }: { kinds: AutoUpdateKind[] }) {
+  return (
+    <div className={`${CARD} p-5 space-y-4`} data-testid="auto-updates-card">
       <div>
-        <h3 className="inline text-sm font-semibold text-primary">Automatic MCP Updates</h3>
-        <InfoTip label="Automatic MCP Updates">
-          Once a week, in a low-traffic window, OtoDock applies available updates to community
-          MCPs. Docker MCPs in use wait until they are free. Only failures notify admins.
+        <h3 className="inline text-sm font-semibold text-primary">Automatic updates</h3>
+        <InfoTip label="Automatic updates">
+          Once a week, in a quiet window, OtoDock takes new versions from the community catalogs by itself.
+          An update that fails tells the admins.
         </InfoTip>
       </div>
-
-      <SettingRow label="Enabled" htmlFor="mcp-auto-update-enabled" description={statusLine} save={save}>
-        <input
-          id="mcp-auto-update-enabled"
-          type="checkbox"
-          checked={enabled}
-          disabled={forced}
-          onChange={(e) => onToggle(e.target.checked)}
-          className="h-4 w-4 accent-action disabled:opacity-50 disabled:cursor-not-allowed"
-        />
-      </SettingRow>
-
-      {runs.length > 0 && (
-        <details className="group">
-          <summary className="text-xs font-medium text-secondary cursor-pointer select-none hover:text-primary">
-            Recent updates ({runs.length})
-          </summary>
-          <div className="mt-3 space-y-1.5">
-            {runs.map((r: McpAutoUpdateRow, i: number) => (
-              <div key={i} className="flex items-center justify-between gap-3 text-xs">
-                <span className="text-primary font-medium truncate">{r.mcp_name}</span>
-                <span className={`whitespace-nowrap ${r.status === 'failed' ? 'text-status-danger-fg' : 'text-tertiary'}`}>
-                  {r.status === 'updated' && r.old_version && r.new_version
-                    ? `${r.old_version} → ${r.new_version}`
-                    : (MCP_STATUS_LABEL[r.status] || r.status)}
-                </span>
-                <span className="text-tertiary whitespace-nowrap">{relativeTime(r.ts)}</span>
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
+      {kinds.map((k) => (
+        <div key={k.id}>
+          <SettingRow label={k.label} htmlFor={k.id} description={k.line} save={k.save}>
+            <input
+              id={k.id}
+              type="checkbox"
+              checked={k.checked}
+              disabled={k.forced}
+              onChange={(e) => k.onToggle(e.target.checked)}
+              className="h-4 w-4 accent-action disabled:opacity-50 disabled:cursor-not-allowed"
+            />
+          </SettingRow>
+          {k.below}
+        </div>
+      ))}
+      <UpdateHistory />
     </div>
   )
 }
@@ -655,7 +712,7 @@ function McpAutoUpdateCard({ enabled, forced, save, onToggle }: {
 
 export default function SystemSettingsTab() {
   const dialogs = useDialogs()
-  const { data, isLoading } = usePlatformSettings()
+  const { data, isLoading, failureCount } = usePlatformSettings()
   const saveMutation = useSavePlatformSettings()
   // Hide the remote-machine policy rows when this build ships without the
   // feature (settings for an absent feature are dead controls).
@@ -674,18 +731,21 @@ export default function SystemSettingsTab() {
   const [allowUserPaired, setAllowUserPaired] = useState(true)
   const [interactiveCli, setInteractiveCli] = useState(false)
   const [retentionEnabled, setRetentionEnabled] = useState(true)
-  const [retentionDays, setRetentionDays] = useState('180')
+  const [retentionDays, setRetentionDays] = useState('')
   const [workingEnabled, setWorkingEnabled] = useState(true)
-  const [workingDays, setWorkingDays] = useState('180')
+  const [workingDays, setWorkingDays] = useState('')
   const [archiveEnabled, setArchiveEnabled] = useState(true)
-  const [archiveDays, setArchiveDays] = useState('180')
+  const [archiveDays, setArchiveDays] = useState('')
   const [mcpAutoUpdate, setMcpAutoUpdate] = useState(true)
+  const [appsAutoUpdate, setAppsAutoUpdate] = useState(true)
+  const [skillsAutoUpdate, setSkillsAutoUpdate] = useState(true)
+  const [agentsAutoUpdate, setAgentsAutoUpdate] = useState(true)
   const [windowsEnabled, setWindowsEnabled] = useState(true)
   const [quotas, setQuotas] = useState<Record<string, string>>({
-    quota_shared_folder_mb: '15360',
-    quota_user_folder_mb: '2048',
-    quota_shared_folder_inodes: '0',
-    quota_user_folder_inodes: '0',
+    quota_shared_folder_mb: '',
+    quota_user_folder_mb: '',
+    quota_shared_folder_inodes: '',
+    quota_user_folder_inodes: '',
   })
 
   // The saved settings fill the form when they arrive or change (in render).
@@ -704,16 +764,19 @@ export default function SystemSettingsTab() {
       setAllowUserPaired(data.allow_user_paired_machines !== false)
       setInteractiveCli(data.interactive_cli_enabled === true)
       setRetentionEnabled(data.session_retention_enabled !== false)
-      setRetentionDays(data.session_retention_days || '180')
+      setRetentionDays(data.session_retention_days ?? '')
       setWorkingEnabled(data.working_files_retention_enabled !== false)
-      setWorkingDays(data.working_files_retention_days || '180')
+      setWorkingDays(data.working_files_retention_days ?? '')
       setArchiveEnabled(data.offboarded_retention_enabled !== false)
-      setArchiveDays(data.offboarded_retention_days || '180')
+      setArchiveDays(data.offboarded_retention_days ?? '')
       setMcpAutoUpdate(data.mcp_auto_update_enabled !== false)
+      setAppsAutoUpdate(data.community_apps_auto_update_enabled !== false)
+      setSkillsAutoUpdate(data.community_skills_auto_update_enabled !== false)
+      setAgentsAutoUpdate(data.community_agents_auto_update_enabled !== false)
       setWindowsEnabled(data.subscription_windows_enabled !== false)
       setQuotas({
-        quota_shared_folder_mb: data.quota_shared_folder_mb || '15360',
-        quota_user_folder_mb: data.quota_user_folder_mb || '2048',
+        quota_shared_folder_mb: data.quota_shared_folder_mb ?? '',
+        quota_user_folder_mb: data.quota_user_folder_mb ?? '',
         quota_shared_folder_inodes: data.quota_shared_folder_inodes || '0',
         quota_user_folder_inodes: data.quota_user_folder_inodes || '0',
       })
@@ -727,6 +790,8 @@ export default function SystemSettingsTab() {
   useLayoutEffect(() => { stored.current = data })
   const back = (apply: (d: PlatformSettings) => void) => () => { if (stored.current) apply(stored.current) }
   const save = (field: string, value: string | boolean, revert?: () => void) => {
+    // Unread settings: no field holds what the server has, so none is saved.
+    if (!data) return
     void run(field, () => saveMutation.mutateAsync({ [field]: value }),
       { failTitle: 'The setting was not saved', revert })
   }
@@ -734,23 +799,26 @@ export default function SystemSettingsTab() {
   // The archive days: a destructive setting the server refuses out of range,
   // so its answer is shown, not swallowed.
   const saveArchiveDays = () => {
-    if (archiveDays === data?.offboarded_retention_days) return
+    if (!data || archiveDays === data.offboarded_retention_days) return
     void run('offboarded_retention_days', () => saveMutation.mutateAsync({ offboarded_retention_days: archiveDays }),
       { failTitle: 'The days to keep were not saved' })
   }
 
   const saveWorkingDays = () => {
-    if (workingDays === data?.working_files_retention_days) return
+    if (!data || workingDays === data.working_files_retention_days) return
     void run('working_files_retention_days', () => saveMutation.mutateAsync({ working_files_retention_days: workingDays }),
       { failTitle: 'The days to keep were not saved' })
   }
 
   const onQuotaChange = (k: string, v: string) => setQuotas((prev) => ({ ...prev, [k]: v }))
   const onQuotaSave = (k: string) => {
-    if (quotas[k] !== (data as unknown as Record<string, string>)?.[k]) save(k, quotas[k])
+    if (data && quotas[k] !== (data as unknown as Record<string, string>)[k]) save(k, quotas[k])
   }
 
-  if (isLoading) return <p className="text-sm text-secondary">Loading...</p>
+  // Once a read failed, the form shows unread (its storage cards say so and save
+  // nothing) while the next try runs: a card inside it asks the same settings,
+  // and "Loading..." would otherwise come back with each try while the server fails.
+  if (isLoading && !failureCount) return <p className="text-sm text-secondary">Loading...</p>
 
   return (
     <div className="space-y-6">
@@ -1040,17 +1108,20 @@ export default function SystemSettingsTab() {
         <StorageRetentionCard
           enabled={retentionEnabled}
           days={retentionDays}
-          onEnabledChange={(v) => { setRetentionEnabled(v); save('session_retention_enabled', v, back((d) => setRetentionEnabled(d.session_retention_enabled !== false))) }}
+          onEnabledChange={(v) => { if (!data) return; setRetentionEnabled(v); save('session_retention_enabled', v, back((d) => setRetentionEnabled(d.session_retention_enabled !== false))) }}
           onDaysChange={setRetentionDays}
-          onSaveDays={() => { if (retentionDays !== data?.session_retention_days) save('session_retention_days', retentionDays) }}
+          // Leaving the field saves the number it shows, also unchanged: with no number
+          // saved it shows the default, which an admin confirms this way.
+          onSaveDays={() => { if (data) save('session_retention_days', retentionDays) }}
           workingEnabled={workingEnabled}
           workingDays={workingDays}
-          onWorkingEnabledChange={(v) => { setWorkingEnabled(v); save('working_files_retention_enabled', v, back((d) => setWorkingEnabled(d.working_files_retention_enabled !== false))) }}
+          onWorkingEnabledChange={(v) => { if (!data) return; setWorkingEnabled(v); save('working_files_retention_enabled', v, back((d) => setWorkingEnabled(d.working_files_retention_enabled !== false))) }}
           onWorkingDaysChange={setWorkingDays}
           onSaveWorkingDays={saveWorkingDays}
           chatRowsDays={data?.chat_rows_retention_days || ''}
           forcedKeys={data?.forced_keys || []}
           stateOf={stateOf}
+          unread={!data}
         />
       )}
 
@@ -1059,11 +1130,12 @@ export default function SystemSettingsTab() {
       <OffboardedArchivesCard
         enabled={archiveEnabled}
         days={archiveDays}
-        onEnabledChange={(v) => { setArchiveEnabled(v); save('offboarded_retention_enabled', v, back((d) => setArchiveEnabled(d.offboarded_retention_enabled !== false))) }}
+        onEnabledChange={(v) => { if (!data) return; setArchiveEnabled(v); save('offboarded_retention_enabled', v, back((d) => setArchiveEnabled(d.offboarded_retention_enabled !== false))) }}
         onDaysChange={setArchiveDays}
         onSaveDays={saveArchiveDays}
         stateOf={stateOf}
         forcedKeys={data?.forced_keys || []}
+        unread={!data}
       />
 
       {/* Storage Quotas — per-agent disk limits on local agent folders (hidden
@@ -1076,6 +1148,7 @@ export default function SystemSettingsTab() {
           onChange={onQuotaChange}
           onSave={onQuotaSave}
           stateOf={stateOf}
+          unread={!data}
         />
       )}
 
@@ -1083,14 +1156,42 @@ export default function SystemSettingsTab() {
           layer (replaces the old OpenAI title key). */}
       <ChatTitleGenerationCard />
 
-      {/* Automatic MCP updates — weekly community-MCP update job. Shown on every
-          tier (on cloud, docker MCPs are managed centrally and skipped). */}
-      <McpAutoUpdateCard
-        enabled={mcpAutoUpdate}
-        forced={isForced('mcp_auto_update_enabled')}
-        save={stateOf('mcp_auto_update_enabled')}
-        onToggle={(v) => { setMcpAutoUpdate(v); save('mcp_auto_update_enabled', v, back((d) => setMcpAutoUpdate(d.mcp_auto_update_enabled !== false))) }}
-      />
+      {/* The weekly updates of the community MCPs, apps, skills and agents
+          (each default ON, each its own switch). Shown on every tier (on cloud,
+          docker MCPs are managed centrally and skipped). A community app takes
+          by itself a version that changes only its page, a skill one that
+          changes only its text, an agent one that turns on no new tool;
+          anything more waits. */}
+      <AutoUpdatesCard kinds={[
+        {
+          id: 'mcp-auto-update-enabled', label: 'MCPs',
+          line: 'Community MCPs update by themselves once a week.',
+          checked: mcpAutoUpdate, forced: isForced('mcp_auto_update_enabled'), save: stateOf('mcp_auto_update_enabled'),
+          onToggle: (v) => { setMcpAutoUpdate(v); save('mcp_auto_update_enabled', v, back((d) => setMcpAutoUpdate(d.mcp_auto_update_enabled !== false))) },
+          below: <McpUpdateHistory />,
+        },
+        {
+          id: 'community-apps-auto-update-enabled', label: 'Apps',
+          line: 'Community apps update by themselves once a week. A version that changes what an app can do waits for a manager.',
+          checked: appsAutoUpdate, forced: isForced('community_apps_auto_update_enabled'),
+          save: stateOf('community_apps_auto_update_enabled'),
+          onToggle: (v) => { setAppsAutoUpdate(v); save('community_apps_auto_update_enabled', v, back((d) => setAppsAutoUpdate(d.community_apps_auto_update_enabled !== false))) },
+        },
+        {
+          id: 'community-skills-auto-update-enabled', label: 'Skills',
+          line: 'Community skills update by themselves once a week. A version that changes more than their text waits for an admin.',
+          checked: skillsAutoUpdate, forced: isForced('community_skills_auto_update_enabled'),
+          save: stateOf('community_skills_auto_update_enabled'),
+          onToggle: (v) => { setSkillsAutoUpdate(v); save('community_skills_auto_update_enabled', v, back((d) => setSkillsAutoUpdate(d.community_skills_auto_update_enabled !== false))) },
+        },
+        {
+          id: 'community-agents-auto-update-enabled', label: 'Agents',
+          line: "Community agents update by themselves once a week.",
+          checked: agentsAutoUpdate, forced: isForced('community_agents_auto_update_enabled'),
+          save: stateOf('community_agents_auto_update_enabled'),
+          onToggle: (v) => { setAgentsAutoUpdate(v); save('community_agents_auto_update_enabled', v, back((d) => setAgentsAutoUpdate(d.community_agents_auto_update_enabled !== false))) },
+        },
+      ]} />
     </div>
   )
 }

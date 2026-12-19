@@ -12,7 +12,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.permission_modes import ASK_MODE
+from core.events.common_events import PLAN_MODE as PLAN_EVENT, CommonEvent
+from core.permission_modes import ASK_MODE, PLAN_MODE
 
 
 @dataclass
@@ -36,6 +37,10 @@ class RemoteSessionInfo:
     # machine's word about an earlier object of the id is told apart. "" for
     # a record taken back from a report, or a machine that names none.
     incarnation: str = ""
+    # The life of the id its start registered (``session_closing.new_life``):
+    # what is kept by the id is this record's while the id's life is this one.
+    # None for a record no start made.
+    life: object | None = None
     # The engine's remote adapter's own per-session record
     # (``RemoteEngineAdapter.init_session`` / ``adopt_state`` create it,
     # ``close_state`` releases it). Read by that adapter only.
@@ -46,6 +51,9 @@ class RemoteSessionInfo:
     # re-resolution on mode toggles (must match the spawn-time resolution).
     allow_full_fs: bool = False
     model: str = ""
+    # The mode the engine runs as far as the platform knows: the mode it was
+    # last sent, Plan once it entered Plan by its own tool, the mode a plan's
+    # answer moved it to; "" when not known (a session taken back).
     mode: str = ASK_MODE
     last_activity: float = field(default_factory=time.monotonic)
     # Set of MCP names this session has in its shipped config. Consumed by
@@ -75,7 +83,7 @@ class RemoteSessionInfo:
     # True while a send_message turn is streaming. The idle reaper must not
     # close a session mid-turn on event silence alone — a network stall on
     # the satellite box leaves the CLI alive and working with zero stream
-    # events for many minutes (the Mode D incident).
+    # events for many minutes.
     turn_active: bool = False
     # Frames the end of a turn read that open the session's next turn (the
     # engine's own, or a steer it took late): the readers between turns
@@ -115,3 +123,11 @@ class RemoteSessionInfo:
     # A compute session's prompt file on the platform, removed at the close
     # (the proxy wrote it; the machine's session only read it).
     prompt_file: str = ""
+
+    def follow_engine(self, event: CommonEvent) -> None:
+        """What the engine's own stream says of its mode, for every reader of
+        that stream (a reply's, and a turn the engine started by itself): an
+        engine that enters Plan by its own tool is in Plan, and leaves it only
+        with the plan's answer or at its next reply."""
+        if event.type == PLAN_EVENT and event.data.get("action") == "enter":
+            self.mode = PLAN_MODE

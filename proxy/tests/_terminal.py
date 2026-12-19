@@ -17,12 +17,12 @@ the session and registers it as a start does, on a ``StandInPty``::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from core import placement
 from core.session import interactive_session as isess
 from core.session.interactive_common import (
     DEFAULT_COLS,
@@ -34,6 +34,11 @@ from core.session.interactive_common import (
 from storage.agents.schema import DEFAULT_EXECUTION_PATH
 
 _pids = itertools.count(1001)
+
+#: The machine a stand-in terminal runs on unless a test names another: a
+#: stand-in PTY stands in for that machine's handle, so nothing is asked of
+#: a link.
+MACHINE = "m-stand-in"
 
 
 class StandInPty:
@@ -121,6 +126,15 @@ class StandInPty:
             self._on_exit(code)
 
 
+async def close_all(reason: str = "test-teardown") -> None:
+    """Close every registered terminal, one after another: a test's teardown.
+    No door of the platform closes every terminal (a machine keeps its own
+    across the platform's stop), so this helper is the tests' own."""
+    for session in list(isess._sessions.values()):
+        with contextlib.suppress(Exception):  # a teardown closes the rest
+            await session.close(reason=reason)
+
+
 async def register(
     *,
     session_id: str,
@@ -132,7 +146,7 @@ async def register(
     user_sub: str = "",
     role: str = "",
     username: str = "",
-    target: str = placement.LOCAL,
+    target: str = MACHINE,
     scrollback_limit: int = DEFAULT_SCROLLBACK_BYTES,
     execution_path: str = DEFAULT_EXECUTION_PATH,
     prompt_in_argv: bool = False,
@@ -148,10 +162,9 @@ async def register(
     ``env``'s ``PROXY_API_KEY``, the one key of ``env`` a session reads) and
     goes through the same spine, ``_register_session``: the lease, the chat
     slot, the transcript seek, the registry, the drainer and the readiness
-    gate. No machine is asked for its OS. ``target`` is the platform's own
-    place unless given, so the session takes the branches of a terminal
-    whose transcript the platform reads itself and whose ring is raw; a
-    machine's id makes it that machine's.
+    gate. No machine is asked for its OS. ``target`` is the machine the
+    terminal runs on (``MACHINE`` unless given): every terminal is a
+    machine's.
 
     ``pty`` builds the handle and is called as ``spawn_remote_pty`` builds
     a ``RemotePtyProcess``: with ``rows``, ``cols``, ``on_output``,

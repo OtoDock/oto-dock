@@ -12,6 +12,7 @@ import pytest
 from storage import database as task_store
 from storage.chat import search_anchor
 from storage.pg import get_conn
+from tests.tasks._run_rows import set_status
 
 AGENT = "agent-anchor"
 OWNER = "user-anchor"
@@ -47,6 +48,26 @@ def test_a_stem_matches_and_is_marked_as_the_server_matched_it():
     row = _search("deployed")[cid]
     assert row["match_message_id"] == ids[0]
     assert f"{START}deploying{END}" in row["match_snippet"]
+
+
+def test_the_snippet_marks_the_word_as_the_chat_wrote_it():
+    cid, ids = _chat(("user", "Καλημέρα! Ο σοφός άνθρωπος ήπιε έναν café στο λιμάνι."),
+                     ("assistant", "Filler reply about nothing in particular."))
+    row = _search("καλημερα ΣΟΦΟΣ cafe")[cid]
+    assert row["match_message_id"] == ids[0]
+    for word in ("Καλημέρα", "σοφός", "café"):
+        assert f"{START}{word}{END}" in row["match_snippet"], row["match_snippet"]
+    # Every other final sigma of the message reads as written too.
+    assert "άνθρωπος" in row["match_snippet"]
+
+
+def test_a_tag_in_the_message_leaves_the_final_sigmas_as_written():
+    """``ts_headline`` turns a tag into a space: the snippet is no stretch of
+    the message, and its words still read as the chat wrote them."""
+    cid, ids = _chat(("assistant", "Ο <b>σοφός</b> γράφει πολλές λέξεις σε ένα List<String> για τον κόσμο."))
+    snippet = _search("ΣΟΦΟΣ")[cid]["match_snippet"]
+    assert f"{START}σοφός{END}" in snippet, snippet
+    assert "πολλές λέξεις" in snippet and "πολλέσ" not in snippet, snippet
 
 
 def test_a_chat_found_by_its_title_alone_has_no_anchor_and_no_scan(monkeypatch):
@@ -89,8 +110,8 @@ def test_a_task_run_s_search_carries_the_anchor_too():
     cid = f"task-{run_id}"
     task_store.create_chat(cid, f"task::{AGENT}", AGENT)
     task_store.create_run(run_id, "t-a", AGENT, "schedule", None, "p", scope="agent", created_by="")
-    task_store.update_run(run_id, status="completed", chat_id=cid,
-                          started_at="2026-07-12T00:00:00+00:00")
+    set_status(run_id, status="completed", chat_id=cid,
+               started_at="2026-07-12T00:00:00+00:00")
     task_store.add_chat_message(cid, "user", "check the narwhal exports")
     mid = task_store.add_chat_message(cid, "assistant", "The narwhal exports finished at noon.")
     rows = task_store.search_task_chats(AGENT, "narwhal finished", None)

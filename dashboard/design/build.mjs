@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { readClassStrings, referenceCss, referenceHtml } from './reference.mjs'
+import { isEntry } from './brand/export.mjs'
 
 export { referenceCss }
 
@@ -298,6 +299,18 @@ export function contrastPairs() {
       for (const bg of ['surface.page', 'surface.card', 'surface.raised', 'surface.overlay']) add(`${t}.solid`, bg, 3)
     }
   }
+  // The pairs the screens draw beyond those: meta text and a link on a status
+  // tint, a status word on the page and in a well, a status word on the
+  // warning tint (a check's verdict inside a warning), quiet text on a
+  // selected row, the action blue as an edge on a card.
+  for (const s of ['success', 'warning', 'danger', 'info']) {
+    add('text.tertiary', `status.${s}.bg`, 4.5)
+    add('text.link', `status.${s}.bg`, 4.5)
+    for (const bg of ['surface.page', 'surface.sunken']) add(`status.${s}.fg`, bg, 4.5)
+  }
+  for (const fg of ['status.success.fg', 'status.danger.fg']) add(fg, 'status.warning.bg', 4.5)
+  for (const fg of ['text.secondary', 'text.tertiary']) add(fg, 'action.subtle', 4.5)
+  add('action.default', 'surface.card', 3)
   for (const bg of ['action.default', 'action.hover', 'action.active']) add('action.fg', bg, 4.5)
   for (const bg of ['status.danger.fill', 'status.danger.fill-hover', 'accent.agent.fill']) add('text.on-solid', bg, 4.5)
   add('text.link', 'action.subtle', 4.5)
@@ -311,6 +324,8 @@ export function contrastPairs() {
   for (const bg of ['surface.page', 'surface.card']) add('brand.mark', bg, 3)
   add('hero.text', 'hero.bg', 4.5)
   add('hero.text-muted', 'hero.bg', 4.5)
+  add('hero.text', 'hero.border', 4.5)
+  for (const bg of ['hero.bg', 'hero.surface']) add('hero.danger', bg, 4.5)
   add('code.fg', 'code.bg', 4.5)
   return pairs
 }
@@ -423,6 +438,7 @@ export const KIT_EXCLUDED = [
   ['prose.', "the typography plugin's variables"],
   ['alias.', "the dashboard's earlier Tailwind names"],
   ['surface.chrome', 'the chat chrome'],
+  ['surface.white', "the dashboard's white tiles (a QR code, a vendor's mark, a PDF page): an app paints its own white"],
   ['composer.radius', 'the chat composer'],
   ['topbar.height', 'the chat top bar'],
 ]
@@ -648,6 +664,14 @@ input:focus, select:focus, textarea:focus { border-color: var(--p-action); }
 .badge.media { background: var(--p-accent-media-bg); color: var(--p-accent-media-fg); }
 .badge.action { background: var(--p-action-subtle); color: var(--p-link); }
 
+/* Dialog (widgets.dialog): over the page's visible area and never taller than
+   it; the body scrolls, the title and the buttons stay in view. */
+.ot-dialog-back { position: fixed; left: 0; right: 0; top: 0; height: 100%; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 0 16px; background: var(--p-scrim); }
+.ot-dialog { display: flex; flex-direction: column; width: min(480px, 100%); overflow: hidden; background: var(--p-surface-raised); border-radius: var(--p-radius); box-shadow: var(--p-elevation-3); outline: none; }
+.ot-dialog-title { margin: 0; padding: 16px 16px 8px; font-size: var(--p-font-size-base); }
+.ot-dialog-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 16px 12px; color: var(--p-text-secondary); }
+.ot-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--p-border-light); }
+
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }
 /* A forced-colour mode drops the fills: the chosen segment takes the
    system's selection colours, or it is the same frame as the others. */
@@ -822,7 +846,7 @@ export function referencePage(m) {
   })
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isEntry(import.meta.url)) {
   const outputs = buildOutputs()
   for (const [rel, text] of outputs) {
     const path = join(DASHBOARD, rel)

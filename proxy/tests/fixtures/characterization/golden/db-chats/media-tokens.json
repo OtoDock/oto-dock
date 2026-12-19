@@ -1,0 +1,169 @@
+{
+ "a swept token read": null,
+ "cache-owned of a chat": {
+  "c-media": [
+   {
+    "abs_path": "cache/a.ogg",
+    "agent": "agent-char",
+    "cache_owned": 1,
+    "session_id": "sid-1"
+   }
+  ],
+  "c-none": [],
+  "c-other": [
+   {
+    "abs_path": "cache/c.mp3",
+    "agent": "",
+    "cache_owned": 1,
+    "session_id": ""
+   },
+   {
+    "abs_path": "cache/e.mp3",
+    "agent": "agent-char",
+    "cache_owned": 1,
+    "session_id": "sid-3"
+   }
+  ]
+ },
+ "re-pointed": {
+  "abs_path": "cache/a-transcoded.mp3",
+  "agent": "agent-char",
+  "cache_owned": 1,
+  "chat_id": "c-media",
+  "created_at": "<clock>",
+  "expires_at": "",
+  "machine_id": "machine-1",
+  "media_kind": "audio",
+  "mime": "audio/mpeg",
+  "origin_path": "Desktop/a.mp3",
+  "owner_sub": "user-viewer",
+  "session_id": "sid-1",
+  "token": "tok-cache"
+ },
+ "re-pointed with a mime": {
+  "abs_path": "cache/a.ogg",
+  "agent": "agent-char",
+  "cache_owned": 1,
+  "chat_id": "c-media",
+  "created_at": "<clock>",
+  "expires_at": "",
+  "machine_id": "machine-1",
+  "media_kind": "audio",
+  "mime": "audio/ogg",
+  "origin_path": "Desktop/a.mp3",
+  "owner_sub": "user-viewer",
+  "session_id": "sid-1",
+  "token": "tok-cache"
+ },
+ "read": {
+  "tok-cache": {
+   "abs_path": "cache/a.mp3",
+   "agent": "agent-char",
+   "cache_owned": 1,
+   "chat_id": "c-media",
+   "created_at": "<clock>",
+   "expires_at": "",
+   "machine_id": "machine-1",
+   "media_kind": "audio",
+   "mime": "audio/mpeg",
+   "origin_path": "Desktop/a.mp3",
+   "owner_sub": "user-viewer",
+   "session_id": "sid-1",
+   "token": "tok-cache"
+  },
+  "tok-expired-read": null,
+  "tok-future": {
+   "abs_path": "cache/g.mp3",
+   "agent": "",
+   "cache_owned": 0,
+   "chat_id": null,
+   "created_at": "<clock>",
+   "expires_at": "2999-01-01T00:00:00+00:00",
+   "machine_id": null,
+   "media_kind": "",
+   "mime": "",
+   "origin_path": "",
+   "owner_sub": "",
+   "session_id": "",
+   "token": "tok-future"
+  },
+  "tok-malformed": {
+   "abs_path": "cache/h.mp3",
+   "agent": "",
+   "cache_owned": 0,
+   "chat_id": null,
+   "created_at": "<clock>",
+   "expires_at": "not-a-date",
+   "machine_id": null,
+   "media_kind": "",
+   "mime": "",
+   "origin_path": "",
+   "owner_sub": "",
+   "session_id": "",
+   "token": "tok-malformed"
+  },
+  "tok-missing": null,
+  "tok-naive": {
+   "message": "can't compare offset-naive and offset-aware datetimes",
+   "raised": "TypeError"
+  },
+  "tok-other-cache": {
+   "abs_path": "cache/c.mp3",
+   "agent": "",
+   "cache_owned": 1,
+   "chat_id": "c-other",
+   "created_at": "<clock>",
+   "expires_at": "",
+   "machine_id": null,
+   "media_kind": "",
+   "mime": "",
+   "origin_path": "",
+   "owner_sub": "",
+   "session_id": "",
+   "token": "tok-other-cache"
+  },
+  "tok-tree": {
+   "abs_path": "tree/b.mp4",
+   "agent": "",
+   "cache_owned": 0,
+   "chat_id": "c-media",
+   "created_at": "<clock>",
+   "expires_at": "",
+   "machine_id": null,
+   "media_kind": "video",
+   "mime": "video/mp4",
+   "origin_path": "",
+   "owner_sub": "",
+   "session_id": "",
+   "token": "tok-tree"
+  }
+ },
+ "sweep": [
+  {
+   "abs_path": "cache/e.mp3",
+   "agent": "agent-char",
+   "cache_owned": 1,
+   "session_id": "sid-3"
+  },
+  {
+   "abs_path": "cache/f.mp3",
+   "agent": "",
+   "cache_owned": 0,
+   "session_id": ""
+  },
+  {
+   "abs_path": "cache/i.mp3",
+   "agent": "",
+   "cache_owned": 0,
+   "session_id": ""
+  }
+ ],
+ "sweep again": [],
+ "tokens left": [
+  "tok-cache",
+  "tok-future",
+  "tok-malformed",
+  "tok-other-cache",
+  "tok-tree"
+ ]
+}

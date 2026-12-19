@@ -68,6 +68,7 @@ import com.google.android.play.core.review.ReviewManagerFactory;
 import com.google.android.play.core.review.testing.FakeReviewManager;
 import com.google.firebase.FirebaseApp;
 import java.io.ByteArrayOutputStream;
+import java.net.URLDecoder;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -1384,18 +1385,69 @@ public class MainActivity extends BridgeActivity {
                    != PackageManager.PERMISSION_GRANTED;
     }
 
+    /** The name an answer's Content-Disposition gives, {@code filename*} first; null when none. */
+    static String dispositionName(String contentDisposition) {
+        if (contentDisposition == null) return null;
+        java.util.regex.Matcher star = java.util.regex.Pattern
+                .compile("filename\\*\\s*=\\s*([A-Za-z0-9_-]+)'[^']*'([^;\\s]+)", java.util.regex.Pattern.CASE_INSENSITIVE)
+                .matcher(contentDisposition);
+        if (star.find()) {
+            try {
+                return URLDecoder.decode(star.group(2).replace("+", "%2B"), star.group(1));
+            } catch (Exception ignored) {
+                // A charset the shell does not know: the plain name, if any.
+            }
+        }
+        java.util.regex.Matcher plain = java.util.regex.Pattern
+                .compile("filename\\s*=\\s*\"([^\"]*)\"", java.util.regex.Pattern.CASE_INSENSITIVE)
+                .matcher(contentDisposition);
+        return plain.find() ? plain.group(1) : null;
+    }
+
+    /** A saved file's name: its last segment, with no separator, control
+     *  character or character a file system refuses, no leading dot or
+     *  space, at most 120 characters with its extension kept; null when
+     *  nothing is left. No browser cleans the name on this road. */
+    static String cleanDownloadName(String name) {
+        if (name == null) return null;
+        int cut = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        StringBuilder kept = new StringBuilder();
+        for (char c : name.substring(cut + 1).toCharArray()) {
+            if (c < 0x20 || c == 0x7f || ":*?\"<>|".indexOf(c) >= 0) continue;
+            kept.append(c);
+        }
+        String out = kept.toString().trim().replaceFirst("^[.\\s]+", "");
+        if (out.length() > 120) {
+            int dot = out.lastIndexOf('.');
+            String ext = dot > 0 && out.length() - dot <= 10 ? out.substring(dot) : "";
+            out = out.substring(0, 120 - ext.length()) + ext;
+        }
+        return out.isEmpty() ? null : out;
+    }
+
     private void startDownload(String url, String userAgent, String contentDisposition, String mimeType) {
         String filename = null;
         try {
             Uri parsed = Uri.parse(url);
-            filename = parsed.getQueryParameter("fn");
+            // The address names the file by its title, which may hold a
+            // character the phone's storage refuses: the download would fail.
+            filename = cleanDownloadName(parsed.getQueryParameter("fn"));
         } catch (Exception ignored) {}
+        // A document of an app's own media comes as a stream of bytes, as an
+        // attachment named by its title: guessFileName would save it as .bin.
+        if ((filename == null || filename.isEmpty()) && "application/octet-stream".equalsIgnoreCase(mimeType)) {
+            String named = cleanDownloadName(dispositionName(contentDisposition));
+            if (named != null) {
+                filename = named;
+                mimeType = null;
+            }
+        }
         if (filename == null || filename.isEmpty()) {
             filename = URLUtil.guessFileName(url, contentDisposition, mimeType);
         }
 
         DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-        request.setMimeType(mimeType);
+        if (mimeType != null) request.setMimeType(mimeType);
         request.addRequestHeader("User-Agent", userAgent);
 
         String cookies = CookieManager.getInstance().getCookie(url);

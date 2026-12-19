@@ -3,8 +3,9 @@
 ``mcps/manifest.schema.json`` is the catalog contract for a package's
 ``manifest.json``. Besides the shapes it carries two annotations the
 validators ignore: ``x-otodock-since`` on a field (the platform release that
-first reads it) and ``x-otodock-floors`` on ``server.source`` (a value
-pattern and its release, such as a PyPI source with extras). An entry that
+first reads it) and ``x-otodock-floors`` on ``server.source`` and on a
+path's ``relative_anchor`` (a value pattern and its release, such as a PyPI
+source with extras or the word ``workspace``). An entry that
 gives such a field a value needs ``platform_min_version`` at least that
 release: an older platform refuses it, drops it or runs it broken.
 

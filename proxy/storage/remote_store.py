@@ -25,11 +25,11 @@ from ws import wire_events as wire
 
 logger = logging.getLogger("otodock.remote-store")
 
-# The persisted ``remote_machines.status`` column's three words, named once
-# (core-seams phase 8): ``offline`` (the row a pairing mints), ``online``
-# (the satellite authenticated or heartbeats), ``disconnected`` (its
-# socket closed or its heartbeat lapsed). Every route overlays the LIVE
-# state (``services/remote/remote_status.py``: online / stale / paused /
+# The persisted ``remote_machines.status`` column's three words, named
+# once: ``offline`` (the row a pairing mints), ``online`` (the satellite
+# authenticated or heartbeats), ``disconnected`` (its socket closed or its
+# heartbeat lapsed). Every route overlays the LIVE state
+# (``services/remote/remote_status.py``: online / stale / paused /
 # disconnected / never_connected) — the column never reaches a client.
 STATUS_OFFLINE = "offline"
 STATUS_ONLINE = "online"
@@ -60,10 +60,10 @@ _SECRET_COLUMNS = (
 
 
 def _strip_secret_columns(row: dict) -> dict:
-    """A row as callers may hold it: no credential column, and ``""`` for a
-    machine nobody owns (a compute machine's NULL ``registered_by``), so no
-    reader ever slices a None. Every row reader passes through here."""
-    for col in _SECRET_COLUMNS:
+    """A row as callers may hold it: no credential column, no away mark (its
+    one reader is ``away_store``), and ``""`` for a NULL ``registered_by`` (a
+    machine nobody owns). Every row reader passes through here."""
+    for col in (*_SECRET_COLUMNS, "away_since"):
         row.pop(col, None)
     if "registered_by" in row and row["registered_by"] is None:
         row["registered_by"] = ""

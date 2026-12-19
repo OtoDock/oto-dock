@@ -2,7 +2,7 @@
   "name": "checks-mcp",
   "label": "Checks",
   "description": "Named checks that judge an agent's work at the end of a turn (schema, script, handler and judge kinds). Everyone lists the agent's checks, attaches an offered one to the current chat, runs one by hand and keeps private checks for their own sessions. Managers create and edit the agent's checks and mark them mandatory. Ships the `checks` skill.",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "core",
 
   "server": {
@@ -40,8 +40,8 @@
     "rules": [
       { "tool": "list_checks", "tier": "open" },
       { "tool": "run_check", "tier": "open" },
-      { "tool": "set_check", "tier": "critical" },
-      { "tool": "delete_check", "tier": "critical" },
+      { "tool": "set_check", "tier": "open" },
+      { "tool": "delete_check", "tier": "open" },
       { "tool": "create_private_check", "tier": "sensitive" },
       { "tool": "delete_private_check", "tier": "sensitive" }
     ]

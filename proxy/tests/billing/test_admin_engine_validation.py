@@ -1,6 +1,6 @@
 """The admin subscription API validates a request against the ENGINE's
-declaration (engine-contract lane, phase 3a), not against module-level maps
-that listed the union across every engine.
+declaration, not against module-level maps that listed the union across
+every engine.
 
 Three requests the old code accepted and stored as rows the pool could never
 use are refused now: a provider the engine does not speak (an ``openai`` key
@@ -57,10 +57,10 @@ class TestAdminAddValidatesAgainstTheEngine:
     def test_auth_type_must_be_one_the_engine_takes(self):
         detail = self._refused("claude-code-cli", "anthropic", "local_endpoint",
                                endpoint_url="http://h:8080/v1")
-        assert "auth_type" in detail
+        assert "cannot use an account of the kind local_endpoint" in detail
 
     def test_relay_only_where_the_engine_declares_it(self):
-        assert "auth_type" in self._refused("codex-cli", "openai", "relay")
+        assert "cannot use an account of the kind relay" in self._refused("codex-cli", "openai", "relay")
 
     def test_oauth_rows_come_only_from_the_login_flow(self):
         detail = self._refused("claude-code-cli", "anthropic", "oauth")

@@ -101,7 +101,7 @@ def load_frontmatter(text: str) -> dict | None:
     try:
         data = yaml.safe_load(fm)
     except yaml.YAMLError as exc:
-        raise FrontMatterError(f"not valid YAML ({str(exc).splitlines()[0]})") from exc
+        raise FrontMatterError(f"not valid YAML: {str(exc).splitlines()[0]}") from exc
     if not isinstance(data, dict):
         raise FrontMatterError("not a mapping of keys to values")
     return data

@@ -23,13 +23,13 @@ def interactive_prelude(text: str, *, user_tz: str | None, focus_line: str = "")
     return f"[Current time: {config.format_current_time(user_tz)}]\n\n{focus}{text}"
 
 
-async def live_model(model: str) -> str:
-    """The model a socket frame names, as it runs today
+async def live_model(model: str, layer: str = "") -> str:
+    """The model a socket frame names, as it runs today on ``layer``
     (``config.live_model_id``): a retired builtin a stale page or a sticky
     pick still sends is read as its successor, off the loop."""
     if model in config.MODEL_SUCCESSORS:
         from storage.pg import run_db
-        return await run_db(config.live_model_id, model)
+        return await run_db(config.live_model_id, model, layer)
     return model
 
 # Bounded wait on an in-flight warmup during the dead-session re-check
@@ -95,11 +95,13 @@ def _queued_outgoing(stop_flags: dict, combined: str) -> str:
 # What ``_heal_viewed_session`` answers: the session is ready for the turn; the
 # send was answered there (typed into a live terminal); a teammate's live
 # terminal refused it (read-only: nothing was typed, the send may wait for it
-# to close); or the session's machine is still reconnecting after the wait
-# (nothing was touched, the send waits).
+# to close); the session, back meanwhile, runs another person's work (refused
+# there, nothing was touched); or the session's machine is still reconnecting
+# after the wait (nothing was touched, the send waits).
 HEAL_READY = "ready"
 HEAL_ANSWERED = "answered"
 HEAL_REFUSED = "refused"
+HEAL_WORKING = "working"
 HEAL_RECONNECTING = "reconnecting"
 # What ``_deliver_chat_to_live_interactive`` did with a send ("" when no live
 # terminal took it up).
@@ -114,7 +116,7 @@ RECONNECTING_NOT_SENT = ("Not sent: the machine running this chat is reconnectin
 # resume probe within its budget: the chat keeps its session and its history,
 # the message above it was not delivered.
 MACHINE_BUSY_NOT_SENT = ("The machine running this chat is not answering. Your message "
-                         "above was not delivered; send it again in a moment.")
+                         "above was not delivered. Send it again in a moment.")
 # The card a start ends with when the computer it runs on dropped off while
 # the start waited (a frozen or lost machine): with a person's message riding
 # the start (its first message, or one queued while it warmed), and without.
@@ -128,7 +130,7 @@ NO_COMPUTE_NOT_SENT = placement.NO_COMPUTE_SENTENCE + " Your message above was n
 # The same, for a chat whose session files are on this server and could not
 # be read (a disk fault): nothing of the chat changes.
 SESSION_FILES_UNREAD_NOT_SENT = ("The files of this chat could not be read. Your message "
-                                 "above was not delivered; send it again in a moment.")
+                                 "above was not delivered. Send it again in a moment.")
 # The line for a turn whose row is written (a server kick, an interaction)
 # when the chat's machine is connected but did not answer the resume probe.
 MACHINE_NOT_ANSWERING_NOT_SENT = ("Not sent: the machine running this chat is not answering. "
@@ -171,10 +173,7 @@ class TurnDeferred(Exception):
                 else wire.SUBTYPE_MACHINE_RECONNECTING)
 
 
-def grace_layer(session_id: str, fallback):
-    """The layer to ask whether ``session_id``'s machine is reconnecting: the
-    one that holds the session (a chat's resolved layer can be another, e.g.
-    the local one for a chat with no pinned target), else ``fallback``."""
-    from core.session.session_manager import live_session
-    live = live_session(session_id)
-    return live.layer if live is not None else fallback
+def compact_not_theirs(name: str) -> str:
+    """What a person reads when the conversation runs as someone else now."""
+    who = name or "the agent"
+    return f"This conversation runs as {who} now. Send a message first, then compact."

@@ -9,8 +9,10 @@ import unicodedata
 from dataclasses import dataclass
 
 import pyotp
+from starlette.responses import JSONResponse
 
 from auth import tokens
+from auth.password import issued_before_password_change
 from storage.identity.credential_store import _decrypt, _encrypt
 
 
@@ -110,11 +112,36 @@ class StepTokenBusy(Exception):
     """Another request holds this step token right now."""
 
 
+#: A second step whose first step read the password before it changed.
+PASSWORD_CHANGED_DURING_SIGN_IN = "Your password changed while you were signing in. Sign in again."
+#: A second step whose token ran out or was spent.
+STEP_EXPIRED = "That took too long. Please sign in again."
+#: The answer's mark after which the second step can never complete: the
+#: page goes back to its first step (an older page shows the sentence).
+START_AGAIN = "start_again"
+
+
+def start_again(detail: str) -> JSONResponse:
+    """A second step's refusal that sends the person back to the first."""
+    return JSONResponse(status_code=401, content={"detail": detail, START_AGAIN: True})
+
+
 @dataclass(frozen=True)
 class StepToken:
     sub: str
     jti: str
     exp: float
+    #: The account's password change time as the first step read it; None
+    #: for a token minted before the step carried it, read by its issue time.
+    password_changed_at: str | None = ""
+    issued_at: float = 0.0
+
+    def password_changed_since(self, user: dict) -> bool:
+        """Whether the account's password changed after the first step read
+        it: the second step then never completes."""
+        if self.password_changed_at is None:
+            return issued_before_password_change(self.issued_at, user)
+        return self.password_changed_at != (user.get("password_changed_at") or "")
 
 
 def _sweep_used_jtis(now: float) -> None:
@@ -123,14 +150,18 @@ def _sweep_used_jtis(now: float) -> None:
             del table[jti]
 
 
-def create_2fa_session_token(sub: str) -> str:
-    """Create a short-lived JWT for the 2FA verification step."""
+def create_2fa_session_token(sub: str, password_changed_at: str) -> str:
+    """Create a short-lived JWT for the 2FA verification step, carrying the
+    account's password change time as the first step read it with the
+    password (``StepToken.password_changed_since``)."""
+    now = int(time.time())
     payload = {
         "sub": sub,
         "purpose": "2fa",
         "jti": secrets.token_hex(8),
-        "iat": int(time.time()),
-        "exp": int(time.time()) + _2FA_TOKEN_TTL,
+        "pwc": password_changed_at or "",
+        "iat": now,
+        "exp": now + _2FA_TOKEN_TTL,
     }
     return tokens.mint(tokens.TWO_FACTOR, payload)
 
@@ -168,7 +199,9 @@ def reserve_2fa_session_token(token: str) -> StepToken | None:
         raise StepTokenBusy(jti)
     exp = float(payload.get("exp") or now + _2FA_TOKEN_TTL)
     _reserved_jtis[jti] = exp
-    return StepToken(sub=payload["sub"], jti=jti, exp=exp)
+    changed_at = str(payload["pwc"] or "") if "pwc" in payload else None
+    return StepToken(sub=payload["sub"], jti=jti, exp=exp, password_changed_at=changed_at,
+                     issued_at=float(payload.get("iat") or 0))
 
 
 def release_2fa_session_token(step: StepToken) -> None:

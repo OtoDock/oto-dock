@@ -31,6 +31,7 @@ that this module's ``router`` includes (``proxy/app.py`` mounts only this one):
 * ``lifecycle.py``  — tool-result, stop, subagent, file-written,
                       location/request
 * ``usage.py``      — usage-report (a terminal's report of its account's windows)
+* ``listen.py``     — listen (whether a tool may hand the model a clip of sound)
 
 A test that patches a name a route reads patches the module that holds the
 route (``api.hooks.artifacts.verify_session_match_async``), never this facade.
@@ -43,6 +44,7 @@ from api.hooks import (
     artifacts,
     credentials,
     lifecycle,
+    listen,
     paths,
     permission,
     pins,
@@ -55,5 +57,5 @@ from api.hooks.routing import resolve_hook_chat_id, resolve_hook_route  # noqa: 
 
 router = APIRouter()
 for _piece in (paths, permission, credentials, tool_start, artifacts, pins, app_deploy, preview, lifecycle,
-               usage):
+               usage, listen):
     router.include_router(_piece.router)

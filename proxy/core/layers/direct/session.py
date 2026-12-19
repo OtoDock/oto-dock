@@ -26,15 +26,22 @@ from core.events.common_events import NOTE_MARK
 from core.layers.direct import (
     builtins as direct_builtins,
     files as direct_files,
+    mcp as direct_mcp,
     tool_catalog,
 )
-from core.layers.direct.mcp import TOOL_CALL_TIMEOUT_CHAT, AgentMCPManager, mcp_pool
+from core.layers.direct.mcp import (
+    TOOL_CALL_TIMEOUT_CHAT,
+    AgentMCPManager,
+    Failed,
+    mcp_pool,
+)
 from core.layers.providers import (
     ProviderAdapter,
     ProviderError,
     ProviderUsage,
     get_adapter,
 )
+from core.session import session_closing, session_state
 from core.session.session_state import (
     PROMPT_WAIT_S,
     get_permission_queue,
@@ -89,6 +96,8 @@ class DirectSession:
         web_tools: bool = True,
         tool_grants: tuple = (),
     ):
+        # The life of the id its start registered (``session_closing.new_life``).
+        self.life: object | None = None
         self.session_id = session_id
         self.agent_name = agent_name
         # ``create_direct_session`` always hands the model in: this runs on the
@@ -250,6 +259,7 @@ async def create_direct_session(
     tool_grants: tuple = (),
     prebuilt_config: tuple | None = None,
     machine_id: str = "",
+    client_type: str = "",
 ) -> DirectSession:
     """Create a new direct session with MCP servers started.
 
@@ -261,6 +271,9 @@ async def create_direct_session(
             to building a basic prompt from the agent's agent.md persona.
         tool_timeout: the per-call cap of the session's tools, the chat's
             for every kind (a call's too: what a chat connects, a call does).
+        client_type: the session's kind: a chat's is refused at its insert
+            when its build read an account row whose reach changed since
+            (``session_state.refuse_stale``).
         call_ask_back: a phone session on an outbound call another agent
             placed: the ask tool joins the call tools.
         excluded_mcps: the ``mcpServers`` keys the pool does not start
@@ -328,7 +341,20 @@ async def create_direct_session(
     _apply_deferred_tools(session)
 
     async with _direct_sessions_lock:
-        _direct_sessions[session_id] = session
+        # One live record per id: a terminal of the id registered while the
+        # servers started. The look is the last step before the write.
+        held = session_closing.terminal_holds(session_id)
+        stale = not held and session_state.starts_stale(session_id, client_type)
+        if not held and not stale:
+            _direct_sessions[session_id] = session
+    if stale:
+        await mcp_pool.close_session(session_id)
+        session_state.refuse_stale(session_id, client_type)
+    if held:
+        if session_id not in _direct_sessions:
+            await mcp_pool.close_session(session_id)
+        from core.session.dead_session import SessionHeld
+        raise SessionHeld(session_id)
 
     deferred = len(session.catalog.deferred) if session.catalog else 0
     logger.info(
@@ -427,24 +453,32 @@ async def get_direct_session(session_id: str) -> DirectSession | None:
         return _direct_sessions.get(session_id)
 
 
-async def close_direct_session(session_id: str) -> bool:
-    """Close a direct session and its MCP servers."""
+async def close_direct_session(session_id: str) -> DirectSession | None:
+    """Close a direct session and its MCP servers; the session, None when
+    there was none. The servers' manager is kept by the id, and a start in
+    flight over this session may have been handed it: it is the start's then."""
     async with _direct_sessions_lock:
         session = _direct_sessions.pop(session_id, None)
     if not session:
-        return False
+        return None
     mark_closing(session_id)
 
-    await mcp_pool.close_session(session_id)
+    if session_closing.free(session_id, session):
+        await mcp_pool.close_session(session_id)
     logger.info("Closed direct session %s", session_id)
-    return True
+    return session
 
 
 async def _reap_idle_direct_pass() -> None:
     """One reaper tick: close direct sessions idle past the timeout, then the
-    orphaned MCP managers."""
+    orphaned MCP managers. A session in a turn is not idle, however long one
+    tool call holds it (its clock moves at a turn's start and end alone), up
+    to the ceiling every running turn has, so one that hangs is let go."""
+    from core.concurrency_scan import _turn_live
+    from core.session import background_leash
     from core.session.session_state import cached_idle_timeout
     idle_timeout = await cached_idle_timeout()  # once per tick, before the lock
+    ceiling = background_leash.background_work_ceiling()
     now = time.monotonic()
     to_reap = []
 
@@ -454,16 +488,17 @@ async def _reap_idle_direct_pass() -> None:
             # this tick, once no turn holds it.
             lost = (session.mcp_manager is not None and not session.lock.locked()
                     and session.mcp_manager.tools_lost())
-            if (now - session.last_activity > idle_timeout or lost) and not has_pending_prompt(sid):
+            idle = now - session.last_activity
+            working = idle <= ceiling and (_turn_live(sid, session) or background_leash.holds_session(sid))
+            if ((idle > idle_timeout and not working) or lost) and not has_pending_prompt(sid):
                 to_reap.append(sid)
                 del _direct_sessions[sid]
                 mark_closing(sid)
 
-    from core.concurrency import reap_session
     for sid in to_reap:
         logger.info("Reaping idle direct session: %s", sid)
         # The slot and the seat go with it (this bypasses layer.close_session).
-        await reap_session(sid, mcp_pool.close_session)
+        await session_state.reap(sid, mcp_pool.close_session)
 
     # Also reap orphaned MCP managers: one whose session lives is no orphan.
     async with _direct_sessions_lock:
@@ -502,25 +537,23 @@ _BINARY_PLACEHOLDER_RE = re.compile(r"^\[binary data: [^\]\n]*\]\n?", re.M)
 _RESULT_PICTURES_SHOWN = 4
 
 
-async def _keep_result_files(session_id: str, tool_calls: list[dict], results: list[dict], *,
-                             with_pictures: bool) -> None:
+async def _keep_result_files(session_id: str, results: list[dict], *, with_pictures: bool) -> None:
     """Hand each MCP result's image blocks and embedded resources to
     ``services/mcp/result_files`` (back on the main loop: the MCP manager
     ran the tools on its own); a kept result's ``[binary data]`` lines give
     way to the line naming the saved files and, ``with_pictures``, the chat
     copies of its pictures ride as the result's ``images`` (the adapter
     places them inside the tool result)."""
-    by_id = {tc["id"]: tc for tc in tool_calls}
     for result in results:
         blocks = result.pop("file_blocks", None)
         if not blocks:
             continue
         from services.mcp import result_files
-        name = (by_id.get(result["tool_use_id"]) or {}).get("name") or ""
+        name = (result.get("call") or {}).get("name") or ""
         content = str(result.get("content") or "")
         text = _BINARY_PLACEHOLDER_RE.sub("", content).strip()
         kept = await result_files.keep_blocks(
-            session_id, name, blocks, text, is_error=content[:6].lower().startswith("error"),
+            session_id, name, blocks, text, is_error=bool(result.get("is_error")),
         )
         if kept is None:
             continue
@@ -760,16 +793,10 @@ async def _stream_call(
             )
         else:
             msg = f"{session.provider} API error: {e.message}"
-        # The relay refuses with its code as the body's `detail` (a vendor's
-        # own error passed through carries `error`); the SDK's error is the
-        # adapter's chained cause. A code with no sentence keeps the text above.
-        from core.layers.providers.openai_adapter import _relay_prefix
-        relay = _relay_prefix()
-        body = getattr(e.__cause__, "body", None)
-        code = body.get("detail") if isinstance(body, dict) else None
-        if relay and (session.endpoint_url or "").startswith(relay) and isinstance(code, str):
-            from services.billing import relay_client
-            msg = relay_client.relay_error_message(code, msg)
+        # A refusal of the relay reads as its sentence. Any other error, and
+        # a relay code with no sentence, keeps the text above.
+        from services.billing import relay_client
+        msg = relay_client.relay_refusal_message(e, msg, endpoint_url=session.endpoint_url)
         yield {"type": "error", "data": {"message": msg}}
         # Remove dangling user message if no response was generated
         if call.raw_content is None and session.messages and session.messages[-1]["role"] == "user":
@@ -858,17 +885,23 @@ async def _gate_tool_calls(
     return approved_calls, builtin_calls, denied_calls
 
 
+# The names of the MCP servers' tools (``mcp.py``), the client's builtins have none.
+_MCP_PREFIX = "mcp__"
+
+
 async def _execute_tool_calls(
     session: DirectSession,
     adapter: ProviderAdapter,
-    tool_calls: list[dict],
     approved_calls: list[dict],
     builtin_calls: list[dict],
     denied_calls: list[tuple[dict, str]],
+    call_cap: int | None = None,
 ) -> list[dict]:
     """The results of one call's tools, in the order their frames go out:
     the builtins, the MCP tools, the denied; the kept result files and
-    the turn's ``post_tool`` records."""
+    the turn's ``post_tool`` records. Each result names its ``call`` (paired
+    by position: a model server may give two calls one id, or none) and
+    whether it failed; an MCP tool's keeps its own words as ``answer``."""
     # Execute approved tools — builtins in-process, then MCP tools
     results: list[dict] = []
     for tc in builtin_calls:
@@ -876,7 +909,8 @@ async def _execute_tool_calls(
         content = await direct_builtins.execute(
             session, tc["name"], tc.get("input") or {},
         )
-        results.append({"tool_use_id": tc["id"], "content": content})
+        results.append({"tool_use_id": tc["id"], "content": content, "call": tc,
+                        "is_error": isinstance(content, Failed)})
         logger.info(
             "Builtin %s ran in %.1f ms "
             "(session %s)",
@@ -884,7 +918,16 @@ async def _execute_tool_calls(
         )
     if approved_calls and session.mcp_manager:
         _t0 = time.monotonic()
-        results.extend(await session.mcp_manager.execute_tools(approved_calls))
+        try:
+            answers = await session.mcp_manager.execute_tools(approved_calls, call_cap, keep_on_stop=True)
+        except direct_mcp.Stopped as stopped:
+            # A Stop: the calls that answered are kept, as the turn's own.
+            results.extend({**{k: v for k, v in r.items() if k != "index"}, "call": approved_calls[r["index"]],
+                            "answer": r["content"]} for r in stopped.answers)
+            _record_post_tool(session, results)
+            raise _BatchStopped(results) from None
+        results.extend({**r, "call": tc, "answer": r["content"]}
+                       for tc, r in zip(approved_calls, answers, strict=True))
         logger.info(
             "MCP tools %s ran in "
             "%.2fs (session %s)",
@@ -896,6 +939,7 @@ async def _execute_tool_calls(
             {
                 "tool_use_id": tc["id"],
                 "content": "Error: No MCP tools available",
+                "call": tc, "is_error": True,
             }
             for tc in approved_calls
         )
@@ -905,32 +949,73 @@ async def _execute_tool_calls(
         results.append({
             "tool_use_id": tc["id"],
             "content": reason,
+            "call": tc, "is_error": True,
         })
 
     # The pictures and files of a tool its MCP opts in
     # (``result_files``): kept and shown, the saved paths named
     # in the tool's text, the pictures beside it for a model the
     # adapter shows them to.
-    await _keep_result_files(session.session_id, tool_calls, results,
+    await _keep_result_files(session.session_id, results,
                              with_pictures=adapter.tool_result_images)
 
-    # The turn's record (session_events.post_tool) — the direct
-    # placement's ONE source, denied calls included (flagged).
+    _record_post_tool(session, results)
+    return results
+
+
+class _BatchStopped(asyncio.CancelledError):
+    """A Stop during a batch of tool calls: ``results`` are the calls that
+    answered, recorded, whose events the turn still sends."""
+
+    def __init__(self, results: list[dict]) -> None:
+        super().__init__("the batch was stopped")
+        self.results = results
+
+
+def _record_post_tool(session: DirectSession, results: list[dict]) -> None:
+    """The turn's record (session_events.post_tool) — the direct
+    placement's ONE source, denied calls included (flagged)."""
     from core.session import session_events as _events
-    _by_id = {tc["id"]: tc for tc in tool_calls}
-    _denied_ids = {tc["id"] for tc, _ in denied_calls}
     for result in results:
-        _tc = _by_id.get(result["tool_use_id"]) or {}
-        _content = result.get("content") or ""
+        _tc = result["call"]
         _events.post_tool(
             session.session_id, _tc.get("name") or "",
             tool_use_id=result["tool_use_id"],
             tool_input=_tc.get("input") or {},
-            is_error=(result["tool_use_id"] in _denied_ids
-                      or str(_content)[:6].lower().startswith("error")),
+            is_error=bool(result.get("is_error")),
             source="direct",
         )
-    return results
+
+
+def _result_events(results: list[dict]):
+    """Each result's ``tool_end``, and an MCP tool's answer after its own:
+    the call with its arguments and whether it failed, for what the call
+    costs (never shown, never in the history). Takes ``call`` and
+    ``answer`` off each result."""
+    for result in results:
+        tool_call = result.pop("call")
+        answer = result.pop("answer", result["content"])
+        yield {
+            "type": "tool_end",
+            "data": {
+                "name": tool_call["name"],
+                "tool_use_id": result["tool_use_id"],
+                "result_preview": result["content"][:200],
+            },
+        }
+        if tool_call["name"].startswith(_MCP_PREFIX):
+            yield {
+                "type": "tool_answer",
+                "data": {
+                    "tool_id": result["tool_use_id"],
+                    "name": tool_call["name"],
+                    "tool_input": tool_call.get("input") or {},
+                    "is_error": bool(result.get("is_error")),
+                    "answer": str(answer),
+                    "moves_files": True,   # the step's end had a preview alone
+                    "timed_out": bool(result.get("timed_out")),
+                },
+            }
 
 
 def _lost_start(session_id: str, content: str) -> None:
@@ -999,6 +1084,7 @@ async def run_direct_stream(
     barge_in_chars: int | None = None,
     inject_time: bool = False,
     images: list[dict] | None = None,
+    spoken: bool = False,
 ):
     """Stream an LLM response with tool use support.
 
@@ -1006,7 +1092,7 @@ async def run_direct_stream(
     streaming, tool formatting, and message serialization.
 
     Yields SSE event dicts: {"type": str, "data": dict}
-    Event types: session, text, tool_start, tool_end, metadata, done, error
+    Event types: session, text, tool_start, tool_end, tool_answer, metadata, done, error
 
     inject_time: if True, prepend ``[Current time: ...]`` to the user message
     using the session's user_tz (set via client_info on WS connect). Same
@@ -1018,6 +1104,9 @@ async def run_direct_stream(
     adapter's ``format_image_content_block``. Direct LLM has no built-in Read
     tool — this is how Anthropic / OpenAI vision works on this path. Empty /
     None → user content stays as a plain string (regression-safe).
+
+    spoken: someone waits on the line, so no tool call of this turn gets the
+    longer limit its manifest declares.
     """
     session.touch()
     adapter = get_adapter(session.provider)
@@ -1041,10 +1130,10 @@ async def run_direct_stream(
         if hasattr(adapter, "default_api_key") else False
     if not effective_api_key and not _adapter_has_default:
         yield {"type": "error", "data": {"message": (
-            f"No LLM credentials available for provider '{session.provider}'. "
-            "Add a Direct LLM subscription (API key or endpoint) for this "
-            "provider in Admin → Execution Layers, or connect the install to "
-            "an OtoDock account for hosted credits."
+            f"Direct LLM has no account for {session.provider}. "
+            "Add an API key for it in Setup, AI Engines. "
+            "Or connect this install to an OtoDock account to use "
+            "the hosted relay."
         )}}
         return
 
@@ -1128,18 +1217,12 @@ async def run_direct_stream(
                     session, call.tool_calls, perm_mode,
                 )
                 results = await _execute_tool_calls(
-                    session, adapter, call.tool_calls, approved_calls, builtin_calls, denied_calls,
+                    session, adapter, approved_calls, builtin_calls, denied_calls,
+                    TOOL_CALL_TIMEOUT_CHAT if spoken else None,
                 )
 
-                # Emit tool_end events
-                for result in results:
-                    yield {
-                        "type": "tool_end",
-                        "data": {
-                            "tool_use_id": result["tool_use_id"],
-                            "result_preview": result["content"][:200],
-                        },
-                    }
+                for event in _result_events(results):
+                    yield event
 
                 # Append tool results in provider-specific format
                 result_messages = adapter.format_tool_results(results)
@@ -1208,8 +1291,12 @@ async def run_direct_stream(
 
         yield {"type": "done", "data": {}}
 
-    except asyncio.CancelledError:
-        # Barge-in: generator was cancelled
+    except asyncio.CancelledError as stop:
+        # Barge-in: generator was cancelled. The answers a stopped batch
+        # kept still reach the transcript and the count.
+        if isinstance(stop, _BatchStopped):
+            for event in _result_events(stop.results):
+                yield event
         session.steers.clear()
         if session.messages and session.messages[-1]["role"] == "user":
             last_content = session.messages[-1].get("content")

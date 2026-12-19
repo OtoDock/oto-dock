@@ -120,11 +120,42 @@ async def _write_waiting(record: dict) -> None:
     from ws import wire_events as wire
     line = (WAITING_LINE_NOT_TAKEN_UP if record.get("cause") == cut_records.CAUSE_NOT_TAKEN_UP
             else WAITING_LINE)
+    line = await _held_out_ending(line, record.get("machine_id") or "")
     await _on_lane(record["chat_id"], functools.partial(
         open_turns.write_closing, record["chat_id"], wire.SYSTEM,
         json.dumps({"type": wire.SYSTEM, "subtype": wire.SUBTYPE_TURN_WAITING, "message": line}),
         abort_graceful=None, since=record.get("cut_at") or _booted_at,
         turn_started=record.get("started_at") or ""), "turn_waiting")
+
+
+#: The last sentence of the waiting lines, which a machine held out of its
+#: sign-in replaces with what keeps it out.
+_SEND_NOW = "Send a message to continue now."
+#: The ends of the doors' sentences for a person who tried something, and what
+#: the waiting line says in their place: nothing more where the turn goes on
+#: by itself once its machine reports, the message to send where it does not.
+_TRIED = ((", then try again.", ".", ", then send a message to continue."),
+          (" Try again in a minute.", "", " Send a message to continue once it is back."))
+
+
+async def _held_out_ending(line: str, machine_id: str) -> str:
+    """A machine its version keeps out (below the floor) or that is still in
+    its update cannot report: the line ends with the sentence that says so
+    for that machine (``machine_away.away_sentence``), not with a send that
+    could not start there either, and with what the person does then: wait
+    for the turn to go on by itself, or send a message once it is back."""
+    from services.remote import machine_away
+    if not machine_id or not machine_away.held_out(machine_id) or not line.endswith(_SEND_NOW):
+        return line
+    from services.remote import chat_targets
+    from storage.pg import run_db
+    label = await run_db(chat_targets.label_of, machine_id)
+    said = machine_away.away_sentence(machine_id, label, "")
+    for tried, by_itself, by_message in _TRIED:
+        if said.endswith(tried):
+            said = said[: -len(tried)] + (by_message if line == WAITING_LINE_NOT_TAKEN_UP else by_itself)
+            break
+    return line[: -len(_SEND_NOW)] + said if said else line
 
 
 async def write_card(record: dict) -> None:
@@ -385,14 +416,16 @@ async def replay_settled(entry: dict | None, *, began: bool) -> None:
 
 
 async def _settle_waiter(chat_id: str, *, lives_on: bool) -> None:
-    """The chat's waiting reload or move, settled with its record: the turn
-    its machine kept lets a reload wait again, anything else is told it did
-    not happen."""
+    """The chat's waiting reload or move, and a team switch's close, settled
+    with its record, each slot's row: the turn its machine kept lets a
+    reload wait again, any other reload or move is told it did not happen,
+    and the close waits again while its session runs."""
     from services.remote import chat_reload
     from storage.pg import run_db
-    row = await run_db(pending_rebuilds.take, chat_id)
-    if row is not None:
-        await chat_reload.settle_after_restart(row, continued=False, lives_on=lives_on)
+    for slot in (pending_rebuilds.TURN, pending_rebuilds.SETUP_SLOT):
+        row = await run_db(pending_rebuilds.take, chat_id, slot)
+        if row is not None:
+            await chat_reload.settle_after_restart(row, continued=False, lives_on=lives_on)
 
 
 async def close_claimed(entry: dict | None) -> None:
@@ -410,10 +443,18 @@ async def machine_reported(report) -> list[int]:
     there by the adoption, and its turn is not replayed: the card. A
     terminal's turn: the card (its terminal is closed at the sign-in). A
     session the report does not list is gone: its record is the pass's
-    (returned, now ``pending``), and its open-turn row goes. Only what was
-    parked before this sign-in is judged, and a report that stopped being
-    current decides nothing more."""
+    (returned, now ``pending``), and its open-turn row goes, unless the
+    machine came back after its day (``away_day.past_its_day``): then
+    nothing continues it, it gets the card, and its run fails as one whose
+    machine did not come back in time. Then the pass judges the records of
+    the machine's chats that wait for it while that answer stands
+    (``continue_pass.judge_machine``), and the answer is cleared
+    (``away_day.judged``). Only what was parked before this sign-in is
+    judged, and a report that stopped being current decides nothing more
+    and clears nothing."""
+    from services.remote import away_day
     from storage.pg import run_db
+    late = await run_db(away_day.past_its_day, report.machine_id)
     gone: list[int] = []
     for sid in [s for s, e in _parked.items() if e["machine_id"] == report.machine_id]:
         entry = _parked[sid]
@@ -431,25 +472,32 @@ async def machine_reported(report) -> list[int]:
                          "its machine still held the terminal")
             await _settle_waiter(entry["chat_id"], lives_on=True)
             continue
-        if sid in report.headless or record.get("kind") == KIND_TERMINAL:
+        kept_there = sid in report.headless or record.get("kind") == KIND_TERMINAL
+        if kept_there or late:
             await _on_lane(entry["chat_id"], functools.partial(
                 close, entry["chat_id"], entry["token"]), "turn_cut_close")
             await run_db(cut_records.settle, entry["record_id"], cut_records.DROPPED,
-                         "its machine kept or closed the session")
+                         "its machine kept or closed the session" if kept_there
+                         else "its machine was away too long")
             await _settle_waiter(entry["chat_id"], lives_on=sid in report.headless)
             if record.get("run_id"):
                 # An engine with no replay: its lane ended here, and its
                 # delegator hears it beside this report (the machine's next
                 # one waits for this hook).
                 from services.scheduler import run_recovery
-                spawn(run_recovery._fail_and_report(record["run_id"], entry["chat_id"],
-                                                    run_recovery.RUN_CUT),
+                spawn(run_recovery._fail_and_report(
+                    record["run_id"], entry["chat_id"],
+                    run_recovery.RUN_CUT if kept_there else run_recovery.RUN_MACHINE_NOT_BACK),
                       name="run_failed_report", owner="cut_turns")
         else:
             await _on_lane(entry["chat_id"], functools.partial(
                 open_turns.end_turn, entry["chat_id"], entry["token"]), "turn_close")
             if await run_db(cut_records.make_pending, entry["record_id"]):
                 gone.append(entry["record_id"])
+    if late and report.is_current():
+        from services.scheduler import continue_pass
+        await continue_pass.judge_machine(report.machine_id)
+        await run_db(away_day.judged, report.machine_id)
     return gone
 
 

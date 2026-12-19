@@ -180,7 +180,7 @@ async def _check_row(sub: dict) -> None:
             title=f"{product} login expires soon",
             body=(
                 f"The login for “{name}” ends {ends_in(remaining_ms)}. Press "
-                f"Reconnect on its row in User Settings, AI Engines to renew it."
+                f"Reconnect on its row in User Settings, AI Engines to refresh it."
             ),
         )
         await asyncio.to_thread(

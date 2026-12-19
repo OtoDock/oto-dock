@@ -177,11 +177,14 @@ def test_an_agent_session_never_sees_the_list_and_cannot_confirm():
     _members()
     # A session of the agent, its person a manager there (the agent-config MCP).
     _login(role="member", sub=_EDITOR, api_key=True, agent_roles={"site": "manager"}, agent="site")
-    for extra in ({}, {"confirm_removals": [_PM]}):
-        resp = _switch(**extra)
-        assert resp.status_code == 403, resp.text
-        detail = resp.json()["detail"]
-        assert isinstance(detail, str) and "1 person" in detail and _PM not in detail
+    from auth.external_endpoints import FIELD_REFUSED
+    resp = _switch()
+    assert resp.status_code == 403, resp.text
+    detail = resp.json()["detail"]
+    assert isinstance(detail, str) and "1 person" in detail and _PM not in detail
+    # The confirmation is no field a tool sends: the field rule refuses it first.
+    resp = _switch(confirm_removals=[_PM])
+    assert resp.status_code == 403 and resp.json()["detail"] == FIELD_REFUSED, resp.text
     assert db.get_user_agent_roles(_PM) == {"site": "contributor"}
     assert agent_store.get_agent("site")["collaborative"] is True
 

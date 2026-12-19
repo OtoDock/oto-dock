@@ -17,6 +17,7 @@
   --ot-surface-scrim: rgb(0 0 0 / 0.4);
   --ot-surface-chrome: #ffffff;
   --ot-surface-inverse: #1b2430;
+  --ot-surface-white: #ffffff;
   --ot-text-primary: #1b2430;
   --ot-text-secondary: #4a5563;
   --ot-text-tertiary: #626b77;
@@ -43,6 +44,7 @@
   --ot-hero-border: #133049;
   --ot-hero-text: #e6edf5;
   --ot-hero-text-muted: #9fc0dc;
+  --ot-hero-danger: #f87171;
   --ot-status-success-fg: #147538;
   --ot-status-success-bg: #ecf8f0;
   --ot-status-success-border: #a6dab6;
@@ -103,6 +105,7 @@
   --ot-surface-scrim: rgb(0 0 0 / 0.55);
   --ot-surface-chrome: #111f32;
   --ot-surface-inverse: #e6edf5;
+  --ot-surface-white: #ffffff;
   --ot-text-primary: #e6edf5;
   --ot-text-secondary: #a3b1c2;
   --ot-text-tertiary: #8b98a9;
@@ -129,6 +132,7 @@
   --ot-hero-border: #133049;
   --ot-hero-text: #e6edf5;
   --ot-hero-text-muted: #9fc0dc;
+  --ot-hero-danger: #f87171;
   --ot-status-success-fg: #4ade80;
   --ot-status-success-bg: #16332c;
   --ot-status-success-border: #1a5f3b;
@@ -185,6 +189,7 @@
   --color-surface-scrim: var(--ot-surface-scrim);
   --color-surface-chrome: var(--ot-surface-chrome);
   --color-surface-inverse: var(--ot-surface-inverse);
+  --color-surface-white: var(--ot-surface-white);
   --text-color-primary: var(--ot-text-primary);
   --text-color-secondary: var(--ot-text-secondary);
   --text-color-tertiary: var(--ot-text-tertiary);
@@ -211,6 +216,7 @@
   --color-hero-border: var(--ot-hero-border);
   --color-hero-text: var(--ot-hero-text);
   --color-hero-text-muted: var(--ot-hero-text-muted);
+  --color-hero-danger: var(--ot-hero-danger);
   --color-status-success-fg: var(--ot-status-success-fg);
   --color-status-success-bg: var(--ot-status-success-bg);
   --color-status-success-border: var(--ot-status-success-border);

@@ -27,6 +27,10 @@ from core.session.interactive_queue import ACCOUNT_LIMIT_SOURCE, InteractiveQueu
 from services.engines import pool_limits, pool_moves, subscription_pool as sp
 from services.remote import chat_reload
 from tests._pool_store import pool_store
+from tests._session_state import patched_state, set_state
+
+# The chat's own turn question, kept before any test replaces it.
+_REAL_OPEN_TURN = chat_reload.chat_move.open_turn
 
 _REAL_RESUME = chat_reload._resume
 _LIMIT = turn_ending.TurnEnding(reason=turn_ending.LIMIT, resets_at="2099-01-01T00:00:00+00:00",
@@ -35,11 +39,15 @@ _LIMIT = turn_ending.TurnEnding(reason=turn_ending.LIMIT, resets_at="2099-01-01T
 
 @pytest.fixture(autouse=True)
 def _clean():
+    # A chat's reloads in the last hour are counted per process: tests that go on with the same chat id would
+    # reach the hour's bound together.
     chat_reload._limit_marks.clear()
+    chat_reload._recent.clear()
     yield
     chat_reload._limit_marks.clear()
     chat_reload._fresh_marks.clear()
     chat_reload._limit_stopped.clear()
+    chat_reload._recent.clear()
     input_queue._first_turns.clear()
     for d in (sp._session_subscriptions, sp._session_binding_ctx, sp._session_scope_keys,
               sp._throttled_until, sp._throttled_hard, sp._window_rests, sp._scoped_rests, sp._session_bound_at):
@@ -283,7 +291,7 @@ def _waiter_world(monkeypatch, *, chat: dict, waiting_message=False, open_turn=F
     monkeypatch.setattr(chat_reload, "_away_machine", lambda c: "")
     monkeypatch.setattr("storage.database.get_chat", lambda cid: chat)
     monkeypatch.setattr("auth.providers.effective_role_of", lambda sub, agent: role)
-    monkeypatch.setattr(chat_reload.chat_move, "open_turn", lambda c: open_turn)
+    monkeypatch.setattr(chat_reload.chat_move, "open_turn", lambda c, **_: open_turn)
     monkeypatch.setattr(chat_reload.chat_move, "_waiting_message_goes_first", lambda c: waiting_message)
     # A continuation's bound counts the platform's own turns, never the agent's reloads.
     monkeypatch.setattr(remote_store, "reloads_since_person", lambda cid: 0)
@@ -728,6 +736,33 @@ def test_a_chat_the_platform_continues_needs_no_continuation(monkeypatch):
     assert notes == [] and armed == []
 
 
+def test_a_limit_in_a_chat_a_team_switch_waits_on_continues_after_a_restart_and_keeps_the_wait(
+        temp_db, monkeypatch):
+    """A limit cuts the answer of a chat whose close a team switch waits to
+    make, then the platform restarts: the chat continues, and the switch's
+    wait is still there, so the session the continuation leaves closes after
+    the continued answer and the chat follows the new setup."""
+    from services.remote import setup_reload
+    from services.scheduler import continue_pass
+    from storage.chat import pending_rebuilds
+    temp_db.create_chat("c-rs", "user-admin", "a1")
+    pending_rebuilds.save("c-rs", pending_rebuilds.SETUP, person="", wait_s=600,
+                          target=setup_reload._Life("s-old", 0).target())
+    pending_rebuilds.save("c-rs", pending_rebuilds.LIMIT, person="alice", wait_s=600,
+                          target=_limit_row()["target"], replace=False)
+    armed: list[str] = []
+    waits: list[tuple] = []
+
+    async def wait_again(chat_id, life, hold):
+        waits.append((chat_id, life.session_id))
+    monkeypatch.setattr("auth.providers.effective_role_of", lambda sub, agent: "editor")
+    monkeypatch.setattr(chat_reload, "schedule_for_limit", lambda cid, **k: armed.append(cid) or True)
+    monkeypatch.setattr(setup_reload, "_ended", lambda chat, life: False)   # its session still runs
+    monkeypatch.setattr(setup_reload, "_wait_again", wait_again)
+    asyncio.run(continue_pass.settle_waiters())
+    assert armed == ["c-rs"] and waits == [("c-rs", "s-old")]
+
+
 # ---------------------------------------------------------------------------
 # A terminal
 # ---------------------------------------------------------------------------
@@ -738,6 +773,8 @@ def _terminal(dirty: bool, dirty_at: float):
     term.alive, term._closing, term._closed, term._ready = True, False, False, True
     term._submit_settle_handle = term._submit_max_handle = term._submit_recheck_handle = None
     term._turn_open = False
+    term._escape_kept = ""
+    term.waits_for_machine = False
     term._composer_dirty, term._composer_dirty_at = dirty, dirty_at
     term.created_at = 0.0
     term._question_parked = False
@@ -755,7 +792,6 @@ def _driven(term, written: list):
     write stood in."""
     term._draining_prompts = False
     term.otodock_attached = False
-    type(term).is_remote = property(lambda self: True)   # no transcript tail before the write
     term._last_held_reason = None
     term._arm_inject_backstop = lambda: None
     term._set_turn_open = lambda v: None
@@ -771,8 +807,8 @@ def test_the_drain_never_types_the_continuation_over_an_old_draft():
     written: list = []
     term = _driven(_terminal(True, time.monotonic() - 3600), written)
     term._prompt_queue.append({"text": "the continuation", "source": ACCOUNT_LIMIT_SOURCE, "steer": True})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         asyncio.run(term._try_drain_prompt_queue())
         assert written == []
         term._prompt_queue.clear()
@@ -781,30 +817,13 @@ def test_the_drain_never_types_the_continuation_over_an_old_draft():
     assert written == ["a result"]
 
 
-def test_the_drain_holds_the_continuation_that_heads_the_queue_after_the_tail():
-    """A local terminal re-reads its gates after the transcript's tail: a delegated result that an old draft
-    no longer holds is cancelled during the tail, and the continuation now at the head is held by the draft."""
-    written: list = []
-    term = _driven(_terminal(True, time.monotonic() - 3600), written)
-    type(term).is_remote = property(lambda self: False)
-    result = {"text": "a result", "source": "delegate_result"}
-    term._prompt_queue.extend([result, {"text": "the continuation", "source": ACCOUNT_LIMIT_SOURCE,
-                                        "steer": True}])
-    term._tailer = lambda: SimpleNamespace(resolve_and_tail=lambda sid, cid: term.cancel_prompt(result))
-    term._fold_tail_result = lambda r: None
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
-        asyncio.run(term._try_drain_prompt_queue())
-    assert written == [] and [i["source"] for i in term._prompt_queue] == [ACCOUNT_LIMIT_SOURCE]
-
-
 def test_the_drain_never_steers_the_continuation_into_a_persons_turn():
     written: list = []
     term = _driven(_terminal(False, 0.0), written)
     term._turn_open = True                     # the person's own turn, started after the limit
     term._prompt_queue.append({"text": "the continuation", "source": ACCOUNT_LIMIT_SOURCE, "steer": True})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         asyncio.run(term._try_drain_prompt_queue())
         assert written == []
         term._prompt_queue[0]["source"] = "delegate_result"
@@ -818,7 +837,8 @@ def test_an_enter_in_the_terminal_drops_the_waiting_continuation():
     term = type("_In", (InteractiveInputMixin,), {})()
     from collections import deque
     term.alive, term.otodock_attached, term._ready = True, False, False
-    term._question_parked = False
+    term._escape_kept, term._returning, term._return_watch = "", False, None
+    term._question_parked, term._held_enter_at = False, None
     term._composer_dirty, term._composer_dirty_at = True, time.monotonic()
     term._input_buffer = []
     term._note_activity = lambda: None
@@ -837,8 +857,8 @@ def test_an_enter_in_the_terminal_drops_the_waiting_continuation():
 def test_the_continuation_is_never_typed_over_text_in_the_terminals_input_box():
     old_draft = time.monotonic() - 3600          # past the gate's lapse for any other prompt
     term = _terminal(True, old_draft)
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         assert term._prompt_gates_blocked() is None                       # a delegated result types now
         assert term._prompt_gates_blocked(hold_draft=True) == "composer_dirty"
         term._composer_dirty = False
@@ -872,7 +892,7 @@ def test_the_turn_ended_card_writer_writes_a_row_and_a_frame_and_warns_on_failur
     import logging
 
     from core.events import chat_writer
-    from core.session import interactive_turn, session_state
+    from core.session import interactive_turn
     submitted: list = []
     frames: list = []
 
@@ -881,7 +901,7 @@ def test_the_turn_ended_card_writer_writes_a_row_and_a_frame_and_warns_on_failur
             raise RuntimeError("the store is away")
         submitted.append((chat_id, label, json.loads(fn.keywords["event_data"])))
     monkeypatch.setattr(chat_writer, "submit", _submit)
-    monkeypatch.setattr(session_state, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, frame: frames.append((cid, frame)))
     assert asyncio.run(interactive_turn.write_turn_ended_card("c-w", _LIMIT, label="limit_card"))
     (cid, label, block), = submitted
     assert (cid, label, block["subtype"], block["reason"]) == ("c-w", "limit_card", "turn_ended", "limit")
@@ -1105,9 +1125,9 @@ def test_the_schedule_holds_the_queue_and_the_waiters_end_lets_go(monkeypatch):
 
 def test_the_queues_hold_is_kept_while_a_turn_is_open_and_ends_at_the_claim(monkeypatch):
     world = _waiter_world(monkeypatch, chat={"id": "q-h2", "agent": "a1"})
-    input_queue.hold_first_turn("q-h2")
+    input_queue.hold_first_turn("q-h2", "")
     turns = iter([True, False])
-    monkeypatch.setattr(chat_reload.chat_move, "open_turn", lambda c: next(turns))
+    monkeypatch.setattr(chat_reload.chat_move, "open_turn", lambda c, **_: next(turns))
     monkeypatch.setattr(chat_reload.asyncio, "sleep", AsyncMock())
     held_while_open: list[bool] = []
     real_release = world.queue.release
@@ -1201,7 +1221,8 @@ def test_a_typed_enter_drops_the_waiting_continuation():
     from core.session.interactive_input import InteractiveInputMixin
     term = type("_Keys", (InteractiveInputMixin,), {})()
     term.alive, term.otodock_attached, term._ready = True, False, False
-    term._question_parked = False
+    term._escape_kept, term._returning, term._return_watch = "", False, None
+    term._question_parked, term._held_enter_at = False, None
     term._composer_dirty, term._composer_dirty_at = False, 0.0
     term._input_buffer = []
     term._note_activity = lambda: None
@@ -1233,8 +1254,8 @@ def test_a_local_terminal_never_gets_the_continuation():
     async def _hand():
         handed.append([i.get("source") for i in term._prompt_queue])
     term._try_satellite_inject = _hand
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         asyncio.run(term._try_drain_prompt_queue())
     assert told == ["none"]
     assert handed == [["delegate_result"]]          # what is left still goes to the machine, at once
@@ -1328,9 +1349,9 @@ def _sessions_cleared():
 @pytest.mark.asyncio
 async def test_a_delegated_results_turn_nobody_watches_continues_once(
         temp_db, monkeypatch, _sessions_cleared):
-    """The operator's rule: unattended work continues after a limit too. No
-    person is on the pump: the session's own person, judged by the continue
-    pass's rules, is who it continues as."""
+    """The rule: unattended work continues after a limit too. No person is
+    on the pump: the session's own person, judged by the continue pass's
+    rules, is who it continues as."""
     _session_for("una-1")
     pump, scheduled, cards = await _pump_on_limit(
         temp_db, monkeypatch, "una-1", continues=True, person="",
@@ -1443,6 +1464,21 @@ async def test_the_bounds_of_the_continue_pass_stop_the_fourth_in_a_row(
     await asyncio.sleep(0.01)
     temp_db.add_chat_message("una-b1", "user", "go on")
     assert pool_limits.continues_unattended("una-b1", "sess-una-b1", "user-admin")
+
+
+def test_a_session_built_below_its_persons_role_continues_at_that_role(temp_db, _sessions_cleared):
+    """The limit's record carries its session's cap, as a cut turn's does: on
+    a shared chat, a session capped below the editor tier keeps the card."""
+    import dataclasses
+
+    from core.session import session_state
+    from core.session.visibility import shared_chat_owner
+    _session_for("una-c1")
+    temp_db.create_chat("una-c1", shared_chat_owner("a1"), "a1")
+    assert pool_limits.continues_unattended("una-c1", "sess-una-c1", "user-admin")
+    session_state._session_security["sess-una-c1"] = dataclasses.replace(
+        session_state._session_security["sess-una-c1"], role_cap="viewer")
+    assert not pool_limits.continues_unattended("una-c1", "sess-una-c1", "user-admin")
 
 
 def test_a_settled_record_is_pruned_with_the_others(temp_db):
@@ -1577,6 +1613,28 @@ def _arm_limit(*, in_place=False, **kw):
     chat_reload._arm("c-st", chat_reload.chat_move.Asker(sub="alice", role="", platform_admin=False), "", {},
                      ("", 0), None, 60.0,
                      limit=chat_reload._Limit("s-st", "sub-a", in_place, told=True, since=0, **kw))
+
+
+@pytest.mark.parametrize("holds_queue", [False, True], ids=["alone", "queue held"])
+def test_a_continuation_goes_on_past_its_own_wait(monkeypatch, holds_queue):
+    """Through the chat's own turn question: the continuation is the chat's limit waiter and holds its first
+    turn, and neither is another turn that it waits for."""
+    world = _started_world(monkeypatch)
+    monkeypatch.setattr(chat_reload.chat_move, "open_turn", _REAL_OPEN_TURN)
+
+    async def _go():
+        if holds_queue:
+            input_queue.hold_first_turn("c-st", "alice")
+        _arm_limit(holds_queue=holds_queue)
+        for _ in range(200):
+            if world.continued:
+                return
+            await asyncio.sleep(0.01)
+    try:
+        asyncio.run(_go())
+    finally:
+        input_queue._first_turns.pop("c-st", None)
+    assert world.continued == [("c-st", "alice", False)]
 
 
 @pytest.mark.parametrize("in_place", [False, True])
@@ -1839,8 +1897,8 @@ def test_server_prompts_wait_at_the_limit_and_a_persons_send_and_the_continuatio
     term._arm_inject_backstop = lambda: None
     monkeypatch.setattr(sp, "rest_ending_for", lambda sid, since=0.0: None)
     term._prompt_queue.append({"text": "a result", "source": "delegate_result"})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         assert term._prompt_gates_blocked() is None
         term.limit_mark = LimitMark.of(_FABLE_LIMIT)
         assert term._prompt_gates_blocked() == "at_limit"
@@ -1863,8 +1921,8 @@ def test_a_server_prompt_that_may_steer_and_one_for_the_otodock_command_wait_at_
     monkeypatch.setattr(sp, "rest_ending_for", lambda sid, since=0.0: None)
     term.limit_mark = LimitMark.of(_FABLE_LIMIT)
     term._prompt_queue.append({"text": "a result", "source": "delegate_result", "steer": True})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         term._turn_open = True
         assert term._prompt_gates_blocked(steering=True) == "at_limit"
         term._turn_open = False
@@ -1889,7 +1947,7 @@ async def test_the_mark_takes_the_reset_the_pool_completed(temp_db, monkeypatch)
     monkeypatch.setattr(pool_limits, "_rest_by_reading", lambda sid, ending, from_row: completed)
     monkeypatch.setattr(pool_limits, "limit_continues", lambda sid: False)
     monkeypatch.setattr(chat_reload, "may_continue_after_limit", lambda cid, person: True)
-    monkeypatch.setattr("core.session.session_state.broadcast_chat_frame", lambda cid, f: None)
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: None)
     await pool_limits.terminal_limit(isess, bare)
     assert isess.limit_mark.until == pool_limits._iso_epoch(completed.resets_at)
     assert isess.limit_mark.ending == completed and ended == [completed]
@@ -1984,8 +2042,8 @@ def test_a_terminal_with_no_mark_reads_its_accounts_window_rest_as_its_limit(res
     assert ending.reason == turn_ending.LIMIT and ending.window == "seven_day"
     assert pool_limits._iso_epoch(ending.resets_at) == pytest.approx(until, abs=1)
     term._prompt_queue.append({"text": "a result", "source": "delegate_result"})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         assert term._prompt_gates_blocked() == "at_limit"
 
 
@@ -2043,8 +2101,8 @@ def test_an_open_limit_menu_gets_one_escape_before_the_continuation_is_typed():
     term = _driven(_terminal(False, 0.0), written)
     term._limit_menu = True
     term._prompt_queue.append({"text": "go on", "source": ACCOUNT_LIMIT_SOURCE})
-    with patch("core.session.session_state.get_subagent_registry", return_value=MagicMock(has_pending=False)), \
-            patch("core.session.session_state._session_permission_requests", {}):
+    with patched_state("get_subagent_registry", MagicMock(return_value=MagicMock(has_pending=False))), \
+            patched_state("_session_permission_requests", {}):
         asyncio.run(term._try_drain_prompt_queue())
         assert written == [b"\x1b"] and len(term._prompt_queue) == 1
         asyncio.run(term._try_drain_prompt_queue())
@@ -2076,7 +2134,7 @@ async def test_a_terminal_with_no_account_to_move_to_gets_the_card_and_waits_for
     monkeypatch.setattr(pool_limits, "limit_continues", lambda sid: False)
     monkeypatch.setattr(chat_reload, "may_continue_after_limit", lambda cid, person: True)
     frames: list = []
-    monkeypatch.setattr("core.session.session_state.broadcast_chat_frame", lambda cid, f: frames.append(f))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: frames.append(f))
     await pool_limits.terminal_limit(isess, _FABLE_LIMIT)
     rows = [r for r in temp_db.get_chat_messages(isess.chat_id) if "turn_ended" in (r.get("event_data") or "")]
     assert len(rows) == 1 and frames and frames[0]["reason"] == "limit"
@@ -2098,7 +2156,7 @@ async def test_a_limits_row_a_person_typed_after_schedules_no_continuation(temp_
     monkeypatch.setattr(chat_reload, "may_continue_after_limit", lambda cid, person: True)
     scheduled: list = []
     monkeypatch.setattr(chat_reload, "schedule_for_limit", lambda cid, **kw: scheduled.append(cid) or True)
-    monkeypatch.setattr("core.session.session_state.broadcast_chat_frame", lambda cid, f: None)
+    set_state(monkeypatch, "broadcast_chat_frame", lambda cid, f: None)
     await pool_limits.terminal_limit(isess, _FABLE_LIMIT, closes=closes)
     rows = [r for r in temp_db.get_chat_messages(isess.chat_id) if "turn_ended" in (r.get("event_data") or "")]
     if closes:
@@ -2208,11 +2266,13 @@ def _reading(week: float, fable: float, *, opus: float | None = None):
 
 @pytest.fixture
 def _bound(monkeypatch):
-    from services.engines import pool_rests, pool_state
+    from services.engines import pool_rests, pool_state, subscription_windows
     monkeypatch.setattr(pool_limits, "_read_after_limit", lambda sub: None)
     monkeypatch.setattr(pool_limits, "schedule_rebalance", lambda why: None)
-    monkeypatch.setattr(pool_limits, "_queue_write", lambda *a, **kw: None)
-    monkeypatch.setattr(pool_rests, "_queue_write", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(pool_rests, "_queue_write", lambda *a, **kw: None)
+    monkeypatch.setattr(subscription_windows, "is_enabled", lambda: True)
+    monkeypatch.setattr(pool_limits.subscription_store, "get_subscription",
+                        lambda sub: {"id": sub, "layer": "claude-code-cli", "auth_type": "oauth"})
 
     def bind(sid, model):
         sp._session_subscriptions[sid] = "sub-m"
@@ -2224,6 +2284,8 @@ def _bound(monkeypatch):
             d.pop(k, None)
     for k in [k for k in sp._scoped_rests if k[0] == "sub-m"]:
         sp._scoped_rests.pop(k, None)
+    for k in [k for k in pool_rests._unexplained if k[0] == "sub-m"]:
+        pool_rests._unexplained.pop(k, None)
     for d in (pool_rests._throttled_until, pool_rests._window_rests):
         d.pop("sub-m", None)
     pool_rests._throttled_hard.discard("sub-m")
@@ -2251,12 +2313,17 @@ def test_a_full_week_rests_the_account(_bound, monkeypatch):
     assert sp._is_throttled("sub-m")
 
 
-def test_a_reading_that_does_not_explain_the_refusal_rests_the_account(_bound, monkeypatch):
-    """An Opus session refused while only Fable is full: the reading does not explain it."""
+def test_a_reading_that_does_not_explain_the_refusal_rests_that_model_alone(_bound, monkeypatch):
+    """An Opus session refused while only Fable is full: the reading does not explain it, so Opus rests for the
+    usual cooldown, marked unexplained, and the account and Fable do not."""
+    from services.engines import pool_rests
     _bound("s-m-opus", "claude-opus-5-5")
     monkeypatch.setattr(pool_limits, "_reading_of", lambda sub: _reading(82.0, 100.0, opus=40.0))
     pool_limits._rest_by_reading("s-m-opus", _OVERAGE, from_row=True)
-    assert sp._is_throttled("sub-m") and not sp._scoped_rests.get(("sub-m", "fable"))
+    assert not sp._is_throttled("sub-m") and not sp._scoped_rests.get(("sub-m", "fable"))
+    until, _at = sp._scoped_rests[("sub-m", "opus")]
+    assert 0 < until - time.time() <= pool_rests._THROTTLE_COOLDOWN_S + 1
+    assert ("sub-m", "opus") in pool_rests._unexplained
 
 
 def test_a_row_naming_a_window_its_reading_does_not_back_rests_no_longer_than_before(_bound, monkeypatch):
@@ -2269,6 +2336,19 @@ def test_a_row_naming_a_window_its_reading_does_not_back_rests_no_longer_than_be
                                     window="five_hour")
     pool_limits._rest_by_reading("s-m-forged", forged, from_row=True)
     assert 0 < pool_rests._throttled_until["sub-m"] - time.time() <= pool_rests._THROTTLE_COOLDOWN_S + 1
+
+
+def test_a_row_naming_a_models_window_costs_one_family_cooldown(_bound, monkeypatch):
+    """A row naming another model's window the reading does not back rests the session's own family for the
+    usual cooldown, never the account, never the family it names."""
+    from services.engines import pool_rests
+    _bound("s-m-forged-2", "claude-fable-5-2")
+    monkeypatch.setattr(pool_limits, "_reading_of", lambda sub: _reading(30.0, 30.0, opus=30.0))
+    forged = turn_ending.TurnEnding(reason=turn_ending.LIMIT, resets_at="2099-01-01T00:00:00+00:00",
+                                    window="scoped:opus")
+    pool_limits._rest_by_reading("s-m-forged-2", forged, from_row=True)
+    assert not sp._is_throttled("sub-m") and ("sub-m", "opus") not in sp._scoped_rests
+    assert 0 < sp._scoped_rests[("sub-m", "fable")][0] - time.time() <= pool_rests._THROTTLE_COOLDOWN_S + 1
 
 
 @pytest.mark.asyncio
@@ -2304,3 +2384,40 @@ async def test_both_doors_repair_a_refused_sign_in(monkeypatch):
     InteractiveTurnMixin._after_ending(terminal, other, closes=True)
     assert asked == ["s-pump", "s-term"]
 
+
+def test_a_continuation_keeps_the_role_its_session_was_built_at(monkeypatch):
+    """Its asker carries its session's cap, and after a restart its row's."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    armed: list[str] = []
+    monkeypatch.setattr(chat_reload, "_arm", lambda chat_id, asker, *a, **kw: armed.append(asker.cap))
+    monkeypatch.setitem(session_state._session_security, "s-capped", SecurityContext(
+        role="editor", username="alice", agent="a1", is_admin_agent=False, role_cap="editor"))
+    assert chat_reload.schedule_for_limit("c-cap", person="alice", session_id="s-capped", old_sub="sub-a",
+                                          in_place=False)
+    assert chat_reload.schedule_for_limit("c-cap-2", person="alice", session_id="s-gone", old_sub="sub-a",
+                                          in_place=False, cap="editor")
+    assert armed == ["editor", "editor"]
+
+
+def test_a_capped_continuation_resumes_at_its_cap_through_the_waiter(monkeypatch):
+    """Through the real waiter: an asker that keeps a cap reaches its resume
+    with that cap and a standing no higher, whatever the person's own role."""
+    _started_world(monkeypatch)
+    monkeypatch.setattr("auth.providers.effective_role_of", lambda sub, agent: "admin")
+    seen: list[tuple] = []
+
+    async def _resume(chat_, asker, reason, switched=None, *, limit=None, terminal=False):
+        seen.append((asker.cap, asker.role, asker.platform_admin))
+    monkeypatch.setattr(chat_reload, "_resume", _resume)
+
+    async def _go():
+        chat_reload._arm("c-st", chat_reload.chat_move.Asker(sub="alice", role="", platform_admin=False, cap="editor"),
+                         "", {}, ("", 0), None, 60.0,
+                         limit=chat_reload._Limit("s-st", "sub-a", False, told=True, since=0))
+        for _ in range(200):
+            if seen:
+                return
+            await asyncio.sleep(0.01)
+    asyncio.run(_go())
+    assert seen == [("editor", "editor", False)]

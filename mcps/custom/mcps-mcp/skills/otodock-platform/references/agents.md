@@ -9,7 +9,9 @@ agent (the Personal Assistant); the rest are created or installed.
 
 ## The folder model (what agents and users see)
 
-- `config/agent.md` — the persona, loaded first into every session. `config/context/`
+- `config/agent.md` — the persona, loaded first into every session. A community agent
+  reads the community's text first, read only, then `agent.md`, which wins where they
+  differ (Configuration → Persona). `config/context/`
   — markdown auto-loaded into every conversation. `config/user-setup.md` — optional
   per-user onboarding. `config/checks/` — the agent's checks (automation.md). The whole
   `config/` tree is **manager-only**.
@@ -27,7 +29,9 @@ agent (the Personal Assistant); the rest are created or installed.
 Per-agent roles map onto the folders: **viewer** = own space RW, everything else RO;
 **contributor** = + shared workspace RW (files only — never agent-scope tasks, triggers,
 delegation, shared apps or shared memory writes); **editor** = the same files, plus acting
-as the agent; **manager** = + knowledge and config RW.
+as the agent; **manager** = + knowledge and config RW. A person removed from an agent
+sees none of its chats, their own included. Nothing is deleted, and the chats come back
+when an admin adds the person again.
 
 ## Visibility & workspace modes (Agent Settings → Configuration, manager)
 
@@ -69,9 +73,8 @@ artifact lives: company-management.md "Setting a team up".
   **Only allow local models** limits that engine to a local model server. Pick a
   **Default Model** (or Auto), a **Default Session Mode** (headless vs interactive
   terminal), and a **Default Effort** (thinking depth).
-- **Auto** (no pinned model) runs the engine's own default, chosen by tier: Claude Opus
-  5.5 on Claude Code, GPT-6.2 Sol on Codex, Sonnet 5.5 on Direct LLM. A pin on a retired
-  model runs on its successor.
+- **Auto** (no pinned model) runs the engine's own default, chosen by tier (setup.md
+  "Connecting AI engines" names them). A pin on a retired model runs on its successor.
 - A message typed while the agent works reaches the turn at its next tool step, on
   every engine, on a paired machine and in a delegated worker too. When the turn cannot take it (a turn that is ending) it
   waits as a bubble with a dashed edge labelled "queued" at the end of the conversation: the waiting
@@ -79,7 +82,16 @@ artifact lives: company-management.md "Setting a team up".
   they survive a chat switch, a closed tab and a restart, and they go out together as
   the next turn, in order. The x on a waiting message takes it back (its author, or an
   admin); Edit returns it to the composer with its photos and files. A failed or
-  stopped turn hands the waiting messages back to their authors.
+  stopped turn hands the waiting messages back to their authors. In a chat several
+  people use (any chat of a Shared only agent, or an agent's shared chat), the agent
+  works for one person at a time, from the start of its reply to its end. Until it has
+  finished only that person sends, answers its cards and changes how the chat runs.
+  Everyone else reads "<name> is working in this chat. Please wait until the agent has
+  finished." and their message is refused, never queued. A manager of the agent may
+  stop it but not write into it. When the agent works on its own, only the person who
+  set that work up may write, and their message waits until it has finished. While the
+  agent works there, nobody takes back another person's waiting message, an admin
+  included.
 - A turn that ends short shows a card that says why: the model declined it, the usage
   limit was reached, the engine reported an error or its process exited, it stayed
   silent past the ceiling (10 minutes with no tool running, `TURN_SILENCE_S`), or its
@@ -90,9 +102,12 @@ artifact lives: company-management.md "Setting a team up".
   told what came with it. When nothing of the turn ran (an error, an exit, a silence or a
   lost machine), or the message met a stopped engine, the card offers **Send
   again**, which sends that turn's messages again as a new turn. A decline, a usage limit
-  and a restart that cut nothing offer no button. The agent then sees the answer so far
-  but not the tools it called, so after either button a tool the turn already ran can run
-  a second time.
+  and a restart that cut nothing offer no button. Both buttons show only to a person who
+  may send in that chat. After an exit, a silence or a lost machine, **Resume** also tells
+  the agent what started the turn, its answer so far and the newest twenty steps. Each
+  step is marked finished, failed or with no answer. A step with no answer may have run
+  already, so it can run a second time. Where the chat's history cannot say what was
+  stopped, the agent is told less.
 - When the platform restarts, a chat whose turn it cut goes on by itself. It shows a row
   "Continued after a restart" with the platform's words to the agent: the turn was cut,
   nothing runs again for it, and a tool call with no answer may have finished, so it
@@ -101,10 +116,13 @@ artifact lives: company-management.md "Setting a team up".
   is told the turn before it was cut.
   A chat does not go on by itself after a restore, after more than a day down, after three
   continues in a row with no message from a person (or six in a day), or when its person
-  no longer holds the agent. The first start on 2.0 after an older release is the same.
+  no longer holds the agent.
   The chat then shows a card: "The reply was cut short when the platform restarted. Send a
   message to continue." **Resume** is on it when the turn had started. A call, a spoken
   conversation and a meeting do not continue. They end.
+- A long tool call, such as a video, runs on as a job. The chat's status bar shows "1 Job"
+  with its progress, and **Cancel** there is for the person it runs for, whoever set up the
+  agent's own work, or a manager.
 - While OtoDock updates, a line above the message box reads "OtoDock is updating. Messages
   you send now go out when it is back." A message in an existing chat waits as a queued
   bubble ("OtoDock is updating. Your message goes out when it is back.") and goes out by
@@ -128,10 +146,8 @@ artifact lives: company-management.md "Setting a team up".
     ask for changes, or cancel. This works the same on Claude Code and Codex.
   On Codex the shell has no network inside Codex's own sandbox in Ask and Auto. A
   command that needs a host (`git push`, `gh`, `curl`) fails there once, and Codex asks
-  to run it again outside. In Ask that is a second card (a third when the command's
-  quoting differs). In Auto, Codex's reviewer judges it, in a terminal too. In a Codex
-  terminal in Ask, the terminal's own prompt asks. Don't Ask has no such sandbox, and
-  neither has Ask on a machine paired with full access.
+  to run it again outside: in Ask a second card, in Auto Codex's reviewer. Don't Ask has
+  no such sandbox, and neither has Ask on a machine paired with full access.
   A question the agent asks ends its turn, on Claude Code and Codex: the notice reads
   "<agent> needs your input", and the person's next message is the answer.
   Tools follow their own labels. A tool marked as only reading runs without asking, in
@@ -179,7 +195,7 @@ artifact lives: company-management.md "Setting a team up".
 Two switches gate every tool: **authorized** (admin — installed/configured platform level,
 sometimes via per-agent instances) and **enabled** (manager — Agent Settings → MCPs). Core
 tools (memory, tasks, delegation, triggers, notifications, meetings, display and apps,
-checks (for agents created since 1.7), files/documents, self-config, catalog browser) are
+checks, files/documents, self-config, catalog browser) are
 on by default; optional and community tools are enabled per agent. Agents can list what's
 available and either enable directly (when the manager asks and it's allowed) or file an
 admin request. Integrations (GitHub, Notion, and more as the catalog grows) connect per
@@ -210,22 +226,28 @@ Accounts, and the token is added to the server's calls in transit, never handed 
 session or a machine. An admin sees the registration on **Admin → MCP Servers** and can
 **Forget** it. A connected GitHub account works in `git` and `gh` without the agent
 seeing its token, and a push of any size works. On a paired macOS or Windows computer,
-`git` and `gh` still get the token itself, for each command.
+`git` and `gh` still get the token itself, for each command. When a tool's server refuses
+its key or account, the chat shows "A tool could not sign in" with who can fix it.
 **GitHub reach**: beneath each of the agent's GitHub accounts on Agent Settings → MCPs,
 the person who added it picks the repositories the agent reaches through it and **Read
 only** *(manager)*. That reach holds for the agent's own work: its agent-scope tasks, triggers,
 delegated runs and calls, and a Shared only agent's chats. A person's own chats use their
 own GitHub account: on their account card under User Settings → Integrations each person
 picks the repositories and **Read only** for an agent, and an account they never narrowed
-reaches everything it can. OtoDock refuses a GitHub tool call, a `git` command or a `gh`
+reaches everything it can. A change cuts a reply that runs, and the chat reads "What this
+agent may do on GitHub changed. This chat uses the new setting from your next message."
+Events from repositories outside the list do not reach the agent.
+OtoDock refuses a GitHub tool call, a `git` command or a `gh`
 command that goes past the reach, and a `gh` command is judged by every repository it
-reaches. A GraphQL request is held to Read only, never to the repository list. A token
+reaches. A GraphQL request is held to Read only, never to the repository list. On an
+account of OtoDock's GitHub App, GitHub itself holds a list of one owner's repositories
+for `git` and `gh` where it can, GraphQL included. A token
 or GitHub sign-in account has no list, only Read only.
 
 **SSH hosts**: an admin adds each host (name, address, port, user, key) as an instance
 of the **SSH** MCP under Admin → MCP Servers and gives it to agents. The agent's
 managers and editors then reach it from the shell, as the user the admin set, wherever
-their chat runs. That is the platform, an admin machine or their own paired computer,
+their chat runs, and so does work that runs as the agent. That is the platform, an admin machine or their own paired computer,
 Windows included. The agent never holds the key: OtoDock signs each login itself.
 Viewers and contributors never get it.
 
@@ -240,13 +262,17 @@ the default). Per-agent enablement lives on **Agent Settings → Skills** *(mana
 Packages bundling executable scripts carry a "bundles scripts" badge. A skill may be
 meant for one tier (manager, editor or contributor and up); a person below it does not
 get it in their sessions. `mcp-authoring`, for packaging an MCP, is for editors and up.
+Once a week a community skill takes a new version by itself when only its text changed
+(the **Skills** box under Setup → System Settings → Automatic updates). Any other version
+waits for an admin, and so does one that makes the skill load in every chat or whose text
+runs a command by itself.
 
 ## External identities: a support agent (Agent Settings → Configuration, manager)
 
 An external identity is anyone who reaches the agent and is not a member: a caller on its
 phone line, a visitor of an app shared by link. A caller gets nothing until a manager picks
 it on the **External identities** card. An agent sets itself up for them in a chat, with
-`get_outside_people` first and then `set_outside_people`, which asks a manager on its card
+`get_outside_people` first and then `set_outside_people`, which puts a card in the chat for a manager to press
 before anything changes. In this order:
 
 1. **What callers may read.** Propose a knowledge folder for them (`add_folders`), such as
@@ -262,15 +288,15 @@ before anything changes. In this order:
    one more model run per call; a lighter model can be set.
 5. **An app for what callers should do** (book a time, check an order). Build it with the
    `app-authoring` skill: each thing a caller may do is an exported method floored
-   `"external"`, and the app names no workspace folder, and every knowledge folder it reads
-   is one added in step 1. Then add it (`add_apps`). The agent uses it in a call through its
+   `"external"`, and the app's manifest lists what external identities may use: an app
+   without the list serves them nothing. Then add it (`add_apps`). The agent uses it in a call through its
    `use_app` tool, and nothing else of the app.
 6. **The phone route** is an admin's (Setup → Phone): per caller, a route tied to a person,
    or the agent itself for a team line. Say which one the job needs.
 
 A link shared from an app's menu is made from that menu. Its visitors are external identities
-too: they press only buttons floored `"external"`, and the app reads only the knowledge folders
-added here.
+too: they press only buttons floored `"external"`, and a folder app serves them only what its
+list names.
 
 ## Creating agents (platform creators and admins)
 
@@ -281,8 +307,8 @@ Three paths from the **Agents** page:
    NOT capability lists (tools document themselves) and NOT day-to-day facts (that's
    memory). While a persona is empty, managers get an in-chat reminder.
 2. **Browse Community** — ready-made agent templates with tools, skills, starter tasks,
-   onboarding, apps (shared, or one personal copy per member, one of which can be the
-   agent's setup page) and checks, approved once on the install dialog — an admin's
+   onboarding, apps from the community catalog (shared, or one personal copy per member,
+   one of which can be the agent's setup page) and checks, approved once on the install dialog — an admin's
    consent covers every member's copy, a creator's the shared apps and their own copy
    (members approve theirs); a personal copy that acts as the member is always that
    member's own approval. Missing admin pieces (tool instances, skill packages) become
@@ -290,14 +316,24 @@ Three paths from the **Agents** page:
    installed agent's template, the card and the agent's Configuration section offer **Update**
    *(any manager of that agent, whatever their platform role — an admin manages every
    agent; an update also switches on the core tools the platform gained since the
-   install)*: what nobody changed is replaced, what a manager edited is kept with the
-   new version stored beside it ("Take the new version" per piece), new pieces are
-   added, and what a manager removed or
+   install)*: what nobody changed is updated, what a manager edited is not updated, and
+   its new version is stored beside it ("Update this file" per piece), new pieces
+   are added, and what a manager removed or
    disabled since the install (a task, a check, a context file, an MCP, a hidden app
-   copy) stays that way — the report lists it as left out. An agent made by "Ask an
-   agent" never updates.
-   Browse Community lists departments and agents in one list, with **All**,
-   **Departments** and **Agents** above it. A department installs several agents as one
+   copy) stays that way — the report lists it as left out. An update never writes
+   `agent.md`, but for an older agent's first one. An agent made by "Ask an agent" never updates. A community agent also takes
+   a new version by itself every week: the same update, with nobody's yes. An older agent
+   whose community text still sits inside `agent.md` waits for a manager's first update.
+   That update moves the text out and keeps what the managers wrote. What someone changed stays; a check
+   takes its new text and keeps its state. An app release that changes more than its
+   page, and a check's version that changes what it runs or reaches, wait for a
+   manager. A new tool a manager could turn on is turned on; any other is asked of
+   an admin once. The agent's managers get one notice of what arrived. A manager turns it
+   off for one agent with **Update this agent automatically** (Configuration, Persona)
+   *(manager)*, an admin for every agent with **Agents** under Automatic updates
+   *(admin)*.
+   Browse Community lists departments, agents and apps in one list, with **All**,
+   **Departments**, **Agents** and **Apps** above it. A department installs several agents as one
    team in one step, each at its level, the head's library shared and the schedules
    paused (company-management.md). Each card shows a short text and highlights. An
    agent's card names its apps and says "Part of the <department> department." when a
@@ -341,11 +377,13 @@ LLM chat always runs on the platform. A pick asks for confirmation, then
 moves the chat, and the icon shows the copy's progress. The chat keeps its memory when
 both places are online. When the current place is offline it continues there from a
 summary of the conversation. Working files stay where they are. A move is refused while
-a turn runs, so finish or stop the turn first. When the computer a chat was moved to is
+a turn runs or the agent still runs background work in the chat, so finish or stop it
+first. When the computer a chat was moved to is
 offline, the chat runs where the agent usually runs, and a notice above the message box
 says so (its × closes it). On a new chat the same menu picks where
 it starts, before the first message. A person can also ask the agent to move the chat.
-Its `move_chat` tool lists the places, the move happens when the agent's turn ends, and
+Its `move_chat` tool lists the places, the move happens when the agent's turn and its
+background work have ended, and
 the agent then continues on the new place by itself. If the platform restarts before the
 turn ends, the chat stays where it was and says "The chat did not move: the platform
 restarted. Ask again."

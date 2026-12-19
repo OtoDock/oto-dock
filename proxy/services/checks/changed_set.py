@@ -1,4 +1,4 @@
-"""The changed set (CHECKS.md "Conditions"): what the turn touched, from the
+"""The changed set: what the turn touched, from the
 tool record the platform kept (``session_events.tool_records``) — the paths
 in their tree-relative form, their kinds, the events the commands and the
 tool calls stand for, the places — plus the request and the result. One
@@ -31,7 +31,7 @@ _TREE_HEADS = layout.FILE_HEADS
 
 @dataclass
 class Target:
-    """The judged session, resolved once per turn (CHECKS.md "One handler")."""
+    """The judged session, resolved once per turn."""
     session_id: str
     kind: str                   # chats | tasks | delegations
     agent: str
@@ -158,6 +158,12 @@ async def _remote_git_root(machine_id: str, native_path: str, agent: str, cache:
     return ""
 
 
+def _command_events(records: list) -> list[set[str]]:
+    """The events of each record's command. Blocking (a pattern search a
+    record, up to a session's whole list): ``build`` calls it in a thread."""
+    return [classify.classify_command(rec.command) if rec.command else set() for rec in records]
+
+
 async def build(target: Target, records: list, *, check_name: str, round_no: int,
                 request: str, result: str) -> dict:
     """The changed set of one turn for one check."""
@@ -169,21 +175,25 @@ async def build(target: Target, records: list, *, check_name: str, round_no: int
     tools: list[dict] = []
     git_roots: list[str] = []
     remote_cache: dict = {}
-    for rec in records:
-        writes = tool_roles.writes(rec.tool_name)  # a write or a delete, by role
-        cmd_events = classify.classify_command(rec.command) if rec.command else set()
-        events |= cmd_events
-        events |= classify.classify_tool(rec.tool_name)
+    command_events = await asyncio.to_thread(_command_events, records)
+    for rec, cmd_events in zip(records, command_events, strict=True):
         tools.append({
             "name": rec.tool_name,
             **({"command": rec.command} if rec.command else {}),
             "paths": list(rec.paths), "is_error": bool(rec.is_error),
         })
+        if rec.is_error and not rec.command:
+            # A failed call changed nothing; a failed shell command may have
+            # written files before it failed, so its record stays.
+            continue
+        writes = tool_roles.writes(rec.tool_name)  # a write or a delete, by role
+        events |= cmd_events
+        events |= classify.classify_tool(rec.tool_name)
         for raw in rec.paths:
             if raw in seen or len(paths) >= MAX_PATHS:
                 continue
             seen.add(raw)
-            rel = _relative_of(raw, target.security)
+            rel = await asyncio.to_thread(_relative_of, raw, target.security)
             entry = {"path": raw, "relative": rel or None, "kind": classify.classify_path(raw),
                      "tool": rec.tool_name, "writes": writes}
             paths.append(entry)
@@ -229,7 +239,7 @@ async def build(target: Target, records: list, *, check_name: str, round_no: int
 
 
 def condition_matches(condition: dict, changed: dict) -> bool:
-    """CHECKS.md "Conditions": no condition = any file written or any
+    """Conditions: no condition = any file written or any
     event; ``always`` = every turn; kinds, events, places, globs and command
     patterns each narrow it (all named facets must hold; within a facet any
     entry matches)."""

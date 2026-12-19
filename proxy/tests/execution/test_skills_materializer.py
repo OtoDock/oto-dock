@@ -1,10 +1,10 @@
 """skills_materializer — projection of on-demand skills into CLI config dirs.
 
-Pins the audit-hardened reconciliation protocol:
-identical-set computation is covered in test_skills_for_agent; here we
-pin the filesystem behavior — staging+swap, digest-based tamper repair,
-quarantine-not-delete, dot-entry immunity (Codex .system), legacy flat-file
-synthesis, frontmatter scrub on the materialization path, and fail-soft.
+Pins the reconciliation protocol: identical-set computation is covered in
+test_skills_for_agent; here we pin the filesystem behavior — staging+swap,
+digest-based tamper repair, quarantine-not-delete, dot-entry immunity
+(Codex .system), legacy flat-file synthesis, frontmatter scrub on the
+materialization path, and fail-soft.
 """
 
 from __future__ import annotations
@@ -404,3 +404,65 @@ def test_staging_debris_that_is_a_link_is_removed_not_followed(tmp_path):
 
     assert not (cfg / "skills" / ".staging-old").is_symlink()
     assert (outside / "file").read_text() == "x"
+
+
+# --- the archive an outside agent fetches (``skill_archive``) ---------------
+
+def _skill_folder(tmp_path) -> Path:
+    folder = tmp_path / "mcps" / "custom" / "pkg" / "skills" / "pdf-tricks"
+    (folder / "references").mkdir(parents=True)
+    (folder / "SKILL.md").write_text(FOLDER_SKILL)
+    (folder / "references" / "notes.md").write_text("reference body")
+    (folder / "run.sh").write_text("#!/bin/sh\n")
+    (folder / "run.sh").chmod(0o755)
+    return folder
+
+
+def _members(data: bytes) -> dict[str, tuple[bytes, int]]:
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return {i.filename: (zf.read(i), (i.external_attr >> 16) & 0o777) for i in zf.infolist()}
+
+
+def test_the_archive_holds_what_the_builder_writes_for_a_session(tmp_path):
+    import os
+    folder = _skill_folder(tmp_path)
+    (folder / ".hidden").write_text("dot file")
+    (folder / sm._MARKER_NAME).write_text("{}")
+    os.mkfifo(folder / "pipe")
+    built = tmp_path / "built"
+    built.mkdir()
+    sm.build_skill_folder(folder / "SKILL.md", built, "pdf-tricks")
+    want = {f"pdf-tricks/{p.relative_to(built / 'pdf-tricks').as_posix()}": (p.read_bytes(), p.stat().st_mode & 0o777)
+            for p in (built / "pdf-tricks").rglob("*") if p.is_file()}
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    got = _members(sm.skill_archive(folder, scratch))
+    assert got == want
+    assert "allowed-tools" not in got["pdf-tricks/SKILL.md"][0].decode()
+    assert got["pdf-tricks/run.sh"][1] == 0o755 and "pdf-tricks/.hidden" in got
+    assert f"pdf-tricks/{sm._MARKER_NAME}" not in got and "pdf-tricks/pipe" not in got
+    assert list(scratch.iterdir()) == [], "the copy is removed after the archive"
+
+
+def test_the_archive_refuses_a_link_and_a_folder_past_the_cap(tmp_path, monkeypatch):
+    folder = _skill_folder(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    (folder / "references" / "elsewhere").symlink_to(tmp_path)
+    with pytest.raises(sm.ArchiveRefused):
+        sm.skill_archive(folder, scratch)
+    assert list(scratch.iterdir()) == [], "a refused archive leaves no copy"
+    (folder / "references" / "elsewhere").unlink()
+    # The whole folder past the cap, each file under it; then SKILL.md itself.
+    cap = len(FOLDER_SKILL.encode()) + 1
+    (folder / "references" / "notes.md").write_text("x" * cap)
+    monkeypatch.setattr(sm, "_MAX_SKILL_BYTES", cap)
+    with pytest.raises(sm.ArchiveRefused, match="larger than"):
+        sm.skill_archive(folder, scratch)
+    monkeypatch.setattr(sm, "_MAX_SKILL_BYTES", 40)
+    with pytest.raises(sm.ArchiveRefused, match="SKILL.md is larger"):
+        sm.skill_archive(folder, scratch)
+    assert list(scratch.iterdir()) == []
+

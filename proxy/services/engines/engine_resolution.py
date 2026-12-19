@@ -385,7 +385,7 @@ def _candidate(agent_row: dict, path: str, holdings: Holdings, catalog: EngineCa
         return ""
 
     import config as app_config
-    pinned = app_config.live_model_id(str(agent_row.get("default_model") or ""))
+    pinned = app_config.live_model_id(str(agent_row.get("default_model") or ""), path)
     if pinned:
         for row in rows:
             if row.model_id == pinned:
@@ -492,6 +492,35 @@ def resolve_session_engine(agent_name: str, user_sub: str) -> Resolution:
     return resolve_for_person(
         agent_row, person_holdings(user_sub, engines), engine_catalog(engines),
     )
+
+
+@dataclass(frozen=True)
+class Work:
+    """The engine and model work set up for later runs on (``engine_of_work``):
+    ``held`` False when it was set up for a person who holds no engine there,
+    whose start the shared accounts then refuse with the sentence that names
+    what to connect."""
+    engine: str
+    model: str
+    held: bool
+
+
+def engine_of_work(agent_name: str, person: str | None) -> Work:
+    """The engine of work set up for ``person`` (a task's run, a meeting's
+    participant, a pre-warm): that person's own AI engine on the agent, the
+    one ``resolve_session_engine`` gives a session of theirs, with its model;
+    the agent's default engine for the agent's own work (no person) and for a
+    person who holds nothing there. The person is the one who pays
+    (``core/config/spender.py``), so the payer and the engine never part."""
+    from storage.agents import agent_store
+    default = str((agent_store.get_agent(agent_name) or {}).get("execution_path")
+                  or DEFAULT_EXECUTION_PATH)
+    if not person:
+        return Work(default, "", True)
+    resolved = resolve_session_engine(agent_name, person)
+    if resolved.execution_path:
+        return Work(resolved.execution_path, resolved.model, True)
+    return Work(default, "", False)
 
 
 def resolve_many(agent_rows: list[dict], user_sub: str, *, remember: bool = False) -> dict[str, Resolution]:

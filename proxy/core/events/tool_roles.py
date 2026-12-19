@@ -87,6 +87,7 @@ ROLES: tuple[str, ...] = (
 COMMAND = "command"          # a shell command
 FILE_PATH = "file_path"      # one file
 SEARCH_PATH = "path"         # an optional directory to search under
+GLOB_PATTERN = "pattern"     # a glob's own pattern, which can name a place of its own
 PATCH = "patch"              # a patch text naming its files
 URL = "url"
 QUERY = "query"
@@ -103,6 +104,7 @@ PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     COMMAND: ("command",),
     FILE_PATH: ("file_path", "notebook_path"),
     SEARCH_PATH: ("path",),
+    GLOB_PATTERN: ("pattern",),
     PATCH: ("command", "patch", "input", "patch_text"),
     URL: ("url",),
     QUERY: ("query",),
@@ -283,6 +285,15 @@ def payload_value(name: str, tool_input) -> str:
     or ``""`` (no payload, no such key, not a string)."""
     key = payload_key(name, tool_input)
     return tool_input[key] if key else ""
+
+
+def glob_pattern(name: str, tool_input) -> str:
+    """A glob tool's pattern, read as a payload of its own (a search tool's
+    ``pattern`` is a regular expression, never a place), or ``""``."""
+    if role_of(name) != GLOB or not isinstance(tool_input, dict):
+        return ""
+    value = tool_input.get(PAYLOAD_KEYS[GLOB_PATTERN][0])
+    return value if isinstance(value, str) else ""
 
 
 def carries_command(tool_input) -> bool:

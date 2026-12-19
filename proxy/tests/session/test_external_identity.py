@@ -192,3 +192,24 @@ class TestTheScratchFolders:
         os.utime(missing, (old, old))
         ei.touch_home(str(missing))
         assert missing.stat().st_mtime > old
+
+
+@pytest.mark.parametrize("named_by", ["link", "real place"])
+def test_a_home_is_made_touched_and_pruned_when_the_agents_folder_itself_is_a_link(tmp_path, monkeypatch, named_by):
+    """The operator moved the whole agents folder and left a link in its
+    place: an outside caller's home is made, touched and pruned beneath the
+    agent's real folder, whichever form the path is named in."""
+    import os
+    real = tmp_path / "disk2" / "agents"
+    (real / "pa").mkdir(parents=True)
+    agents = tmp_path / "agents"
+    agents.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(config, "AGENTS_DIR", agents)
+    agent_dir = agents / "pa" if named_by == "link" else real / "pa"
+    home = ei.scratch_home(agent_dir, ei.PHONE, SID)
+    made = real / "pa" / ei.EXTERNALS_DIRNAME / ei.PHONE / ei.EPHEMERAL_DIRNAME / SID
+    assert made.is_dir()
+    os.utime(made, (1_000_000, 1_000_000))
+    ei.touch_home(str(home))
+    assert made.stat().st_mtime > 1_000_000
+    assert ei.prune_ephemeral(home) is True and not made.exists()

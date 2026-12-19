@@ -13,14 +13,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import psycopg
 
 from core.background import spawn
 from core.events import turn_ending
 from core.session.interactive_common import (
-    _MIDTURN_TAIL_S,
     _TITLE_EARLY_TIMER_S,
     MIN_TURN_S,
     _batch_listeners,
@@ -28,9 +27,6 @@ from core.session.interactive_common import (
 from core.session.interactive_output import InteractiveOutputMixin
 from core.session.transcript_tailer import leaves_turn_open
 from ws import chat_phase, wire_events as wire
-
-if TYPE_CHECKING:
-    from core.remote.remote_pty import RemotePtyProcess
 
 logger = logging.getLogger("otodock.interactive")
 
@@ -77,16 +73,20 @@ class LimitMark:
 
 async def write_turn_ended_card(chat_id: str, ending: turn_ending.TurnEnding, *, label: str) -> bool:
     """A terminal chat's card for a turn that ended other than by its result
-    (the pump's own block for ``ending``), as one row of the chat and a frame
-    to its open tabs: the limit's (``TerminalLimitSide.show_card``) and the
-    memory guard's (``interactive_session._note_memory_end``). The card is a
-    courtesy: a row that fails is a warning, and False tells the caller no
-    card was written."""
-    from core.events import chat_writer
+    (the pump's own block for ``ending``): the limit's
+    (``TerminalLimitSide.show_card``) and the memory guard's
+    (``interactive_session._note_memory_end``), through ``write_card``."""
     from core.events.stream_pump import turn_ended_block
+    return await write_card(chat_id, turn_ended_block(ending), label=label)
+
+
+async def write_card(chat_id: str, block: dict, *, label: str) -> bool:
+    """A terminal chat's ``system`` card, as one row of the chat and a frame
+    to its open tabs. The card is a courtesy: a row that fails is a warning,
+    and False tells the caller no card was written."""
+    from core.events import chat_writer
     from core.session.session_state import broadcast_chat_frame
     from storage import database as task_store
-    block = turn_ended_block(ending)
     try:
         await chat_writer.submit(chat_id, functools.partial(
             task_store.add_chat_message, chat_id, "event", "",
@@ -154,13 +154,10 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
     _composer_dirty: Any
     _dirty_at_park: Any
     _held_enter_at: Any
-    _midturn_tail_handle: Any
-    _midturn_tail_task: Any
     _native_park_pinged: Any
     _park_seq: Any
     _parked_at: Any
     _question_parked: Any
-    _resume_tail_handle: Any
     _tail_handle: Any
     _title_armed: Any
     _title_chars: Any
@@ -229,14 +226,7 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
             self._park_seq += 1
             self._dirty_at_park = (self._composer_dirty, self._composer_dirty_at)
             return
-        held, self._held_enter_at = self._held_enter_at, None
-        if (held is not None and self.alive and not self.otodock_attached
-                and self._composer_dirty and self._composer_dirty_at == held):
-            cast("RemotePtyProcess", self.pty).write(b"\r")
-            self._composer_dirty = False
-            self._schedule_submit_tails()
-            logger.info("interactive %s: pressed the Enter held for a dialog",
-                        self.session_id[:8])
+        self._press_held_enter()
         if self._prompt_queue and not (self._closing or self._closed):
             spawn(self._try_drain_prompt_queue(),
                   name="try_drain_prompt_queue", owner="interactive_session")
@@ -249,11 +239,9 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         ``last_response_at`` stamped), hold composer sends and injections
         (``_question_parked``) and fire the "needs your input" ping. The
         transcript fold (``question_pending``) does the same once the CLI
-        journals the ``tool_use`` line — but Claude writes that line late in
-        some runs (T1, 2.1.263, 2026-09-10: two of three plan approvals
-        journaled while the dialog was open, one only with the answer; the
-        operator's live question journaled NOTHING of the reply until the
-        answer), and then the chat sat live for the whole dialog. The hook
+        journals the ``tool_use`` line — but Claude may write that line only
+        with the answer, and the chat would then show as working for the
+        whole dialog. The hook
         call is deterministic and precedes the dialog, so it is the primary
         trigger; the fold stays as the fallback and ``_native_park_pinged``
         keeps it from pinging the same dialog twice. The chat rows stay the
@@ -310,9 +298,11 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         was = self._turn_open
         self._turn_open = is_open
         if was and not is_open:
-            # No call of the ended turn waits on the person any more.
+            # No call of the ended turn waits on the person any more, and an
+            # Escape owed to it is not owed to the next one.
             from core.session.session_state import clear_terminal_asks
             clear_terminal_asks(self.session_id)
+            self._forget_escape()
         if is_open != was:
             self._note_activity(io=False)
             self._note_turn_row(is_open)
@@ -344,14 +334,7 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
                 self._title_timer_spent = True
                 self._title_timer = self._loop.call_later(
                     _TITLE_EARLY_TIMER_S, self._fire_title_timer)
-            # Mid-turn tail cycle (local): rows land as the turn produces them.
-            if not self.is_remote and self._midturn_tail_handle is None:
-                self._midturn_tail_handle = self._loop.call_later(
-                    _MIDTURN_TAIL_S, self._run_midturn_tail)
         else:
-            if self._midturn_tail_handle is not None:
-                self._midturn_tail_handle.cancel()
-                self._midturn_tail_handle = None
             self._turn_end_effects()
 
     def adopt_turn_token(self, token: str) -> None:
@@ -381,7 +364,7 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
             self._turn_token = uuid.uuid4().hex
             chat_writer.submit(self.chat_id, functools.partial(
                 _open_turn_row, self.chat_id, self._turn_token, self.session_id,
-                KIND_TERMINAL, "", ""), label="turn_open")
+                KIND_TERMINAL, "", "", getattr(self, "typed_by", "") or ""), label="turn_open")
         elif getattr(self, "_turn_token", ""):
             token, self._turn_token = self._turn_token, ""
             chat_writer.submit(self.chat_id, functools.partial(
@@ -397,7 +380,7 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         self._kick_prompt_queue_post_turn()
         # The platform's turn_end, as an OBSERVATION: on a terminal the CLI
         # drives the turn and the Stop hook is the one point that can hold it
-        # open, so the verdict is computed there (HOOKS.md); this call only
+        # open, so the verdict is computed there; this call only
         # records the end for the session's bookkeeping.
         try:
             from core.session import session_events
@@ -476,37 +459,15 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         (the tailer's line cursor skips already-seen lines). Also fires the
         interactive-task completion callback when the tailer reports turn-end."""
         self._tail_handle = None
+        self._run_submit_tail()
+
+    def _run_submit_tail(self) -> None:
+        """A submit's own tail: the debounce's timer, which may wait beside it,
+        stays the debounce's (and ``close``'s to cancel)."""
         if self._closed or not self.chat_id:
             return
         spawn(self._tail_and_maybe_complete(),
               name="tail_and_maybe_complete", owner="interactive_session")
-
-    def _run_resume_tail(self) -> None:
-        """Resume-check fired: read the transcript now. If the CLI resumed on
-        its own, the batch's ``user``/``tool_use`` signal reopens the turn
-        (live dot + Stop button back). Further output while STILL closed
-        re-arms via ``_fanout_output``; an open turn stops the cycle."""
-        self._resume_tail_handle = None
-        if self._closed or not self.chat_id or self._turn_open:
-            return
-        spawn(self._tail_and_maybe_complete(),
-              name="tail_and_maybe_complete", owner="interactive_session")
-
-    def _run_midturn_tail(self) -> None:
-        """Periodic mid-turn tail (local): persist the open turn's rows as they
-        land instead of at turn end. Re-arms itself while the turn stays open;
-        the close transition (or ``close()``) cancels the cycle. A beat is
-        skipped while the previous tail is still off-thread — the tailer's
-        line cursor plus row claim-keys make overlapping reads harmless, but
-        there is no point stacking them."""
-        self._midturn_tail_handle = None
-        if self._closed or not self.chat_id or not self._turn_open:
-            return
-        if self._midturn_tail_task is None or self._midturn_tail_task.done():
-            self._midturn_tail_task = self._loop.create_task(
-                self._tail_and_maybe_complete())
-        self._midturn_tail_handle = self._loop.call_later(
-            _MIDTURN_TAIL_S, self._run_midturn_tail)
 
     async def _tail_and_maybe_complete(self) -> None:
         """Tail off the loop, then — if the tailer reports a turn-end signal —
@@ -525,6 +486,23 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
             return
         self._fold_tail_result(result)
 
+    def _count_paid_calls(self, answers: list[dict]) -> None:
+        """The terminal's paid calls a batch answered, each counted by the one
+        rule a headless session's fee between turns takes
+        (``fees_between_turns.count_answer``), keyed by the session and the
+        call's id: a line read again, after a shrunk transcript or a restart,
+        counts nothing. Each carries who typed its line, the terminal's own
+        (``CallFacts.now``), and is counted on the terminal's own chat, so its
+        payer and its tool's account are read as the batch folds: the close
+        reads the last lines too, right before it lets them go."""
+        if not answers:
+            return
+        from core.events import fees_between_turns
+        for answer in answers:
+            fees_between_turns.count_answer(self.session_id, {
+                **answer, "once": True, "call_key": f"{self.session_id}:terminal:{answer['tool_id']}",
+                "typed_by": self.typed_by or ""}, chat_id=self.chat_id or "")
+
     def _fold_tail_result(self, result: dict, *, effects: bool = True) -> None:
         """One tail batch into the session: the turn-signal fold, the
         per-batch effects, then a turn end's completion (gated in
@@ -535,7 +513,13 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         folds here: the local tail, a machine's forwarded lines, the
         pre-inject tail and the 60 s sweep, which is a backstop for the turn's
         end only (``effects=False``: no page nudge, no batch listener)."""
+        self._count_paid_calls(result.get("paid_answers") or [])
         last_signal = result.get("last_signal")
+        if result.get("prompted"):
+            # The first prompt landed, also when its whole turn came in this
+            # batch and no open follows: a machine's does after an outage. An
+            # end alone may be the engine's own turn and proves nothing.
+            self._clear_cold_flush()
         ending = turn_ending.from_dict(result.get("ending"))
         # The row is the batch's last turn line, or a person typed after it.
         closes = ending is not None and last_signal == "end_turn"
@@ -752,6 +736,7 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
         earlier batch that failed to persist."""
         if self._closed or not self.chat_id or not lines:
             return
+        self._lines_at = time.monotonic()
         spawn(self._persist_forwarded_lines(list(lines), ack_offset),
               name="persist_forwarded_lines", owner="interactive_session")
 
@@ -767,6 +752,15 @@ class InteractiveTurnMixin(InteractiveOutputMixin):
                 "interactive %s: forwarded transcript persist failed", self.session_id[:8]
             )
             return
+        ending = turn_ending.from_dict(result.get("ending"))
+        if ending is not None and self.target:
+            # A paired computer's failed connection: the run and the callback
+            # name the computer (``computer_reach``).
+            from core.remote import computer_reach
+            from core.remote.satellite_connection import get_connection_manager
+            said = await computer_reach.on_computer(get_connection_manager(), self.target, ending)
+            if said is not ending:
+                result = {**result, "ending": said.as_dict()}
         self._fold_tail_result(result)
         if ack_offset is not None and self.target:
             from core.remote.satellite_connection import get_connection_manager
@@ -1002,13 +996,13 @@ def _terminal_model_job(chat_id: str, model: str, execution_path: str) -> bool:
     enabled on this engine among the agent's, and a local one where the
     agent allows only local models), so no later start refuses the row's
     model. True when the row changed."""
-    from core.session import session_kind
+    from core.session import visibility
     from services.engines import engine_resolution
     from storage import database as task_store
     from storage.agents import agent_store
     row = task_store.get_chat(chat_id) or {}
     if (not row or (row.get("model") or "") == model
-            or session_kind.of_chat(row) is not session_kind.DASHBOARD
+            or not visibility.runs_as_chat(row)
             or row.get("delegate_role") == "worker"
             or (row.get("execution_path") or execution_path) != execution_path):
         return False

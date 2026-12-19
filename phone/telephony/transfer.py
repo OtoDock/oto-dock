@@ -79,6 +79,36 @@ def dialable(number: str) -> str:
 _NUMBER_SHAPE = re.compile(r"\+?\d{2,20}")
 
 
+# The country codes of one and two digits (ITU-T E.164); every other code
+# has three. A log line keeps a number's country and its last two digits.
+_ONE_DIGIT_CODES = {"1", "7"}
+_TWO_DIGIT_CODES = {
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46",
+    "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
+    "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+}
+_MASK = "\u2022"
+
+
+def loggable_number(number: str | None) -> str:
+    """A phone number as a log line may name it: its country and its last two
+    digits, the rest masked (``+30•••••••67``), never the number whole (the
+    call record carries it). A number with no ``+`` keeps its last two digits
+    alone; an empty or withheld one reads "a withheld number"."""
+    text = (number or "").strip()
+    digits = re.sub(r"\D", "", text)
+    if not digits:
+        return "a withheld number"
+    if len(digits) <= 2:
+        return _MASK * len(digits)
+    if not text.startswith("+"):
+        return _MASK * (len(digits) - 2) + digits[-2:]
+    code = (digits[:1] if digits[:1] in _ONE_DIGIT_CODES
+            else digits[:2] if digits[:2] in _TWO_DIGIT_CODES else digits[:3])
+    hidden = max(len(digits) - len(code) - 2, 0)
+    return "+" + code + _MASK * hidden + digits[-2:]
+
+
 def loggable_label(label: str) -> str:
     """A transfer target as the log may name it: its label, or a fixed word
     when the admin left none and the label is the number itself (a phone

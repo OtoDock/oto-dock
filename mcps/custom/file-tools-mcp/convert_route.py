@@ -5,7 +5,7 @@ person's "Download as PDF" and "Download as CSV" (the proxy's
 The proxy reads the file behind its own proof, streams its bytes here with
 a one-shot token as the bearer, and serves the answer as a download. The
 token is verified with one call back to the proxy before the body is read
-(``render._verify``, the render token's shape), so a sibling container gains
+(``internal_auth.verify``), so a sibling container gains
 nothing from the route. The bytes land in a folder of their own, the
 conversion is ``render_engine.convert`` (the install's Collabora first,
 LibreOffice as fallback, with every guard of the engine), and both folders
@@ -24,7 +24,7 @@ import time
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
-import render
+import internal_auth
 import render_engine
 
 logger = logging.getLogger("file-tools.convert")
@@ -88,7 +88,7 @@ async def handle_convert(request: Request):
     """``POST /convert?ext=<input extension>&format=pdf|csv`` with the
     document's bytes as the body: the converted file, or 401 / 400 / 413 /
     422 / 504 with a reason."""
-    if not await render._verify(render._bearer(request), VERIFY_PATH):
+    if not await internal_auth.verify(internal_auth.bearer(request), VERIFY_PATH):
         return _refuse(401, "the conversion token was refused")
     ext = (request.query_params.get("ext") or "").lower()
     fmt = (request.query_params.get("format") or "").lower()

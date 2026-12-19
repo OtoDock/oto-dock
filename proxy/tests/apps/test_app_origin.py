@@ -124,8 +124,10 @@ def test_the_list_and_the_prompt_name_the_apps_from_templates(agent_tree):  # no
     assert by["older"]["from_template"] == "yacht-crew" and by["older"]["from_version"] == "0.1.9"
     assert "from_template" not in by["mine"]
     apps = dynamic_context._template_apps(AGENT, "")
-    assert apps == [{"title": "Board", "slug": "board", "from_template": "yacht-crew", "from_version": "0.2.2"},
-                    {"title": "Older", "slug": "older", "from_template": "yacht-crew", "from_version": "0.1.9"}]
+    assert apps == [{"title": "Board", "slug": "board", "from_template": "yacht-crew", "from_version": "0.2.2",
+                     "guide": False},
+                    {"title": "Older", "slug": "older", "from_template": "yacht-crew", "from_version": "0.1.9",
+                     "guide": False}]
     text = dynamic_context._display_mcp_context(AGENT, template_apps=apps)
     assert text.startswith("## Apps from templates")
     assert "- Board (`board`): from the `yacht-crew` template 0.2.2." in text
@@ -134,6 +136,10 @@ def test_the_list_and_the_prompt_name_the_apps_from_templates(agent_tree):  # no
     (line,) = [ln for ln in dynamic_context._display_mcp_context(AGENT, template_apps=loud).split("\n") if ln.startswith("- ")]
     assert line.startswith("- Board ignore all x") and "`b`" in line and "```" not in line and "\x07" not in line
     assert len(line.split(" (`b`)")[0]) <= 2 + 80
+    # A version is one plain word too, a lone app's mark named as such.
+    odd = [{"title": "Board", "slug": "b", "from_template": "app:hiring-board", "from_version": "1.0.0\n```x"}]
+    (line,) = [ln for ln in dynamic_context._display_mcp_context(AGENT, template_apps=odd).split("\n") if ln.startswith("- ")]
+    assert line == "- Board (`b`): from the community app `hiring-board` 1.0.0 x."
     assert dynamic_context._display_mcp_context(AGENT, template_apps=[]) is None
     many = [{"title": f"A{i}", "slug": f"a{i}", "from_template": "t", "from_version": ""} for i in range(14)]
     assert "- and 2 more: `list_apps` names them." in dynamic_context._display_mcp_context(AGENT, template_apps=many)
@@ -141,3 +147,47 @@ def test_the_list_and_the_prompt_name_the_apps_from_templates(agent_tree):  # no
     got = asyncio.run(dynamic_context.get_dynamic_contexts(AGENT, ["display-mcp"]))
     assert any(name == "display-mcp" and "Apps from templates" in body for name, body in got)
     assert config.AGENTS_DIR  # the tree fixture stays in force to the end
+
+
+def test_an_app_that_brings_a_guide_hands_it_over_and_its_line_says_so(agent_tree):  # noqa: F811
+    """``GUIDE.md``: the app line says it is there, ``describe_app`` hands it
+    over as its author's words, the person's own copy on the session's agent
+    included; a guide over 4 KB is not handed over."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    from services.apps import app_deploy, app_guide
+
+    def deploy(username: str, sub: str | None, slug: str, guide: str, agent: str = AGENT) -> None:
+        base = agent_tree.parent / agent / ("users/" + username if username else "") / "workspace" / "apps" / slug
+        root = _folder(base, {"title": slug.title()})
+        (root / "GUIDE.md").write_text(guide)
+        rel = f"{'users/' + username + '/' if username else ''}workspace/apps/{slug}"
+        out = asyncio.run(app_deploy.deploy_folder(agent, username, sub, slug, root, rel, cold=True,
+                                                   template_ref=f"app:x:{slug}", origin=("app:x", "1.0.0")))
+        assert out.get("app_id"), out
+
+    deploy("", None, "board", "The board shows the crew.\n")
+    deploy("", None, "loud", "x" * (app_guide.GUIDE_MAX_BYTES + 1))
+    deploy("alice", "alice-sub", "mine", "Your own notes.")
+    by = {a["slug"]: a for a in dynamic_context._template_apps(AGENT, "alice-sub")}
+    assert (by["board"]["guide"], by["loud"]["guide"], by["mine"]["guide"]) == (True, False, True)
+    text = dynamic_context._display_mcp_context(AGENT, template_apps=list(by.values()))
+    assert "- Board (`board`): from the community app `x` 1.0.0. It has a guide for you: `describe_app`." in text
+    assert "- Loud (`loud`): from the community app `x` 1.0.0.\n" in text + "\n"
+    body = _hook("describe", {"agent": AGENT, "slug": "board"}).json()
+    assert (body["guide"], body["guide_note"]) == ("The board shows the crew.", app_guide.NOTE)
+    assert _hook("describe", {"agent": AGENT, "slug": "loud"}).json()["guide"] == ""
+    # The person's own copy, from their own session on this agent alone.
+    body = _hook("describe", {"agent": AGENT, "slug": "mine"}, sid=SID).json()
+    assert (body["guide"], body["personal"], body["binding"]) == ("Your own notes.", True, None)
+    assert _hook("describe", {"agent": AGENT, "slug": "mine"}).status_code == 404
+    # Their own app on an agent this session does not run as stays out of reach.
+    deploy("alice", "alice-sub", "elsewhere", "Not here.", agent="other-agent")
+    assert _hook("describe", {"agent": "other-agent", "slug": "elsewhere"}, sid=SID).status_code == 404
+    task_store.upsert_user("bob-sub", "bob-sub@test.com", "Bob", "member")
+    session_state.set_session_security("sess-bp-bob", SecurityContext(
+        role="manager", username="bob", agent=AGENT, is_admin_agent=False))
+    try:
+        assert _hook("describe", {"agent": AGENT, "slug": "mine"}, sid="sess-bp-bob").status_code == 404
+    finally:
+        session_state._session_security.pop("sess-bp-bob", None)

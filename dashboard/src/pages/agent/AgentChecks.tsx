@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
-  type CheckItem, type CheckVerdict, useChecks, useDeleteCheck, useCheckVerdicts, useCheckSettings,
+  type CheckItem, type CheckVerdict, type WaitingCheck, useChecks, useDeleteCheck, useCheckVerdicts, useCheckSettings,
   useSaveCheckSettings, conditionWords,
 } from '../../api/checks'
+import { useTakeNewVersion } from '../../api/communityAgents'
 import { useAuth } from '../../contexts/AuthContext'
 import { canManageAgent } from '../../lib/permissions'
 import { isLocalTarget } from '../../lib/placement'
@@ -13,8 +14,18 @@ import { Input } from '../../components/ui/Field'
 import InfoTip from '../../components/ui/InfoTip'
 import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
 import { CheckEditorModal } from './AgentChecks.modals'
+import { Badge } from '../../components/ui/SettingsControls'
 
-// The Checks page (proxy CHECKS.md "Governance"): the agent's checks
+/** A check whose new version from the catalog waits beside it, and the
+ *  button that puts that version in force. */
+export const CHECK_NEW_VERSION = 'The catalog has a new version of this check.'
+export const USE_NEW_VERSION = 'Use the new version'
+/** A check the agent does not have yet that waits for a manager, and the
+ *  button that adds it, offered. */
+export const NEW_CHECK_WAITS = 'The catalog has a new check for this agent.'
+export const ADD_THIS_CHECK = 'Add this check'
+
+// The Checks page: the agent's checks
 // (managers edit; everyone sees the offered ones), the caller's own checks
 // on agents with personal sessions, the daily judge-spend cap, and the
 // verdict list (a manager's is the agent's, a member's their own).
@@ -30,6 +41,7 @@ export default function AgentChecks() {
 
   if (isLoading) return <p className="text-sm text-secondary">Loading...</p>
   const items = data?.checks ?? []
+  const waiting = canManage ? data?.waiting_checks ?? [] : []
   const agents = items.filter((c) => !c.owner)
   const mine = items.filter((c) => !!c.owner)
 
@@ -68,7 +80,7 @@ export default function AgentChecks() {
 
       <section className="space-y-3">
         <h2 className="text-sm font-semibold text-secondary uppercase">The agent&apos;s checks</h2>
-        {agents.length === 0 ? (
+        {agents.length === 0 && waiting.length === 0 ? (
           <div className={`${CARD} p-6 text-center`}>
             <p className="text-sm text-tertiary">
               {canManage ? 'No checks yet. A check judges the agent’s work and hands it its findings for another round.'
@@ -80,6 +92,7 @@ export default function AgentChecks() {
                     onEdit={() => setEditing({ item: c, own: false })}
                     onDelete={() => { del.mutateAsync({ agent, name: c.name }).catch(toastError('The check was not removed')) }} />
         ))}
+        {waiting.map((w) => <WaitingCheckRow key={w.name} item={w} agent={agent} />)}
       </section>
 
       {data?.username && (
@@ -122,7 +135,9 @@ function CheckRow({ item, canEdit, agent, onEdit, onDelete }: {
           <span key={s} className={`${BADGE_BASE} ${BADGE_TONE.neutral}`}>{s}</span>
         ))}
         {(item.problems?.length ?? 0) > 0 && (
-          <span className="text-xs text-status-danger-fg" title={item.problems!.join(' · ')}>Needs a fix</span>
+          <Badge variant="danger" info={item.problems!.map((p) => <span key={p} className="block">{p}</span>)}>
+            Needs a fix
+          </Badge>
         )}
         {canEdit && (
           <span className="ml-auto flex gap-2 text-xs">
@@ -138,10 +153,47 @@ function CheckRow({ item, canEdit, agent, onEdit, onDelete }: {
           </span>
         )}
       </div>
+      {canEdit && !item.owner && item.new_version_path && (
+        <NewVersion agent={agent} path={item.new_version_path} words={item.new_version_words ?? ''} />
+      )}
       <p className="text-xs text-tertiary">
         Applies to {item.applies.join(', ')} · runs {conditionWords(item.condition)} · {item.rounds === 0 ? 'reports only' : `up to ${item.rounds} fix round${item.rounds === 1 ? '' : 's'}`}
         {item.updated_by && item.updated_at && <> · updated {item.updated_by === 'file' ? 'by file' : ''} {new Date(item.updated_at).toLocaleString()}</>}
         {item.owner === '' && <> · <Link className="text-link hover:text-link-hover" to={`/agents/${agent}/checks`}>agent:{item.name}</Link></>}
+      </p>
+    </div>
+  )
+}
+
+function NewVersion({ agent, path, words }: { agent: string; path: string; words: string }) {
+  const take = useTakeNewVersion()
+  return (
+    <p className="flex flex-wrap items-center gap-2 text-xs text-secondary" data-testid="check-new-version">
+      <span>{words ? `${CHECK_NEW_VERSION} ${words}` : CHECK_NEW_VERSION}</span>
+      <Button size="xs" disabled={take.isPending}
+        onClick={() => { take.mutateAsync({ agent_slug: agent, new_path: path }).catch(toastError('The check was not updated')) }}>
+        {USE_NEW_VERSION}
+      </Button>
+    </p>
+  )
+}
+
+/** A check the agent does not have yet, held for a manager: what it would
+ *  run, and the button that adds it, offered (managers only). */
+function WaitingCheckRow({ item, agent }: { item: WaitingCheck; agent: string }) {
+  const take = useTakeNewVersion()
+  return (
+    <div className={`${CARD} p-4 space-y-1.5`} data-testid={`waiting-check-${item.name}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium text-primary">{item.name}</span>
+        {item.description && <InfoTip label={item.name}>{item.description}</InfoTip>}
+      </div>
+      <p className="flex flex-wrap items-center gap-2 text-xs text-secondary">
+        <span>{item.words ? `${NEW_CHECK_WAITS} ${item.words}` : NEW_CHECK_WAITS}</span>
+        <Button size="xs" disabled={take.isPending}
+          onClick={() => { take.mutateAsync({ agent_slug: agent, new_path: item.new_path }).catch(toastError('The check was not added')) }}>
+          {ADD_THIS_CHECK}
+        </Button>
       </p>
     </div>
   )
@@ -193,8 +245,8 @@ const STATUS_CLS: Record<CheckVerdict['status'], string> = {
   skipped: BADGE_TONE.neutral,
 }
 
-/** Verdicts per page; the list never grows past it (found on the VM pass
- * 2026-09-18: an agent judged every turn fills a page a day). */
+/** Verdicts per page; the list never grows past it (an agent judged
+ * every turn fills a page a day). */
 export const VERDICT_PAGE = 20
 
 export function VerdictList({ agent }: { agent: string }) {

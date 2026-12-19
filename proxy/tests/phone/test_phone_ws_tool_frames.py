@@ -1,13 +1,12 @@
 """Tool-boundary frames on the phone/duplex WS + spoken-mode exit semantics.
 
-Live-hit 2026-08-14: the stream pump emits ``tool_start``/``tool_end`` ws
-events, but the phone translator matched only ``tool_use``/``tool_result`` —
-every tool_start was silently dropped, so the phone pipeline never got the
-early pre-tool TTS flush and callers sat through silent tool runs (10 s of
-dead air on the inbound home-assistant call) before hearing the pre-tool
-sentence. Same session: exiting phone mode acted like Stop — teardown
-aborted the in-flight turn; the operator wants it to keep producing into
-the chat with a queued mode-exit note instead.
+The stream pump emits ``tool_start``/``tool_end`` ws events, but the phone
+translator matched only ``tool_use``/``tool_result`` — every tool_start was
+silently dropped, so the phone pipeline never got the early pre-tool TTS
+flush and callers sat through silent tool runs (10 s of dead air on the
+inbound home-assistant call) before hearing the pre-tool sentence. Same
+session: exiting phone mode acted like Stop — teardown aborted the in-flight
+turn; it keeps producing into the chat with a queued mode-exit note instead.
 """
 
 from __future__ import annotations

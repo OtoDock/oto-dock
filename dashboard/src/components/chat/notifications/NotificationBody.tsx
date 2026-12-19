@@ -8,8 +8,9 @@ interface Props {
 }
 
 /**
- * Renders a notification body with clickable http(s) links and a "Show more /
- * Show less" toggle that appears ONLY when the clamped text actually overflows.
+ * Renders a notification body with its typed web addresses as links (the one
+ * rule of `lib/linkify`) and a "Show more / Show less" toggle that appears
+ * ONLY when the clamped text actually overflows.
  * Short notifications render exactly as before (no toggle). Link and toggle
  * clicks `stopPropagation` so they never trigger the surrounding row's
  * acknowledge / navigate handler.
@@ -44,7 +45,7 @@ export default function NotificationBody({ body, clampClass = 'line-clamp-2' }: 
               onClick={(e) => e.stopPropagation()}
               className="text-link underline break-all hover:text-link-hover"
             >
-              {p.url}
+              {p.text}
             </a>
           ) : (
             <span key={i}>{p.text}</span>

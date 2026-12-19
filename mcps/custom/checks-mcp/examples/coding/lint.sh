@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The script half of the "coding" check (CHECKS.md, the first canonical
+# The script half of the "coding" check (the first canonical
 # setup): lint and type-check the files the turn wrote, where the session
 # runs, with the session's own folders. Exit 0 = pass; anything printed
 # before a non-zero exit becomes the finding the agent reads.

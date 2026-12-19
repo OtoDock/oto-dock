@@ -19,12 +19,11 @@ from collections.abc import Iterable
 from auth import roles
 from services.departments import edge_compiler
 from storage.agents import agent_store, db_departments
-from storage.pg import run_db
 
 ONLY_ADMINS_AND_CREATORS = "Only admins and creators can change an agent's department."
 MANAGER_REQUIRED = "Manager or admin access required for this agent"
-BOTH_OR_NEITHER = ("department_id and department_level_id must be set together "
-                   "(or both empty to clear the assignment).")
+BOTH_OR_NEITHER = ("department_id and department_level_id must be set together, "
+                   "or both left empty to clear the assignment.")
 NO_SUCH_DEPARTMENT = "Department not found"
 LEVEL_NOT_IN_DEPARTMENT = "Level does not belong to that department"
 PLACE_REFUSED = ("Only an admin, this department's creator, or someone who manages all its agents "
@@ -115,14 +114,18 @@ def validate(agent: str, department_id: str | None, level_id: str | None, u, *,
     """The placement ``(department_id, level_id)`` of ``agent`` by ``u``:
     the role, the manager tier on the agent (``manages`` when the caller
     proved it: an agent the person installed a moment ago, before its
-    principal was read again; it skips that half alone), the pair set
-    together or cleared together, the department and its level, and the
+    principal was read again; it skips that half alone), then whether the
+    agent exists (after the roles, so a person who may place no such agent
+    reads the same for a name that is not there), the pair set together or
+    cleared together, the department and its level, and the
     department half (``may_place_into``) for a placement into one, a move
     to another level of the same department included. Returns the
     department row, or None for a clearing."""
     require_assigner(u)
     if not manages and not u.can_manage_agent(agent):
         raise AssignmentRefused(403, MANAGER_REQUIRED)
+    if not agent_store.agent_exists(agent):
+        raise AssignmentRefused(404, f"There is no agent named {agent}")
     dept = (department_id or "").strip()
     level = (level_id or "").strip()
     if bool(dept) != bool(level):
@@ -142,8 +145,6 @@ def validate(agent: str, department_id: str | None, level_id: str | None, u, *,
 async def assign(agent: str, department_id: str, level_id: str, u, *, manages: bool = False) -> dict:
     """Place ``agent`` (or clear its placement with two empty values) and
     recompile the edges. Returns the agent's row."""
-    if not await run_db(agent_store.agent_exists, agent):
-        raise AssignmentRefused(404, "Agent not found")
     await asyncio.to_thread(validate, agent, department_id, level_id, u, manages=manages)
     row = await asyncio.to_thread(
         agent_store.update_agent, agent,

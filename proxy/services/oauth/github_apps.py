@@ -23,13 +23,14 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psycopg
 
 from auth import github_reach
 from auth.github_reach import Reach
 from auth.oauth_providers import github_app
 from auth.oauth_providers.base import INVALID_GRANT, OAuthTokenError, TokenSet
 from services.billing import relay_client
-from services.mcp import mcp_registry
+from services.mcp import mcp_registry, tool_envs
 from services.oauth import oauth_account_store
 from storage import database as task_store
 from storage.identity import credential_store, oauth_app_kinds as kinds
@@ -231,7 +232,17 @@ def relist_at_relay(user_sub: str, mcp_name: str, account_label: str) -> None:
     a minute with the install page). Only a token the relay issued is sent
     (``extra.via_relay``): an account of an admin's own app, left from
     before the MCP turned hosted, never reaches OtoDock's relay, and its
-    listing of the wrong app never unbinds the person there. Best-effort."""
+    listing of the wrong app never unbinds the person there. Best effort:
+    any error is logged and the caller goes on, since the relay re-lists at
+    the account's next token refresh."""
+    try:
+        _relist_at_relay(user_sub, mcp_name, account_label)
+    except Exception as exc:  # noqa: BLE001  # the caller's own work is done; the relay re-lists at the next refresh
+        logger.warning("github app: the relay was not asked to re-list %s/%s (%s)",
+                       mcp_name, account_label, type(exc).__name__)
+
+
+def _relist_at_relay(user_sub: str, mcp_name: str, account_label: str) -> None:
     if not hosted(mcp_name):
         return
     raw = _account_file(user_sub, mcp_name, account_label)
@@ -293,7 +304,8 @@ def reachable_repositories(
         try:
             if not token:
                 raise OAuthTokenError(github_app.PROVIDER_ID, "list", INVALID_GRANT)
-            names, _selection, truncated = github_app.list_installation_repositories(token, int(row.get("id") or 0))
+            listing = github_app.list_installation_repositories(token, int(row.get("id") or 0))
+            names, truncated = listing.names, listing.truncated
         except (OAuthTokenError, ValueError, *UNREACHABLE):
             names = [str(n) for n in row.get("repositories") or []]
             truncated = bool(row.get("repositories_truncated")) or str(row.get("repository_selection") or "") == "all"
@@ -501,6 +513,14 @@ def _mcp_names_of(provider_id: str) -> list[str]:
     return [m.name for m in (mcp_registry.get_mcps_by_provider(provider_id) or [])]
 
 
+def _left_out_lends(installation_id: str | int, reach: Reach) -> bool:
+    """Whether a tool the registry's scan left out still has a standing
+    binding to the installation: its files stay for the boot that reads the
+    tool again (``tool_envs``)."""
+    left_out = sorted(tool_envs.unreadable_names())
+    return bool(left_out) and bool(standing_bindings(left_out, installation_id, reach=reach))
+
+
 def standing_bindings(
     mcp_names: list[str], installation_id: str | int, *, reach: Reach | None = None,
 ) -> list[dict]:
@@ -527,6 +547,146 @@ def standing_bindings(
     return out
 
 
+# A changed reach: the line a chat built on the row reads, and the close's
+# reason, the removal's own (no new value reaches an app).
+REACH_CHANGED = "What this agent may do on {tool} changed. This chat uses the new setting from your next message."
+_REACH_CLOSE = "account-removed"
+
+
+def reach_digest(row: Any) -> str:
+    """The digest of a row's reach (or of a ``Reach``); no row reads as one
+    that narrows nothing."""
+    if isinstance(row, Reach):
+        return row.digest()
+    return (binding_reach_of(row) if row is not None else github_reach.reach_of((), False)).digest()
+
+
+async def reach_changed(mcp_name: str, agent: str, owner_sub: str, label: str, *, personal: bool) -> set[str]:
+    """A row's GitHub reach changed (its repositories or Read only): every
+    live dashboard session built on it, a pre-warm included, has its running
+    turn stopped and is closed, and its chat is told ``REACH_CHANGED``, as
+    the removal of the account does (``account_closing``). A task, a call, a
+    meeting, an app and a delegated worker whose round runs keep the old
+    list to their end, and the narrowed token files no row uses any more are
+    marked dead (``github_scoped.mark_unused``), so they lose git and gh at
+    the change. The agent's app pool is dropped whatever the closes do. A
+    build that read the row before now is closed as it
+    registers (``register``). ``personal``: a person's own row for the agent
+    (its sessions are that person's own whose tool was built on the
+    account), else one of the agent's own set (``sessions_built_on``, which
+    finds a session taken back after a restart). On the loop. Returns the
+    chats told."""
+    from core.session import session_state
+    from services.apps import headless_exec
+    from services.oauth import github_scoped
+    session_state.note_reach_changed(agent, mcp_name, owner_sub, label, personal=personal)
+    await github_scoped.mark_unused(mcp_name, owner_sub, label)
+    found = (_own_sessions_on(mcp_name, agent, owner_sub, label) if personal
+             else session_state.sessions_built_on(agent, mcp_name, {(owner_sub, label)}))
+    try:
+        told = await _close_on_reach(found, agent, mcp_name)
+    finally:
+        await headless_exec.drop_idle(agent)
+    return told
+
+
+def _own_sessions_on(mcp_name: str, agent: str, owner_sub: str, label: str) -> list[str]:
+    """The live sessions of ``agent`` in ``owner_sub``'s own scope whose tool
+    was built on that account (``mcp_gateway.accounts_of``), a pre-warm of
+    that person's included. On the loop, with no await."""
+    from core.credentials import mcp_gateway
+    from core.session import session_state
+    from core.session.visibility import SCOPE_USER
+    from services.agents import offboarding_sessions as closer
+    from services.oauth.credential_resolver import AccountRef
+    manifest = mcp_registry.get_manifest(mcp_name)
+    key = (getattr(manifest, "server_name", "") if manifest is not None else "") or mcp_name
+    account = mcp_gateway.account_text(AccountRef(label=label, owner_sub=owner_sub))
+    out = []
+    for v in closer.live_sessions():
+        ctx = session_state.get_session_security(v.session_id)
+        own = (ctx is not None and getattr(ctx, "session_scope", "") == SCOPE_USER
+               and not any(t[0] == mcp_name for t in (getattr(ctx, "agent_accounts", ()) or ()))) or (
+            ctx is None and v.kind == closer.PREWARM and v.user_sub == owner_sub)
+        if v.agent == agent and own and mcp_gateway.accounts_of(v.session_id).get(key) == account:
+            out.append(v.session_id)
+    return out
+
+
+async def _close_on_reach(session_ids: list[str], agent: str, mcp_name: str) -> set[str]:
+    from services.remote import account_closing
+    from services.remote.chat_reload import _tool_word
+    held: list[dict] = []
+    closing = await account_closing._sessions_to_close(session_ids, agent, held=held)
+    line = REACH_CHANGED.format(tool=_tool_word(mcp_name))
+    lines = {chat["id"]: line for chat in [*(c for _v, c in closing.values() if c), *held]}
+    told = set(lines)
+    await account_closing.close_and_tell(closing, f"the {mcp_name} reach changed on {agent}", lines,
+                                         reason=_REACH_CLOSE, held=tuple(held))
+    return told
+
+
+def reach_moved(session_id: str) -> bool:
+    """Whether a GitHub reach the session's descriptor records is no longer
+    the reach of the row it was built on: that row's repositories or Read
+    only changed since, on the account the descriptor names for the tool
+    (``accounts``), in the identity it records. A reach GitHub holds is the
+    list its token file was made for, and a file that is gone has moved. A
+    session with no descriptor or no such credential has nothing to compare,
+    and a store that cannot be read ends nobody's session. Synchronous:
+    store reads."""
+    from core.credentials import mcp_gateway
+    from core.session.visibility import SCOPE_AGENT, SCOPE_USER
+    from services.oauth import credential_resolver, github_scoped
+    doc = mcp_gateway.read_descriptor(session_id) if session_id else None
+    if not doc:
+        return False
+    person = doc["user_sub"] if doc["task_scope"] == SCOPE_USER else ""
+    try:
+        for key, cred in [*doc["cli"].items(), *doc["credentials"].items()]:
+            mcp_name = getattr(cred, "manifest", "") or key
+            label = mcp_gateway.account_label_of(doc["accounts"].get(key, ""))
+            if not label:
+                continue
+            now = credential_resolver.binding_reach(
+                mcp_name, doc["agent"], user_sub=person or None,
+                task_scope=SCOPE_USER if person else SCOPE_AGENT, account_choices={mcp_name: label})
+            recorded = cred.reach and Reach.from_dict(cred.reach)
+            if recorded and recorded.held:
+                # GitHub holds the list: the one its token file was made for.
+                ref = getattr(cred, "token_ref", None)
+                raw = (oauth_account_store.read_account_token(Path(ref.token_dir), ref.account_label)
+                       if ref is not None else None)
+                recorded = github_scoped.file_reach(raw)
+                if recorded is None:
+                    return True
+            if reach_digest(recorded) != reach_digest(now):
+                return True
+    except psycopg.Error:
+        logger.warning("The GitHub reach of session %s was not read", session_id[:8], exc_info=True)
+    return False
+
+
+def register() -> None:
+    """Close a session that registers on a build that read a row before its
+    reach changed (``session_state.add_stale_build_hook``). Once, from the
+    lifespan."""
+    from core.session import session_state
+    session_state.add_stale_build_hook(_stale_build)
+
+
+def _stale_build(session_id: str, agent: str, rows: tuple) -> None:
+    """Any thread: the close runs on the loop. A build handed with no rows
+    took an account before its lender stopped lending: nothing closes."""
+    from core import background
+    if not rows:
+        return
+    mcp_name = rows[0][1]
+    background.spawn_from_thread(lambda: _close_on_reach([session_id], agent, mcp_name),
+                                 name=f"stale-build-{session_id[:8]}", owner="github-reach",
+                                 at_stop=background.FINISH)
+
+
 def reap_if_orphan(provider_id: str, installation_id: str | int) -> bool:
     """Delete an installation's token files no standing binding uses any
     more (a clear, a rebind, a reach changed, a disconnect, a removal on
@@ -538,7 +698,8 @@ def reap_if_orphan(provider_id: str, installation_id: str | int) -> bool:
     with _lock_for(str(int(installation_id))):
         for path in installation_files(provider_id, installation_id):
             raw = oauth_account_store.read_account_token(path.parent, path.stem)
-            if standing_bindings(names, installation_id, reach=_file_reach(raw) or Reach()):
+            reach = _file_reach(raw) or Reach()
+            if standing_bindings(names, installation_id, reach=reach) or _left_out_lends(installation_id, reach):
                 continue
             path.unlink(missing_ok=True)
             logger.info("github app: a token file of installation %s is gone (no binding uses it)",
@@ -683,6 +844,8 @@ def remint_file(path: Path, raw: dict, *, provider_id: str) -> dict | None:
     reach = _file_reach(raw) or Reach()
     names = _mcp_names_of(provider_id)
     if not names or not standing_bindings(names, installation_id, reach=reach):
+        if _left_out_lends(installation_id, reach):
+            return None
         with contextlib.suppress(OSError):
             path.unlink()
         logger.info("github app: a token file of installation %s is gone (no binding uses it)", installation_id)

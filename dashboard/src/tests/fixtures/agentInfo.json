@@ -1,0 +1,11 @@
+{
+  "name": "demo",
+  "display_name": "Demo",
+  "admin_only": false,
+  "execution_path": "claude-code-cli",
+  "execution_paths": ["claude-code-cli"],
+  "default_model": "",
+  "default_scope": "user",
+  "collaborative": true,
+  "history_retention_days": 30
+}

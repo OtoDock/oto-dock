@@ -3,16 +3,16 @@
  * useChatStream turn lifecycle (optimistic bubbles, warmup, queueing, history
  * paging, voice / terminal / artifact panels) whose pieces share refs +
  * closures that must read the latest state — cross-module ref plumbing is
- * what makes splitting such a page fragile. So the page keeps the chat
- * lifecycle (the URL-change resume effect, handleSend / handleAbort /
- * handleNewChat / handleSelectChat / handleEngage), the destructured stream
- * state, messageListView and the render skeleton, and the split follows seams
- * that cannot break that guarantee: chat/useAgentChatStream.ts holds the
- * useChatStream call with its options object (+ the WS-lifecycle effects),
- * whose callbacks read the page
- * values declared after the call (`interactive`, `draftKey`, `refetchChats`)
- * through ONE `latest` ref this page assigns every render, and creates the
- * eight refs they share with the handlers here; chat/useFindBar,
+ * what makes splitting such a page fragile. So the page keeps the route and
+ * agent resolution, the destructured stream state, messageListView and the
+ * render skeleton, and the split follows seams that cannot break that
+ * guarantee: chat/useChatUrlEntry.ts is the URL-change resume effect,
+ * chat/useChatSendHandlers.ts and chat/useChatSessionHandlers.ts are the
+ * handlers over the page's refs and setters, chat/useAgentChatStream.ts holds
+ * the useChatStream call with its options object (+ the WS-lifecycle effects),
+ * whose callbacks read the page values declared after the call (`interactive`,
+ * `draftKey`, `refetchChats`) through ONE `latest` ref this page assigns every
+ * render, and creates the refs they share with the handlers; chat/useFindBar,
  * useChatAttachments, useModelEngineSelection, useChatDuplexVoice,
  * useOverlayPanels and useInteractiveHandlers are value-returning hooks, each called at the exact
  * position the page declared its first hook (hook order and closure semantics
@@ -28,16 +28,15 @@ import { useFlag } from '../../hooks/useFlag'
 import { SearchProvider } from '../../contexts/SearchContext'
 import { useAgents, useExecutionLayers, useAgentTargetStatus } from '../../api/agents'
 import { engineLabels, runsInteractive, supportsCompact } from '../../lib/engines'
-import { seedMode } from '../../lib/engines/modes'
 import { newChatEngineNotice, type PreWarmRefusal } from '../../lib/engines/notice'
 import { PINNED_VIEW, useChatListPaging, useChats, usePinnedChatList, useTaskChats } from '../../api/chats'
 import { useRunByChat } from '../../api/runs'
 import ChatMessages from '../../components/chat/ChatMessages'
-import { ChatFileProvider } from '../../components/chat/ChatFileContext'
-import type { ChatMessagesHandle, DisplayMessage, MessageBlock } from '../../components/chat/types'
+import { ChatFileProvider } from '../../components/chat/media/ChatFileContext'
+import type { ChatMessagesHandle } from '../../components/chat/types'
 import type { PendingImage, PendingFile } from '../../components/chat/ChatInput'
-import type { AttachedFileMeta, QueuedMessage } from '../../store/types'
-import type { WireImage } from '../../hooks/useDashboardWs'
+import type { QueuedMessage } from '../../store/types'
+import type { WireImage } from '../../hooks/dashboardWs/sends'
 import TopBar from '../../components/chat/TopBar'
 import AppSettingsModal from '../../components/chat/AppSettingsModal'
 import SetupBanner from '../../components/SetupBanner'
@@ -46,14 +45,16 @@ import { ReleaseBanner } from '../../components/admin/ReleaseBanner'
 import { ReleaseDialog } from '../../components/ReleaseDialog'
 import FindBar from '../../components/chat/FindBar'
 import { useChatNotifications } from '../../hooks/useChatNotifications'
+import { useToolJobs } from '../../hooks/chatStream/useToolJobs'
 import { useSwipeGesture } from '../../hooks/useSwipeGesture'
 import ChatHistory from '../../components/chat/ChatHistory'
 import RunsOnChip from '../../components/chat/RunsOnChip'
 import { useChatTargets } from '../../api/remoteMachines'
 import ActiveChatsPanel from '../../components/chat/ActiveChatsPanel'
 import { CHAT_PHASE } from '../../lib/status/chat'
-import { sendAgainAction, terminalLimitCard } from '../../lib/messageBlocks'
+import { terminalLimitCard } from '../../lib/messageBlocks'
 import ChatComposerBar, { ChatBottomPanel } from './chat/ChatComposerBar'
+import ToolJobsBadge from '../../components/chat/ToolJobsBadge'
 import ChatBanners from './chat/ChatBanners'
 import ChatSidePanels from './chat/ChatSidePanels'
 import ResponsiveDrawer from '../../components/ui/ResponsiveDrawer'
@@ -65,32 +66,32 @@ import ProjectsOverlay from '../../components/projects/ProjectsOverlay'
 import { useChatStore, newChatKey } from '../../store/chatStore'
 import { useAgentPrefsStore } from '../../store/agentPrefsStore'
 import { useHydrateUiPrefs } from '../../api/userUiPrefs'
-import { useInteractiveChat, currentDashboardTheme } from '../../hooks/useInteractiveChat'
+import { useInteractiveChat } from '../../hooks/useInteractiveChat'
 import { useDelegateCards } from '../../hooks/useDelegateCards'
 import { useArtifactWindows } from '../../hooks/useArtifactWindows'
 import { notePushedDocument, pushedDocumentFromFrame, useDocumentPaneStore } from '../../store/documentPaneStore'
 import { useAgentChatStream } from './chat/useAgentChatStream'
 import { useFindBar } from './chat/useFindBar'
+import { lastRefusalKey, newestReplyKey, useDockedAppFocus } from './chat/useDockedAppFocus'
 import { useMessageAnchor } from './chat/useMessageAnchor'
 import { useChatAttachments } from './chat/useChatAttachments'
 import {
-  useModelEngineSelection, useModelEngineReconcile, useModelEngineHandlers, usePermissionModeInvariant,
+  switchStopsCard, useModelEngineSelection, useModelEngineReconcile, usePermissionModeInvariant,
 } from './chat/useModelEngineSelection'
-import { useChatDuplexVoice, useDuplexWakeArm, useDuplexVoiceProp } from './chat/useChatDuplexVoice'
+import { useChatDuplexVoice } from './chat/useChatDuplexVoice'
 import { useNativeSwitchBusy } from './chat/useNativeSwitchBusy'
-import { useOverlayPanels, useAppSendPrompt, usePendingAppAction } from './chat/useOverlayPanels'
-import { useInteractiveHandlers } from './chat/useInteractiveHandlers'
+import { useOverlayPanels } from './chat/useOverlayPanels'
 import { useChatUrlEntry } from './chat/useChatUrlEntry'
 import { isTaskChatId } from '../../lib/session/kind'
 import { useServerUpdating } from '../../lib/session/serverInfo'
 import { isSharedOnly, modeOfAgent } from '../../lib/visibility'
-import { canEditAgent, isAdmin } from '../../lib/permissions'
+import { canEditAgent } from '../../lib/permissions'
 import { useDocumentChips } from './chat/useDocumentChips'
+import { useTurnHolder } from '../../hooks/chatStream/useTurnHolder'
 import { isNativePlatform } from '../../audio/types'
-import { noteTurnSent } from '../../lib/device/storeReview'
-
-// The agent reads this note, never a person: its words are the model's cue.
-const DUPLEX_EXIT_NOTE = '[The user left the live spoken conversation mode — this is normal typed chat again; respond normally in text.]\n\n'
+import { mayDriveChat } from '../../lib/chat/driveLock'
+import { useChatSendHandlers } from './chat/useChatSendHandlers'
+import { useChatSessionHandlers } from './chat/useChatSessionHandlers'
 
 // Stable empty-array references for the chatStore selectors below. Zustand
 // uses Object.is to detect selector-result changes — returning a fresh `[]`
@@ -192,14 +193,14 @@ export default function AgentChat() {
   // entire `useDashboardWs` callback object, and the shared handlers. The
   // options object (this page's WS callback tails) lives in
   // chat/useAgentChatStream.ts: it reads `interactive`, `draftKey` and
-  // `refetchChats` through `latest` (assigned below), creates the eight
-  // refs the callbacks share with the handlers here, and runs the WS-lifecycle
-  // effects (connect, eager pre-warm, disconnect reset, post-warmup flush).
+  // `refetchChats` through `latest` (assigned below), creates the refs the
+  // callbacks share with the handlers, and runs the WS-lifecycle effects
+  // (connect, eager pre-warm, disconnect reset, post-warmup flush).
   const {
     ws,
     messages, setMessages,
     pendingSteers,
-    loadOlder, hasMoreOlder, loadingOlder, seedDbHistory,
+    loadOlder, hasMoreOlder, loadingOlder, windowEpoch, seedDbHistory,
     chatId, setChatId, chatIdRef,
     sessionId, setSessionId,
     mode, setMode,
@@ -310,11 +311,13 @@ export default function AgentChat() {
   // chip's answer): read-only here, its sentence locks the pickers first.
   const targetsLock = useChatTargets(chatId).data?.lock?.sentence ?? ''
   const chatLock = callLock || targetsLock
+  // Resume and Send again send into the chat: shown only where a send is not refused.
+  const mayDrive = mayDriveChat(chatId, chatLock, driveRefusal)
   const pickersLockReason = chatLock || (chatId
     ? (!isTaskChatId(chatId) && driveRefusal && driveRefusal.chatId === chatId ? driveRefusal.text : '')
     : (currentAgent && agentName && isSharedOnly(modeOfAgent(currentAgent))
         && !canEditAgent(user, agentName)
-      ? 'This agent is set to Shared only, so its chats run as the agent itself. That takes the editor role or above.'
+      ? 'You need the editor role to chat with this agent. Ask an admin for it, or ask the agent’s manager to turn on personal chats.'
       : ''))
   // The platform holds new work before an update: the banner stack's line.
   const platformUpdating = useServerUpdating()
@@ -348,15 +351,6 @@ export default function AgentChat() {
   // cleared by the first mismatch-free warmup_ready, e.g. after a move.
   const targetMismatch = useChatStore((s) => (chatId ? s.byChat[chatId]?.targetMismatch ?? null : null))
 
-  // modelGroups + the engine-switch resets, the model/mode seed and the
-  // model ↔ layer reconciliation for new chats (chat/useModelEngineSelection.ts).
-  const { modelGroups } = useModelEngineReconcile({
-    layers, agentExecutionPaths, chatActiveLayer, processAlive, canRunLayer, viewedStreaming, warming, model,
-    setPendingEngineSwitch, setEngineSwitchBusy, setEngineSwitchError, chatId, agentName, sessionId, setProcessAlive,
-    urlChatId, agentDefaultModel, setModel, setMode, selectedLayer, setSelectedLayer, currentAgent,
-    engineForMe: currentAgent?.engine_for_me || '', modelForMe: currentAgent?.model_for_me || '',
-    localOnly: currentAgent?.local_only_engines,
-  })
 
   // Read tracking for the sidebar unread dot: the viewer has SEEN this chat
   // whenever it is open in a visible tab — on open, when the viewed turn
@@ -432,7 +426,8 @@ export default function AgentChat() {
   // A first send held because the AGENTS QUERY hadn't resolved yet (no
   // explicit per-chat mode → the effective interactive mode is unknowable
   // until the agent default arrives). The bubble + warming badge are shown at
-  // hold time; the flush effect below routes it once the query settles.
+  // hold time; the flush effect (chat/useChatSendHandlers.ts) routes it once
+  // the query settles.
   const heldForAgentsRef = useRef<{
     text: string
     images?: WireImage[]
@@ -461,7 +456,7 @@ export default function AgentChat() {
   // The stream callbacks read these late-bound values through `latestRef`
   // (chat/useAgentChatStream.ts), written at every commit, right after the
   // last of them exists.
-  useLayoutEffect(() => { latestRef.current = { interactive, draftKey, refetchChats } })
+  useLayoutEffect(() => { latestRef.current = { ...latestRef.current, interactive, draftKey, refetchChats } })
 
   // ---- Task mode ----
   // Task runs render on this page: a `task-…` chat id marks the open chat as
@@ -497,10 +492,39 @@ export default function AgentChat() {
     messages, agentName, user, chatId, searchParams, setSearchParams, urlChatId, chats, taskChats, pinnedChats,
     keepAppsOnChatEntryRef,
   })
+  // What the banners show, read by ChatBottomPanel from what they draw.
+  const [notices, setNotices] = useState({ shown: false, asks: false })
+  const refusalKey = useMemo(() => lastRefusalKey(messages), [messages])
+  const replyKey = useMemo(() => newestReplyKey(messages), [messages])
+  // A docked app with the focus on a screen short of room folds the bottom
+  // panel and the apps' strip (chat/useDockedAppFocus.ts).
+  const appFocus = useDockedAppFocus({
+    appShown: !workspace.state.open && !!agentName && (appsActive || projectsActive),
+    chatId, replyKey,
+    hold: !!pendingEngineSwitch || limitReached || !!chatLock || duplexVoice.active || !ws.connected || notices.asks,
+    opensOn: refusalKey,
+  })
   // An overlay filling the chat's slot hides the document pane and its chips.
   let slotOverlay = workspace.state.open || appsActive
   slotOverlay = slotOverlay || projectsActive
   const documentChips = useDocumentChips(chatId, slotOverlay)
+  // Another person's turn on a shared chat: its line, Send off, Stop for its person or a manager.
+  const turnHold = useTurnHolder(chatId, user?.sub ?? '', canManageThisAgent, viewedStreaming)
+  const toolJobs = useToolJobs(chatId)
+  // A turn that waits on a card, for a person who may stop it: the picker
+  // offers the other engines, and a switch stops that turn first.
+  const waitingOnCard = switchStopsCard(permissionPending, turnHold.mayStop)
+
+  // modelGroups + the engine-switch resets, the model/mode seed and the
+  // model ↔ layer reconciliation for new chats (chat/useModelEngineSelection.ts).
+  // A turn that waits on a card offers the other engines to whoever may stop it.
+  const { modelGroups } = useModelEngineReconcile({
+    layers, agentExecutionPaths, chatActiveLayer, processAlive, canRunLayer, viewedStreaming, warming, model,
+    setPendingEngineSwitch, setEngineSwitchBusy, setEngineSwitchError, chatId, agentName, sessionId, setProcessAlive,
+    urlChatId, agentDefaultModel, setModel, setMode, selectedLayer, setSelectedLayer, currentAgent,
+    engineForMe: currentAgent?.engine_for_me || '', modelForMe: currentAgent?.model_for_me || '',
+    localOnly: currentAgent?.local_only_engines, waitingOnCard, engineSwitchBusy,
+  })
   // ?message=<id>: the chat opened at a reply (a report's notice, the
   // Reports page), scrolled to it and marked (see chat/useMessageAnchor.ts).
   const listShown = !interactive.sessionInteractive || interactive.showRichView
@@ -545,527 +569,41 @@ export default function AgentChat() {
   // Eager file uploads — the composer's attachment chips (chat/useChatAttachments.ts).
   const { handleAddFiles, handleAddFolder, handleAddFetched, handleRemoveFile, handleRetryFile } = useChatAttachments({ agentName, draftKey })
 
-  const handleSend = useCallback(
-    (text: string, again?: { images?: PendingImage[]; files?: PendingFile[] }) => {
-      if (!agentName) return
-      // This person's own send: back to the newest message, even from far up.
-      messagesHandleRef.current?.pinToBottom()
-      // Live conversation: a typed send rides the duplex socket as a
-      // SPOKEN-mode turn — the reply comes back as TTS, and none of the
-      // overlay-closing below runs (an open app view survives the
-      // send). Attachments can't ride the frame — fall through to a
-      // normal typed send when any are pending, or if the socket is gone.
-      // Send again (the turn-ended card) is a typed turn of its own.
-      if (!again && duplexActiveRef.current && pendingImages.length === 0
-          && pendingFiles.length === 0 && duplexSendTyped(text)) {
-        if (draftKey) useChatStore.getState().clearDraft(draftKey)
-        return
-      }
-      if (duplexExitNoteRef.current && duplexExitNoteRef.current === chatId) {
-        duplexExitNoteRef.current = null
-        text = DUPLEX_EXIT_NOTE + text
-      }
-      abortedRef.current = false  // Reset abort guard on new send
-      discardingRef.current = false  // User is sending — accept events
-      noteTurnSent(chatIdRef.current)  // the store rating counts only this page's turns
-      erroredRef.current = false  // a new turn: its own done refetches as usual
-      // Draft persisted only as long as it's unsent. Clear immediately so a
-      // tab crash mid-streaming doesn't leave the just-sent text dangling.
-      // Send again leaves the composer as it is.
-      if (draftKey && !again) useChatStore.getState().clearDraft(draftKey)
-      // Drop the workspace/apps overlay when the user sends — they're done
-      // browsing and should see the turn. The path/view memory persists so
-      // re-opening returns to the same folder/tab.
-      if (workspace.state.open) workspace.closeWorkspace()
-      setAppsOpen(false)
-
-      // Capture pending images and files before clearing. Files were uploaded eagerly
-      // on pick, so each has uploadedPath set by now (the Send button is disabled
-      // while any upload is still in-flight).
-      // Send again (the turn-ended card) carries the last prompt's own
-      // attachments by their saved paths and leaves the composer's alone.
-      const images = again
-        ? (again.images?.length ? again.images : undefined)
-        : pendingImages.length > 0 ? [...pendingImages] : undefined
-      const files = again
-        ? (again.files?.length ? again.files : undefined)
-        : pendingFiles.length > 0 ? [...pendingFiles] : undefined
-      if (draftKey && !again) {
-        if (images) useChatStore.getState().setPendingImages(draftKey, [])
-        if (files) useChatStore.getState().setPendingFiles(draftKey, [])
-      }
-
-      const uploadedFiles: AttachedFileMeta[] | undefined = files
-        ?.filter(f => f.uploadedPath)
-        .map(f => ({ path: f.uploadedPath!, name: f.name, ...(f.folder ? { folder: true } : {}) }))
-
-      // Helper: add user bubble + empty assistant placeholder (shows typing dots)
-      const addUserAndPlaceholder = (text: string) => {
-        const msgId = `user-${Date.now()}`
-        // Build blocks: file badges + image thumbnails + text
-        const blocks: MessageBlock[] = []
-        if (uploadedFiles?.length) {
-          blocks.push({ type: 'file_attachments', files: uploadedFiles })
-        }
-        if (images) {
-          // A fresh photo renders from its data URL; one handed back from a
-          // cancelled queued message from its saved path (the files URL).
-          blocks.push({
-            type: 'image_attachments',
-            images: images.map(i => i.base64 ?? i.name),
-            paths: images.some(i => i.path) ? images.map(i => i.path ?? null) : undefined,
-          })
-        }
-        blocks.push({ type: 'text', content: text })
-
-        const userMsg: DisplayMessage = {
-          id: msgId,
-          role: 'user',
-          blocks,
-          createdAt: new Date().toISOString(),
-        }
-        const assistantPlaceholder: DisplayMessage = {
-          id: `stream-${Date.now()}`,
-          role: 'assistant',
-          blocks: [],
-          createdAt: new Date().toISOString(),
-        }
-        currentMsgRef.current = assistantPlaceholder
-        setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
-        setTurnStartTime(Date.now())
-      }
-
-      const wsImages = images?.map(i => ({ base64: i.base64, path: i.path, name: i.name }))
-      const wsFiles = uploadedFiles?.length ? uploadedFiles : undefined
-
-      // First send racing the agents query: with no explicit per-chat mode and
-      // the agents list still loading, the effective mode is UNKNOWABLE —
-      // `interactiveMode` computes false only because the agent default hasn't
-      // arrived, so routing now would commit a default-interactive agent's
-      // first send to headless. Hold the send exactly like a during-warmup
-      // queue (bubble + warming badge now, server-kick adoption armed); the
-      // flush effect below routes it when the query settles. A failed query
-      // never holds (routing falls back to what we have).
-      if (!sessionId && !warmingUp && agents === undefined && !agentsLoadFailed && !chatExecMode) {
-        addUserAndPlaceholder(text)
-        sentWithBubbleRef.current = text
-        sentWithBubbleIdRef.current = null
-        setWarmingUp(true)
-        serverKickPendingRef.current = { chatId: chatId || null }
-        heldForAgentsRef.current = { text, images: wsImages, files: wsFiles }
-        return
-      }
-
-      // Interactive CLI: the human drives the PTY directly. A live
-      // session → write the line straight to the terminal; toggle-on with
-      // nothing live yet → cold-start an interactive warmup (the cold start adds
-      // the bubble too — reused to stream into if the backend declines). Returns
-      // null when not interactive, so we fall through to the normal `-p` path.
-      const routed = routeSend(text, {
-        chatId, sessionId, warmingUp,
-        warmupParams: {
-          agentName, chatId: chatId || undefined, mode, model,
-          layer: chatActiveLayer ?? selectedLayer ?? undefined,
-        },
-        onColdStart: () => {
-          addUserAndPlaceholder(text)
-          sentWithBubbleRef.current = text
-          sentWithBubbleIdRef.current = null
-          setWarmingUp(true)
-          // A cold interactive send carries its text with the warmup (Codex
-          // argv / Claude server submit) — if the backend DECLINES interactive
-          // it server-kicks that text as a -p turn, so arm the adoption like
-          // the -p cold path below.
-          serverKickPendingRef.current = { chatId: chatId || null }
-        },
-        images: wsImages, files: wsFiles,
-      })
-      if (routed) {
-        // Sending while reviewing the rich history → snap back to the live
-        // terminal so the input lands + the response streams in view.
-        setShowRichView(false)
-        return
-      }
-
-      if (sessionId && chatId) {
-        if (ws.streaming) {
-          ws.sendMessage(text, chatId, wsImages, wsFiles)
-        } else {
-          addUserAndPlaceholder(text)
-          sentWithBubbleRef.current = text
-          sentWithBubbleIdRef.current = ws.sendMessage(text, chatId, wsImages, wsFiles)
-        }
-      } else if (!warmingUp) {
-        addUserAndPlaceholder(text)
-        setWarmingUp(true)
-        serverKickPendingRef.current = { chatId: chatId || null }  // adopt the server-kicked turn on warmup_ready
-        // The bubble's markers: a chat another page is warming queues this
-        // text instead, and its chip (naming the id the warmup carries)
-        // takes the bubble's place.
-        sentWithBubbleRef.current = text
-        // Server-owned first turn: the prompt rides WITH warmup —
-        // the backend persists it at send-time and kicks the turn on
-        // warmup_ready, so it runs even if we navigate away / refresh during
-        // spawn. No client-side pending message for the first turn.
-        // Pass the explicit per-chat execution_mode so this -p spawn is
-        // self-contained: routeSend already returned null (NOT interactive), but a
-        // brand-new chat has no row for the toggle's changeExecutionMode to persist
-        // into, and a toggle-then-send-fast races that write — so without the mode
-        // ON the warmup the backend falls back to the agent default (interactive)
-        // and the terminal opens despite the toggle being OFF. `'' → undefined`
-        // keeps an unset chat following the agent default (no pinning).
-        // ALWAYS carry the dashboard theme: the backend may still resolve this
-        // warmup to interactive (agent default + unset override, or a dead
-        // interactive chat re-warmed by a plain send) and would otherwise seed
-        // the TUI dark — a light dashboard then gets a dark terminal (the
-        // e88020d attach ack makes the xterm follow the baked theme). Ignored
-        // for -p spawns.
-        // A new chat always names its engine (the committed one, the
-        // person's pick, else the one resolved for them): the server would
-        // fall back to the agent's default otherwise.
-        sentWithBubbleIdRef.current = ws.warmup(agentName, chatId || undefined, mode, model, chatActiveLayer ?? selectedLayer ?? (urlChatId ? undefined : preWarmPath), { text, images: wsImages, files: wsFiles }, chatExecMode || undefined, currentDashboardTheme()) ?? null
-      } else {
-        // A send while the chat gets ready: kept, in order, behind its
-        // first message (chat/useWarmupSends.ts).
-        warmupSends.send(text, wsImages, wsFiles)
-      }
-    },
-    [agentName, sessionId, chatId, mode, model, chatActiveLayer, selectedLayer, ws, warmingUp, agents, agentsLoadFailed,
-      routeSend, setShowRichView, chatExecMode, pendingImages, pendingFiles, workspace, draftKey, duplexSendTyped,
-      urlChatId, preWarmPath,
-      warmupSends, setMessages, setAppsOpen, setTurnStartTime, abortedRef, currentMsgRef, discardingRef, erroredRef,
-      chatIdRef, duplexExitNoteRef, sentWithBubbleRef, sentWithBubbleIdRef, serverKickPendingRef],
-  )
-
-  // Flush a send held above once the agents query settles: route it with the
-  // now-known effective mode. The bubble/badge/kick-adoption were set at hold
-  // time, so the cold-start callback is a no-op and ctx.warmingUp is passed
-  // false (the "warmup" in flight is our own hold, not a real spawn).
-  useEffect(() => {
-    if (agents === undefined && !agentsLoadFailed) return
-    const held = heldForAgentsRef.current
-    if (!held || !agentName) return
-    heldForAgentsRef.current = null
-    const routed = routeSend(held.text, {
-      chatId, sessionId, warmingUp: false,
-      warmupParams: { agentName, chatId: chatId || undefined, mode, model, layer: chatActiveLayer ?? selectedLayer ?? undefined },
-      onColdStart: () => {},
-      images: held.images, files: held.files,
-    })
-    if (routed) return
-    // Not interactive → the normal server-owned headless first turn (same
-    // call as the un-held send path).
-    sentWithBubbleIdRef.current = ws.warmup(agentName, chatId || undefined, mode, model, chatActiveLayer ?? selectedLayer ?? undefined, { text: held.text, images: held.images, files: held.files }, chatExecMode || undefined, currentDashboardTheme()) ?? null
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, agentsLoadFailed, interactive.routeSend])
-
-  // A chip is its author's to cancel (an admin's: any); a chip a 1.7.0
-  // proxy minted names no author.
-  const mayCancelQueued = useCallback(
-    (item: QueuedMessage) => !warmupSends.chips.some((c) => c.queueId === item.queueId)
-      && (!item.authorSub || item.authorSub === user?.sub || isAdmin(user)),
-    [user, warmupSends.chips],
-  )
-  // The chips a warmup still holds (no chat id yet) show after the queue's.
-  const shownQueued = useMemo(
-    () => (warmupSends.chips.length ? [...queuedMessages, ...warmupSends.chips] : queuedMessages),
-    [queuedMessages, warmupSends.chips],
-  )
-
-  // The turn-ended card's button (sendAgainAction): Resume sends one short
-  // message once the turn had started; Send again sends the person's
-  // messages of the turn that ended (the one the card is in, an earlier
-  // turn's card included) as one new turn, verbatim.
-  const handleSendAgain = useCallback((messageId: string) => {
-    const again = sendAgainAction(messages, messageId)
-    if (again) handleSend(again.text, { images: again.images, files: again.files })
-  }, [handleSend, messages])
-
-  const handleAbort = useCallback(() => {
-    if (warmingUp) {
-      // Cancel before warmup completes: what was typed meanwhile goes back
-      // to the composer (the proxy returns what it already queued).
-      warmupSends.handBack()
-      heldForAgentsRef.current = null  // a send held on the agents query is cancelled too
-      setWarmingUp(false)
-      // Remove the user message bubble that was added on send
-      setMessages((prev) => {
-        if (prev.length > 0 && prev[prev.length - 1].role === 'user') {
-          return prev.slice(0, -1)
-        }
-        return prev
-      })
-      setTurnStartTime(null)
-      // Tell the backend to cancel the in-flight spawn too — without this the
-      // server finishes warming and runs the server-kicked first turn anyway
-      // (the "stop while getting ready didn't stop codex" bug). The backend
-      // flags the warming chat, lets the spawn finish, then kills the session
-      // and suppresses the first turn (abort-during-spawn).
-      ws.abort()
-      return
-    }
-    if (aborting) return  // Already aborting — don't send again
-    abortedRef.current = true  // Guard against stale chunks
-    setAborting(true)  // Disable stop button, show "Stopping..."
-    ws.abort()
-    // Run the cleanup immediately rather than waiting for the server's
-    // `aborted` event. The server confirmation may be dropped on a flaky
-    // network and was the root cause of stuck spinners reported by users.
-    // `finalizeAbortedTurn` is idempotent so the duplicate run from
-    // `onAborted` is harmless.
-    finalizeAbortedTurn()
-  }, [ws, warmingUp, aborting, finalizeAbortedTurn, warmupSends, setMessages, setAborting, setTurnStartTime, setWarmingUp, abortedRef])
-
-  const handleNewChat = useCallback(() => {
-    if (!agentName) return
-    // A new chat is not pinned: the pinned view would not show it.
-    setPinnedView(false)
-    // Discard stale in-flight WS events from old chat (cleared in handleSend)
-    discardingRef.current = true
-    ws.resetStreaming()  // Stop button → send button immediately
-    if (workspace.state.open) workspace.closeWorkspace()
-    setMessages([])
-    setChatId(null)
-    setSessionId(null)
-    setChatActiveLayer(null)
-    setSelectedLayer(null)
-    setWarmingUp(false)
-    resetSession()  // no live terminal on a fresh chat
-    // Re-apply the agent's sticky interactive choice (resetSession cleared the
-    // override) so a new chat keeps the user's last on/off pick — the interactive
-    // twin of the sticky model/mode below. The seed effect also covers a
-    // page refresh; doing it here makes the in-page New-Chat action deterministic.
-    const prefs = useAgentPrefsStore.getState()
-    const stickyInteractive = prefs.lastInteractive[agentName] || ''
-    seedExecMode(stickyInteractive)
-    // Pre-stamp the URL effect's new-chat guard — this handler just did the
-    // reset+seed; the navigate below must not trigger a duplicate reset.
-    newChatModeSeededRef.current = agentName
-    pickNewChatPlace(agentName, null)
-    currentMsgRef.current = null
-    warmupSends.discard()
-    heldForAgentsRef.current = null  // a held first send belongs to the abandoned chat view
-    setTotalCost(0)
-    setBilledCost(0)
-    setToolCost(0)
-    setLimitReached(false)
-    setLimitWarning(null)
-    setContextUsed(0)
-    setContextMax(0)
-    setSessionPlans([])
-    setCurrentTodos([])
-    setCurrentGoal(null)
-    setMeetingActive(false)
-    setMeetingParticipants([])
-    setMeetingSpeaker(null)
-    setMeetingRound(0)
-    meetingSpeakerRef.current = null
-    setTurnStartTime(null)
-    setThinkingActive(false)
-    setCompressingActive(false)
-    setWorkflows([])
-    setPermissionPending(false)
-    setAborting(false)
-    // Seed the agent's STICKY model (the reconciliation effect below then derives
-    // its layer) so New Chat keeps the user's last layer+model pick, not the agent
-    // default. `setModel(agentDefaultModel)` here was the regression: it left
-    // `model` non-empty so the seed effect's `if (!model)` guard skipped the
-    // sticky model, and the layer followed the default model.
-    setModel(prefs.lastModel[agentName] || agentDefaultModel)
-    // Sticky MODE from prefs — not the current state: coming from a task-run
-    // chat the state holds the run's 'auto', and the pre-warm below would
-    // spawn the new session with Don't Ask. prefs.lastMode holds the user's
-    // own last explicit pick, so New Chat stays sticky without the leak.
-    const nextMode = seedMode(prefs.lastMode[agentName])
-    setMode(nextMode)
-    preWarmedRef.current = null
-    navigate(`/chat/${agentName}`, { replace: true })
-    // Trigger eager pre-warmup for the new chat with the just-seeded sticky
-    // mode so the pre-warmed session spawns with the user's selected
-    // permission mode — otherwise the session's _session_modes entry is
-    // locked to Ask at start_session time and the user has to toggle
-    // the dropdown to re-apply.
-    // Skip the headless pre-warm when the new chat will be interactive — the
-    // interactive send spawns its own PTY session (which would supersede a
-    // headless pre-warm). Use the just-seeded sticky choice (state setters above
-    // haven't applied yet, so `interactive.interactiveMode` is still stale).
-    const willBeInteractive =
-      (stickyInteractive || (currentAgent?.default_execution_mode || '')) === 'interactive'
-    // Eager only for the favorite — others warm lazily on first interaction.
-    // The pair the server resolved for this person (engine_for_me,
-    // model_for_me) when there is one; the seed effect reconciles the
-    // page's own pick moments later.
-    if (ws.connected && !willBeInteractive && isFavoriteAgent) {
-      ws.preWarmup(agentName, currentAgent?.model_for_me || agentDefaultModel, nextMode, preWarmPath)
-    }
-  }, [agentName, agentDefaultModel, preWarmPath, navigate, ws, workspace, currentAgent?.default_execution_mode,
-    currentAgent?.model_for_me,
-    seedExecMode, resetSession, isFavoriteAgent, warmupSends, setWarmingUp,
-    setMessages, setChatId, setSessionId, setChatActiveLayer, setSelectedLayer, setTotalCost, setBilledCost, setToolCost, setLimitReached,
-    setLimitWarning, setContextUsed, setContextMax, setSessionPlans, setCurrentTodos, setCurrentGoal,
-    setMeetingActive, setMeetingParticipants, setMeetingSpeaker, setMeetingRound, setTurnStartTime,
-    setThinkingActive, setCompressingActive, setWorkflows, setPermissionPending, setAborting, setModel, setMode,
-    currentMsgRef, discardingRef, meetingSpeakerRef, preWarmedRef, pickNewChatPlace])
-
-  // Wake word ARM (?wake=1 was consumed above into wakeRequested) — reuses
-  // handleNewChat for the stale-state reset (chat/useChatDuplexVoice.ts).
-  useDuplexWakeArm({
-    wakeRequested, ws, warming, audioCapability, urlChatId, chatId, setWakeRequested, duplexVoice,
-    wakeInitiatedRef, handleNewChat, agentName, keepAppsOnChatEntryRef, duplexPendingRef,
-    mode, model, chatActiveLayer, selectedLayer, interactive,
-  })
-  // ChatInput's ready-made duplex voice prop (chat/useChatDuplexVoice.ts).
-  const voice = useDuplexVoiceProp({
-    audioCapability, duplexVoice, chatId, agentName, keepAppsOnChatEntryRef, duplexPendingRef,
-    ws, mode, model, chatActiveLayer, selectedLayer, interactive,
-  })
-
-  // Lazy pre-warm: a non-favorite agent's new-chat page warms the moment the
-  // user genuinely engages the composer (first keydown/pointerdown). Deduped by
-  // the same guards as the eager effect so the favorite's eager warm (which
-  // wins the race) makes this a no-op. Fires at most once per pre-warm cycle
-  // (ChatInput's onEngage is itself one-shot; preWarmedRef seals it server-side).
-  const handleEngage = useCallback(() => {
-    if (!ws.connected || !agentName) return
-    if (urlChatId) return               // existing chat — resume path owns it
-    if (warmingUp || sessionId) return   // already active
-    if (preWarmedRef.current) return     // already pre-warmed / warming
-    ws.preWarmup(agentName, model, mode, preWarmPath)
-  }, [ws, agentName, urlChatId, warmingUp, sessionId, model, mode, preWarmPath, preWarmedRef])
-
-  // A new chat's place: kept for its first frames, and a pre-warm sent again
-  // with it (one on another place is closed by the server).
-  const handlePickNewChatPlace = useCallback((target: string, isDefault: boolean) => {
-    if (!agentName) return
-    pickNewChatPlace(agentName, isDefault ? null : target)
-    if (ws.connected && !urlChatId) ws.preWarmup(agentName, model, mode, preWarmPath)
-  }, [agentName, pickNewChatPlace, ws, urlChatId, model, mode, preWarmPath])
-
-  const handleSelectChat = useCallback(
-    (selectedChatId: string, searchQuery?: string, messageId?: number) => {
-      if (selectedChatId === chatId && !searchQuery) return
-      // The open chat picked from search keeps its history and its session
-      // (a live turn, a terminal): the find bar opens on the query, and the
-      // message anchor scrolls to the match.
-      if (selectedChatId === chatId && searchQuery) {
-        if (messageId) {
-          setSearchParams((prev) => {
-            const next = new URLSearchParams(prev)
-            next.set('message', String(messageId))
-            return next
-          }, { replace: true })
-        }
-        setFindInput(searchQuery)
-        setFindQuery(searchQuery)
-        setFindBarOpen(true)
-        return
-      }
-      // Discard stale in-flight WS events from old chat (cleared in onChatHistory)
-      discardingRef.current = true
-      if (workspace.state.open) workspace.closeWorkspace()
-      setAppsOpen(false)
-      // A user-driven chat pick always closes the panel — disarm any stale
-      // phone-mode keep (an abandoned wake must not invert this close).
-      keepAppsOnChatEntryRef.current = false
-      // Reset ALL state to prevent cross-chat leakage
-      setMessages([])
-      currentMsgRef.current = null
-      warmupSends.discard()
-      heldForAgentsRef.current = null  // a held first send must not flush into the selected chat
-      thinkingBufRef.current = ''
-      setChatId(selectedChatId)
-      setSessionId(null)
-      setWarmingUp(false)
-      resetSession()  // cleared until the resumed chat's warmup_ready{interactive}
-      serverKickPendingRef.current = false  // the left chat's kick must not adopt a later ready
-      // Re-seed model/mode from the sticky prefs: a task-run chat restored
-      // its RUN's model + 'auto' permission into this state (chat_history
-      // mode), and neither may leak into the next chat — 'auto' would
-      // silently run a normal chat with Don't Ask. chat_history overrides
-      // for the opened chat (model always; mode for task chats).
-      if (agentName) {
-        const prefs = useAgentPrefsStore.getState()
-        setModel(prefs.lastModel[agentName] || agentDefaultModel)
-        setMode(seedMode(prefs.lastMode[agentName]))
-      }
-      preWarmedRef.current = null
-      setTotalCost(0)
-      setBilledCost(0)
-      setToolCost(0)
-      setLimitReached(false)
-      setLimitWarning(null)
-      setContextUsed(0)
-      setContextMax(0)
-      setSessionPlans([])
-      setTurnStartTime(null)
-      setThinkingActive(false)
-      setCompressingActive(false)
-      setWorkflows([])
-      setPermissionPending(false)
-      setAborting(false)
-      // Close find bar when switching chats (reopened below if from search)
-      setFindBarOpen(false)
-      setFindInput('')
-      setFindQuery('')
-      // A search pick's find query waits here for the history
-      // (onChatHistoryLoaded), set before the resume below: the history can
-      // land before a `?q=` on the URL would be read. The URL carries only
-      // the anchor.
-      if (searchQuery) pendingFindQueryRef.current = searchQuery
-      const anchorParam = searchQuery && messageId ? `?message=${messageId}` : ''
-      navigate(`/chat/${agentName}/${selectedChatId}${anchorParam}`)
-      if (selectedChatId !== chatId) {
-        // Mark loaded so the URL-change effect doesn't double-resume on next render.
-        lastResumedChatIdRef.current = selectedChatId
-        ws.resumeChat(selectedChatId)
-      }
-    },
-    [agentName, agentDefaultModel, chatId, ws, navigate, workspace, resetSession, warmupSends, setWarmingUp,
-      setMessages, setChatId, setSessionId, setAppsOpen, setTotalCost, setBilledCost, setToolCost, setLimitReached, setLimitWarning,
-      setContextUsed, setContextMax, setSessionPlans, setTurnStartTime, setThinkingActive, setCompressingActive,
-      setWorkflows, setPermissionPending, setAborting, setModel, setMode, setFindBarOpen, setFindInput, setFindQuery,
-      currentMsgRef, discardingRef, thinkingBufRef, keepAppsOnChatEntryRef, lastResumedChatIdRef, preWarmedRef,
-      serverKickPendingRef, setSearchParams, pendingFindQueryRef],
-  )
-
-  // App send_prompt router (see chat/useOverlayPanels.ts).
-  const { handleAppSendPrompt } = useAppSendPrompt({
-    interactive, chatId, ws, sessionId, warmingUp, mode, model, chatActiveLayer, selectedLayer,
-    setAppsOpen, setWarmingUp, serverKickPendingRef, sendAppAction, agentName, keepAppsOnChatEntryRef, handleSelectChat,
-    handleNewChat,
-  })
-  usePendingAppAction({ chatId, agentName, connected: ws.connected, handleAppSendPrompt })
-
-  // Interactive-CLI + queue handlers (chat/useInteractiveHandlers.ts).
   const {
-    handleInteractiveToggle, handleTerminalExit, handleToggleRichView, handleCancelQueued, handleEditQueued,
-    handleLiveModePick,
-  } = useInteractiveHandlers({
-    agentName, sessionId, chatId, interactive, viewedStreaming, ws, seedDbHistory, draftKey, queuedMessages, setEditText,
+    handleAbort, handleSend, handleSendAgain, mayCancelQueued, shownQueued,
+  } = useChatSendHandlers({
+    abortedRef, aborting, agentName, agents, agentsLoadFailed, chatActiveLayer, chatExecMode, chatId,
+    chatIdRef, currentMsgRef, discardingRef, draftKey, duplexActiveRef, duplexExitNoteRef, duplexSendTyped,
+    erroredRef, finalizeAbortedTurn, heldForAgentsRef, interactive, messages, messagesHandleRef, mode, model,
+    pendingFiles, pendingImages, preWarmPath, queuedMessages, routeSend, selectedLayer, sentWithBubbleIdRef,
+    sentWithBubbleRef, serverKickPendingRef, sessionId, setAborting, setAppsOpen, setMessages,
+    setShowRichView, setTurnStartTime, setWarmingUp, urlChatId, user, warmingUp, warmupSends, workspace, ws,
   })
+  // A text sent as the person's own message, past their draft and its
+  // attachments (the follow card's merge request): the chat's own road, a
+  // new chat from the agent's home.
+  const sendAsPerson = useCallback((text: string) => handleSend(text, {}), [handleSend])
 
-  // A pick on a live terminal starts it again in the mode (the server
-  // decides, from the chat's own terminal): the theme rides the pick.
-  const handleModeChange = useCallback((m: string) => {
-    if (handleLiveModePick(m, mode) === 'same') return
-    ws.changeMode(m, chatId, currentDashboardTheme())
-    setMode(m)
-    // Sticky for the same agent's next new chat.
-    if (agentName) useAgentPrefsStore.getState().setLastMode(agentName, m)
-  }, [ws, agentName, chatId, setMode, handleLiveModePick, mode])
-
-  // Codex plan card "Implement": leave plan mode (→ the next turn clears codex's
-  // plan collaboration mode) and kick the build turn. Codex has no plan file, so
-  // this replaces the Claude implement_plan (session-recreate) path.
-  const handleImplementPlanCodex = useCallback((m: string) => {
-    handleModeChange(m)
-    sendFromChat('Implement the plan you proposed above.')
-  }, [handleModeChange, sendFromChat])
-
-  // handleModelChange + the cross-engine switch confirm/cancel (chat/useModelEngineSelection.ts).
-  const { handleModelChange, handleEngineSwitchConfirm, handleEngineSwitchCancel } = useModelEngineHandlers({
-    ws, parseModelValue, agentName, chatId, chatActiveLayer, viewedStreaming, warming, isTaskChat,
-    setEngineSwitchBusy, setEngineSwitchError, setPendingEngineSwitch, setModel, setSelectedLayer, pendingEngineSwitch,
+  const {
+    handleAppSendPrompt, handleCancelQueued, handleEditQueued, handleEngage,
+    handleEngineSwitchCancel, handleEngineSwitchConfirm, handleImplementPlanCodex, handleInteractiveToggle,
+    handleModeChange, handleModelChange, handleNewChat, handlePickNewChatPlace, handleSelectChat,
+    handleTerminalExit, handleToggleRichView, voice,
+  } = useChatSessionHandlers({
+    agentDefaultModel, agentName, audioCapability, chatActiveLayer, chatId, currentAgent, currentMsgRef,
+    discardingRef, draftKey, duplexPendingRef, duplexVoice, heldForAgentsRef, interactive, isFavoriteAgent,
+    isTaskChat, keepAppsOnChatEntryRef, lastResumedChatIdRef, layers, meetingSpeakerRef, mode, model,
+    modelGroups, navigate, newChatModeSeededRef, parseModelValue, pendingEngineSwitch, pendingFindQueryRef,
+    pickNewChatPlace, preWarmPath, preWarmedRef, queuedMessages, resetSession, seedDbHistory, seedExecMode,
+    selectedLayer, sendAppAction, sendFromChat, serverKickPendingRef, sessionId, setAborting, setAppsOpen,
+    setBilledCost, setChatActiveLayer, setChatId, setCompressingActive, setContextMax, setContextUsed,
+    setCurrentGoal, setCurrentTodos, setEditText, setEngineSwitchBusy, setEngineSwitchError, setFindBarOpen,
+    setFindInput, setFindQuery, setLimitReached, setLimitWarning, setMeetingActive, setMeetingParticipants,
+    setMeetingRound, setMeetingSpeaker, setMessages, setMode, setModel, setPendingEngineSwitch,
+    setPermissionPending, setPinnedView, setSearchParams, setSelectedLayer, setSessionId, setSessionPlans,
+    setThinkingActive, setToolCost, setTotalCost, setTurnStartTime, setWakeRequested, setWarmingUp,
+    setWorkflows, thinkingBufRef, urlChatId, viewedStreaming, wakeInitiatedRef, wakeRequested, warming,
+    warmingUp, warmupSends, workspace, ws, waitingOnCard, latestRef,
   })
 
   // The DB rich conversation view. Reused as the normal (non-interactive) view
@@ -1098,6 +636,8 @@ export default function AgentChat() {
         onQuestionAnswer={handleQuestionAnswer}
         onQuestionAnswerStructured={handleQuestionAnswerStructured}
         dialogsInTerminal={interactive.sessionInteractive}
+        questionMicLocked={!mayDrive || !!turnHold.sendLocked || limitReached}
+        questionMicDisabled={!ws.connected}
         onSendMessage={sendFromChat}
         onArtifactInteraction={sendArtifactInteraction}
         onPlanFetched={handlePlanFetched}
@@ -1106,10 +646,11 @@ export default function AgentChat() {
         pendingSteers={pendingSteers}
         onCancelQueued={handleCancelQueued}
         mayCancelQueued={mayCancelQueued}
-        onSendAgain={handleSendAgain}
+        onSendAgain={mayDrive ? handleSendAgain : undefined}
         onLoadOlder={loadOlder}
         hasMoreOlder={hasMoreOlder}
         loadingOlder={loadingOlder}
+        windowEpoch={windowEpoch}
         openCards={openCards}
         onToggleCard={toggleCard}
       />
@@ -1226,14 +767,16 @@ export default function AgentChat() {
             recoverRequested={recoverRequested} setRecoverRequested={setRecoverRequested}
           />
         ) : appsActive && agentName ? (
-          <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col" data-app-dock>
             <AppsOverlay
               agent={agentName} onSendPrompt={handleAppSendPrompt}
+              onSendText={mayDrive && !meetingActive && !limitReached ? sendAsPerson : undefined}
               activeId={appsActiveId} onSelect={selectApp}
+              folded={appFocus.folded} onUnfold={appFocus.open}
             />
           </div>
         ) : projectsActive && chatId && agentName ? (
-          <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col" data-app-dock>
             <ProjectsOverlay
               agent={agentName}
               chatId={chatId}
@@ -1242,6 +785,7 @@ export default function AgentChat() {
               onSelectChat={(id) => { setProjectsOpen(false); handleSelectChat(id) }}
               onClose={() => setProjectsOpen(false)}
               onSendPrompt={handleAppSendPrompt}
+              folded={appFocus.folded} onUnfold={appFocus.open}
             />
           </div>
         ) : !ws.connected ? (
@@ -1260,7 +804,9 @@ export default function AgentChat() {
               <React.Suspense fallback={
                 <div className="flex-1 flex items-center justify-center text-tertiary text-sm">Loading terminal…</div>
               }>
-                <TerminalView ws={ws} chatId={chatId || ''} agent={agentName} artifacts={artifacts} onExit={handleTerminalExit} notice={terminalLimitCard(messages)} />
+                <TerminalView ws={ws} chatId={chatId || ''} agent={agentName} artifacts={artifacts} onExit={handleTerminalExit}
+                              notice={terminalLimitCard(messages)} queued={shownQueued} onCancelQueued={handleCancelQueued}
+                              mayCancelQueued={mayCancelQueued} />
               </React.Suspense>
             </div>
             {interactive.showRichView && messageListView}
@@ -1273,12 +819,20 @@ export default function AgentChat() {
         )}
         </div>
 
-        <ChatBottomPanel>
+        <ChatBottomPanel fold={{
+          folded: appFocus.folded, onOpen: appFocus.open, draft: draftInput, newReply: appFocus.newReply,
+          // The message box's own states: no Stop while the agent waits on
+          // the person, Stop during the warm-up, "Stopping…" while it stops.
+          turn: aborting ? 'stopping' : permissionPending ? 'waiting'
+            : viewedStreaming || warmingUp || warming ? 'working' : undefined,
+          onStop: ((viewedStreaming && !permissionPending) || warmingUp) && !(turnHold && !turnHold.mayStop) ? handleAbort : undefined,
+          notice: notices.shown, onNotices: setNotices,
+        }}>
         <ChatBanners
           sessionExecutionTarget={sessionExecutionTarget} sessionFallbackReason={sessionFallbackReason}
           offlineMachineName={offlineMachineName} engineNotice={newChatEngineNotice(preWarmRefusal, agentName, preWarmPath, chatId, user)} chatId={chatId}
           pendingEngineSwitch={pendingEngineSwitch} targetMismatch={targetMismatch}
-          phoneCallActive={phoneCallActive && !callLock} platformUpdating={platformUpdating} lockSentence={chatLock}
+          phoneCallActive={phoneCallActive && !callLock} platformUpdating={platformUpdating} lockSentence={chatLock} turnLine={turnHold.line ?? ''}
           viewedStreaming={viewedStreaming} warming={warming} ws={ws} agentName={agentName} mode={mode}
           model={model} chatActiveLayer={chatActiveLayer} selectedLayer={selectedLayer}
           interactive={interactive} preWarmedRef={preWarmedRef} preWarmPath={preWarmPath} layers={layers}
@@ -1289,6 +843,11 @@ export default function AgentChat() {
 
         {/* Floating bottom bar — status + input */}
         <ChatComposerBar
+          jobsCount={toolJobs.jobs.length}
+          jobsBadge={(form) => (
+            <ToolJobsBadge jobs={toolJobs.jobs} cancel={toolJobs.cancel} mySub={user?.sub ?? ''}
+              canManage={canManageThisAgent} {...form} />
+          )}
           viewedStreaming={viewedStreaming} warming={warming} turnStartTime={turnStartTime}
           thinkingActive={thinkingActive} compressingActive={compressingActive} activeAgents={activeAgents}
           mode={mode} pendingEngineSwitch={pendingEngineSwitch} model={model} modelCompound={modelCompound}
@@ -1296,10 +855,10 @@ export default function AgentChat() {
           cacheStats={cacheStats} meetingActive={meetingActive} permissionModes={permissionModes}
           agentLayerModels={agentLayerModels} modelGroups={modelGroups}
           interactiveAvailable={interactiveAvailable} interactive={interactive}
-          interactiveLocked={interactiveLocked} pickersLockReason={pickersLockReason}
+          interactiveLocked={interactiveLocked} pickersLockReason={pickersLockReason || (turnHold.line ?? '')}
           handleInteractiveToggle={handleInteractiveToggle}
           handleToggleRichView={handleToggleRichView} isTaskChat={isTaskChat} chatId={chatId} agentName={agentName}
-          ws={ws} composerLockReason={chatLock}
+          ws={ws} composerLockReason={chatLock} turnHold={turnHold}
           handleModeChange={handleModeChange} handleModelChange={handleModelChange}
           chatActiveLayer={chatActiveLayer} effectiveLayer={effectiveLayer}
           supportsCompact={supportsCompact(layers, effectiveLayer)} limitReached={limitReached}

@@ -18,8 +18,7 @@ from tests._paths import CUSTOM_MCPS, load_mcp_server
 
 _MCP_DIR = CUSTOM_MCPS / "notifications-mcp"
 
-# The platform's sentence for a press that may not use the tool, as the walk
-# of lane APPS-TOOLS met it.
+# The platform's sentence for a press that may not use the tool.
 _PRESS = ("This button cannot use that tool when you press it. On a personal app, ask its owner. "
           "On a shared app, ask an editor of the agent or an admin.")
 

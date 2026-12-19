@@ -7,8 +7,14 @@ public name, so ``config.<name>`` keeps answering for every importer. The
 package is a leaf at import time: it loads the standard library, ``psycopg``
 and the vocabulary leaves only, and reads the facade inside functions, so
 importing it never runs ``config`` (which reads config.env and writes the
-generated secrets). Every config key stays read in ``config.py``, where
-``test_config_keys.py`` finds it.
+generated secrets). Every config key stays read in ``config.py`` and its
+``config_*`` pieces, where ``test_config_keys.py`` finds it.
+
+The pieces hold runs of ``config.py``'s own settings and are imported in
+place, where their statements stood, so config.env still loads after its two
+guards. Only ``config.py`` and a piece imported before it import a piece. A
+function of a piece reads its own module's binding too, so the patch scan
+below reads the pieces' function bodies with the package's.
 
 A function of the package that calls a sibling reads it in its own module:
 ``resolve_run_model`` calls ``configuration.models.get_cli_model``, so a test
@@ -36,6 +42,7 @@ import config
 from tests._paths import PROXY_DIR
 
 MODULES = ("configuration.models", "configuration.prompts", "configuration.readers")
+PIECES = tuple(sorted(p.stem for p in PROXY_DIR.glob("config_*.py")))
 LEAVES = {"auth.roles", "core.layout", "core.placement"}
 THIRD_PARTY = {"psycopg"}
 KEY_READERS = {"_cfg", "_cfg_bool", "_cfg_int", "_cfg_float"}
@@ -53,18 +60,46 @@ KNOWN_FACADE_PATCHES: dict[str, tuple[str, dict[str, int]]] = {
         "the delegation roster reads config.resolve_agent_model", {"resolve_agent_model": 2}),
     "proxy/tests/agents/test_agent_grid_counts.py": (
         "the agents list reads config.resolve_layer_default_model", {"resolve_layer_default_model": 1}),
+    "proxy/tests/auth/test_dashboard_url_capture.py": (
+        "config's own capture reads config._file_cfg; set on config_env too", {"_file_cfg": 1}),
+    "proxy/tests/storage/test_credential_keys.py": (
+        "the key's start writes config.env through config's writer, which updates config._file_cfg; set on "
+        "config_env too", {"_file_cfg": 2}),
+    "proxy/tests/config/test_settings_writer.py": (
+        "config's one writer of config.env updates config._file_cfg; set on config_env too", {"_file_cfg": 1}),
+    "proxy/tests/core/test_check_pool.py": (
+        "a reader's environment (check_pool.reader_environment) reads config._file_cfg", {"_file_cfg": 2}),
+    "proxy/tests/core/test_check_pool_real.py": (
+        "a reader's environment (check_pool.reader_environment) reads config._file_cfg", {"_file_cfg": 1}),
+    "proxy/tests/storage/test_backup_script.py": (
+        "the key's fingerprints read the key line through config._file_cfg; set on config_env too", {"_file_cfg": 1}),
+    "proxy/tests/core/test_config_guard.py": (
+        "config's own writes read config._file_cfg; set on config_env too", {"_file_cfg": 3}),
+    "proxy/tests/deploy/test_admin_cli.py": (
+        "the support info reads config._file_cfg; set on config_env too", {"_file_cfg": 1}),
+    "proxy/tests/mcp/test_platform_carve.py": (
+        "the network carve reads config._cfg; set on config_env too", {"_cfg": 1}),
     "proxy/tests/billing/test_codex_local_provider.py": (
         "the subscription pool: " + _PROVIDER, {"get_model_provider": 2}),
     "proxy/tests/billing/test_hosted_llm_resolution.py": (
         "the subscription pool: " + _PROVIDER, {"get_model_provider": 1}),
-    "proxy/tests/billing/test_subscriptions.py": (
+    "proxy/tests/billing/test_subscription_bindings.py": (
         "the subscription pool: " + _PROVIDER, {"get_model_provider": 1}),
     "proxy/tests/execution/test_direct_change_model.py": (
         "the Direct LLM layer's model change: " + _PROVIDER, {"get_model_provider": 1}),
     "proxy/tests/execution/test_direct_llm_target_local.py": (
         "the session config builder reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/session/test_adopt_live_session.py": (
+        "the re-attach's frame reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/session/test_live_terminal_doors.py": (
+        "the warm-up and the re-attach's frame read config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/session/test_onto_chat.py": (
+        "the warm-up and the re-attach's frame read config.get_cli_model", {"get_cli_model": 1}),
     "proxy/tests/loadtest/conftest.py": (
         "restores HOST, PORT, INTERNAL_LISTENER_PORT and DATABASE_URL from a dict (all facade names)",
+        {DYNAMIC: 1}),
+    "proxy/tests/conftest.py": (
+        "the suite's monkeypatch passes each setattr on to pytest's (the caller names the target)",
         {DYNAMIC: 1}),
     "proxy/tests/fixtures/ws_dashboard_harness.py": (
         "the dashboard socket's warmup and config builder read config.get_cli_model", {"get_cli_model": 1}),
@@ -75,6 +110,8 @@ KNOWN_FACADE_PATCHES: dict[str, tuple[str, dict[str, int]]] = {
         "the meeting context reads config.get_cli_model", {"get_cli_model": 1}),
     "proxy/tests/phone/test_phone_config_builder_identity.py": (
         "the phone config builder reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/phone/test_call_chat_sites.py": (
+        "a call's chat row reads config.get_cli_model", {"get_cli_model": 1}),
     "proxy/tests/phone/test_ws_phone_identity.py": (
         "a call's chat row reads config.get_cli_model", {"get_cli_model": 1}),
     "proxy/tests/phone/test_ws_phone_turns.py": (
@@ -100,6 +137,20 @@ KNOWN_FACADE_PATCHES: dict[str, tuple[str, dict[str, int]]] = {
         "the tasks list reads config.resolve_agent_model", {"resolve_agent_model": 1}),
     "proxy/tests/tasks/test_task_rewarm_scope.py": (
         "the session config builder reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/auth/test_account_choice_readers.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/billing/test_spender.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/remote/test_compute_placement.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 2}),
+    "proxy/tests/remote/test_personal_machine_accounts.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/session/test_codex_run_model.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/tasks/test_delegate_delivery.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
+    "proxy/tests/tasks/test_delegate_wake_recovery.py": (
+        "a wake's session reads config.get_cli_model", {"get_cli_model": 1}),
 }
 
 
@@ -152,6 +203,14 @@ def read_bare() -> set[str]:
                 loads -= _bound_in(node)
                 loads.discard(node.name)
             out |= {n for n in loads & names if not hasattr(builtins, n)}
+    for piece in PIECES:
+        tree = _tree(piece)
+        names = _defined(tree) | {a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
+                                  and (n.module or "").startswith("config_") for a in n.names}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                loads = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+                out |= (loads - _bound_in(node)) & names
     return out
 
 
@@ -419,3 +478,32 @@ def test_no_config_key_is_read_in_the_package(module):
     calls = [ast.unparse(n)[:80] for n in ast.walk(_tree(module))
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in KEY_READERS]
     assert calls == [], f"{module} reads a key test_config_keys.py cannot see: {calls}"
+
+
+def _piece_imports(tree: ast.AST) -> list[str]:
+    """The ``config_*`` pieces a module imports, at any depth, in order."""
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in PIECES:
+            out.append(node.module)
+        elif isinstance(node, ast.Import):
+            out += [a.name for a in node.names if a.name in PIECES]
+    return out
+
+
+def test_only_config_and_an_earlier_piece_import_a_piece():
+    """A piece imported by another module first would load config.env before
+    its guards and read its settings out of their order."""
+    order = _piece_imports(_tree("config"))
+    assert sorted(order) == sorted(PIECES), f"config.py imports each piece once: {order}"
+    wrong = []
+    for path in PROXY_DIR.rglob("*.py"):
+        rel = path.relative_to(PROXY_DIR).as_posix()
+        if rel.startswith(("tests/", "venv/")) or path.stem == "config":
+            continue
+        used = _piece_imports(ast.parse(path.read_text(encoding="utf-8")))
+        if path.stem in PIECES:
+            wrong += [f"{rel}: {u}" for u in used if order.index(u) >= order.index(path.stem)]
+        else:
+            wrong += [f"{rel}: {u}" for u in used]
+    assert wrong == []

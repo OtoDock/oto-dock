@@ -14,7 +14,10 @@ session starts, and the rung that starts it reads them again.
 When it runs: at boot for the turns the platform ran itself, and for a turn
 on a machine only when that machine's complete report no longer lists the
 session (``cut_turns.machine_reported``), never on a timer. So two engines
-never write one conversation.
+never write one conversation. A record whose chat's computer is away waits
+for it, taken by no pass, up to the computer's day (``away_day``): back
+within it, the record is the pass's again; past it, the record gets the
+card.
 
 The numbers: ``_PASS_CONCURRENCY`` continues are between their claim and
 their turn's start at once, starts are ``_PASS_SPACING_S`` apart, and each
@@ -70,6 +73,9 @@ GAVE_WAY_NOTE = (
     f"that turn was cut off. The platform runs nothing of it again for you. {_CUT_CALL}"
 )
 
+#: The verdict's reason for a record whose computer was away past its day.
+AWAY_TOO_LONG = "its machine was away too long"
+
 CHAIN_MAX = 3
 DAY_MAX = 6
 ATTEMPTS_MAX = 3
@@ -106,6 +112,7 @@ class Verdict:
     role: str = ""
     run: dict | None = None
     queued: bool = False
+    cap: str = ""  # the cut session's own cap (``auth/providers.work_cap``)
 
 
 def judge(record: dict) -> Verdict:
@@ -126,11 +133,18 @@ def judge(record: dict) -> Verdict:
         return Verdict(CARD, "the turn of an older release", chat)
     # The product's rule: past a long downtime, or after any restore, nothing
     # is continued. The boot that found it wrote that on the record, so a boot
-    # that follows reads it too. A machine away that long counts the same.
+    # that follows reads it too. A computer away past its day counts the same,
+    # from when it left, and so does one that came back after its day until a
+    # complete report judged that return: a session its machine lost by that
+    # alone, a turn the platform's restart cut by its cut too.
+    from services.remote import away_day
     if record.get("cause") == cut_records.CAUSE_NOT_TAKEN_UP:
         return Verdict(CARD, "the platform was down too long or was restored", chat)
-    if platform_marks.past_max_downtime(record.get("cut_at") or ""):
-        return Verdict(CARD, "its machine was away too long", chat)
+    if away_day.past_its_day(away_day.machine_of_chat(chat)):
+        return Verdict(CARD, AWAY_TOO_LONG, chat)
+    if (record.get("cause") != cut_records.CAUSE_MACHINE
+            and platform_marks.past_max_downtime(record.get("cut_at") or "")):
+        return Verdict(CARD, AWAY_TOO_LONG, chat)
     if cut_records.person_wrote_since(chat_id, record["cut_at"]):
         return Verdict(GIVE_WAY, "a person wrote first", chat, person=record.get("person") or "")
     if task_store.list_chat_input_queue(chat_id):
@@ -158,11 +172,20 @@ def judge(record: dict) -> Verdict:
     if effective_role_of(person, agent) == roles.NO_ACCESS:
         return Verdict(CARD, "its person no longer holds the agent", chat)
     role = acting_role_of(person, agent)
+    # A turn of a session built below its person's role goes on at that role:
+    # the record's fourth fact ("" in a record of before it), lowered by the
+    # session's context while this process still holds one.
+    from core.session import session_state
+    from services.scheduler import shared
+    cap = shared.lower_cap(record.get("cap") or "", getattr(
+        session_state.get_session_security(record.get("session_id") or ""), "role_cap", "") or "")
+    if cap:
+        role = roles.capped(role, cap)
     # The rule every door that drives a chat asks: the editor tier in the
     # agent's shared space, a run's own rule on a chat with a run.
     if drive_refusal(chat, person, role):
         return Verdict(CARD, "its person may not continue this chat", chat)
-    return Verdict(CONTINUE, "", chat, person=person, role=role)
+    return Verdict(CONTINUE, "", chat, person=person, role=role, cap=cap)
 
 
 def words(record: dict, chat: dict) -> str:
@@ -197,8 +220,11 @@ def words(record: dict, chat: dict) -> str:
 
 
 def _tool_calls_since(chat_id: str, since: str) -> list[str]:
-    """The tool calls of the chat's rows written since ``since``, each with
-    whether it answered."""
+    """The tool calls of the chat's rows written since ``since``, each as
+    its row's one line (``transcript_tool_events.tool_call_line``: the name,
+    the input's summary and how the call ended); a row with no line (a
+    checklist's restore-only snapshot) is left out."""
+    from core.session import transcript_tool_events
     from ws import wire_events as wire
     out: list[str] = []
     for row in task_store.get_chat_messages(chat_id):
@@ -208,12 +234,9 @@ def _tool_calls_since(chat_id: str, since: str) -> list[str]:
             block = json.loads(row.get("event_data") or "{}")
         except ValueError:
             continue
-        name = block.get("name") if isinstance(block, dict) else None
-        if isinstance(name, str) and name:
-            # A row says ``active: false`` once its tool ended. Direct LLM's end
-            # carries a preview only, so its rows never hold a result.
-            answered = block.get("active") is False or wire.TOOL_RESULT in block
-            out.append(f"{name} ({'answered' if answered else 'no answer, it may have finished'})")
+        line = transcript_tool_events.tool_call_line(block) if isinstance(block, dict) else None
+        if line:
+            out.append(line)
     return out[-20:]
 
 
@@ -260,7 +283,8 @@ async def run_pending() -> int:
     try:
         while True:
             _again = False
-            records = await run_db(cut_records.in_state, cut_records.PENDING)
+            records = await run_db(_not_waiting, await run_db(cut_records.in_state,
+                                                              cut_records.PENDING))
             if not records:
                 break
             gate = asyncio.Semaphore(_PASS_CONCURRENCY)
@@ -275,6 +299,38 @@ async def run_pending() -> int:
     finally:
         _running = False
     return taken
+
+
+async def judge_machine(machine_id: str) -> int:
+    """The complete report of a machine that came back after its day
+    (``cut_turns.machine_reported``): each record of a chat on it that waits
+    for the pass is taken and judged now, while the return's answer stands
+    (``away_day.past_its_day``), before the report clears it, so none is
+    continued by a pass that comes later. Returns how many were taken."""
+    from services.remote import away_day
+    from storage.pg import run_db
+
+    def _theirs() -> list[dict]:
+        return [r for r in cut_records.in_state(cut_records.PENDING)
+                if away_day.machine_of_chat(task_store.get_chat(r["chat_id"])) == machine_id]
+    records = await run_db(_theirs)
+    gate = asyncio.Semaphore(1)
+    for record in records:
+        await _take(record, gate, 0.0, asyncio.Event())
+    return len(records)
+
+
+def _not_waiting(records: list[dict]) -> list[dict]:
+    """The records the pass takes now: not one whose chat's computer is away
+    within its day (``away_day.chat_away``), which waits for its return with
+    no attempt spent. Synchronous: the DB executor."""
+    from services.remote import away_day
+    out = []
+    for record in records:
+        gone = away_day.chat_away(task_store.get_chat(record["chat_id"]))
+        if gone is None or gone.past():
+            out.append(record)
+    return out
 
 
 async def _take(pending: dict, gate: asyncio.Semaphore, delay: float, handed: asyncio.Event) -> None:
@@ -374,7 +430,7 @@ async def _act(record: dict, verdict: Verdict, release, *, holding: dict | None 
         await _give_way(record, Verdict(GIVE_WAY, "a person's turn has the chat", chat,
                                         person=verdict.person), release)
         return
-    task = asyncio.ensure_future(_continue(record, chat, verdict.person, verdict.role))
+    task = asyncio.ensure_future(_continue(record, chat, verdict.person, verdict.role, verdict.cap))
     await _watch_start(chat_id, task)
     if not task.done():
         release()
@@ -419,19 +475,19 @@ async def _card(record: dict, reason: str, release=None) -> None:
     the call that failed the run: a process that ends between the two leaves
     the run failed with no report."""
     await cut_turns.write_card(record)
-    await _end_the_run(record, release)
+    await _end_the_run(record, release, away=reason == AWAY_TOO_LONG)
     await _settle(record, cut_records.DROPPED, reason)
     await _settle_waiter(record, continued=False)
 
 
-async def _end_the_run(record: dict, release) -> None:
+async def _end_the_run(record: dict, release, *, away: bool = False) -> None:
     from services.scheduler import run_recovery
     if not record.get("run_id"):
         return
     if release is not None:
         release()
     await run_recovery._fail_and_report(record["run_id"], record["chat_id"],
-                                        run_recovery.cut_reason(record),
+                                        run_recovery.cut_reason(record, away=away),
                                         cause=record.get("cause") or "")
 
 
@@ -455,20 +511,23 @@ async def _give_way(record: dict, verdict: Verdict, release=None) -> None:
 
 
 async def _settle_waiter(chat_or_record: dict, *, continued: bool, person: str = "") -> list[str]:
-    """The chat's waiting reload or move, settled with its record
-    (``chat_pending_rebuilds``): a reload whose chat is continued is done by
-    the start itself (its account choices written first), anything else is
-    told it did not happen. Returns the reload's sentences for the chat."""
+    """The chat's waiting reload or move, and a team switch's close, settled
+    with its record (``chat_pending_rebuilds``, each slot's row): a reload
+    whose chat is continued is done by the start itself (its account choices
+    written first), and so is the switch's close; any other reload or move
+    is told it did not happen. Returns the reload's sentences for the chat."""
     from services.remote import chat_reload
     from storage.pg import run_db
     chat_id = chat_or_record.get("chat_id") or chat_or_record.get("id") or ""
-    row = await run_db(pending_rebuilds.take, chat_id)
-    if row is None:
-        return []
-    return await chat_reload.settle_after_restart(row, continued=continued, person=person)
+    said: list[str] = []
+    for slot in (pending_rebuilds.TURN, pending_rebuilds.SETUP_SLOT):
+        row = await run_db(pending_rebuilds.take, chat_id, slot)
+        if row is not None:
+            said += await chat_reload.settle_after_restart(row, continued=continued, person=person)
+    return said
 
 
-async def _continue(record: dict, chat: dict, person: str, role: str) -> str:
+async def _continue(record: dict, chat: dict, person: str, role: str, cap: str = "") -> str:
     """Continue the chat: the wake row, the close of a session this process
     still holds, the one function. Returns the record's state: continued,
     gave way, or pending (nothing started)."""
@@ -476,6 +535,7 @@ async def _continue(record: dict, chat: dict, person: str, role: str) -> str:
     from core.session import chat_rebuild, session_manager
     from core.session.session_delivery import DeliveryOutcome
     from services.remote import chat_move
+    from services.scheduler import lanes
     from storage.pg import run_db
     from ws import wire_events as wire
     chat_id = chat["id"]
@@ -516,13 +576,16 @@ async def _continue(record: dict, chat: dict, person: str, role: str) -> str:
                 record.get("cause") or "")
     outcome = DeliveryOutcome("none", chat_id=chat_id)
     try:
-        outcome = await chat_rebuild.rebuild_and_resume(
-            chat_id, text, source=wire.WAKE_SOURCE_CONTINUE, session_id=chat.get("session_id") or "",
-            agent=chat.get("agent") or "", person=person, role=role,
-            mode=mode, kind=session_kind.DASHBOARD.name, build=chat_rebuild.AS_CHAT,
-            persist_event=_persist, allow_ws=False, allow_pty=False, allow_live_turn=False,
-            fresh_without_session=True,
-        )
+        with lanes.continued_by(record.get("typist") or ""):
+            outcome = await chat_rebuild.rebuild_and_resume(
+                chat_id, text, source=wire.WAKE_SOURCE_CONTINUE,
+                session_id=chat.get("session_id") or "",
+                agent=chat.get("agent") or "", person=person, role=role,
+                mode=mode, kind=session_kind.DASHBOARD.name, build=chat_rebuild.AS_CHAT,
+                persist_event=_persist, allow_ws=False, allow_pty=False, allow_live_turn=False,
+                fresh_without_session=True,
+                stores_when_held=False, cap=cap,
+            )
     except Exception:  # noqa: BLE001  # a rung that raises (the spawn's guard, a broken start) is undone like a start that did not happen
         logger.warning("continue pass: chat=%s: the start raised", chat_id[:8], exc_info=True)
     if outcome.path != "none":
@@ -554,7 +617,7 @@ async def session_gone(chat_id: str, session_id: str, machine_id: str, *,
             chat_id, cause=cut_records.CAUSE_MACHINE, state=cut_records.PENDING,
             session_id=session_id, machine_id=machine_id, engine_open=True,
             person=(task_store.get_user_sub_by_username(held.username) or "") if held.username else "",
-            kind=held.kind, mode=held.mode, run_id=run_id,
+            kind=held.kind, mode=held.mode, cap=held.cap, run_id=run_id,
         )
 
     record = await run_db(_record)
@@ -584,6 +647,75 @@ async def count_limit_continuation(chat_id: str, session_id: str, person: str) -
                        chat_id[:8], exc_info=True)
 
 
+#: The line a chat gets when a boot that does not catch up sets aside what
+#: waited on it (``set_aside_at_boot``): why it was set aside.
+SET_ASIDE_RESTORED = "The platform was restored from a backup."
+SET_ASIDE_DOWN = "The platform was down for more than a day."
+
+
+def set_aside_line(*, restored: bool, results: int, messages: int) -> str:
+    """The chat's one line: why, then what waited and was not sent."""
+    if results and messages:
+        what = {(True, True): "A result and a message", (True, False): "A result and the messages",
+                (False, True): "The results and a message", (False, False): "The results and messages",
+                }[(results == 1, messages == 1)] + " that waited here were"
+    elif results:
+        what = "A result that waited here was" if results == 1 else "The results that waited here were"
+    else:
+        what = "A message that waited here was" if messages == 1 else "The messages that waited here were"
+    return f"{SET_ASIDE_RESTORED if restored else SET_ASIDE_DOWN} {what} not sent."
+
+
+def set_aside_at_boot(marks: platform_marks.Boot) -> int:
+    """Boot, before any machine can report and before any wake or queued
+    message goes out: at a boot that does not catch up (a restore, a
+    downtime past a day) the results stored on a chat for its agent (its
+    wakes; a note still rides the next typed message) and the messages
+    waiting in its queue are not run. Each chat that had any gets one line
+    that says so. A restore is the mark ``scripts/restore.sh`` leaves
+    (``platform_marks.RESTORED``). A database with neither that mark nor a
+    sign of life was last run by a release that kept no marks: nothing of
+    it is set aside. Returns how many chats. Synchronous."""
+    if marks.catches_up or not (marks.restored or marks.stamped):
+        return 0
+    from storage.chat import db_chat_inputs, db_chat_wakes
+    chats = {row["id"] for row in db_chat_wakes.list_chats_with_pending_wakes(every=True)}
+    chats.update(db_chat_inputs.chats_with_queued_input())
+    return sum(_set_aside(chat_id, restored=marks.restored) for chat_id in sorted(chats))
+
+
+def _set_aside(chat_id: str, *, restored: bool) -> bool:
+    """One chat's set-aside, in one transaction: its results taken, its
+    messages deleted, its line written, and the text its people typed kept
+    for them in one undelivered card (``turn_cards.shelve_undelivered``), so
+    a boot that ends in the middle leaves the chat as it was for the next
+    boot. A card's answer among the messages goes on no card: its click is
+    given back once the chat is done, as when a queue returns one. True when
+    anything waited there."""
+    from core.events import input_queue, turn_cards
+    from storage.chat import db_chat_inputs, db_chat_wakes, db_chats
+    from storage.pg import get_conn
+    from ws import wire_events as wire
+    with get_conn() as conn:
+        results = db_chat_wakes.claim_records_on(conn, chat_id, wakes=True, notes=False)
+        messages = [input_queue.row_to_input(row).item
+                    for row in db_chat_inputs.take_chat_inputs_on(conn, chat_id)]
+        if not results and not messages:
+            conn.rollback()
+            return False
+        line = set_aside_line(restored=restored, results=len(results), messages=len(messages))
+        db_chats.add_chat_message_on(conn, chat_id, "event", "", wire.SYSTEM, json.dumps(
+            {"type": wire.SYSTEM, "subtype": wire.SUBTYPE_SET_ASIDE, "message": line}))
+        turn_cards.shelve_undelivered(chat_id, [m for m in messages if not m.card], conn=conn)
+        conn.commit()
+    logger.info("Startup: chat %s: %d result(s) and %d message(s) that waited were set aside",
+                chat_id[:8], len(results), len(messages))
+    from storage.cards import db_cards
+    for answer in (m.card for m in messages if m.card):
+        db_cards.unclaim_button(str(answer.get("card_id") or ""), str(answer.get("button") or ""))
+    return True
+
+
 async def arm_queues() -> int:
     """Boot: every chat with messages waiting in its queue is loaded and
     armed, so one whose author's page is back goes out with no chat opened.
@@ -598,16 +730,19 @@ async def arm_queues() -> int:
 
 
 async def settle_waiters() -> None:
-    """Boot, after the records were passed: a waiting reload or move whose
-    chat has no record left to settle it. One past its deadline is told so.
-    A reload whose session lives on (no record, or a turn its machine still
-    holds) is armed again. Anything else is told it did not happen."""
+    """Boot, after the records were passed: a waiting reload or move, or a
+    team switch's close, whose chat has no record left to settle it (a cut
+    turn's own path settles both slots after its continued answer), each
+    row taken by its slot. One past its deadline is told so. A reload whose
+    session lives on (no record, or a turn its machine still holds) is armed
+    again, and so is a switch's close whose session still runs. Any other
+    reload or move is told it did not happen."""
     from services.remote import chat_reload
     from storage.pg import run_db
     unsettled = await run_db(cut_records.unsettled_chats)
     for row in await run_db(pending_rebuilds.listed):
         if row["chat_id"] in unsettled:
             continue
-        taken = await run_db(pending_rebuilds.take, row["chat_id"])
+        taken = await run_db(pending_rebuilds.take, row["chat_id"], row["slot"])
         if taken is not None:
             await chat_reload.settle_after_restart(taken, continued=False, lives_on=True)

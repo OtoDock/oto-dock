@@ -122,6 +122,9 @@ _SYSTEM_RO_FILES = [
     # The host's git configuration: a session's own git entries reset its
     # helper in favour of the credential helper.
     "/etc/gitconfig",
+    # The names Debian and Ubuntu give programs such as awk, which, cc and
+    # nc: links into this folder, so without it those programs are not found.
+    "/etc/alternatives",
 ]
 
 
@@ -236,8 +239,11 @@ class RenderHost:
     (the proxy alone), the port the description's exit port is spliced onto
     (0: the exit port itself), the trust bundle of the exit this host serves
     itself, bound read-only at ``EXIT_BUNDLE_PATH`` ("": the session's config
-    dir carries the platform's bundle, as a local session's does) and the
-    folder its SSH agent sockets live in ("": this host serves none)."""
+    dir carries the platform's bundle, as a local session's does), the
+    folder its SSH agent sockets live in ("": this host serves none), its
+    empty file, which a session's start-up files are laid over, and its file
+    of Codex's rules (``CODEX_REQUIREMENTS``): "" for none, and then no
+    session renders (a build's host needs neither)."""
     agents_root: str
     mcps_root: str
     empty_dir: str
@@ -252,6 +258,8 @@ class RenderHost:
     exit_target_port: int = 0
     exit_bundle: str = ""
     ssh_agent_dir: str = ""
+    empty_file: str = ""
+    codex_requirements: str = ""
 
 
 def effective_tmp_cap_mb(configured_mb: int, has_size: bool, mem_total_mb: int) -> int:
@@ -406,6 +414,11 @@ def launcher_prefix(desc: SandboxDescription, host: RenderHost, root: str) -> li
     prefix = [host.launcher]
     if desc.beneath:
         prefix.extend(["--beneath", root])
+    if desc.kind == KIND_SESSION:
+        # The held files a session's sandbox binds are held by their
+        # descriptors too.
+        for folder in dict.fromkeys(os.path.dirname(f) for f in (host.empty_file, host.codex_requirements)):
+            prefix.extend(["--beneath", folder])
     prefix.append("--block-private")
     if desc.hosted:
         prefix.append("--hosted")
@@ -454,7 +467,7 @@ def system_mounts(host: RenderHost) -> list[str]:
     args.extend(["--proc", "/proc"])
     if host.tmp_cap_mb > 0:
         args.extend(["--size", str(host.tmp_cap_mb * 1024 * 1024)])
-    args.extend(["--tmpfs", "/tmp"])
+    args.extend(["--tmpfs", SESSION_HOME])
     return args
 
 
@@ -512,6 +525,11 @@ def render(desc: SandboxDescription, host: RenderHost, inner: list[str]) -> list
         args.extend(["--unshare-user", "--uid", str(host.uid), "--gid", str(host.gid)])
     args.extend(["--cap-drop", "ALL"])
     args.extend(system_mounts(host))
+    empty = ""
+    if desc.kind == KIND_SESSION:
+        empty = empty_file_source(desc, host, root)
+        args.extend(startup_lay(empty))
+        args.extend(["--ro-bind", codex_requirements_source(desc, host, root), CODEX_REQUIREMENTS_PATH])
     if desc.ssh_agent:
         args.extend(["--bind", ssh_agent_source(desc, host), SSH_AGENT_SOCKET])
     if desc.exit_port and (host.exit_bundle or not host.allow_abs):
@@ -521,7 +539,7 @@ def render(desc: SandboxDescription, host: RenderHost, inner: list[str]) -> list
         args.extend(["--ro-bind", exit_bundle_source(desc, host), EXIT_BUNDLE_PATH])
     for b in desc.binds:
         args.extend(["--bind" if b.rw else "--ro-bind", source_of(b, host, root), b.sandbox])
-    args.extend(home_args(desc, host, root))
+    args.extend(home_args(desc, host, root, empty))
     for rel in desc.mcp_binds:
         src = os.path.join(host.mcps_root, rel)
         if os.path.isdir(src):
@@ -531,6 +549,14 @@ def render(desc: SandboxDescription, host: RenderHost, inner: list[str]) -> list
         if not os.path.exists(src):
             continue
         args.extend(["--bind" if b.rw else "--ro-bind", src, b.sandbox])
+    if desc.kind == KIND_SESSION:
+        args.extend(own_engine_args(desc, host, root, empty))
+        # Last, once every mount point is made: the memory folder at the
+        # sandbox's own ``/`` turns read-only, so nothing a shell, the loader,
+        # the platform's own hooks or an engine reads from the system folders
+        # can be added there. ``/tmp``, ``/dev`` and the session's writable
+        # folders are mounts of their own and stay as they are.
+        args.extend(["--remount-ro", "/"])
     args.extend(["--chdir", desc.cwd, "--"])
     args.extend(inner)
     return launcher_prefix(desc, host, root) + args
@@ -539,20 +565,168 @@ def render(desc: SandboxDescription, host: RenderHost, inner: list[str]) -> list
 #: The files of a session's home that name its hooks: bound read-only over
 #: themselves, as the scope's own are, so the session cannot rewrite them.
 HOME_RO_FILES = ("settings.json", "hooks.json")
-# A store's own sign-in, by its engine folder's name, written by a session
-# without a home (a judge, Codex, one from before the upgrade), maybe for
-# another account: a session that runs from a home sees it empty, whenever
-# it is written. The platform's writer writes it in place, so the mount
+#: The files a shell an engine starts reads from its home before it runs a
+#: command: bash's, POSIX sh's login file and zsh's. The command check asks
+#: for a write to each (``path_roles.is_shell_startup_file``), and a session's
+#: sandbox lays each read-only and empty in its home (``startup_lay``).
+HOME_STARTUP_FILES = (".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+                      ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
+#: zsh's own of them, which zsh also reads from a compiled ``.zwc`` beside
+#: each, and from the folder ``ZDOTDIR`` names.
+ZSH_STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
+#: The session's home in its sandbox (``core/sandbox/sandbox.py`` sets
+#: ``HOME``): the private ``/tmp`` of ``system_mounts``.
+SESSION_HOME = "/tmp"
+
+
+#: Where Codex reads the rules a machine's owner sets for it on Linux, and
+#: the one rule a session's sandbox lays there: its remote control is
+#: refused. Every other rule of the file is unset, which leaves it as Codex
+#: has it, so nothing else changes. The host's own file is never bound.
+CODEX_REQUIREMENTS_PATH = "/etc/codex/requirements.toml"
+CODEX_REQUIREMENTS = b"allow_remote_control = false\n"
+
+
+def _held_file_source(path: str, content: bytes, what: str, desc: SandboxDescription, host: RenderHost,
+                      root: str) -> str:
+    """A file of the host that a session's sandbox binds read-only:
+    refused unless it holds exactly ``content`` and is a regular file of the
+    host's own user with one name and no link on its way, outside the agents
+    root, the tools root and every source the session writes. The launcher
+    holds it by its descriptor (``launcher_prefix``), so the file bwrap
+    binds is this one."""
+    if not path or not os.path.isabs(path):
+        raise RenderRefused(f"this host names no {what}")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise RenderRefused(f"this host's {what} is not there: {path}") from None
+    if (not stat.S_ISREG(st.st_mode) or st.st_size != len(content) or st.st_nlink != 1
+            or st.st_uid != os.getuid() or os.path.realpath(path) != os.path.normpath(path)):
+        raise RenderRefused(f"this host's {what} is not the file it must be: {path}")
+    if content:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            held = os.read(fd, len(content) + 1)
+        finally:
+            os.close(fd)
+        if held != content:
+            raise RenderRefused(f"this host's {what} is not the file it must be: {path}")
+    written = [source_of(b, host, root) for b in (*desc.binds, *desc.extra_binds) if b.rw]
+    if desc.home is not None:
+        written.append(source_of(desc.home, host, root))
+    tops = [(host.agents_root, "the agents folder"), (host.mcps_root, "the tools folder"),
+            *((w, "a folder the session writes") for w in written)]
+    for top, label in tops:
+        top = os.path.realpath(top)
+        if path == top or path.startswith(top.rstrip("/") + "/"):
+            raise RenderRefused(
+                f"this host's {what} lies in {label}, {top}, which a session reaches: {path}. Set the "
+                "machine's agents_dir and mcps_dir (satellite.conf) to folders that do not hold its state "
+                f"folder, {os.path.dirname(path)}")
+    return path
+
+
+def empty_file_source(desc: SandboxDescription, host: RenderHost, root: str) -> str:
+    """The host's empty file, which a session's start-up files are bound from."""
+    return _held_file_source(host.empty_file, b"", "empty file for a session's start-up files", desc, host, root)
+
+
+def codex_requirements_source(desc: SandboxDescription, host: RenderHost, root: str) -> str:
+    """The host's file of Codex's one rule (``CODEX_REQUIREMENTS``)."""
+    return _held_file_source(host.codex_requirements, CODEX_REQUIREMENTS, "file of Codex's rules", desc, host,
+                             root)
+
+
+def startup_lay(source: str) -> list[str]:
+    """Each start-up file of the session's home bound read-only from the
+    host's empty file, after the home's memory folder is made: a name that
+    was not there becomes an empty file the session reads and cannot write,
+    remove, rename or replace (a mount point), and zsh's compiled forms with
+    it, which zsh would read in place of a file older than they are."""
+    args: list[str] = []
+    for name in (*HOME_STARTUP_FILES, *(f"{n}.zwc" for n in ZSH_STARTUP_FILES)):
+        args.extend(["--ro-bind", source, f"{SESSION_HOME}/{name}"])
+    return args
+#: The folders where an engine keeps what it runs before each command, by
+#: the engine folder's name: Claude Code's shell snapshot (sourced before
+#: every command). The machine's empty folder is bound read-only over each in
+#: the folder the session's engine runs from (``engine_lay``), so the engine
+#: starts each command in a login shell with no snapshot, which reads only the
+#: laid start-up files. Codex's snapshot is off in the session's own settings
+#: (``core/layers/codex/spawn.py``).
+ENGINE_RO_FOLDERS = {".claude": ("shell-snapshots",)}
+#: The folders an engine writes at its start and reads again at a later
+#: start, laid as a memory folder of the sandbox's own: Claude Code's session
+#: environment, whose hook files (one folder per conversation) it runs ahead
+#: of every command. Its start hook makes a folder and a file there, so it
+#: stays writable. Every start of the engine is a new sandbox, so the folder
+#: is empty then, and nothing a session left there reaches a later start.
+ENGINE_FRESH_FOLDERS = {".claude": ("session-env",)}
+#: The files an engine reads from its own folder at its start, laid there as
+#: the machine's empty file: Codex's environment file, whose every name but
+#: its own goes into Codex's environment, over a value its start set.
+ENGINE_RO_FILES = {".codex": (".env",)}
+# A store's own sign-in, by its engine folder's name, an earlier version's
+# maybe for another account: a session that runs from a home sees it empty,
+# whenever it is written. A home start empties it in place, so the mount
 # made over the empty file at the start holds over what comes later.
 STORE_SIGN_IN_FILES = {".claude": ".credentials.json", ".codex": "auth.json"}
 
 
-def home_args(desc: SandboxDescription, host: RenderHost, root: str) -> list[str]:
+def engine_lay(engine: str, folder: str, src: str, host: RenderHost, empty_file: str) -> list[str]:
+    """The laid names of ``engine`` in the folder its session runs from:
+    ``folder`` in the sandbox, ``src`` on the host. The machine's empty
+    folder over each of ``ENGINE_RO_FOLDERS``, a memory folder of the
+    sandbox's own over each of ``ENGINE_FRESH_FOLDERS``, the machine's empty
+    file over each of ``ENGINE_RO_FILES``. bwrap makes a name that is not
+    there. Anything else at a name than its kind is refused: bwrap would
+    follow a link, and cannot lay a folder over a file or a file over a
+    folder."""
+    args: list[str] = []
+    for names, mount, is_kind, kind in (
+            (ENGINE_RO_FOLDERS.get(engine, ()), ["--ro-bind", host.empty_dir], stat.S_ISDIR, "folder"),
+            (ENGINE_FRESH_FOLDERS.get(engine, ()), ["--tmpfs"], stat.S_ISDIR, "folder"),
+            (ENGINE_RO_FILES.get(engine, ()), ["--ro-bind", empty_file], stat.S_ISREG, "file")):
+        for name in names:
+            at = os.path.join(src, name)
+            try:
+                st = os.lstat(at)
+            except FileNotFoundError:
+                st = None
+            if st is not None and not is_kind(st.st_mode):
+                raise RenderRefused(f"the engine's folder holds something else where the sandbox lays an empty "
+                                    f"{kind}: {at}")
+            args.extend([*mount, f"{folder}/{name}"])
+    return args
+
+
+def own_engine_args(desc: SandboxDescription, host: RenderHost, root: str, empty_file: str) -> list[str]:
+    """For a session with no home, which runs from a folder of its own (an
+    outside caller's tree, a wrap-up, the agent's own line), the laid names
+    of each engine folder it writes: a read-write bind under an engine
+    folder's name. A session with a home runs its engine from the home
+    alone (``home_args``)."""
+    if desc.home is not None:
+        return []
+    args: list[str] = []
+    for b in (*desc.binds, *desc.extra_binds):
+        engine = os.path.basename(b.sandbox.rstrip("/"))
+        if not b.rw or engine not in (*ENGINE_RO_FOLDERS, *ENGINE_FRESH_FOLDERS, *ENGINE_RO_FILES):
+            continue
+        src = source_of(b, host, root)
+        if os.path.isdir(src):
+            args.extend(engine_lay(engine, b.sandbox, src, host, empty_file))
+    return args
+
+
+def home_args(desc: SandboxDescription, host: RenderHost, root: str, empty_file: str) -> list[str]:
     """The sessions' homes (the platform's ``core/sandbox/session_home.py``):
     a memory folder over the ``own`` folder of every engine folder the
     session sees, so no other session's home (its sign-in) is there, then
     this session's own home bound back in writable with its hook-naming files
-    read-only, then each memory folder read-only. A mask whose engine folder
+    read-only and its engine's laid names (``engine_lay``), then each memory
+    folder read-only. A mask whose engine folder
     this host lacks hides nothing and is left out; its ``own`` is made
     (0700) when absent, and a link at any of these names is refused."""
     args: list[str] = []
@@ -576,6 +750,8 @@ def home_args(desc: SandboxDescription, host: RenderHost, root: str) -> list[str
             f = os.path.join(src, name)
             if os.path.isfile(f) and not os.path.islink(f):
                 args.extend(["--ro-bind", f, f"{desc.home.sandbox}/{name}"])
+        engine = os.path.basename(os.path.dirname(os.path.dirname(desc.home.sandbox)))
+        args.extend(engine_lay(engine, desc.home.sandbox, src, host, empty_file))
         for m in desc.home_masks:
             store = os.path.dirname(source_of(m, host, root))
             name = STORE_SIGN_IN_FILES.get(os.path.basename(store), "")
@@ -784,8 +960,8 @@ _TUN_WORDS = re.compile(r"\btun\b|\btap\b", re.IGNORECASE)
 #: switch, which stays 1 on a host whose profile is installed.
 _USERNS_WORDS = re.compile(r"namespace|uid map|unshare|clone", re.IGNORECASE)
 #: Said with a failed probe whose cause this host cannot name.
-_DOCTOR_SENTENCE = ("Run scripts/sandbox-doctor.sh where the sessions run to find what refuses it (in a Docker "
-                    "install: docker compose exec otodock-compute /opt/otodock/scripts/sandbox-doctor.sh).")
+_DOCTOR_SENTENCE = ("Run scripts/sandbox-doctor.sh where the sessions run to find what refuses it. In a Docker "
+                    "install, run docker compose exec otodock-compute /opt/otodock/scripts/sandbox-doctor.sh.")
 
 
 def _reads(path: str, value: str) -> bool:
@@ -809,9 +985,9 @@ def tun_device_problem() -> str | None:
 
 def tun_sentence(why: str) -> str:
     """The refusal for a host whose launcher cannot open its tap."""
-    return (f"The sandbox's network launcher cannot open its tap device ({why}). In a Docker install the "
-            "compute service needs the device (docker-compose.yml: devices: /dev/net/tun). On a server "
-            "without Docker load the tun module (sudo modprobe tun). Then restart.")
+    return (f"The sandbox's network launcher cannot open its tap device: {why}. In a Docker install, the "
+            "compute service needs /dev/net/tun under devices in docker-compose.yml. On a server "
+            "without Docker, load the tun module with sudo modprobe tun. Then restart.")
 
 
 def probe_cause(detail: str) -> str:
@@ -832,8 +1008,8 @@ def probe_cause(detail: str) -> str:
                 "profiles for bwrap and passt must be installed. Do not set the switch to 0: that turns "
                 "the protection off for the whole host.")
     if _reads(_DEBIAN_USERNS_SYSCTL, "0"):
-        return ("Unprivileged user namespaces are off on this host (kernel.unprivileged_userns_clone=0). "
-                "Turn them on with `sysctl kernel.unprivileged_userns_clone=1` and keep it in a file "
+        return ("Unprivileged user namespaces are off on this host: kernel.unprivileged_userns_clone is 0. "
+                "Turn them on with sysctl kernel.unprivileged_userns_clone=1, and keep the setting in a file "
                 "under /etc/sysctl.d.")
     return ""
 
@@ -860,8 +1036,12 @@ def preflight(host: RenderHost, *, timeout_s: float = 20.0) -> str | None:
     probe_host = RenderHost(
         agents_root=host.agents_root, mcps_root=host.mcps_root, empty_dir=host.empty_dir,
         launcher=host.launcher, uid=host.uid, gid=host.gid, resolv_conf=host.resolv_conf,
+        empty_file=host.empty_file, codex_requirements=host.codex_requirements,
     )
-    argv = render(desc, probe_host, ["true"])
+    try:
+        argv = render(desc, probe_host, ["true"])
+    except RenderRefused as e:
+        return f"the sandbox probe could not be built: {e}"
     try:
         out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -939,6 +1119,8 @@ def self_hash() -> str:
 __all__ = [
     "Bind", "DNS_FORWARD_ADDR", "PLATFORM_MARKER", "PROXY_FORWARD", "ROOT_ABS", "ROOT_AGENT", "ROOT_EMPTY", "ROOT_NULL",
     "ROOT_MCPS", "SSH_AGENT_SOCKET", "EXIT_BUNDLE_PATH", "RenderHost", "RenderRefused", "SandboxDescription", "agent_root",
+    "ENGINE_FRESH_FOLDERS", "ENGINE_RO_FILES", "ENGINE_RO_FOLDERS", "HOME_RO_FILES", "HOME_STARTUP_FILES", "SESSION_HOME", "ZSH_STARTUP_FILES", "empty_file_source", "engine_lay", "own_engine_args", "startup_lay",
+    "CODEX_REQUIREMENTS", "CODEX_REQUIREMENTS_PATH", "codex_requirements_source",
     "check_folders",
     "BUILD_EGRESS_NAMES", "BUILD_MASKED", "BUILD_OOM_SCORE_ADJ", "BUILD_OUTPUTS", "BUILD_SETTING_NAMES",
     "BUILD_TRUST_DIR_FILE", "BUILD_TRUST_DIR_NAME", "BUILD_TRUST_NAMES", "KIND_BUILD",

@@ -563,15 +563,19 @@ def test_the_marker_is_the_stores_own_file(agents):
 
 def test_the_boot_starts_the_pass_in_the_background():
     """One pass per start, off the event loop, never awaited before the
-    server listens."""
+    server listens: the boot's job ``history-move``, which the registrations
+    step starts as its last statement."""
     import ast
+    import inspect
+
+    import startup_jobs
+    (row,) = [r for r in startup_jobs.BOOT_JOBS if r.name == "history-move"]
+    assert (row.phase, row.start) == (startup_jobs.REGISTRATIONS, startup_jobs._move_histories)
+    assert "await asyncio.to_thread(history_move.run_pass)" in inspect.getsource(startup_jobs._move_histories)
     source = (Path(__file__).resolve().parents[2] / "startup.py").read_text(encoding="utf-8")
     boot = next(node for node in ast.parse(source).body
                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "_boot_registrations")
-    starts = [ast.unparse(node) for node in ast.walk(boot)
-              if isinstance(node, ast.Call) and "history_move.run_pass" in ast.unparse(node)]
-    assert "_bg_tasks.append(asyncio.create_task(asyncio.to_thread(history_move.run_pass)))" in starts
-    assert not any(isinstance(node, ast.Await) and "history_move" in ast.unparse(node) for node in ast.walk(boot))
+    assert "history_move" not in ast.unparse(boot)
 
 
 def test_only_object_files_are_listed_for_the_copy(folder):

@@ -53,7 +53,7 @@ def _get_user_context_dir(agent_name: str, user: UserContext) -> tuple[Path, str
     # Shared-only agents have NO per-user scope — this endpoint must not
     # quietly recreate users/<u>/ dirs there.
     if is_shared_only(agent_name):
-        raise HTTPException(400, "This agent is Shared-only — it has no per-user context")
+        raise HTTPException(400, "This agent is Shared only, so it keeps no context for each person.")
     username = task_store.get_username_by_sub(user.sub)
     if not username:
         raise HTTPException(400, "User has no username slug")

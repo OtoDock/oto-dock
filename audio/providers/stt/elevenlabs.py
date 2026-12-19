@@ -60,19 +60,18 @@ _PCM_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
 # Below this int16 RMS a frame counts as silence and its bytes are ZEROED
 # before hitting the wire (0 disables). Scribe is Whisper-family and
-# hallucinates on low-level room noise/breath during an open mic (observed
-# live 2026-07-13: trailing "Ναι, ναι, ναι…" the user never said) — zeroing
-# keeps the audio timeline intact for server-side VAD/endpointing while
-# removing the noise the model invents speech from. Normal speech RMS is
-# ~2000-8000; phone-mic ambience with AGC ~100-600.
+# hallucinates on low-level room noise/breath during an open mic (trailing
+# "Ναι, ναι, ναι…" the user never said) — zeroing keeps the audio timeline
+# intact for server-side VAD/endpointing while removing the noise the model
+# invents speech from. Normal speech RMS is ~2000-8000; phone-mic ambience
+# with AGC ~100-600.
 #
 # Zeroing alone is NOT enough: Whisper-family models hallucinate on pure
 # silence too, so committing a zeros-only buffer (the mic-stop force_endpoint
-# after a pause) still invents text conditioned on the prior context (observed
-# live 2026-07-15: trailing repeated Greek the user never said). Hence
-# ``_voiced_since_commit``: when nothing voiced was sent since the last
-# commit, commits are skipped and any partial/committed text the server
-# produces anyway is discarded.
+# after a pause) still invents text conditioned on the prior context (trailing
+# repeated Greek the user never said). Hence ``_voiced_since_commit``: when
+# nothing voiced was sent since the last commit, commits are skipped and any
+# partial/committed text the server produces anyway is discarded.
 _SILENCE_GATE_RMS = 300
 
 # Real audio keeps flowing this long (audio-time) after the last voiced frame
@@ -82,12 +81,12 @@ _GATE_HANGOVER_S = 0.6
 # Cumulative voiced audio-time required before ``_voiced_since_commit`` arms.
 # A single frame over the RMS gate (a breath, a chair creak — dictation
 # chunks are ~85 ms) used to arm the guard on its own, and Scribe's VAD then
-# emitted a tiny "voiced" commit holding only a hallucinated filler (observed
-# live: trailing "Okay." after the sentence ended). Any real word accumulates
-# well past this; a lone breath frame no longer unlocks a filler-only commit,
-# so the silence-only drop path swallows it. Pass-through frames (gate
-# disabled, non-pcm16) still arm instantly — the guard must never drop audio
-# it didn't inspect.
+# emitted a tiny "voiced" commit holding only a hallucinated filler (a
+# trailing "Okay." after the sentence ended). Any real word accumulates well
+# past this; a lone breath frame no longer unlocks a filler-only commit, so
+# the silence-only drop path swallows it. Pass-through frames (gate disabled,
+# non-pcm16) still arm instantly — the guard must never drop audio it didn't
+# inspect.
 _MIN_VOICED_ARM_S = 0.12
 
 # Scribe commits on its own after about 36 s of voice with no pause its VAD
@@ -554,7 +553,7 @@ class ElevenLabsSTT(STTProvider):
         self._transcript_ready.clear()
         # A discarded utterance's live partial must go with it — a stale
         # interim that never finalizes reads as permanent speech "evidence"
-        # to the barge-in pause monitor (audit A5, 2026-08-24).
+        # to the barge-in pause monitor.
         self._latest_interim = ""
         if discarded:
             logger.info("STT queue cleared (%s items discarded)", discarded)
@@ -601,10 +600,10 @@ class ElevenLabsSTT(STTProvider):
         ``_send_chunk`` (never ``send_audio``) so it bypasses ``_gate_silence``
         entirely — through the gate, a zeros chunk with ``silence_gate_rms: 0``
         counts as voiced and arms ``_voiced_since_commit``, unlocking the
-        silence-only commit the hallucination guard exists to block (audit
-        F9). Zeros keep the stream's audio timeline warm; partials stay
-        suppressed while nothing voiced is buffered and silence-only commits
-        are dropped, so this can never surface phantom text."""
+        silence-only commit the hallucination guard exists to block. Zeros
+        keep the stream's audio timeline warm; partials stay suppressed
+        while nothing voiced is buffered and silence-only commits are
+        dropped, so this can never surface phantom text."""
         if self._is_open:
             zeros = b"\x00" * (int(self._active_rate * 0.1) * 2)
             await self._send_chunk(zeros, commit=False)
@@ -614,7 +613,7 @@ class ElevenLabsSTT(STTProvider):
         endpointing stored from the last start()). ``clear_queue`` only
         applies to the healthy path — True after an opening (echo artifacts),
         False after a barged-in playback / from the guard task (the queue may
-        hold the interrupting utterance's finals — audit F6)."""
+        hold the interrupting utterance's finals)."""
         if self._is_open:
             if clear_queue:
                 self.clear_queue()

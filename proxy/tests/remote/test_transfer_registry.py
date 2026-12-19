@@ -12,6 +12,7 @@ import time
 import pytest
 
 from core.remote import transfer_registry as tr
+from services.notifications import file_updates
 
 # The genuine resolver, saved before the autouse fixture stubs the module
 # attribute — the scoping test exercises it directly.
@@ -196,10 +197,9 @@ async def test_recipient_scoping_uses_isolation_predicate(monkeypatch):
         "sub-root": {},
     }
     names = {"sub-alice": "alice", "sub-bob": "bob", "sub-root": "root"}
-    monkeypatch.setattr(
-        notification_manager, "resolve_targets",
-        lambda scope, target: list(users.keys()),
-    )
+    _resolve_targets = lambda scope, target: list(users.keys())
+    monkeypatch.setattr(notification_manager, "resolve_targets", _resolve_targets)
+    monkeypatch.setattr(file_updates, "resolve_targets", _resolve_targets)
     monkeypatch.setattr(task_store, "get_user", users.get)
     monkeypatch.setattr(
         task_store, "get_user_agent_roles", lambda sub: roles.get(sub, {}),

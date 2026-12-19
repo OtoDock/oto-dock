@@ -33,7 +33,9 @@ logger = logging.getLogger("otodock")
 router = APIRouter()
 
 
-_wopi_token_cache: dict[tuple[str, ...], dict] = {}
+# How long the pass a push carries lasts: it names no sign-in, and the pane
+# trades it for a pass of its own sign-in before the document loads.
+_PUSH_PASS_S = 900
 
 # The document generation of each file's newest push, from whichever chat
 # pushed it, with the sha256 of the bytes it pushed ("" when unknown: a seed
@@ -144,6 +146,19 @@ def _person_claims(sub: str, tree_rel: str, host_cache: bool, agent: str,
                                   host_cache=host_cache, session_person=session_person)
 
 
+# The files the dashboard's own viewer shows, not the editor, by ending: its
+# own list (``dashboard/src/lib/fileTypes.ts``; a test holds the two equal).
+VIEWER_ENDINGS = frozenset({
+    ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".bmp", ".tiff", ".tif",
+})
+
+
+def _shown_by_viewer(name: str) -> bool:
+    """A PDF or a picture the dashboard's own viewer shows."""
+    _, dot, ending = name.rpartition(".")
+    return bool(dot) and f".{ending.lower()}" in VIEWER_ENDINGS
+
+
 def _push_person(chat_id: str, queue_session_id: str) -> str:
     """The one person a push reaches, "" when none: its token is minted for
     them. A chat's pump turn runs as its ``wake_person``, and the pump's
@@ -173,14 +188,16 @@ def _push_person(chat_id: str, queue_session_id: str) -> str:
 
 class HookDocumentPreviewRequest(BaseModel):
     session_id: str
-    file_path: str
+    file_path: paths.PathText
     filename: str = ""
 
 
 @router.post("/v1/hooks/document-preview")
 async def hook_document_preview(req: HookDocumentPreviewRequest,
                                  authorization: str | None = Header(None)):
-    """Called by file-tools MCP to push a live Collabora preview to the chat."""
+    """Called by file-tools MCP to push a document or a picture to the chat's
+    pane: the editor for an Office file, the dashboard's viewer for a PDF or
+    a picture."""
     await verify_session_match_async(authorization, req.session_id, accept_callback=True)
 
     import config as cfg
@@ -189,13 +206,16 @@ async def hook_document_preview(req: HookDocumentPreviewRequest,
         create_wopi_token,
         encode_file_id,
         encode_wopi_id,
+        within_one_save,
     )
 
-    if not cfg.COLLABORA_URL:
-        # Match the loud-fail behaviour of /v1/documents/wopi-url. Without this,
-        # an empty COLLABORA_URL silently produces a relative iframe src and the
-        # SPA catch-all serves the dashboard's index.html — user sees the home
-        # page inside the preview iframe with no clue why.
+    # A PDF or a picture is shown by the dashboard's own viewer and needs no
+    # editor: its push carries no editor address and no token when Collabora
+    # is off. Any other file keeps the loud fail of /v1/documents/wopi-url
+    # (an empty COLLABORA_URL would make a relative frame address that the
+    # SPA catch-all answers with the dashboard's own page).
+    viewer_only = _shown_by_viewer(req.filename or req.file_path or "")
+    if not cfg.COLLABORA_URL and not viewer_only:
         raise HTTPException(
             status_code=503,
             detail="COLLABORA_URL is not configured — set it in config.env and restart the proxy.",
@@ -232,6 +252,10 @@ async def hook_document_preview(req: HookDocumentPreviewRequest,
     generation = int(now * 1000)
     digest = await asyncio.to_thread(file_digest, file_path)
     noted = pushed_generation(file_id)
+    if noted:
+        from api.media.wopi_bases import prime
+        await prime(encode_wopi_id(rel_path, noted))
+        noted = pushed_generation(file_id)
     if noted and unchanged_since_push(file_id, rel_path, digest):
         document_generation = noted
     else:
@@ -272,35 +296,21 @@ async def hook_document_preview(req: HookDocumentPreviewRequest,
             getattr(sec, "username", "") or "",
         )
     wopi_token, token_ttl = "", 0
-    if claims is not None:
+    if claims is not None and cfg.COLLABORA_URL:
         user_name, permissions = claims
-        # Reuse a WOPI token while it is still valid and opens this push's
-        # document (a token opens one document generation: a push that made
-        # a new one mints, and its entry replaces the old). Keyed by
-        # permission too, so a viewer never receives a cached edit token —
-        # or vice-versa — for the same shared file_id, by chat, so a token
-        # never carries another chat's claim, and by person.
-        cache_key = (file_id, permissions, chat_id or "", person)
-        cached = _wopi_token_cache.get(cache_key)
-        if cached and cached["expires"] > now and cached["generation"] == document_generation:
-            wopi_token, token_ttl = cached["token"], cached["ttl"]
-        else:
-            wopi_token, token_ttl = create_wopi_token(
-                rel_path, person, user_name, permissions, agent,
-                chat_id=chat_id or "", generation=document_generation,
-            )
-            for key in [k for k, v in _wopi_token_cache.items() if v["expires"] <= now]:
-                del _wopi_token_cache[key]
-            _wopi_token_cache[cache_key] = {
-                "token": wopi_token, "ttl": token_ttl, "generation": document_generation,
-                "expires": now + 12600,  # cache for 3.5 hours (token lasts 4 hours)
-            }
+        permissions, _over = await asyncio.to_thread(within_one_save, permissions, rel_path)
+        # The push names no sign-in, so its pass is short: the pane trades it
+        # for a pass of its own sign-in before it loads the document.
+        wopi_token, token_ttl = create_wopi_token(
+            rel_path, person, user_name, permissions, agent,
+            chat_id=chat_id or "", generation=document_generation, ttl=_PUSH_PASS_S,
+        )
 
     # The host page URL carries no token. Its WOPISrc is keyed by the push's
     # document generation: Collabora opens a fresh document for it (the
     # stored bytes, whatever views of an earlier push linger). The event's
     # generation is the push time, which the pane orders and reloads on.
-    wopi_url = build_cool_url(encode_wopi_id(rel_path, document_generation))
+    wopi_url = build_cool_url(encode_wopi_id(rel_path, document_generation)) if cfg.COLLABORA_URL else ""
 
     # The push's version: copy the file AS DELIVERED — right here, at push
     # time, before the agent can touch it again — into the proxy-private

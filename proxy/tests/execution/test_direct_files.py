@@ -111,7 +111,7 @@ def _program(cfg, mounts):
             await then(answer)
         return answer
 
-    def judge(asked, landed):
+    async def judge(asked, landed):
         df.landing(session.mount_table(), asked, landed)
 
     return session, call, judge
@@ -176,23 +176,32 @@ def test_role_matrix(tree):
     # The agent's own CLI state is masked (empty, read-only) out of every
     # session that does not run from it.
     masked = {"/workspace/.claude": False, "/workspace/.codex": False}
+    # Direct LLM runs no engine from a scope's folder: the engine's sign-in
+    # name there is read-only, as in every sandbox over one.
+    sign_in = {"/users/alice/.claude/.credentials.json": False}
     assert _rw(_cfg(tree, "manager", "alice")) == {
         "/users/alice": False, "/users/alice/workspace": True,
         "/users/alice/context": True, "/users/alice/.claude": True,
-        "/config": True, "/knowledge": True, "/workspace": True, **masked,
+        "/config": True, "/config/checks": False, "/knowledge": True, "/workspace": True, **masked, **sign_in,
     }
     assert _rw(_cfg(tree, "editor", "alice")) == {
         "/users/alice": False, "/users/alice/workspace": True,
         "/users/alice/context": True, "/users/alice/.claude": True,
-        "/knowledge": False, "/workspace": True, **masked,
+        "/knowledge": False, "/workspace": True, **masked, **sign_in,
     }
     assert _rw(_cfg(tree, "viewer", "alice")) == {
         "/users/alice": False, "/users/alice/workspace": True,
         "/users/alice/context": True, "/users/alice/.claude": True,
-        "/knowledge": False, "/workspace": False, **masked,
+        "/knowledge": False, "/workspace": False, **masked, **sign_in,
     }
-    # Agent scope (service sessions / Shared-only chats): no user dir.
-    assert _rw(_cfg(tree, "manager", "")) == {"/workspace": True, "/knowledge": False}
+    # Agent scope (service sessions / Shared-only chats): no user dir. The
+    # Codex folder the masks above made is a scope's engine folder: what an
+    # engine reads there is read-only.
+    codex = {f"/workspace/.codex/{name}": False for name in (
+        "AGENTS.md", "AGENTS.override.md", "auth.json", "config.toml", "hooks.json", "models.json")}
+    assert _rw(_cfg(tree, "manager", "")) == {
+        "/workspace": True, "/knowledge": False, "/workspace/.codex": True, **codex,
+        "/workspace/.claude": True, "/workspace/.claude/.credentials.json": False}
     # Below the editor tier a person never runs from the agent's state (the
     # engines refuse the session); anything run as them sees it masked.
     assert _rw(_cfg(tree, "viewer", "")) == {"/workspace": False, "/knowledge": False, **masked}
@@ -215,6 +224,9 @@ def test_absolute_virtual_paths_map_through_the_mount(tree):
     assert r.mount.sandbox == "/workspace" and r.virtual == "/workspace/notes.md"
     assert _resolve(cfg, "/knowledge/guide.md").mount.sandbox == "/knowledge"
     assert _resolve(cfg, "/config/agent.md", writing=True).mount.sandbox == "/config"
+    with pytest.raises(FileToolError, match="read-only"):
+        _resolve(cfg, "/config/checks/lint/check.json", writing=True)
+    assert _resolve(cfg, "/config/checks/lint/check.json").mount.sandbox == "/config/checks"
 
 
 def test_relative_paths_anchor_on_the_session_cwd(tree):
@@ -702,12 +714,14 @@ def test_a_link_onto_the_agent_scopes_masked_state_is_refused(tree):
 
 
 def test_a_link_onto_a_sessions_own_engine_state_is_refused(tree):
-    """The agent scope runs from workspace/.claude, so no mask covers it: a
-    link that lands there is refused by the folder's name."""
+    """The agent scope's Direct LLM session keeps its plans and its tools'
+    config in workspace/.claude, so no mask covers the folder (its engine
+    sign-in's name alone is read-only): a link that lands there is refused
+    by the folder's name."""
     agents, _ = tree
     cfg = _cfg(tree, username="")
     mounts = df.mount_table(cfg)
-    assert "/workspace/.claude" not in {m.sandbox for m in mounts}
+    assert not [m for m in mounts if m.sandbox == "/workspace/.claude" and not m.rw]
     ws = agents / AGENT / "workspace"
     (ws / ".claude" / "settings.json").write_text("{}")
     (ws / "x.md").symlink_to(".claude/settings.json")

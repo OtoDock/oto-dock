@@ -212,7 +212,7 @@ def _adapter_http_error(e: phone_adapters.PhoneAdapterError) -> HTTPException:
     """Map a PhoneAdapterError onto the HTTP envelope (502 vendor / 400 / 504)."""
     detail = e.message
     if e.vendor_status is not None:
-        detail = f"{e.message} (provider returned {e.vendor_status})"
+        detail = f"{e.message} The provider answered with code {e.vendor_status}."
     return HTTPException(status_code=e.status_code, detail=detail)
 
 
@@ -234,8 +234,8 @@ async def _resolve_verified_server(phone_server_id: int | None) -> dict:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Phone server {server['name']!r} is not verified "
-                f"(status: {server.get('bootstrap_status')}). Complete bootstrap first."
+                f"The phone server {server['name']!r} is not verified. Its state is "
+                f"{server.get('bootstrap_status')}. Finish its setup and verify it first."
             ),
         )
     return server
@@ -355,9 +355,34 @@ def _tied_user_label(sub: str, user: dict | None = None) -> str:
     return user.get("display_name") or user.get("name") or sub
 
 
+#: What anyone who calls a line that answers as the agent can do while it
+#: has no PIN, in the route form's words: one sentence, then one line each.
+#: The form's confirm and the refusal of a save without it say the same.
+AGENT_LINE_NO_PIN = "Anyone who calls this line acts as the agent itself. They can:"
+AGENT_LINE_CAN = (
+    "read, change and remove what the agent remembers",
+    "hear its Notebook",
+    "change its shared files",
+    "use its tools, its accounts and the tools you ticked",
+)
+
+#: What a tick adds to that list, one line a tool.
+AGENT_LINE_TICK_REACH = {
+    "delegation-mcp": "read the agent's shared chats and write in them",
+    "schedules-mcp": "read what the agent's tasks answered",
+}
+
+
+def agent_line_can(line_tools) -> list[str]:
+    """What anyone who calls a line with no PIN can do, with its ticks."""
+    ticked = set(line_tools or ())
+    return [*AGENT_LINE_CAN, *(said for name, said in AGENT_LINE_TICK_REACH.items() if name in ticked)]
+
+
 def _require_no_pin_acknowledged(route: dict, *, has_pin: bool, acknowledged: bool) -> None:
-    """A user-mode inbound route without a PIN saves only when the request
-    carries ``acknowledge_no_pin``: whoever dials it acts as the tied user.
+    """A user-mode or agent-mode inbound route without a PIN saves only when
+    the request carries ``acknowledge_no_pin``: whoever calls it acts as the
+    tied user or as the agent itself.
     Judged on the post-save row; ``has_pin`` counts a stored PIN and one set
     by the same request."""
     mode = route.get("identity_mode") or "caller"
@@ -366,12 +391,13 @@ def _require_no_pin_acknowledged(route: dict, *, has_pin: bool, acknowledged: bo
     if route.get("direction", INBOUND) != INBOUND or has_pin or acknowledged:
         return
     if mode == "agent":
-        detail = ("This route has no PIN. Anyone who calls it acts as the agent itself. They "
-                  "can change its shared files and use its tools, its accounts and the tools "
-                  "you ticked. Set a PIN, or send acknowledge_no_pin=true to save it without one.")
+        detail = "\n".join([
+            "This line has no PIN.", AGENT_LINE_NO_PIN,
+            *(f"- {can}" for can in agent_line_can(route.get("line_tools"))),
+            "Set a PIN, or confirm that the line runs without one."])
     else:
         who = _tied_user_label(route.get("identity_user_sub") or "")
-        detail = (f"This route has no PIN: anyone who calls it acts as {who}, with all "
+        detail = (f"This line has no PIN. Anyone who calls it acts as {who}, with all "
                   "their tools and credentials. Set a PIN, or send "
                   "acknowledge_no_pin=true to save it without one.")
     raise HTTPException(status_code=400, detail=detail)
@@ -388,7 +414,7 @@ def _tied_user_problem(sub: str, agent: str) -> str:
     if not user:
         return "The tied user no longer exists"
     if not user.get("username"):
-        return "The tied user has no username (has never logged in)"
+        return "The person this line acts as has never signed in, so they have no username yet"
     if user.get("locked_until"):
         return "The tied user account is locked"
     if not roles.is_admin(user.get("role")) and agent not in task_store.get_user_agent_roles(sub):
@@ -408,7 +434,7 @@ def _validate_route_identity(merged: dict) -> None:
     if mode not in _IDENTITY_MODES:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown identity_mode {mode!r} — expected one of {list(_IDENTITY_MODES)}",
+            detail=f"The line cannot act as {mode!r}. Pick one of {list(_IDENTITY_MODES)}.",
         )
     agent = merged.get("agent") or ""
     if mode == "user":
@@ -416,7 +442,7 @@ def _validate_route_identity(merged: dict) -> None:
         if not sub:
             raise HTTPException(
                 status_code=400,
-                detail="identity_mode 'user' needs identity_user_sub (the platform user to run as)",
+                detail="A line that acts as a person needs that person. Pick the person it runs as.",
             )
         problem = _tied_user_problem(sub, agent) or _shared_only_tie_problem(sub, agent)
         if problem:
@@ -481,15 +507,20 @@ def _route_warnings(route: dict, *, pin_configured: bool | None = None) -> list[
         if agent_line_problem(agent):
             warnings.append("This agent has no shared space: calls fall back to the per-caller identity.")
         elif not (bool(phone_route_store.get_route_pin(route["id"])) if pin_configured is None
-                  else pin_configured) and not is_outbound(route.get("direction")):
-            warnings.append("This line has no PIN: anyone who dials it acts as the agent itself.")
+                  else pin_configured):
+            warnings.append(
+                "Outbound calls on this line act as the agent itself. Whoever answers can read, "
+                "change and remove what it remembers. Set a PIN on this line."
+                if is_outbound(route.get("direction")) else
+                "This line has no PIN. Anyone who calls it acts as the agent itself. They can read, "
+                "change and remove what it remembers.")
         return warnings
     if mode == "user":
         sub = route.get("identity_user_sub") or ""
         problem = _tied_user_problem(sub, agent)
         if problem:
             warnings.append(
-                f"{problem} — calls on this route fall back to the per-caller identity."
+                f"{problem}. Calls on this line act as each caller instead."
             )
             return warnings
         user = task_store.get_user(sub) or {}
@@ -499,8 +530,8 @@ def _route_warnings(route: dict, *, pin_configured: bool | None = None) -> list[
         if is_outbound(route.get("direction")):
             if not pin_configured:
                 warnings.append(
-                    f"Outbound calls on this route run as {who}: whoever answers "
-                    "acts as that user. Set a PIN on the route."
+                    f"Outbound calls on this line act as {who}. Whoever answers "
+                    "acts as that user. Set a PIN on this line."
                 )
             elif not daemon_capability(OUTBOUND_PIN_CAPABILITY):
                 warnings.append(
@@ -510,13 +541,13 @@ def _route_warnings(route: dict, *, pin_configured: bool | None = None) -> list[
         else:
             if not pin_configured:
                 warnings.append(
-                    f"This line has no PIN: anyone who dials it runs as {who}. "
-                    "Set a PIN on the route."
+                    f"This line has no PIN. Anyone who calls it acts as {who}. "
+                    "Set a PIN on this line."
                 )
         if roles.is_admin(user.get("role")) and agent_store.is_admin_only(agent):
             warnings.append(
-                f"{who} is a platform admin on an admin-only agent; calls run "
-                "with manager rights on it (the cap for phone lines)."
+                f"{who} is an admin, and the agent is for admins only. Calls on this "
+                "line run with manager rights, the most a phone line gets."
             )
     return warnings
 
@@ -540,8 +571,8 @@ def _validate_background_sound(value: str) -> None:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Unknown background_sound {value!r} — expected one of "
-                f"{sorted(_BACKGROUND_SOUNDS)}"
+                f"There is no background sound {value!r}. Pick one of "
+                f"{sorted(_BACKGROUND_SOUNDS)}."
             ),
         )
 
@@ -559,30 +590,30 @@ def _validate_transfer_targets(targets) -> list[dict]:
     of 2 to 20 digits with an optional leading plus. Returns the normalised
     list (stripped strings, nothing else kept)."""
     if not isinstance(targets, list):
-        raise HTTPException(status_code=400, detail="transfer_targets must be a list")
+        raise HTTPException(status_code=400, detail="The transfer numbers must be a list.")
     if len(targets) > _TRANSFER_TARGETS_MAX:
         raise HTTPException(
             status_code=400,
-            detail=f"transfer_targets: at most {_TRANSFER_TARGETS_MAX} targets on a route")
+            detail=f"A line takes at most {_TRANSFER_TARGETS_MAX} transfer numbers.")
     out: list[dict] = []
     seen: set[str] = set()
     for i, entry in enumerate(targets, start=1):
         if not isinstance(entry, dict):
-            raise HTTPException(status_code=400, detail=f"transfer_targets: entry {i} must be an object")
+            raise HTTPException(status_code=400, detail=f"Transfer number {i} must have a label and a number.")
         label = str(entry.get("label") or "").strip()
         number = str(entry.get("number") or "").strip()
         if not label or len(label) > _TRANSFER_LABEL_MAX:
             raise HTTPException(
                 status_code=400,
-                detail=f"transfer_targets: entry {i} needs a label of 1 to {_TRANSFER_LABEL_MAX} characters")
+                detail=f"Transfer number {i} needs a label of 1 to {_TRANSFER_LABEL_MAX} characters.")
         if not _TRANSFER_NUMBER_RE.fullmatch(number):
             raise HTTPException(
                 status_code=400,
-                detail=f"transfer_targets: entry {i} ({label}) needs a number of 2 to 20 digits, "
-                       "with an optional leading +")
+                detail=f"Transfer number {i}, {label}, needs 2 to 20 digits. "
+                       "It may start with a plus.")
         if label.casefold() in seen:
             raise HTTPException(
-                status_code=400, detail=f"transfer_targets: the label {label!r} is used twice")
+                status_code=400, detail=f"The label {label!r} is used for two transfer numbers.")
         seen.add(label.casefold())
         out.append({"label": label, "number": number})
     return out
@@ -599,7 +630,7 @@ def _validate_voice_id(value) -> str:
     if len(value) > _VOICE_ID_MAX or any(ch.isspace() for ch in value):
         raise HTTPException(
             status_code=400,
-            detail=f"voice_id must be at most {_VOICE_ID_MAX} characters with no spaces")
+            detail=f"A voice ID has at most {_VOICE_ID_MAX} characters and no spaces.")
     return value
 
 
@@ -796,7 +827,7 @@ async def update_phone_route(
         except Exception as e:
             logger.error("Storing the PIN for route %s failed: %s", route_id, type(e).__name__)
             raise HTTPException(
-                status_code=500, detail="The PIN could not be stored; the route is unchanged") from e
+                status_code=500, detail="The PIN could not be saved. The line is unchanged.") from e
 
     identity_changed = any(
         f in data and data[f] != existing.get(f)
@@ -981,7 +1012,7 @@ async def preview_route_mcps(
     """
     require_admin(user)
     if identity_mode not in _IDENTITY_MODES:
-        raise HTTPException(status_code=400, detail=f"Unknown identity_mode {identity_mode!r}")
+        raise HTTPException(status_code=400, detail=f"The line cannot act as {identity_mode!r}.")
     if not await asyncio.to_thread(agent_store.agent_exists, agent):
         raise HTTPException(status_code=404, detail="Agent not found")
     from services.mcp import mcp_registry, outside_picks
@@ -1070,13 +1101,13 @@ async def create_phone_server(
 ):
     u = require_admin(user)
     if req.adapter_type not in phone_adapters.ADAPTER_CLASSES:
-        raise HTTPException(status_code=400, detail="Unknown adapter_type")
+        raise HTTPException(status_code=400, detail="This kind of phone server is not known.")
     if req.adapter_type not in phone_adapters.available_adapter_types():
         # Local PBX (Asterisk/FreePBX) is disabled on this install (e.g. OtoDock
         # cloud) — see config.LOCAL_PBX_ENABLED.
         raise HTTPException(
             status_code=400,
-            detail=f"Adapter type {req.adapter_type!r} is disabled on this install",
+            detail=f"Phone servers of the kind {req.adapter_type!r} are turned off on this install.",
         )
     data = req.model_dump(exclude={"ami_secret", "twilio_auth_token"})
     try:

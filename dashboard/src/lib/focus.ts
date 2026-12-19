@@ -1,4 +1,4 @@
-// Viewer focus (APPS.md "Live apps"): what this tab is looking at,
+// Viewer focus: what this tab is looking at,
 // reported to the server so an agent's turn can carry one line while an app
 // is on screen. Derived, not declared: every AppFrame registers its app
 // while mounted (the only component that puts an app on screen, whichever
@@ -21,6 +21,8 @@ interface MountedApp {
   id: string
   title: string
   slug: string
+  /** The app's own agent; the line names it when the turn's agent differs. */
+  agent: string
   /** A chat-scoped Dock pin: the anchor chat's own board wins over a
    *  project board mounted beside it. */
   chatScoped: boolean
@@ -29,6 +31,19 @@ interface MountedApp {
 
 const DEBOUNCE_MS = 250
 const TITLE_MAX = 120
+// The matchers' bound on the text after "The user is looking at the app ",
+// in UTF-16 units (a string's length here; the server counts the same).
+const LINE_TEXT_MAX = 200
+
+/** `text` cut to `units` UTF-16 units, never inside a character. */
+function cutUnits(text: string, units: number): string {
+  let out = ''
+  for (const c of text) {
+    if (out.length + c.length > units) break
+    out += c
+  }
+  return out
+}
 
 type Sender = (frame: Record<string, unknown>) => void
 
@@ -97,8 +112,8 @@ export function setPageFocus(f: ViewerFocus): void {
   schedule()
 }
 
-export function appMounted(app: { id: string; title: string; slug: string }, chatScoped = false): void {
-  mounted.push({ id: app.id, title: app.title, slug: app.slug, chatScoped, at: ++seq })
+export function appMounted(app: { id: string; title: string; slug: string; agent?: string }, chatScoped = false): void {
+  mounted.push({ id: app.id, title: app.title, slug: app.slug, agent: app.agent ?? '', chatScoped, at: ++seq })
   schedule()
 }
 
@@ -114,20 +129,28 @@ export function setFocusSharing(on: boolean): void {
 }
 
 /** The prompt line, the same shape the server builds: the title flattened
- *  and unable to close the bracket, the slug as the handle. */
-export function formatFocusLine(title: string, slug: string): string {
+ *  and unable to close the bracket, the slug as the handle, and `home`, the
+ *  app's own agent, when it is not the turn's. The title is cut so the line
+ *  stays inside the matchers' bound; a home that leaves no room is left out. */
+export function formatFocusLine(title: string, slug: string, home = ''): string {
   const kept = Array.from(title || '')
     .filter((c) => c !== '[' && c !== ']' && (c.charCodeAt(0) >= 32 || c === '\t' || c === '\n' || c === '\r'))
     .join('')
-  const clean = kept.split(/\s+/).filter(Boolean).join(' ').slice(0, TITLE_MAX).trim() || slug
-  return `[The user is looking at the app "${clean}" (${slug}) right now.]`
+  const where = home ? `${slug}, from ${home}` : slug
+  const tail = ` (${where}) right now.`
+  const room = Math.min(TITLE_MAX, LINE_TEXT_MAX - 2 - tail.length)
+  if (room < 1) return formatFocusLine(title, slug)
+  const clean = cutUnits(kept.split(/\s+/).filter(Boolean).join(' '), room).trim() || cutUnits(slug, room)
+  return `[The user is looking at the app "${clean}"${tail}]`
 }
 
-/** The line an interactive send carries after the time stamp, or ''. */
-export function focusPreludeLine(): string {
+/** The line an interactive send to `agent` carries after the time stamp, or
+ *  ''. With no agent the line names the app's home, which is always true. */
+export function focusPreludeLine(agent = ''): string {
   if (!sharing) return ''
   const top = topApp()
-  return top ? formatFocusLine(top.title, top.slug) : ''
+  if (!top) return ''
+  return formatFocusLine(top.title, top.slug, top.agent && top.agent !== agent ? top.agent : '')
 }
 
 /** After a (re)connect the server knows nothing: send the value now. */

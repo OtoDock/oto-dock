@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from auth import github_reach
 from auth.providers import UserContext, get_current_user, require_user
+from services.mcp import tool_listing
 from storage.identity import credential_store
 
 router = APIRouter(dependencies=[Depends(require_user)])
@@ -57,8 +58,13 @@ async def put_agent_account(
     ``{status, repositories, read_only, is_default}`` of the row as written.
     """
     from api.mcp import credentials as credentials_api
+    from services.oauth import github_apps
     await credentials_api._own_choice_gates(user, mcp_name, body.agent_name, body.account_label)
     await credentials_api._check_own_reach(body, mcp_name, user, replaces_set=False)
+    before = await asyncio.to_thread(
+        credential_store.get_account_agent_binding, user.sub, mcp_name, body.agent_name,
+        body.account_label,
+    )
     ok = await asyncio.to_thread(
         functools.partial(
             credential_store.add_account_to_agent,
@@ -69,10 +75,13 @@ async def put_agent_account(
     )
     if not ok:
         raise HTTPException(404, f"Account '{body.account_label}' not found for {mcp_name}")
+    tool_listing.credential_arrived(mcp_name, agents=(body.agent_name,), person=user.sub)
     row = await asyncio.to_thread(
         credential_store.get_account_agent_binding, user.sub, mcp_name, body.agent_name,
         body.account_label,
     )
+    if github_apps.reach_digest(row) != github_apps.reach_digest(before):
+        await github_apps.reach_changed(mcp_name, body.agent_name, user.sub, body.account_label, personal=True)
     return {
         "status": "ok",
         "repositories": list(row.repositories) if row else [],
@@ -100,6 +109,8 @@ async def delete_agent_account(
     )
     if not gone:
         raise _not_in_set(mcp_name, agent_name, account_label)
+    from services.oauth import github_scoped
+    await github_scoped.mark_unused(mcp_name, user.sub, account_label)
     return {"status": "ok"}
 
 
@@ -119,4 +130,5 @@ async def put_agent_default_account(
     )
     if not ok:
         raise _not_in_set(mcp_name, agent_name, body.account_label)
+    tool_listing.credential_arrived(mcp_name, agents=(agent_name,), person=user.sub)
     return {"status": "ok"}

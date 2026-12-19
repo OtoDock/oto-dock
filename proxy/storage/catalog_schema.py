@@ -121,10 +121,34 @@ def template_document(folder: Path, schema: dict[str, Any],
     read into it: a document ``read`` refuses (a link, not a regular file,
     past the cap) or that is not JSON. ``read(folder, rel)`` returns the bytes
     or raises ``OSError``."""
+    return _folder_document(folder, schema.get("x-otodock-documents") or [], read)
+
+
+def app_entry_document(folder: Path, schema: dict[str, Any],
+                       read: Reader = read_plain) -> tuple[dict[str, Any], list[str]]:
+    """An app entry's folder (``apps/<entry>/`` of the agents catalog) as
+    the document the template schema's ``appEntry`` describes, read as a
+    template's folder is."""
+    entry = (schema.get("$defs") or {}).get("appEntry") or {}
+    return _folder_document(folder, entry.get("x-otodock-documents") or [], read)
+
+
+def app_entry_problems(document: dict[str, Any], schema: dict[str, Any]) -> list[str]:
+    """Where an app entry's document breaks ``appEntry``, as sentences; a
+    schema that does not describe app entries refuses every one."""
+    defs = schema.get("$defs") or {}
+    if "appEntry" not in defs:
+        return ["App entries need the 2.1 schema."]
+    return _problems(document, {"$schema": schema.get("$schema"), "$defs": defs, "$ref": "#/$defs/appEntry"},
+                     label="")
+
+
+def _folder_document(folder: Path, patterns: list[str],
+                     read: Reader) -> tuple[dict[str, Any], list[str]]:
     document: dict[str, Any] = {}
     problems: list[str] = []
     named: set[str] = set()
-    for pattern in schema.get("x-otodock-documents") or []:
+    for pattern in patterns:
         for rel in _expand(folder, str(pattern).split("/")):
             named.add(rel)
             try:

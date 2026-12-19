@@ -16,11 +16,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import stat
 import sys
 from pathlib import Path
 
+from .._vendored import cli_start_settings, codex_start_settings
 from ..config import otodock_dir, session_tools_env, write_command_wrappers
 from ..host import safe_fs
 from ..sessions import session_homes
@@ -28,6 +28,7 @@ from ..sessions.cli_session import (
     _write_cli_hooks,
     _write_hook_scripts,
     remove_prompt_file,
+    session_denied_argv,
     write_prompt_file,
 )
 from .pty_session_base import BasePtySession
@@ -185,6 +186,8 @@ class PtySession(BasePtySession):
         self._claude_dir.mkdir(parents=True, exist_ok=True)
         self._engine_dir = session_homes.open_home(
             self._claude_dir, self.session_id, self.config.get("session_home"))
+        if self._engine_dir != self._claude_dir:
+            session_homes.clear_store(self.agent_dir, self.config["claude_dir_relative"])
 
         # Wipe Claude Code's built-in auto-memory (the otodock memory-mcp is the
         # single source of truth); leave session JSONLs for --resume.
@@ -218,18 +221,18 @@ class PtySession(BasePtySession):
             mcp_file.write_text(json.dumps({"mcpServers": {}}, indent=2))
 
         _write_cli_hooks(self._engine_dir, self.config.get("disallowed_tools"),
-                         int(self.config.get("start_context_parts") or 0), scripts_dir=self._claude_dir)
+                         int(self.config.get("start_context_parts") or 0), scripts_dir=self._claude_dir,
+                         cleanup_days=int(self.config.get("retention_days") or 0))
 
         # OAuth file delivery (mirrors CLISession): the TUI authenticates from
         # .credentials.json in CLAUDE_CONFIG_DIR; rewritten on rotation by
         # ``credentials_update`` pushes.
-        creds = self.config.get("credentials_json")
-        if creds:
-            session_homes.write_sign_in(self._engine_dir, ".credentials.json", creds)
+        session_homes.write_or_drop_sign_in(self._engine_dir, ".credentials.json",
+                                            self.config.get("credentials_json"))
 
         # Build env (mirrors CLISession): curate ambient → overlay platform env →
         # the SSH agent socket and the exit's door (OTO_SSH_KEY_DIR, SSH_AUTH_SOCK) →
-        # CLAUDE_CONFIG_DIR + disable-auto-memory → translate sandbox-virtual paths.
+        # CLAUDE_CONFIG_DIR + every spawn's flags → translate sandbox-virtual paths.
         # The shared base already set OTO_SESSION_ID + UTF-8 + TERM.
         env = self._base_env()
         env.update(await self._session_agent_env())
@@ -241,22 +244,8 @@ class PtySession(BasePtySession):
         # reports the CLI's live mode. Without it the forwarder posted every
         # full tool result to a session with no pump.
         env["OTO_INTERACTIVE"] = "1"
-        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-        env["DISABLE_AUTOUPDATER"] = "1"  # version pin/freeze (see VERSIONS.md)
-        # Platform is the only skill source (mirrors proxy env_builder).
-        env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
-        # Nested subagents (depth-3 default since CC 2.1.219) are invisible to
-        # the platform — freeze at depth 1. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] = "1"
-        # CC 2.1.233 removed Todo/Task tools on newer models; the dashboard
-        # todo checklist depends on their frames. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
-        # The advisor tool is a model call the platform can neither meter nor
-        # show. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
-        # Tools that really start connect together, not three at a time.
-        # Mirrors proxy env_builder.
-        env["MCP_SERVER_CONNECTION_BATCH_SIZE"] = str(min(16, max(3, 2 * (os.cpu_count() or 1))))
+        # The flags every Claude Code spawn sets (``cli_start_settings.spawn_env``).
+        env.update(cli_start_settings.spawn_env(codex_start_settings.root_bash()))
         env.pop("CLAUDECODE", None)
         env = session_tools_env(self._translate_env(env), self._claude_dir)
 
@@ -284,6 +273,7 @@ class PtySession(BasePtySession):
         # shows the bypass screen a no-viewer can't accept). The PreToolUse hook
         # still enforces the floor + auto-allows in auto modes.
         cmd += ["--permission-mode", terminal_permission_mode(self.config)]
+        cmd += session_denied_argv(self.config)
         if mcp_config is not None:
             cmd += ["--mcp-config", str(mcp_file)]
         _is_resume = bool(
@@ -291,13 +281,10 @@ class PtySession(BasePtySession):
         )
         # The prompt file on fresh AND --resume starts, as the local TUI (which
         # reuses the -p argv) always did: transcripts persist messages only.
-        # Claude Code ≥ 2.1.267 would otherwise re-send the prompt it recorded
-        # on the conversation's first request on every resume — recording off;
-        # and only the platform's settings.json is read (a plugin enabled from
-        # this terminal at the local scope lands in settings.local.json). Both
-        # flags exist on the previous pin 2.1.281 too.
+        # Then every spawn's flags: the prompt's recording off and the
+        # platform's settings.json alone.
         cmd += ["--append-system-prompt-file", str(prompt_file)]
-        cmd += ["--system-prompt-snapshot", "off", "--setting-sources", "user"]
+        cmd += cli_start_settings.START_FLAGS
         cmd += key_helper_args(env)
         # NO --output-format/--input-format/--verbose: that's the -p pump's wire.
         if _is_resume:

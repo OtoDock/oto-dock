@@ -24,7 +24,8 @@ import re
 import string
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -141,11 +142,16 @@ def normalize(full_name: str) -> str:
 class Reach:
     """What a binding lets an agent do on GitHub. ``personal``: the person
     narrowed their own connection (a user-scope session), so the sentences
-    say "You"; a service binding's reach is a manager's."""
+    say "You"; a service binding's reach is a manager's. ``held``: GitHub
+    holds the binding's list, so the reach names no repositories and only
+    a command that would print the token stays refused beside Read only
+    (``services/oauth/github_scoped.py`` alone builds one); it rides the
+    dict, outside the digest."""
 
     repositories: frozenset[str] = field(default_factory=frozenset)
     read_only: bool = False
     personal: bool = False
+    held: bool = False
 
     @property
     def narrows(self) -> bool:
@@ -161,16 +167,21 @@ class Reach:
 
     def to_dict(self) -> dict[str, Any]:
         """The shape a credential and a session descriptor carry; a
-        service reach's has no ``personal`` key."""
-        return {**self._judged(), **({"personal": True} if self.personal else {})}
+        service reach's has no ``personal`` key, and only a held one a
+        ``held`` key."""
+        return {**self._judged(), **({"personal": True} if self.personal else {}),
+                **({"held": True} if self.held else {})}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> Reach | None:
+        """A held reach names no repositories: a dict that stores any, even
+        unreadable ones, reads as the list it names."""
         if not isinstance(data, Mapping):
             return None
         names = data.get("repositories")
-        return reach_of(names if isinstance(names, list) else [], bool(data.get("read_only")),
-                        personal=data.get("personal") is True)
+        reach = reach_of(names if isinstance(names, list) else [], bool(data.get("read_only")),
+                         personal=data.get("personal") is True)
+        return replace(reach, held=True) if data.get("held") is True and names == [] else reach
 
     def digest(self) -> str:
         """A short stable name of what this reach allows (an installation's
@@ -282,6 +293,12 @@ SEARCH_ADDRESS = "A search's address holds q, and may hold sort, order, per_page
 SEARCH_CONTROL = "Take the control characters out of the search."
 SEARCH_OWN_WORD = "Write each repo:owner/name as a word of its own, with a plain space before it."
 SEARCH_FIRST = "Write repo:owner/name as a word of its own before any quotation mark, with a plain space after it."
+SEARCH_NAME_ONE = "Add repo:owner/name to the search."
+COMPARE_REFUSED = "A compare may name only these repositories and their own branches."
+GH_BRANCH_REFUSED = "Write the branch's name in place of {branch}."
+GH_FLAG_QUOTE = "Write this flag's value without a quotation mark."
+GH_NO_REPOSITORY = ("This gh command works in no repository. Use a gh command that works in one of them, "
+                    "with -R owner/name.")
 LINKS_REFUSED = "A change of an issue's sub-issues, dependencies or related issues is not allowed for it."
 METHOD_REFUSED = "This agent's GitHub reach does not allow this request."
 PATH_REFUSED = "A path in this request could lead outside the repository, so it was refused."
@@ -431,9 +448,14 @@ def _judge_call(
     query_key = next((k for k in _QUERY_KEYS if isinstance(args.get(k), str)), "") if name in _SEARCH_TOOLS else ""
     query = str(args.get(query_key) or "") if query_key else ""
     if query_key:
-        if widens(query):
-            return _WIDENING_SENTENCE.format(only=_only(reach)), None
-        named += named_in_query(query)
+        # A query that names a repository is held by the one reader; one that
+        # names none may not hide a scope word, and gets the list's own.
+        searched = named_in_query(query)
+        fault = (list_search_fault(reach, query) if searched else
+                 _WIDENING_SENTENCE.format(only=_only(reach)) if widens(query) else _search_fault(reach, query))
+        if fault:
+            return fault, None
+        named += searched
     for n in named:
         if n not in reach.repositories:
             return outside_sentence(reach, n), None
@@ -441,9 +463,10 @@ def _judge_call(
         return "", None
     if query_key:
         if len(reach.repositories) > MAX_ADDED_QUALIFIERS:
-            return f"{_only(reach)} Add repo:owner/name to the search.", None
+            return f"{_only(reach)} {SEARCH_NAME_ONE}", None
+        # In front of the words: no quotation mark of the query can hold them.
         added = " ".join(f"repo:{n}" for n in sorted(reach.repositories))
-        return "", {**args, query_key: f"{query} {added}".strip()}
+        return "", {**args, query_key: f"{added} {query}".strip()}
     return f"{_only(reach)} The tool {name} names none of them.", None
 
 
@@ -624,6 +647,10 @@ _GH_SHOW_TOKEN = frozenset({"-t", "--show-token"})
 _GH_TOKEN_VERBS = frozenset({"token", "git-credential"})
 _GH_USER_ENDPOINT = "user"
 _GH_PLACEHOLDERS = ("{owner}", "{repo}")
+# gh fills these anywhere in an address, in either spelling, a ``:`` one up
+# to an ASCII word boundary, as gh finds it (gh 2.103.3).
+_GH_PLACEHOLDER = re.compile(r"\{(?:owner|repo)\}|:(?:owner|repo)\b", re.ASCII)
+_GH_BRANCH = re.compile(r"\{branch\}|:branch\b", re.ASCII)
 # ``gh repo`` verbs whose first argument is the repository they work on,
 # and the ones that make a new repository or list an account's.
 _GH_REPO_TARGET = frozenset({"view", "clone", "edit", "delete", "archive", "unarchive", "sync", "set-default"})
@@ -634,6 +661,11 @@ _GH_REPO_SOURCE = "--source"
 # search, so the qualifiers' repositories are judged beside it.
 _GH_QUERY_FLAGS = frozenset({"--search", "-S"})
 _GH_QUERY_GROUPS = frozenset({"pr", "issue"})
+_GH_LIST = "list"
+# What makes gh quote a word of a search, and the kinds whose words it
+# wraps in parentheses (gh 2.103.3).
+_GH_QUOTED = frozenset(' "\t\r\n')
+_GH_WRAPPED = frozenset({"issues", "prs"})
 # The groups that take an issue or a pull request by its address and then
 # work in the address's repository. In every other group an address among
 # the words is a name, a tag or a file, and gh works where it would without.
@@ -654,6 +686,16 @@ _GH_WIDENING_FLAGS: dict[str, frozenset[str]] = {
     "ruleset": frozenset({"--org", "-o"}),
 }
 _GH_END_OF_FLAGS = "--"
+# The commands that hand the words after ``--`` to git. For every other one
+# they are gh's own arguments.
+_GH_GIT_TAIL = frozenset({("repo", "clone"), ("repo", "fork"), ("gist", "clone")})
+# The flags gh writes into no search: output, paging, the repository and the
+# search itself (both judged on their own). Every other flag with a value of a
+# search or a list command goes into the text gh sends, quoted as a word.
+_GH_NOT_IN_TEXT = frozenset({
+    "-L", "--limit", "--json", "-q", "--jq", "-t", "--template", "-R", "--repo", "-S", "--search",
+    "--sort", "--order", "--hostname",
+})
 
 GH_UNREADABLE = (
     "OtoDock does not know a flag of this gh command, so it did not run. "
@@ -681,17 +723,23 @@ class _GhCommand:
 def _gh_parse(argv: list[str]) -> _GhCommand:
     """gh's own reading of its arguments (``auth/gh_flags``): a flag that
     takes a value takes the next word or what follows ``=``, short flags
-    bundle, ``--`` ends the flags (what follows is git's). A flag gh's help
-    does not list, with a word after it, makes the command unreadable: the
-    word could be its value or an argument."""
+    bundle, ``--`` ends the flags and what follows it are words, but for the
+    three commands that hand the rest to git: after their own argument the
+    words are git's. A flag gh's help does not list,
+    with a word after it, makes the command unreadable: the word could be
+    its value or an argument."""
     cmd = _GhCommand()
     i = 0
     while i < len(argv):
         word = argv[i]
-        if word == _GH_END_OF_FLAGS:
-            break
         group = cmd.words[0] if cmd.words else ""
         verb = cmd.words[1] if len(cmd.words) > 1 and group not in _GH_NO_VERB else ""
+        if word == _GH_END_OF_FLAGS:
+            after = argv[i + 1:]
+            if (group, verb) in _GH_GIT_TAIL:
+                after = after[:1] if len(cmd.words) == 2 else []
+            cmd.words.extend(after)
+            break
         nxt = argv[i + 1] if i + 1 < len(argv) else None
         if word.startswith("--") and len(word) > 2:
             name, eq, value = word.partition("=")
@@ -760,11 +808,46 @@ def _gh_owner_missing(reach: Reach, word: str) -> str:
     return ""
 
 
-def _gh_query_refusal(reach: Reach, query: str, named: list[str]) -> str:
-    if widens(query):
-        return _WIDENING_SENTENCE.format(only=_only(reach))
-    named += named_in_query(query)
-    return ""
+def _gh_quote(text: str) -> str:
+    """A value as gh writes it into a search: quoted when it holds a blank
+    or a quotation mark (read from a capture of gh 2.103.3)."""
+    return json.dumps(text, ensure_ascii=False) if any(c in text for c in _GH_QUOTED) else text
+
+
+def _gh_word(word: str) -> str:
+    """One word of ``gh search`` as gh writes it into the text it sends: for
+    a qualifier its value alone is quoted."""
+    key, sep, value = word.partition(":")
+    return f"{key}:{_gh_quote(value)}" if sep else _gh_quote(word)
+
+
+def _gh_text_flags(cmd: _GhCommand) -> list[tuple[str, str]]:
+    """The flags whose values gh writes into a search's text."""
+    return [(f, v) for f, v in cmd.flags if v is not None and f not in _GH_NOT_IN_TEXT]
+
+
+def _gh_qualifiers(cmd: _GhCommand) -> list[str]:
+    """The qualifiers gh writes into a search from a command's other flags
+    (``--label``, ``--author`` …): each value quoted as a word. A list
+    flag's value is taken whole, as typed, so every quotation mark it holds
+    is in the text judged."""
+    return [f"{f.lstrip('-')}:{_gh_quote(v)}" for f, v in _gh_text_flags(cmd)]
+
+
+def _gh_search_texts(kind: str, words: list[str], repositories: list[str],
+                     qualifiers: Iterable[str] = ()) -> list[str]:
+    """The texts ``gh search <kind>`` may send GitHub: its words, in
+    parentheses for issues and pull requests, then the qualifiers of its
+    other flags and a ``repo:`` for each ``-R``. gh sorts the qualifiers by
+    name, ``repo`` among them, and a flag's qualifier is not always named
+    as the flag, so both orders are judged: the flags' qualifiers before
+    the ``repo:`` ones and after them."""
+    text = " ".join(_gh_word(w) for w in words)
+    if kind in _GH_WRAPPED:
+        text = f"( {text} )"
+    repos, quals = [f"repo:{r}" for r in repositories], list(qualifiers)
+    orders = [[*quals, *repos], [*repos, *quals]] if quals and repos else [[*quals, *repos]]
+    return [" ".join([text, *order]) for order in orders]
 
 
 def _gh_named(
@@ -774,7 +857,10 @@ def _gh_named(
     the ones gh works in, in place of the working directory's, and the ones
     it reaches beside it. A second repository without its owner is refused."""
     works_in = [_gh_repo_flag(r) for r in cmd.values(_GH_REPO_FLAGS)]
-    if gh_repo.strip():
+    if gh_repo.strip() and group in _GH_IN_A_REPOSITORY:
+        # Only a command that works in a repository reads GH_REPO: gh search
+        # works in what its text names, and the account's own commands (its
+        # gists, projects, keys) in none. gh api reads it for its placeholders.
         works_in.append(_gh_repo_flag(gh_repo))
     beside: list[str] = []
     second = _GH_SECOND_ARGUMENT.get((group, verb))
@@ -809,7 +895,7 @@ def judge_gh(
     and ``GH_HOST``, which gh falls back on. Judged: the repository gh works
     in (what the command names in its place, else every GitHub remote) and
     every repository the command names beside it."""
-    if not reach.narrows:
+    if not reach.narrows and not reach.held:
         return ""
     cmd = _gh_parse(list(argv or []))
     if cmd.unreadable:
@@ -829,6 +915,10 @@ def judge_gh(
     identity = group == _GH_AUTH and verb == "status"
     if not reach.repositories or identity:
         return ""
+    if group not in _GH_IN_A_REPOSITORY and group not in (_GH_SEARCH, _GH_API):
+        # A command of the account's own works in no repository: under a list
+        # it is refused, whatever it names.
+        return f"{_only(reach)} {GH_NO_REPOSITORY}"
     if group == _GH_API and path == _GH_USER_ENDPOINT:
         # Who the account is: the address is judged as the exit judges the
         # request it becomes.
@@ -841,11 +931,11 @@ def judge_gh(
     refusal, works_in, beside = _gh_named(reach, cmd, group, verb, gh_repo)
     if refusal:
         return refusal
-    if group in _GH_QUERY_GROUPS:
-        for query in cmd.values(_GH_QUERY_FLAGS):
-            refusal = _gh_query_refusal(reach, query, beside)
-            if refusal:
-                return refusal
+    queries = cmd.values(_GH_QUERY_FLAGS) if group in _GH_QUERY_GROUPS else []
+    for query in queries:
+        if widens(query):
+            return _WIDENING_SENTENCE.format(only=_only(reach))
+        beside += named_in_query(query)
     if group == _GH_REPO:
         if verb in _GH_REPO_NOT_ALLOWED:
             return f"{_only(reach)} The command gh repo {verb} is not allowed for it."
@@ -855,10 +945,11 @@ def judge_gh(
                 return refusal
             works_in.append(_gh_repo_flag(args[0]))
         works_in += [_gh_repo_flag(v) for v in cmd.values(frozenset({_GH_REPO_SOURCE}))]
-    if group == _GH_SEARCH:
-        refusal = _gh_query_refusal(reach, " ".join(args), works_in)
+    if group == _GH_SEARCH or (group in _GH_QUERY_GROUPS and verb == _GH_LIST):
+        refusal, named = _gh_search_refusal(reach, cmd, group, verb, args)
         if refusal:
             return refusal
+        works_in += named
     in_a_repository = group in _GH_IN_A_REPOSITORY
     tail: str | None = None
     if group == _GH_API:
@@ -867,12 +958,28 @@ def judge_gh(
         # ``repos/<owner>/<name>/…`` (the root, a search, a whole address).
         if has_traversal(path) or "%" in path:
             return PATH_REFUSED
+        if _GH_BRANCH.search(path):
+            return f"{_only(reach)} {GH_BRANCH_REFUSED}"
         segments = path.split("/")
         if len(segments) < 3 or segments[0] != _REPOS:
             return f"{_only(reach)} This gh api call names none of them."
         if tuple(segments[1:3]) == _GH_PLACEHOLDERS:
             in_a_repository = True              # gh fills them from GH_REPO or the remote
             tail = "/".join(segments[3:])
+            if gh_repo.strip():
+                works_in.append(_gh_repo_flag(gh_repo))
+        elif _GH_PLACEHOLDER.search("/".join(segments[3:])):
+            # gh fills a placeholder after the name from the repository it
+            # works in: each address it may become is judged.
+            fillers = ([_gh_repo_flag(gh_repo)] if gh_repo.strip() else
+                       [n for n in (name_of_remote(r) for r in remotes or []) if n])
+            if not fillers:
+                return f"{_only(reach)} This gh command names none of them."
+            for n in fillers:
+                refusal = _gh_api_refusal(reach, cmd, _gh_fill(path, n))
+                if refusal:
+                    return refusal
+            works_in.append(f"{segments[1]}/{segments[2]}".lower())
         else:
             # The address names its repository: the request's rule owns
             # whether it may go.
@@ -887,14 +994,60 @@ def judge_gh(
             return outside_sentence(reach, n)
     if not works_in:
         return f"{_only(reach)} This gh command names none of them."
+    refusal = _gh_list_search_refusal(reach, cmd, group, verb, queries, works_in)
+    if refusal:
+        return refusal
     if tail is not None:
         # gh writes the repository into the address: each one it may take is
         # judged as the address it becomes.
         for n in works_in:
-            refusal = _gh_api_refusal(reach, cmd, f"{_REPOS}/{n}/{tail}".rstrip("/"))
+            refusal = _gh_api_refusal(reach, cmd, _gh_fill(f"{_REPOS}/{n}/{tail}".rstrip("/"), n))
             if refusal:
                 return refusal
     return ""
+
+
+def _gh_search_refusal(reach: Reach, cmd: _GhCommand, group: str, verb: str,
+                       args: list[str]) -> tuple[str, list[str]]:
+    """A command that sends a search's text (``gh search``, a list command):
+    a quotation mark in a flag's value gh writes into it is refused, and
+    ``gh search`` is judged as the texts it may send (``_gh_search_texts``).
+    The refusal, and the repositories its text names. A search that names
+    none is refused later, by the command's own rule."""
+    if any('"' in v for _f, v in _gh_text_flags(cmd)):
+        return f"{_only(reach)} {GH_FLAG_QUOTE}", []
+    if group != _GH_SEARCH:
+        return "", []
+    texts = _gh_search_texts(verb, args, [_gh_repo_flag(r) for r in cmd.values(_GH_REPO_FLAGS)],
+                             _gh_qualifiers(cmd))
+    for text in texts:
+        refusal = list_search_fault(reach, text)
+        if refusal and not refusal.endswith(SEARCH_NAME_ONE):
+            return refusal, []
+    return "", named_in_query(texts[0])
+
+
+def _gh_list_search_refusal(reach: Reach, cmd: _GhCommand, group: str, verb: str,
+                            queries: list[str], works_in: list[str]) -> str:
+    """A list command's search: gh sends it as "( <search> ) <its flags'
+    qualifiers> repo:<the repository it works in>", which no other check
+    reads, so each such text is judged."""
+    qualifiers = _gh_qualifiers(cmd) if group in _GH_QUERY_GROUPS and verb == _GH_LIST else []
+    searches: list[str | None] = [*queries] if queries else ([None] if qualifiers else [])
+    for search in searches:
+        for n in works_in:
+            text = " ".join([*([f"( {search} )"] if search is not None else []), *qualifiers, f"repo:{n}"])
+            refusal = list_search_fault(reach, text)
+            if refusal:
+                return refusal
+    return ""
+
+
+def _gh_fill(path: str, repository: str) -> str:
+    """A ``gh api`` address with gh's owner and name placeholders filled
+    from ``repository``, in both of gh's spellings."""
+    owner, _, name = repository.partition("/")
+    return _GH_PLACEHOLDER.sub(lambda m: owner if "owner" in m.group(0) else name, path)
 
 
 def _gh_api_refusal(reach: Reach, cmd: _GhCommand, path: str) -> str:
@@ -946,6 +1099,10 @@ _FORKS = "forks"
 # names the other issue by an id alone, in its body or as its last segment,
 # and that id can be any repository's.
 _ISSUES = "issues"
+# A compare names its two sides in one segment, either way of writing it.
+_COMPARE = "compare"
+_THREE_DOTS = "..."
+_TWO_DOTS = ".."
 _LINKED_BY_ID = frozenset({"sub_issues", "sub_issue", "dependencies", "relates_to"})
 # What a URL parser ends an address at (a number sign) or drops from it (a
 # tab, a carriage return, a line feed): with one of them the text judged
@@ -1142,20 +1299,44 @@ def _judge_search(reach: Reach, query: str) -> RequestVerdict:
     # that splits on a semicolon too would read other keys from the same text.
     if ";" in query or len(set(keys)) != len(keys) or set(keys) - _SEARCH_KEYS or asked is None:
         return RequestVerdict(refusal=f"{_only(reach)} {SEARCH_ADDRESS}")
+    return RequestVerdict(refusal=list_search_fault(reach, asked))
+
+
+def list_search_fault(reach: Reach, asked: str) -> str:
+    """Why a search's text is not held to the list, as what to change
+    (``""`` when it is): it widens nothing, holds no scope word the count
+    cannot see, names listed repositories alone, and one of its ``repo:``
+    is a qualifier in every reading (``_firm``). The one reader of a search
+    under a list: the exit's REST search, gh's searches and the tool's."""
     if widens(asked):
-        return RequestVerdict(refusal=_WIDENING_SENTENCE.format(only=_only(reach)))
+        return _WIDENING_SENTENCE.format(only=_only(reach))
     fault = _search_fault(reach, asked)
     if fault:
-        return RequestVerdict(refusal=fault)
+        return fault
     named = named_in_query(asked)
     if not named:
-        return RequestVerdict(refusal=f"{_only(reach)} Add repo:owner/name to the search.")
+        return f"{_only(reach)} {SEARCH_NAME_ONE}"
     for n in named:
         if n not in reach.repositories:
-            return RequestVerdict(refusal=outside_sentence(reach, n))
+            return outside_sentence(reach, n)
     if not any(_firm(asked, m) for m in _REPO_QUALIFIER.finditer(asked) if not m.group(1)):
-        return RequestVerdict(refusal=f"{_only(reach)} {SEARCH_FIRST}")
-    return RequestVerdict()
+        return f"{_only(reach)} {SEARCH_FIRST}"
+    return ""
+
+
+def _compare_held(reach: Reach, repository: str, spec: str) -> bool:
+    """Whether each side of a compare (``base...head`` or ``base..head``)
+    stays in the list: a branch alone or ``owner:branch`` of the
+    repository's own owner, or ``owner:repo:branch`` of a listed one."""
+    sides = spec.split(_THREE_DOTS, 1) if _THREE_DOTS in spec else spec.split(_TWO_DOTS, 1)
+    own = repository.partition("/")[0]
+    for side in sides:
+        parts = side.split(":")
+        if len(parts) == 2 and parts[0] != own:
+            return False
+        if len(parts) > 2 and normalize(f"{parts[0]}/{parts[1]}") not in reach.repositories:
+            return False
+    return True
 
 
 def judge_request(reach: Reach, method: str, host: str, target: str, *, content_type: str = "",
@@ -1192,6 +1373,8 @@ def judge_request(reach: Reach, method: str, host: str, target: str, *, content_
         # The words after the name as a server that decodes an escape and
         # folds case would read them.
         rest = [unquote(s).lower() for s in segments[3:]]
+        if rest and rest[0] == _COMPARE and not _compare_held(reach, repository, "/".join(rest[1:])):
+            return RequestVerdict(refusal=f"{_only(reach)} {COMPARE_REFUSED}")
         if not reading and ((len(rest) == 1 and rest[0] in _NEW_REPOSITORY)
                             or (len(rest) == 3 and rest[0] == _ADVISORIES and rest[2] == _FORKS)):
             return RequestVerdict(refusal=f"{_only(reach)} A new repository is outside them.")
@@ -1214,6 +1397,35 @@ def judge_request(reach: Reach, method: str, host: str, target: str, *, content_
 # GitHub App permissions that have no read level.
 _WRITE_ONLY_PERMISSIONS = frozenset({"workflows", "organization_copilot_seat_management", "profile"})
 _LEVELS = frozenset({"read", "write", "admin"})
+
+
+# What a token GitHub narrows for an account of OtoDock's GitHub App may
+# carry, each at its highest level: the App's repository permissions and the
+# organization's members. A permission the App gains later widens no
+# narrowed token until this table names it.
+NARROWED_PERMISSIONS: Mapping[str, str] = MappingProxyType({
+    "contents": "write", "issues": "write", "pull_requests": "write", "actions": "write",
+    "workflows": "write", "discussions": "write", "metadata": "read", "statuses": "read",
+    "checks": "read", "deployments": "read", "vulnerability_alerts": "read",
+    "security_events": "read", "secret_scanning_alerts": "read",
+    "repository_advisories": "read", "members": "read",
+})
+_LEVEL_ORDER = ("read", "write", "admin")
+
+
+def narrowed_permissions(granted: Mapping[str, Any] | None, *, read_only: bool) -> dict[str, str]:
+    """What a narrowed token asks GitHub for: the installation's ``granted``
+    permissions that ``NARROWED_PERMISSIONS`` names, each at the lower of
+    the granted level and the table's; under Read only that cut at ``read``
+    (``read_only_permissions``). A name the table does not know, or a level
+    GitHub does not use, is left out."""
+    cut: dict[str, str] = {}
+    for name, level in (granted or {}).items():
+        top = NARROWED_PERMISSIONS.get(str(name))
+        if top is None or str(level) not in _LEVEL_ORDER:
+            continue
+        cut[str(name)] = _LEVEL_ORDER[min(_LEVEL_ORDER.index(str(level)), _LEVEL_ORDER.index(top))]
+    return read_only_permissions(cut) if read_only else cut
 
 
 def read_only_permissions(granted: Mapping[str, Any] | None) -> dict[str, str]:

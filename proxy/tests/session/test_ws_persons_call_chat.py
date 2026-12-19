@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+from core import drain
 from tests.fixtures.ws_dashboard_harness import (
     FakeExecutionLayer,
     dashboard_connection,
@@ -29,11 +30,10 @@ class TestPersonsOwnCallChat:
         from core.events import input_queue
         from core.session import session_kind
         from services.phone import call_chats
-        from services.scheduler import shared
         from storage.identity import db_users
         input_queue._registry.clear()
         call_chats._held.clear()
-        monkeypatch.setattr(shared, "_shutting_down", False)
+        monkeypatch.setattr(drain, "_stopping", False)
         layer = FakeExecutionLayer()
         stub_dashboard_seams(monkeypatch, layer)
         slug = make_test_agent()

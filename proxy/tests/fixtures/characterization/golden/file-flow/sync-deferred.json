@@ -14,7 +14,7 @@
  },
  "sync_state": [
   {
-   "base_hash": "sha256:s",
+   "base_hash": "sha256:5040fc84d600110d35289bd8f7a284feb514f61585f3fc6ffada2e1b9a8b04af",
    "rel_path": "workspace/deferred.bin"
   }
  ],

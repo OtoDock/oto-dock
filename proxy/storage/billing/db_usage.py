@@ -5,6 +5,7 @@ Part of the ``storage.database`` facade; import names from
 synchronous (called via ``asyncio.to_thread`` from async code).
 """
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -56,28 +57,62 @@ def insert_usage_records_batch(rows: list[dict]) -> list[int]:
     """
     if not rows:
         return []
-    now = datetime.now(timezone.utc).isoformat()
-    ids: list[int] = []
     with get_conn() as conn:
-        for r in rows:
-            cur = conn.execute(
-                """INSERT INTO usage_records
-                   (user_sub, agent, scope, source_type, source_id, cost_usd,
-                    input_tokens, output_tokens, cache_read, cache_write,
-                    message_count, provider, source_key, model, created_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   RETURNING id""",
-                (r.get("user_sub"), r.get("agent", ""), r.get("scope", "user"),
-                 r.get("source_type", "chat"), r.get("source_id"),
-                 r.get("cost_usd", 0), r.get("input_tokens", 0),
-                 r.get("output_tokens", 0), r.get("cache_read", 0),
-                 r.get("cache_write", 0), r.get("message_count", 0),
-                 r.get("provider", "anthropic"), r.get("source_key", "default"),
-                 r.get("model", ""), now),
-            )
-            ids.append(cur.fetchone()["id"])
+        ids = _insert_usage_rows(conn, rows)
         conn.commit()
     return ids
+
+
+def _insert_usage_rows(conn, rows: list[dict]) -> list[int]:
+    now = datetime.now(timezone.utc).isoformat()
+    ids: list[int] = []
+    for r in rows:
+        cur = conn.execute(
+            """INSERT INTO usage_records
+               (user_sub, agent, scope, source_type, source_id, cost_usd,
+                input_tokens, output_tokens, cache_read, cache_write,
+                message_count, provider, source_key, model, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               RETURNING id""",
+            (r.get("user_sub"), r.get("agent", ""), r.get("scope", "user"),
+             r.get("source_type", "chat"), r.get("source_id"),
+             r.get("cost_usd", 0), r.get("input_tokens", 0),
+             r.get("output_tokens", 0), r.get("cache_read", 0),
+             r.get("cache_write", 0), r.get("message_count", 0),
+             r.get("provider", "anthropic"), r.get("source_key", "default"),
+             r.get("model", ""), now),
+        )
+        ids.append(cur.fetchone()["id"])
+    return ids
+
+
+def book_fee_once(chat_id: str, usage_row: dict, amount: float, event_type: str,
+                  event: dict) -> bool:
+    """A paid call's fee, booked between two turns in ONE transaction: the
+    usage row, the chat's total and the fee's own row. ``event["call_key"]``
+    (the session, the thread and the call's id) is the guard: a chat that
+    already has a fee row of that key books nothing, so a call is counted
+    once whoever reads it again. An empty key is never matched. False when
+    nothing was booked."""
+    from storage.chat.db_chats import add_chat_message_on
+    key = str(event.get("call_key") or "")
+    with get_conn() as conn:
+        if key and conn.execute(
+                """SELECT 1 FROM chat_messages
+                    WHERE chat_id = %s AND event_type = %s
+                      AND CASE WHEN event_type = %s THEN event_data::jsonb->>'call_key' END = %s
+                    LIMIT 1""",
+                (chat_id, event_type, event_type, key)).fetchone():
+            return False
+        if not conn.execute("SELECT 1 FROM chats WHERE id = %s", (chat_id,)).fetchone():
+            return False
+        _insert_usage_rows(conn, [usage_row])
+        conn.execute(
+            "UPDATE chats SET total_cost = COALESCE(total_cost, 0) + %s, updated_at = %s WHERE id = %s",
+            (amount, datetime.now(timezone.utc).isoformat(), chat_id))
+        add_chat_message_on(conn, chat_id, "event", "", event_type, json.dumps(event))
+        conn.commit()
+    return True
 
 
 def get_usage_totals_by_provider(start: str, end: str) -> list[dict]:
@@ -163,11 +198,17 @@ def get_usage_provider_breakdown(scope: str, start: str, end: str) -> list[dict]
 #   - platform: a borrowed platform credential (api_key/relay/local_endpoint owned
 #     by someone other than the user; hosted relay owner_sub='' counts).
 #   - self:     the user's OWN subscription (any auth_type incl. oauth/own api_key).
-# Rows whose source_key matches no subscription (MCP/title/legacy 'default') are
+# A tool's fee names who paid the tool's vendor instead (``pump_rows.fee_owner``):
+# TOOL_LENT, a key that is not the person's own, counts as platform-paid;
+# TOOL_OWN, their own account, in neither. Rows whose source_key matches no
+# subscription (a fee from before that, a title, legacy 'default') are
 # "unattributed" — counted by NEITHER predicate.
+TOOL_LENT = "tool:lent"
+TOOL_OWN = "tool:own"
 _PLATFORM_PAID_PRED = (
-    "els.id IS NOT NULL AND els.owner_sub IS DISTINCT FROM ur.user_sub"
-    " AND els.auth_type IN ('api_key','relay','local_endpoint')"
+    "((els.id IS NOT NULL AND els.owner_sub IS DISTINCT FROM ur.user_sub"
+    " AND els.auth_type IN ('api_key','relay','local_endpoint'))"
+    f" OR ur.source_key = '{TOOL_LENT}')"
 )
 _SELF_PAID_PRED = "els.id IS NOT NULL AND els.owner_sub IS NOT DISTINCT FROM ur.user_sub"
 # The self-paid subset that is real money: the user's own API key (an own
@@ -336,7 +377,7 @@ def get_agent_activity_counts(start: str, end: str, viewer_sub: str,
 
 
 def get_usage_by_app(start: str, end: str) -> list[dict]:
-    """Unattended spend per app (APPS.md "Handlers", USAGE.md): the usage of
+    """Unattended spend per app: the usage of
     every run a handler fired (``task_runs.trigger_type='app_handler'``,
     source ``app:<row id>:<handler>``), joined through the run's chat
     (``usage_records.source_id`` is the chat id). Grouped by the row id;
@@ -359,24 +400,32 @@ def get_usage_by_app(start: str, end: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_usage_by_check(start: str, end: str) -> list[dict]:
-    """Judge spend per check (CHECKS.md "Spend", USAGE.md): the usage of
-    every judge run (``task_runs.task_type='check'``, source
-    ``check:<name>``), joined through the run's chat, grouped by agent and
-    check."""
+def get_usage_by_check(start: str, end: str | None = None, *,
+                       agent: str | None = None) -> list[dict]:
+    """Judge spend per check: the usage ledger of the chats the judge runs
+    (``task_runs.task_type='check'``, source ``check:<name>``) use, each
+    chat's usage once however many judge runs it holds (a judge and its
+    retry share one), grouped by agent and check. ``end`` None reads to
+    now, ``agent`` one agent's alone. ``run_count``: the runs whose chat
+    spent in the window. The one reader of a judge's spend: the daily cap
+    sums it too (``db_checks.judge_spend_today``)."""
     from services.scheduler import task_kinds
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT tr.agent AS agent, split_part(tr.trigger_source, ':', 2) AS check_name,"
-            " COALESCE(SUM(ur.cost_usd),0) AS total_cost,"
-            " COUNT(DISTINCT tr.id) AS run_count,"
-            " COALESCE(SUM(ur.message_count),0) AS message_count"
-            " FROM task_runs tr"
-            " JOIN usage_records ur ON ur.source_id = tr.chat_id"
-            " WHERE tr.task_type=%s AND tr.trigger_source LIKE 'check:%%'"
-            " AND ur.created_at>=%s AND ur.created_at<%s"
-            " GROUP BY tr.agent, check_name ORDER BY total_cost DESC",
-            (task_kinds.RUN_CHECK, start, end),
+            "SELECT r.agent AS agent, r.check_name AS check_name,"
+            " COALESCE(SUM(u.cost),0) AS total_cost,"
+            " SUM(r.runs)::bigint AS run_count,"
+            " COALESCE(SUM(u.messages),0)::bigint AS message_count"
+            " FROM (SELECT tr.agent, split_part(tr.trigger_source, ':', 2) AS check_name,"
+            "  tr.chat_id, COUNT(*) AS runs FROM task_runs tr"
+            "  WHERE tr.task_type=%s AND tr.trigger_source LIKE 'check:%%'"
+            "  AND (%s::text IS NULL OR tr.agent=%s)"
+            "  GROUP BY tr.agent, check_name, tr.chat_id) r"
+            " JOIN (SELECT source_id, SUM(cost_usd) AS cost, SUM(message_count) AS messages"
+            "  FROM usage_records WHERE created_at>=%s AND (%s::text IS NULL OR created_at<%s)"
+            "  GROUP BY source_id) u ON u.source_id = r.chat_id"
+            " GROUP BY r.agent, r.check_name ORDER BY total_cost DESC",
+            (task_kinds.RUN_CHECK, agent, agent, start, end, end),
         ).fetchall()
         return [dict(r) for r in rows]
 

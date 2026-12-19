@@ -296,12 +296,16 @@ def _live(monkeypatch):
 
     from core.events.bg_command_state import get_bg_command_registry
     from core.session import interactive_session, session_state
-    from core.session.session_state import _chat_streaming_state, get_subagent_registry
+    from core.session.session_state import get_subagent_registry
+    from services.delegation import lane_status
     terminals: list = []
     monkeypatch.setattr(interactive_session, "live_sessions", lambda: list(terminals))
+    # The streaming state is the process's own: another test may have left a chat in it.
+    streaming_state: dict = {}
+    monkeypatch.setattr(lane_status, "_chat_streaming_state", streaming_state)
 
     def headless(cid, sid, *, streaming):
-        _chat_streaming_state[cid] = {"session_id": sid, "streaming": streaming}
+        streaming_state[cid] = {"session_id": sid, "streaming": streaming}
 
     def terminal(cid, sid, *, turn_open):
         terminals.append(SimpleNamespace(chat_id=cid, session_id=sid, _turn_open=turn_open, alive=True))
@@ -312,8 +316,6 @@ def _live(monkeypatch):
     def bg_command(sid):
         get_bg_command_registry(sid).register_spawn(f"b-{sid}", f"b-{sid}")
     yield SimpleNamespace(headless=headless, terminal=terminal, sub_agent=sub_agent, bg_command=bg_command)
-    for cid in ("c-h", "c-h2", "c-left", "c-cmd", "c-t", "c-t-idle", "c-t-sub"):
-        _chat_streaming_state.pop(cid, None)
     from core.events import bg_command_state
     for sid in ("s-h", "s-h2", "s-left", "s-cmd", "s-t", "s-t-idle", "s-t-sub"):
         session_state._subagent_registries.pop(sid, None)

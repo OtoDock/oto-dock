@@ -243,8 +243,7 @@ class GenericWebhookProvider(WebhookProvider):
         event_id = self.extract_event_id(
             body=body, headers=headers, manifest_block=manifest_block,
         )
-        # The manifest's event_id_field names the vendor's per-delivery id
-        # (WEBHOOKS.md "Dedup ids must be unique per logical delivery").
+        # The manifest's event_id_field names the vendor's per-delivery id.
         return normalize_event(
             body=body,
             headers=headers,

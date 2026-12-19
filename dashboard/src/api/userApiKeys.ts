@@ -57,8 +57,8 @@ export class KeyConfirmRequired extends ApiError {
   method: (typeof KEY_CONFIRM)[keyof typeof KEY_CONFIRM]
   provider: string
 
-  constructor(e: ApiError, d: { method: KeyConfirmRequired['method']; provider?: string; message?: string }) {
-    super(e.status, d.message || e.message, e.detail, e.body)
+  constructor(e: ApiError, d: { method: KeyConfirmRequired['method']; provider?: string }) {
+    super(e.status, e.message, e.detail, e.body)
     this.name = 'KeyConfirmRequired'
     this.method = d.method
     this.provider = d.provider || ''

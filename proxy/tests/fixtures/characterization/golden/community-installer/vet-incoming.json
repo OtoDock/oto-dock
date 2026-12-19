@@ -1,0 +1,46 @@
+{
+ "a catalog git source on a commit": {
+  "accepted": null
+ },
+ "a catalog git source on a tag": {
+  "detail": "Invalid manifest: a catalog git+ source must pin a full 40-character commit (a tag or a branch can move upstream without the catalog changing)",
+  "refused": 400
+ },
+ "a catalog git source on a tag in an invalid manifest": {
+  "detail": "Invalid manifest: Invalid category 'vendor' — must be core, custom, or community; a catalog git+ source must pin a full 40-character commit (a tag or a branch can move upstream without the catalog changing)",
+  "refused": 400
+ },
+ "a catalog manifest whose server is a string": {
+  "detail": "Invalid manifest: server must be an object",
+  "refused": 400
+ },
+ "a manifest that is a list": {
+  "message": "'list' object has no attribute 'get'",
+  "raised": "AttributeError"
+ },
+ "a skill file in the folder": {
+  "accepted": null
+ },
+ "a skill file linking inside the folder": {
+  "accepted": null
+ },
+ "a skill file linking out of the folder": {
+  "detail": "Invalid manifest: skill guide: file 'skills/guide.md' is not a regular file inside the MCP folder",
+  "refused": 400
+ },
+ "a skill file missing": {
+  "detail": "Invalid manifest: skill guide: file 'skills/guide.md' is not a regular file inside the MCP folder",
+  "refused": 400
+ },
+ "a skill file that is a folder": {
+  "detail": "Invalid manifest: skill guide: file 'skills/guide.md' is not a regular file inside the MCP folder",
+  "refused": 400
+ },
+ "an invalid manifest": {
+  "detail": "Invalid manifest: Invalid name 'bad name!' — use alphanumeric, dash, underscore only; Invalid category 'vendor' — must be core, custom, or community",
+  "refused": 400
+ },
+ "an uploaded git source on a tag": {
+  "accepted": null
+ }
+}

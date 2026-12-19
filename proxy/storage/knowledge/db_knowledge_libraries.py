@@ -39,7 +39,7 @@ def bulletin_rel(subdir: str, name: str) -> str:
     """SOURCE-ROOT-relative path of a library's bulletin file:
     ``<subtree root>/bulletin/<library name>.md``. The folder AND filename
     both carry the library's display name convention — reserved by
-    convention, documented in KNOWLEDGE-LIBRARIES.md. '' when the library
+    convention. '' when the library
     has no (valid) name."""
     if not name:
         return ""

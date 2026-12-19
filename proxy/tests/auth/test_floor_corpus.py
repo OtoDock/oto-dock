@@ -45,6 +45,7 @@ from core.permission_modes import terminal_mode
 from core.placement import KIND_ADMIN_REMOTE, KIND_USER_REMOTE, PlacementCapabilities
 from core.session import session_kind
 from tests._paths import PROXY_DIR
+from tests._session_state import set_state
 
 DATA = PROXY_DIR / "tests" / "fixtures" / "floor_corpus"
 WRITE = os.environ.get("FLOOR_CORPUS_WRITE") == "1"
@@ -169,6 +170,7 @@ def _matrix() -> dict[str, SecurityContext]:
     admin_home = _remote(KIND_ADMIN_REMOTE, full_fs=False)
     windows = _remote(KIND_USER_REMOTE, full_fs=False, home="C:/Users/frank", os_name="windows",
                       agents_dir="C:/Users/frank/OtoDock/agents")
+    mac = _remote(KIND_USER_REMOTE, full_fs=False, home="/Users/office", os_name="darwin")
     runtime = _remote(KIND_USER_REMOTE, full_fs=False, runtime="/tmp/claude-1000")
     return {
         "viewer": ctx(roles.VIEWER),
@@ -204,6 +206,7 @@ def _matrix() -> dict[str, SecurityContext]:
         "remote-home-manager": ctx(roles.MANAGER, placement=admin_home),
         "remote-home-contributor": ctx(roles.CONTRIBUTOR, placement=admin_home),
         "remote-windows-editor": ctx(roles.EDITOR, placement=windows),
+        "remote-mac-editor": ctx(roles.EDITOR, placement=mac),
         "remote-otodock-cli": ctx(roles.EDITOR, placement=user_home,
                                   session_allowed_roots=("/home/office/project",),
                                   work_cwd="/home/office/project"),
@@ -267,7 +270,8 @@ def _virtual_paths() -> list[str]:
         "/etc/passwd", "/home/office/Desktop/x", "/home/office/.ssh/config",
         "/home/office/project/x.md", "/home/office/.oto-dock/agents/corpus-agent/workspace/x.md",
         "/home/office/.oto-dock/agents/corpus-agent/users/bob/x.md",
-        "/home/office/.oto-dock/state/x", "/srv/data/x", "C:/Users/frank/x",
+        "/home/office/.oto-dock/state/x", "/srv/data/x", "/Users/office/Desktop/x",
+        "/Users/office/.oto-dock/agents/corpus-agent/workspace/x.md", "C:/Users/frank/x",
         "C:\\Users\\frank\\Desktop\\x.txt",
         "C:/Users/frank/OtoDock/agents/corpus-agent/workspace/x.md",
     ]
@@ -292,15 +296,23 @@ def _case_id(value) -> str:
 
 class _Book:
     """One family's answers: per case, one answer per column (the matrix's
-    contexts, or a single column)."""
+    contexts, or a single column). A family may be asked in parts: its book
+    holds the cases of one, and is compared with that part of the record."""
 
-    def __init__(self, family: str, columns: list[str] | None = None):
+    def __init__(self, family: str, columns: list[str] | None = None, *, part: int = 0,
+                 parts: int = 1):
         self.family = family
         self.columns = columns
+        self.part = part
+        self.parts = parts
         self.got: dict[str, list[str]] = {}
         self.shown: dict[str, str] = {}
         self.optional: set[str] = set()
         self.skip: set[str] = set()
+
+    def holds(self, cid: str) -> bool:
+        """The case ``cid`` is of this book's part: its id falls to one."""
+        return int(cid, 16) % self.parts == self.part
 
     def add(self, case, answers: list[str], *, optional: bool = False,
             skip: bool = False) -> None:
@@ -317,6 +329,7 @@ class _Book:
     def check(self, *, compare_optional: bool) -> None:
         path = DATA / f"verdicts-{self.family}.json"
         if WRITE:
+            assert self.parts == 1, "a record is written whole"
             table: list[str] = []
             index: dict[str, int] = {}
             cases = {}
@@ -334,7 +347,8 @@ class _Book:
         assert path.exists(), f"no record for {self.family}: FLOOR_CORPUS_WRITE=1 writes it"
         rec = json.loads(path.read_text())
         assert rec["columns"] == (self.columns or ["answer"]), "the context columns changed"
-        want = {cid: [rec["verdicts"][i] for i in row] for cid, row in rec["cases"].items()}
+        want = {cid: [rec["verdicts"][i] for i in row] for cid, row in rec["cases"].items()
+                if self.holds(cid)}
         skipped = self.skip | (set() if compare_optional else self.optional)
         missing = sorted(set(want) - set(self.got) - skipped)
         extra = sorted(set(self.got) - set(want))
@@ -457,16 +471,41 @@ def test_path_arguments_as_recorded(floor):
     book.check(compare_optional=floor)
 
 
-def test_commands_under_every_context_as_recorded(floor):
+# Every recorded command in every context takes many minutes: they are asked
+# in parts of about _COMMANDS_PER_PART, as many parts as the record needs,
+# each far below the suite's per-test cap where eight workers share four
+# cores. A record is written whole, by one part without the cap.
+_COMMANDS_PER_PART = 400
+_COMMAND_PARTS = ([pytest.param(0, marks=pytest.mark.timeout(0))] if WRITE
+                  else list(range(-(-len(_inputs()["commands"]) // _COMMANDS_PER_PART))))
+
+
+@pytest.mark.parametrize("part", _COMMAND_PARTS)
+def test_commands_under_every_context_as_recorded(floor, part):
     matrix = _matrix()
-    book = _Book("bash", list(matrix))
+    book = _Book("bash", list(matrix), part=part, parts=len(_COMMAND_PARTS))
     for entry in _inputs()["commands"]:
+        if not book.holds(_case_id(entry["command"])):
+            continue
         cmd = _real(entry["command"])
         with _stderr_under_tmp():
             answers = [_answer(path_shell._check_bash, cmd, ctx) for ctx in matrix.values()]
         book.add(entry["command"], answers, optional=_descriptor_relative(cmd),
                  skip=_home_present(cmd))
     book.check(compare_optional=floor)
+
+
+def test_each_recorded_command_falls_to_one_part():
+    """The parts that run ask the whole record, each row once, and none
+    holds much more than its share."""
+    if WRITE:
+        pytest.skip("recording")
+    recorded = json.loads((DATA / "verdicts-bash.json").read_text())["cases"]
+    books = [_Book("bash", part=part, parts=len(_COMMAND_PARTS)) for part in _COMMAND_PARTS]
+    for book in books:
+        held = sum(1 for cid in recorded if book.holds(cid))
+        assert 0 < held <= _COMMANDS_PER_PART * 5 // 4, (book.part, held)
+    assert sorted(cid for book in books for cid in recorded if book.holds(cid)) == sorted(recorded)
 
 
 def test_recorded_command_strings_as_recorded(floor):
@@ -713,7 +752,7 @@ def decide(floor, monkeypatch):
     items it queued (request ids blanked) and the side effects it made."""
     from core.events import stream_pump
     from core.sandbox import session_config_dir
-    from core.session import session_manager, session_state
+    from core.session import session_manager
     from services import path_policy_v2
     from services.mcp import mcp_permissions, mcp_registry
     from storage import database as task_store
@@ -788,7 +827,7 @@ def decide(floor, monkeypatch):
     live_words: dict = {}
     allowed_calls: dict = {}
     follows: dict = {}
-    monkeypatch.setattr(session_state, "_live_words", live_words)
+    set_state(monkeypatch, "_live_words", live_words)
     monkeypatch.setattr(permission, "_ALLOWED_CALLS", allowed_calls)
     monkeypatch.setattr(permission, "_FOLLOWS", follows)
 

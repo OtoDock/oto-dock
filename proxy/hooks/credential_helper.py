@@ -58,16 +58,8 @@ import urllib.request
 # seconds (git asks a helper at most twice per request).
 _BACKOFF_S = (0.5, 1.0, 2.0)
 _TIMEOUT_S = 10.0
-_REFUSE_UPDATE = (
-    "this machine's satellite needs the 1.8.0 update before git and gh can "
-    "authenticate here"
-)
 _REFUSE_UNREACHABLE = "the platform cannot be reached to fetch the credential"
 _REFUSE_MCP = "the command-line credential is not available to MCP servers"
-# The body a satellite's tunnel answers for a route it does not admit. A
-# satellite below 0.5.139 refused this route so, and none that old signs in
-# now. A 403 with any other body is a refusal of the platform's.
-_OLD_TUNNEL_REFUSAL = {"error": "path-not-allowlisted"}
 # The wrapper directories a command has already passed through, so a
 # helper never hands the command back to a wrapper (``_real_command``).
 _GUARD = "OTO_WRAPPED"
@@ -117,8 +109,6 @@ def _fetch(host: str, **names) -> dict:
             detail = detail if isinstance(detail, str) else ""
             if e.code == 404:
                 raise _Refused(detail or "no account is connected for this session", quiet=True) from e
-            if e.code == 403 and body == _OLD_TUNNEL_REFUSAL:
-                raise _Refused(_REFUSE_UPDATE) from e
             if e.code in (502, 503, 504):
                 raise _Refused(_REFUSE_UNREACHABLE) from e
             raise _Refused(detail or f"the platform refused the credential (HTTP {e.code})") from e

@@ -105,11 +105,13 @@
   },
   "machine_id": "m",
   "proxy_api_key": "jwt",
+  "retention_days": 0,
   "sat_port": 7,
   "scope_root": "workspace",
   "secret_bundle_keys": [
    "bundle"
   ],
+  "session_denied": [],
   "session_id": "s",
   "spawn": null,
   "target_os": "linux"

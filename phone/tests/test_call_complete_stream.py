@@ -1,8 +1,8 @@
 """[CALL_COMPLETE] streamed mid-reply: the caller hears the text BEFORE the
-marker and nothing after it (live-hit 2026-09-07: the agent said goodbye,
-emitted the marker, then appended a call report — the whole report was read
-out before the hang-up). The tokens after the marker still reach the
-transcript, and the post-stream detection still ends the call.
+marker and nothing after it (the agent said goodbye, emitted the marker,
+then appended a call report — the whole report was read out before the
+hang-up). The tokens after the marker still reach the transcript, and the
+post-stream detection still ends the call.
 """
 
 import asyncio

@@ -41,15 +41,16 @@ async def _run(role, username, path, action="write"):
         # An inline write's hash is the hash of the bytes it carries.
         "hash": "sha256:" + __import__("hashlib").sha256(b"x").hexdigest(),
         "content_b64": base64.b64encode(b"x").decode() if action == "write" else "",
+        "size": 1, "mtime_ns": 1,
     }
     sec = SimpleNamespace(placement=placement.PlacementCapabilities(kind=placement.KIND_USER_REMOTE, machine_id="machine-1"), role=role, username=username, agent="my-agent")
     bcast = AsyncMock()
 
     with patch("core.session.session_state.get_session_security", return_value=sec), \
-         patch.object(cm, "_apply_file_changed_inner", new=AsyncMock()), \
-         patch.object(cm, "_capture_pre_overwrite",
-                      new=AsyncMock(return_value=(None, None))), \
-         patch.object(cm, "_mtime_of", return_value=0.0), \
+         patch("core.remote.file_sync.apply_incoming_file"), \
+         patch.object(cm, "_keep_platform", new=AsyncMock(return_value=None)), \
+         patch("storage.files.file_tombstones_store.get", return_value=None), \
+         patch("storage.files.file_tombstones_store.drop"), \
          patch("storage.files.sync_state_store.get_one", return_value=None), \
          patch("storage.files.sync_state_store.record_one"), \
          patch("storage.files.sync_state_store.clear_one"), \

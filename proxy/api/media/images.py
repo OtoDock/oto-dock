@@ -43,7 +43,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 import config
-from api.hooks.paths import _classify_and_pull
+from api.hooks.paths import PathText, _classify_and_pull
 from api.sessions.sessions import verify_session_match_async
 from core.session.session_state import get_session_security
 from services.infra import safe_fs
@@ -87,7 +87,7 @@ RASTER_MIME: dict[str, str] = {
 
 class TempImageRequest(BaseModel):
     session_id: str
-    abs_path: str
+    abs_path: PathText
     ttl_seconds: int = DEFAULT_TTL_SECONDS
 
 

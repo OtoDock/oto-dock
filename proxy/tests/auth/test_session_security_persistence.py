@@ -27,6 +27,7 @@ if _proxy_root not in sys.path:
 from auth.path_policy import SecurityContext
 from core import placement
 from core.session import session_state
+from tests._session_state import set_state
 
 _PLACEMENT = placement.PlacementCapabilities(
     kind=placement.KIND_USER_REMOTE, label="Alice MBP",
@@ -127,7 +128,7 @@ def test_the_mode_and_the_floor_survive_a_restart(iso, monkeypatch):
     as its current one); a fresh registration of the id replaces what was
     reloaded."""
     monkeypatch.setattr(session_state, "_session_modes", {})
-    monkeypatch.setattr(session_state, "_session_token_floor", {})
+    set_state(monkeypatch, "_session_token_floor", {})
     monkeypatch.setattr(session_state, "_reloaded_state", {})
     session_state.register_session_state("sess-1", "ask", _ctx(), token_minted_at=1790000000)
     on_disk = json.loads(session_state._SECURITY_INDEX.read_text())["sess-1"]
@@ -158,7 +159,7 @@ def test_the_mode_and_the_floor_survive_a_restart(iso, monkeypatch):
 
 def test_an_older_index_reloads_with_no_mode_and_no_floor(iso, monkeypatch):
     monkeypatch.setattr(session_state, "_reloaded_state", {})
-    monkeypatch.setattr(session_state, "_session_token_floor", {"sess-1": 5})
+    set_state(monkeypatch, "_session_token_floor", {"sess-1": 5})
     d = {**session_state._serialize_security_ctx(_ctx()), "_saved_at": time.time()}
     session_state._SECURITY_INDEX.write_text(json.dumps({"sess-1": d}))
     session_state.load_session_security()
@@ -247,20 +248,22 @@ def test_gate_proceeds_when_context_present(iso, monkeypatch):
         session_state._session_modes.pop("live-sess", None)
 
 
-# ── the placement keys (core-seams phase 7) ────────────────────────────────
+# ── the placement keys ────────────────────────────────
 
 _INDEX_KEYS = {
     "target_kind", "target_label", "target_agents_dir", "target_machine_id", "target_home_dir",
     "target_allow_full_fs", "target_claude_runtime_root", "target_os_user", "target_os",
     "target_user_dirs", "target_device_grants", "target_otodock_dir", "target_mcps_dir",
     "target_unresolved_home_dir", "target_unresolved_otodock_dir", "target_own_copy",
+    "target_session_homes", "target_satellite_version", "target_exit_port", "target_exit_ok",
+    "target_exit_why", "target_exit_upstream", "target_has_display",
 }
 
 
 def test_the_index_spells_the_placement_under_its_own_keys():
-    """The persisted document carries the frozen ``target_*`` keys (ten
-    from before the descriptor plus ``target_os``) and no ``placement``
-    object: a pre-upgrade proxy reads it, a pre-upgrade file loads."""
+    """The persisted document carries the frozen ``target_*`` keys and no
+    ``placement`` object: a pre-upgrade proxy reads it, a pre-upgrade file
+    loads."""
     d = session_state._serialize_security_ctx(_ctx())
     assert "placement" not in d
     assert {k for k in d if k.startswith("target_")} == _INDEX_KEYS
@@ -268,6 +271,66 @@ def test_the_index_spells_the_placement_under_its_own_keys():
     assert d["target_os"] == "linux" and d["target_allow_full_fs"] is False
     back = session_state._deserialize_security_ctx(json.loads(json.dumps(d)))
     assert back == _ctx() and back.placement == _PLACEMENT
+
+
+_WHOLE = placement.PlacementCapabilities(
+    kind=placement.KIND_COMPUTE, machine_id="mach-2", label="Box", os="linux", satellite_version="0.5.201",
+    exit_port=7443, exit_ok=True, exit_why="socks", exit_upstream=True, home_dir="/home/box",
+    agents_dir="/srv/agents", os_user="box", allow_full_fs=True, claude_runtime_root="/tmp/claude-1000",
+    user_dirs={"desktop": "/home/box/Desktop"}, device_grants={"browser"}, has_display=True,
+    reported_otodock_dir="/home/box/.oto-dock", mcps_dir="/home/box/.oto-dock/mcps",
+    unresolved_home_dir="/h", unresolved_otodock_dir="/h/.oto-dock", own_copy=True,
+    session_homes=frozenset({".codex", ".claude"}))
+
+
+def test_every_field_a_machine_reports_comes_back():
+    """Each with a value of its own, so a field the index does not keep shows."""
+    import dataclasses
+    default = placement.PlacementCapabilities()
+    assert [f.name for f in dataclasses.fields(_WHOLE)
+            if getattr(_WHOLE, f.name) == getattr(default, f.name)] == []
+    d = json.loads(json.dumps(session_state._serialize_security_ctx(_ctx(placement=_WHOLE))))
+    assert session_state._deserialize_security_ctx(d).placement == _WHOLE
+    assert d["target_session_homes"] == [".claude", ".codex"]
+
+
+#: The sixteen placement keys 2.0.0's codec wrote (``3f8e088bc``), by the names it wrote.
+_KEYS_2_0_0 = ("target_kind", "target_label", "target_agents_dir", "target_machine_id", "target_home_dir",
+               "target_allow_full_fs", "target_claude_runtime_root", "target_os_user", "target_os",
+               "target_user_dirs", "target_device_grants", "target_otodock_dir", "target_mcps_dir",
+               "target_unresolved_home_dir", "target_unresolved_otodock_dir", "target_own_copy")
+
+
+@pytest.mark.parametrize("kind, machine_id", [(placement.KIND_COMPUTE, "mach-2"),
+                                              (placement.KIND_ADMIN_REMOTE, "mach-3")],
+                         ids=("compute", "paired"))
+def test_a_record_of_before_the_machines_homes_and_exit_reads_their_defaults(kind, machine_id):
+    """A record 2.0.0 wrote (its sixteen ``target_*`` keys, by their own
+    names) is placed where it was, a compute session's and a paired
+    computer's alike; and one whose keys are there with no value, as the
+    rest are read."""
+    import dataclasses
+    d = session_state._serialize_security_ctx(_ctx(placement=dataclasses.replace(
+        _WHOLE, kind=kind, machine_id=machine_id)))
+    record = {k: v for k, v in d.items() if not k.startswith("target_")}
+    record.update({k: d[k] for k in _KEYS_2_0_0})
+    older = session_state._deserialize_security_ctx(record).placement
+    assert (older.session_homes, older.satellite_version, older.exit_port, older.exit_ok, older.exit_why,
+            older.exit_upstream, older.has_display) == (frozenset(), "", 0, False, "", False, None)
+    assert older.kind == kind and older.machine_id == machine_id and older.own_copy is True
+    empty = session_state._deserialize_security_ctx(
+        {**d, "target_session_homes": None, "target_satellite_version": None, "target_exit_why": None}).placement
+    assert (empty.session_homes, empty.satellite_version, empty.exit_why) == (frozenset(), "", "")
+
+
+def test_a_session_taken_back_has_the_home_its_start_had(tmp_path):
+    """Named by the machine's report, which the record keeps."""
+    from core.sandbox.session_config_dir import session_home_for
+    sid = "11111111-2222-3333-4444-555555555555"
+    ctx = _ctx(placement=_WHOLE)
+    home = session_home_for(tmp_path / ".claude", sid, execution_path="claude-code-cli", ctx=ctx)
+    back = session_state._deserialize_security_ctx(json.loads(json.dumps(session_state._serialize_security_ctx(ctx))))
+    assert home and session_home_for(tmp_path / ".claude", sid, execution_path="claude-code-cli", ctx=back) == home
 
 
 def test_a_pre_upgrade_document_loads_with_its_placement_intact():
@@ -305,6 +368,6 @@ def test_a_replay_mark_ages_out_and_a_new_life_voids_it(iso, monkeypatch):
     monkeypatch.setattr(session_state, "_save_sessions", lambda: None)
     session_state.mark_recover_pending("sess-9")
     assert session_state._sessions["sess-9"]["last_active"]  # pruned with its entry
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: False)
+    set_state(monkeypatch, "session_is_held", lambda sid: False)
     session_state.register_session_state("sess-9", "ask", None)
     assert session_state.take_recover_pending("sess-9") is False

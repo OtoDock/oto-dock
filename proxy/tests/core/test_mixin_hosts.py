@@ -1,9 +1,9 @@
 """The mixin families' host Protocols stay honest.
 
-Four composed classes are built from mixins, and each mixin reads its
+Five composed classes are built from mixins, and each mixin reads its
 siblings' state through a ``Protocol`` that exists for the type checker
 only (``DashboardHost``, ``RemoteLayerHost``, ``SatelliteManagerHost``,
-``PumpHost``). Three rules keep such a Protocol a description of the
+``InteractiveHost``, ``PumpHost``). Three rules keep such a Protocol a description of the
 composed class rather than a second source of truth:
 
 - every attribute it declares is assigned somewhere in the family (a
@@ -14,6 +14,10 @@ composed class rather than a second source of truth:
 - a mixin takes the Protocol as its base only under ``TYPE_CHECKING`` (at
   run time the base is ``object``);
 - the composed class's run-time MRO holds no ``Protocol``.
+
+A fourth rule holds the split itself: a name is defined once along a
+family, since of two definitions the first in the MRO wins and the other
+is dead code that still reads as live.
 """
 
 import ast
@@ -37,6 +41,9 @@ FAMILIES = [
     ("core.events.stream_pump", "ChatStreamPump", "core.events.pump_host", "PumpHost"),
 ]
 _IDS = [f[1] for f in FAMILIES]
+
+# The abstract bases a composed class overrides on purpose, by composed class.
+_OVERRIDDEN_BASES = {"RemoteExecutionLayer": {"ExecutionLayer", "Engine"}}
 
 
 def _class_node(path: str, name: str) -> ast.ClassDef:
@@ -164,3 +171,13 @@ def test_no_protocol_in_the_run_time_mro(mod, name, host_mod, host):
     assert not [c.__name__ for c in cls.__mro__ if getattr(c, "_is_protocol", False)]
     family = _family(mod, name)
     assert len(family) > 1, f"{name} has no mixin: the family list is stale"
+
+
+@pytest.mark.parametrize("mod,name,host_mod,host", FAMILIES, ids=_IDS)
+def test_a_name_is_defined_once_along_the_family(mod, name, host_mod, host):
+    pieces = [c for c in _family(mod, name)
+              if c.__name__ not in _OVERRIDDEN_BASES.get(name, ())]
+    assert len(pieces) > 1, f"{name} has no mixin: the family list is stale"
+    names = [n for c in pieces for n in vars(c)
+             if not (n.startswith("__") and n.endswith("__"))]
+    assert sorted({n for n in names if names.count(n) > 1}) == []

@@ -19,6 +19,9 @@ interface Props {
    *  path, so leaving the broken page shows the next one). Never a `key`:
    *  that would remount healthy children on every change. */
   resetKey?: string
+  /** Told of a caught error: a host that says the failure in its own words
+   *  (the viewer) puts them where the person is looking. */
+  onError?: (error: Error) => void
 }
 
 interface State {
@@ -53,6 +56,7 @@ export default class ErrorBoundary extends React.Component<Props, State> {
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     this.setState({ componentStack: info.componentStack || '' })
+    this.props.onError?.(error)
   }
 
   private reset = () => this.setState({ error: null, componentStack: '', copied: '' })

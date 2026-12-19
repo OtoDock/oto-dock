@@ -208,7 +208,7 @@ class TestAssignAgentAdminGate:
                     admin_user,
                 )
             assert exc.value.status_code == 403
-            assert "admin-paired" in exc.value.detail.lower()
+            assert "a machine an admin paired" in exc.value.detail.lower()
 
     @pytest.mark.asyncio
     async def test_accepts_admin_machine(self):
@@ -216,6 +216,8 @@ class TestAssignAgentAdminGate:
 
         admin_user = _make_user("admin-1", "admin")
         with patch("api.remote.remote_machines.remote_store") as rs, \
+             patch("api.remote.machine_rows.remote_store", new=rs), \
+             patch("api.remote.machine_settings.remote_store", new=rs), \
              patch("api.remote.remote_machines.agent_store") as ag:
             rs.get_remote_machine.return_value = {
                 "id": "admin-machine",
@@ -253,6 +255,8 @@ class TestAdminPairAllowFullFsDefault:
 
         admin_user = _make_user("admin-1", "admin")
         with patch("api.remote.remote_machines.remote_store") as rs, \
+             patch("api.remote.machine_rows.remote_store", new=rs), \
+             patch("api.remote.machine_settings.remote_store", new=rs), \
              patch("config.get_platform_public_url", return_value="https://oto.example"):
             rs.create_remote_machine.return_value = {
                 "id": "m1", "name": "ops-box", "pairing_token": "tok",
@@ -269,6 +273,8 @@ class TestAdminPairAllowFullFsDefault:
 
         admin_user = _make_user("admin-1", "admin")
         with patch("api.remote.remote_machines.remote_store") as rs, \
+             patch("api.remote.machine_rows.remote_store", new=rs), \
+             patch("api.remote.machine_settings.remote_store", new=rs), \
              patch("config.get_platform_public_url", return_value="https://oto.example"):
             rs.create_remote_machine.return_value = {
                 "id": "m1", "name": "ops", "pairing_token": "t",
@@ -328,7 +334,7 @@ class TestUpdateAgentAdminGate:
             with pytest.raises(HTTPException) as exc:
                 await update_agent("my-agent", req, admin_user)
             assert exc.value.status_code == 403
-            assert "admin-paired" in exc.value.detail.lower()
+            assert "a machine an admin paired" in exc.value.detail.lower()
 
 
 # ---------------------------------------------------------------------------

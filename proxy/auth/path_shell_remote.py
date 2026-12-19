@@ -30,16 +30,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from auth.path_shell_subst import backtick_end, subst_end
+from auth.path_shell_segments import RUNNER_WRAPPERS
+from auth.path_shell_subst import backtick_end, expansion_end, subst_end
 
 # OpenSSH options that take a value (``ssh`` usage; ``P`` since 9.x).
 _VALUE_OPTS = frozenset("BbcDEeFIiJLlmOopPQRSWw")
 # Wrappers that run the command after them (their options, durations and
-# assignments skipped), as the gate's own unwrap reads them.
-_PREFIX_WRAPPERS = frozenset({
-    "timeout", "nohup", "time", "stdbuf", "nice", "ionice", "setsid", "env", "exec",
-    "command", "builtin",
-})
+# assignments skipped): the base the gate's own unwrap shares, and ``command``
+# and ``builtin``. ``sudo`` is the gate's addition alone: an ssh behind it keeps
+# its whole text here.
+_PREFIX_WRAPPERS = RUNNER_WRAPPERS | {"command", "builtin"}
 # Keywords that take a command on the same line (``do ssh …``, ``{ ssh …``).
 _LEADING_KEYWORDS = frozenset({"{", "!", "do", "then", "else", "elif", "if", "while", "until"})
 _OPERATOR_CHARS = ";&|()\n"
@@ -66,7 +66,10 @@ class _Unclosed(ValueError):
     pass
 
 
-def _read_word(s: str, i: int) -> tuple[_Word, int]:
+def _read_word(s: str, i: int, asked: list[int]) -> tuple[_Word, int]:
+    """The word at ``i``; ``asked`` holds the end of the last ``${`` inside
+    double quotes asked of ``expansion_end`` in this text: one inside a
+    region already asked is part of it."""
     start, n = i, len(s)
     out: list[str] = []
     expands = False
@@ -118,6 +121,17 @@ def _read_word(s: str, i: int) -> tuple[_Word, int]:
                     out.append(s[i:end])
                     i = end
                     continue
+                if s.startswith("${", i) and i >= asked[0]:
+                    expansion = expansion_end(s, i, True)
+                    asked[0] = expansion.end
+                    if expansion.closed and not expansion.marked:
+                        # The shells end it at the same brace: a quote or a
+                        # separator inside it ends nothing.
+                        whole = s[i:expansion.end]
+                        expands = expands or "$(" in whole or "`" in whole
+                        out.append(whole)
+                        i = expansion.end
+                        continue
                 if d == "`":
                     end, closed = backtick_end(s, i)
                     if not closed:
@@ -164,6 +178,7 @@ def _commands(s: str) -> list[list[_Word]]:
     target are dropped (they are this shell's, never a command word)."""
     commands: list[list[_Word]] = []
     words: list[_Word] = []
+    asked = [0]
     i, n = 0, len(s)
     while i < n:
         c = s[i]
@@ -188,7 +203,7 @@ def _commands(s: str) -> list[list[_Word]]:
             while i < n and s[i] in _BLANKS:
                 i += 1
             if i < n and s[i] not in _OPERATOR_CHARS:
-                _, i = _read_word(s, i)
+                _, i = _read_word(s, i, asked)
             continue
         if c in _OPERATOR_CHARS:
             if words:
@@ -196,7 +211,7 @@ def _commands(s: str) -> list[list[_Word]]:
                 words = []
             i += 1
             continue
-        word, i = _read_word(s, i)
+        word, i = _read_word(s, i, asked)
         words.append(word)
     if words:
         commands.append(words)

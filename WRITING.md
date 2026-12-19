@@ -51,6 +51,11 @@ The file lists the repository's pages of each kind. A markdown file that the
 list does not name fails the check. So a new page is always sorted on
 purpose.
 
+The check reads the sentences the server sends to a person too. Such a
+sentence has twenty words at most, with no brackets and no name from the
+code. `.prose-readers.json` lists the sentences that only an agent or a
+program reads, and the check leaves those alone.
+
 ## When the check is wrong
 
 A rule can misread a sentence. Do not bend the sentence until it reads worse.

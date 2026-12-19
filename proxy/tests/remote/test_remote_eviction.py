@@ -27,6 +27,7 @@ from core.remote.remote_execution import RemoteExecutionLayer, RemoteSessionInfo
 from core.remote.satellite_connection import SatelliteConnectionManager
 from core.session import interactive_session as isess, session_state
 from storage.agents.schema import DEFAULT_EXECUTION_PATH
+from tests._terminal import close_all
 
 
 def _info(sid: str, machine: str, idle_s: float, *, turn_active: bool = False,
@@ -188,7 +189,7 @@ async def terminal(monkeypatch):
         return s
 
     yield _make
-    await isess.close_all(reason="test-teardown")
+    await close_all(reason="test-teardown")
     isess._sessions.clear()
     for sid in made:
         session_state._session_hook_activity.pop(sid, None)

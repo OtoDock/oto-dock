@@ -16,11 +16,15 @@ from services.mcp import (
     mcp_installer,
     mcp_manifest_parse as _mmp,
     mcp_manifest_types as _mt,
+    tool_listing,
 )
 
 _MASTER_KEY_TOKENS = ("${platform.api_key}", "${proxy_api_key}")
 _ICON_SIZE = 256
 _ICON_MAX_BYTES = 256 * 1024
+#: The least ``tool_timeout_sec`` a tool with ``server.jobs`` declares, so a
+#: call hands on at its full time (``tool_jobs.jobs.hand_on_after``).
+JOBS_LEAST_LIMIT_S = 180
 
 
 def _icon_problem(path: Path) -> str | None:
@@ -252,6 +256,11 @@ def _check_package_container(pkg: _Package) -> None:
             )
         if not str(data.get("version") or ""):
             errors.append("version must be set for a docker MCP (the image tag)")
+        if server.get("jobs") and int(server.get("tool_timeout_sec") or 0) < JOBS_LEAST_LIMIT_S:
+            warnings.append(f"server.jobs needs server.tool_timeout_sec of {JOBS_LEAST_LIMIT_S} or more, "
+                            "so a call goes on as a job before its engine stops waiting")
+    elif server.get("jobs"):
+        warnings.append("server.jobs is read for a Docker tool only")
     if server.get("starts") == "with_platform":
         warnings.append("server.starts: with_platform is for the platform's own tools, "
                         "so this package's server starts at its first call")
@@ -358,6 +367,11 @@ def _check_package_parse(pkg: _Package) -> None:
             parsed_manifest = None
         if parsed_manifest is None and not errors:
             errors.append("the manifest could not be parsed")
+        if parsed_manifest is not None and parsed_manifest.tool_arg_paths:
+            # The list its installed version gave, when the platform has one.
+            pkg.warnings.extend(tool_listing.unknown_places(
+                parsed_manifest.tool_arg_paths,
+                tool_listing.newest_tools(parsed_manifest.server_name or parsed_manifest.name)))
 
 
 def _check_package_compose(pkg: _Package) -> None:

@@ -1,7 +1,7 @@
 // The motion tokens for code that animates through the Web Animations API.
 // `tokens.css` declares them `@theme inline`, so Tailwind writes the values
 // into its classes and no CSS variable carries them at run time: this is
-// their mirror, kept in step by tests/artifactWindows.test.tsx.
+// their mirror, kept in step by tests/documents/artifactWindows.test.tsx.
 
 import { useSyncExternalStore } from 'react'
 

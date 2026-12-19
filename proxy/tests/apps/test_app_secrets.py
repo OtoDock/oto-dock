@@ -1,4 +1,4 @@
-"""App secrets (APPS.md "Secrets").
+"""App secrets.
 
 Load-bearing: the ``secrets`` block is validated, signed and carried (names,
 whether required, where the platform sends each — never a value); a value
@@ -37,7 +37,8 @@ from services.apps import (
     app_tokens,
     releases,
 )
-from storage import database as task_store, db_app_secrets
+from storage import database as task_store
+from storage.apps import db_app_secrets
 from storage.identity.credential_store import decrypt_secret
 
 client = TestClient(app)
@@ -54,6 +55,12 @@ SECRETS = [
     {"name": "SMTP_PASSWORD", "required": False, "env": True},
 ]
 KEY_VALUE = "sk-test-alpha-beta-gamma-delta"
+
+
+def _declared(secrets=SECRETS, egress=EGRESS):
+    """A live release's own copy's declaration, as its start reads it."""
+    from services.apps.app_json import CopyDeclaration, validate_secrets
+    return CopyDeclaration(tuple(validate_secrets(secrets, egress)), tuple(egress), {})
 PW_VALUE = "mail-pass-epsilon-zeta"
 
 
@@ -309,16 +316,55 @@ def test_values_are_set_by_people_with_authority_and_never_returned(agent_tree):
     assert db_app_secrets.list_set(row["id"]) == {}
 
 
-def test_a_shared_app_takes_an_editor_or_a_manager(agent_tree):
+def test_a_shared_app_s_keys_are_set_by_a_manager_and_read_by_an_editor(agent_tree):
+    """Only a manager of the agent (an admin, the owner of a personal app)
+    sets, changes or removes a key; an editor reads which are set."""
+    from api.apps import app_secrets as secrets_api
     row = _row("team", secrets=SECRETS[1:2], username="", owner=None)
     url = f"/v1/apps/{row['id']}/secrets"
     _as(BOB)
     assert client.get(url).status_code == 403
     assert client.put(f"{url}/STRIPE_WEBHOOK_SECRET", json={"value": "whsec-lambda-mu"}).status_code == 403
     _as(EDITOR)
+    listed = client.get(url)
+    assert listed.status_code == 200 and listed.json()["secrets"][0]["set"] is False
+    r = client.put(f"{url}/STRIPE_WEBHOOK_SECRET", json={"value": "whsec-lambda-mu"})
+    assert r.status_code == 403 and r.json()["detail"] == secrets_api.SET_BY_MANAGER
+    _as(ALICE)
     assert client.put(f"{url}/STRIPE_WEBHOOK_SECRET", json={"value": "whsec-lambda-mu"}).status_code == 200
+    _as(EDITOR)
+    r = client.delete(f"{url}/STRIPE_WEBHOOK_SECRET")
+    assert r.status_code == 403 and r.json()["detail"] == secrets_api.SET_BY_MANAGER
+    assert client.get(url).json()["secrets"][0]["set"] is True
     _as(ALICE)
     assert client.delete(f"{url}/STRIPE_WEBHOOK_SECRET").json()["removed"] is True
+    # The details offer Set and Remove to the manager alone, never on an app
+    # placed here from another agent.
+    assert apps_api.shape_app_rows([row], EDITOR)[0]["can_set_secrets"] is False
+    assert apps_api.shape_app_rows([row], ALICE)[0]["can_set_secrets"] is True
+    placed = {**row, "placement": {"kind": "agent", "share_id": "sh", "from_agent": AGENT, "agent": "elsewhere",
+                                   "role_cap": "editor"}}
+    assert apps_api.shape_app_rows([placed], ALICE)[0]["can_set_secrets"] is False
+
+
+def test_the_agent_s_status_names_a_short_hook_secret_and_the_dashboard_s_poll_reads_no_value(
+        agent_tree, monkeypatch):
+    """Measuring a bearer hook's secret decrypts it: the agent's status hook
+    does that and names the hook, the dashboard's status poll never does."""
+    from services.apps import app_secrets
+    row = _row("shop", secrets=SECRETS)
+    calls: list[str] = []
+
+    def _short(r):
+        calls.append(r["id"])
+        return ["token"]
+    monkeypatch.setattr(app_secrets, "short_bearer_hooks", _short)
+    st = client.get(f"/v1/apps/{row['id']}/deploy/status")
+    assert st.status_code == 200 and "short_hook_secrets" not in st.json() and calls == []
+    assert _hook("status", {"slug": "shop"}).json()["short_hook_secrets"] == ["token"]
+    assert calls == [row["id"]]
+    monkeypatch.setattr(app_secrets, "short_bearer_hooks", lambda r: [])
+    assert "short_hook_secrets" not in _hook("status", {"slug": "shop"}).json()
 
 
 # ── the launch ──────────────────────────────────────────────────────────────
@@ -366,11 +412,22 @@ def test_env_values_reach_live_only(agent_tree, tmp_path, placed, monkeypatch):
     release = agent_tree / "start-release"
     (release / "server").mkdir(parents=True, exist_ok=True)
     (release / "server" / "index.ts").write_text("export {}")
+    (release / "app.json").write_text(json.dumps({"title": "Shop", "egress": EGRESS, "secrets": SECRETS}))
     for name in ("live", "preview"):
         with pytest.raises(app_sandbox.AppStartError):
             asyncio.run(app_supervisor.start(row, name, release_dir=release, data_dir=agent_tree / "data" / name))
         app_supervisor._instances.clear()
     assert launched == {"live": {"SMTP_PASSWORD": PW_VALUE}, "preview": {}}
+    # A release whose own copy declares no secret gets none, whatever the row
+    # says (a waiting release's manifest may sit on it).
+    bare = agent_tree / "bare-release"
+    (bare / "server").mkdir(parents=True, exist_ok=True)
+    (bare / "server" / "index.ts").write_text("export {}")
+    (bare / "app.json").write_text(json.dumps({"title": "Shop"}))
+    with pytest.raises(app_sandbox.AppStartError):
+        asyncio.run(app_supervisor.start(row, "live", release_dir=bare, data_dir=agent_tree / "data" / "bare"))
+    app_supervisor._instances.clear()
+    assert launched["live"] == {}
     db_app_secrets.delete_value(row["id"], "STRIPE_WEBHOOK_SECRET")
     with pytest.raises(app_supervisor.AppUnavailable) as e:
         asyncio.run(app_supervisor.start(row, "live", release_dir=release, data_dir=agent_tree / "data" / "l2"))
@@ -379,10 +436,246 @@ def test_env_values_reach_live_only(agent_tree, tmp_path, placed, monkeypatch):
         asyncio.run(app_supervisor.start(row, "preview", release_dir=release, data_dir=agent_tree / "data" / "p2"))
 
 
-def test_a_missing_required_value_keeps_the_server_down(agent_tree, placed, healthy):
-    row = _approve(_row(secrets=SECRETS[1:2], egress=EGRESS))
+def test_a_live_release_runs_by_its_own_copy_s_declaration(agent_tree, monkeypatch, caplog):
+    """The row declares SMTP_PASSWORD for the program's environment (a
+    manifest a person approved for a release that did not start); the live
+    copy declares it for the platform alone and nothing else: its start
+    carries no value, and the log names the secrets it was not given. A copy
+    whose app.json cannot be read starts with none, and the app's status
+    says its release is damaged."""
+    launched: dict[str, dict] = {}
+
+    async def fake_launch(inst, *, preview, allow_hosts=None, secrets=None):
+        launched[inst.release_dir.name] = dict(secrets or {})
+        raise app_sandbox.AppStartError("not really")
+    monkeypatch.setattr(app_supervisor, "_launch", fake_launch)
+    row = _approve(_row(secrets=SECRETS, egress=EGRESS))
+    db_app_secrets.set_value(row["id"], "SMTP_PASSWORD", PW_VALUE, "alice-sub")
+    copies = {"older": json.dumps({"title": "Shop", "secrets": [{"name": "SMTP_PASSWORD"}]}),
+              "damaged": "not json"}
+    with caplog.at_level("WARNING", logger="otodock.apps"):
+        for name, doc in copies.items():
+            copy = agent_tree / name
+            (copy / "server").mkdir(parents=True)
+            (copy / "server" / "index.ts").write_text("export {}")
+            (copy / "app.json").write_text(doc)
+            with pytest.raises(app_sandbox.AppStartError):
+                asyncio.run(app_supervisor.start(row, "live", release_dir=copy, data_dir=agent_tree / "data" / name))
+            app_supervisor._instances.clear()
+    assert launched == {"older": {}, "damaged": {}}
+    assert "declares fewer secrets than the app, so it starts without STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET" \
+        in caplog.text
+    assert PW_VALUE not in caplog.text
+    assert "its app.json cannot be read, so it starts with no secret" in caplog.text
     src = _write(agent_tree / row["rel_path"], {"app.json": "{}", "client/index.html": "<p>x</p>",
                                                 "server/index.ts": "export {}"})
+    rel, sha, n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    assert "live_damaged" not in app_deploy.status(row)
+    copy_json = releases.app_release_dir(row) / str(n) / "app.json"
+    copy_json.chmod(0o644)
+    copy_json.write_text("not json")
+    assert app_deploy.status(row)["live_damaged"] is True
+    assert client.get(f"/v1/apps/{row['id']}/secrets").json()["live_damaged"] is True
+
+
+def test_a_copy_an_older_version_cut_keeps_what_today_s_rules_still_take(agent_tree, monkeypatch, caplog):
+    """A live copy whose app.json names NODE_ENV (a name the runtime took for
+    itself after older versions cut such copies) beside the app's other
+    secrets, a host and a hook: that one entry is left out and the rest
+    stand. Its start carries the environment's value, its calls out carry
+    the key sent to its host, and its status is not damaged."""
+    from services.apps.app_json import copy_declaration
+    old = [*SECRETS, {"name": "NODE_ENV", "env": True}]
+    hook = {"paid": {"verify": "stripe", "secret": "STRIPE_WEBHOOK_SECRET", "handler": "on_paid"}}
+    doc = {"title": "Shop", "egress": EGRESS, "secrets": old, "inbound": hook}
+    row = _approve(_row(secrets=old, egress=EGRESS))
+    for name, value in (("STRIPE_SECRET_KEY", KEY_VALUE), ("STRIPE_WEBHOOK_SECRET", "whsec-old-copy"),
+                        ("SMTP_PASSWORD", PW_VALUE), ("NODE_ENV", "development")):
+        db_app_secrets.set_value(row["id"], name, value, "alice-sub")
+    src = _write(agent_tree / row["rel_path"], {"app.json": json.dumps(doc), "client/index.html": "<p>x</p>",
+                                                "server/index.ts": "export {}"})
+    rel, sha, n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    copy = releases.app_release_dir(row) / str(n)
+    decl = copy_declaration(copy)
+    assert decl is not None
+    assert [s["name"] for s in decl.secrets] == ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "SMTP_PASSWORD"]
+    assert decl.egress == tuple(EGRESS) and set(decl.inbound) == {"paid"}
+    assert decl.dropped == ("the secret NODE_ENV",)
+    assert "live_damaged" not in app_deploy.status(row)
+    # The status and the settings say what today's rules leave out.
+    assert app_deploy.status(row)["live_dropped"] == ["the secret NODE_ENV"]
+    listed = client.get(f"/v1/apps/{row['id']}/secrets").json()
+    assert listed["live_dropped"] == ["the secret NODE_ENV"] and "live_damaged" not in listed
+    started: dict = {}
+
+    async def fake_launch(inst, *, preview, allow_hosts=None, secrets=None):
+        started.update(secrets=dict(secrets or {}), declaration=inst.declaration)
+        raise app_sandbox.AppStartError("not really")
+    monkeypatch.setattr(app_supervisor, "_launch", fake_launch)
+    with caplog.at_level("WARNING", logger="otodock.apps"):
+        with pytest.raises(app_sandbox.AppStartError):
+            asyncio.run(app_supervisor.start(row, "live", release_dir=copy, data_dir=agent_tree / "data" / "old"))
+    app_supervisor._instances.clear()
+    assert started["secrets"] == {"SMTP_PASSWORD": PW_VALUE}
+    assert "today's rules refuse the secret NODE_ENV in its app.json, so it starts without them" in caplog.text
+    assert "development" not in caplog.text
+    # Its calls out carry the key its copy sends to the host.
+    inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row, release_dir=copy, data_dir=agent_tree,
+                                   host_port=1, state="up", entry="server/index.ts")
+    inst.declaration = started["declaration"]
+    inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
+    app_supervisor._instances[(row["id"], "live")] = inst
+    calls: list[httpx.Request] = []
+
+    def vendor(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+    app_egress._client = httpx.AsyncClient(transport=httpx.MockTransport(vendor))
+    monkeypatch.setattr(app_egress, "validate_outbound_url", lambda url, **kw: None)
+    r = client.post(f"/v1/apps/{row['id']}/egress/api.example.test/v1/charges",
+                    headers={"Authorization": f"Bearer {inst.token}"})
+    assert r.status_code == 200, r.text
+    assert calls[-1].headers["authorization"] == f"Bearer {KEY_VALUE}"
+
+
+def test_a_live_server_reaches_its_own_copy_s_hosts_and_none_when_it_cannot_be_read(agent_tree, monkeypatch):
+    """The row names a host for another release's manifest that the live copy
+    does not. The live start opens the copy's own hosts, and no host when its
+    app.json cannot be read; the egress route answers 404 for the row's
+    host."""
+    from services.apps import app_compute
+    asked: list = []
+    monkeypatch.setattr(app_supervisor, "_allow_hosts", lambda row, hosts=None: asked.append(hosts) or [])
+    monkeypatch.setattr(app_compute, "place", lambda: None)
+    row = _approve(_row(secrets=SECRETS[1:2], egress=[*EGRESS, "row-only.example.test"]))
+    db_app_secrets.set_value(row["id"], "STRIPE_WEBHOOK_SECRET", "whsec-hosts", "alice-sub")
+    copies = {"own": json.dumps({"title": "Shop", "egress": EGRESS, "secrets": SECRETS[1:2]}), "damaged": "not json"}
+    for name, doc in copies.items():
+        copy = _write(agent_tree / name, {"app.json": doc, "server/index.ts": "export {}"})
+        with pytest.raises(app_sandbox.AppStartError):
+            asyncio.run(app_supervisor.start(row, "live", release_dir=copy, data_dir=agent_tree / "data" / name))
+        app_supervisor._instances.clear()
+    assert asked == [tuple(EGRESS), ()]
+    inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row, release_dir=agent_tree,
+                                   data_dir=agent_tree, host_port=1, state="up", entry="server/index.ts")
+    inst.declaration = _declared(secrets=SECRETS[1:2])
+    inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
+    app_supervisor._instances[(row["id"], "live")] = inst
+    sent: list[httpx.Request] = []
+    app_egress._client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: sent.append(r) or httpx.Response(200, stream=httpx.ByteStream(b"{}"))))
+    monkeypatch.setattr(app_egress, "validate_outbound_url", lambda url, **kw: None)
+    bearer = {"Authorization": f"Bearer {inst.token}"}
+    assert client.get(f"/v1/apps/{row['id']}/egress/row-only.example.test/x", headers=bearer).status_code == 404
+    assert client.get(f"/v1/apps/{row['id']}/egress/api.example.test/x", headers=bearer).status_code == 200
+    assert [r.url.host for r in sent] == ["api.example.test"]
+
+
+def test_a_copy_that_names_the_installs_own_host_keeps_its_keys(agent_tree, monkeypatch):
+    """A copy cut before the install's own name was refused as a host: that
+    host is left out of its way out, never refused, so its keys stand and
+    its status is not damaged."""
+    from services.apps.app_json import copy_declaration
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://dock.example.test")
+    row = _approve(_row(secrets=SECRETS, egress=[*EGRESS, "dock.example.test"]))
+    db_app_secrets.set_value(row["id"], "SMTP_PASSWORD", PW_VALUE, "alice-sub")
+    db_app_secrets.set_value(row["id"], "STRIPE_SECRET_KEY", KEY_VALUE, "alice-sub")
+    db_app_secrets.set_value(row["id"], "STRIPE_WEBHOOK_SECRET", "whsec-own-host", "alice-sub")
+    doc = {"title": "Shop", "egress": [*EGRESS, "dock.example.test"], "secrets": SECRETS}
+    src = _write(agent_tree / row["rel_path"], {"app.json": json.dumps(doc), "client/index.html": "<p>x</p>",
+                                                "server/index.ts": "export {}"})
+    rel, sha, n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    copy = releases.app_release_dir(row) / str(n)
+    decl = copy_declaration(copy)
+    assert decl is not None and decl.egress == tuple(EGRESS) and len(decl.secrets) == 3
+    assert "live_damaged" not in app_deploy.status(row)
+    started: dict = {}
+
+    async def fake_launch(inst, *, preview, allow_hosts=None, secrets=None):
+        started.update(dict(secrets or {}))
+        raise app_sandbox.AppStartError("not really")
+    monkeypatch.setattr(app_supervisor, "_launch", fake_launch)
+    with pytest.raises(app_sandbox.AppStartError):
+        asyncio.run(app_supervisor.start(row, "live", release_dir=copy, data_dir=agent_tree / "data" / "own"))
+    assert started == {"SMTP_PASSWORD": PW_VALUE}
+
+
+def test_the_reader_leaves_out_what_leans_on_a_refused_entry(tmp_path):
+    """A host today's rules refuse takes with it the secret sent to it and
+    the hook checked with that secret; the other host, key and hook stand.
+    A list of hosts written as one string is no list: it is left out."""
+    from services.apps.app_json import copy_declaration
+    hook = {"verify": "bearer", "handler": "on_poke"}
+    doc = {"title": "Shop", "egress": ["api.example.test", "10.0.0.1"], "secrets": [
+        {"name": "LAN_KEY", "sends_to": {"host": "10.0.0.1", "header": "Authorization"}},
+        {"name": "API_KEY", "sends_to": {"host": "api.example.test", "header": "Authorization"}},
+        {"name": "HOOK_KEY"}],
+        "inbound": {"lan": {**hook, "secret": "LAN_KEY"}, "poke": {**hook, "secret": "HOOK_KEY", "handler": "on_ping"}}}
+    (tmp_path / "app.json").write_text(json.dumps(doc))
+    decl = copy_declaration(tmp_path)
+    assert decl is not None
+    assert decl.egress == ("api.example.test",)
+    assert [s["name"] for s in decl.secrets] == ["API_KEY", "HOOK_KEY"]
+    assert set(decl.inbound) == {"poke"}
+    assert decl.dropped == ("the host 10.0.0.1", "the secret LAN_KEY", "the hook lan")
+    (tmp_path / "app.json").write_text(json.dumps({"title": "Shop", "egress": "api.example.test",
+                                                   "secrets": [{"name": "API_KEY", "env": True}]}))
+    decl = copy_declaration(tmp_path)
+    assert decl is not None and decl.egress == () and decl.dropped == ("the hosts",)
+    assert [s["name"] for s in decl.secrets] == ["API_KEY"]
+
+
+def test_a_key_the_live_copy_uses_otherwise_shows_the_live_copy_s_use(agent_tree):
+    """The row holds a waiting release's manifest, which sends the key to a
+    host; the running program reads it itself. The settings show what the
+    running program does with it."""
+    sends = {"name": "PAY_KEY", "sends_to": {"host": "api.example.test", "header": "Authorization"}}
+    row = _approve(_row("uses", secrets=[sends], egress=EGRESS))
+    doc = {"title": "Uses", "secrets": [{"name": "PAY_KEY", "env": True}]}
+    src = _write(agent_tree / row["rel_path"], {"app.json": json.dumps(doc), "client/index.html": "<p>x</p>",
+                                                "server/index.ts": "export {}"})
+    rel, sha, _n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    [entry] = app_secrets.declared_now(row)
+    assert entry["name"] == "PAY_KEY" and entry.get("env") is True and "sends_to" not in entry
+    assert "live_only" not in entry
+    # The row's own declaration is left as it is.
+    assert app_secrets.declared(row)[0]["sends_to"]["host"] == "api.example.test"
+
+
+def test_a_key_only_the_live_copy_declares_is_listed_and_set(agent_tree):
+    """The row holds another release's manifest with no secret; the live
+    copy declares a key the program reads and a bearer hook's key. The
+    settings list both, marked as the live copy's, a manager sets them, and
+    the hook's key asks its length."""
+    row = _approve(_row("live", egress=EGRESS))
+    doc = {"title": "Live", "secrets": [{"name": "PAY_KEY", "env": True}, {"name": "POKE_KEY"}],
+           "inbound": {"poke": {"verify": "bearer", "secret": "POKE_KEY", "handler": "on_poke"}}}
+    src = _write(agent_tree / row["rel_path"], {"app.json": json.dumps(doc), "client/index.html": "<p>x</p>",
+                                                "server/index.ts": "export {}"})
+    rel, sha, _n = releases.cut_folder_release(row, src)
+    row = task_store.set_app_release(row["id"], rel, sha)
+    url = f"/v1/apps/{row['id']}/secrets"
+    listed = {s["name"]: s for s in client.get(url).json()["secrets"]}
+    assert listed["PAY_KEY"]["live_only"] is True and listed["PAY_KEY"]["env"] is True
+    assert listed["PAY_KEY"]["declared"] is True and listed["POKE_KEY"]["live_only"] is True
+    assert client.put(f"{url}/PAY_KEY", json={"value": "value-of-the-live-copy"}).status_code == 200
+    short = client.put(f"{url}/POKE_KEY", json={"value": "short"})
+    assert short.status_code == 400 and "32 characters or more" in short.text
+    assert app_secrets.short_bearer_hooks(row) == []
+    db_app_secrets.set_value(row["id"], "POKE_KEY", "short", "alice-sub")
+    assert app_secrets.short_bearer_hooks(row) == ["poke"]
+    # What holds a release never reads the live copy's names.
+    assert app_secrets.declared(row) == []
+
+
+def test_a_missing_required_value_keeps_the_server_down(agent_tree, placed, healthy):
+    row = _approve(_row(secrets=SECRETS[1:2], egress=EGRESS))
+    src = _write(agent_tree / row["rel_path"], {"app.json": json.dumps({"egress": EGRESS, "secrets": SECRETS[1:2]}),
+                                                "client/index.html": "<p>x</p>", "server/index.ts": "export {}"})
     rel, sha, _n = releases.cut_folder_release(row, src)
     row = task_store.set_app_release(row["id"], rel, sha)
     with pytest.raises(app_supervisor.AppUnavailable) as e:
@@ -447,6 +740,7 @@ def test_the_egress_route_adds_the_declared_headers_and_nothing_else(agent_tree,
     inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row,
                                    release_dir=agent_tree, data_dir=agent_tree, host_port=1,
                                    state="up", entry="server/index.ts")
+    inst.declaration = _declared()   # as its start reads it from its release
     inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
     app_supervisor._instances[(row["id"], "live")] = inst
     calls: list[httpx.Request] = []
@@ -536,6 +830,7 @@ def test_the_preview_cannot_spend_the_apps_keys(agent_tree, monkeypatch):
         inst = app_supervisor.Instance(row_id=row["id"], name=name, row=row,
                                        release_dir=agent_tree, data_dir=agent_tree, host_port=1,
                                        state="up", entry="server/index.ts")
+        inst.declaration = _declared()
         inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH,
                                      {"sub": f"app:{row['id']}", "instance": name}, 3600)
         app_supervisor._instances[(row["id"], name)] = inst
@@ -553,7 +848,61 @@ def test_the_preview_cannot_spend_the_apps_keys(agent_tree, monkeypatch):
     assert r.status_code == 403 and not calls, r.text
     r = client.post(url, headers={"Authorization": f"Bearer {tokens['live']}"})
     assert r.status_code == 200 and calls[-1].headers["authorization"] == f"Bearer {KEY_VALUE}"
+    # A live release whose own copy declares no secret sends none.
+    app_supervisor._instances[(row["id"], "live")].declaration = _declared(secrets=[])
+    r = client.post(url, headers={"Authorization": f"Bearer {tokens['live']}"})
+    assert r.status_code == 200 and "authorization" not in calls[-1].headers
 
+
+def test_a_call_is_sent_with_the_keys_of_the_release_that_made_it(agent_tree, monkeypatch):
+    """The egress route takes the hosts and the keys of the release whose
+    launch token the call carried, as the token was checked (``Caller.inst``),
+    never the release live when its body has arrived: a call that another
+    release's go-live overtakes still goes out, with its own release's keys.
+    A token of a release that is no longer running names nobody."""
+    from api.apps import app_proxy
+    row = _approve(_row(secrets=SECRETS, egress=EGRESS))
+    db_app_secrets.set_value(row["id"], "STRIPE_SECRET_KEY", KEY_VALUE, "alice-sub")
+
+    def instance(secrets, ttl):
+        inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row, release_dir=agent_tree,
+                                       data_dir=agent_tree, host_port=1, state="up", entry="server/index.ts")
+        inst.declaration = _declared(secrets=secrets)
+        inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, ttl)
+        return inst
+    old, new = instance([], 3600), instance(SECRETS, 3000)
+    assert old.token != new.token
+    key = (row["id"], "live")
+    app_supervisor._instances[key] = old
+    calls: list[httpx.Request] = []
+
+    def vendor(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    app_egress._client = httpx.AsyncClient(transport=httpx.MockTransport(vendor))
+    monkeypatch.setattr(app_egress, "validate_outbound_url", lambda url, **kw: None)
+    url = f"/v1/apps/{row['id']}/egress/api.example.test/v1/charges"
+    bearer = {"Authorization": f"Bearer {old.token}"}
+    r = client.post(url, headers=bearer, content=b"a=1")
+    assert r.status_code == 200 and "authorization" not in calls[-1].headers      # its copy declares none
+    real = app_proxy._read_body
+
+    async def body_arrives_as_another_release_takes_over(request):
+        data = await real(request)
+        app_supervisor._instances[key] = new
+        return data
+    monkeypatch.setattr(app_proxy, "_read_body", body_arrives_as_another_release_takes_over)
+    r = client.post(url, headers=bearer, content=b"a=2")
+    assert r.status_code == 200 and calls[-1].content == b"a=2", r.text
+    assert "authorization" not in calls[-1].headers, "the release that made the call declares no key"
+    monkeypatch.setattr(app_proxy, "_read_body", real)
+    sent = len(calls)
+    assert client.post(url, headers=bearer, content=b"a=3").status_code == 401
+    assert len(calls) == sent
+    r = client.post(url, headers={"Authorization": f"Bearer {new.token}"}, content=b"a=4")
+    assert r.status_code == 200 and calls[-1].headers["authorization"] == f"Bearer {KEY_VALUE}"
+    app_supervisor._instances.pop(key, None)
 
 def test_the_egress_route_refuses_a_host_that_answers_with_a_private_address(agent_tree, monkeypatch):
     """The request is made by the proxy process: an approved host whose record
@@ -563,6 +912,7 @@ def test_the_egress_route_refuses_a_host_that_answers_with_a_private_address(age
     inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row,
                                    release_dir=agent_tree, data_dir=agent_tree, host_port=1,
                                    state="up", entry="server/index.ts")
+    inst.declaration = _declared()
     inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
     app_supervisor._instances[(row["id"], "live")] = inst
     seen: list[tuple[str, dict]] = []
@@ -592,6 +942,7 @@ def test_the_egress_route_never_calls_the_installs_own_public_name(agent_tree, m
     inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row,
                                    release_dir=agent_tree, data_dir=agent_tree, host_port=1,
                                    state="up", entry="server/index.ts")
+    inst.declaration = _declared(egress=[*EGRESS, "agents.example.test"])
     inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
     app_supervisor._instances[(row["id"], "live")] = inst
     monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://Agents.Example.test:8443/")

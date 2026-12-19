@@ -1,4 +1,4 @@
-"""The platform catalog, v1 (APPS.md "Platform catalog"): what an app
+"""The platform catalog, v1: what an app
 may take from the platform without waking an MCP.
 
 Three delivery kinds are named; two ship here. FEEDS are pushed state a
@@ -70,11 +70,11 @@ FEEDS: dict[str, dict] = {
         "min_role": "viewer",
     },
     "check_verdicts": {
-        "description": "the verdicts of this agent's checks you may see (CHECKS.md): your own sessions' and the agent-scope ones",
+        "description": "the verdicts of this agent's checks you may see: your own sessions' and the agent-scope ones",
         "min_role": "viewer",
     },
     "checks": {
-        "description": "this agent's checks you may see (CHECKS.md), each with its last verdict",
+        "description": "this agent's checks you may see, each with its last verdict",
         "min_role": "viewer",
     },
 }
@@ -100,7 +100,7 @@ METHODS: dict[str, dict] = {
         "min_role": "viewer",
         "args": {"title": "string", "body": "string", "severity": "string"},
     },
-    # Files by declared prefixes (APPS.md "Files"): the app's `files` block
+    # Files by declared prefixes: the app's `files` block
     # names what these may reach; the path policy applies after the match.
     "files.list": {
         "description": "the entries of a folder under one of the app's declared read prefixes",
@@ -125,7 +125,7 @@ METHODS: dict[str, dict] = {
         "min_role": "viewer",
         "args": {"path": "string", "paths": "array"},
     },
-    # An app as the setup page (COMMUNITY-AGENTS-REGISTRY.md "Setup guides"):
+    # An app as the setup page:
     # the viewer's own onboarding state and its completion — the same
     # service the complete_setup tool's route runs. A person's own page
     # only: never a bearer, never the app identity, never a render.
@@ -140,7 +140,7 @@ METHODS: dict[str, dict] = {
         "min_role": "viewer",
         "args": {"scope": "string"},
     },
-    # Who uses the app (SHARING.md): read by the app itself, and by an
+    # Who uses the app: read by the app itself, and by an
     # editor or manager of its own agent, a personal app's owner or an
     # admin (audience_reader_ok; the floor is clamped to editor at validation).
     "app.audience": {
@@ -170,6 +170,32 @@ METHODS: dict[str, dict] = {
         "min_role": "viewer",
         "args": {"doc": "object", "patch": "object"},
     },
+    # The app's own media (``app_media_store``): copies a person put there,
+    # through the host's own dialog (``PAGE_METHODS``; the floor is clamped
+    # to editor at validation).
+    "media.put": {
+        "description": "copy a file you choose into the app's own media; its program, and the sites "
+                       "it reaches, can read the copy",
+        "min_role": "editor",
+        "args": {"path": "string", "dry": "boolean", "version": "string"},
+    },
+    "media.remove": {
+        "description": "remove one file from the app's own media",
+        "min_role": "editor",
+        "args": {"name": "string", "dry": "boolean"},
+    },
+    # The app's live server alone asks these (``SERVER_METHODS``).
+    "media.link": {
+        "description": "an address that shows one of the app's own media files to the person "
+                       "the app's server asks it for",
+        "min_role": "viewer",
+        "args": {"name": "string"},
+    },
+    "media.list": {
+        "description": "the app's own media files: the name, kind, size and title of each",
+        "min_role": "viewer",
+        "args": {},
+    },
 }
 FILE_METHODS = frozenset({"files.list", "files.read", "files.write"})
 SETUP_METHODS = frozenset({"setup.status", "setup.complete"})
@@ -184,7 +210,23 @@ PERSON_METHODS = SETUP_METHODS | VIEWER_DATA_METHODS
 # claim a server forwards (a media link needs no credential, and a server
 # has egress), never a bearer, the app identity, a wake or the render.
 MEDIA_METHOD = "files.media"
-PAGE_METHODS = frozenset({MEDIA_METHOD})
+# A copy into the app's own media and its removal: the host's own dialog
+# asks the person first, so never from a frame, a server or a session.
+MEDIA_PUT_METHODS = frozenset({"media.put", "media.remove"})
+PAGE_METHODS = frozenset({MEDIA_METHOD}) | MEDIA_PUT_METHODS
+# The address of a copy in the app's own media, asked by the app's live
+# server for a viewer whose claim it forwards: a member is judged at this
+# entry's floor at every request of the address.
+MEDIA_LINK_METHOD = "media.link"
+# The app's live server alone, through its own branch of the platform
+# route (``api/apps/app_media.server_media_call``), which never comes here:
+# so never the page's cookie call, an agent's session, a placed agent or a
+# forwarded agent's claim.
+SERVER_METHODS = frozenset({MEDIA_LINK_METHOD, "media.list"})
+# What the platform route sends to the server's branch: the server's names,
+# and ``media.remove``, the one name on both roads (a person's own page here,
+# with its own gates; the app's live server there).
+SERVER_ROAD = SERVER_METHODS | {"media.remove"}
 FILE_MAX_BYTES = 2 * 1024 * 1024
 #: ``files.list`` reads at most this many names of one folder.
 FILE_LIST_SCAN_MAX = 100_000
@@ -236,7 +278,7 @@ def _emit_now(users: Iterable[str], agent: str, feed: str, delta: dict | None,
             frame["delta"] = delta or {}
         n += notification_manager.push_catalog(sub, agent, feed, frame)
     if delta is not None and snapshot is None:
-        # A handler that wakes on this event (APPS.md "Handlers"): a
+        # A handler that wakes on this event: a
         # durable delivery, never a frame.
         from services.apps import app_handlers
         app_handlers.on_feed_delta(users, agent, feed, delta, shared)
@@ -263,8 +305,7 @@ def in_agent_slice(feed: str, delta: dict, shared: bool | None) -> bool:
 
 def app_principal(row: dict):
     """The app identity as a principal: a session-shaped caller that acts
-    on its own agent and owns nothing of any user (APPS.md "Viewer known
-    everywhere, writes on the app identity")."""
+    on its own agent and owns nothing of any user."""
     from auth.providers import SESSION_SUB_PREFIX, UserContext
     return UserContext(
         sub=f"{SESSION_SUB_PREFIX}app:{row['id']}", email="app@internal",
@@ -448,8 +489,8 @@ def _on_run_finished(run_id: str, status: str) -> None:
         users = _editors_and_admins(agent)
     delta = {
         "id": run.get("task_id") or "",
-        # The handlers' dispatch skips an app handler's own run (APPS.md
-        # "Handlers"); absent on a legacy row with no type.
+        # The handlers' dispatch skips an app handler's own run;
+        # absent on a legacy row with no type.
         **({"task_type": run["task_type"]} if run.get("task_type") else {}),
         "last_run": {"id": run_id, "status": status,
                      "completed_at": run.get("completed_at") or "",
@@ -481,7 +522,7 @@ def _task_visible(task: dict, user) -> bool:
 def snapshot(feed: str, agent: str, user) -> list[dict]:
     """The viewer's rows of a platform feed for ``agent``. The agent's feeds
     are the members' slice: a viewer a share alone admitted to the app
-    (SHARING.md) holds no row on the agent and reads none of its chats,
+    holds no row on the agent and reads none of its chats,
     tasks, triggers or checks; the inbox is the viewer's own either way."""
     if feed != "notifications" and not user.can_access_agent(agent):
         return []
@@ -526,13 +567,18 @@ def snapshot(feed: str, agent: str, user) -> list[dict]:
         return out
     if feed == "notifications":
         from storage.automation import notification_store
+        rows = notification_store.list_deliveries(user.sub, limit=50)
+        if getattr(user, "render_app", ""):
+            # A render's inbox is the app's agent's alone: the one feed not
+            # bound to the app's agent, and a picture is of the app.
+            rows = [d for d in rows if (d.get("agent_slug") or "") == agent]
         return [{
             "id": d.get("id") or "", "title": d.get("title") or "", "body": d.get("body") or "",
             "severity": d.get("severity") or "info", "source": d.get("source") or "",
             "delivered_at": d.get("delivered_at") or "", "read": bool(d.get("read")),
             "agent_slug": d.get("agent_slug") or "", "chat_id": d.get("chat_id") or "",
             "href": d.get("href") or "",
-        } for d in notification_store.list_deliveries(user.sub, limit=50)]
+        } for d in rows]
     if feed == "trigger_fires":
         from storage.automation import trigger_store
         out = []
@@ -568,7 +614,7 @@ def _viewer_username(agent: str, user) -> str:
 
 
 def checks_snapshot(agent: str, user) -> list[dict]:
-    """The ``checks`` feed (CHECKS.md): the agent's checks the viewer may
+    """The ``checks`` feed: the agent's checks the viewer may
     see — a manager every one, a member those without problems — plus the
     viewer's own private ones, each with the last verdict in the viewer's
     slice (a manager's is the agent's, a member's their own plus the
@@ -629,7 +675,7 @@ def check_changed(agent: str, owner: str, name: str, it, user_sub: str = "") -> 
 
 
 def verdict_row(v: dict) -> dict:
-    """A verdict as the feed carries it (CHECKS.md)."""
+    """A verdict as the feed carries it."""
     return {
         "id": v.get("id") or "", "check": v.get("check_name") or "", "owner": v.get("owner") or "",
         "section": v.get("section") or "", "status": v.get("status") or "",
@@ -642,7 +688,7 @@ def verdict_row(v: dict) -> dict:
 
 
 def verdict_landed(v: dict, agent: str, user_sub: str) -> None:
-    """A check's verdict (CHECKS.md): the ``check_verdicts`` feed of the
+    """A check's verdict: the ``check_verdicts`` feed of the
     person judged, or of the agent's editor tier for an agent-scope session."""
     users = [user_sub] if user_sub else _editors_and_admins(agent)
     emit(users, agent, "check_verdicts", verdict_row(v), shared=not user_sub)
@@ -655,7 +701,7 @@ def verdict_landed(v: dict, agent: str, user_sub: str) -> None:
 
 
 def chat_turn_finished(chat: dict, turn: dict) -> None:
-    """A chat's turn ended (CHECKS.md): a ``sessions`` delta carrying
+    """A chat's turn ended: a ``sessions`` delta carrying
     ``turn`` — the handlers' event ``turn_finished``."""
     if not chat or not chat.get("id"):
         return
@@ -670,7 +716,7 @@ def provider_status(agent: str, row: dict, user) -> list[dict]:
     """``integrations.status``: for each of the agent's connected-account
     MCPs, whether the identity the app's calls RUN WITH has an account —
     the agent's service account for a shared app, the owner's for a
-    personal one (APPS.md "Account arguments") — the account's email or
+    personal one — the account's email or
     label, and whose it is: ``you`` (the viewer is that owner), ``the
     owner`` or ``the agent``. The `connect` widget and the approval card
     read it, so nobody is told to connect an account a button never uses
@@ -701,15 +747,18 @@ def run_method(method: str, agent: str, row: dict, user, args, *,
                role: str | None = None, path_gate=None) -> dict:
     """Answer one platform method; raises ValueError with a user-facing
     reason for a bad request, PermissionError when the viewer may not.
-    ``role`` is the role the caller's floors were judged at (SHARING.md: a
+    ``role`` is the role the caller's floors were judged at (a
     person a share admits holds the share's role), so ``viewer.me`` never
     disagrees with the floors; without it the per-agent acting role.
     ``path_gate`` is the files API's path resolver
     (``api.agents.files.safe_agent_path``), passed by the route that
     answers the method; a file method without it is refused. An outside
     person reaches no platform method: their session passes the member
-    checks of its own agent, so it is refused here first."""
+    checks of its own agent, so it is refused here first. The names of
+    ``SERVER_METHODS`` are refused on every road that comes here."""
     args = args if isinstance(args, dict) else {}
+    if method in SERVER_METHODS:
+        raise PermissionError("only the app's own server may ask this")
     if getattr(user, "is_external", False):
         raise PermissionError("not available to outside people")
     if method == "viewer.me":
@@ -757,6 +806,8 @@ def run_method(method: str, agent: str, row: dict, user, args, *,
         return _run_file_method(method, agent, row, user, args, path_gate)
     if method == MEDIA_METHOD:
         return _run_media(agent, row, user, args, path_gate)
+    if method in MEDIA_PUT_METHODS:
+        return _run_media_copy(method, agent, row, user, args, path_gate)
     if method in SETUP_METHODS:
         return _run_setup_method(method, agent, row, user, args)
     if method == AUDIENCE_METHOD:
@@ -778,8 +829,8 @@ def is_app_identity(row: dict, user) -> bool:
 
 
 def audience_reader_ok(row: dict, user) -> bool:
-    """Whether a PERSON may read the app's audience page-side (SHARING.md
-    "Agents use a placed app"): a platform admin, the owner of a personal
+    """Whether a PERSON may read the app's audience page-side:
+    a platform admin, the owner of a personal
     app, or an editor or manager of the app's OWN agent; a person a share
     admits, a placed editor included, reads it through the app's server
     alone. The app identity is judged before this."""
@@ -795,7 +846,7 @@ def _run_audience(row: dict, user, role: str | None) -> dict:
     """``app.audience``: the app itself reads it; a person reads it when
     ``audience_reader_ok`` admits them. Names and usernames are blank for
     every reader but a platform admin while the directory is closed to
-    members (SHARING.md "The user directory"), so a page matches viewers by
+    members, so a page matches viewers by
     ``sub``; ``role`` is the one the floors judged, so an admin's agent
     session, judged at its row, reads blank names like any session."""
     from auth import roles
@@ -820,7 +871,7 @@ def _run_viewer_data(method: str, row: dict, user, args: dict) -> dict:
     from services.apps import viewer_data
     if getattr(user, "is_api_key", False) or getattr(user, "render_app", ""):
         raise PermissionError("your saved data is read on your own page")
-    from storage import db_apps
+    from storage.apps import db_apps
     if db_apps.app_kind_of(row).serves_tree:
         raise PermissionError("a folder app keeps per-viewer data in its own database")
     if method == "viewer.data.read":
@@ -830,8 +881,9 @@ def _run_viewer_data(method: str, row: dict, user, args: dict) -> dict:
 
 def mcp_status(agent: str, row: dict, user) -> dict[str, dict]:
     """``setup.status``'s ``mcps``: one entry per MCP the page's manifest
-    names — ``requires.mcps`` and the ``mcp`` of every ``mcp_tool`` button
-    (stored as the server key; answered under the manifest name too) —
+    names (``manifest.graded_mcps``) — ``requires.mcps``, the ``mcp`` of
+    every ``mcp_tool`` button (stored as the server key; answered under the
+    manifest name too) and the ``mcps`` of a ``setup.status`` action —
     ``{enabled, connected, fix, reason}``. ``enabled``: the agent has it on
     ANY placement (``get_agent_mcps_all_placements`` — the page describes
     the agent's configuration, not the headless placement buttons run on: a
@@ -848,15 +900,7 @@ def mcp_status(agent: str, row: dict, user) -> dict[str, dict]:
     from services.mcp import mcp_registry
     from storage.identity import credential_store
     from storage.mcp import mcp_request_store, mcp_store
-    names: list[str] = []
-    for n in _mf.parse_requires(row).get("mcps") or []:
-        if isinstance(n, str) and n and n not in names:
-            names.append(n)
-    for a in _mf.parse_actions(row):
-        if isinstance(a, dict) and a.get("type") == "mcp_tool":
-            key = str(a.get("mcp") or "")
-            if key and key not in names:
-                names.append(key)
+    names = _mf.graded_mcps(row)
     if not names:
         return {}
     have: dict[str, object] = {}
@@ -913,14 +957,34 @@ def mcp_status(agent: str, row: dict, user) -> dict[str, dict]:
     return out
 
 
+def graded_labels(actions: list[dict]) -> None:
+    """The name a person reads for each tool a ``setup.status`` action
+    grades, on the action as ``mcp_labels`` for the approval card: the
+    installed manifest's label, else the name itself. A raw catalog
+    document reaches this unvalidated: anything but a list is passed by."""
+    from services.apps import manifest as _mf
+    from services.mcp import mcp_registry
+    for a in actions:
+        if not (isinstance(a, dict) and a.get("type") == _mf.PLATFORM_ACTION and isinstance(a.get("mcps"), list)):
+            continue
+        labels: dict[str, str] = {}
+        for name in a["mcps"]:
+            if not isinstance(name, str):
+                continue
+            manifest = mcp_registry.get_manifest(name) or mcp_registry.get_manifest_by_config_key(name)
+            labels[name] = str(getattr(manifest, "label", "") or name)
+        a["mcp_labels"] = labels
+
+
 def _run_setup_method(method: str, agent: str, row: dict, user, args: dict) -> dict:
-    """The viewer's own setup state — with the agent's name and description
-    and the standing of the MCPs the page names (``mcp_status``) — or the
-    intent to complete it: the completion itself is async (the delete fans
-    out and commits) and runs in ``finish_platform_result`` off the
-    ``_setup`` marker. A bearer, the app identity and a render never reach
-    a person's setup."""
+    """The viewer's own setup state — with the agent's name and description,
+    the template it was made from (``template_origin``) and the standing of
+    the MCPs the page names (``mcp_status``) — or the intent to complete
+    it: the completion itself is async (the delete fans out and commits) and
+    runs in ``finish_platform_result`` off the ``_setup`` marker. A bearer,
+    the app identity and a render never reach a person's setup."""
     from services.agents import setup_state
+    from services.community.community_persona import template_origin
     from storage.agents import agent_store
     if getattr(user, "is_api_key", False) or getattr(user, "render_app", ""):
         raise PermissionError("a person's own page is required")
@@ -931,6 +995,7 @@ def _run_setup_method(method: str, agent: str, row: dict, user, args: dict) -> d
         return {**setup_state.status(agent, username, agent_row), "can_complete_agent": can_manage,
                 "display_name": str(agent_row.get("display_name") or agent),
                 "description": str(agent_row.get("description") or ""),
+                "template": template_origin(agent_row),
                 "mcps": mcp_status(agent, row, user)}
     scope = str(args.get("scope") or "user")
     if scope not in ("user", "agent"):
@@ -943,7 +1008,7 @@ def _run_setup_method(method: str, agent: str, row: dict, user, args: dict) -> d
             "_setup": {"agent": agent, "username": username, "sub": user.sub, "scope": scope}}
 
 
-# ── Files by declared prefixes (APPS.md "Files") ──────────────────────────
+# ── Files by declared prefixes ──────────────────────────
 
 
 def _declared_prefixes(row: dict, mode: str) -> list[str]:
@@ -1033,7 +1098,7 @@ def resolve_app_file(method: str, agent: str, row: dict, user, args: dict,
     import config as _config
     from services import path_roles
     from services.apps.app_deploy import NEVER_SEGMENTS
-    # A share admits to the app, not to the agent (SHARING.md): a viewer
+    # A share admits to the app, not to the agent: a viewer
     # with no place on the agent reads none of its files, whatever the app
     # declares. The app identity and a render pass as the agent's own.
     if not user.can_access_agent(agent):
@@ -1116,7 +1181,7 @@ def _run_file_method(method: str, agent: str, row: dict, user, args: dict, path_
 # ── Media links ────────────────────────────────────────────────────────────
 
 
-def open_media(agent: str, row: dict, user, path, path_gate) -> media_links.MediaFile:
+def open_media(agent: str, row: dict, user, path, path_gate, *, copy: bool = False) -> media_links.MediaFile:
     """The file a media link names, opened for reading after every gate of
     a file method (``resolve_app_file``): an inert kind by its RESOLVED
     name, the resolved place opened beneath the agent's own folder with no
@@ -1124,13 +1189,17 @@ def open_media(agent: str, row: dict, user, path, path_gate) -> media_links.Medi
     read from that descriptor. The root is the one the gate's place is
     counted from (``agent_folder.agent_root``): an agent folder that an
     operator moved behind a link is followed once, there. The mint and
-    every request on the link call this one function."""
+    every request on the link call this one function. ``copy``: the file a
+    copy into the app's own media takes, which may also be a document
+    (``media_links.copy_kind_of``, and an Office file's zip by
+    ``office_ok``); a workspace address never names one."""
     from core import agent_folder
     from services.infra import safe_fs
     _raw, rel, _resolved = resolve_app_file(MEDIA_METHOD, agent, row, user, {"path": path}, path_gate)
-    kind = media_links.kind_of(rel)
+    kind = media_links.copy_kind_of(rel) if copy else media_links.kind_of(rel)
     if kind is None:
-        raise ValueError("not a video, an audio file or a picture an app can show")
+        raise ValueError(media_links.copy_refusal(rel, b"") if copy
+                         else "not a video, an audio file or a picture an app can show")
     try:
         fd, st = safe_fs.open_regular_for_read(agent_folder.agent_root(agent), rel)
     except (FileNotFoundError, safe_fs.NotRegularFile) as exc:
@@ -1138,8 +1207,12 @@ def open_media(agent: str, row: dict, user, path, path_gate) -> media_links.Medi
     except OSError as exc:
         raise PermissionError("that path is not a regular file the app may read") from exc
     try:
-        if not kind.check(os.pread(fd, media_links.HEAD_BYTES, 0)):
-            raise ValueError("the file is not what its name says")
+        head = os.pread(fd, media_links.HEAD_BYTES, 0)
+        why = media_links.copy_refusal(rel, head) if copy else ("" if kind.check(head) else media_links.NOT_ITS_NAME)
+        if not why and copy and kind.kind == media_links.DOCUMENT:
+            why = media_links.office_ok(fd, rel)
+        if why:
+            raise ValueError(why)
     except BaseException:
         os.close(fd)
         raise
@@ -1181,6 +1254,56 @@ def _media_link(agent: str, row: dict, user, path, path_gate) -> dict:
                  media.rel.rsplit("/", 1)[-1])
     return {"path": media.rel, "url": link.address(media.stat), "expires_in": lease, "kind": media.kind,
             "mime": media.mime, "size": media.stat.st_size}
+
+
+def _run_media_copy(method: str, agent: str, row: dict, user, args: dict, path_gate) -> dict:
+    """``media.put`` and ``media.remove``, a person's own page alone (the
+    host's dialog asks first). A put's dry run answers what the dialog shows
+    (the path as resolved, its size and kind, and the version the copy must
+    still find) with every gate run and nothing copied; the put copies the
+    file that version names, from a folder the app declares to read, and
+    records that folder. A remove's dry run names the copy as the record
+    does, for the host's question."""
+    import config as _config
+    from services.apps import app_media_store
+    _page_only(row, user)
+    if not task_store.app_kind_of(row).serves_tree:
+        raise ValueError("only an app with its own folder holds media")
+    if not user.can_access_agent(agent):
+        raise PermissionError("not available: the agent's files are for its members, "
+                              "and this app was shared with you")
+    if method == "media.remove":
+        name = str(args.get("name") or "")
+        if args.get("dry") is True:
+            return app_media_store.describe(row, name)
+        return app_media_store.remove(row, name, by=user.sub)
+    if args.get("wait") is True:
+        # The host's ask after a copy that answered "copying": at once, from
+        # the record first, holding no place while the copy runs.
+        return app_media_store.copy_state(row, str(args.get("name") or ""))
+    media = open_media(agent, row, user, args.get("path"), path_gate, copy=True)
+    try:
+        limit = _config.MAX_UPLOAD_SIZE_BYTES
+        if media.stat.st_size > limit:
+            raise ValueError(f"the file is larger than {limit // (1024 * 1024)} MB, the most a file may be here")
+        version = app_media_store.version_of(media.stat)
+        name = media.rel.rsplit("/", 1)[-1]
+        if args.get("dry") is True:
+            return {"path": media.rel, "name": name, "size": media.stat.st_size, "kind": media.kind,
+                    "version": version}
+        if args.get("version") != version:
+            raise ValueError(app_media_store.CHANGED)
+        folder = next(p for p in _declared_prefixes(row, "read") if _matches(media.rel, [p]))
+        from core import file_commit
+        copy = app_media_store.begin(row, media.fd, media.stat, title=name, folder=folder, by=user.sub)
+        try:
+            job = file_commit.submit_in(app_media_store.COPY_LANE, app_media_store.finish_queued, copy,
+                                        name="app media copy")
+        except BaseException as exc:
+            raise ValueError(app_media_store.abandon(copy)) from exc
+        return app_media_store.first_answer(copy, job)
+    finally:
+        os.close(media.fd)
 
 
 def _run_media(agent: str, row: dict, user, args: dict, path_gate) -> dict:

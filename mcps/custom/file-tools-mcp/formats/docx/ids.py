@@ -46,6 +46,8 @@ _ID_VALUES = etree.XPath(
         "w14:paraId", "w14:textId", "w15:paraId", "w15:paraIdParent")),
     namespaces={"w14": W14_NS, "w15": W15_NS},
 )
+_WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+_DRAWING_IDS = etree.XPath("//wp:docPr/@id", namespaces={"wp": _WP_NS})
 _HEX8 = re.compile(r"[0-9A-Fa-f]{8}")
 _MAX_ID = 0x7FFFFFFF
 _TEXT_ID_PLACEHOLDER = 0x77777777
@@ -57,15 +59,36 @@ def is_valid_id(value: str | None) -> bool:
 
 
 def _xml_root(part: Any) -> Any:
-    """The root of a part's XML: python-docx's own for an XmlPart, else parsed
-    read-only from the bytes. None when the bytes are not XML."""
-    element = getattr(part, "element", None)
-    if element is not None:
-        return element
+    """The root of a part's XML: python-docx's own for an XmlPart, else the
+    package's one parse of the bytes (``ooxml.parts.xml_root``), so ids an
+    earlier operation of the call wrote there count. None when the bytes are
+    not XML."""
+    from ooxml import parts
+
     try:
-        return etree.fromstring(part.blob, etree.XMLParser(resolve_entities=False, no_network=True))
-    except etree.XMLSyntaxError:
+        return parts.xml_root(part)
+    except (ValueError, etree.XMLSyntaxError):
         return None
+
+
+def _id_roots(doc: Any) -> list[Any]:
+    """The XML roots whose ids share one space: the document, then every
+    header, footer, footnotes, endnotes, comments and glossary part it
+    relates."""
+    part = doc.part
+    roots = [part.element]
+    for rel in part.rels.values():
+        if not rel.is_external and rel.reltype in _RT_ID_PARTS:
+            roots.append(_xml_root(rel.target_part))
+    return [root for root in roots if root is not None]
+
+
+def next_drawing_id(doc: Any) -> int:
+    """One past the largest drawing id (``wp:docPr/@id``) of the document and
+    its related parts. Word wants a drawing's id unique across them all;
+    python-docx counts the one part it adds to."""
+    found = (int(v) for root in _id_roots(doc) for v in _DRAWING_IDS(root) if v.isdigit())
+    return max(found, default=0) + 1
 
 
 def _is_live(p: Any) -> bool:
@@ -93,14 +116,8 @@ class IdAllocator:
 
     def _scan(self) -> None:
         self._scanned = True
-        part = self._doc.part
-        roots = [part.element]
-        for rel in part.rels.values():
-            if not rel.is_external and rel.reltype in _RT_ID_PARTS:
-                roots.append(_xml_root(rel.target_part))
-        for root in roots:
-            if root is not None:
-                self._used.update(int(v, 16) for v in _ID_VALUES(root) if _HEX8.fullmatch(v))
+        for root in _id_roots(self._doc):
+            self._used.update(int(v, 16) for v in _ID_VALUES(root) if _HEX8.fullmatch(v))
 
     def new(self) -> str:
         """A fresh id, upper-case: "1A2B3C4D"."""

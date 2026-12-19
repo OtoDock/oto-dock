@@ -56,19 +56,23 @@ _STRIP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-encoding", "content-length"}
 
 # The platform's own cookies stop at the relay: Collabora needs none of them
 # (the gate above has judged the request) and its start-up trace logs request
-# headers whole. A cookie of something in front of the install passes.
-_PLATFORM_COOKIES = frozenset({"session", "otodock_render", "pk_handoff", "__Host-pk_handoff"})
-_PLATFORM_COOKIE_PREFIXES = ("share_session_",)
+# headers whole. A cookie of something in front of the install passes, so the
+# sign-in and link cookies go by the names this install gives them.
+_PLATFORM_COOKIES = frozenset({"otodock_render", "pk_handoff", "__Host-pk_handoff"})
 
 
 def _upstream_cookie(raw: str | None) -> str | None:
     """The ``Cookie`` header to forward: ``raw`` without the platform's
     cookies, None when nothing is left."""
+    from api.sharing.external import relay_stripped_prefixes
+    from auth.providers import session_cookie_name
+    platform = _PLATFORM_COOKIES | {session_cookie_name()}
+    prefixes = relay_stripped_prefixes()
     kept = []
     for part in (raw or "").split(";"):
         part = part.strip()
         name = part.split("=", 1)[0].strip()
-        if not part or name in _PLATFORM_COOKIES or name.startswith(_PLATFORM_COOKIE_PREFIXES):
+        if not part or name in platform or name.startswith(prefixes):
             continue
         kept.append(part)
     return "; ".join(kept) or None
@@ -143,19 +147,20 @@ def _is_blocked_subpath(encoded_path: str) -> bool:
 
 # The paths Collabora 26.04 serves and its editor in a browser uses, judged
 # on the RAW path's segments (the document's WOPISrc rides as ONE encoded
-# segment of ``cool/<src>/…``). Recorded on a walk of every editor feature
+# segment of ``cool/<src>/…``). Recorded by using every editor feature
 # (open, the welcome dialog, insert image and media, compare documents,
 # export as PDF and as the document's type, print, comments, copy and
 # paste): the static client under ``browser/``, the socket, an upload
 # (``insertfile``), a download (export, print), media playback and its
 # captions. Anything else answers 404, ahead of the deny list. Kept though
-# the walk did not reach them: the health probes (``livez``, ``readyz``) and
-# a browser's own fetches (``favicon.ico``, ``robots.txt``); ``hosting/
-# capabilities`` and ``discovery``, which the client reads to learn the
-# server's features; ``cool/clipboard``, the rich-content copy a browser
-# with the clipboard API fetches; ``cool/signature``, electronic signing;
-# ``avatar``, a commenter's picture; ``browser-logging``, the client's log
-# when its socket is down; ``cool/<src>/ws``, the socket of an older client.
+# that recording does not reach them: the health probes (``livez``,
+# ``readyz``) and a browser's own fetches (``favicon.ico``, ``robots.txt``);
+# ``hosting/capabilities`` and ``discovery``, which the client reads to
+# learn the server's features; ``cool/clipboard``, the rich-content copy a
+# browser with the clipboard API fetches; ``cool/signature``, electronic
+# signing; ``avatar``, a commenter's picture; ``browser-logging``, the
+# client's log when its socket is down; ``cool/<src>/ws``, the socket of an
+# older client.
 _STATIC_ROOT = "browser"
 _DOCUMENT_SCHEMES = frozenset({"http", "https"})
 _ALLOWED_TOP = frozenset({"livez", "readyz", "favicon.ico", "robots.txt"})
@@ -234,9 +239,9 @@ async def _collabora_authorized(scope: Mapping, cookies: dict) -> str | None:
     Android app's WebView loads the server's own address too), so every
     request of the frame carries the ``session`` cookie. It passes when it
     validates AND its person still holds on the HTTP routes' own rules
-    (``wopi.person_holds``: the users row, the token epoch a sign out
-    everywhere or a password set moves, the forced password change and the
-    2FA enrolment), read once per person and issue time per 10 s, so an
+    (``wopi.person_holds``: the users row, the token epoch an admin's sign
+    out everywhere or a lowered role moves, the forced password change and
+    the 2FA enrolment), read once per person and issue time per 10 s, so an
     editor's burst of asset requests costs one read. A WOPI token alone
     admits nothing: Collabora signs every call it makes for a token it is
     handed, so a token copied from its log would otherwise open the
@@ -246,8 +251,8 @@ async def _collabora_authorized(scope: Mapping, cookies: dict) -> str | None:
     allowed to read each token's document (``_documents_readable``).
     """
     from api.media.wopi import person_holds
-    from auth.providers import validate_session_jwt
-    sc = cookies.get("session")
+    from auth.providers import session_cookie_name, validate_session_jwt
+    sc = cookies.get(session_cookie_name())
     if not sc:
         return None
     payload = validate_session_jwt(sc)
@@ -292,9 +297,9 @@ def _load_frame_ok(frame: str | bytes, sub: str) -> bool:
 
 # An open editor socket judges the credential that admitted it, and the
 # documents it loaded, again at this interval (the dashboard socket's), or
-# at once when ``wake_sockets`` names its person: a sign out everywhere, a
-# password change, the forced change or a person's access to a document
-# ending closes it.
+# at once when ``wake_sockets`` names its person: the end of its sign-in (on
+# its own, with every other one, or everywhere), the forced change or a
+# person's access to a document ending closes it.
 _RELAY_REVALIDATE_S = 60.0
 # The documents an open socket may name for its re-judgement. An editor's
 # socket loads one: a socket past this is closed, never trimmed, because its
@@ -337,19 +342,20 @@ async def _socket_still_authorized(scope: Mapping, cookies: dict) -> bool:
     """``_collabora_authorized`` for an open socket: the handshake's cookie
     is judged without its expiry (the sliding refresh renews only the
     browser's copy, the sign-in is what counts): its signature, its purpose,
-    the revocation of its sign-in, then its person. A store that could not
+    whether its sign-in was ended, then its person. A store that could not
     be read keeps the socket (as the dashboard socket's revalidation does):
     only a person known to no longer hold closes it."""
     from api.media.wopi import person_standing
     from auth import session_revocation, tokens
+    from auth.providers import session_cookie_name
 
-    sc = cookies.get("session")
+    sc = cookies.get(session_cookie_name())
     if not sc:
         return False
     payload = tokens.verify(sc, tokens.SIGN_IN, verify_exp=False)
     return bool(
         payload
-        and not session_revocation.is_revoked(session_revocation.session_cookie_id(payload))
+        and not session_revocation.refused(payload)
         and await person_standing(payload.get("sub") or "", payload.get("iat")) is not False)
 
 

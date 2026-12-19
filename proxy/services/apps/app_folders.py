@@ -233,20 +233,19 @@ def declares_folders(row: dict) -> bool:
     return bool(_mf.parse_files(row)[FILES_CREATE])
 
 
-def outside_folder_problem(row: dict, knowledge: tuple[str, ...] | list[str]) -> str:
-    """The first folder the row's manifest names that outside people may
-    not read, "" when there is none. An app that serves outside people (a
-    caller's session, a visitor of its link) may name only knowledge
-    folders the agent's External identities card admits (``knowledge``,
-    paths inside the knowledge folder, ``outside_picks.knowledge_parts``):
-    a workspace folder never, a personal app's folders never. Lexical:
-    which folders the picks admit is the picks' own rule."""
+def folders_outside_picks(row: dict, knowledge: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """The folders the row's manifest names outside the knowledge picks
+    ``knowledge``, in the manifest's order and none twice, empty when there
+    is none. Lexical: which folders the picks admit is the picks' own rule."""
     from services.apps import manifest as _mf
     from services.mcp import outside_picks
     picked = [parts for parts in (outside_picks.knowledge_parts(k) for k in knowledge) if parts]
+    found: list[str] = []
     for mode in FILES_KEYS:
         for stored in _mf.parse_files(row)[mode]:
-            parts = tuple(stored.strip("/").split("/"))
-            if parts[0] != layout.KNOWLEDGE or not any(parts[1:len(p) + 1] == p for p in picked):
-                return stored.strip("/")
-    return ""
+            folder = stored.strip("/")
+            parts = tuple(folder.split("/"))
+            if (parts[0] != layout.KNOWLEDGE or not any(parts[1:len(p) + 1] == p for p in picked)) \
+                    and folder not in found:
+                found.append(folder)
+    return tuple(found)

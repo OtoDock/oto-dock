@@ -83,7 +83,8 @@ class _RoundLayer(_Layer):
 
 def _task(task_id: str) -> shared.TaskDefinition:
     return shared.TaskDefinition(id=task_id, name="count", agent="agent-x", prompt="count",
-                                 scope="agent", notification_mode="none")
+                                 scope="agent", notification_mode="none",
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
 
 
 async def _run(monkeypatch, layer: _RoundLayer, run_id: str, pending, delivered: list | None = None,
@@ -99,6 +100,7 @@ async def _run(monkeypatch, layer: _RoundLayer, run_id: str, pending, delivered:
 
     async def _acquire(sid, kind, **kw):
         acquired.append((sid, kind))
+        return concurrency.Admission(True)
 
     async def _deliver(task, status, output, **kw):
         if delivered is not None:

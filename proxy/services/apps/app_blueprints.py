@@ -1,4 +1,4 @@
-"""Blueprints (APPS.md "Blueprints and templates"): an app travels as a
+"""Blueprints: an app travels as a
 folder — a community template's ``apps/<slug>/``, or a ``<slug>.otoapp``
 archive an agent exports and imports. An import writes the folder into the
 scope's workspace, seeds the tasks the bundle carries BY SLUG, rewrites the
@@ -16,6 +16,7 @@ only, under the release caps, never ``extractall``; ``data/``, dotfiles and
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -30,7 +31,7 @@ import config
 from core import layout
 from core.permission_modes import AUTO_REVIEW_MODE, stored_mode
 from core.session.session_state import get_user_tz
-from services.apps import app_deploy, releases
+from services.apps import app_deploy, outside_reach, releases
 from services.infra import archive_read, path_confinement, safe_fs
 from services.scheduler import task_fields
 from storage import database as task_store
@@ -63,7 +64,7 @@ def _task_items(actions: list[dict]) -> tuple[list[dict], list[dict]]:
         if a.get("type") == "fire_task":
             dyn = task_store.get_dynamic_task(str(a.get("task_id") or ""))
             if not dyn:
-                raise BlueprintError(f"button {a.get('id')!r}: its task is gone — fix the app first")
+                raise BlueprintError(f"button {a.get('id')!r}: its task is gone. Fix the app first")
             item = {"slug": a["id"], "description": dyn.get("name") or a["id"],
                     "prompt": dyn.get("prompt") or ""}
             # A person's task may sit past the bounds a bundle's import
@@ -168,7 +169,7 @@ def export_bundle(row: dict, *, release_dir: Path | None = None) -> tuple[bytes,
     except releases.ReleaseInvalid as e:
         raise BlueprintError(str(e)) from e
     if "app.json" not in rels:
-        raise BlueprintError("only an app with a folder (app.json) can be exported")
+        raise BlueprintError("only an app with a folder and an app.json can be exported")
     doc = app_deploy.read_app_json(source)
     app_deploy.require_entry_page(source)
     items, actions = _task_items(doc.get("actions") or [])
@@ -213,7 +214,7 @@ def export_bundle(row: dict, *, release_dir: Path | None = None) -> tuple[bytes,
             except releases.ReleaseDamaged as exc:
                 raise BlueprintError(f"{rel} no longer matches the release. Deploy the app again.") from exc
             except OSError as exc:
-                raise BlueprintError(f"{rel} changed while it was exported; export again") from exc
+                raise BlueprintError(f"{rel} changed while it was exported. Export again") from exc
             total += len(data)
             if total > releases.MAX_RELEASE_BYTES:
                 raise BlueprintError("the app is larger than 32 MB")
@@ -235,7 +236,7 @@ def _safe_rel(name: str) -> str:
         raise BlueprintError(f"the bundle holds an unsafe path {name!r}") from exc
     parts = rel.split("/")
     if any(p.startswith(".") for p in parts) or any(p in _NEVER_PARTS for p in parts):
-        raise BlueprintError(f"the bundle holds {name!r} — dotfiles, node_modules and data never travel")
+        raise BlueprintError(f"the bundle holds {name!r}, but dotfiles, node_modules and data never travel")
     return rel
 
 
@@ -363,7 +364,7 @@ def _seed_task(item: dict, agent: str, created_by: str, scope: str, app_slug: st
 
 def _seed_trigger(item: dict, agent: str, created_by: str, scope: str, app_slug: str,
                   template_slug: str, app_id: str, handler_names: list[str]) -> str:
-    """One trigger for a blueprint item (APPS.md "Blueprints and templates"),
+    """One trigger for a blueprint item,
     aimed at the row just deployed — a member's own for a personal copy, the
     agent's for a shared app — idempotent by ``<app slug>__<trigger slug>``.
     An existing row keeps its name and its paused state (the member's); its
@@ -431,8 +432,8 @@ def _rewrite_actions(doc: dict, task_ids: dict[str, str]) -> None:
         if not isinstance(a, dict) or a.get("type") != "fire_task":
             continue
         if a.get("task_id"):
-            raise BlueprintError(f"button {a.get('id')!r}: actions travel by slug — "
-                                 "use \"task\": \"<bundle task slug>\", never task_id")
+            raise BlueprintError(f"button {a.get('id')!r}: actions travel by slug. "
+                                 "Use \"task\": \"<bundle task slug>\", never task_id")
         key = str(a.pop("task", "") or "")
         if key not in task_ids:
             raise BlueprintError(f"button {a.get('id')!r}: the bundle has no task {key!r}")
@@ -448,13 +449,14 @@ async def import_folder(agent: str, username: str, owner_sub: str | None, slug: 
                         follows: dict | None = None,
                         voids_approval: bool = True, replace: bool = True,
                         hold: bool = False, keep_tasks: dict[str, str] | None = None,
-                        consent_tree: str = "", consent_server: bool = False) -> dict:
+                        consent_tree: str = "", consent_server: bool = False,
+                        consent_recorded: bool = False) -> dict:
     """Write ``source_dir`` as the scope's ``apps/<slug>/`` with its buttons
     pointing at freshly seeded tasks, void any approval the slug had, and
     run the deploy pipeline — release 1 lands pending unless the manifest
     is empty, or unless a template seed carries the installer's consent
-    (``cold`` / ``approve_as`` / ``template_ref``: APPS.md "Blueprints and
-    templates"); then the blueprint's ``triggers`` are seeded at the row
+    (``cold`` / ``approve_as`` / ``template_ref``);
+    then the blueprint's ``triggers`` are seeded at the row
     (``_seed_trigger``; the result's ``triggers`` says what became of
     each). ``DeployError`` and ``BlueprintError`` carry the reason.
 
@@ -482,8 +484,16 @@ async def import_folder(agent: str, username: str, owner_sub: str | None, slug: 
     doc = await asyncio_to_thread(app_deploy.read_app_json, source_dir)
     try:
         await asyncio_to_thread(app_deploy.require_entry_page, source_dir)
+        external = app_deploy.validate_external(doc.get("external"))
     except app_deploy.DeployError as e:
         raise BlueprintError(str(e)) from e
+    # An app open to outside people carries its list in every release:
+    # refused before the folder is written.
+    existing = await asyncio_to_thread(task_store.get_app_by_slug, agent, username, slug)
+    declared = doc.get("files") if isinstance(doc.get("files"), dict) else {}
+    refused = await asyncio_to_thread(outside_reach.release_refusal, existing, external, declared)
+    if refused:
+        raise BlueprintError(refused)
     items = [t for t in (tasks or []) if not (isinstance(t, dict) and str(t.get("slug") or "") in keep)]
     if len(items) > MAX_BUNDLE_TASKS:
         raise BlueprintError(f"at most {MAX_BUNDLE_TASKS} tasks in a bundle")
@@ -520,7 +530,9 @@ async def import_folder(agent: str, username: str, owner_sub: str | None, slug: 
         task_ids[str(item.get("slug") or "")] = await asyncio_to_thread(
             _seed_task, item, agent, created_by, scope, slug, template_slug)
     _rewrite_actions(doc, {**keep, **task_ids})
-    await asyncio_to_thread(app_deploy.validate_app_json, doc, agent, shared)
+    # The manifest the deploy takes, validated with the import's own files
+    # (a step's script hash among them), never with the working folder's.
+    manifest = await asyncio_to_thread(app_deploy.validate_app_json, doc, agent, shared, source_dir)
     if not replace:
         # The overlay: the files the folder holds and the bundle does not go
         # through the files' own delete, so a paired machine drops them too.
@@ -535,32 +547,39 @@ async def import_folder(agent: str, username: str, owner_sub: str | None, slug: 
         from services.apps import app_follow
         await app_follow.delete_files(agent, root, await asyncio_to_thread(_dropped))
 
-    def _write() -> None:
+    def _write() -> str:
         # The folder is written beneath the agents tree and the files are read
         # beneath their own root: a link in place of the folder (or above it),
         # or one a file turned into after the walk, is refused, never followed.
+        # Each file is hashed as it is written, so the answer is the hash a
+        # release cut of exactly these bytes carries.
         agents_root, dest_rel = releases.agents_rel(root)
         src_root, src_base = releases.tree_root(source_dir)
+        entries: dict[str, dict] = {}
         try:
             if replace:
                 safe_fs.rmtree_beneath(agents_root, dest_rel, missing_ok=True)
             for rel, _path in files:
                 if rel == "app.json":
+                    data = json.dumps(doc, indent=2, sort_keys=True).encode("utf-8")
                     safe_fs.atomic_write_beneath(
-                        agents_root, f"{dest_rel}/{rel}",
-                        json.dumps(doc, indent=2, sort_keys=True).encode("utf-8"),
+                        agents_root, f"{dest_rel}/{rel}", data,
                         mode=releases.RELEASE_FILE_MODE, mkdirs=True, fsync=False)
+                    entries[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
                 else:
-                    safe_fs.copy_file_beneath(
+                    digest = hashlib.sha256()
+                    size = safe_fs.copy_file_beneath(
                         src_root, f"{src_base}/{rel}" if src_base else rel, agents_root, f"{dest_rel}/{rel}",
                         max_size=releases.MAX_RELEASE_FILE_BYTES, mode=releases.RELEASE_FILE_MODE,
-                        mkdirs=True)
+                        mkdirs=True, on_chunk=digest.update)
+                    entries[rel] = {"sha256": digest.hexdigest(), "size": size}
         except safe_fs.SymlinkRefused as exc:
             raise BlueprintError(f"apps/{slug} is a link, or sits behind one: make it a real folder") from exc
         except OSError as exc:
-            raise BlueprintError(f"apps/{slug} could not be written; try again") from exc
+            raise BlueprintError(f"apps/{slug} could not be written. Try again") from exc
+        return hashlib.sha256(releases.manifest_text(entries).encode("utf-8")).hexdigest()
 
-    await asyncio_to_thread(_write)
+    tree_sha = await asyncio_to_thread(_write)
     try:
         await file_bookkeeping.push_tree_write(agent, root, agent_dir, writer="app-import")
     except Exception:
@@ -575,13 +594,19 @@ async def import_folder(agent: str, username: str, owner_sub: str | None, slug: 
     out = await app_deploy.deploy_folder(agent, username, owner_sub, slug, root, rel_dir,
                                          cold=cold, approve_as=approve_as,
                                          template_ref=template_ref, origin=origin, hold=hold,
-                                         consent_tree=consent_tree, consent_server=consent_server)
+                                         consent_tree=consent_tree, consent_server=consent_server,
+                                         consent_recorded=consent_recorded,
+                                         written=app_deploy.ImportedTree(manifest, tree_sha))
     out["tasks"] = task_ids
     if follows and out.get("app_id") and str(out.get("status") or "") not in (
             app_deploy.RESULT_REFUSED, app_deploy.RESULT_REJECTED):
         from services.apps import app_follow
+        prompts = {str(it.get("slug") or ""): str(it.get("prompt") or "").strip()
+                   for it in items if isinstance(it, dict)}
+        seeded = {tid: app_follow.prompt_hash(prompts.get(item_slug, ""))
+                  for item_slug, tid in task_ids.items()}
         await asyncio_to_thread(app_follow.record, str(out["app_id"]), (agent, username, slug), follows,
-                                int(out.get("release") or 0))
+                                int(out.get("release") or 0), seeded)
     out["triggers"] = {}
     if trigger_items and out.get("app_id") and str(out.get("status") or "") not in (
             app_deploy.RESULT_REFUSED, app_deploy.RESULT_REJECTED):

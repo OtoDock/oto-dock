@@ -1,4 +1,4 @@
-"""Release copies of apps (APPS.md "Releases and rollback", APPS.md).
+"""Release copies of apps.
 
 A viewer is served the copy made at deploy time, never the working tree
 the agent edits. Two kinds of row:
@@ -25,6 +25,7 @@ process may write. Synchronous helpers, called off the loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import json
@@ -33,6 +34,7 @@ import os
 import secrets
 import stat
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import config
@@ -41,7 +43,8 @@ from services.apps import app_sandbox
 from services.infra import safe_fs
 from services.infra.agent_dirs import agent_dirs
 from services.infra.path_confinement import join_under
-from storage import database as task_store, db_apps
+from storage import database as task_store
+from storage.apps import db_apps
 
 logger = logging.getLogger("otodock.apps")
 
@@ -49,6 +52,9 @@ RELEASES_DIRNAME = "app-releases"
 DATA_DIRNAME = "app-data"
 KEEP_RELEASES = 3
 MANIFEST_NAME = "manifest.json"
+SERVER_PREFIX = "server/"
+CLIENT_PREFIX = "client/"
+APP_JSON_NAME = "app.json"
 DB_BEFORE_NAME = "db-before.sqlite"
 PREVIEW_DIRNAME = "preview"
 LOG_NAME = "app.log"
@@ -63,8 +69,15 @@ SCRATCH_DATA_PREFIX = "scratch-data-"
 STALE_SCRATCH_S = 3600
 # One database copy's private folder (``app_db``), beside the releases.
 DB_SNAPSHOT_PREFIX = ".db-snapshot-"
+# Beside the releases: the numbers of those roll backs brought back with a
+# manifest nobody had approved, while nobody has (``rolled_back``).
+ROLLED_BACK_NAME = "rolled-back"
+# Beside the releases of a folder app: the numbers that went live
+# (``served``). A roll back brings back only one of them.
+SERVED_NAME = "served"
+ROLL_BACK_DAMAGED = "The record of this app's releases is damaged, so it cannot roll back."
 
-# What a release may hold (APPS.md "Releases"): per file, per tree, per
+# What a release may hold: per file, per tree, per
 # count. Enforced before any byte is copied.
 MAX_RELEASE_FILE_BYTES = 2 * 1024 * 1024
 MAX_RELEASE_BYTES = 32 * 1024 * 1024
@@ -278,6 +291,50 @@ def rollback_snapshot_path(row: dict, stamp: str) -> Path:
     return app_release_dir(row) / f"rollback-{stamp}.sqlite"
 
 
+def _read_numbers(row: dict, name: str, *, max_size: int, empty_ok: bool) -> frozenset[int] | None:
+    """The release numbers the record ``name`` beside a row's releases
+    holds, one a line: None when the file is missing, ``ReleaseDamaged``
+    when it holds anything but numbers (or nothing, unless ``empty_ok``).
+    The one reader of ``served`` and ``rolled-back``. Synchronous."""
+    base = app_release_dir(row)
+    if _kind_in_tree(base, name).kind == "missing":
+        return None
+    try:
+        parts = read_tree_file(base, name, max_size=max_size).decode("ascii").split()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ReleaseDamaged(name) from e
+    if (not parts and not empty_ok) or not all(part.isdigit() for part in parts):
+        raise ReleaseDamaged(name)
+    return frozenset(int(part) for part in parts)
+
+
+def _write_numbers(row: dict, name: str, numbers: Iterable[int], *, drop_empty: bool) -> None:
+    """Write ``numbers`` as the record ``name``, one a line, sorted; with
+    none and ``drop_empty`` the record goes. The one writer of ``served``
+    and ``rolled-back``. Synchronous."""
+    path = app_release_dir(row) / name
+    kept = sorted(set(numbers))
+    if kept or not drop_empty:
+        write_atomic(path, "".join(f"{n}\n" for n in kept))
+        return
+    with contextlib.suppress(FileNotFoundError):
+        safe_fs.unlink_beneath(*_beneath(path), missing_ok=True)
+
+
+def rolled_back(row: dict) -> frozenset[int]:
+    """The releases roll backs brought back with a manifest nobody had
+    approved (``outside_reach.before_roll_back``), empty when none;
+    ``ReleaseDamaged`` when the name holds anything but those numbers.
+    Synchronous."""
+    return _read_numbers(row, ROLLED_BACK_NAME, max_size=1024, empty_ok=False) or frozenset()
+
+
+def mark_rolled_back(row: dict, numbers: Iterable[int]) -> None:
+    """Record ``numbers`` as the releases that came back with a manifest
+    nobody approved, or with none that no release did. Synchronous."""
+    _write_numbers(row, ROLLED_BACK_NAME, numbers, drop_empty=True)
+
+
 def drop_db_copies(row: dict) -> int:
     """Remove every older copy of the app's database the platform keeps
     (``<n>/db-before.sqlite``, ``rollback-*.sqlite``, the preview's
@@ -334,11 +391,87 @@ def _all_numbers(row: dict) -> list[int]:
     return sorted(int(n) for n in entries(d)[0] if _is_release(row, d / n))
 
 
-def release_numbers(row: dict) -> list[int]:
-    """The releases that were live at some point — a pending copy (waiting
-    for approval, never started) is not one of them."""
+def _numbers_but_pending(row: dict) -> list[int]:
+    """Every number on disk but the waiting one: what a row counts that keeps
+    no record of what served (a file row, a folder row from before it)."""
     pending = int(row.get("pending_release") or 0)
     return [n for n in _all_numbers(row) if n != pending]
+
+
+def release_numbers(row: dict) -> list[int]:
+    """The releases that were live at some point. A pending copy (waiting
+    for approval, never started) is not one of them, and for a folder row
+    neither is a copy a deploy cut and never took live: the numbers on disk
+    that ``served`` lists, with the live one. A folder row with no record
+    counts as 2.0 did; one whose record is damaged answers its live number
+    alone."""
+    numbers = _numbers_but_pending(row)
+    if not db_apps.app_kind_of(row).serves_tree:
+        return numbers
+    live = current_number(row)
+    try:
+        known = served(row)
+    except ReleaseDamaged:
+        return [n for n in numbers if n == live]
+    if known is None:
+        return numbers
+    return [n for n in numbers if n in known or n == live]
+
+
+def served(row: dict) -> frozenset[int] | None:
+    """The releases of a folder row that went live, from ``served`` beside
+    them; None when the file is missing (a row from before the record);
+    ``ReleaseDamaged`` when it holds anything but those numbers.
+    Synchronous."""
+    return _read_numbers(row, SERVED_NAME, max_size=64 * 1024, empty_ok=True)
+
+
+def _write_served(row: dict, numbers: Iterable[int]) -> None:
+    # An empty record stays: a seeded app with nothing served yet counts no
+    # copy a killed deploy left (a missing record would count every one).
+    _write_numbers(row, SERVED_NAME, numbers, drop_empty=False)
+
+
+def seed_served(row: dict) -> None:
+    """Before a folder row's first cut since the record exists: the record
+    holds what 2.0 counted then, every number on disk but the waiting one, so
+    a copy this deploy cuts is never taken in. Nothing when the record exists
+    or is damaged, and nothing for a file row. Under the deploy lock.
+    Synchronous."""
+    if not db_apps.app_kind_of(row).serves_tree:
+        return
+    try:
+        if served(row) is not None:
+            return
+    except ReleaseDamaged:
+        return
+    _write_served(row, _numbers_but_pending(row))
+
+
+def mark_served(row: dict, n: int, before: int = 0) -> None:
+    """Release ``n`` of a folder row went live: the one writer of
+    ``served``, called right after the row points at it, under the deploy
+    lock. ``before``, the release that served until now (0: none), is
+    recorded beside it every time: a release that went live and missed its
+    record (a stop between the row's pointing and this write) is still one a
+    person may roll back to, and ``prune`` keeps its copy. A row that was
+    never seeded keeps what 2.0 counted beside it. A damaged record is
+    written again with those two, and the log says the history before them
+    was dropped. Only the numbers still on disk are kept, so a long life of
+    releases never grows the record past what ``served`` reads.
+    Synchronous."""
+    if not db_apps.app_kind_of(row).serves_tree:
+        return
+    try:
+        known = served(row)
+    except ReleaseDamaged:
+        logger.warning("App %s: its record of served releases was damaged; it starts again at %d",
+                       row.get("slug"), n)
+        known = frozenset()
+    if known is None:
+        known = frozenset(_numbers_but_pending(row))
+    on_disk = set(_all_numbers(row))
+    _write_served(row, (known & on_disk) | {n} | ({before} if before else set()))
 
 
 def highest_number(row: dict) -> int:
@@ -380,10 +513,26 @@ def prune(row: dict, keep: int = KEEP_RELEASES) -> None:
     """Remove the oldest live releases beyond ``keep``. A file row prunes at
     the cut (cut and live are one step); a folder row prunes when a release
     goes live, so a pending copy (never counted here) leaves the older
-    releases alone until it is approved."""
+    releases alone until it is approved. A folder row with a record of what
+    served also loses each copy that never did, but the waiting and the live
+    one; a damaged record makes it remove nothing it cannot judge."""
     numbers = release_numbers(row)
     for old in numbers[:-keep] if len(numbers) > keep else []:
         remove_tree(app_release_dir(row) / str(old))
+    if not db_apps.app_kind_of(row).serves_tree:
+        return
+    try:
+        known = served(row)
+    except ReleaseDamaged:
+        return
+    if known is None:
+        return
+    # A copy a deploy cut and never took live, which a killed process left:
+    # not on the record, not waiting and not the live one.
+    pending, live = int(row.get("pending_release") or 0), current_number(row)
+    for n in _all_numbers(row):
+        if n not in known and n not in (pending, live):
+            remove_tree(app_release_dir(row) / str(n))
 
 
 def read_working_file(row: dict) -> bytes:
@@ -406,6 +555,8 @@ def cut_release(row: dict, source: Path) -> tuple[str, str]:
         raise ReleaseInvalid(
             f"{source.name} is larger than {FILE_APP_MAX_BYTES // (1024 * 1024)} MB") from e
     except OSError as e:
+        if agent_folder.is_link(row["agent"]):
+            raise ReleaseInvalid(agent_folder.LINKED_FOLDER) from e
         raise ReleaseInvalid(f"{source.name} is not a regular file in the workspace") from e
     numbers = _all_numbers(row)
     n = (numbers[-1] + 1) if numbers else 1
@@ -418,7 +569,8 @@ def cut_release(row: dict, source: Path) -> tuple[str, str]:
 def walk_tree(source_dir: Path) -> list[tuple[str, Path]]:
     """The files a release takes from a working tree, as ``(relative path,
     file)`` pairs in walk order: no ``node_modules``, no ``data/``, no
-    dotfiles, no symlinks (a link to a file refused, not skipped, since it could
+    dotfiles, no root file of a name the platform writes into a release
+    (``PLATFORM_FILES``: skipped, never refused), no symlinks (a link to a file refused, not skipped, since it could
     point outside the tree; a link to a directory skipped), and within the
     caps. Walked from descriptors beneath the tree's root
     (``services/infra/safe_fs.py``), so a directory swapped for a link while
@@ -454,7 +606,9 @@ def _walk_sized(source_dir: Path) -> list[tuple[str, int]]:
                     continue
                 raise ReleaseInvalid(f"symlink not allowed in an app: {_join(rel_root, name)}")
             for name in step.files:
-                if name.startswith("."):
+                # A root file of a platform name stays in the folder: the
+                # release holds only what the platform writes under it.
+                if name.startswith(".") or (not rel_root and name in PLATFORM_FILES):
                     continue
                 size = os.stat(name, dir_fd=step.dirfd, follow_symlinks=False).st_size
                 if size > MAX_RELEASE_FILE_BYTES:
@@ -710,6 +864,138 @@ def adds_server(row: dict, tree_dir: Path, live_serves: bool | None = None) -> b
     return not (live_runs_server(row) if live_serves is None else live_serves)
 
 
+#: What the platform writes into a release itself: never the app's program,
+#: and the walk takes no root file of either name from an app's folder.
+PLATFORM_FILES = frozenset({MANIFEST_NAME, DB_BEFORE_NAME})
+
+
+def is_program_file(rel: str) -> bool:
+    """Whether ``rel``, a path of a release's own file list, is of the app's
+    program: a file the app's server can load. That is every file outside
+    ``client/``, but ``app.json`` (the manifest's signature holds its lines)
+    and the files the platform writes itself (``PLATFORM_FILES``). The one
+    answer to what the program is (``server_changes``)."""
+    return not rel.startswith(CLIENT_PREFIX) and rel != APP_JSON_NAME and rel not in PLATFORM_FILES
+
+
+def server_changes(row: dict, tree_dir: Path) -> list[str]:
+    """The files of the app's program (``is_program_file``) in which
+    ``tree_dir`` differs from the row's live release: added, changed or
+    removed, sorted. A release of an app that holds secrets waits for a
+    person when this is not empty, so a key a manager set never reaches code
+    nobody looked at. The whole program counts as changed when the live
+    release's list cannot be read, and when the live release, as the
+    platform cut it, declared no secret: a key never comes to a program no
+    person was shown with one. Empty when the live release runs no server
+    (``adds_server`` judges that case) or ``tree_dir`` runs none (no key
+    reaches code that is gone)."""
+    try:
+        live = live_release_dir(row)
+    except ReleaseDamaged:
+        return []
+    if live is None or not app_sandbox.server_entry(live) or not app_sandbox.server_entry(tree_dir):
+        return []
+    new = (read_manifest(tree_dir) or {}).get("files") or {}
+    old_doc = read_manifest(live)
+    if old_doc is None or not holds_secrets(live):
+        return sorted(p for p in new if is_program_file(p)) or [SERVER_PREFIX]
+    old = old_doc.get("files") or {}
+    paths = {p for p in (*new, *old) if is_program_file(p)}
+    return sorted(p for p in paths if (new.get(p) or {}).get("sha256") != (old.get(p) or {}).get("sha256"))
+
+
+def declared_secrets(tree_dir: Path) -> frozenset[str]:
+    """The names of the secrets the copy in ``tree_dir`` declares, read by
+    the one reader of a copy (``app_json.copy_declaration``); none when it
+    cannot be read. A release is given no other secret's value
+    (``app_supervisor.start``, the egress route)."""
+    from services.apps.app_json import copy_declaration
+    decl = copy_declaration(tree_dir)
+    return frozenset(s["name"] for s in decl.secrets) if decl else frozenset()
+
+
+def holds_secrets(tree_dir: Path) -> bool:
+    """Whether the ``app.json`` in ``tree_dir`` declares a secret."""
+    return bool(declared_secrets(tree_dir))
+
+
+#: Why a copy would take the app's secrets to a program no person approved
+#: with them (``secrets_reason``): it brings a server the live release has
+#: not, it gives secrets to an app whose live release holds none, it changes
+#: the program, or it changes how the secrets reach the program.
+SECRETS_SERVER = "server"
+SECRETS_GIVEN = "given"
+SECRETS_PROGRAM = "program"
+SECRETS_DECLARED = "declared"
+
+
+def _use(secret: dict) -> tuple:
+    """How a declared secret reaches the program: its environment, the calls
+    to one host under one header, or neither (the platform alone)."""
+    return bool(secret.get("env")), tuple(sorted((secret.get("sends_to") or {}).items()))
+
+
+def secrets_reason(row: dict, tree_dir: Path, live_serves: bool | None = None) -> str:
+    """Why the code in ``tree_dir`` would take the app's secrets to a program
+    no person approved with them, "" when it would not: it declares a
+    secret, runs a server, and brings that server (``adds_server``, with its
+    ``live_serves``), gives secrets to an app whose live release holds none
+    (or whose live copy cannot be read), changes the program
+    (``server_changes``), or declares a secret otherwise than the live copy:
+    a new name, another use, or, for a secret the program reads itself
+    (``env``), a host the live copy has not (that key can reach every host of
+    the list). A secret it drops, its ``required`` flag and its description
+    take no key anywhere new. A manager of the agent approves
+    such a release, the owner a personal app's
+    (``outside_reach.manager_refusal``). The one answer for a release and for
+    a roll back."""
+    from services.apps.app_json import copy_declaration
+    decl = copy_declaration(tree_dir)
+    if decl is None or not decl.secrets or not app_sandbox.server_entry(tree_dir):
+        return ""
+    if adds_server(row, tree_dir, live_serves):
+        return SECRETS_SERVER
+    try:
+        live = live_release_dir(row)
+    except ReleaseDamaged:
+        live = None
+    before = copy_declaration(live) if live is not None else None
+    if before is None or not before.secrets:
+        return SECRETS_GIVEN
+    if server_changes(row, tree_dir):
+        return SECRETS_PROGRAM
+    uses = {s["name"]: _use(s) for s in before.secrets}
+    if any(uses.get(s["name"]) != _use(s) for s in decl.secrets):
+        return SECRETS_DECLARED
+    if any(s.get("env") for s in decl.secrets) and set(decl.egress) - set(before.egress):
+        return SECRETS_DECLARED
+    return ""
+
+
+def brings_secrets(row: dict, tree_dir: Path, live_serves: bool | None = None) -> bool:
+    """Whether :func:`secrets_reason` names a reason."""
+    return bool(secrets_reason(row, tree_dir, live_serves))
+
+
+def held_for_a_person(row: dict, tree_dir: Path) -> bool:
+    """Whether the code in ``tree_dir`` waits for a person because of its
+    server: it brings one the live release has not (``adds_server``), or it
+    brings the app's secrets to a changed program (``brings_secrets``).
+    Such code runs before then on empty data and reaches no outside host."""
+    return adds_server(row, tree_dir) or brings_secrets(row, tree_dir)
+
+
+def pending_secrets_reason(row: dict) -> str:
+    """``secrets_reason`` for the row's waiting release; "" when none waits."""
+    pending = int(row.get("pending_release") or 0)
+    return secrets_reason(row, app_release_dir(row) / str(pending)) if pending else ""
+
+
+def pending_brings_secrets(row: dict) -> bool:
+    """``brings_secrets`` for the row's waiting release; False when none waits."""
+    return bool(pending_secrets_reason(row))
+
+
 def rollback_adds_server(row: dict) -> bool:
     """Whether a rollback brings a server back: the previous release has a
     server entry and the live one has none (``adds_server``). The agent's
@@ -747,6 +1033,19 @@ def read_release(row: dict) -> bytes | None:
     return data
 
 
+def read_waiting_page(row: dict) -> bytes | None:
+    """A single-file row's page that waits for a person (``pending_release``):
+    the copy its approval takes live. None when none waits or it is gone."""
+    n = int(row.get("pending_release") or 0)
+    if not n or db_apps.app_kind_of(row).serves_tree:
+        return None
+    try:
+        return safe_fs.read_bytes_beneath(*_beneath(app_release_dir(row) / str(n) / "index.html"),
+                                          max_size=FILE_APP_MAX_BYTES)
+    except OSError:
+        return None
+
+
 def remove_release_dir(row: dict) -> None:
     remove_tree(app_release_dir(row))
 
@@ -759,7 +1058,9 @@ def reconcile() -> dict[str, int]:
     """Boot pass: a row whose release copy is missing falls back to the
     working tree (the column is cleared and logged); a release directory
     with no row is removed. ``app-data`` is never touched here (a hard
-    unpin keeps it on purpose). Returns the counts."""
+    unpin keeps it on purpose). The shared apps whose scripts wait for a
+    manager's approval are named (``app_steps.say_waiting``). Returns the
+    counts."""
     cleared = reaped = 0
     rows = task_store.list_released_apps()
     for row in rows:
@@ -799,6 +1100,8 @@ def reconcile() -> dict[str, int]:
     if cleared or reaped:
         logger.info("App releases reconciled: %d row(s) fell back, %d orphan dir(s) removed",
                     cleared, reaped)
+    from services.apps import app_steps
+    app_steps.say_waiting()
     return {"cleared": cleared, "reaped": reaped}
 
 

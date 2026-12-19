@@ -69,6 +69,19 @@ def test_a_claude_session_gets_its_prepared_files_and_nothing_else(agent):
     assert files[base + "bin/git"]["mode"] == 0o755
 
 
+def test_every_script_the_sandbox_binds_goes_with_the_session(agent):
+    """A computer runs the hooks and the interceptor the sandbox binds
+    (``session_config_dir.BOUND_SCRIPTS``): each one the preparation wrote
+    goes."""
+    from core.sandbox.session_config_dir import BOUND_SCRIPTS
+    claude = agent / "users" / "alice" / ".claude"
+    for name in BOUND_SCRIPTS:
+        (claude / name).write_text(name)
+    files = compute_files.collect(agent, str(claude), str(claude / _prompt(SID)), SID)
+    for name in BOUND_SCRIPTS:
+        assert "users/alice/.claude/" + name in files, name
+
+
 def test_a_codex_session_gets_its_home_without_its_threads(agent):
     codex = agent / "users" / "alice" / ".codex"
     keys = set(compute_files.collect(agent, str(codex), "", SID))

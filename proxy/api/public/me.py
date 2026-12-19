@@ -1,13 +1,18 @@
 """The key itself, the agents it reaches, the description of the public
-routes and the ``otodock`` command as one file.
+routes, the ``otodock`` command as one file and the platform skill as one
+archive.
 
 ``GET /v1/api/openapi.json`` and ``GET /v1/api/otodock.py`` answer a key or
 a signed-in person (the middleware refuses everyone else); the install
 serves no route map to a visitor without an account.
+``GET /v1/api/otodock-platform.zip`` answers a person's key alone: the
+skill OtoDock's own agents read, of this install's own version.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,10 +24,15 @@ from auth.providers import UserContext, get_current_user, require_auth
 from storage.pg import run_db
 
 router = APIRouter(tags=["key"])
+logger = logging.getLogger(__name__)
 
 _HERE = Path(__file__).resolve().parent
 DESCRIPTION = _HERE / "openapi.json"
 COMMAND = _HERE.parents[2] / "satellite" / "terminal" / "otodock_api.py"
+# The platform skill's folder below ``MCPS_DIR``, named by path: no
+# registry is asked, so no package another hand placed passes for it.
+PLATFORM_SKILL = Path("custom") / "mcps-mcp" / "skills" / "otodock-platform"
+_NO_SKILL = "This install does not carry the platform skill."
 
 
 class KeyView(BaseModel):
@@ -97,3 +107,22 @@ async def command(user: UserContext | None = Depends(get_current_user)) -> Respo
     if not COMMAND.is_file():
         raise HTTPException(404, "This install does not carry the otodock command.")
     return FileResponse(COMMAND, media_type="text/x-python", filename="otodock.py")
+
+
+@router.get("/v1/api/otodock-platform.zip", include_in_schema=False)
+async def platform_skill(user: UserContext | None = Depends(get_current_user)) -> Response:
+    """The platform skill as a zip of the copy a session gets."""
+    require_auth(user)
+    import config
+    from api.agents.file_zip import _zip_tmp_dir
+    from core.sandbox import skills_materializer
+    folder = config.MCPS_DIR / PLATFORM_SKILL
+    if not (folder / "SKILL.md").is_file():
+        raise HTTPException(404, _NO_SKILL)
+    try:
+        data = await asyncio.to_thread(skills_materializer.skill_archive, folder, _zip_tmp_dir())
+    except skills_materializer.ArchiveRefused as exc:
+        logger.warning("the platform skill was not archived: %s", exc)
+        raise HTTPException(404, _NO_SKILL) from None
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="otodock-platform.zip"'})

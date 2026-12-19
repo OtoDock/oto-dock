@@ -18,10 +18,13 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _agents_root(tmp_path: Path) -> None:
+def _agents_root(tmp_path: Path, monkeypatch) -> None:
     """The agents root every test points ``AGENTS_DIR`` at: the safe file
-    helpers open it as their root, so it exists, as it does on an install."""
+    helpers open it as their root, so it exists, as it does on an install.
+    No caller's calls are left from another test."""
+    from services.mcp import mcp_output_relocation
     (tmp_path / "agents").mkdir(exist_ok=True)
+    monkeypatch.setattr(mcp_output_relocation, "_state", {})
 
 
 def _fake_manifest(mcp_dir: Path, screenshots_dir: Path, *, keep_recent=None, gc_after=None):
@@ -30,6 +33,7 @@ def _fake_manifest(mcp_dir: Path, screenshots_dir: Path, *, keep_recent=None, gc
     m.name = "fake-mcp"
     m.server_name = "fake"
     m.mcp_dir = mcp_dir
+    m.server.tool_timeout_sec = 0
     m.outputs = [OutputRelocationDef(
         source=str(screenshots_dir),
         destination_template="${workspace_dir}/.screenshots",
@@ -381,7 +385,7 @@ def test_the_container_folder_copy_takes_first_level_regular_files_only(tmp_path
     log = docker_stand_in([("./", "dir", b""), ("./page-a.png", "file", b"A"), ("./sub/", "dir", b""),
                            ("./sub/deep.png", "file", b"D"), ("./page-l.png", "link", b"/stand-in/target"),
                            ("../page-up.png", "file", b"U"), ("./..", "file", b"P")])
-    moved = _relocate(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), result_text=None)
+    moved = _relocate(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), result_text=None, start=True)
     dest = _dest(tmp_path / "agents")
     assert [p.name for p in moved] == ["page-a.png"]
     assert sorted(p.name for p in dest.iterdir()) == ["page-a.png"]
@@ -505,6 +509,8 @@ def test_a_shared_only_chat_relocates_into_the_shared_workspace(tmp_path: Path, 
 
     mcp_dir = tmp_path / "mcp"; mcp_dir.mkdir()
     source = mcp_dir / "screenshots"; source.mkdir()
+    mcp_output_relocation.record_tool_start("sess-so", "fake-mcp")
+    time.sleep(0.02)
     (source / "page-1.png").write_bytes(b"PNG")
     agents_dir = tmp_path / "agents"
     monkeypatch.setattr(app_config, "AGENTS_DIR", agents_dir)
@@ -546,3 +552,97 @@ def test_the_move_after_a_tool_call_leaves_the_loop(tmp_path: Path, temp_db, mon
         moved = asyncio.run(scenario())
     assert [p.name for p in moved] == ["page-a.png"]
     assert (_dest(agents_dir) / "page-a.png").read_bytes() == b"A"
+
+
+# ── the fallback takes only the session's own call's files ────────────────
+
+
+def _fallback(tmp_path, monkeypatch, manifest, session_id="sess-1"):
+    """A call with no names in its result: the folder's new files by time."""
+    import config as app_config
+    from services.mcp import mcp_output_relocation
+    monkeypatch.setattr(app_config, "AGENTS_DIR", tmp_path / "agents")
+    fake_ctx = MagicMock(agent="agent-x", username="alice", mount_username="alice")
+    with patch("services.mcp.mcp_registry.get_manifest", return_value=manifest), \
+         patch("core.session.session_state.get_session_security", return_value=fake_ctx):
+        return mcp_output_relocation.relocate_for_tool(session_id, "fake-mcp", "anytool")
+
+
+def test_two_sessions_overlapping_calls_take_neither_file(tmp_path: Path, monkeypatch):
+    from services.mcp import mcp_output_relocation as rel
+    mcp_dir, source = _tool_folder(tmp_path)
+    rel.record_tool_start("sess-1", "fake-mcp")
+    rel.record_tool_start("sess-2", "fake-mcp")
+    time.sleep(0.02)
+    (source / "page-1.png").write_bytes(b"ONE")
+    (source / "page-2.png").write_bytes(b"TWO")
+    assert _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), "sess-1") == []
+    assert _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), "sess-2") == []
+    assert sorted(p.name for p in source.iterdir()) == ["page-1.png", "page-2.png"]
+
+
+def test_an_apps_call_during_a_sessions_call_keeps_its_file_from_the_session(tmp_path: Path, monkeypatch):
+    from services.mcp import mcp_output_relocation as rel
+    mcp_dir, source = _tool_folder(tmp_path)
+    rel.record_tool_start("sess-1", "fake-mcp")
+    rel.record_tool_start(rel.app_caller("row-1"), "fake-mcp")
+    time.sleep(0.02)
+    (source / "press.png").write_bytes(b"PRESS")
+    rel.record_tool_end(rel.app_caller("row-1"), "fake-mcp")
+    assert _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source)) == []
+    assert (source / "press.png").read_bytes() == b"PRESS"
+
+
+def test_a_session_alone_takes_its_own_calls_file(tmp_path: Path, monkeypatch):
+    from services.mcp import mcp_output_relocation as rel
+    mcp_dir, source = _tool_folder(tmp_path)
+    rel.record_tool_start(rel.app_caller("row-1"), "fake-mcp")
+    rel.record_tool_end(rel.app_caller("row-1"), "fake-mcp")
+    time.sleep(0.01)
+    rel.record_tool_start("sess-1", "fake-mcp")
+    time.sleep(0.02)
+    (source / "mine.png").write_bytes(b"MINE")
+    assert [p.name for p in _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source))] == ["mine.png"]
+
+
+def test_a_call_that_starts_after_another_ended_takes_its_own_file(tmp_path: Path, monkeypatch):
+    """A session's answer ends its call: the next session's call is held
+    back by nothing."""
+    from services.mcp import mcp_output_relocation as rel
+    mcp_dir, source = _tool_folder(tmp_path)
+    rel.record_tool_start("sess-1", "fake-mcp")
+    assert _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), "sess-1") == []
+    time.sleep(0.02)
+    rel.record_tool_start("sess-2", "fake-mcp")
+    time.sleep(0.02)
+    (source / "second.png").write_bytes(b"TWO")
+    assert [p.name for p in _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source), "sess-2")] == [
+        "second.png"]
+
+
+def test_a_call_whose_start_was_never_recorded_takes_nothing(tmp_path: Path, monkeypatch):
+    mcp_dir, source = _tool_folder(tmp_path)
+    (source / "whose.png").write_bytes(b"?")
+    assert _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source)) == []
+    assert (source / "whose.png").exists()
+
+
+def test_a_cut_call_stops_blocking_after_its_limit(tmp_path: Path, monkeypatch):
+    from services.mcp import mcp_output_relocation as rel
+    mcp_dir, source = _tool_folder(tmp_path)
+    rel.record_tool_start("sess-2", "fake-mcp")
+    from core.layers.direct.mcp import TOOL_CALL_TIMEOUT_CHAT
+    rel._state["sess-2"].started_at["fake-mcp"] -= TOOL_CALL_TIMEOUT_CHAT + 1
+    rel.record_tool_start("sess-1", "fake-mcp")
+    time.sleep(0.02)
+    (source / "mine.png").write_bytes(b"MINE")
+    assert [p.name for p in _fallback(tmp_path, monkeypatch, _fake_manifest(mcp_dir, source))] == ["mine.png"]
+    # A tool's own limit counts instead, when it declares one.
+    rel.record_tool_start("sess-2", "fake-mcp")
+    rel._state["sess-2"].started_at["fake-mcp"] -= 30
+    rel.record_tool_start("sess-1", "fake-mcp")
+    time.sleep(0.02)
+    (source / "again.png").write_bytes(b"AGAIN")
+    slow = _fake_manifest(mcp_dir, source)
+    slow.server.tool_timeout_sec = 60
+    assert _fallback(tmp_path, monkeypatch, slow) == []

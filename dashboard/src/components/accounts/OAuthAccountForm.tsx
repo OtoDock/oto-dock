@@ -42,6 +42,7 @@ import { emitAppToast } from '../../lib/appToasts'
 import Button from '../ui/Button'
 import { Input } from '../ui/Field'
 import { BADGE_BASE, BADGE_TONE, FIELD, FIELD_REGULAR, FIELD_BORDER } from '../ui/classes'
+import { detailSentence } from '../../lib/http/serverSentence'
 interface Props {
   integration: Integration
   account: AccountSummary | null
@@ -49,8 +50,8 @@ interface Props {
 }
 
 const FLOW_LABELS: Record<string, string> = {
-  authorization_code: 'OAuth in the browser',
-  authorization_code_pkce: 'OAuth in the browser with PKCE',
+  authorization_code: 'Browser sign-in',
+  authorization_code_pkce: 'Browser sign-in',
   device_code: 'Device code',
   personal_access_token: 'Personal Access Token',
   client_credentials: 'Service-to-Server, admin only',
@@ -200,7 +201,7 @@ export function OAuthAccountForm({ integration, account, onDone }: Props) {
         qc.invalidateQueries({ queryKey: eventCatalogKey(integration.mcp_name) })
         onDone()
       } else if (event.data?.type === 'oauth-error') {
-        setError(event.data.error || 'OAuth failed')
+        setError(detailSentence(event.data.error) || 'OAuth failed')
       }
     }
     window.addEventListener('message', handler)

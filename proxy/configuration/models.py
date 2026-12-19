@@ -8,6 +8,8 @@ here); a caller that reads ``config.<name>`` sees a patch on ``config``.
 """
 
 import contextlib
+from collections.abc import Iterable
+from typing import NamedTuple
 
 import psycopg
 
@@ -29,7 +31,7 @@ import psycopg
 #     supported on Opus 4.7+ (Anthropic, incl. 4.8) and the OpenAI gpt-5 family.
 #     Models without support silently fall back to "max" at wire time via the
 #     failsafe in each execution layer — see get_model_supports_xhigh().
-#   - "ultra" (Codex: GPT-6.2 Sol, GPT-6.1 Terra and GPT-6.2 Astra) is max reasoning PLUS Codex-native
+#   - "ultra" (Codex: GPT-6.2 Sol, GPT-6.1 Terra and GPT-6.3 Astra) is max reasoning PLUS Codex-native
 #     proactive multi-agent orchestration (parallel sub-agent workstreams inside
 #     one turn). Offered per-model via supports_ultra / get_model_supports_ultra()
 #     and mapped in core/layers/codex/helpers.map_effort_to_codex; every other
@@ -165,8 +167,7 @@ MODEL_REGISTRY: dict[str, dict] = {
     # out, $2.50 cache write (1.25x the uncached input rate), $0.10 cached read,
     # 6.1 Sol's tuple exactly. Codex 0.169.1 is the first Codex whose catalog
     # lists the id (its own default, priority 1, default effort low, ultra
-    # delegating at xhigh); an older Codex runs it on fallback metadata
-    # without the model's tools.
+    # delegating at xhigh).
     # Context: the GPT-6 and 6.x models are 1.05M (922k input + 128k output);
     # input beyond 272k bills the WHOLE request at the long-context tier
     # (2x input / 1.5x output), the ``long_context`` tuple on every row:
@@ -197,24 +198,31 @@ MODEL_REGISTRY: dict[str, dict] = {
         "tier": 2,
         "good_at": "substantial, well-scoped coding and analysis; complex or open-ended work belongs on the frontier",
     },
-    # GPT-6.2 Astra (2026-11-17; API id gpt-6.2-astra, no alias, no snapshots)
-    # replaces GPT-6 Astra (2026-09-03), OpenAI's flagship: lower on every
-    # element of the tuple (6 Astra: $10 / $50 / $12.50 / $1), the same 1.05M
-    # window and 272k tier, the same effort ceilings in Codex's catalog (low
-    # to max and ultra, delegation at xhigh), the same engine and tier, so the
-    # swap is a lossless MODEL_SUCCESSORS entry. Codex 0.169.1 is its first
-    # catalog. The platform's codex-cli default is DECLARED (core/layers/codex
+    # GPT-6.3 Astra (API id gpt-6.3-astra, no alias, no snapshots) replaces
+    # GPT-6.2 Astra, which had replaced GPT-6 Astra: OpenAI's flagship at 6.2
+    # Astra's tuple exactly, the same 1.05M window (922k in, 128k out) and
+    # 272k tier, the same effort ceilings in Codex's catalog (low to max and
+    # ultra, delegation at xhigh), the same engine and tier, so the swap is a
+    # lossless MODEL_SUCCESSORS entry and the chain gpt-6-astra →
+    # gpt-6.2-astra → gpt-6.3-astra ends on 6.3. Codex 0.177.3 is the first
+    # Codex whose catalog lists the id (its own default there); Codex 0.170.0
+    # refuses it on a ChatGPT sign-in (an API key is not measured). The
+    # catalog also offers the effort
+    # "persistent" on it, which no platform ladder carries. The platform's
+    # codex-cli default is DECLARED (core/layers/codex
     # ModelPolicy.default_model = GPT-6.2 Sol, tier 2): Astra costs 4x the
     # Sol tier on an API key, so a frontier model stays a deliberate choice —
-    # registry order no longer decides the "Auto" default.
-    # Prices per 1M from developers.openai.com/api/docs/models/gpt-6.2-astra:
-    # $8 in, $40 out, $10 cache write, $0.40 cached read. codex-cli only: the
-    # hosted relay prices per model and has no Astra row, so a direct-llm
-    # listing would fail hosted installs — add the layer with the relay row.
+    # registry order does not decide the "Auto" default.
+    # Prices per 1M from developers.openai.com/api/docs/models/gpt-6.3-astra:
+    # $8 in, $40 out, $10 cache write (the 30-minute write), $0.40 cached
+    # read; past the 272k line $16 / $60 / $0.80 cached (the long_context
+    # tuple). codex-cli only: the hosted relay prices per model and has no
+    # Astra row, so a direct-llm listing would fail hosted installs — add the
+    # layer with the relay row.
     # Reasoning: Codex adds "ultra" (delegation at xhigh —
     # multi_agent_reasoning_effort — not max).
-    "gpt-6.2-astra": {
-        "label": "GPT-6.2 Astra",
+    "gpt-6.3-astra": {
+        "label": "GPT-6.3 Astra",
         "provider": "openai",
         "context_window": 1_050_000,
         "long_context": (272_000, 2.0, 1.5),
@@ -223,6 +231,9 @@ MODEL_REGISTRY: dict[str, dict] = {
         "supports_reasoning": True,
         "supports_xhigh": True,
         "supports_ultra": True,   # Codex "ultra": proactive multi-agent on top of xhigh reasoning
+        # Codex 0.177.4's catalog lists audio among its input kinds, for this
+        # id alone (model_listens; never published in the model list).
+        "listens": True,
         "tier": 1,
         "good_at": "complex coding, architecture, subtle bugs, judgement calls and long autonomous work",
     },
@@ -251,10 +262,9 @@ MODEL_REGISTRY: dict[str, dict] = {
     },
     # Every direct-llm builtin (GPT-6.2 Sol, GPT-6.1 Terra and GPT-6 Luna here) needs
     # its hosted-relay row first: the relay prices per model and rejects
-    # unknown ids, so its row (otodock-commercial relay_vendors.py) must be
-    # served BEFORE an OSS release lists a new direct-llm builtin; a
-    # direct-llm row here without one fails every hosted install's titles and
-    # chats on it.
+    # unknown ids, so its row (the relay's relay_vendors.py) must be served BEFORE a
+    # public release lists a new direct-llm builtin; a direct-llm row here without
+    # one fails every hosted install's titles and chats on it.
     "gpt-6-luna": {
         "label": "GPT-6 Luna",
         "provider": "openai",
@@ -273,7 +283,7 @@ MODEL_REGISTRY: dict[str, dict] = {
     # (Older GPT-5.x builtins — gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex
     # — were retired with the 5.6 family, 5.6 Sol / 5.6 Luna with the GPT-6
     # pair, GPT-6 Sol with 6.1 Sol, 5.6 Terra with 6.1 Terra, 6.1 Sol with
-    # 6.2 Sol, GPT-6 Astra with 6.2 Astra. Pins with a
+    # 6.2 Sol, GPT-6 Astra with 6.2 Astra, 6.2 Astra with 6.3 Astra. Pins with a
     # successor move at boot; the others keep running; admins can re-add any
     # as a custom model.)
 
@@ -396,7 +406,7 @@ def get_model_supports_xhigh(model: str) -> bool:
 def get_model_supports_ultra(model: str) -> bool:
     """Return True if the model accepts the platform's "ultra" effort level.
 
-    Ultra is Codex-only (GPT-6.2 Sol, GPT-6.1 Terra, GPT-6.2 Astra): max reasoning plus
+    Ultra is Codex-only (GPT-6.2 Sol, GPT-6.1 Terra, GPT-6.3 Astra): max reasoning plus
     Codex-native proactive multi-agent orchestration. Registry-only on purpose — custom
     admin-added models have no supports_ultra column (the wire clamp in
     map_effort_to_codex is prefix-based, so a custom "gpt-6.2-sol-*" id still
@@ -406,6 +416,14 @@ def get_model_supports_ultra(model: str) -> bool:
     """
     entry = MODEL_REGISTRY.get(model)
     return bool(entry.get("supports_ultra", False)) if entry else False
+
+
+def model_listens(model: str) -> bool:
+    """Whether the model takes a recording in as sound with a message.
+    Registry-only, like ultra: an admin-added id may be a gateway's, so an
+    unknown model never does."""
+    entry = MODEL_REGISTRY.get(model)
+    return bool(entry.get("listens", False)) if entry else False
 
 
 def get_model_provider(model: str, layer: str = "") -> str:
@@ -443,7 +461,7 @@ def get_model_layers(model: str) -> list[str]:
     Resolution: MODEL_REGISTRY (builtins) → DB execution_layer_models (custom).
     Empty list = unknown model. Used to keep an agent's PRIMARY execution layer
     consistent with its default model — a model only runs on its own layer
-    (e.g. ``gpt-6.2-astra`` is ``codex-cli`` only), so the no-picker default (primary
+    (e.g. ``gpt-6.3-astra`` is ``codex-cli`` only), so the no-picker default (primary
     layer + default model) must agree or tasks hard-reject the model.
     """
     if not model:
@@ -489,7 +507,10 @@ MODEL_DEFAULT_CONTEXT_WINDOW = 200_000
 # The walk skips a retired id an admin has re-added as a custom row (the
 # admin chose to keep it; its pins stay). Pins the walk never sees — a
 # check's judge.model, the title-model setting — resolve through
-# successor_model() at read time.
+# successor_model() at read time. A process the take-back keeps on its retired
+# id is priced as the successor (run_readopt._adopted_model): right only while
+# the two prices are equal, so a swap that changes a price prices such a
+# process at the successor's rates until it ends.
 MODEL_SUCCESSORS: dict[str, str] = {
     "claude-opus-4-8[1m]": "claude-opus-5",   # 2026-07-24 — identical price tuple
     "claude-fable-5": "claude-fable-5-1",     # 2026-09-01 — same base price, cheaper cache reads
@@ -507,7 +528,24 @@ MODEL_SUCCESSORS: dict[str, str] = {
     "claude-fable-5-1": "claude-fable-5-2",   # 2026-11-10 — cheaper on every element, the same window, flags, tier and engine
     "gpt-6.1-sol": "gpt-6.2-sol",             # 2026-11-18 — the same tuple, line, window, ceilings, tier and engines
     "gpt-6-astra": "gpt-6.2-astra",           # 2026-11-18 — cheaper on every element, the same line, window, ceilings, tier and engine
+    "gpt-6.2-astra": "gpt-6.3-astra",         # the same tuple, line, window, ceilings, tier and engine
 }
+
+
+# The oldest version of its engine's program that serves a model. A computer
+# whose reported version is older is refused the model's start
+# (``remote_session_start``): that program refuses the model at every message.
+# Codex 0.177.3 is the first catalog that lists GPT-6.3 Astra; 0.170.0 refuses
+# it on a ChatGPT sign-in.
+MODEL_CLI_FLOORS: dict[str, str] = {
+    "gpt-6.3-astra": "0.177.3",
+}
+
+
+def model_cli_floor(model: str) -> str:
+    """The oldest version of its engine's program that runs ``model``
+    (``MODEL_CLI_FLOORS``), ``""`` when every version does."""
+    return MODEL_CLI_FLOORS.get(model or "", "")
 
 
 def successor_model(model: str) -> str:
@@ -525,19 +563,20 @@ def successor_model(model: str) -> str:
     return cur
 
 
-def live_model_id(model: str) -> str:
+def live_model_id(model: str, layer: str = "") -> str:
     """A pinned model id as it runs today — the boot walk's rule at read
     time, for the pins the walk never sees (one written after the boot, a
     browser's sticky pick, the title setting, a check's judge): the id
     itself when it is not a retired builtin or when an admin re-added it as
-    a custom model (the walk leaves those pins alone too), else
-    ``successor_model``. A lookup error answers the successor: a
-    ``MODEL_SUCCESSORS`` key is a retired builtin by construction."""
+    a custom model on ``layer`` (on any engine when the caller names none:
+    a pin whose engine is decided later), else ``successor_model``. A lookup
+    error answers the successor: a ``MODEL_SUCCESSORS`` key is a retired
+    builtin by construction."""
     if not model or model not in MODEL_SUCCESSORS:
         return model or ""
     with contextlib.suppress(Exception):
         from storage.billing import subscription_store
-        if subscription_store.custom_model_exists(model):
+        if subscription_store.custom_model_exists(model, (layer,) if layer else ()):
             return model
     return successor_model(model)
 
@@ -618,6 +657,38 @@ def price_usage(model: str, provider: str = "", *, input_tokens: int = 0,
         p_in, p_cw, p_cr, p_out = p_in * in_m, p_cw * in_m, p_cr * in_m, p_out * out_m
     return (input_tokens * p_in + output_tokens * p_out
             + cache_write_tokens * p_cw + cache_read_tokens * p_cr) / 1_000_000
+
+
+class RequestTokens(NamedTuple):
+    """One model request's tokens, split the way the rates read them:
+    ``input_tokens`` is the input billed at the plain input rate, the cache
+    reads and writes apart from it (``price_usage``'s own keywords)."""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+def sum_requests(requests: Iterable[RequestTokens]) -> RequestTokens:
+    """The token columns of several requests."""
+    totals = [0, 0, 0, 0]
+    for request in requests:
+        for at, tokens in enumerate(request):
+            totals[at] += tokens
+    return RequestTokens(*totals)
+
+
+def price_requests(model: str, provider: str = "", *, requests: Iterable[RequestTokens],
+                   rates: tuple[float, float, float, float] | None = None) -> float:
+    """The USD cost of several requests of one model, each priced by
+    :func:`price_usage` on its own: the vendors judge the long-context line
+    per request, so the sum of a reply's or a batch's prompts never decides
+    it. ``rates`` read earlier spare the store read (the event loop's
+    callers); without them they are read here once, not per request."""
+    if rates is None:
+        rates = get_model_pricing(model, provider)
+    return sum(price_usage(model, provider, rates=rates, **request._asdict())
+               for request in requests)
 
 
 def get_model_context_window(model: str) -> int:
@@ -716,10 +787,9 @@ def _pool_providers(layer: str) -> set[str]:
 def resolve_agent_model(agent_name: str, layer: str | None = None) -> str:
     """Resolve the effective model for an agent session.
 
-    Precedence (engine-contract lane, phase 2 — the declared default is the
-    new middle term; the operator's rule is "the tier is the rule": each
-    engine DECLARES its default as the best tier it serves with tier 1
-    offered but never defaulted; Direct LLM keeps the operator's Sonnet 5.5
+    Precedence (the declared default is the middle term, and the tier is
+    the rule: each engine DECLARES its default as the best tier it serves
+    with tier 1 offered but never defaulted; Direct LLM keeps Sonnet 5.5
     (tier 3) though it serves GPT-6.2 Sol at tier 2):
       1. agents.default_model (the per-agent PIN), read through
          :func:`live_model_id` (a retired builtin as its successor). Two-mode:
@@ -769,7 +839,7 @@ def resolve_agent_model(agent_name: str, layer: str | None = None) -> str:
     path = (layer
             or (agent.get("execution_path") if agent else None)
             or DEFAULT_EXECUTION_PATH)
-    default_model = live_model_id((agent or {}).get("default_model") or "")
+    default_model = live_model_id((agent or {}).get("default_model") or "", path)
     if default_model:
         if not layer:
             if _pin_allowed_on(agent, path, default_model):
@@ -821,9 +891,8 @@ def resolve_layer_default_model(layer: str, *, agent_name: str = "") -> str:
     if not enabled:
         who = f"for agent '{agent_name}' " if agent_name else ""
         raise RuntimeError(
-            f"No enabled model available {who}"
-            f"(execution_path='{layer}'). Configure one at Admin > "
-            f"Execution Layers."
+            f"No model is turned on {who}in the engine {layer}. "
+            "Turn one on in Setup, AI Engines."
         )
 
     # An agent that runs local models only on this engine
@@ -834,9 +903,8 @@ def resolve_layer_default_model(layer: str, *, agent_name: str = "") -> str:
             local_rows = [m for m in enabled if (m.get("provider") or "") in local_only]
             if not local_rows:
                 raise RuntimeError(
-                    f"No local model is enabled for agent '{agent_name}' "
-                    f"(execution_path='{layer}'), which allows only local "
-                    "models there. Add a local model server at Setup, AI Engines."
+                    f"No local model is turned on for the agent {agent_name} on {layer}, "
+                    "which takes only local models there. Add a local model server in Setup, AI Engines."
                 )
             enabled = local_rows
 
@@ -925,7 +993,7 @@ def resolve_run_model(agent_name: str, override_model: str | None,
     it the same way). ONE answer for the run's chat row (what billing
     reads) and the session the run starts, so the two never name different
     models."""
-    pinned = live_model_id(override_model or "")
+    pinned = live_model_id(override_model or "", layer or "")
     if pinned:
         return pinned
     if not layer:

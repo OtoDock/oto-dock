@@ -2,7 +2,7 @@
 
 Use the file-tools MCP for every document, spreadsheet, deck, PDF and image job. Before you make or change one, read the skill `file-tools-guide`: it holds the delivery routine and each format's rules.
 
-- **`read_document`**: text and data from Word, Excel, PowerPoint and PDF, with the addresses the write tools take. Read a file before you edit it, and read it again in a later turn: the person may have changed it in the preview.
+- **`read_document`**: text and data from Word, Excel, PowerPoint and PDF, with the addresses the write tools take. Read a file before you edit it, and read it again in a later turn: the person may have changed a Word, Excel or PowerPoint file in the preview.
 - **`write_docx`**, **`write_xlsx`**, **`write_pptx`**: create or change Office files with a batch of operations. `{"op": "help", "name": "<op>"}` shows one operation's keys and examples; read it before an operation you have not used yet.
 - **`write_pdf`** (from Markdown or HTML, with LaTeX math) and **`edit_pdf`** (pages, text, forms, redaction, passwords, OCR).
 - **`check_document`** lists a file's problems, each with its fix. **`screenshot_document`** shows pages as pictures only you see.

@@ -1,9 +1,9 @@
 """Schema for the sharing domain: the ``shares`` table and the placement
-hides (SHARING.md).
+hides.
 
 Called by ``storage.schema.init_schema`` after the pinned apps (an app share
-references its row) and the chats; every statement is idempotent. See
-``docs/architecture/DATABASE-SCHEMA.md``. The table shipped in 1.7.0 with
+references its row) and the chats; every statement is idempotent.
+The table shipped in 1.7.0 with
 one grantee kind: the columns, CHECKs and indexes of the three-kind model
 reach an existing install through ``migrate_sharing``, which is also where every
 index on a migrated column is created (the CREATE below no-ops on an existing
@@ -14,7 +14,7 @@ import logging
 import re
 
 from auth import roles
-from storage.schema_base import _check_constraint_words, _index_exists
+from storage.schema_base import _check_constraint_def, _index_exists
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +125,7 @@ def init_shares(conn) -> None:
         )
     """)
 
-# The named CHECKs of ``shares`` (SHARING.md) ``run_migrations`` keeps current
+# The named CHECKs of ``shares`` that ``run_migrations`` keeps current
 # the same way: (name, definition, the quoted words the catalog renders). The
 # 1.7.0 table carried an auto-named scope CHECK over ``grantee_sub`` alone;
 # the grantee rewrite drops it, found by its definition.
@@ -139,17 +139,41 @@ _SHARE_CHECKS: tuple[tuple[str, str, frozenset[str]], ...] = tuple(
 )
 
 
+def expected_check_def(conn, name: str, definition: str) -> str | None:
+    """Postgres's own form of a ``shares`` CHECK at the code's definition,
+    read from a temporary table of its own inside a savepoint that is rolled
+    back, so nothing of it stays; None when it cannot be read."""
+    conn.execute(f"SAVEPOINT {name}_probe")
+    try:
+        conn.execute("CREATE TEMP TABLE _share_check_probe (LIKE shares)")
+        conn.execute(f"ALTER TABLE _share_check_probe ADD CONSTRAINT {name} CHECK ({definition})")
+        row = conn.execute(
+            "SELECT pg_get_constraintdef(c.oid) AS d FROM pg_constraint c "
+            "WHERE c.conrelid = '_share_check_probe'::regclass AND c.conname = %s", (name,),
+        ).fetchone()
+        return row["d"] if row else None
+    except Exception:  # noqa: BLE001  # a compare that cannot be made skips the rewrite, never forces it
+        logger.debug("shares CHECK %s: the expected form could not be read", name, exc_info=True)
+        return None
+    finally:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {name}_probe")
+
+
 def _rewrite_share_checks(conn) -> None:
-    """Keep the named ``shares`` CHECKs at the code's words on an existing
-    install: a constraint that is absent or lacks a word is dropped and added
-    again inside a SAVEPOINT (a no-op once the words are in, logged and
-    retried next boot on a failure). The grantee rewrite also drops the 1.7.0
+    """Keep the named ``shares`` CHECKs at the code's definition on an
+    existing install: a constraint that is absent, or whose form as Postgres
+    renders it differs from the code's (``expected_check_def``), is dropped
+    and added again inside a SAVEPOINT (a no-op once it matches, logged and
+    retried next boot on a failure; a compare that cannot be made leaves a
+    present constraint alone). The grantee rewrite also drops the 1.7.0
     scope CHECK, auto-named by Postgres, found by its definition: it reads
     ``grantee_sub`` and not ``grantee_kind``."""
-    for name, definition, words in _SHARE_CHECKS:
-        present = _check_constraint_words(conn, "shares", name)
-        if present is not None and present >= words:
-            continue
+    for name, definition, _words in _SHARE_CHECKS:
+        live = _check_constraint_def(conn, "shares", name)
+        if live is not None:
+            expected = expected_check_def(conn, name, definition)
+            if expected is None or live == expected:
+                continue
         conn.execute(f"SAVEPOINT {name}")
         try:
             if name == "shares_grantee_check":
@@ -181,7 +205,7 @@ def migrate_sharing(conn) -> None:
     CHECK loop."""
 
     # 1.7.1: shares to an agent or a department, a role cap, a decision and a
-    # placement (SHARING.md). The 1.7.0 table knew one grantee kind, so the
+    # placement. The 1.7.0 table knew one grantee kind, so the
     # columns reach an existing install here; their defaults are what a
     # 1.7.0 INSERT leaves after a downgrade (``person``, ``pending``,
     # ``viewer``), which every CHECK below accepts. The role-cap CHECK rides

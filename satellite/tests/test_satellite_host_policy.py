@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from satellite.sessions import session_manager as sm
+from satellite.sessions import host_paths, session_manager as sm
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +23,7 @@ def runtime_root(tmp_path, monkeypatch):
     root = tmp_path / f"claude-{os.getuid()}"
     root.mkdir(mode=0o700)
     monkeypatch.setattr(sm, "_claude_runtime_root", lambda: str(root))
+    monkeypatch.setattr(host_paths, "_claude_runtime_root", lambda: str(root))
     return root
 
 
@@ -156,6 +157,7 @@ def test_the_state_refusal_runs_before_the_runtime_admission(state, monkeypatch)
     root = state / f"claude-{os.getuid()}"
     root.mkdir(mode=0o700)
     monkeypatch.setattr(sm, "_claude_runtime_root", lambda: str(root))
+    monkeypatch.setattr(host_paths, "_claude_runtime_root", lambda: str(root))
     with pytest.raises(ValueError, match="own OtoDock state"):
         _check(state, str(root / "task.out"))
 

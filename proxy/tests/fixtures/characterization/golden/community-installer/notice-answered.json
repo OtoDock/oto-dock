@@ -1,0 +1,108 @@
+{
+ "approved": [
+  {
+   "body": "Auto Desk is installed and turned on for Char Agent.",
+   "scope": "user",
+   "severity": "info",
+   "source": "mcp",
+   "source_id": "<request 1>",
+   "target": "user-named",
+   "title": "MCP request approved"
+  }
+ ],
+ "failed on an MCP that needs an instance": [
+  {
+   "body": "I is installed. It needs an instance before Char Agent can use it. Pick or create one in Admin, MCP Requests or MCP Servers. The request then finishes by itself.\n\n```\nNo instance yet.\n```",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 6>",
+   "target": "user-admin",
+   "title": "MCP needs an instance"
+  },
+  {
+   "body": "I is installed. It needs an instance before Char Agent can use it. Pick or create one in Admin, MCP Requests or MCP Servers. The request then finishes by itself.\n\n```\nNo instance yet.\n```",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 6>",
+   "target": "user-named",
+   "title": "MCP needs an instance"
+  }
+ ],
+ "failed with a long log": [
+  {
+   "body": "char-auto-2 could not be installed for Char Agent. An admin can try again in Admin, MCP Requests.\n\n```\nEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE0123456789\n```",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 4>",
+   "target": "user-admin",
+   "title": "MCP install failed"
+  },
+  {
+   "body": "char-auto-2 could not be installed for Char Agent. An admin can try again in Admin, MCP Requests.\n\n```\nEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE0123456789\n```",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 4>",
+   "target": "user-named",
+   "title": "MCP install failed"
+  }
+ ],
+ "failed with no log": [
+  {
+   "body": "char-auto-3 could not be installed for Char Agent. An admin can try again in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 5>",
+   "target": "user-admin",
+   "title": "MCP install failed"
+  },
+  {
+   "body": "char-auto-3 could not be installed for Char Agent. An admin can try again in Admin, MCP Requests.",
+   "scope": "user",
+   "severity": "warning",
+   "source": "mcp",
+   "source_id": "<request 5>",
+   "target": "user-named",
+   "title": "MCP install failed"
+  }
+ ],
+ "rejected again": {
+  "detail": "This request was already rejected.",
+  "refused": 409,
+  "sent": []
+ },
+ "rejected with a note": {
+  "admin_note": "Use the shared one.",
+  "sent": [
+   {
+    "body": "Your request for char-1 on Char Agent was rejected.\n\nAdmin note: Use the shared one.",
+    "scope": "user",
+    "severity": "warning",
+    "source": "mcp",
+    "source_id": "<request 2>",
+    "target": "user-named",
+    "title": "MCP request rejected"
+   }
+  ],
+  "status": "rejected"
+ },
+ "rejected with no note": {
+  "admin_note": "",
+  "sent": [
+   {
+    "body": "Your request for char-2 on Char Agent was rejected.",
+    "scope": "user",
+    "severity": "warning",
+    "source": "mcp",
+    "source_id": "<request 3>",
+    "target": "user-named",
+    "title": "MCP request rejected"
+   }
+  ],
+  "status": "rejected"
+ }
+}

@@ -1,13 +1,13 @@
 """Warmup agent rebind: the chat row is the agent of record.
 
-Observed 2026-07-09 on the internal install: a post-restart redirect opened
-agent A's chat under agent B's URL slug (/chat/B/<chatId-of-A> renders A's
-chat — the route param is trusted for the UI shell), and the frontend's
-warmup frame carries the URL's agent. Re-warming an EXISTING chat under the
-frame's agent would spawn a B session and overwrite A's session binding on
-the chat row. ``_handle_warmup`` now rebinds to the chat's stored agent and
-re-runs the same access gates against it, fail-closed. New chats (no row)
-keep the frame agent.
+What it stops: a post-restart redirect opened agent A's chat under agent
+B's URL slug (/chat/B/<chatId-of-A> renders A's chat — the route param is
+trusted for the UI shell), and the frontend's warmup frame carries the
+URL's agent. Re-warming an EXISTING chat under the frame's agent would
+spawn a B session and overwrite A's session binding on the chat row.
+``_handle_warmup`` now rebinds to the chat's stored agent and re-runs the
+same access gates against it, fail-closed. New chats (no row) keep the
+frame agent.
 """
 
 from unittest.mock import AsyncMock

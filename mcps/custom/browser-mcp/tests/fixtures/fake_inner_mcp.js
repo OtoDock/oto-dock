@@ -6,7 +6,9 @@ const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(en
 log({ argv: process.argv.slice(2), execArgv: process.execArgv,
   hooked: require("child_process").spawn.toString().includes("withProfile"),
   profileDir: process.env.OTO_BROWSER_PROFILE_DIR || "",
-  dirName: process.env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME || "" });
+  dirName: process.env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME || "",
+  blocked: process.env.PLAYWRIGHT_MCP_BLOCKED_ORIGINS || "",
+  initScript: process.env.PLAYWRIGHT_MCP_INIT_SCRIPT || "" });
 const text = (id, t, isError) => JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) } });
 let rest = "";
 process.stdin.on("data", (chunk) => {

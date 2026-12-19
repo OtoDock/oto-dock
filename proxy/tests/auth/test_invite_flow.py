@@ -316,14 +316,14 @@ def test_admin_create_and_list_read_off_the_loop(monkeypatch):
                       json={"role": "creator"}).status_code == 404
 
 
-def test_accepting_an_invite_forgets_the_holder_cache(monkeypatch):
-    from auth import token_holder
+def test_accepting_an_invite_ends_nothing(monkeypatch):
+    """The first password of an account ends no sign-in and moves no epoch:
+    there is nothing of the person's yet to end."""
     monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "")
     data = _create_invited()
-    forgot: list[str] = []
-    monkeypatch.setattr(token_holder, "forget", forgot.append)
     resp = client.post("/auth/accept-invite", json={
         "token": _token_of(data["invite_url"]), "new_password": _STRONG_PW,
     })
     assert resp.status_code == 200, resp.text
-    assert forgot == [data["user"]["sub"]]
+    row = db.get_user(data["user"]["sub"])
+    assert row["password_changed_at"] and not row["token_epoch_at"]

@@ -30,10 +30,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from core.background import spawn
 
@@ -42,6 +40,9 @@ logger = logging.getLogger("otodock.push-lane")
 # Pushes of one machine that run at once (larger ones also contend on the
 # machine's transfer gate, every byte on its connection's credit).
 WORKERS = 4
+# Deletes of one machine that wait for their answers at once, each a step of
+# its own (its pair's lock, its frame, its answer).
+DELETES_AT_ONCE = 64
 # A machine away this long loses the names it is owed: its next merge
 # settles everything.
 NAMES_KEEP_S = 3600.0
@@ -57,11 +58,20 @@ PUSH_TRIES = 3
 _PUSH_PAUSE_MAX_S = 30.0
 # The pause before a merge that did not run is owed again.
 MERGE_RETRY_S = 30.0
+# A merge a left path is owed runs once a minute at most for a pair. One that did
+# not run is tried this many times, the pause doubling from ``MERGE_RETRY_S``.
+SETTLE_EVERY_S = 60.0
+SETTLE_TRIES = 5
 
 _STALE_TEXT = "The file is being changed on the machine. It was left as it is."
+_WAITS_TEXT = "This file has two versions, here and on this computer. Nothing was sent."
 _FAILED_TEXT = "The file did not reach this machine. The next sync brings it."
 _GONE_TEXT = "The file is no longer on the platform, so nothing was sent."
 _NOT_ALLOWED_TEXT = "This machine may no longer receive this file."
+_NAME_TEXT = "This computer cannot hold this file's name."
+_UNMOUNTED_TEXT = "This file's folder is on a disk that is not connected. It syncs again when the disk is connected."
+_UNMOUNTED_DELETE_TEXT = ("This file's folder is on a disk that is not connected. The delete goes there when the "
+                          "disk is connected.")
 
 
 @dataclass
@@ -77,6 +87,11 @@ class _Name:
     transfers: list[tuple[str, int]] = field(default_factory=list)
     marked_at: float = field(default_factory=time.monotonic)
     tries: int = 0
+    # The person whose save this name carries (a user sub), the newest.
+    person: str = ""
+    # A delete's: the hash of the copy a person's delete put into the Recover
+    # bin, which the machine's copy may be and still be removed. A write clears it.
+    kept: str = ""
 
 
 @dataclass
@@ -92,7 +107,16 @@ class _Lane:
     merging: set[str] = field(default_factory=set)
     # The agents whose owed merge a turn went on without: no turn waits for it again.
     merge_told: set[str] = field(default_factory=set)
+    # The merges left paths are owed, by agent: (when it may run, tries so far).
+    settle_owed: dict[str, tuple[float, int]] = field(default_factory=dict)
+    settling: set[str] = field(default_factory=set)
+    settled_at: dict[str, float] = field(default_factory=dict)
+    # The agents whose owed merge is due at once and starts no pause of the next.
+    at_once: set[str] = field(default_factory=set)
     workers: set[asyncio.Task] = field(default_factory=set)
+    # The deletes under way, each a task of its own, and their bound.
+    deleting: set[asyncio.Task] = field(default_factory=set)
+    delete_places: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(DELETES_AT_ONCE))
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     moved_at: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
@@ -128,9 +152,12 @@ def seq(machine_id: str) -> int:
 
 
 def mark(machine_id: str, agent_slug: str, rel_path: str, *, deleted: bool = False,
-         holds_turns: bool = False, transfer: tuple[str, int] | None = None) -> int:
+         holds_turns: bool = False, transfer: tuple[str, int] | None = None,
+         person: str = "", waited: bool = False, kept: str = "") -> int:
     """``machine_id`` is owed ``rel_path`` of ``agent_slug`` as the platform
-    holds it from now (``deleted``: its removal). Returns the change's
+    holds it from now (``deleted``: its removal; ``kept``: the hash of the copy
+    a person's delete put into the Recover bin). ``waited``: a name that
+    waited elsewhere, judged again before its push. Returns the change's
     number on that machine's lane. Never waits."""
     import config
     lane = _lane(machine_id)
@@ -151,9 +178,15 @@ def mark(machine_id: str, agent_slug: str, rel_path: str, *, deleted: bool = Fal
         name = _Name(seq=lane.seq, first=lane.seq, cost=_NAME_BYTES + len(rel_path))
         _put(lane, key, name)
     name.seq = lane.seq
-    name.marked_at = now
+    name.marked_at = 0.0 if waited else now
     name.deleted = deleted
+    if not deleted:
+        name.kept = ""
+    elif kept:
+        name.kept = kept
     name.holds_turns = name.holds_turns or holds_turns
+    if person:
+        name.person = person
     if transfer is not None:
         name.transfers.append(transfer)
     if lane.name_bytes > NAMES_MAX_BYTES:
@@ -299,22 +332,24 @@ def machine_dropped(machine_id: str) -> None:
 
 
 def prune(connected: set[str]) -> None:
-    """Forget the lanes of machines away for ``NAMES_KEEP_S``."""
+    """Forget the lanes of machines away for ``NAMES_KEEP_S``, with the paths left
+    there: each costs a compare when a push of it is refused."""
     now = time.monotonic()
     for machine_id, lane in list(_lanes.items()):
-        if (machine_id in connected or any(not t.done() for t in lane.workers)
+        if (machine_id in connected or any(not t.done() for t in lane.workers | lane.deleting)
                 or now - lane.touched < NAMES_KEEP_S):
             continue
         _lanes.pop(machine_id, None)
         lane.wake()
         from core.remote import remote_file_flow
         remote_file_flow.forget_merges(machine_id)
+        remote_file_flow.forget_left(machine_id)
 
 
 def reset() -> None:
     """Forget every lane (tests)."""
     for lane in list(_lanes.values()):
-        for task in list(lane.workers):
+        for task in list(lane.workers | lane.deleting):
             task.cancel()
     _lanes.clear()
 
@@ -327,8 +362,9 @@ async def drain(timeout: float = 30.0) -> bool:
     deadline = time.monotonic() + timeout
     while True:
         busy = [lane for lane in _lanes.values()
-                if lane.inflight or lane.merging
-                or (cm.is_connected(lane.machine_id) and (lane.names or lane.merge_owed))]
+                if lane.inflight or lane.merging or lane.settling
+                or (cm.is_connected(lane.machine_id)
+                    and (lane.names or lane.merge_owed or _settle_due(lane)))]
         if not busy:
             return True
         left = deadline - time.monotonic()
@@ -352,8 +388,8 @@ def _ensure_workers(lane: _Lane) -> None:
     # here until the loop runs its callback: only the running ones count, and
     # only one between two names is free for the next.
     running = sum(1 for task in lane.workers if not task.done())
-    idle = max(0, running - len(lane.inflight) - len(lane.merging))
-    waiting = len(lane.names) + len(lane.merge_owed)
+    idle = max(0, running - len(lane.inflight) - len(lane.merging) - len(lane.settling))
+    waiting = len(lane.names) + len(lane.merge_owed) + len(_settle_due(lane))
     for _ in range(min(WORKERS - running, waiting - idle)):
         task = spawn(_work(lane), name="push_lane", owner="machine_push_lane")
         lane.workers.add(task)
@@ -373,32 +409,63 @@ async def _work(lane: _Lane) -> None:
         key = _next(lane)
         if key is None:
             agent = next((a for a in lane.merge_owed if a not in lane.merging), None)
-            if agent is None:
+            if agent is not None:
+                await _merge(lane, agent)
+                continue
+            due = _settle_due(lane)
+            if not due:
                 return
-            await _merge(lane, agent)
+            await _settle_merge(lane, due[0])
             continue
         name = _take(lane, key)
         lane.inflight[key] = name
-        keep = False
-        try:
-            keep = not await _push(cm, lane, key, name)
-        except asyncio.CancelledError:
-            keep = True
-            raise
-        except Exception:  # noqa: BLE001  # one name's push must not end the machine's lane
-            logger.warning("push of %s/%s to machine %s failed", key[0], key[1],
-                           lane.machine_id[:8], exc_info=True)
-            name.tries += 1
-            keep = name.tries < PUSH_TRIES
-            if keep:
-                await asyncio.sleep(min(_PUSH_PAUSE_MAX_S, 2.0 ** name.tries))
-            else:
-                await _gave_up(lane, key, name)
-        finally:
-            lane.inflight.pop(key, None)
-            if keep:
+        if name.deleted:
+            # A delete waits for its answer in a step of its own: the worker takes
+            # the next name meanwhile, and no task holds two pairs' locks.
+            try:
+                await lane.delete_places.acquire()
+            except BaseException:
+                lane.inflight.pop(key, None)
                 _keep(lane, key, name)
-            lane.wake()
+                raise
+            step = spawn(_deleting(cm, lane, key, name), name="push_lane_delete", owner="machine_push_lane")
+            lane.deleting.add(step)
+            step.add_done_callback(lane.deleting.discard)
+            continue
+        await _step(cm, lane, key, name)
+
+
+async def _deleting(cm, lane: _Lane, key: tuple[str, str], name: _Name) -> None:
+    try:
+        await _step(cm, lane, key, name)
+    finally:
+        lane.delete_places.release()
+        _ensure_workers(lane)
+
+
+async def _step(cm, lane: _Lane, key: tuple[str, str], name: _Name) -> None:
+    """One name taken off the lane, pushed or deleted. A name its push did not
+    settle waits again; one whose push keeps raising is given up."""
+    keep = False
+    try:
+        keep = not await _push(cm, lane, key, name)
+    except asyncio.CancelledError:
+        keep = True
+        raise
+    except Exception:  # noqa: BLE001  # one name's push must not end the machine's lane
+        logger.warning("push of %s/%s to machine %s failed", key[0], key[1],
+                       lane.machine_id[:8], exc_info=True)
+        name.tries += 1
+        keep = name.tries < PUSH_TRIES
+        if keep:
+            await asyncio.sleep(min(_PUSH_PAUSE_MAX_S, 2.0 ** name.tries))
+        else:
+            await _gave_up(lane, key, name)
+    finally:
+        lane.inflight.pop(key, None)
+        if keep:
+            _keep(lane, key, name)
+        lane.wake()
 
 
 def _keep(lane: _Lane, key: tuple[str, str], name: _Name) -> None:
@@ -409,6 +476,7 @@ def _keep(lane: _Lane, key: tuple[str, str], name: _Name) -> None:
         newer.first = min(newer.first, name.first)
         newer.holds_turns = newer.holds_turns or name.holds_turns
         newer.transfers[:0] = name.transfers
+        newer.person = newer.person or name.person
     elif key[0] in lane.merge_owed:
         if name.transfers:
             _end_rows_soon(lane.machine_id, name.transfers, _FAILED_TEXT)
@@ -420,7 +488,8 @@ async def _gave_up(lane: _Lane, key: tuple[str, str], name: _Name) -> None:
     """A name whose push kept raising: nothing brings the file now but a
     merge, so a read on that machine must serve the platform's copy and never
     pull the machine's older bytes over it (the failure's rule, with no
-    stat to ask the machine for)."""
+    stat to ask the machine for). The save did not get there: kept should the
+    machine's copy win first."""
     import config
     from core.remote import remote_file_flow
     from services.infra import safe_fs
@@ -434,7 +503,7 @@ async def _gave_up(lane: _Lane, key: tuple[str, str], name: _Name) -> None:
     except (OSError, ValueError):
         return
     remote_file_flow.note_platform_ahead(lane.machine_id, agent_slug, rel_path,
-                                         st.st_size, st.st_mtime_ns, machine=None)
+                                         st.st_size, st.st_mtime_ns, machine=None, failed=True)
 
 
 async def _merge(lane: _Lane, agent_slug: str) -> None:
@@ -466,36 +535,99 @@ async def _merge(lane: _Lane, agent_slug: str) -> None:
         lane.wake(moved=ran)
 
 
+def owe_settle(machine_id: str, agent_slug: str, *, at_once: bool = False) -> None:
+    """A path left on ``machine_id`` needs a merge of the pair to settle it.
+    ``at_once``: due now, however lately the last one ran, and the pause
+    before the next one owed is counted from the one before it."""
+    lane = _lane(machine_id)
+    if at_once:
+        lane.settle_owed[agent_slug] = (time.monotonic(), lane.settle_owed.get(agent_slug, (0.0, 0))[1])
+        lane.at_once.add(agent_slug)
+    elif agent_slug not in lane.settle_owed:
+        lane.settle_owed[agent_slug] = (lane.settled_at.get(agent_slug, -SETTLE_EVERY_S) + SETTLE_EVERY_S, 0)
+    _ensure_workers(lane)
+
+
+def kick(machine_id: str) -> None:
+    """A merge a left path is owed may be due now (the sweep's round)."""
+    lane = _lanes.get(machine_id)
+    if lane is not None and _settle_due(lane):
+        _ensure_workers(lane)
+
+
+def _settle_due(lane: _Lane) -> list[str]:
+    now = time.monotonic()
+    return [agent for agent, (at, _tries) in lane.settle_owed.items()
+            if at <= now and agent not in lane.settling and agent not in lane.merging]
+
+
+async def _settle_merge(lane: _Lane, agent_slug: str) -> None:
+    """The merge a left path is owed. One that did not run is tried again, the
+    pause doubling, and after its last try the paths it stood for are told."""
+    from core.remote import remote_file_cache
+    from core.session.session_manager import _get_remote_layer
+    _at, tries = lane.settle_owed.pop(agent_slug, (0.0, 0))
+    lane.settling.add(agent_slug)
+    if agent_slug in lane.at_once:
+        lane.at_once.discard(agent_slug)
+    else:
+        lane.settled_at[agent_slug] = time.monotonic()
+    ran = False
+    try:
+        ran = bool(await _get_remote_layer().sync_agent_in_background(lane.machine_id, agent_slug,
+                                                                      settles_left=True))
+    except Exception:  # noqa: BLE001  # a merge spans db, disk and the machine: it is owed again
+        logger.warning("the merge a left path of %s on %s is owed failed", agent_slug,
+                       lane.machine_id[:8], exc_info=True)
+    finally:
+        lane.settling.discard(agent_slug)
+    if ran:
+        return
+    tries += 1
+    if tries < SETTLE_TRIES:
+        lane.settle_owed[agent_slug] = (time.monotonic() + MERGE_RETRY_S * 2 ** (tries - 1), tries)
+        _ensure_workers(lane)
+        return
+    for entry in remote_file_cache._merge_left.get((lane.machine_id, agent_slug), {}).values():
+        entry.tell_now = True
+
+
 async def _push(cm, lane: _Lane, key: tuple[str, str], name: _Name) -> bool:
     """Bring ``key`` to the lane's machine as the platform holds it now.
     True when the name is done (pushed, skipped, refused or failed with the
     failure's rule applied). False when the machine left meanwhile and the
     name must wait for it."""
     import config
-    from core.remote import file_sync, remote_file_flow, transfer_gate
-    from core.remote.satellite_file_verbs import push_ceiling_s
-    from services.infra import safe_fs
-    from services.infra.path_confinement import PathOutsideRoot, normalize_rel_path
-    from services.path_policy_v2 import PathRef
-    from storage.files import sync_state_store
-    from storage.pg import run_db
+    from core.remote.sync import push
 
     machine_id = lane.machine_id
     agent_slug, rel_path = key
     rows = name.transfers
     if name.deleted:
-        conn = cm.get_connection(machine_id)
-        await cm.send_fire_and_forget(machine_id, {
-            "type": "file_push", "agent_slug": agent_slug, "action": "delete", "path": rel_path,
-        })
-        if conn is None or cm.get_connection(machine_id) is not conn:
+        sent = await push.send_delete(cm, machine_id, agent_slug, rel_path, door=push.LANE,
+                                      person=name.person, also=(name.kept,) if name.kept else ())
+        if sent is push.Outcome.CUT:
             return False
-        # The machine no longer holds this file → drop its merge base so the
-        # next merge doesn't treat it as a divergence. (The tombstone,
-        # written at the delete's source, drives the delete for a machine
-        # that was away.)
-        await run_db(sync_state_store.clear_one, machine_id, agent_slug, rel_path)
-        await _end_rows(machine_id, rows)
+        if sent in (push.Outcome.LEFT, push.Outcome.STALE):
+            # The machine holds another copy than the two last held: it stays,
+            # its lane compares it, and the merge it is owed decides.
+            await _end_rows(machine_id, rows, error=_refused_text(machine_id, agent_slug, rel_path))
+        elif sent is push.Outcome.FAILED:
+            # The base stays: the next merge decides.
+            await _end_rows(machine_id, rows, error=_FAILED_TEXT)
+        elif sent is push.Outcome.UNHOLDABLE:
+            await _end_rows(machine_id, rows, error=_NAME_TEXT)
+        elif sent is push.Outcome.UNMOUNTED:
+            # The base stays: the merge after the folder is back decides.
+            await _end_rows(machine_id, rows, error=_UNMOUNTED_DELETE_TEXT)
+        elif sent in (push.Outcome.GONE, push.Outcome.TWIN):
+            # Gone there, its base with it (``push.send_delete``). TWIN: the file
+            # there is the other name's now, its base stays until that name's
+            # push lands in it. The tombstone, written at the delete's source,
+            # drives the delete for a machine that was away.
+            await _end_rows(machine_id, rows)
+        else:
+            raise RuntimeError(f"the delete of {rel_path} was not sent ({sent.value})")
         return True
 
     if time.monotonic() - name.marked_at > REJUDGE_AFTER_S:
@@ -503,113 +635,63 @@ async def _push(cm, lane: _Lane, key: tuple[str, str], name: _Name) -> bool:
         if not await workspace_fanout.machine_may_hold(machine_id, agent_slug, rel_path):
             logger.info("push of %s to %s dropped: the machine may no longer hold it",
                         rel_path, machine_id[:8])
+            push.dropped(machine_id, agent_slug, rel_path)
             await _end_rows(machine_id, rows, error=_NOT_ALLOWED_TEXT)
             return True
 
-    try:
-        if not config.is_safe_agent_name(agent_slug):
-            raise PathOutsideRoot(agent_slug)
-        rel = f"{agent_slug}/{normalize_rel_path(rel_path)}"
-        src_fd, st = await asyncio.to_thread(safe_fs.open_regular_for_read, config.AGENTS_DIR, rel)
-    except (OSError, PathOutsideRoot) as exc:
-        # The copy is gone or is no regular file beneath the root: nothing
-        # is pushed, and absence is never read as a delete (the merge decides).
-        logger.debug("push lane: %s/%s not pushed (%s)", agent_slug, rel_path, type(exc).__name__)
+    if not config.is_safe_agent_name(agent_slug):
         await _end_rows(machine_id, rows, error=_GONE_TEXT)
         return True
-    try:
-        size = st.st_size
-        platform_stat = (st.st_size, st.st_mtime_ns)
-        content_hash = await asyncio.to_thread(file_sync._hash_fd, src_fd)
-        base = await run_db(sync_state_store.get_one, machine_id, agent_slug, rel_path)
-        if base and base[0] == content_hash:
-            # A merge, a push or the machine's own change brought it there.
-            remote_file_flow.clear_platform_ahead(machine_id, agent_slug, rel_path,
-                                                  stat=platform_stat)
-            await _end_rows(machine_id, rows, size=size)
-            return True
+    last = {"t": 0.0}
 
-        last = {"t": 0.0}
+    async def progress(sent: int, total: int) -> None:
+        lane.moved_at = time.monotonic()
+        if not rows or (sent < total and time.monotonic() - last["t"] < 0.5):
+            return
+        last["t"] = time.monotonic()
+        from core.remote import transfer_registry
+        for tid, _size in rows:
+            await transfer_registry.progress(tid, machine_id, sent, total)
 
-        async def progress(sent: int, total: int) -> None:
-            lane.moved_at = time.monotonic()
-            if not rows or (sent < total and time.monotonic() - last["t"] < 0.5):
-                return
-            last["t"] = time.monotonic()
-            from core.remote import transfer_registry
-            for tid, _size in rows:
-                await transfer_registry.progress(tid, machine_id, sent, total)
+    async def on_state(state: str) -> None:
+        from core.remote import transfer_registry
+        for tid, _size in rows:
+            await transfer_registry.set_state(tid, machine_id, state)
 
-        async def on_state(state: str) -> None:
-            from core.remote import transfer_registry
-            for tid, _size in rows:
-                await transfer_registry.set_state(tid, machine_id, state)
-
-        stale: dict = {}
-        in_flight_s = push_ceiling_s(size)
-        async with transfer_gate.slot(machine_id, agent_slug, rel_path, size,
-                                      on_state=on_state if rows else None):
-            # Until the push lands the machine holds older bytes: a read
-            # there serves the platform copy. Marked from the slot, for as
-            # long as the push may run.
-            remote_file_flow.note_platform_ahead(machine_id, agent_slug, rel_path,
-                                                 *platform_stat, in_flight_s=in_flight_s)
-            # The push expects the copy last pulled, probed or pushed there
-            # (the record goes first; the ack re-records the committed copy).
-            record = remote_file_flow.take_push_record(machine_id, agent_slug, rel_path)
-            if record is None:
-                # A push the link cut took the record with it and left it on
-                # the mark. Blind, this push would overwrite an edit made there
-                # meanwhile, as soon as the machine returns.
-                standing = remote_file_flow._platform_ahead.get((machine_id, agent_slug, rel_path))
-                record = standing["machine"] if standing else None
-            conn = cm.get_connection(machine_id)
-            try:
-                ok = await cm.push_file(
-                    machine_id, PathRef("agent_tree", rel_path), Path(safe_fs.fd_path(src_fd)),
-                    agent_slug=agent_slug, progress_cb=progress, content_hash=content_hash,
-                    expect=remote_file_flow.push_expectation_of(record), stale_out=stale,
-                )
-            except Exception as exc:  # noqa: BLE001  # a push that raised missed its machine: the failure's rule
-                logger.warning("push of %s to %s failed: %s", rel_path, machine_id[:8], exc)
-                ok = False
-        if ok:
-            # The base names the bytes this machine got: the hash and the
-            # mtime were read from the descriptor the push sent.
-            with contextlib.suppress(Exception):
-                await run_db(sync_state_store.record_one, machine_id, agent_slug, rel_path,
-                             content_hash, st.st_mtime)
-            remote_file_flow.clear_platform_ahead(machine_id, agent_slug, rel_path,
-                                                  stat=platform_stat)
-            await _end_rows(machine_id, rows, size=size)
-            return True
-        if stale:
-            # The machine is changing the file: its copy stays, the next
-            # merge compares both. The ack's stat is the mark's baseline.
-            remote_file_flow.note_platform_ahead(
-                machine_id, agent_slug, rel_path, *platform_stat,
-                machine=remote_file_flow.stale_machine_stat(stale), stale=True)
-            logger.info("push of %s to %s held: the file is being changed there",
-                        rel_path, machine_id[:8])
-            await _end_rows(machine_id, rows, error=_STALE_TEXT)
-            return True
-        if conn is None or cm.get_connection(machine_id) is not conn:
-            # The link went with the push in flight: marked ahead with the
-            # record it had (nothing is asked of a machine that is away), and
-            # the name waits for its return. The connection itself is what is
-            # compared: a machine back already reads as connected, and its
-            # name would fall to the failure rule.
-            remote_file_flow.note_platform_ahead(machine_id, agent_slug, rel_path,
-                                                 *platform_stat, machine=record)
-            return False
-        await remote_file_flow.note_push_failed(cm, machine_id, agent_slug, rel_path,
-                                                *platform_stat, fallback=record)
+    pushed = await push.push_platform_copy(
+        cm, machine_id, agent_slug, rel_path, door=push.LANE, person=name.person, mark_baseline=True,
+        skip_held=True, in_flight=True, progress=progress, on_state=on_state if rows else None)
+    if pushed.outcome is push.Outcome.CUT:
+        # The name waits for the machine's return.
+        return False
+    if pushed.outcome is push.Outcome.STOPPED:
+        # A report of the file stopped it: the name goes again once it is applied.
+        return False
+    if pushed.outcome is push.Outcome.GONE:
+        # The copy is gone or is no regular file beneath the root: nothing is
+        # pushed, and absence is never read as a delete (the merge decides).
+        logger.debug("push lane: %s/%s not pushed, no file", agent_slug, rel_path)
+        await _end_rows(machine_id, rows, error=_GONE_TEXT)
+    elif pushed.outcome in (push.Outcome.STALE, push.Outcome.LEFT):
+        await _end_rows(machine_id, rows, error=_refused_text(machine_id, agent_slug, rel_path))
+    elif pushed.outcome is push.Outcome.FAILED:
         logger.debug("push of %s to %s not acked", rel_path, machine_id[:8])
         await _end_rows(machine_id, rows, error=_FAILED_TEXT)
-        return True
-    finally:
-        os.close(src_fd)
+    elif pushed.outcome is push.Outcome.UNHOLDABLE:
+        await _end_rows(machine_id, rows, error=_NAME_TEXT)
+    elif pushed.outcome is push.Outcome.UNMOUNTED:
+        await _end_rows(machine_id, rows, error=_UNMOUNTED_TEXT)
+    else:
+        await _end_rows(machine_id, rows, size=pushed.stat[0] if pushed.stat else None)
+    return True
 
+
+
+def _refused_text(machine_id: str, agent_slug: str, rel_path: str) -> str:
+    """A save's row when the machine holds another copy: in a file that waits
+    (``told.wait``), both versions stay."""
+    from core.remote.sync import told
+    return _WAITS_TEXT if told.waits(machine_id, agent_slug, rel_path) else _STALE_TEXT
 
 async def _end_rows(machine_id: str, rows: list[tuple[str, int]], *, error: str = "",
                     size: int | None = None) -> None:

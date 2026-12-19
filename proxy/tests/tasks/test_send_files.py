@@ -255,6 +255,18 @@ class TestPaths:
         assert len(result.landed) == 2  # q3.md + data.csv only
         assert any("symlink" in s for s in result.skipped)
 
+    def test_a_git_folder_never_travels(self, send_env):
+        """A repository's own ``.git`` folder stays home: inside a sent tree
+        it is left out, and named on its own it is skipped."""
+        ws = config.get_agent_dir(SRC) / "users" / "alice" / "workspace"
+        (ws / "reports" / ".git" / "hooks").mkdir(parents=True)
+        (ws / "reports" / ".git" / "config").write_text("[core]")
+        (ws / "reports" / ".git" / "hooks" / "post-commit").write_text("#!/bin/sh")
+        result = _send(_user_session(), ["reports", "reports/.git"])
+        assert sorted(Path(p).name for p in result.landed) == ["data.csv", "q3.md"]
+        assert result.skipped == ["reports/.git (a .git folder)"]
+        assert not list(config.get_agent_dir(TGT_COLLAB).rglob(".git"))
+
     def test_planted_partial_link_never_redirects_the_copy(self, send_env, tmp_path):
         # A writer of the target workspace plants `<name>.partial` as a link
         # to a file outside it: the proxy-side copy creates its own
@@ -477,7 +489,7 @@ class _FakeSatellite:
     parent chain before asking, returns False when not connected)."""
 
     def __init__(self, tree: dict[str, bytes], *, online: bool = True,
-                 name: str = "drill-sat"):
+                 name: str = "forge-box"):
         self.tree = dict(tree)
         self.online = online
         self.name = name
@@ -504,7 +516,7 @@ class _FakeSatellite:
         return {"exists": True, "size": len(data), "mtime_ns": 1}
 
     async def _pull(self, machine_id, ref, dest_path, *, agent_slug="", timeout=180.0,
-                    hash_out=None):
+                    hash_out=None, replaces=None, came_out=None, mtime=None, read=False):
         self.pulls.append(ref.value)
         if not self.online:
             return False
@@ -524,7 +536,7 @@ class _FakeSatellite:
         if not self.online:
             raise RuntimeError("Satellite m-1 not connected")
         return {"files": [
-            {"path": p, "size": len(b), "mtime": 1.0} for p, b in self.tree.items()
+            {"path": p, "hash": "sha256:00", "size": len(b), "mtime": 1.0} for p, b in self.tree.items()
         ]}
 
 
@@ -533,7 +545,14 @@ def _remote(sat: _FakeSatellite, agent: str = SRC, role: str = "editor"):
     """A remote session of ``agent`` on ``sat``, run by alice with ``role``
     (its security context is what the read-through's write-back gate reads)."""
     from auth.path_policy import SecurityContext
+    from storage.files import sync_state_store
     sec = SecurityContext(role=role, username="alice", agent=agent, is_admin_agent=False)
+    # The platform's copies were synced at a turn's end: each is the copy both last held.
+    root = config.get_agent_dir(agent)
+    for path in root.rglob("*"):
+        if path.is_file():
+            sync_state_store.record_one(_FakeInfo().machine_id, agent, path.relative_to(root).as_posix(),
+                                        "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), 0.0)
     with patch.object(
         remote_file_flow, "_get_remote_session_info",
         return_value=_FakeInfo(agent_name=agent),
@@ -776,7 +795,7 @@ class TestRemotePrefetch:
         authz = _authz(_user_session())
         with _remote(sat), caplog.at_level("INFO", logger="otodock"):
             assert await prefetch_remote_sources("s-1", authz, ["notes.md"], max_files=20) == []
-        assert (f"{USER_WS}/notes.md could not be read from 'drill-sat', the platform's "
+        assert (f"{USER_WS}/notes.md could not be read from 'forge-box', the platform's "
                 "copy was sent") in caplog.text
         assert "read through=0 fallback=['" in caplog.text
 
@@ -936,14 +955,14 @@ class TestEndpointRemoteSources:
         assert (_inbox() / "today.md").read_bytes() == b"fresh"
 
     def test_remote_404_names_the_connected_machine(self, send_env, flow_reset):
-        sat = _FakeSatellite({}, name="drill-sat")
+        sat = _FakeSatellite({}, name="forge-box")
         client = _endpoint_client(_user_session())
         with _remote(sat):
             r = _post(client, ["missing.md"])
         assert r.status_code == 404
         assert r.json()["detail"] == (
             "'missing.md' is not in the platform copy of your workspace and "
-            "the remote machine 'drill-sat' could not provide it (offline, or "
+            "the remote machine 'forge-box' could not provide it (offline, or "
             "the file does not exist there)"
         )
 

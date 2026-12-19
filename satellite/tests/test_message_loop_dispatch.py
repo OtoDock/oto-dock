@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from satellite.transport import ws_client
+from satellite.transport import ws_client, ws_frames
 
 pytestmark = pytest.mark.asyncio
 
@@ -47,7 +47,6 @@ _SPAWNED = {
     "check_session_process": ("check_session_process", True),
     "resume_session_stream": ("resume_session_stream", True),
     "request_manifest": ("request_manifest", True),
-    "file_push": ("file_push", True),
     "file_stat": ("file_stat", True),
     "session_files_retention": ("session_files_retention", True),
     "sync_mcps": ("sync_mcps", True),
@@ -105,6 +104,7 @@ def spawned(monkeypatch):
         return real(coro, name=name, owner=owner)
 
     monkeypatch.setattr(ws_client, "spawn", _spawn)
+    monkeypatch.setattr(ws_frames, "spawn", _spawn)
     return seen
 
 
@@ -157,6 +157,35 @@ async def test_a_pull_is_registered_in_the_step_that_reads_it(spawned):
         await asyncio.sleep(0)
     assert sm._pulls == {}
     assert [args[0]["request_id"] for _, args in sm.calls] == ["r1", ""]
+
+
+async def test_a_push_is_queued_in_the_step_that_reads_it(spawned):
+    """The writer has the push before the loop reads the next frame: a cancel
+    read in the same batch finds it. Only the wait for its outcome is a task."""
+    sm = _SM()
+    order: list[str] = []
+    gate = asyncio.Event()
+
+    async def _outcome():
+        await gate.wait()
+        order.append("outcome")
+
+    def _queue_push(msg, client):
+        order.append(f"queued {msg['command_id']}")
+        return _outcome()
+
+    sm.queue_push = _queue_push
+    sm.file_push_cancel = lambda msg, client: order.append(f"cancel {msg['command_id']}")
+    c = _client(sm)
+    c._ws = _Inbound([{"type": "file_push", "command_id": "p"},
+                      {"type": "file_push_cancel", "command_id": "p"}])
+    await c._message_loop()
+    assert order == ["queued p", "cancel p"]
+    assert spawned == [("file_push", "link")]
+    gate.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert order == ["queued p", "cancel p", "outcome"]
 
 
 async def test_a_pull_cancel_is_answered_inline(spawned):
@@ -229,8 +258,8 @@ async def test_update_and_uninstall_start_their_tasks_on_a_secure_link(spawned, 
     async def _ack(self, msg):
         order.append(("acked", msg["target_version"]))
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
-    monkeypatch.setattr(ws_client, "_self_uninstall_and_exit", _uninstall)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_uninstall_and_exit", _uninstall)
     monkeypatch.setattr(ws_client.SatelliteWSClient, "_acknowledge_update", _ack)
     await _drive(_client(_SM()), [{"type": "update_required", "target_version": "9.9.9"},
                                   {"type": "uninstall"}])
@@ -338,7 +367,7 @@ async def test_a_plaintext_link_still_routes_every_other_frame(spawned):
     sm = _SM()
     c = _client(sm, insecure=True)
     await _drive(c, [{"type": "start_session"}, {"type": "uninstall"}, {"type": "file_push"}])
-    assert [name for name, _ in sm.calls] == ["start_session", "file_push"]
+    assert [name for name, _ in sm.calls] == ["start_session", "queue_push"]
     assert spawned == [("start_session", "link"), ("file_push", "link")]
 
 
@@ -383,7 +412,7 @@ async def test_an_update_to_the_running_version_is_answered_and_never_applied(sp
     async def _ack(self, msg):
         order.append(("acked", msg["target_version"]))
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
     monkeypatch.setattr(ws_client.SatelliteWSClient, "_acknowledge_update", _ack)
     with caplog.at_level(logging.INFO, logger="satellite"):
         await _drive(_client(_SM()), [{"type": "update_required", "target_version": config.SATELLITE_VERSION}])
@@ -404,7 +433,7 @@ async def test_a_second_update_while_one_applies_is_answered_and_dropped(spawned
     async def _ack(self, msg):
         order.append(("acked", msg["target_version"]))
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
     monkeypatch.setattr(ws_client.SatelliteWSClient, "_acknowledge_update", _ack)
     c = _client(_SM())
     await _drive(c, [{"type": "update_required", "target_version": "9.9.9"}])
@@ -424,7 +453,7 @@ async def test_two_update_frames_read_back_to_back_apply_once(spawned, monkeypat
         applied.append(msg["target_version"])
         await hold.wait()
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
     monkeypatch.setattr(ws_client.SatelliteWSClient, "_acknowledge_update", lambda self, msg: asyncio.sleep(0))
     await _drive(_client(_SM()), [{"type": "update_required", "target_version": "9.9.9"},
                                   {"type": "update_required", "target_version": "9.9.9"}])
@@ -443,7 +472,7 @@ async def test_an_apply_that_comes_back_lets_the_next_update_apply(spawned, monk
         if len(applied) > 1:    # the first came back, the second applies
             await hold.wait()
 
-    monkeypatch.setattr(ws_client, "_self_update_and_restart", _update)
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart", _update)
     monkeypatch.setattr(ws_client.SatelliteWSClient, "_acknowledge_update", lambda self, msg: asyncio.sleep(0))
     c = _client(_SM())
     await _drive(c, [{"type": "update_required", "target_version": "9.9.9"}])
@@ -464,3 +493,28 @@ async def test_an_acknowledgement_cut_short_frees_the_claim(spawned, monkeypatch
     with pytest.raises(asyncio.CancelledError):
         await c._frame_update_required({"type": "update_required", "target_version": "9.9.9"})
     assert lifecycle_update.claim_update({"target_version": "9.9.9"}) == ""
+
+
+class _Answers(_SM):
+    """``_SM`` whose message is answered, as the session manager answers it."""
+
+    async def send_message(self, msg, client):
+        self.calls.append(("send_message", (msg,)))
+        await client.enqueue_send({"type": "ack", "command_id": msg["command_id"], "status": "ok"})
+
+
+async def test_a_repeated_ids_answer_goes_before_what_the_lane_holds():
+    """The first answer left on a link that died, the turn's frames queued
+    behind it since: the message sent again is not run, and its answer goes
+    first, before those frames."""
+    sm = _Answers()
+    c = _client(sm)
+    frame = {"type": "send_message", "command_id": "c-1", "session_id": "s-1"}
+    await _drive(c, [frame])
+    assert c._send_queue.get_nowait()["command_id"] == "c-1"       # it left on the old link
+    for n in range(3):
+        await c.enqueue_send({"type": "session_event", "session_id": "s-1", "_seq": n})
+    await _drive(c, [frame])
+    queued = [c._send_queue.get_nowait() for _ in range(c._send_queue.qsize())]
+    assert [f["type"] for f in queued] == ["ack", "session_event", "session_event", "session_event"]
+    assert [name for name, _args in sm.calls] == ["send_message"]

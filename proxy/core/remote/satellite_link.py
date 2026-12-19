@@ -36,9 +36,9 @@ LINK_KEEP_S = 3600.0
 # An update sent to a machine runs until its next sign-in, or this long at most:
 # a Linux apply that builds a new venv takes a few minutes on a small machine.
 UPDATE_RUN_S = 300.0
-# The satellite's apply blocks its loop and ends in its exit: the connection the
-# update went out on sending a frame this long after it means the apply failed
-# there (heartbeats come every 20 s).
+# An older satellite's apply blocks its loop, and a newer one closes its link as
+# the apply starts: the connection the update went out on sending a frame this
+# long after it means the apply did not start there (heartbeats come every 20 s).
 UPDATE_QUIET_S = 30.0
 
 AliveHook = Callable[["AliveReport"], Awaitable[None]]

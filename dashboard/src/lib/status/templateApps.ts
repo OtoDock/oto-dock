@@ -54,19 +54,76 @@ export function appWhoSentence(app: TemplateApp): string {
   return app.owner_approval ? `${who} Each member approves their own copy.` : who
 }
 
+/** A catalog app's kind in a few words: one copy the team shares, or one
+ *  copy for each member. */
+export function appKindWords(kind: 'agent' | 'user'): string {
+  return kind === SCOPE.USER ? 'One for each member' : 'One for the team'
+}
+
+/** A catalog app's kind on its badge: Shared for the team's one copy,
+ *  Personal for one copy for each member. */
+export function appKindBadge(kind: 'agent' | 'user'): string {
+  return kind === SCOPE.USER ? 'Personal' : 'Shared'
+}
+
+/** The confirm before a manager removes a catalog app from an agent: a
+ *  team's app stays on the agent, each member keeps their copy of a
+ *  member's app, and neither follows the catalog again. */
+export function catalogRemoveSentence(kind: 'agent' | 'user', title: string, agentName: string): string {
+  return kind === SCOPE.USER
+    ? `Each member keeps ${title} with its data. It gets no more updates, and new members do not get it.`
+    : `${title} stays on ${agentName} with its data. It gets no more updates from the community.`
+}
+
+/** The catalog app dialog's checkbox, by the copies the app has. A team's
+ *  app has one copy, the team's. Of an app for each member, `everyone`
+ *  approves every copy (an admin, or a manager updating a version OtoDock's
+ *  catalog check proved), `own` the presser's copy, each member theirs; an
+ *  app that acts as its owner (`ownerApproval`) is approved by each member
+ *  whoever consented, an admin too. */
+export function catalogApprovalSentence(scope: 'everyone' | 'own', kind: 'agent' | 'user', ownerApproval = false): string {
+  if (kind !== SCOPE.USER) return 'Approve it for the team.'
+  return scope === 'everyone' && !ownerApproval
+    ? 'Approve it for everyone who gets a copy.'
+    : 'Approve your own copy. Members approve theirs.'
+}
+
 export function appChangeSentence(app: TemplateApp): string {
   if (app.change === 'new') return 'New in this version.'
   if (app.change === 'changed') return 'Changed in this version.'
   return ''
 }
 
-/** The checkbox's sentence. An admin approves for every member; anyone else
- *  for themselves and the agent (a department's agents), and each member
+/** Whether an update's tick approves every member's copy of one of `apps`:
+ *  the box says every member (an admin, or a manager updating a version
+ *  OtoDock's catalog check proved) and an app for each member needs no
+ *  owner's own approval. The update dialogs then show what each app may do
+ *  from the start. */
+export function tickReachesEveryMember(scope: 'everyone' | 'own', apps: TemplateApp[]): boolean {
+  return scope === 'everyone' && apps.some(a => a.visibility === SCOPE.USER && !a.owner_approval)
+}
+
+/** The update's refusal when its box promised every member and the
+ *  version could not be checked when the person pressed: the server's
+ *  sentence, word for word. */
+export const SCOPE_CHANGED = 'This version could not be checked now. Open the update again.'
+
+/** The checkbox's sentence. `everyone` approves for every member (an admin,
+ *  or a manager updating a version OtoDock's catalog check proved); `own` for
+ *  the presser and the agent (a department's agents), and each member
  *  approves their own copy. */
 export function approvalSentence(scope: 'everyone' | 'own', agents = 1): string {
   return scope === 'everyone'
     ? 'Approve for every member.'
     : `Approve for you and the ${agents === 1 ? 'agent' : 'agents'}. Each member approves their own copy.`
+}
+
+/** The line under the checkbox: what happens to an app without the tick.
+ *  An update asks only for an app whose new version can do more; an install
+ *  or a department puts each app on its card. */
+export function approvalHint(kind: 'install' | 'update', ticked = true): string {
+  if (kind === 'update') return 'Without the tick, an app that changes what it can do waits for approval.'
+  return ticked ? 'Unticked, each app waits for approval on its card.' : 'Each app will wait for approval on its card.'
 }
 
 /** A department's one line for the apps and checks of all its agents. */

@@ -16,10 +16,14 @@ from types import SimpleNamespace
 
 import pytest
 
+# The builders bind ``visibility``'s names at their import: imported here,
+# before ``world`` patches one, they keep the real ones for the tests after.
+from core.config import config_builder, task_config_builder  # noqa: F401
 from core.session import visibility
 from services.mcp import account_context, dynamic_context, mcp_manifest_store
 from services.mcp.mcp_registry import CredentialConfig, McpManifest, ServerConfig
 from services.oauth import credential_resolver, oauth_account_store
+from services.scheduler import task_kinds
 from storage.identity import credential_store
 
 AGENT = "acct-agent"
@@ -146,7 +150,7 @@ def test_a_team_account_runs_the_chat_on_the_agents_accounts(world, monkeypatch)
     assert (editor.sub, editor.scope, editor.refusal) == (None, "agent", "")
     assert (viewer.sub, viewer.scope) == (None, "agent")
     assert viewer.refusal == ("The agent's own accounts are for the editor role and above on this "
-                              "agent. Ask a manager for that role.")
+                              "agent. Ask an admin for that role.")
     assert account_context.credential_identity(AGENT, USER, mount_scope="user", role="").refusal
     agent_store.update_agent(AGENT, team_account=False)
     own = account_context.credential_identity(AGENT, USER, mount_scope="user", role="viewer")
@@ -204,7 +208,6 @@ def test_the_chat_builder_shows_the_block_to_a_persons_own_dashboard_chat_only(w
     """A signed-in person's call and a task's chat reopened in the dashboard
     cannot switch (the reload refuses both), so they are told of no other
     account. The same on an engine a choice does not reach."""
-    from core.config import config_builder
 
     def block(**over):
         kw = {"switchable": True, **over}
@@ -261,7 +264,7 @@ def test_the_builders_show_the_block_where_the_chat_can_switch(temp_db, monkeypa
 
     assert blocks(chat(chat_id="c-own")) == ["BLOCK"]
     assert asked == [{"user_sub": "user-viewer", "account_choices": {"char-files": "home"},
-                      "scope": "user", "run": False}]
+                      "scope": "user", "run": False, "fixed": ()}]
     asked.clear()
     # Every other build asks for the block with no scope: whose accounts the
     # session runs on is still said, a switch is offered to none of them.
@@ -412,3 +415,53 @@ def test_a_shared_only_chat_is_told_the_agents_own_accounts(world, monkeypatch):
     assert "the account this chat chose is no longer one of the agent's" in lines({MAIL: "gone"})
     # A person's own block on a Shared-only agent, and no scope: nothing.
     assert lines(scope="user") == "" and lines(scope="") == ""
+
+
+# ---------------------------------------------------------------------------
+# A run a vendor's event started through a subscription
+# ---------------------------------------------------------------------------
+
+
+def test_a_run_stands_on_a_subscription_only_for_a_vendors_event():
+    """A build reads its fire's payload, a wake its run's source: each names
+    the subscription for a vendor's event alone. A test fire's sample and a
+    key's call name none, whatever event fields they carry."""
+    from services.webhooks import webhook_dispatcher
+    vendor = {"provider_id": "prov", "subscription_id": "sub-1", "vendor_event_id": ""}
+    assert account_context.run_subscription(payload=vendor) == ("prov", "sub-1")
+    sample = {"provider_id": "", "subscription_id": "sub-1", "vendor_event_id": "ev-1", "event_type": "push"}
+    assert account_context.run_subscription(payload=sample) is None
+    assert account_context.run_subscription(payload={"subscription_id": "sub-1"}) is None
+    source = webhook_dispatcher.event_source("prov", "sub-1", "push")
+    fired = task_kinds.TRIGGER_TRIGGER
+    assert account_context.run_subscription(source=source, trigger_type=fired) == ("prov", "sub-1")
+    assert account_context.run_subscription(source=source, trigger_type=task_kinds.TRIGGER_MANUAL) is None
+    assert account_context.run_subscription(source="test:u-1", trigger_type=fired) is None
+    assert account_context.run_subscription(source="agent:agent-x/deploy", trigger_type=fired) is None
+    # A build's payload is its answer, the source is read only without one.
+    assert account_context.run_subscription(payload=sample, source=source, trigger_type=fired) is None
+
+
+def test_a_runs_event_account_outranks_its_chats_choice_and_a_gone_one_holds_none():
+    pin = account_context.Pin(account_context.PINNED, (MAIL,), "home@x.example")
+    chosen = {MAIL: "work", DRIVE: "solo"}
+    assert account_context.pinned_build(pin, chosen) == (
+        {MAIL: "home@x.example", DRIVE: "solo"}, {MAIL: account_context.EVENT_ACCOUNT_GONE})
+    gone = account_context.Pin(account_context.GONE, (MAIL, DRIVE))
+    assert account_context.pinned_build(gone, chosen) == (
+        {}, dict.fromkeys((MAIL, DRIVE), "The account this event came from is no longer connected."))
+    apart = account_context.Pin(account_context.NOT_APPLIED)
+    assert account_context.pinned_build(apart, chosen) == (chosen, {})
+    assert account_context.pinned_build(None, chosen) == (chosen, {})
+    assert apart.fixed == () and pin.fixed == (MAIL,) and gone.fixed == (MAIL, DRIVE)
+
+
+def test_a_run_is_offered_no_switch_of_the_tool_its_events_account_holds(world):
+    """The prompt's account lines of a run whose event holds Mail X: whose
+    accounts the run uses still names it, no switch of it is offered."""
+    offered = account_context.account_lines(
+        AGENT, [CONFIG, MAIL, DRIVE], user_sub=USER, scope="user", run=True)
+    assert f"- Mail X (`{MAIL}`): this run uses work" in offered
+    held = account_context.account_lines(
+        AGENT, [CONFIG, MAIL, DRIVE], user_sub=USER, scope="user", run=True, fixed=(MAIL,))
+    assert held == "\n".join([account_context.WHOSE_HEADING, "", WHOSE.replace("this chat", "this run")])

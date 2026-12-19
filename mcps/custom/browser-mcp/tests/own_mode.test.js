@@ -10,7 +10,49 @@ const {
   extensionLooksInstalled, rewriteClientName, toolErrorText,
   isClosedBrowserError, connectTimeoutMs, firefoxCandidates,
   playwrightFirefoxPath, EXTENSION_ID, EXTENSION_INSTALL_URL,
+  browserCandidates, detectBrowser, detectSystemFirefox,
 } = require("../index.js");
+
+// --- A Mac's browsers: every one in the shared folder, then the person's own --
+{
+  // A person who is no administrator of the Mac installs an app only in
+  // ~/Applications. Every browser of the shared folder still comes first, so a
+  // Mac that had one there picks what it picked before. A root and a home of
+  // the test's own: the host's /Applications is never read.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mac-"));
+  const root = path.join(tmp, "root"), home = path.join(tmp, "home");
+  const app = (dir, rel) => {
+    const p = path.join(dir, "Applications", rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "");
+    return p;
+  };
+  const CHROME = "Google Chrome.app/Contents/MacOS/Google Chrome", EDGE = "Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+  const mac = browserCandidates("darwin", home, root);
+  assert.deepStrictEqual(mac.map((c) => c.channel || ""), ["chrome", "msedge", "", "", "chrome", "msedge", "", ""]);
+  assert.ok(mac.slice(0, 4).every((c) => c.paths.every((p) => p.startsWith(path.join(root, "Applications") + path.sep))));
+  assert.ok(mac.slice(4).every((c) => c.paths.every((p) => p.startsWith(path.join(home, "Applications") + path.sep))));
+  assert.deepStrictEqual(mac[0].paths, [path.join(root, "Applications", CHROME)]);
+  assert.strictEqual(browserCandidates("darwin", home)[0].paths[0], "/Applications/" + CHROME);
+  // Only the person's own Chrome: it is the one detected.
+  const ownChrome = app(home, CHROME);
+  assert.deepStrictEqual(detectBrowser(mac), { channel: "chrome", executablePath: ownChrome });
+  // A shared Edge beside the person's own Chrome: Edge, as before the person's folder counted.
+  const sharedEdge = app(root, EDGE);
+  assert.deepStrictEqual(detectBrowser(mac), { channel: "msedge", executablePath: sharedEdge });
+  // A shared Chrome too: the shared one.
+  const sharedChrome = app(root, CHROME);
+  assert.deepStrictEqual(detectBrowser(mac), { channel: "chrome", executablePath: sharedChrome });
+  // Firefox: the shared folder, then the person's own.
+  const FOX = "Firefox.app/Contents/MacOS/firefox";
+  assert.deepStrictEqual(firefoxCandidates("darwin", home, root), [path.join(root, "Applications", FOX), path.join(home, "Applications", FOX)]);
+  const ownFox = app(home, FOX);
+  assert.strictEqual(detectSystemFirefox(firefoxCandidates("darwin", home, root)), ownFox);
+  // Linux and Windows keep their own tables.
+  assert.ok(browserCandidates("linux", home).every((c) => c.paths.every((p) => !p.includes("Applications"))));
+  assert.ok(browserCandidates("win32", home).every((c) => c.paths.every((p) => !p.includes("Applications"))));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
 
 // --- resolveBrowserConfig: Firefox fallback only with a system Firefox -----
 {

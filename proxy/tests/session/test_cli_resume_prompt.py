@@ -5,12 +5,13 @@ transcripts persist messages only — so a ``--resume`` argv without
 ``--append-system-prompt-file`` re-warms the session with the stock SDK
 prompt (no agent identity, duties, or client context). DB-free.
 """
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import config
 from core.layers.cli.spawn import ClaudeSpawn
+from tests._engines import stub_builder
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +31,7 @@ def _mk(resume: bool, claude_dir) -> ClaudeSpawn:
         effort="high",
         agent_name="agent",
         resume=resume,
-        extra_env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+        sandbox_builder=stub_builder(SimpleNamespace(host_claude_dir=claude_dir, username="", role="")),
     )
 
 
@@ -41,8 +42,8 @@ def test_fresh_spawn_appends_system_prompt(tmp_path):
 
 
 def test_resume_spawn_appends_system_prompt(tmp_path):
-    cmd, _env, _cwd = _mk(True, tmp_path / "agent" / ".claude").build_spawn_command()
+    spawn = _mk(True, tmp_path / "agent" / ".claude")
+    cmd, _env, _cwd = spawn.build_spawn_command()
     assert "--resume" in cmd
     assert "--append-system-prompt-file" in cmd
-    prompt_file = Path(cmd[cmd.index("--append-system-prompt-file") + 1])
-    assert "AGENT IDENTITY BLOCK" in prompt_file.read_text()
+    assert "AGENT IDENTITY BLOCK" in spawn.prompt_file.read_text()

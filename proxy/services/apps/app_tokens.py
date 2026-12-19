@@ -1,4 +1,4 @@
-"""Signed claims for apps (APPS.md "Viewer identity"): the proxy mints, an
+"""Signed claims for apps: the proxy mints, an
 app may verify, nobody else can mint.
 
 One Ed25519 key per app row, derived from the platform's JWT secret with
@@ -28,13 +28,13 @@ PURPOSE_LAUNCH = "app_launch"
 PURPOSE_CALLER = "app_caller"
 PURPOSES = frozenset({PURPOSE_VIEWER, PURPOSE_LAUNCH, PURPOSE_CALLER})
 
-# A caller claim's ``principal`` for an agent's session calling an app
-# (APPS.md "Agents call apps"), and for a handler's wake in flight — a word
+# A caller claim's ``principal`` for an agent's session calling an app,
+# and for a handler's wake in flight — a word
 # of the claim, not the agent scope it shares a spelling with.
 PRINCIPAL_AGENT = "agent"
 PRINCIPAL_PLATFORM = "platform"
-# A session of an agent a share placed the app in (SHARING.md "Agents use a
-# placed app"): a word of its own, so code that takes ``agent`` for the
+# A session of an agent a share placed the app in:
+# a word of its own, so code that takes ``agent`` for the
 # app's own agent never takes a placed agent's session for it.
 PRINCIPAL_PLACEMENT = "placement"
 # An outside person: a visitor of a shared link (a viewer claim with its

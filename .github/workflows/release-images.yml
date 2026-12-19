@@ -2,7 +2,8 @@ name: release-images
 
 # Build the platform images and push them to GHCR. Self-hosted installs on the
 # Docker-Compose topology PULL these tags (docker-compose.yml pins
-# ghcr.io/otodock/otodock-proxy + otodock-file-tools at OTODOCK_VERSION);
+# ghcr.io/otodock/otodock-proxy, otodock-file-tools, otodock-phone and
+# otodock-render at OTODOCK_VERSION);
 # contributors build from source via docker-compose.build.yml instead.
 #
 # The version tag is read from VERSIONS.md (OTODOCK_VERSION) — the single
@@ -64,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [otodock-proxy, otodock-file-tools, otodock-phone]
+        image: [otodock-proxy, otodock-file-tools, otodock-phone, otodock-render]
         platform: [linux/amd64, linux/arm64]
         include:
           # Merged into the combinations above (matching `image` key), so each
@@ -78,6 +79,9 @@ jobs:
           - image: otodock-phone
             context: .
             dockerfile: phone/Dockerfile
+          - image: otodock-render
+            context: render-browser
+            dockerfile: render-browser/Dockerfile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,7 +164,8 @@ jobs:
     # Start the images each platform built, by digest, before any tag exists:
     # a Postgres, the proxy until /health answers (the image carries the
     # bundled MCP venvs, a first boot builds none), the phone service against
-    # that proxy, the file tools (scripts/image-boot-check.sh). Each
+    # that proxy, the file tools, the render browser behind its wall
+    # (scripts/image-boot-check.sh). Each
     # architecture boots on its own native runner, as it was built.
     if: github.repository == 'OtoDock/oto-dock'
     needs: [build]
@@ -205,7 +210,8 @@ jobs:
             d="$(ls "$DIGESTS/digests-$1-$PLATFORM_PAIR")"
             echo "ghcr.io/otodock/$1@sha256:$d"
           }
-          bash scripts/image-boot-check.sh "$(ref otodock-proxy)" "$(ref otodock-file-tools)" "$(ref otodock-phone)"
+          bash scripts/image-boot-check.sh "$(ref otodock-proxy)" "$(ref otodock-file-tools)" "$(ref otodock-phone)" \
+            "$(ref otodock-render)"
 
   merge:
     # Assemble one manifest list per image from the per-platform digests and
@@ -217,7 +223,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [otodock-proxy, otodock-file-tools, otodock-phone]
+        image: [otodock-proxy, otodock-file-tools, otodock-phone, otodock-render]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -340,7 +346,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [otodock-proxy, otodock-file-tools, otodock-phone]
+        image: [otodock-proxy, otodock-file-tools, otodock-phone, otodock-render]
     steps:
       - name: Download the list digest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

@@ -43,6 +43,20 @@ def pinned_clock(monkeypatch):
     return clock
 
 
+@pytest.fixture
+def real_clock():
+    """The pull's stall clock is the real one: for a test of the stall itself."""
+
+
+@pytest.fixture(autouse=True)
+def _stall_clock(request):
+    """Every pull here runs on a stall clock the test alone moves, so a loaded
+    box never reads as a stalled link; a test of the stall asks for
+    ``real_clock``."""
+    if "real_clock" not in request.fixturenames:
+        request.getfixturevalue("pinned_clock")
+
+
 def _partials(dest: Path) -> list[Path]:
     """The staging files a pull into ``dest`` left beside it."""
     return sorted(dest.parent.glob(f".{dest.name}.*.partial"))
@@ -54,12 +68,25 @@ class _FakeConn:
 
     def __init__(self):
         self.sent: list[dict] = []
+        self.grew = asyncio.Event()
 
     async def enqueue_send(self, msg: dict) -> None:
         self.sent.append(msg)
+        self.grew.set()
 
     def enqueue_send_nowait(self, msg, *, bulk=False):
         self.sent.append(msg)
+        self.grew.set()
+
+
+async def _until_sent(conn: _FakeConn, n: int, kind: str = "") -> list[dict]:
+    """The messages of ``kind`` (any) once the connection sent ``n`` of them."""
+    while True:
+        sent = [m for m in conn.sent if not kind or m.get("type") == kind]
+        if len(sent) >= n:
+            return sent
+        conn.grew.clear()
+        await conn.grew.wait()
 
 
 def _chunk(rid, idx, total, data, *, last_hash=""):
@@ -83,15 +110,8 @@ async def _start_pull(mgr, conn, dest, *, stall_s=2.0, hash_out=None):
             agent_slug="agent-1", stall_s=stall_s, hash_out=hash_out,
         )
     )
-    # Let pull_file_to_path open its root (a worker thread) and run up to
-    # its `await wait_for(future)`.
-    pulls: list = []
-    for _ in range(400):
-        pulls = [m for m in conn.sent if m.get("type") == "file_pull"]
-        if len(pulls) > before:
-            break
-        await asyncio.sleep(0.005)
-    rid = pulls[-1]["request_id"]
+    # pull_file_to_path opens its root (a worker thread), then sends.
+    rid = (await _until_sent(conn, before + 1, "file_pull"))[-1]["request_id"]
     return task, rid, mgr._pending_pulls[rid]
 
 
@@ -115,7 +135,7 @@ async def test_multi_chunk_reassembles(tmp_path):
                        last_hash=f"sha256:{h.hexdigest()}" if is_last else ""),
         )
 
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == data
     assert _partials(dest) == []
     assert rid not in mgr._pending_pulls
@@ -140,16 +160,13 @@ async def test_the_progress_callback_hears_each_chunk_and_never_stops_the_pull(t
     task = asyncio.create_task(mgr.pull_file_to_path(
         "m1", PathRef("agent_tree", "workspace/x.bin"), dest, agent_slug="agent-1",
         stall_s=2.0, max_bytes=len(data), progress_cb=progress))
-    for _ in range(400):
-        if any(m.get("type") == "file_pull" for m in conn.sent):
-            break
-        await asyncio.sleep(0.005)
+    await _until_sent(conn, 1, "file_pull")
     rid = conn.sent[-1]["request_id"]
     st = mgr._pending_pulls[rid]
     mgr._on_pull_chunk(st, _chunk(rid, 0, 2, data[:1000]))
     mgr._on_pull_chunk(st, _chunk(rid, 1, 2, data[1000:],
                                   last_hash=f"sha256:{hashlib.sha256(data).hexdigest()}"))
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert seen == [(1000, 2000), (2000, 2000)]
     assert dest.read_bytes() == data
 
@@ -170,7 +187,9 @@ async def test_a_committed_pull_hands_back_the_hash_of_the_file_it_wrote(tmp_pat
         h.update(part)
         mgr._on_pull_chunk(st, _chunk(rid, i, 2, part,
                                       last_hash=f"sha256:{h.hexdigest()}" if i else ""))
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
+    wrote = got.pop("wrote")
+    assert (wrote.st_ino, wrote.st_mtime_ns) == (dest.stat().st_ino, dest.stat().st_mtime_ns)
     assert got == {"hash": "sha256:" + hashlib.sha256(dest.read_bytes()).hexdigest(),
                    "size": len(data)}
 
@@ -183,7 +202,7 @@ async def test_a_failed_pull_hands_back_no_hash(tmp_path):
     got: dict = {}
     task, rid, st = await _start_pull(mgr, conn, tmp_path / "out.bin", hash_out=got)
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, b"data", last_hash="sha256:deadbeef"))
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert got == {}
 
 
@@ -199,7 +218,7 @@ async def test_single_chunk_success(tmp_path):
     h = hashlib.sha256(data)
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, data, last_hash=f"sha256:{h.hexdigest()}"))
 
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == data
 
 
@@ -214,7 +233,7 @@ async def test_empty_file(tmp_path):
     h = hashlib.sha256(b"")
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, b"", last_hash=f"sha256:{h.hexdigest()}"))
 
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == b""
 
 
@@ -228,7 +247,7 @@ async def test_hash_mismatch_fails_and_cleans(tmp_path):
     task, rid, st = await _start_pull(mgr, conn, dest)
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, b"data", last_hash="sha256:deadbeef"))
 
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert not dest.exists()
     assert _partials(dest) == []
 
@@ -243,7 +262,7 @@ async def test_error_response_fails(tmp_path):
     task, rid, st = await _start_pull(mgr, conn, dest)
     mgr._on_pull_chunk(st, {"request_id": rid, "path": "x", "error": "File not found"})
 
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert not dest.exists()
     assert _partials(dest) == []
 
@@ -259,7 +278,7 @@ async def test_a_missing_path_is_logged_at_debug_other_failures_warn(tmp_path, c
     task, rid, st = await _start_pull(mgr, conn, tmp_path / "out.bin")
     with caplog.at_level("DEBUG"):
         mgr._on_pull_chunk(st, {"request_id": rid, "path": "x", "error": error})
-        assert await asyncio.wait_for(task, timeout=5.0) is False
+        assert await task is False
     rows = [r for r in caplog.records if "file pull failed" in r.getMessage()]
     assert [r.levelname for r in rows] == [level]
 
@@ -278,7 +297,7 @@ async def test_size_cap_fails(tmp_path, monkeypatch):
     # 20 bytes > 10-byte cap → reject before writing a finished file.
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, b"X" * 20, last_hash="sha256:whatever"))
 
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert not dest.exists()
     assert _partials(dest) == []
 
@@ -293,15 +312,12 @@ async def test_the_callers_cap_fails_before_the_bytes_land(tmp_path):
         "m1", PathRef("agent_tree", "workspace/x.bin"), dest,
         agent_slug="agent-1", stall_s=2.0, max_bytes=8,
     ))
-    for _ in range(400):
-        if any(m.get("type") == "file_pull" for m in conn.sent):
-            break
-        await asyncio.sleep(0.005)
+    await _until_sent(conn, 1, "file_pull")
     rid = next(m["request_id"] for m in conn.sent if m.get("type") == "file_pull")
     st = mgr._pending_pulls[rid]
     mgr._on_pull_chunk(st, _chunk(rid, 0, 2, b"X" * 6))
     mgr._on_pull_chunk(st, _chunk(rid, 1, 2, b"X" * 6, last_hash="sha256:whatever"))
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert not dest.exists()
     assert _partials(dest) == []
 
@@ -322,23 +338,20 @@ async def test_the_callers_cap_at_every_edge(tmp_path, cap, chunks, landed):
         "m1", PathRef("agent_tree", "workspace/x.bin"), dest,
         agent_slug="agent-1", stall_s=2.0, max_bytes=cap,
     ))
-    for _ in range(400):
-        if any(m.get("type") == "file_pull" for m in conn.sent):
-            break
-        await asyncio.sleep(0.005)
+    await _until_sent(conn, 1, "file_pull")
     rid = next(m["request_id"] for m in conn.sent if m.get("type") == "file_pull")
     st = mgr._pending_pulls[rid]
     digest = f"sha256:{hashlib.sha256(b''.join(chunks)).hexdigest()}"
     for i, data in enumerate(chunks):
         last = i == len(chunks) - 1
         mgr._on_pull_chunk(st, _chunk(rid, i, len(chunks), data, last_hash=digest if last else ""))
-    assert await asyncio.wait_for(task, timeout=5.0) is landed
+    assert await task is landed
     assert dest.exists() is landed
     assert _partials(dest) == []
 
 
 @pytest.mark.asyncio
-async def test_a_stall_cleans_partial(tmp_path):
+async def test_a_stall_cleans_partial(tmp_path, real_clock):
     mgr = SatelliteConnectionManager()
     conn = _FakeConn()
     mgr._connections["m1"] = conn
@@ -349,14 +362,14 @@ async def test_a_stall_cleans_partial(tmp_path):
     mgr._on_pull_chunk(st, _chunk(rid, 0, 2, b"partial-data"))
     assert len(_partials(dest)) == 1  # partial opened mid-stream
 
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert not dest.exists()
     assert _partials(dest) == []
     assert rid not in mgr._pending_pulls
 
 
 @pytest.mark.asyncio
-async def test_a_pull_arriving_steadily_past_the_stall_succeeds(tmp_path):
+async def test_a_pull_arriving_steadily_past_the_stall_succeeds(tmp_path, real_clock):
     """The old overall deadline is gone: chunks that keep coming keep the
     pull alive however long it runs."""
     mgr = SatelliteConnectionManager()
@@ -372,12 +385,12 @@ async def test_a_pull_arriving_steadily_past_the_stall_succeeds(tmp_path):
         last = i == len(parts) - 1
         await mgr.handle_message("m1", {"type": "file_content", **_chunk(
             rid, i, len(parts), part, last_hash=f"sha256:{h.hexdigest()}" if last else "")})
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == b"".join(parts)
 
 
 @pytest.mark.asyncio
-async def test_a_pull_waiting_behind_another_pull_is_not_stalled(tmp_path):
+async def test_a_pull_waiting_behind_another_pull_is_not_stalled(tmp_path, real_clock):
     """Below 0.5.137 a satellite sends one pull whole before the next one's
     first chunk: the second pull waits past its stall while the link moves,
     and still succeeds."""
@@ -388,8 +401,7 @@ async def test_a_pull_waiting_behind_another_pull_is_not_stalled(tmp_path):
     second = asyncio.create_task(mgr.pull_file_to_path(
         "m1", PathRef("agent_tree", "workspace/y.bin"), tmp_path / "b.bin",
         agent_slug="agent-1", stall_s=0.5))
-    while len(conn.sent) < 2:  # noqa: ASYNC110  # a fake connection's sent list: the fake has no event
-        await asyncio.sleep(0.005)
+    await _until_sent(conn, 2)
     rid2 = conn.sent[1]["request_id"]
     h = hashlib.sha256()
     for i in range(8):                # the first file, 0.96 s
@@ -400,8 +412,8 @@ async def test_a_pull_waiting_behind_another_pull_is_not_stalled(tmp_path):
     assert not second.done()
     await mgr.handle_message("m1", {"type": "file_content", **_chunk(
         rid2, 0, 1, b"b", last_hash=f"sha256:{hashlib.sha256(b'b').hexdigest()}")})
-    assert await asyncio.wait_for(first, timeout=5.0) is True
-    assert await asyncio.wait_for(second, timeout=5.0) is True
+    assert await first is True
+    assert await second is True
 
 
 @pytest.mark.asyncio
@@ -420,14 +432,11 @@ async def test_a_pull_whose_connection_was_replaced_meanwhile_goes_out_on_the_ne
     task = asyncio.create_task(mgr.pull_file_to_path(
         "m1", PathRef("agent_tree", "workspace/x.bin"), tmp_path / "out.bin",
         agent_slug="agent-1"))
-    for _ in range(400):
-        if new.sent:
-            break
-        await asyncio.sleep(0.005)
+    await _until_sent(new, 1)
     assert conn.sent == [] and [m["type"] for m in new.sent] == ["file_pull"]
     rid = new.sent[0]["request_id"]
     mgr._on_pull_chunk(mgr._pending_pulls[rid], {"request_id": rid, "error": "File not found"})
-    assert await asyncio.wait_for(task, timeout=2.0) is False
+    assert await task is False
     assert mgr._pending_pulls == {}
 
 
@@ -445,7 +454,7 @@ async def test_a_deregister_leaves_a_complete_pull_to_its_waiter(tmp_path):
                                   last_hash=f"sha256:{hashlib.sha256(data).hexdigest()}"))
     with patch("storage.remote_store.update_machine_status"):
         await mgr.deregister("m1")     # before the waiter resumed
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == data
 
 
@@ -486,12 +495,9 @@ async def test_a_link_at_a_parent_never_carries_the_pull_outside_the_tree(tmp_pa
     mgr._connections["m1"] = conn
     dest = agents / "agent-1" / "workspace" / "x.bin"
     data = b"Q" * 10
-    ok = await asyncio.wait_for(
-        mgr.pull_file_to_path(
-            "m1", PathRef("agent_tree", "workspace/x.bin"), dest,
-            agent_slug="agent-1", stall_s=2.0,
-        ),
-        timeout=2.0,
+    ok = await mgr.pull_file_to_path(
+        "m1", PathRef("agent_tree", "workspace/x.bin"), dest,
+        agent_slug="agent-1", stall_s=2.0,
     )
     assert ok is False
     assert conn.sent == []
@@ -523,7 +529,7 @@ async def test_nothing_planted_beside_the_destination_is_written_into(tmp_path, 
     task, rid, st = await _start_pull(mgr, conn, dest)
     h = hashlib.sha256(data)
     mgr._on_pull_chunk(st, _chunk(rid, 0, 1, data, last_hash=f"sha256:{h.hexdigest()}"))
-    assert await asyncio.wait_for(task, timeout=5.0) is True
+    assert await task is True
     assert dest.read_bytes() == data
     assert target.read_bytes() == b"keep" and other.read_bytes() == b"theirs"
     assert _partials(dest) == []
@@ -544,8 +550,8 @@ async def test_two_pulls_into_one_destination_never_share_a_staging_file(tmp_pat
     for st, rid, part in ((s1, r1, b"one-"), (s2, r2, b"two-")):
         h = hashlib.sha256(part + b"end")
         mgr._on_pull_chunk(st, _chunk(rid, 1, 2, b"end", last_hash=f"sha256:{h.hexdigest()}"))
-    assert await asyncio.wait_for(t1, timeout=5.0) is True
-    assert await asyncio.wait_for(t2, timeout=5.0) is True
+    assert await t1 is True
+    assert await t2 is True
     # Whichever commit ran last, the file is one whole pull, never a mix.
     assert dest.read_bytes() in (b"one-end", b"two-end")
     assert _partials(dest) == []
@@ -557,7 +563,7 @@ async def test_only_a_platform_copy_primes_the_sync_hash_cache(tmp_path, monkeyp
     agents, _ = _agents_tree(tmp_path, monkeypatch)
     (agents / "agent-1" / "workspace").mkdir()
     primed: list = []
-    monkeypatch.setattr(file_sync, "prime_hash_cache", lambda p, h: primed.append(p))
+    monkeypatch.setattr(file_sync.HASHES, "prime", lambda p, h, wrote: primed.append(p))
     mgr = SatelliteConnectionManager()
     conn = _FakeConn()
     mgr._connections["m1"] = conn
@@ -566,7 +572,7 @@ async def test_only_a_platform_copy_primes_the_sync_hash_cache(tmp_path, monkeyp
     for dest in (agents / "agent-1" / "workspace" / "x.bin", tmp_path / "snapshot" / "x.bin"):
         task, rid, st = await _start_pull(mgr, conn, dest)
         mgr._on_pull_chunk(st, _chunk(rid, 0, 1, data, last_hash=digest))
-        assert await asyncio.wait_for(task, timeout=5.0) is True
+        assert await task is True
     assert primed == [agents / "agent-1" / "workspace" / "x.bin"]
 
 
@@ -599,7 +605,7 @@ async def test_a_pull_cancelled_while_its_root_opens_closes_it(tmp_path, monkeyp
     assert not task.done()            # waiting for the thread, not gone
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=5.0)
+        await task
     assert opened and (tmp_path / "d").is_dir()
     with pytest.raises(OSError):
         os.fstat(opened[0])
@@ -671,7 +677,7 @@ async def test_a_caller_cancelled_during_the_commit_waits_for_the_job(tmp_path, 
     assert not task.done() and st.abandoned      # waiting for the job, not gone
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=5.0)
+        await task
     assert ran == [False]
     assert not dest.exists() and _partials(dest) == []
 
@@ -686,12 +692,12 @@ def _cancels(conn):
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_pull_is_cancelled_on_the_satellite(tmp_path):
+async def test_a_stalled_pull_is_cancelled_on_the_satellite(tmp_path, real_clock):
     mgr = SatelliteConnectionManager()
     conn = _FakeConn()
     mgr._connections["m1"] = conn
     task, rid, st = await _start_pull(mgr, conn, tmp_path / "out.bin", stall_s=0.1)
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert _cancels(conn) == [{"type": "file_pull_cancel", "request_id": rid}]
 
 
@@ -709,7 +715,7 @@ async def test_a_pull_its_caller_left_is_cancelled_and_a_proxy_refusal_too(tmp_p
     monkeypatch.setattr("core.remote.file_sync.MAX_FILE_SIZE", 4)
     task, rid2, st = await _start_pull(mgr, conn, tmp_path / "b.bin")
     mgr._on_pull_chunk(st, _chunk(rid2, 0, 2, b"too large"))
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert [m["request_id"] for m in _cancels(conn)] == [rid, rid2]
 
 
@@ -720,19 +726,19 @@ async def test_a_pull_the_satellite_ended_gets_no_cancel(tmp_path):
     mgr._connections["m1"] = conn
     task, rid, st = await _start_pull(mgr, conn, tmp_path / "a.bin")
     mgr._on_pull_chunk(st, {"request_id": rid, "error": "File not found"})
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert _cancels(conn) == []
 
 
 @pytest.mark.asyncio
-async def test_a_pull_whose_connection_was_replaced_sends_no_cancel(tmp_path):
+async def test_a_pull_whose_connection_was_replaced_sends_no_cancel(tmp_path, real_clock):
     mgr = SatelliteConnectionManager()
     conn = _FakeConn()
     mgr._connections["m1"] = conn
     task, rid, st = await _start_pull(mgr, conn, tmp_path / "a.bin", stall_s=0.2)
     new = _FakeConn()
     mgr._connections["m1"] = new          # replaced: the old socket answers nothing
-    assert await asyncio.wait_for(task, timeout=5.0) is False
+    assert await task is False
     assert _cancels(conn) == [] and _cancels(new) == []
 
 
@@ -781,7 +787,7 @@ async def test_a_caller_that_leaves_during_the_commit_leaves_no_partial(tmp_path
     assert not task.done() and st.abandoned   # waiting for the job, not gone
     gate.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=5.0)
+        await task
     assert st.rootfd == -1 and st.abandoned
     assert not dest.exists()
     assert _partials(dest) == []

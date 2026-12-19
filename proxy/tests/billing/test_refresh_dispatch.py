@@ -1,4 +1,4 @@
-"""The rotation chokepoint after phase 3c-ii: the vendor call is the ENGINE's
+"""The rotation chokepoint: the vendor call is the ENGINE's
 (``ExecutionLayer.refresh_oauth``), the policy around it is the pool's.
 
 Pinned here: the pool persists the adapter's record with the platform's own

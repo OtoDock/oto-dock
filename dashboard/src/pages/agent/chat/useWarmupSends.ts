@@ -11,7 +11,7 @@
  * did.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react'
-import { mintQueueId, type WireImage } from '../../../hooks/useDashboardWs'
+import { mintQueueId, type WireImage } from '../../../hooks/dashboardWs/sends'
 import type { QueuedMessage } from '../../../store/types'
 
 // `folder` rides along so a handed-back folder chip stays a folder.

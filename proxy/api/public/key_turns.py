@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException
 
 from auth.providers import UserContext, acting_role_of
-from core import drain, placement
+from core import drain, placement, work_gate
 from core.background import spawn
 from core.permission_modes import ASK_MODE, JUDGE_MODE, PLAN_MODE
 from core.session import key_rows, session_kind, session_manager
@@ -44,9 +44,8 @@ RUNNING = "running"
 NO_ANSWER = "no_answer"
 NOT_SENT = "not_sent"
 
-BUSY = ("Someone is using this chat right now (a turn runs, a message waits, "
-        "or the chat is being opened). Try again when it is free.")
-BACKGROUND_BUSY = ("The chat's last turn started work that is still running. "
+BUSY = "Someone is using this chat right now. Try again when it is free."
+BACKGROUND_BUSY = ("The chat's last reply started work that is still running. "
                    "Send the message again when it ends.")
 UPDATING = "OtoDock is updating. Send the request again in a few minutes."
 #: What a request refused for an update is told to wait before it comes again.
@@ -59,8 +58,8 @@ ASKING_MODES = frozenset({ASK_MODE, PLAN_MODE})
 UNASKED_CHAT = ("This chat runs steps without asking you. This key was not made to run "
                 "without asking.")
 OTHER_CHAT = "This request id was used for a message in another chat. Use a new request id."
-NOT_SENT_DETAIL = ("The message was not sent. The chat could not start a turn now: a person "
-                   "took it meanwhile, or the agent has no AI engine you can use here.")
+NOT_SENT_DETAIL = ("The message was not sent. Someone took the chat meanwhile, or the agent "
+                   "has no AI engine you can use here.")
 
 
 @dataclass
@@ -110,7 +109,7 @@ def reachable_chat(u: UserContext, chat: dict | None) -> bool:
     if not chat or not reaches(u, chat.get("agent") or ""):
         return False
     owner = chat.get("user_sub") or ""
-    if session_kind.of_chat(chat) is not session_kind.DASHBOARD or _vis.is_phone_chat_owner(owner):
+    if not _vis.runs_as_chat(chat):
         return False
     if owner != u.sub and not _vis.is_shared_chat_owner(owner):
         return False
@@ -153,24 +152,25 @@ def chat_mode(chat: dict) -> str:
     return chat_rebuild.chat_mode(chat)
 
 
-def _taken(chat_id: str) -> bool:
-    """Someone other than a key holds the chat: a turn or its start, a
-    message waiting in its queue, a live terminal, its deletion. No await."""
-    from core.events import input_queue
-    from core.events.stream_pump import _active_pumps
-    from core.session import interactive_session, warmup_registry
-    pump = _active_pumps.get(chat_id)
-    return bool((pump is not None and not pump.is_done)
-                or input_queue.is_claimed(chat_id) or bool(input_queue.peek(chat_id))
-                or warmup_registry.get(chat_id) is not None
-                or interactive_session.find_live_for_chat(chat_id) is not None
-                or input_queue.deleting(chat_id))
+def _taken(chat: dict) -> bool:
+    """Someone other than a key holds the chat (its row): a key joins nobody's
+    queue and no person's terminal. The key's own hold is left out. No await."""
+    from core.session import key_rows, turn_holder as th
+    return bool(th.taken(chat, (th.TURN, th.CLAIM, th.WAITING, th.WARMING, th.TERMINAL, th.DELETING),
+                         leave_out={("key", key_rows.held_person(chat.get("id") or ""))}))
 
 
-def busy(chat_id: str) -> bool:
-    """The chat is taken, or another key turn holds it. No await: read
-    with the claim it guards."""
-    return chat_id in _held_chats or _taken(chat_id)
+def busy(chat: dict) -> bool:
+    """The chat (its row) is taken, or another key turn holds it. No await:
+    read with the claim it guards."""
+    return (chat.get("id") or "") in _held_chats or _taken(chat)
+
+
+async def _busy_sentence(chat: dict, sub: str) -> str:
+    """Why a taken chat takes no key turn now: the sentence that names whose
+    turn runs on a shared chat, else ``BUSY``."""
+    from core.session import turn_holder
+    return turn_holder.key_refusal(await turn_holder.holder(chat), sub) or BUSY
 
 
 async def _budget_refusal(u: UserContext, chat: dict) -> str:
@@ -210,13 +210,6 @@ def feeds_allow_memory(chat_id: str) -> bool:
     return chat_id not in asking if chat_id else not asking
 
 
-def _sender_facts(sub: str, sid: str) -> tuple[str, str | None]:
-    """The sender's username and the session's payer (``spender.session_payer``),
-    as one job."""
-    from core.config import spender
-    return task_store.get_username_by_sub(sub) or "", spender.session_payer(sid)
-
-
 async def _session_ready(u: UserContext, chat: dict, mode: str) -> None:
     """A live session of the chat that does not run as this person, in the
     chat's mode, as a chat turn, is closed: the ladder then starts one that
@@ -228,8 +221,7 @@ async def _session_ready(u: UserContext, chat: dict, mode: str) -> None:
     Never under a turn, and never under work the last turn left running: the
     reads here take a moment, so the chat is read again right before the
     close (409 when someone took it meanwhile or that work still runs)."""
-    from core.session import session_state
-    from core.session.session_delivery import chat_layer
+    from core.session import chat_rebuild, session_manager, session_state
     _asking_chats.intersection_update(_held_chats)
     if u.api_key_runs_unasked:
         _asking_chats.discard(chat.get("id") or "")
@@ -238,14 +230,13 @@ async def _session_ready(u: UserContext, chat: dict, mode: str) -> None:
     sid = chat.get("session_id") or ""
     if not sid:
         return
-    layer = await chat_layer(chat)
-    if layer is None or not await layer.is_session_alive(sid):
-        return
-    username, payer = await run_db(_sender_facts, u.sub, sid)
-    warmed = session_state.get_session_security(sid)
+    live = session_manager.live_session(sid)
+    if live is None or (live.linked and not await live.layer.is_session_alive(sid)):
+        return      # an ended one is started again, as its sender
     from core.config import spender
-    serves = (warmed is not None and (warmed.username or "") == username
-              and spender.serves_payer(payer, spender.Spender(u.sub, "chat")))
+    facts = await run_db(spender.serving_facts, sid, u.sub)
+    warmed = session_state.get_session_security(sid)
+    serves = spender.session_serves(sid, chat, u.sub, facts)
     recorded = session_state.recorded_session_mode(sid)
     kind = session_state.get_session_client_type(sid)
     allows = not u.api_key_runs_unasked and session_state.remembers_tool_allows(sid)
@@ -255,14 +246,22 @@ async def _session_ready(u: UserContext, chat: dict, mode: str) -> None:
     # From this read to the close: no await. Work the last turn left running
     # dies with its session, whatever the reason for the close.
     from core.session import background_leash
-    if _taken(chat.get("id") or ""):
+    if _taken(chat):
         raise HTTPException(409, BUSY)
-    if background_leash.background_pending_count(sid):
+    if background_leash.holds_session(sid):
         raise HTTPException(409, BACKGROUND_BUSY)
+    live = session_manager.live_session(sid)
+    if live is None:
+        return
+    if not live.linked:
+        # Its machine is away: what it runs is kept, and it is never ridden.
+        raise HTTPException(409, BUSY)
     logger.info("key turn: the session of chat=%s is closed to run as its sender "
                 "(serves=%s mode=%s kind=%s remembered_allows=%s browser_token=%s)",
                 (chat.get("id") or "")[:8], serves, recorded, kind, allows, token)
-    await layer.close_session(sid)
+    await chat_rebuild.close_chat_session(
+        {"id": chat.get("id") or "", "session_id": sid}, reason="key turn", require_idle=False, lock=False,
+        headless_only=True, drop_away=True)
 
 
 def _holds_a_token_a_key_may_not_use(sid: str, warmed) -> bool:
@@ -291,17 +290,19 @@ async def _give_back_the_device(chat_id: str, sid: str) -> None:
     without). Not under a person who took the chat meanwhile, and not while
     background work the turn started still runs: that work stays the key's
     (``key_rows``) until the session closes."""
-    from core.session import background_leash
-    from core.session.session_manager import find_layer_for_session
-    if not _has_device_grants(sid):
+    from core.session import background_leash, chat_rebuild, session_manager
+    if not _has_device_grants(sid) or session_manager.live_session(sid) is None:
         return
-    layer = find_layer_for_session(sid)
-    if layer is None or _taken(chat_id) or background_leash.background_pending_count(sid):
+    # The one answer reads a row's id and session alone: the session this turn
+    # ran on is the one a card would wait on, and the one this closes.
+    if _taken({"id": chat_id, "session_id": sid}) or background_leash.holds_session(sid):
         return
     logger.info("key turn on chat=%s: its session %s closes, its machine's device tools "
                 "are its person's", chat_id[:8], sid[:8])
     try:
-        await layer.close_session(sid)
+        await chat_rebuild.close_chat_session(
+            {"id": chat_id, "session_id": sid}, reason="key turn's device", require_idle=False, lock=False,
+            headless_only=True, drop_away=True)
     except Exception:  # noqa: BLE001  # the turn ended: a failed close is the reaper's
         logger.warning("key turn on chat=%s: its session was not closed", chat_id[:8], exc_info=True)
 
@@ -400,6 +401,8 @@ async def send(u: UserContext, chat: dict, text: str, *, request_id: str, wait_s
     refusal = await _budget_refusal(u, chat)
     if refusal:
         raise HTTPException(403, refusal)
+    if refused := work_gate.refusal(chat.get("agent") or ""):
+        raise HTTPException(503, refused)
     if await run_db(session_manager.no_compute_for, chat):
         # Nothing can run the turn now: said before any row is written, so
         # the caller sends the same request again. While the platform holds
@@ -416,12 +419,12 @@ async def send(u: UserContext, chat: dict, text: str, *, request_id: str, wait_s
         # The platform holds new work for an update. A request sent before
         # it is answered above, or from its rows once the platform is back.
         raise HTTPException(503, drain.refusal(UPDATING), headers={"Retry-After": str(UPDATING_RETRY_S)})
-    if busy(cid):
-        raise HTTPException(409, BUSY)
+    if busy(chat):
+        raise HTTPException(409, await _busy_sentence(chat, u.sub))
     turn = KeyTurn(key_id=u.api_key_id, request_id=request_id, chat_id=cid)
     _turns[(u.api_key_id, request_id)] = turn
     _held_chats.add(cid)
-    key_rows.hold(cid, request_id)
+    key_rows.hold(cid, request_id, u.sub)
     try:
         prior = await run_db(api_key_store.claim_key_request, u.api_key_id, request_id, cid)
         if prior is not None and not prior.get("message_id") and await run_db(
@@ -536,7 +539,7 @@ async def _deliver(u: UserContext, chat: dict, text: str, turn: KeyTurn, *, role
         row = await run_db(task_store.get_chat, cid) if outcome.path != "none" else None
         turn.session_id = (row or {}).get("session_id") or outcome.session_id or turn.session_id
 
-    key_rows.hold(cid, turn.request_id)
+    key_rows.hold(cid, turn.request_id, u.sub)
     outcome = DeliveryOutcome("none", chat_id=cid)
     try:
         outcome = await chat_rebuild.rebuild_and_resume(

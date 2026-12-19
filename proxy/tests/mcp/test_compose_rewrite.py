@@ -9,6 +9,7 @@ Run standalone (one file at a time — concurrent pytest deadlocks on schema-ini
     proxy/venv/bin/python -m pytest tests/mcp/test_compose_rewrite.py -x
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -202,7 +203,7 @@ def test_ensure_t2_rewrites_then_idempotent(tmp_path, monkeypatch):
 def test_ensure_t2_raises_without_image(tmp_path, monkeypatch):
     monkeypatch.setattr(deployment, "in_docker_compose", lambda: True)
     m = _manifest(tmp_path, image="")
-    with pytest.raises(ValueError, match="no pre-built image"):
+    with pytest.raises(ValueError, match="no ready-made image"):
         compose_rewrite.ensure_pull_compose(m)
 
 
@@ -1018,3 +1019,174 @@ def test_a_docker_tool_gets_its_oom_score_and_can_only_raise_it(declared, expect
 def test_a_non_numeric_oom_score_is_replaced():
     data = {"services": {"m": {"build": ".", "oom_score_adj": "low"}}}
     assert _transform(data, service_name="m", mcp_name="m")["services"]["m"]["oom_score_adj"] == 500
+
+
+# ---------------------------------------------------------------------------
+# Each tool on its own network, and no tool answering to another's name
+# ---------------------------------------------------------------------------
+
+def _installed(monkeypatch, *tools):
+    """The tools the registry holds, their folders under the tool folders."""
+    from services.mcp import mcp_registry
+    monkeypatch.setattr(mcp_registry, "get_all_manifests", lambda: {t.name: t for t in tools})
+    monkeypatch.setattr(config, "MCPS_DIR", Path(tools[0].mcp_dir).parent)
+
+
+def _two_services(tmp_path, name: str, helper: str, *, service_name: str | None = None):
+    folder = tmp_path / name
+    folder.mkdir()
+    compose = {"services": {name: {"image": f"ghcr.io/otodock/{name}:1"}, helper: {"image": "redis:7"}}}
+    return _pull_manifest(folder, compose, name=name, service_name=service_name or name)
+
+
+def test_a_docker_tool_joins_only_its_own_network(tmp_path, t2, monkeypatch):
+    """Docker named the platform's container: every service of the tool joins
+    the tool's own network and nothing else, its own service with its name.
+    Where Docker answered that no container is the platform's, the same file
+    names the install's one shared network."""
+    from services.containers import tool_network
+    tool = _two_services(tmp_path, "pages", "cache")
+    _installed(monkeypatch, tool)
+    own = f"otodock-{config.INSTALL_ID}-tool-pages".lower()
+    for answer, network in (("f00d", own), ("", "otodock")):
+        tool_network.reset_for_tests(own=answer)
+        compose_rewrite.ensure_pull_compose(tool)
+        written = yaml.safe_load((tool.mcp_dir / "docker-compose.yml").read_text())
+        assert written["networks"] == {"otodock": {"external": True, "name": network}}
+        assert written["services"]["pages"]["networks"] == {"otodock": {"aliases": ["pages"]}}
+        assert written["services"]["cache"]["networks"] == {"otodock": {}}
+    tool_network.reset_for_tests(own="f00d")
+    compose_rewrite.ensure_pull_compose(tool)
+    assert "name: otodock\n" not in (tool.mcp_dir / "docker-compose.yml").read_text()
+
+
+def test_a_helper_that_names_another_tools_service_is_refused(tmp_path, t2, monkeypatch):
+    browser = _two_services(tmp_path, "browser", "cache")
+    pages = _two_services(tmp_path, "pages", "browser")
+    _installed(monkeypatch, browser, pages)
+    before = (pages.mcp_dir / "docker-compose.yml").read_text()
+    with pytest.raises(ValueError, match=r"^Its helper browser carries the service name of the browser tool\. "
+                                         r"Remove one of the two tools\.$"):
+        compose_rewrite.ensure_pull_compose(pages)
+    assert (pages.mcp_dir / "docker-compose.yml").read_text() == before
+    # An alias or a container name is a name the tool answers to as well.
+    alias = _pull_manifest(tmp_path / "pages", {"services": {
+        "pages": {"image": "x", "container_name": "BROWSER"}}}, name="pages")
+    _installed(monkeypatch, browser, alias)
+    with pytest.raises(ValueError, match="Its service pages carries the service name of the browser tool"):
+        compose_rewrite.ensure_pull_compose(alias)
+
+
+def test_a_host_name_is_judged_as_the_containers_other_names(tmp_path, t2, monkeypatch):
+    """Docker answers to a container's ``hostname:`` on its networks: a
+    platform's name there refuses the tool, and another tool's service name
+    there refuses it at a start and, at an install, both ways."""
+    for svc in ({"build": {"context": "."}, "hostname": "otodock-postgres"},
+                {"build": {"context": "."}, "hostname": "OtoDock-Proxy"}):
+        with pytest.raises(ValueError, match="reserved platform service name"):
+            _transform(_compose_one("camoufox", svc))
+    with pytest.raises(ValueError, match="reserved platform service name"):
+        _transform({"services": {"camoufox": {"build": {"context": "."}},
+                                 "helper": {"image": "x", "hostname": "otodock-postgres"}}})
+    browser = _two_services(tmp_path, "browser", "cache")
+    (tmp_path / "pages").mkdir()
+    pages = _pull_manifest(tmp_path / "pages", {"services": {
+        "pages": {"image": "x"}, "cache": {"image": "redis:7", "hostname": "browser"}}},
+                           name="pages", service_name="pages")
+    _installed(monkeypatch, browser, pages)
+    with pytest.raises(ValueError, match=r"^Its helper cache carries the service name of the browser tool\. "):
+        compose_rewrite.ensure_pull_compose(pages)
+    with pytest.raises(ValueError, match="Its helper cache carries the service name of the browser tool"):
+        compose_rewrite.check_pull_compose(pages)
+    with pytest.raises(ValueError, match=r"^The pages tool's helper cache carries this tool's service name\. "):
+        compose_rewrite.check_pull_compose(browser)
+
+
+def test_a_new_tools_helper_with_an_installed_name_is_refused(tmp_path, t2, monkeypatch):
+    browser = _two_services(tmp_path, "browser", "cache")
+    _installed(monkeypatch, browser)
+    incoming = _two_services(tmp_path, "pages", "browser")
+    with pytest.raises(ValueError, match="Its helper browser carries the service name of the browser tool"):
+        compose_rewrite.check_pull_compose(incoming)
+
+
+def test_a_new_tool_whose_name_a_helper_carries_is_refused(tmp_path, t2, monkeypatch):
+    """The other way round: an installed tool's helper already answers to the
+    name the new tool would be dialled by. A new tool whose name another
+    tool already has is refused too."""
+    pages = _two_services(tmp_path, "pages", "browser")
+    _installed(monkeypatch, pages)
+    incoming = _two_services(tmp_path, "browser", "cache")
+    with pytest.raises(ValueError, match=r"^The pages tool's helper browser carries this tool's service name\. "
+                                         r"Remove one of the two tools\.$"):
+        compose_rewrite.check_pull_compose(incoming)
+    (tmp_path / "other").mkdir()
+    twin = _pull_manifest(tmp_path / "other", {"services": {"pages": {"image": "x"}}}, name="other",
+                          service_name="pages")
+    with pytest.raises(ValueError, match="The pages tool already has the service name pages"):
+        compose_rewrite.check_pull_compose(twin)
+    # An update of an installed tool is never judged against itself.
+    _installed(monkeypatch, pages, incoming)
+    with pytest.raises(ValueError, match="pages tool's helper browser"):
+        compose_rewrite.check_pull_compose(incoming)
+    compose_rewrite.check_pull_compose(_two_services(tmp_path, "notes", "db"))
+
+
+def test_of_an_installed_pair_the_tool_whose_helper_clashes_does_not_start(tmp_path, t2, monkeypatch):
+    """A pair installed before the update: the tool whose helper carries the
+    other's name no longer starts, with the sentence its page shows; the
+    other starts as before."""
+    from services.containers import state
+    from services.mcp import docker_manager
+    browser = _two_services(tmp_path, "browser", "cache")
+    pages = _two_services(tmp_path, "pages", "browser")
+    _installed(monkeypatch, browser, pages)
+    ups: list[str] = []
+    monkeypatch.setattr(docker_manager, "_inject_mcp_env", lambda m: False)
+    monkeypatch.setattr(docker_manager, "_run_compose_streaming", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(docker_manager, "_compose_up", lambda m, args, **k: ups.append(m.name) or True)
+    state.reset_for_tests()
+    assert docker_manager.start_container(pages) is False
+    assert state.plain_cause("pages") == ("Its helper browser carries the service name of the browser tool. "
+                                          "Remove one of the two tools.")
+    assert docker_manager.start_container(browser) is True
+    assert ups == ["browser"]
+    state.reset_for_tests()
+
+
+def test_a_hosted_install_refuses_a_docker_tool_with_no_image_of_its_own(tmp_path, t2, monkeypatch):
+    """Such a tool is no tool the platform drives, so it would stay on the
+    shared network: a hosted install refuses it at its install, with the
+    sentence; a self-hosted install takes it, on the shared network."""
+    from services.containers import tool_network
+    tool = _pull_manifest(tmp_path, {"services": {"camoufox": {"image": "x"}}})
+    tool.server.image = ""
+    _installed(monkeypatch, tool)
+    tool_network.reset_for_tests(own="f00d")
+    compose_rewrite.check_pull_compose(tool)
+    assert tool_network.network_for(tool) == config.OTODOCK_NETWORK
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    with pytest.raises(ValueError, match=r"names no ready-made image of its own in server\.image\. A hosted "
+                                         r"install runs every Docker tool on a network of its own"):
+        compose_rewrite.check_pull_compose(tool)
+    compose_rewrite.check_start(tool)   # an installed one still starts
+
+
+def test_of_three_installed_tools_only_the_one_that_clashes_is_refused(tmp_path, t2, monkeypatch):
+    """The rule on tools the test writes itself: of three installed tools,
+    the one whose helper carries another's service name is refused at its
+    start, and the two others start; a fourth that clashes with none
+    installs."""
+    search = _two_services(tmp_path, "search", "cache")
+    notes = _two_services(tmp_path, "notes", "db")
+    pages = _two_services(tmp_path, "pages", "search")
+    _installed(monkeypatch, search, notes, pages)
+    refused = {}
+    for tool in (search, notes, pages):
+        try:
+            compose_rewrite.check_start(tool)
+        except ValueError as e:
+            refused[tool.name] = str(e)
+    assert refused == {"pages": "Its helper search carries the service name of the search tool. "
+                                "Remove one of the two tools."}
+    compose_rewrite.check_pull_compose(_two_services(tmp_path, "mail", "queue"))

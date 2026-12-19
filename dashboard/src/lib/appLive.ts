@@ -1,6 +1,6 @@
-// In-process pub/sub for the live-app WS frames (MINI-APPS.md "Live apps").
+// In-process pub/sub for the live-app WS frames.
 //
-// useDashboardWs emits here when the server relays an agent's push, a new
+// hooks/dashboardWs/streamFrames emits here when the server relays an agent's push, a new
 // state document, or a request to open an app on this screen. The frames
 // are consumed far from the socket (an AppFrame deep in the overlay, the
 // overlay controller, the app shell's toast), so, like fileUpdates.ts, the

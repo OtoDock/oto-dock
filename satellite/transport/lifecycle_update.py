@@ -11,12 +11,15 @@ loop. ws_client calls these; __main__ and the update tests import them directly.
   * ``_finalize_post_update_state`` resolves the in-flight update after a successful
     auth (the post-auth counterpart to ``__main__._check_post_update_state``).
   * ``claim_update`` / ``release_update`` let one update apply at a time, and never
-    the version already running.
+    the version already running; ``update_settled`` is the sign-in's gate while
+    one applies.
 """
 import asyncio
 import contextlib
 import logging
 import os
+import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +33,9 @@ logger = logging.getLogger("satellite")
 # in the process's exit, and a second frame read before it must not start a
 # second apply over the same folders.
 _applying = False
+#: Set when no update applies here (``release_update``): the sign-in waits on
+#: it (``update_settled``), one event per claim.
+_settled: asyncio.Event | None = None
 
 
 def claim_update(payload: dict) -> str:
@@ -44,14 +50,27 @@ def claim_update(payload: dict) -> str:
         return f"it already runs {target}"
     if _applying:
         return "an update is already being applied"
-    _applying = True
+    global _settled
+    _applying, _settled = True, asyncio.Event()
     return ""
 
 
 def release_update() -> None:
-    """The apply came back without exiting: a later update may apply."""
+    """The apply came back without exiting: a later update may apply, and
+    the program may sign in again."""
     global _applying
     _applying = False
+    if _settled is not None:
+        _settled.set()
+
+
+async def update_settled() -> None:
+    """Returns once no update applies in this process: the program signs in
+    again only then. A sign-in during the apply would read the platform's
+    answer before the update ended, and a failed apply is counted at the
+    sign-in that follows it, once."""
+    while _applying and _settled is not None:
+        await _settled.wait()
 
 
 def _windows_schedule_detached_uninstall(script, oto_dir) -> bool:
@@ -159,7 +178,7 @@ async def _self_uninstall_and_exit() -> None:
                 spawned = False
                 if config.HOST.service_manager == config.SERVICE_SYSTEMD and shutil.which("systemd-run"):
                     try:
-                        subprocess.Popen(  # noqa: ASYNC220  # the update blocks the loop by design, the proxy closes the link after the push
+                        subprocess.Popen(  # noqa: ASYNC220  # the uninstall ends the process: nothing else runs after it
                             ["systemd-run", "--user", "--collect",
                              "bash", str(uninstall_script), "--yes"],
                             cwd="/tmp", env=env,
@@ -176,7 +195,7 @@ async def _self_uninstall_and_exit() -> None:
                 if not spawned:
                     # start_new_session detaches from our cwd so the script can
                     # remove the OtoDock dir without rmdir failing.
-                    subprocess.Popen(  # noqa: ASYNC220  # the update blocks the loop by design, the proxy closes the link after the push
+                    subprocess.Popen(  # noqa: ASYNC220  # the uninstall ends the process: nothing else runs after it
                         ["bash", str(uninstall_script), "--yes"],
                         cwd="/tmp",
                         stdout=subprocess.DEVNULL,
@@ -192,7 +211,7 @@ async def _self_uninstall_and_exit() -> None:
                 # the rare missing-script case accepts that.
                 logger.info("uninstall.ps1 missing, doing inline cleanup")
                 with contextlib.suppress(Exception):
-                    subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
+                    subprocess.run(  # noqa: ASYNC221  # the uninstall ends the process: nothing else runs after it
                         ["schtasks", "/Delete", "/TN", "OtoDockSatellite", "/F"],
                         timeout=15, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, check=False,
@@ -215,7 +234,7 @@ async def _self_uninstall_and_exit() -> None:
                         ["systemctl", "--user", "disable", service_unit.UNIT_NAME],
                     ):
                         with contextlib.suppress(Exception):
-                            subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
+                            subprocess.run(  # noqa: ASYNC221  # the uninstall ends the process: nothing else runs after it
                                 cmd, env=env, timeout=15,
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, check=False,
@@ -377,6 +396,62 @@ def _finalize_post_update_state(oto_dir, running_version: str) -> None:
 #: The credential exit's packages, a lock of their own beside requirements.txt.
 EXIT_REQUIREMENTS = "requirements-exit.txt"
 
+#: The bound of each step of the update, in seconds: a step past it ends with
+#: its whole process tree (``_run_step``), and the update fails.
+VENV_BOUND_S = 300.0
+PIP_BOUND_S = 1800.0
+EXIT_PACKAGES_BOUND_S = 600.0
+
+#: The update's running step, ended at the program's stop (``end_running_step``),
+#: after which no step reads as done and none starts.
+_step_lock = threading.Lock()
+_running_step: "subprocess.Popen | None" = None
+_stopping = threading.Event()
+
+
+class StepFailed(Exception):
+    """A step of the update failed. The message is its log line's reason."""
+
+
+def _run_step(argv: list[str], bound: float, *, check: bool = True, no_stdin: bool = False) -> int:
+    """One child process of the update. Past ``bound`` it is ended with its
+    whole tree (``config.kill_process_tree``: a build pip started would go on
+    writing into the folder the clean-up removes), and so it is at the
+    program's stop (``end_running_step``). Returns its exit code; with
+    ``check`` any other than 0 raises ``StepFailed``."""
+    global _running_step
+    if _stopping.is_set():
+        raise StepFailed("the program stops")
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if no_stdin else None)
+    with _step_lock:
+        _running_step = proc
+    try:
+        rc = proc.wait(timeout=bound)
+    except subprocess.TimeoutExpired:
+        config.kill_process_tree(proc.pid)
+        raise StepFailed(f"{Path(argv[0]).name} {' '.join(argv[1:4])} ran past its bound of {bound:.0f} s") from None
+    finally:
+        with _step_lock:
+            _running_step = None
+    # A step the stop ended may read 0: the tree's end reaped it first.
+    if _stopping.is_set():
+        raise StepFailed("the program stops")
+    if check and rc != 0:
+        raise StepFailed(f"{Path(argv[0]).name} {' '.join(argv[1:4])} ended with {rc}")
+    return rc
+
+
+def end_running_step() -> None:
+    """The program stops: the update's running step ends with its tree, so
+    the exit never waits out the step's bound, and no step of it reads as
+    done after that. Never raises."""
+    _stopping.set()
+    with _step_lock:
+        proc = _running_step
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(Exception):
+            config.kill_process_tree(proc.pid, timeout=2.0)
+
 
 def install_exit_packages(python: str, satellite_dir: Path) -> bool:
     """The credential exit's packages (``requirements-exit.txt``) into the
@@ -384,279 +459,256 @@ def install_exit_packages(python: str, satellite_dir: Path) -> bool:
     wheel for one of them (cryptography on a 32-bit ARM without piwheels)
     fails fast, keeps its update, and runs no exit (the listener says why
     at boot, and the platform leaves the tools that need a key out of its
-    sessions). Never
-    raises. True when installed, or when the package carries no such file."""
-    import subprocess
+    sessions). Never raises. True when installed, or when the package
+    carries no such file."""
     req = satellite_dir / EXIT_REQUIREMENTS
     if not req.is_file():
         return True
     try:
         # No prompt and no stdin: an index that asks for credentials fails
-        # at once instead of waiting out the timeout.
-        done = subprocess.run(  # called from the update, which blocks the loop by design
-            [python, "-m", "pip", "install", "-q", "--no-input", "--only-binary", ":all:", "-r", str(req)],
-            stdin=subprocess.DEVNULL, timeout=600,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        # at once instead of waiting out the bound.
+        rc = _run_step([python, "-m", "pip", "install", "-q", "--no-input", "--only-binary", ":all:",
+                        "--require-hashes", "-r", str(req)], EXIT_PACKAGES_BOUND_S, check=False, no_stdin=True)
+    except (OSError, StepFailed) as exc:
         logger.warning("Update: the credential exit's packages were not installed (%s): this machine runs no exit",
                        type(exc).__name__)
         return False
-    if done.returncode != 0:
+    if rc != 0:
         logger.warning("Update: the credential exit's packages were not installed (rc=%s): this machine runs no "
-                       "exit", done.returncode)
+                       "exit", rc)
         return False
     return True
 
 
-async def _self_update_and_restart(payload: dict) -> None:
-    """Apply a tarball update from the proxy and restart via systemd.
+async def _in_worker(fn, *args):
+    """``fn(*args)`` in a daemon thread of its own: the loop goes on while it
+    runs, and the program's exit never waits for it (the loop's default
+    executor would, at ``asyncio.run``'s end)."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future = loop.create_future()
 
-    Mirrors the atomic-swap pattern used by session_manager.sync_mcps for
-    MCPs: extract to a `.new/` dir, swap with the live dir, then exit and
-    let `Restart=always` in the systemd unit respawn us with the new code.
+    def _settle(result, error) -> None:
+        if done.done():
+            return
+        if error is not None:
+            done.set_exception(error)
+        else:
+            done.set_result(result)
 
-    Rollback safety:
-      * The previous satellite dir is kept at ``satellite.previous/`` until
-        the new code authenticates with the proxy successfully.
-      * A marker file ``~/.oto-dock/.update_in_progress`` is written before
-        the swap. On boot, ``__main__.py::_check_post_update_state`` reads
-        it: if the new code crashes before authenticating, we swap back.
-      * The proxy sends ``expected_sha256``; we verify before applying.
+    def _run() -> None:
+        try:
+            result, error = fn(*args), None
+        except BaseException as exc:  # noqa: BLE001  # handed to the awaiting coroutine
+            result, error = None, exc
+        with contextlib.suppress(RuntimeError):  # the loop closed while the step ran
+            loop.call_soon_threadsafe(_settle, result, error)
 
-    Restart trigger is platform-specific (centralized in
-    ``config.relaunch_self``): Linux simply exits and lets the systemd
-    *user* unit's ``Restart=always`` respawn us (no sudo, no privileged
-    call); macOS uses ``launchctl kickstart``; Windows stages the swap for
-    ``runner.ps1`` and relaunches via the logon task (``schtasks /Run``).
-    """
+    threading.Thread(target=_run, name="satellite-update", daemon=True).start()
+    return await done
+
+
+def _apply_steps(payload: dict) -> bool:
+    """The update's blocking steps, run in a worker thread
+    (``_self_update_and_restart``), in this order on every system: the
+    package checked against its hash, unpacked into ``satellite.new``, and
+    its environment made there. When the lists did not change the running
+    environment is kept: copied in on a host that locks running files, moved
+    at the swap elsewhere. Then the credential exit's packages. Nothing of
+    the new tree is in place yet, and no marker is written. Returns whether
+    the running environment is kept. Raises on a failure, after removing
+    ``satellite.new``."""
     import base64 as _b64
     import hashlib
     import io
-    import os
     import shutil
-    import subprocess
     import sys
     import tarfile
 
-    target_version = payload.get("target_version", "")
     tarball_b64 = payload.get("tarball_b64", "")
     expected_sha256 = payload.get("expected_sha256", "")
-    previous_version = payload.get("previous_version", "")
+    if not tarball_b64 or not expected_sha256:
+        raise StepFailed("missing tarball_b64 or expected_sha256")
+    tarball_bytes = _b64.b64decode(tarball_b64)
+    actual_sha = hashlib.sha256(tarball_bytes).hexdigest()
+    if actual_sha != expected_sha256:
+        raise StepFailed(f"hash mismatch: expected={expected_sha256} actual={actual_sha}")
 
     oto_dir = otodock_dir()
     sat_root = oto_dir / "satellite"
     sat_new = oto_dir / "satellite.new"
     sat_prev = oto_dir / "satellite.previous"
-    marker = oto_dir / ".update_in_progress"
-
     try:
-        if not tarball_b64 or not expected_sha256:
-            raise ValueError("missing tarball_b64 or expected_sha256")
-
-        tarball_bytes = _b64.b64decode(tarball_b64)
-        actual_sha = hashlib.sha256(tarball_bytes).hexdigest()
-        if actual_sha != expected_sha256:
-            raise ValueError(
-                f"hash mismatch: expected={expected_sha256} actual={actual_sha}"
-            )
-
-        # 1. Marker — boot guard reads this on next start.
-        #    Format: <previous_version>\n<target_version>\n<attempt_count>\n
-        marker.write_text(f"{previous_version}\n{target_version}\n0\n")
-
-        # 2. Clean & extract to .new/
+        # Into an empty folder alone: a file a failed removal left (Windows
+        # keeps a locked one) would ride into the new tree.
         if sat_new.exists():
             shutil.rmtree(sat_new, ignore_errors=True)
-        sat_new.mkdir(parents=True, exist_ok=True)
+        if sat_new.exists():
+            raise StepFailed(f"the staging folder {sat_new} could not be emptied")
+        sat_new.mkdir(parents=True)
         with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
-            auth_paths.unpack_tarball(tar, sat_new)
+            auth_paths.unpack_tarball(tar, sat_new, program=True)
 
-        # 3. Stage the venv into satellite.new/. The "reuse when reqs match"
-        #    optimization is Unix-only — Windows can't safely `shutil.move`
-        #    the venv because the running OtoDockSatellite.exe lives inside
-        #    venv/Scripts/ and Windows refuses to rename a dir whose files
-        #    are open. On Windows we COPY instead, which works because
-        #    Python's open() reads the running .exe with FILE_SHARE_READ.
         old_venv = sat_root / "venv"
-        new_venv_target = sat_new / "venv"
-        old_req_path = sat_root / "requirements.txt"
-        new_req_path = sat_new / "requirements.txt"
-        old_req = old_req_path.read_text() if old_req_path.is_file() else ""
-        new_req = new_req_path.read_text() if new_req_path.is_file() else ""
-        reuse_venv = old_venv.is_dir() and old_req == new_req
+        new_venv = sat_new / "venv"
 
-        if config.HOST.locks_running_files:
-            # --- Windows path: stage everything into sat_new/, let runner.ps1
-            # do the rename on the next logon-task start (pre-import, so no
-            # files are open yet). The in-process os.replace below would fail
-            # with WinError 32 the moment a single .pyd/.exe inside the dir is
-            # held by the running process. ---
-            if reuse_venv:
-                # Copy (not move) so the running interpreter keeps working.
-                # The pip/distlib .exe wrappers in venv/Scripts/ have their
-                # python.exe path embedded as `<sat_root>/venv/Scripts/...` —
-                # after runner.ps1 moves sat_new → sat_root, that path
-                # resolves back to the same final location, so the wrappers
-                # remain correct. Retry the copytree: Defender can briefly
-                # lock a freshly-written venv file mid-copy, and a bare
-                # copytree would abort the whole update into the silent
-                # error-return path below (the 0.4.27 brick class).
-                for _attempt in range(12):
-                    try:
-                        shutil.copytree(str(old_venv), str(new_venv_target))
-                        break
-                    except (PermissionError, OSError):
-                        if _attempt == 11:
-                            raise
-                        # copytree refuses a pre-existing dest, so clear any
-                        # partial copy before retrying.
-                        if new_venv_target.exists():
-                            shutil.rmtree(new_venv_target, ignore_errors=True)
-                        time.sleep(0.5)  # noqa: ASYNC251  # the update blocks the loop by design, the proxy closes the link after the push
-            else:
-                # Fresh venv in sat_new/. Creating + installing in a side
-                # dir never touches the running interpreter's files.
-                new_py = str(venv_exe(new_venv_target, "python"))
+        def same(name: str) -> bool:
+            old, new = sat_root / name, sat_new / name
+            return (old.read_text() if old.is_file() else "") == (new.read_text() if new.is_file() else "")
+        # Kept only when neither list moved: the exit's packages then install
+        # nothing new into the running environment before the swap.
+        reuse_venv = old_venv.is_dir() and same("requirements.txt") and same(EXIT_REQUIREMENTS)
+
+        if reuse_venv and config.HOST.locks_running_files:
+            # Copy (not move) so the running interpreter keeps working: Windows
+            # refuses to rename a folder whose files are open. Retry the copy:
+            # Defender can briefly lock a freshly-written venv file mid-copy.
+            for _attempt in range(12):
                 try:
-                    subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                        [sys.executable, "-m", "venv", str(new_venv_target)],
-                        check=True,
-                    )
-                    # Upgrade pip via `python -m pip`, NOT `pip.exe`: on Windows
-                    # `pip.exe install --upgrade pip` can't overwrite its own
-                    # running executable (Access is denied → exit 1), which used
-                    # to ABORT the whole update. Best-effort — the venv's bundled
-                    # ensurepip pip already installs requirements fine, so a
-                    # failed self-upgrade must NOT fail the update.
-                    _r = subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                        [new_py, "-m", "pip", "install", "-q", "--upgrade", "pip"],
-                    )
-                    if _r.returncode != 0:
-                        logger.warning(
-                            "Update: pip self-upgrade failed (rc=%s) — "
-                            "continuing with the bundled pip", _r.returncode,
-                        )
-                    subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                        [new_py, "-m", "pip", "install",
-                         "-q", "-r", str(new_req_path)],
-                        check=True,
-                    )
-                except subprocess.CalledProcessError as e:
-                    logger.error("Update venv install failed: %s — aborting", e)
-                    shutil.rmtree(sat_new, ignore_errors=True)
-                    with contextlib.suppress(OSError):
-                        marker.unlink()
-                    return
-            install_exit_packages(str(venv_exe(new_venv_target, "python")), sat_new)
-
-            # Signal runner.ps1 to do the swap on next start. The name +
-            # format here must match runner.ps1's marker contract.
-            pending_marker = oto_dir / ".update-pending"
-            pending_marker.write_text(f"{previous_version}\n{target_version}\n")
-
-            logger.info(
-                "Update staged for runner.ps1 swap — relaunching via logon task"
-            )
-            # A clean exit-0 is NOT auto-restarted by the logon task, so
-            # relaunch explicitly (one-shot Scheduled Task fires after we exit).
-            relaunch_self()
-            await asyncio.sleep(1.0)
-            # Reap our child tree FIRST so no orphaned CLI/MCP/hook process keeps
-            # a handle on satellite\ and blocks runner.ps1's swap (the orphan-lock
-            # that silently left the OLD code running). See
-            # _reap_own_children_before_restart.
-            _reap_own_children_before_restart()
-            # os._exit (not sys.exit) so the intentional update-restart doesn't
-            # surface as a noisy "Task exception was never retrieved: SystemExit"
-            # through the asyncio task — the relaunch task respawns us cleanly.
-            os._exit(0)
-
-        # --- Unix path: in-process swap. Renaming a dir whose files are
-        # open is fine on Linux/macOS because the kernel tracks files by
-        # inode, not path — the running process keeps reading via its open
-        # FD even after the dir moves. ---
-        if reuse_venv:
-            shutil.move(str(old_venv), str(new_venv_target))
-
-        # 4. Atomic swap.
-        if sat_prev.exists():
+                    shutil.copytree(str(old_venv), str(new_venv))
+                    break
+                except (PermissionError, OSError):
+                    if _attempt == 11:
+                        raise
+                    # copytree refuses a pre-existing dest, so clear any
+                    # partial copy before retrying.
+                    if new_venv.exists():
+                        shutil.rmtree(new_venv, ignore_errors=True)
+                    time.sleep(0.5)
+            venv_python = venv_exe(new_venv, "python")
+        elif reuse_venv:
+            # Moved into the new tree at the swap (``_swap_new_tree``): until
+            # then it is the running one.
+            venv_python = venv_exe(old_venv, "python")
+        else:
+            # A fresh environment in the new tree, never touching the running
+            # interpreter's files. Built with the base interpreter, which
+            # lives outside the OtoDock folder.
+            base = sys.executable if config.HOST.locks_running_files else _resolve_base_python()
+            _run_step([base, "-m", "venv", str(new_venv)], VENV_BOUND_S)
+            venv_python = venv_exe(new_venv, "python")
+            # pip through the environment's own Python: a script inside the
+            # environment names on its first line the folder it was built
+            # in, which the swap renames. The bundled pip installs the list,
+            # and only the files whose SHA-256 it names.
+            _run_step([str(venv_python), "-m", "pip", "install", "-q", "--require-hashes",
+                       "-r", str(sat_new / "requirements.txt")], PIP_BOUND_S)
+        install_exit_packages(str(venv_python), sat_new)
+        if not config.HOST.locks_running_files and sat_prev.exists():
+            # An earlier update's copy: the swap parks the running tree there.
             shutil.rmtree(sat_prev, ignore_errors=True)
-        os.replace(str(sat_root), str(sat_prev))
-        os.replace(str(sat_new), str(sat_root))
+    except BaseException:
+        shutil.rmtree(sat_new, ignore_errors=True)
+        raise
+    return reuse_venv
 
-        # 5. (Re)install deps when requirements changed. Build with the BASE
-        #    interpreter, NOT sys.executable: the swap above moved our running
-        #    venv to satellite.previous/, so sys.executable's path
-        #    (sat_root/venv/bin/python) no longer exists — `python -m venv`
-        #    would die with FileNotFoundError and leave sat_root with NO venv
-        #    (the satellite then can't restart; systemd's ExecStart is that
-        #    same dead path → a hard brick only a reinstall recovers). The base
-        #    interpreter lives outside ~/.oto-dock and survives the swap. Fail =
-        #    roll back here (still in this process), don't restart with a broken
-        #    venv that systemd would then crash-loop on.
-        if not reuse_venv:
-            base_python = _resolve_base_python()
-            new_py = str(venv_exe(sat_root / "venv", "python"))
-            try:
-                subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                    [base_python, "-m", "venv", str(sat_root / "venv")],
-                    check=True,
-                )
-                # Best-effort pip self-upgrade via `python -m pip` (see the
-                # Windows path) — a failure here must not abort the update; the
-                # venv's bundled pip installs requirements fine.
-                _r = subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                    [new_py, "-m", "pip", "install", "-q", "--upgrade", "pip"],
-                )
-                if _r.returncode != 0:
-                    logger.warning(
-                        "Update: pip self-upgrade failed (rc=%s) — "
-                        "continuing with the bundled pip", _r.returncode,
-                    )
-                subprocess.run(  # noqa: ASYNC221  # the update blocks the loop by design, the proxy closes the link after the push
-                    [new_py, "-m", "pip", "install",
-                     "-q", "-r", str(sat_root / "requirements.txt")],
-                    check=True,
-                )
-            except (subprocess.CalledProcessError, OSError) as e:
-                # Roll back in-process — the swap already happened. OSError
-                # (covers FileNotFoundError — a missing/again-wrong interpreter)
-                # is caught too, so a failed rebuild RESTORES the old working
-                # venv instead of leaving the satellite bricked.
-                logger.error("Update venv install failed: %s — rolling back", e)
-                if sat_prev.exists():
-                    if sat_root.exists():
-                        shutil.rmtree(sat_root, ignore_errors=True)
-                    os.replace(str(sat_prev), str(sat_root))
-                with contextlib.suppress(OSError):
-                    marker.unlink()
-                return
-        install_exit_packages(str(venv_exe(sat_root / "venv", "python")), sat_root)
 
-        # 6. Trigger service-manager restart and exit. The boot guard in
-        #    the new code will verify auth within 60s and finalize (or
-        #    roll back). relaunch_self() is a no-op on Linux (the user
-        #    unit's Restart=always respawns us the instant we exit) and
-        #    launchctl-kickstarts the LaunchAgent on macOS.
-        logger.info(
-            "Update extracted, swap done — triggering service-manager restart"
-        )
-        relaunch_self()
-        await asyncio.sleep(1.0)
-        # Reap orphaned children before exit (see Windows path). On Unix the
-        # rename swap already succeeded so this isn't a lock fix, but it still
-        # prevents leaking the old session's CLI/MCP children as orphans.
-        _reap_own_children_before_restart()
-        sys.exit(0)
+def _swap_new_tree(oto_dir: Path, *, reuse_venv: bool) -> None:
+    """Put ``satellite.new`` in place of the running tree (POSIX: a folder
+    with open files renames), all or nothing. The kept environment moves into
+    the new tree, the running tree becomes ``satellite.previous`` (the boot
+    guard's way back) and the new tree takes its place. A step that fails
+    undoes the ones before it, so the old tree and its environment are whole
+    again, and raises."""
+    sat_root = oto_dir / "satellite"
+    sat_new = oto_dir / "satellite.new"
+    sat_prev = oto_dir / "satellite.previous"
+    moved_venv = parked = False
+    try:
+        if reuse_venv:
+            os.replace(sat_root / "venv", sat_new / "venv")
+            moved_venv = True
+        os.replace(sat_root, sat_prev)
+        parked = True
+        os.replace(sat_new, sat_root)
+    except OSError:
+        if parked:
+            with contextlib.suppress(OSError):
+                os.replace(sat_prev, sat_root)
+        if moved_venv:
+            with contextlib.suppress(OSError):
+                os.replace(sat_new / "venv", sat_root / "venv")
+        raise
+
+
+async def _self_update_and_restart(payload: dict) -> None:
+    """Apply a tarball update from the proxy and restart.
+
+    The blocking steps (``_apply_steps``) run in a worker thread, so the
+    program goes on while pip works: its log, its local terminal, its tray.
+    Nothing of the new tree is in place until they all succeeded. Then, on
+    the loop with no await between them, the boot guard's marker
+    (``.update_in_progress``) and the swap: ``_swap_new_tree`` on POSIX, the
+    stage mark ``runner.ps1`` swaps at the next start on Windows. Then the
+    relaunch, the reap of the child tree and the exit.
+
+    Rollback safety:
+      * The previous tree is kept at ``satellite.previous/`` until the new
+        code authenticates with the proxy successfully.
+      * On boot, ``__main__.py::_check_post_update_state`` reads the marker:
+        if the new code crashes before authenticating, it swaps back.
+      * The proxy sends ``expected_sha256``; it is checked before anything is
+        unpacked.
+      * A failed step leaves the running tree as it was, with no marker: the
+        program signs in again on its own version, and the proxy counts the
+        failure at that sign-in.
+
+    Restart trigger is platform-specific (centralized in
+    ``config.relaunch_self``): Linux simply exits and lets the systemd
+    *user* unit's ``Restart=always`` respawn us; macOS uses ``launchctl
+    kickstart``; Windows relaunches via the logon task (``schtasks /Run``).
+    """
+    import shutil
+    import sys
+
+    target_version = payload.get("target_version", "")
+    previous_version = payload.get("previous_version", "")
+    oto_dir = otodock_dir()
+    marker = oto_dir / ".update_in_progress"
+    pending_marker = oto_dir / ".update-pending"
+
+    try:
+        reuse_venv = await _in_worker(_apply_steps, payload)
+    except StepFailed as e:
+        logger.error("self-update failed: %s", e)
+        return
     except Exception as e:
         logger.exception("self-update failed: %s", e)
-        # Best-effort cleanup of partial state. Don't restart — let the
-        # current (old) version keep running. The proxy will retry the
-        # update push on the next reconnect.
-        try:
-            if sat_new.exists():
-                shutil.rmtree(sat_new, ignore_errors=True)
-        except Exception:  # noqa: BLE001  # removing a half-extracted update after the update failed
-            pass
-        with contextlib.suppress(OSError):
-            marker.unlink()
+        return
+
+    try:
+        # Format: <previous_version>\n<target_version>\n<attempt_count>\n
+        marker.write_text(f"{previous_version}\n{target_version}\n0\n")
+        if config.HOST.locks_running_files:
+            # runner.ps1 swaps on the next start, before any import: the name
+            # and format here must match its marker contract.
+            pending_marker.write_text(f"{previous_version}\n{target_version}\n")
+            logger.info("Update staged for runner.ps1 swap — relaunching via logon task")
+        else:
+            _swap_new_tree(oto_dir, reuse_venv=reuse_venv)
+            logger.info("Update extracted, swap done — triggering service-manager restart")
+    except OSError:
+        logger.exception("self-update failed at its swap: the running tree stays")
+        for left in (marker, pending_marker):
+            with contextlib.suppress(OSError):
+                left.unlink()
+        # A swap whose undo failed too leaves the kept environment inside
+        # satellite.new: that folder goes only once the environment is back.
+        if (oto_dir / "satellite" / "venv").is_dir():
+            await _in_worker(shutil.rmtree, oto_dir / "satellite.new", True)
+        else:
+            logger.error("self-update: the running environment is not back in satellite/ after the failed swap; "
+                         "satellite.new keeps it")
+        return
+
+    relaunch_self()
+    await asyncio.sleep(1.0)
+    # Reap our child tree first so no orphaned CLI/MCP/hook process keeps a
+    # handle on satellite\ and blocks runner.ps1's swap (see
+    # _reap_own_children_before_restart).
+    _reap_own_children_before_restart()
+    if config.HOST.locks_running_files:
+        # os._exit (not sys.exit) so the intentional update-restart doesn't
+        # surface as a noisy "Task exception was never retrieved: SystemExit"
+        # through the asyncio task: the relaunch task respawns us cleanly.
+        os._exit(0)
+    sys.exit(0)

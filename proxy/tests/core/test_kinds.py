@@ -1,8 +1,8 @@
-"""The kind vocabularies (core-seams phase 9): the artifact kinds and their
-behaviour facts, the task / run / trigger kinds and the classifier, the app
-kind's capabilities, the MCP runtime, the department delegation wiring
-(the modes and what each wires, the reaches), and the dashboard mirrors
-under ``lib/kinds/`` in lock-step (read by regex, the way
+"""The kind vocabularies: the artifact kinds and their behaviour facts, the
+task / run / trigger kinds and the classifier, the app kind's capabilities,
+the MCP runtime, the department delegation wiring (the modes and what each
+wires, the reaches), and the dashboard mirrors under ``lib/kinds/`` in
+lock-step (read by regex, the way
 ``tests/storage/test_status_vocabularies.py`` reads ``lib/status/``).
 
 Every stored and wire spelling is frozen — the assertions here compare the
@@ -23,7 +23,7 @@ from core.config import task_config_builder
 from core.events import artifact_events
 from services.mcp import mcp_manifest_types as mt
 from services.scheduler import task_kinds
-from storage import db_apps
+from storage.apps import db_apps
 from tests._paths import PROXY_DIR, REPO_ROOT
 from ws import wire_events as wire
 
@@ -68,7 +68,8 @@ def _wire_name(ref: str) -> str:
 @pytest.mark.parametrize("module, loaded", [
     ("services.scheduler.task_kinds", ["services", "services.scheduler", "services.scheduler.task_kinds"]),
     ("core.events.artifact_events", ["core", "core.events", "core.events.artifact_events",
-                                     "core.events.common_events", "ws", "ws.wire_events"]),
+                                     "core.events.common_events", "ws", "ws.wire_events",
+                                     "ws.wire_payloads"]),
 ])
 def test_the_leaf_imports_nothing_else_of_the_tree(module, loaded):
     script = (f"import sys, json\nimport {module}\n"
@@ -165,7 +166,7 @@ def test_the_task_kinds_and_their_facts():
                                          "wrapup"}
     assert task_kinds.TRIGGER_KINDS == {"scheduled", "manual", "trigger", "check", "app_handler", "app_action"}
     k = task_kinds.KINDS
-    assert {n for n, v in k.items() if not v.clocked} == {"trigger", "wrapup"}
+    assert {n for n, v in k.items() if not v.clocked} == {"trigger", "delegate", "check", "wrapup"}
     assert {n for n, v in k.items() if v.unscheduled} == {"one_time", "trigger"}
     assert k["continuation"].fires == task_kinds.WAKE and k["continuation"].run_kind is None
     assert k["app"].fires == task_kinds.HANDLER

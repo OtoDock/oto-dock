@@ -31,9 +31,12 @@ from . import config as satconfig
 from .config import (
     SATELLITE_VERSION,
     SHARED_APP_SERVER_CLIENT_HASH,
+    SHARED_CLI_START_SETTINGS_HASH,
     SHARED_CODEX_APPROVALS_HASH,
+    SHARED_CODEX_START_SETTINGS_HASH,
     SHARED_EXIT_AUTHORITY_HASH,
     SHARED_EXIT_RELAY_HASH,
+    SHARED_FILE_HASH_HASH,
     SHARED_HOST_RESOURCES_HASH,
     SHARED_LAYOUT_HASH,
     SHARED_LOOP_WATCHDOG_HASH,
@@ -46,6 +49,7 @@ from .config import (
     SHARED_SESSION_HOME_HASH,
     SHARED_SESSION_TEXT_HASH,
     SHARED_STDIO_INTERCEPTOR_HASH,
+    SHARED_SYNC_RULES_HASH,
     SHARED_TERMINAL_QUERIES_HASH,
     atomic_replace,
     force_rmtree,
@@ -79,10 +83,14 @@ def _verify_installer_drift() -> None:
         ("mcp_installer", SHARED_MCP_INSTALLER_HASH),
         ("app_server_client", SHARED_APP_SERVER_CLIENT_HASH),
         ("codex_approvals", SHARED_CODEX_APPROVALS_HASH),
+        ("codex_start_settings", SHARED_CODEX_START_SETTINGS_HASH),
+        ("cli_start_settings", SHARED_CLI_START_SETTINGS_HASH),
         ("session_text", SHARED_SESSION_TEXT_HASH),
         ("stdio_path_interceptor", SHARED_STDIO_INTERCEPTOR_HASH),
         ("terminal_queries", SHARED_TERMINAL_QUERIES_HASH),
         ("layout", SHARED_LAYOUT_HASH),
+        ("file_hash", SHARED_FILE_HASH_HASH),
+        ("sync_rules", SHARED_SYNC_RULES_HASH),
         ("loop_watchdog", SHARED_LOOP_WATCHDOG_HASH),
         ("sandbox_render", SHARED_SANDBOX_RENDER_HASH),
         ("host_resources", SHARED_HOST_RESOURCES_HASH),
@@ -143,9 +151,9 @@ def _refuse_second_satellite(config_path: Path | None) -> None:
     into its HOME's own prefix, so a second one under the same HOME, signed
     in to an install with other pins, would change the CLI a running chat
     uses. A start on a config file other than the HOME's own while that
-    file exists is such a second one. Nothing is kept to tell (no lock, no
-    pid file): the file itself says the HOME is taken, so a restart after
-    an update or a crash starts as before."""
+    file exists is such a second one, refused at once and before the
+    install's lock (``config.hold_install_lock``), whose wait is for a second
+    start of the same program."""
     own = satconfig._DEFAULT_CONFIG_PATH
     if config_path is None or not own.exists():
         return
@@ -334,15 +342,18 @@ def _check_post_update_state() -> None:
 
 
 def _setup_logging() -> None:
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    handlers: list[logging.Handler] = []
     # On Windows the logon Scheduled Task can't capture the daemon's
-    # stdout/stderr to a file the way systemd/launchd do — and a PowerShell
+    # stdout/stderr to a file the way systemd does — and a PowerShell
     # stream redirect in runner.ps1 kills the process on its first stderr
     # line (NativeCommandError under -ErrorAction Stop). So when runner.ps1
-    # sets OTO_SATELLITE_LOG, the daemon owns its own rotating log file.
-    # (Linux/macOS leave OTO_SATELLITE_LOG unset → journald/launchd capture +
-    # rotate stdout themselves; only the Windows file needs our own rotation.)
-    log_path = os.environ.get("OTO_SATELLITE_LOG")
+    # sets OTO_SATELLITE_LOG, the daemon owns its own rotating log file. On a
+    # Mac launchd rotates nothing, so the program owns satellite.log there
+    # too, with no stderr handler outside a terminal (``_own_launchd_output``
+    # keeps the rest).
+    # Linux leaves the log to journald, which rotates it.
+    mac = satconfig.HOST.service_manager == satconfig.SERVICE_LAUNCHD
+    log_path = os.environ.get("OTO_SATELLITE_LOG") or (str(otodock_dir() / "satellite.log") if mac else "")
     if log_path:
         try:
             from logging.handlers import RotatingFileHandler
@@ -370,12 +381,50 @@ def _setup_logging() -> None:
         except (OSError, ValueError):
             # Bad path / perms — fall back to console-only, never crash boot.
             pass
+    # The handler of last resort: with no file of its own, the lines go to
+    # stderr (on a Mac, launchd's satellite.err). A Mac in a terminal gets
+    # them there too.
+    if not (mac and handlers) or sys.stderr.isatty():
+        handlers.insert(0, logging.StreamHandler())
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)-7s [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
+
+
+#: What launchd catches outside the program's log (a crash before the log is
+#: set) goes to ``satellite.err``: started again at a start past this size,
+#: one older copy kept.
+LAUNCHD_ERR_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _own_launchd_output() -> None:
+    """On a Mac, outside a terminal: the program's stdout and stderr go to
+    ``satellite.err`` in its OtoDock folder, opened by the program itself.
+    launchd then holds no handle on ``satellite.log`` (an installed property
+    list names it), so the log's rotation frees its older files. Past
+    ``LAUNCHD_ERR_MAX_BYTES`` the old ``satellite.err`` becomes
+    ``satellite.err.1`` first. Never raises."""
+    if satconfig.HOST.service_manager != satconfig.SERVICE_LAUNCHD or sys.stderr.isatty():
+        return
+    err = otodock_dir() / "satellite.err"
+    try:
+        if err.is_file() and err.stat().st_size > LAUNCHD_ERR_MAX_BYTES:
+            os.replace(err, err.with_name("satellite.err.1"))
+        fd = os.open(err, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        return
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 # Module-global so the faulthandler fault-log file object isn't garbage-
@@ -700,6 +749,23 @@ async def _start_time_sweeps(sm) -> None:
     except Exception:  # noqa: BLE001  # a start-time sweep never stops the start
         logger.warning("session move staging sweep failed (non-fatal)", exc_info=True)
 
+    # The agents' unmounted sets are noted beside the program's own state.
+    from .transport import sync_mounts
+    sync_mounts.keep_notes_in(otodock_dir() / "sync-mounts")
+
+    # The staging files of pushes a stop or a cut left (the writer's own
+    # shape, a day old), at the start and then once a day.
+    try:
+        from . import background
+        from .transport import pushed_files
+        swept = await asyncio.to_thread(pushed_files.sweep_staging, sm.config.agents_dir)
+        if swept:
+            logger.info("file pushes: %d day-old staging file(s) swept", swept)
+        background.spawn(pushed_files.sweep_daily(sm.config.agents_dir), name="push_staging_sweep",
+                         owner="main")
+    except Exception:  # noqa: BLE001  # a start-time sweep never stops the start
+        logger.warning("push staging sweep failed (non-fatal)", exc_info=True)
+
     # Reconcile MCP runtimes that lag this host's interpreter/node (e.g. after a
     # Python 3.10→3.13 or Node 22→24 bump from a satellite update). Best-effort —
     # never blocks startup; the common case (nothing stale) returns immediately.
@@ -727,7 +793,9 @@ async def _tool_sweeps(sm) -> None:
     tool uses. It builds no tool: one whose interpreter is
     gone waits for the platform's run. The agents folder and the other
     tools folders are the platform's: nothing of them is swept here, and no
-    process."""
+    process. No notes folder of the unmounted set is named: such a machine
+    walks no tree of the sync (it takes no file frame,
+    ``compute_link.SHARED_REFUSES``, and its sessions report no change)."""
     from .sessions import mcp_install_support, sandbox_host
     community = sm.config.mcps_dir / mcp_install_support.COMMUNITY
     try:
@@ -759,7 +827,7 @@ def _start_sweeps(config):
     return _tool_sweeps if config.own_tools else None
 
 
-async def _main(config_path: Path | None = None) -> None:
+async def _main(config_path: Path | None = None, machine_secret: str | None = None) -> None:
     # Heavy subpackage imports are deferred to here (NOT module top) so the boot
     # guard in main() can roll back a broken update before these would crash on a
     # missing/renamed module. See the module docstring.
@@ -769,8 +837,7 @@ async def _main(config_path: Path | None = None) -> None:
     from .transport.ws_client import SatelliteWSClient
 
     _verify_installer_drift()
-    config = load_config(config_path)
-    _refuse_second_satellite(config_path)
+    config = load_config(config_path, machine_secret=machine_secret)
     _refuse_platform_folder(config)
     if config.own_copy:
         # A compute machine on another host: its own copy of the folders, and
@@ -953,6 +1020,11 @@ async def _main(config_path: Path | None = None) -> None:
         return_when=asyncio.FIRST_COMPLETED,
     )
 
+    # An update's running step ends with its tree: the exit never waits out
+    # its bound (its worker is a daemon thread).
+    from .transport import lifecycle_update
+    lifecycle_update.end_running_step()
+
     # Stop the tray + its command consumer on the way down.
     if tray is not None:
         tray.stop()
@@ -1031,6 +1103,24 @@ async def _close_sessions(sm, pending, *, compute: bool):
 
 def main() -> None:
     _setup_logging()
+    args = _arguments()
+    # A compute machine on another server: its secret comes on a pipe, read
+    # once this process is out of reach (``compute_link.take_secret``).
+    machine_secret = None
+    if args.secret_fd is not None:
+        from .transport import compute_link
+        machine_secret = compute_link.take_secret(args.secret_fd)
+        if not machine_secret:
+            logger.error(compute_link.NO_SIGN_IN)
+            sys.exit(compute_link.NO_SIGN_IN_EXIT)
+    # A start on another config file under this home is told at once.
+    _refuse_second_satellite(args.config)
+    # One program per install, before anything writes the shared files: a
+    # second program never counts the boot guard's starts nor rotates the
+    # first one's fault log. It leaves with one line and exit code 0.
+    if not satconfig.hold_install_lock():
+        sys.exit(0)
+    _own_launchd_output()
     # Wire crash diagnostics BEFORE asyncio.run so the tray thread + every
     # exit path is covered for the whole run (see _install_crash_diagnostics).
     # It runs before the boot guard too, so a crash-looping build's native-fault
@@ -1058,15 +1148,21 @@ def main() -> None:
         except ImportError:
             pass
 
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_main(args.config, machine_secret))
+
+
+def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Oto Dock Satellite Daemon")
     parser.add_argument(
         "--config", type=Path, default=None,
         help="Path to satellite.conf (default: ~/.oto-dock/satellite.conf)",
     )
-    args = parser.parse_args()
-
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(_main(args.config))
+    parser.add_argument(
+        "--secret-fd", type=int, default=None,
+        help="A pipe that holds the machine's secret (a compute machine on another server)",
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":

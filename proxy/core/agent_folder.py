@@ -74,3 +74,15 @@ def beneath_agent(path: str | os.PathLike[str], agent_name: str = "") -> tuple[P
         # The agents folder itself a link: a path joined at its real place.
         real = os.path.join(os.path.realpath(app_config.AGENTS_DIR), agent)
         return agent_root(agent), safe_fs.rel_under(text, real)
+
+
+#: Where the server's work refuses an agent folder that is a link: apps,
+#: uploads, the copy to computers and chat pictures each answer it.
+LINKED_FOLDER = ("This agent's folder is a link to another place. Apps, uploads, copies to computers and "
+                 "chat pictures do not work through a link. An admin can mount the disk at the agent's "
+                 "folder instead.")
+
+
+def is_link(agent_name: str) -> bool:
+    """Whether the agent's folder is itself a link (the operator's)."""
+    return bool(agent_name) and os.path.islink(app_config.get_agent_dir(agent_name))

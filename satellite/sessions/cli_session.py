@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import config
-from .._vendored import layout
+from .._vendored import cli_start_settings, codex_start_settings, layout
 from ..config import (
     hook_command,
     kill_process_tree,
@@ -57,169 +57,51 @@ _LAST_LINE_MAX = 300
 # answers; a request never answered ages out past this many.
 _PROMPT_INPUTS_MAX = 64
 
-# Claude Code's built-in plugins (2.1.287+) but the four the platform keeps
-# on (agents-md, diff, telemetry, the managed-only sec-default), switched off
-# by name in settings.json: an empty map leaves them on. The proxy's list
-# (core/layers/cli/config_dir.DISABLED_BUILTIN_PLUGINS) is the source; the
-# proxy suite holds the two equal.
-DISABLED_BUILTIN_PLUGINS = (
-    "cc-plugin-plugin-authoring@builtin",
-    "cc-plugin-you-should-know@builtin",
-    "cc-plugin-claude-test@builtin",
-    "cc-plugin-mods-guide@builtin",
-    "cc-plugin-mermaid@builtin",
-    "cc-plugin-responsive-mode@builtin",
-    "cc-plugin-tips@builtin",
-    # 2.1.306: charts drawn in the transcript, a chart tool and charts under
-    # MCP results. 2.1.312: the developer docs of platform.claude.com as an
-    # HTTP MCP server, with a claude-api skill. Both dark behind remote flags.
-    "cc-plugin-easel@builtin",
-    "cc-plugin-claude-platform@builtin",
-    # 2.1.322: the account-email check, on under these settings, refuses a
-    # shell command holding the signed-in email and a User-Agent without
-    # asking. The platform's gate judges commands; a refusal of its own ends
-    # an unattended run's call with no card to answer.
-    "cc-plugin-privacy@builtin",
-)
-
-# The events that carry a finished call's result to the forwarder: Claude
-# Code runs PostToolUse for a call that succeeded and PostToolUseFailure for
-# one that failed (a non-zero exit, a stopped command, a missing file, an MCP
-# error). The proxy's list (core/layers/cli/config_dir.TOOL_RESULT_EVENTS) is
-# the source; the proxy suite holds the two equal.
-TOOL_RESULT_EVENTS = ("PostToolUse", "PostToolUseFailure")
-
 
 def _format_time() -> str:
     return datetime.now(timezone.utc).strftime("%A, %B %d, %Y %H:%M")
 
 
-def _write_cli_hooks(claude_dir: Path, disallowed_tools: list | None = None,
-                     start_parts: int = 0, scripts_dir: Path | None = None) -> None:
-    """Write settings.json with hook config pointing to scripts in the .claude/ dir.
+def session_denied_argv(config: dict) -> list[str]:
+    """The session's own denials on the CLI's command line
+    (``session_disallowed_tools``: its tool limits, an outside person's
+    picks, no shell or web, a judge's read-only), as the platform's own spawn
+    puts them; never in the scope's shared settings, which every session of
+    the scope reads live. Empty when the start names none."""
+    names = config.get("session_disallowed_tools")
+    if not isinstance(names, list):
+        return []
+    names = [n for n in names if isinstance(n, str) and n and "," not in n]
+    return ["--disallowedTools", ",".join(names)] if names else []
 
-    Also disables Claude Code's built-in auto-memory subsystem
-    (``autoMemoryEnabled: false``) so satellite-side sessions match the
-    proxy-side behaviour — otodock memory-mcp is the only memory store.
-    Belt-and-braces with the env-var injection in ``CLISession.start``.
-    ``claude_dir`` is the folder the engine reads (a session's home when it
-    has one, so its settings are its own session's); the scripts stay in
-    ``scripts_dir``, the store.
+
+def _write_cli_hooks(claude_dir: Path, disallowed_tools: list | None = None,
+                     start_parts: int = 0, scripts_dir: Path | None = None,
+                     cleanup_days: int = 0) -> None:
+    """Write settings.json from the platform's builder
+    (``cli_start_settings.settings``, vendored) with this computer's values:
+    the hook commands ``hook_command`` names, the hook wait, the deny list
+    the platform shipped (none: no deny block), the status line only when
+    the platform shipped its script (an older platform has no route for
+    it), the start entries the payload asks for (none from a platform
+    that serves no start part), and the window of Claude Code's own
+    clean-up the payload names (none from an older platform: the CLI's 30
+    days). ``claude_dir`` is the folder the engine
+    reads (a session's home when it has one, so its settings are its own
+    session's); the scripts stay in ``scripts_dir``, the store. The file is
+    the scope's, so a headless session names the start entries whatever
+    kind of session wrote it last.
     """
     scripts = scripts_dir or claude_dir
-    gate = hook_command(scripts / "permission_gate.py")
-    forwarder = hook_command(scripts / "tool_result_forwarder.py")
-    subagent = hook_command(scripts / "subagent_tracker.py")
-    stop = hook_command(scripts / "stop_tracker.py")
-    usage_script = scripts / "usage_report.py"
-    start = hook_command(scripts / "start_context.py")
-
-    settings = {
-        "autoMemoryEnabled": False,
-        # Pin/freeze the CLI version: disable Claude Code's own auto-updater so a
-        # satellite install can't drift off the platform pin (the satellite
-        # reconciles the pinned version). Belt-and-braces with env
-        # DISABLE_AUTOUPDATER=1 set in CLISession/PtySession.
-        "autoUpdates": False,
-        # Platform is the only skill source: no marketplace plugin is enabled
-        # and every built-in but the four the platform keeps is off by name
-        # (mirrors the proxy-side settings builder).
-        "enabledPlugins": {plugin: False for plugin in DISABLED_BUILTIN_PLUGINS},
-        # Claude Code ≥ 2.1.275 syncs the signed-in claude.ai account's skills
-        # and plugins into the session; sessions run on pool accounts, so
-        # both stay off (mirrors core/layers/cli/config_dir.build_settings).
-        "syncClaudeAiSkills": False,
-        "syncClaudeAiPlugins": False,
-        # The account's claude.ai connectors (Claude Docs, Google Drive, …)
-        # would load as MCP servers too and act on the pool owner's account;
-        # off (mirrors the proxy builder).
-        "disableClaudeAiConnectors": True,
-        # Plan keeps Claude Code's plain plan semantics, not its auto mode's
-        # reviewer: a call it does not read as read-only becomes its ask,
-        # which the proxy answers from the gate's record (mirrors the proxy
-        # builder, which carries the rationale).
-        "useAutoModeDuringPlan": False,
-        # Built-in-tool deny list, shipped by the proxy (single source of truth:
-        # core/layers/cli/config_dir.DISALLOWED_BUILTIN_TOOLS alone: a session's own
-        # denials ride the gate over the tunnel, since this file is the scope's and
-        # the CLI reloads it live) so a REMOTE session enforces the
-        # SAME permissions.deny as the local sandbox (the claude.ai
-        # Cron/Trigger/Push/Artifact/integration tools; Skill is ALLOWED since 2026-07 —
-        # platform-managed skills activate through it). Omitted → no deny block.
-        **(
-            {"permissions": {"deny": list(disallowed_tools)}}
-            if disallowed_tools else {}
-        ),
-        # A terminal's status line report of its account's windows (mirrors
-        # the proxy builder, which carries the rationale). Only when the
-        # platform shipped the script: an older platform has no route for it.
-        **(
-            {"statusLine": {"type": "command", "command": hook_command(usage_script), "padding": 0}}
-            if usage_script.is_file() else {}
-        ),
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": "",
-                "hooks": [{
-                    "type": "command",
-                    "command": gate,
-                    "timeout": config.HOOK_WAIT_S,
-                    # Claude Code 2.1.295+: a gate that cannot start, times
-                    # out or exits non-zero blocks the call (the proxy's
-                    # builder writes the same; older CLIs ignore the key).
-                    # The gate alone, never the trackers.
-                    "onFailure": "block",
-                }],
-            }],
-            **{event: [{
-                "matcher": "",
-                "hooks": [{
-                    "type": "command",
-                    "command": forwarder,
-                    "timeout": 10,
-                }],
-            }] for event in TOOL_RESULT_EVENTS},
-            # Deterministic, idle-safe subagent completion (fg + bg). The
-            # script is shipped by the proxy via hook_scripts and written by
-            # _write_hook_scripts before this settings.json. The SubagentStop
-            # subprocess hits the loopback tunnel → /v1/hooks/subagent.
-            "SubagentStop": [{
-                "matcher": "",
-                "hooks": [{
-                    "type": "command",
-                    "command": subagent,
-                    "timeout": 10,
-                }],
-            }],
-            # Turn end (satellite 0.5.121; the same four events as the local
-            # sandbox — proxy docs/architecture/HOOKS.md): the interactive
-            # TUI's transcript pointer and the platform's turn_end verdict,
-            # which may hold the turn open. The week-long timeout is the
-            # gate's; the proxy bounds the wait. The script reaches
-            # /v1/hooks/stop over the loopback tunnel (allowlisted both sides).
-            "Stop": [{
-                "matcher": "",
-                "hooks": [{
-                    "type": "command",
-                    "command": stop,
-                    "timeout": config.HOOK_WAIT_S,
-                }],
-            }],
-        }
-    }
-    if start_parts > 0:
-        # A terminal's start asks the proxy for the start's riding part
-        # (proxy core/session/start_context.py): one entry per part,
-        # since Claude Code inlines a hook's context only up to 10,000
-        # characters. In a headless session, which gets the start on its
-        # first turn, the script answers only a compaction inside a turn:
-        # the file is the scope's, so it names the entries whatever kind of
-        # session wrote it last.
-        settings["hooks"]["SessionStart"] = [{
-            "matcher": "",
-            "hooks": [{"type": "command", "command": f"{start} {i} {start_parts}", "timeout": 20}
-                      for i in range(1, start_parts + 1)],
-        }]
+    settings = cli_start_settings.settings(
+        lambda script: hook_command(scripts / script),
+        gate_timeout=config.HOOK_WAIT_S,
+        stop_timeout=config.HOOK_WAIT_S,
+        deny=disallowed_tools,
+        status_line=(scripts / "usage_report.py").is_file(),
+        start_parts=start_parts,
+        cleanup_days=cleanup_days,
+    )
     write_if_changed(claude_dir / "settings.json", (json.dumps(settings, indent=2) + "\n").encode("utf-8"))
 
 
@@ -242,7 +124,8 @@ def rewrite_cli_hooks(session) -> None:
     cfg = getattr(session, "config", {})
     claude_dir = session._claude_dir
     _write_cli_hooks(getattr(session, "_engine_dir", None) or claude_dir, cfg.get("disallowed_tools"),
-                     int(cfg.get("start_context_parts") or 0), scripts_dir=claude_dir)
+                     int(cfg.get("start_context_parts") or 0), scripts_dir=claude_dir,
+                     cleanup_days=int(cfg.get("retention_days") or 0))
 
 
 def prompt_filename(session_id: str) -> str:
@@ -434,6 +317,8 @@ class CLISession:
         self._claude_dir.mkdir(parents=True, exist_ok=True)
         self._engine_dir = session_homes.open_home(
             self._claude_dir, self.session_id, self.config.get("session_home"))
+        if self._engine_dir != self._claude_dir:
+            session_homes.clear_store(self.agent_dir, self.config["claude_dir_relative"])
         self._cwd.mkdir(parents=True, exist_ok=True)
 
         # Defensive cleanup: wipe Claude Code's built-in auto-memory dirs
@@ -492,15 +377,15 @@ class CLISession:
 
         # Write hooks
         _write_cli_hooks(self._engine_dir, self.config.get("disallowed_tools"),
-                         int(self.config.get("start_context_parts") or 0), scripts_dir=self._claude_dir)
+                         int(self.config.get("start_context_parts") or 0), scripts_dir=self._claude_dir,
+                         cleanup_days=int(self.config.get("retention_days") or 0))
 
         # OAuth file delivery: the CLI authenticates from .credentials.json in
         # CLAUDE_CONFIG_DIR (never env — env is frozen at exec, so the pool's
         # rotation fan-out could never reach a live process). Rewritten on
         # rotation by ``credentials_update`` pushes (session_manager).
-        creds = self.config.get("credentials_json")
-        if creds:
-            session_homes.write_sign_in(self._engine_dir, ".credentials.json", creds)
+        session_homes.write_or_drop_sign_in(self._engine_dir, ".credentials.json",
+                                            self.config.get("credentials_json"))
 
         # Build command. The binary comes from pin-verified resolution, not
         # PATH — see host/cli_versions.py.
@@ -545,6 +430,7 @@ class CLISession:
             # the native branch (a real prompt could route to stdio, which
             # nothing answers).
             cmd += ["--permission-prompt-tool", "stdio"]
+        cmd += session_denied_argv(self.config)
         if mcp_config is not None:
             cmd += ["--mcp-config", str(mcp_file)]
         _is_resume = bool(
@@ -556,13 +442,9 @@ class CLISession:
         # resume would re-warm the session with the stock SDK prompt (no
         # agent identity). The proxy ships system_prompt on resume too.
         cmd += ["--append-system-prompt-file", str(prompt_file)]
-        # Claude Code ≥ 2.1.267 would otherwise re-send the prompt it recorded
-        # on the conversation's first request on every --resume, discarding
-        # the fresh file above; and only the platform's settings.json is read
-        # (a plugin enabled from a terminal at the local scope lands in
-        # settings.local.json). Mirrors the local CLI layer; both flags exist
-        # on the previous pin 2.1.281 too.
-        cmd += ["--system-prompt-snapshot", "off", "--setting-sources", "user"]
+        # The prompt's recording off (the fresh file above wins on --resume)
+        # and the platform's settings.json alone: every spawn's flags.
+        cmd += cli_start_settings.START_FLAGS
         cmd += ["--output-format", "stream-json"]
         cmd += ["--input-format", "stream-json"]
         cmd += ["--verbose", "--include-partial-messages"]
@@ -580,28 +462,11 @@ class CLISession:
         env.update(self.config.get("env", {}))
         env["CLAUDE_CONFIG_DIR"] = str(self._engine_dir)
         env["OTO_SESSION_ID"] = self.session_id
-        # Belt-and-braces disable of Claude Code's auto-memory subsystem
-        # (paired with ``autoMemoryEnabled: false`` in settings.json and
-        # the session-start memory-dir wipe above). See proxy-side
-        # ``env_builder.py`` for the matching local-session injection.
-        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-        env["DISABLE_AUTOUPDATER"] = "1"  # version pin/freeze (see VERSIONS.md)
-        # Platform is the only skill source — bundled CLI skills stay off;
-        # platform skills arrive as synced .claude/skills/ folders. Mirrors
-        # proxy env_builder.
-        env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
-        # Nested subagents (depth-3 default since CC 2.1.219) are invisible to
-        # the platform — freeze at depth 1. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] = "1"
-        # CC 2.1.233 removed Todo/Task tools on newer models; the dashboard
-        # todo checklist depends on their frames. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
-        # The advisor tool is a model call the platform can neither meter nor
-        # show. Mirrors proxy env_builder.
-        env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
-        # Tools that really start connect together, not three at a time.
-        # Mirrors proxy env_builder.
-        env["MCP_SERVER_CONNECTION_BATCH_SIZE"] = str(min(16, max(3, 2 * (os.cpu_count() or 1))))
+        # The flags every Claude Code spawn sets, the platform's included
+        # (auto memory, the updater, the bundled skills and the advisor tool
+        # off, nested sub-agents at depth 1, the todo tools on, the tools'
+        # connection window): ``cli_start_settings.spawn_env``.
+        env.update(cli_start_settings.spawn_env(codex_start_settings.root_bash()))
         env.pop("CLAUDECODE", None)
         # Force UTF-8 IO — Windows console default is cp1252 and breaks
         # tool-result JSON parse on non-ASCII content.
@@ -1172,13 +1037,14 @@ class CLISession:
         self.proc.stdin.write((msg + "\n").encode())
         await self.proc.stdin.drain()
 
-    def detect_file_changes(self) -> list[dict]:
-        """Compare current files against session-start snapshot. A compute
+    def detect_file_changes(self) -> list[file_sync.Change]:
+        """What changed since the session's baseline, in a thread, each change
+        claimed only as it is sent (``file_sync.report_changes``). A compute
         session beside the platform writes its folder itself: nothing to
         report."""
         if self._compute and not self._own_copy:
             return []
-        return file_sync.detect_changes(self.agent_dir, self._file_snapshot)
+        return file_sync.scan_changes(self.agent_dir, self._file_snapshot)
 
     @property
     def mcp_server_names(self) -> list[str]:

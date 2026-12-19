@@ -79,8 +79,7 @@ export default function Setup2FA() {
             <div className="space-y-4">
               <div>
                 <p className="text-sm text-primary mb-2">Scan this QR code with your authenticator app:</p>
-                {/* eslint-disable-next-line otodock/no-raw-palette -- a QR code keeps its light quiet zone in both themes */}
-                <div className="bg-white p-4 rounded-card inline-block">
+                <div className="bg-surface-white p-4 rounded-card inline-block">
                   {qrDataUrl
                     ? <img src={qrDataUrl} alt="TOTP QR Code" className="w-48 h-48" />
                     : <div className="w-48 h-48" />}

@@ -115,7 +115,7 @@ export interface AdminAgentUsage {
   breakdown: ProviderBreakdownEntry[]
 }
 
-/** Unattended spend per app (APPS.md "Handlers"): the runs an app's
+/** Unattended spend per app: the runs an app's
  * handler fired, named by the app while its row exists. */
 export interface AdminAppUsage {
   app_id: string
@@ -150,7 +150,7 @@ export interface AdminUsageOverview {
   agents: AdminAgentUsage[]
   /** Absent on an older proxy. */
   apps?: AdminAppUsage[]
-  /** Judge spend per check (CHECKS.md "Spend"); absent on an older proxy. */
+  /** Judge spend per check; absent on an older proxy. */
   checks?: AdminCheckUsage[]
   pool: Record<string, PoolCapStatus>
 }

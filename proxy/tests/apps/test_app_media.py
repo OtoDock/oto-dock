@@ -70,6 +70,7 @@ def _clean():
     call_rate.reset()
     media_links.reset()
     app_media._places.clear()
+    app_media._per_link.clear()
     yield
     app.dependency_overrides.pop(get_current_user, None)
     app_supervisor._instances.clear()
@@ -77,6 +78,7 @@ def _clean():
     call_rate.reset()
     media_links.reset()
     app_media._places.clear()
+    app_media._per_link.clear()
 
 
 @pytest.fixture
@@ -635,7 +637,7 @@ def test_another_apps_address_an_unknown_secret_and_a_dormant_app_answer_nothing
     _as(UserContext(sub="root-sub", email="root-sub@test.com", name="root", role="admin", agents=[]))
     admins = _link(row, "workspace/media/shot.png")
     assert _get(admins).status_code == 200
-    monkeypatch.setattr(app_media.db_apps, "personal_row_dormant", lambda r: True)
+    monkeypatch.setattr(app_media.db_apps, "app_row_dormant", lambda r: True)
     assert _get(admins).status_code == 404 and _get(url).status_code == 404
 
 
@@ -918,3 +920,627 @@ def test_the_secret_reaches_no_log_line(tree, caplog):
 
 def test_the_bucket_is_the_one_every_app_route_counts_with():
     assert app_proxy._take is call_rate.take and app_proxy._buckets is call_rate._buckets
+
+
+# ── the app's own media ─────────────────────────────────────────────────────
+
+SHOW = [{"id": "s", "label": "Show", "type": "platform", "method": "media.link"}]
+
+
+def _copy(row: dict, monkeypatch, name: str = "clip.mp4") -> dict:
+    from services.apps import app_media_store
+    monkeypatch.setattr(app_media_store.app_quota, "put_refusal", lambda r, size: "")
+    path = config.AGENTS_DIR / AGENT / "workspace" / "media" / name
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return app_media_store.put(row, fd, os.fstat(fd), title=name, folder="workspace/media", by="alice-sub")
+    finally:
+        os.close(fd)
+
+
+def _copy_address(row: dict, name: str, viewer: str = "alice-sub", kind: str = "video", **visitor) -> str:
+    from services.apps import app_media_store
+    link, _lease = media_links.issue_app(row["id"], name, kind, viewer_key=viewer,
+                                        judged_at=int(time.time()), **visitor)
+    media = app_media_store.open_copy(row, name)
+    os.close(media.fd)
+    return f"/v1/apps/{row['id']}/client/media?v={media_links.version(media.stat)}&t={link.secret}"
+
+
+def test_a_document_of_the_apps_media_is_only_ever_saved_and_by_the_install_s_own_pages(tree, monkeypatch):
+    row = _row(actions=SHOW)
+    (tree / "workspace" / "media" / "Brief 2026.pdf").write_bytes(b"%PDF-1.7\n" + b"0" * 64)
+    copy = _copy(row, monkeypatch, "Brief 2026.pdf")
+    url = _copy_address(row, copy["name"], kind="document")
+    for headers in ({"Sec-Fetch-Dest": "document", "Sec-Fetch-Site": "same-origin"},
+                    {"Sec-Fetch-Dest": "empty", "Sec-Fetch-Site": "none"}, {}):
+        r = _get(url, **headers)
+        assert r.status_code == 200 and r.content.startswith(b"%PDF-"), headers
+        assert r.headers["content-type"] == "application/octet-stream"
+        assert r.headers["content-disposition"] == "attachment; filename*=utf-8''Brief%202026.pdf"
+        assert "access-control-allow-origin" not in r.headers
+        assert r.headers["cross-origin-resource-policy"] == "same-origin"
+        assert r.headers["x-content-type-options"] == "nosniff" and "sandbox" in r.headers["content-security-policy"]
+    for dest in ("iframe", "embed", "object", "image", "video", "script"):
+        assert _get(url, **{"Sec-Fetch-Dest": dest}).status_code == 404, dest
+    for site in ("cross-site", "same-site"):
+        assert _get(url, **{"Sec-Fetch-Dest": "document", "Sec-Fetch-Site": site}).status_code == 404, site
+    # A film keeps its element rule: a navigation to it is refused as before.
+    film = _copy(row, monkeypatch)
+    assert _get(_copy_address(row, film["name"]), **{"Sec-Fetch-Dest": "document"}).status_code == 404
+
+
+def test_a_member_is_shown_a_copy_of_the_apps_media_while_its_entry_lets_them(tree, monkeypatch):
+    row = _row(actions=SHOW)
+    copy = _copy(row, monkeypatch)
+    url = _copy_address(row, copy["name"])
+    r = _get(url, **{"Sec-Fetch-Dest": "video"})
+    assert r.status_code == 200 and r.content == MP4
+    # Bob is a viewer: an entry whose floor is editor refuses him.
+    bob = _copy_address(row, copy["name"], viewer="bob-sub")
+    assert _get(bob).status_code == 200
+    from services.apps import app_media_store
+    floored = _row("floored", [{**SHOW[0], "min_role": "editor"}])
+    other = _copy(floored, monkeypatch)
+    assert _get(_copy_address(floored, other["name"], viewer="bob-sub")).status_code == 404
+    assert _get(_copy_address(floored, other["name"])).status_code == 200
+    # A copy a person removed ends its addresses at once.
+    app_media_store.remove(row, copy["name"], by="u1")
+    assert media_links.find(url.split("t=")[1], row["id"]) is None
+    assert _get(url).status_code == 404
+
+
+def test_a_copy_of_an_app_that_lost_its_approval_or_its_entry_is_not_shown(tree, monkeypatch):
+    row = _row(actions=SHOW)
+    copy = _copy(row, monkeypatch)
+    url = _copy_address(row, copy["name"])
+    task_store.clear_app_approval(row["id"])
+    assert _get(url).status_code == 404
+    plain = _row("plain", MEDIA)
+    other = _copy(plain, monkeypatch)
+    assert _get(_copy_address(plain, other["name"])).status_code == 404
+
+
+def test_a_visitors_secret_answers_nothing_on_the_members_route(tree, monkeypatch):
+    row = _row(actions=SHOW)
+    copy = _copy(row, monkeypatch)
+    # Even under a member's own key, a secret made for a link is refused here.
+    url = _copy_address(row, copy["name"], share_id="share-1", password_tag=_PH)
+    link = media_links.find(url.split("t=")[1], row["id"])
+    assert link is not None and link.address(os.stat(__file__)).startswith("app-media?")
+    assert _get(url, **{"Sec-Fetch-Dest": "video"}).status_code == 404
+    # The member's own address of the same copy is another one, and plays.
+    mine = _copy_address(row, copy["name"])
+    assert mine.split("t=")[1] != url.split("t=")[1]
+    assert _get(mine, **{"Sec-Fetch-Dest": "video"}).status_code == 200
+
+
+_PH = "0123456789abcdef"
+
+
+def test_another_link_or_password_makes_a_new_address_and_nothing_rewrites_one():
+    def ask(viewer="link:a", share="a", tag=_PH):
+        link, _ = media_links.issue_app("app-1", "AAAAAAAAAAAAAAAAAAAAAA.mp4", "video", viewer_key=viewer,
+                                        judged_at=1, share_id=share, password_tag=tag)
+        return link
+    first = ask()
+    assert ask() is first
+    other_link, other_password = ask(viewer="link:b", share="b"), ask(tag="fedcba9876543210")
+    member = ask(viewer="alice-sub", share="", tag="")
+    assert len({first.secret, other_link.secret, other_password.secret, member.secret}) == 4
+    assert (first.share_id, first.password_tag) == ("a", _PH)
+    assert (other_password.share_id, other_password.password_tag) == ("a", "fedcba9876543210")
+    assert member.share_id == "" and member.source == media_links.APP
+    # A workspace link of the same name is a third source of its own.
+    work, _ = media_links.issue("app-1", "alice-sub", "/x", "AAAAAAAAAAAAAAAAAAAAAA.mp4", "video")
+    assert work.secret != member.secret and work.source == media_links.FILE
+
+
+def test_a_links_visitors_hold_one_viewers_share_of_the_apps_places(monkeypatch):
+    monkeypatch.setattr(media_links, "MAX_PER_VIEWER", 3)
+    mine = [media_links.issue_app("app-1", f"{i:022d}.mp4", "video", viewer_key="alice-sub", judged_at=1)[0]
+            for i in range(3)]
+    for i in range(12):
+        media_links.issue_app("app-1", f"{i % 5:022d}.mp4", "video", viewer_key=f"session:{i}",
+                              judged_at=1, share_id="a", password_tag=_PH)
+    assert len(media_links._by_link[("app-1", "a")]) == 3
+    assert all(media_links._links.get(link.secret) is link for link in mine)
+    # One visitor is bounded as one viewer is.
+    for i in range(5):
+        media_links.issue_app("app-1", f"{i:022d}.png", "picture", viewer_key="link:b", judged_at=1,
+                              share_id="b", password_tag=_PH)
+    assert len(media_links._by_viewer[("app-1", "link:b")]) == 3
+    media_links.drop_name("app-1", f"{0:022d}.mp4")
+    assert all(link.rel != f"{0:022d}.mp4" for link in media_links._links.values())
+
+
+# ── a person's copy into the app, through the host's dialog ─────────────────
+
+PUT = [{"id": "p", "label": "Copy", "type": "platform", "method": "media.put"},
+       {"id": "d", "label": "Remove", "type": "platform", "method": "media.remove"}, *SHOW]
+
+
+def _put(row: dict, path: str = "workspace/media/clip.mp4", **args) -> dict:
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.put", json={"args": {"path": path, **args}})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _landed(row: dict, answer: dict) -> dict:
+    """A put's answer once its copy is whole, asked as the host asks after a
+    "copying" answer: a busy disk can take longer than the put's own wait."""
+    result = answer.get("result") or {}
+    if not answer.get("ok") or not result.get("copying"):
+        return answer
+    for _ in range(400):
+        state = client.post(f"/v1/apps/{row['id']}/catalog/media.put",
+                            json={"args": {"name": result["name"], "wait": True}}).json()["result"]
+        if state["state"] != "copying":
+            break
+        time.sleep(0.05)
+    assert state["state"] == "whole", state
+    return {"ok": True, "result": {k: state[k] for k in ("name", "kind", "size", "title")}}
+
+
+def test_a_dry_run_shows_what_the_copy_takes_and_the_copy_takes_exactly_that(tree):
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    dry = _put(row, dry=True)
+    assert dry["ok"], dry
+    seen = dry["result"]
+    assert seen["path"] == "workspace/media/clip.mp4" and seen["name"] == "clip.mp4"
+    assert seen["size"] == len(MP4) and seen["kind"] == "video" and seen["version"]
+    assert app_media_store.list_media(row) == []                       # the dry run copies nothing
+    out = _landed(row, _put(row, version=seen["version"]))
+    assert out["ok"], out
+    copy = out["result"]
+    assert copy["title"] == "clip.mp4" and copy["kind"] == "video"
+    assert app_media_store.read_index(row)[copy["name"]]["folder"] == "workspace/media"
+    assert app_media_store.read_index(row)[copy["name"]]["by"] == "alice-sub"
+    # A file changed since the dialog read it is refused, and so is a put
+    # with no version.
+    (tree / "workspace" / "media" / "clip.mp4").write_bytes(MP4 + b"more")
+    assert _put(row, version=seen["version"]) == {"ok": False, "reason": "The file changed. Try again."}
+    assert _put(row) == {"ok": False, "reason": "The file changed. Try again."}
+    assert len(app_media_store.list_media(row)) == 1
+
+
+def test_a_put_takes_a_file_of_a_declared_folder_of_a_kind_an_app_shows_up_to_the_size_limit(tree, monkeypatch):
+    row = _row(actions=PUT)
+    (tree / "workspace" / "elsewhere").mkdir()
+    (tree / "workspace" / "elsewhere" / "clip.mp4").write_bytes(MP4)
+    (tree / "workspace" / "media" / "page.html").write_bytes(PAGE)
+    assert "outside the app's declared" in _put(row, "workspace/elsewhere/clip.mp4", dry=True)["reason"]
+    assert "not a video" in _put(row, "workspace/media/page.html", dry=True)["reason"]
+    monkeypatch.setattr(config, "MAX_UPLOAD_SIZE_BYTES", len(MP4) - 1)
+    assert _put(row, dry=True) == {"ok": False, "reason": "the file is larger than 0 MB, the most a file may be here"}
+    # The limit is the upload's, read at each put.
+    monkeypatch.setattr(config, "MAX_UPLOAD_SIZE_BYTES", len(MP4))
+    assert _put(row, dry=True)["ok"]
+
+
+def test_a_put_takes_a_pdf_and_an_office_file_and_names_what_it_refuses(tree):
+    import io
+    import zipfile
+    row = _row(actions=PUT)
+    media = tree / "workspace" / "media"
+    (media / "brief.pdf").write_bytes(b"%PDF-1.7\n" + b"0" * 64)
+    doc = io.BytesIO()
+    main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    with zipfile.ZipFile(doc, "w") as z:
+        z.writestr("[Content_Types].xml", f'<Types><Override ContentType="{main}.main+xml"/></Types>')
+        z.writestr("word/document.xml", "<w/>")
+    (media / "plan.docx").write_bytes(doc.getvalue())
+    for name in ("brief.pdf", "plan.docx"):
+        dry = _put(row, f"workspace/media/{name}", dry=True)
+        assert dry["ok"] and dry["result"]["kind"] == "document", dry
+        assert _put(row, f"workspace/media/{name}", version=dry["result"]["version"])["result"]["kind"] == "document"
+    (media / "old.doc").write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
+    assert _put(row, "workspace/media/old.doc", dry=True) == {
+        "ok": False, "reason": "This file is in an old Office format. Save it as .docx, .xlsx or .pptx first."}
+    # The zip is read on the put's own road, at the dry run and at the put.
+    good = _put(row, "workspace/media/plan.docx", dry=True)["result"]["version"]
+    for name, files, reason in (
+            ("macro.docx", {"word/vbaProject.bin": "x"}, "This file has macros. Save it without them first."),
+            ("deck.docx", {}, "the file is not what its name says")):
+        out = io.BytesIO()
+        ctype = (f"{main}.main+xml" if files else
+                 "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml")
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("[Content_Types].xml", f'<Types><Override ContentType="{ctype}"/></Types>')
+            z.writestr("word/document.xml", "<w/>")
+            for part, data in files.items():
+                z.writestr(part, data)
+        (media / name).write_bytes(out.getvalue())
+        assert _put(row, f"workspace/media/{name}", dry=True) == {"ok": False, "reason": reason}, name
+        assert _put(row, f"workspace/media/{name}", version=good) == {"ok": False, "reason": reason}, name
+
+
+def test_a_put_holds_its_call_a_second_at_most_and_a_copy_no_lane_takes_holds_nothing(tree, monkeypatch):
+    import threading
+
+    from core import file_commit
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    monkeypatch.setattr(app_media_store.app_quota, "put_refusal", lambda r, size: "")
+    go, real = threading.Event(), app_media_store._copy_exactly
+    monkeypatch.setattr(app_media_store, "_copy_exactly", lambda *a, **k: (go.wait(10), real(*a, **k))[1])
+    version = _put(row, dry=True)["result"]["version"]
+    started = time.monotonic()
+    first = _put(row, version=version)
+    held = time.monotonic() - started
+    go.set()
+    assert first["ok"] and first["result"]["copying"] is True, first
+    assert app_media_store.FIRST_WAIT_S <= held < 2.0, held
+    for _ in range(100):
+        if app_media_store.copy_state(row, first["result"]["name"])["state"] == "whole":
+            break
+        time.sleep(0.05)
+
+    def refuse(*a, **k):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(file_commit, "submit_in", refuse)
+    assert _put(row, version=version) == {"ok": False, "reason": app_media_store.FAILED}
+    assert len(app_media_store.list_media(row)) == 1 and app_media_store.held(row).count == 1
+    with app_media_store._running_guard:
+        assert not app_media_store._running and not app_media_store._temps
+
+
+def test_a_long_copy_answers_copying_and_the_wait_answers_at_once_holding_no_place(tree, monkeypatch):
+    import threading
+
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    monkeypatch.setattr(app_media_store.app_quota, "put_refusal", lambda r, size: "")
+    monkeypatch.setattr(app_media_store, "FIRST_WAIT_S", 0.0)
+    go, real = threading.Event(), app_media_store._copy_exactly
+    monkeypatch.setattr(app_media_store, "_copy_exactly", lambda *a, **k: (go.wait(10), real(*a, **k))[1])
+    dry = _put(row, dry=True)["result"]
+    first = _put(row, version=dry["version"])
+    assert first["ok"] and first["result"]["copying"] is True, first
+    name = first["result"]["name"]
+
+    def wait():
+        return client.post(f"/v1/apps/{row['id']}/catalog/media.put", json={"args": {"name": name, "wait": True}}).json()
+
+    started = time.monotonic()
+    assert wait() == {"ok": True, "result": {"state": "copying"}}
+    # While the copy waits, the app's other platform calls are answered.
+    for _ in range(6):
+        assert wait()["ok"] and _put(row, dry=True)["ok"]
+    assert time.monotonic() - started < 3
+    go.set()
+    for _ in range(100):
+        state = wait()["result"]
+        if state["state"] != "copying":
+            break
+        time.sleep(0.05)
+    assert state == {"state": "whole", "name": name, "kind": "video", "size": len(MP4), "title": "clip.mp4"}
+
+
+def test_a_put_and_a_remove_are_an_editor_s_on_the_person_s_own_page(tree):
+    row = _row(actions=PUT)
+    floor = {a["method"]: a.get("min_role") for a in _mf.parse_actions(row)}
+    assert floor["media.put"] == floor["media.remove"] == "editor"
+    _as(BOB)
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.put", json={"args": {"path": "workspace/media/clip.mp4"}})
+    assert r.status_code == 403
+    _as(ALICE)
+    inst = app_supervisor.Instance(row_id=row["id"], name="live", row=row,
+                                   release_dir=config.get_agent_dir(AGENT),
+                                   data_dir=config.get_agent_dir(AGENT), host_port=1, state="up")
+    inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}"}, 3600)
+    app_supervisor._instances[(row["id"], "live")] = inst
+    viewer = client.post(f"/v1/apps/{row['id']}/viewer-token").json()["token"]
+    for method in ("media.put", "media.remove"):
+        r = client.post(f"/v1/apps/{row['id']}/platform/{method}", json={"args": {"name": "x"}},
+                        headers={"Authorization": f"Bearer {inst.token}", "X-OtoDock-Viewer": viewer})
+        # The server never copies; it may remove a copy of its own media.
+        if method == "media.put":
+            assert r.status_code == 403, r.text
+        else:
+            assert r.json() == {"ok": False, "reason": "no such media file"}
+        for other in (_user(is_api_key=True), _user(render_app=row["id"]), catalog.app_principal(row)):
+            with pytest.raises(PermissionError, match="own page"):
+                catalog.run_method(method, AGENT, row, other, {"path": "workspace/media/clip.mp4"},
+                                   path_gate=lambda *a, **k: pytest.fail("the gate ran"))
+
+
+def test_a_remove_is_a_member_s_of_the_agent_and_a_single_file_app_holds_no_media(tree, monkeypatch):
+    row = _row(actions=PUT)
+    copy = _copy(row, monkeypatch)
+    stranger = _user("carol-sub", {})                          # a person a share admitted, no member
+    with pytest.raises(PermissionError, match="for its members"):
+        catalog.run_method("media.remove", AGENT, row, stranger, {"name": copy["name"]},
+                           path_gate=lambda *a, **k: pytest.fail("the gate ran"))
+    page = {**row, "kind": "file"}
+    with pytest.raises(ValueError, match="only an app with its own folder holds media"):
+        catalog.run_method("media.put", AGENT, page, ALICE, {"path": "workspace/media/clip.mp4", "dry": True},
+                           path_gate=lambda *a, **k: pytest.fail("the gate ran"))
+
+
+def test_a_remove_takes_a_copy_and_its_addresses_away(tree, monkeypatch):
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    seen = _put(row, dry=True)["result"]
+    copy = _landed(row, _put(row, version=seen["version"]))["result"]
+    url = _copy_address(row, copy["name"])
+    assert _get(url).status_code == 200
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": copy["name"], "dry": True}})
+    assert r.json()["result"] == {"name": copy["name"], "kind": "video", "size": len(MP4), "title": "clip.mp4"}
+    assert _get(url).status_code == 200                                # a dry run removes nothing
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": copy["name"]}})
+    assert r.json() == {"ok": True, "result": {"removed": copy["name"]}}
+    assert _get(url).status_code == 404 and app_media_store.list_media(row) == []
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": copy["name"]}})
+    assert r.json() == {"ok": False, "reason": "no such media file"}
+
+
+def test_removing_all_media_is_a_manager_s_and_clears_a_record_that_cannot_be_read(tree, monkeypatch):
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    copy = _copy(row, monkeypatch)
+    url = _copy_address(row, copy["name"])
+    (app_media_store.media_dir(row) / app_media_store.INDEX_NAME).write_text("{not json")
+    assert app_media_store.sources(row) == (app_media_store.UNKNOWN_SOURCE,)
+    _sql("UPDATE user_agents SET agent_role = 'editor' WHERE sub = %s AND agent = %s", "bob-sub", AGENT)
+    _as(_user("bob-sub", {AGENT: "editor"}))
+    r = client.post(f"/v1/apps/{row['id']}/media/clear")
+    assert r.status_code == 403 and r.json()["detail"] == "A manager of this agent removes the app's media."
+    _as(ALICE)
+    assert client.post(f"/v1/apps/{row['id']}/media/clear").json() == {"status": "ok"}
+    assert not app_media_store.media_dir(row).exists() and app_media_store.sources(row) == ()
+    assert media_links.find(url.split("t=")[1], row["id"]) is None
+
+
+# ── the app's live server asks for an address ───────────────────────────────
+
+ASK = [*SHOW, {"id": "l", "label": "List", "type": "platform", "method": "media.list"}]
+
+
+def _live_server(row: dict, name: str = "live") -> app_supervisor.Instance:
+    inst = app_supervisor.Instance(row_id=row["id"], name=name, row=row, release_dir=config.get_agent_dir(AGENT),
+                                   data_dir=config.get_agent_dir(AGENT), host_port=1, state="up")
+    # The instance's name in the claims: two tokens minted in one second
+    # with the same claims are the same token.
+    inst.token = app_tokens.mint(row["id"], app_tokens.PURPOSE_LAUNCH, {"sub": f"app:{row['id']}", "copy": name},
+                                 3600)
+    app_supervisor._instances[(row["id"], name)] = inst
+    return inst
+
+
+def _server_ask(row: dict, method: str, bearer: str, viewer: str = "", **args):
+    headers = {"Authorization": f"Bearer {bearer}", **({"X-OtoDock-Viewer": viewer} if viewer else {})}
+    _as(None)
+    try:
+        return client.post(f"/v1/apps/{row['id']}/platform/{method}", json={"args": args}, headers=headers)
+    finally:
+        _as(ALICE)
+
+
+def test_the_live_server_removes_a_copy_on_the_app_s_own_reserve_and_the_page_keeps_its_road(tree, monkeypatch, caplog):
+    removing = [*ASK, {"id": "d", "label": "Remove", "type": "platform", "method": "media.remove"}]
+    row = _row(actions=removing)
+    inst = _live_server(row)
+    viewer = client.post(f"/v1/apps/{row['id']}/viewer-token").json()["token"]
+    paced: list[str] = []
+    real = call_rate.platform_call
+    monkeypatch.setattr(call_rate, "platform_call", lambda app_id, actor, *a: (paced.append(actor),
+                                                                                real(app_id, actor, *a)))
+    first, second = _copy(row, monkeypatch), _copy(row, monkeypatch)
+    with caplog.at_level(logging.INFO, logger="otodock.apps"):
+        out = _server_ask(row, "media.remove", inst.token, viewer, name=first["name"]).json()
+        assert out == {"ok": True, "result": {"removed": first["name"]}}
+        assert _server_ask(row, "media.remove", inst.token, name=second["name"]).json()["ok"]
+        render = app_tokens.mint(row["id"], app_tokens.PURPOSE_VIEWER,
+                                 {"principal": "user", "sub": "alice-sub", "render": "jti-1"}, 60)
+        fourth = _copy(row, monkeypatch)
+        assert _server_ask(row, "media.remove", inst.token, render, name=fourth["name"]).json()["ok"]
+    assert paced == [f"app:{row['id']}"] * 3
+    said = [r.getMessage() for r in caplog.records if "app media remove" in r.getMessage()]
+    assert said == [f"app media remove: app=studio name={first['name']} by=app for=member",
+                    f"app media remove: app=studio name={second['name']} by=app for=none",
+                    f"app media remove: app=studio name={fourth['name']} by=app for=render"]
+    third = _copy(row, monkeypatch)
+    # The preview, a person's own claim as the bearer and an app that does not
+    # declare the method are refused.
+    for bearer, claim in ((_live_server(row, "preview").token, viewer), (viewer, viewer)):
+        assert _server_ask(row, "media.remove", bearer, claim, name=third["name"]).status_code == 403
+    plain = _row("plain", actions=ASK)
+    assert _server_ask(plain, "media.remove", _live_server(plain).token, name=third["name"]).status_code in (403, 404)
+    # A person's own page removes through its own road, with its own gates.
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": third["name"]}})
+    assert r.json() == {"ok": True, "result": {"removed": third["name"]}}
+    for method in ("media.link", "media.list"):
+        r = client.post(f"/v1/apps/{row['id']}/catalog/{method}", json={"args": {"name": third["name"]}})
+        assert r.json() == {"ok": False, "reason": "only the app's own server may ask this"}
+
+
+def test_no_copy_is_removed_while_a_changed_manifest_waits_on_either_road(tree, monkeypatch):
+    removing = [*ASK, {"id": "d", "label": "Remove", "type": "platform", "method": "media.remove"}]
+    row = _row(actions=removing)
+    inst = _live_server(row)
+    copy = _copy(row, monkeypatch)
+    # A new release changes the manifest: it waits for a manager's approval.
+    row = _row(actions=[*ASK, {"id": "d", "label": "Remove a file", "type": "platform", "method": "media.remove"}],
+               approve=False)
+    assert not task_store.app_actions_approved(row)
+    assert _server_ask(row, "media.remove", inst.token, name=copy["name"]).status_code == 409
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": copy["name"]}})
+    assert r.status_code == 409, r.text
+    from services.apps import app_media_store
+    assert [c["name"] for c in app_media_store.list_media(row)] == [copy["name"]]
+
+
+def test_only_an_answer_the_platform_ended_itself_drops_the_server_s_error_line(tree, monkeypatch, caplog):
+    import socket
+    import threading
+
+    import uvicorn
+    row = _row(actions=PUT)
+    (tree / "workspace" / "media" / "long.mp4").write_bytes(MP4 + b"\0" * (24 * 1024 * 1024))
+    copy = _copy(row, monkeypatch, "long.mp4")
+    url = _copy_address(row, copy["name"])
+    monkeypatch.setattr(app_media, "RECHECK_S", 0.05)
+    _as(None)
+    lines: list[tuple[str, str]] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append((record.levelname, record.getMessage()))
+
+    server_log = logging.getLogger("uvicorn.error")
+    keep, level = Keep(), server_log.level
+    server_log.addHandler(keep)
+    server_log.setLevel(logging.INFO)
+
+    def serve(asgi):
+        server = uvicorn.Server(uvicorn.Config(asgi, host="127.0.0.1", port=0, lifespan="off", log_config=None))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        for _ in range(500):
+            if server.started:
+                break
+            time.sleep(0.01)
+        return server, thread, server.servers[0].sockets[0].getsockname()[1]
+
+    def fetch(port: int, path: str, middle=None) -> tuple[int, int]:
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            s.settimeout(20)
+            s.connect(("127.0.0.1", port))
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nSec-Fetch-Dest: video\r\n\r\n".encode())
+            got = b""
+            while b"\r\n\r\n" not in got:
+                got += s.recv(65536)
+            head, body = got.split(b"\r\n\r\n", 1)
+            declared = int(re.search(rb"content-length: (\d+)", head.lower()).group(1))
+            if middle is not None:
+                middle()
+                time.sleep(0.3)
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return declared, len(body)
+                body += chunk
+
+    async def short(scope, receive, send):
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"10")]})
+            await send({"type": "http.response.body", "body": b"abc", "more_body": True})
+
+    served = [serve(app), serve(short)]
+    try:
+        from services.apps import app_media_store
+        with caplog.at_level(logging.INFO, logger="otodock.apps"):
+            declared, received = fetch(served[0][2], url,
+                                       lambda: app_media_store.remove(row, copy["name"], by="alice-sub"))
+        assert received < declared == len(MP4) + 24 * 1024 * 1024
+        assert any("media link ended in the middle of an answer" in r.getMessage() for r in caplog.records)
+        assert fetch(served[1][2], "/") == (10, 3)
+        for _ in range(100):
+            if any(level == "ERROR" for level, _m in lines):
+                break
+            time.sleep(0.02)
+        assert [m for level, m in lines if level == "ERROR"] == ["ASGI callable returned without completing response."]
+    finally:
+        for server, thread, _port in served:
+            server.should_exit = True
+            thread.join(10)
+        server_log.removeHandler(keep)
+        server_log.setLevel(level)
+
+
+def test_a_removed_copy_s_address_ends_at_once(tree, monkeypatch):
+    from services.apps import app_media_store
+    row = _row(actions=PUT)
+    copy = _copy(row, monkeypatch)
+    url = _copy_address(row, copy["name"])
+    secret = url.split("t=")[1]
+    assert media_links.find(secret, row["id"]) is not None
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.remove", json={"args": {"name": copy["name"]}})
+    assert r.json()["ok"]
+    # Not at its next request: straight after the removal.
+    assert media_links.find(secret, row["id"]) is None
+    assert app_media_store.list_media(row) == []
+
+
+def test_the_live_server_asks_an_address_for_the_member_whose_claim_it_forwards(tree, monkeypatch):
+    row = _row(actions=ASK)
+    copy = _copy(row, monkeypatch)
+    inst = _live_server(row)
+    viewer = client.post(f"/v1/apps/{row['id']}/viewer-token").json()["token"]
+    paced: list[str] = []
+    real = call_rate.platform_call
+    monkeypatch.setattr(call_rate, "platform_call", lambda app_id, actor, *a: (paced.append(actor),
+                                                                                real(app_id, actor, *a)))
+    out = _server_ask(row, "media.link", inst.token, viewer, name=copy["name"]).json()
+    assert out["ok"], out
+    assert out["result"]["url"].startswith(f"/v1/apps/{row['id']}/client/media?v=") and paced == ["user:alice-sub"]
+    assert _get(out["result"]["url"], **{"Sec-Fetch-Dest": "video"}).status_code == 200
+    listed = _server_ask(row, "media.list", inst.token).json()
+    assert listed == {"ok": True, "result": {"media": [{"name": copy["name"], "kind": "video", "size": len(MP4),
+                                                         "title": "clip.mp4"}]}}
+    # No claim, a claim that is not a person's own and the preview's own
+    # server get no address, and a refused claim takes nothing from a reserve.
+    paced.clear()
+    agent_claim = app_tokens.mint(row["id"], app_tokens.PURPOSE_CALLER,
+                                  {"principal": app_tokens.PRINCIPAL_AGENT, "sub": "alice-sub"}, 60)
+    # The platform's render of the page carries a viewer claim of its own.
+    render = app_tokens.mint(row["id"], app_tokens.PURPOSE_VIEWER,
+                             {"principal": "user", "sub": "alice-sub", "render": "jti-1"}, 60)
+    for bearer, claim in ((inst.token, ""), (inst.token, agent_claim), (inst.token, "not-a-claim"),
+                          (inst.token, render), (_live_server(row, "preview").token, viewer)):
+        r = _server_ask(row, "media.link", bearer, claim, name=copy["name"])
+        assert r.status_code == 403, r.text
+    assert paced == []
+    # A person's own claim as the bearer, alone or forwarded beside itself,
+    # is no app's server.
+    for method in ("media.link", "media.list"):
+        r = _server_ask(row, method, viewer, viewer, name=copy["name"])
+        assert r.status_code == 403, r.text
+    # The person's own page, with its cookie, is refused too.
+    r = client.post(f"/v1/apps/{row['id']}/catalog/media.link", json={"args": {"name": copy["name"]}})
+    assert r.json() == {"ok": False, "reason": "only the app's own server may ask this"}
+    # An agent's session as the caller, alone and with the viewer's claim
+    # beside it, is refused and takes nothing.
+    from tests.conftest import live_session_token
+    session = live_session_token("media-agent-session", AGENT, "alice-sub")
+    paced.clear()
+    for claim in ("", viewer):
+        r = _server_ask(row, "media.link", session, claim, name=copy["name"])
+        assert r.status_code == 403, r.text
+    assert paced == []
+
+
+def test_a_member_s_address_is_judged_from_the_claim_s_time(tree, monkeypatch):
+    row = _row(actions=ASK)
+    copy = _copy(row, monkeypatch)
+    inst = _live_server(row)
+    _sql("UPDATE users SET created_at = (now() - interval '1 hour')::text WHERE sub = %s", "alice-sub")
+    real = time.time
+    with monkeypatch.context() as m:
+        m.setattr(app_tokens.time, "time", lambda: real() - 60)
+        viewer = client.post(f"/v1/apps/{row['id']}/viewer-token").json()["token"]
+    assert _server_ask(row, "media.link", inst.token, viewer, name=copy["name"]).json()["ok"]
+    # Every sign-in ended thirty seconds ago: after the claim, before the ask.
+    _sql("UPDATE users SET token_epoch_at = (now() - interval '30 seconds')::text WHERE sub = %s", "alice-sub")
+    assert _server_ask(row, "media.link", inst.token, viewer, name=copy["name"]).json() == {
+        "ok": False, "reason": "the viewer is unknown"}
+
+
+def test_a_member_below_the_entry_s_floor_or_without_it_gets_no_address(tree, monkeypatch):
+    row = _row(actions=[{**SHOW[0], "min_role": "editor"}])
+    copy = _copy(row, monkeypatch)
+    inst = _live_server(row)
+    _as(BOB)
+    viewer = client.post(f"/v1/apps/{row['id']}/viewer-token").json()["token"]
+    _as(ALICE)
+    assert not _server_ask(row, "media.link", inst.token, viewer, name=copy["name"]).json()["ok"]
+    plain = _row("plain", MEDIA)
+    other = _copy(plain, monkeypatch)
+    inst = _live_server(plain)
+    viewer = client.post(f"/v1/apps/{plain['id']}/viewer-token").json()["token"]
+    assert not _server_ask(plain, "media.link", inst.token, viewer, name=other["name"]).json()["ok"]
+    assert _server_ask(plain, "media.list", inst.token).status_code == 404

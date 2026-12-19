@@ -2,12 +2,14 @@
 and meetings.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 import json
 import logging
+import time
+
+import psycopg
 
 from core.permission_modes import ASK_MODE, AUTO_REVIEW_MODE
 from storage.schema_base import _drop_invalid_indexes, _index_exists
@@ -17,6 +19,35 @@ logger = logging.getLogger("otodock")
 #: The mode words a release before 1.9 stored in ``chats.permission_mode``,
 #: and the word each one is now. Only the migration below reads them.
 _MODES_BEFORE_1_9 = {"default": ASK_MODE, "acceptEdits": AUTO_REVIEW_MODE}
+
+#: The text search configuration every chat search names: English's parser,
+#: stop words and stems, with the ``unaccent`` dictionary first for the token
+#: types that can hold a letter outside ASCII when the extension exists
+#: (``_search_ignores_accents``). Without it the configuration is English's
+#: plain copy, so there is one code path either way.
+SEARCH_CONFIG = "otodock_search"
+
+# The token types whose text can hold a letter outside ASCII, and the
+# dictionary English gives each: the default parser keeps hosts, addresses,
+# paths and file names ASCII only, so the other types never meet an accent.
+_FOLDED_TOKENS = (("word, hword, hword_part", "english_stem"),
+                  ("numword, numhword, hword_numpart", "simple"))
+
+
+def sigma_folded(sql: str) -> str:
+    """A text expression with its final sigma as any sigma: ``unaccent``
+    keeps ``ς`` and Postgres lowers ``Σ`` to ``σ``, so ``ΣΟΦΟΣ`` would never
+    meet ``σοφός``. Every text the search vector or a lookup reads goes
+    through it."""
+    return f"translate({sql}, 'ς', 'σ')"
+
+
+# The search vector, the title above the text: the column's expression on a
+# fresh database and after a rebuild.
+_TITLE = sigma_folded("coalesce(title, '')")
+_TEXT = sigma_folded("coalesce(content, '')")
+_SEARCH_VECTOR = (f"setweight(to_tsvector('{SEARCH_CONFIG}', {_TITLE}), 'A') || "
+                  f"setweight(to_tsvector('{SEARCH_CONFIG}', {_TEXT}), 'B')")
 
 
 def init_chats(conn) -> None:
@@ -99,9 +130,9 @@ def init_chats(conn) -> None:
             -- opt-in project slug linking an orchestrator chat and its lanes.
             project_id TEXT NOT NULL DEFAULT '',
             -- '' | 'orchestrator' | 'worker' — stamped by the delegation spawn
-            -- path; drives the chat-list linkage accents (session H).
+            -- path; drives the chat-list linkage accents.
             delegate_role TEXT NOT NULL DEFAULT '',
-            -- the checks attached to this chat (CHECKS.md): a JSON list of
+            -- the checks attached to this chat: a JSON list of
             -- refs ('agent:<name>' | 'user:<name>'), '' = none. Attached by
             -- the checks tool for a chat, copied from the task for a run.
             -- Existing DBs: run_migrations adds it.
@@ -219,7 +250,7 @@ def init_chats(conn) -> None:
             -- (any authenticated user). `owner_sub` is recorded where a real
             -- user sub exists (workspace mints) and is not read by the rule.
             -- Share routes never read this table: a chat share serves copies
-            -- from its snapshot (SHARING.md).
+            -- from its snapshot.
             owner_sub TEXT NOT NULL DEFAULT '',
             agent TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
@@ -256,14 +287,18 @@ def init_chats(conn) -> None:
     # and deleted at its end (``storage/chat/open_turns.py``): a row the boot
     # finds is a turn the last process never finished. ``engine_open`` says
     # an engine turn runs (its result has not arrived); ``early_ranges`` (a
-    # JSON list of ``[after, upto]``) names the rows that engine turn saved
-    # before its end, committed with those rows (a replay deletes them).
+    # JSON list of ``[after, upto]``) names the rows of the engine turn that
+    # runs or last ran, committed with those rows (a replay writes only what
+    # they do not hold).
     # The facts a continue of the turn needs sit on the row from its start,
     # since a killed process writes nothing: who the session runs as
     # (``person``, a sub, '' for the agent itself), the kind of session, its
     # mode, the machine it runs on, the task run that drives it, the plan it
-    # implements, and ``card``, the permission card that waits on a person
-    # (JSON, '' when none). ``kind`` is '' only on a row an older release left.
+    # implements, ``card``, the permission card that waits on a person
+    # (JSON, '' when none), ``cap``, the role a session built below its
+    # person's role keeps ('' none), and ``typist``, the person who typed the
+    # engine turn that runs ('' nobody). ``kind`` is '' only on a row an older
+    # release left.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS chat_open_turns (
             chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -278,7 +313,9 @@ def init_chats(conn) -> None:
             machine_id TEXT NOT NULL DEFAULT '',
             run_id TEXT NOT NULL DEFAULT '',
             plan TEXT NOT NULL DEFAULT '',
-            card TEXT NOT NULL DEFAULT ''
+            card TEXT NOT NULL DEFAULT '',
+            cap TEXT NOT NULL DEFAULT '',
+            typist TEXT NOT NULL DEFAULT ''
         )
     """)
 
@@ -288,8 +325,11 @@ def init_chats(conn) -> None:
     # (``services/scheduler/continue_pass.py``) works from them. ``state``:
     # ``pending`` (the pass takes it), ``waiting`` (its machine has not said
     # whether it still holds the session), ``running`` (the pass holds it),
-    # then ``continued``, ``gave_way``, ``dropped`` or ``left``. No role is
-    # stored: the pass reads the person's standing when it starts a session.
+    # then ``continued``, ``gave_way``, ``dropped`` or ``left``. The role a
+    # session built below its person's role keeps is stored (``cap``, '' for
+    # none): the pass reads the person's standing and keeps at most that role.
+    # So is who typed the turn (``typist``, '' nobody): only such a turn is
+    # continued as typed.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS chat_cut_turns (
             id BIGSERIAL PRIMARY KEY,
@@ -303,6 +343,8 @@ def init_chats(conn) -> None:
             run_id TEXT NOT NULL DEFAULT '',
             plan TEXT NOT NULL DEFAULT '',
             card TEXT NOT NULL DEFAULT '',
+            cap TEXT NOT NULL DEFAULT '',
+            typist TEXT NOT NULL DEFAULT '',
             engine_open BOOLEAN NOT NULL DEFAULT TRUE,
             started_at TEXT NOT NULL DEFAULT '',
             cause TEXT NOT NULL,
@@ -318,17 +360,24 @@ def init_chats(conn) -> None:
 
     # A reload or a move the agent asked for that waits for its turn's end
     # (``storage/chat/pending_rebuilds.py``): the waiter is a task in memory,
-    # the row is what a restart finds. One per chat, gone when the waiter ends.
+    # the row is what a restart finds. One per chat and slot, gone when the
+    # waiter ends. Existing DBs: _pending_rebuild_slot.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS chat_pending_rebuilds (
-            chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            slot TEXT NOT NULL DEFAULT 'turn',
             what TEXT NOT NULL,
             person TEXT NOT NULL DEFAULT '',
             reason TEXT NOT NULL DEFAULT '',
             target TEXT NOT NULL DEFAULT '',
             choices TEXT NOT NULL DEFAULT '{}',
             deadline TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            -- The role a session built below its person's role asked at,
+            -- which the waiter keeps after a restart; '' none. Existing DBs:
+            -- _pending_rebuild_cap.
+            cap TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (chat_id, slot)
         )
     """)
 
@@ -346,20 +395,20 @@ def init_chats(conn) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_plans_chat ON chat_plans(chat_id)")
 
     # --- FTS: chat_search with tsvector (replaces FTS5) ---
-    conn.execute("""
+    _search_configuration(conn)
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS chat_search (
             chat_id TEXT PRIMARY KEY,
             user_sub TEXT NOT NULL,
             agent TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL DEFAULT '',
-            search_vector TSVECTOR GENERATED ALWAYS AS (
-                setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
-                setweight(to_tsvector('english', coalesce(content, '')), 'B')
-            ) STORED
+            search_vector TSVECTOR GENERATED ALWAYS AS ({_SEARCH_VECTOR}) STORED
         )
     """)
-    if not _index_exists(conn, "idx_chat_search_vector"):
+    # A column a ``DROP EXTENSION unaccent CASCADE`` took is made again, with
+    # its index, by ``_search_ignores_accents``.
+    if not _index_exists(conn, "idx_chat_search_vector") and _has_search_column(conn):
         conn.execute(
             "CREATE INDEX idx_chat_search_vector ON chat_search USING GIN(search_vector)"
         )
@@ -423,6 +472,10 @@ def init_meetings(conn) -> None:
             parent_run_id TEXT,
             scope TEXT NOT NULL DEFAULT 'user',
             created_by TEXT,
+            -- The role a session built below its person's role convened it
+            -- at, which its participants keep; '' none. Existing DBs:
+            -- _meeting_role_cap.
+            role_cap TEXT NOT NULL DEFAULT '',
             summary TEXT DEFAULT '',
             cost_usd REAL DEFAULT 0,
             created_at TEXT NOT NULL,
@@ -459,7 +512,8 @@ def init_reply_reports(conn) -> None:
     the server stored it, the chat's title when it was reported, and when
     the admins were told (``notified_at``: the notice gap runs from a
     person's last notified report). One per person and reply. A report
-    outlives its chat (``chat_id`` set NULL, the text and the title kept)
+    outlives its chat (``chat_id`` set NULL, the text, the title and the
+    reply's time kept: ``reply_at``, the reply's row's ``created_at`` text)
     and goes a year after it was filed (``db_reply_reports.KEEP_DAYS``, the
     retention sweep); a message row can go alone (a turn replayed after a
     restart writes its rows again), so the message id carries no FK. An
@@ -480,6 +534,7 @@ def init_reply_reports(conn) -> None:
             note          TEXT NOT NULL DEFAULT '',
             reply_text    TEXT NOT NULL DEFAULT '',
             chat_title    TEXT NOT NULL DEFAULT '',
+            reply_at      TEXT NOT NULL DEFAULT '',
             created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
             notified_at   TIMESTAMPTZ,
             dismissed_at  TIMESTAMPTZ,
@@ -503,6 +558,11 @@ def init_reply_reports(conn) -> None:
     conn.execute(
         "ALTER TABLE reply_reports ADD COLUMN IF NOT EXISTS chat_title TEXT NOT NULL DEFAULT ''"
     )
+    # A report filed before it kept its reply's time: filled once by
+    # migrate_chat (_reply_reports_reply_at) while its reply's row is there.
+    conn.execute(
+        "ALTER TABLE reply_reports ADD COLUMN IF NOT EXISTS reply_at TEXT NOT NULL DEFAULT ''"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_reply_reports_reporter "
         "ON reply_reports (reporter_sub, created_at)"
@@ -512,6 +572,33 @@ def init_reply_reports(conn) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_reply_reports_chat ON reply_reports (chat_id)"
     )
+
+
+_REPLY_AT_FLAG = "reply_reports_reply_at_filled"
+
+
+def _reply_reports_reply_at(conn) -> None:
+    """Every report filed before a report kept its reply's time takes it
+    from the reply's row, while the chat holds that row; one whose chat is
+    gone already stays without a time. Once, under a done flag, inside a
+    SAVEPOINT: a failure leaves the flag unset and the next start tries
+    again."""
+    if conn.execute("SELECT 1 FROM platform_settings WHERE key = %s", (_REPLY_AT_FLAG,)).fetchone():
+        return
+    conn.execute("SAVEPOINT reply_reports_reply_at")
+    try:
+        filled = conn.execute(
+            "UPDATE reply_reports r SET reply_at = m.created_at FROM chat_messages m "
+            "WHERE r.reply_at = '' AND m.id = r.message_id AND m.chat_id = r.chat_id"
+        ).rowcount
+        conn.execute("INSERT INTO platform_settings (key, value) VALUES (%s, 'done') "
+                     "ON CONFLICT (key) DO NOTHING", (_REPLY_AT_FLAG,))
+        conn.execute("RELEASE SAVEPOINT reply_reports_reply_at")
+        if filled:
+            logger.info("reply_reports: the reply's time kept on %d report(s)", filled)
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT reply_reports_reply_at")
+        logger.exception("reply_reports: the replies' times were not kept; the next start tries again")
 
 
 def _current_mode_words(conn) -> None:
@@ -542,8 +629,10 @@ def migrate_chat(conn) -> None:
     not on a fresh install, the boot's drift probe nor a test database, so
     the constraint DDL meets no pool (the reason the other constraints live
     in ``run_migrations``). Inside a SAVEPOINT: a failure leaves the reports
-    going with their chat and the next boot tries again."""
-    # 2026-09-17: checks (CHECKS.md). The checks attached to a chat (a JSON
+    going with their chat and the next boot tries again. The reports filed
+    before a report kept its reply's time take it from the reply's row, once,
+    under a done flag (``_reply_reports_reply_at``)."""
+    # Checks. The checks attached to a chat (a JSON
     # list of refs, '' = none) and to a task; empty on every pre-existing
     # row. The three checks tables are new tables (init_checks).
     conn.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS checks TEXT NOT NULL DEFAULT ''")
@@ -559,7 +648,7 @@ def migrate_chat(conn) -> None:
     for column in ("person", "kind", "mode", "machine_id", "run_id", "plan", "card"):
         conn.execute(f"ALTER TABLE chat_open_turns ADD COLUMN IF NOT EXISTS {column} "
                      "TEXT NOT NULL DEFAULT ''")
-    # 2026-07-18: durable delegate-wake replay — undeliverable delegate
+    # Durable delegate-wake replay — undeliverable delegate
     # results are stored on the parent chat and injected at its next
     # warmup/turn.
     conn.execute(
@@ -635,7 +724,14 @@ def migrate_chat(conn) -> None:
             logger.info("chat_input_queue: %d waiting message(s) of deleted people removed", gone)
         conn.execute("INSERT INTO platform_settings (key, value) VALUES (%s, 'done') "
                      "ON CONFLICT (key) DO NOTHING", (_QUEUE_FLAG,))
+    _reply_reports_reply_at(conn)
     _current_mode_words(conn)
+    _search_ignores_accents(conn)
+    _meeting_role_cap(conn)
+    _pending_rebuild_cap(conn)
+    _cut_turn_cap(conn)
+    _cut_turn_typist(conn)
+    _pending_rebuild_slot(conn)
     fk = conn.execute(
         "SELECT c.conname FROM pg_constraint c "
         "JOIN pg_class t ON t.oid = c.conrelid "
@@ -714,3 +810,175 @@ def backfill_conversation_records(conn) -> None:
         logger.info("conversation_records: %d existing conversation(s) recorded", made)
     conn.execute("INSERT INTO platform_settings (key, value) VALUES (%s, 'done') "
                  "ON CONFLICT (key) DO NOTHING", (_RECORDS_FLAG,))
+
+
+def _meeting_role_cap(conn) -> None:
+    """The role a meeting keeps: '' on every meeting written before the
+    column, whose participants run at their convener's role as they did."""
+    conn.execute("ALTER TABLE meetings ADD COLUMN IF NOT EXISTS role_cap TEXT NOT NULL DEFAULT ''")
+
+
+def _pending_rebuild_cap(conn) -> None:
+    """The role a waiting reload, move or continuation keeps across a
+    restart: '' on every row written before the column, read as none."""
+    conn.execute("ALTER TABLE chat_pending_rebuilds ADD COLUMN IF NOT EXISTS cap TEXT NOT NULL DEFAULT ''")
+
+
+def _cut_turn_cap(conn) -> None:
+    """The role a cut turn keeps: '' on every row written before the column,
+    which continues at its person's standing as it did."""
+    for table in ("chat_open_turns", "chat_cut_turns"):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS cap TEXT NOT NULL DEFAULT ''")
+
+
+def _cut_turn_typist(conn) -> None:
+    """Who typed a cut turn: '' on every row written before the column, so a
+    turn cut across the upgrade is continued as a turn nobody typed."""
+    for table in ("chat_open_turns", "chat_cut_turns"):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS typist TEXT NOT NULL DEFAULT ''")
+
+
+
+def _search_configuration(conn) -> None:
+    """``SEARCH_CONFIG`` in the schema the tables live in, as English's plain
+    copy when it is missing (``_search_ignores_accents`` adds ``unaccent``):
+    the search column names it, so it comes first."""
+    if not conn.execute(
+            "SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace "
+            "WHERE c.cfgname = %s AND n.nspname = current_schema()", (SEARCH_CONFIG,)).fetchone():
+        conn.execute(f"CREATE TEXT SEARCH CONFIGURATION {SEARCH_CONFIG} (COPY = pg_catalog.english)")
+
+
+def _unaccent_dictionary(conn) -> str | None:
+    """The ``unaccent`` dictionary named with the extension's own schema,
+    or None without the extension."""
+    row = conn.execute(
+        "SELECT quote_ident(n.nspname) AS schema FROM pg_extension e "
+        "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'unaccent'").fetchone()
+    return f"{row['schema']}.unaccent" if row else None
+
+
+def unaccent_installed(conn) -> bool:
+    """Whether the ``unaccent`` extension is in the database. The admins'
+    notice asks this, not the mapping, which a failed rebuild leaves without
+    ``unaccent`` while the extension is there."""
+    return _unaccent_dictionary(conn) is not None
+
+
+def search_ignores_accents(conn) -> bool:
+    """Whether ``SEARCH_CONFIG`` reads ``unaccent``: false where the database
+    user could not add the extension, and after a rebuild that failed."""
+    return conn.execute(
+        "SELECT 1 FROM pg_ts_config_map m JOIN pg_ts_dict d ON d.oid = m.mapdict "
+        "WHERE m.mapcfg = %s::regconfig AND d.dictname = 'unaccent' LIMIT 1",
+        (SEARCH_CONFIG,)).fetchone() is not None
+
+
+def _has_search_column(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM pg_attribute WHERE attrelid = 'chat_search'::regclass "
+        "AND attname = 'search_vector' AND NOT attisdropped").fetchone() is not None
+
+
+def _search_column_current(conn) -> bool:
+    """Whether the search column's expression is this release's."""
+    row = conn.execute(
+        "SELECT pg_get_expr(d.adbin, d.adrelid) AS e FROM pg_attrdef d "
+        "JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+        "WHERE d.adrelid = 'chat_search'::regclass AND a.attname = 'search_vector'").fetchone()
+    return bool(row) and f"{SEARCH_CONFIG}'::regconfig" in row["e"] and "translate(" in row["e"]
+
+
+#: What a database administrator runs where the database user may not add
+#: the extension (the log's words and the admins' notice).
+UNACCENT_LINE = "CREATE EXTENSION unaccent"
+
+
+def _search_ignores_accents(conn) -> None:
+    """2.1: chat search ignores accents, capitals and the final sigma. The
+    extension where the database user may add it (``unaccent`` is trusted: a
+    database owner may), then ``unaccent`` in ``SEARCH_CONFIG``'s mapping and
+    the search column rebuilt, together, when the expression is 2.0's or the
+    mapping lacks it (the stored vectors were made without it). A user that
+    may not add the extension starts all the same, its search as before, and
+    the first start after an admin added it finishes. A second start does
+    nothing."""
+    if not _unaccent_dictionary(conn):
+        conn.execute("SAVEPOINT search_unaccent")
+        try:
+            conn.execute("CREATE EXTENSION unaccent")
+            conn.execute("RELEASE SAVEPOINT search_unaccent")
+        except psycopg.Error as e:
+            conn.execute("ROLLBACK TO SAVEPOINT search_unaccent")
+            logger.warning(
+                "Chat search does not ignore accents: the database user may not add the unaccent "
+                "extension (%s). A database administrator runs %s in this database, and the next "
+                "start rebuilds the search index.", type(e).__name__, UNACCENT_LINE)
+    dictionary = _unaccent_dictionary(conn)
+    remap = dictionary if dictionary and not search_ignores_accents(conn) else None
+    if remap or not _search_column_current(conn):
+        _rebuild_search_column(conn, remap)
+
+
+# Measured: a rebuild reads about 3 MB of the table a second (its text as
+# stored, compressed, with 2.0's vectors).
+_REBUILD_MB_PER_S = 3.0
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 10:
+        return "a few seconds"
+    return f"about {round(seconds)} seconds" if seconds < 90 else f"about {round(seconds / 60)} minutes"
+
+
+def _rebuild_search_column(conn, dictionary: str | None) -> None:
+    """``dictionary`` into the mapping (when given) and the search column
+    made again from the stored text, in one savepoint: a failure (a vector
+    Postgres refuses, a full disk) keeps both as they were, and the next
+    start tries again."""
+    # The table's size on disk, read with no scan of its text.
+    table = conn.execute("SELECT pg_table_size('chat_search') AS bytes, "
+                         "EXISTS (SELECT 1 FROM chat_search) AS held").fetchone()
+    if table["held"]:
+        mb = table["bytes"] / 1e6
+        logger.info("Chat search: rebuilding its index over a %.0f MB table, which takes %s, longer on a slow "
+                    "disk. OtoDock starts when it ends.", mb, _duration(mb / _REBUILD_MB_PER_S))
+    started = time.monotonic()
+    conn.execute("SAVEPOINT search_column")
+    try:
+        if dictionary:
+            for tokens, stem in _FOLDED_TOKENS:
+                conn.execute(f"ALTER TEXT SEARCH CONFIGURATION {SEARCH_CONFIG} "
+                             f"ALTER MAPPING FOR {tokens} WITH {dictionary}, {stem}")
+        conn.execute("ALTER TABLE chat_search DROP COLUMN IF EXISTS search_vector")
+        conn.execute(f"ALTER TABLE chat_search ADD COLUMN search_vector TSVECTOR "
+                     f"GENERATED ALWAYS AS ({_SEARCH_VECTOR}) STORED")
+        conn.execute("CREATE INDEX idx_chat_search_vector ON chat_search USING GIN(search_vector)")
+        conn.execute("RELEASE SAVEPOINT search_column")
+    except psycopg.Error:
+        conn.execute("ROLLBACK TO SAVEPOINT search_column")
+        logger.exception("Chat search: the index was not rebuilt, search keeps the old one and the next "
+                         "start tries again")
+        return
+    if table["held"]:
+        logger.info("Chat search: its index rebuilt in %.1f s", time.monotonic() - started)
+
+
+def _pending_rebuild_slot(conn) -> None:
+    """A chat's waiting rows keyed by chat and slot: every row written before
+    the slot is a reload's, a move's or a continuation's, so it takes slot
+    ``turn``, and the key moves from the chat to the pair. Read from the
+    catalog, so a second start does nothing; in the caller's transaction."""
+    key = conn.execute(
+        "SELECT c.conname, array_agg(a.attname::text ORDER BY a.attname) AS columns "
+        "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (c.conkey) "
+        "WHERE t.relname = 'chat_pending_rebuilds' AND n.nspname = current_schema() AND c.contype = 'p' "
+        "GROUP BY c.conname").fetchone()
+    if key is not None and list(key["columns"]) == ["chat_id", "slot"]:
+        return
+    conn.execute("ALTER TABLE chat_pending_rebuilds ADD COLUMN IF NOT EXISTS slot TEXT NOT NULL DEFAULT 'turn'")
+    if key is not None:
+        conn.execute(f'ALTER TABLE chat_pending_rebuilds DROP CONSTRAINT "{key["conname"]}"')
+    conn.execute("ALTER TABLE chat_pending_rebuilds ADD PRIMARY KEY (chat_id, slot)")

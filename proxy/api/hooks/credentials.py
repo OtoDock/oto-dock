@@ -66,7 +66,8 @@ async def hook_mcp_credentials(authorization: str | None = Header(None)):
     environment) names the same pair and reaches only the token's names, read
     fresh: 404 with no bundle or no token half, 409 when the account needs a
     reconnect or the renewal is past its life, 503 while a token that is
-    running out cannot be refreshed yet.
+    running out cannot be refreshed yet. A tool taken out of its session
+    (its account left the agent) answers 409 with the sentence to both.
     """
     from core.credentials import mcp_broker
     token = capability_token(authorization)
@@ -79,12 +80,21 @@ async def hook_mcp_credentials(authorization: str | None = Header(None)):
     if live == 401:
         raise HTTPException(status_code=401, detail="Invalid or expired capability token")
     if isinstance(live, int):
+        _refuse_if_left(*(mcp_broker.verify_token(token) or ("", "")))
         # Session closed / purged / proxy restarted mid-session → fail fast so
         # the spawn-time wrapper errors cleanly instead of hanging on its timeout.
         raise HTTPException(status_code=404, detail="No credentials for this session")
     env = await _spawn_env(live[2])
     from core.credentials import credential_exit
     return {"env": {**env, **credential_exit.own_direct(live[0], getattr(live[2], "exit", ()) or (), env)}}
+
+
+def _refuse_if_left(sid: str, mcp: str) -> None:
+    """A tool taken out of its session (its account left the agent): 409
+    with the sentence, which the tool's wrapper takes as final."""
+    from core.credentials import mcp_broker
+    if sid and mcp_broker.withdrawn(sid, mcp):
+        raise HTTPException(status_code=409, detail=mcp_broker.ACCOUNT_LEFT)
 
 
 async def _spawn_env(bundle) -> dict[str, str]:
@@ -117,6 +127,8 @@ async def _renewed_token(sid: str, mcp: str) -> dict[str, str]:
     from services.oauth import oauth_account_store, oauth_refresh_worker
     bundle = mcp_broker.get(sid, mcp)
     cred = bundle.token if bundle is not None else None
+    if bundle is None:
+        _refuse_if_left(sid, mcp)
     if cred is None or not cred.renews:
         # A token the credential exit carries never renews in the session:
         # the tool holds a placeholder, and a renewal it kept from before a
@@ -153,6 +165,14 @@ class ExitRequest(BaseModel):
     # with the padding: the whole ask stays under the body the middleware
     # lets a command-line token send.
     body_b64: str | None = Field(default=None, max_length=44_000)
+
+
+# A remote address past the longest an honest repository has: GitHub's,
+# with a user, a token of 255 characters and a host of 253, is about 700
+# characters, and GitLab's deepest path (twenty groups of 255) about 5,500.
+_REMOTE_MAX_CHARS = 8192
+REMOTE_TOO_LONG = ("A git remote of this folder is longer than 8,192 characters, so OtoDock gives no credential "
+                   "here. Remove that remote or shorten its address, then run the command again.")
 
 
 class HookCliCredentialRequest(BaseModel):
@@ -207,6 +227,8 @@ async def hook_cli_credential(
     if req.request is not None:
         return await _exit_verdict(req, authorization)
     await _authorize_cli_bearer(authorization, req.session_id)
+    if any(len(remote) > _REMOTE_MAX_CHARS for remote in req.remotes):
+        raise HTTPException(status_code=400, detail=REMOTE_TOO_LONG)
     cred = mcp_broker.cli_credential(req.session_id, req.host)
     if cred is None:
         host = _named_host(req.host)
@@ -277,10 +299,11 @@ async def _exit_verdict(req: HookCliCredentialRequest, authorization: str | None
 
 def _reach_refusal(cred, req: HookCliCredentialRequest) -> str:
     """A narrowed GitHub reach judges what the command names: gh by its
-    arguments, git by the repository path it asks for."""
+    arguments, git by the repository path it asks for. A reach GitHub holds
+    keeps the commands that would print the token refused, and Read only."""
     from auth import github_reach
     reach = github_reach.Reach.from_dict(cred.reach)
-    if reach is None or not reach.narrows:
+    if reach is None or not (reach.narrows or reach.held):
         return ""
     if req.command:
         return github_reach.judge_gh(reach, [str(a)[:1024] for a in req.command], list(req.remotes),

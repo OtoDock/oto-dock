@@ -26,6 +26,8 @@ export async function copyText(text: string): Promise<boolean> {
   // textarea on the page cannot be selected, wherever the focus sits.
   ;(topModal()?.el ?? had?.closest('dialog, [role="dialog"]') ?? document.body).appendChild(ta)
   ta.select()
+  // Safari on iOS selects a read-only field only by its range.
+  ta.setSelectionRange(0, text.length)
   let ok: boolean
   try {
     ok = document.execCommand('copy')

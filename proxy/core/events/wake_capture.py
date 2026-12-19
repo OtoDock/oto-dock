@@ -133,6 +133,7 @@ async def capture_wake_turn(
     alive: Callable[[], bool] | None = None,
     turn_guard: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
     steered: Callable[[], bool] | None = None,
+    follow: Callable[[CommonEvent], None] | None = None,
 ) -> bool:
     """Record one wake bracket, ``first_frame`` (the init) included.
 
@@ -148,11 +149,14 @@ async def capture_wake_turn(
     ``steered`` says a message was steered into this turn since its last
     result: the CLI may take it after that result as a turn of its own, which
     opens at once, so a turn that opens within the steer grace is read
-    through as part of this one (``_peek_after_result``'s twin).
+    through as part of this one (``_peek_after_result``'s twin). ``follow``
+    sees every event of the bracket, the session's record of what the engine
+    runs (``RemoteSessionInfo.follow_engine``), with or without a chat.
     Returns True when a bracket was recorded to a chat (False: no chat
     row, or the bracket never closed — partial content is still flushed in
     that case).
     """
+    from core.events.pump_rows import read_scope
     from core.events.stream_pump import ChatStreamPump, _active_pumps
 
     # Lazy: core.layers.cli.layer imports the session module, which calls us.
@@ -160,8 +164,11 @@ async def capture_wake_turn(
     from core.layers.cli.layer import cli_chunk_to_events
     from core.layers.cli.translator import ClaudeCLIEventTranslator
     from core.session.session_state import get_session_client_type
+    from core.session.visibility import SCOPE_AGENT, runs_as_chat
     from storage import database as task_store
 
+    # No await from here until the pump is registered and the turn guard is
+    # entered: a send, a Stop and the idle closes meet this turn as any turn.
     chat = None
     try:
         chat = task_store.get_chat_by_session(session_id)
@@ -182,6 +189,8 @@ async def capture_wake_turn(
         engine_prompts.note_frame(session_id, data, in_turn=True)
         for chunk in translator.feed(data):
             for ev in cli_chunk_to_events(chunk):
+                if follow is not None:
+                    follow(ev)
                 if queue is not None:
                     queue.put_nowait(ev)
 
@@ -190,6 +199,8 @@ async def capture_wake_turn(
     async def _read_bracket() -> bool:
         """The bracket's frames, read to its result: the pump's producer, so
         a viewer's attach finds a running turn and a Stop cancels this."""
+        if pump is not None:
+            await read_scope(pump)
         deadline = time.monotonic() + ceiling
         _feed(first_frame)
         while time.monotonic() < deadline:
@@ -222,13 +233,13 @@ async def capture_wake_turn(
             producer=producer,
             event_queue=queue,
             perm_queue=None,
-            scope=chat.get("scope") or "user",
+            scope=SCOPE_AGENT,   # until ``_read_scope``
             # The DRIVER's kind, never the row's: a wake into the scheduler's
             # own session bills as a task turn; a dashboard session's as a
             # chat turn (and flips a finished run around it); a phone chat's
             # pump stays one the dashboard never attaches to.
             source_type=session_kind.driver_source_type(
-                get_session_client_type(session_id), chat),
+                get_session_client_type(session_id), chat, as_chat=runs_as_chat(chat)),
         )
         pump.records_engine_turn = True
         # Register for live streaming ONLY when the chat has no active pump.
@@ -246,7 +257,7 @@ async def capture_wake_turn(
         # unprompted assistant turn that follows.
         queue.put_nowait(CommonEvent(type=SYSTEM, data={
             "subtype": wire.SUBTYPE_BG_WAKE,
-            "message": "Background work finished — reviewing the result.",
+            "message": "Background work finished. The agent is reading the result.",
             "source": source,
         }))
 

@@ -92,4 +92,10 @@ export const CARD_WORDS = {
   listEmpty: 'Nothing to show.',
   openPage: 'Open the page',
   openRun: 'Open the run',
+  /** The agent's own note on a card, apart from the server's words. */
+  fromAgent: 'From the agent:',
+  /** The toggle that opens what a check's card saves. */
+  showSaves: 'Show what it saves',
+  hideSaves: 'Hide what it saves',
+  theScript: 'The script',
 } as const

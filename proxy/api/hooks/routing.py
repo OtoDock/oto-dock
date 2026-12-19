@@ -81,16 +81,16 @@ def resolve_hook_route(session_id: str) -> HookRoute:
 # The meeting tools whose call ends the participant's turn. The orchestrator
 # routes only at the turn boundary (it reads ``direct_to`` from the finished
 # turn), so a participant that keeps calling tools after routing stalls the
-# meeting: nobody else speaks until its turn ends. Observed live 2026-09-09:
-# a moderator called direct_to, then spent 304 s / 27 API turns on data
-# tools and peeking at the addressed agent's sessions for the reply it was
-# waiting for — the participant never got a turn and the meeting ended
-# with no summary. The prompt rule ("direct_to is your LAST action") is
-# reinforced here structurally: once the hook has allowed a routing tool,
-# every later tool call in the same turn is denied with a reason that says
-# when the replies arrive. Deliberately minimal (operator decision
-# 2026-09-09): one rule, no denial counting, no interrupt — the prompts and
-# tool results carry the contract, this is only the floor under them.
+# meeting: nobody else speaks until its turn ends. Without the denial a
+# moderator called direct_to, then spent 304 s / 27 API turns on data tools
+# and peeking at the addressed agent's sessions for the reply it was waiting
+# for — the participant never got a turn and the meeting ended with no
+# summary. The prompt rule ("direct_to is your LAST action") is reinforced
+# here structurally: once the hook has allowed a routing tool, every later
+# tool call in the same turn is denied with a reason that says when the
+# replies arrive. Deliberately minimal: one rule, no denial counting, no
+# interrupt — the prompts and tool results carry the contract, this is
+# only the floor under them.
 MEETING_ROUTING_TOOLS = frozenset(
     {"direct_to", "end_meeting", "propose_conclude", "leave_meeting"}
 )

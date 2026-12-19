@@ -11,6 +11,7 @@ import { useExecutionLayers } from '../api/agents'
 import { codingEngineNames, joinOr } from '../lib/engines'
 import { BUTTON_BASE, BUTTON_SIZE, BUTTON_VARIANT } from './ui/classes'
 import { BANNER_STRIP, BANNER_TONE } from './admin/bannerStrip'
+import { userSettingsPath } from './settings/sections'
 
 export default function SetupBanner() {
   const { user } = useAuth()
@@ -35,7 +36,7 @@ export default function SetupBanner() {
         </span>
       </div>
       <Link
-        to="/user-settings?tab=ai-engines"
+        to={userSettingsPath('ai-engines')}
         className={`${BUTTON_BASE} ${BUTTON_VARIANT.primary} ${BUTTON_SIZE.xs} shrink-0`}
       >
         Connect an AI engine

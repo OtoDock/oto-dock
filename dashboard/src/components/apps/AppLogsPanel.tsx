@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { fetchAppLogs, type PinnedApp } from '../../api/apps'
-import type { AppServerState } from '../../lib/status/appServer'
+import { APP_SERVER_STATE, type AppServerState } from '../../lib/status/appServer'
 import Button from '../ui/Button'
+import { KEYS_SET_BY_MANAGER, canSetSecrets } from './appRow'
 import { CARD } from '../ui/classes'
 
 /**
- * The server log of a folder app (APPS.md "The supervisor"): the last
+ * The server log of a folder app: the last
  * lines the supervisor wrote, with the server's state, for the owner or
  * an editor who opened Logs from the menu. Refreshes on request; never
  * streams (the log file is the source, the runtime is not).
@@ -26,7 +27,7 @@ const STATE_WORDS: Record<AppServerState, string> = {
   quota_full: 'stopped',
   static: 'no server, a client-only app',
   unapproved: 'waiting for approval',
-  secrets: 'waiting for a secret to be set. Open Settings in the menu',
+  secrets: 'waiting for a secret to be set',
   failed: 'failed to start',
 }
 
@@ -59,6 +60,7 @@ export default function AppLogsPanel({ app, onClose }: Props) {
         <span className="font-medium text-primary">Logs of “{app.title || app.slug}”</span>
         <span className="text-tertiary">
           server {STATE_WORDS[state as AppServerState] || server || '…'}{server.includes(':') ? `: ${server.split(':').slice(1).join(':').trim()}` : ''}
+          {state === APP_SERVER_STATE.SECRETS && (canSetSecrets(app) ? '. Open Settings in the menu' : `. ${KEYS_SET_BY_MANAGER}`)}
         </span>
         <span className="ml-auto flex items-center gap-1.5">
           <Button size="xs" onClick={() => setRefreshes((n) => n + 1)} disabled={loading}>

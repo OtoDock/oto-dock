@@ -315,7 +315,7 @@ def test_a_chat_waits_only_when_nothing_can_start_it_and_the_machine_is_coming_b
     away longer are not kept waiting."""
     from core.session import session_manager
     refused = {"c-1"}
-    monkeypatch.setattr(session_manager, "no_compute_for", lambda chat: chat["id"] in refused)
+    monkeypatch.setattr(session_manager, "no_compute_for", lambda chat, person=None: chat["id"] in refused)
     soon = {"on": True}
     monkeypatch.setattr(cb, "back_soon", lambda: soon["on"])
     assert cb.chat_waits({"id": "c-1"}) is True

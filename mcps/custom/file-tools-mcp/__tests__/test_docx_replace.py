@@ -481,6 +481,29 @@ def test_notes_are_story_parts_and_untouched_notes_stay_canonically_equal(tmp_pa
     assert canonical(endnotes) == canonical(ENDNOTES)
 
 
+def test_a_part_held_as_bytes_has_one_parse_every_operation_shares():
+    """An xml_patch, a replace and the id scan read a part python-docx holds
+    as bytes through one parse: no operation's edit is lost to another's
+    copy when the part is written back."""
+    from formats.docx.ids import IdAllocator
+    from ooxml import parts
+
+    doc = _doc(_p(_r("body")))
+    _add_part(doc, "footnotes", "footnotes", FOOTNOTES)
+    part = next(r.target_part for r in doc.part.rels.values() if r.reltype == RT + "footnotes")
+    root = parts.xml_root(part)
+    # An earlier operation (an xml_patch) gives the note's paragraph an id.
+    note_p = root.findall(".//" + _w("p"))[1]
+    note_p.set("{http://schemas.microsoft.com/office/word/2010/wordml}paraId", "0000ABCD")
+    result = _run(doc, "TOKEN", "v")
+    assert result.total == 1 and parts.xml_root(part) is root
+    blob = part.blob
+    assert b"See v here." in blob and b"0000ABCD" in blob
+    alloc = IdAllocator(doc)
+    alloc._scan()
+    assert 0xABCD in alloc._used
+
+
 def test_comments_only_with_comments_scope():
     doc = _doc(_p(_r("anchor")))
     paragraph = doc.paragraphs[0]

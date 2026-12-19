@@ -1,0 +1,351 @@
+{
+ "an entry of an older index": {
+  "decoded": {
+   "agent": "char-agent",
+   "agent_accounts": [],
+   "app_press": false,
+   "available_scopes": [
+    "user"
+   ],
+   "cli_session_id": "",
+   "config_visible": null,
+   "display_name": "",
+   "email": "",
+   "external_channel": "",
+   "external_claim": "",
+   "external_ephemeral": false,
+   "external_home": "",
+   "external_id": "",
+   "external_verified": false,
+   "is_admin_agent": false,
+   "knowledge_libraries": [
+    [
+     "lib",
+     "",
+     true
+    ],
+    [
+     "docs",
+     "guides",
+     false
+    ]
+   ],
+   "knowledge_rw": false,
+   "no_shell": false,
+   "no_web": false,
+   "open_line": false,
+   "outside_apps": [],
+   "outside_files_write": false,
+   "outside_grants": [],
+   "outside_knowledge": [],
+   "outside_web": false,
+   "persona_parts": "",
+   "placement": {
+    "agents_dir": "",
+    "allow_full_fs": false,
+    "claude_runtime_root": "",
+    "device_grants": [],
+    "exit_ok": false,
+    "exit_port": 0,
+    "exit_upstream": false,
+    "exit_why": "",
+    "has_display": null,
+    "home_dir": "",
+    "kind": "user_remote",
+    "label": "",
+    "machine_id": "laptop-old",
+    "mcps_dir": "",
+    "os": "",
+    "os_user": "",
+    "own_copy": false,
+    "reported_otodock_dir": "",
+    "satellite_version": "",
+    "session_homes": [],
+    "unresolved_home_dir": "",
+    "unresolved_otodock_dir": "",
+    "user_dirs": {}
+   },
+   "press_reach": "",
+   "principal": "user",
+   "read_only": false,
+   "role": "manager",
+   "role_cap": "",
+   "session_allowed_roots": [
+    "/srv/a"
+   ],
+   "session_scope": "user",
+   "ssh_hosts": [],
+   "subject_id": "",
+   "tool_limits": [],
+   "username": "carol",
+   "work_cwd": "",
+   "wrapup": "",
+   "wrapup_home": ""
+  },
+  "encoded_again": {
+   "agent": "char-agent",
+   "agent_accounts": [],
+   "app_press": false,
+   "available_scopes": [
+    "user"
+   ],
+   "cli_session_id": "",
+   "config_visible": null,
+   "display_name": "",
+   "email": "",
+   "external_channel": "",
+   "external_claim": "",
+   "external_ephemeral": false,
+   "external_home": "",
+   "external_id": "",
+   "external_verified": false,
+   "is_admin_agent": false,
+   "knowledge_libraries": [
+    [
+     "lib",
+     "",
+     true
+    ],
+    [
+     "docs",
+     "guides",
+     false
+    ]
+   ],
+   "knowledge_rw": false,
+   "no_shell": false,
+   "no_web": false,
+   "open_line": false,
+   "outside_apps": [],
+   "outside_files_write": false,
+   "outside_grants": [],
+   "outside_knowledge": [],
+   "outside_web": false,
+   "persona_parts": "",
+   "press_reach": "",
+   "principal": "user",
+   "read_only": false,
+   "role": "manager",
+   "role_cap": "",
+   "session_allowed_roots": [
+    "/srv/a"
+   ],
+   "session_scope": "user",
+   "ssh_hosts": [],
+   "subject_id": "",
+   "target_agents_dir": "",
+   "target_allow_full_fs": false,
+   "target_claude_runtime_root": "",
+   "target_device_grants": [],
+   "target_exit_ok": false,
+   "target_exit_port": 0,
+   "target_exit_upstream": false,
+   "target_exit_why": "",
+   "target_has_display": null,
+   "target_home_dir": "",
+   "target_kind": "user_remote",
+   "target_label": "",
+   "target_machine_id": "laptop-old",
+   "target_mcps_dir": "",
+   "target_os": "",
+   "target_os_user": "",
+   "target_otodock_dir": "",
+   "target_own_copy": false,
+   "target_satellite_version": "",
+   "target_session_homes": [],
+   "target_unresolved_home_dir": "",
+   "target_unresolved_otodock_dir": "",
+   "target_user_dirs": {},
+   "tool_limits": [],
+   "username": "carol",
+   "work_cwd": "",
+   "wrapup": "",
+   "wrapup_home": ""
+  }
+ },
+ "no placement keys": {
+  "decoded": {
+   "agent": "char-agent",
+   "agent_accounts": [
+    [
+     "tool",
+     "sub",
+     "L"
+    ]
+   ],
+   "app_press": false,
+   "available_scopes": [
+    "user",
+    "agent"
+   ],
+   "cli_session_id": "",
+   "config_visible": null,
+   "display_name": "",
+   "email": "",
+   "external_channel": "",
+   "external_claim": "",
+   "external_ephemeral": false,
+   "external_home": "",
+   "external_id": "",
+   "external_verified": false,
+   "is_admin_agent": false,
+   "knowledge_libraries": [],
+   "knowledge_rw": false,
+   "no_shell": false,
+   "no_web": false,
+   "open_line": false,
+   "outside_apps": [],
+   "outside_files_write": false,
+   "outside_grants": [
+    [
+     "srv",
+     null
+    ],
+    [
+     "srv2",
+     [
+      "read"
+     ]
+    ]
+   ],
+   "outside_knowledge": [],
+   "outside_web": false,
+   "persona_parts": "",
+   "placement": {
+    "agents_dir": "",
+    "allow_full_fs": false,
+    "claude_runtime_root": "",
+    "device_grants": [],
+    "exit_ok": false,
+    "exit_port": 0,
+    "exit_upstream": false,
+    "exit_why": "",
+    "has_display": null,
+    "home_dir": "",
+    "kind": "local",
+    "label": "",
+    "machine_id": "",
+    "mcps_dir": "",
+    "os": "",
+    "os_user": "",
+    "own_copy": false,
+    "reported_otodock_dir": "",
+    "satellite_version": "",
+    "session_homes": [],
+    "unresolved_home_dir": "",
+    "unresolved_otodock_dir": "",
+    "user_dirs": {}
+   },
+   "press_reach": "",
+   "principal": "user",
+   "read_only": false,
+   "role": "viewer",
+   "role_cap": "",
+   "session_allowed_roots": [],
+   "session_scope": "user",
+   "ssh_hosts": [],
+   "subject_id": "",
+   "tool_limits": [
+    [
+     "srv",
+     []
+    ]
+   ],
+   "username": "",
+   "work_cwd": "",
+   "wrapup": "",
+   "wrapup_home": ""
+  },
+  "encoded_again": {
+   "agent": "char-agent",
+   "agent_accounts": [
+    [
+     "tool",
+     "sub",
+     "L"
+    ]
+   ],
+   "app_press": false,
+   "available_scopes": [
+    "user",
+    "agent"
+   ],
+   "cli_session_id": "",
+   "config_visible": null,
+   "display_name": "",
+   "email": "",
+   "external_channel": "",
+   "external_claim": "",
+   "external_ephemeral": false,
+   "external_home": "",
+   "external_id": "",
+   "external_verified": false,
+   "is_admin_agent": false,
+   "knowledge_libraries": [],
+   "knowledge_rw": false,
+   "no_shell": false,
+   "no_web": false,
+   "open_line": false,
+   "outside_apps": [],
+   "outside_files_write": false,
+   "outside_grants": [
+    [
+     "srv",
+     null
+    ],
+    [
+     "srv2",
+     [
+      "read"
+     ]
+    ]
+   ],
+   "outside_knowledge": [],
+   "outside_web": false,
+   "persona_parts": "",
+   "press_reach": "",
+   "principal": "user",
+   "read_only": false,
+   "role": "viewer",
+   "role_cap": "",
+   "session_allowed_roots": [],
+   "session_scope": "user",
+   "ssh_hosts": [],
+   "subject_id": "",
+   "target_agents_dir": "",
+   "target_allow_full_fs": false,
+   "target_claude_runtime_root": "",
+   "target_device_grants": [],
+   "target_exit_ok": false,
+   "target_exit_port": 0,
+   "target_exit_upstream": false,
+   "target_exit_why": "",
+   "target_has_display": null,
+   "target_home_dir": "",
+   "target_kind": "local",
+   "target_label": "",
+   "target_machine_id": "",
+   "target_mcps_dir": "",
+   "target_os": "",
+   "target_os_user": "",
+   "target_otodock_dir": "",
+   "target_own_copy": false,
+   "target_satellite_version": "",
+   "target_session_homes": [],
+   "target_unresolved_home_dir": "",
+   "target_unresolved_otodock_dir": "",
+   "target_user_dirs": {},
+   "tool_limits": [
+    [
+     "srv",
+     []
+    ]
+   ],
+   "username": "",
+   "work_cwd": "",
+   "wrapup": "",
+   "wrapup_home": ""
+  }
+ },
+ "required fields missing": "TypeError"
+}

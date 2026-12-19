@@ -260,7 +260,7 @@ def test_soon_notice_names_the_account_and_opens_ai_engines():
     kw = fire.await_args.kwargs
     assert kw["body"] == (
         "The login for “Claude Max (a@example.com)” ends in about 3 days. Press "
-        "Reconnect on its row in User Settings, AI Engines to renew it."
+        "Reconnect on its row in User Settings, AI Engines to refresh it."
     )
     assert kw["href"] == "/user-settings/ai-engines"
     assert "—" not in kw["body"] and "(s)" not in kw["body"]

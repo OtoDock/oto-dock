@@ -1,0 +1,92 @@
+{
+ "a clean template": {
+  "notes": [
+   "The task 'pinned' runs with no model choice, on its person's own engine or the agent's default engine. Claude Code CLI is not turned on for this agent.",
+   "The task 'auto' runs on Don't Ask. The engine it runs on has no reviewer."
+  ],
+  "tasks": [
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "plain"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "pinned"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "auto"
+   }
+  ],
+  "unchanged": false
+ },
+ "a mixed template": {
+  "notes": [
+   "The task 'retired' runs with no model choice, on its person's own engine or the agent's default engine. Claude Code CLI is not turned on for this agent.",
+   "The task 'model-only' runs with no model choice, on its person's own engine or the agent's default engine. The model gpt-6.2-sol is not turned on for any engine this agent allows.",
+   "The task 'turned-off' runs with no model choice, on its person's own engine or the agent's default engine. Claude Code CLI is not turned on for this agent.",
+   "The task 'auto-on-codex' runs with no model choice, on its person's own engine or the agent's default engine. OpenAI Codex is not turned on for this agent.",
+   "The task 'auto-on-codex' runs on Don't Ask. The engine it runs on has no reviewer.",
+   "The task 'auto-unpinned' runs on Don't Ask. The engine it runs on has no reviewer.",
+   "The task 'bad-pin-and-auto' runs with no model choice, on its person's own engine or the agent's default engine. Claude Code CLI is not turned on for this agent.",
+   "The task 'bad-pin-and-auto' runs on Don't Ask. The engine it runs on has no reviewer."
+  ],
+  "tasks": [
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "plain"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "retired"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "model-only"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "turned-off"
+   },
+   {
+    "layer": "direct-llm",
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "no-engine"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "auto-on-codex"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "auto-unpinned"
+   },
+   {
+    "layer": null,
+    "override_model": null,
+    "permission_mode": "",
+    "slug": "bad-pin-and-auto"
+   }
+  ],
+  "unchanged": false
+ }
+}

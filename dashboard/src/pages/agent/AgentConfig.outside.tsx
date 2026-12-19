@@ -15,8 +15,8 @@ import Dialog from '../../components/ui/Dialog'
 import InfoTip from '../../components/ui/InfoTip'
 import { Select } from '../../components/ui/Field'
 import Switch from '../../components/ui/Switch'
-import { BADGE_BASE, BADGE_TONE, CARD } from '../../components/ui/classes'
-import { CheckboxRow, SaveState, SettingRow } from '../../components/ui/SettingsControls'
+import { CARD } from '../../components/ui/classes'
+import { CheckboxRow, SaveState, SettingRow, Badge } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
 
 // ---------------------------------------------------------------------------
@@ -170,9 +170,10 @@ function ExternalIdentitiesCard({ name }: { name: string }) {
                   <p className="text-sm text-primary">
                     <label htmlFor={`outside-${t.mcp}`}>{t.label}</label>
                     {t.changed && (
-                      <span className={`ml-2 ${BADGE_BASE} ${BADGE_TONE.warning}`} title="The tool's maker changed what Read only gives.">
+                      <Badge variant="warning" className="ml-2" infoLabel={`Changed: ${t.label}`}
+                        info="The tool's maker changed what Read only gives.">
                         Changed
-                      </span>
+                      </Badge>
                     )}
                   </p>
                   <p className={`text-xs ${nothing ? 'text-status-warning-fg' : 'text-tertiary'}`}>
@@ -305,9 +306,10 @@ function ExternalIdentitiesCard({ name }: { name: string }) {
                 <p className="text-sm text-primary truncate">
                   {app.title}
                   {app.changed && (
-                    <span className={`ml-2 ${BADGE_BASE} ${BADGE_TONE.warning}`} title="A new release changed what this app opens to external identities.">
+                    <Badge variant="warning" className="ml-2" infoLabel={`Changed: ${app.title}`}
+                      info="A new release changed what this app opens to external identities.">
                       Changed
-                    </span>
+                    </Badge>
                   )}
                 </p>
                 {app.problem && <p className="text-xs text-tertiary">{app.problem}</p>}

@@ -453,7 +453,7 @@ def delete_department(department_id: str) -> list[str]:
             "WHERE department_id = %s",
             (department_id,),
         )
-        # Its shares end with it (SHARING.md): the id has no FK and would
+        # Its shares end with it: the id has no FK and would
         # dangle, naming a department nobody can see.
         conn.execute(
             "UPDATE shares SET revoked_at = %s WHERE grantee_department = %s "

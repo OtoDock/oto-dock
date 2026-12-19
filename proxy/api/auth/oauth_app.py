@@ -137,13 +137,13 @@ async def _install_page(
     except relay_client.RelayError as e:
         raise HTTPException(503, relay_client.relay_error_message(e.code)) from e
     except (httpx.HTTPError, OSError) as e:
-        raise HTTPException(503, "The hosted relay could not be reached; try again later") from e
+        raise HTTPException(503, "The hosted relay did not answer. Try again later.") from e
     if in_use.kind != oauth_app_kinds.KIND_GITHUB_APP or not in_use.slug:
         if in_use.hosted:
             raise HTTPException(409, "OtoDock's GitHub App is not available right now. Try again later.")
         raise HTTPException(
-            409, "This install's GitHub credentials are not a GitHub App now; "
-            "an admin sets one in MCP Servers.",
+            409, "This install's GitHub sign-in is not a GitHub App now. "
+            "An admin sets one up in Admin, MCP Servers.",
         )
     state = oauth_engine.create_state(
         user_sub=user_sub, mcp_name=mcp_name, provider_id=provider, services=[],
@@ -309,7 +309,7 @@ async def app_installations_refresh(
     key = (user.sub, body.mcp_name, body.account_label)
     now = time.monotonic()
     if now - _refresh_last.get(key, -_REFRESH_INTERVAL_S) < _REFRESH_INTERVAL_S:
-        raise HTTPException(429, "Refreshed a moment ago; try again in a few seconds")
+        raise HTTPException(429, "The list was refreshed a moment ago. Try again in a few seconds.")
     _refresh_last[key] = now
     try:
         meta = await asyncio.to_thread(
@@ -317,13 +317,13 @@ async def app_installations_refresh(
         )
     except OAuthTokenError as e:
         if e.code == INVALID_GRANT:
-            raise HTTPException(409, "The account's token no longer works; reconnect it") from e
-        raise HTTPException(503, "GitHub could not be reached; try again later") from e
+            raise HTTPException(409, "This account's sign-in no longer works. Reconnect it.") from e
+        raise HTTPException(503, "GitHub did not answer. Try again later.") from e
     except relay_client.RelayNotConfigured as e:
         raise HTTPException(503, str(e)) from e
     except relay_client.RelayError as e:
         raise HTTPException(503, relay_client.relay_error_message(e.code)) from e
     except (httpx.HTTPError, OSError) as e:
-        raise HTTPException(503, "The hosted relay could not be reached; try again later") from e
+        raise HTTPException(503, "The hosted relay did not answer. Try again later.") from e
     await asyncio.to_thread(github_apps.relist_at_relay, user.sub, body.mcp_name, body.account_label)
     return {"status": "ok", "installations": meta.get("installations") or []}

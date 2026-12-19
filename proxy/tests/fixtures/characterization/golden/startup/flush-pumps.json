@@ -14,6 +14,7 @@
   "order": []
  },
  "order": [
+  "close the queue of s-replayed",
   {
    "args": [
     "chat-replayed"
@@ -26,15 +27,21 @@
    ],
    "call": "mark_recover_pending"
   },
+  "close the queue of s-run",
   {
    "args": [
     "chat-run"
    ],
    "call": "suppress_recovery_flush"
   },
+  "the turn of s-open is the stop's cut",
   "abort s-open",
+  "the turn of s-plain is the stop's cut",
   "abort s-plain",
+  "the turn of s-raises is the stop's cut",
   "abort s-raises",
-  "the pump's tail ran"
+  "the pump's tail ran",
+  "give back the unsent of s-replayed",
+  "give back the unsent of s-run"
  ]
 }

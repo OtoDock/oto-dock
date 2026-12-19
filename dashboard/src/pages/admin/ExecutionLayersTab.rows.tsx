@@ -26,7 +26,7 @@ import { AddModelForm } from './ExecutionLayersTab.forms'
 import { SubscriptionWindowBars } from '../../components/engines/SubscriptionWindows'
 import AccountRunning from '../../components/engines/AccountRunning'
 import { TierMark } from '../../components/common/TierMark'
-import { TIER_LABELS, tierTitle } from '../../lib/tiers'
+import { TIER_LABELS, tierTitle } from '../../lib/models/tiers'
 import { ENGINE_SUBSCRIPTION_STATUS, type EngineSubscriptionStatus } from '../../lib/status/engineSubscription'
 import { useDialogs } from '../../components/ui/dialogs'
 import { toastError } from '../../lib/http/apiJson'
@@ -92,25 +92,28 @@ export function SubscriptionRow({
   const ending = loginEndsIn(sub)
   const endingLabel = ending ? loginEndingChip(ending) : ''
   const renewHint = ownerless
-    ? 'Nobody owns this account, so it cannot be renewed in place. Connect it again with Connect Account above, then remove this row.'
+    ? 'Nobody owns this account, so it cannot be refreshed in place. Connect it again with Connect Account above, then remove this row.'
     : sub.is_mine
-      ? 'To renew it, press Connect Account above and sign in as the same account.'
-      : 'Its owner renews it by signing in to the same account again.'
+      ? 'To refresh it, press Connect Account above and sign in as the same account.'
+      : 'Its owner refreshes it by signing in to the same account again.'
+
+  const shownName = sub.label || sub.oauth_email || (othersRow ? `${accountName} account`
+    : `${sub.provider} ${AUTH_TYPE_LABELS[sub.auth_type] || sub.auth_type}`)
+  // What the controls repeated per row are named after: the row as it reads,
+  // its label and the email under it (two rows can share a label).
+  const rowName = sub.label && sub.oauth_email ? `${sub.label}, ${sub.oauth_email}` : shownName
 
   return (
     <div className="flex flex-wrap items-center gap-2 sm:gap-3 py-2 px-3 rounded-card hover:bg-surface-hover group">
       {/* Info */}
       <div className="flex-1 min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-sm font-medium text-primary truncate">
-            {sub.label || sub.oauth_email || (othersRow ? `${accountName} account`
-              : `${sub.provider} ${AUTH_TYPE_LABELS[sub.auth_type] || sub.auth_type}`)}
-          </span>
+          <span className="text-sm font-medium text-primary truncate">{shownName}</span>
           <Badge variant={STATUS_VARIANT[sub.status] || 'neutral'}>{sub.status}</Badge>
           {endingLabel && (
             <span className="inline-flex items-center">
               <Badge variant="warning">{endingLabel}</Badge>
-              <InfoTip label={endingLabel}>{renewHint}</InfoTip>
+              <InfoTip label={`${endingLabel} for ${rowName}`}>{renewHint}</InfoTip>
             </span>
           )}
           <Badge>{AUTH_TYPE_LABELS[sub.auth_type] || sub.auth_type}</Badge>
@@ -140,7 +143,7 @@ export function SubscriptionRow({
                   />
                   Personal use
                 </label>
-                <InfoTip label="Personal use">The owner can use this account for their own chats</InfoTip>
+                <InfoTip label={`Personal use for ${rowName}`}>The owner can use this account for their own chats</InfoTip>
                 <SaveState state={stateOf('personal')} />
               </span>
             )}
@@ -157,7 +160,7 @@ export function SubscriptionRow({
                 />
                 Shared with agents
               </label>
-              <InfoTip label="Shared with agents">Add this account to the shared subscriptions your agents use</InfoTip>
+              <InfoTip label={`Shared with agents for ${rowName}`}>Add this account to the shared subscriptions your agents use</InfoTip>
               <SaveState state={stateOf('shared')} />
             </span>
           </div>
@@ -408,7 +411,7 @@ export function ModelRow({ model, layer, pricingEditable: enginePricesModels, xh
           </>)}
           <div className="flex gap-2">
             <Button variant="primary" size="xs" onClick={handleSave} disabled={updateMut.isPending}>
-              {updateMut.isPending ? 'Saving...' : 'Save'}
+              {updateMut.isPending ? 'Saving…' : 'Save'}
             </Button>
             <Button variant="ghost" size="xs" onClick={() => setExpanded(false)}>
               Cancel

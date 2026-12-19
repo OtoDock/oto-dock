@@ -7,14 +7,12 @@ mirror), but the frames ride the SAME dial-back socket as the audio — the
 proxy's attach layer owns the actual chat session and its per-layer turn
 mechanics.
 
-``supports_abort`` is True with INTERRUPT semantics
-(``abort_erases_turn=False``): ``abort_turn`` sends an ``abort_turn``
-frame on the dial-back socket and the proxy gracefully stops the in-flight
-turn per layer (headless graceful-stop without killing the process;
-interactive → ESC) — the user row and partial reply STAY in history and
-the attach layer stamps an interruption note on the next prompt, so the
-pipeline must NOT refold the aborted transcript into the next dispatch
-(that is the direct-layer erase model). The NEXT utterance still carries
+``supports_abort`` is True and ``abort_erases_turn`` False: ``abort_turn``
+sends an ``abort_turn`` frame on the dial-back socket and the proxy answers
+with the cut turn's ``done`` at once. It stops nothing: the agent's turn goes
+on, the user row and the reply stay in history, and the words that follow
+carry the note of what the person heard, so the pipeline never refolds the
+cut transcript into the next dispatch. The NEXT utterance still carries
 ``barge_in_chars`` for spoken-portion fidelity.
 """
 
@@ -32,8 +30,8 @@ class DuplexLlmClient:
 
     llm_mode = "duplex"
     supports_abort = True
-    # Interrupt semantics: the aborted turn stays in the chat history (the
-    # proxy notes the interruption) — the pipeline dispatches only NEW speech.
+    # The cut turn stays in the chat's history (the proxy notes what was
+    # heard): the pipeline dispatches only NEW speech.
     abort_erases_turn = False
 
     def __init__(self, conn):
@@ -109,11 +107,10 @@ class DuplexLlmClient:
                 # EITHER boundary finalizes the current TTS segment: Codex
                 # reports tool calls only on completion and interactive row
                 # feeds land post-hoc, so tool_end may be the only boundary a
-                # layer ever sends (live-test forensics: the weather turn
-                # relayed three tool_ends and zero tool_starts, and the
-                # pre-tool sentence sat unfinalized in the TTS context until
-                # the turn ended). Repeats are safe: an empty text buffer
-                # no-ops downstream.
+                # layer ever sends (a Codex turn can relay three tool_ends
+                # and zero tool_starts, and the pre-tool sentence would sit
+                # unfinalized in the TTS context until the turn ended).
+                # Repeats are safe: an empty text buffer no-ops downstream.
                 yield TOOL_USE_SIGNAL
             elif mtype == "session":
                 self.session_id = msg.get("data", {}).get("session_id")
@@ -137,13 +134,14 @@ class DuplexLlmClient:
             {"role": "assistant", "content": "".join(full_response)})
 
     async def abort_turn(self) -> None:
-        """Gracefully stop the in-flight turn proxy-side (barge-in).
+        """A talk-over (barge-in): the voice of the in-flight turn is cut.
 
-        Fire-and-forget frame: the proxy aborts per layer and the turn's
-        ``done`` arrives on the per-turn queue as generation unwinds —
-        which also unblocks a token loop parked on an empty queue (e.g. a
-        tool running upstream). Safe to call more than once and after the
-        turn finished: the proxy no-ops on a stale or absent turn."""
+        Fire-and-forget frame: the proxy answers with the cut turn's
+        ``done`` at once and stops nothing upstream (the agent's turn goes
+        on), which also unblocks a token loop parked on an empty queue
+        (e.g. a tool running upstream). Safe to call more than once and
+        after the turn finished: the proxy no-ops on a stale or absent
+        turn."""
         if self._turn_seq <= 0:
             return
         self._conn.send_event({

@@ -1,9 +1,8 @@
 """The permission context rendered from the placement descriptor is
-byte-identical to the one the disassembled fields rendered (core-seams
-phase 7, D19). The fixture holds ``build_permission_context`` for six
-placements × three engines, captured at ``30dca287`` before the first edit
-of the phase; the six contexts below are the same ones spelled through
-``PlacementCapabilities``.
+byte-identical to the one the disassembled fields rendered. The fixture
+holds ``build_permission_context`` for six placements × three engines,
+captured before the descriptor existed; the six contexts below are the
+same ones spelled through ``PlacementCapabilities``.
 """
 
 from __future__ import annotations

@@ -1,12 +1,10 @@
 [
  {
-  "is_remote": true,
   "registry": {
    "find_live_for_chat": "sid-remote",
    "get": {
     "sid-remote": "sid-remote"
    },
-   "live_local": [],
    "live_session_ids": [
     "sid-remote"
    ],
@@ -57,9 +55,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -95,10 +90,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready",
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -138,12 +129,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_cold_flush",
-     "_fire_submit",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -159,11 +144,15 @@
     12.0
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -199,11 +188,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_check_cold_flush",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -211,11 +195,15 @@
   "step": "the backstop Enter, once",
   "timers": [
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
     1.5
    ],
    [
-    "_run_post_output_tail",
+    "_run_submit_tail",
+    4.0
+   ],
+   [
+    "_ask_cold_flush_machine",
     4.0
    ],
    [
@@ -254,11 +242,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_title_timer",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": true,
     "turn_open": true
    }
@@ -331,10 +314,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -399,11 +378,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -438,11 +412,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -471,11 +440,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -514,11 +478,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -558,11 +517,6 @@
     ],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": false
    }
@@ -602,11 +556,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }
@@ -671,11 +620,6 @@
     "queue": [],
     "ready": true,
     "submitted_once": true,
-    "timers": [
-     "_fire_inject_backstop",
-     "_run_post_output_tail",
-     "_run_post_output_tail"
-    ],
     "title_armed": false,
     "turn_open": true
    }

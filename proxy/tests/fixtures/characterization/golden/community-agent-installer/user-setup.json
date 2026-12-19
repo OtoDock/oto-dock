@@ -1,0 +1,47 @@
+{
+ "answers": {
+  "a manager when the canonical file is gone": {
+   "apps": 0,
+   "dashboards": 0,
+   "notifications": 0,
+   "tasks": 0,
+   "triggers": 0,
+   "user_setup": 0
+  },
+  "a person with no username": {
+   "apps": 0,
+   "dashboards": 0,
+   "notifications": 0,
+   "tasks": 0,
+   "triggers": 0,
+   "user_setup": 0
+  },
+  "a viewer": {
+   "apps": 0,
+   "dashboards": 0,
+   "notifications": 0,
+   "tasks": 0,
+   "triggers": 0,
+   "user_setup": 1
+  },
+  "an editor who opted out": {
+   "apps": 0,
+   "dashboards": 0,
+   "notifications": 0,
+   "tasks": 0,
+   "triggers": 0,
+   "user_setup": 0
+  },
+  "the viewer again": {
+   "apps": 0,
+   "dashboards": 0,
+   "notifications": 0,
+   "tasks": 0,
+   "triggers": 0,
+   "user_setup": 0
+  }
+ },
+ "files": {
+  "users/viewer-user/context/user-setup.md": "Hand-written welcome.\n"
+ }
+}

@@ -17,6 +17,7 @@ from scenarios.s55_continuity import (
     SECOND_RESULT_S,
     _continued,
     _cut_cards,
+    _data,
     _held_call,
     _stop_and_start,
 )
@@ -31,8 +32,6 @@ WINDOW_S = 90.0
 # The model's answer comes this long after the call reached it: long enough for
 # the restart or the freeze to land while the turn is in flight.
 ANSWER_AFTER_S = 20
-# The calls of one turn start within this of each other.
-TURN_SPREAD_S = 5.0
 
 
 def _turn_on_machine(ctx, *, engine: str, model: str, terminal: bool = False):
@@ -64,6 +63,13 @@ def _restart_the_machine(ctx) -> None:
     check(done.returncode == 0, f"the machine did not start again: {done.stderr[-200:]}")
 
 
+def _agent_calls(ctx, tag: str) -> list[dict]:
+    """The model calls the agent made for a turn: each offers the agent's tools. A
+    Claude Code terminal also asks for the chat's title, with no tool, as its turn opens
+    and again once it ended, after its Stop hook: that is no turn."""
+    return [c for c in ctx.model_calls() if c.get("tag") == tag and c.get("tools")]
+
+
 def _answered_once(ctx, chat, tag: str, answer: str) -> None:
     """The turn's own answer lands once, with no card and nothing continued beside it."""
     def answered():
@@ -74,12 +80,11 @@ def _answered_once(ctx, chat, tag: str, answer: str) -> None:
     rows = ctx.owner.rows(chat.chat_id)
     check(not _continued(rows), f"the platform continued a turn its machine held: {_continued(rows)}")
     check(not _cut_cards(rows), f"a card for a turn its machine held: {_cut_cards(rows)}")
+    undelivered = [r for r in rows if r.get("event_type") == "system" and _data(r).get("subtype") == "undelivered_input"]
+    check(not undelivered, f"a message said undelivered beside a turn its machine held: {undelivered}")
     check(assistant_text(rows).count(answer) == 1, f"the answer once: {assistant_text(rows)[:200]!r}")
-    # A terminal's turn opens with two calls at once (Claude Code's own side
-    # call): one turn is calls that all start together, none after the cut.
-    made = sorted(float(c.get("t") or 0) for c in ctx.model_calls() if c.get("tag") == tag)
-    check(made and made[-1] - made[0] < TURN_SPREAD_S,
-          f"one turn of model calls: {len(made)} spread over {made[-1] - made[0] if made else 0:.0f} s")
+    made = _agent_calls(ctx, tag)
+    check(len(made) == 1, f"one model call for the turn: {len(made)}, at {[c.get('t') for c in made]}")
 
 
 def _away_past_the_window(ctx, pid: int, *, during=None) -> None:

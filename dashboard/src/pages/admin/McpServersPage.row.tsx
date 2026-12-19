@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useEnableMcp, useDisableMcp, useSetMcpConfig, useSetMcpToolFilter, useSetHostedServiceMode, useSetNetworkAccess, useSetKeepRunning, useDockerAction, useDeleteMcp, useStartMcpUpdate, UPDATE_JOB_END, ASSIGNMENT_PLATFORM, useAcceptMcpSource, useDismissMcpSourceChange, isUpdateOffer, automaticUpdateNote, McpServer, McpUpdateInfo, McpUpdateJob, McpUpdateFinished, McpSourceChange, McpSourceEnd } from '../../api/mcps'
+import { useEnableMcp, useDisableMcp, useSetMcpConfig, useSetMcpToolFilter, useSetHostedServiceMode, useSetNetworkAccess, useSetKeepRunning, useSetMemoryLimit, MEMORY_CHOICES, useDockerAction, useDeleteMcp, useStartMcpUpdate, UPDATE_JOB_END, ASSIGNMENT_PLATFORM, useAcceptMcpSource, useDismissMcpSourceChange, isUpdateOffer, automaticUpdateNote, McpServer, McpUpdateInfo, McpUpdateJob, McpUpdateFinished, McpSourceChange, McpSourceEnd } from '../../api/mcps'
 import { INPUT_MULTILINE_SECRET, isGitHubApp } from '../../lib/kinds/oauthApp'
 import { useAgents } from '../../api/agents'
 import { useSetInfraCredentials, useCredentialSchema } from '../../api/credentials'
@@ -15,12 +15,17 @@ import { DOCKER_STATUS as DOCKER, ENABLE_DOCKER, type DockerStatus } from '../..
 import { useDialogs } from '../../components/ui/dialogs'
 import { toastError } from '../../lib/http/apiJson'
 import Button from '../../components/ui/Button'
-import { Input } from '../../components/ui/Field'
+import { Input, Select } from '../../components/ui/Field'
 import { BADGE_BASE, BADGE_TONE, BUTTON_BASE, BUTTON_SIZE, CARD, CARD_BORDERED, FIELD, FIELD_BORDER, FIELD_COMPACT, SEGMENT } from '../../components/ui/classes'
 import Switch from '../../components/ui/Switch'
 import InfoTip from '../../components/ui/InfoTip'
 import { SaveState } from '../../components/ui/SettingsControls'
 import { useSaveState } from '../../hooks/useSaveState'
+
+/** A tool's own memory limit in MB, as the card says it. */
+function memorySize(mb: number): string {
+  return mb >= 1024 ? `${Math.round((mb / 1024) * 10) / 10} GB` : `${mb} MB`
+}
 
 // A label and a colour per container status (lib/status/docker.ts).
 const DOCKER_STATUS: Record<DockerStatus, { label: string; color: string }> = {
@@ -145,7 +150,7 @@ function RegisteredClientCard({ mcp, issuer, resourceHost, confidential, accepts
 
 // The pending change of a community MCP's catalog source: what moved,
 // whether the catalog entry declares it, what happens to the credentials,
-// and the Switch (proxy COMMUNITY-MARKETPLACE.md "Source changes").
+// and the Switch.
 function SourceChangeCard({ mcp, change }: { mcp: McpServer; change: McpSourceChange }) {
   const dialogs = useDialogs()
   const accept = useAcceptMcpSource()
@@ -332,6 +337,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
   const setHostedMode = useSetHostedServiceMode()
   const setNetworkAccess = useSetNetworkAccess()
   const setKeepRunning = useSetKeepRunning()
+  const setMemoryLimit = useSetMemoryLimit()
   const { authConfig } = useAuth()
   const deleteMcp = useDeleteMcp()
   const startUpdate = useStartMcpUpdate()
@@ -454,8 +460,6 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
             onChange={() => handleToggle()}
             disabled={lockedOn || enable.isPending || disable.isPending || updating}
             title={lockedOn ? 'Core MCP, always on' : mcp.enabled ? 'Disable' : 'Enable'}
-            // A core MCP is on and locked: dimmed less, so it still reads as on.
-            className={lockedOn ? 'disabled:opacity-70' : ''}
           />
         </span>
 
@@ -486,7 +490,8 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
               <span className={`${BADGE_BASE} ${BADGE_TONE.info}`}>Updating</span>
             ) : ordinaryUpdate && (
               <span className={`${BADGE_BASE} ${BADGE_TONE.info} animate-pulse`}>
-                {ordinaryUpdate.reason === 'manifest' ? 'Integration update' : `${ordinaryUpdate.latest} available`}
+                {ordinaryUpdate.reason === 'manifest' ? 'Integration update'
+                  : ordinaryUpdate.reason === 'image' ? 'Update again' : `${ordinaryUpdate.latest} available`}
               </span>
             )}
           </div>
@@ -628,6 +633,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                           ? (ordinaryUpdate.rebuild
                               ? 'Rebuild: its Python setup cannot run for agents'
                               : 'Integration update: its package details changed')
+                          : ordinaryUpdate.reason === 'image' ? 'The last update did not start. Update again.'
                           : <>{ordinaryUpdate.current} → {ordinaryUpdate.latest}</>}
                         <span className="text-secondary ml-1">({ordinaryUpdate.registry})</span>
                       </p>
@@ -667,7 +673,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                       onClick={async () => {
                         if (await dialogs.confirm({
                           title: `Delete "${mcp.label}"?`,
-                          body: 'This removes the MCP folder, settings, credentials, event subscriptions and agent assignments. This cannot be undone.',
+                          body: 'This removes the MCP folder, settings, credentials, event subscriptions and agent assignments. The accounts people connected through it are signed out too, unless another installed tool uses them. This cannot be undone.',
                           confirmLabel: 'Delete',
                           tone: 'danger',
                         })) {
@@ -751,6 +757,28 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                   {!mcp.docker_always_on && !authConfig?.cloud && (
                     <p className="text-2xs text-secondary leading-snug mt-1">Uses memory all the time.</p>
                   )}
+                  {/* The hosting sets each tool's memory on a managed or hosted install. */}
+                  {mcp.docker_mem_own !== undefined && !mcp.docker_mem_forced && (
+                    <div className="mt-3">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor={`mem-${mcp.name}`} className="text-xs text-primary">Memory limit</label>
+                        <InfoTip label="Memory limit">The most memory this tool may use. A change takes effect at once.</InfoTip>
+                        <SaveState state={stateOf('memory')} />
+                      </div>
+                      <Select compact id={`mem-${mcp.name}`} className="mt-1 max-w-56"
+                        value={mcp.docker_mem_limit ?? ''}
+                        disabled={setMemoryLimit.isPending}
+                        onChange={(e) => {
+                          const limit = e.target.value
+                          void run('memory', () => setMemoryLimit.mutateAsync({ name: mcp.name, limit }), { failTitle: 'The memory limit was not saved' })
+                        }}
+                      >
+                        {/* plain-sentences: allow: these words name the default choice */}
+                        <option value="">{memorySize(mcp.docker_mem_own)} (default)</option>
+                        {MEMORY_CHOICES.map(size => <option key={size} value={size}>{size.slice(0, -1)} GB</option>)}
+                      </Select>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -761,13 +789,19 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                   <div className="space-y-2.5">
                     {mcp.config_fields.map(f => (
                       <div key={f.key}>
-                        <label className="block text-xs text-secondary mb-1">{f.label}</label>
+                        <div className="flex items-center mb-1">
+                          <label className="text-xs text-secondary">{f.label}</label>
+                          {f.description && <InfoTip label={f.label}>{f.description}</InfoTip>}
+                        </div>
                         <Input compact
                           type={f.input_type === 'password' ? 'password' : 'text'}
                           value={configValues[f.key] ?? f.default ?? ''}
                           onChange={(e) => setConfigValues({ ...configValues, [f.key]: e.target.value })}
                           placeholder={f.default || ''}
                         />
+                        {f.user_overridable && (
+                          <p className="text-xs text-tertiary mt-1">Each person can set their own value for this.</p>
+                        )}
                       </div>
                     ))}
                     <div className="flex items-center gap-2 pt-1">
@@ -775,7 +809,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                         onClick={handleSaveConfig}
                         disabled={saveConfig.isPending}
                       >
-                        {saveConfig.isPending ? 'Saving...' : 'Save'}
+                        {saveConfig.isPending ? 'Saving…' : 'Save'}
                       </Button>
                       <SaveState state={stateOf('config')} besideButton />
                     </div>
@@ -811,7 +845,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                       <div className="text-xs text-primary">
                         <label htmlFor={`network-access-${mcp.name}`} className="cursor-pointer after:absolute after:inset-0">{label}</label>
                         <span className="relative z-10">
-                          <InfoTip label={label}>
+                          <InfoTip label={`${label} for ${mcp.label}`}>
                             {browser
                               ? 'Turned on, the browser reaches what this server reaches.'
                               : 'Agents that run on the platform cannot reach local addresses by default. Tick this to let this tool reach its address. Its agents then run on the platform\'s own compute machine.'}
@@ -864,7 +898,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                       toolFilterRegex === (mcp.tool_filter_regex || '')
                     }
                   >
-                    {saveToolFilter.isPending ? 'Saving...' : 'Save filter'}
+                    {saveToolFilter.isPending ? 'Saving…' : 'Save filter'}
                   </Button>
                   <SaveState state={stateOf('tool_filter')} besideButton />
                   {toolFilterError && (
@@ -914,7 +948,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                         }}
                         disabled={saveInfraCreds.isPending || Object.values(credValues).every(v => !v)}
                       >
-                        {saveInfraCreds.isPending ? 'Saving...' : 'Save'}
+                        {saveInfraCreds.isPending ? 'Saving…' : 'Save'}
                       </Button>
                       <SaveState state={stateOf('credentials')} besideButton />
                       {credError && <span className="text-xs text-status-danger-fg">{credError}</span>}
@@ -1106,7 +1140,7 @@ export function McpRow({ mcp, updateInfo, job, finished, autoUpdateEnabled = tru
                         }}
                         disabled={saveInfraCreds.isPending || Object.values(appCredValues).every(v => !v)}
                       >
-                        {saveInfraCreds.isPending ? 'Saving...' : 'Save'}
+                        {saveInfraCreds.isPending ? 'Saving…' : 'Save'}
                       </Button>
                       <SaveState state={stateOf('app_credentials')} besideButton />
                       {appCredError && <span className="text-xs text-status-danger-fg">{appCredError}</span>}

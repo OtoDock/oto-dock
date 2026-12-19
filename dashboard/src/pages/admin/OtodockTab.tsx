@@ -113,7 +113,7 @@ function LicenseBillingCard() {
         )}
         {data?.license_status === 'expired' && (
           <div className="mb-3 text-xs px-3 py-2 rounded-card bg-status-danger-bg text-status-danger-fg">
-            Expired {data?.license_days_since_expiry}d ago. New users and agents are blocked.
+            Expired {data?.license_days_since_expiry}d ago. New users are blocked.
           </div>
         )}
 

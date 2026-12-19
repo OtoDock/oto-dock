@@ -376,7 +376,7 @@ function PlacesPanel({ panelRef, style, onKeyDown, targets, busy, onPick, pairHi
             <span
               data-testid="place-dot"
               aria-hidden="true"
-              className={`mt-1 w-2 h-2 shrink-0 rounded-full ring-1 ring-border ${dotClass(t)}`}
+              className={`mt-1 w-2 h-2 shrink-0 rounded-full ring-1 ring-[var(--ot-border-default)] ${dotClass(t)}`}
             />
             <span className="min-w-0 flex-1">
               <span className={`block break-words ${
@@ -479,7 +479,7 @@ export function ChatTargetsMenu({ chatId, data, disabled, title, ariaLabel, note
         <MoveChatConfirm
           target={picked.target}
           label={picked.label}
-          memory={moveMemoryOf(data, picked.target)}
+          memory={moveMemoryOf(data)}
           fromTarget={data.current.target}
           fromLabel={data.current.label}
           fromOffline={leavesOffline(data)}

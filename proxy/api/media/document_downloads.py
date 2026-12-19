@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -68,6 +69,13 @@ SLOTS = 2
 TOKEN_TTL_S = 90.0
 LINK_TTL_S = 600
 MAX_STANDING = 16
+# A version as it is, copied for the pane's viewer or a download: one copy at
+# a time per person, and of theirs the newest two stay (a view and a
+# download). The install holds this many; past it a copy is refused, and
+# nobody else's is removed for it.
+PLAIN_KEEP = 2
+MAX_PLAIN_STANDING = 64
+PLAIN_WAIT_S = 30.0
 _CHUNK = 1024 * 1024
 _NAME_MAX_BYTES = 200
 _UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\]")
@@ -76,6 +84,7 @@ _UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\]")
 # before a restart is a row and a file the media sweep removes.
 _tokens: dict[str, float] = {}
 _busy: set[str] = set()
+_copying: set[str] = set()
 _running = 0
 _latest: dict[str, Path] = {}
 
@@ -181,12 +190,26 @@ def _release_slot() -> None:
     _running = max(0, _running - 1)
 
 
+async def _take_turn(sub: str, request: Request) -> None:
+    """One copy of a version at a time per person: the next one waits, for as
+    long as its request is there (the pane withdraws one it left)."""
+    give_up = time.monotonic() + PLAIN_WAIT_S
+    while sub in _copying:
+        if await request.is_disconnected():
+            raise HTTPException(status_code=499, detail="The request ended.")
+        if time.monotonic() >= give_up:
+            raise HTTPException(status_code=503, detail="The server is busy. Try again in a moment.")
+        await asyncio.sleep(0.1)
+    _copying.add(sub)
+
+
 @router.post("/v1/documents/download")
-async def prepare_download(req: DownloadRequest, user: UserContext = Depends(get_current_user)):
+async def prepare_download(req: DownloadRequest, request: Request, user: UserContext = Depends(get_current_user)):
     """Prepare a download of the pane's menu: ``format`` "pdf" or "csv" (a
     conversion of the live file or of the version ``snapshot_id``), or ""
-    for a version as it is. Answers ``{download_url, filename}``: a media
-    link that lives ``LINK_TTL_S``."""
+    for a version as it is (also what the pane's viewer reads a version
+    through). Answers ``{download_url, filename}``: a media link that lives
+    ``LINK_TTL_S``."""
     u = require_auth(user)
     fmt = (req.format or "").strip().lower()
     src = await run_db(_source, u, req.chat_id, req.file_id, req.snapshot_id)
@@ -194,6 +217,16 @@ async def prepare_download(req: DownloadRequest, user: UserContext = Depends(get
         raise HTTPException(status_code=400, detail=f"This file cannot be downloaded as {fmt.upper()}.")
     if not fmt and not req.snapshot_id:
         raise HTTPException(status_code=400, detail="The live file downloads through its own link.")
+    if not fmt:
+        # A version as it is: a copy, no conversion, so a bound of its own
+        # instead of the conversions'. The pane's viewer reads a version
+        # through it, and a view must never remove a download a phone has not
+        # fetched, the person's own conversion or anybody else's.
+        await _take_turn(u.sub, request)
+        try:
+            return await _prepare(u, req, src, fmt)
+        finally:
+            _copying.discard(u.sub)
     if u.sub in _busy:
         raise HTTPException(status_code=429, detail="A download is already being prepared. Wait for it to finish.")
     _busy.add(u.sub)
@@ -215,23 +248,28 @@ async def _prepare(u: UserContext, req: DownloadRequest, src: _Source, fmt: str)
     except OSError as err:
         logger.warning("pane download of %s refused: %s", src.rel, type(err).__name__)
         raise HTTPException(status_code=404, detail="This file is no longer there.") from err
+    held = _Held(fd)
     try:
         if fmt and st.st_size > MAX_INPUT_BYTES:
             raise HTTPException(status_code=413, detail="This file is too large to convert here.")
         if not fmt and st.st_size > MAX_ANSWER_BYTES:
             raise HTTPException(status_code=413, detail="This file is too large to download here.")
-        await asyncio.to_thread(_prune)
         token = secrets.token_urlsafe(32)
-        folder = converted_root() / token
+        if fmt:
+            await asyncio.to_thread(_prune)
+            folder = converted_root() / token
+        else:
+            await asyncio.to_thread(_make_room, u.sub)
+            folder = converted_root() / f"{_plain_prefix(u.sub)}{token}"
         name = download_name(src.filename, fmt)
         target = folder / name
         await asyncio.to_thread(folder.mkdir, 0o700, True)
         try:
             if fmt:
-                await _convert(fd, PurePosixPath(src.filename).suffix.lower(), fmt, target)
+                await _convert(held, PurePosixPath(src.filename).suffix.lower(), fmt, target)
                 mime = MIMES[fmt]
             else:
-                await asyncio.to_thread(_copy_fd, fd, target)
+                await asyncio.to_thread(_copy_fd, held, target)
                 mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
             expires = (datetime.now(timezone.utc) + timedelta(seconds=LINK_TTL_S)).isoformat()
             await run_db(
@@ -240,63 +278,152 @@ async def _prepare(u: UserContext, req: DownloadRequest, src: _Source, fmt: str)
                 expires_at=expires, owner_sub=u.sub, agent=src.agent,
             )
         except BaseException:
+            held.close()
             await asyncio.to_thread(shutil.rmtree, folder, True)
             raise
     finally:
-        os.close(fd)
-    previous = _latest.pop(u.sub, None)
-    _latest[u.sub] = folder
-    if previous is not None:
-        await asyncio.to_thread(shutil.rmtree, previous, True)
+        held.close()
+    if fmt:
+        previous = _latest.pop(u.sub, None)
+        _latest[u.sub] = folder
+        if previous is not None:
+            await asyncio.to_thread(shutil.rmtree, previous, True)
     return {"download_url": f"/v1/media/{token}?download=1", "filename": name}
 
 
-def _copy_fd(fd: int, target: Path) -> None:
+class _Held:
+    """The checked descriptor, read in threads. A request that ends under a
+    read closes it once that read is done: the number of a descriptor closed
+    earlier goes to the next file opened, and the read would go on in that
+    one. A read after the close is refused (no descriptor is -1)."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._lock = threading.Lock()
+        self._reads = 0
+        self._ended = False
+
+    def read(self, size: int) -> bytes:
+        with self._lock:
+            self._reads += 1
+        try:
+            return os.read(self._fd, size)
+        finally:
+            with self._lock:
+                self._reads -= 1
+                self._close_unread()
+
+    def close(self) -> None:
+        with self._lock:
+            self._ended = True
+            self._close_unread()
+
+    def _close_unread(self) -> None:
+        if self._ended and not self._reads and self._fd >= 0:
+            fd, self._fd = self._fd, -1
+            os.close(fd)
+
+
+def _copy_fd(held: _Held, target: Path) -> None:
     """The bytes of the checked descriptor into ``target``. Blocking."""
     with open(target, "xb") as out:
-        while chunk := os.read(fd, _CHUNK):
+        while chunk := held.read(_CHUNK):
             out.write(chunk)
 
 
+_PLAIN = "plain-"
+
+
+def _plain_prefix(sub: str) -> str:
+    """How the folders of a person's copies of versions start."""
+    return f"{_PLAIN}{hashlib.sha256(sub.encode()).hexdigest()[:16]}-"
+
+
+def _standing() -> list[Path]:
+    """The prepared folders, the oldest first. Blocking."""
+    found: list[tuple[float, Path]] = []
+    with contextlib.suppress(FileNotFoundError):
+        for p in converted_root().iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                if p.is_dir():
+                    found.append((p.stat().st_mtime, p))
+    return [p for _, p in sorted(found)]
+
+
 def _prune() -> None:
-    """At most ``MAX_STANDING`` prepared downloads stay (the oldest go
+    """At most ``MAX_STANDING`` prepared conversions stay (the oldest go
     first); their expiry is the media sweep's (``sweep_expired_media_tokens``
     and ``sweep_host_media_cache``). Blocking."""
-    root = converted_root()
-    try:
-        entries = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
-    except FileNotFoundError:
-        return
+    entries = [p for p in _standing() if not p.name.startswith(_PLAIN)]
     for p in entries[: max(0, len(entries) - MAX_STANDING + 1)]:
         shutil.rmtree(p, True)
 
 
-async def _chunks(fd: int) -> AsyncIterator[bytes]:
+def _make_room(sub: str) -> None:
+    """Room for one more copy of a version: the person's own older copies go
+    first, nobody else's does. Blocking; its ``HTTPException`` reaches the
+    client unchanged."""
+    mine = _plain_prefix(sub)
+    copies = [p for p in _standing() if p.name.startswith(_PLAIN)]
+    own = [p for p in copies if p.name.startswith(mine)]
+    standing = len(copies)
+    while own and (len(own) >= PLAIN_KEEP or standing >= MAX_PLAIN_STANDING):
+        shutil.rmtree(own.pop(0), True)
+        standing -= 1
+    if standing >= MAX_PLAIN_STANDING:
+        raise HTTPException(status_code=503, detail="The server is busy. Try again in a moment.")
+
+
+async def _chunks(held: _Held) -> AsyncIterator[bytes]:
     sent = 0
-    while chunk := await asyncio.to_thread(os.read, fd, _CHUNK):
+    while chunk := await asyncio.to_thread(held.read, _CHUNK):
         sent += len(chunk)
         if sent > MAX_INPUT_BYTES:
             raise HTTPException(status_code=413, detail="This file is too large to convert here.")
         yield chunk
 
 
-async def _convert(fd: int, ext: str, fmt: str, target: Path) -> None:
+def _file_tools():
+    from services.mcp import mcp_registry
+    return mcp_registry.get_manifest("file-tools")
+
+
+def _file_tools_base_url() -> str:
+    """Where file-tools answers (its manifest's host and port), "" when the
+    MCP is not on this install."""
+    from core.config import deployment
+    m = _file_tools()
+    srv = getattr(m, "server", None) if m else None
+    if srv is None:
+        return ""
+    port = int(getattr(srv, "port", 0) or 0) or 8932
+    return f"http://{deployment.docker_mcp_host(m)}:{port}"
+
+
+def _file_tools_held():
+    """file-tools in use for the life of a conversion."""
+    import contextlib
+
+    from services.containers import door
+    tool = _file_tools()
+    return door.hold(tool) if tool is not None else contextlib.nullcontext()
+
+
+async def _convert(held: _Held, ext: str, fmt: str, target: Path) -> None:
     """file-tools' ``POST /convert`` with the descriptor's bytes; its answer
     written to ``target``. Every failure is the person's sentence."""
-    from services.apps import app_render
-    base = await asyncio.to_thread(app_render.renderer_base_url)
+    base = await asyncio.to_thread(_file_tools_base_url)
     if not base:
         raise HTTPException(status_code=503, detail="Converting documents is not available on this install.")
     word = fmt.upper()
-    with app_render._held():
-        await _convert_held(fd, ext, fmt, target, base, word)
+    with _file_tools_held():
+        await _convert_held(held, ext, fmt, target, base, word)
 
 
-async def _convert_held(fd: int, ext: str, fmt: str, target: Path, base: str, word: str) -> None:
+async def _convert_held(held: _Held, ext: str, fmt: str, target: Path, base: str, word: str) -> None:
     """The conversion while file-tools is held in use: woken first when it
     sleeps, never put to sleep under it."""
-    from services.apps import app_render
-    tool = app_render._renderer_tool()
+    tool = _file_tools()
     if tool is not None:
         from services.containers import door
         if await door.ready(tool):
@@ -307,7 +434,7 @@ async def _convert_held(fd: int, ext: str, fmt: str, target: Path, base: str, wo
             async with httpx.AsyncClient(**pinned_http.tool_transport(timeout=CALL_TIMEOUT_S)) as client:
                 async with client.stream(
                     "POST", f"{base}/convert", params={"ext": ext.lstrip("."), "format": fmt},
-                    content=_chunks(fd), headers={"Authorization": f"Bearer {bearer}"},
+                    content=_chunks(held), headers={"Authorization": f"Bearer {bearer}"},
                 ) as r:
                     if r.status_code == 200:
                         await _save_answer(r, target, word)
@@ -358,6 +485,7 @@ def forget() -> None:
     global _running
     _tokens.clear()
     _busy.clear()
+    _copying.clear()
     _latest.clear()
     _running = 0
     with contextlib.suppress(FileNotFoundError):

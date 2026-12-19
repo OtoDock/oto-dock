@@ -1,0 +1,46 @@
+{
+ "persisted": [],
+ "queue": [
+  {
+   "command_id": "c-1",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-2",
+   "reason": "interrupted",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-3",
+   "exit_code": 3,
+   "last_line": "Error: the engine stopped",
+   "reason": "exited",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "",
+   "last_line": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+   "reason": "exited",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-5",
+   "reason": "exited",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-6",
+   "reason": "memory",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-7",
+   "type": "_turn_ended"
+  },
+  {
+   "command_id": "c-8",
+   "type": "_turn_ended"
+  }
+ ],
+ "sent": []
+}

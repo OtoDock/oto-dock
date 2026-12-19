@@ -1,16 +1,17 @@
 """Characterization (golden master) of the two interactive transcript tailers.
 
 Recorded transcripts (``tests/fixtures/characterization/``: a Claude session
-JSONL and a Codex rollout from T1, and one composed edge file per engine, see
-the README there) are replayed through ``transcript_tailer._process_lines``
-and ``codex_rollout_tailer._process_rollout_lines`` by their public entry
-points, in every shape a batch arrives in: the whole file at once (the
-satellite's forwarded lines), one line per batch, a local file read through
-the line cursor at chosen cuts, the resume-replay guard, and the Codex first
-tail's prefix merge. Every result dict, every persisted row and every side
-call (the title fan-out, the usage rows, the limit throttle, the window
-sample) is compared with the golden under ``golden/`` byte for byte. The
-goldens were written once from the tree BEFORE the tailers were decomposed
+JSONL and a Codex rollout, both real, and one composed edge file per engine,
+see the README there) are replayed through
+``transcript_tailer._process_lines`` and
+``codex_rollout_tailer._process_rollout_lines`` by their public entry points,
+in every shape a batch arrives in: the whole file at once (the satellite's
+forwarded lines), one line per batch, a local file read through the line
+cursor at chosen cuts, the resume-replay guard, and the Codex first tail's
+prefix merge. Every result dict, every persisted row and every side call (the
+title fan-out, the usage rows, the limit throttle, the window sample) is
+compared with the golden under ``golden/`` byte for byte. The goldens were
+written once from the tree BEFORE the tailers were decomposed
 (``CHARACTERIZATION_WRITE=1``) and are never rewritten by a refactor: a
 drift is a behaviour change to explain, not a golden to regenerate.
 
@@ -150,8 +151,6 @@ def _reset() -> None:
     T._offsets.clear()
     T._tool_events.clear()
     T._attach_ts.clear()
-    C._offsets.clear()
-    C._resolved.clear()
     C._thread_saved.clear()
     C._tool_events.clear()
     C._usage_models.clear()
@@ -174,7 +173,8 @@ def _state(sid: str, mod) -> dict:
         "pending": sorted(buf.pending) if buf is not None else [],
         "tool_records": [[r.tool_name, r.tool_use_id, r.is_error, r.source, sorted(r.paths)]
                          for r in session_events.tool_records(sid)],
-        "offsets": dict(mod._offsets),
+        # Codex's rollout keeps no cursor of the platform's own.
+        "offsets": dict(T._offsets) if mod is T else {},
     }
 
 
@@ -280,63 +280,6 @@ def test_codex_line_by_line(codex_store, fname):
     check_golden(f"tailer-codex-by-line-{fname.split('.')[0]}", _result(sid, C, codex_store, results))
 
 
-@pytest.mark.parametrize("fname", CODEX_FILES)
-def test_codex_file_cuts(codex_store, tmp_path, fname):
-    """The local rollout through the cursor: the first tail is a first tail
-    (the prefix merge against an empty history, usage calibrated), the next
-    cuts land between a call and its output and at thirds."""
-    sid = "sid-char-xf"
-    lines = _lines(fname)
-    call_at = next((i for i, ln in enumerate(lines)
-                    if '"function_call"' in ln or '"custom_tool_call"' in ln), 0)
-    cuts = sorted({call_at + 1, len(lines) // 3, 2 * len(lines) // 3, len(lines)})
-    path = tmp_path / "rollout-2026-10-16T22-09-16-x.jsonl"
-    results = []
-    start = 0
-    for cut in cuts:
-        with path.open("a") as fh:
-            fh.write("\n".join(lines[start:cut]) + ("\n" if cut > start else ""))
-        start = cut
-        results.append(C.tail_rollout(sid, CHAT, str(path)))
-    results.append(C.tail_rollout(sid, CHAT, str(path)))
-    results.append(C.tail_rollout(sid, CHAT, str(tmp_path / "missing.jsonl")))
-    check_golden(f"tailer-codex-file-cuts-{fname.split('.')[0]}", _result(sid, C, codex_store, results))
-
-
-@pytest.mark.parametrize("fname", CODEX_FILES)
-def test_codex_first_tail_prefix_merge(codex_store, tmp_path, fname):
-    """A restart's first tail re-reads the rollout from line 0 against the
-    rows an earlier life persisted: nothing lands twice, the usage is
-    calibrated, and two lines appended after it persist as new."""
-    sid = "sid-char-xp"
-    lines = _lines(fname)
-    first = C.tail_lines("sid-char-xp-earlier", CHAT, lines)
-    codex_store.prefix_rows = codex_store.persisted_as_prefix()
-    earlier = codex_store.snapshot()
-    codex_store.clear()
-    _reset()
-    path = tmp_path / "rollout-2026-10-16T22-09-16-y.jsonl"
-    path.write_text("\n".join(lines) + "\n")
-    results = [C.tail_rollout(sid, CHAT, str(path))]
-    tail = [
-        {"timestamp": "2026-10-16T23:00:00.000Z", "type": "response_item",
-         "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "one more"}]}},
-        {"timestamp": "2026-10-16T23:00:01.000Z", "type": "response_item",
-         "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "And one more."}]}},
-        {"timestamp": "2026-10-16T23:00:02.000Z", "type": "event_msg",
-         "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 100, "cached_input_tokens": 50, "output_tokens": 7}, "total_token_usage": {"total_tokens": 99999}}}},
-        {"timestamp": "2026-10-16T23:00:03.000Z", "type": "event_msg",
-         "payload": {"type": "task_complete", "last_agent_message": "And one more."}},
-    ]
-    with path.open("a") as fh:
-        fh.write("\n".join(json.dumps(o) for o in tail) + "\n")
-    results.append(C.tail_rollout(sid, CHAT, str(path)))
-    check_golden(f"tailer-codex-prefix-merge-{fname.split('.')[0]}", {
-        "earlier": {"result": first, **earlier},
-        **_result(sid, C, codex_store, results),
-    })
-
-
 def test_codex_sent_prompt_consumed(codex_store):
     """The single-lined launch argument's prompt against the note's shape:
     the sent-prompt match folds whitespace."""
@@ -349,12 +292,3 @@ def test_codex_sent_prompt_consumed(codex_store):
     check_golden("tailer-codex-sent-prompt", _result(sid, C, codex_store, results))
 
 
-def test_the_prefix_reads_the_store_in_chronological_order(temp_db):
-    # The real store, not a mock: the merge walks the rows oldest first.
-    note = json.dumps({"note": True})
-    temp_db.create_chat("c-order", "user-admin", "a1")
-    for role, text, data in [("user", "q1", ""), ("assistant", "I'll look.", note),
-                             ("assistant", "a1", ""), ("user", "q2", "")]:
-        temp_db.add_chat_message("c-order", role, text, event_data=data)
-    prefix, _ = C._persisted_prefix("c-order")
-    assert prefix == [("user", "q1"), ("assistant", "I'll look."), ("assistant", "a1"), ("user", "q2")]

@@ -1,20 +1,25 @@
-// The external link's page (SHARING.md "External links"), built to
+// The external link's page, built to
 // dist/ui-kit/share-host.js and loaded by the HTML the proxy serves at
 // /s/<token>. It renders the password form when the link has one, then the
 // app in the same scripts-only sandbox the dashboard uses, and answers the
 // frame's messages through `host.ts`. Nothing here reads a dashboard
 // cookie; the only requests are the link's own routes, same-origin.
 
-import { attachmentsLine, batchUrl, classify, frameSrc, linkQuery, openAllowed, pickTheme, readConfig, resultMessage, sendLinkBatch, sessionUrl, settingsPlaceholder, cardPlaceholder, listPlaceholder, snapshotMediaUrl, snapshotUiUrl, snapshotUrl, stateUrl, unlockUrl, viewerTokenUrl, webUrl, type ActionCall, type ShareConfig, type SnapshotMessage } from './host'
+import { attachmentsLine, batchUrl, CHALLENGE_OVERLAY_STYLE, classify, downloadAllowed, frameSrc, fullSizeLink, linkQuery, OPEN_BURST, OPEN_WINDOW_MS, openAllowed, pickTheme, readConfig, resultMessage, sendLinkBatch, sessionUrl, settingsPlaceholder, cardPlaceholder, listPlaceholder, snapshotMediaUrl, snapshotUiUrl, snapshotUrl, stateUrl, unlockUrl, viewerTokenUrl, webUrl, type ActionCall, type ShareConfig, type SnapshotMessage } from './host'
 import { WIRE } from '../api/wireEvents'
+import { ackSentence } from '../lib/appRefusals'
+import { detailSentence } from '../lib/http/serverSentence'
+import { clickDownload } from '../lib/http/download'
 import { fitViewportToDevice } from '../lib/device/viewport'
+import { copyMessages } from '../lib/chat/cleanCopy'
 
 fitViewportToDevice()
+document.addEventListener('copy', copyMessages)
 
 const root = document.getElementById('root')
 const cfg = readConfig(document.getElementById('share-config')?.textContent, location.pathname)
 
-// Cloudflare Turnstile (SHARING.md): loaded into the HOST document once —
+// Cloudflare Turnstile: loaded into the HOST document once —
 // the frame's CSP cannot — for the password form and for a page's
 // otodock.challenge(). Null when the script does not load.
 interface TurnstileApi { render: (n: HTMLElement, o: Record<string, unknown>) => void }
@@ -96,7 +101,7 @@ function renderPasswordForm(c: ShareConfig): void {
         return
       }
       const body = await res.json().catch(() => null) as { detail?: string } | null
-      err.textContent = res.status === 404 ? 'This link is no longer available.' : (body?.detail || 'Wrong password')
+      err.textContent = res.status === 404 ? 'This link is no longer available.' : (detailSentence(body?.detail) || 'Wrong password')
     } catch {
       err.textContent = 'Could not reach the server'
     } finally {
@@ -111,11 +116,11 @@ function renderPasswordForm(c: ShareConfig): void {
 function renderApp(c: ShareConfig): void {
   if (!root) return
   root.replaceChildren()
-  // The app fills the page like a site of its own: no bar above it (the
-  // operator on the VM pass, 2026-09-18 — an external link is the app's
-  // public face; the platform's name belongs on the dashboard, not here).
-  // The page title carries the app's name; a chat snapshot keeps its header
-  // because "shared by X, read-only" is what that page is.
+  // The app fills the page like a site of its own: no bar above it (an
+  // external link is the app's public face; the platform's name belongs on
+  // the dashboard, not here). The page title carries the app's name; a chat
+  // snapshot keeps its header because "shared by X, read-only" is what that
+  // page is.
   const frame = el('iframe', {
     sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', title: c.title,
     src: frameSrc(c, theme()),
@@ -129,7 +134,7 @@ function renderApp(c: ShareConfig): void {
 
   frame.addEventListener('load', async () => {
     // `url` is the link's own address without its query: what a vendor's
-    // return URL points back to (APPS.md "External links").
+    // return URL points back to.
     post({ type: 'shared_link', actions: c.actions, links: c.external_links,
       url: location.origin + location.pathname, query: linkQuery(location.search) })
     try {
@@ -157,12 +162,13 @@ function renderApp(c: ShareConfig): void {
     for (const k of calls) {
       const r = settled[k.call_id]
       post(resultMessage(k, r))
-      post({ type: 'action_ack', status: r.status === 'ok' || r.status === 'sent' ? 'sent' : 'denied', reason: r.reason, call_id: k.call_id })
+      post({ type: 'action_ack', status: r.status === 'ok' || r.status === 'sent' ? 'sent' : 'denied', reason: r.reason,
+        ...ackSentence(r.status, r.reason), call_id: k.call_id })
     }
   }
 
   // A folder app's page gets an external viewer claim for the app's own
-  // API (APPS.md "External links"): minted here behind the link's own
+  // API: minted here behind the link's own
   // gate, posted on `ready`, re-minted before it expires. The mint answer
   // also says whether the link's cookie holds the app's own session
   // (`app_session`, posted right after the claim). A refused mint (the
@@ -225,7 +231,7 @@ function renderApp(c: ShareConfig): void {
     const ts = await loadTurnstile()
     if (!ts) return answer(null, 'unavailable')
     const overlay = el('div', { role: 'dialog', 'aria-label': 'Verification',
-      style: 'position:fixed;inset:0;z-index:10;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)' })
+      style: CHALLENGE_OVERLAY_STYLE })
     const box = el('div', { style: 'width:min(92vw,22rem);padding:1.25rem;border-radius:var(--p-radius-lg);background:var(--p-surface-overlay);color:var(--p-text);box-shadow:var(--p-elevation-4)' })
     box.appendChild(el('p', { style: 'font-size:.85rem;margin:0 0 .75rem' }, 'A quick check that you are a person.'))
     const holder = el('div')
@@ -253,7 +259,7 @@ function renderApp(c: ShareConfig): void {
     }
   }
 
-  // The host-mediated open (APPS.md "External links"): a declared host, from
+  // The host-mediated open: a declared host, from
   // a user gesture, three per ten seconds, in a new tab with no opener and
   // no referrer (the link's token must not ride to the vendor). The frame
   // itself never navigates.
@@ -266,11 +272,23 @@ function renderApp(c: ShareConfig): void {
     const ua = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation
     if (ua && !ua.isActive) return ack('denied', 'no user gesture')
     const now = Date.now()
-    while (openTimes.length && now - openTimes[0] > 10_000) openTimes.shift()
-    if (openTimes.length >= 3) return ack('denied', 'rate limited')
+    while (openTimes.length && now - openTimes[0] > OPEN_WINDOW_MS) openTimes.shift()
+    if (openTimes.length >= OPEN_BURST) return ack('denied', 'rate limited')
     openTimes.push(now)
     const w = window.open(v.url, '_blank', 'noopener,noreferrer')
     ack(w === null && !ua ? 'denied' : 'opened', w === null && !ua ? 'popup blocked' : undefined)
+  }
+
+  // A document of the app's own media, saved here from a visitor's click:
+  // the frame cannot save a file (`downloadAllowed`).
+  const download = (raw: string, callId: string) => {
+    const result = (ok: boolean, reason?: string) =>
+      post({ type: 'media_result', call_id: callId, ok, ...(ok ? { result: { saved: true } } : { reason }) })
+    const ua = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation
+    const v = downloadAllowed(raw, ua, openTimes, Date.now(), { origin: location.origin, base: location.pathname })
+    if ('error' in v) return result(false, v.error)
+    clickDownload(v.url, '')
+    result(true)
   }
 
   window.addEventListener('message', (e: MessageEvent) => {
@@ -281,6 +299,7 @@ function renderApp(c: ShareConfig): void {
     if (reply.kind === 'session') return void setSession(reply.token)
     if (reply.kind === 'challenge') return void challenge(reply.call_id)
     if (reply.kind === 'open') return openUrl(reply.url, reply.call_id)
+    if (reply.kind === 'download') return download(reply.url, reply.call_id)
     if (reply.kind === 'ack') return post({ type: reply.type, ...reply.payload })
     if (reply.kind === 'actions') void runCalls(reply.calls)
   })
@@ -316,7 +335,16 @@ function block(m: SnapshotMessage, c: ShareConfig): HTMLElement | null {
       const wrap = el('div', { style: 'display:flex;flex-wrap:wrap;gap:.5rem' })
       for (const img of (d.images as Array<Record<string, string>> | undefined) ?? []) {
         const fig = el('figure', { style: 'margin:0;max-width:20rem;background:var(--p-card);box-shadow:var(--p-elevation-1);border-radius:var(--p-radius);overflow:hidden' })
-        fig.appendChild(el('img', { src: img.token ? snapshotMediaUrl(c, img.token) : webUrl(img.url), alt: img.caption || '', style: 'display:block;max-height:18rem;width:100%;object-fit:contain' }))
+        const src = img.token ? snapshotMediaUrl(c, img.token) : webUrl(img.url)
+        const pic = el('img', { src, alt: img.caption || '', style: 'display:block;max-height:18rem;width:100%;object-fit:contain' })
+        const full = fullSizeLink(src, location.origin)
+        if (full) {
+          const a = el('a', { ...full, style: 'display:block' })
+          a.appendChild(pic)
+          fig.appendChild(a)
+        } else {
+          fig.appendChild(pic)
+        }
         if (img.caption) fig.appendChild(el('figcaption', { style: 'padding:.25rem .5rem;font-size:.7rem;color:var(--p-text-light)' }, img.caption))
         wrap.appendChild(fig)
       }
@@ -366,7 +394,7 @@ async function renderChat(c: ShareConfig): Promise<void> {
   const sub = el('span', { style: 'margin-left:auto;font-size:.7rem;color:var(--p-text-light);white-space:nowrap' }, 'Shared with you · read-only')
   header.appendChild(sub)
   const main = el('main', { style: 'flex:1;overflow-y:auto;padding:1rem .75rem' })
-  const list = el('div', { style: 'max-width:48rem;margin:0 auto;display:flex;flex-direction:column;gap:.75rem' })
+  const list = el('div', { 'data-copy': 'messages', style: 'max-width:48rem;margin:0 auto;display:flex;flex-direction:column;gap:.75rem' })
   main.appendChild(list)
   root.append(header, main)
   try {

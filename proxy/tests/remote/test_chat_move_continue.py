@@ -18,6 +18,7 @@ from tests.remote.test_chat_move import (  # noqa: F401  (``online`` is a fixtur
     _user,
     online,
 )
+from tests.tasks._run_rows import set_status
 
 
 def _task(agent, sid, *, kind=task_kinds.SCHEDULED, schedule=None, run_at=None,
@@ -39,7 +40,7 @@ def _run(task_id, agent, status, *, chat_id=None):
     from storage import database as db
     rid = f"run-{uuid.uuid4().hex[:8]}"
     db.create_run(rid, task_id, agent, "manual", None, "go", task_type=task_kinds.RUN_DELEGATE)
-    db.update_run(rid, status=status, **({"chat_id": chat_id} if chat_id else {}))
+    set_status(rid, status=status, **({"chat_id": chat_id} if chat_id else {}))
     return rid
 
 
@@ -114,7 +115,7 @@ def test_a_live_delegate_round_still_counts_for_the_reload_and_the_accounts(
     tid = _task(slug, sid, kind=task_kinds.DELEGATE, chat_id=cid)
     rid = _run(tid, slug, "pending")
     assert chat_move._continues_delegated_work(db.get_chat(cid))
-    db.update_run(rid, status="completed")
+    set_status(rid, status="completed")
     assert not chat_move._continues_delegated_work(db.get_chat(cid))
 
 
@@ -174,7 +175,7 @@ def test_a_lane_with_a_round_queued_or_running_waits(temp_db, online):  # noqa: 
     with pytest.raises(chat_move.MoveRefused, match=chat_move.LANE_BUSY):
         chat_move._validate(chat, "m-two", _asker("u-ann", "manager"), expect_from=None,
                             check_turn=True)
-    db.update_run(rid, status="completed")
+    set_status(rid, status="completed")
     assert not chat_move.open_turn(db.get_chat(cid))
 
 
@@ -253,7 +254,7 @@ def _rearm_world(monkeypatch, up, *, role="manager"):
     slug = _agent()
     if role:
         db_users.add_user_agent("u-ann", slug, role, "u-admin")
-    cid = _chat(slug, "u-ann", pin="m-ann", sid=str(uuid.uuid4()))
+    cid = _chat(slug, "u-ann", pin="m-ann", sid=str(uuid.uuid4()), holds=bool(role))
     pending_rebuilds.save(cid, pending_rebuilds.MOVE, person="u-ann", wait_s=600, target="m-two")
     row = pending_rebuilds.take(cid)
     started = []
@@ -378,7 +379,7 @@ def test_the_agents_move_reads_its_persons_standing_when_it_fires(temp_db, onlin
     monkeypatch.setattr(chat_move, "_start", _start)
     monkeypatch.setattr(chat_move, "TURN_POLL_S", 0.01)
     turn = {"open": True}
-    monkeypatch.setattr(chat_move, "open_turn", lambda chat: turn["open"])
+    monkeypatch.setattr(chat_move, "open_turn", lambda chat, **_: turn["open"])
 
     async def go():
         await chat_move.schedule_after_turn(cid, "m-two", asker=_asker("u-ann", "manager"))
@@ -407,3 +408,54 @@ def test_a_lanes_hand_over_says_the_more_exact_sentence_first(temp_db, online, m
         asyncio.run(chat_move.hand_over(cid, asker=_asker("u-ann", "manager")))
     assert str(e.value) == ("This chat is on Compute two, a compute machine. Move it from the Runs "
                             "on menu.")
+
+
+# -- the role a capped session asked at, across a restart ---------------------------------
+
+def test_a_move_armed_again_after_a_restart_keeps_the_role_it_was_asked_at(
+        temp_db, online, monkeypatch):  # noqa: F811
+    from services.remote import chat_reload
+    from storage.chat import pending_rebuilds
+    cid, _row, _started = _rearm_world(monkeypatch, online)
+    pending_rebuilds.save(cid, pending_rebuilds.MOVE, person="u-ann", wait_s=600, target="m-two",
+                          cap="editor")
+    row = pending_rebuilds.take(cid)
+    caps = []
+
+    async def _start(chat, hit, person, **kw):
+        caps.append((kw["asker"].cap, kw["asker"].role))
+    monkeypatch.setattr(chat_move, "_start", _start)
+
+    async def go():
+        await chat_reload.settle_after_restart(row, continued=False, lives_on=True)
+        await _waiter_done(cid)
+    asyncio.run(go())
+    assert caps == [("editor", "editor")]
+
+
+def test_a_reload_armed_again_after_a_restart_keeps_the_role_it_was_asked_at(
+        temp_db, online, monkeypatch):  # noqa: F811
+    from services.remote import chat_reload
+    from storage.chat import pending_rebuilds
+    cid, _row, _started = _rearm_world(monkeypatch, online)
+    pending_rebuilds.save(cid, pending_rebuilds.RELOAD, person="u-ann", wait_s=600, cap="editor")
+    row = pending_rebuilds.take(cid)
+    armed = []
+    monkeypatch.setattr(chat_reload, "_arm", lambda chat_id, asker, *a, **kw: armed.append(asker.cap))
+    asyncio.run(chat_reload.settle_after_restart(row, continued=False, lives_on=True))
+    assert armed == ["editor"]
+    assert pending_rebuilds.take(cid)["cap"] == "editor"
+
+
+def test_a_runs_asker_keeps_the_runs_stored_role(temp_db, online):  # noqa: F811
+    from storage.pg import get_conn
+    slug = _agent()
+    sid = str(uuid.uuid4())
+    cid = _lane(slug, sid=sid)
+    rid = _run(_task(slug, sid, kind=task_kinds.DELEGATE, chat_id=cid), slug, "running", chat_id=cid)
+    with get_conn() as conn:
+        conn.execute("UPDATE task_runs SET session_id=%s, role_cap='editor' WHERE id=%s", (sid, rid))
+        conn.commit()
+    from storage import database as db
+    asker = chat_move.run_asker(db.get_chat(cid), sid)
+    assert asker is not None and asker.cap == "editor"

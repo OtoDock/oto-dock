@@ -94,6 +94,19 @@ def test_bare_text_keeps_no_equals_sign():
     ("=ROWS(FILTER(A:A,A:A>0))", None),
     ("=INDEX(SORT(A1:A9),1)", None),
     ("=XLOOKUP(A1,B:B,C:C)", None),
+    # In a LET only the result reaches the cell; a bound name carries its value's spill.
+    ("=LET(x,FILTER(A1:A9,B1:B9>0),SUM(x))", None),
+    ("=LET(x,FILTER(A1:A9,B1:B9>0),x)", "FILTER"),
+    ("=_xlfn.LET(_xlpm.x,_xlfn._xlws.FILTER(A1:A9,B1:B9>0),_xlpm.x*2)", "FILTER"),
+    ("=LET(x,SEQUENCE(5),y,x*2,ROWS(y))", None),
+    ("=LET(x,SEQUENCE(5),y,x*2,y)", "SEQUENCE"),
+    ("=LET(n,5,SEQUENCE(n))", "SEQUENCE"),
+    ("=LET(x,{1,2;3,4},y,(1+2),x+y)", None),
+    ("=IF(A1,{1,2},SORT(B1:B9))", "SORT"),
+    # A call of a name bound to a LAMBDA spills as the LAMBDA's body does.
+    ("=LET(f,LAMBDA(n,SEQUENCE(n)),f(5))", "SEQUENCE"),
+    ("=_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.n,_xlfn.SEQUENCE(_xlpm.n)),_xlpm.f(5))", "SEQUENCE"),
+    ("=LET(f,LAMBDA(n,SUM(SEQUENCE(n))),f(5))", None),
 ])
 def test_spill_detection(formula, spilling):
     assert spills(formula) == spilling
@@ -419,8 +432,10 @@ def test_rule_operands_and_thresholds_pass_the_formula_check(tmp_path, rule):
 ])
 def test_the_backstop_catches_a_path_whose_own_check_is_gone(tmp_path, monkeypatch, op):
     import excel
+    from formats.xlsx import conditional_formats, opkit, range_features, sheet_structure
 
-    monkeypatch.setattr(excel, "_refuse_unsafe", lambda text, where: None)
+    for module in (excel, opkit, conditional_formats, range_features, sheet_structure):
+        monkeypatch.setattr(module, "_refuse_unsafe", lambda text, where: None)
     f = tmp_path / "backstop.xlsx"
     msg = _write(f, [op], best_effort=True)
     assert msg.startswith("Nothing saved"), msg
@@ -430,8 +445,10 @@ def test_the_backstop_catches_a_path_whose_own_check_is_gone(tmp_path, monkeypat
 
 def test_the_backstop_names_the_cell(tmp_path, monkeypatch):
     import excel
+    from formats.xlsx import conditional_formats, opkit, range_features, sheet_structure
 
-    monkeypatch.setattr(excel, "_refuse_unsafe", lambda text, where: None)
+    for module in (excel, opkit, conditional_formats, range_features, sheet_structure):
+        monkeypatch.setattr(module, "_refuse_unsafe", lambda text, where: None)
     f = tmp_path / "named.xlsx"
     msg = _write(f, [{"op": "write_cells", "cells": [{"cell": "C7", "value": "=" + _EVIL}]}])
     assert "Sheet!C7: WEBSERVICE" in msg

@@ -144,6 +144,10 @@ def test_a_personal_copy_names_the_persons_own_folders(two_agents):
     assert out["text"] == ("Release 2 of Src-Agent's app is unpacked at /users/alice/workspace/apps/board.source-r2. "
                            'Tell the agent to merge it into the app "Board" at /users/alice/workspace/apps/board and '
                            "deploy one release.")
+    # The request names the person's own folder, as their session reads it.
+    assert out["ask"].startswith("Merge release 2 of Src-Agent’s app, unpacked at "
+                                 "/users/alice/workspace/apps/board.source-r2, into the app at "
+                                 "/users/alice/workspace/apps/board and deploy one release.")
     assert (config.get_agent_dir(DST) / "users" / "alice" / "workspace" / "apps" / "board.source-r2" / "app.json").is_file()
     # Only the owner takes the source's releases into a personal copy.
     with pytest.raises(app_follow.FollowRefused) as exc:
@@ -205,7 +209,7 @@ def test_the_share_card_copies_the_live_release_and_records_the_lineage(two_agen
     copy = task_store.get_app_by_slug(DST, "", "board")
     assert (_working(copy) / "client" / "index.html").read_text() == "<p>v1</p>"
     assert app_follow.parse(copy) == {"id": src["id"], "agent": SRC, "username": "", "slug": "board",
-                                      "release": 1, "copy_release": releases.current_number(copy)}
+                                      "release": 1, "copy_release": releases.current_number(copy), "base": 1}
 
 
 def test_a_copy_records_the_lineage_and_an_own_or_foreign_bundle_does_not(two_agents):
@@ -213,10 +217,11 @@ def test_a_copy_records_the_lineage_and_an_own_or_foreign_bundle_does_not(two_ag
     copy = _copy_to(DST, src)
     assert copy["deploy_state"] == "pending" and copy["pending_release"] == 1
     assert app_follow.parse(copy) == {"id": src["id"], "agent": SRC, "username": "", "slug": "board",
-                                      "release": 1, "copy_release": 1}
+                                      "release": 1, "copy_release": 1, "base": 1}
     st = app_follow.state(copy)
-    assert st["source"] == {"agent": SRC, "agent_name": "Src-Agent", "slug": "board", "release": 1, "exists": True,
-                           "held_release": 0}
+    assert {k: v for k, v in st["source"].items() if not k.startswith("approved_")} == {
+        "agent": SRC, "agent_name": "Src-Agent", "slug": "board", "release": 1, "exists": True,
+        "held_release": 0}
     assert st["update"] is None
     # The same agent importing its own export under its own slug follows nothing.
     own = _copy_to(SRC, src)
@@ -305,7 +310,7 @@ def test_take_puts_the_release_on_the_copy_held_for_approval_and_keeps_its_data(
     st = app_follow.state(copy)
     assert st["update"] is None and st["source"]["release"] == 3
     assert app_follow.parse(task_store.get_app(copy["id"])) == {
-        "id": src["id"], "agent": SRC, "username": "", "slug": "board", "release": 3, "copy_release": 2}
+        "id": src["id"], "agent": SRC, "username": "", "slug": "board", "release": 3, "copy_release": 2, "base": 3}
     assert not (releases.app_release_dir(copy) / app_follow.BACKUP_DIRNAME).exists()
 
 
@@ -480,6 +485,12 @@ def test_stage_merge_unpacks_the_release_beside_the_app_and_the_copys_release_se
     assert out["release"] == 2 and out["path"] == "/workspace/apps/board.source-r2"
     assert out["text"] == ("Release 2 of Src-Agent's app is unpacked at /workspace/apps/board.source-r2. Tell the "
                            'agent to merge it into the app "Board" at /workspace/apps/board and deploy one release.')
+    # One writer of the request, the press's answer and the card's state alike.
+    ask = ("Merge release 2 of Src-Agent’s app, unpacked at /workspace/apps/board.source-r2, into the app at "
+           "/workspace/apps/board and deploy one release. Release 1, the one this app stands at, is at "
+           "/workspace/apps/board.source-base-r1: compare the two to see what changed there. Their buttons "
+           "name Src-Agent’s tasks, so keep this app’s own.")
+    assert out["ask"] == ask
     staged = config.get_agent_dir(DST) / "workspace" / "apps" / "board.source-r2"
     assert (staged / "client" / "new.js").read_text() == "fresh()" and (staged / "app.json").is_file()
     assert not (staged / releases.MANIFEST_NAME).exists()
@@ -487,7 +498,8 @@ def test_stage_merge_unpacks_the_release_beside_the_app_and_the_copys_release_se
     assert (_working(copy) / "client" / "index.html").read_text() == "<p>mine</p>"
     copy = task_store.get_app(copy["id"])
     assert app_follow.state(copy)["update"] == {"release": 2, "mode": "asked",
-                                                "path": "/workspace/apps/board.source-r2"}
+                                                "path": "/workspace/apps/board.source-r2", "base_release": 1,
+                                                "base_path": "/workspace/apps/board.source-base-r1", "ask": ask}
     with pytest.raises(app_follow.FollowRefused) as exc:
         asyncio.run(app_follow.take(copy, ALICE))
     assert exc.value.detail == ("Release 2 is unpacked beside this app. The card clears when the agent deploys "
@@ -498,6 +510,66 @@ def test_stage_merge_unpacks_the_release_beside_the_app_and_the_copys_release_se
     st = app_follow.state(copy)
     assert st["update"] is None and st["source"]["release"] == 2
     assert "staged" not in app_follow.parse(task_store.get_app(copy["id"]))
+    # The settled staging stays until the next merge, which drops it first.
+    assert staged.is_dir()
+    _deploy(DST, "board", {"client/index.html": "<p>mine again</p>", "client/new.js": "fresh()"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v3</p>", "client/new.js": "fresh()"})
+    # Folders a person made with like names are none of the merge's.
+    apps_dir = config.get_agent_dir(DST) / "workspace" / "apps"
+    for name in ("board.source-rough", "board.source-r2-old", "board.source-base-r1-keep"):
+        (apps_dir / name).mkdir()
+        (apps_dir / name / "note.txt").write_text("mine")
+    out = asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
+    assert out["release"] == 3 and not staged.exists()
+    for name in ("board.source-rough", "board.source-r2-old", "board.source-base-r1-keep"):
+        assert (apps_dir / name / "note.txt").read_text() == "mine"
+    assert (config.get_agent_dir(DST) / "workspace" / "apps" / "board.source-r3" / "client" / "index.html").is_file()
+
+
+def test_a_merge_unpacks_the_release_the_copy_stands_at_beside_the_newer_one(two_agents):
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    copy = _approve(_copy_to(DST, src))
+    base = releases.app_release_dir(copy) / app_follow.BASE_DIRNAME
+    assert app_follow.parse(copy)["base"] == 1 and releases.read_manifest(base) is not None
+    _deploy(DST, "board", {"client/index.html": "<p>mine</p>"})
+    # The source moves on past what it keeps: the copy's base still holds release 1.
+    for n in (2, 3, 4, 5):
+        _deploy(SRC, "board", {"client/index.html": f"<p>v{n}</p>"})
+    assert not (releases.app_release_dir(task_store.get_app(src["id"])) / "1").exists()
+    out = asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
+    assert out["release"] == 5 and out["base_release"] == 1
+    assert out["base_path"] == "/workspace/apps/board.source-base-r1"
+    apps = config.get_agent_dir(DST) / "workspace" / "apps"
+    assert (apps / "board.source-base-r1" / "client" / "index.html").read_text() == "<p>v1</p>"
+    assert not (apps / "board.source-base-r1" / releases.MANIFEST_NAME).exists()
+    assert (apps / "board.source-r5" / "client" / "index.html").read_text() == "<p>v5</p>"
+    # The merged release settles the lineage at 5, and release 5 becomes the base.
+    _deploy(DST, "board", {"client/index.html": "<p>merged</p>"})
+    copy = task_store.get_app(copy["id"])
+    assert app_follow.state(copy)["update"] is None
+    follow = app_follow.parse(task_store.get_app(copy["id"]))
+    assert follow["release"] == 5 and follow["base"] == 5
+    assert releases.read_release_file(base, "client/index.html") == b"<p>v5</p>"
+    # The next merge drops both older stagings first.
+    _deploy(SRC, "board", {"client/index.html": "<p>v6</p>"})
+    asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
+    assert sorted(p.name for p in apps.iterdir() if p.name.startswith("board.")) == [
+        "board.source-base-r5", "board.source-r6"]
+    # Stopping the follow drops the kept base.
+    app_follow.stop(task_store.get_app(copy["id"]))
+    assert not base.exists()
+
+
+def test_a_copy_whose_base_is_gone_gets_the_newer_release_alone(two_agents):
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    copy = _approve(_copy_to(DST, src))
+    releases.remove_tree(releases.app_release_dir(copy) / app_follow.BASE_DIRNAME)
+    _deploy(DST, "board", {"client/index.html": "<p>mine</p>"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"})
+    out = asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
+    assert out["release"] == 2 and "base_path" not in out
+    assert not (config.get_agent_dir(DST) / "workspace" / "apps" / "board.source-base-r1").exists()
+    assert "base_path" not in app_follow.state(task_store.get_app(copy["id"]))["update"]
 
 
 # ── the send-back ────────────────────────────────────────────────────────────
@@ -520,6 +592,15 @@ def test_send_back_holds_the_release_on_the_source_and_keeps_the_sources_own_tas
     assert out == {"release": 2, "text": "Release 2 of Src-Agent's app waits for approval there."}
     src = task_store.get_app(src["id"])
     assert src["deploy_state"] == "pending" and src["pending_release"] == 2
+    # The source's card names the copy that sent the waiting release.
+    from services.apps import app_deploy
+    assert app_deploy.status(src)["sent_back"] == {"agent": DST, "agent_name": app_follow._display(DST)}
+    # A note whose tree is not the waiting release's names another release.
+    note_path = releases.app_release_dir(src) / app_follow.SENT_BACK_NAME
+    kept_note = note_path.read_text()
+    note_path.write_text(json.dumps({**json.loads(kept_note), "tree": "another-tree"}))
+    assert "sent_back" not in app_deploy.status(src)
+    note_path.write_text(kept_note)
     assert (_working(src) / "client" / "index.html").read_text() == "<p>better</p>"
     stored = json.loads((_working(src) / "app.json").read_text())
     assert stored["actions"][0]["task_id"] == "task-src-report"
@@ -535,6 +616,7 @@ def test_send_back_holds_the_release_on_the_source_and_keeps_the_sources_own_tas
     assert "sent" not in app_follow.parse(task_store.get_app(copy["id"]))
     # The source's note for its reject path goes with the approval.
     assert not (releases.app_release_dir(src) / app_follow.SENT_BACK_NAME).exists()
+    assert "sent_back" not in app_deploy.status(task_store.get_app(src["id"]))
 
 
 def test_a_copy_release_made_after_a_send_is_merged_never_overwritten(two_agents):
@@ -557,19 +639,83 @@ def test_a_copy_release_made_after_a_send_is_merged_never_overwritten(two_agents
     assert (_working(copy) / "client" / "index.html").read_text() == "<p>the copy's own work</p>"
 
 
-def test_a_merge_folds_to_the_first_release_after_the_staging(two_agents):
+def test_a_copy_merged_then_changed_again_takes_the_next_release_as_a_merge(two_agents):
     src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
     copy = _approve(_copy_to(DST, src))
     _deploy(DST, "board", {"client/index.html": "<p>mine</p>"})
     _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"})
     asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
-    assert app_follow.parse(task_store.get_app(copy["id"]))["staged"] == {"release": 2, "above": 2}
+    assert app_follow.parse(task_store.get_app(copy["id"]))["staged"] == {"release": 2, "above": 2, "base": 1}
     # The merged release 3 and a further own release 4 land before any read.
     _deploy(DST, "board", {"client/index.html": "<p>merged</p>"})
     _deploy(DST, "board", {"client/index.html": "<p>merged, then my own change</p>"})
     st = app_follow.state(task_store.get_app(copy["id"]))
     assert st["source"]["release"] == 2 and st["update"] is None
-    assert app_follow.parse(task_store.get_app(copy["id"]))["copy_release"] == 3
+    assert app_follow.parse(task_store.get_app(copy["id"]))["copy_release"] == 0
+    _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"})
+    assert app_follow.state(task_store.get_app(copy["id"]))["update"] == {"release": 3, "mode": "merge"}
+
+
+def _own_release(copy: dict, files: dict[str, str]) -> dict:
+    """A release of the copy from its working folder with ``files`` written,
+    approved by alice."""
+    copy = task_store.get_app(copy["id"])
+    root = _working(copy)
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    out = asyncio.run(app_deploy.deploy_folder(DST, copy.get("username") or "", copy.get("owner_sub"), copy["slug"],
+                                               root, copy["rel_path"], cold=True))
+    assert out.get("app_id"), out
+    return _approve(copy)
+
+
+def _merged_once(copy: dict) -> dict:
+    """The copy changed by its person, then release 2 merged by its agent:
+    the merged release holds both."""
+    _own_release(copy, {"client/mine.js": "mine()"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"})
+    asyncio.run(app_follow.stage_merge(task_store.get_app(copy["id"]), ALICE))
+    _own_release(copy, {"client/index.html": "<p>v2</p>"})
+    assert app_follow.state(task_store.get_app(copy["id"]))["update"] is None
+    return task_store.get_app(copy["id"])
+
+
+@pytest.mark.parametrize("personal", [False, True], ids=["team", "personal"])
+def test_a_merged_copy_takes_the_next_release_as_a_merge_from_the_merged_base(two_agents, personal):
+    """A merge leaves the copy with changes of its own: the next release is
+    a merge again, from the merged release as its base, and the Update that
+    would put the source's files over the copy is refused. A copy of the same
+    source that nobody changed takes it as an update."""
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    copy = _approve(_copy_personal(DST, src) if personal else _copy_to(DST, src))
+    plain = _approve(_copy_to(DST, src, slug="plain"))
+    copy = _merged_once(copy)
+    follow = app_follow.parse(copy)
+    assert (follow["release"], follow["copy_release"], follow["base"]) == (2, 0, 2)
+    _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"})
+    copy = task_store.get_app(copy["id"])
+    assert app_follow.state(copy)["update"] == {"release": 3, "mode": "merge"}
+    assert app_follow.state(task_store.get_app(plain["id"]))["update"] == {"release": 3, "mode": "update"}
+    with pytest.raises(app_follow.FollowRefused) as exc:
+        asyncio.run(app_follow.take(copy, ALICE))
+    assert exc.value.detail == app_follow.MERGE_DUE
+    out = asyncio.run(app_follow.stage_merge(copy, ALICE))
+    assert (out["release"], out["base_release"]) == (3, 2)
+    base = config.get_agent_dir(DST) / out["base_path"].lstrip("/")
+    assert (base / "client" / "index.html").read_text() == "<p>v2</p>"
+    assert (_working(copy) / "client" / "mine.js").read_text() == "mine()"
+
+
+def test_a_rolled_back_merge_still_takes_the_next_release_as_a_merge(two_agents):
+    """The person rolls the merged release back: their change is live again,
+    and the next release is a merge, never an update over it."""
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    copy = _merged_once(_approve(_copy_to(DST, src)))
+    asyncio.run(app_deploy.rollback_folder(copy, by_person=True, by_sub="alice-sub"))
+    rolled = task_store.get_app(copy["id"])
+    assert releases.read_release_file(releases.live_release_dir(rolled), "client/mine.js") == b"mine()"
+    assert _live_index(rolled) == "<p>v1</p>"
     _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"})
     assert app_follow.state(task_store.get_app(copy["id"]))["update"] == {"release": 3, "mode": "merge"}
 
@@ -705,9 +851,10 @@ def test_the_routes_take_a_person_with_rights_on_both_sides(two_agents):
     _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"})
     # The list shape names the source and the update for whoever may manage the copy.
     apps = {a["slug"]: a for a in client.get(f"/v1/apps?agent={DST}").json()["apps"]}
-    assert apps["board"]["follows"] == {"agent": SRC, "agent_name": "Src-Agent", "slug": "board", "release": 1,
-                                        "exists": True, "held_release": 0, "can_take": True,
-                                        "update": {"release": 2, "mode": "update"}}
+    assert {k: v for k, v in apps["board"]["follows"].items() if not k.startswith("approved_")} == {
+        "agent": SRC, "agent_name": "Src-Agent", "slug": "board", "release": 1,
+        "exists": True, "held_release": 0, "can_take": True,
+        "update": {"release": 2, "mode": "update"}}
     _as(BOB_DST_ONLY)
     apps = {a["slug"]: a for a in client.get(f"/v1/apps?agent={DST}").json()["apps"]}
     assert apps["board"]["follows"]["can_take"] is False
@@ -740,6 +887,111 @@ def test_the_routes_take_a_person_with_rights_on_both_sides(two_agents):
     assert r.status_code == 409 and r.json()["detail"] == app_follow.NOT_FOLLOWING
 
 
+REPORT = {"id": "report", "label": "Report", "type": "fire_task", "task_id": "task-src-report"}
+DIGEST = {"id": "digest", "label": "Digest", "type": "fire_task", "task_id": "task-src-digest"}
+ROOT = UserContext(sub="root-sub", email="root@test.com", name="Root", role="admin", agents=[], agent_roles={})
+
+
+def _source_task(task_id: str) -> None:
+    task_store.create_dynamic_task(task_id, SRC, task_id, f"the source's words for {task_id}", "cli", "trigger",
+                                   None, None, None, 600, SRC, scope="agent")
+
+
+def test_only_its_owner_presses_update_merge_and_send_on_a_person_s_own_copy(two_agents):
+    """The careful read's probe A turned round: the source's next release adds
+    a button that runs a task. An admin's press of Update on a person's own
+    copy made that task in the person's own scope with the source's words.
+    Update, Merge and Send are now the owner's alone there: the card offers
+    the admin none of them, each door refuses with the copy's own sentence
+    and makes nothing, the owner's press makes the task, and an admin still
+    approves the release that waits."""
+    from api.apps import apps as apps_api
+    task_store.upsert_user("root-sub", "root@test.com", "Root", "admin")
+    _source_task("task-src-report")
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"}, {"title": "Board", "actions": [REPORT]})
+    copy = _approve(_copy_personal(DST, src))
+    before = {t["id"] for t in task_store.list_dynamic_tasks(agent=DST)}
+    _source_task("task-src-digest")
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, {"title": "Board", "actions": [REPORT, DIGEST]})
+    _as(ROOT)
+    [card] = apps_api.shape_app_rows([task_store.get_app(copy["id"])], ROOT)
+    assert card["follows"]["can_take"] is False
+    for path, body in (("take", {"mode": "update"}), ("take", {"mode": "merge"}), ("send", None)):
+        r = client.post(f"/v1/apps/{copy['id']}/follow/{path}", json=body)
+        assert r.status_code == 403 and r.json()["detail"] == app_follow.COPY_NEEDS_OWNER, (path, body)
+    row = task_store.get_app(copy["id"])
+    assert {t["id"] for t in task_store.list_dynamic_tasks(agent=DST)} == before
+    assert not int(row.get("pending_release") or 0) and not (app_follow.parse(row) or {}).get("staged")
+    # The owner may press each of them, and her Update makes the new button's task.
+    _as(ALICE)
+    [card] = apps_api.shape_app_rows([row], ALICE)
+    assert card["follows"]["can_take"] is True
+    for move in (app_follow.MODE_UPDATE, app_follow.MODE_MERGE, app_follow.MOVE_SEND):
+        assert app_follow.refusal(row, ALICE, move) is None, move
+    r = client.post(f"/v1/apps/{copy['id']}/follow/take", json={"mode": "update"})
+    assert r.status_code == 200 and r.json()["release"] == 2, r.text
+    [new] = [t for t in task_store.list_dynamic_tasks(agent=DST) if t["id"] not in before]
+    assert new["scope"] == "user" and new["created_by"] == "alice-sub"
+    # An admin still approves a release that waits on a person's own copy.
+    _as(ROOT)
+    r = client.post(f"/v1/apps/{copy['id']}/deploy/approve")
+    assert r.status_code == 200 and releases.current_number(task_store.get_app(copy["id"])) == 2, r.text
+    _as(ALICE)
+
+
+def test_a_team_copy_s_moves_stay_with_its_editors_and_an_admin(two_agents):
+    """A team copy keeps its rule: a new button's task is the agent's, an
+    editor may make such a task by hand, and the release still waits for a
+    manager. Stop following stays an admin's on a person's own copy too."""
+    task_store.upsert_user("root-sub", "root@test.com", "Root", "admin")
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    team = _approve(_copy_to(DST, src))
+    personal = _approve(_copy_personal(DST, src))
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"})
+    _as(ROOT)
+    r = client.post(f"/v1/apps/{team['id']}/follow/take", json={"mode": "update"})
+    assert r.status_code == 200 and r.json()["release"] == 2, r.text
+    assert app_follow.may_move(team, ROOT) and not app_follow.may_move(personal, ROOT)
+    assert app_follow.may_manage(personal, ROOT)
+    assert client.delete(f"/v1/apps/{personal['id']}/follow").status_code == 200
+    _as(ALICE)
+
+
+def test_only_its_owner_moves_a_person_s_own_app_that_a_team_copy_follows(two_agents):
+    """F1's rule on the source's side (the careful read's probe A turned
+    round): a team copy follows a person's own app. An admin who is not that
+    person is offered none of Update, Merge and Send, each door refuses with
+    the source's sentence, nothing waits and nothing is staged. The owner,
+    an editor of the copy's agent, may press all three."""
+    from api.apps import apps as apps_api
+    task_store.upsert_user("root-sub", "root@test.com", "Root", "admin")
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
+    own = _approve(_copy_personal(SRC, src))
+    team = _approve(_copy_to(DST, own))
+    assert (app_follow.parse(team) or {}).get("username") == "alice"
+    root = _working(own)
+    (root / "client" / "index.html").write_text("<p>own v2</p>")
+    asyncio.run(app_deploy.deploy_folder(SRC, "alice", "alice-sub", own["slug"], root, own["rel_path"], cold=True))
+    own = _approve(task_store.get_app(own["id"]))
+    assert releases.current_number(own) == 2
+    said = app_follow.SOURCE_NEEDS_OWNER.format(source="Src-Agent")
+    _as(ROOT)
+    [card] = apps_api.shape_app_rows([task_store.get_app(team["id"])], ROOT)
+    assert card["follows"]["can_take"] is False
+    for path, body in (("take", {"mode": "update"}), ("take", {"mode": "merge"}), ("send", None)):
+        r = client.post(f"/v1/apps/{team['id']}/follow/{path}", json=body)
+        assert r.status_code == 403 and r.json()["detail"] == said, (path, body, r.text)
+    team = task_store.get_app(team["id"])
+    assert not int(team.get("pending_release") or 0) and not (app_follow.parse(team) or {}).get("staged")
+    assert not int(task_store.get_app(own["id"]).get("pending_release") or 0)
+    # The owner, a manager of the copy's agent, may press each of them.
+    _as(ALICE)
+    [card] = apps_api.shape_app_rows([team], ALICE)
+    assert card["follows"]["can_take"] is True
+    for move in (app_follow.MODE_UPDATE, app_follow.MODE_MERGE, app_follow.MOVE_SEND):
+        assert app_follow.refusal(team, ALICE, move) is None, move
+
+
 def test_the_agents_list_hook_names_the_source(two_agents):
     src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"})
     copy = _approve(_copy_to(DST, src))
@@ -765,8 +1017,9 @@ def test_the_column_is_added_to_a_table_from_before(temp_db):
     pool is closed around each change of the table's shape (the audience
     migration test's pattern): a connection kept across one answers "cached
     plan must not change result type" to the next ``SELECT *``."""
-    from storage import db_apps, pg, schema as pg_schema
+    from storage import pg, schema as pg_schema
     from storage.agents import agent_store
+    from storage.apps import db_apps
     agent_store.create_agent("mig-agent", "Mig")
     old = db_apps.upsert_app("mig-agent", "", None, "board", title="Board", rel_path="workspace/apps/board",
                              kind="folder")
@@ -827,3 +1080,213 @@ def test_a_note_is_never_removed_through_a_link_above_it(two_agents, tmp_path, m
     monkeypatch.setattr(app_follow, "_note_release", lambda _row: 7)
     app_follow._drop_note(src, 7)
     assert (out / app_follow.SENT_BACK_NAME).is_file()
+
+
+def test_the_copy_names_who_approved_the_sources_buttons_and_when(two_agents):
+    """The approval's time is kept with it, cleared with it and carried when
+    the manifest is unchanged; a copy's state names the approver only while
+    the source's approval stands."""
+    manifest = {"title": "Board", "actions": [{"id": "go", "label": "Go", "type": "send_prompt",
+                                                "prompt": "go"}]}
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"}, manifest)
+    copy = _approve(_copy_to(DST, src))
+    task_store.approve_app_actions(src["id"], task_store.manifest_sig(task_store.get_app(src["id"])), "alice-sub")
+    src = task_store.get_app(src["id"])
+    assert src["actions_approved_at"]
+    source = app_follow.state(task_store.get_app(copy["id"]))["source"]
+    assert source["approved_at"] == src["actions_approved_at"] and source["approved_by_name"]
+    # The same manifest again keeps the approval and its time.
+    task_store.upsert_app(SRC, "", None, "board", title="Board", rel_path=src["rel_path"],
+                          actions_json=src["actions"])
+    assert task_store.get_app(src["id"])["actions_approved_at"] == src["actions_approved_at"]
+    # A source that drops every button has nothing approved to name.
+    task_store.upsert_app(SRC, "", None, "board", title="Board", rel_path=src["rel_path"], actions_json="[]")
+    assert "approved_by_name" not in app_follow.state(task_store.get_app(copy["id"]))["source"]
+    task_store.upsert_app(SRC, "", None, "board", title="Board", rel_path=src["rel_path"],
+                          actions_json=src["actions"])
+    task_store.clear_app_approval(src["id"])
+    assert task_store.get_app(src["id"])["actions_approved_at"] == ""
+    assert "approved_by_name" not in app_follow.state(task_store.get_app(copy["id"]))["source"]
+
+
+def _seeded_board(agent_scope: bool = True, personal: bool = False):
+    """A source with one task button, and a copy of it; the copy's task id."""
+    task_store.create_dynamic_task("task-src-report", SRC, "Weekly report", "write it", "cli", "trigger",
+                                   None, None, None, 600, SRC, scope="agent")
+    manifest = {"title": "Board", "actions": [{"id": "report", "label": "Report", "type": "fire_task",
+                                                "task_id": "task-src-report"}]}
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"}, manifest)
+    copy = _approve(_copy_personal(DST, src) if personal else _copy_to(DST, src))
+    (task_id,) = [t["id"] for t in task_store.list_dynamic_tasks(agent=DST)
+                  if t.get("community_template") == "bundle:board"]
+    return src, copy, task_id, manifest
+
+
+def _lines(app_id: str, viewer: str = "") -> list[dict]:
+    """The card's lines of the waiting prompts, as the dashboard builds them."""
+    follow = app_follow.parse(task_store.get_app(app_id)) or {}
+    return app_follow.prompt_lines(follow, (follow.get("pending") or {}).get("prompts") or {}, viewer)
+
+
+def test_a_prompt_changed_between_the_press_and_the_approval_is_kept(two_agents):
+    """The check that keeps a person's change runs again at the approval: the
+    card says the change is kept, and so does the approval's answer."""
+    src, copy, task_id, manifest = _seeded_board()
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it twice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    task_store.update_dynamic_task(task_id, {"prompt": "my own words"})
+    [line] = _lines(copy["id"])
+    assert line == {"name": "Weekly report", "old": "my own words", "new": "write it twice",
+                    "kept": "Your change to the task Weekly report is kept."}
+    out = asyncio.run(app_deploy.approve_pending(task_store.get_app(copy["id"]), "alice-sub"))
+    assert out["kept_prompts"] == ["Your change to the task Weekly report is kept."]
+    assert task_store.get_dynamic_task(task_id)["prompt"] == "my own words"
+
+
+def test_an_admins_approval_never_writes_a_persons_own_task(two_agents):
+    """A person's own copy runs their own task: an admin's approval of its
+    update keeps the task's prompt and says who changes it; the owner's
+    approval of the next one writes it."""
+    task_store.upsert_user("adm-sub", "adm-sub@test.com", "Ada", "admin")
+    src, copy, task_id, manifest = _seeded_board(personal=True)
+    task = task_store.get_dynamic_task(task_id)
+    assert task["scope"] == "user" and task["created_by"] == "alice-sub"
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it twice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    said = f"The task {task['name']} keeps its prompt. Only Alice changes it."
+    # The card tells each viewer what their approval would do.
+    from api.apps import apps as apps_api
+    admin = UserContext(sub="adm-sub", email="adm-sub@test.com", name="Ada", role="admin", agents=[DST],
+                        agent_roles={DST: "manager"})
+    [as_admin] = apps_api.shape_app_rows([task_store.get_app(copy["id"])], admin)
+    [as_owner] = apps_api.shape_app_rows([task_store.get_app(copy["id"])], ALICE)
+    assert as_admin["follows"]["pending_prompts"][0]["kept"] == said
+    assert "kept" not in as_owner["follows"]["pending_prompts"][0]
+    out = asyncio.run(app_deploy.approve_pending(task_store.get_app(copy["id"]), "adm-sub"))
+    assert out["kept_prompts"] == [said]
+    assert task_store.get_dynamic_task(task_id)["prompt"] == "write it"
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it thrice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    out = asyncio.run(app_deploy.approve_pending(task_store.get_app(copy["id"]), "alice-sub"))
+    assert "kept_prompts" not in out
+    assert task_store.get_dynamic_task(task_id)["prompt"] == "write it thrice"
+
+
+def test_the_words_come_from_the_release_the_copy_takes(two_agents):
+    """A release of the source that waits names another task for the same
+    button: the copy takes the live release, and its words are those of the
+    task the live release's own buttons name."""
+    src, copy, task_id, manifest = _seeded_board()
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it twice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    task_store.create_dynamic_task("task-src-other", SRC, "Other", "something else", "cli", "trigger",
+                                   None, None, None, 600, SRC, scope="agent")
+    task_store.set_deploy_state(src["id"], requires_approval=True)
+    waiting = _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"}, {
+        "title": "Board", "actions": [{"id": "report", "label": "Report", "type": "fire_task",
+                                       "task_id": "task-src-other"}]}, approve=False)
+    assert waiting["deploy_state"] == "pending"
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    [line] = _lines(copy["id"])
+    assert line["new"] == "write it twice"
+
+
+def test_a_seeded_tasks_prompt_follows_the_source_when_the_release_goes_live(two_agents):
+    """The prompt a copy's task was seeded with follows the source's change
+    once the copy's release is approved, never before; a reject keeps it; a
+    prompt a person changed on the copy is kept and the answer says so."""
+    task_store.create_dynamic_task("task-src-report", SRC, "Weekly report", "write it", "cli", "trigger",
+                                   None, None, None, 600, SRC, scope="agent")
+    manifest = {"title": "Board", "actions": [{"id": "report", "label": "Report", "type": "fire_task",
+                                                "task_id": "task-src-report"}]}
+    src = _deploy(SRC, "board", {"client/index.html": "<p>v1</p>"}, manifest)
+    copy = _approve(_copy_to(DST, src))
+    (task_id,) = [t["id"] for t in task_store.list_dynamic_tasks(agent=DST)
+                  if t.get("community_template") == "bundle:board"]
+    assert app_follow.parse(task_store.get_app(copy["id"]))["seeded"] == {task_id: app_follow.prompt_hash("write it")}
+
+    def prompt() -> str:
+        return task_store.get_dynamic_task(task_id)["prompt"]
+
+    # The source's prompt changes in a new release: it waits with the copy's release.
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it twice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    assert prompt() == "write it"
+    asyncio.run(app_deploy.reject_pending(task_store.get_app(copy["id"])))
+    assert prompt() == "write it"
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    assert _lines(copy["id"]) == [{"name": "Weekly report", "old": "write it", "new": "write it twice"}]
+    # Any session of the agent reads the tasks' names alone.
+    assert app_follow.state(task_store.get_app(copy["id"]))["source"]["pending_prompts"] == ["Weekly report"]
+    _approve(task_store.get_app(copy["id"]))
+    assert prompt() == "write it twice"
+    assert "pending_prompts" not in app_follow.state(task_store.get_app(copy["id"]))["source"]
+    assert app_follow.parse(task_store.get_app(copy["id"]))["seeded"][task_id] == app_follow.prompt_hash("write it twice")
+    # A person's own change stays, and the answer says so.
+    task_store.update_dynamic_task(task_id, {"prompt": "my own words"})
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it thrice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v3</p>"}, manifest)
+    out = asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    assert "Your change to the task" in out["text"] and "is kept." in out["text"]
+    _approve(task_store.get_app(copy["id"]))
+    assert prompt() == "my own words"
+
+
+def test_the_agent_s_list_names_a_waiting_task_and_never_its_words(two_agents):
+    """A viewer's session lists the agent's apps while an update with new
+    task words waits: it reads the task's name alone, as the task routes
+    hide the task from that viewer; a manager's card reads the words."""
+    from unittest.mock import patch
+    src, copy, task_id, manifest = _seeded_board()
+    task_store.update_dynamic_task("task-src-report", {"prompt": "the new words of the source"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username=%s WHERE sub=%s", ("vic", "vic-sub"))
+        conn.commit()
+    _as(VIEWER)
+    assert client.get(f"/v1/tasks/{task_id}").status_code == 404
+    sid = "sess-dst-list"
+    session_state.set_session_security(sid, SecurityContext(role="viewer", username="vic", agent=DST,
+                                                             is_admin_agent=False))
+    try:
+        with patch("api.hooks.pins.verify_session_match_async"):
+            r = client.post("/v1/hooks/apps/list", json={"session_id": sid}, headers={"Authorization": "Bearer x"})
+    finally:
+        session_state._session_security.pop(sid, None)
+        _as(ALICE)
+    assert r.status_code == 200
+    [row] = [a for a in r.json()["apps"] if a.get("id") == copy["id"]]
+    assert row["follows"]["pending_prompts"] == ["Weekly report"]
+    assert "write it" not in r.text and "the new words of the source" not in r.text
+    from api.apps import apps as apps_api
+    [as_manager] = apps_api.shape_app_rows([task_store.get_app(copy["id"])], ALICE)
+    assert as_manager["follows"]["pending_prompts"][0]["new"] == "the new words of the source"
+
+
+def test_nobody_and_a_person_who_is_gone_may_change_no_task(two_agents):
+    """The task rule is asked of a person who exists: an approval with no
+    person, or by one removed since, changes no task's prompt."""
+    from services.apps import app_follow
+    task = {"id": "t-1", "agent": "agent-x", "scope": "agent", "created_by": "agent-x"}
+    assert app_follow.may_change_task("", task) is False
+    assert app_follow.may_change_task("removed-sub", task) is False
+
+
+def test_a_team_copy_s_kept_line_names_who_may_change_its_task(two_agents):
+    """A seeded task of a team copy is changed by a manager alone (no person
+    made it): an editor's card says so; a task a person made names them."""
+    task_store.upsert_user("bob-sub", "bob-sub@test.com", "Bob", "member")
+    src, copy, task_id, manifest = _seeded_board()
+    task_store.update_dynamic_task("task-src-report", {"prompt": "write it twice"})
+    _deploy(SRC, "board", {"client/index.html": "<p>v2</p>"}, manifest)
+    asyncio.run(app_follow.take(task_store.get_app(copy["id"]), ALICE))
+    [line] = _lines(copy["id"], "bob-sub")
+    assert line["kept"] == "The task Weekly report keeps its prompt. Only a manager of the agent changes it."
+    task = {**task_store.get_dynamic_task(task_id), "created_by": "alice-sub", "scope": "agent"}
+    assert app_follow.kept_sentence(task, changed=False) == (
+        "The task Weekly report keeps its prompt. Only Alice or a manager of the agent changes it.")

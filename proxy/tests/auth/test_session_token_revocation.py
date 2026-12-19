@@ -2,9 +2,10 @@
 
 The session JWT minted into an agent's process resolves to nothing once its
 user is deleted (never to the broader no-user agent principal), and a token
-minted before the user's last password change is refused the way an old
-dashboard cookie is. A token minted before tokens carried ``iat`` is
-tolerated until it expires.
+minted before the person's token epoch (an admin's "sign out everywhere", a
+lowered platform role) is refused the way an old dashboard cookie is. A
+password change ends no token. A token minted before tokens carried ``iat``
+is tolerated until it expires.
 
 Run: cd proxy && venv/bin/pytest tests/auth/test_session_token_revocation.py -v
 """
@@ -61,6 +62,13 @@ def _stamp_password_change(sub: str, when: datetime) -> None:
         conn.commit()
 
 
+def _stamp_epoch(sub: str, when: datetime) -> None:
+    from storage.pg import get_conn
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET token_epoch_at=%s WHERE sub=%s", (when.isoformat(), sub))
+        conn.commit()
+
+
 def test_a_minted_token_carries_an_integer_iat():
     payload = tokens.decode(create_session_token("s", AGENT, "user-viewer"), tokens.SESSION)
     assert isinstance(payload["iat"], int)
@@ -81,21 +89,23 @@ def test_a_no_user_token_is_unchanged():
     assert p is not None and p.is_no_user_session and p.agent == AGENT
 
 
-def test_a_password_change_ends_older_session_tokens():
+def test_the_epoch_ends_older_session_tokens_and_a_password_change_does_not():
     old = live_session_token(str(uuid.uuid4()), AGENT, "user-viewer")
     assert client.get("/v1/tasks", headers=_bearer(old)).status_code == 200
     _stamp_password_change("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
+    assert client.get("/v1/tasks", headers=_bearer(old)).status_code == 200
+    _stamp_epoch("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
     assert client.get("/v1/tasks", headers=_bearer(old)).status_code == 401
 
 
-def test_a_token_minted_after_the_change_works():
-    _stamp_password_change("user-viewer", datetime.now(timezone.utc) - timedelta(seconds=60))
+def test_a_token_minted_after_the_epoch_works():
+    _stamp_epoch("user-viewer", datetime.now(timezone.utc) - timedelta(seconds=60))
     fresh = live_session_token(str(uuid.uuid4()), AGENT, "user-viewer")
     assert client.get("/v1/tasks", headers=_bearer(fresh)).status_code == 200
 
 
 def test_a_legacy_token_without_iat_is_tolerated_until_it_expires():
-    _stamp_password_change("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
+    _stamp_epoch("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
     assert client.get("/v1/tasks", headers=_bearer(_legacy_token("user-viewer"))).status_code == 200
 
 
@@ -108,20 +118,20 @@ def test_a_token_older_than_the_users_row_is_refused():
     assert client.get("/v1/tasks", headers=_bearer(old)).status_code == 401
 
 
-def test_the_callback_bearer_carries_the_sessions_user():
-    from auth.session_token import CALLBACK_JWT_SENTINEL_BEARER, swap_session_jwt_bearer
+def test_the_gateway_bearer_carries_the_sessions_user():
+    from auth.session_token import SESSION_JWT_SENTINEL_BEARER, swap_session_jwt_bearer
     sid = str(uuid.uuid4())
     create_session_token(sid, AGENT, "user-viewer")   # the session's own token
-    swapped = swap_session_jwt_bearer(CALLBACK_JWT_SENTINEL_BEARER, sid, AGENT)
-    # The Docker tools' own kind, never a session token.
-    payload = tokens.decode(swapped.split(" ", 1)[1], tokens.TOOL_CALLBACK)
+    swapped = swap_session_jwt_bearer(SESSION_JWT_SENTINEL_BEARER, sid, AGENT)
+    # The session's own kind, never the Docker tools' callback kind.
+    payload = tokens.decode(swapped.split(" ", 1)[1], tokens.SESSION)
     assert payload["user_sub"] == "user-viewer" and payload["sid"] == sid
-    assert tokens.verify(swapped.split(" ", 1)[1], tokens.SESSION) is None
-    # A session with no person keeps a no-user callback bearer.
+    assert tokens.verify(swapped.split(" ", 1)[1], tokens.TOOL_CALLBACK) is None
+    # A session with no person keeps a no-user bearer.
     other = str(uuid.uuid4())
     create_session_token(other, AGENT, "")
-    payload = tokens.decode(swap_session_jwt_bearer(CALLBACK_JWT_SENTINEL_BEARER, other, AGENT)
-                            .split(" ", 1)[1], tokens.TOOL_CALLBACK)
+    payload = tokens.decode(swap_session_jwt_bearer(SESSION_JWT_SENTINEL_BEARER, other, AGENT)
+                            .split(" ", 1)[1], tokens.SESSION)
     assert payload["user_sub"] == ""
 
 
@@ -132,16 +142,18 @@ def test_the_holder_check_agrees_with_the_resolver():
     nobody = validate_session_token(create_session_token("s2", AGENT, ""))
     assert session_token_holder_ok(live) and session_token_holder_ok(nobody)
     _stamp_password_change("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
+    assert session_token_holder_ok(live)
+    _stamp_epoch("user-viewer", datetime.now(timezone.utc) + timedelta(seconds=60))
     assert not session_token_holder_ok(live)
     assert db.delete_user("user-viewer")
     assert not session_token_holder_ok(live)
 
 
-def test_every_password_change_closes_the_persons_chats(monkeypatch):
-    """A changed password ends the person's warm chats and forgets the
-    holder cache's answers for them, whichever route changed it: the reset
-    link, the self-service change and the admin reset. The chats re-warm
-    with fresh tokens on the next message."""
+def test_no_password_change_closes_the_persons_chats(monkeypatch):
+    """A changed password ends nothing by itself, whichever route changed it:
+    the reset link, the self-service change and the admin reset leave the
+    person's running chats running. Only the admin's reset drops the holder
+    cache's answers, so the forced change it sets holds at once."""
     from unittest.mock import AsyncMock
 
     from auth import token_holder
@@ -178,12 +190,9 @@ def test_every_password_change_closes_the_persons_chats(monkeypatch):
     assert TestClient(app, cookies=cookies(adm)).post(
         f"/v1/admin/users/{sub}/reset-password").status_code == 200
 
-    assert closer.await_count == 3
-    for call in closer.await_args_list:
-        assert call.args == (sub, person["username"], "password_changed")
-    # The holder cache forgets the person at each change: a pass cached for
-    # a token the change just ended does not live out its minute.
-    assert forgot == [sub, sub, sub]
+    assert closer.await_count == 0
+    assert forgot == [sub]
+    assert person["username"]
 
 
 def _built_at(role: str, sub: str = "user-admin", username: str = "admin") -> str:
@@ -323,3 +332,16 @@ def test_a_capped_admin_with_no_row_presents_no_more_than_an_uncapped_one():
         payload = tokens.decode(live_session_token(sid, AGENT, sub, role=built), tokens.SESSION)
         caller = asyncio.run(app_proxy._agent_caller(payload, {"id": "app-1", "agent": AGENT}))
         assert caller.role == roles.VIEWER, built
+
+
+def test_a_session_token_read_with_no_request_answers_as_a_route_reads_it():
+    """The door of a Docker tool reads a call's own session token through
+    ``user_of_session_token``, the same reader a route's request takes."""
+    from auth.providers import user_of_session_token
+    for sub in ("user-viewer", ""):
+        token = live_session_token(str(uuid.uuid4()), AGENT, sub)
+        assert asyncio.run(user_of_session_token(token)) == asyncio.run(_resolve_principal(_req(token)))
+    assert asyncio.run(user_of_session_token("not-a-token")) is None
+    token = live_session_token(str(uuid.uuid4()), AGENT, "user-viewer")
+    assert db.delete_user("user-viewer")
+    assert asyncio.run(user_of_session_token(token)) is None

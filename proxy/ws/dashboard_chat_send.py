@@ -7,29 +7,35 @@ and reach the other mixins through ``self``. Nothing here is standalone.
 """
 
 import asyncio
+import dataclasses
 import functools
 import json
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
 import config
-from core import drain, placement
-from core.background import spawn
-from core.events import chat_writer, input_queue
-from core.events.common_events import TurnInput, photos_not_attached
-from core.events.stream_pump import (
-    _active_pumps,
-    shelve_undelivered,
-)
+from core import drain, work_gate
+from core.config import spender
+from core.events import chat_steer, chat_writer, input_queue
+from core.events.common_events import TurnInput
+from core.events.stream_pump import _active_pumps, shelve_undelivered
 from core.permission_modes import ASK_MODE
-from core.session import interactive_session, visibility as _vis, warmup_registry
-from core.session.session_state import (
-    get_session_mode,
+from core.session import (
+    chat_rebuild,
+    interactive_session,
+    visibility as _vis,
+    warmup_registry,
+)
+from core.session.session_manager import (
+    live_session,
+    reconnecting,
+    release_unheld,
+    wait_reconnect,
 )
 from services.notifications import notification_manager
 from storage import database as task_store
 from storage.pg import run_db
-from ws import wire_events as wire
+from ws import dashboard_bind, dashboard_turn_lock, wire_events as wire
 
 # ws/dashboard.py assembles the connection from the mixins at its end, so
 # its helpers are imported inside the functions that call them: this
@@ -41,24 +47,42 @@ from ws.dashboard_chat_text import (
     HEAL_READY,
     HEAL_RECONNECTING,
     HEAL_REFUSED,
+    HEAL_WORKING,
     LIVE_TERMINAL_REFUSED,
-    LIVE_TERMINAL_TYPED,
     RECONNECTING_NOT_SENT,
     TurnDeferred,
-    grace_layer,
 )
+from ws.dashboard_pty import TerminalTypingMixin
 
 if TYPE_CHECKING:
-    from core.events.stream_pump import ChatStreamPump
     from core.execution_layer import ExecutionLayer
+    from ws.artifact_interactions import PressRefused
     from ws.dashboard_host import DashboardHost as _Host
 else:
     _Host = object
 
 logger = logging.getLogger("otodock")
 
+#: The sender's own gates whose cause is the sender's own account.
+USAGE_LIMIT_REACHED = "the sender's usage limit is reached"
+SUBSCRIPTION_CAP_REACHED = "the sender's subscription cap is reached"
 
-class ChatSendMixin(_Host):
+
+def _own_cause(sentence: str, own: bool) -> str:
+    """A cause of the sender's own account: the chat's to read only when the
+    sender owns the chat (``input_queue.ChatCause``)."""
+    return input_queue.ChatCause(sentence) if own else sentence
+
+
+def _terminal_chat_away(chat: dict) -> bool:
+    """A terminal chat whose computer is away now: its queued messages wait
+    for the terminal. Synchronous: the DB executor."""
+    from core import execution_mode
+    from services.remote import away_day
+    return (execution_mode.is_interactive(chat_override=chat.get("execution_mode") or None)
+            and away_day.chat_away(chat) is not None)
+
+class ChatSendMixin(TerminalTypingMixin):
     """User sends: the chat turn itself, stop-and-send, delivery into a live"""
 
     # The connection state this mixin assigns, declared where it assigns it:
@@ -105,8 +129,9 @@ class ChatSendMixin(_Host):
             "%s for chat=%s", why, self.session_id, self.chat_id
         )
         try:
-            # Called on a warm session (_recycle_if_on_own_oauth's caller).
-            await cast("ExecutionLayer", self.layer).close_session(cast("str", self.session_id))
+            await chat_rebuild.close_chat_session(
+                {"id": self.chat_id or "", "session_id": self.session_id}, reason="recycle", require_idle=False,
+                lock=False, headless_only=True, drop_away=True)
         except Exception:  # noqa: BLE001  # closing a session that is being replaced or released
             logger.warning(
                 "session recycle: close_session failed for %s", self.session_id,
@@ -130,7 +155,7 @@ class ChatSendMixin(_Host):
         pump = _active_pumps.get(cast("str", self.chat_id))
         if pump and not pump.is_done:
             return
-        if interactive_session.get(cast("str", self.session_id)) is not None:
+        if interactive_session.terminals_to_ask(self.chat_id, self.session_id):
             return
         bound = await run_db(subscription_pool.get_session_subscription, self.session_id)
         row = await run_db(subscription_store.get_subscription, bound) if bound else None
@@ -146,7 +171,7 @@ class ChatSendMixin(_Host):
         session is touched."""
         from services.remote import compute_bootstrap
         chat = await run_db(task_store.get_chat, self.chat_id) if self.chat_id else None
-        if not await run_db(compute_bootstrap.chat_waits, chat):
+        if not await run_db(functools.partial(compute_bootstrap.chat_waits, chat, person=self.user_sub or "")):
             return False
         logger.info("WS dashboard _handle_chat: chat=%s waits for the compute machine, "
                     "which restarted a moment ago", self.chat_id)
@@ -154,13 +179,14 @@ class ChatSendMixin(_Host):
 
     def _a_key_left_the_session(self) -> bool:
         """The live session carries a key's mark, and nothing of it runs any
-        more: no turn on the chat, no background work it started. No await."""
+        more: no turn on the chat, no background work or tool job it started.
+        No await."""
         from core.session import background_leash, key_rows
         sid = self.session_id or ""
         if not key_rows.marked(sid):
             return False
         pump = _active_pumps.get(self.chat_id or "")
-        return not (pump and not pump.is_done) and not background_leash.background_pending_count(sid)
+        return not (pump and not pump.is_done) and not background_leash.holds_session(sid)
 
     async def _heal_viewed_session(self, msg: dict) -> str:
         """The viewed chat's session, ready for a turn: warmed when there is
@@ -201,7 +227,7 @@ class ChatSendMixin(_Host):
                 # a live interactive revival must take this send, or the warmup
                 # below spawns a headless TWIN on the same session id whose
                 # stale sibling's eventual teardown wipes the survivor's
-                # permission/secret state (incident 2026-08-06, chat 9f56bf65).
+                # permission/secret state.
                 live = await self._deliver_chat_to_live_interactive(msg)
                 if live:
                     return HEAL_REFUSED if live == LIVE_TERMINAL_REFUSED else HEAL_ANSWERED
@@ -242,10 +268,9 @@ class ChatSendMixin(_Host):
             if not alive and self.layer:
                 # A machine in its reconnect grace is coming back: the dead
                 # path below would drop the live session.
-                holder = grace_layer(self.session_id, self.layer)
-                if not (warmed_here and holder.is_session_grace_held(self.session_id)):
-                    alive = await holder.wait_session_reconnect(self.session_id)
-                if not alive and holder.is_session_grace_held(self.session_id):
+                if not (warmed_here and reconnecting(self.session_id)):
+                    alive = await wait_reconnect(self.session_id)
+                if not alive and reconnecting(self.session_id):
                     logger.info("WS dashboard _handle_chat: session %s "
                                 "is still reconnecting, chat=%s — the send waits",
                                 self.session_id, self.chat_id)
@@ -258,66 +283,85 @@ class ChatSendMixin(_Host):
                     "dead/reaped, auto-warming for chat=%s",
                     self.session_id, self.chat_id
                 )
-                if self.layer:
-                    await self.layer.prepare_resume(self.session_id)
-                # Release old slot before clearing (prepare_resume may have
-                # removed session from registry, making reaper unable to clean up)
-                from core.concurrency import release_chat_slot
-                release_chat_slot(self.session_id)
-                self.session_id = None
+                # The warm-up asks about the row's session and retires it. An
+                # id of this socket's own that the chat left goes here.
+                stale, self.session_id = self.session_id, None
+                row = await run_db(task_store.get_chat, self.chat_id) or {}
+                if stale != row.get("session_id"):
+                    release_unheld(stale)
                 await self._handle_warmup({
                     "agent": self.agent_name,
                     "chat_id": self.chat_id,
                     "permission_mode": ASK_MODE,
                 }, background=False)
-            elif self._a_key_left_the_session():
-                # A key's turn ran on this session and the work it started
-                # has ended: the person's own turn gets a session of its own,
-                # with their device grant and their own browser.
-                await self._recycle_session("a key's turn left this session idle")
-            elif (shared_row := await self._shared_chat_row(self.chat_id)) is not None:
-                # Sender-pays (Shared-only): the live session is bound to the
-                # subscription — and identity (JWT, OTO_USER_SUB, role) — of
-                # whoever warmed it. When the conversation changes hands
-                # BETWEEN turns, recycle the session so this turn binds the
-                # current sender's subscription instead of silently spending
-                # the previous sender's account. A message that lands while a
-                # turn is streaming keeps the running turn's session (steer /
-                # queue semantics unchanged — that turn stays on its starter).
-                #
-                # The payer check alone is not enough: when the platform or
-                # agent pool paid, ``get_session_payer_sub`` returns "" and the
-                # handover would silently keep the previous sender's JWT,
-                # ``OTO_*`` env and platform role — an identity carry-over, not
-                # just a billing one. So ALSO compare the session's warmed
-                # identity, and fail CLOSED when it can't be proven: a needless
-                # recycle costs one respawn + JSONL resume, a skipped one lets
-                # this turn act as the previous sender.
-                # Interactive sessions never recycle implicitly: a PTY holds
-                # live TUI state, and this branch is reachable WITHOUT the other
-                # user typing anything (an idle artifact-backchannel send or a
-                # app action routes here), so recycling would kill a
-                # colleague's terminal mid-work. Refuse and let them take it over
-                # deliberately.
-                #
-                # The payer first: a store read takes a hop, and a pump started
-                # during it (another socket's send, a queue drain, a delegate
-                # nudge) must not meet a stale "no turn runs" and be closed.
-                # Everything the recycle decides on is read after this line.
-                payer = await self._viewed_session_payer()
-                if not self.session_id:
-                    return HEAL_READY
-                _isess = interactive_session.get(self.session_id)
-                if _isess is not None and not _isess.may_drive(self.user_sub):
-                    await self._send_pty_read_only(_isess)
-                    return HEAL_REFUSED
-                pump = _active_pumps.get(self.chat_id)
-                turn_in_flight = bool(pump and not pump.is_done)
-                if not turn_in_flight and not self._session_serves_sender(
-                        self.session_id, payer, shared_row):
-                    await self._recycle_session(
-                        "shared-only chat changed sender, binding the new "
-                        "sender's subscription and identity")
+                # A chat that runs in a terminal has one now, which takes it.
+                live = await self._deliver_chat_to_live_interactive(msg)
+                if live:
+                    return HEAL_REFUSED if live == LIVE_TERMINAL_REFUSED else HEAL_ANSWERED
+            else:
+                # Read before the check below, which has no await to its close.
+                # The mark comes with a key's turn's start, so a turn it marks
+                # after this read still runs at the check.
+                from core.session import key_rows
+                row = (await run_db(task_store.get_chat, self.chat_id) if key_rows.marked(self.session_id)
+                       else None)
+                if self._a_key_left_the_session():
+                    # A key's turn ran on this session and the work it started
+                    # has ended: the person's own turn gets a session of its
+                    # own, with their device grant and their own browser. A
+                    # person who may not start the chat again closes nothing.
+                    if said := self._not_theirs_to_start(row):
+                        await self._refuse_input(said, str(msg.get("queue_id") or ""))
+                        return HEAL_REFUSED
+                    await self._recycle_session("a key's turn left this session idle")
+        return await self._judge_the_healed_session(str(msg.get("queue_id") or ""))
+
+    async def _judge_the_healed_session(self, queue_id: str = "") -> str:
+        """The check of a shared chat, once, on the session the heal ends on,
+        whichever branch brought it: a warm-up may hand back one that runs.
+
+        The live session holds the subscription and the identity (JWT,
+        ``OTO_*`` env, role) of whoever warmed it. When the conversation
+        changes hands between turns it is recycled, so this turn spends its
+        sender's account and acts as them. Both are compared, and what cannot
+        be proven recycles: a skipped one would act as the previous sender. A
+        message that lands while a turn streams keeps that turn's session.
+
+        Never a terminal: a PTY holds live TUI state, and this is reachable
+        without the other person typing anything (an artifact's backchannel,
+        an app action). One of theirs refuses, and is taken over deliberately."""
+        if not (self.session_id and self.agent_name and self.chat_id):
+            return HEAL_READY
+        shared_row = await self._shared_chat_row(self.chat_id)
+        if shared_row is None:
+            return HEAL_READY
+        # Asked at the send's start too: a session that came back since may run
+        # another person's work.
+        said = await dashboard_turn_lock.work_line(self, self.chat_id, told=True)
+        if said:
+            await self._refuse_input(said, queue_id)
+            return HEAL_WORKING
+        # The facts first: a store read takes a hop, and a pump started during
+        # it (another socket's send, a queue drain, a delegate nudge) must not
+        # meet a stale "no turn runs" and be closed. Everything the recycle
+        # decides on is read after this line.
+        facts = await self._viewed_serving_facts()
+        if not self.session_id or facts is None:
+            return HEAL_READY
+        refuses = interactive_session.terminal_refuses(self.chat_id, self.session_id, self.user_sub)
+        if refuses is not None:
+            await self._send_pty_read_only(refuses)
+            return HEAL_REFUSED
+        pump = _active_pumps.get(self.chat_id)
+        turn_in_flight = bool(pump and not pump.is_done)
+        if not turn_in_flight and not self._session_serves_sender(self.session_id, facts, shared_row):
+            # A person who may not start the chat again closes nothing.
+            if said := self._not_theirs_to_start(shared_row):
+                await self._refuse_input(said, queue_id)
+                return HEAL_REFUSED
+            await self._recycle_session(
+                "shared-only chat changed sender, binding the new "
+                "sender's subscription and identity")
         return HEAL_READY
 
     async def _send_reconnecting_line(self, cid: str) -> None:
@@ -363,86 +407,130 @@ class ChatSendMixin(_Host):
                 await self._drain_live_queue()
         await self._send({"type": wire.DONE, "chat_id": cid})
 
-    @staticmethod
-    async def _session_payer(sid: str) -> str | None:
-        """Who pays for a session (``spender.session_payer``: None for one
-        the pool never bound): the in-memory maps with no hop, the store
-        only when they do not know it (bound before a restart)."""
-        from core.config import spender
-        from services.engines import subscription_pool
-        _, payer = subscription_pool.bound_attribution(sid)
-        if payer is None:
-            payer = await run_db(spender.session_payer, sid)
-        return payer
+    async def _serving_facts(self, sid: str) -> spender.ServingFacts:
+        """What ``spender.session_serves`` compares for this connection's
+        person and ``sid``, read by its one reader (``spender.serving_facts``)."""
+        return await run_db(spender.serving_facts, sid, self.user_sub or "")
 
-    async def _viewed_session_payer(self) -> str | None:
-        """The payer of the session this connection holds once the read is
+    async def _viewed_serving_facts(self) -> spender.ServingFacts | None:
+        """The facts of the session this connection holds once the read is
         done: a warmup may re-home the connection during the read's hop, and
-        the old session's payer says nothing of the new one."""
+        the old session's facts say nothing of the new one."""
         while True:
             sid = self.session_id
-            payer = await self._session_payer(sid) if sid else None
+            facts = await self._serving_facts(sid) if sid else None
             if sid == self.session_id:
-                return payer
+                return facts
 
     async def _shared_chat_row(self, chat_id: str) -> dict | None:
-        """The chat's row when it is the agent's shared chat or the agent is
-        Shared-only, else None: a session there may run as someone else
-        (another sender, or a wake with nobody behind it after the agent left
-        the mode), so the send checks whom it serves."""
+        """The chat's row when a session of it may act for someone else
+        (``visibility.hands_over``: another sender, or a wake with nobody
+        behind it after the agent left the mode), else None: the send checks
+        whom it serves."""
         chat = (await run_db(task_store.get_chat, chat_id) if chat_id else None) or {"id": chat_id}
-        if _vis.is_shared_only(self.agent_name) or _vis.is_shared_chat_owner(chat.get("user_sub")):
-            return chat
-        return None
+        judged = {**chat, "agent": chat.get("agent") or self.agent_name}
+        return chat if await run_db(_vis.hands_over, judged) else None
 
-    def _session_serves_sender(self, sid: str, payer: str | None, chat: dict) -> bool:
-        """Whether a warm session of a Shared-only agent runs as this
-        connection's person: ``payer`` (``_session_payer``) and the identity
-        it was warmed with (JWT, ``OTO_*`` env, platform role). Fails closed:
-        a session whose identity cannot be proven serves nobody, since a
-        needless recycle costs one respawn and a skipped one lets the turn
-        act as the previous sender. A session a wake built the unattended way
-        serves nobody either, whoever it names (``runs_for_nobody``)."""
+    async def _judged_chat_row(self, chat_id: str) -> dict | None:
+        """The chat's row when its running session takes only what its own
+        person sends (``visibility.judged``), else None."""
+        chat = (await run_db(task_store.get_chat, chat_id) if chat_id else None) or {"id": chat_id}
+        judged = {**chat, "agent": chat.get("agent") or self.agent_name}
+        return chat if await run_db(_vis.judged, judged) else None
+
+    async def _serves_me(self, pump) -> bool:
+        """Whether the turn running on ``pump`` acts for this connection's
+        person: always on a chat that is not judged; on one that is, both the
+        pump's session and the one this connection holds serve them."""
+        chat = await self._judged_chat_row(getattr(pump, "chat_id", "") or "")
+        if chat is None:
+            return True
+        sids = {getattr(pump, "session_id", "") or "", self.session_id or ""} - {""}
+        hand = chat_steer.Hand(sub=self.user_sub or "")
+        for sid in sids:
+            if not await chat_steer.serves(sid, chat, hand):
+                return False
+        # With no session to ask, nothing proves the turn is theirs.
+        return bool(sids)
+
+    async def _acts_for_another(self, sid: str) -> bool:
+        """Whether the live session ``sid`` of this connection's chat acts for
+        someone other than this connection's person, an admin included: their
+        card answers, mode and model picks and compactions do not reach it.
+        False on a chat that is not judged (``visibility.judged``)."""
+        if not sid:
+            return False
         from core.session import session_state
-        if session_state.runs_for_nobody(sid, chat.get("id") or "",
-                                         lane=chat.get("origin") == "delegated"):
+        if session_state.get_session_security(sid) is None:
+            # Closed, or not yet started: no turn runs on it, so it holds no
+            # card and no conversation to compact. A session that starts takes
+            # its mode from the chat's row, which anyone on the chat may set.
             return False
+        chat = await self._judged_chat_row(self.chat_id or "")
+        if chat is None:
+            return False
+        return not self._session_serves_sender(sid, await self._serving_facts(sid), chat)
+
+    @staticmethod
+    def _served_name(sid: str) -> str:
+        """How a sentence names the person a live session acts for, "" for a
+        session that acts for nobody or one whose identity is unknown."""
+        from core.session import session_state
         warmed = session_state.get_session_security(sid)
-        if warmed is None or (warmed.username or "") != (self.user.get("username") or ""):
-            return False
-        from core.config import spender
-        return spender.serves_payer(payer, spender.Spender(self.user_sub, "chat"))
+        if warmed is None:
+            return ""
+        return warmed.display_name or warmed.username or ""
+
+    def _session_serves_sender(self, sid: str, facts: spender.ServingFacts, chat: dict) -> bool:
+        """Whether a warm session of ``chat`` acts for this connection's
+        person (``spender.session_serves`` on ``facts``). Fails closed: a
+        needless recycle costs one respawn, a skipped one acts as another."""
+        return spender.session_serves(sid, chat, self.user_sub or "", facts)
 
     async def _sender_refusal(self, cid: str, chat: dict | None = None) -> str:
         """Why this person may not start a turn on ``cid`` now, by the gates
-        an idle send meets before its turn: their platform-auth budget and
-        their own pool's cap on the chat's engine. "" when they may (a gate
-        that fails to answer never holds a turn, as at send time)."""
+        an idle send meets before its turn: the chat's agent paused on a
+        hosted install's plan, their platform-auth budget and their own
+        pool's cap on the chat's engine, and the platform's own refusal of new
+        work (a full disk). "" when they may (a gate that fails to answer
+        never holds a turn, as at send time).
+
+        The one place that decides what a returned message's card may say
+        (``input_queue.ChatCause``, for a viewer's drain and the queue's
+        delivery alike): the pause's, the disk's and the work line name the
+        agent, the server and the chat. A cause of the sender's own account
+        is on the card only in a chat the sender owns; in a chat others open
+        the card names no cause, and the sender reads it at their next send
+        (``limit_reached``)."""
+        if refused := work_gate.refusal(((chat or {}).get("agent")) or self.agent_name or ""):
+            return input_queue.ChatCause(refused)
+        row = chat or await run_db(task_store.get_chat, cid) or {}
+        own = (row.get("user_sub") or "") == (self.user_sub or "")
         try:
             from services.billing import usage_service
             limit = await asyncio.to_thread(usage_service.check_user_limit,
                                             self.user_sub, self.user_role)
             if not limit["allowed"]:
-                return "the sender's usage limit is reached"
+                return _own_cause(USAGE_LIMIT_REACHED, own)
         except Exception:  # noqa: BLE001  # a failed usage-limit check never blocks the message
             pass
         try:
             from core.session.session_manager import resolve_execution_path
             from services.billing import pool_caps
             from services.engines import subscription_pool
-            row = chat or await run_db(task_store.get_chat, cid) or {}
             layer_path = await run_db(resolve_execution_path, row.get("agent") or self.agent_name,
                                       row.get("execution_path", ""))
             cap = await run_db(pool_caps.evaluate, "user", self.user_sub, layer_path)
             if not cap.allowed and not (cap.on_reached == "continue" and await run_db(
                     subscription_pool.cap_continue_available, layer_path, self.user_sub)):
-                return "the sender's subscription cap is reached"
+                return _own_cause(SUBSCRIPTION_CAP_REACHED, own)
         except Exception:  # noqa: BLE001  # a failed subscription-cap check lets the turn proceed
             logger.debug("pool cap gate failed for a queued turn", exc_info=True)
-        return ""
+        # Nor over another person's work, which only a person who may stop it ends.
+        return input_queue.ChatCause(await dashboard_turn_lock.work_line(self, cid, told=True))
 
     async def _prepared_prompt(self, cid: str, cli_text: str, *, new_text: str,
-                               layer, session_id: str) -> tuple[str, dict | None]:
+                               layer, session_id: str, framed: bool = False) -> tuple[str, dict | None]:
         """The engine prompt of a queued batch whose rows are not written
         yet, prepared as ``_handle_chat``'s send job prepares an idle send's:
         the cancelled turn's context after a hard abort or a lost process
@@ -452,7 +540,8 @@ class ChatSendMixin(_Host):
         were none): a turn that then fails to start puts them back
         (``_restore_abort_flags``). ``layer`` and ``session_id`` name the
         session that takes the turn: an engine that takes photos inline gets
-        the cut message's photos counted, not named by path."""
+        the cut message's photos counted, not named by path. ``framed``: the
+        turn carries app presses or page events too, their rows written."""
         sender = self.user_sub
         inline_photos = bool(layer and session_id and layer.capabilities_for(
             session_id).behaviour.attach_images_inline)
@@ -469,7 +558,7 @@ class ChatSendMixin(_Host):
                 task_store.update_chat(cid, last_turn_aborted=False, last_abort_graceful=False)
                 out["consumed"] = {"last_turn_aborted": True, "last_abort_graceful": graceful}
                 if not graceful:
-                    out["cancelled"] = cancelled_context(cid, new_text=new_text,
+                    out["cancelled"] = cancelled_context(cid, new_text=new_text, framed=framed,
                                                          inline_photos=inline_photos)
             return out
 
@@ -527,20 +616,21 @@ class ChatSendMixin(_Host):
         deliver``, the chat's claim held by the caller): this connection
         object stands for the person, live or closed, so the turn takes the
         sender's own gates. Its sign-in re-read from the cookie it came with
-        (a password change, a sign out everywhere, an expiry or a held gate
-        refuses), the chat's open and drive rules, the budget and the pool
+        (a sign out everywhere, an expiry or a held gate refuses), the chat's open and drive rules, the budget and the pool
         cap, then the turn headless (``_start_new_stream`` with the
         producer that drains the chat queue), on a session that serves this
         person (a Shared-only session warmed by someone else is closed and
         re-warmed as them). A live terminal takes the batch only when it is
         the person's own (typed in); a teammate's makes it wait. Returns
         ``(DELIVERY_SENT, "")``, ``(DELIVERY_GATED, why)`` (the items go back
-        with the card) or ``(DELIVERY_DEFERRED, why)`` (they wait for the
-        next pump end or touch), from ``input_queue``."""
+        with the card, which carries ``why`` only where ``_sender_refusal``
+        marks it the chat's to read) or ``(DELIVERY_DEFERRED, why)`` (they
+        wait for the next pump end or touch), from ``input_queue``."""
         if self._closed_by_revalidation:
             return input_queue.DELIVERY_GATED, "the sender's session was closed"
         if not await asyncio.to_thread(self._revalidate_session):
             return input_queue.DELIVERY_GATED, "the sender's sign-in ended"
+        self._note_connection_agents()
         if self._held_gate:
             return input_queue.DELIVERY_GATED, "the sender must change their password or enrol two-factor first"
         chat = await run_db(task_store.get_chat, chat_id)
@@ -563,12 +653,21 @@ class ChatSendMixin(_Host):
                 for qi in taken:
                     qi.waiting = input_queue.WAITING_TERMINAL
                 return input_queue.DELIVERY_DEFERRED, "a teammate's live terminal drives the chat"
+            if live_term.waits_for_machine:
+                # Its computer is away or has just come back: the terminal's
+                # return look arms the queue once its lines were read.
+                for qi in taken:
+                    qi.waiting = input_queue.WAITING_RECONNECT
+                return input_queue.DELIVERY_DEFERRED, "the terminal's computer is away"
             # The person's own terminal (the one their interactive warmup
             # opened): the batch is typed into it, as their send to it is,
-            # and its one row stands for the queued ones.
+            # and its one row stands for the queued ones. Its photos and
+            # files go to the terminal's computer first: one sent while that
+            # computer was away never reached it.
             batch = TurnInput.combine([qi.item for qi in taken])
+            await self._push_batch_attachments(chat.get("agent") or "", batch, live_term.session_id)
             await self._type_into_terminal(live_term, chat_id, batch.text, batch.cli_text,
-                                           batch.event_meta)
+                                           batch.event_meta, dropped=batch.photos_dropped)
             q = await input_queue.loaded(chat_id)
             await q.drop_job(taken)
             input_queue.fan_out(chat_id, {"type": wire.QUEUE_SENT,
@@ -576,30 +675,51 @@ class ChatSendMixin(_Host):
                                           "message_ids": [], "text": batch.text,
                                           **batch.frame_fields()},
                                 authors=(self.user_sub,))
+            input_queue.tell_photos(chat_id, taken, joined=True)
             return input_queue.DELIVERY_SENT, ""
+        if live_term is None and await run_db(_terminal_chat_away, chat):
+            # A terminal chat whose computer is away (after a restart the
+            # platform holds no terminal until the computer reports): the
+            # message waits for the terminal, never a session elsewhere.
+            for qi in taken:
+                qi.waiting = input_queue.WAITING_RECONNECT
+            return input_queue.DELIVERY_DEFERRED, "the terminal's computer is away"
         layer = await self._resolve_layer_for_chat_async(chat_id)
         sid = chat.get("session_id") or ""
         if layer is None or not sid:
             return input_queue.DELIVERY_DEFERRED, "the chat has no session to resume"
-        shared_only = (_vis.is_shared_only(chat.get("agent") or "")
-                       or _vis.is_shared_chat_owner(chat.get("user_sub")))
+        shared_only = await run_db(_vis.hands_over, chat)
         waited = False
-        if shared_only and not await layer.is_session_alive(sid):
+        runs = shared_only and await layer.is_session_alive(sid)
+        if shared_only and not runs:
             # The sender check reads the live session: a machine in its
             # reconnect grace is waited for here, once, ahead of it.
-            await grace_layer(sid, layer).wait_session_reconnect(sid)
+            runs = await wait_reconnect(sid)
             waited = True
-        # The payer first, then the turn's check and the close with no await
-        # between them: a pump started during a hop here runs on this session.
-        payer = await self._session_payer(sid) if shared_only else ""
-        if (shared_only and await layer.is_session_alive(sid)
-                and not self._session_serves_sender(sid, payer, chat)):
+        # The facts first, then the session again, the turn's check and the
+        # close with no await between them: a pump started during a hop here
+        # runs on this session, and its machine may have dropped in it.
+        facts = await self._serving_facts(sid) if shared_only else None
+        held = live_session(sid) if facts is not None else None
+        if (held is not None and facts is not None and (runs or not held.linked)
+                and not self._session_serves_sender(sid, facts, chat)):
             running = _active_pumps.get(chat_id)
             if running is not None and not running.is_done:
                 return input_queue.DELIVERY_DEFERRED, "a turn started on the chat"
+            if not held.linked:
+                # Its machine is away: what it runs is kept, and the message
+                # never rides it when the machine is back.
+                for qi in taken:
+                    qi.waiting = input_queue.WAITING_RECONNECT
+                return input_queue.DELIVERY_DEFERRED, "the machine of another sender's session is away"
+            # A person who may not start the chat again closes nothing.
+            if said := self._not_theirs_to_start(chat):
+                return input_queue.DELIVERY_GATED, said
             logger.info("queued turn: the session of chat=%s serves another "
                         "sender, closed so the turn re-warms as its author", chat_id[:8])
-            await layer.close_session(sid)
+            await chat_rebuild.close_chat_session(
+                {"id": chat_id, "session_id": sid}, reason="queued turn", require_idle=False, lock=False,
+                headless_only=True, drop_away=True)
         batch = TurnInput.combine([qi.item for qi in taken])
         await self._push_batch_attachments(chat.get("agent") or "", batch, sid)
         prompt, consumed = await self._prepared_prompt(chat_id, batch.cli_text,
@@ -609,7 +729,7 @@ class ChatSendMixin(_Host):
         try:
             pump = await self._start_new_stream(
                 prompt, target_session_id=sid, target_chat_id=chat_id, target_layer=layer,
-                images=batch.images or None, headless=True, rows_first=rows_first,
+                images=batch.images or None, files=batch.files or None, headless=True, rows_first=rows_first,
                 reconnect_waited=waited, typed=True,
             )
         except TurnDeferred as deferred:
@@ -623,7 +743,7 @@ class ChatSendMixin(_Host):
         logger.info("WS dashboard: %s queued message(s) out as the next turn, "
                     "chat=%s, headless as %s",
                     len(taken), chat_id[:8], (self.user_sub or '-')[:8])
-        self._announce_sent(chat_id, taken, rows_first)
+        self._announce_sent(chat_id, taken, rows_first, pump)
         return input_queue.DELIVERY_SENT, ""
 
     async def _handle_chat(self, msg: dict):
@@ -670,8 +790,22 @@ class ChatSendMixin(_Host):
         # on a task this user can't continue — agent-scoped → editor+,
         # user-scoped → creator/admin. Checks the chat being driven (the
         # message's chat_id, or the WS's current chat_id on the normal path).
-        if await self._deny_task_continue(msg_chat_id or self.chat_id):
-            await self._send({"type": wire.DONE, "chat_id": msg_chat_id or self.chat_id or ""})
+        if refusal := await self._deny_task_continue(msg_chat_id or self.chat_id, quiet=True):
+            judged = msg_chat_id or self.chat_id or ""
+            if queue_id := str(msg.get("queue_id") or ""):
+                # Named, the refusal is a card on the chat and the text goes
+                # back to the composer: a bare error shows only inside an open
+                # reply, and a `done` would repaint the chat from its rows.
+                await self._refuse_input(refusal, queue_id, ends_on=judged)
+            else:
+                await self._send_error(refusal)
+                await self._send({"type": wire.DONE, "chat_id": judged})
+            return
+        # Nobody else sends while another person's turn runs on a shared chat
+        # (a first turn's kick and a press hold the chat for their own person).
+        judged_cid = msg_chat_id or self.chat_id
+        if await (dashboard_turn_lock.send_refusal(self, judged_cid) if artifact_framed else
+                  dashboard_turn_lock.refuse_send(self, judged_cid, str(msg.get("queue_id") or ""))):
             return
 
         # Self-heal: if WS state is missing (post-reconnect race where `chat`
@@ -711,10 +845,7 @@ class ChatSendMixin(_Host):
                         )
                         # The message itself waits in the chat's queue (below).
 
-                    if msg_chat_id != self.chat_id:
-                        self.session_id = None
-                    self.chat_id = msg_chat_id
-                    self.agent_name = chat["agent"]
+                    dashboard_bind.bind(self, msg_chat_id, chat["agent"], keep_session=msg_chat_id == self.chat_id)
                     # Pinned target for resume affinity — the recovered layer
                     # drives liveness/resume checks for this chat's session
                     # (see _do_warmup). Role + layer in ONE executor job.
@@ -728,43 +859,43 @@ class ChatSendMixin(_Host):
                     # send warmup_ready. The pump's existing live_state replay on
                     # next event keeps the UI in sync. Falls through to normal
                     # auto-warmup if no pump is active.
-                    pump = _active_pumps.get(self.chat_id)
+                    pump = _active_pumps.get(cast("str", self.chat_id))
                     if pump and not pump.is_done:
-                        from core.concurrency import acquire_chat_slot
-                        # Pinned target so a REMOTE session's recovery stays off
-                        # the local ceiling; the owner is recorded only for a
-                        # connection that drives the chat, a re-attach is never
-                        # capped.
-                        if await acquire_chat_slot(
-                                pump.session_id,
-                                target=chat.get("execution_target") or placement.LOCAL,
-                                execution_path=chat.get("execution_path"),
-                                user_sub=None if self._view_only else self.user_sub,
-                                per_user_cap=False):
-                            self.session_id = pump.session_id
-                            await self._send({
-                                "type": wire.WARMUP_READY,
-                                "session_id": self.session_id,
-                                "chat_id": self.chat_id,
-                                "mode": get_session_mode(self.session_id) or chat.get("permission_mode") or ASK_MODE,
-                                "model": chat.get("model", ""),
-                                "execution_path": chat.get("execution_path") or "",
-                            })
-                            logger.info(
-                                "WS dashboard _handle_chat: recovered state from msg.chat_id, "
-                                "attached to active pump session=%s, chat=%s, "
-                                "agent=%s",
-                                self.session_id, self.chat_id, self.agent_name
-                            )
-                        else:
-                            await self._send_error("Platform busy — too many active sessions.")
+                        if not await dashboard_bind.adopt_live_session(
+                                self, chat, pump.session_id, pump=pump):
                             return
+                        logger.info(
+                            "WS dashboard _handle_chat: recovered state from msg.chat_id, "
+                            "attached to active pump session=%s, chat=%s, "
+                            "agent=%s",
+                            self.session_id, self.chat_id, self.agent_name
+                        )
                     else:
                         logger.info(
                             "WS dashboard _handle_chat: recovered state from msg.chat_id "
                             "(no warmup/resume seen on this WS), chat=%s, agent=%s",
                             self.chat_id, self.agent_name
                         )
+
+        # New work does not start while the platform refuses it (a pause, a
+        # full disk), a message that would wait behind a first turn included.
+        # The server's own kick is the message its warmup admitted a moment
+        # before: work under way for the disk, as its headless twin is, and
+        # new work for a pause, whose sentence the card under its row keeps.
+        if refused := work_gate.refusal(self.agent_name or "", wake=server_kick):
+            judged = msg_chat_id or self.chat_id or ""
+            if server_kick:
+                written = shelve_undelivered(judged, [TurnInput(text, image_meta=list(images or []),
+                                                                files=list(files or []))], why=refused)
+                if written is not None:
+                    await written
+                await self._send({"type": wire.DONE, "chat_id": judged})
+            elif queue_id := str(msg.get("queue_id") or ""):
+                await self._refuse_input(refused, queue_id, ends_on=judged)
+            else:
+                await self._send_error(refused)
+                await self._send({"type": wire.DONE, "chat_id": judged})
+            return
 
         # A chat still getting ready (its warmup, or its first turn enqueued
         # and not started): the message waits in the chat's queue behind that
@@ -800,19 +931,16 @@ class ChatSendMixin(_Host):
         if q is not None:
             # While the platform holds new work (``core.drain``) no turn
             # starts: the message waits in the queue, its chip says why.
-            claim = None if drain.holding() else q.try_claim()
+            claim = None if drain.holding() else q.try_claim(self.user_sub or "")
             if claim is None:
                 item = await self._prepare_turn_input(text, images, files)
                 if item is None:
                     await self._send({"type": wire.DONE, "chat_id": self.chat_id})
                     return
-                holder = grace_layer(self.session_id or "", self.layer)
-                reconnecting = bool(self.session_id and holder
-                                    and holder.is_session_grace_held(self.session_id))
                 # A queue is loaded only for a socket on a chat (above).
                 await self._queue_for_next_turn(
                     cast("str", self.chat_id), item, queue_id,
-                    waiting=input_queue.WAITING_RECONNECT if reconnecting else "")
+                    waiting=input_queue.WAITING_RECONNECT if reconnecting(self.session_id or "") else "")
                 if await self._enter_pump_loop() is None:
                     # No turn ran on this socket (the other starter deferred,
                     # or the chat is a call's): the message waits in the
@@ -883,7 +1011,7 @@ class ChatSendMixin(_Host):
             await self._recycle_if_on_own_oauth()
 
         if not self.session_id:
-            await self._send_error("No session — send warmup first")
+            await self._send_error("The chat's session has not started yet. Open the chat again.")
             return
 
         # The turn's input — the same derivation a busy send takes in the
@@ -905,7 +1033,7 @@ class ChatSendMixin(_Host):
         # Photos of this message that did not reach the agent: the notice row
         # follows the person's row (a kick's too, which the warm-up wrote,
         # with its own drops told there); the page hears about both.
-        dropped = photos_not_attached(images, turn_input.image_meta)
+        dropped = turn_input.photos_dropped
         told = dropped + (int(msg.get("_photos_dropped") or 0) if server_kick else 0)
         inline_photos = bool(self.session_id and self.layer and self.layer.capabilities_for(
             self.session_id).behaviour.attach_images_inline)
@@ -949,23 +1077,22 @@ class ChatSendMixin(_Host):
         # seconds later), so the kick carries it instead of a live read.
         _focus_captured = msg.get("_focus_line") if server_kick else None
 
-        _taken_rows = [{"queue_id": qi.queue_id, "text": qi.item.text,
-                        "event_data": json.dumps(qi.item.event_meta) if qi.item.event_meta else "",
-                        "author_sub": qi.author_sub} for qi in taken]
+        _taken_rows = input_queue.accepted_rows(taken)
         if taken:
             q.accepted.extend(qi.queue_id for qi in taken)
 
         def _send_job() -> dict:
             out = {"prev_author": "", "title_set": False, "rec": None, "cancelled": "",
                    "focus": "", "taken_ids": [], "consumed": None}
-            # The app on THIS sender's screen, if any (APPS.md "Live
-            # apps"). Best effort: a focus failure must never hold a send.
+            # The app on THIS sender's screen, if any.
+            # Best effort: a focus failure must never hold a send.
             if _focus_captured is not None:
                 out["focus"] = str(_focus_captured or "")
             elif _focus_conn:
                 try:
                     from services.apps.focus_context import focus_line
-                    out["focus"] = focus_line(_focus_user, connection_id=_focus_conn)
+                    out["focus"] = focus_line(_focus_user, connection_id=_focus_conn,
+                                              agent=self.agent_name or None)
                 except Exception:  # noqa: BLE001  # the focus line is optional, a failure must never hold the send
                     logger.debug("focus line unavailable for chat %s", _cid, exc_info=True)
             if _read_prev_author:
@@ -992,8 +1119,10 @@ class ChatSendMixin(_Host):
                 out["consumed"] = {"last_turn_aborted": True,
                                    "last_abort_graceful": graceful_abort}
                 if not graceful_abort:
+                    # A press writes no person's row: the newest is the cut message.
                     out["cancelled"] = cancelled_context(
-                        _cid, new_rows=1 + len(_taken_rows or ()), inline_photos=inline_photos)
+                        _cid, new_rows=(0 if artifact_framed else 1) + len(_taken_rows),
+                        framed=artifact_framed, inline_photos=inline_photos)
             return out
 
         # A turn the engine ran by itself since the last one, unread, is
@@ -1013,6 +1142,7 @@ class ChatSendMixin(_Host):
                                        "text": queued_batch.text,
                                        **queued_batch.frame_fields()},
                                 authors=(self.user_sub,))
+            input_queue.tell_photos(_cid, taken)
         if sent["title_set"]:
             # BOTH sends, deliberately: the broadcast reaches every other
             # viewer's sidebar + Active-now widget now, but the SENDING
@@ -1058,217 +1188,36 @@ class ChatSendMixin(_Host):
                 target_chat_id=cast("str", self.chat_id),
                 target_layer=self.layer,
                 images=attached_images or None,
+                files=engine_input.files or None,
                 typed=True,
             )
         except TurnDeferred as deferred:
             # The machine dropped between the heal and the start, or did not
-            # answer the resume probe: the rows are written (the waiting
-            # messages taken with this one included), so the person is told
-            # to send them again, and the card keeps their text for a reload.
-            self._restore_abort_flags(_cid, sent["consumed"])
+            # answer the resume probe: the person is told to send them again.
+            self._keep_unsent(_cid, sent["consumed"], taken, turn_input, artifact_framed)
             if q is not None:
                 q.release(claim)
-            if not artifact_framed:
-                shelve_undelivered(_cid, [qi.item for qi in taken] + [turn_input],
-                                   reason=wire.UNDELIVERED_QUEUED)
+            dashboard_turn_lock.release_framed(msg)
             await self._send_deferred_line(self.chat_id or "", deferred)
             await self._send({"type": wire.DONE, "chat_id": self.chat_id or ""})
             return
+        except Exception:
+            self._keep_unsent(_cid, sent["consumed"], taken, turn_input, artifact_framed)
+            raise
         if q is not None:
             q.release(claim)
+        dashboard_turn_lock.release_framed(msg)
         if pump:
+            input_queue.end_items(taken, input_queue.TAKEN, pump)
             await self._enter_pump_loop()
             # Ephemeral "turn done" is now fired from pump cleanup (covers WS death case).
             # What the chat's queue holds goes out from the loop's way out
             # (_drain_input_queue) or the pump's end (input_queue).
         else:
-            # Pump creation failed (dead session, error) — reset frontend streaming state
+            # No turn came up (a dead session, an error): reset the page's
+            # streaming state.
+            self._keep_unsent(_cid, sent["consumed"], taken, turn_input, artifact_framed)
             await self._send({"type": wire.DONE, "chat_id": self.chat_id or ""})
-
-    def _maybe_stop_and_send(self, pump) -> None:
-        """Typed message queued onto a busy turn → graceful stop-and-send.
-
-        Fires only on pumps whose end delivers the message at once
-        (``stop_and_send`` flags present): those ``_start_new_stream`` owns
-        (its producer drains the chat's queue) and a turn the engine started
-        by itself (``wake_capture``: its pump's end hands the queue on).
-        Foreign producers (task runs, meetings, duplex turns,
-        delegate-result echoes, recovery adopts) never drain typed messages,
-        so interrupting them would destroy the turn for nothing — they keep
-        queue-only.
-        Steered engines (Codex) never reach the queue branch. The layer call
-        is graceful-ONLY (`interrupt_for_queued`): no killpg, no watchdog —
-        background bash/subagents survive, and a turn that ignores the
-        interrupt degrades to today's deliver-at-turn-end.
-        """
-        flags = getattr(pump, "stop_and_send", None)
-        if flags is None or flags["fired"] or self.layer is None:
-            return
-        flags["fired"] = True
-        spawn(self._fire_stop_and_send(pump, flags),
-              name="fire_stop_and_send", owner="dashboard_chat_send")
-
-    async def _fire_stop_and_send(self, pump: "ChatStreamPump", flags: dict) -> None:
-        # Pre-flight re-checks (the ack await above yielded the loop): the
-        # producer may have claimed the queue already (the interrupt would
-        # land on the DRAIN turn delivering this very message), the user may
-        # have cancelled the queued message, or the pump may have been
-        # superseded (never interrupt the successor's turn). Un-latch the
-        # debounce on every no-fire path so a later typed message can fire.
-        if ((not input_queue.peek(pump.chat_id) and not pump.message_queue)
-                or _active_pumps.get(pump.chat_id) is not pump):
-            flags["fired"] = False
-            return
-        try:
-            # The pump's session, never the connection's — an attach viewer
-            # may hold a different session id than the streaming turn.
-            # _maybe_stop_and_send spawns this only with a layer.
-            if await cast("ExecutionLayer", self.layer).interrupt_for_queued(pump.session_id):
-                flags["note"] = True
-                # The auto-deny released the hook waiters; clear the pump's
-                # permission slot too, else the drain turn's next permission
-                # buffers invisibly behind the dead card.
-                pump.clear_permission_state()
-                logger.info(
-                    "stop-and-send: graceful interrupt fired for "
-                    "chat=%s", pump.chat_id[:8]
-                )
-            else:
-                flags["fired"] = False
-        except Exception:  # noqa: BLE001  # a failed interrupt falls back to the plain stop
-            flags["fired"] = False
-            logger.warning("stop-and-send: interrupt attempt failed",
-                           exc_info=True)
-
-    async def _deliver_chat_to_live_interactive(self, msg: dict) -> str:
-        """Deliver a composer ``chat`` frame to a LIVE interactive session on
-        the viewed chat, if one exists. ``LIVE_TERMINAL_TYPED`` when the send
-        was handled (typed into the PTY, held by its question-parked queue, or
-        answered with an error), ``LIVE_TERMINAL_REFUSED`` when the terminal is
-        a teammate's this person may not drive, "" when no live terminal is
-        there; a truthy answer means the caller must NOT warm. Delivery mirrors the server-side
-        first-prompt submit in ``_spawn_tail`` (persist the raw row, stamp the
-        time prelude, note the stamped text so the tailer's duplicate-skip
-        matches the journaled user line by its typed key)."""
-        if not self.chat_id:
-            return ""
-        isess = interactive_session.get(self.session_id) if self.session_id else None
-        if isess is None or not isess.alive or isess.chat_id != self.chat_id:
-            # Session-id drift: a revival may have re-warmed under a new id.
-            isess = interactive_session.find_live_for_chat(self.chat_id)
-        if isess is None or not isess.alive:
-            return ""
-        if not isess.may_drive(self.user_sub):
-            await self._send_pty_read_only(isess)
-            return LIVE_TERMINAL_REFUSED
-
-        text = msg.get("text", "")
-        cli_text = text
-        image_meta: list = []
-        valid_files: list = []
-        if msg.get("images") or msg.get("files"):
-            # Same pipeline as the pty_attachments frame: save + push the
-            # attachments, build the prompt with sandbox-virtual paths. A
-            # refusal (a viewer's photo into a Shared-only chat) is handled
-            # here: the error frame answers the send, nothing is typed.
-            from ws.dashboard_chat_support import AttachmentsRefused
-            try:
-                cli_text, _imgs, image_meta, valid_files = await self._process_attachments(
-                    text, msg.get("images", []), msg.get("files", []),
-                    agent=self.agent_name, agent_dir=config.get_agent_dir(self.agent_name),
-                    is_agent_scoped=_vis.is_shared_only(self.agent_name),
-                    username=self.user.get("username") or "",
-                    is_direct_llm=False,
-                )
-            except AttachmentsRefused as e:
-                await self._send_error(str(e))
-                return LIVE_TERMINAL_TYPED
-
-        # Adopt the live session + tell the client it is interactive so it
-        # attaches the terminal (same frame shape as the resume re-attach) —
-        # the client sent `chat` precisely because it believed the session
-        # dead.
-        from core.concurrency import acquire_chat_slot
-        await acquire_chat_slot(isess.session_id, target=isess.target,
-                                user_sub=None if self._view_only else self.user_sub,
-                                per_user_cap=False)
-        self.session_id = isess.session_id
-        chat_rec = await run_db(task_store.get_chat, self.chat_id) or {}
-        await self._send({
-            "type": wire.WARMUP_READY,
-            "session_id": self.session_id,
-            "chat_id": self.chat_id,
-            "mode": get_session_mode(self.session_id) or chat_rec.get("permission_mode") or ASK_MODE,
-            "model": chat_rec.get("model", "") or config.get_cli_model(self.agent_name),
-            "execution_path": chat_rec.get("execution_path", ""),
-            "interactive": True,
-            "turn_open": isess.turn_open,
-        })
-
-        # A _server_kick's prompt was persisted at _do_warmup send-time; an
-        # artifact-framed turn's distinct row was persisted by its handler.
-        event_meta = {}
-        if image_meta:
-            event_meta["images"] = image_meta
-        if valid_files:
-            event_meta["files"] = valid_files
-        await self._type_into_terminal(
-            isess, self.chat_id, text, cli_text, event_meta,
-            row=not msg.get("_server_kick") and not msg.get("_artifact_framed"),
-            typed=not msg.get("_artifact_framed"))
-        logger.info(
-            "WS dashboard _handle_chat: delivered composer send to live "
-            "interactive session=%s, chat=%s",
-            self.session_id[:8], self.chat_id[:8]
-        )
-        return LIVE_TERMINAL_TYPED
-
-    async def _type_into_terminal(self, isess, chat_id: str, text: str, cli_text: str,
-                                  event_meta: dict, *, row: bool = True,
-                                  typed: bool = True) -> None:
-        """A composer message typed into the live terminal ``isess`` on
-        ``chat_id``: its row (the raw text, unless the caller wrote it), the
-        time and focus preludes on what the terminal gets, behind them the
-        chat's notes when the message is a person's (``typed``; an app
-        interaction is not), the stamped bytes noted so the tailer's
-        duplicate-skip matches the journaled user line byte for byte, then a
-        bracketed paste and CR."""
-        if row:
-            # Awaited: the row must exist before note_sent_prompt below, or
-            # the tailer's duplicate-skip and the row race.
-            await chat_writer.submit(
-                chat_id,
-                functools.partial(
-                    task_store.add_chat_message, chat_id, "user", text,
-                    event_data=json.dumps(event_meta) if event_meta else "",
-                    author_sub=self.user_sub,
-                ),
-                label="live_send",
-            )
-        # The focus line is a second prelude after the time stamp on the
-        # interactive rail; the tailer keeps both and the prelude matchers
-        # strip both (APPS.md "Live apps").
-        focus = ""
-        try:
-            from services.apps.focus_context import focus_line
-            focus = await run_db(
-                focus_line, self.user_sub,
-                connection_id=getattr(self, "notify_connection_id", "") or None,
-            )
-        except Exception:  # noqa: BLE001  # the focus line is optional, a failure must never hold the send
-            logger.debug("focus line unavailable for chat %s", chat_id, exc_info=True)
-        if typed:
-            cli_text = await self._with_pending_notes(chat_id, cli_text)
-        stamped = self._interactive_prelude(cli_text, session_id=isess.session_id,
-                                            focus_line=focus)
-        from core.session.transcript_tool_events import note_sent_prompt
-        note_sent_prompt(chat_id, stamped)
-        # Bracketed paste + CR (the composer's own framing): the question-
-        # parked hold in deliver_dashboard_input strips exactly this shape.
-        isess.deliver_dashboard_input(
-            ("\x1b[200~" + stamped + "\x1b[201~\r").encode("utf-8"),
-            composer=True, sender_sub=self.user_sub,
-        )
 
     async def _handle_artifact_interaction(self, msg: dict):
         """Between-turns entry for a display_ui backchannel send (the
@@ -1299,6 +1248,8 @@ class ChatSendMixin(_Host):
         # Meeting turn flow is managed — no page-event injection mid-meeting.
         if await run_db(task_store.get_active_meeting_for_chat, chat_id):
             return await ack("unavailable", "meeting in progress")
+        if refused := work_gate.refusal(self.agent_name or ""):
+            return await ack("unavailable", refused)
         if drain.holding():
             return await ack("unavailable", wire.REASON_UPDATING)
         if refusal := await self._deny_task_continue(chat_id):
@@ -1320,27 +1271,45 @@ class ChatSendMixin(_Host):
             return await ack("queued" if queued else "denied",
                              "" if queued else "queue full")
 
-        # Idle: persist the distinct row (awaited — the framed turn below
-        # skips its own user row BECAUSE this one exists), then run the framed
-        # turn through the normal chat path (auto-warmup, limits,
-        # cancelled-context — with the _artifact_framed downgrades). Ack
-        # BEFORE the turn so the artifact's button state settles while the
-        # agent works.
-        await chat_writer.submit(
-            chat_id,
-            functools.partial(
-                task_store.add_chat_message, chat_id, "event", "",
-                event_type=wire.ARTIFACT_INTERACTION,
-                event_data=artifact_events.event_row_json(interaction),
-            ),
-            label="artifact_row",
-        )
-        await ack("sent")
-        await self._handle_chat({
-            "text": _ai.frame_text([interaction]),
-            "chat_id": chat_id,
-            "_artifact_framed": True,
-        })
+        # Idle: the chat held for this person's turn, persist the distinct row
+        # (awaited — the framed turn below skips its own user row BECAUSE this
+        # one exists), then run the framed turn through the normal chat path
+        # (auto-warmup, limits, cancelled-context — with the _artifact_framed
+        # downgrades). Ack BEFORE the turn so the artifact's button state
+        # settles while the agent works.
+        held, why = await dashboard_turn_lock.claim_for_press(self, chat_id)
+        if held is None:
+            return await ack("unavailable", why)
+        row = functools.partial(task_store.add_chat_message, chat_id, "event", "",
+                                event_type=wire.ARTIFACT_INTERACTION,
+                                event_data=artifact_events.event_row_json(interaction))
+        await self._run_framed(ack, _ai.frame_text([interaction]), chat_id, held, row, "artifact_row")
+
+    async def _press_refused(self, chat_id: str, msg: dict) -> tuple[dict | None, "PressRefused | None"]:
+        """A press into the viewed chat ``chat_id``, asked of the press's
+        reader (``artifact_interactions.press_refusal``) as the route asks
+        it: the interaction it would deliver, or the refusal. Both press
+        doors ask it. The person is this socket's, with their role on the
+        chat's agent read now, as the drive gate reads it; a refusal that
+        lasts (the chat's place, a run that is gone, the drive rule) is also
+        sent as an error, as the drive gate sends it."""
+        from auth.providers import acting_role_of
+        from ws import artifact_interactions as _ai
+        sub, fallback, socket_agent = self.user_sub or "", self.user, self.agent_name or ""
+
+        def _read() -> tuple[dict, str]:
+            row = task_store.get_chat(chat_id) or {}
+            chat = {**row, "id": chat_id, "agent": row.get("agent") or socket_agent}
+            return chat, acting_role_of(sub, chat["agent"], fallback_user=fallback)
+
+        chat, role = await run_db(_read)
+        viewer = self._viewer_context()
+        viewer = dataclasses.replace(viewer, agent_roles={**viewer.agent_roles, chat["agent"]: role})
+        interaction, refused = await _ai.press_refusal(
+            viewer, chat, str(msg.get("app_id") or ""), str(msg.get("action_id") or ""), msg.get("args"))
+        if refused is not None and refused.lasts:
+            await self._send_error(refused.reason)
+        return interaction, refused
 
     async def _handle_app_action(self, msg: dict):
         """Between-turns entry for a pinned app send_prompt action (the
@@ -1365,18 +1334,12 @@ class ChatSendMixin(_Host):
         chat_id = str(msg.get("chat_id") or "")
         if not chat_id or chat_id != (self.chat_id or ""):
             return await ack("denied", "not the viewed chat")
-        interaction, err = _ai.validate_app_action(
-            chat_id, self.agent_name or "", self.user_sub or "",
-            app_id, action_id, msg.get("args"),
-        )
-        if interaction is None:
-            return await ack("denied", err)
-        if await run_db(task_store.get_active_meeting_for_chat, chat_id):
-            return await ack("unavailable", "meeting in progress")
-        if drain.holding():
-            return await ack("unavailable", wire.REASON_UPDATING)
-        if refusal := await self._deny_task_continue(chat_id):
-            return await ack("denied", refusal)
+        if input_queue.deleting(chat_id):
+            return await ack("denied", _ai.CHAT_DELETED)
+        interaction, refused = await self._press_refused(chat_id, msg)
+        if refused is not None:
+            return await ack(refused.status, refused.reason)
+        assert interaction is not None
         if not _ai.check_app_press(chat_id, self.user_sub or "", app_id):
             return await ack("denied", "rate limited")
 
@@ -1409,20 +1372,24 @@ class ChatSendMixin(_Host):
             return await ack("queued" if queued else "denied",
                              "" if queued else "queue full")
 
-        await chat_writer.submit(
-            chat_id,
-            functools.partial(
-                task_store.add_chat_message, chat_id, "event", "",
-                event_type=wire.APP_ACTION, event_data=artifact_events.event_row_json(interaction),
-            ),
-            label="app_action_row",
-        )
-        await ack("sent")
-        await self._handle_chat({
-            "text": _ai.frame_text([interaction]),
-            "chat_id": chat_id,
-            "_artifact_framed": True,
-        })
+        held, why = await dashboard_turn_lock.claim_for_press(self, chat_id)
+        if held is None:
+            return await ack("unavailable", why)
+        row = functools.partial(task_store.add_chat_message, chat_id, "event", "",
+                                event_type=wire.APP_ACTION, event_data=artifact_events.event_row_json(interaction))
+        await self._run_framed(ack, _ai.frame_text([interaction]), chat_id, held, row, "app_action_row")
+
+    async def _run_framed(self, ack, text: str, chat_id: str, held: tuple, row, label: str) -> None:
+        """A press's framed turn, the chat's claim ``held`` for it: its ``row``
+        written, acked, run, the claim given back once its turn registered, or
+        on any failure before."""
+        msg = {"text": text, "chat_id": chat_id, "_artifact_framed": True, "_framed_claim": held}
+        try:
+            await chat_writer.submit(chat_id, row, label=label)
+            await ack("sent")
+            await self._handle_chat(msg)
+        finally:
+            dashboard_turn_lock.release_framed(msg)
 
     async def _handle_chat_read(self, msg: dict):
         """Mark a chat read for this viewer (sent by the client when the chat is

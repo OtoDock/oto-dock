@@ -142,8 +142,8 @@ async def _issuer_and_jwks(token_iss: str) -> tuple[str, str]:
         return token_iss, jwks or _derived["jwks"]
     if not token_iss or (not issuer and _origin(token_iss) != _origin(config.OIDC_TOKEN_URL)):
         raise OIDCRefused(
-            "The identity provider's issuer is unknown here: set OIDC_DISCOVERY_URL "
-            "(or OIDC_ISSUER and OIDC_JWKS_URL) in config.env.", "issuer_unknown")
+            "This install does not know the sign-in provider. An admin sets OIDC_DISCOVERY_URL, "
+            "or OIDC_ISSUER and OIDC_JWKS_URL, in config.env.", "issuer_unknown")
     try:
         meta = await _get_json(token_iss.rstrip("/") + "/.well-known/openid-configuration")
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
@@ -151,8 +151,8 @@ async def _issuer_and_jwks(token_iss: str) -> tuple[str, str]:
         raise OIDCRefused("The identity provider's signing keys could not be read.",
                           "jwks_unavailable") from None
     if meta.get("issuer") != token_iss or not (jwks or meta.get("jwks_uri")):
-        raise OIDCRefused("The identity provider's issuer is unknown here: set OIDC_ISSUER "
-                          "and OIDC_JWKS_URL in config.env.", "issuer_unknown")
+        raise OIDCRefused("This install does not know the sign-in provider. An admin sets "
+                          "OIDC_ISSUER and OIDC_JWKS_URL in config.env.", "issuer_unknown")
     _derived.update(iss=token_iss, jwks=jwks or meta["jwks_uri"])
     return token_iss, _derived["jwks"]
 
@@ -229,18 +229,18 @@ async def verify_id_token(id_token: str, *, nonce: str) -> dict:
     except jwt.InvalidSignatureError:
         raise OIDCRefused("The sign-in's signature did not verify.", "bad_signature") from None
     except jwt.ExpiredSignatureError:
-        raise OIDCRefused("The sign-in had expired; try again.", "expired") from None
+        raise OIDCRefused("The sign-in expired. Try again.", "expired") from None
     except jwt.InvalidAudienceError:
         raise OIDCRefused("The sign-in was not for this platform.", "wrong_audience") from None
     except jwt.InvalidIssuerError:
         raise OIDCRefused("The sign-in came from another identity provider.", "wrong_issuer") from None
     except jwt.PyJWTError as e:
-        raise OIDCRefused(f"The ID token was refused ({e}).", "bad_id_token") from None
+        raise OIDCRefused(f"The sign-in was refused: {e}.", "bad_id_token") from None
     aud = claims.get("aud")
     if isinstance(aud, list) and len(aud) > 1 and claims.get("azp") != config.OIDC_CLIENT_ID:
         raise OIDCRefused("The sign-in was not for this platform.", "wrong_audience")
     if not nonce or not hmac.compare_digest(str(claims.get("nonce") or ""), nonce):
-        raise OIDCRefused("The sign-in did not answer this request; start it again.", "bad_nonce")
+        raise OIDCRefused("The sign-in did not belong to this request. Start it again.", "bad_nonce")
     return claims
 
 
@@ -284,7 +284,7 @@ class OIDCAuthProvider(AuthProvider):
             except (ValueError, AttributeError):
                 pass
             return AuthResult(success=False, error_code="token_exchange_failed",
-                              error=(f"The identity provider refused the sign-in ({reason})."
+                              error=(f"The sign-in provider refused the sign-in: {reason}."
                                      if reason else "Authentication failed"))
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
             logger.error("OIDC token exchange error: %s", e)
@@ -299,7 +299,7 @@ class OIDCAuthProvider(AuthProvider):
         if not isinstance(id_token, str) or not id_token:
             logger.warning("OIDC sign-in refused: the provider sent no ID token")
             return AuthResult(success=False, error_code="no_id_token",
-                              error="The identity provider sent no ID token (is the openid scope allowed?).")
+                              error="The sign-in provider sent no ID token. Check that its app allows the openid scope.")
         try:
             claims = await verify_id_token(id_token, nonce=request_data.get("nonce", ""))
         except OIDCRefused as e:
@@ -328,8 +328,10 @@ class OIDCAuthProvider(AuthProvider):
             display_name = f"{given} {family}".strip()
 
         groups = userinfo.get("groups", [])
-        role = self._extract_role(groups)
-        if not role:
+        # A hosted install takes the role from the membership claim
+        # (``api/auth/hosted_sign_in.py``), never from groups.
+        role = "" if config.OTODOCK_CLOUD else self._extract_role(groups) or ""
+        if not role and not config.OTODOCK_CLOUD:
             return AuthResult(
                 success=False,
                 error=f"Access denied: not a member of any configured group. "

@@ -116,7 +116,7 @@ export default function FileEditor({ agent, path, readOnly = false, compact = fa
               disabled={saveMutation.isPending || !isDirty}
               className="shrink-0"
             >
-              {saveMutation.isPending ? 'Saving...' : 'Save'}
+              {saveMutation.isPending ? 'Saving…' : 'Save'}
             </Button>
           )}
         </div>

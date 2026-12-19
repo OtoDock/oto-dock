@@ -27,10 +27,10 @@ export function buildEnvironment(bag: SceneBag, layout: MapLayout) {
   const clearings = layout.clusters.map((c) => ({
     x: c.cx, z: c.cz, r: c.extent + 40,
   }))
-  // 1200² (round 12; was 760): the edge must sit at the pano treeline
-  // from every pose. Size is free — the cost is the 128² vertex grid,
-  // which stays the same; the triangles just get larger, and the tuft
-  // detail stays in the central ~270 units where it's visible.
+  // 1200²: the edge must sit at the pano treeline from every pose. Size
+  // is free — the cost is the 128² vertex grid, which stays the same;
+  // the triangles just get larger, and the tuft detail stays in the
+  // central ~270 units where it's visible.
   const geo = new THREE.PlaneGeometry(1200, 1200, 128, 128)
   geo.rotateX(-Math.PI / 2)
   const pos = geo.attributes.position as THREE.BufferAttribute
@@ -57,8 +57,7 @@ export function buildEnvironment(bag: SceneBag, layout: MapLayout) {
       map: bag.tex.grass ?? undefined,
       // Warm amber-olive tint: converts the teal night texture into the
       // pano's yellow-green moonlit meadow under the blue-leaning
-      // moonlight — the color-match half of the fog-free blend
-      // (brightened + greened again in round 12, operator eyeball).
+      // moonlight — the color-match half of the fog-free blend.
       color: bag.tex.grass ? 0xd2bc6e : 0x2e3d26,
       roughness: 0.95,
       metalness: 0,
@@ -76,12 +75,12 @@ export function buildEnvironment(bag: SceneBag, layout: MapLayout) {
   const sclV = new THREE.Vector3()
 
   // Wind grass: instanced crossed-quad tufts across the WHOLE visible
-  // meadow (round 12 — the ground read flat where only the clearings
-  // had tufts; they ride the hills via terrainHeightAt), never under a
-  // slab, bent by a vertex-shader wind against the shared uTime clock.
-  // The FPS gate freezes the clock (envAnimOn); reduced-motion never
-  // advances it — static tufts. Detail stays inside r=270 — further out
-  // a blade is subpixel anyway, which is what keeps this cheap.
+  // meadow (the ground reads flat where only the clearings have tufts;
+  // they ride the hills via terrainHeightAt), never under a slab, bent
+  // by a vertex-shader wind against the shared uTime clock. The FPS
+  // gate freezes the clock (envAnimOn); reduced-motion never advances
+  // it — static tufts. Detail stays inside r=270 — further out a blade
+  // is subpixel anyway, which is what keeps this cheap.
   const tufts = computeGrassScatter(
     [{ x: 0, z: 0, r: 270 }],
     layout.clusters.map((c) => ({
@@ -99,7 +98,7 @@ export function buildEnvironment(bag: SceneBag, layout: MapLayout) {
       alphaMap: blade,
       alphaTest: 0.38,
       // A notch brighter and warmer than the ground so the tufts read
-      // as ALIVE against it (round 11 — they vanished in the dark).
+      // as ALIVE against it (else they vanish in the dark).
       color: 0x8a9a58,
       emissive: 0x161f0c,
       emissiveIntensity: 0.6,
@@ -128,8 +127,8 @@ export function buildEnvironment(bag: SceneBag, layout: MapLayout) {
         ].join('\n'))
     }
     bag.wind = uTime
-    // Bigger blades (round 12): the tuft is the thing that makes the
-    // ground read 3D, so it must be visible at overview distance.
+    // Big blades: the tuft is the thing that makes the ground read 3D,
+    // so it must be visible at overview distance.
     const quadA = new THREE.PlaneGeometry(2.2, 1.7, 1, 3)
     quadA.translate(0, 0.85, 0)
     const quadB = quadA.clone()

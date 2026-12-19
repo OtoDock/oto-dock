@@ -64,8 +64,8 @@ def test_read_grid_has_column_letters_and_row_numbers(tmp_path):
 
 
 def test_range_read_labels_true_coordinates(tmp_path):
-    """A read from B2 must label its first column B and first row 2 — the
-    field bug was answers landing one column right after a sub-range read."""
+    """A read from B2 must label its first column B and first row 2 — without
+    it answers land one column right after a sub-range read."""
     f = tmp_path / "range.xlsx"
     _make_wb(f, {"A1": "x", "B2": "q1", "C2": "a1", "B3": "q2", "C3": "a2"})
     out = read_xlsx(str(f), None, 500, start_cell="B2", end_cell="C3")
@@ -240,7 +240,7 @@ def test_copy_range_readback_covers_target(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Comments / images surfacing + equation round-trip (round 2)
+# Comments / images surfacing + equation round-trip
 # ---------------------------------------------------------------------------
 
 EQ_MARKER = "LaTeX: x^2 + y^2 = z^2"
@@ -566,7 +566,7 @@ def test_merged_anchor_outside_window_still_resolves(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# add_data_validation / define_name — reference-aware handling (efpolis)
+# add_data_validation / define_name — reference-aware handling
 # ---------------------------------------------------------------------------
 
 
@@ -590,7 +590,7 @@ def test_list_validation_string_values_is_reference(tmp_path):
 
 
 def test_list_validation_single_item_eq_is_reference(tmp_path):
-    """The exact incident shape: values: ["=Name"] was quote-wrapped into a
+    """The shape that failed: values: ["=Name"] was quote-wrapped into a
     literal one-item text list."""
     import zipfile
 
@@ -673,8 +673,7 @@ def test_list_validation_comma_items_warn(tmp_path):
 
 def test_list_validation_same_sqref_replaces(tmp_path):
     """Re-running a corrected op must replace the rule on the same cells —
-    stacked same-sqref rules put Excel into repair (the incident remediation
-    path)."""
+    stacked same-sqref rules put Excel into repair."""
     f = tmp_path / "dv.xlsx"
     _write({
         "path": str(f),
@@ -1009,8 +1008,8 @@ def test_add_validation_overlap_warns(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Date/time coercion + number-format presets (incident: '27/03/2026' text
-# cells and naked serials read as prices)
+# Date/time coercion + number-format presets ('27/03/2026' stays a text cell,
+# and a naked serial reads as a price)
 # ---------------------------------------------------------------------------
 
 
@@ -1057,8 +1056,8 @@ def test_iso_datetime_and_time_variants(tmp_path):
 
 
 def test_numbers_never_coerced(tmp_path):
-    """The incident regression: raw serial ints must keep working
-    byte-identically — no coercion, no format stamping."""
+    """Raw serial ints must keep working byte-identically — no coercion,
+    no format stamping."""
     f = tmp_path / "serial.xlsx"
     msg = _write({
         "path": str(f),
@@ -1279,7 +1278,7 @@ def test_pre_1900_date_stays_text_with_warning(tmp_path):
 
 def test_text_formatted_template_cell_keeps_string(tmp_path):
     """A '@' (Text) formatted template cell must keep the STRING — a date
-    serial displayed through '@' shows '46108' (the incident symptom)."""
+    serial displayed through '@' shows '46108'."""
     f = tmp_path / "textfmt.xlsx"
 
     def ops(ws):

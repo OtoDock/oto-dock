@@ -19,7 +19,7 @@ so it carries the same rows as this module's TWIN, pinned by the gate's
 twin rule (``_table``, ``family_of``, ``of``) and by
 ``tests/core/test_host_os.py``, which imports both and compares every row.
 The proxy's own host is Linux; this module answers for REMOTE machines by
-their reported word. Core-seams phase 10.
+their reported word.
 """
 
 from __future__ import annotations
@@ -205,3 +205,31 @@ def translate_venv(s: str, row: HostOS) -> str:
         return f"venv/{row.venv_bin}/{binary}"
 
     return _VENV_BIN_RE.sub(_replace, s)
+
+
+# ---------------------------------------------------------------------------
+# This process, on the platform's own Linux host
+# ---------------------------------------------------------------------------
+
+_PR_GET_DUMPABLE = 3
+_PR_SET_DUMPABLE = 4
+
+
+def take_out_of_reach() -> None:
+    """``prctl(PR_SET_DUMPABLE, 0)``: this process's ``/proc`` entries, its
+    memory and its environment are out of reach of its own OS user from
+    here on, and its ``/proc`` files are root's. Raises ``OSError``."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def out_of_reach() -> bool:
+    """Whether this process took itself out of reach: ``prctl(PR_GET_DUMPABLE)``
+    answers 0. False where the call is not there."""
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False

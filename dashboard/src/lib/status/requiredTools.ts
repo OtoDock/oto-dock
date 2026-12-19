@@ -5,6 +5,7 @@
  */
 
 import type { InstallPreview } from '../../api/communityAgents'
+import { serverSentence } from '../http/serverSentence'
 
 export type RequiredTool = InstallPreview['required_mcps'][number]
 
@@ -36,7 +37,11 @@ export function unionTools(lists: RequiredTool[][]): RequiredTool[] {
 export function toolNeedSentence(tool: RequiredTool): string {
   switch (toolNeed(tool)) {
     case 'blocked':
-      return tool.installed ? 'An admin must set it up first.' : 'It is not in the community list, so it cannot be added.'
+      if (tool.installed) return 'An admin must set it up first.'
+      // A list OtoDock did not use places no tool: its own sentence says why.
+      return tool.catalog_refused
+        ? serverSentence(tool.catalog_refused)
+        : 'It is not in the community list, so it cannot be added.'
     case 'approval':
       return tool.request_type === 'install'
         ? 'It waits for an admin to add it to your OtoDock.'
@@ -71,4 +76,17 @@ export function toolsCountLine(tools: RequiredTool[]): string {
 /** The store's line: how many tools, with no readiness. */
 export function toolsNamedCountLine(n: number): string {
   return n === 1 ? '1 tool' : `${n} tools`
+}
+
+/** The names a person reads for the tools of one or more previews, by tool
+ *  id: an app's short list names each tool it needs by them, since a
+ *  template app's row carries the ids alone. */
+export function toolLabels(...lists: (RequiredTool[] | undefined)[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const list of lists) {
+    for (const t of list ?? []) {
+      if (t.label && t.label !== t.name) out[t.name] = t.label
+    }
+  }
+  return out
 }

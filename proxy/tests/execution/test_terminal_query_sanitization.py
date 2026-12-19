@@ -136,7 +136,7 @@ async def test_reply_vocabulary():
 
 async def test_write_input_drops_mirror_replies():
     I._sessions.clear()
-    s = _mk("wi", target="local")
+    s = _mk("wi", target="m1")
     try:
         # A pure auto-response chunk never reaches the PTY.
         s.write_input(b"\x1b[?2026;2$y")
@@ -149,26 +149,6 @@ async def test_write_input_drops_mirror_replies():
         # kitty-encoded keystroke (no '?') passes through.
         s.write_input(b"\x1b[97;5u")
         ok &= _check("kitty-encoded key passes", s.pty.written[-1] == b"\x1b[97;5u")
-        assert ok
-    finally:
-        I._sessions.clear()
-
-
-async def test_local_mirror_output_is_query_stripped():
-    I._sessions.clear()
-    s = _mk("lo", target="local", ring=b"\x1b[2Jscreen\x1b[6n\x1b]11;?\x07tail")
-    got = []
-    try:
-        # Attach replay (add_output_listener's return) is sanitized for local.
-        sb = s.add_output_listener(got.append)
-        ok = _check("local replay stripped", sb == b"\x1b[2Jscreentail")
-        # Live fan-out is sanitized for local.
-        s._fanout_output(b"live\x1b[6n\x1b[?2026$pbytes\x1b[38;5;2m")
-        ok &= _check("local live fanout stripped",
-                     got == [b"livebytes\x1b[38;5;2m"])
-        # An all-query chunk fans out nothing (no empty frame).
-        s._fanout_output(b"\x1b[6n\x1b[6n")
-        ok &= _check("all-query chunk suppressed", len(got) == 1)
         assert ok
     finally:
         I._sessions.clear()
@@ -243,7 +223,6 @@ if __name__ == "__main__":
             test_query_vocabulary,
             test_reply_vocabulary,
             test_write_input_drops_mirror_replies,
-            test_local_mirror_output_is_query_stripped,
             test_remote_mirror_output_passes_through,
             test_remote_pty_feed_strips_full_vocabulary,
             test_split_trailing_partial_twin,

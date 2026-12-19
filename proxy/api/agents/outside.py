@@ -20,7 +20,7 @@ from auth.providers import (
     require_auth,
 )
 from core import layout
-from services.apps import app_folders
+from services.apps import outside_reach
 from services.mcp import mcp_permissions, mcp_registry, outside_picks
 from services.mcp.mcp_agent_skills import is_skill_package
 from storage import database as task_store
@@ -73,7 +73,7 @@ def _wrapup_models(name: str) -> list[dict]:
     return [{"id": m["value"], "label": m["label"]} for m in get_layer_models(layer) if m["value"]]
 
 
-def _manager(user: UserContext | None, name: str) -> UserContext:
+def manager_of(user: UserContext | None, name: str) -> UserContext:
     u = require_auth(user)
     require_agent_access(u, name)
     if not u.can_manage_agent(name):
@@ -117,7 +117,7 @@ def _app_line(row: dict, app_id: str) -> dict:
             "methods": outside_picks.app_methods(row)}
 
 
-def _apps_page(name: str, knowledge: list[str]) -> tuple[list[dict], list[dict]]:
+def _apps_page(name: str) -> tuple[list[dict], list[dict]]:
     """``(apps, app_choices)``: every stored app pick that still names an
     app, with what a session gets from it now (``problem`` "" when it
     serves, else why not) and whether a release changed its methods since
@@ -131,7 +131,7 @@ def _apps_page(name: str, knowledge: list[str]) -> tuple[list[dict], list[dict]]
         if row is None:
             continue
         apps.append({**_app_line(row, app_id), "changed": bool(pick["changed_at"]),
-                     "problem": outside_picks.app_problem(row, name, knowledge)})
+                     "problem": outside_picks.app_problem(row, name)})
     choices = [_app_line(row, row["id"]) for row in task_store.list_apps(name)
                if not outside_picks.app_refusal(row, name)]
     return sorted(apps, key=lambda a: a["title"].lower()), sorted(choices, key=lambda a: a["title"].lower())
@@ -151,11 +151,11 @@ def _read_page(name: str) -> dict:
             "access": pick["access"] if pick else "",
             "functions": pick["functions"] if pick else [],
             "known_functions": (
-                [{"name": t, "reads_only": mcp_permissions.reads_only(mcp_permissions.tool_hints(key, t))}
+                [{"name": t, "reads_only": outside_picks.reads_read_only(key, t, mcp_permissions.tool_hints(key, t))}
                  for t in known] if known else None),
             "changed": bool(pick and pick["changed_at"]),
         })
-    apps, app_choices = _apps_page(name, list(outside_picks.load(name).knowledge))
+    apps, app_choices = _apps_page(name)
     return {
         "tools": tools,
         "files": settings["files_access"],
@@ -175,7 +175,7 @@ async def get_outside_people(name: str, user: UserContext | None = Depends(get_c
     its listed functions (``null`` while the server's list was never read),
     the person's files, the web, the knowledge folders and the folders on
     offer."""
-    _manager(user, name)
+    manager_of(user, name)
     if not await run_db(agent_store.agent_exists, name):
         raise HTTPException(404, "Agent not found")
     return await run_db(_read_page, name)
@@ -258,18 +258,17 @@ def _write_page(name: str, req: OutsidePeopleRequest) -> dict:
             raise HTTPException(400, problem)
     add_apps: list[dict] = []
     if req.add_apps:
-        knowledge = list(outside_picks.load(name).knowledge)
         app_rows = task_store.get_apps_by_ids(list(req.add_apps))
         for app_id in dict.fromkeys(req.add_apps):
             row = app_rows.get(app_id)
             refused = outside_picks.app_refusal(row, name)
-            if not refused:
-                folder = app_folders.outside_folder_problem(cast("dict", row), knowledge)
-                refused = f"This app reads a folder external identities may not see: {folder}." if folder else ""
             if refused:
                 raise HTTPException(400, refused)
             add_apps.append({"app_id": app_id, "methods": outside_picks.app_methods(cast("dict", row))})
-    if req.wrapup_model and req.wrapup_model not in {m["id"] for m in _wrapup_models(name)}:
+    # A retired id is stored as it runs today (config.live_model_id, the
+    # rule the wrap-up reads it by).
+    wrapup_model = config.live_model_id(req.wrapup_model) if req.wrapup_model else req.wrapup_model
+    if wrapup_model and wrapup_model not in {m["id"] for m in _wrapup_models(name)}:
         raise HTTPException(400, f"{req.wrapup_model} is not a model of this agent's engine.")
     remove_knowledge = list(req.remove_knowledge or ())
     if req.add_knowledge:
@@ -280,13 +279,18 @@ def _write_page(name: str, req: OutsidePeopleRequest) -> dict:
             old for old in outside_store.get_settings(name)["knowledge"]
             if not outside_picks.read_by_a_session(old, attachments)
             and any(new.startswith(old + "/") for new in req.add_knowledge)]
+    # The pick that first opens an app reading a workspace folder tells the managers.
+    opens = [(app_rows[a["app_id"]], outside_reach.link_opens(app_rows[a["app_id"]])) for a in add_apps]
     outside_store.update(
         name, upsert_tools=rows if req.tools is not None else None, remove_tools=req.remove_tools,
         files_access=req.files, web=req.web,
         add_knowledge=req.add_knowledge, remove_knowledge=remove_knowledge or req.remove_knowledge,
-        wrapup_enabled=req.wrapup_enabled, shared_notes=req.shared_notes, wrapup_model=req.wrapup_model,
+        wrapup_enabled=req.wrapup_enabled, shared_notes=req.shared_notes, wrapup_model=wrapup_model,
         add_apps=add_apps or None, remove_apps=req.remove_apps,
     )
+    for row, folders in opens:
+        if folders:
+            outside_reach.tell_opened(row, folders)
     return _read_page(name)
 
 
@@ -298,7 +302,7 @@ async def set_outside_people(
     names an enabled tool; a Read only pick records the read-only functions
     the labels give today, so a later change by the tool's maker can be
     told."""
-    u = _manager(user, name)
+    u = manager_of(user, name)
     if not await run_db(agent_store.agent_exists, name):
         raise HTTPException(404, "Agent not found")
     page = await run_db(_write_page, name, req)

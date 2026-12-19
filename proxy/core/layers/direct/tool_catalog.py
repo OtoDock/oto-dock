@@ -69,10 +69,10 @@ def first_sentence(text: str, limit: int = 160) -> str:
 
 # Providers whose server re-processes the WHOLE context whenever the tool
 # list changes (llama.cpp / Ollama render the tools ahead of the system text,
-# so a load invalidates the KV cache — measured 2026-09-06: 82 s for a 20k
-# context at ≈250 tok/s prefill on the operator's GPU, versus 2–5 s for a
-# call with an unchanged list). Loads on these providers are batched per
-# server: one re-process per server the model needs, not one per tool.
+# so a load invalidates the KV cache — measured: 82 s for a 20k context at
+# ≈250 tok/s prefill on a home GPU, versus 2–5 s for a call with an unchanged
+# list). Loads on these providers are batched per server: one re-process per
+# server the model needs, not one per tool.
 LOCAL_PROVIDERS = frozenset({"ollama", "openai_compatible"})
 # A server above this many deferred tools is NOT widened (Home Assistant's
 # ~97 would park ≈25k tokens of schemas in every later call); its tools load

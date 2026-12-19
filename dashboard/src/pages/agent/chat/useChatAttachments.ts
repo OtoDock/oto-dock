@@ -2,16 +2,16 @@
  * useChatAttachments — AgentChat's eager file-upload handlers for the
  * composer's attachment chips: handleAddFiles / handleAddFolder /
  * handleRemoveFile / handleRetryFile over the global sequential upload
- * queue (lib/chatUploadQueue) and the chatStore pending-files slice.
+ * queue (lib/chat/chatUploadQueue) and the chatStore pending-files slice.
  */
 import { useCallback } from 'react'
 import type { PendingFile } from '../../../components/chat/ChatInput'
 
 import { useFlag } from '../../../hooks/useFlag'
-import { enqueueChatUpload, dequeueChatUpload, patchPendingFile } from '../../../lib/chatUploadQueue'
+import { enqueueChatUpload, dequeueChatUpload, patchPendingFile } from '../../../lib/chat/chatUploadQueue'
 import { FOLDER_UPLOAD_MAX_FILES, leftOutNote, type CollectedItems } from '../../../lib/droppedItems'
 import { useChatStore } from '../../../store/chatStore'
-import { fmtSize } from '../../../components/common/transferFormat'
+import { fmtLimit } from '../../../components/common/transferFormat'
 
 /** Why a collected folder cannot be attached, or '' when it can. */
 export function folderRefusal(got: CollectedItems, uploadCap: number): string {
@@ -27,7 +27,7 @@ export function folderRefusal(got: CollectedItems, uploadCap: number): string {
   const over = got.files.find((f) => f.file.size > uploadCap)
   if (over) {
     const rel = over.relDir ? `${over.relDir}/${over.file.name}` : over.file.name
-    return `${rel}: over the ${fmtSize(uploadCap)} upload limit`
+    return `${rel}: over the ${fmtLimit(uploadCap)} upload limit`
   }
   return ''
 }
@@ -48,7 +48,7 @@ export function useChatAttachments({ agentName, draftKey }: {
   // The per-install upload cap, the same one the composer checks a file by.
   const uploadCap = useFlag('upload_max_bytes')
   // Files upload eagerly on pick (not on Send — send stays near-instant),
-  // through the GLOBAL sequential queue (lib/chatUploadQueue): one wire chain
+  // through the GLOBAL sequential queue (lib/chat/chatUploadQueue): one wire chain
   // for any number of picked files, XHR byte progress on each chip, and
   // updates that survive chat navigation + the draft→chat re-key.
   const handleAddFiles = useCallback((files: PendingFile[]) => {

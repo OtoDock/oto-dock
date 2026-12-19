@@ -53,8 +53,15 @@ you and ask you to — normally **they** type credentials in the real window.
   restrict you to specific sites; without one you reach what this machine
   reaches, its own local services (`localhost`) included. When a site you need
   is refused, ask the admin to add it to the agent's allowed origins.
-- The capture studio (`studio_goto`) applies the same origin limits as the
-  everyday tools, and takes `http(s)` URLs only.
+- This browser refuses to go to this OtoDock install's public address, also
+  when a page leads there, whatever the allow-list says. Use the platform's
+  own tools for what you would do there.
+- The capture studio may open this OtoDock install's own address, to film it.
+  The everyday browser tools still refuse that address. The studio judges the
+  address it starts on, every `studio_goto` and every address a page leads its
+  tab to, by this agent's other origin limits. When this agent has an
+  allow-list, the install's address must be on it. The studio takes `http(s)`
+  URLs only.
 - Do **not** try to open browser-internal pages such as `chrome://settings`,
   `chrome://settings/passwords`, `edge://`, `about:`, `view-source:` or `file://`
   URLs. They are not part of any task here, and reading saved passwords / local

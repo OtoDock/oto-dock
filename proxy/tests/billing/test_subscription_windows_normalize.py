@@ -1,14 +1,14 @@
 """Provider windows: the two engines' normalizers, the effective reading and
 the pool's questions (``services/engines/subscription_windows.py`` and the
 engines' ``usage`` modules). No DB: the store is mocked where ``record``
-touches it. The vendor shapes are cut from the 2026-09-11 T1 probe bodies
-and the headless-stream fixture (``tests/fixtures/cli_wake/probe-race.jsonl``).
+touches it. The vendor shapes are cut from recorded probe bodies and the
+headless-stream fixture (``tests/fixtures/cli_wake/probe-race.jsonl``).
 
-Every reading carries the engine's declared window SPECS (engine-contract
-lane, phase 3b): the two CLI engines declare the same ``five_hour`` session
-window and ``seven_day`` quota window, so the fixtures below use that pair.
-The vendor parsers live in the engine packages (phase 3c-ii); the generic
-module only settles, compares and stores what they produce.
+Every reading carries the engine's declared window SPECS: the two CLI
+engines declare the same ``five_hour`` session window and ``seven_day``
+quota window, so the fixtures below use that pair. The vendor parsers live
+in the engine packages; the generic module only settles, compares and
+stores what they produce.
 
 Run: cd proxy && python -m pytest tests/billing/test_subscription_windows_normalize.py -v
 """
@@ -447,9 +447,9 @@ class TestRecording:
         with patch.object(sw, "is_enabled", return_value=True), \
              patch(f"{_STORE}.latest_window_samples", return_value={}), \
              patch(f"{_STORE}.insert_window_sample", return_value=False), \
-             patch(f"{_POOL}.clear_rests_with_headroom") as clear:
+             patch(f"{_POOL}.settle_rests") as settle:
             sw.record("sub-1", w)
-        sub, seen = clear.call_args.args
+        sub, seen = settle.call_args.args
         assert sub == "sub-1" and seen.windows["five_hour"].pct == 20.0
 
     def test_headroom_is_below_the_spill_mark_and_not_reached(self):
@@ -708,9 +708,9 @@ class TestReachedFromPercent:
 
 class TestMergedReading:
     """A stream event carries the overall windows only; the per-model
-    windows come from the newest poll until the next poll. Live-observed
-    2026-09-11: two headless turns hid a Fable window at 100 % for ten
-    minutes and the pool sent Fable work to that account."""
+    windows come from the newest poll until the next poll. Else two
+    headless turns hide a Fable window at 100 % for ten minutes and the
+    pool sends Fable work to that account."""
 
     def _poll(self, at, fable=100.0):
         return sw.to_row(_W(

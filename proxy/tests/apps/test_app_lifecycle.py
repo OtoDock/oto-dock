@@ -1,4 +1,4 @@
-"""The lifecycle of folder apps (APPS.md "Lifecycle", "Quota").
+"""The lifecycle of folder apps.
 
 Load-bearing: a purge removes the row, the releases, the database and the
 workspace folder (with tombstones, so no satellite brings it back) and
@@ -22,7 +22,7 @@ from app import app
 from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
 from core.session import session_state
-from services.apps import app_deploy, app_lifecycle, app_supervisor, releases
+from services.apps import app_lifecycle, app_quota, app_supervisor, releases
 from storage import database as task_store
 
 client = TestClient(app)
@@ -136,6 +136,32 @@ def test_purge_removes_everything_and_needs_the_slug_from_a_human(agent_tree):
     assert client.get(f"/v1/apps/{row['id']}").status_code == 404
 
 
+def test_a_soft_unpinned_app_is_purged_too(agent_tree):
+    """A hidden app keeps its folder and data, so its purge is answered, behind
+    the same access rule: a viewer still gets the absence."""
+    row = _deployed(agent_tree)
+    assert task_store.set_app_hidden(row["id"], True)
+    _as(_user("bob-sub", {AGENT: "viewer"}))
+    assert client.post(f"/v1/apps/{row['id']}/purge", json={"confirm": "board"}).status_code == 404
+    _as(ALICE)
+    with patch("services.infra.file_bookkeeping.push_file_delete"):
+        r = client.post(f"/v1/apps/{row['id']}/purge", json={"confirm": "board"})
+    assert r.status_code == 200, r.text
+    assert task_store.get_app(row["id"]) is None and not releases.app_data_dir(row).exists()
+
+
+def test_a_hidden_shared_app_is_absent_to_a_member_who_cannot_purge_it(agent_tree):
+    """A viewer reaches a shared app: a visible one's purge is refused as
+    such, a hidden one's is the same absence as an app that never was."""
+    team = task_store.upsert_app(AGENT, "", None, "team", title="Team", rel_path="workspace/apps/team",
+                                 kind="folder")
+    _as(_user("bob-sub", {AGENT: "viewer"}))
+    assert client.post(f"/v1/apps/{team['id']}/purge", json={"confirm": "team"}).status_code == 403
+    assert task_store.set_app_hidden(team["id"], True)
+    assert client.post(f"/v1/apps/{team['id']}/purge", json={"confirm": "team"}).status_code == 404
+    assert client.post("/v1/apps/no-such-app/purge", json={"confirm": "team"}).status_code == 404
+
+
 def test_the_purge_tool_needs_confirm_and_the_unpin_keeps_folder_and_data(agent_tree):
     row = _deployed(agent_tree)
     inst = _fake_instance(row)
@@ -199,22 +225,25 @@ def test_quota_preflight_refuses_on_the_hard_tier_only(agent_tree, monkeypatch):
     from services.infra import storage_quota as sq
     row = _deployed(agent_tree)
     src = agent_tree / row["rel_path"]
-    assert app_deploy.quota_preflight(row, src) == ""
+    assert app_quota.quota_preflight(row, src) == ""
     monkeypatch.setattr(sq, "hard_enabled", lambda: True)
     monkeypatch.setattr(sq, "limits_for", lambda scope: (100, 1000))
     monkeypatch.setattr(sq, "get_project_id", lambda key: 7)
     monkeypatch.setattr(sq, "report_usage", lambda pid: (90, 3))
-    why = app_deploy.quota_preflight(row, src)
-    assert "would not fit" in why
+    why = app_quota.quota_preflight(row, src)
+    assert "the storage would reach" in why and "MB allowed" in why
+    # A media copy meets the same headroom: 90 used of 95 allowed.
+    assert app_quota.put_refusal(row, 5) == ""
+    assert app_quota.put_refusal(row, 6).startswith("with the copy, the storage would reach")
     r = _hook("deploy", {"slug": "board"})
-    assert r.status_code == 400 and "would not fit" in r.json()["detail"]
+    assert r.status_code == 400 and "the storage would reach" in r.json()["detail"]
     # Room to spare (a fresh SQLite file alone is a few pages).
     monkeypatch.setattr(sq, "limits_for", lambda scope: (10 * 1024 * 1024, 1000))
     monkeypatch.setattr(sq, "report_usage", lambda pid: (10, 3))
-    assert app_deploy.quota_preflight(row, src) == ""
+    assert app_quota.quota_preflight(row, src) == ""
     monkeypatch.setattr(sq, "limits_for", lambda scope: (0, 0))
     monkeypatch.setattr(sq, "report_usage", lambda pid: (10 ** 9, 3))
-    assert app_deploy.quota_preflight(row, src) == ""
+    assert app_quota.quota_preflight(row, src) == ""
 
 
 def test_the_purge_deletes_each_walked_file_by_the_path_it_was_walked_at(agent_tree, tmp_path, monkeypatch):
@@ -279,8 +308,8 @@ def test_a_purge_that_leaves_a_linked_folder_in_place_announces_no_delete(agent_
 
 def test_a_user_delete_removes_the_viewer_documents_of_their_personal_apps(agent_tree):
     """A user delete removes what a purge removes of each personal app: the
-    release copies, the database and the viewers' documents beside it
-    (APPS.md "Lifecycle"), so no later account under the username inherits
+    release copies, the database and the viewers' documents beside it,
+    so no later account under the username inherits
     them."""
     from services.apps import viewer_data
     row = task_store.upsert_app(AGENT, "alice", "alice-sub", "notes", title="Notes",
@@ -289,6 +318,53 @@ def test_a_user_delete_removes_the_viewer_documents_of_their_personal_apps(agent
     assert viewer_data.viewers_dir(row).is_dir()
     asyncio.run(app_lifecycle.remove_user_app_dirs("alice-sub"))
     assert not viewer_data.viewers_dir(row).exists()
+
+
+def test_a_user_delete_removes_their_bucket_roots_in_every_agent(agent_tree):
+    """The rows' own folders go, and with them what the rows no longer name: the
+    data, viewers and media an app they hard-unpinned before left under the
+    person's buckets, in this agent and in another."""
+    other = agent_tree.parent / "second-agent"
+    (other / "workspace").mkdir(parents=True)
+    leftovers = []
+    for agent_dir in (agent_tree, other):
+        for base in ("app-releases", "app-data"):
+            kept = agent_dir / base / "users" / "alice" / "old.media"
+            kept.mkdir(parents=True)
+            (kept / "index.json").write_text("{}")
+            leftovers.append(agent_dir / base / "users" / "alice")
+    bob = agent_tree / "app-data" / "users" / "bob" / "board"
+    bob.mkdir(parents=True)
+    asyncio.run(app_lifecycle.remove_user_app_dirs("alice-sub"))
+    assert [p for p in leftovers if p.exists()] == []
+    assert bob.is_dir()
+
+
+def test_the_admin_s_delete_of_a_person_removes_their_bucket_roots_in_two_agents(agent_tree):
+    """The one door that deletes a person (``DELETE /v1/admin/users/{sub}``)
+    removes their app folders in every agent before their row goes, and
+    leaves another person's and the shared bucket."""
+    other = agent_tree.parent / "second-agent"
+    (other / "workspace").mkdir(parents=True)
+    leftovers = []
+    for agent_dir in (agent_tree, other):
+        for base in ("app-releases", "app-data"):
+            kept = agent_dir / base / "users" / "alice" / "board"
+            kept.mkdir(parents=True)
+            (kept / "app.db").write_text("rows")
+            leftovers.append(agent_dir / base / "users" / "alice")
+    bob = agent_tree / "app-data" / "users" / "bob" / "board"
+    shared = agent_tree / "app-data" / "shared" / "team"
+    for kept in (bob, shared):
+        kept.mkdir(parents=True)
+    admin = UserContext(sub="admin-sub", email="admin@test.com", name="Admin", role="admin", agents=[AGENT],
+                        agent_roles={AGENT: "manager"})
+    _as(admin)
+    r = client.delete("/v1/admin/users/alice-sub")
+    assert r.status_code == 200, r.text
+    assert [p for p in leftovers if p.exists()] == []
+    assert bob.is_dir() and shared.is_dir()
+    assert task_store.get_user("alice-sub") is None
 
 
 def test_neither_the_unpin_nor_the_purge_removes_a_folder_the_app_made(agent_tree):

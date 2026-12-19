@@ -17,6 +17,7 @@ import pytest
 import config
 from services.infra import retention
 from services.infra.retention import LiveSnapshot
+from tests._session_state import set_state
 
 # ---------------------------------------------------------------------------
 # Fixture helpers
@@ -710,8 +711,8 @@ def test_tarball_gc_wired(temp_db, monkeypatch):
 def test_live_snapshot_ignores_stale_security_contexts(temp_db, monkeypatch):
     """SecurityContexts persist across proxy restarts (up to 24h) for
     sessions that never closed cleanly — they must NOT mark homes busy
-    unless the session is in a live registry. (The first live run-now
-    deleted 0 of 292 MB junk because every recently-used home looked busy.)
+    unless the session is in a live registry. (Otherwise every
+    recently-used home looks busy and a run deletes nothing.)
     """
     from types import SimpleNamespace
 
@@ -772,6 +773,59 @@ def test_settings_helpers(temp_db):
     assert retention.settings_days() == retention.DEFAULT_DAYS
 
 
+def test_the_window_is_60_days_unless_an_admin_sets_one(temp_db):
+    db = temp_db
+    assert retention.settings_days() == 60
+    db.set_platform_setting("session_retention_days", "90")
+    assert retention.settings_days() == 90
+
+
+@pytest.fixture
+def admin_client(temp_db):
+    from fastapi.testclient import TestClient
+
+    from app import app
+    from auth.providers import UserContext, get_current_user
+
+    async def _admin():
+        return UserContext(sub="retention-admin", email="ra@t.com", name="A", role="admin")
+    app.dependency_overrides[get_current_user] = _admin
+    yield TestClient(app)
+    app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.parametrize("value", ["", "  ", "soon"])
+def test_an_empty_number_of_session_days_is_refused_and_the_stored_one_stays(admin_client, value):
+    """An empty field never stores the default over an admin's number."""
+    from storage import database
+    database.set_platform_setting("session_retention_days", "365")
+    r = admin_client.put("/v1/admin/platform-settings", json={"session_retention_days": value})
+    assert r.status_code == 400
+    assert r.json()["detail"] == f"Enter a number of days, {retention.MIN_DAYS} or more."
+    assert database.get_platform_setting("session_retention_days") == "365"
+
+
+@pytest.mark.parametrize(("sent", "stored"), [("90", "90"), ("3", "7"), ("-4", "7"), (" 45 ", "45")])
+def test_the_session_days_are_stored_as_the_sweep_reads_them(admin_client, sent, stored):
+    from storage import database
+    r = admin_client.put("/v1/admin/platform-settings", json={"session_retention_days": sent})
+    assert r.status_code == 200
+    assert database.get_platform_setting("session_retention_days") == stored
+    assert retention.settings_days() == int(stored)
+
+
+def test_claude_codes_own_clean_up_takes_the_session_retention(temp_db):
+    """The window an engine's own clean-up takes is the session
+    retention's, and ten years while it is off: never 0, which pauses
+    every sweep of Claude Code's own clean-up."""
+    db = temp_db
+    assert retention.engine_record_days() == 60
+    db.set_platform_setting("session_retention_days", "90")
+    assert retention.engine_record_days() == 90
+    db.set_platform_setting("session_retention_enabled", "0")
+    assert retention.engine_record_days() == retention.KEEP_ALL_DAYS == 3650
+
+
 def test_storage_usage_shape(temp_db):
     _set_username(temp_db, "user-admin", "alice")
     _mk_claude(_home("a1", "alice"), _uuid())
@@ -826,6 +880,20 @@ def _verdict(days_old: float) -> str:
         conn.execute("UPDATE check_verdicts SET created_at=%s WHERE id=%s", (iso, row["id"]))
         conn.commit()
     return row["id"]
+
+
+def test_the_checks_verdicts_follow_the_same_window(temp_db, monkeypatch):
+    """An install that kept the default keeps 60 days of verdicts: the
+    nightly sweep deletes an older one and keeps a younger one."""
+    import asyncio
+
+    from storage.checks import db_checks
+    monkeypatch.setattr(retention, "_pass_tarball_gc", lambda stats, dry_run: None)
+    monkeypatch.setattr(retention, "_build_live_snapshot", LiveSnapshot)
+    older, younger = _verdict(61), _verdict(59)
+    asyncio.run(retention.run_sweep())
+    assert [r["id"] for r in db_checks.list_verdicts("a1")] == [younger]
+    assert older != younger
 
 
 def test_verdict_deletion_runs_in_batches(temp_db, monkeypatch):
@@ -1009,6 +1077,17 @@ def test_the_admin_lists_and_purges_an_archive(temp_db):
         app.dependency_overrides.pop(get_current_user, None)
 
 
+def test_the_admins_card_reads_the_60_day_default(temp_db):
+    from auth.providers import get_current_user
+    app, client = _admin_client()
+    try:
+        got = client.get("/v1/admin/platform-settings").json()
+        assert got["session_retention_enabled"] is True
+        assert got["session_retention_days"] == "60"
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
 def test_the_platform_settings_carry_the_archive_setting(temp_db):
     from auth.providers import get_current_user
     app, client = _admin_client()
@@ -1062,6 +1141,31 @@ def test_an_unreadable_or_read_only_tree_is_listed_and_purged(temp_db):
             _os.chmod(closed, 0o700)
         if ro.exists():
             _os.chmod(ro, 0o755)
+
+
+@pytest.mark.parametrize(("stored", "session", "working"), [
+    ("", "60", "180"),
+    ("soon", "60", "0"),
+    ("3", "7", "0"),
+    ("45", "45", "45"),
+])
+def test_the_card_reads_the_sweep_s_number(temp_db, stored, session, working):
+    """The admin's card shows the number each sweep uses: unset is the
+    default, a value the sweep reads otherwise (garbage, below the minimum)
+    is shown as the sweep reads it, never as stored."""
+    from auth.providers import get_current_user
+    from services.infra import working_files
+    db = temp_db
+    db.set_platform_setting("session_retention_days", stored)
+    db.set_platform_setting("working_files_retention_days", stored)
+    assert str(retention.settings_days()) == session
+    assert str(working_files.window_days()) == working
+    app, client = _admin_client()
+    try:
+        shown = client.get("/v1/admin/platform-settings").json()
+        assert (shown["session_retention_days"], shown["working_files_retention_days"]) == (session, working)
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def test_a_refused_archive_setting_writes_nothing_else(temp_db):
@@ -1500,7 +1604,6 @@ def _pool_alone(monkeypatch, *, held=(), connected=(), reported=(), compute=()):
     registries (``held``), the machines here and the machines that reported
     since this start, and the compute machines' rows."""
     from core.remote import satellite_connection, satellite_link
-    from core.session import session_state
     from services.engines import subscription_pool
     from storage import remote_store
 
@@ -1508,7 +1611,7 @@ def _pool_alone(monkeypatch, *, held=(), connected=(), reported=(), compute=()):
         def is_connected(self, machine_id):
             return machine_id in connected
 
-    monkeypatch.setattr(session_state, "session_is_held", lambda sid: sid in held)
+    set_state(monkeypatch, "session_is_held", lambda sid: sid in held)
     monkeypatch.setattr(subscription_pool, "within_boot_grace", lambda: False)
     monkeypatch.setattr(satellite_connection, "get_connection_manager", _Machines)
     monkeypatch.setattr(satellite_link, "reported_since_boot", lambda m: m in reported)
@@ -1679,3 +1782,23 @@ def test_a_homes_settings_come_from_the_store_with_no_link_followed(tmp_path, mo
     with pytest.raises(OSError):
         layer._make_home(sid, SimpleNamespace(sandbox_host_claude_dir=str(store), agent_name="pa"))
     assert not (store / "own" / sid / "settings.json").exists()
+
+
+def test_old_document_bases_go(temp_db):
+    """A document's stored base nobody wrote for ``KEEP_DAYS`` goes at the
+    sweep; a fresh one stays."""
+    from services.infra import retention
+    from storage.files import db_document_bases
+    from storage.pg import get_conn
+    for file_id in ("old-doc", "new-doc"):
+        db_document_bases.put("test-agent", [{"file_id": file_id, "kind": "base", "base_hash": "h",
+                                              "base_size": 1, "base_mtime_ns": 1, "at": 1.0}])
+    with get_conn() as conn:
+        conn.execute("UPDATE wopi_document_bases SET updated_at = now() - interval '31 days' "
+                     "WHERE file_id = 'old-doc'")
+        conn.commit()
+    stats = {"document_bases_deleted": 0}
+    retention._pass_document_bases(stats, dry_run=False)
+    assert stats["document_bases_deleted"] == 1
+    assert db_document_bases.get("old-doc") is None
+    assert db_document_bases.get("new-doc") is not None

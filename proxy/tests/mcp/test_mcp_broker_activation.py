@@ -18,6 +18,7 @@ strip (flat env stripped, bundle filtered to secrets, OTO_STRIP_KEYS injected).
 """
 
 import copy
+import json
 import sys
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ if _proxy_root not in sys.path:
 
 from core import placement
 from core.credentials import mcp_broker
+from tests._git_env import git_keys, with_session_git
 
 # ---------------------------------------------------------------------------
 # Half 1 — bundle assembly in build_session_mcp_config
@@ -110,6 +112,9 @@ def _stub_assembly(monkeypatch, manifests, *, env_by_mcp, tmp_path,
             token_credentials={},
             accounts={},
             agent_accounts={},
+            git_order=[],
+            git_withheld=[],
+            git_owner={},
         ),
     )
     entries = server_entries or {}
@@ -158,7 +163,7 @@ def test_bundle_attributes_resolver_creds_per_srv_key(monkeypatch, tmp_path):
     assert bundles["alpha"].env == {"ALPHA_KEY": "a"}
     assert bundles["beta"].env == {"BETA_KEY": "b"}
     # The pure secrets are STRIPPED from the flat union — broker-only now.
-    assert env_vars == {}
+    assert env_vars == with_session_git({})
 
 
 def test_zero_mcps_returns_full_5_tuple(monkeypatch, tmp_path):
@@ -174,8 +179,20 @@ def test_zero_mcps_returns_full_5_tuple(monkeypatch, tmp_path):
     assert len(result) == 5
     mcp_config, credential_env, excluded_mcps, secret_bundles, bash_env_keys = result
     assert mcp_config is None
-    assert credential_env == {} and secret_bundles == {}
-    assert isinstance(bash_env_keys, set) and bash_env_keys == set()
+    assert credential_env == with_session_git({}) and secret_bundles == {}
+    assert isinstance(bash_env_keys, set) and bash_env_keys == git_keys({})
+
+
+def test_a_session_that_keeps_no_tool_carries_every_sessions_git_settings(monkeypatch, tmp_path):
+    """A judge lists no tool by default: its session keeps none of the
+    agent's, and its git still runs with every session's settings."""
+    from services.mcp import mcp_registry
+    _stub_assembly(monkeypatch, [_FakeManifest("alpha")], env_by_mcp={"alpha": {"ALPHA_KEY": "a"}},
+                   tmp_path=tmp_path)
+    mcp_config, credential_env, _x, bundles, bash_env_keys = mcp_registry.build_session_mcp_config(
+        "agent", None, only_mcps=[])
+    assert mcp_config is None and bundles == {}
+    assert credential_env == with_session_git({}) and bash_env_keys == git_keys({})
 
 
 def test_bundle_keyed_by_server_name_override(monkeypatch, tmp_path):
@@ -270,7 +287,8 @@ def test_bundle_includes_instance_field_values(monkeypatch, tmp_path):
     from services.mcp import mcp_registry
     _stub_assembly(
         monkeypatch,
-        [_FakeManifest("inst", instances=SimpleNamespace(delivery="env"), hosted=None)],
+        [_FakeManifest("inst", instances=SimpleNamespace(
+            delivery="env", fields=[SimpleNamespace(key="FV")]), hosted=None)],
         env_by_mcp={},
         tmp_path=tmp_path,
     )
@@ -285,6 +303,61 @@ def test_bundle_includes_instance_field_values(monkeypatch, tmp_path):
     # file.
     assert bundles["inst"].env == {"FV": "secret"}
     assert "secret" not in _p.read_text()
+
+
+def test_a_stored_field_the_manifest_no_longer_declares_never_reaches_the_tool(monkeypatch, tmp_path):
+    """A field a newer version of the tool dropped keeps its stored value. The
+    exit swaps only the keys the manifest declares, so the old value would
+    reach the session as it is: the tool gets the declared fields alone."""
+    from services.mcp import mcp_registry
+    _stub_assembly(
+        monkeypatch,
+        [_FakeManifest("inst", instances=SimpleNamespace(
+            delivery="env", fields=[SimpleNamespace(key="KEPT_KEY")]), hosted=None)],
+        env_by_mcp={},
+        tmp_path=tmp_path,
+    )
+    monkeypatch.setattr(
+        mcp_registry.mcp_store, "get_instance_for_agent_env_delivery",
+        lambda *a, **k: {"field_values": {"KEPT_KEY": "kept", "DROPPED_KEY": "old-secret"},
+                         "hosted_mode": "instance"},
+    )
+
+    _p, _e, _x, bundles, _ = mcp_registry.build_session_mcp_config("agent", None)
+
+    assert bundles["inst"].env == {"KEPT_KEY": "kept"}
+    assert "old-secret" not in _p.read_text()
+
+
+def test_a_config_file_and_a_re_adopted_session_get_declared_fields_alone(monkeypatch, tmp_path, caplog):
+    """The same rule on the two other ways a stored value leaves, and one log
+    line a process for each tool and each set of fields left out, never a value."""
+    from services.mcp import mcp_server_resolve
+    monkeypatch.setattr(mcp_server_resolve, "_left_behind_told", set())
+    stored = [{"KEPT_KEY": "kept", "OLD_B": "old-secret", "OLD_A": "older-secret"}, {"KEPT_KEY": "two"}]
+    manifest = SimpleNamespace(name="inst", hosted=None, instances=SimpleNamespace(
+        delivery="config_file", transform="", fields=[SimpleNamespace(key="KEPT_KEY")]))
+    monkeypatch.setattr(mcp_server_resolve.mcp_store, "get_mcp_instances_for_agent",
+                        lambda *a, **k: [{"field_values": v} for v in stored])
+    path = mcp_server_resolve._generate_instance_config_file("inst", "agent", tmp_path, manifest)
+    assert json.loads(path.read_text()) == [{"KEPT_KEY": "kept"}, {"KEPT_KEY": "two"}]
+    (line,) = [r.getMessage() for r in caplog.records if "does not declare" in r.getMessage()]
+    assert "inst" in line and "OLD_A, OLD_B" in line and "secret" not in line
+
+    manifest.instances.delivery = "env"
+    monkeypatch.setattr(mcp_server_resolve.mcp_store, "get_instance_for_agent_env_delivery",
+                        lambda *a, **k: {"field_values": stored[0], "hosted_mode": "instance"})
+    assert mcp_server_resolve.env_instance_values(manifest, "agent") == {"KEPT_KEY": "kept"}
+    told = [r for r in caplog.records if "does not declare" in r.getMessage()]
+    assert len(told) == 1, "once a process, not once a build"
+
+    stored[0]["OLD_C"] = "newer-secret"                 # another field that stays behind is another line
+    assert mcp_server_resolve.env_instance_values(manifest, "agent") == {"KEPT_KEY": "kept"}
+    assert len([r for r in caplog.records if "OLD_C" in r.getMessage()]) == 1
+
+    other = SimpleNamespace(name="second", hosted=None, instances=manifest.instances)
+    assert mcp_server_resolve.env_instance_values(other, "agent") == {"KEPT_KEY": "kept"}
+    assert len([r for r in caplog.records if "OLD_C" in r.getMessage()]) == 2, "each tool is told of its own"
 
 
 def test_flat_env_keeps_nonsecret_and_excludes_from_bundle(monkeypatch, tmp_path):
@@ -302,7 +375,7 @@ def test_flat_env_keeps_nonsecret_and_excludes_from_bundle(monkeypatch, tmp_path
     )
     _p, env_vars, _x, bundles, _ = mcp_registry.build_session_mcp_config("agent", None)
     # both stay in the flat env (the MCP needs the path; bash needs GH_TOKEN)
-    assert env_vars == {"WS_DIR": "/virt/p", "GH_TOKEN": "tok"}
+    assert env_vars == with_session_git({"WS_DIR": "/virt/p", "GH_TOKEN": "tok"})
     # nothing secret → ws's bundle is the stand-in's empty one
     assert not bundles["ws"].env and bundles["ws"].token is None
 
@@ -327,7 +400,8 @@ def test_oto_strip_keys_on_credentialed_stdio_only(monkeypatch, tmp_path):
     _p, _e, _x, bundles, _ = mcp_registry.build_session_mcp_config("agent", None)
     cfg = json.loads(_p.read_text())["mcpServers"]
     # credentialed stdio MCP → OTO_STRIP_KEYS present (sorted, comma-joined)
-    assert cfg["alpha"]["env"]["OTO_STRIP_KEYS"] == "GH_TOKEN,GITHUB_TOKEN,OTO_CLI_TOKEN"
+    assert cfg["alpha"]["env"]["OTO_STRIP_KEYS"] == ",".join(
+        sorted({"GH_TOKEN", "GITHUB_TOKEN", "OTO_CLI_TOKEN", *git_keys({})}))
     # cred-less MCP → none (not wrapped)
     assert "OTO_STRIP_KEYS" not in cfg["plain"].get("env", {})
     assert cfg["alpha"]["env"]["OTO_CLI_TOKEN"] == "" and cfg["plain"]["env"]["OTO_CLI_TOKEN"] == ""
@@ -555,6 +629,38 @@ def test_a_rebuild_into_its_directory_keeps_it_from_the_sweep(monkeypatch, tmp_p
     assert again.parent.stat().st_mtime > day_ago + 3600
 
 
+def test_every_stdio_tool_is_handed_the_installs_own_addresses(monkeypatch, tmp_path):
+    """One line, written for every stdio tool alike: the addresses this
+    install knows as its own, which a tool that opens addresses refuses."""
+    import json
+
+    import config
+    from services.mcp import mcp_registry
+    from services.mcp.mcp_session_config import OWN_ORIGINS_ENV
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", "https://otodock.example.com/")
+    _stub_assembly(monkeypatch, [_FakeManifest("alpha"), _FakeManifest("plain")],
+                   env_by_mcp={"alpha": {"ALPHA_KEY": "a"}}, secret_keys={"ALPHA_KEY"}, tmp_path=tmp_path)
+    _p, *_ = mcp_registry.build_session_mcp_config("agent", None)
+    cfg = json.loads(_p.read_text())["mcpServers"]
+    for name in ("alpha", "plain"):
+        assert cfg[name]["env"][OWN_ORIGINS_ENV] == "https://otodock.example.com", name
+
+
+@pytest.mark.parametrize("url, origins", [
+    ("https://otodock.example.com:443/", ["https://otodock.example.com"]),
+    ("http://192.168.1.10:8400", ["http://192.168.1.10:8400"]),
+    ("", []), ("ftp://otodock.example.com", []),
+    # An install that never set its address: the default names whichever
+    # computer the browser runs on, so the tool is handed none.
+    ("http://localhost:8400", []), ("http://127.0.0.1:8400", []), ("http://[::1]:8400", []),
+])
+def test_the_installs_own_address_is_its_dashboards_origin(monkeypatch, url, origins):
+    import config
+    from services.mcp import mcp_templating
+    monkeypatch.setattr(config, "DASHBOARD_PUBLIC_URL", url)
+    assert mcp_templating.own_origins() == origins
+
+
 def test_a_credentialed_mcp_without_git_entries_still_strips_the_command_line_token(
         monkeypatch, tmp_path):
     import json
@@ -567,7 +673,7 @@ def test_a_credentialed_mcp_without_git_entries_still_strips_the_command_line_to
     )
     _p, _e, _x, _b, _ = mcp_registry.build_session_mcp_config("agent", None)
     cfg = json.loads(_p.read_text())["mcpServers"]
-    assert cfg["alpha"]["env"]["OTO_STRIP_KEYS"] == "OTO_CLI_TOKEN"
+    assert cfg["alpha"]["env"]["OTO_STRIP_KEYS"] == ",".join(sorted({"OTO_CLI_TOKEN", *git_keys({})}))
 
 
 def test_an_entry_that_names_the_command_line_token_is_left_out(monkeypatch, tmp_path):
@@ -706,6 +812,7 @@ def test_a_command_line_credential_gets_a_placeholder_for_its_host(monkeypatch, 
                         env_names=("GH_TOKEN",), manifest="github-mcp")
     resolved = credential_resolver.resolve_credentials()
     resolved.cli_credentials = {"github-mcp": cli}
+    resolved.git_order = [("github-mcp", "github.com")]
     monkeypatch.setattr(credential_resolver, "resolve_credentials", lambda *a, **k: resolved)
     _p, _e, _x, bundles, _ = mcp_registry.build_session_mcp_config(
         "agent", None, placement=placement.LOCAL_PLACEMENT)
@@ -715,6 +822,7 @@ def test_a_command_line_credential_gets_a_placeholder_for_its_host(monkeypatch, 
     assert cred.cli is cli and cred.header == "Authorization" and cred.env_name == ""
     assert cred.hosts == ("github.com", "*.github.com")
     assert cred.placeholder.startswith("oto-exit-")
+
 
 
 

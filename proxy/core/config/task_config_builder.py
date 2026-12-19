@@ -15,7 +15,7 @@ from typing import Any, NamedTuple, cast
 import psycopg
 
 import config
-from auth import roles
+from auth import license, roles
 from auth.path_policy import SecurityContext, build_permission_context
 from auth.providers import acting_role_of
 from core import placement
@@ -27,6 +27,7 @@ from core.session.visibility import (
     SCOPE_USER,
     VisibilityResolution,
     is_shared_only,
+    runs_as_chat,
 )
 from services.engines import subscription_pool
 from services.mcp import dynamic_context, mcp_registry
@@ -69,24 +70,25 @@ class TaskIdentity(NamedTuple):
     # tool limits of people's chats (``tool_limits.governs_of``). None for
     # the agent's own runs.
     person: str | None = None
+    # The stored role the run keeps (``auth/providers.work_cap``): its role
+    # is at most this, and it is a platform member. "" for none.
+    role_cap: str = ""
 
 
 # Dynamic-task fire shapes eligible for manager-provenance knowledge writes.
-# ``delegate`` is included (operator decision 2026-08-24): a delegate
-# worker's ``created_by`` is the REAL delegating user (spawn_authz uses the
-# acting sub; no-user delegations record the source agent slug, which the
-# provenance check fails closed on), so an agent-scope worker delegated by
-# a manager of the TARGET agent runs with the same knowledge reach that
-# user's own chat on the target already has — user-scope delegate workers
-# on personal-capable targets always had it via the ordinary role path.
-# Meetings / headless apps / phone never carry a task_type and stay False
-# by default. The opt-in is a fact on the two kind tables of
-# ``services/scheduler/task_kinds.py`` (core-seams phase 9): the
-# DEFINITION's kind at fire, the RUN row's kind at a re-warm — two columns
-# with two spellings (``one_time`` / ``one-time``), so two questions. The
-# run table answers what it always answered (a one-time or trigger task's
-# continued chat never opted in); whether it should follow its fire is the
-# operator's call.
+# ``delegate`` is included: a delegate worker's ``created_by`` is the REAL
+# delegating user (spawn_authz uses the acting sub; no-user delegations
+# record the source agent slug, which the provenance check fails closed on),
+# so an agent-scope worker delegated by a manager of the TARGET agent runs
+# with the same knowledge reach that user's own chat on the target already
+# has — user-scope delegate workers on personal-capable targets always had
+# it via the ordinary role path. Meetings / headless apps / phone never
+# carry a task_type and stay False by default. The opt-in is a fact on the
+# two kind tables of ``services/scheduler/task_kinds.py``: the DEFINITION's
+# kind at fire, the RUN row's kind at a re-warm — two columns with two
+# spellings (``one_time`` / ``one-time``), so two questions. The run table
+# answers what it always answered (a one-time or trigger task's continued
+# chat never opted in); whether it should follow its fire is not decided.
 
 
 def task_allows_knowledge_rw(task) -> bool:
@@ -221,6 +223,21 @@ def prompt_edit_refusal(task_row: dict, session_id: str) -> str:
 
 def resolve_task_identity(
     agent_name: str, scope: str, created_by: str | None,
+    *, allow_knowledge_rw: bool = False, cap: str = "",
+) -> TaskIdentity:
+    """The identity a task runs as (``_task_identity``), at most at ``cap``
+    (the stored ``role_cap`` of work a capped session set up, "" none): the
+    role capped, no knowledge write below the manager tier."""
+    identity = _task_identity(agent_name, scope, created_by, allow_knowledge_rw=allow_knowledge_rw)
+    if not cap:
+        return identity
+    role = roles.capped(identity.role, cap)
+    return identity._replace(role=role, role_cap=cap,
+                             knowledge_rw=identity.knowledge_rw and roles.can_manage(role))
+
+
+def _task_identity(
+    agent_name: str, scope: str, created_by: str | None,
     *, allow_knowledge_rw: bool = False,
 ) -> TaskIdentity:
     """Resolve the (username, role, scope, creds_user_sub) a task runs as.
@@ -319,21 +336,25 @@ def attended_chat_worker(task, creds_sub: str | None) -> bool:
     """A chat lane a person delegated from their own chat: a chat-surface
     worker (``worker_machine_owner``: its delegator still holds the editor
     tier) running as that person (user scope), whose round was delegated by
-    a session in the person's own dashboard chat (``task.parent_chat_id``:
-    not a task chat, not a phone chat, not another lane's chat). Such a lane
-    is built with the chat's tool context; every other run keeps the task
-    context, so a scheduled task, a trigger or a call never gets the tools
-    that need a person by opening a lane. The parent is in memory only: a
-    row reloaded after a restart has none and keeps the task context.
+    a turn that person typed (``dynamic_tasks.attended_by_turn``, stamped by
+    the spawn route from the delegating turn) in their own dashboard chat
+    (``task.parent_chat_id``: not a task chat, not a phone chat, not another
+    lane's chat). Such a lane is built with the chat's tool context; every
+    other run keeps the task context, so a scheduled task, a trigger, a call
+    or a woken turn never gets the tools that need a person by opening a
+    lane, and still runs as its person. The parent is in memory only: a row
+    reloaded after a restart has none and keeps the task context.
     Synchronous: the DB executor."""
     owner = worker_machine_owner(task)
     if not owner or creds_sub != owner:
+        return False
+    if not (task_store.get_dynamic_task(getattr(task, "id", "") or "") or {}).get("attended_by_turn"):
         return False
     parent_id = getattr(task, "parent_chat_id", None) or ""
     if not parent_id or session_kind.is_task_chat_id(parent_id):
         return False
     parent = task_store.get_chat(parent_id)
-    if not parent or session_kind.of_chat(parent) is not session_kind.DASHBOARD:
+    if not parent or not runs_as_chat(parent):
         return False
     if parent.get("delegate_role") == DELEGATE_WORKER_ROLE or parent.get("origin") == DELEGATED_ORIGIN:
         return False
@@ -410,7 +431,7 @@ def task_target(task, identity: TaskIdentity, *, agent: str = "") -> TaskTarget:
 
     def _resolved() -> str:
         return remote_status.resolve_execution_target(
-            agent_name, identity.creds_user_sub, identity.role)[0]
+            agent_name, identity.creds_user_sub, identity.role, updating_stands=True)[0]
 
     override = getattr(task, "execution_target_override", "") or ""
     if override:
@@ -441,7 +462,7 @@ def task_target(task, identity: TaskIdentity, *, agent: str = "") -> TaskTarget:
         return TaskTarget(placement.LOCAL, None, "")
     from services.remote import chat_targets
     row = remote_store.get_remote_machine(wanted)
-    if row and _guard_passes(row, identity, owner, agent=agent_name) and remote_status.is_reachable(wanted):
+    if row and _guard_passes(row, identity, owner, agent=agent_name) and remote_status.stands(wanted, updating=True):
         return TaskTarget(wanted, None, "")
     label = chat_targets.label_of(wanted, row or {})
     if (row and (continues or (owner and not placement.machine_is_admin_paired(row)))
@@ -483,6 +504,7 @@ def rewarm_task_identity(chat_id: str, agent_name: str) -> TaskIdentity | None:
     return resolve_task_identity(
         agent_name, run.get("scope") or "agent", run.get("created_by"),
         allow_knowledge_rw=run_allows_knowledge_rw(run.get("task_type")),
+        cap=run.get("role_cap") or "",
     )
 
 
@@ -509,7 +531,7 @@ _TASK_AGENT_SUBAGENT_RULES = """
 """
 
 
-# The judge profile's last word in the prompt (CHECKS.md): the session is
+# The judge profile's last word in the prompt: the session is
 # the agent, with its persona and its knowledge, judging — not fixing.
 _JUDGE_SUFFIX = (
     "\n\n# You are judging\n\n"
@@ -522,7 +544,7 @@ _JUDGE_SUFFIX = (
 
 def _judge_only_mcps(names) -> list[str]:
     """The MCPs a judge session gets: the check's list minus the ones a
-    judge never gets (CHECKS.md) — the document refuses them, this drops
+    judge never gets — the document refuses them, this drops
     them again in case a file was edited by hand."""
     from services.checks.documents import JUDGE_NEVER_MCPS
     return [str(n) for n in (names or []) if str(n) not in JUDGE_NEVER_MCPS]
@@ -594,11 +616,40 @@ class _TaskSessionReads:
     # creator's, or none), as the run's own switch wrote them.
     choice_scope: str = ""
     account_choices: dict[str, str] = field(default_factory=dict)
+    # A run a vendor's event started (``account_context.run_pin``): the
+    # tools the build withholds unless held on the event's account, and the
+    # ones the run may not switch.
+    withheld: dict[str, str] = field(default_factory=dict)
+    fixed: tuple[str, ...] = ()
 
 
-def _task_session_reads(agent_name: str, task, session_id: str = "") -> _TaskSessionReads:
+class CreatorNoSeat(RuntimeError):
+    """A person's own task on a hosted install whose person has no seat on
+    the plan: its run is refused at its build, and runs again with the seat."""
+
+    def __init__(self) -> None:
+        from auth import license
+        super().__init__(license.NO_SEAT_WORK)
+
+
+class CreatorGone(RuntimeError):
+    """A person's own task whose person no longer exists: its run is refused
+    at its build, since it would act for nobody (every tool call refused)."""
+
+    def __init__(self) -> None:
+        super().__init__("The person who set up this task was removed from the platform, "
+                         "so it no longer runs.")
+
+
+def _task_session_reads(agent_name: str, task, session_id: str = "",
+                        trigger_payload: dict | None = None) -> _TaskSessionReads:
     """The identity a task session runs as and what follows from it, read
-    from the store (a worker-thread job of :func:`build_task_agent_config`)."""
+    from the store (a worker-thread job of :func:`build_task_agent_config`).
+    A person's own task whose person was deleted raises ``CreatorGone``."""
+    if task.scope == SCOPE_USER and task.created_by and task_store.get_user(task.created_by) is None:
+        raise CreatorGone()
+    if task.scope == SCOPE_USER and task.created_by and license.sub_seat_locked(task.created_by):
+        raise CreatorNoSeat()
     # Resolve the scope + identity this task session runs as. Single source
     # of truth (shared with the dashboard WS re-warm path) so a continued
     # task keeps its original scope — see ``resolve_task_identity``. Computed
@@ -610,12 +661,15 @@ def _task_session_reads(agent_name: str, task, session_id: str = "") -> _TaskSes
     identity = resolve_task_identity(
         agent_name, task.scope, task.created_by,
         allow_knowledge_rw=task_allows_knowledge_rw(task),
+        cap=getattr(task, "role_cap", "") or "",
     )
     creds_sub = identity.creds_user_sub  # None for agent scope
-    # Platform role of the task's creds user; "" for agent-scope runs.
+    # Platform role of the task's creds user; "" for agent-scope runs, a
+    # member for a run that keeps a capped session's role.
     platform_role = ""
     if creds_sub:
-        platform_role = (task_store.get_user(creds_sub) or {}).get("role") or ""
+        platform_role = roles.MEMBER if identity.role_cap else (
+            (task_store.get_user(creds_sub) or {}).get("role") or "")
 
     # Resolve delegation targets: user-scope filters to the creator's
     # accessible agents; agent-scope keeps all configured targets.
@@ -656,12 +710,40 @@ def _task_session_reads(agent_name: str, task, session_id: str = "") -> _TaskSes
     choices = account_context.session_choices(
         chat_id, creds_sub or "", mount_scope=identity.scope, role=identity.role or "",
         task=True) if choice_scope else {}
+    # The subscription a vendor's event started the run through: its fire's
+    # payload, else (a run started again) the source on the run's row.
+    pin = account_context.run_pin(chat_id, agent_name, account_context.credential_identity(
+        agent_name, creds_sub, mount_scope=identity.scope, role=identity.role or ""),
+        payload=trigger_payload, run_id=getattr(task, "run_id", "") or "")
+    choices, withheld = account_context.pinned_build(pin, choices)
     return _TaskSessionReads(
         identity=identity, platform_role=platform_role, resolved_targets=resolved_targets,
         agent_info=agent_info, is_admin_only=is_admin_only, vis=vis,
         chat_worker=attended_chat_worker(task, creds_sub),
         choice_scope=choice_scope, account_choices=choices,
+        withheld=withheld, fixed=pin.fixed if pin is not None else (),
     )
+
+
+def no_review_line(engine: str) -> str:
+    """The run chat's line when its task's Auto runs on an engine with no
+    reviewer."""
+    return (f"Auto needs an engine with its own review, and {engine} has none. "
+            "Anything that is not clearly safe is refused.")
+
+
+async def _note_no_review(task, session_id: str, engine: str) -> None:
+    """The run's line in its chat: the chat a worker runs in, else the one
+    the run's session was written on before the build."""
+    from services.scheduler import runner
+    from ws import wire_events as wire
+    logger.info("Task %s runs in Auto on %s, which has no reviewer: a call that needs a review "
+                "is refused", getattr(task, "id", "?"), engine)
+    chat_id = getattr(task, "target_chat_id", None) or ""
+    if not chat_id and session_id:
+        chat_id = ((await asyncio.to_thread(task_store.get_chat_by_session, session_id)) or {}).get("id", "")
+    if chat_id:
+        await runner.note_run_chat(chat_id, wire.SUBTYPE_RUN_MODE, no_review_line(engine), "run_mode")
 
 
 def _task_run_settings(agent_name: str, task, execution_path: str,
@@ -731,7 +813,7 @@ async def build_task_agent_config(
     # provenance check on the creator still decides.
     # Every read of the identity — the creator's rows, the delegation
     # targets, the agent row, the visibility mode — in one worker-thread job.
-    reads = await asyncio.to_thread(_task_session_reads, agent_name, task, session_id)
+    reads = await asyncio.to_thread(_task_session_reads, agent_name, task, session_id, trigger_payload)
     identity = reads.identity
     task_username = identity.username
     task_role = identity.role
@@ -763,6 +845,13 @@ async def build_task_agent_config(
     from core.session.session_manager import capabilities_for_path
     _caps = capabilities_for_path(execution_path)
     mcp_format = _caps.mcp_config_format
+    if task_run_mode(task) == AUTO_REVIEW_MODE and AUTO_REVIEW_MODE not in _caps.permission_modes:
+        # The run's engine has no reviewer (another engine was pinned or made
+        # the agent's default since Auto was picked): the run keeps Auto, so
+        # what Auto allows runs and a call that needs a review is refused
+        # (``permission._ToolCall.unattended``), never run unreviewed. Its
+        # chat says so.
+        await _note_no_review(task, session_id, _caps.display_name)
 
     # Resolve the execution target + placement facts BEFORE the MCP config /
     # prompt / path_env below, so device-local MCPs (computer / browser / app
@@ -772,16 +861,17 @@ async def build_task_agent_config(
     _target_user_sub = user_sub_for_creds
     # One decision with the runner's slot (``task_target``): a check's judge
     # mirrors the judged session's placement, or the platform when the check
-    # says so (CHECKS.md), when the guard lets the judge run there; then the
+    # says so, when the guard lets the judge run there; then the
     # task's own machine while it may take the run; then the resolver. An
     # engine that cannot run on a machine (Direct LLM: in-process) places
     # the run on the platform, as the chat builder does.
     chosen = await asyncio.to_thread(task_target, task, identity, agent=agent_name)
-    if not _caps.runtime.supports_remote_execution and not placement.is_local(chosen.target):
+    engine_only = remote_status.engine_place(execution_path)
+    if engine_only and not placement.is_local(chosen.target):
         logger.info("build_task_agent_config: %s resolved to %s, which runs on the "
                     "platform alone; the machine %s is passed over",
                     agent_name, execution_path, chosen.target[:8])
-        chosen = TaskTarget(placement.LOCAL, None, "")
+        chosen = TaskTarget(engine_only, None, "")
     task_target_value = chosen.target
     judge = getattr(task, "judge", None) or None
     # The resolved placement, from one read of the machine row: the kind,
@@ -804,7 +894,6 @@ async def build_task_agent_config(
     from services.remote import machine_away
     target = await machine_away.settled_placement(task_target_value, _target_user_sub, agent_name,
                                                   compute=compute_row)
-    is_remote = target.is_remote
     # A chat worker on its delegator's own computer (``worker_machine_owner``):
     # the placement guard judges it for that person, and the AI account it
     # spends is theirs, never the pool's (the pool's account would land on a
@@ -826,6 +915,8 @@ async def build_task_agent_config(
     if on_owners_computer:
         task_role, task_platform_role, security_username = await asyncio.to_thread(
             _owner_identity, cast("str", machine_owner), agent_name)
+        if identity.role_cap:
+            task_role, task_platform_role = roles.capped(task_role, identity.role_cap), roles.MEMBER
         token_sub = cast("str", machine_owner)
     target_browser = await asyncio.to_thread(
         remote_store.get_target_browser_settings, target,
@@ -845,8 +936,11 @@ async def build_task_agent_config(
     on_personal = target.user_paired and agents_accounts
     owner_kw: dict[str, Any] = {"personal_owner": personal_owner} if on_personal else {}
     if reads.account_choices:
-        # The run's own choice of account per tool (``chat_reload.schedule_for_run``).
+        # The run's own choice of account per tool (``chat_reload.schedule_for_run``),
+        # under the account a vendor's event came from (``account_context.pinned_build``).
         owner_kw["account_choices"] = reads.account_choices
+    if reads.withheld:
+        owner_kw["withheld"] = reads.withheld
     # The agent's MCP set on this placement, read once (the path_env values
     # and the assigned names below).
     agent_mcps = await asyncio.to_thread(
@@ -939,6 +1033,8 @@ async def build_task_agent_config(
     # parent process. Baked into credential_env so Codex TOML stdio MCPs
     # get them too (Codex doesn't inherit parent env to MCPs).
     from core.sandbox import oto_env
+    from services.community import community_persona
+    persona_parts = await asyncio.to_thread(community_persona.parts_word, agent_name)
     credential_env.update(oto_env.build_oto_env(
         agent_name=agent_name,
         username=vis.mount_username,        # MOUNT username ("" for agent scope)
@@ -954,6 +1050,7 @@ async def build_task_agent_config(
         task_type=getattr(task, "task_type", "") or "",
         available_scopes=vis.available_scopes,
         force_config=bool(vis.config_visible and not judge),   # a judge never sees /config
+        persona_parts=persona_parts,
     ))
     multi_value_envs.update(oto_env.OTO_MULTI_VALUE_ENVS)
 
@@ -967,6 +1064,7 @@ async def build_task_agent_config(
     from auth.session_token import mint_session_env
     token_minted_at = mint_session_env(
         credential_env, session_id or "", agent_name, token_sub, external="", role=task_role or "",
+        cap=identity.role_cap,
     )
 
     # A Codex config gets the credential environment written in, after
@@ -990,12 +1088,13 @@ async def build_task_agent_config(
         _knowledge_libraries = ()
     task_security = SecurityContext(
         role=task_role,
+        role_cap=identity.role_cap,
         username=security_username,         # REAL person (attribution/identity)
         agent=agent_name,
         is_admin_agent=is_admin_only,
         placement=target,
         session_scope=vis.mount_scope,
-        # A judge (CHECKS.md) never mounts /config, whatever its creator's
+        # A judge never mounts /config, whatever its creator's
         # tier: it reads the judged work, not the agent's configuration.
         config_visible=bool(vis.config_visible and not judge),
         available_scopes=vis.available_scopes,
@@ -1003,6 +1102,7 @@ async def build_task_agent_config(
         knowledge_rw=identity.knowledge_rw,
         read_only=bool(judge),
         tool_limits=limit_pairs,
+        persona_parts=persona_parts,
     )
 
     # Resolve dynamic MCP context. Pass user_sub + user_role so manifest
@@ -1055,7 +1155,7 @@ async def build_task_agent_config(
     dynamic_contexts = await _with_accounts_block(
         dynamic_contexts or [], agent_name, assigned_mcp_names, user_sub_for_creds or "",
         reads.account_choices, switchable=bool(reads.choice_scope) and not judge,
-        scope=reads.choice_scope, run=True)
+        scope=reads.choice_scope, run=True, fixed=reads.fixed)
 
     # Build system prompt. MOUNT username drives the tree + user-context
     # sections; the real creator identity is rendered from task_security.
@@ -1137,7 +1237,8 @@ async def build_task_agent_config(
         # Scope-sticky: sessions sharing this credential dir must run on
         # ONE account (same key the layer stamps at bind_session).
         sticky_scope=subscription_pool.scope_key_for(task_target_value, str(host_claude_dir), home),
-        agent=agent_name, lane=spender.run_kind(task) is spender.Kind.CHAT_LANE))
+        agent=agent_name, lane=spender.run_kind(task) is spender.Kind.CHAT_LANE,
+        last_step=task_kinds.of(task).judge))
     subscription_id = spent.subscription_id
     task_extra_env.update(spent.env)
 
@@ -1149,11 +1250,10 @@ async def build_task_agent_config(
     # (interactive resume/delegation) and drives the prompt injection +
     # completion watcher; the frontend (TaskRunView) already renders it.
     #
-    # Remote interactive tasks: a task can run interactive on a satellite too
-    # (Claude via transcript forwarding, Codex via rollout forwarding) — but ONLY
-    # when that satellite advertises the interactive_pty capability (else the
-    # pty_open would hang), mirroring the chat gate
-    # (ws/dashboard._resolve_session_interactive).
+    # An interactive task runs on its machine (Claude via transcript forwarding,
+    # Codex via rollout forwarding) only when that machine advertises the
+    # interactive_pty capability (else the pty_open would hang), mirroring the
+    # chat gate (ws/dashboard._resolve_session_interactive).
     # The user_remote (user-scoped only) / admin_remote (all scopes) routing was
     # ALREADY decided by resolve_execution_target above (task_target_value); this
     # only chooses interactive-vs-headless on that resolved target.
@@ -1168,7 +1268,7 @@ async def build_task_agent_config(
         )
     else:
         task_interactive = default_interactive and _caps.runtime.supports_interactive_pty
-    if task_interactive and is_remote:
+    if task_interactive:
         from core.remote.satellite_connection import get_connection_manager
         # The machine that runs it: the compute machine for a compute
         # placement (its target value is the platform's place).
@@ -1222,10 +1322,14 @@ async def build_task_agent_config(
 
 async def build_delivery_security_context(
     agent_name: str, *, user_sub: str | None, role: str, target: str,
-    compute: dict | None = None, tool_limits: tuple = (),
+    compute: dict | None = None, tool_limits: tuple = (), role_cap: str = "",
+    agents_work: bool = False,
 ) -> SecurityContext:
     """SecurityContext for a server-driven one-shot resume of an existing
-    chat session (delegate-result delivery).
+    chat session (delegate-result delivery), marked with ``role_cap`` when
+    the work it runs keeps a capped session's role. ``agents_work``: a chat
+    the agent works in as itself, at the agent's scope with its person
+    present (``delivery_identity._lane_round_person``).
 
     Close/reap deliberately drops a session's persisted security context
     (JWT-replay defense), so a one-shot resume without a rebuilt context
@@ -1245,6 +1349,7 @@ async def build_delivery_security_context(
             user_role=role or "",
             user_sub=user_sub or "",
             scope_override="user" if user_sub else "agent",
+            agents_work=agents_work,
         )
         return username, vis, agent_store.is_admin_only(agent_name)
 
@@ -1260,8 +1365,11 @@ async def build_delivery_security_context(
             for a in _kl_rows)
     except (ImportError, psycopg.Error):
         _knowledge_libraries = ()
+    from services.community import community_persona
+    persona_parts = await asyncio.to_thread(community_persona.parts_word, agent_name)
     return SecurityContext(
-        role=role or roles.MANAGER,
+        role=role,
+        role_cap=role_cap,
         username=username,
         agent=agent_name,
         is_admin_agent=is_admin_agent,
@@ -1271,4 +1379,5 @@ async def build_delivery_security_context(
         available_scopes=vis.available_scopes,
         knowledge_libraries=_knowledge_libraries,
         tool_limits=tool_limits,
+        persona_parts=persona_parts,
     )

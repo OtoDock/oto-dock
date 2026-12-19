@@ -78,8 +78,8 @@ async def _tell(agents: list[str]) -> None:
     names = ", ".join(_label(a) for a in agents)
     await notification_manager.fire_notification(
         title=NOTICE_TITLE,
-        body=(f"After this update a caller on an agent's phone line gets only the tools, "
-              f"folders and knowledge a manager picked, and nothing is picked yet. "
+        body=("After this update, a caller on an agent's phone line gets only the tools, "
+              "folders and knowledge a manager picked. Nothing is picked yet. "
               f"Agents with a phone line for outside callers: {names}. Each agent's "
               "managers were told where to pick."),
         severity="warning", scope="admin", source="platform", source_id="outside-people/first-boot",

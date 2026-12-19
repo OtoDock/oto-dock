@@ -69,8 +69,8 @@ _PROVIDER_TITLE_MODEL = {
     # same treatment as OpenAI's gpt-6-luna and Anthropic's Haiku 5.5, whose
     # adaptive thinking is on by default. generate_title() also requests
     # effort "low" so reasoning-capable title models think minimally.
-    # A change here needs the hosted relay's row first (relay_vendors.py in
-    # otodock-commercial): the relay rejects a model it does not price.
+    # A change here needs the hosted relay's row first (its
+    # relay_vendors.py): the relay rejects a model it does not price.
     "groq": "openai/gpt-oss-120b",
     "openai": "gpt-6-luna",
     "anthropic": "claude-haiku-5-5",
@@ -634,8 +634,13 @@ async def _generate_claimed(chat: dict, provider: str, model: str, api_key: str,
                 answer, usage = await generate_title(content, provider, model, api_key,
                                                      base_url, refused=refused)
             except Exception as e:
-                _note_attempt(False, provider, model,
-                              f"the provider answered an error: {str(e)[:200]}")
+                # The admin reads the reason on the Setup card, which ends it
+                # with a full stop: a refusal of the relay reads as the chat's
+                # sentence without its own, any other error raw.
+                from services.billing import relay_client
+                raw = f"the provider answered an error: {str(e)[:200]}"
+                said = relay_client.relay_refusal_message(e, raw, endpoint_url=base_url)
+                _note_attempt(False, provider, model, raw if said == raw else said.rstrip("."))
                 raise
             spent.append(usage)
             refused = _refusal(answer, reply_sent)

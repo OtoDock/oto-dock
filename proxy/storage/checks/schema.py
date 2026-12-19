@@ -1,4 +1,4 @@
-"""DDL of the checks domain (CHECKS.md, DATABASE-SCHEMA.md).
+"""DDL of the checks domain.
 
 ``agent_checks`` mirrors the check documents on disk (``config/checks/<name>/
 check.json`` for an agent's, ``users/<u>/checks/<name>/`` for a user's) —

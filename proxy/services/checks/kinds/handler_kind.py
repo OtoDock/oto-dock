@@ -1,4 +1,4 @@
-"""The handler kind (CHECKS.md "The handler kind"): an app's server holds
+"""The handler kind: an app's server holds
 the logic and its settings. The platform POSTs the app's handler once,
 synchronously (the verdict is needed within the turn), with a platform
 claim of ``kind: check``, and reads the verdict from the 2xx body. The
@@ -16,7 +16,7 @@ import time
 
 from services.checks import kinds
 from services.checks.render import Verdict, parse_verdict_json
-from storage import db_apps
+from storage.apps import db_apps
 
 logger = logging.getLogger("checks")
 

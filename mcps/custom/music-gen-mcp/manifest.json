@@ -2,7 +2,7 @@
   "name": "music-gen-mcp",
   "label": "Music Generation",
   "description": "AI music and sound-effect generation (ElevenLabs Music & SFX)",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "category": "custom",
   "server": {
     "runtime": "python",
@@ -35,11 +35,21 @@
 
   "tool_arg_paths": {
     "compose_music": {
-      "save_path": { "mode": "write" }
+      "save_path": { "mode": "write", "relative_anchor": "workspace:generated-assets" }
     },
     "sound_effect": {
-      "save_path": { "mode": "write" }
+      "save_path": { "mode": "write", "relative_anchor": "workspace:generated-assets" }
     }
+  },
+  "costs": {
+    "currency": "USD",
+    "provider": "elevenlabs",
+    "rules": [
+      {"tool": "compose_music", "match": {"duration_seconds": {"present": true}}, "amount": 0, "multiply_max": 300, "extra": {"duration_seconds": 0.0025}},
+      {"tool": "compose_music", "amount": 0.075},
+      {"tool": "sound_effect", "match": {"duration_seconds": {"present": true}}, "amount": 0, "multiply_max": 30, "extra": {"duration_seconds": 0.002}},
+      {"tool": "sound_effect", "amount": 0.06}
+    ]
   },
   "skills": [
     {
@@ -51,7 +61,17 @@
     }
   ],
   "permissions": {
-    "default_tier": "standard"
+    "default_tier": "standard",
+    "rules": [
+      {
+        "tool": "compose_music",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "sound_effect",
+        "tier": "sensitive"
+      }
+    ]
   },
   "patched": false,
   "patch_note": null

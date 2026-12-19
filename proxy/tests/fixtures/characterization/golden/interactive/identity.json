@@ -10,7 +10,7 @@
     "sid-task-term",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": "user-admin"
     }
    ]
@@ -44,9 +44,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }
@@ -66,7 +63,7 @@
     "sid-no-owner",
     {
      "per_user_cap": false,
-     "target": "local",
+     "target": "m-stand-in",
      "user_sub": null
     }
    ]
@@ -98,9 +95,6 @@
     "queue": [],
     "ready": false,
     "submitted_once": false,
-    "timers": [
-     "_mark_ready"
-    ],
     "title_armed": true,
     "turn_open": false
    }

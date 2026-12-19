@@ -15,6 +15,7 @@ from collections import deque
 import pytest
 
 from core.session.interactive_session import MIN_TURN_S, InteractiveSession
+from tests._session_state import set_state
 
 pytestmark = pytest.mark.asyncio
 
@@ -68,7 +69,6 @@ def _patch_collaborators(monkeypatch):
         v.clear()
     _Reg.has_pending = False
 
-    from core.session import session_state as _ss
     from services import title_generator as _tg
     from services.notifications import notification_manager as _nm
     from storage import database as _db
@@ -77,7 +77,7 @@ def _patch_collaborators(monkeypatch):
     monkeypatch.setattr(_nm, "broadcast_chat_read", _fake_broadcast_read)
     monkeypatch.setattr(_nm, "fire_ephemeral", _fake_fire_ephemeral)
     monkeypatch.setattr(_tg, "request_chat_title", _fake_request_title)
-    monkeypatch.setattr(_ss, "get_subagent_registry", _fake_get_registry)
+    set_state(monkeypatch, "get_subagent_registry", _fake_get_registry)
     monkeypatch.setattr(_db, "mark_chat_read", _fake_mark_read)
 
 
@@ -110,8 +110,6 @@ def _new_session(*, chat_id="chat-1", on_turn_complete=None, old=True,
     s._title_armed = True
     s._title_timer = None
     s._title_timer_spent = False
-    s._midturn_tail_handle = None
-    s._midturn_tail_task = None
     s._title_chars = 0
     s._title_tools = 0
     s._turn_complete_fired = False
@@ -202,8 +200,8 @@ async def test_min_turn_time_guard():
 async def test_no_chat_id_shape_suppresses_the_ping():
     """An interactive session's chat id is always a real chat — the dashboard's
     or the scheduler's; a meeting spawns headless participants — so nothing is
-    suppressed by an id shape (core-seams phase 4 dropped the dead ``meeting-``
-    guard). The task rule below is the one shape-based exemption."""
+    suppressed by an id shape (there is no ``meeting-`` guard). The task rule
+    below is the one shape-based exemption."""
     s = _new_session(chat_id="meeting-7")
     s._maybe_fire_turn_complete("done", persisted=1)
     await _drain()

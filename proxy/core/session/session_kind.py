@@ -1,5 +1,5 @@
 """The session kinds — who drives a session, and the questions the platform
-asks about that (core-seams phase 4).
+asks about that.
 
 One axis, four carriers, every spelling frozen:
 
@@ -116,7 +116,7 @@ def attended(client_type: str | None) -> bool:
 
 
 def judged(client_type: str | None) -> bool:
-    """Whether the checks evaluator judges this session's turns (CHECKS.md):
+    """Whether the checks evaluator judges this session's turns:
     the dashboard's and the scheduler's; an unrecorded kind is judged."""
     kind = of(client_type)
     return kind.judged if kind is not None else True
@@ -170,18 +170,20 @@ def of_chat(row: dict | None) -> SessionKind:
     return DASHBOARD
 
 
-def driver_source_type(client_type: str | None, row: dict | None) -> str:
+def driver_source_type(client_type: str | None, row: dict | None, *, as_chat: bool) -> str:
     """The pump ``source_type`` for a turn the platform drives INTO a live
     session (a delegate-result wake): the SESSION's kind — the scheduler's
     own session says ``task``, a phone call ``phone``, a dashboard session
     ``chat``. A session whose kind was never recorded takes the row's kind
-    only when that kind is externally driven (a phone chat's pump must stay
-    one the dashboard never attaches to), else the dashboard's spelling —
-    the driver is a person's session until something says otherwise."""
+    only when that kind is externally driven and the row does not run as a
+    person's chat (``as_chat``, the caller's ``visibility.runs_as_chat``: a
+    call's chat once no call holds it is its person's), else the dashboard's
+    spelling — the driver is a person's session until something says
+    otherwise."""
     kind = of(client_type)
     if kind is not None and kind.source_type:
         return kind.source_type
     row_kind = of_chat(row)
-    if row_kind.external_driven:
+    if row_kind.external_driven and not as_chat:
         return row_kind.source_type
     return DASHBOARD.source_type

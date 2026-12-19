@@ -806,7 +806,8 @@ def test_an_agents_folder_that_cannot_be_listed_removes_nothing(agents):
 SETTINGS = (
     "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.attributesFile=/dev/null",
     "core.excludesFile=/dev/null", "attr.tree=refs/otodock/none", "commit.gpgSign=false",
-    "tag.gpgSign=false", "log.showSignature=false", "log.mailmap=false", "mailmap.file=",
+    "tag.gpgSign=false", "log.showSignature=false", "format.pretty=medium", "diff.submodule=short",
+    "log.mailmap=false", "mailmap.file=",
     "mailmap.blob=", "core.pager=cat", "core.editor=true", "core.sshCommand=false", "core.askPass=",
     "credential.helper=", "protocol.allow=never", "gc.autoDetach=false", "init.defaultRefFormat=files",
 )
@@ -904,3 +905,28 @@ def test_only_the_owner_names_the_git_program():
     assert found == set(GIT_NAMERS), (
         "a file names the git program in a command: the server's git has one owner, "
         "services/infra/git_writer.py")
+
+
+def test_the_versions_of_a_file_are_read_in_two_calls(folder, tmp_path, monkeypatch):
+    """Newest first, a plain file's alone, each within the cap, and two git
+    calls whatever the number of commits."""
+    git_writer.init_if_missing(folder)
+    (folder / "notes.md").write_text("other\n")
+    git_writer.commit_paths(folder, [folder / "notes.md"], "other")
+    for n in range(1, 6):
+        (folder / "agent.md").write_text("x" * (40 if n == 3 else 1) + f" {n}\n")
+        git_writer.commit_paths(folder, [folder / "agent.md"], f"v{n}")
+    (folder / "agent.md").unlink()
+    (folder / "agent.md").symlink_to(tmp_path / "elsewhere.md")
+    git_writer.commit_paths(folder, [folder / "agent.md"], "a link")
+    calls: list[tuple] = []
+    real = git_writer._git
+
+    def counted(store, *args, **kw):
+        calls.append(args[:1])
+        return real(store, *args, **kw)
+    monkeypatch.setattr(git_writer, "_git", counted)
+    assert git_writer.file_versions(folder, "agent.md", 10, max_bytes=20) == [b"x 5\n", b"x 4\n", b"x 2\n", b"x 1\n"]
+    assert calls == [("log",), ("cat-file",)]
+    assert git_writer.file_versions(folder, "agent.md", 2) == [b"x 5\n"]     # the link is left out
+    assert git_writer.file_versions(folder, "../agent.md", 10) == []

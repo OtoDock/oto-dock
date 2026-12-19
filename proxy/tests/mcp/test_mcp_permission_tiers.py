@@ -385,15 +385,13 @@ class TestCriticalIsThePlatformsOwn:
         assert mcp_permissions._is_bundled(m) is bundled
         assert (m.permissions.default_tier == "critical") is bundled
 
-    def test_the_bundled_manifests_that_use_it_are_all_under_custom(self):
-        import json
-        users = sorted(
-            p.parent.name for p in (config.MCPS_DIR / "custom").glob("*/manifest.json")
-            if '"critical"' in p.read_text())
-        assert users == ["agent-config-mcp", "checks-mcp"]
-        for name in users:
-            perms = json.loads((config.MCPS_DIR / "custom" / name / "manifest.json").read_text())
-            assert "critical" in {r["tier"] for r in perms["permissions"]["rules"]}
+    def test_no_bundled_manifest_declares_it(self):
+        # The tools that change the agent's own setup only propose a card a
+        # person presses: none asks at this tier. The parser still keeps it
+        # for a manifest under custom (above).
+        users = sorted(p.parent.name for p in config.MCPS_DIR.glob("*/*/manifest.json")
+                       if '"critical"' in p.read_text())
+        assert users == []
 
 
 # ---------------------------------------------------------------------------
@@ -447,9 +445,9 @@ class TestTierDecision:
 # ---------------------------------------------------------------------------
 #
 # Codex names MCP tools for its PreToolUse hook with the server key sanitized
-# (``meetings-mcp`` → ``meetings_mcp``). Observed live 2026-09-09: a Codex
-# meeting participant's ``mcp__meetings_mcp__direct_to`` missed the manifest's
-# ``open`` rule, fell to the default tier and parked the meeting on a
+# (``meetings-mcp`` → ``meetings_mcp``). Unmapped, a Codex meeting
+# participant's ``mcp__meetings_mcp__direct_to`` misses the manifest's
+# ``open`` rule, falls to the default tier and parks the meeting on a
 # permission card in acceptEdits mode.
 
 

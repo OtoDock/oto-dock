@@ -8,6 +8,7 @@ import logging
 import pytest
 
 from core import concurrency
+from core.session import session_state
 
 # --- the reapers -------------------------------------------------------------
 
@@ -25,7 +26,7 @@ async def test_a_close_that_raises_still_releases_the_slot_and_the_seat(released
     async def boom(sid):
         raise RuntimeError("close failed")
     with caplog.at_level(logging.ERROR):
-        await concurrency.reap_session("sid-a", boom)
+        await session_state.reap("sid-a", boom)
     assert released == {"slot": ["sid-a"], "seat": ["sid-a"]}
     assert "the close failed" in caplog.text
 
@@ -39,7 +40,7 @@ async def test_a_slot_release_that_raises_still_releases_the_seat(released, monk
     async def ok(sid):
         return None
     with pytest.raises(RuntimeError):
-        await concurrency.reap_session("sid-b", ok)
+        await session_state.reap("sid-b", ok)
     assert released["seat"] == ["sid-b"]
 
 
@@ -47,7 +48,7 @@ async def test_a_slot_release_that_raises_still_releases_the_seat(released, monk
 async def test_a_cancelled_reaper_still_releases(released):
     async def hang(sid):
         await asyncio.sleep(3600)
-    task = asyncio.create_task(concurrency.reap_session("sid-c", hang))
+    task = asyncio.create_task(session_state.reap("sid-c", hang))
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

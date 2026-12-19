@@ -1,4 +1,4 @@
-"""A confirmation of the person at the keyboard (SHARING.md "The confirm").
+"""A confirmation of the person at the keyboard.
 
 The routes that open an exfiltration channel — an external link, its
 Buttons switch — re-verify the account password on the already-authed
@@ -91,7 +91,7 @@ async def confirm_human(u, *, password: str = "", confirm_token: str = "") -> No
     if confirm_token:
         if consume_confirm_token(confirm_token, u.sub):
             return
-        raise HTTPException(401, "The confirmation expired — try again")
+        raise HTTPException(401, "The confirmation expired. Try again.")
     from storage.identity import webauthn_store
     creds = await asyncio.to_thread(webauthn_store.list_credentials, u.sub)
     if creds:

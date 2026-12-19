@@ -17,7 +17,7 @@ write paths whose bytes are produced OUTSIDE the ``file_changed`` applier.
 Isolation
 ---------
 Per-user / per-role isolation is enforced per target session via
-``core/remote/file_sync.py::should_sync_to_target`` — the SAME push-direction predicate
+``core/remote/sync/policy.py::should_sync_to_target`` — the SAME push-direction predicate
 ``compute_manifest`` applies at session start. A user-paired (or agent-scope)
 session only receives ``users/{own}`` + shared paths, never another user's data;
 a non-owner session never receives ``config/``. This is exactly what makes routing
@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import cast
 
 import config
-from core import layout, placement
+from core import layout
 from core.background import spawn
 from services.infra import safe_fs
 from services.infra.path_confinement import PathOutsideRoot, normalize_rel_path
@@ -69,19 +69,34 @@ logger = logging.getLogger("otodock.workspace-fanout")
 # (machine, agent) → (expires, identity or None): who an idle machine is for
 # an agent (``idle_connected_targets``), kept this long.
 _IDLE_IDENTITY_S = 5.0
+
+# The agents whose folder is a link, told once per process (``_source_refused``).
+_linked_told: set[str] = set()
+
+
+def _source_refused(agent_slug: str, rel_path: str, exc: BaseException) -> None:
+    """The log of a copy whose source was refused: for an agent whose folder
+    is a link, the one sentence, once per agent and process (every write of
+    that agent meets it, and no person waits on this line)."""
+    from core import agent_folder
+    if config.is_safe_agent_name(agent_slug) and agent_folder.is_link(agent_slug):
+        if agent_slug not in _linked_told:
+            _linked_told.add(agent_slug)
+            logger.warning("fan_out_write %s: %s", agent_slug, agent_folder.LINKED_FOLDER)
+        return
+    logger.warning("fan_out_write %s/%s: source refused (%s)", agent_slug, rel_path, type(exc).__name__)
 _idle_identities: dict[tuple[str, str], tuple[float, tuple[str | None, str] | None]] = {}
 
 
 def _interactive_remote_sessions(agent_slug: str) -> list[tuple[str, str, str, str]]:
-    """``(session_id, machine_id, username, role)`` for alive REMOTE interactive
-    (PTY) sessions of this agent. TUI sessions live in their own registry
-    (``core/session/interactive_session``), not the remote layer's — without
-    them a machine running only a terminal session looked IDLE to both the
-    fan-out and the fingerprint sweep, so the sweep merged every 60 s against
-    a tree the live session was actively mutating (and scrubbed files the
-    session had just written), while live pushes skipped the machine entirely.
-    Local PTY sessions (``is_remote`` false) run on the platform tree itself
-    — nothing to push, excluded like local headless sessions."""
+    """``(session_id, machine_id, username, role)`` for this agent's alive
+    terminals on a machine with its own copy of the tree. Terminals live in
+    their own registry (``core/session/interactive_session``), not the remote
+    layer's: without them a machine running only a terminal looked idle to
+    both the fan-out and the fingerprint sweep, so the sweep merged every
+    60 s against a tree the live session was changing, while live pushes
+    skipped the machine. A terminal on a compute machine that shares the
+    platform's folders writes the platform's tree itself: nothing to push."""
     try:
         from core.session import interactive_session as _isess
     except ImportError:
@@ -90,8 +105,7 @@ def _interactive_remote_sessions(agent_slug: str) -> list[tuple[str, str, str, s
     compute = _shared_compute_machine_ids()
     for sid, s in list(getattr(_isess, "_sessions", {}).items()):
         try:
-            if (s.agent_name == agent_slug and s.alive and not placement.is_local(s.target)
-                    and s.target not in compute):
+            if s.agent_name == agent_slug and s.alive and s.target not in compute:
                 out.append((sid, s.target, s.username or "", s.role or ""))
         except AttributeError:
             continue
@@ -405,6 +419,7 @@ async def fan_out_write(
     origin_user_sub: str = "", only_machine_id: str | None = None,
     marked: dict[str, tuple[int, int]] | None = None,
     holds_turns: bool | None = None,
+    person: str = "",
 ) -> None:
     """Hand the file at ``rel_path`` to every OTHER machine running
     ``agent_slug`` that is allowed to receive it (``only_machine_id``: to
@@ -422,7 +437,10 @@ async def fan_out_write(
     ``holds_turns``: whether a turn on a target waits for this file (the
     turn barrier). A write a person or a platform tool made does (the
     default with ``include_idle``), a fan-out that started on a machine does
-    not."""
+    not.
+
+    ``person``: whose save it is (a user sub, ``origin_user_sub`` when not
+    given), told when it cannot reach a machine."""
     handed: list[str] = []
     try:
         handed = await _fan_out_write(
@@ -431,6 +449,7 @@ async def fan_out_write(
             transfer_id=transfer_id, origin_user_sub=origin_user_sub,
             only_machine_id=only_machine_id,
             holds_turns=include_idle if holds_turns is None else holds_turns,
+            person=person or origin_user_sub,
         )
     except Exception:  # noqa: BLE001  # the fan-out is best effort: the write stands, the next merge settles
         logger.warning("fan_out_write %s/%s failed", agent_slug, rel_path, exc_info=True)
@@ -446,7 +465,7 @@ async def _fan_out_write(
     agent_slug: str, rel_path: str, source: bytes | Path, *,
     exclude_machine_id: str | None, include_idle: bool,
     transfer_kind: str, transfer_id: str | None,
-    origin_user_sub: str, only_machine_id: str | None, holds_turns: bool,
+    origin_user_sub: str, only_machine_id: str | None, holds_turns: bool, person: str,
 ) -> list[str]:
     """``fan_out_write``'s body; returns the machines the name was handed to.
 
@@ -503,10 +522,7 @@ async def _fan_out_write(
         if from_path and safe_fs.rel_under(cast("Path", source), config.AGENTS_DIR) != rel:
             raise safe_fs.EscapeRefused(errno.EXDEV, "not the platform copy", str(source))
     except (OSError, PathOutsideRoot) as exc:
-        logger.warning(
-            "fan_out_write %s/%s: source refused (%s)", agent_slug, rel_path,
-            type(exc).__name__,
-        )
+        _source_refused(agent_slug, rel_path, exc)
         await _empty_terminal(0)
         return []
     size = 0
@@ -520,10 +536,7 @@ async def _fan_out_write(
             if not stat.S_ISREG(st.st_mode):
                 raise safe_fs.EscapeRefused(errno.EINVAL, "not a regular file", rel)
         except OSError as exc:
-            logger.warning(
-                "fan_out_write %s/%s: source refused (%s)", agent_slug, rel_path,
-                type(exc).__name__,
-            )
+            _source_refused(agent_slug, rel_path, exc)
             await _empty_terminal(0)
             return []
         size = st.st_size
@@ -542,7 +555,7 @@ async def _fan_out_write(
     for mid in machines:
         asked = machine_push_lane.mark(
             mid, agent_slug, rel_path, holds_turns=holds_turns,
-            transfer=(tid, size) if tid else None)
+            transfer=(tid, size) if tid else None, person=person)
     if only_machine_id is not None and machines:
         # The machine that asked: its copy is waited for while it moves.
         await machine_push_lane.settled(only_machine_id, agent_slug, upto=asked,
@@ -559,7 +572,7 @@ async def drain_fan_outs(timeout: float = 30.0) -> bool:
 
 async def fan_out_delete(
     agent_slug: str, rel_path: str, *,
-    exclude_machine_id: str | None = None, include_idle: bool = False,
+    exclude_machine_id: str | None = None, include_idle: bool = False, kept: str = "",
 ) -> None:
     """Hand a delete of ``rel_path`` to every OTHER machine running
     ``agent_slug`` that is allowed to receive it. Never waits for a machine
@@ -573,6 +586,8 @@ async def fan_out_delete(
     The lane sends the same ``file_push`` / ``action: "delete"`` envelope the
     dashboard file-API delete has always used (``path_kind`` defaults to
     ``agent_tree`` on the satellite) and drops the machine's merge base.
+    ``kept``: the hash of the copy a person's delete put into the Recover bin,
+    which the delete may also find there.
     """
     try:
         shared_only = await shared_only_of(agent_slug, rel_path)
@@ -586,7 +601,7 @@ async def fan_out_delete(
                 machines = list(set(machines) | set(idle))
         from core.remote import machine_push_lane
         for mid in machines:
-            machine_push_lane.mark(mid, agent_slug, rel_path, deleted=True)
+            machine_push_lane.mark(mid, agent_slug, rel_path, deleted=True, kept=kept)
     except Exception as e:  # noqa: BLE001  # the delete's fan-out is best effort: the tombstone settles it
         logger.warning("fan_out_delete %s failed: %s", rel_path, e)
 
@@ -705,12 +720,12 @@ async def propagate_write(
     goes through ``hook_file_written`` instead: ``push_back`` and its
     fan-out on a remote session, nothing to fan out on a local one.
 
-    Deliberately NO conflict-detect / recover-bin: by the time these callers run,
-    the pre-overwrite bytes are already gone (there is no proxy-side pre-write
-    hook), so loser attribution is unrecoverable. Last-writer-wins still converges
-    because the global lock serializes this against every other platform writer.
-    Conflict detection + recovery stays on the ``file_changed`` path
-    (``core/remote/satellite_connection.py``) — the only writer that pre-captures.
+    No conflict detection of its own: last-writer-wins converges because the
+    global lock serializes this against every other platform writer. The WOPI
+    save's ``precheck`` is where a save is refused or, for the editor's
+    Overwrite, keeps the version it replaces in the Recover bin first
+    (``api/media/wopi_files.py``). Conflict detection between machines stays
+    on the ``file_changed`` path (``core/remote/satellite_connection.py``).
 
     The save answers once its bytes are stored: a machine that stalls (its
     socket drops only after 30 s) would otherwise make Collabora's upload
@@ -744,13 +759,12 @@ async def propagate_write(
             return False
         await _atomic_write_agent_file(agent_slug, rel_path, content)
         # Versioned-sync bookkeeping: the path is live again (retire any tombstone)
-        # and ``writer`` (the editing user's slug, if known) becomes its author for
-        # cross-user conflict attribution. Best-effort.
+        # and ``writer`` (the editing user's slug) becomes its author, none when no
+        # person is known. Best-effort.
         try:
             from storage.files import file_author_store, file_tombstones_store
             await asyncio.to_thread(file_tombstones_store.drop, agent_slug, rel_path)
-            if writer:
-                await asyncio.to_thread(file_author_store.record, agent_slug, rel_path, writer)
+            await asyncio.to_thread(file_author_store.record, agent_slug, rel_path, writer or "")
         except Exception:  # noqa: BLE001  # a landed save's bookkeeping must not fail the save
             logger.warning("the bookkeeping of a save of %s/%s failed", agent_slug, rel_path,
                            exc_info=True)

@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '../../api/auth'
-import MarkdownContent from '../chat/MarkdownContent'
+import MarkdownContent from '../chat/markdown/MarkdownContent'
 import AppFrame from '../apps/AppFrame'
 import AppApprovalCard from '../apps/AppApprovalCard'
 import { useChatStore } from '../../store/chatStore'
@@ -12,6 +12,7 @@ import { LANE_STATUS, laneStatusOf, type LaneStatus } from '../../lib/status/cha
 import { appNeedsApproval } from '../apps/AppApprovalCard.helpers'
 import { apiJson, withMessage } from '../../lib/http/apiJson'
 import { CARD } from '../ui/classes'
+import Fold from '../ui/Fold'
 
 // The Dock — the chat's unified panel surface, opened from the composer's
 // dock toggle. Panels compose by what the anchor chat carries:
@@ -21,10 +22,10 @@ import { CARD } from '../ui/classes'
 //     below at content height — ONE page scroll;
 //   - any chat with a chat-scoped pin: that dashboard, full-panel;
 //   - both: lanes on top with the chat app under them, project app below.
-// The lane section itself is TWO stacked blocks (operator ask — the board
-// rows used to interleave between the orchestrator card and the live cards):
-// the LIVE block first (orchestrator card + live lane cards, the official
-// lane representation), then the BOARD block as its own section (goal, the
+// The lane section itself is TWO stacked blocks (the board rows never
+// interleave between the orchestrator card and the live cards): the LIVE
+// block first (orchestrator card + live lane cards, the official lane
+// representation), then the BOARD block as its own section (goal, the
 // board's ## Lanes rows with checkboxes, Decisions/Hand-offs, collapsible
 // full document). Lane liveness joins `chatStore` (the same `chat_status`
 // WS feed the sidebar rides) so the generating pulse is instant between the
@@ -55,6 +56,10 @@ interface Props {
   onSelectChat: (chatId: string) => void
   onClose: () => void
   onSendPrompt?: (app: PinnedApp, action: { id: string; label: string; prompt: string }, args: unknown) => Promise<{ status: string; reason?: string }>
+  /** The chat dock's header stands back for a handle while the docked app
+      has the focus on a short screen (`useDockedAppFocus`). */
+  folded?: boolean
+  onUnfold?: () => void
 }
 
 interface TreeNode {
@@ -142,7 +147,7 @@ function AppPanel({ app, fallbackAgent, onSendPrompt, projectLanes, testId, auto
       {/* Docked (autoHeight) panels drop the horizontal inset: the column
           wrapper already carries the page padding, and the extra 8px made the
           dashboard sit visibly narrower than the lane cards above it
-          (operator ask — align the edges, especially on mobile). */}
+          (the edges align, especially on mobile). */}
       <div className={autoHeight ? 'py-2' : 'flex-1 min-h-0 p-2'}>
         <AppFrame app={app} agent={appAgent} onSendPrompt={onSendPrompt} projectLanes={projectLanes} autoHeight={autoHeight} />
       </div>
@@ -151,7 +156,7 @@ function AppPanel({ app, fallbackAgent, onSendPrompt, projectLanes, testId, auto
 }
 
 export default function ProjectsOverlay({
-  agent, chatId, isProjectChat, pins, onSelectChat, onClose, onSendPrompt,
+  agent, chatId, isProjectChat, pins, onSelectChat, onClose, onSendPrompt, folded = false, onUnfold,
 }: Props) {
   const { data: graph } = useQuery({
     queryKey: ['chat-project', chatId],
@@ -215,11 +220,14 @@ export default function ProjectsOverlay({
     ?? roundChats.find((c) => c.delegate_role === 'orchestrator')
 
   // The `project_lanes` feed rows a docked dashboard may subscribe to — the
-  // viewer's own /project slice with the WS-live status merged in.
+  // viewer's own /project slice with the WS-live status merged in, and the
+  // project's title from the board this viewer reads ("" with none).
   const laneFeedRows = useMemo(
-    () => (graph ? chats.map((c) => ({ ...c, status: laneStatusOf(byChat[c.id]?.status, c.status) })) : undefined),
+    () => (graph
+      ? chats.map((c) => ({ ...c, status: laneStatusOf(byChat[c.id]?.status, c.status), project_title: board?.title ?? '' }))
+      : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [graph, byChat],
+    [graph, byChat, board],
   )
 
   // The LIVE block's lanes = the current round's worker chats; the board's
@@ -260,6 +268,18 @@ export default function ProjectsOverlay({
   if (!isProjectChat) {
     return (
       <div className="flex-1 min-h-0 flex flex-col bg-surface-page pt-14" data-testid="projects-overlay">
+        <Fold folded={folded} standIn={(
+          <button
+            type="button"
+            onClick={() => onUnfold?.()}
+            data-testid="dock-header-handle"
+            aria-label={chatApp?.title || chatApp?.slug || 'Chat dock'}
+            title="Show the dock's header"
+            className="flex h-7 w-full shrink-0 items-center justify-center border-b border-subtle transition-colors hover:bg-surface-hover"
+          >
+            <span aria-hidden="true" className="h-1 w-10 rounded-full border-2 border-strong" />
+          </button>
+        )}>
         <div className="flex items-center justify-between px-4 py-1">
           <h2 className="text-sm font-semibold text-primary truncate">
             {chatApp?.title || chatApp?.slug || 'Chat dock'}
@@ -274,6 +294,7 @@ export default function ProjectsOverlay({
             </svg>
           </button>
         </div>
+        </Fold>
         {filePinsSection ? (
           // With file pins the chat dock becomes a page scroll: the app (if
           // any) at content height on top, the pinned files below.
@@ -325,9 +346,9 @@ export default function ProjectsOverlay({
 
   // ── Project dock: pinned project app (primary) beside the lane cards ─────
   const lanesPanel = (
-    // Full-bleed at a flat px-2 (operator ask, 2026-08-13): dashboards use
-    // the whole tab width on desktop, matching the standing-apps tab's p-2
-    // frame — the lanes widen with them so the page keeps one aligned edge.
+    // Full-bleed at a flat px-2: dashboards use the whole tab width on
+    // desktop, matching the standing-apps tab's p-2 frame — the lanes widen
+    // with them so the page keeps one aligned edge.
     <div className="px-2 pt-14 pb-3">
       {/* Header */}
       <div className="flex items-center justify-between mb-1">
@@ -494,8 +515,8 @@ export default function ProjectsOverlay({
     <div className="flex-1 min-h-0 bg-surface-page overflow-y-auto" data-testid="projects-overlay">
       {lanesPanel}
       {/* Same full-bleed px-2 inset as the lanes — the platform section and
-          the dashboard read as one page, edges aligned on every breakpoint
-          (operator ask; full width 2026-08-13). */}
+          the dashboard read as one page, edges aligned on every
+          breakpoint. */}
       <div className="px-2 pb-8">
         <div className="border-t border-subtle mb-3" />
         <AppPanel key={projectApp.id} app={projectApp} fallbackAgent={agent} onSendPrompt={onSendPrompt} projectLanes={laneFeedRows} testId="dock-project-app" autoHeight />

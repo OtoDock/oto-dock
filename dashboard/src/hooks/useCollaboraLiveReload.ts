@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { onFileUpdate, type FileUpdate } from '../lib/fileUpdates'
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { matchesFile, onFileUpdate, type FileUpdate } from '../lib/fileUpdates'
 import { isRecord } from '../lib/json/guards'
 
 interface Args {
@@ -12,6 +12,9 @@ interface Args {
   relPath?: string
   // Actually reload the frame (a new load of the editor).
   reload: () => void
+  // True while the document's bar shows (a refused save, `useDocumentChanged`):
+  // the editor then reloads only by the person's own choice.
+  holdRef?: MutableRefObject<boolean>
 }
 
 /**
@@ -35,7 +38,7 @@ interface Args {
  * doc's live dirty state, which the document pane reads to save unsaved
  * edits (Action_Save) before it leaves a document.
  */
-export function useCollaboraLiveReload({ fileId, agentSlug, relPath, reload }: Args) {
+export function useCollaboraLiveReload({ fileId, agentSlug, relPath, reload, holdRef }: Args) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const modifiedRef = useRef(false)
   const [reloadAvailable, setReloadAvailable] = useState(false)
@@ -83,12 +86,7 @@ export function useCollaboraLiveReload({ fileId, agentSlug, relPath, reload }: A
   }, [])
 
   const matches = useCallback(
-    (u: FileUpdate) => {
-      if (fileId && u.file_id) return u.file_id === fileId
-      if (agentSlug && relPath && u.agent_slug && u.rel_path)
-        return u.agent_slug === agentSlug && u.rel_path === relPath
-      return false
-    },
+    (u: FileUpdate) => matchesFile(u, { fileId, agentSlug, relPath }),
     [fileId, agentSlug, relPath],
   )
 
@@ -96,13 +94,15 @@ export function useCollaboraLiveReload({ fileId, agentSlug, relPath, reload }: A
     return onFileUpdate((u) => {
       if (!matches(u)) return
       if (u.source === 'collabora') return // already live-merged into this session
-      if (modifiedRef.current) {
-        setReloadAvailable(true) // unsaved edits — never clobber
+      // Unsaved edits, or a refused save (Collabora then reports the
+      // document unmodified): never clobber.
+      if (modifiedRef.current || holdRef?.current) {
+        setReloadAvailable(true)
       } else {
         reload()
       }
     })
-  }, [matches, reload])
+  }, [matches, reload, holdRef])
 
   const doReload = useCallback(() => {
     setReloadAvailable(false)
@@ -110,5 +110,9 @@ export function useCollaboraLiveReload({ fileId, agentSlug, relPath, reload }: A
     reload()
   }, [reload])
 
-  return { iframeRef, reloadAvailable, doReload, modifiedRef }
+  // The person's own version landed over the change (the editor's
+  // Overwrite): nothing is offered any more.
+  const clearReload = useCallback(() => setReloadAvailable(false), [])
+
+  return { iframeRef, reloadAvailable, doReload, clearReload, modifiedRef }
 }

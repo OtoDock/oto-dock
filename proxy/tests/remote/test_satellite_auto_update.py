@@ -16,6 +16,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from services.notifications import connections
+
+
+def _acknowledged() -> asyncio.Future:
+    """What every program at the floor sends when it read an update's push."""
+    fut = asyncio.get_running_loop().create_future()
+    fut.set_result("9.9.9")
+    return fut
+
 
 def test_tarball_ships_all_subpackages_and_no_tests_or_venv():
     """The package is split into subpackages (transport/ sessions/ terminal/
@@ -40,6 +49,11 @@ def test_tarball_ships_all_subpackages_and_no_tests_or_venv():
         "satellite/transport/ws_client.py",
         "satellite/sessions/__init__.py",
         "satellite/sessions/session_manager.py",
+        "satellite/sessions/host_paths.py",
+        "satellite/sessions/mcp_sync.py",
+        "satellite/sessions/file_channel.py",
+        "satellite/sessions/terminals.py",
+        "satellite/sessions/session_resume.py",
         "satellite/sessions/mcp_interceptor.py",
         "satellite/terminal/__init__.py",
         "satellite/terminal/otodock_cli.py",
@@ -54,6 +68,22 @@ def test_tarball_ships_all_subpackages_and_no_tests_or_venv():
 
     leaked = [m for m in members if "/tests/" in m or "/venv/" in m]
     assert not leaked, f"tarball leaked non-shipping files: {leaked}"
+
+
+def test_the_platforms_package_passes_the_programs_own_unpack(tmp_path):
+    """A computer on this program refuses a package with a link, more than
+    PROGRAM_MAX_MEMBERS members or more than PROGRAM_MAX_BYTES: the package
+    the platform builds unpacks with the program's own rule, with room to
+    spare, so a release cannot ship one its computers refuse."""
+    from api.remote.satellite_package import _build_satellite_tarball
+    from satellite.host import auth_paths
+    with tarfile.open(fileobj=io.BytesIO(_build_satellite_tarball()), mode="r:gz") as tar:
+        members = tar.getmembers()
+    with tarfile.open(fileobj=io.BytesIO(_build_satellite_tarball()), mode="r:gz") as tar:
+        auth_paths.unpack_tarball(tar, tmp_path, program=True)
+    assert (tmp_path / "satellite" / "__main__.py").is_file()
+    assert len(members) <= auth_paths.PROGRAM_MAX_MEMBERS // 4
+    assert sum(m.size for m in members if m.isreg()) <= auth_paths.PROGRAM_MAX_BYTES // 4
 
 
 def test_tarball_hash_cached_and_recomputed_on_source_change(tmp_path, monkeypatch):
@@ -218,7 +248,7 @@ async def test_push_machine_event_enqueues_to_all_user_connections(monkeypatch):
     # Two queues for the same user (two tabs).
     q1 = _asyncio.Queue(maxsize=8)
     q2 = _asyncio.Queue(maxsize=8)
-    notification_manager._user_connections.clear()
+    connections._user_connections.clear()
     notification_manager.register_user_connection("owner-sub-1", "conn-A", q1)
     notification_manager.register_user_connection("owner-sub-1", "conn-B", q2)
 
@@ -268,7 +298,7 @@ def link_rig(monkeypatch):
     monkeypatch.setattr(share_store, "members_of_agents",
                         lambda agents: {"member-3"} if agents == ["alpha"] else set())
     queues = {}
-    notification_manager._user_connections.clear()
+    connections._user_connections.clear()
     for sub, conn in (("owner-1", "A"), ("owner-1", "B"), ("admin-1", "C"),
                       ("member-3", "D"), ("stranger-4", "E"), ("creator-2", "F")):
         queues[conn] = _asyncio.Queue(maxsize=8)
@@ -276,7 +306,7 @@ def link_rig(monkeypatch):
     sat_ws._link_pushes.clear()
     yield SimpleNamespace(sat_ws=sat_ws, queues=queues, rows=rows)
     sat_ws._link_pushes.clear()
-    notification_manager._user_connections.clear()
+    connections._user_connections.clear()
 
 
 async def _link_frames_settled(sat_ws) -> None:
@@ -393,7 +423,7 @@ async def test_broadcast_satellite_updating_event_shape(monkeypatch):
     from ws import satellite as sat_ws
 
     q = _asyncio.Queue(maxsize=4)
-    notification_manager._user_connections.clear()
+    connections._user_connections.clear()
     notification_manager.register_user_connection("owner-sub", "c", q)
     monkeypatch.setattr(
         "storage.database.list_users", lambda: [],
@@ -419,7 +449,7 @@ def test_satellite_dir_anchor_resolves_to_repo_satellite():
     """Regression: an api/ subpackage move once left _SATELLITE_DIR pointing at
     proxy/satellite (absent), silently breaking the tarball builder and every
     real satellite install/auto-update (FileNotFoundError). Pin the anchor to
-    the repo-root satellite/ package so any future move of remote_machines.py
+    the repo-root satellite/ package so any future move of satellite_package.py
     fails loudly HERE (with a clear message) instead of at tarball-build time.
     """
     from api.remote import remote_machines as rm
@@ -563,11 +593,11 @@ async def test_broadcast_update_failed_carries_attempts_and_pause(monkeypatch):
     from ws import satellite as sat_ws
 
     q = _asyncio.Queue(maxsize=4)
-    notification_manager._user_connections.clear()
+    connections._user_connections.clear()
     notification_manager.register_user_connection("owner-sub", "c", q)
     monkeypatch.setattr("storage.database.list_users", lambda: [])
     try:
-        machine = {"registered_by": "owner-sub", "name": "Tower"}
+        machine = {"registered_by": "owner-sub", "name": "Tower", "pairing_scope": "user"}
         await sat_ws._broadcast_satellite_update_failed(
             "m-1", machine, error="Update to 0.9.1 failed; rolled back.",
             rolled_back_to="0.9.0", attempts=2, paused=True,
@@ -577,6 +607,8 @@ async def test_broadcast_update_failed_carries_attempts_and_pause(monkeypatch):
         assert ev["rolled_back_to"] == "0.9.0"
         assert ev["attempts"] == 2
         assert ev["auto_update_paused"] is True
+        # A person's own computer: the banner sends its user to their Settings.
+        assert ev["personal"] is True
         # Defaults: a first rollback is attempt 1, not paused.
         await sat_ws._broadcast_satellite_update_failed(
             "m-1", machine, error="e", rolled_back_to="0.9.0",
@@ -615,6 +647,9 @@ async def test_update_now_online_push_registers_the_target(monkeypatch):
         def get_connection(self, mid):
             return _Conn()
 
+        def expect_update_ack(self, mid):
+            return _acknowledged()
+
     async def _no_broadcast(*a, **k):
         return None
 
@@ -629,6 +664,8 @@ async def test_update_now_online_push_registers_the_target(monkeypatch):
         assert out == {"ok": True, "queued": False, "pushed_now": True}
         assert sent and sent[0]["type"] == "update_required"
         assert sent[0]["target_version"] == "9.9.9"
+        for _ in range(5):          # counted once the acknowledgement is read
+            await asyncio.sleep(0)
         assert sat_ws._pending_pushed_updates.get("m-now") == "9.9.9"
     finally:
         sat_ws._pending_pushed_updates.pop("m-now", None)
@@ -682,7 +719,6 @@ async def test_update_now_counts_an_acknowledging_satellite_once_it_read_the_pus
     monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "sha"))
     monkeypatch.setattr(sat_ws, "_broadcast_satellite_updating", _no_broadcast)
     monkeypatch.setattr(sat_ws, "SATELLITE_VERSION_LATEST", "9.9.9")
-    monkeypatch.setattr(sat_ws, "UPDATE_ACK_SATELLITE_VERSION", "1.0.0")
     monkeypatch.setattr(sat_ws, "_UPDATE_ACK_WAIT_S", 0.1)
     sat_ws._pending_pushed_updates.pop("m-ack", None)
     try:
@@ -740,6 +776,9 @@ def _plaintext_update_now_stubs(monkeypatch, *, connected: bool, conn_caps: dict
         def get_connection(self, mid):
             return _Conn() if connected else None
 
+        def expect_update_ack(self, mid):
+            return _acknowledged()
+
     async def _broadcast(*a, **k):
         seen["broadcast"].append(a)
 
@@ -753,6 +792,8 @@ def _plaintext_update_now_stubs(monkeypatch, *, connected: bool, conn_caps: dict
     monkeypatch.setattr(rm, "_require_satellite_source", lambda: None)
     monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "sha"))
     monkeypatch.setattr(rm, "run_db", _run_db)
+    from api.remote import machine_settings
+    monkeypatch.setattr(machine_settings, "run_db", _run_db)
     monkeypatch.setattr(sat_ws, "_broadcast_satellite_updating", _broadcast)
     monkeypatch.setattr(sat_ws, "SATELLITE_VERSION_LATEST", "9.9.9")
     return rm, sat_ws, seen
@@ -860,6 +901,9 @@ def press(monkeypatch):
         def get_connection(self, mid):
             return state["conn"] if state["connected"] else None
 
+        def expect_update_ack(self, mid):
+            return _acknowledged()
+
     cm = _CM()
 
     async def _broadcast(*a, **k):
@@ -875,9 +919,10 @@ def press(monkeypatch):
     monkeypatch.setattr(rm, "_require_satellite_source", lambda: None)
     monkeypatch.setattr(rm, "get_satellite_tarball_with_hash", lambda: (b"tar", "sha"))
     monkeypatch.setattr(rm, "run_db", _run_db)
+    from api.remote import machine_settings
+    monkeypatch.setattr(machine_settings, "run_db", _run_db)
     monkeypatch.setattr(sat_ws, "_broadcast_satellite_updating", _broadcast)
     monkeypatch.setattr(sat_ws, "SATELLITE_VERSION_LATEST", "9.9.9")
-    monkeypatch.setattr(sat_ws, "UPDATE_ACK_SATELLITE_VERSION", "99.0.0")   # no ack wait
     sat_ws._pending_pushed_updates.pop("m-u", None)
     yield SimpleNamespace(rm=rm, cm=cm, state=state, seen=seen, link=satellite_link)
     sat_ws._pending_pushed_updates.pop("m-u", None)
@@ -1004,11 +1049,118 @@ async def test_no_mark_stays_when_the_push_never_left(press, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_press_ends_the_wait_for_an_idle_moment(press):
+async def test_update_now_anyway_ends_the_wait_for_an_idle_moment(press):
     press.cm.links.update_waits("m-u", "9.9.9")
     assert press.rm.machine_update_state("m-u", {"satellite_version": "0.9.0"}, press.state["conn"]) == "waiting"
+    out = await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"}, anyway=True)
+    assert out == {"ok": True, "queued": False, "pushed_now": True}
+    assert press.cm.links.update_waiting("m-u") == "" and len(press.seen["sent"]) == 1
+
+
+def _working(press, sessions: int = 2) -> None:
+    """The connected machine's last report: ``sessions`` live sessions and
+    terminals."""
+    press.state["conn"].sessions_reported = True
+    press.state["conn"].reported_sessions = sessions
+
+
+@pytest.mark.asyncio
+async def test_update_now_waits_for_running_work(press):
+    """A press on a computer that runs work pushes nothing: the update waits
+    for the work to end, marked for the idle hook and queued against a
+    restart."""
+    _working(press)
+    out = await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"})
+    assert out == {"ok": True, "queued": False, "pushed_now": False, "waiting": True}
+    assert press.seen["sent"] == [] and press.seen["broadcast"] == []
+    assert press.cm.links.update_waiting("m-u") == "9.9.9"
+    assert press.seen["pending"] == [("m-u", True)]
+    assert press.cm.links.update_running("m-u") == ""
+
+
+@pytest.mark.asyncio
+async def test_a_start_on_its_way_is_running_work(press):
+    _working(press, 0)
+    press.cm.links.hold_for_start("m-u", 60.0)
+    out = await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"})
+    assert out["waiting"] is True and press.seen["sent"] == []
+
+
+@pytest.mark.asyncio
+async def test_update_now_anyway_goes_at_once(press):
+    _working(press)
+    out = await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"}, anyway=True)
+    assert out == {"ok": True, "queued": False, "pushed_now": True}
+    assert len(press.seen["sent"]) == 1 and press.cm.links.update_running("m-u") == "9.9.9"
+
+
+@pytest.mark.asyncio
+async def test_a_computer_with_no_work_is_updated_at_once(press):
+    _working(press, 0)
+    out = await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"})
+    assert out == {"ok": True, "queued": False, "pushed_now": True}
+
+
+@pytest.mark.asyncio
+async def test_a_second_press_while_waiting_is_refused_with_its_sentence(press):
+    from api.remote.machine_update import ALREADY_WAITING
+    _working(press)
     await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"})
-    assert press.cm.links.update_waiting("m-u") == ""
+    assert await _refused(press, {"satellite_version": "0.9.0"}) == ALREADY_WAITING
+    assert press.seen["sent"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_update_goes_when_the_computer_is_idle(press, monkeypatch):
+    from ws import satellite as sat_ws
+    _working(press)
+    await press.rm._do_trigger_update_now("m-u", {"satellite_version": "0.9.0"})
+
+    async def _row(fn, *a, **k):
+        return {"id": "m-u", "satellite_version": "0.9.0"}
+    monkeypatch.setattr(sat_ws, "run_db", _row)
+    _working(press, 0)
+    await sat_ws._push_waiting_update("m-u")
+    assert len(press.seen["sent"]) == 1 and press.cm.links.update_waiting("m-u") == ""
+
+
+@pytest.mark.asyncio
+async def test_a_person_updates_only_their_own_computer(press, monkeypatch):
+    """A computer is a person's own when it was paired as theirs and they
+    registered it. One who registered a platform computer while they were
+    an admin changes nothing of its updates, "anyway" included, and an
+    admin reaches another person's computer through the admin routes."""
+    from fastapi import HTTPException
+
+    from api.remote.machine_requests import AutoUpdateToggleRequest, UpdateNowRequest
+    from auth.providers import UserContext
+    from core import placement
+    from storage import remote_store
+    former_admin = UserContext(sub="user-former", email="former@test.com", name="Former", role="member")
+    admin = UserContext(sub="user-admin", email="admin@test.com", name="Admin", role="admin")
+
+    def _row(scope: str, owner: str) -> dict:
+        return {"id": "m-u", "pairing_scope": scope, "registered_by": owner, "satellite_version": "0.9.0"}
+    rows = {"platform": _row(placement.PAIRING_ADMIN, "user-former"),
+            "own": _row(placement.PAIRING_USER, "user-former"),
+            "another": _row(placement.PAIRING_USER, "user-else")}
+    written: list = []
+    monkeypatch.setattr(remote_store, "get_remote_machine", rows.get)
+    monkeypatch.setattr(remote_store, "set_auto_update_enabled", lambda mid, on: written.append((mid, on)))
+    calls = (
+        lambda mid, who: press.rm.set_my_machine_auto_update(mid, AutoUpdateToggleRequest(enabled=False), user=who),
+        lambda mid, who: press.rm.trigger_my_machine_update_now(mid, None, user=who),
+        lambda mid, who: press.rm.trigger_my_machine_update_now(mid, UpdateNowRequest(anyway=True), user=who),
+    )
+    for mid, who in (("platform", former_admin), ("another", former_admin), ("another", admin)):
+        for call in calls:
+            with pytest.raises(HTTPException) as exc:
+                await call(mid, who)
+            assert exc.value.status_code == 403, (mid, who.sub)
+    assert written == [] and press.seen["sent"] == [] and press.seen["pending"] == []
+    assert (await calls[0]("own", former_admin))["ok"] is True
+    assert (await calls[2]("own", former_admin))["pushed_now"] is True
+    assert written == [("own", False)]
 
 
 @pytest.mark.asyncio
@@ -1063,7 +1215,8 @@ def test_the_machines_update_state(press, monkeypatch, case, expected):
 def test_a_machine_row_carries_its_update_state(press, monkeypatch):
     """The card reads the row's state: a connected machine on the platform's
     version is current, whatever its row and its queued mark still say."""
-    monkeypatch.setattr(press.rm, "get_live_machine_status", lambda mid, machine=None: {
+    from api.remote import machine_rows
+    monkeypatch.setattr(machine_rows, "get_live_machine_status", lambda mid, machine=None: {
         "state": "online", "last_heartbeat_age_s": 1, "reachable": True, "link_ok": True,
         "link_down_s": None, "link_error": "", "last_seen_iso": ""})
     monkeypatch.setattr(press.rm.tools_ahead, "card", lambda mid: None)

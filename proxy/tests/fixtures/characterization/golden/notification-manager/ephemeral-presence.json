@@ -1,0 +1,133 @@
+[
+ {
+  "frames": {},
+  "scenario": "no origin, a tab active"
+ },
+ {
+  "frames": {},
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/chat/alpha/chat-nmc-presence-2",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "no origin, nobody active"
+ },
+ {
+  "frames": {},
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/runs/run-nmc-presence",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "no origin, no connection, a task run's chat"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-presence-4",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "a terminal turn, a tab active"
+ },
+ {
+  "frames": {
+   "m-tab": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-presence-5",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   },
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-presence-5",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/chat/alpha/chat-nmc-presence-5",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "a terminal turn, nobody active"
+ },
+ {
+  "frames": {},
+  "pushes": [
+   [
+    "send_fcm",
+    "android",
+    "fcm-token-manager",
+    {
+     "body": "Response ready",
+     "click_url": "/chat/alpha/chat-nmc-presence-6",
+     "ephemeral": true,
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha finished"
+    }
+   ]
+  ],
+  "scenario": "an attached CLI, a stale origin, nobody active"
+ },
+ {
+  "frames": {
+   "m-web": {
+    "notify": [
+     {
+      "body": "Response ready",
+      "chat_id": "chat-nmc-presence-7",
+      "title": "Alpha finished",
+      "type": "turn_complete"
+     }
+    ]
+   }
+  },
+  "scenario": "an attached CLI, a tab active"
+ }
+]

@@ -10,6 +10,7 @@ restores the rest after openpyxl has written the package.
 
 import io
 import posixpath
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,6 +263,27 @@ def related(zf: zipfile.ZipFile, part: str, type_suffix: str) -> list[str]:
     """The parts ``part`` relates to by a relationship type ending in
     ``type_suffix`` ("/styles", "/drawing")."""
     return [target for _rid, rtype, target in _rels_of(zf, part) if rtype.endswith(type_suffix)]
+
+
+# A link to another program, where a link to a workbook has externalBook.
+_PROGRAM_LINK_RE = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?(?:ddeLink|oleLink)\b")
+
+
+def program_links(zf: zipfile.ZipFile) -> list[str]:
+    """The external link parts that link another program (a DDE or an OLE
+    link) rather than a workbook. openpyxl keeps neither: it writes such a
+    link back empty."""
+    workbook = workbook_part(zf)
+    if workbook is None:
+        return []
+    out = []
+    for part in related(zf, workbook, "/externalLink"):
+        try:
+            if _PROGRAM_LINK_RE.search(zf.read(part)):
+                out.append(part)
+        except KeyError:
+            continue
+    return out
 
 
 def workbook_part(zf: zipfile.ZipFile) -> str | None:

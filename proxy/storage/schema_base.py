@@ -42,6 +42,21 @@ def _check_constraint_words(conn, table: str, name: str, schema: str | None = No
     return set(re.findall(r"'([^']*)'", row["d"])) if row else None
 
 
+def _check_constraint_def(conn, table: str, name: str, schema: str | None = None) -> str | None:
+    """A CHECK constraint as the catalog renders it, whole (``pg_get_constraintdef``),
+    in ``current_schema()`` unless ``schema`` names another; None when it does
+    not exist."""
+    row = conn.execute(
+        "SELECT pg_get_constraintdef(c.oid) AS d FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE c.conname = %s AND t.relname = %s "
+        "AND n.nspname = COALESCE(%s, current_schema())",
+        (name, table, schema),
+    ).fetchone()
+    return row["d"] if row else None
+
+
 def _column_exists(conn, table: str, column: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM information_schema.columns "

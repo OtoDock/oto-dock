@@ -6,8 +6,7 @@ shebang / .exe-wrapper rewrites after a swap, the installed-MCP scan, and the
 post-install warm-up that boots each freshly-installed stdio MCP once
 (``initialize`` round-trip) to compile .pyc + warm the page cache so the first
 real session spawn isn't slow. Pure helpers; the SessionManager imports the ones
-it calls. Kept whole alongside (not inside) sync_mcps, which stays in
-session_manager as a cohesive hot path.
+it calls. Kept whole alongside (not inside) sync_mcps, which is in mcp_sync.
 """
 import asyncio
 import contextlib

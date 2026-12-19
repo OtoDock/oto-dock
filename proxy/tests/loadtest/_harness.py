@@ -22,7 +22,7 @@ CLIENT = HERE / "_client.py"
 FEEDER = HERE / "_feeder.py"
 RELAY = HERE / "_pg_relay.py"
 
-# The acceptance values (CONCURRENCY.md "The 100-session profile").
+# The acceptance values.
 STREAM_P99_S = 0.020
 STREAM_MAX_S = 0.100
 # ``done`` is sent once the turn's rows have landed: the viewer path after
@@ -408,8 +408,7 @@ def production_logging(log_path: Path):
 
 @contextlib.asynccontextmanager
 async def production_loop(log_dir: Path):
-    """What the lifespan does that sits on a measured path (TESTING.md "The
-    load-test harness" lists what is reproduced and what is left out)."""
+    """What the lifespan does that sits on a measured path."""
     import startup
     from adapters import register_adapter
     from adapters.dashboard import DashboardAdapter

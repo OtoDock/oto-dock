@@ -48,12 +48,25 @@ _session_moved_at: dict[str, float] = {}
 # account is the folder's (``bound_since``).
 _session_bound_at: dict[str, float] = {}
 
+# Sessions that left their sign-in folder at their close and are not yet
+# released: of two closes of one folder, the second no longer counts the
+# first as a reader (``pool_bindings.leave_folder``).
+_session_left_folder: set[str] = set()
+
 
 # scope_key → (subscription_id, acquired_at): closes the acquire→bind race —
 # a second same-scope spawn between the first spawn's acquisition and its
 # bind_session would otherwise miss the live map and pick by headroom.
 # Consulted while fresh (see _SCOPE_RECENT_TTL_S), superseded by the live map.
 _scope_recent: dict[str, tuple[str, float]] = {}
+
+# scope_key → [(subscription_id, acquired_at), ...]: each start in flight on
+# a folder, from its acquire to its bind or its abandoned start, for the
+# readers that ask whether a start still has to read its folder
+# (``pool_bindings.folder_bound``). The one claim above is the scope's
+# account: another start's bind or abandoned start drops it while the first
+# has written its file and not yet bound.
+_starts_in_flight: dict[str, list[tuple[str, float]]] = {}
 
 
 # Longer than the longest start (a Codex start on a local model may spend

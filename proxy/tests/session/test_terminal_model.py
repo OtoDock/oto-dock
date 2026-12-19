@@ -18,6 +18,7 @@ from core.session.session_manager import capabilities_for_path
 from storage import database as task_store
 from storage.agents import agent_store
 from storage.billing import subscription_store
+from tests._session_state import set_state
 from ws import wire_events as wire
 
 pytestmark = pytest.mark.asyncio
@@ -44,8 +45,7 @@ def rows(temp_db, monkeypatch):
              "default_model": "", "local_only_engines": ""}
     monkeypatch.setattr(agent_store, "get_agent", lambda slug: dict(agent) if slug == "pa" else None)
     frames: list[tuple[str, dict]] = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda chat_id, frame, **_k: frames.append((chat_id, frame)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda chat_id, frame, **_k: frames.append((chat_id, frame)))
     return agent, frames
 
 
@@ -90,9 +90,12 @@ async def test_a_tasks_terminal_and_a_delegated_workers_chat_write_nothing(rows,
     task_store.create_chat("tm-worker", "user-1", "pa", model="claude-fable-5-2", execution_path=CLAUDE,
                            origin="delegated", delegate_role="worker")
     await _pick(_terminal("tm-worker", sid="sid-worker"), "claude-opus-5-5")
-    # A phone chat's row: only the row's kind refuses it (its terminal is no task's).
+    # A person's chat while a call holds it: only the row refuses it (its
+    # terminal is no task's).
     task_store.create_chat("tm-phone", "user-1", "pa", model="claude-fable-5-2", execution_path=CLAUDE,
                            source_type="phone")
+    from services.phone import call_chats
+    monkeypatch.setitem(call_chats._held, "tm-phone", "sid-call")
     await _pick(_terminal("tm-phone", sid="sid-phone"), "claude-opus-5-5")
     assert [_model(c) for c in ("tm-3", "task-run-3", "tm-worker", "tm-phone")] == ["claude-fable-5-2"] * 4
     assert frames == []
@@ -121,11 +124,11 @@ async def test_a_model_the_agent_does_not_run_there_is_never_written(rows):
     agent["local_only_engines"] = json.dumps([CODEX])
     task_store.create_chat("tm-6", "user-1", "pa", model="qwen-local", execution_path=CODEX)
     codex = _terminal("tm-6", CODEX, sid="sid-codex")
-    await _pick(codex, "gpt-6.2-astra")
+    await _pick(codex, "gpt-6.3-astra")
     assert _model("tm-6") == "qwen-local" and frames == []
     agent["local_only_engines"] = ""
-    await _pick(codex, "gpt-6.2-astra")
-    assert _model("tm-6") == "gpt-6.2-astra"
+    await _pick(codex, "gpt-6.3-astra")
+    assert _model("tm-6") == "gpt-6.3-astra"
 
 
 async def test_a_chat_switched_to_another_engine_keeps_its_model(rows):

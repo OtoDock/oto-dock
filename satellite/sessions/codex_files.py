@@ -8,13 +8,12 @@ headless app-server session, ``codex_session``, and the terminal,
 """
 
 import contextlib
-import json
 import logging
 import os
-import stat
 from pathlib import Path
 
 from .. import config
+from .._vendored import codex_start_settings
 
 logger = logging.getLogger("satellite")
 
@@ -67,19 +66,19 @@ def features_table(hooks_floor: bool, mcp_toml: str) -> "tuple[str, str]":
     """The ONE ``[features]`` table of a headless config.toml, plus the MCP
     TOML with its own leading ``[features]`` block lifted out.
 
-    Returns ``(features_block, mcp_toml_rest)``. The block always carries
-    ``plugins = false`` (lean start, see ``CODEX_HEADLESS_ROOT_KEYS``), adds
-    ``hooks = true`` when this session runs the PreToolUse permission floor
-    (``codex_hooks_floor`` or ``codex_attended_floor`` in the start payload —
-    the key is default-on upstream, explicit on purpose), and keeps every key of a ``[features]``
+    Returns ``(features_block, mcp_toml_rest)``. The keys are the builder's
+    (``codex_start_settings.feature_keys``): ``plugins = false`` always (lean
+    start, see ``CODEX_HEADLESS_ROOT_KEYS``), every key of a ``[features]``
     block the proxy prepends to the MCP TOML (``default_mode_request_user_input``
-    for headless dashboard chats). Merging is what keeps the file valid: two
+    for headless dashboard chats), and ``hooks = true`` only when this session
+    runs the PreToolUse permission floor (``codex_hooks_floor`` or
+    ``codex_attended_floor`` in the start payload). Merging is what keeps the file valid: two
     ``[features]`` tables are a duplicate key Codex rejects, after which the
     app-server "uses defaults" and drops every MCP. Comments and blank lines
     of the lifted block are dropped; a key already present is not repeated.
     """
     lines = mcp_toml.split("\n") if mcp_toml else []
-    keys: list[str] = ["plugins = false"]
+    kept: list[str] = []
     rest = mcp_toml
     if lines and lines[0].strip() == "[features]":
         end = len(lines)
@@ -91,10 +90,9 @@ def features_table(hooks_floor: bool, mcp_toml: str) -> "tuple[str, str]":
         for raw in lines[1:end]:
             line = raw.strip()
             if line and not line.startswith("#"):
-                keys.append(line)
+                kept.append(line)
         rest = "\n".join(lines[end:]).strip() if end < len(lines) else ""
-    if hooks_floor:
-        keys.append("hooks = true")
+    keys = codex_start_settings.feature_keys(hooks=hooks_floor, kept=kept)
     seen: set[str] = set()
     unique: list[str] = []
     for key in keys:
@@ -110,12 +108,6 @@ def _esc_toml(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"')
 
 
-#: The two model providers a session's config.toml can name: Codex's built-in
-#: one, and the local endpoint's table ``local_provider_toml`` writes.
-BUILT_IN_PROVIDER = "openai"
-LOCAL_PROVIDER = "oto_local"
-
-
 def runs_on_local_model(config: dict) -> bool:
     """Whether a session's payload runs it on a local endpoint: an address
     ``local_provider_toml`` writes a provider for (none for a blank one), or a
@@ -123,13 +115,6 @@ def runs_on_local_model(config: dict) -> bool:
     platform's own."""
     address = str((config.get("local_model_provider") or {}).get("base_url") or "").strip()
     return bool(address) or bool(config.get("local_model"))
-
-
-def configured_provider(local: bool) -> str:
-    """The model provider a session's config.toml configures: the local
-    endpoint's when the session runs on one, else Codex's built-in one. What a
-    resume compares a thread's saved provider with."""
-    return LOCAL_PROVIDER if local else BUILT_IN_PROVIDER
 
 
 def local_provider_toml(local: "dict | None", codex_dir: "Path | None" = None) -> "tuple[str, str]":
@@ -154,14 +139,14 @@ def local_provider_toml(local: "dict | None", codex_dir: "Path | None" = None) -
     if not base_url:
         return "", ""
 
-    root = ['model_provider = "oto_local"']
+    root = [f'model_provider = "{codex_start_settings.LOCAL_PROVIDER}"']
     if codex_dir is not None and str((local or {}).get("catalog_json") or "").strip():
         # Codex requires an ABSOLUTE path here (a relative agents_dir in
         # satellite.conf would otherwise reject the whole config.toml).
         catalog_path = os.path.abspath(str(Path(codex_dir) / MODEL_CATALOG_FILE_NAME))
         root.append(f'model_catalog_json = "{_esc_toml(catalog_path)}"')
     lines = [
-        "[model_providers.oto_local]",
+        f"[model_providers.{codex_start_settings.LOCAL_PROVIDER}]",
         'name = "Local"',
         f'base_url = "{_esc_toml(base_url)}"',
         'wire_api = "responses"',
@@ -176,40 +161,6 @@ def local_provider_toml(local: "dict | None", codex_dir: "Path | None" = None) -
     if env_key:
         lines.append(f'env_key = "{_esc_toml(env_key)}"')
     return "\n".join(root), "\n".join(lines)
-
-
-#: What a session in a home must not find in its store (twin of the platform's
-#: ``core/layers/codex/config_dir.STORE_LEFTOVERS``): Codex 0.169 reads the
-#: ``.codex`` folder of its working folder as the project's when that folder is
-#: not ``CODEX_HOME``, so a store's ``config.toml`` and ``hooks.json`` would run
-#: every hook twice; a sign-in or a model catalog there is an earlier copy.
-STORE_LEFTOVERS = ("config.toml", "hooks.json", "auth.json", "models.json")
-
-
-def drop_store_leftovers(agent_dir: Path, store_rel: str) -> None:
-    """Remove ``STORE_LEFTOVERS`` from the store at ``store_rel`` in the
-    agent's folder, where a session in a home starts (an earlier version's
-    files, a session that ran from the store). Each name goes beneath the
-    agent's folder (``host/safe_fs``): a link on the way to the store is
-    refused and nothing is removed, a link at a name is removed, never
-    followed. A folder there is left; an empty sign-in stays (a mount point
-    a sandbox may hold, and it holds nothing)."""
-    from ..host import safe_fs
-    store_rel = Path(store_rel).as_posix()
-    for name in STORE_LEFTOVERS:
-        rel = f"{store_rel}/{name}"
-        try:
-            if name == "auth.json":
-                st = safe_fs.lstat_beneath(agent_dir, rel)
-                if stat.S_ISREG(st.st_mode) and st.st_size == 0:
-                    continue
-            safe_fs.unlink_beneath(agent_dir, rel, missing_ok=True)
-        except (FileNotFoundError, IsADirectoryError, PermissionError):
-            continue
-        except OSError as e:
-            # A link on the way, or a path that is none: the same for every name.
-            logger.warning("Codex store %s: its old files are left (%s)", store_rel, e)
-            return
 
 
 def write_or_drop_model_catalog(codex_dir: Path, local: "dict | None") -> None:
@@ -227,25 +178,6 @@ def write_or_drop_model_catalog(codex_dir: Path, local: "dict | None") -> None:
         return
     with contextlib.suppress(OSError):
         path.unlink()
-
-
-def write_or_drop_auth_json(codex_dir: Path, auth_json: "dict | None") -> None:
-    """``auth.json`` follows the start payload exactly. With ``auth_json`` (a
-    ChatGPT OAuth session) write it owner-only; WITHOUT it (an API key or a
-    local endpoint) remove a previous session's file from this persistent
-    CODEX_HOME — Codex would otherwise load the stale, refresh-neutralized
-    token and loop on refreshing it every request ("Failed to refresh token:
-    400 … refresh_token: empty string", verified 2026-09-07 on a local-endpoint
-    session that followed a ChatGPT one)."""
-    auth_path = codex_dir / "auth.json"
-    if auth_json:
-        auth_path.write_text(json.dumps(auth_json, indent=2))
-        # Live OAuth tokens — keep them owner-only (the satellite host can be
-        # multi-user; default umask would leave them world-readable).
-        chmod_private(auth_path)
-        return
-    with contextlib.suppress(OSError):
-        auth_path.unlink()
 
 
 def chmod_private(path: Path) -> None:

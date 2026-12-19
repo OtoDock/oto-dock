@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { type AuthConfig, localLogin, verify2FA, startOidcLogin, forgotPassword } from '../api/auth'
+import { type AuthConfig, StartAgainError, localLogin, verify2FA, startOidcLogin, forgotPassword } from '../api/auth'
 import { passkeyLogin, passkeySecondFactor, passkeySupported, startNativeHandoff } from '../api/webauthn'
 import { TurnstileWidget, type TurnstileHandle } from '../components/TurnstileWidget'
 import { useBuildWatch } from '../hooks/useBuildWatch'
@@ -158,6 +158,16 @@ export default function LoginPage({ authConfig }: LoginPageProps) {
     }
   }
 
+  // Back to the first step: the e-mail stays. A step that can never complete
+  // (StartAgainError) shows its sentence there, with the password emptied.
+  function backToSignIn(sentence = '') {
+    setNeeds2FA(false)
+    setTotpCode('')
+    setSecondFactors(['totp'])
+    setError(sentence)
+    if (sentence) setPassword('')
+  }
+
   async function handle2FA(e: React.FormEvent) {
     e.preventDefault()
     setError('')
@@ -167,7 +177,8 @@ export default function LoginPage({ authConfig }: LoginPageProps) {
       setUser(user)
       returnToPage()
     } catch (err) {
-      setError(errorText(err) || '2FA verification failed')
+      if (err instanceof StartAgainError) backToSignIn(err.message)
+      else setError(errorText(err) || '2FA verification failed')
     } finally {
       setLoading(false)
     }
@@ -181,7 +192,8 @@ export default function LoginPage({ authConfig }: LoginPageProps) {
       setUser(user)
       returnToPage()
     } catch (err) {
-      if (errorName(err) !== 'NotAllowedError') setError(errorText(err) || 'Passkey verification failed')
+      if (err instanceof StartAgainError) backToSignIn(err.message)
+      else if (errorName(err) !== 'NotAllowedError') setError(errorText(err) || 'Passkey verification failed')
     } finally {
       setLoading(false)
     }
@@ -323,7 +335,7 @@ export default function LoginPage({ authConfig }: LoginPageProps) {
         )}
 
         <button type="button"
-          onClick={() => { setNeeds2FA(false); setTotpCode(''); setSecondFactors(['totp']); setError('') }}
+          onClick={() => backToSignIn()}
           className="mt-4 w-full px-4 py-2 text-sm text-secondary hover:text-primary">
           Back to sign in
         </button>
@@ -335,8 +347,7 @@ export default function LoginPage({ authConfig }: LoginPageProps) {
   // and demote local sign-in (passkey + email) under a labeled divider: a
   // user arriving mid-SSO flow who clicks a familiar passkey button signs
   // into whichever LOCAL account owns a passkey on this host — not their
-  // IdP account (live-observed admin-vs-test-account trap). Local-only
-  // installs keep passkey-first.
+  // IdP account. Local-only installs keep passkey-first.
   return (
     <Shell>
       {error && <div className="text-sm text-status-danger-fg mb-4">{error}</div>}

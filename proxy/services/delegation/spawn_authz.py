@@ -11,7 +11,10 @@ authoritative: the caller's cookie/JWT attributes, client headers never do).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import NoReturn
 
@@ -146,7 +149,7 @@ def authorize_spawn(
     ``continuing``: a ``continue_id`` call. A cap of 0 still refuses it, but
     the count is the caller's (``check_spawn_cap``) once it knows whether
     the continue starts work: a follow-up the worker takes into its running
-    turn, or one that waits behind that turn on the same chat, adds no
+    turn, or one that waits behind a live run of that worker, adds no
     parallel worker and never counts.
     """
     # 0. External principals (phone callers who are not platform users) never
@@ -180,8 +183,7 @@ def authorize_spawn(
     #    session caller's JWT names the agent it was minted for; only the
     #    master key names one by X-Agent-Name or the body; a dashboard cookie
     #    has no delegating agent (self-delegation to the target).
-    claimed = (x_agent_name or source_agent) if user.is_service else None
-    source = user.agent or claimed or target_agent
+    source = _source_of(user, target_agent, source_agent, x_agent_name)
     if source != target_agent:
         allowed = agent_store.get_delegation_targets(source)
         if target_agent not in allowed:
@@ -274,6 +276,53 @@ def authorize_spawn(
     )
 
 
+def _source_of(user: UserContext, target_agent: str, source_agent: str | None,
+               x_agent_name: str | None) -> str:
+    """The delegating agent (step 2): a session caller's JWT names it, only
+    the master key names one by ``X-Agent-Name`` or the body, a dashboard
+    cookie has none (self-delegation to the target)."""
+    claimed = (x_agent_name or source_agent) if user.is_service else None
+    return user.agent or claimed or target_agent
+
+
+def cap_key(user: UserContext, *, target_agent: str, source_agent: str | None = None,
+            x_agent_name: str | None = None) -> str:
+    """What the cap counts a spawn under (step 4's ``created_by``): the real
+    user, else the delegating agent. Known before ``authorize_spawn`` runs."""
+    return user.acting_sub or _source_of(user, target_agent, source_agent, x_agent_name)
+
+
+class _CapLock:
+    __slots__ = ("holders", "lock")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.holders = 0
+
+
+# One lock per key the cap counts, in this process: held from the count to
+# the run row, so two spawns of one creator never both take the last slot.
+_cap_locks: dict[str, _CapLock] = {}
+
+
+@contextlib.asynccontextmanager
+async def cap_held(key: str) -> AsyncIterator[None]:
+    """Hold ``key``'s cap from before ``authorize_spawn`` counts (on the DB
+    executor) until the spawn's run row exists (``trigger_task_now``
+    returned), released however the spawn ends."""
+    entry = _cap_locks.get(key)
+    if entry is None:
+        entry = _cap_locks[key] = _CapLock()
+    entry.holders += 1
+    try:
+        async with entry.lock:
+            yield
+    finally:
+        entry.holders -= 1
+        if not entry.holders and _cap_locks.get(key) is entry:
+            _cap_locks.pop(key, None)
+
+
 def _refuse_zero_cap() -> NoReturn:
     raise HTTPException(
         status_code=403,
@@ -285,19 +334,19 @@ def _refuse_zero_cap() -> NoReturn:
 def check_spawn_cap(created_by: str, *, follow_up: bool = False) -> None:
     """The per-creator cap on live delegated workers (step 7 of
     ``authorize_spawn``): 403 when one more would pass
-    ``MAX_PARALLEL_SPAWNS``. ``follow_up``: a follow-up to a working worker
-    that counts after all (it neither steers the turn nor waits behind it),
-    told so instead of being told follow-ups do not count. Synchronous: the
-    DB executor."""
+    ``MAX_PARALLEL_SPAWNS``. ``follow_up``: a follow-up to a worker whose
+    run ended before the follow-up's run was queued, which starts work and
+    counts, told so instead of being told which follow-ups do not count.
+    Synchronous: the DB executor."""
     cap = _max_parallel_spawns()
     if cap == 0:
         _refuse_zero_cap()
     active = task_store.count_active_delegate_runs(created_by)
     if active + 1 > cap:
-        why = ("This follow-up counts: the worker is starting or ending a turn, or "
-               "another follow-up already waits for it. Send it again in a moment."
+        why = ("This follow-up counts: the worker finished its work as this follow-up "
+               "arrived, so it starts new work."
                if follow_up else
-               "A follow-up to a worker in the middle of a turn does not count.")
+               "A follow-up to a worker whose run is still going does not count.")
         raise HTTPException(
             status_code=403,
             detail=f"Delegation limit reached: {active} worker(s) already "
@@ -308,7 +357,7 @@ def check_spawn_cap(created_by: str, *, follow_up: bool = False) -> None:
 
 def validate_spawn_overrides(
     target_agent: str, layer: str | None, model: str | None, *, user_sub: str = "",
-) -> None:
+) -> str:
     """Reject a spawn override outside the target agent's configured
     envelope — a clear 400, never a silent downgrade. The layer, model and
     mode overrides pick how the worker runs, never where. A machine for the
@@ -318,9 +367,17 @@ def validate_spawn_overrides(
     (``api/tasks/delegation.spawn_delegate``). A model without its layer is
     judged where the runner runs it (``engine_resolution.engine_for_model``:
     the engine the roster marked default for ``user_sub``, else the agent's
-    own, else the first allowed engine that offers the model)."""
+    own, else the first allowed engine that offers the model).
+
+    Returns the model as it runs today, '' when none is named: a retired
+    builtin id is judged as ``config.live_model_id`` reads it on ``layer``
+    (on any engine when none is named), the boot walk's rule, so a pin
+    written after the start (an agent's memory naming a replaced model) is
+    stored where the walk would have moved it. The caller stores this id."""
+    import config
+    model = config.live_model_id(model or "", layer or "")
     if not (layer or model):
-        return
+        return model
     info = agent_store.get_agent(target_agent) or {}
     if layer:
         # Same parse as the agents API: primary execution_path + the
@@ -331,8 +388,8 @@ def validate_spawn_overrides(
         if layer not in allowed:
             raise HTTPException(
                 400,
-                f"Execution layer '{layer}' is not enabled for agent "
-                f"'{target_agent}' (enabled: {', '.join(allowed) or 'none'}).",
+                f"The engine {layer} is not turned on for the agent "
+                f"{target_agent}. Its engines: {', '.join(allowed) or 'none'}.",
             )
     if model and not layer:
         from services.engines import engine_resolution
@@ -344,14 +401,14 @@ def validate_spawn_overrides(
             # A registry error must not brick spawns (as below).
             exec_path = engine_resolution.engine_for_model(info, model, first=first)
         except (ImportError, psycopg.Error):
-            return
+            return model
         if not exec_path:
             raise HTTPException(
                 400,
                 f"Model '{model}' is not available on any execution layer "
                 f"agent '{target_agent}' allows.",
             )
-        return
+        return model
     if model:
         exec_path = layer or ""
         # Same source of truth as the dashboard's cross-layer model guard
@@ -374,3 +431,4 @@ def validate_spawn_overrides(
                 f"Model '{model}' is not available on execution layer "
                 f"'{exec_path}'.",
             )
+    return model

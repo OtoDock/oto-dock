@@ -1,4 +1,4 @@
-"""The schema kind (CHECKS.md): the turn's result must carry a fenced JSON
+"""The schema kind: the turn's result must carry a fenced JSON
 block that satisfies the check's JSON schema. The findings are the
 validator's messages with their JSON paths. No session, no script."""
 

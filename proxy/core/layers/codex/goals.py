@@ -40,7 +40,8 @@ def apply_goal_events_oob(session_id: str, events: list[CommonEvent]) -> None:
         if live is not None:
             live["goal"] = goal
         from services.notifications import notification_manager
-        notification_manager.broadcast_goal_update(chat.get("user_sub", ""), chat_id, goal)
+        notification_manager.broadcast_goal_update(chat.get("user_sub", ""), chat_id, goal,
+                                                   agent=chat.get("agent") or "")
         logger.info(
             "Codex [%s] out-of-band goal update applied "
             "(status=%s)",

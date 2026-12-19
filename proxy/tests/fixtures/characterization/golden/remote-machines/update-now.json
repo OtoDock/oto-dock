@@ -1,0 +1,106 @@
+{
+ "compute": [
+  400,
+  "This setting is not used on compute machines."
+ ],
+ "frames": [
+  {
+   "expected_sha256": "7d5c3af68252d7b51bde60ce4dab249d4807739db4468e68eb9dcdbb61582fa6",
+   "previous_version": "0.9.0",
+   "tarball_b64": "the fixed satellite tarball",
+   "target_version": "9.9.9",
+   "type": "update_required"
+  }
+ ],
+ "listed_update_state": {
+  "m-compute": "",
+  "m-flaky": "available",
+  "m-laptop": "queued",
+  "m-mine": "queued",
+  "m-plain": "manual",
+  "m-rack": "running",
+  "m-shelf": "current"
+ },
+ "member_on_admin_route": [
+  403,
+  "Admin access required"
+ ],
+ "newest_version": [
+  409,
+  "This machine already runs the newest version, 9.9.9."
+ ],
+ "owner_on_another_persons": [
+  403,
+  "Not your machine"
+ ],
+ "owner_queued": {
+  "body": {
+   "ok": true,
+   "pushed_now": false,
+   "queued": true
+  },
+  "status": 200
+ },
+ "pending_update": {
+  "m-flaky": false,
+  "m-laptop": true,
+  "m-mine": true,
+  "m-plain": false,
+  "m-rack": false,
+  "m-shelf": false
+ },
+ "plaintext_link": [
+  409,
+  "This machine's link is plaintext, so no update is pushed to it: re-run the installer there."
+ ],
+ "pushed_again": [
+  409,
+  "This machine is already updating."
+ ],
+ "pushed_now": {
+  "body": {
+   "ok": true,
+   "pushed_now": true,
+   "queued": false
+  },
+  "status": 200
+ },
+ "pushed_targets": {
+  "m-flaky": null,
+  "m-laptop": null,
+  "m-rack": "9.9.9"
+ },
+ "queued": {
+  "body": {
+   "ok": true,
+   "pushed_now": false,
+   "queued": true
+  },
+  "status": 200
+ },
+ "queued_again": [
+  409,
+  "An update is already queued for this machine. It runs when the machine connects."
+ ],
+ "send_fails": [
+  500,
+  "socket closed"
+ ],
+ "told": [
+  [
+   "broadcast_updating",
+   "m-rack",
+   "0.9.0",
+   "9.9.9"
+  ]
+ ],
+ "unknown": [
+  404,
+  "Machine not found"
+ ],
+ "update_running": {
+  "m-flaky": "",
+  "m-laptop": "",
+  "m-rack": "9.9.9"
+ }
+}

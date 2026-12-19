@@ -1,4 +1,4 @@
-"""The script runner (APPS.md "Steps", CHECKS.md "The script kind"): runs a
+"""The script runner: runs a
 script text where an identity's sessions run, on a machine, through the
 satellite's ``step_run`` frame. A compute machine beside the platform gets
 the description of the sandbox ``resolve_sandbox_config`` builds with that
@@ -174,12 +174,42 @@ def argv_for(script: bytes, path: str, *, windows: dict[str, str] | None = None,
     return [exe, *flags, path]
 
 
+class ScrubForms(tuple):
+    """The forms ``scrub`` replaces, made once by ``scrub_forms`` and held
+    where the secrets are held (an instance, a run), never past them."""
+
+
+def scrub_forms(secrets) -> ScrubForms:
+    """Every form of each value of 8 characters or more a script may print:
+    the value, its URL forms, its hex in both cases, and its base64 (standard
+    and URL-safe) at each of the three byte alignments, cut to the characters
+    the value's own bits fix, so a value inside a longer encoded string (a
+    Basic header's ``user:value``) is caught. Longest first."""
+    import base64
+    from urllib.parse import quote, quote_plus
+    out: set[str] = set()
+    for s in secrets:
+        if not isinstance(s, str) or len(s) < 8:
+            continue
+        raw = s.encode("utf-8")
+        out.update({s, quote(s, safe=""), quote_plus(s), raw.hex(), raw.hex().upper()})
+        for k in range(3):
+            enc = base64.b64encode(b"\0" * k + raw).decode("ascii")
+            part = enc[(8 * k + 5) // 6:(8 * (k + len(raw))) // 6]
+            if len(part) >= 8:
+                out.update({part, part.replace("+", "-").replace("/", "_")})
+    return ScrubForms(sorted(out, key=len, reverse=True))
+
+
 def scrub(text: str, secrets) -> str:
     """Every value the platform handed the script replaced in what it
-    printed, so a token never lands on a row, in a log or in an event."""
-    for s in secrets:
-        if isinstance(s, str) and len(s) >= 8 and s in text:
-            text = text.replace(s, REDACTED)
+    printed, in each of its forms (``scrub_forms``; pass them made once
+    where the values are held), so a token never lands on a row, in a log
+    or in an event."""
+    forms = secrets if isinstance(secrets, ScrubForms) else scrub_forms(secrets)
+    for f in forms:
+        if f in text:
+            text = text.replace(f, REDACTED)
     return text
 
 
@@ -232,6 +262,7 @@ def _build_sandbox(spec: ScriptSpec):
         SandboxMount,
         resolve_sandbox_config,
     )
+    from services.community import community_persona
     if spec.script_dir is None or spec.scratch_root is None:
         raise ScriptRefused("a run on a compute machine needs the script's folder and a scratch root")
     agents_dir = Path(config.AGENTS_DIR).resolve()
@@ -273,13 +304,14 @@ def _build_sandbox(spec: ScriptSpec):
             raise ScriptRefused("the script's folder is reached through a link")
         inner = argv_for(spec.script, run_at)
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-               "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+               "HOME": sandbox_render.SESSION_HOME, "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
         env.update(oto_env.build_oto_env(
             agent_name=spec.agent, username=spec.username, user_sub=spec.user_sub or "",
             user_role=spec.role, session_id="",
             default_scope=spec.default_scope or ("user" if spec.username else "agent"),
             task_type=spec.env.get("OTO_TASK_TYPE", "step"),
             available_scopes=spec.available_scopes or (("user", "agent") if spec.mount_shared else ("user",)),
+            persona_parts=community_persona.parts_word(spec.agent),
         ))
         env.update(spec.env)
         env["OTODOCK_PROXY_URL"] = f"http://127.0.0.1:{config.PORT}"
@@ -366,9 +398,11 @@ async def run_remote(spec: ScriptSpec, machine_id: str) -> ScriptResult:
     command_id = f"step-{uuid.uuid4().hex[:12]}"
     started = time.monotonic()
 
+    forms = scrub_forms(spec.secrets)
+
     async def _on_output(text: str) -> None:
         if spec.on_output is not None:
-            await spec.on_output(scrub(text, spec.secrets))
+            await spec.on_output(scrub(text, forms))
 
     cm.register_step_output(command_id, _on_output)
     try:
@@ -389,7 +423,7 @@ async def run_remote(spec: ScriptSpec, machine_id: str) -> ScriptResult:
             await asyncio.to_thread(remove_run_folder, spec.agent, step_dir)
     code = ack.get("exit_code")
     return ScriptResult(exit_code=int(code) if isinstance(code, int) else None,
-                        output=scrub(str(ack.get("output") or ""), spec.secrets),
+                        output=scrub(str(ack.get("output") or ""), forms),
                         timed_out=bool(ack.get("timed_out")), ran_on=machine_id,
                         seconds=time.monotonic() - started)
 

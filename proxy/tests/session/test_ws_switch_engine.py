@@ -14,6 +14,7 @@ cleared, and the ``engine_switched`` ack emitted.
 """
 
 import asyncio
+import json
 import uuid
 
 from tests.fixtures.ws_dashboard_harness import (
@@ -27,6 +28,7 @@ from tests.fixtures.ws_dashboard_harness import (
     session_cookie,
     stub_dashboard_seams,
 )
+from tests.tasks._run_rows import set_status
 
 
 def _make_chat(agent: str, *, chat_id: str | None = None,
@@ -142,7 +144,7 @@ class TestSwitchEngineGates:
                               "scheduled", None, "test prompt",
                               scope=scope, created_by=created_by)
         if status != "pending":
-            task_store.update_run(run_id, status=status)
+            set_status(run_id, status=status)
         return run_id
 
     def test_task_chat_dead_run_switch_allowed(self, temp_db, monkeypatch):
@@ -241,7 +243,7 @@ class TestSwitchEngineGates:
                 await _drain_until(ws, "chat_history")
                 _switch(ws)
                 frame = await _drain_until(ws, "switch_engine_denied")
-                assert "platform pool" in frame["message"]
+                assert "The platform has no account for that AI engine" in frame["message"]
         run_ws_scenario(scenario)
 
     def test_an_editor_never_switches_a_run_that_writes_knowledge(self, temp_db, monkeypatch):
@@ -270,7 +272,7 @@ class TestSwitchEngineGates:
                 await _drain_until(ws, "chat_history")
                 _switch(ws)
                 frame = await _drain_until(ws, "switch_engine_denied")
-                assert "manager when the run can change the agent's knowledge" in frame["message"]
+                assert "When the run can change the agent's knowledge, it is a manager" in frame["message"]
         run_ws_scenario(scenario)
 
     def test_continuation_target_chat_denied(self, temp_db, monkeypatch):
@@ -329,7 +331,7 @@ class TestSwitchEngineGates:
 
     def test_global_warmup_registry_refused(self, temp_db, monkeypatch):
         # A SECOND connection's warmup registers globally — the gate must see
-        # it (move_chat's connection-scoped blindness, audit finding).
+        # it (move_chat's connection-scoped blindness).
         stub_dashboard_seams(monkeypatch, FakeExecutionLayer())
         slug = make_test_agent()
         _enable_codex(slug)
@@ -601,10 +603,12 @@ class TestProbeLiveness:
         # The probe reads the run row off the loop: the synchronous
         # read must never run from the handler.
         import ws.dashboard as wsd
+        from ws import dashboard_chat_state
 
         def _on_loop(cid):
             raise AssertionError("task_run_active read on the loop")
         monkeypatch.setattr(wsd, "task_run_active", _on_loop)
+        monkeypatch.setattr(dashboard_chat_state, "task_run_active", _on_loop)
         from storage import database as task_store
 
         async def scenario():
@@ -667,8 +671,8 @@ class TestInteractiveSeedRestoreOnSpawnFailure:
         # The interactive path claims the history digest BEFORE the spawn
         # try-block; a failed spawn (offline satellite, missing CLI after an
         # engine switch, config error) must re-stamp the claimed reason so
-        # the NEXT successful warmup still restores context (audit finding —
-        # previously the seed was silently burned).
+        # the NEXT successful warmup still restores context (else the seed
+        # is silently burned).
         from storage import database as task_store
         from storage.db_settings import set_platform_setting
         from tests.fixtures.ws_dashboard_harness import set_username
@@ -715,7 +719,7 @@ class TestEngineSwitchSeedReason:
         task_store.update_chat(cid,
                                pending_history_seed="engine_switch:codex-cli")
         digest, notice = history_seed.consume_pending_seed_digest(cid)
-        assert "previous engine: OpenAI Codex" in notice  # the engine's display_name
+        assert "It ran on OpenAI Codex before" in notice  # the engine's display_name
         assert digest  # conversation restored
         # Claimed exactly once; card persisted with the machine-readable kind.
         assert task_store.get_chat(cid)["pending_history_seed"] == ""
@@ -752,3 +756,286 @@ class TestBelowEditorWarmupReason:
                 assert frame["reason"] == "below_editor", frame
                 assert "Shared only" in frame["error"]
         run_ws_scenario(scenario)
+
+
+# ---------------------------------------------------------------------------
+# The switch under a waiting card: the turn is stopped as a Stop stops it.
+# ---------------------------------------------------------------------------
+
+def _card_pump(cid: str, sid: str):
+    """A real pump of a turn that waits on a card on the chat, its card open
+    in the hook's registry. Its producer runs until it is stopped."""
+    from core.events import stream_pump
+    from core.events.common_events import PRODUCER_DONE, CommonEvent
+    from core.session.state import hook_state
+    events: asyncio.Queue = asyncio.Queue()
+
+    async def produce():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.put_nowait(CommonEvent(type=PRODUCER_DONE, data={}))    # a producer's own end
+    pump = stream_pump.ChatStreamPump(cid, sid, asyncio.ensure_future(produce()), events, None)
+    rid = f"r-card-{uuid.uuid4().hex[:8]}"
+    pump._permission_active = {"request_id": rid, "event_type": "permission_request"}
+    pump.waiter = hook_state.open_permission_wait(rid, sid)
+    stream_pump._active_pumps[cid] = pump
+    pump.start()
+    return pump
+
+
+def _end(pump) -> None:
+    """The test's own end of a pump the switch left running."""
+    from core.events.stream_pump import _active_pumps
+    pump.abort()
+    _active_pumps.pop(pump.chat_id, None)
+
+
+def _card_scene(monkeypatch, steps):
+    from core.events.stream_pump import _active_pumps
+    from core.session import chat_rebuild, session_state
+    layer = FakeExecutionLayer()
+    stub_dashboard_seams(monkeypatch, layer)
+    slug = make_test_agent()
+    _enable_codex(slug)
+    _grant("codex-cli")
+    sid = str(uuid.uuid4())
+    cid = _make_chat(slug, session_id=sid)
+    layer.alive.add(sid)
+    real_close, real_deny = chat_rebuild.close_chat_session, session_state.resolve_session_permissions
+
+    async def _close(chat, **kw):
+        steps.append("closed" + (", the turn over" if cid not in _active_pumps else ", the turn still on"))
+        layer.alive.discard(sid)
+        return await real_close(chat, **kw)
+
+    def _deny(session_id, approved=False):
+        steps.append("cards denied")
+        return real_deny(session_id, approved)
+    monkeypatch.setattr(chat_rebuild, "close_chat_session", _close)
+    monkeypatch.setattr(session_state, "resolve_session_permissions", _deny)
+    return layer, cid, sid
+
+
+class TestSwitchUnderACard:
+    def test_a_switch_under_a_card_in_order(self, temp_db, monkeypatch):
+        """The card denied, the turn stopped, its end awaited, then the close,
+        the rebind and the chat's line, in that order."""
+        from storage import database as task_store
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                pump = _card_pump(cid, sid)
+                _switch(ws)
+                await _drain_until(ws, "engine_switched", 10)
+                assert pump.waiter.is_set()                     # an answer now meets no waiter
+        run_ws_scenario(scenario)
+        assert steps[:3] == ["cards denied", "cards denied", "closed, the turn over"]
+        row = task_store.get_chat(cid)
+        assert row["execution_path"] == "codex-cli"
+        lines = [m for m in task_store.get_chat_messages(cid) if m.get("role") == "event"]
+        closed = [json.loads(m["event_data"]) for m in lines
+                  if dashboard_turn_lock.QUESTION_CLOSED in (m.get("event_data") or "")]
+        # The line says what it is, so the page titles it "Question not answered".
+        from ws import wire_events as wire
+        assert [(e["subtype"], e["reason"]) for e in closed] == [
+            (wire.SUBTYPE_SESSION_RESEEDED, wire.RESEEDED_QUESTION_CLOSED)]
+
+    def test_a_switch_from_the_socket_that_streams_the_turn(self, temp_db, monkeypatch):
+        """The person's own socket streams the turn under the card when the
+        switch comes: it runs inside the stream, and the turn's end it waits
+        for is not held up by that stream."""
+        from ws import chat_phase
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                pump = _card_pump(cid, sid)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                while (await _drain_until(ws, "chat_status", 10)).get("status") != chat_phase.STREAMING:
+                    pass
+                _switch(ws)
+                await _drain_until(ws, "engine_switched", 10)
+                assert pump.is_done and pump.waiter.is_set()
+        run_ws_scenario(scenario)
+        assert steps[:3] == ["cards denied", "cards denied", "closed, the turn over"]
+
+    def test_a_switch_the_request_refuses_stops_nothing(self, temp_db, monkeypatch):
+        """An unknown model is refused before anything is stopped."""
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                pump = _card_pump(cid, sid)
+                _switch(ws, model="no-such-model")
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert "model isn't available" in frame["message"]
+                assert not pump.is_done and not pump.waiter.is_set()
+                _end(pump)
+        run_ws_scenario(scenario)
+        assert steps == []
+
+    def test_another_persons_turn_takes_the_stop_rule(self, temp_db, monkeypatch):
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+        refusal = "Ana is working in this chat. Only Ana or a manager of this agent can stop the agent."
+
+        async def _decision(conn, chat_id):
+            return dashboard_turn_lock.StopDecision(refusal, None, False, {}, None)
+        monkeypatch.setattr(dashboard_turn_lock, "stop_decision", _decision)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                pump = _card_pump(cid, sid)
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == refusal and not pump.is_done and not pump.waiter.is_set()
+                _end(pump)
+        run_ws_scenario(scenario)
+
+    def test_an_answer_before_the_stop_refuses_the_switch(self, temp_db, monkeypatch):
+        """The card was answered while the Stop's rule was read: no card is
+        read again, and nothing is stopped."""
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+        real = dashboard_turn_lock.stop_decision
+        pumps: list = []
+
+        async def _decision(conn, chat_id):
+            found = await real(conn, chat_id)
+            pumps[0]._permission_active = None                  # the person answered it meanwhile
+            return found
+        monkeypatch.setattr(dashboard_turn_lock, "stop_decision", _decision)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                pumps.append(_card_pump(cid, sid))
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == "Finish or stop the current turn before switching engines."
+                assert not pumps[0].is_done
+                _end(pumps[0])
+        run_ws_scenario(scenario)
+
+    def test_a_rebind_that_fails_under_a_card_writes_no_line(self, temp_db, monkeypatch):
+        """The turn was stopped and closed, then the row's switch lost its race:
+        no line says the engine was changed."""
+        from storage import database as task_store
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+        monkeypatch.setattr(task_store, "rebind_chat_for_engine_switch", lambda *a, **k: False)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                _card_pump(cid, sid)
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == "The chat changed while switching. Try again."
+        run_ws_scenario(scenario)
+        assert task_store.get_chat(cid)["execution_path"] == "claude-code-cli"
+        assert not any(dashboard_turn_lock.QUESTION_CLOSED in (m.get("event_data") or "")
+                       for m in task_store.get_chat_messages(cid))
+
+    def test_a_turn_that_moved_after_the_stops_rule_is_not_stopped(self, temp_db, monkeypatch):
+        """What runs on the chat changed after the Stop's rule was read (the
+        card is the same): nothing is stopped, and the switch waits."""
+        import dataclasses
+
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+        real = dashboard_turn_lock.stop_decision
+        pumps: list = []
+
+        async def _decision(conn, chat_id):
+            return dataclasses.replace(await real(conn, chat_id), now=object())
+        monkeypatch.setattr(dashboard_turn_lock, "stop_decision", _decision)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                pumps.append(_card_pump(cid, sid))
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == "Finish or stop the current turn before switching engines."
+                assert not pumps[0].is_done and not pumps[0].waiter.is_set()
+                _end(pumps[0])
+        run_ws_scenario(scenario)
+        assert steps == []
+
+    def test_a_session_that_still_runs_after_the_close_binds_nothing(self, temp_db, monkeypatch):
+        from core.session import chat_rebuild
+        from storage import database as task_store
+        from ws import dashboard_turn_lock
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+
+        async def _keeps_running(chat, **kw):
+            steps.append("closed, the session still on")
+            return True
+        monkeypatch.setattr(chat_rebuild, "close_chat_session", _keeps_running)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                _card_pump(cid, sid)
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == dashboard_turn_lock.STILL_ACTIVE
+        run_ws_scenario(scenario)
+        assert task_store.get_chat(cid)["execution_path"] == "claude-code-cli"
+        assert steps[-1] == "closed, the session still on"
+
+    def test_a_close_that_raises_binds_nothing(self, temp_db, monkeypatch):
+        from core.session import chat_rebuild
+        from storage import database as task_store
+        steps: list[str] = []
+        _layer, cid, sid = _card_scene(monkeypatch, steps)
+
+        async def _raises(chat, **kw):
+            raise RuntimeError("the machine went away")
+        monkeypatch.setattr(chat_rebuild, "close_chat_session", _raises)
+
+        async def scenario():
+            async with dashboard_connection(session_cookie()) as ws:
+                await drain_startup(ws)
+                ws.client_send({"type": "resume_chat", "chat_id": cid})
+                await _drain_until(ws, "queue_snapshot")
+                _card_pump(cid, sid)
+                _switch(ws)
+                frame = await _drain_until(ws, "switch_engine_denied", 10)
+                assert frame["message"] == "The chat changed while switching. Try again."
+        run_ws_scenario(scenario)
+        from ws import dashboard_turn_lock
+        assert task_store.get_chat(cid)["execution_path"] == "claude-code-cli"
+        assert steps == ["cards denied", "cards denied"]
+        assert not any(dashboard_turn_lock.QUESTION_CLOSED in (m.get("event_data") or "")
+                       for m in task_store.get_chat_messages(cid))

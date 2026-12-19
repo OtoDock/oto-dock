@@ -36,6 +36,7 @@ def agent(temp_db, monkeypatch):
         conn.commit()
     mcp_permissions.reset_cache()
     monkeypatch.setattr(tool_listing, "schedule", lambda *a: None)
+    monkeypatch.setattr(tool_listing, "credential_arrived", lambda *a, **k: None)
     yield
     mcp_permissions.reset_cache()
 
@@ -71,14 +72,16 @@ def test_the_hints_served_are_the_platforms_labels_never_the_programs(agent):
 
 def test_an_unlabelled_tool_the_listing_job_reaches_is_listed_once_by_it(agent, monkeypatch):
     from services.mcp import mcp_registry
-    scheduled = []
-    monkeypatch.setattr(tool_listing, "schedule", lambda agent, name: scheduled.append((agent, name)))
+    arrived = []
+    monkeypatch.setattr(tool_listing, "credential_arrived", lambda name, **kw: arrived.append((name, kw)))
+    monkeypatch.setattr(tool_listing, "_sub_of", lambda person: f"sub-{person}")
 
     class _M:
-        name, placement = "x-mcp", "any"
+        name, placement, tool_arg_paths = "x-mcp", "any", ()
     monkeypatch.setattr(mcp_permissions, "manifest_for_server", lambda server: _M())
     tool_listing.keep(SCOPE, "x-mcp", "fp1", json.loads(json.dumps(LISTING)))
-    assert scheduled == [(AGENT, "x-mcp")]
+    assert arrived == [("x-mcp", {"agents": (AGENT,), "person": "sub-alice", "or_agent": True,
+                                  "agent_after": True})]
     del mcp_registry
 
 
@@ -226,3 +229,72 @@ def test_a_docker_tools_record_on_the_real_store(agent, tmp_path):
     assert "dock-mcp" in mcp_store.get_keep_running()
     mcp_store.set_keep_running("dock-mcp", False)
     assert "dock-mcp" not in mcp_store.get_keep_running()
+
+
+def test_a_declared_place_the_tool_does_not_have_is_an_error_line(agent, monkeypatch, caplog):
+    from services.mcp.mcp_registry import _parse_tool_arg_paths
+
+    class _M:
+        name, placement = "x-mcp", "machine"
+        tool_arg_paths = _parse_tool_arg_paths(
+            {"look": {"path": {"mode": "read"}, "pth": {"mode": "read"}}, "absent": {"path": {}}}, "x-mcp")
+    monkeypatch.setattr(mcp_permissions, "manifest_for_server", lambda server: _M())
+    monkeypatch.setattr(tool_listing, "_named_places", set())
+
+    def named(server):
+        return [r.getMessage().split("'")[1] for r in caplog.records
+                if r.levelname == "ERROR" and r.getMessage().startswith(f"tool listing: {server}:")]
+    listing = json.loads(json.dumps(LISTING))
+    listing["lists"]["tools/list"][0]["inputSchema"] = {
+        "type": "object", "properties": {"path": {"type": "string"}}}
+    with caplog.at_level("ERROR"):
+        assert tool_listing.keep(SCOPE, "x-mcp", "fp1", listing)
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+        "tool listing: x-mcp: tool_arg_paths names 'pth' of look, and the tool has no such argument, "
+        "so that path is not checked"]
+    assert tool_listing.newest_tools("x-mcp")[0]["name"] == "look" and tool_listing.newest_tools("y-mcp") == []
+    # Once a process for each server and place, however often a list is kept.
+    caplog.clear()
+    with caplog.at_level("ERROR"):
+        for server in ("x-mcp", "x-mcp", "z-mcp", "z-mcp"):
+            assert tool_listing.keep(SCOPE, server, "fp2", listing)
+    assert (named("x-mcp"), named("z-mcp")) == ([], ["pth"])
+    # A second place of the same server has a line of its own.
+    caplog.clear()
+    _M.tool_arg_paths = _parse_tool_arg_paths(
+        {"look": {"path": {"mode": "read"}, "pth": {"mode": "read"}, "qth": {"mode": "read"}}}, "x-mcp")
+    with caplog.at_level("ERROR"):
+        for _ in range(2):
+            assert tool_listing.keep(SCOPE, "x-mcp", "fp3", listing)
+    assert named("x-mcp") == ["qth"]
+
+
+@pytest.mark.parametrize("json_path, schema, known", [
+    ("path", {"type": "object", "properties": {"path": {}}}, True),
+    ("pth", {"type": "object", "properties": {"path": {}}}, False),
+    ("pth", {"type": "object"}, True),
+    ("pth", {}, True),
+    ("paths[*]", {"properties": {"paths": {"type": "array", "items": {"type": "string"}}}}, True),
+    ("paths[*]", {"properties": {"paths": {"type": "array"}}}, True),
+    ("paths[*]", {"properties": {"paths": {"type": "string"}}}, False),
+    ("paths[*]", {"properties": {"paths": {"anyOf": [{"type": "string"}, {"type": "array", "items": {}}]}}}, True),
+    ("paths[*]", {"properties": {"paths": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}, False),
+    ("a.b", {"properties": {"a": {"type": "object", "properties": {"b": {}}}}}, True),
+    ("a.b", {"properties": {"a": {"type": "object", "properties": {"c": {}}}}}, False),
+    ("a.b", {"properties": {"a": {"type": "string"}}}, False),
+    ("a[*].b", {"properties": {"a": {"items": {"$ref": "#/$defs/B"}}}, "$defs": {"B": {"properties": {"b": {}}}}},
+     True),
+    ("a[*].b", {"properties": {"a": {"items": {"$ref": "#/$defs/B"}}}, "$defs": {"B": {"properties": {"c": {}}}}},
+     False),
+    ("a.b", {"properties": {"a": {"$ref": "https://host/schema"}}}, True),
+    ("a.b", {"properties": {"a": {"$ref": "#/$defs/none"}}}, True),
+    ("a.b", {"properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"$ref": "#/$defs/A"}}}, True),
+    ("a.b", {"properties": {"a": {"$ref": "#/$defs/A"}},
+             "$defs": {"A": {"anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/A"}]}}}, True),
+])
+def test_a_declared_place_is_compared_with_the_tools_schema(json_path, schema, known):
+    from services.mcp.mcp_registry import _parse_tool_arg_paths
+    from services.mcp.tool_listing import unknown_places
+    declared = _parse_tool_arg_paths({"look": {json_path: {}}}, "x-mcp")
+    assert (unknown_places(declared, [{"name": "look", "inputSchema": schema}]) == []) is known
+    assert unknown_places(declared, [{"name": "other", "inputSchema": {"properties": {}}}]) == []

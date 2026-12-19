@@ -1,8 +1,7 @@
 """The agent tree leaf — ``core/layout.py`` — and its two mirrors: the
 byte copy the satellite runs (``satellite/_vendored/layout.py``, hash-pinned
 in ``satellite/config.py``) and the dashboard's ``lib/layout/tree.ts`` (read
-here by regex, the way ``tests/remote/test_placement.py`` reads its mirror).
-Core-seams phase 10."""
+here by regex, the way ``tests/remote/test_placement.py`` reads its mirror)."""
 
 from __future__ import annotations
 

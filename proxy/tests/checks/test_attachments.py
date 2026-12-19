@@ -1,4 +1,4 @@
-"""Attachments and the loops (CHECKS.md "Governance", "The feedback loop"):
+"""Attachments and the loops:
 checks named on a task's create and edit, on a delegation's spawn and on an
 app's button, copied onto the run's chat row; a failed check fails the run
 with its report and rides a delegation's hand-back; run_check by hand.
@@ -241,22 +241,15 @@ def test_the_session_routes_attach_detach_and_guard_what_they_must(rig):
 
 
 def test_a_tasks_run_does_not_change_the_agents_checks(rig):
-    # The manager's own task run holds a token with the manager's role:
-    # the agent's checks and the spend cap still change only with a person
-    # there (a chat's session or the dashboard).
-    doc = {"doc": {"name": "must", "mandatory": False, "applies": ["tasks"], "condition": {"always": True},
-                   "schema": SCHEMA}}
+    # The manager's own task run holds a token with the manager's role: the
+    # spend cap still changes only with a person there (a chat's session or
+    # the dashboard). The agent's checks themselves change only by a person's
+    # press on a card, which a run's session never draws
+    # (tests/api/test_self_config_doors.py).
     task_store.create_chat("task-run-gov", "alice-sub", AGENT, "auto", model="m", source_type="task")
     task_store.update_chat("task-run-gov", session_id="sess-task-gov")
     run = _checks_client(_alice(session_id="sess-task-gov", agent=AGENT))
-    assert run.put(f"/v1/agents/{AGENT}/checks/must", json=doc).status_code == 403
-    assert run.delete(f"/v1/agents/{AGENT}/checks/must").status_code == 403
     assert run.patch(f"/v1/agents/{AGENT}/check-settings", json={"daily_cap_usd": None}).status_code == 403
     assert d.load_check(AGENT, "", "must").mandatory is True
-    task_store.create_chat(CHAT, "alice-sub", AGENT, "auto", model="m")
-    task_store.update_chat(CHAT, session_id=SID)
-    chat = _checks_client(_alice(session_id=SID, agent=AGENT))
-    assert chat.put(f"/v1/agents/{AGENT}/checks/must", json=doc).status_code == 200
-    assert d.load_check(AGENT, "", "must").mandatory is False
     assert _checks_client(_alice()).patch(f"/v1/agents/{AGENT}/check-settings",
                                           json={"daily_cap_usd": 5}).status_code == 200

@@ -1,11 +1,11 @@
 """The PostToolUse forwarder must ship the RESULT BODY, not an empty string.
 
-Live-found on T1 (2026-07-08, session N): the hook read ``inp["tool_result"]``
-but the CLI's PostToolUse input carries the result under ``tool_response``
-(CLI 2.1.201) — so every headless Claude tool pill shipped an empty
-``result_content`` ("ok" summaries, no Output section) while codex normal
-chats and interactive transcripts showed full output. These tests lock the
-key fallback and the stdout+stderr extraction.
+The trap: a hook that reads ``inp["tool_result"]`` gets nothing, the CLI's
+PostToolUse input carries the result under ``tool_response`` (CLI 2.1.201) —
+so every headless Claude tool pill shipped an empty ``result_content`` ("ok"
+summaries, no Output section) while codex normal chats and interactive
+transcripts showed full output. These tests lock the key fallback and the
+stdout+stderr extraction.
 """
 
 from __future__ import annotations
@@ -245,8 +245,9 @@ class TestResultFiles:
         assert out[3] == {"type": "image", "mime": "image/png", "skipped_bytes": 3}
 
     def test_a_failed_call_sends_no_files(self, monkeypatch, capsys):
-        failed = {**self._INPUT, "tool_response": [
-            _IMAGE, {"type": "text", "text": "Error: the map service refused"}]}
+        failed = {**self._INPUT, "hook_event_name": "PostToolUseFailure",
+                  "error": "the map service refused"}
+        failed.pop("tool_response", None)
         posted, out = _run_with_answers(monkeypatch, capsys, failed,
                                         [{"status": "ok", "result_files": True}])
         assert len(posted) == 1 and out == ""

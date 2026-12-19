@@ -23,7 +23,9 @@ Every op touches the engine's own folder only. The session manager answers
 ``busy`` for ``list``, ``pull``, ``commit`` and ``delete`` while a live
 session holds one of the ids; ``stat`` and ``discard`` are answered anyway.
 A staging folder a day old is swept at the satellite's start
-(``sweep_all_staging``) and at a move's first push into the agent.
+(``sweep_all_staging``) and at a move's first push into the agent. A push,
+a commit and a delete are refused while the disk of the engine's folder is
+away (``transport/sync_mounts``).
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ from pathlib import Path
 from .._vendored import layout
 from ..engines import ENGINES
 from ..host import safe_fs, session_retention
+from ..host.auth_paths import is_safe_slug
+from ..transport import sync_mounts
 
 OP_LIST = "list"
 OP_STAT = "stat"
@@ -67,10 +71,9 @@ _UUID_RE = re.compile(
 )
 _USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", re.IGNORECASE)
 _WINDOWS_DEVICES = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"{port}{n}" for port in ("com", "lpt") for n in (*"0123456789", "\u00b9", "\u00b2", "\u00b3")}
 )
 
 
@@ -85,7 +88,7 @@ def is_session_id(value: object) -> bool:
 
 def is_safe_username(value: object) -> bool:
     """Empty (the workspace home) or a name safe to join as one folder."""
-    return value == "" or (isinstance(value, str) and bool(_USER_RE.match(value)))
+    return value == "" or (isinstance(value, str) and bool(_USER_RE.fullmatch(value)))
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,7 @@ def parse_scope(msg: dict, *, need_move: bool = False) -> Scope:
     if eng is None:
         raise MoveRefused("unknown engine")
     slug = str(msg.get("agent_slug") or "")
-    if not _SLUG_RE.match(slug):
+    if not is_safe_slug(slug):
         raise MoveRefused("unsafe agent_slug")
     username = msg.get("username") or ""
     if not is_safe_username(username):
@@ -141,7 +144,7 @@ def check_rel(scope: Scope, rel: object) -> tuple[list[str], str]:
     if len(parts) > MAX_SEGMENTS:
         raise MoveRefused("rel too deep")
     for seg in parts:
-        if (not _SEGMENT_RE.match(seg) or set(seg) == {"."} or seg.endswith(".")
+        if (not _SEGMENT_RE.fullmatch(seg) or set(seg) == {"."} or seg.endswith(".")
                 or seg.split(".")[0].lower() in _WINDOWS_DEVICES):
             raise MoveRefused("unsafe rel")
     if parts[0] != scope.config_dir:
@@ -150,6 +153,19 @@ def check_rel(scope: Scope, rel: object) -> tuple[list[str], str]:
     if hit is None:
         raise MoveRefused("rel is not a file of this session")
     return parts, hit[1]
+
+
+def _engine_rel(scope: Scope) -> str:
+    """The engine's own folder under the home, agent-relative."""
+    return f"{scope.home}/{scope.config_dir}"
+
+
+def _refuse_if_away(agents_dir: Path, scope: Scope) -> None:
+    """A commit or a delete, in its thread: refused while the disk of the
+    engine's folder is away (``sync_mounts.away_now``), so nothing is placed
+    in or removed from an empty mount point."""
+    if sync_mounts.away_now(agents_dir / scope.agent_slug, _engine_rel(scope)) is not None:
+        raise MoveRefused(sync_mounts.FOLDER_AWAY)
 
 
 def _sha256_fd(fd: int) -> tuple[str, int]:
@@ -273,6 +289,9 @@ def write_chunk(agents_dir: Path, scope: Scope, rel: object, data: bytes, *,
         raise MoveRefused("bad chunk index")
     key = (scope.move_id, key_rel)
     if index == 0:
+        # On the loop: the unmounted set in memory; the commit asks the disk.
+        if sync_mounts.unmounted_above(agents_dir / scope.agent_slug, _engine_rel(scope)) is not None:
+            raise MoveRefused(sync_mounts.FOLDER_AWAY)
         if scope.move_id not in _move_bytes:
             sweep_staging(agents_dir, scope.agent_slug)
             _move_bytes[scope.move_id] = 0
@@ -345,7 +364,9 @@ def commit(agents_dir: Path, scope: Scope) -> list[dict]:
     per home: a second one makes Claude's resume by id fail; another
     engine's file of the same id stays), then each staged file is renamed
     beneath the agents root, never through a link. Returns the placed files
-    with their sizes and hashes."""
+    with their sizes and hashes. Refused while the disk of the engine's
+    folder is away."""
+    _refuse_if_away(agents_dir, scope)
     staged = _staged(agents_dir, scope)
     if not any(kind == session_retention.MAIN for _parts, kind in staged):
         raise MoveRefused("nothing staged for this session")
@@ -407,7 +428,9 @@ def discard(agents_dir: Path, scope: Scope) -> None:
 def delete(agents_dir: Path, scope: Scope) -> int:
     """Remove the session's files from the engine's own folder under its
     home (the sibling folder walked without links; another engine's file of
-    the same id stays). Returns how many files went."""
+    the same id stays). Returns how many files went. Refused while the disk
+    of the engine's folder is away."""
+    _refuse_if_away(agents_dir, scope)
     home = _home_path(agents_dir, scope)
     gone = 0
     for f, ref, sibling in list(session_retention.iter_home_session_files(home)):
@@ -449,6 +472,6 @@ def sweep_all_staging(agents_dir: Path, *, now: float | None = None) -> int:
     now = time.time() if now is None else now
     n = 0
     for d in session_retention._subdirs(agents_dir):
-        if _SLUG_RE.match(d.name):
+        if is_safe_slug(d.name):
             n += sweep_staging(agents_dir, d.name, now=now)
     return n

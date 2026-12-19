@@ -168,6 +168,133 @@ def test_control_response_and_assistant_dropped():
     assert t.feed({"type": "assistant", "message": {}}) == []
 
 
+# ---------------------------------------------------------------------------
+# a kind of line the translator does not know: dropped, and heard once
+# ---------------------------------------------------------------------------
+
+def _translator_records(caplog) -> list:
+    return [r for r in caplog.records if r.name == "cli-translator"]
+
+
+def test_an_unknown_type_is_no_event_and_one_warning_naming_the_kind_only(caplog):
+    """A new or renamed top-level kind could carry answers: a WARNING with the
+    kind and never the line, once per session (the translator is rebuilt
+    every turn), and again for another session."""
+    import logging
+
+    from core.layers.cli import translator as tr
+    line = {"type": "brand_new_kind", "text": "the secret answer"}
+    tr._unknown_logged.difference_update({("s-unk", "brand_new_kind"), ("s-unk2", "brand_new_kind")})
+    with caplog.at_level(logging.INFO, logger="cli-translator"):
+        assert ClaudeCLIEventTranslator("s-unk").feed(dict(line)) == []
+        assert ClaudeCLIEventTranslator("s-unk").feed(dict(line)) == []   # next turn
+    (warning,) = _translator_records(caplog)
+    assert warning.levelno == logging.WARNING
+    assert "brand_new_kind" in warning.getMessage() and "secret" not in warning.getMessage()
+    with caplog.at_level(logging.INFO, logger="cli-translator"):
+        assert ClaudeCLIEventTranslator("s-unk2").feed(dict(line)) == []
+    assert len(_translator_records(caplog)) == 2
+
+
+def test_an_engine_warning_is_logged_by_its_tag_once_per_session_never_its_text(caplog):
+    import logging
+    tr = ClaudeCLIEventTranslator("s-warned")
+    frame = {"type": "system", "subtype": "informational", "level": "warning",
+             "tag": "auto_mode_no_server_check", "content": "the secret words of the warning"}
+    with caplog.at_level(logging.DEBUG, logger="cli-translator"):
+        assert tr.feed(dict(frame)) == []
+        assert tr.feed(dict(frame)) == []
+        assert tr.feed({**frame, "tag": "transcript_not_saved"}) == []
+    records = _translator_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING]
+    text = " ".join(r.getMessage() for r in records)
+    assert "auto_mode_no_server_check" in text and "transcript_not_saved" in text
+    assert "secret words" not in text
+
+
+def test_an_unknown_system_subtype_is_no_event_no_row_and_one_info(caplog):
+    """Nothing of it reaches the pump, so it is no hidden chat row, and an
+    INFO names the subtype once per session."""
+    import logging
+
+    from core.layers.cli import translator as tr
+    from core.layers.cli.layer import cli_chunk_to_events
+    frame = {"type": "system", "subtype": "brand_new_subtype", "detail": "the secret start data"}
+    tr._unknown_logged.discard(("s-unk-sys", "system/brand_new_subtype"))
+    with caplog.at_level(logging.INFO, logger="cli-translator"):
+        out = ClaudeCLIEventTranslator("s-unk-sys").feed(dict(frame))
+        assert ClaudeCLIEventTranslator("s-unk-sys").feed(dict(frame)) == []
+    assert out == [] and [e for c in out for e in cli_chunk_to_events(c)] == []
+    (info,) = _translator_records(caplog)
+    assert info.levelno == logging.INFO
+    assert "brand_new_subtype" in info.getMessage() and "secret" not in info.getMessage()
+
+
+def test_the_remembered_kinds_are_bounded_per_process(monkeypatch):
+    from core.layers.cli import translator as tr
+    monkeypatch.setattr(tr, "_unknown_logged", set())
+    monkeypatch.setattr(tr, "_UNKNOWN_LOGGED_CAP", 3)
+    for n in range(10):
+        ClaudeCLIEventTranslator(f"s-cap-{n}").feed({"type": "brand_new_kind"})
+    assert 0 < len(tr._unknown_logged) <= 3
+
+
+@pytest.mark.parametrize("subtype, event", [
+    ("compacting", "context_compact"), ("compact_boundary", "context_compact"),
+    ("api_retry", "system"),
+])
+def test_each_pass_through_subtype_still_yields(subtype, event, caplog):
+    """The subtypes a reader of the translated stream matches: the compaction
+    (``cli_chunk_to_events``) and a paired computer's failed connections
+    (``computer_reach``)."""
+    import logging
+
+    from core.layers.cli import translator as tr
+    from core.layers.cli.layer import cli_chunk_to_events
+    assert subtype in tr._PASS_THROUGH_SUBTYPES
+    with caplog.at_level(logging.INFO, logger="cli-translator"):
+        out = ClaudeCLIEventTranslator("s-pass").feed(
+            {"type": "system", "subtype": subtype, "attempt": 1, "compact_metadata": {}})
+    assert len(out) == 1 and out[0].event_data["subtype"] == subtype
+    assert [e.type for e in cli_chunk_to_events(out[0])] == [event]
+    assert _translator_records(caplog) == []
+
+
+@pytest.mark.parametrize("line", [
+    {"type": "control_response", "response": {}},
+    {"type": "control_cancel_request", "request_id": "r-1"},
+    {"type": "tool_progress", "tool_use_id": "hook-PreToolUse-t-heartbeat-0", "heartbeat": True},
+    {"type": "keep_alive"},
+    {"type": "rate_limit_event"},
+    {"type": "_turn_ended"},
+    {"type": "error", "error": "the computer's own error"},
+])
+def test_each_known_silent_type_yields_nothing_and_logs_nothing(line, caplog):
+    import logging
+    tr = ClaudeCLIEventTranslator("s-silent")
+    with caplog.at_level(logging.DEBUG, logger="cli-translator"):
+        assert tr.feed(dict(line)) == []
+    assert _translator_records(caplog) == []
+
+
+def test_an_unknown_type_and_a_keep_alive_read_between_turns_are_nobodys():
+    """Neither is an answer nobody read (the census warns of those); only a
+    keep_alive is a liveness line, which moves no reader's clock."""
+    from core.layers.cli.translator import (
+        FRAME_MAIN,
+        FRAME_NEUTRAL,
+        frame_kind,
+        liveness_only,
+    )
+    assert frame_kind({"type": "brand_new_kind"}) == FRAME_NEUTRAL
+    assert frame_kind({"type": "keep_alive"}) == FRAME_NEUTRAL
+    assert frame_kind({"type": "user", "message": {}}) == FRAME_MAIN
+    assert liveness_only({"type": "keep_alive"})
+    assert not liveness_only({"type": "brand_new_kind"})
+    assert not liveness_only({"type": "tool_progress", "heartbeat": True})
+    assert not liveness_only("keep_alive")
+
+
 def test_text_streaming_with_separator_between_blocks():
     t = ClaudeCLIEventTranslator("s1")
     events = [

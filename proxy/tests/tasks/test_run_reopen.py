@@ -11,6 +11,7 @@ the pass)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from core import background, drain
-from core.events import chat_writer, stream_pump, turn_ending
+from core.events import chat_writer, turn_ending
 from core.events.common_events import (
     DONE,
     ERROR,
@@ -43,6 +44,7 @@ from services.scheduler import (
 from storage import database as task_store
 from storage.automation import db_tasks, run_status
 from storage.chat import cut_records, open_turns
+from tests.tasks._run_rows import sent, set_status, task_of_row
 from tests.tasks.test_run_stream_terminal import _drive, _Layer, _settle
 from ws import wire_events as wire
 
@@ -94,10 +96,12 @@ class _ToolsLayer(_CutLayer):
 def _delegated(task_id: str) -> shared.TaskDefinition:
     db_tasks.create_dynamic_task(task_id, "agent-x", "count", "count to four", "cli", "one_time",
                                  None, None, 0, 600, None, scope="agent",
-                                 notification_mode="none")
+                                 notification_mode="none", on_complete_agent="boss",
+                                 on_complete_prompt="{{output}}")
     shared._dynamic_task_ids.add(task_id)
     return shared.TaskDefinition(id=task_id, name="count", agent="agent-x", prompt="count to four",
-                                 scope="agent", notification_mode="none", delay_seconds=0)
+                                 scope="agent", notification_mode="none", delay_seconds=0,
+                                 on_complete_agent="boss", on_complete_prompt="{{output}}")
 
 
 @pytest.fixture(autouse=True)
@@ -118,6 +122,7 @@ def results(monkeypatch):
 
     async def _deliver(task, final_status, output, **kw):
         got.append((kw.get("run_id") or "", final_status, output))
+        await asyncio.to_thread(sent, kw.get("run_id") or "")
     monkeypatch.setattr(delivery, "_deliver_task_result", _deliver)
     return got
 
@@ -125,8 +130,7 @@ def results(monkeypatch):
 async def _stop_the_platform(run_task: asyncio.Task, layer: _CutLayer, chat_id: str) -> None:
     """The graceful stop, as ``startup`` runs it: the ending noted, the runs
     cancelled, the sessions closed."""
-    stream_pump.note_platform_ending()
-    shared._shutting_down = True
+    drain.note_stopping()
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task
@@ -153,8 +157,7 @@ async def _reports() -> int:
 def _boot() -> dict:
     """The next process: nothing is stopping, and the boot reads what was
     left on a database a record-keeping server ran on."""
-    shared._shutting_down = False
-    stream_pump._platform_ending = False
+    drain._stopping = False
     drain.reset_for_tests()
     left = cut_turns.record_at_boot(clean_stop=True, catches_up=True)
     run_recovery.defer_orphaned_runs(catches_up=True, clean_stop=True)
@@ -191,6 +194,8 @@ async def test_a_run_the_stop_cut_is_reopened_and_its_delegator_gets_one_result(
 
         assert _boot() == {"waiting": 0, "pending": 1, "ended": 0}
         assert temp_db.get_run(run_id)["status"] == run_status.RUNNING
+        # What the round spent before the stop.
+        temp_db.update_chat(chat_id, total_cost=0.10)
 
         layer.cut, layer._closed = False, asyncio.Event()
         assert await _pass() == 1
@@ -209,6 +214,7 @@ async def test_a_run_the_stop_cut_is_reopened_and_its_delegator_gets_one_result(
     row = temp_db.get_run(run_id)
     assert row["status"] == run_status.COMPLETED
     assert row["started_at"] == started_at                 # the first start's
+    assert row["cost_usd"] == pytest.approx(0.10)          # and its cost before the stop
     # The engine was told once, in the platform's words, and no tool or
     # prompt of the first start was sent again.
     assert layer.prompts == ["count to four", continue_pass.CONTINUE_WORDS]
@@ -222,6 +228,58 @@ async def test_a_run_the_stop_cut_is_reopened_and_its_delegator_gets_one_result(
     [record] = [r for r in cut_records.in_state(cut_records.CONTINUED)]
     assert (record["run_id"], record["cause"], record["reason"]) == (
         run_id, cut_records.CAUSE_STOP, "its run was reopened")
+
+
+class _PlatformEngineLayer(_CutLayer):
+    """The platform's own engine (Direct LLM): its turn says half, then
+    waits, and an abort of its pump cancels the turn with no ending of its
+    own, as an aborted stream gives none."""
+
+    async def send_message(self, session_id, prompt, **kw):
+        self.prompts.append(prompt)
+        yield CommonEvent(type=TEXT, data={"content": "Half the work. "})
+        self.half.set()
+        await asyncio.Event().wait()
+        yield CommonEvent(type=DONE, data={})
+
+
+@pytest.mark.asyncio
+async def test_a_run_on_the_platforms_own_engine_is_left_for_the_restart_when_the_stop_flushes_its_pump(
+        temp_db, monkeypatch, results):
+    """The stop's order: what it gives back runs right after the workers
+    stop, so the pumps' flush aborts a run's pump before the runs are
+    cancelled. A run whose engine is the platform's own reads that abort as
+    the platform's stop, never as a turn that ended on its own: it stays
+    running for the restart, with no result of half an answer."""
+    import logging
+
+    import startup_shutdown
+    run_id, task_id = "run-pe1", "t-pe1"
+    chat_id = f"task-{run_id}"
+    layer = _PlatformEngineLayer()
+    t, _q = _drive(monkeypatch, layer, _delegated(task_id), run_id, SID)
+    try:
+        await asyncio.wait_for(layer.half.wait(), 10)
+        drain.note_stopping()
+        await startup_shutdown._give_back_first(logging.getLogger("test"))
+        # The run reads its pump's end by itself and its task ends: that read
+        # is what this test asserts, so it is waited for, then the
+        # scheduler's step comes.
+        await asyncio.wait_for(asyncio.shield(t), 10)
+        t.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+        await layer.close_session(SID)
+        await _settle(chat_id)
+    finally:
+        shared._running_tasks.pop(run_id, None)
+        shared._active_task_ids.pop(task_id, None)
+        shared._run_subscribers.pop(run_id, None)
+        shared._run_event_buffer.pop(run_id, None)
+        shared._dynamic_task_ids.discard(task_id)
+    row = temp_db.get_run(run_id)
+    assert (row["status"], row["error_message"]) == (run_status.RUNNING, None)
+    assert results == []
 
 
 @pytest.mark.asyncio
@@ -290,13 +348,12 @@ async def test_a_person_who_stopped_the_run_under_the_stop_is_not_left_for_a_reo
     t, _q = _drive(monkeypatch, layer, _delegated(task_id), run_id, SID)
     try:
         await asyncio.wait_for(layer.half.wait(), 10)
-        stream_pump.note_platform_ending()
-        shared._shutting_down = True
+        drain.note_stopping()
         assert await scheduler.cancel_run(run_id)          # the person's Stop
         await asyncio.wait_for(t, 10)
         await _settle(chat_id)
     finally:
-        shared._shutting_down = False
+        drain._stopping = False
         shared._run_subscribers.pop(run_id, None)
         shared._run_event_buffer.pop(run_id, None)
         shared._dynamic_task_ids.discard(task_id)
@@ -316,7 +373,7 @@ def _run(run_id: str, *, status: str = "running", task_type: str | None = None,
         fields |= {"chat_id": chat_id, "session_id": f"sid-{run_id}"}
     if completed:
         fields["completed_at"] = "2026-01-01T00:00:00+00:00"
-    task_store.update_run(run_id, **fields)
+    set_status(run_id, **fields)
 
 
 @pytest.mark.asyncio
@@ -338,7 +395,7 @@ async def test_the_words_read_what_the_pump_saved_of_each_call(temp_db, monkeypa
         shared._run_event_buffer.pop(run_id, None)
         shared._dynamic_task_ids.discard(task_id)
     assert continue_pass._tool_calls_since(chat_id, "") == [
-        "Write (answered)", "mcp__mail__send (no answer, it may have finished)"]
+        "Write (finished)", "mcp__mail__send (no answer, it may have run)"]
 
 
 def test_on_a_stamped_database_the_boot_keeps_what_reopens(temp_db):
@@ -351,7 +408,9 @@ def test_on_a_stamped_database_the_boot_keeps_what_reopens(temp_db):
     assert temp_db.get_run("run-local")["status"] == "running"
     assert temp_db.get_run("run-pending")["status"] == "pending"
     assert temp_db.get_run("run-judge")["status"] == "failed"
-    assert temp_db.get_run("run-had-ended")["status"] == "failed"
+    # A run that had ended (a person's turn took it up again) ends as that
+    # turn's close would: completed.
+    assert temp_db.get_run("run-had-ended")["status"] == "completed"
     # The kept run that had started has a record the pass takes. One that
     # never started needs none.
     [record] = cut_records.in_state(cut_records.PENDING)
@@ -371,7 +430,7 @@ def _told(monkeypatch) -> list[str]:
         said.append(kw.get("run_id"))
     monkeypatch.setattr(scheduler, "_deliver_task_result", _deliver)
     monkeypatch.setattr(task_store, "get_dynamic_task", lambda task_id: {"id": task_id})
-    monkeypatch.setattr(scheduler, "_row_to_task", lambda row: row)
+    monkeypatch.setattr(scheduler, "_row_to_task", task_of_row)
     return said
 
 
@@ -486,11 +545,12 @@ def test_a_run_ended_by_the_pass_and_a_lapsed_deadline_at_once_is_told_once(temp
 
 
 def test_a_process_ended_between_the_fail_and_the_report_reports_nothing(temp_db, monkeypatch):
-    """The known limit (the roadmap's line): the next pass finds the run over.
-    It is never told twice, and the run's row says how it ended."""
+    """The known limit: the next pass finds the run over. It is never told
+    twice, and the run's row says how it ended."""
     told = _told(monkeypatch)
     _run("run-gap")
-    assert task_store.fail_live_run("run-gap", run_recovery.RUN_CUT)
+    assert task_store.end_run("run-gap", run_status.FAILED, error_message=run_recovery.RUN_CUT,
+                              completed_at=run_recovery._now())
     asyncio.run(run_recovery._fail_and_report("run-gap", "task-run-gap", run_recovery.RUN_CUT))
     assert told == []
     assert temp_db.get_run("run-gap")["error_message"] == run_recovery.RUN_CUT
@@ -506,11 +566,14 @@ def test_of_many_that_race_to_fail_a_run_one_is_told_it_did(temp_db, monkeypatch
 
     def _try(_):
         gate.wait()
-        return task_store.fail_live_run("run-race", run_recovery.RUN_CUT)
+        return task_store.end_run("run-race", run_status.FAILED, error_message=run_recovery.RUN_CUT,
+                                  completed_at=run_recovery._now())
     with ThreadPoolExecutor(8) as pool:
-        assert sorted(pool.map(_try, range(8))) == [False] * 7 + [True]
+        answers = list(pool.map(_try, range(8)))
+    [won] = [a for a in answers if a is not None]
+    assert answers.count(None) == 7 and won["first_end"] is True
     assert heard == [("run-race", run_status.FAILED)]
-    assert not task_store.fail_live_run("run-race", "again")
+    assert task_store.end_run("run-race", run_status.FAILED, error_message="again") is None
     assert len(heard) == 1
     assert temp_db.get_run("run-race")["error_message"] == run_recovery.RUN_CUT
 
@@ -538,7 +601,7 @@ def test_a_kept_run_that_cannot_have_a_record_fails_with_its_report(temp_db, mon
     for run_id, facts in (("run-nosid", {}),
                           ("run-nochat", {"chat_id": "task-gone", "session_id": SID})):
         task_store.create_run(run_id, "task-x", "agent-x", "manual", None, "do it", "delegate", "agent", None)
-        task_store.update_run(run_id, status=run_status.RUNNING, **facts)
+        set_status(run_id, status=run_status.RUNNING, **facts)
     run_recovery.defer_orphaned_runs(catches_up=True, clean_stop=True)
     assert cut_records.in_state(*cut_records.UNSETTLED) == []
     assert asyncio.run(_reports()) == 2
@@ -578,7 +641,7 @@ async def test_a_fire_under_a_hold_is_a_pending_run_that_starts_at_the_resume(
     launched: list[tuple] = []
     monkeypatch.setattr(runner, "_launch_run", lambda run_id, sid, task, prompt, *a, **kw:
                         launched.append((run_id, prompt, kw.get("reopened"))))
-    monkeypatch.setattr(runner, "_pool_cap_block", _no_cap)
+    monkeypatch.setattr(runner, "_limit_refusal", _no_cap)
     monkeypatch.setattr("configuration.models.get_cli_model", lambda agent, layer=None: "test-model")
     task = _delegated("t-held")
     try:
@@ -614,9 +677,9 @@ async def test_a_follow_up_a_drain_held_keeps_its_lanes_conversation(temp_db, mo
     launched: list[tuple] = []
     monkeypatch.setattr(runner, "_launch_run", lambda run_id, sid, task, prompt, *a, **kw:
                         launched.append((run_id, sid, task.continue_session)))
-    monkeypatch.setattr(runner, "_pool_cap_block", _no_cap)
+    monkeypatch.setattr(runner, "_limit_refusal", _no_cap)
     monkeypatch.setattr("configuration.models.get_cli_model", lambda agent, layer=None: "test-model")
-    task_store.create_chat("worker-chat", "task::agent-x", "agent-x", "default")
+    task_store.create_chat("worker-chat", "task::agent-x", "agent-x", "default", origin="delegated")
     task_store.update_chat("worker-chat", session_id=SID)
     db_tasks.create_dynamic_task("t-follow", "agent-x", "count", "go on", "cli", "one_time", None, None, 0, 600,
                                  None, scope="agent", notification_mode="none", continue_session=SID,
@@ -642,7 +705,7 @@ async def test_a_fire_that_waited_for_its_slot_reads_the_hold_after_the_wait(tem
     from services.scheduler import firing
     launched: list[str] = []
     monkeypatch.setattr(runner, "_launch_run", lambda run_id, *a, **kw: launched.append(run_id))
-    monkeypatch.setattr(runner, "_pool_cap_block", _no_cap)
+    monkeypatch.setattr(runner, "_limit_refusal", _no_cap)
     monkeypatch.setattr("configuration.models.get_cli_model", lambda agent, layer=None: "test-model")
 
     async def _slot(task_id):
@@ -664,7 +727,7 @@ async def test_a_fire_that_waited_for_its_slot_reads_the_hold_after_the_wait(tem
 async def test_a_judge_run_passes_a_hold(temp_db, monkeypatch):
     launched: list[str] = []
     monkeypatch.setattr(runner, "_launch_run", lambda run_id, *a, **kw: launched.append(run_id))
-    monkeypatch.setattr(runner, "_pool_cap_block", _no_cap)
+    monkeypatch.setattr(runner, "_limit_refusal", _no_cap)
     monkeypatch.setattr("configuration.models.get_cli_model", lambda agent, layer=None: "test-model")
     judge = shared.TaskDefinition(id="t-judge", name="judge", agent="agent-x", prompt="judge it",
                                   scope="agent", notification_mode="none",
@@ -699,13 +762,13 @@ async def test_a_pending_run_whose_task_is_gone_fails_and_a_paused_one_waits(tem
 async def test_a_run_cancelled_in_the_queue_by_the_stop_stays_pending(temp_db):
     task_store.create_run("run-q", "task-x", "pa", "manual", None, "do it")
     task_store.create_run("run-q-user", "task-x", "pa", "manual", None, "do it")
-    shared._shutting_down = True
+    drain._stopping = True
     shared._user_cancelled_runs.add("run-q-user")
     try:
         await runner._end_unstamped("run-q")
         await runner._end_unstamped("run-q-user")
     finally:
-        shared._shutting_down = False
+        drain._stopping = False
         shared._user_cancelled_runs.discard("run-q-user")
     assert temp_db.get_run("run-q")["status"] == run_status.PENDING
     assert temp_db.get_run("run-q-user")["status"] == run_status.CANCELLED
@@ -729,3 +792,86 @@ def test_the_cursor_of_a_reopened_run_is_its_first_starts(temp_db):
     started = datetime.now(timezone.utc).isoformat()
     task_store.add_chat_messages_batch("c-cursor", [("assistant", "this round", "", "")])
     assert run_recovery.start_cursor({"started_at": started}, "c-cursor") == before
+
+
+def test_the_cursor_of_a_long_run_is_its_start_too(temp_db):
+    from datetime import datetime, timezone
+    task_store.create_chat("c-long", "user-1", "pa", "default")
+    before = task_store.add_chat_messages_batch("c-long", [("assistant", "an earlier round", "", "")])
+    started = datetime.now(timezone.utc).isoformat()
+    task_store.create_run("run-long", "t-long", "pa", "manual", None, "do it")
+    set_status("run-long", status="running", chat_id="c-long", started_at=started)
+    last = task_store.add_chat_messages_batch(
+        "c-long", [("event", "", "tool", "{}") for _ in range(600)])
+    assert run_recovery.start_cursor({"started_at": started}, "c-long") == before
+    _run, _again, cursor, end = run_recovery._lane_state("run-long", "c-long")
+    assert (cursor, end) == (before, last)
+    # A run that wrote the chat's first row starts right below it.
+    assert run_recovery.start_cursor({"started_at": "2020"}, "c-long") == before - 1
+    assert run_recovery.start_cursor({"started_at": started}, "") == 0
+
+
+def _held(run_id: str, task_id: str, *, enabled: bool = True) -> None:
+    task_store.create_run(run_id, task_id, "pa", "manual", None, "do it")
+    db_tasks.create_dynamic_task(task_id, "pa", "p", "p", "cli", "one_time", None, None, 0,
+                                 600, None, scope="agent")
+    if not enabled:
+        with task_store.get_conn() as conn:
+            conn.execute("UPDATE dynamic_tasks SET enabled=FALSE WHERE id=%s", (task_id,))
+            conn.commit()
+
+
+def _reopens(monkeypatch) -> list[str]:
+    """``runner.reopen`` as it judges the task's one-run reservation."""
+    launched: list[str] = []
+    monkeypatch.setattr(runner, "reopen", lambda run, task, prompt, fresh=False: (
+        task.id not in shared._active_task_ids and run["id"] not in shared._running_tasks)
+        and (launched.append(run["id"]) or True))
+    return launched
+
+
+@pytest.mark.asyncio
+async def test_a_held_run_beside_its_tasks_fire_starts_when_that_fire_ends(temp_db, monkeypatch):
+    launched = _reopens(monkeypatch)
+    _held("run-beside", "t-beside")
+    ends = asyncio.Event()
+    fire = asyncio.ensure_future(ends.wait())
+    shared._active_task_ids["t-beside"], shared._running_tasks["run-fire"] = "run-fire", fire
+    try:
+        assert await run_recovery.start_pending_runs() == 0 and launched == []
+        assert temp_db.get_run("run-beside")["status"] == run_status.PENDING
+        # The fire's frame releases the reservation, then its task ends.
+        shared._active_task_ids.pop("t-beside", None)
+        ends.set()
+        await fire
+        for _ in range(50):
+            if launched:
+                break
+            await asyncio.sleep(0.01)
+        assert launched == ["run-beside"]
+    finally:
+        shared._active_task_ids.pop("t-beside", None)
+        shared._running_tasks.pop("run-fire", None)
+
+
+@pytest.mark.asyncio
+async def test_a_paused_tasks_held_run_starts_at_its_resume(temp_db, monkeypatch):
+    from services.scheduler import scheduler
+    launched = _reopens(monkeypatch)
+    _held("run-resumed-held", "t-resumed-held", enabled=False)
+    assert await run_recovery.start_pending_runs() == 0
+    assert await scheduler.resume_dynamic_task("t-resumed-held")
+    assert launched == ["run-resumed-held"]
+
+
+@pytest.mark.asyncio
+async def test_a_paused_tasks_held_run_starts_when_the_task_is_resumed(temp_db, monkeypatch):
+    launched = _reopens(monkeypatch)
+    _held("run-paused-held", "t-paused-held", enabled=False)
+    _held("run-other-held", "t-other-held", enabled=False)
+    assert await run_recovery.start_pending_runs() == 0
+    db_tasks.set_dynamic_task_enabled("t-paused-held", True)
+    db_tasks.set_dynamic_task_enabled("t-other-held", True)
+    assert await run_recovery.start_held_runs("t-paused-held") == 1
+    assert launched == ["run-paused-held"]
+    assert temp_db.get_run("run-other-held")["status"] == run_status.PENDING

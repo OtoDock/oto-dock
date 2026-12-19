@@ -1,7 +1,8 @@
 """A satellite's manifest reply can be paged. The proxy asks the satellite
 for pages, joins the frames of one command in order, binds them to the
 sending machine, bounds the total and clears the pages when the wait ends
-whatever way, and a single frame resolves at once.
+whatever way. A frame with no page fails the wait: every program the
+platform serves answers in pages when asked.
 """
 
 import asyncio
@@ -37,11 +38,38 @@ def _frame(files, *, page=None, more=None, cid="c1"):
 
 
 @pytest.mark.asyncio
-async def test_a_single_frame_resolves_at_once():
-    cm = _cm_with("0.5.129")
+async def test_a_single_page_resolves_at_once():
+    cm = _cm_with("0.5.201")
+    fut = _pending(cm)
+    cm._on_manifest_frame("m1", _frame([{"path": "a"}], page=0, more=False))
+    assert fut.done() and fut.result()["files"] == [{"path": "a"}]
+    assert cm._manifest_pages == {}
+
+
+@pytest.mark.asyncio
+async def test_a_frame_with_no_page_fails_the_wait():
+    """Only a program older than any the platform registers sends a whole
+    reply with no page: it is not read as the whole manifest."""
+    cm = _cm_with("0.5.201")
     fut = _pending(cm)
     cm._on_manifest_frame("m1", _frame([{"path": "a"}]))
-    assert fut.done() and fut.result()["files"] == [{"path": "a"}]
+    assert fut.done() and isinstance(fut.exception(), RuntimeError)
+    assert cm._manifest_pages == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files", [None, "a", {"path": "a"}], ids=["none", "text", "an object"])
+@pytest.mark.parametrize("page", [0, 1], ids=["the first page", "a later page"])
+async def test_a_page_with_no_list_fails_the_wait(files, page):
+    """A page whose files are no list says nothing of the agent's files: it
+    is never read as a list of none, which would read as every file of the
+    agent gone on that machine."""
+    cm = _cm_with("0.5.201")
+    fut = _pending(cm)
+    if page:
+        cm._on_manifest_frame("m1", _frame([{"path": "a"}], page=0, more=True))
+    cm._on_manifest_frame("m1", _frame(files, page=page, more=False))
+    assert fut.done() and isinstance(fut.exception(), RuntimeError)
     assert cm._manifest_pages == {}
 
 
@@ -65,7 +93,7 @@ async def test_a_frame_from_another_machine_or_an_unknown_command_is_dropped():
     cm._on_manifest_frame("m2", _frame([{"path": "x"}], page=0, more=True))
     cm._on_manifest_frame("m1", _frame([{"path": "x"}], page=0, more=True, cid="nope"))
     assert not fut.done() and cm._manifest_pages == {}
-    cm._on_manifest_frame("m1", _frame([{"path": "a"}]))
+    cm._on_manifest_frame("m1", _frame([{"path": "a"}], page=0, more=False))
     assert fut.result()["files"] == [{"path": "a"}]
 
 
@@ -145,8 +173,15 @@ async def test_the_pages_are_cleared_when_the_wait_ends_without_a_last_frame():
 def test_the_request_asks_for_pages():
     req = rws.manifest_request("a")
     assert req == {"type": "request_manifest", "agent_slug": "a",
-                   "page_size": rws._MANIFEST_PAGE_SIZE}
+                   "page_size": rws._MANIFEST_PAGE_SIZE, "lost_read": {"list": "", "folders": []}}
     assert 256 <= req["page_size"] <= 8192
+
+
+def test_the_request_says_which_list_the_platform_acted_on():
+    """Every request says it, empty too, so a program that reads the word ends
+    a lost folder's mark by it alone."""
+    req = rws.manifest_request("a", report_skipped=True, lost_read=("c-1", ("w/b", "w/a")))
+    assert req["lost_read"] == {"list": "c-1", "folders": ["w/a", "w/b"]} and req["report_skipped"] is True
 
 
 @pytest.mark.asyncio
@@ -163,8 +198,8 @@ async def test_the_file_listing_asks_for_pages(monkeypatch):
     async def send_command(machine_id, msg, *, timeout=30.0, command_id=None):
         sent.append((machine_id, dict(msg)))
         return {"type": "file_manifest", "files": [
-            {"path": "workspace/.claude/plans/p.md", "mtime": 5.0, "size": 7},
-            {"path": "workspace/notes/a.txt", "mtime": 1.0, "size": 1},
+            {"path": "workspace/.claude/plans/p.md", "hash": "sha256:00", "mtime": 5.0, "mtime_ns": 5 * 10 ** 9, "size": 7},
+            {"path": "workspace/notes/a.txt", "hash": "sha256:00", "mtime": 1.0, "mtime_ns": 10 ** 9, "size": 1},
         ]}
     monkeypatch.setattr(cm, "send_command", send_command)
     monkeypatch.setattr("core.remote.satellite_connection.get_connection_manager", lambda: cm)
@@ -193,16 +228,17 @@ async def test_the_listing_with_sizes_and_the_private_pull(monkeypatch, tmp_path
 
     async def send_command(machine_id, msg, *, timeout=30.0, command_id=None):
         return {"type": "file_manifest", "files": [
-            {"path": "workspace/t/a.md", "mtime": 1.0, "size": 12},
-            {"path": "workspace/t/b.md.partial", "mtime": 1.0, "size": 3},
-            {"path": "workspace/other.md", "mtime": 1.0, "size": 1},
+            {"path": "workspace/t/a.md", "hash": "sha256:00", "mtime": 1.0, "mtime_ns": 10 ** 9, "size": 12},
+            {"path": "workspace/t/b.md.partial", "hash": "sha256:00", "mtime": 1.0, "mtime_ns": 10 ** 9, "size": 3},
+            {"path": "workspace/other.md", "hash": "sha256:00", "mtime": 1.0, "mtime_ns": 10 ** 9, "size": 1},
         ]}
 
     pulls: list[tuple] = []
 
     async def pull_file_to_path(machine_id, ref, dest_path, *, agent_slug="",
                                 stall_s=None, max_bytes=None, request_fields=None,
-                                progress_cb=None, hash_out=None):
+                                progress_cb=None, hash_out=None, replaces=None, came_out=None,
+                                mtime=None, read=False):
         pulls.append((machine_id, ref.kind, ref.value, dest_path, agent_slug, max_bytes))
         return True
 
@@ -253,7 +289,7 @@ async def test_the_listing_asks_for_what_the_satellite_skipped(monkeypatch):
 
     sent: list[dict] = []
     answer = {"type": "file_manifest", "files": [
-        {"path": "workspace/t/a.md", "mtime": 1.0, "size": 12},
+        {"path": "workspace/t/a.md", "hash": "sha256:00", "mtime": 1.0, "mtime_ns": 10 ** 9, "size": 12},
         {"path": "workspace/t/locked.md", "skipped": "unreadable", "size": 3, "mtime": 1.0},
         {"path": "workspace/t/sub", "skipped": "unreadable_dir", "dir": True},
         {"path": "workspace", "skipped": "link", "dir": True},

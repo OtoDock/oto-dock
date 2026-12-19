@@ -1,6 +1,7 @@
 """The Notebook's table: it arrives on a
 released install's database at boot, its text rule, the hourly limit under
-a lock, the soft delete that blanks the text, paging, and the retention cap
+a lock, the soft delete that blanks the text, an agent's removal held to
+its agent and bounded under the same lock, paging, and the retention cap
 of 500 entries per agent.
 
 Run: cd proxy && venv/bin/pytest tests/storage/test_notebook_store.py -v
@@ -8,6 +9,8 @@ Run: cd proxy && venv/bin/pytest tests/storage/test_notebook_store.py -v
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -93,13 +96,84 @@ def test_an_hour_old_post_no_longer_counts(agents):
 
 def test_a_deletion_keeps_the_row_and_blanks_the_text(agents):
     db_notebook.insert_entry("gone", "nb-a", "user-admin", "chat", "a secret", max_per_hour=20)
-    assert db_notebook.soft_delete("gone", "user-manager")
+    assert db_notebook.soft_delete("gone", "user-manager") == db_notebook.REMOVED
     row = db_notebook.get_entry("gone")
     assert row is not None
     assert row["text"] == "" and row["deleted_by"] == "user-manager"
     assert row["deleted_at"] is not None
-    assert not db_notebook.soft_delete("gone", "user-manager"), "a second delete finds nothing"
+    assert db_notebook.soft_delete("gone", "user-manager") == db_notebook.GONE, \
+        "a second delete finds nothing"
     assert db_notebook.latest(["nb-a"], limit=10) == []
+
+
+def _removal(entry_id: str, agent: str = "nb-a", *, bound: int | None = 2) -> str:
+    return db_notebook.soft_delete(entry_id, f"{db_notebook.AGENT_REMOVAL}s1:", agent=agent,
+                                   max_per_hour=bound)
+
+
+def test_an_agent_s_removal_touches_only_its_own_agent_s_entry(agents):
+    db_notebook.insert_entry("mine", "nb-a", None, "task", "t", max_per_hour=9)
+    assert _removal("mine", "nb-b") == db_notebook.GONE
+    assert db_notebook.get_entry("mine")["deleted_at"] is None
+    assert _removal("mine") == db_notebook.REMOVED
+
+
+def test_an_agent_s_removals_are_bounded_by_the_hour(agents):
+    for i in range(6):
+        db_notebook.insert_entry(f"r{i}", "nb-a", None, "task", "t", max_per_hour=9)
+    db_notebook.insert_entry("b0", "nb-b", None, "task", "t", max_per_hour=9)
+    assert db_notebook.soft_delete("r0", "user-manager") == db_notebook.REMOVED
+    assert _removal("b0", "nb-b") == db_notebook.REMOVED
+    assert _removal("r1") == db_notebook.REMOVED
+    assert _removal("r2") == db_notebook.REMOVED, "a manager's deletion and another agent's do not count"
+    assert _removal("r3") == db_notebook.OVER
+    assert db_notebook.get_entry("r3")["deleted_at"] is None
+    with get_conn() as conn:
+        conn.execute("UPDATE notebook_entries SET deleted_at = now() - interval '61 minutes' "
+                     "WHERE id IN ('r1', 'r2')")
+        conn.commit()
+    assert _removal("r3") == db_notebook.REMOVED, "an hour-old removal no longer counts"
+    assert _removal("r4", bound=None) == db_notebook.REMOVED
+
+
+def test_a_removal_waits_for_the_agent_s_posting_lock(agents):
+    db_notebook.insert_entry("held", "nb-a", None, "task", "t", max_per_hour=9)
+    with get_conn() as conn, ThreadPoolExecutor(1) as pool:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('notebook:' || %s))", ("nb-a",))
+        waiting = pool.submit(_removal, "held")
+        time.sleep(0.5)
+        assert not waiting.done(), "the removal waits while a post holds the lock"
+        conn.commit()
+        assert waiting.result(timeout=10) == db_notebook.REMOVED
+
+
+def test_the_bound_counts_the_removals_made_while_it_waited_for_the_lock(agents):
+    """The last hour's count is read with the lock held: a removal that
+    commits while another waits is in the waiting one's count."""
+    for i in range(3):
+        db_notebook.insert_entry(f"w{i}", "nb-a", None, "task", "t", max_per_hour=9)
+    assert _removal("w0") == db_notebook.REMOVED
+    with get_conn() as conn, ThreadPoolExecutor(1) as pool:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('notebook:' || %s))", ("nb-a",))
+        conn.execute("UPDATE notebook_entries SET deleted_at = now(), deleted_by = %s, text = '' WHERE id = 'w1'",
+                     (f"{db_notebook.AGENT_REMOVAL}s2:",))
+        waiting = pool.submit(_removal, "w2")
+        time.sleep(0.5)
+        conn.commit()
+        assert waiting.result(timeout=10) == db_notebook.OVER
+    assert db_notebook.get_entry("w2")["deleted_at"] is None
+
+
+def test_a_removal_59_minutes_old_still_counts(agents):
+    for i in range(3):
+        db_notebook.insert_entry(f"h{i}", "nb-a", None, "task", "t", max_per_hour=9)
+    assert _removal("h0") == db_notebook.REMOVED
+    assert _removal("h1") == db_notebook.REMOVED
+    with get_conn() as conn:
+        conn.execute("UPDATE notebook_entries SET deleted_at = now() - interval '59 minutes' "
+                     "WHERE id IN ('h0', 'h1')")
+        conn.commit()
+    assert _removal("h2") == db_notebook.OVER
 
 
 def test_latest_pages_by_time_and_id(agents):

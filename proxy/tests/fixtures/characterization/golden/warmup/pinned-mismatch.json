@@ -51,10 +51,10 @@
   "messages": [],
   "mode_changes": [],
   "model_changes": [],
-  "prepared_resume": [],
-  "reconnect_waits": [
+  "prepared_resume": [
    "<id2>"
   ],
+  "reconnect_waits": [],
   "started": [
    {
     "agent": "warm-pinned",

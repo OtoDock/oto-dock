@@ -28,33 +28,10 @@ logger = logging.getLogger("otodock.phone-health-worker")
 _INTERVAL_SECONDS = 300
 _MAX_CONCURRENCY = 5
 
-# Module-level handle so app.py can cancel it cleanly.
-_worker_task: asyncio.Task | None = None
-
-
-def start_worker() -> asyncio.Task:
-    """Spawn the background health/drift task. Idempotent."""
-    global _worker_task
-    if _worker_task and not _worker_task.done():
-        return _worker_task
-    _worker_task = asyncio.create_task(_health_loop(), name="phone-health-worker")
+async def health_loop() -> None:
+    """The boot's job ``phone-health``: every phone server's health and
+    drift, a tick at a time."""
     logger.info("Phone health worker started (interval=%ds)", _INTERVAL_SECONDS)
-    return _worker_task
-
-
-async def stop_worker() -> None:
-    """Cancel + await the worker. Idempotent; safe during shutdown."""
-    global _worker_task
-    if not _worker_task:
-        return
-    _worker_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await _worker_task
-    _worker_task = None
-    logger.info("Phone health worker stopped")
-
-
-async def _health_loop() -> None:
     # The daemon URL's rule is judged once at start, so a plain-http URL to
     # a public address shows in the boot log before anything is sent.
     with contextlib.suppress(Exception):

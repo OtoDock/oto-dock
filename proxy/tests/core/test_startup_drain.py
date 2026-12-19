@@ -13,6 +13,7 @@ import startup_drain
 from core import background, drain
 from core.events import stream_pump
 from core.session import session_kind
+from tests._session_state import set_state
 
 
 def _pump(sid: str, *, task: bool = False, done: bool = False):
@@ -38,17 +39,17 @@ def world(monkeypatch):
     # ``r-waits`` waits for its slot or at its lane's gate: its round has not opened.
     monkeypatch.setattr(shared, "_open_rounds", {"r1", "r2", "r3"})
     monkeypatch.setattr(interactive_session, "_sessions", {
-        "t-works": SimpleNamespace(session_id="t-works", alive=True, turn_open=True,
+        "t-works": SimpleNamespace(session_id="t-works", target="m-1", alive=True, turn_open=True,
                                    question_parked=False),
-        "t-asks": SimpleNamespace(session_id="t-asks", alive=True, turn_open=True,
+        "t-asks": SimpleNamespace(session_id="t-asks", target="m-1", alive=True, turn_open=True,
                                   question_parked=True),
-        "t-card": SimpleNamespace(session_id="t-card", alive=True, turn_open=True,
+        "t-card": SimpleNamespace(session_id="t-card", target="m-1", alive=True, turn_open=True,
                                   question_parked=False),
-        "t-idle": SimpleNamespace(session_id="t-idle", alive=True, turn_open=False,
+        "t-idle": SimpleNamespace(session_id="t-idle", target="m-1", alive=True, turn_open=False,
                                   question_parked=False)})
     monkeypatch.setattr(bg_command_state, "_bg_command_registries", {
         "s-idle-bg": SimpleNamespace(pending_count=2), "s-works": SimpleNamespace(pending_count=5)})
-    monkeypatch.setattr(session_state, "_subagent_registries", {})
+    set_state(monkeypatch, "_subagent_registries", {})
     yield
     loop.close()
 
@@ -60,6 +61,15 @@ def test_work_that_waits_on_a_person_is_not_working(world):
     assert startup_drain._runs() == 1
     assert startup_drain._terminals() == 1
     assert startup_drain._waiting() == 4            # two pumps, a question, a terminal's card
+
+
+def test_a_turn_held_for_a_machine_that_is_away_is_not_working(world, monkeypatch):
+    """A stop waits for no turn whose machine is away: that turn cannot move
+    until the machine is back."""
+    from core.remote import remote_pty
+    assert startup_drain._terminals() == 1
+    monkeypatch.setattr(remote_pty, "is_machine_away", lambda machine_id: machine_id == "m-1")
+    assert startup_drain._terminals() == 0
 
 
 def test_background_work_counts_only_beside_no_open_turn(world, monkeypatch):
@@ -119,6 +129,48 @@ def test_a_resume_sends_out_what_was_held_in_order(monkeypatch):
     asyncio.run(scene())
     assert order == ["the hold's mark", "the machines", "the queues", "the cut turns", "the held runs",
                      "the held wakes", "the stored wakes"]
+
+
+def test_a_resume_drains_the_due_rows_of_an_app_the_hold_kept(monkeypatch, clean_drain):
+    from services.apps import app_handlers
+    from services.infra import platform_marks
+    from services.scheduler import continue_pass, run_recovery, scheduler
+    from storage import database as task_store
+    from storage.apps import db_app_deliveries as deliveries
+
+    async def _nothing(*a, **kw):
+        return 0
+    monkeypatch.setattr(platform_marks, "note_resumed", lambda: None)
+    for owner, name in ((startup_drain, "_tell_machines"), (continue_pass, "arm_queues"),
+                        (continue_pass, "run_pending"), (run_recovery, "start_pending_runs"),
+                        (scheduler, "fire_held"), (scheduler, "redeliver_pending_wakes")):
+        monkeypatch.setattr(owner, name, _nothing)
+    monkeypatch.setattr(app_handlers, "_drains", {})
+    monkeypatch.setattr(app_handlers, "_drain_locks", {})
+    fired: list[str] = []
+
+    async def _fire(d, *, as_step=False):
+        fired.append(d["id"])
+        deliveries.finish(d["id"], "done")
+    monkeypatch.setattr(app_handlers, "_fire", _fire)
+    app = task_store.upsert_app("agent-x", "", None, "held", title="Held",
+                                rel_path="workspace/apps/held", kind="folder")
+    due = deliveries.enqueue(app["id"], "ping", "schedule", {})
+
+    async def scene():
+        drain.on_resume(startup_drain._on_resume)
+        await drain.drain(60)
+        app_handlers.schedule_drain(app["id"])
+        drained_while_held = app_handlers.draining(app["id"])
+        await drain.resume()
+        for task in background.running("drain"):
+            await task
+        for task in list(app_handlers._drains.values()):
+            await task
+        return drained_while_held
+
+    assert asyncio.run(scene()) is False
+    assert fired == [due["id"]] and deliveries.get(due["id"])["status"] == "done"
 
 
 class _Machines:
@@ -209,14 +261,14 @@ def test_the_stop_signal_says_the_platform_is_ending_before_the_servers_own_hand
     seen: list[tuple] = []
     earlier_int = signal.getsignal(signal.SIGINT)
     earlier = signal.signal(signal.SIGTERM, lambda sig, frame: seen.append(
-        (sig, stream_pump._platform_ending, drain.stopping())))
+        (sig, drain.stopping())))
     try:
         startup._note_stop_signal()
         signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
     finally:
         signal.signal(signal.SIGTERM, earlier)
         signal.signal(signal.SIGINT, earlier_int)
-    assert seen == [(signal.SIGTERM, True, True)]
+    assert seen == [(signal.SIGTERM, True)]
 
 
 @pytest.fixture

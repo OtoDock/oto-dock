@@ -3,10 +3,11 @@ agent may use in its own runs and in people's chats, set by a manager.
 ``GET`` / ``PUT /v1/agents/{name}/tool-limits``, managers only; a ``PUT``
 changes only what it names. The rows are the Outside people picks' table
 (``storage/agents/outside_store.py``, one column per kind of session), read
-at a session's build by ``services/mcp/tool_limits.py``. A session token
-(the agent's own self-config tool, or its shell) may only tighten a limit:
-widening or removing one takes a manager at the dashboard. Attaches to the
-shared package router."""
+at a session's build by ``services/mcp/tool_limits.py``. A session's token
+never writes here: the agent's tool puts a card in the chat, which may only
+tighten a limit (``check_tightens``), and a person's press applies it.
+Widening or removing a limit takes a manager at the dashboard. Attaches to
+the shared package router."""
 
 import logging
 
@@ -14,7 +15,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from api.agents._router import router
-from api.agents.outside import _manager, tool_pick_rows
+from api.agents.outside import manager_of, tool_pick_rows
 from auth.providers import UserContext, get_current_user
 from services.mcp import mcp_permissions, mcp_registry, outside_picks, tool_limits
 from services.mcp.mcp_agent_skills import is_skill_package
@@ -85,7 +86,7 @@ def _read_page(name: str) -> dict:
             "mcp": m.name,
             "label": m.label or m.name,
             "known_functions": (
-                [{"name": t, "reads_only": mcp_permissions.reads_only(mcp_permissions.tool_hints(key, t))}
+                [{"name": t, "reads_only": outside_picks.reads_read_only(key, t, mcp_permissions.tool_hints(key, t))}
                  for t in known] if known else None),
             **{g: _row(by_column[g].get(m.name)) for g in tool_limits.GOVERNS},
         })
@@ -97,22 +98,25 @@ async def get_tool_limits(name: str, user: UserContext | None = Depends(get_curr
     """Every enabled tool with its listed functions (``null`` while the
     server's list was never read) and, per column, its row or ``null`` for
     all tools."""
-    _manager(user, name)
+    manager_of(user, name)
     if not await run_db(agent_store.agent_exists, name):
         raise HTTPException(404, "Agent not found")
     return await run_db(_read_page, name)
 
 
 def _tightens(current: dict | None, row: dict) -> bool:
-    """Whether a change a session token asks for only narrows: a row where
-    none exists, or a custom list that is a subset of the custom list held."""
+    """Whether a change an agent asks for only narrows: a row where none
+    exists, or a custom list that is a subset of the custom list held."""
     if current is None:
         return True
     return (current["access"] == outside_picks.CUSTOM and row["access"] == outside_picks.CUSTOM
             and set(row["functions"]) <= set(current["functions"]))
 
 
-def _write_page(name: str, req: ToolLimitsRequest, *, session: bool) -> dict:
+def _changes(name: str, req: ToolLimitsRequest) -> tuple[list[dict], list[tuple[str, str]]]:
+    """The store rows and the removals a request names, checked (400 with
+    the sentence on a tool the agent does not have or a word it does not
+    take)."""
     offered = {m.name: m for m in _offered_tools(name)}
     rows: list[dict] = []
     for change in req.tools or ():
@@ -130,13 +134,23 @@ def _write_page(name: str, req: ToolLimitsRequest, *, session: bool) -> dict:
         if item.mcp not in offered:
             raise HTTPException(400, f"{item.mcp} is not one of this agent's tools.")
         removals.append((item.mcp, item.governs))
-    if session:
-        if removals:
+    return rows, removals
+
+
+def check_tightens(name: str, req: ToolLimitsRequest) -> None:
+    """403 unless the request only tightens: what an agent's card may ask
+    for (a manager lifts a limit in the agent's settings)."""
+    rows, removals = _changes(name, req)
+    if removals:
+        raise HTTPException(403, WIDEN_REFUSED)
+    for row in rows:
+        current = outside_store.get_tool_picks(name, governs=row["governs"]).get(row["mcp_name"])
+        if not _tightens(current, row):
             raise HTTPException(403, WIDEN_REFUSED)
-        for row in rows:
-            current = outside_store.get_tool_picks(name, governs=row["governs"]).get(row["mcp_name"])
-            if not _tightens(current, row):
-                raise HTTPException(403, WIDEN_REFUSED)
+
+
+def _write_page(name: str, req: ToolLimitsRequest) -> dict:
+    rows, removals = _changes(name, req)
     outside_store.update(name, upsert_tools=rows or None, remove_tools=removals or None)
     return _read_page(name)
 
@@ -148,11 +162,12 @@ async def set_tool_limits(
     """Change the agent's limits: only what the request names, for the
     agent's own runs and people's chats. A limit names an enabled tool and
     is Read only or a custom list; a Read only row records the read-only
-    functions the labels give today. A session token may only tighten."""
-    u = _manager(user, name)
+    functions the labels give today. A person's own act: a session's token
+    never reaches this route (an agent asks through a card)."""
+    u = manager_of(user, name)
     if not await run_db(agent_store.agent_exists, name):
         raise HTTPException(404, "Agent not found")
-    page = await run_db(_write_page, name, req, session=u.is_session)
+    page = await run_db(_write_page, name, req)
     logger.info("tool limits: %s changed the limits of %s", u.sub[:12], name)
     # A warm app manager keeps the pairs it was built with: the idle ones go.
     from services.apps import headless_exec

@@ -1,0 +1,234 @@
+{
+ "flag": {
+  "flagged": [
+   "r-claude-old",
+   "r-codex-old"
+  ],
+  "local candidates after": [
+   {
+    "agent": "agent-char",
+    "codex_thread_id": null,
+    "id": "r-compute-old",
+    "session_id": "s-compute",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "codex_thread_id": null,
+    "id": "r-default-old",
+    "session_id": "s-default",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "codex_thread_id": null,
+    "id": "r-direct-old",
+    "session_id": "s-direct",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent": "agent-char",
+    "codex_thread_id": null,
+    "id": "r-phone-old",
+    "session_id": "s-r-phone-old",
+    "user_sub": "phone"
+   },
+   {
+    "agent": "agent-char",
+    "codex_thread_id": null,
+    "id": "r-phone-person",
+    "session_id": "s-r-phone-person",
+    "user_sub": "user-viewer"
+   }
+  ],
+  "nothing": [],
+  "the rows after": [
+   {
+    "codex_thread_id": null,
+    "context_used": 0,
+    "id": "r-claude-old",
+    "last_abort_graceful": false,
+    "last_turn_aborted": false,
+    "pending_history_seed": "retention",
+    "session_id": null,
+    "updated_at": "2026-09-01T00:00:00+00:00"
+   },
+   {
+    "codex_thread_id": null,
+    "context_used": 0,
+    "id": "r-codex-old",
+    "last_abort_graceful": false,
+    "last_turn_aborted": false,
+    "pending_history_seed": "retention",
+    "session_id": null,
+    "updated_at": "2026-09-01T00:00:00+00:00"
+   },
+   {
+    "codex_thread_id": "t-fresh",
+    "context_used": 0,
+    "id": "r-fresh",
+    "last_abort_graceful": false,
+    "last_turn_aborted": false,
+    "pending_history_seed": "",
+    "session_id": "s-fresh",
+    "updated_at": "2026-11-01T00:00:00+00:00"
+   }
+  ]
+ },
+ "local, no engine skipped": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-claude-old",
+   "session_id": "s-claude",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": "t-codex",
+   "id": "r-codex-old",
+   "session_id": null,
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-compute-old",
+   "session_id": "s-compute",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-default-old",
+   "session_id": "s-default",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-direct-old",
+   "session_id": "s-direct",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-old",
+   "session_id": "s-r-phone-old",
+   "user_sub": "phone"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-person",
+   "session_id": "s-r-phone-person",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "local, the API engine keeps no files": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-claude-old",
+   "session_id": "s-claude",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": "t-codex",
+   "id": "r-codex-old",
+   "session_id": null,
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-compute-old",
+   "session_id": "s-compute",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-default-old",
+   "session_id": "s-default",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-old",
+   "session_id": "s-r-phone-old",
+   "user_sub": "phone"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-person",
+   "session_id": "s-r-phone-person",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "phone chats": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-old",
+   "session_id": "s-r-phone-old",
+   "updated_at": "2026-09-01T00:00:00+00:00"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-fresh",
+   "session_id": "s-r-phone-fresh",
+   "updated_at": "2026-11-01T00:00:00+00:00"
+  }
+ ],
+ "phone chats untouched since the cutoff": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "id": "r-phone-old",
+   "session_id": "s-r-phone-old",
+   "updated_at": "2026-09-01T00:00:00+00:00"
+  }
+ ],
+ "remote, a later cutoff": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "execution_target": "machine-1",
+   "id": "r-remote-direct",
+   "session_id": "s-rdirect",
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": "t-remote",
+   "execution_target": "machine-2",
+   "id": "r-remote-fresh",
+   "session_id": null,
+   "user_sub": "user-viewer"
+  },
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "execution_target": "machine-1",
+   "id": "r-remote-old",
+   "session_id": "s-remote",
+   "user_sub": "user-viewer"
+  }
+ ],
+ "remote, the API engine keeps no files": [
+  {
+   "agent": "agent-char",
+   "codex_thread_id": null,
+   "execution_target": "machine-1",
+   "id": "r-remote-old",
+   "session_id": "s-remote",
+   "user_sub": "user-viewer"
+  }
+ ]
+}

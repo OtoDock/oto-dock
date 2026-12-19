@@ -1,10 +1,9 @@
 """The retention sweep's candidate query takes the engines that keep NO
-session files as a resolved list (the engine lane, phase 6): the SQL literal
-``execution_path != 'direct-llm'`` became ``execution_path <> ALL(%s)`` over
-what the caller reads off the registry (``behaviour.rebuilds_history_from_db``).
-The semantics are the old ones: a fileless engine's chats are skipped, every
-other path — the empty default included — is a candidate, an empty list
-skips nothing."""
+session files as a resolved list: the SQL literal ``execution_path !=
+'direct-llm'`` became ``execution_path <> ALL(%s)`` over what the caller reads
+off the registry (``behaviour.rebuilds_history_from_db``). The semantics are the
+old ones: a fileless engine's chats are skipped, every other path — the empty
+default included — is a candidate, an empty list skips nothing."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -58,8 +57,8 @@ def test_flagging_runs_in_batches_and_keeps_updated_at(temp_db, monkeypatch):
     """The first retention run of a large install flags its chats in
     bounded batches (each inside the statement timeout), every chat is
     flagged, and the chat list's order (updated_at) is untouched."""
-    from storage.chat import db_chats
-    monkeypatch.setattr(db_chats, "_RETENTION_FLAG_BATCH", 2)
+    from storage.chat import db_chat_retention
+    monkeypatch.setattr(db_chat_retention, "_RETENTION_FLAG_BATCH", 2)
     ids = [f"chat-r{i}" for i in range(5)]
     for cid in ids:
         db.create_chat(cid, "u", "a", execution_path="claude-code-cli")

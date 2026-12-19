@@ -1,4 +1,4 @@
-"""The sandbox of an app server (APPS.md "The app sandbox").
+"""The sandbox of an app server.
 
 An app's server runs on a compute machine, in the sandbox that machine
 renders from the table built here: pasta outside, bwrap inside, no
@@ -13,7 +13,7 @@ public internet are closed. A carve opens an address, not a name: any other
 site served from the same address (a shared CDN edge) is reachable too, and
 DNS answers any name. The egress deny keeps the LAN and the platform out of
 an app's reach. It is not a boundary against the app's own code sending data
-out (route-only HTTPS egress is a roadmap item).
+out (route-only HTTPS egress is not built).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from pathlib import Path
 
 import config as app_config
 from core import layout
+from core.sandbox import sandbox_render
 from core.sandbox.sandbox import Mount, SandboxConfig
 
 # Inside the namespace the server always listens here. The machine's side of
@@ -76,13 +77,13 @@ def build_config(row: dict, release_dir: Path, data_dir: Path,
 def build_env(row: dict, token: str, public_key: str, *, port: int = APP_PORT,
               preview: bool = False, secrets: dict[str, str] | None = None) -> dict[str, str]:
     """The child's environment: nothing of the proxy's own, only what the
-    server needs (APPS.md lists these for authors). ``secrets`` are the
-    app's ``env`` secrets (APPS.md "Secrets"), merged for the live instance
+    server needs. ``secrets`` are the
+    app's ``env`` secrets, merged for the live instance
     only (the caller never passes them for a preview or a check), and
     never a name the runtime owns (the validator refuses those)."""
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/otodock/bin",
-        "HOME": "/tmp",
+        "HOME": sandbox_render.SESSION_HOME,
         "TMPDIR": "/tmp",
         "LANG": "C.UTF-8",
         "PORT": str(port),

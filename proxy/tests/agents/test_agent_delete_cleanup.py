@@ -96,7 +96,57 @@ def _seed_agent_with_everything(slug: str) -> str:
     return chat_id
 
 
+def _seed_rows_naming(slug: str, *, other: str) -> None:
+    """A library merge base ``slug`` reads, one it serves and a document's
+    stored base, and the same three for ``other``."""
+    with get_conn() as conn:
+        for agent in (slug, other):
+            conn.execute(
+                "INSERT INTO library_mirror_state (consumer_agent, source_agent, sub_rel, base_hash, updated_at) "
+                "VALUES (%s, 'some-source', 'notes.md', 'h', '2026-01-01T00:00:00Z')", (agent,))
+            conn.execute(
+                "INSERT INTO library_mirror_state (consumer_agent, source_agent, sub_rel, base_hash, updated_at) "
+                "VALUES ('some-reader', %s, 'notes.md', 'h', '2026-01-01T00:00:00Z')", (agent,))
+            conn.execute("INSERT INTO wopi_document_bases (file_id, agent) VALUES (%s, %s)",
+                         (f"doc-{agent}", agent))
+        conn.commit()
+
+
 class TestDeleteAgentCleanup:
+    def test_a_deleted_agent_leaves_no_merge_base(self, temp_db):
+        """A new agent of the same name starts with no library merge base,
+        read or served, and no document base of the one deleted; another
+        agent's rows stay."""
+        slug, other = "doomed-merger", "kept-merger"
+        agent_store.create_agent(slug, "Doomed Merger", created_by=USER)
+        _seed_rows_naming(slug, other=other)
+        assert agent_store.delete_agent(slug) is True
+        for table, col in (("library_mirror_state", "consumer_agent"), ("library_mirror_state", "source_agent"),
+                           ("wopi_document_bases", "agent")):
+            assert _count(table, col, slug) == 0, table
+            assert _count(table, col, other) == 1, table
+
+    def test_the_one_time_step_that_fails_leaves_everything_as_it_was(self, temp_db):
+        """The merge bases' one-time step that fails rolls back to its own
+        savepoint: the start's transaction still answers, no flag is written,
+        and the next start takes the rows and writes it."""
+        from storage import database as db, schema
+        flag = "deleted_agents_merge_bases"
+        with get_conn() as conn:
+            conn.execute("DELETE FROM platform_settings WHERE key = %s", (flag,))
+            conn.execute(
+                "INSERT INTO library_mirror_state (consumer_agent, source_agent, sub_rel, base_hash, updated_at) "
+                "VALUES ('gone-reader', 'gone-source', 'a.md', 'h', '2026-01-01T00:00:00Z')")
+            conn.execute("ALTER TABLE library_mirror_state RENAME TO library_mirror_state_away")
+            schema._drop_deleted_agents_merge_bases(conn)
+            assert conn.execute("SELECT 1 AS ok").fetchone() is not None
+            assert conn.execute("SELECT 1 FROM platform_settings WHERE key = %s", (flag,)).fetchone() is None
+            conn.execute("ALTER TABLE library_mirror_state_away RENAME TO library_mirror_state")
+            schema._drop_deleted_agents_merge_bases(conn)
+            conn.commit()
+        assert _count("library_mirror_state", "consumer_agent", "gone-reader") == 0
+        assert db.get_platform_setting(flag) == "done"
+
     def test_delete_removes_all_agent_data(self, temp_db):
         slug = "doomed-agent"
         chat_id = _seed_agent_with_everything(slug)

@@ -1,0 +1,536 @@
+[
+ {
+  "case": "the whole audience",
+  "catalog": [
+   [
+    "notifications",
+    "user-admin",
+    "Deploy done"
+   ],
+   [
+    "notifications",
+    "user-manager",
+    "Deploy done"
+   ],
+   [
+    "notifications",
+    "user-viewer",
+    "Deploy done"
+   ],
+   [
+    "notifications",
+    "user-viewer2",
+    "Deploy done"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "v2 is live.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id1>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Deploy done"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "v2 is live.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id2>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Deploy done"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "v2 is live.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id2>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Deploy done"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "v2 is live.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id2>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Deploy done"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "viewer-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "v2 is live.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id3>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Deploy done"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   }
+  },
+  "pushes": [
+   [
+    "send_to_user",
+    "user-viewer",
+    {
+     "body": "v2 is live.",
+     "click_url": "/",
+     "delivery_id": "<id3>",
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha · Deploy done"
+    }
+   ],
+   [
+    "send_to_user",
+    "user-viewer2",
+    {
+     "body": "v2 is live.",
+     "click_url": "/",
+     "delivery_id": "<id4>",
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Alpha · Deploy done"
+    }
+   ]
+  ],
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "v2 is live.",
+    "chat_id": "chat-n2",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id1>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Deploy done",
+    "user_sub": "user-admin"
+   },
+   {
+    "agent_slug": "alpha",
+    "body": "v2 is live.",
+    "chat_id": "chat-n2",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id2>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Deploy done",
+    "user_sub": "user-manager"
+   },
+   {
+    "agent_slug": "alpha",
+    "body": "v2 is live.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id3>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Deploy done",
+    "user_sub": "user-viewer"
+   },
+   {
+    "agent_slug": "alpha",
+    "body": "v2 is live.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id4>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Deploy done",
+    "user_sub": "user-viewer2"
+   }
+  ]
+ },
+ {
+  "case": "the editors and up",
+  "catalog": [
+   [
+    "notifications",
+    "user-admin",
+    "Review the plan"
+   ],
+   [
+    "notifications",
+    "user-manager",
+    "Review the plan"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "It waits for you.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id5>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Review the plan"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "It waits for you.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id6>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Review the plan"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "It waits for you.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id6>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Review the plan"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "alpha",
+       "body": "It waits for you.",
+       "chat_id": "chat-n2",
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id6>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "mcp",
+       "title": "Review the plan"
+      },
+      "type": "notification"
+     }
+    ]
+   }
+  },
+  "returned": [
+   {
+    "agent_slug": "alpha",
+    "body": "It waits for you.",
+    "chat_id": "chat-n2",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id5>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Review the plan",
+    "user_sub": "user-admin"
+   },
+   {
+    "agent_slug": "alpha",
+    "body": "It waits for you.",
+    "chat_id": "chat-n2",
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id6>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "mcp",
+    "title": "Review the plan",
+    "user_sub": "user-manager"
+   }
+  ]
+ },
+ {
+  "case": "a Shared-only agent",
+  "catalog": [
+   [
+    "notifications",
+    "user-admin",
+    "Shift report"
+   ],
+   [
+    "notifications",
+    "user-manager",
+    "Shift report"
+   ],
+   [
+    "notifications",
+    "user-viewer2",
+    "Shift report"
+   ]
+  ],
+  "frames": {
+   "admin-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "pool",
+       "body": "All quiet.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id7>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "task",
+       "title": "Shift report"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-app": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "pool",
+       "body": "All quiet.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id8>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "task",
+       "title": "Shift report"
+      },
+      "type": "notification_silent"
+     }
+    ]
+   },
+   "manager-plain": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "pool",
+       "body": "All quiet.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id8>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "task",
+       "title": "Shift report"
+      },
+      "type": "notification"
+     }
+    ]
+   },
+   "manager-web": {
+    "notify": [
+     {
+      "delivery": {
+       "agent_slug": "pool",
+       "body": "All quiet.",
+       "chat_id": null,
+       "delivered_at": "<time>",
+       "href": "",
+       "id": "<id8>",
+       "notification_id": null,
+       "scope": "agent",
+       "severity": "info",
+       "source": "task",
+       "title": "Shift report"
+      },
+      "type": "notification"
+     }
+    ]
+   }
+  },
+  "pushes": [
+   [
+    "send_to_user",
+    "user-viewer2",
+    {
+     "body": "All quiet.",
+     "click_url": "/",
+     "delivery_id": "<id9>",
+     "install_id": "<install-id>",
+     "severity": "info",
+     "title": "Pool · Shift report"
+    }
+   ]
+  ],
+  "returned": [
+   {
+    "agent_slug": "pool",
+    "body": "All quiet.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id7>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "task",
+    "title": "Shift report",
+    "user_sub": "user-admin"
+   },
+   {
+    "agent_slug": "pool",
+    "body": "All quiet.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id8>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "task",
+    "title": "Shift report",
+    "user_sub": "user-manager"
+   },
+   {
+    "agent_slug": "pool",
+    "body": "All quiet.",
+    "chat_id": null,
+    "delivered_at": "<time>",
+    "dismissed": false,
+    "dismissed_at": null,
+    "href": "",
+    "id": "<id9>",
+    "notification_id": null,
+    "read": false,
+    "read_at": null,
+    "scope": "agent",
+    "severity": "info",
+    "source": "task",
+    "title": "Shift report",
+    "user_sub": "user-viewer2"
+   }
+  ]
+ }
+]

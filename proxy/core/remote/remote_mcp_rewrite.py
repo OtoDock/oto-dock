@@ -94,6 +94,32 @@ def _resolve_satellite_mcp_path_info(slug: str):
     return sat_category, sat_name, platform_dir, manifest
 
 
+#: The declarations of a tool whose manifest the rewrite does not find:
+#: nothing the interceptor can read, so it ends the tool's start.
+_UNKNOWN_DECLARATIONS = "null"
+
+#: The declarations as an env table already carries them, with what joins
+#: them to the next pair.
+_DECLARED_PAIR_RE = re.compile(r'"OTO_TOOL_ARG_PATHS" = "(?:[^"\\]|\\.)*"(?:\s*,\s*)?')
+
+
+def _tool_arg_paths_env(manifest) -> str | None:
+    """The path declarations a stdio tool on a computer hands its interceptor
+    (``OTO_TOOL_ARG_PATHS``), which translates and judges each path argument
+    with the platform's rule before the tool sees it: the manifest's
+    ``tool_arg_paths`` as JSON, None when it declares none."""
+    if manifest is None:
+        return _UNKNOWN_DECLARATIONS
+    if not manifest.tool_arg_paths:
+        return None
+    return json.dumps([
+        {"tool": d.tool, "json_path": d.json_path, "mode": d.mode, "optional": d.optional,
+         **({"web_address": True} if d.web_address else {}),
+         **({"relative_anchor": d.relative_anchor} if d.relative_anchor else {})}
+        for d in manifest.tool_arg_paths
+    ])
+
+
 def _gateway_json_entry(server: dict, name: str, facts: dict, sat_port: int, session_id: str) -> dict:
     """A credential-gateway entry (``mcp_gateway.entry_url``) as the
     satellite config carries it: a sidecar keeps the tunnel's
@@ -101,22 +127,28 @@ def _gateway_json_entry(server: dict, name: str, facts: dict, sat_port: int, ses
     the credential there), and a vendor entry dials the machine's own
     loopback gateway, which adds the vendor's credential. The Authorization
     sentinel stays, so the session token reaches the tunnel or the gateway
-    and never a vendor."""
+    and never a vendor. A vendor's account the proxy forwards itself
+    carries the body's mark (``facts["as_written"]``): the tunnel passes its
+    body as the agent wrote it."""
+    from core.credentials.mcp_gateway import BODY_AS_WRITTEN, BODY_MARK
     path = facts.get("path") or "/"
     if facts.get("proxy_local") or facts.get("tunneled"):
         sess = f"?session_id={session_id}" if session_id else ""
         server["url"] = f"http://127.0.0.1:{sat_port}/mcp/{name}{path}{sess}"
     else:
         server["url"] = f"http://127.0.0.1:{sat_port}{GATEWAY_PATH_PREFIX}/{name}{path}"
+    if facts.get("as_written"):
+        server["headers"] = {**(server.get("headers") or {}), BODY_MARK: BODY_AS_WRITTEN}
     return server
 
 
-def _callback_bearer(proxy_api_key: str) -> str:
-    """The token the sentinel becomes: the callback kind with the session
-    token's claims; the given key itself when it is no live session token
-    (a test's placeholder word)."""
-    from auth.session_token import callback_token_for
-    return callback_token_for(proxy_api_key) or proxy_api_key
+def _without_body_mark(headers):
+    """``headers`` with no body's mark of anyone's (a manifest's, an
+    account's, a person's own config): the writers alone set it."""
+    from core.credentials.mcp_gateway import BODY_MARK
+    if not isinstance(headers, dict):
+        return headers
+    return {k: v for k, v in headers.items() if str(k).lower() != BODY_MARK.lower()}
 
 
 def _rewrite_mcp_json_for_remote(
@@ -142,6 +174,8 @@ def _rewrite_mcp_json_for_remote(
 
     for name, server in servers.items():
         server = dict(server)
+        if "headers" in server:
+            server["headers"] = _without_body_mark(server["headers"])
 
         facts = (gateway or {}).get(name) if "url" in server else None
         if facts is not None and gateway_key_of(server["url"]) == name:
@@ -204,18 +238,10 @@ def _rewrite_mcp_json_for_remote(
             # (interceptor + Python interpreter paths live on the
             # satellite). Empty list → omit (interceptor short-circuits
             # to passthrough).
-            if manifest is not None and manifest.tool_arg_paths:
-                import json as _json
+            declared = _tool_arg_paths_env(manifest)
+            if declared is not None:
                 env_dict = server.get("env") or {}
-                env_dict["OTO_TOOL_ARG_PATHS"] = _json.dumps([
-                    {
-                        "tool": d.tool,
-                        "json_path": d.json_path,
-                        "mode": d.mode,
-                        "optional": d.optional,
-                    }
-                    for d in manifest.tool_arg_paths
-                ])
+                env_dict["OTO_TOOL_ARG_PATHS"] = declared
                 server["env"] = env_dict
 
             # Credential broker: a stdio MCP with a secret bundle gets a
@@ -234,25 +260,15 @@ def _rewrite_mcp_json_for_remote(
         if "env" in server and sat_port:
             server["env"] = _rewrite_env_for_remote(server["env"], sat_port)
 
-        # The shared build config carries a sentinel bearer: a gateway
-        # entry's (the session sentinel) becomes the session's own token,
-        # which the machine's gateway table is keyed by; a Docker tool's
-        # callback entry's (the callback sentinel) becomes the callback kind
-        # minted from it (the container arrives on the public listener,
-        # where a session token reaches nothing), the key itself where it is
-        # no live token (a test's word).
+        # The shared build config carries the gateway entries' sentinel
+        # bearer: it becomes the session's own token, which the machine's
+        # gateway table is keyed by. A Docker tool's callback token is its
+        # door's to add, per request, on the platform.
         if proxy_api_key:
-            from auth.session_token import (
-                CALLBACK_JWT_SENTINEL_BEARER,
-                SESSION_JWT_SENTINEL_BEARER,
-            )
+            from auth.session_token import SESSION_JWT_SENTINEL_BEARER
             headers = dict(server.get("headers") or {})
-            auth = headers.get("Authorization")
-            if auth == SESSION_JWT_SENTINEL_BEARER:
+            if headers.get("Authorization") == SESSION_JWT_SENTINEL_BEARER:
                 headers["Authorization"] = f"Bearer {proxy_api_key}"
-                server["headers"] = headers
-            elif auth == CALLBACK_JWT_SENTINEL_BEARER:
-                headers["Authorization"] = f"Bearer {_callback_bearer(proxy_api_key)}"
                 server["headers"] = headers
 
         rewritten[name] = server
@@ -299,22 +315,22 @@ def _rewrite_mcp_toml_for_remote(
       credential-gateway entry (``gateway``, by slug) takes the shape
       ``_gateway_json_entry`` gives the JSON twin, its header line too.
     - Each stdio MCP's ``env`` inline table gets ``PROXY_URL`` (satellite tunnel)
-      + ``PROXY_API_KEY`` (per-session JWT) appended. Codex — unlike Claude CLI —
-      does NOT propagate the daemon's process env to MCP subprocesses, so every
-      core/custom MCP that calls back to the proxy (task / memory / notifications
-      / location / triggers / agent-config / meetings / ...) needs these in its
-      TOML ``env`` or it sends an empty ``Authorization: Bearer `` and fails.
-      Mirrors the LOCAL codex layer's injection (``layer.py::start_session``).
-      HTTP MCPs have no ``env`` block → skipped (they auth via http_headers /
-      the session_id URL). The on-disk TOML never carries these (per-session),
-      so a plain append before the closing brace is duplicate-key-safe.
+      and ``PROXY_API_KEY`` (per-session JWT). An MCP with a secret bundle also
+      gets ``OTO_MCP_FETCH_TOKEN``. All of them need the callbacks. One whose
+      manifest declares path arguments gets ``OTO_TOOL_ARG_PATHS`` always:
+      with no callbacks its calls are refused, never sent unjudged.
+      Codex, unlike Claude CLI, does NOT propagate the daemon's process env to
+      MCP subprocesses, so every core/custom MCP that calls back to the proxy
+      needs these in its TOML ``env`` or it sends an empty
+      ``Authorization: Bearer `` and fails. Mirrors the LOCAL codex layer's
+      injection (``layer.py::start_session``). A key the table already declares
+      is never added twice, since the on-disk TOML carries ``PROXY_API_KEY``.
+      HTTP MCPs have no ``env`` block and are skipped (they auth via
+      http_headers / the session_id URL).
     """
     import re
 
-    from auth.session_token import (
-        CALLBACK_JWT_SENTINEL_BEARER,
-        SESSION_JWT_SENTINEL_BEARER,
-    )
+    from auth.session_token import SESSION_JWT_SENTINEL_BEARER
     from core.config import deployment
     from services.mcp import mcp_registry
 
@@ -331,6 +347,8 @@ def _rewrite_mcp_toml_for_remote(
     cmd_re = re.compile(r'^(\s*command\s*=\s*)"(.*)"\s*$')
     args_re = re.compile(r'^(\s*args\s*=\s*)(\[.*\])\s*$')
     http_headers_re = re.compile(r"^\[mcp_servers\.([a-zA-Z0-9_-]+)\.http_headers\]")
+    from core.credentials.mcp_gateway import BODY_AS_WRITTEN, BODY_MARK
+    mark_re = re.compile(rf'^\s*"?{re.escape(BODY_MARK)}"?\s*=', re.IGNORECASE)
     auth_re = re.compile(r'^(\s*)"?Authorization"?\s*=\s*"Bearer\s+[^"]*"(\s*)$')
     sto_re = re.compile(r'^(\s*startup_timeout_sec\s*=\s*)(\d+)(\s*)$')
 
@@ -339,10 +357,73 @@ def _rewrite_mcp_toml_for_remote(
 
     out_lines: list[str] = []
     current_slug: str | None = None
+    # Where the section's env line goes when it has none: right after its
+    # command line.
+    command_end: int | None = None
+    env_read = False
+
+    def _env_additions(inner: str) -> tuple[str, list[tuple[str, str]]]:
+        """``inner`` (an env table's pairs) without its own declarations, and
+        the pairs the section gets."""
+        callbacks = bool(sat_port and proxy_api_key)
+        # Codex gates configured MCP **tool calls** natively, via the
+        # mcpServer/elicitation/request approval (handled by the codex
+        # approval bridge → decide_tool_permission) — NOT via a transport
+        # gate. So the interceptor never does permission gating here (that
+        # would double-prompt). We inject the proxy callback creds Codex
+        # doesn't propagate to MCP subprocesses, plus the credential
+        # broker cap-token for MCPs that have a secret bundle — its presence
+        # makes the satellite wrap this section with the interceptor, which
+        # fetches the bundle at spawn (credential delivery, not gating).
+        # IDEMPOTENT: only add a key that this env block doesn't already
+        # declare. ``config_builder.inject_credential_env_into_toml`` bakes
+        # PROXY_API_KEY into the on-disk TOML, so re-appending it produced a
+        # DUPLICATE key — which the strict ``codex`` TUI / app-server config
+        # parser rejects ("duplicate key" → load fails, session dies before
+        # any MCP starts). Mirrors the LOCAL codex layer's skip-if-present
+        # (``layer.py::start_session``). PROXY_URL is NOT baked on disk
+        # (config_builder only injects PROXY_API_KEY) so it's added fresh
+        # here, correctly pointing at the satellite tunnel.
+        pairs = []
+        if callbacks and '"PROXY_URL"' not in inner:
+            pairs.append(("PROXY_URL", f"http://127.0.0.1:{sat_port}"))
+        if callbacks and '"PROXY_API_KEY"' not in inner:
+            pairs.append(("PROXY_API_KEY", proxy_api_key))
+        if callbacks and current_slug in secret_bundle_keys and '"OTO_MCP_FETCH_TOKEN"' not in inner:
+            from core.credentials import mcp_broker
+            pairs.append((
+                "OTO_MCP_FETCH_TOKEN",
+                mcp_broker.mint_token(session_id, cast("str", current_slug)),
+            ))
+        # The path declarations, as the JSON twin attaches them: a path
+        # argument in the session's own form (``/users/<u>/workspace/...``)
+        # is translated to the computer's before the tool sees it. They
+        # are the manifest's, whatever the table already carries.
+        if current_slug:
+            declared = _tool_arg_paths_env(_resolve_satellite_mcp_path_info(current_slug)[3])
+            if declared is not None:
+                inner = _DECLARED_PAIR_RE.sub("", inner).rstrip().removesuffix(",")
+                pairs.append(("OTO_TOOL_ARG_PATHS", declared))
+        return inner, pairs
+
+    def _end_section() -> None:
+        """A program's section with declarations and no env line gets one:
+        the computer wraps a section by what its env carries. Beside an env
+        this rewrite could not read it is a second one, which Codex refuses."""
+        nonlocal command_end, env_read
+        if command_end is not None and not env_read:
+            _, pairs = _env_additions("")
+            if any(key == "OTO_TOOL_ARG_PATHS" for key, _v in pairs):
+                adds = ", ".join(f'"{k}" = "{_esc(v)}"' for k, v in pairs)
+                out_lines.insert(command_end, f"env = {{ {adds} }}\n")
+        command_end, env_read = None, False
+
     for line in toml_content.splitlines(keepends=True):
         nl = "\n" if line.endswith("\n") else ""
         body = line[: -len(nl)] if nl else line
 
+        if body.lstrip().startswith("["):
+            _end_section()
         m = section_re.match(body.strip())
         if m:
             current_slug = m.group(1)
@@ -355,6 +436,11 @@ def _rewrite_mcp_toml_for_remote(
         if hm:
             current_slug = hm.group(1)
             out_lines.append(line)
+            if ((gateway or {}).get(current_slug) or {}).get("as_written"):
+                out_lines.append(f'"{BODY_MARK}" = "{BODY_AS_WRITTEN}"\n')
+            continue
+        # Anyone's own mark is dropped: the writer alone sets it, above.
+        if mark_re.match(body):
             continue
 
         # startup_timeout_sec → raise to the remote floor (per-MCP override for
@@ -412,7 +498,8 @@ def _rewrite_mcp_toml_for_remote(
                     cm.group(2), [], mcp_name=sname, satellite_category=cat,
                     platform_dir=pdir, target_os=target_os,
                 )
-                out_lines.append(f'{cm.group(1)}"{new_cmd}"{nl}')
+                out_lines.append(f'{cm.group(1)}"{new_cmd}"' + (nl or "\n"))
+                command_end = len(out_lines)
                 continue
             am = args_re.match(body)
             if am:
@@ -440,37 +527,9 @@ def _rewrite_mcp_toml_for_remote(
         # HTTP MCPs have no env block → naturally skipped.
         em = env_re.match(body)
         if em:
-            head, inner, trail = em.group(1), em.group(2), em.group(3)
-            callbacks = bool(sat_port and proxy_api_key)
-            # Codex gates configured MCP **tool calls** natively, via the
-            # mcpServer/elicitation/request approval (handled by the codex
-            # approval bridge → decide_tool_permission) — NOT via a transport
-            # gate. So the interceptor never does permission gating here (that
-            # would double-prompt). We inject the proxy callback creds Codex
-            # doesn't propagate to MCP subprocesses, plus the credential
-            # broker cap-token for MCPs that have a secret bundle — its presence
-            # makes the satellite wrap this section with the interceptor, which
-            # fetches the bundle at spawn (credential delivery, not gating).
-            # IDEMPOTENT: only add a key that this env block doesn't already
-            # declare. ``config_builder.inject_credential_env_into_toml`` bakes
-            # PROXY_API_KEY into the on-disk TOML, so re-appending it produced a
-            # DUPLICATE key — which the strict ``codex`` TUI / app-server config
-            # parser rejects ("duplicate key" → load fails, session dies before
-            # any MCP starts). Mirrors the LOCAL codex layer's skip-if-present
-            # (``layer.py::start_session``). PROXY_URL is NOT baked on disk
-            # (config_builder only injects PROXY_API_KEY) so it's added fresh
-            # here, correctly pointing at the satellite tunnel.
-            pairs = []
-            if callbacks and '"PROXY_URL"' not in inner:
-                pairs.append(("PROXY_URL", f"http://127.0.0.1:{sat_port}"))
-            if callbacks and '"PROXY_API_KEY"' not in inner:
-                pairs.append(("PROXY_API_KEY", proxy_api_key))
-            if callbacks and current_slug in secret_bundle_keys and '"OTO_MCP_FETCH_TOKEN"' not in inner:
-                from core.credentials import mcp_broker
-                pairs.append((
-                    "OTO_MCP_FETCH_TOKEN",
-                    mcp_broker.mint_token(session_id, cast("str", current_slug)),
-                ))
+            head, trail = em.group(1), em.group(3)
+            inner, pairs = _env_additions(em.group(2))
+            env_read = True
             if not pairs:
                 out_lines.append(f'{head}{inner}}}{trail}{nl}')
                 continue
@@ -479,24 +538,18 @@ def _rewrite_mcp_toml_for_remote(
             out_lines.append(f'{head}{inner.rstrip()}{sep}{adds} }}{trail}{nl}')
             continue
 
-        # The sentinel bearers, as the JSON twin above swaps them: a gateway
-        # entry's for the session's own token, a Docker tool's callback
-        # entry's for the callback kind minted from it.
+        # The gateway entries' sentinel bearer, as the JSON twin above swaps
+        # it: the session's own token.
         am2 = auth_re.match(body)
         if am2 and proxy_api_key and SESSION_JWT_SENTINEL_BEARER in body:
             out_lines.append(
                 f'{am2.group(1)}"Authorization" = "Bearer {_esc(proxy_api_key)}"{am2.group(2)}{nl}'
             )
             continue
-        if am2 and proxy_api_key and CALLBACK_JWT_SENTINEL_BEARER in body:
-            out_lines.append(
-                f'{am2.group(1)}"Authorization" = "Bearer {_esc(_callback_bearer(proxy_api_key))}"'
-                f'{am2.group(2)}{nl}'
-            )
-            continue
 
         out_lines.append(line)
 
+    _end_section()
     return "".join(out_lines)
 
 

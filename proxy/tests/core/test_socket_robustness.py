@@ -210,8 +210,8 @@ async def test_the_abort_stamp_lands_before_the_queue_is_released(monkeypatch):
     conn, _calls, _ = _tail_conn(monkeypatch)
     conn._warmup_abort_chat = "chat-w"
     events: list = []
-    monkeypatch.setattr(task_store, "update_chat",
-                        lambda chat_id, **kw: events.append(("stamp", threading.get_ident())))
+    monkeypatch.setattr(task_store, "mark_turn_aborted",
+                        lambda chat_id, graceful=False: events.append(("stamp", threading.get_ident())))
     monkeypatch.setattr(input_queue, "first_turn_not_run", lambda cid: events.append(("release",)))
     run = _TailRun()
     run.res = type("R", (), {"layer": AsyncMock(), "session_id": "sid-w"})()
@@ -233,9 +233,9 @@ async def test_a_stop_whose_row_stamp_fails_still_releases_the_queue(monkeypatch
     released = []
     monkeypatch.setattr(input_queue, "first_turn_not_run", released.append)
 
-    def _stamp_fails(chat_id, **kw):
+    def _stamp_fails(chat_id, graceful=False):
         raise psycopg.OperationalError("down")
-    monkeypatch.setattr(task_store, "update_chat", _stamp_fails)
+    monkeypatch.setattr(task_store, "mark_turn_aborted", _stamp_fails)
     layer = AsyncMock()
     run = _TailRun()
     run.res = type("R", (), {"layer": layer, "session_id": "sid-w"})()

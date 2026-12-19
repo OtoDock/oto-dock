@@ -119,3 +119,35 @@ def test_messages_since_apply_each_chats_own_floor(temp_db):
     # A floor at the last row answers nothing, an empty map makes no query.
     assert db_chats.get_chat_messages_since({a: ids[a][2], b: ids[b][2]}) == []
     assert db_chats.get_chat_messages_since({}) == []
+
+
+def test_messages_since_with_bare_events_leave_their_data_out(temp_db):
+    chat = str(uuid.uuid4())
+    task_store.create_chat(chat, "user-alice", AGENT)
+    db_chats.add_chat_message(chat, "user", "go on", event_data='{"agent_slug": "boss"}')
+    db_chats.add_chat_message(chat, "event", "", event_type="tool", event_data='{"tool_result": "long"}')
+    db_chats.add_chat_message(chat, "assistant", "Looking.", event_data='{"note": true}')
+    whole = db_chats.get_chat_messages_since({chat: 0})
+    bare = db_chats.get_chat_messages_since({chat: 0}, bare_events=True)
+    assert [r["event_data"] for r in whole] == ['{"agent_slug": "boss"}', '{"tool_result": "long"}', '{"note": true}']
+    assert [r["event_data"] for r in bare] == ['{"agent_slug": "boss"}', "", '{"note": true}']
+    said = ("id", "chat_id", "role", "content", "event_type")
+    assert [[r[k] for k in said] for r in bare] == [[r[k] for k in said] for r in whole]
+
+
+def test_the_last_message_before_a_time(temp_db):
+    chat, empty = str(uuid.uuid4()), str(uuid.uuid4())
+    for c in (chat, empty):
+        task_store.create_chat(c, "user-alice", AGENT)
+    ids = [int(db_chats.add_chat_message(chat, "assistant", str(i))) for i in range(3)]
+    at = ["2026-01-01T10:00:00+00:00", "2026-01-01T10:00:00.500000+00:00", "2026-01-01T10:00:01+00:00"]
+    with task_store.get_conn() as conn:
+        for row, when in zip(ids, at, strict=True):
+            conn.execute("UPDATE chat_messages SET created_at=%s WHERE id=%s", (when, row))
+        conn.commit()
+    for when in [*at, "2026-01-01T10:00:00.4+00:00", "2027"]:
+        before = [row for row, t in zip(ids, at, strict=True) if t < when]
+        assert db_chats.last_message_before(chat, when) == (max(before) if before else ids[0] - 1)
+    # With no row before it: the id below the chat's first row.
+    assert db_chats.last_message_before(chat, "") == ids[0] - 1
+    assert db_chats.last_message_before(empty, at[0]) == 0

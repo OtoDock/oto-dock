@@ -1,0 +1,51 @@
+{
+ "container_cleared": {
+  "body": {
+   "docker_restarted": true,
+   "name": "char-docker",
+   "status": "ok",
+   "tool_filter_regex": ""
+  },
+  "status": 200
+ },
+ "creator": [
+  403,
+  "Admin access required"
+ ],
+ "line_break": [
+  400,
+  "The pattern cannot hold a line break or another control character. An odd run of backslashes cannot stand before a quote or at its end."
+ ],
+ "odd_backslashes": [
+  400,
+  "The pattern cannot hold a line break or another control character. An odd run of backslashes cannot stand before a quote or at its end."
+ ],
+ "stdio": {
+  "body": {
+   "docker_restarted": false,
+   "name": "char-tools",
+   "status": "ok",
+   "tool_filter_regex": "^read_|^list_"
+  },
+  "status": 200
+ },
+ "stored": {
+  "char-docker": "",
+  "char-tools": "^read_|^list_"
+ },
+ "told": [
+  [
+   "restart_container",
+   "char-docker",
+   "start_exited=False"
+  ]
+ ],
+ "undeclared": [
+  400,
+  "The tool char-core cannot turn its functions on and off one by one."
+ ],
+ "unknown": [
+  404,
+  "MCP 'char-nobody' not found"
+ ]
+}

@@ -8,11 +8,12 @@ import SwipeableRow from '../chat/notifications/SwipeableRow'
 import Button from '../ui/Button'
 
 /**
- * "Shared with you" (SHARING.md): the block at the top of the notifications
+ * "Shared with you": the block at the top of the notifications
  * panel. An item renders by the actions the server gave it: one that takes a
  * decision (an app waiting to be placed) shows Accept with a select of the
  * person's agents and Decline, and no x or swipe; a received one (an accepted
- * app, a chat) opens from its arrow and goes away with the x or a swipe. The
+ * app, a chat) opens from its arrow and goes away with the x or a swipe; a
+ * hidden one waits under "Hidden" with Restore alone. The
  * panel feeds it by props; the data hook and the handlers live in
  * useChatNotifications.
  */
@@ -27,6 +28,32 @@ export interface ShareInboxProps {
   onDecline: (item: ShareInboxItem) => void
   onHide: (item: ShareInboxItem) => void
   onOpen: (item: ShareInboxItem) => void
+  /** The viewer's hidden shares, listed under "Hidden" with Restore. */
+  hidden?: ShareInboxItem[]
+  onRestore?: (item: ShareInboxItem) => void
+}
+
+function HiddenRows({ items, busyId, onRestore }: {
+  items: ShareInboxItem[]; busyId?: string; onRestore: (item: ShareInboxItem) => void
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div data-testid="share-inbox-hidden">
+      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}
+        className="w-full px-3 py-1.5 text-left text-2xs text-tertiary hover:text-secondary">
+        Hidden ({items.length})
+      </button>
+      {open && items.map((item) => (
+        <div key={item.id} className="flex items-center gap-2 px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-sm text-secondary truncate">{item.title || (item.kind === SHARE_TARGET.APP ? 'An app' : 'A chat')}</div>
+            <div className="text-2xs text-tertiary">{fromLine(item)}</div>
+          </div>
+          <Button size="xs" disabled={busyId === item.id} onClick={() => onRestore(item)}>Restore</Button>
+        </div>
+      ))}
+    </div>
+  )
 }
 
 const takesDecision = (item: ShareInboxItem) => item.actions.includes('accept')
@@ -44,7 +71,7 @@ function DecisionRow({ item, agents, busy, onAccept, onDecline }: {
   // A Shared-only agent's chats all run as the agent, so an app accepted
   // there goes to everyone on it (the agent's placement), which takes the
   // editor role: below it the agent is not offered, and at it the row says
-  // what Accept does (SHARING.md "Accepting into a Shared-only agent").
+  // what Accept does.
   const sharedOnly = (a: AgentSummary) => isSharedOnly(modeOfAgent(a))
   const choices = agents.filter((a) => a.name !== item.agent && (!sharedOnly(a) || canEditAgent(user, a.name)))
   const [agent, setAgent] = useState(() => choices[0]?.name ?? '')
@@ -92,8 +119,8 @@ function DecisionRow({ item, agents, busy, onAccept, onDecline }: {
   )
 }
 
-export default function ShareInboxSection({ items, agents = [], busyId, error, onAccept, onDecline, onHide, onOpen }: ShareInboxProps) {
-  if (!items.length) return null
+export default function ShareInboxSection({ items, agents = [], busyId, error, onAccept, onDecline, onHide, onOpen, hidden = [], onRestore }: ShareInboxProps) {
+  if (!items.length && !hidden.length) return null
   const pending = items.filter(takesDecision)
   const received = items.filter((i) => !takesDecision(i))
   return (
@@ -134,6 +161,7 @@ export default function ShareInboxSection({ items, agents = [], busyId, error, o
           </div>
         </SwipeableRow>
       ))}
+      {hidden.length > 0 && onRestore && <HiddenRows items={hidden} busyId={busyId} onRestore={onRestore} />}
     </div>
   )
 }

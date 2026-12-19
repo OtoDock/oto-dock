@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -149,6 +149,13 @@ async def test_the_render_uses_this_machines_values_around_the_plans_argv(comput
     assert resolv.read_text() == f"nameserver {render.DNS_FORWARD_ADDR}\n"
     assert str(tmp_path / "machine" / ".oto-dock" / "compute" / ".empty") in cmd
     assert ["--size", str(4096 * 1024 * 1024), "--tmpfs", "/tmp"] == cmd[cmd.index("--size"):cmd.index("--size") + 4]
+    # The start-up files are laid from this machine's empty file, whose folder the launcher holds.
+    state = str((tmp_path / "machine" / ".oto-dock" / "compute").resolve())
+    assert cmd[3:5] == ["--beneath", state]
+    at = cmd.index("--tmpfs") + 2
+    assert cmd[at:at + 3] == ["--ro-bind", f"{state}/.empty-file", "/tmp/.bashrc"]
+    rules = cmd.index(render.CODEX_REQUIREMENTS_PATH)
+    assert cmd[rules - 1] == f"{state}/.codex-requirements.toml"
     assert ["--uid", str(os.getuid())] == cmd[cmd.index("--uid"):cmd.index("--uid") + 2]
     # The plan's argv after the separator, the binary resolved to this machine's install.
     sep = len(cmd) - 1 - cmd[::-1].index("--")
@@ -391,7 +398,7 @@ async def test_the_link_refuses_files_tools_leases_and_code_on_compute(compute, 
     async def _send(msg):
         sent.append(msg)
     monkeypatch.setattr(client, "enqueue_send", _send)
-    monkeypatch.setattr(sm, "file_push", AsyncMock(side_effect=AssertionError("a file reached a compute machine")))
+    monkeypatch.setattr(sm, "queue_push", Mock(side_effect=AssertionError("a file reached a compute machine")))
     monkeypatch.setattr(sm, "sync_mcps", AsyncMock(side_effect=AssertionError("a tool reached a compute machine")))
     await client._dispatch_frame("file_push", {"command_id": "c-1", "agent_slug": "a"})
     await client._dispatch_frame("sync_mcps", {"command_id": "c-2"})
@@ -429,9 +436,10 @@ async def test_the_link_refuses_files_tools_leases_and_code_on_compute(compute, 
     # is refused by the handler, never run in the agent's folder.
     await sm.step_run({"command_id": "c-3", "delivery_id": "d"}, client)
     assert sent and sent[0]["command_id"] == "c-3" and sent[0]["status"] == "error"
-    monkeypatch.setattr(ws_client, "_self_uninstall_and_exit",
+    from satellite.transport import ws_frames
+    monkeypatch.setattr(ws_frames, "_self_uninstall_and_exit",
                         AsyncMock(side_effect=AssertionError("a compute machine removed itself")))
-    monkeypatch.setattr(ws_client, "_self_update_and_restart",
+    monkeypatch.setattr(ws_frames, "_self_update_and_restart",
                         AsyncMock(side_effect=AssertionError("a compute machine took code")))
     await client._dispatch_frame("uninstall", {})
     await client._dispatch_frame("update_required", {"target_version": "9"})
@@ -755,6 +763,76 @@ def test_a_machine_on_another_server_takes_its_process_out_of_reach(monkeypatch)
     assert compute_link.not_dumpable() is False
 
 
+def test_not_dumpable_comes_before_the_secret_is_read(monkeypatch):
+    """A machine on another server: its exec made it dumpable again, so it
+    takes itself out of reach before it reads the pipe its start hands it,
+    reads it to its end and closes it."""
+    from satellite.transport import compute_link
+    steps: list[str] = []
+    monkeypatch.setattr(compute_link, "not_dumpable", lambda: steps.append("out of reach") or True)
+    read_end, write_end = os.pipe()
+    os.write(write_end, b"a-secret\n")
+    os.close(write_end)
+    real_read = os.read
+
+    def _read(fd, n):
+        if fd == read_end:
+            steps.append("read")
+        return real_read(fd, n)
+    monkeypatch.setattr(compute_link.os, "read", _read)
+    assert compute_link.take_secret(read_end) == "a-secret"
+    assert steps[:2] == ["out of reach", "read"] and set(steps[2:]) <= {"read"}
+    with pytest.raises(OSError):
+        os.fstat(read_end)
+
+
+def _main_on_a_pipe(monkeypatch, tmp_path, data: bytes):
+    """The program's ``main()`` with ``--secret-fd`` on a pipe that holds
+    ``data``: the configs ``_main`` was handed, and the config file."""
+    import satellite.__main__ as entry
+    from satellite.transport import compute_link
+    conf = tmp_path / "satellite.conf"
+    conf.write_text("[satellite]\nmachine_id = c-1\nplatform_url = ws://10.0.0.2:8400/v1/satellite\n"
+                    "kind = compute\nfiles = own\n")
+    read_end, write_end = os.pipe()
+    os.write(write_end, data)
+    os.close(write_end)
+    monkeypatch.setattr(sys, "argv", ["satellite", "--config", str(conf), "--secret-fd", str(read_end)])
+    monkeypatch.setattr(compute_link, "not_dumpable", lambda: True)
+    for name in ("_setup_logging", "_refuse_second_satellite", "_own_launchd_output",
+                 "_install_crash_diagnostics", "_check_post_update_state"):
+        monkeypatch.setattr(entry, name, lambda *a, **k: None)
+    monkeypatch.setattr(entry.satconfig, "hold_install_lock", lambda: True)
+    seen: list = []
+
+    async def _main(path, machine_secret=None):
+        seen.append(load_config(path, machine_secret=machine_secret))
+    monkeypatch.setattr(entry, "_main", _main)
+    entry.main()
+    return seen, conf
+
+
+def test_the_secret_on_its_pipe_reaches_the_config(monkeypatch, tmp_path):
+    """``--secret-fd``: the program's start takes the secret off its pipe and
+    the config holds it, the file holding none. A file with no secret and no
+    pipe stays refused."""
+    seen, conf = _main_on_a_pipe(monkeypatch, tmp_path, b"from-the-pipe")
+    assert [c.machine_secret for c in seen] == ["from-the-pipe"] and seen[0].own_copy
+    with pytest.raises(KeyError):
+        load_config(conf)
+
+
+@pytest.mark.parametrize("data", [b"", b" \n"], ids=["empty", "blank"])
+def test_a_program_handed_no_secret_says_so_and_stops(monkeypatch, tmp_path, caplog, data):
+    """An empty pipe: the start's own rule, one step later. One sentence, and
+    the program stops with 1 before it signs in or holds anything."""
+    from satellite.transport import compute_link
+    with pytest.raises(SystemExit) as stopped, caplog.at_level("ERROR"):
+        _main_on_a_pipe(monkeypatch, tmp_path, data)
+    assert stopped.value.code == compute_link.NO_SIGN_IN_EXIT == 1
+    assert [r.getMessage() for r in caplog.records] == [compute_link.NO_SIGN_IN]
+
+
 def test_the_refused_mark_sits_where_the_start_reads_it():
     # Unpatched: the start reads ``~/.oto-dock/compute-refused``
     # (``proxy/compute_start.REFUSED``).
@@ -870,32 +948,32 @@ def test_a_drill_with_a_home_of_its_own_starts(tmp_path):
 
 def test_the_start_refuses_a_second_satellite_before_its_other_checks(tmp_path, monkeypatch):
     # The start itself asks: a config that is not the HOME's own ends it
-    # with code 2 right after the config is read. The next check stands in
-    # as a wall, so nothing past the refusal runs here either way.
+    # with code 2 before the install's lock. The lock stands in as a wall,
+    # so nothing past the refusal runs here either way.
     import satellite.__main__ as main_mod
 
     class Past(Exception):
         pass
 
-    def past(_config):
+    def past():
         raise Past
     own = _conf(tmp_path / "home" / ".oto-dock" / "satellite.conf")
     other = _conf(tmp_path / "drill" / "satellite.conf")
     monkeypatch.setattr(satconfig, "_DEFAULT_CONFIG_PATH", own)
-    monkeypatch.setattr(main_mod, "_verify_installer_drift", lambda: None)
-    monkeypatch.setattr(main_mod, "_refuse_platform_folder", past)
-    with pytest.raises(SystemExit) as refused:
-        asyncio.run(main_mod._main(other))
-    assert refused.value.code == 2
-    with pytest.raises(Past):
-        asyncio.run(main_mod._main(own))
-    with pytest.raises(Past):
-        asyncio.run(main_mod._main(None))
+    monkeypatch.setattr(main_mod, "_setup_logging", lambda: None)
+    monkeypatch.setattr(main_mod.satconfig, "hold_install_lock", past)
+    for argv, ends in ((["--config", str(other)], SystemExit), (["--config", str(own)], Past), ([], Past)):
+        monkeypatch.setattr(sys, "argv", ["satellite", *argv])
+        with pytest.raises(ends) as stop:
+            main_mod.main()
+        if ends is SystemExit:
+            assert stop.value.code == 2
 
 
 def test_a_second_satellite_under_one_home_is_refused(tmp_path):
-    # A drill paired to another install, started with the box's HOME: its
-    # CLIs would land in the prefix the first satellite's chats run from.
+    # A satellite paired to another install, started with the machine's
+    # HOME: its CLIs would land in the prefix the first satellite's chats
+    # run from.
     home = tmp_path / "owner"
     own = _conf(home / ".oto-dock" / "satellite.conf")
     other = _conf(tmp_path / "drill" / "satellite.conf")
@@ -925,7 +1003,7 @@ def test_the_tunnel_forwards_the_gateway_path_and_translates_no_body_on_compute(
     assert not _is_allowed_path("/v1/mcp-gateway/../admin")
     ws.config = SimpleNamespace(compute=False)
     assert tunnel._compute is False
-    assert satconfig.SATELLITE_VERSION == "0.5.197"
+    assert satconfig.SATELLITE_VERSION == "0.5.218"
 
 
 def test_the_boot_refuses_a_render_or_a_launcher_that_is_not_the_proxys(monkeypatch):
@@ -1123,7 +1201,7 @@ async def test_the_link_of_a_machine_with_its_own_copy_takes_files_and_tools_but
 
     async def _took(msg, *_a):
         taken.append(msg.get("command_id"))
-    monkeypatch.setattr(sm, "file_push", _took)
+    monkeypatch.setattr(sm, "queue_push", _took)
     monkeypatch.setattr(sm, "sync_mcps", _took)
     await client._dispatch_frame("file_push", {"command_id": "c-1", "agent_slug": "a"})
     await client._dispatch_frame("sync_mcps", {"command_id": "c-2"})
@@ -1247,7 +1325,7 @@ async def test_a_claude_start_on_its_own_copy_writes_the_prepared_files_and_repo
     await session.start()
     assert (agent / CLAUDE_DIR / "settings.json").is_file()
     (agent / "workspace" / "made.txt").write_text("done")
-    assert [c["path"] for c in session.detect_file_changes()] == ["workspace/made.txt"]
+    assert [c.frame["path"] for c in session.detect_file_changes()] == ["workspace/made.txt"]
     await session.close()
     assert not (agent / CLAUDE_DIR / "settings.json").exists()
 
@@ -1317,7 +1395,7 @@ async def test_a_compute_machine_builds_in_its_sandbox_and_warms_nothing(own, mo
     sm = SessionManager(own)
     ws = AsyncMock()
     with patch("satellite._vendored.mcp_installer.install_mcp", _install), \
-         patch("satellite.sessions.session_manager._warm_one_mcp", warm):
+         patch("satellite.sessions.mcp_sync._warm_one_mcp", warm):
         await sm.sync_mcps({"command_id": "c1", "mcps_to_install": [spec], "mcps_to_remove": []}, ws)
     assert seen["run"].__qualname__.startswith("build_run")
     assert seen["python_spec"] == f"{sys.version_info[0]}.{sys.version_info[1]}"
@@ -1645,7 +1723,7 @@ async def test_a_machine_that_keeps_its_tools_takes_the_tool_frames_and_nothing_
         taken.append(msg.get("command_id"))
     monkeypatch.setattr(sm, "sync_mcps", _took)
     monkeypatch.setattr(sm, "sync_mcps_verify", _took)
-    monkeypatch.setattr(sm, "file_push", AsyncMock(side_effect=AssertionError("a file reached the platform's folder")))
+    monkeypatch.setattr(sm, "queue_push", Mock(side_effect=AssertionError("a file reached the platform's folder")))
     for command_id, kind in (("c-1", "sync_mcps"), ("c-2", "sync_mcps_verify"), ("c-3", "file_push"),
                              ("c-4", "session_move"), ("c-5", "credentials_update"),
                              ("c-6", "session_files_retention")):
@@ -2334,7 +2412,8 @@ async def test_the_verify_reads_the_community_folder_alone_and_judges_each_tools
     def _verify(*a):
         threads.append(threading.current_thread())
         return real(*a)
-    monkeypatch.setattr(smod, "verify_installed", _verify)
+    from satellite.sessions import mcp_sync
+    monkeypatch.setattr(mcp_sync, "verify_installed", _verify)
 
     async def _ack(cfg) -> dict:
         sent: list[dict] = []
@@ -2361,9 +2440,14 @@ def test_the_vendored_render_refuses_a_tool_folder_that_leaves_the_tools_folder(
     of the tools folder is refused here, whatever the sender built."""
     agents, mcps, _agent = _tree(tmp_path)
     desc = dict(_description(agents, mcps), mcp_binds=["." + "./sessions"])
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / ".empty-file").touch()
+    (state / ".codex-requirements.toml").write_bytes(render.CODEX_REQUIREMENTS)
     host = render.RenderHost(agents_root=str(agents), mcps_root=str(mcps), empty_dir=str(tmp_path),
-                             launcher="/x", uid=1000, gid=1000)
-    with pytest.raises(render.RenderRefused):
+                             launcher="/x", uid=1000, gid=1000, empty_file=str((state / ".empty-file").resolve()),
+                             codex_requirements=str((state / ".codex-requirements.toml").resolve()))
+    with pytest.raises(render.RenderRefused, match="tool folder"):
         render.render(render.SandboxDescription.from_dict(desc), host, ["true"])
 
 
@@ -2393,3 +2477,4 @@ def test_a_folder_swapped_for_a_link_after_any_check_is_never_written_or_removed
     (agent / "users" / "alice" / "wrote").symlink_to(outside)
     session_files.wipe_agent_files("s-2")
     assert (outside / "keep.txt").read_text() == "stand-in"
+

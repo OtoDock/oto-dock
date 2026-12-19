@@ -23,6 +23,7 @@ no longer holds, leaves it as it is (``satellite_file_transfer._delete_recorded`
 so the row keeps the first delete's time and age. Reaped after
 ``FILE_TOMBSTONE_TTL_DAYS`` (30d): past that, a re-created file at the path is
 simply re-adopted (the delete is assumed long-since propagated to every machine).
+One that a merge leaves in force on a machine starts its 30 days again (``keep``).
 
 Synchronous (called via ``asyncio.to_thread``); commits on clean context exit.
 """
@@ -64,6 +65,53 @@ def record(
                              expires_at=EXCLUDED.expires_at""",
             (agent_slug, rel_path, deleted_at_mtime, now.isoformat(), origin, expires_at),
         )
+
+
+def keep(agent_slug: str, rel_path: str) -> bool:
+    """Give a live tombstone its full time again, its delete as old as it was: a
+    merge left the machine's copy where it is, and a delete that ends there would
+    bring the file back. True the first time (the row's end is not yet past its
+    delete's own), which is when somebody is told."""
+    now = _now()
+    with get_conn() as conn:
+        row = conn.execute(
+            """UPDATE file_tombstones t SET expires_at=%s
+                 FROM (SELECT agent_slug, rel_path, deleted_at, expires_at FROM file_tombstones
+                        WHERE agent_slug=%s AND rel_path=%s AND expires_at > %s FOR UPDATE) was
+                WHERE t.agent_slug=was.agent_slug AND t.rel_path=was.rel_path
+            RETURNING was.deleted_at, was.expires_at""",
+            ((now + timedelta(days=config.FILE_TOMBSTONE_TTL_DAYS)).isoformat(),
+             agent_slug, rel_path, now.isoformat()),
+        ).fetchone()
+    if row is None:
+        return False
+    first_end = datetime.fromisoformat(row["deleted_at"]) + timedelta(days=config.FILE_TOMBSTONE_TTL_DAYS)
+    return datetime.fromisoformat(row["expires_at"]) <= first_end
+
+
+def untold(agent_slug: str, rel_path: str) -> bool:
+    """Whether a live tombstone was never renewed (``keep``): nobody was told that a
+    machine keeps its file past it."""
+    row = get(agent_slug, rel_path)
+    if row is None:
+        return False
+    first_end = datetime.fromisoformat(row["deleted_at"]) + timedelta(days=config.FILE_TOMBSTONE_TTL_DAYS)
+    return datetime.fromisoformat(row["expires_at"]) <= first_end
+
+
+def put_back(agent_slug: str, rel_path: str, row: dict | None) -> None:
+    """The delete recorded over ``row`` (what ``get`` said before it) did not
+    happen: the path's record is ``row`` again, or none."""
+    with get_conn() as conn:
+        if row is None:
+            conn.execute("DELETE FROM file_tombstones WHERE agent_slug=%s AND rel_path=%s",
+                         (agent_slug, rel_path))
+            return
+        conn.execute(
+            """UPDATE file_tombstones SET deleted_at_mtime=%s, deleted_at=%s, origin=%s, expires_at=%s
+                WHERE agent_slug=%s AND rel_path=%s""",
+            (row["deleted_at_mtime"], row["deleted_at"], row["origin"], row["expires_at"],
+             agent_slug, rel_path))
 
 
 def get(agent_slug: str, rel_path: str) -> dict | None:
@@ -130,6 +178,16 @@ def drop(agent_slug: str, rel_path: str) -> None:
         conn.execute(
             "DELETE FROM file_tombstones WHERE agent_slug=%s AND rel_path=%s",
             (agent_slug, rel_path),
+        )
+
+
+def drop_row(agent_slug: str, rel_path: str, deleted_at_mtime: float) -> None:
+    """Remove the tombstone of the delete made at ``deleted_at_mtime``, the one its
+    caller read. A delete recorded since has another time, and stands."""
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM file_tombstones WHERE agent_slug=%s AND rel_path=%s AND deleted_at_mtime=%s",
+            (agent_slug, rel_path, deleted_at_mtime),
         )
 
 

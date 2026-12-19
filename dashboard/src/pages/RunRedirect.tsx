@@ -25,19 +25,19 @@ export default function RunRedirect() {
     return <Navigate to="/" replace />
   }
   return (
-    <div className="h-screen-safe flex items-center justify-center bg-p-bg">
+    <div className="h-screen-safe flex items-center justify-center bg-surface-page">
       <div className="text-center">
         {isLoading || run ? (
           <>
-            <span className="inline-block w-6 h-6 border-2 border-brand border-t-transparent rounded-full animate-spin" />
-            <p className="text-sm text-p-text-secondary mt-3">Opening task run...</p>
+            <span className="inline-block w-6 h-6 border-2 border-action border-t-transparent rounded-full animate-spin" />
+            <p className="text-sm text-secondary mt-3">Opening task run...</p>
           </>
         ) : (
           <>
-            <p className="text-sm text-p-error mb-4">Run not found.</p>
+            <p className="text-sm text-status-danger-fg mb-4">Run not found.</p>
             <button
               onClick={() => navigate('/')}
-              className="text-sm text-brand hover:text-brand-hover"
+              className="text-sm text-link hover:text-link-hover"
             >
               Go home
             </button>

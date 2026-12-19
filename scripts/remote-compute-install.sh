@@ -189,10 +189,13 @@ pair() {
 # Every write ends the function at its first failure: a caller's || turns the
 # shell's own stop-on-error off for everything inside it.
 write_files() {
-    install -d -m 0700 "$STATE" "$STATE/sign-in" || return 1
-    install -m 0600 "$WORK/credential" "$STATE/sign-in/credential" || return 1
+    # The sign-in is root's alone: the host service passes it on the
+    # container's input. A folder paired under an older command belongs to
+    # uid 1000, and install -d keeps an owner unless it is named.
+    install -d -m 0700 "$STATE" || return 1
+    install -d -m 0700 -o root -g root "$STATE/sign-in" || return 1
+    install -m 0600 -o root -g root "$WORK/credential" "$STATE/sign-in/credential" || return 1
     rm -f -- "$WORK/credential" || return 1
-    chown 1000:1000 "$STATE/sign-in" "$STATE/sign-in/credential" || return 1
     local pulled="" mem=""
     if [ "$AGAIN" = 1 ]; then
         pulled=$(sed -n 's/^PULLED=\([A-Za-z0-9_. -]*\)$/\1/p' "$STATE/compute.conf") || return 1

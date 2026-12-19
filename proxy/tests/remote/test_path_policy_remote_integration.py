@@ -10,12 +10,14 @@ policy as MCP tool args.
 import sys
 from unittest.mock import patch
 
+import pytest
+
 from tests._paths import PROXY_DIR as _PROXY_DIR
 
 if str(_PROXY_DIR) not in sys.path:
     sys.path.insert(0, str(_PROXY_DIR))
 
-from auth.path_policy import SecurityContext, check_tool_access
+from auth.path_policy import SecurityContext, _patch_files, check_tool_access
 from core import placement
 from services.path_policy_v2 import check_target_still_valid
 
@@ -71,6 +73,11 @@ def _admin_remote_ctx(
         is_admin_agent=True,
         placement=placement.PlacementCapabilities(kind=placement.KIND_ADMIN_REMOTE, label="ops-vm", agents_dir="/home/svc/.oto-dock/agents", machine_id="machine-xyz", home_dir="/home/svc", allow_full_fs=allow_full_fs),
         )
+
+
+def _local_ctx() -> SecurityContext:
+    return SecurityContext(role="manager", username="dave", agent="my-agent", is_admin_agent=False,
+                           placement=placement.PlacementCapabilities(kind=placement.KIND_LOCAL))
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +274,9 @@ class TestNativeToolPathRewrite:
         }
 
     def test_knowledge_read_rewritten(self):
-        # The reported field bug: `Read /knowledge/memory/dev-environment.md`
-        # ENOENT'd on a Linux satellite and the agent had to guess the
-        # OS-native tree. Now the input is rewritten to the synced path.
+        # Unmapped, `Read /knowledge/memory/dev-environment.md` ENOENT'd on a
+        # Linux satellite and the agent had to guess the OS-native tree. Now
+        # the input is rewritten to the synced path.
         ctx = _user_remote_ctx()
         decision, _ = check_tool_access(
             "Read", {"file_path": "/knowledge/memory/dev-environment.md"}, ctx,
@@ -547,6 +554,84 @@ class TestRemoteApplyPatch:
         d = self._d(ctx, _patch(("Add File", "../bob/x.md")))
         assert not d.allowed and "absolute path" in d.reason
 
+    def test_a_relative_name_is_judged_in_the_folder_codexs_call_names(self):
+        ctx = _user_remote_ctx(role="editor")
+
+        def d(path, cwd, kind="Add File"):
+            return check_tool_access("apply_patch", {"command": _patch((kind, path))}, ctx, cwd=cwd)[0]
+        assert d("workspace/x.md", f"{TREE}/users/dave").allowed
+        refused = d("workspace/x.md", f"{TREE}/users/bob")
+        assert not refused.allowed and f"{TREE}/users/bob/workspace/x.md" in refused.reason
+        refused = d("settings.json", f"{TREE}/users/dave/.claude", "Update File")
+        assert not refused.allowed and "protected" in refused.reason
+        refused = d("x.conf", "/etc")
+        assert not refused.allowed and "home" in refused.reason
+        # An absolute name is the name it is, whatever the folder.
+        assert d(f"{TREE}/users/dave/workspace/x.md", f"{TREE}/users/bob").allowed
+        assert not d("/etc/x.conf", f"{TREE}/users/dave").allowed
+        # A '..' behind the folder is refused: the computer walks it, not the text.
+        assert not d("../../bob/workspace/x.md", f"{TREE}/users/dave/workspace").allowed
+        # A relative folder is judged as the relative name it makes.
+        assert d("x.md", "workspace").allowed
+        assert not d("x.md", "../bob").allowed
+
+    def test_a_relative_name_is_judged_in_the_folder_on_windows(self):
+        ctx = _user_remote_ctx_windows(role="editor")
+        tree = "C:\\Users\\frank\\OtoDock\\agents\\my-agent\\users\\dave"
+
+        def d(path, cwd, kind="Add File"):
+            return check_tool_access("apply_patch", {"command": _patch((kind, path))}, ctx, cwd=cwd)[0]
+        assert d("workspace\\x.md", tree).allowed
+        refused = d("settings.json", tree + "\\.claude", "Update File")
+        assert not refused.allowed and "protected" in refused.reason
+        refused = d("workspace\\x.md", tree.replace("dave", "bob"))
+        assert not refused.allowed
+
+    # Codex does not expand '~' in a patch's file name: behind a folder the
+    # file lands in a folder named '~' there, so that is the path judged.
+    @staticmethod
+    def _tilde(ctx, path, cwd):
+        return check_tool_access("apply_patch", {"command": _patch(("Add File", path))}, ctx, cwd=cwd)[0]
+
+    def test_on_the_platforms_sandbox_a_tilde_name_is_joined_to_the_folder(self):
+        ctx = _local_ctx()
+        assert self._tilde(ctx, "~/x.md", "/users/dave/workspace").allowed
+        refused = self._tilde(ctx, "~/x.md", "/users/bob/workspace")
+        assert not refused.allowed and "/users/bob/workspace/~/x.md" in refused.reason
+        # With no folder named, a '~' name is the home's, as before.
+        assert self._tilde(ctx, "~/x.md", None).allowed
+
+    def test_on_a_paired_computer_a_tilde_name_is_joined_to_the_folder(self):
+        ctx = _user_remote_ctx(role="editor")
+        assert self._tilde(ctx, "~/x.md", f"{TREE}/users/dave/workspace").allowed
+        refused = self._tilde(ctx, "~/x.md", f"{TREE}/users/bob/workspace")
+        assert not refused.allowed and f"{TREE}/users/bob/workspace/~/x.md" in refused.reason
+        assert not self._tilde(ctx, "~/x.md", None).allowed
+
+    def test_on_windows_a_tilde_name_is_joined_to_the_folder(self):
+        ctx = _user_remote_ctx_windows(role="editor")
+        tree = "C:\\Users\\frank\\OtoDock\\agents\\my-agent\\users\\dave"
+        assert self._tilde(ctx, "~\\x.md", tree + "\\workspace").allowed
+        assert not self._tilde(ctx, "~\\x.md", tree.replace("dave", "bob") + "\\workspace").allowed
+
+    @pytest.mark.parametrize("cwd", ["", "/home/dave\x00/x"])
+    def test_a_folder_that_cannot_be_read_is_refused(self, cwd):
+        for ctx in (_user_remote_ctx(), _admin_remote_ctx(), _local_ctx()):
+            for path in ("workspace/x.md", f"{TREE}/users/dave/workspace/x.md"):
+                d = check_tool_access("apply_patch", {"command": _patch(("Add File", path))}, ctx, cwd=cwd)[0]
+                assert not d.allowed and "folder" in d.reason
+
+    def test_on_the_platforms_sandbox_a_relative_name_is_judged_in_the_folder(self):
+        ctx = _local_ctx()
+
+        def d(path, cwd, kind="Add File"):
+            return check_tool_access("apply_patch", {"command": _patch((kind, path))}, ctx, cwd=cwd)[0]
+        assert d("workspace/x.md", "/users/dave").allowed
+        assert not d("workspace/x.md", "/users/bob").allowed
+        refused = d("settings.json", "/users/dave/.claude", "Update File")
+        assert not refused.allowed and "protected" in refused.reason
+        assert d("/users/dave/workspace/x.md", "/users/bob").allowed
+
     def test_update_needs_read_and_write(self):
         ctx = _user_remote_ctx()
         d = self._d(ctx, _patch(("Update File", f"{TREE}/users/dave/.codex/config.toml")))
@@ -581,6 +666,192 @@ class TestRemoteApplyPatch:
         assert d.allowed
 
 
+    def test_a_file_header_is_read_without_the_white_space_before_it(self):
+        ctx = _user_remote_ctx()
+        for space in (" ", "\t", "   ", "\xa0", "\r"):
+            text = _patch(("Add File", f"{TREE}/users/dave/workspace/a.md"), ("Add File", "/etc/b.md"))
+            d = self._d(ctx, text.replace("*** Add File: /etc", f"{space}*** Add File: /etc"))
+            assert not d.allowed and "/etc/b.md" in d.reason, repr(space)
+            d = self._d(_admin_remote_ctx(), _patch(("Update File", "/home/svc/.oto-dock/satellite.conf")).replace(
+                "*** Update", f"{space}*** Update"))
+            assert not d.allowed and "OtoDock folder" in d.reason, repr(space)
+
+    def test_a_line_of_a_files_text_is_no_header(self):
+        text = _patch(("Add File", f"{TREE}/users/dave/workspace/a.md")).replace("+x", "+*** Add File: /etc/b.md")
+        assert self._d(_user_remote_ctx(), text).allowed
+
+    def test_a_context_line_of_an_update_is_no_header(self):
+        """A patch to a page that shows a patch: Codex reads the line as the
+        file's own text, and the patch touches one file."""
+        page = f"{TREE}/users/dave/workspace/page.md"
+        for shown in ("Add File", "Update File", "Delete File", "Move to"):
+            text = _patch(("Update File", page)).replace("@@\n", f"@@\n *** {shown}: /etc/b.md\n")
+            assert [f[1] for f in _patch_files({"command": text})] == [page], shown
+            assert self._d(_user_remote_ctx(), text).allowed, shown
+
+    def test_the_header_after_an_update_is_read(self):
+        page = f"{TREE}/users/dave/workspace/page.md"
+        for kind in ("Add File", "Update File", "Delete File"):
+            text = _patch(("Update File", page), (kind, "/etc/b.md"))
+            d = self._d(_user_remote_ctx(), text)
+            assert not d.allowed and "/etc/b.md" in d.reason, kind
+        moved = _patch(("Update File", page)).replace("@@\n", "*** Move to: /etc/b.md\n@@\n *** Add File: /etc/c.md\n")
+        assert [f[:2] for f in _patch_files(moved)] == [("Update File", page), ("Move to", "/etc/b.md")]
+        assert [f[2] for f in _patch_files(moved)] == [(False, True), (True,)]
+        # The next file's part ends the update: its lines are read as before.
+        after = _patch(("Update File", page), ("Delete File", page)).replace(
+            "*** End", "  *** Add File: /etc/d.md\n*** End")
+        assert [f[1] for f in _patch_files(after)] == [page, page, "/etc/d.md"]
+
+    def test_an_updates_own_text_begins_with_a_space_alone(self):
+        page = f"{TREE}/users/dave/workspace/page.md"
+        for space in ("\t", "\xa0", "\r", "\u2003"):
+            text = _patch(("Update File", page)).replace("@@\n", f"@@\n{space}*** Delete File: /etc/b.md\n")
+            assert [f[1] for f in _patch_files(text)] == [page, "/etc/b.md"], repr(space)
+            assert not self._d(_user_remote_ctx(), text).allowed
+
+    def test_a_move_reads_an_updates_text_inside_an_update_alone(self):
+        page = f"{TREE}/users/dave/workspace/page.md"
+        for kind in ("Add File", "Delete File"):
+            text = f"*** Begin Patch\n*** {kind}: {page}\n*** Move to: {page}\n *** Delete File: /etc/b.md\n*** End Patch"
+            assert [f[1] for f in _patch_files(text)] == [page, page, "/etc/b.md"], kind
+            assert not self._d(_user_remote_ctx(), text).allowed
+
+    PATCHES_OF_THE_PIN = (
+        "*** Begin Patch\n*** Add File: {w}/a.md\n+# A\n+*** Note: a line of the file\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {w}/a.md\n@@ def f():\n a\n-b\n+c\n *** Note: kept\n@@\n-*** Old: x\n"
+        "+*** New: y\n*** End of File\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: {w}/a.md\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {w}/a.md\n*** Move to: {w}/b.md\n@@\n-a\n+b\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {w}/a.md\n-a\n+b\n\n*** Add File: {w}/c.md\n+c\n*** Delete File: {w}/d.md\n"
+        "*** End Patch\n",
+    )
+
+    @pytest.mark.parametrize("text", PATCHES_OF_THE_PIN)
+    def test_the_patches_codex_writes_pass(self, text):
+        for ctx, where in ((_user_remote_ctx(), f"{TREE}/users/dave/workspace"), (_admin_remote_ctx(), "/home/svc/work")):
+            for key in ("command", "patch", "input", "patch_text"):
+                d = check_tool_access("apply_patch", {key: text.format(w=where)}, ctx)[0]
+                assert d.allowed, (key, d.reason)
+
+    @pytest.mark.parametrize("text", ["", "*** Begin Patch\n*** End Patch", "a b c", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+                                      "*** Begin Patch\n*** Update File:\n@@\n-a\n+b\n*** End Patch"])
+    def test_a_patch_with_no_file_is_refused_on_a_computer(self, text):
+        for ctx in (_user_remote_ctx(), _user_remote_ctx(allow_full_fs=True), _user_remote_ctx_windows(), _admin_remote_ctx()):
+            d = self._d(ctx, text)
+            assert not d.allowed and "Name each file with '*** Add File: '" in d.reason, text
+        assert self._d(_local_ctx(), text).allowed
+
+    @pytest.mark.parametrize("line", ["*** Copy File: /etc/b.md", "*** Environment ID: other", "*** Rename: a", "\t*** Link to: b",
+                                      "*** Update File:/etc/b.md", "*** add file: /etc/b.md"])
+    def test_a_header_of_a_kind_the_platform_does_not_know_is_refused_on_a_computer(self, line):
+        page = f"{TREE}/users/dave/workspace/page.md"
+        for text in (_patch(("Add File", page)).replace("*** End", f"{line}\n*** End"),
+                     _patch(("Update File", page)).replace("*** End", f"{line}\n*** End"),
+                     _patch(("Add File", page)).replace("*** Begin Patch\n", f"*** Begin Patch\n{line}\n")):
+            for ctx in (_user_remote_ctx(), _user_remote_ctx(allow_full_fs=True), _admin_remote_ctx()):
+                d = self._d(ctx, text)
+                assert not d.allowed and "is no file header the platform knows. Name each file with" in d.reason, text
+
+    def test_a_path_keeps_what_stands_before_it(self):
+        """Codex takes the path as it follows the marker, so a path with white
+        space in front is another file than the one without."""
+        for ctx in (_user_remote_ctx(), _admin_remote_ctx(), _local_ctx()):
+            for path in (" /workspace/a.md", "\t/home/dave/a.md", "  a.md"):
+                d = self._d(ctx, _patch(("Add File", path)))
+                assert not d.allowed and "begins or ends with white space" in d.reason, path
+        assert _patch_files(_patch(("Add File", "a.md  ")))[0][1] == "a.md"
+
+
+# ---------------------------------------------------------------------------
+# A file tool's path without the white space its engine drops
+# ---------------------------------------------------------------------------
+
+
+class TestAPathWithWhiteSpaceAtAnEnd:
+    """An engine's file tool opens a path without the white space around it,
+    so a path with any is refused: it is judged as it is opened."""
+
+    SENTENCE = "The path begins or ends with white space. Write it without."
+    SPACES = (" ", "\n", "\t", "\xa0", "\x85", "\x1c", "\u2003", "\ufeff", " \ufeff ")
+    TOOLS = (("Read", "file_path"), ("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path"),
+             ("Glob", "path"), ("Grep", "path"), ("view_image", "path"))
+
+    def _contexts(self):
+        return (_user_remote_ctx(), _user_remote_ctx(allow_full_fs=True), _user_remote_ctx_windows(),
+                _admin_remote_ctx(), _local_ctx())
+
+    def test_it_is_refused_for_every_file_tool_the_admin_floor_included(self):
+        for ctx in self._contexts():
+            for tool, key in self.TOOLS:
+                for space in self.SPACES:
+                    for path in (f"{space}/workspace/a.md", f"/workspace/a.md{space}", f"{space}a.md", space):
+                        d, _ = check_tool_access(tool, {key: path}, ctx)
+                        assert not d.allowed and d.reason == self.SENTENCE, (tool, repr(path))
+
+    def test_the_codex_bridges_other_paths_are_judged_the_same(self):
+        d, _ = check_tool_access("Write", {
+            "file_path": "/home/dave/a.md", "_codex_paths": ["/home/dave/a.md", "/home/dave/b.md\n"],
+        }, _user_remote_ctx())
+        assert not d.allowed and d.reason == self.SENTENCE
+
+    def test_an_answer_with_white_space_at_an_end_is_refused(self):
+        for path in ("/workspace/a.md /.", "~/a.md\ufeff/", "/users/dave/workspace/x /"):
+            d, _ = check_tool_access("Read", {"file_path": path}, _user_remote_ctx())
+            assert not d.allowed and d.reason == self.SENTENCE, path
+
+    def test_white_space_inside_a_path_stays(self):
+        for ctx in self._contexts()[:2]:
+            for path in ("/home/dave/My Documents/a b.md", "/workspace/a b.md"):
+                d, _ = check_tool_access("Read", {"file_path": path}, ctx)
+                assert d.allowed, path
+
+    BACKSLASH = "A backslash is a letter of a name on this computer. Write / between the folders of the path."
+
+    def test_a_backslash_is_refused_where_it_is_a_letter_of_a_name(self):
+        mac = _user_remote_ctx(home_dir="/Users/dave", target_agents_dir="/Users/dave/.oto-dock/agents")
+        for ctx in (_user_remote_ctx(), _user_remote_ctx(allow_full_fs=True), _admin_remote_ctx(), mac):
+            for tool, key in self.TOOLS:
+                for path in ("/workspace/a\\b.md", "a\\b/c.md", "\\a.md", "/workspace/a.md\\"):
+                    d, _ = check_tool_access(tool, {key: path}, ctx)
+                    assert not d.allowed and d.reason == self.BACKSLASH, (tool, path)
+            for kind in ("Add File", "Update File", "Delete File", "Move to"):
+                d, _ = check_tool_access("apply_patch", {"command": _patch((kind, "a\\b/c.md"))}, ctx)
+                assert not d.allowed and self.BACKSLASH in d.reason, kind
+
+    def test_a_backslash_stays_a_separator_on_windows_and_a_letter_in_the_sandbox(self):
+        for ctx in (_user_remote_ctx_windows(), _user_remote_ctx_windows(allow_full_fs=True)):
+            d, _ = check_tool_access("Read", {"file_path": "C:\\Users\\frank\\a.md"}, ctx)
+            assert d.allowed
+        d, _ = check_tool_access("Read", {"file_path": "/workspace/a\\b.md"}, _local_ctx())
+        assert d.allowed
+
+    def test_a_windows_name_in_the_own_tree_is_refused_to_a_file_tool(self):
+        windows = _user_remote_ctx_windows(allow_full_fs=True)
+        admin = SecurityContext(
+            role="admin", username="dave", agent="my-agent", is_admin_agent=True, placement=windows.placement)
+        tree = "C:/Users/frank/OtoDock/agents/my-agent"
+        for ctx in (windows, admin):
+            for tool, key in self.TOOLS:
+                for path in ("/workspace/a.", "/workspace/a /b.md", "/workspace/a.md::$DATA", "REPORT~1.TXT",
+                             f"{tree}/workspace/nul", f"{tree}/workspace/a./b.md", "/workspace/b:c.md"):
+                    d, _ = check_tool_access(tool, {key: path}, ctx)
+                    assert not d.allowed and "the path component" in d.reason, (tool, path)
+            for path in (f"{tree}/workspace/a.", "workspace/a.", "workspace/b:c.md", "nul"):
+                for kind in ("Add File", "Update File", "Delete File", "Move to"):
+                    d, _ = check_tool_access("apply_patch", {"command": _patch((kind, path))}, ctx)
+                    assert not d.allowed and "the path component" in d.reason, (kind, path)
+            d, _ = check_tool_access("Read", {"file_path": f"{tree}/workspace/a b.md"}, ctx)
+            assert d.allowed
+        d, _ = check_tool_access("Read", {"file_path": "/workspace/a."}, _user_remote_ctx())
+        assert d.allowed
+
+    def test_a_shells_words_are_judged_as_they_are(self):
+        for command in ('cut -d " " -f1 /home/dave/a.txt', 'sort -t " " /home/dave/a.txt', 'cat "/home/dave/a.txt "'):
+            d, _ = check_tool_access("Bash", {"command": command}, _user_remote_ctx())
+            assert d.allowed, command
+
+
 class TestRemoteApplyPatchIsRefusedTheMachinesOwnState:
     """The machine's own OtoDock folder and agents root are refused to a
     patch as to a file tool, on every pairing."""
@@ -597,3 +868,88 @@ class TestRemoteApplyPatchIsRefusedTheMachinesOwnState:
             d = self._d(ctx, _patch(("Add File", f"{home}/.oto-dock/agents/other/workspace/x.md")))
             assert not d.allowed and "OtoDock folder" in d.reason
         assert self._d(_user_remote_ctx(), _patch(("Add File", f"{TREE}/workspace/x.md"))).allowed
+
+
+class TestAgentChecksFolderOnAComputer:
+    """On a paired computer no sandbox runs: the path judge refuses a write
+    under the agent's ``config/checks`` for every role, an admin on an admin
+    agent included, in the sandbox's form and in the computer's (a Windows
+    one's with backslashes, a Mac's and a Windows one's with other capitals).
+    A read stays allowed, and a project's own ``config/checks`` is no match."""
+
+    @staticmethod
+    def _sentence() -> str:
+        from services import path_roles
+        return path_roles.AGENT_CHECKS_REFUSED
+
+    @staticmethod
+    def _mac(**kw) -> SecurityContext:
+        return _user_remote_ctx(home_dir="/Users/dave", target_agents_dir="/Users/dave/.oto-dock/agents", **kw)
+
+    def _cases(self):
+        """Each computer's contexts, with the forms of the folder it writes."""
+        linux = (f"{TREE}/config/checks/lint/check.json", f"{TREE}/config/checks")
+        mac_tree = "/Users/dave/.oto-dock/agents/my-agent"
+        mac = (f"{mac_tree}/config/checks/lint/check.json", f"{mac_tree}/CONFIG/Checks/lint/check.json")
+        win_tree = "C:/Users/frank/OtoDock/agents/my-agent"
+        win = (f"{win_tree}/config/checks/lint/run.py", win_tree.replace("/", "\\") + "\\config\\checks\\lint\\run.py",
+               "C:\\USERS\\frank\\otodock\\Agents\\my-agent\\Config\\CHECKS\\lint\\run.py")
+        admin_tree = "/home/svc/.oto-dock/agents/ops-bot"
+        roles = ("viewer", "contributor", "editor", "manager", "admin")
+        yield [_user_remote_ctx(role=r) for r in roles] + [_user_remote_ctx(allow_full_fs=True)], linux
+        yield [self._mac(role=r) for r in roles], mac
+        yield [_user_remote_ctx_windows(role=r) for r in roles], win
+        yield [_admin_remote_ctx(), _admin_remote_ctx(allow_full_fs=False)], (f"{admin_tree}/config/checks/x.json",)
+
+    def test_a_write_is_refused_for_every_role_in_each_form(self):
+        for contexts, forms in self._cases():
+            for ctx in contexts:
+                for path in (*forms, "/config/checks/lint/check.json", "/config/checks"):
+                    for tool in ("Write", "Edit"):
+                        d, _ = check_tool_access(tool, {"file_path": path}, ctx)
+                        assert not d.allowed and self._sentence() in d.reason, (tool, ctx.role, path, d.reason)
+                d, _ = check_tool_access("apply_patch", {"command": _patch(("Add File", forms[0]))}, ctx)
+                assert not d.allowed and self._sentence() in d.reason, (ctx.role, d.reason)
+
+    def test_a_shell_write_is_refused_the_admin_floor_included(self):
+        for ctx in (_user_remote_ctx(), _user_remote_ctx(role="admin"), _admin_remote_ctx()):
+            tree = f"{ctx.placement.agents_dir}/{ctx.agent}"
+            for target in (f"{tree}/config/checks/lint/check.json", "/config/checks/lint/check.json"):
+                d, _ = check_tool_access("Bash", {"command": f"echo x > {target}"}, ctx)
+                assert not d.allowed and self._sentence() in d.reason, (ctx.role, target, d.reason)
+
+    def test_a_copy_into_the_config_folder_that_names_no_check_is_allowed(self):
+        # The target folder of a copy or an extraction is no check: as on master.
+        for ctx in (_user_remote_ctx(), _user_remote_ctx(role="admin")):
+            tree = f"{ctx.placement.agents_dir}/{ctx.agent}"
+            for command in (f"cp {tree}/workspace/notes.md {tree}/config/", f"cp {tree}/workspace/notes.md /config/",
+                            f"tar -xzf {tree}/workspace/ctx.tgz -C {tree}/config"):
+                d, _ = check_tool_access("Bash", {"command": command}, ctx)
+                assert d.allowed, (ctx.role, command, d.reason)
+
+    def test_the_resolver_marks_it_protected_for_a_write_alone(self):
+        from services import path_policy_v2 as v2
+        for ctx in (_user_remote_ctx(), _user_remote_ctx_windows(), _admin_remote_ctx()):
+            policy = v2.context_from_security(ctx)
+            tree = f"{ctx.placement.agents_dir}/{ctx.agent}"
+            for path in ("/config/checks/lint/check.json", f"{tree}/config/checks/lint/check.json"):
+                res = v2.resolve_path_for_session(policy, path, writing=True)
+                assert not res.allowed and res.protected and res.error == self._sentence(), path
+                assert v2.resolve_path_for_session(policy, path, writing=False).allowed, path
+
+    def test_a_read_is_allowed(self):
+        for ctx in (_user_remote_ctx(), self._mac(), _user_remote_ctx_windows(), _admin_remote_ctx()):
+            tree = f"{ctx.placement.agents_dir}/{ctx.agent}"
+            for path in ("/config/checks/lint/check.json", f"{tree}/config/checks/lint/check.json"):
+                d, _ = check_tool_access("Read", {"file_path": path}, ctx)
+                assert d.allowed, (ctx.role, path, d.reason)
+
+    def test_a_projects_own_checks_folder_is_writable(self):
+        for ctx in (_user_remote_ctx(), _user_remote_ctx(role="editor"), self._mac(), _user_remote_ctx_windows(),
+                    _admin_remote_ctx()):
+            tree = f"{ctx.placement.agents_dir}/{ctx.agent}"
+            home = ctx.placement.home_dir
+            for path in ("/workspace/app/config/checks/lint/check.json", f"{tree}/workspace/app/config/checks/x.py",
+                         f"{home}/projects/app/config/checks/x.py"):
+                d, _ = check_tool_access("Write", {"file_path": path}, ctx)
+                assert d.allowed, (ctx.role, path, d.reason)

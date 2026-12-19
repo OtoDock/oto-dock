@@ -55,31 +55,20 @@ class TestCandidates:
         assert str(satellite_agent_scope / "games" / "board") in cands
         assert str(satellite_agent_scope / "games" / "board.html") in cands
 
-    def test_virtual_workspace_anchors_to_agent_root(self, satellite_agent_scope):
-        cands = d._artifact_read_candidates("/workspace/games/board.html")
-        # as-is first (real inside the local sandbox), then agent-root-anchored
-        assert cands[0] == "/workspace/games/board.html"
-        assert str(satellite_agent_scope / "games" / "board.html") in cands
+    @pytest.mark.parametrize("path", [
+        "/workspace/board.html", "/users/alice/workspace/generated-ui/x.html", "/home/dave/x.html"])
+    def test_an_absolute_path_is_opened_as_it_came(self, satellite_user_scope, path):
+        """On a paired computer it is the platform's answer, in the sandbox
+        it is mounted: no other place is tried."""
+        assert d._artifact_read_candidates(path) == [path]
+        assert d._artifact_read_candidates(path[:-5]) == [path[:-5], path]
 
-    def test_user_scope_resolves_own_user_path(self, satellite_user_scope):
-        cands = d._artifact_read_candidates(
-            "/users/alice/workspace/generated-ui/x.html"
-        )
-        assert (
-            str(satellite_user_scope / "users" / "alice" / "workspace" /
-                "generated-ui" / "x.html") in cands
-        )
-
-    def test_user_scope_shared_path_reads_shared_tree(self, satellite_user_scope):
-        # The hook's _sandbox_to_host maps /workspace/… to the SHARED
-        # workspace for editor+ user sessions — the read side must anchor to
-        # agent_root/workspace, NOT the user's personal workspace.
-        cands = d._artifact_read_candidates("/workspace/board.html")
-        assert str(satellite_user_scope / "workspace" / "board.html") in cands
-        personal = str(
-            satellite_user_scope / "users" / "alice" / "workspace" / "board.html"
-        )
-        assert personal not in cands
+    def test_a_folder_has_no_second_name(self, satellite_agent_scope):
+        folder = satellite_agent_scope / "games"
+        folder.mkdir()
+        assert d._artifact_read_candidates("games") == [str(folder)]
+        assert d._artifact_read_candidates(str(folder)) == [str(folder)]
+        assert d._artifact_read_candidates("game") == [str(satellite_agent_scope / n) for n in ("game", "game.html")]
 
     def test_unknown_env_yields_only_as_is(self, monkeypatch):
         monkeypatch.setenv("OTO_WORKSPACE_DIR", "")
@@ -97,13 +86,12 @@ class TestReadArtifactFile:
         assert err == ""
         assert html == "<div>hi</div>"
 
-    def test_reads_virtual_form_on_satellite(self, satellite_agent_scope):
+    def test_reads_the_computers_own_form_alone(self, satellite_agent_scope):
         f = satellite_agent_scope / "games" / "board.html"
         f.parent.mkdir()
         f.write_text("<b>board</b>", "utf-8")
-        html, err = d._read_artifact_file("/workspace/games/board.html")
-        assert err == ""
-        assert html == "<b>board</b>"
+        assert d._read_artifact_file(str(f)) == ("<b>board</b>", "")
+        assert d._read_artifact_file("/workspace/games/board.html")[0] is None
 
     def test_missing_file_errors_with_guidance(self, satellite_agent_scope):
         html, err = d._read_artifact_file("nope/missing.html")

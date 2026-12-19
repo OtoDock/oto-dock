@@ -17,11 +17,11 @@ import { isAdmin } from '../../lib/permissions'
  * on the admin's checkbox agents per request), so a slug in it but not in
  * the snapshot is drift. When the checkbox set is empty, and under
  * "Everything", the list holds genuine non-members too: those heal once on
- * the first settled data (one `/auth/me` per map mount — the reload the
- * operator had to do) and again whenever a slug APPEARS later (the poll
- * bringing an agent created meanwhile). Latched per slug, so a genuine
- * non-member never refires; a failed refresh un-latches its round so the
- * next poll retries.
+ * the first settled data (one `/auth/me` per map mount, in place of a hard
+ * reload) and again whenever a slug APPEARS later (the poll bringing an
+ * agent created meanwhile). Latched per slug, so a genuine non-member
+ * never refires; a failed refresh un-latches its round so the next poll
+ * retries.
  */
 export function useSnapshotHeal({ agents, user, refreshUser, settled }: {
   agents: AgentSummary[]

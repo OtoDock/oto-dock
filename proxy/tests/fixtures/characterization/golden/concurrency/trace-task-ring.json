@@ -3,26 +3,14 @@
   "parked": 3,
   "result": [],
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 4,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 5,
-    "reserved_mb": 4000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 4000
   },
   "step": "three parked"
  },
@@ -35,26 +23,14 @@
   },
   "parked": 3,
   "stats": {
+   "active": 5,
    "by_surface": {
     "chat": 5,
     "meeting": 0,
     "phone": 0,
     "task": 0
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 5,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 0,
-    "fit_light": 0,
-    "reserved_mb": 5000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 0
-   }
+   "reserved_mb": 5000
   },
   "step": "a chat still fits"
  },
@@ -64,26 +40,14 @@
    "alice-1"
   ],
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 3,
     "meeting": 0,
     "phone": 0,
     "task": 1
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 5,
-    "reserved_mb": 4000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 1
-   }
+   "reserved_mb": 4000
   },
   "step": "chat 0 released"
  },
@@ -94,26 +58,14 @@
    "bob-1"
   ],
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 2,
     "meeting": 0,
     "phone": 0,
     "task": 2
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 5,
-    "reserved_mb": 4000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 2
-   }
+   "reserved_mb": 4000
   },
   "step": "chat 1 released"
  },
@@ -125,26 +77,14 @@
    "bob-1"
   ],
   "stats": {
+   "active": 4,
    "by_surface": {
     "chat": 1,
     "meeting": 0,
     "phone": 0,
     "task": 3
    },
-   "compute": [],
-   "satellites": [],
-   "sessions": {
-    "active": 4,
-    "available_mb": 100000,
-    "budget_mb": 5000,
-    "fit_heavy": 1,
-    "fit_light": 5,
-    "reserved_mb": 4000,
-    "total_mb": 8000
-   },
-   "tasks": {
-    "active": 3
-   }
+   "reserved_mb": 4000
   },
   "step": "chat 2 released"
  }

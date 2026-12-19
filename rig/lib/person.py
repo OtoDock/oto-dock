@@ -25,7 +25,11 @@ class Http:
 
     def __init__(self, base: str, *, token: str = ""):
         self.base = base.rstrip("/")
-        self.jar = http.cookiejar.CookieJar()
+        # A Secure cookie goes back over http too: the rig's install answers on plain
+        # HTTP, and a hosted install (claim c20) sets its sign-in cookie Secure, which a
+        # browser on its https address would return.
+        self.jar = http.cookiejar.CookieJar(
+            http.cookiejar.DefaultCookiePolicy(secure_protocols=("https", "wss", "http")))
         self.token = token
         no_redirect = type("NoRedirect", (urllib.request.HTTPRedirectHandler,), {
             "redirect_request": lambda self, *a, **k: None})

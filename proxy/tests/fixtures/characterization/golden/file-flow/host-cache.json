@@ -39,6 +39,7 @@
   "path": "<agents>/.remote-host-cache/flow-session/40791009d9992769aa2796163a655975/Doc.TXT",
   "sidecar": {
    "abs_path": "C:\\Users\\Ann\\Doc.TXT",
+   "hash": "sha256:43bcde663fb99877d335d8d1c06c25386bb8528a324218f1a9e8424f50d3cb03",
    "machine_id": "sat-one-0",
    "stat": {
     "exists": true,
@@ -76,7 +77,13 @@
   "ok": true,
   "sidecar": {
    "abs_path": "C:\\Users\\Ann\\Doc.TXT",
-   "machine_id": "sat-one-0"
+   "hash": "sha256:96e1c670c3b8443ee8b43b728237a0b52c0aa8bb62e33065421d146a337e445a",
+   "machine_id": "sat-one-0",
+   "stat": {
+    "exists": true,
+    "mtime_ns": 7000000000,
+    "size": 16
+   }
   },
   "wire": [
    {
@@ -84,9 +91,17 @@
     "agent_slug": "",
     "body": "edited by a tool",
     "command_id": "<id>",
+    "expect": {
+     "hashes": [
+      "sha256:c000934aa7bcb156af945dfa251d02a33249d51c0e6e2c1228155f761216d68e"
+     ],
+     "mtime_ns": 42,
+     "size": 13
+    },
     "hash": "sha256:96e1c670c3b8443ee8b43b728237a0b52c0aa8bb62e33065421d146a337e445a",
     "path": "C:\\Users\\Ann\\Doc.TXT",
     "path_kind": "satellite_host",
+    "transfer": "<word>",
     "type": "file_push"
    }
   ]

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { pushEscHandler } from '@/lib/escStack'
 import { POPOVER } from '@/components/ui/classes'
 import { GLASS, GLASS_HOVER, GLASS_PRESSED } from '@/components/ui/glass'
-import { isCtrlHeld, setCtrlHold, subscribeCtrlHold } from '@/lib/terminalCtrlHold'
+import { isCtrlHeld, setCtrlHold, subscribeCtrlHold } from '@/lib/terminal/terminalCtrlHold'
 
 /**
  * The control-key bar for an interactive CLI session.

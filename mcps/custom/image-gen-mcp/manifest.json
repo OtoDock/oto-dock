@@ -1,8 +1,8 @@
 {
   "name": "image-gen-mcp",
   "label": "Image Generation",
-  "description": "AI image generation (Nano Banana Pro, GPT Image 2.6)",
-  "version": "1.3.1",
+  "description": "AI image generation and editing with reference pictures (Nano Banana 3, GPT Image 2.6)",
+  "version": "2.1.0",
   "category": "custom",
   "server": {
     "runtime": "python",
@@ -37,27 +37,70 @@
 
   "tool_arg_paths": {
     "generate_image": {
-      "save_path": { "mode": "write" }
+      "save_path": { "mode": "write", "relative_anchor": "workspace:generated-assets" }
     },
     "edit_image_ai": {
       "image_path": { "mode": "read" },
       "mask_path":  { "mode": "read" },
-      "save_path":  { "mode": "write" }
+      "reference_paths[*]": { "mode": "read" },
+      "save_path":  { "mode": "write", "relative_anchor": "workspace:generated-assets" }
     }
   },
   "costs": {
     "currency": "USD",
     "provider": "image-gen",
     "rules": [
-      {"tool": "generate_image", "match": {"model": "nano-banana"}, "amount": 0.134, "multiply_by": "num_images"},
-      {"tool": "generate_image", "match": {"model": "gpt-image", "quality": "high", "aspect_ratio": ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]}, "amount": 0.0412, "multiply_by": "num_images"},
-      {"tool": "generate_image", "match": {"model": "gpt-image", "quality": "high"}, "amount": 0.0527, "multiply_by": "num_images"},
-      {"tool": "generate_image", "match": {"model": "gpt-image", "aspect_ratio": ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]}, "amount": 0.034, "multiply_by": "num_images"},
-      {"tool": "generate_image", "match": {"model": "gpt-image"}, "amount": 0.0435, "multiply_by": "num_images"},
-      {"tool": "generate_image", "amount": 0.134, "multiply_by": "num_images"},
-      {"tool": "edit_image_ai", "match": {"model": "gpt-image", "quality": "high"}, "amount": 0.0527},
-      {"tool": "edit_image_ai", "match": {"model": "gpt-image"}, "amount": 0.0435},
-      {"tool": "edit_image_ai", "amount": 0.134}
+      {"tool": "generate_image", "result_has": "counted as 1 picture", "amount": 0.0394},
+      {"tool": "generate_image", "result_has": "counted as 2 pictures", "amount": 0.0788},
+      {"tool": "generate_image", "result_has": "counted as 3 pictures", "amount": 0.1182},
+      {"tool": "generate_image", "result_has": "counted as 4 pictures", "amount": 0.1576},
+      {"tool": "generate_image", "result_has": "counted as 5 pictures", "amount": 0.197},
+      {"tool": "generate_image", "result_has": "counted as 6 pictures", "amount": 0.2364},
+      {"tool": "generate_image", "result_has": "counted as 7 pictures", "amount": 0.2758},
+      {"tool": "generate_image", "result_has": "counted as 8 pictures", "amount": 0.3152},
+      {"tool": "generate_image", "result_has": "counted as 9 pictures", "amount": 0.3256},
+      {"tool": "generate_image", "result_has": "counted as 10 pictures", "amount": 0.3592},
+      {"tool": "generate_image", "result_has": "counted as 11 pictures", "amount": 0.3928},
+      {"tool": "generate_image", "result_has": "counted as 12 pictures", "amount": 0.4264},
+      {"tool": "generate_image", "result_has": "counted as 13 pictures", "amount": 0.46},
+      {"tool": "generate_image", "result_has": "counted as 14 pictures", "amount": 0.4936},
+      {"tool": "generate_image", "result_has": "counted as 15 pictures", "amount": 0.5272},
+      {"tool": "generate_image", "result_has": "counted as 16 pictures", "amount": 0.5608},
+      {"tool": "generate_image", "result_has": "counted as 17 pictures", "amount": 0.5944},
+      {"tool": "generate_image", "result_has": "counted as 18 pictures", "amount": 0.628},
+      {"tool": "generate_image", "result_has": "counted as 19 pictures", "amount": 0.6616},
+      {"tool": "generate_image", "result_has": "counted as 20 pictures", "amount": 0.6952},
+      {"tool": "generate_image", "result_has": "counted as 21 pictures", "amount": 0.7288},
+      {"tool": "generate_image", "result_has": "counted as 22 pictures", "amount": 0.7624},
+      {"tool": "generate_image", "result_has": "counted as 23 pictures", "amount": 0.796},
+      {"tool": "generate_image", "result_has": "counted as 24 pictures", "amount": 0.8296},
+      {"tool": "generate_image", "match": {"model": "nano-banana-3"}, "amount": 0.0394, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "generate_image", "match": {"model": "gpt-image", "quality": "high", "aspect_ratio": ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]}, "amount": 0.0412, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "generate_image", "match": {"model": "gpt-image", "quality": "high"}, "amount": 0.0527, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "generate_image", "match": {"model": "gpt-image", "aspect_ratio": ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]}, "amount": 0.034, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "generate_image", "match": {"model": "gpt-image"}, "amount": 0.0435, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "generate_image", "amount": 0.0394, "multiply_by": "num_images", "multiply_max": 4},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 1 picture", "amount": 0.0488},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 2 pictures", "amount": 0.0824},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 3 pictures", "amount": 0.116},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 4 pictures", "amount": 0.1496},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 5 pictures", "amount": 0.1832},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 6 pictures", "amount": 0.2168},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 7 pictures", "amount": 0.2504},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "result_has": "counted as 8 pictures", "amount": 0.284},
+      {"tool": "edit_image_ai", "result_has": "counted as 1 picture", "amount": 0.0411, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 2 pictures", "amount": 0.0747, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 3 pictures", "amount": 0.1083, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 4 pictures", "amount": 0.1419, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 5 pictures", "amount": 0.1755, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 6 pictures", "amount": 0.2091, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 7 pictures", "amount": 0.2427, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "result_has": "counted as 8 pictures", "amount": 0.2763, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "match": {"layers": {"present": true}}, "amount": 0.0488, "multiply_max": 5, "extra": {"layers": 0.0336}},
+      {"tool": "edit_image_ai", "match": {"model": "nano-banana-3"}, "amount": 0.0411, "multiply_max": 13, "extra": {"reference_paths": 0.0017}},
+      {"tool": "edit_image_ai", "match": {"model": "gpt-image", "quality": "high"}, "amount": 0.0647, "multiply_max": 15, "extra": {"reference_paths": 0.012}},
+      {"tool": "edit_image_ai", "match": {"model": "gpt-image"}, "amount": 0.0555, "multiply_max": 15, "extra": {"reference_paths": 0.012}},
+      {"tool": "edit_image_ai", "amount": 0.0411, "multiply_max": 13, "extra": {"reference_paths": 0.0017}}
     ]
   },
   "skills": [
@@ -70,7 +113,17 @@
     }
   ],
   "permissions": {
-    "default_tier": "standard"
+    "default_tier": "standard",
+    "rules": [
+      {
+        "tool": "generate_image",
+        "tier": "sensitive"
+      },
+      {
+        "tool": "edit_image_ai",
+        "tier": "sensitive"
+      }
+    ]
   },
   "patched": false,
   "patch_note": null

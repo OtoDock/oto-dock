@@ -29,6 +29,8 @@ DEFAULT_COLORS = [
     "#8B5CF6", "#06B6D4", "#EC4899", "#84CC16",
     "#F97316", "#3B82F6", "#14B8A6", "#A855F7",
 ]
+# A series under this contrast with the chart's background is hard to see.
+MIN_CONTRAST = 1.5
 
 # Comfortaa = the dashboard brand font (installed in the image via
 # fonts-comfortaa); DejaVu fills glyphs Comfortaa lacks and is the full
@@ -108,6 +110,70 @@ def _get_colors(series: list, n: int) -> list:
         else:
             colors.append(DEFAULT_COLORS[i % len(DEFAULT_COLORS)])
     return colors
+
+
+def _visible_colors(args: dict, style_name: str) -> tuple[dict, list[tuple[str, str]]]:
+    """``args`` with every given colour that would vanish into the style's
+    background (contrast under ``MIN_CONTRAST``) replaced by the first
+    default colour no other series uses, and the (name, colour) pairs that
+    changed. A colour the parser cannot read goes to matplotlib as given."""
+    from colors import contrast_ratio, parse_color
+    from results import OpError
+
+    def _hex(value) -> str | None:
+        try:
+            return parse_color(value, allow_theme=False).hex
+        except OpError:
+            return None
+
+    background = _hex(STYLES.get(style_name, STYLES["modern"])["figure.facecolor"])
+    pie = args.get("chart_type") in ("pie", "doughnut")
+    if pie:
+        series = args.get("series") or [{}]
+        count = len(series[0].get("values") or []) if isinstance(series[0], dict) else 0
+        given = list(args.get("colors") or [])
+        # The slices past the colours given take the default ones.
+        given += [None] * (count - len(given))
+        cats = args.get("categories") or []
+        names = [str(cats[i]) if i < len(cats) else f"Slice {i + 1}" for i in range(count)]
+    else:
+        series = args.get("series") or []
+        count = len(series)
+        given = [s.get("color") if isinstance(s, dict) else None for s in series]
+        names = [str(s.get("name", f"Series {i + 1}")) if isinstance(s, dict) else f"Series {i + 1}"
+                 for i, s in enumerate(series)]
+    final = [given[i] or DEFAULT_COLORS[i % len(DEFAULT_COLORS)] for i in range(count)]
+    bad = [i for i in range(count) if given[i] and (h := _hex(given[i])) and background
+           and contrast_ratio(h, background) < MIN_CONTRAST]
+    if not bad:
+        return args, []
+    taken = {(_hex(c) or str(c)).upper() for i, c in enumerate(final) if i not in bad}
+    changed = []
+    for i in bad:
+        start = i % len(DEFAULT_COLORS)
+        # Every default colour reads on every style's background (a test holds it).
+        seen = [c for c in DEFAULT_COLORS[start:] + DEFAULT_COLORS[:start]
+                if contrast_ratio(c[1:], background) >= MIN_CONTRAST]
+        final[i] = next((c for c in seen if c[1:].upper() not in taken), seen[0])
+        taken.add(final[i][1:].upper())
+        changed.append((names[i], final[i]))
+    if pie:
+        return {**args, "colors": final + given[count:]}, changed
+    new_series = [dict(s) for s in series]
+    for i in bad:
+        new_series[i]["color"] = final[i]
+    return {**args, "series": new_series}, changed
+
+
+def _color_note(changed: list[tuple[str, str]]) -> str:
+    if not changed:
+        return ""
+    if len(changed) == 1:
+        name, color = changed[0]
+        return f" The colour of '{name}' was too close to the background, so it is drawn in {color}."
+    names = ", ".join(f"'{n}'" for n, _ in changed[:-1]) + f" and '{changed[-1][0]}'"
+    colors = ", ".join(c for _, c in changed[:-1]) + f" and {changed[-1][1]}"
+    return f" The colours of {names} were too close to the background, so they are drawn in {colors}."
 
 
 def _fmt_num(v) -> str:
@@ -502,8 +568,10 @@ async def handle_create_chart(args: dict) -> str:
         return f"Error: {exc}."
     title = args.get("title", "")
     save_path = args.get("save_path")
+    style = args.get("style", "modern")
+    args, changed = _visible_colors({**args, "chart_type": chart_type}, style)
     try:
-        rendered = await run_parse(render_png, args, chart_type, fig_width, fig_height, args.get("style", "modern"),
+        rendered = await run_parse(render_png, args, chart_type, fig_width, fig_height, style,
                                    _deadline_at=time.monotonic() + CHART_DEADLINE_S, _advice=_CHART_ADVICE)
     except Exception as exc:  # noqa: BLE001  # the worker's limit or death is the tool's answer
         return f"Error rendering {chart_type} chart: {exc}"
@@ -526,4 +594,5 @@ async def handle_create_chart(args: dict) -> str:
     caption = f"Chart: {title}" if title else f"{chart_type.replace('_', ' ').title()} chart"
     await _push_image_preview(png_bytes, "image/png", caption)
 
-    return f"{chart_type} chart created ({int(fig_width * DPI)}x{int(fig_height * DPI)}px).{saved_msg}"
+    return (f"{chart_type} chart created ({int(fig_width * DPI)}x{int(fig_height * DPI)}px)."
+            f"{_color_note(changed)}{saved_msg}")

@@ -90,6 +90,9 @@ KEPT_ANSWER = "Never seen."
 # A call that is in flight when the stop comes: its effect at once, then a wait no
 # engine answers before the cut.
 HOLD = 'python3 -c "import time; time.sleep(50)"'
+# How the words after a cut name Direct LLM's call, which had its answer: the tool row's
+# own line (``core/session/transcript_tool_events.tool_call_line``).
+DIRECT_CALL = "Write (finished)"
 
 
 def _cut_in_flight(ctx, word: str, *, answer: str) -> tuple[str, str, str]:
@@ -189,7 +192,7 @@ def restart_mid_turn(ctx, broken: bool = False):
         if word == "direct":
             # It rebuilds from rows, so the words carry the calls: nothing else says.
             rider = next((c.get("rider") for c in calls if c.get("rider")), "")
-            check("Write (answered)" in rider and "This list may be short" in rider,
+            check(DIRECT_CALL in rider and "This list may be short" in rider,
                   f"direct: the words name its call: {rider!r}")
         _answers_after(ctx, word, chat_id)
     return (f"direct went on after the server's restart, {' and '.join(ON_COMPUTE)} kept their turn on the "

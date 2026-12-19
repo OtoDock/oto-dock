@@ -237,9 +237,19 @@ def test_two_builds_at_once_leave_one_whole_entry(tmp_path: Path, temp_db, monke
         for th in threads:
             th.join(timeout=30)
     assert len(results) == 4
-    assert len({r.tarball_b64 for r in results}) == 1
+
+    def members(raw: bytes) -> list:
+        # The archive's header holds its build time, so two builds a second
+        # apart differ in bytes: their members are what must be one.
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tar:
+            return sorted((m.name, m.isfile() and tar.extractfile(m).read()) for m in tar.getmembers())
+
+    built = [members(base64.b64decode(r.tarball_b64)) for r in results]
+    assert all(b == built[0] for b in built) and {r.version_hash for r in results} == {results[0].version_hash}
     cache = mcp_tarball._cache_path_for(results[0].version_hash)
-    assert cache.read_bytes() == base64.b64decode(results[0].tarball_b64)
+    assert members(cache.read_bytes()) == built[0]
     assert [p.name for p in mcp_tarball._cache_dir().iterdir() if p.name.endswith(".partial")] == []
 
 

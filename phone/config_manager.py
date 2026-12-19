@@ -443,12 +443,12 @@ class ConfigManager:
 
     @property
     def bargein_timer_s(self) -> float:
-        # Minimum speech-EPISODE duration for a barge-in commit (operator
-        # decision 2026-08-24: revived from the pre-pause design, where it
-        # was the abort timer). Composes with the transcript requirement:
-        # commit = episode >= this AND a non-empty final. Shorter episodes
-        # ("ok", "ναι", a cough) are ignored entirely and playback resumes
-        # — the language-independent wasteful-word filter.
+        # Minimum speech-EPISODE duration for a barge-in commit (in the
+        # pre-pause design it was the abort timer). Composes with the
+        # transcript requirement: commit = episode >= this AND a non-empty
+        # final. Shorter episodes ("ok", "ναι", a cough) are ignored
+        # entirely and playback resumes — the language-independent
+        # wasteful-word filter.
         return float(self._s("bargein_timer_s", "0.6"))
 
     @property
@@ -479,9 +479,9 @@ class ConfigManager:
 
     @property
     def turn_classifier_default_backend(self) -> str:
-        # groq since 2026-08-25 (operator A/B: better completeness verdicts
-        # in every tested language); the dispatcher falls back to
-        # smart_turn automatically when Groq isn't configured.
+        # groq since 2026-08-25 (better completeness verdicts in every
+        # tested language); the dispatcher falls back to smart_turn
+        # automatically when Groq isn't configured.
         return self._s("turn_classifier_default_backend", "groq")
 
     # Smart Turn
@@ -627,16 +627,16 @@ class ConfigManager:
         falls back to a live turn. A slow local model needs 20–40 s for the
         first turn; thinking fillers cover the wait. Sending the opening
         prompt again while the pre-generation is still in flight would queue
-        a duplicate prompt on the same session (live-hit 2026-09-07)."""
+        a duplicate prompt on the same session."""
         return float(self._s("opening_pregen_timeout_s", "90"))
 
     @property
     def stt_mute_reconnect_s(self) -> float:
         """Caller-speech seconds with ZERO provider results before the STT
         guard treats the session as mute and reconnects (failure mode #3 —
-        socket open, sends flowing, nothing back; live-hit 2026-08-14).
-        Worst false-positive cost: one latched ~300 ms reconnect per window
-        of continuous noise-as-speech."""
+        socket open, sends flowing, nothing back). Worst false-positive
+        cost: one latched ~300 ms reconnect per window of continuous
+        noise-as-speech."""
         return float(self._s("stt_mute_reconnect_s", "7"))
 
     # Inbound PIN gate (attempt/cooldown limits are design-fixed in

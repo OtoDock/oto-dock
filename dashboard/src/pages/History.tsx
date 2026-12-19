@@ -1,18 +1,30 @@
 import { useState, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useRuns, useAdminUsers } from '../api/runs'
+import { useRuns, useAdminUsers, type Run } from '../api/runs'
 import { useAgents } from '../api/agents'
-import { groupRunsBySession, getTaskTypeLabel, getTaskTypeStyle, formatTrigger, isInternalTaskType } from '../lib/runs'
+import { groupRunsBySession, getTaskTypeLabel, getTaskTypeTone, formatTrigger, isInternalTaskType } from '../lib/runs'
 import StatusBadge from '../components/StatusBadge'
 import { formatRelativeTime, formatDuration } from '../lib/format'
-import { RUN_STATUS } from '../lib/status/run'
+import { RUN_STATUS, runStatusWord } from '../lib/status/run'
 import { Select } from '../components/ui/Field'
 import Button from '../components/ui/Button'
 import { BADGE_BASE, BADGE_TONE, CARD } from '../components/ui/classes'
 import { PAGE_TITLE } from '../components/ui/classes'
+import { isStepRun } from '../lib/kinds/task'
 
 // The filter's options: every stored run status (the route accepts any).
 const STATUSES = ['', ...Object.values(RUN_STATUS)]
+
+/** A check's run names the chat it judged: a step of that chat's job. A
+ * long title is cut to its line's width (``className`` bounds the table's). */
+function JudgedChat({ run, className = '' }: { run: Run; className?: string }) {
+  if (!isStepRun(run.task_type) || !run.judged_chat_id) return null
+  return (
+    <p className={`text-xs text-secondary mt-0.5 truncate ${className}`} data-testid="judged-chat">
+      Judged chat: {run.judged_chat_title || run.judged_chat_id.slice(0, 8)}
+    </p>
+  )
+}
 
 export default function History() {
   const navigate = useNavigate()
@@ -68,7 +80,7 @@ export default function History() {
           className="sm:w-auto"
         >
           {STATUSES.map((s) => (
-            <option key={s} value={s}>{s || 'All statuses'}</option>
+            <option key={s} value={s}>{s ? runStatusWord(s) : 'All statuses'}</option>
           ))}
         </Select>
         <Select
@@ -121,10 +133,11 @@ export default function History() {
                             {group.turnCount} turns
                           </span>
                         )}
+                        <JudgedChat run={run} className="max-w-xs" />
                       </td>
                       <td className="px-4 py-3 text-secondary">{run.agent}</td>
                       <td className="px-4 py-3">
-                        <span className={`${BADGE_BASE} ${getTaskTypeStyle(run.task_type)}`}>
+                        <span className={`${BADGE_BASE} ${BADGE_TONE[getTaskTypeTone(run.task_type)]}`}>
                           {getTaskTypeLabel(run.task_type)}
                         </span>
                       </td>
@@ -165,8 +178,8 @@ export default function History() {
               onClick={() => navigate(`/runs/${run.id}`)}
               className={`${CARD} p-4 cursor-pointer hover:shadow-elevation-2 transition-shadow`}
             >
-              <div className="flex items-start justify-between mb-2">
-                <div>
+              <div className="flex items-start justify-between gap-2 mb-2">
+                <div className="min-w-0 flex-1" data-testid="run-card-text">
                   <p className="text-sm font-medium text-primary">
                     {run.task_id}
                     {group.turnCount > 1 && (
@@ -175,13 +188,14 @@ export default function History() {
                       </span>
                     )}
                   </p>
+                  <JudgedChat run={run} />
                   <p className="text-xs text-secondary">{run.agent}</p>
                 </div>
                 <StatusBadge status={group.latestStatus} />
               </div>
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
                 <span>
-                  <span className={`${BADGE_BASE} ${getTaskTypeStyle(run.task_type)}`}>
+                  <span className={`${BADGE_BASE} ${BADGE_TONE[getTaskTypeTone(run.task_type)]}`}>
                     {getTaskTypeLabel(run.task_type)}
                   </span>
                 </span>

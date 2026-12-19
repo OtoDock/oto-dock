@@ -4,6 +4,9 @@ pattern) and a schema section's ``pattern`` / ``patternProperties``. RE2
 matches in linear time, so no pattern can stall the event loop the
 conditions and the schema kind run on; it has no backreferences and no
 lookaround, which a check refuses at save with RE2's own words.
+
+A schema section refers only to its own document: a reference outside it
+is refused at save, and the validator resolves no other document.
 """
 
 from __future__ import annotations
@@ -26,6 +29,10 @@ _OPTIONS.log_errors = False
 
 class PatternError(ValueError):
     """A pattern RE2 does not take; the message says why."""
+
+
+class OutsideReference(PatternError):
+    """A schema that refers to a document other than its own."""
 
 
 def _why(e: Exception) -> str:
@@ -75,62 +82,82 @@ def search(pattern: str, text: str) -> bool:
 # Keywords whose value is data, never a subschema: a "pattern" key inside
 # them is an instance's field, not a pattern.
 _DATA_KEYWORDS = frozenset({"const", "enum", "default", "examples"})
+# Keywords whose value maps names to subschemas: its keys are names (a
+# property may be called "default"), only its values are schemas.
+_SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+# The keywords whose value names another schema by its address; one that
+# does not start with "#" names a document other than the check's.
+_REFERENCES = frozenset({"$ref", "$dynamicRef", "$recursiveRef"})
+
+
+def _schemas(node):
+    """Each schema object inside a JSON schema, the root first. A keyword
+    whose value is data is not entered; a map of names to schemas is read
+    by its values alone."""
+    if isinstance(node, list):
+        for x in node:
+            yield from _schemas(x)
+        return
+    if not isinstance(node, dict):
+        return
+    yield node
+    for key, value in node.items():
+        if key in _DATA_KEYWORDS:
+            continue
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            yield from _schemas(list(value.values()))
+        else:
+            yield from _schemas(value)
 
 
 def schema_patterns(schema) -> list[str]:
     """Every ``pattern`` and ``patternProperties`` key in a JSON schema."""
     out: list[str] = []
-
-    def walk(node) -> None:
-        if isinstance(node, list):
-            for x in node:
-                walk(x)
-            return
-        if not isinstance(node, dict):
-            return
-        for key, value in node.items():
-            if key in _DATA_KEYWORDS:
-                continue
-            if key == "pattern" and isinstance(value, str):
-                out.append(value)
-            elif key == "patternProperties" and isinstance(value, dict):
-                out.extend(k for k in value if isinstance(k, str))
-                walk(list(value.values()))
-            else:
-                walk(value)
-    walk(schema)
+    for node in _schemas(schema):
+        if isinstance(node.get("pattern"), str):
+            out.append(node["pattern"])
+        if isinstance(node.get("patternProperties"), dict):
+            out.extend(k for k in node["patternProperties"] if isinstance(k, str))
     return out
 
 
 def _uses(schema, keyword: str) -> bool:
-    if isinstance(schema, list):
-        return any(_uses(x, keyword) for x in schema)
-    if not isinstance(schema, dict):
-        return False
-    return any(k == keyword or (k not in _DATA_KEYWORDS and _uses(v, keyword))
-               for k, v in schema.items())
+    return any(keyword in node for node in _schemas(schema))
+
+
+def schema_references(schema) -> list[str]:
+    """Every reference a JSON schema makes, as written."""
+    return [node[k] for node in _schemas(schema) for k in sorted(_REFERENCES) if isinstance(node.get(k), str)]
 
 
 def check_schema(schema: dict) -> None:
-    """``PatternError`` for a schema whose patterns RE2 refuses, or one
+    """``OutsideReference`` for a schema that refers outside its own
+    document; ``PatternError`` for one whose patterns RE2 refuses, or one
     that pairs ``unevaluatedProperties`` with ``patternProperties`` (the
     library evaluates that pair with Python's own engine)."""
+    for ref in schema_references(schema):
+        if not ref.startswith("#"):
+            raise OutsideReference(f"A check's schema may only point inside its own file. "
+                                   f"{ref[:80]!r} points outside it.")
     for p in schema_patterns(schema):
         try:
             check(p)
         except PatternError as e:
             raise PatternError(f"the pattern {p[:80]!r}: {e}") from None
     if _uses(schema, "unevaluatedProperties") and _uses(schema, "patternProperties"):
-        raise PatternError("unevaluatedProperties together with patternProperties is not "
-                           "supported in a check's schema; use additionalProperties")
+        raise PatternError("unevaluatedProperties cannot stand with patternProperties in "
+                           "a check's schema. Use additionalProperties")
 
 
 @functools.lru_cache(maxsize=1)
 def validator_class():
     """Draft 2020-12 with ``pattern``, ``patternProperties`` and
     ``additionalProperties`` matched by RE2 (the library's own use Python's
-    backtracking engine)."""
+    backtracking engine), resolving references inside the schema alone: a
+    registry with nothing in it retrieves nothing, where the library's
+    default would fetch an address it does not hold."""
     import jsonschema
+    import referencing
     from jsonschema import ValidationError, validators
 
     def pattern(validator, patrn, instance, schema):
@@ -164,8 +191,9 @@ def validator_class():
                 yield ValidationError(f"Additional properties are not allowed ({names} "
                                       f"{'was' if len(extras) == 1 else 'were'} unexpected)")
 
-    return validators.extend(jsonschema.Draft202012Validator, {
+    extended = validators.extend(jsonschema.Draft202012Validator, {
         "pattern": pattern,
         "patternProperties": pattern_properties,
         "additionalProperties": additional_properties,
     })
+    return functools.partial(extended, registry=referencing.Registry())

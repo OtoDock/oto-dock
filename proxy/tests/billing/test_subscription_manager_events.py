@@ -173,7 +173,7 @@ def test_bot_delivery_requires_bot_install_credential(monkeypatch):
     with pytest.raises(subscription_manager.SubscriptionError) as ei:
         _create(monkeypatch, selected=["app_mention"], scope="service",
                 admin=True, extra={"team_id": "T1"})
-    assert "bot-install" in str(ei.value)
+    assert "the bot's install credential" in str(ei.value)
 
 
 def test_bot_delivery_passes_with_bot_token_kind(monkeypatch):

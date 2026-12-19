@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -221,13 +222,17 @@ def _refused(path: Path, exc: OSError) -> None:
 
 
 def _probe_sync(path: Path) -> dict | None:
-    """Return ``{"video": codec, "audio": codec}`` (either may be ""), or None
-    if ffprobe is unavailable/fails or the input is refused."""
+    """Return ``{"video": codec, "audio": codec, "seconds": float | None,
+    "picture": bool}`` (either codec may be ""), or None if ffprobe is
+    unavailable/fails or the input is refused. ``seconds`` is None when
+    neither the container nor its first sound stream states a usable
+    length; ``picture`` is any picture stream, a cover picture included."""
     if not FFPROBE:
         return None
     try:
         with _media_input(path) as (fd, _st):
-            r = _run_media_tool(FFPROBE, fd, ["-v", "quiet", "-print_format", "json", "-show_streams"], [],
+            r = _run_media_tool(FFPROBE, fd,
+                                ["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"], [],
                                 timeout=30)
         if r.returncode != 0:
             return None
@@ -239,16 +244,97 @@ def _probe_sync(path: Path) -> dict | None:
         logger.warning("ffprobe failed for %s: %s", path, e)
         return None
     v = a = ""
+    picture = False
+    sound: dict = {}
     for s in data.get("streams", []):
-        if s.get("codec_type") == "video" and not v:
-            v = s.get("codec_name", "")
+        if s.get("codec_type") == "video":
+            picture = True
+            if not v:
+                v = s.get("codec_name", "")
         elif s.get("codec_type") == "audio" and not a:
             a = s.get("codec_name", "")
-    return {"video": v, "audio": a}
+            sound = s
+    seconds = _length((data.get("format") or {}).get("duration"))
+    if seconds is None:
+        seconds = _length(sound.get("duration"))
+    return {"video": v, "audio": a, "seconds": seconds, "picture": picture}
+
+
+def _length(value: str | float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+# A container that states no length (a browser's recorder writes its WebM as
+# a stream, with no length and no index) is read to its end. ffprobe starts
+# at a point past any recording's end, which the demuxer reaches by reading
+# the file once and finds at the last packet, so only the packets from there
+# are printed: printing every packet costs seconds on a long recording. A
+# file past _END_READ_MAX_BYTES is not read and a read stops at
+# _END_READ_TIMEOUT_S, with no length read.
+_END_READ_FROM = "100000000%"
+_END_READ_MAX_BYTES = 64 * 1024 * 1024
+_END_READ_TIMEOUT_S = 10
+
+
+def _end_of_sound(path: Path) -> float | None:
+    """The end of the first sound stream's last packet (its timestamp and
+    its duration), or None."""
+    try:
+        with _media_input(path) as (fd, st):
+            if st.st_size > _END_READ_MAX_BYTES:
+                return None
+            r = _run_media_tool(FFPROBE, fd, [
+                "-v", "quiet", "-select_streams", "a:0", "-read_intervals", _END_READ_FROM,
+                "-show_entries", "packet=pts_time,duration_time", "-print_format", "compact=print_section=0",
+            ], [], timeout=_END_READ_TIMEOUT_S)
+    except safe_fs.SafeFsError as e:
+        _refused(path, e)
+        return None
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("ffprobe read no end of %s: %s", path, e)
+        return None
+    if r.returncode != 0:
+        return None
+    ends = []
+    for line in (r.stdout or b"").decode("ascii", "replace").splitlines():
+        packet = dict(field.partition("=")[::2] for field in line.split("|") if "=" in field)
+        pts = _length(packet.get("pts_time"))
+        if pts is not None:
+            ends.append(pts + (_length(packet.get("duration_time")) or 0.0))
+    return max(ends, default=None)
 
 
 async def probe(path: Path) -> dict | None:
     return await asyncio.to_thread(_probe_sync, path)
+
+
+def sound_facts(path: str) -> dict | None:
+    """An attached recording's marks, ``{"bytes": int, "seconds": float |
+    None, "video": bool}``: its size, and from the probe its length and
+    whether it holds a picture stream, a cover picture included. The length
+    is the container's, else its sound stream's, else the end of its sound
+    (``_end_of_sound``); it stays None when the probe reads no sound or no
+    length (no ffprobe, a file it cannot read or the server refuses to
+    open). None for a file whose size cannot be read."""
+    try:
+        marks: dict = {"bytes": os.stat(path).st_size, "seconds": None, "video": False}
+    except OSError:
+        return None
+    try:
+        found = _probe_sync(Path(path))
+        if found is not None:
+            marks["video"] = found["picture"]
+            if found["audio"]:
+                marks["seconds"] = found["seconds"] if found["seconds"] is not None else _end_of_sound(Path(path))
+    except Exception:  # noqa: BLE001  # the probe is best effort: the recording still goes as a file
+        logger.warning("recording not probed: %s", Path(path).name, exc_info=True)
+    return marks
 
 
 def needs_transcode(path: Path, codecs: dict | None) -> bool:

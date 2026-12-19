@@ -18,9 +18,14 @@ from auth.providers import SESSION_SUB_PREFIX, UserContext
 from core.session import session_kind, visibility as vis
 from services.scheduler import task_kinds
 from storage import database as task_store
+from tests.tasks._run_rows import set_status
 
 AGENT = "agent-dr"
 MANAGER, EDITOR, VIEWER = "user-dr-manager", "user-dr-editor", "user-dr-viewer"
+
+
+def _role_of(sub: str) -> str:
+    return {MANAGER: roles.MANAGER, EDITOR: roles.EDITOR, VIEWER: roles.VIEWER}[sub]
 
 
 @pytest.fixture
@@ -41,7 +46,7 @@ def _chat(cid: str, owner: str, *, source_type: str = "chat") -> dict:
 def _run(run_id: str, chat_id: str, *, kind: str = "delegate", by: str = MANAGER,
          scope: str = "agent") -> None:
     task_store.create_run(run_id, "dyn-dr", AGENT, kind, None, "go", kind, scope, by)
-    task_store.update_run(run_id, status="completed", chat_id=chat_id)
+    set_status(run_id, status="completed", chat_id=chat_id)
 
 
 def _person(sub: str, role: str) -> UserContext:
@@ -199,6 +204,164 @@ def test_a_persons_chat_is_theirs_or_an_admins(world):
     assert vis.drive_refusal(own, "user-admin", roles.ADMIN, admin=True) == ""
 
 
+@pytest.mark.parametrize("cid", ["task-run-mine", "c-lane-mine"])
+def test_a_persons_own_run_is_continued_by_that_person_alone(world, cid):
+    """A task's chat and a worker's of their own scope: not by an admin,
+    who reads it, at the dashboard or by a session. The agent's run and a
+    person's ordinary chat stay an admin's to drive."""
+    own = _chat(cid, EDITOR)
+    _run(f"run-{cid}", cid, by=EDITOR, scope="user")
+    assert vis.drive_refusal(own, EDITOR, roles.EDITOR) == ""
+    admin = UserContext(sub="user-admin", email="a@test.com", name="A", role=roles.ADMIN)
+    session = UserContext(sub="user-admin", email="a@test.com", name="A", role=roles.ADMIN, is_api_key=True,
+                          session_id="sid-adm", agent=AGENT)
+    assert vis.drive_refusal(own, "user-admin", roles.ADMIN, admin=True) == vis.TASK_CONTINUE_REFUSED
+    for u in (admin, session, _person(MANAGER, roles.MANAGER)):
+        assert vis.drive_refusal_for(u, own) == vis.TASK_CONTINUE_REFUSED
+    assert vis.can_access_chat(admin, own)
+    ours = _chat(f"{cid}-agents", vis.task_chat_owner(AGENT))
+    _run(f"run-{cid}-agents", f"{cid}-agents", kind="scheduled", by=EDITOR)
+    assert vis.drive_refusal_for(admin, ours) == ""
+    assert vis.drive_refusal_for(admin, _chat("c-ordinary", EDITOR)) == ""
+
+
+def test_every_door_refuses_an_admin_on_a_persons_own_run_and_lets_them_drive_an_ordinary_chat(
+        world, monkeypatch):
+    """A person's own run, a task's chat or a worker they delegated, is
+    driven by its person alone at every door, the socket included. Their
+    ordinary chat stays an admin's to drive at every door."""
+    from ws import dashboard_chat_move
+
+    async def _no_lock(conn, cid):
+        return ""
+    monkeypatch.setattr(dashboard_chat_move, "drive_refusal", _no_lock)
+    task_store.upsert_user("user-dr-admin", "a@test.com", "a", "admin")
+    admin = UserContext(sub="user-dr-admin", email="", name="a", role="admin", agents=[], agent_roles={})
+    lane = _chat("c-dlane", EDITOR)
+    _run("run-dlane", "c-dlane", by=EDITOR, scope="user")
+    task = _chat(session_kind.task_chat_id("run-dtask"), EDITOR, source_type="task")
+    _run("run-dtask", task["id"], kind="scheduled", by=EDITOR, scope="user")
+    for chat in (lane, task):
+        answers = _doors(admin, chat)
+        assert answers["socket"] == vis.TASK_CONTINUE_REFUSED, chat["id"]
+        for door in ("socket", "key", "duplex", "move", "say", "delegation", "duplex_attach", "judge"):
+            assert answers[door] not in ("", None, "no_session"), (chat["id"], door)
+        mine = _doors(_person(EDITOR, roles.EDITOR), chat)
+        assert mine["socket"] == "" and mine["delegation"] == "", chat["id"]
+    ordinary = _doors(admin, _chat("c-dordinary", EDITOR))
+    for door in ("socket", "key", "move", "say", "delegation"):
+        assert ordinary[door] in ("", None), (door, ordinary[door])
+
+
+def test_the_socket_reads_nothing_more_for_the_owner_of_a_chat(world, monkeypatch):
+    """A person's own chat is answered for its owner from the cached owner:
+    no read of the store on a frame."""
+    from tests.session.test_ws_dashboard_resume_controls import _bare_connection
+    from ws import dashboard_chat_move, dashboard_chat_support
+
+    async def _no_lock(conn, cid):
+        return ""
+    monkeypatch.setattr(dashboard_chat_move, "drive_refusal", _no_lock)
+    _chat("c-dcached", EDITOR)
+    _chat("c-dcached-lane", EDITOR)
+    _run("run-dcached-lane", "c-dcached-lane", by=EDITOR, scope="user")
+    for cid in ("c-dcached", "c-dcached-lane"):
+        conn = _bare_connection(cid, None, user_sub=EDITOR, agent=AGENT)
+        assert asyncio.run(conn._deny_task_continue(cid, quiet=True)) == ""
+
+    async def _no_read(*_a, **_kw):
+        raise AssertionError("the store was read")
+    monkeypatch.setattr(dashboard_chat_support, "run_db", _no_read)
+    for cid in ("c-dcached", "c-dcached-lane"):
+        conn = _bare_connection(cid, None, user_sub=EDITOR, agent=AGENT)
+        assert asyncio.run(conn._deny_task_continue(cid, quiet=True)) == ""
+    # Anybody else is asked the rule, which reads.
+    admin = _bare_connection("c-dcached-lane", None, user_sub="user-admin", agent=AGENT)
+    with pytest.raises(AssertionError, match="the store was read"):
+        asyncio.run(admin._deny_task_continue("c-dcached-lane", quiet=True))
+
+
+@pytest.mark.parametrize(("owner", "by", "said"), [
+    (VIEWER, VIEWER, vis.LANE_BELOW_EDITOR), (EDITOR, EDITOR, ""),
+    (EDITOR, MANAGER, vis.KNOWLEDGE_RUN_REFUSED), (MANAGER, MANAGER, "")])
+def test_a_lane_a_person_delegated_asks_its_owner_the_runs_rule(world, monkeypatch, owner, by, said):
+    """Its owner is held to the tier its run takes, read from the store and
+    from the cache alike: the short answer is an ordinary chat's alone."""
+    from tests.session.test_ws_dashboard_resume_controls import _bare_connection
+    from ws import dashboard_chat_move
+
+    async def _no_lock(conn, cid):
+        return ""
+    monkeypatch.setattr(dashboard_chat_move, "drive_refusal", _no_lock)
+    cid = f"c-dlane-{owner}-{by}"
+    task_store.create_chat(cid, owner, AGENT, "auto", origin="delegated")
+    _run(f"run-dlane-{owner}-{by}", cid, by=by)             # at the agent's scope; a manager's writes its knowledge
+    for _ in ("its first frame", "a frame on the cached owner"):
+        conn = _bare_connection(cid, None, user_sub=owner, agent=AGENT)
+        assert asyncio.run(conn._deny_task_continue(cid, quiet=True)) == said
+
+
+@pytest.mark.parametrize(("first", "later", "who", "said"), [
+    ("agent", "user", VIEWER, vis.LANE_BELOW_EDITOR), ("agent", "user", EDITOR, ""),
+    ("user", "agent", EDITOR, vis.TASK_CONTINUE_REFUSED), ("user", "agent", MANAGER, vis.TASK_CONTINUE_REFUSED)])
+def test_the_gate_reads_a_lanes_first_round(world, first, later, who, said):
+    """A lane with rounds of two scopes (made before the update) is judged
+    by its first: a later round at the other scope changes nothing."""
+    cid = f"c-lane-first-{first}-{who}"
+    starter = EDITOR if first == "agent" else "user-dr-starter"    # an editor's round writes no knowledge
+    task_store.create_chat(cid, starter, AGENT, "auto", origin="delegated")
+    task_store.create_run(f"r1-{cid}", "dyn-dr", AGENT, "delegate", None, "go", "delegate", first, starter)
+    set_status(f"r1-{cid}", status="completed", chat_id=cid, started_at="2026-11-26T05:00:00+00:00")
+    task_store.create_run(f"r2-{cid}", "dyn-dr", AGENT, "delegate", None, "go", "delegate", later, who)
+    set_status(f"r2-{cid}", status="completed", chat_id=cid, started_at="2026-11-26T06:00:00+00:00")
+    assert vis.drive_refusal(task_store.get_chat(cid), who, _role_of(who)) == said
+
+
+@pytest.mark.parametrize("stamped", [False, True])
+def test_a_task_workers_chat_keeps_its_runs_rule(world, stamped):
+    """Of origin ``delegated`` with a task run's chat id: its run governs,
+    also before the run's stamp on the chat."""
+    run_id = f"run-tw-{int(stamped)}"
+    cid = f"task-{run_id}"
+    task_store.create_chat(cid, vis.task_chat_owner(AGENT), AGENT, "auto", origin="delegated")
+    task_store.create_run(run_id, "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", EDITOR)
+    if stamped:
+        set_status(run_id, status="completed", chat_id=cid)
+    chat = task_store.get_chat(cid)
+    assert vis.drive_refusal(chat, EDITOR, roles.EDITOR) == ""
+    assert vis.drive_refusal(chat, VIEWER, roles.VIEWER) == vis.TASK_CONTINUE_REFUSED
+
+
+def test_an_admin_resumes_a_persons_own_worker_to_read_it_and_is_refused_a_send(world, monkeypatch):
+    """The resume opens the chat as a view, and a send on it meets the
+    rule's sentence."""
+    from tests.session.test_ws_dashboard_resume_controls import _bare_connection
+    from ws import dashboard_chat_move
+
+    async def _no_lock(conn, cid):
+        return ""
+    monkeypatch.setattr(dashboard_chat_move, "drive_refusal", _no_lock)
+    task_store.upsert_user("user-dr-admin2", "a2@test.com", "a2", "admin")
+    _chat("c-dview", EDITOR)
+    _run("run-dview", "c-dview", by=EDITOR, scope="user")
+
+    def _socket(sub: str, role: str):
+        conn = _bare_connection(None, None, user_sub=sub, agent=AGENT)
+        conn.user = {"role": role, "email": f"{sub}@test.com", "name": sub}
+        conn.user_role = role
+        conn.user_agents, conn.agent_roles = [AGENT], {AGENT: roles.EDITOR}
+        return conn
+    admin = _socket("user-dr-admin2", roles.ADMIN)
+    gated = asyncio.run(admin._resume_gate({"chat_id": "c-dview"}))
+    assert gated is not None and gated[0] == "c-dview" and gated[2] == {}
+    assert admin._view_only is True and admin.sent == []
+    assert asyncio.run(admin._deny_task_continue("c-dview")) == vis.TASK_CONTINUE_REFUSED
+    assert admin.sent == [{"type": "error", "message": "Access denied"}]
+    owner = _socket(EDITOR, "member")
+    assert asyncio.run(owner._resume_gate({"chat_id": "c-dview"})) is not None
+    assert owner._view_only is False
+
+
 def test_the_doors_refuse_an_outside_principal(world):
     """The doors that take a request's principal: a key's turn, the voice
     door, a card's press and the delegation's rule; the move's asker."""
@@ -225,6 +388,23 @@ def test_a_task_chat_whose_run_is_gone_is_nobodys(world):
         assert chat_move.may_drive(gone, chat_move.Asker(sub, role, admin)) is False
     for principal in (_no_person(), _master_key()):
         assert vis.drive_refusal_for(principal, gone) == vis.TASK_RUN_NOT_FOUND
+
+
+def test_a_persons_task_chat_whose_run_is_gone_is_still_theirs_alone(world):
+    """Its person continues it, an admin and anyone else are refused, at the
+    rule and at the engine switch."""
+    from tests.session.test_ws_dashboard_resume_controls import _bare_connection
+    cid = session_kind.task_chat_id("run-gone-own")
+    mine = _chat(cid, EDITOR, source_type="task")
+    assert vis.drive_refusal(mine, EDITOR, roles.EDITOR) == ""
+    for sub, role, admin in ((MANAGER, roles.MANAGER, False), ("user-admin", roles.ADMIN, True)):
+        assert vis.drive_refusal(mine, sub, role, admin=admin) == vis.TASK_CONTINUE_REFUSED
+    task_store.upsert_user("user-dr-admin3", "a3@test.com", "a3", "admin")
+    admin = _bare_connection(cid, None, user_sub="user-dr-admin3", agent=AGENT)
+    admin.user_role = roles.ADMIN
+    asyncio.run(admin._handle_switch_engine({"execution_path": "codex-cli", "model": "gpt-x"}))
+    assert [f["message"] for f in admin.sent if f["type"] == "switch_engine_denied"] == [
+        "Only the chat owner can switch its engine."]
 
 
 def test_an_empty_asker_never_drives(world):
@@ -286,12 +466,12 @@ def _doors(u: UserContext, chat: dict) -> dict:
 
     from api.public import key_turns
     from auth.providers import acting_role_of
+    from core.events import chat_steer
     from services.cards import say
     from services.media import duplex_service
     from services.remote import chat_move
     from services.scheduler import continue_pass
     from tests.session.test_ws_dashboard_resume_controls import _bare_connection
-    from ws import duplex_attach
     sub, agent = u.acting_sub or "", chat["agent"]
     role = acting_role_of(sub, agent) if sub else u.acting_role(agent)
 
@@ -319,8 +499,10 @@ def _doors(u: UserContext, chat: dict) -> dict:
     if sub:
         conn = _bare_connection(chat["id"], None, user_sub=sub, agent=agent)
         answers["socket"] = asyncio.run(conn._deny_task_continue(chat["id"], quiet=True))
-        answers["duplex_attach"] = asyncio.run(duplex_attach._resolve(
-            SimpleNamespace(duplex_id=f"dx-{sub}", chat_id=chat["id"], sub=sub)))
+        # The voice asks the one door at each utterance (chat_steer.door).
+        refusal = asyncio.run(chat_steer.door(chat["id"], chat_steer.Hand(
+            sub=sub, spoken=True, told=SimpleNamespace(told_of_work=None))))
+        answers["duplex_attach"] = refusal.sentence if refusal is not None else ""
         answers["judge"] = _judge()
     return answers
 
@@ -375,10 +557,15 @@ def test_the_owner_writes_in_their_call_chat_at_every_door_once_it_ends(world, m
     calls.release("c-dpcall-over", "sid-over")
     monkeypatch.setitem(session_state._sessions, "sid-over", {"client_type": session_kind.DASHBOARD.name})
     answers = _doors(_person(EDITOR, roles.EDITOR), task_store.get_chat("c-dpcall-over"))
-    for door in ("socket", "duplex", "move", "say", "key", "delegation"):
+    for door in ("socket", "duplex", "move", "say", "key", "delegation", "duplex_attach"):
         assert answers[door] in ("", None), (door, answers[door])
     # The voice's attach resolves the chat's session to speak into.
-    assert not isinstance(answers["duplex_attach"], str), answers["duplex_attach"]
+    from types import SimpleNamespace
+
+    from ws import duplex_attach
+    state = asyncio.run(duplex_attach._resolve(SimpleNamespace(duplex_id=f"dx-{EDITOR}", chat_id="c-dpcall-over",
+                                                               sub=EDITOR)))
+    assert not isinstance(state, str), state
 
 
 def test_every_door_refuses_an_outside_person_and_nobody(world, monkeypatch):
@@ -394,3 +581,50 @@ def test_every_door_refuses_an_outside_person_and_nobody(world, monkeypatch):
             assert answer not in ("", None), ("outside", chat["id"], door)
         assert chat_move.may_drive(chat, chat_move.Asker("", roles.MANAGER, False)) is False
         assert vis.drive_refusal(chat, "", roles.MANAGER), chat["id"]
+
+
+def test_a_lanes_newer_round_that_writes_knowledge_takes_the_manager_role(world):
+    """An editor's round began the lane and a manager's later round writes
+    the agent's knowledge: the lane's scope is its first round's, and a
+    second editor typing there is refused as at that manager's run."""
+    cid = "c-lane-knowledge"
+    task_store.create_chat(cid, EDITOR, AGENT, "auto", origin="delegated")
+    task_store.create_run("r1-know", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", EDITOR)
+    set_status("r1-know", status="completed", chat_id=cid, started_at="2026-11-26T05:00:00+00:00")
+    task_store.create_run("r2-know", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", MANAGER)
+    set_status("r2-know", status="completed", chat_id=cid, started_at="2026-11-26T06:00:00+00:00")
+    chat = task_store.get_chat(cid)
+    task_store.upsert_user("user-dr-editor2", "user-dr-editor2@test.com", "E2", "member")
+    task_store.add_user_agent("user-dr-editor2", AGENT, roles.EDITOR, "test")
+    assert vis.drive_refusal(chat, "user-dr-editor2", roles.EDITOR) == vis.KNOWLEDGE_RUN_REFUSED
+    assert vis.drive_refusal(chat, MANAGER, roles.MANAGER) == ""
+
+
+def test_a_session_of_nobody_meets_the_newer_rounds_knowledge_write(world):
+    """The agent's own lane: a session with no person drives it only when it
+    holds the write its newest round has."""
+    cid = "c-lane-knowledge-nobody"
+    task_store.create_chat(cid, vis.shared_chat_owner(AGENT), AGENT, "auto", origin="delegated")
+    task_store.create_run("r1-know-n", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", EDITOR)
+    set_status("r1-know-n", status="completed", chat_id=cid, started_at="2026-11-26T05:00:00+00:00")
+    task_store.create_run("r2-know-n", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", MANAGER)
+    set_status("r2-know-n", status="completed", chat_id=cid, started_at="2026-11-26T06:00:00+00:00")
+    chat = task_store.get_chat(cid)
+    assert vis.drive_refusal(chat, "", "", session_id="s-nobody") == vis.KNOWLEDGE_RUN_REFUSED
+
+
+def test_who_may_open_a_lane_reads_its_first_round(world):
+    """A lane the agent's round began at its scope, a later round at a
+    manager's own scope: an editor may open it, by its first round, and the
+    facts a fan-out reads are that round's."""
+    cid = "c-lane-open"
+    task_store.create_chat(cid, vis.shared_chat_owner(AGENT), AGENT, "auto", origin="delegated")
+    task_store.create_run("r1-open", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "agent", AGENT)
+    set_status("r1-open", status="completed", chat_id=cid, started_at="2026-11-26T05:00:00+00:00")
+    task_store.create_run("r2-open", "dyn-dr", AGENT, "delegate", None, "go", "delegate", "user", MANAGER)
+    set_status("r2-open", status="completed", chat_id=cid, started_at="2026-11-26T06:00:00+00:00")
+    chat = task_store.get_chat(cid)
+    assert vis.may_open_chat(chat, EDITOR, roles.EDITOR)
+    assert not vis.may_open_chat(chat, VIEWER, roles.VIEWER)     # the agent's own work, not a person's
+    run, _record = vis.chat_facts(chat)
+    assert run is not None and run["id"] == "r1-open"

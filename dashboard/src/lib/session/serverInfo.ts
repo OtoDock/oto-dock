@@ -1,5 +1,5 @@
 // What the server reports about itself on the dashboard socket
-// (`server_info`, read by useDashboardWs). The platform version
+// (`server_info`, read by hooks/dashboardWs/platformFrames). The platform version
 // (`server_info.version`): the OtoDock tab's "This install" card falls back
 // to it when the REST answer carries none (a dev tree without VERSIONS.md).
 // The update flag (`server_info.updating`): the platform holds new work

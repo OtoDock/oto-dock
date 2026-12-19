@@ -7,7 +7,7 @@
 useDefault = true
 
 # The platform's own agent/user API keys (the gate webhook key travels in
-# an environment variable on the dev box, never in a file).
+# an environment variable, never in a file).
 [[rules]]
 id = "otodock-api-key"
 description = "OtoDock agent or user API key"
@@ -26,7 +26,7 @@ regexes = [
     # tests/tasks/test_task_identity_authority.py — TaskIdentity fixture
     # exercising the is_api_key flag with the literal string "api-key".
     '''api-key", is_api_key=True''',
-    # dashboard/src/tests/browserModeControls.test.tsx — the own-browser
+    # dashboard/src/tests/admin/browserModeControls.test.tsx — the own-browser
     # extension-token field exercised with an obviously synthetic value.
     '''tok-123456789012345''',
     # proxy/tests/fixtures/characterization/claude-*.jsonl — the Anthropic
@@ -44,4 +44,10 @@ regexes = [
     # proxy/tests/remote/test_exit_on_machines.py — the exit tests' planted
     # value, searched for afterwards to prove it reached no file.
     '''sk-eleven-0123456789''',
+]
+paths = [
+    # proxy/tests/storage/fixtures/2.0.0 — the rows a 2.0.0 database holds, its
+    # secrets locked by 2.0.0's own code under a test secret that opens nothing
+    # else (its README says how they were made). Every value is synthetic.
+    '''proxy/tests/storage/fixtures/2\.0\.0/rows-2\.0\.0\.json''',
 ]

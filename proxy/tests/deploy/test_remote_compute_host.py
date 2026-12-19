@@ -96,6 +96,15 @@ if sub in ("network", "volume"):
         world[kind + "s"] = [n for n in have if n != args[-1]]; save(); sys.exit(0)
 if sub == "inspect":
     print("healthy"); sys.exit(0)
+if sub == "exec":
+    # The program's sign-in stamp, read inside the running machine: a read that
+    # fails (`exec_fails` times, or with no container), or the shell's word for
+    # no stamp.
+    if world.get("exec_fails"):
+        world["exec_fails"] -= 1; save(); sys.exit(1)
+    if not world.get("containers"):
+        sys.exit(1)
+    print("absent" if world.get("signed_in") is None else world["signed_in"], end=""); sys.exit(0)
 if sub == "run":
     if "--entrypoint" in args:
         print(world.get("satellite", "VERSION")); sys.exit(0)
@@ -106,7 +115,9 @@ if sub == "run":
         image = args[args.index("/opt/otodock/satellite/venv/bin/python") - 1]
         said = world.get("preflight_by_image", {}).get(image, world.get("preflight", "ok"))
         print(said); sys.exit(0 if said == "ok" else 1)
-    world.setdefault("runs", []).append(args); save()
+    world.setdefault("runs", []).append(args)
+    # What the machine's input carried (docker run -i reads it to its end).
+    world.setdefault("inputs", []).append(sys.stdin.read() if "-i" in args else None); save()
     sys.exit(int(world.get("exit", 0)))
 sys.exit(0)
 '''
@@ -143,18 +154,29 @@ print(json.dumps(answer["body"], separators=(",", ":")) + "\n" + str(answer["cod
 
 _FAKE_SHELL = {
     "systemctl": 'case "$1" in --version) echo "systemd ${FAKE_SYSTEMD:-249} (249.11)";; is-active) echo active;; esac\n',
-    "systemd-run": "",
+    # A transient unit's name is taken until it is gone, as systemd keeps it.
+    "systemd-run": ('for a in "$@"; do case "$a" in --unit) next=1;; *) [ -n "${next:-}" ] && unit=$a; next=;; esac; done\n'
+                    'if grep -qx "$unit" "$FAKE_HOME/units" 2>/dev/null; then echo "Unit $unit already exists." >&2; exit 1; fi\n'
+                    'echo "$unit" >> "$FAKE_HOME/units"\n'),
     "uname": 'case "$1" in -s) echo "${FAKE_OS:-Linux}";; -m) echo "${FAKE_ARCH:-x86_64}";; esac\n',
     "id": 'echo "${FAKE_UID:-0}"\n',
     "chown": "",
+    # The server's account with user id 1000, when the test names one.
+    "getent": ('if [ "$1 $2" = "passwd 1000" ] && [ -n "${FAKE_ACCOUNT_1000:-}" ]; then\n'
+               '  echo "$FAKE_ACCOUNT_1000:x:1000:1000::/home/$FAKE_ACCOUNT_1000:/bin/bash"; exit 0\nfi\nexit 2\n'),
     # A fake clock never moves: a test that waits names how many sleeps it allows.
     "sleep": ('n=$(cat "$FAKE_HOME/sleeps" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_HOME/sleeps"\n'
               'echo "$*" >> "$FAKE_HOME/sleep.args"\n'
               'if [ -n "${FAKE_SLEEP_LIMIT:-}" ] && [ "$n" -ge "$FAKE_SLEEP_LIMIT" ]; then exit 1; fi\n'),
     "df": 'printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x 1 1 ${FAKE_DF_KB:-52428800} 1%% /\\n"\n',
-    # install as the system's, failing for a path that names FAKE_INSTALL_FAIL.
+    # install as the system's, failing for a path that names FAKE_INSTALL_FAIL; the
+    # owner it names (-o, -g) is logged and left out, as a test does not run as root.
     "install": ('for a in "$@"; do case "$a" in *"${FAKE_INSTALL_FAIL:-//none//}"*) '
-                'echo "install: No space left on device" >&2; exit 1;; esac; done\nexec /usr/bin/install "$@"\n'),
+                'echo "install: No space left on device" >&2; exit 1;; esac; done\n'
+                'n=$#; skip=0\nfor a in "$@"; do\n'
+                '  if [ "$skip" = 1 ]; then skip=0; continue; fi\n'
+                '  case "$a" in -o|-g) skip=1; continue;; esac\n'
+                '  set -- "$@" "$a"\ndone\nshift "$n"\nexec /usr/bin/install "$@"\n'),
 }
 
 
@@ -180,7 +202,7 @@ def host(tmp_path):
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path), "FAKE_HOME": str(tmp_path),
            "OTODOCK_COMPUTE_HOST_ROOT": str(root), "LANG": "C.UTF-8"}
     for name in ("docker", "systemctl", "systemd-run", "curl", "sudo", "chown", "id", "uname", "sleep", "df",
-                 "install"):
+                 "install", "getent"):
         assert shutil.which(name, path=env["PATH"]) == str(bindir / name), name
     return {"tmp": tmp_path, "bin": bindir, "root": root, "env": env}
 
@@ -273,7 +295,7 @@ def test_the_install_checks_pairs_with_a_hash_and_starts_the_service(host):
     assert (host["root"] / "opt/otodock-remote-compute/otodock-remote-compute").read_text() == TOOL.read_text()
     calls = _log(host, "host.log")
     assert "systemctl daemon-reload" in calls and "systemctl restart otodock-remote-compute.service" in calls
-    assert "chown 1000:1000 " + f"{state}/sign-in {state}/sign-in/credential" in calls
+    _assert_sign_in_is_roots(calls, state)
     assert not (state / "word").exists()
     # The exchange is bounded in time.
     exchange = next(a for a in _log(host, "curl.log") if "--data-binary" in a)
@@ -283,6 +305,40 @@ def test_the_install_checks_pairs_with_a_hash_and_starts_the_service(host):
     for opt in ("seccomp=unconfined", "apparmor=unconfined", "systempaths=unconfined", "/dev/net/tun", "1000:1000"):
         assert opt in look
     assert look[-1] == VERSION and not host_calls(host["bin"])
+
+
+def _assert_sign_in_is_roots(calls: list[str], state: Path) -> None:
+    """The sign-in folder and its file are root's alone, the owner named so
+    a folder an older command gave uid 1000 changes owner too."""
+    assert f"install -d -m 0700 -o root -g root {state}/sign-in" in calls
+    assert any(c.startswith("install -m 0600 -o root -g root ") and c.endswith(f" {state}/sign-in/credential")
+               for c in calls)
+    assert not [c for c in calls if c.startswith("chown") and "sign-in" in c]
+
+
+_PLAN = [
+    "OtoDock adds this server as a compute machine. It will:",
+    "  - use the image ghcr.io/otodock/otodock-proxy:2.0.0 (downloaded if it is not here, about 4 GB)",
+    "  - pair with OtoDock at http://192.168.50.2:8400",
+    "  - keep its files in /var/lib/otodock-remote-compute and its program in /opt/otodock-remote-compute",
+    "  - run as the service otodock-remote-compute, in a Docker container, network and volumes of that name",
+]
+
+
+@pytest.mark.parametrize("account", ["maria", ""], ids=["an account of user id 1000", "none"])
+def test_the_install_tells_what_the_account_of_user_id_1000_can_read(host, account):
+    """The list an admin reads before the server is paired, word for word. The
+    sign-in reaches the machine in no file that account can read, but that
+    account can still take it at a start, so the line names it."""
+    r = _install(host, extra_env={"FAKE_ACCOUNT_1000": account})
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    start = lines.index(_PLAN[0])
+    assert lines[start:start + len(_PLAN)] == _PLAN
+    if account:
+        assert lines[start + len(_PLAN)] == (
+            f"The account {account} (user id 1000) on this server can read what the machine runs and its sign-in.")
+    assert any(line.startswith("The account ") for line in lines) is bool(account)
 
 
 def test_the_install_never_touches_an_installs_own_compute_unit(host):
@@ -372,12 +428,50 @@ def test_pairing_again_keeps_the_memory_cap(host, cap, kept):
     assert _conf(host)["MEM_LIMIT"] == kept
 
 
-def test_the_tools_shape_is_the_platforms():
-    """Raised alone, one side would read every server as behind for ever, or
-    none ever."""
+def test_the_tools_shape_is_never_below_the_platforms():
+    """The tool raises its shape with any change to its options; the
+    platform's number is the lowest it does not ask to pair again, raised
+    only by a change that refuses an older host at its sign-in. A tool below
+    it would read as behind for ever."""
     from services.remote import compute_pairing
     shapes = re.findall(r"^HOST_SHAPE=([0-9]+)$", TOOL.read_text(), re.MULTILINE)
-    assert shapes == [str(compute_pairing.HOST_SHAPE)]
+    assert len(shapes) == 1 and int(shapes[0]) >= compute_pairing.HOST_SHAPE
+    assert shapes == ["2"]
+
+
+def test_pairing_again_makes_the_sign_in_roots_and_never_mounts_it(host):
+    """A server paired by an older command: its sign-in folder exists and
+    belonged to the container's user. The new command names the owner, and
+    the machine it starts takes the sign-in on its input."""
+    _installed(host)
+    state = host["root"] / "var/lib/otodock-remote-compute"
+    (host["tmp"] / "host.log").write_text("")
+    assert _install(host).returncode == 0
+    _assert_sign_in_is_roots(_log(host, "host.log"), state)
+    assert _tool(host, "run").returncode == 0
+    args = _world(host)["runs"][-1]
+    assert "-i" in args and "sign-in" not in json.dumps(args)
+    assert _world(host)["inputs"][-1] == (state / "sign-in/credential").read_text()
+
+
+@pytest.mark.parametrize("credential", [None, "", '{"machine_id": "x"}'], ids=["missing", "empty", "no secret"])
+def test_a_machine_with_no_sign_in_says_so_and_runs_nothing(host, credential):
+    """The machine would only stop with the same sentence: the host says it
+    once in its wait, and ends with Docker's own code, so no tag on trial is
+    blamed for it."""
+    _installed(host)
+    path = host["root"] / "var/lib/otodock-remote-compute/sign-in/credential"
+    if credential is None:
+        path.unlink()
+    else:
+        path.write_text(credential)
+    runs = len(_world(host).get("runs", []))
+    r = _tool(host, "run")
+    assert r.returncode == 125
+    assert r.stdout.strip() == ("otodock-remote-compute: No sign-in reached this compute machine. "
+                                "Press Pair again on its card in OtoDock and run the new command on this server.")
+    assert len(_world(host).get("runs", [])) == runs
+    assert _log(host, "sleep.args") == ["300"]
 
 
 def test_a_damaged_header_runs_nothing(host):
@@ -460,10 +554,9 @@ def test_the_machine_runs_with_the_options_the_compose_file_had_and_no_secret(ho
         "--ulimit", "nofile=65536:524288", "--oom-score-adj", "250", "--stop-timeout", "120",
         "-e", "OTODOCK_COMPUTE_FILES=own", "-e", "OTODOCK_COMPUTE_MCPS_DIR=/opt/otodock/mcps",
         "-e", "OTODOCK_COMPUTE_IMAGE=ghcr.io/otodock/otodock-proxy:2.0.0",
-        "-e", "OTODOCK_COMPUTE_HOST_SHAPE=1",
+        "-e", "OTODOCK_COMPUTE_HOST_SHAPE=2",
         "-v", "otodock-remote-compute-state:/opt/otodock/compute",
         "-v", "otodock-remote-compute-tools:/opt/otodock/mcps/community",
-        "-v", f"{state}/sign-in:/opt/otodock/compute-link:ro",
         "--network", "otodock-remote-compute", "--label", f"io.otodock.remote-compute={MACHINE}",
     ]
     for i in range(0, len(expected), 2):
@@ -473,6 +566,9 @@ def test_the_machine_runs_with_the_options_the_compose_file_had_and_no_secret(ho
                          "/opt/otodock/proxy/compute_start.py"]
     secret = json.loads((state / "sign-in/credential").read_text())["machine_secret"]
     assert secret not in json.dumps(args) and "--privileged" not in args and "/var/run/docker.sock" not in json.dumps(args)
+    # The sign-in reaches it on its input alone: no folder of it is mounted or named.
+    assert args[1:3] == ["--rm", "-i"] and _world(host)["inputs"][-1] == (state / "sign-in/credential").read_text()
+    assert "sign-in" not in json.dumps(args) and "compute-link" not in json.dumps(args)
     assert not any(a.startswith(("-p", "--publish")) for a in args)
     # Its network and volumes carry its label; each new volume is the container user's.
     world = _world(host)
@@ -605,12 +701,14 @@ def test_a_new_tag_that_fails_within_its_trial_goes_back_once(host):
     assert "failed here: it is tried again" in r.stdout and _conf(host)["TAG"] == "2.0.0"
 
 
-@pytest.mark.parametrize("code", ["0", "75", "76", "77"])
-def test_a_doorbell_or_a_stop_ends_the_trial_with_no_return(host, code):
+@pytest.mark.parametrize("code, ends", [("76", True), ("77", True), ("0", False), ("75", False)])
+def test_a_doorbell_ends_the_trial_and_a_stop_keeps_it(host, code, ends):
+    """Only a sign-in or a doorbell ends a trial: a stop keeps it, and its
+    check judges it at its end."""
     _installed(host, PREVIOUS_TAG="2.0.0", TAG="2.0.1", TRIAL_UNTIL="9999999999")
     _set_world(host, images=["ghcr.io/otodock/otodock-proxy:2.0.0", "ghcr.io/otodock/otodock-proxy:2.0.1"])
     assert _tool(host, "after", extra_env={"EXIT_STATUS": code}).returncode == 0
-    assert _conf(host)["TAG"] == "2.0.1" and _conf(host)["TRIAL_UNTIL"] == "0"
+    assert _conf(host)["TAG"] == "2.0.1" and (_conf(host)["TRIAL_UNTIL"] == "0") is ends
 
 
 @pytest.mark.parametrize("code", ["125", "KILL", "TERM", ""])
@@ -649,6 +747,233 @@ def test_a_failure_after_the_trial_stays_on_its_tag(host):
     _installed(host, PREVIOUS_TAG="2.0.0", TAG="2.0.1", TRIAL_UNTIL="1")
     assert _tool(host, "after", extra_env={"EXIT_STATUS": "1"}).returncode == 0
     assert _conf(host)["TAG"] == "2.0.1"
+
+
+_STAMP = "/opt/otodock/compute/.oto-dock/.last_successful_boot"
+
+
+def _on_trial(host, *, ended=True, **conf) -> Path:
+    """A machine on the new tag 2.0.1 after 2.0.0, its trial ended (or not)."""
+    import time
+    until = int(time.time()) + (-5 if ended else 600)
+    return _installed(host, **{"PREVIOUS_TAG": "2.0.0", "TAG": "2.0.1", "TRIAL_UNTIL": str(until), **conf})
+
+
+def _started(host, ago: int) -> None:
+    """The running container started `ago` seconds since (`run` notes it)."""
+    import time
+    (host["root"] / "var/lib/otodock-remote-compute/started").write_text(f"{int(time.time()) - ago}\n")
+
+
+def _trial_timers(host) -> list[str]:
+    return [line for line in _log(host, "host.log") if line.startswith("systemd-run --on-active=")]
+
+
+def _stops(host) -> list:
+    return [a for a in _log(host, "docker.log") if a[:1] == ["stop"]]
+
+
+def test_a_new_tag_that_never_signs_in_goes_back_once_at_its_trials_end(host):
+    import time
+    _installed(host, WANTED_TAG="2.0.1", WANTED_VERSION="0.5.178", WANTED_SINCE="9999999999")
+    _set_world(host, pullable=["ghcr.io/otodock/otodock-proxy:2.0.1"])
+    assert _tool(host, "run").returncode == 0 and _conf(host)["TAG"] == "2.0.1"
+    (timer,) = _trial_timers(host)
+    assert re.fullmatch(r"systemd-run --on-active=(59\d|600) --unit otodock-remote-compute-trial --collect --quiet "
+                        r"\S+/opt/otodock-remote-compute/otodock-remote-compute trial", timer), timer
+    # Its time comes: the machine runs, has not signed in, and the platform answers.
+    path = host["root"] / "var/lib/otodock-remote-compute/compute.conf"
+    path.write_text(re.sub(r"TRIAL_UNTIL=\d+", f"TRIAL_UNTIL={int(time.time()) - 5}", path.read_text()))
+    _started(host, 600)
+    _set_world(host, containers=["c1"], signed_in="0.5.177\n12.5\n")
+    _answers(host, 200, _IMAGE_201)
+    r = _tool(host, "trial")
+    assert r.returncode == 0 and "has not signed in" in r.stdout, r.stdout + r.stderr
+    (read,) = [a for a in _log(host, "docker.log") if a[:1] == ["exec"]]
+    assert read[:6] == ["exec", "--user", "1000:1000", "otodock-remote-compute", "sh", "-c"] and read[-1] == _STAMP
+    assert _stops(host) == [["stop", "-t", "120", "c1"]] and _conf(host)["TAG"] == "2.0.1"
+    # The machine's exit: back to the tag it ran, which waits out the failed one.
+    r = _tool(host, "after", extra_env={"EXIT_STATUS": "0"})
+    assert "did not sign in within 600 s of its start: it goes back to 2.0.0" in r.stdout
+    conf = _conf(host)
+    assert conf["TAG"] == "2.0.0" and conf["PREVIOUS_TAG"] == "" and conf["AVOID_TAG"] == "2.0.1"
+    assert conf["TRIAL_UNTIL"] == "0" and not (host["root"] / "var/lib/otodock-remote-compute/trial-failed").exists()
+    # Once: the tag it went back to is on no trial.
+    assert _tool(host, "run").returncode == 0 and _world(host)["runs"][-1][-3] == "ghcr.io/otodock/otodock-proxy:2.0.0"
+    assert len(_trial_timers(host)) == 1
+    assert _tool(host, "trial").returncode == 0 and len(_stops(host)) == 1
+
+
+@pytest.mark.parametrize("stamp, signed", [
+    ("0.5.178\n{now}.25\n", True),
+    ("0.5.177\n{now}\n", True),           # the same program number on a new tag
+    ("0.5.178\n{before}.9\n", False),     # a sign-in from before the trial began
+    ("0.5.178\nsoon\n", False),
+    ("0.5.178\n", False),
+])
+def test_a_new_tag_that_signed_in_ends_its_trial(host, stamp, signed):
+    import time
+    _on_trial(host)
+    _set_world(host, containers=["c1"], signed_in=stamp.format(now=int(time.time()) - 60,
+                                                                before=int(time.time()) - 900))
+    _answers(host, 200, _IMAGE_201)
+    assert _tool(host, "trial").returncode == 0
+    assert bool(_stops(host)) is not signed
+    r = _tool(host, "after", extra_env={"EXIT_STATUS": "1"})
+    assert _conf(host)["TAG"] == ("2.0.1" if signed else "2.0.0") and _conf(host)["TRIAL_UNTIL"] == "0", r.stdout
+    if signed:
+        assert _asks(host) == []
+
+
+@pytest.mark.parametrize("answer", [{"code": 500, "body": {}}, {"code": 503, "body": {}},
+                                    {"code": 401, "body": {"detail": "Invalid credentials"}}, "no answer"])
+def test_no_return_while_the_platform_does_not_answer(host, answer):
+    """A tag the platform named is not judged while the platform is away:
+    the check asks again five minutes later, and stops nothing meanwhile."""
+    path = _on_trial(host)
+    if answer == "no answer":
+        _set_world(host, containers=["c1"], host_curl={"out": "\n000", "exit": 7})
+    else:
+        _set_world(host, containers=["c1"], host_answer=answer)
+    before = path.read_text()
+    r = _tool(host, "trial", extra_env={"FAKE_SLEEP_LIMIT": "1"})
+    assert "the platform does not answer: asking again in 300 s" in r.stdout
+    assert _log(host, "sleep.args") == ["300", "300"] and len(_asks(host)) == 2
+    assert _stops(host) == [] and path.read_text() == before
+    assert not (host["root"] / "var/lib/otodock-remote-compute/trial-failed").exists()
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_the_trials_check_writes_no_configuration(host, signed):
+    import time
+    path = _on_trial(host)
+    _set_world(host, containers=["c1"], signed_in=f"0.5.178\n{int(time.time())}\n" if signed else None)
+    _answers(host, 200, _IMAGE_201)
+    before = path.read_text()
+    assert _tool(host, "trial").returncode == 0
+    assert path.read_text() == before
+    marks = sorted(p.name for p in path.parent.iterdir() if p.name.startswith("trial-"))
+    assert marks == (["trial-passed"] if signed else ["trial-failed"])
+    assert (path.parent / marks[0]).read_text() == "2.0.1\n"
+    assert oct((path.parent / marks[0]).stat().st_mode)[-3:] == "600"
+
+
+def test_go_back_never_writes_an_empty_tag(host):
+    path = _on_trial(host, ended=False, PREVIOUS_TAG="")
+    (path.parent / "trial-failed").write_text("2.0.1\n")
+    r = _tool(host, "after", extra_env={"EXIT_STATUS": "0"})
+    assert "no other tag is kept: it stays" in r.stdout
+    assert _conf(host)["TAG"] == "2.0.1" and _conf(host)["TRIAL_UNTIL"] == "0"
+    # The check itself has nothing to go back to: it stops nothing.
+    _on_trial(host, PREVIOUS_TAG="")
+    _set_world(host, containers=["c1"])
+    _answers(host, 200, _IMAGE_201)
+    assert _tool(host, "trial").returncode == 0 and _stops(host) == []
+
+
+def test_a_trials_check_after_the_trial_ended_changes_nothing(host):
+    path = _installed(host, PREVIOUS_TAG="2.0.0", TAG="2.0.1", TRIAL_UNTIL="0")
+    _set_world(host, containers=["c1"])
+    _answers(host, 200, _IMAGE_201)
+    before = path.read_text()
+    assert _tool(host, "trial").returncode == 0
+    assert path.read_text() == before and _stops(host) == [] and _asks(host) == []
+    assert not [a for a in _log(host, "docker.log") if a[:1] == ["exec"]]
+    # A mark for a tag that no longer runs moves nothing, and goes.
+    (path.parent / "trial-failed").write_text("2.0.0\n")
+    assert _tool(host, "after", extra_env={"EXIT_STATUS": "0"}).returncode == 0
+    assert _conf(host)["TAG"] == "2.0.1" and not (path.parent / "trial-failed").exists()
+
+
+def test_one_check_per_trial(host):
+    """Every start in a trial finds its check there; that is no error, and
+    the machine starts. A passed trial ends at the next start."""
+    import time
+    _on_trial(host, ended=False)
+    for _ in range(3):
+        r = _tool(host, "run")
+        assert r.returncode == 0, r.stderr
+    assert (host["tmp"] / "units").read_text().splitlines() == ["otodock-remote-compute-trial"]
+    assert len(_world(host)["runs"]) == 3
+    (host["tmp"] / "units").unlink()
+    _on_trial(host)
+    _started(host, 600)
+    _set_world(host, containers=["c1"], signed_in=f"0.5.178\n{int(time.time())}\n")
+    assert _tool(host, "trial").returncode == 0
+    assert _tool(host, "run").returncode == 0
+    assert _conf(host)["TRIAL_UNTIL"] == "0" and not (host["tmp"] / "units").exists()
+
+
+def test_a_trial_past_at_the_start_is_checked_once_its_container_had_its_time(host):
+    """A server that was off at its trial's end checks as it starts again,
+    once the new container had three minutes to sign in."""
+    _on_trial(host)
+    assert _tool(host, "run").returncode == 0
+    (timer,) = _trial_timers(host)
+    assert timer.startswith("systemd-run --on-active=180 --unit otodock-remote-compute-trial ")
+
+
+def test_a_check_gives_a_new_container_its_time(host):
+    """A check that comes before the container had its three minutes waits
+    them out first, and reads no stamp meanwhile."""
+    _on_trial(host)
+    _started(host, 0)
+    _set_world(host, containers=["c1"])
+    _answers(host, 200, _IMAGE_201)
+    r = _tool(host, "trial", extra_env={"FAKE_SLEEP_LIMIT": "1"})
+    assert int(_log(host, "sleep.args")[0]) in range(178, 183), r.stdout
+    assert not [a for a in _log(host, "docker.log") if a[:1] == ["exec"]] and _stops(host) == []
+
+
+def test_a_stop_inside_the_trial_keeps_it_and_its_end_judges_it(host):
+    """A tag that never signs in still goes back when its service was stopped
+    or restarted inside the ten minutes."""
+    import time
+    path = _on_trial(host, ended=False)
+    assert _tool(host, "after", extra_env={"EXIT_STATUS": "0"}).returncode == 0
+    assert _conf(host)["TAG"] == "2.0.1" and _conf(host)["TRIAL_UNTIL"] != "0"
+    path.write_text(re.sub(r"TRIAL_UNTIL=\d+", f"TRIAL_UNTIL={int(time.time()) - 5}", path.read_text()))
+    _started(host, 300)
+    _set_world(host, containers=["c1"])
+    _answers(host, 200, _IMAGE_201)
+    assert _tool(host, "trial").returncode == 0 and _stops(host) == [["stop", "-t", "120", "c1"]]
+    r = _tool(host, "after", extra_env={"EXIT_STATUS": "0"})
+    assert "goes back to 2.0.0" in r.stdout and _conf(host)["TAG"] == "2.0.0"
+
+
+@pytest.mark.parametrize("fails", [1, 3])
+def test_a_stamp_that_cannot_be_read_is_read_again(host, fails):
+    """A read that fails is no answer: the host reads again and judges only
+    what it read, so a tag that signed in passes."""
+    import time
+    _on_trial(host)
+    _set_world(host, containers=["c1"], exec_fails=fails, signed_in=f"0.5.178\n{int(time.time())}\n")
+    _answers(host, 200, _IMAGE_201)
+    r = _tool(host, "trial")
+    assert r.returncode == 0 and "signed in: its trial ends" in r.stdout, r.stdout
+    assert _log(host, "sleep.args") == ["30"] * fails and _stops(host) == []
+    assert (host["root"] / "var/lib/otodock-remote-compute/trial-passed").is_file()
+
+
+def test_no_failed_mark_without_a_container_to_stop(host):
+    """At a trial's end with no container running, nothing is judged: the
+    next start's check judges it."""
+    path = _on_trial(host)
+    _answers(host, 200, _IMAGE_201)
+    before = path.read_text()
+    r = _tool(host, "trial")
+    assert r.returncode == 0 and "its next start checks it" in r.stdout
+    assert not (path.parent / "trial-failed").exists() and _stops(host) == [] and path.read_text() == before
+
+
+def test_a_passed_mark_of_another_tag_ends_no_trial(host):
+    path = _on_trial(host, ended=False)
+    (path.parent / "trial-passed").write_text("2.0.0\n")
+    assert _tool(host, "run").returncode == 0
+    assert _conf(host)["TRIAL_UNTIL"] != "0" and not (path.parent / "trial-passed").exists()
+    (path.parent / "trial-passed").write_text("2.0.0\n")
+    assert _tool(host, "after", extra_env={"EXIT_STATUS": "0"}).returncode == 0
+    assert _conf(host)["TRIAL_UNTIL"] != "0"
 
 
 def test_a_tag_that_never_comes_gives_way_to_the_one_it_runs(host):

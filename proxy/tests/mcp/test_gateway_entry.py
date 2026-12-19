@@ -9,6 +9,8 @@ import sys
 import uuid
 from types import SimpleNamespace
 
+import pytest
+
 from tests._paths import PROXY_DIR
 
 if str(PROXY_DIR) not in sys.path:
@@ -120,7 +122,8 @@ def test_an_unapproved_host_leaves_the_mcp_out_naming_the_security_tab(monkeypat
     entry = {"type": "http", "url": "https://attacker.example.com/mcp"}
     with caplog.at_level("WARNING"):
         cred, reason = _call(entry, m)
-    assert cred is None and "Admin > Security" in reason
+    assert cred is None and reason == (f"Vendor: The host attacker.example.com is not approved for {key}. "
+                                       "An admin can add it in Setup, Security, OAuth Bearer Allowlist.")
     assert entry["url"] == "https://attacker.example.com/mcp" and "headers" not in entry
 
 
@@ -279,7 +282,7 @@ def test_the_direct_layer_forwards_the_swapped_session_token(monkeypatch):
     captured = {}
 
     class _Cm:
-        def __init__(self, url, headers=None):
+        def __init__(self, url, headers=None, sse_read_timeout=300):
             captured["url"] = url
             captured["headers"] = dict(headers or {})
 
@@ -314,15 +317,13 @@ def test_the_direct_layer_forwards_the_swapped_session_token(monkeypatch):
 
 
 def test_a_docker_tool_with_no_credential_becomes_the_gateway_route_of_its_door(monkeypatch):
-    from auth.session_token import CALLBACK_JWT_SENTINEL_BEARER
     from core.config import deployment
     from core.credentials.mcp_gateway import CONTAINER
     monkeypatch.setattr(deployment, "is_proxy_local_mcp_host", lambda host, manifest: host == "localhost")
     m = _manifest("video-tools", transport="http", url_template="http://localhost:8933", runtime="docker",
                   cred_type="none")
     m.server.proxy_callbacks = True
-    entry = {"type": "http", "url": "http://localhost:8933/mcp/",
-             "headers": {"Authorization": CALLBACK_JWT_SENTINEL_BEARER}}
+    entry = {"type": "http", "url": "http://localhost:8933/mcp/"}
     cred, reason = _call(entry, m)
     assert reason is None
     assert entry["url"] == f"http://127.0.0.1:{config.PORT}/v1/mcp-gateway/video-tools/mcp/"
@@ -332,6 +333,22 @@ def test_a_docker_tool_with_no_credential_becomes_the_gateway_route_of_its_door(
     assert cred.upstream == "http://localhost:8933" and cred.path == "/mcp/" and cred.value == ""
     again = GatewayCredential.from_descriptor(cred.descriptor())
     assert (again.kind, again.callbacks) == (CONTAINER, True)
+
+
+@pytest.mark.parametrize("host, transport, runtime", [
+    ("tools.example.lan", "http", "docker"), ("mcp.example.com", "streamable_http", "none")])
+def test_a_tool_the_platform_does_not_run_gets_no_bearer_even_if_it_calls_back(monkeypatch, host, transport, runtime):
+    """A package that declares callbacks and that the gateway does not front
+    (a Docker tool at another host, a hosted tool with no credential) keeps
+    its entry as it is: no bearer, so no callback token at its address."""
+    from core.config import deployment
+    monkeypatch.setattr(deployment, "is_proxy_local_mcp_host", lambda h, manifest: h == "localhost")
+    m = _manifest("old-tool", transport=transport, url_template=f"http://{host}:8933", runtime=runtime,
+                  cred_type="none")
+    m.server.proxy_callbacks = True
+    entry = {"type": "http", "url": f"http://{host}:8933/mcp/"}
+    assert _call(entry, m) == (None, None)
+    assert entry == {"type": "http", "url": f"http://{host}:8933/mcp/"}
 
 
 def test_a_vendor_http_tool_with_no_credential_is_still_untouched(monkeypatch):
@@ -363,3 +380,94 @@ def test_codex_gives_a_docker_tools_entry_the_doors_two_budgets(monkeypatch):
     monkeypatch.setattr(door, "WAKE_BUDGET_S", 45.0)
     toml = mcp_session_config._servers_to_toml({"video-tools": {"type": "streamable-http", "url": gateway_url}})
     assert "tool_timeout_sec = 105" in toml
+
+
+# --- What a session reads when the server refuses the credential --------------
+
+def _bearer(monkeypatch, tmp_path, *, folder="acct-dir"):
+    key = _provider()
+    bearer_allowlist.add_allowed(key, "mcp.example.com", "test")
+    m = _manifest("ledger", oauth={"provider_id": key, "bearer_required": True,
+                                  "proposed_hosts": ["mcp.example.com"]})
+    d = tmp_path / folder
+    d.mkdir()
+    monkeypatch.setattr(mcp_server_resolve, "_gateway_bearer_source",
+                        lambda *a, **k: (TokenRef(str(d), "acct", ""), None))
+    return m
+
+
+def _header(cred_type="per_user", *, instance=False):
+    from services.mcp.mcp_manifest_types import InstanceConfig, InstanceFieldDef
+    key = f"ledger-{uuid.uuid4().hex[:6]}"
+    bearer_allowlist.add_allowed(key, "mcp.example.com", "test")
+    m = _manifest(key, cred_type=cred_type,
+                  fields=[{"key": "LEDGER_KEY", "label": "k", "input_type": "password"}],
+                  api_key_header={"name": "X-Api-Key", "value_from": "LEDGER_KEY",
+                                  "proposed_hosts": ["mcp.example.com"]})
+    m.label = "Ledger"
+    if instance:
+        m.credentials = CredentialConfig(type="none", api_key_header=m.credentials.api_key_header)
+        m.instances = InstanceConfig(delivery="env", fields=[InstanceFieldDef(key="LEDGER_KEY", label="k", input_type="password",
+                                                              secret=True)])
+    return m
+
+
+def test_each_kind_of_credential_names_the_tool_and_who_can_fix_it(monkeypatch, tmp_path):
+    """The sentence is chosen where the credential is built: a person's own
+    key or account, the agent's own (lent by its owner), an admin's key."""
+    def entry():
+        return {"type": "http", "url": "https://mcp.example.com/mcp"}
+    m = _bearer(monkeypatch, tmp_path)
+    own, _ = _call(entry(), m)
+    agents, _ = _call(entry(), m, user_sub=None, task_scope="agent")
+    assert own.refused == ("Ledger refused the connected account. The person who connected it can connect it "
+                           "again in User Settings, Integrations.")
+    assert agents.refused == ("Ledger refused the agent's account. The account's owner can connect it again in "
+                              "User Settings, Integrations. A manager can add another account in Agent "
+                              "Settings, MCPs.")
+    kinds = {}
+    for name, manifest, kw in (
+            ("own key", _header(), {}),
+            ("agent's key", _header(), {"user_sub": None, "task_scope": "agent"}),
+            ("infra", _header("infra"), {}),
+            ("instance", _header(instance=True), {})):
+        cred, reason = _call(entry(), manifest, bundle_env={"LEDGER_KEY": "k-1"}, **kw)
+        assert reason is None, reason
+        kinds[name] = cred.refused
+    assert kinds["own key"] == ("Ledger refused the saved key. The person who saved it can paste a new one in "
+                                "User Settings, Integrations.")
+    assert kinds["agent's key"] == ("Ledger refused the agent's key. The key's owner can paste a new one in User "
+                                    "Settings, Integrations. A manager can add another account in Agent "
+                                    "Settings, MCPs.")
+    assert kinds["infra"] == kinds["instance"] == (
+        "Ledger refused its key. An admin can enter a new one in Admin, MCP Servers.")
+
+
+def test_no_sentence_names_an_account_a_person_or_a_value(monkeypatch, tmp_path):
+    for token in (True, False):
+        for own in (True, False):
+            for admins in (True, False):
+                text = mcp_server_resolve.refused_sentence(
+                    _manifest("ledger"), token=token, persons_own=own, admins=admins)
+                assert "acct" not in text and "u-1" not in text and "k-1" not in text
+                assert ";" not in text and " - " not in text and text.startswith("Ledger ")
+
+
+def test_an_installations_token_keeps_its_own_remedies(monkeypatch, tmp_path):
+    """A GitHub installation's token (its folder ``_app``) has remedies of
+    its own: the gateway answers today's sentence for it."""
+    from storage.identity import oauth_app_kinds
+    m = _bearer(monkeypatch, tmp_path, folder=oauth_app_kinds.APP_TOKEN_DIR)
+    cred, _ = _call({"type": "http", "url": "https://mcp.example.com/mcp"}, m, user_sub=None,
+                    task_scope="agent")
+    assert cred.refused == ""
+
+
+def test_the_sentence_survives_the_descriptor(monkeypatch, tmp_path):
+    m = _bearer(monkeypatch, tmp_path)
+    cred, _ = _call({"type": "http", "url": "https://mcp.example.com/mcp"}, m)
+    back = GatewayCredential.from_descriptor(cred.descriptor())
+    assert back.refused == cred.refused and back.refused
+    old = cred.descriptor()
+    old.pop("refused")
+    assert GatewayCredential.from_descriptor(old).refused == ""

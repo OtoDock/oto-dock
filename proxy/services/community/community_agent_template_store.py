@@ -14,7 +14,7 @@ the checks' own validator. This module ONLY parses + validates; it doesn't
 talk to the DB or filesystem outside of the template dir.
 
 New template kinds live in new folders so a released loader that does not
-know them drops them whole (COMMUNITY-AGENTS-REGISTRY.md "Compatibility"):
+know them drops them whole:
 ``apps/<slug>/`` (one shared app each) and ``user-apps/<slug>/`` (one per
 member) hold folder apps, ``checks/<name>/`` holds agent checks.
 """
@@ -22,13 +22,14 @@ member) hold folder apps, ``checks/<name>/`` holds agent checks.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from core.permission_modes import stored_mode
 from services.apps.slugs import APP_SLUG_RE
-from services.community import template_sig
+from services.community import catalog_trust, template_sig
 from services.mcp import outside_picks
 from services.scheduler import task_fields
 from storage import catalog_schema
@@ -132,7 +133,7 @@ BASELINE_FORMAT = 1
 
 @dataclass
 class AppItem:
-    """One template-shipped folder app (APPS.md "Blueprints and templates"):
+    """One template-shipped folder app:
     ``apps/<slug>/`` is imported once as the agent's shared app,
     ``user-apps/<slug>/`` once per member. ``requires.mcps`` of its manifest
     join the template's MCP requirements so the installer's cascade assigns
@@ -160,12 +161,20 @@ class AppItem:
     roles: list[str] | None = None
     blueprint: dict = field(default_factory=dict)
     app_json_masked_sha: str = ""
+    # A named app (``apps.json``): the catalog entry it comes from and that
+    # entry's release; both "" for an app the template carries.
+    entry: str = ""
+    version: str = ""
+    floor: str = ""
+    # ``GUIDE.md``, the guide the app brings for the agent (``app_guide``):
+    # read from the folder, never stored in a record.
+    guide: str = ""
 
 
 @dataclass
 class CheckItem:
     """One template-shipped agent check (``checks/<name>/check.json`` and,
-    when the document names one, its script beside it; CHECKS.md). The
+    when the document names one, its script beside it). The
     document is validated at load with the checks' own validator, so a bad
     check fails the template before any state exists. Hashes are the
     checks' own (``doc_sha256`` over the canonical document, ``script_sha256``
@@ -203,9 +212,12 @@ class SkillPackageRequirement:
     """One standalone community skill package the template needs
     (``skills.json`` → ``required[]``). ``skills`` selects ids within the
     package; empty = all of the package's skills default-on — mirroring
-    ``McpRequirement.skills`` for MCP-bundled skills."""
+    ``McpRequirement.skills`` for MCP-bundled skills. ``version``: the
+    lowest version of the package the agent needs (MAJOR.MINOR.PATCH), None
+    when the template names none."""
     name: str
     skills: list[str] = field(default_factory=list)
+    version: str | None = None
 
 
 @dataclass
@@ -275,19 +287,26 @@ class CommunityAgentTemplate:
     # ignore the field (their loader drops unknown keys), so a "none"
     # template installs there with the old behavior.
     core_mcps: str = "all"
+    # The catalog's check of the download this template came from
+    # (``community_agents_catalog.fetch_template``): never stored in a
+    # record, None for any template read another way.
+    checked: catalog_trust.Checked | None = None
 
 
 # ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
 
-def load_template_from_dir(template_dir: Path) -> CommunityAgentTemplate:
+def load_template_from_dir(template_dir: Path, *, entries: Path | None = None) -> CommunityAgentTemplate:
     """Parse, validate, and return one template.
 
     Required files: ``agent.json``, the persona (``agent.md``, or its pre-1.4
     name ``prompt.md`` — ``agent.md`` wins when both exist), ``mcps.json``,
     ``README.md``. Optional: ``tasks.json``, ``triggers.json``,
-    ``notifications.json``, ``skills.json``, ``setup.md``, ``user-setup.md``, ``context/``.
+    ``notifications.json``, ``skills.json``, ``apps.json``, ``setup.md``,
+    ``user-setup.md``, ``context/``. ``entries``: the folder that holds the
+    catalog's app entries by name (the catalog's ``apps/``), where each app
+    ``apps.json`` names is read from and checked against its pin.
 
     Raises ``TemplateValidationError`` on any schema violation.
     """
@@ -319,12 +338,15 @@ def load_template_from_dir(template_dir: Path) -> CommunityAgentTemplate:
         if user_setup_path.is_file() else None
     )
 
+    # A file beneath a ``.git`` part is never a context file: the install and
+    # the update write each one into the agent's folder.
+    from services import path_roles
     context_dir = template_dir / "context"
     context_files: dict[str, str] = {}
     if context_dir.is_dir():
         for p in context_dir.rglob("*"):
-            if p.is_file() and p.suffix.lower() in {".md", ".txt", ".markdown"}:
-                rel = p.relative_to(template_dir).as_posix()
+            rel = p.relative_to(template_dir).as_posix()
+            if p.is_file() and p.suffix.lower() in {".md", ".txt", ".markdown"} and not path_roles.git_part(rel):
                 context_files[rel] = p.read_text(encoding="utf-8")
 
     raw_default_scope = agent_json.get("default_scope") or "user"
@@ -345,6 +367,10 @@ def load_template_from_dir(template_dir: Path) -> CommunityAgentTemplate:
     apps = _discover_apps(
         template_dir, document, collaborative=collaborative, default_scope=raw_default_scope,
     )
+    apps += _named_apps(document, entries, collaborative=collaborative, default_scope=raw_default_scope,
+                        taken={a.slug for a in apps})
+    if len(apps) > _MAX_APPS:
+        raise TemplateValidationError(f"at most {_MAX_APPS} apps per template")
     known = {m.name for m in mcps}
     for item in apps:
         for name in item.requires_mcps:
@@ -396,7 +422,7 @@ def _checked_document(template_dir: Path) -> dict[str, Any]:
         schema = catalog_schema.load_schema(catalog_schema.TEMPLATE_SCHEMA)
     except (OSError, ValueError) as exc:
         raise TemplateValidationError(
-            f"the platform's template schema ({catalog_schema.TEMPLATE_SCHEMA}) cannot be read: {exc}"
+            f"the platform's template schema, {catalog_schema.TEMPLATE_SCHEMA}, cannot be read: {exc}"
         ) from exc
     document, problems = catalog_schema.template_document(template_dir, schema, template_sig.read_file)
     if not problems:
@@ -404,6 +430,51 @@ def _checked_document(template_dir: Path) -> dict[str, Any]:
     if problems:
         raise TemplateValidationError(problems)
     return document
+
+
+@dataclass
+class AppEntry:
+    """An app of the community catalog on its own (``apps/<entry>/``): the
+    catalog's words for it (``entry.json``) and the app, read from ``app/``
+    as a template's app is. ``kind`` is the item's visibility."""
+    slug: str
+    version: str
+    kind: str
+    item: AppItem
+    summary: str = ""
+    platform_min_version: str = ""
+
+
+def load_app_entry(folder: Path) -> AppEntry:
+    """Parse and validate one app entry's folder, every schema finding raised
+    at once; the app's folder is walked and hashed as a template's app is
+    (``_read_app_item``), so its signature is the one a template that names it
+    pins."""
+    if not folder.is_dir() or folder.is_symlink():
+        raise TemplateValidationError(f"App entry not found: {folder.name}")
+    try:
+        schema = catalog_schema.load_schema(catalog_schema.TEMPLATE_SCHEMA)
+    except (OSError, ValueError) as exc:
+        raise TemplateValidationError(
+            f"the platform's template schema, {catalog_schema.TEMPLATE_SCHEMA}, cannot be read: {exc}"
+        ) from exc
+    document, problems = catalog_schema.app_entry_document(folder, schema, template_sig.read_file)
+    if not problems:
+        problems = catalog_schema.app_entry_problems(document, schema)
+    if problems:
+        raise TemplateValidationError(problems)
+    entry = document["entry.json"]
+    slug = str(entry["slug"])
+    if slug != folder.name:
+        raise TemplateValidationError(f"entry.json: slug: must be the folder's name, {folder.name!r}")
+    app_dir = folder / "app"
+    if app_dir.is_symlink() or not app_dir.is_dir():
+        raise TemplateValidationError("app: the app's folder is missing")
+    item = _read_app_item(app_dir, "app", str(entry["kind"]), document["app/app.json"],
+                          document.get("app/blueprint.json") or {}, slug=slug)
+    return AppEntry(slug=slug, version=str(entry["version"]), kind=str(entry["kind"]), item=item,
+                    summary=str(entry.get("summary") or ""),
+                    platform_min_version=str(entry.get("platform_min_version") or ""))
 
 
 # ---------------------------------------------------------------------------
@@ -426,17 +497,19 @@ def template_to_persistable_dict(template: CommunityAgentTemplate, *,
     ``agent_store.create_agent``.
 
     Two readers. ``on_user_added_to_agent`` re-seeds a later member from
-    ``slug`` / ``version``, the item lists, the dashboards' metadata, the
-    per-user apps and ``default_for_new_users``. The template updater
+    ``slug`` / ``version``, the item lists, the dashboards' metadata and
+    ``default_for_new_users``. The template updater
     compares the installed pieces against ``baseline`` — SHA-256 of every
     text the install wrote, taken over the SUBSTITUTED content where
     substitution applies (which is why ``agent_slug`` is needed; without
     it the baseline is left out), and of every seeded item's projection
     (``baseline_format`` names the projection so a later platform can read
     an older record). The persona, the context files and the setup guides
-    themselves live on disk; the apps' seed source under
-    ``config/community/``; the checks in ``config/checks/``. ``consent`` is
-    the installer's slot (COMMUNITY-AGENTS-REGISTRY.md "Consent").
+    themselves live on disk; the checks in ``config/checks/``. ``consent``
+    is the installer's consent to the checks. The template's apps are not
+    here: each is a record of the agent's catalog apps
+    (``services/community/catalog_apps.py``), its stored copy under
+    ``config/community/``.
     """
     out: dict[str, Any] = {
         "slug": template.slug,
@@ -453,16 +526,17 @@ def template_to_persistable_dict(template: CommunityAgentTemplate, *,
         "dashboards": [_dashboard_to_dict(d) for d in template.dashboards],
         "default_for_new_users": dict(template.default_for_new_users),
         "baseline_format": BASELINE_FORMAT,
-        "apps": [_app_to_dict(a) for a in template.apps if a.visibility == "agent"],
-        "user_apps": [_app_to_dict(a) for a in template.apps if a.visibility == "user"],
         "checks": [_check_to_dict(c) for c in template.checks],
-        "consent": {"apps": {}, "checks": {}},
+        "consent": {"checks": {}},
         # The MCPs and skill packages the installed version required: an
         # update cascades only what the new version adds, so one a manager
         # disabled since stays disabled.
         "mcps": [{"name": m.name, "min_version": m.min_version, "skills": list(m.skills)}
                  for m in template.mcps],
-        "skill_packages": [{"name": p.name, "skills": list(p.skills)} for p in template.skill_packages],
+        # A package's version only when the template names one, so a record
+        # written before the field compares equal where nothing changed.
+        "skill_packages": [{"name": p.name, "skills": list(p.skills), **({"version": p.version} if p.version else {})}
+                           for p in template.skill_packages],
         "tool_limits": [{"mcp": lim.mcp, "governs": lim.governs, "access": lim.access,
                          "functions": list(lim.functions)} for lim in template.tool_limits],
     }
@@ -472,8 +546,8 @@ def template_to_persistable_dict(template: CommunityAgentTemplate, *,
 
 
 def template_baseline(template: CommunityAgentTemplate, agent_slug: str) -> dict[str, Any]:
-    """The as-installed hashes an update compares against (D6 of the
-    lane's plan; ``BASELINE_FORMAT``)."""
+    """The as-installed hashes an update compares against
+    (``BASELINE_FORMAT``)."""
     sub = substitute_template_vars
     return {
         "persona": _sha(template.prompt_md),
@@ -537,14 +611,13 @@ def load_template_from_dict(data: dict[str, Any]) -> CommunityAgentTemplate:
         mcps=[McpRequirement(name=str(m.get("name", "")), min_version=m.get("min_version"),
                              skills=list(m.get("skills") or []))
               for m in data.get("mcps", []) if isinstance(m, dict) and m.get("name")],
-        skill_packages=[SkillPackageRequirement(name=str(p.get("name", "")), skills=list(p.get("skills") or []))
+        skill_packages=[SkillPackageRequirement(name=str(p.get("name", "")), skills=list(p.get("skills") or []),
+                                                version=str(p["version"]) if p.get("version") else None)
                         for p in data.get("skill_packages", []) if isinstance(p, dict) and p.get("name")],
         tasks=[_task_from_dict(t) for t in data.get("tasks", [])],
         triggers=[_trigger_from_dict(t) for t in data.get("triggers", [])],
         notifications=[_notification_from_dict(n) for n in data.get("notifications", [])],
         dashboards=[_dashboard_from_dict(d) for d in data.get("dashboards", [])],
-        apps=[_app_from_dict(a, "agent") for a in data.get("apps", [])]
-        + [_app_from_dict(a, "user") for a in data.get("user_apps", [])],
         checks=[_check_from_dict(c) for c in data.get("checks", [])],
         setup_md=None,
         context_files={},
@@ -554,7 +627,9 @@ def load_template_from_dict(data: dict[str, Any]) -> CommunityAgentTemplate:
     )
 
 
-def _app_to_dict(a: AppItem) -> dict[str, Any]:
+def app_item_to_dict(a: AppItem) -> dict[str, Any]:
+    """What an agent's record of a catalog app keeps of its item
+    (``storage/apps/db_catalog_apps.py``, ``item``)."""
     out: dict[str, Any] = {
         "slug": a.slug, "title": a.title, "tree_sha": a.tree_sha,
         "app_json_sha": a.app_json_sha, "app_json_masked_sha": a.app_json_masked_sha, "sig": a.sig,
@@ -568,10 +643,14 @@ def _app_to_dict(a: AppItem) -> dict[str, Any]:
                 for t in (a.blueprint or {}).get("triggers") or [] if isinstance(t, dict)]
     if triggers:
         out["triggers"] = triggers
+    if a.entry:
+        out.update(entry=a.entry, version=a.version)
     return out
 
 
-def _app_from_dict(a: dict[str, Any], visibility: str) -> AppItem:
+def app_item_from_dict(a: dict[str, Any], visibility: str) -> AppItem:
+    """The item of an agent's record of a catalog app; ``dir`` is None (the
+    stored copy is on disk)."""
     triggers = [t for t in (a.get("triggers") or []) if isinstance(t, dict)]
     return AppItem(
         slug=str(a.get("slug", "")), dir=None, visibility=visibility,
@@ -582,6 +661,7 @@ def _app_from_dict(a: dict[str, Any], visibility: str) -> AppItem:
         auto_create_for_new_users=bool(a.get("auto_create_for_new_users", True)),
         roles=a.get("roles"),
         blueprint={"triggers": triggers} if triggers else {},
+        entry=str(a.get("entry") or ""), version=str(a.get("version") or ""),
     )
 
 
@@ -621,7 +701,7 @@ def _dashboard_from_dict(d: dict[str, Any]) -> DashboardItem:
 
 
 def available_visibilities(collaborative: bool, default_scope: str) -> set[str]:
-    """The pin visibilities a MODE offers (VISIBILITY-MODES.md) — the
+    """The pin visibilities a MODE offers — the
     template's at load, the installed agent's at every later seed."""
     if collaborative:
         return {"user", "agent"}
@@ -659,7 +739,7 @@ def _discover_apps(template_dir: Path, document: dict[str, Any], *, collaborativ
             if visibility not in available:
                 raise TemplateValidationError(
                     f"{label}: a {'per-user' if visibility == 'user' else 'shared'} app is not "
-                    f"offered by this template's mode (offers: {', '.join(sorted(available))})")
+                    f"offered by this template's mode, which offers {', '.join(sorted(available))}")
             blueprint = document.get(f"{label}/{template_sig.BLUEPRINT_DOC}") or {}
             out.append(_read_app_item(d, label, visibility, doc, blueprint))
             if len(out) > _MAX_APPS:
@@ -667,9 +747,62 @@ def _discover_apps(template_dir: Path, document: dict[str, Any], *, collaborativ
     return out
 
 
-def _read_app_item(d: Path, label: str, visibility: str, doc: dict, blueprint: dict) -> AppItem:
-    from services.apps import releases
-    _check_blueprint_triggers(doc, blueprint, label, d.name)
+NAMED_CHANGED = "The app {name} changed in the catalog since this template was published. Try again later."
+
+
+def named_entry_names(template_dir: Path) -> list[str]:
+    """The catalog entries a template's ``apps.json`` names, read before the
+    template is validated so they can be fetched beside it; a name that is no
+    entry's name is left out (the loader refuses the file whole)."""
+    try:
+        doc = json.loads(template_sig.read_file(template_dir, "apps.json") or "{}")
+    except (OSError, ValueError):
+        return []
+    pins = doc.get("required") if isinstance(doc, dict) else None
+    names = [str(p.get("name")) for p in pins or [] if isinstance(p, dict) and isinstance(p.get("name"), str)]
+    return [n for n in dict.fromkeys(names) if APP_SLUG_RE.fullmatch(n)]
+
+
+def _named_apps(document: dict[str, Any], entries: Path | None, *, collaborative: bool, default_scope: str,
+                taken: set[str]) -> list[AppItem]:
+    """The apps ``apps.json`` names, each read from its entry's folder under
+    ``entries`` and held to its pin: an entry that is missing, or whose
+    release, kind or signature is not the pinned one, refuses the template.
+    The slug on the agent is the pin's ``slug``, else the entry's name; one
+    namespace with the carried apps, each kind only where the mode offers
+    it."""
+    pins = (document.get("apps.json") or {}).get("required") or []
+    available = available_visibilities(collaborative, default_scope)
+    out: list[AppItem] = []
+    for pin in pins:
+        name = str(pin["name"])
+        slug = str(pin.get("slug") or name)
+        folder = entries / name if entries is not None else None
+        if folder is None or not folder.is_dir():
+            raise TemplateValidationError(NAMED_CHANGED.format(name=name))
+        loaded = load_app_entry(folder)
+        if (loaded.version, loaded.kind, loaded.item.sig) != (str(pin["version"]), str(pin["kind"]), str(pin["sig"])):
+            raise TemplateValidationError(NAMED_CHANGED.format(name=name))
+        if slug in taken:
+            raise TemplateValidationError(f"apps.json: {slug}: the slug is used by another app of this template")
+        if loaded.kind not in available:
+            raise TemplateValidationError(
+                f"apps.json: {name}: a {'per-user' if loaded.kind == 'user' else 'shared'} app is not "
+                f"offered by this template's mode, which offers {', '.join(sorted(available))}")
+        taken.add(slug)
+        item = loaded.item
+        item.slug, item.entry, item.version, item.floor = slug, name, loaded.version, loaded.platform_min_version
+        out.append(item)
+    return out
+
+
+def _read_app_item(d: Path, label: str, visibility: str, doc: dict, blueprint: dict,
+                   slug: str = "") -> AppItem:
+    """One app folder as an item; ``slug`` is the app's when it is not the
+    folder's name (an entry's ``app/``)."""
+    from services.apps import app_guide, releases
+    slug = slug or d.name
+    _check_blueprint_triggers(doc, blueprint, label, slug)
     names = [str(n) for n in ((doc.get("requires") or {}).get("mcps") or [])]
     # Every other file of the folder is read without following a link
     # (``template_sig.read_file``) for the hashed tree.
@@ -678,14 +811,18 @@ def _read_app_item(d: Path, label: str, visibility: str, doc: dict, blueprint: d
     except releases.ReleaseInvalid as e:
         raise TemplateValidationError(f"{label}: {e.reason}") from e
     if not any(rel == "client/index.html" for rel, _ in files):
-        raise TemplateValidationError(f"{label}: client/index.html is missing — the page every viewer opens")
+        raise TemplateValidationError(f"{label}: client/index.html is missing, the page every viewer opens")
     try:
         tree = template_sig.tree_sha(d, [rel for rel, _ in files])
     except OSError as exc:
-        raise TemplateValidationError(f"{label}: a file changed while it was read; it must be a regular file") from exc
+        raise TemplateValidationError(f"{label}: a file changed while it was read. It must be a regular file") from exc
+    try:
+        guide = app_guide.read_guide(d)
+    except app_guide.GuideRefused as exc:
+        raise TemplateValidationError(f"{label}: {exc}") from exc
     roles = blueprint.get("roles")
     return AppItem(
-        slug=d.name, dir=d.resolve(), requires_mcps=names, visibility=visibility,
+        slug=slug, dir=d.resolve(), requires_mcps=names, visibility=visibility,
         title=str(doc.get("title") or "").strip()[:80], tree_sha=tree,
         app_json_sha=template_sig.sha256_text(template_sig.canonical(doc)),
         app_json_masked_sha=template_sig.sha256_text(template_sig.canonical(template_sig.targets_masked(doc))),
@@ -693,7 +830,7 @@ def _read_app_item(d: Path, label: str, visibility: str, doc: dict, blueprint: d
         owner_approval=visibility == "user" and template_sig.needs_owner(doc),
         auto_create_for_new_users=bool(blueprint.get("auto_create_for_new_users", True)),
         roles=[str(r) for r in roles] if roles is not None else None,
-        blueprint=blueprint,
+        blueprint=blueprint, guide=guide,
     )
 
 
@@ -719,7 +856,7 @@ def _check_blueprint_triggers(doc: dict, blueprint: dict, label: str, app_slug: 
         if handler not in names:
             raise TemplateValidationError(
                 f"{label}/blueprint.json: trigger {slug!r} aims at {handler!r}, which is not one of the "
-                f"manifest's handlers.on_trigger ({', '.join(names) or 'none'})")
+                f"handlers in app.json's handlers.on_trigger: {', '.join(names) or 'none'}")
 
 
 def _discover_checks(template_dir: Path, document: dict[str, Any]) -> list[CheckItem]:
@@ -741,7 +878,7 @@ def _discover_checks(template_dir: Path, document: dict[str, Any]) -> list[Check
             raise TemplateValidationError(f"{label}: {e}") from e
         if clean["name"] != d.name:
             raise TemplateValidationError(
-                f"{label}: the document's name must be the folder's ({clean['name']!r})")
+                f"{label}: the document's name must be the folder's, {clean['name']!r}")
         script_name = (clean.get("script") or {}).get("run")
         script: str | None = None
         script_sha = ""
@@ -794,14 +931,14 @@ def _parse_dashboards_json(
         vis = str(raw.get("visibility") or "agent")
         if vis not in available:
             raise TemplateValidationError(
-                f"dashboards[{i}]: visibility {vis!r} is not offered by this "
-                f"template's mode (offers: {', '.join(sorted(available))})"
+                f"dashboards {i}: the visibility {vis!r} is not offered by this "
+                f"template's mode, which offers {', '.join(sorted(available))}"
             )
         file_name = str(raw["file"])
         file_path = template_dir / "dashboards" / file_name
         if not file_path.is_file():
             raise TemplateValidationError(
-                f"dashboards[{i}]: missing file dashboards/{file_name}"
+                f"dashboards {i}: the file dashboards/{file_name} is missing"
             )
         html = file_path.read_text(encoding="utf-8")
         if len(html.encode("utf-8", errors="ignore")) > _MAX_DASHBOARD_BYTES:
@@ -950,7 +1087,8 @@ def _parse_mcps_json(data: dict[str, Any]) -> list[McpRequirement]:
 
 def _parse_skills_json(data: dict[str, Any]) -> list[SkillPackageRequirement]:
     return [
-        SkillPackageRequirement(name=raw["name"], skills=[str(s) for s in raw.get("skills") or []])
+        SkillPackageRequirement(name=raw["name"], skills=[str(s) for s in raw.get("skills") or []],
+                                version=str(raw["version"]) if raw.get("version") else None)
         for raw in data.get("required") or []
     ]
 

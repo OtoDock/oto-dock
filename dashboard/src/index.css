@@ -29,7 +29,7 @@
 
 @layer base {
   * {
-    @apply border-border;
+    @apply border-default;
   }
   body {
     @apply bg-surface-page font-sans text-primary;
@@ -50,13 +50,12 @@
     height: 100vh;
     height: 100dvh;
   }
-  /* Composer bottom breathing room: 20px more than the old pb-3 (raised
-     +10px on operator request 2026-08-12), and never less than the
-     home-indicator inset on notched phones (viewport-fit=cover is set, so
-     env() is live). The Android shell's decorative 10dp moved here so
-     web/desktop get the same gap. The PresenceHalo canvas extends downward
-     by exactly this var so its glow ends at the viewport edge without
-     creating scrollable overflow. */
+  /* Composer bottom breathing room: 20px more than pb-3, and never less
+     than the home-indicator inset on notched phones (viewport-fit=cover is
+     set, so env() is live). The Android shell's decorative 10dp moved here
+     so web/desktop get the same gap. The PresenceHalo canvas extends
+     downward by exactly this var so its glow ends at the viewport edge
+     without creating scrollable overflow. */
   :root {
     --composer-pb: max(32px, calc(22px + env(safe-area-inset-bottom)));
   }
@@ -154,6 +153,10 @@
   .chat-older-in { animation: none; }
 }
 
+/* The class is on the page while a copy reads its text: the words' own
+   capitals, not the page's (lib/chat/cleanCopy.ts). */
+.copying * { text-transform: none !important; }
+
 /* A dialog that will not close (components/ui/Dialog.tsx): Escape or the
    app's Back on one that waits for its own buttons shakes it, within the
    placement's padding; under reduced motion a ring shows for the same time,
@@ -225,9 +228,23 @@
   .bg-surface-muted,
   .bg-surface-sunken,
   .bg-surface-chrome,
-  .bg-glass-fill,
-  .bg-p-surface {
+  .bg-glass-fill {
     outline: 1px solid CanvasText;
     outline-offset: -1px;
+  }
+  /* A button or a link on a fill that carries its text loses the fill, and
+     with it its edge: frame it too. Not the chosen segment, drawn in
+     Highlight with its own edge, and not a focused one: this rule is
+     unlayered, so it would replace the base focus ring. */
+  :is(button, a):is(.bg-action, .bg-status-danger-fill, .bg-accent-agent-fill):not([aria-pressed="true"]):not(:focus-visible) {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  /* A control's focus is a ring, a shadow the mode drops, or a border
+     colour it replaces. Unlayered, this outline beats a component's
+     outline-none, so every focused control shows where the focus is. */
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }

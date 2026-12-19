@@ -77,61 +77,25 @@ def build_session_env(
     elif user_sub:
         from storage import database as _env_db
         platform_role = (_env_db.get_user(user_sub) or {}).get("role") or ""
+    from core.session.session_state import get_session_security
+    if platform_role and getattr(get_session_security(session_id), "role_cap", ""):
+        # A session built below its person's role is a platform member there.
+        from auth import roles
+        platform_role = roles.MEMBER
     env["PROXY_URL"] = f"http://127.0.0.1:{config.PORT}"
     env["PROXY_API_KEY"] = create_session_token(session_id, agent_name, user_sub)
 
     # Prevent "nested session" detection in dev
     env.pop("CLAUDECODE", None)
 
-    # Belt-and-braces disable of Claude Code's built-in auto-memory
-    # subsystem. Paired with ``autoMemoryEnabled: false`` in the
-    # session ``settings.json`` (see ``core/layers/cli/config_dir.py``) and the
-    # session-start memory-dir wipe in ``core/layers/cli/config_dir.ensure_persistent_claude_dir``.
-    # Otodock memory-mcp is the single source of memory truth.
-    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-
-    # Pin/freeze the CLI version fleet-wide: disable Claude Code's auto-updater so
-    # an install can't drift off the platform pin (the platform reconciles the
-    # pinned version). Belt-and-braces with ``autoUpdates: false`` in settings.json
-    # (core/layers/cli/config_dir.py). See VERSIONS.md.
-    env["DISABLE_AUTOUPDATER"] = "1"
-
-    # The platform is the only skill SOURCE: keep
-    # Claude Code's own bundled skills/workflows out of platform sessions —
-    # they ship outside our install/approval/version-pinning. Platform skills
-    # arrive via .claude/skills/ (skills_materializer). Mirrored on satellite
-    # CLI spawns (cli_session/pty_session).
-    env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
-
-    # Claude Code 2.1.219 made subagents spawn NESTED subagents (depth 3) by
-    # default. Depth-2+ agents are invisible to the platform (stream-json only
-    # surfaces them under --forward-subagent-text, which we don't pass) — so
-    # they'd burn tokens with no badge/widget/task accounting. Freeze at depth
-    # 1 (the pre-2.1.219 behavior) until nested visibility lands (ROADMAP:
-    # "Proxy core: sessions, engines and admission").
-    env["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] = "1"
-
-    # Claude Code 2.1.233 removed the Todo/Task tools (TodoWrite,
-    # TaskCreate/Get/Update/List) on Opus 4.8 / Sonnet 5 / Fable 5 and newer —
-    # but the dashboard's live todo checklist is fed by their TODO_UPDATE
-    # frames (cli/translator → stream_pump → messageBlocks), so the platform
-    # opts back in. Mirrored on satellite CLI spawns (cli_session/pty_session).
-    env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
-
-    # Claude Code offers an ``advisor`` tool on a claude.ai login (a remote
-    # flag, on in every T1 session): a second model call the result frame
-    # does not count (its usage names web search and fetch only), so the
-    # platform could neither meter nor show it. Off until it can. Mirrored on
-    # satellite CLI spawns (cli_session/pty_session).
-    env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
-
-    # Claude Code connects its stdio tools a few at a time (3 by default) and
-    # holds the first turn until all are connected. A stand-in answers in
-    # milliseconds, but a program that really starts (nothing saved: the
-    # first session after an update, a call's first) takes a second or more:
-    # twice the cores, 3 to 16, start together. Mirrored on satellite CLI
-    # spawns (cli_session/pty_session); a stand-in's fingerprint leaves it out.
-    env["MCP_SERVER_CONNECTION_BATCH_SIZE"] = str(min(16, max(3, 2 * (os.cpu_count() or 1))))
+    # The flags every Claude Code spawn sets (auto memory, the updater, the
+    # bundled skills and the advisor tool off, nested sub-agents at depth 1,
+    # the todo tools on, the tools' connection window): one copy with the
+    # satellite's spawns. Paired with the session's settings.json
+    # (core/layers/cli/config_dir.py).
+    from core.layers.cli.cli_start_settings import spawn_env
+    from core.layers.codex.codex_start_settings import root_bash
+    env.update(spawn_env(root_bash()))
 
     # Standard OTO_* platform env vars (incl. OTO_SESSION_ID) — community MCPs
     # read these for scope-aware paths without per-manifest declarations.
@@ -166,6 +130,9 @@ def build_session_env(
         external_verified=bool(getattr(ext_ctx, "external_verified", False)) if is_external else False,
         wrapup=bool(getattr(ext_ctx, "wrapup", "")),
         wrapup_person=bool(getattr(ext_ctx, "wrapup_home", "")),
+        # The builders read the word off the event loop and pass it in the
+        # credential environment; a spawn here reads nothing.
+        persona_parts=(credential_env or {}).get("OTO_PERSONA_PARTS", ""),
     ))
 
     # Per-user/infra MCP credentials from credential_resolver +

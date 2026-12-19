@@ -1,4 +1,4 @@
-"""The engine descriptor's contract (engine-contract lane, phase 2).
+"""The engine descriptor's contract.
 
 Registration-time invariants every registered layer must satisfy, so a
 fourth engine that declares itself wrong fails CI instead of the field:
@@ -93,8 +93,8 @@ def test_to_dict_carries_the_groups_and_keeps_the_flat_contract():
 
 
 def test_descriptor_built_with_flat_fields_alone_still_constructs():
-    # The remote layer's synthetic descriptor (until phase 4) passes only the
-    # flat fields; every group must default.
+    # The remote layer's synthetic descriptor passes only the flat fields;
+    # every group must default.
     caps = LayerCapabilities(name="remote", display_name="Remote Execution")
     assert caps.runtime.has_os_process is False
     assert caps.model_policy.default_model == ""
@@ -106,7 +106,7 @@ def test_engine_name_is_the_declared_short_name():
     assert names == {"claude", "codex", "direct"}
 
 
-# --- auth (phase 3a) ---------------------------------------------------------
+# --- auth --------------------------------------------------------------------
 
 def test_auth_types_are_the_storage_vocabulary():
     # ``execution_layer_subscriptions.auth_type`` takes exactly these values;
@@ -128,10 +128,10 @@ def test_an_engine_with_a_login_names_its_vendor_and_account():
             assert caps.identity.account_label, path
 
 
-# The two login SHAPES the dashboard renders (engine-contract phase 5): a
-# popup whose page shows a code the user pastes back, or a verification URL
-# plus a one-time code the page polls on. The value names the UI, not the
-# grant; the vendor routes stay bound by vendor_id.
+# The two login SHAPES the dashboard renders: a popup whose page shows a
+# code the user pastes back, or a verification URL plus a one-time code the
+# page polls on. The value names the UI, not the grant; the vendor routes
+# stay bound by vendor_id.
 _OAUTH_FLOWS = {"code_paste", "device_code"}
 
 
@@ -145,7 +145,7 @@ def test_oauth_flow_is_declared_exactly_when_the_engine_has_a_login():
         assert caps.to_dict()["auth"]["oauth_flow"] == caps.auth.oauth_flow
 
 
-# --- the credential file (phase 3c-i) ---------------------------------------
+# --- the credential file ----------------------------------------------------
 
 # The two rows a released satellite clamps on
 # (satellite/sessions/session_manager.py credentials_update: kind ∈ {claude,
@@ -279,7 +279,7 @@ def test_the_credential_adapter_matches_the_declaration():
             cls.credential_file_from_env is not ExecutionLayer.credential_file_from_env), path
 
 
-# --- usage (phase 3b) --------------------------------------------------------
+# --- usage -------------------------------------------------------------------
 
 def test_declared_windows_have_distinct_keys_and_a_quota_window():
     # The drain order reads the account's quota windows (the soonest reset
@@ -343,10 +343,10 @@ def test_account_label_is_tolerant_of_an_unknown_engine():
 
 
 # ---------------------------------------------------------------------------
-# Effort per provider (engine-contract phase 5e): every providers[] entry says
-# which platform levels its API takes and which of them a model row's flag
-# gates, so the dashboard's effort ladder and the admin xhigh checkbox read a
-# declaration instead of a provider name.
+# Effort per provider: every providers[] entry says which platform levels its
+# API takes and which of them a model row's flag gates, so the dashboard's
+# effort ladder and the admin xhigh checkbox read a declaration instead of a
+# provider name.
 # ---------------------------------------------------------------------------
 
 _PROVIDER_KEYS = {"id", "label", "requires_key", "effort_scale", "effort_per_model",
@@ -446,9 +446,9 @@ def test_effort_per_model_names_a_flag_the_rows_carry():
 
 
 # ---------------------------------------------------------------------------
-# The config dir, the interactive resume, the binary and the pin (phase 6):
-# the last three places shared code branched on an engine id became layer
-# methods; each is bound to the declaration below.
+# The config dir, the interactive resume, the binary and the pin: the last
+# three places shared code branched on an engine id became layer methods;
+# each is bound to the declaration below.
 # ---------------------------------------------------------------------------
 
 def test_the_config_dir_builder_matches_the_declaration(monkeypatch):
@@ -566,6 +566,35 @@ def test_the_installer_toolchain_defaults_mirror_the_pins():
     assert all("--allow-scripts=pnpm " in line for line in sh_pnpm + ps1_pnpm), (sh_pnpm, ps1_pnpm)
 
 
+def test_the_download_hashes_mirror_their_rows():
+    # A download the installers run or install is checked against a row
+    # "<version>:<sha256>" (VERSIONS.md "Checked downloads"); the scripts
+    # carry each row as a default, as the image's build reads them before
+    # VERSIONS.md is in. A version that moved without its hashes fails here.
+    import re
+
+    import config as app_config
+    from tests._paths import REPO_ROOT
+    sh = (REPO_ROOT / "scripts" / "install-baseline-tools.sh").read_text(encoding="utf-8")
+    ps1 = (REPO_ROOT / "scripts" / "install-baseline-tools.ps1").read_text(encoding="utf-8")
+    rows = {"BUN_SHA256_LINUX_X64": ("BUN_VERSION", sh), "BUN_SHA256_LINUX_X64_BASELINE": ("BUN_VERSION", sh),
+            "BUN_SHA256_LINUX_AARCH64": ("BUN_VERSION", sh), "UV_SHA256_WINDOWS_X86_64": ("UV_VERSION", ps1),
+            "UV_SHA256_WINDOWS_AARCH64": ("UV_VERSION", ps1),
+            "HOMEBREW_INSTALL_SHA256": ("HOMEBREW_INSTALL_COMMIT", sh)}
+    for key, (version_key, script) in rows.items():
+        row = app_config._read_pinned_version(key)
+        version, _, sha = row.partition(":")
+        assert version == app_config._read_pinned_version(version_key) and re.fullmatch(r"[0-9a-f]{64}", sha), key
+        defaults = re.findall(rf"\b{key}:-([^}}]+)\}}", script) + re.findall(
+            rf"if \(\$env:{key}\) \{{ \$env:{key} \}} else \{{ '([^']+)' \}}", script)
+        assert defaults == [row], (key, defaults, row)
+    commit = app_config._read_pinned_version("HOMEBREW_INSTALL_COMMIT")
+    assert re.findall(r'^HOMEBREW_INSTALL_COMMIT="\$\{HOMEBREW_INSTALL_COMMIT:-([0-9a-f]{40})\}"$', sh, re.M) == [commit]
+    pipx = app_config._read_pinned_version("PIPX_VERSION")
+    assert re.findall(r"^\$PipxVersion = if \(\$env:PIPX_VERSION\) \{ \$env:PIPX_VERSION \} else \{ '([^']+)' \}$",
+                      ps1, re.M) == [pipx]
+
+
 def test_the_image_defaults_mirror_the_pins():
     # A bare `docker build` or `docker compose up` (no scripts/versions.sh in
     # front) takes the Dockerfile ARG and compose literal defaults, and T1
@@ -580,7 +609,8 @@ def test_the_image_defaults_mirror_the_pins():
     node_image = app_config._read_pinned_version("NODE_IMAGE")
     postgres_image = app_config._read_pinned_version("POSTGRES_IMAGE")
     assert python_image and node_image and postgres_image
-    for rel in ("proxy/Dockerfile", "phone/Dockerfile", "mcps/custom/file-tools-mcp/Dockerfile"):
+    for rel in ("proxy/Dockerfile", "phone/Dockerfile", "mcps/custom/file-tools-mcp/Dockerfile",
+                "render-browser/Dockerfile"):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert re.findall(r"^ARG PYTHON_IMAGE=(\S+)$", text, re.MULTILINE) == [python_image], rel
     proxy = (REPO_ROOT / "proxy" / "Dockerfile").read_text(encoding="utf-8")
@@ -645,7 +675,7 @@ def test_resumes_interactive_answers_the_flag_unless_the_engine_resumes_by_a_han
     assert codex.resumes_interactive(_cfg(resume_handle="tid")) is True
 
 
-# --- core-seams phase 2: the tool vocabulary, the provider kinds, the modes --
+# --- the tool vocabulary, the provider kinds, the modes --
 
 def test_every_declared_native_tool_name_maps_into_its_role():
     """``behaviour.tools`` is the engine's native vocabulary by role; each name
@@ -809,3 +839,18 @@ def test_what_the_live_layer_may_ask_each_engine_for():
         assert not caps.behaviour.supports_background_commands or caps.behaviour.supports_bash
         for key in ("supports_background_commands", "supports_step_descriptions"):
             assert key in caps.to_dict()["behaviour"]
+
+
+def test_only_an_engine_that_hands_a_tools_sound_on_names_its_line():
+    """The listen hook's ``forward`` is the engine's: Codex's script line,
+    measured offline (the block handed to ``audio()``, the closing text read,
+    the picture handed to ``image()``, a printed result going as text).
+    Claude Code saves a tool's audio block to a file and Direct LLM turns it
+    into text, so both leave it unset and the hook answers no there."""
+    lines = {path: layer.capabilities.behaviour.tool_sound_forward for path, layer in get_all_layers().items()}
+    assert {path for path, line in lines.items() if line} == {"codex-cli"}
+    assert lines["codex-cli"] == (
+        "In your script hand it on with audio(r.content[0]) and read this text with "
+        "text(r.content[r.content.length - 1].text); never print r itself. "
+        "With frames, hand the picture on with image(r.content[1]).")
+    assert "tool_sound_forward" not in LayerCapabilities("d", "D").to_dict()["behaviour"]

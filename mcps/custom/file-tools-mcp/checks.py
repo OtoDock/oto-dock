@@ -928,7 +928,9 @@ def copy_workbook(path: str, work: str) -> tuple[str, dict[str, int], list[str]]
     copy = os.path.join(folder, WORKBOOK_COPY_STEM + Path(path).suffix.lower())
     with shared.safe_open_read(path) as src, open(copy, "wb") as dst:
         safe_fs.copy_fd(src, dst, max_size=CHECK_MAX_FILE_BYTES)
-    book = openpyxl.load_workbook(copy)
+    # outside_parts names the links from the package: openpyxl need not
+    # read them, and cannot open a DDE link's part as Excel writes it.
+    book = openpyxl.load_workbook(copy, keep_links=False)
     try:
         return copy, computed.formula_counts(book), computed.outside_reads(book, computed.outside_parts(copy))
     finally:

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from core.session import session_kind
 from services.mcp import tool_envs
 from services.mcp.mcp_manifest_store import get_agent_mcps_all_placements
 from services.mcp.mcp_manifest_types import McpManifest
@@ -73,9 +74,9 @@ class KindRule:
     denied: frozenset[str]
     reason: str
     admitted: frozenset[str] = frozenset()
-    #: A session anyone may dial (the agent's own line): its prompt carries
-    #: none of the agent's own records, no Notebook and no memory, it runs
-    #: from a scratch engine home, and the agent's memory is shut to it.
+    #: A session anyone may dial (the agent's own line): it runs from a
+    #: scratch engine home, and the engine state of the agent's other
+    #: sessions is shut to it.
     open_line: bool = False
 
 
@@ -100,17 +101,19 @@ def wrapup_rule(*, person: bool) -> KindRule:
 
 
 #: The management tools a route on the agent's own line may tick, one by
-#: one (placing calls, a machine's controls and the agent's memory never:
-#: anyone who dials acts as the agent).
-AGENT_LINE_TICKABLE = EXTERNAL_DENIED_MCPS - {"phone-mcp", "memory-mcp"}
+#: one: never placing calls, a machine's controls or the conversations tool,
+#: and the agent's memory is no tick, it is always on the line.
+AGENT_LINE_TICKABLE = EXTERNAL_DENIED_MCPS - {"phone-mcp", "memory-mcp", CONVERSATIONS_MCP}
 
 
 def agent_line_rule(ticks) -> KindRule:
     """The agent's own phone line: a caller runs as the agent itself, with
-    the management tools off but those the route ticks."""
+    the agent's memory, and with the management tools off but those the
+    route ticks. Only a tool ``AGENT_LINE_TICKABLE`` names opens, so the
+    conversations tool stays off whatever a stored row names."""
     opened = frozenset(ticks or ()) & AGENT_LINE_TICKABLE
     return KindRule(
-        denied=(EXTERNAL_DENIED_MCPS | {CONVERSATIONS_MCP} | MACHINE_CONTROL_MCPS) - opened,
+        denied=((EXTERNAL_DENIED_MCPS - {"memory-mcp"}) | MACHINE_CONTROL_MCPS) - opened,
         reason="Not available on this phone line",
         open_line=True,
     )
@@ -134,6 +137,10 @@ def note_open_exits(names) -> None:
 def note_open_exit(name: str, is_open: bool) -> None:
     global _open_exits
     _open_exits = (_open_exits | {name}) if is_open else (_open_exits - {name})
+
+
+def has_open_exit(name: str) -> bool:
+    return name in _open_exits
 
 
 def session_exclusion_reason(
@@ -299,9 +306,12 @@ def _exclusion_contexts(phone_mode: bool, task_mode: bool, interactive_local: bo
 
 def _prompt_contexts(context: str, shared_chat: bool) -> set[str]:
     """The contexts a prompt-side filter matches: the session's kind word
+    (a meeting's with ``task`` beside it, as its config build matches both)
     and, for a session that is not the person's own chat, ``shared_chat``
     (the same set the config build matched, so the two agree)."""
     contexts = {context} if context else set()
+    if context == session_kind.MEETING.name:
+        contexts.add(session_kind.TASK.name)
     if shared_chat:
         contexts.add(SHARED_CHAT_CONTEXT)
     return contexts

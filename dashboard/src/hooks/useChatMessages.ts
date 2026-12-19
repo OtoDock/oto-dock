@@ -2,11 +2,13 @@ import { useState, useRef, useCallback, useEffect } from 'react'
 import type { MutableRefObject } from 'react'
 import type { DisplayMessage, MessageBlock } from '../components/chat/types'
 import { dbMessagesToDisplay, withPlanRows } from '../lib/messageBlocks'
+import { carryRenderKeys } from '../lib/chat/storedBubbles'
 import { endedDelegations } from '../lib/chat/delegateRows'
 import { markRunningBackground, NO_RUNNING_BACKGROUND, runningFor, withRunningInView, type RunningBackground, type RunningKind } from '../lib/chat/runningBackground'
 import { fetchOlderMessages } from '../api/chats'
 import { WIRE, type DbMessageRow, type DbPlanRow } from '../api/wireEvents'
 import { BG_COMMAND_BLOCK } from '../lib/kinds/block'
+import { liveBubbleId } from '../lib/chat/liveBubbleId'
 
 /** How a request for an older page settled: rows `landed`; `nothing` came
  *  (an empty page, a failure, no history to page); or the request is
@@ -59,6 +61,9 @@ export function useChatMessages(args: {
   const windowRef = useRef<{ chatId: string | null; epoch: number }>({ chatId: null, epoch: 0 })
   const [hasMoreOlder, setHasMoreOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  // The window's count as the list renders it: a page asked for in one
+  // window and an oldest bubble changed in another are told apart.
+  const [windowEpoch, setWindowEpoch] = useState(0)
   const currentMsgRef = useRef<DisplayMessage | null>(null)
   // The nudge of a background review the chat's socket took between turns
   // (its row is stored, then the frame, then the review turn starts): the
@@ -105,6 +110,7 @@ export function useChatMessages(args: {
    *  chat's from here, and a page still loading for the last one is void. */
   const resetWindow = useCallback((chatId?: string | null) => {
     windowRef.current = { chatId: chatId ?? chatIdRef.current, epoch: windowRef.current.epoch + 1 }
+    setWindowEpoch(windowRef.current.epoch)
   }, [chatIdRef])
 
   /** The streaming bubble, when it is the last message of `prev`. */
@@ -127,15 +133,30 @@ export function useChatMessages(args: {
   // Seed the rendered view + pagination state from a REST snapshot (the rich-view
   // toggle) — the same paged contract as onChatHistory, so scroll-back lazy-loads
   // afterwards and nothing is capped.
-  const seedDbHistory = useCallback((rows: DbMessageRow[], hasMore: boolean) => {
-    resetWindow()
-    rawRowsRef.current = rows
-    oldestLoadedIdRef.current = rows.length ? rows[0].id : null
-    loadingOlderRef.current = false
-    setLoadingOlder(false)
-    setHasMoreOlder(hasMore)
-    const running = runningWithView(chatIdRef.current, rows)
-    setMessages(markRunningBackground(withPlanRows(dbMessagesToDisplay(rows, agents), planRowsRef.current), running))
+  // `merge`: the newest page read again (the rich view's nudge). Its rows go
+  // into the rows the view holds, by id, so the older pages scrolled in stay;
+  // a page that does not reach the rows held (a gap between them) seeds the
+  // window again, as a plain seed does.
+  const seedDbHistory = useCallback((rows: DbMessageRow[], hasMore: boolean, merge = false) => {
+    const held = rawRowsRef.current
+    const newestHeld = held.length ? held[held.length - 1].id : null
+    if (merge && newestHeld !== null && rows.length > 0 && rows[0].id <= newestHeld) {
+      const byId = new Map<number, DbMessageRow>()
+      for (const r of held) byId.set(r.id, r)
+      for (const r of rows) byId.set(r.id, r)
+      rawRowsRef.current = [...byId.values()].sort((a, b) => a.id - b.id)
+    } else {
+      resetWindow()
+      rawRowsRef.current = rows
+      oldestLoadedIdRef.current = rows.length ? rows[0].id : null
+      loadingOlderRef.current = false
+      setLoadingOlder(false)
+      setHasMoreOlder(hasMore)
+    }
+    const all = rawRowsRef.current
+    const running = runningWithView(chatIdRef.current, all)
+    const rebuilt = markRunningBackground(withPlanRows(dbMessagesToDisplay(all, agents), planRowsRef.current), running)
+    setMessages((prev) => carryRenderKeys(prev, rebuilt))
   }, [agents, resetWindow, runningWithView, chatIdRef])
 
   // Lazy scroll-back: fetch the next older page and re-render the DB portion from
@@ -159,7 +180,7 @@ export function useChatMessages(args: {
         setMessages((prev) => {
           const tail = prev.filter((m) => !m.id.startsWith('db-'))
           const rebuilt = withPlanRows(dbMessagesToDisplay(rawRowsRef.current, agents), planRowsRef.current)
-          return [...markRunningBackground(rebuilt, running), ...tail]
+          return carryRenderKeys(prev, [...markRunningBackground(rebuilt, running), ...tail])
         })
       }
       setHasMoreOlder(has_more)
@@ -192,18 +213,21 @@ export function useChatMessages(args: {
     })
   }, [])
 
-  // Drop every transient placeholder of `kind` from the streaming bubble
-  // (a transcode skeleton once the player or the failure arrives, a
-  // generation placeholder once the generation fails); the kind comes from
-  // the artifact table's `evicts` (lib/kinds/artifact.ts), null = nothing.
+  // Drop the newest transient placeholder of `kind` from the streaming
+  // bubble (a transcode skeleton once the player or the failure arrives, a
+  // generation placeholder once the gallery or the failure arrives), as the
+  // pump drops it from the turn's saved blocks, so a reload draws the same;
+  // the kind comes from the artifact table's `evicts` (lib/kinds/artifact.ts),
+  // null = nothing.
   const removePlaceholders = useCallback((kind: string | null) => {
     if (!kind) return
     setMessages((prev) => {
       const last = prev[prev.length - 1]
       if (!last || last.role !== 'assistant') return prev
-      const blocks = last.blocks.filter((b) => b.type !== kind)
-      if (blocks.length === last.blocks.length) return prev
-      return [...prev.slice(0, -1), { ...last, blocks }]
+      let at = last.blocks.length - 1
+      while (at >= 0 && last.blocks[at].type !== kind) at--
+      if (at < 0) return prev
+      return [...prev.slice(0, -1), { ...last, blocks: last.blocks.filter((_, i) => i !== at) }]
     })
   }, [])
 
@@ -230,7 +254,7 @@ export function useChatMessages(args: {
   }, [])
 
   const updateToolBlock = useCallback(
-    (toolId: string, updates: Partial<{ summary: string; status: 'running' | 'done' }>) => {
+    (toolId: string, updates: Partial<{ summary: string; status: 'running' | 'done'; isError: boolean; toolResult: string; resultSummary: string }>) => {
       setMessages((prev) => {
         // Search all messages (not just last) for the matching tool block
         let found = false
@@ -252,7 +276,7 @@ export function useChatMessages(args: {
 
   // Update tool block by name — find most recent running tool with matching name
   const updateToolBlockByName = useCallback(
-    (name: string, updates: Partial<{ summary: string; status: 'running' | 'done'; toolInput: unknown; toolResult: string; resultSummary: string }>) => {
+    (name: string, updates: Partial<{ summary: string; status: 'running' | 'done'; isError: boolean; toolInput: unknown; toolResult: string; resultSummary: string }>) => {
       setMessages((prev) => {
         // Search backwards through all messages for the most recent running tool
         let found = false
@@ -358,7 +382,7 @@ export function useChatMessages(args: {
     if (!currentMsgRef.current) {
       const speaker = meetingSpeakerRef.current
       const msg: DisplayMessage = {
-        id: `stream-${Date.now()}`,
+        id: liveBubbleId('stream'),
         role: 'assistant',
         blocks: [],
         createdAt: new Date().toISOString(),
@@ -377,7 +401,7 @@ export function useChatMessages(args: {
   return {
     messages, setMessages, currentMsgRef, reviewNudgeRef, historyHeldRef,
     rawRowsRef, planRowsRef, oldestLoadedIdRef, loadingOlderRef, resetWindow,
-    hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder,
+    hasMoreOlder, loadingOlder, setHasMoreOlder, setLoadingOlder, windowEpoch,
     seedDbHistory, loadOlder,
     appendBlock, removePlaceholders, appendToLastTextBlock,
     updateToolBlock, updateToolBlockByName, resolvePermission,

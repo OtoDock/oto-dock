@@ -24,6 +24,7 @@ from tests.fixtures.ws_dashboard_harness import (
     session_cookie,
     stub_dashboard_seams,
 )
+from tests.tasks._run_rows import set_status
 from ws import dashboard_chat_resume as resume
 
 
@@ -340,7 +341,7 @@ class TestRunningBackground:
                     "agents": [], "commands": [],
                     "delegates": [{"id": "dyn-lane1", "description": "long lane", "agent": slug}],
                 }
-                task_store.update_run("run-lane1", status="completed")
+                set_status("run-lane1", status="completed")
                 ws.client_send({"type": "resume_chat", "chat_id": cid})
                 assert "running" not in await _until(ws, "chat_history")
                 ws.client_send({"type": "close"})

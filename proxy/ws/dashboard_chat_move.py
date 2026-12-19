@@ -9,7 +9,8 @@ to a ``DashboardConnection`` (``ws/dashboard_dispatch.py`` keeps the calls):
   included, so a refusal is the only direct answer.
 - ``drive_refusal``: the lock's sentence for a frame that drives a chat
   whose live session sits on another person's computer (cached briefly:
-  every driving frame asks).
+  every driving frame asks). ``lock_refusal`` is the same answer for a
+  person with no socket (a press's route).
 - ``before_drive``: the lock, then the hand-over: a chat whose place the
   sender may not use moves to their default first, and the message waits
   in the chat's queue behind the move (the move holds the chat's claim).
@@ -20,6 +21,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -31,13 +33,14 @@ from storage.pg import run_db
 from ws import wire_events as wire
 
 if TYPE_CHECKING:
+    from auth.providers import UserContext
     from ws.dashboard_host import DashboardHost
 
 logger = logging.getLogger("otodock")
 
-# (chat id, sub) -> (monotonic time, sentence): the lock asked per frame.
+# (chat id, sub) -> (monotonic time, (sentence, may open)): the lock asked per frame.
 _LOCK_TTL_S = 2.0
-_lock_cache: dict[tuple[str, str], tuple[float, str]] = {}
+_lock_cache: dict[tuple[str, str], tuple[float, tuple[str, bool]]] = {}
 
 
 async def asker_of(conn: DashboardHost, agent: str) -> chat_move.Asker:
@@ -197,24 +200,52 @@ async def handle_move_chat(conn: DashboardHost, msg: dict) -> None:
 
 async def drive_refusal(conn: DashboardHost, chat_id: str | None) -> str:
     """The lock's sentence when this person may not drive ``chat_id`` now."""
-    sub = getattr(conn, "user_sub", "") or ""
+    return (await _lock_of(conn, chat_id))[0]
+
+
+async def lock_refusal(viewer: UserContext, chat_id: str | None) -> str:
+    """:func:`drive_refusal` for the person ``viewer``, with no socket."""
+    return (await _lock_for(viewer.sub or "", lambda: viewer, chat_id))[0]
+
+
+async def _lock_of(conn: DashboardHost, chat_id: str | None) -> tuple[str, bool]:
+    """:func:`_lock_for` for this connection's person."""
+    def viewer() -> UserContext:
+        return conn._viewer_context()
+
+    return await _lock_for(getattr(conn, "user_sub", "") or "", viewer, chat_id)
+
+
+async def _lock_for(sub: str, viewer_of: Callable[[], UserContext],
+                    chat_id: str | None) -> tuple[str, bool]:
+    """``(the lock's sentence, whether the person ``sub`` may open the
+    chat)``. The sentence names where the chat runs, so it is said only to
+    someone who may open it: anyone else gets "" here and the door's own rule
+    answers. ``viewer_of`` gives the person's context, read on a miss of the
+    cache only."""
     if not chat_id or not sub:
-        return ""
+        return "", True
     key = (chat_id, sub)
     hit = _lock_cache.get(key)
     now = time.monotonic()
     if hit is not None and now - hit[0] < _LOCK_TTL_S:
         return hit[1]
+    viewer = viewer_of()
 
-    def _job() -> str:
+    def _job() -> tuple[str, bool]:
+        from core.session import visibility
         chat = task_store.get_chat(chat_id)
-        return chat_move.lock_sentence(chat, sub) if chat else ""
+        if not chat:
+            return "", True
+        if not visibility.can_access_chat(viewer, chat):
+            return "", False
+        return chat_move.lock_sentence(chat, sub), True
 
-    sentence = await run_db(_job)
+    answer = await run_db(_job)
     if len(_lock_cache) > 4096:
         _lock_cache.clear()
-    _lock_cache[key] = (now, sentence)
-    return sentence
+    _lock_cache[key] = (now, answer)
+    return answer
 
 
 async def before_drive(conn: DashboardHost, chat_id: str | None) -> bool:
@@ -224,11 +255,11 @@ async def before_drive(conn: DashboardHost, chat_id: str | None) -> bool:
     waits in the chat's queue: the move holds the chat's claim)."""
     if not chat_id:
         return True
-    sentence = await drive_refusal(conn, chat_id)
+    sentence, may_open = await _lock_of(conn, chat_id)
     if sentence:
         await conn._send({"type": wire.ERROR, "message": sentence})
         return False
-    chat = await run_db(task_store.get_chat, chat_id)
+    chat = await run_db(task_store.get_chat, chat_id) if may_open else None
     if not chat:
         return True
     asker = await asker_of(conn, chat.get("agent") or "")

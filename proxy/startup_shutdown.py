@@ -14,60 +14,75 @@ from storage import database as task_store, pg as pg_pool
 
 logger = logging.getLogger("otodock")
 
-# Background tasks the lifespan owns — cancelled in ``_shutdown_cleanup`` so
-# their teardown never races the closed DB pool.
-_bg_tasks: list[asyncio.Task] = []
-
 # Hard-exit failsafe (armed as the LAST shutdown step): non-daemon threads —
 # asyncio's default-executor workers above all — are joined by the interpreter
 # AFTER uvicorn logs "Finished server process"; one blocked worker used to
 # hang every stop until docker's 10s SIGKILL (exit 137). Tests flip the flag.
 _ARM_EXIT_FAILSAFE = True
 _EXIT_FAILSAFE_GRACE_S = 3.0
-# How long the local terminals get to close at the stop.
-_TERMINAL_CLOSE_S = 10.0
 
 
 async def _stop_workers() -> None:
-    """The six workers stop in order, a failure logged and the next still
-    stopped."""
-    from services.billing import license_check_worker
-    from services.engines import token_fanout
-    from services.infra import release_check
-    from services.oauth import oauth_refresh_worker
-    from services.phone import phone_health_worker
-    from services.webhooks import subscription_renewer
-    # Cancel the refresh worker BEFORE _shutdown_sessions so a refresh
-    # never lands mid-drain.
-    try:
-        await oauth_refresh_worker.stop_worker()
-    except Exception:
-        logger.exception("OAuth refresh worker shutdown failed (continuing)")
+    """The boot's jobs that end before the sessions close (the six workers),
+    in their order, a failure logged and the next still stopped
+    (``startup_jobs.stop_first``)."""
+    import startup_jobs
+    await startup_jobs.stop_first(logger)
 
-    try:
-        await subscription_renewer.stop_worker()
-    except Exception:
-        logger.exception("Subscription renewer shutdown failed (continuing)")
 
-    try:
-        await license_check_worker.stop_worker()
-    except Exception:
-        logger.exception("License check worker shutdown failed (continuing)")
+def _keep_at_stop(logger) -> None:
+    """What the stop leaves running on the computers, kept for the boot: the
+    background work of each remote session left open for its take-back
+    (``session_state.keep_background``). It reads the sessions itself, ahead
+    of the steps the sessions' bound may cut, so a cut ``_shutdown_sessions``
+    keeps it too."""
+    from core.events import bg_command_state
+    from core.session import session_state
+    from core.session.session_manager import _remote_layer, get_layer_capabilities
+    if _remote_layer is None:
+        return
+    for sid in list(_remote_layer.local_session_ids()):
+        try:
+            info = _remote_layer._sessions.get(sid)
+            caps = get_layer_capabilities(getattr(info, "execution_path", "") or "") if info else None
+            if caps is None or not caps.runtime.readopts_idle_session:
+                continue
+            jobs = bg_command_state.kept_jobs(sid)
+            translator = getattr(getattr(info, "engine_state", None), "translator", None)
+            pending = getattr(translator, "pending_bg_commands", None)
+            if jobs and pending is not None:
+                ids = {c["item_id"]: c.get("process_id") for c in pending()}
+                jobs = [{**j, "process_id": ids[j["task_id"]]} if j["task_id"] in ids else j for j in jobs]
+            session_state.keep_background(sid, jobs)
+        except Exception as e:  # noqa: BLE001  # the shutdown's per-session step: one must not stop the rest
+            logger.warning("Shutdown: background work of %s not kept: %s", sid[:8], e)
 
-    try:
-        await release_check.stop_worker()
-    except Exception:
-        logger.exception("Release check worker shutdown failed (continuing)")
 
-    try:
-        await phone_health_worker.stop_worker()
-    except Exception:
-        logger.exception("Phone health worker shutdown failed (continuing)")
+async def _give_back_first(logger) -> None:
+    """What the stop gives back, right after the workers stop and before
+    the steps that can take most of the stop's time (the sessions' close
+    and the apps' stop): the background work kept for the take-back, the
+    terminals' queues side by side, and the open pumps' flush. Each reads
+    live state itself, so nothing before it needs to run."""
+    _keep_at_stop(logger)
+    await _give_back_terminals(logger)
+    await _flush_active_pumps(logger)
 
-    try:
-        await token_fanout.stop_worker()
-    except Exception:
-        logger.exception("Token-freshness worker shutdown failed (continuing)")
+
+async def _give_back_terminals(logger) -> None:
+    """What each terminal not yet closed holds goes back to the store
+    (``InteractiveSession.give_back_at_stop``), all of them side by side.
+    A terminal on a computer stays open there; a local one is closed later
+    by the sessions' step and finds its queue empty."""
+    from core.session import interactive_session
+
+    async def _one(sess) -> None:
+        try:
+            await asyncio.wait_for(sess.give_back_at_stop(), timeout=5)
+        except Exception as e:  # noqa: BLE001  # the shutdown's per-terminal step: one must not stop the rest
+            logger.warning("Shutdown: the queue of terminal %s not given back: %s", sess.session_id[:8], e)
+    await asyncio.gather(*(_one(sess) for sess in list(interactive_session._sessions.values())
+                           if not sess._closed))   # a closed one handed its queue back
 
 
 async def _flush_active_pumps(logger) -> None:
@@ -84,12 +99,18 @@ async def _flush_active_pumps(logger) -> None:
     from core.session import session_kind
     from core.session.session_state import mark_recover_pending
     waits = []
+    gives = []
     for chat_id, pump in pumps:
         try:
             # A turn the engine started by itself replays nothing: what it
             # wrote is kept now, the rest is read after the restart
             # (``take_held_lines``).
             if not pump.records_engine_turn and run_recovery.is_recovery_eligible(chat_id):
+                # Left for the boot's replay: what it carries goes back when
+                # its prompt never reached the computer, and it sends nothing;
+                # the system prompts still queued go back to the store.
+                pump.close_queue()
+                gives.append(pump.give_back_unsent())
                 # Replayed after the restart whether it is still running or
                 # finished meanwhile: nothing of it is written now. A run is
                 # parked and recovered by its run id instead.
@@ -97,12 +118,16 @@ async def _flush_active_pumps(logger) -> None:
                 if pump.source_type != session_kind.TASK.source_type:
                     mark_recover_pending(pump.session_id)
                 continue
+            pump.note_cut_by_stop()
             pump.abort()
             task = getattr(pump, "_task", None)
             if task is not None:
                 waits.append(task)
         except Exception as e:  # noqa: BLE001  # the shutdown's per-pump step: one pump must not stop the rest
             logger.warning("Shutdown: pump flush %s error: %s", chat_id[:8], e)
+    if gives:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.gather(*gives, return_exceptions=True), timeout=5)
     if waits:
         with contextlib.suppress(Exception):
             await asyncio.wait(waits, timeout=5)
@@ -139,8 +164,8 @@ def _arm_exit_failsafe() -> None:
 async def _shutdown_cleanup(logger) -> None:
     """The ordered shutdown tail. Order is load-bearing: everything that
     writes the DB (pump flush, orphan cleanup) runs BEFORE the pool closes;
-    the failsafe arms LAST so a clean exit beats it."""
-    await _flush_active_pumps(logger)
+    the failsafe arms LAST so a clean exit beats it. What the stop gives
+    back ran first (``_give_back_first``)."""
 
     # Safety net: mark any still-active DB records as failed.
     # Handles both close failures and non-graceful prior crashes — but LEAVE
@@ -148,9 +173,9 @@ async def _shutdown_cleanup(logger) -> None:
     # alive on its satellite (parked and re-adopted there), and every run
     # that reopens (``run_recovery.give_up_at_shutdown``).
     try:
-        from services.scheduler import run_recovery
+        from services.scheduler import run_end, run_recovery
         keep = run_recovery.give_up_at_shutdown()
-        orphaned_runs = task_store.mark_orphaned_runs_failed(exclude_ids=keep)
+        orphaned_runs = run_end.end_many(exclude_ids=keep)
         orphaned_meetings = task_store.mark_orphaned_meetings_failed()
         if orphaned_runs or orphaned_meetings or keep:
             logger.info(
@@ -173,31 +198,29 @@ async def _shutdown_cleanup(logger) -> None:
     except Exception as e:  # noqa: BLE001  # a shutdown step: a failure must not skip the steps after it
         logger.error("Ending the Docker compose runs failed: %s", e)
 
-    # Cancel the lifespan's own background loops so their teardown doesn't
-    # race the closed pool below (asyncio.run would cancel them anyway —
-    # but only AFTER lifespan, with the pool already gone).
-    # Beside them, the fire-and-forget tasks started through
-    # core.background.spawn get a grace period to finish (most belong to the
-    # sessions closed above), then a cancel; both waits share the 3 s and the
-    # teardown still has the pool.
+    # The command check's readers end here: the sessions closed above, so no
+    # tool call asks any more, and the readers' jobs are gone before the
+    # background jobs are cancelled.
+    try:
+        from core import check_pool
+        await check_pool.stop()
+    except Exception as e:  # noqa: BLE001  # a shutdown step: a failure must not skip the steps after it
+        logger.error("Stopping the command check's readers failed: %s", e)
+
+    # The background jobs end while the pool is still open (asyncio.run would
+    # cancel them anyway, but only AFTER the lifespan, with the pool gone): the
+    # boot's loops and every other job marked so at once, the rest after a
+    # grace to finish their work (most belong to the sessions closed above);
+    # the whole wait stays within 3 s. The chat writer lanes and the machines'
+    # status writes are no such jobs: they drain below.
     from core import background
-    for task in _bg_tasks:
-        task.cancel()
-
-    async def _wait_bg_tasks() -> None:
-        if _bg_tasks:
-            with contextlib.suppress(Exception):
-                await asyncio.wait(_bg_tasks, timeout=3)
-
-    waited = await asyncio.gather(
-        _wait_bg_tasks(), background.cancel_all(grace=2.0, timeout=1.0),
-        return_exceptions=True,
-    )
-    _bg_tasks.clear()
-    if isinstance(waited[1], BaseException):
-        logger.error("Shutdown: background task cancel failed (continuing): %r", waited[1])
-    elif waited[1]:
-        logger.info("Shutdown: cancelled %s background task(s) still running after 2 s", waited[1])
+    try:
+        cancelled = await background.cancel_all(grace=2.0, timeout=1.0)
+    except Exception as e:  # noqa: BLE001  # a shutdown step: a failure must not skip the steps after it
+        logger.error("Shutdown: background task cancel failed (continuing): %r", e)
+    else:
+        if cancelled:
+            logger.info("Shutdown: cancelled %s background task(s) still running after 2 s", cancelled)
 
     scheduler.stop()
 
@@ -282,12 +305,6 @@ async def _shutdown_sessions(logger):
 
     closes = [_close(path, layer, sid) for path, layer in holding_engines().items()
               for sid in layer.local_session_ids()]
-    # The terminals this host runs: each tails its transcript into its
-    # chat's rows, keeps its open turn's record and answers no card.
-    from core import drain
-    from core.session import interactive_session
-    closes.append(interactive_session.close_all(
-        drain.PLATFORM_STOPPING, local_only=True, timeout=_TERMINAL_CLOSE_S))
     await asyncio.gather(*closes)
 
     from core.session.session_manager import _remote_layer

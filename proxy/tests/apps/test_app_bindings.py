@@ -1,4 +1,4 @@
-"""App bindings (APPS.md "Bindings").
+"""App bindings.
 
 Load-bearing: the broker forwards a call only over a delegation edge (or
 the owner's membership) with both manifests approved, on the caller's
@@ -31,8 +31,9 @@ from auth.path_policy import SecurityContext
 from auth.providers import UserContext, get_current_user
 from core.session import session_state
 from services.apps import app_handlers, app_supervisor, app_tokens, call_rate, releases
-from storage import database as task_store, db_app_deliveries as deliveries
+from storage import database as task_store
 from storage.agents import agent_store
+from storage.apps import db_app_deliveries as deliveries
 from storage.pg import get_conn
 
 client = TestClient(app)
@@ -111,6 +112,9 @@ def agent_tree(tmp_path, monkeypatch):
         with get_conn() as conn:
             conn.execute("UPDATE users SET username=%s WHERE sub=%s", (name, sub))
             conn.commit()
+    for a in (AGENT_A, AGENT_B):
+        if agent_store.get_agent(a) is None:
+            agent_store.create_agent(a, a.title(), created_by="alice-sub")
     task_store.add_user_agent("alice-sub", AGENT_A, "manager", "test")
     task_store.add_user_agent("carol-sub", AGENT_B, "editor", "test")
     agent_store.set_delegation_targets(AGENT_A, [AGENT_B])
@@ -530,7 +534,7 @@ def test_describe_answers_for_reachable_agents_and_wiring_an_edge_is_human_only(
 def test_the_broker_refuses_a_placed_sessions_claim(agent_tree, target_server):
     """A claim that carries the placement marker (a session of an agent the
     calling app is placed in) is never brokered on: not as the viewer behind
-    the call, not as the parent of a chain (APPS.md "Agents call apps")."""
+    the call, not as the parent of a chain."""
     caller = _row(AGENT_A, "board", bindings=CRM)
     target = _row(AGENT_B, "leads", exports={"methods": {"summary": {"description": "the week"}}})
     inst = _install(caller)
@@ -548,8 +552,8 @@ def test_the_broker_refuses_a_placed_sessions_claim(agent_tree, target_server):
 
 
 def test_describe_answers_a_placed_app_with_no_edge_and_no_binding(agent_tree):
-    """``describe_app`` reaches an app a share placed in the session's agent
-    (APPS.md "Bindings"): the placement and the session's call line ride
+    """``describe_app`` reaches an app a share placed in the session's agent:
+    the placement and the session's call line ride
     the answer, and ``binding`` is null when no edge reaches the home agent
     (a placement opens no broker edge); an app of a reachable agent keeps
     its binding and gains the placement when it is also placed here."""
@@ -617,9 +621,9 @@ def test_describe_answers_a_placed_app_with_no_edge_and_no_binding(agent_tree):
 def test_one_slug_pattern_matched_whole():
     """The manifest, the deploy paths and the template loader share one
     pattern, matched whole: a trailing newline is no slug."""
-    from services.apps import app_deploy, slugs
+    from services.apps import app_json, slugs
     from services.community import community_agent_template_store
-    assert app_deploy.APP_SLUG_RE is slugs.APP_SLUG_RE
+    assert app_json.APP_SLUG_RE is slugs.APP_SLUG_RE
     assert community_agent_template_store.APP_SLUG_RE is slugs.APP_SLUG_RE
     assert slugs.APP_SLUG_RE.fullmatch("home-panel")
     assert not slugs.APP_SLUG_RE.fullmatch("home-panel\n")
@@ -671,8 +675,8 @@ def _took(claim: str, row: dict) -> bool:
 
 
 def _two_departments(target_server: int) -> dict:
-    d1 = _department("Lady G", {"head": "head", "clerk": "clerk"})
-    d2 = _department("Lady H", {"head": "head-2", "clerk": "clerk-2"})
+    d1 = _department("Aurora", {"head": "head", "clerk": "clerk"})
+    d2 = _department("Boreas", {"head": "head-2", "clerk": "clerk-2"})
     out = {"d1": d1, "d2": d2}
     for suffix, head, clerk in (("1", "head", "clerk"), ("2", "head-2", "clerk-2")):
         out[f"board{suffix}"] = _row(head, "board", bindings=LEDGER)
@@ -751,6 +755,82 @@ def test_a_standalone_agent_and_a_hand_made_department_read_the_agent_named(agen
     agent_store.set_delegation_targets("solo", ["clerk"])
     r, took = _reached(solo)
     assert r.status_code == 200 and _took(took, ledger)
+
+
+def test_an_app_names_its_own_agent_by_its_template_s_slug(agent_tree, target_server):
+    """A binding that names the template its app's own agent was installed
+    from reaches that agent, on its own or in a department, before the
+    agent of that literal slug and before the member the department
+    recorded for the template."""
+    from services.apps import binding_target
+    for slug in ("clerk", "clerk-2"):
+        agent_store.create_agent(slug, slug.title(), created_by="alice-sub", community_template="clerk")
+        (config.AGENTS_DIR / slug / "workspace").mkdir(parents=True, exist_ok=True)
+    literal = _row("clerk", "ledger", exports=LEDGER_EXPORTS)
+    own = _row("clerk-2", "ledger", exports=LEDGER_EXPORTS)
+    for row in (literal, own):
+        _install(row, port=target_server)
+    agent_store.set_delegation_targets("clerk-2", ["clerk"])
+    board = _row("clerk-2", "board", bindings=LEDGER)
+    r, took = _reached(board)
+    assert r.status_code == 200 and _took(took, own)
+    assert binding_target.agent_of(board, LEDGER[0]) == "clerk-2"
+    # The agent of the literal slug still reads its own app by that name.
+    assert binding_target.agent_of(_row("clerk", "board", bindings=LEDGER), LEDGER[0]) == "clerk"
+    # In a department that recorded another member for the template, the
+    # app of the copy left without a place still reads its own agent.
+    d = _department("Aurora", {"head": "head", "clerk": "clerk"})
+    team = next(lv["id"] for lv in d["levels"] if lv["name"] == "Team")
+    agent_store.update_agent("clerk-2", department_id=d["id"], department_level_id=team)
+    from storage.agents import db_departments
+    assert db_departments.set_member(d["id"], "clerk") == "clerk"
+    r, took = _reached(board)
+    assert r.status_code == 200 and _took(took, own)
+    # Another member's app that names the template reads the recorded one.
+    head_board = _row("head", "board", bindings=LEDGER)
+    assert binding_target.agent_of(head_board, LEDGER[0]) == "clerk"
+
+
+def test_describe_binds_the_recorded_member_by_its_template_s_slug(agent_tree, target_server):
+    """``describe_app`` for a session of a department's member: an app of the
+    member the department recorded for its template is bound by the
+    template's slug, which the session agent's apps read as that member and
+    every other department from the set as its own; any other app keeps
+    its agent's slug."""
+    from services.apps import binding_target
+    o = _two_departments(target_server)
+    out = app_bindings.describe(o["ledger2"], "head-2")
+    assert out["binding"] == {"agent": "clerk", "app": "ledger"} and out["binding_follows_department"] is True
+    assert out["agent"] == "clerk-2" and out["app_id"] == o["ledger2"]["id"]
+    assert binding_target.target_of(o["board2"], out["binding"])["id"] == o["ledger2"]["id"]
+    assert binding_target.target_of(o["board1"], out["binding"])["id"] == o["ledger1"]["id"]
+    # The session agent's own app, as the recorded member of its own template.
+    assert app_bindings.describe(o["board2"], "head-2")["binding"] == {"agent": "head", "app": "board"}
+    # Another department's member, no session agent, an agent on its own.
+    for session in ("head", "", AGENT_A):
+        out = app_bindings.describe(o["ledger2"], session)
+        assert out["binding"] == {"agent": "clerk-2", "app": "ledger"} and out["binding_follows_department"] is False
+    # A copy of the template placed by hand while its place is filled: the
+    # template's slug would reach the recorded member, so its own slug.
+    agent_store.create_agent("clerk-3", "Clerk 3", created_by="alice-sub", community_template="clerk")
+    (config.AGENTS_DIR / "clerk-3" / "workspace").mkdir(parents=True, exist_ok=True)
+    team = next(lv["id"] for lv in o["d2"]["levels"] if lv["name"] == "Team")
+    agent_store.update_agent("clerk-3", department_id=o["d2"]["id"], department_level_id=team)
+    other = _row("clerk-3", "ledger", exports=LEDGER_EXPORTS)
+    assert app_bindings.describe(other, "head-2")["binding"] == {"agent": "clerk-3", "app": "ledger"}
+    # From that copy's session the template's slug reaches the copy itself,
+    # and the copy holds no place: both keep their own slugs.
+    assert app_bindings.describe(o["ledger2"], "clerk-3")["binding"]["agent"] == "clerk-2"
+    out = app_bindings.describe(other, "clerk-3")
+    assert out["binding"] == {"agent": "clerk-3", "app": "ledger"} and out["binding_follows_department"] is False
+    # The recorded member leaves its department: its own slug again.
+    agent_store.update_agent("clerk-2", department_id="", department_level_id="")
+    assert app_bindings.describe(o["ledger2"], "head-2")["binding"]["agent"] == "clerk-2"
+    # A department made by hand records nothing: the binding is not read in
+    # it, even for an agent whose slug is its template's.
+    _department("By hand", {"boss": "boss", "scribe": "scribe"}, record=False)
+    out = app_bindings.describe(_row("scribe", "notes", exports=LEDGER_EXPORTS), "boss")
+    assert out["binding"] == {"agent": "scribe", "app": "notes"} and out["binding_follows_department"] is False
 
 
 def test_the_recorded_new_copy_is_read_while_the_old_copy_stays_placed(agent_tree, target_server):
@@ -842,8 +922,8 @@ def test_a_personal_caller_is_judged_on_the_member_reached(agent_tree, target_se
 
 def test_an_event_reaches_only_its_own_department_and_a_stale_index_delivers_nothing(agent_tree, monkeypatch):
     monkeypatch.setattr(app_handlers, "schedule_drain", lambda app_id: None)
-    _department("Lady G", {"head": "head", "clerk": "clerk"})
-    _department("Lady H", {"head": "head-2", "clerk": "clerk-2"})
+    _department("Aurora", {"head": "head", "clerk": "clerk"})
+    _department("Boreas", {"head": "head-2", "clerk": "clerk-2"})
     on = {"on_event": {"refresh": ["app:ledger:entry-added"]}}
     board1 = _row("head", "board", bindings=LEDGER, handlers=on)
     board2 = _row("head-2", "board", bindings=LEDGER, handlers=on)
@@ -871,4 +951,16 @@ def test_the_app_list_says_which_bindings_read_inside_the_department(agent_tree,
     _row(AGENT_A, "plain", bindings=CRM)
     rows = {a["slug"]: a for a in client.get("/v1/apps", params={"agent": AGENT_A}).json()["apps"]}
     assert rows["plain"]["bindings_follow"] == [] and o["d2"]["id"]
+
+
+def test_the_describe_hook_binds_the_recorded_member_by_its_template_s_slug(agent_tree, target_server):
+    o = _two_departments(target_server)
+    session_state.set_session_security("sess-head-2", SecurityContext(
+        role="manager", username="", agent="head-2", is_admin_agent=False))
+    try:
+        body = _hook("describe", {"agent": "clerk-2", "slug": "ledger"}, sid="sess-head-2").json()
+        assert body["binding"] == {"agent": "clerk", "app": "ledger"} and body["binding_follows_department"] is True
+        assert body["agent"] == "clerk-2" and body["app_id"] == o["ledger2"]["id"]
+    finally:
+        session_state._session_security.pop("sess-head-2", None)
 

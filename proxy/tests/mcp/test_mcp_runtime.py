@@ -1,7 +1,7 @@
-"""The MCP runtime at its readers (core-seams phase 9): the catalog's
-converge signal, the skill package invariant, the satellite sync's skip set
-and the deployment's proxy-local host test, each asking the runtime's
-facts instead of comparing the word.
+"""The MCP runtime at its readers: the catalog's converge signal, the skill
+package invariant, the satellite sync's skip set and the deployment's
+proxy-local host test, each asking the runtime's facts instead of comparing
+the word.
 
 Run: venv/bin/python -m pytest tests/mcp/test_mcp_runtime.py -q
 """

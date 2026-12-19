@@ -1,4 +1,4 @@
-"""Worker results carry files (PROJECTS.md "Result files").
+"""Worker results carry files.
 
 A delegated worker attaches deliverables to its result with the delegation
 MCP's ``attach_result_files``: ``POST /v1/delegation/attach_result_files``
@@ -17,6 +17,7 @@ import pytest
 
 from storage import database as task_store
 from storage.automation import db_result_files, run_status
+from tests.tasks._run_rows import set_status
 
 RUN = "run-rf0000000001"
 OTHER_RUN = "run-rf0000000002"
@@ -25,7 +26,7 @@ OTHER_RUN = "run-rf0000000002"
 def _run(run_id: str = RUN, agent: str = "worker-a") -> None:
     task_store.create_run(run_id, "dyn-rf1", agent, "manual", "deleg", "p",
                           task_type="delegate", scope="user", created_by="user-1")
-    task_store.update_run(run_id, status=run_status.RUNNING, session_id=f"sid-{run_id}")
+    set_status(run_id, status=run_status.RUNNING, session_id=f"sid-{run_id}")
 
 
 class TestStore:
@@ -165,7 +166,7 @@ def _delegation(*, worker: str = WORKER, head: str = HEAD, head_chat_owner: str 
         scope=scope, target_chat_id="chat-rf-worker")
     task_store.create_run(RUN, TASK, worker, "manual", head, "p",
                           task_type="delegate", scope=scope, created_by=created_by)
-    task_store.update_run(RUN, status=run_status.RUNNING, session_id=SID, chat_id="chat-rf-worker")
+    set_status(RUN, status=run_status.RUNNING, session_id=SID, chat_id="chat-rf-worker")
 
 
 def _ctx(monkeypatch, *, agent: str = WORKER, username: str = "alice", scope: str = "user") -> None:
@@ -267,6 +268,22 @@ class TestAttachRoute:
         assert not _inbox().exists()
         assert [r["status"] for r in db_result_files.list_for_run(RUN)] == ["skipped"] * 3
 
+    def test_a_git_folder_is_never_handed_back(self, rig, monkeypatch):
+        """Named, or inside a named folder: neither lands, and the named one
+        is a skipped row that says why."""
+        _delegation()
+        _ctx(monkeypatch)
+        ws = config.get_agent_dir(WORKER) / "users" / "alice" / "workspace"
+        (ws / "repo" / ".git").mkdir(parents=True)
+        (ws / "repo" / ".git" / "config").write_text("[core]")
+        (ws / "repo" / "notes.md").write_text("notes")
+        r = _attach(_endpoint_client(_worker_user()), ["repo/.git/config", "repo"])
+        assert r.status_code == 200
+        body = r.json()
+        assert [f["ws_path"] for f in body["files"]] == [f"inbox/{WORKER}/repo/notes.md"]
+        assert body["skipped"] == [{"path": "repo/.git/config", "reason": "a .git folder is not a deliverable"}]
+        assert not (_inbox() / "repo" / ".git").exists()
+
     def test_a_link_in_a_middle_component_lists_nothing_behind_it(self, rig, monkeypatch):
         _delegation()
         _ctx(monkeypatch)
@@ -318,7 +335,7 @@ class TestAttachRoute:
     def test_a_run_that_ended_is_refused(self, rig, monkeypatch):
         _delegation()
         _ctx(monkeypatch)
-        task_store.update_run(RUN, status=run_status.COMPLETED)
+        set_status(RUN, status=run_status.COMPLETED)
         r = _attach(_endpoint_client(_worker_user()), ["report.md"])
         assert r.status_code == 409 and r.json()["detail"] == result_files.NO_RUN
 
@@ -333,7 +350,7 @@ class TestAttachRoute:
         _ctx(monkeypatch)
         task_store.create_run(OTHER_RUN, TASK, WORKER, "manual", HEAD, "p",
                               task_type="delegate", scope="user", created_by=ALICE)
-        task_store.update_run(OTHER_RUN, status=run_status.RUNNING, session_id=SID)
+        set_status(OTHER_RUN, status=run_status.RUNNING, session_id=SID)
         r = _attach(_endpoint_client(_worker_user()), ["report.md"])
         assert r.status_code == 409 and r.json()["detail"] == result_files.TWO_RUNS
 
@@ -425,7 +442,7 @@ class TestRemoteWorker:
     def test_a_same_turn_write_is_read_through_before_the_copy(self, rig, monkeypatch):
         _delegation()
         _ctx(monkeypatch)
-        sat = _FakeSatellite({"users/alice/workspace/today.md": b"fresh"}, name="drill-sat")
+        sat = _FakeSatellite({"users/alice/workspace/today.md": b"fresh"}, name="forge-box")
         with _remote(sat, agent=WORKER):
             r = _attach(_endpoint_client(_worker_user()), ["today.md", "nowhere.md"])
         assert r.status_code == 200, r.text
@@ -433,7 +450,7 @@ class TestRemoteWorker:
         assert "users/alice/workspace/today.md" in sat.pulls
         assert r.json()["skipped"] == [{
             "path": "nowhere.md",
-            "reason": "not in your workspace, and the remote machine 'drill-sat' could not provide it",
+            "reason": "not in your workspace, and the remote machine 'forge-box' could not provide it",
         }]
 
     def test_an_offline_machine_keeps_the_platform_copy(self, rig, monkeypatch):

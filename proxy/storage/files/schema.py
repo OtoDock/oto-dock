@@ -2,8 +2,7 @@
 tombstones, authorship and transfers.
 
 Called by ``storage.schema.init_schema`` in foreign-key order. Every
-statement is idempotent (``CREATE ... IF NOT EXISTS``); see
-``docs/architecture/DATABASE-SCHEMA.md``.
+statement is idempotent (``CREATE ... IF NOT EXISTS``).
 """
 
 
@@ -87,7 +86,7 @@ def init_file_sync(conn) -> None:
     """Versioned file-sync state, tombstones, and authorship."""
     # --- Versioned file sync (last-write-wins 3-way merge) ---------------
     #
-    # Three tables back ``core/remote/file_sync.py::diff_manifests``. Per file the
+    # Three tables back ``core/remote/sync/merge.py::diff_manifests``. Per file the
     # proxy resolves platform {hash,mtime} vs satellite {hash,mtime} vs a
     # remembered ``base`` — the hash last CONVERGED with that machine — so it
     # knows WHO changed since the last sync (newest-version-wins, not
@@ -190,3 +189,51 @@ def init_file_transfers(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_file_transfers_creator
         ON agent_file_transfers (created_by, created_at)
     """)
+
+
+def init_recover_bin_notice(conn) -> None:
+    """The notice a kept copy owes the person who may recover it
+    (``recover_bin_store.capture``'s ``notice``), told once (its ``told``). NULL
+    for a copy nobody is owed a notice of: a person's own delete, the sweep's
+    parked uploads, and every row a database from before it holds."""
+    conn.execute("ALTER TABLE recover_bin ADD COLUMN IF NOT EXISTS notice JSONB")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_recover_bin_owed ON recover_bin (agent_slug) "
+        "WHERE notice IS NOT NULL AND (notice->>'told') = 'false'"
+    )
+
+
+def init_recover_bin_based(conn) -> None:
+    """Whether a kept version that lost had a copy the two sides last held
+    (``recover_bin_store.capture``'s ``based``): true when one was known, false
+    when none was. NULL for a copy that is no version that lost (a person's own
+    delete, the sweep's parked uploads, a library's revert, an app's removal) and
+    for every row a database from before it holds: such a row counts as one with
+    no base row."""
+    conn.execute("ALTER TABLE recover_bin ADD COLUMN IF NOT EXISTS based BOOLEAN")
+
+
+def init_document_bases(conn) -> None:
+    """What each open document was built from, kept across a restart of the
+    server (``storage/files/db_document_bases.py``): a new table, empty on an
+    install that updates, which answers as memory with nothing in it."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS wopi_document_bases (
+            file_id          TEXT PRIMARY KEY,
+            agent            TEXT NOT NULL,
+            base_hash        TEXT,
+            base_size        BIGINT,
+            base_mtime_ns    BIGINT,
+            base_at          DOUBLE PRECISION,
+            answer           TEXT,
+            answer_size      BIGINT,
+            answer_mtime_ns  BIGINT,
+            answer_hash      TEXT,
+            answer_at        DOUBLE PRECISION,
+            updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_wopi_document_bases_agent ON wopi_document_bases (agent)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_wopi_document_bases_updated ON wopi_document_bases (updated_at)"
+    )

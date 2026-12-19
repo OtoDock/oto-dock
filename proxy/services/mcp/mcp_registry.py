@@ -11,12 +11,6 @@ reads it.
 """
 
 import config  # noqa: F401
-from services.mcp import (
-    mcp_manifest_parse as _mmp,
-    mcp_manifest_types as _mt,
-    mcp_validate_oauth as _mvo,
-    mcp_validate_webhooks as _mvw,
-)
 from services.mcp.mcp_agent_skills import (  # noqa: F401
     _first_sentence,
     _role_of_username,
@@ -32,6 +26,18 @@ from services.mcp.mcp_egress import (  # noqa: F401
     loopback_if_host_self,
     network_access_enabled,
     resolve_sandbox_egress,
+)
+from services.mcp.mcp_manifest_parse import (  # noqa: F401
+    _parse_agent_context,
+    _parse_builder_block,
+    _parse_costs_block,
+    _parse_hosted_block,
+    _parse_manifest,
+    _parse_path_env,
+    _parse_permissions_block,
+    _parse_tool_arg_paths,
+    _parse_tool_filter,
+    _validate_tool_arg_json_path,
 )
 from services.mcp.mcp_manifest_store import (  # noqa: F401
     _agent_base_manifests,
@@ -62,11 +68,34 @@ from services.mcp.mcp_manifest_store import (  # noqa: F401
     scan_manifests,
 )
 from services.mcp.mcp_manifest_types import (  # noqa: F401
+    _ENV_VAR_NAME_RE,
     _HTTP_TRANSPORTS,
     _VALID_DEVICE_CAPABILITIES,
+    _VALID_PLACEMENTS,
+    _VALID_TOOL_ARG_MODES,
     AgentContextBlock,
+    AgentContextBuilder,
+    ConfigField,
+    CostRule,
+    CostsBlock,
+    CredentialConfig,
+    HostedApiKeyRelay,
+    HostedConfig,
+    HostedOAuthApp,
+    InstanceConfig,
+    InstanceFieldDef,
     McpManifest,
     NetworkTargetDecl,
+    OutputRelocationDef,
+    PathEnvDecl,
+    PathEnvValueRef,
+    SandboxMountDef,
+    ServerConfig,
+    SkillDef,
+    SystemRequirements,
+    ToolArgPathDeclaration,
+    ToolFilterConfig,
+    _parse_companion_app,
 )
 from services.mcp.mcp_server_resolve import (  # noqa: F401
     BROWSER_SERVER_KEY,
@@ -101,47 +130,14 @@ from services.mcp.mcp_templating import (  # noqa: F401
     _SECRET_TEMPLATE_TOKENS,
     _resolve_template,
 )
+from services.mcp.mcp_validate_oauth import (  # noqa: F401
+    _validate_oauth_services,
+)
+from services.mcp.mcp_validate_webhooks import (  # noqa: F401
+    _validate_webhooks_block,
+)
 from storage.mcp import mcp_store  # noqa: F401
 
 # Public alias of the device-capability set — kept on the registry surface for
-# external callers (api/remote/remote_machines.py). One source of truth.
+# external callers (api/remote/machine_settings.py). One source of truth.
 DEVICE_CAPABILITIES = _VALID_DEVICE_CAPABILITIES
-
-# Re-exports for the public surface (mcp_registry.X) used by callers + tests:
-# manifest types still referenced via the registry, the oauth/webhook
-# validators, and the manifest parsers — each now defined in its own module.
-AgentContextBuilder = _mt.AgentContextBuilder
-ConfigField = _mt.ConfigField
-CostRule = _mt.CostRule
-CostsBlock = _mt.CostsBlock
-CredentialConfig = _mt.CredentialConfig
-HostedApiKeyRelay = _mt.HostedApiKeyRelay
-HostedConfig = _mt.HostedConfig
-HostedOAuthApp = _mt.HostedOAuthApp
-InstanceConfig = _mt.InstanceConfig
-InstanceFieldDef = _mt.InstanceFieldDef
-OutputRelocationDef = _mt.OutputRelocationDef
-PathEnvDecl = _mt.PathEnvDecl
-PathEnvValueRef = _mt.PathEnvValueRef
-SandboxMountDef = _mt.SandboxMountDef
-ServerConfig = _mt.ServerConfig
-SkillDef = _mt.SkillDef
-SystemRequirements = _mt.SystemRequirements
-ToolArgPathDeclaration = _mt.ToolArgPathDeclaration
-ToolFilterConfig = _mt.ToolFilterConfig
-_VALID_PLACEMENTS = _mt._VALID_PLACEMENTS
-_VALID_TOOL_ARG_MODES = _mt._VALID_TOOL_ARG_MODES
-_ENV_VAR_NAME_RE = _mt._ENV_VAR_NAME_RE
-_parse_companion_app = _mt._parse_companion_app
-_validate_oauth_services = _mvo._validate_oauth_services
-_validate_webhooks_block = _mvw._validate_webhooks_block
-_parse_manifest = _mmp._parse_manifest
-_parse_costs_block = _mmp._parse_costs_block
-_parse_permissions_block = _mmp._parse_permissions_block
-_parse_builder_block = _mmp._parse_builder_block
-_parse_agent_context = _mmp._parse_agent_context
-_parse_tool_filter = _mmp._parse_tool_filter
-_parse_path_env = _mmp._parse_path_env
-_validate_tool_arg_json_path = _mmp._validate_tool_arg_json_path
-_parse_tool_arg_paths = _mmp._parse_tool_arg_paths
-_parse_hosted_block = _mmp._parse_hosted_block

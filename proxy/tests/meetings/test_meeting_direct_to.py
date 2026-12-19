@@ -25,7 +25,7 @@ def test_json_encoded_list():
 
 
 def test_bare_agent_name_string():
-    # The live-bug shape: json.loads("home-assistant") raised
+    # The shape that failed: json.loads("home-assistant") raised
     # "Expecting value: line 1 column 1 (char 0)" and killed the turn.
     assert parse("home-assistant") == ["home-assistant"]
 

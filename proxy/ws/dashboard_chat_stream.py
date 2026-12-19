@@ -23,19 +23,19 @@ from core.events.common_events import (
     ARTIFACT_TURN,
     ERROR,
     PRODUCER_DONE,
-    QUEUE_TURN,
     CommonEvent,
     TurnInput,
 )
-from core.events.pump_bg_monitors import arm_bg_monitors
+from core.events.pump_rows import read_scope
 from core.events.stream_pump import (
     PUMP_RESYNC,
     ChatStreamPump,
     _active_pumps,
 )
-from core.execution_layer import ExecutionLayer
-from core.session import session_kind, visibility as _vis
+from core.execution_layer import ExecutionLayer, watching_prompt
+from core.session import chat_rebuild, session_kind, visibility as _vis
 from core.session.history_seed import consume_pending_seed
+from core.session.session_manager import reconnecting, wait_reconnect
 from core.session.session_state import (
     _chat_streaming_state,
     get_permission_queue,
@@ -43,16 +43,17 @@ from core.session.session_state import (
 from services.notifications.notification_manager import _notify_coalesce_key
 from storage import database as task_store
 from storage.pg import run_db
-from ws import chat_phase, wire_events as wire
+from ws import chat_phase, dashboard_bind, dashboard_turn_lock, wire_events as wire
+from ws.dashboard_chat_resume import ChatTurnTailMixin
 from ws.dashboard_chat_text import (
     HEAL_READY,
     HEAL_RECONNECTING,
     HEAL_REFUSED,
     TurnDeferred,
     _queued_outgoing,
-    grace_layer,
 )
 from ws.dashboard_dispatch import StreamCtx
+from ws.dashboard_session_rules import NotTheirsToStart
 
 if TYPE_CHECKING:
     from ws.dashboard_host import DashboardHost as _Host
@@ -74,7 +75,7 @@ _PUMP_POLL_S = 2.0
 # came or went, or pings for another chat).
 _TURN_FREE_FRAMES = frozenset({
     wire.NOTIFICATION, wire.NOTIFICATION_SILENT, wire.NOTIFICATION_COUNT,
-    wire.SHARE_INBOX, wire.TURN_COMPLETE, wire.FILE_UPDATED,
+    wire.SHARE_INBOX, wire.TURN_COMPLETE, wire.FILE_UPDATED, wire.DOCUMENT_REFUSED,
     wire.INSTALL_STARTED, wire.INSTALL_MCP_PLAN, wire.INSTALL_PROGRESS,
     wire.INSTALL_HEARTBEAT, wire.INSTALL_VERIFYING, wire.INSTALL_DONE, wire.INSTALL_FAILED,
     wire.TRANSFER_STARTED, wire.TRANSFER_MACHINE_STATE, wire.TRANSFER_PROGRESS,
@@ -82,6 +83,11 @@ _TURN_FREE_FRAMES = frozenset({
     wire.SATELLITE_UPDATING, wire.SATELLITE_UPDATED, wire.SATELLITE_UPDATE_FAILED,
     wire.SATELLITE_UPDATE_SYNC, wire.MACHINE_LINK,
 })
+
+# The chat frames a streaming turn lets through: a notice about the files of
+# the message the turn sends, written as the turn starts and drawn at the top
+# of the reply it belongs to.
+_TURN_FREE_NOTICES = frozenset({wire.SUBTYPE_FILES_LATE, wire.SUBTYPE_SOUND_AS_FILE})
 
 
 def _hold(held: list[dict], item: dict) -> None:
@@ -98,7 +104,7 @@ def _hold(held: list[dict], item: dict) -> None:
     held.append(item)
 
 
-class ChatStreamMixin(_Host):
+class ChatStreamMixin(ChatTurnTailMixin):
     """The producer/pump plumbing: starting a stream, streaming through the pump,"""
 
     # The connection state this mixin assigns, declared where it assigns it:
@@ -131,7 +137,8 @@ class ChatStreamMixin(_Host):
                     sid, target_chat_id, target_layer, adopt=True,
                 )
                 # _create_or_resume_session adopted the (re)created id into the
-                # self.session_id — adopt it as this turn's session.
+                # self.session_id: this turn's session, and the page its sink.
+                self._register_notify_queue(replaces=sid)
                 return self.session_id, target_layer
             logger.info(
                 "WS dashboard: server-turn target session %s dead and chat "
@@ -145,9 +152,9 @@ class ChatStreamMixin(_Host):
             return res.session_id, res.layer
         except TurnDeferred:
             raise
-        except placement.NoComputeMachine as e:
-            logger.info("WS dashboard: session %s not resumed for chat=%s: no compute machine",
-                        sid[:8], target_chat_id)
+        except (placement.NoComputeMachine, NotTheirsToStart) as e:
+            logger.info("WS dashboard: session %s not resumed for chat=%s: %s",
+                        sid[:8], target_chat_id, type(e).__name__)
             if is_viewed:
                 await self._send_error(str(e))
             return None
@@ -157,6 +164,39 @@ class ChatStreamMixin(_Host):
                 await self._send_error(f"Session died and auto-resume failed: {e}")
             return None
 
+    @staticmethod
+    async def _refresh_turn_token(sid: str) -> None:
+        """The turn-start token guard: a turn never goes out on an OAuth token
+        that expires within the turn-safety margin (a long turn would die
+        asking for a login no platform session can answer). Refreshed and fanned
+        out IN PLACE: the live CLI rereads its credential file, no restart. The
+        expiry tracks the session's credential FILE
+        (``subscription_pool.bind_session``). Fail-soft: a failed refresh
+        dispatches anyway, and the CLI's 401-recovery rereads the file."""
+        from services.engines.subscription_pool import (
+            TURN_MIN_TOKEN_RUNWAY_MS,
+            bound_attribution,
+            ensure_fresh_and_fan_out,
+            get_session_subscription,
+            session_token_expiry_ms,
+        )
+        _exp_ms = session_token_expiry_ms(sid)
+        if _exp_ms and time.time() * 1000 > _exp_ms - TURN_MIN_TOKEN_RUNWAY_MS:
+            _sub_id = bound_attribution(sid)[0] or await run_db(get_session_subscription, sid)
+            if _sub_id:
+                logger.info(
+                    "WS dashboard: session %s token runway low — "
+                    "refresh + fan-out before dispatching the turn", sid
+                )
+                _fresh = await asyncio.to_thread(
+                    ensure_fresh_and_fan_out, _sub_id, TURN_MIN_TOKEN_RUNWAY_MS,
+                )
+                if not _fresh:
+                    logger.warning(
+                        "WS dashboard: token refresh failed for session %s — "
+                        "dispatching on the aging token (401-recovery backstop)", sid
+                    )
+
     async def _start_new_stream(self,
         prompt: str,
         *,
@@ -164,16 +204,25 @@ class ChatStreamMixin(_Host):
         target_chat_id: str,
         target_layer: ExecutionLayer | None,
         images: list[dict] | None = None,
+        files: list[dict] | None = None,
         headless: bool = False,
         rows_first: asyncio.Future | None = None,
         reconnect_waited: bool = False,
         typed: bool = False,
+        wake_person: str | None = None,
+        wake_by: str = "",
+        carried: list[dict] | None = None,
     ) -> ChatStreamPump | None:
         """Create a producer + pump for a streaming turn on an EXPLICIT target.
 
         ``typed``: the turn carries a person's message (a send, a drained or
         queued batch); it also takes the chat's notes (``WAKE_NOTE``), which
         wait for exactly such a turn. A server turn leaves them.
+        ``carried``: a stored wake's record the prompt came from (a server
+        turn's); the pump carries it with the records this turn claims
+        (``ChatStreamPump.carried``). ``wake_person`` and ``wake_by``: whom a
+        platform prompt is for and who created it; on a judged chat it starts only on a session that carries
+        it (``chat_rebuild.carries_wake``), else the caller keeps it.
 
         The turn executes against ``(target_session_id, target_chat_id,
         target_layer)`` — NOT the connection's *viewed* chat. The pump is keyed
@@ -202,20 +251,27 @@ class ChatStreamMixin(_Host):
         ``images`` (Direct LLM only): list of ``{"base64", "media_type"}`` for
         chat-attached photos, forwarded to ``send_message(images=...)`` for the
         initial turn only. CLI/Codex ignore the kwarg via ``**kwargs``.
+        ``files``: the message's own attached files (``TurnInput.files``),
+        forwarded the same way: the engine's send decides what of them it
+        takes beside the path lines (a recording Codex hears).
 
         ``reconnect_waited``: the caller already waited out the session's
-        reconnect grace (``wait_session_reconnect``), so the chokepoint does
+        reconnect grace (``wait_reconnect``), so the chokepoint does
         not wait a second time.
         """
 
         sid = target_session_id
         if not sid:
-            await self._send_error("No session — send warmup first")
+            await self._send_error("The chat's session has not started yet. Open the chat again.")
             return None
 
         # The chat this socket is currently viewing. Connection-scoped state may
         # only be touched when the turn targets it.
         is_viewed = target_chat_id == self.chat_id and not headless
+        # On a judged chat the stored wakes follow the session's identity, the
+        # drained messages, deferred picks and own items its input person.
+        inputs_of, identity, take = await self._turn_person(target_chat_id, sid)
+        mine = inputs_of == (self.user_sub or "")
 
         # Check for dead process — handles abort and idle-timeout cases where the
         # session exists but the process has exited. Target agent / exec_path /
@@ -236,75 +292,50 @@ class ChatStreamMixin(_Host):
             await target_layer.is_session_process_dead(sid)
             or not await target_layer.is_session_alive(sid)
         )
-        holder = grace_layer(sid, target_layer) if process_dead else None
         if process_dead and not reconnect_waited:
             # A machine in its reconnect grace is coming back, not dead: the
             # resume below would drop the live session's record and state.
-            # process_dead holds only with a layer, which grace_layer falls back to.
-            process_dead = not await cast("ExecutionLayer", holder).wait_session_reconnect(sid)
-        if process_dead and cast("ExecutionLayer", holder).is_session_grace_held(sid):
+            process_dead = not await wait_reconnect(sid)
+        if process_dead and reconnecting(sid):
             logger.info("WS dashboard: the turn on session %s waits — its machine "
                         "is still reconnecting", sid[:8])
             raise TurnDeferred(sid)
         if (not process_dead and target_chat_id == self.chat_id and sid == self.session_id
-                and (self.deferred_mode or self.deferred_model)):
+                and mine and (self.deferred_mode or self.deferred_model)):
             # A mode or model picked for this chat while its session was away,
             # applied once the session answered (after the wait above) and
             # before the turn reaches the engine; a new-chat page's pick is
             # not this chat's and stays for the warmup that mints its chat.
             await self._reapply_deferred_after_warmup(target_chat_id)
         elif not process_dead and target_layer is not None:
-            # A pick made while the session was away, by a socket since gone:
-            # the row and the hook have it, the engine takes it now.
-            from ws.dashboard_chat_support import apply_owed_engine_mode
-            await apply_owed_engine_mode(target_layer, sid)
+            # A model picked while a reply ran, on a socket that stopped it or
+            # left it: the row has it, the engine takes it now. A mode reaches
+            # the engine at the reply's start (``sync_engine_mode``).
+            await dashboard_bind.apply_owed_model(target_layer, sid, target_chat_id)
         if target_layer and not process_dead:
-            # Turn-start token guard: never dispatch a turn onto an OAuth token
-            # that expires within the turn-safety margin — a long turn would
-            # die mid-run with the CLI's "Please run /login" (which a platform
-            # session cannot answer). Refresh + fan-out IN PLACE: the live CLI
-            # picks the rewritten credential file up (Claude: mtime-watch /
-            # 401-recovery; Codex: guarded reload), so NO restart is needed.
-            # The freshness worker covers idle sessions between turns; this
-            # chokepoint covers the moment that actually hurts, for every turn
-            # source (user send, TaskRunView, queue drain, server nudge). The
-            # expiry snapshot tracks the token in the session's credential
-            # FILE (spawn + fan-out; see subscription_pool.bind_session), so a
-            # fail-soft spawn that inherited a short-runway stored token is
-            # caught here too. Fail-soft: a failed refresh dispatches anyway —
-            # the CLI's 401-recovery re-reads the file once a later attempt
-            # repairs it, and blocking the turn would help nothing.
-            from services.engines.subscription_pool import (
-                TURN_MIN_TOKEN_RUNWAY_MS,
-                bound_attribution,
-                ensure_fresh_and_fan_out,
-                get_session_subscription,
-                session_token_expiry_ms,
-            )
-            _exp_ms = session_token_expiry_ms(sid)
-            if _exp_ms and time.time() * 1000 > _exp_ms - TURN_MIN_TOKEN_RUNWAY_MS:
-                _sub_id = bound_attribution(sid)[0] or await run_db(get_session_subscription, sid)
-                if _sub_id:
-                    logger.info(
-                        "WS dashboard: session %s token runway low — "
-                        "refresh + fan-out before dispatching the turn", sid
-                    )
-                    _fresh = await asyncio.to_thread(
-                        ensure_fresh_and_fan_out, _sub_id, TURN_MIN_TOKEN_RUNWAY_MS,
-                    )
-                    if not _fresh:
-                        logger.warning(
-                            "WS dashboard: token refresh failed for session %s — "
-                            "dispatching on the aging token (401-recovery backstop)", sid
-                        )
+            await self._refresh_turn_token(sid)
         if process_dead:
+            if take is not None and not typed and not mine:
+                # On a judged chat a server turn warms a session only as the
+                # person it acts for, which this socket's person may not be:
+                # the caller keeps the prompt for its own person.
+                logger.info("WS dashboard: a server turn on chat=%s warms no session "
+                            "for another person", target_chat_id[:8])
+                return None
             warmed = await self._warm_dead_target(sid, target_chat_id, target_layer, is_viewed)
             if warmed is None:
                 return None
             sid, target_layer = warmed
+            inputs_of, identity, take = await self._turn_person(target_chat_id, sid)
+            mine = inputs_of == (self.user_sub or "")
 
         if not target_layer or not await target_layer.is_session_alive(sid):
-            await self._send_error("Session not found — send warmup")
+            await self._send_error("The chat's session was not found. Open the chat again.")
+            return None
+        if take is not None and wake_person is not None and not await run_db(
+                chat_rebuild.carries_wake_on, sid, wake_person, wake_by, target_chat_id):
+            logger.info("WS dashboard: a server turn for another person than the "
+                        "session's on chat=%s starts nothing", target_chat_id[:8])
             return None
 
         # A chat flagged pending_history_seed lost its
@@ -323,22 +354,6 @@ class ChatStreamMixin(_Host):
                     "message": reseed_notice, "chat_id": target_chat_id,
                 })
 
-        # Durable delegate-wake replay: results whose delivery failed entirely
-        # (dead parent, resume failed) were stored on the chat — inject them
-        # ahead of this turn's prompt so the orchestrator finally processes
-        # them. Same chokepoint rationale + atomic claim as the seed above.
-        # A typed turn takes the notes too (a concluded meeting's).
-        if target_chat_id:
-            pending_wakes = await run_db(
-                task_store.claim_pending_delegate_wake, target_chat_id, notes=typed)
-            if pending_wakes:
-                prompt = "\n\n".join(pending_wakes + [prompt])
-                logger.info(
-                    "WS dashboard: injected %s pending delegate "
-                    "wake(s) into turn for chat=%s",
-                    len(pending_wakes), target_chat_id[:8]
-                )
-
         perm_queue = get_permission_queue(sid)
 
         # The chat's own queue (loaded before the producer exists, so its
@@ -349,7 +364,7 @@ class ChatStreamMixin(_Host):
         # on the VIEWED chat, the implement message the connection holds.
         # The interactions this connection queued against the viewed chat go
         # out after the turn too. A server turn for another chat adopts none.
-        if is_viewed:
+        if is_viewed and mine:
             msg_queue, art_queue = self._take_connection_items(target_chat_id)
         else:
             msg_queue = []
@@ -397,13 +412,14 @@ class ChatStreamMixin(_Host):
         scope_agent = self.agent_name if is_viewed else (
             _turn_row.get("agent") or self.agent_name
         )
-        pump_scope = "agent" if _vis.is_shared_only(scope_agent) else "user"
 
         event_queue: asyncio.Queue = asyncio.Queue()
-        # On a Shared-only agent's chat each queued message runs as the
-        # person who typed it: this producer drains its own person's, the
-        # others wait for the delivery at this pump's end.
-        drain_as = (self.user_sub or "") if _vis.is_shared_only(scope_agent) else None
+        # On a chat whose session may act for someone else each queued
+        # message runs as the person who typed it: this producer drains its
+        # own person's (none when that person is unknown), the others wait
+        # for the delivery at this pump's end.
+        hands = await run_db(_vis.hands_over, {**_turn_row, "agent": scope_agent})
+        drain_as = (inputs_of if inputs_of is not None else input_queue.NOBODY) if hands else None
 
         def _queued_waiting() -> bool:
             # Nothing queued starts a turn while new work is held (a stop,
@@ -411,16 +427,21 @@ class ChatStreamMixin(_Host):
             return not input_queue.frozen() and any(
                 drain_as is None or qi.author_sub == drain_as for qi in input_q.items)
 
-        async def _send_turn(text: str, **kwargs) -> bool:
-            """One engine turn onto the pump; True when it yielded an ERROR."""
-            failed = False
-            async for event in target_layer.send_message(sid, text, **kwargs):
-                await event_queue.put(event)
-                failed = failed or event.type == ERROR
+        async def _send_turn(text: str, typed_by: str = "", **kwargs) -> bool:
+            """One engine turn onto the pump, typed by ``typed_by`` ("" nobody); True on an ERROR."""
+            pump.typed_by, failed = typed_by, False
+            # The layer marks the send right before its frame
+            # (``execution_layer.prompt_handed``): until then what the pump
+            # carries is still the store's to have back.
+            with watching_prompt(pump):
+                async for event in target_layer.send_message(sid, text, **kwargs):
+                    await event_queue.put(event)
+                    failed = failed or event.type == ERROR
             return failed
 
         async def _produce():
             try:
+                await read_scope(pump)
                 if rows_first is not None:
                     await rows_first
                 async with target_layer.session_lock(sid):
@@ -431,58 +452,56 @@ class ChatStreamMixin(_Host):
                     initial_kwargs = {"inject_time": True}
                     if images:
                         initial_kwargs["images"] = images
-                    failed = await _send_turn(prompt, **initial_kwargs)
+                    if files:
+                        initial_kwargs["files"] = files
+                    failed = await _send_turn(prompt, (self.user_sub or "") if typed else "",
+                                              **initial_kwargs)
                     # Process queued messages (user + system) after each turn
                     # Flush pending control requests (mode changes, etc.) between turns
                     # while we still hold the session lock. They are the
                     # viewed chat's: another chat's turn never takes them.
-                    if is_viewed and self.pending_control_requests:
-                        for subtype, kwargs in self.pending_control_requests:
-                            try:
-                                await target_layer.send_control_request(sid, subtype, **kwargs)
-                            except Exception as e:  # noqa: BLE001  # a control request the engine refuses must not end the producer
-                                logger.warning("Between-turn control_request %s error: %s", subtype, e)
-                        self.pending_control_requests.clear()
+                    for _chat, _sid, subtype, kwargs in dashboard_bind.take_requests(self, target_chat_id):
+                        try:
+                            await target_layer.send_control_request(sid, subtype, **kwargs)
+                        except Exception as e:  # noqa: BLE001  # a control request the engine refuses must not end the producer
+                            logger.warning("Between-turn control_request %s error: %s", subtype, e)
                     # After a turn that yielded an ERROR the session may be
                     # dead: nothing more is sent into it, and the pump's end
                     # returns or delivers what is queued (a delivery heals
                     # the session first).
-                    while not failed and (_queued_waiting() or msg_queue
-                                          or art_queue or sys_queue):
+                    # A close that waits for this pump's end (a team switch's) takes
+                    # the session once the turn ends: nothing more goes into it, and
+                    # what waits starts the session the close leaves.
+                    while not failed and not input_queue.close_waits(target_chat_id) and (
+                            _queued_waiting() or msg_queue or art_queue or sys_queue):
                         taken = input_q.take(drain_as)
                         spoken = [input_queue.QueuedInput(
                             queue_id="", chat_id=target_chat_id,
                             author_sub=pump.wake_person, item=it) for it in msg_queue]
                         msg_queue.clear()
                         if taken or spoken:
-                            batch_items = taken + spoken
-                            batch = TurnInput.combine([qi.item for qi in batch_items])
+                            batch = TurnInput.combine([qi.item for qi in taken + spoken])
                             # The rows land first (one per message, after the
                             # turn before it): the engine gets the batch only
-                            # once they are written.
-                            accepted = asyncio.get_running_loop().create_future()
-                            await event_queue.put(CommonEvent(
-                                type=QUEUE_TURN,
-                                data={"inputs": batch_items, "accepted": accepted},
-                            ))
-                            try:
-                                await accepted
-                            except Exception:
-                                input_q.put_back(taken)
-                                raise
+                            # once they are written, and a batch whose rows
+                            # were never written waits again.
+                            await pump.hand_batch(taken, spoken)
                             # Stop-and-send: the note rides the engine prompt
                             # only — the QUEUE_TURN rows above stay raw. The
                             # engine text carries the batch's attachment
                             # paths; an inline-photo engine gets the blocks.
                             outgoing = _queued_outgoing(stop_flags, batch.cli_text)
-                            drain_kwargs = {"inject_time": True}
+                            drain_kwargs = {"inject_time": True, **({"spoken": True} if batch.spoken else {})}
                             if batch.images:
                                 drain_kwargs["images"] = batch.images
-                            failed = await _send_turn(outgoing, **drain_kwargs)
+                            if batch.files:
+                                drain_kwargs["files"] = batch.files
+                            failed = await _send_turn(outgoing, taken[0].author_sub if taken else "",
+                                                      **drain_kwargs)
                         # Artifact interactions drain AFTER user words (lower
                         # authority) as their own framed turn per batch; the
                         # ARTIFACT_TURN handler persists the distinct rows.
-                        if art_queue and not failed:
+                        if art_queue and not failed and not input_queue.close_waits(target_chat_id):
                             from ws import artifact_interactions as _ai
                             batch = list(art_queue)
                             art_queue.clear()
@@ -492,10 +511,10 @@ class ChatStreamMixin(_Host):
                                 data={"interactions": batch, "text": framed},
                             ))
                             failed = await _send_turn(framed, inject_time=True)
-                        # System prompts: delivered silently (no queue_turn event)
-                        while sys_queue and not failed:
-                            sys_prompt = sys_queue.pop(0)
-                            failed = await _send_turn(sys_prompt)
+                        # System prompts: delivered silently (no user row),
+                        # each an engine turn from its send.
+                        while sys_queue and not failed and not input_queue.close_waits(target_chat_id):
+                            failed = await pump.send_system_prompt(_send_turn)
                     # No await between the loop's last check and the close: a
                     # typed message sent after it waits in the chat's queue
                     # for the pump's end, an utterance is refused by the pump.
@@ -504,6 +523,28 @@ class ChatStreamMixin(_Host):
                 await event_queue.put(CommonEvent(type=ERROR, data={"message": str(e)}))
             finally:
                 await event_queue.put(CommonEvent(type=PRODUCER_DONE, data={}))
+
+        # Durable delegate-wake replay: results whose delivery failed entirely
+        # (dead parent, resume failed) were stored on the chat — inject them
+        # ahead of this turn's prompt so the orchestrator finally processes
+        # them. A typed turn takes the notes too (a concluded meeting's), and
+        # a refused wake. Claimed with no await before the pump carries them,
+        # so nothing claimed is held outside it.
+        carried = list(carried or [])
+        if target_chat_id:
+            from services.scheduler import delivery
+            pending = await run_db(functools.partial(
+                delivery.claim_for_turn, target_chat_id, notes=typed,
+                take=chat_rebuild.turn_taker(take or chat_rebuild.cap_taker(sid), typed)))
+            pending_wakes = [r["prompt"] for r in pending]
+            carried.extend(pending)
+            if pending_wakes:
+                prompt = "\n\n".join(pending_wakes + [prompt])
+                logger.info(
+                    "WS dashboard: injected %s pending delegate "
+                    "wake(s) into turn for chat=%s",
+                    len(pending_wakes), target_chat_id[:8]
+                )
 
         producer = asyncio.create_task(_produce())
 
@@ -514,14 +555,16 @@ class ChatStreamMixin(_Host):
             event_queue=event_queue,
             perm_queue=perm_queue,
             implementing_plan=self.implementing_plan if is_viewed else "",
-            scope=pump_scope,
+            scope=_vis.SCOPE_AGENT,   # until ``read_scope``
             chat_owner=_turn_row.get("user_sub") or "",
             chat_agent=_turn_row.get("agent") or scope_agent or "",
         )
         pump.message_queue = msg_queue  # share the utterance list with the producer
         pump.system_queue = sys_queue   # share system prompt queue with producer
         pump.system_queue_consumer = True  # this producer drains it each turn
-        pump.wake_person = self.user_sub or ""  # the turn runs as this socket's person
+        pump.wake_person = inputs_of or ""  # the person whose input the turn takes
+        pump.carried = carried
+        pump.identity = identity or ""
         pump.artifact_queue = art_queue  # share artifact-interaction queue too
         pump.queue_closed = False  # this producer drains them until it closes them
         pump.stop_and_send = stop_flags  # ownership marker: this producer drains
@@ -618,8 +661,8 @@ class ChatStreamMixin(_Host):
         # button, no timer, until a refresh rebuilt from live_state. Ordered
         # after warmup_started/warmup_ready (same socket), duplicate-safe
         # (setStreaming is idempotent).
-        await self._send({"type": wire.CHAT_STATUS, "chat_id": frame_chat_id,
-                     "status": chat_phase.STREAMING})
+        await self._send({"type": wire.CHAT_STATUS, "chat_id": frame_chat_id, "status": chat_phase.STREAMING,
+                          **await dashboard_turn_lock.line_of_pump(pump)})
         if snapshot is not None:
             await self._send_text(snapshot)
             logger.info("WS dashboard: sent live_state after attach for chat=%s", pump.chat_id)
@@ -682,7 +725,8 @@ class ChatStreamMixin(_Host):
         runs now: a frame that starts no turn and carries no turn state for
         this view (a notification, the badge count, the share inbox, another
         chat's end-of-turn alert, a file's change, the install, transfer and
-        satellite lifecycles, a machine that came or went), or a status, read receipt or warmup heartbeat
+        satellite lifecycles, a machine that came or went), a notice about the
+        files of the message the turn sends, or a status, read receipt or warmup heartbeat
         of a chat other than the viewed one and the pump's (the sidebar dots
         and badges of the other chats; the viewed chat's own ``ready`` would
         turn Stop back into Send). Everything else (a server turn, the
@@ -690,6 +734,10 @@ class ChatStreamMixin(_Host):
         kind = item.get("type") if isinstance(item, dict) else None
         if kind in _TURN_FREE_FRAMES:
             return True
+        if kind == wire.NOTIFY_CHAT_UI_FRAME:
+            frame = item.get("frame")
+            return (isinstance(frame, dict) and frame.get("type") == wire.SYSTEM
+                    and frame.get("subtype") in _TURN_FREE_NOTICES)
         if kind in (wire.CHAT_STATUS, wire.CHAT_READ, wire.WARMUP_HEARTBEAT):
             cid = item.get("chat_id") or ""
             return bool(cid) and cid not in (self.chat_id, pump_chat_id)
@@ -781,7 +829,7 @@ class ChatStreamMixin(_Host):
                 # frames would keep rendering into the new view.
                 logger.info("WS dashboard: %s during pump streaming: detaching", cm_type)
                 pump.detach(ws_queue)
-                self.pending_control_requests.clear()
+                dashboard_bind.leave_requests(self)
                 result["detached"] = True
                 result["resume_msg"] = client_msg
                 return True
@@ -789,7 +837,7 @@ class ChatStreamMixin(_Host):
                 pump.detach(ws_queue)
                 result["detached"] = True
                 return True
-            else:
+            elif not await self._turn_refused(spec, client_msg):
                 outcome = await getattr(self, spec.handler)(client_msg, stream=stream)
                 if outcome == wire.HANDLED_BREAK:
                     return True
@@ -887,18 +935,10 @@ class ChatStreamMixin(_Host):
             })
 
         elif pt == wire.PUMP_APP_ACTION:
-            # Drained app send_prompt action: same chip-at-
-            # delivery contract as artifact_interaction.
-            await self._send({
-                "type": wire.APP_ACTION,
-                "app_id": item.get("app_id", ""),
-                "slug": item.get("slug", ""),
-                "title": item.get("title", ""),
-                "action_id": item.get("action_id", ""),
-                "label": item.get("label", ""),
-                "prompt": item.get("prompt", ""),
-                "chat_id": frame_chat_id,
-            })
+            # A drained or steered app note: the item is the frame
+            # (``artifact_events.ws_frame``), so a steered note keeps its mark.
+            frame = {k: v for k, v in item.items() if k != "pump_type"}
+            await self._send({**frame, "type": wire.APP_ACTION, "chat_id": frame_chat_id})
 
         elif pt == wire.PUMP_IS_DONE:
             pass  # Turn boundary: pump already saved to DB
@@ -1040,8 +1080,7 @@ class ChatStreamMixin(_Host):
                 self._cancel_artifacts(self.chat_id)
                 self.implement_queue[:] = [
                     it for it in self.implement_queue if (it.chat_id or self.chat_id) != self.chat_id]
-                self.chat_id = None
-                self.session_id = None
+                dashboard_bind.off_chat(self)
                 break
 
             if result.get("resume_msg"):
@@ -1141,6 +1180,24 @@ class ChatStreamMixin(_Host):
         self.implement_queue[:] = [q for q in self.implement_queue
                                    if (q.chat_id or chat_id) != chat_id]
 
+    async def _turn_person(self, chat_id: str, sid: str) -> tuple[str | None, str | None, Any]:
+        """``(inputs of, identity, take)`` of a turn on ``sid``: this socket's
+        person twice and None (the claim keeps only ``cap_taker``'s), except on
+        a judged chat: the person its context names, whose input it takes only
+        while attended (``runs_for_nobody``), and ``takes_wake``'s."""
+        chat = await self._judged_chat_row(chat_id)
+        if chat is None:
+            return self.user_sub or "", self.user_sub or "", None
+        from core.config import spender
+        from core.session import session_state
+        identity = await run_db(spender.session_person, sid)
+        lane = chat.get("origin") == "delegated"
+        attended = not session_state.runs_for_nobody(sid, chat_id, lane=lane)
+        return ((identity if attended else None), identity,
+                chat_rebuild.takes_wake(identity, chat.get("agent") or "", built=session_state.built_role(sid),
+                                        built_for=await run_db(chat_rebuild.built_for_now, sid, chat.get("agent") or ""),
+                                        lane=lane))
+
     def _take_connection_items(self, chat_id: str) -> tuple[list[TurnInput], list[dict]]:
         """The implement message and the interactions the connection holds
         for ``chat_id``, taken out in order; the other chats' stay."""
@@ -1184,15 +1241,20 @@ class ChatStreamMixin(_Host):
             return live.source_type not in session_kind.EXTERNAL_DRIVEN_SOURCE_TYPES
         if q.claimed:
             # Another starter (the headless delivery) brings the chat's next
-            # turn up: this viewer attaches to it.
-            return await self._await_chat_pump(cid)
+            # turn up: this viewer attaches to it. One that let the chat go
+            # with no turn (a close's hold) leaves the drain to go on.
+            if await self._await_chat_pump(cid):
+                return True
+            live = _active_pumps.get(cid)
+            if q.claimed or (live is not None and not live.is_done):
+                return False
         mine = q.of(self.user_sub or "")
         has_items = bool(mine) or any(
             (it.chat_id or cid) == cid for it in self.implement_queue) or any(
             it.get("chat_id", cid) == cid for it in self.artifact_queue)
         if not has_items:
             return False
-        claim = q.try_claim()
+        claim = q.try_claim(self.user_sub or "")
         if claim is None:
             return False
         released = False
@@ -1212,7 +1274,7 @@ class ChatStreamMixin(_Host):
             # connection's implement message and interactions for a later drain.
             refusal = await self._sender_refusal(cid)
             if refusal:
-                await input_queue.return_items(cid, q.take(self.user_sub or ""), "drive_refused")
+                await input_queue.return_items(cid, q.take(self.user_sub or ""), "drive_refused", why=refusal)
                 return False
             taken = q.take(self.user_sub or "")
             spoken, arts = self._take_connection_items(cid)
@@ -1246,6 +1308,8 @@ class ChatStreamMixin(_Host):
                 if arts:
                     cli_text = f"{cli_text}\n\n{_ai.frame_text(arts)}"
                 probe: dict[str, Any] = {"text": cli_text, "chat_id": cid}
+                if batch.photos_dropped:
+                    probe["_photos_dropped"] = batch.photos_dropped
             else:
                 probe = {"text": _ai.frame_text(arts), "chat_id": cid, "_artifact_framed": True}
             heal = await self._heal_viewed_session(probe)
@@ -1277,20 +1341,22 @@ class ChatStreamMixin(_Host):
                                               "message_ids": [], "text": batch.text,
                                               **batch.frame_fields()},
                                         authors=(self.user_sub,))
+                    input_queue.tell_photos(cid, taken, joined=True)
                 else:
                     q.put_back(taken)
+                    self.implement_queue[:0] = spoken
                 return False
             if not self.session_id:
                 q.put_back(taken)
-                await self._send_error("No session — send warmup first")
+                self.implement_queue[:0] = spoken
+                await self._send_error("The chat's session has not started yet. Open the chat again.")
                 await self._send({"type": wire.DONE, "chat_id": cid})
                 return False
             prompt, consumed = probe["text"], None
             if batch is not None:
-                prompt, consumed = await self._prepared_prompt(cid, probe["text"],
-                                                               new_text=batch.text,
-                                                               layer=self.layer,
-                                                               session_id=self.session_id or "")
+                prompt, consumed = await self._prepared_prompt(
+                    cid, probe["text"], new_text=batch.text, layer=self.layer,
+                    session_id=self.session_id or "", framed=bool(arts))
             rows_first = asyncio.get_running_loop().create_future() if batch is not None else None
             try:
                 pump = await self._start_new_stream(
@@ -1299,6 +1365,7 @@ class ChatStreamMixin(_Host):
                     target_chat_id=cid,
                     target_layer=self.layer,
                     images=(batch.images or None) if batch is not None else None,
+                    files=(batch.files or None) if batch is not None else None,
                     rows_first=rows_first,
                     typed=batch is not None,
                 )
@@ -1315,6 +1382,7 @@ class ChatStreamMixin(_Host):
             if pump is None:
                 self._restore_abort_flags(cid, consumed)
                 q.put_back(taken)
+                self.implement_queue[:0] = spoken
                 handed = True
                 await self._send({"type": wire.DONE, "chat_id": cid})
                 return False
@@ -1322,7 +1390,7 @@ class ChatStreamMixin(_Host):
                 self._announce_sent(cid, taken + [
                     input_queue.QueuedInput(queue_id="", chat_id=cid,
                                             author_sub=self.user_sub or "", item=it)
-                    for it in spoken], rows_first)
+                    for it in spoken], rows_first, pump)
             return True
         except BaseException:
             # A heal or a start that raised (a warmup refused because the
@@ -1377,7 +1445,7 @@ class ChatStreamMixin(_Host):
             await asyncio.sleep(0.05)
         return False
 
-    def _announce_sent(self, cid: str, items: list, rows_first: asyncio.Future) -> None:
+    def _announce_sent(self, cid: str, items: list, rows_first: asyncio.Future, pump=None) -> None:
         """The rows of a delivered batch, one per message, submitted now (no
         await since its pump registered, so the lane orders them before
         every row of the turn), then ``queue_sent`` with their ids to the
@@ -1399,62 +1467,8 @@ class ChatStreamMixin(_Host):
                                       "message_ids": fut.result(), "text": batch.text,
                                       **batch.frame_fields()},
                                 authors={qi.author_sub for qi in items})
+            input_queue.tell_photos(cid, items)
             if not rows_first.done():
                 rows_first.set_result(fut.result())
 
-        q.accept_job(items).add_done_callback(_landed)
-
-    def _find_task_pump(self) -> ChatStreamPump | None:
-        """For multi-turn task chats, find an active pump on any related run.
-
-        Multi-turn delegates share a session_id but each turn has its own
-        chat_id (task-{runId}). The user views the first run's chat, but the
-        active pump may be on a later turn's chat_id.
-        """
-        if not session_kind.is_task_chat_id(self.chat_id):
-            return None
-        run_id = session_kind.run_id_of_chat(self.chat_id)
-        run = task_store.get_run(run_id)
-        if not run or not run.get("session_id"):
-            return None
-        related = task_store.list_runs(limit=50, session_id=run["session_id"])
-        for r in related:
-            if r.get("chat_id") and r["chat_id"] != self.chat_id:
-                p = _active_pumps.get(r["chat_id"])
-                if p and not p.is_done:
-                    return p
-        return None
-
-    def _ensure_bg_monitor(self,
-        session: str | None = None,
-        chat: str | None = None,
-        layer_: "ExecutionLayer | None" = None,
-    ) -> None:
-        """Launch the background monitors for a session's pending cohorts
-        (``arm_bg_monitors``, idempotent via the monitors' per-session guards).
-        Defaults to the connection's VIEWED session/chat/layer (turn-end +
-        reconnect); a headless server turn passes its own explicit (session,
-        chat, layer) so a backgrounded review/synthesis turn on a non-viewed
-        chat still gets its review nudge."""
-        arm_bg_monitors(layer_ or self.layer, session or self.session_id,
-                        chat or self.chat_id)
-
-    # Per-chat live-dot broadcasts (chat_status) are emitted by the PUMP itself
-    # on every turn start/end — viewed, detached, or headless — via
-    # notification_manager.broadcast_chat_status. No per-connection emission
-    # needed here anymore.
-
-    async def _arm_bg_monitor_after(self,
-        pump: ChatStreamPump, sid: str, cid: str, lyr,
-    ) -> None:
-        """Await a pump's completion, then arm the bg-agent/command monitors for
-        its (session, chat, layer). Spawned by _start_new_stream for EVERY turn
-        (non-blocking), so a turn that leaves background subagents or commands
-        running gets its badges cleared + review nudge even when the viewer
-        detached mid-turn. Awaiting the pump task (not the turn's last event)
-        matters: it completes only after the producer's finally ran, which is
-        where Codex registers bg sub-agents that outlive the turn — checking
-        has_pending any earlier can miss them (``arm_bg_monitors_after``)."""
-        from core.events.pump_bg_monitors import arm_bg_monitors_after
-        await arm_bg_monitors_after(pump, lyr or self.layer, sid or self.session_id,
-                                    cid or self.chat_id)
+        q.accept_job(items, pump=pump).add_done_callback(_landed)

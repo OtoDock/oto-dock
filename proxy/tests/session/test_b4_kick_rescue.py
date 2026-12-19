@@ -16,6 +16,7 @@ import asyncio
 
 import pytest
 
+from tests.fixtures.wake_defaults import bare
 from ws.dashboard import _extract_server_kicks
 
 
@@ -65,10 +66,10 @@ def _result(cid: str) -> dict:
 
 @pytest.mark.asyncio
 async def test_task_result_prompt_is_parked_off_loop(monkeypatch):
-    """An undrained delegate result is persisted (event row + durable wake)
-    through the DB executor, never on the loop thread; the wake names the
-    closing socket's person at their role on the chat's agent, read there
-    too."""
+    """An undrained delegate result's wake is stored through the DB
+    executor, never on the loop thread, and no row is written (the row is
+    the send's transaction's); the wake names the closing socket's person
+    at their role on the chat's agent, read there too."""
     import threading
 
     from auth import providers
@@ -104,12 +105,12 @@ async def test_task_result_prompt_is_parked_off_loop(monkeypatch):
     q.put_nowait(_result("c1"))
     q.put_nowait(_kick("c2"))
 
-    kicks = await _extract_server_kicks(q, person="user-ann")
+    kicks = await _extract_server_kicks(q, kept_for=_as("user-ann"))
 
     assert [k["chat_id"] for k in kicks] == ["c2"]
-    assert seen["event_type"] == "delegate_result"
-    assert seen["park"] == ("c1", "result!", {"person": "user-ann", "role": "editor"})
-    for key in ("add_thread", "chat_thread", "role_thread", "park_thread"):
+    assert "event_type" not in seen
+    assert seen["park"] == ("c1", "result!", {"person": "user-ann", "role": "editor", "by": ""})
+    for key in ("chat_thread", "role_thread", "park_thread"):
         assert seen[key] != loop_ident, key
 
 
@@ -123,11 +124,11 @@ async def test_a_parked_result_with_no_person_stores_none(monkeypatch):
     q: asyncio.Queue = asyncio.Queue()
     q.put_nowait(_result("c1"))
     assert await _extract_server_kicks(q) == []
-    assert parked == [("c1", "result!", {"person": "", "role": ""})]
+    assert parked == [("c1", "result!", {"person": "", "role": "", "by": ""})]
 
 
 @pytest.mark.asyncio
-async def test_a_parked_result_is_stored_as_the_socket_person(temp_db):
+async def test_a_parked_result_is_stored_as_its_person(temp_db):
     """The stored record carries the person and their role on the agent, so
     the redelivery sweep runs the result as them."""
     from storage.identity import db_users
@@ -135,25 +136,97 @@ async def test_a_parked_result_is_stored_as_the_socket_person(temp_db):
     db_users.add_user_agent("user-viewer", "a1", "editor", "user-admin")
     q: asyncio.Queue = asyncio.Queue()
     q.put_nowait(_result("c-ann"))
-    await _extract_server_kicks(q, person="user-viewer")
-    assert temp_db.claim_pending_wake_records("c-ann") == [
+    await _extract_server_kicks(q, kept_for=_as("user-viewer"))
+    assert bare(temp_db.claim_pending_wake_records("c-ann")) == [
         {"prompt": "result!", "person": "user-viewer", "role": "editor", "by": ""}]
 
 
 @pytest.mark.asyncio
-async def test_a_parked_result_keeps_its_files_and_ending(temp_db):
-    """The close rescue's event row is rebuilt through the same helper as the
-    socket rung's: the typed ending, the verdict and the worker's files ride."""
-    import json
+async def test_a_parked_result_puts_its_record_back_and_writes_no_row(temp_db):
+    """The wake an undrained result carries was claimed from the store: it
+    goes back as it was (its run, ``since`` and tries), and the close writes
+    no row, which is the send's transaction's."""
     temp_db.create_chat("c-files", "user-ann", "a1")
-    item = {**_result("c-files"), "reason": "limit", "resets_at": "2026-10-01T15:00:00+00:00",
-            "files": [{"path": "workspace/inbox/a/r.md", "bytes": 1}],
-            "files_skipped": [], "verdict": {"check": "k", "round": 1, "summary": "s"}}
+    record = {"prompt": "result!", "person": "user-ann", "role": "editor", "by": "",
+              "run_id": "run-r1", "since": "2026-11-20T08:00:00+00:00", "tries": 1}
     q: asyncio.Queue = asyncio.Queue()
-    q.put_nowait(item)
-    await _extract_server_kicks(q)
-    rows = [m for m in temp_db.get_chat_messages("c-files") if m.get("event_type") == "delegate_result"]
-    data = json.loads(rows[-1]["event_data"])
-    assert data["reason"] == "limit" and data["resets_at"] == "2026-10-01T15:00:00+00:00"
-    assert data["files"] == [{"path": "workspace/inbox/a/r.md", "bytes": 1}]
-    assert data["verdict"]["check"] == "k" and data["files_skipped"] == []
+    q.put_nowait({**_result("c-files"), "run_id": "run-r1", "record": record})
+    await _extract_server_kicks(q, kept_for=_as("user-viewer"))
+    assert [m for m in temp_db.get_chat_messages("c-files") if m.get("event_type") == "delegate_result"] == []
+    assert temp_db.claim_pending_wake_records("c-files") == [record]
+
+
+def _as(person: str):
+    async def _kept_for(item: dict) -> dict:
+        return {"person": person, "by": "", "role": ""}
+    return _kept_for
+
+
+@pytest.mark.asyncio
+async def test_a_closing_socket_parks_a_result_for_the_person_it_is_for(temp_db, monkeypatch):
+    """A result routed through another person's socket on a shared chat is
+    parked for the person its delivery named, never the socket's."""
+    from storage.identity import db_users
+    from ws.dashboard_chat_send import ChatSendMixin
+    from ws.dashboard_chat_stream import ChatStreamMixin
+    from ws.dashboard_server_events import ServerNotificationController
+    temp_db.create_chat("c-pool", "agent::a1", "a1")
+    db_users.add_user_agent("user-viewer", "a1", "editor", "user-admin")
+
+    class _Socket(ServerNotificationController, ChatStreamMixin, ChatSendMixin):
+        user_sub, agent_name = "user-admin", "a1"
+        user = {"sub": "user-admin", "username": "admin"}
+
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait({**_result("c-pool"), "wake_person": "user-viewer"})
+    await _extract_server_kicks(q, kept_for=_Socket()._kept_item_for)
+    assert [r["person"] for r in temp_db.claim_pending_wake_records("c-pool")] == ["user-viewer"]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_socket_keeps_a_wake_of_nobody_with_its_creator_and_role(temp_db):
+    """A result that names nobody keeps who created it and the role it runs
+    at, so its creator's turn or the sweep still runs it."""
+    from ws.dashboard_chat_send import ChatSendMixin
+    from ws.dashboard_chat_stream import ChatStreamMixin
+    from ws.dashboard_server_events import ServerNotificationController
+    temp_db.create_chat("c-own", "agent::a1", "a1")
+
+    class _Socket(ServerNotificationController, ChatStreamMixin, ChatSendMixin):
+        user_sub, agent_name = "user-admin", "a1"
+        user = {"sub": "user-admin", "username": "admin"}
+
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait({**_result("c-own"), "wake_person": "", "wake_by": "user-viewer",
+                  "wake_role": "editor"})
+    await _extract_server_kicks(q, kept_for=_Socket()._kept_item_for)
+    assert bare(temp_db.claim_pending_wake_records("c-own")) == [
+        {"prompt": "result!", "person": "", "role": "editor", "by": "user-viewer"}]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_that_names_nobody_is_kept_for_its_sessions_person_or_role(
+        temp_db, monkeypatch):
+    """A job's review with no person named is kept for the person the
+    session's context names; on the agent's own session, at the role it was
+    built with, so the sweep can still run it."""
+    from auth.path_policy import SecurityContext
+    from core.session import session_state
+    from ws.dashboard_chat_send import ChatSendMixin
+    from ws.dashboard_chat_stream import ChatStreamMixin
+    from ws.dashboard_server_events import ServerNotificationController
+    temp_db.create_chat("c-rev", "agent::a1", "a1")
+
+    class _Socket(ServerNotificationController, ChatStreamMixin, ChatSendMixin):
+        user_sub, agent_name = "user-admin", "a1"
+        user = {"sub": "user-admin", "username": "admin"}
+
+    for sid, username, kept in (
+            ("s-own", "", {"person": "", "by": "", "role": "manager"}),
+            ("s-viewer", "viewer", {"person": "user-viewer", "by": "", "role": ""})):
+        monkeypatch.setitem(session_state._session_security, sid, SecurityContext(
+            role="manager", username=username, agent="a1", is_admin_agent=False))
+        if username:
+            monkeypatch.setattr(temp_db, "get_user_sub_by_username",
+                                lambda name: "user-viewer" if name == "viewer" else None)
+        assert await _Socket()._wake_for({}, "c-rev", sid) == kept, sid

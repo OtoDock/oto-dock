@@ -1,16 +1,18 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { useAuth } from '../../../contexts/AuthContext'
-import { postSaveAndWait, useCollaboraIdle } from '../../../hooks/useCollaboraIdle'
+import { postSaveAndWait, RENEW_RETRY_MS, renewPass, useCollaboraIdle, type Renewal } from '../../../hooks/useCollaboraIdle'
 import { useCollaboraLiveReload } from '../../../hooks/useCollaboraLiveReload'
 import { emitFileUpdate } from '../../../lib/fileUpdates'
+import { apiJson } from '../../../lib/http/apiJson'
+import { clickDownload } from '../../../lib/http/download'
+import { isEditable } from '../../../lib/ui/editable'
 import type { PushedDocument } from '../../../store/documentPaneStore'
+import Viewer from '../../viewer/Viewer'
+import { SAY, viewerKind, type ViewerItem } from '../../viewer/viewerSource'
 import CollaboraFrame, { type CollaboraFrameData } from './CollaboraFrame'
-
-/** How long after its push a pushed token is trusted. Tokens last 4 h, but
- * the push may reuse a token cached for up to 3.5 h, so about 30 minutes of
- * validity is the only guarantee. Past this age (or with no pushed token)
- * each load mints a fresh one through the chat-scoped route. */
-export const LIVE_URL_TRUST_MS = 15 * 60 * 1000
+import DocumentChangedBar, { DocumentNote } from './DocumentChangedBar'
+import { overOneSave, readOnlyOver, RENEW_REFUSED, useDocumentChanged } from './documentChanged'
+import { withName } from './documentDownloads'
 
 /** How long a leave waits for Collabora to answer the save it asked for. */
 export const LEAVE_SAVE_TIMEOUT_MS = 5000
@@ -53,6 +55,9 @@ interface Props {
   shown: boolean
   /** The file's newest live push, in memory (with its token). */
   pushed?: PushedDocument
+  /** The live file's own link (the push's or the listing's), which the
+   * viewer reads a PDF or a picture through, as the pane's Download does. */
+  downloadUrl?: string
   onDirtyChange?: (dirty: boolean) => void
   /** The live file is gone (its mint answered 404). */
   onLiveGone?: () => void
@@ -65,6 +70,8 @@ interface Props {
 }
 
 type Status = 'loading' | 'ready' | 'failed' | 'gone'
+/** What stops the viewer's load: the pane says it, with Retry where one helps. */
+type ViewProblem = 'failed' | 'gone' | 'tooLarge'
 
 /** The claims of a WOPI token (a JWT), read for the pane's own choices:
  * the WOPI host and the editor relay enforce them. */
@@ -76,12 +83,6 @@ const tokenClaims = (token: string | null | undefined): { permissions?: unknown;
   } catch {
     return null
   }
-}
-
-/** The `permissions` claim of a WOPI token, for the words only. */
-const tokenPermissions = (token: string | null | undefined): 'edit' | 'view' | null => {
-  const permissions = tokenClaims(token)?.permissions
-  return permissions === 'edit' || permissions === 'view' ? permissions : null
 }
 
 const permissionsOf = (j: { permissions?: unknown } | null): 'edit' | 'view' | null =>
@@ -110,20 +111,18 @@ const parseMessage = (data: unknown): { MessageId?: string; Values?: Record<stri
   }
 }
 
-const editable = (el: Element | null): el is HTMLElement =>
-  !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
-    || (el instanceof HTMLElement && el.isContentEditable))
-
 /** The editor of the document pane: the live file (`preview-wopi-url`) or a
  * version (`snapshot-wopi-url`, view only). Tokens are minted per load and
  * kept in this component's state only; `CollaboraFrame` posts them. */
 const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFrame({
-  chatId, fileId, filename, snapshotId, shown, pushed, onDirtyChange, onLiveGone, onVersionGone,
+  chatId, fileId, filename, snapshotId, shown, pushed, downloadUrl, onDirtyChange, onLiveGone, onVersionGone,
   onPermissions, className,
 }, ref) {
   const { authConfig, user } = useAuth()
   const viewer = user?.sub ?? ''
   const live = !snapshotId
+  // A PDF or a picture opens in the platform's viewer, an Office file in the editor.
+  const viewKind = viewerKind(filename)
   const [loadKey, setLoadKey] = useState(0)
   const [frame, setFrame] = useState<CollaboraFrameData | null>(null)
   // The editor frame's key moves with the frame a load decided, never
@@ -182,16 +181,26 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
 
   // A file_updated disk change reloads a clean live document and offers
   // Reload on unsaved edits; a version never reloads (its copy is fixed).
-  const { iframeRef, reloadAvailable, doReload, modifiedRef } = useCollaboraLiveReload({
+  // While the bar shows, nothing reloads it but the person.
+  const barShownRef = useRef(false)
+  const { iframeRef, reloadAvailable, doReload, clearReload, modifiedRef } = useCollaboraLiveReload({
     fileId: live ? fileId : undefined,
     reload: reloadOnChange,
+    holdRef: barShownRef,
   })
   const reloadNow = useCallback(() => {
     forceReload.current = true
     doReload()
   }, [doReload])
-  const changedUnderEditsRef = useRef(reloadAvailable)
-  changedUnderEditsRef.current = reloadAvailable
+  // A save the server refused for this load's document, or a change under
+  // unsaved edits: the bar (``useDocumentChanged``), with the page's leave
+  // prompt while it shows.
+  const { bar, renewRefused, onRenewRefused, dismissRenewRefused } = useDocumentChanged({
+    loadKey, url: live ? frame?.url : '', reloadAvailable, clearReload, holdRef: barShownRef,
+  })
+  // "Open the new version": the next load mints a new document of the file
+  // as it is now (``fresh``), not the one that holds the person's edits.
+  const freshNext = useRef(false)
 
   // A new push of the file on show is the same news as a disk change, but
   // a document a file update already opened (the write's file_updated came
@@ -207,15 +216,25 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
     emitFileUpdate({ agent_slug: '', rel_path: '', file_id: fileId, source: 'disk' })
   }, [pushed?.generation, pushed?.wopiUrl, live, fileId])
 
-  // Each load decides its own source: a pushed token while its push is
-  // under 15 minutes old, the load is the push's and the token names the
-  // signed-in person (the editor relay admits only a token minted for its
-  // own person: a push that reached this pane with another's, or with
-  // none, mints), else a fresh mint. Never persisted.
+  // Each load decides its own source: the push's frame when the load is the
+  // push's and its pass names the signed-in person (the editor relay admits
+  // only a pass minted for its own person: a push that reached this pane with
+  // another's, or with none, mints), else a fresh mint. A pushed pass is
+  // never posted as it came: it names no sign-in and lasts minutes, so it is
+  // first traded at the renewal route for a pass of this sign-in, whatever
+  // its age, which needs no preview row (a push the turn has not stored yet
+  // opens too). The same trade serves the fallback after a failed mint, and a
+  // refused trade falls back to the mint, which gives what the person may do
+  // now. A trade that got no answer is asked again while the pane loads.
+  // Never persisted.
   useEffect(() => {
+    // A PDF or a picture is the viewer's: no editor, no token.
+    if (viewKind) return
     let alive = true
     const fromPush = nextFromPush.current
     nextFromPush.current = false
+    const fresh = freshNext.current
+    freshNext.current = false
     lastLoad.current = { at: Date.now(), generation: lastGeneration.current, fromPush }
     loadedSrc.current = ''  // until this load decides its frame
     setStatus('loading')
@@ -226,53 +245,114 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
       && !!viewer && tokenClaims(p.accessToken)?.user_sub === viewer
       ? { url: p.wopiUrl, token: p.accessToken, ttl: p.accessTokenTtl } : null
     const allows = (perm: 'edit' | 'view' | null) => { if (live) onPermissionsRef.current?.(perm) }
-    const takePushed = () => {
+    const retry: number[] = []
+    // ``minted``: the chat's own open came first and failed.
+    const takePushed = async (minted: boolean) => {
+      let answer: Renewal = await renewPass(pushedFrame!.token!)
+      while (alive && answer === null) {
+        await new Promise<void>((r) => { retry.push(window.setTimeout(r, RENEW_RETRY_MS)) })
+        if (alive) answer = await renewPass(pushedFrame!.token!)
+      }
+      if (!alive) return
+      if (answer === 'refused' || answer === null) {
+        // The pushed pass held more than the person may do now: the chat's
+        // own open gives what they may (a reader's view).
+        if (!minted) mint(true)
+        else {
+          setNote(RENEW_REFUSED)
+          setStatus('failed')
+        }
+        return
+      }
       loadedSrc.current = wopiSrcOf(pushedFrame!.url)
-      setFrame(pushedFrame)
+      setFrame({ url: pushedFrame!.url, token: answer.token, ttl: answer.ttl })
       setFrameKey(loadKey)
       setStatus('ready')
-      allows(tokenPermissions(pushedFrame!.token))
+      allows(answer.permissions)
+      if (answer.readOnlyOver) setNote(overOneSave(answer.readOnlyOver))
     }
-    allows(null)
-    if (fromPush && pushedFrame && Date.now() - p!.generation < LIVE_URL_TRUST_MS) {
-      takePushed()
-      return
-    }
-    const url = live
-      ? `/v1/documents/preview-wopi-url?chat_id=${encodeURIComponent(chatId)}&file_id=${encodeURIComponent(fileId)}`
-      : `/v1/documents/snapshot-wopi-url?chat_id=${encodeURIComponent(chatId)}&snapshot_id=${encodeURIComponent(snapshotId!)}`
-    fetch(url, { credentials: 'include' })
-      .then(async (r) => {
-        if (!alive) return
-        if (r.ok) {
-          const j = await r.json()
-          const f = frameFrom(j)
-          if (f) {
-            loadedSrc.current = wopiSrcOf(f.url)
-            setFrame(f)
-            setFrameKey(loadKey)
-            setStatus('ready')
-            allows(permissionsOf(j))
+    // ``traded``: the pushed pass was refused already, so a failed open
+    // does not ask for it again.
+    const mint = (traded: boolean) => {
+      const url = live
+        ? `/v1/documents/preview-wopi-url?chat_id=${encodeURIComponent(chatId)}&file_id=${encodeURIComponent(fileId)}${fresh ? '&fresh=1' : ''}`
+        : `/v1/documents/snapshot-wopi-url?chat_id=${encodeURIComponent(chatId)}&snapshot_id=${encodeURIComponent(snapshotId!)}`
+      fetch(url, { credentials: 'include' })
+        .then(async (r) => {
+          if (!alive) return
+          if (r.ok) {
+            const j = await r.json()
+            const f = frameFrom(j)
+            if (f) {
+              loadedSrc.current = wopiSrcOf(f.url)
+              setFrame(f)
+              setFrameKey(loadKey)
+              setStatus('ready')
+              allows(permissionsOf(j))
+              const over = readOnlyOver(j)
+              if (over) setNote(overOneSave(over))
+              return
+            }
+          }
+          if (pushedFrame && !traded) { void takePushed(true); return }
+          if (r.status === 404) {
+            setStatus('gone')
+            if (live) onLiveGone?.()
+            else onVersionGone?.()
             return
           }
-        }
-        if (pushedFrame) { takePushed(); return }
-        if (r.status === 404) {
-          setStatus('gone')
-          if (live) onLiveGone?.()
-          else onVersionGone?.()
-          return
-        }
-        setStatus('failed')
-      })
-      .catch(() => {
-        if (!alive) return
-        if (pushedFrame) takePushed()
-        else setStatus('failed')
-      })
-    return () => { alive = false }
+          if (traded && r.status === 403) setNote(RENEW_REFUSED)
+          setStatus('failed')
+        })
+        .catch(() => {
+          if (!alive) return
+          if (pushedFrame && !traded) void takePushed(true)
+          else setStatus('failed')
+        })
+    }
+    allows(null)
+    if (fromPush && pushedFrame && !fresh) void takePushed(false)
+    else mint(false)
+    return () => { alive = false; retry.forEach(clearTimeout) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadKey, chatId, fileId, snapshotId])
+
+  // The viewer's file: the live file through its own link, a version through
+  // the link the pane's "Download this version" prepares, read whole (a
+  // later download may remove that copy).
+  const onVersionGoneRef = useRef(onVersionGone)
+  useLayoutEffect(() => { onVersionGoneRef.current = onVersionGone })
+  const viewKey = `${fileId}|${snapshotId ?? ''}|${live ? downloadUrl ?? '' : ''}|${loadKey}`
+  const [versionItem, setVersionItem] = useState<{ key: string; item: ViewerItem } | null>(null)
+  // What stopped the load on show: the next one (a push, Retry, Refresh)
+  // starts with none.
+  const [viewProblem, setViewProblem] = useState<{ key: string; problem: ViewProblem } | null>(null)
+  const stopped = viewProblem?.key === viewKey ? viewProblem.problem : null
+  useEffect(() => {
+    if (!viewKind || live || !snapshotId) return
+    // A version the pane leaves is withdrawn: the one on show waits for no
+    // copy of it.
+    const leave = new AbortController()
+    apiJson<{ download_url: string }>('/v1/documents/download', {
+      method: 'POST',
+      signal: leave.signal,
+      json: { chat_id: chatId, file_id: fileId, snapshot_id: snapshotId, format: '' },
+    }).then((a) => {
+      if (!leave.signal.aborted) setVersionItem({ key: viewKey, item: { name: filename, kind: viewKind, link: a.download_url, whole: true } })
+    }).catch((e: unknown) => {
+      if (leave.signal.aborted) return
+      const status = (e as { status?: number } | null)?.status
+      setViewProblem({ key: viewKey, problem: status === 404 ? 'gone' : status === 413 ? 'tooLarge' : 'failed' })
+      if (status === 404) onVersionGoneRef.current?.()
+    })
+    return () => leave.abort()
+  }, [viewKind, live, snapshotId, chatId, fileId, filename, viewKey])
+  const viewerItem: ViewerItem | null = !viewKind ? null
+    : live ? (downloadUrl ? { name: filename, kind: viewKind, link: downloadUrl } : null)
+    : versionItem?.key === viewKey ? versionItem.item : null
+  useEffect(() => {
+    if (viewKind && live) onPermissionsRef.current?.('view')
+  }, [viewKind, live, fileId])
 
   // Collabora's status stream: the dirty flag (for the pane and the page's
   // leave prompt), the end of loading (the focus guard).
@@ -297,7 +377,7 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
     const host = hostRef.current
     if (!host || !frame) return
     const held = document.activeElement
-    if (!editable(held) || host.closest('[data-document-pane]')?.contains(held)) return
+    if (!isEditable(held) || host.closest('[data-document-pane]')?.contains(held)) return
     let armed = true
     // A touch inside the editor never reaches this page, so on a touch
     // screen the guard cannot learn the person tapped the document: it
@@ -359,13 +439,10 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
     if (!live) return true
     // The file changed under these edits: a save is refused (WOPI 1010), and
     // Collabora confirms its in-editor save whatever the upload answers and
-    // then reports the document unmodified, so the banner, not the dirty
-    // flag, tells: only the person can resolve it, in the editor (discard or
-    // overwrite) and then with Reload.
-    if (changedUnderEditsRef.current) {
-      setNote('This file changed while you edited it. In the editor, choose discard or overwrite, then Reload.')
-      return false
-    }
+    // then reports the document unmodified, so the bar, not the dirty flag,
+    // tells: only the person can resolve it (Overwrite in the editor, or the
+    // bar's new version), and the bar says how.
+    if (barShownRef.current) return false
     const ok = await requestSave()
     setNote(ok ? '' : 'Not saved yet: the editor has not confirmed the save. Try again in a moment.')
     return ok
@@ -375,15 +452,20 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
   // a file changed under the edits is the banner's to resolve.
   const save = useCallback(async (timeoutMs?: number): Promise<boolean> => {
     if (!live) return true
-    if (changedUnderEditsRef.current) return false
+    if (barShownRef.current) return false
     return requestSave(timeoutMs)
   }, [live, requestSave])
 
-  // The latest file: the same reset as the banner's Reload.
+  // The latest file: the same reset as the bar's new version.
   const refresh = useCallback(() => {
     pendingReload.current = false
     reloadNow()
   }, [reloadNow])
+  const openNew = useCallback(() => {
+    setNote('')
+    freshNext.current = true
+    refresh()
+  }, [refresh])
 
   useImperativeHandle(ref, () => ({ leave, save, refresh }), [leave, save, refresh])
 
@@ -392,13 +474,15 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
   // under the edits: the person decides); unsaved edits are saved first
   // (bounded: a load of the same document joins it, edits included).
   const recoverIdle = useCallback(() => {
-    if (live && changedUnderEditsRef.current) return
+    if (live && barShownRef.current) return
     void (async () => {
       if (live && modifiedRef.current) await requestSave()
       reloadNow()
     })()
   }, [live, modifiedRef, requestSave, reloadNow])
-  useCollaboraIdle({ iframeRef, hostRef, loadKey, token: frame?.token, shown, recover: recoverIdle })
+  useCollaboraIdle({
+    iframeRef, hostRef, loadKey, token: frame?.token, editorUrl: frame?.url, shown, recover: recoverIdle, onRenewRefused,
+  })
 
   // A frame on another origin than the editor's can never load (the browser
   // and Collabora's frame-ancestors check refuse it): explain the fix.
@@ -407,26 +491,49 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
   const previewOrigin = frame ? originOf(frame.url) : ''
   const originMismatch = !!authConfig && !!previewOrigin && previewOrigin !== expectedOrigin
 
+  const trouble = viewKind ? stopped : status === 'failed' || status === 'gone' ? status : null
+  const problem = trouble && (
+    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-surface-muted/80 text-sm text-secondary">
+      <span>
+        {trouble === 'gone'
+          ? (live ? SAY.gone : 'This version is no longer available.')
+          : trouble === 'tooLarge' ? SAY.tooLarge : 'The document could not be opened.'}
+      </span>
+      {trouble === 'failed' && (
+        <button onClick={refresh} className="px-2 py-1 rounded-control border border-subtle hover:bg-surface-hover text-xs">
+          Retry
+        </button>
+      )}
+    </div>
+  )
+
+  if (viewKind) {
+    return (
+      <div ref={hostRef} data-document-viewer="" className={`relative min-h-0 ${className ?? ''}`}>
+        {problem || (viewerItem && (
+          <Viewer
+            item={viewerItem}
+            reloadKey={loadKey}
+            label={filename}
+            onGone={() => {
+              // A version's link is a short-lived copy: Retry makes another.
+              setViewProblem({ key: viewKey, problem: live ? 'gone' : 'failed' })
+              if (live) onLiveGone?.()
+            }}
+            onDownload={live && downloadUrl ? () => clickDownload(withName(downloadUrl, filename), filename) : undefined}
+          />
+        ))}
+      </div>
+    )
+  }
+
   return (
     <div ref={hostRef} data-collabora-host="" className={`relative min-h-0 ${className ?? ''}`}>
-      {((reloadAvailable && live) || note) && (
+      {(bar || note || renewRefused) && (
         <div className="absolute top-0 inset-x-0 z-20 flex flex-col">
-          {(reloadAvailable && live) && (
-            <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-status-warning-solid/95 text-on-solid text-xs">
-              <span>This document changed. Reload to see the latest. Your unsaved edits will be lost.</span>
-              <button onClick={() => { setNote(''); reloadNow() }} className="shrink-0 px-2 py-0.5 rounded-sm bg-surface-card/20 hover:bg-surface-card/30 font-medium">
-                Reload
-              </button>
-            </div>
-          )}
-          {note && (
-            <div role="status" className="flex items-center justify-between gap-2 border-t border-status-warning-border px-3 py-1.5 bg-status-warning-bg text-status-warning-fg text-xs">
-              <span>{note}</span>
-              <button onClick={() => setNote('')} className="shrink-0 px-2 py-0.5 rounded-control border border-current hover:underline font-medium">
-                OK
-              </button>
-            </div>
-          )}
+          {bar && <DocumentChangedBar state={bar} onOpenNew={openNew} />}
+          {note && <DocumentNote text={note} onDismiss={() => setNote('')} />}
+          {renewRefused && <DocumentNote text={RENEW_REFUSED} onDismiss={dismissRenewRefused} />}
         </div>
       )}
       {originMismatch ? (
@@ -458,20 +565,7 @@ const DocumentFrame = forwardRef<DocumentFrameHandle, Props>(function DocumentFr
         </div>
       ) : (
         <>
-          {(status === 'failed' || status === 'gone') && (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-surface-muted/80 text-sm text-secondary">
-              <span>
-                {status === 'gone'
-                  ? (live ? 'This file is no longer there.' : 'This version is no longer available.')
-                  : 'The document could not be opened.'}
-              </span>
-              {status === 'failed' && (
-                <button onClick={refresh} className="px-2 py-1 rounded-control border border-subtle hover:bg-surface-hover text-xs">
-                  Retry
-                </button>
-              )}
-            </div>
-          )}
+          {problem}
           {status !== 'failed' && status !== 'gone' && !loaded && (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-surface-muted/80">
               <div className="flex items-center gap-2 text-sm text-secondary">

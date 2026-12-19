@@ -30,11 +30,10 @@ attached list from ``AgentConfig.excluded_mcps`` and hand it on.
 from __future__ import annotations
 
 import ast
-import subprocess
 from collections import Counter
 from pathlib import Path
 
-from tests._paths import PROXY_DIR, REPO_ROOT
+from tests._paths import PROXY_DIR, REPO_ROOT, tracked_files
 
 RULE = ("session_exclusion_reason", "filter_manifests_for_session", "preview_session_mcps",
         "build_session_mcp_config", "get_on_demand_skills_for_materialization")
@@ -99,12 +98,8 @@ _SKIP_PARTS = {"tests", "venv", ".venv", "__pycache__", "docs"}
 
 
 def _tracked_py() -> list[Path]:
-    out = subprocess.run(["git", "ls-files", "proxy"], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
-    files = []
-    for line in out.stdout.splitlines():
-        p = REPO_ROOT / line
-        if p.suffix == ".py" and not (set(p.relative_to(REPO_ROOT).parts) & _SKIP_PARTS):
-            files.append(p)
+    files = [p for p in tracked_files(("proxy",), (".py",)) if not (set(p.relative_to(REPO_ROOT).parts) & _SKIP_PARTS)]
+    assert len(files) > 500, "the guard read almost no file: a checkout problem, not a clean tree"
     return files
 
 
@@ -175,8 +170,9 @@ def test_every_site_is_known_and_reads_the_picks_or_says_why():
 # limits for the session's kind (``tool_limits``, the pairs the hook reads),
 # or is listed here with why it carries none.
 KNOWN_CONTEXTS: dict[tuple[str, int], str] = {
-    ("core/session/session_state.py", 1): "the index's reload of a persisted context, every field as kept",
+    ("core/session/state/security_codec.py", 1): "the index's reload of a persisted context, every field as kept",
     ("core/config/phone_config_builder.py", 1): "an outside session (the first construction in the file): its picks are its grants, a limit never applies",
+    ("auth/check_worker.py", 1): "the command check's reader, at its warm-up: a stand-in place that no session runs in, asked once before the reader serves",
 }
 
 

@@ -3,12 +3,14 @@ import {
   Chat, TaskChat, useDeleteChat, useRenameChat, useSetChatPinned, PINNED_VIEW,
   useSearchChats, type ListPaging, SNIPPET_MARK_START, SNIPPET_MARK_END,
 } from '../../api/chats'
+import { findTermsFor } from '../../lib/chat/findMatcher'
+import { fold, foldIndexed, originalSpan } from '../../lib/searchFold'
 import { useChatSlice } from '../../store/chatStore'
 import { useActiveChats } from '../../hooks/useActiveChats'
 import { pushEscHandler } from '../../lib/escStack'
 import Button from '../ui/Button'
 import Tooltip from '../ui/Tooltip'
-import { POPOVER, ROW_TRAIL_HOVER_REVEAL } from '../ui/classes'
+import { MENU_ITEM, MENU_ITEM_DANGER, POPOVER, ROW_TRAIL_HOVER_REVEAL } from '../ui/classes'
 import { rowAccentClass } from './projectAccents'
 import ActiveChatsPanel from './ActiveChatsPanel'
 import MoveChatConfirm from './MoveChatConfirm'
@@ -112,16 +114,16 @@ interface Props {
  * Uncontrolled (the row's edit lifecycle is keyed in ChatHistory, not the
  * row, so a row remount can't drop keystrokes). SAVING is explicit — the ✓
  * button or Enter; Esc, clicking/tapping anywhere else, and any blur all
- * CANCEL. The asymmetry is deliberate (operator-hit on mobile 2026-07-25):
- * the select-all prefill puts an accidental wipe one keystroke away, and a
- * committed rename also stamps `title_generated` (auto-titling off for that
- * chat forever) — the destructive outcome must never ride the ambient
- * gesture. The ✓ saves on POINTERDOWN with preventDefault: pointerdown
- * fires before the input's blur on both mouse and touch (blur-then-click
- * would cancel the edit before the save could land) and keeps focus in the
- * input; `doneRef` collapses the follow-up click/blur into a no-op. An
- * unchanged/empty commit is a cancel — an unchanged commit would still
- * stamp `title_generated` server-side. */
+ * CANCEL. The asymmetry is deliberate: the select-all prefill puts an
+ * accidental wipe one keystroke away, and a committed rename also stamps
+ * `title_generated` (auto-titling off for that chat forever) — the
+ * destructive outcome must never ride the ambient gesture. The ✓ saves on
+ * POINTERDOWN with preventDefault: pointerdown fires before the input's
+ * blur on both mouse and touch (blur-then-click would cancel the edit
+ * before the save could land) and keeps focus in the input; `doneRef`
+ * collapses the follow-up click/blur into a no-op. An unchanged/empty
+ * commit is a cancel — an unchanged commit would still stamp
+ * `title_generated` server-side. */
 function RenameInput({ initial, onCommit, onCancel }: {
   initial: string
   onCommit: (value: string) => void
@@ -248,18 +250,20 @@ function useDebounce(value: string, delay: number): string {
   return debounced
 }
 
-/** Highlight the first occurrence of `query` in `title` with brand styling. */
+/** Highlight the first occurrence of `query` in `title` with brand styling,
+ * found as the search finds it (no accent, any case). */
 function highlightTitle(title: string, query: string): JSX.Element {
-  if (!query) return <>{title}</>
-  const lower = title.toLowerCase()
-  const q = query.toLowerCase()
-  const idx = lower.indexOf(q)
+  const q = fold(query)
+  if (!q) return <>{title}</>
+  const folded = foldIndexed(title)
+  const idx = folded.text.indexOf(q)
   if (idx === -1) return <>{title}</>
+  const [start, end] = originalSpan(folded, idx, idx + q.length)
   return (
     <>
-      {title.slice(0, idx)}
-      <mark className="bg-action-subtle-hover text-inherit rounded-sm px-0.5">{title.slice(idx, idx + q.length)}</mark>
-      {title.slice(idx + q.length)}
+      {title.slice(0, start)}
+      <mark className="bg-action-subtle-hover text-inherit rounded-sm px-0.5">{title.slice(start, end)}</mark>
+      {title.slice(end)}
     </>
   )
 }
@@ -507,7 +511,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
   onMoveChat?: () => void
   /** Present → a "Rename" row above Delete (server-flag gated at the call site). */
   onRename?: () => void
-  /** Present → a "Share" row: the chat as a read-only snapshot (SHARING.md). */
+  /** Present → a "Share" row: the chat as a read-only snapshot. */
   onShare?: () => void
   /** Present → "Pin chat", or "Unpin chat" for a `pinned` row: this
       person's own mark, nobody else sees it. */
@@ -637,7 +641,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
                 onClick={handleMoveClick}
                 disabled={moveBusy}
                 title={moveBusy ? 'Finish or stop the current turn first' : undefined}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-secondary hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:hover:bg-transparent"
+                className={`${MENU_ITEM} disabled:opacity-50 disabled:hover:bg-transparent`}
               >
                 Runs on {mismatch.pinnedLabel}. Move to {mismatch.resolvedLabel}
               </button>
@@ -650,7 +654,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
               <button
                 onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onTogglePin() }}
                 data-testid="pin-toggle-item"
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-secondary hover:bg-surface-hover transition-colors"
+                className={MENU_ITEM}
               >
                 <PinGlyph className="w-3.5 h-3.5" />
                 {pinned ? 'Unpin chat' : 'Pin chat'}
@@ -659,7 +663,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
             {onRename && (
               <button
                 onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onRename() }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-secondary hover:bg-surface-hover transition-colors"
+                className={MENU_ITEM}
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
@@ -670,7 +674,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
             {onShare && (
               <button
                 onClick={(e) => { e.stopPropagation(); handOff(); onShare() }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-secondary hover:bg-surface-hover transition-colors"
+                className={MENU_ITEM}
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
@@ -681,7 +685,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
             {canDelete && (
               <button
                 onClick={handleDeleteClick}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-status-danger-fg hover:bg-status-danger-bg transition-colors"
+                className={MENU_ITEM_DANGER}
               >
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
@@ -712,7 +716,7 @@ function ChatItemMenu({ chatId, onDelete, onBrand = false, isOpen = false,
         <MoveChatConfirm
           target={mismatch.resolvedTarget}
           label={mismatch.resolvedLabel}
-          memory={targets ? moveMemoryOf(targets, mismatch.resolvedTarget) : MOVE_MEMORY.FILES}
+          memory={targets ? moveMemoryOf(targets) : MOVE_MEMORY.FILES}
           fromTarget={targets?.current.target ?? mismatch.pinnedTarget}
           fromLabel={targets?.current.label || mismatch.pinnedLabel}
           fromOffline={targets ? leavesOffline(targets) : false}
@@ -770,6 +774,7 @@ export default function ChatHistory({
 
   // Use search results when searching, otherwise use the mode's list
   const isSearchActive = debouncedQuery.trim().length > 0
+  // The server leaves a check's run out of the task list and its search.
   const modeChats: Chat[] = tasksMode ? (taskChats ?? []) : pinnedOn ? (pinnedChats ?? []) : chats
   // Pins came with this server: the toggle shows once a row says so, and
   // the history's rows stay loaded while the view is on.
@@ -1007,7 +1012,7 @@ export default function ChatHistory({
               const label = rowLabels?.label || chat.title || 'New Chat'
               const title = isSearchActive ? highlightTitle(label, debouncedQuery) : label
               const open = () => {
-                onSelect(chat.id, isSearchActive ? debouncedQuery : undefined,
+                onSelect(chat.id, isSearchActive ? findTermsFor(debouncedQuery, chat.match_snippet) : undefined,
                   isSearchActive ? chat.match_message_id ?? undefined : undefined)
                 closeMobileDrawer(onNavigate)
               }

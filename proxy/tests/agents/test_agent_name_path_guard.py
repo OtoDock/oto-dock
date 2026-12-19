@@ -15,7 +15,7 @@ from configuration import prompts
 
 class TestIsSafeAgentName:
     def test_accepts_real_slugs(self):
-        for good in ("otodock-developer", "system-admin", "a", "agent1", "x_y.z"):
+        for good in ("web-developer", "system-admin", "a", "agent1", "x_y.z"):
             assert app_config.is_safe_agent_name(good), good
 
     def test_rejects_traversal_and_separators(self):

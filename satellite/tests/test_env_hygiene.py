@@ -126,7 +126,7 @@ class TestNestedClaudeSessionVars:
     def test_inherited_claude_session_identity_stripped(self):
         # A satellite started from inside a Claude Code session inherits the
         # parent CLI's identity; CLAUDE_CODE_CHILD_SESSION=1 makes a spawned
-        # TUI journal no transcript (T1 2026-09-10). None may reach the child.
+        # TUI journal no transcript. None may reach the child.
         out = curate_satellite_env({**self.NESTED, "PATH": "/bin", "HOME": "/h"})
         assert out == {"PATH": "/bin", "HOME": "/h"}
 
@@ -138,7 +138,7 @@ class TestNestedClaudeSessionVars:
         # A satellite started from an agent's shell in a Codex chat inherits
         # that daemon's hook flags; every spawn sets its own.
         flags = {"OTO_HOOK_DENY_ONLY": "1", "OTO_HOOK_NO_FORWARD": "1",
-                 "OTO_HOOK_BRIDGED": "1", "OTO_INTERACTIVE": "1"}
+                 "OTO_HOOK_BRIDGED": "1", "OTO_INTERACTIVE": "1", "OTO_BASH": "/tmp/bash"}
         out = curate_satellite_env({**flags, "PATH": "/bin"})
         assert out == {"PATH": "/bin"}
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -50,40 +51,47 @@ def test_implement_plan_is_gone(temp_db):
 
 
 def test_the_session_control_routes_are_off_a_session_tokens_list(temp_db):
-    """No tool calls the session control routes (pending, abort) with a
+    """No tool calls the session control routes (pending, the close) with a
     session token: the list refuses them with its sentence before the
     route runs, for a person's token and a no-person one
     (``auth/external_endpoints.SESSION_ROUTES``)."""
     from auth.external_endpoints import SESSION_ROUTE_DETAIL
     for token in (live_session_token(SID, "pa", user_sub="user-admin"), live_session_token(SID, "pa")):
-        for method, path in (("GET", f"/v1/sessions/{SID}/pending"), ("POST", f"/v1/sessions/{SID}/abort"),
-                             ("GET", "/v1/models")):
+        for method, path in (("GET", f"/v1/sessions/{SID}/pending"), ("GET", "/v1/models")):
             r = TestClient(app).request(method, path, headers=_bearer(token))
             assert (r.status_code, r.json()["detail"]) == (403, SESSION_ROUTE_DETAIL), (method, path)
 
 
+def test_the_abort_route_is_gone():
+    """No key and no session token reached it: the close route is the one."""
+    from tests.api.test_route_table_characterization import _walk
+    table: list = []
+    _walk(app.routes, "", table)
+    paths = {row["path"] for row in table}
+    assert "/v1/sessions/{session_id}" in paths and "/v1/sessions/{session_id}/abort" not in paths
+
+
 @pytest.mark.asyncio
-async def test_abort_and_close_end_a_direct_llm_session_and_find_no_other(temp_db, monkeypatch):
-    """Both routes close a session Direct LLM's pool holds. A session a
-    machine runs is in no pool of the platform's: the answer is
-    ``not_found``, nothing is sent to its machine and its record stays (its
-    Stop and its close go through its chat)."""
+async def test_the_close_ends_a_direct_llm_session_and_a_machines(temp_db, monkeypatch):
+    """The close ends a session Direct LLM's pool holds, and one a machine
+    runs on its machine, by its incarnation, and its record goes."""
     from unittest.mock import AsyncMock, MagicMock
 
     from core.layers.direct import session as direct_session
     from core.remote.remote_execution import RemoteExecutionLayer
     from core.remote.remote_session_info import RemoteSessionInfo
-    from core.session import session_manager
+    from core.session import session_manager, session_state
     token = f"Bearer {live_session_token(SID, 'pa', user_sub='user-admin')}"
-    routes = ((sessions.abort_session_endpoint, "aborted"), (sessions.close_session_endpoint, "closed"))
+    session_state.clear_starting(SID)        # no start of it is in flight: the close takes everything
+    routes = ((sessions.close_session_endpoint, "closed"),)
     tools_closed = AsyncMock()
     monkeypatch.setattr(direct_session.mcp_pool, "close_session", tools_closed)
     for route, word in routes:
-        monkeypatch.setitem(direct_session._direct_sessions, SID, object())
+        monkeypatch.setitem(direct_session._direct_sessions, SID, SimpleNamespace(life=None, mcp_manager=None))
         assert await route(SID, authorization=token) == {"status": word, "session_id": SID}
         assert SID not in direct_session._direct_sessions
         assert await route(SID, authorization=token) == {"status": "not_found", "session_id": SID}
-    assert [c.args for c in tools_closed.await_args_list] == [(SID,), (SID,)]
+    assert [c.args for c in tools_closed.await_args_list] == [(SID,)]
 
     cm = MagicMock()
     cm.send_command = AsyncMock()
@@ -91,13 +99,21 @@ async def test_abort_and_close_end_a_direct_llm_session_and_find_no_other(temp_d
     remote = RemoteExecutionLayer(cm)
     remote._sessions[SID] = RemoteSessionInfo(
         session_id=SID, machine_id="m-1", agent_name="pa", execution_path="claude-code-cli",
-        event_queue=asyncio.Queue())
+        event_queue=asyncio.Queue(), incarnation="inc-1")
     monkeypatch.setattr(session_manager, "_remote_layer", remote)
-    for route, _word in routes:
-        assert await route(SID, authorization=token) == {"status": "not_found", "session_id": SID}
-    assert SID in remote._sessions and remote._sessions[SID].alive
-    cm.send_command.assert_not_awaited()
-    cm.send_fire_and_forget.assert_not_awaited()
+    assert await sessions.close_session_endpoint(SID, authorization=token) == {"status": "closed", "session_id": SID}
+    assert SID not in remote._sessions
+    frames = [c.args[1] for c in cm.send_command.await_args_list]
+    assert [(f["type"], f["session_id"], f["incarnation"]) for f in frames] == [("close_session", SID, "inc-1")]
+    assert await sessions.close_session_endpoint(SID, authorization=token) == {"status": "not_found", "session_id": SID}
+
+
+def test_a_session_tokens_list_holds_the_close_back(temp_db):
+    """The route takes the session's own token and the master key. The list of
+    what a session token reaches does not name the close."""
+    from auth.external_endpoints import SESSION_ROUTE_DETAIL
+    r = TestClient(app).delete(f"/v1/sessions/{SID}", headers=_bearer(live_session_token(SID, "pa")))
+    assert (r.status_code, r.json()["detail"]) == (403, SESSION_ROUTE_DETAIL)
 
 
 @pytest.mark.asyncio

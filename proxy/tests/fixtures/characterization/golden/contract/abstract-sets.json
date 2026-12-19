@@ -16,6 +16,7 @@
   "is_session_process_dead",
   "owns_session",
   "prepare_resume",
+  "record_of",
   "respond_permission",
   "send_control_request",
   "session_lock",

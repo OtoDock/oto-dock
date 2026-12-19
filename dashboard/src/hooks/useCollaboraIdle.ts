@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, type RefObject, useLayoutEffect } from 'react'
+import { apiFetch } from '../api/auth'
+import { readOnlyOver } from '../components/chat/media/documentChanged'
 
 /** How long an idle editor gets to resume by itself (a pointer crossing
  * its overlay) before it is asked once more. */
@@ -8,6 +10,35 @@ export const IDLE_RESUME_GRACE_MS = 3000
 export const IDLE_ANSWER_TIMEOUT_MS = 2000
 /** A token this close to its end is not kept by an in-place resume. */
 export const TOKEN_END_MARGIN_MS = 5 * 60 * 1000
+/** A renewal that got no answer is asked again after this, while the pass
+ * has time left. */
+export const RENEW_RETRY_MS = 30 * 1000
+
+/** What the renewal route answers for a pass: the new pass (its `ttl` the
+ * end in epoch ms, as the editor reads it; `readOnlyOver` the bound when the
+ * document opens to read only for its size), `'refused'` when the person
+ * may no longer use the document so (403), or null when it did not answer. */
+export type Renewal = { token: string; ttl: number; permissions: 'edit' | 'view'; readOnlyOver: number | null }
+  | 'refused' | null
+
+/** A new pass for the document a frame holds, from the pass it holds
+ * (`POST /v1/documents/wopi-renew`). The server judges it as every WOPI call
+ * of that pass is judged; a 401 is the page's own sign-in flow (`apiFetch`). */
+export async function renewPass(token: string): Promise<Renewal> {
+  try {
+    const res = await apiFetch('/v1/documents/wopi-renew', {
+      method: 'POST', body: JSON.stringify({ access_token: token }),
+    })
+    if (res.status === 403) return 'refused'
+    if (!res.ok) return null
+    const j = await res.json() as { access_token?: unknown; access_token_ttl?: unknown; permissions?: unknown }
+    if (typeof j.access_token !== 'string' || !j.access_token) return null
+    return { token: j.access_token, ttl: Number(j.access_token_ttl) || 0, permissions: j.permissions === 'edit' ? 'edit' : 'view',
+      readOnlyOver: readOnlyOver(j) }
+  } catch {
+    return null
+  }
+}
 
 /** The `exp` claim of a WOPI token (a JWT), in ms; null when unreadable.
  * Read for the timing only: the WOPI host judges the token. */
@@ -28,6 +59,11 @@ const parse = (data: unknown): { MessageId?: string; Values?: Record<string, unk
   } catch {
     return null
   }
+}
+
+const originOf = (url: string | null | undefined): string => {
+  if (!url) return ''
+  try { return new URL(url, window.location.href).origin } catch { return '' }
 }
 
 const post = (win: Window, MessageId: string, Values: object = {}) => {
@@ -76,11 +112,17 @@ interface Args {
   /** The token the frame was posted (its end decides whether an in-place
    * resume may keep it). */
   token?: string | null
+  /** The address the frame's document was loaded from: a renewed pass goes
+   * to its origin alone, when the editor's ask came from there. */
+  editorUrl?: string | null
   /** The frame is on show (a pane put away is not): its return to show
    * is the person's return too. */
   shown?: boolean
   /** Load the document again with a fresh token. */
   recover: () => void
+  /** The renewal of the frame's pass was refused: the person may no longer
+   * use the document so. */
+  onRenewRefused?: () => void
 }
 
 type Idle = 'active' | 'idle' | 'closed'
@@ -108,7 +150,7 @@ type Idle = 'active' | 'idle' | 'closed'
  * A load that fails after the document had loaded (a reconnect refused)
  * recovers too, once per load.
  */
-export function useCollaboraIdle({ iframeRef, hostRef, loadKey, token, shown = true, recover }: Args) {
+export function useCollaboraIdle({ iframeRef, hostRef, loadKey, token, editorUrl, shown = true, recover, onRenewRefused }: Args) {
   const state = useRef<Idle>('active')
   const loaded = useRef(false)
   const recovered = useRef(false)
@@ -116,11 +158,21 @@ export function useCollaboraIdle({ iframeRef, hostRef, loadKey, token, shown = t
   const timers = useRef<number[]>([])
   const answer = useRef<((s: string | null) => void) | null>(null)
   const recoverRef = useRef(recover)
+  const refusedRef = useRef(onRenewRefused)
+  // The pass the frame holds now: the load's, then each renewal's.
   const tokenRef = useRef(token)
+  const editorOrigin = useRef('')
+  const renewing = useRef(false)
   useLayoutEffect(() => {
     recoverRef.current = recover
-    tokenRef.current = token
+    refusedRef.current = onRenewRefused
   })
+  useLayoutEffect(() => {
+    tokenRef.current = token
+  }, [token, loadKey])
+  useLayoutEffect(() => {
+    editorOrigin.current = originOf(editorUrl)
+  }, [editorUrl])
 
   const clearTimers = useCallback(() => {
     for (const t of timers.current) clearTimeout(t)
@@ -198,6 +250,36 @@ export function useCollaboraIdle({ iframeRef, hostRef, loadKey, token, shown = t
     doRecover()
   }, [iframeRef, ask, doRecover])
 
+  // Collabora asks for a new pass before the frame's ends, and again after a
+  // save it refused: the pass is renewed by the route that judges it, and the
+  // new one posted to the editor's own origin alone (never "*"), held here:
+  // a new token on the frame itself would post the form and reload it.
+  const renewAgain = useRef<(origin: string) => void>(() => {})
+  const renew = useCallback(async (origin: string) => {
+    if (renewing.current || !origin || origin !== editorOrigin.current) return
+    const held = tokenRef.current
+    if (!held) return
+    renewing.current = true
+    const answer = await renewPass(held)
+    renewing.current = false
+    if (tokenRef.current !== held) return
+    if (answer === 'refused') {
+      refusedRef.current?.()
+      return
+    }
+    if (answer === null) {
+      const end = tokenEndMs(held)
+      if (end === null || end > Date.now()) timers.current.push(window.setTimeout(() => renewAgain.current(origin), RENEW_RETRY_MS))
+      return
+    }
+    tokenRef.current = answer.token
+    const win = iframeRef.current?.contentWindow
+    try {
+      win?.postMessage(JSON.stringify({ MessageId: 'Reset_Access_Token', Values: { token: answer.token, ttl: answer.ttl } }), origin)
+    } catch { /* the frame left: its next load mints */ }
+  }, [iframeRef])
+  useLayoutEffect(() => { renewAgain.current = (origin: string) => { void renew(origin) } })
+
   // The editor's status: idle, closed, active again, loaded, a load that
   // failed after it had loaded, the answers to Get_User_State.
   useEffect(() => {
@@ -231,11 +313,15 @@ export function useCollaboraIdle({ iframeRef, hostRef, loadKey, token, shown = t
         case 'Action_Load_Resp':
           if (d.Values?.success === false && loaded.current) doRecover()
           break
+        case 'App_TokenExpiring':
+        case 'App_TokenExpired':
+          if (e.origin && e.origin !== 'null') void renew(e.origin)
+          break
       }
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [iframeRef, doRecover])
+  }, [iframeRef, doRecover, renew])
 
   // The person's return: a pointer entering the host (the frame's own
   // pointerover included), a press or the focus moving into it, the page

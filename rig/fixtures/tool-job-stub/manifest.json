@@ -1,0 +1,44 @@
+{
+  "name": "tool-job-stub",
+  "label": "Tool job stand-in",
+  "description": "A rig and walk stand-in: a call that waits as long as it is asked and goes on as a job. No vendor.",
+  "version": "1.0.0",
+  "category": "community",
+  "server": {
+    "runtime": "python",
+    "transport": "stdio",
+    "command": "venv/bin/python",
+    "args": [
+      "${mcp_dir}/server.py"
+    ],
+    "source": "pypi:mcp",
+    "version_constraint": ">=1.30.0,<2.0",
+    "tool_timeout_sec": 120
+  },
+  "credentials": {
+    "type": "none"
+  },
+  "path_env": {
+    "STUB_SAVE_DIR": {
+      "role": "workspace"
+    }
+  },
+  "assignment_mode": "auto",
+  "permissions": {
+    "default_tier": "standard"
+  },
+  "costs": {
+    "currency": "USD",
+    "provider": "tool-job-stub",
+    "rules": [
+      {
+        "tool": "wait",
+        "amount": 0.01
+      },
+      {
+        "tool": "make",
+        "amount": 0.01
+      }
+    ]
+  }
+}

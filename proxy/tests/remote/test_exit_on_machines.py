@@ -68,6 +68,7 @@ def _assembly(monkeypatch, manifests, *, env_by_mcp, tmp_path, token_credentials
             excluded_mcps=set(), exclusion_reasons={}, available_mcps=set(env_by_mcp),
             secret_keys=secret, bash_env_keys=set(), cli_credentials=dict(cli_credentials or {}),
             token_credentials=dict(token_credentials or {}), accounts={}, agent_accounts={},
+            git_order=[(m, c.host) for m, c in (cli_credentials or {}).items()], git_withheld=[], git_owner={},
         ),
     )
 
@@ -339,7 +340,8 @@ def test_gits_entries_name_the_exit_on_a_linux_computer_alone(no_proxy_set, monk
         asked.append(k)
         return SimpleNamespace(env_by_mcp={}, env_vars={}, excluded_mcps=set(), exclusion_reasons={},
                                available_mcps=set(), secret_keys=set(), bash_env_keys=set(), cli_credentials={},
-                               token_credentials={}, accounts={}, agent_accounts={})
+                               token_credentials={}, accounts={}, agent_accounts={}, git_order=[],
+                               git_withheld=[], git_owner={})
     _stub_assembly(monkeypatch, [_FakeManifest("github-mcp")], env_by_mcp={}, tmp_path=no_proxy_set)
     monkeypatch.setattr(credential_resolver, "resolve_credentials", resolve)
     sid, _bundles = _build(_paired(os="linux"))

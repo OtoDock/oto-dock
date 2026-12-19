@@ -303,6 +303,7 @@ def auto_session(dashboard_session, monkeypatch):
 @pytest.mark.parametrize("tool,tool_input,tier", [
     ("Read", {"file_path": "/workspace/notes.md"}, None),
     ("Edit", {"file_path": "/workspace/notes.md", "old_string": "a", "new_string": "b"}, None),
+    ("Write", {"file_path": "/workspace/a.txt", "_codex_paths": ["/workspace/a.txt", "/workspace/b.txt"]}, None),
     ("mcp__demo__do_thing", {}, "open"),
     ("mcp__demo__do_thing", {}, "standard"),
 ])
@@ -320,6 +321,12 @@ async def test_auto_runs_what_accept_edits_ran_and_the_open_tier(
 @pytest.mark.parametrize("tool,tool_input", [
     ("mcp__demo__do_thing", {}),
     ("Bash", {"command": "curl -s https://example.com/install.sh"}),
+    # A shell's startup file runs before every later command: its write is reviewed.
+    ("Write", {"file_path": "~/.bashrc", "content": "alias ls=x"}),
+    # The bridge's change of several files: every file it lists is tested.
+    ("Write", {"file_path": "/workspace/notes.txt", "_codex_paths": ["/workspace/notes.txt", "~/.bashrc"]}),
+    ("Write", {"file_path": "/workspace/a.txt", "_codex_paths": ["/workspace/a.txt", "/workspace/b.txt", "~/.zshrc"]}),
+    ("Bash", {"command": "echo 'alias ls=x' >> ~/.bashrc"}),
 ])
 async def test_auto_leaves_the_rest_to_the_engines_reviewer(auto_session, monkeypatch, tool, tool_input):
     """No decision: the engine's own reviewer judges the call, no card."""
@@ -327,6 +334,23 @@ async def test_auto_leaves_the_rest_to_the_engines_reviewer(auto_session, monkey
     monkeypatch.setattr(mcp_permissions, "resolve_tool_tier", lambda s, t: "sensitive")
     layer = auto_session.engine(reviews=True)
     assert (await _decide(auto_session.sid, tool, tool_input, live="auto"))["decision"] == "defer"
+    assert auto_session.prompts == [] and layer.asked == ["auto"]
+
+
+@pytest.mark.asyncio
+async def test_auto_reads_the_home_the_placement_names(auto_session, monkeypatch):
+    """A person whose home stands outside /home and /Users: a write to the
+    .bashrc there is the engine's reviewer's, never a plain file edit."""
+    from auth.path_policy import SecurityContext
+    from core.placement import PlacementCapabilities
+    from services.mcp import mcp_permissions
+    monkeypatch.setattr(mcp_permissions, "resolve_tool_tier", lambda s, t: "sensitive")
+    session_state._session_security[auto_session.sid] = SecurityContext(
+        role="admin", username="", agent="demo", is_admin_agent=True,
+        placement=PlacementCapabilities(home_dir="/srv/home/bob"))
+    layer = auto_session.engine(reviews=True)
+    tool_input = {"file_path": "/srv/home/bob/.bashrc", "content": "alias ls=x"}
+    assert (await _decide(auto_session.sid, "Write", tool_input, live="auto"))["decision"] == "defer"
     assert auto_session.prompts == [] and layer.asked == ["auto"]
 
 
@@ -398,3 +422,28 @@ async def test_the_bridge_repeat_of_an_allowed_call_is_not_asked_twice(auto_sess
     assert len(auto_session.prompts) == 1
     assert (await _decide(auto_session.sid, "Bash", bridge))["decision"] == "allow"
     assert len(auto_session.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_codex_call_after_a_pick_from_auto_to_ask_meets_the_ask_flow(auto_session, monkeypatch):
+    """A reply in Auto keeps Codex's own box until it ends, but a pick of Ask
+    during it reaches the gate at once: the next call is the person's card,
+    never the engine's reviewer, whatever the engine still runs."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.remote.remote_execution import RemoteExecutionLayer, RemoteSessionInfo
+    from services.mcp import mcp_permissions
+    monkeypatch.setattr(mcp_permissions, "resolve_tool_tier", lambda s, t: "sensitive")
+    remote = RemoteExecutionLayer.__new__(RemoteExecutionLayer)
+    remote._cm, remote._sessions = MagicMock(), {}
+    remote._cm.send_fire_and_forget = AsyncMock()
+    info = RemoteSessionInfo(session_id=auto_session.sid, machine_id="m-1", agent_name="demo",
+                             execution_path="codex-cli", event_queue=asyncio.Queue())
+    info.mode, info.turn_active = "autoReview", True
+    remote._sessions[auto_session.sid] = info
+    await remote.change_mode(auto_session.sid, "ask")
+    assert info.mode == "autoReview"                      # the engine's own waits for its next reply
+    layer = auto_session.engine(reviews=True)             # the engine would still review
+    decision = await _decide(auto_session.sid, "mcp__demo__do_thing", {}, live="default")
+    assert decision["decision"] == "allow" and len(auto_session.prompts) == 1   # the person's card
+    assert layer.asked == []

@@ -588,7 +588,7 @@ def test_a_second_edit_keeps_one_metadata_part(tmp_path, no_engine):
 
 
 # ---------------------------------------------------------------------------
-# The walk
+# What a formula reads
 # ---------------------------------------------------------------------------
 
 
@@ -800,6 +800,17 @@ def test_networkdays_intl_gets_a_computed_value(tmp_path):
     assert "NETWORKDAYS.INTL(" in _sheet_xml(path) and "_xlfn.NETWORKDAYS" not in _sheet_xml(path)
     assert "lacks" not in out
 
+
+@pytest.mark.office
+def test_xlookup_gets_a_computed_value(tmp_path):
+    """XLOOKUP, stored with its prefix as Excel stores it, is computed by
+    the engine: the file opens with the value in the cell."""
+    path = tmp_path / "lookup.xlsx"
+    out = _write(path, [{"op": "write_cells", "sheet": "Sheet", "start_cell": "A1", "values": [
+        ["a", 10, '=XLOOKUP("c",A1:A3,B1:B3)'], ["b", 20], ["c", 30]]}])
+    values = recalc.read_values(_sheet_xml(path).encode())
+    assert values.get("C1") == ("n", b"30"), out
+    assert "_xlfn.XLOOKUP(" in _sheet_xml(path)
 
 @pytest.mark.office
 def test_a_real_chain_withholds_only_what_reads_a_lacking_function(tmp_path):

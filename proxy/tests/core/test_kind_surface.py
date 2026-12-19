@@ -1,10 +1,10 @@
-"""The kind surface — the acceptance test of core-seams phase 9, in the
-shape of ``tests/core/test_status_surface.py``.
+"""The kind surface — one vocabulary, one owner, in the shape of
+``tests/core/test_status_surface.py``.
 
 Four kind vocabularies, each named once and mirrored once: the artifact
 kinds (``core/events/artifact_events.py`` → ``lib/kinds/artifact.ts``), the
 task / run / trigger kinds (``services/scheduler/task_kinds.py`` →
-``lib/kinds/task.ts``), the app kind (``storage/db_apps.py`` →
+``lib/kinds/task.ts``), the app kind (``storage/apps/db_apps.py`` →
 ``lib/kinds/app.ts``) and the MCP runtime
 (``services/mcp/mcp_manifest_types.py`` → ``lib/kinds/mcpRuntime.ts``).
 Generic code asks the facts or compares the constants; a member spelled as
@@ -45,6 +45,11 @@ _SCAN_ROOTS = ("proxy", "satellite", "mcps/custom")
 _EXCLUDED_PARTS = {"tests", "docs", "venv", ".venv", "_vendored", "skills", "node_modules", "__pycache__"}
 _PREFIX_METHODS = ("startswith", "endswith")
 
+# The community MCP installer's pieces (``community_installer`` is their facade).
+_INSTALLER_PIECES = tuple(f"proxy/services/community/{p}.py" for p in (
+    "mcp_source_identity", "mcp_catalog_fetch", "mcp_folder_swap",
+    "mcp_install_rules", "mcp_approval_effects", "mcp_request_notices"))
+
 
 @dataclass(frozen=True)
 class Machine:
@@ -70,7 +75,8 @@ MACHINES: tuple[Machine, ...] = (
             (_TS + "lib/kinds/artifact.ts",),
             (_TS + "hooks/useChatStream.ts", _TS + "hooks/chatStream/", _TS + "hooks/useArtifactWindows.ts",
              _TS + "hooks/useChatMessages.ts",
-             _TS + "hooks/useDashboardWs.ts", _TS + "lib/displayReplay.ts", _TS + "lib/messageBlocks.ts",
+             _TS + "hooks/useDashboardWs.ts", _TS + "hooks/dashboardWs/", _TS + "lib/displayReplay.ts",
+             _TS + "lib/messageBlocks.ts", _TS + "lib/chat/storedBubbles.ts",
              _TS + "api/wireEvents.ts", _TS + "components/chat/artifacts/ArtifactWindows.tsx")),
     Machine("task",
             frozenset({"one-time", "one_time", "continuation", "app_handler", "app_action", "triggered"}),
@@ -87,7 +93,7 @@ MACHINES: tuple[Machine, ...] = (
     Machine("app_kind",
             frozenset({"folder"}),
             frozenset({"file"}),
-            ("proxy/storage/db_apps.py",),
+            ("proxy/storage/apps/db_apps.py",),
             ("proxy/api/apps/", "proxy/api/hooks/", "proxy/api/sharing/", "proxy/services/apps/",
              "proxy/services/checks/kinds/handler_kind.py", "proxy/services/scheduler/trigger_manager.py"),
             (_TS + "lib/kinds/app.ts",),
@@ -99,7 +105,8 @@ MACHINES: tuple[Machine, ...] = (
             ("proxy/services/mcp/mcp_manifest_types.py",),
             ("proxy/services/mcp/mcp_sync.py", "proxy/services/mcp/mcp_venv_bootstrap.py",
              "proxy/services/mcp/mcp_installer.py", "proxy/services/community/community_catalog.py",
-             "proxy/services/community/community_installer.py", "proxy/services/community/skills_installer.py",
+             "proxy/services/community/community_installer.py", *_INSTALLER_PIECES,
+             "proxy/services/community/skills_installer.py",
              "proxy/services/oauth/credential_resolver.py"),
             (_TS + "lib/kinds/mcpRuntime.ts",),
             (_TS + "api/mcps.ts", _TS + "api/community.ts", _TS + "pages/admin/McpServersPage.row.tsx",

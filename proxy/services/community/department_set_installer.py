@@ -313,6 +313,13 @@ async def start(dset: DepartmentSet, registry: dict, department_name: str, u, *,
     if lock.locked() or running is not None:
         raise SetInstallRefused(409, ALREADY_RUNNING)
     plan = await asyncio.to_thread(plan_members, dset, registry, u, choices, department_name.strip())
+    # A hosted install asks its plan once for every agent the set makes: a
+    # set is never half installed by the cap.
+    from auth import license
+    full = await asyncio.to_thread(license.refuse_new_agents,
+                                   sum(1 for row in plan if row.get("action") == ACTION_NEW))
+    if full:
+        raise SetInstallRefused(402, full)
     members = [{**row, "status": MEMBER_PENDING, "detail": ""} for row in plan]
     try:
         job = await asyncio.to_thread(
@@ -373,7 +380,7 @@ async def _install_members(job_id: str, dset: DepartmentSet, registry: dict, u, 
                 members[i] = {**m, "status": MEMBER_ADOPTED}
                 if m["action"] == ACTION_ADOPT:
                     where = "in the department already" if m.get("kept") else "installed before"
-                    lines.append(f"Uses {row.get('display_name') or m['slug']} ({m['slug']}), {where}.")
+                    lines.append(f"Uses {row.get('display_name') or m['slug']}, {m['slug']}, {where}.")
             else:
                 members[i] = {**m, "status": MEMBER_FAILED, "detail": STALE_CHOICE}
             await asyncio.to_thread(_save, job_id, lines, members=members)
@@ -430,7 +437,8 @@ async def _install_one(template: str, target: str, u, app_consent: dict, check_c
                 template_slug=template, target_slug=target,
                 installer_user_sub=u.acting_sub or u.sub, installer_role=u.role,
                 app_consent=app_consent or None, check_consent=check_consent or None,
-                consent_by=(u.acting_sub or u.sub) if (app_consent or check_consent) else "")
+                consent_by=(u.acting_sub or u.sub) if (app_consent or check_consent) else "",
+                counted=True)
             return str(result["agent_slug"]), ""
         except HTTPException as exc:
             detail: dict = exc.detail if isinstance(exc.detail, dict) else {}

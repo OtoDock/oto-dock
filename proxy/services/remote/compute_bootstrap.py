@@ -257,15 +257,17 @@ def back_soon() -> bool:
     return not cm.is_connected(own) and cm.machine_dropped_recently(own)
 
 
-def chat_waits(chat: dict | None) -> bool:
+def chat_waits(chat: dict | None, *, person: str | None = None) -> bool:
     """Whether a message in ``chat`` waits for the install's own compute
     machine instead of being refused: the chat is the platform's, its
     session ended, nothing can start it again now and that machine dropped
     a moment ago. Its message waits in the chat's queue and goes out at
-    the sign-in (``_arm_waiting``). Synchronous: callers run it on the
-    store's executor."""
+    the sign-in (``_arm_waiting``). ``person``: the sub the start is built
+    for, as ``session_manager.no_compute_for`` reads it. Synchronous:
+    callers run it on the store's executor."""
     from core.session import session_manager
-    return bool(chat and chat.get("id") and back_soon() and session_manager.no_compute_for(chat))
+    return bool(chat and chat.get("id") and back_soon()
+                and session_manager.no_compute_for(chat, person=person))
 
 
 async def _arm_waiting() -> None:

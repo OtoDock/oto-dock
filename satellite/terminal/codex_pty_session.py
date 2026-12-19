@@ -35,7 +35,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from .._vendored import layout, session_text
+from .._vendored import codex_start_settings, layout, session_text
 from .._vendored.codex_approvals import approval_for_sandbox, tui_reviewer_flags
 from ..config import (
     otodock_dir,
@@ -49,11 +49,8 @@ from ..sessions.codex_files import (
     CODEX_TOOLS_TABLE,
     _validate_config_toml,
     chmod_private,
-    configured_provider,
-    drop_store_leftovers,
     local_provider_toml,
     runs_on_local_model,
-    write_or_drop_auth_json,
     write_or_drop_model_catalog,
 )
 from ..sessions.codex_session import (
@@ -217,8 +214,7 @@ def _build_codex_config_toml(
         "use_memories = false",
         "generate_memories = false",
         "[features]",
-        "plugins = false",
-        "hooks = true",
+        *codex_start_settings.feature_keys(hooks=True),
         # request_user_input in the default collaboration mode (interactive
         # TUI only — this builder never serves headless); the proxy-side
         # rollout tailer folds the pending call to a question-parked turn.
@@ -275,6 +271,27 @@ def _strip_leading_features_block(mcp_toml: str) -> str:
         if stripped.startswith("[") and stripped != "[features]":
             return "\n".join(lines[i:])
     return ""
+
+
+def terminal_flags(cfg: dict, cwd: str, profile: str = "") -> list[str]:
+    """The TUI's flags from the platform's builder
+    (``codex_start_settings.terminal_flags``, vendored) with this computer's
+    values: the start's sandbox, its approval and reviewer (``codex_approvals``,
+    vendored; Auto, a 1.9 proxy's ``autoReview``, starts with Codex's own
+    reviewer, every other mode keeps its own prompt), model and effort
+    (already Codex's word), the satellite-absolute ``cwd``, and ``profile``
+    when the session's text is its own. The box's network is off, as on the
+    platform's terminal."""
+    sandbox_mode = cfg.get("sandbox_mode", "workspace-write")
+    return codex_start_settings.terminal_flags(
+        sandbox_mode=sandbox_mode,
+        approval=approval_for_sandbox(sandbox_mode),
+        cwd=cwd,
+        model=cfg.get("model", ""),
+        reviewer_flags=tui_reviewer_flags(cfg.get("permission_mode") or ""),
+        effort=cfg.get("effort", ""),
+        profile=profile,
+    )
 
 
 def _cwd_match(meta_cwd: str, cwd: str) -> bool:
@@ -381,7 +398,7 @@ class CodexPtySession(BasePtySession):
                                                    self.config.get("session_home"))
         in_home = self._engine_dir != self._codex_dir
         if in_home:
-            drop_store_leftovers(self.agent_dir, self.config["codex_dir_relative"])
+            session_homes.clear_store(self.agent_dir, self.config["codex_dir_relative"])
         self._apply_resume_guard()
 
         # --- write the .codex/ config tree (mirror CodexSession.start) --------
@@ -435,7 +452,8 @@ class CodexPtySession(BasePtySession):
         write_or_drop_model_catalog(self._engine_dir, local_provider)
         (self._engine_dir / "config.toml").write_text(config_toml_text)
         chmod_private(self._engine_dir / "config.toml")
-        write_or_drop_auth_json(self._engine_dir, self.config.get("auth_json"))
+        session_homes.write_or_drop_sign_in(self._engine_dir, "auth.json", self.config.get("auth_json"),
+                                           indent=2)
         _write_codex_hooks(self._engine_dir, session_text_hook=self._own_text,
                            start_context=bool(self.config.get("start_context_parts")),
                            scripts_dir=self._codex_dir)
@@ -444,12 +462,14 @@ class CodexPtySession(BasePtySession):
         # The shared base set OTO_SESSION_ID + UTF-8 + TERM. Add CODEX_HOME and the
         # two interactive flags the local codex layer sets: OTO_INTERACTIVE (the
         # PostToolUse forwarder no-ops; decide_tool_permission returns "ask" for
-        # the ask-tier — the deny-only gate stays silent on it, so Codex's own
-        # -a on-request prompts), and OTO_HOOK_DENY_ONLY
-        # (Codex's PreToolUse hook rejects permissionDecision:"allow", so the gate
-        # emits JSON only to DENY; the hard-deny FLOOR still enforces).
+        # the ask-tier — the gate hands a shell line to bash and leaves the rest
+        # to Codex's own -a on-request prompt), and OTO_HOOK_DENY_ONLY
+        # (under Codex the gate prints a deny, or for a shell line an allow that
+        # carries it into bash; the hard-deny FLOOR still enforces).
         env = self._base_env()
         env.update(await self._session_agent_env())
+        # The variables every Codex spawn sets (``codex_start_settings.spawn_env``).
+        env.update(codex_start_settings.spawn_env())
         env["CODEX_HOME"] = str(self._engine_dir)
         if in_home:
             # The databases stay the store's, as the rollouts do (its link).
@@ -466,11 +486,7 @@ class CodexPtySession(BasePtySession):
         codex_bin = await resolve_spawn_bin_async(
             "codex", self.sat_config.bin_hint("codex"), for_pty=True,
         )
-        sandbox_mode = self.config.get("sandbox_mode", "workspace-write")
-        approval = approval_for_sandbox(sandbox_mode)
-        # --no-alt-screen = inline mode (matches Claude's inline model + keeps xterm
-        # scrollback); the command-level FLOOR runs via .codex/hooks.json with
-        # --dangerously-bypass-hook-trust (the platform vets the hook source).
+        # The builder's flags (``terminal_flags``), inline (--no-alt-screen).
         #
         # NOTE: the Windows-remote Codex "cursor jumping / line-by-line redraw" is a
         # KNOWN, unfixed Codex CLI bug in its Windows TUI renderer (openai/codex
@@ -481,31 +497,8 @@ class CodexPtySession(BasePtySession):
         # mirrors Codex's broken Windows output. Toggling alt-screen does NOT help
         # (tested live), so we keep the inline default everywhere. Recommend Claude
         # for Windows-remote interactive; Codex interactive is clean on Linux + local.
-        flags = [
-            "--no-alt-screen",
-            "-s", sandbox_mode,
-            "-a", approval,
-            "--dangerously-bypass-hook-trust",
-            # Codex 0.157 auto-starts a shared background server (its own Codex
-            # install, outside the pin) for eligible TUIs; the trust flag above
-            # already keeps this one embedded, and --no-daemon turns the
-            # auto-start off with the "Running without the shared background
-            # server" line it printed at start (mirrors the local layer; the
-            # flag exists on 0.156.1 too).
-            "--no-daemon",
-            "-C", str(self._cwd),
-        ]
-        model = self.config.get("model", "")
-        if model:
-            flags += ["-m", model]
-        # Auto (a 1.9 proxy's ``autoReview``) starts the terminal with
-        # Codex's own reviewer; every other mode keeps its own prompt.
-        flags += tui_reviewer_flags(self.config.get("permission_mode") or "")
-        effort = self.config.get("effort", "")  # already codex-mapped by the proxy
-        if effort:
-            flags += ["-c", f'model_reasoning_effort="{effort}"']
-        if self._own_text:
-            flags += ["-p", session_text.checked_name(self.session_id)]
+        flags = terminal_flags(self.config, str(self._cwd),
+                               session_text.checked_name(self.session_id) if self._own_text else "")
         if self._resume:
             # Resume the existing rollout/thread; the continuation prompt arrives via
             # the PTY flush (proxy write_input), not argv.
@@ -566,7 +559,7 @@ class CodexPtySession(BasePtySession):
             self._resume_degraded = _DEGRADED_MISSING
         elif rel is not None:
             recorded = self._rollout_provider(rel)
-            current = configured_provider(runs_on_local_model(self.config))
+            current = codex_start_settings.configured_provider(runs_on_local_model(self.config))
             if recorded and recorded != current:
                 logger.warning("codex resume: thread %s was recorded with provider %s, this "
                                "spawn writes %s; starting a fresh session instead",

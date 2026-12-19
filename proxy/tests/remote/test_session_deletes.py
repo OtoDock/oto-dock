@@ -4,13 +4,14 @@ machine's copy does not come back."""
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import config
 from auth.path_policy import SecurityContext
 from core import placement
+from core.remote import remote_workspace_apply
 from core.remote.file_sync import FileAction, diff_manifests
 from core.remote.remote_workspace_apply import RemoteWorkspaceApplyMixin, _SyncRun
 from core.session import session_events, session_state
@@ -443,9 +444,9 @@ def test_many_deletes_below_half_of_a_scope_are_recorded(temp_db):
 
 
 async def _written_again_by(machine: str, rel: str, data: bytes, monkeypatch) -> float:
-    """A paired machine's live write of ``rel`` through the applier, which
-    leaves a delete record standing: the platform holds the file again and
-    the machine's base names it. Returns when it landed (epoch)."""
+    """A paired machine's live write of ``rel`` through the applier: the
+    platform holds the file again, the delete record it read ends, and the
+    machine's base names it. Returns when it landed (epoch)."""
     import base64
     import hashlib
     import time
@@ -459,11 +460,13 @@ async def _written_again_by(machine: str, rel: str, data: bytes, monkeypatch) ->
         placement=placement.PlacementCapabilities(kind=placement.KIND_USER_REMOTE, machine_id=machine))
     monkeypatch.setattr(session_state, "get_session_security", lambda sid: sec)
     monkeypatch.setattr(workspace_fanout, "fanout_targets", lambda *a, **k: [])
+    # Written now, after any delete the clocks put before it.
+    monkeypatch.setattr(SatelliteConnectionManager, "get_clock_offset", lambda self, machine_id: 0.0)
     _paired(machine)
     await SatelliteConnectionManager()._apply_file_changed(machine, {
         "type": "file_changed", "session_id": f"sess-{machine}", "agent_slug": AGENT,
         "path": rel, "action": "write", "content_b64": base64.b64encode(data).decode(),
-        "hash": "sha256:" + hashlib.sha256(data).hexdigest()})
+        "hash": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data), "mtime_ns": time.time_ns()})
     assert (_agent_dir() / rel).read_bytes() == data
     return time.time()
 
@@ -475,6 +478,7 @@ def _merge_op(rel: str, data: bytes, made_at: float, who: str) -> list[str]:
     plan = diff_manifests(
         [], [{"path": rel, "hash": "sha256:" + hashlib.sha256(data).hexdigest(),
               "size": len(data), "mtime": made_at}],
+        base=sync_state_store.load_for_machine_agent(who, AGENT),
         tombstones=tombstones.load_for_agent(AGENT), clock_offset=0.0,
         target_role="editor", target_username=who)
     return [a.op for a in plan.actions if a.rel_path == rel]
@@ -551,6 +555,111 @@ def test_a_record_stamped_at_the_newest_bases_instant_stands(temp_db, monkeypatc
     assert _origin(rel) == "dashboard"
 
 
+def _late_push(rel: str, copy_mtime: float, machine: str = "dan") -> None:
+    """A push of the platform's copy, read before the delete, lands on
+    ``machine`` after it: its base row is written now, on that old copy."""
+    from datetime import datetime, timedelta, timezone
+    _paired(machine)
+    later = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sync_state_store, "_now_iso", lambda: later)
+        sync_state_store.record_one(machine, AGENT, rel, "sha256:b", copy_mtime)
+
+
+def test_a_base_older_than_the_delete_does_not_raise_it_again(temp_db):
+    """A person deletes a.txt in the dashboard while a push of it to another
+    computer is on its way. The push lands after the delete and writes its
+    base row on the copy from before it. Nothing came back: the person's
+    record stands and no delete is recorded in a session's name."""
+    import time
+    rel = "workspace/a.txt"
+    copy_at = time.time() - 3600
+    _track("workspace/keep.txt")
+    _paired()
+    sync_state_store.record_one(MACHINE, AGENT, rel, "sha256:b", copy_at)
+    (_agent_dir() / rel).write_text("x")
+    _prime()
+    fb.tombstone_path_sync(AGENT, rel)
+    _gone(rel)
+    _late_push(rel, copy_at)
+
+    assert _scan() == []
+    assert _origin(rel) == "dashboard"
+    assert rel in fb._scans[AGENT].standing
+
+
+def test_a_base_with_no_time_is_unknown(temp_db):
+    """The same late row with no copy time (a base written as 0) says
+    nothing of when its copy was made: it is dated by when it was written,
+    as before, and the delete is recorded anew."""
+    rel = "workspace/a.txt"
+    _track(rel, "workspace/keep.txt")
+    _prime()
+    fb.tombstone_path_sync(AGENT, rel)
+    _gone(rel)
+    _late_push(rel, 0.0)
+
+    assert _scan() == [rel]
+    assert _origin(rel) == "session-delete"
+
+
+def test_a_copy_as_old_as_the_delete_reads_as_come_back(temp_db):
+    """A late row whose copy is dated the very moment of the delete is no proof
+    that nothing came back: the delete is recorded anew, as before the rule."""
+    rel = "workspace/a.txt"
+    _track(rel, "workspace/keep.txt")
+    _prime()
+    fb.tombstone_path_sync(AGENT, rel)
+    at = tombstones.get(AGENT, rel)["deleted_at_mtime"]
+    _gone(rel)
+    _late_push(rel, at)
+
+    assert _scan() == [rel]
+
+
+def test_a_removed_machines_row_says_nothing_came_back(temp_db):
+    """A row of a computer that is no longer paired counts for nothing, one on a
+    copy newer than the delete too: the paired computer's late row names the old
+    copy, and the person's record stands."""
+    import time
+    from datetime import datetime, timedelta, timezone
+    rel = "workspace/a.txt"
+    copy_at = time.time() - 3600
+    _track("workspace/keep.txt")
+    _paired()
+    sync_state_store.record_one(MACHINE, AGENT, rel, "sha256:b", copy_at)
+    (_agent_dir() / rel).write_text("x")
+    _prime()
+    fb.tombstone_path_sync(AGENT, rel)
+    _gone(rel)
+    _late_push(rel, copy_at)
+    later = (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sync_state_store, "_now_iso", lambda: later)
+        sync_state_store.record_one("removed-machine", AGENT, rel, "sha256:c", time.time() + 5)
+
+    assert _scan() == []
+    assert _origin(rel) == "dashboard"
+
+
+def test_a_row_written_before_the_delete_says_nothing_came_back(temp_db):
+    """A row written before the delete, though its copy is dated after it (a
+    computer's clock ahead), is no file that came back after the delete."""
+    import time
+    rel = "workspace/a.txt"
+    _track("workspace/keep.txt")
+    _paired("erin")
+    sync_state_store.record_one("erin", AGENT, rel, "sha256:b", time.time() + 3600)
+    (_agent_dir() / rel).write_text("x")
+    _prime()
+    fb.tombstone_path_sync(AGENT, rel)
+    _gone(rel)
+    _late_push(rel, time.time() - 3600)
+
+    assert _scan() == []
+    assert _origin(rel) == "dashboard"
+
+
 # ── a write that did not land ───────────────────────────────────────────────
 
 _BIG = 5 * 1024 * 1024
@@ -560,6 +669,7 @@ async def _large_write_not_landed(machine: str, rel: str, new_hash: str, monkeyp
     """A paired machine reports a write above the inline size, and the
     platform's pull of it fails (a link that dropped, a stall, a refused
     read): the platform never holds those bytes."""
+    import time
     from types import SimpleNamespace
 
     from core.remote.satellite_connection import SatelliteConnectionManager
@@ -572,10 +682,12 @@ async def _large_write_not_landed(machine: str, rel: str, new_hash: str, monkeyp
     monkeypatch.setattr(workspace_fanout, "fanout_targets", lambda *a, **k: [])
     pull = AsyncMock(return_value=False)
     monkeypatch.setattr(SatelliteConnectionManager, "pull_file_to_path", pull)
+    # Written now, after any delete the clocks put before it.
+    monkeypatch.setattr(SatelliteConnectionManager, "get_clock_offset", lambda self, machine_id: 0.0)
     _paired(machine)
     await SatelliteConnectionManager()._apply_file_changed(machine, {
         "type": "file_changed", "session_id": f"sess-{machine}", "agent_slug": AGENT,
-        "path": rel, "action": "write", "size": _BIG, "hash": new_hash})
+        "path": rel, "action": "write", "size": _BIG, "hash": new_hash, "mtime_ns": time.time_ns()})
     return pull
 
 
@@ -717,34 +829,56 @@ def test_a_scan_with_more_waiting_rests_before_the_next(temp_db, monkeypatch):
 
 
 class _Merge(RemoteWorkspaceApplyMixin):
-    def __init__(self, data: bytes | None):
+    """A merge whose machine holds ``data`` at the path, as it listed it."""
+
+    def __init__(self, data: bytes):
         self._data = data
         self.pulled: list[str] = []
         self._cm = AsyncMock()
+        self._cm.pull_file_to_path = self._pull
+        self._cm.stat_file = self._stat
+        self._cm.get_connection = MagicMock(return_value=self)   # one link, as a connected machine's
+        self._cm.begin_command = self._command
+        self.deletes: list[dict] = []
 
-    async def _sync_pull_bytes(self, run, rp):
-        self.pulled.append(rp)
-        return self._data
+    async def _command(self, machine_id, msg, **_kw):
+        """A delete is acked: the machine removed its file."""
+        self.deletes.append(msg)
+        answer = asyncio.get_running_loop().create_future()
+        answer.set_result({"type": "ack", "command_id": "c", "status": "ok", "removed": True})
+        return "c", answer
+
+    async def _pull(self, machine_id, ref, dest, **kw):
+        self.pulled.append(ref.value)
+        dest.write_bytes(self._data)
+        return True
+
+    async def _stat(self, machine_id, ref, **kw):
+        return {"exists": True, "size": len(self._data), "mtime_ns": 1_000_000_000}
 
 
 def _run(rp: str, size: int) -> _SyncRun:
     run = _SyncRun(machine_id=MACHINE, agent_slug=AGENT, agent_dir=_agent_dir(), progress_cb=None,
-                   plan=None, local_entries=[], remote_size={rp: size}, remote_stat={}, satellite_user="")
+                   plan=None, local_entries=[], remote_size={rp: size},
+                   remote_stat={rp: {"size": size, "mtime_ns": 1_000_000_000}}, satellite_user="")
     run.n = {"capture": 0, "delete": 0}
     return run
 
 
-def _delete(merge: _Merge, rp: str, size: int) -> bool:
+def _delete(merge: _Merge, rp: str, size: int, *, common: bool = False) -> None:
     action = FileAction(rp, "delete_satellite", clear_base=True, capture_side="satellite",
                         capture_reason="deleted")
-    return asyncio.run(merge._sync_delete_satellite(_run(rp, size), action, rp))
+    run = _run(rp, size)
+    run.remote_hash, run.base = {rp: "sha256:s"}, {rp: ("sha256:s" if common else "sha256:b", 1.0)}
+    remote_workspace_apply._capture_failed.clear()
+    asyncio.run(merge._sync_delete_satellite(run, action, rp))
 
 
 REL = "workspace/film.mp4"
 
 
 def _deletes_sent(merge: _Merge) -> int:
-    return merge._cm.send_fire_and_forget.await_count
+    return len(merge.deletes)
 
 
 def _inferred(origin: str = "session-delete", rel: str = REL) -> None:
@@ -763,7 +897,7 @@ def test_an_inferred_delete_leaves_a_copy_too_big_for_the_bin(temp_db, monkeypat
     _inferred(origin)
     merge = _Merge(b"x" * 11)
 
-    assert _delete(merge, REL, 11) is False
+    _delete(merge, REL, 11)
 
     assert merge.pulled == [] and _deletes_sent(merge) == 0
     assert tombstones.get(AGENT, REL) is not None
@@ -777,7 +911,7 @@ def test_an_inferred_delete_leaves_a_copy_the_bin_did_not_take(temp_db, monkeypa
     _inferred(origin)
     merge = _Merge(b"the only copy")
 
-    assert _delete(merge, REL, 13) is False
+    _delete(merge, REL, 13)
 
     assert _deletes_sent(merge) == 0
     assert sync_state_store.get_one(MACHINE, AGENT, REL) is not None
@@ -787,7 +921,7 @@ def test_an_inferred_delete_leaves_a_copy_the_bin_did_not_take(temp_db, monkeypa
 def test_an_inferred_delete_leaves_a_copy_when_the_bin_has_no_room(temp_db, monkeypatch, origin):
     """The next copy must not push out the one before it."""
     from storage.files import recover_bin_store
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 15)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 15)
     other = "workspace/clip-b.mp4"
     _inferred(origin)
     _inferred(origin, other)
@@ -795,16 +929,16 @@ def test_an_inferred_delete_leaves_a_copy_when_the_bin_has_no_room(temp_db, monk
 
     _delete(first, REL, 10)
 
-    assert _delete(second, other, 10) is False
+    _delete(second, other, 10)
     assert _deletes_sent(first) == 1 and _deletes_sent(second) == 0
-    assert recover_bin_store.already_binned(AGENT, REL, b"x" * 10)
+    assert recover_bin_store.binned_entry(AGENT, REL, b"x" * 10)
     assert tombstones.get(AGENT, other) is not None
     assert sync_state_store.get_one(MACHINE, AGENT, other) is not None
 
 
 def test_a_delete_that_was_asked_for_still_makes_room_in_the_bin(temp_db, monkeypatch):
     from storage.files import recover_bin_store
-    monkeypatch.setattr(config, "RECOVER_BIN_AGENT_MAX_BYTES", 15)
+    monkeypatch.setattr("storage.files.recover_bin_store.agent_cap", lambda: 15)
     assert recover_bin_store.capture(AGENT, "workspace/older.txt", b"x" * 10, "deleted") is not None
     _inferred("dashboard")
     merge = _Merge(b"y" * 10)
@@ -812,8 +946,8 @@ def test_a_delete_that_was_asked_for_still_makes_room_in_the_bin(temp_db, monkey
     _delete(merge, REL, 10)
 
     assert _deletes_sent(merge) == 1
-    assert recover_bin_store.already_binned(AGENT, REL, b"y" * 10)
-    assert not recover_bin_store.already_binned(AGENT, "workspace/older.txt", b"x" * 10)
+    assert recover_bin_store.binned_entry(AGENT, REL, b"y" * 10)
+    assert not recover_bin_store.binned_entry(AGENT, "workspace/older.txt", b"x" * 10)
 
 
 @pytest.mark.parametrize("origin", UNASKED)
@@ -823,7 +957,7 @@ def test_a_path_the_bin_never_takes_stays_without_a_pull(temp_db, origin, rel):
     _inferred(origin, rel)
     merge = _Merge(b"bytes")
 
-    assert _delete(merge, rel, 5) is False
+    _delete(merge, rel, 5)
 
     assert merge.pulled == [] and _deletes_sent(merge) == 0
     assert tombstones.get(AGENT, rel) is not None
@@ -849,7 +983,7 @@ def test_an_inferred_delete_with_its_capture_goes_on(temp_db):
     _delete(merge, REL, 9)
 
     assert _deletes_sent(merge) == 1
-    assert recover_bin_store.already_binned(AGENT, REL, b"the bytes")
+    assert recover_bin_store.binned_entry(AGENT, REL, b"the bytes")
 
 
 def test_an_inferred_delete_of_an_empty_copy_goes_on(temp_db):
@@ -862,15 +996,17 @@ def test_an_inferred_delete_of_an_empty_copy_goes_on(temp_db):
     assert _deletes_sent(merge) == 1
 
 
-def test_a_delete_that_was_asked_for_goes_on_as_before(temp_db, monkeypatch):
+@pytest.mark.parametrize("common", [True, False], ids=["the common copy", "another copy"])
+@pytest.mark.parametrize("origin", [*UNASKED, "dashboard"])
+def test_a_copy_the_bin_did_not_take_goes_only_when_asked_for_and_common(temp_db, monkeypatch, origin, common):
     from storage.files import recover_bin_store
     monkeypatch.setattr(recover_bin_store, "capture", lambda *a, **k: None)
-    _inferred("dashboard")
+    _inferred(origin)
     merge = _Merge(b"bytes")
 
-    _delete(merge, REL, 5)
+    _delete(merge, REL, 5, common=common)
 
-    assert _deletes_sent(merge) == 1
+    assert _deletes_sent(merge) == (origin == "dashboard" and common)
 
 
 def test_the_handler_is_registered_before_the_checks():

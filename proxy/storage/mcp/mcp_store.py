@@ -76,6 +76,31 @@ def get_keep_running() -> set[str]:
     return {str(r["name"]) for r in rows}
 
 
+def set_mem_limit(name: str, limit: str) -> None:
+    """An admin's memory limit for a Docker tool, "" for the tool's own (the
+    row exists once the MCP is registered, ``ensure_mcp_state``)."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE mcp_state SET mem_limit = %s, updated_at = %s WHERE name = %s",
+            (limit or "", _now(), name),
+        )
+        conn.commit()
+
+
+def get_mem_limit(name: str) -> str:
+    """The admin's memory limit for one tool, "" when none is chosen."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT mem_limit FROM mcp_state WHERE name = %s", (name,)).fetchone()
+    return str(row["mem_limit"] or "") if row else ""
+
+
+def get_mem_limits() -> dict[str, str]:
+    """Every chosen memory limit by tool."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT name, mem_limit FROM mcp_state WHERE mem_limit <> ''").fetchall()
+    return {str(r["name"]): str(r["mem_limit"]) for r in rows}
+
+
 def get_all_mcp_states() -> dict[str, bool]:
     """Return {mcp_name: enabled} for all MCPs with state."""
     with get_conn() as conn:
@@ -372,6 +397,18 @@ def find_tool_listing(person: str, server_name: str, fingerprint: str) -> dict |
             "WHERE person=%s AND server_name=%s AND fingerprint=%s "
             "ORDER BY used_at DESC LIMIT 1",
             (person, server_name, fingerprint),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def newest_tool_listing(server_name: str) -> dict | None:
+    """The listing of one server kept last, under any agent and person, or
+    None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT listing FROM mcp_tool_listings WHERE server_name=%s "
+            "ORDER BY listed_at DESC LIMIT 1",
+            (server_name,),
         ).fetchone()
     return dict(row) if row else None
 

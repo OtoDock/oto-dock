@@ -1,0 +1,32 @@
+{
+ "armed": {
+  "ack_waited": true,
+  "ack_waited_again": false,
+  "left_in_queue": [],
+  "persisted": [],
+  "sent": []
+ },
+ "armed with no queue": {
+  "ack_waited": true
+ },
+ "not armed": {
+  "ack_waited": false,
+  "ack_waited_again": false,
+  "left_in_queue": [
+   {
+    "n": 0,
+    "type": "assistant"
+   },
+   {
+    "n": 1,
+    "type": "assistant"
+   },
+   {
+    "n": 2,
+    "type": "assistant"
+   }
+  ],
+  "persisted": [],
+  "sent": []
+ }
+}

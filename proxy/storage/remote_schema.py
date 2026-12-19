@@ -26,8 +26,12 @@ def migrate_remote(conn) -> None:
     network address are two machines, so it is not unique.
     ``compute_address_locked``: its "Lock to this address" (``compute_store``),
     off. The boot that adds it takes the secret hash off a compute machine on
-    another server that never signed in: wave 11 showed that secret on a
-    screen, and "Pair again" gives it a new one.
+    another server that never signed in: an older release showed that
+    secret on a screen, and "Pair again" gives it a new one.
+    ``away_since``: when a machine that went away was last seen
+    (``services/remote/away_day.py``), NULL on every existing row: the
+    boot marks each machine that is away from its last contact before any
+    can sign in.
     Then a machine nobody owns (``_owner_may_be_nobody``)."""
     conn.execute(
         "ALTER TABLE remote_machines ADD COLUMN IF NOT EXISTS "
@@ -50,6 +54,7 @@ def migrate_remote(conn) -> None:
         "ALTER TABLE remote_machines ADD COLUMN IF NOT EXISTS "
         "all_roles_run_here BOOLEAN NOT NULL DEFAULT FALSE"
     )
+    conn.execute("ALTER TABLE remote_machines ADD COLUMN IF NOT EXISTS away_since TEXT")
     _owner_may_be_nobody(conn)
 
 

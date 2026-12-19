@@ -241,6 +241,53 @@ def test_ocr_with_an_output_path_leaves_the_pdf_as_it_was(tmp_path):
     assert src.read_bytes() == before and copy.exists()
 
 
+def test_ocr_stops_between_pages_when_the_call_is_cancelled(tmp_path):
+    import threading
+
+    import fitz
+
+    from batch import WriteCall
+
+    src = tmp_path / "three.pdf"
+    with fitz.open() as doc:
+        for n in range(3):
+            doc.new_page().insert_text((72, 72), f"page {n + 1}")
+        doc.save(src)
+    stop = threading.Event()
+    seen = []
+
+    def first_then_cancelled(page, language, dpi):
+        seen.append(page.number)
+        stop.set()  # the call is cancelled while this page is read
+        return edit._stub_ocr(page, language, dpi)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    call = WriteCall(path=str(src), ops=[(0, {"op": "ocr", "pages": "all"})], work_dir=str(work), original=None,
+                     extra={"stop": stop})
+    before = src.read_bytes()
+    report = edit.edit_pdf_core(call, ocr_page=first_then_cancelled)
+    assert seen == [0]
+    assert report.text == f"Nothing saved: {src} is unchanged. The call was cancelled, so nothing was saved."
+    assert src.read_bytes() == before
+
+
+def test_a_call_cancelled_before_it_starts_opens_nothing(tmp_path):
+    import threading
+
+    from batch import WriteCall
+
+    src = _pdf(tmp_path / "late.pdf")
+    stop = threading.Event()
+    stop.set()
+    work = tmp_path / "work"
+    work.mkdir()
+    call = WriteCall(path=str(src), ops=[(0, {"op": "rotate_page", "pages": "1", "degrees": 90})], work_dir=str(work),
+                     original=None, extra={"stop": stop})
+    report = edit.edit_pdf_core(call, ocr_page=edit._stub_ocr)
+    assert report.text.endswith("The call was cancelled, so nothing was saved.")
+
+
 def test_edit_image_refuses_unknown_ops_and_saves_nothing_on_a_failure(tmp_path):
     from PIL import Image
 

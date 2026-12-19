@@ -169,11 +169,21 @@ def compute_admission(ctx, broken: bool = False):
     return "refused on the compute machine with today's words"
 
 
+# What a person stops before a restore (docs.otodock.io, Backup & restore, and
+# restore.sh's own line): File Tools writes the agents' files a restore puts back.
+STOPPED_FOR_A_RESTORE = ("otodock-proxy", "otodock-compute", "file-tools")
+
+
+def _stop_for_a_restore(ctx) -> None:
+    done = ctx.compose("stop", *STOPPED_FOR_A_RESTORE, timeout=300)
+    check(done.returncode == 0, f"the stop before the restore failed: {done.stderr[-300:]}")
+
+
 def _restore(ctx, run_dir, *, new_host: bool, stale_secret: bool = False, broken: bool = False) -> None:
     """Stop, restore and start again: onto the volumes a new host has (no compute
     state, no credential, no tools built), or onto this host's with a database whose sign-in no
     longer verifies the kept credential. Broken: the compute service left stopped."""
-    ctx.compose("stop", "otodock-proxy", "otodock-compute", timeout=300)
+    _stop_for_a_restore(ctx)
     if new_host:
         for volume in ("otodock-compute", "otodock-compute-link", "otodock-compute-tools"):
             ctx.docker("volume", "rm", volume)
@@ -278,7 +288,7 @@ def start_as_a_person(ctx, what: str) -> str:
 
 def _put_back(ctx, run_dir) -> None:
     """The install restored from the row's own backup, started, and its owner signing in."""
-    ctx.compose("stop", "otodock-proxy", "otodock-compute", timeout=300)
+    _stop_for_a_restore(ctx)
     restored = ctx.script("restore.sh", str(run_dir), "--yes", timeout=1800)
     check(restored.returncode == 0, f"restore.sh failed: {restored.stderr[-300:]}")
     start_as_a_person(ctx, "the start after the put-back")
@@ -309,8 +319,7 @@ def compute_restore_fresh_host(ctx, broken: bool = False):
                 first = start_as_a_person(ctx, "the new host's first start")
                 _healthy(ctx)
                 _signed_in(ctx, wait_s=900)
-                stop = ctx.compose("stop", "otodock-proxy", "otodock-compute", timeout=300)
-                check(stop.returncode == 0, f"the stop failed: {stop.stderr[-300:]}")
+                _stop_for_a_restore(ctx)
                 restored = ctx.script("restore.sh", str(run_dir), "--yes", timeout=1800)
                 check(restored.returncode == 0, f"restore.sh failed: {restored.stderr[-500:]}")
             after = start_as_a_person(ctx, "the start after the restore")

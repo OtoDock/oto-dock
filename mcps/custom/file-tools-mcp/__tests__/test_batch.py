@@ -187,6 +187,7 @@ def _splat(**kw):
     dict, json.dumps, copy.copy, list,
     lambda op: {**op}, lambda op: _splat(**op), lambda op: op | {}, {}.update,
     lambda op: op.copy(), lambda op: [k for k in op], lambda op: op.items(), lambda op: op.values(),
+    lambda op: op == {"op": "x"}, lambda op: op != {},
 ])
 def test_the_recorder_sees_whole_op_access(access):
     log = KeyLog()
@@ -665,6 +666,35 @@ def test_no_render_phase_when_nothing_is_saved(hooks, tmp_path):
     assert calls == [] and out.startswith("Nothing saved") and hooks["preview"] == []
 
 
+def test_an_empty_write_on_a_file_that_is_there_starts_no_worker(hooks, tmp_path, monkeypatch):
+    target = tmp_path / "there.json"
+    import isolation
+
+    target.write_text(json.dumps({"title": "", "lines": ["x"]}))
+    real = isolation.run_parse
+
+    async def no_worker(*a, **k):
+        raise AssertionError("a worker ran for an empty batch")
+
+    monkeypatch.setattr(isolation, "run_parse", no_worker)
+    for operations in ([], None):
+        out = _write({"path": str(target), "operations": operations})
+        assert out == f"Nothing saved: {target} is unchanged. No operations were given."
+    assert hooks["preview"] == []
+    ran = []
+
+    async def recording(*a, **k):
+        ran.append(1)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(isolation, "run_parse", recording)
+    # A new file still reaches its format's core (a document gets its blank
+    # one there), and so does a fresh start over a file that is there.
+    _write({"path": str(tmp_path / "new.json"), "operations": []})
+    _write({"path": str(target), "operations": [], "create_new": True})
+    assert ran == [1, 1]
+
+
 def test_the_pipeline_keeps_its_budget(hooks, tmp_path, monkeypatch):
     import isolation
 
@@ -849,6 +879,33 @@ def test_a_cancelled_thread_write_holds_its_lock_until_it_ends(hooks, tmp_path):
 
     asyncio.run(main())
     assert events == ["start", "cancelled", "end", "start", "end"]
+
+
+def test_a_cancelled_thread_write_tells_its_core_to_stop(hooks, tmp_path):
+    """The core checks ``call.extra["stop"]`` between its long steps: the
+    event is clear while the call waits and set once it is cancelled."""
+    seen = []
+
+    def watching(call):
+        stop = call.extra["stop"]
+        seen.append(stop.is_set())
+        stop.wait(2)
+        seen.append(stop.is_set())
+        return toyfmt.toy_core(call)
+
+    args = {"path": str(tmp_path / "w.json"), "operations": [{"op": "add_line", "text": "a"}]}
+
+    async def main():
+        first = asyncio.ensure_future(_in_thread(dict(args), watching))
+        await asyncio.sleep(0.1)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.gather(*batch._THREAD_WRITES, return_exceptions=True)
+
+    began = time.monotonic()
+    asyncio.run(main())
+    assert seen == [False, True] and time.monotonic() - began < 1.5
 
 
 def test_a_cancelled_thread_write_that_fails_is_logged(hooks, tmp_path, caplog):

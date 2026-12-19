@@ -1,4 +1,4 @@
-"""Folder apps on an external link (APPS.md "External links").
+"""Folder apps on an external link.
 
 Load-bearing: the link's page addresses the document by the release hash
 behind the unlock cookie and the assets by the hash alone; the page mints
@@ -20,11 +20,13 @@ from fastapi.testclient import TestClient
 
 import config
 from api.apps import app_proxy
+from api.sharing import external
 from app import app
 from auth.password import hash_password
 from auth.providers import UserContext, get_current_user
 from services.apps import app_supervisor, app_tokens, releases
 from storage import database as task_store
+from storage.sharing import share_store
 
 client = TestClient(app)
 
@@ -91,11 +93,17 @@ def upstream():
     srv.shutdown()
 
 
-def _folder_app() -> tuple[dict, str]:
+# What a visitor of these apps reaches (a new link goes only to an app
+# with a list).
+LISTED = {"external": {"reach": {"routes": ["/cards", "/live"]}}}
+
+
+def _folder_app(manifest: dict | None = None) -> tuple[dict, str]:
     row = task_store.upsert_app(AGENT, "owner", OWNER, "board", title="Board",
                                 rel_path="users/owner/workspace/apps/board", kind="folder")
     src = config.AGENTS_DIR / AGENT / row["rel_path"]
-    for rel, text in {"app.json": "{}", "client/index.html": "<p>link board</p><script src=\"app.js\"></script>",
+    app_json = json.dumps(LISTED if manifest is None else manifest)
+    for rel, text in {"app.json": app_json, "client/index.html": "<p>link board</p><script src=\"app.js\"></script>",
                       "client/app.js": "console.log('link')", "client/page.html": "<p>no</p>",
                       "server/index.ts": "export {}"}.items():
         p = src / rel
@@ -277,37 +285,31 @@ def test_the_link_socket_takes_the_external_claim_only(ws_upstream):
     assert e.value.code == 4401
 
 
-def test_a_link_never_serves_an_app_reading_a_folder_its_visitors_may_not_see(upstream):
-    """The folder rule (2.0): a link's visitors are outside people, so an app
-    with a server that names a workspace folder, or a knowledge folder the
-    External identities card has not added, makes no link and an existing
-    link stops serving, page, claim and API alike, with the link's one 404;
-    once the folder is added on the card it serves again."""
-    import json
-
-    from services.mcp import outside_picks
-    from storage.agents import outside_store
-    from storage.pg import get_conn
-    row, _sha = _folder_app()
+def test_a_link_to_an_app_with_no_list_shows_a_plain_page(upstream):
+    """An app with no list shows outside people nothing: its link's page is
+    a plain one that says nothing of the app or of why, and a link that is
+    gone keeps its own page."""
+    row, _sha = _folder_app({})
     _install(row, upstream.server_port)
-    out, token = _link(row["id"])
-    # The app now reads a workspace folder: its link stops.
-    with get_conn() as conn:
-        conn.execute("UPDATE pinned_apps SET files = %s WHERE id = %s",
-                     (json.dumps({"read": ["users/{owner}/workspace/notes"]}), row["id"]))
-        conn.commit()
-    outside_picks._knowledge_cache.clear()
-    assert client.get(f"/s/{token}").status_code == 404
-    assert client.post(f"/s/{token}/viewer-token").status_code in (401, 404)
-    _as(_user())
+    token = "no-list-link-token-0123456789abc"
+    share_store.create_external_share(target_kind="app", target_id=row["id"], created_by=OWNER,
+                                      token_hash=external.token_hash(token), public=True)
+    r = client.get(f"/s/{token}")
+    assert r.status_code == 404 and "This page is not open right now." in r.text and "Board" not in r.text
+    assert client.post(f"/s/{token}/viewer-token").status_code == 404
+    gone = client.get("/s/never-made-token-0123456789abcdef")
+    assert gone.status_code == 404 and "This link is not available." in gone.text
+
+def test_a_new_link_goes_only_to_an_app_that_says_what_visitors_reach():
+    """A folder app with no list keeps the links it has, showing nothing,
+    and gains none."""
+    from api.sharing import shares
+    row, _sha = _folder_app({})
     r = client.post("/v1/shares", json={"target_kind": "app", "target_id": row["id"], "scope": "external",
                                         "password": ACCOUNT_PW})
-    assert r.status_code == 400 and "Visitors of a link are external identities" in r.json()["detail"]
-    # A shared app reading a knowledge folder serves once the card adds it.
-    shared = task_store.upsert_app(AGENT, "", None, "faq-board", title="Faq", rel_path="workspace/apps/faq-board",
-                                   kind="folder", blocks={"files": json.dumps({"read": ["knowledge/faq"]})})
-    assert outside_picks.link_refusal(shared) == "knowledge/faq"
-    outside_store.update(AGENT, add_knowledge=["faq"])
-    outside_picks._knowledge_cache.clear()
-    (config.AGENTS_DIR / AGENT / "knowledge" / "faq").mkdir(parents=True, exist_ok=True)
-    assert outside_picks.link_refusal(shared) == ""
+    assert r.status_code == 400 and r.json()["detail"] == shares.NO_LIST_FOR_A_LINK
+    token = "kept-link-token-0123456789abcdef"
+    share_store.create_external_share(target_kind="app", target_id=row["id"], created_by=OWNER,
+                                      token_hash=external.token_hash(token), public=True)
+    # A link it already had stays a row and shows nothing.
+    assert "This page is not open right now." in client.get(f"/s/{token}").text

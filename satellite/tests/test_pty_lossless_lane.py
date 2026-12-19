@@ -7,8 +7,8 @@ Windows reader thread blocks on it via run_coroutine_threadsafe) so the TUI's ow
 write() stalls rather than us corrupting the xterm byte stream.
 
 DISCONNECTED, frames are dropped and the lane is purged — parking the reader on a
-dead lane bursts the raw local tee and re-ignites the 59fe52b query/answer storm
-(the proxy-outage terminal flood).
+dead lane bursts the raw local tee and re-ignites the query/answer storm (the
+proxy-outage terminal flood).
 
 Standalone runner (no pytest) — safe while the proxy is live. Run from anywhere:
     ./proxy/venv/bin/python satellite/tests/test_pty_lossless_lane.py
@@ -241,6 +241,62 @@ async def test_disconnect_purge_unparks_blocked_reader():
     await asyncio.wait_for(parked, timeout=1.0)
 
 
+class _DyingWS:
+    """A link that dies while the writer holds a frame: ``hang`` makes the
+    send wait until the connect loop cancels the writer; otherwise the send
+    returns with the socket already closing, as websockets returns on one
+    being lost, having written nothing."""
+
+    def __init__(self, hang: bool):
+        from websockets.protocol import State
+        self.state = State.OPEN
+        self.hang = hang
+        self.taken: list[dict] = []
+        self.sending = asyncio.Event()
+
+    async def send(self, s):
+        from websockets.protocol import State
+        self.taken.append(json.loads(s))
+        self.sending.set()
+        if self.hang:
+            await asyncio.Event().wait()
+        self.state = State.CLOSING
+
+
+async def _in_hand_at_a_drop(frame: dict, *, hang: bool):
+    """``frame`` is in the writer's hands when the link dies, two frames
+    queued behind it. Returns the control lane afterwards."""
+    c = _mk_client()
+    ws = _DyingWS(hang)
+    c._ws = ws
+    await c.enqueue_send(frame)
+    await c.enqueue_send({"type": "session_event", "session_id": "s", "_seq": 1})
+    await c.enqueue_send({"type": "session_event", "session_id": "s", "_seq": 2})
+    w = asyncio.create_task(c._writer_loop())
+    await asyncio.wait_for(ws.sending.wait(), 1)
+    if hang:
+        w.cancel()
+    await asyncio.wait_for(asyncio.gather(w, return_exceptions=True), 1)
+    return [c._send_queue.get_nowait() for _ in range(c._send_queue.qsize())]
+
+
+async def test_a_turns_end_in_the_writers_hands_at_a_drop_goes_first_on_the_next_link():
+    lane = await _in_hand_at_a_drop({"type": "turn_ended", "session_id": "s"}, hang=True)
+    assert [f["type"] for f in lane] == ["turn_ended", "session_event", "session_event"]
+
+
+async def test_an_answer_in_the_writers_hands_at_a_drop_goes_again():
+    """The send returned with the socket closing: the answer goes again, first."""
+    lane = await _in_hand_at_a_drop({"type": "ack", "command_id": "c-1", "status": "ok"}, hang=False)
+    assert [f["type"] for f in lane] == ["ack", "session_event", "session_event"]
+    exit_lane = await _in_hand_at_a_drop({"type": "pty_exit", "session_id": "t", "code": 0}, hang=True)
+    assert exit_lane[0]["type"] == "pty_exit"
+
+
+async def test_a_session_event_in_the_writers_hands_is_not_sent_twice():
+    lane = await _in_hand_at_a_drop({"type": "session_event", "session_id": "s", "_seq": 0}, hang=True)
+    assert [f.get("_seq") for f in lane] == [1, 2]
+
 if __name__ == "__main__":
     import traceback
     _tests = [
@@ -251,6 +307,9 @@ if __name__ == "__main__":
         test_disconnect_purge_unparks_blocked_reader,
         test_unix_integration_lossless_backpressure,
         test_windows_integration_lossless_backpressure,
+        test_a_turns_end_in_the_writers_hands_at_a_drop_goes_first_on_the_next_link,
+        test_an_answer_in_the_writers_hands_at_a_drop_goes_again,
+        test_a_session_event_in_the_writers_hands_is_not_sent_twice,
     ]
     _fails = 0
     for _t in _tests:

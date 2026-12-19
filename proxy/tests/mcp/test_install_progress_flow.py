@@ -19,6 +19,7 @@ import pytest
 
 from core.remote import install_registry
 from tests._paths import REPO_ROOT
+from tests._session_state import set_state
 
 
 @pytest.fixture(autouse=True)
@@ -1490,12 +1491,10 @@ async def test_the_tools_line_is_a_system_row_of_the_chat(temp_db, monkeypatch):
     import uuid
 
     from core.remote import remote_session_start as rss
-    from core.session import session_state
     from storage import database as db
     from ws import wire_events as wire
     sent: list = []
-    monkeypatch.setattr(session_state, "broadcast_chat_frame",
-                        lambda chat_id, frame: sent.append((chat_id, frame)))
+    set_state(monkeypatch, "broadcast_chat_frame", lambda chat_id, frame: sent.append((chat_id, frame)))
     db.upsert_user("u-row", "u-row@t.io", "u-row", "member", display_name="u-row")
     from tests.fixtures.ws_dashboard_harness import make_test_agent
     cid = str(uuid.uuid4())

@@ -38,6 +38,9 @@ class ToolState:
     # Since when (monotonic) the sweep keeps it awake because it says it is
     # working (``idle._still_working``); 0.0 when it does not.
     held_since: float = 0.0
+    # When (monotonic) its last wake found no room in the server's memory:
+    # no failure, a note the call that waits for its record reads.
+    no_room_at: float = 0.0
 
 
 NO_IMAGE = "image"
@@ -84,6 +87,7 @@ def started(name: str) -> None:
     st.last_error = ""
     st.last_use = time.monotonic()
     st.held_since = 0.0
+    st.no_room_at = 0.0
 
 
 def failed_start(name: str, error: str) -> None:

@@ -107,7 +107,8 @@ def test_a_removed_allowlist_row_refuses_at_the_next_request(monkeypatch):
     bearer_allowlist.delete_allowed(row)
     out = mcp_gateway.resolve_credential(cred)
     assert isinstance(out, Refusal) and out.reason == "host_not_allowed"
-    assert "Admin > Security" in out.detail
+    assert out.detail == (f"The host mcp.example.com is not approved for {key}. "
+                          "An admin can add it in Setup, Security, OAuth Bearer Allowlist.")
 
 
 def test_a_wildcard_row_admits_the_vendor_subdomain(monkeypatch):
@@ -301,7 +302,8 @@ def test_a_re_adoption_resolves_a_header_key_from_an_env_delivered_instance(monk
     from storage.mcp import mcp_store
 
     manifest = SimpleNamespace(
-        name="maps-inst", instances=SimpleNamespace(delivery="env"), hosted=None)
+        name="maps-inst", hosted=None,
+        instances=SimpleNamespace(delivery="env", fields=[SimpleNamespace(key="MAPS_KEY")]))
     monkeypatch.setattr(mcp_registry, "get_manifest",
                         lambda name: manifest if name == "maps-inst" else None)
     monkeypatch.setattr(credential_resolver, "resolve_credentials",
@@ -422,3 +424,65 @@ async def test_the_forward_judges_a_limited_server_by_function_for_every_session
         assert out.reason == "host_not_allowed"
     finally:
         session_state.cleanup_session_permission_state(sid)
+
+
+@pytest.mark.asyncio
+async def test_a_call_through_a_tool_taken_out_answers_the_account_sentence():
+    """The account a tool was built on left the agent: the forward and the
+    tunnel's forward of a machine's sidecar refuse its next call with the
+    sentence, in the shape the client reads, and the session's other tool
+    goes on to its own judgment."""
+    from core.remote import satellite_http_tunnel as tunnel
+    sid = str(uuid.uuid4())
+    sentence = "This account no longer works for the agent. The tool did not use it."
+    mcp_broker.provision(sid, {"mail-x": mcp_broker.SecretBundle(gateway=_vendor("mail-x")),
+                               "drive-x": mcp_broker.SecretBundle(gateway=_vendor("drive-x"))})
+    mcp_broker.withdraw(sid, {"mail-x"})
+    call = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"send"}}'
+    try:
+        out = await mcp_gateway.prepare_forward(sid, "mail-x", "POST", "/mcp", b"", [], call)
+        assert (out.reason, out.detail) == ("account_left", sentence)
+        status, _headers, body = mcp_gateway.refusal_shape("POST", call, out.detail)
+        assert status == 200 and json.loads(body)["error"]["message"] == sentence
+        out = await tunnel._gateway_forward(sid, "/mcp/mail-x/mcp", "POST", {}, call)
+        assert (out.reason, out.detail) == ("account_left", sentence)
+        out = await mcp_gateway.prepare_forward(sid, "drive-x", "POST", "/mcp", b"", [], call)
+        assert out.reason == "host_not_allowed"
+    finally:
+        mcp_broker.purge_session(sid)
+
+
+@pytest.mark.asyncio
+async def test_the_body_mark_reaches_no_vendor_and_no_tool_the_platform_runs():
+    """A vendor's account the platform forwards may ask a paired computer to
+    pass its body as written: the forward drops the mark before the vendor.
+    A marked request for a tool the platform runs, or for a vendor the
+    computer's own gateway reaches, is refused at the platform's door."""
+    from core.remote import satellite_http_tunnel as tunnel
+    sent = mcp_gateway.forward_request_headers([("X-OtoDock-Body", "as-written"), ("Accept", "x")])
+    assert "x-otodock-body" not in {k.lower() for k in sent}
+    sid = str(uuid.uuid4())
+    mark = {"X-OtoDock-Body": "as-written"}
+    call = b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'
+    mcp_broker.provision(sid, {
+        "tool-x": mcp_broker.SecretBundle(gateway=_vendor("tool-x", upstream="http://localhost:8935",
+                                                          proxy_local=True)),
+        "plain-x": mcp_broker.SecretBundle(gateway=_vendor("plain-x")),
+        "narrow-x": mcp_broker.SecretBundle(gateway=_vendor(
+            "narrow-x", reach={"repositories": [], "read_only": True})),
+    })
+    try:
+        for name in ("tool-x", "plain-x", "nothing-x"):
+            for spelt in ("X-OtoDock-Body", "x-otodock-body", "X-OTODOCK-BODY"):
+                out = await tunnel._gateway_forward(sid, f"/mcp/{name}/mcp", "POST", {spelt: "as-written"}, call)
+                assert out is not None and out.reason == "body_mark", (name, spelt)
+        out = await tunnel._gateway_forward(sid, "/mcp/narrow-x/mcp", "POST", {"x-otodock-body": "as-written"}, call)
+        assert getattr(out, "reason", "") != "body_mark"
+        out = await tunnel._gateway_forward(sid, "/mcp/tool-x/mcp", "POST", {}, call)
+        assert getattr(out, "reason", "") != "body_mark"
+        # An account that left the agent during the session says so first.
+        mcp_broker.withdraw(sid, {"narrow-x"})
+        out = await tunnel._gateway_forward(sid, "/mcp/narrow-x/mcp", "POST", mark, call)
+        assert out is not None and out.reason == "account_left" and out.detail == mcp_broker.ACCOUNT_LEFT
+    finally:
+        mcp_broker.purge_session(sid)

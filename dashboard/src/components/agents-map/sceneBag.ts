@@ -100,11 +100,11 @@ export interface SceneBag {
     lookTo: THREE.Vector3
     t: number
   } | null
-  /** Whole-map PAGED mode (round 16): the overview composes like the
-   * stage — the camera stands behind one department (mapId) and swipes /
-   * pager taps rotate around the ring; wheel/pinch drive mapZoom and
-   * diving past the clamp enters that department's stage. MapControls
-   * only drives the legacy free-roam fallback (mapId === null). */
+  /** Whole-map PAGED mode: the overview composes like the stage — the
+   * camera stands behind one department (mapId) and swipes / pager taps
+   * rotate around the ring; wheel/pinch drive mapZoom and diving past
+   * the clamp enters that department's stage. MapControls only drives
+   * the legacy free-roam fallback (mapId === null). */
   mapId: string | null
   mapCamPos: THREE.Vector3 | null
   mapLook: THREE.Vector3 | null

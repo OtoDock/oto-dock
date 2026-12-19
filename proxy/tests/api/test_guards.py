@@ -89,4 +89,4 @@ def test_the_dashboard_only_routes_refuse_a_bearer(temp_db, as_principal):
             ("PUT", "/v1/users/me/remote-machines/m-1/allow-full-fs", {"enabled": True})):
         r = client.request(method, path, json=body)
         assert r.status_code == 403, path
-        assert r.json()["detail"] == "User authentication required (not API key)", path
+        assert r.json()["detail"] == "This needs a person who is signed in, not an API key.", path

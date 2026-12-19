@@ -159,7 +159,7 @@ def test_unreachable_profile_is_refused_distinctly():
     with pytest.raises(HTTPException) as exc:
         _exchange(None, existing_rows=[_row("s1", "")], profile=None)
     assert exc.value.status_code == 400
-    assert "Could not reach Claude" in exc.value.detail
+    assert "Claude did not answer" in exc.value.detail
 
 
 def test_race_on_insert_is_a_409_naming_the_account():

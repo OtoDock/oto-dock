@@ -1,0 +1,394 @@
+[
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "a delegate by task id, failed"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "a delegate by name (the first of that name)"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "a delegate of an unknown id"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "one sub-agent by its tool use"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "a sub-agent with no tool use"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "one command by its tool use"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "every agent settled"
+ },
+ {
+  "bars": {
+   "active_agents": [
+    {
+     "active": false,
+     "tool_use_id": "tu-a1"
+    },
+    {
+     "active": false,
+     "tool_use_id": "tu-a2"
+    },
+    {
+     "active": false,
+     "tool_use_id": "cx-1"
+    }
+   ],
+   "active_commands": [
+    {
+     "active": false,
+     "tool_use_id": "tu-c1"
+    },
+    {
+     "active": true,
+     "tool_use_id": "tu-c2"
+    }
+   ],
+   "active_delegates": [
+    {
+     "active": false,
+     "status": "failed",
+     "task_id": "dt-1",
+     "task_name": "first"
+    },
+    {
+     "active": false,
+     "status": "completed",
+     "task_id": "",
+     "task_name": "second"
+    },
+    {
+     "active": true,
+     "status": "running",
+     "task_id": "dt-3",
+     "task_name": "second"
+    }
+   ]
+  },
+  "step": "a chat with no live state"
+ }
+]

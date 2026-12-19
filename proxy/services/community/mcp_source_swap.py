@@ -1,6 +1,5 @@
 """A community MCP's catalog source changed: detection, the admin's plan, and
-the switch that keeps the install's rows (COMMUNITY-MARKETPLACE.md "Source
-changes").
+the switch that keeps the install's rows.
 
 The identity an update may never change on its own is
 ``community_installer.source_identity``; this module answers the same
@@ -12,6 +11,7 @@ runs the switch the admin accepts.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -367,8 +367,7 @@ async def detect_changes(manifests: dict, catalog: dict[str | None, dict]) -> tu
         plan = credential_plan(data, catalog_manifest, renames, stored)
         old_server = _server(data)
         new_server = _server(catalog_manifest)
-        catalog_hash = str(entry.get("manifest_hash") or "") or \
-            community_catalog.normalized_manifest_hash(catalog_manifest)
+        catalog_hash = str(entry.get("manifest_hash") or "")
         changes[name] = {
             "from_kind": from_identity[0], "from_identity": from_identity[1],
             "from_url": source_url(
@@ -392,16 +391,33 @@ async def detect_changes(manifests: dict, catalog: dict[str | None, dict]) -> tu
 
 async def _catalog_manifest(entry: dict) -> dict | None:
     """The catalog manifest of an entry, ``None`` when it cannot be read: a
-    failed fetch never fails the whole check."""
+    failed fetch never fails the whole check. The raw manifest is used only
+    when its hash is the entry's ``manifest_hash`` in the verified list, and
+    the two fields that hash leaves out, ``version`` and ``server.source``,
+    come from the entry: the stored plan, its notice and the folder then all
+    come from one signed list."""
     folder = entry_folder(entry)
-    if not folder:
+    signed = str(entry.get("manifest_hash") or "")
+    if not folder or not signed:
         return None
     try:
         data = await community_catalog.fetch_manifest(folder)
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning("Catalog manifest of %s could not be read: %s", folder, exc)
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or community_catalog.normalized_manifest_hash(data) != signed:
+        logger.warning("Catalog manifest of %s differs from the catalog's list: no source change from it", folder)
+        return None
+    data = copy.deepcopy(data)
+    data.pop("version", None)
+    if entry.get("version"):
+        data["version"] = str(entry["version"])
+    server = data.get("server")
+    if isinstance(server, dict):
+        server.pop("source", None)
+        if isinstance(entry.get("source"), str):
+            server["source"] = entry["source"]
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -622,8 +638,8 @@ def _reply(name: str, row: dict, swap_result: dict, *, install_log: str = "",
 async def switch(name: str, *, from_url: str, to_url: str, manifest_hash: str,
                  admin_sub: str) -> dict:
     """Switch an installed community MCP to the catalog source its pending
-    change names, keeping its rows, credentials, assignments and settings
-    (``mcp_source_swap`` in COMMUNITY-MARKETPLACE.md). ``from_url`` and
+    change names, keeping its rows, credentials, assignments and settings.
+    ``from_url`` and
     ``to_url`` must be exactly the pair the row shows and ``manifest_hash``
     the catalog manifest the card described (the row's); the pair and the
     hash are judged before the lock, the installed identity under it. A
@@ -655,7 +671,7 @@ async def switch(name: str, *, from_url: str, to_url: str, manifest_hash: str,
             )
     if row["status"] != state_store.STATUS_PENDING:
         raise HTTPException(
-            409, f"The source change of '{name}' is not pending (status: {row['status']}).",
+            409, f"The source change of '{name}' is not waiting. Its state is {row['status']}.",
         )
     if (from_url, to_url) != (row["from_url"], row["to_url"]):
         raise HTTPException(
@@ -665,7 +681,7 @@ async def switch(name: str, *, from_url: str, to_url: str, manifest_hash: str,
         )
     if not row.get("to_manifest_hash"):
         raise HTTPException(
-            409, f"The source change of '{name}' carries no catalog manifest. Run Check updates again.",
+            409, f"The source change of '{name}' came without its catalog entry. Run Check updates again.",
         )
     if manifest_hash != row["to_manifest_hash"]:
         raise HTTPException(
@@ -749,7 +765,7 @@ async def dismiss(name: str) -> None:
         raise HTTPException(404, f"No source change recorded for '{name}'")
     if row["status"] != state_store.STATUS_SWITCHED:
         raise HTTPException(
-            409, f"The source change of '{name}' is {row['status']}; only a finished switch is dismissed.",
+            409, f"The source change of '{name}' is {row['status']}. Only a finished switch can be dismissed.",
         )
     await asyncio.to_thread(state_store.delete_source_change, name)
 

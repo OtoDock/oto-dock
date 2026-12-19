@@ -27,6 +27,16 @@ export function readClassStrings(path) {
       const v = out[node.expression.text]?.[node.name.text]
       return typeof v === 'string' ? v : null
     }
+    // A template made of strings already read (`${BUTTON_BASE} ${BUTTON_SIZE.xs} ...`).
+    if (ts.isTemplateExpression(node)) {
+      let s = node.head.text
+      for (const span of node.templateSpans) {
+        const v = str(span.expression)
+        if (v === null) return null
+        s += v + span.literal.text
+      }
+      return s
+    }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const a = str(node.left)
       const b = str(node.right)
@@ -207,7 +217,12 @@ function componentsSection(c, g) {
     }
     html += '</div></div>'
     html += `<div class="demo"><h4>Dialog panel</h4><div class="${esc(`${c.DIALOG_PANEL} max-w-md`)}"><div class="pad"><strong>Remove this agent?</strong><p class="text-secondary">Short sentences. One idea each.</p><div class="row end">${btn('secondary', 'sm', 'Cancel')}${btn('danger', 'sm', 'Remove')}</div></div></div></div>`
-    html += `<div class="demo"><h4>Popover and menu</h4><div class="${esc(c.POPOVER)} menu">${['Rename', 'Move', 'Share'].map((x) => `<button type="button" class="${esc(c.MENU_ITEM)}">${x}</button>`).join('')}</div></div>`
+    html += `<div class="demo"><h4>Popover and menu</h4><div class="${esc(c.POPOVER)} menu">${['Rename', 'Move', 'Share'].map((x) => `<button type="button" class="${esc(c.MENU_ITEM)}">${x}</button>`).join('')}<button type="button" class="${esc(c.MENU_ITEM_DANGER)}">Delete</button></div></div>`
+    html += `<div class="demo"><h4>Row actions</h4><div class="row">${btn('secondary', 'xs', 'Edit')}<button type="button" class="${esc(c.BUTTON_DANGER_QUIET)}">Delete</button></div></div>`
+    html += '<div class="demo"><h4>Notices in the chat</h4>'
+    for (const tone of Object.keys(c.NOTICE_TONE)) html += `<div class="${esc(`${c.NOTICE_BOX} ${c.NOTICE_TONE[tone]}`)}">A ${tone} notice, its words at full strength.</div>`
+    html += '</div>'
+    html += `<div class="demo"><h4>A settings page's own title</h4><h2 class="${esc(c.PAGE_TITLE)}">Setup</h2><small>Hidden under 768 px, where the settings shell's header names the section.</small></div>`
     html += `<div class="demo"><h4>Tooltip and toast</h4><span class="${esc(c.TOOLTIP)}">A tooltip on the inverse surface</span><div class="gap"></div><div class="${esc(c.TOAST)} pad">A toast on the overlay surface, elevation 3.</div></div>`
     const infoGlyph = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>'
     html += `<div class="demo"><h4>Info button</h4><div class="text-sm font-medium text-primary">Subscription usage alerts<button type="button" class="${esc(c.INFO_TIP_BUTTON)}" aria-label="About Subscription usage alerts">${infoGlyph}</button></div><div class="gap"></div><div class="text-sm font-medium text-primary">Open<button type="button" class="${esc(c.INFO_TIP_BUTTON)}" aria-expanded="true" aria-label="About the open state">${infoGlyph}</button></div><div class="gap"></div><div class="${esc(c.POPOVER)} max-w-xs p-3 text-sm leading-normal">The longer description, one hover or tap away, on the overlay surface at body size.</div></div>`

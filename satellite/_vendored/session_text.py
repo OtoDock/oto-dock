@@ -1,10 +1,11 @@
 """A Codex session's own text and settings, kept in files no other session
 of its Codex home writes.
 
-A Codex home (``CODEX_HOME``) serves every session of one mount scope, so a
-file every start rewrites (``AGENTS.md``, the tool sections of
-``config.toml``) hands a running or starting session its neighbour's. Each
-session gets its own files instead:
+A Codex session runs from a home of its own (``CODEX_HOME``), or from a
+folder of its own (an outside caller's, which that caller's calls at once
+share), so a file every start rewrites (``AGENTS.md``, the tool sections of
+``config.toml``) must never hand a running or starting session its
+neighbour's. Each session gets its own files:
 
 - ``<session>.config.toml``: the terminal's profile (``codex -p <session>``,
   layered over the home's ``config.toml``): the session's text as

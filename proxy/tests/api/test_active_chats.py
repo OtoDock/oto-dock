@@ -111,9 +111,9 @@ def test_shared_only_chat_visible_to_assigned_user_only(temp_db, _as):
 def test_admin_widget_scoped_to_assigned_agents(temp_db, _as):
     # The widget is assignment-scoped even for admins: an admin CAN open any
     # chat (can_access_chat), but the widget must not advertise agents they
-    # never added (live-observed 2026-07-11: the sample agents' unread chats
-    # on the admin's widget). Own chats always show; other users' personal
-    # chats never — the admin audit pages are the full-view surfaces.
+    # never added (the sample agents' unread chats on the admin's widget).
+    # Own chats always show; other users' personal chats never — the admin
+    # audit pages are the full-view surfaces.
     own = _mk_chat("user-admin")
     foreign = _mk_chat("user-bob")
     shared = _mk_chat(f"agent::{AGENT}")
@@ -285,9 +285,9 @@ def test_finished_unread_respects_chat_visibility(temp_db, _as):
 
 
 def test_finished_unread_backfill_is_assignment_scoped_for_admins(temp_db, _as):
-    # The live-observed bug: an admin's widget showed finished-unread chats of
-    # sample agents they never added. Backfill honors the same assignment
-    # scope as the streaming set.
+    # The bug: an admin's widget showed finished-unread chats of sample agents
+    # they never added. Backfill honors the same assignment scope as the
+    # streaming set.
     unassigned = _mk_chat(f"agent::{OTHER_AGENT}", agent=OTHER_AGENT)
     _finish(unassigned)
     assigned = _mk_chat(f"agent::{AGENT}", agent=AGENT)

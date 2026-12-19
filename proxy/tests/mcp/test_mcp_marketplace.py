@@ -83,9 +83,10 @@ FAKE_INSTALL_RESULT = {
 
 def _docker_manifest_stub(name: str, runtime: str = "docker"):
     """Minimal manifest for the approval-convergence path (server.runtime is
-    the only attribute ensure_enabled_and_running dereferences)."""
+    the only attribute ensure_enabled_and_running dereferences; a notice
+    reads the label)."""
     from types import SimpleNamespace
-    return SimpleNamespace(name=name, server=SimpleNamespace(runtime=runtime))
+    return SimpleNamespace(name=name, label=name.title(), server=SimpleNamespace(runtime=runtime))
 
 
 def _patchable_mock(**kwargs):
@@ -433,7 +434,7 @@ class TestApprove:
                 community_installer.approve_request(row["id"], ADMIN_SUB),
             )
         assert updated["status"] == "installed"
-        assert "Re-enabled platform-wide" in (updated["install_log"] or "")
+        assert "Turned on again for the whole platform" in (updated["install_log"] or "")
         state = mcp_store.get_mcp_state("nextcloud")
         assert state and state.get("enabled") is True
         # Already running → no restart.
@@ -670,11 +671,13 @@ class TestCancel:
 
 
 class _StubExplicitManifest:
+    label = "Prometheus"
     assignment_mode = "explicit"
     server = SimpleNamespace(runtime="node")
 
 
 class _StubAutoManifest:
+    label = "Prometheus"
     assignment_mode = "auto"
     server = SimpleNamespace(runtime="node")
 
@@ -851,7 +854,7 @@ class TestExplicitInstanceAuthorization:
                 community_installer.approve_request(row["id"], ADMIN_SUB),
             )
         assert updated["status"] == "install_failed"
-        assert "Create an instance" in (updated["install_log"] or "")
+        assert "needs an instance before an agent can use it" in (updated["install_log"] or "")
         # Critical: agent_mcps must be rolled back so the manager UI
         # doesn't show a non-functional row.
         assert "prometheus" not in mcp_store.get_manager_enabled_mcps("test-agent")
@@ -890,7 +893,7 @@ class TestExplicitInstanceAuthorization:
         attached = next(i for i in mcp_store.get_mcp_instances("prometheus") if i["id"] == iid)
         assert "test-agent" in attached["agents"]
         # Helper log appears in the install log for traceability.
-        assert "Attached agent to instance" in (updated["install_log"] or "")
+        assert "Attached the agent to the instance" in (updated["install_log"] or "")
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -899,6 +902,15 @@ class TestExplicitInstanceAuthorization:
 
 
 class TestNotifications:
+    @pytest.fixture(autouse=True)
+    def _catalog(self, monkeypatch):
+        """The tool's label comes from the catalog's list, never from GitHub."""
+        from services.community import community_catalog
+
+        async def _registry():
+            return {"mcps": [{"name": "nextcloud", "label": "Nextcloud"}]}
+        monkeypatch.setattr(community_catalog, "fetch_registry", _registry)
+
     def test_notify_request_created_fires_per_admin(self, temp_db):
         """Each admin gets their own delivery — confirms the for-loop in
         ``notify_request_created`` iterates all admin rows."""
@@ -925,24 +937,25 @@ class TestNotifications:
     def test_notify_uses_requester_name_in_body(self, temp_db):
         _seed_agent()
         row = _create_request()
-        from services.community import community_installer
+        from services.community import community_catalog, community_installer
         captured: list[dict] = []
 
         async def fake_fire(**kwargs):
             captured.append(kwargs)
 
+        # The tool is not installed here, so its label is the catalog's.
+        registry = {"mcps": [{"name": "nextcloud", "label": "Nextcloud"}]}
         with patch(
             "services.notifications.notification_manager.fire_notification",
             new=fake_fire,
-        ):
+        ), patch.object(community_catalog, "fetch_registry", new=AsyncMock(return_value=registry)):
             asyncio.run(community_installer.notify_request_created(row))
 
         assert captured, "expected at least one notification fired"
         body = captured[0]["body"]
-        assert "Manager User" in body
-        assert "manager@test.com" in body
-        assert "nextcloud" in body
-        assert "test-agent" in body
+        # The person, the tool's label and the agent's display name, in plain words.
+        assert body.startswith("Manager User requested Nextcloud for Test Agent. ")
+        assert "manager@test.com" not in body and "**" not in body
         # No reason on the row → no "Reason:" line.
         assert "Reason:" not in body
 
@@ -981,7 +994,7 @@ class TestNotifications:
 
         from services.community import community_installer
         formatted = community_installer._format_requester(row)
-        assert formatted == "**manager@test.com**"
+        assert formatted == "manager@test.com"
 
     def test_notify_falls_back_to_generic_when_user_deleted(self, temp_db):
         _seed_agent()
@@ -1152,7 +1165,7 @@ class TestAdminAutoApprove:
 
         assert row["status"] == "installed"
         assert row["resolved_by"] == ADMIN_SUB
-        assert "Auto-approved" in row["admin_note"]
+        assert "Approved at once" in row["admin_note"]
         assert "nextcloud" in mcp_store.get_manager_enabled_mcps("test-agent")
         # Admin should NOT be pinged about their own request.
         assert not any(
@@ -1202,6 +1215,7 @@ class TestAdminAutoApprove:
         from services.community import community_installer
 
         class _Explicit:
+            label = "Prometheus"
             assignment_mode = "explicit"
             server = SimpleNamespace(runtime="node")
 
@@ -1222,7 +1236,7 @@ class TestAdminAutoApprove:
             ))
 
         assert row["status"] == "install_failed"
-        assert "Create an instance" in (row["install_log"] or "")
+        assert "needs an instance before an agent can use it" in (row["install_log"] or "")
 
 
 class TestInstanceUpdateById:
@@ -1434,6 +1448,7 @@ class TestInstanceSaveAutoRetry:
         # so approve_request's _ensure_agent_authorized_for_instance_mcp
         # branches correctly.
         class _Explicit:
+            label = "Prometheus"
             assignment_mode = "explicit"
             server = SimpleNamespace(runtime="node")
 
@@ -1486,6 +1501,7 @@ class TestInstanceSaveAutoRetry:
             ).fetchone()["id"]
 
         class _Explicit:
+            label = "Prometheus"
             assignment_mode = "explicit"
             server = SimpleNamespace(runtime="node")
 
@@ -1950,7 +1966,7 @@ class TestRefusalSentences:
             assert _refused(ci.approve_request(row["id"], ADMIN_SUB, instance_id=3)) == (
                 400, "That instance belongs to another MCP. Pick one of prometheus's instances.")
 
-    def test_the_catalog_names_the_host_and_keeps_the_cause_in_the_log(self, temp_db, caplog):
+    def test_the_catalog_keeps_the_host_and_the_cause_in_the_log(self, temp_db, caplog):
         import httpx
 
         from api.mcp.community import get_community_mcp, list_community_mcps
@@ -1958,14 +1974,15 @@ class TestRefusalSentences:
         boom = AsyncMock(side_effect=httpx.ConnectError("[Errno -3] name resolution failed"))
         admin = TestAdminAutoApprove()._admin_ctx()
         with patch.object(community_catalog, "fetch_registry", new=boom), \
-                caplog.at_level("WARNING", logger="otodock.community-api"):
+                caplog.at_level("WARNING", logger="otodock.community-api"), \
+                caplog.at_level("WARNING", logger="otodock.community-catalog"):
             for coro in (list_community_mcps(user=admin), get_community_mcp("x", user=admin)):
                 status, detail = _refused(coro)
-                assert (status, detail) == (502, "Could not load the community list. "
-                                                 "Check that this server can reach raw.githubusercontent.com.")
+                assert (status, detail) == (502, "Could not load the community list.")
         assert "name resolution failed" in caplog.text
+        assert "this server could not reach raw.githubusercontent.com" in caplog.text
 
-    def test_the_catalog_sentence_follows_the_cause(self):
+    def test_the_catalog_sentence_follows_the_cause_and_names_no_address(self, caplog):
         import httpx
 
         from services.community import community_catalog
@@ -1974,17 +1991,18 @@ class TestRefusalSentences:
         gone = httpx.HTTPStatusError("404", request=request, response=httpx.Response(404, request=request))
         busy = httpx.HTTPStatusError("503", request=request, response=httpx.Response(503, request=request))
         cases = [
-            (httpx.ConnectTimeout("timed out"),
-             "Could not load the community list. Check that this server can reach raw.githubusercontent.com."),
-            (gone, "The community list was not found at raw.githubusercontent.com."),
+            (httpx.ConnectTimeout("timed out"), "Could not load the community list."),
+            (gone, "The community list was not found."),
             (ValueError("Expecting value: line 1 column 1"),
              "The community list could not be read. Try again in a minute."),
             (busy, "Could not load the community list. Try again in a minute."),
             (RuntimeError("registry GET returned no body and no cache"),
              "Could not load the community list. Try again in a minute."),
         ]
-        for exc, sentence in cases:
-            assert community_catalog.load_refusal("community list", url, exc) == sentence
+        with caplog.at_level("WARNING", logger="otodock.community-catalog"):
+            for exc, sentence in cases:
+                assert community_catalog.load_refusal("community list", url, exc) == sentence
+        assert "the community list was not found at raw.githubusercontent.com" in caplog.text
 
     def test_the_admin_request_that_stopped_says_it_was_saved(self, temp_db):
         from api.mcp.community import CreateRequestBody, create_mcp_request
@@ -2021,7 +2039,7 @@ class TestRefusalSentences:
     def test_a_download_says_why_it_failed(self, monkeypatch, answer, sentence):
         import httpx
 
-        from services.community import community_installer
+        from services.community import mcp_catalog_fetch
 
         def handler(request):
             if answer is None:
@@ -2029,9 +2047,9 @@ class TestRefusalSentences:
             return httpx.Response(answer, request=request)
 
         real = httpx.AsyncClient
-        monkeypatch.setattr(community_installer.httpx, "AsyncClient",
+        monkeypatch.setattr(mcp_catalog_fetch.httpx, "AsyncClient",
                             lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-        assert _refused(community_installer._fetch_catalog_tarball()) == (502, sentence)
+        assert _refused(mcp_catalog_fetch._fetch_catalog_tarball()) == (502, sentence)
 
     def test_a_download_past_64_mb_stops_while_it_streams(self, monkeypatch):
         import httpx
@@ -2039,7 +2057,7 @@ class TestRefusalSentences:
         from services.community import (
             community_agents_catalog,
             community_catalog,
-            community_installer,
+            mcp_catalog_fetch,
         )
         sent: list[str] = []
 
@@ -2053,9 +2071,9 @@ class TestRefusalSentences:
             return httpx.Response(200, stream=_Endless(), request=request)
 
         real = httpx.AsyncClient
-        monkeypatch.setattr(community_installer.httpx, "AsyncClient",
+        monkeypatch.setattr(mcp_catalog_fetch.httpx, "AsyncClient",
                             lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-        assert _refused(community_installer._fetch_catalog_tarball()) == (
+        assert _refused(mcp_catalog_fetch._fetch_catalog_tarball()) == (
             502, "The community list's download is larger than 64 MB.")
         assert len(sent) <= 64
         # The agents catalog's fetch: a size refusal is not retried at the

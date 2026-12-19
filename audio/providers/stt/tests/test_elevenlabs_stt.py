@@ -374,8 +374,8 @@ async def test_drain_and_clear_queue(fake_scribe):
 # ── Hallucination guard: no commit / no text without voiced audio ──
 # Whisper-family Scribe invents text when transcribing silence, so a commit
 # covering only gated (zeroed) audio must never happen — and text the server
-# produces for such a span must never surface (live repro 2026-07-15:
-# trailing repeated Greek on mic-stop after a pause).
+# produces for such a span must never surface (trailing repeated Greek on
+# mic-stop after a pause).
 
 
 async def test_finish_skips_commit_when_nothing_voiced(fake_scribe):
@@ -428,7 +428,7 @@ async def test_silence_only_committed_transcript_is_dropped(fake_scribe):
 async def test_breath_frame_does_not_arm_guard(fake_scribe):
     # A single short frame over the RMS gate (a trailing breath, ~10 ms here)
     # must not arm the guard by itself — Scribe's VAD then commits a tiny
-    # "voiced" span and hallucinates a filler (live repro: trailing "Okay.").
+    # "voiced" span and hallucinates a filler (a trailing "Okay.").
     stt = ElevenLabsSTT(api_key="k")
     await stt.start(sample_rate=16000)
     await stt.send_audio(b"\x00\x10" * 160)  # 10 ms voiced — below _MIN_VOICED_ARM_S
@@ -517,7 +517,7 @@ async def test_keepalive_sends_zeros_and_bypasses_gate(fake_scribe):
     """`keepalive()` ships ~100 ms of zeros DIRECTLY (never via send_audio /
     the RMS gate) so it can never arm `_voiced_since_commit` — through the
     gate, a zeros chunk with silence_gate_rms=0 counts as voiced and a later
-    commit hits the Whisper-hallucination path the guard blocks (audit F9)."""
+    commit hits the Whisper-hallucination path the guard blocks."""
     stt = ElevenLabsSTT(api_key="k", silence_gate_rms=0)  # worst case: gate off
     await stt.start(language="en", sample_rate=16000)
 
@@ -539,8 +539,8 @@ async def test_keepalive_sends_zeros_and_bypasses_gate(fake_scribe):
 
 
 async def test_ensure_alive_probe_vs_reconnect_queue_semantics(fake_scribe):
-    """Healthy probe with clear_queue=False keeps queued finals (audit F6 —
-    after a barge-in they are the interrupting utterance); clear_queue=True
+    """Healthy probe with clear_queue=False keeps queued finals (after a
+    barge-in they are the interrupting utterance); clear_queue=True
     discards them (opening semantics)."""
     stt = ElevenLabsSTT(api_key="k")
     await stt.start(language="en", sample_rate=16000)
@@ -560,7 +560,7 @@ async def test_ensure_alive_probe_vs_reconnect_queue_semantics(fake_scribe):
 async def test_ensure_alive_reconnects_with_active_rate(fake_scribe):
     """A mid-call reconnect must reuse the negotiated sample rate — the old
     recover path fell back to the 8 kHz default and decoded a 16 kHz mic as
-    garbage (audit F5)."""
+    garbage."""
     stt = ElevenLabsSTT(api_key="k")
     await stt.start(language="en", sample_rate=16000)
     await stt._ws.close()

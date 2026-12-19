@@ -1,5 +1,4 @@
-"""The app sandbox and supervisor (APPS.md "The app sandbox", "The
-supervisor").
+"""The app sandbox and supervisor.
 
 Load-bearing: a server's environment carries only what it needs. The launch
 token and the viewer claims are signed with keys the session validators
@@ -120,6 +119,21 @@ def test_start_refuses_without_bun_or_approval(agent_tree, tmp_path, placed):
     assert inst.state == "static" and inst.proc is None and len(placed.sent) == sent
 
 
+def test_a_paused_agents_app_does_not_start_and_says_its_app_is_paused(agent_tree, placed, monkeypatch):
+    """On a hosted install an app of a paused agent never starts, and the
+    reason a trigger's last error and the admin read is the pause's."""
+    import config
+    from storage.agents import agent_store
+    from storage.apps import db_apps
+    row = _released(agent_tree)
+    monkeypatch.setattr(config, "OTODOCK_CLOUD", True)
+    with agent_store._paused_lock:
+        agent_store.store_paused({AGENT})
+    with pytest.raises(app_sandbox.AppStartError, match=db_apps.APP_PAUSED):
+        asyncio.run(app_supervisor.start(row))
+    assert placed.sent == []
+
+
 # ───────────────────────────── the claims ───────────────────────────────────
 
 
@@ -232,6 +246,53 @@ def test_an_idle_server_stops_and_an_open_socket_holds_another_through_the_same_
         await app_supervisor.sweep_once()
         assert app_supervisor.get(row2["id"]) is None and inst2.proc.returncode is not None
         assert [m["server_id"] for m in placed.of("app_server_stop")] == [first, second]
+
+    asyncio.run(run())
+
+
+def test_a_server_started_from_a_row_read_before_its_approval_left_stops_at_the_next_sweep(
+        agent_tree, placed, healthy):
+    """A request that read the row before its approval was voided may
+    still start the live server; the next sweep stops it, as it stops a
+    hidden one. A release that waits with a changed manifest leaves the
+    approval in place, and the live server serves on."""
+    _released(agent_tree)
+    ask = task_store.canonical_actions_json([{"id": "ask", "label": "Ask", "type": "send_prompt", "prompt": "hi"}])
+    row = task_store.upsert_app(AGENT, "alice", "alice-sub", "probe", actions_json=ask)
+    assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(row), "alice-sub",
+                                          approved_role="manager")
+    read_before = task_store.get_app(row["id"])
+
+    async def run() -> None:
+        task_store.clear_app_approval(row["id"])
+        inst = await app_supervisor.start(read_before)
+        assert app_supervisor.get(row["id"]) is inst
+        await app_supervisor.sweep_once()
+        assert app_supervisor.get(row["id"]) is None and inst.proc.returncode is not None
+        assert task_store.approve_app_actions(row["id"], task_store.manifest_sig(read_before), "alice-sub",
+                                              approved_role="manager")
+        again = await app_supervisor.start(task_store.get_app(row["id"]))
+        task_store.upsert_app(AGENT, "alice", "alice-sub", "probe", actions_json=ask.replace("Ask", "Ask now"))
+        await app_supervisor.sweep_once()
+        assert app_supervisor.get(row["id"]) is again and again.proc.returncode is None
+
+    asyncio.run(run())
+
+
+def test_a_server_started_from_a_row_read_before_its_unpin_stops_at_the_next_sweep(
+        agent_tree, placed, healthy):
+    """Unpinned for everyone is the stop: a request that read the row just
+    before may start the live server once more, and the next sweep stops it."""
+    _released(agent_tree)
+    row = task_store.upsert_app(AGENT, "alice", "alice-sub", "probe")
+    read_before = task_store.get_app(row["id"])
+
+    async def run() -> None:
+        task_store.set_app_hidden(row["id"], True)
+        inst = await app_supervisor.start(read_before)
+        assert app_supervisor.get(row["id"]) is inst
+        await app_supervisor.sweep_once()
+        assert app_supervisor.get(row["id"]) is None and inst.proc.returncode is not None
 
     asyncio.run(run())
 
@@ -352,6 +413,69 @@ def test_the_smoke_runs_on_a_scratch_folder_it_removes(agent_tree, monkeypatch):
     assert not seen["data_dir"].exists()
 
 
+def test_the_check_s_smoke_waits_for_the_app_s_deploy_lock(agent_tree, monkeypatch):
+    """A render holds the app's deploy lock while its check instance serves
+    (``app_render.render_live``, a picture as a person among them): the
+    smoke of a check whose render found no renderer starts only after it,
+    so it never replaces that instance with the working tree's server."""
+    row = _row("smoke")
+    tree = _tree(agent_tree / row["rel_path"])
+    started: list[str] = []
+
+    async def fake_start(r, name, *, release_dir=None, data_dir=None, allow_hosts=None, log=True):
+        started.append(name)
+        return app_supervisor.Instance(row_id=r["id"], name=name, row=r, release_dir=release_dir,
+                                       data_dir=data_dir)
+
+    async def fake_stop(row_id, name=None):
+        return 1
+
+    monkeypatch.setattr(app_supervisor, "start", fake_start)
+    monkeypatch.setattr(app_supervisor, "stop", fake_stop)
+    monkeypatch.setattr(releases, "_deploy_locks", {})
+
+    async def run() -> None:
+        lock = releases._deploy_lock(row["id"])
+        await lock.acquire()
+        smoke = asyncio.create_task(app_supervisor.smoke(row, tree))
+        await asyncio.sleep(0.2)
+        assert started == [] and not smoke.done()
+        lock.release()
+        assert (await smoke)["ok"] and started == ["check"]
+
+    asyncio.run(run())
+
+
+def test_a_check_instance_started_for_a_person_writes_no_line_to_the_log(agent_tree, placed, healthy,
+                                                                         monkeypatch):
+    """The start a picture as a person makes (``app_render``, decision 56,
+    ``log=False``): the instance the supervisor builds keeps what its server
+    prints out of the app's log, where its editors read. The same start for
+    the deploy's check logs it."""
+    row = _row("person")
+    tree = _tree(agent_tree / row["rel_path"])
+    printed = _printing(placed, monkeypatch)
+
+    async def run() -> None:
+        scratch = await asyncio.to_thread(releases.scratch_data_dir, row)
+        printed[:] = ["alice@example.com opened her inbox\n"]
+        inst = await app_supervisor.start(row, app_supervisor.CHECK, release_dir=tree, data_dir=scratch,
+                                          allow_hosts=[], log=False)
+        await asyncio.sleep(0.2)
+        assert inst.log is False and inst._tail == []
+        await app_supervisor.stop(row["id"], app_supervisor.CHECK)
+        assert "inbox" not in app_supervisor.read_log_tail(row)
+        printed[:] = ["board listening on 3000\n"]
+        inst = await app_supervisor.start(row, app_supervisor.CHECK, release_dir=tree, data_dir=scratch,
+                                          allow_hosts=[])
+        await asyncio.sleep(0.2)
+        await app_supervisor.stop(row["id"], app_supervisor.CHECK)
+        assert "listening on 3000" in app_supervisor.read_log_tail(row)
+        assert "inbox" not in app_supervisor.read_log_tail(row)
+
+    asyncio.run(run())
+
+
 def test_the_start_probe_waits_out_a_server_that_binds_late(monkeypatch):
     """A server still binding answers the probe with connect errors (anyio's
     ``getpeername`` AttributeError among them); the probe retries inside its
@@ -403,9 +527,9 @@ def test_supervisor_log_rotates_at_the_cap(agent_tree, monkeypatch):
 
 def test_the_launchers_startup_chatter_stays_out_of_the_log(agent_tree):
     """pasta prints four lines on every start when the host has no IPv6
-    route, a loopback resolver and no syslog; they buried every real line
-    of app_logs on the internal install. Only those exact lines are
-    dropped — an app's own message that merely resembles them is kept."""
+    route, a loopback resolver and no syslog; they bury every real line
+    of app_logs. Only those exact lines are dropped — an app's own
+    message that merely resembles them is kept."""
     noise = ["Failed to send 46 bytes to syslog\n", "Failed to send 42 bytes to syslog",
              "No external routable interface for IPv6\n", "Couldn't get any nameserver address\n"]
     assert all(app_supervisor.is_launcher_noise(line) for line in noise)
@@ -431,6 +555,57 @@ def test_the_launchers_startup_chatter_stays_out_of_the_log(agent_tree):
         assert "listening on 3000" in app_supervisor.read_log_tail(row)
 
     asyncio.run(run())
+
+
+def test_an_instance_drawn_as_a_person_writes_no_line_and_keeps_no_tail(agent_tree):
+    """A check instance a picture as a person runs (``app_render``,
+    decision 56): its output is read, so the child never blocks, and
+    dropped: no line in the app's log, where its editors read, and no tail."""
+    async def run():
+        row = _row("person")
+        inst = app_supervisor.Instance(row_id=row["id"], name="check", row=row,
+                                       release_dir=Path("/nonexistent"), data_dir=Path("/nonexistent"), log=False)
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"alice@example.com opened her inbox\n")
+        reader.feed_eof()
+
+        class _Proc:
+            stdout = reader
+        inst.proc = _Proc()  # type: ignore[assignment]
+        await app_supervisor._pump(inst)
+        assert inst._tail == []
+        assert "inbox" not in app_supervisor.read_log_tail(row)
+
+    asyncio.run(run())
+
+
+def test_a_burst_of_lines_keeps_the_cap_in_the_file_and_the_tail_whole(agent_tree, monkeypatch):
+    """A server that writes thousands of lines in a second keeps
+    ``LOG_LINES_PER_S`` of them in the app's log and one line that counts
+    the rest; the in-memory tail still holds the last lines."""
+    monkeypatch.setattr(app_supervisor.time, "monotonic", lambda: 1000.0)
+
+    async def run():
+        row = _row("chatty")
+        inst = app_supervisor.Instance(row_id=row["id"], name="check", row=row,
+                                       release_dir=Path("/nonexistent"), data_dir=Path("/nonexistent"))
+        reader = asyncio.StreamReader(limit=1 << 20)
+        for i in range(5000):
+            reader.feed_data(f"line {i}\n".encode())
+        reader.feed_eof()
+
+        class _Proc:
+            stdout = reader
+        inst.proc = _Proc()  # type: ignore[assignment]
+        await app_supervisor._pump(inst)
+        return row, inst
+
+    row, inst = asyncio.run(run())
+    lines = releases.log_path(row).read_text().splitlines()
+    assert len(lines) == app_supervisor.LOG_LINES_PER_S + 1
+    assert lines[-1].endswith("[check] [platform] 4,800 lines dropped: the server wrote more than "
+                              "200 lines a second.")
+    assert inst._tail[-1] == "line 4999" and len(inst._tail) == app_supervisor.LOG_TAIL_LINES
 
 
 # ── the app's folders beside its releases, reached with no link ─────────────

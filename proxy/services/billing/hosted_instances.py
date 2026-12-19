@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 
 from services.billing import relay_client
-from services.mcp import mcp_registry
+from services.mcp import mcp_registry, tool_envs
 from storage.mcp import mcp_store
 
 logger = logging.getLogger("otodock.hosted-instances")
@@ -58,8 +58,9 @@ def reconcile_otodock_system_instances() -> None:
                 "managed_by": "system",
             })
             logger.info("Created platform-managed hosted instance for %s", name)
-    # Removal pass: active → keep current relay MCPs (drop manifest-stale);
-    # inactive → keep nothing (drop ALL system instances).
-    keep = relay_mcps if active else set()
+    # Removal pass: active → keep current relay MCPs (drop manifest-stale)
+    # and the tools the registry's scan left out, whose manifest it could not
+    # read (``tool_envs``); inactive → keep nothing (drop ALL system instances).
+    keep = relay_mcps | tool_envs.unreadable_names() if active else set()
     for removed in mcp_store.reconcile_system_instances(keep):
         logger.info("Removed platform-managed hosted instance for %s", removed)

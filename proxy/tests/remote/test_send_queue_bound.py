@@ -10,6 +10,7 @@ import pytest
 
 import config
 from core.remote import satellite_connection as sc, satellite_http_tunnel as tunnel
+from core.remote.connection import machine_socket
 from tests._timing import bound
 from tests.remote import link_fakes as lf
 
@@ -53,7 +54,7 @@ async def test_a_burst_a_healthy_machine_drains_drops_nothing_and_nobody(cm):
 @pytest.mark.asyncio
 async def test_a_reader_behind_for_the_grace_is_dropped_and_its_waiters_fail(cm, monkeypatch):
     monkeypatch.setattr(config, "SAT_SEND_QUEUE_MAX_BYTES", 1024 * 1024)
-    monkeypatch.setattr(sc, "_SLOW_READER_GRACE_S", 0.2)
+    monkeypatch.setattr(machine_socket, "_SLOW_READER_GRACE_S", 0.2)
     m = lf.FakeMachine(cm, "m1", mode=lf.FROZEN)
     conn = await m.connect()
     waiting = asyncio.ensure_future(cm.send_command("m1", {"type": "check_session_process"}, timeout=30))
@@ -91,7 +92,7 @@ async def test_a_slow_machine_that_keeps_draining_is_kept(cm, monkeypatch):
     """A reader that takes its bytes at a rate is over the bound for a
     moment and under it again: it is never dropped for being slow alone."""
     monkeypatch.setattr(config, "SAT_SEND_QUEUE_MAX_BYTES", 1024 * 1024)
-    monkeypatch.setattr(sc, "_SLOW_READER_GRACE_S", 0.3)
+    monkeypatch.setattr(machine_socket, "_SLOW_READER_GRACE_S", 0.3)
     m = lf.FakeMachine(cm, "m1", mode=lf.SLOW, rate=40 * 1024 * 1024)
     conn = await m.connect()
     chunk = "x" * (300 * 1024)

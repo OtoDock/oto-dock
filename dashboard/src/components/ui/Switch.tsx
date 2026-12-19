@@ -9,6 +9,8 @@ type Props = Label & {
   id?: string
   /** What the current state means, on a hover. */
   title?: string
+  /** The id of a line that says what the switch does. */
+  'aria-describedby'?: string
   className?: string
 }
 
@@ -17,7 +19,8 @@ type Props = Label & {
  * switch role, named by `aria-label` or `aria-labelledby` (the type asks
  * for one), Space or Enter toggles it, and the focus shows.
  */
-export default function Switch({ checked, onChange, disabled = false, id, title, className = '', ...label }: Props) {
+export default function Switch({ checked, onChange, disabled = false, id, title, className = '',
+  'aria-describedby': describedBy, ...label }: Props) {
   return (
     <button
       type="button"
@@ -27,6 +30,7 @@ export default function Switch({ checked, onChange, disabled = false, id, title,
       aria-checked={checked}
       aria-label={label['aria-label']}
       aria-labelledby={label['aria-labelledby']}
+      aria-describedby={describedBy}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`${SWITCH_TRACK} ${checked ? SWITCH_ON : SWITCH_OFF} ${className}`}

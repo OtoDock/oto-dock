@@ -431,9 +431,9 @@ def merged_reading(specs: dict[str, WindowSpec], newest: dict, poll: dict | None
     per-model windows carried over from its newest POLL when the newest
     sample is a stream event: the CLI's in-band events report the overall
     windows only, so on their own they hid a full Fable window for the
-    minutes between two polls (live-observed 2026-09-11 — the pool sent
-    Fable work to an account the poll had read at 100 %). The poll's scoped
-    windows are settled by the poll's own age and reset instants."""
+    minutes between two polls (the pool sent Fable work to an account the
+    poll had read at 100 %). The poll's scoped windows are settled by the
+    poll's own age and reset instants."""
     e = effective(from_row(newest, specs), now)
     if newest.get("source") != "poll" and poll:
         p = effective(from_row(poll, specs), now)
@@ -506,10 +506,11 @@ def exhausted_any(w: Windows) -> bool:
 def record(sub_id: str, w: Windows) -> bool:
     """Store one reading. When the account just crossed into exhaustion —
     overall, or for some model — ask the pool to move the scopes pinned to
-    it; a rested window the reading shows with headroom again ends the
-    pool's rest early (``subscription_pool.clear_rests_with_headroom``, a
-    coalesced repeat included). Returns whether a row was written (a
-    coalesced repeat is not)."""
+    it; the reading then settles the pool's rests of the account
+    (``subscription_pool.settle_rests``, a coalesced repeat included): a
+    rested window it shows with headroom again ends early, and a refusal no
+    reading had explained may be widened or lengthened. Returns whether a
+    row was written (a coalesced repeat is not)."""
     if not is_enabled():
         return False
     from storage.billing import subscription_store
@@ -525,7 +526,7 @@ def record(sub_id: str, w: Windows) -> bool:
             logger.debug("windows: rebalance scheduling failed", exc_info=True)
     try:
         from services.engines import subscription_pool
-        subscription_pool.clear_rests_with_headroom(sub_id, now_reading)
+        subscription_pool.settle_rests(sub_id, now_reading)
     except (ImportError, psycopg.Error):
         logger.debug("windows: rest check failed", exc_info=True)
     return written
@@ -656,6 +657,16 @@ def _air_gapped() -> bool:
         return False
 
 
+def polled(row: dict) -> bool:
+    """Whether the platform reads this account's windows from its vendor:
+    the setting on, the install not air-gapped, an OAuth row of an engine
+    that declares the windows its vendor reports. Only such an account gets
+    the per-model windows a rest is settled by (``poll_due``,
+    ``pool_limits.rest_unexplained``)."""
+    return (row.get("auth_type") == "oauth" and bool(window_specs(str(row.get("layer") or "")))
+            and is_enabled() and not _air_gapped())
+
+
 def _backed_off(sub_id: str, now: float) -> bool:
     with _poll_lock:
         entry = _backoff.get(sub_id)
@@ -768,8 +779,12 @@ def _new_client():
 
 async def poll_due(*, client=None, now: datetime | None = None) -> int:
     """Poll every active OAuth account whose latest sample is older than the
-    interval, on every engine whose vendor reports windows. The freshness
-    tick's first step; returns how many were asked."""
+    interval, on every engine whose vendor reports windows; an account in
+    use also when its newest poll is older than the in-use interval, and an
+    account whose refusal waits for its reading
+    (``subscription_pool.awaiting_reading``) when its newest poll is older
+    than that refusal. The freshness tick's first step; returns how many
+    were asked."""
     if not is_enabled() or _air_gapped():
         return 0
     from storage.billing import subscription_status, subscription_store
@@ -778,11 +793,7 @@ async def poll_due(*, client=None, now: datetime | None = None) -> int:
     except Exception:
         logger.exception("windows: subscription enumeration failed")
         return 0
-    candidates = [
-        r for r in rows
-        if r.get("auth_type") == "oauth" and r.get("status") == subscription_status.ACTIVE
-        and window_specs(str(r.get("layer") or ""))
-    ]
+    candidates = [r for r in rows if r.get("status") == subscription_status.ACTIVE and polled(r)]
     if not candidates:
         return 0
     now = now or datetime.now(timezone.utc)
@@ -793,10 +804,13 @@ async def poll_due(*, client=None, now: datetime | None = None) -> int:
         logger.exception("windows: latest-sample read failed")
         return 0
     from services.engines import subscription_pool
-    in_use = subscription_pool.bound_oauth_subscription_ids() & {r["id"] for r in candidates}
+    ids = {r["id"] for r in candidates}
+    in_use = subscription_pool.bound_oauth_subscription_ids() & ids
+    awaiting = {sid: at for sid, at in subscription_pool.awaiting_reading().items() if sid in ids}
+    read_polls = in_use | set(awaiting)
     try:
         polls = await asyncio.to_thread(
-            subscription_store.latest_window_samples, sorted(in_use), source="poll") if in_use else {}
+            subscription_store.latest_window_samples, sorted(read_polls), source="poll") if read_polls else {}
     except Exception:
         logger.exception("windows: latest-poll read failed")
         polls = {}
@@ -805,6 +819,10 @@ async def poll_due(*, client=None, now: datetime | None = None) -> int:
         observed = _iso_dt(row.get("observed_at")) if row else None
         return observed is None or (now - observed).total_seconds() >= seconds
 
+    def _before(row: dict | None, instant: float) -> bool:
+        observed = _iso_dt(row.get("observed_at")) if row else None
+        return observed is None or observed.timestamp() < instant
+
     asked_now = time.monotonic()
     with _poll_lock:
         just_asked = {sid for sid, at in _last_asked.items() if asked_now - at < _TICK_SKIP_S}
@@ -812,7 +830,8 @@ async def poll_due(*, client=None, now: datetime | None = None) -> int:
         r for r in candidates
         if r["id"] not in just_asked
         and (_older(latest_rows.get(r["id"]), _POLL_INTERVAL_S)
-             or (r["id"] in in_use and _older(polls.get(r["id"]), _IN_USE_POLL_S)))
+             or (r["id"] in in_use and _older(polls.get(r["id"]), _IN_USE_POLL_S))
+             or (r["id"] in awaiting and _before(polls.get(r["id"]), awaiting[r["id"]])))
     ]
     if not due:
         return 0

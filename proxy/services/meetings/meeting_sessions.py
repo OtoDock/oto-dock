@@ -24,7 +24,8 @@ from core.session.session_manager import (
     _get_remote_layer,
     find_layer_for_session,
     get_execution_layer,
-    live_session,
+    reconnecting,
+    wait_reconnect,
 )
 from core.session.session_state import _save_sessions, _sessions
 from services.meetings.meeting_context import build_meeting_agent_config
@@ -44,6 +45,11 @@ logger = logging.getLogger("otodock")
 # creator's user_sub/role and, for a user-override meeting, return the wrong
 # layer (sending/closing on local while the session lives on the user's box).
 _meeting_session_layers: dict[str, ExecutionLayer] = {}
+# The engine and model each participant's session started on: the payer's
+# own AI engine, chosen once at the participant's first start
+# (``engine_resolution.engine_of_work``). A start again keeps them, so the
+# session resumes its own engine's conversation.
+_meeting_session_engines: dict[str, tuple[str, str]] = {}
 
 
 def _session_layer(session_id: str, agent_slug: str) -> ExecutionLayer:
@@ -67,9 +73,8 @@ async def _wait_out_a_reconnect(session_id: str) -> None:
     """A participant's turn start: a session whose machine is reconnecting
     is waited for first, as a chat's and a call's turn are, at most
     ``RECONNECT_WAIT_S``. One still away fails its turn at the link."""
-    live = live_session(session_id)
-    if live is not None and live.grace:
-        await live.layer.wait_session_reconnect(session_id)
+    if reconnecting(session_id):
+        await wait_reconnect(session_id)
 
 
 def stopped_for_memory_line(agent_slug: str) -> str:
@@ -97,8 +102,7 @@ async def _ready_for_turn(meeting: dict, agent_slug: str, session_id: str) -> Ex
     is left alone: its turn fails at the link."""
     await _wait_out_a_reconnect(session_id)
     layer = _session_layer(session_id, agent_slug)
-    live = live_session(session_id)
-    if live is not None and live.grace:
+    if reconnecting(session_id):
         return layer
     try:
         gone = (await layer.is_session_process_dead(session_id)
@@ -119,34 +123,21 @@ async def _restart_participant(meeting: dict, agent_slug: str, session_id: str,
     that fails gives its seat back and raises: the turn fails, and the
     meeting goes on without the participant."""
     from core.concurrency import rehome_slot
-    from core.config.config_builder import release_config_seat
-    from core.execution_layer import ResumeVerdict
-    from core.session.resume_probe import RESUME_PROBE_BUDGET_INLINE_S, settle_resume
+    from core.session import session_closing
     logger.info("Meeting %s: participant %s has no live session, starting it again",
                 meeting.get("id"), agent_slug)
-    cfg = await build_meeting_agent_config(agent_slug, meeting, session_id)
+    # The build writes by the id: from its first line the id's start is in
+    # flight, so a close of it that still runs is waited for and leaves it.
+    async with session_closing.opening(session_id):
+        cfg = await build_meeting_agent_config(agent_slug, meeting, session_id,
+                                               kept=_meeting_session_engines.get(session_id))
+        layer = await _start_participant(agent_slug, session_id, held_on, cfg)
+    if layer is None:
+        return find_layer_for_session(session_id) or held_on
     ctx = cfg.security_context
     built = placement.compute_of(getattr(ctx, "placement", None))
-    try:
-        verdict = await settle_resume(
-            held_on, session_id, agent_name=agent_slug,
-            username=getattr(ctx, "mount_username", "") or "",
-            budget_s=RESUME_PROBE_BUDGET_INLINE_S)
-        if verdict is ResumeVerdict.UNKNOWN:
-            raise RuntimeError("The participant's machine did not answer.")
-        await held_on.prepare_resume(session_id)
-        cfg.resume = verdict is ResumeVerdict.RESUMABLE
-        layer = get_execution_layer(
-            agent_slug, execution_path=cfg.execution_path, user_sub=cfg.user_sub or None,
-            role=getattr(ctx, "role", roles.MANAGER) or roles.MANAGER,
-            execution_target=cfg.execution_target,
-            **({"placement_built": built} if built else {}),
-        )
-        await layer.start_session(session_id, cfg)
-    except BaseException:
-        release_config_seat(session_id, cfg)
-        raise
     _meeting_session_layers[session_id] = layer
+    _meeting_session_engines[session_id] = (cfg.execution_path, cfg.model)
     # The close released its slot: taken again where the session runs now.
     # A refusal ends nothing, the session is already running.
     await rehome_slot(session_id, kind="meeting",
@@ -159,4 +150,43 @@ async def _restart_participant(meeting: dict, agent_slug: str, session_id: str,
         "meeting_id": meeting.get("id"),
     })
     _save_sessions()
+    return layer
+
+
+async def _start_participant(agent_slug: str, session_id: str, held_on: ExecutionLayer,
+                             cfg) -> ExecutionLayer | None:
+    """``_restart_participant``'s probe, retire and start, on the built
+    config: the layer it started on, None when the session came back."""
+    from core.config.config_builder import release_config_seat
+    from core.session import dead_session, session_closing
+    from core.session.resume_probe import RESUME_PROBE_BUDGET_INLINE_S, ResumeUndecided
+    ctx = cfg.security_context
+    built = placement.compute_of(getattr(ctx, "placement", None))
+    retired = None
+    try:
+        try:
+            settled = await dead_session.settle_dead(
+                held_on, session_id, agent=agent_slug, username=getattr(ctx, "mount_username", "") or "",
+                budget_s=RESUME_PROBE_BUDGET_INLINE_S)
+        except ResumeUndecided:
+            raise RuntimeError("The participant's machine did not answer.") from None
+        # It keeps its id and its slot: its start is in flight from here on,
+        # so a close of that id that hangs takes neither.
+        retired = await dead_session.retire(settled, keep_id=True)
+        if retired.alive:
+            release_config_seat(session_id, cfg)
+            return None
+        cfg.resume = retired.resume
+        layer = get_execution_layer(
+            agent_slug, execution_path=cfg.execution_path, user_sub=cfg.user_sub or None,
+            role=getattr(ctx, "role", roles.MANAGER) or roles.MANAGER,
+            execution_target=cfg.execution_target,
+            **({"placement_built": built} if built else {}),
+        )
+        await layer.start_session(session_id, cfg)
+    except BaseException:
+        release_config_seat(session_id, cfg)
+        raise
+    finally:
+        session_closing.end(retired.start if retired is not None else None)
     return layer
